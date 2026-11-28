@@ -232,11 +232,11 @@ normalizations; every later stage matches an f64 reference computed from the GPU
 
 | Model | Router | Whole layer (router included) | Launches | Worst stage error |
 |---|---|---|---|---|
-| Qwen3-30B-A3B (BF16, 128 experts, top-8) | 7.8 µs | 324.8 µs, 234 GB/s | 3 | 2.7e-3 |
-| Qwen3.8 Flash Next (512 experts, top-10, NVFP4 + MXFP8 shared) | 16.2 µs | 161.7 µs, 217 GB/s | 7 | 2.0e-3 |
+| Qwen3-30B-A3B (BF16, 128 experts, top-8) | 7.7 µs | 322.2 µs, 236 GB/s | 3 | 2.7e-3 |
+| Qwen3.8 Flash Next (512 experts, top-10, NVFP4 + MXFP8 shared) | 16.4 µs | 161.5 µs, 219 GB/s | 7 | 3.1e-3 |
 
-Qwen3-30B-A3B's decode estimate at 32K goes from 42.45 ms (23.6 tok/s, router GEMV plus a launch per expert, isolated
-kernel times without launch gaps) to 41.07 ms (24.3 tok/s, the measured layer); the planner ceiling is 25.3.
+Qwen3-30B-A3B's decode estimate at 32K goes from 42.99 ms (23.3 tok/s, router GEMV plus a launch per expert, isolated
+kernel times without launch gaps) to 40.64 ms (24.6 tok/s, the measured layer); the planner ceiling is 25.3.
 
 **Prefill GEMMs** (`verify --bench`, spark-5, CUDA 13.0, 2026-11-26, with a vLLM engine resident and idle; M = 2048):
 

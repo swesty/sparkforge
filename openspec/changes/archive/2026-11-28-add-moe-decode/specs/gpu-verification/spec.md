@@ -18,7 +18,7 @@ With `--bench`, each GEMV SHALL be timed rotating through weight copies of at le
 
 #### Scenario: Fused MoE layer
 - **WHEN** `verify --bench` runs for Qwen3-30B-A3B in BF16 on spark-5
-- **THEN** the estimate uses the 324.8 µs layer (41.07 ms, 24.3 tok/s at 32K) and also prints 42.45 ms (23.6 tok/s) from the per-expert kernels
+- **THEN** the estimate uses the 322.2 µs layer (40.64 ms, 24.6 tok/s at 32K) and also prints 42.99 ms (23.3 tok/s) from the per-expert kernels
 
 ## ADDED Requirements
 
@@ -28,7 +28,7 @@ With `--bench`, each GEMV SHALL be timed rotating through weight copies of at le
 
 #### Scenario: Both MoE models on GB10
 - **WHEN** `verify --bench` runs for Qwen3-30B-A3B and Flash Next on spark-5
-- **THEN** the router ids are exact; Qwen3-30B-A3B's 3-launch layer takes 324.8 µs and Flash Next's 7-launch layer 161.7 µs, every stage within 2.7e-3
+- **THEN** the router ids are exact; Qwen3-30B-A3B's 3-launch layer takes 322.2 µs and Flash Next's 7-launch layer 161.5 µs, every stage within 3.1e-3
 
 #### Scenario: Mutations are caught
 - **WHEN** ties go to the higher id, `moe_down` ignores the weights, `moe_gate_up` swaps gate and up, or `moe_combine` ignores the shared gate
