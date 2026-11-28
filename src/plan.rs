@@ -165,6 +165,21 @@ pub struct QsaIndexerPlan {
     /// CTAs that score groups (`qsa_index_select`'s grid); the last to finish selects.
     pub score_ctas: u32,
     pub threads: u32,
+    /// Static shared memory of `qsa_index_select` (`qsa_select_smem_bytes`).
+    pub select_smem_bytes: u32,
+}
+
+/// The most static shared memory a CUDA block can declare (48 KiB); only dynamic shared memory can
+/// go past it, after opt-in.
+pub const STATIC_SMEM_LIMIT: u32 = 48 * 1024;
+
+/// Static shared memory of `qsa_index_select` (kernel-codegen `QSA_INDEXER`), from its declarations:
+/// the query `qs[heads * head_dim]` (f32), the candidate keys `keys[CAND = 4096]` (u64), the window
+/// `win[]` (u64, the group budget rounded up to a power of two, at least 64), `hist[256]` (u32),
+/// `info[4]` (u32) and `last` (i32).
+pub fn qsa_select_smem_bytes(heads: u32, head_dim: u32, group_budget: u32) -> u32 {
+    let win = group_budget.next_power_of_two().max(64);
+    heads * head_dim * 4 + 4096 * 8 + win * 8 + 256 * 4 + 4 * 4 + 4
 }
 
 /// The MoE router of one decode row (kernel-codegen `moe_router`): the BF16 router GEMV, one warp
@@ -714,12 +729,17 @@ fn hybrid_kv_bytes_per_token(m: &ModelSpec, h: &Hybrid) -> f64 {
     per_layer * h.count(LayerKind::FullAttention) as f64
 }
 
-/// Context-dependent decode reads of the hybrid at `ctx`: gathered KV for the selected positions,
-/// and the indexer's scan over every compressed key.
-fn hybrid_ctx_bytes(m: &ModelSpec, h: &Hybrid, ctx: u32) -> f64 {
+/// Context-dependent decode reads of the hybrid at `ctx` tokens: the indexer's scan over every
+/// completed group's compressed key (an incomplete group has none yet), and gathered KV for the
+/// positions the selection returns: the best min(groups, group budget) groups of `compress_ratio`
+/// tokens, then the incomplete group's trailing tokens (its -1 padding reads nothing).
+pub fn hybrid_ctx_bytes(m: &ModelSpec, h: &Hybrid, ctx: u32) -> f64 {
     let q = &h.qsa;
-    let gather = ctx.min(q.selected_positions()) as f64 * 2.0 * m.kv_dim() as f64;
-    let scan = ctx.div_ceil(q.compress_ratio) as f64 * (q.indexer_kv_heads * q.indexer_head_dim * INDEXER_KEY_BYTES) as f64;
+    let r = q.compress_ratio.max(1);
+    let (groups, trailing) = (ctx / r, ctx % r);
+    let selected = groups.min(q.budget / r) * r + trailing;
+    let gather = selected as f64 * 2.0 * m.kv_dim() as f64;
+    let scan = groups as f64 * (q.indexer_kv_heads * q.indexer_head_dim * INDEXER_KEY_BYTES) as f64;
     (gather + scan) * h.count(LayerKind::FullAttention) as f64
 }
 
@@ -1213,6 +1233,13 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     for g in gemv.iter().filter(|g| g.fp4.is_none() && g.smem_bytes > t.smem_per_block_optin) {
         notes.push(format!("gemv {} (K={}) needs {} B of shared memory for its activation vector, above the {} B per-block limit; it is not generated until a non-staged GEMV variant exists", g.linear, g.k, g.smem_bytes, t.smem_per_block_optin));
     }
+    if let Some(h) = &m.hybrid {
+        let q = &h.qsa;
+        let (smem, limit) = (qsa_select_smem_bytes(q.indexer_heads, q.indexer_head_dim, q.budget / q.compress_ratio.max(1)), STATIC_SMEM_LIMIT.min(t.smem_per_block_optin));
+        if smem > limit {
+            notes.push(format!("qsa_index_select needs {smem} B of static shared memory, above the {limit} B per-block limit; the QSA indexer stays planned"));
+        }
+    }
     let mut gemm = vec![];
     if m.hybrid.is_some() {
         notes.push("prefill GEMM tiles are not planned for this model yet (MXFP8 and NVFP4 prefill arrive with milestone M7)".into());
@@ -1269,7 +1296,8 @@ pub fn decode_ceiling_over(m: &ModelSpec, t: &Target, prefill_tokens: u32, from:
 
 /// The QSA indexer plan of a hybrid model, or None when its shapes are outside what the generated
 /// kernels cover: one 128-wide key head, a head of 128, a budget that divides into at most 1,024
-/// groups, and a partial rotary dimension that is even and fits the head.
+/// groups, a partial rotary dimension that is even and fits the head, and a select kernel whose
+/// static shared memory fits both the CUDA static limit and the target's per-block limit.
 pub fn plan_qsa_indexer(m: &ModelSpec, h: &Hybrid, t: &Target) -> Option<QsaIndexerPlan> {
     let q = &h.qsa;
     let rotary_dim = (m.head_dim as f64 * h.mrope.partial_rotary_factor).round() as u32;
@@ -1277,6 +1305,8 @@ pub fn plan_qsa_indexer(m: &ModelSpec, h: &Hybrid, t: &Target) -> Option<QsaInde
     let ok = q.indexer_kv_heads == 1 && q.indexer_head_dim == 128 && q.indexer_heads >= 1 && q.compress_ratio >= 1
         && q.budget.is_multiple_of(q.compress_ratio) && (1..=1024).contains(&group_budget)
         && rotary_dim.is_multiple_of(2) && (2..=q.indexer_head_dim).contains(&rotary_dim) && m.max_pos >= q.compress_ratio;
+    let select_smem_bytes = qsa_select_smem_bytes(q.indexer_heads, q.indexer_head_dim, group_budget);
+    let ok = ok && select_smem_bytes <= STATIC_SMEM_LIMIT.min(t.smem_per_block_optin);
     ok.then(|| QsaIndexerPlan {
         heads: q.indexer_heads,
         head_dim: q.indexer_head_dim,
@@ -1287,5 +1317,6 @@ pub fn plan_qsa_indexer(m: &ModelSpec, h: &Hybrid, t: &Target) -> Option<QsaInde
         max_groups: m.max_pos / q.compress_ratio,
         score_ctas: 2 * t.sm_count,
         threads: 256,
+        select_smem_bytes,
     })
 }

@@ -1,6 +1,6 @@
 //! `qsa`: the CPU reference of the QSA indexer, against the semantics of b12x's
 //! `score_select_reference` and `stream_compress_reference`.
-use sparkforge::qsa::{compress, eligible, gemma_rmsnorm, inv_freq, prepare_query, rope, score_order, scores, select};
+use sparkforge::qsa::{compress, eligible, gemma_rmsnorm, inv_freq, pool, prepare_query, rope, score_order, scores, select};
 use sparkforge::reference::{bf2f, f2bf};
 
 #[test]
@@ -79,4 +79,37 @@ fn a_group_is_the_mean_of_its_raw_keys_normalized_and_rotated_at_its_first_posit
     let p = prepare_query(&q, d, &w, 1e-6, 3, &inv);
     let h1: Vec<f64> = q[d..].iter().map(|&v| bf2f(v) as f64).collect();
     assert_eq!(p[d..], rope(&gemma_rmsnorm(&h1, &w, 1e-6), 3, &inv)[..]);
+}
+
+#[test]
+fn pooling_is_the_f32_mean_in_position_order_with_subnormals_kept() {
+    // One coordinate of four raw keys holds 1, 2^-24, -1, 0: in f32, 1 + 2^-24 rounds to 1 (a tie,
+    // to even), so the mean is 0; an f64 sum would keep 2^-26.
+    let tiny = f2bf(2f32.powi(-24));
+    let keys: Vec<Vec<u16>> = [f2bf(1.0), tiny, f2bf(-1.0), f2bf(0.0)].iter().map(|&v| vec![v, f2bf(0.5)]).collect();
+    let refs: Vec<&[u16]> = keys.iter().map(|k| k.as_slice()).collect();
+    let pooled = pool(&refs);
+    assert_eq!((bf2f(pooled[0]), bf2f(pooled[1])), (0.0, 0.5));
+    // With every other coordinate and both norm weights zero, the representative is all zero (an
+    // f64 mean would normalize 2^-26 into a nonzero value).
+    let zeros: Vec<Vec<u16>> = [f2bf(1.0), tiny, f2bf(-1.0), f2bf(0.0)].iter().map(|&v| vec![v, 0]).collect();
+    let zrefs: Vec<&[u16]> = zeros.iter().map(|k| k.as_slice()).collect();
+    let rep = compress(&zrefs, &[0, 0], 1e-6, 0, &inv_freq(1e7, 2));
+    assert!(rep.iter().all(|&v| bf2f(v) == 0.0), "{rep:?}");
+    // A subnormal key survives: 2^-130 / 4 = 2^-132, still a bf16 subnormal (fast-math would flush it).
+    let sub: Vec<Vec<u16>> = [f2bf(2f32.powi(-130)), 0, 0, 0].iter().map(|&v| vec![v]).collect();
+    let srefs: Vec<&[u16]> = sub.iter().map(|k| k.as_slice()).collect();
+    assert_eq!(bf2f(pool(&srefs)[0]), 2f32.powi(-132));
+}
+
+#[test]
+fn a_nan_key_component_scores_nan_and_wins_the_selection() {
+    // One head of 4; group 0 scores 2 / sqrt(4) = 1, group 1 has a NaN where the query is nonzero.
+    let q = [f2bf(2.0), f2bf(0.0), f2bf(0.0), f2bf(0.0)];
+    let keys = [f2bf(1.0), 0, 0, 0, f2bf(f32::NAN), 0, 0, 0];
+    let s = scores(&q, &keys, 4);
+    assert!(s[0] == 1.0 && s[1].is_nan(), "{s:?}");
+    let s32: Vec<f32> = s.iter().map(|&v| v as f32).collect();
+    // pos 7: both groups complete; a budget of 1 keeps the NaN group.
+    assert_eq!(select(&s32, 7, 4, 1, 7)[..4], [4, 5, 6, 7]);
 }

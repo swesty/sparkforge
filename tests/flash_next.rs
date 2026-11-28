@@ -65,10 +65,11 @@ fn flash_next_decode_bytes_match_the_checkpoint_headers() {
     // Context-free decode bytes per token from the safetensors headers: 7,338 MB.
     let free = p.budget.decode_bytes_per_token_ctx_free_gb.unwrap();
     assert!(close(free, 7.338, 0.01), "{free}");
-    // At 32K: plus FP8 KV for 2,051 selected positions and the scan of the bf16 indexer keys
-    // (8,192 groups of 128 x 2 bytes), in 12 layers.
+    // At 32K: plus FP8 KV for the 2,048 selected positions (512 groups of 4; no trailing tokens, and
+    // the 3 padding entries read nothing) and the scan of the bf16 indexer keys (8,192 groups of
+    // 128 x 2 bytes), in 12 layers.
     let ctx_mb = (p.budget.decode_bytes_per_token_gb - free) * 1e3;
-    assert!(close(ctx_mb, 2051.0 * 1024.0 * 12.0 / 1e6 + 8192.0 * 256.0 * 12.0 / 1e6, 0.001), "{ctx_mb}");
+    assert!(close(ctx_mb, 2048.0 * 1024.0 * 12.0 / 1e6 + 8192.0 * 256.0 * 12.0 / 1e6, 1e-9), "{ctx_mb}");
     // Per-group figures from the headers, in MB per token.
     let g = plan::bytes_by_group(&p);
     let mb = |name: &str| g.iter().find(|(k, _)| *k == name).map(|(_, b)| b / 1e6).unwrap();
@@ -1115,4 +1116,43 @@ fn flash_next_expert_gemvs_get_split_k_plans() {
     // Only the NVFP4 experts get the FP4 GEMV; the MXFP8 and BF16 linears do not.
     assert!(p.gemv.iter().filter(|g| g.fp4.is_some()).all(|g| g.linear.starts_with("expert_")), "{:?}",
         p.gemv.iter().filter(|g| g.fp4.is_some()).map(|g| &g.linear).collect::<Vec<_>>());
+}
+
+#[test]
+fn the_context_estimate_counts_only_completed_groups_and_the_positions_selected() {
+    let s = spec_of(&raw()).unwrap();
+    let h = s.hybrid.as_ref().unwrap();
+    // Per layer: 1,024 bytes of FP8 K and V per gathered token, 256 bytes per scanned group; 12 layers.
+    let want = |tokens: f64, groups: f64| (tokens * 1024.0 + groups * 256.0) * 12.0;
+    // Context 3: no completed group, so no scan; the 3 trailing tokens are gathered.
+    assert_eq!(plan::hybrid_ctx_bytes(&s, h, 3), want(3.0, 0.0));
+    // Context 5: one completed group (not two), and its 4 tokens plus token 4.
+    assert_eq!(plan::hybrid_ctx_bytes(&s, h, 5), want(5.0, 1.0));
+    // Aligned above the budget: 512 groups of 4 and no trailing tokens.
+    assert_eq!(plan::hybrid_ctx_bytes(&s, h, 32768), want(2048.0, 8192.0));
+    // Unaligned: the 3 trailing tokens are real positions now.
+    assert_eq!(plan::hybrid_ctx_bytes(&s, h, 32771), want(2051.0, 8192.0));
+}
+
+#[test]
+fn the_indexer_stays_planned_when_its_select_kernel_does_not_fit_shared_memory() {
+    let s = spec_of(&raw()).unwrap();
+    // 4 heads x 128 x 4 B of query, 4,096 x 8 B of candidate keys, a 512-key window, the histogram,
+    // info and flag: 39,956 B, under the 48 KiB static limit on GB10.
+    let qi = plan_of(&s).qsa_indexer.unwrap();
+    assert_eq!(qi.select_smem_bytes, 39_956);
+    // A target with 16 KiB per block keeps the indexer planned, says why, and emits neither kernel.
+    let mut small = GB10.clone();
+    small.smem_per_block_optin = 16 * 1024;
+    let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    assert!(p.qsa_indexer.is_none());
+    assert!(p.notes.iter().any(|n| n.contains("qsa_index_select needs 39956 B of static shared memory, above the 16384 B")), "{:#?}", p.notes);
+    let g = codegen::generate(&p);
+    assert!(!generated(&g).0.iter().any(|k| INDEXER.contains(k)));
+    assert!(g.kernels.iter().any(|k| k.entry == "qsa_indexer_score_topk" && k.status == "planned"));
+    // 24 index heads need 50,196 B, past the 48 KiB a block can declare statically, even on GB10.
+    let mut v = raw();
+    v["text_config"]["indexer_n_heads"] = json!(24);
+    let p = plan_of(&spec_of(&v).unwrap());
+    assert!(p.qsa_indexer.is_none(), "{:?}", p.qsa_indexer);
 }
