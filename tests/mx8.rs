@@ -1,7 +1,7 @@
 //! Host side of the MXFP8 decode GEMV check: decoders, operands, the reference and the timing copy
 //! count. The GPU half runs in `sparkforge verify` on a GB10.
 use sparkforge::fp4::{Rng, BF16_MAX};
-use sparkforge::mx8::{bench_copies, e4m3, scale_split, ue8m0, Operands, BENCH_MIN_COPIES, BF16_MIN_NORMAL, BLOCK, EDGE_SCALES, PROBE_ROW};
+use sparkforge::mx8::{bench_copies, bench_scales, e4m3, scale_split, ue8m0, Operands, BENCH_MIN_COPIES, BF16_MIN_NORMAL, BLOCK, EDGE_SCALES, PROBE_ROW};
 
 fn bf2f(v: u16) -> f32 {
     f32::from_bits((v as u32) << 16)
@@ -64,8 +64,8 @@ fn the_probes_have_the_references_the_kernel_must_return() {
     // Each edge scale alone against BF16 max: (2 - 2^-7) x 2^127 x 2^-127 and x 2^-126.
     assert_eq!((want[0].2, want[1].2), (1.9921875, 3.984375));
     assert!((want[2].2 - 448.0 * 2f64.powi(-120) * bf2f(BF16_MAX) as f64).abs() < 1e-6 * want[2].2);
-    assert_eq!((want[3].2, want[4].2), (8.0, 0.0));
-    assert_eq!(want.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true, false, true, true]);
+    assert_eq!((want[3].2, want[4].2, want[5].2, want[6].2), (8.0, 0.0, 2f64.powi(-126), 0.0));
+    assert_eq!(want.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true, false, true, true, true, true]);
     for (name, exact, v) in &want {
         if *exact {
             assert_eq!(*v as f32 as f64, *v, "{name}: exactly representable");
@@ -77,6 +77,10 @@ fn the_probes_have_the_references_the_kernel_must_return() {
     assert!((448.0 * small_s * big_x).is_finite() && (448.0 * big_x * small_s).is_infinite());
     let (tiny_x, big_s) = (2f32.powi(-126), 2f32.powi(127));
     assert!((4.0 * tiny_x * big_s) == 8.0 && (4.0 * big_s * tiny_x).is_infinite());
+    // One chunk's f32 sum overflowing before its terms cancel, and 2^-127 flushed under fast math.
+    let x126 = 2f32.powi(126);
+    assert!((2.0 * x126 + 2.0 * x126).is_infinite() && (2f64 * 2f64.powi(126)) * 2.0 - (2f64 * 2f64.powi(126)) * 2.0 == 0.0);
+    assert!(!(2f32.powi(-127)).is_normal());
     let chunk = 2f32 * big_s;
     assert!(chunk.is_infinite() && (chunk + -chunk).is_nan() && (2f64 * 2f64.powi(127)) - (2f64 * 2f64.powi(127)) == 0.0);
 }
@@ -90,6 +94,15 @@ fn a_one_block_gemv_covers_both_edge_scales_and_every_probe() {
     // Every probe sets up row 0 and fits in one 32-element block, so all run at N = 1, K = 32.
     for p in o.probes() {
         assert!(p.ops.reference(&p.x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>()).unwrap()[PROBE_ROW].is_finite(), "{}", p.name);
+    }
+}
+
+#[test]
+fn timed_scales_take_both_sides_of_the_split_in_every_warp_step() {
+    let s = bench_scales(4096);
+    for step in s.chunks(16) {
+        assert!(step.iter().any(|&e| e < 127) && step.iter().any(|&e| e >= 127), "{step:?}");
+        assert!(step.iter().all(|&e| (121..=128).contains(&e)), "real-checkpoint scales, never the tiny-scale path");
     }
 }
 

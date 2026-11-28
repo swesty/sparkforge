@@ -34,12 +34,14 @@ Byte e is split into `pre` for each weight and `after` for each 16-element sum (
 | 127–254 | 1 | 2^(e − 127) |
 | 255 | NaN | 1 |
 
-`part = fma(w * pre, x, part)` per weight, then `t = part * after` per chunk, added to an f32 sum when |t| < 2^100 and redone in f64 otherwise. The warp reduces in f32 unless some lane took the f64 path or holds a sum of 2^100 or more.
+`part = fma(w * pre, x, part)` per weight, then `t = part * after` per chunk. The chunk adds into an f32 sum when `after` is 1, or above 1 with |t| < 2^100. Every other chunk goes to an f64 sum, which has no flush-to-zero and range to 2^1023: a tiny scale (`after` < 1, where t may be an f32 subnormal), |t| of 2^100 or more, and a chunk whose f32 `part` is not finite, which is redone in f64 from the same decoded operands. The warp reduces in f32 unless some lane used the f64 sum or holds 2^100 or more. The split itself is branch-free (integer min/max and one select for NaN).
 
 - **Why the split:** neither fixed order is safe across the range (codex-review of #31).
   - Scaling after the dot product overflows f32 for a BF16-max activation (3.39e38) times a weight of 448, even when a scale of 2^-120 makes the true product small.
   - Scaling first overflows for weight 4 times 2^127, even when an activation of 2^-126 makes the true product 8.
   - The module is compiled with `--use_fast_math`, which flushes subnormals to zero, so scale byte 0x00 (2^-127) multiplied into a weight gave 0. A verify probe caught this on spark-5. `pre` ≥ 2^-117 keeps every E4M3 weight (≥ 2^-9) normal after the multiply. For e < 10 the true product is at most 448 x 2^-117 x 2^128 ≈ 2^20, so the larger `pre` cannot overflow.
+- **Why every tiny-scale chunk goes to f64:** at scale byte 0x00, two chunks of 2^-127 each are f32 subnormals, flushed to 0, while their sum 2^-126 is normal (codex-review cycle 3).
+- **Why an overflowed chunk is redone:** with activations of 2^126, weights 2, 2, -2, -2 in one chunk overflow the f32 sum at the second term although they cancel (codex-review cycle 3).
 - **Why f64 only on the rare path:** two chunks of ±2 at scale 2^127 overflow to opposite infinities in f32 and give NaN, although the true sum is 0. Carrying every chunk in f64 cost the small GEMVs about 20% (`shared_down` 187 to 150 GB/s); the f32 path with an f64 fallback costs about 5% on them and nothing measurable on the large ones.
 - **Remaining limit:** products below 2^-126 (a subnormal activation, for example) are flushed, as everywhere else in the fast-math module.
 
@@ -47,11 +49,12 @@ Byte e is split into `pre` for each weight and `after` for each 16-element sum (
 
 `gdn_in_proj` and `qsa_in_proj` are planned only when all four members share one format in every layer, and that format has no per-tensor scale (BF16 or MXFP8). An NVFP4 member's global scale would need its own row segment, and its 64-row tiling could be lost (q/k/v and z tile, 16,480 stacked rows do not); BF16 and MXFP8 members keep their K, so the fused GEMV has a kernel whenever they do. Otherwise the members stay separate classes, split by format as today. This mirrors `shared_gate_up`. A per-layer partial fusion would need two shapes of the same op and a loader that stacks some layers but not others; that complexity buys nothing for the reference checkpoint.
 
-### 5. Timing rotates at least 8 copies
+### 5. Timing rotates at least 8 copies, with real scales
 
 `verify --bench` rotates MXFP8 weights through max(8, ceil(3 x L2 / bytes)) copies.
 
 - **Why:** with 2 copies of a 43.5 MB matrix (what the 3 x L2 rule gives), the prototype read 270–280 GB/s, and with 1 copy 280. That is above the BF16 GEMV's 245–251 GB/s and at GB10's nominal 273 GB/s, so part of the matrix was still in L2. With 8 or 16 copies the result settles at 247–264 GB/s.
+- **Scale bytes:** timed scales are 121..128 repeating (`mx8::bench_scales`), the range of the random operands and of real checkpoints, so each warp step reads scales on both sides of the split. Zero bytes, as first used, timed only the tiny-scale path: the cycle-2 kernel read 262 GB/s on `gdn_in_proj` with zero scales against 244–248 with real ones.
 - **Scope:** BF16 and NVFP4 timing are unchanged here. Whether their dense 3 x L2 rotation over-reports in the same way is not checked by this change.
 
 ## Risks

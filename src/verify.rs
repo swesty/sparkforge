@@ -916,10 +916,13 @@ impl Ctx<'_> {
         }
         let (wb, sb) = (n * kk, n * kk / crate::mx8::BLOCK);
         let us = if self.o.bench {
-            // Weights are zero: the time does not depend on them.
+            // Weights are zero (the time does not depend on them); scales take both sides of the
+            // kernel's split at 1 in every warp step (`mx8::bench_scales`), not the tiny-scale path
+            // that zero bytes would time.
             let copies = bench_copies(wb + sb, self.p.target.l2_bytes as usize);
-            let (bw, bs) = (s.alloc_zeros::<u8>(copies * wb)?, s.alloc_zeros::<u8>(copies * sb)?);
-            case += &format!(", {copies} copies timed");
+            let bw = s.alloc_zeros::<u8>(copies * wb)?;
+            let bs = s.memcpy_stod(&crate::mx8::bench_scales(copies * sb))?;
+            case += &format!(", {copies} copies timed with scales 2^-6..2^1");
             Some(time_us(&s, 30.max(copies as u32), |i| {
                 let c = i as usize % copies;
                 let (w, sc) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));

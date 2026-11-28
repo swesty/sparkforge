@@ -14,15 +14,15 @@ Each generated MXFP8 GEMV SHALL be checked on checkpoint-format bytes: E4M3 weig
 
 ### Requirement: MXFP8 GEMVs are probed at the edges of the f32 range
 
-Each generated MXFP8 GEMV SHALL be launched on five probes of row 0 with activations zero except where the probe sets them: weight 1 with each edge scale alone against 3.39e38 (1.9921875, 3.984375); weight 448, scale 2^-120 against 3.39e38; weight 4, scale 2^127 against 2^-126 (8); and weights +1, +1, -1, -1 at K 0, 1, 16, 17 with scale 2^127 (0). Outputs SHALL equal exact references and be within 1/256 otherwise.
+Each generated MXFP8 GEMV SHALL be launched on seven probes of row 0, within one scale block, with activations zero except where the probe sets them: the six scenarios of kernel-codegen "MXFP8 block scales are applied where f32 cannot overflow or flush early" and weight 1 with scale byte 0x01 against 3.39e38 (3.984375). Outputs SHALL equal the reference exactly where BF16 represents it, and be within 1/256 otherwise.
 
 #### Scenario: Flash Next probes
 - **WHEN** `verify` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
-- **THEN** every MXFP8 GEMV reports all five probes ok, including at N = 1 because they use row 0 within one scale block
+- **THEN** every MXFP8 GEMV reports all seven probes ok, including at N = 1 because they use row 0 within one scale block
 
 ### Requirement: MXFP8 GEMVs are timed over at least eight weight copies
 
-With `--bench`, an MXFP8 GEMV SHALL rotate through max(8, ceil(3 x L2 / bytes)) weight copies, where bytes counts weights and scales, and SHALL report GB/s over those bytes.
+With `--bench`, an MXFP8 GEMV SHALL rotate through max(8, ceil(3 x L2 / bytes)) weight copies, where bytes counts weights and scales, with scale bytes 121 to 128 repeating so every warp step reads scales on both sides of 1, and SHALL report GB/s over those bytes.
 
 #### Scenario: Fused GDN projection
 - **WHEN** `verify --bench` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10

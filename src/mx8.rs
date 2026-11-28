@@ -47,6 +47,12 @@ pub fn scale_split(e: u8) -> (f32, f32) {
     }
 }
 
+/// Scale bytes `verify --bench` times with: 121..=128 repeating (2^-6..2^1), so the 16 bytes a warp
+/// reads per step, and every row, hold scales on both sides of the kernel's split at 1.
+pub fn bench_scales(len: usize) -> Vec<u8> {
+    (0..len).map(|i| 121 + (i % 8) as u8).collect()
+}
+
 /// Weight copies `verify --bench` rotates through for a GEMV of `bytes_one` weight and scale bytes:
 /// at least `BENCH_MIN_COPIES`, and enough to make 3 x L2.
 pub fn bench_copies(bytes_one: usize, l2: usize) -> usize {
@@ -114,7 +120,11 @@ impl Operands {
     ///   fit in f32;
     /// - weights +1, +1, -1, -1 at K 0, 1, 16, 17 with scale 2^127 and activations 1 there: the two
     ///   16-element chunks scale to +2^128 and -2^128, which overflow f32, but the output is
-    ///   exactly 0.
+    ///   exactly 0;
+    /// - weights 1 at K 0 and 16 with scale 2^-127 (0x00) and activations 1 there: each chunk scales
+    ///   to 2^-127, an f32 subnormal that fast math flushes, but the output is exactly 2^-126;
+    /// - weights 2, 2, -2, -2 at K 0..=3 with scale 1 and activations 2^126 there: the f32 sum of one
+    ///   chunk reaches 2^128 and overflows before the -2 terms, but the output is exactly 0.
     pub fn probes(&self) -> Vec<Probe> {
         let probe = |name: &'static str, exact: bool, s: u8, wx: &[(usize, u8, u16)]| {
             let mut o = self.clone();
@@ -129,6 +139,9 @@ impl Operands {
         const ONE: u8 = 0x38;
         const MINUS_ONE: u8 = 0xb8;
         const BF16_ONE: u16 = 0x3f80;
+        const TWO: u8 = 0x40;
+        const MINUS_TWO: u8 = 0xc0;
+        const BF16_2P126: u16 = 0x7e80;
         let max = crate::fp4::BF16_MAX;
         vec![
             probe("scale 0x00 alone", true, EDGE_SCALES[0], &[(0, ONE, max)]),
@@ -136,6 +149,8 @@ impl Operands {
             probe("BF16-max activation x scale 2^-120", false, 0x07, &[(0, 0x7e, max)]),
             probe("scale 2^127 x activation 2^-126", true, 0xfe, &[(0, 0x48, BF16_MIN_NORMAL)]),
             probe("chunks of +-2^128 cancel", true, 0xfe, &[(0, ONE, BF16_ONE), (1, ONE, BF16_ONE), (16, MINUS_ONE, BF16_ONE), (17, MINUS_ONE, BF16_ONE)]),
+            probe("subnormal chunks sum to 2^-126", true, EDGE_SCALES[0], &[(0, ONE, BF16_ONE), (16, ONE, BF16_ONE)]),
+            probe("a chunk overflowing f32 cancels", true, 0x7f, &[(0, TWO, BF16_2P126), (1, TWO, BF16_2P126), (2, MINUS_TWO, BF16_2P126), (3, MINUS_TWO, BF16_2P126)]),
         ]
     }
 

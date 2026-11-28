@@ -39,3 +39,10 @@
 - [x] 7.1 `fp:021d94e1bdc4`: fuse only formats without per-tensor scales (BF16, MXFP8). Verify: `tests/flash_next.rs` with all four sparse-attention projections NVFP4 keeps them separate with their own NVFP4 GEMVs (failed before the fix); the all-NVFP4 GDN test still keeps `gemv_gdn_in_proj_qkv` and `gemv_gdn_in_proj_z`.
 - [x] 7.2 `fp:e26276343fcd`: carry a chunk whose scaled sum reaches 2^100 or is not finite in f64, and reduce the warp in f64 when any lane did. Verify on spark-5: the cancelling probe returns 0 on every MXFP8 GEMV.
 - [x] 7.3 `fp:b587cfc62c60`: probe each edge scale alone. Verify on spark-5: the probes found scale byte 0x00 flushed to zero under `--use_fast_math`; after splitting each scale (design decision 3) every MXFP8 GEMV returns 1.9921875 and 3.984375 exactly, and `tests/mx8.rs` checks the split for every byte.
+
+## 8. codex-review cycle 3 (#31)
+
+- [x] 8.1 `fp:b6ef4b7f8c94`: carry every chunk whose sum factor is below 1 in f64, so subnormal chunk sums survive flush-to-zero. Verify on spark-5: the probe weights 1 at K 0 and 16 with scale 0x00 returns exactly 2^-126 on every MXFP8 GEMV.
+- [x] 8.2 `fp:c611b209657c`: redo a chunk in f64 from its operands when its f32 sum is not finite. Verify on spark-5: the probe 2, 2, -2, -2 x 2^126 in one chunk returns exactly 0.
+- [x] 8.3 `fp:2948d8baafad`: time with scale bytes 121..128 repeating (`mx8::bench_scales`). Verify: `tests/mx8.rs` checks every 16-byte warp step holds both sides of 1; spark-5 numbers re-measured (`gdn_in_proj` 246-248 GB/s, against 262 with zero scales).
+- [x] 8.4 Rebase on main after the runtime hardening merged (#30): read the stream through `Engine::stream()`. Verify: `cargo check --features cuda` and CI `verify`.
