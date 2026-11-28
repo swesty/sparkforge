@@ -204,8 +204,76 @@ pub enum MoePath {
     /// `moe_down` (grouped down with the weighted combine), three launches with the router.
     Bf16Fused,
     /// The grouped NVFP4 routed GEMVs and the MXFP8 shared-expert GEMVs, `silu_mul` over every slot,
-    /// then `moe_combine` (weighted sum plus the sigmoid-gated shared expert): seven launches.
+    /// then `moe_combine` (weighted sum plus the sigmoid-gated shared expert): seven launches. The
+    /// fallback for a mixed layer whose width is not whole 64-row tiles.
     Composed,
+    /// Fusion F9 of the same layer: `moe_mixed_gate_up` (routed NVFP4 and shared MXFP8 gate/up with
+    /// SiLU in the epilogue, plus the shared gate's sigmoid) and `moe_mixed_down` (routed and shared
+    /// down with the weighted combine in the last arrival's reduce): three launches with the router.
+    MixedFused,
+}
+
+/// Launch geometry of an F9 layer (kernel-codegen `moe_mixed_gate_up`, `moe_mixed_down`). Each grid
+/// holds the routed CTAs first, then the shared expert's; every CTA has 8 warps.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MoeMixedPlan {
+    /// Gate/up: K splits of the routed (gate, up) tile pairs, and K tiles per split (the last
+    /// possibly fewer). Routed warps: splits x topk x inter/64, one tile pair each.
+    pub gu_splits: u32,
+    pub gu_kt_per_split: u32,
+    pub gu_routed_ctas: u32,
+    /// One warp per shared (gate, up) row pair, plus one for the shared gate's sigmoid.
+    pub gu_shared_ctas: u32,
+    /// Down: K splits of the routed 64-row tiles, K tiles per split, and the routed CTAs (splits x
+    /// topk x hidden/64 warps).
+    pub dn_splits: u32,
+    pub dn_kt_per_split: u32,
+    pub dn_routed_ctas: u32,
+    /// One warp per shared down row: hidden/8 CTAs, 8 per 64-row tile.
+    pub dn_shared_ctas: u32,
+    /// f32 gate/up split partials (`topk x splits x 2 inter`, 0 with one split) and u32 counters
+    /// (`topk x inter/64`, 0 with one split).
+    pub gu_workspace_bytes: u64,
+    pub gu_counter_bytes: u64,
+    /// f32 down partials (`(topk x splits + 1) x hidden`, the shared rows last) and u32 counters
+    /// (`hidden/64`).
+    pub dn_workspace_bytes: u64,
+    pub dn_counter_bytes: u64,
+}
+
+/// K splits and K tiles per split for `units` warps over `k_tiles` 16-element K tiles: enough
+/// splits that about `FP4_WARPS_PER_SM` warps per SM stream weights, with at least 4 K tiles each
+/// (the NVFP4 GEMV's knee, without its one-wave cap: the shared expert's CTAs follow the routed ones
+/// in the same grid and fill the tail).
+fn knee_splits(units: u32, k_tiles: u32, t: &Target) -> (u32, u32) {
+    let knee = (FP4_WARPS_PER_SM * t.sm_count).div_ceil(units.max(1));
+    let per = k_tiles.div_ceil(knee.min(k_tiles / 4).max(1));
+    (k_tiles.div_ceil(per), per)
+}
+
+/// The F9 geometry of a mixed layer of `topk` routed experts and a shared expert, both `inter`
+/// wide, at `hidden`. Requires inter and hidden to be multiples of 64.
+pub fn plan_moe_mixed(topk: u32, hidden: u32, inter: u32, t: &Target) -> MoeMixedPlan {
+    let warps = FP4_WARPS;
+    let (pairs, h_tiles) = (inter / FP4_TILE_N, hidden / FP4_TILE_N);
+    let (gu_splits, gu_kt_per_split) = knee_splits(topk * pairs, hidden / FP4_TILE_K, t);
+    let (dn_splits, dn_kt_per_split) = knee_splits(topk * h_tiles, inter / FP4_TILE_K, t);
+    let (gu_workspace_bytes, gu_counter_bytes) = if gu_splits > 1 {
+        (topk as u64 * gu_splits as u64 * 2 * inter as u64 * 4, topk as u64 * pairs as u64 * 4)
+    } else {
+        (0, 0)
+    };
+    MoeMixedPlan {
+        gu_splits, gu_kt_per_split,
+        gu_routed_ctas: (gu_splits * topk * pairs).div_ceil(warps),
+        gu_shared_ctas: (inter + 1).div_ceil(warps),
+        dn_splits, dn_kt_per_split,
+        dn_routed_ctas: (dn_splits * topk * h_tiles).div_ceil(warps),
+        dn_shared_ctas: hidden / warps,
+        gu_workspace_bytes, gu_counter_bytes,
+        dn_workspace_bytes: (topk as u64 * dn_splits as u64 + 1) * hidden as u64 * 4,
+        dn_counter_bytes: h_tiles as u64 * 4,
+    }
 }
 
 /// The MoE decode layer after the router: its path, slots (top-k, plus one for a shared expert)
@@ -220,19 +288,24 @@ pub struct MoeLayerPlan {
     pub inter: u32,
     pub shared: bool,
     pub warps: u32,
+    /// The F9 geometry, for a `MixedFused` layer only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixed: Option<MoeMixedPlan>,
 }
 
 /// The layer plan of an MoE model with a router plan: BF16 routed experts without a shared expert
 /// fuse into two launches; NVFP4 routed experts with an MXFP8 shared expert of the same width (and
-/// its BF16 one-row gate) compose from their GEMVs. Any other mix has none.
-pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: Option<&MoeRouterPlan>) -> Option<MoeLayerPlan> {
+/// its BF16 one-row gate) fuse into two launches (F9) when that width and hidden are whole 64-row
+/// tiles and the staged activation fits a block's shared memory, and otherwise compose from their
+/// GEMVs. Any other mix has none.
+pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: Option<&MoeRouterPlan>, t: &Target) -> Option<MoeLayerPlan> {
     let e = m.moe.as_ref()?;
     router?;
     let lin = |n: &str| ls.iter().find(|l| l.name == n);
     let g = |n: &str| gemv.iter().find(|g| g.linear == n);
     let (gu, dn) = (lin("expert_gate_up")?, lin("expert_down")?);
     let base = |path, shared| MoeLayerPlan { path, topk: e.experts_per_tok, slots: e.experts_per_tok + u32::from(shared), hidden: m.hidden,
-        inter: e.expert_intermediate, shared, warps: 8 };
+        inter: e.expert_intermediate, shared, warps: 8, mixed: None };
     if gu.format == WeightFormat::Bf16 && dn.format == WeightFormat::Bf16 && e.shared_intermediate == 0 && m.hidden.is_multiple_of(8) && e.expert_intermediate.is_multiple_of(8) {
         return Some(base(MoePath::Bf16Fused, false));
     }
@@ -241,7 +314,16 @@ pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: O
     let gate = lin("shared_expert_gate").is_some_and(|l| l.format == WeightFormat::Bf16 && l.n == 1);
     (grouped("expert_gate_up") && grouped("expert_down") && mx8("shared_gate_up") && mx8("shared_down") && gate
         && e.shared_intermediate == e.expert_intermediate && m.hidden.is_multiple_of(8) && e.expert_intermediate.is_multiple_of(8))
-        .then(|| base(MoePath::Composed, true))
+        .then(|| {
+            let (h, i) = (m.hidden, e.expert_intermediate);
+            // The gate/up launch stages x (2 x hidden bytes) and the down launch the shared
+            // activation (2 x inter bytes) in dynamic shared memory.
+            if h.is_multiple_of(FP4_TILE_N) && i.is_multiple_of(FP4_TILE_N) && 2 * h.max(i) <= t.smem_per_block_optin {
+                MoeLayerPlan { mixed: Some(plan_moe_mixed(e.experts_per_tok, h, i, t)), ..base(MoePath::MixedFused, true) }
+            } else {
+                base(MoePath::Composed, true)
+            }
+        })
 }
 
 /// The router plan of an MoE model whose router is a BF16 linear the kernel covers: hidden a
@@ -1207,7 +1289,7 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     let mut gemv: Vec<GemvPlan> = ls.iter().map(gemv_of).collect();
     gemv.push(gemv_of(&lm));
     let moe_router = plan_moe_router(m, &ls);
-    let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref());
+    let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref(), t);
     if let Some(h) = &m.hybrid {
         let names = |f: &dyn Fn(&GemvPlan) -> bool| -> Vec<String> { gemv.iter().filter(|g| f(g)).map(|g| format!("gemv_{}", g.linear)).collect() };
         let (fp4, mx8, hc) = (names(&|g| g.fp4.is_some()), names(&|g| g.mxfp8 && g.smem_bytes <= t.smem_per_block_optin), names(&|g| g.hc.is_some()));
@@ -1215,8 +1297,11 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
         if !fp4.is_empty() { generated.push(format!("the NVFP4 GEMVs {}", fp4.join(", "))); }
         if !mx8.is_empty() { generated.push(format!("the MXFP8 GEMVs {}", mx8.join(", "))); }
         if moe_router.is_some() {
-            let composed = moe_layer.as_ref().is_some_and(|l| l.path == MoePath::Composed);
-            generated.push(if composed { "the MoE kernels moe_router, silu_mul, moe_combine".into() } else { "the MoE router moe_router".into() });
+            generated.push(match moe_layer.as_ref().map(|l| l.path) {
+                Some(MoePath::Composed) => "the MoE kernels moe_router, silu_mul, moe_combine".into(),
+                Some(MoePath::MixedFused) => "the MoE kernels moe_router, moe_mixed_gate_up, moe_mixed_down".into(),
+                _ => "the MoE router moe_router".into(),
+            });
         }
         if plan_qsa_indexer(m, h, t).is_some() { generated.push("the QSA indexer kernels qsa_index_prep, qsa_index_select".into()); }
         if !hc.is_empty() { generated.push(format!("the HyperConnection kernels {}", hc.join(", "))); }
