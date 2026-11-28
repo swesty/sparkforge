@@ -26,11 +26,15 @@ Each generated MXFP8 GEMV SHALL be probed on row 0 with activations zero except 
 
 ### Requirement: MXFP8 GEMVs are timed over at least eight weight copies
 
-With `--bench`, an MXFP8 GEMV SHALL rotate through max(8, ceil(3 x L2 / bytes)) weight copies, where bytes counts weights and scales, with scale bytes 121 to 128 repeating so every warp step reads scales on both sides of 1, and SHALL report GB/s over those bytes.
+With `--bench`, an MXFP8 GEMV SHALL rotate through max(8, ceil(3 x L2 / bytes)) weight copies, at most 1,024, where bytes counts weights and scales, with scale bytes 121 to 128 repeating so every warp step reads scales on both sides of 1, and SHALL report GB/s over those bytes.
 
 #### Scenario: Fused GDN projection
 - **WHEN** `verify --bench` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
 - **THEN** `gemv_gdn_in_proj` (43.5 MB) rotates 8 copies and reports at least 225 GB/s
+
+#### Scenario: Launch-bound GEMV
+- **WHEN** an MXFP8 GEMV is too small for 1,024 copies to reach 3 x L2 (N = 1, K = 32, for example)
+- **THEN** it rotates 1,024 copies, and its row says it is L2-resident and launch-bound, not a DRAM figure
 
 ## MODIFIED Requirements
 

@@ -56,6 +56,14 @@ The GEMV's f32 arithmetic SHALL keep subnormals although the module is compiled 
 - **WHEN** a row's first 32 weights are 1 with scale byte 0x00 against activations of 1/16
 - **THEN** its output is exactly 2^-126
 
+### Requirement: MXFP8 GEMV accuracy is that of f32 accumulation
+
+An MXFP8 GEMV SHALL be accurate to f32 accumulation of the scaled products: its error is bounded by f32 rounding relative to the sum of their magnitudes, as for the BF16 and NVFP4 GEMVs. Cancellation below that bound, within a chunk or between partial sums of very different size, SHALL NOT be required to survive; the f64 path exists to avoid overflow and flush-to-zero, not to add precision.
+
+#### Scenario: Cancellation below f32 rounding
+- **WHEN** a chunk holds 1, 2^-25 and -1 times scale 2^127
+- **THEN** the output may be 0 rather than the exact 2^102, as an f32 dot product of 1, 2^-25 and -1 is 0 at scale 1
+
 ### Requirement: MXFP8 weights never reach the BF16 GEMV
 
 A GEMV whose linear is stored as MXFP8 SHALL use the MXFP8 GEMV whatever its name, `lm_head` included, and SHALL be `planned` with no source when it has no MXFP8 plan or its staged activation exceeds the per-block shared-memory limit.

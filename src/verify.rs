@@ -928,6 +928,9 @@ impl Ctx<'_> {
             let bw = s.alloc_zeros::<u8>(copies * wb)?;
             let bs = s.memcpy_stod(&crate::mx8::bench_scales(copies * sb))?;
             case += &format!(", {copies} copies timed with scales 2^-6..2^1");
+            if !crate::mx8::bench_dram(wb + sb, self.p.target.l2_bytes as usize) {
+                case += " (L2-resident, launch-bound: not a DRAM figure)";
+            }
             Some(time_us(&s, 30.max(copies as u32), |i| {
                 let c = i as usize % copies;
                 let (w, sc) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));

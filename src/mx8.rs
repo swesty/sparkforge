@@ -53,10 +53,20 @@ pub fn bench_scales(len: usize) -> Vec<u8> {
     (0..len).map(|i| 121 + (i % 8) as u8).collect()
 }
 
+/// Most weight copies MXFP8 timing rotates through, which also bounds its launches. A GEMV whose
+/// copies at this cap do not reach 3 x L2 (under about 74 KB on GB10) is launch-bound and partly
+/// L2-resident, and `bench_dram` says so instead of reporting a DRAM figure.
+pub const BENCH_MAX_COPIES: usize = 1024;
+
 /// Weight copies `verify --bench` rotates through for a GEMV of `bytes_one` weight and scale bytes:
-/// at least `BENCH_MIN_COPIES`, and enough to make 3 x L2.
+/// at least `BENCH_MIN_COPIES`, enough to make 3 x L2, and at most `BENCH_MAX_COPIES`.
 pub fn bench_copies(bytes_one: usize, l2: usize) -> usize {
-    (3 * l2).div_ceil(bytes_one.max(1)).max(BENCH_MIN_COPIES)
+    (3 * l2).div_ceil(bytes_one.max(1)).clamp(BENCH_MIN_COPIES, BENCH_MAX_COPIES)
+}
+
+/// Whether `bench_copies` rotates enough bytes (3 x L2) for the timing to measure DRAM.
+pub fn bench_dram(bytes_one: usize, l2: usize) -> bool {
+    bench_copies(bytes_one, l2) * bytes_one >= 3 * l2
 }
 
 /// One probe of `Operands::probes`.

@@ -65,6 +65,19 @@ The kernel stages x with 16-byte loads and reads W rows with 16-byte loads, so W
 
 A probe holds only row 0 (K weight bytes, K/32 scale bytes, K activations). `verify` uploads the random operands once and copies each probe's row over row 0 before its launch, so a tied 128,256 x 4,096 head costs about 4 KB per probe instead of a 525 MB clone (codex-review cycle 5).
 
+### 8. Accuracy contract: f32 accumulation
+
+The GEMV's error is that of f32 accumulation of the scaled products, bounded by f32 rounding relative to the sum of their magnitudes, as for the BF16 and NVFP4 GEMVs. The f64 path keeps sums from overflowing or flushing; it does not promise to recover cancellation below f32 rounding. Two codex-review cycle-7 findings are of that kind and are not fixed:
+
+- 1, 2^-25 and -1 in one chunk at scale 2^127: f32 rounds the chunk to 0, while the exact answer is 2^102. At scale 1 the same terms give 0 in any f32 dot product, the BF16 GEMV included.
+- a lane adding 1 to 2^127 before the 2^127 terms cancel across lanes: the 1 is lost even in f64, and the reference keeps it only because its order happens to cancel the large terms first.
+
+Recovering either would need exact or compensated summation of every term, which would make the kernel compute-bound for no checkpoint that exists.
+
+### 9. Timing is capped at 1,024 copies
+
+`verify --bench` rotates at most 1,024 copies, which also bounds the launches. A GEMV too small for that to reach 3 x L2 (under about 74 KB on GB10) is reported as L2-resident and launch-bound instead of as a DRAM figure (codex-review cycle 7: N = 1, K = 32 asked for 2.3 million copies).
+
 ## Risks
 
 - **Register growth.** The generated kernel adds bounds checks and a NaN scale path. Mitigation: record its register count from the NVRTC log in the PR.

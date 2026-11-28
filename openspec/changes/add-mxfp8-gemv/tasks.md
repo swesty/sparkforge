@@ -63,3 +63,8 @@
 
 - [x] 11.1 `fp:cc72d14ff5fb` and `fp:5ad1a2b220af`: the cycle-5 findings again (two chunks per lane; probes cloning the matrix), fixed in 10.1 and 10.3.
 - [x] 11.2 `fp:3fa8590ef624`: every chunk that leaves the f32 path is redone in f64 from its decoded operands, so the scale cannot magnify the f32 rounding of its partial. Verify on spark-5: the probe +1, +1, -1 against 1, 2^-25, 1 at scale 2^127 returns exactly 2^102 on every MXFP8 GEMV; bandwidth unchanged (`shared_down` 183-184 GB/s after merging the two cold paths).
+
+## 12. codex-review cycle 7 (#31, on `148f0bf`)
+
+- [x] 12.1 `fp:2dac087dead1`: cap MXFP8 timing at 1,024 copies, and mark a GEMV whose copies do not reach 3 x L2 as launch-bound. Verify: `tests/mx8.rs` (N = 1, K = 32 gets 1,024 copies and is not a DRAM figure).
+- [x] 12.2 `fp:b87dd429174d` and `fp:64cf2f94368b`: not fixed; cancellation below f32 rounding is outside the accuracy contract (design decision 8, kernel-codegen "MXFP8 GEMV accuracy is that of f32 accumulation").

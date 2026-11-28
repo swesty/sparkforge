@@ -1,7 +1,7 @@
 //! Host side of the MXFP8 decode GEMV check: decoders, operands, the reference and the timing copy
 //! count. The GPU half runs in `sparkforge verify` on a GB10.
 use sparkforge::fp4::{Rng, BF16_MAX};
-use sparkforge::mx8::{bench_copies, bench_scales, e4m3, scale_split, ue8m0, Operands, BENCH_MIN_COPIES, BF16_MIN_NORMAL, BLOCK, EDGE_SCALES};
+use sparkforge::mx8::{bench_copies, bench_dram, bench_scales, BENCH_MAX_COPIES, e4m3, scale_split, ue8m0, Operands, BENCH_MIN_COPIES, BF16_MIN_NORMAL, BLOCK, EDGE_SCALES};
 
 fn bf2f(v: u16) -> f32 {
     f32::from_bits((v as u32) << 16)
@@ -136,4 +136,9 @@ fn timing_rotates_at_least_eight_copies_and_three_l2s() {
     assert_eq!(bench_copies(16480 * 2560 * 33 / 32, l2), BENCH_MIN_COPIES);
     // shared_down: 2560 x 640, 1.69 MB: 3 x L2 needs 45 copies.
     assert_eq!(bench_copies(2560 * 640 * 33 / 32, l2), 45);
+    assert!(bench_dram(2560 * 640 * 33 / 32, l2) && bench_dram(16480 * 2560 * 33 / 32, l2));
+    // N = 1, K = 32 (33 bytes; codex-review fp:2dac087dead1): 3 x L2 would be 2,287,803 copies and
+    // launches. The cap bounds both, and the timing is marked launch-bound.
+    assert_eq!(bench_copies(33, l2), BENCH_MAX_COPIES);
+    assert!(!bench_dram(33, l2));
 }
