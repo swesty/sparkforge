@@ -12,10 +12,14 @@ use std::sync::Arc;
 const DEFAULT_DYN_SMEM: u32 = 48 * 1024;
 
 pub struct Engine {
-    pub ctx: Arc<CudaContext>,
-    pub stream: Arc<CudaStream>,
-    pub module: Arc<CudaModule>,
-    pub funcs: HashMap<String, CudaFunction>,
+    /// SHA-256 of the source this engine compiled (`codegen::source_digest`): its functions are
+    /// that source's, whatever their names. Private, like `funcs`, so neither can be swapped.
+    digest: String,
+    /// The context the functions were loaded in; private so it can't be swapped for another.
+    ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
+    module: Arc<CudaModule>,
+    funcs: HashMap<String, CudaFunction>,
 }
 
 impl Engine {
@@ -46,6 +50,35 @@ impl Engine {
             funcs.insert(k.entry.clone(), f);
         }
         let stream = ctx.default_stream();
-        Ok(Self { ctx, stream, module, funcs })
+        Ok(Self { digest: crate::codegen::source_digest(src), ctx, stream, module, funcs })
+    }
+
+    /// The CUDA context the functions were loaded in.
+    pub fn ctx(&self) -> &Arc<CudaContext> {
+        &self.ctx
+    }
+    /// The context's default stream.
+    pub fn stream(&self) -> &Arc<CudaStream> {
+        &self.stream
+    }
+    /// The loaded module.
+    pub fn module(&self) -> &Arc<CudaModule> {
+        &self.module
+    }
+
+    /// The loaded function of a generated kernel.
+    pub fn func(&self, name: &str) -> Option<&CudaFunction> {
+        self.funcs.get(name)
+    }
+    /// Functions loaded.
+    pub fn len(&self) -> usize {
+        self.funcs.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.funcs.is_empty()
+    }
+    /// `codegen::source_digest` of the source compiled.
+    pub fn digest(&self) -> &str {
+        &self.digest
     }
 }

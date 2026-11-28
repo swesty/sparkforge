@@ -233,3 +233,40 @@ fn a_step_that_fails_partway_restores_every_slot_it_wrote() {
         assert_eq!((cache.k.clone(), cache.v.clone()), before, "failure at {at}: every slot is restored");
     }
 }
+
+#[test]
+fn the_checked_reference_cache_is_priced_for_the_whole_prompt() {
+    let m = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
+    // Llama 3.1 8B, an 8192-token prompt and `--check 1`: 32 layers x 8193 positions x 1024 x K and V.
+    assert_eq!(reference::check_cache_bytes(&m, 8192, 1), 2 * 32 * 8193 * 1024 * 2);
+    assert!(reference::check_cache_bytes(&m, 8192, 1) > 1 << 30);
+    assert_eq!(reference::check_cache_bytes(&m, 8192, 0), reference::kv_cache_bytes(&m, 32, 1));
+    // The price is what the cache allocates.
+    let t = tiny();
+    let mut c = KvCache::new(&t, 2, 37);
+    let elems: usize = c.k.iter().chain(&c.v).map(|b| b.len()).sum();
+    assert_eq!(reference::kv_cache_bytes(&t, 2, 37), elems as u64 * 2);
+    // Making a populated cache resident keeps every value.
+    c.fill_random(&t, 37, &mut Rng(7));
+    let before = (c.k.clone(), c.v.clone());
+    c.make_resident();
+    assert_eq!((c.k, c.v), before);
+}
+
+#[test]
+fn every_page_a_buffer_touches_is_touched() {
+    // 8192 bytes starting 16 bytes into a page cover three pages; the last holds only 16 bytes.
+    assert_eq!(reference::page_touch_offsets(4096 * 5 + 16, 8192), vec![0, 4080, 8176]);
+    // Page-aligned: exactly two.
+    assert_eq!(reference::page_touch_offsets(4096 * 5, 8192), vec![0, 4096]);
+    // Inside one page, and empty.
+    assert_eq!(reference::page_touch_offsets(4096 + 100, 10), vec![0]);
+    assert!(reference::page_touch_offsets(4096, 0).is_empty());
+    // Every offset is in the buffer and even (one u16 element), and no page is skipped.
+    for (addr, bytes) in [(4096 * 3 + 2, 4096 * 7), (4096 * 3 + 4094, 4096 * 2 + 2), (4096 * 9, 2)] {
+        let o = reference::page_touch_offsets(addr, bytes);
+        assert!(o.iter().all(|&x| x < bytes && x % 2 == 0), "{o:?}");
+        let pages: Vec<usize> = o.iter().map(|&x| (addr + x) / 4096).collect();
+        assert_eq!(pages, (addr / 4096..=(addr + bytes - 1) / 4096).collect::<Vec<_>>(), "{addr} {bytes}");
+    }
+}
