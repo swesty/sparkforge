@@ -200,19 +200,21 @@ measured before the guard:
 
 **QSA indexer** (`verify configs/qwen3.8-flash-next-nvfp4.json --bench`, spark-5, CUDA 13.0, 2026-11-28, with a vLLM
 engine resident; keys rotated through copies that don't fit in L2, as decode reads them from DRAM). Prep and every
-selection match the CPU reference: prep bitwise (error 0) at positions 0–7 and 262,136–262,143, and the selection
+selection match the CPU reference: at positions 0–7 and 262,136–262,143 the compressed keys bitwise and the queries
+within one bf16 rounding (worst 4.9e-3, where f32 and f64 normalization round a value differently), and the selection
 exactly, including ties planted at the threshold, at every context.
 
 | Context | Groups | `qsa_index_select` µs | Key scan |
 |---|---|---|---|
 | 1 | 0 | 4.1 | – |
 | 5 | 1 | 6.1 | – |
-| 2,051 | 512 | 12.7 | 128 KB |
-| 32,768 | 8,192 | 35.9 | 2 MB |
-| 262,144 | 65,536 | 115.0 | 16.8 MB |
+| 2,051 | 512 | 12.9 | 128 KB |
+| 32,768 | 8,192 | 33.4 | 2 MB |
+| 262,144 | 65,536 | 121.6 | 16.8 MB |
 
-`qsa_index_prep` takes 6.1 µs. At 262K the scoring scan runs at about 218 GB/s and the single-CTA select adds about
-38 µs; the first version (an 8-bit radix select straight over the scores) took 172.5 µs with the keys in L2.
+`qsa_index_prep` takes 6.1 µs. At 262K the launch moves the keys at about 138 GB/s overall. Its threshold search almost
+always catches K candidates in one gather pass (seeds 1–3 time 118–122 µs); a miss costs one more pass, about 20–30 µs.
+The first version (an 8-bit radix select straight over the scores) took 172.5 µs with the keys in L2.
 
 **Prefill GEMMs** (`verify --bench`, spark-5, CUDA 13.0, 2026-11-26, with a vLLM engine resident and idle; M = 2048):
 

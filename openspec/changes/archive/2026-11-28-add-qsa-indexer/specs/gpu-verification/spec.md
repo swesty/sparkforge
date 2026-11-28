@@ -6,7 +6,7 @@ For a plan with `qsa_indexer`, `verify` SHALL compare `qsa_index_prep` with the 
 
 #### Scenario: Flash Next on GB10
 - **WHEN** `verify configs/qwen3.8-flash-next-nvfp4.json --bench` runs on spark-5
-- **THEN** prep is bitwise and every selection exact; select takes 4.1, 6.1, 12.7, 35.9 and 115.0 µs at contexts 1, 5, 2,051, 32K and 262K, and prep 6.1 µs
+- **THEN** prep is within one bf16 rounding (keys bitwise) and every selection exact; select takes 4.1, 6.1, 12.9, 33.4 and 121.6 µs at contexts 1, 5, 2,051, 32K and 262K, and prep 6.1 µs
 
 #### Scenario: Mutations are caught
 - **WHEN** ties go to the higher id, or the last CTA doesn't reset the counter

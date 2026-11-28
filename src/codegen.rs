@@ -688,11 +688,12 @@ qsa_index_select(const bf16* __restrict__ q, const bf16* __restrict__ comp, cons
     __syncthreads();
     bitonic_sort(keys, SAMPLES);
     cand = keys + SAMPLES;
-    // Sample rank j from the top: about (j + 1) E / SAMPLES keys are at or above it. Aim for 1.5 K
-    // candidates; after a miss, scale the rank by target / count (the count grows about linearly
-    // with it), within the bounds the misses have set. Each try compacts as it counts.
+    // Sample rank j from the top: about (j + 1) E / SAMPLES keys are at or above it, with a wide
+    // spread for small j. The first try aims at 3 K candidates, so it almost never catches fewer than
+    // K; after a miss, the rank is scaled by 1.5 K / count (the count grows about linearly with it),
+    // within the bounds the misses have set. Each try compacts as it counts.
     const int target = 3 * K / 2;
-    int lo = 0, hi = SAMPLES - 1, j = min(SAMPLES - 1, (int)((long long)target * SAMPLES / E));
+    int lo = 0, hi = SAMPLES - 1, j = min(SAMPLES - 1, (int)((long long)3 * K * SAMPLES / E));
     bool found = false;
     for (int it = 0; it < 12 && lo <= hi; ++it) {
       const int c = gather(keys[SAMPLES - 1 - j], cand, CAND_MAX);

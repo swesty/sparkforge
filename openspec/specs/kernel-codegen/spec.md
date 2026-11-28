@@ -336,7 +336,7 @@ A GEMV whose linear is stored as MXFP8 SHALL use the MXFP8 GEMV whatever its nam
 
 #### Scenario: First and last positions
 - **WHEN** positions 0 to 7 and 262,136 to 262,143 run in order
-- **THEN** every query and the four compressed groups equal the CPU reference bitwise
+- **THEN** the four compressed groups equal the CPU reference bitwise and every query is within one bf16 rounding of it
 
 ### Requirement: The QSA indexer selects the best groups exactly
 
