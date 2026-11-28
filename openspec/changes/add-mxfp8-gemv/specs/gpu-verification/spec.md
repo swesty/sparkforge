@@ -18,11 +18,11 @@ Each generated MXFP8 GEMV SHALL be probed on row 0 with activations zero except 
 
 #### Scenario: Flash Next probes
 - **WHEN** `verify` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
-- **THEN** every MXFP8 GEMV reports all eleven probes ok (every shape has K of at least 640)
+- **THEN** every MXFP8 GEMV reports all twelve probes ok (every shape has K of at least 640)
 
 #### Scenario: One scale block
 - **WHEN** an MXFP8 GEMV has N = 1 and K = 32
-- **THEN** the ten probes that fit one scale block run on row 0
+- **THEN** the eleven probes that fit one scale block run on row 0
 
 ### Requirement: MXFP8 GEMVs are timed over at least eight weight copies
 

@@ -65,9 +65,10 @@ fn the_probes_have_the_references_the_kernel_must_return() {
     assert_eq!((want[0].2, want[1].2), (1.9921875, 3.984375));
     assert!((want[2].2 - 448.0 * 2f64.powi(-120) * bf2f(BF16_MAX) as f64).abs() < 1e-6 * want[2].2);
     assert_eq!((want[3].2, want[4].2, want[5].2, want[6].2), (8.0, 0.0, 2f64.powi(-126), 0.0));
-    assert_eq!((want[7].2, want[8].2, want[9].2), (1.0, 2f64.powi(-126), 2f64.powi(-8)));
-    assert_eq!(want.len(), 10, "K 64 has no room for the two-chunks-per-lane probe");
-    assert_eq!(want.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true, false, true, true, true, true, true, true, true]);
+    assert_eq!((want[7].2, want[8].2, want[9].2, want[10].2), (1.0, 2f64.powi(-126), 2f64.powi(-8), 2f64.powi(102)));
+    assert_eq!(want.len(), 11, "K 64 has no room for the two-chunks-per-lane probe");
+    assert_eq!(want.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true, false, true, true, true, true, true, true, true, true]);
+    assert_eq!(((1f32 + 2f32.powi(-25)) - 1.0, bf2f(0x3300)), (0.0, 2f32.powi(-25)), "f32 drops the residual");
     assert_eq!((e4m3(0x30), bf2f(0x3d80)), (0.5, 0.0625));
     for (name, exact, v) in &want {
         if *exact {
@@ -107,7 +108,7 @@ fn probes_carry_one_row_and_the_two_chunks_per_lane_probe_needs_k_544() {
     // 4,096 head would otherwise clone 525 MB per probe.
     let o = Operands::random(3, 640, &mut Rng(9)).unwrap();
     let ps = o.probes();
-    assert_eq!(ps.len(), 11);
+    assert_eq!(ps.len(), 12);
     assert!(ps.iter().all(|p| p.w.len() == 640 && p.s.len() == 20 && p.x.len() == 640));
     let last = ps.last().unwrap();
     assert_eq!(last.name, "two chunks per lane of +-2^127 cancel");
@@ -116,7 +117,7 @@ fn probes_carry_one_row_and_the_two_chunks_per_lane_probe_needs_k_544() {
     assert!((2f32.powi(127) + 2f32.powi(127)).is_infinite());
     // Row 0 starts from the random operands; untouched columns keep their bytes.
     assert_eq!(last.w[100], o.w[100]);
-    assert!(Operands::random(1, 512, &mut Rng(9)).unwrap().probes().len() == 10, "K 512: one iteration per lane");
+    assert!(Operands::random(1, 512, &mut Rng(9)).unwrap().probes().len() == 11, "K 512: one iteration per lane");
 }
 
 #[test]

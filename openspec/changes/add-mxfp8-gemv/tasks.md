@@ -58,3 +58,8 @@
 - [x] 10.1 `fp:438b505ea55f`: apply the 2^100 limit to every f32 chunk add, so one lane's chunks cannot overflow its f32 sum. Verify on spark-5: the probe +2, -2, +2, -2 x 2^126 at K 0, 16, 512 and 528 returns exactly 0 on every MXFP8 GEMV.
 - [x] 10.2 `fp:e3b7ffc3ac15`: covered by keeping subnormals (9.2). Verify on spark-5: the probe weight 2^-9 x 2^-126 x 2^127 returns exactly 2^-8.
 - [x] 10.3 `fp:e2ea265d712e`: probes carry row 0 only and are written over row 0 on the GPU. Verify: `tests/mx8.rs` checks each probe is O(K).
+
+## 11. codex-review cycle 6 (#31, on `056d0a3`, before the cycle-5 fixes)
+
+- [x] 11.1 `fp:cc72d14ff5fb` and `fp:5ad1a2b220af`: the cycle-5 findings again (two chunks per lane; probes cloning the matrix), fixed in 10.1 and 10.3.
+- [x] 11.2 `fp:3fa8590ef624`: every chunk that leaves the f32 path is redone in f64 from its decoded operands, so the scale cannot magnify the f32 rounding of its partial. Verify on spark-5: the probe +1, +1, -1 against 1, 2^-25, 1 at scale 2^127 returns exactly 2^102 on every MXFP8 GEMV; bandwidth unchanged (`shared_down` 183-184 GB/s after merging the two cold paths).

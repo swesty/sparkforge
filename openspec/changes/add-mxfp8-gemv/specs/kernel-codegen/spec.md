@@ -10,7 +10,7 @@ An MXFP8 GEMV SHALL read E4M3 weights `[N, K]` and UE8M0 scales `[N, K/32]`, bot
 
 ### Requirement: MXFP8 block scales are applied where f32 cannot overflow or flush early
 
-The GEMV's f32 arithmetic SHALL keep subnormals although the module is compiled with fast math. Each block scale SHALL be split into a factor for each weight, between 2^-117 and 1, and one for each 16-element sum. A chunk SHALL be summed in f32 only when its sum factor is at least 1 and its scaled sum is below 2^100; any other chunk, and any chunk whose f32 sum is not finite (redone from its operands), SHALL be carried and reduced in f64.
+The GEMV's f32 arithmetic SHALL keep subnormals although the module is compiled with fast math. Each block scale SHALL be split into a factor for each weight, between 2^-117 and 1, and one for each 16-element sum. A chunk SHALL be summed in f32 only when its sum factor is at least 1 and its scaled sum is below 2^100; every other chunk SHALL be redone in f64 from its decoded operands and reduced in f64.
 
 #### Scenario: Subnormal scale
 - **WHEN** a row has weight 1 with scale byte 0x00 (2^-127, an f32 subnormal) at an activation of 3.39e38 and zero activations elsewhere
@@ -47,6 +47,10 @@ The GEMV's f32 arithmetic SHALL keep subnormals although the module is compiled 
 #### Scenario: Two chunks per lane that cancel
 - **WHEN** a row with K of at least 544 has weights +2, -2, +2, -2 at K 0, 16, 512 and 528 with scale 1 and activations of 2^126 there
 - **THEN** its output is exactly 0, although each lane's two chunks of one sign (2^127 each) would overflow its f32 sum
+
+#### Scenario: A large chunk keeps its f32 residual
+- **WHEN** a row has weights +1, +1, -1 at K 0, 1 and 16 with scale 2^127 against activations 1, 2^-25 and 1
+- **THEN** its output is exactly 2^102, although f32 rounds the first chunk's 1 + 2^-25 to 1
 
 #### Scenario: A full block at the smallest scale
 - **WHEN** a row's first 32 weights are 1 with scale byte 0x00 against activations of 1/16

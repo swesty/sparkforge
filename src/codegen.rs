@@ -706,10 +706,9 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
   const unsigned char* sr = S + (size_t)row * (K / 32);
   // f32 arithmetic here keeps subnormals (fma_sub, mul_sub, add_sub). A chunk whose scale splits
   // with `after` of 1 or more and whose scaled sum is below 2^100 adds into an f32 sum, which then
-  // stays below 2^100 x (K/512) and cannot overflow. Every other chunk goes to f64, with range to
-  // 2^1023: a tiny scale (after < 1), a scaled sum of 2^100 or more, and a chunk whose f32 sum
-  // overflowed before its terms cancelled (redone in f64 from the same operands). Real
-  // checkpoints never take the f64 path.
+  // stays below 2^100 x (K/512) and cannot overflow. Every other chunk is redone in f64 from its
+  // operands, with range to 2^1023: a tiny scale (after < 1), a scaled sum of 2^100 or more, and
+  // an f32 sum that is not finite. Real checkpoints never take the f64 path.
   float accf = 0.f;
   double accd = 0.0;
 #pragma unroll 4
@@ -732,8 +731,13 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
       part = fma_sub(mul_sub(b.x, s), __uint_as_float(xv[2 * j + 1] << 16), part);
       part = fma_sub(mul_sub(b.y, s), __uint_as_float(xv[2 * j + 1] & 0xffff0000u), part);
     }
-    if (!isfinite(part)) {
-      // Cold path: the f32 sum overflowed (or a weight or scale is NaN); redo the chunk in f64.
+    const float t = mul_sub(part, after);
+    if (after >= 1.f && fabsf(t) < 0x1p100f) {
+      accf = add_sub(accf, t);
+    } else {
+      // Cold path: a tiny scale, a scaled sum of 2^100 or more, or an f32 sum that overflowed (or
+      // a NaN weight or scale). The chunk is redone in f64 from its decoded operands, so f32
+      // rounding of the partial cannot be magnified by the scale.
       double pd = 0.0;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -746,10 +750,7 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
         pd = fma(f64_sub(mul_sub(b.y, s)), f64_sub(__uint_as_float(xv[2 * j + 1] & 0xffff0000u)), pd);
       }
       accd = fma(pd, f64_sub(after), accd);
-      continue;
     }
-    const float t = mul_sub(part, after);
-    if (after >= 1.f && fabsf(t) < 0x1p100f) accf = add_sub(accf, t); else accd = fma(f64_sub(part), f64_sub(after), accd);
   }
   // The warp reduces in f32 when no lane took the f64 path and every f32 sum is far inside range;
   // otherwise in f64, so huge lane sums that cancel stay exact.

@@ -217,11 +217,11 @@ activations not included). Walking M down each weight tile
 
 | MXFP8 GEMV, Flash Next (spark-5, CUDA 13.0, 2026-11-28) | Weight + scale bytes | Max error | µs | GB/s |
 |---|---|---|---|---|
-| `gemv_gdn_in_proj` (16,480 x 2560, fused q/k/v, z, a, b) | 43.5 MB | 3.7e-3 | 176 | 246-248 |
-| `gemv_qsa_in_proj` (13,952 x 2560, fused q, k, v, indexer) | 36.8 MB | 3.8e-3 | 148 | 247-248 |
-| `gemv_gdn_out_proj`, `gemv_qsa_o_proj` (2560 x 6144) | 16.2 MB | 3.7e-3 | 69 | 235-236 |
-| `gemv_shared_gate_up` (1280 x 2560) | 3.4 MB | 3.7e-3 | 15.8 | 213-216 |
-| `gemv_shared_down` (2560 x 640) | 1.7 MB | 3.6e-3 | 9.9 | 170-171 |
+| `gemv_gdn_in_proj` (16,480 x 2560, fused q/k/v, z, a, b) | 43.5 MB | 3.7e-3 | 178 | 244-245 |
+| `gemv_qsa_in_proj` (13,952 x 2560, fused q, k, v, indexer) | 36.8 MB | 3.8e-3 | 149 | 246-247 |
+| `gemv_gdn_out_proj`, `gemv_qsa_o_proj` (2560 x 6144) | 16.2 MB | 3.7e-3 | 69 | 234-236 |
+| `gemv_shared_gate_up` (1280 x 2560) | 3.4 MB | 3.7e-3 | 15.6 | 215-217 |
+| `gemv_shared_down` (2560 x 640) | 1.7 MB | 3.6e-3 | 9.2 | 183-184 |
 
   MXFP8 timing rotates at least 8 weight copies, with scale bytes in the real range: with 2 copies of a 43.5 MB matrix
   (what 3x the L2 gives) part of it stayed in L2 and read 270-280 GB/s, and all-zero scale bytes timed only the rare

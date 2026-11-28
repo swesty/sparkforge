@@ -145,6 +145,8 @@ impl Operands {
     /// - all 32 weights 1 with scale 2^-127 (0x00) against activations 1/16: exactly 2^-126;
     /// - weight 2^-9 with scale 2^127 against 2^-126: the product 2^-135 is an f32 subnormal, but
     ///   the output is exactly 2^-8;
+    /// - weights +1, +1, -1 at K 0, 1, 16 with scale 2^127 against 1, 2^-25, 1: the f32 sum of the
+    ///   first chunk rounds 1 + 2^-25 to 1, but the output is exactly 2^102;
     /// - when K >= 544, weights +2, -2, +2, -2 at K 0, 16, 512 and 528 with scale 1 against 2^126:
     ///   each lane's two chunks of one sign (2^127 each) would overflow its f32 sum, but the output
     ///   is exactly 0.
@@ -170,6 +172,7 @@ impl Operands {
         const BF16_2P126: u16 = 0x7e80;
         const HALF: u8 = 0x30;
         const BF16_SIXTEENTH: u16 = 0x3d80;
+        const BF16_2PM25: u16 = 0x3300;
         let max = crate::fp4::BF16_MAX;
         let mut v = vec![
             probe("scale 0x00 alone", true, EDGE_SCALES[0], &[(0, ONE, max)]),
@@ -182,6 +185,7 @@ impl Operands {
             probe("subnormal product x scale 2^127", true, 0xfe, &[(0, HALF, BF16_MIN_NORMAL)]),
             probe("32 x 1/16 at scale 0x00", true, EDGE_SCALES[0], &(0..BLOCK).map(|c| (c, ONE, BF16_SIXTEENTH)).collect::<Vec<_>>()),
             probe("weight 2^-9 x activation 2^-126 x scale 2^127", true, 0xfe, &[(0, 0x01, BF16_MIN_NORMAL)]),
+            probe("a large chunk keeps its f32 residual", true, 0xfe, &[(0, ONE, BF16_ONE), (1, ONE, BF16_2PM25), (16, MINUS_ONE, BF16_ONE)]),
         ];
         // Lane 0 sums chunks 0 and 32 (K 0 and 512), lane 1 chunks 1 and 33: each lane's two chunks of
         // the same sign would overflow its f32 sum. Needs two loop iterations per lane (K >= 544).
