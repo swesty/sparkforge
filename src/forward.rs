@@ -80,7 +80,7 @@ impl<'a> Kernels<'a> {
             }
         }
         ensure!(missing.is_empty(), "the dense decode step needs kernels that were not generated: {}", missing.join(", "));
-        Ok(Self { map, model: &p.model, ctx: &e.ctx })
+        Ok(Self { map, model: &p.model, ctx: e.ctx() })
     }
     fn get(&self, name: &str) -> &Kernel<'a> {
         &self.map[name]
@@ -129,7 +129,7 @@ impl<'a> PrefillKernels<'a> {
         if attn.is_none() || pa.is_none() { missing.push("attn_prefill"); }
         if vscan.is_none() { missing.push("v_nonfinite"); }
         ensure!(missing.is_empty(), "prefill needs kernels that were not generated: {}", missing.join(", "));
-        Ok(Self { gemm, attn: attn.expect("checked"), vscan: vscan.expect("checked"), block_m: pa.expect("checked").block_m, model: &p.model, ctx: &e.ctx })
+        Ok(Self { gemm, attn: attn.expect("checked"), vscan: vscan.expect("checked"), block_m: pa.expect("checked").block_m, model: &p.model, ctx: e.ctx() })
     }
 }
 
@@ -176,6 +176,21 @@ pub struct WeightPtrs {
     pub(crate) final_norm: u64,
     pub(crate) lm_head: u64,
     pub(crate) layers: Vec<LayerPtrs>,
+}
+
+/// Fails, naming the weight, unless every address in `w` is memory `s`'s context can use
+/// (`prefill::check_accessible`): the launches read them as raw addresses.
+fn check_weights_accessible(s: &CudaStream, w: &WeightPtrs) -> Result<()> {
+    use crate::prefill::check_accessible;
+    check_accessible(s, w.embed, "the embedding")?;
+    check_accessible(s, w.final_norm, "the final norm")?;
+    check_accessible(s, w.lm_head, "lm_head")?;
+    for (i, l) in w.layers.iter().enumerate() {
+        for (p, what) in [(l.attn_norm, "attn_norm"), (l.qkv, "qkv"), (l.o_proj, "o_proj"), (l.mlp_norm, "mlp_norm"), (l.gate_up, "gate_up"), (l.down, "down")] {
+            check_accessible(s, p, &format!("layer {i} {what}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Owns the GPU memory behind a `WeightPtrs`.
@@ -283,10 +298,12 @@ pub fn runtime_bytes(m: &ModelSpec, splits: usize, capacity: usize) -> u64 {
 
 impl<'a> Runtime<'a> {
     /// Zeroed KV caches of `capacity` positions for every layer of `w`. `k` must be generated for
-    /// `m` and loaded in `s`'s context; the attention scratch is sized from its compiled splits.
+    /// `m` and loaded in `s`'s context, and every weight must be memory that context can use; the
+    /// attention scratch is sized from the kernels' compiled splits.
     pub fn new(s: &Arc<CudaStream>, k: Kernels<'a>, m: &'a ModelSpec, w: &'a impl DeviceWeights, capacity: usize) -> Result<Self> {
         check_binding("the decode kernels", k.model, k.ctx, m, s)?;
         let w = w.weight_ptrs();
+        check_weights_accessible(s, w)?;
         let n = capacity * m.kv_dim() as usize;
         let layers = w.layers.len();
         let k_cache = (0..layers).map(|_| s.alloc_zeros::<u16>(n)).collect::<Result<Vec<_>, _>>()?;
@@ -298,6 +315,7 @@ impl<'a> Runtime<'a> {
     pub fn from_host(s: &Arc<CudaStream>, k: Kernels<'a>, m: &'a ModelSpec, w: &'a impl DeviceWeights, cache: &KvCache) -> Result<Self> {
         check_binding("the decode kernels", k.model, k.ctx, m, s)?;
         let w = w.weight_ptrs();
+        check_weights_accessible(s, w)?;
         crate::reference::check_cache(m, w.layers.len(), cache)?;
         let k_cache = cache.k.iter().map(|c| s.memcpy_stod(c)).collect::<Result<Vec<_>, _>>()?;
         let v_cache = cache.v.iter().map(|c| s.memcpy_stod(c)).collect::<Result<Vec<_>, _>>()?;
@@ -420,8 +438,9 @@ impl<'a> Runtime<'a> {
         let attn_cfg = LaunchConfig { grid_dim: (m.heads, n.div_ceil(pb.k.block_m as usize) as u32, 1), ..a.cfg() };
         let (n32, start32) = (n as i32, start as i32);
         let vs = &pb.k.vscan;
-        // The V values this chunk's attention reads: positions 0..start + n.
-        let v_elems = ((start + n) * m.kv_dim() as usize) as i32;
+        // The V values this chunk's attention reads: positions 0..start + n (64-bit: it passes 2^31
+        // at a position the kernels' int positions still hold).
+        let v_elems = ((start + n) * m.kv_dim() as usize) as i64;
         let at = |x: &CudaSlice<u16>| Buf { ptr: addr(&s, x), len: x.len() };
         let (bx, bxn, bqkv, batt, bo, bgu, bact, bdown) = (at(&pb.x), at(&pb.xn), at(&pb.qkv), at(&pb.att), at(&pb.o), at(&pb.gate_up), at(&pb.act), at(&pb.down));
         let gemm = |name: &str, a: Buf, wp: u64, c: Buf| -> Result<()> {

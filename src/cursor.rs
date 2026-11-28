@@ -95,6 +95,9 @@ impl Cursor {
     /// Launches that change the device position, and write cache positions `writing` (empty for
     /// `set`), are about to begin.
     pub fn begin(&mut self, writing: Range<usize>) {
+        // A failed operation before this one (still recorded in `writing`) may have damaged the
+        // cache: keep that truncation before recording the new range.
+        self.whole = self.whole();
         self.stale = true;
         self.writing = writing;
     }

@@ -47,7 +47,7 @@ impl<'a> Gemm<'a> {
         let tile = p.gemm.iter().find(|t| t.linear == linear).with_context(|| format!("the plan has no {name} tile"))?;
         let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;
         let func = e.func(&name).with_context(|| format!("{name} is not loaded"))?;
-        Ok(Self { tile, entry, func, ctx: &e.ctx })
+        Ok(Self { tile, entry, func, ctx: e.ctx() })
     }
     pub fn tile(&self) -> &GemmTile {
         self.tile

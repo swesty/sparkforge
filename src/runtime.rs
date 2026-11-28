@@ -15,9 +15,10 @@ pub struct Engine {
     /// SHA-256 of the source this engine compiled (`codegen::source_digest`): its functions are
     /// that source's, whatever their names. Private, like `funcs`, so neither can be swapped.
     digest: String,
-    pub ctx: Arc<CudaContext>,
-    pub stream: Arc<CudaStream>,
-    pub module: Arc<CudaModule>,
+    /// The context the functions were loaded in; private so it can't be swapped for another.
+    ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
+    module: Arc<CudaModule>,
     funcs: HashMap<String, CudaFunction>,
 }
 
@@ -50,6 +51,19 @@ impl Engine {
         }
         let stream = ctx.default_stream();
         Ok(Self { digest: crate::codegen::source_digest(src), ctx, stream, module, funcs })
+    }
+
+    /// The CUDA context the functions were loaded in.
+    pub fn ctx(&self) -> &Arc<CudaContext> {
+        &self.ctx
+    }
+    /// The context's default stream.
+    pub fn stream(&self) -> &Arc<CudaStream> {
+        &self.stream
+    }
+    /// The loaded module.
+    pub fn module(&self) -> &Arc<CudaModule> {
+        &self.module
     }
 
     /// The loaded function of a generated kernel.

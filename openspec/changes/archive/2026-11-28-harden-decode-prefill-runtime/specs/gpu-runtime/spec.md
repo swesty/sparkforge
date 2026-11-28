@@ -30,11 +30,15 @@ tok/s and the planner's ceiling over the timed positions (the harmonic mean of e
 
 ### Requirement: A runtime runs only kernels generated for its model
 
-`Kernels`, `PrefillKernels` and `prefill::Gemm` SHALL be built only when the source and manifest are exactly what the plan generates and the engine compiled that source (a private digest). They SHALL record their model and CUDA context, and a runtime SHALL refuse a bundle for another model or context before allocating. Decode attention scratch SHALL be sized from the splits compiled into `attn_decode_split`.
+`Kernels`, `PrefillKernels` and `prefill::Gemm` SHALL be built only when the source and manifest are exactly what the plan generates and the engine compiled that source (a private digest). They SHALL record their model and CUDA context; a runtime SHALL refuse, before allocating, a bundle for another model or context, or weights its context can't use. Decode attention scratch SHALL be sized from the splits compiled into `attn_decode_split`.
 
 #### Scenario: Same projection widths, another head layout
 - **WHEN** kernels are generated and compiled for 16 heads of 256 and offered to Llama 3.1 8B (32 of 128) under its plan, with its manifest, or under their own plan, or for 32 of 128 to a 16 x 256 model
 - **THEN** every combination is refused, and both models' checks complete
+
+#### Scenario: Weights CUDA can't reach
+- **WHEN** a runtime is built over weights one of whose addresses no allocation holds
+- **THEN** `Runtime::new` and `Runtime::from_host` refuse it, naming the weight
 
 ### Requirement: A step that fails partway stops the runtime until the host sets it
 

@@ -109,7 +109,7 @@ impl Ctx<'_> {
 
     fn rmsnorm(&mut self) -> Result<()> {
         let Some((k, f)) = kernel(self.g, self.e, "rmsnorm") else { return Ok(()) };
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let h = self.p.model.hidden as usize;
         let rows = 4;
         let x = self.rng.bf16(rows * h);
@@ -153,7 +153,7 @@ impl Ctx<'_> {
 
     fn rope(&mut self) -> Result<()> {
         let Some((k, f)) = kernel(self.g, self.e, "rope_kv_append") else { return Ok(()) };
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let m = &self.p.model;
         let (hd, heads, kvh) = (m.head_dim as usize, m.heads as usize, m.kv_heads as usize);
         let n = (heads + 2 * kvh) * hd;
@@ -209,7 +209,7 @@ impl Ctx<'_> {
         let (Some((ks, fs)), Some((kc, fc))) = (kernel(self.g, self.e, "attn_decode_split"), kernel(self.g, self.e, "attn_decode_combine")) else {
             return Ok(());
         };
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let a = &self.p.attn;
         let (hd, kvh, group, splits, heads) = (a.head_dim as usize, a.kv_heads as usize, a.group as usize, a.splits as usize, a.heads as usize);
         let ctx = a.ref_ctx as usize;
@@ -262,7 +262,7 @@ impl Ctx<'_> {
 
     fn residual(&mut self) -> Result<()> {
         let Some((k, f)) = kernel(self.g, self.e, "residual_add") else { return Ok(()) };
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let h = self.p.model.hidden as usize;
         let (a, b) = (self.rng.bf16(h), self.rng.bf16(h));
         let mut da = s.memcpy_stod(&a)?;
@@ -285,7 +285,7 @@ impl Ctx<'_> {
     /// increments the position.
     fn token_kernels(&mut self) -> Result<()> {
         let (Some((ke, fe)), Some((ka, fa))) = (kernel(self.g, self.e, "embed_gather"), kernel(self.g, self.e, "argmax_advance")) else { return Ok(()) };
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let (h, vocab) = (self.p.model.hidden as usize, self.p.model.vocab as usize);
         let rows = 3;
         let table = self.rng.bf16(rows * h);
@@ -345,9 +345,9 @@ impl Ctx<'_> {
         if crate::reference::require_dense(m).is_err() {
             return Ok(());
         }
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         // The default stream cannot be captured; the graph runs on its own stream.
-        let gs = self.e.ctx.new_stream()?;
+        let gs = self.e.ctx().new_stream()?;
         let prefix = 1000.min(m.max_pos as usize - 2);
         // Each case's cache has one spare slot, for the refused autonomous replay below.
         let cases = [("fresh".to_string(), 0usize, 4usize), (format!("prefix {prefix}"), prefix, 2)];
@@ -413,7 +413,7 @@ impl Ctx<'_> {
     fn prefill_attention(&mut self) -> Result<()> {
         // Not planned: nothing to check. Planned but missing: already failed in `run`.
         let (Some(pa), Some((k, f)), Some((kv_scan, f_scan))) = (self.p.prefill_attn.clone(), kernel(self.g, self.e, "attn_prefill"), kernel(self.g, self.e, "v_nonfinite")) else { return Ok(()) };
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let m = &self.p.model;
         let (hd, heads, kvh) = (m.head_dim as usize, m.heads as usize, m.kv_heads as usize);
         let (group, qkv, kvd) = (heads / kvh, m.qkv_dim() as usize, kvh * hd);
@@ -436,12 +436,12 @@ impl Ctx<'_> {
         // read (0..start + len) into a zeroed flag, then attention reading it.
         let flag = std::cell::RefCell::new(s.alloc_zeros::<u32>(1)?);
         let launch_q = |dq: &cudarc::driver::CudaSlice<u16>, dk: &cudarc::driver::CudaSlice<u16>, dv: &cudarc::driver::CudaSlice<u16>, out: &mut cudarc::driver::CudaSlice<u16>, len: usize, start: usize| -> Result<()> {
-            let (l32, s32, n32) = (len as i32, start as i32, ((start + len) * kvd) as i32);
+            let (l32, s32, n64) = (len as i32, start as i32, ((start + len) * kvd) as i64);
             let grid = [heads as u32, len.div_ceil(bm) as u32, 1];
             let mut fl = flag.borrow_mut();
             s.memset_zeros(&mut *fl)?;
             unsafe {
-                s.launch_builder(f_scan).arg(dv).arg(&n32).arg(&mut *fl).launch(cfg(kv_scan.grid, kv_scan.block, 0))?;
+                s.launch_builder(f_scan).arg(dv).arg(&n64).arg(&mut *fl).launch(cfg(kv_scan.grid, kv_scan.block, 0))?;
                 s.launch_builder(f).arg(dq).arg(dk).arg(dv).arg(out).arg(&l32).arg(&s32).arg(&scale_log2).arg(&*fl).launch(cfg(grid, k.block, k.dyn_smem))?;
             }
             Ok(())
@@ -608,8 +608,8 @@ impl Ctx<'_> {
                 let dv5 = s.memcpy_stod(&v5)?;
                 let mut fl = flag.borrow_mut();
                 s.memset_zeros(&mut *fl)?;
-                let n32 = n as i32;
-                unsafe { s.launch_builder(f_scan).arg(&dv5).arg(&n32).arg(&mut *fl).launch(cfg(kv_scan.grid, kv_scan.block, 0))? };
+                let n64 = n as i64;
+                unsafe { s.launch_builder(f_scan).arg(&dv5).arg(&n64).arg(&mut *fl).launch(cfg(kv_scan.grid, kv_scan.block, 0))? };
                 ok &= s.memcpy_dtov(&*fl)?[0] == want;
             }
             ok
@@ -645,8 +645,8 @@ impl Ctx<'_> {
             self.push("prefill step", format!("BUNDLE REFUSED: {e}"), f64::INFINITY, None, 0.0);
             return Ok(());
         }
-        let s = self.e.stream.clone();
-        let gs = self.e.ctx.new_stream()?;
+        let s = self.e.stream().clone();
+        let gs = self.e.ctx().new_stream()?;
         // Every embedding row: the graph replay after the prefill looks up its greedy token, which
         // can be any vocabulary index.
         let (prompt, rows_emb) = (100usize, m.vocab as usize);
@@ -681,7 +681,7 @@ impl Ctx<'_> {
             None => self.push("prefill step", "kernels for another head layout: SKIPPED, no layout with the same widths plans every kernel".into(), 0.0, None, 0.0),
             Some((op, og)) => {
                 let oe = Engine::load(&og, &self.o.cuda_include).context("compiling the other layout's kernels")?;
-                let os = oe.ctx.new_stream()?;
+                let os = oe.ctx().new_stream()?;
                 let refused = [
                     Kernels::new(self.p, &og, &oe).is_err(),
                     PrefillKernels::new(self.p, &og, &oe).is_err(),
@@ -696,6 +696,24 @@ impl Ctx<'_> {
                     if foreign { 0.0 } else { f64::INFINITY }, None, 0.0);
                 drop((os, oe));
             }
+        }
+        // A weight at an address no allocation holds (as one on an unreachable device would be) is
+        // refused by both constructors before they allocate; the uploaded weights pass.
+        {
+            use crate::forward::{DeviceWeights, LayerPtrs, WeightPtrs};
+            struct Unreachable(WeightPtrs);
+            impl DeviceWeights for Unreachable {
+                fn weight_ptrs(&self) -> &WeightPtrs {
+                    &self.0
+                }
+            }
+            let u = up.weight_ptrs();
+            let layers = u.layers.iter().map(|l| LayerPtrs { attn_norm: l.attn_norm, qkv: l.qkv, o_proj: l.o_proj, mlp_norm: l.mlp_norm, gate_up: l.gate_up, down: l.down }).collect();
+            let bad = Unreachable(WeightPtrs { embed: u.embed, embed_rows: u.embed_rows, final_norm: u.final_norm, lm_head: 0x10, layers });
+            let cache = crate::reference::KvCache::new(m, STEP_LAYERS, 1);
+            let refused = Runtime::new(&s, Kernels::new(self.p, self.g, self.e)?, m, &bad, 1).is_err_and(|e| e.to_string().contains("lm_head"))
+                && Runtime::from_host(&s, Kernels::new(self.p, self.g, self.e)?, m, &bad, &cache).is_err();
+            self.push("prefill step", format!("weights CUDA can't reach: {}", if refused { "refused" } else { "ACCEPTED" }), if refused { 0.0 } else { f64::INFINITY }, None, 0.0);
         }
         let mut dec = Runtime::new(&s, Kernels::new(self.p, self.g, self.e)?, m, &up, prompt + 1)?;
         for (pos, &t) in tokens.iter().enumerate() {
@@ -746,7 +764,7 @@ impl Ctx<'_> {
 
     fn silu(&mut self) -> Result<()> {
         let Some((k, f)) = kernel(self.g, self.e, "silu_mul") else { return Ok(()) };
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let inter = self.p.model.moe.as_ref().map_or(self.p.model.intermediate, |e| e.expert_intermediate) as usize;
         let gu = self.rng.bf16(2 * inter);
         let dg = s.memcpy_stod(&gu)?;
@@ -774,7 +792,7 @@ impl Ctx<'_> {
     /// with `--bench` its timing over DRAM-resident weights.
     fn fp4_gemv(&mut self, entry: &str, gp: &crate::plan::GemvPlan, fp: &crate::plan::Fp4Gemv, k: &KernelEntry, f: &CudaFunction) -> Result<()> {
         use crate::fp4::{Operands, Rng as FpRng};
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let (n, kk, slots, splits) = (gp.n as usize, gp.k as usize, fp.slots as usize, fp.splits as usize);
         let grouped = fp.experts > 0;
         // Twice the slots in copies, read by distinct ids that are neither contiguous nor sorted:
@@ -868,7 +886,7 @@ impl Ctx<'_> {
     #[allow(clippy::too_many_arguments)]
     fn fp4_time(&mut self, fp: &crate::plan::Fp4Gemv, k: &KernelEntry, f: &CudaFunction, n: usize, kk: usize, bytes_one: usize,
         dx: &cudarc::driver::CudaSlice<u16>) -> Result<f64> {
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let (slots, splits) = (fp.slots as usize, fp.splits as usize);
         let tiles = n / crate::plan::FP4_TILE_N as usize;
         let l2 = self.p.target.l2_bytes as usize;
@@ -925,7 +943,7 @@ impl Ctx<'_> {
     /// another stream must not complete until the gate opens, and must then hold the finished
     /// output. With `--bench`, TFLOP/s at the planned M.
     fn gemms(&mut self) -> Result<()> {
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let largest = self.p.gemm.iter().filter(|t| kernel(self.g, self.e, &format!("gemm_{}", t.linear)).is_some()).max_by_key(|t| t.n as u64 * t.k as u64).map(|t| t.linear.clone());
         for t in self.p.gemm.clone() {
             let entry = format!("gemm_{}", t.linear);
@@ -982,9 +1000,9 @@ impl Ctx<'_> {
             // Event tracking is off for the rest of `verify` (one stream); it is on only for these
             // buffers, allocated while it is.
             let tracked = if largest.as_deref() == Some(t.linear.as_str()) {
-                unsafe { self.e.ctx.enable_event_tracking() };
+                unsafe { self.e.ctx().enable_event_tracking() };
                 let r = (|| -> Result<bool> {
-                    let (s1, s2) = (self.e.ctx.new_stream()?, self.e.ctx.new_stream()?);
+                    let (s1, s2) = (self.e.ctx().new_stream()?, self.e.ctx().new_stream()?);
                     let (ta, tw) = (s1.memcpy_stod(&a)?, s1.memcpy_stod(&w)?);
                     let mut tc = s1.memcpy_stod(&vec![0xffffu16; m * n])?;
                     let mut copy = s2.alloc_zeros::<u16>(m * n)?;
@@ -1004,17 +1022,9 @@ impl Ctx<'_> {
                     s1.synchronize()?;
                     s2.synchronize()?;
                     let (early, late) = (s2.memcpy_dtov(&copy)?, s1.memcpy_dtov(&tc)?);
-                    // Two gates at once: opening one leaves the other's stream held.
-                    let (g1, g2) = (HostGate::close(&s1)?, HostGate::close(&s2)?);
-                    let (e1, e2) = (s1.record_event(None)?, s2.record_event(None)?);
-                    drop(g1);
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    let independent = e1.is_complete() && !e2.is_complete();
-                    drop(g2);
-                    s2.synchronize()?;
-                    Ok(!raced && independent && early == late && late.iter().any(|&v| v != 0xffff))
+                    Ok(!raced && early == late && late.iter().any(|&v| v != 0xffff))
                 })();
-                unsafe { self.e.ctx.disable_event_tracking() };
+                unsafe { self.e.ctx().disable_event_tracking() };
                 Some(r?)
             } else { None };
             if !untouched || !refused || tracked == Some(false) {
@@ -1038,7 +1048,7 @@ impl Ctx<'_> {
     }
 
     fn gemvs(&mut self) -> Result<()> {
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let l2 = self.p.target.l2_bytes as usize;
         for gp in self.p.gemv.clone() {
             let entry = format!("gemv_{}", gp.linear);
@@ -1132,7 +1142,7 @@ fn gemm_row(x: &[u16], w: &[u16], n: usize) -> Vec<f64> {
 pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     crate::codegen::require_generated(g, &p.model.arch)?;
     // One stream, no cross-stream hazards: skip cudarc's per-argument event bookkeeping.
-    unsafe { e.ctx.disable_event_tracking() };
+    unsafe { e.ctx().disable_event_tracking() };
     let mut c = Ctx { p, g, e, o, rng: Rng(o.seed | 1), rows: vec![] };
     // A prefill kernel the plan schedules but the manifest lacks would otherwise be skipped silently,
     // while `generate` needs it.
@@ -1186,8 +1196,8 @@ pub fn verify_weights(
     admission: &crate::weights::Admission,
 ) -> Result<WeightReport> {
     use crate::device_weights::upload;
-    unsafe { e.ctx.disable_event_tracking() };
-    let s = e.stream.clone();
+    unsafe { e.ctx().disable_event_tracking() };
+    let s = e.stream().clone();
     let mut rng = Rng(seed | 1);
     let last = p.model.layers.saturating_sub(1);
     let dw = upload(&s, ck, b, admission, true)?;

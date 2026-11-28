@@ -58,6 +58,17 @@ fn a_failed_prefill_chunk_keeps_decode_off_the_half_written_prefix() {
     c.set(0);
     assert!(c.check_prefill(48, 96).is_err());
     c.check_step(100, 100).unwrap();
+    // `Runtime::set` begins before writing (an empty range), which must not forget the damage.
+    let mut r = Cursor::new(128);
+    r.begin(0..96);
+    r.finish_at(96);
+    r.begin(0..96);
+    r.check_set(0, 1, 100).unwrap();
+    r.begin(0..0);
+    r.set(0);
+    assert!(r.check_set(96, 1, 100).is_err(), "recovering at 0 doesn't make 0..96 whole");
+    r.begin(0..0);
+    assert!(r.check_set(96, 1, 100).is_err(), "nor does a set that fails");
     // Prefilling the prompt again from 0 makes the prefix whole, and decode resumes at 96.
     c.check_prefill(0, 96).unwrap();
     c.begin(0..96);

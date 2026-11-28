@@ -167,9 +167,9 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     // Before any CUDA call: every tensor plus the KV caches, activations and reference cache.
     let admission = sparkforge::weights::admit_runtime(&ck, &b, rbytes)?;
     let e = sparkforge::runtime::Engine::load(&g, cuda_include)?;
-    unsafe { e.ctx.disable_event_tracking() };
+    unsafe { e.ctx().disable_event_tracking() };
     // The legacy default stream cannot be captured into a graph.
-    let s = e.ctx.new_stream()?;
+    let s = e.ctx().new_stream()?;
     let dd = sparkforge::device_weights::upload_dense(&s, &ck, &b, m, &admission, rbytes)?;
     let mut rt = Runtime::new(&s, Kernels::new(&p, &g, &e)?, m, &dd, capacity)?;
     rt.enable_prefill(PrefillKernels::new(&p, &g, &e)?, chunk)?;

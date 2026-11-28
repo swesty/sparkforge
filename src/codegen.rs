@@ -446,12 +446,13 @@ attn_prefill(const bf16* __restrict__ qkv, const bf16* __restrict__ k_cache, con
   }
 }
 // Sets *flag when any of the first n bf16 values of v isn't finite (n a multiple of 8, v 16-byte
-// aligned); the caller zeroes *flag first. `attn_prefill` reads it to know whether it needs its guard.
+// aligned; 64-bit, since a long prefix passes 2^31 values); the caller zeroes *flag first.
+// `attn_prefill` reads it to know whether it needs its guard.
 extern "C" __global__ void __launch_bounds__(256)
-v_nonfinite(const bf16* __restrict__ v, int n, unsigned* __restrict__ flag) {
+v_nonfinite(const bf16* __restrict__ v, long long n, unsigned* __restrict__ flag) {
   unsigned bad = 0;
   const uint4* p = reinterpret_cast<const uint4*>(v);
-  for (int i = blockIdx.x * 256 + threadIdx.x; i < n / 8; i += gridDim.x * 256) {
+  for (long long i = (long long)blockIdx.x * 256 + threadIdx.x; i < n / 8; i += (long long)gridDim.x * 256) {
     const uint4 x = p[i];
     bad |= bf16x2_nonfinite(x.x) | bf16x2_nonfinite(x.y) | bf16x2_nonfinite(x.z) | bf16x2_nonfinite(x.w);
   }
