@@ -1,0 +1,106 @@
+//! CPU reference of the QSA (Qwen Sparse Attention) indexer for one decode row, after the
+//! mathematical oracles in b12x 1.5.0 `attention/qsa/reference.py` (Apache-2.0):
+//!
+//! - the index query (one row of `heads` x `head_dim`) is Gemma-RMSNormed with one weight shared by
+//!   every head, `x * rsqrt(mean(x^2) + eps) * (1 + w)`, rounded to bf16, then rotated;
+//! - each raw index key goes into a ring until a group of `compress_ratio` consecutive positions
+//!   completes; the group's representative is the f32 mean of its raw keys rounded to bf16, then
+//!   Gemma-RMSNormed with the key weight, rounded to bf16, and rotated at the group's first position;
+//! - RoPE is NeoX half-split on the leading `rotary_dim` dimensions (pairs `i`, `i + rotary_dim/2`),
+//!   angle `pos * inv_freq` formed in f32 (as HF does) with an exact sin/cos;
+//! - a group's score is `sum_h relu(q_h . k_g) / sqrt(head_dim)`;
+//! - the selection keeps the `min(group_budget, eligible)` best groups in stable descending order
+//!   (an exact tie goes to the lower group id), expands each to its `compress_ratio` token positions,
+//!   appends the trailing tokens of the incomplete group, and pads to `width` with -1.
+//!
+//! Scores are compared by `score_order`, which puts every NaN above every number (as torch's sort
+//! does) and treats -0 and +0 as equal, so the selection depends only on score values.
+use crate::reference::{bf2f, f64_to_bf16};
+
+/// `inv_freq[i] = 1 / theta^(2i / rotary_dim)`, formed in f32 as HF transformers does.
+pub fn inv_freq(theta: f64, rotary_dim: u32) -> Vec<f32> {
+    let t = theta as f32;
+    (0..rotary_dim / 2).map(|i| 1.0f32 / t.powf((2 * i) as f32 / rotary_dim as f32)).collect()
+}
+
+/// Gemma RMSNorm of `x` (f64 values) with weight `w`: `x * rsqrt(mean(x^2) + eps) * (1 + w)`,
+/// rounded to bf16.
+pub fn gemma_rmsnorm(x: &[f64], w: &[u16], eps: f64) -> Vec<u16> {
+    let var = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
+    let inv = 1.0 / (var + eps).sqrt();
+    x.iter().zip(w).map(|(&v, &wv)| f64_to_bf16(v * inv * (1.0 + bf2f(wv) as f64))).collect()
+}
+
+/// NeoX half-split RoPE of one head on its leading `inv.len() * 2` dimensions at `pos`; the rest
+/// pass through. Outputs rounded to bf16.
+pub fn rope(x: &[u16], pos: usize, inv: &[f32]) -> Vec<u16> {
+    let half = inv.len();
+    let mut out = x.to_vec();
+    for i in 0..half {
+        let ang = (pos as f32 * inv[i]) as f64;
+        let (s, c) = ang.sin_cos();
+        let (x1, x2) = (bf2f(x[i]) as f64, bf2f(x[i + half]) as f64);
+        out[i] = f64_to_bf16(x1 * c - x2 * s);
+        out[i + half] = f64_to_bf16(x2 * c + x1 * s);
+    }
+    out
+}
+
+/// The rotated index query of one row: `heads` heads of `head_dim` from `idx_q`, each normalized
+/// with the shared weight `q_w` and rotated at `pos`.
+pub fn prepare_query(idx_q: &[u16], head_dim: usize, q_w: &[u16], eps: f64, pos: usize, inv: &[f32]) -> Vec<u16> {
+    idx_q.chunks(head_dim).flat_map(|h| {
+        let x: Vec<f64> = h.iter().map(|&v| bf2f(v) as f64).collect();
+        rope(&gemma_rmsnorm(&x, q_w, eps), pos, inv)
+    }).collect()
+}
+
+/// The compressed representative of one group from its raw keys in position order, the first of
+/// which is at `first_pos`.
+pub fn compress(raw: &[&[u16]], k_w: &[u16], eps: f64, first_pos: usize, inv: &[f32]) -> Vec<u16> {
+    let d = k_w.len();
+    let pooled: Vec<f64> = (0..d).map(|i| {
+        let mean = raw.iter().map(|k| bf2f(k[i]) as f64).sum::<f64>() / raw.len() as f64;
+        bf2f(f64_to_bf16(mean)) as f64
+    }).collect();
+    rope(&gemma_rmsnorm(&pooled, k_w, eps), first_pos, inv)
+}
+
+/// Scores of groups `0..keys.len() / head_dim` in f64: `sum_h relu(q_h . k_g) / sqrt(head_dim)`.
+pub fn scores(q: &[u16], keys: &[u16], head_dim: usize) -> Vec<f64> {
+    let qf: Vec<f64> = q.iter().map(|&v| bf2f(v) as f64).collect();
+    keys.chunks(head_dim).map(|k| {
+        let kf: Vec<f64> = k.iter().map(|&v| bf2f(v) as f64).collect();
+        qf.chunks(head_dim).map(|qh| qh.iter().zip(&kf).map(|(a, b)| a * b).sum::<f64>().max(0.0)).sum::<f64>() / (head_dim as f64).sqrt()
+    }).collect()
+}
+
+/// An unsigned key in the order the selection ranks scores: every NaN above every number, -0 equal
+/// to +0, otherwise the f32 order.
+pub fn score_order(s: f32) -> u32 {
+    if s.is_nan() {
+        return u32::MAX;
+    }
+    let u = if s == 0.0 { 0 } else { s.to_bits() };
+    if u & 0x8000_0000 != 0 { !u } else { u | 0x8000_0000 }
+}
+
+/// Groups eligible for a query at `pos`: the completed ones, at most `max_groups`.
+pub fn eligible(pos: usize, compress_ratio: usize, max_groups: usize) -> usize {
+    ((pos + 1) / compress_ratio).min(max_groups)
+}
+
+/// The selected token positions of a query at `pos` from the scores of its eligible groups
+/// (`scores.len()` of them): the best `min(group_budget, eligible)` groups in stable descending
+/// order, each expanded to its positions, then the trailing tokens, padded to `width` with -1.
+pub fn select(scores: &[f32], pos: usize, compress_ratio: usize, group_budget: usize, width: usize) -> Vec<i32> {
+    let mut ids: Vec<usize> = (0..scores.len()).collect();
+    // Stable: equal keys keep ascending id order.
+    ids.sort_by(|&a, &b| score_order(scores[b]).cmp(&score_order(scores[a])));
+    let mut out: Vec<i32> = ids.iter().take(group_budget.min(scores.len()))
+        .flat_map(|&g| (0..compress_ratio).map(move |j| (g * compress_ratio + j) as i32)).collect();
+    let tail_start = (pos + 1) / compress_ratio * compress_ratio;
+    out.extend((tail_start..=pos).map(|t| t as i32));
+    out.resize(width, -1);
+    out
+}

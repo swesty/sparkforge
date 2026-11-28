@@ -1109,6 +1109,147 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// The QSA indexer (gpu-verification): `qsa_index_prep` against the CPU reference (`qsa`) over two
+    /// groups from position 0 and two ending at the last position, and `qsa_index_select` at contexts
+    /// 1, 5, 2051, 32K and the model's maximum. Scores are compared with f64 (`max_err_scaled`); the
+    /// selection must equal, exactly, the reference selection of the scores the GPU computed. Each
+    /// context with more groups than the budget has exact ties planted at the selection threshold
+    /// and at the top (identical keys score bitwise the same), so the lower-id rule is exercised. A
+    /// second launch must give the same selection (the last CTA resets the counter). With `--bench`,
+    /// microseconds per launch, rotating through copies of the keys that don't fit in L2.
+    fn qsa_indexer(&mut self) -> Result<()> {
+        use crate::qsa;
+        let Some(qi) = self.p.qsa_indexer.clone() else { return Ok(()) };
+        let (Some((kp, fp)), Some((ks, fs))) = (kernel(self.g, self.e, "qsa_index_prep"), kernel(self.g, self.e, "qsa_index_select")) else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let m = &self.p.model;
+        let (d, h, r, gb, width, max_groups) = (qi.head_dim as usize, qi.heads as usize, qi.compress_ratio as usize, qi.group_budget as usize, qi.width as usize, qi.max_groups as usize);
+        let max_pos = max_groups * r;
+        let eps = m.rms_eps;
+        let inv = qsa::inv_freq(m.rope_theta, qi.rotary_dim);
+        let to_f64 = |v: &[u16]| v.iter().map(|&x| bf2f(x) as f64).collect::<Vec<_>>();
+        let (qw, kw) = (self.rng.bf16(d), self.rng.bf16(d));
+        let (dqw, dkw) = (s.memcpy_stod(&qw)?, s.memcpy_stod(&kw)?);
+        let mut ring = s.alloc_zeros::<u16>(r * d)?;
+        let mut comp = s.alloc_zeros::<u16>(max_groups * d)?;
+        let mut q_out = s.alloc_zeros::<u16>(h * d)?;
+        let mut dpos = s.alloc_zeros::<i32>(1)?;
+        let mut didx = s.alloc_zeros::<u16>((h + 1) * d)?;
+        // --- prep: positions 0 .. 2R and max_pos - 2R .. max_pos, two groups each.
+        let (mut err_q, mut err_k, mut groups) = (0f64, 0f64, 0usize);
+        for start in [0usize, max_pos - 2 * r] {
+            let mut raws: Vec<Vec<u16>> = vec![];
+            for pos in start..start + 2 * r {
+                let row = self.rng.bf16((h + 1) * d);
+                s.memcpy_htod(&row, &mut didx)?;
+                s.memcpy_htod(&[pos as i32], &mut dpos)?;
+                unsafe {
+                    s.launch_builder(fp).arg(&didx).arg(&dqw).arg(&dkw).arg(&mut ring).arg(&mut comp).arg(&dpos).arg(&mut q_out)
+                        .launch(cfg(kp.grid, kp.block, 0))?
+                };
+                let want = qsa::prepare_query(&row[..h * d], d, &qw, eps, pos, &inv);
+                err_q = err_q.max(max_err_scaled(&to_f32(&s.memcpy_dtov(&q_out)?), &to_f64(&want)));
+                raws.push(row[h * d..].to_vec());
+                if (pos + 1) % r == 0 {
+                    let g = pos / r;
+                    let got = s.memcpy_dtov(&comp.slice(g * d..(g + 1) * d))?;
+                    let refs: Vec<&[u16]> = raws[raws.len() - r..].iter().map(|v| v.as_slice()).collect();
+                    let want = qsa::compress(&refs, &kw, eps, pos + 1 - r, &inv);
+                    err_k = err_k.max(max_err_scaled(&to_f32(&got), &to_f64(&want)));
+                    groups += 1;
+                }
+            }
+        }
+        let us = if self.o.bench {
+            s.memcpy_htod(&[(4 * r - 1) as i32], &mut dpos)?;
+            Some(time_us(&s, 200, |_| {
+                unsafe {
+                    s.launch_builder(fp).arg(&didx).arg(&dqw).arg(&dkw).arg(&mut ring).arg(&mut comp).arg(&dpos).arg(&mut q_out)
+                        .launch(cfg(kp.grid, kp.block, 0))?
+                };
+                Ok(())
+            })?)
+        } else { None };
+        self.push("qsa_index_prep", format!("{h} q heads, {groups} groups (to pos {}), q {err_q:.1e} k {err_k:.1e}", max_pos - 1), err_q.max(err_k), us, ((h + 1) * d * 2 + 2 * r * d * 2) as f64);
+        // --- score and select.
+        let q = self.rng.bf16(h * d);
+        let dq = s.memcpy_stod(&q)?;
+        let mut dscores = s.alloc_zeros::<f32>(max_groups)?;
+        let mut counter = s.alloc_zeros::<u32>(1)?;
+        let mut dsel = s.alloc_zeros::<i32>(width)?;
+        let mut contexts = vec![1usize, 5, 2051, 32768, max_pos];
+        contexts.retain(|&c| c <= max_pos);
+        contexts.dedup();
+        for ctx in contexts {
+            let pos = ctx - 1;
+            let e = qsa::eligible(pos, r, max_groups);
+            let mut keys = self.rng.bf16(e * d);
+            let mut planted = String::new();
+            if e > gb {
+                // Rank by f64 score, then copy the key at the threshold (rank gb - 1) into its two
+                // neighbours by id and the top key into the last group: exact ties.
+                let sc = qsa::scores(&q, &keys, d);
+                let mut ids: Vec<usize> = (0..e).collect();
+                ids.sort_by(|&a, &b| sc[b].total_cmp(&sc[a]));
+                let (t, top) = (ids[gb - 1], ids[0]);
+                let src = keys[t * d..(t + 1) * d].to_vec();
+                for u in [t.wrapping_sub(1), t + 1] {
+                    if u < e {
+                        keys[u * d..(u + 1) * d].copy_from_slice(&src);
+                    }
+                }
+                let top_key = keys[top * d..(top + 1) * d].to_vec();
+                keys[(e - 1) * d..e * d].copy_from_slice(&top_key);
+                planted = format!(", ties at group {t} and {top}");
+            }
+            if e > 0 {
+                s.memcpy_htod(&keys, &mut comp.slice_mut(..e * d))?;
+            }
+            s.memcpy_htod(&[pos as i32], &mut dpos)?;
+            let launch = |dscores: &mut cudarc::driver::CudaSlice<f32>, counter: &mut cudarc::driver::CudaSlice<u32>, dsel: &mut cudarc::driver::CudaSlice<i32>| -> Result<()> {
+                unsafe {
+                    s.launch_builder(fs).arg(&dq).arg(&comp).arg(&dpos).arg(&mut *dscores).arg(&mut *counter).arg(&mut *dsel)
+                        .launch(cfg(ks.grid, ks.block, 0))?
+                };
+                Ok(())
+            };
+            launch(&mut dscores, &mut counter, &mut dsel)?;
+            let first = s.memcpy_dtov(&dsel)?;
+            launch(&mut dscores, &mut counter, &mut dsel)?;
+            let sel = s.memcpy_dtov(&dsel)?;
+            let gscores = if e > 0 { s.memcpy_dtov(&dscores.slice(..e))? } else { vec![] };
+            let want = qsa::select(&gscores, pos, r, gb, width);
+            let exact = sel == want && first == sel;
+            let reference = qsa::scores(&q, &keys, d);
+            let err = if e > 0 { max_err_scaled(&gscores, &reference) } else { 0.0 };
+            // Timed over enough copies of the compressed keys that they can't stay in the 24 MB L2
+            // (decode reads every layer's cache from DRAM).
+            let us = if self.o.bench && e > 0 {
+                let bytes = e * d * 2;
+                let copies = (3 * self.p.target.l2_bytes as usize).div_ceil(bytes).max(1);
+                let mut big = s.alloc_zeros::<u16>(copies * e * d)?;
+                for c in 0..copies {
+                    s.memcpy_dtod(&comp.slice(..e * d), &mut big.slice_mut(c * e * d..(c + 1) * e * d))?;
+                }
+                Some(time_us(&s, 20.max(copies as u32), |i| {
+                    let c = i as usize % copies;
+                    let keys_c = big.slice(c * e * d..(c + 1) * e * d);
+                    unsafe {
+                        s.launch_builder(fs).arg(&dq).arg(&keys_c).arg(&dpos).arg(&mut dscores).arg(&mut counter).arg(&mut dsel)
+                            .launch(cfg(ks.grid, ks.block, 0))?
+                    };
+                    Ok(())
+                })?)
+            } else if self.o.bench {
+                Some(time_us(&s, 20, |_| launch(&mut dscores, &mut counter, &mut dsel))?)
+            } else { None };
+            let k = gb.min(e);
+            let what = if exact { "selection exact" } else if first != sel { "SECOND LAUNCH DIFFERS" } else { "SELECTION DIFFERS" };
+            self.push("qsa_index_select", format!("ctx {ctx}: {e} groups, {k} selected{planted}, {what}"), if exact { err } else { f64::INFINITY }, us, (e * d * 2) as f64);
+        }
+        Ok(())
+    }
+
     fn gemvs(&mut self) -> Result<()> {
         let s = self.e.stream().clone();
         let l2 = self.p.target.l2_bytes as usize;
@@ -1222,6 +1363,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.residual().context("residual_add")?;
     c.token_kernels().context("embed_gather and argmax_advance")?;
     c.gemvs().context("gemv")?;
+    c.qsa_indexer().context("qsa indexer")?;
     c.gemms().context("prefill gemm")?;
     c.decode_step().context("decode step")?;
     c.prefill_attention().context("prefill attention")?;

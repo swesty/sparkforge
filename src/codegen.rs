@@ -460,6 +460,358 @@ v_nonfinite(const bf16* __restrict__ v, long long n, unsigned* __restrict__ flag
 }
 "#;
 
+const QSA_INDEXER: &str = r#"
+namespace qsa_idx_ns {
+constexpr int D = @D@, H = @H@, R = @R@, ROT = @ROT@, GROUP_BUDGET = @GB@, WIDTH = @WIDTH@;
+constexpr int MAX_GROUPS = @MAXG@, CTAS = @CTAS@, THREADS = @THREADS@, WARPS = THREADS / 32;
+// Keys of the selection live in shared memory, CAND of them: SAMPLES sorted samples used to find a
+// threshold, then up to CAND - SAMPLES candidates at or above it.
+constexpr int CAND = 4096, SAMPLES = 256, CAND_MAX = CAND - SAMPLES;
+constexpr float EPS = @EPS@f, SCALE = @SCALE@f;  // SCALE = 1 / sqrt(D) in f32
+// inv_freq[i] = 1 / theta^(2i/ROT), computed on the host in f32 exactly as HF transformers does.
+__constant__ float INV_FREQ[ROT / 2] = {@INV_FREQ@};
+static_assert(D == 128 && ROT % 2 == 0 && ROT <= D && GROUP_BUDGET >= 1 && 2 * GROUP_BUDGET <= CAND_MAX && THREADS % 32 == 0, "qsa indexer shape");
+
+// Gemma RMSNorm of one D-vector held one element per thread (blockDim.x == D): x * rsqrt(mean(x^2)
+// + EPS) * (1 + w), rounded to bf16 (the reference stores the normalized value before RoPE).
+__device__ __forceinline__ float gemma_norm(float x, float w, float* red) {
+  const float s = warp_sum(x * x);
+  __syncthreads();  // `red` may still be read from the previous call
+  if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
+  __syncthreads();
+  float tot = 0.f;
+#pragma unroll
+  for (int i = 0; i < D / 32; ++i) tot += red[i];
+  return __bfloat162float(__float2bfloat16(x * rsqrtf(tot / D + EPS) * (1.f + w)));
+}
+
+// This thread's sin and cos at position p for NeoX RoPE on the leading ROT dimensions: the angle is
+// formed in f32 (as HF does) and sin/cos are exact (double sincos is not affected by
+// --use_fast_math).
+__device__ __forceinline__ float2 rope_sincos(int p) {
+  const int t = threadIdx.x;
+  if (t >= ROT) return make_float2(0.f, 1.f);
+  double sd, cd;
+  sincos((double)((float)p * INV_FREQ[t % (ROT / 2)]), &sd, &cd);
+  return make_float2((float)sd, (float)cd);
+}
+
+// NeoX half-split RoPE of one D-vector held one element per thread, with this thread's `rope_sincos`.
+__device__ __forceinline__ float rope_neox(float xn, float2 sc, float* xs) {
+  const int t = threadIdx.x;
+  __syncthreads();
+  xs[t] = xn;
+  __syncthreads();
+  if (t >= ROT) return xn;
+  return t < ROT / 2 ? xs[t] * sc.y - xs[t + ROT / 2] * sc.x : xs[t] * sc.y + xs[t - ROT / 2] * sc.x;
+}
+
+// An unsigned key in the order the selection ranks scores: every NaN above every number, -0 equal
+// to +0, otherwise the f32 order.
+__device__ __forceinline__ unsigned score_order(float s) {
+  unsigned u = __float_as_uint(s);
+  if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu)) return 0xffffffffu;
+  if (u == 0x80000000u) u = 0u;
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// The selection key of group g with score s: unique per group, larger is better, and an exact tie
+// goes to the lower id.
+__device__ __forceinline__ unsigned long long sel_key(float s, int g) {
+  return ((unsigned long long)score_order(s) << 32) | (unsigned long long)(0xffffffffu - (unsigned)g);
+}
+
+// Ascending bitonic sort of n (a power of two) keys in shared memory by the whole block.
+__device__ __forceinline__ void bitonic_sort(unsigned long long* k, int n) {
+  for (int size = 2; size <= n; size <<= 1) {
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int j = i ^ stride;
+        if (j > i) {
+          const unsigned long long a = k[i], b = k[j];
+          if (((i & size) == 0) == (a > b)) { k[i] = b; k[j] = a; }
+        }
+      }
+      __syncthreads();
+    }
+  }
+}
+
+__device__ __forceinline__ int pow2_at_least(int n) {
+  int p = 1;
+  while (p < n) p <<= 1;
+  return p;
+}
+
+}
+
+// QSA indexer, decode step at position *pos_p (one block of D threads). The index projection row
+// idx_qk holds H query heads then one raw key, each D wide. Every query head is Gemma-RMSNormed with
+// the shared weight q_w and rotated at the position (q_out, [H][D]). The raw key goes into slot
+// pos % R of the ring [R][D]; when the position completes a group of R, the group's representative
+// (the f32 mean of the R raw keys rounded to bf16, Gemma-RMSNormed with k_w, rotated at the group's
+// first position) is written to comp[pos / R]. Positions must arrive in order, one per step.
+extern "C" __global__ void __launch_bounds__(qsa_idx_ns::D)
+qsa_index_prep(const bf16* __restrict__ idx_qk, const bf16* __restrict__ q_w, const bf16* __restrict__ k_w,
+               bf16* __restrict__ raw_ring, bf16* __restrict__ comp, const int* __restrict__ pos_p, bf16* __restrict__ q_out) {
+  using namespace qsa_idx_ns;
+  __shared__ float red[D / 32];
+  __shared__ float xs[D];
+  const int t = threadIdx.x, pos = *pos_p;
+  const float qw = __bfloat162float(q_w[t]), kw = __bfloat162float(k_w[t]);
+  const float2 sc = rope_sincos(pos);
+  for (int h = 0; h < H; ++h) {
+    const float xn = gemma_norm(__bfloat162float(idx_qk[h * D + t]), qw, red);
+    q_out[h * D + t] = __float2bfloat16(rope_neox(xn, sc, xs));
+  }
+  raw_ring[(pos % R) * D + t] = idx_qk[H * D + t];
+  // The same for the whole block, so its barriers are uniform.
+  if ((pos + 1) % R == 0) {
+    // Slots 0..R-1 hold positions pos - R + 1 .. pos in order; this thread wrote its own element of
+    // the last one above.
+    float sum = 0.f;
+    for (int sl = 0; sl < R; ++sl) sum += __bfloat162float(raw_ring[sl * D + t]);
+    const float pooled = __bfloat162float(__float2bfloat16(sum / R));
+    const float kn = gemma_norm(pooled, kw, red);
+    comp[(size_t)(pos / R) * D + t] = __float2bfloat16(rope_neox(kn, rope_sincos(pos - (R - 1)), xs));
+  }
+}
+
+// QSA indexer scoring and selection, decode step at position *pos_p. Grid CTAS x THREADS: each warp
+// scores eligible groups g < E = min((pos + 1) / R, MAX_GROUPS) as sum_h relu(q_h . comp[g]) * SCALE
+// into scores[g]. The last CTA to finish (counter, reset by it for the next launch) selects the best
+// K = min(GROUP_BUDGET, E) groups exactly by the 64-bit key `sel_key`, unique per group. With more
+// than CAND_MAX groups it sorts SAMPLES evenly spaced keys and searches them for a threshold with
+// between K and CAND_MAX keys at or above it, counting exactly (and compacting as it counts); if the
+// search fails (a gap wider than CAND_MAX - K between neighbouring samples), an 8-bit radix select
+// finds the K-th key itself. A radix select over the candidates in shared memory keeps exactly the
+// best K, which are sorted and written in descending order to selected[WIDTH] as R positions each,
+// then the trailing tokens of the incomplete group, then -1.
+extern "C" __global__ void __launch_bounds__(qsa_idx_ns::THREADS)
+qsa_index_select(const bf16* __restrict__ q, const bf16* __restrict__ comp, const int* __restrict__ pos_p,
+                 float* __restrict__ scores, unsigned* __restrict__ counter, int* __restrict__ selected) {
+  using namespace qsa_idx_ns;
+  __shared__ float qs[H * D];
+  __shared__ unsigned long long keys[CAND];
+  __shared__ unsigned long long win[GROUP_BUDGET <= 64 ? 64 : GROUP_BUDGET <= 128 ? 128 : GROUP_BUDGET <= 256 ? 256 : GROUP_BUDGET <= 512 ? 512 : 1024];
+  __shared__ unsigned hist[256];
+  __shared__ unsigned info[4];
+  __shared__ int last;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int pos = *pos_p;
+  const int E = min((pos + 1) / R, MAX_GROUPS);
+  for (int i = tid; i < H * D; i += THREADS) qs[i] = __bfloat162float(q[i]);
+  __syncthreads();
+  float qr[H][4];
+#pragma unroll
+  for (int h = 0; h < H; ++h)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) qr[h][i] = qs[h * D + lane * 4 + i];
+  for (int g = blockIdx.x * WARPS + warp; g < E; g += CTAS * WARPS) {
+    const uint2 raw = *reinterpret_cast<const uint2*>(comp + (size_t)g * D + lane * 4);
+    const float k0 = __uint_as_float(raw.x << 16), k1 = __uint_as_float(raw.x & 0xffff0000u);
+    const float k2 = __uint_as_float(raw.y << 16), k3 = __uint_as_float(raw.y & 0xffff0000u);
+    float score = 0.f;
+#pragma unroll
+    for (int h = 0; h < H; ++h) {
+      const float d = warp_sum(qr[h][0] * k0 + qr[h][1] * k1 + qr[h][2] * k2 + qr[h][3] * k3);
+      // ReLU that keeps NaN, as torch's does.
+      score += ((__float_as_uint(d) & 0x7fffffffu) > 0x7f800000u) ? d : fmaxf(d, 0.f);
+    }
+    if (lane == 0) scores[g] = score * SCALE;
+  }
+  // The last CTA to arrive sees every score (release/acquire through the counter).
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) last = atomicAdd(counter, 1u) == (unsigned)(CTAS - 1);
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  if (tid == 0) *counter = 0u;
+  const int K = min(GROUP_BUDGET, E);
+  auto key_at = [&](int g) -> unsigned long long { return sel_key(__ldcg(scores + g), g); };
+  // Runs BODY for every key K_ of a group below E, as warp-uniform loop trips (BODY may use warp
+  // votes); VALID_ is false past E. Each trip issues four vector loads of four scores before using
+  // them, so a single CTA keeps enough loads in flight to stream the scores from L2.
+#define QSA_FOR_EACH_KEY(BODY)                                                                \
+  for (int base_ = warp * 128; base_ < E; base_ += THREADS * 16) {                            \
+    float4 v_[4];                                                                              \
+    _Pragma("unroll") for (int u_ = 0; u_ < 4; ++u_) {                                         \
+      const int g0_ = base_ + u_ * THREADS * 4 + lane * 4;                                     \
+      v_[u_] = make_float4(0.f, 0.f, 0.f, 0.f);                                                \
+      if (g0_ + 3 < E) v_[u_] = __ldcg(reinterpret_cast<const float4*>(scores + g0_));         \
+      else {                                                                                   \
+        if (g0_ < E) v_[u_].x = __ldcg(scores + g0_);                                          \
+        if (g0_ + 1 < E) v_[u_].y = __ldcg(scores + g0_ + 1);                                  \
+        if (g0_ + 2 < E) v_[u_].z = __ldcg(scores + g0_ + 2);                                  \
+      }                                                                                        \
+    }                                                                                          \
+    _Pragma("unroll") for (int u_ = 0; u_ < 4; ++u_) {                                         \
+      const int g0_ = base_ + u_ * THREADS * 4 + lane * 4;                                     \
+      const float sv_[4] = {v_[u_].x, v_[u_].y, v_[u_].z, v_[u_].w};                           \
+      _Pragma("unroll") for (int e_ = 0; e_ < 4; ++e_) {                                       \
+        const unsigned long long K_ = sel_key(sv_[e_], g0_ + e_);                              \
+        const bool VALID_ = g0_ + e_ < E;                                                      \
+        BODY                                                                                   \
+      }                                                                                        \
+    }                                                                                          \
+  }
+  // Counts the keys at or above `thr` and compacts the first `cap` of them into cand[], one atomic per
+  // warp vote and none for a vote with no key; returns the count (which may exceed `cap`).
+  auto gather = [&](unsigned long long thr, unsigned long long* cand, int cap) -> int {
+    if (tid == 0) info[3] = 0u;
+    __syncthreads();
+    QSA_FOR_EACH_KEY({
+      const bool take = VALID_ && K_ >= thr;
+      const unsigned vote = __ballot_sync(0xffffffffu, take);
+      if (vote) {
+        unsigned at = 0u;
+        if (lane == 0) at = atomicAdd(&info[3], (unsigned)__popc(vote));
+        at = __shfl_sync(0xffffffffu, at, 0) + __popc(vote & ((1u << lane) - 1u));
+        if (take && at < (unsigned)cap) cand[at] = K_;
+      }
+    })
+    __syncthreads();
+    const int c = (int)info[3];
+    __syncthreads();
+    return c;
+  };
+#undef QSA_FOR_EACH_KEY
+  unsigned long long* cand = keys;  // the candidates, compacted
+  int n = 0;
+  if (E <= CAND_MAX) {
+    // Every key is a candidate.
+    n = gather(0ull, cand, CAND_MAX);  // every real key is above 0 (its low word is > 0)
+  } else {
+    // Samples at evenly spaced ids, sorted, at the front; candidates after them.
+    for (int i = tid; i < SAMPLES; i += THREADS) keys[i] = key_at((int)((long long)i * E / SAMPLES));
+    __syncthreads();
+    bitonic_sort(keys, SAMPLES);
+    cand = keys + SAMPLES;
+    // Sample rank j from the top: about (j + 1) E / SAMPLES keys are at or above it, with a wide
+    // spread for small j. The first try aims at 3 K candidates, so it almost never catches fewer than
+    // K; after a miss, the rank is scaled by 1.5 K / count (the count grows about linearly with it),
+    // within the bounds the misses have set. Each try compacts as it counts.
+    const int target = 3 * K / 2;
+    int lo = 0, hi = SAMPLES - 1, j = min(SAMPLES - 1, (int)((long long)3 * K * SAMPLES / E));
+    bool found = false;
+    for (int it = 0; it < 12 && lo <= hi; ++it) {
+      const int c = gather(keys[SAMPLES - 1 - j], cand, CAND_MAX);
+      if (c >= K && c <= CAND_MAX) { n = c; found = true; break; }
+      if (c < K) lo = j + 1; else hi = j - 1;
+      const int guess = (int)((long long)(j + 1) * target / max(c, 1)) - 1;
+      j = min(hi, max(lo, guess));
+    }
+    if (!found) {
+      // A gap wider than CAND_MAX - K between neighbouring samples: find the K-th key itself by
+      // radix, then the keys at or above it are exactly K.
+      unsigned long long prefix = 0ull, mask = 0ull;
+      unsigned need = (unsigned)K;
+      for (int shift = 56; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += THREADS) hist[i] = 0u;
+        __syncthreads();
+        for (int g = tid; g < E; g += THREADS) {
+          const unsigned long long k = key_at(g);
+          if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (warp == 0) {
+          // Lane l holds bins 255 - 8l down to 248 - 8l; scan them from the top.
+          unsigned c[8], sum = 0u;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) { c[i] = hist[255 - 8 * lane - i]; sum += c[i]; }
+          unsigned incl = sum;
+#pragma unroll
+          for (int o = 1; o < 32; o <<= 1) {
+            const unsigned v = __shfl_up_sync(0xffffffffu, incl, o);
+            if (lane >= o) incl += v;
+          }
+          const unsigned excl = incl - sum;
+          if (excl < need && need <= incl) {
+            unsigned acc = excl;
+            for (int i = 0; i < 8; ++i) {
+              if (acc + c[i] >= need) { info[0] = 255u - 8u * lane - i; info[1] = need - acc; break; }
+              acc += c[i];
+            }
+          }
+        }
+        __syncthreads();
+        need = info[1];
+        prefix |= (unsigned long long)info[0] << shift;
+        mask |= 0xffull << shift;
+        __syncthreads();
+      }
+      n = gather(prefix, cand, CAND_MAX);
+    }
+  }
+  // Exactly the best K of the n candidates, by an 8-bit radix select in shared memory (stopping as
+  // soon as the threshold bucket holds exactly the keys still needed), into win[]; then sort those.
+  unsigned long long* best = cand;
+  if (n > K) {
+    unsigned long long prefix = 0ull, mask = 0ull;
+    unsigned need = (unsigned)K;
+    for (int shift = 56; shift >= 0; shift -= 8) {
+      for (int i = tid; i < 256; i += THREADS) hist[i] = 0u;
+      __syncthreads();
+      for (int i = tid; i < n; i += THREADS) {
+        const unsigned long long k = cand[i];
+        if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1u);
+      }
+      __syncthreads();
+      if (warp == 0) {
+        unsigned c[8], sum = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { c[i] = hist[255 - 8 * lane - i]; sum += c[i]; }
+        unsigned incl = sum;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+          const unsigned v = __shfl_up_sync(0xffffffffu, incl, o);
+          if (lane >= o) incl += v;
+        }
+        const unsigned excl = incl - sum;
+        if (excl < need && need <= incl) {
+          unsigned acc = excl;
+          for (int i = 0; i < 8; ++i) {
+            if (acc + c[i] >= need) { info[0] = 255u - 8u * lane - i; info[1] = need - acc; info[2] = c[i]; break; }
+            acc += c[i];
+          }
+        }
+      }
+      __syncthreads();
+      need = info[1];
+      prefix |= (unsigned long long)info[0] << shift;
+      mask |= 0xffull << shift;
+      const bool whole_bucket = info[2] == need;
+      __syncthreads();
+      if (whole_bucket) break;
+    }
+    // Keys above the threshold bucket, and every key in it: exactly K.
+    if (tid == 0) info[3] = 0u;
+    __syncthreads();
+    for (int i = tid; i < n; i += THREADS) {
+      const unsigned long long k = cand[i];
+      if ((k & mask) >= prefix) win[atomicAdd(&info[3], 1u)] = k;
+    }
+    __syncthreads();
+    best = win;
+  }
+  const int sort_n = pow2_at_least(max(K, 1));
+  for (int i = K + tid; i < sort_n; i += THREADS) best[i] = 0ull;
+  __syncthreads();
+  bitonic_sort(best, sort_n);
+  const int tail_start = (pos + 1) / R * R;
+  for (int i = tid; i < WIDTH; i += THREADS) {
+    int v = -1;
+    if (i < R * K) {
+      v = (int)(0xffffffffu - (unsigned)best[sort_n - 1 - i / R]) * R + i % R;
+    } else if (tail_start + (i - R * K) <= pos) {
+      v = tail_start + (i - R * K);
+    }
+    selected[i] = v;
+  }
+}
+"#;
+
 const RESIDUAL_ADD: &str = r#"
 namespace residual_ns { constexpr int HIDDEN = @HIDDEN@; static_assert(HIDDEN % 8 == 0, ""); }
 // Residual add in place: h = bf16(h + d), summed in f32. One thread per 8 elements; row blockIdx.y
@@ -1010,6 +1362,15 @@ fn mx8_entry(entry: String, g: &crate::plan::GemvPlan) -> KernelEntry {
 
 /// RoPE inverse frequencies exactly as HF transformers computes them in f32:
 /// `1.0 / (base ** (arange(0, dim, 2).float() / dim))`, then `rope_scaling` if present.
+/// The QSA indexer kernels for `qi`, with the model's RMSNorm epsilon and RoPE frequencies.
+fn qsa_indexer_source(p: &Plan, qi: &crate::plan::QsaIndexerPlan) -> String {
+    let inv = crate::qsa::inv_freq(p.model.rope_theta, qi.rotary_dim);
+    fill(QSA_INDEXER, &[("D", qi.head_dim.to_string()), ("H", qi.heads.to_string()), ("R", qi.compress_ratio.to_string()), ("ROT", qi.rotary_dim.to_string()),
+        ("GB", qi.group_budget.to_string()), ("WIDTH", qi.width.to_string()), ("MAXG", qi.max_groups.to_string()), ("CTAS", qi.score_ctas.to_string()),
+        ("THREADS", qi.threads.to_string()), ("EPS", format!("{:e}", p.model.rms_eps as f32)), ("SCALE", format!("{:e}", 1.0f32 / (qi.head_dim as f32).sqrt())),
+        ("INV_FREQ", inv.iter().map(|v| format!("{v:e}f")).collect::<Vec<_>>().join(", "))])
+}
+
 pub fn rope_inv_freq(m: &ModelSpec) -> Vec<f32> {
     let (theta, hd) = (m.rope_theta as f32, m.head_dim);
     (0..hd / 2)
@@ -1089,8 +1450,9 @@ pub fn generate(p: &Plan) -> Generated {
 
     // The hybrid layout (Gated DeltaNet, sparse attention, HyperConnection) has none of the dense
     // kernels below: RoPE rotates part of each head, attention reads selected positions, and most
-    // weights are MXFP8 or NVFP4. Only its NVFP4 GEMVs that tile have a kernel; every other op class
-    // is listed as planned, with no source, until its kernel exists.
+    // weights are MXFP8 or NVFP4. Only its NVFP4 GEMVs that tile and the QSA indexer (two kernels in
+    // place of the `qsa_indexer_score_topk` op) have kernels; every other op class is listed as
+    // planned, with no source, until its kernel exists.
     if m.hybrid.is_some() {
         let (mut helpers, mut mx8_helpers) = (false, false);
         for o in &p.ops {
@@ -1108,6 +1470,16 @@ pub fn generate(p: &Plan) -> Generated {
                 src += &mx8_source(&entry, g);
                 kernels.push(mx8_entry(entry, g));
                 continue;
+            }
+            if o.name == "qsa_indexer_score_topk" {
+                if let Some(qi) = &p.qsa_indexer {
+                    src += &qsa_indexer_source(p, qi);
+                    kernels.push(KernelEntry { entry: "qsa_index_prep".into(), file: "model.cu".into(), grid: [1, 1, 1], block: qi.head_dim, dyn_smem: 0, status: "generated",
+                        args: vec!["idx_qk", "q_w", "k_w", "raw_ring", "comp", "pos_p", "q_out"] });
+                    kernels.push(KernelEntry { entry: "qsa_index_select".into(), file: "model.cu".into(), grid: [qi.score_ctas, 1, 1], block: qi.threads, dyn_smem: 0, status: "generated",
+                        args: vec!["q", "comp", "pos_p", "scores", "counter", "selected"] });
+                    continue;
+                }
             }
             let (grid, block) = gemv.map_or((1, 0), |g| (g.grid, g.warps_per_block * 32));
             kernels.push(KernelEntry { entry: o.name.clone(), file: "model.cu".into(), grid: [grid, 1, 1], block, dyn_smem: 0, status: "planned", args: vec![] });

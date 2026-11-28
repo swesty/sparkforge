@@ -91,6 +91,16 @@ Generated kernels (all compile for `sm_121a` with NVRTC 13 and match the CPU ref
   then attention runs unchanged. If it does, each tile zeroes such values at its barrier, and the rows that attend
   one are NaN there.
 
+- `qsa_index_prep`, `qsa_index_select` — the QSA indexer of Qwen3.8 Flash Next, one decode row (semantics from b12x's
+  `attention/qsa/reference.py`, Apache-2.0). `qsa_index_prep` Gemma-RMSNorms the 4 index-query heads with one shared
+  weight and applies partial NeoX RoPE (64 of 128 dims), puts the raw index key in a 4-slot ring, and when a group of
+  4 positions completes writes its representative (the mean of the 4 raw keys, normalized and rotated at the group's
+  first position) to the bf16 compressed cache. `qsa_index_select` scores every completed group as
+  `Σ_h relu(q_h·k_g)/√128` across 96 CTAs; the last CTA to finish selects the best 512 exactly, by a 64-bit key of
+  score and inverted group id (an exact tie goes to the lower id): it searches 256 sorted samples for a threshold
+  with 512 to 3,840 keys above it, compacting them as it counts, radix-selects the best 512 in shared memory and
+  sorts them. The output is 2,051 token positions: 4 per group in score order, the trailing tokens, then -1.
+
 Planned (configs chosen, bodies TODO): grouped MoE prefill GEMM, NVFP4 and MXFP8 prefill GEMMs, W4A16 (AWQ/GPTQ) decode GEMVs,
 grouped MXFP8 expert GEMVs.
 
@@ -188,6 +198,24 @@ measured before the guard:
 | 64 × 64, 2 | 50.9 | 55.6 |
 | 64 × 32, 3 | 41.9 | 45.0 |
 
+**QSA indexer** (`verify configs/qwen3.8-flash-next-nvfp4.json --bench`, spark-5, CUDA 13.0, 2026-11-28, with a vLLM
+engine resident; keys rotated through copies that don't fit in L2, as decode reads them from DRAM). Prep and every
+selection match the CPU reference: at positions 0–7 and 262,136–262,143 the compressed keys bitwise and the queries
+within one bf16 rounding (worst 4.9e-3, where f32 and f64 normalization round a value differently), and the selection
+exactly, including ties planted at the threshold, at every context.
+
+| Context | Groups | `qsa_index_select` µs | Key scan |
+|---|---|---|---|
+| 1 | 0 | 4.1 | – |
+| 5 | 1 | 6.1 | – |
+| 2,051 | 512 | 12.9 | 128 KB |
+| 32,768 | 8,192 | 33.4 | 2 MB |
+| 262,144 | 65,536 | 121.6 | 16.8 MB |
+
+`qsa_index_prep` takes 6.1 µs. At 262K the launch moves the keys at about 138 GB/s overall. Its threshold search almost
+always catches K candidates in one gather pass (seeds 1–3 time 118–122 µs); a miss costs one more pass, about 20–30 µs.
+The first version (an 8-bit radix select straight over the scores) took 172.5 µs with the keys in L2.
+
 **Prefill GEMMs** (`verify --bench`, spark-5, CUDA 13.0, 2026-11-26, with a vLLM engine resident and idle; M = 2048):
 
 | Llama 3.1 8B | Tile | TFLOP/s | cuBLAS (PyTorch 2.13) |
@@ -260,7 +288,8 @@ Ordered by what moves tokens/s the most on GB10.
    FP4 tensor cores are actually used). Reference implementations: [sm121-kernels](https://github.com/blake-snc/sm121-kernels),
    [nvfp4bench design notes](https://github.com/secYOUre/nvfp4bench/blob/main/DESIGN.md).
 5. **Prefill attention**: dense causal FA2-style `attn_prefill` is done, and `generate` prefills through it and the GEMMs.
-   Next: QSA sparse prefill attention for Qwen3.8 Flash Next (SHA-757), which reuses its core.
+   Next: QSA sparse prefill attention for Qwen3.8 Flash Next (SHA-757), which reuses its core; its decode-side
+   indexer (`qsa_index_prep`, `qsa_index_select`) is done.
 6. **Autotune loop.** The planner proposes the top-k configs per shape; the runtime benchmarks them on the actual
    Spark once and writes the winner into the cache (the cache key already covers model + plan + arch).
 7. **Paged KV cache + batching.** Batch size becomes another compile-time parameter (B = 1, 2, 4, 8 variants).

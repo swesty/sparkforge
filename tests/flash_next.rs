@@ -65,9 +65,10 @@ fn flash_next_decode_bytes_match_the_checkpoint_headers() {
     // Context-free decode bytes per token from the safetensors headers: 7,338 MB.
     let free = p.budget.decode_bytes_per_token_ctx_free_gb.unwrap();
     assert!(close(free, 7.338, 0.01), "{free}");
-    // At 32K: plus FP8 KV for 2,051 selected positions and the indexer scan, in 12 layers.
+    // At 32K: plus FP8 KV for 2,051 selected positions and the scan of the bf16 indexer keys
+    // (8,192 groups of 128 x 2 bytes), in 12 layers.
     let ctx_mb = (p.budget.decode_bytes_per_token_gb - free) * 1e3;
-    assert!(close(ctx_mb, 2051.0 * 1024.0 * 12.0 / 1e6 + 8192.0 * 128.0 * 12.0 / 1e6, 0.001), "{ctx_mb}");
+    assert!(close(ctx_mb, 2051.0 * 1024.0 * 12.0 / 1e6 + 8192.0 * 256.0 * 12.0 / 1e6, 0.001), "{ctx_mb}");
     // Per-group figures from the headers, in MB per token.
     let g = plan::bytes_by_group(&p);
     let mb = |name: &str| g.iter().find(|(k, _)| *k == name).map(|(_, b)| b / 1e6).unwrap();
@@ -133,12 +134,25 @@ fn mxfp8_experts() -> Value {
 const FLASH_NEXT_GEMVS: [&str; 8] = ["gemv_gdn_in_proj", "gemv_gdn_out_proj", "gemv_qsa_in_proj", "gemv_qsa_o_proj",
     "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down"];
 
+/// The QSA indexer's two kernels, generated in place of the `qsa_indexer_score_topk` op.
+const INDEXER: [&str; 2] = ["qsa_index_prep", "qsa_index_select"];
+
+/// `gemvs` followed by the indexer kernels, as a hybrid manifest orders them.
+fn with_indexer(gemvs: &[&'static str]) -> Vec<&'static str> {
+    gemvs.iter().chain(INDEXER.iter()).copied().collect()
+}
+
 #[test]
 fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     let p = plan_of(&spec_of(&raw()).unwrap());
     let g = codegen::generate(&p);
-    assert_eq!(g.kernels.len(), p.ops.len(), "one manifest entry per op class");
-    assert_eq!(generated(&g), (FLASH_NEXT_GEMVS.to_vec(), 8));
+    assert_eq!(g.kernels.len(), p.ops.len() + 1, "one manifest entry per op class, two for the QSA indexer");
+    assert_eq!(generated(&g), (with_indexer(&FLASH_NEXT_GEMVS), 10));
+    assert!(!g.kernels.iter().any(|k| k.entry == "qsa_indexer_score_topk"), "the indexer op is its two kernels");
+    let qi = p.qsa_indexer.as_ref().unwrap();
+    assert_eq!((qi.heads, qi.head_dim, qi.compress_ratio, qi.group_budget, qi.width, qi.rotary_dim, qi.max_groups), (4, 128, 4, 512, 2051, 64, 65536));
+    let sel = g.kernels.iter().find(|k| k.entry == "qsa_index_select").unwrap();
+    assert_eq!((sel.grid, sel.block), ([96, 1, 1], 256));
     let qkvz = g.kernels.iter().find(|k| k.entry == "gemv_gdn_in_proj").unwrap();
     assert_eq!((qkvz.grid, qkvz.block, qkvz.dyn_smem, qkvz.args.clone()), ([2060, 1, 1], 256, 5120, vec!["W", "S", "x", "y"]));
     let up = g.kernels.iter().find(|k| k.entry == "gemv_expert_gate_up").unwrap();
@@ -151,7 +165,7 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     assert!(src.contains("constexpr int N = 16480, K = 2560, WARPS = 8;"), "{src}");
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
     assert!(note.contains("the NVFP4 GEMVs gemv_expert_gate_up, gemv_expert_down and the MXFP8 GEMVs gemv_gdn_in_proj, gemv_gdn_out_proj, \
-        gemv_qsa_in_proj, gemv_qsa_o_proj, gemv_shared_gate_up, gemv_shared_down are generated"), "{note}");
+        gemv_qsa_in_proj, gemv_qsa_o_proj, gemv_shared_gate_up, gemv_shared_down and the QSA indexer kernels qsa_index_prep, qsa_index_select are generated"), "{note}");
 }
 
 /// The Flash Next config with MXFP8 routed experts and every other entry removed, so no linear has
@@ -159,6 +173,8 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
 fn nothing_generated() -> Value {
     let mut v = mxfp8_experts();
     ql(&mut v).retain(|k, _| k.ends_with(".mlp.experts"));
+    // A 64-wide indexer head is outside the indexer kernels too.
+    v["text_config"]["indexer_head_dim"] = json!(64);
     v
 }
 
@@ -210,10 +226,10 @@ fn op_exists(p: &plan::Plan, n: &str) {
 
 #[test]
 fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_nothing() {
-    // MXFP8 experts have no grouped GEMV, so only the MXFP8 projections are generated.
+    // MXFP8 experts have no grouped GEMV, so only the MXFP8 projections and the indexer are generated.
     let p = plan_of(&spec_of(&mxfp8_experts()).unwrap());
     let want: Vec<&str> = FLASH_NEXT_GEMVS.iter().copied().filter(|e| !e.starts_with("gemv_expert")).collect();
-    assert_eq!(generated(&codegen::generate(&p)), (want, 6));
+    assert_eq!(generated(&codegen::generate(&p)), (with_indexer(&want), 8));
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
     let p = plan_of(&spec_of(&nothing_generated()).unwrap());
     let g = codegen::generate(&p);
@@ -451,8 +467,8 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     let g = codegen::generate(&p);
     // No GDN projections; the 36 former GDN layers' attention projections have no map entry (BF16,
     // the most common format, keeps the plain name), so the 12 MXFP8 ones carry a format suffix.
-    assert_eq!(generated(&g), (vec!["gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8", "gemv_expert_gate_up", "gemv_expert_down",
-        "gemv_shared_gate_up", "gemv_shared_down"], 6));
+    assert_eq!(generated(&g), (with_indexer(&["gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8", "gemv_expert_gate_up", "gemv_expert_down",
+        "gemv_shared_gate_up", "gemv_shared_down"]), 8));
     let mut v = raw();
     v["text_config"].as_object_mut().unwrap().remove("layer_types");
     assert!(format!("{:#}", spec_of(&v).unwrap_err()).contains("missing layer_types"));
@@ -545,7 +561,7 @@ fn the_top_level_model_type_identifies_qwen4_exp() {
     v["text_config"].as_object_mut().unwrap().remove("model_type");
     let p = plan_of(&spec_of(&v).unwrap());
     assert!(p.model.hybrid.is_some());
-    assert_eq!(generated(&codegen::generate(&p)).0, FLASH_NEXT_GEMVS);
+    assert_eq!(generated(&codegen::generate(&p)).0, with_indexer(&FLASH_NEXT_GEMVS));
 }
 
 #[test]

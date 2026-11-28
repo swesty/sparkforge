@@ -15,6 +15,7 @@ pub mod mx8;
 pub mod estimate;
 pub mod load_plan;
 pub mod plan;
+pub mod qsa;
 pub mod reference;
 pub mod target;
 pub mod tokenizer;
