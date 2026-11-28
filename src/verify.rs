@@ -880,6 +880,68 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// One MXFP8 GEMV (gpu-verification: checkpoint-format bytes against an independent f64
+    /// reference, the edge scales, and a BF16-max activation times a small block scale), then with
+    /// `--bench` its timing over at least `mx8::BENCH_MIN_COPIES` rotated weight copies.
+    fn mx8_gemv(&mut self, entry: &str, gp: &crate::plan::GemvPlan, k: &KernelEntry, f: &CudaFunction) -> Result<()> {
+        use crate::mx8::{bench_copies, Operands, BLOCK, PROBE_ROW};
+        let s = self.e.stream().clone();
+        let (n, kk) = (gp.n as usize, gp.k as usize);
+        let ops = Operands::random(n, kk, &mut crate::fp4::Rng(self.rng.next_u64() | 1))?;
+        let x = self.rng.bf16(kk);
+        let xf: Vec<f64> = x.iter().map(|&v| bf2f(v) as f64).collect();
+        let dx = s.memcpy_stod(&x)?;
+        let mut dy = s.alloc_zeros::<u16>(n)?;
+        let (mut dw, mut ds) = (s.memcpy_stod(&ops.w)?, s.memcpy_stod(&ops.s)?);
+        let launch = |dw: &cudarc::driver::CudaSlice<u8>, ds: &cudarc::driver::CudaSlice<u8>, x: &cudarc::driver::CudaSlice<u16>, dy: &mut cudarc::driver::CudaSlice<u16>| -> Result<Vec<f32>> {
+            unsafe { s.launch_builder(f).arg(dw).arg(ds).arg(x).arg(&mut *dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+            Ok(to_f32(&s.memcpy_dtov(dy)?))
+        };
+        let mut err = max_err(&launch(&dw, &ds, &dx, &mut dy)?, &ops.reference(&xf)?);
+        // With a single scale byte (N = 1, K = 32), the second edge scale takes a launch of its own.
+        if let Some(sw) = ops.edge_swapped() {
+            s.memcpy_htod(&sw.s, &mut ds)?;
+            err = err.max(max_err(&launch(&dw, &ds, &dx, &mut dy)?, &sw.reference(&xf)?));
+        }
+        let mut case = format!("N {n} K {kk}");
+        // Each probe rewrites row PROBE_ROW in place on the GPU (O(K) host memory whatever N is).
+        let kb = kk / BLOCK;
+        for p in ops.probes() {
+            s.memcpy_htod(&p.w, &mut dw.slice_mut(PROBE_ROW * kk..(PROBE_ROW + 1) * kk))?;
+            s.memcpy_htod(&p.s, &mut ds.slice_mut(PROBE_ROW * kb..(PROBE_ROW + 1) * kb))?;
+            let want = p.reference(&p.x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>());
+            let got = launch(&dw, &ds, &s.memcpy_stod(&p.x)?, &mut dy)?[PROBE_ROW];
+            // Exact probes must return the reference bit for bit; the other within one BF16 ulp.
+            let ok = got.is_finite() && if p.exact { got as f64 == want } else { (got as f64 - want).abs() <= want.abs() / 256.0 };
+            case += &format!(", {} {}", p.name, if ok { "ok" } else { "WRONG" });
+            if !ok {
+                err = f64::INFINITY;
+            }
+        }
+        drop((dw, ds));
+        let (wb, sb) = (n * kk, n * kk / crate::mx8::BLOCK);
+        let us = if self.o.bench {
+            // Weights are zero (the time does not depend on them); scales take both sides of the
+            // kernel's split at 1 in every warp step (`mx8::bench_scales`), not the tiny-scale path
+            // that zero bytes would time.
+            let copies = bench_copies(wb + sb, self.p.target.l2_bytes as usize);
+            let bw = s.alloc_zeros::<u8>(copies * wb)?;
+            let bs = s.memcpy_stod(&crate::mx8::bench_scales(copies * sb))?;
+            case += &format!(", {copies} copies timed with scales 2^-6..2^1");
+            if !crate::mx8::bench_dram(wb + sb, self.p.target.l2_bytes as usize) {
+                case += " (L2-resident, launch-bound: not a DRAM figure)";
+            }
+            Some(time_us(&s, 30.max(copies as u32), |i| {
+                let c = i as usize % copies;
+                let (w, sc) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));
+                unsafe { s.launch_builder(f).arg(&w).arg(&sc).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                Ok(())
+            })?)
+        } else { None };
+        self.push(entry, case, err, us, (wb + sb) as f64);
+        Ok(())
+    }
+
     /// Times an NVFP4 GEMV over weights that cannot sit in L2: a grouped one over banks of the whole
     /// expert table with each launch's experts unread for the last 3 x L2 bytes, a dense one rotating
     /// through enough copies to make 3 x L2. Weights are zero: the time does not depend on them.
@@ -1055,6 +1117,10 @@ impl Ctx<'_> {
             let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
             if let Some(fp) = &gp.fp4 {
                 self.fp4_gemv(&entry, &gp, fp, k, f)?;
+                continue;
+            }
+            if gp.mxfp8 {
+                self.mx8_gemv(&entry, &gp, k, f)?;
                 continue;
             }
             let (n, kk) = (gp.n as usize, gp.k as usize);

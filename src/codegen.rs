@@ -654,6 +654,120 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
 }
 "#;
 
+const MX8_HELPERS: &str = r#"
+#include <cuda_fp16.h>
+// MXFP8 helpers (GEMV_MX8). Two cvts per word: four E4M3 bytes (lowest first) to two f16 pairs.
+__device__ __forceinline__ void e4m3x4_to_f16x2(unsigned w, unsigned& h0, unsigned& h1) {
+  asm("{\n .reg .b16 lo, hi;\n mov.b32 {lo, hi}, %2;\n cvt.rn.f16x2.e4m3x2 %0, lo;\n cvt.rn.f16x2.e4m3x2 %1, hi;\n}"
+      : "=r"(h0), "=r"(h1) : "r"(w));
+}
+__device__ __forceinline__ float2 mx8_f16x2_to_f32x2(unsigned h) { return __half22float2(*reinterpret_cast<const __half2*>(&h)); }
+// f32 arithmetic that keeps subnormals: the module is compiled with --use_fast_math, which makes
+// plain f32 ops flush subnormal inputs and results to zero, and a subnormal partial (a weight times
+// a tiny activation, before a large scale) can still make a normal output.
+__device__ __forceinline__ float fma_sub(float a, float b, float c) { float d; asm("fma.rn.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c)); return d; }
+__device__ __forceinline__ float mul_sub(float a, float b) { float d; asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+__device__ __forceinline__ float add_sub(float a, float b) { float d; asm("add.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+__device__ __forceinline__ double f64_sub(float a) { double d; asm("cvt.f64.f32 %0, %1;" : "=d"(d) : "f"(a)); return d; }
+// UE8M0 byte e (2^(e - 127), 255 NaN) split into a factor for each weight and one for the chunk's
+// sum, so that neither step leaves f32's normal range early (each weight times `pre` stays normal,
+// which also keeps full precision):
+//   e < 10:        pre 2^-117 (weight x pre >= 2^-126), after 2^(e - 10);
+//   10 <= e < 127: pre 2^(e - 127), after 1 (a BF16-max activation times a small scale stays finite);
+//   127 <= e:      pre 1, after 2^(e - 127) (a large scale times a tiny activation stays finite).
+__device__ __forceinline__ void ue8m0_split(unsigned e, float& pre, float& after) {
+  // Branch-free: exponent fields min(max(e, 10), 127) and e < 10 ? e + 117 : max(e, 127), with
+  // 255 giving a NaN `pre` (and `after` 1).
+  const unsigned pe = min(max(e, 10u), 127u), ae = e < 10u ? e + 117u : e == 255u ? 127u : max(e, 127u);
+  pre = __uint_as_float(e == 255u ? 0x7fc00000u : pe << 23);
+  after = __uint_as_float(ae << 23);
+}
+"#;
+
+const GEMV_MX8: &str = r#"
+namespace @NS@ {
+constexpr int N = @N@, K = @K@, WARPS = @WARPS@;
+static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
+}
+// MXFP8 decode GEMV (W8A16) y[N] = W[N,K] . x[K]: E4M3 weights [N,K] and UE8M0 scales [N,K/32]
+// as the checkpoint stores them (W and x 16-byte aligned: whole allocations or 16-byte-aligned
+// views, as for the BF16 GEMV; x is staged with 16-byte loads), one output row per warp, 16 weight bytes per lane per load
+// (evict-first), each block's scale applied where it cannot overflow f32 early, f32 accumulation.
+extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
+@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y) {
+  using namespace @NS@;
+  extern __shared__ uint4 xs[];  // K/8 vectors of 8 bf16
+  for (int c = threadIdx.x; c < K / 8; c += WARPS * 32) xs[c] = reinterpret_cast<const uint4*>(x)[c];
+  __syncthreads();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int row = blockIdx.x * WARPS + warp;
+  if (row >= N) return;
+  const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * K);
+  const unsigned char* sr = S + (size_t)row * (K / 32);
+  // f32 arithmetic here keeps subnormals (fma_sub, mul_sub, add_sub). A chunk whose scale splits
+  // with `after` of 1 or more and whose scaled sum is below 2^100 adds into an f32 sum, which then
+  // stays below 2^100 x (K/512) and cannot overflow. Every other chunk is redone in f64 from its
+  // operands, with range to 2^1023: a tiny scale (after < 1), a scaled sum of 2^100 or more, and
+  // an f32 sum that is not finite. Real checkpoints never take the f64 path.
+  float accf = 0.f;
+  double accd = 0.0;
+#pragma unroll 4
+  for (int c = lane; c < K / 16; c += 32) {
+    const uint4 w = __ldcs(wr + c);
+    float s, after;
+    ue8m0_split(__ldg(sr + (c >> 1)), s, after);
+    const uint4 xa = xs[2 * c], xb = xs[2 * c + 1];
+    const unsigned wv[4] = {w.x, w.y, w.z, w.w};
+    const unsigned xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+    // A partial per chunk: the unrolled chunks' FMA chains are independent until the add.
+    float part = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      unsigned h0, h1;
+      e4m3x4_to_f16x2(wv[j], h0, h1);
+      const float2 a = mx8_f16x2_to_f32x2(h0), b = mx8_f16x2_to_f32x2(h1);
+      part = fma_sub(mul_sub(a.x, s), __uint_as_float(xv[2 * j] << 16), part);
+      part = fma_sub(mul_sub(a.y, s), __uint_as_float(xv[2 * j] & 0xffff0000u), part);
+      part = fma_sub(mul_sub(b.x, s), __uint_as_float(xv[2 * j + 1] << 16), part);
+      part = fma_sub(mul_sub(b.y, s), __uint_as_float(xv[2 * j + 1] & 0xffff0000u), part);
+    }
+    const float t = mul_sub(part, after);
+    if (after >= 1.f && fabsf(t) < 0x1p100f) {
+      accf = add_sub(accf, t);
+    } else {
+      // Cold path: a tiny scale, a scaled sum of 2^100 or more, or an f32 sum that overflowed (or
+      // a NaN weight or scale). The chunk is redone in f64 from its decoded operands, so f32
+      // rounding of the partial cannot be magnified by the scale.
+      double pd = 0.0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        unsigned h0, h1;
+        e4m3x4_to_f16x2(wv[j], h0, h1);
+        const float2 a = mx8_f16x2_to_f32x2(h0), b = mx8_f16x2_to_f32x2(h1);
+        pd = fma(f64_sub(mul_sub(a.x, s)), f64_sub(__uint_as_float(xv[2 * j] << 16)), pd);
+        pd = fma(f64_sub(mul_sub(a.y, s)), f64_sub(__uint_as_float(xv[2 * j] & 0xffff0000u)), pd);
+        pd = fma(f64_sub(mul_sub(b.x, s)), f64_sub(__uint_as_float(xv[2 * j + 1] << 16)), pd);
+        pd = fma(f64_sub(mul_sub(b.y, s)), f64_sub(__uint_as_float(xv[2 * j + 1] & 0xffff0000u)), pd);
+      }
+      accd = fma(pd, f64_sub(after), accd);
+    }
+  }
+  // The warp reduces in f32 when no lane took the f64 path and every f32 sum is far inside range;
+  // otherwise in f64, so huge lane sums that cancel stay exact.
+  if (__all_sync(0xffffffffu, accd == 0.0 && fabsf(accf) < 0x1p100f)) {
+    float r = accf;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) r = add_sub(r, __shfl_xor_sync(0xffffffffu, r, o));
+    if (lane == 0) y[row] = __float2bfloat16(r);
+  } else {
+    double acc = accd + f64_sub(accf);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = __double2bfloat16(acc);
+  }
+}
+"#;
+
 const GEMV: &str = r#"
 namespace @NS@ {
 constexpr int N = @N@, K = @K@, WARPS = @WARPS@, RPW = @RPW@;
@@ -883,6 +997,17 @@ fn fp4_entry(entry: String, f: &crate::plan::Fp4Gemv) -> KernelEntry {
     KernelEntry { entry, file: "model.cu".into(), grid: f.grid, block: crate::plan::FP4_WARPS * 32, dyn_smem: 0, status: "generated", args: FP4_ARGS.to_vec() }
 }
 
+/// Arguments of every generated MXFP8 GEMV, in launch order.
+pub const MX8_ARGS: [&str; 4] = ["W", "S", "x", "y"];
+
+fn mx8_source(entry: &str, g: &crate::plan::GemvPlan) -> String {
+    fill(GEMV_MX8, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.into()), ("N", g.n.to_string()), ("K", g.k.to_string()), ("WARPS", g.warps_per_block.to_string())])
+}
+
+fn mx8_entry(entry: String, g: &crate::plan::GemvPlan) -> KernelEntry {
+    KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "generated", args: MX8_ARGS.to_vec() }
+}
+
 /// RoPE inverse frequencies exactly as HF transformers computes them in f32:
 /// `1.0 / (base ** (arange(0, dim, 2).float() / dim))`, then `rope_scaling` if present.
 pub fn rope_inv_freq(m: &ModelSpec) -> Vec<f32> {
@@ -967,7 +1092,7 @@ pub fn generate(p: &Plan) -> Generated {
     // weights are MXFP8 or NVFP4. Only its NVFP4 GEMVs that tile have a kernel; every other op class
     // is listed as planned, with no source, until its kernel exists.
     if m.hybrid.is_some() {
-        let mut helpers = false;
+        let (mut helpers, mut mx8_helpers) = (false, false);
         for o in &p.ops {
             let gemv = p.gemv.iter().find(|g| g.linear == o.name);
             if let Some((g, f)) = gemv.and_then(|g| g.fp4.as_ref().map(|f| (g, f))) {
@@ -975,6 +1100,13 @@ pub fn generate(p: &Plan) -> Generated {
                 if !std::mem::replace(&mut helpers, true) { src += FP4_HELPERS; }
                 src += &fp4_source(&entry, g, f);
                 kernels.push(fp4_entry(entry, f));
+                continue;
+            }
+            if let Some(g) = gemv.filter(|g| g.mxfp8 && g.smem_bytes <= p.target.smem_per_block_optin) {
+                let entry = format!("gemv_{}", g.linear);
+                if !std::mem::replace(&mut mx8_helpers, true) { src += MX8_HELPERS; }
+                src += &mx8_source(&entry, g);
+                kernels.push(mx8_entry(entry, g));
                 continue;
             }
             let (grid, block) = gemv.map_or((1, 0), |g| (g.grid, g.warps_per_block * 32));
@@ -1019,13 +1151,29 @@ pub fn generate(p: &Plan) -> Generated {
     src += &fill(SILU_MUL, &[("INTER", inter.to_string())]);
     kernels.push(KernelEntry { entry: "silu_mul".into(), file: "model.cu".into(), grid: [(inter / 8).div_ceil(256), 1, 1], block: 256, dyn_smem: 0, status: "generated", args: vec!["gate_up", "out"] });
 
-    let mut helpers = false;
+    let (mut helpers, mut mx8_helpers) = (false, false);
     for g in &p.gemv {
         let entry = format!("gemv_{}", g.linear);
         if let Some(f) = &g.fp4 {
             if !std::mem::replace(&mut helpers, true) { src += FP4_HELPERS; }
             src += &fp4_source(&entry, g, f);
             kernels.push(fp4_entry(entry, f));
+            continue;
+        }
+        // MXFP8 weights take the MXFP8 GEMV whatever the linear's name (an `lm_head` whose tied
+        // embedding resolves to MXFP8 included); one whose staged activation exceeds the per-block
+        // limit, or that has no MXFP8 plan (K not whole 32-element blocks), stays `planned` and
+        // never reaches the BF16 GEMV below.
+        let fmt = p.linears.iter().find(|l| l.name == g.linear).map(|l| l.format)
+            .unwrap_or_else(|| if g.linear == "lm_head" { crate::plan::Formats::new(m).head() } else { m.weights });
+        if g.mxfp8 || fmt == crate::config::WeightFormat::Mxfp8 {
+            if g.mxfp8 && g.smem_bytes <= p.target.smem_per_block_optin {
+                if !std::mem::replace(&mut mx8_helpers, true) { src += MX8_HELPERS; }
+                src += &mx8_source(&entry, g);
+                kernels.push(mx8_entry(entry, g));
+            } else {
+                kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "planned", args: MX8_ARGS.to_vec() });
+            }
             continue;
         }
         // The staged BF16 GEMV: BF16 weights only, and it stages x in shared memory, so a K whose

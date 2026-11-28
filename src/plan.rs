@@ -41,6 +41,10 @@ pub struct GemvPlan {
     /// The NVFP4 GEMV's split-K launch; `None` (and absent from the JSON) for a BF16 GEMV.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fp4: Option<Fp4Gemv>,
+    /// The MXFP8 GEMV (E4M3 weights `[N, K]`, UE8M0 scales `[N, K/32]`, both as stored); absent from
+    /// the JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mxfp8: bool,
 }
 
 /// Rows `..end` (after the previous segment's end) take global scale column `col`.
@@ -468,15 +472,37 @@ fn hybrid_linears_noted(m: &ModelSpec, h: &Hybrid, f: &Formats, notes: &mut Vec<
     let class = |name: &str, n: u32, k: u32, layers: &[u32], rel: &str, notes: &mut Vec<String>| {
         class_linears(name, n, k, 1, 1, &f.class(layers, rel), notes)
     };
-    v.extend(class("gdn_in_proj_qkv", g.qkv_dim(), m.hidden, &gdn, "linear_attn.in_proj_qkv", notes));
-    v.extend(class("gdn_in_proj_z", g.value_dim(), m.hidden, &gdn, "linear_attn.in_proj_z", notes));
-    v.extend(class("gdn_in_proj_a", g.value_heads, m.hidden, &gdn, "linear_attn.in_proj_a", notes));
-    v.extend(class("gdn_in_proj_b", g.value_heads, m.hidden, &gdn, "linear_attn.in_proj_b", notes));
+    // Projections that read the same input fuse into one GEMV over their stacked rows (in this
+    // order) when, in every layer, all of them share one format; otherwise each is its own class.
+    // MXFP8 and BF16 rows carry no per-tensor scale, so the stack is a plain concatenation.
+    let fused = |name: &str, layers: &[u32], parts: &[(&str, u32, &str)], notes: &mut Vec<String>| -> Vec<Linear> {
+        let same = layers.iter().all(|&l| parts.iter().all(|p| f.layer(l, p.2) == f.layer(l, parts[0].2)));
+        // Only formats without a per-tensor scale stack as plain rows: an NVFP4 member's global
+        // scale would need its own row segment in the fused GEMV, and its 64-row tiling could be
+        // lost (q/k/v and z tile, 16,480 stacked rows do not). BF16 and MXFP8 members keep their K,
+        // so the fused GEMV has a kernel whenever they do.
+        let unscaled = layers.iter().all(|&l| matches!(f.layer(l, parts[0].2), WeightFormat::Bf16 | WeightFormat::Mxfp8));
+        if same && !unscaled {
+            notes.push(format!("{name}: its members carry per-tensor scales (NVFP4 or W4A16); they are planned as separate GEMVs"));
+            return parts.iter().flat_map(|p| class(p.0, p.1, m.hidden, layers, p.2, notes)).collect();
+        }
+        let n: u32 = parts.iter().map(|p| p.1).sum();
+        if same {
+            let out = class(name, n, m.hidden, layers, parts[0].2, notes);
+            for p in &parts[1..] {
+                f.class(layers, p.2);
+            }
+            out
+        } else {
+            notes.push(format!("{name}: its members differ in format in some layers; they are planned as separate GEMVs"));
+            parts.iter().flat_map(|p| class(p.0, p.1, m.hidden, layers, p.2, notes)).collect()
+        }
+    };
+    v.extend(fused("gdn_in_proj", &gdn, &[("gdn_in_proj_qkv", g.qkv_dim(), "linear_attn.in_proj_qkv"), ("gdn_in_proj_z", g.value_dim(), "linear_attn.in_proj_z"),
+        ("gdn_in_proj_a", g.value_heads, "linear_attn.in_proj_a"), ("gdn_in_proj_b", g.value_heads, "linear_attn.in_proj_b")], notes));
     v.extend(class("gdn_out_proj", m.hidden, g.value_dim(), &gdn, "linear_attn.out_proj", notes));
-    v.extend(class("qsa_q_proj", m.q_dim() * (1 + u32::from(q.output_gate)), m.hidden, &qsa, "self_attn.q_proj", notes));
-    v.extend(class("qsa_k_proj", m.kv_dim(), m.hidden, &qsa, "self_attn.k_proj", notes));
-    v.extend(class("qsa_v_proj", m.kv_dim(), m.hidden, &qsa, "self_attn.v_proj", notes));
-    v.extend(class("qsa_index_qk_proj", q.index_qk_dim(), m.hidden, &qsa, "self_attn.indexer.index_qk_proj", notes));
+    v.extend(fused("qsa_in_proj", &qsa, &[("qsa_q_proj", m.q_dim() * (1 + u32::from(q.output_gate)), "self_attn.q_proj"), ("qsa_k_proj", m.kv_dim(), "self_attn.k_proj"),
+        ("qsa_v_proj", m.kv_dim(), "self_attn.v_proj"), ("qsa_index_qk_proj", q.index_qk_dim(), "self_attn.indexer.index_qk_proj")], notes));
     v.extend(class("qsa_o_proj", m.hidden, m.q_dim(), &qsa, "self_attn.o_proj", notes));
     if let Some(e) = &m.moe {
         v.extend(class("router", e.num_experts, m.hidden, &all, "mlp.gate", notes));
@@ -666,6 +692,29 @@ fn plan_gemv(l: &Linear, t: &Target) -> GemvPlan {
         smem_bytes: l.k * 2, // bf16 activation vector staged once per block
         est_us: bytes / (t.dram_bw_effective_gbs * 1e3),
         fp4: None,
+        mxfp8: false,
+    }
+}
+
+/// Whether `l` gets the MXFP8 GEMV: MXFP8 storage with K a whole number of 32-element scale blocks,
+/// and one matrix (a routed-expert linear needs a grouped GEMV, which MXFP8 does not have).
+pub fn mx8_rows(l: &Linear) -> bool {
+    l.format == WeightFormat::Mxfp8 && !is_routed_expert(l) && l.copies == 1 && l.n > 0 && l.k > 0
+        && l.k.is_multiple_of(crate::mx8::BLOCK as u32)
+}
+
+/// MXFP8 decode GEMV launch (kernel-planning "MXFP8 decode GEMVs take one row per warp"): 8 warps,
+/// one output row each, the BF16 activation staged in shared memory. On GB10, 1 row per warp was at
+/// least as fast as 2, 4 or 8 for 16,480 x 2560 and used the fewest registers. `l` must satisfy
+/// `mx8_rows`.
+pub fn plan_gemv_mx8(l: &Linear, t: &Target) -> GemvPlan {
+    let warps_per_block = 8;
+    GemvPlan {
+        linear: l.name.clone(), n: l.n, k: l.k, warps_per_block, rows_per_warp: 1, grid: ceil_div(l.n, warps_per_block),
+        smem_bytes: l.k * 2,
+        est_us: l.bytes_one() * l.active as f64 / (t.dram_bw_effective_gbs * 1e3),
+        fp4: None,
+        mxfp8: true,
     }
 }
 
@@ -736,6 +785,7 @@ pub fn plan_gemv_fp4(l: &Linear, m: &ModelSpec, t: &Target) -> GemvPlan {
             grid: [blocks_x, splits, slots], workspace_bytes, counter_bytes,
             segments: fp4_segments(l, m, grouped), gscale_stride: if grouped { 3 } else { 0 }, x_stride,
         }),
+        mxfp8: false,
     }
 }
 
@@ -952,15 +1002,19 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     if m.hidden % 8 != 0 { notes.push("hidden not a multiple of 8; vectorized 16B loads disabled".into()); }
     if weight_bytes + kv > usable { notes.push("model + KV at requested ctx exceeds one Spark; plan tensor/pipeline parallel over ConnectX-7".into()); }
 
-    let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else { plan_gemv(l, t) };
+    let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else if mx8_rows(l) { plan_gemv_mx8(l, t) } else { plan_gemv(l, t) };
     let mut gemv: Vec<GemvPlan> = ls.iter().map(gemv_of).collect();
     gemv.push(gemv_of(&lm));
     if m.hybrid.is_some() {
-        let fp4: Vec<String> = gemv.iter().filter(|g| g.fp4.is_some()).map(|g| format!("gemv_{}", g.linear)).collect();
-        notes.insert(0, if fp4.is_empty() {
+        let names = |f: &dyn Fn(&GemvPlan) -> bool| -> Vec<String> { gemv.iter().filter(|g| f(g)).map(|g| format!("gemv_{}", g.linear)).collect() };
+        let (fp4, mx8) = (names(&|g| g.fp4.is_some()), names(&|g| g.mxfp8 && g.smem_bytes <= t.smem_per_block_optin));
+        let mut generated = vec![];
+        if !fp4.is_empty() { generated.push(format!("the NVFP4 GEMVs {}", fp4.join(", "))); }
+        if !mx8.is_empty() { generated.push(format!("the MXFP8 GEMVs {}", mx8.join(", "))); }
+        notes.insert(0, if generated.is_empty() {
             format!("{}: every decode op in this plan is planned, not generated; kernels arrive with the milestone M2 tickets, and `emit`/`verify` produce no kernels for this model yet", m.arch)
         } else {
-            format!("{}: the NVFP4 GEMVs {} are generated; every other decode op is planned, not generated, until its milestone M2 ticket lands", m.arch, fp4.join(", "))
+            format!("{}: {} are generated; every other decode op is planned, not generated, until its milestone M2 ticket lands", m.arch, generated.join(" and "))
         });
     }
     for g in gemv.iter().filter(|g| g.fp4.is_none() && g.smem_bytes > t.smem_per_block_optin) {

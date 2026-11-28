@@ -360,7 +360,8 @@ fn print_plan(p: &plan::Plan) {
     println!("\nDecode GEMV (memory-bound):");
     for g in &p.gemv {
         match &g.fp4 {
-            None => println!("  {:<16} N={:<6} K={:<6} warps/blk {} rows/warp {} grid {:<5} ~{:.1} us", g.linear, g.n, g.k, g.warps_per_block, g.rows_per_warp, g.grid, g.est_us),
+            None => println!("  {:<16} N={:<6} K={:<6} {}warps/blk {} rows/warp {} grid {:<5} ~{:.1} us", g.linear, g.n, g.k,
+                if g.mxfp8 { "MXFP8 " } else { "" }, g.warps_per_block, g.rows_per_warp, g.grid, g.est_us),
             Some(f) => println!("  {:<16} N={:<6} K={:<6} NVFP4 split-K {} x {} K tiles, {} slot(s), grid {}x{}x{}  ~{:.1} us", g.linear, g.n, g.k, f.splits, f.kt_per_split, f.slots, f.grid[0], f.grid[1], f.grid[2], g.est_us),
         }
     }
