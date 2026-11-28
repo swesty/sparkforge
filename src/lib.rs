@@ -14,6 +14,7 @@ pub mod repack;
 pub mod fp4;
 pub mod mx8;
 pub mod hc;
+pub mod gdn;
 pub mod estimate;
 pub mod load_plan;
 pub mod plan;
