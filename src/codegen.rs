@@ -1329,7 +1329,7 @@ namespace @NS@ {
 constexpr int N = @N@, H = @H@, S = @S@, L = @L@, R = S * H, WARPS = @WARPS@, BLOCKS = (N + WARPS - 1) / WARPS;
 constexpr float EPS = @EPS@;
 constexpr int PER = H / 8 / 32;  // 16-byte weight chunks per lane in one stream's slice of a row
-static_assert(H % 256 == 0 && N >= L && N - L <= S, "HyperConnection down shape");
+static_assert(H % 256 == 0 && N >= L && N - L <= S && 2 * H + 4 * WARPS + 16 <= 48 * 1024, "HyperConnection down shape");
 }
 // HyperConnection down (fused combine + grouped Gemma RMSNorm + merged down GEMV). CTA (bx, s):
 // stream s's combine comb = bf16(state[s] + 2 sigmoid(inj[s] / S) block) (state alone when block is
@@ -1366,7 +1366,8 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
     __align__(16) bf16 cb[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      cb[j] = __float2bfloat16(__bfloat162float(se[j]) + g * __bfloat162float(be[j]));
+      // Without a block output the state passes through bit for bit (state + 0 would turn -0 into +0).
+      cb[j] = block ? __float2bfloat16(__bfloat162float(se[j]) + g * __bfloat162float(be[j])) : se[j];
       const float v = __bfloat162float(cb[j]);
       ss += v * v;
     }

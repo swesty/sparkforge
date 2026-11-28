@@ -73,7 +73,8 @@ impl Operands {
     /// block output in +-1, injection logits in +-2: magnitudes like a trained mixer's, so each
     /// stage's output stays O(1).
     pub fn random(streams: usize, hidden: usize, lowrank: usize, inject: usize, rng: &mut Rng) -> Result<Operands> {
-        ensure!(streams > 0 && hidden % 8 == 0 && lowrank % 8 == 0 && inject <= streams, "HyperConnection shape S {streams} H {hidden} L {lowrank} inject {inject}");
+        // Only the up kernel needs lowrank a multiple of 8; down kernels exist at any rank.
+        ensure!(streams > 0 && hidden % 8 == 0 && lowrank > 0 && inject <= streams, "HyperConnection shape S {streams} H {hidden} L {lowrank} inject {inject}");
         let r = streams * hidden;
         let mut u = |a: f64| ((rng.next() >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) * a;
         let bf = |n: usize, a: f64, u: &mut dyn FnMut(f64) -> f64| (0..n).map(|_| f2bf(u(a))).collect::<Vec<u16>>();

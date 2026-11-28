@@ -283,9 +283,10 @@ activations not included). Walking M down each weight tile
 | `gemv_hc_down_inject` (324 x 10,240, with combine + norm) | 6.6 MB | 5.1e-3 | 30.9 | 215 |
 | `gemv_hc_down_final` (320 x 10,240) | 6.6 MB | 3.6e-3 | 31.1-31.4 | 209-211 |
 | `gemv_hc_up` (10,240 x 320, with SiLU + gated mean) | 6.6 MB | 3.8e-3 | 28.6-28.9 | 227-229 |
-| `hc_mixer` (down then up, back to back) | 13.2 MB | - | 60.9-61.9 | 213-217 |
+| `hc_mixer` (down then up, back to back) | 13.2 MB | - | 60.8-62.3 | 212-217 |
 
-  A mixer's budget is 1.15 x 13.2 MB / 245 GB/s = 61.9 µs; the 97 mixers per token cost about 5.9 ms. The down kernel
+  A mixer's budget is 1.15 x 13.2 MB / 245 GB/s = 61.9 µs: across runs the mixer measured 60.8-62.3 µs, on days when
+  the Llama BF16 `gemv_lm_head` read 236-239 GB/s rather than 245. The 97 mixers per token cost about 6 ms. The down kernel
   pays about 4-5 µs of fill and drain at its launch boundaries (6.6 MB per launch); PDL is the planned fix.
 
   MXFP8 timing rotates at least 8 weight copies, with scale bytes in the real range: with 2 copies of a 43.5 MB matrix

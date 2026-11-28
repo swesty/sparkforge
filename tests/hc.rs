@@ -104,3 +104,24 @@ fn without_a_combine_the_block_output_is_never_read() {
     assert!(b.state_out.iter().chain(&b.normalized).chain(&b.y).all(|v| v.is_finite()));
     assert_eq!((a.state_out, a.normalized, a.y), (b.state_out, b.normalized, b.y));
 }
+
+#[test]
+fn down_kernels_exist_at_ranks_the_up_kernel_cannot_take_and_respect_static_shared_memory() {
+    let with = |key: &str, val: u32| {
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap()).unwrap();
+        v["text_config"][key] = val.into();
+        plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 })
+    };
+    let has = |p: &plan::Plan, n: &str| p.gemv.iter().find(|g| g.linear == n).unwrap().hc.is_some();
+    // codex-review fp:129b185e723a: rank 321 has down kernels (and their operands), no up kernel.
+    let p = with("hc_lowrank", 321);
+    assert!(has(&p, "hc_down_inject") && has(&p, "hc_down_final") && !has(&p, "hc_up"));
+    let o = Operands::random(4, 256, 321, 4, &mut Rng(3)).unwrap();
+    assert_eq!(o.down(true, 1e-6).y.len(), 325);
+    // codex-review fp:aa2434a79f3c: a stream wider than 48 KB of static shared memory (2 B each)
+    // leaves the down kernels planned.
+    let p = with("hidden_size", 65536);
+    assert!(!has(&p, "hc_down_inject") && !has(&p, "hc_down_final"));
+    let p = with("hidden_size", 24320); // 2 x 24320 + 48 = 48,688 B <= 49,152 B
+    assert!(has(&p, "hc_down_inject"));
+}

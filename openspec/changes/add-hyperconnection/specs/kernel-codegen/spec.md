@@ -10,7 +10,7 @@ The down kernel SHALL take `W_down, W_inject, state, block_output, injection, no
 
 #### Scenario: First mixer
 - **WHEN** the down kernel runs with no block output, while the block buffer it is not given holds NaN
-- **THEN** it normalizes the state as given, the combined state it writes equals the state, and the outputs are finite
+- **THEN** it normalizes the state as given, the combined state it writes equals the state bit for bit (signed zeros included), and the outputs are finite
 
 ### Requirement: HyperConnection stream partials merge deterministically
 

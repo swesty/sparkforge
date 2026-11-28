@@ -822,6 +822,10 @@ fn plan_gemv(l: &Linear, t: &Target) -> GemvPlan {
 /// Warps per block of the HyperConnection kernels: one down row, or one up output, per warp.
 pub const HC_WARPS: u32 = 8;
 
+/// The static shared memory a CUDA block may declare (dynamic shared memory can opt in to more;
+/// static arrays cannot).
+pub const HC_STATIC_SMEM: u32 = 48 * 1024;
+
 /// The HyperConnection mixer GEMV plan for `l` (`hc_down_inject`, `hc_down_final` or `hc_up` of a
 /// hybrid model, BF16), or `None` for any other linear.
 pub fn plan_gemv_hc(l: &Linear, m: &ModelSpec, t: &Target) -> Option<GemvPlan> {
@@ -830,12 +834,15 @@ pub fn plan_gemv_hc(l: &Linear, m: &ModelSpec, t: &Target) -> Option<GemvPlan> {
     if l.format != WeightFormat::Bf16 {
         return None;
     }
-    // The kernels' shape preconditions (their static_asserts), so a plan never promises a kernel that
-    // does not compile: the down kernel gives each lane whole 16-byte chunks of a 2560-wide stream
-    // slice (hidden a multiple of 256) and at most `streams` injection rows; the up kernel holds a
+    // The kernels' shape preconditions (their static_asserts and static shared memory), so a plan
+    // never promises a kernel that does not compile: the down kernel gives each lane whole 16-byte
+    // chunks of a stream slice (hidden a multiple of 256) and at most `streams` injection rows; the up kernel holds a
     // row of the bottleneck in at most two 16-byte chunks per lane (lowrank a multiple of 8, at most
     // 512) and one output per warp (hidden a multiple of 8).
-    let down_ok = hidden.is_multiple_of(256) && l.n >= lowrank && l.n - lowrank <= streams;
+    // The down kernel also keeps one stream in static shared memory (2 x hidden bytes, plus the
+    // reduction scratch), which cannot exceed the 48 KB static limit per block.
+    let down_smem = 2 * hidden + 4 * HC_WARPS + 16;
+    let down_ok = hidden.is_multiple_of(256) && down_smem <= HC_STATIC_SMEM && l.n >= lowrank && l.n - lowrank <= streams;
     let up_ok = lowrank.is_multiple_of(8) && lowrank <= 512 && hidden.is_multiple_of(HC_WARPS);
     let hc = match l.name.as_str() {
         // Grid (row blocks, streams): each CTA computes one stream's combine and norm and that

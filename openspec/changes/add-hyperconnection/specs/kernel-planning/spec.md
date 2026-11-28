@@ -10,11 +10,15 @@ Each BF16 HyperConnection mixer SHALL be planned as two kernels with 8 warps per
 
 ### Requirement: A HyperConnection kernel is planned only for shapes it compiles
 
-A HyperConnection kernel SHALL get its plan only when the shape meets its preconditions: for the down kernels, hidden a multiple of 256 and at most `streams` injection rows; for the up kernel, lowrank a multiple of 8 and at most 512. Otherwise that kernel SHALL stay `planned` with no source.
+A HyperConnection kernel SHALL get its plan only when the shape meets its preconditions: for the down kernels, hidden a multiple of 256, a stream within 48 KB of static shared memory, and at most `streams` injection rows; for the up kernel, lowrank a multiple of 8 and at most 512. Otherwise that kernel SHALL stay `planned` with no source.
 
 #### Scenario: Shapes the kernels cannot compile
-- **WHEN** the Flash Next config sets `hc_lowrank` to 520, or `hidden_size` to 2688
-- **THEN** `hc_up` (for 520), or both down kernels (for 2688), get no HyperConnection plan and stay `planned` with no source, while the other kernels are still generated
+- **WHEN** the Flash Next config sets `hc_lowrank` to 520, or `hidden_size` to 2688 or 65536
+- **THEN** `hc_up` (for 520), or both down kernels (for 2688 and 65536), get no HyperConnection plan and stay `planned` with no source, while the other kernels are still generated
+
+#### Scenario: A rank only the down kernels take
+- **WHEN** the Flash Next config sets `hc_lowrank` to 321
+- **THEN** both down kernels (325 and 321 rows) are generated and verified, and `hc_up` stays planned
 
 ### Requirement: The mixer's combine and norm are part of its down kernel
 

@@ -980,9 +980,11 @@ impl Ctx<'_> {
                 }
                 (o, true)
             }).collect();
-            // Without a combine, a NaN-poisoned block output must not matter (the kernel never reads it).
+            // Without a combine, a NaN-poisoned block output must not matter (the kernel never reads it),
+            // and the state passes through bit for bit, signed zeros included.
             let mut poisoned = ops.clone();
             poisoned.block.iter_mut().for_each(|b| *b = 0x7fc0);
+            (poisoned.state[0], poisoned.state[1]) = (0x8000, 0x0000);
             inputs.push((poisoned, false));
             for (i, (o, combine)) in inputs.iter().enumerate() {
                 let want = o.down(*combine, eps);
@@ -996,7 +998,11 @@ impl Ctx<'_> {
                 }
                 let y = s.memcpy_dtov(&dy)?;
                 err = err.max(max_err(&to_f32(&y), &want.y));
-                err = err.max(max_err(&to_f32(&s.memcpy_dtov(&dso)?), &want.state_out));
+                let so = s.memcpy_dtov(&dso)?;
+                if !*combine && so != o.state {
+                    err = f64::INFINITY; // the no-combine state must pass through bit for bit
+                }
+                err = err.max(max_err(&to_f32(&so), &want.state_out));
                 err = err.max(max_err(&to_f32(&s.memcpy_dtov(&dno)?), &want.normalized));
                 if i == 0 {
                     first = y;
