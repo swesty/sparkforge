@@ -301,8 +301,8 @@ activations not included). Walking M down each weight tile
   algorithms other than NVFP4 and MIXED_PRECISION; any other `quant_method`; hybrid linear-attention models other
   than `qwen4_exp`; partial rotary on dense models. `--format` overrides the quantization check.
 - Mostly planned: Qwen3.8 Flash Next (`qwen4_exp`). `plan` derives its op classes and byte budget. `emit`
-  generates its two NVFP4 routed-expert GEMVs, its six MXFP8 projection GEMVs and its three HyperConnection mixer kernels
-  and lists every other op as planned, and `verify` checks those eleven;
+  generates its two NVFP4 routed-expert GEMVs, its six MXFP8 projection GEMVs, its three HyperConnection mixer kernels
+  and its two QSA indexer kernels and lists every other op as planned, and `verify` checks those thirteen;
   `verify-weights` refuses it. `weights` checks its checkpoint tensor by tensor, and `load-weights` copies it into
   GPU memory.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`),

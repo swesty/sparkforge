@@ -33,7 +33,7 @@ omitted.
 
 #### Scenario: Flash Next plan
 - **WHEN** `verify` runs for `configs/qwen3.8-flash-next-nvfp4.json`
-- **THEN** `gemv_expert_gate_up` and `gemv_expert_down` are checked with 10 slots each, the six MXFP8 GEMVs and the three HyperConnection kernels are checked, and every other op class is listed as skipped
+- **THEN** `gemv_expert_gate_up` and `gemv_expert_down` are checked with 10 slots each, the six MXFP8 GEMVs, the QSA indexer kernels and the three HyperConnection kernels are checked, and every other op class is listed as skipped
 
 ### Requirement: Verification refuses a model with no generated kernels
 
