@@ -71,6 +71,11 @@ Generated kernels (all compile for `sm_121a` with NVRTC 13 and match the CPU ref
   byte, f32 accumulation, no shared memory. K is split across blocks until about 20 warps per SM are busy, and the
   last split to finish each tile sums the partials in a fixed order in the same launch, so the result is bitwise
   reproducible. Routed experts get one launch for all active experts, with expert ids read from the GPU.
+- `gemv_<linear>` for MXFP8 weights — BF16 activations against E4M3 weights with a power-of-two (UE8M0) scale per 32
+  (W8A16), reading the checkpoint's row-major layout as stored: one output row per warp, 16 weight bytes per lane per
+  evict-first load, two `cvt.rn.f16x2.e4m3x2` per 4 bytes, each weight scaled by its block before the activation
+  multiply, f32 accumulation. Projections that share an input (Flash Next's GDN `in_proj_{qkv,z,a,b}` and sparse-attention
+  `q/k/v/indexer` projections) are planned as one GEMV over their stacked rows.
 
 - `gemm_<linear>` — BF16 prefill GEMM (C = A · Wᵀ, f32 accumulation) with the prompt length as an argument: a
   `cp.async` pipeline into shared memory padded 16 bytes per row, `ldmatrix`, `mma.sync m16n8k16` on 64x64 or 64x32
@@ -85,7 +90,8 @@ Generated kernels (all compile for `sm_121a` with NVRTC 13 and match the CPU ref
   then attention runs unchanged. If it does, each tile zeroes such values at its barrier, and the rows that attend
   one are NaN there.
 
-Planned (configs chosen, bodies TODO): grouped MoE prefill GEMM, NVFP4 and MXFP8 prefill GEMMs, W4A16 (AWQ/GPTQ) decode GEMVs.
+Planned (configs chosen, bodies TODO): grouped MoE prefill GEMM, NVFP4 and MXFP8 prefill GEMMs, W4A16 (AWQ/GPTQ) decode GEMVs,
+grouped MXFP8 expert GEMVs.
 
 ## Usage
 
@@ -208,6 +214,18 @@ activations not included). Walking M down each weight tile
   CUDA graph does not remove (220-223 GB/s captured) and PDL should overlap. The Llama 3.1 8B BF16 `gemv_lm_head` measured 242-246 GB/s.
   Qwen3-30B-A3B in NVFP4 sums to 39.4 tok/s (ceiling 43.5), with its BF16 `lm_head` 2.6 ms of the 25 ms.
 
+| MXFP8 GEMV, Flash Next (spark-5, CUDA 13.0, 2026-11-28) | Weight + scale bytes | Max error | µs | GB/s |
+|---|---|---|---|---|
+| `gemv_gdn_in_proj` (16,480 x 2560, fused q/k/v, z, a, b) | 43.5 MB | 3.7e-3 | 176 | 247 |
+| `gemv_qsa_in_proj` (13,952 x 2560, fused q, k, v, indexer) | 36.8 MB | 3.8e-3 | 147 | 250 |
+| `gemv_gdn_out_proj`, `gemv_qsa_o_proj` (2560 x 6144) | 16.2 MB | 3.7e-3 | 70 | 232 |
+| `gemv_shared_gate_up` (1280 x 2560) | 3.4 MB | 3.7e-3 | 15.8 | 212-216 |
+| `gemv_shared_down` (2560 x 640) | 1.7 MB | 3.6e-3 | 8.9 | 187-190 |
+
+  MXFP8 timing rotates at least 8 weight copies: with 2 copies of a 43.5 MB matrix (what 3x the L2 gives) part of it
+  stayed in L2 and read 270-280 GB/s. The Llama 3.1 8B BF16 `gemv_lm_head` read 238 GB/s in the same session, so
+  GB10 bandwidth that day was a few percent below the 242-251 GB/s measured on earlier days.
+
 ## Not supported yet (rejected or flagged, never silently wrong)
 
 - Rejected at parse time: `rope_scaling` other than `llama3` (yarn, dynamic, linear, longrope); MLA attention
@@ -215,7 +233,8 @@ activations not included). Walking M down each weight tile
   algorithms other than NVFP4 and MIXED_PRECISION; any other `quant_method`; hybrid linear-attention models other
   than `qwen4_exp`; partial rotary on dense models. `--format` overrides the quantization check.
 - Mostly planned: Qwen3.8 Flash Next (`qwen4_exp`). `plan` derives its op classes and byte budget. `emit`
-  generates its two NVFP4 routed-expert GEMVs and lists every other op as planned, and `verify` checks those two;
+  generates its two NVFP4 routed-expert GEMVs and its six MXFP8 projection GEMVs and lists every other op as planned,
+  and `verify` checks those eight;
   `verify-weights` refuses it. `weights` checks its checkpoint tensor by tensor, and `load-weights` copies it into
   GPU memory.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`),
@@ -232,8 +251,8 @@ Ordered by what moves tokens/s the most on GB10.
    Next: a scalar Rust reference forward pass to diff every layer against.
 2. **End-to-end BF16 decode** for one dense model using the existing kernels and a CUDA Graph per decode step
    (the launch count is fixed, so graph capture is simple). Measure against the roofline the planner prints.
-3. **Quantized decode GEMVs.** NVFP4 (e2m1 + e4m3 per-16 scales) is done, dense and grouped. Next: W4A16
-   (AWQ/GPTQ layouts) and MXFP8 with dequant in registers.
+3. **Quantized decode GEMVs.** NVFP4 (e2m1 + e4m3 per-16 scales) is done, dense and grouped; MXFP8 (e4m3 + UE8M0
+   per-32 scales) is done for dense projections. Next: W4A16 (AWQ/GPTQ layouts).
 4. **Prefill GEMMs** from `gemm_tiles.cuh`: `ldmatrix` + `mma.sync.m16n8k16` BF16 with `cp.async`/TMA multistage
    pipelines, then `kind::mxf4nvf4.block_scale m16n8k64` for true W4A4 NVFP4 (needs activation quantization, so the
    FP4 tensor cores are actually used). Reference implementations: [sm121-kernels](https://github.com/blake-snc/sm121-kernels),

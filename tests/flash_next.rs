@@ -88,8 +88,19 @@ fn flash_next_plans_one_op_per_distinct_kernel() {
     assert_eq!(names.len(), p.ops.len(), "op names are unique");
     assert!((25..=40).contains(&p.ops.len()), "about 30 distinct kernels, not one per layer: {}", p.ops.len());
     let op = |n: &str| p.ops.iter().find(|o| o.name == n).unwrap_or_else(|| panic!("missing op {n}"));
-    assert_eq!((op("gdn_in_proj_qkv").per_token, op("gdn_in_proj_qkv").format), (36, Some(WeightFormat::Mxfp8)));
-    assert_eq!((op("qsa_q_proj").per_token, op("qsa_q_proj").shape.as_str()), (12, "N=12288 K=2560"));
+    // The projections that share an input are one GEMV over their stacked rows: GDN q/k/v, z, a, b
+    // (10240 + 6144 + 48 + 48) and sparse-attention q (with its gate), k, v, indexer (12288 + 512 +
+    // 512 + 640).
+    assert_eq!((op("gdn_in_proj").per_token, op("gdn_in_proj").format, op("gdn_in_proj").shape.as_str()), (36, Some(WeightFormat::Mxfp8), "N=16480 K=2560"));
+    assert_eq!((op("qsa_in_proj").per_token, op("qsa_in_proj").shape.as_str()), (12, "N=13952 K=2560"));
+    for n in ["gdn_in_proj_qkv", "gdn_in_proj_z", "gdn_in_proj_a", "gdn_in_proj_b", "qsa_q_proj", "qsa_k_proj", "qsa_v_proj", "qsa_index_qk_proj"] {
+        assert!(p.ops.iter().all(|o| o.name != n), "{n} is fused");
+    }
+    // Fusing changes no byte: the fused classes read exactly what their members did.
+    let mb = |n: &str| op(n).bytes_per_token / 1e6;
+    assert!(close(mb("gdn_in_proj"), 36.0 * 16480.0 * 2560.0 * 1.03125 / 1e6, 1e-9) && close(mb("qsa_in_proj"), 12.0 * 13952.0 * 2560.0 * 1.03125 / 1e6, 1e-9));
+    let g = p.gemv.iter().find(|g| g.linear == "gdn_in_proj").unwrap();
+    assert_eq!((g.mxfp8, g.warps_per_block, g.rows_per_warp, g.grid, g.smem_bytes), (true, 8, 1, 2060, 5120));
     assert_eq!(op("expert_gate_up").format, Some(WeightFormat::Nvfp4));
     assert_eq!((op("hc_down_inject").per_token, op("hc_down_final").per_token, op("hc_up").per_token), (96, 1, 97));
     assert_eq!((op("lm_head").per_token, op("lm_head").format), (1, Some(WeightFormat::Bf16)));
@@ -118,12 +129,18 @@ fn mxfp8_experts() -> Value {
     v
 }
 
+/// Flash Next's generated GEMVs, in op order: its MXFP8 projections and its NVFP4 routed experts.
+const FLASH_NEXT_GEMVS: [&str; 8] = ["gemv_gdn_in_proj", "gemv_gdn_out_proj", "gemv_qsa_in_proj", "gemv_qsa_o_proj",
+    "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down"];
+
 #[test]
-fn flash_next_generates_only_its_nvfp4_expert_gemvs() {
+fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     let p = plan_of(&spec_of(&raw()).unwrap());
     let g = codegen::generate(&p);
     assert_eq!(g.kernels.len(), p.ops.len(), "one manifest entry per op class");
-    assert_eq!(generated(&g), (vec!["gemv_expert_gate_up", "gemv_expert_down"], 2));
+    assert_eq!(generated(&g), (FLASH_NEXT_GEMVS.to_vec(), 8));
+    let qkvz = g.kernels.iter().find(|k| k.entry == "gemv_gdn_in_proj").unwrap();
+    assert_eq!((qkvz.grid, qkvz.block, qkvz.dyn_smem, qkvz.args.clone()), ([2060, 1, 1], 256, 5120, vec!["W", "S", "x", "y"]));
     let up = g.kernels.iter().find(|k| k.entry == "gemv_expert_gate_up").unwrap();
     assert_eq!((up.grid, up.block, up.dyn_smem), ([3, 5, 10], 256, 0));
     // The fused gate/up rows take gate and up scales from the [E, 3] table; down reads column 2.
@@ -131,13 +148,28 @@ fn flash_next_generates_only_its_nvfp4_expert_gemvs() {
     assert!(src.contains("seg_col(int row) { return row < 640 ? 0 : 1; }"), "{src}");
     assert!(src.contains("seg_col(int /*row*/) { return 2; }"));
     assert!(src.contains("constexpr int GS_STRIDE = 3, X_STRIDE = 640;") && src.contains("constexpr int GS_STRIDE = 3, X_STRIDE = 0;"));
+    assert!(src.contains("constexpr int N = 16480, K = 2560, WARPS = 8;"), "{src}");
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
-    assert!(note.contains("gemv_expert_gate_up, gemv_expert_down are generated"), "{note}");
+    assert!(note.contains("the NVFP4 GEMVs gemv_expert_gate_up, gemv_expert_down and the MXFP8 GEMVs gemv_gdn_in_proj, gemv_gdn_out_proj, \
+        gemv_qsa_in_proj, gemv_qsa_o_proj, gemv_shared_gate_up, gemv_shared_down are generated"), "{note}");
+}
+
+/// The Flash Next config with MXFP8 routed experts and every other entry removed, so no linear has
+/// an NVFP4 or MXFP8 GEMV: routed experts need a grouped kernel and everything else is BF16.
+fn nothing_generated() -> Value {
+    let mut v = mxfp8_experts();
+    ql(&mut v).retain(|k, _| k.ends_with(".mlp.experts"));
+    v
 }
 
 #[test]
-fn a_hybrid_without_nvfp4_experts_generates_nothing() {
+fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_nothing() {
+    // MXFP8 experts have no grouped GEMV, so only the MXFP8 projections are generated.
     let p = plan_of(&spec_of(&mxfp8_experts()).unwrap());
+    let want: Vec<&str> = FLASH_NEXT_GEMVS.iter().copied().filter(|e| !e.starts_with("gemv_expert")).collect();
+    assert_eq!(generated(&codegen::generate(&p)), (want, 6));
+    assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
+    let p = plan_of(&spec_of(&nothing_generated()).unwrap());
     let g = codegen::generate(&p);
     assert_eq!(generated(&g), (vec![], 0));
     assert!(p.notes.iter().any(|n| n.contains("every decode op in this plan is planned, not generated")), "{:#?}", p.notes);
@@ -254,6 +286,16 @@ fn layers_with_different_formats_are_counted_at_their_own_size() {
     let op = |n: &str| p.ops.iter().find(|o| o.name == n).unwrap_or_else(|| panic!("missing {n}"));
     assert_eq!((op("gdn_in_proj_qkv").per_token, op("gdn_in_proj_qkv").format), (35, Some(WeightFormat::Mxfp8)));
     assert_eq!((op("gdn_in_proj_qkv_bf16").per_token, op("gdn_in_proj_qkv_bf16").format), (1, Some(WeightFormat::Bf16)));
+    // Layer 0's q/k/v and z now differ in format, so the GDN input projections stay unfused (each
+    // MXFP8 one keeps its own MXFP8 GEMV), while the sparse-attention ones still fuse.
+    assert!(p.ops.iter().all(|o| o.name != "gdn_in_proj"), "no fused GDN class");
+    for n in ["gdn_in_proj_z", "gdn_in_proj_a", "gdn_in_proj_b"] {
+        assert_eq!((op(n).per_token, op(n).format), (36, Some(WeightFormat::Mxfp8)), "{n}");
+    }
+    assert!(p.notes.iter().any(|n| n.contains("gdn_in_proj: its members differ in format")), "{:#?}", p.notes);
+    op("qsa_in_proj");
+    let mx8: Vec<&str> = p.gemv.iter().filter(|g| g.mxfp8).map(|g| g.linear.as_str()).collect();
+    assert!(mx8.contains(&"gdn_in_proj_qkv") && !mx8.contains(&"gdn_in_proj_qkv_bf16"), "{mx8:?}");
     // One BF16 instance adds (2 - 1.03125) bytes per element of one 10240 x 2560 matrix, nothing more.
     let base = plan_of(&spec_of(&raw()).unwrap()).budget.decode_bytes_per_token_ctx_free_gb.unwrap();
     let delta = p.budget.decode_bytes_per_token_ctx_free_gb.unwrap() - base;
@@ -353,7 +395,7 @@ fn unplanned_hybrid_shapes_are_rejected_instead_of_mis_budgeted() {
 }
 
 #[test]
-fn a_qwen4_exp_variant_without_linear_attention_generates_only_its_expert_gemvs() {
+fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     let mut v = raw();
     let n = v["text_config"]["layer_types"].as_array().unwrap().len();
     v["text_config"]["layer_types"] = json!(vec!["full_attention"; n]);
@@ -361,7 +403,10 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_only_its_expert_gemvs(
     let p = plan_of(&spec_of(&v).unwrap());
     assert!(p.model.hybrid.is_some(), "qwen4_exp keeps its HyperConnection, PLE and gated attention");
     let g = codegen::generate(&p);
-    assert_eq!(generated(&g), (vec!["gemv_expert_gate_up", "gemv_expert_down"], 2), "only the NVFP4 expert GEMVs have kernels");
+    // No GDN projections; the 36 former GDN layers' attention projections have no map entry (BF16,
+    // the most common format, keeps the plain name), so the 12 MXFP8 ones carry a format suffix.
+    assert_eq!(generated(&g), (vec!["gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8", "gemv_expert_gate_up", "gemv_expert_down",
+        "gemv_shared_gate_up", "gemv_shared_down"], 6));
     let mut v = raw();
     v["text_config"].as_object_mut().unwrap().remove("layer_types");
     assert!(format!("{:#}", spec_of(&v).unwrap_err()).contains("missing layer_types"));
@@ -411,12 +456,12 @@ fn formats_the_planner_cannot_honor_are_rejected() {
 #[test]
 fn a_planned_only_model_is_refused_before_any_cuda_call() {
     // `require_generated` is host-only; `verify` calls it before creating the CUDA engine.
-    let g = codegen::generate(&plan_of(&spec_of(&mxfp8_experts()).unwrap()));
+    let g = codegen::generate(&plan_of(&spec_of(&nothing_generated()).unwrap()));
     let err = format!("{:#}", codegen::require_generated(&g, "Qwen4ExpForConditionalGeneration").unwrap_err());
     assert!(err.contains("Qwen4ExpForConditionalGeneration") && err.contains("no kernels are generated"), "{err}");
     let llama = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
     assert!(codegen::require_generated(&codegen::generate(&plan_of(&llama)), "llama").is_ok());
-    assert!(codegen::require_generated(&codegen::generate(&plan_of(&spec_of(&raw()).unwrap())), "flash next").is_ok(), "its expert GEMVs are generated");
+    assert!(codegen::require_generated(&codegen::generate(&plan_of(&spec_of(&raw()).unwrap())), "flash next").is_ok(), "its expert and projection GEMVs are generated");
 }
 
 #[test]
@@ -454,7 +499,7 @@ fn the_top_level_model_type_identifies_qwen4_exp() {
     v["text_config"].as_object_mut().unwrap().remove("model_type");
     let p = plan_of(&spec_of(&v).unwrap());
     assert!(p.model.hybrid.is_some());
-    assert_eq!(generated(&codegen::generate(&p)).0, ["gemv_expert_gate_up", "gemv_expert_down"]);
+    assert_eq!(generated(&codegen::generate(&p)).0, FLASH_NEXT_GEMVS);
 }
 
 #[test]

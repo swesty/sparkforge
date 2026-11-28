@@ -216,6 +216,15 @@ fn a_tied_dense_head_takes_the_resolved_embedding_format() {
     assert!((saved - once).abs() < 1e3, "resident once at MXFP8: saved {saved} vs {once}");
     let head = |p: &plan::Plan| p.gemv.iter().find(|g| g.linear == "lm_head").unwrap().est_us;
     assert!((head(&p) / head(&bf16) - 1.03125 / 2.0).abs() < 1e-9, "the head GEMV reads MXFP8 bytes");
+    // And it is generated with the MXFP8 GEMV, never the BF16 one, which would read MXFP8 bytes as
+    // BF16 (the MXFP8 case of SHA-805).
+    let g = codegen::generate(&p);
+    let k = g.kernels.iter().find(|k| k.entry == "gemv_lm_head").unwrap();
+    assert_eq!((k.status, k.args.clone(), k.grid, k.dyn_smem), ("generated", vec!["W", "S", "x", "y"], [128_256 / 8, 1, 1], 8192));
+    let src = &g.files[0].1;
+    let at = src.find("gemv_lm_head(").expect("source for the head");
+    assert!(src[at.saturating_sub(400)..at].contains("MXFP8 decode GEMV"), "the head uses the MXFP8 template");
+    assert!(src.contains("namespace gemv_lm_head_ns {\nconstexpr int N = 128256, K = 4096, WARPS = 8;"), "{src}");
 }
 
 #[test]

@@ -1,0 +1,28 @@
+# Tasks
+
+## 1. Host side
+
+- [x] 1.1 Add `src/mx8.rs`: the E4M3 and UE8M0 decoders, random operands in checkpoint format (E4M3 bytes uniform over every non-NaN value, scales over 2^-6..2^1 with 0x00 and 0x01 at fixed positions), the BF16-max overflow case, and an f64 reference. Verify in `tests/mx8.rs`: every UE8M0 byte decodes to 2^(e − 127) (NaN at 0xff), and the reference matches a naive dequantize-then-dot on a small case.
+
+## 2. Planner
+
+- [x] 2.1 Add `plan_gemv_mx8` (8 warps, 1 row per warp, grid ceil(N/8), 2K bytes of shared memory) for MXFP8 linears with K a multiple of 32, with an `mxfp8` flag on `GemvPlan` that is skipped in JSON when false. Verify in `tests/plan.rs` and `tests/flash_next.rs`: Flash Next `gdn_in_proj` has grid 2060 and 5,120 B of shared memory; the golden BF16 plans are unchanged.
+- [x] 2.2 Fuse `gdn_in_proj` and `qsa_in_proj` when every member has one format in every layer. Verify in `tests/flash_next.rs`: Flash Next plans `gdn_in_proj` N 16,480 x36 and `qsa_in_proj` N 13,952 x12 with the same decode bytes as before; with layer 0's `in_proj_qkv` BF16 the members stay separate (`gdn_in_proj_qkv` x35, `gdn_in_proj_qkv_bf16` x1).
+- [x] 2.3 Update the hybrid plan note to name every generated GEMV. Verify: the `tests/flash_next.rs` note assertion is updated.
+
+## 3. Codegen
+
+- [x] 3.1 Add the `GEMV_MX8` template (design decisions 1 to 3) with arguments `W, S, x, y`, and emit it for every MXFP8 GEMV, in hybrid and dense plans. Verify in `tests/flash_next.rs` and `tests/plan.rs`: Flash Next generates `gemv_gdn_in_proj`, `gemv_gdn_out_proj`, `gemv_qsa_in_proj`, `gemv_qsa_o_proj`, `gemv_shared_gate_up` and `gemv_shared_down` beside the two NVFP4 GEMVs; a tied dense head that resolves to MXFP8 is generated with the MXFP8 template, not the BF16 one.
+- [x] 3.2 Move the planned-only refusal tests to a hybrid config with no NVFP4 or MXFP8 linear. Verify: `require_generated` still refuses it before any CUDA call.
+- [x] 3.3 Compile the generated `model.cu` for Flash Next with NVRTC for `sm_121a` on spark-5. Verify: `sparkforge verify` gets past `Engine::load`, and the PR records the MXFP8 GEMVs' register counts and that they use no local memory.
+
+## 4. Verification on the GPU
+
+- [x] 4.1 Add the MXFP8 GEMV checks to `verify::gemvs`: checkpoint-format random inputs with the edge scales, the f64 reference, and the BF16-max overflow row. Verify on spark-5 (`verify`, without `--bench`): every MXFP8 check for `configs/qwen3.8-flash-next-nvfp4.json` passes below 1/64, and the NVFP4 checks still pass.
+- [x] 4.2 Add `--bench` timing that rotates at least 8 copies and at least 3 x L2, with GB/s counting weight and scale bytes. Verify: `tests/mx8.rs` covers the copy count.
+- [x] 4.3 Run `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --bench` and `verify configs/llama-3.1-8b.json --bench` (a BF16 regression check) on spark-5. Verify: record in the PR the host, CUDA version, worst errors, and each MXFP8 GEMV's µs and GB/s against the 225 GB/s bar (gated for GEMVs of 10 MB or more: `gdn_in_proj`, `qsa_in_proj`, `gdn_out_proj`, `qsa_o_proj`). The spark-5 serving lane stays up, because `verify` allocates well under 2 GB.
+
+## 5. Docs and checks
+
+- [x] 5.1 Update `README.md` where it lists generated kernels and planned MXFP8 work. Verify: `grep -n -i mxfp8 README.md` shows no claim that MXFP8 decode GEMVs are unimplemented.
+- [x] 5.2 Run `tools/code-factory/verify.sh` on macOS, and `cargo test --release` plus `cargo check --features cuda` on spark-5. Verify: all pass, with counts recorded in the PR.
