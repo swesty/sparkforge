@@ -1,7 +1,7 @@
 //! Host side of the MXFP8 decode GEMV check: decoders, operands, the reference and the timing copy
 //! count. The GPU half runs in `sparkforge verify` on a GB10.
 use sparkforge::fp4::{Rng, BF16_MAX};
-use sparkforge::mx8::{bench_copies, bench_scales, e4m3, scale_split, ue8m0, Operands, BENCH_MIN_COPIES, BF16_MIN_NORMAL, BLOCK, EDGE_SCALES, PROBE_ROW};
+use sparkforge::mx8::{bench_copies, bench_scales, e4m3, scale_split, ue8m0, Operands, BENCH_MIN_COPIES, BF16_MIN_NORMAL, BLOCK, EDGE_SCALES};
 
 fn bf2f(v: u16) -> f32 {
     f32::from_bits((v as u32) << 16)
@@ -59,14 +59,15 @@ fn the_reference_is_dequantize_then_dot() {
 fn the_probes_have_the_references_the_kernel_must_return() {
     let o = Operands::random(4, 64, &mut Rng(3)).unwrap();
     let want: Vec<(&str, bool, f64)> = o.probes().iter()
-        .map(|p| (p.name, p.exact, p.ops.reference(&p.x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>()).unwrap()[PROBE_ROW]))
+        .map(|p| (p.name, p.exact, p.reference(&p.x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>())))
         .collect();
     // Each edge scale alone against BF16 max: (2 - 2^-7) x 2^127 x 2^-127 and x 2^-126.
     assert_eq!((want[0].2, want[1].2), (1.9921875, 3.984375));
     assert!((want[2].2 - 448.0 * 2f64.powi(-120) * bf2f(BF16_MAX) as f64).abs() < 1e-6 * want[2].2);
     assert_eq!((want[3].2, want[4].2, want[5].2, want[6].2), (8.0, 0.0, 2f64.powi(-126), 0.0));
-    assert_eq!((want[7].2, want[8].2), (1.0, 2f64.powi(-126)));
-    assert_eq!(want.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true, false, true, true, true, true, true, true]);
+    assert_eq!((want[7].2, want[8].2, want[9].2), (1.0, 2f64.powi(-126), 2f64.powi(-8)));
+    assert_eq!(want.len(), 10, "K 64 has no room for the two-chunks-per-lane probe");
+    assert_eq!(want.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true, false, true, true, true, true, true, true, true]);
     assert_eq!((e4m3(0x30), bf2f(0x3d80)), (0.5, 0.0625));
     for (name, exact, v) in &want {
         if *exact {
@@ -95,8 +96,27 @@ fn a_one_block_gemv_covers_both_edge_scales_and_every_probe() {
     assert!(Operands::random(1, 64, &mut Rng(5)).unwrap().edge_swapped().is_none(), "two bytes hold both");
     // Every probe sets up row 0 and fits in one 32-element block, so all run at N = 1, K = 32.
     for p in o.probes() {
-        assert!(p.ops.reference(&p.x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>()).unwrap()[PROBE_ROW].is_finite(), "{}", p.name);
+        assert_eq!((p.w.len(), p.s.len(), p.x.len()), (32, 1, 32), "{}: row 0 only", p.name);
+        assert!(p.reference(&p.x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>()).is_finite(), "{}", p.name);
     }
+}
+
+#[test]
+fn probes_carry_one_row_and_the_two_chunks_per_lane_probe_needs_k_544() {
+    // A probe is O(K) host memory whatever N is (codex-review fp:e2ea265d712e): a tied 128,256 x
+    // 4,096 head would otherwise clone 525 MB per probe.
+    let o = Operands::random(3, 640, &mut Rng(9)).unwrap();
+    let ps = o.probes();
+    assert_eq!(ps.len(), 11);
+    assert!(ps.iter().all(|p| p.w.len() == 640 && p.s.len() == 20 && p.x.len() == 640));
+    let last = ps.last().unwrap();
+    assert_eq!(last.name, "two chunks per lane of +-2^127 cancel");
+    assert_eq!(last.reference(&last.x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>()), 0.0);
+    // Each lane's two chunks of one sign: 2^127 + 2^127 overflows f32.
+    assert!((2f32.powi(127) + 2f32.powi(127)).is_infinite());
+    // Row 0 starts from the random operands; untouched columns keep their bytes.
+    assert_eq!(last.w[100], o.w[100]);
+    assert!(Operands::random(1, 512, &mut Rng(9)).unwrap().probes().len() == 10, "K 512: one iteration per lane");
 }
 
 #[test]

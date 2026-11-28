@@ -64,8 +64,23 @@ pub struct Probe {
     pub name: &'static str,
     /// The reference is exactly representable in BF16, so the output must equal it.
     pub exact: bool,
-    pub ops: Operands,
+    /// Row `PROBE_ROW` only (`K` weight bytes, `K/32` scale bytes): the other rows keep the random
+    /// operands, so a probe costs O(K) host memory whatever N is.
+    pub w: Vec<u8>,
+    pub s: Vec<u8>,
     pub x: Vec<u16>,
+}
+
+impl Probe {
+    /// f64 reference of row `PROBE_ROW`.
+    pub fn reference(&self, x: &[f64]) -> f64 {
+        row_reference(&self.w, &self.s, x)
+    }
+}
+
+/// f64 reference of one row: the sum over K of e4m3(w) x ue8m0(scale of its block) x x.
+pub fn row_reference(w: &[u8], s: &[u8], x: &[f64]) -> f64 {
+    (0..w.len()).map(|c| e4m3(w[c]) * ue8m0(s[c / BLOCK]) * x[c]).sum()
 }
 
 /// Random MXFP8 operands of one `n` x `k` GEMV in checkpoint format.
@@ -107,8 +122,8 @@ impl Operands {
         (self.s.len() == 1).then(|| Operands { s: vec![EDGE_SCALES[1]], ..self.clone() })
     }
 
-    /// Probes of row `PROBE_ROW` (it exists at N = 1), each a copy of these operands with BF16
-    /// activations that are zero except where it sets them. Other rows may overflow legitimately;
+    /// Probes of row `PROBE_ROW` (it exists at N = 1): that row of these operands with the weights,
+    /// block scales and BF16 activations it sets, and activations zero elsewhere. Other rows may overflow legitimately;
     /// compare only `PROBE_ROW`. `exact` probes have a reference that BF16 represents exactly, so
     /// the GPU must return it bit for bit:
     /// - each edge scale alone: weight 1 with scale 2^-127 (0x00) or 2^-126 (0x01) against
@@ -127,17 +142,25 @@ impl Operands {
     ///   chunk reaches 2^128 and overflows before the -2 terms, but the output is exactly 0;
     /// - weight 0.5 with scale 2^127 against 2^-126: the unscaled product 2^-127 is an f32
     ///   subnormal, but the output is exactly 1;
-    /// - all 32 weights 1 with scale 2^-127 (0x00) against activations 1/16: exactly 2^-126.
+    /// - all 32 weights 1 with scale 2^-127 (0x00) against activations 1/16: exactly 2^-126;
+    /// - weight 2^-9 with scale 2^127 against 2^-126: the product 2^-135 is an f32 subnormal, but
+    ///   the output is exactly 2^-8;
+    /// - when K >= 544, weights +2, -2, +2, -2 at K 0, 16, 512 and 528 with scale 1 against 2^126:
+    ///   each lane's two chunks of one sign (2^127 each) would overflow its f32 sum, but the output
+    ///   is exactly 0.
     pub fn probes(&self) -> Vec<Probe> {
-        let probe = |name: &'static str, exact: bool, s: u8, wx: &[(usize, u8, u16)]| {
-            let mut o = self.clone();
-            o.s[PROBE_ROW * self.k / BLOCK] = s;
-            let mut x = vec![0u16; self.k];
-            for &(c, w, xv) in wx {
-                o.w[PROBE_ROW * self.k + c] = w;
+        let (k, kb) = (self.k, self.k / BLOCK);
+        // Row `PROBE_ROW` of these operands with scale `s` on every block that `wx` touches.
+        let probe = |name: &'static str, exact: bool, sc: u8, wx: &[(usize, u8, u16)]| {
+            let mut w = self.w[PROBE_ROW * k..(PROBE_ROW + 1) * k].to_vec();
+            let mut s = self.s[PROBE_ROW * kb..(PROBE_ROW + 1) * kb].to_vec();
+            let mut x = vec![0u16; k];
+            for &(c, wc, xv) in wx {
+                w[c] = wc;
+                s[c / BLOCK] = sc;
                 x[c] = xv;
             }
-            Probe { name, exact, ops: o, x }
+            Probe { name, exact, w, s, x }
         };
         const ONE: u8 = 0x38;
         const MINUS_ONE: u8 = 0xb8;
@@ -148,7 +171,7 @@ impl Operands {
         const HALF: u8 = 0x30;
         const BF16_SIXTEENTH: u16 = 0x3d80;
         let max = crate::fp4::BF16_MAX;
-        vec![
+        let mut v = vec![
             probe("scale 0x00 alone", true, EDGE_SCALES[0], &[(0, ONE, max)]),
             probe("scale 0x01 alone", true, EDGE_SCALES[1], &[(0, ONE, max)]),
             probe("BF16-max activation x scale 2^-120", false, 0x07, &[(0, 0x7e, max)]),
@@ -158,7 +181,15 @@ impl Operands {
             probe("a chunk overflowing f32 cancels", true, 0x7f, &[(0, TWO, BF16_2P126), (1, TWO, BF16_2P126), (2, MINUS_TWO, BF16_2P126), (3, MINUS_TWO, BF16_2P126)]),
             probe("subnormal product x scale 2^127", true, 0xfe, &[(0, HALF, BF16_MIN_NORMAL)]),
             probe("32 x 1/16 at scale 0x00", true, EDGE_SCALES[0], &(0..BLOCK).map(|c| (c, ONE, BF16_SIXTEENTH)).collect::<Vec<_>>()),
-        ]
+            probe("weight 2^-9 x activation 2^-126 x scale 2^127", true, 0xfe, &[(0, 0x01, BF16_MIN_NORMAL)]),
+        ];
+        // Lane 0 sums chunks 0 and 32 (K 0 and 512), lane 1 chunks 1 and 33: each lane's two chunks of
+        // the same sign would overflow its f32 sum. Needs two loop iterations per lane (K >= 544).
+        if k >= 34 * 16 {
+            v.push(probe("two chunks per lane of +-2^127 cancel", true, 0x7f,
+                &[(0, TWO, BF16_2P126), (16, MINUS_TWO, BF16_2P126), (512, TWO, BF16_2P126), (528, MINUS_TWO, BF16_2P126)]));
+        }
+        v
     }
 
     /// f64 reference: row r is the sum over K of e4m3(w) x ue8m0(scale of its block) x x.

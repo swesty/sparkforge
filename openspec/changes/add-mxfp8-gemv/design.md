@@ -34,7 +34,7 @@ Byte e is split into `pre` for each weight and `after` for each 16-element sum (
 | 127–254 | 1 | 2^(e − 127) |
 | 255 | NaN | 1 |
 
-`part = fma(w * pre, x, part)` per weight, then `t = part * after` per chunk. The chunk adds into an f32 sum when `after` is 1, or above 1 with |t| < 2^100. Every other chunk goes to an f64 sum, which has no flush-to-zero and range to 2^1023: a tiny scale (`after` < 1, where t may be an f32 subnormal), |t| of 2^100 or more, and a chunk whose f32 `part` is not finite, which is redone in f64 from the same decoded operands. The warp reduces in f32 unless some lane used the f64 sum or holds 2^100 or more. The split itself is branch-free (integer min/max and one select for NaN).
+`part = fma(w * pre, x, part)` per weight, then `t = part * after` per chunk. The chunk adds into an f32 sum when `after` is at least 1 and |t| < 2^100, so a lane's f32 sum stays below 2^100 x K/512 and cannot overflow (codex-review cycle 5: two chunks of 2^127 on one lane did). Every other chunk goes to an f64 sum, which has no flush-to-zero and range to 2^1023: a tiny scale (`after` < 1, where t may be an f32 subnormal), |t| of 2^100 or more, and a chunk whose f32 `part` is not finite, which is redone in f64 from the same decoded operands. The warp reduces in f32 unless some lane used the f64 sum or holds 2^100 or more. The split itself is branch-free (integer min/max and one select for NaN).
 
 - **Why the split:** neither fixed order is safe across the range (codex-review of #31).
   - Scaling after the dot product overflows f32 for a BF16-max activation (3.39e38) times a weight of 448, even when a scale of 2^-120 makes the true product small.
@@ -60,6 +60,10 @@ Byte e is split into `pre` for each weight and `after` for each 16-element sum (
 ### 6. Alignment
 
 The kernel stages x with 16-byte loads and reads W rows with 16-byte loads, so W and x must be 16-byte aligned, as for the BF16 GEMV: whole allocations or 16-byte-aligned views. Row starts in W are aligned because K is a multiple of 32. No host launcher for MXFP8 GEMVs accepts subviews yet; the runtime that adds one checks the alignment before launch, as `prefill::gemm` does (codex-review cycle 4).
+
+### 7. Probes rewrite one row on the GPU
+
+A probe holds only row 0 (K weight bytes, K/32 scale bytes, K activations). `verify` uploads the random operands once and copies each probe's row over row 0 before its launch, so a tied 128,256 x 4,096 head costs about 4 KB per probe instead of a 525 MB clone (codex-review cycle 5).
 
 ## Risks
 

@@ -52,3 +52,9 @@
 - [x] 9.1 `fp:9c655c149cad`: a chunk overflowing before it cancels; the same case as 8.2, fixed by redoing the chunk in f64. Verify: the cycle-3 probe returns exactly 0.
 - [x] 9.2 `fp:154cbce98aae`: keep subnormals in the kernel's f32 arithmetic (inline PTX without `.ftz`) and in its f32-to-f64 conversions. Verify on spark-5: probes weight 0.5 x 2^-126 at scale 2^127 (exactly 1) and 32 x 1/16 at scale 0x00 (exactly 2^-126) pass on every MXFP8 GEMV; `cuobjdump -sass` of `gemv_gdn_in_proj` shows no `.FTZ` instruction; bandwidth unchanged.
 - [x] 9.3 `fp:5ed84809c4b8`: document that W and x are 16-byte aligned (kernel comment, kernel-codegen requirement, design decision 6). No host launcher for MXFP8 GEMVs accepts subviews yet.
+
+## 10. codex-review cycle 5 (#31, on `406f002`, before the cycle-4 fixes)
+
+- [x] 10.1 `fp:438b505ea55f`: apply the 2^100 limit to every f32 chunk add, so one lane's chunks cannot overflow its f32 sum. Verify on spark-5: the probe +2, -2, +2, -2 x 2^126 at K 0, 16, 512 and 528 returns exactly 0 on every MXFP8 GEMV.
+- [x] 10.2 `fp:e3b7ffc3ac15`: covered by keeping subnormals (9.2). Verify on spark-5: the probe weight 2^-9 x 2^-126 x 2^127 returns exactly 2^-8.
+- [x] 10.3 `fp:e2ea265d712e`: probes carry row 0 only and are written over row 0 on the GPU. Verify: `tests/mx8.rs` checks each probe is O(K).

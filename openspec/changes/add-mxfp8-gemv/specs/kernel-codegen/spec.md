@@ -10,7 +10,7 @@ An MXFP8 GEMV SHALL read E4M3 weights `[N, K]` and UE8M0 scales `[N, K/32]`, bot
 
 ### Requirement: MXFP8 block scales are applied where f32 cannot overflow or flush early
 
-The GEMV's f32 arithmetic SHALL keep subnormals although the module is compiled with fast math. Each block scale SHALL be split into a factor for each weight, between 2^-117 and 1, and one for each 16-element sum. A chunk SHALL be summed in f32 only when its sum factor is 1, or above 1 with a scaled sum below 2^100; any other chunk, and any chunk whose f32 sum is not finite (redone from its operands), SHALL be carried and reduced in f64.
+The GEMV's f32 arithmetic SHALL keep subnormals although the module is compiled with fast math. Each block scale SHALL be split into a factor for each weight, between 2^-117 and 1, and one for each 16-element sum. A chunk SHALL be summed in f32 only when its sum factor is at least 1 and its scaled sum is below 2^100; any other chunk, and any chunk whose f32 sum is not finite (redone from its operands), SHALL be carried and reduced in f64.
 
 #### Scenario: Subnormal scale
 - **WHEN** a row has weight 1 with scale byte 0x00 (2^-127, an f32 subnormal) at an activation of 3.39e38 and zero activations elsewhere
@@ -39,6 +39,14 @@ The GEMV's f32 arithmetic SHALL keep subnormals although the module is compiled 
 #### Scenario: A subnormal product before a large scale
 - **WHEN** a row has weight 0.5 with scale 2^127 at an activation of 2^-126 and zero activations elsewhere
 - **THEN** its output is exactly 1, although the unscaled product 2^-127 is an f32 subnormal
+
+#### Scenario: The smallest weight and activation at the largest scale
+- **WHEN** a row has weight 2^-9 with scale 2^127 at an activation of 2^-126 and zero activations elsewhere
+- **THEN** its output is exactly 2^-8, although the product 2^-135 is an f32 subnormal
+
+#### Scenario: Two chunks per lane that cancel
+- **WHEN** a row with K of at least 544 has weights +2, -2, +2, -2 at K 0, 16, 512 and 528 with scale 1 and activations of 2^126 there
+- **THEN** its output is exactly 0, although each lane's two chunks of one sign (2^127 each) would overflow its f32 sum
 
 #### Scenario: A full block at the smallest scale
 - **WHEN** a row's first 32 weights are 1 with scale byte 0x00 against activations of 1/16

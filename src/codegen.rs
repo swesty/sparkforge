@@ -705,10 +705,11 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
   const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * K);
   const unsigned char* sr = S + (size_t)row * (K / 32);
   // f32 arithmetic here keeps subnormals (fma_sub, mul_sub, add_sub). A chunk whose scale splits
-  // with `after` 1, or above 1 with a scaled sum below 2^100, adds into an f32 sum. Every other
-  // chunk goes to f64, with range to 2^1023: a tiny scale (after < 1), a scaled sum of 2^100 or
-  // more, and a chunk whose f32 sum overflowed before its terms cancelled (redone in f64 from the
-  // same operands). Real checkpoints never take the f64 path.
+  // with `after` of 1 or more and whose scaled sum is below 2^100 adds into an f32 sum, which then
+  // stays below 2^100 x (K/512) and cannot overflow. Every other chunk goes to f64, with range to
+  // 2^1023: a tiny scale (after < 1), a scaled sum of 2^100 or more, and a chunk whose f32 sum
+  // overflowed before its terms cancelled (redone in f64 from the same operands). Real
+  // checkpoints never take the f64 path.
   float accf = 0.f;
   double accd = 0.0;
 #pragma unroll 4
@@ -748,7 +749,7 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
       continue;
     }
     const float t = mul_sub(part, after);
-    if (after == 1.f || (after > 1.f && fabsf(t) < 0x1p100f)) accf = add_sub(accf, t); else accd = fma(f64_sub(part), f64_sub(after), accd);
+    if (after >= 1.f && fabsf(t) < 0x1p100f) accf = add_sub(accf, t); else accd = fma(f64_sub(part), f64_sub(after), accd);
   }
   // The warp reduces in f32 when no lane took the f64 path and every f32 sum is far inside range;
   // otherwise in f64, so huge lane sums that cancel stay exact.
