@@ -24,10 +24,24 @@ pub struct Gemm<'a> {
     ctx: &'a Arc<CudaContext>,
 }
 
+/// Fails unless `g` was generated for `p` and `e` loaded from `g`, so a function found by name in
+/// `e` and an entry found by name in `g` are the ones compiled for `p`.
+pub(crate) fn check_origin(p: &Plan, g: &Generated, e: &Engine) -> Result<()> {
+    crate::codegen::require_generated_for(p, g)?;
+    ensure!(e.cache_key == g.cache_key, "the engine was loaded from kernels generated as {}, not {}", e.cache_key, g.cache_key);
+    Ok(())
+}
+
 impl<'a> Gemm<'a> {
-    /// The GEMM of `linear` in `p`; fails unless the plan has its tile and `g`/`e` its generated
-    /// kernel.
+    /// The GEMM of `linear` in `p`; fails unless `g` was generated for `p`, `e` loaded from `g`, and
+    /// the plan has the tile and `g`/`e` the generated kernel.
     pub fn new(p: &'a Plan, g: &'a Generated, e: &'a Engine, linear: &str) -> Result<Self> {
+        check_origin(p, g, e)?;
+        Self::find(p, g, e, linear)
+    }
+
+    /// `new` without the origin check, for a caller that made it once for several GEMMs.
+    pub(crate) fn find(p: &'a Plan, g: &'a Generated, e: &'a Engine, linear: &str) -> Result<Self> {
         let name = format!("gemm_{linear}");
         let tile = p.gemm.iter().find(|t| t.linear == linear).with_context(|| format!("the plan has no {name} tile"))?;
         let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;

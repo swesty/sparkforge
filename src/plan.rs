@@ -851,9 +851,9 @@ fn plan_prefill_attn(m: &ModelSpec, t: &Target, tokens: u32) -> Option<PrefillAt
     for &bm in &[64u32, 128] {
         for &bn in &[32u32, 64, 128] {
             for &stages in &[2u32, 3] {
-                // The Q tile and the K/V stages share one region; then one int per head dimension
-                // (the first key whose V value there isn't finite, for the NaN guard).
-                let smem = (bm * lds).max(2 * stages * bn * lds) * 2 + hd * 4;
+                // The Q tile and the K/V stages share one region; then three ints per head
+                // dimension (the first key whose V value there is NaN, +inf or -inf, for the guard).
+                let smem = (bm * lds).max(2 * stages * bn * lds) * 2 + 3 * hd * 4;
                 let warps = bm / 16;
                 let threads = warps * t.warp_size;
                 let regs = prefill_attn_regs(hd, bn);

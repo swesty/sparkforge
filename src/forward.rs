@@ -65,9 +65,10 @@ pub struct Kernels<'a> {
 }
 
 impl<'a> Kernels<'a> {
-    /// Looks up every kernel in `KERNELS` for `p`'s model; fails naming the ones that were not
-    /// generated.
+    /// Looks up every kernel in `KERNELS` for `p`'s model; fails unless `g` was generated for `p`
+    /// and `e` loaded from `g`, or naming the ones that were not generated.
     pub fn new(p: &'a Plan, g: &'a Generated, e: &'a Engine) -> Result<Self> {
+        crate::prefill::check_origin(p, g, e)?;
         let mut map = HashMap::new();
         let mut missing = vec![];
         for name in KERNELS {
@@ -105,9 +106,10 @@ pub struct PrefillKernels<'a> {
 }
 
 impl<'a> PrefillKernels<'a> {
-    /// Looks up every kernel in `PREFILL_KERNELS` with its tile; fails naming the ones that were
-    /// not generated.
+    /// Looks up every kernel in `PREFILL_KERNELS` with its tile; fails unless `g` was generated for
+    /// `p` and `e` loaded from `g`, or naming the ones that were not generated.
     pub fn new(p: &'a Plan, g: &'a Generated, e: &'a Engine) -> Result<Self> {
+        crate::prefill::check_origin(p, g, e)?;
         let found = |name: &str| -> Option<Kernel<'a>> {
             let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated")?;
             Some(Kernel { entry, func: e.funcs.get(name)? })
@@ -115,7 +117,7 @@ impl<'a> PrefillKernels<'a> {
         let mut gemm = HashMap::new();
         let mut missing = vec![];
         for name in &PREFILL_KERNELS[..4] {
-            match Gemm::new(p, g, e, &name["gemm_".len()..]) {
+            match Gemm::find(p, g, e, &name["gemm_".len()..]) {
                 Ok(k) => { gemm.insert(*name, k); }
                 Err(_) => missing.push(*name),
             }
@@ -362,6 +364,8 @@ impl<'a> Runtime<'a> {
     /// before `start` must already be in the cache.
     pub fn prefill(&mut self, tokens: &[u32], start: usize) -> Result<()> {
         let rows = self.prefill.as_ref().map(|p| p.rows).context("prefill was not enabled")?;
+        // A failed prefill or step may have left the cache prefix this one attends half written.
+        self.cur.check_fresh()?;
         ensure!(!tokens.is_empty(), "an empty prompt");
         let end = start.checked_add(tokens.len()).context("prompt positions overflow")?;
         let capacity = self.cur.capacity();
@@ -459,6 +463,8 @@ impl<'a> Runtime<'a> {
     /// Sets the next step's input token and position (the way back after a failed step).
     pub fn set(&mut self, pos: usize, token: usize) -> Result<()> {
         self.cur.check_set(pos, token, self.w.embed_rows)?;
+        // Until both writes land the device holds a mix of old and new state.
+        self.cur.begin();
         self.s.memcpy_htod(&[pos as i32], &mut self.d_pos)?;
         self.s.memcpy_htod(&[token as i32], &mut self.d_token)?;
         self.cur.set(pos);

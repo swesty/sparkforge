@@ -46,11 +46,18 @@ impl Cursor {
         self.stale = false;
     }
 
+    /// Fails if a step, prefill or `set` began and did not finish: the device position, and the
+    /// cache it wrote, are unknown until the host sets them again.
+    pub fn check_fresh(&self) -> Result<()> {
+        ensure!(!self.stale, "a previous step, prefill or set failed after it began, so the device position is unknown; set the position and token first");
+        Ok(())
+    }
+
     /// Checks a step can run: the last step finished, the position is within the cache, and, when
     /// the token comes from the previous step's `argmax_advance` (any vocabulary index), every token
     /// has an embedding row.
     pub fn check_step(&self, embed_rows: usize, vocab: usize) -> Result<()> {
-        ensure!(!self.stale, "a previous step or prefill failed after it began, so the device position is unknown; set the position and token first");
+        self.check_fresh()?;
         ensure!(self.pos < self.capacity, "position {} is past the cache capacity {}", self.pos, self.capacity);
         ensure!(self.host_token || embed_rows >= vocab,
             "a step after a step looks up a greedy token from the whole vocabulary, but only {embed_rows} of {vocab} embedding rows are on the GPU; set the token first");

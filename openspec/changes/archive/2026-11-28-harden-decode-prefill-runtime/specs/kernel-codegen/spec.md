@@ -20,8 +20,12 @@
 
 ### Requirement: Prefill attention keeps a future value out of earlier rows
 
-In a tile holding keys some row of its block doesn't attend, `attn_prefill` SHALL ask at the tile's barrier (`__syncthreads_or`) whether any V value isn't finite. If one is, it SHALL zero those values in shared memory, record per dimension the first key that had one, and at the end set each row to NaN at the dimensions where it attends such a key. Other tiles SHALL run unchanged.
+In a tile holding keys some row of its block doesn't attend, `attn_prefill` SHALL ask at the tile's barrier (`__syncthreads_or`) whether any V value isn't finite. If one is, it SHALL zero those values, record per dimension the first key with a NaN, a +inf and a -inf, and at the end add to each row what the attended ones give: NaN for a NaN or both infinities, else the infinity. Other tiles SHALL run unchanged.
 
 #### Scenario: NaN in a future value
 - **WHEN** two rows run from position 0 with a finite V at position 0 and NaN in V at position 1
 - **THEN** row 0 is bitwise what it is with a finite value there, and row 1 is NaN
+
+#### Scenario: An attended infinity in any launch
+- **WHEN** V holds +inf at key 63 (the last key of a 64-key tile) and query 63 runs alone from position 63 and second in a launch from position 62
+- **THEN** both give bitwise the same row, +inf at that dimension, and query 62 is unchanged

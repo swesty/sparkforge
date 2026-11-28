@@ -133,15 +133,19 @@ impl KvCache {
         let n = capacity * m.kv_dim() as usize;
         Self { k: vec![vec![0; n]; layers], v: vec![vec![0; n]; layers], capacity }
     }
-    /// Writes one element of every 4 KiB page of every buffer, so the whole cache is resident (and
-    /// counted by `MemAvailable`) now rather than when a later step first touches it: zeroed
-    /// allocations are mapped lazily.
+    /// Rewrites one element of every 4 KiB page each buffer touches with its own value, so the whole
+    /// cache is resident (and counted by `MemAvailable`) now rather than when a later step first
+    /// touches it: zeroed allocations are mapped lazily. The contents are unchanged.
     pub fn make_resident(&mut self) {
         for c in self.k.iter_mut().chain(self.v.iter_mut()) {
             let p = c.as_mut_ptr();
-            for i in (0..c.len()).step_by(2048) {
-                // SAFETY: i < c.len(), and `p` is the start of `c`'s live buffer.
-                unsafe { std::ptr::write_volatile(p.add(i), 0) };
+            for off in page_touch_offsets(p as usize, c.len() * 2) {
+                // SAFETY: `off` is within the buffer's bytes and even, so it names one of its u16
+                // elements; the volatile read and write keep the store from being elided.
+                unsafe {
+                    let e = p.add(off / 2);
+                    std::ptr::write_volatile(e, std::ptr::read_volatile(e));
+                }
             }
         }
     }
@@ -152,6 +156,17 @@ impl KvCache {
             c[..n].copy_from_slice(&rng.bf16(n));
         }
     }
+}
+
+/// Byte offsets into a buffer of `bytes` at address `addr`, one in every 4 KiB page the buffer
+/// touches (the first byte of the buffer in that page), including a final partial page.
+pub fn page_touch_offsets(addr: usize, bytes: usize) -> Vec<usize> {
+    const PAGE: usize = 4096;
+    if bytes == 0 {
+        return vec![];
+    }
+    let first = addr & !(PAGE - 1);
+    (first..addr + bytes).step_by(PAGE).map(|page| page.max(addr) - addr).collect()
 }
 
 /// Bytes of a `KvCache::new(m, layers, capacity)`.

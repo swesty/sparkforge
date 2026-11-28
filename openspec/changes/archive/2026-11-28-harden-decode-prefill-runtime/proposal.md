@@ -29,9 +29,9 @@ codex-review approved the decode runtime (#26), the BF16 prefill GEMM (#27) and 
   - Both check the stream's context.
 - **Prefill attention NaN guard:**
   - In a tile holding keys some row of the block doesn't attend, the barrier that makes the tile resident also asks whether any of its V values isn't finite (`__syncthreads_or`).
-  - If one is, the block zeroes those values in shared memory and records per dimension the first key that had one.
-  - At the end, each row is set to NaN at the dimensions where it attends such a key.
-  - Shared memory grows by 4 bytes per head dimension.
+  - If one is, the block zeroes those values in shared memory and records per dimension the first key with a NaN, a +inf and a -inf.
+  - At the end, each row adds what the values it attends would have added: NaN for a NaN or for both infinities, else the infinity. A launch that doesn't need the guard computes the same.
+  - Shared memory grows by 12 bytes per head dimension.
   - The guard costs about 2–3% of attention throughput.
 - **`generate`:**
   - Admission counts the host reference cache `--check` keeps for the whole prompt (1 GiB for 8192 tokens). The cache is allocated, with every page touched, before admission is released.
@@ -55,5 +55,5 @@ codex-review approved the decode runtime (#26), the BF16 prefill GEMM (#27) and 
   - the reference cache price in `tests/reference.rs`;
   - the reference model check in `tests/weights.rs`;
   - unknown ids in `tests/tokenizer.rs`;
-  - the golden plans (`prefill_attn.smem_bytes` 69,632 to 70,144).
+  - the golden plans (`prefill_attn.smem_bytes` 69,632 to 71,168).
 - API: `Runtime::new` and `from_host` lose `splits`. `Kernels::new` takes the plan. `prefill::gemm` takes a `Gemm`. `gemm_at` became `unsafe fn gemm_raw`.

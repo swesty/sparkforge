@@ -25,3 +25,21 @@ fn a_step_that_fails_after_it_began_refuses_reuse_until_set() {
     assert!(c.check_step(100, 100).unwrap_err().to_string().contains("past the cache capacity"));
     assert!(c.check_set(4, 0, 100).is_err() && c.check_set(0, 100, 100).is_err());
 }
+
+#[test]
+fn a_set_or_prefill_that_fails_partway_blocks_the_next_step_and_prefill() {
+    // `Runtime::set` marks the cursor before its first device write: the position copy lands at the
+    // last slot, then the token copy fails.
+    let mut c = Cursor::new(8);
+    c.begin();
+    assert!(c.check_step(100, 100).is_err(), "a step after the failed set");
+    assert!(c.check_fresh().is_err(), "a prefill after the failed set");
+    // A prefill whose second chunk failed: nothing runs again, at any position, until a set.
+    let mut c = Cursor::new(8);
+    c.check_fresh().unwrap();
+    c.begin();
+    assert!(c.check_fresh().unwrap_err().to_string().contains("unknown"));
+    c.set(0);
+    c.check_fresh().unwrap();
+    c.check_step(100, 100).unwrap();
+}

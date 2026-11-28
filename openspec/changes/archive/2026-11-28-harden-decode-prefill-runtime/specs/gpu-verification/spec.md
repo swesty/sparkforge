@@ -2,7 +2,7 @@
 
 ### Requirement: Prefill GEMMs are checked at the planned and a ragged length
 
-`verify` SHALL check every generated prefill GEMM against an f64 reference at the planned M and at 37 rows fewer through `prefill::gemm`, and at half the planned M with the manifest's grid, on 8 sampled rows across all columns and every row of 16 sampled columns. It SHALL fail the GEMM if a row past M is written, if one misaligned row of A isn't refused by the alignment check, or if a copy on another stream misses the largest GEMM's tracked output.
+`verify` SHALL check every generated prefill GEMM against an f64 reference at the planned M and at 37 rows fewer through `prefill::gemm`, and at half the planned M with the manifest's grid, on 8 sampled rows across all columns and every row of 16 sampled columns. It SHALL fail the GEMM if a row past M is written, if one misaligned row of A isn't refused by the alignment check, or if a copy on another stream completes while the largest GEMM is held at a host gate.
 
 #### Scenario: Both example models
 - **WHEN** `verify` runs for Llama 3.1 8B and Qwen3-30B-A3B in BF16 on a GB10
@@ -13,16 +13,16 @@
 - **THEN** the misaligned probe of one row is refused by the A alignment check and every GEMM passes
 
 #### Scenario: Untracked launch
-- **WHEN** `prefill::gemm` launches with raw addresses instead of its views
+- **WHEN** `prefill::gemm` launches with raw addresses instead of its views, at the planned M or at 1 row
 - **THEN** the second-stream copy reads stale output and `verify` fails
 
 ### Requirement: Prefill attention matches f64 causal attention
 
-`verify` SHALL check `attn_prefill` against f64 causal attention at 1, 128, the planned length, 2048 and 8192 rows from position 0, and 128 rows from position 1000, on all rows up to 256, else sampled rows. The error SHALL be scaled by the largest output. Rewriting the cache past a row SHALL leave it bitwise unchanged; NaN in V, or K and V, past a row SHALL also leave it so, and make every later row NaN.
+`verify` SHALL check `attn_prefill` against f64 causal attention at 1, 128, the planned length, 2048 and 8192 rows from position 0, and 128 rows from position 1000, on all rows up to 256, else sampled rows. The error SHALL be scaled by the largest output. Rewriting the cache past a row SHALL leave it bitwise unchanged, as SHALL NaN in V (or K and V) past it, which makes later rows NaN. An infinity a row attends SHALL give the same row alone or after an earlier one.
 
 #### Scenario: Both example models on GB10
 - **WHEN** `verify --bench` runs for Llama 3.1 8B and Qwen3-30B-A3B
-- **THEN** every case passes (worst 3.68e-3), causality and the NaN cases hold, and attention runs at 67.7 to 69.6 TFLOP/s at 2048 rows and 78.1 to 81.9 at 8192
+- **THEN** every case passes (worst 3.68e-3), causality, the NaN and the infinity cases hold, and attention runs at 66.8 to 68.1 TFLOP/s at 2048 rows and 79.7 to 80.2 at 8192
 
 #### Scenario: Mutations are caught
 - **WHEN** the kernel attends one future key, skips a tile a row needs, drops the O rescale, or never zeroes a V value that isn't finite

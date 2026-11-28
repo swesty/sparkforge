@@ -63,7 +63,7 @@ otherwise fails.
 
 ### Requirement: Decode is admitted for every tensor and its buffers before CUDA starts
 
-Before any CUDA call, `generate` SHALL take admission for every tensor it copies plus the staging buffer, the KV caches for its capacity, the activations, the token state and, with `--check`, the host reference KV cache for the whole prompt. It SHALL confirm it before allocating, and allocate the reference cache, every page touched, before releasing it. The KV capacity SHALL be private to the runtime, and every step checked against it.
+Before any CUDA call, `generate` SHALL take admission for every tensor it copies plus the staging buffer, the KV caches for its capacity, the activations, the token state and, with `--check`, the host reference KV cache for the whole prompt. It SHALL confirm it before allocating, and allocate the reference cache, every page it spans touched, before releasing it. The KV capacity SHALL be private to the runtime, and every step checked against it.
 
 #### Scenario: Context that does not fit
 - **WHEN** spark-5's vLLM engine holds about 100 GiB, so about 16.6 GiB can be admitted
@@ -105,19 +105,23 @@ tok/s and the planner's ceiling over the timed positions (the harmonic mean of e
 
 ### Requirement: A runtime runs only kernels generated for its model
 
-`forward::Kernels` and `PrefillKernels` SHALL record the model they were generated for and the CUDA context they were loaded in. `Runtime::new`, `Runtime::from_host` and `Runtime::enable_prefill` SHALL refuse a bundle for another model or context before allocating. The decode attention scratch SHALL be sized from the split count compiled into `attn_decode_split`, not from the caller.
+`Kernels`, `PrefillKernels` and `prefill::Gemm` SHALL be built only when the manifest is what the plan generates (same cache key) and the engine was loaded from it. They SHALL record their model and CUDA context, and a runtime SHALL refuse a bundle for another model or context before allocating. Decode attention scratch SHALL be sized from the splits compiled into `attn_decode_split`.
 
 #### Scenario: Same projection widths, another head layout
-- **WHEN** a Llama 3.1 8B runtime is given kernels from a plan with 16 heads of 256 instead of 32 of 128
-- **THEN** both the decode and the prefill bundle are refused
+- **WHEN** kernels are generated and compiled for 16 heads of 256 and offered to Llama 3.1 8B (32 of 128) under its plan, with its manifest, or under their own plan
+- **THEN** every combination is refused
 
 ### Requirement: A step that fails partway stops the runtime until the host sets it
 
-The runtime SHALL keep its record of the device position and token in a `cursor::Cursor`. A step, a traced step or a prefill that fails after its launches began SHALL leave the cursor stale, and every later step SHALL be refused until `set` writes the position and token again.
+The runtime SHALL keep its record of the device position and token in a `cursor::Cursor`. A step, traced step, prefill or `set` that fails after its first device write SHALL leave the cursor stale, and every later step and prefill SHALL be refused until a `set` succeeds.
 
 #### Scenario: Readback fails at the last slot
 - **WHEN** a traced step at the last cache position launches `argmax_advance` and then its logits readback fails
 - **THEN** a retry is refused, instead of passing the host's capacity check while the device position is at capacity
+
+#### Scenario: A prefill chunk fails
+- **WHEN** the second chunk of a prefill fails, and a later prompt segment is prefilled without `set`
+- **THEN** it is refused rather than attending a half-written cache prefix
 
 ### Requirement: Undefined token ids are shown
 

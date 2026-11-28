@@ -12,6 +12,9 @@ use std::sync::Arc;
 const DEFAULT_DYN_SMEM: u32 = 48 * 1024;
 
 pub struct Engine {
+    /// `Generated::cache_key` of the source this engine compiled: its functions are that
+    /// generation's, whatever their names.
+    pub cache_key: String,
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
     pub module: Arc<CudaModule>,
@@ -46,6 +49,6 @@ impl Engine {
             funcs.insert(k.entry.clone(), f);
         }
         let stream = ctx.default_stream();
-        Ok(Self { ctx, stream, module, funcs })
+        Ok(Self { cache_key: g.cache_key.clone(), ctx, stream, module, funcs })
     }
 }

@@ -59,6 +59,8 @@ pub use crate::estimate::{token_estimate_us, Row};
 pub struct Opts {
     pub bench: bool,
     pub seed: u64,
+    /// CUDA headers for NVRTC, for the second engine the binding check compiles.
+    pub cuda_include: String,
 }
 
 fn cfg(grid: [u32; 3], block: u32, smem: u32) -> LaunchConfig {
@@ -430,12 +432,13 @@ impl Ctx<'_> {
         let qh = self.rng.bf16(max_len * qkv);
         let (dk, dv, dq) = (s.memcpy_stod(&kc)?, s.memcpy_stod(&vc)?, s.memcpy_stod(&qh)?);
         let mut dout = s.alloc_zeros::<u16>(max_len * heads * hd)?;
-        let launch = |dk: &cudarc::driver::CudaSlice<u16>, dv: &cudarc::driver::CudaSlice<u16>, out: &mut cudarc::driver::CudaSlice<u16>, len: usize, start: usize| -> Result<()> {
+        let launch_q = |dq: &cudarc::driver::CudaSlice<u16>, dk: &cudarc::driver::CudaSlice<u16>, dv: &cudarc::driver::CudaSlice<u16>, out: &mut cudarc::driver::CudaSlice<u16>, len: usize, start: usize| -> Result<()> {
             let (l32, s32) = (len as i32, start as i32);
             let grid = [heads as u32, len.div_ceil(bm) as u32, 1];
-            unsafe { s.launch_builder(f).arg(&dq).arg(dk).arg(dv).arg(out).arg(&l32).arg(&s32).arg(&scale_log2).launch(cfg(grid, k.block, k.dyn_smem))? };
+            unsafe { s.launch_builder(f).arg(dq).arg(dk).arg(dv).arg(out).arg(&l32).arg(&s32).arg(&scale_log2).launch(cfg(grid, k.block, k.dyn_smem))? };
             Ok(())
         };
+        let launch = |dk: &cudarc::driver::CudaSlice<u16>, dv: &cudarc::driver::CudaSlice<u16>, out: &mut cudarc::driver::CudaSlice<u16>, len: usize, start: usize| launch_q(&dq, dk, dv, out, len, start);
         for (start, len) in cases {
             launch(&dk, &dv, &mut dout, len, start)?;
             let got = s.memcpy_dtov(&dout.slice(..len * heads * hd))?;
@@ -525,6 +528,51 @@ impl Ctx<'_> {
         }
         self.push("attn_prefill", format!("NaN past row (rows/keep {}): {}", cases.join(", "), if nan_ok { "earlier rows bitwise, later rows NaN" } else { "NaN REACHED AN EARLIER ROW OR WAS LOST" }),
             if nan_ok { 0.0 } else { f64::INFINITY }, None, 0.0);
+        // Infinities in V at dimension 5 of KV head 0: +inf at key bn - 1 (the last key of the first
+        // tile), -inf there, and +inf there with -inf at key bn - 3. The query at bn - 1 gives
+        // bitwise the same output alone (one row from bn - 1, where nothing is masked) as after the
+        // query at bn - 2 (two rows from bn - 2, whose launch has that key in its future). Each row is
+        // what the product gives for the infinities it attends (+inf, -inf, or NaN for both) at that
+        // dimension of the heads reading KV head 0, and bitwise its finite-value output elsewhere.
+        let mut inf_ok = bn >= 3 && cap > bn;
+        if inf_ok {
+            let key = bn - 1;
+            let row = heads * hd;
+            let (qa, qb) = (&qh[qkv..2 * qkv], &qh[..qkv]);
+            let (dq_two, dq_one) = (s.memcpy_stod(&[qa, qb].concat())?, s.memcpy_stod(qb)?);
+            let mut out_two = s.alloc_zeros::<u16>(2 * row)?;
+            let mut out_one = s.alloc_zeros::<u16>(row)?;
+            launch_q(&dq_two, &dk, &dv, &mut out_two, 2, key - 1)?;
+            launch_q(&dq_one, &dk, &dv, &mut out_one, 1, key)?;
+            let (clean_two, clean_one) = (s.memcpy_dtov(&out_two)?, s.memcpy_dtov(&out_one)?);
+            let (pinf, ninf) = (0x7f80u16, 0xff80u16);
+            for infs in [vec![(key, pinf)], vec![(key, ninf)], vec![(key, pinf), (key - 2, ninf)]] {
+                let mut v4 = vc.clone();
+                for &(t, bits) in &infs {
+                    v4[t * kvd + 5] = bits;
+                }
+                let dv4 = s.memcpy_stod(&v4)?;
+                launch_q(&dq_two, &dk, &dv4, &mut out_two, 2, key - 1)?;
+                launch_q(&dq_one, &dk, &dv4, &mut out_one, 1, key)?;
+                let (two, one) = (s.memcpy_dtov(&out_two)?, s.memcpy_dtov(&out_one)?);
+                // A row at position `pos` with output `got`, against its finite-value output `clean`.
+                let row_ok = |got: &[u16], clean: &[u16], pos: usize| {
+                    let seen: Vec<u16> = infs.iter().filter(|&&(t, _)| t <= pos).map(|&(_, b)| b).collect();
+                    (0..row).all(|i| {
+                        if i / hd >= group || i % hd != 5 || seen.is_empty() {
+                            got[i] == clean[i]
+                        } else if seen.len() > 1 {
+                            bf2f(got[i]).is_nan()
+                        } else {
+                            got[i] == seen[0]
+                        }
+                    })
+                };
+                inf_ok &= one[..] == two[row..] && row_ok(&one, &clean_one, key) && row_ok(&two[..row], &clean_two[..row], key - 1);
+            }
+        }
+        self.push("attn_prefill", format!("+/-inf at key {}: {}", bn - 1, if inf_ok { "same alone and after an earlier row, as the product gives" } else { "DEPENDS ON THE LAUNCH OR WRONG VALUE" }),
+            if inf_ok { 0.0 } else { f64::INFINITY }, None, 0.0);
         Ok(())
     }
 
@@ -540,11 +588,13 @@ impl Ctx<'_> {
         use crate::forward::{Kernels, PrefillKernels, Runtime, UploadedWeights};
         use crate::reference::DenseWeights;
         let m = &self.p.model;
-        // Skipped for a plan without dense prefill, or one whose prefill kernels are planned but not
-        // generated yet (listed as skipped). A planned kernel missing from the manifest already failed
-        // in `run`; any other reason `PrefillKernels` refuses the bundle fails here.
+        // Skipped for a plan without dense prefill, one with a dense GEMM no tile covers (the planner
+        // notes it), or one whose prefill kernels are planned but not generated yet (listed as
+        // skipped). A planned kernel missing from the manifest already failed in `run`; any other
+        // reason `PrefillKernels` refuses the bundle fails here.
         let not_generated = crate::forward::PREFILL_KERNELS.iter().any(|n| self.g.kernels.iter().any(|k| k.entry == *n && k.status != "generated"));
-        if crate::reference::require_dense(m).is_err() || self.p.prefill_attn.is_none() || not_generated
+        let untiled = crate::forward::PREFILL_KERNELS[..4].iter().any(|n| !self.p.gemm.iter().any(|t| format!("gemm_{}", t.linear) == *n));
+        if crate::reference::require_dense(m).is_err() || self.p.prefill_attn.is_none() || not_generated || untiled
             || !crate::codegen::missing_prefill_kernels(self.p, self.g).is_empty() {
             return Ok(());
         }
@@ -567,16 +617,29 @@ impl Ctx<'_> {
         let to_f32v = |v: &[u16]| v.iter().map(|&x| bf2f(x)).collect::<Vec<f32>>();
         let to_f64v = |v: &[u16]| v.iter().map(|&x| bf2f(x) as f64).collect::<Vec<f64>>();
         // The token-by-token reference: one decode step per prompt position.
-        // Kernels generated for another model with the same fused projection widths (half the heads,
-        // twice the head dimension), which the GEMM size checks alone can't tell apart, are refused
-        // before anything is allocated or written.
-        let mut other = self.p.clone();
-        (other.model.heads, other.model.kv_heads, other.model.head_dim) = (m.heads / 2, (m.kv_heads / 2).max(1), m.head_dim * 2);
-        let foreign_decode = Runtime::new(&s, Kernels::new(&other, self.g, self.e)?, m, &up, 1).is_err();
-        let foreign_prefill = Runtime::new(&s, Kernels::new(self.p, self.g, self.e)?, m, &up, 1)?.enable_prefill(PrefillKernels::new(&other, self.g, self.e)?, 8).is_err();
-        let foreign = foreign_decode && foreign_prefill;
-        self.push("prefill step", format!("kernels for {}x{} heads: {}", other.model.heads, other.model.head_dim, if foreign { "refused" } else { "ACCEPTED" }),
+        // Kernels genuinely generated and compiled for another model with the same fused projection
+        // widths (half the heads, twice the head dimension), which the GEMM size checks alone can't
+        // tell apart, are refused before anything is allocated or written: named with this plan, mixed
+        // with this plan's manifest, or bound to their own plan and given to this model's runtime.
+        let mut ospec = m.clone();
+        (ospec.heads, ospec.kv_heads, ospec.head_dim) = (m.heads / 2, (m.kv_heads / 2).max(1), m.head_dim * 2);
+        let pa = self.p.prefill_attn.as_ref().expect("checked above");
+        let other = crate::plan::build(&ospec, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: pa.prompt_tokens, ctx: self.p.budget.ctx });
+        let og = crate::codegen::generate(&other);
+        let oe = Engine::load(&og, &self.o.cuda_include).context("compiling the other model's kernels")?;
+        let os = oe.ctx.new_stream()?;
+        let refused = [
+            Kernels::new(self.p, &og, &oe).is_err(),
+            PrefillKernels::new(self.p, &og, &oe).is_err(),
+            crate::prefill::Gemm::new(self.p, &og, &oe, "qkv_proj").is_err(),
+            Kernels::new(self.p, self.g, &oe).is_err(),
+            Runtime::new(&os, Kernels::new(&other, &og, &oe)?, m, &up, 1).is_err(),
+            Runtime::new(&s, Kernels::new(self.p, self.g, self.e)?, m, &up, 1)?.enable_prefill(PrefillKernels::new(&other, &og, &oe)?, 8).is_err(),
+        ];
+        let foreign = refused.iter().all(|&r| r);
+        self.push("prefill step", format!("kernels compiled for {}x{} heads: {}", ospec.heads, ospec.head_dim, if foreign { "refused".to_string() } else { format!("ACCEPTED {refused:?}") }),
             if foreign { 0.0 } else { f64::INFINITY }, None, 0.0);
+        drop((os, oe));
         let mut dec = Runtime::new(&s, Kernels::new(self.p, self.g, self.e)?, m, &up, prompt + 1)?;
         for (pos, &t) in tokens.iter().enumerate() {
             dec.set(pos, t as usize)?;
@@ -801,8 +864,9 @@ impl Ctx<'_> {
     /// (37 rows fewer), on 8 sampled rows across all columns and on every row across 16 sampled
     /// columns, so each warp and lane mapping is covered; rows past M must stay untouched. A
     /// misaligned A of one row is refused by the alignment check. The largest GEMM also runs with
-    /// cudarc's event tracking on, and a download on another stream with no synchronize must see its
-    /// finished output. With `--bench`, TFLOP/s at the planned M.
+    /// cudarc's event tracking on, on a stream held at a host gate: a copy of its output queued on
+    /// another stream must not complete until the gate opens, and must then hold the finished
+    /// output. With `--bench`, TFLOP/s at the planned M.
     fn gemms(&mut self) -> Result<()> {
         let s = self.e.stream.clone();
         let largest = self.p.gemm.iter().filter(|t| kernel(self.g, self.e, &format!("gemm_{}", t.linear)).is_some()).max_by_key(|t| t.n as u64 * t.k as u64).map(|t| t.linear.clone());
@@ -865,15 +929,23 @@ impl Ctx<'_> {
                     let (ta, tw) = (s1.memcpy_stod(&a)?, s1.memcpy_stod(&w)?);
                     let mut tc = s1.memcpy_stod(&vec![0xffffu16; m * n])?;
                     let mut copy = s2.alloc_zeros::<u16>(m * n)?;
-                    s2.synchronize()?;
-                    crate::prefill::gemm(&s1, &gm, &ta.slice(..), &tw.slice(..), &mut tc.slice_mut(..), m)?;
-                    // A device-to-device copy on the second stream, queued at once: it runs while the
-                    // GEMM does unless it waits for the GEMM's recorded write.
-                    s2.memcpy_dtod(&tc, &mut copy)?;
-                    let early = s2.memcpy_dtov(&copy)?;
                     s1.synchronize()?;
-                    let late = s1.memcpy_dtov(&tc)?;
-                    Ok(early == late && late.iter().any(|&v| v != 0xffff))
+                    s2.synchronize()?;
+                    // The GEMM's stream is held at a host gate, so the GEMM can't have run when the
+                    // copy on the second stream is observed, whatever its size. The gate opens on
+                    // every path out of here.
+                    let gate = HostGate::close(&s1)?;
+                    crate::prefill::gemm(&s1, &gm, &ta.slice(..), &tw.slice(..), &mut tc.slice_mut(..), m)?;
+                    s2.memcpy_dtod(&tc, &mut copy)?;
+                    let copied = s2.record_event(None)?;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    // Done while the GEMM is still held: the copy didn't wait for its write.
+                    let raced = copied.is_complete();
+                    drop(gate);
+                    s1.synchronize()?;
+                    s2.synchronize()?;
+                    let (early, late) = (s2.memcpy_dtov(&copy)?, s1.memcpy_dtov(&tc)?);
+                    Ok(!raced && early == late && late.iter().any(|&v| v != 0xffff))
                 })();
                 unsafe { self.e.ctx.disable_event_tracking() };
                 Some(r?)
@@ -947,6 +1019,35 @@ impl Ctx<'_> {
             self.push(&entry, format!("N {n} K {kk}, rpw {}", gp.rows_per_warp), err, us, bytes as f64);
         }
         Ok(())
+    }
+}
+
+/// Set while a `HostGate` holds a stream.
+static GATE_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "C" fn wait_for_gate(_: *mut std::ffi::c_void) {
+    while GATE_CLOSED.load(std::sync::atomic::Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+}
+
+/// Holds a stream at a host function until dropped: work queued on the stream after `close` waits.
+struct HostGate;
+
+impl HostGate {
+    fn close(s: &CudaStream) -> Result<Self> {
+        GATE_CLOSED.store(true, std::sync::atomic::Ordering::Release);
+        let gate = HostGate;
+        // SAFETY: the callback makes no CUDA call and reads only a static, and `Drop` opens the gate
+        // on every path, so the stream is released.
+        unsafe { cudarc::driver::result::stream::launch_host_function(s.cu_stream(), wait_for_gate, std::ptr::null_mut())? };
+        Ok(gate)
+    }
+}
+
+impl Drop for HostGate {
+    fn drop(&mut self) {
+        GATE_CLOSED.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 

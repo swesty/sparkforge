@@ -443,10 +443,10 @@ fn dense_plans_tile_prefill_attention_within_gb10_limits() {
         assert!(a.smem_bytes <= GB10.smem_per_block_optin, "{c}: {a:?}");
         assert_eq!(a.warps * 16, a.block_m, "{c}: one warp per 16 query rows");
         assert_eq!(a.grid, [p.model.heads, 2048u32.div_ceil(a.block_m)], "{c}");
-        // The K/V stages reuse the Q tile's shared memory, rows padded by 16 bytes, then one int per
-        // head dimension for the NaN guard.
+        // The K/V stages reuse the Q tile's shared memory, rows padded by 16 bytes, then three ints
+        // per head dimension for the guard against values that aren't finite.
         let lds = p.model.head_dim + 8;
-        assert_eq!(a.smem_bytes, (a.block_m * lds).max(2 * a.stages * a.block_n * lds) * 2 + p.model.head_dim * 4, "{c}");
+        assert_eq!(a.smem_bytes, (a.block_m * lds).max(2 * a.stages * a.block_n * lds) * 2 + 3 * p.model.head_dim * 4, "{c}");
         assert!(plan::prefill_attn_regs(a.head_dim, a.block_n) * a.warps * 32 * a.ctas_per_sm <= GB10.regs_per_sm, "{c}");
         let g = sparkforge::codegen::generate(&p);
         let k = g.kernels.iter().find(|k| k.entry == "attn_prefill").unwrap();
@@ -553,4 +553,20 @@ fn a_planned_prefill_kernel_missing_from_the_manifest_is_named() {
     // A hybrid plan schedules no prefill kernels.
     let h = load("configs/qwen3.8-flash-next-nvfp4.json");
     assert!(codegen::missing_prefill_kernels(&h, &codegen::generate(&h)).is_empty());
+}
+
+#[test]
+fn kernels_are_bound_to_the_plan_they_were_generated_for() {
+    let p = load("configs/llama-3.1-8b.json");
+    let g = codegen::generate(&p);
+    codegen::require_generated_for(&p, &g).unwrap();
+    // Half the heads at twice the head dimension: the same projection widths, other kernels.
+    let mut s = p.model.clone();
+    (s.heads, s.kv_heads, s.head_dim) = (16, 4, 256);
+    let q = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    assert_eq!((q.model.q_dim(), q.model.kv_dim()), (p.model.q_dim(), p.model.kv_dim()));
+    let gq = codegen::generate(&q);
+    let e = codegen::require_generated_for(&p, &gq).unwrap_err().to_string();
+    assert!(e.contains("another plan"), "{e}");
+    assert!(codegen::require_generated_for(&q, &g).is_err());
 }
