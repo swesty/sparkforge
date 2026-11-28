@@ -827,18 +827,25 @@ pub const HC_WARPS: u32 = 8;
 pub fn plan_gemv_hc(l: &Linear, m: &ModelSpec, t: &Target) -> Option<GemvPlan> {
     let h = m.hybrid.as_ref()?;
     let (streams, hidden, lowrank) = (h.hc.streams, m.hidden, h.hc.lowrank);
-    if l.format != WeightFormat::Bf16 || !hidden.is_multiple_of(8) || !lowrank.is_multiple_of(8) {
+    if l.format != WeightFormat::Bf16 {
         return None;
     }
+    // The kernels' shape preconditions (their static_asserts), so a plan never promises a kernel that
+    // does not compile: the down kernel gives each lane whole 16-byte chunks of a 2560-wide stream
+    // slice (hidden a multiple of 256) and at most `streams` injection rows; the up kernel holds a
+    // row of the bottleneck in at most two 16-byte chunks per lane (lowrank a multiple of 8, at most
+    // 512) and one output per warp (hidden a multiple of 8).
+    let down_ok = hidden.is_multiple_of(256) && l.n >= lowrank && l.n - lowrank <= streams;
+    let up_ok = lowrank.is_multiple_of(8) && lowrank <= 512 && hidden.is_multiple_of(HC_WARPS);
     let hc = match l.name.as_str() {
         // Grid (row blocks, streams): each CTA computes one stream's combine and norm and that
         // stream's 2560-wide slice of its rows; the stream partials merge in the last CTA to arrive.
-        "hc_down_inject" | "hc_down_final" => {
+        "hc_down_inject" | "hc_down_final" if down_ok => {
             let blocks = ceil_div(l.n, HC_WARPS);
             HcGemv { kind: "down", streams, hidden, lowrank, inject: l.n - lowrank, grid: [blocks, streams, 1],
                 workspace_bytes: streams as u64 * l.n as u64 * 4, counter_bytes: blocks as u64 * 4 }
         }
-        "hc_up" => HcGemv { kind: "up", streams, hidden, lowrank, inject: 0, grid: [ceil_div(hidden, HC_WARPS), 1, 1], workspace_bytes: 0, counter_bytes: 0 },
+        "hc_up" if up_ok => HcGemv { kind: "up", streams, hidden, lowrank, inject: 0, grid: [ceil_div(hidden, HC_WARPS), 1, 1], workspace_bytes: 0, counter_bytes: 0 },
         _ => return None,
     };
     Some(GemvPlan {

@@ -94,10 +94,13 @@ impl Operands {
         let mut state_out = vec![0f64; r];
         let mut normalized = vec![0f64; r];
         for s in 0..s_n {
+            // Without a pending combine the block output is not read at all (the kernel gets a null
+            // pointer), so nothing in it, NaN included, can reach the state.
             let g = if combine { 2.0 * sigmoid(bf2f(self.injection[s]) / s_n as f64) } else { 0.0 };
             let mut ss = 0f64;
             for j in 0..h {
-                let c = bf16_round(bf2f(self.state[s * h + j]) + g * bf2f(self.block[j]));
+                let st = bf2f(self.state[s * h + j]);
+                let c = if combine { bf16_round(st + g * bf2f(self.block[j])) } else { st };
                 state_out[s * h + j] = c;
                 ss += c * c;
             }

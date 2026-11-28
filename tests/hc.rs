@@ -69,3 +69,38 @@ fn flash_next_plans_two_kernels_per_mixer() {
     let weights = (96.0 * 324.0 + 320.0) * 10240.0 * 2.0 + 97.0 * 10240.0 * 320.0 * 2.0;
     assert!((mb - (weights + 97.0 * 10240.0 * 4.0) / 1e6).abs() < 1e-6, "{mb}");
 }
+
+#[test]
+fn shapes_the_kernels_cannot_compile_stay_planned() {
+    // codex-review fp:f995b71596db: the up kernel holds a bottleneck row in at most 64 16-byte
+    // chunks (lowrank <= 512); the down kernel needs hidden a multiple of 256.
+    let with = |key: &str, val: u32| {
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap()).unwrap();
+        v["text_config"][key] = val.into();
+        plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 })
+    };
+    let has = |p: &plan::Plan, n: &str| p.gemv.iter().find(|g| g.linear == n).unwrap().hc.is_some();
+    let p = with("hc_lowrank", 520);
+    assert!(!has(&p, "hc_up") && has(&p, "hc_down_inject") && has(&p, "hc_down_final"), "lowrank 520: up stays planned");
+    let g = sparkforge::codegen::generate(&p);
+    // A hybrid manifest lists a planned op class under its op name, with no source.
+    assert_eq!(g.kernels.iter().find(|k| k.entry == "hc_up").unwrap().status, "planned");
+    assert!(g.kernels.iter().all(|k| k.entry != "gemv_hc_up"));
+    assert!(!g.files[0].1.contains("gemv_hc_up("), "no source for a kernel that would not compile");
+    let p = with("hidden_size", 2688);
+    assert!(has(&p, "hc_up") && !has(&p, "hc_down_inject") && !has(&p, "hc_down_final"), "hidden 2688: the downs stay planned");
+    // The default shape still gets all three.
+    let p = flash_next();
+    assert!(has(&p, "hc_up") && has(&p, "hc_down_inject") && has(&p, "hc_down_final"));
+}
+
+#[test]
+fn without_a_combine_the_block_output_is_never_read() {
+    // codex-review fp:9b6284361a80: a NaN in the unused block output must not reach the reference.
+    let o = Operands::random(2, 8, 8, 2, &mut Rng(13)).unwrap();
+    let mut poisoned = o.clone();
+    poisoned.block.iter_mut().for_each(|b| *b = 0x7fc0);
+    let (a, b) = (o.down(false, 1e-6), poisoned.down(false, 1e-6));
+    assert!(b.state_out.iter().chain(&b.normalized).chain(&b.y).all(|v| v.is_finite()));
+    assert_eq!((a.state_out, a.normalized, a.y), (b.state_out, b.normalized, b.y));
+}

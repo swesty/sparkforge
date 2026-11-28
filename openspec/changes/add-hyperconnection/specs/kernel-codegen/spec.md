@@ -9,15 +9,15 @@ The down kernel SHALL take `W_down, W_inject, state, block_output, injection, no
 - **THEN** the combined state, the normalized streams and the down rows match the f64 `GatedResidual` reference within 1/64
 
 #### Scenario: First mixer
-- **WHEN** the down kernel runs with no block output
-- **THEN** it normalizes the state as given, and the combined state it writes equals the state
+- **WHEN** the down kernel runs with no block output, while the block buffer it is not given holds NaN
+- **THEN** it normalizes the state as given, the combined state it writes equals the state, and the outputs are finite
 
 ### Requirement: HyperConnection stream partials merge deterministically
 
-The down kernel SHALL split K by stream. The last CTA of a row block to arrive SHALL sum the stream partials in stream order and reset its counter, so repeated launches on the same workspace and counters give bitwise identical outputs.
+The down kernel SHALL split K by stream. The last CTA of a row block to arrive SHALL sum the stream partials in stream order and reset its counter. The launcher SHALL zero the counters before the first launch and whenever their scratch is reassigned with unknown contents; after that, repeated launches need no clearing and give bitwise identical outputs.
 
 #### Scenario: Replay
-- **WHEN** the down kernel runs on four inputs over the same counters, and then on the first input again over a NaN sentinel
+- **WHEN** the counters are zeroed over dirty scratch once, and the down kernel then runs on four inputs over them, and on the first input again over a NaN sentinel
 - **THEN** the last output is bitwise identical to the first
 
 ### Requirement: The HyperConnection up kernel gates and averages the streams

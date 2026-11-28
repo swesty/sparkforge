@@ -1336,7 +1336,9 @@ static_assert(H % 256 == 0 && N >= L && N - L <= S, "HyperConnection down shape"
 // null), its norm bf16(c * rrms * (1 + w)), and that stream's 2560-wide slice of rows bx*WARPS.. (one
 // per warp; rows past L read Wi, the injection rows). The last CTA of a row block to arrive sums the
 // S stream partials in order, writes y[row] = bf16(sum), and resets its counter. CTAs of row block 0
-// write the combined state and the normalized streams. All pointers 16-byte aligned.
+// write the combined state and the normalized streams. All pointers 16-byte aligned. `count` (one
+// u32 per row block) must be zero before the first launch and whenever its scratch is reassigned
+// with unknown contents; after that every launch leaves it zero, so launches need no clearing.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const bf16* __restrict__ Wd, const bf16* __restrict__ Wi, const bf16* __restrict__ state, const bf16* __restrict__ block,
     const bf16* __restrict__ inj, const float* __restrict__ nw, bf16* __restrict__ state_out, bf16* __restrict__ norm_out,

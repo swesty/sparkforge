@@ -8,6 +8,14 @@ Each BF16 HyperConnection mixer SHALL be planned as two kernels with 8 warps per
 - **WHEN** `configs/qwen3.8-flash-next-nvfp4.json` is planned
 - **THEN** `hc_down_inject` (N 324) has grid (41, 4, 1), a 5,184-byte workspace and 164 bytes of counters, `hc_down_final` (N 320) has grid (40, 4, 1), and `hc_up` has grid (320, 1, 1)
 
+### Requirement: A HyperConnection kernel is planned only for shapes it compiles
+
+A HyperConnection kernel SHALL get its plan only when the shape meets its preconditions: for the down kernels, hidden a multiple of 256 and at most `streams` injection rows; for the up kernel, lowrank a multiple of 8 and at most 512. Otherwise that kernel SHALL stay `planned` with no source.
+
+#### Scenario: Shapes the kernels cannot compile
+- **WHEN** the Flash Next config sets `hc_lowrank` to 520, or `hidden_size` to 2688
+- **THEN** `hc_up` (for 520), or both down kernels (for 2688), get no HyperConnection plan and stay `planned` with no source, while the other kernels are still generated
+
 ### Requirement: The mixer's combine and norm are part of its down kernel
 
 The planner SHALL NOT emit separate op classes for the HyperConnection combine and grouped RMSNorm. Each down op class SHALL instead count 4 bytes per residual element per instance for reading and writing the residual state, so the decode budget is the same.

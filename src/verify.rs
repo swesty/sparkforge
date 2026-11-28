@@ -965,9 +965,11 @@ impl Ctx<'_> {
             let mut dso = s.alloc_zeros::<u16>(r)?;
             let mut dno = s.alloc_zeros::<u16>(r)?;
             let mut dy = s.alloc_zeros::<u16>(n)?;
-            // Zeroed once: the last CTA of each row block resets its counter.
+            // The launch contract: counters zeroed once (here over deliberately dirty scratch), then
+            // every launch leaves them zero, so the launches below need no clearing.
             let mut part = s.alloc_zeros::<f32>(sn * n)?;
-            let mut cnt = s.alloc_zeros::<u32>(hc.grid[0] as usize)?;
+            let mut cnt = s.memcpy_stod(&vec![0xdead_beefu32; hc.grid[0] as usize])?;
+            s.memset_zeros(&mut cnt)?;
             let mut first = vec![];
             // Three inputs with a pending combine, then one without, all on the same counters.
             let mut inputs: Vec<(Operands, bool)> = (0..3).map(|i| {
@@ -978,7 +980,10 @@ impl Ctx<'_> {
                 }
                 (o, true)
             }).collect();
-            inputs.push((ops.clone(), false));
+            // Without a combine, a NaN-poisoned block output must not matter (the kernel never reads it).
+            let mut poisoned = ops.clone();
+            poisoned.block.iter_mut().for_each(|b| *b = 0x7fc0);
+            inputs.push((poisoned, false));
             for (i, (o, combine)) in inputs.iter().enumerate() {
                 let want = o.down(*combine, eps);
                 let (dst, dblk, dinj) = (s.memcpy_stod(&o.state)?, s.memcpy_stod(&o.block)?, s.memcpy_stod(&o.injection)?);

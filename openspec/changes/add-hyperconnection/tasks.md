@@ -23,3 +23,9 @@
 
 - [x] 5.1 Update `README.md` (generated kernels, measured numbers). Verify: `grep -n -i hyperconnection README.md`.
 - [x] 5.2 Run `tools/code-factory/verify.sh` on macOS, and `cargo test --release` plus `cargo check --features cuda` on spark-5, plus regression `verify` runs for Llama 3.1 8B and Qwen3-30B-A3B NVFP4. Verify: all pass, with counts recorded in the PR.
+
+## 6. codex-review cycle 1 (#33)
+
+- [x] 6.1 `fp:f995b71596db`: plan an HC kernel only when its shape preconditions hold (down: hidden a multiple of 256, at most `streams` injection rows; up: lowrank a multiple of 8 and at most 512). Verify: `tests/hc.rs` with `hc_lowrank` 520 and `hidden_size` 2688 (failed before the fix).
+- [x] 6.2 `fp:729abfba1219`: the counters must be zero before the first launch and whenever their scratch is reassigned; documented in the kernel and the kernel-codegen requirement. Verify on spark-5: `verify` zeroes deliberately dirty counters once and then launches five times without clearing, with a bitwise identical replay.
+- [x] 6.3 `fp:9b6284361a80`: the reference reads only the state without a combine. Verify: `tests/hc.rs` with a NaN-poisoned block (failed before the fix), and on spark-5 the no-combine input carries a NaN block.
