@@ -32,16 +32,16 @@ The up kernel SHALL take `W_up, down, normalized, out`. It SHALL compute b = bf1
 
 ### Requirement: Hybrid plans generate no kernels until their op classes exist
 
-For a hybrid plan, code generation SHALL emit source only for op classes whose kernel exists: the
-NVFP4 decode GEMVs that tile, the MXFP8 decode GEMVs, the HyperConnection mixer kernels, and the QSA
-indexer (two kernels in place of the planned `qsa_indexer_score_topk`) when the plan has
-`qsa_indexer`. Every other op class SHALL be listed as `planned` with no source. Its cache key SHALL
-include the plan.
+For a hybrid plan, code generation SHALL emit source only for kernels that exist: NVFP4 GEMVs that
+tile, MXFP8 GEMVs, HyperConnection mixer kernels, `moe_router` (for `router`), `silu_mul` and
+`moe_combine` (for `moe_route_topk`, composed layer), and the QSA indexer's two kernels (for
+`qsa_indexer_score_topk`), each when planned. Every other op class SHALL be `planned` with no
+source. Its cache key SHALL include the plan.
 
 #### Scenario: Flash Next emit
 - **WHEN** `sparkforge emit configs/qwen3.8-flash-next-nvfp4.json` runs
-- **THEN** its eight NVFP4 and MXFP8 GEMVs, `gemv_hc_down_inject`, `gemv_hc_down_final`, `gemv_hc_up`, `qsa_index_prep` and `qsa_index_select` are `generated`, every other op class is `planned`, and the source contains exactly those thirteen `__global__` functions
+- **THEN** its eight GEMVs, `gemv_hc_down_inject`, `gemv_hc_down_final`, `gemv_hc_up`, `moe_router`, `silu_mul`, `moe_combine`, `qsa_index_prep` and `qsa_index_select` are `generated`, every other op class is `planned`, and the source contains exactly those sixteen `__global__` functions
 
 #### Scenario: Hybrid without NVFP4 experts
 - **WHEN** a hybrid config maps its routed experts to MXFP8 and every other module to BF16
-- **THEN** the three HyperConnection kernels, `qsa_index_prep` and `qsa_index_select` are `generated`; with a 64-wide indexer head as well, only the three HyperConnection kernels are, and the source contains exactly those three `__global__` functions
+- **THEN** the three HyperConnection kernels, `moe_router`, `qsa_index_prep` and `qsa_index_select` are `generated`; with top-33 routing and a 64-wide indexer head as well, only the three HyperConnection kernels are, and the source contains exactly those three `__global__` functions
