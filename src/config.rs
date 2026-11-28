@@ -46,6 +46,8 @@ struct RawConfig {
     moe_intermediate_size: Option<u32>,
     n_shared_experts: Option<u32>,
     shared_expert_intermediate_size: Option<u32>,
+    /// Whether the top-k routing weights are renormalized to sum to 1.
+    norm_topk_prob: Option<bool>,
     /// Raw JSON, decoded only during format detection: with `--format` it is never interpreted,
     /// so malformed quantization metadata cannot block an override.
     quantization_config: Option<serde_json::Value>,
@@ -170,6 +172,11 @@ pub struct Moe {
     /// Total width of the shared expert(s); 0 without shared experts.
     #[serde(skip_serializing_if = "is_zero")]
     pub shared_intermediate: u32,
+    /// The top-k softmax weights are divided by their sum. Explicit in the config, else the
+    /// family's default as vLLM routes it: Mixtral always (softmax over the selected logits),
+    /// Qwen3-Next and Qwen3.8 Flash Next yes (`getattr(config, "norm_topk_prob", True)`), other
+    /// families HF's default, no.
+    pub norm_topk_prob: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -641,12 +648,19 @@ impl ModelSpec {
                     .context("MoE model without moe_intermediate_size")?;
                 let shared_intermediate = r.shared_expert_intermediate_size
                     .unwrap_or(r.n_shared_experts.unwrap_or(0) * expert_intermediate);
+                let family = r.model_type.as_deref().unwrap_or("");
+                let norm_topk_prob = if family == "mixtral" {
+                    true
+                } else {
+                    r.norm_topk_prob.unwrap_or(hybrid.is_some() || family == "qwen3_next")
+                };
                 Some(Moe {
                     num_experts: e,
                     experts_per_tok: k,
                     expert_intermediate,
                     shared_experts: r.n_shared_experts.unwrap_or(u32::from(shared_intermediate > 0)),
                     shared_intermediate,
+                    norm_topk_prob,
                 })
             }
             _ => None,

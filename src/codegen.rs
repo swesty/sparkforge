@@ -812,6 +812,210 @@ qsa_index_select(const bf16* __restrict__ q, const bf16* __restrict__ comp, cons
 }
 "#;
 
+const MOE_ROUTER: &str = r#"
+namespace moe_router_ns {
+constexpr int E = @E@, H = @H@, TOPK = @TOPK@, WARPS = @WARPS@, CTAS = @CTAS@, THREADS = WARPS * 32;
+constexpr bool RENORM = @RENORM@;
+static_assert(H % 8 == 0 && E >= 2 && E <= 1024 && TOPK >= 1 && TOPK <= 32 && TOPK <= E && CTAS * WARPS >= E, "moe router shape");
+// The ranking key of expert e's logit: the logit's order (every NaN above every number, -0 equal to
+// +0) above the inverted id, so keys are unique and an exact tie goes to the lower id. Every key is
+// above 0.
+__device__ __forceinline__ unsigned long long rank_key(float l, int e) {
+  unsigned u = __float_as_uint(l);
+  if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu)) u = 0xffffffffu;
+  else { if (u == 0x80000000u) u = 0u; u = (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+  return ((unsigned long long)u << 32) | (unsigned long long)(0xffffffffu - (unsigned)e);
+}
+}
+// MoE router, one decode row: logits[e] = W[e] . x (bf16 W [E][H], f32 sum, one warp per expert,
+// x staged in shared memory). The last CTA to finish (counter, reset by it for the next launch)
+// takes the TOPK best experts by `rank_key` and writes their ids to ids[] in rank order, and their
+// weights exp(l - max) over the sum for the selected (RENORM) or for all E to weights[] (f32).
+extern "C" __global__ void __launch_bounds__(moe_router_ns::THREADS)
+moe_router(const bf16* __restrict__ W, const bf16* __restrict__ x, float* __restrict__ logits,
+           unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ weights) {
+  using namespace moe_router_ns;
+  extern __shared__ uint4 xs[];  // H/8 vectors of 8 bf16
+  __shared__ unsigned long long keys[E];
+  __shared__ unsigned long long best[WARPS];
+  __shared__ float red[WARPS];
+  __shared__ int sel[TOPK];
+  __shared__ int last;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  for (int c = tid; c < H / 8; c += THREADS) xs[c] = reinterpret_cast<const uint4*>(x)[c];
+  __syncthreads();
+  const int row = blockIdx.x * WARPS + warp;
+  if (row < E) {
+    const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * H);
+    float acc = 0.f;
+#pragma unroll 4
+    for (int c = lane; c < H / 8; c += 32) {
+      float xf[8], wf[8];
+      unpack8(xs[c], xf);
+      unpack8(__ldcs(wr + c), wf);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc += wf[j] * xf[j];
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) logits[row] = acc;
+  }
+  // The last CTA to arrive sees every logit (release/acquire through the counter).
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) last = atomicAdd(counter, 1u) == (unsigned)(CTAS - 1);
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  if (tid == 0) *counter = 0u;
+  for (int e = tid; e < E; e += THREADS) keys[e] = rank_key(__ldcg(logits + e), e);
+  __syncthreads();
+  // TOPK rounds of a block-wide maximum over the keys not yet taken (a taken key is set to 0).
+  for (int i = 0; i < TOPK; ++i) {
+    unsigned long long m = 0ull;
+    for (int e = tid; e < E; e += THREADS) m = keys[e] > m ? keys[e] : m;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const unsigned long long v = __shfl_xor_sync(0xffffffffu, m, o);
+      m = v > m ? v : m;
+    }
+    if (lane == 0) best[warp] = m;
+    __syncthreads();
+    if (tid == 0) {
+      unsigned long long b = best[0];
+      for (int w = 1; w < WARPS; ++w) b = best[w] > b ? best[w] : b;
+      const int e = (int)(0xffffffffu - (unsigned)b);
+      sel[i] = e;
+      keys[e] = 0ull;
+    }
+    __syncthreads();
+  }
+  // Softmax weights relative to the largest logit (the first selected).
+  const float mx = __ldcg(logits + sel[0]);
+  float denom = 0.f;
+  if (RENORM) {
+    for (int i = 0; i < TOPK; ++i) denom += expf(__ldcg(logits + sel[i]) - mx);
+  } else {
+    float part = 0.f;
+    for (int e = tid; e < E; e += THREADS) part += expf(__ldcg(logits + e) - mx);
+    part = warp_sum(part);
+    if (lane == 0) red[warp] = part;
+    __syncthreads();
+    for (int w = 0; w < WARPS; ++w) denom += red[w];
+  }
+  if (tid < TOPK) {
+    ids[tid] = sel[tid];
+    weights[tid] = expf(__ldcg(logits + sel[tid]) - mx) / denom;
+  }
+}
+"#;
+
+const MOE_BF16: &str = r#"
+namespace moe_bf16_ns {
+constexpr int H = @H@, I = @I@, TOPK = @TOPK@, WARPS = @WARPS@, THREADS = WARPS * 32;
+static_assert(H % 8 == 0 && I % 8 == 0, "MoE BF16 rows must allow 16-byte loads");
+}
+// Grouped BF16 gate/up with SiLU, one decode row: act[s][r] = bf16(silu(g) * u) for slot s and
+// expert e = ids[s], with g = Wgu[e][r] . x and u = Wgu[e][I + r] . x (f32 sums, not rounded).
+// Wgu is [E][2I][H] (gate rows, then up rows). One warp per (r, s); x staged in shared memory.
+extern "C" __global__ void __launch_bounds__(moe_bf16_ns::THREADS)
+moe_gate_up(const bf16* __restrict__ Wgu, const int* __restrict__ ids, const bf16* __restrict__ x, bf16* __restrict__ act) {
+  using namespace moe_bf16_ns;
+  extern __shared__ uint4 xs[];  // H/8 vectors
+  for (int c = threadIdx.x; c < H / 8; c += THREADS) xs[c] = reinterpret_cast<const uint4*>(x)[c];
+  __syncthreads();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int r = blockIdx.x * WARPS + warp, s = blockIdx.y;
+  if (r >= I) return;
+  const size_t e = (size_t)__ldg(ids + s);
+  const uint4* g = reinterpret_cast<const uint4*>(Wgu + (e * 2 * I + r) * H);
+  const uint4* u = g + (size_t)I * H / 8;
+  float ag = 0.f, au = 0.f;
+#pragma unroll 4
+  for (int c = lane; c < H / 8; c += 32) {
+    float xf[8], gf[8], uf[8];
+    unpack8(xs[c], xf);
+    unpack8(__ldcs(g + c), gf);
+    unpack8(__ldcs(u + c), uf);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { ag += gf[j] * xf[j]; au += uf[j] * xf[j]; }
+  }
+  ag = warp_sum(ag);
+  au = warp_sum(au);
+  if (lane == 0) act[(size_t)s * I + r] = __float2bfloat16(ag / (1.f + __expf(-ag)) * au);
+}
+
+// Grouped BF16 down with the weighted combine, one decode row: y[h] = bf16(sum_s w[s] *
+// (Wd[e_s][h] . act[s])) over the TOPK slots in order, f32 throughout. Wd is [E][H][I]. One warp
+// per output row; every slot's activation staged in shared memory.
+extern "C" __global__ void __launch_bounds__(moe_bf16_ns::THREADS)
+moe_down(const bf16* __restrict__ Wd, const int* __restrict__ ids, const float* __restrict__ weights,
+         const bf16* __restrict__ act, bf16* __restrict__ y) {
+  using namespace moe_bf16_ns;
+  extern __shared__ uint4 as[];  // TOPK * I / 8 vectors
+  for (int c = threadIdx.x; c < TOPK * I / 8; c += THREADS) as[c] = reinterpret_cast<const uint4*>(act)[c];
+  __syncthreads();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int h = blockIdx.x * WARPS + warp;
+  if (h >= H) return;
+  float total = 0.f;  // this lane's share of the weighted sum
+  for (int s = 0; s < TOPK; ++s) {
+    const uint4* w = reinterpret_cast<const uint4*>(Wd + ((size_t)__ldg(ids + s) * H + h) * I);
+    const uint4* a = as + s * (I / 8);
+    float acc = 0.f;
+#pragma unroll 4
+    for (int c = lane; c < I / 8; c += 32) {
+      float af[8], wf[8];
+      unpack8(a[c], af);
+      unpack8(__ldcs(w + c), wf);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) acc += wf[j] * af[j];
+    }
+    total += __ldg(weights + s) * acc;
+  }
+  total = warp_sum(total);
+  if (lane == 0) y[h] = __float2bfloat16(total);
+}
+"#;
+
+const MOE_COMBINE: &str = r#"
+namespace moe_combine_ns {
+constexpr int H = @H@, TOPK = @TOPK@, THREADS = 256;
+static_assert(H % 8 == 0, "MoE combine rows must allow 16-byte loads");
+}
+// MoE combine with a shared expert, one decode row: out[h] = bf16(sum_{s<TOPK} w[s] * y[s][h] +
+// sigmoid(x . g) * y[TOPK][h]), f32, slots in order. y is [TOPK + 1][H]: the routed experts' down
+// outputs, then the shared expert's; g is the shared expert's one-row BF16 gate. Every block
+// computes the gate dot itself (the same order in each).
+extern "C" __global__ void __launch_bounds__(moe_combine_ns::THREADS)
+moe_combine(const bf16* __restrict__ y, const float* __restrict__ weights, const bf16* __restrict__ x,
+            const bf16* __restrict__ g, bf16* __restrict__ out) {
+  using namespace moe_combine_ns;
+  __shared__ float red[THREADS / 32];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  float d = 0.f;
+  for (int c = tid; c < H / 8; c += THREADS) {
+    float xf[8], gf[8];
+    unpack8(reinterpret_cast<const uint4*>(x)[c], xf);
+    unpack8(reinterpret_cast<const uint4*>(g)[c], gf);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) d += xf[j] * gf[j];
+  }
+  d = warp_sum(d);
+  if (lane == 0) red[warp] = d;
+  __syncthreads();
+  float dot = 0.f;
+#pragma unroll
+  for (int w = 0; w < THREADS / 32; ++w) dot += red[w];
+  const float gate = 1.f / (1.f + __expf(-dot));
+  const int h = blockIdx.x * THREADS + tid;
+  if (h >= H) return;
+  float acc = 0.f;
+  for (int s = 0; s < TOPK; ++s) acc += __ldg(weights + s) * __bfloat162float(y[(size_t)s * H + h]);
+  acc += gate * __bfloat162float(y[(size_t)TOPK * H + h]);
+  out[h] = __float2bfloat16(acc);
+}
+"#;
+
 const RESIDUAL_ADD: &str = r#"
 namespace residual_ns { constexpr int HIDDEN = @HIDDEN@; static_assert(HIDDEN % 8 == 0, ""); }
 // Residual add in place: h = bf16(h + d), summed in f32. One thread per 8 elements; row blockIdx.y
@@ -1360,6 +1564,40 @@ fn mx8_entry(entry: String, g: &crate::plan::GemvPlan) -> KernelEntry {
     KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "generated", args: MX8_ARGS.to_vec() }
 }
 
+/// The MoE router kernel for `r`.
+fn moe_router_source(r: &crate::plan::MoeRouterPlan) -> String {
+    fill(MOE_ROUTER, &[("E", r.experts.to_string()), ("H", r.hidden.to_string()), ("TOPK", r.topk.to_string()), ("WARPS", r.warps.to_string()),
+        ("CTAS", r.ctas.to_string()), ("RENORM", r.renormalize.to_string())])
+}
+
+fn moe_router_entry(r: &crate::plan::MoeRouterPlan) -> KernelEntry {
+    KernelEntry { entry: "moe_router".into(), file: "model.cu".into(), grid: [r.ctas, 1, 1], block: r.warps * 32, dyn_smem: r.hidden * 2, status: "generated",
+        args: vec!["W", "x", "logits", "counter", "ids", "weights"] }
+}
+
+/// The kernels after `moe_router` for `l`: `moe_gate_up` and `moe_down` (BF16 fused), or
+/// `silu_mul` over every slot and `moe_combine` (composed).
+fn moe_layer_kernels(l: &crate::plan::MoeLayerPlan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let (h, i, k, w) = (l.hidden, l.inter, l.topk, l.warps);
+    match l.path {
+        crate::plan::MoePath::Bf16Fused => {
+            *src += &fill(MOE_BF16, &[("H", h.to_string()), ("I", i.to_string()), ("TOPK", k.to_string()), ("WARPS", w.to_string())]);
+            kernels.push(KernelEntry { entry: "moe_gate_up".into(), file: "model.cu".into(), grid: [i.div_ceil(w), k, 1], block: w * 32, dyn_smem: h * 2, status: "generated",
+                args: vec!["Wgu", "ids", "x", "act"] });
+            kernels.push(KernelEntry { entry: "moe_down".into(), file: "model.cu".into(), grid: [h.div_ceil(w), 1, 1], block: w * 32, dyn_smem: k * i * 2, status: "generated",
+                args: vec!["Wd", "ids", "weights", "act", "y"] });
+        }
+        crate::plan::MoePath::Composed => {
+            *src += &fill(SILU_MUL, &[("INTER", i.to_string())]);
+            kernels.push(KernelEntry { entry: "silu_mul".into(), file: "model.cu".into(), grid: [(i / 8).div_ceil(256), l.slots, 1], block: 256, dyn_smem: 0, status: "generated", args: vec!["gate_up", "out"] });
+            *src += &fill(MOE_COMBINE, &[("H", h.to_string()), ("TOPK", k.to_string())]);
+            kernels.push(KernelEntry { entry: "moe_combine".into(), file: "model.cu".into(), grid: [h.div_ceil(256), 1, 1], block: 256, dyn_smem: 0, status: "generated",
+                args: vec!["y", "weights", "x", "g", "out"] });
+        }
+    }
+}
+
+
 /// RoPE inverse frequencies exactly as HF transformers computes them in f32:
 /// `1.0 / (base ** (arange(0, dim, 2).float() / dim))`, then `rope_scaling` if present.
 /// The QSA indexer kernels for `qi`, with the model's RMSNorm epsilon and RoPE frequencies.
@@ -1450,12 +1688,28 @@ pub fn generate(p: &Plan) -> Generated {
 
     // The hybrid layout (Gated DeltaNet, sparse attention, HyperConnection) has none of the dense
     // kernels below: RoPE rotates part of each head, attention reads selected positions, and most
-    // weights are MXFP8 or NVFP4. Only its NVFP4 GEMVs that tile and the QSA indexer (two kernels in
-    // place of the `qsa_indexer_score_topk` op) have kernels; every other op class is listed as
-    // planned, with no source, until its kernel exists.
+    // weights are MXFP8 or NVFP4. Only its NVFP4 GEMVs that tile, its MXFP8 GEMVs, the MoE router
+    // (with the composed layer's `silu_mul` and `moe_combine` in place of `moe_route_topk`) and the
+    // QSA indexer (two kernels in place of the `qsa_indexer_score_topk` op) have kernels; every other
+    // op class is listed as planned, with no source, until its kernel exists.
     if m.hybrid.is_some() {
         let (mut helpers, mut mx8_helpers) = (false, false);
         for o in &p.ops {
+            // The router GEMV and its top-k are one kernel.
+            if let Some(r) = &p.moe_router {
+                if o.name == "router" {
+                    src += &moe_router_source(r);
+                    kernels.push(moe_router_entry(r));
+                    continue;
+                }
+                if o.name == "moe_route_topk" {
+                    // The composed layer's activation and combine kernels take this op's place.
+                    if let Some(l) = p.moe_layer.as_ref().filter(|l| l.path == crate::plan::MoePath::Composed) {
+                        moe_layer_kernels(l, &mut src, &mut kernels);
+                    }
+                    continue;
+                }
+            }
             let gemv = p.gemv.iter().find(|g| g.linear == o.name);
             if let Some((g, f)) = gemv.and_then(|g| g.fp4.as_ref().map(|f| (g, f))) {
                 let entry = format!("gemv_{}", g.linear);
@@ -1522,6 +1776,13 @@ pub fn generate(p: &Plan) -> Generated {
     let inter = m.moe.as_ref().map_or(m.intermediate, |e| e.expert_intermediate);
     src += &fill(SILU_MUL, &[("INTER", inter.to_string())]);
     kernels.push(KernelEntry { entry: "silu_mul".into(), file: "model.cu".into(), grid: [(inter / 8).div_ceil(256), 1, 1], block: 256, dyn_smem: 0, status: "generated", args: vec!["gate_up", "out"] });
+    if let Some(r) = &p.moe_router {
+        src += &moe_router_source(r);
+        kernels.push(moe_router_entry(r));
+    }
+    if let Some(l) = p.moe_layer.as_ref().filter(|l| l.path == crate::plan::MoePath::Bf16Fused) {
+        moe_layer_kernels(l, &mut src, &mut kernels);
+    }
 
     let (mut helpers, mut mx8_helpers) = (false, false);
     for g in &p.gemv {
