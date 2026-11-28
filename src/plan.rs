@@ -120,6 +120,32 @@ pub struct AttnPlan {
     pub ref_ctx: u32,
 }
 
+/// Bytes per element of the QSA indexer's compressed key cache: bf16, as b12x's QSA contract
+/// requires ("QSA query and selector-cache dtype must be torch.bfloat16").
+pub const INDEXER_KEY_BYTES: u32 = 2;
+
+/// The QSA indexer's decode kernels (kernel-codegen `qsa_index_prep`, `qsa_index_select`): index
+/// query RMSNorm and partial RoPE, the raw key ring and group compression, then scoring of every
+/// completed group with an exact top-`group_budget` select by the last CTA.
+#[derive(Debug, Clone, Serialize)]
+pub struct QsaIndexerPlan {
+    pub heads: u32,
+    pub head_dim: u32,
+    pub compress_ratio: u32,
+    /// Groups selected per query: budget / compress_ratio.
+    pub group_budget: u32,
+    /// Selected positions per query: budget + compress_ratio - 1 (padded with -1).
+    pub width: u32,
+    /// Leading dimensions of each head that RoPE rotates (NeoX half-split), from the main
+    /// attention's partial rotary factor.
+    pub rotary_dim: u32,
+    /// Compressed groups the cache holds: max_position_embeddings / compress_ratio.
+    pub max_groups: u32,
+    /// CTAs that score groups (`qsa_index_select`'s grid); the last to finish selects.
+    pub score_ctas: u32,
+    pub threads: u32,
+}
+
 /// Causal prefill attention tiles (kernel-codegen `attn_prefill`): BLOCK_M query rows per CTA, 16
 /// per warp, against BLOCK_N-key K/V tiles streamed through `stages` cp.async buffers.
 #[derive(Debug, Clone, Serialize)]
@@ -190,6 +216,8 @@ pub struct Plan {
     /// Dense causal prefill attention; absent for a hybrid plan (its attention is sparse).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefill_attn: Option<PrefillAttnPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qsa_indexer: Option<QsaIndexerPlan>,
     pub norm: NormPlan,
     pub budget: Budget,
     /// Every distinct decode op of a hybrid plan, with shapes and bytes per token.
@@ -585,10 +613,10 @@ pub fn hybrid_param_bytes(m: &ModelSpec, h: &Hybrid) -> Vec<(&'static str, f64)>
     ]
 }
 
-/// FP8 KV and indexer-key bytes per context token, across all sparse-attention layers.
+/// FP8 KV and bf16 indexer-key bytes per context token, across all sparse-attention layers.
 fn hybrid_kv_bytes_per_token(m: &ModelSpec, h: &Hybrid) -> f64 {
     let q = &h.qsa;
-    let per_layer = 2.0 * m.kv_dim() as f64 + (q.indexer_kv_heads * q.indexer_head_dim) as f64 / q.compress_ratio as f64;
+    let per_layer = 2.0 * m.kv_dim() as f64 + (q.indexer_kv_heads * q.indexer_head_dim * INDEXER_KEY_BYTES) as f64 / q.compress_ratio as f64;
     per_layer * h.count(LayerKind::FullAttention) as f64
 }
 
@@ -597,7 +625,7 @@ fn hybrid_kv_bytes_per_token(m: &ModelSpec, h: &Hybrid) -> f64 {
 fn hybrid_ctx_bytes(m: &ModelSpec, h: &Hybrid, ctx: u32) -> f64 {
     let q = &h.qsa;
     let gather = ctx.min(q.selected_positions()) as f64 * 2.0 * m.kv_dim() as f64;
-    let scan = ctx.div_ceil(q.compress_ratio) as f64 * (q.indexer_kv_heads * q.indexer_head_dim) as f64;
+    let scan = ctx.div_ceil(q.compress_ratio) as f64 * (q.indexer_kv_heads * q.indexer_head_dim * INDEXER_KEY_BYTES) as f64;
     (gather + scan) * h.count(LayerKind::FullAttention) as f64
 }
 
@@ -975,7 +1003,7 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
             notes.push(format!("schedule: {} Gated DeltaNet + {} sparse-attention layers, {} HyperConnection mixers per token, PLE at layer(s) {:?}, {} MTP layer(s)",
                 h.count(LayerKind::LinearAttention), h.count(LayerKind::FullAttention), h.hc_mixers(), h.ple.layer_ids, h.mtp_layers));
             notes.push(format!("PLE table {:.1} GB counts as resident; kept on disk the weights are {:.1} GB", ple_table / 1e9, (weights - ple_table) / 1e9));
-            notes.push("KV cache and indexer keys are planned as FP8 (the checkpoint sets no kv_cache_quant_algo); the indexer cache dtype is assumed FP8 until checked against the reference".into());
+            notes.push("KV cache is planned as FP8 (the checkpoint sets no kv_cache_quant_algo); indexer keys are bf16, as b12x's QSA contract requires".into());
             notes.push(format!("decode budget excludes the MTP draft layers ({:.2} GB resident); speculative steps are planned with the inference-engine change", mtp_weight_bytes(m, h, &formats) / 1e9));
             notes.push("router scoring (softmax or sigmoid) and top-k renormalization are not in the config; read them from the reference before generating the router kernel".into());
             let unused = formats.unused();
@@ -1005,12 +1033,13 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else if mx8_rows(l) { plan_gemv_mx8(l, t) } else { plan_gemv(l, t) };
     let mut gemv: Vec<GemvPlan> = ls.iter().map(gemv_of).collect();
     gemv.push(gemv_of(&lm));
-    if m.hybrid.is_some() {
+    if let Some(h) = &m.hybrid {
         let names = |f: &dyn Fn(&GemvPlan) -> bool| -> Vec<String> { gemv.iter().filter(|g| f(g)).map(|g| format!("gemv_{}", g.linear)).collect() };
         let (fp4, mx8) = (names(&|g| g.fp4.is_some()), names(&|g| g.mxfp8 && g.smem_bytes <= t.smem_per_block_optin));
         let mut generated = vec![];
         if !fp4.is_empty() { generated.push(format!("the NVFP4 GEMVs {}", fp4.join(", "))); }
         if !mx8.is_empty() { generated.push(format!("the MXFP8 GEMVs {}", mx8.join(", "))); }
+        if plan_qsa_indexer(m, h, t).is_some() { generated.push("the QSA indexer kernels qsa_index_prep, qsa_index_select".into()); }
         notes.insert(0, if generated.is_empty() {
             format!("{}: every decode op in this plan is planned, not generated; kernels arrive with the milestone M2 tickets, and `emit`/`verify` produce no kernels for this model yet", m.arch)
         } else {
@@ -1048,6 +1077,7 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
         target: t.clone(), model: m.clone(), linears: ls, gemv, gemm,
         attn: plan_attn(m, t, attn_ctx),
         prefill_attn: if m.hybrid.is_some() { None } else { plan_prefill_attn(m, t, o.prefill_tokens) },
+        qsa_indexer: m.hybrid.as_ref().and_then(|h| plan_qsa_indexer(m, h, t)),
         norm: plan_norm(m.hidden, t),
         budget: Budget {
             weight_gib: weight_bytes / (1u64 << 30) as f64,
@@ -1069,4 +1099,27 @@ pub fn decode_ceiling_over(m: &ModelSpec, t: &Target, prefill_tokens: u32, from:
     assert!(from < to, "an empty span of positions {from}..{to}");
     let secs: f64 = (from..to).map(|p| 1.0 / build(m, t, &PlanOpts { prefill_tokens, ctx: (p + 1) as u32 }).budget.decode_tok_s_ceiling).sum();
     (to - from) as f64 / secs
+}
+
+/// The QSA indexer plan of a hybrid model, or None when its shapes are outside what the generated
+/// kernels cover: one 128-wide key head, a head of 128, a budget that divides into at most 1,024
+/// groups, and a partial rotary dimension that is even and fits the head.
+pub fn plan_qsa_indexer(m: &ModelSpec, h: &Hybrid, t: &Target) -> Option<QsaIndexerPlan> {
+    let q = &h.qsa;
+    let rotary_dim = (m.head_dim as f64 * h.mrope.partial_rotary_factor).round() as u32;
+    let group_budget = q.budget / q.compress_ratio.max(1);
+    let ok = q.indexer_kv_heads == 1 && q.indexer_head_dim == 128 && q.indexer_heads >= 1 && q.compress_ratio >= 1
+        && q.budget.is_multiple_of(q.compress_ratio) && (1..=1024).contains(&group_budget)
+        && rotary_dim.is_multiple_of(2) && (2..=q.indexer_head_dim).contains(&rotary_dim) && m.max_pos >= q.compress_ratio;
+    ok.then(|| QsaIndexerPlan {
+        heads: q.indexer_heads,
+        head_dim: q.indexer_head_dim,
+        compress_ratio: q.compress_ratio,
+        group_budget,
+        width: q.selected_positions(),
+        rotary_dim,
+        max_groups: m.max_pos / q.compress_ratio,
+        score_ctas: 2 * t.sm_count,
+        threads: 256,
+    })
 }
