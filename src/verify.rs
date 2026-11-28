@@ -1250,6 +1250,246 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// The MoE router (gpu-verification): random BF16 router weights and input, with exact ties
+    /// planted at the top-k boundary (the boundary expert's row copied into its neighbours by id) and
+    /// at the top. The logits are compared with f64 (`max_err_scaled`), the ids must equal, exactly,
+    /// the reference ranking of the logits the GPU computed, and the weights must match the
+    /// reference softmax of those logits; a second launch must agree (the last CTA resets the
+    /// counter). The other normalization (renormalized or not) is compiled in a second engine and
+    /// checked the same way. With `--bench`, microseconds with the weights rotated out of L2.
+    fn moe_router(&mut self) -> Result<()> {
+        use crate::moe;
+        let Some(r) = self.p.moe_router.clone() else { return Ok(()) };
+        let Some((k, f)) = kernel(self.g, self.e, "moe_router") else { return Ok(()) };
+        let (e, h, topk) = (r.experts as usize, r.hidden as usize, r.topk as usize);
+        let mut w = self.rng.bf16(e * h);
+        let x = self.rng.bf16(h);
+        let xf: Vec<f64> = x.iter().map(|&v| bf2f(v) as f64).collect();
+        let row_logit = |w: &[u16], i: usize| -> f64 { w[i * h..(i + 1) * h].iter().zip(&xf).map(|(&a, b)| bf2f(a) as f64 * b).sum() };
+        // Rank by f64, then plant the ties.
+        let mut order: Vec<usize> = (0..e).collect();
+        order.sort_by(|&a, &b| row_logit(&w, b).total_cmp(&row_logit(&w, a)));
+        let (t, top) = (order[topk - 1], order[0]);
+        let boundary = w[t * h..(t + 1) * h].to_vec();
+        for u in [t.wrapping_sub(1), t + 1] {
+            if u < e {
+                w[u * h..(u + 1) * h].copy_from_slice(&boundary);
+            }
+        }
+        let top_row = w[top * h..(top + 1) * h].to_vec();
+        w[(e - 1) * h..e * h].copy_from_slice(&top_row);
+        let want_logits: Vec<f64> = (0..e).map(|i| row_logit(&w, i)).collect();
+        let check = |s: &Arc<CudaStream>, f: &CudaFunction, k: &KernelEntry, renorm: bool| -> Result<(bool, f64)> {
+            let (dw, dx) = (s.memcpy_stod(&w)?, s.memcpy_stod(&x)?);
+            let mut logits = s.alloc_zeros::<f32>(e)?;
+            let mut counter = s.alloc_zeros::<u32>(1)?;
+            let mut ids = s.alloc_zeros::<i32>(topk)?;
+            let mut weights = s.alloc_zeros::<f32>(topk)?;
+            let mut runs = vec![];
+            for _ in 0..2 {
+                unsafe {
+                    s.launch_builder(f).arg(&dw).arg(&dx).arg(&mut logits).arg(&mut counter).arg(&mut ids).arg(&mut weights)
+                        .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                };
+                runs.push((s.memcpy_dtov(&ids)?, s.memcpy_dtov(&weights)?));
+            }
+            let gl = s.memcpy_dtov(&logits)?;
+            let (want_ids, want_w) = moe::route(&gl, topk, renorm);
+            let same_ids = runs[0].0.iter().map(|&v| v as u32).collect::<Vec<_>>() == want_ids && runs[0] == runs[1];
+            let err = max_err_scaled(&gl, &want_logits).max(max_err(&runs[0].1, &want_w));
+            Ok((same_ids, err))
+        };
+        let s = self.e.stream().clone();
+        let (exact, err) = check(&s, f, k, r.renormalize)?;
+        // The other normalization, compiled in its own engine.
+        let mut other = self.p.clone();
+        other.moe_router.as_mut().expect("checked").renormalize = !r.renormalize;
+        let og = crate::codegen::generate(&other);
+        let oe = Engine::load(&og, &self.o.cuda_include).context("compiling the other router normalization")?;
+        let (ok2, of) = (og.kernels.iter().find(|k| k.entry == "moe_router").expect("generated"), oe.func("moe_router").expect("loaded"));
+        let (exact2, err2) = check(oe.stream(), of, ok2, !r.renormalize)?;
+        let us = if self.o.bench {
+            let bytes = e * h * 2;
+            let copies = crate::mx8::bench_copies(bytes, self.p.target.l2_bytes as usize);
+            let big = s.alloc_zeros::<u16>(copies * e * h)?;
+            let dx = s.memcpy_stod(&x)?;
+            let mut logits = s.alloc_zeros::<f32>(e)?;
+            let mut counter = s.alloc_zeros::<u32>(1)?;
+            let mut ids = s.alloc_zeros::<i32>(topk)?;
+            let mut weights = s.alloc_zeros::<f32>(topk)?;
+            Some(time_us(&s, 30.max(copies as u32), |i| {
+                let c = i as usize % copies;
+                let wc = big.slice(c * e * h..(c + 1) * e * h);
+                unsafe {
+                    s.launch_builder(f).arg(&wc).arg(&dx).arg(&mut logits).arg(&mut counter).arg(&mut ids).arg(&mut weights)
+                        .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                };
+                Ok(())
+            })?)
+        } else { None };
+        let ok = exact && exact2;
+        let what = if ok { "ids exact".to_string() } else { format!("IDS DIFFER (renormalized {}, other {})", if r.renormalize { exact } else { exact2 }, if r.renormalize { exact2 } else { exact }) };
+        self.push("moe_router", format!("{e} experts x {h}, top {topk}, ties at {t} and {top}, both normalizations, {what}"), if ok { err.max(err2) } else { f64::INFINITY }, us, (e * h * 2) as f64);
+        drop(oe);
+        Ok(())
+    }
+
+    /// A complete MoE decode layer (gpu-verification): `moe_router` on random router weights picks
+    /// the experts, random weights fill only those experts' slots of full-size expert buffers, and
+    /// every later stage runs as the layer runs it. Each stage is compared (`max_err_scaled`) with
+    /// an f64 reference computed from the GPU's output of the stage before it, so a one-ulp
+    /// difference upstream can't hide or fake an error downstream. BF16 fused: `moe_gate_up`
+    /// (activations from x) and `moe_down` (the combined output from the activations). Composed:
+    /// the routed NVFP4 and shared MXFP8 gate/up, `silu_mul` over every slot, the routed and shared
+    /// down, and `moe_combine` with the shared expert's sigmoid gate. With `--bench`, microseconds
+    /// for the whole layer, router included.
+    fn moe_layer(&mut self) -> Result<()> {
+        use crate::{moe, plan::MoePath};
+        let (Some(r), Some(l)) = (self.p.moe_router.clone(), self.p.moe_layer.clone()) else { return Ok(()) };
+        let Some((kr, fr)) = kernel(self.g, self.e, "moe_router") else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let (e, h, topk, inter, slots) = (r.experts as usize, l.hidden as usize, l.topk as usize, l.inter as usize, l.slots as usize);
+        let to_f64 = |v: &[u16]| v.iter().map(|&x| bf2f(x) as f64).collect::<Vec<_>>();
+        let x = self.rng.bf16(h);
+        let xf = to_f64(&x);
+        let (dx, dwr) = (s.memcpy_stod(&x)?, s.memcpy_stod(&self.rng.bf16(e * h))?);
+        let mut logits = s.alloc_zeros::<f32>(e)?;
+        let mut counter = s.alloc_zeros::<u32>(1)?;
+        let mut ids = s.alloc_zeros::<i32>(topk)?;
+        let mut weights = s.alloc_zeros::<f32>(topk)?;
+        let route = |logits: &mut cudarc::driver::CudaSlice<f32>, counter: &mut cudarc::driver::CudaSlice<u32>, ids: &mut cudarc::driver::CudaSlice<i32>, weights: &mut cudarc::driver::CudaSlice<f32>| -> Result<()> {
+            unsafe {
+                s.launch_builder(fr).arg(&dwr).arg(&dx).arg(&mut *logits).arg(&mut *counter).arg(&mut *ids).arg(&mut *weights)
+                    .launch(cfg(kr.grid, kr.block, kr.dyn_smem))?
+            };
+            Ok(())
+        };
+        route(&mut logits, &mut counter, &mut ids, &mut weights)?;
+        let gids: Vec<usize> = s.memcpy_dtov(&ids)?.into_iter().map(|v| v as usize).collect();
+        let gw: Vec<f64> = s.memcpy_dtov(&weights)?.into_iter().map(|v| v as f64).collect();
+        let silu = |g: f64, u: f64| g / (1.0 + (-g).exp()) * u;
+        match l.path {
+            MoePath::Bf16Fused => {
+                let (Some((kg, fg)), Some((kd, fd))) = (kernel(self.g, self.e, "moe_gate_up"), kernel(self.g, self.e, "moe_down")) else { return Ok(()) };
+                let (gu_len, d_len) = (2 * inter * h, h * inter);
+                let mut wgu = s.alloc_zeros::<u16>(e * gu_len)?;
+                let mut wd = s.alloc_zeros::<u16>(e * d_len)?;
+                let (mut hgu, mut hd) = (vec![], vec![]);
+                for &ex in &gids {
+                    let (a, b) = (self.rng.bf16(gu_len), self.rng.bf16(d_len));
+                    s.memcpy_htod(&a, &mut wgu.slice_mut(ex * gu_len..(ex + 1) * gu_len))?;
+                    s.memcpy_htod(&b, &mut wd.slice_mut(ex * d_len..(ex + 1) * d_len))?;
+                    hgu.push(a);
+                    hd.push(b);
+                }
+                let mut act = s.alloc_zeros::<u16>(topk * inter)?;
+                let mut y = s.alloc_zeros::<u16>(h)?;
+                let layer = |logits: &mut cudarc::driver::CudaSlice<f32>, counter: &mut cudarc::driver::CudaSlice<u32>, ids: &mut cudarc::driver::CudaSlice<i32>,
+                                 weights: &mut cudarc::driver::CudaSlice<f32>, act: &mut cudarc::driver::CudaSlice<u16>, y: &mut cudarc::driver::CudaSlice<u16>| -> Result<()> {
+                    route(logits, counter, ids, weights)?;
+                    unsafe {
+                        s.launch_builder(fg).arg(&wgu).arg(&*ids).arg(&dx).arg(&mut *act).launch(cfg(kg.grid, kg.block, kg.dyn_smem))?;
+                        s.launch_builder(fd).arg(&wd).arg(&*ids).arg(&*weights).arg(&*act).arg(&mut *y).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
+                    }
+                    Ok(())
+                };
+                layer(&mut logits, &mut counter, &mut ids, &mut weights, &mut act, &mut y)?;
+                let (gact, gy) = (s.memcpy_dtov(&act)?, s.memcpy_dtov(&y)?);
+                let dot = |w: &[u16], v: &[f64]| -> f64 { w.iter().zip(v).map(|(&a, b)| bf2f(a) as f64 * b).sum() };
+                let act_ref: Vec<f64> = (0..topk).flat_map(|si| { let w = &hgu[si]; let xf = &xf;
+                    (0..inter).map(move |rr| silu(dot(&w[rr * h..(rr + 1) * h], xf), dot(&w[(inter + rr) * h..(inter + rr + 1) * h], xf))) }).collect();
+                let ga = to_f64(&gact);
+                let y_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| gw[si] * dot(&hd[si][hh * inter..(hh + 1) * inter], &ga[si * inter..(si + 1) * inter])).sum()).collect();
+                let (ea, ey) = (max_err_scaled(&to_f32(&gact), &act_ref), max_err_scaled(&to_f32(&gy), &y_ref));
+                let us = if self.o.bench {
+                    Some(time_us(&s, 30, |_| layer(&mut logits, &mut counter, &mut ids, &mut weights, &mut act, &mut y))?)
+                } else { None };
+                self.push("moe layer", format!("BF16 fused, experts {gids:?}: act {ea:.1e}, out {ey:.1e}, 3 launches"), ea.max(ey), us, (topk * (gu_len + d_len) * 2 + e * h * 2) as f64);
+            }
+            MoePath::Composed => {
+                use crate::{fp4, mx8};
+                let names = ["gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "silu_mul", "moe_combine"];
+                let found: Vec<_> = names.iter().map(|n| kernel(self.g, self.e, n)).collect();
+                if found.iter().any(|k| k.is_none()) { return Ok(()); }
+                let k: Vec<_> = found.into_iter().map(|k| k.expect("checked")).collect();
+                let fp = |n: &str| self.p.gemv.iter().find(|g| g.linear == n).and_then(|g| g.fp4.clone()).expect("planned");
+                let (f1, f2) = (fp("expert_gate_up"), fp("expert_down"));
+                let mut frng = fp4::Rng(self.rng.next_u64() | 1);
+                let o1 = fp4::Operands::random(&f1, 2 * inter, h, topk, &mut frng);
+                let o2 = fp4::Operands::random(&f2, h, inter, topk, &mut frng);
+                // Full-size expert buffers with the routed experts' packed bytes at their ids.
+                let place = |o: &fp4::Operands, f: &crate::plan::Fp4Gemv| -> Result<(cudarc::driver::CudaSlice<u8>, cudarc::driver::CudaSlice<u8>, cudarc::driver::CudaSlice<f32>)> {
+                    let (w, sf) = o.packed()?;
+                    let (cb, sb, gst) = (o.n * o.k / 2, o.n * o.k / 16, f.gscale_stride as usize);
+                    let mut dw = s.alloc_zeros::<u8>(e * cb)?;
+                    let mut dsf = s.alloc_zeros::<u8>(e * sb)?;
+                    let mut dgs = s.alloc_zeros::<f32>(e * gst.max(1))?;
+                    for (j, &ex) in gids.iter().enumerate() {
+                        s.memcpy_htod(&w[j * cb..(j + 1) * cb], &mut dw.slice_mut(ex * cb..(ex + 1) * cb))?;
+                        s.memcpy_htod(&sf[j * sb..(j + 1) * sb], &mut dsf.slice_mut(ex * sb..(ex + 1) * sb))?;
+                        s.memcpy_htod(&o.gscale[j * gst..(j + 1) * gst], &mut dgs.slice_mut(ex * gst..(ex + 1) * gst))?;
+                    }
+                    Ok((dw, dsf, dgs))
+                };
+                let (w1, sf1, gs1) = place(&o1, &f1)?;
+                let (w2, sf2, gs2) = place(&o2, &f2)?;
+                let mut mrng = fp4::Rng(self.rng.next_u64() | 1);
+                let m1 = mx8::Operands::random(2 * inter, h, &mut mrng)?;
+                let m2 = mx8::Operands::random(h, inter, &mut mrng)?;
+                let (mw1, ms1, mw2, ms2) = (s.memcpy_stod(&m1.w)?, s.memcpy_stod(&m1.s)?, s.memcpy_stod(&m2.w)?, s.memcpy_stod(&m2.s)?);
+                // The shared expert's gate, scaled so the sigmoid stays off its rails.
+                let gate: Vec<u16> = self.rng.bf16(h).iter().map(|&v| f2bf(bf2f(v) / 32.0)).collect();
+                let dgate = s.memcpy_stod(&gate)?;
+                use cudarc::driver::CudaSlice;
+                struct Bufs { logits: CudaSlice<f32>, counter: CudaSlice<u32>, ids: CudaSlice<i32>, weights: CudaSlice<f32>, gu: CudaSlice<u16>, act: CudaSlice<u16>,
+                    dn: CudaSlice<u16>, out: CudaSlice<u16>, part1: CudaSlice<u8>, cnt1: CudaSlice<u8>, part2: CudaSlice<u8>, cnt2: CudaSlice<u8> }
+                let mut b = Bufs { logits, counter, ids, weights, gu: s.alloc_zeros(slots * 2 * inter)?, act: s.alloc_zeros(slots * inter)?, dn: s.alloc_zeros(slots * h)?,
+                    out: s.alloc_zeros(h)?, part1: s.alloc_zeros((f1.workspace_bytes as usize).max(4))?, cnt1: s.alloc_zeros((f1.counter_bytes as usize).max(4))?,
+                    part2: s.alloc_zeros((f2.workspace_bytes as usize).max(4))?, cnt2: s.alloc_zeros((f2.counter_bytes as usize).max(4))? };
+                let layer = |b: &mut Bufs| -> Result<()> {
+                    route(&mut b.logits, &mut b.counter, &mut b.ids, &mut b.weights)?;
+                    let (kg, kd, ksg, ksd, ks, kc) = (&k[0], &k[1], &k[2], &k[3], &k[4], &k[5]);
+                    unsafe {
+                        s.launch_builder(kg.1).arg(&w1).arg(&sf1).arg(&gs1).arg(&b.ids).arg(&dx).arg(&mut b.gu).arg(&mut b.part1).arg(&mut b.cnt1)
+                            .launch(cfg(kg.0.grid, kg.0.block, kg.0.dyn_smem))?;
+                        {
+                            let mut shared_gu = b.gu.slice_mut(topk * 2 * inter..);
+                            s.launch_builder(ksg.1).arg(&mw1).arg(&ms1).arg(&dx).arg(&mut shared_gu).launch(cfg(ksg.0.grid, ksg.0.block, ksg.0.dyn_smem))?;
+                        }
+                        s.launch_builder(ks.1).arg(&b.gu).arg(&mut b.act).launch(cfg(ks.0.grid, ks.0.block, 0))?;
+                        s.launch_builder(kd.1).arg(&w2).arg(&sf2).arg(&gs2).arg(&b.ids).arg(&b.act).arg(&mut b.dn).arg(&mut b.part2).arg(&mut b.cnt2)
+                            .launch(cfg(kd.0.grid, kd.0.block, kd.0.dyn_smem))?;
+                        {
+                            let shared_act = b.act.slice(topk * inter..);
+                            let mut shared_dn = b.dn.slice_mut(topk * h..);
+                            s.launch_builder(ksd.1).arg(&mw2).arg(&ms2).arg(&shared_act).arg(&mut shared_dn).launch(cfg(ksd.0.grid, ksd.0.block, ksd.0.dyn_smem))?;
+                        }
+                        s.launch_builder(kc.1).arg(&b.dn).arg(&b.weights).arg(&dx).arg(&dgate).arg(&mut b.out).launch(cfg(kc.0.grid, kc.0.block, 0))?;
+                    }
+                    Ok(())
+                };
+                layer(&mut b)?;
+                let (ggu, gact, gdn, gout) = (to_f64(&s.memcpy_dtov(&b.gu)?), to_f64(&s.memcpy_dtov(&b.act)?), to_f64(&s.memcpy_dtov(&b.dn)?), s.memcpy_dtov(&b.out)?);
+                let local: Vec<u32> = (0..topk as u32).collect();
+                let mut gu_ref = o1.reference(&f1, &local, &xf)?;
+                gu_ref.extend(m1.reference(&xf)?);
+                let act_ref: Vec<f64> = (0..slots).flat_map(|si| { let g = &ggu; (0..inter).map(move |rr| silu(g[si * 2 * inter + rr], g[si * 2 * inter + inter + rr])) }).collect();
+                let mut dn_ref = o2.reference(&f2, &local, &gact[..topk * inter])?;
+                dn_ref.extend(m2.reference(&gact[topk * inter..])?);
+                let gdot: f64 = xf.iter().zip(&gate).map(|(a, &b)| a * bf2f(b) as f64).sum();
+                let sig = moe::sigmoid(gdot);
+                let out_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| gw[si] * gdn[si * h + hh]).sum::<f64>() + sig * gdn[topk * h + hh]).collect();
+                let f32v = |v: &[f64]| v.iter().map(|&x| x as f32).collect::<Vec<_>>();
+                let (eg, ea, ed, eo) = (max_err_scaled(&f32v(&ggu), &gu_ref), max_err_scaled(&f32v(&gact), &act_ref), max_err_scaled(&f32v(&gdn), &dn_ref), max_err_scaled(&to_f32(&gout), &out_ref));
+                let us = if self.o.bench { Some(time_us(&s, 30, |_| layer(&mut b))?) } else { None };
+                let bytes = topk * (o1.n * o1.k * 9 / 16 + o2.n * o2.k * 9 / 16) + m1.w.len() + m1.s.len() + m2.w.len() + m2.s.len() + e * h * 2;
+                self.push("moe layer", format!("composed, experts {gids:?}: gate/up {eg:.1e}, act {ea:.1e}, down {ed:.1e}, out {eo:.1e} (gate {sig:.2}), 7 launches"),
+                    eg.max(ea).max(ed).max(eo), us, bytes as f64);
+            }
+        }
+        Ok(())
+    }
+
     fn gemvs(&mut self) -> Result<()> {
         let s = self.e.stream().clone();
         let l2 = self.p.target.l2_bytes as usize;
@@ -1364,6 +1604,8 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.token_kernels().context("embed_gather and argmax_advance")?;
     c.gemvs().context("gemv")?;
     c.qsa_indexer().context("qsa indexer")?;
+    c.moe_router().context("moe router")?;
+    c.moe_layer().context("moe layer")?;
     c.gemms().context("prefill gemm")?;
     c.decode_step().context("decode step")?;
     c.prefill_attention().context("prefill attention")?;

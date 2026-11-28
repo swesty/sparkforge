@@ -9,6 +9,7 @@ pub mod cursor;
 pub mod config;
 pub mod inventory;
 pub mod modules;
+pub mod moe;
 pub mod repack;
 pub mod fp4;
 pub mod mx8;

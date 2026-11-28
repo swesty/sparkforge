@@ -611,3 +611,19 @@ fn kernels_are_bound_to_the_plan_they_were_generated_for() {
     // The digest an engine compares is that of `model.cu`.
     assert_eq!(codegen::require_generated_for(&p, &g).unwrap(), codegen::source_digest(&g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1));
 }
+
+#[test]
+fn a_timed_moe_layer_replaces_the_per_expert_kernels_in_the_token_estimate() {
+    use sparkforge::estimate::{token_estimate_us, Row};
+    let p = load("configs/qwen3-30b-a3b.json");
+    let row = |k: &str, t: f64| Row { kernel: k.into(), case: String::new(), err: 0.0, us: Some(t), gbs: None };
+    let base = vec![row("rmsnorm", 1.0), row("gemv_qkv_proj", 10.0), row("rope_kv_append", 1.0), row("attn_decode (split+combine)", 20.0), row("gemv_o_proj", 8.0),
+        row("gemv_router", 5.0), row("gemv_expert_gate_up", 27.0), row("silu_mul", 2.0), row("gemv_expert_down", 14.0), row("gemv_lm_head", 600.0)];
+    let attn = 2.0 + 10.0 + 1.0 + 20.0 + 8.0;
+    let before = token_estimate_us(&p, &base).unwrap();
+    assert!((before - (48.0 * (attn + 5.0 + 8.0 * (27.0 + 2.0 + 14.0)) + 1.0 + 600.0)).abs() < 1e-6, "{before}");
+    let mut fused = base.clone();
+    fused.push(row("moe layer", 300.0));
+    let after = token_estimate_us(&p, &fused).unwrap();
+    assert!((after - (48.0 * (attn + 300.0) + 1.0 + 600.0)).abs() < 1e-6, "{after}");
+}

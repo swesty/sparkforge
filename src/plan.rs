@@ -146,6 +146,78 @@ pub struct QsaIndexerPlan {
     pub threads: u32,
 }
 
+/// The MoE router of one decode row (kernel-codegen `moe_router`): the BF16 router GEMV, one warp
+/// per expert, then the last CTA's top-k with softmax weights.
+#[derive(Debug, Clone, Serialize)]
+pub struct MoeRouterPlan {
+    pub experts: u32,
+    pub hidden: u32,
+    pub topk: u32,
+    /// The top-k weights are divided by their sum (`norm_topk_prob`).
+    pub renormalize: bool,
+    pub warps: u32,
+    /// One warp per expert row: ceil(experts / warps) CTAs.
+    pub ctas: u32,
+}
+
+/// How an MoE decode layer runs after `moe_router` (kernel-codegen "MoE decode layer").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum MoePath {
+    /// BF16 routed experts, no shared expert: `moe_gate_up` (grouped gate/up with SiLU) and
+    /// `moe_down` (grouped down with the weighted combine), three launches with the router.
+    Bf16Fused,
+    /// The grouped NVFP4 routed GEMVs and the MXFP8 shared-expert GEMVs, `silu_mul` over every slot,
+    /// then `moe_combine` (weighted sum plus the sigmoid-gated shared expert): seven launches.
+    Composed,
+}
+
+/// The MoE decode layer after the router: its path, slots (top-k, plus one for a shared expert)
+/// and shapes.
+#[derive(Debug, Clone, Serialize)]
+pub struct MoeLayerPlan {
+    pub path: MoePath,
+    pub topk: u32,
+    /// Rows of the gate/up output and the activation: top-k, plus one for the shared expert.
+    pub slots: u32,
+    pub hidden: u32,
+    pub inter: u32,
+    pub shared: bool,
+    pub warps: u32,
+}
+
+/// The layer plan of an MoE model with a router plan: BF16 routed experts without a shared expert
+/// fuse into two launches; NVFP4 routed experts with an MXFP8 shared expert of the same width (and
+/// its BF16 one-row gate) compose from their GEMVs. Any other mix has none.
+pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: Option<&MoeRouterPlan>) -> Option<MoeLayerPlan> {
+    let e = m.moe.as_ref()?;
+    router?;
+    let lin = |n: &str| ls.iter().find(|l| l.name == n);
+    let g = |n: &str| gemv.iter().find(|g| g.linear == n);
+    let (gu, dn) = (lin("expert_gate_up")?, lin("expert_down")?);
+    let base = |path, shared| MoeLayerPlan { path, topk: e.experts_per_tok, slots: e.experts_per_tok + u32::from(shared), hidden: m.hidden,
+        inter: e.expert_intermediate, shared, warps: 8 };
+    if gu.format == WeightFormat::Bf16 && dn.format == WeightFormat::Bf16 && e.shared_intermediate == 0 && m.hidden.is_multiple_of(8) && e.expert_intermediate.is_multiple_of(8) {
+        return Some(base(MoePath::Bf16Fused, false));
+    }
+    let grouped = |n: &str| g(n).and_then(|g| g.fp4.as_ref()).is_some_and(|f| f.experts > 0 && f.slots == e.experts_per_tok);
+    let mx8 = |n: &str| g(n).is_some_and(|g| g.mxfp8);
+    let gate = lin("shared_expert_gate").is_some_and(|l| l.format == WeightFormat::Bf16 && l.n == 1);
+    (grouped("expert_gate_up") && grouped("expert_down") && mx8("shared_gate_up") && mx8("shared_down") && gate
+        && e.shared_intermediate == e.expert_intermediate && m.hidden.is_multiple_of(8) && e.expert_intermediate.is_multiple_of(8))
+        .then(|| base(MoePath::Composed, true))
+}
+
+/// The router plan of an MoE model whose router is a BF16 linear the kernel covers: hidden a
+/// multiple of 8 (16-byte loads), at most 1,024 experts and top-k at most 32.
+pub fn plan_moe_router(m: &ModelSpec, ls: &[Linear]) -> Option<MoeRouterPlan> {
+    let e = m.moe.as_ref()?;
+    let router = ls.iter().find(|l| l.name == "router")?;
+    let ok = router.format == WeightFormat::Bf16 && router.n == e.num_experts && m.hidden.is_multiple_of(8)
+        && (2..=1024).contains(&e.num_experts) && (1..=32.min(e.num_experts)).contains(&e.experts_per_tok);
+    let warps = 8;
+    ok.then(|| MoeRouterPlan { experts: e.num_experts, hidden: m.hidden, topk: e.experts_per_tok, renormalize: e.norm_topk_prob, warps, ctas: e.num_experts.div_ceil(warps) })
+}
+
 /// Causal prefill attention tiles (kernel-codegen `attn_prefill`): BLOCK_M query rows per CTA, 16
 /// per warp, against BLOCK_N-key K/V tiles streamed through `stages` cp.async buffers.
 #[derive(Debug, Clone, Serialize)]
@@ -218,6 +290,10 @@ pub struct Plan {
     pub prefill_attn: Option<PrefillAttnPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qsa_indexer: Option<QsaIndexerPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_router: Option<MoeRouterPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_layer: Option<MoeLayerPlan>,
     pub norm: NormPlan,
     pub budget: Budget,
     /// Every distinct decode op of a hybrid plan, with shapes and bytes per token.
@@ -1005,7 +1081,10 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
             notes.push(format!("PLE table {:.1} GB counts as resident; kept on disk the weights are {:.1} GB", ple_table / 1e9, (weights - ple_table) / 1e9));
             notes.push("KV cache is planned as FP8 (the checkpoint sets no kv_cache_quant_algo); indexer keys are bf16, as b12x's QSA contract requires".into());
             notes.push(format!("decode budget excludes the MTP draft layers ({:.2} GB resident); speculative steps are planned with the inference-engine change", mtp_weight_bytes(m, h, &formats) / 1e9));
-            notes.push("router scoring (softmax or sigmoid) and top-k renormalization are not in the config; read them from the reference before generating the router kernel".into());
+            if let Some(e) = &m.moe {
+                notes.push(format!("router: softmax top-{} of {} experts{} (vLLM's FusedMoE defaults; norm_topk_prob is not in this config)", e.experts_per_tok, e.num_experts,
+                    if e.norm_topk_prob { ", weights renormalized over the selection" } else { "" }));
+            }
             let unused = formats.unused();
             if !unused.is_empty() {
                 notes.push(format!("{} quantized_layers entr{} not used by the plan (no module of this model at that path): {}",
@@ -1033,12 +1112,18 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else if mx8_rows(l) { plan_gemv_mx8(l, t) } else { plan_gemv(l, t) };
     let mut gemv: Vec<GemvPlan> = ls.iter().map(gemv_of).collect();
     gemv.push(gemv_of(&lm));
+    let moe_router = plan_moe_router(m, &ls);
+    let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref());
     if let Some(h) = &m.hybrid {
         let names = |f: &dyn Fn(&GemvPlan) -> bool| -> Vec<String> { gemv.iter().filter(|g| f(g)).map(|g| format!("gemv_{}", g.linear)).collect() };
         let (fp4, mx8) = (names(&|g| g.fp4.is_some()), names(&|g| g.mxfp8 && g.smem_bytes <= t.smem_per_block_optin));
         let mut generated = vec![];
         if !fp4.is_empty() { generated.push(format!("the NVFP4 GEMVs {}", fp4.join(", "))); }
         if !mx8.is_empty() { generated.push(format!("the MXFP8 GEMVs {}", mx8.join(", "))); }
+        if moe_router.is_some() {
+            let composed = moe_layer.as_ref().is_some_and(|l| l.path == MoePath::Composed);
+            generated.push(if composed { "the MoE kernels moe_router, silu_mul, moe_combine".into() } else { "the MoE router moe_router".into() });
+        }
         if plan_qsa_indexer(m, h, t).is_some() { generated.push("the QSA indexer kernels qsa_index_prep, qsa_index_select".into()); }
         notes.insert(0, if generated.is_empty() {
             format!("{}: every decode op in this plan is planned, not generated; kernels arrive with the milestone M2 tickets, and `emit`/`verify` produce no kernels for this model yet", m.arch)
@@ -1078,6 +1163,8 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
         attn: plan_attn(m, t, attn_ctx),
         prefill_attn: if m.hybrid.is_some() { None } else { plan_prefill_attn(m, t, o.prefill_tokens) },
         qsa_indexer: m.hybrid.as_ref().and_then(|h| plan_qsa_indexer(m, h, t)),
+        moe_router,
+        moe_layer,
         norm: plan_norm(m.hidden, t),
         budget: Budget {
             weight_gib: weight_bytes / (1u64 << 30) as f64,

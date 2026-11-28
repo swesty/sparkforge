@@ -101,6 +101,16 @@ Generated kernels (all compile for `sm_121a` with NVRTC 13 and match the CPU ref
   with 512 to 3,840 keys above it, compacting them as it counts, radix-selects the best 512 in shared memory and
   sorts them. The output is 2,051 token positions: 4 per group in score order, the trailing tokens, then -1.
 
+- `moe_router` — MoE routing for one decode row: the BF16 router GEMV (one warp per expert), then the last CTA ranks
+  the logits by a 64-bit key of logit order and inverted expert id (an exact tie goes to the lower id) and writes the
+  top-k ids in rank order and their softmax weights (renormalized over the selection with `norm_topk_prob`, as vLLM's
+  `FusedMoE` does for Qwen3-MoE, Qwen3-Next and Flash Next).
+- `moe_gate_up`, `moe_down` — a BF16 MoE layer without a shared expert (Qwen3-30B-A3B) in two launches after the
+  router: grouped gate/up with SiLU fused (one warp per slot and row, gate and up rows together), then grouped down
+  with the weighted combine fused (one warp per output row, slots summed in order). Flash Next instead composes its
+  grouped NVFP4 routed GEMVs, MXFP8 shared GEMVs, `silu_mul` over all 11 slots and `moe_combine` (weighted sum plus
+  `sigmoid(x·w_gate)` times the shared expert); fusing those into three launches is SHA-842.
+
 Planned (configs chosen, bodies TODO): grouped MoE prefill GEMM, NVFP4 and MXFP8 prefill GEMMs, W4A16 (AWQ/GPTQ) decode GEMVs,
 grouped MXFP8 expert GEMVs.
 
@@ -215,6 +225,18 @@ exactly, including ties planted at the threshold, at every context.
 `qsa_index_prep` takes 6.1 µs. At 262K the launch moves the keys at about 138 GB/s overall. Its threshold search almost
 always catches K candidates in one gather pass (seeds 1–3 time 118–122 µs); a miss costs one more pass, about 20–30 µs.
 The first version (an 8-bit radix select straight over the scores) took 172.5 µs with the keys in L2.
+
+**MoE decode layer** (`verify --bench`, spark-5, CUDA 13.0, 2026-11-28, with a vLLM engine resident). The router's
+ids equal the reference ranking of its logits exactly, with ties planted at the top-k boundary, under both
+normalizations; every later stage matches an f64 reference computed from the GPU's previous stage.
+
+| Model | Router | Whole layer (router included) | Launches | Worst stage error |
+|---|---|---|---|---|
+| Qwen3-30B-A3B (BF16, 128 experts, top-8) | 7.8 µs | 324.8 µs, 234 GB/s | 3 | 2.7e-3 |
+| Qwen3.8 Flash Next (512 experts, top-10, NVFP4 + MXFP8 shared) | 16.2 µs | 161.7 µs, 217 GB/s | 7 | 2.0e-3 |
+
+Qwen3-30B-A3B's decode estimate at 32K goes from 42.45 ms (23.6 tok/s, router GEMV plus a launch per expert, isolated
+kernel times without launch gaps) to 41.07 ms (24.3 tok/s, the measured layer); the planner ceiling is 25.3.
 
 **Prefill GEMMs** (`verify --bench`, spark-5, CUDA 13.0, 2026-11-26, with a vLLM engine resident and idle; M = 2048):
 

@@ -4,6 +4,7 @@ use crate::plan::Plan;
 use std::collections::HashMap;
 
 /// One `verify` result row.
+#[derive(Clone, Debug)]
 pub struct Row {
     pub kernel: String,
     pub case: String,
@@ -13,10 +14,12 @@ pub struct Row {
 }
 
 /// Sum of isolated kernel times for one decode token (no launch gaps, no graph). None if a kernel
-/// the token needs was not generated or not timed. An expert GEMV counts once per active expert,
-/// except a grouped one (NVFP4, one launch for every active expert), which counts once per layer. A
-/// shared expert adds its two GEMVs and one SiLU-and-multiply, and has no estimate when its width
-/// differs from the routed one (the only width `silu_mul` is generated at).
+/// the token needs was not generated or not timed. With a timed `moe layer` row (the whole MoE layer
+/// after attention, router included, as `verify` measures it), that row stands for the layer's MoE.
+/// Otherwise an expert GEMV counts once per active expert, except a grouped one (NVFP4, one launch
+/// for every active expert), which counts once per layer. A shared expert adds its two GEMVs and
+/// one SiLU-and-multiply, and has no estimate when its width differs from the routed one (the only
+/// width `silu_mul` is generated at).
 pub fn token_estimate_us(p: &Plan, rows: &[Row]) -> Option<f64> {
     let t: HashMap<&str, f64> = rows.iter().filter_map(|r| Some((r.kernel.as_str(), r.us?))).collect();
     let g = |k: &str| t.get(k).copied();
@@ -28,6 +31,7 @@ pub fn token_estimate_us(p: &Plan, rows: &[Row]) -> Option<f64> {
     let mut layer = 2.0 * g("rmsnorm")? + g("gemv_qkv_proj")? + g("rope_kv_append")? + g("attn_decode (split+combine)")? + g("gemv_o_proj")?;
     match &p.model.moe {
         None => layer += g("gemv_gate_up_proj")? + g("silu_mul")? + g("gemv_down_proj")?,
+        Some(_) if g("moe layer").is_some() => layer += g("moe layer")?,
         Some(e) => {
             let k = e.experts_per_tok;
             layer += g("gemv_router")? + launches("expert_gate_up", k) * g("gemv_expert_gate_up")? + k as f64 * g("silu_mul")?

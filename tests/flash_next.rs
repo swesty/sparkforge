@@ -130,24 +130,32 @@ fn mxfp8_experts() -> Value {
     v
 }
 
-/// Flash Next's generated GEMVs, in op order: its MXFP8 projections and its NVFP4 routed experts.
-const FLASH_NEXT_GEMVS: [&str; 8] = ["gemv_gdn_in_proj", "gemv_gdn_out_proj", "gemv_qsa_in_proj", "gemv_qsa_o_proj",
-    "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down"];
+/// Flash Next's generated GEMVs and MoE layer kernels, in manifest order (without the indexer).
+const FLASH_NEXT_KERNELS: [&str; 11] = ["gemv_gdn_in_proj", "gemv_gdn_out_proj", "gemv_qsa_in_proj", "gemv_qsa_o_proj", "moe_router",
+    "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "silu_mul", "moe_combine"];
 
 /// The QSA indexer's two kernels, generated in place of the `qsa_indexer_score_topk` op.
 const INDEXER: [&str; 2] = ["qsa_index_prep", "qsa_index_select"];
 
-/// `gemvs` followed by the indexer kernels, as a hybrid manifest orders them.
-fn with_indexer(gemvs: &[&'static str]) -> Vec<&'static str> {
-    gemvs.iter().chain(INDEXER.iter()).copied().collect()
+/// `kernels` with the indexer kernels where a hybrid manifest puts them: at the indexer op, after
+/// the GEMVs and before the composed MoE layer's `silu_mul` and `moe_combine` (at `moe_route_topk`).
+fn with_indexer(kernels: &[&'static str]) -> Vec<&'static str> {
+    let at = kernels.iter().position(|&k| k == "silu_mul").unwrap_or(kernels.len());
+    kernels[..at].iter().chain(INDEXER.iter()).chain(kernels[at..].iter()).copied().collect()
 }
 
 #[test]
 fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     let p = plan_of(&spec_of(&raw()).unwrap());
     let g = codegen::generate(&p);
-    assert_eq!(g.kernels.len(), p.ops.len() + 1, "one manifest entry per op class, two for the QSA indexer");
-    assert_eq!(generated(&g), (with_indexer(&FLASH_NEXT_GEMVS), 10));
+    // One manifest entry per op class, except that `router` and `moe_route_topk` are `moe_router`,
+    // `silu_mul` and `moe_combine`, and the QSA indexer op is two kernels.
+    assert_eq!(g.kernels.len(), p.ops.len() + 2);
+    assert_eq!(generated(&g), (with_indexer(&FLASH_NEXT_KERNELS), 13));
+    let router = g.kernels.iter().find(|k| k.entry == "moe_router").unwrap();
+    assert_eq!((router.grid, router.block, router.dyn_smem), ([64, 1, 1], 256, 5120));
+    let silu = g.kernels.iter().find(|k| k.entry == "silu_mul").unwrap();
+    assert_eq!(silu.grid, [1, 11, 1], "one row per routed slot and one for the shared expert");
     assert!(!g.kernels.iter().any(|k| k.entry == "qsa_indexer_score_topk"), "the indexer op is its two kernels");
     let qi = p.qsa_indexer.as_ref().unwrap();
     assert_eq!((qi.heads, qi.head_dim, qi.compress_ratio, qi.group_budget, qi.width, qi.rotary_dim, qi.max_groups), (4, 128, 4, 512, 2051, 64, 65536));
@@ -165,7 +173,8 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     assert!(src.contains("constexpr int N = 16480, K = 2560, WARPS = 8;"), "{src}");
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
     assert!(note.contains("the NVFP4 GEMVs gemv_expert_gate_up, gemv_expert_down and the MXFP8 GEMVs gemv_gdn_in_proj, gemv_gdn_out_proj, \
-        gemv_qsa_in_proj, gemv_qsa_o_proj, gemv_shared_gate_up, gemv_shared_down and the QSA indexer kernels qsa_index_prep, qsa_index_select are generated"), "{note}");
+        gemv_qsa_in_proj, gemv_qsa_o_proj, gemv_shared_gate_up, gemv_shared_down and the MoE kernels moe_router, silu_mul, moe_combine and the QSA indexer kernels qsa_index_prep, \
+        qsa_index_select are generated"), "{note}");
 }
 
 /// The Flash Next config with MXFP8 routed experts and every other entry removed, so no linear has
@@ -175,6 +184,8 @@ fn nothing_generated() -> Value {
     ql(&mut v).retain(|k, _| k.ends_with(".mlp.experts"));
     // A 64-wide indexer head is outside the indexer kernels too.
     v["text_config"]["indexer_head_dim"] = json!(64);
+    // Top-33 routing is past the router kernel's 32, so the BF16 router has no kernel either.
+    v["text_config"]["num_experts_per_tok"] = json!(33);
     v
 }
 
@@ -226,10 +237,12 @@ fn op_exists(p: &plan::Plan, n: &str) {
 
 #[test]
 fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_nothing() {
-    // MXFP8 experts have no grouped GEMV, so only the MXFP8 projections and the indexer are generated.
+    // MXFP8 experts have no grouped GEMV, so only the MXFP8 projections, the router and the indexer
+    // are generated (no MoE layer composes without the grouped routed GEMVs).
     let p = plan_of(&spec_of(&mxfp8_experts()).unwrap());
-    let want: Vec<&str> = FLASH_NEXT_GEMVS.iter().copied().filter(|e| !e.starts_with("gemv_expert")).collect();
-    assert_eq!(generated(&codegen::generate(&p)), (with_indexer(&want), 8));
+    let want: Vec<&str> = FLASH_NEXT_KERNELS.iter().copied().filter(|e| !e.starts_with("gemv_expert") && *e != "silu_mul" && *e != "moe_combine").collect();
+    assert!(p.moe_layer.is_none());
+    assert_eq!(generated(&codegen::generate(&p)), (with_indexer(&want), 9));
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
     let p = plan_of(&spec_of(&nothing_generated()).unwrap());
     let g = codegen::generate(&p);
@@ -376,8 +389,8 @@ fn different_hybrid_plans_emit_to_different_directories() {
 #[test]
 fn dense_plan_json_is_unchanged_from_the_base_revision() {
     // Golden files: `sparkforge plan <config> --json`. Update them only for an intentional change
-    // to the dense plan; last regenerated by harden-decode-prefill-runtime (`prefill_attn`'s shared
-    // memory gained one int per head dimension for the guard against values that aren't finite).
+    // to the dense plan; last regenerated by add-moe-decode (Qwen3-30B-A3B gained `norm_topk_prob`,
+    // `moe_router` and `moe_layer`).
     for c in ["llama-3.1-8b", "qwen3-30b-a3b"] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(format!("configs/{c}.json")).unwrap(), None).unwrap();
         // Both sides go through the same text round trip: serde_json's default float parser can
@@ -467,8 +480,8 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     let g = codegen::generate(&p);
     // No GDN projections; the 36 former GDN layers' attention projections have no map entry (BF16,
     // the most common format, keeps the plain name), so the 12 MXFP8 ones carry a format suffix.
-    assert_eq!(generated(&g), (with_indexer(&["gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8", "gemv_expert_gate_up", "gemv_expert_down",
-        "gemv_shared_gate_up", "gemv_shared_down"]), 8));
+    assert_eq!(generated(&g), (with_indexer(&["gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8", "moe_router", "gemv_expert_gate_up", "gemv_expert_down",
+        "gemv_shared_gate_up", "gemv_shared_down", "silu_mul", "moe_combine"]), 11));
     let mut v = raw();
     v["text_config"].as_object_mut().unwrap().remove("layer_types");
     assert!(format!("{:#}", spec_of(&v).unwrap_err()).contains("missing layer_types"));
@@ -561,7 +574,7 @@ fn the_top_level_model_type_identifies_qwen4_exp() {
     v["text_config"].as_object_mut().unwrap().remove("model_type");
     let p = plan_of(&spec_of(&v).unwrap());
     assert!(p.model.hybrid.is_some());
-    assert_eq!(generated(&codegen::generate(&p)).0, with_indexer(&FLASH_NEXT_GEMVS));
+    assert_eq!(generated(&codegen::generate(&p)).0, with_indexer(&FLASH_NEXT_KERNELS));
 }
 
 #[test]

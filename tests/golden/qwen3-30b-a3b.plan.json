@@ -33,7 +33,8 @@
       "num_experts": 128,
       "experts_per_tok": 8,
       "expert_intermediate": 768,
-      "shared_experts": 0
+      "shared_experts": 0,
+      "norm_topk_prob": true
     },
     "weights": "Bf16",
     "qk_norm": true,
@@ -257,6 +258,23 @@
       16
     ],
     "prompt_tokens": 2048
+  },
+  "moe_router": {
+    "experts": 128,
+    "hidden": 2048,
+    "topk": 8,
+    "renormalize": true,
+    "warps": 8,
+    "ctas": 16
+  },
+  "moe_layer": {
+    "path": "Bf16Fused",
+    "topk": 8,
+    "slots": 8,
+    "hidden": 2048,
+    "inter": 768,
+    "shared": false,
+    "warps": 8
   },
   "norm": {
     "hidden": 2048,

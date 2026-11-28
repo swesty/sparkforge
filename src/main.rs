@@ -533,6 +533,13 @@ fn main() -> Result<()> {
                 println!("decode token, sum of isolated kernel times @ ctx {}: {:.2} ms -> {:.1} tok/s (planner ceiling {:.1})",
                     p.budget.ctx, t / 1e3, 1e6 / t, p.budget.decode_tok_s_ceiling);
             }
+            // With the fused MoE layer timed, the same estimate from the per-expert kernels it replaces.
+            if rows.iter().any(|r| r.kernel == "moe layer") {
+                let before: Vec<verify::Row> = rows.iter().filter(|r| r.kernel != "moe layer").cloned().collect();
+                if let Some(t) = verify::token_estimate_us(&p, &before) {
+                    println!("  before the MoE layer kernels (router GEMV and a launch per expert): {:.2} ms -> {:.1} tok/s", t / 1e3, 1e6 / t);
+                }
+            }
             match sparkforge::estimate::prefill_estimate_us(&p, &rows) {
                 Ok((t, tokens)) => println!("prefill, sum of isolated GEMM and attention times for a {tokens}-token prompt: {:.1} ms -> {:.0} tok/s (norms, RoPE and activations not included)",
                     t / 1e3, tokens as f64 * 1e6 / t),
