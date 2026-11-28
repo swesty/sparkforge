@@ -942,6 +942,182 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// One HyperConnection kernel against the f64 `GatedResidual` reference (`hc::Operands`): the
+    /// down kernel with and without a pending combine (its combined state, normalized streams and
+    /// down rows), three inputs on the same counters and a bitwise replay; the up kernel from
+    /// reference down outputs and normalized streams. With `--bench`, each is timed over rotated
+    /// weight copies.
+    fn hc_gemv(&mut self, entry: &str, gp: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, k: &KernelEntry, f: &CudaFunction) -> Result<()> {
+        use crate::hc::{bf2f as hbf, f2bf, Operands};
+        let s = self.e.stream().clone();
+        let (sn, h, l, inj) = (hc.streams as usize, hc.hidden as usize, hc.lowrank as usize, hc.inject as usize);
+        let (r, n) = (sn * h, gp.n as usize);
+        let eps = self.p.model.rms_eps;
+        let mut rng = crate::fp4::Rng(self.rng.next_u64() | 1);
+        let ops = Operands::random(sn, h, l, inj, &mut rng)?;
+        let to_f64 = |v: &[u16]| v.iter().map(|&x| hbf(x)).collect::<Vec<f64>>();
+        let mut err = 0f64;
+        let case;
+        let null = 0u64;
+        if hc.kind == "down" {
+            let (dwd, dnw) = (s.memcpy_stod(&ops.w_down)?, s.memcpy_stod(&ops.norm)?);
+            let dwi = s.memcpy_stod(&if inj > 0 { ops.w_inject.clone() } else { vec![0u16; 8] })?;
+            let mut dso = s.alloc_zeros::<u16>(r)?;
+            let mut dno = s.alloc_zeros::<u16>(r)?;
+            let mut dy = s.alloc_zeros::<u16>(n)?;
+            // The launch contract: counters zeroed once (here over deliberately dirty scratch), then
+            // every launch leaves them zero, so the launches below need no clearing.
+            let mut part = s.alloc_zeros::<f32>(sn * n)?;
+            let mut cnt = s.memcpy_stod(&vec![0xdead_beefu32; hc.grid[0] as usize])?;
+            s.memset_zeros(&mut cnt)?;
+            let mut first = vec![];
+            // Three inputs with a pending combine, then one without, all on the same counters.
+            let mut inputs: Vec<(Operands, bool)> = (0..3).map(|i| {
+                let mut o = ops.clone();
+                if i > 0 {
+                    let x = Operands::random(sn, h, l, inj, &mut rng).expect("shape checked");
+                    (o.state, o.block, o.injection) = (x.state, x.block, x.injection);
+                }
+                (o, true)
+            }).collect();
+            // Without a combine, a NaN-poisoned block output must not matter (the kernel never reads it),
+            // and the state passes through bit for bit, signed zeros included.
+            let mut poisoned = ops.clone();
+            poisoned.block.iter_mut().for_each(|b| *b = 0x7fc0);
+            (poisoned.state[0], poisoned.state[1]) = (0x8000, 0x0000);
+            inputs.push((poisoned, false));
+            for (i, (o, combine)) in inputs.iter().enumerate() {
+                let want = o.down(*combine, eps);
+                let (dst, dblk, dinj) = (s.memcpy_stod(&o.state)?, s.memcpy_stod(&o.block)?, s.memcpy_stod(&o.injection)?);
+                unsafe {
+                    let mut b = s.launch_builder(f);
+                    b.arg(&dwd).arg(&dwi).arg(&dst);
+                    if *combine { b.arg(&dblk); } else { b.arg(&null); }
+                    b.arg(&dinj).arg(&dnw).arg(&mut dso).arg(&mut dno).arg(&mut dy).arg(&mut part).arg(&mut cnt);
+                    b.launch(cfg(k.grid, k.block, k.dyn_smem))?;
+                }
+                let y = s.memcpy_dtov(&dy)?;
+                err = err.max(max_err(&to_f32(&y), &want.y));
+                let so = s.memcpy_dtov(&dso)?;
+                if !*combine && so != o.state {
+                    err = f64::INFINITY; // the no-combine state must pass through bit for bit
+                }
+                err = err.max(max_err(&to_f32(&so), &want.state_out));
+                err = err.max(max_err(&to_f32(&s.memcpy_dtov(&dno)?), &want.normalized));
+                if i == 0 {
+                    first = y;
+                }
+            }
+            // The first input again, over a NaN sentinel: a stale counter or partial cannot pass.
+            {
+                let o = &inputs[0].0;
+                let (dst, dblk, dinj) = (s.memcpy_stod(&o.state)?, s.memcpy_stod(&o.block)?, s.memcpy_stod(&o.injection)?);
+                s.memcpy_htod(&vec![0xffffu16; n], &mut dy)?;
+                unsafe {
+                    s.launch_builder(f).arg(&dwd).arg(&dwi).arg(&dst).arg(&dblk).arg(&dinj).arg(&dnw).arg(&mut dso).arg(&mut dno)
+                        .arg(&mut dy).arg(&mut part).arg(&mut cnt).launch(cfg(k.grid, k.block, k.dyn_smem))?
+                };
+                let same = s.memcpy_dtov(&dy)? == first;
+                case = format!("N {n} K {r}, {sn} streams, with and without combine, 4 inputs, replay {}", if same { "bitwise identical" } else { "DIFFERS" });
+                if !same {
+                    err = f64::INFINITY;
+                }
+            }
+        } else {
+            let want_down = ops.down(true, eps);
+            let down: Vec<u16> = want_down.y.iter().map(|&v| f2bf(v)).collect();
+            let normed: Vec<u16> = want_down.normalized.iter().map(|&v| f2bf(v)).collect();
+            let want = ops.up(&to_f64(&down), &to_f64(&normed));
+            let (dwu, dd, dn) = (s.memcpy_stod(&ops.w_up)?, s.memcpy_stod(&down)?, s.memcpy_stod(&normed)?);
+            let mut dout = s.alloc_zeros::<u16>(h)?;
+            unsafe { s.launch_builder(f).arg(&dwu).arg(&dd).arg(&dn).arg(&mut dout).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+            err = max_err(&to_f32(&s.memcpy_dtov(&dout)?), &want);
+            case = format!("{h} outputs from {sn} x {l}");
+        }
+        let bytes = gp.n as usize * gp.k as usize * 2;
+        let us = if self.o.bench { Some(self.hc_time(hc, k, f, gp.n as usize, r, l)?) } else { None };
+        self.push(entry, case, err, us, bytes as f64);
+        Ok(())
+    }
+
+    /// Rotated BF16 weight copies for a HyperConnection timing: max(8, enough for 3 x L2).
+    fn hc_copies(&self, bytes: usize) -> usize {
+        crate::mx8::bench_copies(bytes, self.p.target.l2_bytes as usize)
+    }
+
+    /// Times one HyperConnection kernel over rotated weight copies (activations fixed; weights zero).
+    fn hc_time(&mut self, hc: &crate::plan::HcGemv, k: &KernelEntry, f: &CudaFunction, n: usize, r: usize, l: usize) -> Result<f64> {
+        let s = self.e.stream().clone();
+        let (sn, h) = (hc.streams as usize, hc.hidden as usize);
+        if hc.kind == "down" {
+            let wb = n * r;
+            let copies = self.hc_copies(wb * 2);
+            let w = s.alloc_zeros::<u16>(copies * wb)?;
+            let (st, blk, inj) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(h)?, s.alloc_zeros::<u16>(sn)?);
+            let nw = s.alloc_zeros::<f32>(r)?;
+            let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(n)?);
+            let (mut part, mut cnt) = (s.alloc_zeros::<f32>(sn * n)?, s.alloc_zeros::<u32>(hc.grid[0] as usize)?);
+            time_us(&s, 30.max(copies as u32), |i| {
+                let c = i as usize % copies;
+                // The final mixer (n == l) has no injection rows; its W_inject is never read.
+                let wd = w.slice(c * wb..c * wb + l * r);
+                let wi = if n > l { w.slice(c * wb + l * r..(c + 1) * wb) } else { w.slice(c * wb..c * wb + 8) };
+                unsafe {
+                    s.launch_builder(f).arg(&wd).arg(&wi).arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
+                        .arg(&mut part).arg(&mut cnt).launch(cfg(k.grid, k.block, k.dyn_smem))?
+                };
+                Ok(())
+            })
+        } else {
+            let wb = r * l;
+            let copies = self.hc_copies(wb * 2);
+            let w = s.alloc_zeros::<u16>(copies * wb)?;
+            let (d, nm) = (s.alloc_zeros::<u16>(l)?, s.alloc_zeros::<u16>(r)?);
+            let mut out = s.alloc_zeros::<u16>(h)?;
+            time_us(&s, 30.max(copies as u32), |i| {
+                let c = i as usize % copies;
+                let wu = w.slice(c * wb..(c + 1) * wb);
+                unsafe { s.launch_builder(f).arg(&wu).arg(&d).arg(&nm).arg(&mut out).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                Ok(())
+            })
+        }
+    }
+
+    /// One whole HyperConnection mixer, `gemv_hc_down_inject` then `gemv_hc_up` back to back, over
+    /// rotated weight copies: the per-mixer time the kernel-planning budget (1.15 x weights / 245
+    /// GB/s) is checked against.
+    fn hc_mixer_time(&mut self) -> Result<()> {
+        let (Some((kd, fd)), Some((ku, fu))) = (kernel(self.g, self.e, "gemv_hc_down_inject"), kernel(self.g, self.e, "gemv_hc_up")) else { return Ok(()) };
+        let Some(gd) = self.p.gemv.iter().find(|g| g.linear == "hc_down_inject").cloned() else { return Ok(()) };
+        let Some(hc) = gd.hc.clone() else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let (sn, h, l) = (hc.streams as usize, hc.hidden as usize, hc.lowrank as usize);
+        let (r, n) = (sn * h, gd.n as usize);
+        let (db, ub) = (n * r, r * l);
+        let copies = self.hc_copies((db + ub) * 2);
+        let (wd, wu) = (s.alloc_zeros::<u16>(copies * db)?, s.alloc_zeros::<u16>(copies * ub)?);
+        let (st, blk, inj) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(h)?, s.alloc_zeros::<u16>(sn)?);
+        let nw = s.alloc_zeros::<f32>(r)?;
+        let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(n)?);
+        let (mut part, mut cnt) = (s.alloc_zeros::<f32>(sn * n)?, s.alloc_zeros::<u32>(hc.grid[0] as usize)?);
+        let mut out = s.alloc_zeros::<u16>(h)?;
+        let us = time_us(&s, 30.max(copies as u32), |i| {
+            let c = i as usize % copies;
+            let (a, b) = (wd.slice(c * db..c * db + l * r), wd.slice(c * db + l * r..(c + 1) * db));
+            let u = wu.slice(c * ub..(c + 1) * ub);
+            unsafe {
+                s.launch_builder(fd).arg(&a).arg(&b).arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
+                    .arg(&mut part).arg(&mut cnt).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
+                s.launch_builder(fu).arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
+            }
+            Ok(())
+        })?;
+        let bytes = ((db + ub) * 2) as f64;
+        let budget = 1.15 * bytes / (245.0 * 1e3);
+        self.push("hc_mixer", format!("gemv_hc_down_inject + gemv_hc_up back to back, {copies} copies; budget {budget:.1} us (1.15 x weights / 245 GB/s)"), 0.0, Some(us), bytes);
+        Ok(())
+    }
+
     /// Times an NVFP4 GEMV over weights that cannot sit in L2: a grouped one over banks of the whole
     /// expert table with each launch's experts unread for the last 3 x L2 bytes, a dense one rotating
     /// through enough copies to make 3 x L2. Weights are zero: the time does not depend on them.
@@ -1504,6 +1680,10 @@ impl Ctx<'_> {
                 self.mx8_gemv(&entry, &gp, k, f)?;
                 continue;
             }
+            if let Some(hc) = &gp.hc {
+                self.hc_gemv(&entry, &gp, hc, k, f)?;
+                continue;
+            }
             let (n, kk) = (gp.n as usize, gp.k as usize);
             let w = self.rng.bf16(n * kk);
             let x = self.rng.bf16(kk);
@@ -1541,6 +1721,9 @@ impl Ctx<'_> {
                 })?)
             } else { None };
             self.push(&entry, format!("N {n} K {kk}, rpw {}", gp.rows_per_warp), err, us, bytes as f64);
+        }
+        if self.o.bench {
+            self.hc_mixer_time()?;
         }
         Ok(())
     }

@@ -45,6 +45,27 @@ pub struct GemvPlan {
     /// the JSON when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mxfp8: bool,
+    /// A HyperConnection mixer GEMV (`hc_down_inject`, `hc_down_final`, `hc_up`) with its fused
+    /// prologue or epilogue; `None` (and absent from the JSON) otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hc: Option<HcGemv>,
+}
+
+/// A HyperConnection mixer kernel (kernel-planning "HyperConnection mixers run as two kernels").
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HcGemv {
+    /// `down`: optional combine + grouped RMSNorm + the merged down GEMV; `up`: scaled SiLU + up
+    /// GEMV + sigmoid + gated mean.
+    pub kind: &'static str,
+    pub streams: u32,
+    pub hidden: u32,
+    pub lowrank: u32,
+    /// Down rows past `lowrank` are the next mixer's injection logits (0 for the final mixer).
+    pub inject: u32,
+    pub grid: [u32; 3],
+    /// f32 stream partials (`streams x N`) and u32 arrival counters (one per row block), down only.
+    pub workspace_bytes: u64,
+    pub counter_bytes: u64,
 }
 
 /// Rows `..end` (after the previous segment's end) take global scale column `col`.
@@ -652,9 +673,6 @@ fn hybrid_other_ops(m: &ModelSpec, h: &Hybrid, f: &Formats) -> Vec<OpClass> {
         // conv1d weights (BF16) and three F32 norms of the residual width.
         op("ple_conv_norm_apply", "elementwise", "ple", format!("{} channels, conv kernel {}", res, h.ple.conv_kernel), None, 1,
             res * h.ple.conv_kernel as f64 * 2.0 + 3.0 * res * 4.0),
-        // Combine with the injection logits, then a grouped RMSNorm per stream (F32 weights).
-        op("hc_combine_norm", "elementwise", "hyperconnection", format!("{} streams x {}", h.hc.streams, m.hidden), None, h.hc_mixers() - 1, res * 4.0),
-        op("hc_final_norm", "elementwise", "hyperconnection", format!("{} streams x {}", h.hc.streams, m.hidden), None, 1, res * 4.0),
         op("gdn_conv1d", "elementwise", "gdn_state", format!("{} channels, kernel {}", g.qkv_dim(), g.conv_kernel), None, ngdn,
             2.0 * g.conv_state_bytes() as f64 + g.qkv_dim() as f64 * g.conv_kernel as f64 * 2.0),
         // FP32 state read and written once per token.
@@ -797,7 +815,52 @@ fn plan_gemv(l: &Linear, t: &Target) -> GemvPlan {
         est_us: bytes / (t.dram_bw_effective_gbs * 1e3),
         fp4: None,
         mxfp8: false,
+        hc: None,
     }
+}
+
+/// Warps per block of the HyperConnection kernels: one down row, or one up output, per warp.
+pub const HC_WARPS: u32 = 8;
+
+/// The static shared memory a CUDA block may declare (dynamic shared memory can opt in to more;
+/// static arrays cannot).
+pub const HC_STATIC_SMEM: u32 = 48 * 1024;
+
+/// The HyperConnection mixer GEMV plan for `l` (`hc_down_inject`, `hc_down_final` or `hc_up` of a
+/// hybrid model, BF16), or `None` for any other linear.
+pub fn plan_gemv_hc(l: &Linear, m: &ModelSpec, t: &Target) -> Option<GemvPlan> {
+    let h = m.hybrid.as_ref()?;
+    let (streams, hidden, lowrank) = (h.hc.streams, m.hidden, h.hc.lowrank);
+    if l.format != WeightFormat::Bf16 {
+        return None;
+    }
+    // The kernels' shape preconditions (their static_asserts and static shared memory), so a plan
+    // never promises a kernel that does not compile: the down kernel gives each lane whole 16-byte
+    // chunks of a stream slice (hidden a multiple of 256) and at most `streams` injection rows; the up kernel holds a
+    // row of the bottleneck in at most two 16-byte chunks per lane (lowrank a multiple of 8, at most
+    // 512) and one output per warp (hidden a multiple of 8).
+    // The down kernel also keeps one stream in static shared memory (2 x hidden bytes, plus the
+    // reduction scratch), which cannot exceed the 48 KB static limit per block.
+    let down_smem = 2 * hidden + 4 * HC_WARPS + 16;
+    let down_ok = hidden.is_multiple_of(256) && down_smem <= HC_STATIC_SMEM && l.n >= lowrank && l.n - lowrank <= streams;
+    let up_ok = lowrank.is_multiple_of(8) && lowrank <= 512 && hidden.is_multiple_of(HC_WARPS);
+    let hc = match l.name.as_str() {
+        // Grid (row blocks, streams): each CTA computes one stream's combine and norm and that
+        // stream's 2560-wide slice of its rows; the stream partials merge in the last CTA to arrive.
+        "hc_down_inject" | "hc_down_final" if down_ok => {
+            let blocks = ceil_div(l.n, HC_WARPS);
+            HcGemv { kind: "down", streams, hidden, lowrank, inject: l.n - lowrank, grid: [blocks, streams, 1],
+                workspace_bytes: streams as u64 * l.n as u64 * 4, counter_bytes: blocks as u64 * 4 }
+        }
+        "hc_up" if up_ok => HcGemv { kind: "up", streams, hidden, lowrank, inject: 0, grid: [ceil_div(hidden, HC_WARPS), 1, 1], workspace_bytes: 0, counter_bytes: 0 },
+        _ => return None,
+    };
+    Some(GemvPlan {
+        linear: l.name.clone(), n: l.n, k: l.k, warps_per_block: HC_WARPS, rows_per_warp: 1, grid: hc.grid[0],
+        smem_bytes: 0,
+        est_us: l.bytes_one() * l.active as f64 / (t.dram_bw_effective_gbs * 1e3),
+        fp4: None, mxfp8: false, hc: Some(hc),
+    })
 }
 
 /// Whether `l` gets the MXFP8 GEMV: MXFP8 storage with K a whole number of 32-element scale blocks,
@@ -819,6 +882,7 @@ pub fn plan_gemv_mx8(l: &Linear, t: &Target) -> GemvPlan {
         est_us: l.bytes_one() * l.active as f64 / (t.dram_bw_effective_gbs * 1e3),
         fp4: None,
         mxfp8: true,
+        hc: None,
     }
 }
 
@@ -890,6 +954,7 @@ pub fn plan_gemv_fp4(l: &Linear, m: &ModelSpec, t: &Target) -> GemvPlan {
             segments: fp4_segments(l, m, grouped), gscale_stride: if grouped { 3 } else { 0 }, x_stride,
         }),
         mxfp8: false,
+        hc: None,
     }
 }
 
@@ -1054,6 +1119,14 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     if m.hybrid.is_some() {
         ops = ls.iter().map(|l| linear_op(l, group_of(&l.name))).collect();
         ops.push(linear_op(&lm, "lm_head"));
+        // A HyperConnection down kernel also combines and normalizes the residual state: it reads
+        // and writes the 4-stream BF16 state (counted here as 4 bytes per residual element).
+        if let Some(h) = &m.hybrid {
+            let res = (h.hc.streams * m.hidden) as f64;
+            for o in ops.iter_mut().filter(|o| o.name.starts_with("hc_down")) {
+                o.bytes_per_token += res * 4.0 * o.per_token as f64;
+            }
+        }
     }
 
     let (weight_bytes, fixed_state, kv_per_token, ctx_bytes, decode_ctx_free) = match &m.hybrid {
@@ -1109,14 +1182,14 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     if m.hidden % 8 != 0 { notes.push("hidden not a multiple of 8; vectorized 16B loads disabled".into()); }
     if weight_bytes + kv > usable { notes.push("model + KV at requested ctx exceeds one Spark; plan tensor/pipeline parallel over ConnectX-7".into()); }
 
-    let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else if mx8_rows(l) { plan_gemv_mx8(l, t) } else { plan_gemv(l, t) };
+    let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else if mx8_rows(l) { plan_gemv_mx8(l, t) } else { plan_gemv_hc(l, m, t).unwrap_or_else(|| plan_gemv(l, t)) };
     let mut gemv: Vec<GemvPlan> = ls.iter().map(gemv_of).collect();
     gemv.push(gemv_of(&lm));
     let moe_router = plan_moe_router(m, &ls);
     let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref());
     if let Some(h) = &m.hybrid {
         let names = |f: &dyn Fn(&GemvPlan) -> bool| -> Vec<String> { gemv.iter().filter(|g| f(g)).map(|g| format!("gemv_{}", g.linear)).collect() };
-        let (fp4, mx8) = (names(&|g| g.fp4.is_some()), names(&|g| g.mxfp8 && g.smem_bytes <= t.smem_per_block_optin));
+        let (fp4, mx8, hc) = (names(&|g| g.fp4.is_some()), names(&|g| g.mxfp8 && g.smem_bytes <= t.smem_per_block_optin), names(&|g| g.hc.is_some()));
         let mut generated = vec![];
         if !fp4.is_empty() { generated.push(format!("the NVFP4 GEMVs {}", fp4.join(", "))); }
         if !mx8.is_empty() { generated.push(format!("the MXFP8 GEMVs {}", mx8.join(", "))); }
@@ -1125,6 +1198,12 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
             generated.push(if composed { "the MoE kernels moe_router, silu_mul, moe_combine".into() } else { "the MoE router moe_router".into() });
         }
         if plan_qsa_indexer(m, h, t).is_some() { generated.push("the QSA indexer kernels qsa_index_prep, qsa_index_select".into()); }
+        if !hc.is_empty() { generated.push(format!("the HyperConnection kernels {}", hc.join(", "))); }
+        // "A", "A and B", "A, B and C".
+        let generated = match generated.split_last() {
+            Some((last, rest)) if !rest.is_empty() => vec![format!("{} and {last}", rest.join(", "))],
+            _ => generated,
+        };
         notes.insert(0, if generated.is_empty() {
             format!("{}: every decode op in this plan is planned, not generated; kernels arrive with the milestone M2 tickets, and `emit`/`verify` produce no kernels for this model yet", m.arch)
         } else {

@@ -78,6 +78,11 @@ Generated kernels (all compile for `sm_121a` with NVRTC 13 and match the CPU ref
   fallback for huge chunk sums. Projections that share an input (Flash Next's GDN `in_proj_{qkv,z,a,b}` and sparse-attention
   `q/k/v/indexer` projections) are planned as one GEMV over their stacked rows.
 
+- `gemv_hc_down_inject`, `gemv_hc_down_final`, `gemv_hc_up` — Flash Next's HyperConnection mixer as two kernels, following
+  the fork's `GatedResidual` and its BF16 rounding points. Down: the pending combine (`state + 2 sigmoid(inj/4) block`),
+  the grouped Gemma RMSNorm of each 2560-wide stream and the merged 324-row down GEMV, split by stream with a
+  deterministic last-CTA merge. Up: scaled SiLU (`x/4`), the up GEMV, sigmoid and the gated mean over the 4 streams, with
+  the gate logits kept in registers.
 - `gemm_<linear>` — BF16 prefill GEMM (C = A · Wᵀ, f32 accumulation) with the prompt length as an argument: a
   `cp.async` pipeline into shared memory padded 16 bytes per row, `ldmatrix`, `mma.sync m16n8k16` on 64x64 or 64x32
   warp tiles, tiles walked down M when the activations fit in L2. `lm_head` runs once at prefill, for the last position,
@@ -273,6 +278,17 @@ activations not included). Walking M down each weight tile
 | `gemv_shared_gate_up` (1280 x 2560) | 3.4 MB | 3.7e-3 | 15.6 | 215-217 |
 | `gemv_shared_down` (2560 x 640) | 1.7 MB | 3.6e-3 | 9.2 | 183-184 |
 
+| HyperConnection, Flash Next (spark-5, CUDA 13.0, 2026-11-28) | Weight bytes | Max error | µs | GB/s |
+|---|---|---|---|---|
+| `gemv_hc_down_inject` (324 x 10,240, with combine + norm) | 6.6 MB | 5.1e-3 | 30.9 | 215 |
+| `gemv_hc_down_final` (320 x 10,240) | 6.6 MB | 3.6e-3 | 31.1-31.4 | 209-211 |
+| `gemv_hc_up` (10,240 x 320, with SiLU + gated mean) | 6.6 MB | 3.8e-3 | 28.6-28.9 | 227-229 |
+| `hc_mixer` (down then up, back to back) | 13.2 MB | - | 60.8-62.3 | 212-217 |
+
+  A mixer's budget is 1.15 x 13.2 MB / 245 GB/s = 61.9 µs: across runs the mixer measured 60.8-62.3 µs, on days when
+  the Llama BF16 `gemv_lm_head` read 236-239 GB/s rather than 245. The 97 mixers per token cost about 6 ms. The down kernel
+  pays about 4-5 µs of fill and drain at its launch boundaries (6.6 MB per launch); PDL is the planned fix.
+
   MXFP8 timing rotates at least 8 weight copies, with scale bytes in the real range: with 2 copies of a 43.5 MB matrix
   (what 3x the L2 gives) part of it stayed in L2 and read 270-280 GB/s, and all-zero scale bytes timed only the rare
   tiny-scale path. The Llama 3.1 8B BF16 `gemv_lm_head` read 238 GB/s in the same session, so
@@ -285,8 +301,9 @@ activations not included). Walking M down each weight tile
   algorithms other than NVFP4 and MIXED_PRECISION; any other `quant_method`; hybrid linear-attention models other
   than `qwen4_exp`; partial rotary on dense models. `--format` overrides the quantization check.
 - Mostly planned: Qwen3.8 Flash Next (`qwen4_exp`). `plan` derives its op classes and byte budget. `emit`
-  generates its two NVFP4 routed-expert GEMVs and its six MXFP8 projection GEMVs and lists every other op as planned,
-  and `verify` checks those eight;
+  generates its two NVFP4 routed-expert GEMVs, its six MXFP8 projection GEMVs, its three HyperConnection mixer kernels,
+  its three MoE kernels (`moe_router`, `silu_mul`, `moe_combine`) and its two QSA indexer kernels and lists every other
+  op as planned, and `verify` checks those sixteen;
   `verify-weights` refuses it. `weights` checks its checkpoint tensor by tensor, and `load-weights` copies it into
   GPU memory.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`),
