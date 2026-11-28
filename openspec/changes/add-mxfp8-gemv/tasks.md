@@ -26,3 +26,10 @@
 
 - [x] 5.1 Update `README.md` where it lists generated kernels and planned MXFP8 work. Verify: `grep -n -i mxfp8 README.md` shows no claim that MXFP8 decode GEMVs are unimplemented.
 - [x] 5.2 Run `tools/code-factory/verify.sh` on macOS, and `cargo test --release` plus `cargo check --features cuda` on spark-5. Verify: all pass, with counts recorded in the PR.
+
+## 6. codex-review cycle 1 (#31)
+
+- [x] 6.1 `fp:b686b7d5b3cf`: fuse only when the stacked rows keep any decode kernel a member has alone. Verify: `tests/flash_next.rs` with all four GDN input projections NVFP4 keeps `gemv_gdn_in_proj_qkv` and `gemv_gdn_in_proj_z` generated (the test failed before the fix).
+- [x] 6.2 `fp:f67e8b1dae7c`: an MXFP8 GEMV with no MXFP8 plan stays `planned` instead of reaching the BF16 GEMV by name. Verify: `tests/plan.rs` with a tied MXFP8 head at K = 4104 (failed before the fix).
+- [x] 6.3 `fp:5e3cffb47e9c`: apply a scale of 1 or more to the chunk's partial sum. Verify on spark-5: the probe weight 4 x scale 2^127 x activation 2^-126 returns 8 on every MXFP8 GEMV, and `--bench` is unchanged.
+- [x] 6.4 `fp:ca2ba175444a`: cover both edge scales and both probes at N = 1, K = 32. Verify: `tests/mx8.rs`.

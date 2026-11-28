@@ -163,6 +163,32 @@ fn nothing_generated() -> Value {
 }
 
 #[test]
+fn fusion_never_costs_a_member_its_kernel() {
+    // All four GDN input projections NVFP4 (codex-review fp:b686b7d5b3cf): q/k/v (10,240 rows) and z
+    // (6,144) tile 64 rows, the stacked 16,480 do not, so fusing would leave them without a kernel.
+    let mut v = raw();
+    for (k, e) in ql(&mut v).iter_mut() {
+        if ["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"].iter().any(|p| k.ends_with(&format!("linear_attn.{p}"))) {
+            *e = json!({"quant_algo": "NVFP4", "group_size": 16});
+        }
+    }
+    let p = plan_of(&spec_of(&v).unwrap());
+    assert!(p.ops.iter().all(|o| o.name != "gdn_in_proj"), "not fused");
+    let fp4 = |n: &str| p.gemv.iter().find(|g| g.linear == n).unwrap_or_else(|| panic!("missing {n}")).fp4.is_some();
+    assert!(fp4("gdn_in_proj_qkv") && fp4("gdn_in_proj_z") && !fp4("gdn_in_proj_a"), "q/k/v and z keep their NVFP4 GEMVs");
+    assert!(p.notes.iter().any(|n| n.contains("gdn_in_proj: its 16480 stacked rows would lose a decode kernel")), "{:#?}", p.notes);
+    let g = codegen::generate(&p);
+    for e in ["gemv_gdn_in_proj_qkv", "gemv_gdn_in_proj_z"] {
+        assert_eq!(g.kernels.iter().find(|k| k.entry == e).unwrap().status, "generated", "{e}");
+    }
+    op_exists(&p, "qsa_in_proj");
+}
+
+fn op_exists(p: &plan::Plan, n: &str) {
+    assert!(p.ops.iter().any(|o| o.name == n), "missing {n}");
+}
+
+#[test]
 fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_nothing() {
     // MXFP8 experts have no grouped GEMV, so only the MXFP8 projections are generated.
     let p = plan_of(&spec_of(&mxfp8_experts()).unwrap());

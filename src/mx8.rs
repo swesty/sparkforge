@@ -9,11 +9,14 @@ use anyhow::{ensure, Result};
 /// Inputs per UE8M0 scale.
 pub const BLOCK: usize = 32;
 
-/// Scale bytes every case carries at fixed positions: 2^-127 (an f32 subnormal) and 2^-126.
+/// Scale bytes every check covers: 2^-127 (an f32 subnormal) and 2^-126.
 pub const EDGE_SCALES: [u8; 2] = [0x00, 0x01];
 
-/// The output row `Operands::overflow_case` makes overflow-prone.
-pub const OVERFLOW_ROW: usize = 1;
+/// The output row the overflow probes (`Operands::probes`) set up and compare; it exists at N = 1.
+pub const PROBE_ROW: usize = 0;
+
+/// The BF16 bits of 2^-126, the smallest normal BF16.
+pub const BF16_MIN_NORMAL: u16 = 0x0080;
 
 /// Fewest weight copies MXFP8 timing rotates through. With two copies of a 43.5 MB matrix, GB10's
 /// L2 kept part of it between launches (270-280 GB/s, above the 245-251 GB/s of the BF16 GEMV);
@@ -49,7 +52,8 @@ pub struct Operands {
 
 impl Operands {
     /// Weights uniform over the 254 non-NaN E4M3 bytes; scales 2^-6..2^1 (bytes 121..=128), with
-    /// `EDGE_SCALES` at flat positions 0 and the last.
+    /// `EDGE_SCALES` at flat positions 0 and the last. With one scale byte only 0x00 fits; check
+    /// `edge_swapped` too.
     pub fn random(n: usize, k: usize, rng: &mut Rng) -> Result<Operands> {
         ensure!(n > 0 && k > 0 && k % BLOCK == 0, "an MXFP8 GEMV needs N > 0 and K a positive multiple of {BLOCK}, not N {n} K {k}");
         let mut w = vec![0u8; n * k];
@@ -63,23 +67,37 @@ impl Operands {
         }
         let mut s: Vec<u8> = (0..n * k / BLOCK).map(|_| 121 + (rng.next() >> 61) as u8).collect();
         let last = s.len() - 1;
-        s[0] = EDGE_SCALES[0];
         s[last] = EDGE_SCALES[1];
+        s[0] = EDGE_SCALES[0];
         Ok(Operands { n, k, w, s })
     }
 
-    /// A copy of these operands and BF16 activations that are `fp4::BF16_MAX` (about 3.39e38) at K 0
-    /// and zero elsewhere, where row `OVERFLOW_ROW` has weight 448 (0x7e) at K 0 with scale 2^-120
-    /// (0x07). Its output is about 1.1e5, but 448 x 3.39e38 does not fit in f32, so a kernel that
-    /// applies the scale after the activation multiply returns infinity. Other rows may overflow
-    /// legitimately; compare only `OVERFLOW_ROW`.
-    pub fn overflow_case(&self) -> (Operands, Vec<u16>) {
-        let mut o = self.clone();
-        o.w[OVERFLOW_ROW * self.k] = 0x7e;
-        o.s[OVERFLOW_ROW * self.k / BLOCK] = 0x07;
-        let mut x = vec![0u16; self.k];
-        x[0] = crate::fp4::BF16_MAX;
-        (o, x)
+    /// When there is a single scale byte (N = 1, K = 32), a copy whose byte is `EDGE_SCALES[1]`, so
+    /// the two edge scales are covered by two launches; `None` when `random` already placed both.
+    pub fn edge_swapped(&self) -> Option<Operands> {
+        (self.s.len() == 1).then(|| Operands { s: vec![EDGE_SCALES[1]], ..self.clone() })
+    }
+
+    /// Two overflow probes, each a copy of these operands and BF16 activations that are zero except
+    /// at K 0, compared on row `PROBE_ROW` only (other rows may overflow legitimately):
+    /// - weight 448 (0x7e) with scale 2^-120 (0x07) against `fp4::BF16_MAX` (3.39e38): the output
+    ///   is about 1.1e5, but 448 x 3.39e38 does not fit in f32;
+    /// - weight 4 (0x48) with scale 2^127 (0xfe) against 2^-126: the output is exactly 8, but
+    ///   4 x 2^127 does not fit in f32.
+    ///
+    /// No single order of the two multiplies passes both.
+    pub fn probes(&self) -> [(&'static str, Operands, Vec<u16>); 2] {
+        let probe = |w: u8, s: u8, x0: u16| {
+            let mut o = self.clone();
+            o.w[PROBE_ROW * self.k] = w;
+            o.s[PROBE_ROW * self.k / BLOCK] = s;
+            let mut x = vec![0u16; self.k];
+            x[0] = x0;
+            (o, x)
+        };
+        let (a, xa) = probe(0x7e, 0x07, crate::fp4::BF16_MAX);
+        let (b, xb) = probe(0x48, 0xfe, BF16_MIN_NORMAL);
+        [("BF16-max activation x scale 2^-120", a, xa), ("scale 2^127 x activation 2^-126", b, xb)]
     }
 
     /// f64 reference: row r is the sum over K of e4m3(w) x ue8m0(scale of its block) x x.

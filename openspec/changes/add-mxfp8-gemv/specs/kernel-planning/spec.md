@@ -14,7 +14,7 @@ An MXFP8 linear with K a multiple of 32 that is not a routed-expert linear SHALL
 
 ### Requirement: Input projections that share an input are one GEMV
 
-The Gated DeltaNet input projections (`in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`) SHALL be one op class `gdn_in_proj`, and the sparse-attention input projections (`q_proj`, `k_proj`, `v_proj`, `indexer.index_qk_proj`) one op class `qsa_in_proj`, over their stacked rows in that order, when in every layer all four share one format. Otherwise each SHALL be its own class, and the plan SHALL note why.
+The Gated DeltaNet input projections (`in_proj_qkv`, `in_proj_z`, `in_proj_a`, `in_proj_b`) SHALL be one op class `gdn_in_proj`, and the sparse-attention input projections (`q_proj`, `k_proj`, `v_proj`, `indexer.index_qk_proj`) one op class `qsa_in_proj`, over their stacked rows in that order, when in every layer all four share one format and the stacked rows keep any decode kernel a member would have alone. Otherwise each SHALL be its own class, and the plan SHALL note why.
 
 #### Scenario: Flash Next
 - **WHEN** `configs/qwen3.8-flash-next-nvfp4.json` is planned
@@ -23,6 +23,10 @@ The Gated DeltaNet input projections (`in_proj_qkv`, `in_proj_z`, `in_proj_a`, `
 #### Scenario: Members in different formats
 - **WHEN** layer 0's `in_proj_qkv` is BF16 and every other GDN input projection is MXFP8
 - **THEN** there is no `gdn_in_proj`, its members are separate op classes, and the plan notes that the members of `gdn_in_proj` differ in format
+
+#### Scenario: Fusion would cost a kernel
+- **WHEN** all four GDN input projections are NVFP4 in every layer, so q/k/v (10,240 rows) and z (6,144) tile 64 rows but the stacked 16,480 do not
+- **THEN** there is no `gdn_in_proj`, `gemv_gdn_in_proj_qkv` and `gemv_gdn_in_proj_z` are generated NVFP4 GEMVs, and the plan notes that the stacked rows would lose a decode kernel
 
 ## MODIFIED Requirements
 

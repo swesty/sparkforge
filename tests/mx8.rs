@@ -1,7 +1,7 @@
 //! Host side of the MXFP8 decode GEMV check: decoders, operands, the reference and the timing copy
 //! count. The GPU half runs in `sparkforge verify` on a GB10.
 use sparkforge::fp4::{Rng, BF16_MAX};
-use sparkforge::mx8::{bench_copies, e4m3, ue8m0, Operands, BENCH_MIN_COPIES, BLOCK, EDGE_SCALES, OVERFLOW_ROW};
+use sparkforge::mx8::{bench_copies, e4m3, ue8m0, Operands, BENCH_MIN_COPIES, BF16_MIN_NORMAL, BLOCK, EDGE_SCALES, PROBE_ROW};
 
 fn bf2f(v: u16) -> f32 {
     f32::from_bits((v as u32) << 16)
@@ -42,16 +42,33 @@ fn the_reference_is_dequantize_then_dot() {
 }
 
 #[test]
-fn the_overflow_row_needs_the_scale_before_the_activation() {
+fn the_two_overflow_probes_need_the_scale_on_opposite_sides_of_the_activation() {
     let o = Operands::random(4, 64, &mut Rng(3)).unwrap();
-    let (big, x) = o.overflow_case();
-    let xf: Vec<f64> = x.iter().map(|&v| bf2f(v) as f64).collect();
-    let want = big.reference(&xf).unwrap()[OVERFLOW_ROW];
-    // 448 x 2^-120 x 3.39e38: finite, and well inside BF16.
-    assert!((want - 448.0 * 2f64.powi(-120) * bf2f(BF16_MAX) as f64).abs() < 1e-6 * want, "{want}");
-    // In f32, the scale must come first: weight x activation alone overflows.
-    let (w, s, a) = (448f32, 2f32.powi(-120), bf2f(BF16_MAX));
-    assert!((w * s * a).is_finite() && (w * a * s).is_infinite());
+    let [(_, a, xa), (_, b, xb)] = o.probes();
+    let at = |o: &Operands, x: &[u16]| o.reference(&x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>()).unwrap()[PROBE_ROW];
+    // 448 x 2^-120 x 3.39e38 (about 1.1e5) and 4 x 2^127 x 2^-126 = 8: both finite.
+    let want_a = 448.0 * 2f64.powi(-120) * bf2f(BF16_MAX) as f64;
+    assert!((at(&a, &xa) - want_a).abs() < 1e-6 * want_a);
+    assert_eq!(at(&b, &xb), 8.0);
+    assert_eq!(bf2f(BF16_MIN_NORMAL), 2f32.powi(-126));
+    // In f32 the scale must come before a huge activation and after a tiny one; the kernel picks by
+    // scale (below 1: before; 1 or more: after the chunk's sum).
+    let (big_x, small_s) = (bf2f(BF16_MAX), 2f32.powi(-120));
+    assert!((448.0 * small_s * big_x).is_finite() && (448.0 * big_x * small_s).is_infinite());
+    let (tiny_x, big_s) = (2f32.powi(-126), 2f32.powi(127));
+    assert!((4.0 * tiny_x * big_s) == 8.0 && (4.0 * big_s * tiny_x).is_infinite());
+}
+
+#[test]
+fn a_one_block_gemv_covers_both_edge_scales_in_two_launches() {
+    let o = Operands::random(1, 32, &mut Rng(5)).unwrap();
+    assert_eq!(o.s, [EDGE_SCALES[0]]);
+    assert_eq!(o.edge_swapped().unwrap().s, [EDGE_SCALES[1]]);
+    assert!(Operands::random(1, 64, &mut Rng(5)).unwrap().edge_swapped().is_none(), "two bytes hold both");
+    // Both probes set up row 0, which exists at N = 1.
+    for (_, p, x) in o.probes() {
+        assert!(p.reference(&x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>()).unwrap()[PROBE_ROW].is_finite());
+    }
 }
 
 #[test]

@@ -23,11 +23,11 @@ A lane reads 16 consecutive weight bytes, so a warp reads 512 contiguous bytes o
 - **Why 1:** it is the simplest rule and the lowest register count.
 - **No split-K:** every Flash Next MXFP8 shape except `gdn_in_proj_a` and `gdn_in_proj_b` (48 rows each, 0.13 MB, fused into `gdn_in_proj` when formats match) has at least 1,280 rows, so at least 160 blocks.
 
-### 3. Scale before the activation multiply
+### 3. Where the scale is applied depends on the scale
 
-Each decoded weight is multiplied by its f32 block scale before the FMA with the activation: `acc = fma(w * s, x, acc)`.
+A scale below 1 multiplies each decoded weight before the FMA with the activation (`part = fma(w * s, x, part)`); a scale of 1 or more multiplies the 16-element partial sum (`acc = fma(part, s, acc)`). Both forms cost one multiply per element and one FMA per chunk.
 
-- **Why:** applying the scale after the dot product would overflow f32 for a BF16-max activation (3.39e38) times a weight of 448, even when the block scale makes the true product small. This is the same order the NVFP4 GEMV settled on.
+- **Why:** neither fixed order is safe at both ends of the range. Scaling after the dot product overflows f32 for a BF16-max activation (3.39e38) times a weight of 448, even when a scale of 2^-120 makes the true product small; scaling first overflows for weight 4 times a scale of 2^127, even when an activation of 2^-126 makes the true product 8 (codex-review of #31). With the split, an f32 overflow in either step implies the true product overflows too.
 - **Decoding the scale:** 2^(e − 127) is built from bits (`e << 23`), with `e = 0` giving the subnormal 2^-127 (bits `0x00400000`) and `e = 255` giving NaN.
 
 ### 4. Fusion where formats match in every layer

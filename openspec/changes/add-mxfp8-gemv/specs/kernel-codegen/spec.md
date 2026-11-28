@@ -2,15 +2,35 @@
 
 ### Requirement: The MXFP8 GEMV computes a W8A16 product from the stored layout
 
-An MXFP8 GEMV SHALL read E4M3 weights `[N, K]` and UE8M0 scales `[N, K/32]`, both row-major as the checkpoint stores them, with arguments `W, S, x, y`. Each output row SHALL be the f32 sum over K of the E4M3 value times its block's scale 2^(e − 127) (applied before the activation multiply) times the BF16 activation, rounded once to BF16. Scale byte 0 SHALL decode to 2^-127 and 255 to NaN. Activations SHALL NOT be quantized.
+An MXFP8 GEMV SHALL read E4M3 weights `[N, K]` and UE8M0 scales `[N, K/32]`, both row-major as the checkpoint stores them, with arguments `W, S, x, y`. Each output row SHALL be the f32 sum over K of the E4M3 value times its block's scale 2^(e − 127) times the BF16 activation, rounded once to BF16. Scale byte 0 SHALL decode to 2^-127 and 255 to NaN. Activations SHALL NOT be quantized.
 
 #### Scenario: Edge scales
 - **WHEN** a weight's scale bytes include 0x00 and 0x01
 - **THEN** those blocks contribute 2^-127 and 2^-126 times their values, as the f64 reference does
 
+### Requirement: MXFP8 block scales are applied where f32 cannot overflow early
+
+A block scale below 1 SHALL multiply each weight before the activation multiply, and a scale of 1 or more SHALL multiply the 16-element partial sum, so an intermediate overflows f32 only when the true product does.
+
 #### Scenario: BF16-max activation
 - **WHEN** a row has weight 448 with scale 2^-120 at an activation of 3.39e38 and zero activations elsewhere
 - **THEN** its output is finite and matches the reference (about 1.1e5)
+
+#### Scenario: Largest scale against a tiny activation
+- **WHEN** a row has weight 4 with scale 2^127 at an activation of 2^-126 and zero activations elsewhere
+- **THEN** its output is exactly 8, although 4 x 2^127 does not fit in f32
+
+### Requirement: MXFP8 weights never reach the BF16 GEMV
+
+A GEMV whose linear is stored as MXFP8 SHALL use the MXFP8 GEMV whatever its name, `lm_head` included, and SHALL be `planned` with no source when it has no MXFP8 plan or its staged activation exceeds the per-block shared-memory limit.
+
+#### Scenario: MXFP8 tied head
+- **WHEN** a tied Llama 3.1 8B spec is resolved with `model.embed_tokens` as MXFP8
+- **THEN** `gemv_lm_head` is `generated` from the MXFP8 template with arguments `W, S, x, y`, a grid of 16,032 and 8,192 B of dynamic shared memory
+
+#### Scenario: MXFP8 head with no MXFP8 plan
+- **WHEN** the same tied MXFP8 head has K = 4104, which is not whole 32-element scale blocks
+- **THEN** `gemv_lm_head` is `planned` with no source, never the BF16 GEMV
 
 ## MODIFIED Requirements
 
@@ -33,10 +53,6 @@ of 16; otherwise it SHALL be `planned`. Prefill GEMMs follow their own rule.
 #### Scenario: NVFP4 shape that does not tile
 - **WHEN** an NVFP4 linear has N = 2016 (not a multiple of 64)
 - **THEN** its GEMV is `planned` with no source
-
-#### Scenario: MXFP8 tied head
-- **WHEN** a tied Llama 3.1 8B spec is resolved with `model.embed_tokens` as MXFP8
-- **THEN** `gemv_lm_head` is `generated` from the MXFP8 template with arguments `W, S, x, y`, a grid of 16,032 and 8,192 B of dynamic shared memory, and no BF16 GEMV is emitted for it
 
 ### Requirement: Hybrid plans generate no kernels until their op classes exist
 

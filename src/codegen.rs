@@ -675,7 +675,7 @@ static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
 }
 // MXFP8 decode GEMV (W8A16) y[N] = W[N,K] . x[K]: E4M3 weights [N,K] and UE8M0 scales [N,K/32]
 // as the checkpoint stores them, one output row per warp, 16 weight bytes per lane per load
-// (evict-first), each weight scaled by its block before the activation multiply, f32 accumulation.
+// (evict-first), each block's scale applied where it cannot overflow f32 early, f32 accumulation.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y) {
   using namespace @NS@;
@@ -691,7 +691,13 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 #pragma unroll 4
   for (int c = lane; c < K / 16; c += 32) {
     const uint4 w = __ldcs(wr + c);
-    const float s = ue8m0_to_f32(__ldg(sr + (c >> 1)));
+    // A scale below 1 multiplies each weight before the activation (a BF16-max activation times a
+    // small scale stays finite); a scale of 1 or more multiplies the chunk's sum (a large scale
+    // times a tiny activation stays finite). Either way an f32 overflow means the true product
+    // overflows too.
+    const unsigned e = __ldg(sr + (c >> 1));
+    const float sc = ue8m0_to_f32(e);
+    const float s = e < 127u ? sc : 1.f, after = e < 127u ? 1.f : sc;
     const uint4 xa = xs[2 * c], xb = xs[2 * c + 1];
     const unsigned wv[4] = {w.x, w.y, w.z, w.w};
     const unsigned xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
@@ -707,7 +713,7 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
       part = fmaf(b.x * s, __uint_as_float(xv[2 * j + 1] << 16), part);
       part = fmaf(b.y * s, __uint_as_float(xv[2 * j + 1] & 0xffff0000u), part);
     }
-    acc += part;
+    acc = fmaf(part, after, acc);
   }
   acc = warp_sum(acc);
   if (lane == 0) y[row] = __float2bfloat16(acc);
@@ -1108,9 +1114,12 @@ pub fn generate(p: &Plan) -> Generated {
         }
         // MXFP8 weights take the MXFP8 GEMV whatever the linear's name (an `lm_head` whose tied
         // embedding resolves to MXFP8 included); one whose staged activation exceeds the per-block
-        // limit stays `planned` below, like BF16.
-        if g.mxfp8 {
-            if g.smem_bytes <= p.target.smem_per_block_optin {
+        // limit, or that has no MXFP8 plan (K not whole 32-element blocks), stays `planned` and
+        // never reaches the BF16 GEMV below.
+        let fmt = p.linears.iter().find(|l| l.name == g.linear).map(|l| l.format)
+            .unwrap_or_else(|| if g.linear == "lm_head" { crate::plan::Formats::new(m).head() } else { m.weights });
+        if g.mxfp8 || fmt == crate::config::WeightFormat::Mxfp8 {
+            if g.mxfp8 && g.smem_bytes <= p.target.smem_per_block_optin {
                 if !std::mem::replace(&mut mx8_helpers, true) { src += MX8_HELPERS; }
                 src += &mx8_source(&entry, g);
                 kernels.push(mx8_entry(entry, g));

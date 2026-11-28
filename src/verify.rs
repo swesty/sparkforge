@@ -884,28 +884,36 @@ impl Ctx<'_> {
     /// reference, the edge scales, and a BF16-max activation times a small block scale), then with
     /// `--bench` its timing over at least `mx8::BENCH_MIN_COPIES` rotated weight copies.
     fn mx8_gemv(&mut self, entry: &str, gp: &crate::plan::GemvPlan, k: &KernelEntry, f: &CudaFunction) -> Result<()> {
-        use crate::mx8::{bench_copies, Operands, OVERFLOW_ROW};
+        use crate::mx8::{bench_copies, Operands, PROBE_ROW};
         let s = self.e.stream.clone();
         let (n, kk) = (gp.n as usize, gp.k as usize);
         let ops = Operands::random(n, kk, &mut crate::fp4::Rng(self.rng.next_u64() | 1))?;
         let x = self.rng.bf16(kk);
-        let r = ops.reference(&x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>())?;
-        let (dw, ds, dx) = (s.memcpy_stod(&ops.w)?, s.memcpy_stod(&ops.s)?, s.memcpy_stod(&x)?);
+        let xf: Vec<f64> = x.iter().map(|&v| bf2f(v) as f64).collect();
+        let dx = s.memcpy_stod(&x)?;
         let mut dy = s.alloc_zeros::<u16>(n)?;
-        unsafe { s.launch_builder(f).arg(&dw).arg(&ds).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
-        let mut err = max_err(&to_f32(&s.memcpy_dtov(&dy)?), &r);
-        let mut case = format!("N {n} K {kk}, scales 0x00 and 0x01 included");
-        if n > OVERFLOW_ROW {
-            let (big, bx) = ops.overflow_case();
-            let br = big.reference(&bx.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>())?;
-            let (dbw, dbs, dbx) = (s.memcpy_stod(&big.w)?, s.memcpy_stod(&big.s)?, s.memcpy_stod(&bx)?);
-            unsafe { s.launch_builder(f).arg(&dbw).arg(&dbs).arg(&dbx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
-            let out = to_f32(&s.memcpy_dtov(&dy)?);
-            let e = max_err(&[out[OVERFLOW_ROW]], &[br[OVERFLOW_ROW]]);
-            case += if e <= 1.0 / 64.0 { ", BF16-max activation finite" } else { ", BF16-MAX ACTIVATION WRONG" };
-            err = err.max(e);
+        // One launch on `o` against `x`, read back as f32.
+        let run = |o: &Operands, x: &cudarc::driver::CudaSlice<u16>, dy: &mut cudarc::driver::CudaSlice<u16>| -> Result<Vec<f32>> {
+            let (dw, ds) = (s.memcpy_stod(&o.w)?, s.memcpy_stod(&o.s)?);
+            unsafe { s.launch_builder(f).arg(&dw).arg(&ds).arg(x).arg(&mut *dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+            Ok(to_f32(&s.memcpy_dtov(dy)?))
+        };
+        let mut err = max_err(&run(&ops, &dx, &mut dy)?, &ops.reference(&xf)?);
+        // With a single scale byte, the second edge scale takes a launch of its own.
+        if let Some(sw) = ops.edge_swapped() {
+            err = err.max(max_err(&run(&sw, &dx, &mut dy)?, &sw.reference(&xf)?));
         }
-        drop((dw, ds));
+        let mut case = format!("N {n} K {kk}, scales 0x00 and 0x01 included");
+        for (name, o, px) in ops.probes() {
+            let want = o.reference(&px.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>())?[PROBE_ROW];
+            let got = run(&o, &s.memcpy_stod(&px)?, &mut dy)?[PROBE_ROW];
+            // The BF16 output must be the BF16 rounding of the reference (8 exactly for the second).
+            let ok = got.is_finite() && (got as f64 - want).abs() <= want.abs() / 256.0;
+            case += &format!(", {name} {}", if ok { "ok" } else { "WRONG" });
+            if !ok {
+                err = f64::INFINITY;
+            }
+        }
         let (wb, sb) = (n * kk, n * kk / crate::mx8::BLOCK);
         let us = if self.o.bench {
             // Weights are zero: the time does not depend on them.

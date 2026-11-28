@@ -2,11 +2,23 @@
 
 ### Requirement: MXFP8 GEMVs are checked against an independent reference
 
-Each generated MXFP8 GEMV SHALL be checked on checkpoint-format bytes: E4M3 weights uniform over the non-NaN values and UE8M0 scales over 2^-6 to 2^1, with the bytes 0x00 and 0x01 at fixed positions, against an f64 reference that decodes both with decoders of its own. A second launch SHALL put a BF16-max activation (about 3.39e38) at K 0 with zero elsewhere and give one row weight 448 and scale 2^-120 at K 0; that row's output SHALL be finite and within the tolerance.
+Each generated MXFP8 GEMV SHALL be checked on checkpoint-format bytes: E4M3 weights uniform over the non-NaN values and UE8M0 scales over 2^-6 to 2^1, including the scale bytes 0x00 and 0x01 (in a second launch when there is only one scale byte), against an f64 reference that decodes both with decoders of its own.
 
 #### Scenario: Flash Next MXFP8 GEMVs
 - **WHEN** `verify` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
-- **THEN** `gemv_gdn_in_proj`, `gemv_gdn_out_proj`, `gemv_qsa_in_proj`, `gemv_qsa_o_proj`, `gemv_shared_gate_up` and `gemv_shared_down` pass below 1/64, each reporting its BF16-max row finite
+- **THEN** `gemv_gdn_in_proj`, `gemv_gdn_out_proj`, `gemv_qsa_in_proj`, `gemv_qsa_o_proj`, `gemv_shared_gate_up` and `gemv_shared_down` pass below 1/64
+
+#### Scenario: One scale byte
+- **WHEN** an MXFP8 GEMV has N = 1 and K = 32
+- **THEN** both edge scales are checked, in two launches
+
+### Requirement: MXFP8 GEMVs are probed at both ends of the f32 range
+
+Each generated MXFP8 GEMV SHALL be launched twice more with activations that are zero except at K 0, and row 0 compared: weight 448 with scale 2^-120 against 3.39e38 (BF16 max), and weight 4 with scale 2^127 against 2^-126. Each output SHALL be finite and within 1/256 of the f64 reference.
+
+#### Scenario: Flash Next probes
+- **WHEN** `verify` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
+- **THEN** every MXFP8 GEMV reports both probes ok, including at N = 1 because they use row 0
 
 ### Requirement: MXFP8 GEMVs are timed over at least eight weight copies
 

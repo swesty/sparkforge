@@ -475,10 +475,20 @@ fn hybrid_linears_noted(m: &ModelSpec, h: &Hybrid, f: &Formats, notes: &mut Vec<
     // Projections that read the same input fuse into one GEMV over their stacked rows (in this
     // order) when, in every layer, all of them share one format; otherwise each is its own class.
     // MXFP8 and BF16 rows carry no per-tensor scale, so the stack is a plain concatenation.
+    // Fusing must not cost a member its decode kernel (an NVFP4 member that tiles 64 rows, say, when
+    // the stacked rows do not).
     let fused = |name: &str, layers: &[u32], parts: &[(&str, u32, &str)], notes: &mut Vec<String>| -> Vec<Linear> {
         let same = layers.iter().all(|&l| parts.iter().all(|p| f.layer(l, p.2) == f.layer(l, parts[0].2)));
+        let n: u32 = parts.iter().map(|p| p.1).sum();
+        let kernel = |l: &Linear| fp4_tiles(l) || mx8_rows(l) || l.format == WeightFormat::Bf16;
+        let keeps = layers.iter().map(|&l| f.layer(l, parts[0].2)).all(|fm| {
+            kernel(&lin(name, n, m.hidden, fm, 1)) || !parts.iter().any(|p| kernel(&lin(p.0, p.1, m.hidden, fm, 1)))
+        });
+        if same && !keeps {
+            notes.push(format!("{name}: its {n} stacked rows would lose a decode kernel its members have; they are planned as separate GEMVs"));
+            return parts.iter().flat_map(|p| class(p.0, p.1, m.hidden, layers, p.2, notes)).collect();
+        }
         if same {
-            let n = parts.iter().map(|p| p.1).sum();
             let out = class(name, n, m.hidden, layers, parts[0].2, notes);
             for p in &parts[1..] {
                 f.class(layers, p.2);

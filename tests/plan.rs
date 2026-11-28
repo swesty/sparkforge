@@ -228,6 +228,27 @@ fn a_tied_dense_head_takes_the_resolved_embedding_format() {
 }
 
 #[test]
+fn an_mxfp8_head_with_no_mxfp8_plan_stays_planned() {
+    // codex-review fp:f67e8b1dae7c: hidden 4104 is not whole 32-element scale blocks, so the tied
+    // MXFP8 head has no MXFP8 plan; it must not fall through to the BF16 GEMV, which would read
+    // MXFP8 bytes as BF16.
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap()).unwrap();
+    v["hidden_size"] = 4104.into();
+    v["num_attention_heads"] = 27.into();
+    v["num_key_value_heads"] = 9.into();
+    let mut s = ModelSpec::from_json(&v.to_string(), None).unwrap();
+    s.tie_embeddings = true;
+    s.formats.modules.insert("model.embed_tokens".into(), sparkforge::config::WeightFormat::Mxfp8);
+    s.resolve_modules(["model.embed_tokens.weight", "model.layers.0.self_attn.q_proj.weight"]).unwrap();
+    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+    let head = p.gemv.iter().find(|g| g.linear == "lm_head").unwrap();
+    assert!(!head.mxfp8 && head.smem_bytes == 8208, "{head:?}");
+    let g = codegen::generate(&p);
+    assert_eq!(g.kernels.iter().find(|k| k.entry == "gemv_lm_head").unwrap().status, "planned");
+    assert!(!g.files[0].1.contains("gemv_lm_head("), "no source for the head");
+}
+
+#[test]
 fn a_tile_reads_one_global_scale_only_when_segments_end_on_tile_boundaries() {
     // A kernel's namespace text, from `namespace <entry>_ns {` to its closing brace.
     let ns = |src: &str, e: &str| {
