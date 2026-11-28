@@ -105,7 +105,7 @@ fn flash_next_plans_one_op_per_distinct_kernel() {
     assert_eq!(op("expert_gate_up").format, Some(WeightFormat::Nvfp4));
     assert_eq!((op("hc_down_inject").per_token, op("hc_down_final").per_token, op("hc_up").per_token), (96, 1, 97));
     assert_eq!((op("lm_head").per_token, op("lm_head").format), (1, Some(WeightFormat::Bf16)));
-    for n in ["gdn_recurrence", "gdn_conv1d", "qsa_sparse_attention", "qsa_indexer_score_topk", "ple_ngram_gather", "hc_combine_norm"] {
+    for n in ["gdn_recurrence", "gdn_conv1d", "qsa_sparse_attention", "qsa_indexer_score_topk", "ple_ngram_gather", "hc_down_inject", "hc_up"] {
         op(n);
     }
     // Sparse attention splits are sized for the selected positions, not the whole context.
@@ -130,9 +130,15 @@ fn mxfp8_experts() -> Value {
     v
 }
 
-/// Flash Next's generated GEMVs and MoE layer kernels, in manifest order (without the indexer).
-const FLASH_NEXT_KERNELS: [&str; 11] = ["gemv_gdn_in_proj", "gemv_gdn_out_proj", "gemv_qsa_in_proj", "gemv_qsa_o_proj", "moe_router",
-    "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "silu_mul", "moe_combine"];
+/// Flash Next's HyperConnection mixer kernels, in op order (generated for every hybrid: the planner
+/// refuses quantized HyperConnection weights).
+const HC_KERNELS: [&str; 3] = ["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up"];
+
+/// Flash Next's generated kernels in manifest order (without the indexer): the HyperConnection
+/// mixers, its GEMVs and the MoE layer kernels.
+const FLASH_NEXT_KERNELS: [&str; 14] = ["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_gdn_in_proj", "gemv_gdn_out_proj",
+    "gemv_qsa_in_proj", "gemv_qsa_o_proj", "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down",
+    "silu_mul", "moe_combine"];
 
 /// The QSA indexer's two kernels, generated in place of the `qsa_indexer_score_topk` op.
 const INDEXER: [&str; 2] = ["qsa_index_prep", "qsa_index_select"];
@@ -151,7 +157,7 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     // One manifest entry per op class, except that `router` and `moe_route_topk` are `moe_router`,
     // `silu_mul` and `moe_combine`, and the QSA indexer op is two kernels.
     assert_eq!(g.kernels.len(), p.ops.len() + 2);
-    assert_eq!(generated(&g), (with_indexer(&FLASH_NEXT_KERNELS), 13));
+    assert_eq!(generated(&g), (with_indexer(&FLASH_NEXT_KERNELS), 16));
     let router = g.kernels.iter().find(|k| k.entry == "moe_router").unwrap();
     assert_eq!((router.grid, router.block, router.dyn_smem), ([64, 1, 1], 256, 5120));
     let silu = g.kernels.iter().find(|k| k.entry == "silu_mul").unwrap();
@@ -172,13 +178,20 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     assert!(src.contains("constexpr int GS_STRIDE = 3, X_STRIDE = 640;") && src.contains("constexpr int GS_STRIDE = 3, X_STRIDE = 0;"));
     assert!(src.contains("constexpr int N = 16480, K = 2560, WARPS = 8;"), "{src}");
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
-    assert!(note.contains("the NVFP4 GEMVs gemv_expert_gate_up, gemv_expert_down and the MXFP8 GEMVs gemv_gdn_in_proj, gemv_gdn_out_proj, \
-        gemv_qsa_in_proj, gemv_qsa_o_proj, gemv_shared_gate_up, gemv_shared_down and the MoE kernels moe_router, silu_mul, moe_combine and the QSA indexer kernels qsa_index_prep, \
-        qsa_index_select are generated"), "{note}");
+    assert!(note.contains("the NVFP4 GEMVs gemv_expert_gate_up, gemv_expert_down, the MXFP8 GEMVs gemv_gdn_in_proj, gemv_gdn_out_proj, \
+        gemv_qsa_in_proj, gemv_qsa_o_proj, gemv_shared_gate_up, gemv_shared_down, the MoE kernels moe_router, silu_mul, moe_combine, \
+        the QSA indexer kernels qsa_index_prep, qsa_index_select and the HyperConnection kernels gemv_hc_down_inject, gemv_hc_down_final, \
+        gemv_hc_up are generated"), "{note}");
+    // HyperConnection: down grid (row blocks of 8, 4 streams), up one output per warp.
+    let k = |e: &str| g.kernels.iter().find(|k| k.entry == e).unwrap();
+    assert_eq!((k("gemv_hc_down_inject").grid, k("gemv_hc_down_final").grid, k("gemv_hc_up").grid), ([41, 4, 1], [40, 4, 1], [320, 1, 1]));
+    assert_eq!(k("gemv_hc_down_inject").args.len(), 11);
+    assert!(src.contains("constexpr int N = 324, H = 2560, S = 4, L = 320") && src.contains("constexpr float EPS = 1e-6f;"));
 }
 
 /// The Flash Next config with MXFP8 routed experts and every other entry removed, so no linear has
-/// an NVFP4 or MXFP8 GEMV: routed experts need a grouped kernel and everything else is BF16.
+/// an NVFP4 or MXFP8 GEMV (routed experts need a grouped kernel; everything else is BF16) and only
+/// the HyperConnection kernels are generated.
 fn nothing_generated() -> Value {
     let mut v = mxfp8_experts();
     ql(&mut v).retain(|k, _| k.ends_with(".mlp.experts"));
@@ -236,18 +249,18 @@ fn op_exists(p: &plan::Plan, n: &str) {
 }
 
 #[test]
-fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_nothing() {
-    // MXFP8 experts have no grouped GEMV, so only the MXFP8 projections, the router and the indexer
-    // are generated (no MoE layer composes without the grouped routed GEMVs).
+fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_only_its_mixers() {
+    // MXFP8 experts have no grouped GEMV, so only the mixers, the MXFP8 projections, the router and
+    // the indexer are generated (no MoE layer composes without the grouped routed GEMVs).
     let p = plan_of(&spec_of(&mxfp8_experts()).unwrap());
     let want: Vec<&str> = FLASH_NEXT_KERNELS.iter().copied().filter(|e| !e.starts_with("gemv_expert") && *e != "silu_mul" && *e != "moe_combine").collect();
     assert!(p.moe_layer.is_none());
-    assert_eq!(generated(&codegen::generate(&p)), (with_indexer(&want), 9));
+    assert_eq!(generated(&codegen::generate(&p)), (with_indexer(&want), 12));
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
     let p = plan_of(&spec_of(&nothing_generated()).unwrap());
-    let g = codegen::generate(&p);
-    assert_eq!(generated(&g), (vec![], 0));
-    assert!(p.notes.iter().any(|n| n.contains("every decode op in this plan is planned, not generated")), "{:#?}", p.notes);
+    assert_eq!(generated(&codegen::generate(&p)), (HC_KERNELS.to_vec(), 3));
+    let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
+    assert!(note.contains("the HyperConnection kernels gemv_hc_down_inject, gemv_hc_down_final, gemv_hc_up are generated"), "{note}");
 }
 
 #[test]
@@ -480,8 +493,8 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     let g = codegen::generate(&p);
     // No GDN projections; the 36 former GDN layers' attention projections have no map entry (BF16,
     // the most common format, keeps the plain name), so the 12 MXFP8 ones carry a format suffix.
-    assert_eq!(generated(&g), (with_indexer(&["gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8", "moe_router", "gemv_expert_gate_up", "gemv_expert_down",
-        "gemv_shared_gate_up", "gemv_shared_down", "silu_mul", "moe_combine"]), 11));
+    assert_eq!(generated(&g), (with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
+        "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "silu_mul", "moe_combine"]), 14));
     let mut v = raw();
     v["text_config"].as_object_mut().unwrap().remove("layer_types");
     assert!(format!("{:#}", spec_of(&v).unwrap_err()).contains("missing layer_types"));
@@ -530,8 +543,11 @@ fn formats_the_planner_cannot_honor_are_rejected() {
 
 #[test]
 fn a_planned_only_model_is_refused_before_any_cuda_call() {
-    // `require_generated` is host-only; `verify` calls it before creating the CUDA engine.
-    let g = codegen::generate(&plan_of(&spec_of(&nothing_generated()).unwrap()));
+    // `require_generated` is host-only; `verify` calls it before creating the CUDA engine. Every
+    // valid hybrid now generates its HyperConnection kernels, so the refusal is checked on a
+    // manifest whose entries are all planned.
+    let mut g = codegen::generate(&plan_of(&spec_of(&nothing_generated()).unwrap()));
+    g.kernels.iter_mut().for_each(|k| k.status = "planned");
     let err = format!("{:#}", codegen::require_generated(&g, "Qwen4ExpForConditionalGeneration").unwrap_err());
     assert!(err.contains("Qwen4ExpForConditionalGeneration") && err.contains("no kernels are generated"), "{err}");
     let llama = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();

@@ -1324,6 +1324,151 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 }
 "#;
 
+const HC_DOWN: &str = r#"
+namespace @NS@ {
+constexpr int N = @N@, H = @H@, S = @S@, L = @L@, R = S * H, WARPS = @WARPS@, BLOCKS = (N + WARPS - 1) / WARPS;
+constexpr float EPS = @EPS@;
+constexpr int PER = H / 8 / 32;  // 16-byte weight chunks per lane in one stream's slice of a row
+static_assert(H % 256 == 0 && N >= L && N - L <= S, "HyperConnection down shape");
+}
+// HyperConnection down (fused combine + grouped Gemma RMSNorm + merged down GEMV). CTA (bx, s):
+// stream s's combine comb = bf16(state[s] + 2 sigmoid(inj[s] / S) block) (state alone when block is
+// null), its norm bf16(c * rrms * (1 + w)), and that stream's 2560-wide slice of rows bx*WARPS.. (one
+// per warp; rows past L read Wi, the injection rows). The last CTA of a row block to arrive sums the
+// S stream partials in order, writes y[row] = bf16(sum), and resets its counter. CTAs of row block 0
+// write the combined state and the normalized streams. All pointers 16-byte aligned.
+extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
+@ENTRY@(const bf16* __restrict__ Wd, const bf16* __restrict__ Wi, const bf16* __restrict__ state, const bf16* __restrict__ block,
+    const bf16* __restrict__ inj, const float* __restrict__ nw, bf16* __restrict__ state_out, bf16* __restrict__ norm_out,
+    bf16* __restrict__ y, float* __restrict__ part, unsigned* __restrict__ count) {
+  using namespace @NS@;
+  __shared__ __align__(16) bf16 xn[H];
+  __shared__ float red[WARPS];
+  __shared__ bool last;
+  const int s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int row = blockIdx.x * WARPS + warp;
+  // This warp's whole row slice is loaded before the prologue (evict-first).
+  uint4 wreg[PER];
+  if (row < N) {
+    const uint4* wr = reinterpret_cast<const uint4*>(row < L ? Wd + (size_t)row * R + s * H : Wi + (size_t)(row - L) * R + s * H);
+#pragma unroll
+    for (int i = 0; i < PER; ++i) wreg[i] = __ldcs(wr + lane + 32 * i);
+  }
+  const float g = block ? 2.f / (1.f + __expf(-__bfloat162float(inj[s]) / S)) : 0.f;
+  float ss = 0.f;
+  for (int c = tid; c < H / 8; c += WARPS * 32) {
+    const uint4 sv = reinterpret_cast<const uint4*>(state + s * H)[c];
+    const uint4 bv = block ? reinterpret_cast<const uint4*>(block)[c] : make_uint4(0, 0, 0, 0);
+    const bf16* se = reinterpret_cast<const bf16*>(&sv);
+    const bf16* be = reinterpret_cast<const bf16*>(&bv);
+    __align__(16) bf16 cb[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      cb[j] = __float2bfloat16(__bfloat162float(se[j]) + g * __bfloat162float(be[j]));
+      const float v = __bfloat162float(cb[j]);
+      ss += v * v;
+    }
+    reinterpret_cast<uint4*>(xn)[c] = *reinterpret_cast<const uint4*>(cb);
+    if (blockIdx.x == 0) reinterpret_cast<uint4*>(state_out + s * H)[c] = *reinterpret_cast<const uint4*>(cb);
+  }
+  ss = warp_sum(ss);
+  if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  float tot = 0.f;
+#pragma unroll
+  for (int w = 0; w < WARPS; ++w) tot += red[w];
+  const float rr = rsqrtf(tot / H + EPS);
+  for (int c = tid; c < H / 8; c += WARPS * 32) {
+    __align__(16) bf16 v[8];
+    *reinterpret_cast<uint4*>(v) = reinterpret_cast<const uint4*>(xn)[c];
+    const float4 w0 = reinterpret_cast<const float4*>(nw + s * H)[2 * c], w1 = reinterpret_cast<const float4*>(nw + s * H)[2 * c + 1];
+    const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { const float t = __bfloat162float(v[j]) * rr; v[j] = __float2bfloat16(t + t * wv[j]); }
+    reinterpret_cast<uint4*>(xn)[c] = *reinterpret_cast<const uint4*>(v);
+    if (blockIdx.x == 0) reinterpret_cast<uint4*>(norm_out + s * H)[c] = *reinterpret_cast<const uint4*>(v);
+  }
+  __syncthreads();
+  if (row < N) {
+    float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
+      const uint4 x = reinterpret_cast<const uint4*>(xn)[lane + 32 * i];
+      const bf16* we = reinterpret_cast<const bf16*>(&wreg[i]);
+      const bf16* xe = reinterpret_cast<const bf16*>(&x);
+      float p = 0.f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we[j]), __bfloat162float(xe[j]), p);
+      acc += p;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) part[s * N + row] = acc;
+  }
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) last = atomicAdd(&count[blockIdx.x], 1u) == S - 1;
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  if (lane == 0 && row < N) {
+    float t = 0.f;
+#pragma unroll
+    for (int q = 0; q < S; ++q) t += __ldcg(&part[q * N + row]);
+    y[row] = __float2bfloat16(t);
+  }
+  if (tid == 0) count[blockIdx.x] = 0;
+}
+"#;
+
+const HC_UP: &str = r#"
+namespace @NS@ {
+constexpr int H = @H@, S = @S@, L = @L@, WARPS = @WARPS@;
+static_assert(L % 8 == 0 && L / 8 <= 64 && H % WARPS == 0, "HyperConnection up shape");
+}
+// HyperConnection up (fused scaled SiLU + up GEMV + sigmoid + gated mean). b = bf16((d/S) sigmoid(d/S))
+// for the first L down outputs d; output h (one per warp) is
+// bf16(sum_s sigmoid(bf16(W[s*H + h] . b)) * normed[s*H + h] / S). The gate logits stay in registers.
+extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
+@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ down, const bf16* __restrict__ normed, bf16* __restrict__ out) {
+  using namespace @NS@;
+  __shared__ __align__(16) bf16 xs[L];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int h = blockIdx.x * WARPS + warp;
+  // All S rows' loads first: L/8 16-byte chunks per row, one or two per lane (evict-first).
+  uint4 w0[S], w1[S];
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)(s * H + h) * L);
+    w0[s] = lane < L / 8 ? __ldcs(wr + lane) : make_uint4(0, 0, 0, 0);
+    w1[s] = lane + 32 < L / 8 ? __ldcs(wr + 32 + lane) : make_uint4(0, 0, 0, 0);
+  }
+  for (int i = tid; i < L; i += WARPS * 32) {
+    const float x = __bfloat162float(down[i]) / S;
+    xs[i] = __float2bfloat16(x / (1.f + __expf(-x)));
+  }
+  __syncthreads();
+  const uint4 x0 = lane < L / 8 ? reinterpret_cast<const uint4*>(xs)[lane] : make_uint4(0, 0, 0, 0);
+  const uint4 x1 = lane + 32 < L / 8 ? reinterpret_cast<const uint4*>(xs)[32 + lane] : make_uint4(0, 0, 0, 0);
+  const bf16* xe0 = reinterpret_cast<const bf16*>(&x0);
+  const bf16* xe1 = reinterpret_cast<const bf16*>(&x1);
+  float acc = 0.f;
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    const bf16* we0 = reinterpret_cast<const bf16*>(&w0[s]);
+    const bf16* we1 = reinterpret_cast<const bf16*>(&w1[s]);
+    float p = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we0[j]), __bfloat162float(xe0[j]), p);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we1[j]), __bfloat162float(xe1[j]), p);
+    p = warp_sum(p);
+    const float logit = __bfloat162float(__float2bfloat16(p));
+    acc += __bfloat162float(normed[s * H + h]) / (1.f + __expf(-logit));
+  }
+  if (lane == 0) out[h] = __float2bfloat16(acc / S);
+}
+"#;
+
 const GEMV: &str = r#"
 namespace @NS@ {
 constexpr int N = @N@, K = @K@, WARPS = @WARPS@, RPW = @RPW@;
@@ -1553,6 +1698,24 @@ fn fp4_entry(entry: String, f: &crate::plan::Fp4Gemv) -> KernelEntry {
     KernelEntry { entry, file: "model.cu".into(), grid: f.grid, block: crate::plan::FP4_WARPS * 32, dyn_smem: 0, status: "generated", args: FP4_ARGS.to_vec() }
 }
 
+/// Arguments of the HyperConnection down and up kernels, in launch order.
+pub const HC_DOWN_ARGS: [&str; 11] = ["W_down", "W_inject", "state", "block_output", "injection", "norm_weight", "state_out", "normalized", "y", "partial", "count"];
+pub const HC_UP_ARGS: [&str; 4] = ["W_up", "down", "normalized", "out"];
+
+fn hc_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, eps: f64) -> String {
+    let common = [("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("H", hc.hidden.to_string()), ("S", hc.streams.to_string()),
+        ("L", hc.lowrank.to_string()), ("WARPS", g.warps_per_block.to_string())];
+    match hc.kind {
+        "down" => fill(HC_DOWN, &[common.as_slice(), &[("N", g.n.to_string()), ("EPS", format!("{eps:e}f"))]].concat()),
+        _ => fill(HC_UP, &common),
+    }
+}
+
+fn hc_entry(entry: String, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv) -> KernelEntry {
+    let args = if hc.kind == "down" { HC_DOWN_ARGS.to_vec() } else { HC_UP_ARGS.to_vec() };
+    KernelEntry { entry, file: "model.cu".into(), grid: hc.grid, block: g.warps_per_block * 32, dyn_smem: 0, status: "generated", args }
+}
+
 /// Arguments of every generated MXFP8 GEMV, in launch order.
 pub const MX8_ARGS: [&str; 4] = ["W", "S", "x", "y"];
 
@@ -1716,6 +1879,12 @@ pub fn generate(p: &Plan) -> Generated {
                 if !std::mem::replace(&mut helpers, true) { src += FP4_HELPERS; }
                 src += &fp4_source(&entry, g, f);
                 kernels.push(fp4_entry(entry, f));
+                continue;
+            }
+            if let Some((g, hc)) = gemv.and_then(|g| g.hc.as_ref().map(|h| (g, h))) {
+                let entry = format!("gemv_{}", g.linear);
+                src += &hc_source(&entry, g, hc, m.rms_eps);
+                kernels.push(hc_entry(entry, g, hc));
                 continue;
             }
             if let Some(g) = gemv.filter(|g| g.mxfp8 && g.smem_bytes <= p.target.smem_per_block_optin) {
