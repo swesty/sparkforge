@@ -885,7 +885,7 @@ impl Ctx<'_> {
     /// `--bench` its timing over at least `mx8::BENCH_MIN_COPIES` rotated weight copies.
     fn mx8_gemv(&mut self, entry: &str, gp: &crate::plan::GemvPlan, k: &KernelEntry, f: &CudaFunction) -> Result<()> {
         use crate::mx8::{bench_copies, Operands, PROBE_ROW};
-        let s = self.e.stream.clone();
+        let s = self.e.stream().clone();
         let (n, kk) = (gp.n as usize, gp.k as usize);
         let ops = Operands::random(n, kk, &mut crate::fp4::Rng(self.rng.next_u64() | 1))?;
         let x = self.rng.bf16(kk);
