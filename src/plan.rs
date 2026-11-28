@@ -200,7 +200,9 @@ pub struct GdnPlan {
     /// `gdn_recurrence`: one CTA per value head, `warps` warps each.
     pub ctas: u32,
     pub warps: u32,
-    /// The output gate of the gated RMSNorm (`output_gate_type`): `sigmoid` or `silu`.
+    /// The output gate of the gated RMSNorm (`output_gate_type`). Always `sigmoid`: the config
+    /// parser rejects any other `output_gate_type`, so a hybrid model with another gate never
+    /// reaches the planner.
     pub gate: &'static str,
     /// FP32 recurrent state and BF16 conv state of one layer.
     pub state_bytes: u64,

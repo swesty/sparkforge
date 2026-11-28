@@ -40,6 +40,10 @@ impl Shape {
     pub fn qkv(&self) -> usize { 2 * self.qk() + self.vd() }
     /// Rows of the fused input projection: q, k, v, z, a, b.
     pub fn in_rows(&self) -> usize { self.qkv() + self.vd() + 2 * self.value_heads }
+    /// Elements between input rows packed back to back: `in_rows` rounded up to 8 BF16 values, so
+    /// every row starts 16-byte aligned as `gdn_recurrence` requires (`in_rows` is odd-times-2 for
+    /// an odd number of value heads, e.g. 1,030 for one key head and three value heads of 128).
+    pub fn in_stride(&self) -> usize { self.in_rows().next_multiple_of(8) }
     /// FP32 state elements: `[HV][DV][DK]`.
     pub fn state_len(&self) -> usize { self.value_heads * self.value_head_dim * self.key_head_dim }
 }
@@ -83,6 +87,16 @@ pub fn random_input(s: &Shape, rng: &mut Rng) -> Vec<u16> {
 pub struct Step {
     pub o: Vec<f64>,
     pub y: Vec<f64>,
+}
+
+/// The error `verify` reports for `gdn_recurrence`: the largest output error and every sampled
+/// state drift (a bad early sample fails the check even if later steps decay it away), or infinity
+/// when the step that wrote a second slot changed its source.
+pub fn recurrence_err(output: f64, drift: &[f64], source_untouched: bool) -> f64 {
+    if !source_untouched || drift.is_empty() {
+        return f64::INFINITY;
+    }
+    std::iter::once(output).chain(drift.iter().copied()).fold(0.0, |a: f64, e| if e.is_nan() { f64::INFINITY } else { a.max(e) })
 }
 
 /// One recurrence step in f64 on `state` (`[HV][DV][DK]`, updated in place) for the input row

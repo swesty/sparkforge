@@ -1399,10 +1399,12 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   const float xa = __bfloat162float(in[QKV + VD + hv]) + __bfloat162float(dt_bias[hv]);
   const float e = __expf(-__expf(__bfloat162float(A_log[hv])) * (xa <= 20.f ? log1pf(__expf(xa)) : xa));
   const float beta = 1.f / (1.f + __expf(-__bfloat162float(in[QKV + VD + HV + hv])));
-  // h k and h q of the old state; then o = (e h + d k) q = e (h q) + d (k q).
+  // Decay first, as the reference does (the undecayed h k can exceed FP32 when e h does not); then
+  // a = (e h) k, c = (e h) q, and o = (e h + d k) q = c + d (k q).
   float a[ROWS], c[ROWS];
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) {
+    hs[r].x *= e; hs[r].y *= e; hs[r].z *= e; hs[r].w *= e;
     a[r] = hs[r].x * k[0] + hs[r].y * k[1] + hs[r].z * k[2] + hs[r].w * k[3];
     c[r] = hs[r].x * q[0] + hs[r].y * q[1] + hs[r].z * q[2] + hs[r].w * q[3];
   }
@@ -1414,9 +1416,9 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   float ob[ROWS], ss = 0.f;
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) {
-    const float d = beta * (__bfloat162float(in[2 * QK + hv * DV + row0 + r]) - e * a[r]);
-    __stcs(ho + r * (DK / 4), make_float4(e * hs[r].x + d * k[0], e * hs[r].y + d * k[1], e * hs[r].z + d * k[2], e * hs[r].w + d * k[3]));
-    ob[r] = __bfloat162float(__float2bfloat16(e * c[r] + d * kq));
+    const float d = beta * (__bfloat162float(in[2 * QK + hv * DV + row0 + r]) - a[r]);
+    __stcs(ho + r * (DK / 4), make_float4(hs[r].x + d * k[0], hs[r].y + d * k[1], hs[r].z + d * k[2], hs[r].w + d * k[3]));
+    ob[r] = __bfloat162float(__float2bfloat16(c[r] + d * kq));
     ss += ob[r] * ob[r];
   }
   if (lane == 0) red[warp] = ss;

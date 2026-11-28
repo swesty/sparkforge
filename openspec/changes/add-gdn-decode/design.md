@@ -23,7 +23,7 @@ The L2 norm needs all 128 rows of a head, which span 16 CTAs of the GEMV. The re
 
 Each warp owns 8 rows of its head's state, and each lane holds 4 consecutive key dimensions of each row (one 16-byte load per row). All 8 loads are issued before any arithmetic, which puts 64 KB in flight per SM.
 
-The kernel computes both dot products of the old state (`h k` and `h q`) in one pass, with interleaved warp reductions. It then uses `o = e (h q) + d (k q)`, so it never reduces the new state.
+The kernel first decays its slice of the state (`e h`, in registers), then computes both dot products of the decayed state (`(e h) k` and `(e h) q`) in one pass, with interleaved warp reductions. It then uses `o = (e h) q + d (k q)`, so it never reduces the new state. Decaying first follows the reference's order and keeps the reductions finite whenever `e h` is: reducing the undecayed state would overflow FP32 for a state near 2^126 that a strong decay brings back into range. `verify` runs that case.
 
 The 48 heads fill the 48 SMs once. In the prototype, 8, 16 and 32 warps all measured 29.4–30.9 µs; 16 warps uses 64 registers with no spills. The gated norm reduces the 128 BF16-rounded outputs through shared memory.
 

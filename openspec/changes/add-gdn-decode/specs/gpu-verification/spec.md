@@ -8,6 +8,18 @@
 - **WHEN** `verify` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
 - **THEN** both GDN kernels pass below 1/64, the conv state shift is exact, and the drift after 1,000 steps is reported
 
+### Requirement: The GDN recurrence check cannot pass on a partial or misaligned run
+
+Every sampled state drift SHALL count toward the `gdn_recurrence` pass, not only the last. Each step's input row SHALL be packed 16-byte aligned. One extra step SHALL start from a state of 2^126 under a strong decay (`a = 64`), and its output and state SHALL stay finite and match the reference.
+
+#### Scenario: An early state error fails the check
+- **WHEN** the drift after step 1 exceeds 1/64 but the outputs and the drift after step 1,000 are within it
+- **THEN** the `gdn_recurrence` row fails
+
+#### Scenario: A state near the FP32 limit
+- **WHEN** the extra step starts from a state of 2^126 with `a = 64`
+- **THEN** the output and the state are finite and within 1/64 of the reference
+
 ### Requirement: The GDN recurrence is timed against 35 µs
 
 With `--bench`, `gdn_recurrence` SHALL be timed in place over max(8, ceil(3 x L2 / state bytes)) rotated states, and its row SHALL state the 35 µs budget per layer.

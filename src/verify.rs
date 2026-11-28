@@ -89,6 +89,13 @@ fn to_f32(v: &[u16]) -> Vec<f32> {
     v.iter().map(|&h| bf2f(h)).collect()
 }
 
+/// A GPU state's drift from the f64 reference: the largest |GPU - f64| over the largest |f64|
+/// (infinite if any GPU element is not finite).
+fn state_drift(gpu: &[f32], r: &[f64]) -> f64 {
+    let amax = r.iter().fold(0f64, |a, &b| a.max(b.abs())).max(1e-30);
+    gpu.iter().zip(r).map(|(&a, &b)| if a.is_finite() { (a as f64 - b).abs() } else { f64::INFINITY }).fold(0.0, f64::max) / amax
+}
+
 struct Ctx<'a> {
     p: &'a Plan,
     g: &'a Generated,
@@ -1021,8 +1028,11 @@ impl Ctx<'_> {
 
     /// `gdn_recurrence` over `GDN_STEPS` steps against the f64 reference (`gdn::step`), with random
     /// inputs each step: every step's output, and the state's drift (largest |GPU - f64| over the
-    /// largest |f64|) after steps 1, 10, 100 and the last. Step 1 writes a second slot, whose source
-    /// must stay untouched; later steps run in place. With `--bench`, timed over rotated states.
+    /// largest |f64|) after steps 1, 10, 100 and the last, every sample counting. Step 1 writes a
+    /// second slot, whose source must stay untouched; later steps run in place. The inputs are packed
+    /// at `Shape::in_stride` so each step's row is 16-byte aligned. One more launch starts from a
+    /// state of 2^126 under a strong decay, which stays finite only if the decay comes before the
+    /// reductions. With `--bench`, timed over rotated states.
     fn gdn_recurrence(&mut self) -> Result<()> {
         use cudarc::driver::DevicePtr;
         let Some(d) = self.p.gdn.clone() else { return Ok(()) };
@@ -1030,10 +1040,14 @@ impl Ctx<'_> {
         let s = self.e.stream().clone();
         let sh = crate::gdn::Shape { key_heads: d.key_heads as usize, value_heads: d.value_heads as usize, key_head_dim: d.key_head_dim as usize,
             value_head_dim: d.value_head_dim as usize };
-        let (rows, vd, sl, eps) = (sh.in_rows(), sh.vd(), sh.state_len(), self.p.model.rms_eps);
+        let (rows, stride, vd, sl, eps) = (sh.in_rows(), sh.in_stride(), sh.vd(), sh.state_len(), self.p.model.rms_eps);
         let mut rng = crate::fp4::Rng(self.rng.next_u64() | 1);
         let par = crate::gdn::Params::random(&sh, &mut rng);
-        let inputs: Vec<u16> = (0..GDN_STEPS).flat_map(|_| crate::gdn::random_input(&sh, &mut rng)).collect();
+        let inputs: Vec<u16> = (0..GDN_STEPS).flat_map(|_| {
+            let mut v = crate::gdn::random_input(&sh, &mut rng);
+            v.resize(stride, 0);
+            v
+        }).collect();
         let h0: Vec<f32> = (0..sl).map(|_| ((rng.next() >> 40) as f64 / (1u64 << 24) as f64 * 0.2 - 0.1) as f32).collect();
         let (din, dal, ddt, dnw) = (s.memcpy_stod(&inputs)?, s.memcpy_stod(&par.a_log)?, s.memcpy_stod(&par.dt_bias)?, s.memcpy_stod(&par.norm)?);
         let (sa, sb) = (s.memcpy_stod(&h0)?, s.alloc_zeros::<f32>(sl)?);
@@ -1043,25 +1057,40 @@ impl Ctx<'_> {
         let (mut yerr, mut drift, mut slot_ok) = (0f64, vec![], true);
         for t in 0..GDN_STEPS {
             let (src, dst) = if t == 0 { (pa, pb) } else { (pb, pb) };
-            let x = din.slice(t * rows..(t + 1) * rows);
+            let x = din.slice(t * stride..t * stride + rows);
             let mut y = dy.slice_mut(t * vd..(t + 1) * vd);
             unsafe { s.launch_builder(f).arg(&x).arg(&dal).arg(&ddt).arg(&dnw).arg(&src).arg(&dst).arg(&mut y).launch(cfg(k.grid, k.block, k.dyn_smem))? };
-            let want = crate::gdn::step(&sh, &par, &mut href, &inputs[t * rows..(t + 1) * rows], eps)?;
+            let want = crate::gdn::step(&sh, &par, &mut href, &inputs[t * stride..t * stride + rows], eps)?;
             if t == 0 {
                 slot_ok = s.memcpy_dtov(&sa)? == h0;
             }
             if [0, 9, 99, GDN_STEPS - 1].contains(&t) {
-                let g = s.memcpy_dtov(&sb)?;
-                let amax = href.iter().fold(0f64, |a, &b| a.max(b.abs())).max(1e-30);
-                let dmax = g.iter().zip(&href).map(|(&a, &b)| if a.is_finite() { (a as f64 - b).abs() } else { f64::INFINITY }).fold(0.0, f64::max);
-                drift.push((t + 1, dmax / amax));
+                drift.push((t + 1, state_drift(&s.memcpy_dtov(&sb)?, &href)));
             }
             yerr = yerr.max(max_err(&to_f32(&s.memcpy_dtov(&y)?), &want.y));
         }
-        let last = drift.last().map_or(f64::INFINITY, |d| d.1);
-        let err = if slot_ok { yerr.max(last) } else { f64::INFINITY };
-        let mut case = format!("{} value heads, {GDN_STEPS} steps: output {yerr:.1e}, state drift {}; second slot {}", d.value_heads,
-            drift.iter().map(|(t, e)| format!("{e:.1e} at {t}")).collect::<Vec<_>>().join(", "), if slot_ok { "ok" } else { "WRONG" });
+        // A state of 2^126 with q and k all ones, v = b = z = 0, A_log = dt_bias = 0 and a = 64
+        // (exp(g) = e^-64): the undecayed h k is about 2^129.5, past FP32, while e h k is about 1.5e11.
+        let (big_y, big_drift) = {
+            let one = crate::hc::f2bf(1.0);
+            let mut x = vec![0u16; stride];
+            x[..2 * sh.qk()].fill(one);
+            x[sh.qkv() + vd..sh.qkv() + vd + sh.value_heads].fill(crate::hc::f2bf(64.0));
+            let pz = crate::gdn::Params { a_log: vec![0; sh.value_heads], dt_bias: vec![0; sh.value_heads], norm: vec![one; sh.value_head_dim] };
+            let mut hr = vec![2f64.powi(126); sl];
+            let want = crate::gdn::step(&sh, &pz, &mut hr, &x[..rows], eps)?;
+            let (dx, dal0, ddt0, dnw1) = (s.memcpy_stod(&x)?, s.memcpy_stod(&pz.a_log)?, s.memcpy_stod(&pz.dt_bias)?, s.memcpy_stod(&pz.norm)?);
+            let st = s.memcpy_stod(&vec![2f32.powi(126); sl])?;
+            let p = st.device_ptr(&s).0;
+            let mut y = s.alloc_zeros::<u16>(vd)?;
+            unsafe { s.launch_builder(f).arg(&dx).arg(&dal0).arg(&ddt0).arg(&dnw1).arg(&p).arg(&p).arg(&mut y).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+            (max_err(&to_f32(&s.memcpy_dtov(&y)?), &want.y), state_drift(&s.memcpy_dtov(&st)?, &hr))
+        };
+        let samples: Vec<f64> = drift.iter().map(|d| d.1).chain([big_drift]).collect();
+        let err = crate::gdn::recurrence_err(yerr.max(big_y), &samples, slot_ok);
+        let mut case = format!("{} value heads, {GDN_STEPS} steps: output {yerr:.1e}, state drift {}; second slot {}; 2^126 state: output {big_y:.1e}, \
+            drift {big_drift:.1e}", d.value_heads, drift.iter().map(|(t, e)| format!("{e:.1e} at {t}")).collect::<Vec<_>>().join(", "),
+            if slot_ok { "ok" } else { "WRONG" });
         let bytes = 2.0 * d.state_bytes as f64;
         let us = if self.o.bench {
             let copies = crate::mx8::bench_copies(d.state_bytes as usize, self.p.target.l2_bytes as usize);

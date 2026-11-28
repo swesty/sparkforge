@@ -2,7 +2,7 @@
 //! in `sparkforge verify` on a GB10.
 use serde_json::Value;
 use sparkforge::fp4::Rng;
-use sparkforge::gdn::{conv_step, random_input, step, Params, Shape};
+use sparkforge::gdn::{conv_step, random_input, recurrence_err, step, Params, Shape};
 use sparkforge::hc::{bf16_round, bf2f, f2bf};
 use sparkforge::{codegen, config::ModelSpec, plan, target::GB10};
 
@@ -117,4 +117,69 @@ fn gated_deltanet_shapes_the_kernels_do_not_cover_stay_planned() {
     let mut v = raw();
     v["quantization_config"]["quantized_layers"].as_object_mut().unwrap().remove("model.language_model.layers.0.linear_attn.in_proj_qkv");
     assert!(plan_of(&v).gdn.is_none());
+}
+
+#[test]
+fn packed_inputs_start_16_byte_aligned() {
+    // One key head and three value heads of 128: 1,030 rows, whose second packed row would start
+    // 2,060 bytes in, breaking the kernel's 8-byte q and k loads.
+    let odd = Shape { key_heads: 1, value_heads: 3, key_head_dim: 128, value_head_dim: 128 };
+    assert_eq!((odd.in_rows(), odd.in_stride()), (1030, 1032));
+    let flash = Shape { key_heads: 16, value_heads: 48, key_head_dim: 128, value_head_dim: 128 };
+    assert_eq!((flash.in_rows(), flash.in_stride()), (16480, 16480));
+    for s in [odd, flash, SMALL] {
+        assert!(s.in_stride() >= s.in_rows() && (s.in_stride() * 2).is_multiple_of(16));
+    }
+}
+
+#[test]
+fn every_state_drift_sample_counts() {
+    let tol = 1.0 / 64.0;
+    // A bad first out-of-place step fails even when later steps decay the error away.
+    assert!(recurrence_err(1e-3, &[0.02, 1e-6, 1e-6, 1e-6], true) > tol);
+    assert_eq!(recurrence_err(1e-3, &[1e-7, 2e-7, 1e-6, 2e-6], true), 1e-3);
+    assert_eq!(recurrence_err(1e-3, &[1e-7], false), f64::INFINITY, "the second slot's source was written");
+    assert_eq!(recurrence_err(1e-3, &[1e-7, f64::NAN], true), f64::INFINITY);
+    assert_eq!(recurrence_err(f64::NAN, &[1e-7], true), f64::INFINITY);
+    assert_eq!(recurrence_err(1e-3, &[], true), f64::INFINITY, "no samples is not a pass");
+}
+
+#[test]
+fn a_state_near_the_fp32_limit_stays_finite_when_the_decay_comes_first() {
+    // The verify case: h = 2^126, q = k = 1, v = b = z = 0, A_log = dt_bias = 0, a = 64.
+    let s = Shape { key_heads: 1, value_heads: 1, key_head_dim: 128, value_head_dim: 16 };
+    let one = f2bf(1.0);
+    let mut x = vec![0u16; s.in_rows()];
+    x[..2 * s.qk()].fill(one);
+    x[s.qkv() + s.vd()] = f2bf(64.0);
+    let par = Params { a_log: vec![0], dt_bias: vec![0], norm: vec![one; 16] };
+    let mut h = vec![2f64.powi(126); s.state_len()];
+    assert!((2f64.powi(126) * 128.0 / 128f64.sqrt()) as f32 == f32::INFINITY, "the undecayed h k overflows FP32");
+    let out = step(&s, &par, &mut h, &x, 1e-6).unwrap();
+    assert!(h.iter().all(|&v| (v as f32).is_finite() && v > 0.0) && out.y.iter().all(|v| v.is_finite()));
+    // e h = 2^126 e^-64 everywhere; beta = 1/2: h' = e h (1 - k.k / 2), with k.k = 128 / (128 + 1e-6)
+    // (the L2 eps sits inside the root), so about half of e h.
+    let (eh, kk) = (2f64.powi(126) * (-64f64).exp(), 128.0 / (128.0 + 1e-6));
+    let want = eh * (1.0 - kk / 2.0);
+    assert!(h.iter().all(|&v| (v - want).abs() <= 1e-12 * want), "{} vs {want}", h[0]);
+}
+
+#[test]
+fn the_recurrence_kernel_decays_the_state_before_its_reductions() {
+    let g = codegen::generate(&plan_of(&raw()));
+    let all: String = g.files.iter().map(|(_, s)| s.as_str()).collect();
+    let src = &all[all.find("gdn_recurrence(const bf16*").expect("the recurrence kernel")..];
+    let src = &src[..src.find("\n}\n").unwrap()];
+    let (decay, reduce) = (src.find("hs[r].x *= e").expect("decay"), src.find("a[r] = hs[r].x * k[0]").expect("reduction"));
+    assert!(decay < reduce);
+    assert!(!src.contains("e * a[r]") && !src.contains("e * c[r]"), "nothing decays after the reduction");
+}
+
+#[test]
+fn hybrid_configs_with_another_output_gate_are_rejected() {
+    // GdnPlan::gate is always sigmoid because the parser stops any other gate before planning.
+    let mut v = raw();
+    v["text_config"]["output_gate_type"] = "silu".into();
+    let e = ModelSpec::from_json(&v.to_string(), None).unwrap_err();
+    assert!(format!("{e:#}").contains("output_gate_type \"silu\" is not supported"), "{e:#}");
 }
