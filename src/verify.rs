@@ -1667,9 +1667,13 @@ impl Ctx<'_> {
                 } else { None };
                 self.push("moe layer", format!("BF16 fused, experts {gids:?}: act {ea:.1e}, out {ey:.1e}, 3 launches"), ea.max(ey), us, (topk * (gu_len + d_len) * 2 + e * h * 2) as f64);
             }
-            MoePath::Composed => {
+            MoePath::Composed | MoePath::MixedFused => {
                 use crate::{fp4, mx8};
-                let names = ["gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "silu_mul", "moe_combine"];
+                let names: &[&str] = if l.path == MoePath::Composed {
+                    &["gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "silu_mul", "moe_combine"]
+                } else {
+                    &["moe_mixed_gate_up", "moe_mixed_down"]
+                };
                 let found: Vec<_> = names.iter().map(|n| kernel(self.g, self.e, n)).collect();
                 if found.iter().any(|k| k.is_none()) { return Ok(()); }
                 let k: Vec<_> = found.into_iter().map(|k| k.expect("checked")).collect();
@@ -1702,6 +1706,87 @@ impl Ctx<'_> {
                 let gate: Vec<u16> = self.rng.bf16(h).iter().map(|&v| f2bf(bf2f(v) / 32.0)).collect();
                 let dgate = s.memcpy_stod(&gate)?;
                 use cudarc::driver::CudaSlice;
+                if l.path == MoePath::MixedFused {
+                    let f = l.mixed.clone().expect("a MixedFused layer carries its F9 geometry");
+                    struct Mixed { logits: CudaSlice<f32>, counter: CudaSlice<u32>, ids: CudaSlice<i32>, weights: CudaSlice<f32>, act: CudaSlice<u16>, sg: CudaSlice<f32>,
+                        out: CudaSlice<u16>, part1: CudaSlice<u8>, cnt1: CudaSlice<u32>, part2: CudaSlice<u8>, cnt2: CudaSlice<u32> }
+                    let words = |bytes: u64| (bytes as usize / 4).max(1);
+                    let mut b = Mixed { logits, counter, ids, weights, act: s.alloc_zeros(slots * inter)?, sg: s.alloc_zeros(1)?, out: s.alloc_zeros(h)?,
+                        part1: s.alloc_zeros((f.gu_workspace_bytes as usize).max(4))?, cnt1: s.alloc_zeros(words(f.gu_counter_bytes))?,
+                        part2: s.alloc_zeros((f.dn_workspace_bytes as usize).max(4))?, cnt2: s.alloc_zeros(words(f.dn_counter_bytes))? };
+                    // With these operands the shared expert's output is far larger than the routed
+                    // experts', so a whole-tensor error would hide routed mistakes: activations are
+                    // scored per slot group, and the output is also checked with the shared gate
+                    // driven to sigmoid 0 (g = -x: x . g is about -850, and __expf(850) is inf), where
+                    // it is the routed sum alone.
+                    let gate_off: Vec<u16> = x.iter().map(|&v| v ^ 0x8000).collect();
+                    let dgate_off = s.memcpy_stod(&gate_off)?;
+                    let layer_with = |b: &mut Mixed, dg: &CudaSlice<u16>| -> Result<()> {
+                        route(&mut b.logits, &mut b.counter, &mut b.ids, &mut b.weights)?;
+                        let (ka, kb) = (&k[0], &k[1]);
+                        unsafe {
+                            s.launch_builder(ka.1).arg(&w1).arg(&sf1).arg(&gs1).arg(&b.ids).arg(&dx).arg(&mw1).arg(&ms1).arg(dg).arg(&mut b.act).arg(&mut b.sg)
+                                .arg(&mut b.part1).arg(&mut b.cnt1).launch(cfg(ka.0.grid, ka.0.block, ka.0.dyn_smem))?;
+                            s.launch_builder(kb.1).arg(&w2).arg(&sf2).arg(&gs2).arg(&b.ids).arg(&b.weights).arg(&b.act).arg(&mw2).arg(&ms2).arg(&b.sg)
+                                .arg(&mut b.out).arg(&mut b.part2).arg(&mut b.cnt2).launch(cfg(kb.0.grid, kb.0.block, kb.0.dyn_smem))?;
+                        }
+                        Ok(())
+                    };
+                    let layer = |b: &mut Mixed| layer_with(b, &dgate);
+                    // Every counter must be back at 0 after a launch: the last arrival of each tile
+                    // (or tile pair) resets its own, so a skipped reset shows here and in the next launch.
+                    let counters_clear = |b: &Mixed| -> Result<bool> {
+                        Ok(s.memcpy_dtov(&b.cnt1)?.iter().chain(s.memcpy_dtov(&b.cnt2)?.iter()).all(|&c| c == 0))
+                    };
+                    layer(&mut b)?;
+                    let (raw_act, raw_out, gsg) = (s.memcpy_dtov(&b.act)?, s.memcpy_dtov(&b.out)?, s.memcpy_dtov(&b.sg)?[0] as f64);
+                    let mut clear = counters_clear(&b)?;
+                    // The repeat launch writes over sentinels (NaN): it must write every activation
+                    // and output again, bitwise the same (every reduce sums in a fixed order).
+                    s.memcpy_htod(&vec![0xffffu16; slots * inter], &mut b.act)?;
+                    s.memcpy_htod(&vec![0xffffu16; h], &mut b.out)?;
+                    layer(&mut b)?;
+                    let repeat = s.memcpy_dtov(&b.act)? == raw_act && s.memcpy_dtov(&b.out)? == raw_out;
+                    clear &= counters_clear(&b)?;
+                    let (gact, gout) = (to_f64(&raw_act), raw_out.clone());
+                    let local: Vec<u32> = (0..topk as u32).collect();
+                    // Activations from f64 gate/up sums of x (the f32 sums are not rounded on the GPU).
+                    let mut gu_ref = o1.reference(&f1, &local, &xf)?;
+                    gu_ref.extend(m1.reference(&xf)?);
+                    let act_ref: Vec<f64> = (0..slots).flat_map(|si| { let g = &gu_ref; (0..inter).map(move |rr| silu(g[si * 2 * inter + rr], g[si * 2 * inter + inter + rr])) }).collect();
+                    // The output from f64 down rows of the GPU's activations.
+                    let mut dn_ref = o2.reference(&f2, &local, &gact[..topk * inter])?;
+                    dn_ref.extend(m2.reference(&gact[topk * inter..])?);
+                    let gdot: f64 = xf.iter().zip(&gate).map(|(a, &b)| a * bf2f(b) as f64).sum();
+                    let sig = moe::sigmoid(gdot);
+                    let out_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| gw[si] * dn_ref[si * h + hh]).sum::<f64>() + sig * dn_ref[topk * h + hh]).collect();
+                    let (ra, sa) = (topk * inter, &to_f32(&raw_act));
+                    let ea = max_err_scaled(&sa[..ra], &act_ref[..ra]).max(max_err_scaled(&sa[ra..], &act_ref[ra..]));
+                    let (eo, es) = (max_err_scaled(&to_f32(&gout), &out_ref), (gsg - sig).abs() / sig.abs().max(1e-30));
+                    // Routed only: the same experts and activations, the shared gate at 0.
+                    layer_with(&mut b, &dgate_off)?;
+                    let (off_act, off_out, off_sg) = (s.memcpy_dtov(&b.act)?, s.memcpy_dtov(&b.out)?, s.memcpy_dtov(&b.sg)?[0]);
+                    clear &= counters_clear(&b)?;
+                    let routed_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| gw[si] * dn_ref[si * h + hh]).sum::<f64>()).collect();
+                    let er = if off_act == raw_act && off_sg == 0.0 { max_err_scaled(&to_f32(&off_out), &routed_ref) } else { f64::INFINITY };
+                    // With --bench the output is set to sentinels first; after the timed launches
+                    // (outside the timed region) the counters must be clear and the output the same.
+                    let mut timed = true;
+                    let us = if self.o.bench {
+                        s.memcpy_htod(&vec![0xffffu16; h], &mut b.out)?;
+                        let t = time_us(&s, 30, |_| layer(&mut b))?;
+                        timed = counters_clear(&b)? && s.memcpy_dtov(&b.out)? == raw_out;
+                        Some(t)
+                    } else { None };
+                    let bytes = topk * (o1.n * o1.k * 9 / 16 + o2.n * o2.k * 9 / 16) + m1.w.len() + m1.s.len() + m2.w.len() + m2.s.len() + e * h * 2 + h * 2;
+                    let ok = repeat && clear && timed;
+                    let flags = if !repeat { "REPEAT LAUNCH DIFFERS" } else if !clear { "COUNTER NOT RESET" } else if !timed { "TIMED LAUNCHES LEFT A WRONG COUNTER OR OUTPUT" }
+                        else { "repeat bitwise, counters reset" };
+                    self.push("moe layer", format!("F9 mixed, experts {gids:?}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), {flags}, 3 launches \
+                        (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits)", f.gu_routed_ctas, f.gu_shared_ctas, f.gu_splits, f.dn_routed_ctas, f.dn_shared_ctas, f.dn_splits),
+                        if ok { ea.max(eo).max(es).max(er) } else { f64::INFINITY }, us, bytes as f64);
+                    return Ok(());
+                }
                 struct Bufs { logits: CudaSlice<f32>, counter: CudaSlice<u32>, ids: CudaSlice<i32>, weights: CudaSlice<f32>, gu: CudaSlice<u16>, act: CudaSlice<u16>,
                     dn: CudaSlice<u16>, out: CudaSlice<u16>, part1: CudaSlice<u8>, cnt1: CudaSlice<u8>, part2: CudaSlice<u8>, cnt2: CudaSlice<u8> }
                 let mut b = Bufs { logits, counter, ids, weights, gu: s.alloc_zeros(slots * 2 * inter)?, act: s.alloc_zeros(slots * inter)?, dn: s.alloc_zeros(slots * h)?,

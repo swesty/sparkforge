@@ -1024,6 +1024,269 @@ moe_combine(const bf16* __restrict__ y, const float* __restrict__ weights, const
 }
 "#;
 
+const MOE_MIXED: &str = r#"
+namespace moe_mixed_ns {
+// Fusion F9: an MoE layer of NVFP4 routed experts and an MXFP8 shared expert of the same width, in
+// two launches after `moe_router`. Each launch's grid holds the routed warps first (blockIdx.x <
+// *_RCTAS; one NVFP4 64-row tile, or (gate, up) tile pair, of one slot and K split each, in
+// GEMV_FP4's lane layout) and the shared expert's warps after them (MXFP8, `mx8_dot`), so the
+// format of a CTA is fixed by its blockIdx range.
+constexpr int H = @H@, I = @I@, TOPK = @TOPK@, WARPS = 8, THREADS = WARPS * 32;
+constexpr int GU_SPLITS = @GU_SPLITS@, GU_KTPS = @GU_KTPS@, GU_RCTAS = @GU_RCTAS@, GU_U = @GU_U@;
+constexpr int DN_SPLITS = @DN_SPLITS@, DN_KTPS = @DN_KTPS@, DN_RCTAS = @DN_RCTAS@, DN_U = @DN_U@;
+constexpr int PAIRS = I / 64, H_TILES = H / 64, GU_KT = H / 16, DN_KT = I / 16;
+constexpr int GU_UNITS = GU_SPLITS * TOPK * PAIRS, DN_UNITS = DN_SPLITS * TOPK * H_TILES;
+// Arrivals per 64-row down tile: every routed slot and split, then the tile's 8 shared CTAs.
+constexpr unsigned DN_ARRIVALS = TOPK * DN_SPLITS + 64 / WARPS;
+// Per expert: 16-byte weight vectors and scale bytes of gate/up (2I x H) and down (H x I).
+constexpr size_t GU_W = (size_t)2 * I * H / 32, GU_SF = (size_t)2 * I * H / 16, DN_W = (size_t)H * I / 32, DN_SF = (size_t)H * I / 16;
+static_assert(I % 64 == 0 && H % 64 == 0, "F9 pairs 64-row gate and up tiles and maps 8 shared down rows per CTA into one tile");
+static_assert(GU_RCTAS * WARPS >= GU_UNITS && (GU_RCTAS - 1) * WARPS < GU_UNITS, "gate/up routed CTAs");
+static_assert(DN_RCTAS * WARPS >= DN_UNITS && (DN_RCTAS - 1) * WARPS < DN_UNITS, "down routed CTAs");
+static_assert((GU_SPLITS - 1) * GU_KTPS < GU_KT && GU_SPLITS * GU_KTPS >= GU_KT, "every gate/up split holds K tiles");
+static_assert((DN_SPLITS - 1) * DN_KTPS < DN_KT && DN_SPLITS * DN_KTPS >= DN_KT, "every down split holds K tiles");
+__device__ __forceinline__ float silu_mul1(float g, float u) { return g / (1.f + __expf(-g)) * u; }
+}
+
+// F9 gate/up, one decode row. Routed warp u < GU_UNITS: pair p = u % PAIRS, slot s = u / PAIRS %
+// TOPK, split q = u / (PAIRS * TOPK); it streams gate tile p and up tile p + PAIRS of expert ids[s]
+// (gate rows take global scale column 0, up rows column 1) over split q's K tiles, sharing each
+// activation load. With one split it writes act[s][r] = bf16(silu(g) * u) from the f32 sums; with
+// more, the last split to arrive for (s, p) sums the partials in split order (bitwise
+// reproducible), writes the activations, and resets its counter for the next launch. Shared warp v
+// (after the routed CTAs): rows v and I + v of the shared gate/up give act[TOPK][v]; warp v = I
+// writes sg = sigmoid(x . g) for the down launch. x is staged in shared memory (shared CTAs only).
+extern "C" __global__ void __launch_bounds__(moe_mixed_ns::THREADS)
+moe_mixed_gate_up(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
+                  const int* __restrict__ ids, const bf16* __restrict__ x, const unsigned char* __restrict__ Ws,
+                  const unsigned char* __restrict__ Ss, const bf16* __restrict__ g, bf16* __restrict__ act,
+                  float* __restrict__ sg, float* __restrict__ partial, unsigned* __restrict__ count) {
+  using namespace moe_mixed_ns;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (blockIdx.x >= GU_RCTAS) {
+    extern __shared__ uint4 xs[];  // H/8 vectors of 8 bf16
+    for (int c = threadIdx.x; c < H / 8; c += THREADS) xs[c] = reinterpret_cast<const uint4*>(x)[c];
+    __syncthreads();
+    const int v = (blockIdx.x - GU_RCTAS) * WARPS + warp;
+    if (v < I) {
+      const unsigned char* const w[2] = {Ws + (size_t)v * H, Ws + (size_t)(I + v) * H};
+      const unsigned char* const sr[2] = {Ss + (size_t)v * (H / 32), Ss + (size_t)(I + v) * (H / 32)};
+      double d[2];
+      mx8_dot<2, H>(w, sr, xs, lane, d);
+      if (lane == 0) act[(size_t)TOPK * I + v] = __float2bfloat16(silu_mul1((float)d[0], (float)d[1]));
+    } else if (v == I) {
+      float dot = 0.f;
+      for (int c = lane; c < H / 8; c += 32) {
+        float xf[8], gf[8];
+        unpack8(xs[c], xf);
+        unpack8(reinterpret_cast<const uint4*>(g)[c], gf);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dot += xf[j] * gf[j];
+      }
+      dot = warp_sum(dot);
+      if (lane == 0) *sg = 1.f / (1.f + __expf(-dot));
+    }
+    return;
+  }
+  const int u = blockIdx.x * WARPS + warp;
+  if (u >= GU_UNITS) return;  // routed CTAs have no block-wide sync, so a warp without a unit may leave
+  const int pair = u % PAIRS, slot = u / PAIRS % TOPK, split = u / (PAIRS * TOPK);
+  constexpr int NT = 2 * PAIRS, N = 2 * I;  // tiles and rows of the stacked gate/up matrix
+  const int e = __ldg(ids + slot);
+  const uint4* wg = W + (size_t)e * GU_W + (size_t)pair * 32 + lane;
+  const uint4* wu = wg + (size_t)PAIRS * 32;
+  const unsigned* sfg = reinterpret_cast<const unsigned*>(SF + (size_t)e * GU_SF + pair * 64) + (lane & 15);
+  const unsigned* sfu = sfg + PAIRS * 16;
+  const int sbase = (lane >> 4) * 8 + ((lane & 15) >> 1);
+  const uint2* xr = reinterpret_cast<const uint2*>(x) + (lane & 1);
+  const float gsg = __ldg(gscale + (size_t)e * 3), gsu = __ldg(gscale + (size_t)e * 3 + 1);
+  const float gpg[4] = {gsg, gsg, gsg, gsg}, gpu[4] = {gsu, gsu, gsu, gsu};
+  float ag[4] = {0.f, 0.f, 0.f, 0.f}, au[4] = {0.f, 0.f, 0.f, 0.f};
+  const int kt0 = split * GU_KTPS;
+  constexpr bool TAIL = GU_SPLITS * GU_KTPS != GU_KT;
+  // As GEMV_FP4: every load of a group of GU_U K tiles (two weight vectors each, one activation
+  // pair shared by gate and up, two scale words) is issued before any math.
+  for (int i0 = 0; i0 < GU_KTPS; i0 += GU_U) {
+    uint4 vg[GU_U], vu[GU_U];
+    uint2 xa[GU_U][2];
+    unsigned cg[GU_U], cu[GU_U];
+#pragma unroll
+    for (int i = 0; i < GU_U; ++i) {
+      const int kt = kt0 + i0 + i;
+      if ((GU_KTPS % GU_U == 0 || i0 + i < GU_KTPS) && (!TAIL || kt < GU_KT)) {
+        vg[i] = __ldcs(wg + (size_t)kt * NT * 32);
+        vu[i] = __ldcs(wu + (size_t)kt * NT * 32);
+        xa[i][0] = __ldg(xr + kt * 4);
+        xa[i][1] = __ldg(xr + kt * 4 + 2);
+        cg[i] = __ldg(sfg + (size_t)kt * (N / 4));
+        cu[i] = __ldg(sfu + (size_t)kt * (N / 4));
+      } else {  // past this split's tiles: zero codes, activations and scales add exactly 0
+        vg[i] = vu[i] = make_uint4(0u, 0u, 0u, 0u);
+        xa[i][0] = xa[i][1] = make_uint2(0u, 0u);
+        cg[i] = cu[i] = 0u;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < GU_U; ++i) {
+      fp4_tile_fma(vg[i], xa[i][0], xa[i][1], cg[i], sbase, gpg, ag);
+      fp4_tile_fma(vu[i], xa[i][0], xa[i][1], cu[i], sbase, gpu, au);
+    }
+  }
+#pragma unroll
+  for (int p = 0; p < 4; ++p) { ag[p] += __shfl_xor_sync(0xffffffffu, ag[p], 1); au[p] += __shfl_xor_sync(0xffffffffu, au[p], 1); }
+  const int row0 = pair * 64 + (lane >> 1);  // gate row of row slot 0 (up row: I + row0)
+  bf16* ar = act + (size_t)slot * I;
+  if (GU_SPLITS == 1) {
+    if (!(lane & 1)) {
+#pragma unroll
+      for (int p = 0; p < 4; ++p) ar[row0 + 16 * p] = __float2bfloat16(silu_mul1(ag[p], au[p]));
+    }
+    return;
+  }
+  // Split-K, with GEMV_FP4's release/acquire pattern: writer lanes fence, the warp barrier orders
+  // them before lane 0, lane 0 fences around its device-scope atomic, and the last split's lanes
+  // fence before reading partials through L2 (`__ldcg`).
+  float* part = partial + (size_t)slot * GU_SPLITS * N;
+  if (!(lane & 1)) {
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      part[(size_t)split * N + row0 + 16 * p] = ag[p];
+      part[(size_t)split * N + I + row0 + 16 * p] = au[p];
+    }
+  }
+  __threadfence();
+  __syncwarp();
+  unsigned* cnt = count + slot * PAIRS + pair;
+  unsigned prev = 0;
+  if (lane == 0) {
+    __threadfence();
+    prev = atomicAdd(cnt, 1u);
+    __threadfence();
+  }
+  prev = __shfl_sync(0xffffffffu, prev, 0);
+  if (prev != GU_SPLITS - 1) return;
+  __syncwarp();
+  __threadfence();
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int r = pair * 64 + lane + 32 * h;
+    float sgate = 0.f, sup = 0.f;
+#pragma unroll
+    for (int q = 0; q < GU_SPLITS; ++q) { sgate += __ldcg(part + (size_t)q * N + r); sup += __ldcg(part + (size_t)q * N + I + r); }
+    ar[r] = __float2bfloat16(silu_mul1(sgate, sup));
+  }
+  if (lane == 0) *cnt = 0u;
+}
+
+// F9 down with the combine, one decode row: out[h] = bf16(sum_{s<TOPK} w[s] * y_s[h] + sg * y_sh[h])
+// in f32, where y_s is expert ids[s]'s down row h times act[s] (global scale column 2) and y_sh the
+// shared expert's down row h times act[TOPK]; neither is rounded. Routed warp u < DN_UNITS: tile
+// nt = u % H_TILES, slot s = u / H_TILES % TOPK, split q = u / (H_TILES * TOPK), publishes its 64
+// partial rows. Shared CTA c (after the routed CTAs) computes rows 8c .. 8c + 7, one per warp, with
+// every slot's shared activation staged in shared memory, and arrives once for its tile. The last
+// of a tile's DN_ARRIVALS arrivals sums its rows in a fixed order (slots in order, each slot's
+// splits in order, then the shared row: bitwise reproducible), writes them and resets the tile's
+// counter for the next launch. No arrival waits for another, so the grid needs no co-residency.
+extern "C" __global__ void __launch_bounds__(moe_mixed_ns::THREADS)
+moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
+               const int* __restrict__ ids, const float* __restrict__ weights, const bf16* __restrict__ act,
+               const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* __restrict__ sg,
+               bf16* __restrict__ out, float* __restrict__ partial, unsigned* __restrict__ count) {
+  using namespace moe_mixed_ns;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  float* const shared_rows = partial + (size_t)TOPK * DN_SPLITS * H;
+  int nt;
+  if (blockIdx.x >= DN_RCTAS) {
+    extern __shared__ uint4 as[];  // I/8 vectors: the shared expert's activation
+    for (int c = threadIdx.x; c < I / 8; c += THREADS) as[c] = reinterpret_cast<const uint4*>(act + (size_t)TOPK * I)[c];
+    __syncthreads();
+    const int v = (blockIdx.x - DN_RCTAS) * WARPS + warp;  // < H: H / WARPS shared CTAs
+    const unsigned char* const w[1] = {Ws + (size_t)v * I};
+    const unsigned char* const sr[1] = {Ss + (size_t)v * (I / 32)};
+    double d[1];
+    mx8_dot<1, I>(w, sr, as, lane, d);
+    if (lane == 0) shared_rows[v] = (float)d[0];
+    // Release for the whole CTA: each writer fences, the block barrier orders the 8 rows before
+    // warp 0, whose lane 0 fences again before arriving once for the tile.
+    __threadfence();
+    __syncthreads();
+    if (warp != 0) return;
+    nt = (blockIdx.x - DN_RCTAS) * WARPS / 64;
+  } else {
+    const int u = blockIdx.x * WARPS + warp;
+    if (u >= DN_UNITS) return;  // routed CTAs have no block-wide sync
+    nt = u % H_TILES;
+    const int slot = u / H_TILES % TOPK, split = u / (H_TILES * TOPK);
+    const int e = __ldg(ids + slot);
+    const uint4* w = W + (size_t)e * DN_W + (size_t)nt * 32 + lane;
+    const unsigned* sf = reinterpret_cast<const unsigned*>(SF + (size_t)e * DN_SF + nt * 64) + (lane & 15);
+    const int sbase = (lane >> 4) * 8 + ((lane & 15) >> 1);
+    const uint2* xr = reinterpret_cast<const uint2*>(act + (size_t)slot * I) + (lane & 1);
+    const float gs = __ldg(gscale + (size_t)e * 3 + 2);
+    const float gp[4] = {gs, gs, gs, gs};
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    const int kt0 = split * DN_KTPS;
+    constexpr bool TAIL = DN_SPLITS * DN_KTPS != DN_KT;
+    for (int i0 = 0; i0 < DN_KTPS; i0 += DN_U) {
+      uint4 wv[DN_U];
+      uint2 xa[DN_U][2];
+      unsigned sc[DN_U];
+#pragma unroll
+      for (int i = 0; i < DN_U; ++i) {
+        const int kt = kt0 + i0 + i;
+        if ((DN_KTPS % DN_U == 0 || i0 + i < DN_KTPS) && (!TAIL || kt < DN_KT)) {
+          wv[i] = __ldcs(w + (size_t)kt * H_TILES * 32);
+          xa[i][0] = __ldg(xr + kt * 4);
+          xa[i][1] = __ldg(xr + kt * 4 + 2);
+          sc[i] = __ldg(sf + (size_t)kt * (H / 4));
+        } else {
+          wv[i] = make_uint4(0u, 0u, 0u, 0u);
+          xa[i][0] = xa[i][1] = make_uint2(0u, 0u);
+          sc[i] = 0u;
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < DN_U; ++i) fp4_tile_fma(wv[i], xa[i][0], xa[i][1], sc[i], sbase, gp, acc);
+    }
+#pragma unroll
+    for (int p = 0; p < 4; ++p) acc[p] += __shfl_xor_sync(0xffffffffu, acc[p], 1);
+    float* part = partial + ((size_t)slot * DN_SPLITS + split) * H;
+    if (!(lane & 1)) {
+#pragma unroll
+      for (int p = 0; p < 4; ++p) part[nt * 64 + (lane >> 1) + 16 * p] = acc[p];
+    }
+    __threadfence();
+    __syncwarp();
+  }
+  unsigned* cnt = count + nt;
+  unsigned prev = 0;
+  if (lane == 0) {
+    __threadfence();
+    prev = atomicAdd(cnt, 1u);
+    __threadfence();
+  }
+  prev = __shfl_sync(0xffffffffu, prev, 0);
+  if (prev != DN_ARRIVALS - 1) return;
+  __syncwarp();
+  __threadfence();
+  const float gate = __ldg(sg);
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int r = nt * 64 + lane + 32 * h;
+    float total = 0.f;
+    for (int s = 0; s < TOPK; ++s) {
+      float y = 0.f;
+#pragma unroll
+      for (int q = 0; q < DN_SPLITS; ++q) y += __ldcg(partial + ((size_t)s * DN_SPLITS + q) * H + r);
+      total += __ldg(weights + s) * y;
+    }
+    total += gate * __ldcg(shared_rows + r);
+    out[r] = __float2bfloat16(total);
+  }
+  if (lane == 0) *cnt = 0u;
+}
+"#;
+
 const RESIDUAL_ADD: &str = r#"
 namespace residual_ns { constexpr int HIDDEN = @HIDDEN@; static_assert(HIDDEN % 8 == 0, ""); }
 // Residual add in place: h = bf16(h + d), summed in f32. One thread per 8 elements; row blockIdx.y
@@ -1246,6 +1509,88 @@ __device__ __forceinline__ void ue8m0_split(unsigned e, float& pre, float& after
   pre = __uint_as_float(e == 255u ? 0x7fc00000u : pe << 23);
   after = __uint_as_float(ae << 23);
 }
+// MXFP8 dot products of R rows with the staged activation xs (K/8 vectors of 8 bf16), by one warp:
+// row i is E4M3 bytes W[i][0..K) with UE8M0 scales S[i][0..K/32) (W[i] 16-byte aligned). The rows'
+// chunks interleave, so each lane has R weight loads in flight per chunk. out[i] is the row's sum
+// on every lane: the f32 sum (exact in f64) when every chunk took the f32 path and the sum stayed
+// far inside range, else the f64 sum.
+template <int R, int K>
+__device__ __forceinline__ void mx8_dot(const unsigned char* const (&W)[R], const unsigned char* const (&S)[R], const uint4* xs, int lane, double (&out)[R]) {
+  static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
+  // f32 arithmetic here keeps subnormals (fma_sub, mul_sub, add_sub). A chunk whose scale splits
+  // with `after` of 1 or more and whose scaled sum is below 2^100 adds into an f32 sum, which then
+  // stays below 2^100 x (K/512) and cannot overflow. Every other chunk is redone in f64 from its
+  // operands, with range to 2^1023: a tiny scale (after < 1), a scaled sum of 2^100 or more, and
+  // an f32 sum that is not finite. Real checkpoints never take the f64 path.
+  float accf[R];
+  double accd[R];
+#pragma unroll
+  for (int i = 0; i < R; ++i) { accf[i] = 0.f; accd[i] = 0.0; }
+  constexpr int UNROLL = R >= 4 ? 1 : 4 / R;
+#pragma unroll UNROLL
+  for (int c = lane; c < K / 16; c += 32) {
+    const uint4 xa = xs[2 * c], xb = xs[2 * c + 1];
+    const unsigned xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+    uint4 wq[R];
+    unsigned char sq[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) { wq[i] = __ldcs(reinterpret_cast<const uint4*>(W[i]) + c); sq[i] = __ldg(S[i] + (c >> 1)); }
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+      float s, after;
+      ue8m0_split(sq[i], s, after);
+      const unsigned wv[4] = {wq[i].x, wq[i].y, wq[i].z, wq[i].w};
+      // A partial per chunk: the unrolled chunks' FMA chains are independent until the add.
+      float part = 0.f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        unsigned h0, h1;
+        e4m3x4_to_f16x2(wv[j], h0, h1);
+        const float2 a = mx8_f16x2_to_f32x2(h0), b = mx8_f16x2_to_f32x2(h1);
+        part = fma_sub(mul_sub(a.x, s), __uint_as_float(xv[2 * j] << 16), part);
+        part = fma_sub(mul_sub(a.y, s), __uint_as_float(xv[2 * j] & 0xffff0000u), part);
+        part = fma_sub(mul_sub(b.x, s), __uint_as_float(xv[2 * j + 1] << 16), part);
+        part = fma_sub(mul_sub(b.y, s), __uint_as_float(xv[2 * j + 1] & 0xffff0000u), part);
+      }
+      const float t = mul_sub(part, after);
+      if (after >= 1.f && fabsf(t) < 0x1p100f) {
+        accf[i] = add_sub(accf[i], t);
+      } else {
+        // Cold path: a tiny scale, a scaled sum of 2^100 or more, or an f32 sum that overflowed (or
+        // a NaN weight or scale). The chunk is redone in f64 from its decoded operands, so f32
+        // rounding of the partial cannot be magnified by the scale.
+        double pd = 0.0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          unsigned h0, h1;
+          e4m3x4_to_f16x2(wv[j], h0, h1);
+          const float2 a = mx8_f16x2_to_f32x2(h0), b = mx8_f16x2_to_f32x2(h1);
+          pd = fma(f64_sub(mul_sub(a.x, s)), f64_sub(__uint_as_float(xv[2 * j] << 16)), pd);
+          pd = fma(f64_sub(mul_sub(a.y, s)), f64_sub(__uint_as_float(xv[2 * j] & 0xffff0000u)), pd);
+          pd = fma(f64_sub(mul_sub(b.x, s)), f64_sub(__uint_as_float(xv[2 * j + 1] << 16)), pd);
+          pd = fma(f64_sub(mul_sub(b.y, s)), f64_sub(__uint_as_float(xv[2 * j + 1] & 0xffff0000u)), pd);
+        }
+        accd[i] = fma(pd, f64_sub(after), accd[i]);
+      }
+    }
+  }
+  // Each row reduces in f32 when no lane took the f64 path and every f32 sum is far inside range;
+  // otherwise in f64, so huge lane sums that cancel stay exact.
+#pragma unroll
+  for (int i = 0; i < R; ++i) {
+    if (__all_sync(0xffffffffu, accd[i] == 0.0 && fabsf(accf[i]) < 0x1p100f)) {
+      float r = accf[i];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) r = add_sub(r, __shfl_xor_sync(0xffffffffu, r, o));
+      out[i] = (double)r;
+    } else {
+      double acc = accd[i] + f64_sub(accf[i]);
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+      out[i] = acc;
+    }
+  }
+}
 "#;
 
 const GEMV_MX8: &str = r#"
@@ -1266,69 +1611,12 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int row = blockIdx.x * WARPS + warp;
   if (row >= N) return;
-  const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * K);
-  const unsigned char* sr = S + (size_t)row * (K / 32);
-  // f32 arithmetic here keeps subnormals (fma_sub, mul_sub, add_sub). A chunk whose scale splits
-  // with `after` of 1 or more and whose scaled sum is below 2^100 adds into an f32 sum, which then
-  // stays below 2^100 x (K/512) and cannot overflow. Every other chunk is redone in f64 from its
-  // operands, with range to 2^1023: a tiny scale (after < 1), a scaled sum of 2^100 or more, and
-  // an f32 sum that is not finite. Real checkpoints never take the f64 path.
-  float accf = 0.f;
-  double accd = 0.0;
-#pragma unroll 4
-  for (int c = lane; c < K / 16; c += 32) {
-    const uint4 w = __ldcs(wr + c);
-    float s, after;
-    ue8m0_split(__ldg(sr + (c >> 1)), s, after);
-    const uint4 xa = xs[2 * c], xb = xs[2 * c + 1];
-    const unsigned wv[4] = {w.x, w.y, w.z, w.w};
-    const unsigned xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-    // A partial per chunk: the unrolled chunks' FMA chains are independent until the add.
-    float part = 0.f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      unsigned h0, h1;
-      e4m3x4_to_f16x2(wv[j], h0, h1);
-      const float2 a = mx8_f16x2_to_f32x2(h0), b = mx8_f16x2_to_f32x2(h1);
-      part = fma_sub(mul_sub(a.x, s), __uint_as_float(xv[2 * j] << 16), part);
-      part = fma_sub(mul_sub(a.y, s), __uint_as_float(xv[2 * j] & 0xffff0000u), part);
-      part = fma_sub(mul_sub(b.x, s), __uint_as_float(xv[2 * j + 1] << 16), part);
-      part = fma_sub(mul_sub(b.y, s), __uint_as_float(xv[2 * j + 1] & 0xffff0000u), part);
-    }
-    const float t = mul_sub(part, after);
-    if (after >= 1.f && fabsf(t) < 0x1p100f) {
-      accf = add_sub(accf, t);
-    } else {
-      // Cold path: a tiny scale, a scaled sum of 2^100 or more, or an f32 sum that overflowed (or
-      // a NaN weight or scale). The chunk is redone in f64 from its decoded operands, so f32
-      // rounding of the partial cannot be magnified by the scale.
-      double pd = 0.0;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        unsigned h0, h1;
-        e4m3x4_to_f16x2(wv[j], h0, h1);
-        const float2 a = mx8_f16x2_to_f32x2(h0), b = mx8_f16x2_to_f32x2(h1);
-        pd = fma(f64_sub(mul_sub(a.x, s)), f64_sub(__uint_as_float(xv[2 * j] << 16)), pd);
-        pd = fma(f64_sub(mul_sub(a.y, s)), f64_sub(__uint_as_float(xv[2 * j] & 0xffff0000u)), pd);
-        pd = fma(f64_sub(mul_sub(b.x, s)), f64_sub(__uint_as_float(xv[2 * j + 1] << 16)), pd);
-        pd = fma(f64_sub(mul_sub(b.y, s)), f64_sub(__uint_as_float(xv[2 * j + 1] & 0xffff0000u)), pd);
-      }
-      accd = fma(pd, f64_sub(after), accd);
-    }
-  }
-  // The warp reduces in f32 when no lane took the f64 path and every f32 sum is far inside range;
-  // otherwise in f64, so huge lane sums that cancel stay exact.
-  if (__all_sync(0xffffffffu, accd == 0.0 && fabsf(accf) < 0x1p100f)) {
-    float r = accf;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) r = add_sub(r, __shfl_xor_sync(0xffffffffu, r, o));
-    if (lane == 0) y[row] = __float2bfloat16(r);
-  } else {
-    double acc = accd + f64_sub(accf);
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-    if (lane == 0) y[row] = __double2bfloat16(acc);
-  }
+  const unsigned char* const w[1] = {W + (size_t)row * K};
+  const unsigned char* const sr[1] = {S + (size_t)row * (K / 32)};
+  double v[1];
+  mx8_dot<1, K>(w, sr, xs, lane, v);
+  // The f32 result converts to f64 exactly, so this is the f32 sum rounded once to BF16.
+  if (lane == 0) y[row] = __double2bfloat16(v[0]);
 }
 "#;
 
@@ -1534,6 +1822,38 @@ __device__ __forceinline__ void bf16x4_to_f32(uint2 v, float* f) {
   f[0] = __uint_as_float(v.x << 16); f[1] = __uint_as_float(v.x & 0xffff0000u);
   f[2] = __uint_as_float(v.y << 16); f[3] = __uint_as_float(v.y & 0xffff0000u);
 }
+// One 16-element K tile of one 64-row N tile, in GEMV_FP4's lane layout: wv is lane L's 16-byte
+// weight vector, xa0/xa1 its activations (K values 4(L%2) and 8 + 4(L%2), 4 each), sc its 4-byte
+// scale word and gp[p] row slot p's global scale; acc[p] gains row slot p's 8 products. Every lane
+// of the warp must call it (scale bytes move by shuffle).
+__device__ __forceinline__ void fp4_tile_fma(uint4 wv, uint2 xa0, uint2 xa1, unsigned sc, int sbase, const float* gp, float* acc) {
+  float a[2][4];
+  bf16x4_to_f32(xa0, a[0]);
+  bf16x4_to_f32(xa1, a[1]);
+  const unsigned wj[4] = {wv.x, wv.y, wv.z, wv.w};
+  // Row slot p's block scale times its global scale, applied to each E2M1 value before the
+  // activation multiply. The f32 accumulator then holds the row's output itself, so an activation
+  // near the BF16 limit overflows only when a single term of the output does, not before a small
+  // block or global scale applies.
+  float sg[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const unsigned word = __shfl_sync(0xffffffffu, sc, (sbase >> 2) + 4 * p);
+    sg[p] = s0e5m3_to_f32((word >> (8 * (sbase & 3))) & 0xffu) * gp[p];
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    unsigned h[4];
+    e2m1x8_to_f16x2(wj[j], h[0], h[1], h[2], h[3]);
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      // Byte b of u32 j: row slot 2(j&1) + b/2, K values 4(L%2) + 2(j/2) + 8(b&1) + {0, 1}.
+      const int p = 2 * (j & 1) + (b >> 1), c = 2 * (j >> 1);
+      const float2 f = f16x2_to_f32x2(h[b]);
+      acc[p] = fmaf(f.y * sg[p], a[b & 1][c + 1], fmaf(f.x * sg[p], a[b & 1][c], acc[p]));
+    }
+  }
+}
 "#;
 
 const GEMV_FP4: &str = r#"
@@ -1607,34 +1927,7 @@ extern "C" __global__ void __launch_bounds__(256)
       }
     }
 #pragma unroll
-    for (int u = 0; u < U; ++u) {
-      float a[2][4];
-      bf16x4_to_f32(xa[u][0], a[0]);
-      bf16x4_to_f32(xa[u][1], a[1]);
-      const unsigned wj[4] = {wv[u].x, wv[u].y, wv[u].z, wv[u].w};
-      // Row slot p's block scale times its global scale, applied to each E2M1 value before the
-      // activation multiply. The f32 accumulator then holds the row's output itself, so an
-      // activation near the BF16 limit overflows only when a single term of the output does, not
-      // before a small block or global scale applies.
-      float sg[4];
-#pragma unroll
-      for (int p = 0; p < 4; ++p) {
-        const unsigned word = __shfl_sync(0xffffffffu, sc[u], (sbase >> 2) + 4 * p);
-        sg[p] = s0e5m3_to_f32((word >> (8 * (sbase & 3))) & 0xffu) * gp[p];
-      }
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        unsigned h[4];
-        e2m1x8_to_f16x2(wj[j], h[0], h[1], h[2], h[3]);
-#pragma unroll
-        for (int b = 0; b < 4; ++b) {
-          // Byte b of u32 j: row slot 2(j&1) + b/2, K values 4(L%2) + 2(j/2) + 8(b&1) + {0, 1}.
-          const int p = 2 * (j & 1) + (b >> 1), c = 2 * (j >> 1);
-          const float2 f = f16x2_to_f32x2(h[b]);
-          acc[p] = fmaf(f.y * sg[p], a[b & 1][c + 1], fmaf(f.x * sg[p], a[b & 1][c], acc[p]));
-        }
-      }
-    }
+    for (int u = 0; u < U; ++u) fp4_tile_fma(wv[u], xa[u][0], xa[u][1], sc[u], sbase, gp, acc);
   }
 #pragma unroll
   for (int p = 0; p < 4; ++p) acc[p] += __shfl_xor_sync(0xffffffffu, acc[p], 1);
@@ -1749,8 +2042,14 @@ fn moe_router_entry(r: &crate::plan::MoeRouterPlan) -> KernelEntry {
         args: vec!["W", "x", "logits", "counter", "ids", "weights"] }
 }
 
-/// The kernels after `moe_router` for `l`: `moe_gate_up` and `moe_down` (BF16 fused), or
-/// `silu_mul` over every slot and `moe_combine` (composed).
+/// Arguments of the F9 kernels, in launch order (`W`, `SF`, `gscale` the routed expert's grouped
+/// buffers; `Ws`, `Ss` the shared expert's MXFP8 weights and scales).
+pub const MOE_MIXED_GATE_UP_ARGS: [&str; 12] = ["W", "SF", "gscale", "ids", "x", "Ws", "Ss", "g", "act", "sg", "partial", "count"];
+pub const MOE_MIXED_DOWN_ARGS: [&str; 12] = ["W", "SF", "gscale", "ids", "weights", "act", "Ws", "Ss", "sg", "out", "partial", "count"];
+
+/// The kernels after `moe_router` for `l`: `moe_gate_up` and `moe_down` (BF16 fused), `silu_mul`
+/// over every slot and `moe_combine` (composed), or `moe_mixed_gate_up` and `moe_mixed_down` (F9;
+/// the source must already hold the FP4 and MXFP8 helpers).
 fn moe_layer_kernels(l: &crate::plan::MoeLayerPlan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     let (h, i, k, w) = (l.hidden, l.inter, l.topk, l.warps);
     match l.path {
@@ -1768,8 +2067,25 @@ fn moe_layer_kernels(l: &crate::plan::MoeLayerPlan, src: &mut String, kernels: &
             kernels.push(KernelEntry { entry: "moe_combine".into(), file: "model.cu".into(), grid: [h.div_ceil(256), 1, 1], block: 256, dyn_smem: 0, status: "generated",
                 args: vec!["y", "weights", "x", "g", "out"] });
         }
+        crate::plan::MoePath::MixedFused => {
+            let f = l.mixed.as_ref().expect("a MixedFused layer carries its F9 geometry");
+            *src += &fill(MOE_MIXED, &[("H", h.to_string()), ("I", i.to_string()), ("TOPK", k.to_string()),
+                ("GU_SPLITS", f.gu_splits.to_string()), ("GU_KTPS", f.gu_kt_per_split.to_string()), ("GU_RCTAS", f.gu_routed_ctas.to_string()),
+                ("GU_U", MOE_MIXED_GU_UNROLL.min(f.gu_kt_per_split).to_string()),
+                ("DN_SPLITS", f.dn_splits.to_string()), ("DN_KTPS", f.dn_kt_per_split.to_string()), ("DN_RCTAS", f.dn_routed_ctas.to_string()),
+                ("DN_U", FP4_UNROLL.min(f.dn_kt_per_split).to_string())]);
+            let block = crate::plan::FP4_WARPS * 32;
+            kernels.push(KernelEntry { entry: "moe_mixed_gate_up".into(), file: "model.cu".into(), grid: [f.gu_routed_ctas + f.gu_shared_ctas, 1, 1], block,
+                dyn_smem: h * 2, status: "generated", args: MOE_MIXED_GATE_UP_ARGS.to_vec() });
+            kernels.push(KernelEntry { entry: "moe_mixed_down".into(), file: "model.cu".into(), grid: [f.dn_routed_ctas + f.dn_shared_ctas, 1, 1], block,
+                dyn_smem: i * 2, status: "generated", args: MOE_MIXED_DOWN_ARGS.to_vec() });
+        }
     }
 }
+
+/// K-tile unroll of the F9 gate/up's routed warps: two tiles (gate and up) per K tile, so 2 keeps
+/// the NVFP4 GEMV's 4 independent 16-byte weight loads in flight per lane.
+pub const MOE_MIXED_GU_UNROLL: u32 = 2;
 
 
 /// RoPE inverse frequencies exactly as HF transformers computes them in f32:
@@ -1863,7 +2179,8 @@ pub fn generate(p: &Plan) -> Generated {
     // The hybrid layout (Gated DeltaNet, sparse attention, HyperConnection) has none of the dense
     // kernels below: RoPE rotates part of each head, attention reads selected positions, and most
     // weights are MXFP8 or NVFP4. Only its NVFP4 GEMVs that tile, its MXFP8 GEMVs, the MoE router
-    // (with the composed layer's `silu_mul` and `moe_combine` in place of `moe_route_topk`) and the
+    // (with the F9 layer's `moe_mixed_gate_up` and `moe_mixed_down`, or the composed layer's
+    // `silu_mul` and `moe_combine`, in place of `moe_route_topk`) and the
     // QSA indexer (two kernels in place of the `qsa_indexer_score_topk` op) have kernels; every other
     // op class is listed as planned, with no source, until its kernel exists.
     if m.hybrid.is_some() {
@@ -1877,8 +2194,13 @@ pub fn generate(p: &Plan) -> Generated {
                     continue;
                 }
                 if o.name == "moe_route_topk" {
-                    // The composed layer's activation and combine kernels take this op's place.
-                    if let Some(l) = p.moe_layer.as_ref().filter(|l| l.path == crate::plan::MoePath::Composed) {
+                    // The composed layer's activation and combine kernels, or the F9 layer's two
+                    // kernels, take this op's place.
+                    if let Some(l) = p.moe_layer.as_ref().filter(|l| l.path != crate::plan::MoePath::Bf16Fused) {
+                        if l.path == crate::plan::MoePath::MixedFused {
+                            if !std::mem::replace(&mut helpers, true) { src += FP4_HELPERS; }
+                            if !std::mem::replace(&mut mx8_helpers, true) { src += MX8_HELPERS; }
+                        }
                         moe_layer_kernels(l, &mut src, &mut kernels);
                     }
                     continue;
