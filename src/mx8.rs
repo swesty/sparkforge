@@ -124,7 +124,10 @@ impl Operands {
     /// - weights 1 at K 0 and 16 with scale 2^-127 (0x00) and activations 1 there: each chunk scales
     ///   to 2^-127, an f32 subnormal that fast math flushes, but the output is exactly 2^-126;
     /// - weights 2, 2, -2, -2 at K 0..=3 with scale 1 and activations 2^126 there: the f32 sum of one
-    ///   chunk reaches 2^128 and overflows before the -2 terms, but the output is exactly 0.
+    ///   chunk reaches 2^128 and overflows before the -2 terms, but the output is exactly 0;
+    /// - weight 0.5 with scale 2^127 against 2^-126: the unscaled product 2^-127 is an f32
+    ///   subnormal, but the output is exactly 1;
+    /// - all 32 weights 1 with scale 2^-127 (0x00) against activations 1/16: exactly 2^-126.
     pub fn probes(&self) -> Vec<Probe> {
         let probe = |name: &'static str, exact: bool, s: u8, wx: &[(usize, u8, u16)]| {
             let mut o = self.clone();
@@ -142,6 +145,8 @@ impl Operands {
         const TWO: u8 = 0x40;
         const MINUS_TWO: u8 = 0xc0;
         const BF16_2P126: u16 = 0x7e80;
+        const HALF: u8 = 0x30;
+        const BF16_SIXTEENTH: u16 = 0x3d80;
         let max = crate::fp4::BF16_MAX;
         vec![
             probe("scale 0x00 alone", true, EDGE_SCALES[0], &[(0, ONE, max)]),
@@ -151,6 +156,8 @@ impl Operands {
             probe("chunks of +-2^128 cancel", true, 0xfe, &[(0, ONE, BF16_ONE), (1, ONE, BF16_ONE), (16, MINUS_ONE, BF16_ONE), (17, MINUS_ONE, BF16_ONE)]),
             probe("subnormal chunks sum to 2^-126", true, EDGE_SCALES[0], &[(0, ONE, BF16_ONE), (16, ONE, BF16_ONE)]),
             probe("a chunk overflowing f32 cancels", true, 0x7f, &[(0, TWO, BF16_2P126), (1, TWO, BF16_2P126), (2, MINUS_TWO, BF16_2P126), (3, MINUS_TWO, BF16_2P126)]),
+            probe("subnormal product x scale 2^127", true, 0xfe, &[(0, HALF, BF16_MIN_NORMAL)]),
+            probe("32 x 1/16 at scale 0x00", true, EDGE_SCALES[0], &(0..BLOCK).map(|c| (c, ONE, BF16_SIXTEENTH)).collect::<Vec<_>>()),
         ]
     }
 

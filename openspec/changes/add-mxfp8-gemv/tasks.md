@@ -46,3 +46,9 @@
 - [x] 8.2 `fp:c611b209657c`: redo a chunk in f64 from its operands when its f32 sum is not finite. Verify on spark-5: the probe 2, 2, -2, -2 x 2^126 in one chunk returns exactly 0.
 - [x] 8.3 `fp:2948d8baafad`: time with scale bytes 121..128 repeating (`mx8::bench_scales`). Verify: `tests/mx8.rs` checks every 16-byte warp step holds both sides of 1; spark-5 numbers re-measured (`gdn_in_proj` 246-248 GB/s, against 262 with zero scales).
 - [x] 8.4 Rebase on main after the runtime hardening merged (#30): read the stream through `Engine::stream()`. Verify: `cargo check --features cuda` and CI `verify`.
+
+## 9. codex-review cycle 4 (#31, on the rebased head before the cycle-3 fixes)
+
+- [x] 9.1 `fp:9c655c149cad`: a chunk overflowing before it cancels; the same case as 8.2, fixed by redoing the chunk in f64. Verify: the cycle-3 probe returns exactly 0.
+- [x] 9.2 `fp:154cbce98aae`: keep subnormals in the kernel's f32 arithmetic (inline PTX without `.ftz`) and in its f32-to-f64 conversions. Verify on spark-5: probes weight 0.5 x 2^-126 at scale 2^127 (exactly 1) and 32 x 1/16 at scale 0x00 (exactly 2^-126) pass on every MXFP8 GEMV; `cuobjdump -sass` of `gemv_gdn_in_proj` shows no `.FTZ` instruction; bandwidth unchanged.
+- [x] 9.3 `fp:5ed84809c4b8`: document that W and x are 16-byte aligned (kernel comment, kernel-codegen requirement, design decision 6). No host launcher for MXFP8 GEMVs accepts subviews yet.

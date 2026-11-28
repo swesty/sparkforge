@@ -2,7 +2,7 @@
 
 ### Requirement: The MXFP8 GEMV computes a W8A16 product from the stored layout
 
-An MXFP8 GEMV SHALL read E4M3 weights `[N, K]` and UE8M0 scales `[N, K/32]`, both row-major as the checkpoint stores them, with arguments `W, S, x, y`. Each output row SHALL be the f32 sum over K of the E4M3 value times its block's scale 2^(e − 127) times the BF16 activation, rounded once to BF16. Scale byte 0 SHALL decode to 2^-127 and 255 to NaN. Activations SHALL NOT be quantized.
+An MXFP8 GEMV SHALL read E4M3 weights `[N, K]` and UE8M0 scales `[N, K/32]`, both row-major as the checkpoint stores them, with arguments `W, S, x, y`; W and x SHALL be 16-byte aligned. Each output row SHALL be the f32 sum over K of the E4M3 value times its block's scale 2^(e − 127) times the BF16 activation, rounded once to BF16. Scale byte 0 SHALL decode to 2^-127 and 255 to NaN. Activations SHALL NOT be quantized.
 
 #### Scenario: Edge scales
 - **WHEN** a weight's scale bytes include 0x00 and 0x01
@@ -10,7 +10,7 @@ An MXFP8 GEMV SHALL read E4M3 weights `[N, K]` and UE8M0 scales `[N, K/32]`, bot
 
 ### Requirement: MXFP8 block scales are applied where f32 cannot overflow or flush early
 
-Each block scale SHALL be split into a factor for each weight, between 2^-117 and 1, and one for each 16-element sum. A chunk SHALL be summed in f32 only when its sum factor is 1, or above 1 with a scaled sum below 2^100; any other chunk, and any chunk whose f32 sum is not finite (redone from its operands), SHALL be carried and reduced in f64.
+The GEMV's f32 arithmetic SHALL keep subnormals although the module is compiled with fast math. Each block scale SHALL be split into a factor for each weight, between 2^-117 and 1, and one for each 16-element sum. A chunk SHALL be summed in f32 only when its sum factor is 1, or above 1 with a scaled sum below 2^100; any other chunk, and any chunk whose f32 sum is not finite (redone from its operands), SHALL be carried and reduced in f64.
 
 #### Scenario: Subnormal scale
 - **WHEN** a row has weight 1 with scale byte 0x00 (2^-127, an f32 subnormal) at an activation of 3.39e38 and zero activations elsewhere
@@ -35,6 +35,14 @@ Each block scale SHALL be split into a factor for each weight, between 2^-117 an
 #### Scenario: A chunk that overflows before it cancels
 - **WHEN** a row has weights 2, 2, -2, -2 at K 0 to 3 with scale 1 and activations of 2^126 there
 - **THEN** its output is exactly 0, although the chunk's f32 sum reaches 2^128 before the -2 terms
+
+#### Scenario: A subnormal product before a large scale
+- **WHEN** a row has weight 0.5 with scale 2^127 at an activation of 2^-126 and zero activations elsewhere
+- **THEN** its output is exactly 1, although the unscaled product 2^-127 is an f32 subnormal
+
+#### Scenario: A full block at the smallest scale
+- **WHEN** a row's first 32 weights are 1 with scale byte 0x00 against activations of 1/16
+- **THEN** its output is exactly 2^-126
 
 ### Requirement: MXFP8 weights never reach the BF16 GEMV
 

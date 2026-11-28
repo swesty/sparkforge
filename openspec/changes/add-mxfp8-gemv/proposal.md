@@ -24,7 +24,7 @@ Batch-1 decode on GB10 is limited by DRAM bandwidth, so the bytes read per token
 - **Codegen.** MXFP8 GEMVs are `generated`, in hybrid and dense plans. A Flash Next plan now generates its GDN, sparse-attention and shared-expert projections as well as its NVFP4 expert GEMVs.
 - **Verification.** `sparkforge verify` checks each MXFP8 GEMV against an f64 reference that decodes the E4M3 and UE8M0 bytes itself.
   - The scales include 0x00 (2^-127, an f32 subnormal) and 0x01.
-  - Seven probes check each edge scale alone, a BF16-max activation times a small scale, the largest scale times a tiny activation, chunks that cancel at the largest scale, subnormal chunk sums, and a chunk that overflows f32 before it cancels.
+  - Nine probes check each edge scale alone, a BF16-max activation times a small scale, the largest scale times a tiny activation, chunks that cancel at the largest scale, subnormal chunk sums, a chunk that overflows f32 before it cancels, a subnormal product before a large scale, and a full block at the smallest scale.
   - With `--bench`, weights rotate through at least 8 copies and at least 3 x L2, with real-range scale bytes. In the prototype, two copies of a 43.5 MB matrix (the 3 x L2 rule alone) left part of it in L2 and read 270–280 GB/s, against 247–257 GB/s with 16 copies.
 
 **Expected GB10 effect.** M2's bar is at least 225 GB/s for GEMVs of 10 MB or more, at an error of at most 1/64. The standalone prototype on spark-5 (CUDA 13.0, 16 rotated copies) measured:

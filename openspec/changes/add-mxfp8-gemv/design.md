@@ -43,7 +43,7 @@ Byte e is split into `pre` for each weight and `after` for each 16-element sum (
 - **Why every tiny-scale chunk goes to f64:** at scale byte 0x00, two chunks of 2^-127 each are f32 subnormals, flushed to 0, while their sum 2^-126 is normal (codex-review cycle 3).
 - **Why an overflowed chunk is redone:** with activations of 2^126, weights 2, 2, -2, -2 in one chunk overflow the f32 sum at the second term although they cancel (codex-review cycle 3).
 - **Why f64 only on the rare path:** two chunks of ±2 at scale 2^127 overflow to opposite infinities in f32 and give NaN, although the true sum is 0. Carrying every chunk in f64 cost the small GEMVs about 20% (`shared_down` 187 to 150 GB/s); the f32 path with an f64 fallback costs about 5% on them and nothing measurable on the large ones.
-- **Remaining limit:** products below 2^-126 (a subnormal activation, for example) are flushed, as everywhere else in the fast-math module.
+- **Subnormals are kept, not just avoided:** the module is compiled with `--use_fast_math`, so plain f32 ops are emitted with `.ftz`. The kernel's f32 multiplies, FMAs and adds, the warp reduction, and its f32-to-f64 conversions are inline PTX without `.ftz` (`fma_sub`, `mul_sub`, `add_sub`, `f64_sub`). The SASS of `gemv_gdn_in_proj` has no `.FTZ` instruction, and GB10's FMA handles subnormals at full rate (bandwidth unchanged). This covers a subnormal product before a large scale (weight 0.5 x 2^-126 at scale 2^127 is exactly 1) and subnormal chunk sums (codex-review cycle 4). The split still keeps each weight times `pre` normal, which keeps full precision.
 
 ### 4. Fusion where formats match in every layer
 
@@ -56,6 +56,10 @@ Byte e is split into `pre` for each weight and `after` for each 16-element sum (
 - **Why:** with 2 copies of a 43.5 MB matrix (what the 3 x L2 rule gives), the prototype read 270–280 GB/s, and with 1 copy 280. That is above the BF16 GEMV's 245–251 GB/s and at GB10's nominal 273 GB/s, so part of the matrix was still in L2. With 8 or 16 copies the result settles at 247–264 GB/s.
 - **Scale bytes:** timed scales are 121..128 repeating (`mx8::bench_scales`), the range of the random operands and of real checkpoints, so each warp step reads scales on both sides of the split. Zero bytes, as first used, timed only the tiny-scale path: the cycle-2 kernel read 262 GB/s on `gdn_in_proj` with zero scales against 244–248 with real ones.
 - **Scope:** BF16 and NVFP4 timing are unchanged here. Whether their dense 3 x L2 rotation over-reports in the same way is not checked by this change.
+
+### 6. Alignment
+
+The kernel stages x with 16-byte loads and reads W rows with 16-byte loads, so W and x must be 16-byte aligned, as for the BF16 GEMV: whole allocations or 16-byte-aligned views. Row starts in W are aligned because K is a multiple of 32. No host launcher for MXFP8 GEMVs accepts subviews yet; the runtime that adds one checks the alignment before launch, as `prefill::gemm` does (codex-review cycle 4).
 
 ## Risks
 

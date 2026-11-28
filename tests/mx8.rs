@@ -65,7 +65,9 @@ fn the_probes_have_the_references_the_kernel_must_return() {
     assert_eq!((want[0].2, want[1].2), (1.9921875, 3.984375));
     assert!((want[2].2 - 448.0 * 2f64.powi(-120) * bf2f(BF16_MAX) as f64).abs() < 1e-6 * want[2].2);
     assert_eq!((want[3].2, want[4].2, want[5].2, want[6].2), (8.0, 0.0, 2f64.powi(-126), 0.0));
-    assert_eq!(want.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true, false, true, true, true, true]);
+    assert_eq!((want[7].2, want[8].2), (1.0, 2f64.powi(-126)));
+    assert_eq!(want.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true, false, true, true, true, true, true, true]);
+    assert_eq!((e4m3(0x30), bf2f(0x3d80)), (0.5, 0.0625));
     for (name, exact, v) in &want {
         if *exact {
             assert_eq!(*v as f32 as f64, *v, "{name}: exactly representable");

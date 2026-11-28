@@ -14,11 +14,11 @@ Each generated MXFP8 GEMV SHALL be checked on checkpoint-format bytes: E4M3 weig
 
 ### Requirement: MXFP8 GEMVs are probed at the edges of the f32 range
 
-Each generated MXFP8 GEMV SHALL be launched on seven probes of row 0, within one scale block, with activations zero except where the probe sets them: the six scenarios of kernel-codegen "MXFP8 block scales are applied where f32 cannot overflow or flush early" and weight 1 with scale byte 0x01 against 3.39e38 (3.984375). Outputs SHALL equal the reference exactly where BF16 represents it, and be within 1/256 otherwise.
+Each generated MXFP8 GEMV SHALL be launched on nine probes of row 0, within one scale block, with activations zero except where the probe sets them: the eight scenarios of kernel-codegen "MXFP8 block scales are applied where f32 cannot overflow or flush early" and weight 1 with scale byte 0x01 against 3.39e38 (3.984375). Outputs SHALL equal the reference exactly where BF16 represents it, and be within 1/256 otherwise.
 
 #### Scenario: Flash Next probes
 - **WHEN** `verify` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
-- **THEN** every MXFP8 GEMV reports all seven probes ok, including at N = 1 because they use row 0 within one scale block
+- **THEN** every MXFP8 GEMV reports all nine probes ok, including at N = 1 because they use row 0 within one scale block
 
 ### Requirement: MXFP8 GEMVs are timed over at least eight weight copies
 

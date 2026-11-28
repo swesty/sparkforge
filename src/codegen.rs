@@ -662,9 +662,16 @@ __device__ __forceinline__ void e4m3x4_to_f16x2(unsigned w, unsigned& h0, unsign
       : "=r"(h0), "=r"(h1) : "r"(w));
 }
 __device__ __forceinline__ float2 mx8_f16x2_to_f32x2(unsigned h) { return __half22float2(*reinterpret_cast<const __half2*>(&h)); }
+// f32 arithmetic that keeps subnormals: the module is compiled with --use_fast_math, which makes
+// plain f32 ops flush subnormal inputs and results to zero, and a subnormal partial (a weight times
+// a tiny activation, before a large scale) can still make a normal output.
+__device__ __forceinline__ float fma_sub(float a, float b, float c) { float d; asm("fma.rn.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c)); return d; }
+__device__ __forceinline__ float mul_sub(float a, float b) { float d; asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+__device__ __forceinline__ float add_sub(float a, float b) { float d; asm("add.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+__device__ __forceinline__ double f64_sub(float a) { double d; asm("cvt.f64.f32 %0, %1;" : "=d"(d) : "f"(a)); return d; }
 // UE8M0 byte e (2^(e - 127), 255 NaN) split into a factor for each weight and one for the chunk's
-// sum, so that neither step leaves f32's normal range early. The module is compiled with
-// --use_fast_math, which flushes subnormals to zero, so each weight times `pre` must stay normal:
+// sum, so that neither step leaves f32's normal range early (each weight times `pre` stays normal,
+// which also keeps full precision):
 //   e < 10:        pre 2^-117 (weight x pre >= 2^-126), after 2^(e - 10);
 //   10 <= e < 127: pre 2^(e - 127), after 1 (a BF16-max activation times a small scale stays finite);
 //   127 <= e:      pre 1, after 2^(e - 127) (a large scale times a tiny activation stays finite).
@@ -683,7 +690,8 @@ constexpr int N = @N@, K = @K@, WARPS = @WARPS@;
 static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
 }
 // MXFP8 decode GEMV (W8A16) y[N] = W[N,K] . x[K]: E4M3 weights [N,K] and UE8M0 scales [N,K/32]
-// as the checkpoint stores them, one output row per warp, 16 weight bytes per lane per load
+// as the checkpoint stores them (W and x 16-byte aligned: whole allocations or 16-byte-aligned
+// views, as for the BF16 GEMV; x is staged with 16-byte loads), one output row per warp, 16 weight bytes per lane per load
 // (evict-first), each block's scale applied where it cannot overflow f32 early, f32 accumulation.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y) {
@@ -696,11 +704,11 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
   if (row >= N) return;
   const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * K);
   const unsigned char* sr = S + (size_t)row * (K / 32);
-  // A chunk whose scale splits with `after` 1, or above 1 with a scaled sum below 2^100, adds into an
-  // f32 sum. Every other chunk goes to f64, which has no flush-to-zero and range to 2^1023: a tiny
-  // scale (after < 1, whose scaled sum may be an f32 subnormal), a scaled sum of 2^100 or more, and
-  // a chunk whose f32 sum overflowed before its terms cancelled (redone in f64 from the same
-  // operands). Real checkpoints never take the f64 path.
+  // f32 arithmetic here keeps subnormals (fma_sub, mul_sub, add_sub). A chunk whose scale splits
+  // with `after` 1, or above 1 with a scaled sum below 2^100, adds into an f32 sum. Every other
+  // chunk goes to f64, with range to 2^1023: a tiny scale (after < 1), a scaled sum of 2^100 or
+  // more, and a chunk whose f32 sum overflowed before its terms cancelled (redone in f64 from the
+  // same operands). Real checkpoints never take the f64 path.
   float accf = 0.f;
   double accd = 0.0;
 #pragma unroll 4
@@ -718,10 +726,10 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
       unsigned h0, h1;
       e4m3x4_to_f16x2(wv[j], h0, h1);
       const float2 a = mx8_f16x2_to_f32x2(h0), b = mx8_f16x2_to_f32x2(h1);
-      part = fmaf(a.x * s, __uint_as_float(xv[2 * j] << 16), part);
-      part = fmaf(a.y * s, __uint_as_float(xv[2 * j] & 0xffff0000u), part);
-      part = fmaf(b.x * s, __uint_as_float(xv[2 * j + 1] << 16), part);
-      part = fmaf(b.y * s, __uint_as_float(xv[2 * j + 1] & 0xffff0000u), part);
+      part = fma_sub(mul_sub(a.x, s), __uint_as_float(xv[2 * j] << 16), part);
+      part = fma_sub(mul_sub(a.y, s), __uint_as_float(xv[2 * j] & 0xffff0000u), part);
+      part = fma_sub(mul_sub(b.x, s), __uint_as_float(xv[2 * j + 1] << 16), part);
+      part = fma_sub(mul_sub(b.y, s), __uint_as_float(xv[2 * j + 1] & 0xffff0000u), part);
     }
     if (!isfinite(part)) {
       // Cold path: the f32 sum overflowed (or a weight or scale is NaN); redo the chunk in f64.
@@ -731,24 +739,26 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
         unsigned h0, h1;
         e4m3x4_to_f16x2(wv[j], h0, h1);
         const float2 a = mx8_f16x2_to_f32x2(h0), b = mx8_f16x2_to_f32x2(h1);
-        pd = fma((double)(a.x * s), (double)__uint_as_float(xv[2 * j] << 16), pd);
-        pd = fma((double)(a.y * s), (double)__uint_as_float(xv[2 * j] & 0xffff0000u), pd);
-        pd = fma((double)(b.x * s), (double)__uint_as_float(xv[2 * j + 1] << 16), pd);
-        pd = fma((double)(b.y * s), (double)__uint_as_float(xv[2 * j + 1] & 0xffff0000u), pd);
+        pd = fma(f64_sub(mul_sub(a.x, s)), f64_sub(__uint_as_float(xv[2 * j] << 16)), pd);
+        pd = fma(f64_sub(mul_sub(a.y, s)), f64_sub(__uint_as_float(xv[2 * j] & 0xffff0000u)), pd);
+        pd = fma(f64_sub(mul_sub(b.x, s)), f64_sub(__uint_as_float(xv[2 * j + 1] << 16)), pd);
+        pd = fma(f64_sub(mul_sub(b.y, s)), f64_sub(__uint_as_float(xv[2 * j + 1] & 0xffff0000u)), pd);
       }
-      accd = fma(pd, (double)after, accd);
+      accd = fma(pd, f64_sub(after), accd);
       continue;
     }
-    const float t = part * after;
-    if (after == 1.f || (after > 1.f && fabsf(t) < 0x1p100f)) accf += t; else accd = fma((double)part, (double)after, accd);
+    const float t = mul_sub(part, after);
+    if (after == 1.f || (after > 1.f && fabsf(t) < 0x1p100f)) accf = add_sub(accf, t); else accd = fma(f64_sub(part), f64_sub(after), accd);
   }
   // The warp reduces in f32 when no lane took the f64 path and every f32 sum is far inside range;
   // otherwise in f64, so huge lane sums that cancel stay exact.
   if (__all_sync(0xffffffffu, accd == 0.0 && fabsf(accf) < 0x1p100f)) {
-    const float r = warp_sum(accf);
+    float r = accf;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) r = add_sub(r, __shfl_xor_sync(0xffffffffu, r, o));
     if (lane == 0) y[row] = __float2bfloat16(r);
   } else {
-    double acc = accd + (double)accf;
+    double acc = accd + f64_sub(accf);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
     if (lane == 0) y[row] = __double2bfloat16(acc);

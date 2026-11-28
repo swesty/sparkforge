@@ -222,8 +222,8 @@ fn a_tied_dense_head_takes_the_resolved_embedding_format() {
     let k = g.kernels.iter().find(|k| k.entry == "gemv_lm_head").unwrap();
     assert_eq!((k.status, k.args.clone(), k.grid, k.dyn_smem), ("generated", vec!["W", "S", "x", "y"], [128_256 / 8, 1, 1], 8192));
     let src = &g.files[0].1;
-    let at = src.find("gemv_lm_head(").expect("source for the head");
-    assert!(src[at.saturating_sub(400)..at].contains("MXFP8 decode GEMV"), "the head uses the MXFP8 template");
+    let (ns, at) = (src.find("namespace gemv_lm_head_ns").expect("the head's namespace"), src.find("gemv_lm_head(").expect("source for the head"));
+    assert!(src[ns..at].contains("MXFP8 decode GEMV"), "the head uses the MXFP8 template");
     assert!(src.contains("namespace gemv_lm_head_ns {\nconstexpr int N = 128256, K = 4096, WARPS = 8;"), "{src}");
 }
 
