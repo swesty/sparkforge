@@ -1,7 +1,7 @@
 //! Host side of the MXFP8 decode GEMV check: decoders, operands, the reference and the timing copy
 //! count. The GPU half runs in `sparkforge verify` on a GB10.
 use sparkforge::fp4::{Rng, BF16_MAX};
-use sparkforge::mx8::{bench_copies, e4m3, ue8m0, Operands, BENCH_MIN_COPIES, BF16_MIN_NORMAL, BLOCK, EDGE_SCALES, PROBE_ROW};
+use sparkforge::mx8::{bench_copies, e4m3, scale_split, ue8m0, Operands, BENCH_MIN_COPIES, BF16_MIN_NORMAL, BLOCK, EDGE_SCALES, PROBE_ROW};
 
 fn bf2f(v: u16) -> f32 {
     f32::from_bits((v as u32) << 16)
@@ -16,6 +16,20 @@ fn every_ue8m0_byte_is_a_power_of_two_and_0xff_is_nan() {
     // What the kernel builds from bits: e << 23, with 0 as the subnormal 2^-127.
     assert_eq!(f32::from_bits(0x0040_0000) as f64, ue8m0(0));
     assert_eq!(f32::from_bits(127 << 23) as f64, 1.0);
+}
+
+#[test]
+fn the_kernel_scale_split_keeps_every_weight_product_normal() {
+    let smallest_weight = 2f64.powi(-9); // E4M3 0x01
+    for e in 0..=254u8 {
+        let (pre, after) = scale_split(e);
+        assert_eq!(pre as f64 * after as f64, ue8m0(e), "{e:#04x}: the factors multiply to the scale");
+        assert!(smallest_weight * pre as f64 >= 2f64.powi(-126), "{e:#04x}: weight x pre is normal under flush-to-zero");
+        assert!(pre <= 1.0 && pre.is_normal() && after.is_normal(), "{e:#04x}");
+    }
+    assert!(scale_split(0xff).0.is_nan());
+    // The two edge scales are the ones a flush-to-zero decoder loses: 2^-127 is an f32 subnormal.
+    assert!(!(ue8m0(0) as f32).is_normal() && (ue8m0(1) as f32).is_normal());
 }
 
 #[test]
@@ -42,32 +56,40 @@ fn the_reference_is_dequantize_then_dot() {
 }
 
 #[test]
-fn the_two_overflow_probes_need_the_scale_on_opposite_sides_of_the_activation() {
+fn the_probes_have_the_references_the_kernel_must_return() {
     let o = Operands::random(4, 64, &mut Rng(3)).unwrap();
-    let [(_, a, xa), (_, b, xb)] = o.probes();
-    let at = |o: &Operands, x: &[u16]| o.reference(&x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>()).unwrap()[PROBE_ROW];
-    // 448 x 2^-120 x 3.39e38 (about 1.1e5) and 4 x 2^127 x 2^-126 = 8: both finite.
-    let want_a = 448.0 * 2f64.powi(-120) * bf2f(BF16_MAX) as f64;
-    assert!((at(&a, &xa) - want_a).abs() < 1e-6 * want_a);
-    assert_eq!(at(&b, &xb), 8.0);
+    let want: Vec<(&str, bool, f64)> = o.probes().iter()
+        .map(|p| (p.name, p.exact, p.ops.reference(&p.x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>()).unwrap()[PROBE_ROW]))
+        .collect();
+    // Each edge scale alone against BF16 max: (2 - 2^-7) x 2^127 x 2^-127 and x 2^-126.
+    assert_eq!((want[0].2, want[1].2), (1.9921875, 3.984375));
+    assert!((want[2].2 - 448.0 * 2f64.powi(-120) * bf2f(BF16_MAX) as f64).abs() < 1e-6 * want[2].2);
+    assert_eq!((want[3].2, want[4].2), (8.0, 0.0));
+    assert_eq!(want.iter().map(|w| w.1).collect::<Vec<_>>(), [true, true, false, true, true]);
+    for (name, exact, v) in &want {
+        if *exact {
+            assert_eq!(*v as f32 as f64, *v, "{name}: exactly representable");
+        }
+    }
     assert_eq!(bf2f(BF16_MIN_NORMAL), 2f32.powi(-126));
-    // In f32 the scale must come before a huge activation and after a tiny one; the kernel picks by
-    // scale (below 1: before; 1 or more: after the chunk's sum).
+    // Why the kernel needs its scale order and the f64 fallback, in f32 arithmetic.
     let (big_x, small_s) = (bf2f(BF16_MAX), 2f32.powi(-120));
     assert!((448.0 * small_s * big_x).is_finite() && (448.0 * big_x * small_s).is_infinite());
     let (tiny_x, big_s) = (2f32.powi(-126), 2f32.powi(127));
     assert!((4.0 * tiny_x * big_s) == 8.0 && (4.0 * big_s * tiny_x).is_infinite());
+    let chunk = 2f32 * big_s;
+    assert!(chunk.is_infinite() && (chunk + -chunk).is_nan() && (2f64 * 2f64.powi(127)) - (2f64 * 2f64.powi(127)) == 0.0);
 }
 
 #[test]
-fn a_one_block_gemv_covers_both_edge_scales_in_two_launches() {
+fn a_one_block_gemv_covers_both_edge_scales_and_every_probe() {
     let o = Operands::random(1, 32, &mut Rng(5)).unwrap();
     assert_eq!(o.s, [EDGE_SCALES[0]]);
     assert_eq!(o.edge_swapped().unwrap().s, [EDGE_SCALES[1]]);
     assert!(Operands::random(1, 64, &mut Rng(5)).unwrap().edge_swapped().is_none(), "two bytes hold both");
-    // Both probes set up row 0, which exists at N = 1.
-    for (_, p, x) in o.probes() {
-        assert!(p.reference(&x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>()).unwrap()[PROBE_ROW].is_finite());
+    // Every probe sets up row 0 and fits in one 32-element block, so all run at N = 1, K = 32.
+    for p in o.probes() {
+        assert!(p.ops.reference(&p.x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>()).unwrap()[PROBE_ROW].is_finite(), "{}", p.name);
     }
 }
 

@@ -33,10 +33,33 @@ pub fn ue8m0(e: u8) -> f64 {
     if e == 0xff { f64::NAN } else { 2f64.powi(e as i32 - 127) }
 }
 
+/// The kernel's split of UE8M0 byte `e` (`ue8m0_split` in the generated source) into a factor
+/// for each weight and one for each 16-element sum; their product is 2^(e - 127). The module is
+/// compiled with fast math, which flushes subnormals to zero, so every E4M3 weight times `pre`
+/// stays normal (pre >= 2^-117), and `pre` is at most 1 so a large activation cannot overflow early.
+pub fn scale_split(e: u8) -> (f32, f32) {
+    let p2 = |x: i32| 2f32.powi(x);
+    match e {
+        0..=9 => (p2(-117), p2(e as i32 - 10)),
+        10..=126 => (p2(e as i32 - 127), 1.0),
+        127..=254 => (1.0, p2(e as i32 - 127)),
+        255 => (f32::NAN, 1.0),
+    }
+}
+
 /// Weight copies `verify --bench` rotates through for a GEMV of `bytes_one` weight and scale bytes:
 /// at least `BENCH_MIN_COPIES`, and enough to make 3 x L2.
 pub fn bench_copies(bytes_one: usize, l2: usize) -> usize {
     (3 * l2).div_ceil(bytes_one.max(1)).max(BENCH_MIN_COPIES)
+}
+
+/// One probe of `Operands::probes`.
+pub struct Probe {
+    pub name: &'static str,
+    /// The reference is exactly representable in BF16, so the output must equal it.
+    pub exact: bool,
+    pub ops: Operands,
+    pub x: Vec<u16>,
 }
 
 /// Random MXFP8 operands of one `n` x `k` GEMV in checkpoint format.
@@ -78,26 +101,42 @@ impl Operands {
         (self.s.len() == 1).then(|| Operands { s: vec![EDGE_SCALES[1]], ..self.clone() })
     }
 
-    /// Two overflow probes, each a copy of these operands and BF16 activations that are zero except
-    /// at K 0, compared on row `PROBE_ROW` only (other rows may overflow legitimately):
-    /// - weight 448 (0x7e) with scale 2^-120 (0x07) against `fp4::BF16_MAX` (3.39e38): the output
-    ///   is about 1.1e5, but 448 x 3.39e38 does not fit in f32;
-    /// - weight 4 (0x48) with scale 2^127 (0xfe) against 2^-126: the output is exactly 8, but
-    ///   4 x 2^127 does not fit in f32.
-    ///
-    /// No single order of the two multiplies passes both.
-    pub fn probes(&self) -> [(&'static str, Operands, Vec<u16>); 2] {
-        let probe = |w: u8, s: u8, x0: u16| {
+    /// Probes of row `PROBE_ROW` (it exists at N = 1), each a copy of these operands with BF16
+    /// activations that are zero except where it sets them. Other rows may overflow legitimately;
+    /// compare only `PROBE_ROW`. `exact` probes have a reference that BF16 represents exactly, so
+    /// the GPU must return it bit for bit:
+    /// - each edge scale alone: weight 1 with scale 2^-127 (0x00) or 2^-126 (0x01) against
+    ///   `fp4::BF16_MAX`: exactly 1.9921875 and 3.984375, which a decoder that flushed either
+    ///   scale to zero cannot produce;
+    /// - weight 448 (0x7e), scale 2^-120 (0x07), activation `fp4::BF16_MAX`: about 1.1e5, but
+    ///   448 x 3.39e38 does not fit in f32;
+    /// - weight 4 (0x48), scale 2^127 (0xfe), activation 2^-126: exactly 8, but 4 x 2^127 does not
+    ///   fit in f32;
+    /// - weights +1, +1, -1, -1 at K 0, 1, 16, 17 with scale 2^127 and activations 1 there: the two
+    ///   16-element chunks scale to +2^128 and -2^128, which overflow f32, but the output is
+    ///   exactly 0.
+    pub fn probes(&self) -> Vec<Probe> {
+        let probe = |name: &'static str, exact: bool, s: u8, wx: &[(usize, u8, u16)]| {
             let mut o = self.clone();
-            o.w[PROBE_ROW * self.k] = w;
             o.s[PROBE_ROW * self.k / BLOCK] = s;
             let mut x = vec![0u16; self.k];
-            x[0] = x0;
-            (o, x)
+            for &(c, w, xv) in wx {
+                o.w[PROBE_ROW * self.k + c] = w;
+                x[c] = xv;
+            }
+            Probe { name, exact, ops: o, x }
         };
-        let (a, xa) = probe(0x7e, 0x07, crate::fp4::BF16_MAX);
-        let (b, xb) = probe(0x48, 0xfe, BF16_MIN_NORMAL);
-        [("BF16-max activation x scale 2^-120", a, xa), ("scale 2^127 x activation 2^-126", b, xb)]
+        const ONE: u8 = 0x38;
+        const MINUS_ONE: u8 = 0xb8;
+        const BF16_ONE: u16 = 0x3f80;
+        let max = crate::fp4::BF16_MAX;
+        vec![
+            probe("scale 0x00 alone", true, EDGE_SCALES[0], &[(0, ONE, max)]),
+            probe("scale 0x01 alone", true, EDGE_SCALES[1], &[(0, ONE, max)]),
+            probe("BF16-max activation x scale 2^-120", false, 0x07, &[(0, 0x7e, max)]),
+            probe("scale 2^127 x activation 2^-126", true, 0xfe, &[(0, 0x48, BF16_MIN_NORMAL)]),
+            probe("chunks of +-2^128 cancel", true, 0xfe, &[(0, ONE, BF16_ONE), (1, ONE, BF16_ONE), (16, MINUS_ONE, BF16_ONE), (17, MINUS_ONE, BF16_ONE)]),
+        ]
     }
 
     /// f64 reference: row r is the sum over K of e4m3(w) x ue8m0(scale of its block) x x.

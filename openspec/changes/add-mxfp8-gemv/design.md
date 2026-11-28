@@ -23,16 +23,29 @@ A lane reads 16 consecutive weight bytes, so a warp reads 512 contiguous bytes o
 - **Why 1:** it is the simplest rule and the lowest register count.
 - **No split-K:** every Flash Next MXFP8 shape except `gdn_in_proj_a` and `gdn_in_proj_b` (48 rows each, 0.13 MB, fused into `gdn_in_proj` when formats match) has at least 1,280 rows, so at least 160 blocks.
 
-### 3. Where the scale is applied depends on the scale
+### 3. Each scale is split between the weights and the chunk sums
 
-A scale below 1 multiplies each decoded weight before the FMA with the activation (`part = fma(w * s, x, part)`); a scale of 1 or more multiplies the 16-element partial sum (`acc = fma(part, s, acc)`). Both forms cost one multiply per element and one FMA per chunk.
+Byte e is split into `pre` for each weight and `after` for each 16-element sum (`ue8m0_split`, mirrored by `mx8::scale_split`):
 
-- **Why:** neither fixed order is safe at both ends of the range. Scaling after the dot product overflows f32 for a BF16-max activation (3.39e38) times a weight of 448, even when a scale of 2^-120 makes the true product small; scaling first overflows for weight 4 times a scale of 2^127, even when an activation of 2^-126 makes the true product 8 (codex-review of #31). With the split, an f32 overflow in either step implies the true product overflows too.
-- **Decoding the scale:** 2^(e − 127) is built from bits (`e << 23`), with `e = 0` giving the subnormal 2^-127 (bits `0x00400000`) and `e = 255` giving NaN.
+| e | pre | after |
+|---|---|---|
+| 0–9 | 2^-117 | 2^(e − 10) |
+| 10–126 | 2^(e − 127) | 1 |
+| 127–254 | 1 | 2^(e − 127) |
+| 255 | NaN | 1 |
+
+`part = fma(w * pre, x, part)` per weight, then `t = part * after` per chunk, added to an f32 sum when |t| < 2^100 and redone in f64 otherwise. The warp reduces in f32 unless some lane took the f64 path or holds a sum of 2^100 or more.
+
+- **Why the split:** neither fixed order is safe across the range (codex-review of #31).
+  - Scaling after the dot product overflows f32 for a BF16-max activation (3.39e38) times a weight of 448, even when a scale of 2^-120 makes the true product small.
+  - Scaling first overflows for weight 4 times 2^127, even when an activation of 2^-126 makes the true product 8.
+  - The module is compiled with `--use_fast_math`, which flushes subnormals to zero, so scale byte 0x00 (2^-127) multiplied into a weight gave 0. A verify probe caught this on spark-5. `pre` ≥ 2^-117 keeps every E4M3 weight (≥ 2^-9) normal after the multiply. For e < 10 the true product is at most 448 x 2^-117 x 2^128 ≈ 2^20, so the larger `pre` cannot overflow.
+- **Why f64 only on the rare path:** two chunks of ±2 at scale 2^127 overflow to opposite infinities in f32 and give NaN, although the true sum is 0. Carrying every chunk in f64 cost the small GEMVs about 20% (`shared_down` 187 to 150 GB/s); the f32 path with an f64 fallback costs about 5% on them and nothing measurable on the large ones.
+- **Remaining limit:** products below 2^-126 (a subnormal activation, for example) are flushed, as everywhere else in the fast-math module.
 
 ### 4. Fusion where formats match in every layer
 
-`gdn_in_proj` and `qsa_in_proj` are planned only when all four members share one format in every layer. Otherwise the members stay separate classes, split by format as today. This mirrors `shared_gate_up`. A per-layer partial fusion would need two shapes of the same op and a loader that stacks some layers but not others; that complexity buys nothing for the reference checkpoint.
+`gdn_in_proj` and `qsa_in_proj` are planned only when all four members share one format in every layer, and that format has no per-tensor scale (BF16 or MXFP8). An NVFP4 member's global scale would need its own row segment, and its 64-row tiling could be lost (q/k/v and z tile, 16,480 stacked rows do not); BF16 and MXFP8 members keep their K, so the fused GEMV has a kernel whenever they do. Otherwise the members stay separate classes, split by format as today. This mirrors `shared_gate_up`. A per-layer partial fusion would need two shapes of the same op and a loader that stacks some layers but not others; that complexity buys nothing for the reference checkpoint.
 
 ### 5. Timing rotates at least 8 copies
 

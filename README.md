@@ -73,8 +73,9 @@ Generated kernels (all compile for `sm_121a` with NVRTC 13 and match the CPU ref
   reproducible. Routed experts get one launch for all active experts, with expert ids read from the GPU.
 - `gemv_<linear>` for MXFP8 weights — BF16 activations against E4M3 weights with a power-of-two (UE8M0) scale per 32
   (W8A16), reading the checkpoint's row-major layout as stored: one output row per warp, 16 weight bytes per lane per
-  evict-first load, two `cvt.rn.f16x2.e4m3x2` per 4 bytes, each weight scaled by its block before the activation
-  multiply, f32 accumulation. Projections that share an input (Flash Next's GDN `in_proj_{qkv,z,a,b}` and sparse-attention
+  evict-first load, two `cvt.rn.f16x2.e4m3x2` per 4 bytes, each block scale split between the weights and the
+  16-element sums so nothing overflows or flushes to zero early under fast math, f32 accumulation with an f64
+  fallback for huge chunk sums. Projections that share an input (Flash Next's GDN `in_proj_{qkv,z,a,b}` and sparse-attention
   `q/k/v/indexer` projections) are planned as one GEMV over their stacked rows.
 
 - `gemm_<linear>` — BF16 prefill GEMM (C = A · Wᵀ, f32 accumulation) with the prompt length as an argument: a
@@ -216,11 +217,11 @@ activations not included). Walking M down each weight tile
 
 | MXFP8 GEMV, Flash Next (spark-5, CUDA 13.0, 2026-11-28) | Weight + scale bytes | Max error | µs | GB/s |
 |---|---|---|---|---|
-| `gemv_gdn_in_proj` (16,480 x 2560, fused q/k/v, z, a, b) | 43.5 MB | 3.7e-3 | 176 | 247 |
-| `gemv_qsa_in_proj` (13,952 x 2560, fused q, k, v, indexer) | 36.8 MB | 3.8e-3 | 147 | 250 |
-| `gemv_gdn_out_proj`, `gemv_qsa_o_proj` (2560 x 6144) | 16.2 MB | 3.7e-3 | 70 | 232 |
-| `gemv_shared_gate_up` (1280 x 2560) | 3.4 MB | 3.7e-3 | 15.8 | 212-216 |
-| `gemv_shared_down` (2560 x 640) | 1.7 MB | 3.6e-3 | 8.9 | 187-190 |
+| `gemv_gdn_in_proj` (16,480 x 2560, fused q/k/v, z, a, b) | 43.5 MB | 3.7e-3 | 166 | 262-263 |
+| `gemv_qsa_in_proj` (13,952 x 2560, fused q, k, v, indexer) | 36.8 MB | 3.8e-3 | 141 | 261 |
+| `gemv_gdn_out_proj`, `gemv_qsa_o_proj` (2560 x 6144) | 16.2 MB | 3.7e-3 | 70 | 232-233 |
+| `gemv_shared_gate_up` (1280 x 2560) | 3.4 MB | 3.7e-3 | 16.2 | 207-209 |
+| `gemv_shared_down` (2560 x 640) | 1.7 MB | 3.6e-3 | 9.6 | 174-177 |
 
   MXFP8 timing rotates at least 8 weight copies: with 2 copies of a 43.5 MB matrix (what 3x the L2 gives) part of it
   stayed in L2 and read 270-280 GB/s. The Llama 3.1 8B BF16 `gemv_lm_head` read 238 GB/s in the same session, so

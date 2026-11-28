@@ -903,13 +903,13 @@ impl Ctx<'_> {
         if let Some(sw) = ops.edge_swapped() {
             err = err.max(max_err(&run(&sw, &dx, &mut dy)?, &sw.reference(&xf)?));
         }
-        let mut case = format!("N {n} K {kk}, scales 0x00 and 0x01 included");
-        for (name, o, px) in ops.probes() {
-            let want = o.reference(&px.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>())?[PROBE_ROW];
-            let got = run(&o, &s.memcpy_stod(&px)?, &mut dy)?[PROBE_ROW];
-            // The BF16 output must be the BF16 rounding of the reference (8 exactly for the second).
-            let ok = got.is_finite() && (got as f64 - want).abs() <= want.abs() / 256.0;
-            case += &format!(", {name} {}", if ok { "ok" } else { "WRONG" });
+        let mut case = format!("N {n} K {kk}");
+        for p in ops.probes() {
+            let want = p.ops.reference(&p.x.iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>())?[PROBE_ROW];
+            let got = run(&p.ops, &s.memcpy_stod(&p.x)?, &mut dy)?[PROBE_ROW];
+            // Exact probes must return the reference bit for bit; the other within one BF16 ulp.
+            let ok = got.is_finite() && if p.exact { got as f64 == want } else { (got as f64 - want).abs() <= want.abs() / 256.0 };
+            case += &format!(", {} {}", p.name, if ok { "ok" } else { "WRONG" });
             if !ok {
                 err = f64::INFINITY;
             }

@@ -176,12 +176,32 @@ fn fusion_never_costs_a_member_its_kernel() {
     assert!(p.ops.iter().all(|o| o.name != "gdn_in_proj"), "not fused");
     let fp4 = |n: &str| p.gemv.iter().find(|g| g.linear == n).unwrap_or_else(|| panic!("missing {n}")).fp4.is_some();
     assert!(fp4("gdn_in_proj_qkv") && fp4("gdn_in_proj_z") && !fp4("gdn_in_proj_a"), "q/k/v and z keep their NVFP4 GEMVs");
-    assert!(p.notes.iter().any(|n| n.contains("gdn_in_proj: its 16480 stacked rows would lose a decode kernel")), "{:#?}", p.notes);
+    assert!(p.notes.iter().any(|n| n.contains("gdn_in_proj: its members carry per-tensor scales")), "{:#?}", p.notes);
     let g = codegen::generate(&p);
     for e in ["gemv_gdn_in_proj_qkv", "gemv_gdn_in_proj_z"] {
         assert_eq!(g.kernels.iter().find(|k| k.entry == e).unwrap().status, "generated", "{e}");
     }
     op_exists(&p, "qsa_in_proj");
+}
+
+#[test]
+fn members_with_per_tensor_scales_never_fuse() {
+    // All four sparse-attention input projections NVFP4 (codex-review fp:021d94e1bdc4): the stacked
+    // 13,952 rows tile 64, but each member has its own global scale, which a plain stack would lose.
+    let mut v = raw();
+    for (k, e) in ql(&mut v).iter_mut() {
+        if ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.indexer.index_qk_proj"].iter().any(|p| k.ends_with(p)) {
+            *e = json!({"quant_algo": "NVFP4", "group_size": 16});
+        }
+    }
+    let p = plan_of(&spec_of(&v).unwrap());
+    assert!(p.ops.iter().all(|o| o.name != "qsa_in_proj"), "not fused");
+    for n in ["qsa_q_proj", "qsa_k_proj", "qsa_v_proj", "qsa_index_qk_proj"] {
+        assert_eq!(p.ops.iter().find(|o| o.name == n).unwrap_or_else(|| panic!("missing {n}")).format, Some(WeightFormat::Nvfp4), "{n}");
+    }
+    assert!(p.gemv.iter().find(|g| g.linear == "qsa_q_proj").unwrap().fp4.is_some(), "q keeps its own NVFP4 GEMV and global scale");
+    assert!(p.notes.iter().any(|n| n.contains("qsa_in_proj: its members carry per-tensor scales")), "{:#?}", p.notes);
+    op_exists(&p, "gdn_in_proj");
 }
 
 fn op_exists(p: &plan::Plan, n: &str) {

@@ -8,9 +8,13 @@ An MXFP8 GEMV SHALL read E4M3 weights `[N, K]` and UE8M0 scales `[N, K/32]`, bot
 - **WHEN** a weight's scale bytes include 0x00 and 0x01
 - **THEN** those blocks contribute 2^-127 and 2^-126 times their values, as the f64 reference does
 
-### Requirement: MXFP8 block scales are applied where f32 cannot overflow early
+### Requirement: MXFP8 block scales are applied where f32 cannot overflow or flush early
 
-A block scale below 1 SHALL multiply each weight before the activation multiply, and a scale of 1 or more SHALL multiply the 16-element partial sum, so an intermediate overflows f32 only when the true product does.
+Each block scale SHALL be split into a factor for each weight, between 2^-117 and 1, and one for each 16-element sum, so that under flush-to-zero no weight product is flushed and no intermediate overflows before the true product does. A scaled chunk sum that reaches 2^100 or is not finite SHALL be scaled and summed across the warp in f64.
+
+#### Scenario: Subnormal scale
+- **WHEN** a row has weight 1 with scale byte 0x00 (2^-127, an f32 subnormal) at an activation of 3.39e38 and zero activations elsewhere
+- **THEN** its output is exactly 1.9921875
 
 #### Scenario: BF16-max activation
 - **WHEN** a row has weight 448 with scale 2^-120 at an activation of 3.39e38 and zero activations elsewhere
@@ -19,6 +23,10 @@ A block scale below 1 SHALL multiply each weight before the activation multiply,
 #### Scenario: Largest scale against a tiny activation
 - **WHEN** a row has weight 4 with scale 2^127 at an activation of 2^-126 and zero activations elsewhere
 - **THEN** its output is exactly 8, although 4 x 2^127 does not fit in f32
+
+#### Scenario: Chunks that cancel
+- **WHEN** a row has weights +1, +1, -1, -1 at K 0, 1, 16 and 17 with scale 2^127 and activations of 1 there
+- **THEN** its output is exactly 0, although each 16-element chunk scales to ±2^128
 
 ### Requirement: MXFP8 weights never reach the BF16 GEMV
 

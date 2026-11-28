@@ -13,18 +13,18 @@ Batch-1 decode on GB10 is limited by DRAM bandwidth, so the bytes read per token
 - **MXFP8 decode GEMV (W8A16).** A generated `gemv_<linear>` for every MXFP8 linear with K a multiple of 32. It is one entry point per linear, with every shape a `constexpr`.
   - It reads the checkpoint's own layout: E4M3 weights `[N, K]` and UE8M0 scales `[N, K/32]`, both row-major, exactly as the loader copies them today. There is no repack.
   - Each warp computes one output row, and each lane streams 16 weight bytes per load. `cvt.rn.f16x2.e4m3x2` decodes each pair of weights.
-  - The block's power-of-two scale multiplies each weight before the BF16 activation does. The sum is accumulated in f32 and rounded once to BF16.
+  - The block's power-of-two scale is split between each weight and each 16-element sum, so nothing overflows or flushes to zero early under `--use_fast_math` (design decision 3). Sums accumulate in f32, with an f64 fallback for chunk sums of 2^100 or more, and round once to BF16.
   - The activation vector is staged in shared memory, as in the BF16 GEMV. Activations are not quantized.
 - **Fused input projections.** The planner fuses projections that share an input into one GEMV over stacked rows, when every member has the same format in every layer (the rule `shared_gate_up` already follows):
   - `gdn_in_proj`: `in_proj_qkv`, `in_proj_z`, `in_proj_a` and `in_proj_b` (16,480 x 2560 for Flash Next);
   - `qsa_in_proj`: `q_proj`, `k_proj`, `v_proj` and `indexer.index_qk_proj` (13,952 x 2560).
 
-  MXFP8 has no per-tensor scale, so stacking rows is a plain concatenation of weights and of scales. These are the bases for fusions F4 and F6 (M5).
+  Only formats without a per-tensor scale fuse (BF16 and MXFP8), so stacking rows is a plain concatenation of weights and of scales. These are the bases for fusions F4 and F6 (M5).
 - **Planner.** An MXFP8 GEMV gets 8 warps per block, 1 row per warp and a grid of ceil(N/8). The rule comes from a GB10 prototype in which 1 row per warp was at least as fast as 2, 4 or 8. An MXFP8 linear whose staged activation exceeds the per-block shared-memory limit is noted, as BF16 already is.
 - **Codegen.** MXFP8 GEMVs are `generated`, in hybrid and dense plans. A Flash Next plan now generates its GDN, sparse-attention and shared-expert projections as well as its NVFP4 expert GEMVs.
 - **Verification.** `sparkforge verify` checks each MXFP8 GEMV against an f64 reference that decodes the E4M3 and UE8M0 bytes itself.
   - The scales include 0x00 (2^-127, an f32 subnormal) and 0x01.
-  - One row carries a BF16-max activation times a small block scale, which must stay finite.
+  - Five probes check each edge scale alone, a BF16-max activation times a small scale, the largest scale times a tiny activation, and chunks that cancel at the largest scale.
   - With `--bench`, weights rotate through at least 8 copies and at least 3 x L2. In the prototype, two copies of a 43.5 MB matrix (the 3 x L2 rule alone) left part of it in L2 and read 270–280 GB/s, against 247–257 GB/s with 16 copies.
 
 **Expected GB10 effect.** M2's bar is at least 225 GB/s for GEMVs of 10 MB or more, at an error of at most 1/64. The standalone prototype on spark-5 (CUDA 13.0, 16 rotated copies) measured:

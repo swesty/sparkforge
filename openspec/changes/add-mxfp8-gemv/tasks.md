@@ -29,7 +29,13 @@
 
 ## 6. codex-review cycle 1 (#31)
 
-- [x] 6.1 `fp:b686b7d5b3cf`: fuse only when the stacked rows keep any decode kernel a member has alone. Verify: `tests/flash_next.rs` with all four GDN input projections NVFP4 keeps `gemv_gdn_in_proj_qkv` and `gemv_gdn_in_proj_z` generated (the test failed before the fix).
+- [x] 6.1 `fp:b686b7d5b3cf`: never fuse away a member's kernel (superseded by 7.1, which covers it). Verify: `tests/flash_next.rs` with all four GDN input projections NVFP4 keeps `gemv_gdn_in_proj_qkv` and `gemv_gdn_in_proj_z` generated (the test failed before the fix).
 - [x] 6.2 `fp:f67e8b1dae7c`: an MXFP8 GEMV with no MXFP8 plan stays `planned` instead of reaching the BF16 GEMV by name. Verify: `tests/plan.rs` with a tied MXFP8 head at K = 4104 (failed before the fix).
 - [x] 6.3 `fp:5e3cffb47e9c`: apply a scale of 1 or more to the chunk's partial sum. Verify on spark-5: the probe weight 4 x scale 2^127 x activation 2^-126 returns 8 on every MXFP8 GEMV, and `--bench` is unchanged.
 - [x] 6.4 `fp:ca2ba175444a`: cover both edge scales and both probes at N = 1, K = 32. Verify: `tests/mx8.rs`.
+
+## 7. codex-review cycle 2 (#31)
+
+- [x] 7.1 `fp:021d94e1bdc4`: fuse only formats without per-tensor scales (BF16, MXFP8). Verify: `tests/flash_next.rs` with all four sparse-attention projections NVFP4 keeps them separate with their own NVFP4 GEMVs (failed before the fix); the all-NVFP4 GDN test still keeps `gemv_gdn_in_proj_qkv` and `gemv_gdn_in_proj_z`.
+- [x] 7.2 `fp:e26276343fcd`: carry a chunk whose scaled sum reaches 2^100 or is not finite in f64, and reduce the warp in f64 when any lane did. Verify on spark-5: the cancelling probe returns 0 on every MXFP8 GEMV.
+- [x] 7.3 `fp:b587cfc62c60`: probe each edge scale alone. Verify on spark-5: the probes found scale byte 0x00 flushed to zero under `--use_fast_math`; after splitting each scale (design decision 3) every MXFP8 GEMV returns 1.9921875 and 3.984375 exactly, and `tests/mx8.rs` checks the split for every byte.
