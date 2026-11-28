@@ -72,7 +72,7 @@ impl<'a> Kernels<'a> {
         let mut map = HashMap::new();
         let mut missing = vec![];
         for name in KERNELS {
-            match (g.kernels.iter().find(|k| k.entry == name && k.status == "generated"), e.funcs.get(name)) {
+            match (g.kernels.iter().find(|k| k.entry == name && k.status == "generated"), e.func(name)) {
                 (Some(entry), Some(func)) => {
                     map.insert(name, Kernel { entry, func });
                 }
@@ -92,14 +92,16 @@ impl<'a> Kernels<'a> {
     }
 }
 
-/// Every prefill-only kernel: the prefill GEMMs (with their tiles) and `attn_prefill`.
-pub const PREFILL_KERNELS: [&str; 5] = ["gemm_qkv_proj", "gemm_o_proj", "gemm_gate_up_proj", "gemm_down_proj", "attn_prefill"];
+/// Every prefill-only kernel: the prefill GEMMs (with their tiles), `attn_prefill`, and
+/// `v_nonfinite`, which tells it whether its V range holds a value that isn't finite.
+pub const PREFILL_KERNELS: [&str; 6] = ["gemm_qkv_proj", "gemm_o_proj", "gemm_gate_up_proj", "gemm_down_proj", "attn_prefill", "v_nonfinite"];
 
 /// The prefill GEMMs and attention of a dense plan, each with its plan entry, bound to the model
 /// they were generated for and the context they were loaded in.
 pub struct PrefillKernels<'a> {
     gemm: HashMap<&'static str, Gemm<'a>>,
     attn: Kernel<'a>,
+    vscan: Kernel<'a>,
     block_m: u32,
     model: &'a ModelSpec,
     ctx: &'a Arc<CudaContext>,
@@ -112,7 +114,7 @@ impl<'a> PrefillKernels<'a> {
         crate::prefill::check_origin(p, g, e)?;
         let found = |name: &str| -> Option<Kernel<'a>> {
             let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated")?;
-            Some(Kernel { entry, func: e.funcs.get(name)? })
+            Some(Kernel { entry, func: e.func(name)? })
         };
         let mut gemm = HashMap::new();
         let mut missing = vec![];
@@ -122,18 +124,19 @@ impl<'a> PrefillKernels<'a> {
                 Err(_) => missing.push(*name),
             }
         }
-        let attn = found("attn_prefill");
+        let (attn, vscan) = (found("attn_prefill"), found("v_nonfinite"));
         let pa = p.prefill_attn.as_ref();
         if attn.is_none() || pa.is_none() { missing.push("attn_prefill"); }
+        if vscan.is_none() { missing.push("v_nonfinite"); }
         ensure!(missing.is_empty(), "prefill needs kernels that were not generated: {}", missing.join(", "));
-        Ok(Self { gemm, attn: attn.expect("checked"), block_m: pa.expect("checked").block_m, model: &p.model, ctx: &e.ctx })
+        Ok(Self { gemm, attn: attn.expect("checked"), vscan: vscan.expect("checked"), block_m: pa.expect("checked").block_m, model: &p.model, ctx: &e.ctx })
     }
 }
 
 /// Bytes `Runtime::enable_prefill` allocates for chunks of `rows` prompt tokens.
 pub fn prefill_bytes(m: &ModelSpec, rows: usize) -> u64 {
     let (h, inter, q, qkv) = (m.hidden as u64, m.intermediate as u64, m.q_dim() as u64, m.qkv_dim() as u64);
-    rows as u64 * ((4 * h + qkv + q + 3 * inter) * 2 + 4)
+    rows as u64 * ((4 * h + qkv + q + 3 * inter) * 2 + 4) + 4
 }
 
 /// Activations for a chunk of up to `rows` prompt tokens.
@@ -149,6 +152,8 @@ struct PrefillBufs<'a> {
     gate_up: CudaSlice<u16>,
     act: CudaSlice<u16>,
     down: CudaSlice<u16>,
+    /// Set by `v_nonfinite` when the V range a layer's attention reads holds a value that isn't finite.
+    v_bad: CudaSlice<u32>,
 }
 
 /// Device addresses of one layer's weights, row-major `[n][k]` bf16, fused as the binding packs
@@ -354,6 +359,7 @@ impl<'a> Runtime<'a> {
             gate_up: s.alloc_zeros(rows * 2 * inter)?,
             act: s.alloc_zeros(rows * inter)?,
             down: s.alloc_zeros(rows * h)?,
+            v_bad: s.alloc_zeros(1)?,
         });
         Ok(())
     }
@@ -364,17 +370,16 @@ impl<'a> Runtime<'a> {
     /// before `start` must already be in the cache.
     pub fn prefill(&mut self, tokens: &[u32], start: usize) -> Result<()> {
         let rows = self.prefill.as_ref().map(|p| p.rows).context("prefill was not enabled")?;
-        // A failed prefill or step may have left the cache prefix this one attends half written.
-        self.cur.check_fresh()?;
         ensure!(!tokens.is_empty(), "an empty prompt");
         let end = start.checked_add(tokens.len()).context("prompt positions overflow")?;
-        let capacity = self.cur.capacity();
-        ensure!(end <= capacity, "positions {start}..{end} are past the cache capacity {capacity}");
+        // Fresh, within the cache, and attending only positions no failed operation half wrote.
+        self.cur.check_prefill(start, end)?;
         ensure!(end <= i32::MAX as usize, "positions {start}..{end} overflow the kernels' int positions");
         let rows_m = self.w.embed_rows;
         ensure!(tokens.iter().all(|&t| (t as usize) < rows_m), "a prompt token is past the {rows_m} embedding rows");
-        // Every launch below writes the device position; until the last one succeeds it is unknown.
-        self.cur.begin();
+        // Every launch below writes the device position and the cache from `start`; until the last
+        // one succeeds both are unknown.
+        self.cur.begin(start..end);
         for (i, chunk) in tokens.chunks(rows).enumerate() {
             self.prefill_chunk(chunk, start + i * rows)?;
         }
@@ -414,6 +419,9 @@ impl<'a> Runtime<'a> {
         let a = &pb.k.attn;
         let attn_cfg = LaunchConfig { grid_dim: (m.heads, n.div_ceil(pb.k.block_m as usize) as u32, 1), ..a.cfg() };
         let (n32, start32) = (n as i32, start as i32);
+        let vs = &pb.k.vscan;
+        // The V values this chunk's attention reads: positions 0..start + n.
+        let v_elems = ((start + n) * m.kv_dim() as usize) as i32;
         let at = |x: &CudaSlice<u16>| Buf { ptr: addr(&s, x), len: x.len() };
         let (bx, bxn, bqkv, batt, bo, bgu, bact, bdown) = (at(&pb.x), at(&pb.xn), at(&pb.qkv), at(&pb.att), at(&pb.o), at(&pb.gate_up), at(&pb.act), at(&pb.down));
         let gemm = |name: &str, a: Buf, wp: u64, c: Buf| -> Result<()> {
@@ -429,8 +437,12 @@ impl<'a> Runtime<'a> {
             gemm("gemm_qkv_proj", bxn, lw.qkv, bqkv)?;
             unsafe {
                 s.launch_builder(rope.func).arg(&bqkv.ptr).arg(&mut self.k_cache[l]).arg(&mut self.v_cache[l]).arg(&self.d_pos).launch(rows(rope))?;
+            }
+            s.memset_zeros(&mut pb.v_bad)?;
+            unsafe {
+                s.launch_builder(vs.func).arg(&self.v_cache[l]).arg(&v_elems).arg(&mut pb.v_bad).launch(vs.cfg())?;
                 s.launch_builder(a.func).arg(&bqkv.ptr).arg(&self.k_cache[l]).arg(&self.v_cache[l]).arg(&batt.ptr).arg(&n32).arg(&start32).arg(&scale_log2)
-                    .launch(attn_cfg)?;
+                    .arg(&pb.v_bad).launch(attn_cfg)?;
             }
             gemm("gemm_o_proj", batt, lw.o_proj, bo)?;
             unsafe {
@@ -463,8 +475,8 @@ impl<'a> Runtime<'a> {
     /// Sets the next step's input token and position (the way back after a failed step).
     pub fn set(&mut self, pos: usize, token: usize) -> Result<()> {
         self.cur.check_set(pos, token, self.w.embed_rows)?;
-        // Until both writes land the device holds a mix of old and new state.
-        self.cur.begin();
+        // Until both writes land the device holds a mix of old and new state (no cache writes).
+        self.cur.begin(0..0);
         self.s.memcpy_htod(&[pos as i32], &mut self.d_pos)?;
         self.s.memcpy_htod(&[token as i32], &mut self.d_token)?;
         self.cur.set(pos);
@@ -474,8 +486,12 @@ impl<'a> Runtime<'a> {
     /// Zeroes every KV cache slot, so a measurement starts from the same cache whatever ran before.
     pub fn clear_cache(&mut self) -> Result<()> {
         for c in self.k_cache.iter_mut().chain(self.v_cache.iter_mut()) {
-            self.s.memset_zeros(c)?;
+            if let Err(e) = self.s.memset_zeros(c) {
+                self.cur.lose_cache(0);
+                return Err(e.into());
+            }
         }
+        self.cur.reset_cache();
         Ok(())
     }
 
@@ -501,7 +517,7 @@ impl<'a> Runtime<'a> {
     pub fn step(&mut self) -> Result<()> {
         self.check_step()?;
         let next = self.cur.pos() + 1;
-        self.cur.begin();
+        self.cur.begin(next - 1..next);
         match &self.graph {
             Some(g) => g.launch()?,
             None => self.enqueue(None)?,
@@ -516,7 +532,7 @@ impl<'a> Runtime<'a> {
     pub fn step_traced(&mut self) -> Result<GpuTrace> {
         self.check_step()?;
         let next = self.cur.pos() + 1;
-        self.cur.begin();
+        self.cur.begin(next - 1..next);
         let mut t = GpuTrace { after_attn: vec![], after_mlp: vec![], logits: vec![] };
         self.enqueue(Some(&mut t))?;
         t.logits = self.s.memcpy_dtov(&self.logits)?;

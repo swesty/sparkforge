@@ -392,7 +392,7 @@ fn main() -> Result<()> {
         Cmd::Load { c, cuda_include } => {
             let g = codegen::generate(&build(&c)?);
             let e = sparkforge::runtime::Engine::load(&g, &cuda_include)?;
-            println!("loaded {} kernels for sm_121a", e.funcs.len());
+            println!("loaded {} kernels for sm_121a", e.len());
         }
         Cmd::Weights { dir } => {
             let t0 = std::time::Instant::now();

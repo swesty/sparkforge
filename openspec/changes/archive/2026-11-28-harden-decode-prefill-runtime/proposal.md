@@ -21,18 +21,20 @@ codex-review approved the decode runtime (#26), the BF16 prefill GEMM (#27) and 
   - `forward::Kernels::new(plan, generated, engine)` and `PrefillKernels` record the model they were generated for and the CUDA context they were loaded in.
   - `Runtime::new`, `Runtime::from_host` and `Runtime::enable_prefill` refuse a bundle for another model, or one loaded in another context, before allocating anything.
   - The attention scratch is sized from the split count compiled into `attn_decode_split` (its grid), and the `splits` parameter is gone.
-- **Step state:** the host's record of the device position and token moves to `cursor::Cursor`, which has host-only tests. A step, traced step or prefill that fails after its launches began marks the runtime stale, and it refuses every step until `set`.
+- **Step state:** the host's record of the device position and token, and of the whole KV prefix, moves to `cursor::Cursor`, which has host-only tests.
+  - A step, prefill or `set` that fails after its first device write marks the runtime stale, and it refuses steps and prefills until a `set`.
+  - Positions a failed step or prefill may have written leave the whole prefix. `set` and prefill can't reach past the prefix until a prefill rewrites it.
 - **Prefill GEMM launch:**
   - `prefill::Gemm::new(plan, generated, engine, linear)` binds a GEMM's tile, manifest entry and loaded function by one name.
   - `prefill::gemm` passes its views to the launch, so cudarc records the write.
   - The raw-address launcher is `unsafe fn gemm_raw`, with its obligations documented.
   - Both check the stream's context.
 - **Prefill attention NaN guard:**
-  - In a tile holding keys some row of the block doesn't attend, the barrier that makes the tile resident also asks whether any of its V values isn't finite (`__syncthreads_or`).
-  - If one is, the block zeroes those values in shared memory and records per dimension the first key with a NaN, a +inf and a -inf.
-  - At the end, each row adds what the values it attends would have added: NaN for a NaN or for both infinities, else the infinity. A launch that doesn't need the guard computes the same.
-  - Shared memory grows by 12 bytes per head dimension.
-  - The guard costs about 2–3% of attention throughput.
+  - A new `v_nonfinite` kernel, run before each layer's attention, flags whether the V positions it reads hold a value that isn't finite.
+  - With the flag clear, the attention kernel runs unchanged.
+  - With it set, each tile's barrier (`__syncthreads_or`) finds such values, zeroes them in shared memory, and records per dimension the first key with one.
+  - At the end, each row is NaN at the dimensions where it attends such a value, whatever its weight and whichever rows share its launch.
+  - Shared memory grows by 4 bytes per head dimension. Attention with the extra pass costs about 2% of throughput, and the time to first token is unchanged.
 - **`generate`:**
   - Admission counts the host reference cache `--check` keeps for the whole prompt (1 GiB for 8192 tokens). The cache is allocated, with every page touched, before admission is released.
   - `--bench-ctx` compares its timed steps with the harmonic mean of the planner's ceilings over the same positions (`plan::decode_ceiling_over`).
@@ -55,5 +57,5 @@ codex-review approved the decode runtime (#26), the BF16 prefill GEMM (#27) and 
   - the reference cache price in `tests/reference.rs`;
   - the reference model check in `tests/weights.rs`;
   - unknown ids in `tests/tokenizer.rs`;
-  - the golden plans (`prefill_attn.smem_bytes` 69,632 to 71,168).
+  - the golden plans (`prefill_attn.smem_bytes` 69,632 to 70,144).
 - API: `Runtime::new` and `from_host` lose `splits`. `Kernels::new` takes the plan. `prefill::gemm` takes a `Gemm`. `gemm_at` became `unsafe fn gemm_raw`.

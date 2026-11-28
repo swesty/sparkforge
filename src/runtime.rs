@@ -12,13 +12,13 @@ use std::sync::Arc;
 const DEFAULT_DYN_SMEM: u32 = 48 * 1024;
 
 pub struct Engine {
-    /// `Generated::cache_key` of the source this engine compiled: its functions are that
-    /// generation's, whatever their names.
-    pub cache_key: String,
+    /// SHA-256 of the source this engine compiled (`codegen::source_digest`): its functions are
+    /// that source's, whatever their names. Private, like `funcs`, so neither can be swapped.
+    digest: String,
     pub ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
     pub module: Arc<CudaModule>,
-    pub funcs: HashMap<String, CudaFunction>,
+    funcs: HashMap<String, CudaFunction>,
 }
 
 impl Engine {
@@ -49,6 +49,22 @@ impl Engine {
             funcs.insert(k.entry.clone(), f);
         }
         let stream = ctx.default_stream();
-        Ok(Self { cache_key: g.cache_key.clone(), ctx, stream, module, funcs })
+        Ok(Self { digest: crate::codegen::source_digest(src), ctx, stream, module, funcs })
+    }
+
+    /// The loaded function of a generated kernel.
+    pub fn func(&self, name: &str) -> Option<&CudaFunction> {
+        self.funcs.get(name)
+    }
+    /// Functions loaded.
+    pub fn len(&self) -> usize {
+        self.funcs.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.funcs.is_empty()
+    }
+    /// `codegen::source_digest` of the source compiled.
+    pub fn digest(&self) -> &str {
+        &self.digest
     }
 }

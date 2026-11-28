@@ -24,11 +24,12 @@ pub struct Gemm<'a> {
     ctx: &'a Arc<CudaContext>,
 }
 
-/// Fails unless `g` was generated for `p` and `e` loaded from `g`, so a function found by name in
-/// `e` and an entry found by name in `g` are the ones compiled for `p`.
+/// Fails unless `g` is exactly what `p` generates (source and manifest) and `e` compiled that
+/// source, so a function found by name in `e` and an entry found by name in `g` are the ones
+/// generated for `p`, with `p`'s launch metadata.
 pub(crate) fn check_origin(p: &Plan, g: &Generated, e: &Engine) -> Result<()> {
-    crate::codegen::require_generated_for(p, g)?;
-    ensure!(e.cache_key == g.cache_key, "the engine was loaded from kernels generated as {}, not {}", e.cache_key, g.cache_key);
+    let canon = crate::codegen::require_generated_for(p, g)?;
+    ensure!(e.digest() == canon, "the engine compiled other source than {}'s plan generates: its kernels were generated for another plan", p.model.arch);
     Ok(())
 }
 
@@ -45,7 +46,7 @@ impl<'a> Gemm<'a> {
         let name = format!("gemm_{linear}");
         let tile = p.gemm.iter().find(|t| t.linear == linear).with_context(|| format!("the plan has no {name} tile"))?;
         let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;
-        let func = e.funcs.get(&name).with_context(|| format!("{name} is not loaded"))?;
+        let func = e.func(&name).with_context(|| format!("{name} is not loaded"))?;
         Ok(Self { tile, entry, func, ctx: &e.ctx })
     }
     pub fn tile(&self) -> &GemmTile {
@@ -74,15 +75,47 @@ impl<'a> Gemm<'a> {
     }
 }
 
+/// Fails unless device address `p` is memory the stream's context can read and write: an
+/// allocation made in that context, or one from a memory pool that grants the stream's device
+/// read-write access. cudarc allocates from the device's default pool, whose memory names no
+/// context, so the pool's access flags decide; any other address is refused before a launch could
+/// fault on it.
+pub(crate) fn check_accessible(s: &CudaStream, p: u64, what: &str) -> Result<()> {
+    use cudarc::driver::sys::{cuMemPoolGetAccess, cuPointerGetAttribute, cudaError_enum::CUDA_SUCCESS, CUmemAccess_flags, CUmemLocation, CUmemLocationType, CUpointer_attribute};
+    use std::ffi::c_void;
+    let ctx = s.context();
+    ctx.bind_to_thread()?;
+    let mut owner: cudarc::driver::sys::CUcontext = std::ptr::null_mut();
+    // SAFETY: each query writes one value of the type passed for its attribute.
+    let r = unsafe { cuPointerGetAttribute(&mut owner as *mut _ as *mut c_void, CUpointer_attribute::CU_POINTER_ATTRIBUTE_CONTEXT, p) };
+    ensure!(r == CUDA_SUCCESS, "{what} at {p:#x} is not memory CUDA knows ({r:?})");
+    if !owner.is_null() {
+        ensure!(owner == ctx.cu_ctx(), "{what} at {p:#x} was allocated in another CUDA context than the stream's");
+        return Ok(());
+    }
+    let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
+    let r = unsafe { cuPointerGetAttribute(&mut pool as *mut _ as *mut c_void, CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE, p) };
+    ensure!(r == CUDA_SUCCESS && !pool.is_null(), "{what} at {p:#x} names neither a CUDA context nor a memory pool");
+    let mut loc = CUmemLocation { type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE, id: ctx.ordinal() as i32 };
+    let mut flags = CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_NONE;
+    let r = unsafe { cuMemPoolGetAccess(&mut flags, pool, &mut loc) };
+    ensure!(r == CUDA_SUCCESS && flags == CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
+        "{what} at {p:#x} is in a memory pool the stream's device can't read and write ({r:?}, {flags:?})");
+    Ok(())
+}
+
 /// C[m][N] = A[m][K] . W[N][K]^T for the `m` rows of `a`. Fails before launching unless 1 <= m, `a`
 /// holds at least m x K elements, `w` exactly N x K, `c` at least m x N, A and W are 16-byte
-/// aligned, C is 4-byte aligned, and `s` is in the context the kernel was loaded in. The views are
-/// passed to the launch, so with cudarc's event tracking a later reader of `c` on another stream
-/// waits for this write.
+/// aligned, C is 4-byte aligned, `s` is in the context the kernel was loaded in, and every operand
+/// is memory that context can use (`check_accessible`). The views are passed to the launch, so with
+/// cudarc's event tracking a later reader of `c` on another stream waits for this write.
 pub fn gemm(s: &Arc<CudaStream>, gm: &Gemm, a: &CudaView<u16>, w: &CudaView<u16>, c: &mut CudaViewMut<u16>, m: usize) -> Result<()> {
-    // Addresses for the alignment check only; the launch below takes the views themselves.
+    // Addresses for the checks only; the launch below takes the views themselves.
     let (pa, pw, pc) = (a.device_ptr(s).0, w.device_ptr(s).0, c.device_ptr(s).0);
     let cfg = gm.check(s, (pa, a.len()), (pw, w.len()), (pc, c.len()), m)?;
+    check_accessible(s, pa, "A")?;
+    check_accessible(s, pw, "W")?;
+    check_accessible(s, pc, "C")?;
     let m32 = m as i32;
     unsafe { s.launch_builder(gm.func).arg(a).arg(w).arg(c).arg(&m32).launch(cfg)? };
     Ok(())

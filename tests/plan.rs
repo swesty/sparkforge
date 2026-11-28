@@ -443,10 +443,10 @@ fn dense_plans_tile_prefill_attention_within_gb10_limits() {
         assert!(a.smem_bytes <= GB10.smem_per_block_optin, "{c}: {a:?}");
         assert_eq!(a.warps * 16, a.block_m, "{c}: one warp per 16 query rows");
         assert_eq!(a.grid, [p.model.heads, 2048u32.div_ceil(a.block_m)], "{c}");
-        // The K/V stages reuse the Q tile's shared memory, rows padded by 16 bytes, then three ints
-        // per head dimension for the guard against values that aren't finite.
+        // The K/V stages reuse the Q tile's shared memory, rows padded by 16 bytes, then one int per
+        // head dimension for the guard against values that aren't finite.
         let lds = p.model.head_dim + 8;
-        assert_eq!(a.smem_bytes, (a.block_m * lds).max(2 * a.stages * a.block_n * lds) * 2 + 3 * p.model.head_dim * 4, "{c}");
+        assert_eq!(a.smem_bytes, (a.block_m * lds).max(2 * a.stages * a.block_n * lds) * 2 + p.model.head_dim * 4, "{c}");
         assert!(plan::prefill_attn_regs(a.head_dim, a.block_n) * a.warps * 32 * a.ctas_per_sm <= GB10.regs_per_sm, "{c}");
         let g = sparkforge::codegen::generate(&p);
         let k = g.kernels.iter().find(|k| k.entry == "attn_prefill").unwrap();
@@ -544,6 +544,8 @@ fn a_planned_prefill_kernel_missing_from_the_manifest_is_named() {
     let mut cut = codegen::generate(&p);
     cut.kernels.retain(|k| k.entry != "attn_prefill" && k.entry != "gemm_o_proj");
     assert_eq!(codegen::missing_prefill_kernels(&p, &cut), vec!["gemm_o_proj".to_string(), "attn_prefill".to_string()]);
+    cut.kernels.retain(|k| k.entry != "v_nonfinite");
+    assert!(codegen::missing_prefill_kernels(&p, &cut).contains(&"v_nonfinite".to_string()));
     // A planned-but-not-generated entry (here a W4A16 GEMM) is not a gap.
     let s = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), Some(sparkforge::config::WeightFormat::W4A16 { group: 128 })).unwrap();
     let q = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
@@ -569,4 +571,13 @@ fn kernels_are_bound_to_the_plan_they_were_generated_for() {
     let e = codegen::require_generated_for(&p, &gq).unwrap_err().to_string();
     assert!(e.contains("another plan"), "{e}");
     assert!(codegen::require_generated_for(&q, &g).is_err());
+    // An edited manifest entry (a wider grid) or edited source under the right cache key is refused.
+    let mut wide = codegen::generate(&p);
+    wide.kernels.iter_mut().find(|k| k.entry == "gemm_gate_up_proj").unwrap().grid[0] *= 2;
+    assert!(codegen::require_generated_for(&p, &wide).unwrap_err().to_string().contains("manifest"));
+    let mut edited = codegen::generate(&p);
+    edited.files[0].1.push_str("// edited\n");
+    assert!(codegen::require_generated_for(&p, &edited).unwrap_err().to_string().contains("source"));
+    // The digest an engine compares is that of `model.cu`.
+    assert_eq!(codegen::require_generated_for(&p, &g).unwrap(), codegen::source_digest(&g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1));
 }

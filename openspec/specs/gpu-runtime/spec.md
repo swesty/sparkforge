@@ -105,23 +105,23 @@ tok/s and the planner's ceiling over the timed positions (the harmonic mean of e
 
 ### Requirement: A runtime runs only kernels generated for its model
 
-`Kernels`, `PrefillKernels` and `prefill::Gemm` SHALL be built only when the manifest is what the plan generates (same cache key) and the engine was loaded from it. They SHALL record their model and CUDA context, and a runtime SHALL refuse a bundle for another model or context before allocating. Decode attention scratch SHALL be sized from the splits compiled into `attn_decode_split`.
+`Kernels`, `PrefillKernels` and `prefill::Gemm` SHALL be built only when the source and manifest are exactly what the plan generates and the engine compiled that source (a private digest). They SHALL record their model and CUDA context, and a runtime SHALL refuse a bundle for another model or context before allocating. Decode attention scratch SHALL be sized from the splits compiled into `attn_decode_split`.
 
 #### Scenario: Same projection widths, another head layout
-- **WHEN** kernels are generated and compiled for 16 heads of 256 and offered to Llama 3.1 8B (32 of 128) under its plan, with its manifest, or under their own plan
-- **THEN** every combination is refused
+- **WHEN** kernels are generated and compiled for 16 heads of 256 and offered to Llama 3.1 8B (32 of 128) under its plan, with its manifest, or under their own plan, or for 32 of 128 to a 16 x 256 model
+- **THEN** every combination is refused, and both models' checks complete
 
 ### Requirement: A step that fails partway stops the runtime until the host sets it
 
-The runtime SHALL keep its record of the device position and token in a `cursor::Cursor`. A step, traced step, prefill or `set` that fails after its first device write SHALL leave the cursor stale, and every later step and prefill SHALL be refused until a `set` succeeds.
+The runtime SHALL keep its device position and token, and its whole KV prefix, in a `cursor::Cursor`. A step, prefill or `set` failing after its first device write SHALL leave it stale, refusing steps and prefills until a `set`. Positions a failed step or prefill wrote SHALL leave the whole prefix, and `set` and prefill SHALL not reach past it until a prefill rewrites them.
 
 #### Scenario: Readback fails at the last slot
 - **WHEN** a traced step at the last cache position launches `argmax_advance` and then its logits readback fails
 - **THEN** a retry is refused, instead of passing the host's capacity check while the device position is at capacity
 
 #### Scenario: A prefill chunk fails
-- **WHEN** the second chunk of a prefill fails, and a later prompt segment is prefilled without `set`
-- **THEN** it is refused rather than attending a half-written cache prefix
+- **WHEN** the second chunk of a prefill from position 0 fails over 96 decoded positions, and the caller sets position 96 to resume
+- **THEN** `set` refuses it, a later prompt segment is refused too, and decode resumes at 96 only after the prompt is prefilled again from 0
 
 ### Requirement: Undefined token ids are shown
 

@@ -201,14 +201,14 @@ With `--bench`, `verify` SHALL time each generated prefill GEMM at the planned M
 
 ### Requirement: Prefill attention matches f64 causal attention
 
-`verify` SHALL check `attn_prefill` against f64 causal attention at 1, 128, the planned length, 2048 and 8192 rows from position 0, and 128 rows from position 1000, on all rows up to 256, else sampled rows. The error SHALL be scaled by the largest output. Rewriting the cache past a row SHALL leave it bitwise unchanged, as SHALL NaN in V (or K and V) past it, which makes later rows NaN. An infinity a row attends SHALL give the same row alone or after an earlier one.
+`verify` SHALL check `attn_prefill` against f64 causal attention at 1, 128, the planned length, 2048 and 8192 rows from position 0, and 128 rows from position 1000, on all rows up to 256, else sampled rows. The error SHALL be scaled by the largest output. Rewriting the cache past a row SHALL leave it bitwise unchanged, as SHALL NaN in V (or K and V) past it. A row attending a V value that isn't finite SHALL be NaN there, alone or after an earlier row, even at a weight of 0.
 
 #### Scenario: Both example models on GB10
 - **WHEN** `verify --bench` runs for Llama 3.1 8B and Qwen3-30B-A3B
-- **THEN** every case passes (worst 3.68e-3), causality, the NaN and the infinity cases hold, and attention runs at 66.8 to 68.1 TFLOP/s at 2048 rows and 79.7 to 80.2 at 8192
+- **THEN** every case passes (worst 3.68e-3), causality, the NaN and the infinity cases hold, and attention with its `v_nonfinite` pass runs at 68.4 to 69.1 TFLOP/s at 2048 rows and 79.6 to 82.1 at 8192
 
 #### Scenario: Mutations are caught
-- **WHEN** the kernel attends one future key, skips a tile a row needs, drops the O rescale, or never zeroes a V value that isn't finite
+- **WHEN** the kernel attends one future key, skips a tile a row needs, drops the O rescale, or ignores the `v_nonfinite` flag
 - **THEN** `verify` fails
 
 ### Requirement: Prefill matches token-by-token decode
@@ -225,7 +225,7 @@ With `--bench`, `verify` SHALL time each generated prefill GEMM at the planned M
 
 ### Requirement: A planned prefill kernel missing from the manifest fails verification
 
-`verify` SHALL fail, naming the kernel, when the plan schedules a prefill GEMM with no manifest entry, or has prefill attention without a generated `attn_prefill` (`codegen::missing_prefill_kernels`). An entry that is present but planned SHALL stay an honest skip. The prefill step check SHALL fail when `PrefillKernels` refuses a dense plan's bundle for any other reason.
+`verify` SHALL fail, naming the kernel, when the plan schedules a prefill GEMM with no manifest entry, or has prefill attention without a generated `attn_prefill` and `v_nonfinite` (`codegen::missing_prefill_kernels`). An entry that is present but planned SHALL stay an honest skip. The prefill step check SHALL fail when `PrefillKernels` refuses a dense plan's bundle for any other reason.
 
 #### Scenario: Entry removed
 - **WHEN** `attn_prefill` and `gemm_o_proj` are removed from a Llama 3.1 8B manifest

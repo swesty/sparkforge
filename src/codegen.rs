@@ -221,7 +221,7 @@ constexpr int BM = @BM@, BN = @BN@, STAGES = @STAGES@, WARPS = BM / 16, THREADS 
 constexpr int LDS = HD + @PAD@;                // smem row stride (bf16): 16-byte pad
 constexpr int KV_STAGE = BN * LDS, CHUNKS = HD / 8;
 constexpr int KS = HD / 16, NS = BN / 8, DS = HD / 8;  // k-steps over HD; S and O n-tiles of 8
-// The Q tile and the K/V stages share one region (bf16 elements); `bad_key` (3 x HD ints) follows it.
+// The Q tile and the K/V stages share one region (bf16 elements); `bad_key` (HD ints) follows it.
 constexpr int TILES = BM * LDS > 2 * STAGES * KV_STAGE ? BM * LDS : 2 * STAGES * KV_STAGE;
 static_assert(HD % 16 == 0 && BN % 16 == 0 && BM % 16 == 0 && STAGES >= 2 && HEADS % KVH == 0, "attn_prefill shape");
 }
@@ -235,23 +235,21 @@ static_assert(HD % 16 == 0 && BN % 16 == 0 && BM % 16 == 0 && STAGES >= 2 && HEA
 // the P.V product. K/V tiles stream through a STAGES-deep cp.async pipeline that reuses the Q
 // tile's shared memory.
 //
-// A masked key's P is exactly 0, but 0 x NaN is NaN (and 0 x inf), so a V value that isn't finite at
-// a key some row doesn't attend would reach that row through the product. In a tile holding such
-// keys (one past this block's first row) the barrier that makes the tile resident also asks whether
-// any of its V values isn't finite. Almost never: then nothing else changes. If one is, the block
-// zeroes those values in place and records per dimension the first key with a NaN, a +inf and a
-// -inf (`bad_key`, running minima over the tile positions). At the end each row adds, at each
-// dimension, what the product would have added for the ones it attends: NaN for a NaN or for both
-// infinities, else the infinity. So a future value never reaches an earlier row, and an attended
-// value that isn't finite gives what an unguarded tile gives (inf times a positive weight), whichever
-// rows share the launch; only a weight that rounds or rescales to exactly 0 differs (the unguarded
-// product's 0 x inf is NaN there).
+// A masked key's P is exactly 0, but 0 x NaN is NaN (and 0 x inf), so a V value that isn't finite
+// at a key some row doesn't attend would reach that row through the product. `v_nonfinite`, run
+// before each launch over the V positions it reads, sets `*v_bad` when one of them isn't finite.
+// Almost never: then nothing else changes. If one is, the barrier that makes each K/V tile resident
+// also asks whether that tile holds one; if so the block zeroes those values in place and records
+// per dimension the first key that had one (`bad_key`, a running minimum over the tile positions),
+// and at the end each row is NaN at the dimensions where it attends such a key. So a row that
+// attends a value that isn't finite (an infinity included) is NaN there whatever its weight and
+// whichever rows share its launch, and a future value never reaches an earlier row.
 __device__ __forceinline__ unsigned bf16x2_nonfinite(unsigned b) {  // 0xffff in each half that is inf or NaN
   return ((b & 0x7f80u) == 0x7f80u ? 0xffffu : 0u) | ((b & 0x7f800000u) == 0x7f800000u ? 0xffff0000u : 0u);
 }
 extern "C" __global__ void __launch_bounds__(attn_prefill_ns::THREADS)
 attn_prefill(const bf16* __restrict__ qkv, const bf16* __restrict__ k_cache, const bf16* __restrict__ v_cache,
-             bf16* __restrict__ out, int M, int start, float scale_log2) {
+             bf16* __restrict__ out, int M, int start, float scale_log2, const unsigned* __restrict__ v_bad) {
   using namespace attn_prefill_ns;
   extern __shared__ __align__(16) unsigned char smem_raw[];
   bf16* const sm = reinterpret_cast<bf16*>(smem_raw);
@@ -259,8 +257,11 @@ attn_prefill(const bf16* __restrict__ qkv, const bf16* __restrict__ k_cache, con
   if (M <= 0 || (int)blockIdx.y >= nt_m) return;
   const int h = blockIdx.x, kvh = h / GROUP, r0 = (nt_m - 1 - (int)blockIdx.y) * BM;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  int* const bad_key = reinterpret_cast<int*>(sm + TILES);  // [NaN | +inf | -inf][HD]
-  for (int i = tid; i < 3 * HD; i += THREADS) bad_key[i] = 0x7fffffff;  // ordered by the barrier below
+  // The same for every thread of the grid: whether the V positions this launch reads hold a value
+  // that isn't finite.
+  const bool guard = *v_bad != 0u;
+  int* const bad_key = reinterpret_cast<int*>(sm + TILES);
+  for (int i = tid; i < HD; i += THREADS) bad_key[i] = 0x7fffffff;  // ordered by the barrier below
   // Q tile (rows past M zero-filled) into shared memory, then into registers.
   for (int i = tid; i < BM * CHUNKS; i += THREADS) {
     const int r = i / CHUNKS, c = i % CHUNKS, gr = r0 + r;
@@ -324,22 +325,17 @@ attn_prefill(const bf16* __restrict__ qkv, const bf16* __restrict__ k_cache, con
       unsigned* x = reinterpret_cast<unsigned*>(sV + stage * KV_STAGE + r * LDS + c * 8);
       for (int w = 0; w < 4; ++w) {
         const unsigned f = bf16x2_nonfinite(x[w]);
-        for (int half = 0; half < 2; ++half) {
-          const unsigned h = (x[w] >> (16 * half)) & 0xffffu;
-          if ((f >> (16 * half)) & 1u) {
-            const int kind = (h & 0x7fu) ? 0 : (h & 0x8000u) ? 2 : 1;  // NaN, +inf, -inf
-            atomicMin(&bad_key[kind * HD + c * 8 + 2 * w + half], j * BN + r);
-          }
-        }
+        if (f & 0xffffu) atomicMin(&bad_key[c * 8 + 2 * w], j * BN + r);
+        if (f >> 16) atomicMin(&bad_key[c * 8 + 2 * w + 1], j * BN + r);
         x[w] &= ~f;
       }
     }
   };
   for (int j = 0; j < n_tiles; ++j) {
     asm volatile("cp.async.wait_group %0;" :: "n"(STAGES - 2) : "memory");
-    // Tile j is resident, and every warp is done with the stage refilled below. The condition and
-    // the barrier's OR are the same for the whole block, so every thread takes the same barriers.
-    if (j * BN + BN - 1 > start + r0) {
+    // Tile j is resident, and every warp is done with the stage refilled below. `guard` and the
+    // barrier's OR are the same for the whole block, so every thread takes the same barriers.
+    if (guard) {
       if (__syncthreads_or(own_v_nonfinite(j % STAGES))) {
         zero_own_v_nonfinite(j % STAGES, j);
         __syncthreads();
@@ -426,18 +422,14 @@ attn_prefill(const bf16* __restrict__ qkv, const bf16* __restrict__ k_cache, con
     }
   }
   asm volatile("cp.async.wait_group 0;" ::: "memory");
-  // What the zeroed values the row attends would have added (every atomicMin above was followed by a
-  // barrier): nothing, unless a tile held one.
+  // NaN where the row attends a zeroed value (every atomicMin above was followed by a barrier).
+  if (guard) {
 #pragma unroll
-  for (int d = 0; d < DS; ++d)
+    for (int d = 0; d < DS; ++d)
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const int dim = d * 8 + (lane & 3) * 2 + (e & 1), qp = e < 2 ? qp0 : qp1;
-      const bool nan = bad_key[dim] <= qp, pinf = bad_key[HD + dim] <= qp, ninf = bad_key[2 * HD + dim] <= qp;
-      if (nan || (pinf && ninf)) o[d][e] = __int_as_float(0x7fc00000);
-      else if (pinf) o[d][e] += __int_as_float(0x7f800000);
-      else if (ninf) o[d][e] += __int_as_float(0xff800000);
-    }
+      for (int e = 0; e < 4; ++e)
+        if (bad_key[d * 8 + (lane & 3) * 2 + (e & 1)] <= (e < 2 ? qp0 : qp1)) o[d][e] = __int_as_float(0x7fc00000);
+  }
   // Each row's sum is spread over the 4 lanes that share it.
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
@@ -452,6 +444,18 @@ attn_prefill(const bf16* __restrict__ qkv, const bf16* __restrict__ k_cache, con
     if (r < M) *reinterpret_cast<__nv_bfloat162*>(out + (size_t)r * HEADS * HD + c) = __floats2bfloat162_rn(o[d][0] * inv0, o[d][1] * inv0);
     if (r + 8 < M) *reinterpret_cast<__nv_bfloat162*>(out + (size_t)(r + 8) * HEADS * HD + c) = __floats2bfloat162_rn(o[d][2] * inv1, o[d][3] * inv1);
   }
+}
+// Sets *flag when any of the first n bf16 values of v isn't finite (n a multiple of 8, v 16-byte
+// aligned); the caller zeroes *flag first. `attn_prefill` reads it to know whether it needs its guard.
+extern "C" __global__ void __launch_bounds__(256)
+v_nonfinite(const bf16* __restrict__ v, int n, unsigned* __restrict__ flag) {
+  unsigned bad = 0;
+  const uint4* p = reinterpret_cast<const uint4*>(v);
+  for (int i = blockIdx.x * 256 + threadIdx.x; i < n / 8; i += gridDim.x * 256) {
+    const uint4 x = p[i];
+    bad |= bf16x2_nonfinite(x.x) | bf16x2_nonfinite(x.y) | bf16x2_nonfinite(x.z) | bf16x2_nonfinite(x.w);
+  }
+  if (__syncthreads_or(bad != 0u) && threadIdx.x == 0) atomicOr(flag, 1u);
 }
 "#;
 
@@ -919,23 +923,35 @@ pub fn require_generated(g: &Generated, arch: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Fails unless `g` is what `generate(p)` produces (the same cache key, which hashes the generated
-/// source): only then are kernels looked up by name in `g`, or in an engine loaded from it, the ones
-/// compiled for `p`.
-pub fn require_generated_for(p: &Plan, g: &Generated) -> anyhow::Result<()> {
-    let want = generate(p).cache_key;
-    anyhow::ensure!(g.cache_key == want, "the kernels were generated as {}, but {}'s plan generates {want}: they were compiled for another plan", g.cache_key, p.model.arch);
-    Ok(())
+/// SHA-256 (hex) of a generated `model.cu`: what `runtime::Engine` records for the source it compiled.
+pub fn source_digest(src: &str) -> String {
+    Sha256::digest(src.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Fails unless `g` is exactly what `generate(p)` produces (cache key, source files and every
+/// manifest entry, launch metadata included): only then are kernels looked up by name in `g`, or in
+/// an engine that compiled its source, the ones generated for `p`. Returns the `source_digest` of
+/// `p`'s `model.cu`, for comparing with an engine's.
+pub fn require_generated_for(p: &Plan, g: &Generated) -> anyhow::Result<String> {
+    let c = generate(p);
+    anyhow::ensure!(g.cache_key == c.cache_key, "the kernels were generated as {}, but {}'s plan generates {}: they were compiled for another plan", g.cache_key, p.model.arch, c.cache_key);
+    anyhow::ensure!(g.files == c.files, "the generated source differs from what {}'s plan generates", p.model.arch);
+    let entries = |k: &[KernelEntry]| serde_json::to_value(k).unwrap_or_default();
+    anyhow::ensure!(entries(&g.kernels) == entries(&c.kernels), "the kernel manifest (launch grids, blocks or shared memory) differs from what {}'s plan generates", p.model.arch);
+    let src = c.files.iter().find(|(n, _)| n == "model.cu").map(|(_, s)| s.as_str()).unwrap_or("");
+    Ok(source_digest(src))
 }
 
 /// The prefill kernels `p` schedules that `g` has no entry for: `gemm_<linear>` for each planned
-/// GEMM tile, and `attn_prefill` (generated) when the plan has prefill attention. An entry that is
+/// GEMM tile, and `attn_prefill` and `v_nonfinite` (generated) when the plan has prefill attention. An entry that is
 /// present but planned (a format whose kernel isn't written yet) is an honest skip, not a gap;
 /// a missing one is a code-generation omission `verify` fails on.
 pub fn missing_prefill_kernels(p: &Plan, g: &Generated) -> Vec<String> {
     let mut out: Vec<String> = p.gemm.iter().map(|t| format!("gemm_{}", t.linear)).filter(|n| !g.kernels.iter().any(|k| &k.entry == n)).collect();
-    if p.prefill_attn.is_some() && !g.kernels.iter().any(|k| k.entry == "attn_prefill" && k.status == "generated") {
-        out.push("attn_prefill".into());
+    for name in ["attn_prefill", "v_nonfinite"] {
+        if p.prefill_attn.is_some() && !g.kernels.iter().any(|k| k.entry == name && k.status == "generated") {
+            out.push(name.into());
+        }
     }
     out
 }
@@ -986,7 +1002,9 @@ pub fn generate(p: &Plan) -> Generated {
     if let Some(pa) = &p.prefill_attn {
         src += &fill(ATTN_PREFILL, &[("HD", m.head_dim.to_string()), ("HEADS", m.heads.to_string()), ("KVH", m.kv_heads.to_string()),
             ("BM", pa.block_m.to_string()), ("BN", pa.block_n.to_string()), ("STAGES", pa.stages.to_string()), ("PAD", crate::plan::GEMM_ROW_PAD.to_string())]);
-        kernels.push(KernelEntry { entry: "attn_prefill".into(), file: "model.cu".into(), grid: [pa.grid[0], pa.grid[1], 1], block: pa.warps * 32, dyn_smem: pa.smem_bytes, status: "generated", args: vec!["qkv", "k_cache", "v_cache", "out", "M", "start", "scale_log2"] });
+        kernels.push(KernelEntry { entry: "attn_prefill".into(), file: "model.cu".into(), grid: [pa.grid[0], pa.grid[1], 1], block: pa.warps * 32, dyn_smem: pa.smem_bytes, status: "generated", args: vec!["qkv", "k_cache", "v_cache", "out", "M", "start", "scale_log2", "v_bad"] });
+        // Four blocks per SM stream the V range; its length is a launch argument.
+        kernels.push(KernelEntry { entry: "v_nonfinite".into(), file: "model.cu".into(), grid: [4 * p.target.sm_count, 1, 1], block: 256, dyn_smem: 0, status: "generated", args: vec!["v", "n", "flag"] });
     }
 
     src += &fill(RESIDUAL_ADD, &[("HIDDEN", m.hidden.to_string())]);

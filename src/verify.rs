@@ -97,7 +97,7 @@ struct Ctx<'a> {
 /// result can be held across `&mut self` calls.
 fn kernel<'a>(g: &'a Generated, e: &'a Engine, entry: &str) -> Option<(&'a KernelEntry, &'a CudaFunction)> {
     let k = g.kernels.iter().find(|k| k.entry == entry && k.status == "generated")?;
-    Some((k, e.funcs.get(entry)?))
+    Some((k, e.func(entry)?))
 }
 
 impl Ctx<'_> {
@@ -412,7 +412,7 @@ impl Ctx<'_> {
     /// at 2048 and 8192.
     fn prefill_attention(&mut self) -> Result<()> {
         // Not planned: nothing to check. Planned but missing: already failed in `run`.
-        let (Some(pa), Some((k, f))) = (self.p.prefill_attn.clone(), kernel(self.g, self.e, "attn_prefill")) else { return Ok(()) };
+        let (Some(pa), Some((k, f)), Some((kv_scan, f_scan))) = (self.p.prefill_attn.clone(), kernel(self.g, self.e, "attn_prefill"), kernel(self.g, self.e, "v_nonfinite")) else { return Ok(()) };
         let s = self.e.stream.clone();
         let m = &self.p.model;
         let (hd, heads, kvh) = (m.head_dim as usize, m.heads as usize, m.kv_heads as usize);
@@ -432,10 +432,18 @@ impl Ctx<'_> {
         let qh = self.rng.bf16(max_len * qkv);
         let (dk, dv, dq) = (s.memcpy_stod(&kc)?, s.memcpy_stod(&vc)?, s.memcpy_stod(&qh)?);
         let mut dout = s.alloc_zeros::<u16>(max_len * heads * hd)?;
+        // Each launch is what `Runtime::prefill` runs per layer: `v_nonfinite` over the V positions
+        // read (0..start + len) into a zeroed flag, then attention reading it.
+        let flag = std::cell::RefCell::new(s.alloc_zeros::<u32>(1)?);
         let launch_q = |dq: &cudarc::driver::CudaSlice<u16>, dk: &cudarc::driver::CudaSlice<u16>, dv: &cudarc::driver::CudaSlice<u16>, out: &mut cudarc::driver::CudaSlice<u16>, len: usize, start: usize| -> Result<()> {
-            let (l32, s32) = (len as i32, start as i32);
+            let (l32, s32, n32) = (len as i32, start as i32, ((start + len) * kvd) as i32);
             let grid = [heads as u32, len.div_ceil(bm) as u32, 1];
-            unsafe { s.launch_builder(f).arg(dq).arg(dk).arg(dv).arg(out).arg(&l32).arg(&s32).arg(&scale_log2).launch(cfg(grid, k.block, k.dyn_smem))? };
+            let mut fl = flag.borrow_mut();
+            s.memset_zeros(&mut *fl)?;
+            unsafe {
+                s.launch_builder(f_scan).arg(dv).arg(&n32).arg(&mut *fl).launch(cfg(kv_scan.grid, kv_scan.block, 0))?;
+                s.launch_builder(f).arg(dq).arg(dk).arg(dv).arg(out).arg(&l32).arg(&s32).arg(&scale_log2).arg(&*fl).launch(cfg(grid, k.block, k.dyn_smem))?;
+            }
             Ok(())
         };
         let launch = |dk: &cudarc::driver::CudaSlice<u16>, dv: &cudarc::driver::CudaSlice<u16>, out: &mut cudarc::driver::CudaSlice<u16>, len: usize, start: usize| launch_q(&dq, dk, dv, out, len, start);
@@ -528,51 +536,86 @@ impl Ctx<'_> {
         }
         self.push("attn_prefill", format!("NaN past row (rows/keep {}): {}", cases.join(", "), if nan_ok { "earlier rows bitwise, later rows NaN" } else { "NaN REACHED AN EARLIER ROW OR WAS LOST" }),
             if nan_ok { 0.0 } else { f64::INFINITY }, None, 0.0);
-        // Infinities in V at dimension 5 of KV head 0: +inf at key bn - 1 (the last key of the first
-        // tile), -inf there, and +inf there with -inf at key bn - 3. The query at bn - 1 gives
-        // bitwise the same output alone (one row from bn - 1, where nothing is masked) as after the
-        // query at bn - 2 (two rows from bn - 2, whose launch has that key in its future). Each row is
-        // what the product gives for the infinities it attends (+inf, -inf, or NaN for both) at that
-        // dimension of the heads reading KV head 0, and bitwise its finite-value output elsewhere.
+        // Values that aren't finite in V at dimension 5 of KV head 0: +inf at key bn - 1 (the last key
+        // of the first tile), -inf there, +inf there with -inf at key bn - 3, and +inf there with Q
+        // and K set so that key's weight underflows to 0 (query component 0 is 64, key 0's is 64,
+        // key bn - 1's is -64, everything else 0 in KV head 0's heads). The query at bn - 1 gives
+        // bitwise the same output alone (one row from bn - 1) as after the query at bn - 2 (two rows
+        // from bn - 2, whose launch has that key in its future). Each row is NaN at that dimension of
+        // the heads reading KV head 0 where it attends such a value, and bitwise its finite-value
+        // output elsewhere.
         let mut inf_ok = bn >= 3 && cap > bn;
         if inf_ok {
             let key = bn - 1;
             let row = heads * hd;
-            let (qa, qb) = (&qh[qkv..2 * qkv], &qh[..qkv]);
-            let (dq_two, dq_one) = (s.memcpy_stod(&[qa, qb].concat())?, s.memcpy_stod(qb)?);
+            let (pinf, ninf) = (0x7f80u16, 0xff80u16);
+            // (query rows for positions key - 1 and key, K cache, infinities as (key, bf16 bits))
+            type InfCase = (Vec<u16>, Vec<u16>, Vec<(usize, u16)>);
+            let mut cases: Vec<InfCase> = vec![];
+            let q_rand = [&qh[qkv..2 * qkv], &qh[..qkv]].concat();
+            for infs in [vec![(key, pinf)], vec![(key, ninf)], vec![(key, pinf), (key - 2, ninf)]] {
+                cases.push((q_rand.clone(), kc.clone(), infs));
+            }
+            let mut q_gap = q_rand.clone();
+            let mut k_gap = kc.clone();
+            for r in 0..2 {
+                for h in 0..group {
+                    q_gap[r * qkv + h * hd..r * qkv + (h + 1) * hd].fill(0);
+                    q_gap[r * qkv + h * hd] = f2bf(64.0);
+                }
+            }
+            for t in 0..bn {
+                k_gap[t * kvd..t * kvd + hd].fill(0);
+            }
+            k_gap[0] = f2bf(64.0);
+            k_gap[key * kvd] = f2bf(-64.0);
+            cases.push((q_gap, k_gap, vec![(key, pinf)]));
             let mut out_two = s.alloc_zeros::<u16>(2 * row)?;
             let mut out_one = s.alloc_zeros::<u16>(row)?;
-            launch_q(&dq_two, &dk, &dv, &mut out_two, 2, key - 1)?;
-            launch_q(&dq_one, &dk, &dv, &mut out_one, 1, key)?;
-            let (clean_two, clean_one) = (s.memcpy_dtov(&out_two)?, s.memcpy_dtov(&out_one)?);
-            let (pinf, ninf) = (0x7f80u16, 0xff80u16);
-            for infs in [vec![(key, pinf)], vec![(key, ninf)], vec![(key, pinf), (key - 2, ninf)]] {
+            for (q2, kk, infs) in cases {
+                let (dq_two, dq_one, dkk) = (s.memcpy_stod(&q2)?, s.memcpy_stod(&q2[qkv..])?, s.memcpy_stod(&kk)?);
+                launch_q(&dq_two, &dkk, &dv, &mut out_two, 2, key - 1)?;
+                launch_q(&dq_one, &dkk, &dv, &mut out_one, 1, key)?;
+                let (clean_two, clean_one) = (s.memcpy_dtov(&out_two)?, s.memcpy_dtov(&out_one)?);
                 let mut v4 = vc.clone();
                 for &(t, bits) in &infs {
                     v4[t * kvd + 5] = bits;
                 }
                 let dv4 = s.memcpy_stod(&v4)?;
-                launch_q(&dq_two, &dk, &dv4, &mut out_two, 2, key - 1)?;
-                launch_q(&dq_one, &dk, &dv4, &mut out_one, 1, key)?;
+                launch_q(&dq_two, &dkk, &dv4, &mut out_two, 2, key - 1)?;
+                launch_q(&dq_one, &dkk, &dv4, &mut out_one, 1, key)?;
                 let (two, one) = (s.memcpy_dtov(&out_two)?, s.memcpy_dtov(&out_one)?);
                 // A row at position `pos` with output `got`, against its finite-value output `clean`.
                 let row_ok = |got: &[u16], clean: &[u16], pos: usize| {
-                    let seen: Vec<u16> = infs.iter().filter(|&&(t, _)| t <= pos).map(|&(_, b)| b).collect();
-                    (0..row).all(|i| {
-                        if i / hd >= group || i % hd != 5 || seen.is_empty() {
-                            got[i] == clean[i]
-                        } else if seen.len() > 1 {
-                            bf2f(got[i]).is_nan()
-                        } else {
-                            got[i] == seen[0]
-                        }
-                    })
+                    let attends = infs.iter().any(|&(t, _)| t <= pos);
+                    (0..row).all(|i| if attends && i / hd < group && i % hd == 5 { bf2f(got[i]).is_nan() } else { got[i] == clean[i] })
                 };
                 inf_ok &= one[..] == two[row..] && row_ok(&one, &clean_one, key) && row_ok(&two[..row], &clean_two[..row], key - 1);
             }
         }
-        self.push("attn_prefill", format!("+/-inf at key {}: {}", bn - 1, if inf_ok { "same alone and after an earlier row, as the product gives" } else { "DEPENDS ON THE LAUNCH OR WRONG VALUE" }),
+        self.push("attn_prefill", format!("+/-inf at key {} (one with a weight of 0): {}", bn - 1, if inf_ok { "same alone and after an earlier row, NaN where attended" } else { "DEPENDS ON THE LAUNCH OR WRONG VALUE" }),
             if inf_ok { 0.0 } else { f64::INFINITY }, None, 0.0);
+        // `v_nonfinite` alone: finite values leave the flag 0; a NaN as the last value read, or -inf
+        // as the first, sets it; a NaN just past the values read doesn't.
+        let scan_ok = {
+            let n = 1000 * kvd;
+            let mut ok = true;
+            for (at, bits, want) in [(None, 0u16, 0u32), (Some(n - 1), 0x7fc0, 1), (Some(0), 0xff80, 1), (Some(n), 0x7fc0, 0)] {
+                let mut v5 = vc[..n + kvd].to_vec();
+                if let Some(i) = at {
+                    v5[i] = bits;
+                }
+                let dv5 = s.memcpy_stod(&v5)?;
+                let mut fl = flag.borrow_mut();
+                s.memset_zeros(&mut *fl)?;
+                let n32 = n as i32;
+                unsafe { s.launch_builder(f_scan).arg(&dv5).arg(&n32).arg(&mut *fl).launch(cfg(kv_scan.grid, kv_scan.block, 0))? };
+                ok &= s.memcpy_dtov(&*fl)?[0] == want;
+            }
+            ok
+        };
+        self.push("v_nonfinite", format!("{} V values: {}", 1000 * kvd, if scan_ok { "flags NaN and -inf at either end, not past it" } else { "WRONG FLAG" }),
+            if scan_ok { 0.0 } else { f64::INFINITY }, None, 0.0);
         Ok(())
     }
 
@@ -618,28 +661,42 @@ impl Ctx<'_> {
         let to_f64v = |v: &[u16]| v.iter().map(|&x| bf2f(x) as f64).collect::<Vec<f64>>();
         // The token-by-token reference: one decode step per prompt position.
         // Kernels genuinely generated and compiled for another model with the same fused projection
-        // widths (half the heads, twice the head dimension), which the GEMM size checks alone can't
-        // tell apart, are refused before anything is allocated or written: named with this plan, mixed
-        // with this plan's manifest, or bound to their own plan and given to this model's runtime.
-        let mut ospec = m.clone();
-        (ospec.heads, ospec.kv_heads, ospec.head_dim) = (m.heads / 2, (m.kv_heads / 2).max(1), m.head_dim * 2);
+        // widths, which the GEMM size checks alone can't tell apart, are refused before anything is
+        // allocated or written: named with this plan, mixed with this plan's manifest or engine, or
+        // bound to their own plan and given to this model's runtime. The other layout is half the
+        // heads at twice the head dimension, or twice the heads at half, whichever plans prefill
+        // attention and generates every kernel the runtime needs.
         let pa = self.p.prefill_attn.as_ref().expect("checked above");
-        let other = crate::plan::build(&ospec, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: pa.prompt_tokens, ctx: self.p.budget.ctx });
-        let og = crate::codegen::generate(&other);
-        let oe = Engine::load(&og, &self.o.cuda_include).context("compiling the other model's kernels")?;
-        let os = oe.ctx.new_stream()?;
-        let refused = [
-            Kernels::new(self.p, &og, &oe).is_err(),
-            PrefillKernels::new(self.p, &og, &oe).is_err(),
-            crate::prefill::Gemm::new(self.p, &og, &oe, "qkv_proj").is_err(),
-            Kernels::new(self.p, self.g, &oe).is_err(),
-            Runtime::new(&os, Kernels::new(&other, &og, &oe)?, m, &up, 1).is_err(),
-            Runtime::new(&s, Kernels::new(self.p, self.g, self.e)?, m, &up, 1)?.enable_prefill(PrefillKernels::new(&other, &og, &oe)?, 8).is_err(),
-        ];
-        let foreign = refused.iter().all(|&r| r);
-        self.push("prefill step", format!("kernels compiled for {}x{} heads: {}", ospec.heads, ospec.head_dim, if foreign { "refused".to_string() } else { format!("ACCEPTED {refused:?}") }),
-            if foreign { 0.0 } else { f64::INFINITY }, None, 0.0);
-        drop((os, oe));
+        let candidates = [(m.heads / 2, m.kv_heads / 2, m.head_dim * 2), (m.heads * 2, m.kv_heads * 2, m.head_dim / 2)];
+        let other = candidates.iter().filter(|&&(h, kv, hd)| h > 0 && kv > 0 && h % kv == 0 && hd % 16 == 0).find_map(|&(h, kv, hd)| {
+            let mut o = m.clone();
+            (o.heads, o.kv_heads, o.head_dim) = (h, kv, hd);
+            let op = crate::plan::build(&o, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: pa.prompt_tokens, ctx: self.p.budget.ctx });
+            let og = crate::codegen::generate(&op);
+            let complete = op.prefill_attn.is_some() && crate::codegen::missing_prefill_kernels(&op, &og).is_empty()
+                && crate::forward::KERNELS.iter().chain(&crate::forward::PREFILL_KERNELS).all(|n| og.kernels.iter().any(|k| k.entry == *n && k.status == "generated"));
+            complete.then_some((op, og))
+        });
+        match other {
+            None => self.push("prefill step", "kernels for another head layout: SKIPPED, no layout with the same widths plans every kernel".into(), 0.0, None, 0.0),
+            Some((op, og)) => {
+                let oe = Engine::load(&og, &self.o.cuda_include).context("compiling the other layout's kernels")?;
+                let os = oe.ctx.new_stream()?;
+                let refused = [
+                    Kernels::new(self.p, &og, &oe).is_err(),
+                    PrefillKernels::new(self.p, &og, &oe).is_err(),
+                    crate::prefill::Gemm::new(self.p, &og, &oe, "gate_up_proj").is_err(),
+                    Kernels::new(self.p, self.g, &oe).is_err(),
+                    crate::prefill::Gemm::new(self.p, self.g, &oe, "gate_up_proj").is_err(),
+                    Runtime::new(&os, Kernels::new(&op, &og, &oe)?, m, &up, 1).is_err(),
+                    Runtime::new(&s, Kernels::new(self.p, self.g, self.e)?, m, &up, 1)?.enable_prefill(PrefillKernels::new(&op, &og, &oe)?, 8).is_err(),
+                ];
+                let foreign = refused.iter().all(|&r| r);
+                self.push("prefill step", format!("kernels compiled for {}x{} heads: {}", op.model.heads, op.model.head_dim, if foreign { "refused".to_string() } else { format!("ACCEPTED {refused:?}") }),
+                    if foreign { 0.0 } else { f64::INFINITY }, None, 0.0);
+                drop((os, oe));
+            }
+        }
         let mut dec = Runtime::new(&s, Kernels::new(self.p, self.g, self.e)?, m, &up, prompt + 1)?;
         for (pos, &t) in tokens.iter().enumerate() {
             dec.set(pos, t as usize)?;
@@ -920,6 +977,8 @@ impl Ctx<'_> {
                 crate::prefill::gemm(&s, &gm, &probe.slice(1..), &dw.slice(..), &mut dc.slice_mut(..), 1)
                     .is_err_and(|e| e.to_string().starts_with("A at ") && e.to_string().contains("16-byte aligned"))
             };
+            // A device address no allocation holds is refused by the operand check.
+            let refused = refused && crate::prefill::check_accessible(&s, 0x10, "A").is_err();
             // Event tracking is off for the rest of `verify` (one stream); it is on only for these
             // buffers, allocated while it is.
             let tracked = if largest.as_deref() == Some(t.linear.as_str()) {
@@ -945,7 +1004,15 @@ impl Ctx<'_> {
                     s1.synchronize()?;
                     s2.synchronize()?;
                     let (early, late) = (s2.memcpy_dtov(&copy)?, s1.memcpy_dtov(&tc)?);
-                    Ok(!raced && early == late && late.iter().any(|&v| v != 0xffff))
+                    // Two gates at once: opening one leaves the other's stream held.
+                    let (g1, g2) = (HostGate::close(&s1)?, HostGate::close(&s2)?);
+                    let (e1, e2) = (s1.record_event(None)?, s2.record_event(None)?);
+                    drop(g1);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    let independent = e1.is_complete() && !e2.is_complete();
+                    drop(g2);
+                    s2.synchronize()?;
+                    Ok(!raced && independent && early == late && late.iter().any(|&v| v != 0xffff))
                 })();
                 unsafe { self.e.ctx.disable_event_tracking() };
                 Some(r?)
@@ -1022,32 +1089,37 @@ impl Ctx<'_> {
     }
 }
 
-/// Set while a `HostGate` holds a stream.
-static GATE_CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-unsafe extern "C" fn wait_for_gate(_: *mut std::ffi::c_void) {
-    while GATE_CLOSED.load(std::sync::atomic::Ordering::Acquire) {
+unsafe extern "C" fn wait_for_gate(arg: *mut std::ffi::c_void) {
+    // SAFETY: `HostGate::close` passed one strong count of this gate's flag, released here.
+    let closed = unsafe { std::sync::Arc::from_raw(arg as *const std::sync::atomic::AtomicBool) };
+    while closed.load(std::sync::atomic::Ordering::Acquire) {
         std::thread::yield_now();
     }
 }
 
 /// Holds a stream at a host function until dropped: work queued on the stream after `close` waits.
-struct HostGate;
+/// Each gate has its own flag, which the callback keeps alive until it returns.
+struct HostGate(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl HostGate {
     fn close(s: &CudaStream) -> Result<Self> {
-        GATE_CLOSED.store(true, std::sync::atomic::Ordering::Release);
-        let gate = HostGate;
-        // SAFETY: the callback makes no CUDA call and reads only a static, and `Drop` opens the gate
-        // on every path, so the stream is released.
-        unsafe { cudarc::driver::result::stream::launch_host_function(s.cu_stream(), wait_for_gate, std::ptr::null_mut())? };
-        Ok(gate)
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let arg = std::sync::Arc::into_raw(closed.clone()) as *mut std::ffi::c_void;
+        // SAFETY: the callback makes no CUDA call and owns the count passed in `arg`; `Drop` opens
+        // the gate on every path, so the stream is released.
+        let r = unsafe { cudarc::driver::result::stream::launch_host_function(s.cu_stream(), wait_for_gate, arg) };
+        if r.is_err() {
+            // The callback will never run: take its count back.
+            drop(unsafe { std::sync::Arc::from_raw(arg as *const std::sync::atomic::AtomicBool) });
+        }
+        r?;
+        Ok(HostGate(closed))
     }
 }
 
 impl Drop for HostGate {
     fn drop(&mut self) {
-        GATE_CLOSED.store(false, std::sync::atomic::Ordering::Release);
+        self.0.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
