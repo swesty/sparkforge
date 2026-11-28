@@ -35,7 +35,7 @@ omitted.
 
 #### Scenario: Flash Next plan
 - **WHEN** `verify` runs for `configs/qwen3.8-flash-next-nvfp4.json`
-- **THEN** `gemv_expert_gate_up` and `gemv_expert_down` are checked with 10 slots each, the six MXFP8 GEMVs are checked, and every other op class is listed as skipped
+- **THEN** `gemv_expert_gate_up` and `gemv_expert_down` are checked with 10 slots each, the six MXFP8 GEMVs, the MoE kernels, the QSA indexer kernels and the three HyperConnection kernels are checked, and every other op class is listed as skipped
 
 ### Requirement: Timings measure DRAM, not L2
 
@@ -63,7 +63,7 @@ With `--bench`, each GEMV SHALL be timed rotating through weight copies of at le
 rather than reporting an empty pass, and MUST do so before creating a CUDA context.
 
 #### Scenario: Flash Next verify
-- **WHEN** `sparkforge verify` runs on a Flash Next config whose routed experts are MXFP8 and whose other modules are all BF16, so no op class has a kernel
+- **WHEN** the refusal check is given a Flash Next manifest whose entries are all `planned` (every valid hybrid config now generates its HyperConnection kernels)
 - **THEN** it fails stating that no kernels are generated for this model yet
 
 #### Scenario: Host without a GPU
@@ -310,3 +310,19 @@ For a plan with `qsa_indexer`, `verify` SHALL compare `qsa_index_prep` with the 
 #### Scenario: Mutations are caught
 - **WHEN** ties go to the higher id, `moe_down` ignores the weights, `moe_gate_up` swaps gate and up, or `moe_combine` ignores the shared gate
 - **THEN** `verify` fails
+
+### Requirement: HyperConnection kernels are checked against GatedResidual
+
+Each generated HyperConnection kernel SHALL be checked against an f64 reference of the fork's `GatedResidual` that rounds to BF16 where it does: the down kernel with and without a pending combine (combined state, normalized streams and down rows), and the up kernel from the reference's BF16 down outputs and normalized streams.
+
+#### Scenario: Flash Next HyperConnection
+- **WHEN** `verify` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
+- **THEN** `gemv_hc_down_inject`, `gemv_hc_down_final` and `gemv_hc_up` pass below 1/64, and both down kernels report a bitwise identical replay
+
+### Requirement: A HyperConnection mixer is timed against its budget
+
+With `--bench`, each HyperConnection kernel SHALL be timed over max(8, ceil(3 x L2 / bytes)) rotated weight copies, and a whole mixer, `gemv_hc_down_inject` then `gemv_hc_up` back to back, SHALL be reported as `hc_mixer` together with its budget of 1.15 x weight bytes / 245 GB/s.
+
+#### Scenario: Flash Next mixer
+- **WHEN** `verify --bench` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
+- **THEN** `hc_mixer` reports its time beside a budget of 61.9 µs
