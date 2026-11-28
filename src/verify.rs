@@ -1292,11 +1292,13 @@ impl Ctx<'_> {
     /// `qsa_index_select` at contexts 1, 5, 2051, 32K and the model's maximum. Scores are compared
     /// with f64 (`max_err_scaled`); the selection must equal, exactly, the reference selection of the
     /// scores the GPU computed. Each context with more groups than the budget has exact ties planted
-    /// (identical keys score bitwise the same): at the top, and a three-way tie at the cutoff that
-    /// the selection can only take part of, checked on the GPU's scores, so the lower-id rule
-    /// decides which tied groups get the slots. The counter must be 0 after every launch, and a
-    /// second launch over an output filled with a sentinel must write the same selection. With
-    /// `--bench`, microseconds per launch, rotating through copies of the keys that don't fit in L2.
+    /// (identical keys score bitwise the same), placed by the GPU's own scores of the keys from one
+    /// launch: at the top, and a three-way tie at the cutoff that the selection can only take part
+    /// of, checked again on the final scores, so the lower-id rule decides which tied groups get the
+    /// slots. The counter must be 0 after every launch, and a second launch over an output filled
+    /// with a sentinel must write the same selection. With `--bench`, microseconds per launch,
+    /// rotating through copies of the keys that don't fit in L2, from a sentinel output; after
+    /// timing the counter must be 0 and the output the selection.
     fn qsa_indexer(&mut self) -> Result<()> {
         use crate::qsa;
         let Some(qi) = self.p.qsa_indexer.clone() else { return Ok(()) };
@@ -1381,29 +1383,40 @@ impl Ctx<'_> {
             let e = qsa::eligible(pos, r, max_groups);
             let mut keys = self.rng.bf16(e * d);
             let mut planted = String::new();
+            s.memcpy_htod(&[pos as i32], &mut dpos)?;
             // The planted cutoff tie: (the threshold group, its tied copies).
             let mut cutoff: Option<(usize, Vec<usize>)> = None;
             if e > gb {
-                let rank = |keys: &[u16]| {
-                    let sc = qsa::scores(&q, keys, d);
+                // Place the ties by the GPU's own scores of these keys, measured in one launch: a
+                // group whose f32 score lands on the other side of the cutoff from its f64 score
+                // can't move the cutoff then. A group's score depends only on its key, so a copied
+                // key takes its source's score exactly.
+                s.memcpy_htod(&keys, &mut comp.slice_mut(..e * d))?;
+                unsafe {
+                    s.launch_builder(fs).arg(&dq).arg(&comp).arg(&dpos).arg(&mut dscores).arg(&mut counter).arg(&mut dsel)
+                        .launch(cfg(ks.grid, ks.block, 0))?
+                };
+                let mut sc: Vec<u32> = s.memcpy_dtov(&dscores.slice(..e))?.iter().map(|&x| qsa::score_order(x)).collect();
+                let rank = |sc: &[u32]| {
                     let mut ids: Vec<usize> = (0..e).collect();
-                    ids.sort_by(|&a, &b| sc[b].total_cmp(&sc[a]).then(a.cmp(&b)));
+                    ids.sort_by(|&a, &b| sc[b].cmp(&sc[a]).then(a.cmp(&b)));
                     ids
                 };
                 // First the top tie (only with room for both copies above the cutoff tie): the top
                 // key copied into the last group, or the one before it if the last is the top.
                 let mut top = None;
                 if gb >= 3 {
-                    let ids = rank(&keys);
+                    let ids = rank(&sc);
                     let (t0, dst) = (ids[0], if ids[0] == e - 1 { e - 2 } else { e - 1 });
                     let k0 = keys[t0 * d..(t0 + 1) * d].to_vec();
                     keys[dst * d..(dst + 1) * d].copy_from_slice(&k0);
+                    sc[dst] = sc[t0];
                     top = Some(t0);
                 }
                 // Then the cutoff tie, on the ranking with the top tie in place: the key at rank
                 // gb - 1 copied into the nearest groups by id below and above it that rank below the
                 // cutoff, so one slot is left for three equal keys.
-                let ids = rank(&keys);
+                let ids = rank(&sc);
                 let t = ids[gb - 1];
                 let below_cut: Vec<bool> = {
                     let mut v = vec![false; e];
@@ -1421,6 +1434,7 @@ impl Ctx<'_> {
                 let src = keys[t * d..(t + 1) * d].to_vec();
                 for &u in &copies {
                     keys[u * d..(u + 1) * d].copy_from_slice(&src);
+                    sc[u] = sc[t];
                 }
                 planted = match top {
                     Some(t0) => format!(", ties at group {t} (x{}) and {t0}", copies.len() + 1),
@@ -1431,7 +1445,6 @@ impl Ctx<'_> {
             if e > 0 {
                 s.memcpy_htod(&keys, &mut comp.slice_mut(..e * d))?;
             }
-            s.memcpy_htod(&[pos as i32], &mut dpos)?;
             let launch = |dscores: &mut cudarc::driver::CudaSlice<f32>, counter: &mut cudarc::driver::CudaSlice<u32>, dsel: &mut cudarc::driver::CudaSlice<i32>| -> Result<()> {
                 unsafe {
                     s.launch_builder(fs).arg(&dq).arg(&comp).arg(&dpos).arg(&mut *dscores).arg(&mut *counter).arg(&mut *dsel)
@@ -1462,7 +1475,13 @@ impl Ctx<'_> {
             let reference = qsa::scores(&q, &keys, d);
             let err = if e > 0 { max_err_scaled(&gscores, &reference) } else { 0.0 };
             // Timed over enough copies of the compressed keys that they can't stay in the 24 MB L2
-            // (decode reads every layer's cache from DRAM).
+            // (decode reads every layer's cache from DRAM). The output starts as a sentinel, and
+            // after timing (outside the timed region) the counter must be 0 and the output the
+            // selection: a timed launch that leaves the counter dirty makes every later one skip
+            // the selection.
+            if self.o.bench {
+                s.memcpy_htod(&vec![i32::MIN + 7; width], &mut dsel)?;
+            }
             let us = if self.o.bench && e > 0 {
                 let bytes = e * d * 2;
                 let copies = (3 * self.p.target.l2_bytes as usize).div_ceil(bytes).max(1);
@@ -1482,9 +1501,11 @@ impl Ctx<'_> {
             } else if self.o.bench {
                 Some(time_us(&s, 20, |_| launch(&mut dscores, &mut counter, &mut dsel))?)
             } else { None };
+            let timed_ok = !self.o.bench || (s.memcpy_dtov(&counter)?[0] == 0 && s.memcpy_dtov(&dsel)? == want);
+            let exact = exact && timed_ok;
             let k = gb.min(e);
             let what = if exact { "selection exact" } else if !(reset1 && reset2) { "COUNTER NOT RESET" } else if !straddles { "CUTOFF TIE DOESN'T STRADDLE" }
-                else if first != sel { "SECOND LAUNCH DIFFERS" } else { "SELECTION DIFFERS" };
+                else if first != sel { "SECOND LAUNCH DIFFERS" } else if sel != want { "SELECTION DIFFERS" } else { "TIMED LAUNCHES LEFT A WRONG COUNTER OR OUTPUT" };
             self.push("qsa_index_select", format!("ctx {ctx}: {e} groups, {k} selected{planted}, {what}"), if exact { err } else { f64::INFINITY }, us, (e * d * 2) as f64);
         }
         Ok(())

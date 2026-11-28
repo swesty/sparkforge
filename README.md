@@ -218,8 +218,9 @@ engine resident; keys rotated through copies that don't fit in L2, as decode rea
 selection match the CPU reference: at positions 0–7 and 262,136–262,143 the compressed keys bitwise and the queries
 within one bf16 rounding (error 0 here; 4.9e-3 in an earlier run on other data, where f32 and f64 normalization round a
 value differently), with a group whose keys cancel (1, 2^-24, -1, 0) pooling to exactly 0. The selection is exact at every
-context, including a tie at the top and a three-way tie at the cutoff that only one slot is left for. The counter must
-be 0 after every launch, and the repeat launch writes over a sentinel. Caches of 1, 2 and 3 groups pass too.
+context, including a tie at the top and a three-way tie at the cutoff that only one slot is left for, both placed by the
+GPU's own scores of the keys. The counter must be 0 after every launch and after the timed ones, and the repeat and
+timed launches write over a sentinel. Caches of 1, 2 and 3 groups pass too.
 
 | Context | Groups | `qsa_index_select` µs | Key scan |
 |---|---|---|---|
@@ -230,7 +231,8 @@ be 0 after every launch, and the repeat launch writes over a sentinel. Caches of
 | 262,144 | 65,536 | 122.5 | 16.8 MB |
 
 `qsa_index_prep` takes 6.2 µs. At 262K the launch moves the keys at about 137 GB/s overall. Its threshold search almost
-always catches K candidates in one gather pass (seeds 1–3 time 123.6–126.2 µs); a miss costs one more pass, about 20–30 µs.
+always catches K candidates in one gather pass (seeds 1, 3 and 7 time 124.6–131.6 µs); a miss costs one more pass, as
+seed 5's 161.2 µs shows. (`--seed` is used as `seed | 1`, so seeds 2 and 3 are the same run.)
 The first version (an 8-bit radix select straight over the scores) took 172.5 µs with the keys in L2.
 
 **MoE decode layer** (`verify --bench`, spark-5, CUDA 13.0, 2026-11-28, with a vLLM engine resident). The router's
