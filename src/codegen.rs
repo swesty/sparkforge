@@ -549,8 +549,9 @@ __device__ __forceinline__ int pow2_at_least(int n) {
 // idx_qk holds H query heads then one raw key, each D wide. Every query head is Gemma-RMSNormed with
 // the shared weight q_w and rotated at the position (q_out, [H][D]). The raw key goes into slot
 // pos % R of the ring [R][D]; when the position completes a group of R, the group's representative
-// (the f32 mean of the R raw keys rounded to bf16, Gemma-RMSNormed with k_w, rotated at the group's
-// first position) is written to comp[pos / R]. Positions must arrive in order, one per step.
+// (the mean of the R raw keys, an f32 sum in position order then a divide by R, both IEEE-rounded
+// with subnormals kept, rounded to bf16, Gemma-RMSNormed with k_w, rotated at the group's first
+// position) is written to comp[pos / R]. Positions must arrive in order, one per step.
 extern "C" __global__ void __launch_bounds__(qsa_idx_ns::D)
 qsa_index_prep(const bf16* __restrict__ idx_qk, const bf16* __restrict__ q_w, const bf16* __restrict__ k_w,
                bf16* __restrict__ raw_ring, bf16* __restrict__ comp, const int* __restrict__ pos_p, bf16* __restrict__ q_out) {
@@ -568,10 +569,17 @@ qsa_index_prep(const bf16* __restrict__ idx_qk, const bf16* __restrict__ q_w, co
   // The same for the whole block, so its barriers are uniform.
   if ((pos + 1) % R == 0) {
     // Slots 0..R-1 hold positions pos - R + 1 .. pos in order; this thread wrote its own element of
-    // the last one above.
+    // the last one above. The mean is defined exactly (the CPU reference forms it the same way): an
+    // f32 sum in slot order with every add rounded to nearest and subnormals kept, then an
+    // IEEE-rounded divide by R. --use_fast_math would flush subnormals and approximate the divide.
     float sum = 0.f;
-    for (int sl = 0; sl < R; ++sl) sum += __bfloat162float(raw_ring[sl * D + t]);
-    const float pooled = __bfloat162float(__float2bfloat16(sum / R));
+    for (int sl = 0; sl < R; ++sl) {
+      const float v = __bfloat162float(raw_ring[sl * D + t]);
+      asm("add.rn.f32 %0, %0, %1;" : "+f"(sum) : "f"(v));
+    }
+    float mean;
+    asm("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sum), "f"((float)R));
+    const float pooled = __bfloat162float(__float2bfloat16(mean));
     const float kn = gemma_norm(pooled, kw, red);
     comp[(size_t)(pos / R) * D + t] = __float2bfloat16(rope_neox(kn, rope_sincos(pos - (R - 1)), xs));
   }

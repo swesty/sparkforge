@@ -99,9 +99,9 @@ Generated kernels (all compile for `sm_121a` with NVRTC 13 and match the CPU ref
 - `qsa_index_prep`, `qsa_index_select` — the QSA indexer of Qwen3.8 Flash Next, one decode row (semantics from b12x's
   `attention/qsa/reference.py`, Apache-2.0). `qsa_index_prep` Gemma-RMSNorms the 4 index-query heads with one shared
   weight and applies partial NeoX RoPE (64 of 128 dims), puts the raw index key in a 4-slot ring, and when a group of
-  4 positions completes writes its representative (the mean of the 4 raw keys, normalized and rotated at the group's
-  first position) to the bf16 compressed cache. `qsa_index_select` scores every completed group as
-  `Σ_h relu(q_h·k_g)/√128` across 96 CTAs; the last CTA to finish selects the best 512 exactly, by a 64-bit key of
+  4 positions completes writes its representative (the mean of the 4 raw keys from IEEE-rounded f32 adds and a divide
+  that keep subnormals, normalized and rotated at the group's first position) to the bf16 compressed cache.
+  `qsa_index_select` scores every completed group as `Σ_h relu(q_h·k_g)/√128` across 96 CTAs; the last CTA to finish selects the best 512 exactly, by a 64-bit key of
   score and inverted group id (an exact tie goes to the lower id): it searches 256 sorted samples for a threshold
   with 512 to 3,840 keys above it, compacting them as it counts, radix-selects the best 512 in shared memory and
   sorts them. The output is 2,051 token positions: 4 per group in score order, the trailing tokens, then -1.
@@ -216,19 +216,21 @@ measured before the guard:
 **QSA indexer** (`verify configs/qwen3.8-flash-next-nvfp4.json --bench`, spark-5, CUDA 13.0, 2026-11-28, with a vLLM
 engine resident; keys rotated through copies that don't fit in L2, as decode reads them from DRAM). Prep and every
 selection match the CPU reference: at positions 0–7 and 262,136–262,143 the compressed keys bitwise and the queries
-within one bf16 rounding (worst 4.9e-3, where f32 and f64 normalization round a value differently), and the selection
-exactly, including ties planted at the threshold, at every context.
+within one bf16 rounding (error 0 here; 4.9e-3 in an earlier run on other data, where f32 and f64 normalization round a
+value differently), with a group whose keys cancel (1, 2^-24, -1, 0) pooling to exactly 0. The selection is exact at every
+context, including a tie at the top and a three-way tie at the cutoff that only one slot is left for. The counter must
+be 0 after every launch, and the repeat launch writes over a sentinel. Caches of 1, 2 and 3 groups pass too.
 
 | Context | Groups | `qsa_index_select` µs | Key scan |
 |---|---|---|---|
 | 1 | 0 | 4.1 | – |
-| 5 | 1 | 6.1 | – |
-| 2,051 | 512 | 12.9 | 128 KB |
-| 32,768 | 8,192 | 33.4 | 2 MB |
-| 262,144 | 65,536 | 121.6 | 16.8 MB |
+| 5 | 1 | 6.2 | – |
+| 2,051 | 512 | 12.7 | 128 KB |
+| 32,768 | 8,192 | 35.9 | 2 MB |
+| 262,144 | 65,536 | 122.5 | 16.8 MB |
 
-`qsa_index_prep` takes 6.1 µs. At 262K the launch moves the keys at about 138 GB/s overall. Its threshold search almost
-always catches K candidates in one gather pass (seeds 1–3 time 118–122 µs); a miss costs one more pass, about 20–30 µs.
+`qsa_index_prep` takes 6.2 µs. At 262K the launch moves the keys at about 137 GB/s overall. Its threshold search almost
+always catches K candidates in one gather pass (seeds 1–3 time 123.6–126.2 µs); a miss costs one more pass, about 20–30 µs.
 The first version (an 8-bit radix select straight over the scores) took 172.5 µs with the keys in L2.
 
 **MoE decode layer** (`verify --bench`, spark-5, CUDA 13.0, 2026-11-28, with a vLLM engine resident). The router's

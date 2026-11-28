@@ -4,11 +4,15 @@
 //! - the index query (one row of `heads` x `head_dim`) is Gemma-RMSNormed with one weight shared by
 //!   every head, `x * rsqrt(mean(x^2) + eps) * (1 + w)`, rounded to bf16, then rotated;
 //! - each raw index key goes into a ring until a group of `compress_ratio` consecutive positions
-//!   completes; the group's representative is the f32 mean of its raw keys rounded to bf16, then
-//!   Gemma-RMSNormed with the key weight, rounded to bf16, and rotated at the group's first position;
+//!   completes; the group's representative is the mean of its raw keys (an f32 sum in position
+//!   order, rounded to nearest with subnormals kept, divided by `compress_ratio` in f32) rounded to
+//!   bf16, then Gemma-RMSNormed with the key weight, rounded to bf16, and rotated at the group's
+//!   first position;
 //! - RoPE is NeoX half-split on the leading `rotary_dim` dimensions (pairs `i`, `i + rotary_dim/2`),
 //!   angle `pos * inv_freq` formed in f32 (as HF does) with an exact sin/cos;
-//! - a group's score is `sum_h relu(q_h . k_g) / sqrt(head_dim)`;
+//! - a group's score is `sum_h relu(q_h . k_g) / sqrt(head_dim)`, where the ReLU keeps a NaN dot
+//!   product (as the kernel does), so a NaN key component times a nonzero query component makes the
+//!   group's score NaN and ranks it first;
 //! - the selection keeps the `min(group_budget, eligible)` best groups in stable descending order
 //!   (an exact tie goes to the lower group id), expands each to its `compress_ratio` token positions,
 //!   appends the trailing tokens of the incomplete group, and pads to `width` with -1.
@@ -55,24 +59,37 @@ pub fn prepare_query(idx_q: &[u16], head_dim: usize, q_w: &[u16], eps: f64, pos:
     }).collect()
 }
 
+/// The pooled raw keys of one group, as the kernel forms them: per dimension an f32 sum over the
+/// keys in position order (each add rounded to nearest, subnormals kept), divided by the key count
+/// in f32, rounded to bf16. Inputs that cancel (1, 2^-24, -1, 0) pool to 0, as they do in f32.
+pub fn pool(raw: &[&[u16]]) -> Vec<u16> {
+    let d = raw[0].len();
+    (0..d).map(|i| {
+        let sum = raw.iter().fold(0f32, |acc, k| acc + bf2f(k[i]));
+        f64_to_bf16((sum / raw.len() as f32) as f64)
+    }).collect()
+}
+
 /// The compressed representative of one group from its raw keys in position order, the first of
 /// which is at `first_pos`.
 pub fn compress(raw: &[&[u16]], k_w: &[u16], eps: f64, first_pos: usize, inv: &[f32]) -> Vec<u16> {
-    let d = k_w.len();
-    let pooled: Vec<f64> = (0..d).map(|i| {
-        let mean = raw.iter().map(|k| bf2f(k[i]) as f64).sum::<f64>() / raw.len() as f64;
-        bf2f(f64_to_bf16(mean)) as f64
-    }).collect();
+    let pooled: Vec<f64> = pool(raw).iter().map(|&v| bf2f(v) as f64).collect();
     rope(&gemma_rmsnorm(&pooled, k_w, eps), first_pos, inv)
 }
 
-/// Scores of groups `0..keys.len() / head_dim` in f64: `sum_h relu(q_h . k_g) / sqrt(head_dim)`.
+/// Scores of groups `0..keys.len() / head_dim` in f64: `sum_h relu(q_h . k_g) / sqrt(head_dim)`, the
+/// ReLU keeping a NaN dot product (`f64::max` would turn it into 0).
 pub fn scores(q: &[u16], keys: &[u16], head_dim: usize) -> Vec<f64> {
     let qf: Vec<f64> = q.iter().map(|&v| bf2f(v) as f64).collect();
     keys.chunks(head_dim).map(|k| {
         let kf: Vec<f64> = k.iter().map(|&v| bf2f(v) as f64).collect();
-        qf.chunks(head_dim).map(|qh| qh.iter().zip(&kf).map(|(a, b)| a * b).sum::<f64>().max(0.0)).sum::<f64>() / (head_dim as f64).sqrt()
+        qf.chunks(head_dim).map(|qh| relu_keep_nan(qh.iter().zip(&kf).map(|(a, b)| a * b).sum::<f64>())).sum::<f64>() / (head_dim as f64).sqrt()
     }).collect()
+}
+
+/// `max(v, 0)`, except that a NaN stays NaN.
+fn relu_keep_nan(v: f64) -> f64 {
+    if v.is_nan() { v } else { v.max(0.0) }
 }
 
 /// An unsigned key in the order the selection ranks scores: every NaN above every number, -0 equal
