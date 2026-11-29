@@ -1603,20 +1603,143 @@ static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
 // views, as for the BF16 GEMV; x is staged with 16-byte loads), one output row per warp, 16 weight bytes per lane per load
 // (evict-first), each block's scale applied where it cannot overflow f32 early, f32 accumulation.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y) {
+@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y@PARAMS@) {
   using namespace @NS@;
   extern __shared__ uint4 xs[];  // K/8 vectors of 8 bf16
   for (int c = threadIdx.x; c < K / 8; c += WARPS * 32) xs[c] = reinterpret_cast<const uint4*>(x)[c];
   __syncthreads();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int row = blockIdx.x * WARPS + warp;
-  if (row >= N) return;
+  if (row >= N) return;@PRE@
   const unsigned char* const w[1] = {W + (size_t)row * K};
   const unsigned char* const sr[1] = {S + (size_t)row * (K / 32)};
   double v[1];
   mx8_dot<1, K>(w, sr, xs, lane, v);
   // The f32 result converts to f64 exactly, so this is the f32 sum rounded once to BF16.
-  if (lane == 0) y[row] = __double2bfloat16(v[0]);
+  const bf16 yv = __double2bfloat16(v[0]);
+  if (lane == 0) {@STORE@
+  }
+}
+"#;
+
+// The epilogue of the fused Gated DeltaNet input projection (`gemv_gdn_in_proj`, GEMV_MX8 with
+// GDN_CONV_*): the q, k and v rows (rows < QKV) go through the depthwise causal conv1d of kernel 4
+// and SiLU, as the fork's `causal_conv1d_update` does; z, a and b rows are stored as projected.
+const GDN_CONV_PARAMS: &str = ", const bf16* __restrict__ conv_w, const bf16* conv_in, bf16* conv_out";
+// Lane 0 loads its row's conv weights and state before the dot product, so their latency hides
+// under the weight stream.
+const GDN_CONV_PRE: &str = r#"
+  static_assert(QKV <= N, "conv channels are the first rows");
+  uint2 cwv = make_uint2(0, 0);
+  bf16 c0 = __float2bfloat16(0.f), c1 = c0, c2 = c0;
+  if (lane == 0 && row < QKV) {
+    cwv = *reinterpret_cast<const uint2*>(conv_w + (size_t)row * 4);
+    c0 = conv_in[(size_t)row * 3]; c1 = conv_in[(size_t)row * 3 + 1]; c2 = conv_in[(size_t)row * 3 + 2];
+  }"#;
+const GDN_CONV_STORE: &str = r#"
+    if (row < QKV) {
+      // f32 sum oldest first, then SiLU; the state shifts by one and keeps the BF16 projection.
+      const float a = __bfloat162float(c0) * __uint_as_float(cwv.x << 16) + __bfloat162float(c1) * __uint_as_float(cwv.x & 0xffff0000u)
+                    + __bfloat162float(c2) * __uint_as_float(cwv.y << 16) + __bfloat162float(yv) * __uint_as_float(cwv.y & 0xffff0000u);
+      y[row] = __float2bfloat16(a / (1.f + __expf(-a)));
+      conv_out[(size_t)row * 3] = c1; conv_out[(size_t)row * 3 + 1] = c2; conv_out[(size_t)row * 3 + 2] = yv;
+    } else {
+      y[row] = yv;
+    }"#;
+
+const GDN_REC: &str = r#"
+namespace gdn_ns {
+constexpr int HK = @HK@, HV = @HV@, DK = @DK@, DV = @DV@, WARPS = @WARPS@, ROWS = DV / WARPS, G = HV / HK;
+constexpr int QK = HK * DK, VD = HV * DV, QKV = 2 * QK + VD;
+constexpr float EPS = @EPS@, L2_EPS = 1e-6f;
+static_assert(DK == 128 && DV % WARPS == 0 && ROWS <= 16 && HV % HK == 0, "Gated DeltaNet recurrence shape");
+}
+// Gated DeltaNet decode recurrence, one CTA per value head hv (key head hv / G), WARPS warps of ROWS
+// state rows each; the fork's `fused_recurrent_gated_delta_rule_packed_decode` followed by its gated
+// RMSNorm. `in` is gemv_gdn_in_proj's output: q [HK*DK], k [HK*DK], v [HV*DV] (after conv1d and
+// SiLU), z [HV*DV], a [HV], b [HV], BF16. With q and k L2-normalized (eps 1e-6 inside the root) and
+// q scaled by DK^-1/2, g = -exp(A_log) softplus(a + dt_bias) (softplus linear above 20), beta =
+// sigmoid(b), the FP32 state h [HV][DV][DK] steps as h = exp(g) h; d = beta (v - h k); h += d k;
+// o = bf16(h q); then y = bf16(o rstd w sigmoid(z)) with rstd over the head's DV outputs. state_in
+// and state_out may be the same buffer (in place) or two slots (a snapshot for rollback); each
+// thread reads its state elements before writing them. All pointers 16-byte aligned.
+extern "C" __global__ void __launch_bounds__(gdn_ns::WARPS * 32)
+gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, const bf16* __restrict__ dt_bias, const bf16* __restrict__ norm_w,
+    const float* state_in, float* state_out, bf16* __restrict__ y) {
+  using namespace gdn_ns;
+  __shared__ float red[WARPS];
+  __shared__ int rexp[WARPS];
+  const int hv = blockIdx.x, h = hv / G, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, row0 = warp * ROWS;
+  // The whole slice of state first (evict-first): one 16-byte load per row per lane.
+  float4 hs[ROWS];
+  const float4* hp = reinterpret_cast<const float4*>(state_in + ((size_t)hv * DV + row0) * DK) + lane;
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) hs[r] = __ldcs(hp + r * (DK / 4));
+  const uint2 qr = *reinterpret_cast<const uint2*>(in + h * DK + lane * 4), kr = *reinterpret_cast<const uint2*>(in + QK + h * DK + lane * 4);
+  float q[4] = {__uint_as_float(qr.x << 16), __uint_as_float(qr.x & 0xffff0000u), __uint_as_float(qr.y << 16), __uint_as_float(qr.y & 0xffff0000u)};
+  float k[4] = {__uint_as_float(kr.x << 16), __uint_as_float(kr.x & 0xffff0000u), __uint_as_float(kr.y << 16), __uint_as_float(kr.y & 0xffff0000u)};
+  const float sq = warp_sum(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+  const float sk = warp_sum(k[0] * k[0] + k[1] * k[1] + k[2] * k[2] + k[3] * k[3]);
+  const float rq = rsqrtf(sq + L2_EPS) * rsqrtf((float)DK), rk = rsqrtf(sk + L2_EPS);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) { q[j] *= rq; k[j] *= rk; }
+  const float xa = __bfloat162float(in[QKV + VD + hv]) + __bfloat162float(dt_bias[hv]);
+  const float e = __expf(-__expf(__bfloat162float(A_log[hv])) * (xa <= 20.f ? log1pf(__expf(xa)) : xa));
+  const float beta = 1.f / (1.f + __expf(-__bfloat162float(in[QKV + VD + HV + hv])));
+  // Decay first, as the reference does (the undecayed h k can exceed FP32 when e h does not); then
+  // a = (e h) k, d = beta (v - a), h' = e h + d k (stored), and o = h' q from the updated state, as
+  // the fork computes it (reassociating o as (e h) q + d (k q) can cancel a term that h' keeps).
+  float a[ROWS];
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) {
+    hs[r].x *= e; hs[r].y *= e; hs[r].z *= e; hs[r].w *= e;
+    a[r] = hs[r].x * k[0] + hs[r].y * k[1] + hs[r].z * k[2] + hs[r].w * k[3];
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) a[r] += __shfl_xor_sync(0xffffffffu, a[r], o);
+  float4* ho = reinterpret_cast<float4*>(state_out + ((size_t)hv * DV + row0) * DK) + lane;
+  float c[ROWS];
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) {
+    const float d = beta * (__bfloat162float(in[2 * QK + hv * DV + row0 + r]) - a[r]);
+    hs[r].x += d * k[0]; hs[r].y += d * k[1]; hs[r].z += d * k[2]; hs[r].w += d * k[3];
+    __stcs(ho + r * (DK / 4), hs[r]);
+    c[r] = hs[r].x * q[0] + hs[r].y * q[1] + hs[r].z * q[2] + hs[r].w * q[3];
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) c[r] += __shfl_xor_sync(0xffffffffu, c[r], o);
+  // The head's sum of squares without FP32 overflow: a warp whose largest |o| is 2^57 or more scales
+  // its outputs by 2^-ew (exact), and the block rescales the partial sums to the largest exponent.
+  // Below 2^57 (any realistic output), ew = 0 and this is the plain sum.
+  float ob[ROWS], mx = 0.f;
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) { ob[r] = __bfloat162float(__float2bfloat16(c[r])); mx = fmaxf(mx, fabsf(ob[r])); }
+  const int ew = mx > 0.f ? min(max(ilogbf(mx) - 56, 0), 127) : 0;
+  float ss = 0.f;
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) { const float sc = ldexpf(ob[r], -ew); ss += sc * sc; }
+  if (lane == 0) { red[warp] = ss; rexp[warp] = ew; }
+  __syncthreads();
+  int e2 = 0;
+#pragma unroll
+  for (int w = 0; w < WARPS; ++w) e2 = max(e2, rexp[w]);
+  float tot = 0.f;
+#pragma unroll
+  for (int w = 0; w < WARPS; ++w) tot += ldexpf(red[w], 2 * (rexp[w] - e2));
+  // mean(o^2) + eps = 2^(2 e2) (tot / DV + eps 2^(-2 e2)).
+  const float rs = ldexpf(rsqrtf(tot / DV + ldexpf(EPS, -2 * e2)), -e2);
+  if (lane < ROWS) {
+    float o = ob[0];
+#pragma unroll
+    for (int r = 1; r < ROWS; ++r) if (lane == r) o = ob[r];
+    const int row = row0 + lane;
+    const float z = __bfloat162float(in[QKV + hv * DV + row]);
+    y[hv * DV + row] = __float2bfloat16(o * rs * __bfloat162float(norm_w[row]) / (1.f + __expf(-z)));
+  }
 }
 "#;
 
@@ -2023,12 +2146,36 @@ fn hc_entry(entry: String, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv) 
 /// Arguments of every generated MXFP8 GEMV, in launch order.
 pub const MX8_ARGS: [&str; 4] = ["W", "S", "x", "y"];
 
-fn mx8_source(entry: &str, g: &crate::plan::GemvPlan) -> String {
-    fill(GEMV_MX8, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.into()), ("N", g.n.to_string()), ("K", g.k.to_string()), ("WARPS", g.warps_per_block.to_string())])
+/// Arguments of `gemv_gdn_in_proj` (the MXFP8 GEMV with the conv1d epilogue), in launch order.
+pub const GDN_IN_PROJ_ARGS: [&str; 7] = ["W", "S", "x", "y", "conv_w", "conv_in", "conv_out"];
+/// Arguments of `gdn_recurrence`, in launch order.
+pub const GDN_REC_ARGS: [&str; 7] = ["in", "A_log", "dt_bias", "norm_w", "state_in", "state_out", "y"];
+
+/// The MXFP8 GEMV for `g`; with `conv` (the Gated DeltaNet plan) its first `qkv_rows` rows take the
+/// conv1d epilogue.
+fn mx8_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crate::plan::GdnPlan>) -> String {
+    let (params, pre, store) = match conv {
+        Some(_) => (GDN_CONV_PARAMS.to_string(), GDN_CONV_PRE.to_string(), GDN_CONV_STORE.to_string()),
+        None => (String::new(), String::new(), " y[row] = yv;".to_string()),
+    };
+    let ns = format!("{entry}_ns");
+    let mut src = fill(GEMV_MX8, &[("NS", ns.clone()), ("ENTRY", entry.into()), ("N", g.n.to_string()), ("K", g.k.to_string()), ("WARPS", g.warps_per_block.to_string()),
+        ("PARAMS", params), ("PRE", pre), ("STORE", store)]);
+    if let Some(c) = conv {
+        src = src.replacen(&format!("namespace {ns} {{\n"), &format!("namespace {ns} {{\nconstexpr int QKV = {};\n", c.qkv_rows), 1);
+    }
+    src
 }
 
-fn mx8_entry(entry: String, g: &crate::plan::GemvPlan) -> KernelEntry {
-    KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "generated", args: MX8_ARGS.to_vec() }
+fn mx8_entry(entry: String, g: &crate::plan::GemvPlan, conv: bool) -> KernelEntry {
+    let args = if conv { GDN_IN_PROJ_ARGS.to_vec() } else { MX8_ARGS.to_vec() };
+    KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "generated", args }
+}
+
+/// The Gated DeltaNet recurrence kernel for `d`, with the model's RMSNorm epsilon.
+fn gdn_rec_source(d: &crate::plan::GdnPlan, eps: f64) -> String {
+    fill(GDN_REC, &[("HK", d.key_heads.to_string()), ("HV", d.value_heads.to_string()), ("DK", d.key_head_dim.to_string()), ("DV", d.value_head_dim.to_string()),
+        ("WARPS", d.warps.to_string()), ("EPS", format!("{:e}f", eps as f32))])
 }
 
 /// The MoE router kernel for `r`.
@@ -2223,9 +2370,18 @@ pub fn generate(p: &Plan) -> Generated {
             if let Some(g) = gemv.filter(|g| g.mxfp8 && g.smem_bytes <= p.target.smem_per_block_optin) {
                 let entry = format!("gemv_{}", g.linear);
                 if !std::mem::replace(&mut mx8_helpers, true) { src += MX8_HELPERS; }
-                src += &mx8_source(&entry, g);
-                kernels.push(mx8_entry(entry, g));
+                let conv = p.gdn.as_ref().filter(|_| g.linear == "gdn_in_proj");
+                src += &mx8_source(&entry, g, conv);
+                kernels.push(mx8_entry(entry, g, conv.is_some()));
                 continue;
+            }
+            if o.name == "gdn_recurrence" {
+                if let Some(d) = &p.gdn {
+                    src += &gdn_rec_source(d, m.rms_eps);
+                    kernels.push(KernelEntry { entry: "gdn_recurrence".into(), file: "model.cu".into(), grid: [d.ctas, 1, 1], block: d.warps * 32, dyn_smem: 0, status: "generated",
+                        args: GDN_REC_ARGS.to_vec() });
+                    continue;
+                }
             }
             if o.name == "qsa_indexer_score_topk" {
                 if let Some(qi) = &p.qsa_indexer {
@@ -2304,8 +2460,8 @@ pub fn generate(p: &Plan) -> Generated {
         if g.mxfp8 || fmt == crate::config::WeightFormat::Mxfp8 {
             if g.mxfp8 && g.smem_bytes <= p.target.smem_per_block_optin {
                 if !std::mem::replace(&mut mx8_helpers, true) { src += MX8_HELPERS; }
-                src += &mx8_source(&entry, g);
-                kernels.push(mx8_entry(entry, g));
+                src += &mx8_source(&entry, g, None);
+                kernels.push(mx8_entry(entry, g, false));
             } else {
                 kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "planned", args: MX8_ARGS.to_vec() });
             }

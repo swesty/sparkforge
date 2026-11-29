@@ -83,6 +83,12 @@ Generated kernels (all compile for `sm_121a` with NVRTC 13 and match the CPU ref
   the grouped Gemma RMSNorm of each 2560-wide stream and the merged 324-row down GEMV, split by stream with a
   deterministic last-CTA merge. Up: scaled SiLU (`x/4`), the up GEMV, sigmoid and the gated mean over the 4 streams, with
   the gate logits kept in registers.
+- `gemv_gdn_in_proj` (conv1d epilogue) and `gdn_recurrence` — Flash Next's Gated DeltaNet decode as two kernels per layer,
+  following the fork's decode path and its BF16 rounding points. The fused MXFP8 input projection runs its 10,240 q, k
+  and v rows through the depthwise causal conv1d (kernel 4) and SiLU and shifts the BF16 conv state. The recurrence runs
+  one CTA per value head (48 x 16 warps): q and k L2 norms, the gates `g = -exp(A_log) softplus(a + dt_bias)` and
+  `beta = sigmoid(b)`, the gated delta rule on the 128 x 128 FP32 state, then the gated RMSNorm `o rstd w sigmoid(z)`.
+  Both take separate input and output state pointers, so a step can write a second slot for rollback.
 - `gemm_<linear>` — BF16 prefill GEMM (C = A · Wᵀ, f32 accumulation) with the prompt length as an argument: a
   `cp.async` pipeline into shared memory padded 16 bytes per row, `ldmatrix`, `mma.sync m16n8k16` on 64x64 or 64x32
   warp tiles, tiles walked down M when the activations fit in L2. `lm_head` runs once at prefill, for the last position,
@@ -276,7 +282,7 @@ activations not included). Walking M down each weight tile
 
 | MXFP8 GEMV, Flash Next (spark-5, CUDA 13.0, 2026-11-28) | Weight + scale bytes | Max error | µs | GB/s |
 |---|---|---|---|---|
-| `gemv_gdn_in_proj` (16,480 x 2560, fused q/k/v, z, a, b) | 43.5 MB | 3.7e-3 | 178 | 244-245 |
+| `gemv_gdn_in_proj` (16,480 x 2560, fused q/k/v, z, a, b, with the conv1d epilogue) | 43.5 MB | 3.8e-3 | 172-178 | 245-253 |
 | `gemv_qsa_in_proj` (13,952 x 2560, fused q, k, v, indexer) | 36.8 MB | 3.8e-3 | 149 | 246-247 |
 | `gemv_gdn_out_proj`, `gemv_qsa_o_proj` (2560 x 6144) | 16.2 MB | 3.7e-3 | 69 | 234-236 |
 | `gemv_shared_gate_up` (1280 x 2560) | 3.4 MB | 3.7e-3 | 15.6 | 215-217 |
@@ -293,6 +299,18 @@ activations not included). Walking M down each weight tile
   the Llama BF16 `gemv_lm_head` read 236-239 GB/s rather than 245. The 97 mixers per token cost about 6 ms. The down kernel
   pays about 4-5 µs of fill and drain at its launch boundaries (6.6 MB per launch); PDL is the planned fix.
 
+| Gated DeltaNet recurrence, Flash Next (spark-5, CUDA 13.0, 2026-11-28) | State bytes read + written | Max error | µs | GB/s |
+|---|---|---|---|---|
+| `gdn_recurrence` (48 heads x 128 x 128 FP32, with L2 norms, gates and gated norm) | 6.3 MB | 9.2e-3 over 1,000 steps | 27.6-27.8 | 227-228 |
+
+  The recurrence's bar is 35 µs per layer; the 36 GDN layers spend about 1.0 ms of a token in it. Over 1,000 steps the
+  FP32 state drifts from the f64 reference by 1.5e-6 of its largest value. The output error is BF16 rounding of `o`
+  where the f32 and f64 values straddle a rounding boundary (bounded near 1.2e-2, under the 1/64 tolerance). `verify` also
+  runs three single steps from crafted states: 2^126 under a strong decay (the kernel decays before reducing), a large
+  term the update cancels next to a small one it keeps (the output is reduced from the updated state, as the fork does),
+  and 2^80, whose outputs' squares pass FP32 (the norm's sum of squares is rescaled by powers of two). The fork's own
+  gated norm squares in FP32 and would return zero for that last case.
+
   MXFP8 timing rotates at least 8 weight copies, with scale bytes in the real range: with 2 copies of a 43.5 MB matrix
   (what 3x the L2 gives) part of it stayed in L2 and read 270-280 GB/s, and all-zero scale bytes timed only the rare
   tiny-scale path. The Llama 3.1 8B BF16 `gemv_lm_head` read 238 GB/s in the same session, so
@@ -306,8 +324,8 @@ activations not included). Walking M down each weight tile
   than `qwen4_exp`; partial rotary on dense models. `--format` overrides the quantization check.
 - Mostly planned: Qwen3.8 Flash Next (`qwen4_exp`). `plan` derives its op classes and byte budget. `emit`
   generates its two NVFP4 routed-expert GEMVs, its six MXFP8 projection GEMVs, its three HyperConnection mixer kernels,
-  its three MoE kernels (`moe_router`, `silu_mul`, `moe_combine`) and its two QSA indexer kernels and lists every other
-  op as planned, and `verify` checks those sixteen;
+  its three MoE kernels (`moe_router`, `moe_mixed_gate_up`, `moe_mixed_down`), its two QSA indexer kernels and its Gated DeltaNet
+  recurrence (with the conv1d in `gemv_gdn_in_proj`) and lists every other op as planned, and `verify` checks those seventeen;
   `verify-weights` refuses it. `weights` checks its checkpoint tensor by tensor, and `load-weights` copies it into
   GPU memory.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`),
