@@ -382,7 +382,10 @@ fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_only_its_m
     let p = plan_of(&spec_of(&mxfp8_experts()).unwrap());
     let want: Vec<&str> = FLASH_NEXT_KERNELS.iter().copied().filter(|e| !e.starts_with("gemv_expert") && !MOE_LAYER_KERNELS.contains(e)).collect();
     assert!(p.moe_layer.is_none());
-    assert_eq!(generated(&codegen::generate(&p)), (with_indexer(&want), 13));
+    let g = codegen::generate(&p);
+    assert_eq!(generated(&g), (with_indexer(&want), 13));
+    // The router is generated but no layer composes, so the top-k op stays in the manifest as planned.
+    assert!(g.kernels.iter().any(|k| k.entry == "moe_route_topk" && k.status == "planned"), "moe_route_topk is listed as planned");
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
     let p = plan_of(&spec_of(&nothing_generated()).unwrap());
     assert_eq!(generated(&codegen::generate(&p)), (HC_KERNELS.to_vec(), 3));
