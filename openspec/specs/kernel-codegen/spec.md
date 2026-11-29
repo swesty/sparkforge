@@ -104,14 +104,15 @@ The cache key SHALL be the first 8 bytes, as 16 hex characters, of SHA-256 over 
 ### Requirement: Hybrid plans generate no kernels until their op classes exist
 
 For a hybrid plan, code generation SHALL emit source only for kernels that exist: NVFP4 GEMVs that
-tile, MXFP8 GEMVs, HyperConnection mixer kernels, `moe_router` (for `router`), `silu_mul` and
-`moe_combine` (for `moe_route_topk`, composed layer), and the QSA indexer's two kernels (for
-`qsa_indexer_score_topk`), each when planned. Every other op class SHALL be `planned` with no
-source. Its cache key SHALL include the plan.
+tile, MXFP8 GEMVs, HyperConnection mixer kernels, `moe_router` (for `router`), the MoE layer's
+kernels (for `moe_route_topk`: `moe_mixed_gate_up` and `moe_mixed_down`, or the composed layer's
+`silu_mul` and `moe_combine`), and the QSA indexer's two kernels (for `qsa_indexer_score_topk`),
+each when planned. Every other op class SHALL be `planned` with no source. Its cache key SHALL
+include the plan.
 
 #### Scenario: Flash Next emit
 - **WHEN** `sparkforge emit configs/qwen3.8-flash-next-nvfp4.json` runs
-- **THEN** its eight GEMVs, `gemv_hc_down_inject`, `gemv_hc_down_final`, `gemv_hc_up`, `moe_router`, `silu_mul`, `moe_combine`, `qsa_index_prep` and `qsa_index_select` are `generated`, every other op class is `planned`, and the source contains exactly those sixteen `__global__` functions
+- **THEN** its eight GEMVs, `gemv_hc_down_inject`, `gemv_hc_down_final`, `gemv_hc_up`, `moe_router`, `moe_mixed_gate_up`, `moe_mixed_down`, `qsa_index_prep` and `qsa_index_select` are `generated`, every other op class is `planned`, and the source contains exactly those sixteen `__global__` functions
 
 #### Scenario: Hybrid without NVFP4 experts
 - **WHEN** a hybrid config maps its routed experts to MXFP8 and every other module to BF16
@@ -376,7 +377,7 @@ For a `Bf16Fused` layer, `moe_gate_up` SHALL write `act[s][r] = bf16(silu(g)·u)
 For a `Composed` layer, `silu_mul` SHALL process every slot (grid y = slots), and `moe_combine` SHALL write `out[h] = bf16(Σ_{s<k} w_s·y[s][h] + sigmoid(x·g)·y[k][h])` in f32, with the slots in order and the gate dot computed by every block in the same order.
 
 #### Scenario: Flash Next layer
-- **WHEN** the router, the routed NVFP4 and shared MXFP8 GEMVs, `silu_mul` and `moe_combine` run for Flash Next
+- **WHEN** the router, the routed NVFP4 and shared MXFP8 GEMVs, `silu_mul` and `moe_combine` run for Flash Next with expert width 672
 - **THEN** each stage matches f64 from the GPU's previous stage
 
 ### Requirement: The HyperConnection down kernel combines, normalizes and projects
@@ -406,3 +407,15 @@ The up kernel SHALL take `W_up, down, normalized, out`. It SHALL compute b = bf1
 #### Scenario: Up from reference inputs
 - **WHEN** the up kernel runs on the reference's BF16 down outputs and normalized streams
 - **THEN** its 2,560 outputs match the f64 reference within 1/64
+
+### Requirement: A mixed MoE layer runs in two launches after the router
+
+For a `MixedFused` layer, each launch SHALL put its routed NVFP4 CTAs before its shared MXFP8 CTAs. `moe_mixed_gate_up` SHALL write `act[s][r] = bf16(silu(g)·u)` from unrounded f32 sums, routed warps owning a (gate, up) tile pair of one slot and split, plus `sg = sigmoid(x·g)`. `moe_mixed_down` SHALL write `out[h] = bf16(Σ_{s<k} w_s·y_s[h] + sg·y_sh[h])` from unrounded f32 rows. Each reduce SHALL be done by the last arrival, in a fixed order, and SHALL reset its counter.
+
+#### Scenario: Flash Next layer
+- **WHEN** the router, `moe_mixed_gate_up` and `moe_mixed_down` run for Flash Next
+- **THEN** the activations match f64 from the input, the output matches f64 from the GPU's activations, every counter is 0, and a repeat launch is bitwise equal
+
+#### Scenario: No arrival waits
+- **WHEN** a warp or CTA arrives at a tile counter
+- **THEN** it never waits for another, so the grids (206 and 470 CTAs for Flash Next) need no co-residency cap

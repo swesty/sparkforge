@@ -145,18 +145,23 @@ fn mxfp8_experts() -> Value {
 const HC_KERNELS: [&str; 3] = ["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up"];
 
 /// Flash Next's generated kernels in manifest order (without the indexer): the HyperConnection
-/// mixers, its GEMVs and the MoE layer kernels.
+/// mixers, its GEMVs, the MoE layer kernels (F9: the mixed gate/up and down) and the Gated DeltaNet
+/// recurrence.
 const FLASH_NEXT_KERNELS: [&str; 15] = ["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_gdn_in_proj", "gemv_gdn_out_proj",
     "gemv_qsa_in_proj", "gemv_qsa_o_proj", "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down",
-    "gdn_recurrence", "silu_mul", "moe_combine"];
+    "gdn_recurrence", "moe_mixed_gate_up", "moe_mixed_down"];
+
+/// The MoE layer kernels a mixed layer generates at `moe_route_topk`: F9's two, or the composed
+/// fallback's two.
+const MOE_LAYER_KERNELS: [&str; 4] = ["moe_mixed_gate_up", "moe_mixed_down", "silu_mul", "moe_combine"];
 
 /// The QSA indexer's two kernels, generated in place of the `qsa_indexer_score_topk` op.
 const INDEXER: [&str; 2] = ["qsa_index_prep", "qsa_index_select"];
 
 /// `kernels` with the indexer kernels where a hybrid manifest puts them: at the indexer op, after
-/// the GEMVs and before the composed MoE layer's `silu_mul` and `moe_combine` (at `moe_route_topk`).
+/// the GEMVs and before the MoE layer kernels (at `moe_route_topk`).
 fn with_indexer(kernels: &[&'static str]) -> Vec<&'static str> {
-    let at = kernels.iter().position(|&k| k == "silu_mul").unwrap_or(kernels.len());
+    let at = kernels.iter().position(|k| MOE_LAYER_KERNELS.contains(k)).unwrap_or(kernels.len());
     kernels[..at].iter().chain(INDEXER.iter()).chain(kernels[at..].iter()).copied().collect()
 }
 
@@ -165,13 +170,24 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     let p = plan_of(&spec_of(&raw()).unwrap());
     let g = codegen::generate(&p);
     // One manifest entry per op class, except that `router` and `moe_route_topk` are `moe_router`,
-    // `silu_mul` and `moe_combine`, and the QSA indexer op is two kernels.
+    // `moe_mixed_gate_up` and `moe_mixed_down`, and the QSA indexer op is two kernels.
     assert_eq!(g.kernels.len(), p.ops.len() + 2);
     assert_eq!(generated(&g), (with_indexer(&FLASH_NEXT_KERNELS), 17));
     let router = g.kernels.iter().find(|k| k.entry == "moe_router").unwrap();
     assert_eq!((router.grid, router.block, router.dyn_smem), ([64, 1, 1], 256, 5120));
-    let silu = g.kernels.iter().find(|k| k.entry == "silu_mul").unwrap();
-    assert_eq!(silu.grid, [1, 11, 1], "one row per routed slot and one for the shared expert");
+    // F9: 10 splits x 10 slots x 10 (gate, up) tile pairs = 125 routed CTAs, then 641 shared warps
+    // (640 row pairs and the gate's sigmoid); down 3 splits x 10 slots x 40 tiles = 150 routed CTAs,
+    // then one shared row per warp (320 CTAs). x and the shared activation are staged.
+    let l = p.moe_layer.as_ref().unwrap();
+    assert_eq!(l.path, plan::MoePath::MixedFused);
+    let f = l.mixed.as_ref().unwrap();
+    assert_eq!((f.gu_splits, f.gu_kt_per_split, f.gu_routed_ctas, f.gu_shared_ctas), (10, 16, 125, 81));
+    assert_eq!((f.dn_splits, f.dn_kt_per_split, f.dn_routed_ctas, f.dn_shared_ctas), (3, 14, 150, 320));
+    assert_eq!((f.gu_workspace_bytes, f.gu_counter_bytes), (10 * 10 * 1280 * 4, 10 * 10 * 4));
+    assert_eq!((f.dn_workspace_bytes, f.dn_counter_bytes), ((10 * 3 + 1) * 2560 * 4, 40 * 4));
+    let (gu, dn) = (g.kernels.iter().find(|k| k.entry == "moe_mixed_gate_up").unwrap(), g.kernels.iter().find(|k| k.entry == "moe_mixed_down").unwrap());
+    assert_eq!((gu.grid, gu.block, gu.dyn_smem, gu.args.len()), ([206, 1, 1], 256, 5120, 12));
+    assert_eq!((dn.grid, dn.block, dn.dyn_smem, dn.args.len()), ([470, 1, 1], 256, 1280, 12));
     assert!(!g.kernels.iter().any(|k| k.entry == "qsa_indexer_score_topk"), "the indexer op is its two kernels");
     let qi = p.qsa_indexer.as_ref().unwrap();
     assert_eq!((qi.heads, qi.head_dim, qi.compress_ratio, qi.group_budget, qi.width, qi.rotary_dim, qi.max_groups), (4, 128, 4, 512, 2051, 64, 65536));
@@ -189,9 +205,11 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     assert!(src.contains("seg_col(int /*row*/) { return 2; }"));
     assert!(src.contains("constexpr int GS_STRIDE = 3, X_STRIDE = 640;") && src.contains("constexpr int GS_STRIDE = 3, X_STRIDE = 0;"));
     assert!(src.contains("constexpr int N = 16480, K = 2560, WARPS = 8;"), "{src}");
+    assert!(src.contains("constexpr int GU_SPLITS = 10, GU_KTPS = 16, GU_RCTAS = 125, GU_U = 2;")
+        && src.contains("constexpr int DN_SPLITS = 3, DN_KTPS = 14, DN_RCTAS = 150, DN_U = 4;"), "{src}");
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
     assert!(note.contains("the NVFP4 GEMVs gemv_expert_gate_up, gemv_expert_down, the MXFP8 GEMVs gemv_gdn_out_proj, \
-        gemv_qsa_in_proj, gemv_qsa_o_proj, gemv_shared_gate_up, gemv_shared_down, the MoE kernels moe_router, silu_mul, moe_combine, \
+        gemv_qsa_in_proj, gemv_qsa_o_proj, gemv_shared_gate_up, gemv_shared_down, the MoE kernels moe_router, moe_mixed_gate_up, moe_mixed_down, \
         the QSA indexer kernels qsa_index_prep, qsa_index_select, the HyperConnection kernels gemv_hc_down_inject, gemv_hc_down_final, \
         gemv_hc_up and the Gated DeltaNet kernels gemv_gdn_in_proj (with the conv1d epilogue), gdn_recurrence are generated"), "{note}");
     // The conv epilogue covers the q, k and v rows (the first 10,240 of gdn_in_proj).
@@ -202,6 +220,47 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     assert_eq!((k("gemv_hc_down_inject").grid, k("gemv_hc_down_final").grid, k("gemv_hc_up").grid), ([41, 4, 1], [40, 4, 1], [320, 1, 1]));
     assert_eq!(k("gemv_hc_down_inject").args.len(), 11);
     assert!(src.contains("constexpr int N = 324, H = 2560, S = 4, L = 320") && src.contains("constexpr float EPS = 1e-6f;"));
+}
+
+#[test]
+fn a_mixed_moe_layer_that_is_not_whole_tiles_composes_from_its_gemvs() {
+    // Expert width 672 (routed and shared): its grouped NVFP4 GEMVs tile (1,344 and 2,560 rows),
+    // but gate and up rows meet mid-tile, so F9 can't pair them; the layer composes in 7 launches.
+    let mut v = raw();
+    v["text_config"]["moe_intermediate_size"] = json!(672);
+    v["text_config"]["shared_expert_intermediate_size"] = json!(672);
+    let p = plan_of(&spec_of(&v).unwrap());
+    let l = p.moe_layer.as_ref().unwrap();
+    assert_eq!((l.path, l.slots, l.inter, l.mixed.is_none()), (plan::MoePath::Composed, 11, 672, true));
+    let g = codegen::generate(&p);
+    let names: Vec<&str> = g.kernels.iter().filter(|k| k.status == "generated").map(|k| k.entry.as_str()).collect();
+    assert!(names.contains(&"silu_mul") && names.contains(&"moe_combine") && !names.iter().any(|n| n.starts_with("moe_mixed")), "{names:?}");
+    let src = &g.files[0].1;
+    assert!(!src.contains("moe_mixed_gate_up"), "no F9 source for a composed layer");
+    let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
+    assert!(note.contains("the MoE kernels moe_router, silu_mul, moe_combine"), "{note}");
+    // A target whose blocks can't stage x (2 x 2,560 bytes) keeps Flash Next composed too.
+    let small = sparkforge::target::Target { smem_per_block_optin: 4096, ..GB10 };
+    let s = spec_of(&raw()).unwrap();
+    let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    assert_eq!(p.moe_layer.as_ref().map(|l| l.path), Some(plan::MoePath::Composed));
+}
+
+#[test]
+fn the_f9_split_counts_follow_the_streaming_knee() {
+    // About 20 busy warps per SM (960 on GB10): 100 routed tile pairs take 10 splits of 16 K tiles;
+    // 400 routed down tiles take 3 splits of 14 (the last 12). One routed slot is past the knee's
+    // reach at every split count, so it stops at 4 K tiles per split.
+    let f = plan::plan_moe_mixed(10, 2560, 640, &GB10);
+    assert_eq!((f.gu_splits, f.gu_kt_per_split, f.dn_splits, f.dn_kt_per_split), (10, 16, 3, 14));
+    let f = plan::plan_moe_mixed(1, 2560, 640, &GB10);
+    assert_eq!((f.gu_splits, f.gu_kt_per_split, f.dn_splits, f.dn_kt_per_split), (40, 4, 10, 4));
+    assert_eq!((f.gu_routed_ctas, f.dn_routed_ctas), ((40 * 10_u32).div_ceil(8), (10 * 40_u32).div_ceil(8)));
+    // Top-32 routing at width 2,048: 1,024 tile pairs are past the knee, so gate/up has one split
+    // and no workspace; 512 down tiles take 2 splits of 64 K tiles.
+    let f = plan::plan_moe_mixed(32, 1024, 2048, &GB10);
+    assert_eq!((f.gu_splits, f.gu_workspace_bytes, f.gu_counter_bytes), (1, 0, 0));
+    assert_eq!((f.dn_splits, f.dn_kt_per_split, f.dn_workspace_bytes), (2, 64, (32 * 2 + 1) * 1024 * 4));
 }
 
 /// The Flash Next config with MXFP8 routed experts and every other entry removed, so no linear has
@@ -268,7 +327,7 @@ fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_only_its_m
     // MXFP8 experts have no grouped GEMV, so only the mixers, the MXFP8 projections, the router and
     // the indexer are generated (no MoE layer composes without the grouped routed GEMVs).
     let p = plan_of(&spec_of(&mxfp8_experts()).unwrap());
-    let want: Vec<&str> = FLASH_NEXT_KERNELS.iter().copied().filter(|e| !e.starts_with("gemv_expert") && *e != "silu_mul" && *e != "moe_combine").collect();
+    let want: Vec<&str> = FLASH_NEXT_KERNELS.iter().copied().filter(|e| !e.starts_with("gemv_expert") && !MOE_LAYER_KERNELS.contains(e)).collect();
     assert!(p.moe_layer.is_none());
     assert_eq!(generated(&codegen::generate(&p)), (with_indexer(&want), 13));
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
@@ -509,7 +568,7 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     // No GDN projections; the 36 former GDN layers' attention projections have no map entry (BF16,
     // the most common format, keeps the plain name), so the 12 MXFP8 ones carry a format suffix.
     assert_eq!(generated(&g), (with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
-        "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "silu_mul", "moe_combine"]), 14));
+        "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), 14));
     let mut v = raw();
     v["text_config"].as_object_mut().unwrap().remove("layer_types");
     assert!(format!("{:#}", spec_of(&v).unwrap_err()).contains("missing layer_types"));
@@ -1169,4 +1228,11 @@ fn the_indexer_stays_planned_when_its_select_kernel_does_not_fit_shared_memory()
     v["text_config"]["indexer_n_heads"] = json!(24);
     let p = plan_of(&spec_of(&v).unwrap());
     assert!(p.qsa_indexer.is_none(), "{:?}", p.qsa_indexer);
+    // 8,388,608 heads put the query term at exactly 2^32 bytes: summed in u64 it can't wrap to
+    // 37,908 B (under the limit) or panic, and the note gives the true size.
+    assert_eq!(plan::qsa_select_smem_bytes(8_388_608, 128, 512), (1u64 << 32) + 37_908);
+    v["text_config"]["indexer_n_heads"] = json!(8_388_608);
+    let p = plan_of(&spec_of(&v).unwrap());
+    assert!(p.qsa_indexer.is_none(), "{:?}", p.qsa_indexer);
+    assert!(p.notes.iter().any(|n| n.contains("qsa_index_select needs 4295005204 B")), "{:#?}", p.notes);
 }

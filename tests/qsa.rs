@@ -96,10 +96,13 @@ fn pooling_is_the_f32_mean_in_position_order_with_subnormals_kept() {
     let zrefs: Vec<&[u16]> = zeros.iter().map(|k| k.as_slice()).collect();
     let rep = compress(&zrefs, &[0, 0], 1e-6, 0, &inv_freq(1e7, 2));
     assert!(rep.iter().all(|&v| bf2f(v) == 0.0), "{rep:?}");
-    // A subnormal key survives: 2^-130 / 4 = 2^-132, still a bf16 subnormal (fast-math would flush it).
-    let sub: Vec<Vec<u16>> = [f2bf(2f32.powi(-130)), 0, 0, 0].iter().map(|&v| vec![v]).collect();
+    // A subnormal key survives: bf16 0x0008 is 2^-130, and 2^-130 / 4 = 2^-132 is bf16 0x0002, still a
+    // subnormal (fast-math would flush it to 0). Exact bits on both sides, so no float expression can
+    // turn the fixture into zeros.
+    let sub: Vec<Vec<u16>> = [0x0008u16, 0, 0, 0].iter().map(|&v| vec![v]).collect();
     let srefs: Vec<&[u16]> = sub.iter().map(|k| k.as_slice()).collect();
-    assert_eq!(bf2f(pool(&srefs)[0]), 2f32.powi(-132));
+    assert_eq!(bf2f(0x0008), f32::from_bits(1 << 19), "0x0008 is a nonzero subnormal");
+    assert_eq!(pool(&srefs)[0], 0x0002);
 }
 
 #[test]

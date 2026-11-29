@@ -1483,11 +1483,13 @@ impl Ctx<'_> {
     /// `qsa_index_select` at contexts 1, 5, 2051, 32K and the model's maximum. Scores are compared
     /// with f64 (`max_err_scaled`); the selection must equal, exactly, the reference selection of the
     /// scores the GPU computed. Each context with more groups than the budget has exact ties planted
-    /// (identical keys score bitwise the same): at the top, and a three-way tie at the cutoff that
-    /// the selection can only take part of, checked on the GPU's scores, so the lower-id rule
-    /// decides which tied groups get the slots. The counter must be 0 after every launch, and a
-    /// second launch over an output filled with a sentinel must write the same selection. With
-    /// `--bench`, microseconds per launch, rotating through copies of the keys that don't fit in L2.
+    /// (identical keys score bitwise the same), placed by the GPU's own scores of the keys from one
+    /// launch: at the top, and a three-way tie at the cutoff that the selection can only take part
+    /// of, checked again on the final scores, so the lower-id rule decides which tied groups get the
+    /// slots. The counter must be 0 after every launch, and a second launch over an output filled
+    /// with a sentinel must write the same selection. With `--bench`, microseconds per launch,
+    /// rotating through copies of the keys that don't fit in L2, from a sentinel output; after
+    /// timing the counter must be 0 and the output the selection.
     fn qsa_indexer(&mut self) -> Result<()> {
         use crate::qsa;
         let Some(qi) = self.p.qsa_indexer.clone() else { return Ok(()) };
@@ -1572,29 +1574,40 @@ impl Ctx<'_> {
             let e = qsa::eligible(pos, r, max_groups);
             let mut keys = self.rng.bf16(e * d);
             let mut planted = String::new();
+            s.memcpy_htod(&[pos as i32], &mut dpos)?;
             // The planted cutoff tie: (the threshold group, its tied copies).
             let mut cutoff: Option<(usize, Vec<usize>)> = None;
             if e > gb {
-                let rank = |keys: &[u16]| {
-                    let sc = qsa::scores(&q, keys, d);
+                // Place the ties by the GPU's own scores of these keys, measured in one launch: a
+                // group whose f32 score lands on the other side of the cutoff from its f64 score
+                // can't move the cutoff then. A group's score depends only on its key, so a copied
+                // key takes its source's score exactly.
+                s.memcpy_htod(&keys, &mut comp.slice_mut(..e * d))?;
+                unsafe {
+                    s.launch_builder(fs).arg(&dq).arg(&comp).arg(&dpos).arg(&mut dscores).arg(&mut counter).arg(&mut dsel)
+                        .launch(cfg(ks.grid, ks.block, 0))?
+                };
+                let mut sc: Vec<u32> = s.memcpy_dtov(&dscores.slice(..e))?.iter().map(|&x| qsa::score_order(x)).collect();
+                let rank = |sc: &[u32]| {
                     let mut ids: Vec<usize> = (0..e).collect();
-                    ids.sort_by(|&a, &b| sc[b].total_cmp(&sc[a]).then(a.cmp(&b)));
+                    ids.sort_by(|&a, &b| sc[b].cmp(&sc[a]).then(a.cmp(&b)));
                     ids
                 };
                 // First the top tie (only with room for both copies above the cutoff tie): the top
                 // key copied into the last group, or the one before it if the last is the top.
                 let mut top = None;
                 if gb >= 3 {
-                    let ids = rank(&keys);
+                    let ids = rank(&sc);
                     let (t0, dst) = (ids[0], if ids[0] == e - 1 { e - 2 } else { e - 1 });
                     let k0 = keys[t0 * d..(t0 + 1) * d].to_vec();
                     keys[dst * d..(dst + 1) * d].copy_from_slice(&k0);
+                    sc[dst] = sc[t0];
                     top = Some(t0);
                 }
                 // Then the cutoff tie, on the ranking with the top tie in place: the key at rank
                 // gb - 1 copied into the nearest groups by id below and above it that rank below the
                 // cutoff, so one slot is left for three equal keys.
-                let ids = rank(&keys);
+                let ids = rank(&sc);
                 let t = ids[gb - 1];
                 let below_cut: Vec<bool> = {
                     let mut v = vec![false; e];
@@ -1612,6 +1625,7 @@ impl Ctx<'_> {
                 let src = keys[t * d..(t + 1) * d].to_vec();
                 for &u in &copies {
                     keys[u * d..(u + 1) * d].copy_from_slice(&src);
+                    sc[u] = sc[t];
                 }
                 planted = match top {
                     Some(t0) => format!(", ties at group {t} (x{}) and {t0}", copies.len() + 1),
@@ -1622,7 +1636,6 @@ impl Ctx<'_> {
             if e > 0 {
                 s.memcpy_htod(&keys, &mut comp.slice_mut(..e * d))?;
             }
-            s.memcpy_htod(&[pos as i32], &mut dpos)?;
             let launch = |dscores: &mut cudarc::driver::CudaSlice<f32>, counter: &mut cudarc::driver::CudaSlice<u32>, dsel: &mut cudarc::driver::CudaSlice<i32>| -> Result<()> {
                 unsafe {
                     s.launch_builder(fs).arg(&dq).arg(&comp).arg(&dpos).arg(&mut *dscores).arg(&mut *counter).arg(&mut *dsel)
@@ -1653,7 +1666,13 @@ impl Ctx<'_> {
             let reference = qsa::scores(&q, &keys, d);
             let err = if e > 0 { max_err_scaled(&gscores, &reference) } else { 0.0 };
             // Timed over enough copies of the compressed keys that they can't stay in the 24 MB L2
-            // (decode reads every layer's cache from DRAM).
+            // (decode reads every layer's cache from DRAM). The output starts as a sentinel, and
+            // after timing (outside the timed region) the counter must be 0 and the output the
+            // selection: a timed launch that leaves the counter dirty makes every later one skip
+            // the selection.
+            if self.o.bench {
+                s.memcpy_htod(&vec![i32::MIN + 7; width], &mut dsel)?;
+            }
             let us = if self.o.bench && e > 0 {
                 let bytes = e * d * 2;
                 let copies = (3 * self.p.target.l2_bytes as usize).div_ceil(bytes).max(1);
@@ -1673,9 +1692,11 @@ impl Ctx<'_> {
             } else if self.o.bench {
                 Some(time_us(&s, 20, |_| launch(&mut dscores, &mut counter, &mut dsel))?)
             } else { None };
+            let timed_ok = !self.o.bench || (s.memcpy_dtov(&counter)?[0] == 0 && s.memcpy_dtov(&dsel)? == want);
+            let exact = exact && timed_ok;
             let k = gb.min(e);
             let what = if exact { "selection exact" } else if !(reset1 && reset2) { "COUNTER NOT RESET" } else if !straddles { "CUTOFF TIE DOESN'T STRADDLE" }
-                else if first != sel { "SECOND LAUNCH DIFFERS" } else { "SELECTION DIFFERS" };
+                else if first != sel { "SECOND LAUNCH DIFFERS" } else if sel != want { "SELECTION DIFFERS" } else { "TIMED LAUNCHES LEFT A WRONG COUNTER OR OUTPUT" };
             self.push("qsa_index_select", format!("ctx {ctx}: {e} groups, {k} selected{planted}, {what}"), if exact { err } else { f64::INFINITY }, us, (e * d * 2) as f64);
         }
         Ok(())
@@ -1837,9 +1858,13 @@ impl Ctx<'_> {
                 } else { None };
                 self.push("moe layer", format!("BF16 fused, experts {gids:?}: act {ea:.1e}, out {ey:.1e}, 3 launches"), ea.max(ey), us, (topk * (gu_len + d_len) * 2 + e * h * 2) as f64);
             }
-            MoePath::Composed => {
+            MoePath::Composed | MoePath::MixedFused => {
                 use crate::{fp4, mx8};
-                let names = ["gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "silu_mul", "moe_combine"];
+                let names: &[&str] = if l.path == MoePath::Composed {
+                    &["gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "silu_mul", "moe_combine"]
+                } else {
+                    &["moe_mixed_gate_up", "moe_mixed_down"]
+                };
                 let found: Vec<_> = names.iter().map(|n| kernel(self.g, self.e, n)).collect();
                 if found.iter().any(|k| k.is_none()) { return Ok(()); }
                 let k: Vec<_> = found.into_iter().map(|k| k.expect("checked")).collect();
@@ -1872,6 +1897,87 @@ impl Ctx<'_> {
                 let gate: Vec<u16> = self.rng.bf16(h).iter().map(|&v| f2bf(bf2f(v) / 32.0)).collect();
                 let dgate = s.memcpy_stod(&gate)?;
                 use cudarc::driver::CudaSlice;
+                if l.path == MoePath::MixedFused {
+                    let f = l.mixed.clone().expect("a MixedFused layer carries its F9 geometry");
+                    struct Mixed { logits: CudaSlice<f32>, counter: CudaSlice<u32>, ids: CudaSlice<i32>, weights: CudaSlice<f32>, act: CudaSlice<u16>, sg: CudaSlice<f32>,
+                        out: CudaSlice<u16>, part1: CudaSlice<u8>, cnt1: CudaSlice<u32>, part2: CudaSlice<u8>, cnt2: CudaSlice<u32> }
+                    let words = |bytes: u64| (bytes as usize / 4).max(1);
+                    let mut b = Mixed { logits, counter, ids, weights, act: s.alloc_zeros(slots * inter)?, sg: s.alloc_zeros(1)?, out: s.alloc_zeros(h)?,
+                        part1: s.alloc_zeros((f.gu_workspace_bytes as usize).max(4))?, cnt1: s.alloc_zeros(words(f.gu_counter_bytes))?,
+                        part2: s.alloc_zeros((f.dn_workspace_bytes as usize).max(4))?, cnt2: s.alloc_zeros(words(f.dn_counter_bytes))? };
+                    // With these operands the shared expert's output is far larger than the routed
+                    // experts', so a whole-tensor error would hide routed mistakes: activations are
+                    // scored per slot group, and the output is also checked with the shared gate
+                    // driven to sigmoid 0 (g = -x: x . g is about -850, and __expf(850) is inf), where
+                    // it is the routed sum alone.
+                    let gate_off: Vec<u16> = x.iter().map(|&v| v ^ 0x8000).collect();
+                    let dgate_off = s.memcpy_stod(&gate_off)?;
+                    let layer_with = |b: &mut Mixed, dg: &CudaSlice<u16>| -> Result<()> {
+                        route(&mut b.logits, &mut b.counter, &mut b.ids, &mut b.weights)?;
+                        let (ka, kb) = (&k[0], &k[1]);
+                        unsafe {
+                            s.launch_builder(ka.1).arg(&w1).arg(&sf1).arg(&gs1).arg(&b.ids).arg(&dx).arg(&mw1).arg(&ms1).arg(dg).arg(&mut b.act).arg(&mut b.sg)
+                                .arg(&mut b.part1).arg(&mut b.cnt1).launch(cfg(ka.0.grid, ka.0.block, ka.0.dyn_smem))?;
+                            s.launch_builder(kb.1).arg(&w2).arg(&sf2).arg(&gs2).arg(&b.ids).arg(&b.weights).arg(&b.act).arg(&mw2).arg(&ms2).arg(&b.sg)
+                                .arg(&mut b.out).arg(&mut b.part2).arg(&mut b.cnt2).launch(cfg(kb.0.grid, kb.0.block, kb.0.dyn_smem))?;
+                        }
+                        Ok(())
+                    };
+                    let layer = |b: &mut Mixed| layer_with(b, &dgate);
+                    // Every counter must be back at 0 after a launch: the last arrival of each tile
+                    // (or tile pair) resets its own, so a skipped reset shows here and in the next launch.
+                    let counters_clear = |b: &Mixed| -> Result<bool> {
+                        Ok(s.memcpy_dtov(&b.cnt1)?.iter().chain(s.memcpy_dtov(&b.cnt2)?.iter()).all(|&c| c == 0))
+                    };
+                    layer(&mut b)?;
+                    let (raw_act, raw_out, gsg) = (s.memcpy_dtov(&b.act)?, s.memcpy_dtov(&b.out)?, s.memcpy_dtov(&b.sg)?[0] as f64);
+                    let mut clear = counters_clear(&b)?;
+                    // The repeat launch writes over sentinels (NaN): it must write every activation
+                    // and output again, bitwise the same (every reduce sums in a fixed order).
+                    s.memcpy_htod(&vec![0xffffu16; slots * inter], &mut b.act)?;
+                    s.memcpy_htod(&vec![0xffffu16; h], &mut b.out)?;
+                    layer(&mut b)?;
+                    let repeat = s.memcpy_dtov(&b.act)? == raw_act && s.memcpy_dtov(&b.out)? == raw_out;
+                    clear &= counters_clear(&b)?;
+                    let (gact, gout) = (to_f64(&raw_act), raw_out.clone());
+                    let local: Vec<u32> = (0..topk as u32).collect();
+                    // Activations from f64 gate/up sums of x (the f32 sums are not rounded on the GPU).
+                    let mut gu_ref = o1.reference(&f1, &local, &xf)?;
+                    gu_ref.extend(m1.reference(&xf)?);
+                    let act_ref: Vec<f64> = (0..slots).flat_map(|si| { let g = &gu_ref; (0..inter).map(move |rr| silu(g[si * 2 * inter + rr], g[si * 2 * inter + inter + rr])) }).collect();
+                    // The output from f64 down rows of the GPU's activations.
+                    let mut dn_ref = o2.reference(&f2, &local, &gact[..topk * inter])?;
+                    dn_ref.extend(m2.reference(&gact[topk * inter..])?);
+                    let gdot: f64 = xf.iter().zip(&gate).map(|(a, &b)| a * bf2f(b) as f64).sum();
+                    let sig = moe::sigmoid(gdot);
+                    let out_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| gw[si] * dn_ref[si * h + hh]).sum::<f64>() + sig * dn_ref[topk * h + hh]).collect();
+                    let (ra, sa) = (topk * inter, &to_f32(&raw_act));
+                    let ea = max_err_scaled(&sa[..ra], &act_ref[..ra]).max(max_err_scaled(&sa[ra..], &act_ref[ra..]));
+                    let (eo, es) = (max_err_scaled(&to_f32(&gout), &out_ref), (gsg - sig).abs() / sig.abs().max(1e-30));
+                    // Routed only: the same experts and activations, the shared gate at 0.
+                    layer_with(&mut b, &dgate_off)?;
+                    let (off_act, off_out, off_sg) = (s.memcpy_dtov(&b.act)?, s.memcpy_dtov(&b.out)?, s.memcpy_dtov(&b.sg)?[0]);
+                    clear &= counters_clear(&b)?;
+                    let routed_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| gw[si] * dn_ref[si * h + hh]).sum::<f64>()).collect();
+                    let er = if off_act == raw_act && off_sg == 0.0 { max_err_scaled(&to_f32(&off_out), &routed_ref) } else { f64::INFINITY };
+                    // With --bench the output is set to sentinels first; after the timed launches
+                    // (outside the timed region) the counters must be clear and the output the same.
+                    let mut timed = true;
+                    let us = if self.o.bench {
+                        s.memcpy_htod(&vec![0xffffu16; h], &mut b.out)?;
+                        let t = time_us(&s, 30, |_| layer(&mut b))?;
+                        timed = counters_clear(&b)? && s.memcpy_dtov(&b.out)? == raw_out;
+                        Some(t)
+                    } else { None };
+                    let bytes = topk * (o1.n * o1.k * 9 / 16 + o2.n * o2.k * 9 / 16) + m1.w.len() + m1.s.len() + m2.w.len() + m2.s.len() + e * h * 2 + h * 2;
+                    let ok = repeat && clear && timed;
+                    let flags = if !repeat { "REPEAT LAUNCH DIFFERS" } else if !clear { "COUNTER NOT RESET" } else if !timed { "TIMED LAUNCHES LEFT A WRONG COUNTER OR OUTPUT" }
+                        else { "repeat bitwise, counters reset" };
+                    self.push("moe layer", format!("F9 mixed, experts {gids:?}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), {flags}, 3 launches \
+                        (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits)", f.gu_routed_ctas, f.gu_shared_ctas, f.gu_splits, f.dn_routed_ctas, f.dn_shared_ctas, f.dn_splits),
+                        if ok { ea.max(eo).max(es).max(er) } else { f64::INFINITY }, us, bytes as f64);
+                    return Ok(());
+                }
                 struct Bufs { logits: CudaSlice<f32>, counter: CudaSlice<u32>, ids: CudaSlice<i32>, weights: CudaSlice<f32>, gu: CudaSlice<u16>, act: CudaSlice<u16>,
                     dn: CudaSlice<u16>, out: CudaSlice<u16>, part1: CudaSlice<u8>, cnt1: CudaSlice<u8>, part2: CudaSlice<u8>, cnt2: CudaSlice<u8> }
                 let mut b = Bufs { logits, counter, ids, weights, gu: s.alloc_zeros(slots * 2 * inter)?, act: s.alloc_zeros(slots * inter)?, dn: s.alloc_zeros(slots * h)?,

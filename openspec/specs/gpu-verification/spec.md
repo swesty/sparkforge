@@ -285,14 +285,14 @@ With `--bench`, an MXFP8 GEMV SHALL rotate through max(8, ceil(3 x L2 / bytes)) 
 
 ### Requirement: The QSA indexer is checked against the reference, the selection exactly
 
-For a plan with `qsa_indexer`, `verify` SHALL compare `qsa_index_prep` with the CPU reference over up to two groups from position 0 and up to two ending at the last position, one group's keys cancelling. At contexts 1, 5, 2,051, 32,768 and the maximum it SHALL check `qsa_index_select`'s scores against f64 and its selection exactly against the reference selection of the GPU's scores, with a top tie, a cutoff tie only partly selected, the counter 0 after each launch and a repeat over a sentinel.
+For a plan with `qsa_indexer`, `verify` SHALL compare `qsa_index_prep` with the CPU reference over up to two groups at each end of the cache, one cancelling. At contexts 1, 5, 2,051, 32,768 and the maximum it SHALL check `qsa_index_select`'s scores against f64 and its selection exactly against the reference selection of its scores, with a top tie and a partly selected cutoff tie placed by the GPU's scores, the counter 0 after each launch and after timing, and output over a sentinel.
 
 #### Scenario: Flash Next on GB10
 - **WHEN** `verify configs/qwen3.8-flash-next-nvfp4.json --bench` runs on spark-5
-- **THEN** prep matches (queries and keys error 0, the cancelling group exact) and every selection exact; select takes 4.1, 6.2, 12.7, 35.9 and 122.5 µs at contexts 1, 5, 2,051, 32K and 262K, and prep 6.2 µs
+- **THEN** prep matches (queries and keys error 0, the cancelling group exact) and every selection exact; select takes 4.1, 6.2, 12.8, 35.7 and 122.0 µs at contexts 1, 5, 2,051, 32K and 262K (up to 161 µs at 262K on other data, when the threshold search needs a second pass), and prep 6.1 µs
 
 #### Scenario: Mutations are caught
-- **WHEN** ties go to the higher id, the last CTA skips the counter reset only at context 1 or only at the last context, or the CPU reference pools in f64
+- **WHEN** ties go to the higher id, the last CTA skips the counter reset only at context 1, only at the last context, or on a single timed launch, or the CPU reference pools in f64
 - **THEN** `verify` fails; forcing the radix fallback keeps every selection exact
 
 #### Scenario: Small caches
@@ -301,11 +301,11 @@ For a plan with `qsa_indexer`, `verify` SHALL compare `qsa_index_prep` with the 
 
 ### Requirement: The MoE router and layer are checked exactly and stage by stage
 
-`verify` SHALL check `moe_router` with exact ties planted at the top-k boundary and the top, under both normalizations (the other compiled in a second engine): ids exactly equal to the reference ranking of the GPU's logits, weights and logits within tolerance, and a repeat launch agreeing. It SHALL run the whole MoE layer and compare each stage with f64 from the GPU's previous stage. `--bench` SHALL time the layer, router included.
+`verify` SHALL check `moe_router` with exact ties planted at the top-k boundary and the top, under both normalizations (the other compiled in a second engine): ids exactly equal to the reference ranking of the GPU's logits, weights and logits within tolerance, and a repeat launch agreeing. It SHALL run the whole MoE layer and compare each stage it writes to memory with f64 from the GPU's previous stage. `--bench` SHALL time the layer, router included.
 
 #### Scenario: Both MoE models on GB10
 - **WHEN** `verify --bench` runs for Qwen3-30B-A3B and Flash Next on spark-5
-- **THEN** the router ids are exact; Qwen3-30B-A3B's 3-launch layer takes 322.2 µs and Flash Next's 7-launch layer 161.5 µs, every stage within 3.1e-3
+- **THEN** the router ids are exact; Qwen3-30B-A3B's 3-launch layer takes 322.2 µs and Flash Next's 3-launch F9 layer about 143 µs (main's 7-launch layer about 161 µs in the same session), every stage within 3.1e-3
 
 #### Scenario: Mutations are caught
 - **WHEN** ties go to the higher id, `moe_down` ignores the weights, `moe_gate_up` swaps gate and up, or `moe_combine` ignores the shared gate
@@ -326,3 +326,11 @@ With `--bench`, each HyperConnection kernel SHALL be timed over max(8, ceil(3 x 
 #### Scenario: Flash Next mixer
 - **WHEN** `verify --bench` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
 - **THEN** `hc_mixer` reports its time beside a budget of 61.9 µs
+
+### Requirement: The F9 layer is checked per slot group, routed alone, and on repeat
+
+For a `MixedFused` layer `verify` SHALL score the routed and shared activations separately and check the output twice: as run, and with the shared gate at sigmoid 0 (the routed sum alone). Counters SHALL be 0 after every launch, and a repeat launch over sentinels SHALL be bitwise equal. With `--bench`, the output SHALL be set to sentinels before timing; afterwards it SHALL match and the counters SHALL be 0.
+
+#### Scenario: F9 mutations are caught
+- **WHEN** either F9 kernel skips its counter reset, swaps gate and up (routed or shared), drops a split from its reduce, ignores the routing weights or the shared gate, or drops the shared rows
+- **THEN** `verify` fails
