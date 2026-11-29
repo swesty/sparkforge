@@ -129,7 +129,7 @@ be planned for hybrid models yet.
 
 #### Scenario: Flash Next op classes
 - **WHEN** `configs/qwen3.8-flash-next-nvfp4.json` is planned
-- **THEN** 26 uniquely named op classes cover HyperConnection, Gated DeltaNet, sparse attention, MoE, PLE and `lm_head`, for example `gdn_in_proj` MXFP8 N=16480 K=2560 ×36, `qsa_in_proj` N=13952 K=2560 ×12 and `hc_down_inject` N=324 K=10240 ×96, and the decode bytes per token are 7.338 GB context-free
+- **THEN** 24 uniquely named op classes cover HyperConnection, Gated DeltaNet, sparse attention, MoE, PLE and `lm_head`, for example `gdn_in_proj` MXFP8 N=16480 K=2560 ×36, `qsa_in_proj` N=13952 K=2560 ×12 and `hc_down_inject` N=324 K=10240 ×96, and the decode bytes per token are 7.338 GB context-free
 
 ### Requirement: The hybrid decode budget counts formats, state and context terms
 
@@ -571,3 +571,23 @@ The MoE layer planner SHALL compute each kernel's shared memory per block in 64 
 #### Scenario: BF16 fused past u32
 - **WHEN** Qwen3-30B-A3B is planned with top-k 32 and expert width 2^26, so `moe_down` stages 2^32 bytes
 - **THEN** there is no `moe_layer` and a note says the BF16 fused layer needs 4,294,967,296 B for `moe_down`
+
+### Requirement: Gated DeltaNet layers run as two kernels
+
+A hybrid plan SHALL include a Gated DeltaNet plan when its shapes fit the kernels: a key head of 128, a value head a multiple of 16 of at most 256, conv kernel 4, value heads a multiple of key heads, and a generated fused MXFP8 `gdn_in_proj`. The plan SHALL put the conv in that GEMV's epilogue and give `gdn_recurrence` one CTA of 16 warps per value head. Otherwise those ops SHALL stay `planned`.
+
+#### Scenario: Flash Next GDN plan
+- **WHEN** `configs/qwen3.8-flash-next-nvfp4.json` is planned
+- **THEN** the plan has 16 key and 48 value heads of 128, 10,240 conv rows of 16,480, 48 CTAs of 16 warps, a sigmoid gate, a 3,145,728-byte state and a 61,440-byte conv state
+
+#### Scenario: Shapes the kernels do not cover
+- **WHEN** the Flash Next config sets a key head of 64, a value head of 136, conv kernel 3 or 40 value heads, or layer 0's `in_proj_qkv` is BF16
+- **THEN** there is no GDN plan, `gdn_conv1d`, `gdn_recurrence` and `gdn_gated_norm` stay `planned` op classes, and `gemv_gdn_in_proj` has no conv epilogue
+
+### Requirement: The conv and gated norm are part of the GDN kernels
+
+When the GDN plan exists, the planner SHALL NOT emit `gdn_conv1d` or `gdn_gated_norm`. Their bytes SHALL be added to `gdn_in_proj` and `gdn_recurrence`, so the decode budget is the same.
+
+#### Scenario: Flash Next GDN bytes
+- **WHEN** `configs/qwen3.8-flash-next-nvfp4.json` is planned
+- **THEN** `gdn_in_proj` counts 36 x (its MXFP8 weights + 204,800 conv bytes), `gdn_recurrence` 36 x (6,291,456 + 512) bytes, and the decode bytes stay 7.338 GB context-free
