@@ -1030,10 +1030,14 @@ impl Ctx<'_> {
     /// inputs each step: every step's output, and the state's drift (largest |GPU - f64| over the
     /// largest |f64|) after steps 1, 10, 100 and the last, every sample counting. Step 1 writes a
     /// second slot, whose source must stay untouched; later steps run in place. The inputs are packed
-    /// at `Shape::in_stride` so each step's row is 16-byte aligned. Three more single steps start
-    /// from crafted states: 2^126 under a strong decay (finite only if the decay comes before the
-    /// reductions), a large and a small term where the update cancels the large one (the output must
-    /// come from the updated state), and 2^80 (its outputs' squares pass FP32). A plan with a GDN
+    /// at `Shape::in_stride` so each step's row is 16-byte aligned. Nine more single steps start
+    /// from crafted states, each run into a second slot (whose source must stay untouched) and then in
+    /// place: 2^126 under a strong decay (finite only if the decay comes before the reductions), a
+    /// large and a small term where the update cancels the large one (the output must come from the
+    /// updated state), 2^80 (its outputs' squares pass FP32), a 2^64 q and a 2^64 k (their squares
+    /// pass FP32), and four gates: exp(A_log) overflowing while softplus underflows, a + dt_bias past
+    /// FP32, a dt_bias that the FP32 sum a + dt_bias drops before A_log cancels a, and a = -inf (no
+    /// decay, as in the fork). A plan with a GDN
     /// layer whose recurrence kernel is missing is an error. With `--bench`, timed over rotated states.
     fn gdn_recurrence(&mut self) -> Result<()> {
         use cudarc::driver::DevicePtr;
@@ -1082,39 +1086,77 @@ impl Ctx<'_> {
         //   first loses h[4] q[4] next to h[0] q[0]. (k = 2^10 makes the L2 eps negligible in f64.)
         // - "2^80 state": h[0] = 2^80, q[0] = 1, k = v = a = z = A_log = dt_bias = 0. o is about 5e22,
         //   whose square is past FP32; y is about 1/2.
+        // - "2^64 q": h[0] = 1, q[0] = 2^64, k = v = a = 0. q q = 2^128 is past FP32, so an unscaled
+        //   norm zeroes q and the output; y is about 1/2.
+        // - "2^64 k": h[0] = 1, q[0] = 1, k[0] = 2^64, v = 1, b = 64 (beta = 1), a = 0 (exp(g) = 1/2).
+        //   The update takes h[0] from 1/2 to 1; an unscaled norm zeroes k and leaves it at 1/2.
+        // - "huge gate": h[0] = 1, q[0] = 1, A_log = 128, a = -128 (dt_bias = 0). exp(A_log) is past
+        //   FP32 and softplus(a) underflows; the product of the two is inf x 0 = NaN, while the true
+        //   g = -e^128 e^-128 = -1 (to 1e-56).
+        // - "huge gate input": h[0] = 1, q[0] = 1, a = dt_bias = 2^127, A_log = -89. a + dt_bias = 2^128
+        //   is past FP32; u = -89 + 128 ln 2 = -0.28, so exp(g) = 0.469, not the 0 an infinite x gives.
+        // - "cancelled gate": h[0] = 1, q[0] = 1, a = -2^100, dt_bias = -1, A_log = 2^100. The FP32 sum
+        //   a + dt_bias is -2^100, which A_log cancels to u = 0 (exp(g) = 0.368); with the -1 kept,
+        //   u = -1 and exp(g) = 0.692.
+        // - "-inf gate input": h[0] = 1, q[0] = 1, a = -inf: softplus = 0, so exp(g) = 1 and the state
+        //   is unchanged, as in the fork; a two-sum without the infinity guard gives NaN.
         let (dk, vh) = (sh.key_head_dim, sh.value_heads);
         let bf = crate::hc::f2bf;
-        let edge = |state: &dyn Fn(usize) -> f32, q: &[(usize, f64)], kv: &[(usize, f64)], a: f64, b: f64| -> Result<(f64, f64)> {
+        struct Edge<'a> { state: &'a dyn Fn(usize) -> f32, q: &'a [(usize, f64)], k: &'a [(usize, f64)], v: f64, a: f64, b: f64, a_log: f64, dt: f64 }
+        let base = Edge { state: &|_| 0.0, q: &[], k: &[], v: 0.0, a: 0.0, b: 0.0, a_log: 0.0, dt: 0.0 };
+        // (output error, state drift, source slot untouched): into a second slot, then in place.
+        let edge = |c: Edge| -> Result<(f64, f64, bool)> {
             let mut x = vec![0u16; stride];
             for kh in 0..sh.key_heads {
-                q.iter().for_each(|&(j, v)| x[kh * dk + j] = bf(v));
-                kv.iter().for_each(|&(j, v)| x[sh.qk() + kh * dk + j] = bf(v));
+                c.q.iter().for_each(|&(j, v)| x[kh * dk + j] = bf(v));
+                c.k.iter().for_each(|&(j, v)| x[sh.qk() + kh * dk + j] = bf(v));
             }
-            x[sh.qkv() + vd..sh.qkv() + vd + vh].fill(bf(a));
-            x[sh.qkv() + vd + vh..sh.qkv() + vd + 2 * vh].fill(bf(b));
-            let pz = crate::gdn::Params { a_log: vec![0; vh], dt_bias: vec![0; vh], norm: vec![bf(1.0); sh.value_head_dim] };
-            let h0: Vec<f32> = (0..sl).map(|i| state(i % dk)).collect();
+            x[2 * sh.qk()..2 * sh.qk() + vd].fill(bf(c.v));
+            x[sh.qkv() + vd..sh.qkv() + vd + vh].fill(bf(c.a));
+            x[sh.qkv() + vd + vh..sh.qkv() + vd + 2 * vh].fill(bf(c.b));
+            let pz = crate::gdn::Params { a_log: vec![bf(c.a_log); vh], dt_bias: vec![bf(c.dt); vh], norm: vec![bf(1.0); sh.value_head_dim] };
+            let h0: Vec<f32> = (0..sl).map(|i| (c.state)(i % dk)).collect();
             let mut hr: Vec<f64> = h0.iter().map(|&v| v as f64).collect();
             let want = crate::gdn::step(&sh, &pz, &mut hr, &x[..rows], eps)?;
             let (dx, dal0, ddt0, dnw1) = (s.memcpy_stod(&x)?, s.memcpy_stod(&pz.a_log)?, s.memcpy_stod(&pz.dt_bias)?, s.memcpy_stod(&pz.norm)?);
-            let st = s.memcpy_stod(&h0)?;
-            let p = st.device_ptr(&s).0;
-            let mut y = s.alloc_zeros::<u16>(vd)?;
-            unsafe { s.launch_builder(f).arg(&dx).arg(&dal0).arg(&ddt0).arg(&dnw1).arg(&p).arg(&p).arg(&mut y).launch(cfg(k.grid, k.block, k.dyn_smem))? };
-            Ok((max_err(&to_f32(&s.memcpy_dtov(&y)?), &want.y), state_drift(&s.memcpy_dtov(&st)?, &hr)))
+            let (st, st2) = (s.memcpy_stod(&h0)?, s.alloc_zeros::<f32>(sl)?);
+            let (p, p2) = (st.device_ptr(&s).0, st2.device_ptr(&s).0);
+            let (mut yerr, mut drift) = (0f64, 0f64);
+            for dst in [p2, p] {
+                let mut y = s.alloc_zeros::<u16>(vd)?;
+                unsafe { s.launch_builder(f).arg(&dx).arg(&dal0).arg(&ddt0).arg(&dnw1).arg(&p).arg(&dst).arg(&mut y).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                let e = max_err(&to_f32(&s.memcpy_dtov(&y)?), &want.y);
+                let d = state_drift(&s.memcpy_dtov(if dst == p2 { &st2 } else { &st })?, &hr);
+                // A NaN on either side counts (f64::max would drop it).
+                yerr = if e.is_nan() || yerr.is_nan() { f64::NAN } else { yerr.max(e) };
+                drift = if d.is_nan() || drift.is_nan() { f64::NAN } else { drift.max(d) };
+                if dst == p2 && s.memcpy_dtov(&st)? != h0 {
+                    return Ok((yerr, drift, false));
+                }
+            }
+            Ok((yerr, drift, true))
         };
         let ones: Vec<(usize, f64)> = (0..dk).map(|j| (j, 1.0)).collect();
+        let h1 = |j: usize| if j == 0 { 1f32 } else { 0.0 };
         let edges = [
-            ("2^126 state", edge(&|_| 2f32.powi(126), &ones, &ones, 64.0, 0.0)?),
-            ("cancellation", edge(&|j| match j { 0 => 2f32.powi(24), 4 => 2f32.powi(-4), _ => 0.0 }, &[(0, 1024.0), (4, 1024.0)], &[(0, 1024.0)], -64.0, 64.0)?),
-            ("2^80 state", edge(&|j| if j == 0 { 2f32.powi(80) } else { 0.0 }, &[(0, 1.0)], &[], 0.0, 0.0)?),
+            ("2^126 state", edge(Edge { state: &|_| 2f32.powi(126), q: &ones, k: &ones, a: 64.0, ..base })?),
+            ("cancellation", edge(Edge { state: &|j| match j { 0 => 2f32.powi(24), 4 => 2f32.powi(-4), _ => 0.0 }, q: &[(0, 1024.0), (4, 1024.0)],
+                k: &[(0, 1024.0)], a: -64.0, b: 64.0, ..base })?),
+            ("2^80 state", edge(Edge { state: &|j| if j == 0 { 2f32.powi(80) } else { 0.0 }, q: &[(0, 1.0)], ..base })?),
+            ("2^64 q", edge(Edge { state: &h1, q: &[(0, 2f64.powi(64))], ..base })?),
+            ("2^64 k", edge(Edge { state: &h1, q: &[(0, 1.0)], k: &[(0, 2f64.powi(64))], v: 1.0, b: 64.0, ..base })?),
+            ("huge gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -128.0, a_log: 128.0, ..base })?),
+            ("huge gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], a: 2f64.powi(127), dt: 2f64.powi(127), a_log: -89.0, ..base })?),
+            ("cancelled gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -(2f64.powi(100)), dt: -1.0, a_log: 2f64.powi(100), ..base })?),
+            ("-inf gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], a: f64::NEG_INFINITY, ..base })?),
         ];
-        let big_y = edges.iter().fold(0f64, |m, (_, (e, _))| if e.is_nan() { f64::INFINITY } else { m.max(*e) });
-        let samples: Vec<f64> = drift.iter().map(|d| d.1).chain(edges.iter().map(|(_, (_, d))| *d)).collect();
+        slot_ok &= edges.iter().all(|(_, (_, _, ok))| *ok);
+        let big_y = edges.iter().fold(0f64, |m, (_, (e, _, _))| if e.is_nan() { f64::INFINITY } else { m.max(*e) });
+        let samples: Vec<f64> = drift.iter().map(|d| d.1).chain(edges.iter().map(|(_, (_, d, _))| *d)).collect();
         let err = crate::gdn::recurrence_err(yerr.max(big_y), &samples, slot_ok);
         let mut case = format!("{} value heads, {GDN_STEPS} steps: output {yerr:.1e}, state drift {}; second slot {}; {}", d.value_heads,
             drift.iter().map(|(t, e)| format!("{e:.1e} at {t}")).collect::<Vec<_>>().join(", "), if slot_ok { "ok" } else { "WRONG" },
-            edges.iter().map(|(n, (y, dr))| format!("{n}: output {y:.1e}, drift {dr:.1e}")).collect::<Vec<_>>().join("; "));
+            edges.iter().map(|(n, (y, dr, _))| format!("{n}: output {y:.1e}, drift {dr:.1e}")).collect::<Vec<_>>().join("; "));
         let bytes = 2.0 * d.state_bytes as f64;
         let us = if self.o.bench {
             let copies = crate::mx8::bench_copies(d.state_bytes as usize, self.p.target.l2_bytes as usize);

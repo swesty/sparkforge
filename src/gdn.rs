@@ -99,6 +99,27 @@ pub fn recurrence_err(output: f64, drift: &[f64], source_untouched: bool) -> f64
     std::iter::once(output).chain(drift.iter().copied()).fold(0.0, |a: f64, e| if e.is_nan() { f64::INFINITY } else { a.max(e) })
 }
 
+/// exp(g) for g = -exp(A_log) softplus(a + dt_bias) (softplus linear above 20), in f64 without
+/// overflow or cancellation, as the kernel computes it: exp(-exp(u)), u = A_log + log softplus(x),
+/// with x = a + dt_bias held exactly as 2 (s + t). The halves cannot overflow, and the two-sum keeps
+/// what the rounded sum drops (f64 cannot hold, say, -2^100 - 1, and losing the -1 changes u when
+/// A_log = 2^100). log softplus(x) is log x = log s + ln 2 above 20 and x - e^x / 2 below -20 (error
+/// below e^2x). An infinite x has no low part: a = -inf gives 1 and a = +inf gives 0.
+pub fn decay(a_log: f64, a: f64, dt_bias: f64) -> f64 {
+    let (ha, hd) = (a / 2.0, dt_bias / 2.0);
+    let s = ha + hd;
+    let b = s - ha;
+    let t = if s.is_finite() { (ha - (s - b)) + (hd - b) } else { 0.0 };
+    let u = if s > 10.0 {
+        a_log + (s.ln() + std::f64::consts::LN_2)
+    } else if s < -10.0 {
+        2f64.mul_add(s, a_log) + (2.0 * t - (2.0 * s).exp() / 2.0)
+    } else {
+        a_log + (2.0 * (s + t)).exp().ln_1p().ln()
+    };
+    (-u.exp()).exp()
+}
+
 /// One recurrence step in f64 on `state` (`[HV][DV][DK]`, updated in place) for the input row
 /// `input` (`Shape::in_rows` BF16 values), with the gated norm's `eps`.
 pub fn step(s: &Shape, p: &Params, state: &mut [f64], input: &[u16], eps: f64) -> Result<Step> {
@@ -115,9 +136,7 @@ pub fn step(s: &Shape, p: &Params, state: &mut [f64], input: &[u16], eps: f64) -
         let (nq, nk) = ((q.iter().map(|v| v * v).sum::<f64>() + 1e-6).sqrt(), (k.iter().map(|v| v * v).sum::<f64>() + 1e-6).sqrt());
         q.iter_mut().for_each(|v| *v /= nq * (dk as f64).sqrt());
         k.iter_mut().for_each(|v| *v /= nk);
-        let xa = x(qkv + vd + hv) + bf2f(p.dt_bias[hv]);
-        let softplus = if xa <= 20.0 { xa.exp().ln_1p() } else { xa };
-        let e = (-bf2f(p.a_log[hv]).exp() * softplus).exp();
+        let e = decay(bf2f(p.a_log[hv]), x(qkv + vd + hv), bf2f(p.dt_bias[hv]));
         let beta = sigmoid(x(qkv + vd + s.value_heads + hv));
         for r in 0..dv {
             let row = &mut state[(hv * dv + r) * dk..(hv * dv + r + 1) * dk];

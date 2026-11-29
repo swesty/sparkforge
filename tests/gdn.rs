@@ -2,7 +2,7 @@
 //! in `sparkforge verify` on a GB10.
 use serde_json::Value;
 use sparkforge::fp4::Rng;
-use sparkforge::gdn::{conv_step, random_input, recurrence_err, step, Params, Shape};
+use sparkforge::gdn::{conv_step, decay, random_input, recurrence_err, step, Params, Shape};
 use sparkforge::hc::{bf16_round, bf2f, f2bf};
 use sparkforge::{codegen, config::ModelSpec, plan, target::GB10};
 
@@ -181,14 +181,101 @@ fn the_recurrence_kernel_decays_the_state_before_its_reductions() {
     assert!(src.contains("ldexpf(ob[r], -ew)") && src.contains("ldexpf(rsqrtf(tot / DV + ldexpf(EPS, -2 * e2)), -e2)"));
 }
 
-/// One value head of 128 under the verify edge-case inputs (unit norm weights, z = 0).
+#[test]
+fn the_recurrence_kernel_scales_q_and_k_before_squaring_and_sums_the_gate_exponent() {
+    let g = codegen::generate(&plan_of(&raw()));
+    let all: String = g.files.iter().map(|(_, s)| s.as_str()).collect();
+    let src = &all[all.find("gdn_recurrence(const bf16*").expect("the recurrence kernel")..];
+    let src = &src[..src.find("\n}\n").unwrap()];
+    // q and k are scaled by an exact 2^-e before their squares, and eps by 2^-2e inside the root.
+    let (scale, square) = (src.find("q[j] *= uq; k[j] *= uk;").expect("scale"), src.find("warp_sum(q[0] * q[0]").expect("squares"));
+    assert!(scale < square && src.contains("rsqrtf(sq + L2_EPS * uq * uq)") && src.contains("rsqrtf(sk + L2_EPS * uk * uk)"));
+    // g = -exp(u), u = A_log + log softplus, never the product exp(A_log) softplus, and x = a +
+    // dt_bias as an exact two-sum of halves, never a rounded FP32 sum.
+    assert!(src.contains("const float e = __expf(-__expf(u));"));
+    assert!(src.contains("const float xs = ha + hd, xb = xs - ha, xt = isfinite(xs) ? (ha - (xs - xb)) + (hd - xb) : 0.f;"));
+    assert!(src.contains("fmaf(2.f, xs, al) + 2.f * xt"));
+    assert!(!src.contains("__expf(__bfloat162float(A_log[hv])) *") && !src.contains("+ __bfloat162float(dt_bias[hv])"));
+}
+
+/// The kernel's decay factor in f32, step for step: x = a + dt_bias as 2 (xs + xt) from the halves,
+/// then exp(-exp(u)) with u = A_log + log softplus(x).
+fn gate(a_log: f32, a: f32, dt_bias: f32) -> f32 {
+    let (ha, hd) = (0.5 * a, 0.5 * dt_bias);
+    let xs = ha + hd;
+    let xb = xs - ha;
+    let xt = if xs.is_finite() { (ha - (xs - xb)) + (hd - xb) } else { 0.0 };
+    let u = if xs > 10.0 {
+        a_log + (xs.ln() + std::f32::consts::LN_2)
+    } else if xs < -10.0 {
+        2f32.mul_add(xs, a_log) + 2.0 * xt
+    } else {
+        a_log + (2.0 * (xs + xt)).exp().ln_1p().ln()
+    };
+    (-u.exp()).exp()
+}
+
+#[test]
+fn the_summed_gate_exponent_matches_the_product_and_stays_finite() {
+    // Ordinary inputs (the verifier draws A_log from ln 1 to ln 16): the same decay as the fork's
+    // exp(-exp(A_log) softplus(x)), including across both thresholds, in f32 and in the reference.
+    for a_log in [0.0f32, 1.0, 16f32.ln()] {
+        for i in -120..=120 {
+            let (a, dt) = (i as f32 / 4.0 - 0.75, 0.75);
+            let x = a + dt;
+            let sp = if x <= 20.0 { x.exp().ln_1p() } else { x };
+            let product = (-a_log.exp() * sp).exp();
+            assert!((gate(a_log, a, dt) - product).abs() <= 1e-6, "A_log {a_log}, x {x}: {} vs {product}", gate(a_log, a, dt));
+            let (a_log, x) = (a_log as f64, x as f64);
+            let sp = if x <= 20.0 { x.exp().ln_1p() } else { x };
+            assert!((decay(a_log, a as f64, dt as f64) - (-a_log.exp() * sp).exp()).abs() <= 1e-14, "reference at x {x}");
+        }
+    }
+    // The verify triggers, against the analytic decay:
+    // - exp(128) is past FP32 and softplus(-128) underflows, so the product is inf x 0 = NaN; the true
+    //   g is -e^128 e^-128 = -1 (to 1e-56).
+    let sp = (-128f32).exp().ln_1p();
+    assert!(128f32.exp() == f32::INFINITY && sp == 0.0 && (-128f32.exp() * sp).is_nan());
+    assert!((gate(128.0, -128.0, 0.0) - (-1f32).exp()).abs() <= 1e-6);
+    // - a = dt_bias = 2^127: the FP32 sum is inf; u = -89 + 128 ln 2.
+    let want = (-(-89.0 + 128.0 * std::f64::consts::LN_2).exp()).exp();
+    assert!(2f32.powi(127) + 2f32.powi(127) == f32::INFINITY && (want - 0.469).abs() < 1e-3);
+    assert!((gate(-89.0, 2f32.powi(127), 2f32.powi(127)) as f64 - want).abs() <= 1e-6);
+    assert!((decay(-89.0, 2f64.powi(127), 2f64.powi(127)) - want).abs() <= 1e-15);
+    // - a = -2^100, dt_bias = -1, A_log = 2^100: the rounded sum (f32 or f64) drops the -1, which
+    //   leaves u = 0; kept, u = -1.
+    let want = (-(-1f64).exp()).exp();
+    assert!(-(2f32.powi(100)) - 1.0 == -(2f32.powi(100)) && -(2f64.powi(100)) - 1.0 == -(2f64.powi(100)));
+    assert!((gate(2f32.powi(100), -(2f32.powi(100)), -1.0) as f64 - want).abs() <= 1e-6);
+    assert!((decay(2f64.powi(100), -(2f64.powi(100)), -1.0) - want).abs() <= 1e-15);
+    // A g past FP32 decays the state to zero, not NaN.
+    assert_eq!(gate(100.0, 0.0, 0.0), 0.0);
+    assert_eq!(decay(800.0, 0.0, 0.0), 0.0);
+    // An infinite gate input, as the fork's product gives it: softplus(-inf) = 0 (no decay) and
+    // softplus(+inf) = inf (full decay), never the NaN of inf - inf in the two-sum.
+    assert!(gate(0.0, f32::NEG_INFINITY, 0.0) == 1.0 && decay(0.0, f64::NEG_INFINITY, 0.0) == 1.0);
+    assert!(gate(0.0, f32::INFINITY, 0.0) == 0.0 && decay(0.0, f64::INFINITY, 0.0) == 0.0);
+    // The f64 helper on f64 inputs whose sum overflows f64: log x = log(MAX) + ln 2, decay about 0.2.
+    let want = (-(-710.0 + f64::MAX.ln() + std::f64::consts::LN_2).exp()).exp();
+    assert!(f64::MAX + f64::MAX == f64::INFINITY && (want - 0.2).abs() < 1e-2);
+    assert!((decay(-710.0, f64::MAX, f64::MAX) - want).abs() <= 1e-12, "{}", decay(-710.0, f64::MAX, f64::MAX));
+}
+
+/// One value head of 128 under the verify edge-case inputs (unit norm weights, z = 0, v = A_log = 0).
 fn edge_case(state: impl Fn(usize) -> f64, q: &[(usize, f64)], k: &[(usize, f64)], a: f64, b: f64) -> (Vec<f64>, sparkforge::gdn::Step) {
+    edge_case_with(state, q, k, 0.0, a, b, 0.0, 0.0)
+}
+
+/// `edge_case` with every v row, A_log and dt_bias set.
+#[allow(clippy::too_many_arguments)]
+fn edge_case_with(state: impl Fn(usize) -> f64, q: &[(usize, f64)], k: &[(usize, f64)], v: f64, a: f64, b: f64, a_log: f64, dt_bias: f64) -> (Vec<f64>, sparkforge::gdn::Step) {
     let s = Shape { key_heads: 1, value_heads: 1, key_head_dim: 128, value_head_dim: 128 };
     let mut x = vec![0u16; s.in_rows()];
     q.iter().for_each(|&(j, v)| x[j] = f2bf(v));
     k.iter().for_each(|&(j, v)| x[s.qk() + j] = f2bf(v));
+    x[2 * s.qk()..2 * s.qk() + s.vd()].fill(f2bf(v));
     (x[s.qkv() + s.vd()], x[s.qkv() + s.vd() + 1]) = (f2bf(a), f2bf(b));
-    let par = Params { a_log: vec![0], dt_bias: vec![0], norm: vec![f2bf(1.0); 128] };
+    let par = Params { a_log: vec![f2bf(a_log)], dt_bias: vec![f2bf(dt_bias)], norm: vec![f2bf(1.0); 128] };
     let mut h: Vec<f64> = (0..s.state_len()).map(|i| state(i % 128)).collect();
     let out = step(&s, &par, &mut h, &x, 1e-6).unwrap();
     (h, out)
@@ -218,6 +305,52 @@ fn a_finite_output_whose_square_overflows_fp32_still_normalizes() {
     let (_, out) = edge_case(|j| if j == 0 { 2f64.powi(80) } else { 0.0 }, &[(0, 1.0)], &[], 0.0, 0.0);
     assert!(out.o.iter().all(|&o| o > 5e22 && (o as f32).is_finite() && (o as f32) * (o as f32) == f32::INFINITY));
     assert!(out.y.iter().all(|&y| (y - 0.5).abs() < 1e-6), "{}", out.y[0]);
+}
+
+#[test]
+fn the_residual_comes_from_the_decayed_state_as_in_the_fork() {
+    // Prior state 1 along the key, v = 0, a = b = A_log = dt_bias = 0: exp(g) = beta = 1/2. From the
+    // decayed state, h' = 1/2 - (1/2)(1/2) k.k, about 1/4; from the prior state it would be
+    // 1/2 - (1/2) k.k, about 0. The fork values are its packed decode kernel (vLLM
+    // 0.1.dev21553+gab86b7073, fused_recurrent.py lines 331-335) run once under the Triton
+    // interpreter: 0.2500002384185791 for a unit key (the L2 eps keeps k.k just under 1) and 0.25
+    // for k = 1024.
+    let h1 = |j: usize| if j == 0 { 1.0 } else { 0.0 };
+    for (k0, fork) in [(1.0, 0.2500002384185791), (1024.0, 0.25)] {
+        let (h, _) = edge_case_with(h1, &[(0, 1.0)], &[(0, k0)], 0.0, 0.0, 0.0, 0.0, 0.0);
+        let kk = k0 * k0 / (k0 * k0 + 1e-6);
+        assert!((h[0] - (0.5 - 0.25 * kk)).abs() <= 1e-15, "{}", h[0]);
+        assert!((h[0] - fork).abs() <= 2f64.powi(-24), "{} vs the fork's {fork}", h[0]);
+        assert!((h[0] - (0.5 - 0.5 * kk)).abs() > 0.2, "not the prior-state order");
+    }
+}
+
+#[test]
+fn huge_q_and_k_normalize_and_a_huge_gate_decays_finitely() {
+    let h1 = |j: usize| if j == 0 { 1.0 } else { 0.0 };
+    // "2^64 q": its square is past FP32 (so an unscaled FP32 norm zeroes q and the output); exp(g) =
+    // 1/2, k = 0, so h' = 1/2 in every row, o = bf16(2^-1 128^-1/2) (about 0.044) and, with equal rows,
+    // y = o sigmoid(0) / sqrt(o^2 + eps), about 0.4999.
+    assert_eq!(2f32.powi(64) * 2f32.powi(64), f32::INFINITY);
+    let (h, out) = edge_case_with(h1, &[(0, 2f64.powi(64))], &[], 0.0, 0.0, 0.0, 0.0, 0.0);
+    let y = |o: f64| 0.5 * o / (o * o + 1e-6).sqrt();
+    assert!(h[0] == 0.5 && out.o[0] > 0.04 && out.y.iter().all(|&v| (v - y(out.o[0])).abs() < 1e-12), "{} {}", h[0], out.y[0]);
+    // "2^64 k": k normalizes to the unit vector, beta = sigmoid(64) = 1 to 1e-28: h' = 1/2 + (1 - 1/2) = 1.
+    let (h, _) = edge_case_with(h1, &[(0, 1.0)], &[(0, 2f64.powi(64))], 1.0, 0.0, 64.0, 0.0, 0.0);
+    assert!((h[0] - 1.0).abs() < 1e-12, "{}", h[0]);
+    // "huge gate": A_log = 128, a = -128: exp(g) = exp(-1), and k = 0 leaves h' = exp(-1).
+    let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[], 0.0, -128.0, 0.0, 128.0, 0.0);
+    assert!((h[0] - (-1f64).exp()).abs() < 1e-12 && out.y.iter().all(|&v| (v - y(out.o[0])).abs() < 1e-12), "{}", h[0]);
+    // "huge gate input": a = dt_bias = 2^127, A_log = -89: exp(g) = exp(-exp(-89 + 128 ln 2)), about 0.469.
+    let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[], 0.0, 2f64.powi(127), 0.0, -89.0, 2f64.powi(127));
+    let want = (-(-89.0 + 128.0 * std::f64::consts::LN_2).exp()).exp();
+    assert!((h[0] - want).abs() < 1e-12 && out.y.iter().all(|v| v.is_finite()), "{}", h[0]);
+    // "cancelled gate": a = -2^100, dt_bias = -1, A_log = 2^100: exp(g) = exp(-exp(-1)), about 0.692.
+    let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[], 0.0, -(2f64.powi(100)), 0.0, 2f64.powi(100), -1.0);
+    assert!((h[0] - (-(-1f64).exp()).exp()).abs() < 1e-12 && out.y.iter().all(|v| v.is_finite()), "{}", h[0]);
+    // "-inf gate input": softplus(-inf) = 0, so exp(g) = 1 and, with k = 0, the state is unchanged.
+    let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[], 0.0, f64::NEG_INFINITY, 0.0, 0.0, 0.0);
+    assert!(h[0] == 1.0 && h[1] == 0.0 && out.y.iter().all(|v| v.is_finite()), "{}", h[0]);
 }
 
 #[test]

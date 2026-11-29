@@ -1674,6 +1674,15 @@ constexpr int HK = @HK@, HV = @HV@, DK = @DK@, DV = @DV@, WARPS = @WARPS@, ROWS 
 constexpr int QK = HK * DK, VD = HV * DV, QKV = 2 * QK + VD;
 constexpr float EPS = @EPS@, L2_EPS = 1e-6f;
 static_assert(DK == 128 && DV % WARPS == 0 && ROWS <= 16 && HV % HK == 0, "Gated DeltaNet recurrence shape");
+// The exponent e of an exact 2^-e scale that brings a largest magnitude mx below 2^57, so the squares
+// of up to 2^7 scaled values sum within FP32; 0 below 2^57 (and for zero or NaN).
+__device__ __forceinline__ int big_exp(float mx) { return mx > 0.f ? min(max(ilogbf(mx) - 56, 0), 127) : 0; }
+// The largest |v| over a warp's 4 x 32 values (the bit patterns of non-negative floats order as
+// unsigned integers).
+__device__ __forceinline__ float warp_max_abs(const float (&v)[4]) {
+  const float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+  return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(m)));
+}
 }
 // Gated DeltaNet decode recurrence, one CTA per value head hv (key head hv / G), WARPS warps of ROWS
 // state rows each; the fork's `fused_recurrent_gated_delta_rule_packed_decode` followed by its gated
@@ -1681,7 +1690,11 @@ static_assert(DK == 128 && DV % WARPS == 0 && ROWS <= 16 && HV % HK == 0, "Gated
 // SiLU), z [HV*DV], a [HV], b [HV], BF16. With q and k L2-normalized (eps 1e-6 inside the root) and
 // q scaled by DK^-1/2, g = -exp(A_log) softplus(a + dt_bias) (softplus linear above 20), beta =
 // sigmoid(b), the FP32 state h [HV][DV][DK] steps as h = exp(g) h; d = beta (v - h k); h += d k;
-// o = bf16(h q); then y = bf16(o rstd w sigmoid(z)) with rstd over the head's DV outputs. state_in
+// o = bf16(h q); then y = bf16(o rstd w sigmoid(z)) with rstd over the head's DV outputs. Unlike the
+// fork, the L2 norms, the RMS norm and the gate stay finite wherever their true values are: the sums
+// of squares are rescaled by exact powers of two, and g is formed as -exp(A_log + log softplus) from
+// an exact a + dt_bias. The delta-rule update itself is plain FP32 (v - h k can overflow for a state
+// near 2^127, as in the fork). state_in
 // and state_out may be the same buffer (in place) or two slots (a snapshot for rollback); each
 // thread reads its state elements before writing them. All pointers 16-byte aligned.
 extern "C" __global__ void __launch_bounds__(gdn_ns::WARPS * 32)
@@ -1699,13 +1712,32 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   const uint2 qr = *reinterpret_cast<const uint2*>(in + h * DK + lane * 4), kr = *reinterpret_cast<const uint2*>(in + QK + h * DK + lane * 4);
   float q[4] = {__uint_as_float(qr.x << 16), __uint_as_float(qr.x & 0xffff0000u), __uint_as_float(qr.y << 16), __uint_as_float(qr.y & 0xffff0000u)};
   float k[4] = {__uint_as_float(kr.x << 16), __uint_as_float(kr.x & 0xffff0000u), __uint_as_float(kr.y << 16), __uint_as_float(kr.y & 0xffff0000u)};
+  // L2 norms without FP32 overflow: a vector whose largest |element| is 2^57 or more is scaled by
+  // 2^-e (exact) before squaring, and eps by 2^-2e so it stays inside the root. Below 2^57 (any
+  // realistic q or k), e = 0, both scales are 1 and these are the plain norms.
+  const float uq = ldexpf(1.f, -big_exp(warp_max_abs(q))), uk = ldexpf(1.f, -big_exp(warp_max_abs(k)));
+#pragma unroll
+  for (int j = 0; j < 4; ++j) { q[j] *= uq; k[j] *= uk; }
   const float sq = warp_sum(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
   const float sk = warp_sum(k[0] * k[0] + k[1] * k[1] + k[2] * k[2] + k[3] * k[3]);
-  const float rq = rsqrtf(sq + L2_EPS) * rsqrtf((float)DK), rk = rsqrtf(sk + L2_EPS);
+  const float rq = rsqrtf(sq + L2_EPS * uq * uq) * rsqrtf((float)DK), rk = rsqrtf(sk + L2_EPS * uk * uk);
 #pragma unroll
   for (int j = 0; j < 4; ++j) { q[j] *= rq; k[j] *= rk; }
-  const float xa = __bfloat162float(in[QKV + VD + hv]) + __bfloat162float(dt_bias[hv]);
-  const float e = __expf(-__expf(__bfloat162float(A_log[hv])) * (xa <= 20.f ? log1pf(__expf(xa)) : xa));
+  // g = -exp(A_log) softplus(x) as -exp(u), u = A_log + log softplus(x): finite whenever the true g
+  // is, where the product would be inf x 0 (a huge A_log and a softplus that underflows). x = a +
+  // dt_bias is kept exactly as 2 (xs + xt): the halves cannot overflow, and the two-sum keeps what
+  // the rounded sum drops (a huge a would otherwise erase dt_bias before A_log cancels a). log
+  // softplus(x) is log x above 20 (softplus is linear there; log x = log xs + ln 2) and x below -20
+  // (softplus(x) = e^x to FP32 precision; A_log + 2 xs fused, so 2 xs cannot overflow, then + 2 xt).
+  // An infinite x has no low part (the two-sum would give inf - inf): a = -inf gives exp(g) = 1 and
+  // a = +inf gives 0, as the fork's product does.
+  const float al = __bfloat162float(A_log[hv]);
+  const float ha = 0.5f * __bfloat162float(in[QKV + VD + hv]), hd = 0.5f * __bfloat162float(dt_bias[hv]);
+  const float xs = ha + hd, xb = xs - ha, xt = isfinite(xs) ? (ha - (xs - xb)) + (hd - xb) : 0.f;
+  const float u = xs > 10.f ? al + (__logf(xs) + 0.69314718f)
+                : xs < -10.f ? fmaf(2.f, xs, al) + 2.f * xt
+                : al + __logf(log1pf(__expf(2.f * (xs + xt))));
+  const float e = __expf(-__expf(u));
   const float beta = 1.f / (1.f + __expf(-__bfloat162float(in[QKV + VD + HV + hv])));
   // Decay first, as the reference does (the undecayed h k can exceed FP32 when e h does not); then
   // a = (e h) k, d = beta (v - a), h' = e h + d k (stored), and o = h' q from the updated state, as
@@ -1739,7 +1771,7 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   float ob[ROWS], mx = 0.f;
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) { ob[r] = __bfloat162float(__float2bfloat16(c[r])); mx = fmaxf(mx, fabsf(ob[r])); }
-  const int ew = mx > 0.f ? min(max(ilogbf(mx) - 56, 0), 127) : 0;
+  const int ew = big_exp(mx);
   float ss = 0.f;
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) { const float sc = ldexpf(ob[r], -ew); ss += sc * sc; }
