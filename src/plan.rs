@@ -364,16 +364,17 @@ pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: O
     let (gu, dn) = (lin("expert_gate_up")?, lin("expert_down")?);
     let base = |path, shared| MoeLayerPlan { path, topk: e.experts_per_tok, slots: e.experts_per_tok + u32::from(shared), hidden: m.hidden,
         inter: e.expert_intermediate, shared, warps: 8, mixed: None };
-    let limit = t.smem_per_block_optin;
-    // The largest shared memory any one kernel of the layer needs per block, and that kernel.
-    let fits = |path: &str, need: (u32, &str), notes: &mut Vec<String>| {
+    let limit = u64::from(t.smem_per_block_optin);
+    // The largest shared memory any one kernel of the layer needs per block, and that kernel. In u64:
+    // 2 x top-k x width passes u32 for a wide enough expert (top-k 32, width 2^26 is exactly 2^32).
+    let fits = |path: &str, need: (u64, &str), notes: &mut Vec<String>| {
         let ok = need.0 <= limit;
         if !ok {
             notes.push(format!("the {path} MoE layer needs {} B of shared memory per block for {}, above the {limit} B per-block limit; it is planned, not generated", need.0, need.1));
         }
         ok
     };
-    let (h, i, k) = (m.hidden, e.expert_intermediate, e.experts_per_tok);
+    let (h, i, k) = (u64::from(m.hidden), u64::from(e.expert_intermediate), u64::from(e.experts_per_tok));
     if gu.format == WeightFormat::Bf16 && dn.format == WeightFormat::Bf16 && e.shared_intermediate == 0 && h.is_multiple_of(8) && i.is_multiple_of(8) {
         // `moe_gate_up` stages x and `moe_down` every slot's activation.
         let need = if 2 * h >= 2 * k * i { (2 * h, "moe_gate_up") } else { (2 * k * i, "moe_down") };
@@ -388,14 +389,14 @@ pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: O
     }
     // F9's gate/up launch stages x (2 x hidden bytes) and its down launch the shared activation
     // (2 x inter bytes) in dynamic shared memory; neither has static shared memory.
-    if h.is_multiple_of(FP4_TILE_N) && i.is_multiple_of(FP4_TILE_N) && 2 * h.max(i) <= limit {
-        return Some(MoeLayerPlan { mixed: Some(plan_moe_mixed(k, h, i, t)), ..base(MoePath::MixedFused, true) });
+    if h.is_multiple_of(u64::from(FP4_TILE_N)) && i.is_multiple_of(u64::from(FP4_TILE_N)) && 2 * h.max(i) <= limit {
+        return Some(MoeLayerPlan { mixed: Some(plan_moe_mixed(e.experts_per_tok, m.hidden, e.expert_intermediate, t)), ..base(MoePath::MixedFused, true) });
     }
     // Composed: the four GEMVs stage their activation as planned; `silu_mul` has no shared memory
     // and `moe_combine` only its static reduction.
     let need = ["expert_gate_up", "expert_down", "shared_gate_up", "shared_down"].iter()
-        .filter_map(|n| g(n).map(|g| (g.smem_bytes, n)))
-        .fold((MOE_COMBINE_SMEM, "moe_combine".to_string()), |a, (b, n)| if b > a.0 { (b, format!("gemv_{n}")) } else { a });
+        .filter_map(|n| g(n).map(|g| (u64::from(g.smem_bytes), n)))
+        .fold((u64::from(MOE_COMBINE_SMEM), "moe_combine".to_string()), |a, (b, n)| if b > a.0 { (b, format!("gemv_{n}")) } else { a });
     fits("composed", (need.0, &need.1), notes).then(|| base(MoePath::Composed, true))
 }
 
