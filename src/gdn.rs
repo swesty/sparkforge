@@ -100,19 +100,22 @@ pub fn recurrence_err(output: f64, drift: &[f64], source_untouched: bool) -> f64
 }
 
 /// exp(g) for g = -exp(A_log) softplus(a + dt_bias) (softplus linear above 20), in f64 without
-/// overflow or cancellation: as exp(-exp(u)), u = A_log + log softplus(x), with x = a + dt_bias held
-/// exactly as s + t (f64 cannot hold, say, -2^100 - 1, and losing the -1 changes u when A_log =
-/// 2^100). log softplus(x) is log x above 20 and x - e^x / 2 below -20 (error below e^2x).
+/// overflow or cancellation, as the kernel computes it: exp(-exp(u)), u = A_log + log softplus(x),
+/// with x = a + dt_bias held exactly as 2 (s + t). The halves cannot overflow, and the two-sum keeps
+/// what the rounded sum drops (f64 cannot hold, say, -2^100 - 1, and losing the -1 changes u when
+/// A_log = 2^100). log softplus(x) is log x = log s + ln 2 above 20 and x - e^x / 2 below -20 (error
+/// below e^2x). An infinite x has no low part: a = -inf gives 1 and a = +inf gives 0.
 pub fn decay(a_log: f64, a: f64, dt_bias: f64) -> f64 {
-    let s = a + dt_bias;
-    let b = s - a;
-    let t = (a - (s - b)) + (dt_bias - b);
-    let u = if s > 20.0 {
-        a_log + s.ln()
-    } else if s < -20.0 {
-        (a_log + s) + (t - s.exp() / 2.0)
+    let (ha, hd) = (a / 2.0, dt_bias / 2.0);
+    let s = ha + hd;
+    let b = s - ha;
+    let t = if s.is_finite() { (ha - (s - b)) + (hd - b) } else { 0.0 };
+    let u = if s > 10.0 {
+        a_log + (s.ln() + std::f64::consts::LN_2)
+    } else if s < -10.0 {
+        2f64.mul_add(s, a_log) + (2.0 * t - (2.0 * s).exp() / 2.0)
     } else {
-        a_log + (s + t).exp().ln_1p().ln()
+        a_log + (2.0 * (s + t)).exp().ln_1p().ln()
     };
     (-u.exp()).exp()
 }

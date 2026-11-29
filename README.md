@@ -310,12 +310,13 @@ activations not included). Walking M down each weight tile
   The recurrence's bar is 35 µs per layer; the 36 GDN layers spend about 1.0 ms of a token in it. Over 1,000 steps the
   FP32 state drifts from the f64 reference by 1.1e-6 of its largest value. The output error is BF16 rounding of `o`
   where the f32 and f64 values straddle a rounding boundary (bounded near 1.2e-2, under the 1/64 tolerance). `verify` also
-  runs eight single steps from crafted inputs, each into a second slot and then in place: 2^126 under a strong decay (the
+  runs nine single steps from crafted inputs, each into a second slot and then in place: 2^126 under a strong decay (the
   kernel decays before reducing), a large term the update cancels next to a small one it keeps (the output is reduced
   from the updated state, as the fork does), 2^80, whose outputs' squares pass FP32 (the norm's sum of squares is
-  rescaled by powers of two), a 2^64 q and a 2^64 k (the L2 norms are rescaled the same way), and three gates: A_log =
+  rescaled by powers of two), a 2^64 q and a 2^64 k (the L2 norms are rescaled the same way), and four gates: A_log =
   128 with a = -128, where `exp(A_log)` overflows and softplus underflows; a = dt_bias = 2^127, whose sum is past FP32;
-  and a = -2^100 with dt_bias = -1 and A_log = 2^100, where the rounded sum drops the -1 that decides the decay. The
+  a = -2^100 with dt_bias = -1 and A_log = 2^100, where the rounded sum drops the -1 that decides the decay; and
+  a = -inf, which leaves the state unchanged (softplus 0, as in the fork) instead of the NaN of an unguarded two-sum. The
   fork squares q, k and o in FP32 and forms the gate as a product of a rounded sum, so it returns zero for the 2^80 and
   2^64 q cases and a NaN state for A_log = 128.
 

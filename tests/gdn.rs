@@ -193,7 +193,7 @@ fn the_recurrence_kernel_scales_q_and_k_before_squaring_and_sums_the_gate_expone
     // g = -exp(u), u = A_log + log softplus, never the product exp(A_log) softplus, and x = a +
     // dt_bias as an exact two-sum of halves, never a rounded FP32 sum.
     assert!(src.contains("const float e = __expf(-__expf(u));"));
-    assert!(src.contains("const float xs = ha + hd, xb = xs - ha, xt = (ha - (xs - xb)) + (hd - xb);"));
+    assert!(src.contains("const float xs = ha + hd, xb = xs - ha, xt = isfinite(xs) ? (ha - (xs - xb)) + (hd - xb) : 0.f;"));
     assert!(src.contains("fmaf(2.f, xs, al) + 2.f * xt"));
     assert!(!src.contains("__expf(__bfloat162float(A_log[hv])) *") && !src.contains("+ __bfloat162float(dt_bias[hv])"));
 }
@@ -204,7 +204,7 @@ fn gate(a_log: f32, a: f32, dt_bias: f32) -> f32 {
     let (ha, hd) = (0.5 * a, 0.5 * dt_bias);
     let xs = ha + hd;
     let xb = xs - ha;
-    let xt = (ha - (xs - xb)) + (hd - xb);
+    let xt = if xs.is_finite() { (ha - (xs - xb)) + (hd - xb) } else { 0.0 };
     let u = if xs > 10.0 {
         a_log + (xs.ln() + std::f32::consts::LN_2)
     } else if xs < -10.0 {
@@ -251,6 +251,14 @@ fn the_summed_gate_exponent_matches_the_product_and_stays_finite() {
     // A g past FP32 decays the state to zero, not NaN.
     assert_eq!(gate(100.0, 0.0, 0.0), 0.0);
     assert_eq!(decay(800.0, 0.0, 0.0), 0.0);
+    // An infinite gate input, as the fork's product gives it: softplus(-inf) = 0 (no decay) and
+    // softplus(+inf) = inf (full decay), never the NaN of inf - inf in the two-sum.
+    assert!(gate(0.0, f32::NEG_INFINITY, 0.0) == 1.0 && decay(0.0, f64::NEG_INFINITY, 0.0) == 1.0);
+    assert!(gate(0.0, f32::INFINITY, 0.0) == 0.0 && decay(0.0, f64::INFINITY, 0.0) == 0.0);
+    // The f64 helper on f64 inputs whose sum overflows f64: log x = log(MAX) + ln 2, decay about 0.2.
+    let want = (-(-710.0 + f64::MAX.ln() + std::f64::consts::LN_2).exp()).exp();
+    assert!(f64::MAX + f64::MAX == f64::INFINITY && (want - 0.2).abs() < 1e-2);
+    assert!((decay(-710.0, f64::MAX, f64::MAX) - want).abs() <= 1e-12, "{}", decay(-710.0, f64::MAX, f64::MAX));
 }
 
 /// One value head of 128 under the verify edge-case inputs (unit norm weights, z = 0, v = A_log = 0).
@@ -340,6 +348,9 @@ fn huge_q_and_k_normalize_and_a_huge_gate_decays_finitely() {
     // "cancelled gate": a = -2^100, dt_bias = -1, A_log = 2^100: exp(g) = exp(-exp(-1)), about 0.692.
     let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[], 0.0, -(2f64.powi(100)), 0.0, 2f64.powi(100), -1.0);
     assert!((h[0] - (-(-1f64).exp()).exp()).abs() < 1e-12 && out.y.iter().all(|v| v.is_finite()), "{}", h[0]);
+    // "-inf gate input": softplus(-inf) = 0, so exp(g) = 1 and, with k = 0, the state is unchanged.
+    let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[], 0.0, f64::NEG_INFINITY, 0.0, 0.0, 0.0);
+    assert!(h[0] == 1.0 && h[1] == 0.0 && out.y.iter().all(|v| v.is_finite()), "{}", h[0]);
 }
 
 #[test]

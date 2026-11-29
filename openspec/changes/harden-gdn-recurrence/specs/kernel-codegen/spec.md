@@ -25,3 +25,7 @@ When a warp's largest |q| or |k| is 2^57 or more, `gdn_recurrence` SHALL scale i
 #### Scenario: Gate inputs past or below FP32's reach
 - **WHEN** a = dt_bias = 2^127 with A_log = -89, or a = -2^100 and dt_bias = -1 with A_log = 2^100
 - **THEN** exp(g) is about 0.469 and 0.692, where an FP32 sum a + dt_bias gives 0 (an infinite x) and 0.368 (the -1 lost before A_log cancels a)
+
+#### Scenario: Infinite gate input
+- **WHEN** a = -inf with finite A_log and dt_bias
+- **THEN** exp(g) is 1 and the state is unchanged, as the fork's product gives it (softplus(-inf) = 0), not NaN

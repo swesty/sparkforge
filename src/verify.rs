@@ -1030,13 +1030,14 @@ impl Ctx<'_> {
     /// inputs each step: every step's output, and the state's drift (largest |GPU - f64| over the
     /// largest |f64|) after steps 1, 10, 100 and the last, every sample counting. Step 1 writes a
     /// second slot, whose source must stay untouched; later steps run in place. The inputs are packed
-    /// at `Shape::in_stride` so each step's row is 16-byte aligned. Eight more single steps start
+    /// at `Shape::in_stride` so each step's row is 16-byte aligned. Nine more single steps start
     /// from crafted states, each run into a second slot (whose source must stay untouched) and then in
     /// place: 2^126 under a strong decay (finite only if the decay comes before the reductions), a
     /// large and a small term where the update cancels the large one (the output must come from the
     /// updated state), 2^80 (its outputs' squares pass FP32), a 2^64 q and a 2^64 k (their squares
-    /// pass FP32), and three gates: exp(A_log) overflowing while softplus underflows, a + dt_bias past
-    /// FP32, and a dt_bias that the FP32 sum a + dt_bias drops before A_log cancels a. A plan with a GDN
+    /// pass FP32), and four gates: exp(A_log) overflowing while softplus underflows, a + dt_bias past
+    /// FP32, a dt_bias that the FP32 sum a + dt_bias drops before A_log cancels a, and a = -inf (no
+    /// decay, as in the fork). A plan with a GDN
     /// layer whose recurrence kernel is missing is an error. With `--bench`, timed over rotated states.
     fn gdn_recurrence(&mut self) -> Result<()> {
         use cudarc::driver::DevicePtr;
@@ -1097,6 +1098,8 @@ impl Ctx<'_> {
         // - "cancelled gate": h[0] = 1, q[0] = 1, a = -2^100, dt_bias = -1, A_log = 2^100. The FP32 sum
         //   a + dt_bias is -2^100, which A_log cancels to u = 0 (exp(g) = 0.368); with the -1 kept,
         //   u = -1 and exp(g) = 0.692.
+        // - "-inf gate input": h[0] = 1, q[0] = 1, a = -inf: softplus = 0, so exp(g) = 1 and the state
+        //   is unchanged, as in the fork; a two-sum without the infinity guard gives NaN.
         let (dk, vh) = (sh.key_head_dim, sh.value_heads);
         let bf = crate::hc::f2bf;
         struct Edge<'a> { state: &'a dyn Fn(usize) -> f32, q: &'a [(usize, f64)], k: &'a [(usize, f64)], v: f64, a: f64, b: f64, a_log: f64, dt: f64 }
@@ -1145,6 +1148,7 @@ impl Ctx<'_> {
             ("huge gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -128.0, a_log: 128.0, ..base })?),
             ("huge gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], a: 2f64.powi(127), dt: 2f64.powi(127), a_log: -89.0, ..base })?),
             ("cancelled gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -(2f64.powi(100)), dt: -1.0, a_log: 2f64.powi(100), ..base })?),
+            ("-inf gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], a: f64::NEG_INFINITY, ..base })?),
         ];
         slot_ok &= edges.iter().all(|(_, (_, _, ok))| *ok);
         let big_y = edges.iter().fold(0f64, |m, (_, (e, _, _))| if e.is_nan() { f64::INFINITY } else { m.max(*e) });
