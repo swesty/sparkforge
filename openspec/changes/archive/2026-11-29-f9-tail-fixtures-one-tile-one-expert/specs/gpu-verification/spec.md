@@ -1,0 +1,21 @@
+## MODIFIED Requirements
+
+### Requirement: The F9 layer's tails are checked against f64
+
+For a `MixedFused` layer `verify` SHALL run both F9 kernels on fixtures with stated sums. The routed fixtures SHALL hold one expert, read by every slot, on the device and on the host. The fixtures SHALL fit one 64-wide hidden tile. Each stated activation and output SHALL match f64: within 1/256 and nonzero for the SiLU tail, bitwise for the others, and every other output row 0.
+
+#### Scenario: Stated fixtures
+- **WHEN** `verify` runs a `MixedFused` layer
+- **THEN** it checks silu(-96) × 2^20 in every slot and the shared expert, shared silu 2^-61 and 2^-71, 0.5 × 2^128 → BF16 2^127, the residuals 2^-26 and 2^-25, and a zero gate over an infinite shared row giving the routed sums
+
+#### Scenario: Tail mutations are caught
+- **WHEN** the routed epilogue's f64 redo is removed, the shared down row is stored as f32, the shared epilogue narrows its sums to f32, the combine adds in f32, or the combine multiplies a zero gate by the shared row
+- **THEN** `verify` fails, naming the lost tail, range, operand, precision or zero gate
+
+#### Scenario: One bank
+- **WHEN** the tail fixtures are built and placed
+- **THEN** their routed host operands and device buffers each hold one expert of gate/up and of down, whatever the number of placed experts, besides the shared expert's copies
+
+#### Scenario: One hidden tile
+- **WHEN** `verify` runs a `MixedFused` layer with hidden width 64
+- **THEN** every tail check runs, with the same stated sums
