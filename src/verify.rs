@@ -1058,11 +1058,15 @@ impl Ctx<'_> {
         }).collect();
         let h0: Vec<f32> = (0..sl).map(|_| ((rng.next() >> 40) as f64 / (1u64 << 24) as f64 * 0.2 - 0.1) as f32).collect();
         let (din, dal, ddt, dnw) = (s.memcpy_stod(&inputs)?, s.memcpy_stod(&par.a_log)?, s.memcpy_stod(&par.dt_bias)?, s.memcpy_stod(&par.norm)?);
-        let (sa, sb) = (s.memcpy_stod(&h0)?, s.alloc_zeros::<f32>(sl)?);
+        // Every separate destination starts as a sentinel NaN (a payload no arithmetic produces), so an
+        // element the kernel does not store is counted, never mistaken for a stored 0.
+        let sentinel = |n: usize| vec![f32::from_bits(crate::gdn::SENTINEL); n];
+        let unwritten = crate::gdn::unwritten;
+        let (sa, sb) = (s.memcpy_stod(&h0)?, s.memcpy_stod(&sentinel(sl))?);
         let (pa, pb) = (sa.device_ptr(&s).0, sb.device_ptr(&s).0);
-        let mut dy = s.alloc_zeros::<u16>(GDN_STEPS * vd)?;
+        let mut dy = s.memcpy_stod(&vec![0xffffu16; GDN_STEPS * vd])?;
         let mut href: Vec<f64> = h0.iter().map(|&v| v as f64).collect();
-        let (mut yerr, mut drift, mut slot_ok) = (0f64, vec![], true);
+        let (mut yerr, mut drift, mut slot_ok, mut stale) = (0f64, vec![], true, 0usize);
         for t in 0..GDN_STEPS {
             let (src, dst) = if t == 0 { (pa, pb) } else { (pb, pb) };
             let x = din.slice(t * stride..t * stride + rows);
@@ -1071,6 +1075,7 @@ impl Ctx<'_> {
             let want = crate::gdn::step(&sh, &par, &mut href, &inputs[t * stride..t * stride + rows], eps)?;
             if t == 0 {
                 slot_ok = s.memcpy_dtov(&sa)? == h0;
+                stale += unwritten(&s.memcpy_dtov(&sb)?);
             }
             if [0, 9, 99, GDN_STEPS - 1].contains(&t) {
                 drift.push((t + 1, state_drift(&s.memcpy_dtov(&sb)?, &href)));
@@ -1098,14 +1103,16 @@ impl Ctx<'_> {
         // - "cancelled gate": h[0] = 1, q[0] = 1, a = -2^100, dt_bias = -1, A_log = 2^100. The FP32 sum
         //   a + dt_bias is -2^100, which A_log cancels to u = 0 (exp(g) = 0.368); with the -1 kept,
         //   u = -1 and exp(g) = 0.692.
-        // - "-inf gate input": h[0] = 1, q[0] = 1, a = -inf: softplus = 0, so exp(g) = 1 and the state
-        //   is unchanged, as in the fork; a two-sum without the infinity guard gives NaN.
+        // - "-inf gate input": h[0] = 1, q[0] = k[0] = 1, a = -inf: softplus = 0, so exp(g) = 1 (no
+        //   decay, as in the fork) while the delta update still runs: beta = 1/2 and v = 0 take h[0] to
+        //   1 - k.k / 2, about 0.5000005. A two-sum without the infinity guard gives NaN.
         let (dk, vh) = (sh.key_head_dim, sh.value_heads);
         let bf = crate::hc::f2bf;
         struct Edge<'a> { state: &'a dyn Fn(usize) -> f32, q: &'a [(usize, f64)], k: &'a [(usize, f64)], v: f64, a: f64, b: f64, a_log: f64, dt: f64 }
         let base = Edge { state: &|_| 0.0, q: &[], k: &[], v: 0.0, a: 0.0, b: 0.0, a_log: 0.0, dt: 0.0 };
-        // (output error, state drift, source slot untouched): into a second slot, then in place.
-        let edge = |c: Edge| -> Result<(f64, f64, bool)> {
+        // (output error, state drift, source slot untouched, second-slot elements left unwritten): into
+        // a second slot that starts as the sentinel, then in place; y starts as BF16 NaN each time.
+        let edge = |c: Edge| -> Result<(f64, f64, bool, usize)> {
             let mut x = vec![0u16; stride];
             for kh in 0..sh.key_heads {
                 c.q.iter().for_each(|&(j, v)| x[kh * dk + j] = bf(v));
@@ -1119,22 +1126,26 @@ impl Ctx<'_> {
             let mut hr: Vec<f64> = h0.iter().map(|&v| v as f64).collect();
             let want = crate::gdn::step(&sh, &pz, &mut hr, &x[..rows], eps)?;
             let (dx, dal0, ddt0, dnw1) = (s.memcpy_stod(&x)?, s.memcpy_stod(&pz.a_log)?, s.memcpy_stod(&pz.dt_bias)?, s.memcpy_stod(&pz.norm)?);
-            let (st, st2) = (s.memcpy_stod(&h0)?, s.alloc_zeros::<f32>(sl)?);
+            let (st, st2) = (s.memcpy_stod(&h0)?, s.memcpy_stod(&sentinel(sl))?);
             let (p, p2) = (st.device_ptr(&s).0, st2.device_ptr(&s).0);
-            let (mut yerr, mut drift) = (0f64, 0f64);
+            let (mut yerr, mut drift, mut stale) = (0f64, 0f64, 0usize);
             for dst in [p2, p] {
-                let mut y = s.alloc_zeros::<u16>(vd)?;
+                let mut y = s.memcpy_stod(&vec![0xffffu16; vd])?;
                 unsafe { s.launch_builder(f).arg(&dx).arg(&dal0).arg(&ddt0).arg(&dnw1).arg(&p).arg(&dst).arg(&mut y).launch(cfg(k.grid, k.block, k.dyn_smem))? };
                 let e = max_err(&to_f32(&s.memcpy_dtov(&y)?), &want.y);
-                let d = state_drift(&s.memcpy_dtov(if dst == p2 { &st2 } else { &st })?, &hr);
+                let h = s.memcpy_dtov(if dst == p2 { &st2 } else { &st })?;
+                let d = state_drift(&h, &hr);
                 // A NaN on either side counts (f64::max would drop it).
                 yerr = if e.is_nan() || yerr.is_nan() { f64::NAN } else { yerr.max(e) };
                 drift = if d.is_nan() || drift.is_nan() { f64::NAN } else { drift.max(d) };
-                if dst == p2 && s.memcpy_dtov(&st)? != h0 {
-                    return Ok((yerr, drift, false));
+                if dst == p2 {
+                    stale = unwritten(&h);
+                    if s.memcpy_dtov(&st)? != h0 {
+                        return Ok((yerr, drift, false, stale));
+                    }
                 }
             }
-            Ok((yerr, drift, true))
+            Ok((yerr, drift, true, stale))
         };
         let ones: Vec<(usize, f64)> = (0..dk).map(|j| (j, 1.0)).collect();
         let h1 = |j: usize| if j == 0 { 1f32 } else { 0.0 };
@@ -1148,15 +1159,20 @@ impl Ctx<'_> {
             ("huge gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -128.0, a_log: 128.0, ..base })?),
             ("huge gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], a: 2f64.powi(127), dt: 2f64.powi(127), a_log: -89.0, ..base })?),
             ("cancelled gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -(2f64.powi(100)), dt: -1.0, a_log: 2f64.powi(100), ..base })?),
-            ("-inf gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], a: f64::NEG_INFINITY, ..base })?),
+            ("-inf gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], k: &[(0, 1.0)], a: f64::NEG_INFINITY, ..base })?),
         ];
-        slot_ok &= edges.iter().all(|(_, (_, _, ok))| *ok);
-        let big_y = edges.iter().fold(0f64, |m, (_, (e, _, _))| if e.is_nan() { f64::INFINITY } else { m.max(*e) });
-        let samples: Vec<f64> = drift.iter().map(|d| d.1).chain(edges.iter().map(|(_, (_, d, _))| *d)).collect();
-        let err = crate::gdn::recurrence_err(yerr.max(big_y), &samples, slot_ok);
-        let mut case = format!("{} value heads, {GDN_STEPS} steps: output {yerr:.1e}, state drift {}; second slot {}; {}", d.value_heads,
-            drift.iter().map(|(t, e)| format!("{e:.1e} at {t}")).collect::<Vec<_>>().join(", "), if slot_ok { "ok" } else { "WRONG" },
-            edges.iter().map(|(n, (y, dr, _))| format!("{n}: output {y:.1e}, drift {dr:.1e}")).collect::<Vec<_>>().join("; "));
+        let untouched = slot_ok && edges.iter().all(|(_, (_, _, ok, _))| *ok);
+        stale += edges.iter().map(|(_, (_, _, _, n))| n).sum::<usize>();
+        let big_y = edges.iter().fold(0f64, |m, (_, (e, _, _, _))| if e.is_nan() { f64::INFINITY } else { m.max(*e) });
+        let samples: Vec<f64> = drift.iter().map(|d| d.1).chain(edges.iter().map(|(_, (_, d, _, _))| *d)).collect();
+        let err = crate::gdn::recurrence_err(yerr.max(big_y), &samples, untouched && stale == 0);
+        let slot = match (untouched, stale) {
+            (true, 0) => "ok".to_string(),
+            (u, n) => format!("WRONG ({}{n} elements left unwritten)", if u { "" } else { "source written, " }),
+        };
+        let mut case = format!("{} value heads, {GDN_STEPS} steps: output {yerr:.1e}, state drift {}; second slot {slot}; {}", d.value_heads,
+            drift.iter().map(|(t, e)| format!("{e:.1e} at {t}")).collect::<Vec<_>>().join(", "),
+            edges.iter().map(|(n, (y, dr, _, _))| format!("{n}: output {y:.1e}, drift {dr:.1e}")).collect::<Vec<_>>().join("; "));
         let bytes = 2.0 * d.state_bytes as f64;
         let us = if self.o.bench {
             let copies = crate::mx8::bench_copies(d.state_bytes as usize, self.p.target.l2_bytes as usize);

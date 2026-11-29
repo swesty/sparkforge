@@ -99,20 +99,31 @@ pub fn recurrence_err(output: f64, drift: &[f64], source_untouched: bool) -> f64
     std::iter::once(output).chain(drift.iter().copied()).fold(0.0, |a: f64, e| if e.is_nan() { f64::INFINITY } else { a.max(e) })
 }
 
+/// The bits a separate destination state starts as in `verify`: a quiet NaN whose payload no
+/// arithmetic produces (CUDA's canonical NaN is 0x7fffffff), so an element the kernel does not store
+/// is counted rather than mistaken for a stored 0.
+pub const SENTINEL: u32 = 0x7fc0_dead;
+
+/// How many elements of a destination state still hold `SENTINEL`, that is, were not stored.
+pub fn unwritten(state: &[f32]) -> usize {
+    state.iter().filter(|x| x.to_bits() == SENTINEL).count()
+}
+
 /// exp(g) for g = -exp(A_log) softplus(a + dt_bias) (softplus linear above 20), in f64 without
 /// overflow or cancellation, as the kernel computes it: exp(-exp(u)), u = A_log + log softplus(x),
 /// with x = a + dt_bias held exactly as 2 (s + t). The halves cannot overflow, and the two-sum keeps
 /// what the rounded sum drops (f64 cannot hold, say, -2^100 - 1, and losing the -1 changes u when
 /// A_log = 2^100). log softplus(x) is log x = log s + ln 2 above 20 and x - e^x / 2 below -20 (error
-/// below e^2x). An infinite x has no low part: a = -inf gives 1 and a = +inf gives 0.
+/// below e^2x), the side decided from the exact x: s = 10 with t > 0 is above 20, s = -10 with t < 0
+/// below -20. An infinite x has no low part: a = -inf gives 1 and a = +inf gives 0.
 pub fn decay(a_log: f64, a: f64, dt_bias: f64) -> f64 {
     let (ha, hd) = (a / 2.0, dt_bias / 2.0);
     let s = ha + hd;
     let b = s - ha;
     let t = if s.is_finite() { (ha - (s - b)) + (hd - b) } else { 0.0 };
-    let u = if s > 10.0 {
+    let u = if s > 10.0 || (s == 10.0 && t > 0.0) {
         a_log + (s.ln() + std::f64::consts::LN_2)
-    } else if s < -10.0 {
+    } else if s < -10.0 || (s == -10.0 && t < 0.0) {
         2f64.mul_add(s, a_log) + (2.0 * t - (2.0 * s).exp() / 2.0)
     } else {
         a_log + (2.0 * (s + t)).exp().ln_1p().ln()
