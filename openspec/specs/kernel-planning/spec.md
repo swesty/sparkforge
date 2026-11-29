@@ -564,6 +564,14 @@ A mixed layer SHALL be `MixedFused` when hidden and the expert width are multipl
 - **WHEN** Flash Next is planned with expert width 4,704 for a target with 9,360 B per block (the router's need)
 - **THEN** there is no `moe_layer`, a note says the composed layer needs 9,408 B for `gemv_shared_down`, and with 9,408 B per block the layer is `Composed` with all seven kernels within the limit
 
+### Requirement: MoE shared-memory needs do not wrap
+
+The MoE layer planner SHALL compute each kernel's shared memory per block in 64 bits, so a need of 2^32 bytes or more is rejected with a note rather than wrapped.
+
+#### Scenario: BF16 fused past u32
+- **WHEN** Qwen3-30B-A3B is planned with top-k 32 and expert width 2^26, so `moe_down` stages 2^32 bytes
+- **THEN** there is no `moe_layer` and a note says the BF16 fused layer needs 4,294,967,296 B for `moe_down`
+
 ### Requirement: Gated DeltaNet layers run as two kernels
 
 A hybrid plan SHALL include a Gated DeltaNet plan when its shapes fit the kernels: a key head of 128, a value head a multiple of 16 of at most 256, conv kernel 4, value heads a multiple of key heads, and a generated fused MXFP8 `gdn_in_proj`. The plan SHALL put the conv in that GEMV's epilogue and give `gdn_recurrence` one CTA of 16 warps per value head. Otherwise those ops SHALL stay `planned`.

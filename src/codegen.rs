@@ -1047,8 +1047,8 @@ static_assert((GU_SPLITS - 1) * GU_KTPS < GU_KT && GU_SPLITS * GU_KTPS >= GU_KT,
 static_assert((DN_SPLITS - 1) * DN_KTPS < DN_KT && DN_SPLITS * DN_KTPS >= DN_KT, "every down split holds K tiles");
 // bf16(silu(g) * u) = bf16(g * u * sigmoid(g)) with the sigmoid in its stable form: e = exp(-|g|)
 // never overflows, so a very negative g keeps its finite tail (g = -96, u = 2^20 gives about -2.0e-34,
-// where g / (1 + exp(-g)) * u is -0). In f64 for the shared expert's f64 sums, which may be past the
-// f32 range.
+// where g / (1 + exp(-g)) * u is -0). In f64 for the shared expert's f64 sums, never narrowed: one
+// may be past the f32 range, or below it while the product is not (g = 2^-150, u = 2^90 gives 2^-61).
 __device__ __forceinline__ bf16 silu_mul_bf16(double g, double u) {
   const double e = exp(-fabs(g));
   return __double2bfloat16(g >= 0.0 ? g / (1.0 + e) * u : g * e / (1.0 + e) * u);
@@ -1089,9 +1089,8 @@ moe_mixed_gate_up(const uint4* __restrict__ W, const unsigned char* __restrict__
       const unsigned char* const sr[2] = {Ss + (size_t)v * (H / 32), Ss + (size_t)(I + v) * (H / 32)};
       double d[2];
       mx8_dot<2, H>(w, sr, xs, lane, d);
-      // In f32 while both sums are below 2^100 (always, for a real checkpoint), else in f64: they are
-      // never narrowed past the f32 range.
-      if (lane == 0) act[(size_t)TOPK * I + v] = fabs(d[0]) < 0x1p100 && fabs(d[1]) < 0x1p100 ? silu_mul_bf16((float)d[0], (float)d[1]) : silu_mul_bf16(d[0], d[1]);
+      // In f64 from the f64 sums: one lane per shared row, so the f64 exp costs nothing measurable.
+      if (lane == 0) act[(size_t)TOPK * I + v] = silu_mul_bf16(d[0], d[1]);
     } else if (v == I) {
       float dot = 0.f;
       for (int c = lane; c < H / 8; c += 32) {
@@ -1199,14 +1198,17 @@ moe_mixed_gate_up(const uint4* __restrict__ W, const unsigned char* __restrict__
 // F9 down with the combine, one decode row: out[h] = bf16(sum_{s<TOPK} w[s] * y_s[h] + sg * y_sh[h]),
 // where y_s is expert ids[s]'s down row h times act[s] (global scale column 2) and y_sh the shared
 // expert's down row h times act[TOPK]; neither is rounded. The routed sum is f32; y_sh stays f64
-// (`mx8_dot`'s sum), and is gated and added in f32 below 2^100 and in f64 otherwise, so a row past
-// the f32 range still gates to a finite output. Routed warp u < DN_UNITS: tile
-// nt = u % H_TILES, slot s = u / H_TILES % TOPK, split q = u / (H_TILES * TOPK), publishes its 64
-// partial rows. Shared CTA c (after the routed CTAs) computes rows 8c .. 8c + 7, one per warp, with
-// every slot's shared activation staged in shared memory, and arrives once for its tile. The last
-// of a tile's DN_ARRIVALS arrivals sums its rows in a fixed order (slots in order, each slot's
-// splits in order, then the shared row: bitwise reproducible), writes them and resets the tile's
-// counter for the next launch. No arrival waits for another, so the grid needs no co-residency.
+// (`mx8_dot`'s sum) and is gated and added to it in f64, rounded once to BF16: a row past the f32
+// range still gates to a finite output, and a close cancellation keeps its residual (routed -0.5,
+// gate 0.5, y_sh 1 + 2^-25 gives 2^-26). With sg = 0 the output is the routed sum alone and y_sh is
+// not read, so a non-finite shared row (an overflowing shared activation) cannot make it NaN.
+// Routed warp u < DN_UNITS: tile nt = u % H_TILES, slot s = u / H_TILES % TOPK, split
+// q = u / (H_TILES * TOPK), publishes its 64 partial rows. Shared CTA c (after the routed CTAs)
+// computes rows 8c .. 8c + 7, one per warp, with every slot's shared activation staged in shared
+// memory, and arrives once for its tile. The last of a tile's DN_ARRIVALS arrivals sums its rows in
+// a fixed order (slots in order, each slot's splits in order, then the shared row: bitwise
+// reproducible), writes them and resets the tile's counter for the next launch. No arrival waits
+// for another, so the grid needs no co-residency.
 extern "C" __global__ void __launch_bounds__(moe_mixed_ns::THREADS)
 moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
                const int* __restrict__ ids, const float* __restrict__ weights, const bf16* __restrict__ act,
@@ -1300,8 +1302,7 @@ moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF
       for (int q = 0; q < DN_SPLITS; ++q) y += __ldcg(partial + ((size_t)s * DN_SPLITS + q) * H + r);
       total += __ldg(weights + s) * y;
     }
-    const double ysh = __ldcg(shared_rows + r);
-    out[r] = fabs(ysh) < 0x1p100 ? __float2bfloat16(total + gate * (float)ysh) : __double2bfloat16((double)total + (double)gate * ysh);
+    out[r] = gate == 0.f ? __float2bfloat16(total) : __double2bfloat16(fma((double)gate, __ldcg(shared_rows + r), (double)total));
   }
   if (lane == 0) *cnt = 0u;
 }

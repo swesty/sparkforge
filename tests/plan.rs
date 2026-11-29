@@ -627,3 +627,18 @@ fn a_timed_moe_layer_replaces_the_per_expert_kernels_in_the_token_estimate() {
     let after = token_estimate_us(&p, &fused).unwrap();
     assert!((after - (48.0 * (attn + 300.0) + 1.0 + 600.0)).abs() < 1e-6, "{after}");
 }
+
+#[test]
+fn a_bf16_fused_layer_whose_down_staging_passes_u32_is_rejected() {
+    // moe_down stages every slot's activation, 2 x top-k x width bytes: top-k 32 and width 2^26
+    // make exactly 2^32, which a u32 product wraps to 0.
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3-30b-a3b.json").unwrap()).unwrap();
+    v["moe_intermediate_size"] = (1u64 << 26).into();
+    v["num_experts_per_tok"] = 32.into();
+    let s = ModelSpec::from_json(&v.to_string(), None).unwrap();
+    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    assert!(p.moe_router.is_some(), "the router still fits");
+    assert!(p.moe_layer.is_none(), "no layer whose moe_down cannot launch");
+    assert!(p.notes.iter().any(|n| n.contains("BF16 fused MoE layer needs 4294967296 B") && n.contains("moe_down")), "{:?}", p.notes);
+    assert!(!codegen::generate(&p).kernels.iter().any(|k| k.entry == "moe_down"));
+}
