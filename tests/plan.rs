@@ -642,3 +642,18 @@ fn a_bf16_fused_layer_whose_down_staging_passes_u32_is_rejected() {
     assert!(p.notes.iter().any(|n| n.contains("BF16 fused MoE layer needs 4294967296 B") && n.contains("moe_down")), "{:?}", p.notes);
     assert!(!codegen::generate(&p).kernels.iter().any(|k| k.entry == "moe_down"));
 }
+
+#[test]
+fn a_bf16_fused_layer_is_planned_only_while_moe_down_fits_a_block() {
+    // moe_down stages top-k x width bf16 activations: 2 x 8 x 768 = 12,288 B for Qwen3-30B-A3B
+    // (moe_gate_up stages 4,096 B of x, and the router 5,256 B).
+    let s = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3-30b-a3b.json").unwrap(), None).unwrap();
+    let at = |limit: u32| plan::build(&s, &sparkforge::target::Target { smem_per_block_optin: limit, ..GB10 }, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    let p = at(12288);
+    assert_eq!(p.moe_layer.as_ref().map(|l| l.path), Some(plan::MoePath::Bf16Fused));
+    assert!(codegen::generate(&p).kernels.iter().any(|k| k.entry == "moe_down" && k.dyn_smem == 12288));
+    let p = at(12287);
+    assert!(p.moe_router.is_some() && p.moe_layer.is_none());
+    assert!(p.notes.iter().any(|n| n.contains("BF16 fused MoE layer needs 12288 B of shared memory per block for moe_down, above the 12287 B")), "{:?}", p.notes);
+    assert!(!codegen::generate(&p).kernels.iter().any(|k| k.entry == "moe_down"));
+}

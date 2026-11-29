@@ -953,8 +953,10 @@ moe_gate_up(const bf16* __restrict__ Wgu, const int* __restrict__ ids, const bf1
 }
 
 // Grouped BF16 down with the weighted combine, one decode row: y[h] = bf16(sum_s w[s] *
-// (Wd[e_s][h] . act[s])) over the TOPK slots in order, f32 throughout. Wd is [E][H][I]. One warp
-// per output row; every slot's activation staged in shared memory.
+// (Wd[e_s][h] . act[s])) over the TOPK slots in order, f32 throughout. Each slot's dot is reduced
+// across the warp before it is weighted and added, so lane partials that cancel within one slot
+// cannot swallow another slot's contribution. Wd is [E][H][I]. One warp per output row; every
+// slot's activation staged in shared memory.
 extern "C" __global__ void __launch_bounds__(moe_bf16_ns::THREADS)
 moe_down(const bf16* __restrict__ Wd, const int* __restrict__ ids, const float* __restrict__ weights,
          const bf16* __restrict__ act, bf16* __restrict__ y) {
@@ -965,7 +967,7 @@ moe_down(const bf16* __restrict__ Wd, const int* __restrict__ ids, const float* 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int h = blockIdx.x * WARPS + warp;
   if (h >= H) return;
-  float total = 0.f;  // this lane's share of the weighted sum
+  float total = 0.f;  // the weighted sum so far, the same on every lane
   for (int s = 0; s < TOPK; ++s) {
     const uint4* w = reinterpret_cast<const uint4*>(Wd + ((size_t)__ldg(ids + s) * H + h) * I);
     const uint4* a = as + s * (I / 8);
@@ -978,9 +980,8 @@ moe_down(const bf16* __restrict__ Wd, const int* __restrict__ ids, const float* 
 #pragma unroll
       for (int j = 0; j < 8; ++j) acc += wf[j] * af[j];
     }
-    total += __ldg(weights + s) * acc;
+    total += __ldg(weights + s) * warp_sum(acc);
   }
-  total = warp_sum(total);
   if (lane == 0) y[h] = __float2bfloat16(total);
 }
 "#;
@@ -2395,15 +2396,16 @@ pub fn generate(p: &Plan) -> Generated {
                 }
                 if o.name == "moe_route_topk" {
                     // The composed layer's activation and combine kernels, or the F9 layer's two
-                    // kernels, take this op's place.
+                    // kernels, take this op's place. With no layer the op falls through and is
+                    // listed as planned, like any other op without a kernel.
                     if let Some(l) = p.moe_layer.as_ref().filter(|l| l.path != crate::plan::MoePath::Bf16Fused) {
                         if l.path == crate::plan::MoePath::MixedFused {
                             if !std::mem::replace(&mut helpers, true) { src += FP4_HELPERS; }
                             if !std::mem::replace(&mut mx8_helpers, true) { src += MX8_HELPERS; }
                         }
                         moe_layer_kernels(l, &mut src, &mut kernels);
+                        continue;
                     }
-                    continue;
                 }
             }
             let gemv = p.gemv.iter().find(|g| g.linear == o.name);
