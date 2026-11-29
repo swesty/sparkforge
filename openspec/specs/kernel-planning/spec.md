@@ -500,6 +500,10 @@ A hybrid plan SHALL carry `qsa_indexer`: index heads, head dim, compress ratio, 
 - **WHEN** Flash Next is planned for a target with 16 KiB per block, or with 24 index heads (50,196 B) on GB10
 - **THEN** the plan has no `qsa_indexer`, a note gives the bytes and the limit, and both indexer kernels stay planned
 
+#### Scenario: Dimensions past u64
+- **WHEN** the select kernel's shared memory is computed for 2^31 index heads of dim 2^31
+- **THEN** it is 2^64 + 37,908 B in debug and release builds, with no panic, and over the limit
+
 ### Requirement: MoE models carry a router plan and a layer plan
 
 An MoE plan SHALL carry `moe_router` when its router is a BF16 linear, hidden is a multiple of 8, there are 2 to 1,024 experts and top-k is at most 32: one warp per expert, ceil(experts / 8) CTAs. With it, `moe_layer` SHALL be `Bf16Fused` for BF16 routed experts without a shared expert, `MixedFused` or `Composed` for grouped NVFP4 routed GEMVs with MXFP8 shared GEMVs of the routed width and a BF16 one-row shared gate, and absent otherwise.

@@ -1286,7 +1286,12 @@ fn the_indexer_stays_planned_when_its_select_kernel_does_not_fit_shared_memory()
     assert!(p.qsa_indexer.is_none(), "{:?}", p.qsa_indexer);
     // 8,388,608 heads put the query term at exactly 2^32 bytes: summed in u64 it can't wrap to
     // 37,908 B (under the limit) or panic, and the note gives the true size.
-    assert_eq!(plan::qsa_select_smem_bytes(8_388_608, 128, 512), (1u64 << 32) + 37_908);
+    assert_eq!(plan::qsa_select_smem_bytes(8_388_608, 128, 512), (1u128 << 32) + 37_908);
+    // 2^31 heads of dim 2^31 put the query term at 2^64 bytes, past u64: in u128 it neither panics
+    // (debug) nor wraps to 37,908 B (release), and stays over the limit.
+    let huge = plan::qsa_select_smem_bytes(1 << 31, 1 << 31, 512);
+    assert_eq!(huge, (1u128 << 64) + 37_908);
+    assert!(huge > u128::from(plan::STATIC_SMEM_LIMIT));
     v["text_config"]["indexer_n_heads"] = json!(8_388_608);
     let p = plan_of(&spec_of(&v).unwrap());
     assert!(p.qsa_indexer.is_none(), "{:?}", p.qsa_indexer);

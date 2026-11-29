@@ -176,11 +176,11 @@ pub const STATIC_SMEM_LIMIT: u32 = 48 * 1024;
 /// Static shared memory of `qsa_index_select` (kernel-codegen `QSA_INDEXER`), from its declarations:
 /// the query `qs[heads * head_dim]` (f32), the candidate keys `keys[CAND = 4096]` (u64), the window
 /// `win[]` (u64, the group budget rounded up to a power of two, at least 64), `hist[256]` (u32),
-/// `info[4]` (u32) and `last` (i32). In u64, so no config's head count or budget can wrap it below
-/// the limit it is checked against.
-pub fn qsa_select_smem_bytes(heads: u32, head_dim: u32, group_budget: u32) -> u64 {
-    let win = (group_budget as u64).next_power_of_two().max(64);
-    heads as u64 * head_dim as u64 * 4 + 4096 * 8 + win * 8 + 256 * 4 + 4 * 4 + 4
+/// `info[4]` (u32) and `last` (i32). In u128, which holds every u32 head count, head dim and budget
+/// exactly (at most about 2^66 B), so no config can wrap it below the limit it is checked against.
+pub fn qsa_select_smem_bytes(heads: u32, head_dim: u32, group_budget: u32) -> u128 {
+    let win = u128::from(group_budget).next_power_of_two().max(64);
+    u128::from(heads) * u128::from(head_dim) * 4 + 4096 * 8 + win * 8 + 256 * 4 + 4 * 4 + 4
 }
 
 /// The Gated DeltaNet decode kernels of a hybrid model (kernel-planning "Gated DeltaNet layers run
@@ -1428,7 +1428,7 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     }
     if let Some(h) = &m.hybrid {
         let q = &h.qsa;
-        let (smem, limit) = (qsa_select_smem_bytes(q.indexer_heads, q.indexer_head_dim, q.budget / q.compress_ratio.max(1)), STATIC_SMEM_LIMIT.min(t.smem_per_block_optin) as u64);
+        let (smem, limit) = (qsa_select_smem_bytes(q.indexer_heads, q.indexer_head_dim, q.budget / q.compress_ratio.max(1)), u128::from(STATIC_SMEM_LIMIT.min(t.smem_per_block_optin)));
         if smem > limit {
             notes.push(format!("qsa_index_select needs {smem} B of static shared memory, above the {limit} B per-block limit; the QSA indexer stays planned"));
         }
@@ -1500,7 +1500,7 @@ pub fn plan_qsa_indexer(m: &ModelSpec, h: &Hybrid, t: &Target) -> Option<QsaInde
         && q.budget.is_multiple_of(q.compress_ratio) && (1..=1024).contains(&group_budget)
         && rotary_dim.is_multiple_of(2) && (2..=q.indexer_head_dim).contains(&rotary_dim) && m.max_pos >= q.compress_ratio;
     let select_smem_bytes = qsa_select_smem_bytes(q.indexer_heads, q.indexer_head_dim, group_budget);
-    let ok = ok && select_smem_bytes <= STATIC_SMEM_LIMIT.min(t.smem_per_block_optin) as u64;
+    let ok = ok && select_smem_bytes <= u128::from(STATIC_SMEM_LIMIT.min(t.smem_per_block_optin));
     ok.then(|| QsaIndexerPlan {
         heads: q.indexer_heads,
         head_dim: q.indexer_head_dim,

@@ -1530,8 +1530,8 @@ impl Ctx<'_> {
     /// of, checked again on the final scores, so the lower-id rule decides which tied groups get the
     /// slots. The counter must be 0 after every launch, and a second launch over an output filled
     /// with a sentinel must write the same selection. With `--bench`, microseconds per launch,
-    /// rotating through copies of the keys that don't fit in L2, from a sentinel output; after
-    /// timing the counter must be 0 and the output the selection.
+    /// rotating through copies of the keys and per-launch output slots that don't fit in L2; after
+    /// timing the counter must be 0 and every launch's slot the selection.
     fn qsa_indexer(&mut self) -> Result<()> {
         use crate::qsa;
         let Some(qi) = self.p.qsa_indexer.clone() else { return Ok(()) };
@@ -1708,38 +1708,47 @@ impl Ctx<'_> {
             let reference = qsa::scores(&q, &keys, d);
             let err = if e > 0 { max_err_scaled(&gscores, &reference) } else { 0.0 };
             // Timed over enough copies of the compressed keys that they can't stay in the 24 MB L2
-            // (decode reads every layer's cache from DRAM). The output starts as a sentinel, and
-            // after timing (outside the timed region) the counter must be 0 and the output the
-            // selection: a timed launch that leaves the counter dirty makes every later one skip
-            // the selection.
+            // (decode reads every layer's cache from DRAM). Every launch, the three warm-up launches
+            // included, writes its own output slot, each a sentinel first, so the bytes one launch
+            // touches are its keys and its slot, and the copies rotate 3 x L2 of both. After timing
+            // (outside the timed region) the counter must be 0, and every slot the selection: a
+            // launch that skips its write leaves its sentinel, and a timed launch that leaves the
+            // counter dirty makes every later one skip the selection.
+            let (mut us, mut timed_ok, mut wrong) = (None, true, None);
             if self.o.bench {
-                s.memcpy_htod(&vec![i32::MIN + 7; width], &mut dsel)?;
-            }
-            let us = if self.o.bench && e > 0 {
                 let bytes = e * d * 2;
-                let copies = (3 * self.p.target.l2_bytes as usize).div_ceil(bytes).max(1);
-                let mut big = s.alloc_zeros::<u16>(copies * e * d)?;
-                for c in 0..copies {
-                    s.memcpy_dtod(&comp.slice(..e * d), &mut big.slice_mut(c * e * d..(c + 1) * e * d))?;
-                }
-                Some(time_us(&s, 20.max(copies as u32), |i| {
+                let copies = if e > 0 { (3 * self.p.target.l2_bytes as usize).div_ceil(bytes + width * 4).max(1) } else { 1 };
+                let iters = 20.max(copies);
+                let mut outs = s.memcpy_stod(&vec![i32::MIN + 7; (iters + 3) * width])?;
+                let big = if e > 0 {
+                    let mut big = s.alloc_zeros::<u16>(copies * e * d)?;
+                    for c in 0..copies {
+                        s.memcpy_dtod(&comp.slice(..e * d), &mut big.slice_mut(c * e * d..(c + 1) * e * d))?;
+                    }
+                    Some(big)
+                } else { None };
+                let mut n = 0usize;
+                us = Some(time_us(&s, iters as u32, |i| {
                     let c = i as usize % copies;
-                    let keys_c = big.slice(c * e * d..(c + 1) * e * d);
+                    let keys_c = match &big { Some(b) => b.slice(c * e * d..(c + 1) * e * d), None => comp.slice(..) };
+                    let mut out = outs.slice_mut(n * width..(n + 1) * width);
+                    n += 1;
                     unsafe {
-                        s.launch_builder(fs).arg(&dq).arg(&keys_c).arg(&dpos).arg(&mut dscores).arg(&mut counter).arg(&mut dsel)
+                        s.launch_builder(fs).arg(&dq).arg(&keys_c).arg(&dpos).arg(&mut dscores).arg(&mut counter).arg(&mut out)
                             .launch(cfg(ks.grid, ks.block, 0))?
                     };
                     Ok(())
-                })?)
-            } else if self.o.bench {
-                Some(time_us(&s, 20, |_| launch(&mut dscores, &mut counter, &mut dsel))?)
-            } else { None };
-            let timed_ok = !self.o.bench || (s.memcpy_dtov(&counter)?[0] == 0 && s.memcpy_dtov(&dsel)? == want);
+                })?);
+                wrong = s.memcpy_dtov(&outs)?.chunks(width).position(|o| o != want.as_slice());
+                timed_ok = s.memcpy_dtov(&counter)?[0] == 0 && wrong.is_none();
+            }
             let exact = exact && timed_ok;
             let k = gb.min(e);
             let what = if exact { "selection exact" } else if !(reset1 && reset2) { "COUNTER NOT RESET" } else if !straddles { "CUTOFF TIE DOESN'T STRADDLE" }
-                else if first != sel { "SECOND LAUNCH DIFFERS" } else if sel != want { "SELECTION DIFFERS" } else { "TIMED LAUNCHES LEFT A WRONG COUNTER OR OUTPUT" };
-            self.push("qsa_index_select", format!("ctx {ctx}: {e} groups, {k} selected{planted}, {what}"), if exact { err } else { f64::INFINITY }, us, (e * d * 2) as f64);
+                else if first != sel { "SECOND LAUNCH DIFFERS" } else if sel != want { "SELECTION DIFFERS" } else if wrong.is_some() { "A TIMED LAUNCH LEFT ITS OUTPUT UNWRITTEN OR WRONG" }
+                else { "TIMED LAUNCHES LEFT THE COUNTER SET" };
+            let launches = match wrong { Some(w) => format!(" (launch {w}, counting the three warm-ups)"), None if self.o.bench => ", every launch's output checked".to_string(), None => String::new() };
+            self.push("qsa_index_select", format!("ctx {ctx}: {e} groups, {k} selected{planted}, {what}{launches}"), if exact { err } else { f64::INFINITY }, us, (e * d * 2) as f64);
         }
         Ok(())
     }
