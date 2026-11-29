@@ -1988,16 +1988,18 @@ impl Ctx<'_> {
                     let routed_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| gw[si] * dn_ref[si * h + hh]).sum::<f64>()).collect();
                     let er = max_err_scaled(&to_f32(&off_out), &routed_ref);
                     // Tails, against f64, from fixtures of one expert: every routed slot reads expert 0
-                    // (ids all 0), so no second full-size bank is placed. x is 1 at K 0, 2^-23 at K 32
-                    // and 2^50 at K 64; every other weight of the rows named here is 0.
+                    // (ids all 0), and the host copies hold expert 0 alone (`Operands::expert`), so
+                    // neither the device nor the host holds a second routed bank. x is 1 at K 0, 2^-23
+                    // at K 1 and 2^50 at K 2, inside one 64-wide hidden tile; every other weight of the
+                    // rows named here is 0.
                     //  - Gate/up, routed: expert 0's gate row 0 sums to -96 (code -6 at K 0, block scale
                     //    16, global scale 1) and its up row 0 to 2^20 (code +4, block scale 256, global
                     //    scale 1024), so each slot's act[s][0] must be bf16(silu(-96) x 2^20), about
                     //    -2.0e-34 (an f32 exp(96) makes it -0).
                     //  - Gate/up, shared: rows 0 and I likewise (E4M3 -6 at scale 2^4, 4 at 2^18); rows
-                    //    1 and I + 1 sum to 2^-150 (1 at K 32, scale 2^-127) and 2^90 (1 at K 64, scale
-                    //    2^40), rows 2 and I + 2 to 2^80 (1 at K 64, scale 2^30) and 2^-151 (0.5 at K 32,
-                    //    scale 2^-127). act[TOPK][1] must be BF16 2^-61 and act[TOPK][2] 2^-71: an f32
+                    //    1 and I + 1 sum to 2^-150 (1 at K 1, scale 2^-127) and 2^90 (1 at K 2, scale
+                    //    2^40), rows 2 and I + 2 to 2^80 (1 at K 2, scale 2^30) and 2^-151 (0.5 at K 1,
+                    //    scale 2^-127), each row's block 0 scale set for its one weight. act[TOPK][1] must be BF16 2^-61 and act[TOPK][2] 2^-71: an f32
                     //    gate or up makes either 0. The scale-2^-127 blocks take `mx8_dot`'s f64 path,
                     //    so the sums arrive exact.
                     //  - Down, gate 0.5: shared row 0 sums to 2^128 (E4M3 4 at scale 2^126, act 1), past
@@ -2009,14 +2011,14 @@ impl Ctx<'_> {
                     //  - Down, gate 0: the same with an infinite shared activation at K 0, so every
                     //    shared row is inf or NaN: the output must be the routed sums alone.
                     let (want, silu_tail, shared_small, tout, zout) = {
-                        anyhow::ensure!(h >= 128 && inter >= 64, "the tail fixtures need K 64 of x and K 32 of the activation");
-                        let one = |o: &fp4::Operands, f: &crate::plan::Fp4Gemv| -> Result<(CudaSlice<u8>, CudaSlice<u8>, CudaSlice<f32>)> {
+                        // F9 tiles are 64 wide, so x has K 2 and the activation K 32 (the down rows'
+                        // second scale block).
+                        anyhow::ensure!(h >= 64 && inter >= 64, "the tail fixtures need K 2 of x and K 32 of the activation");
+                        let one = |o: &fp4::Operands| -> Result<(CudaSlice<u8>, CudaSlice<u8>, CudaSlice<f32>)> {
                             let (w, sf) = o.packed()?;
-                            let (cb, sb, gst) = (o.n * o.k / 2, o.n * o.k / 16, (f.gscale_stride as usize).max(1));
-                            Ok((s.memcpy_stod(&w[..cb])?, s.memcpy_stod(&sf[..sb])?, s.memcpy_stod(&o.gscale[..gst])?))
+                            Ok((s.memcpy_stod(&w)?, s.memcpy_stod(&sf)?, s.memcpy_stod(&o.gscale)?))
                         };
-                        let gst = f1.gscale_stride as usize;
-                        let mut t1 = o1.clone();
+                        let mut t1 = o1.expert(&f1, 0);
                         for (row, code, scale) in [(0, 0x0fu8, 0x58u8), (inter, 0x06, 0x78)] {
                             t1.codes[row * (h / 2)..(row + 1) * (h / 2)].fill(0);
                             t1.codes[row * (h / 2)] = code;
@@ -2026,21 +2028,21 @@ impl Ctx<'_> {
                         t1.gscale[1] = 1024.0;
                         let mut tm1 = m1.clone();
                         let kb = h / 32;
-                        for (row, k0, byte, scale) in [(0, 0, 0xccu8, 131u8), (inter, 0, 0x48, 145), (1, 32, 0x38, 0), (inter + 1, 64, 0x38, 167),
-                                                        (2, 64, 0x38, 157), (inter + 2, 32, 0x30, 0)] {
+                        for (row, k0, byte, scale) in [(0, 0, 0xccu8, 131u8), (inter, 0, 0x48, 145), (1, 1, 0x38, 0), (inter + 1, 2, 0x38, 167),
+                                                        (2, 2, 0x38, 157), (inter + 2, 1, 0x30, 0)] {
                             tm1.w[row * h..(row + 1) * h].fill(0);
                             tm1.w[row * h + k0] = byte;
                             tm1.s[row * kb + k0 / 32] = scale;
                         }
                         let mut xt = vec![0u16; h];
-                        (xt[0], xt[32], xt[64]) = (f2bf(1.0), f2bf(2f32.powi(-23)), f2bf(2f32.powi(50)));
+                        (xt[0], xt[1], xt[2]) = (f2bf(1.0), f2bf(2f32.powi(-23)), f2bf(2f32.powi(50)));
                         let xtf = to_f64(&xt);
                         let tail_gu = t1.reference(&f1, &[0], &xtf)?;
                         let sh = tm1.reference(&xtf)?;
                         anyhow::ensure!(tail_gu[0] == -96.0 && tail_gu[inter] == 1048576.0 && sh[0] == -96.0 && sh[inter] == 1048576.0
                             && sh[1] == 2f64.powi(-150) && sh[inter + 1] == 2f64.powi(90) && sh[2] == 2f64.powi(80) && sh[inter + 2] == 2f64.powi(-151), "tail fixture sums");
                         let want = silu(-96.0, 1048576.0);
-                        let (tw1, tsf1, tgs1) = one(&t1, &f1)?;
+                        let (tw1, tsf1, tgs1) = one(&t1)?;
                         let ids0 = s.memcpy_stod(&vec![0i32; topk])?;
                         let (tmw1, tms1, dxt) = (s.memcpy_stod(&tm1.w)?, s.memcpy_stod(&tm1.s)?, s.memcpy_stod(&xt)?);
                         let (mut tact, mut tsg) = (s.alloc_zeros::<u16>(slots * inter)?, s.alloc_zeros::<f32>(1)?);
@@ -2049,14 +2051,14 @@ impl Ctx<'_> {
                         let silu_tail: Vec<f64> = (0..slots).map(|si| bf2f(tact[si * inter]) as f64).collect();
                         let shared_small = [(tact[topk * inter + 1], silu(sh[1], sh[inter + 1])), (tact[topk * inter + 2], silu(sh[2], sh[inter + 2]))];
                         // Down: one routed expert and the shared rows above.
-                        let mut t2 = o2.clone();
+                        let mut t2 = o2.expert(&f2, 0);
                         let (kh, ks) = (inter / 2, inter / 16);
                         t2.codes[..h * kh].fill(0);
                         for (row, code) in [(1, 0x09u8), (2, 0x0a)] {
                             t2.codes[row * kh] = code;
                             t2.scales[row * ks] = 0x38;
                         }
-                        t2.gscale[..gst].fill(1.0);
+                        t2.gscale.fill(1.0);
                         let mut tm2 = m2.clone();
                         let kb = inter / 32;
                         tm2.w.fill(0);
@@ -2071,7 +2073,7 @@ impl Ctx<'_> {
                         let shd = tm2.reference(&taf[topk * inter..])?;
                         anyhow::ensure!(routed[..3] == [0.0, -0.5, -1.0] && routed[3..].iter().all(|&v| v == 0.0)
                             && shd[..3] == [2f64.powi(128), 1.0 + 2f64.powi(-25), 2.0 + 2f64.powi(-24)] && shd[3..].iter().all(|&v| v == 0.0), "tail fixture rows");
-                        let (tw2, tsf2, tgs2) = one(&t2, &f2)?;
+                        let (tw2, tsf2, tgs2) = one(&t2)?;
                         let mut w0 = vec![0f32; topk];
                         w0[0] = 1.0;
                         let (tmw2, tms2, dta, half, dw0) = (s.memcpy_stod(&tm2.w)?, s.memcpy_stod(&tm2.s)?, s.memcpy_stod(&ta)?, s.memcpy_stod(&[0.5f32])?, s.memcpy_stod(&w0)?);

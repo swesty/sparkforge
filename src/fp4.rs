@@ -137,6 +137,14 @@ impl Operands {
         (o, x)
     }
 
+    /// Copy `e` alone as one-expert operands: its codes, scales and (grouped) global scales, without
+    /// copying the other copies. A dense GEMV's global scales are shared, so they are kept whole.
+    pub fn expert(&self, g: &Fp4Gemv, e: usize) -> Operands {
+        let (cb, sb, gst) = (self.n * self.k / 2, self.n * self.k / 16, g.gscale_stride as usize);
+        let gscale = if gst > 0 { self.gscale[e * gst..(e + 1) * gst].to_vec() } else { self.gscale.clone() };
+        Operands { n: self.n, k: self.k, experts: 1, codes: self.codes[e * cb..(e + 1) * cb].to_vec(), scales: self.scales[e * sb..(e + 1) * sb].to_vec(), gscale }
+    }
+
     /// The GPU operands: every copy's weights tile-packed and its scales as `(k/16, n)` S0E5M3, in
     /// copy order (the weight loader's grouped buffer layout).
     pub fn packed(&self) -> Result<(Vec<u8>, Vec<u8>)> {
