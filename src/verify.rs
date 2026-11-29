@@ -1628,7 +1628,8 @@ impl Ctx<'_> {
         route(&mut logits, &mut counter, &mut ids, &mut weights)?;
         let gids: Vec<usize> = s.memcpy_dtov(&ids)?.into_iter().map(|v| v as usize).collect();
         let gw: Vec<f64> = s.memcpy_dtov(&weights)?.into_iter().map(|v| v as f64).collect();
-        let silu = |g: f64, u: f64| g / (1.0 + (-g).exp()) * u;
+        // g * u * sigmoid(g) with the sigmoid in its stable form (exp(-|g|) never overflows).
+        let silu = |g: f64, u: f64| { let e = (-g.abs()).exp(); if g >= 0.0 { g * u / (1.0 + e) } else { g * u * e / (1.0 + e) } };
         match l.path {
             MoePath::Bf16Fused => {
                 let (Some((kg, fg)), Some((kd, fd))) = (kernel(self.g, self.e, "moe_gate_up"), kernel(self.g, self.e, "moe_down")) else { return Ok(()) };
@@ -1716,23 +1717,34 @@ impl Ctx<'_> {
                         part2: s.alloc_zeros((f.dn_workspace_bytes as usize).max(4))?, cnt2: s.alloc_zeros(words(f.dn_counter_bytes))? };
                     // With these operands the shared expert's output is far larger than the routed
                     // experts', so a whole-tensor error would hide routed mistakes: activations are
-                    // scored per slot group, and the output is also checked with the shared gate
-                    // driven to sigmoid 0 (g = -x: x . g is about -850, and __expf(850) is inf), where
-                    // it is the routed sum alone.
-                    let gate_off: Vec<u16> = x.iter().map(|&v| v ^ 0x8000).collect();
-                    let dgate_off = s.memcpy_stod(&gate_off)?;
-                    let layer_with = |b: &mut Mixed, dg: &CudaSlice<u16>| -> Result<()> {
-                        route(&mut b.logits, &mut b.counter, &mut b.ids, &mut b.weights)?;
-                        let (ka, kb) = (&k[0], &k[1]);
+                    // scored per slot group, and the output is also checked from a down launch whose
+                    // shared gate is an explicit 0 (its own `sg` buffer), where it is the routed sum
+                    // alone whatever x is.
+                    type Routed<'a> = (&'a CudaSlice<u8>, &'a CudaSlice<u8>, &'a CudaSlice<f32>);
+                    type Shared<'a> = (&'a CudaSlice<u8>, &'a CudaSlice<u8>);
+                    let gate_up = |r: Routed, ids: &CudaSlice<i32>, x: &CudaSlice<u16>, sh: Shared, act: &mut CudaSlice<u16>, sg: &mut CudaSlice<f32>,
+                                   part: &mut CudaSlice<u8>, cnt: &mut CudaSlice<u32>| -> Result<()> {
+                        let ka = &k[0];
                         unsafe {
-                            s.launch_builder(ka.1).arg(&w1).arg(&sf1).arg(&gs1).arg(&b.ids).arg(&dx).arg(&mw1).arg(&ms1).arg(dg).arg(&mut b.act).arg(&mut b.sg)
-                                .arg(&mut b.part1).arg(&mut b.cnt1).launch(cfg(ka.0.grid, ka.0.block, ka.0.dyn_smem))?;
-                            s.launch_builder(kb.1).arg(&w2).arg(&sf2).arg(&gs2).arg(&b.ids).arg(&b.weights).arg(&b.act).arg(&mw2).arg(&ms2).arg(&b.sg)
-                                .arg(&mut b.out).arg(&mut b.part2).arg(&mut b.cnt2).launch(cfg(kb.0.grid, kb.0.block, kb.0.dyn_smem))?;
+                            s.launch_builder(ka.1).arg(r.0).arg(r.1).arg(r.2).arg(ids).arg(x).arg(sh.0).arg(sh.1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
+                                .arg(&mut *part).arg(&mut *cnt).launch(cfg(ka.0.grid, ka.0.block, ka.0.dyn_smem))?;
                         }
                         Ok(())
                     };
-                    let layer = |b: &mut Mixed| layer_with(b, &dgate);
+                    let down = |r: Routed, ids: &CudaSlice<i32>, weights: &CudaSlice<f32>, act: &CudaSlice<u16>, sh: Shared, sg: &CudaSlice<f32>,
+                                out: &mut CudaSlice<u16>, part: &mut CudaSlice<u8>, cnt: &mut CudaSlice<u32>| -> Result<()> {
+                        let kb = &k[1];
+                        unsafe {
+                            s.launch_builder(kb.1).arg(r.0).arg(r.1).arg(r.2).arg(ids).arg(weights).arg(act).arg(sh.0).arg(sh.1).arg(sg)
+                                .arg(&mut *out).arg(&mut *part).arg(&mut *cnt).launch(cfg(kb.0.grid, kb.0.block, kb.0.dyn_smem))?;
+                        }
+                        Ok(())
+                    };
+                    let layer = |b: &mut Mixed| -> Result<()> {
+                        route(&mut b.logits, &mut b.counter, &mut b.ids, &mut b.weights)?;
+                        gate_up((&w1, &sf1, &gs1), &b.ids, &dx, (&mw1, &ms1), &mut b.act, &mut b.sg, &mut b.part1, &mut b.cnt1)?;
+                        down((&w2, &sf2, &gs2), &b.ids, &b.weights, &b.act, (&mw2, &ms2), &b.sg, &mut b.out, &mut b.part2, &mut b.cnt2)
+                    };
                     // Every counter must be back at 0 after a launch: the last arrival of each tile
                     // (or tile pair) resets its own, so a skipped reset shows here and in the next launch.
                     let counters_clear = |b: &Mixed| -> Result<bool> {
@@ -1763,12 +1775,6 @@ impl Ctx<'_> {
                     let (ra, sa) = (topk * inter, &to_f32(&raw_act));
                     let ea = max_err_scaled(&sa[..ra], &act_ref[..ra]).max(max_err_scaled(&sa[ra..], &act_ref[ra..]));
                     let (eo, es) = (max_err_scaled(&to_f32(&gout), &out_ref), (gsg - sig).abs() / sig.abs().max(1e-30));
-                    // Routed only: the same experts and activations, the shared gate at 0.
-                    layer_with(&mut b, &dgate_off)?;
-                    let (off_act, off_out, off_sg) = (s.memcpy_dtov(&b.act)?, s.memcpy_dtov(&b.out)?, s.memcpy_dtov(&b.sg)?[0]);
-                    clear &= counters_clear(&b)?;
-                    let routed_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| gw[si] * dn_ref[si * h + hh]).sum::<f64>()).collect();
-                    let er = if off_act == raw_act && off_sg == 0.0 { max_err_scaled(&to_f32(&off_out), &routed_ref) } else { f64::INFINITY };
                     // With --bench the output is set to sentinels first; after the timed launches
                     // (outside the timed region) the counters must be clear and the output the same.
                     let mut timed = true;
@@ -1778,12 +1784,82 @@ impl Ctx<'_> {
                         timed = counters_clear(&b)? && s.memcpy_dtov(&b.out)? == raw_out;
                         Some(t)
                     } else { None };
+                    // Routed only: the down launch alone over the same activations (b.act is the
+                    // repeat launch's, bitwise raw_act), with sg = 0 in its own buffer.
+                    let sg_off = s.alloc_zeros::<f32>(1)?;
+                    down((&w2, &sf2, &gs2), &b.ids, &b.weights, &b.act, (&mw2, &ms2), &sg_off, &mut b.out, &mut b.part2, &mut b.cnt2)?;
+                    let off_out = s.memcpy_dtov(&b.out)?;
+                    clear &= counters_clear(&b)?;
+                    let routed_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| gw[si] * dn_ref[si * h + hh]).sum::<f64>()).collect();
+                    let er = max_err_scaled(&to_f32(&off_out), &routed_ref);
+                    // Tails, against f64. Gate/up: every routed slot's gate row 0 sums to -96 (code -6
+                    // at K 0, block scale 16, global scale 1) and up row 0 to 2^20 (code +4, block scale
+                    // 256, global scale 1024), and the shared expert's rows 0 and I likewise (E4M3 -6 at
+                    // scale 2^4, 4 at 2^18), with x[0] = 1 and every other weight of those rows 0: each
+                    // act[*][0] must be bf16(silu(-96) x 2^20), about -2.0e-34 (an f32 exp(96) makes it
+                    // -0). Down: shared row 0 sums to 2^128 (E4M3 4 at scale 2^126, act 1), past f32;
+                    // with gate 0.5 and every routed activation 0, out[0] must be the finite BF16 2^127
+                    // and every other row (its K 0 weight zeroed) 0.
+                    // In a block, so the fixture's full-size expert copies (about 0.9 GB) are freed before timing.
+                    let (want, silu_tail, tout) = {
+                        let (kh, ks, gst) = (h / 2, h / 16, f1.gscale_stride as usize);
+                        let mut t1 = o1.clone();
+                        for j in 0..topk {
+                            for (row, code, scale) in [(0, 0x0fu8, 0x58u8), (inter, 0x06, 0x78)] {
+                                let r = j * t1.n + row;
+                                t1.codes[r * kh..(r + 1) * kh].fill(0);
+                                t1.codes[r * kh] = code;
+                                t1.scales[r * ks] = scale;
+                            }
+                            t1.gscale[j * gst] = 1.0;
+                            t1.gscale[j * gst + 1] = 1024.0;
+                        }
+                        let mut tm1 = m1.clone();
+                        for (row, byte, scale) in [(0, 0xccu8, 131u8), (inter, 0x48, 145)] {
+                            tm1.w[row * h..(row + 1) * h].fill(0);
+                            tm1.w[row * h] = byte;
+                            tm1.s[row * (h / 32)] = scale;
+                        }
+                        let mut xt = vec![0u16; h];
+                        xt[0] = f2bf(1.0);
+                        let xtf = to_f64(&xt);
+                        let mut tail_gu = t1.reference(&f1, &local, &xtf)?;
+                        tail_gu.extend(tm1.reference(&xtf)?);
+                        anyhow::ensure!((0..slots).all(|si| tail_gu[si * 2 * inter] == -96.0 && tail_gu[si * 2 * inter + inter] == 1048576.0), "tail fixture sums");
+                        let want = silu(-96.0, 1048576.0);
+                        let (tw1, tsf1, tgs1) = place(&t1, &f1)?;
+                        let (tmw1, tms1, dxt) = (s.memcpy_stod(&tm1.w)?, s.memcpy_stod(&tm1.s)?, s.memcpy_stod(&xt)?);
+                        let (mut tact, mut tsg) = (s.alloc_zeros::<u16>(slots * inter)?, s.alloc_zeros::<f32>(1)?);
+                        gate_up((&tw1, &tsf1, &tgs1), &b.ids, &dxt, (&tmw1, &tms1), &mut tact, &mut tsg, &mut b.part1, &mut b.cnt1)?;
+                        let tact = to_f64(&s.memcpy_dtov(&tact)?);
+                        let silu_tail: Vec<f64> = (0..slots).map(|si| tact[si * inter]).collect();
+                        let mut tm2 = m2.clone();
+                        tm2.w[..inter].fill(0);
+                        tm2.w[0] = 0x48;
+                        tm2.s[0] = 253;
+                        for r in 1..h { tm2.w[r * inter] = 0; }  // only act[TOPK][0] is nonzero: every other row sums to 0
+                        let mut ta = vec![0u16; slots * inter];
+                        ta[topk * inter] = f2bf(1.0);
+                        anyhow::ensure!(mx8::row_reference(&tm2.w[..inter], &tm2.s[..inter / 32], &to_f64(&ta[topk * inter..])) == 2f64.powi(128), "tail fixture row");
+                        let (tmw2, tms2, dta, half) = (s.memcpy_stod(&tm2.w)?, s.memcpy_stod(&tm2.s)?, s.memcpy_stod(&ta)?, s.memcpy_stod(&[0.5f32])?);
+                        let mut tout = s.alloc_zeros::<u16>(h)?;
+                        down((&w2, &sf2, &gs2), &b.ids, &b.weights, &dta, (&tmw2, &tms2), &half, &mut tout, &mut b.part2, &mut b.cnt2)?;
+                        let tout = s.memcpy_dtov(&tout)?;
+                        clear &= counters_clear(&b)?;
+                        (want, silu_tail, tout)
+                    };
+                    let silu_ok = silu_tail.iter().all(|&v| v != 0.0 && ((v - want) / want).abs() <= 1.0 / 256.0);
+                    let range_ok = tout[0] == 0x7f00 && tout[1..].iter().all(|&v| v & 0x7fff == 0);
+                    let tails = silu_ok && range_ok;
+                    // The slot furthest from f64, for the report.
+                    let silu_worst = silu_tail.iter().copied().max_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs())).unwrap_or(f64::NAN);
                     let bytes = topk * (o1.n * o1.k * 9 / 16 + o2.n * o2.k * 9 / 16) + m1.w.len() + m1.s.len() + m2.w.len() + m2.s.len() + e * h * 2 + h * 2;
-                    let ok = repeat && clear && timed;
+                    let ok = repeat && clear && timed && tails;
                     let flags = if !repeat { "REPEAT LAUNCH DIFFERS" } else if !clear { "COUNTER NOT RESET" } else if !timed { "TIMED LAUNCHES LEFT A WRONG COUNTER OR OUTPUT" }
-                        else { "repeat bitwise, counters reset" };
-                    self.push("moe layer", format!("F9 mixed, experts {gids:?}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), {flags}, 3 launches \
-                        (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits)", f.gu_routed_ctas, f.gu_shared_ctas, f.gu_splits, f.dn_routed_ctas, f.dn_shared_ctas, f.dn_splits),
+                        else if !silu_ok { "SILU TAIL LOST" } else if !range_ok { "SHARED ROW RANGE LOST" } else { "repeat bitwise, counters reset" };
+                    self.push("moe layer", format!("F9 mixed, experts {gids:?}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), \
+                        tails silu(-96) x 2^20 {:.3e} (f64 {want:.3e}), 0.5 x 2^128 -> {:e}, {flags}, 3 launches \
+                        (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits)", silu_worst, bf2f(tout[0]), f.gu_routed_ctas, f.gu_shared_ctas, f.gu_splits, f.dn_routed_ctas, f.dn_shared_ctas, f.dn_splits),
                         if ok { ea.max(eo).max(es).max(er) } else { f64::INFINITY }, us, bytes as f64);
                     return Ok(());
                 }

@@ -235,8 +235,8 @@ pub struct MoeMixedPlan {
     /// (`topk x inter/64`, 0 with one split).
     pub gu_workspace_bytes: u64,
     pub gu_counter_bytes: u64,
-    /// f32 down partials (`(topk x splits + 1) x hidden`, the shared rows last) and u32 counters
-    /// (`hidden/64`).
+    /// Down partials: f32 routed (`topk x splits x hidden`), then the shared rows as f64 (`hidden`,
+    /// so a row sum past the f32 range survives the gate), and u32 counters (`hidden/64`).
     pub dn_workspace_bytes: u64,
     pub dn_counter_bytes: u64,
 }
@@ -271,7 +271,7 @@ pub fn plan_moe_mixed(topk: u32, hidden: u32, inter: u32, t: &Target) -> MoeMixe
         dn_routed_ctas: (dn_splits * topk * h_tiles).div_ceil(warps),
         dn_shared_ctas: hidden / warps,
         gu_workspace_bytes, gu_counter_bytes,
-        dn_workspace_bytes: (topk as u64 * dn_splits as u64 + 1) * hidden as u64 * 4,
+        dn_workspace_bytes: topk as u64 * dn_splits as u64 * hidden as u64 * 4 + hidden as u64 * 8,
         dn_counter_bytes: h_tiles as u64 * 4,
     }
 }
@@ -297,8 +297,9 @@ pub struct MoeLayerPlan {
 /// fuse into two launches; NVFP4 routed experts with an MXFP8 shared expert of the same width (and
 /// its BF16 one-row gate) fuse into two launches (F9) when that width and hidden are whole 64-row
 /// tiles and the staged activation fits a block's shared memory, and otherwise compose from their
-/// GEMVs. Any other mix has none.
-pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: Option<&MoeRouterPlan>, t: &Target) -> Option<MoeLayerPlan> {
+/// GEMVs. Any other mix has none, and neither does a layer whose kernels don't all fit `t`'s
+/// shared memory per block (a note in `notes` says which kernel and how much).
+pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: Option<&MoeRouterPlan>, t: &Target, notes: &mut Vec<String>) -> Option<MoeLayerPlan> {
     let e = m.moe.as_ref()?;
     router?;
     let lin = |n: &str| ls.iter().find(|l| l.name == n);
@@ -306,35 +307,69 @@ pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: O
     let (gu, dn) = (lin("expert_gate_up")?, lin("expert_down")?);
     let base = |path, shared| MoeLayerPlan { path, topk: e.experts_per_tok, slots: e.experts_per_tok + u32::from(shared), hidden: m.hidden,
         inter: e.expert_intermediate, shared, warps: 8, mixed: None };
-    if gu.format == WeightFormat::Bf16 && dn.format == WeightFormat::Bf16 && e.shared_intermediate == 0 && m.hidden.is_multiple_of(8) && e.expert_intermediate.is_multiple_of(8) {
-        return Some(base(MoePath::Bf16Fused, false));
+    let limit = t.smem_per_block_optin;
+    // The largest shared memory any one kernel of the layer needs per block, and that kernel.
+    let fits = |path: &str, need: (u32, &str), notes: &mut Vec<String>| {
+        let ok = need.0 <= limit;
+        if !ok {
+            notes.push(format!("the {path} MoE layer needs {} B of shared memory per block for {}, above the {limit} B per-block limit; it is planned, not generated", need.0, need.1));
+        }
+        ok
+    };
+    let (h, i, k) = (m.hidden, e.expert_intermediate, e.experts_per_tok);
+    if gu.format == WeightFormat::Bf16 && dn.format == WeightFormat::Bf16 && e.shared_intermediate == 0 && h.is_multiple_of(8) && i.is_multiple_of(8) {
+        // `moe_gate_up` stages x and `moe_down` every slot's activation.
+        let need = if 2 * h >= 2 * k * i { (2 * h, "moe_gate_up") } else { (2 * k * i, "moe_down") };
+        return fits("BF16 fused", need, notes).then(|| base(MoePath::Bf16Fused, false));
     }
     let grouped = |n: &str| g(n).and_then(|g| g.fp4.as_ref()).is_some_and(|f| f.experts > 0 && f.slots == e.experts_per_tok);
     let mx8 = |n: &str| g(n).is_some_and(|g| g.mxfp8);
     let gate = lin("shared_expert_gate").is_some_and(|l| l.format == WeightFormat::Bf16 && l.n == 1);
-    (grouped("expert_gate_up") && grouped("expert_down") && mx8("shared_gate_up") && mx8("shared_down") && gate
-        && e.shared_intermediate == e.expert_intermediate && m.hidden.is_multiple_of(8) && e.expert_intermediate.is_multiple_of(8))
-        .then(|| {
-            let (h, i) = (m.hidden, e.expert_intermediate);
-            // The gate/up launch stages x (2 x hidden bytes) and the down launch the shared
-            // activation (2 x inter bytes) in dynamic shared memory.
-            if h.is_multiple_of(FP4_TILE_N) && i.is_multiple_of(FP4_TILE_N) && 2 * h.max(i) <= t.smem_per_block_optin {
-                MoeLayerPlan { mixed: Some(plan_moe_mixed(e.experts_per_tok, h, i, t)), ..base(MoePath::MixedFused, true) }
-            } else {
-                base(MoePath::Composed, true)
-            }
-        })
+    if !(grouped("expert_gate_up") && grouped("expert_down") && mx8("shared_gate_up") && mx8("shared_down") && gate
+        && e.shared_intermediate == e.expert_intermediate && h.is_multiple_of(8) && i.is_multiple_of(8)) {
+        return None;
+    }
+    // F9's gate/up launch stages x (2 x hidden bytes) and its down launch the shared activation
+    // (2 x inter bytes) in dynamic shared memory; neither has static shared memory.
+    if h.is_multiple_of(FP4_TILE_N) && i.is_multiple_of(FP4_TILE_N) && 2 * h.max(i) <= limit {
+        return Some(MoeLayerPlan { mixed: Some(plan_moe_mixed(k, h, i, t)), ..base(MoePath::MixedFused, true) });
+    }
+    // Composed: the four GEMVs stage their activation as planned; `silu_mul` has no shared memory
+    // and `moe_combine` only its static reduction.
+    let need = ["expert_gate_up", "expert_down", "shared_gate_up", "shared_down"].iter()
+        .filter_map(|n| g(n).map(|g| (g.smem_bytes, n)))
+        .fold((MOE_COMBINE_SMEM, "moe_combine".to_string()), |a, (b, n)| if b > a.0 { (b, format!("gemv_{n}")) } else { a });
+    fits("composed", (need.0, &need.1), notes).then(|| base(MoePath::Composed, true))
+}
+
+/// Static shared memory of `moe_combine`: one f32 per warp of its 256 threads.
+pub const MOE_COMBINE_SMEM: u32 = 256 / 32 * 4;
+
+/// Shared memory per block of `moe_router`: x staged dynamically (2 x hidden bytes), then the
+/// static keys[E] and best[WARPS] (8 bytes each), red[WARPS], sel[TOPK] and last (4 bytes each),
+/// rounded up to 8 bytes. Returns (dynamic, static).
+pub fn moe_router_smem(experts: u32, hidden: u32, topk: u32, warps: u32) -> (u32, u32) {
+    (2 * hidden, (8 * experts + 8 * warps + 4 * warps + 4 * topk + 4).next_multiple_of(8))
 }
 
 /// The router plan of an MoE model whose router is a BF16 linear the kernel covers: hidden a
-/// multiple of 8 (16-byte loads), at most 1,024 experts and top-k at most 32.
-pub fn plan_moe_router(m: &ModelSpec, ls: &[Linear]) -> Option<MoeRouterPlan> {
+/// multiple of 8 (16-byte loads), at most 1,024 experts and top-k at most 32, and its shared
+/// memory (`moe_router_smem`) within `t`'s per-block limits; a router that doesn't fit gets a note
+/// in `notes` and no plan, so the MoE layer has none either.
+pub fn plan_moe_router(m: &ModelSpec, ls: &[Linear], t: &Target, notes: &mut Vec<String>) -> Option<MoeRouterPlan> {
     let e = m.moe.as_ref()?;
     let router = ls.iter().find(|l| l.name == "router")?;
     let ok = router.format == WeightFormat::Bf16 && router.n == e.num_experts && m.hidden.is_multiple_of(8)
         && (2..=1024).contains(&e.num_experts) && (1..=32.min(e.num_experts)).contains(&e.experts_per_tok);
     let warps = 8;
-    ok.then(|| MoeRouterPlan { experts: e.num_experts, hidden: m.hidden, topk: e.experts_per_tok, renormalize: e.norm_topk_prob, warps, ctas: e.num_experts.div_ceil(warps) })
+    if !ok { return None; }
+    let (dynamic, stat) = moe_router_smem(e.num_experts, m.hidden, e.experts_per_tok, warps);
+    if stat > STATIC_SMEM_LIMIT.min(t.smem_per_block_optin) || dynamic + stat > t.smem_per_block_optin {
+        notes.push(format!("moe_router needs {} B of shared memory per block ({dynamic} B for x, {stat} B static), above the {} B per-block limit; the MoE router and layer are planned, not generated",
+            dynamic + stat, t.smem_per_block_optin));
+        return None;
+    }
+    Some(MoeRouterPlan { experts: e.num_experts, hidden: m.hidden, topk: e.experts_per_tok, renormalize: e.norm_topk_prob, warps, ctas: e.num_experts.div_ceil(warps) })
 }
 
 /// Causal prefill attention tiles (kernel-codegen `attn_prefill`): BLOCK_M query rows per CTA, 16
@@ -1288,8 +1323,8 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else if mx8_rows(l) { plan_gemv_mx8(l, t) } else { plan_gemv_hc(l, m, t).unwrap_or_else(|| plan_gemv(l, t)) };
     let mut gemv: Vec<GemvPlan> = ls.iter().map(gemv_of).collect();
     gemv.push(gemv_of(&lm));
-    let moe_router = plan_moe_router(m, &ls);
-    let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref(), t);
+    let moe_router = plan_moe_router(m, &ls, t, &mut notes);
+    let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref(), t, &mut notes);
     if let Some(h) = &m.hybrid {
         let names = |f: &dyn Fn(&GemvPlan) -> bool| -> Vec<String> { gemv.iter().filter(|g| f(g)).map(|g| format!("gemv_{}", g.linear)).collect() };
         let (fp4, mx8, hc) = (names(&|g| g.fp4.is_some()), names(&|g| g.mxfp8 && g.smem_bytes <= t.smem_per_block_optin), names(&|g| g.hc.is_some()));
