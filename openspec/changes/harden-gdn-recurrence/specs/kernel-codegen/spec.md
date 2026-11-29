@@ -14,10 +14,14 @@
 
 ## ADDED Requirements
 
-### Requirement: The GDN recurrence keeps its intermediates finite
+### Requirement: The GDN recurrence's norms and gate stay finite
 
-When a warp's largest |q| or |k| is 2^57 or more, `gdn_recurrence` SHALL scale that vector by an exact 2^-e before squaring it and add eps 2^-2e inside the root. It SHALL form g as `-exp(A_log + log softplus(x))`, with log softplus(x) = log x above 20 and x below -20. Below those ranges the result SHALL match the plain form.
+When a warp's largest |q| or |k| is 2^57 or more, `gdn_recurrence` SHALL scale it by an exact 2^-e before squaring and add eps 2^-2e inside the root. It SHALL form g as `-exp(A_log + log softplus(x))` (log x above 20, x below -20), with x = a + dt_bias kept exact and unoverflowed. Elsewhere the result SHALL match the plain form. The delta-rule update stays plain FP32.
 
 #### Scenario: Huge q, k and gate inputs
 - **WHEN** q[0] = 2^64, or k[0] = 2^64, or A_log = 128 with a = -128
 - **THEN** the output and the state are finite and match the f64 reference, where an unscaled norm gives 0 and the product exp(A_log) softplus gives NaN
+
+#### Scenario: Gate inputs past or below FP32's reach
+- **WHEN** a = dt_bias = 2^127 with A_log = -89, or a = -2^100 and dt_bias = -1 with A_log = 2^100
+- **THEN** exp(g) is about 0.469 and 0.692, where an FP32 sum a + dt_bias gives 0 (an infinite x) and 0.368 (the -1 lost before A_log cancels a)

@@ -89,8 +89,9 @@ Generated kernels (all compile for `sm_121a` with NVRTC 13 and match the CPU ref
   one CTA per value head (48 x 16 warps): q and k L2 norms, the gates `g = -exp(A_log) softplus(a + dt_bias)` and
   `beta = sigmoid(b)`, the gated delta rule on the 128 x 128 FP32 state (`h = exp(g) h; h += beta (v - h k) k^T`, the
   residual from the decayed state, as the fork computes it), then the gated RMSNorm `o rstd w sigmoid(z)`. Unlike the
-  fork, no FP32 intermediate overflows while the result is finite: the L2 and RMS sums of squares are rescaled by exact
-  powers of two, and g is formed as `-exp(A_log + log softplus)`.
+  fork, the L2 norms, the RMS norm and the gate stay finite wherever their true values are: the sums of squares are
+  rescaled by exact powers of two, and g is formed as `-exp(A_log + log softplus)` from an exact `a + dt_bias`. The
+  delta-rule update itself is plain FP32, as in the fork (`v - h k` can overflow for a state near 2^127).
   Both take separate input and output state pointers, so a step can write a second slot for rollback.
 - `gemm_<linear>` — BF16 prefill GEMM (C = A · Wᵀ, f32 accumulation) with the prompt length as an argument: a
   `cp.async` pipeline into shared memory padded 16 bytes per row, `ldmatrix`, `mma.sync m16n8k16` on 64x64 or 64x32
@@ -304,17 +305,19 @@ activations not included). Walking M down each weight tile
 
 | Gated DeltaNet recurrence, Flash Next (spark-5, CUDA 13.0, 2026-11-29) | State bytes read + written | Max error | µs | GB/s |
 |---|---|---|---|---|
-| `gdn_recurrence` (48 heads x 128 x 128 FP32, with L2 norms, gates and gated norm; 62 registers, no spills) | 6.3 MB | 9.0e-3 over 1,000 steps | 27.6-27.8 | 226-228 |
+| `gdn_recurrence` (48 heads x 128 x 128 FP32, with L2 norms, gates and gated norm; 62 registers, no spills) | 6.3 MB | 8.6e-3 over 1,000 steps | 27.7-27.8 | 226-227 |
 
   The recurrence's bar is 35 µs per layer; the 36 GDN layers spend about 1.0 ms of a token in it. Over 1,000 steps the
-  FP32 state drifts from the f64 reference by 1.2e-6 of its largest value. The output error is BF16 rounding of `o`
+  FP32 state drifts from the f64 reference by 1.1e-6 of its largest value. The output error is BF16 rounding of `o`
   where the f32 and f64 values straddle a rounding boundary (bounded near 1.2e-2, under the 1/64 tolerance). `verify` also
-  runs six single steps from crafted inputs, each into a second slot and then in place: 2^126 under a strong decay (the
+  runs eight single steps from crafted inputs, each into a second slot and then in place: 2^126 under a strong decay (the
   kernel decays before reducing), a large term the update cancels next to a small one it keeps (the output is reduced
   from the updated state, as the fork does), 2^80, whose outputs' squares pass FP32 (the norm's sum of squares is
-  rescaled by powers of two), a 2^64 q and a 2^64 k (the L2 norms are rescaled the same way), and A_log = 128 with
-  a = -128, where `exp(A_log)` overflows and softplus underflows. The fork squares q, k and o in FP32 and forms the gate
-  as a product, so it returns zero for the 2^80 and 2^64 q cases and a NaN state for the last.
+  rescaled by powers of two), a 2^64 q and a 2^64 k (the L2 norms are rescaled the same way), and three gates: A_log =
+  128 with a = -128, where `exp(A_log)` overflows and softplus underflows; a = dt_bias = 2^127, whose sum is past FP32;
+  and a = -2^100 with dt_bias = -1 and A_log = 2^100, where the rounded sum drops the -1 that decides the decay. The
+  fork squares q, k and o in FP32 and forms the gate as a product of a rounded sum, so it returns zero for the 2^80 and
+  2^64 q cases and a NaN state for A_log = 128.
 
   MXFP8 timing rotates at least 8 weight copies, with scale bytes in the real range: with 2 copies of a 43.5 MB matrix
   (what 3x the L2 gives) part of it stayed in L2 and read 270-280 GB/s, and all-zero scale bytes timed only the rare

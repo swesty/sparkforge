@@ -1690,8 +1690,10 @@ __device__ __forceinline__ float warp_max_abs(const float (&v)[4]) {
 // q scaled by DK^-1/2, g = -exp(A_log) softplus(a + dt_bias) (softplus linear above 20), beta =
 // sigmoid(b), the FP32 state h [HV][DV][DK] steps as h = exp(g) h; d = beta (v - h k); h += d k;
 // o = bf16(h q); then y = bf16(o rstd w sigmoid(z)) with rstd over the head's DV outputs. Unlike the
-// fork, no FP32 intermediate overflows while the result is finite: the L2 and RMS sums of squares are
-// rescaled by exact powers of two, and g is formed as -exp(A_log + log softplus). state_in
+// fork, the L2 norms, the RMS norm and the gate stay finite wherever their true values are: the sums
+// of squares are rescaled by exact powers of two, and g is formed as -exp(A_log + log softplus) from
+// an exact a + dt_bias. The delta-rule update itself is plain FP32 (v - h k can overflow for a state
+// near 2^127, as in the fork). state_in
 // and state_out may be the same buffer (in place) or two slots (a snapshot for rollback); each
 // thread reads its state elements before writing them. All pointers 16-byte aligned.
 extern "C" __global__ void __launch_bounds__(gdn_ns::WARPS * 32)
@@ -1720,12 +1722,19 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   const float rq = rsqrtf(sq + L2_EPS * uq * uq) * rsqrtf((float)DK), rk = rsqrtf(sk + L2_EPS * uk * uk);
 #pragma unroll
   for (int j = 0; j < 4; ++j) { q[j] *= rq; k[j] *= rk; }
-  // g = -exp(A_log) softplus(x) as -exp(A_log + log softplus(x)): finite whenever the true g is, where
-  // the product would be inf x 0 (a huge A_log and a softplus that underflows). log softplus(x) is
-  // log x above 20 (softplus is linear there) and x below -20 (softplus(x) = e^x to FP32 precision).
-  const float xa = __bfloat162float(in[QKV + VD + hv]) + __bfloat162float(dt_bias[hv]);
-  const float lsp = xa > 20.f ? __logf(xa) : xa < -20.f ? xa : __logf(log1pf(__expf(xa)));
-  const float e = __expf(-__expf(__bfloat162float(A_log[hv]) + lsp));
+  // g = -exp(A_log) softplus(x) as -exp(u), u = A_log + log softplus(x): finite whenever the true g
+  // is, where the product would be inf x 0 (a huge A_log and a softplus that underflows). x = a +
+  // dt_bias is kept exactly as 2 (xs + xt): the halves cannot overflow, and the two-sum keeps what
+  // the rounded sum drops (a huge a would otherwise erase dt_bias before A_log cancels a). log
+  // softplus(x) is log x above 20 (softplus is linear there; log x = log xs + ln 2) and x below -20
+  // (softplus(x) = e^x to FP32 precision; A_log + 2 xs fused, so 2 xs cannot overflow, then + 2 xt).
+  const float al = __bfloat162float(A_log[hv]);
+  const float ha = 0.5f * __bfloat162float(in[QKV + VD + hv]), hd = 0.5f * __bfloat162float(dt_bias[hv]);
+  const float xs = ha + hd, xb = xs - ha, xt = (ha - (xs - xb)) + (hd - xb);
+  const float u = xs > 10.f ? al + (__logf(xs) + 0.69314718f)
+                : xs < -10.f ? fmaf(2.f, xs, al) + 2.f * xt
+                : al + __logf(log1pf(__expf(2.f * (xs + xt))));
+  const float e = __expf(-__expf(u));
   const float beta = 1.f / (1.f + __expf(-__bfloat162float(in[QKV + VD + HV + hv])));
   // Decay first, as the reference does (the undecayed h k can exceed FP32 when e h does not); then
   // a = (e h) k, d = beta (v - a), h' = e h + d k (stored), and o = h' q from the updated state, as

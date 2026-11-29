@@ -1030,12 +1030,13 @@ impl Ctx<'_> {
     /// inputs each step: every step's output, and the state's drift (largest |GPU - f64| over the
     /// largest |f64|) after steps 1, 10, 100 and the last, every sample counting. Step 1 writes a
     /// second slot, whose source must stay untouched; later steps run in place. The inputs are packed
-    /// at `Shape::in_stride` so each step's row is 16-byte aligned. Six more single steps start
+    /// at `Shape::in_stride` so each step's row is 16-byte aligned. Eight more single steps start
     /// from crafted states, each run into a second slot (whose source must stay untouched) and then in
     /// place: 2^126 under a strong decay (finite only if the decay comes before the reductions), a
     /// large and a small term where the update cancels the large one (the output must come from the
     /// updated state), 2^80 (its outputs' squares pass FP32), a 2^64 q and a 2^64 k (their squares
-    /// pass FP32), and a gate whose exp(A_log) overflows while softplus underflows. A plan with a GDN
+    /// pass FP32), and three gates: exp(A_log) overflowing while softplus underflows, a + dt_bias past
+    /// FP32, and a dt_bias that the FP32 sum a + dt_bias drops before A_log cancels a. A plan with a GDN
     /// layer whose recurrence kernel is missing is an error. With `--bench`, timed over rotated states.
     fn gdn_recurrence(&mut self) -> Result<()> {
         use cudarc::driver::DevicePtr;
@@ -1091,10 +1092,15 @@ impl Ctx<'_> {
         // - "huge gate": h[0] = 1, q[0] = 1, A_log = 128, a = -128 (dt_bias = 0). exp(A_log) is past
         //   FP32 and softplus(a) underflows; the product of the two is inf x 0 = NaN, while the true
         //   g = -e^128 e^-128 = -1 (to 1e-56).
+        // - "huge gate input": h[0] = 1, q[0] = 1, a = dt_bias = 2^127, A_log = -89. a + dt_bias = 2^128
+        //   is past FP32; u = -89 + 128 ln 2 = -0.28, so exp(g) = 0.469, not the 0 an infinite x gives.
+        // - "cancelled gate": h[0] = 1, q[0] = 1, a = -2^100, dt_bias = -1, A_log = 2^100. The FP32 sum
+        //   a + dt_bias is -2^100, which A_log cancels to u = 0 (exp(g) = 0.368); with the -1 kept,
+        //   u = -1 and exp(g) = 0.692.
         let (dk, vh) = (sh.key_head_dim, sh.value_heads);
         let bf = crate::hc::f2bf;
-        struct Edge<'a> { state: &'a dyn Fn(usize) -> f32, q: &'a [(usize, f64)], k: &'a [(usize, f64)], v: f64, a: f64, b: f64, a_log: f64 }
-        let base = Edge { state: &|_| 0.0, q: &[], k: &[], v: 0.0, a: 0.0, b: 0.0, a_log: 0.0 };
+        struct Edge<'a> { state: &'a dyn Fn(usize) -> f32, q: &'a [(usize, f64)], k: &'a [(usize, f64)], v: f64, a: f64, b: f64, a_log: f64, dt: f64 }
+        let base = Edge { state: &|_| 0.0, q: &[], k: &[], v: 0.0, a: 0.0, b: 0.0, a_log: 0.0, dt: 0.0 };
         // (output error, state drift, source slot untouched): into a second slot, then in place.
         let edge = |c: Edge| -> Result<(f64, f64, bool)> {
             let mut x = vec![0u16; stride];
@@ -1105,7 +1111,7 @@ impl Ctx<'_> {
             x[2 * sh.qk()..2 * sh.qk() + vd].fill(bf(c.v));
             x[sh.qkv() + vd..sh.qkv() + vd + vh].fill(bf(c.a));
             x[sh.qkv() + vd + vh..sh.qkv() + vd + 2 * vh].fill(bf(c.b));
-            let pz = crate::gdn::Params { a_log: vec![bf(c.a_log); vh], dt_bias: vec![0; vh], norm: vec![bf(1.0); sh.value_head_dim] };
+            let pz = crate::gdn::Params { a_log: vec![bf(c.a_log); vh], dt_bias: vec![bf(c.dt); vh], norm: vec![bf(1.0); sh.value_head_dim] };
             let h0: Vec<f32> = (0..sl).map(|i| (c.state)(i % dk)).collect();
             let mut hr: Vec<f64> = h0.iter().map(|&v| v as f64).collect();
             let want = crate::gdn::step(&sh, &pz, &mut hr, &x[..rows], eps)?;
@@ -1137,6 +1143,8 @@ impl Ctx<'_> {
             ("2^64 q", edge(Edge { state: &h1, q: &[(0, 2f64.powi(64))], ..base })?),
             ("2^64 k", edge(Edge { state: &h1, q: &[(0, 1.0)], k: &[(0, 2f64.powi(64))], v: 1.0, b: 64.0, ..base })?),
             ("huge gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -128.0, a_log: 128.0, ..base })?),
+            ("huge gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], a: 2f64.powi(127), dt: 2f64.powi(127), a_log: -89.0, ..base })?),
+            ("cancelled gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -(2f64.powi(100)), dt: -1.0, a_log: 2f64.powi(100), ..base })?),
         ];
         slot_ok &= edges.iter().all(|(_, (_, _, ok))| *ok);
         let big_y = edges.iter().fold(0f64, |m, (_, (e, _, _))| if e.is_nan() { f64::INFINITY } else { m.max(*e) });
