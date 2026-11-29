@@ -1,5 +1,6 @@
 //! `moe`: the CPU reference of MoE routing.
-use sparkforge::moe::{rank_order, route, sigmoid};
+use sparkforge::moe::{bench_sets, cutoff_ties, low_row, rank_order, route, sigmoid, swap_rows};
+use sparkforge::reference::{bf2f, f2bf};
 
 #[test]
 fn the_largest_logits_win_in_order_and_exact_ties_go_to_the_lower_expert() {
@@ -28,4 +29,62 @@ fn nan_ranks_first_and_signed_zeros_tie() {
     assert_eq!(route(&[-0.0, 0.0, -1.0], 1, true).0, vec![0]);
     assert_eq!(route(&[1.0, f32::NAN], 1, true).0, vec![1]);
     assert!((sigmoid(0.0) - 0.5).abs() < 1e-15);
+}
+
+/// Routes every bench set's swapped logits; true when each set selects its own experts in slot
+/// order with set 0's weights.
+fn every_set_routes(logits: &[f32], k: usize, copies: usize) -> bool {
+    let (ids, w) = route(logits, k, true);
+    let sets = bench_sets(&ids, logits.len(), copies);
+    sets.iter().all(|set| {
+        let (got, gw) = route(&swap_rows(logits, 1, &sets[0], set), k, true);
+        got.iter().map(|&i| i as usize).eq(set.iter().copied()) && gw == w
+    })
+}
+
+#[test]
+fn a_tie_at_the_routing_cutoff_breaks_the_bench_rotation_until_the_tied_rows_are_lowered() {
+    // Top 1 over [1, 1, 0, 0]: expert 0 wins on the tie-break, and swapping it with the tied expert 1
+    // changes nothing, so set 1 still routes to 0.
+    let mut l = vec![1.0f32, 1.0, 0.0, 0.0];
+    let (ids, _) = route(&l, 1, true);
+    assert_eq!(ids, vec![0]);
+    assert_eq!(cutoff_ties(&l, &ids), vec![1]);
+    assert_eq!(bench_sets(&ids, 4, 4), vec![vec![0], vec![1], vec![2], vec![3]]);
+    assert!(!every_set_routes(&l, 1, 4), "the tie must break set 1");
+    // Lowering the tied expert's logit below every other leaves no tie, and every set routes.
+    l[1] = -10.0;
+    assert!(cutoff_ties(&l, &route(&l, 1, true).0).is_empty());
+    assert!(every_set_routes(&l, 1, 4));
+    // Top 2 with signed zeros tied at the cutoff: set 1 = [2, 3] gets expert 3 at +0 against expert
+    // 1's -0, and the tie-break takes 1.
+    let mut l = vec![3.0f32, 0.0, -1.0, -0.0, -2.0];
+    let (ids, _) = route(&l, 2, true);
+    assert_eq!((ids.clone(), cutoff_ties(&l, &ids)), (vec![0, 1], vec![3]));
+    assert!(!every_set_routes(&l, 2, 2));
+    l[3] = -10.0;
+    assert!(every_set_routes(&l, 2, 2));
+    // Separated logits have no cutoff tie.
+    assert!(cutoff_ties(&[2.0, 1.0, 0.5], &[0]).is_empty());
+}
+
+#[test]
+fn bench_sets_are_disjoint_and_stop_when_the_experts_run_out() {
+    let sets = bench_sets(&[5, 1], 8, 10);
+    assert_eq!(sets, vec![vec![5, 1], vec![0, 2], vec![3, 4], vec![6, 7]]);
+    assert_eq!(bench_sets(&[5, 1], 8, 2).len(), 2);
+    assert_eq!(bench_sets(&[2], 3, 1), vec![vec![2]]);
+}
+
+#[test]
+fn the_low_row_logit_is_exact_and_below_every_bounded_row() {
+    let x: Vec<u16> = [0.25f32, -0.75, 0.5, 0.0].iter().map(|&v| f2bf(v)).collect();
+    let bound = 3.0; // e.g. rows of |w| <= 2 against sum |x| = 1.5
+    let row = low_row(&x, bound).expect("x is not all 0");
+    let nonzero: Vec<usize> = (0..4).filter(|&i| row[i] != 0).collect();
+    assert_eq!(nonzero, vec![1], "one weight, at x's largest entry");
+    let logit: f64 = row.iter().zip(&x).map(|(&w, &v)| bf2f(w) as f64 * bf2f(v) as f64).sum();
+    assert_eq!(logit, -8.0 * 0.75, "a power of two (8 >= 2 x 3 / 0.75) times -|x|, exact");
+    assert!(logit <= -2.0 * bound);
+    assert!(low_row(&[0, 0x8000], 1.0).is_none());
 }

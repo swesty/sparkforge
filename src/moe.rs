@@ -37,3 +37,48 @@ pub fn route(logits: &[f32], k: usize, renormalize: bool) -> (Vec<u32>, Vec<f64>
 pub fn sigmoid(v: f64) -> f64 {
     1.0 / (1.0 + (-v).exp())
 }
+
+/// The experts outside the selection `ids` whose logits rank level with (or above) the last selected
+/// one: a tie at the routing cutoff, which only the lower-id tie-break settles.
+pub fn cutoff_ties(logits: &[f32], ids: &[u32]) -> Vec<usize> {
+    let Some(&last) = ids.last() else { return Vec::new() };
+    let cut = rank_order(logits[last as usize]);
+    (0..logits.len()).filter(|&e| !ids.contains(&(e as u32)) && rank_order(logits[e]) >= cut).collect()
+}
+
+/// Disjoint expert sets for a rotating bench: set 0 is `ids`, and each further set takes the next
+/// `ids.len()` experts outside `ids` in ascending order, up to `copies` sets in all (fewer when the
+/// experts run out).
+pub fn bench_sets(ids: &[u32], experts: usize, copies: usize) -> Vec<Vec<usize>> {
+    let first: Vec<usize> = ids.iter().map(|&i| i as usize).collect();
+    let free: Vec<usize> = (0..experts).filter(|e| !first.contains(e)).collect();
+    let k = first.len().max(1);
+    std::iter::once(first).chain(free.chunks_exact(k).map(<[usize]>::to_vec)).take(copies.max(1)).collect()
+}
+
+/// `rows` (`width` values per expert) with expert `from[s]`'s row and expert `to[s]`'s swapped for
+/// every s: the router of a bench set that routes to `to` as the original routes to `from`.
+pub fn swap_rows<T: Copy>(rows: &[T], width: usize, from: &[usize], to: &[usize]) -> Vec<T> {
+    let mut out = rows.to_vec();
+    for (&a, &b) in from.iter().zip(to) {
+        for j in 0..width {
+            out.swap(a * width + j, b * width + j);
+        }
+    }
+    out
+}
+
+/// A BF16 router row whose logit against `x` is exact and below every logit of a row whose
+/// sum of |w x| products is at most `bound`: one weight, a power of two, at x's largest entry, with
+/// the opposite sign, so the logit is that one product, at most -2 x `bound`. `None` when x is all 0.
+pub fn low_row(x: &[u16], bound: f64) -> Option<Vec<u16>> {
+    use crate::reference::{bf2f, f2bf};
+    let (m, xm) = x.iter().map(|&v| bf2f(v) as f64).enumerate().filter(|(_, v)| v.is_finite()).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))?;
+    if xm == 0.0 {
+        return None;
+    }
+    let big = (2.0 * bound.max(f64::MIN_POSITIVE) / xm.abs()).log2().ceil().max(0.0).exp2();
+    let mut row = vec![0u16; x.len()];
+    row[m] = f2bf((-big.copysign(xm)) as f32);
+    Some(row)
+}
