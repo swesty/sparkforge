@@ -184,7 +184,8 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     assert_eq!((f.gu_splits, f.gu_kt_per_split, f.gu_routed_ctas, f.gu_shared_ctas), (10, 16, 125, 81));
     assert_eq!((f.dn_splits, f.dn_kt_per_split, f.dn_routed_ctas, f.dn_shared_ctas), (3, 14, 150, 320));
     assert_eq!((f.gu_workspace_bytes, f.gu_counter_bytes), (10 * 10 * 1280 * 4, 10 * 10 * 4));
-    assert_eq!((f.dn_workspace_bytes, f.dn_counter_bytes), ((10 * 3 + 1) * 2560 * 4, 40 * 4));
+    // f32 routed down partials, then the shared rows in f64.
+    assert_eq!((f.dn_workspace_bytes, f.dn_counter_bytes), (10 * 3 * 2560 * 4 + 2560 * 8, 40 * 4));
     let (gu, dn) = (g.kernels.iter().find(|k| k.entry == "moe_mixed_gate_up").unwrap(), g.kernels.iter().find(|k| k.entry == "moe_mixed_down").unwrap());
     assert_eq!((gu.grid, gu.block, gu.dyn_smem, gu.args.len()), ([206, 1, 1], 256, 5120, 12));
     assert_eq!((dn.grid, dn.block, dn.dyn_smem, dn.args.len()), ([470, 1, 1], 256, 1280, 12));
@@ -239,11 +240,63 @@ fn a_mixed_moe_layer_that_is_not_whole_tiles_composes_from_its_gemvs() {
     assert!(!src.contains("moe_mixed_gate_up"), "no F9 source for a composed layer");
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
     assert!(note.contains("the MoE kernels moe_router, silu_mul, moe_combine"), "{note}");
-    // A target whose blocks can't stage x (2 x 2,560 bytes) keeps Flash Next composed too.
+    assert_eq!(moe_sequence(&p, &g), COMPOSED_SEQUENCE.to_vec());
+    // A target with 4 KiB per block can't stage x (2 x 2,560 bytes) for F9, nor for the router
+    // (plus its 4,240 B of static keys) or the shared gate/up GEMV, so neither the router nor a layer
+    // is planned. The GEMVs that fit stay generated as standalone kernels.
     let small = sparkforge::target::Target { smem_per_block_optin: 4096, ..GB10 };
     let s = spec_of(&raw()).unwrap();
     let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    assert!(p.moe_router.is_none() && p.moe_layer.is_none());
+    assert_eq!(moe_sequence(&p, &codegen::generate(&p)), ["gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_down"]);
+    assert!(p.notes.iter().any(|n| n.starts_with("moe_router needs 9360 B of shared memory per block (5120 B for x, 4240 B static), above the 4096 B")), "{:?}", p.notes);
+    assert!(!p.notes[0].contains("MoE"), "{}", p.notes[0]);
+}
+
+/// The 7 launches of a composed layer, in order.
+const COMPOSED_SEQUENCE: [&str; 7] = ["moe_router", "gemv_expert_gate_up", "gemv_shared_gate_up", "silu_mul", "gemv_expert_down", "gemv_shared_down", "moe_combine"];
+
+/// The generated kernels of the MoE layer's launch sequence (router, composed or F9), in
+/// `COMPOSED_SEQUENCE` order then F9's, after checking that each one's shared memory (dynamic, plus
+/// the router's static) fits the plan's target.
+fn moe_sequence(p: &plan::Plan, g: &codegen::Generated) -> Vec<String> {
+    let limit = p.target.smem_per_block_optin;
+    COMPOSED_SEQUENCE.iter().chain(["moe_mixed_gate_up", "moe_mixed_down"].iter())
+        .filter_map(|n| g.kernels.iter().find(|k| k.entry == *n && k.status == "generated"))
+        .map(|k| {
+            let stat = p.moe_router.as_ref().filter(|_| k.entry == "moe_router").map_or(0, |r| plan::moe_router_smem(r.experts, r.hidden, r.topk, r.warps).1);
+            assert!(k.dyn_smem + stat <= limit, "{} needs {} B, above {limit}", k.entry, k.dyn_smem + stat);
+            k.entry.clone()
+        })
+        .collect()
+}
+
+#[test]
+fn a_composed_layer_runs_only_when_every_one_of_its_kernels_fits() {
+    // Expert width 4,704 (147 x 32: whole MXFP8 scale blocks, not whole 64-row tiles), so the layer
+    // composes. Its shared down GEMV stages 9,408 bytes, more than the router's 9,360.
+    let mut v = raw();
+    v["text_config"]["moe_intermediate_size"] = json!(4704);
+    v["text_config"]["shared_expert_intermediate_size"] = json!(4704);
+    let s = spec_of(&v).unwrap();
+    let (dynamic, stat) = plan::moe_router_smem(512, 2560, 10, 8);
+    assert_eq!((dynamic, stat), (5120, 4240));
+    let on = |limit: u32| {
+        let t = sparkforge::target::Target { smem_per_block_optin: limit, ..GB10 };
+        let p = plan::build(&s, &t, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+        let seq = moe_sequence(&p, &codegen::generate(&p));
+        (p, seq)
+    };
+    // The router fits, the shared down GEMV doesn't: no layer, and a note names the kernel.
+    let (p, seq) = on(dynamic + stat);
+    assert!(p.moe_router.is_some() && p.moe_layer.is_none());
+    assert_eq!(seq, vec!["moe_router".to_string(), "gemv_expert_gate_up".into(), "gemv_shared_gate_up".into(), "gemv_expert_down".into()]);
+    assert!(p.notes.iter().any(|n| n.contains("the composed MoE layer needs 9408 B of shared memory per block for gemv_shared_down, above the 9360 B")), "{:?}", p.notes);
+    assert!(p.notes[0].contains("the MoE router moe_router"), "{}", p.notes[0]);
+    // Room for it: the whole composed sequence, every kernel within the limit.
+    let (p, seq) = on(9408);
     assert_eq!(p.moe_layer.as_ref().map(|l| l.path), Some(plan::MoePath::Composed));
+    assert_eq!(seq, COMPOSED_SEQUENCE.to_vec());
 }
 
 #[test]
@@ -260,7 +313,7 @@ fn the_f9_split_counts_follow_the_streaming_knee() {
     // and no workspace; 512 down tiles take 2 splits of 64 K tiles.
     let f = plan::plan_moe_mixed(32, 1024, 2048, &GB10);
     assert_eq!((f.gu_splits, f.gu_workspace_bytes, f.gu_counter_bytes), (1, 0, 0));
-    assert_eq!((f.dn_splits, f.dn_kt_per_split, f.dn_workspace_bytes), (2, 64, (32 * 2 + 1) * 1024 * 4));
+    assert_eq!((f.dn_splits, f.dn_kt_per_split, f.dn_workspace_bytes), (2, 64, 32 * 2 * 1024 * 4 + 1024 * 8));
 }
 
 /// The Flash Next config with MXFP8 routed experts and every other entry removed, so no linear has

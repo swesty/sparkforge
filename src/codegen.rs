@@ -1045,7 +1045,23 @@ static_assert(GU_RCTAS * WARPS >= GU_UNITS && (GU_RCTAS - 1) * WARPS < GU_UNITS,
 static_assert(DN_RCTAS * WARPS >= DN_UNITS && (DN_RCTAS - 1) * WARPS < DN_UNITS, "down routed CTAs");
 static_assert((GU_SPLITS - 1) * GU_KTPS < GU_KT && GU_SPLITS * GU_KTPS >= GU_KT, "every gate/up split holds K tiles");
 static_assert((DN_SPLITS - 1) * DN_KTPS < DN_KT && DN_SPLITS * DN_KTPS >= DN_KT, "every down split holds K tiles");
-__device__ __forceinline__ float silu_mul1(float g, float u) { return g / (1.f + __expf(-g)) * u; }
+// bf16(silu(g) * u) = bf16(g * u * sigmoid(g)) with the sigmoid in its stable form: e = exp(-|g|)
+// never overflows, so a very negative g keeps its finite tail (g = -96, u = 2^20 gives about -2.0e-34,
+// where g / (1 + exp(-g)) * u is -0). In f64 for the shared expert's f64 sums, which may be past the
+// f32 range.
+__device__ __forceinline__ bf16 silu_mul_bf16(double g, double u) {
+  const double e = exp(-fabs(g));
+  return __double2bfloat16(g >= 0.0 ? g / (1.0 + e) * u : g * e / (1.0 + e) * u);
+}
+// The same from f32 sums, in f32. f64 is slow on GB10, so it redoes only a result that is NaN or
+// below the f32 normal range for a negative g and nonzero u: there exp(g) or the product may have
+// been flushed (the module is built with fast math), which f64 doesn't do.
+__device__ __forceinline__ bf16 silu_mul_bf16(float g, float u) {
+  const float e = __expf(-fabsf(g));
+  const float r = g >= 0.f ? g / (1.f + e) * u : g * e / (1.f + e) * u;
+  if (!(fabsf(r) >= 0x1p-126f) && g < 0.f && u != 0.f) return silu_mul_bf16((double)g, (double)u);
+  return __float2bfloat16(r);
+}
 }
 
 // F9 gate/up, one decode row. Routed warp u < GU_UNITS: pair p = u % PAIRS, slot s = u / PAIRS %
@@ -1073,7 +1089,9 @@ moe_mixed_gate_up(const uint4* __restrict__ W, const unsigned char* __restrict__
       const unsigned char* const sr[2] = {Ss + (size_t)v * (H / 32), Ss + (size_t)(I + v) * (H / 32)};
       double d[2];
       mx8_dot<2, H>(w, sr, xs, lane, d);
-      if (lane == 0) act[(size_t)TOPK * I + v] = __float2bfloat16(silu_mul1((float)d[0], (float)d[1]));
+      // In f32 while both sums are below 2^100 (always, for a real checkpoint), else in f64: they are
+      // never narrowed past the f32 range.
+      if (lane == 0) act[(size_t)TOPK * I + v] = fabs(d[0]) < 0x1p100 && fabs(d[1]) < 0x1p100 ? silu_mul_bf16((float)d[0], (float)d[1]) : silu_mul_bf16(d[0], d[1]);
     } else if (v == I) {
       float dot = 0.f;
       for (int c = lane; c < H / 8; c += 32) {
@@ -1139,7 +1157,7 @@ moe_mixed_gate_up(const uint4* __restrict__ W, const unsigned char* __restrict__
   if (GU_SPLITS == 1) {
     if (!(lane & 1)) {
 #pragma unroll
-      for (int p = 0; p < 4; ++p) ar[row0 + 16 * p] = __float2bfloat16(silu_mul1(ag[p], au[p]));
+      for (int p = 0; p < 4; ++p) ar[row0 + 16 * p] = silu_mul_bf16(ag[p], au[p]);
     }
     return;
   }
@@ -1173,14 +1191,16 @@ moe_mixed_gate_up(const uint4* __restrict__ W, const unsigned char* __restrict__
     float sgate = 0.f, sup = 0.f;
 #pragma unroll
     for (int q = 0; q < GU_SPLITS; ++q) { sgate += __ldcg(part + (size_t)q * N + r); sup += __ldcg(part + (size_t)q * N + I + r); }
-    ar[r] = __float2bfloat16(silu_mul1(sgate, sup));
+    ar[r] = silu_mul_bf16(sgate, sup);
   }
   if (lane == 0) *cnt = 0u;
 }
 
-// F9 down with the combine, one decode row: out[h] = bf16(sum_{s<TOPK} w[s] * y_s[h] + sg * y_sh[h])
-// in f32, where y_s is expert ids[s]'s down row h times act[s] (global scale column 2) and y_sh the
-// shared expert's down row h times act[TOPK]; neither is rounded. Routed warp u < DN_UNITS: tile
+// F9 down with the combine, one decode row: out[h] = bf16(sum_{s<TOPK} w[s] * y_s[h] + sg * y_sh[h]),
+// where y_s is expert ids[s]'s down row h times act[s] (global scale column 2) and y_sh the shared
+// expert's down row h times act[TOPK]; neither is rounded. The routed sum is f32; y_sh stays f64
+// (`mx8_dot`'s sum), and is gated and added in f32 below 2^100 and in f64 otherwise, so a row past
+// the f32 range still gates to a finite output. Routed warp u < DN_UNITS: tile
 // nt = u % H_TILES, slot s = u / H_TILES % TOPK, split q = u / (H_TILES * TOPK), publishes its 64
 // partial rows. Shared CTA c (after the routed CTAs) computes rows 8c .. 8c + 7, one per warp, with
 // every slot's shared activation staged in shared memory, and arrives once for its tile. The last
@@ -1194,7 +1214,7 @@ moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF
                bf16* __restrict__ out, float* __restrict__ partial, unsigned* __restrict__ count) {
   using namespace moe_mixed_ns;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  float* const shared_rows = partial + (size_t)TOPK * DN_SPLITS * H;
+  double* const shared_rows = reinterpret_cast<double*>(partial + (size_t)TOPK * DN_SPLITS * H);  // H % 64 == 0: 8-byte aligned
   int nt;
   if (blockIdx.x >= DN_RCTAS) {
     extern __shared__ uint4 as[];  // I/8 vectors: the shared expert's activation
@@ -1205,7 +1225,7 @@ moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF
     const unsigned char* const sr[1] = {Ss + (size_t)v * (I / 32)};
     double d[1];
     mx8_dot<1, I>(w, sr, as, lane, d);
-    if (lane == 0) shared_rows[v] = (float)d[0];
+    if (lane == 0) shared_rows[v] = d[0];
     // Release for the whole CTA: each writer fences, the block barrier orders the 8 rows before
     // warp 0, whose lane 0 fences again before arriving once for the tile.
     __threadfence();
@@ -1280,8 +1300,8 @@ moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF
       for (int q = 0; q < DN_SPLITS; ++q) y += __ldcg(partial + ((size_t)s * DN_SPLITS + q) * H + r);
       total += __ldg(weights + s) * y;
     }
-    total += gate * __ldcg(shared_rows + r);
-    out[r] = __float2bfloat16(total);
+    const double ysh = __ldcg(shared_rows + r);
+    out[r] = fabs(ysh) < 0x1p100 ? __float2bfloat16(total + gate * (float)ysh) : __double2bfloat16((double)total + (double)gate * ysh);
   }
   if (lane == 0) *cnt = 0u;
 }
