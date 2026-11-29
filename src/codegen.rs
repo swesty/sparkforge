@@ -1381,6 +1381,7 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
     const float* state_in, float* state_out, bf16* __restrict__ y) {
   using namespace gdn_ns;
   __shared__ float red[WARPS];
+  __shared__ int rexp[WARPS];
   const int hv = blockIdx.x, h = hv / G, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, row0 = warp * ROWS;
   // The whole slice of state first (evict-first): one 16-byte load per row per lane.
   float4 hs[ROWS];
@@ -1395,38 +1396,55 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   const float rq = rsqrtf(sq + L2_EPS) * rsqrtf((float)DK), rk = rsqrtf(sk + L2_EPS);
 #pragma unroll
   for (int j = 0; j < 4; ++j) { q[j] *= rq; k[j] *= rk; }
-  const float kq = warp_sum(k[0] * q[0] + k[1] * q[1] + k[2] * q[2] + k[3] * q[3]);
   const float xa = __bfloat162float(in[QKV + VD + hv]) + __bfloat162float(dt_bias[hv]);
   const float e = __expf(-__expf(__bfloat162float(A_log[hv])) * (xa <= 20.f ? log1pf(__expf(xa)) : xa));
   const float beta = 1.f / (1.f + __expf(-__bfloat162float(in[QKV + VD + HV + hv])));
   // Decay first, as the reference does (the undecayed h k can exceed FP32 when e h does not); then
-  // a = (e h) k, c = (e h) q, and o = (e h + d k) q = c + d (k q).
-  float a[ROWS], c[ROWS];
+  // a = (e h) k, d = beta (v - a), h' = e h + d k (stored), and o = h' q from the updated state, as
+  // the fork computes it (reassociating o as (e h) q + d (k q) can cancel a term that h' keeps).
+  float a[ROWS];
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) {
     hs[r].x *= e; hs[r].y *= e; hs[r].z *= e; hs[r].w *= e;
     a[r] = hs[r].x * k[0] + hs[r].y * k[1] + hs[r].z * k[2] + hs[r].w * k[3];
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) a[r] += __shfl_xor_sync(0xffffffffu, a[r], o);
+  float4* ho = reinterpret_cast<float4*>(state_out + ((size_t)hv * DV + row0) * DK) + lane;
+  float c[ROWS];
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) {
+    const float d = beta * (__bfloat162float(in[2 * QK + hv * DV + row0 + r]) - a[r]);
+    hs[r].x += d * k[0]; hs[r].y += d * k[1]; hs[r].z += d * k[2]; hs[r].w += d * k[3];
+    __stcs(ho + r * (DK / 4), hs[r]);
     c[r] = hs[r].x * q[0] + hs[r].y * q[1] + hs[r].z * q[2] + hs[r].w * q[3];
   }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1)
 #pragma unroll
-    for (int r = 0; r < ROWS; ++r) { a[r] += __shfl_xor_sync(0xffffffffu, a[r], o); c[r] += __shfl_xor_sync(0xffffffffu, c[r], o); }
-  float4* ho = reinterpret_cast<float4*>(state_out + ((size_t)hv * DV + row0) * DK) + lane;
-  float ob[ROWS], ss = 0.f;
+    for (int r = 0; r < ROWS; ++r) c[r] += __shfl_xor_sync(0xffffffffu, c[r], o);
+  // The head's sum of squares without FP32 overflow: a warp whose largest |o| is 2^57 or more scales
+  // its outputs by 2^-ew (exact), and the block rescales the partial sums to the largest exponent.
+  // Below 2^57 (any realistic output), ew = 0 and this is the plain sum.
+  float ob[ROWS], mx = 0.f;
 #pragma unroll
-  for (int r = 0; r < ROWS; ++r) {
-    const float d = beta * (__bfloat162float(in[2 * QK + hv * DV + row0 + r]) - a[r]);
-    __stcs(ho + r * (DK / 4), make_float4(hs[r].x + d * k[0], hs[r].y + d * k[1], hs[r].z + d * k[2], hs[r].w + d * k[3]));
-    ob[r] = __bfloat162float(__float2bfloat16(c[r] + d * kq));
-    ss += ob[r] * ob[r];
-  }
-  if (lane == 0) red[warp] = ss;
+  for (int r = 0; r < ROWS; ++r) { ob[r] = __bfloat162float(__float2bfloat16(c[r])); mx = fmaxf(mx, fabsf(ob[r])); }
+  const int ew = mx > 0.f ? min(max(ilogbf(mx) - 56, 0), 127) : 0;
+  float ss = 0.f;
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) { const float sc = ldexpf(ob[r], -ew); ss += sc * sc; }
+  if (lane == 0) { red[warp] = ss; rexp[warp] = ew; }
   __syncthreads();
+  int e2 = 0;
+#pragma unroll
+  for (int w = 0; w < WARPS; ++w) e2 = max(e2, rexp[w]);
   float tot = 0.f;
 #pragma unroll
-  for (int w = 0; w < WARPS; ++w) tot += red[w];
-  const float rs = rsqrtf(tot / DV + EPS);
+  for (int w = 0; w < WARPS; ++w) tot += ldexpf(red[w], 2 * (rexp[w] - e2));
+  // mean(o^2) + eps = 2^(2 e2) (tot / DV + eps 2^(-2 e2)).
+  const float rs = ldexpf(rsqrtf(tot / DV + ldexpf(EPS, -2 * e2)), -e2);
   if (lane < ROWS) {
     float o = ob[0];
 #pragma unroll

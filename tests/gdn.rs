@@ -173,6 +173,51 @@ fn the_recurrence_kernel_decays_the_state_before_its_reductions() {
     let (decay, reduce) = (src.find("hs[r].x *= e").expect("decay"), src.find("a[r] = hs[r].x * k[0]").expect("reduction"));
     assert!(decay < reduce);
     assert!(!src.contains("e * a[r]") && !src.contains("e * c[r]"), "nothing decays after the reduction");
+    // The output is reduced from the stored, updated state (as the fork does), not reassociated.
+    let (store, out) = (src.find("__stcs(ho + r * (DK / 4), hs[r])").expect("store"), src.find("c[r] = hs[r].x * q[0]").expect("output"));
+    assert!(reduce < store && store < out);
+    assert!(!src.contains("kq"), "no (k q) term");
+    // The sum of squares is rescaled by exact powers of two, and the rstd undoes the scale.
+    assert!(src.contains("ldexpf(ob[r], -ew)") && src.contains("ldexpf(rsqrtf(tot / DV + ldexpf(EPS, -2 * e2)), -e2)"));
+}
+
+/// One value head of 128 under the verify edge-case inputs (unit norm weights, z = 0).
+fn edge_case(state: impl Fn(usize) -> f64, q: &[(usize, f64)], k: &[(usize, f64)], a: f64, b: f64) -> (Vec<f64>, sparkforge::gdn::Step) {
+    let s = Shape { key_heads: 1, value_heads: 1, key_head_dim: 128, value_head_dim: 128 };
+    let mut x = vec![0u16; s.in_rows()];
+    q.iter().for_each(|&(j, v)| x[j] = f2bf(v));
+    k.iter().for_each(|&(j, v)| x[s.qk() + j] = f2bf(v));
+    (x[s.qkv() + s.vd()], x[s.qkv() + s.vd() + 1]) = (f2bf(a), f2bf(b));
+    let par = Params { a_log: vec![0], dt_bias: vec![0], norm: vec![f2bf(1.0); 128] };
+    let mut h: Vec<f64> = (0..s.state_len()).map(|i| state(i % 128)).collect();
+    let out = step(&s, &par, &mut h, &x, 1e-6).unwrap();
+    (h, out)
+}
+
+#[test]
+fn a_cancelled_large_term_leaves_the_small_one_in_the_output() {
+    // h[0] = 2^24, h[4] = 2^-4, q[0] = q[4] = k[0] = 2^10, b = 64 (beta = 1), a = -64 (exp(g) = 1).
+    let (h, out) = edge_case(|j| match j { 0 => 2f64.powi(24), 4 => 2f64.powi(-4), _ => 0.0 }, &[(0, 1024.0), (4, 1024.0)], &[(0, 1024.0)], -64.0, 64.0);
+    // f64: the update cancels h[0] (to about 1.6e-5, the L2 eps) and keeps h[4]; o is h'[4] q[4] plus that remainder.
+    assert!(h[0].abs() < 2e-5 && h[4] == 2f64.powi(-4), "{} {}", h[0], h[4]);
+    // Equal rows: y = o sigmoid(0) / sqrt(o^2 + eps), about 0.48 (o is about 4e-3, so eps shows); a
+    // kernel that loses the small term outputs 0.
+    let o = out.o[0];
+    assert!(out.y.iter().all(|&y| (y - 0.5 * o / (o * o + 1e-6).sqrt()).abs() < 1e-12 && y > 0.4), "{} for o = {o}", out.y[0]);
+    // FP32, as the kernel sees it (k[0] = 1, beta = exp(g) = 1): reassociated, (e h) q loses h[4] q[4]
+    // and d (k q) cancels the rest; from the updated state the small term survives.
+    let q = 1.0f32 / 2f32.sqrt() / 128f32.sqrt();
+    let (h0, h4, d) = (2f32.powi(24), 2f32.powi(-4), -(2f32.powi(24)));
+    assert_eq!((h0 * q + h4 * q) + d * q, 0.0);
+    assert!(((h0 + d) * q + h4 * q) > 0.0);
+}
+
+#[test]
+fn a_finite_output_whose_square_overflows_fp32_still_normalizes() {
+    // h[0] = 2^80, q[0] = 1, k = v = a = b = 0: exp(g) = 1/2, d = 0, o = 2^79 q[0], about 5.3e22.
+    let (_, out) = edge_case(|j| if j == 0 { 2f64.powi(80) } else { 0.0 }, &[(0, 1.0)], &[], 0.0, 0.0);
+    assert!(out.o.iter().all(|&o| o > 5e22 && (o as f32).is_finite() && (o as f32) * (o as f32) == f32::INFINITY));
+    assert!(out.y.iter().all(|&y| (y - 0.5).abs() < 1e-6), "{}", out.y[0]);
 }
 
 #[test]

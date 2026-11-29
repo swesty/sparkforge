@@ -23,9 +23,14 @@ The L2 norm needs all 128 rows of a head, which span 16 CTAs of the GEMV. The re
 
 Each warp owns 8 rows of its head's state, and each lane holds 4 consecutive key dimensions of each row (one 16-byte load per row). All 8 loads are issued before any arithmetic, which puts 64 KB in flight per SM.
 
-The kernel first decays its slice of the state (`e h`, in registers), then computes both dot products of the decayed state (`(e h) k` and `(e h) q`) in one pass, with interleaved warp reductions. It then uses `o = (e h) q + d (k q)`, so it never reduces the new state. Decaying first follows the reference's order and keeps the reductions finite whenever `e h` is: reducing the undecayed state would overflow FP32 for a state near 2^126 that a strong decay brings back into range. `verify` runs that case.
+The kernel follows the fork's order. It decays its slice of the state (`e h`, in registers), reduces `a = (e h) k`, updates and stores `h' = e h + d k`, then reduces `o = h' q` from the updated state. Two details matter:
 
-The 48 heads fill the 48 SMs once. In the prototype, 8, 16 and 32 warps all measured 29.4–30.9 µs; 16 warps uses 64 registers with no spills. The gated norm reduces the 128 BF16-rounded outputs through shared memory.
+- Decaying first keeps the reductions finite whenever `e h` is: reducing the undecayed state would overflow FP32 for a state near 2^126 that a strong decay brings back into range.
+- Reducing `o` from `h'` keeps every term `h'` keeps. The reassociated `o = (e h) q + d (k q)` saves no shuffles, and it can lose a small term next to a large one that `d k` then cancels: the output becomes 0 where `h' q` is not.
+
+`verify` runs both cases. The gated norm's sum of squares is rescaled by exact powers of two when a warp's largest output reaches 2^57, so finite outputs whose squares pass FP32 (from a 2^80 state, for example) still normalize. The fork's norm squares in FP32 and returns zero there. Below 2^57 the arithmetic is the plain sum.
+
+The 48 heads fill the 48 SMs once. In the prototype, 8, 16 and 32 warps all measured 29.4–30.9 µs; 16 warps uses 64 registers with no spills in the prototype and 74 in the final kernel, which also has no spills. The gated norm reduces the 128 BF16-rounded outputs through shared memory.
 
 ### 3. Two state pointers per kernel
 
@@ -37,11 +42,11 @@ The 48 heads fill the 48 SMs once. In the prototype, 8, 16 and 32 warps all meas
 
 ### 5. Accuracy contract and the 1,000-step check
 
-The recurrence accumulates in f32 and keeps an FP32 state, as the fork does. The f64 reference keeps an f64 state and rounds `o` to BF16 where the fork does. When the f32 and f64 values of `o` fall on either side of a BF16 rounding boundary, `o` differs by one BF16 ulp (at most 2^-7 relative). The output `y` then differs by up to that plus its own half ulp, at most about 1.2e-2, which is inside the 1/64 tolerance. Measured: 9.8e-3 over 1,000 steps x 6,144 outputs.
+The recurrence accumulates in f32 and keeps an FP32 state, as the fork does. The f64 reference keeps an f64 state and rounds `o` to BF16 where the fork does. When the f32 and f64 values of `o` fall on either side of a BF16 rounding boundary, `o` differs by one BF16 ulp (at most 2^-7 relative). The output `y` then differs by up to that plus its own half ulp, at most about 1.2e-2, which is inside the 1/64 tolerance. Measured: 9.2e-3 over 1,000 steps x 6,144 outputs.
 
 The state drift stays near f32 rounding. The delta rule is a contraction (`exp(g) < 1`, `beta` in (0, 1), unit `k`), so errors do not grow.
 
 ## Risks
 
-- **Output error margin:** 9.8e-3 against 1.56e-2. The bound in decision 5 is about 1.2e-2, so a different seed cannot exceed the tolerance unless the kernel is wrong.
+- **Output error margin:** 9.2e-3 against 1.56e-2. The bound in decision 5 is about 1.2e-2, so a different seed cannot exceed the tolerance unless the kernel is wrong.
 - **Shape coverage:** only key heads of 128 are planned. Other Qwen GDN models with 128-wide heads fit, and anything else stays planned.

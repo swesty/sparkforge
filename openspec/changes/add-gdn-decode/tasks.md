@@ -16,7 +16,7 @@
 ## 4. Verification on the GPU
 
 - [x] 4.1 Run the MXFP8 checks on `gemv_gdn_in_proj` with the q, k and v projections read from the conv state, and add the three-step conv check (two steps in place, one into a second slot). Verify on spark-5: both pass below 1/64, with the state shift exact.
-- [x] 4.2 Add the 1,000-step `gdn_recurrence` check (every step's output, drift at steps 1, 10, 100 and 1,000 with every sample counting, a two-slot first step, inputs packed 16-byte aligned, and one step from a 2^126 state under a strong decay) and its `--bench` timing over rotated states. Verify on spark-5 with `verify configs/qwen3.8-flash-next-nvfp4.json --bench`, and record the host, CUDA version, errors, drift, times and register counts in the PR.
+- [x] 4.2 Add the 1,000-step `gdn_recurrence` check (every step's output, drift at steps 1, 10, 100 and 1,000 with every sample counting, a two-slot first step, inputs packed 16-byte aligned, single steps from 2^126, cancellation and 2^80 states, and an error when the kernel is missing) and its `--bench` timing over rotated states. Verify on spark-5 with `verify configs/qwen3.8-flash-next-nvfp4.json --bench`, and record the host, CUDA version, errors, drift, times and register counts in the PR.
 
 ## 5. Docs and checks
 

@@ -299,12 +299,15 @@ activations not included). Walking M down each weight tile
 
 | Gated DeltaNet recurrence, Flash Next (spark-5, CUDA 13.0, 2026-11-28) | State bytes read + written | Max error | µs | GB/s |
 |---|---|---|---|---|
-| `gdn_recurrence` (48 heads x 128 x 128 FP32, with L2 norms, gates and gated norm) | 6.3 MB | 9.8e-3 over 1,000 steps | 27.4-27.5 | 229-230 |
+| `gdn_recurrence` (48 heads x 128 x 128 FP32, with L2 norms, gates and gated norm) | 6.3 MB | 9.2e-3 over 1,000 steps | 27.6-27.8 | 227-228 |
 
   The recurrence's bar is 35 µs per layer; the 36 GDN layers spend about 1.0 ms of a token in it. Over 1,000 steps the
-  FP32 state drifts from the f64 reference by 1.5e-6 of its largest value. One more step from a state of 2^126 under a
-  strong decay stays finite (drift 1.0e-6): the kernel decays the state before reducing it, as the reference does. The output error is BF16 rounding of `o`
-  where the f32 and f64 values straddle a rounding boundary (bounded near 1.2e-2, under the 1/64 tolerance).
+  FP32 state drifts from the f64 reference by 1.5e-6 of its largest value. The output error is BF16 rounding of `o`
+  where the f32 and f64 values straddle a rounding boundary (bounded near 1.2e-2, under the 1/64 tolerance). `verify` also
+  runs three single steps from crafted states: 2^126 under a strong decay (the kernel decays before reducing), a large
+  term the update cancels next to a small one it keeps (the output is reduced from the updated state, as the fork does),
+  and 2^80, whose outputs' squares pass FP32 (the norm's sum of squares is rescaled by powers of two). The fork's own
+  gated norm squares in FP32 and would return zero for that last case.
 
   MXFP8 timing rotates at least 8 weight copies, with scale bytes in the real range: with 2 copies of a 43.5 MB matrix
   (what 3x the L2 gives) part of it stayed in L2 and read 270-280 GB/s, and all-zero scale bytes timed only the rare

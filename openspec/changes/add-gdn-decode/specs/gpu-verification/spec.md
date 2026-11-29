@@ -10,15 +10,19 @@
 
 ### Requirement: The GDN recurrence check cannot pass on a partial or misaligned run
 
-Every sampled state drift SHALL count toward the `gdn_recurrence` pass, not only the last. Each step's input row SHALL be packed 16-byte aligned. One extra step SHALL start from a state of 2^126 under a strong decay (`a = 64`), and its output and state SHALL stay finite and match the reference.
+Every sampled state drift SHALL count toward the `gdn_recurrence` pass, not only the last. Each step's input row SHALL be packed 16-byte aligned. Three single steps SHALL start from crafted states (2^126 under a strong decay, a large term the update cancels beside a small one it keeps, and 2^80) and match the reference. A plan with a GDN layer whose `gdn_recurrence` kernel is missing SHALL fail `verify`.
 
 #### Scenario: An early state error fails the check
 - **WHEN** the drift after step 1 exceeds 1/64 but the outputs and the drift after step 1,000 are within it
 - **THEN** the `gdn_recurrence` row fails
 
-#### Scenario: A state near the FP32 limit
-- **WHEN** the extra step starts from a state of 2^126 with `a = 64`
-- **THEN** the output and the state are finite and within 1/64 of the reference
+#### Scenario: Crafted states
+- **WHEN** the single steps run from a 2^126 state with `a = 64`, from a row of 2^24 and 2^-4 whose 2^24 term the update cancels, and from a 2^80 state
+- **THEN** each output and state is finite and within 1/64 of the reference, including the nonzero output that the small term and the large outputs give
+
+#### Scenario: A missing recurrence kernel
+- **WHEN** the plan has a Gated DeltaNet layer but `gdn_recurrence` is not a generated, loaded kernel
+- **THEN** `verify` fails with an error naming `gdn_recurrence`
 
 ### Requirement: The GDN recurrence is timed against 35 µs
 
