@@ -183,6 +183,63 @@ pub fn qsa_select_smem_bytes(heads: u32, head_dim: u32, group_budget: u32) -> u6
     heads as u64 * head_dim as u64 * 4 + 4096 * 8 + win * 8 + 256 * 4 + 4 * 4 + 4
 }
 
+/// The Gated DeltaNet decode kernels of a hybrid model (kernel-planning "Gated DeltaNet layers run
+/// as two kernels"): `gemv_gdn_in_proj`, the fused MXFP8 input projection with the causal conv1d
+/// and SiLU of the q, k and v rows in its epilogue, and `gdn_recurrence`, one CTA per value head
+/// for the q and k L2 norms, the gates, the gated delta rule on the FP32 state and the gated RMSNorm.
+#[derive(Debug, Clone, Serialize)]
+pub struct GdnPlan {
+    pub key_heads: u32,
+    pub value_heads: u32,
+    pub key_head_dim: u32,
+    pub value_head_dim: u32,
+    pub conv_kernel: u32,
+    /// Conv channels: the q, k and v rows of `gdn_in_proj`, first in its row order.
+    pub qkv_rows: u32,
+    /// Rows of `gdn_in_proj`: q, k, v, then z, a and b.
+    pub in_proj_rows: u32,
+    /// `gdn_recurrence`: one CTA per value head, `warps` warps each.
+    pub ctas: u32,
+    pub warps: u32,
+    /// The output gate of the gated RMSNorm (`output_gate_type`). Always `sigmoid`: the config
+    /// parser rejects any other `output_gate_type`, so a hybrid model with another gate never
+    /// reaches the planner.
+    pub gate: &'static str,
+    /// FP32 recurrent state and BF16 conv state of one layer.
+    pub state_bytes: u64,
+    pub conv_state_bytes: u64,
+}
+
+/// Warps per `gdn_recurrence` CTA: each owns value_head_dim / 16 rows of its head's state.
+pub const GDN_WARPS: u32 = 16;
+
+/// The Gated DeltaNet plan of a hybrid model, or None when its shapes are outside what the kernels
+/// cover: a key head of 128 (one lane holds 4 of its dimensions), a value head a multiple of 16 of
+/// at most 256 (whole rows per warp, at most 16 per warp), conv kernel 4, value heads a multiple of
+/// key heads, and the four input projections fused into one MXFP8 `gdn_in_proj` GEMV that is
+/// generated (its activation vector fits shared memory).
+pub fn plan_gdn(m: &ModelSpec, h: &Hybrid, gemv: &[GemvPlan], t: &Target) -> Option<GdnPlan> {
+    let g = &h.gdn;
+    let in_proj_rows = g.qkv_dim() + g.value_dim() + 2 * g.value_heads;
+    let fused = gemv.iter().any(|p| p.linear == "gdn_in_proj" && p.mxfp8 && p.n == in_proj_rows && p.k == m.hidden && p.smem_bytes <= t.smem_per_block_optin);
+    let ok = fused && g.key_head_dim == 128 && g.value_head_dim.is_multiple_of(GDN_WARPS) && (GDN_WARPS..=256).contains(&g.value_head_dim)
+        && g.conv_kernel == 4 && g.key_heads >= 1 && g.value_heads.is_multiple_of(g.key_heads);
+    ok.then(|| GdnPlan {
+        key_heads: g.key_heads,
+        value_heads: g.value_heads,
+        key_head_dim: g.key_head_dim,
+        value_head_dim: g.value_head_dim,
+        conv_kernel: g.conv_kernel,
+        qkv_rows: g.qkv_dim(),
+        in_proj_rows,
+        ctas: g.value_heads,
+        warps: GDN_WARPS,
+        gate: "sigmoid",
+        state_bytes: g.state_bytes(),
+        conv_state_bytes: g.conv_state_bytes(),
+    })
+}
+
 /// The MoE router of one decode row (kernel-codegen `moe_router`): the BF16 router GEMV, one warp
 /// per expert, then the last CTA's top-k with softmax weights.
 #[derive(Debug, Clone, Serialize)]
@@ -444,6 +501,8 @@ pub struct Plan {
     pub prefill_attn: Option<PrefillAttnPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qsa_indexer: Option<QsaIndexerPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gdn: Option<GdnPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moe_router: Option<MoeRouterPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1325,9 +1384,20 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     gemv.push(gemv_of(&lm));
     let moe_router = plan_moe_router(m, &ls, t, &mut notes);
     let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref(), t, &mut notes);
+    let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
+    if gdn.is_some() {
+        // The conv1d runs in the epilogue of the fused input projection, and the gated RMSNorm at
+        // the end of the recurrence: their op classes fold into those with the same bytes.
+        for (from, into) in [("gdn_conv1d", "gdn_in_proj"), ("gdn_gated_norm", "gdn_recurrence")] {
+            if let Some(i) = ops.iter().position(|o| o.name == from) {
+                let b = ops.remove(i).bytes_per_token;
+                if let Some(o) = ops.iter_mut().find(|o| o.name == into) { o.bytes_per_token += b; }
+            }
+        }
+    }
     if let Some(h) = &m.hybrid {
         let names = |f: &dyn Fn(&GemvPlan) -> bool| -> Vec<String> { gemv.iter().filter(|g| f(g)).map(|g| format!("gemv_{}", g.linear)).collect() };
-        let (fp4, mx8, hc) = (names(&|g| g.fp4.is_some()), names(&|g| g.mxfp8 && g.smem_bytes <= t.smem_per_block_optin), names(&|g| g.hc.is_some()));
+        let (fp4, mx8, hc) = (names(&|g| g.fp4.is_some()), names(&|g| g.mxfp8 && g.smem_bytes <= t.smem_per_block_optin && !(gdn.is_some() && g.linear == "gdn_in_proj")), names(&|g| g.hc.is_some()));
         let mut generated = vec![];
         if !fp4.is_empty() { generated.push(format!("the NVFP4 GEMVs {}", fp4.join(", "))); }
         if !mx8.is_empty() { generated.push(format!("the MXFP8 GEMVs {}", mx8.join(", "))); }
@@ -1340,6 +1410,7 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
         }
         if plan_qsa_indexer(m, h, t).is_some() { generated.push("the QSA indexer kernels qsa_index_prep, qsa_index_select".into()); }
         if !hc.is_empty() { generated.push(format!("the HyperConnection kernels {}", hc.join(", "))); }
+        if gdn.is_some() { generated.push("the Gated DeltaNet kernels gemv_gdn_in_proj (with the conv1d epilogue), gdn_recurrence".into()); }
         // "A", "A and B", "A, B and C".
         let generated = match generated.split_last() {
             Some((last, rest)) if !rest.is_empty() => vec![format!("{} and {last}", rest.join(", "))],
@@ -1390,6 +1461,7 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
         attn: plan_attn(m, t, attn_ctx),
         prefill_attn: if m.hybrid.is_some() { None } else { plan_prefill_attn(m, t, o.prefill_tokens) },
         qsa_indexer: m.hybrid.as_ref().and_then(|h| plan_qsa_indexer(m, h, t)),
+        gdn,
         moe_router,
         moe_layer,
         norm: plan_norm(m.hidden, t),

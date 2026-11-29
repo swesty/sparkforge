@@ -88,7 +88,7 @@ fn flash_next_plans_one_op_per_distinct_kernel() {
     let p = plan_of(&spec_of(&raw()).unwrap());
     let names: std::collections::BTreeSet<&str> = p.ops.iter().map(|o| o.name.as_str()).collect();
     assert_eq!(names.len(), p.ops.len(), "op names are unique");
-    assert!((25..=40).contains(&p.ops.len()), "about 30 distinct kernels, not one per layer: {}", p.ops.len());
+    assert!((20..=40).contains(&p.ops.len()), "about 25 distinct kernels, not one per layer: {}", p.ops.len());
     let op = |n: &str| p.ops.iter().find(|o| o.name == n).unwrap_or_else(|| panic!("missing op {n}"));
     // The projections that share an input are one GEMV over their stacked rows: GDN q/k/v, z, a, b
     // (10240 + 6144 + 48 + 48) and sparse-attention q (with its gate), k, v, indexer (12288 + 512 +
@@ -100,13 +100,22 @@ fn flash_next_plans_one_op_per_distinct_kernel() {
     }
     // Fusing changes no byte: the fused classes read exactly what their members did.
     let mb = |n: &str| op(n).bytes_per_token / 1e6;
-    assert!(close(mb("gdn_in_proj"), 36.0 * 16480.0 * 2560.0 * 1.03125 / 1e6, 1e-9) && close(mb("qsa_in_proj"), 12.0 * 13952.0 * 2560.0 * 1.03125 / 1e6, 1e-9));
+    // The conv1d runs in gdn_in_proj's epilogue: its op class adds the conv state read and written
+    // (10240 x 3 BF16) and the conv weights (10240 x 4 BF16) per layer.
+    let conv = 2.0 * 10240.0 * 3.0 * 2.0 + 10240.0 * 4.0 * 2.0;
+    assert!(close(mb("gdn_in_proj"), 36.0 * (16480.0 * 2560.0 * 1.03125 + conv) / 1e6, 1e-9) && close(mb("qsa_in_proj"), 12.0 * 13952.0 * 2560.0 * 1.03125 / 1e6, 1e-9));
+    // The gated RMSNorm runs at the end of the recurrence: the FP32 state read and written, plus its
+    // 128-wide norm counted at 4 bytes per element.
+    assert!(close(mb("gdn_recurrence"), 36.0 * (2.0 * 48.0 * 128.0 * 128.0 * 4.0 + 128.0 * 4.0) / 1e6, 1e-9));
+    for n in ["gdn_conv1d", "gdn_gated_norm"] {
+        assert!(p.ops.iter().all(|o| o.name != n), "{n} is folded");
+    }
     let g = p.gemv.iter().find(|g| g.linear == "gdn_in_proj").unwrap();
     assert_eq!((g.mxfp8, g.warps_per_block, g.rows_per_warp, g.grid, g.smem_bytes), (true, 8, 1, 2060, 5120));
     assert_eq!(op("expert_gate_up").format, Some(WeightFormat::Nvfp4));
     assert_eq!((op("hc_down_inject").per_token, op("hc_down_final").per_token, op("hc_up").per_token), (96, 1, 97));
     assert_eq!((op("lm_head").per_token, op("lm_head").format), (1, Some(WeightFormat::Bf16)));
-    for n in ["gdn_recurrence", "gdn_conv1d", "qsa_sparse_attention", "qsa_indexer_score_topk", "ple_ngram_gather", "hc_down_inject", "hc_up"] {
+    for n in ["gdn_recurrence", "qsa_sparse_attention", "qsa_indexer_score_topk", "ple_ngram_gather", "hc_down_inject", "hc_up"] {
         op(n);
     }
     // Sparse attention splits are sized for the selected positions, not the whole context.
@@ -136,10 +145,11 @@ fn mxfp8_experts() -> Value {
 const HC_KERNELS: [&str; 3] = ["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up"];
 
 /// Flash Next's generated kernels in manifest order (without the indexer): the HyperConnection
-/// mixers, its GEMVs and the MoE layer kernels (F9: the mixed gate/up and down).
-const FLASH_NEXT_KERNELS: [&str; 14] = ["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_gdn_in_proj", "gemv_gdn_out_proj",
+/// mixers, its GEMVs, the MoE layer kernels (F9: the mixed gate/up and down) and the Gated DeltaNet
+/// recurrence.
+const FLASH_NEXT_KERNELS: [&str; 15] = ["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_gdn_in_proj", "gemv_gdn_out_proj",
     "gemv_qsa_in_proj", "gemv_qsa_o_proj", "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down",
-    "moe_mixed_gate_up", "moe_mixed_down"];
+    "gdn_recurrence", "moe_mixed_gate_up", "moe_mixed_down"];
 
 /// The MoE layer kernels a mixed layer generates at `moe_route_topk`: F9's two, or the composed
 /// fallback's two.
@@ -162,7 +172,7 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     // One manifest entry per op class, except that `router` and `moe_route_topk` are `moe_router`,
     // `moe_mixed_gate_up` and `moe_mixed_down`, and the QSA indexer op is two kernels.
     assert_eq!(g.kernels.len(), p.ops.len() + 2);
-    assert_eq!(generated(&g), (with_indexer(&FLASH_NEXT_KERNELS), 16));
+    assert_eq!(generated(&g), (with_indexer(&FLASH_NEXT_KERNELS), 17));
     let router = g.kernels.iter().find(|k| k.entry == "moe_router").unwrap();
     assert_eq!((router.grid, router.block, router.dyn_smem), ([64, 1, 1], 256, 5120));
     // F9: 10 splits x 10 slots x 10 (gate, up) tile pairs = 125 routed CTAs, then 641 shared warps
@@ -185,7 +195,9 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     let sel = g.kernels.iter().find(|k| k.entry == "qsa_index_select").unwrap();
     assert_eq!((sel.grid, sel.block), ([96, 1, 1], 256));
     let qkvz = g.kernels.iter().find(|k| k.entry == "gemv_gdn_in_proj").unwrap();
-    assert_eq!((qkvz.grid, qkvz.block, qkvz.dyn_smem, qkvz.args.clone()), ([2060, 1, 1], 256, 5120, vec!["W", "S", "x", "y"]));
+    assert_eq!((qkvz.grid, qkvz.block, qkvz.dyn_smem, qkvz.args.clone()), ([2060, 1, 1], 256, 5120, vec!["W", "S", "x", "y", "conv_w", "conv_in", "conv_out"]));
+    let rec = g.kernels.iter().find(|k| k.entry == "gdn_recurrence").unwrap();
+    assert_eq!((rec.grid, rec.block, rec.dyn_smem, rec.args.len()), ([48, 1, 1], 512, 0, 7));
     let up = g.kernels.iter().find(|k| k.entry == "gemv_expert_gate_up").unwrap();
     assert_eq!((up.grid, up.block, up.dyn_smem), ([3, 5, 10], 256, 0));
     // The fused gate/up rows take gate and up scales from the [E, 3] table; down reads column 2.
@@ -197,10 +209,13 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     assert!(src.contains("constexpr int GU_SPLITS = 10, GU_KTPS = 16, GU_RCTAS = 125, GU_U = 2;")
         && src.contains("constexpr int DN_SPLITS = 3, DN_KTPS = 14, DN_RCTAS = 150, DN_U = 4;"), "{src}");
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
-    assert!(note.contains("the NVFP4 GEMVs gemv_expert_gate_up, gemv_expert_down, the MXFP8 GEMVs gemv_gdn_in_proj, gemv_gdn_out_proj, \
+    assert!(note.contains("the NVFP4 GEMVs gemv_expert_gate_up, gemv_expert_down, the MXFP8 GEMVs gemv_gdn_out_proj, \
         gemv_qsa_in_proj, gemv_qsa_o_proj, gemv_shared_gate_up, gemv_shared_down, the MoE kernels moe_router, moe_mixed_gate_up, moe_mixed_down, \
-        the QSA indexer kernels qsa_index_prep, qsa_index_select and the HyperConnection kernels gemv_hc_down_inject, gemv_hc_down_final, \
-        gemv_hc_up are generated"), "{note}");
+        the QSA indexer kernels qsa_index_prep, qsa_index_select, the HyperConnection kernels gemv_hc_down_inject, gemv_hc_down_final, \
+        gemv_hc_up and the Gated DeltaNet kernels gemv_gdn_in_proj (with the conv1d epilogue), gdn_recurrence are generated"), "{note}");
+    // The conv epilogue covers the q, k and v rows (the first 10,240 of gdn_in_proj).
+    assert!(src.contains("namespace gemv_gdn_in_proj_ns {\nconstexpr int QKV = 10240;") && src.contains("conv_out[(size_t)row * 3 + 2] = yv;"), "{src}");
+    assert!(src.contains("constexpr int HK = 16, HV = 48, DK = 128, DV = 128, WARPS = 16,"), "{src}");
     // HyperConnection: down grid (row blocks of 8, 4 streams), up one output per warp.
     let k = |e: &str| g.kernels.iter().find(|k| k.entry == e).unwrap();
     assert_eq!((k("gemv_hc_down_inject").grid, k("gemv_hc_down_final").grid, k("gemv_hc_up").grid), ([41, 4, 1], [40, 4, 1], [320, 1, 1]));
@@ -367,7 +382,7 @@ fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_only_its_m
     let p = plan_of(&spec_of(&mxfp8_experts()).unwrap());
     let want: Vec<&str> = FLASH_NEXT_KERNELS.iter().copied().filter(|e| !e.starts_with("gemv_expert") && !MOE_LAYER_KERNELS.contains(e)).collect();
     assert!(p.moe_layer.is_none());
-    assert_eq!(generated(&codegen::generate(&p)), (with_indexer(&want), 12));
+    assert_eq!(generated(&codegen::generate(&p)), (with_indexer(&want), 13));
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
     let p = plan_of(&spec_of(&nothing_generated()).unwrap());
     assert_eq!(generated(&codegen::generate(&p)), (HC_KERNELS.to_vec(), 3));
