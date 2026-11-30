@@ -91,7 +91,7 @@ Generated kernels (all compile for `sm_121a` with NVRTC 13 and match the CPU ref
   residual from the decayed state, as the fork computes it), then the gated RMSNorm `o rstd w sigmoid(z)`. Unlike the
   fork, the L2 norms, the RMS norm and the gate stay finite wherever their true values are: the sums of squares are
   rescaled by exact powers of two, and g is formed as `-exp(A_log + log softplus)` from an exact `a + dt_bias` (its
-  sides at ±20 chosen from that exact sum). The
+  sides at ±20 chosen from that exact sum, its halves and low part kept subnormal under fast math). The
   delta-rule update itself is plain FP32, as in the fork (`v - h k` can overflow for a state near 2^127).
   Both take separate input and output state pointers, so a step can write a second slot for rollback.
 - `gemm_<linear>` — BF16 prefill GEMM (C = A · Wᵀ, f32 accumulation) with the prompt length as an argument: a
