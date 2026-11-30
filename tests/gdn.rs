@@ -2,7 +2,7 @@
 //! in `sparkforge verify` on a GB10.
 use serde_json::Value;
 use sparkforge::fp4::Rng;
-use sparkforge::gdn::{conv_step, decay, random_input, recurrence_err, step, unwritten, Params, Shape, SENTINEL};
+use sparkforge::gdn::{conv_step, decay, random_input, recurrence_err, same_bits, step, unwritten, Params, Shape, SENTINEL};
 use sparkforge::hc::{bf16_round, bf2f, f2bf};
 use sparkforge::{codegen, config::ModelSpec, plan, target::GB10};
 
@@ -373,17 +373,20 @@ fn huge_q_and_k_normalize_and_a_huge_gate_decays_finitely() {
 
 #[test]
 fn the_softplus_side_follows_the_exact_gate_input_at_20() {
-    // x = a + dt_bias is held as 2 (s + t). With a = 20 and dt_bias = 2^-60, s rounds to exactly 10
-    // and t = 2^-61: x is above 20, so log softplus(x) is log x (= log s + ln 2, t far below its
-    // precision), not log(log1p(e^x)), which differs by about 1e-10 in u.
+    // x = a + dt_bias is held as s + t (a finite sum, so unscaled). With a = 20 and dt_bias = 2^-60,
+    // s rounds to exactly 20 and t = 2^-60: x is above 20, so log softplus(x) is log x (t far below
+    // its precision), not log(log1p(e^x)), which differs by about 1e-10 in u.
     let (a_log, tiny) = (-3.0, 2f64.powi(-60));
-    let (ha, hd) = (10.0, tiny / 2.0);
-    assert!(ha + hd == 10.0, "s rounds to 10; only t carries dt_bias");
+    assert!(20.0 + tiny == 20.0, "s rounds to 20; only t carries dt_bias");
     let at = |u: f64| (-u.exp()).exp();
-    let (linear, smooth) = (at(a_log + (10f64.ln() + std::f64::consts::LN_2)), at(a_log + 20f64.exp().ln_1p().ln()));
+    let (linear, smooth) = (at(a_log + 20f64.ln()), at(a_log + 20f64.exp().ln_1p().ln()));
     assert_eq!(decay(a_log, 20.0, tiny), linear, "just above 20");
     assert!((linear - smooth).abs() > 1e-12, "the two branches differ here");
     assert_eq!(decay(a_log, 20.0, 0.0), smooth, "exactly 20 is not above it");
+    // The smallest positive subnormal: halving it first (2^-1075) rounds to 0 and loses the side.
+    let sub = f64::from_bits(1);
+    assert!(sub > 0.0 && sub / 2.0 == 0.0);
+    assert_eq!(decay(a_log, 20.0, sub), linear, "a subnormal dt_bias still puts x above 20");
     // Below -20 likewise: a = -20, dt_bias = -2^-60 gives s = -10, t = -2^-61 and the x - e^x / 2 form;
     // exactly -20 takes the general one. A_log = 20 puts u near 0, where the general form's 20 +
     // log(...) cancellation shows (about 6e-16 in exp(g)) and the fused 2 s + A_log does not.
@@ -391,11 +394,27 @@ fn the_softplus_side_follows_the_exact_gate_input_at_20() {
     assert_eq!(decay(20.0, -20.0, -tiny), below, "just below -20");
     assert_ne!(below, at(20.0 + (-20f64 - tiny).exp().ln_1p().ln()), "the two branches differ here");
     assert_eq!(decay(20.0, -20.0, 0.0), at(20.0 + (-20f64).exp().ln_1p().ln()), "exactly -20 is not below it");
+    let below_sub = at(2f64.mul_add(-10.0, 20.0) + (-sub - (-20f64).exp() / 2.0));
+    assert_eq!(decay(20.0, -20.0, -sub), below_sub, "a negative subnormal dt_bias still puts x below -20");
+    assert_ne!(below_sub, at(20.0 + (-20f64).exp().ln_1p().ln()), "the two branches differ here");
+    // A sum past f64 still goes through the halves (log x = log s + ln 2).
+    assert!(f64::MAX + f64::MAX == f64::INFINITY && decay(-710.0, f64::MAX, f64::MAX) > 0.1);
     // The kernel's f32 model: with dt_bias = 2^-30, xs = 10 and xt = 2^-31.
     let at32 = |u: f32| (-u.exp()).exp();
     assert_eq!(gate(-3.0, 20.0, 2f32.powi(-30)), at32(-3.0 + (10f32.ln() + std::f32::consts::LN_2)));
     assert_eq!(gate(-3.0, 20.0, 0.0), at32(-3.0 + 20f32.exp().ln_1p().ln()));
     assert_eq!(gate(-3.0, -20.0, -(2f32.powi(-30))), at32(2f32.mul_add(-10.0, -3.0) + -(2f32.powi(-30))));
+}
+
+#[test]
+fn the_second_slot_source_is_compared_bit_for_bit() {
+    // A kernel that writes -0.0 over a +0.0 source element changes the source, though == says not.
+    let h0 = [1.0f32, 0.0, 0.0, 2.0];
+    assert!(-0.0f32 == 0.0);
+    assert!(same_bits(&h0, &h0));
+    assert!(!same_bits(&h0, &[1.0, -0.0, 0.0, 2.0]), "a sign flip on a zero is a write");
+    assert!(!same_bits(&h0, &[1.0, 0.0, 0.0]), "a shorter state is not the same");
+    assert!(same_bits(&[f32::NAN], &[f32::NAN]) && !same_bits(&[f32::NAN], &[f32::from_bits(SENTINEL)]));
 }
 
 #[test]

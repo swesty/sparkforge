@@ -1074,7 +1074,7 @@ impl Ctx<'_> {
             unsafe { s.launch_builder(f).arg(&x).arg(&dal).arg(&ddt).arg(&dnw).arg(&src).arg(&dst).arg(&mut y).launch(cfg(k.grid, k.block, k.dyn_smem))? };
             let want = crate::gdn::step(&sh, &par, &mut href, &inputs[t * stride..t * stride + rows], eps)?;
             if t == 0 {
-                slot_ok = s.memcpy_dtov(&sa)? == h0;
+                slot_ok = crate::gdn::same_bits(&s.memcpy_dtov(&sa)?, &h0);
                 stale += unwritten(&s.memcpy_dtov(&sb)?);
             }
             if [0, 9, 99, GDN_STEPS - 1].contains(&t) {
@@ -1142,7 +1142,7 @@ impl Ctx<'_> {
                 drift = if d.is_nan() || drift.is_nan() { f64::NAN } else { drift.max(d) };
                 if dst == p2 {
                     stale = unwritten(&h);
-                    if s.memcpy_dtov(&st)? != h0 {
+                    if !crate::gdn::same_bits(&s.memcpy_dtov(&st)?, &h0) {
                         return Ok((yerr, drift, false, stale));
                     }
                 }

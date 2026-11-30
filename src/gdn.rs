@@ -106,6 +106,12 @@ pub fn recurrence_err(outputs: &[f64], drift: &[f64], source_untouched: bool) ->
 /// is counted rather than mistaken for a stored 0.
 pub const SENTINEL: u32 = 0x7fc0_dead;
 
+/// Whether two states hold the same bits element for element. `verify` checks a second slot's
+/// source with this rather than `==`, under which +0.0 equals -0.0 (and a NaN equals nothing).
+pub fn same_bits(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
 /// How many elements of a destination state still hold `SENTINEL`, that is, were not stored.
 pub fn unwritten(state: &[f32]) -> usize {
     state.iter().filter(|x| x.to_bits() == SENTINEL).count()
@@ -113,22 +119,33 @@ pub fn unwritten(state: &[f32]) -> usize {
 
 /// exp(g) for g = -exp(A_log) softplus(a + dt_bias) (softplus linear above 20), in f64 without
 /// overflow or cancellation, as the kernel computes it: exp(-exp(u)), u = A_log + log softplus(x),
-/// with x = a + dt_bias held exactly as 2 (s + t). The halves cannot overflow, and the two-sum keeps
-/// what the rounded sum drops (f64 cannot hold, say, -2^100 - 1, and losing the -1 changes u when
-/// A_log = 2^100). log softplus(x) is log x = log s + ln 2 above 20 and x - e^x / 2 below -20 (error
-/// below e^2x), the side decided from the exact x: s = 10 with t > 0 is above 20, s = -10 with t < 0
-/// below -20. An infinite x has no low part: a = -inf gives 1 and a = +inf gives 0.
+/// with x = a + dt_bias held exactly as k (s + t) by a two-sum, which keeps what the rounded sum drops
+/// (f64 cannot hold, say, -2^100 - 1, and losing the -1 changes u when A_log = 2^100). k = 1 (the
+/// inputs themselves) while a + dt_bias is finite, so a subnormal dt_bias is not halved to zero;
+/// k = 2 (their halves, which cannot overflow) only where two finite inputs' sum overflows. log
+/// softplus(x) is log x = log s + ln k above 20 and x - e^x / 2 below -20 (error below e^2x), the side
+/// decided from the exact x: s = 20 / k with t > 0 is above 20, s = -20 / k with t < 0 below -20. An
+/// infinite x has no low part: a = -inf gives 1 and a = +inf gives 0.
 pub fn decay(a_log: f64, a: f64, dt_bias: f64) -> f64 {
-    let (ha, hd) = (a / 2.0, dt_bias / 2.0);
-    let s = ha + hd;
-    let b = s - ha;
-    let t = if s.is_finite() { (ha - (s - b)) + (hd - b) } else { 0.0 };
-    let u = if s > 10.0 || (s == 10.0 && t > 0.0) {
-        a_log + (s.ln() + std::f64::consts::LN_2)
-    } else if s < -10.0 || (s == -10.0 && t < 0.0) {
-        2f64.mul_add(s, a_log) + (2.0 * t - (2.0 * s).exp() / 2.0)
+    let two_sum = |p: f64, q: f64| {
+        let s = p + q;
+        let b = s - p;
+        (s, if s.is_finite() { (p - (s - b)) + (q - b) } else { 0.0 })
+    };
+    let (s, t) = two_sum(a, dt_bias);
+    let (s, t, k) = if s.is_finite() || !(a.is_finite() && dt_bias.is_finite()) {
+        (s, t, 1.0)
     } else {
-        a_log + (2.0 * (s + t)).exp().ln_1p().ln()
+        let (s, t) = two_sum(a / 2.0, dt_bias / 2.0);
+        (s, t, 2.0)
+    };
+    let edge = 20.0 / k;
+    let u = if s > edge || (s == edge && t > 0.0) {
+        a_log + (s.ln() + if k == 2.0 { std::f64::consts::LN_2 } else { 0.0 })
+    } else if s < -edge || (s == -edge && t < 0.0) {
+        k.mul_add(s, a_log) + (k * t - (k * s).exp() / 2.0)
+    } else {
+        a_log + (k * (s + t)).exp().ln_1p().ln()
     };
     (-u.exp()).exp()
 }

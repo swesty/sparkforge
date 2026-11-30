@@ -33,3 +33,11 @@ Before each `gdn_recurrence` launch into a separate destination, in the single s
 #### Scenario: A skipped store into the second slot
 - **WHEN** a kernel does not store the zero-valued elements of the updated state when the two state pointers differ
 - **THEN** `verify` fails, reporting the elements left unwritten
+
+### Requirement: A second slot's source is compared bit for bit
+
+When `gdn_recurrence` runs into a separate destination, in the single steps and in step 1 of the long run, `verify` SHALL compare the source state with its initial contents bit for bit, so a write that keeps the value but changes the bits (such as -0.0 over +0.0) fails.
+
+#### Scenario: A sign flip on a zero source element
+- **WHEN** a kernel writes -0.0 over a +0.0 element of the source while storing the correct destination and output
+- **THEN** `verify` fails, reporting the source as written
