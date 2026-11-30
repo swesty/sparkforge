@@ -147,6 +147,13 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
     let (spec, ck) = open_checkpoint(dir)?;
+    if spec.hybrid.is_some() {
+        let plan = checkpoint_plan(&spec);
+        let manifest = codegen::generate(&plan);
+        let program = sparkforge::engine::program::DecodeProgram::from_resolved_plan(&plan)?;
+        program.bind(&manifest)?.require_complete()?;
+        anyhow::bail!("Flash Next decode launch binding is ready, but graph execution is not available");
+    }
     sparkforge::reference::require_dense(&spec)?;
     let p = checkpoint_plan(&spec);
     let m = &p.model;

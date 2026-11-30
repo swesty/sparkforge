@@ -78,6 +78,7 @@ pub struct DecodeStage<'a> {
 
 #[derive(Debug)]
 pub struct DecodeProgram<'a> {
+    pub(super) plan: &'a Plan,
     pub stages: Vec<DecodeStage<'a>>,
     pub context_free_bytes: f64,
     pub context_read_bytes: f64,
@@ -182,6 +183,7 @@ impl<'a> DecodeProgram<'a> {
             .sum();
         let context_read_bytes = hybrid_ctx_bytes(&plan.model, hybrid, plan.budget.ctx);
         Ok(Self {
+            plan,
             stages,
             context_free_bytes,
             context_read_bytes,

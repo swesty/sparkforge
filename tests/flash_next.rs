@@ -1324,3 +1324,49 @@ fn flash_next_decode_program_orders_the_ple_boundary_and_accounts_for_each_stage
     op.per_token -= 1;
     assert!(DecodeProgram::build(&invalid, 1).unwrap_err().to_string().contains("gdn_out_proj"));
 }
+
+#[test]
+fn decode_binding_uses_manifest_abi_and_distinct_runtime_buffers() {
+    use sparkforge::engine::binding::Buffer;
+    use sparkforge::engine::program::{DecodeProgram, Stage};
+
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let mut generated = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let bound = program.bind(&generated).unwrap();
+    assert_eq!(bound.launches.len(), 494);
+    let launches = |stage| bound.launches.iter().filter(move |launch| launch.stage == stage);
+    let entries = |stage| launches(stage).map(|launch| launch.kernel.entry.as_str()).collect::<Vec<_>>();
+    assert_eq!(entries(Stage::Gdn { layer: 0 }), [
+        "gemv_gdn_in_proj", "gdn_recurrence", "gemv_gdn_out_proj",
+    ]);
+    assert_eq!(entries(Stage::Qsa { layer: 3 }), [
+        "gemv_qsa_in_proj", "qsa_index_prep", "qsa_index_select", "gemv_qsa_o_proj",
+    ]);
+    assert_eq!(entries(Stage::Moe { layer: 0 }), [
+        "moe_router", "moe_mixed_gate_up", "moe_mixed_down",
+    ]);
+    let [in_proj, recurrence, _] = launches(Stage::Gdn { layer: 0 }).collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!(in_proj.args[3], recurrence.args[0]);
+    assert_eq!(in_proj.args[5], Buffer::Layer(0, "gdn_conv"));
+    assert_eq!(recurrence.args[4], Buffer::Layer(0, "gdn_state"));
+    assert_eq!(launches(Stage::Gdn { layer: 1 }).nth(1).unwrap().args[4], Buffer::Layer(1, "gdn_state"));
+
+    let after_ple = launches(Stage::MixAttention { layer: 1 }).next().unwrap();
+    assert_eq!(after_ple.args[2], Buffer::Output(Stage::Ple { layer: 1 }, "wide"));
+    assert_eq!(after_ple.args[3], Buffer::Null);
+    let index = launches(Stage::Qsa { layer: 3 }).nth(1).unwrap();
+    assert_eq!(index.args[0], Buffer::View(Stage::Qsa { layer: 3 }, "projection", 26_624));
+    assert_eq!(index.args[5], Buffer::Header("position"));
+    let router = launches(Stage::Moe { layer: 0 }).next().unwrap();
+    assert_eq!(router.args[0].checkpoint_name().as_deref(), Some("layers.0.mlp.gate.weight"));
+
+    assert_eq!(bound.missing.iter().copied().collect::<Vec<_>>(), [
+        "argmax_advance", "embed_gather", "lm_head", "ple_conv_norm_apply", "ple_key_proj",
+        "ple_ngram_gather", "ple_value_proj", "qsa_qk_norm_rope_kv_append", "qsa_sparse_attention",
+    ]);
+    assert!(bound.require_complete().is_err());
+
+    generated.kernels.iter_mut().find(|k| k.entry == "qsa_index_select").unwrap().args.swap(0, 1);
+    assert!(program.bind(&generated).unwrap_err().to_string().contains("qsa_index_select"));
+}
