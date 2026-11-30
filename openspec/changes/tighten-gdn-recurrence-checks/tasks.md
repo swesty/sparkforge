@@ -9,7 +9,8 @@
 ## 2. Gate
 
 - [x] 2.1 Decide the softplus side from both parts of the exact x in `gdn::decay`, the kernel and the f32 test model; host checks at exactly 20 and -20 and just past each.
-- [x] 2.2 Form the reference's exact sum from the inputs while it is finite in f64 (the halves only where it overflows); host checks with the smallest f64 subnormal at 20 and -20.
+- [x] 2.2 Form the reference's exact sum from the inputs while it is finite in f64 (the halves only where it overflows); host checks with the smallest f64 subnormal at 20 and -20, and with a finite sum whose two-sum step overflows (decay 1, not NaN).
+- [x] 2.3 Check the f32 gate model's side directly at exactly ±20 and just either side of each, so dropping a tie-breaker fails.
 
 ## 3. GB10
 

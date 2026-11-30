@@ -121,8 +121,9 @@ pub fn unwritten(state: &[f32]) -> usize {
 /// overflow or cancellation, as the kernel computes it: exp(-exp(u)), u = A_log + log softplus(x),
 /// with x = a + dt_bias held exactly as k (s + t) by a two-sum, which keeps what the rounded sum drops
 /// (f64 cannot hold, say, -2^100 - 1, and losing the -1 changes u when A_log = 2^100). k = 1 (the
-/// inputs themselves) while a + dt_bias is finite, so a subnormal dt_bias is not halved to zero;
-/// k = 2 (their halves, which cannot overflow) only where two finite inputs' sum overflows. log
+/// inputs themselves) while a + dt_bias and the two-sum's low part are finite, so a subnormal
+/// dt_bias is not halved to zero; k = 2 (their halves, which cannot overflow) where two finite
+/// inputs' sum, or a step of its two-sum (s - a, near the top of the range), overflows. log
 /// softplus(x) is log x = log s + ln k above 20 and x - e^x / 2 below -20 (error below e^2x), the side
 /// decided from the exact x: s = 20 / k with t > 0 is above 20, s = -20 / k with t < 0 below -20. An
 /// infinite x has no low part: a = -inf gives 1 and a = +inf gives 0.
@@ -133,7 +134,7 @@ pub fn decay(a_log: f64, a: f64, dt_bias: f64) -> f64 {
         (s, if s.is_finite() { (p - (s - b)) + (q - b) } else { 0.0 })
     };
     let (s, t) = two_sum(a, dt_bias);
-    let (s, t, k) = if s.is_finite() || !(a.is_finite() && dt_bias.is_finite()) {
+    let (s, t, k) = if (s.is_finite() && t.is_finite()) || !(a.is_finite() && dt_bias.is_finite()) {
         (s, t, 1.0)
     } else {
         let (s, t) = two_sum(a / 2.0, dt_bias / 2.0);

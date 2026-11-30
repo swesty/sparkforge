@@ -7,7 +7,7 @@ Review of the overflow-safe GDN recurrence left three gaps. `verify` starts each
 - `verify` fills every separate destination state with a NaN sentinel (and every output with BF16 NaN) before the launch, and fails if any element still holds the sentinel afterwards, in the crafted single steps and in step 1 of the long run.
 - The reference and the kernel decide the softplus side from both parts of the exact x = k (s + t): above 20 when s > 20 / k, or s = 20 / k and t > 0; below -20 likewise.
 - The infinite-gate scenario says exp(g) = 1 leaves the state undecayed and the delta update still applies, and that the fork's product agrees only while exp(A_log) is finite in FP32; the crafted step and its host test use a unit key and A_log = 128, where that product is NaN.
-- The f64 reference forms the exact sum from the inputs themselves while it is finite (the halves only where it overflows), so a subnormal dt_bias is not halved to zero at the ±20 boundary.
+- The f64 reference forms the exact sum from the inputs themselves while it and its low part are finite (the halves where either overflows), so a subnormal dt_bias is not halved to zero at the ±20 boundary.
 - `verify` compares a second slot's source with its initial state bit for bit, so -0.0 written over +0.0 counts as a write.
 - The recurrence check takes every output error separately (the long run's and each crafted step's), so a NaN in any of them fails rather than being dropped by `f64::max`.
 

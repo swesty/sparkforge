@@ -210,18 +210,38 @@ fn the_recurrence_kernel_scales_q_and_k_before_squaring_and_sums_the_gate_expone
 /// The kernel's decay factor in f32, step for step: x = a + dt_bias as 2 (xs + xt) from the halves,
 /// then exp(-exp(u)) with u = A_log + log softplus(x).
 fn gate(a_log: f32, a: f32, dt_bias: f32) -> f32 {
+    let (xs, xt, side) = gate_side(a, dt_bias);
+    let u = match side {
+        Side::LogX => a_log + (xs.ln() + std::f32::consts::LN_2),
+        Side::X => 2f32.mul_add(xs, a_log) + 2.0 * xt,
+        Side::General => a_log + (2.0 * (xs + xt)).exp().ln_1p().ln(),
+    };
+    (-u.exp()).exp()
+}
+
+/// Which form of log softplus(x) the kernel's gate takes: log x above 20, x below -20.
+#[derive(Debug, PartialEq)]
+enum Side {
+    LogX,
+    X,
+    General,
+}
+
+/// The kernel's x = a + dt_bias as 2 (xs + xt) from the FP32 halves, and the side it decides from
+/// both parts (the kernel source's `xs > 10.f || (xs == 10.f && xt > 0.f)` and its -10 mirror).
+fn gate_side(a: f32, dt_bias: f32) -> (f32, f32, Side) {
     let (ha, hd) = (0.5 * a, 0.5 * dt_bias);
     let xs = ha + hd;
     let xb = xs - ha;
     let xt = if xs.is_finite() { (ha - (xs - xb)) + (hd - xb) } else { 0.0 };
-    let u = if xs > 10.0 || (xs == 10.0 && xt > 0.0) {
-        a_log + (xs.ln() + std::f32::consts::LN_2)
+    let side = if xs > 10.0 || (xs == 10.0 && xt > 0.0) {
+        Side::LogX
     } else if xs < -10.0 || (xs == -10.0 && xt < 0.0) {
-        2f32.mul_add(xs, a_log) + 2.0 * xt
+        Side::X
     } else {
-        a_log + (2.0 * (xs + xt)).exp().ln_1p().ln()
+        Side::General
     };
-    (-u.exp()).exp()
+    (xs, xt, side)
 }
 
 #[test]
@@ -399,7 +419,24 @@ fn the_softplus_side_follows_the_exact_gate_input_at_20() {
     assert_ne!(below_sub, at(20.0 + (-20f64).exp().ln_1p().ln()), "the two branches differ here");
     // A sum past f64 still goes through the halves (log x = log s + ln 2).
     assert!(f64::MAX + f64::MAX == f64::INFINITY && decay(-710.0, f64::MAX, f64::MAX) > 0.1);
-    // The kernel's f32 model: with dt_bias = 2^-30, xs = 10 and xt = 2^-31.
+    // A finite sum whose two-sum step s - a overflows (s is within an ulp of -MAX): the low part
+    // would be NaN, so the reference takes the halves and the decay is 1, not NaN.
+    let p = 3.0 * 2f64.powi(970);
+    assert!((p - f64::MAX).is_finite() && (p - f64::MAX) - p == f64::NEG_INFINITY);
+    assert_eq!(decay(0.0, p, -f64::MAX), 1.0);
+    assert_eq!(decay(0.0, -f64::MAX, p), 1.0);
+    // The kernel's f32 model decides its side from both parts. With dt_bias = ±2^-30, xs rounds to
+    // exactly ±10 and xt = ±2^-31; the two forms round to the same f32 there, so the side itself is
+    // checked: dropping either tie-breaker fails one of these.
+    let tiny32 = 2f32.powi(-30);
+    let side = |a: f32, dt: f32| gate_side(a, dt).2;
+    assert_eq!(gate_side(20.0, tiny32).0, 10.0);
+    assert_eq!(side(20.0, tiny32), Side::LogX, "just above 20");
+    assert_eq!(side(20.0, 0.0), Side::General, "exactly 20");
+    assert_eq!(side(20.0, -tiny32), Side::General, "just below 20");
+    assert_eq!(side(-20.0, -tiny32), Side::X, "just below -20");
+    assert_eq!(side(-20.0, 0.0), Side::General, "exactly -20");
+    assert_eq!(side(-20.0, tiny32), Side::General, "just above -20");
     let at32 = |u: f32| (-u.exp()).exp();
     assert_eq!(gate(-3.0, 20.0, 2f32.powi(-30)), at32(-3.0 + (10f32.ln() + std::f32::consts::LN_2)));
     assert_eq!(gate(-3.0, 20.0, 0.0), at32(-3.0 + 20f32.exp().ln_1p().ln()));
