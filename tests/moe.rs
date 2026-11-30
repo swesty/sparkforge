@@ -80,11 +80,32 @@ fn bench_sets_are_disjoint_and_stop_when_the_experts_run_out() {
 fn the_low_row_logit_is_exact_and_below_every_bounded_row() {
     let x: Vec<u16> = [0.25f32, -0.75, 0.5, 0.0].iter().map(|&v| f2bf(v)).collect();
     let bound = 3.0; // e.g. rows of |w| <= 2 against sum |x| = 1.5
-    let row = low_row(&x, bound).expect("x is not all 0");
+    let row = low_row(&x, bound).expect("x is not all 0 and the row fits BF16");
     let nonzero: Vec<usize> = (0..4).filter(|&i| row[i] != 0).collect();
     assert_eq!(nonzero, vec![1], "one weight, at x's largest entry");
     let logit: f64 = row.iter().zip(&x).map(|(&w, &v)| bf2f(w) as f64 * bf2f(v) as f64).sum();
     assert_eq!(logit, -8.0 * 0.75, "a power of two (8 >= 2 x 3 / 0.75) times -|x|, exact");
     assert!(logit <= -2.0 * bound);
-    assert!(low_row(&[0, 0x8000], 1.0).is_none());
+    assert!(low_row(&[0, 0x8000], 1.0).is_err(), "x all 0 (+0 and -0)");
+}
+
+#[test]
+fn the_low_row_is_refused_when_it_would_not_be_finite() {
+    // x = [1.0] with bound 2^127 needs a weight of 2^128, past BF16 (and f32): an error, not an
+    // infinite row.
+    let err = low_row(&[0x3f80], 2f64.powi(127)).expect_err("2^128 is not a finite BF16 weight");
+    assert!(err.to_string().contains("not a finite BF16 weight"), "{err}");
+    // The largest bound that still fits: 2^126 needs 2^127, finite in BF16 and f32.
+    let row = low_row(&[0x3f80], 2f64.powi(126)).expect("2^127 fits");
+    assert_eq!(bf2f(row[0]) as f64, -(2f64.powi(127)));
+    // x = [2^-126] (the smallest normal) with bound 1 needs the weight 2^127, which fits (logit
+    // -2); with bound 2 it needs 2^128, which does not.
+    assert!(low_row(&[f2bf(2f32.powi(-126))], 1.0).is_ok());
+    assert!(low_row(&[f2bf(2f32.powi(-126))], 2.0).is_err());
+    // A value of x that is not finite makes every 0 weight's product NaN, and a bound that is not
+    // a finite number has no row below it.
+    assert!(low_row(&[0x3f80, 0x7f80], 1.0).is_err());
+    assert!(low_row(&[0x3f80, 0x7fc0], 1.0).is_err());
+    assert!(low_row(&[0x3f80], f64::INFINITY).is_err());
+    assert!(low_row(&[0x3f80], f64::NAN).is_err());
 }
