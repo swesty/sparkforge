@@ -81,6 +81,12 @@ enum Cmd {
         /// Tokens of PLE rows to read in the disk-mode timing (1 to 1048576).
         #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u32).range(1..=1 << 20))]
         gather_tokens: u32,
+        /// Maximum pending io_uring reads. Zero selects serial pread.
+        #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(0..=256))]
+        gather_queue_depth: u32,
+        /// Time disk PLE gathering and uploading without loading model weights to the GPU.
+        #[arg(long)]
+        gather_only: bool,
     },
     /// Run every generated kernel on the GPU against a CPU reference (needs --features cuda on a Spark).
     #[cfg(feature = "cuda")]
@@ -454,12 +460,13 @@ fn main() -> Result<()> {
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
         }
         #[cfg(feature = "cuda")]
-        Cmd::LoadWeights { dir, ple, gather_tokens } => {
+        Cmd::LoadWeights { dir, ple, gather_tokens, gather_queue_depth, gather_only } => {
             use sparkforge::{device_weights, load_plan, weights};
             let t0 = std::time::Instant::now();
             let (spec, ck) = open_checkpoint(&dir)?;
             anyhow::ensure!(spec.hybrid.is_some(), "load-weights loads hybrid checkpoints; a dense BF16 one loads with verify-weights");
             let mode = match ple { PleArg::Disk => load_plan::PleMode::Disk, PleArg::Resident => load_plan::PleMode::Resident };
+            anyhow::ensure!(!gather_only || mode == load_plan::PleMode::Disk, "--gather-only requires disk PLE");
             let lp = load_plan::plan(&ck, &spec, mode)?;
             println!("{}: {} tensors checked and planned into {} GPU buffers in {:.2} s", spec.arch, lp.check.tensors, lp.buffers.len(), t0.elapsed().as_secs_f64());
             let gather_tokens = gather_tokens as usize;
@@ -467,37 +474,53 @@ fn main() -> Result<()> {
             let scratch = load_plan::host_scratch_bytes(&lp, &ck, staging, &load_plan::samples(&lp, &ck));
             // The load, its read-back and the timed gather run one after another, so admission
             // reserves the largest of them, with the gather's row IDs counted.
-            let overhead = load_plan::hybrid_overhead_bytes(&lp, scratch, gather_tokens)?;
+            let gather_peak = if mode == load_plan::PleMode::Disk {
+                lp.ple_table.gather_peak_bytes(gather_tokens)?
+                    + if gather_queue_depth == 0 { 0 } else { load_plan::PleReader::WORKSPACE_BYTES }
+            } else { 0 };
+            let overhead = if gather_only { gather_peak } else { load_plan::hybrid_overhead_bytes(&lp, scratch, gather_tokens)?.max(gather_peak) };
+            let weight_bytes = if gather_only { 0 } else { lp.bytes };
             let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
             let gather = if mode == load_plan::PleMode::Disk {
-                format!(", the gather peak {:.1} MiB ({gather_tokens} tokens: rows pinned and on the GPU, plus row IDs)", mib(lp.ple_table.gather_peak_bytes(gather_tokens)?))
+                format!(", the gather peak {:.1} MiB ({gather_tokens} tokens: rows pinned and on the GPU, row IDs and reader workspace)", mib(gather_peak))
             } else {
                 String::new()
             };
-            println!("admission: {:.2} GiB of weights plus {:.1} MiB of host overhead, the largest of: load scratch {:.1} MiB (staging {:.1} MiB){gather}",
-                gib(lp.bytes), mib(overhead), mib(scratch), mib(staging));
+            if gather_only {
+                println!("admission: {:.3} MiB of gather buffers and workspace", mib(overhead));
+            } else {
+                println!("admission: {:.2} GiB of weights plus {:.1} MiB of host overhead, the largest of: load scratch {:.1} MiB (staging {:.1} MiB){gather}",
+                    gib(weight_bytes), mib(overhead), mib(scratch), mib(staging));
+            }
             // Admission before any CUDA call, held until every allocation of this run is made.
-            let admission = weights::admit(&weights::admission_lock()?, lp.bytes, overhead, weights::mem_available, weights::ADMISSION_WAIT)?;
+            let admission = weights::admit(&weights::admission_lock()?, weight_bytes, overhead, weights::mem_available, weights::ADMISSION_WAIT)?;
             let ctx = cudarc::driver::CudaContext::new(0).map_err(|e| anyhow::anyhow!("opening GPU 0: {e}"))?;
             let (maj, min) = ctx.compute_capability()?;
             anyhow::ensure!((maj, min) == (12, 1), "expected GB10 (cc 12.1), found {maj}.{min}");
             let stream = ctx.default_stream();
-            let w = device_weights::load_hybrid(&stream, &ck, &lp, &admission, overhead, staging)?;
-            let gb = lp.bytes as f64 / 1e9;
-            println!("PLE table: {}", match mode {
-                load_plan::PleMode::Disk => format!("on disk ({:.2} GB in {} shards of {} rows, {} bytes per row)", lp.on_disk_bytes as f64 / 1e9, lp.ple_table.shards.len(), lp.ple_table.rows_per_shard, lp.ple_table.bytes_per_row()),
-                load_plan::PleMode::Resident => "resident".into(),
-            });
-            println!("copied {:.2} GB ({:.2} GiB) into GPU memory in {:.2} s ({:.2} GB/s)", gb, gib(lp.bytes), w.load_secs, gb / w.load_secs);
-            // "Before" is the reading admission checked right before allocating, not one taken
-            // before waiting for the lock (codex-review fp:69a474a7ea8f on #19).
-            println!("MemAvailable: {:.1} GiB before the copy, {} with the weights resident",
-                gib(w.mem_available_before), w.mem_available_after.map_or("unknown".into(), |a| format!("{:.1} GiB", gib(a))));
-            println!("read back {} pieces of {} buffers ({:.2} MB) in {:.2} s: all match the checkpoint", w.verified.pieces, w.verified.buffers, w.verified.bytes as f64 / 1e6, w.verify_secs);
+            let w = (!gather_only).then(|| device_weights::load_hybrid(&stream, &ck, &lp, &admission, overhead, staging)).transpose()?;
+            if let Some(w) = &w {
+                let gb = lp.bytes as f64 / 1e9;
+                println!("PLE table: {}", match mode {
+                    load_plan::PleMode::Disk => format!("on disk ({:.2} GB in {} shards of {} rows, {} bytes per row)", lp.on_disk_bytes as f64 / 1e9, lp.ple_table.shards.len(), lp.ple_table.rows_per_shard, lp.ple_table.bytes_per_row()),
+                    load_plan::PleMode::Resident => "resident".into(),
+                });
+                println!("copied {:.2} GB ({:.2} GiB) into GPU memory in {:.2} s ({:.2} GB/s)", gb, gib(lp.bytes), w.load_secs, gb / w.load_secs);
+                // "Before" is the reading admission checked right before allocating, not one taken
+                // before waiting for the lock (codex-review fp:69a474a7ea8f on #19).
+                println!("MemAvailable: {:.1} GiB before the copy, {} with the weights resident",
+                    gib(w.mem_available_before), w.mem_available_after.map_or("unknown".into(), |a| format!("{:.1} GiB", gib(a))));
+                println!("read back {} pieces of {} buffers ({:.2} MB) in {:.2} s: all match the checkpoint", w.verified.pieces, w.verified.buffers, w.verified.bytes as f64 / 1e6, w.verify_secs);
+            }
             if mode == load_plan::PleMode::Disk {
+                let mut reader = load_plan::PleReader::new(gather_queue_depth)?;
+                println!("PLE gather backend: {} (requested depth {gather_queue_depth})", reader.backend());
+                if let Some(reason) = reader.fallback_reason() {
+                    eprintln!("PLE io_uring unavailable: {reason}");
+                }
                 for (run, seed) in [(1, 0x5eedu64), (2, 0x5eed), (3, 0xfeed)] {
-                    let g = device_weights::time_ple_gather(&ctx, &stream, &ck, &lp.ple_table, gather_tokens, seed)?;
-                    println!("PLE gather run {run} (seed {seed:#x}): {} tokens x {} rows ({:.2} MB) read into pinned memory in {:.1} ms ({:.1} us/token), copied to the GPU in {:.2} ms",
+                    let g = device_weights::time_ple_gather(&ctx, &stream, &ck, &lp.ple_table, gather_tokens, seed, &mut reader)?;
+                    println!("PLE gather run {run} (seed {seed:#x}): {} tokens x {} rows ({:.2} MB) read into pinned memory in {:.3} ms ({:.1} us/token), copied to the GPU in {:.3} ms",
                         g.tokens, g.rows / g.tokens, g.bytes as f64 / 1e6, g.gather_secs * 1e3, g.gather_secs * 1e6 / g.tokens as f64, g.copy_secs * 1e3);
                 }
             }

@@ -389,3 +389,38 @@ fn admission_reserves_the_gathers_row_ids_instead_of_the_freed_scratch() {
     let err = format!("{:#}", t.gather_peak_bytes(1 << 58).unwrap_err());
     assert!(err.contains("overflows"), "{err}");
 }
+
+#[test]
+fn ple_reader_preserves_layout_and_rejects_modified_shards() {
+    use sparkforge::load_plan::PleReader;
+
+    let (spec, ck) = tiny();
+    let table = plan(&ck, &spec, PleMode::Disk).unwrap().ple_table;
+    let rows = [59, 14, 15, 59, 31, 0];
+    let mut expected = vec![0; rows.len() * table.bytes_per_row()];
+    table.gather(&ck, &rows, &mut expected).unwrap();
+
+    for depth in [0, 1, 3, 256] {
+        let mut reader = PleReader::new(depth).unwrap();
+        if depth == 0 {
+            assert_eq!(reader.backend(), "pread");
+            assert!(reader.fallback_reason().is_none());
+        } else if std::env::var_os("SPARKFORGE_TEST_REQUIRE_IO_URING").is_some() {
+            assert_eq!(reader.backend(), "io_uring", "{:?}", reader.fallback_reason());
+        }
+        let mut out = vec![0xff; expected.len()];
+        for _ in 0..2 {
+            reader.gather(&table, &ck, &rows, &mut out).unwrap();
+            assert_eq!(out, expected);
+            out.fill(0xff);
+        }
+        assert!(reader.gather(&table, &ck, &[table.rows()], &mut out[..table.bytes_per_row()]).is_err());
+    }
+
+    let tensor = &ck.tensors[&table.shards[0][0]];
+    let shard = &ck.shards[tensor.shard];
+    std::fs::OpenOptions::new().write(true).open(&shard.path).unwrap().set_len(shard.len - 1).unwrap();
+    let mut reader = PleReader::new(256).unwrap();
+    let mut out = vec![0; table.bytes_per_row()];
+    assert!(reader.gather(&table, &ck, &[0], &mut out).is_err());
+}
