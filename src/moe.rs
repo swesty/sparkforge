@@ -87,9 +87,14 @@ pub fn low_row(x: &[u16], bound: f64) -> anyhow::Result<Vec<u16>> {
     // The log2 estimate can land a power of two off near a boundary (a ratio one f64 step above
     // 2^k has log2 exactly k), so it is settled with exact comparisons: a power of two times a
     // BF16 value, and 2 x bound, are exact in f64 (short of overflow, which the check below refuses).
+    // No finite BF16 weight is 2^128 or more, so big stays in [1, 2^127]: both loops end even when
+    // 2 x bound, the ratio, or a doubling would overflow f64, and the check below refuses a big
+    // that still misses the bound. The ratio is in (0, inf] (bound >= 0 and x_m finite and not 0),
+    // so its log2 is never NaN.
+    const MAX: f64 = (1u128 << 127) as f64;
     let need = 2.0 * bound;
-    let mut big = (need.max(f64::MIN_POSITIVE) / xm.abs()).log2().ceil().max(0.0).exp2();
-    while big.is_finite() && big * xm.abs() < need {
+    let mut big = (need.max(f64::MIN_POSITIVE) / xm.abs()).log2().ceil().clamp(0.0, 127.0).exp2();
+    while big < MAX && big * xm.abs() < need {
         big *= 2.0;
     }
     while big > 1.0 && big / 2.0 * xm.abs() >= need {

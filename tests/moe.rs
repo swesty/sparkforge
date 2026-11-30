@@ -110,6 +110,29 @@ fn the_low_row_is_refused_when_it_would_not_be_finite() {
     assert!(low_row(&[0x3f80], f64::NAN).is_err());
 }
 
+/// Runs `low_row` on its own thread; `None` if it has not returned within 10 s (the thread is
+/// left spinning, so a hang fails the test instead of stalling the suite).
+fn low_row_within_10s(x: Vec<u16>, bound: f64) -> Option<anyhow::Result<Vec<u16>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(low_row(&x, bound)));
+    rx.recv_timeout(std::time::Duration::from_secs(10)).ok()
+}
+
+#[test]
+fn the_low_row_refuses_a_power_of_two_past_f64_promptly() {
+    // Each bound is finite, but the power of two its log2 estimate or the step up reaches is not:
+    // - x = [1.0], bound f64::MAX: 2 x bound overflows, so the estimate is infinite;
+    // - x = [0.5], bound 2^1022: 2 x bound = 2^1023 is finite, but 2^1023 / 0.5 overflows;
+    // - x = [1.0], bound 2^1022 (1 + 2^-52): the log2 of 2 x bound rounds to exactly 1023, so the
+    //   estimate is a finite 2^1023, which misses the bound and is doubled to infinity.
+    // No finite BF16 weight meets any of them, so each is an error, returned promptly.
+    for (x, bound) in [(0x3f80, f64::MAX), (0x3f00, 2f64.powi(1022)), (0x3f80, 2f64.powi(1022) * (1.0 + f64::EPSILON))] {
+        let got = low_row_within_10s(vec![x], bound).unwrap_or_else(|| panic!("x [{x:#06x}], bound {bound:e}: no return within 10 s"));
+        let err = got.expect_err("no finite BF16 weight meets the bound");
+        assert!(err.to_string().contains("not a finite BF16 weight"), "x [{x:#06x}], bound {bound:e}: {err}");
+    }
+}
+
 #[test]
 fn the_low_row_weight_is_the_smallest_power_of_two_that_meets_the_bound() {
     // A ratio one f64 step above 2^11 has log2 exactly 11: x = [1.0, 2^-42] with bound
