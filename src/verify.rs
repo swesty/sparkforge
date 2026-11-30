@@ -85,6 +85,21 @@ fn time_us(s: &Arc<CudaStream>, iters: u32, mut f: impl FnMut(u32) -> Result<()>
     Ok(a.elapsed_ms(&b)? as f64 * 1e3 / iters as f64)
 }
 
+/// Evicts L2 by writing `bytes` of zeros over a scratch buffer on `s` (`alloc_zeros`, a memset on
+/// the stream), freed in stream order. False, with nothing written, when the driver has no memory
+/// for the buffer (out of memory is not a sticky error, so the context stays usable); any other
+/// error is returned.
+fn evict_l2(s: &Arc<CudaStream>, bytes: usize) -> Result<bool> {
+    match s.alloc_zeros::<u8>(bytes) {
+        Ok(scratch) => {
+            drop(scratch);
+            Ok(true)
+        }
+        Err(cudarc::driver::DriverError(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn to_f32(v: &[u16]) -> Vec<f32> {
     v.iter().map(|&h| bf2f(h)).collect()
 }
@@ -1550,7 +1565,8 @@ impl Ctx<'_> {
     /// with a sentinel must write the same selection. With `--bench`, microseconds per launch,
     /// rotating through copies of the keys and per-launch output slots that don't fit in L2, with L2
     /// evicted after setup and each launch (the warm-ups counted) reading the next key copy; after
-    /// timing the counter must be 0 and every launch's slot the selection.
+    /// timing the counter must be 0 and every launch's slot the selection. Without memory for the
+    /// eviction buffer the launches and checks still run, and the row reports no time.
     fn qsa_indexer(&mut self) -> Result<()> {
         use crate::qsa;
         let Some(qi) = self.p.qsa_indexer.clone() else { return Ok(()) };
@@ -1736,8 +1752,11 @@ impl Ctx<'_> {
             // copy's first since the eviction or follows a full rotation. After timing (outside the
             // timed region) the counter must be 0, and every slot the selection: a launch that
             // skips its write leaves its sentinel, and a timed launch that leaves the counter dirty
-            // makes every later one skip the selection.
-            let (mut us, mut timed_ok, mut wrong) = (None, true, None);
+            // makes every later one skip the selection. If there is no memory for the eviction
+            // buffer next to the copies and slots, the launches still run and every slot is still
+            // checked, but the row reports no time: one over keys setup may have left in L2 is not
+            // the DRAM read the bench models.
+            let (mut us, mut timed_ok, mut wrong, mut evicted) = (None, true, None, true);
             if self.o.bench {
                 let bytes = e * d * 2;
                 let copies = if e > 0 { (3 * self.p.target.l2_bytes as usize).div_ceil(bytes + width * 4).max(1) } else { 1 };
@@ -1751,12 +1770,10 @@ impl Ctx<'_> {
                     Some(big)
                 } else { None };
                 if e > 0 {
-                    // Evict L2: `alloc_zeros` writes 3 x L2 of zeros over a scratch buffer (a memset
-                    // on this stream), which is then freed in stream order.
-                    drop(s.alloc_zeros::<u8>(3 * self.p.target.l2_bytes as usize)?);
+                    evicted = evict_l2(&s, 3 * self.p.target.l2_bytes as usize)?;
                 }
                 let mut n = 0usize;
-                us = Some(time_us(&s, iters as u32, |_| {
+                let t = time_us(&s, iters as u32, |_| {
                     let c = n % copies;
                     let keys_c = match &big { Some(b) => b.slice(c * e * d..(c + 1) * e * d), None => comp.slice(..) };
                     let mut out = outs.slice_mut(n * width..(n + 1) * width);
@@ -1766,7 +1783,8 @@ impl Ctx<'_> {
                             .launch(cfg(ks.grid, ks.block, 0))?
                     };
                     Ok(())
-                })?);
+                })?;
+                us = evicted.then_some(t);
                 wrong = s.memcpy_dtov(&outs)?.chunks(width).position(|o| o != want.as_slice());
                 timed_ok = s.memcpy_dtov(&counter)?[0] == 0 && wrong.is_none();
             }
@@ -1776,7 +1794,11 @@ impl Ctx<'_> {
                 else if first != sel { "SECOND LAUNCH DIFFERS" } else if sel != want { "SELECTION DIFFERS" } else if wrong.is_some() { "A TIMED LAUNCH LEFT ITS OUTPUT UNWRITTEN OR WRONG" }
                 else { "TIMED LAUNCHES LEFT THE COUNTER SET" };
             let launches = match wrong { Some(w) => format!(" (launch {w}, counting the three warm-ups)"), None if self.o.bench => ", every launch's output checked".to_string(), None => String::new() };
-            let launches = if self.o.bench && e > 0 { format!("{launches}, keys from DRAM (L2 evicted after setup)") } else { launches };
+            let launches = match (self.o.bench && e > 0, evicted) {
+                (true, true) => format!("{launches}, keys from DRAM (L2 evicted after setup)"),
+                (true, false) => format!("{launches}, untimed: no memory for the 3 x L2 eviction buffer, so the keys could come from L2"),
+                (false, _) => launches,
+            };
             self.push("qsa_index_select", format!("ctx {ctx}: {e} groups, {k} selected{planted}, {what}{launches}"), if exact { err } else { f64::INFINITY }, us, (e * d * 2) as f64);
         }
         Ok(())
