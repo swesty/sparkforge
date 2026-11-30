@@ -1940,6 +1940,11 @@ impl Ctx<'_> {
         let tie = if lowered.is_empty() { String::new() } else { format!(" (cutoff tie at {lowered:?} lowered)") };
         let (gsel, gids): (Vec<u32>, Vec<usize>) = (gids.clone(), gids.into_iter().map(|v| v as usize).collect());
         let gw32 = s.memcpy_dtov(&weights)?;
+        // Set 0's logits and weights, as bits. Set c's router is set 0's with rows gids[s] and
+        // sets[c][s] swapped, and each logit is its own row's dot product, so set c's logits are
+        // set 0's with the same entries swapped, bitwise.
+        let glogits: Vec<u32> = s.memcpy_dtov(&logits)?.iter().map(|v| v.to_bits()).collect();
+        let gw_bits: Vec<u32> = gw32.iter().map(|v| v.to_bits()).collect();
         let gw: Vec<f64> = gw32.iter().map(|&v| v as f64).collect();
         // With --bench the layer is timed over rotating expert sets, so it reads its weights from
         // DRAM rather than L2. Copy c routes to its own experts sets[c], disjoint from the others: its
@@ -1971,7 +1976,7 @@ impl Ctx<'_> {
         // The bench note on rerunning each set over sentinels (outside the timed region): the first
         // set whose outputs or counters were wrong, if any.
         let rerun = |bad: Option<usize>| match bad {
-            None => ", each set rerun over sentinels: bitwise, counters clear".to_string(),
+            None => ", each set rerun over sentinels: routed and bitwise, counters clear".to_string(),
             Some(c) => format!(", BENCH SET {c} LEFT AN OUTPUT OR COUNTER WRONG"),
         };
         // The bench note on the timed batch: every output is set to sentinels before timing, and
@@ -1980,8 +1985,36 @@ impl Ctx<'_> {
         // `n` timed launches over `sets` sets end on set (n - 1) mod sets.
         let timed_iters = |sets: usize| 30.max(sets as u32);
         let last_set = |sets: usize| (timed_iters(sets) as usize - 1) % sets;
-        let timed = |sets: usize, ok: bool| if ok { format!(", final timed launch (set {}) bitwise, counters clear", last_set(sets)) }
+        let timed = |sets: usize, ok: bool| if ok { format!(", final timed launch (set {}, own buffers) routed and bitwise, counters clear", last_set(sets)) }
             else { format!(", FINAL TIMED LAUNCH (SET {}) LEFT AN OUTPUT OR COUNTER WRONG", last_set(sets)) };
+        // The final timed launch writes storage of its own, set to sentinels before timing, which
+        // no earlier launch writes: otherwise a write it skipped would leave the previous launch's
+        // values, which are the bits the check expects (every set's outputs are set 0's). That
+        // includes the router's logits, ids and weights: the experts' bytes are the same in every
+        // set, so stale ids would read the same weights. Only host-side buffer choices change in
+        // the timed region. `last_timed` is the final timed launch's index (the warm-ups are 0..3).
+        let last_timed = |sets: usize| timed_iters(sets) - 1;
+        // Router outputs over sentinels (NaN logits and weights, ids -1).
+        let seed_route = |lg: &mut cudarc::driver::CudaSlice<f32>, id: &mut cudarc::driver::CudaSlice<i32>, wt: &mut cudarc::driver::CudaSlice<f32>| -> Result<()> {
+            s.memcpy_htod(&vec![f32::from_bits(u32::MAX); e], lg)?;
+            s.memcpy_htod(&vec![-1i32; topk], id)?;
+            s.memcpy_htod(&vec![f32::from_bits(u32::MAX); topk], wt)?;
+            Ok(())
+        };
+        // Fresh router outputs over sentinels.
+        let fresh_route = || -> Result<(cudarc::driver::CudaSlice<f32>, cudarc::driver::CudaSlice<i32>, cudarc::driver::CudaSlice<f32>)> {
+            let (mut lg, mut id, mut wt) = (s.alloc_zeros::<f32>(e)?, s.alloc_zeros::<i32>(topk)?, s.alloc_zeros::<f32>(topk)?);
+            seed_route(&mut lg, &mut id, &mut wt)?;
+            Ok((lg, id, wt))
+        };
+        // Whether the router wrote set `set`'s outputs: set 0's logits with set's rows swapped in,
+        // the set's ids in order, and set 0's weights, all bitwise.
+        let routed = |set: &[usize], lg: &cudarc::driver::CudaSlice<f32>, id: &cudarc::driver::CudaSlice<i32>, wt: &cudarc::driver::CudaSlice<f32>| -> Result<bool> {
+            let got_l: Vec<u32> = s.memcpy_dtov(lg)?.iter().map(|v| v.to_bits()).collect();
+            let got_i: Vec<i64> = s.memcpy_dtov(id)?.iter().map(|&v| v as i64).collect();
+            let got_w: Vec<u32> = s.memcpy_dtov(wt)?.iter().map(|v| v.to_bits()).collect();
+            Ok(got_l == moe::swap_rows(&glogits, 1, &gids, set) && got_i == set.iter().map(|&v| v as i64).collect::<Vec<_>>() && got_w == gw_bits)
+        };
         // g * u * sigmoid(g) with the sigmoid in its stable form (exp(-|g|) never overflows).
         let silu = |g: f64, u: f64| { let e = (-g.abs()).exp(); if g >= 0.0 { g * u / (1.0 + e) } else { g * u * e / (1.0 + e) } };
         match l.path {
@@ -2020,20 +2053,30 @@ impl Ctx<'_> {
                 let (ea, ey) = (max_err_scaled(&to_f32(&gact), &act_ref), max_err_scaled(&to_f32(&gy), &y_ref));
                 let (mut us, mut note, mut bad, mut timed_ok) = (None, String::new(), None, true);
                 if self.o.bench {
+                    let n = sets.len();
+                    seed_route(&mut logits, &mut ids, &mut weights)?;
                     s.memcpy_htod(&vec![0xffffu16; topk * inter], &mut act)?;
                     s.memcpy_htod(&vec![0xffffu16; h], &mut y)?;
-                    let t = time_us(&s, timed_iters(sets.len()), |i| layer(i as usize % sets.len(), &mut logits, &mut counter, &mut ids, &mut weights, &mut act, &mut y))?;
-                    note = rotated(sets.len(), ws, dram);
+                    // The final timed launch's own storage (the router's counter is shared state).
+                    let (mut fl, mut fi, mut fw) = fresh_route()?;
+                    let (mut fa, mut fy) = (s.memcpy_stod(&vec![0xffffu16; topk * inter])?, s.memcpy_stod(&vec![0xffffu16; h])?);
+                    let t = time_us(&s, timed_iters(n), |i| if i == last_timed(n) {
+                        layer(i as usize % n, &mut fl, &mut counter, &mut fi, &mut fw, &mut fa, &mut fy)
+                    } else {
+                        layer(i as usize % n, &mut logits, &mut counter, &mut ids, &mut weights, &mut act, &mut y)
+                    })?;
+                    note = rotated(n, ws, dram);
                     if dram { us = Some(t) } else { note += &format!(" {t:.1} us") }
-                    timed_ok = s.memcpy_dtov(&act)? == gact && s.memcpy_dtov(&y)? == gy && s.memcpy_dtov(&counter)?[0] == 0;
-                    note += &timed(sets.len(), timed_ok);
-                    // Each set once more over sentinels: the same activations and output bitwise (the
-                    // same bytes and weights), and the router's counter back at 0.
-                    for c in 0..sets.len() {
+                    timed_ok = routed(&sets[last_set(n)], &fl, &fi, &fw)? && s.memcpy_dtov(&fa)? == gact && s.memcpy_dtov(&fy)? == gy && s.memcpy_dtov(&counter)?[0] == 0;
+                    note += &timed(n, timed_ok);
+                    // Each set once more over sentinels: its routing, and the same activations and
+                    // output bitwise (the same bytes and weights), and the router's counter back at 0.
+                    for (c, set) in sets.iter().enumerate() {
+                        seed_route(&mut logits, &mut ids, &mut weights)?;
                         s.memcpy_htod(&vec![0xffffu16; topk * inter], &mut act)?;
                         s.memcpy_htod(&vec![0xffffu16; h], &mut y)?;
                         layer(c, &mut logits, &mut counter, &mut ids, &mut weights, &mut act, &mut y)?;
-                        if s.memcpy_dtov(&act)? != gact || s.memcpy_dtov(&y)? != gy || s.memcpy_dtov(&counter)?[0] != 0 { bad = Some(c); break; }
+                        if !routed(set, &logits, &ids, &weights)? || s.memcpy_dtov(&act)? != gact || s.memcpy_dtov(&y)? != gy || s.memcpy_dtov(&counter)?[0] != 0 { bad = Some(c); break; }
                     }
                     note += &rerun(bad);
                 }
@@ -2153,6 +2196,7 @@ impl Ctx<'_> {
                     // the down stage reads `sg` from its own buffer, so a set whose gate/up skipped
                     // the `sg` write would otherwise read the previous set's gate.
                     let seed = |b: &mut Mixed| -> Result<()> {
+                        seed_route(&mut b.logits, &mut b.ids, &mut b.weights)?;
                         s.memcpy_htod(&vec![0xffffu16; slots * inter], &mut b.act)?;
                         s.memcpy_htod(&vec![0xffffu16; h], &mut b.out)?;
                         s.memcpy_htod(&[f32::from_bits(u32::MAX)], &mut b.sg)?;
@@ -2168,7 +2212,7 @@ impl Ctx<'_> {
                     // output and the gate again, bitwise the same (every reduce sums in a fixed order).
                     seed(&mut b)?;
                     layer(&mut b, 0)?;
-                    let repeat = outputs(&b)? == first;
+                    let repeat = outputs(&b)? == first && routed(&sets[0], &b.logits, &b.ids, &b.weights)?;
                     clear &= counters_clear(&b)?;
                     let (gact, gout) = (to_f64(&raw_act), raw_out.clone());
                     let local: Vec<u32> = (0..topk as u32).collect();
@@ -2193,16 +2237,33 @@ impl Ctx<'_> {
                     // the gate unwritten cannot pass on an earlier set's values.
                     let (mut bad, mut us, mut note, mut timed_ok) = (None, None, String::new(), true);
                     if self.o.bench {
+                        let n = sets.len();
                         seed(&mut b)?;
-                        let t = time_us(&s, timed_iters(sets.len()), |i| layer(&mut b, i as usize % sets.len()))?;
-                        note = rotated(sets.len(), ws, dram);
+                        // The final timed launch's own storage, swapped in (host side) just before it:
+                        // the router's outputs, the activations, the gate and the output. The
+                        // counters and split workspaces are shared state.
+                        let (mut fl, mut fi, mut fw) = fresh_route()?;
+                        let (mut fa, mut fo) = (s.memcpy_stod(&vec![0xffffu16; slots * inter])?, s.memcpy_stod(&vec![0xffffu16; h])?);
+                        let mut fsg = s.memcpy_stod(&[f32::from_bits(u32::MAX)])?;
+                        let t = time_us(&s, timed_iters(n), |i| {
+                            if i == last_timed(n) {
+                                std::mem::swap(&mut b.logits, &mut fl);
+                                std::mem::swap(&mut b.ids, &mut fi);
+                                std::mem::swap(&mut b.weights, &mut fw);
+                                std::mem::swap(&mut b.act, &mut fa);
+                                std::mem::swap(&mut b.sg, &mut fsg);
+                                std::mem::swap(&mut b.out, &mut fo);
+                            }
+                            layer(&mut b, i as usize % n)
+                        })?;
+                        note = rotated(n, ws, dram);
                         if dram { us = Some(t) } else { note += &format!(" {t:.1} us") }
-                        timed_ok = outputs(&b)? == first && counters_clear(&b)? && s.memcpy_dtov(&b.counter)?[0] == 0;
-                        note += &timed(sets.len(), timed_ok);
-                        for c in 0..sets.len() {
+                        timed_ok = routed(&sets[last_set(n)], &b.logits, &b.ids, &b.weights)? && outputs(&b)? == first && counters_clear(&b)? && s.memcpy_dtov(&b.counter)?[0] == 0;
+                        note += &timed(n, timed_ok);
+                        for (c, set) in sets.iter().enumerate() {
                             seed(&mut b)?;
                             layer(&mut b, c)?;
-                            if outputs(&b)? != first || !counters_clear(&b)? || s.memcpy_dtov(&b.counter)?[0] != 0 {
+                            if !routed(set, &b.logits, &b.ids, &b.weights)? || outputs(&b)? != first || !counters_clear(&b)? || s.memcpy_dtov(&b.counter)?[0] != 0 {
                                 bad = Some(c);
                                 break;
                             }
@@ -2386,29 +2447,48 @@ impl Ctx<'_> {
                 let (eg, ea, ed, eo) = (max_err_scaled(&f32v(&ggu), &gu_ref), max_err_scaled(&f32v(&gact), &act_ref), max_err_scaled(&f32v(&gdn), &dn_ref), max_err_scaled(&to_f32(&gout), &out_ref));
                 let (mut us, mut note, mut bad, mut timed_ok) = (None, String::new(), None, true);
                 if self.o.bench {
+                    let n = sets.len();
                     let seed = |b: &mut Bufs| -> Result<()> {
+                        seed_route(&mut b.logits, &mut b.ids, &mut b.weights)?;
                         for v in [&mut b.gu, &mut b.act, &mut b.dn, &mut b.out] { let n = v.len(); s.memcpy_htod(&vec![0xffffu16; n], v)?; }
                         Ok(())
                     };
-                    // Every stage's output set 0's bitwise, and the router's and the split-K counters
-                    // back at 0.
-                    let matches = |b: &Bufs| -> Result<bool> {
+                    // Set c's routing, every stage's output set 0's bitwise, and the router's and the
+                    // split-K counters back at 0.
+                    let matches = |b: &Bufs, c: usize| -> Result<bool> {
                         let got = [s.memcpy_dtov(&b.gu)?, s.memcpy_dtov(&b.act)?, s.memcpy_dtov(&b.dn)?, s.memcpy_dtov(&b.out)?];
                         let zero = s.memcpy_dtov(&b.cnt1)?.iter().chain(&s.memcpy_dtov(&b.cnt2)?).all(|&v| v == 0) && s.memcpy_dtov(&b.counter)?[0] == 0;
-                        Ok(got == raw && zero)
+                        Ok(routed(&sets[c], &b.logits, &b.ids, &b.weights)? && got == raw && zero)
                     };
                     seed(&mut b)?;
-                    let t = time_us(&s, timed_iters(sets.len()), |i| layer(&mut b, i as usize % sets.len()))?;
-                    note = rotated(sets.len(), ws, dram);
+                    // The final timed launch's own storage, swapped in (host side) just before it:
+                    // the router's outputs and every stage's output. The counters and split
+                    // workspaces are shared state.
+                    let (mut fl, mut fi, mut fw) = fresh_route()?;
+                    let fresh = |len: usize| s.memcpy_stod(&vec![0xffffu16; len]);
+                    let (mut fgu, mut fa, mut fdn, mut fo) = (fresh(b.gu.len())?, fresh(b.act.len())?, fresh(b.dn.len())?, fresh(b.out.len())?);
+                    let t = time_us(&s, timed_iters(n), |i| {
+                        if i == last_timed(n) {
+                            std::mem::swap(&mut b.logits, &mut fl);
+                            std::mem::swap(&mut b.ids, &mut fi);
+                            std::mem::swap(&mut b.weights, &mut fw);
+                            std::mem::swap(&mut b.gu, &mut fgu);
+                            std::mem::swap(&mut b.act, &mut fa);
+                            std::mem::swap(&mut b.dn, &mut fdn);
+                            std::mem::swap(&mut b.out, &mut fo);
+                        }
+                        layer(&mut b, i as usize % n)
+                    })?;
+                    note = rotated(n, ws, dram);
                     if dram { us = Some(t) } else { note += &format!(" {t:.1} us") }
                     // The final timed launch's outputs, before any rerun seeds a buffer.
-                    timed_ok = matches(&b)?;
-                    note += &timed(sets.len(), timed_ok);
+                    timed_ok = matches(&b, last_set(n))?;
+                    note += &timed(n, timed_ok);
                     // Each set once more over sentinels.
-                    for c in 0..sets.len() {
+                    for c in 0..n {
                         seed(&mut b)?;
                         layer(&mut b, c)?;
-                        if !matches(&b)? { bad = Some(c); break; }
+                        if !matches(&b, c)? { bad = Some(c); break; }
                     }
                     note += &rerun(bad);
                 }

@@ -69,8 +69,9 @@ pub fn swap_rows<T: Copy>(rows: &[T], width: usize, from: &[usize], to: &[usize]
 }
 
 /// A BF16 router row whose logit against `x` is exact and below every logit of a row whose
-/// sum of |w x| products is at most `bound`: one weight, a power of two, at x's largest entry, with
-/// the opposite sign, so the logit is that one product, at most -2 x `bound`. An error when x is all
+/// sum of |w x| products is at most `bound`: one weight, the smallest power of two (at least 1) whose
+/// product with x's largest entry reaches 2 x `bound` in magnitude, at that entry with the opposite
+/// sign, so the logit is that one product, at most -2 x `bound`. An error when x is all
 /// 0 or holds a value that is not finite (a 0 weight times it is NaN), when `bound` is not a finite
 /// number, or when the weight or the product would not be finite in BF16 and f32 (the guarantee
 /// cannot be met).
@@ -83,7 +84,17 @@ pub fn low_row(x: &[u16], bound: f64) -> anyhow::Result<Vec<u16>> {
     }
     let (m, xm) = xs.iter().copied().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).filter(|&(_, v)| v != 0.0)
         .ok_or_else(|| anyhow::anyhow!("low_row: x is all 0"))?;
-    let big = (2.0 * bound.max(f64::MIN_POSITIVE) / xm.abs()).log2().ceil().max(0.0).exp2();
+    // The log2 estimate can land a power of two off near a boundary (a ratio one f64 step above
+    // 2^k has log2 exactly k), so it is settled with exact comparisons: a power of two times a
+    // BF16 value, and 2 x bound, are exact in f64 (short of overflow, which the check below refuses).
+    let need = 2.0 * bound;
+    let mut big = (need.max(f64::MIN_POSITIVE) / xm.abs()).log2().ceil().max(0.0).exp2();
+    while big.is_finite() && big * xm.abs() < need {
+        big *= 2.0;
+    }
+    while big > 1.0 && big / 2.0 * xm.abs() >= need {
+        big /= 2.0;
+    }
     let mut row = vec![0u16; x.len()];
     row[m] = f2bf((-big.copysign(xm)) as f32);
     // The weight must be the power of two exactly, and its product with x[m] (exact in f32: two
