@@ -675,3 +675,30 @@ fn flash_next_generate_replays_complete_graph_on_gb10() {
     assert_ne!(sampled, generate(&["--temperature", "64", "--seed", "1"]));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn ple_worker_hands_off_planar_rows_and_drains_cancelled_steps() {
+    use sparkforge::load_plan::PleReader;
+    use sparkforge::ple_worker::{PleStep, PleWorker};
+    use std::sync::Arc;
+
+    let (spec, checkpoint) = tiny();
+    let table = plan(&checkpoint, &spec, PleMode::Disk).unwrap().ple_table;
+    let rows = vec![59, 15, 0, 59];
+    let bytes = rows.len() * table.bytes_per_row();
+    let mut expected = vec![0; bytes];
+    table.gather(&checkpoint, &rows, &mut expected).unwrap();
+    let reader = PleReader::new(256).unwrap();
+    if std::env::var_os("SPARKFORGE_TEST_REQUIRE_IO_URING").is_some() {
+        assert_eq!(reader.backend(), "io_uring", "{:?}", reader.fallback_reason());
+    }
+    let mut worker = PleWorker::new(Arc::new(checkpoint), table, reader).unwrap();
+    let first = PleStep { request_epoch: 1, sequence: 0 };
+    let next = PleStep { request_epoch: 2, sequence: 0 };
+    drop(worker.submit(first, vec![42; rows.len()], vec![0; bytes]).unwrap());
+
+    assert!(worker.submit(next, vec![60; rows.len()], vec![0; bytes]).unwrap().wait().is_err());
+    let (step, staging) = worker.submit(next, rows, vec![0; bytes]).unwrap().wait().unwrap();
+    assert_eq!(step, next);
+    assert_eq!(staging, expected);
+}
