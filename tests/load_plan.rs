@@ -436,3 +436,62 @@ fn decode_program_resolves_ple_from_the_checkpoint_module() {
     assert_eq!(program.stages.iter().filter(|stage| matches!(stage.stage, Stage::Ple { .. }))
         .map(|stage| stage.stage).collect::<Vec<_>>(), [Stage::Ple { layer: 1 }]);
 }
+
+#[test]
+fn decode_projection_stacks_preserve_bytes_and_checkpoint_row_order() {
+    use sparkforge::engine::{binding::Buffer as Binding, program::Stage, weights::assemble};
+    let (spec, ck) = tiny();
+    let initial = plan(&ck, &spec, PleMode::Disk).unwrap();
+    let total = initial.bytes;
+    let slots = [
+        (Stage::Gdn { layer: 0 }, "layers.0.linear_attn", "in_proj",
+            &["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"][..]),
+        (Stage::Qsa { layer: 3 }, "layers.3.self_attn", "in_proj",
+            &["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"][..]),
+        (Stage::Moe { layer: 0 }, "layers.0.mlp", "shared_gate_up",
+            &["shared_expert.gate_proj", "shared_expert.up_proj"][..]),
+    ];
+    let packed = assemble(&ck, initial, slots.iter().flat_map(|&(stage, _, stack, _)| {
+        let names = if stack == "in_proj" { ["in_proj.weight", "in_proj.weight_scale"] }
+            else { ["shared_gate_up.weight", "shared_gate_up.weight_scale"] };
+        names.map(|name| Binding::Packed(stage, name))
+    })).unwrap();
+    assert_eq!(packed.bytes, total);
+    let bufs = load(&mut Host, &ck, &packed, 1 << 20).unwrap();
+    verify(&mut Host, &ck, &packed, &bufs).unwrap();
+    for (_, module, stack, members) in slots {
+        for leaf in ["weight", "weight_scale"] {
+            let dest = format!("{module}.{stack}.{leaf}");
+            let index = packed.buffers.iter().position(|buf| buf.name == dest).unwrap();
+            let mut expected = Vec::new();
+            for member in members {
+                let name = format!("{module}.{member}.{leaf}");
+                assert!(packed.buffers.iter().all(|buf| buf.name != name));
+                expected.extend(tensor(&ck, &format!("model.language_model.{name}")));
+            }
+            assert_eq!(bufs[index], expected, "{dest}");
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn decode_memory_allocates_and_zeroes_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_ALLOCATE_DECODE_ARENA").is_none() {
+        return;
+    }
+    use sparkforge::engine::{binding::BoundDecode, memory::DecodeMemory, program::DecodeProgram};
+    let (spec, ck) = tiny();
+    let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 });
+    let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
+    let memory = DecodeMemory::prepare(&program, &BoundDecode::default(), &ck, PleMode::Disk, 128, 1).unwrap();
+    let admission = memory.admit().unwrap();
+    let ctx = cudarc::driver::CudaContext::new(0).unwrap();
+    assert_eq!(ctx.compute_capability().unwrap(), (12, 1));
+    let stream = ctx.default_stream();
+    let device = memory.allocate(&stream, &ck, &admission).unwrap();
+    let bytes = stream.memcpy_dtov(&device.arena).unwrap();
+    assert_eq!(bytes.len() as u64, memory.arena().bytes());
+    assert!(bytes.iter().all(|&v| v == 0));
+}

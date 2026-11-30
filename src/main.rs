@@ -151,8 +151,16 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
         let plan = checkpoint_plan(&spec);
         let manifest = codegen::generate(&plan);
         let program = sparkforge::engine::program::DecodeProgram::from_resolved_plan(&plan)?;
-        program.bind(&manifest)?.require_complete()?;
-        anyhow::bail!("Flash Next decode launch binding is ready, but graph execution is not available");
+        let bound = program.bind(&manifest)?;
+        anyhow::ensure!(!prompt.is_empty() && steps > 0, "need a prompt and at least one step");
+        let capacity = prompt.len().checked_add(steps - 1)
+            .ok_or_else(|| anyhow::anyhow!("Flash Next decode capacity overflows"))?;
+        let capacity = u32::try_from(capacity)?;
+        let memory = sparkforge::engine::memory::DecodeMemory::prepare(
+            &program, &bound, &ck, sparkforge::load_plan::PleMode::Disk, capacity, 1,
+        )?;
+        bound.require_complete()?;
+        anyhow::bail!("Flash Next decode needs graph execution for the prepared {}-byte memory budget", memory.total_bytes());
     }
     sparkforge::reference::require_dense(&spec)?;
     let p = checkpoint_plan(&spec);

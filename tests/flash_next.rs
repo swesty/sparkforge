@@ -1370,3 +1370,36 @@ fn decode_binding_uses_manifest_abi_and_distinct_runtime_buffers() {
     generated.kernels.iter_mut().find(|k| k.entry == "qsa_index_select").unwrap().args.swap(0, 1);
     assert!(program.bind(&generated).unwrap_err().to_string().contains("qsa_index_select"));
 }
+
+#[test]
+fn flash_next_arena_covers_launch_views_context_and_recurrent_snapshots() {
+    use sparkforge::engine::{binding::Buffer, program::{DecodeProgram, Stage}};
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let bound = program.bind(&generated).unwrap();
+    let arena = program.arena(&bound, 4096, 5).unwrap();
+    let bytes = |arg| {
+        let range = arena.range(arg).unwrap();
+        assert!(range.end <= arena.bytes());
+        assert_eq!(range.start % 16, 0);
+        range.end - range.start
+    };
+    for launch in &bound.launches {
+        for &arg in &launch.args {
+            if arg.checkpoint_name().is_none() && arg != Buffer::Null {
+                bytes(arg);
+            }
+        }
+    }
+    assert_eq!(bytes(Buffer::Layer(3, "qsa_k")), 4096 * 512);
+    assert_eq!(bytes(Buffer::Layer(3, "qsa_compressed_keys")), 1024 * 128 * 2);
+    assert_eq!(bytes(Buffer::Layer(0, "gdn_state")), 5 * 48 * 128 * 128 * 4);
+    assert_eq!(bytes(Buffer::View(Stage::Qsa { layer: 3 }, "projection", 26_624)), 5 * 128 * 2);
+    assert_eq!(bytes(Buffer::View(Stage::MixAttention { layer: 0 }, "down", 640)), 8);
+    let a = arena.range(Buffer::Layer(0, "gdn_state")).unwrap();
+    let b = arena.range(Buffer::Layer(1, "gdn_state")).unwrap();
+    assert!(a.end <= b.start);
+    assert!(program.arena(&bound, 0, 1).is_err());
+    assert!(program.arena(&bound, 4096, 0).is_err());
+}

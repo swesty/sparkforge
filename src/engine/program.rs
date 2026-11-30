@@ -3,7 +3,7 @@ use crate::config::LayerKind;
 use crate::plan::{hybrid_ctx_bytes, OpClass, Plan};
 use anyhow::{bail, ensure, Context, Result};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
     Embed,
     Ple { layer: u32 },

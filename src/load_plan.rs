@@ -261,7 +261,7 @@ pub fn plan(ck: &Checkpoint, m: &ModelSpec, mode: PleMode) -> Result<LoadPlan> {
     Ok(LoadPlan { mode, buffers, bytes, on_disk_bytes, ple_table, check })
 }
 
-fn buffer(ck: &Checkpoint, name: String, group: &'static str, pieces: Vec<Piece>) -> Buffer {
+pub(crate) fn buffer(ck: &Checkpoint, name: String, group: &'static str, pieces: Vec<Piece>) -> Buffer {
     let mut offsets = Vec::with_capacity(pieces.len());
     let mut bytes = 0;
     for p in &pieces {

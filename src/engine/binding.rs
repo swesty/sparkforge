@@ -5,7 +5,7 @@ use crate::plan::MoePath;
 use anyhow::{bail, ensure, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Buffer {
     /// Weight relative to the checkpoint module for this stage.
     Weight(Stage, &'static str),
@@ -26,9 +26,9 @@ pub enum Buffer {
 
 impl Buffer {
     /// Match a physical weight binding against the canonical names in the hybrid load plan.
-    /// Packed projections require a separate stack because the checkpoint stores members separately.
+    /// Packed projection names refer to the assembled loader buffers.
     pub fn checkpoint_name(self) -> Option<String> {
-        let Self::Weight(stage, name) = self else {
+        let (Self::Weight(stage, name) | Self::Packed(stage, name)) = self else {
             return None;
         };
         let module = match stage {
