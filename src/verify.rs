@@ -72,8 +72,11 @@ fn cfg(grid: [u32; 3], block: u32, smem: u32) -> LaunchConfig {
     LaunchConfig { grid_dim: (grid[0], grid[1], grid[2]), block_dim: (block, 1, 1), shared_mem_bytes: smem }
 }
 
+/// Untimed launches `time_us` runs before its timed ones.
+const WARMUPS: u32 = 3;
+
 fn time_us(s: &Arc<CudaStream>, iters: u32, mut f: impl FnMut(u32) -> Result<()>) -> Result<f64> {
-    for i in 0..3 {
+    for i in 0..WARMUPS {
         f(i)?;
     }
     let a = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -1753,15 +1756,16 @@ impl Ctx<'_> {
             // timed region) the counter must be 0, and every slot the selection: a launch that
             // skips its write leaves its sentinel, and a timed launch that leaves the counter dirty
             // makes every later one skip the selection. If there is no memory for the eviction
-            // buffer next to the copies and slots, the launches still run and every slot is still
-            // checked, but the row reports no time: one over keys setup may have left in L2 is not
-            // the DRAM read the bench models.
+            // buffer next to the copies and slots, the same launches still run, untimed (no CUDA
+            // events, so no timing error can skip the checks), and every slot is still checked, but
+            // the row reports no time: one over keys setup may have left in L2 is not the DRAM read
+            // the bench models.
             let (mut us, mut timed_ok, mut wrong, mut evicted) = (None, true, None, true);
             if self.o.bench {
                 let bytes = e * d * 2;
                 let copies = if e > 0 { (3 * self.p.target.l2_bytes as usize).div_ceil(bytes + width * 4).max(1) } else { 1 };
                 let iters = 20.max(copies);
-                let mut outs = s.memcpy_stod(&vec![i32::MIN + 7; (iters + 3) * width])?;
+                let mut outs = s.memcpy_stod(&vec![i32::MIN + 7; (iters + WARMUPS as usize) * width])?;
                 let big = if e > 0 {
                     let mut big = s.alloc_zeros::<u16>(copies * e * d)?;
                     for c in 0..copies {
@@ -1772,8 +1776,9 @@ impl Ctx<'_> {
                 if e > 0 {
                     evicted = evict_l2(&s, 3 * self.p.target.l2_bytes as usize)?;
                 }
+                // Launch n (the warm-ups counted) reads key copy n mod copies into slot n.
                 let mut n = 0usize;
-                let t = time_us(&s, iters as u32, |_| {
+                let mut next = || -> Result<()> {
                     let c = n % copies;
                     let keys_c = match &big { Some(b) => b.slice(c * e * d..(c + 1) * e * d), None => comp.slice(..) };
                     let mut out = outs.slice_mut(n * width..(n + 1) * width);
@@ -1783,8 +1788,15 @@ impl Ctx<'_> {
                             .launch(cfg(ks.grid, ks.block, 0))?
                     };
                     Ok(())
-                })?;
-                us = evicted.then_some(t);
+                };
+                us = if evicted {
+                    Some(time_us(&s, iters as u32, |_| next())?)
+                } else {
+                    for _ in 0..iters + WARMUPS as usize {
+                        next()?;
+                    }
+                    None
+                };
                 wrong = s.memcpy_dtov(&outs)?.chunks(width).position(|o| o != want.as_slice());
                 timed_ok = s.memcpy_dtov(&counter)?[0] == 0 && wrong.is_none();
             }
