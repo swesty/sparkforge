@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Buffer {
     /// Weight relative to the checkpoint module for this stage.
     Weight(Stage, &'static str),
+    /// A model-level checkpoint tensor named by its canonical path.
+    ModelWeight(&'static str),
     /// Loader-produced stack of projection rows or their scales.
     Packed(Stage, &'static str),
     /// State with a distinct allocation for each layer.
@@ -28,8 +30,10 @@ impl Buffer {
     /// Match a physical weight binding against the canonical names in the hybrid load plan.
     /// Packed projection names refer to the assembled loader buffers.
     pub fn checkpoint_name(self) -> Option<String> {
-        let (Self::Weight(stage, name) | Self::Packed(stage, name)) = self else {
-            return None;
+        let (stage, name) = match self {
+            Self::Weight(stage, name) | Self::Packed(stage, name) => (stage, name),
+            Self::ModelWeight(name) => return Some(name.into()),
+            _ => return None,
         };
         let module = match stage {
             Stage::MixAttention { layer } => format!("layers.{layer}.attn_hyper_connection"),
@@ -38,7 +42,8 @@ impl Buffer {
             Stage::Gdn { layer } => format!("layers.{layer}.linear_attn"),
             Stage::Qsa { layer } => format!("layers.{layer}.self_attn"),
             Stage::Moe { layer } => format!("layers.{layer}.mlp"),
-            Stage::Embed | Stage::Ple { .. } | Stage::Head => return None,
+            Stage::Ple { layer } => format!("layers.{layer}.ple"),
+            Stage::Embed | Stage::Head => return Some(name.into()),
         };
         Some(format!("{module}.{name}"))
     }
@@ -119,6 +124,12 @@ impl DecodeProgram<'_> {
             .hybrid
             .as_ref()
             .expect("a decode program has a hybrid plan");
+        let model_level_ple_table = self
+            .plan
+            .model
+            .resolved
+            .as_ref()
+            .is_some_and(|resolved| resolved.table.has("ple_embedding"));
         for item in &self.stages {
             let stage = item.stage;
             let weight = |name| Weight(stage, name);
@@ -126,18 +137,70 @@ impl DecodeProgram<'_> {
             let output = |name| Output(stage, name);
             match stage {
                 Stage::Embed => {
-                    add(stage, "embed_gather", &[])?;
+                    add(
+                        stage,
+                        "embed_gather",
+                        &[
+                            ("table", weight("embed_tokens.weight")),
+                            ("token", Header("token")),
+                            ("pos", Header("position")),
+                            ("history", Scratch("token_history")),
+                            ("wide", output("wide")),
+                        ],
+                    )?;
                 }
-                Stage::Ple { .. } => {
+                Stage::Ple { layer } => {
                     // PLE consumes the wide residual after the preceding MLP combine.
-                    for entry in [
+                    let scale = if model_level_ple_table {
+                        Buffer::ModelWeight("ple_embedding.ngram_embedding.weight_scale_2")
+                    } else {
+                        weight("ple_embedding.ngram_embedding.weight_scale_2")
+                    };
+                    add(
+                        stage,
                         "ple_ngram_gather",
-                        "ple_key_proj",
-                        "ple_value_proj",
+                        &[
+                            ("rows", Scratch("ple_rows")),
+                            ("global_scale", scale),
+                            ("embedding", output("embedding")),
+                        ],
+                    )?;
+                    add(
+                        stage,
+                        "gemv_ple_key_proj",
+                        &[
+                            ("W", weight("key_proj.weight")),
+                            ("x", output("embedding")),
+                            ("y", output("key")),
+                        ],
+                    )?;
+                    add(
+                        stage,
+                        "gemv_ple_value_proj",
+                        &[
+                            ("W", weight("value_proj.weight")),
+                            ("x", output("embedding")),
+                            ("y", output("value")),
+                        ],
+                    )?;
+                    add(
+                        stage,
                         "ple_conv_norm_apply",
-                    ] {
-                        add(stage, entry, &[])?;
-                    }
+                        &[
+                            ("state", state),
+                            ("block", block),
+                            ("injection", injection),
+                            ("key", output("key")),
+                            ("value", output("value")),
+                            ("query_norm", weight("norm_query.weight")),
+                            ("key_norm", weight("norm_key.weight")),
+                            ("conv_norm", weight("norm_conv.weight")),
+                            ("filter", weight("conv1d.weight")),
+                            ("position", Header("position")),
+                            ("history", Layer(layer, "ple_conv")),
+                            ("out", output("wide")),
+                        ],
+                    )?;
                     state = output("wide");
                     block = Null;
                     injection = Null;
@@ -271,8 +334,34 @@ impl DecodeProgram<'_> {
                             ("selected", output("selected")),
                         ],
                     )?;
-                    add(stage, "qsa_qk_norm_rope_kv_append", &[])?;
-                    add(stage, "qsa_sparse_attention", &[])?;
+                    let keys = Layer(layer, "qsa_k");
+                    let values = Layer(layer, "qsa_v");
+                    add(
+                        stage,
+                        "qsa_qk_norm_rope_kv_append",
+                        &[
+                            ("projection", output("projection")),
+                            ("qw", weight("q_norm.weight")),
+                            ("kw", weight("k_norm.weight")),
+                            ("position", Header("position")),
+                            ("q", output("queries")),
+                            ("keys", keys),
+                            ("values", values),
+                        ],
+                    )?;
+                    add(
+                        stage,
+                        "qsa_sparse_attention",
+                        &[
+                            ("q", output("queries")),
+                            ("projection", output("projection")),
+                            ("selected", output("selected")),
+                            ("position", Header("position")),
+                            ("keys", keys),
+                            ("values", values),
+                            ("out", output("attention")),
+                        ],
+                    )?;
                     block = output("block");
                     add(
                         stage,
@@ -344,9 +433,26 @@ impl DecodeProgram<'_> {
                     )?;
                 }
                 Stage::Head => {
-                    // The hybrid head has no generated sampler or BF16 GEMV yet.
-                    add(stage, "lm_head", &[])?;
-                    add(stage, "argmax_advance", &[])?;
+                    let head = if self.plan.model.tie_embeddings {
+                        "embed_tokens.weight"
+                    } else {
+                        "lm_head.weight"
+                    };
+                    add(
+                        stage,
+                        "gemv_lm_head",
+                        &[("W", weight(head)), ("x", mixed), ("y", output("logits"))],
+                    )?;
+                    add(
+                        stage,
+                        "argmax_advance",
+                        &[
+                            ("logits", output("logits")),
+                            ("token", Header("token")),
+                            ("out", Scratch("output_tokens")),
+                            ("pos", Header("position")),
+                        ],
+                    )?;
                 }
             }
         }

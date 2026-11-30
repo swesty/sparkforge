@@ -1327,7 +1327,7 @@ residual_add(bf16* __restrict__ h, const bf16* __restrict__ d) {
 }
 "#;
 
-const EMBED_ARGMAX: &str = r#"
+const EMBED: &str = r#"
 namespace token_ns { constexpr int HIDDEN = @HIDDEN@, VOCAB = @VOCAB@, THREADS = 1024; static_assert(HIDDEN % 8 == 0, ""); }
 // x[r] = table[token[r]] for row r = blockIdx.y, the token read from device memory (one row in
 // decode, one per prompt token in prefill). One thread per 8 elements.
@@ -1338,7 +1338,9 @@ embed_gather(const bf16* __restrict__ table, const int* __restrict__ token, bf16
   if (v >= HIDDEN / 8) return;
   reinterpret_cast<uint4*>(x + (size_t)blockIdx.y * HIDDEN)[v] = reinterpret_cast<const uint4*>(table + (size_t)token[blockIdx.y] * HIDDEN)[v];
 }
-// Greedy step end, one block: token = argmax(logits) (lowest index on ties; NaN never wins, so
+"#;
+
+const ARGMAX: &str = r#"// Greedy step end, one block: token = argmax(logits) (lowest index on ties; NaN never wins, so
 // -inf can; all NaN gives 0), out[*pos] = token, then *pos += 1, so the next replay of the step
 // graph decodes that token at the next position with no host involvement. idx == VOCAB means no
 // candidate yet.
@@ -1373,6 +1375,183 @@ argmax_advance(const bf16* __restrict__ logits, int* __restrict__ token, int* __
       *token = t; out[p] = t; *pos = p + 1;
     }
   }
+}
+"#;
+
+const HYBRID_ATTENTION: &str = r#"
+namespace qsa_attn_ns {
+constexpr int D = @D@, Q = @Q@, KV = @KV@, ROT = @ROT@, WIDTH = @WIDTH@;
+constexpr float EPS = @EPS@f, SCALE = @SCALE@f;
+__constant__ float INV[ROT / 2] = {@INV@};
+__device__ float sum(float v, float* warp_totals) {
+  const int d = threadIdx.x;
+  const float w = warp_sum(v);
+  if ((d & 31) == 0) warp_totals[d >> 5] = w;
+  __syncthreads();
+  float total = 0.f;
+#pragma unroll
+  for (int i = 0; i < D / 32; ++i) total += warp_totals[i];
+  __syncthreads();
+  return total;
+}
+__device__ float fp8(unsigned char v) {
+  return __half2float(__half(__nv_cvt_fp8_to_halfraw(v, __NV_E4M3)));
+}
+}
+
+extern "C" __global__ void __launch_bounds__(qsa_attn_ns::D)
+qsa_qk_norm_rope_kv_append(const bf16* projection, const bf16* qw, const bf16* kw,
+    const int* position, bf16* q, unsigned char* keys, unsigned char* values) {
+  using namespace qsa_attn_ns;
+  const int head = blockIdx.x, d = threadIdx.x, pos = *position;
+  const bool query = head < Q;
+  const int kv = head - Q;
+  const bf16* row = query ? projection + head * 2 * D : projection + Q * 2 * D + kv * D;
+  const float x = __bfloat162float(row[d]);
+  __shared__ float totals[D / 32], normed[D];
+  const float norm = rsqrtf(sum(x * x, totals) / D + EPS);
+  normed[d] = __bfloat162float(__float2bfloat16(x * norm * (1.f + __bfloat162float((query ? qw : kw)[d]))));
+  __syncthreads();
+  float y = normed[d];
+  if (d < ROT) {
+    double sn, cs;
+    sincos((double)((float)pos * INV[d % (ROT / 2)]), &sn, &cs);
+    const float c = __bfloat162float(__float2bfloat16((float)cs));
+    const float s = __bfloat162float(__float2bfloat16((float)sn));
+    const float opposite = d < ROT / 2 ? -normed[d + ROT / 2] : normed[d - ROT / 2];
+    y = __bfloat162float(__float2bfloat16(y * c)) +
+        __bfloat162float(__float2bfloat16(opposite * s));
+  }
+  const bf16 rounded = __float2bfloat16(y);
+  if (query) {
+    q[head * D + d] = rounded;
+  } else {
+    const size_t i = ((size_t)pos * KV + kv) * D + d;
+    keys[i] = __nv_cvt_float_to_fp8(__bfloat162float(rounded), __NV_SATFINITE, __NV_E4M3);
+    const float v = __bfloat162float(projection[(Q * 2 + KV + kv) * D + d]);
+    values[i] = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+  }
+}
+
+// Each block handles one query head. Online FP32 softmax consumes only selected causal positions.
+extern "C" __global__ void __launch_bounds__(qsa_attn_ns::D)
+qsa_sparse_attention(const bf16* q, const bf16* projection, const int* selected,
+    const int* position, const unsigned char* keys, const unsigned char* values, bf16* out) {
+  using namespace qsa_attn_ns;
+  const int head = blockIdx.x, d = threadIdx.x, pos = *position;
+  const int kv = head / (Q / KV);
+  __shared__ float totals[D / 32];
+  const float x = __bfloat162float(q[head * D + d]);
+  float maximum = NEG_INF, denom = 0.f, accum = 0.f;
+  for (int slot = 0; slot < WIDTH; ++slot) {
+    const int key = selected[slot];
+    if (key < 0) break; // The indexer pads the selected prefix with -1.
+    if (key > pos) continue;
+    const size_t i = ((size_t)key * KV + kv) * D + d;
+    const float score = sum(x * fp8(keys[i]), totals) * SCALE;
+    const float next = fmaxf(maximum, score);
+    const float carry = expf(maximum - next), w = expf(score - next);
+    accum = accum * carry + w * fp8(values[i]);
+    denom = denom * carry + w;
+    maximum = next;
+  }
+  const float gate = __bfloat162float(projection[(head * 2 + 1) * D + d]);
+  const float sigmoid = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-gate))));
+  const float attn = denom == 0.f ? 0.f : __bfloat162float(__float2bfloat16(accum / denom));
+  out[head * D + d] = __float2bfloat16(attn * sigmoid);
+}
+"#;
+
+const HYBRID_PLE: &str = r#"
+namespace ple_ns {
+constexpr int H = @H@, S = @S@, HEADS = @HEADS@, HD = @HD@, EMB = HEADS * HD;
+constexpr int K = @K@, DIL = @DIL@, HISTORY = (K - 1) * DIL, WIDE = H * S;
+constexpr float EPS = @EPS@f;
+__device__ float bf(float x) { return __bfloat162float(__float2bfloat16(x)); }
+__device__ float sum(float value, float* totals) {
+  const float warp_total = warp_sum(value);
+  if ((threadIdx.x & 31) == 0) totals[threadIdx.x >> 5] = warp_total;
+  __syncthreads();
+  float result = 0.f;
+  for (int i = 0; i < 8; ++i) result += totals[i];
+  __syncthreads();
+  return result;
+}
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+ple_ngram_gather(const unsigned char* rows, const float* global_scale, bf16* embedding) {
+  using namespace ple_ns;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= EMB) return;
+  constexpr float magnitude[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  const unsigned nibble = (rows[i / 2] >> ((i & 1) * 4)) & 15u;
+  const float scale = __half2float(__half(__nv_cvt_fp8_to_halfraw(rows[EMB / 2 + i / 16], __NV_E4M3)));
+  embedding[i] = __float2bfloat16((nibble & 8u ? -magnitude[nibble & 7u] : magnitude[nibble]) * scale * *global_scale);
+}
+
+// One block per residual stream. The convolution reads the previous normalized gated values at
+// dilated positions; its oldest slot is read before writing the current normalized value.
+extern "C" __global__ void __launch_bounds__(256)
+ple_conv_norm_apply(const bf16* state, const bf16* block, const bf16* injection,
+    const bf16* key, const bf16* value, const float* query_norm, const float* key_norm,
+    const float* conv_norm, const bf16* filter, const int* position, bf16* history, bf16* out) {
+  using namespace ple_ns;
+  const int s = blockIdx.x, tid = threadIdx.x, pos = *position;
+  __shared__ float totals[8];
+  const float inject = block ? 2.f / (1.f + expf(-__bfloat162float(injection[s]) / S)) : 0.f;
+  auto residual = [&](int d) {
+    const float x = __bfloat162float(state[s * H + d]);
+    return block ? bf(x + inject * __bfloat162float(block[d])) : x;
+  };
+  float qs = 0.f, ks = 0.f;
+  for (int d = tid; d < H; d += 256) {
+    const float q = residual(d), k = __bfloat162float(key[s * H + d]);
+    qs += q * q;
+    ks += k * k;
+  }
+  const float qr = rsqrtf(sum(qs, totals) / H + EPS), kr = rsqrtf(sum(ks, totals) / H + EPS);
+  float dot = 0.f;
+  for (int d = tid; d < H; d += 256) {
+    const int c = s * H + d;
+    const float q = bf(residual(d) * qr * (1.f + query_norm[c]));
+    const float k = bf(__bfloat162float(key[c]) * kr * (1.f + key_norm[c]));
+    dot += bf(q * k);
+  }
+  const float score = bf(bf(sum(dot, totals)) * rsqrtf((float)H));
+  const float gate = bf(1.f / (1.f + expf(-(score == 0.f ? 0.f : copysignf(sqrtf(fmaxf(fabsf(score), 1e-6f)), score)))));
+  auto gated = [&](int d) { return bf(gate * __bfloat162float(value[d])); };
+  float vs = 0.f;
+  for (int d = tid; d < H; d += 256) {
+    const float v = gated(d);
+    vs += v * v;
+  }
+  const float vr = rsqrtf(sum(vs, totals) / H + EPS);
+  for (int d = tid; d < H; d += 256) {
+    const int c = s * H + d;
+    const float v = gated(d), normed = bf(v * vr * (1.f + conv_norm[c]));
+    float conv = normed * __bfloat162float(filter[c * K + K - 1]);
+    for (int t = 0; t < K - 1; ++t) {
+      const int past = pos - (K - 1 - t) * DIL;
+      if (past >= 0) conv += __bfloat162float(history[(size_t)(past % HISTORY) * WIDE + c])
+                            * __bfloat162float(filter[c * K + t]);
+    }
+    history[(size_t)(pos % HISTORY) * WIDE + c] = __float2bfloat16(normed);
+    const float cval = bf(conv);
+    const float activated = bf(cval / (1.f + expf(-cval)));
+    out[c] = __float2bfloat16(residual(d) + bf(v + activated));
+  }
+}
+"#;
+
+const HYBRID_EMBED: &str = r#"
+extern "C" __global__ void __launch_bounds__(256)
+embed_gather(const bf16* __restrict__ table, const int* token, const int* pos,
+             int* __restrict__ history, bf16* __restrict__ wide) {
+  constexpr int H = @HIDDEN@, S = @STREAMS@;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i == 0) history[*pos] = *token;
+  if (i < S * H) wide[i] = table[(size_t)*token * H + i % H];
 }
 "#;
 
@@ -2415,16 +2594,68 @@ pub fn generate(p: &Plan) -> Generated {
     let mut kernels = vec![];
     let mut src = fill(PRELUDE, &[("MODEL", m.arch.clone()), ("ARCH", p.target.arch.into())]);
 
-    // The hybrid layout (Gated DeltaNet, sparse attention, HyperConnection) has none of the dense
-    // kernels below: RoPE rotates part of each head, attention reads selected positions, and most
-    // weights are MXFP8 or NVFP4. Only its NVFP4 GEMVs that tile, its MXFP8 GEMVs, the MoE router
-    // (with the F9 layer's `moe_mixed_gate_up` and `moe_mixed_down`, or the composed layer's
-    // `silu_mul` and `moe_combine`, in place of `moe_route_topk`) and the
-    // QSA indexer (two kernels in place of the `qsa_indexer_score_topk` op) have kernels; every other
-    // op class is listed as planned, with no source, until its kernel exists.
-    if m.hybrid.is_some() {
+    // Hybrid decode uses its own projection layouts, recurrent state, cache and residuals.
+    // An unsupported op or geometry stays in the manifest as planned.
+    if let Some(hybrid) = &m.hybrid {
+        src += "\n#include <cuda_fp8.h>\n";
+        let formats = crate::plan::Formats::new(m);
+        src += &format!("namespace token_ns {{ constexpr int VOCAB = {}, THREADS = 1024; }}\n", m.vocab);
+        src += ARGMAX;
+        kernels.push(KernelEntry { entry: "argmax_advance".into(), file: "model.cu".into(),
+            grid: [1, 1, 1], block: 1024, dyn_smem: 0, status: "generated",
+            args: vec!["logits", "token", "out", "pos"] });
+        let rotary = (m.head_dim as f64 * hybrid.mrope.partial_rotary_factor).round() as u32;
+        let qsa_attention = p.qsa_indexer.is_some() && hybrid.qsa.output_gate
+            && m.head_dim.is_multiple_of(32) && m.head_dim <= 1024
+            && m.kv_heads != 0 && m.heads.is_multiple_of(m.kv_heads)
+            && rotary >= 2 && rotary <= m.head_dim && rotary.is_multiple_of(2);
+        if qsa_attention {
+            let frequencies = crate::qsa::inv_freq(m.rope_theta, rotary);
+            src += &fill(HYBRID_ATTENTION, &[
+                ("D", m.head_dim.to_string()), ("Q", m.heads.to_string()), ("KV", m.kv_heads.to_string()),
+                ("ROT", rotary.to_string()), ("WIDTH", hybrid.qsa.selected_positions().to_string()),
+                ("EPS", format!("{:e}", m.rms_eps as f32)), ("SCALE", format!("{:e}", 1.0f32 / (m.head_dim as f32).sqrt())),
+                ("INV", frequencies.iter().map(|v| format!("{v:e}f")).collect::<Vec<_>>().join(", ")),
+            ]);
+            for (entry, heads, args) in [
+                ("qsa_qk_norm_rope_kv_append", m.heads + m.kv_heads, vec!["projection", "qw", "kw", "position", "q", "keys", "values"]),
+                ("qsa_sparse_attention", m.heads, vec!["q", "projection", "selected", "position", "keys", "values", "out"]),
+            ] {
+                kernels.push(KernelEntry { entry: entry.into(), file: "model.cu".into(), grid: [heads, 1, 1],
+                    block: m.head_dim, dyn_smem: 0, status: "generated", args });
+            }
+        }
+        let ple = &hybrid.ple;
+        let packed_ple = matches!(formats.ple_table(), crate::config::WeightFormat::Nvfp4 | crate::config::WeightFormat::Nvfp4WeightOnly)
+            && ple.head_dim().is_multiple_of(16) && ple.conv_kernel > 1;
+        if packed_ple {
+            src += &fill(HYBRID_PLE, &[
+                ("H", m.hidden.to_string()), ("S", hybrid.hc.streams.to_string()),
+                ("HEADS", ple.heads().to_string()), ("HD", ple.head_dim().to_string()),
+                ("K", ple.conv_kernel.to_string()), ("DIL", ple.ngram_size.to_string()), ("EPS", format!("{:e}", m.rms_eps as f32)),
+            ]);
+            kernels.push(KernelEntry { entry: "ple_ngram_gather".into(), file: "model.cu".into(),
+                grid: [ple.embed_dim.div_ceil(256), 1, 1], block: 256, dyn_smem: 0, status: "generated",
+                args: vec!["rows", "global_scale", "embedding"] });
+            kernels.push(KernelEntry { entry: "ple_conv_norm_apply".into(), file: "model.cu".into(),
+                grid: [hybrid.hc.streams, 1, 1], block: 256, dyn_smem: 0, status: "generated",
+                args: vec!["state", "block", "injection", "key", "value", "query_norm", "key_norm", "conv_norm", "filter", "position", "history", "out"] });
+        }
         let (mut helpers, mut mx8_helpers) = (false, false);
         for o in &p.ops {
+            if o.name == "embed_gather" && formats.embed() == crate::config::WeightFormat::Bf16 {
+                src += &fill(HYBRID_EMBED, &[("HIDDEN", m.hidden.to_string()), ("STREAMS", hybrid.hc.streams.to_string())]);
+                kernels.push(KernelEntry { entry: "embed_gather".into(), file: "model.cu".into(),
+                    grid: [(m.hidden * hybrid.hc.streams).div_ceil(256), 1, 1], block: 256, dyn_smem: 0,
+                    status: "generated", args: vec!["table", "token", "pos", "history", "wide"] });
+                continue;
+            }
+            if qsa_attention && matches!(o.name.as_str(), "qsa_qk_norm_rope_kv_append" | "qsa_sparse_attention") {
+                continue;
+            }
+            if packed_ple && matches!(o.name.as_str(), "ple_ngram_gather" | "ple_conv_norm_apply") {
+                continue;
+            }
             // The router GEMV and its top-k are one kernel.
             if let Some(r) = &p.moe_router {
                 if o.name == "router" {
@@ -2447,6 +2678,18 @@ pub fn generate(p: &Plan) -> Generated {
                 }
             }
             let gemv = p.gemv.iter().find(|g| g.linear == o.name);
+            if matches!(o.name.as_str(), "lm_head" | "ple_key_proj" | "ple_value_proj")
+                && o.format == Some(crate::config::WeightFormat::Bf16)
+            {
+                if let Some(g) = gemv.filter(|g| g.k % 8 == 0 && g.smem_bytes <= p.target.smem_per_block_optin) {
+                    let entry = format!("gemv_{}", g.linear);
+                    src += &fill(GEMV, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("N", g.n.to_string()),
+                        ("K", g.k.to_string()), ("WARPS", g.warps_per_block.to_string()), ("RPW", g.rows_per_warp.to_string())]);
+                    kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1],
+                        block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "generated", args: vec!["W", "x", "y"] });
+                    continue;
+                }
+            }
             if let Some((g, f)) = gemv.and_then(|g| g.fp4.as_ref().map(|f| (g, f))) {
                 let entry = format!("gemv_{}", g.linear);
                 if !std::mem::replace(&mut helpers, true) { src += FP4_HELPERS; }
@@ -2520,7 +2763,8 @@ pub fn generate(p: &Plan) -> Generated {
     src += &fill(RESIDUAL_ADD, &[("HIDDEN", m.hidden.to_string())]);
     kernels.push(KernelEntry { entry: "residual_add".into(), file: "model.cu".into(), grid: [(m.hidden / 8).div_ceil(256), 1, 1], block: 256, dyn_smem: 0, status: "generated", args: vec!["h", "d"] });
 
-    src += &fill(EMBED_ARGMAX, &[("HIDDEN", m.hidden.to_string()), ("VOCAB", m.vocab.to_string())]);
+    src += &fill(EMBED, &[("HIDDEN", m.hidden.to_string()), ("VOCAB", m.vocab.to_string())]);
+    src += ARGMAX;
     kernels.push(KernelEntry { entry: "embed_gather".into(), file: "model.cu".into(), grid: [(m.hidden / 8).div_ceil(256), 1, 1], block: 256, dyn_smem: 0, status: "generated", args: vec!["table", "token", "x"] });
     kernels.push(KernelEntry { entry: "argmax_advance".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 1024, dyn_smem: 0, status: "generated", args: vec!["logits", "token", "out", "pos"] });
 

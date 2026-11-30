@@ -1420,7 +1420,7 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
         notes.insert(0, if generated.is_empty() {
             format!("{}: every decode op in this plan is planned, not generated; kernels arrive with the milestone M2 tickets, and `emit`/`verify` produce no kernels for this model yet", m.arch)
         } else {
-            format!("{}: {} are generated; every other decode op is planned, not generated, until its milestone M2 ticket lands", m.arch, generated.join(" and "))
+            format!("{}: {} are generated; see `emit` for the full runtime kernel manifest and ops still planned, not generated", m.arch, generated.join(" and "))
         });
     }
     for g in gemv.iter().filter(|g| g.fp4.is_none() && g.smem_bytes > t.smem_per_block_optin) {

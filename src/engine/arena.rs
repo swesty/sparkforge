@@ -57,13 +57,7 @@ impl DecodeProgram<'_> {
             "decode arena needs at least one recurrent state slot"
         );
         let model = &self.plan.model;
-        let h = model
-            .hybrid
-            .as_ref()
-            .context("decode arena needs a hybrid model")?;
         let cap = u128::from(capacity);
-        let hidden = u128::from(model.hidden);
-        let wide = hidden * u128::from(h.hc.streams);
         let mut sizes = BTreeMap::new();
         let mut reserve = |buffer, bytes: u128| -> Result<()> {
             let bytes = u64::try_from(bytes.max(16)).context("decode buffer size overflows")?;
@@ -80,19 +74,10 @@ impl DecodeProgram<'_> {
         reserve(Scratch("token_history"), cap * 4)?;
         reserve(Output(Stage::Head, "logits"), u128::from(model.vocab) * 2)?;
         for item in &self.stages {
-            match item.stage {
-                Stage::Ple { layer } => {
-                    reserve(
-                        Layer(layer, "ple_conv"),
-                        wide * u128::from(h.ple.conv_kernel - 1) * 2,
-                    )?;
-                }
-                Stage::Qsa { layer } => {
-                    let bytes = cap * u128::from(model.kv_dim());
-                    reserve(Layer(layer, "qsa_k"), bytes)?;
-                    reserve(Layer(layer, "qsa_v"), bytes)?;
-                }
-                _ => {}
+            if let Stage::Qsa { layer } = item.stage {
+                let bytes = cap * u128::from(model.kv_dim());
+                reserve(Layer(layer, "qsa_k"), bytes)?;
+                reserve(Layer(layer, "qsa_v"), bytes)?;
             }
         }
         for launch in &bound.launches {
@@ -137,7 +122,7 @@ impl DecodeProgram<'_> {
         cap: u128,
         slots: u32,
     ) -> Result<Option<u128>> {
-        use Buffer::{Header, Layer, Null, Output, Packed, Scratch, View, Weight};
+        use Buffer::{Header, Layer, ModelWeight, Null, Output, Packed, Scratch, View, Weight};
         let p = self.plan;
         let m = &p.model;
         let h = m.hybrid.as_ref().expect("checked hybrid model");
@@ -154,13 +139,22 @@ impl DecodeProgram<'_> {
                 .context("fused MoE workspace is not planned")
         };
         let size = match arg {
-            Weight(..) | Packed(..) | Null | View(..) | Header(..) => return Ok(None),
+            Weight(..) | ModelWeight(..) | Packed(..) | Null | View(..) | Header(..) => {
+                return Ok(None)
+            }
+            Layer(_, "ple_conv") => {
+                hidden * streams * u(h.ple.conv_kernel - 1) * u(h.ple.ngram_size) * 2
+            }
             Layer(_, "gdn_conv") => u128::from(h.gdn.conv_state_bytes()) * u(slots),
             Layer(_, "gdn_state") => u128::from(h.gdn.state_bytes()) * u(slots),
+            Layer(_, "qsa_k" | "qsa_v") => cap * u(m.kv_dim()),
             Layer(_, "qsa_raw_ring") => u(indexer()?.compress_ratio) * u(indexer()?.head_dim) * 2,
             Layer(_, "qsa_compressed_keys") => {
                 (cap / u(indexer()?.compress_ratio)).max(1) * u(indexer()?.head_dim) * 2
             }
+            Output(Stage::Ple { .. }, "embedding") => u(h.ple.embed_dim) * 2,
+            Output(Stage::Ple { .. }, "key") => hidden * streams * 2,
+            Output(Stage::Ple { .. }, "value") => hidden * 2,
             Output(Stage::Head, "logits") => u(m.vocab) * 2,
             Output(_, "wide" | "normalized") => hidden * streams * 2,
             Output(_, "mixed" | "block") => hidden * 2,
@@ -181,12 +175,14 @@ impl DecodeProgram<'_> {
                     + u(h.qsa.index_qk_dim()))
                     * 2
             }
-            Output(Stage::Qsa { .. }, "attention") => u(m.q_dim()) * 2,
+            Output(Stage::Qsa { .. }, "attention" | "queries") => u(m.q_dim()) * 2,
             Output(_, "index_queries") => u(indexer()?.heads) * u(indexer()?.head_dim) * 2,
             Output(_, "selected") => u(indexer()?.width) * 4,
             Output(_, "expert_ids" | "expert_weights") => u(router()?.topk) * 4,
             Output(_, "expert_activations") => u(moe()?.slots) * u(moe()?.inter) * 2,
             Output(_, "shared_gate") => 4,
+            Scratch("ple_rows") => u(h.ple.embed_dim) * 9 / 16,
+            Scratch("token_history" | "output_tokens") => cap * 4,
             Scratch("hc_partials") => streams * (u(h.hc.lowrank) + streams) * 4,
             Scratch("hc_counters") => u(launch.kernel.grid[0]) * 4,
             Scratch("qsa_scores") => (cap / u(indexer()?.compress_ratio)) * 4,

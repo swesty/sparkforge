@@ -165,20 +165,34 @@ impl<'a> DecodeGraph<'a> {
 
     /// Initialize one header field, ordered before the next replay on the same stream.
     pub fn write_header(&mut self, name: &'static str, bytes: &[u8]) -> Result<()> {
+        self.write_arena(Buffer::Header(name), bytes)
+    }
+
+    /// Stage the packed rows for the next disk-backed PLE replay.
+    pub fn write_ple_rows(&mut self, bytes: &[u8]) -> Result<()> {
+        let (_, expected) = self.memory.weights().ple_table.gather_size(1)?;
+        ensure!(
+            bytes.len() as u64 == expected,
+            "PLE rows need {expected} bytes"
+        );
+        self.write_arena(Buffer::Scratch("ple_rows"), bytes)
+    }
+
+    fn write_arena(&mut self, buffer: Buffer, bytes: &[u8]) -> Result<()> {
         ensure!(
             !self.failed,
             "decode graph is unusable after a CUDA failure"
         );
-        let range = self.memory.arena().range(Buffer::Header(name))?;
+        let range = self.memory.arena().range(buffer)?;
         ensure!(
             bytes.len() as u64 <= range.end - range.start,
-            "{name} exceeds its header slot"
+            "{buffer:?} exceeds its arena slot"
         );
         let start = usize::try_from(range.start)?;
         let mut view = self.device.arena.slice_mut(start..start + bytes.len());
         let result = self.stream.memcpy_htod(bytes, &mut view);
         self.failed = result.is_err();
-        result.context("writing decode graph header")
+        result.with_context(|| format!("writing decode graph buffer {buffer:?}"))
     }
 
     /// Enqueue the captured step once, with no individual kernel launches from the host.

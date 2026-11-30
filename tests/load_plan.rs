@@ -572,3 +572,81 @@ extern "C" __global__ void publish(const unsigned *pos, const unsigned char *wei
     unsafe { graph.replay() }.unwrap();
     assert_eq!(read(&mut graph, out), 8 + u32::from(weight_byte));
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn flash_next_generate_replays_complete_graph_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_FLASH_NEXT_GENERATE").is_none() {
+        return;
+    }
+
+    use serde_json::json;
+    let mut config = common::tiny_config();
+    let text = config["text_config"].as_object_mut().unwrap();
+    for (name, value) in [
+        ("hidden_size", 256), ("head_dim", 128), ("moe_intermediate_size", 64),
+        ("shared_expert_intermediate_size", 64), ("linear_key_head_dim", 128),
+        ("linear_value_head_dim", 128), ("indexer_head_dim", 128),
+        ("hc_lowrank", 16), ("eos_token_id", 0),
+    ] {
+        text.insert(name.into(), json!(value));
+    }
+    text.get_mut("rope_parameters").unwrap()["mrope_section"] = json!([8, 4, 4]);
+    let spec = ModelSpec::from_json(&config.to_string(), None).unwrap();
+    let ts = common::hybrid_tensors(&spec, "layers.1.ple", common::TINY_TABLE_ROWS);
+    let dir = common::write_hybrid("generate", &config, &ts, &common::TINY_VOCAB_SIZES);
+    let file = dir.join("model.safetensors");
+    let mut checkpoint = std::fs::read(&file).unwrap();
+    let header_end = 8 + u64::from_le_bytes(checkpoint[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&checkpoint[8..header_end]).unwrap();
+    // Keep the non-PLE blocks at zero. The sign from the first hashed PLE row and the oldest
+    // dilated PLE convolution tap selects between two output tokens.
+    let bf16_one = 0x3f80u16.to_le_bytes();
+    for (name, dtype, _) in ts {
+        let offsets = &header[&name]["data_offsets"];
+        let start = header_end + offsets[0].as_u64().unwrap() as usize;
+        let end = header_end + offsets[1].as_u64().unwrap() as usize;
+        let values = &mut checkpoint[start..end];
+        if dtype != "I64" {
+            values.fill(0);
+        }
+        if name.ends_with(".weight_scale_2") || name.ends_with(".input_scale") {
+            values.copy_from_slice(&1.0f32.to_le_bytes());
+        } else if dtype == "U8" && name.ends_with(".weight_scale") {
+            values.fill(127); // MXFP8 unit E8M0 scale.
+        } else if name.ends_with(".layer_multipliers") {
+            for (word, multiplier) in values.chunks_exact_mut(8).zip([1i64, 2, 3]) {
+                word.copy_from_slice(&multiplier.to_le_bytes());
+            }
+        } else if name.ends_with(".ngram_embedding.shard_0.weight") {
+            for (row, weights) in values.chunks_exact_mut(8).enumerate() {
+                weights[0] = if row % 2 == 0 { 0x4 } else { 0xc }; // FP4 +2 or -2.
+            }
+        } else if name.contains(".ngram_embedding.") && name.ends_with(".weight_scale") {
+            values.fill(0x38); // E4M3 unit scale.
+        } else if name.ends_with(".ple.value_proj.weight") {
+            values[..2].copy_from_slice(&bf16_one);
+        } else if name.ends_with(".ple.conv1d.weight") {
+            for stream in 0..spec.hybrid.as_ref().unwrap().hc.streams as usize {
+                let offset = stream * spec.hidden as usize * 8;
+                values[offset..offset + 2].copy_from_slice(&0x3e00u16.to_le_bytes()); // 1/8.
+            }
+        } else if name == "lm_head.weight" {
+            let row_bytes = 2 * spec.hidden as usize;
+            values[17 * row_bytes..][..2].copy_from_slice(&bf16_one);
+            values[29 * row_bytes..][..2].copy_from_slice(&0xbf80u16.to_le_bytes());
+        }
+    }
+    std::fs::write(&file, checkpoint).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge"))
+        .arg("generate").arg(&dir)
+        .args(["--tokens", "1,2,3,0,5,6,7,8,9,10,11,12", "--steps", "3"])
+        .output().unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(result.status.success(), "{stdout}\n{stderr}");
+    // Rows 4, 9, and 7 give signs +, -, -. At position 12 the tap from position 3 (an EOS)
+    // is positive, making the second result positive too.
+    assert!(stdout.contains("output ids: [17, 17, 29]"), "{stdout}");
+}

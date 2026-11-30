@@ -47,6 +47,21 @@ impl DecodeMemory {
             .bytes()
             .checked_add(scratch)
             .context("decode arena plus loader scratch overflows")?;
+        let overhead = if mode == PleMode::Disk {
+            let gather = weights
+                .ple_table
+                .gather_peak_bytes(1)?
+                .checked_add(crate::load_plan::PleReader::WORKSPACE_BYTES)
+                .context("disk PLE workspace overflows")?;
+            overhead.max(
+                arena
+                    .bytes()
+                    .checked_add(gather)
+                    .context("decode arena plus disk PLE workspace overflows")?,
+            )
+        } else {
+            overhead
+        };
         weights
             .bytes
             .checked_add(overhead)

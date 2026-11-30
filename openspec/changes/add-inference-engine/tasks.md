@@ -19,7 +19,7 @@ Plain-text tokenization lives in this change (task 1.4), because `generate` need
 
 ## 2. Flash Next engine, batch 1, no speculation (M3–M4: SHA-773, SHA-774)
 
-- [ ] 2.1 Step program for the Flash Next layer schedule (36 GDN + 12 QSA, HC, MoE, PLE at layer 2). Verify: `cargo test` checks the step program's per-step bytes equal the planner's 7.34 GB ±1%.
+- [x] 2.1 Step program for the Flash Next layer schedule (36 GDN + 12 QSA, HC, MoE, PLE at layer 2). Verify: `cargo test` checks the step program's per-step bytes equal the planner's 7.34 GB ±1%.
 - [ ] 2.2 Engine memory budget covering weights, KV, GDN state, snapshots, activations and workspaces. Verify: `cargo test` covers the refusal arithmetic; on spark-5 with the fleet lane running, the engine refuses with the budget message and leaves the lane untouched.
 - [ ] 2.3 Measure the reference noise floor (design decision 10): two fleet-engine runs on the reference set that differ only in kernel rounding. Verify: per-layer error, top-1 agreement, mean and p99 absolute logprob difference, and the mean log-likelihood difference recorded in the PR and checked in as the gate's limits.
 - [ ] 2.4 Per-layer golden diff and teacher-forced check against the fleet engine, with PASS/FAIL against those limits. Verify: top-1 agreement of at least 96.5%, and every other metric at most 1.5 times its floor. `cargo test` covers the gate arithmetic: it passes 97.5% agreement, fails 96.4%, and fails a run whose logits are doubled with top-1 unchanged.
