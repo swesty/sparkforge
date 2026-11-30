@@ -424,3 +424,15 @@ fn ple_reader_preserves_layout_and_rejects_modified_shards() {
     let mut out = vec![0; table.bytes_per_row()];
     assert!(reader.gather(&table, &ck, &[0], &mut out).is_err());
 }
+
+
+#[test]
+fn decode_program_resolves_ple_from_the_checkpoint_module() {
+    use sparkforge::engine::program::{DecodeProgram, Stage};
+    let (spec, _) = tiny();
+    let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 });
+    let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
+    assert_eq!(program.stages.iter().filter(|stage| matches!(stage.stage, Stage::Ple { .. }))
+        .map(|stage| stage.stage).collect::<Vec<_>>(), [Stage::Ple { layer: 1 }]);
+}

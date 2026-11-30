@@ -1297,3 +1297,30 @@ fn the_indexer_stays_planned_when_its_select_kernel_does_not_fit_shared_memory()
     assert!(p.qsa_indexer.is_none(), "{:?}", p.qsa_indexer);
     assert!(p.notes.iter().any(|n| n.contains("qsa_index_select needs 4295005204 B")), "{:#?}", p.notes);
 }
+
+#[test]
+fn flash_next_decode_program_orders_the_ple_boundary_and_accounts_for_each_stage() {
+    use sparkforge::engine::program::{DecodeProgram, Stage};
+
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let stages: Vec<_> = program.stages.iter().map(|stage| stage.stage).collect();
+    assert_eq!(&stages[..7], &[
+        Stage::Embed, Stage::MixAttention { layer: 0 }, Stage::Gdn { layer: 0 },
+        Stage::MixMoe { layer: 0 }, Stage::Moe { layer: 0 }, Stage::Ple { layer: 1 },
+        Stage::MixAttention { layer: 1 },
+    ]);
+    assert_eq!(stages.iter().filter(|s| matches!(s, Stage::Gdn { .. })).count(), 36);
+    assert_eq!(stages.iter().filter(|s| matches!(s, Stage::Qsa { .. })).count(), 12);
+    assert_eq!(stages.iter().filter(|s| matches!(s, Stage::Moe { .. })).count(), 48);
+    assert!(stages.ends_with(&[Stage::MixFinal, Stage::Head]));
+    assert!((program.context_free_bytes / 1e9 - 7.34).abs() < 0.0734);
+    let total_gb = (program.context_free_bytes + program.context_read_bytes) / 1e9;
+    assert!((total_gb - plan.budget.decode_bytes_per_token_gb).abs() < 1e-9);
+    assert!(DecodeProgram::build(&plan, 3).is_err());
+
+    let mut invalid = plan.clone();
+    let op = invalid.ops.iter_mut().find(|op| op.name == "gdn_out_proj").unwrap();
+    op.per_token -= 1;
+    assert!(DecodeProgram::build(&invalid, 1).unwrap_err().to_string().contains("gdn_out_proj"));
+}
