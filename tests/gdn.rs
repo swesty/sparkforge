@@ -198,12 +198,21 @@ fn the_recurrence_kernel_scales_q_and_k_before_squaring_and_sums_the_gate_expone
     let (scale, square) = (src.find("q[j] *= uq; k[j] *= uk;").expect("scale"), src.find("warp_sum(q[0] * q[0]").expect("squares"));
     assert!(scale < square && src.contains("rsqrtf(sq + L2_EPS * uq * uq)") && src.contains("rsqrtf(sk + L2_EPS * uk * uk)"));
     // g = -exp(u), u = A_log + log softplus, never the product exp(A_log) softplus, and x = a +
-    // dt_bias as an exact two-sum of halves, never a rounded FP32 sum.
+    // dt_bias as an exact two-sum of halves, never a rounded FP32 sum. The halves and the two-sum
+    // use IEEE ops (no .ftz), so fast math cannot flush a subnormal half or low part.
     assert!(src.contains("const float e = __expf(-__expf(u));"));
-    assert!(src.contains("const float xs = ha + hd, xb = xs - ha, xt = isfinite(xs) ? (ha - (xs - xb)) + (hd - xb) : 0.f;"));
+    assert!(src.contains("const float ha = half_ieee(in[QKV + VD + hv]), hd = half_ieee(dt_bias[hv]);"));
+    assert!(src.contains("const float xs = add_ieee(ha, hd), xb = sub_ieee(xs, ha);"));
+    assert!(src.contains("xt = isfinite(xs) ? add_ieee(sub_ieee(ha, sub_ieee(xs, xb)), sub_ieee(hd, xb)) : 0.f;"));
     assert!(src.contains("fmaf(2.f, xs, al) + 2.f * xt"));
-    // The softplus side is decided from the exact x, low part included.
-    assert!(src.contains("xs > 10.f || (xs == 10.f && xt > 0.f) ?") && src.contains("xs < -10.f || (xs == -10.f && xt < 0.f) ?"));
+    for op in ["asm(\"add.rn.f32 %0, %1, %2;\"", "asm(\"sub.rn.f32 %0, %1, %2;\"", "asm(\"mul.rn.f32 %0, %1, %2;\""] {
+        assert!(all.contains(op), "{op}");
+    }
+    assert!(all.contains("__uint_as_float((unsigned)__bfloat16_as_ushort(v) << 16)"), "BF16 widened by its bits");
+    // The softplus side is decided from the exact x, low part included, its sign read from the bits
+    // (an f32 comparison would flush a subnormal xt to 0).
+    assert!(src.contains("xt_pos = __float_as_int(xt) > 0, xt_neg = __float_as_uint(xt) > 0x80000000u;"));
+    assert!(src.contains("xs > 10.f || (xs == 10.f && xt_pos) ?") && src.contains("xs < -10.f || (xs == -10.f && xt_neg) ?"));
     assert!(!src.contains("__expf(__bfloat162float(A_log[hv])) *") && !src.contains("+ __bfloat162float(dt_bias[hv])"));
 }
 
@@ -228,7 +237,8 @@ enum Side {
 }
 
 /// The kernel's x = a + dt_bias as 2 (xs + xt) from the FP32 halves, and the side it decides from
-/// both parts (the kernel source's `xs > 10.f || (xs == 10.f && xt > 0.f)` and its -10 mirror).
+/// both parts (the kernel source's `xs > 10.f || (xs == 10.f && xt_pos)` and its -10 mirror). Rust's
+/// f32 keeps subnormals, as the kernel's IEEE ops and bit tests do under fast math.
 fn gate_side(a: f32, dt_bias: f32) -> (f32, f32, Side) {
     let (ha, hd) = (0.5 * a, 0.5 * dt_bias);
     let xs = ha + hd;
@@ -437,6 +447,15 @@ fn the_softplus_side_follows_the_exact_gate_input_at_20() {
     assert_eq!(side(-20.0, -tiny32), Side::X, "just below -20");
     assert_eq!(side(-20.0, 0.0), Side::General, "exactly -20");
     assert_eq!(side(-20.0, tiny32), Side::General, "just above -20");
+    // A BF16 dt_bias below 2^-125 has a subnormal half, which fast math would flush to 0 (leaving x
+    // at exactly +-20, the general side). The kernel keeps it, so xt is that half and decides the side,
+    // down to the smallest BF16 subnormal, 2^-133.
+    for e in [-126, -130, -133] {
+        let d = f32::from_bits(1 << (149 + e)); // 2^e (powi would go through an overflowing 2^-e)
+        assert!(d.to_bits() & 0xffff == 0 && 0.5 * d > 0.0 && 0.5 * d < f32::MIN_POSITIVE, "2^{e} is BF16, its half subnormal");
+        assert_eq!(gate_side(20.0, d), (10.0, 0.5 * d, Side::LogX), "20 + 2^{e}");
+        assert_eq!(gate_side(-20.0, -d), (-10.0, -0.5 * d, Side::X), "-20 - 2^{e}");
+    }
     let at32 = |u: f32| (-u.exp()).exp();
     assert_eq!(gate(-3.0, 20.0, 2f32.powi(-30)), at32(-3.0 + (10f32.ln() + std::f32::consts::LN_2)));
     assert_eq!(gate(-3.0, 20.0, 0.0), at32(-3.0 + 20f32.exp().ln_1p().ln()));

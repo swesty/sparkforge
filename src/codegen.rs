@@ -1684,6 +1684,16 @@ __device__ __forceinline__ float warp_max_abs(const float (&v)[4]) {
   const float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
   return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(m)));
 }
+// IEEE f32 add and subtract, and the half of a BF16 value, keeping subnormals: the module is built
+// with --use_fast_math, under which plain f32 ops flush subnormal inputs and results to zero. The
+// BF16 value widens by its bits (exact, no conversion to flush).
+__device__ __forceinline__ float add_ieee(float a, float b) { float d; asm("add.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+__device__ __forceinline__ float sub_ieee(float a, float b) { float d; asm("sub.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b)); return d; }
+__device__ __forceinline__ float half_ieee(bf16 v) {
+  float d;
+  asm("mul.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(__uint_as_float((unsigned)__bfloat16_as_ushort(v) << 16)), "f"(0.5f));
+  return d;
+}
 }
 // Gated DeltaNet decode recurrence, one CTA per value head hv (key head hv / G), WARPS warps of ROWS
 // state rows each; the fork's `fused_recurrent_gated_delta_rule_packed_decode` followed by its gated
@@ -1731,14 +1741,18 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   // softplus(x) is log x above 20 (softplus is linear there; log x = log xs + ln 2) and x below -20
   // (softplus(x) = e^x to FP32 precision; A_log + 2 xs fused, so 2 xs cannot overflow, then + 2 xt),
   // the side decided from the exact x (xs = 10 with xt > 0 is above 20, xs = -10 with xt < 0 below -20).
+  // The halves, the two-sum and xt's sign keep subnormals (IEEE ops and a bit test), so a BF16
+  // dt_bias below 2^-125, whose half is subnormal, still decides the side at exactly +-20.
   // An infinite x has no low part (the two-sum would give inf - inf): a = -inf gives exp(g) = 1 and
   // a = +inf gives 0, as the fork's product does while exp(A_log) is finite (at A_log = 128 the
   // fork's inf x 0 is NaN; this form still gives 1).
   const float al = __bfloat162float(A_log[hv]);
-  const float ha = 0.5f * __bfloat162float(in[QKV + VD + hv]), hd = 0.5f * __bfloat162float(dt_bias[hv]);
-  const float xs = ha + hd, xb = xs - ha, xt = isfinite(xs) ? (ha - (xs - xb)) + (hd - xb) : 0.f;
-  const float u = xs > 10.f || (xs == 10.f && xt > 0.f) ? al + (__logf(xs) + 0.69314718f)
-                : xs < -10.f || (xs == -10.f && xt < 0.f) ? fmaf(2.f, xs, al) + 2.f * xt
+  const float ha = half_ieee(in[QKV + VD + hv]), hd = half_ieee(dt_bias[hv]);
+  const float xs = add_ieee(ha, hd), xb = sub_ieee(xs, ha);
+  const float xt = isfinite(xs) ? add_ieee(sub_ieee(ha, sub_ieee(xs, xb)), sub_ieee(hd, xb)) : 0.f;
+  const bool xt_pos = __float_as_int(xt) > 0, xt_neg = __float_as_uint(xt) > 0x80000000u;
+  const float u = xs > 10.f || (xs == 10.f && xt_pos) ? al + (__logf(xs) + 0.69314718f)
+                : xs < -10.f || (xs == -10.f && xt_neg) ? fmaf(2.f, xs, al) + 2.f * xt
                 : al + __logf(log1pf(__expf(2.f * (xs + xt))));
   const float e = __expf(-__expf(u));
   const float beta = 1.f / (1.f + __expf(-__bfloat162float(in[QKV + VD + HV + hv])));
