@@ -495,3 +495,80 @@ fn decode_memory_allocates_and_zeroes_on_gb10() {
     assert_eq!(bytes.len() as u64, memory.arena().bytes());
     assert!(bytes.iter().all(|&v| v == 0));
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn decode_graph_replays_with_live_header_and_weight_addresses_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_CAPTURE_DECODE_GRAPH").is_none() {
+        return;
+    }
+    use sparkforge::{
+        codegen::{Generated, KernelEntry},
+        engine::{
+            binding::{BoundDecode, Buffer as Arg, Launch},
+            graph::DecodeGraph,
+            memory::DecodeMemory,
+            program::{DecodeProgram, Stage},
+        },
+        runtime::Engine,
+    };
+
+    let (spec, ck) = tiny();
+    let plan = sparkforge::plan::build(
+        &spec,
+        &sparkforge::target::GB10,
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 },
+    );
+    let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
+    let entry = |name: &str, args| KernelEntry {
+        entry: name.into(), file: "model.cu".into(), grid: [1, 1, 1],
+        block: 1, dyn_smem: 0, status: "generated", args,
+    };
+    let generated = Generated {
+        arch: plan.target.arch.into(),
+        cache_key: "graph_fixture".into(),
+        files: vec![("model.cu".into(), r#"
+extern "C" __global__ void advance(unsigned *pos) { ++*pos; }
+extern "C" __global__ void publish(const unsigned *pos, const unsigned char *weight, unsigned *out) {
+    *out = *pos + weight[0];
+}
+"#.into())],
+        kernels: vec![
+            entry("advance", vec!["pos"]),
+            entry("publish", vec!["pos", "weight", "out"]),
+        ],
+    };
+    let stage = Stage::Gdn { layer: 0 };
+    let pos = Arg::Header("position");
+    let weight = Arg::Weight(stage, "A_log");
+    let out = Arg::Output(Stage::Head, "logits");
+    let bound = BoundDecode {
+        launches: vec![
+            Launch { stage, kernel: &generated.kernels[0], args: vec![pos] },
+            Launch { stage: Stage::Head, kernel: &generated.kernels[1], args: vec![pos, weight, out] },
+        ],
+        ..Default::default()
+    };
+    let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, 128, 1).unwrap();
+    let admission = memory.admit().unwrap();
+    let engine = Engine::load(&generated, "/usr/local/cuda/include").unwrap();
+    let stream = engine.ctx().new_stream().unwrap();
+    let device = memory.allocate(&stream, &ck, &admission).unwrap();
+    drop(admission);
+    // Fixture kernels only access the first header u32, the first weight byte and the first
+    // output u32. Capture keeps all three allocations live and only the graph accesses them.
+    let mut graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device) }.unwrap();
+    let read = |g: &mut DecodeGraph<'_>, arg| {
+        u32::from_le_bytes(g.read(arg).unwrap()[..4].try_into().unwrap())
+    };
+    assert_eq!(read(&mut graph, pos), 0, "capture must not execute the step");
+    graph.write_header("position", &41u32.to_le_bytes()).unwrap();
+    unsafe { graph.replay() }.unwrap();
+    unsafe { graph.replay() }.unwrap();
+    let weight_byte = tensor(&ck, "model.language_model.layers.0.linear_attn.A_log")[0];
+    assert_eq!(read(&mut graph, pos), 43);
+    assert_eq!(read(&mut graph, out), 43 + u32::from(weight_byte));
+    graph.write_header("position", &7u32.to_le_bytes()).unwrap();
+    unsafe { graph.replay() }.unwrap();
+    assert_eq!(read(&mut graph, out), 8 + u32::from(weight_byte));
+}

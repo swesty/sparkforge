@@ -161,6 +161,7 @@ impl DecodeProgram<'_> {
             Layer(_, "qsa_compressed_keys") => {
                 (cap / u(indexer()?.compress_ratio)).max(1) * u(indexer()?.head_dim) * 2
             }
+            Output(Stage::Head, "logits") => u(m.vocab) * 2,
             Output(_, "wide" | "normalized") => hidden * streams * 2,
             Output(_, "mixed" | "block") => hidden * 2,
             Output(stage, "down") => {
