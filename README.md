@@ -90,7 +90,8 @@ Generated kernels (all compile for `sm_121a` with NVRTC 13 and match the CPU ref
   `beta = sigmoid(b)`, the gated delta rule on the 128 x 128 FP32 state (`h = exp(g) h; h += beta (v - h k) k^T`, the
   residual from the decayed state, as the fork computes it), then the gated RMSNorm `o rstd w sigmoid(z)`. Unlike the
   fork, the L2 norms, the RMS norm and the gate stay finite wherever their true values are: the sums of squares are
-  rescaled by exact powers of two, and g is formed as `-exp(A_log + log softplus)` from an exact `a + dt_bias`. The
+  rescaled by exact powers of two, and g is formed as `-exp(A_log + log softplus)` from an exact `a + dt_bias` (its
+  sides at ±20 chosen from that exact sum). The
   delta-rule update itself is plain FP32, as in the fork (`v - h k` can overflow for a state near 2^127).
   Both take separate input and output state pointers, so a step can write a second slot for rollback.
 - `gemm_<linear>` — BF16 prefill GEMM (C = A · Wᵀ, f32 accumulation) with the prompt length as an argument: a
@@ -316,8 +317,9 @@ activations not included). Walking M down each weight tile
   rescaled by powers of two), a 2^64 q and a 2^64 k (the L2 norms are rescaled the same way), and four gates: A_log =
   128 with a = -128, where `exp(A_log)` overflows and softplus underflows; a = dt_bias = 2^127, whose sum is past FP32;
   a = -2^100 with dt_bias = -1 and A_log = 2^100, where the rounded sum drops the -1 that decides the decay; and
-  a = -inf, which leaves the state unchanged (softplus 0, as in the fork) instead of the NaN of an unguarded two-sum. The
-  fork squares q, k and o in FP32 and forms the gate as a product of a rounded sum, so it returns zero for the 2^80 and
+  a = -inf with A_log = 128 and a unit key, where exp(g) is 1 (softplus 0; the fork's product is inf x 0 = NaN there,
+  though it gives 1 for a finite exp(A_log)) and the update still runs, instead of the NaN of an unguarded two-sum. Each second slot starts as a NaN sentinel and each output as BF16 NaN, so an element the
+  kernel does not store fails the check rather than passing as a stored 0. The fork squares q, k and o in FP32 and forms the gate as a product of a rounded sum, so it returns zero for the 2^80 and
   2^64 q cases and a NaN state for A_log = 128.
 
   MXFP8 timing rotates at least 8 weight copies, with scale bytes in the real range: with 2 copies of a 43.5 MB matrix

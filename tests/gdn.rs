@@ -2,7 +2,7 @@
 //! in `sparkforge verify` on a GB10.
 use serde_json::Value;
 use sparkforge::fp4::Rng;
-use sparkforge::gdn::{conv_step, decay, random_input, recurrence_err, step, Params, Shape};
+use sparkforge::gdn::{conv_step, decay, random_input, recurrence_err, same_bits, step, unwritten, Params, Shape, SENTINEL};
 use sparkforge::hc::{bf16_round, bf2f, f2bf};
 use sparkforge::{codegen, config::ModelSpec, plan, target::GB10};
 
@@ -136,12 +136,19 @@ fn packed_inputs_start_16_byte_aligned() {
 fn every_state_drift_sample_counts() {
     let tol = 1.0 / 64.0;
     // A bad first out-of-place step fails even when later steps decay the error away.
-    assert!(recurrence_err(1e-3, &[0.02, 1e-6, 1e-6, 1e-6], true) > tol);
-    assert_eq!(recurrence_err(1e-3, &[1e-7, 2e-7, 1e-6, 2e-6], true), 1e-3);
-    assert_eq!(recurrence_err(1e-3, &[1e-7], false), f64::INFINITY, "the second slot's source was written");
-    assert_eq!(recurrence_err(1e-3, &[1e-7, f64::NAN], true), f64::INFINITY);
-    assert_eq!(recurrence_err(f64::NAN, &[1e-7], true), f64::INFINITY);
-    assert_eq!(recurrence_err(1e-3, &[], true), f64::INFINITY, "no samples is not a pass");
+    assert!(recurrence_err(&[1e-3], &[0.02, 1e-6, 1e-6, 1e-6], true) > tol);
+    assert_eq!(recurrence_err(&[1e-3], &[1e-7, 2e-7, 1e-6, 2e-6], true), 1e-3);
+    assert_eq!(recurrence_err(&[1e-3], &[1e-7], false), f64::INFINITY, "the second slot's source was written");
+    assert_eq!(recurrence_err(&[1e-3], &[1e-7, f64::NAN], true), f64::INFINITY);
+    assert_eq!(recurrence_err(&[f64::NAN], &[1e-7], true), f64::INFINITY);
+    assert_eq!(recurrence_err(&[1e-3], &[], true), f64::INFINITY, "no samples is not a pass");
+    assert_eq!(recurrence_err(&[], &[1e-7], true), f64::INFINITY, "no outputs is not a pass");
+    // A NaN long-run output error next to finite crafted-step errors, in either order, still fails:
+    // folding the outputs first with f64::max (NaN.max(x) = x) would have hidden it.
+    assert!(f64::NAN.max(1e-3) == 1e-3);
+    assert_eq!(recurrence_err(&[f64::NAN, 1e-3, 2e-3], &[1e-7], true), f64::INFINITY);
+    assert_eq!(recurrence_err(&[1e-3, 2e-3, f64::NAN], &[1e-7], true), f64::INFINITY);
+    assert_eq!(recurrence_err(&[1e-3, 4e-3, 2e-3], &[1e-7], true), 4e-3);
 }
 
 #[test]
@@ -195,24 +202,46 @@ fn the_recurrence_kernel_scales_q_and_k_before_squaring_and_sums_the_gate_expone
     assert!(src.contains("const float e = __expf(-__expf(u));"));
     assert!(src.contains("const float xs = ha + hd, xb = xs - ha, xt = isfinite(xs) ? (ha - (xs - xb)) + (hd - xb) : 0.f;"));
     assert!(src.contains("fmaf(2.f, xs, al) + 2.f * xt"));
+    // The softplus side is decided from the exact x, low part included.
+    assert!(src.contains("xs > 10.f || (xs == 10.f && xt > 0.f) ?") && src.contains("xs < -10.f || (xs == -10.f && xt < 0.f) ?"));
     assert!(!src.contains("__expf(__bfloat162float(A_log[hv])) *") && !src.contains("+ __bfloat162float(dt_bias[hv])"));
 }
 
 /// The kernel's decay factor in f32, step for step: x = a + dt_bias as 2 (xs + xt) from the halves,
 /// then exp(-exp(u)) with u = A_log + log softplus(x).
 fn gate(a_log: f32, a: f32, dt_bias: f32) -> f32 {
+    let (xs, xt, side) = gate_side(a, dt_bias);
+    let u = match side {
+        Side::LogX => a_log + (xs.ln() + std::f32::consts::LN_2),
+        Side::X => 2f32.mul_add(xs, a_log) + 2.0 * xt,
+        Side::General => a_log + (2.0 * (xs + xt)).exp().ln_1p().ln(),
+    };
+    (-u.exp()).exp()
+}
+
+/// Which form of log softplus(x) the kernel's gate takes: log x above 20, x below -20.
+#[derive(Debug, PartialEq)]
+enum Side {
+    LogX,
+    X,
+    General,
+}
+
+/// The kernel's x = a + dt_bias as 2 (xs + xt) from the FP32 halves, and the side it decides from
+/// both parts (the kernel source's `xs > 10.f || (xs == 10.f && xt > 0.f)` and its -10 mirror).
+fn gate_side(a: f32, dt_bias: f32) -> (f32, f32, Side) {
     let (ha, hd) = (0.5 * a, 0.5 * dt_bias);
     let xs = ha + hd;
     let xb = xs - ha;
     let xt = if xs.is_finite() { (ha - (xs - xb)) + (hd - xb) } else { 0.0 };
-    let u = if xs > 10.0 {
-        a_log + (xs.ln() + std::f32::consts::LN_2)
-    } else if xs < -10.0 {
-        2f32.mul_add(xs, a_log) + 2.0 * xt
+    let side = if xs > 10.0 || (xs == 10.0 && xt > 0.0) {
+        Side::LogX
+    } else if xs < -10.0 || (xs == -10.0 && xt < 0.0) {
+        Side::X
     } else {
-        a_log + (2.0 * (xs + xt)).exp().ln_1p().ln()
+        Side::General
     };
-    (-u.exp()).exp()
+    (xs, xt, side)
 }
 
 #[test]
@@ -251,10 +280,14 @@ fn the_summed_gate_exponent_matches_the_product_and_stays_finite() {
     // A g past FP32 decays the state to zero, not NaN.
     assert_eq!(gate(100.0, 0.0, 0.0), 0.0);
     assert_eq!(decay(800.0, 0.0, 0.0), 0.0);
-    // An infinite gate input, as the fork's product gives it: softplus(-inf) = 0 (no decay) and
-    // softplus(+inf) = inf (full decay), never the NaN of inf - inf in the two-sum.
+    // An infinite gate input: softplus(-inf) = 0 (no decay) and softplus(+inf) = inf (full decay),
+    // never the NaN of inf - inf in the two-sum. The fork's product exp(A_log) softplus(x) agrees only
+    // while exp(A_log) is finite in FP32: at A_log = 128 it is inf x 0 = NaN, and the gate still gives 1.
     assert!(gate(0.0, f32::NEG_INFINITY, 0.0) == 1.0 && decay(0.0, f64::NEG_INFINITY, 0.0) == 1.0);
     assert!(gate(0.0, f32::INFINITY, 0.0) == 0.0 && decay(0.0, f64::INFINITY, 0.0) == 0.0);
+    assert!(128f32.exp() == f32::INFINITY && (128f32.exp() * 0.0).is_nan());
+    assert!(gate(128.0, f32::NEG_INFINITY, 0.0) == 1.0 && decay(128.0, f64::NEG_INFINITY, 0.0) == 1.0);
+    assert!(gate(128.0, f32::NEG_INFINITY, -5.0) == 1.0 && decay(128.0, f64::NEG_INFINITY, -5.0) == 1.0);
     // The f64 helper on f64 inputs whose sum overflows f64: log x = log(MAX) + ln 2, decay about 0.2.
     let want = (-(-710.0 + f64::MAX.ln() + std::f64::consts::LN_2).exp()).exp();
     assert!(f64::MAX + f64::MAX == f64::INFINITY && (want - 0.2).abs() < 1e-2);
@@ -348,9 +381,90 @@ fn huge_q_and_k_normalize_and_a_huge_gate_decays_finitely() {
     // "cancelled gate": a = -2^100, dt_bias = -1, A_log = 2^100: exp(g) = exp(-exp(-1)), about 0.692.
     let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[], 0.0, -(2f64.powi(100)), 0.0, 2f64.powi(100), -1.0);
     assert!((h[0] - (-(-1f64).exp()).exp()).abs() < 1e-12 && out.y.iter().all(|v| v.is_finite()), "{}", h[0]);
-    // "-inf gate input": softplus(-inf) = 0, so exp(g) = 1 and, with k = 0, the state is unchanged.
-    let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[], 0.0, f64::NEG_INFINITY, 0.0, 0.0, 0.0);
-    assert!(h[0] == 1.0 && h[1] == 0.0 && out.y.iter().all(|v| v.is_finite()), "{}", h[0]);
+    // "-inf gate input": softplus(-inf) = 0, so exp(g) = 1: no decay, but the delta update still runs.
+    // A_log = 128, where the fork's product exp(A_log) softplus(x) is inf x 0 = NaN. k[0] = 1, v = 0,
+    // beta = 1/2: h'[0] = 1 - k.k / 2, with k.k = 1 / (1 + 1e-6), about 0.5000005, not the 1 an
+    // unchanged state would keep.
+    let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[(0, 1.0)], 0.0, f64::NEG_INFINITY, 0.0, 128.0, 0.0);
+    let kk = 1.0 / (1.0 + 1e-6);
+    assert!((h[0] - (1.0 - kk / 2.0)).abs() <= 1e-15 && h[1] == 0.0 && out.y.iter().all(|v| v.is_finite()), "{}", h[0]);
+    assert!((h[0] - 1.0).abs() > 0.4, "the update ran");
+}
+
+#[test]
+fn the_softplus_side_follows_the_exact_gate_input_at_20() {
+    // x = a + dt_bias is held as s + t (a finite sum, so unscaled). With a = 20 and dt_bias = 2^-60,
+    // s rounds to exactly 20 and t = 2^-60: x is above 20, so log softplus(x) is log x (t far below
+    // its precision), not log(log1p(e^x)), which differs by about 1e-10 in u.
+    let (a_log, tiny) = (-3.0, 2f64.powi(-60));
+    assert!(20.0 + tiny == 20.0, "s rounds to 20; only t carries dt_bias");
+    let at = |u: f64| (-u.exp()).exp();
+    let (linear, smooth) = (at(a_log + 20f64.ln()), at(a_log + 20f64.exp().ln_1p().ln()));
+    assert_eq!(decay(a_log, 20.0, tiny), linear, "just above 20");
+    assert!((linear - smooth).abs() > 1e-12, "the two branches differ here");
+    assert_eq!(decay(a_log, 20.0, 0.0), smooth, "exactly 20 is not above it");
+    // The smallest positive subnormal: halving it first (2^-1075) rounds to 0 and loses the side.
+    let sub = f64::from_bits(1);
+    assert!(sub > 0.0 && sub / 2.0 == 0.0);
+    assert_eq!(decay(a_log, 20.0, sub), linear, "a subnormal dt_bias still puts x above 20");
+    // Below -20 likewise: a = -20, dt_bias = -2^-60 gives s = -10, t = -2^-61 and the x - e^x / 2 form;
+    // exactly -20 takes the general one. A_log = 20 puts u near 0, where the general form's 20 +
+    // log(...) cancellation shows (about 6e-16 in exp(g)) and the fused 2 s + A_log does not.
+    let below = at(2f64.mul_add(-10.0, 20.0) + (-tiny - (-20f64).exp() / 2.0));
+    assert_eq!(decay(20.0, -20.0, -tiny), below, "just below -20");
+    assert_ne!(below, at(20.0 + (-20f64 - tiny).exp().ln_1p().ln()), "the two branches differ here");
+    assert_eq!(decay(20.0, -20.0, 0.0), at(20.0 + (-20f64).exp().ln_1p().ln()), "exactly -20 is not below it");
+    let below_sub = at(2f64.mul_add(-10.0, 20.0) + (-sub - (-20f64).exp() / 2.0));
+    assert_eq!(decay(20.0, -20.0, -sub), below_sub, "a negative subnormal dt_bias still puts x below -20");
+    assert_ne!(below_sub, at(20.0 + (-20f64).exp().ln_1p().ln()), "the two branches differ here");
+    // A sum past f64 still goes through the halves (log x = log s + ln 2).
+    assert!(f64::MAX + f64::MAX == f64::INFINITY && decay(-710.0, f64::MAX, f64::MAX) > 0.1);
+    // A finite sum whose two-sum step s - a overflows (s is within an ulp of -MAX): the low part
+    // would be NaN, so the reference takes the halves and the decay is 1, not NaN.
+    let p = 3.0 * 2f64.powi(970);
+    assert!((p - f64::MAX).is_finite() && (p - f64::MAX) - p == f64::NEG_INFINITY);
+    assert_eq!(decay(0.0, p, -f64::MAX), 1.0);
+    assert_eq!(decay(0.0, -f64::MAX, p), 1.0);
+    // The kernel's f32 model decides its side from both parts. With dt_bias = ±2^-30, xs rounds to
+    // exactly ±10 and xt = ±2^-31; the two forms round to the same f32 there, so the side itself is
+    // checked: dropping either tie-breaker fails one of these.
+    let tiny32 = 2f32.powi(-30);
+    let side = |a: f32, dt: f32| gate_side(a, dt).2;
+    assert_eq!(gate_side(20.0, tiny32).0, 10.0);
+    assert_eq!(side(20.0, tiny32), Side::LogX, "just above 20");
+    assert_eq!(side(20.0, 0.0), Side::General, "exactly 20");
+    assert_eq!(side(20.0, -tiny32), Side::General, "just below 20");
+    assert_eq!(side(-20.0, -tiny32), Side::X, "just below -20");
+    assert_eq!(side(-20.0, 0.0), Side::General, "exactly -20");
+    assert_eq!(side(-20.0, tiny32), Side::General, "just above -20");
+    let at32 = |u: f32| (-u.exp()).exp();
+    assert_eq!(gate(-3.0, 20.0, 2f32.powi(-30)), at32(-3.0 + (10f32.ln() + std::f32::consts::LN_2)));
+    assert_eq!(gate(-3.0, 20.0, 0.0), at32(-3.0 + 20f32.exp().ln_1p().ln()));
+    assert_eq!(gate(-3.0, -20.0, -(2f32.powi(-30))), at32(2f32.mul_add(-10.0, -3.0) + -(2f32.powi(-30))));
+}
+
+#[test]
+fn the_second_slot_source_is_compared_bit_for_bit() {
+    // A kernel that writes -0.0 over a +0.0 source element changes the source, though == says not.
+    let h0 = [1.0f32, 0.0, 0.0, 2.0];
+    assert!(-0.0f32 == 0.0);
+    assert!(same_bits(&h0, &h0));
+    assert!(!same_bits(&h0, &[1.0, -0.0, 0.0, 2.0]), "a sign flip on a zero is a write");
+    assert!(!same_bits(&h0, &[1.0, 0.0, 0.0]), "a shorter state is not the same");
+    assert!(same_bits(&[f32::NAN], &[f32::NAN]) && !same_bits(&[f32::NAN], &[f32::from_bits(SENTINEL)]));
+}
+
+#[test]
+fn the_second_slot_sentinel_is_a_nan_no_arithmetic_produces() {
+    // A separate destination starts as this NaN; verify counts elements still holding these bits.
+    let s = f32::from_bits(SENTINEL);
+    // A quiet NaN, but not CUDA's canonical NaN (0x7fffffff, what a NaN result is) nor Rust's.
+    assert!(s.is_nan() && SENTINEL & 0x0040_0000 != 0 && SENTINEL != 0x7fff_ffff && SENTINEL != f32::NAN.to_bits());
+    // Only the exact bits count: stored zeros, other NaNs and infinities are not "unwritten" (the
+    // drift check rejects the non-finite ones itself).
+    let mut v = vec![s; 8];
+    (v[0], v[1], v[2], v[3]) = (0.0, -0.0, f32::NAN, f32::INFINITY);
+    assert_eq!(unwritten(&v), 4);
 }
 
 #[test]

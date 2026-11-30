@@ -1729,14 +1729,16 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   // dt_bias is kept exactly as 2 (xs + xt): the halves cannot overflow, and the two-sum keeps what
   // the rounded sum drops (a huge a would otherwise erase dt_bias before A_log cancels a). log
   // softplus(x) is log x above 20 (softplus is linear there; log x = log xs + ln 2) and x below -20
-  // (softplus(x) = e^x to FP32 precision; A_log + 2 xs fused, so 2 xs cannot overflow, then + 2 xt).
+  // (softplus(x) = e^x to FP32 precision; A_log + 2 xs fused, so 2 xs cannot overflow, then + 2 xt),
+  // the side decided from the exact x (xs = 10 with xt > 0 is above 20, xs = -10 with xt < 0 below -20).
   // An infinite x has no low part (the two-sum would give inf - inf): a = -inf gives exp(g) = 1 and
-  // a = +inf gives 0, as the fork's product does.
+  // a = +inf gives 0, as the fork's product does while exp(A_log) is finite (at A_log = 128 the
+  // fork's inf x 0 is NaN; this form still gives 1).
   const float al = __bfloat162float(A_log[hv]);
   const float ha = 0.5f * __bfloat162float(in[QKV + VD + hv]), hd = 0.5f * __bfloat162float(dt_bias[hv]);
   const float xs = ha + hd, xb = xs - ha, xt = isfinite(xs) ? (ha - (xs - xb)) + (hd - xb) : 0.f;
-  const float u = xs > 10.f ? al + (__logf(xs) + 0.69314718f)
-                : xs < -10.f ? fmaf(2.f, xs, al) + 2.f * xt
+  const float u = xs > 10.f || (xs == 10.f && xt > 0.f) ? al + (__logf(xs) + 0.69314718f)
+                : xs < -10.f || (xs == -10.f && xt < 0.f) ? fmaf(2.f, xs, al) + 2.f * xt
                 : al + __logf(log1pf(__expf(2.f * (xs + xt))));
   const float e = __expf(-__expf(u));
   const float beta = 1.f / (1.f + __expf(-__bfloat162float(in[QKV + VD + HV + hv])));
