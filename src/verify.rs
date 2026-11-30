@@ -1900,7 +1900,7 @@ impl Ctx<'_> {
             lowered = moe::cutoff_ties(&s.memcpy_dtov(&logits)?, &sel);
             anyhow::ensure!(!lowered.is_empty(), "the router did not tie the copy of expert {c}'s row at expert {j}");
             let bound = (0..e).map(|r| wr[r * h..(r + 1) * h].iter().zip(&xf).map(|(&w, v)| (bf2f(w) as f64 * v).abs()).sum::<f64>()).fold(0.0, f64::max);
-            let low = moe::low_row(&x, bound).context("the layer's x is all 0")?;
+            let low = moe::low_row(&x, bound)?;
             for &t in &lowered { wr[t * h..(t + 1) * h].copy_from_slice(&low); }
             s.memcpy_htod(&wr, &mut dwr)?;
             route(&dwr, &mut logits, &mut counter, &mut ids, &mut weights)?;
@@ -1945,6 +1945,14 @@ impl Ctx<'_> {
             None => ", each set rerun over sentinels: bitwise, counters clear".to_string(),
             Some(c) => format!(", BENCH SET {c} LEFT AN OUTPUT OR COUNTER WRONG"),
         };
+        // The bench note on the timed batch: every output is set to sentinels before timing, and
+        // after it (before any rerun seeds a buffer) the final timed launch's outputs must be set
+        // 0's bitwise and every counter 0, so a fault in the last launch cannot be written over.
+        // `n` timed launches over `sets` sets end on set (n - 1) mod sets.
+        let timed_iters = |sets: usize| 30.max(sets as u32);
+        let last_set = |sets: usize| (timed_iters(sets) as usize - 1) % sets;
+        let timed = |sets: usize, ok: bool| if ok { format!(", final timed launch (set {}) bitwise, counters clear", last_set(sets)) }
+            else { format!(", FINAL TIMED LAUNCH (SET {}) LEFT AN OUTPUT OR COUNTER WRONG", last_set(sets)) };
         // g * u * sigmoid(g) with the sigmoid in its stable form (exp(-|g|) never overflows).
         let silu = |g: f64, u: f64| { let e = (-g.abs()).exp(); if g >= 0.0 { g * u / (1.0 + e) } else { g * u * e / (1.0 + e) } };
         match l.path {
@@ -1981,11 +1989,15 @@ impl Ctx<'_> {
                 let ga = to_f64(&gact);
                 let y_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| gw[si] * dot(&hd[si][hh * inter..(hh + 1) * inter], &ga[si * inter..(si + 1) * inter])).sum()).collect();
                 let (ea, ey) = (max_err_scaled(&to_f32(&gact), &act_ref), max_err_scaled(&to_f32(&gy), &y_ref));
-                let (mut us, mut note, mut bad) = (None, String::new(), None);
+                let (mut us, mut note, mut bad, mut timed_ok) = (None, String::new(), None, true);
                 if self.o.bench {
-                    let t = time_us(&s, 30.max(sets.len() as u32), |i| layer(i as usize % sets.len(), &mut logits, &mut counter, &mut ids, &mut weights, &mut act, &mut y))?;
+                    s.memcpy_htod(&vec![0xffffu16; topk * inter], &mut act)?;
+                    s.memcpy_htod(&vec![0xffffu16; h], &mut y)?;
+                    let t = time_us(&s, timed_iters(sets.len()), |i| layer(i as usize % sets.len(), &mut logits, &mut counter, &mut ids, &mut weights, &mut act, &mut y))?;
                     note = rotated(sets.len(), ws, dram);
                     if dram { us = Some(t) } else { note += &format!(" {t:.1} us") }
+                    timed_ok = s.memcpy_dtov(&act)? == gact && s.memcpy_dtov(&y)? == gy && s.memcpy_dtov(&counter)?[0] == 0;
+                    note += &timed(sets.len(), timed_ok);
                     // Each set once more over sentinels: the same activations and output bitwise (the
                     // same bytes and weights), and the router's counter back at 0.
                     for c in 0..sets.len() {
@@ -2015,7 +2027,7 @@ impl Ctx<'_> {
                     ty[0] == f2bf(0.125) && ty[1..].iter().all(|&v| v == 0)
                 };
                 let flag = if topk < 2 || inter < 16 { "slot order not checked (one slot)" } else if order_ok { "slot dots reduced before the combine" } else { "SLOT PARTIALS MIXED BEFORE THE WARP REDUCE" };
-                self.push("moe layer", format!("BF16 fused, experts {gids:?}{tie}: act {ea:.1e}, out {ey:.1e}, {flag}, 3 launches{note}"), if order_ok && bad.is_none() { ea.max(ey) } else { f64::INFINITY }, us, ws as f64);
+                self.push("moe layer", format!("BF16 fused, experts {gids:?}{tie}: act {ea:.1e}, out {ey:.1e}, {flag}, 3 launches{note}"), if order_ok && bad.is_none() && timed_ok { ea.max(ey) } else { f64::INFINITY }, us, ws as f64);
             }
             MoePath::Composed | MoePath::MixedFused => {
                 use crate::{fp4, mx8};
@@ -2108,15 +2120,26 @@ impl Ctx<'_> {
                     let counters_clear = |b: &Mixed| -> Result<bool> {
                         Ok(s.memcpy_dtov(&b.cnt1)?.iter().chain(s.memcpy_dtov(&b.cnt2)?.iter()).all(|&c| c == 0))
                     };
+                    // Sentinels (NaN) over every output the layer writes, the shared gate included:
+                    // the down stage reads `sg` from its own buffer, so a set whose gate/up skipped
+                    // the `sg` write would otherwise read the previous set's gate.
+                    let seed = |b: &mut Mixed| -> Result<()> {
+                        s.memcpy_htod(&vec![0xffffu16; slots * inter], &mut b.act)?;
+                        s.memcpy_htod(&vec![0xffffu16; h], &mut b.out)?;
+                        s.memcpy_htod(&[f32::from_bits(u32::MAX)], &mut b.sg)?;
+                        Ok(())
+                    };
+                    // The outputs to compare bitwise: the activations, the output and the gate's bits.
+                    let outputs = |b: &Mixed| -> Result<(Vec<u16>, Vec<u16>, u32)> { Ok((s.memcpy_dtov(&b.act)?, s.memcpy_dtov(&b.out)?, s.memcpy_dtov(&b.sg)?[0].to_bits())) };
                     layer(&mut b, 0)?;
-                    let (raw_act, raw_out, gsg) = (s.memcpy_dtov(&b.act)?, s.memcpy_dtov(&b.out)?, s.memcpy_dtov(&b.sg)?[0] as f64);
+                    let first = outputs(&b)?;
+                    let (raw_act, raw_out, gsg) = (first.0.clone(), first.1.clone(), f32::from_bits(first.2) as f64);
                     let mut clear = counters_clear(&b)?;
-                    // The repeat launch writes over sentinels (NaN): it must write every activation
-                    // and output again, bitwise the same (every reduce sums in a fixed order).
-                    s.memcpy_htod(&vec![0xffffu16; slots * inter], &mut b.act)?;
-                    s.memcpy_htod(&vec![0xffffu16; h], &mut b.out)?;
+                    // The repeat launch writes over sentinels (NaN): it must write every activation,
+                    // output and the gate again, bitwise the same (every reduce sums in a fixed order).
+                    seed(&mut b)?;
                     layer(&mut b, 0)?;
-                    let repeat = s.memcpy_dtov(&b.act)? == raw_act && s.memcpy_dtov(&b.out)? == raw_out;
+                    let repeat = outputs(&b)? == first;
                     clear &= counters_clear(&b)?;
                     let (gact, gout) = (to_f64(&raw_act), raw_out.clone());
                     let local: Vec<u32> = (0..topk as u32).collect();
@@ -2133,20 +2156,24 @@ impl Ctx<'_> {
                     let (ra, sa) = (topk * inter, &to_f32(&raw_act));
                     let ea = max_err_scaled(&sa[..ra], &act_ref[..ra]).max(max_err_scaled(&sa[ra..], &act_ref[ra..]));
                     let (eo, es) = (max_err_scaled(&to_f32(&gout), &out_ref), (gsg - sig).abs() / sig.abs().max(1e-30));
-                    // With --bench, after the timed launches (outside the timed region) each set runs once
-                    // more over sentinels: its activations and output must be set 0's bitwise (the same
-                    // bytes and weights) and every counter clear, so a set that leaves an output
-                    // unwritten cannot pass on an earlier set's values.
-                    let (mut bad, mut us, mut note) = (None, None, String::new());
+                    // With --bench, the outputs are set to sentinels before timing, and the final timed
+                    // launch's must be set 0's bitwise with every counter clear before anything is
+                    // seeded again. Then (outside the timed region) each set runs once more over
+                    // sentinels: its activations, output and gate must be set 0's bitwise (the same
+                    // bytes and weights) and every counter clear, so a set that leaves an output or
+                    // the gate unwritten cannot pass on an earlier set's values.
+                    let (mut bad, mut us, mut note, mut timed_ok) = (None, None, String::new(), true);
                     if self.o.bench {
-                        let t = time_us(&s, 30.max(sets.len() as u32), |i| layer(&mut b, i as usize % sets.len()))?;
+                        seed(&mut b)?;
+                        let t = time_us(&s, timed_iters(sets.len()), |i| layer(&mut b, i as usize % sets.len()))?;
                         note = rotated(sets.len(), ws, dram);
                         if dram { us = Some(t) } else { note += &format!(" {t:.1} us") }
+                        timed_ok = outputs(&b)? == first && counters_clear(&b)? && s.memcpy_dtov(&b.counter)?[0] == 0;
+                        note += &timed(sets.len(), timed_ok);
                         for c in 0..sets.len() {
-                            s.memcpy_htod(&vec![0xffffu16; slots * inter], &mut b.act)?;
-                            s.memcpy_htod(&vec![0xffffu16; h], &mut b.out)?;
+                            seed(&mut b)?;
                             layer(&mut b, c)?;
-                            if s.memcpy_dtov(&b.act)? != raw_act || s.memcpy_dtov(&b.out)? != raw_out || !counters_clear(&b)? || s.memcpy_dtov(&b.counter)?[0] != 0 {
+                            if outputs(&b)? != first || !counters_clear(&b)? || s.memcpy_dtov(&b.counter)?[0] != 0 {
                                 bad = Some(c);
                                 break;
                             }
@@ -2274,8 +2301,8 @@ impl Ctx<'_> {
                     let tails = silu_ok && small_ok && range_ok && cancel_ok && zero_ok;
                     // The slot furthest from f64, for the report.
                     let silu_worst = silu_tail.iter().copied().max_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs())).unwrap_or(f64::NAN);
-                    let ok = repeat && clear && bad.is_none() && off_written && tails;
-                    let flags = if !repeat { "REPEAT LAUNCH DIFFERS" } else if !clear { "COUNTER NOT RESET" } else if bad.is_some() { "BENCH SET WRONG" }
+                    let ok = repeat && clear && timed_ok && bad.is_none() && off_written && tails;
+                    let flags = if !repeat { "REPEAT LAUNCH DIFFERS" } else if !clear { "COUNTER NOT RESET" } else if !timed_ok { "TIMED OUTPUT WRONG" } else if bad.is_some() { "BENCH SET WRONG" }
                         else if !off_written { "ROUTED-ONLY OUTPUT NOT WRITTEN" } else if !silu_ok { "SILU TAIL LOST" } else if !small_ok { "SHARED SILU OPERAND NARROWED" }
                         else if !range_ok { "SHARED ROW RANGE LOST" } else if !cancel_ok { "SHARED ROW PRECISION LOST" } else if !zero_ok { "ZERO GATE READ THE SHARED ROW" }
                         else { "repeat bitwise, counters reset" };
@@ -2328,24 +2355,36 @@ impl Ctx<'_> {
                 let out_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| gw[si] * gdn[si * h + hh]).sum::<f64>() + sig * gdn[topk * h + hh]).collect();
                 let f32v = |v: &[f64]| v.iter().map(|&x| x as f32).collect::<Vec<_>>();
                 let (eg, ea, ed, eo) = (max_err_scaled(&f32v(&ggu), &gu_ref), max_err_scaled(&f32v(&gact), &act_ref), max_err_scaled(&f32v(&gdn), &dn_ref), max_err_scaled(&to_f32(&gout), &out_ref));
-                let (mut us, mut note, mut bad) = (None, String::new(), None);
+                let (mut us, mut note, mut bad, mut timed_ok) = (None, String::new(), None, true);
                 if self.o.bench {
-                    let t = time_us(&s, 30.max(sets.len() as u32), |i| layer(&mut b, i as usize % sets.len()))?;
-                    note = rotated(sets.len(), ws, dram);
-                    if dram { us = Some(t) } else { note += &format!(" {t:.1} us") }
-                    // Each set once more over sentinels: every stage's output set 0's bitwise, and the
-                    // router's and the split-K counters back at 0.
-                    for c in 0..sets.len() {
+                    let seed = |b: &mut Bufs| -> Result<()> {
                         for v in [&mut b.gu, &mut b.act, &mut b.dn, &mut b.out] { let n = v.len(); s.memcpy_htod(&vec![0xffffu16; n], v)?; }
-                        layer(&mut b, c)?;
+                        Ok(())
+                    };
+                    // Every stage's output set 0's bitwise, and the router's and the split-K counters
+                    // back at 0.
+                    let matches = |b: &Bufs| -> Result<bool> {
                         let got = [s.memcpy_dtov(&b.gu)?, s.memcpy_dtov(&b.act)?, s.memcpy_dtov(&b.dn)?, s.memcpy_dtov(&b.out)?];
                         let zero = s.memcpy_dtov(&b.cnt1)?.iter().chain(&s.memcpy_dtov(&b.cnt2)?).all(|&v| v == 0) && s.memcpy_dtov(&b.counter)?[0] == 0;
-                        if got != raw || !zero { bad = Some(c); break; }
+                        Ok(got == raw && zero)
+                    };
+                    seed(&mut b)?;
+                    let t = time_us(&s, timed_iters(sets.len()), |i| layer(&mut b, i as usize % sets.len()))?;
+                    note = rotated(sets.len(), ws, dram);
+                    if dram { us = Some(t) } else { note += &format!(" {t:.1} us") }
+                    // The final timed launch's outputs, before any rerun seeds a buffer.
+                    timed_ok = matches(&b)?;
+                    note += &timed(sets.len(), timed_ok);
+                    // Each set once more over sentinels.
+                    for c in 0..sets.len() {
+                        seed(&mut b)?;
+                        layer(&mut b, c)?;
+                        if !matches(&b)? { bad = Some(c); break; }
                     }
                     note += &rerun(bad);
                 }
                 self.push("moe layer", format!("composed, experts {gids:?}{tie}: gate/up {eg:.1e}, act {ea:.1e}, down {ed:.1e}, out {eo:.1e} (gate {sig:.2}), 7 launches{note}"),
-                    if bad.is_none() { eg.max(ea).max(ed).max(eo) } else { f64::INFINITY }, us, ws as f64);
+                    if bad.is_none() && timed_ok { eg.max(ea).max(ed).max(eo) } else { f64::INFINITY }, us, ws as f64);
             }
         }
         Ok(())

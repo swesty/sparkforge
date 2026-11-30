@@ -70,15 +70,27 @@ pub fn swap_rows<T: Copy>(rows: &[T], width: usize, from: &[usize], to: &[usize]
 
 /// A BF16 router row whose logit against `x` is exact and below every logit of a row whose
 /// sum of |w x| products is at most `bound`: one weight, a power of two, at x's largest entry, with
-/// the opposite sign, so the logit is that one product, at most -2 x `bound`. `None` when x is all 0.
-pub fn low_row(x: &[u16], bound: f64) -> Option<Vec<u16>> {
+/// the opposite sign, so the logit is that one product, at most -2 x `bound`. An error when x is all
+/// 0 or holds a value that is not finite (a 0 weight times it is NaN), when `bound` is not a finite
+/// number, or when the weight or the product would not be finite in BF16 and f32 (the guarantee
+/// cannot be met).
+pub fn low_row(x: &[u16], bound: f64) -> anyhow::Result<Vec<u16>> {
     use crate::reference::{bf2f, f2bf};
-    let (m, xm) = x.iter().map(|&v| bf2f(v) as f64).enumerate().filter(|(_, v)| v.is_finite()).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))?;
-    if xm == 0.0 {
-        return None;
+    anyhow::ensure!(bound.is_finite() && bound >= 0.0, "low_row: the bound {bound} is not a finite number >= 0");
+    let xs: Vec<f64> = x.iter().map(|&v| bf2f(v) as f64).collect();
+    if let Some(i) = xs.iter().position(|v| !v.is_finite()) {
+        anyhow::bail!("low_row: x[{i}] is {}, so every 0 weight's product with it is NaN", xs[i]);
     }
+    let (m, xm) = xs.iter().copied().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).filter(|&(_, v)| v != 0.0)
+        .ok_or_else(|| anyhow::anyhow!("low_row: x is all 0"))?;
     let big = (2.0 * bound.max(f64::MIN_POSITIVE) / xm.abs()).log2().ceil().max(0.0).exp2();
     let mut row = vec![0u16; x.len()];
     row[m] = f2bf((-big.copysign(xm)) as f32);
-    Some(row)
+    // The weight must be the power of two exactly, and its product with x[m] (exact in f32: two
+    // 8-bit significands) finite and at most -2 x bound.
+    let w = bf2f(row[m]) as f64;
+    let logit = w * xm;
+    anyhow::ensure!(w.is_finite() && w == -big.copysign(xm) && (logit as f32).is_finite() && (logit as f32) as f64 == logit && logit <= -2.0 * bound,
+        "low_row: the weight -{big:e} against x[{m}] = {xm:e} is not a finite BF16 weight with a finite f32 logit at most -2 x {bound:e}");
+    Ok(row)
 }
