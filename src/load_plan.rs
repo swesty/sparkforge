@@ -148,6 +148,55 @@ impl PleTable {
     }
 }
 
+/// A reusable disk PLE reader. Depth zero selects serial reads explicitly.
+pub struct PleReader {
+    #[cfg(target_os = "linux")]
+    ring: Option<crate::ple_io::Reader>,
+    fallback_reason: Option<String>,
+}
+
+impl PleReader {
+    pub const MAX_DEPTH: u32 = 256;
+    // Bounds the ring, per-read metadata and owned staging used by the parallel path.
+    pub const WORKSPACE_BYTES: u64 = 128 << 10;
+
+    pub fn new(depth: u32) -> Result<Self> {
+        ensure!(depth <= Self::MAX_DEPTH, "PLE gather queue depth exceeds {}", Self::MAX_DEPTH);
+        #[cfg(target_os = "linux")]
+        {
+            if depth != 0 {
+                match crate::ple_io::Reader::new(depth) {
+                    Ok(ring) => return Ok(Self { ring: Some(ring), fallback_reason: None }),
+                    Err(err) => return Ok(Self { ring: None, fallback_reason: Some(err.to_string()) }),
+                }
+            }
+            Ok(Self { ring: None, fallback_reason: None })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(Self { fallback_reason: (depth != 0).then(|| "io_uring requires Linux".into()) })
+    }
+
+    pub fn backend(&self) -> &'static str {
+        #[cfg(target_os = "linux")]
+        if self.ring.is_some() {
+            return "io_uring";
+        }
+        "pread"
+    }
+
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback_reason.as_deref()
+    }
+
+    pub fn gather(&mut self, table: &PleTable, ck: &Checkpoint, rows: &[u64], out: &mut [u8]) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(ring) = &mut self.ring {
+            return ring.gather(table, ck, rows, out);
+        }
+        table.gather(ck, rows, out)
+    }
+}
+
 /// Every buffer a hybrid checkpoint becomes on the GPU in one PLE mode.
 #[derive(Debug)]
 pub struct LoadPlan {

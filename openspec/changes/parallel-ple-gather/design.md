@@ -1,0 +1,3 @@
+## Design
+
+Use the validated checkpoint descriptors and absolute tensor offsets. Submit bounded batches in caller row order and keep the planar weight and scale regions. Check each touched shard around the batch. Keep a bounded owned buffer for kernel writes so caller memory is safe even if the ring fails while waiting. Reuse the ring across gathers. Use serial reads when ring setup is unavailable, and surface errors after setup. Depth 256 accommodates all 160 requests for a five-token gather. A gather-only CLI path uses the same reader and CUDA upload with admission sized for the timing buffers.

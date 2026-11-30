@@ -24,3 +24,6 @@ sha1 = "0.10"
 # O_NONBLOCK / O_NOFOLLOW for shard and lock opens, geteuid for the per-user lock directory.
 libc = "0.2"
 cudarc = { version = "0.17", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-13000"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7.16"

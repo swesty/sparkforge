@@ -17,6 +17,8 @@ pub mod hc;
 pub mod gdn;
 pub mod estimate;
 pub mod load_plan;
+#[cfg(target_os = "linux")]
+mod ple_io;
 pub mod plan;
 pub mod qsa;
 pub mod reference;

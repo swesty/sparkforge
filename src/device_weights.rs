@@ -206,14 +206,14 @@ pub struct GatherTiming {
 /// Times reading `tokens` x `heads` PLE rows (one per n-gram head per token) into pinned memory and
 /// copying them to the GPU.
 pub fn time_ple_gather(ctx: &Arc<cudarc::driver::CudaContext>, stream: &Arc<CudaStream>, ck: &Checkpoint, table: &crate::load_plan::PleTable,
-    tokens: usize, seed: u64) -> Result<GatherTiming> {
+    tokens: usize, seed: u64, reader: &mut crate::load_plan::PleReader) -> Result<GatherTiming> {
     // Each token reads one row per head, from that head's own range of the table.
     let rows = table.sample_rows(tokens, seed)?;
     let bytes = usize::try_from(table.gather_size(tokens)?.1)?;
     let mut pinned = unsafe { ctx.alloc_pinned::<u8>(bytes)? };
     let mut dst = unsafe { stream.alloc::<u8>(bytes)? };
     let t0 = Instant::now();
-    table.gather(ck, &rows, pinned.as_mut_slice()?)?;
+    reader.gather(table, ck, &rows, pinned.as_mut_slice()?)?;
     let gather_secs = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
     stream.memcpy_htod(&pinned, &mut dst)?;

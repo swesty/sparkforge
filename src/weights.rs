@@ -777,6 +777,21 @@ impl Checkpoint {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn batch_range(&self, t: &TensorInfo, offset: u64, len: usize) -> Result<(&File, u64)> {
+        let end = offset.checked_add(len as u64).context("read range overflows")?;
+        ensure!(end <= t.len(), "read of {offset}..{end} is outside tensor {}", t.name);
+        Ok((&self.shards[t.shard].file, t.start + offset))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_batch_shard(&self, index: usize) -> Result<()> {
+        let shard = &self.shards[index];
+        ensure!(FileStamp::of(&shard.file)? == shard.stamp,
+            "{} was modified since it was opened; refusing to mix checkpoint versions", shard.path.display());
+        Ok(())
+    }
+
     /// Reads a whole tensor into `buf` (resized to fit).
     pub fn read_into(&self, t: &TensorInfo, buf: &mut Vec<u8>) -> Result<()> {
         buf.resize(usize::try_from(t.len())?, 0);
