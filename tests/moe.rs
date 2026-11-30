@@ -109,3 +109,23 @@ fn the_low_row_is_refused_when_it_would_not_be_finite() {
     assert!(low_row(&[0x3f80], f64::INFINITY).is_err());
     assert!(low_row(&[0x3f80], f64::NAN).is_err());
 }
+
+#[test]
+fn the_low_row_weight_is_the_smallest_power_of_two_that_meets_the_bound() {
+    // A ratio one f64 step above 2^11 has log2 exactly 11: x = [1.0, 2^-42] with bound
+    // 1024 + 2^-42 (a router row [1024, 1]) needs 4096, not 2048, and gets it.
+    let bound = 1024.0 + 2f64.powi(-42);
+    let x = [0x3f80, f2bf(2f32.powi(-42))];
+    let row = low_row(&x, bound).expect("4096 fits");
+    assert_eq!((bf2f(row[0]) as f64, row[1]), (-4096.0, 0));
+    assert!(bf2f(row[0]) as f64 <= -2.0 * bound);
+    // Exactly at a power of two the smaller weight is enough: bound 1024 needs 2048.
+    assert_eq!(bf2f(low_row(&x, 1024.0).expect("2048 fits")[0]), -2048.0);
+    // Every bound from 2^-3 to 2^20 gets the smallest power of two that meets it.
+    for k in -3..=20 {
+        for b in [2f64.powi(k), 2f64.powi(k) * (1.0 + f64::EPSILON), 2f64.powi(k) * (1.0 - f64::EPSILON / 2.0), 0.75 * 2f64.powi(k)] {
+            let w = -(bf2f(low_row(&[0x3f80], b).expect("fits")[0]) as f64);
+            assert!(w >= 1.0 && w >= 2.0 * b && (w == 1.0 || w / 2.0 < 2.0 * b), "bound {b:e}: weight {w:e}");
+        }
+    }
+}
