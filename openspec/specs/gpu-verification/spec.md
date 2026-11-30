@@ -392,8 +392,8 @@ Every sampled state drift SHALL count toward the `gdn_recurrence` pass, not only
 - **THEN** each output and state is finite and within 1/64 of the reference in both slots, and a kernel with an unscaled L2 norm or the product gate fails
 
 #### Scenario: Crafted gate inputs
-- **WHEN** the single steps run with a = dt_bias = 2^127 and A_log = -89, with a = -2^100, dt_bias = -1 and A_log = 2^100, and with a = -inf
-- **THEN** each state is within 1/64 of the reference (exp(g) about 0.469, 0.692 and 1) in both slots, and a kernel that sums a + dt_bias in FP32, or whose two-sum turns an infinite a into NaN, fails
+- **WHEN** the single steps run with a = dt_bias = 2^127 and A_log = -89, with a = -2^100, dt_bias = -1 and A_log = 2^100, and with a = -inf, A_log = 128 and a unit key
+- **THEN** each state is within 1/64 of the reference (exp(g) about 0.469, 0.692 and 1, the last with h[0] updated to about 0.5000005) in both slots, and a kernel that sums a + dt_bias in FP32, or whose two-sum turns an infinite a into NaN, fails
 
 #### Scenario: A missing recurrence kernel
 - **WHEN** the plan has a Gated DeltaNet layer but `gdn_recurrence` is not a generated, loaded kernel
@@ -502,3 +502,19 @@ With `--bench`, after the select bench's setup and before its warm-ups, `verify`
 #### Scenario: One group of keys
 - **WHEN** `verify configs/qwen3.8-flash-next-nvfp4.json --bench` times the select at context 5, whose key copies fit in L2
 - **THEN** every warm-up and timed launch misses L2 on its key sectors
+
+### Requirement: Every separate recurrence destination is written
+
+Before each `gdn_recurrence` launch into a separate destination, in the single steps and in step 1 of the long run, `verify` SHALL fill that state with a NaN sentinel and the output with BF16 NaN, and SHALL fail if any state element still holds the sentinel afterwards.
+
+#### Scenario: A skipped store into the second slot
+- **WHEN** a kernel does not store the zero-valued elements of the updated state when the two state pointers differ
+- **THEN** `verify` fails, reporting the elements left unwritten
+
+### Requirement: A second slot's source is compared bit for bit
+
+When `gdn_recurrence` runs into a separate destination, in the single steps and in step 1 of the long run, `verify` SHALL compare the source state with its initial contents bit for bit, so a write that keeps the value but changes the bits (such as -0.0 over +0.0) fails.
+
+#### Scenario: A sign flip on a zero source element
+- **WHEN** a kernel writes -0.0 over a +0.0 element of the source while storing the correct destination and output
+- **THEN** `verify` fails, reporting the source as written
