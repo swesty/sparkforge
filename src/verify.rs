@@ -1548,7 +1548,8 @@ impl Ctx<'_> {
     /// of, checked again on the final scores, so the lower-id rule decides which tied groups get the
     /// slots. The counter must be 0 after every launch, and a second launch over an output filled
     /// with a sentinel must write the same selection. With `--bench`, microseconds per launch,
-    /// rotating through copies of the keys and per-launch output slots that don't fit in L2; after
+    /// rotating through copies of the keys and per-launch output slots that don't fit in L2, with L2
+    /// evicted after setup and each launch (the warm-ups counted) reading the next key copy; after
     /// timing the counter must be 0 and every launch's slot the selection.
     fn qsa_indexer(&mut self) -> Result<()> {
         use crate::qsa;
@@ -1725,13 +1726,17 @@ impl Ctx<'_> {
             let exact = sel == want && first == sel && reset1 && reset2 && straddles;
             let reference = qsa::scores(&q, &keys, d);
             let err = if e > 0 { max_err_scaled(&gscores, &reference) } else { 0.0 };
-            // Timed over enough copies of the compressed keys that they can't stay in the 24 MB L2
-            // (decode reads every layer's cache from DRAM). Every launch, the three warm-up launches
-            // included, writes its own output slot, each a sentinel first, so the bytes one launch
-            // touches are its keys and its slot, and the copies rotate 3 x L2 of both. After timing
-            // (outside the timed region) the counter must be 0, and every slot the selection: a
-            // launch that skips its write leaves its sentinel, and a timed launch that leaves the
-            // counter dirty makes every later one skip the selection.
+            // Timed with the keys read from DRAM, as decode reads every layer's cache. Every launch,
+            // the three warm-up launches included, writes its own output slot, each a sentinel first,
+            // so the bytes one launch touches are its keys and its slot, and there are enough key
+            // copies that those bytes rotate 3 x L2. When the keys are small against a slot (one
+            // group is 256 B, a slot 8,204 B), the copies together fit in L2, and setup has just
+            // written them; so L2 is evicted after setup (3 x L2 of other bytes written), and launch
+            // n, counting the warm-ups, reads copy n mod copies. Each key read is then either its
+            // copy's first since the eviction or follows a full rotation. After timing (outside the
+            // timed region) the counter must be 0, and every slot the selection: a launch that
+            // skips its write leaves its sentinel, and a timed launch that leaves the counter dirty
+            // makes every later one skip the selection.
             let (mut us, mut timed_ok, mut wrong) = (None, true, None);
             if self.o.bench {
                 let bytes = e * d * 2;
@@ -1745,9 +1750,14 @@ impl Ctx<'_> {
                     }
                     Some(big)
                 } else { None };
+                if e > 0 {
+                    // Evict L2: `alloc_zeros` writes 3 x L2 of zeros over a scratch buffer (a memset
+                    // on this stream), which is then freed in stream order.
+                    drop(s.alloc_zeros::<u8>(3 * self.p.target.l2_bytes as usize)?);
+                }
                 let mut n = 0usize;
-                us = Some(time_us(&s, iters as u32, |i| {
-                    let c = i as usize % copies;
+                us = Some(time_us(&s, iters as u32, |_| {
+                    let c = n % copies;
                     let keys_c = match &big { Some(b) => b.slice(c * e * d..(c + 1) * e * d), None => comp.slice(..) };
                     let mut out = outs.slice_mut(n * width..(n + 1) * width);
                     n += 1;
@@ -1766,6 +1776,7 @@ impl Ctx<'_> {
                 else if first != sel { "SECOND LAUNCH DIFFERS" } else if sel != want { "SELECTION DIFFERS" } else if wrong.is_some() { "A TIMED LAUNCH LEFT ITS OUTPUT UNWRITTEN OR WRONG" }
                 else { "TIMED LAUNCHES LEFT THE COUNTER SET" };
             let launches = match wrong { Some(w) => format!(" (launch {w}, counting the three warm-ups)"), None if self.o.bench => ", every launch's output checked".to_string(), None => String::new() };
+            let launches = if self.o.bench && e > 0 { format!("{launches}, keys from DRAM (L2 evicted after setup)") } else { launches };
             self.push("qsa_index_select", format!("ctx {ctx}: {e} groups, {k} selected{planted}, {what}{launches}"), if exact { err } else { f64::INFINITY }, us, (e * d * 2) as f64);
         }
         Ok(())
