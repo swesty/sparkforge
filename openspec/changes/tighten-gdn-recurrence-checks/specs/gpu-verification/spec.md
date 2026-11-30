@@ -17,7 +17,7 @@ Every sampled state drift SHALL count toward the `gdn_recurrence` pass, not only
 - **THEN** each output and state is finite and within 1/64 of the reference in both slots, and a kernel with an unscaled L2 norm or the product gate fails
 
 #### Scenario: Crafted gate inputs
-- **WHEN** the single steps run with a = dt_bias = 2^127 and A_log = -89, with a = -2^100, dt_bias = -1 and A_log = 2^100, and with a = -inf and a unit key
+- **WHEN** the single steps run with a = dt_bias = 2^127 and A_log = -89, with a = -2^100, dt_bias = -1 and A_log = 2^100, and with a = -inf, A_log = 128 and a unit key
 - **THEN** each state is within 1/64 of the reference (exp(g) about 0.469, 0.692 and 1, the last with h[0] updated to about 0.5000005) in both slots, and a kernel that sums a + dt_bias in FP32, or whose two-sum turns an infinite a into NaN, fails
 
 #### Scenario: A missing recurrence kernel

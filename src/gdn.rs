@@ -89,14 +89,16 @@ pub struct Step {
     pub y: Vec<f64>,
 }
 
-/// The error `verify` reports for `gdn_recurrence`: the largest output error and every sampled
-/// state drift (a bad early sample fails the check even if later steps decay it away), or infinity
-/// when the step that wrote a second slot changed its source.
-pub fn recurrence_err(output: f64, drift: &[f64], source_untouched: bool) -> f64 {
-    if !source_untouched || drift.is_empty() {
+/// The error `verify` reports for `gdn_recurrence`: the largest of every output error (the long
+/// run's and each crafted step's, passed separately so none is folded through `f64::max`, which
+/// drops a NaN) and every sampled state drift (a bad early sample fails the check even if later
+/// steps decay it away). Any NaN, no outputs or no samples, or a step that wrote a second slot and
+/// changed its source, gives infinity.
+pub fn recurrence_err(outputs: &[f64], drift: &[f64], source_untouched: bool) -> f64 {
+    if !source_untouched || outputs.is_empty() || drift.is_empty() {
         return f64::INFINITY;
     }
-    std::iter::once(output).chain(drift.iter().copied()).fold(0.0, |a: f64, e| if e.is_nan() { f64::INFINITY } else { a.max(e) })
+    outputs.iter().chain(drift).fold(0.0, |a: f64, &e| if e.is_nan() { f64::INFINITY } else { a.max(e) })
 }
 
 /// The bits a separate destination state starts as in `verify`: a quiet NaN whose payload no

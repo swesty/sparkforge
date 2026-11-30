@@ -1732,7 +1732,8 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   // (softplus(x) = e^x to FP32 precision; A_log + 2 xs fused, so 2 xs cannot overflow, then + 2 xt),
   // the side decided from the exact x (xs = 10 with xt > 0 is above 20, xs = -10 with xt < 0 below -20).
   // An infinite x has no low part (the two-sum would give inf - inf): a = -inf gives exp(g) = 1 and
-  // a = +inf gives 0, as the fork's product does.
+  // a = +inf gives 0, as the fork's product does while exp(A_log) is finite (at A_log = 128 the
+  // fork's inf x 0 is NaN; this form still gives 1).
   const float al = __bfloat162float(A_log[hv]);
   const float ha = 0.5f * __bfloat162float(in[QKV + VD + hv]), hd = 0.5f * __bfloat162float(dt_bias[hv]);
   const float xs = ha + hd, xb = xs - ha, xt = isfinite(xs) ? (ha - (xs - xb)) + (hd - xb) : 0.f;

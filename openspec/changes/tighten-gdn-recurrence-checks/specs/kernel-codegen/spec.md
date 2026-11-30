@@ -13,8 +13,8 @@ When a warp's largest |q| or |k| is 2^57 or more, `gdn_recurrence` SHALL scale i
 - **THEN** exp(g) is about 0.469 and 0.692, where an FP32 sum a + dt_bias gives 0 (an infinite x) and 0.368 (the -1 lost before A_log cancels a)
 
 #### Scenario: Infinite gate input
-- **WHEN** a = -inf with finite A_log and dt_bias
-- **THEN** exp(g) is 1, as the fork's product gives it (softplus(-inf) = 0), not NaN: the decay leaves the state as it was and the delta update still applies, so from h[0] = 1 with a unit key, v = 0 and beta = 1/2, h[0] becomes about 0.5000005
+- **WHEN** a = -inf with finite A_log and dt_bias, including A_log = 128
+- **THEN** exp(g) is 1 (softplus(-inf) = 0), not NaN: the decay leaves the state as it was and the delta update still applies, so from h[0] = 1 with a unit key, v = 0 and beta = 1/2, h[0] becomes about 0.5000005. The fork's product exp(A_log) softplus(x) gives the same 1 only while exp(A_log) is finite in FP32; at A_log = 128 it is inf x 0 = NaN
 
 ## ADDED Requirements
 

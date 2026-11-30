@@ -1080,7 +1080,9 @@ impl Ctx<'_> {
             if [0, 9, 99, GDN_STEPS - 1].contains(&t) {
                 drift.push((t + 1, state_drift(&s.memcpy_dtov(&sb)?, &href)));
             }
-            yerr = yerr.max(max_err(&to_f32(&s.memcpy_dtov(&y)?), &want.y));
+            // A NaN on either side counts (f64::max would drop it; max_err already maps one to inf).
+            let e = max_err(&to_f32(&s.memcpy_dtov(&y)?), &want.y);
+            yerr = if e.is_nan() || yerr.is_nan() { f64::NAN } else { yerr.max(e) };
         }
         // Single steps from crafted states, each against the reference (every key head gets the same
         // q and k; every row of every value head the same state):
@@ -1159,13 +1161,13 @@ impl Ctx<'_> {
             ("huge gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -128.0, a_log: 128.0, ..base })?),
             ("huge gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], a: 2f64.powi(127), dt: 2f64.powi(127), a_log: -89.0, ..base })?),
             ("cancelled gate", edge(Edge { state: &h1, q: &[(0, 1.0)], a: -(2f64.powi(100)), dt: -1.0, a_log: 2f64.powi(100), ..base })?),
-            ("-inf gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], k: &[(0, 1.0)], a: f64::NEG_INFINITY, ..base })?),
+            ("-inf gate input", edge(Edge { state: &h1, q: &[(0, 1.0)], k: &[(0, 1.0)], a: f64::NEG_INFINITY, a_log: 128.0, ..base })?),
         ];
         let untouched = slot_ok && edges.iter().all(|(_, (_, _, ok, _))| *ok);
         stale += edges.iter().map(|(_, (_, _, _, n))| n).sum::<usize>();
-        let big_y = edges.iter().fold(0f64, |m, (_, (e, _, _, _))| if e.is_nan() { f64::INFINITY } else { m.max(*e) });
+        let outputs: Vec<f64> = std::iter::once(yerr).chain(edges.iter().map(|(_, (e, _, _, _))| *e)).collect();
         let samples: Vec<f64> = drift.iter().map(|d| d.1).chain(edges.iter().map(|(_, (_, d, _, _))| *d)).collect();
-        let err = crate::gdn::recurrence_err(yerr.max(big_y), &samples, untouched && stale == 0);
+        let err = crate::gdn::recurrence_err(&outputs, &samples, untouched && stale == 0);
         let slot = match (untouched, stale) {
             (true, 0) => "ok".to_string(),
             (u, n) => format!("WRONG ({}{n} elements left unwritten)", if u { "" } else { "source written, " }),

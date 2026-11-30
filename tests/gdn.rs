@@ -136,12 +136,19 @@ fn packed_inputs_start_16_byte_aligned() {
 fn every_state_drift_sample_counts() {
     let tol = 1.0 / 64.0;
     // A bad first out-of-place step fails even when later steps decay the error away.
-    assert!(recurrence_err(1e-3, &[0.02, 1e-6, 1e-6, 1e-6], true) > tol);
-    assert_eq!(recurrence_err(1e-3, &[1e-7, 2e-7, 1e-6, 2e-6], true), 1e-3);
-    assert_eq!(recurrence_err(1e-3, &[1e-7], false), f64::INFINITY, "the second slot's source was written");
-    assert_eq!(recurrence_err(1e-3, &[1e-7, f64::NAN], true), f64::INFINITY);
-    assert_eq!(recurrence_err(f64::NAN, &[1e-7], true), f64::INFINITY);
-    assert_eq!(recurrence_err(1e-3, &[], true), f64::INFINITY, "no samples is not a pass");
+    assert!(recurrence_err(&[1e-3], &[0.02, 1e-6, 1e-6, 1e-6], true) > tol);
+    assert_eq!(recurrence_err(&[1e-3], &[1e-7, 2e-7, 1e-6, 2e-6], true), 1e-3);
+    assert_eq!(recurrence_err(&[1e-3], &[1e-7], false), f64::INFINITY, "the second slot's source was written");
+    assert_eq!(recurrence_err(&[1e-3], &[1e-7, f64::NAN], true), f64::INFINITY);
+    assert_eq!(recurrence_err(&[f64::NAN], &[1e-7], true), f64::INFINITY);
+    assert_eq!(recurrence_err(&[1e-3], &[], true), f64::INFINITY, "no samples is not a pass");
+    assert_eq!(recurrence_err(&[], &[1e-7], true), f64::INFINITY, "no outputs is not a pass");
+    // A NaN long-run output error next to finite crafted-step errors, in either order, still fails:
+    // folding the outputs first with f64::max (NaN.max(x) = x) would have hidden it.
+    assert!(f64::NAN.max(1e-3) == 1e-3);
+    assert_eq!(recurrence_err(&[f64::NAN, 1e-3, 2e-3], &[1e-7], true), f64::INFINITY);
+    assert_eq!(recurrence_err(&[1e-3, 2e-3, f64::NAN], &[1e-7], true), f64::INFINITY);
+    assert_eq!(recurrence_err(&[1e-3, 4e-3, 2e-3], &[1e-7], true), 4e-3);
 }
 
 #[test]
@@ -253,10 +260,14 @@ fn the_summed_gate_exponent_matches_the_product_and_stays_finite() {
     // A g past FP32 decays the state to zero, not NaN.
     assert_eq!(gate(100.0, 0.0, 0.0), 0.0);
     assert_eq!(decay(800.0, 0.0, 0.0), 0.0);
-    // An infinite gate input, as the fork's product gives it: softplus(-inf) = 0 (no decay) and
-    // softplus(+inf) = inf (full decay), never the NaN of inf - inf in the two-sum.
+    // An infinite gate input: softplus(-inf) = 0 (no decay) and softplus(+inf) = inf (full decay),
+    // never the NaN of inf - inf in the two-sum. The fork's product exp(A_log) softplus(x) agrees only
+    // while exp(A_log) is finite in FP32: at A_log = 128 it is inf x 0 = NaN, and the gate still gives 1.
     assert!(gate(0.0, f32::NEG_INFINITY, 0.0) == 1.0 && decay(0.0, f64::NEG_INFINITY, 0.0) == 1.0);
     assert!(gate(0.0, f32::INFINITY, 0.0) == 0.0 && decay(0.0, f64::INFINITY, 0.0) == 0.0);
+    assert!(128f32.exp() == f32::INFINITY && (128f32.exp() * 0.0).is_nan());
+    assert!(gate(128.0, f32::NEG_INFINITY, 0.0) == 1.0 && decay(128.0, f64::NEG_INFINITY, 0.0) == 1.0);
+    assert!(gate(128.0, f32::NEG_INFINITY, -5.0) == 1.0 && decay(128.0, f64::NEG_INFINITY, -5.0) == 1.0);
     // The f64 helper on f64 inputs whose sum overflows f64: log x = log(MAX) + ln 2, decay about 0.2.
     let want = (-(-710.0 + f64::MAX.ln() + std::f64::consts::LN_2).exp()).exp();
     assert!(f64::MAX + f64::MAX == f64::INFINITY && (want - 0.2).abs() < 1e-2);
@@ -351,9 +362,10 @@ fn huge_q_and_k_normalize_and_a_huge_gate_decays_finitely() {
     let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[], 0.0, -(2f64.powi(100)), 0.0, 2f64.powi(100), -1.0);
     assert!((h[0] - (-(-1f64).exp()).exp()).abs() < 1e-12 && out.y.iter().all(|v| v.is_finite()), "{}", h[0]);
     // "-inf gate input": softplus(-inf) = 0, so exp(g) = 1: no decay, but the delta update still runs.
-    // k[0] = 1, v = 0, beta = 1/2: h'[0] = 1 - k.k / 2, with k.k = 1 / (1 + 1e-6), about 0.5000005, not
-    // the 1 an unchanged state would keep.
-    let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[(0, 1.0)], 0.0, f64::NEG_INFINITY, 0.0, 0.0, 0.0);
+    // A_log = 128, where the fork's product exp(A_log) softplus(x) is inf x 0 = NaN. k[0] = 1, v = 0,
+    // beta = 1/2: h'[0] = 1 - k.k / 2, with k.k = 1 / (1 + 1e-6), about 0.5000005, not the 1 an
+    // unchanged state would keep.
+    let (h, out) = edge_case_with(h1, &[(0, 1.0)], &[(0, 1.0)], 0.0, f64::NEG_INFINITY, 0.0, 128.0, 0.0);
     let kk = 1.0 / (1.0 + 1e-6);
     assert!((h[0] - (1.0 - kk / 2.0)).abs() <= 1e-15 && h[1] == 0.0 && out.y.iter().all(|v| v.is_finite()), "{}", h[0]);
     assert!((h[0] - 1.0).abs() > 0.4, "the update ran");

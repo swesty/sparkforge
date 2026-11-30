@@ -317,8 +317,8 @@ activations not included). Walking M down each weight tile
   rescaled by powers of two), a 2^64 q and a 2^64 k (the L2 norms are rescaled the same way), and four gates: A_log =
   128 with a = -128, where `exp(A_log)` overflows and softplus underflows; a = dt_bias = 2^127, whose sum is past FP32;
   a = -2^100 with dt_bias = -1 and A_log = 2^100, where the rounded sum drops the -1 that decides the decay; and
-  a = -inf with a unit key, where exp(g) is 1 (softplus 0, as in the fork) and the update still runs, instead of the NaN
-  of an unguarded two-sum. Each second slot starts as a NaN sentinel and each output as BF16 NaN, so an element the
+  a = -inf with A_log = 128 and a unit key, where exp(g) is 1 (softplus 0; the fork's product is inf x 0 = NaN there,
+  though it gives 1 for a finite exp(A_log)) and the update still runs, instead of the NaN of an unguarded two-sum. Each second slot starts as a NaN sentinel and each output as BF16 NaN, so an element the
   kernel does not store fails the check rather than passing as a stored 0. The fork squares q, k and o in FP32 and forms the gate as a product of a rounded sum, so it returns zero for the 2^80 and
   2^64 q cases and a NaN state for A_log = 128.
 
