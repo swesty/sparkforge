@@ -78,6 +78,15 @@ impl DecodeProgram<'_> {
     /// Bind the reference Flash Next kernel paths. Planned kernels are reported separately so
     /// the partial launch list cannot be mistaken for a complete decode step.
     pub fn bind<'a>(&self, generated: &'a Generated) -> Result<BoundDecode<'a>> {
+        self.bind_with_sampling(generated, false)
+    }
+
+    /// Select the sampler once when building the graph. Positive temperatures share one schedule.
+    pub fn bind_with_sampling<'a>(
+        &self,
+        generated: &'a Generated,
+        temperature_sampling: bool,
+    ) -> Result<BoundDecode<'a>> {
         ensure!(
             generated.arch == self.plan.target.arch,
             "decode manifest targets {}",
@@ -443,16 +452,50 @@ impl DecodeProgram<'_> {
                         "gemv_lm_head",
                         &[("W", weight(head)), ("x", mixed), ("y", output("logits"))],
                     )?;
-                    add(
-                        stage,
-                        "argmax_advance",
-                        &[
-                            ("logits", output("logits")),
-                            ("token", Header("token")),
-                            ("out", Scratch("output_tokens")),
-                            ("pos", Header("position")),
-                        ],
-                    )?;
+                    if temperature_sampling {
+                        let temperature = Header("temperature");
+                        let offset = Header("rng_offset");
+                        let pos = Header("position");
+                        let start = Header("sample_start");
+                        let partials = Scratch("sample_partials");
+                        add(
+                            stage,
+                            "sample_temperature_partials",
+                            &[
+                                ("logits", output("logits")),
+                                ("temperature", temperature),
+                                ("seed", Header("seed")),
+                                ("rng_offset", offset),
+                                ("pos", pos),
+                                ("sample_start", start),
+                                ("partials", partials),
+                            ],
+                        )?;
+                        add(
+                            stage,
+                            "sample_temperature_advance",
+                            &[
+                                ("partials", partials),
+                                ("temperature", temperature),
+                                ("sample_start", start),
+                                ("rng_offset", offset),
+                                ("token", Header("token")),
+                                ("out", Scratch("output_tokens")),
+                                ("pos", pos),
+                            ],
+                        )?;
+                    } else {
+                        add(
+                            stage,
+                            "argmax_advance",
+                            &[
+                                ("logits", output("logits")),
+                                ("token", Header("token")),
+                                ("out", Scratch("output_tokens")),
+                                ("pos", Header("position")),
+                            ],
+                        )?;
+                    }
                 }
             }
         }

@@ -638,15 +638,26 @@ fn flash_next_generate_replays_complete_graph_on_gb10() {
         }
     }
     std::fs::write(&file, checkpoint).unwrap();
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge"))
-        .arg("generate").arg(&dir)
-        .args(["--tokens", "1,2,3,0,5,6,7,8,9,10,11,12", "--steps", "3"])
-        .output().unwrap();
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    std::fs::remove_dir_all(&dir).unwrap();
-    assert!(result.status.success(), "{stdout}\n{stderr}");
+    let generate = |extra: &[&str]| {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge"))
+            .arg("generate").arg(&dir)
+            .args(["--tokens", "1,2,3,0,5,6,7,8,9,10,11,12", "--steps", "3"])
+            .args(extra)
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stdout}\n{stderr}");
+        let ids = stdout.lines().find_map(|line| line.strip_prefix("output ids: ")).unwrap();
+        serde_json::from_str::<Vec<u32>>(ids).unwrap()
+    };
     // Rows 4, 9, and 7 give signs +, -, -. At position 12 the tap from position 3 (an EOS)
     // is positive, making the second result positive too.
-    assert!(stdout.contains("output ids: [17, 17, 29]"), "{stdout}");
+    assert_eq!(generate(&[]), [17, 17, 29]);
+    let seeded = ["--temperature", "64", "--seed", "4294967297"];
+    let sampled = generate(&seeded);
+    assert_eq!(sampled.len(), 3);
+    assert!(sampled.iter().all(|&t| t < spec.vocab));
+    assert_eq!(sampled, generate(&seeded));
+    assert_ne!(sampled, generate(&["--temperature", "64", "--seed", "1"]));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

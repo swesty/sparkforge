@@ -167,7 +167,7 @@ fn with_indexer(kernels: &[&'static str]) -> Vec<&'static str> {
 
 /// The decode runtime kernels and projections in manifest order around the existing kernels.
 fn with_decode_runtime(kernels: Vec<&'static str>, qsa: bool, packed_ple: bool) -> Vec<&'static str> {
-    let mut out = vec!["argmax_advance"];
+    let mut out = vec!["argmax_advance", "sample_temperature_partials", "sample_temperature_advance"];
     if qsa {
         out.extend(["qsa_qk_norm_rope_kv_append", "qsa_sparse_attention"]);
     }
@@ -186,9 +186,9 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     let p = plan_of(&spec_of(&raw()).unwrap());
     let g = codegen::generate(&p);
     // One manifest entry per op class, except that `router` and `moe_route_topk` are `moe_router`,
-    // `moe_mixed_gate_up` and `moe_mixed_down`, the QSA indexer op is two kernels, and argmax advances decode.
-    assert_eq!(g.kernels.len(), p.ops.len() + 3);
-    assert_eq!(generated(&g), (with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true), 26));
+    // `moe_mixed_gate_up` and `moe_mixed_down`, the QSA indexer op is two kernels, and three entries implement sampling.
+    assert_eq!(g.kernels.len(), p.ops.len() + 5);
+    assert_eq!(generated(&g), (with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true), 28));
     let router = g.kernels.iter().find(|k| k.entry == "moe_router").unwrap();
     assert_eq!((router.grid, router.block, router.dyn_smem), ([64, 1, 1], 256, 5120));
     // F9: 10 splits x 10 slots x 10 (gate, up) tile pairs = 125 routed CTAs, then 641 shared warps
@@ -399,12 +399,12 @@ fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_mixers_and
     let want: Vec<&str> = FLASH_NEXT_KERNELS.iter().copied().filter(|e| !e.starts_with("gemv_expert") && !MOE_LAYER_KERNELS.contains(e)).collect();
     assert!(p.moe_layer.is_none());
     let g = codegen::generate(&p);
-    assert_eq!(generated(&g), (with_decode_runtime(with_indexer(&want), true, true), 22));
+    assert_eq!(generated(&g), (with_decode_runtime(with_indexer(&want), true, true), 24));
     // The router is generated but no layer composes, so the top-k op stays in the manifest as planned.
     assert!(g.kernels.iter().any(|k| k.entry == "moe_route_topk" && k.status == "planned"), "moe_route_topk is listed as planned");
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
     let p = plan_of(&spec_of(&nothing_generated()).unwrap());
-    assert_eq!(generated(&codegen::generate(&p)), (with_decode_runtime(HC_KERNELS.to_vec(), false, false), 8));
+    assert_eq!(generated(&codegen::generate(&p)), (with_decode_runtime(HC_KERNELS.to_vec(), false, false), 10));
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
     assert!(note.contains("the HyperConnection kernels gemv_hc_down_inject, gemv_hc_down_final, gemv_hc_up are generated"), "{note}");
 }
@@ -640,7 +640,7 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     // No GDN projections; the 36 former GDN layers' attention projections have no map entry (BF16,
     // the most common format, keeps the plain name), so the 12 MXFP8 ones carry a format suffix.
     assert_eq!(generated(&g), (with_decode_runtime(with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
-        "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), true, true), 23));
+        "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), true, true), 25));
     let mut v = raw();
     v["text_config"].as_object_mut().unwrap().remove("layer_types");
     assert!(format!("{:#}", spec_of(&v).unwrap_err()).contains("missing layer_types"));
@@ -1386,6 +1386,17 @@ fn decode_binding_uses_manifest_abi_and_distinct_runtime_buffers() {
     assert_eq!(launches(Stage::Embed).next().unwrap().args[3], Buffer::Scratch("token_history"));
     assert_eq!(bound.launches.last().unwrap().args[2], Buffer::Scratch("output_tokens"));
     bound.require_complete().unwrap();
+    let sampled = program.bind_with_sampling(&generated, true).unwrap();
+    sampled.require_complete().unwrap();
+    assert_eq!(sampled.launches.len(), bound.launches.len() + 1);
+    let [partials, advance] = &sampled.launches[sampled.launches.len() - 2..] else { unreachable!() };
+    assert_eq!(partials.kernel.entry, "sample_temperature_partials");
+    assert_eq!(advance.kernel.entry, "sample_temperature_advance");
+    assert_eq!(partials.args[3], advance.args[3]);
+    assert_eq!(partials.args[6], advance.args[0]);
+    let arena = program.arena(&sampled, 4, 1).unwrap();
+    let workspace = arena.range(advance.args[0]).unwrap();
+    assert_eq!(workspace.end - workspace.start, 12 * u64::from(GB10.sm_count));
 
     generated.kernels.iter_mut().find(|k| k.entry == "qsa_index_select").unwrap().args.swap(0, 1);
     assert!(program.bind(&generated).unwrap_err().to_string().contains("qsa_index_select"));

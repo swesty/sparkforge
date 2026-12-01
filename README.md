@@ -333,8 +333,10 @@ activations not included). Walking M down each weight tile
   (`kv_lora_rank`, DeepSeek V2/V3); GPTQ/AWQ with per-channel scales (`group_size: -1`); modelopt quant
   algorithms other than NVFP4 and MIXED_PRECISION; any other `quant_method`; hybrid linear-attention models other
   than `qwen4_exp`; partial rotary on dense models. `--format` overrides the quantization check.
-- Qwen3.8 Flash Next (`qwen4_exp`) has an experimental batch-one greedy text path in `generate`.
-  It runs a CUDA graph per token with a disk-backed PLE gather before each replay. Full-checkpoint
+- Qwen3.8 Flash Next (`qwen4_exp`) has an experimental batch-one text path in `generate`.
+  It runs a CUDA graph per token with a disk-backed PLE gather before each replay. Pass
+  `--temperature 0.8 --seed 42` for reproducible sampling, or omit the seed to draw a new one.
+  The default temperature of 0 selects greedy decoding. Full-checkpoint
   parity and throughput are pending. `weights` checks the checkpoint tensor by tensor, and
   `load-weights` copies its weights into GPU memory.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`),

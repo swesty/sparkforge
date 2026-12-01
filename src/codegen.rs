@@ -1378,6 +1378,124 @@ argmax_advance(const bf16* __restrict__ logits, int* __restrict__ token, int* __
 }
 "#;
 
+const TEMPERATURE_SAMPLER: &str = r#"
+namespace sampler_ns {
+constexpr int BLOCKS = @BLOCKS@, THREADS = 256, VOCAB = token_ns::VOCAB;
+
+struct Candidate { float logit, noise; int id; };
+static_assert(sizeof(Candidate) == 12, "sampler workspace layout");
+constexpr Candidate EMPTY{0.f, 0.f, VOCAB};
+
+// Philox4x32-10. The key is the request seed. Four token IDs share a counter,
+// with disjoint counter coordinates for vocabulary group and generated token.
+__device__ __forceinline__ uint4 philox(unsigned group, unsigned long long step,
+                                       unsigned long long seed) {
+  uint4 c = make_uint4(group, 0, (unsigned)step, (unsigned)(step >> 32));
+  unsigned k0 = (unsigned)seed, k1 = (unsigned)(seed >> 32);
+#pragma unroll
+  for (int round = 0; round < 10; ++round) {
+    constexpr unsigned M0 = 0xd2511f53u, M1 = 0xcd9e8d57u;
+    c = make_uint4(__umulhi(M1, c.z) ^ c.y ^ k0, M1 * c.z,
+                   __umulhi(M0, c.x) ^ c.w ^ k1, M0 * c.x);
+    k0 += 0x9e3779b9u;
+    k1 += 0xbb67ae85u;
+  }
+  return c;
+}
+
+__device__ __forceinline__ float gumbel(unsigned bits) {
+  // The midpoint of a 23-bit bucket is exactly representable and strictly inside (0, 1).
+  const float u = ((float)(bits >> 9) + .5f) * 0x1p-23f;
+  return -logf(-logf(u));
+}
+
+__device__ __forceinline__ Candidate better(Candidate a, Candidate b, double temp) {
+  if (a.id == VOCAB) return b;
+  if (b.id == VOCAB) return a;
+  // Compare logit + T * Gumbel by differences. FP64 prevents overflow with extreme
+  // finite inputs, and subtracting logits first preserves noise on equal large logits.
+  double delta;
+  if (isinf(a.logit) || isinf(b.logit)) {
+    delta = a.logit > b.logit ? 1.0 : a.logit < b.logit ? -1.0 :
+            a.logit > 0.f ? (double)a.noise - b.noise : 0.0;
+  } else {
+    delta = fma(temp, (double)a.noise - b.noise, (double)a.logit - b.logit);
+  }
+  return delta > 0.0 || (delta == 0.0 && a.id < b.id) ? a : b;
+}
+
+__device__ __forceinline__ Candidate warp_best(Candidate best, double temp) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const Candidate peer{__shfl_xor_sync(0xffffffffu, best.logit, offset),
+                         __shfl_xor_sync(0xffffffffu, best.noise, offset),
+                         __shfl_xor_sync(0xffffffffu, best.id, offset)};
+    best = better(best, peer, temp);
+  }
+  return best;
+}
+
+__device__ __forceinline__ Candidate block_best(Candidate best, double temp, Candidate* warps) {
+  const int tid = threadIdx.x;
+  best = warp_best(best, temp);
+  if ((tid & 31) == 0) warps[tid >> 5] = best;
+  __syncthreads();
+  if (tid < 32) best = warp_best(tid < THREADS / 32 ? warps[tid] : EMPTY, temp);
+  return best;
+}
+}
+
+extern "C" __global__ void __launch_bounds__(sampler_ns::THREADS)
+sample_temperature_partials(const bf16* logits, const double* temperature, const unsigned long long* seed,
+    const unsigned long long* rng_offset, const int* pos, const int* sample_start, sampler_ns::Candidate* partials) {
+  using namespace sampler_ns;
+  if (*pos < *sample_start) return;
+  const double temp = *temperature;
+  const unsigned long long step = *rng_offset, key = *seed;
+  Candidate best = EMPTY;
+  for (unsigned group = blockIdx.x * THREADS + threadIdx.x; group < (VOCAB + 3u) / 4;
+       group += BLOCKS * THREADS) {
+    const uint4 bits = philox(group, step, key);
+    const unsigned words[] = {bits.x, bits.y, bits.z, bits.w};
+#pragma unroll
+    for (int lane = 0; lane < 4; ++lane) {
+      const unsigned id = group * 4 + lane;
+      if (id >= VOCAB) break;
+      const float logit = __bfloat162float(logits[id]);
+      if (!isnan(logit)) best = better(best, {logit, gumbel(words[lane]), (int)id}, temp);
+    }
+  }
+  __shared__ Candidate warps[THREADS / 32];
+  best = block_best(best, temp, warps);
+  if (threadIdx.x == 0) partials[blockIdx.x] = best;
+}
+
+extern "C" __global__ void __launch_bounds__(sampler_ns::THREADS)
+sample_temperature_advance(const sampler_ns::Candidate* partials, const double* temperature,
+    const int* sample_start, unsigned long long* rng_offset, int* token, int* out, int* pos) {
+  using namespace sampler_ns;
+  __shared__ int position;
+  if (threadIdx.x == 0) position = *pos;
+  __syncthreads();
+  if (position < *sample_start) {
+    if (threadIdx.x == 0) *pos = position + 1;
+    return;
+  }
+  const double temp = *temperature;
+  Candidate best = EMPTY;
+  for (int i = threadIdx.x; i < BLOCKS; i += THREADS) best = better(best, partials[i], temp);
+  __shared__ Candidate warps[THREADS / 32];
+  best = block_best(best, temp, warps);
+  if (threadIdx.x == 0) {
+    const int next = best.id == VOCAB ? 0 : best.id;
+    *token = next;
+    out[position] = next;
+    *pos = position + 1;
+    ++*rng_offset;
+  }
+}
+"#;
+
 const HYBRID_ATTENTION: &str = r#"
 namespace qsa_attn_ns {
 constexpr int D = @D@, Q = @Q@, KV = @KV@, ROT = @ROT@, WIDTH = @WIDTH@;
@@ -2604,6 +2722,14 @@ pub fn generate(p: &Plan) -> Generated {
         kernels.push(KernelEntry { entry: "argmax_advance".into(), file: "model.cu".into(),
             grid: [1, 1, 1], block: 1024, dyn_smem: 0, status: "generated",
             args: vec!["logits", "token", "out", "pos"] });
+        let sampler_blocks = m.vocab.div_ceil(4 * 256).min(p.target.sm_count).max(1);
+        src += &fill(TEMPERATURE_SAMPLER, &[("BLOCKS", sampler_blocks.to_string())]);
+        kernels.push(KernelEntry { entry: "sample_temperature_partials".into(), file: "model.cu".into(),
+            grid: [sampler_blocks, 1, 1], block: 256, dyn_smem: 0, status: "generated",
+            args: vec!["logits", "temperature", "seed", "rng_offset", "pos", "sample_start", "partials"] });
+        kernels.push(KernelEntry { entry: "sample_temperature_advance".into(), file: "model.cu".into(),
+            grid: [1, 1, 1], block: 256, dyn_smem: 0, status: "generated",
+            args: vec!["partials", "temperature", "sample_start", "rng_offset", "token", "out", "pos"] });
         let rotary = (m.head_dim as f64 * hybrid.mrope.partial_rotary_factor).round() as u32;
         let qsa_attention = p.qsa_indexer.is_some() && hybrid.qsa.output_gate
             && m.head_dim.is_multiple_of(32) && m.head_dim <= 1024

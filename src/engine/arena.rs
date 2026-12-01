@@ -139,6 +139,7 @@ impl DecodeProgram<'_> {
                 .context("fused MoE workspace is not planned")
         };
         let size = match arg {
+            Header("temperature" | "seed" | "sample_start") => 8,
             Weight(..) | ModelWeight(..) | Packed(..) | Null | View(..) | Header(..) => {
                 return Ok(None)
             }
@@ -181,6 +182,7 @@ impl DecodeProgram<'_> {
             Output(_, "expert_ids" | "expert_weights") => u(router()?.topk) * 4,
             Output(_, "expert_activations") => u(moe()?.slots) * u(moe()?.inter) * 2,
             Output(_, "shared_gate") => 4,
+            Scratch("sample_partials") => u(launch.kernel.grid[0]) * 12, // Candidate: two f32 and one i32.
             Scratch("ple_rows") => u(h.ple.embed_dim) * 9 / 16,
             Scratch("token_history" | "output_tokens") => cap * 4,
             Scratch("hc_partials") => streams * (u(h.hc.lowrank) + streams) * 4,

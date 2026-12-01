@@ -9,7 +9,7 @@ use crate::plan::Plan;
 use crate::runtime::Engine;
 use anyhow::{Context, Result};
 use cudarc::driver::sys::CUevent_flags;
-use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
 pub const TOL: f64 = 1.0 / 64.0;
@@ -351,12 +351,27 @@ impl Ctx<'_> {
         let rows = 3;
         let table = self.rng.bf16(rows * h);
         let dt = s.memcpy_stod(&table)?;
-        let mut dx = s.alloc_zeros::<u16>(h)?;
+        let streams = self.p.model.hybrid.as_ref().map_or(1, |h| h.hc.streams as usize);
+        let mut dx = s.alloc_zeros::<u16>(h * streams)?;
+        let mut history = s.alloc_zeros::<i32>(rows)?;
         let mut same = true;
         for row in 0..rows {
             let tok = s.memcpy_stod(&[row as i32])?;
-            unsafe { s.launch_builder(fe).arg(&dt).arg(&tok).arg(&mut dx).launch(cfg(ke.grid, ke.block, 0))? };
-            same &= s.memcpy_dtov(&dx)? == table[row * h..(row + 1) * h];
+            unsafe {
+                let mut launch = s.launch_builder(fe);
+                launch.arg(&dt).arg(&tok);
+                if self.p.model.hybrid.is_some() {
+                    let pos = s.memcpy_stod(&[row as i32])?;
+                    launch.arg(&pos).arg(&mut history).arg(&mut dx).launch(cfg(ke.grid, ke.block, 0))?;
+                } else {
+                    launch.arg(&mut dx).launch(cfg(ke.grid, ke.block, 0))?;
+                }
+            }
+            let got = s.memcpy_dtov(&dx)?;
+            same &= got.chunks_exact(h).all(|stream| stream == &table[row * h..(row + 1) * h]);
+        }
+        if self.p.model.hybrid.is_some() {
+            same &= s.memcpy_dtov(&history)?.into_iter().eq(0..rows as i32);
         }
         self.push("embed_gather", format!("{rows} rows x {h}, {}", if same { "bitwise" } else { "ROW DIFFERS" }), if same { 0.0 } else { f64::INFINITY }, None, 0.0);
         // Logits in [-1, 1) with the maximum planted twice (the lower index must win) and NaNs placed
@@ -389,6 +404,84 @@ impl Ctx<'_> {
             ok &= s.memcpy_dtov(&tok)?[0] == want && s.memcpy_dtov(&out)?[1] == want && s.memcpy_dtov(&dp)?[0] == 2;
         }
         self.push("argmax_advance", format!("vocab {vocab}, ties, NaN, -inf: {}", if ok { "ok" } else { "WRONG" }), if ok { 0.0 } else { f64::INFINITY }, None, 0.0);
+        Ok(())
+    }
+
+    fn temperature_sampler(&mut self) -> Result<()> {
+        let (Some((kp, fp)), Some((ka, fa))) = (
+            kernel(self.g, self.e, "sample_temperature_partials"),
+            kernel(self.g, self.e, "sample_temperature_advance"),
+        ) else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let vocab = self.p.model.vocab as usize;
+        let seed = self.o.seed ^ 0x9e3779b900000000;
+        let seed_gpu = s.memcpy_stod(&[seed])?;
+        let start = s.memcpy_stod(&[2i32])?;
+        let mut logits = s.alloc_zeros::<u16>(vocab)?;
+        let mut partials = s.alloc_zeros::<u32>(kp.grid[0] as usize * 3)?;
+        let mut temperature = s.alloc_zeros::<f64>(1)?;
+        let mut offset = s.alloc_zeros::<u64>(1)?;
+        let mut pos = s.alloc_zeros::<i32>(1)?;
+        let mut token = s.alloc_zeros::<i32>(1)?;
+        let mut out = s.alloc_zeros::<i32>(80)?;
+        let launch = |
+            partials: &mut CudaSlice<u32>, offset: &mut CudaSlice<u64>,
+            pos: &mut CudaSlice<i32>, token: &mut CudaSlice<i32>,
+            out: &mut CudaSlice<i32>, logits: &CudaSlice<u16>, temperature: &CudaSlice<f64>,
+        | -> Result<()> {
+            unsafe {
+                s.launch_builder(fp).arg(logits).arg(temperature).arg(&seed_gpu).arg(&*offset)
+                    .arg(&*pos).arg(&start).arg(&mut *partials).launch(cfg(kp.grid, kp.block, 0))?;
+                s.launch_builder(fa).arg(&*partials).arg(temperature).arg(&start)
+                    .arg(offset).arg(token).arg(out).arg(pos).launch(cfg(ka.grid, ka.block, 0))?;
+            }
+            Ok(())
+        };
+        let mut cases = vec![
+            (self.rng.bf16(vocab), 0.5),
+            (vec![0x7f7f; vocab], f64::from(f32::from_bits(1))), // Equal near-max logits, tiny temperature.
+            (vec![0x7fc0; vocab], 1.0),
+            (vec![0xff80; vocab], 1.0),
+        ];
+        // Two positive infinities, with finite logits, negative infinity and NaN elsewhere.
+        if vocab >= 4 {
+            let mut mixed = vec![f2bf(4.0); vocab];
+            mixed[..4].copy_from_slice(&[0xff80, 0x7f80, 0x7fc0, 0x7f80]);
+            cases.push((mixed, 2.0));
+        }
+        let initial_offset = u64::from(u32::MAX) - 2;
+        let samples = 8;
+        let mut ok = true;
+        for (host_logits, temp) in cases {
+            s.memcpy_htod(&host_logits, &mut logits)?;
+            s.memcpy_htod(&[temp], &mut temperature)?;
+            s.memcpy_htod(&[initial_offset], &mut offset)?;
+            s.memcpy_htod(&[0], &mut pos)?;
+            s.memcpy_htod(&[-1], &mut token)?;
+            s.memcpy_htod(&[-1; 80], &mut out)?;
+            for _ in 0..2 + samples {
+                launch(&mut partials, &mut offset, &mut pos, &mut token, &mut out, &logits, &temperature)?;
+            }
+            let written = s.memcpy_dtov(&out)?;
+            let expected: Vec<i32> = (initial_offset..initial_offset + samples)
+                .map(|i| temperature_reference(&host_logits, temp, seed, i) as i32)
+                .collect();
+            ok &= written[..2] == [-1, -1] && written[2..2 + samples as usize] == expected
+                && written[2 + samples as usize..].iter().all(|&id| id == -1);
+            ok &= s.memcpy_dtov(&pos)?[0] == 2 + samples as i32
+                && s.memcpy_dtov(&offset)?[0] == initial_offset + samples
+                && s.memcpy_dtov(&token)?[0] == expected[samples as usize - 1];
+        }
+        let us = if self.o.bench {
+            s.memcpy_htod(&self.rng.bf16(vocab), &mut logits)?;
+            s.memcpy_htod(&[0.8], &mut temperature)?;
+            s.memcpy_htod(&[2], &mut pos)?;
+            Some(time_us(&s, 64, |_| {
+                launch(&mut partials, &mut offset, &mut pos, &mut token, &mut out, &logits, &temperature)
+            })?)
+        } else { None };
+        self.push("sample_temperature", format!("vocab {vocab}, Philox IDs and device advance"),
+            if ok { 0.0 } else { f64::INFINITY }, us, 2.0 * vocab as f64);
         Ok(())
     }
 
@@ -2671,6 +2764,50 @@ fn gemm_row(x: &[u16], w: &[u16], n: usize) -> Vec<f64> {
     crate::reference::gemv(w, n, x)
 }
 
+// Scalar reference for Random123 Philox4x32-10.
+fn philox_words(group: u32, step: u64, seed: u64) -> [u32; 4] {
+    let mut counter = [group, 0, step as u32, (step >> 32) as u32];
+    let (mut k0, mut k1) = (seed as u32, (seed >> 32) as u32);
+    for _ in 0..10 {
+        let a = u64::from(counter[0]) * 0xd2511f53;
+        let b = u64::from(counter[2]) * 0xcd9e8d57;
+        counter = [(b >> 32) as u32 ^ counter[1] ^ k0, b as u32,
+                   (a >> 32) as u32 ^ counter[3] ^ k1, a as u32];
+        k0 = k0.wrapping_add(0x9e3779b9);
+        k1 = k1.wrapping_add(0xbb67ae85);
+    }
+    counter
+}
+
+fn temperature_reference(logits: &[u16], temp: f64, seed: u64, step: u64) -> usize {
+    let top = logits.iter().map(|&x| f64::from(bf2f(x))).fold(f64::NEG_INFINITY, f64::max);
+    let mut best = None;
+    for (group, chunk) in logits.chunks(4).enumerate() {
+        for (lane, (&raw, bits)) in chunk.iter().zip(philox_words(group as u32, step, seed)).enumerate() {
+            let logit = f64::from(bf2f(raw));
+            if logit.is_nan() || (top == f64::INFINITY && logit != top) {
+                continue;
+            }
+            let uniform = (f64::from(bits >> 9) + 0.5) / 8_388_608.0;
+            let noise = -(-uniform.ln()).ln();
+            let score = if top == f64::INFINITY { noise }
+                else if top == f64::NEG_INFINITY { 0.0 }
+                else { (logit - top) + temp * noise };
+            if best.is_none_or(|(score_best, _)| score > score_best) {
+                best = Some((score, group * 4 + lane));
+            }
+        }
+    }
+    best.map_or(0, |(_, token)| token)
+}
+
+#[cfg(test)]
+#[test]
+fn philox_matches_random123_zero_vector() {
+    // https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors
+    assert_eq!(philox_words(0, 0, 0), [0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8]);
+}
+
 /// Runs every check; returns the result rows. Callers decide pass/fail with `TOL`.
 pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     crate::codegen::require_generated(g, &p.model.arch)?;
@@ -2689,6 +2826,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.silu().context("silu_mul")?;
     c.residual().context("residual_add")?;
     c.token_kernels().context("embed_gather and argmax_advance")?;
+    c.temperature_sampler().context("temperature sampler")?;
     c.gemvs().context("gemv")?;
     c.gdn_recurrence().context("gdn recurrence")?;
     c.qsa_indexer().context("qsa indexer")?;
