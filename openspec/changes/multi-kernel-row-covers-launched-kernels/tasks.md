@@ -1,9 +1,10 @@
-## 1. Coverage only from successful lookups
+## 1. Shared rows need every named kernel launched
 
-- [x] 1.1 `Ctx::push_covering` takes `&[&KernelEntry]` from `kernel()`; decode attention passes its split and combine entries, the BF16 MoE path its gate/up and down entries, and the F9 and composed paths the entries their lookup returned.
-- [x] 1.2 Host test: through `estimate::Rows`, a shared row covering only `attn_decode_split` leaves `attn_decode_combine` with a failing row.
+- [x] 1.1 `estimate::Rows::push_shared(names, launched, row)` appends and covers only when every named kernel was launched, and drops the row otherwise.
+- [x] 1.2 `Ctx::push_shared` passes the entries `kernel()` returned: decode attention its split and combine, the BF16 MoE path its gate/up and down, the F9 and composed paths the entries their lookup returned.
+- [x] 1.3 Host test through `estimate::Rows`: after a split-only launch the shared row is dropped and both attention kernels fail; with `push_shared` made to ignore `launched`, the test fails.
 
 ## 2. Verification
 
-- [x] 2.1 GB10: with the `attn_decode_combine` lookup made to fail, Llama 3.1 8B `verify` exits non-zero with a failing row naming `attn_decode_combine` (and one for `attn_decode_split`; no shared row).
-- [x] 2.2 GB10: Llama 3.1 8B, Flash Next and Qwen3-30B-A3B BF16 `verify` pass unchanged (51, 21 and 35 rows, none unchecked).
+- [ ] 2.1 GB10: with the `attn_decode_combine` lookup made to fail, Llama 3.1 8B `verify` exits non-zero with no shared row and failing rows naming `attn_decode_split` and `attn_decode_combine`.
+- [ ] 2.2 GB10: the four shipped plans pass with no unchecked kernel: Llama 3.1 8B, Qwen3-30B-A3B BF16 (BF16 fused `moe layer` row), Flash Next NVFP4 (F9 `moe layer` row) and Qwen3-30B-A3B NVFP4 (no shared MoE row).

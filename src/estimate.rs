@@ -14,8 +14,8 @@ pub struct Row {
 }
 
 /// `verify`'s result rows and the kernel entries they cover. A row covers the kernel it is named
-/// for, and [`Rows::push_covering`] also covers the entries behind a row named for several kernels
-/// in the same call, so no entry counts as checked without a row. [`Rows::finish`] appends a
+/// for, and [`Rows::push_shared`] covers the kernels behind a row named for several of them in the
+/// same call, only when the check launched every one, so no entry counts as checked without a row. [`Rows::finish`] appends a
 /// failing row for each generated kernel no row covered.
 #[derive(Default)]
 pub struct Rows {
@@ -28,11 +28,22 @@ impl Rows {
         self.push_covering(&[], row);
     }
 
-    /// Appends `row`, covering its kernel and `entries`, the kernels the row's check launched.
-    pub fn push_covering(&mut self, entries: &[&str], row: Row) {
+    fn push_covering(&mut self, entries: &[&str], row: Row) {
         self.checked.insert(row.kernel.clone());
         self.checked.extend(entries.iter().map(|e| e.to_string()));
         self.rows.push(row);
+    }
+
+    /// Appends `row`, named for every kernel in `names`, covering them, only if the check
+    /// launched all of them (`launched`). After a partial lookup the row is dropped and returns
+    /// false, so every kernel it names gets a failing row from [`Rows::finish`] instead of the
+    /// launched ones counting as checked.
+    pub fn push_shared(&mut self, names: &[&str], launched: &[&str], row: Row) -> bool {
+        if !names.iter().all(|n| launched.contains(n)) {
+            return false;
+        }
+        self.push_covering(names, row);
+        true
     }
 
     /// Every row, then a failing row for each kernel `g` generated that no row covered
