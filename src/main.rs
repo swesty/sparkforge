@@ -55,6 +55,14 @@ enum Cmd {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Model-onboarding harness (the Python package in harness/): `sparkforge onboard --help`.
+    /// Runs it with `uv run --project <harness>`, or with $SPARKFORGE_PYTHON when that is set.
+    #[command(disable_help_flag = true)]
+    Onboard {
+        /// Arguments passed to the harness unchanged
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Write specialized CUDA source + manifest.json into --out.
     Emit {
         #[command(flatten)]
@@ -558,8 +566,35 @@ fn print_plan(p: &plan::Plan) {
     for n in &p.notes { println!("note: {n}"); }
 }
 
+/// Runs the harness package and returns its exit code. The package lives in `harness/` beside
+/// this crate, or wherever $SPARKFORGE_HARNESS points. With $SPARKFORGE_PYTHON set, that
+/// interpreter runs it from source (for a host whose CUDA build of torch lives in its own
+/// environment); otherwise `uv run` builds the package's environment.
+fn onboard(args: &[String]) -> Result<i32> {
+    use anyhow::Context;
+    let dir = std::env::var_os("SPARKFORGE_HARNESS").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("harness"));
+    anyhow::ensure!(dir.join("pyproject.toml").is_file(), "no harness package at {} (set SPARKFORGE_HARNESS)", dir.display());
+    let mut cmd = match std::env::var_os("SPARKFORGE_PYTHON") {
+        Some(py) => {
+            let mut c = std::process::Command::new(py);
+            c.env("PYTHONPATH", dir.join("src"));
+            c
+        }
+        None => {
+            let mut c = std::process::Command::new("uv");
+            c.arg("run").arg("--quiet").arg("--project").arg(&dir).arg("python");
+            c
+        }
+    };
+    let status = cmd.arg("-m").arg("sparkforge_harness").args(args).status()
+        .context("starting the harness: install uv (https://docs.astral.sh/uv/) or set SPARKFORGE_PYTHON")?;
+    Ok(status.code().unwrap_or(1))
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::Onboard { args } => std::process::exit(onboard(&args)?),
         Cmd::Plan { c, json } => {
             let p = build(&c)?;
             if json { println!("{}", serde_json::to_string_pretty(&p)?) } else { print_plan(&p) }
