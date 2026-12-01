@@ -25,6 +25,24 @@ pub fn e4m3(b: u8) -> f64 {
     if b & 0x80 != 0 { -v } else { v }
 }
 
+/// The E4M3 code nearest a finite `x` (ties to the even code), saturating to ±448, with the sign
+/// of zero kept: what `__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3)` returns.
+pub fn e4m3_encode(x: f32) -> u8 {
+    if x == 0.0 {
+        return if x.is_sign_negative() { 0x80 } else { 0 };
+    }
+    let (x, sign) = ((x as f64).abs(), if x < 0.0 { 0x80 } else { 0 });
+    let mut best = (f64::INFINITY, 0u8);
+    for code in 0u8..0x7f {
+        let d = (e4m3(code) - x).abs();
+        // Equally near codes are adjacent, so exactly one of them is even.
+        if d < best.0 || (d == best.0 && code & 1 == 0) {
+            best = (d, code);
+        }
+    }
+    best.1 | sign
+}
+
 /// What the kernel computes from an S0E5M3 byte: the FP16 number with bits `byte << 7`.
 pub fn s0e5m3(b: u8) -> f32 {
     let h = (b as u32) << 7;

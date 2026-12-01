@@ -480,8 +480,9 @@ impl Ctx<'_> {
                 launch(&mut partials, &mut offset, &mut pos, &mut token, &mut out, &logits, &temperature)
             })?)
         } else { None };
-        self.push("sample_temperature", format!("vocab {vocab}, Philox IDs and device advance"),
-            if ok { 0.0 } else { f64::INFINITY }, us, 2.0 * vocab as f64);
+        // One row for the pair: every case above launches both kernels.
+        self.push_shared(&["sample_temperature_partials", "sample_temperature_advance"], &[kp, ka], "sample_temperature",
+            format!("vocab {vocab}, Philox IDs and device advance"), if ok { 0.0 } else { f64::INFINITY }, us, 2.0 * vocab as f64);
         Ok(())
     }
 
@@ -2015,6 +2016,141 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// `qsa_qk_norm_rope_kv_append` against `qsa::qk_norm_rope`: random BF16 projections and norm
+    /// weights at positions 0, 7 and 131071 (large rotary angles). Queries are compared with the f64
+    /// reference; each value byte must equal the E4M3 encoding of its BF16 projection; each key byte
+    /// may differ from the encoding of the reference key by at most one code (the GPU's f32 norm sum
+    /// can land the BF16 key on the other side of an E4M3 rounding boundary); other cache rows stay 0.
+    fn qsa_append(&mut self) -> Result<()> {
+        use crate::fp4::{e4m3_encode, e4m3};
+        use crate::qsa;
+        let (Some(hy), Some((k, f))) = (self.p.model.hybrid.clone(), kernel(self.g, self.e, "qsa_qk_norm_rope_kv_append")) else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let m = &self.p.model;
+        let (h, kv, d) = (m.heads as usize, m.kv_heads as usize, m.head_dim as usize);
+        let rot = (m.head_dim as f64 * hy.mrope.partial_rotary_factor).round() as u32;
+        let inv = qsa::inv_freq(m.rope_theta, rot);
+        let (qw, kw) = (self.rng.bf16_scaled(d, 0.5), self.rng.bf16_scaled(d, 0.5));
+        let (dqw, dkw) = (s.memcpy_stod(&qw)?, s.memcpy_stod(&kw)?);
+        let mut dpos = s.alloc_zeros::<i32>(1)?;
+        let mut dq = s.alloc_zeros::<u16>(h * d)?;
+        let (mut err, mut key_off, mut key_far, mut value_off, mut stray) = (0f64, 0usize, 0usize, 0usize, 0usize);
+        let positions = [0usize, 7, 131071];
+        for &pos in &positions {
+            let rows = pos + 2;
+            let mut dk = s.alloc_zeros::<u8>(rows * kv * d)?;
+            let mut dv = s.alloc_zeros::<u8>(rows * kv * d)?;
+            let projection = self.rng.bf16((2 * h + 2 * kv) * d);
+            let dp = s.memcpy_stod(&projection)?;
+            s.memcpy_htod(&[pos as i32], &mut dpos)?;
+            unsafe {
+                s.launch_builder(f).arg(&dp).arg(&dqw).arg(&dkw).arg(&dpos).arg(&mut dq).arg(&mut dk).arg(&mut dv)
+                    .launch(cfg(k.grid, k.block, k.dyn_smem))?
+            };
+            let want_q: Vec<f64> = (0..h).flat_map(|head| qsa::qk_norm_rope(&projection[2 * head * d..(2 * head + 1) * d], &qw, m.rms_eps, pos, &inv))
+                .map(|x| bf2f(x) as f64).collect();
+            err = err.max(max_err_scaled(&to_f32(&s.memcpy_dtov(&dq)?), &want_q));
+            let (keys, values) = (s.memcpy_dtov(&dk)?, s.memcpy_dtov(&dv)?);
+            for head in 0..kv {
+                let want_k = qsa::qk_norm_rope(&projection[(2 * h + head) * d..(2 * h + head + 1) * d], &kw, m.rms_eps, pos, &inv);
+                for c in 0..d {
+                    let i = (pos * kv + head) * d + c;
+                    let (got, want) = (keys[i], e4m3_encode(bf2f(want_k[c])));
+                    if got != want {
+                        // Adjacent codes of one sign differ by one; across zero, both must be zero.
+                        let near = (got ^ want) & 0x80 == 0 && got.abs_diff(want) == 1 || e4m3(got) == 0.0 && e4m3(want) == 0.0;
+                        if near { key_off += 1 } else { key_far += 1 }
+                    }
+                    if values[i] != e4m3_encode(bf2f(projection[(2 * h + kv + head) * d + c])) {
+                        value_off += 1;
+                    }
+                }
+            }
+            stray += keys.iter().chain(&values).enumerate()
+                .filter(|&(i, &b)| b != 0 && (i % (rows * kv * d)) / (kv * d) != pos).count();
+        }
+        let exact = key_far == 0 && value_off == 0 && stray == 0;
+        self.push("qsa_qk_norm_rope_kv_append",
+            format!("{h} q + {kv} kv heads x {d}, rotary {rot}, pos {positions:?}: q {err:.1e}, keys {key_off} one code off, {key_far} further, values {value_off} off, {stray} stray bytes"),
+            if exact { err } else { f64::INFINITY }, None, 0.0);
+        Ok(())
+    }
+
+    /// `ple_ngram_gather` against `ple::ngram_gather`: one random packed NVFP4 row (every nibble,
+    /// finite E4M3 block scales of magnitude at most 4) and a random positive global scale.
+    fn ple_gather(&mut self) -> Result<()> {
+        let (Some(hy), Some((k, f))) = (self.p.model.hybrid.clone(), kernel(self.g, self.e, "ple_ngram_gather")) else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let emb = hy.ple.embed_dim as usize;
+        let mut rng = Rng(self.rng.next_u64() | 1);
+        let mut row: Vec<u8> = (0..emb / 2).map(|_| rng.next_u64() as u8).collect();
+        row.extend((0..emb / 16).map(|_| loop {
+            let b = rng.next_u64() as u8;
+            if crate::fp4::e4m3(b).abs() <= 4.0 { break b; }
+        }));
+        let global = 0.5 + rng.unif().abs();
+        let (drow, dglobal) = (s.memcpy_stod(&row)?, s.memcpy_stod(&[global])?);
+        let mut demb = s.alloc_zeros::<u16>(emb)?;
+        unsafe { s.launch_builder(f).arg(&drow).arg(&dglobal).arg(&mut demb).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+        let err = max_err_scaled(&to_f32(&s.memcpy_dtov(&demb)?), &crate::ple::ngram_gather(&row, global, emb));
+        self.push("ple_ngram_gather", format!("{emb} elements, global scale {global:.3}"), err, None, 0.0);
+        Ok(())
+    }
+
+    /// `ple_conv_norm_apply` against `ple::conv_norm_apply`: random operands, once with a pending
+    /// block output at position 1 (early taps before position 0) and once without one at a position
+    /// past a full history ring (every tap live, the ring wrapped). The output and the history row
+    /// written are compared with f64; every other history row must be unchanged.
+    fn ple_conv(&mut self) -> Result<()> {
+        let (Some(hy), Some((k, f))) = (self.p.model.hybrid.clone(), kernel(self.g, self.e, "ple_conv_norm_apply")) else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let m = &self.p.model;
+        let (h, st, taps, dil) = (m.hidden as usize, hy.hc.streams as usize, hy.ple.conv_kernel as usize, hy.ple.ngram_size as usize);
+        let (ring, wide) = ((taps - 1) * dil, st * h);
+        let mut rng = Rng(self.rng.next_u64() | 1);
+        let mut norm = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.unif() * 0.5).collect() };
+        let (qn, kn, cn) = (norm(wide), norm(wide), norm(wide));
+        let (dqn, dkn, dcn) = (s.memcpy_stod(&qn)?, s.memcpy_stod(&kn)?, s.memcpy_stod(&cn)?);
+        let null = 0u64;
+        let mut dpos = s.alloc_zeros::<i32>(1)?;
+        let mut dout = s.alloc_zeros::<u16>(wide)?;
+        let (mut err, mut stray, mut what) = (0f64, 0usize, vec![]);
+        for (with_block, pos) in [(true, 1usize), (false, ring + 5)] {
+            let state = self.rng.bf16(wide);
+            let block = self.rng.bf16(h);
+            let injection = self.rng.bf16(st);
+            let key = self.rng.bf16(wide);
+            let value = self.rng.bf16(h);
+            let filter = self.rng.bf16_scaled(wide * taps, 0.5);
+            let history = self.rng.bf16(ring * wide);
+            let (dstate, dblock, dinj, dkey, dval, dfilt) = (s.memcpy_stod(&state)?, s.memcpy_stod(&block)?, s.memcpy_stod(&injection)?,
+                s.memcpy_stod(&key)?, s.memcpy_stod(&value)?, s.memcpy_stod(&filter)?);
+            let mut dhist = s.memcpy_stod(&history)?;
+            s.memcpy_htod(&[pos as i32], &mut dpos)?;
+            unsafe {
+                let mut b = s.launch_builder(f);
+                b.arg(&dstate);
+                if with_block { b.arg(&dblock); } else { b.arg(&null); }
+                b.arg(&dinj).arg(&dkey).arg(&dval).arg(&dqn).arg(&dkn).arg(&dcn).arg(&dfilt).arg(&dpos).arg(&mut dhist).arg(&mut dout)
+                    .launch(cfg(k.grid, k.block, k.dyn_smem))?
+            };
+            let inputs = crate::ple::ConvInputs { state: &state, block: with_block.then_some(block.as_slice()), injection: &injection,
+                key: &key, value: &value, query_norm: &qn, key_norm: &kn, conv_norm: &cn, filter: &filter, history: &history };
+            let (want, want_row) = crate::ple::conv_norm_apply(&inputs, st, h, taps, dil, m.rms_eps, pos);
+            let e_out = max_err_scaled(&to_f32(&s.memcpy_dtov(&dout)?), &want);
+            let got_hist = s.memcpy_dtov(&dhist)?;
+            let slot = pos % ring;
+            let want_row: Vec<f64> = want_row.iter().map(|&x| bf2f(x) as f64).collect();
+            let e_row = max_err_scaled(&to_f32(&got_hist[slot * wide..(slot + 1) * wide]), &want_row);
+            stray += (0..ring).filter(|&r| r != slot).map(|r| (0..wide).filter(|&c| got_hist[r * wide + c] != history[r * wide + c]).count()).sum::<usize>();
+            what.push(format!("{} block, pos {pos}: out {e_out:.1e} history {e_row:.1e}", if with_block { "with" } else { "no" }));
+            err = err.max(e_out).max(e_row);
+        }
+        self.push("ple_conv_norm_apply", format!("{st} streams x {h}, {taps} taps {dil} apart: {}, {stray} stray history values", what.join(", ")),
+            if stray == 0 { err } else { f64::INFINITY }, None, 0.0);
+        Ok(())
+    }
+
     /// The MoE router (gpu-verification): random BF16 router weights and input, with exact ties
     /// planted at the top-k boundary (the boundary expert's row copied into its neighbours by id) and
     /// at the top. The logits are compared with f64 (`max_err_scaled`), the ids must equal, exactly,
@@ -2906,6 +3042,9 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.gdn_recurrence().context("gdn recurrence")?;
     c.qsa_indexer().context("qsa indexer")?;
     c.qsa_attention().context("qsa sparse attention")?;
+    c.qsa_append().context("qsa q/k norm, rope and kv append")?;
+    c.ple_gather().context("ple ngram gather")?;
+    c.ple_conv().context("ple conv, norm and apply")?;
     c.moe_router().context("moe router")?;
     c.moe_layer().context("moe layer")?;
     c.gemms().context("prefill gemm")?;

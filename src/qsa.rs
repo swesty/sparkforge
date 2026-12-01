@@ -50,6 +50,24 @@ pub fn rope(x: &[u16], pos: usize, inv: &[f32]) -> Vec<u16> {
     out
 }
 
+/// One head of `qsa_qk_norm_rope_kv_append`: Gemma RMSNorm with weight `w` rounded to bf16, then
+/// NeoX half-split RoPE on the leading `2 * inv.len()` dimensions at `pos`, rounded the way the
+/// kernel rounds: sin and cos to bf16, each product to bf16, their sum to bf16. (The products of two
+/// bf16 values are exact in f32, so only the sums and the norm can round differently on the GPU.)
+pub fn qk_norm_rope(x: &[u16], w: &[u16], eps: f64, pos: usize, inv: &[f32]) -> Vec<u16> {
+    let bf = |v: f64| bf2f(f64_to_bf16(v)) as f64;
+    let xs: Vec<f64> = x.iter().map(|&v| bf2f(v) as f64).collect();
+    let normed: Vec<f64> = gemma_rmsnorm(&xs, w, eps).iter().map(|&v| bf2f(v) as f64).collect();
+    let half = inv.len();
+    let mut out: Vec<u16> = normed.iter().map(|&v| f64_to_bf16(v)).collect();
+    for d in 0..2 * half {
+        let (s, c) = ((pos as f32 * inv[d % half]) as f64).sin_cos();
+        let opposite = if d < half { -normed[d + half] } else { normed[d - half] };
+        out[d] = f64_to_bf16(bf(normed[d] * bf(c)) + bf(opposite * bf(s)));
+    }
+    out
+}
+
 /// The rotated index query of one row: `heads` heads of `head_dim` from `idx_q`, each normalized
 /// with the shared weight `q_w` and rotated at `pos`.
 pub fn prepare_query(idx_q: &[u16], head_dim: usize, q_w: &[u16], eps: f64, pos: usize, inv: &[f32]) -> Vec<u16> {

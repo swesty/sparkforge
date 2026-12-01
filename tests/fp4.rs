@@ -1,4 +1,18 @@
-use sparkforge::{config::ModelSpec, fp4::{Operands, Rng}, plan, target::GB10};
+use sparkforge::{config::ModelSpec, fp4::{e4m3, e4m3_encode, Operands, Rng}, plan, target::GB10};
+
+#[test]
+fn e4m3_encode_round_trips_every_code_rounds_ties_to_even_and_saturates() {
+    for code in (0u8..=255).filter(|c| c & 0x7f != 0x7f) {
+        assert_eq!(e4m3_encode(e4m3(code) as f32), code, "code {code:#04x}");
+    }
+    // Between 1 (0x38) and 1.125 (0x39), the midpoint goes to the even code; just above, up.
+    assert_eq!((e4m3_encode(1.0625), e4m3_encode(1.0626)), (0x38, 0x39));
+    // Between 1.125 (0x39) and 1.25 (0x3a), the midpoint goes up to the even code.
+    assert_eq!(e4m3_encode(1.1875), 0x3a);
+    // Subnormal step 2^-9: half of it ties to zero (even), more rounds up.
+    assert_eq!((e4m3_encode(2f32.powi(-10)), e4m3_encode(1.01 * 2f32.powi(-10))), (0x00, 0x01));
+    assert_eq!((e4m3_encode(1e6), e4m3_encode(-1e6), e4m3_encode(-0.0)), (0x7e, 0xfe, 0x80));
+}
 
 #[test]
 fn one_expert_operands_hold_one_copy_whatever_the_source_count() {
