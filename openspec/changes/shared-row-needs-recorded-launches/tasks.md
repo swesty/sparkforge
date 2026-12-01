@@ -15,4 +15,4 @@
 - [x] 2.4 GB10: with the `attn_decode_combine` launch skipped only in the seq 1000 case, Llama 3.1 8B `verify` exits non-zero with a failing `attn_decode_combine` row for seq 1000 after the earlier cases passed (at `a886f08`: exit 1, one check above tolerance).
 
 Runs: (sparkforge-probes `runs/2026-12-01-SHA-919-a886f08-*`).
-- [ ] 2.5 GB10: with the seq 37 case continuing without its row after launching both kernels, and seq 1000 skipping the combine launch, Llama 3.1 8B `verify` exits non-zero with a failing `attn_decode_combine` row for seq 1000.
+- [x] 2.5 GB10: with the seq 37 case continuing without its row after launching both kernels, and seq 1000 skipping the combine launch, Llama 3.1 8B `verify` exits non-zero with a failing `attn_decode_combine` row for seq 1000 (at `4398bf5`; without the case guard the seq 1000 shared row is pushed and fails only on its numeric error). The four shipped plans pass again at `4398bf5`: 51, 35, 21 and 30 rows (`runs/2026-12-01-SHA-919-4398bf5-*`).
