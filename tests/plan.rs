@@ -602,6 +602,11 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     // failing row for each of those four kernels, in manifest order.
     let row = |kernel: &str| sparkforge::estimate::Row { kernel: kernel.into(), case: "ok".into(), err: 0.0, us: None, gbs: None };
     let skip = ["silu_mul", "rmsnorm", "attn_decode_split", "attn_decode_combine"];
+    // The fixture needs all four in the manifest, generated: a renamed entry would otherwise drop
+    // its expected row along with its name (codex-review fp:6e2ad19ed5fe).
+    for e in skip {
+        assert!(g.kernels.iter().any(|k| k.entry == e && k.status == "generated"), "the Llama plan no longer generates {e}");
+    }
     let run = |attention_row: bool| {
         let mut rows = sparkforge::estimate::Rows::default();
         for k in g.kernels.iter().filter(|k| k.status == "generated" && !skip.contains(&k.entry.as_str())) {
@@ -620,6 +625,7 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
             .filter(|e| skip.contains(e) && (!attention_row || !e.starts_with("attn_decode_"))).map(|e| (e, why(e))).collect();
         assert_eq!(added, want, "attention row pushed: {attention_row}");
         assert_eq!(added.len(), if attention_row { 2 } else { 4 });
+        assert!(added.contains(&("rmsnorm", "generated, but not loaded")) && added.contains(&("silu_mul", "generated, but no check ran")));
         // Infinite error fails any tolerance, so `verify` counts each and exits non-zero.
         assert!(all.iter().filter(|r| r.case != "ok").all(|r| r.err.is_infinite() && r.us.is_none()));
     }
