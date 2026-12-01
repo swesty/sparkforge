@@ -630,8 +630,8 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
         // Infinite error fails any tolerance, so `verify` counts each and exits non-zero.
         assert!(all.iter().filter(|r| r.case != "ok").all(|r| r.err.is_infinite() && r.us.is_none()));
     }
-    // A shared row needs every kernel it names found (codex-review fp:5961adc4f2d6,
-    // fp:4937115d9d90): after the split lookup succeeds and the combine lookup fails, the row is
+    // A shared row needs every kernel it names launched (codex-review fp:5961adc4f2d6,
+    // fp:4937115d9d90): with only the split launched (here, the combine lookup failed), the row is
     // dropped, and both kernels get failing rows, so `verify` exits non-zero.
     let mut partial = sparkforge::estimate::Rows::default();
     for k in g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_")) {
@@ -643,6 +643,33 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     let failing: Vec<(&str, &str)> = out.iter().filter(|r| r.case != "ok").map(|r| (r.kernel.as_str(), r.case.as_str())).collect();
     assert_eq!(failing, vec![("attn_decode_split", "generated, but no check ran"), ("attn_decode_combine", "generated, but no check ran")]);
     assert!(out.iter().filter(|r| r.case != "ok").all(|r| r.err.is_infinite()));
+    // Launches are the evidence, not lookups (codex-review fp:b14f1aba3bdc, fp:a9ceec961f9a): both
+    // attention kernels are generated and found, but only the split's launch is recorded (the
+    // combine's launch failed, or was skipped), so the shared row is dropped and both fail.
+    let both = ["attn_decode_split", "attn_decode_combine"];
+    let launches = sparkforge::estimate::Launches::default();
+    let attention = |launches: &sparkforge::estimate::Launches, combine: Result<(), &str>| {
+        let mut rows = sparkforge::estimate::Rows::default();
+        for k in g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_")) {
+            rows.push(row(&k.entry));
+        }
+        assert_eq!(launches.record("attn_decode_split", Ok::<(), &str>(())), Ok(()));
+        assert_eq!(launches.record("attn_decode_combine", combine), combine, "record returns the launch result unchanged");
+        let pushed = rows.push_launched(&both, launches, row("attn_decode (split+combine)"));
+        let out = rows.finish(&g, |_| true);
+        assert_eq!(pushed, out.iter().any(|r| r.kernel == "attn_decode (split+combine)"));
+        let failing: Vec<String> = out.into_iter().filter(|r| r.case != "ok").map(|r| r.kernel).collect();
+        (pushed, failing)
+    };
+    let (pushed, failing) = attention(&launches, Err("launch failed"));
+    assert!(!pushed, "a found kernel whose launch failed is not covered");
+    assert_eq!(failing, vec!["attn_decode_split".to_string(), "attn_decode_combine".to_string()]);
+    let (pushed, failing) = attention(&launches, Ok(()));
+    assert!(pushed && failing.is_empty(), "both launches recorded: {failing:?}");
+    // Each shared row takes the record: a second row with no launches of its own is dropped.
+    assert!(launches.take().is_empty());
+    let mut again = sparkforge::estimate::Rows::default();
+    assert!(!again.push_launched(&both, &launches, row("attn_decode (split+combine)")));
     // A shared row's label covers nothing (codex-review fp:7977f92606bf): labelled with a kernel's
     // name, found for two others, it leaves the labelled kernel failing.
     let mut labelled = sparkforge::estimate::Rows::default();

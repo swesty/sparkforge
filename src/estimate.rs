@@ -13,10 +13,36 @@ pub struct Row {
     pub gbs: Option<f64>,
 }
 
+/// The kernel entries `verify` launched since the last shared row, recorded where each launch
+/// returns. A shared row takes them as its evidence ([`Rows::push_launched`]), so a kernel a check
+/// found but never dispatched is not covered. Interior mutability lets the launch closures a check
+/// builds record through a shared reference.
+#[derive(Default)]
+pub struct Launches(std::cell::RefCell<std::collections::BTreeSet<String>>);
+
+impl Launches {
+    /// Records `entry` as launched when `launch` succeeded, and returns `launch` unchanged. An
+    /// entry already recorded allocates nothing, so a timed loop pays only the lookup.
+    pub fn record<T, E>(&self, entry: &str, launch: Result<T, E>) -> Result<T, E> {
+        if launch.is_ok() {
+            let mut set = self.0.borrow_mut();
+            if !set.contains(entry) {
+                set.insert(entry.to_owned());
+            }
+        }
+        launch
+    }
+
+    /// The entries recorded since the last call, leaving the record empty.
+    pub fn take(&self) -> std::collections::BTreeSet<String> {
+        std::mem::take(&mut *self.0.borrow_mut())
+    }
+}
+
 /// `verify`'s result rows and the kernel entries they cover. A row covers the kernel it is named
 /// for, and [`Rows::push_shared`] covers the kernels behind a row named for several of them in the
-/// same call, only when the check found every one, so no entry counts as checked without a row. [`Rows::finish`] appends a
-/// failing row for each generated kernel no row covered.
+/// same call, only when the check launched every one, so no entry counts as checked without a row.
+/// [`Rows::finish`] appends a failing row for each generated kernel no row covered.
 #[derive(Default)]
 pub struct Rows {
     rows: Vec<Row>,
@@ -31,17 +57,25 @@ impl Rows {
     }
 
     /// Appends `row`, a row for every kernel in `names`, and covers exactly those kernels, only if
-    /// the check's lookup found all of them (`found`). After a partial lookup the row is dropped
-    /// and this returns false, so every kernel in `names` gets a failing row from [`Rows::finish`].
-    /// The row's own label covers nothing, even if it matches a kernel's name. Whether the check
-    /// then dispatched each kernel it found is the check's own code, not recorded here.
-    pub fn push_shared(&mut self, names: &[&str], found: &[&str], row: Row) -> bool {
-        if !names.iter().all(|n| found.contains(n)) {
+    /// the check launched all of them (`launched`). Otherwise the row is dropped and this returns
+    /// false, so every kernel in `names` gets a failing row from [`Rows::finish`]. A kernel whose
+    /// lookup failed cannot have been launched. The row's own label covers nothing, even if it
+    /// matches a kernel's name.
+    pub fn push_shared(&mut self, names: &[&str], launched: &[&str], row: Row) -> bool {
+        if !names.iter().all(|n| launched.contains(n)) {
             return false;
         }
         self.checked.extend(names.iter().map(|e| e.to_string()));
         self.rows.push(row);
         true
+    }
+
+    /// [`Rows::push_shared`] with the entries `launches` recorded since the last shared row as the
+    /// evidence, emptying the record so the next shared row needs launches of its own.
+    pub fn push_launched(&mut self, names: &[&str], launches: &Launches, row: Row) -> bool {
+        let launched = launches.take();
+        let launched: Vec<&str> = launched.iter().map(String::as_str).collect();
+        self.push_shared(names, &launched, row)
     }
 
     /// Every row, then a failing row for each kernel `g` generated that no row covered
