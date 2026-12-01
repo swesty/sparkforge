@@ -24,6 +24,7 @@ pub mod plan;
 pub mod ple;
 pub mod qsa;
 pub mod reference;
+pub mod results;
 pub mod target;
 pub mod tokenizer;
 pub mod weights;

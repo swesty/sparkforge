@@ -142,11 +142,13 @@ cargo build --release
 # On a Spark:
 cargo run --release --features cuda -- load configs/llama-3.1-8b.json --cuda-include /usr/local/cuda/include
 cargo run --release --features cuda -- verify configs/llama-3.1-8b.json --bench   # correctness + timing per kernel
+cargo run --release --features cuda -- verify configs/llama-3.1-8b.json --bench --json verify.json   # same, plus every row, the pass and the host/GPU/driver/commit as JSON
 ./target/release/sparkforge weights /path/to/checkpoint          # validate a safetensors checkpoint (host only)
 cargo run --release --features cuda -- verify-weights /path/to/checkpoint   # GEMVs on the real weights vs f64
 cargo run --release --features cuda -- generate /path/to/llama-3.1-8b --tokens 128000,791,... \
     --steps 48 --check 3 --tokenizer tokenizer.json --bench-ctx 1024,4096,32768 \
     --bench-prefill 2048,8192   # prompt in one prefill pass, then greedy decode, one graph per step
+    # add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
 cargo test
 ```
 
