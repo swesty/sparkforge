@@ -6,7 +6,7 @@
 
 - Every verify row records its kernel name as checked. A row named for more than one kernel (`attn_decode (split+combine)`, `moe layer`) also records the entries it launched.
 - After every check has run, each kernel with status `generated` that no check covered gets a failing row naming it: "generated, but not loaded" when the engine has no function for it, otherwise "generated, but no check ran".
-- `codegen::unchecked_kernels` computes that list from the manifest and the checked set, so it is tested on the host.
+- `codegen::unchecked_kernels` computes that list from the manifest and the checked set, and `codegen::unchecked_rows` builds the failing rows `verify::run` appends, so both are tested on the host. `verify::run` itself needs a CUDA engine, so the end-to-end case is a GB10 run with one check made to skip its row.
 - The per-site `return Ok(())` lookups stay as they are: the final guard covers every one of them.
 
 ## Impact

@@ -2678,11 +2678,8 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.prefill_step().context("prefill step")?;
     // A check whose kernel lookup fails returns without a row, so a generated kernel that is not
     // loaded, or whose check no longer runs, fails here instead of dropping out of the table.
-    let unchecked: Vec<String> = crate::codegen::unchecked_kernels(g, &c.checked).into_iter().map(String::from).collect();
-    for name in unchecked {
-        let why = if e.func(&name).is_some() { "generated, but no check ran" } else { "generated, but not loaded" };
-        c.push(&name, why.into(), f64::INFINITY, None, 0.0);
-    }
+    let unchecked = crate::codegen::unchecked_rows(g, &c.checked, |name| e.func(name).is_some());
+    c.rows.extend(unchecked);
     Ok(c.rows)
 }
 
