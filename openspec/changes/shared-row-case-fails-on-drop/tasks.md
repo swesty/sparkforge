@@ -12,6 +12,6 @@
 
 - [x] 2.1 GB10: the four shipped plans pass `verify` with no failing or unchecked kernel: Llama 3.1 8B, Qwen3-30B-A3B BF16, Qwen3-30B-A3B NVFP4 and Flash Next NVFP4 (at `c200a8f`: 51, 35, 30 and 21 rows, the same counts as before this change).
 - [x] 2.2 GB10: with the seq 1000 decode attention case ending (by `continue`) after launching only `attn_decode_split`, Llama 3.1 8B `verify` exits non-zero with failing rows for both kernels naming the seq 1000 case (at `c200a8f`: exit 1, two checks above tolerance). The same injection on the previous code (`a117a7b`) exits 0 with no failing row.
-- [ ] 2.3 GB10: after 1.7, the four shipped plans still pass `verify` with the same row counts.
+- [x] 2.3 GB10: after 1.7, the four shipped plans still pass `verify` with the same row counts (at `f021cfd`: 51, 35, 30 and 21 rows, none failing, exit 0 each).
 
 Runs: sparkforge-probes `runs/2026-12-01-SHA-928-*`.
