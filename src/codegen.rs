@@ -2388,6 +2388,15 @@ pub fn missing_prefill_kernels(p: &Plan, g: &Generated) -> Vec<String> {
     out
 }
 
+/// The kernels `g` generated that no `verify` check covered, in manifest order. `checked` holds the
+/// entries the checks exercised: each row's kernel name, plus the entries behind a row named for
+/// more than one kernel (`attn_decode (split+combine)`, `moe layer`). A per-kernel check returns
+/// without a row when its kernel lookup fails, so without this a generated kernel could drop out
+/// of the table while the run still reports no failures. `verify` fails on each one.
+pub fn unchecked_kernels<'a>(g: &'a Generated, checked: &std::collections::BTreeSet<String>) -> Vec<&'a str> {
+    g.kernels.iter().filter(|k| k.status == "generated" && !checked.contains(&k.entry)).map(|k| k.entry.as_str()).collect()
+}
+
 pub fn generate(p: &Plan) -> Generated {
     let m = &p.model;
     let mut kernels = vec![];

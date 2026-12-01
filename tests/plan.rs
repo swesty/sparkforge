@@ -567,6 +567,42 @@ fn the_decode_ceiling_over_a_span_is_the_harmonic_mean_of_its_steps() {
 }
 
 #[test]
+fn a_generated_kernel_with_no_verify_row_is_named() {
+    use std::collections::BTreeSet;
+    let nvfp4 = |p: &str| {
+        let s = ModelSpec::from_json(&std::fs::read_to_string(p).unwrap(), Some(sparkforge::config::WeightFormat::Nvfp4)).unwrap();
+        plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 })
+    };
+    let plans = [load("configs/llama-3.1-8b.json"), load("configs/qwen3-30b-a3b.json"), nvfp4("configs/qwen3-30b-a3b.json"), load("configs/qwen3.8-flash-next-nvfp4.json")];
+    for p in &plans {
+        let g = codegen::generate(p);
+        let generated: Vec<&str> = g.kernels.iter().filter(|k| k.status == "generated").map(|k| k.entry.as_str()).collect();
+        assert!(!generated.is_empty());
+        // A row for every generated kernel: nothing unchecked, and planned kernels never count.
+        let all: BTreeSet<String> = generated.iter().map(|e| e.to_string()).collect();
+        assert!(codegen::unchecked_kernels(&g, &all).is_empty(), "{}", p.model.arch);
+        // Each kernel whose check dropped its row is named, in manifest order.
+        for drop in [generated[0], generated[generated.len() / 2], generated[generated.len() - 1]] {
+            let mut cut = all.clone();
+            cut.remove(drop);
+            assert_eq!(codegen::unchecked_kernels(&g, &cut), vec![drop], "{}", p.model.arch);
+        }
+        let none = BTreeSet::new();
+        assert_eq!(codegen::unchecked_kernels(&g, &none), generated, "{}", p.model.arch);
+    }
+    // A row named for two kernels covers neither by its name: decode attention's checker marks
+    // both entries itself, so the row name alone leaves them unchecked.
+    let g = codegen::generate(&plans[0]);
+    let mut rows: BTreeSet<String> = g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_")).map(|k| k.entry.clone()).collect();
+    rows.insert("attn_decode (split+combine)".into());
+    assert_eq!(codegen::unchecked_kernels(&g, &rows), vec!["attn_decode_split", "attn_decode_combine"]);
+    // The Qwen3-30B-A3B NVFP4 plan's planned prefill GEMMs need no row.
+    let q = codegen::generate(&plans[2]);
+    assert!(q.kernels.iter().any(|k| k.entry == "gemm_qkv_proj" && k.status == "planned"));
+    assert!(!codegen::unchecked_kernels(&q, &BTreeSet::new()).contains(&"gemm_qkv_proj"));
+}
+
+#[test]
 fn a_planned_prefill_kernel_missing_from_the_manifest_is_named() {
     let p = load("configs/llama-3.1-8b.json");
     let g = codegen::generate(&p);

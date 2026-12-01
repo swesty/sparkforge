@@ -121,6 +121,8 @@ struct Ctx<'a> {
     o: &'a Opts,
     rng: Rng,
     rows: Vec<Row>,
+    /// Kernel entries a check exercised: every row's kernel name, plus [`Ctx::cover`]'s entries.
+    checked: std::collections::BTreeSet<String>,
 }
 
 /// Looks up a generated kernel and its loaded function. Borrows `g`/`e`, not the `Ctx`, so the
@@ -134,7 +136,13 @@ impl Ctx<'_> {
 
     fn push(&mut self, kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
         let gbs = us.map(|t| bytes / (t * 1e3));
+        self.checked.insert(kernel.into());
         self.rows.push(Row { kernel: kernel.into(), case, err, us, gbs });
+    }
+
+    /// Marks the entries behind a row named for more than one kernel as checked.
+    fn cover(&mut self, entries: &[&str]) {
+        self.checked.extend(entries.iter().map(|e| e.to_string()));
     }
 
     fn rmsnorm(&mut self) -> Result<()> {
@@ -285,6 +293,7 @@ impl Ctx<'_> {
             let us = if self.o.bench && len == ctx {
                 Some(time_us(&s, 50, |_| run(&mut ml, &mut acc, &mut out))?)
             } else { None };
+            self.cover(&["attn_decode_split", "attn_decode_combine"]);
             self.push("attn_decode (split+combine)", format!("seq {len}, {kvh}x{splits} CTAs"), err, us, (2 * len * kvh * hd * 2) as f64);
         }
         Ok(())
@@ -2133,6 +2142,7 @@ impl Ctx<'_> {
                     ty[0] == f2bf(0.125) && ty[1..].iter().all(|&v| v == 0)
                 };
                 let flag = if topk < 2 || inter < 16 { "slot order not checked (one slot)" } else if order_ok { "slot dots reduced before the combine" } else { "SLOT PARTIALS MIXED BEFORE THE WARP REDUCE" };
+                self.cover(&["moe_gate_up", "moe_down"]);
                 self.push("moe layer", format!("BF16 fused, experts {gids:?}{tie}: act {ea:.1e}, out {ey:.1e}, {flag}, 3 launches{note}"), if order_ok && bad.is_none() && timed_ok { ea.max(ey) } else { f64::INFINITY }, us, ws as f64);
             }
             MoePath::Composed | MoePath::MixedFused => {
@@ -2430,6 +2440,7 @@ impl Ctx<'_> {
                         else if !off_written { "ROUTED-ONLY OUTPUT NOT WRITTEN" } else if !silu_ok { "SILU TAIL LOST" } else if !small_ok { "SHARED SILU OPERAND NARROWED" }
                         else if !range_ok { "SHARED ROW RANGE LOST" } else if !cancel_ok { "SHARED ROW PRECISION LOST" } else if !zero_ok { "ZERO GATE READ THE SHARED ROW" }
                         else { "repeat bitwise, counters reset" };
+                    self.cover(names);
                     self.push("moe layer", format!("F9 mixed, experts {gids:?}{tie}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), \
                         tails silu(-96) x 2^20 {:.3e} (f64 {want:.3e}), shared silu {:e} {:e}, 0.5 x 2^128 -> {:e}, residuals {:e} {:e}, gate 0 x inf -> {:e} {:e}, {flags}, 3 launches \
                         (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits){note}", silu_worst, bf2f(shared_small[0].0), bf2f(shared_small[1].0), bf2f(tout[0]), bf2f(tout[1]), bf2f(tout[2]),
@@ -2526,6 +2537,7 @@ impl Ctx<'_> {
                     }
                     note += &rerun(bad);
                 }
+                self.cover(names);
                 self.push("moe layer", format!("composed, experts {gids:?}{tie}: gate/up {eg:.1e}, act {ea:.1e}, down {ed:.1e}, out {eo:.1e} (gate {sig:.2}), 7 launches{note}"),
                     if bad.is_none() && timed_ok { eg.max(ea).max(ed).max(eo) } else { f64::INFINITY }, us, ws as f64);
             }
@@ -2643,7 +2655,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     crate::codegen::require_generated(g, &p.model.arch)?;
     // One stream, no cross-stream hazards: skip cudarc's per-argument event bookkeeping.
     unsafe { e.ctx().disable_event_tracking() };
-    let mut c = Ctx { p, g, e, o, rng: Rng(o.seed | 1), rows: vec![] };
+    let mut c = Ctx { p, g, e, o, rng: Rng(o.seed | 1), rows: vec![], checked: Default::default() };
     // A prefill kernel the plan schedules but the manifest lacks would otherwise be skipped silently,
     // while `generate` needs it.
     for name in crate::codegen::missing_prefill_kernels(p, g) {
@@ -2664,6 +2676,13 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.decode_step().context("decode step")?;
     c.prefill_attention().context("prefill attention")?;
     c.prefill_step().context("prefill step")?;
+    // A check whose kernel lookup fails returns without a row, so a generated kernel that is not
+    // loaded, or whose check no longer runs, fails here instead of dropping out of the table.
+    let unchecked: Vec<String> = crate::codegen::unchecked_kernels(g, &c.checked).into_iter().map(String::from).collect();
+    for name in unchecked {
+        let why = if e.func(&name).is_some() { "generated, but no check ran" } else { "generated, but not loaded" };
+        c.push(&name, why.into(), f64::INFINITY, None, 0.0);
+    }
     Ok(c.rows)
 }
 
