@@ -5,5 +5,5 @@
 
 ## 2. Verification
 
-- [ ] 2.1 GB10: with the `attn_decode_combine` lookup made to fail, Llama 3.1 8B `verify` exits non-zero with a failing row naming `attn_decode_combine`.
-- [ ] 2.2 GB10: Llama 3.1 8B `verify` passes unchanged.
+- [x] 2.1 GB10: with the `attn_decode_combine` lookup made to fail, Llama 3.1 8B `verify` exits non-zero with a failing row naming `attn_decode_combine` (and one for `attn_decode_split`; no shared row).
+- [x] 2.2 GB10: Llama 3.1 8B, Flash Next and Qwen3-30B-A3B BF16 `verify` pass unchanged (51, 21 and 35 rows, none unchecked).
