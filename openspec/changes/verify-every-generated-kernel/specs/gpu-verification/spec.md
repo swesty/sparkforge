@@ -2,7 +2,7 @@
 
 ### Requirement: Every generated kernel is checked or fails verification
 
-After every check has run, `verify` SHALL add a failing row for each kernel with manifest status `generated` that no check covered, naming it and saying whether the engine loaded it (`codegen::unchecked_rows`). A row covers the kernel it is named for, and a row named for several kernels SHALL also cover the entries it launched. A `planned` kernel SHALL NOT need a row.
+After every check has run, `verify` SHALL add a failing row for each kernel with manifest status `generated` that no check covered, naming it and saying whether the engine loaded it (`codegen::unchecked_rows`). A row covers the kernel it is named for, and a row named for several kernels SHALL also cover the entries it launched, recorded with the row itself. A `planned` kernel SHALL NOT need a row.
 
 #### Scenario: A check returns without a row
 - **WHEN** a generated kernel's lookup fails, or its check no longer pushes a row
@@ -15,3 +15,7 @@ After every check has run, `verify` SHALL add a failing row for each kernel with
 #### Scenario: Rows named for several kernels
 - **WHEN** decode attention's row (`attn_decode (split+combine)`) or a `moe layer` row is pushed
 - **THEN** the split and combine kernels, or that MoE path's kernels, count as checked
+
+#### Scenario: A multi-kernel row is dropped
+- **WHEN** decode attention's check pushes no row
+- **THEN** `attn_decode_split` and `attn_decode_combine` each get a failing row

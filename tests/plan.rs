@@ -596,22 +596,39 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     let mut rows: BTreeSet<String> = g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_")).map(|k| k.entry.clone()).collect();
     rows.insert("attn_decode (split+combine)".into());
     assert_eq!(codegen::unchecked_kernels(&g, &rows), vec!["attn_decode_split", "attn_decode_combine"]);
-    // The rows `verify::run` appends: a synthetic run whose `silu_mul` check returned without a row
-    // and whose `rmsnorm` function was never loaded gets one failing row for each, in manifest
-    // order, and no row for a kernel that has one.
+    // Through `estimate::Rows`, the path `verify::run` records rows and coverage with. A synthetic
+    // Llama run whose `silu_mul` check pushed no row, whose `rmsnorm` function was never loaded, and
+    // whose decode attention pushed no split+combine row (codex-review fp:e4a0ebea05f1) gets one
+    // failing row for each of those four kernels, in manifest order.
     let row = |kernel: &str| sparkforge::estimate::Row { kernel: kernel.into(), case: "ok".into(), err: 0.0, us: None, gbs: None };
-    let ran: Vec<_> = g.kernels.iter().filter(|k| k.status == "generated" && k.entry != "silu_mul" && k.entry != "rmsnorm" && !k.entry.starts_with("attn_decode_"))
-        .map(|k| row(&k.entry)).chain([row("attn_decode (split+combine)")]).collect();
-    let mut checked: BTreeSet<String> = ran.iter().map(|r| r.kernel.clone()).collect();
-    checked.extend(["attn_decode_split".to_string(), "attn_decode_combine".to_string()]);
-    let added = codegen::unchecked_rows(&g, &checked, |name| name != "rmsnorm");
-    let got: Vec<(&str, &str)> = added.iter().map(|r| (r.kernel.as_str(), r.case.as_str())).collect();
-    let order: Vec<&str> = g.kernels.iter().map(|k| k.entry.as_str()).filter(|e| *e == "silu_mul" || *e == "rmsnorm").collect();
-    let want: Vec<(&str, &str)> = order.iter().map(|&e| (e, if e == "rmsnorm" { "generated, but not loaded" } else { "generated, but no check ran" })).collect();
-    assert_eq!(got, want);
-    // Infinite error fails any tolerance, so `verify` counts both and exits non-zero.
-    assert!(added.iter().all(|r| r.err.is_infinite() && r.us.is_none()));
-    assert!(codegen::unchecked_rows(&g, &g.kernels.iter().map(|k| k.entry.clone()).collect(), |_| true).is_empty());
+    let skip = ["silu_mul", "rmsnorm", "attn_decode_split", "attn_decode_combine"];
+    let run = |attention_row: bool| {
+        let mut rows = sparkforge::estimate::Rows::default();
+        for k in g.kernels.iter().filter(|k| k.status == "generated" && !skip.contains(&k.entry.as_str())) {
+            rows.push(row(&k.entry));
+        }
+        if attention_row {
+            rows.push_covering(&["attn_decode_split", "attn_decode_combine"], row("attn_decode (split+combine)"));
+        }
+        rows.finish(&g, |name| name != "rmsnorm")
+    };
+    let why = |e: &str| if e == "rmsnorm" { "generated, but not loaded" } else { "generated, but no check ran" };
+    for attention_row in [false, true] {
+        let all = run(attention_row);
+        let added: Vec<(&str, &str)> = all.iter().filter(|r| r.case != "ok").map(|r| (r.kernel.as_str(), r.case.as_str())).collect();
+        let want: Vec<(&str, &str)> = g.kernels.iter().map(|k| k.entry.as_str())
+            .filter(|e| skip.contains(e) && (!attention_row || !e.starts_with("attn_decode_"))).map(|e| (e, why(e))).collect();
+        assert_eq!(added, want, "attention row pushed: {attention_row}");
+        assert_eq!(added.len(), if attention_row { 2 } else { 4 });
+        // Infinite error fails any tolerance, so `verify` counts each and exits non-zero.
+        assert!(all.iter().filter(|r| r.case != "ok").all(|r| r.err.is_infinite() && r.us.is_none()));
+    }
+    // A row for every generated kernel adds nothing.
+    let mut full = sparkforge::estimate::Rows::default();
+    for k in g.kernels.iter().filter(|k| k.status == "generated") {
+        full.push(row(&k.entry));
+    }
+    assert!(full.finish(&g, |_| true).iter().all(|r| r.case == "ok"));
     // The Qwen3-30B-A3B NVFP4 plan's planned prefill GEMMs need no row.
     let q = codegen::generate(&plans[2]);
     assert!(q.kernels.iter().any(|k| k.entry == "gemm_qkv_proj" && k.status == "planned"));
