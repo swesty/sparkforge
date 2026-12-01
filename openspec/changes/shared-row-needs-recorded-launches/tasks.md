@@ -8,7 +8,9 @@
 
 ## 2. Verification
 
-- [ ] 2.1 GB10: with `attn_decode_combine` found but its launch skipped, Llama 3.1 8B `verify` exits non-zero with no shared row and failing rows naming `attn_decode_split` and `attn_decode_combine`.
-- [ ] 2.2 GB10: the four shipped plans pass with no unchecked kernel: Llama 3.1 8B, Qwen3-30B-A3B BF16, Flash Next NVFP4 and Qwen3-30B-A3B NVFP4.
-- [ ] 2.3 GB10: with the `attn_decode_combine` launch made to fail, Llama 3.1 8B `verify` exits non-zero with an error naming `launching attn_decode_combine`.
-- [ ] 2.4 GB10: with the `attn_decode_combine` launch skipped only in the seq 1000 case, Llama 3.1 8B `verify` exits non-zero with a failing `attn_decode_combine` row for seq 1000 after the earlier cases passed.
+- [x] 2.1 GB10: with `attn_decode_combine` found but its launch skipped, Llama 3.1 8B `verify` exits non-zero with no shared row and failing rows naming `attn_decode_split` and `attn_decode_combine` (at `a886f08`: exit 1, a combine row per case and the split unchecked).
+- [x] 2.2 GB10: the four shipped plans pass with no unchecked kernel: Llama 3.1 8B, Qwen3-30B-A3B BF16, Flash Next NVFP4 and Qwen3-30B-A3B NVFP4 (at `a886f08`: 51, 35, 21 and 30 rows).
+- [x] 2.3 GB10: with the `attn_decode_combine` launch made to fail, Llama 3.1 8B `verify` exits non-zero with an error naming `launching attn_decode_combine` (at `a886f08`: `CUDA_ERROR_INVALID_VALUE`).
+- [x] 2.4 GB10: with the `attn_decode_combine` launch skipped only in the seq 1000 case, Llama 3.1 8B `verify` exits non-zero with a failing `attn_decode_combine` row for seq 1000 after the earlier cases passed (at `a886f08`: exit 1, one check above tolerance).
+
+Runs: (sparkforge-probes `runs/2026-12-01-SHA-919-a886f08-*`).
