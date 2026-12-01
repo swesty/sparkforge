@@ -330,7 +330,64 @@ pub struct ModelSpec {
     pub resolved: Option<crate::modules::ResolvedFormats>,
 }
 
-fn parse_rope_scaling(v: &Option<serde_json::Value>) -> Result<Option<RopeScaling>> {
+// Rejection messages shared by `ModelSpec::from_json` (which stops at the first) and the gap
+// report (`crate::gaps`, which collects them all), so the two always say the same thing.
+pub(crate) const MLA_UNSUPPORTED: &str = "MLA attention (kv_lora_rank, DeepSeek V2/V3 style) is not supported";
+pub(crate) const QUANT_CONFLICT: &str =
+    "config.json declares different quantization_config values at the top level and in text_config; pass --format to override";
+pub(crate) const DENSE_MIXED_UNSUPPORTED: &str =
+    "modelopt MIXED_PRECISION is supported only for qwen4_exp (Qwen3.8 Flash Next) so far; dense planning does not read per-module formats yet. Pass --format to override";
+
+pub(crate) fn kv_heads_error(heads: u32, kv_heads: u32) -> Option<String> {
+    (kv_heads == 0 || !heads.is_multiple_of(kv_heads)).then(|| format!("heads ({heads}) not divisible by kv_heads ({kv_heads})"))
+}
+
+pub(crate) fn partial_rotary_error(f: f64) -> String {
+    format!("partial_rotary_factor {f} is not supported: the generated RoPE rotates the whole head")
+}
+
+pub(crate) fn linear_attention_error(model_type: &str) -> String {
+    format!("hybrid linear-attention model {model_type:?} is not supported (only qwen4_exp, Qwen3.8 Flash Next)")
+}
+
+pub(crate) fn is_qwen4(model_type: &str) -> bool { model_type == "qwen4_exp_text" || model_type == "qwen4_exp" }
+
+pub(crate) fn layer_kind(t: &str) -> Result<LayerKind> {
+    match t {
+        "linear_attention" => Ok(LayerKind::LinearAttention),
+        "full_attention" => Ok(LayerKind::FullAttention),
+        other => bail!("layer type {other:?} is not supported (linear_attention, full_attention)"),
+    }
+}
+
+/// The keys of a flattened config body (see [`text_config`]) that each reader skips: first the
+/// fields every model goes through (`RawConfig`), then the `qwen4_exp` hybrid fields
+/// (`RawHybrid`). Paths are dotted (`mtp.hybrid`). The second element is the dense reader's
+/// error, if it stopped early (a type mismatch ends the walk, so its set may be incomplete).
+pub(crate) fn ignored_paths(body: &serde_json::Value) -> ((BTreeSet<String>, Option<String>), BTreeSet<String>) {
+    fn walk(p: &serde_ignored::Path) -> String {
+        use serde_ignored::Path;
+        match p {
+            Path::Root => String::new(),
+            Path::Seq { parent, index } => format!("{}[{index}]", walk(parent)),
+            Path::Map { parent, key } => match walk(parent) {
+                s if s.is_empty() => key.clone(),
+                s => format!("{s}.{key}"),
+            },
+            // `Option` and newtype wrappers add a level that is not a key in the JSON.
+            Path::Some { parent } | Path::NewtypeStruct { parent } | Path::NewtypeVariant { parent } => walk(parent),
+        }
+    }
+    let mut dense = BTreeSet::new();
+    let err = serde_ignored::deserialize::<_, _, RawConfig>(body, |p| { dense.insert(walk(&p)); })
+        .err().map(|e| e.to_string());
+    let mut hybrid = BTreeSet::new();
+    // Every RawHybrid field is optional, so this walk only fails on a type mismatch.
+    let _ = serde_ignored::deserialize::<_, _, RawHybrid>(body, |p| { hybrid.insert(walk(&p)); });
+    ((dense, err), hybrid)
+}
+
+pub(crate) fn parse_rope_scaling(v: &Option<serde_json::Value>) -> Result<Option<RopeScaling>> {
     let Some(v) = v.as_ref().filter(|v| !v.is_null()) else { return Ok(None) };
     let kind = v.get("rope_type").or_else(|| v.get("type")).and_then(|t| t.as_str()).unwrap_or("default");
     let num = |k: &str| v.get(k).and_then(|x| x.as_f64()).with_context(|| format!("rope_scaling.{k} missing"));
@@ -360,7 +417,7 @@ fn layer_format(module: &str, q: &RawLayerQuant) -> Result<WeightFormat> {
     Ok(fmt)
 }
 
-fn detect_format(q: &Option<serde_json::Value>) -> Result<(WeightFormat, FormatMap)> {
+pub(crate) fn detect_format(q: &Option<serde_json::Value>) -> Result<(WeightFormat, FormatMap)> {
     let Some(q) = q.as_ref().filter(|v| !v.is_null()) else { return Ok((WeightFormat::Bf16, FormatMap::default())) };
     let q: RawQuant = serde_json::from_value(q.clone())
         .context("quantization_config is malformed; pass --format to override")?;
@@ -404,7 +461,7 @@ fn detect_format(q: &Option<serde_json::Value>) -> Result<(WeightFormat, FormatM
 /// Returns the flattened body, plus the top-level `quantization_config` when it differs from a
 /// non-null nested one. That conflict is an error only for format detection, so a format override
 /// can still parse the config; the caller decides.
-fn text_config(v: serde_json::Value) -> Result<(serde_json::Value, Option<serde_json::Value>)> {
+pub(crate) fn text_config(v: serde_json::Value) -> Result<(serde_json::Value, Option<serde_json::Value>)> {
     let serde_json::Value::Object(mut top) = v else { bail!("config.json is not a JSON object") };
     let Some(tc) = top.remove("text_config") else { return Ok((serde_json::Value::Object(top), None)) };
     let serde_json::Value::Object(mut text) = tc else { bail!("text_config is not a JSON object") };
@@ -442,7 +499,7 @@ fn dim(v: Option<u32>, field: &str) -> Result<u32> {
 
 fn parse_hybrid(r: &RawConfig, body: &serde_json::Value, head_dim: u32, partial_rotary: Option<f64>) -> Result<Option<Hybrid>> {
     let model_type = r.model_type.as_deref().unwrap_or("unknown");
-    let qwen4 = model_type == "qwen4_exp_text" || model_type == "qwen4_exp";
+    let qwen4 = is_qwen4(model_type);
     // A qwen4_exp model always takes the hybrid path, even with no linear-attention layers: its
     // HyperConnection, PLE and gated sparse attention exist in every variant, and the dense
     // kernels implement none of them.
@@ -451,14 +508,9 @@ fn parse_hybrid(r: &RawConfig, body: &serde_json::Value, head_dim: u32, partial_
         (None, true) => bail!("qwen4_exp config is missing layer_types"),
         (None, false) => return Ok(None),
     };
-    let schedule = types.iter().map(|t| match t.as_str() {
-        "linear_attention" => Ok(LayerKind::LinearAttention),
-        "full_attention" => Ok(LayerKind::FullAttention),
-        other => bail!("layer type {other:?} is not supported (linear_attention, full_attention)"),
-    }).collect::<Result<Vec<_>>>()?;
+    let schedule = types.iter().map(|t| layer_kind(t)).collect::<Result<Vec<_>>>()?;
     if !qwen4 {
-        ensure!(schedule.iter().all(|&k| k == LayerKind::FullAttention),
-            "hybrid linear-attention model {model_type:?} is not supported (only qwen4_exp, Qwen3.8 Flash Next)");
+        ensure!(schedule.iter().all(|&k| k == LayerKind::FullAttention), "{}", linear_attention_error(model_type));
         return Ok(None);
     }
     ensure!(schedule.len() as u32 == r.num_hidden_layers,
@@ -626,25 +678,24 @@ impl ModelSpec {
     pub fn from_json(text: &str, override_fmt: Option<WeightFormat>) -> Result<Self> {
         let (body, quant_conflict) = text_config(serde_json::from_str(text).context("parsing config.json")?)?;
         if override_fmt.is_none() {
-            ensure!(quant_conflict.is_none(),
-                "config.json declares different quantization_config values at the top level and in text_config; pass --format to override");
+            ensure!(quant_conflict.is_none(), QUANT_CONFLICT);
         }
         let r: RawConfig = serde_json::from_value(body.clone()).context("parsing config.json")?;
         let kv_heads = r.num_key_value_heads.unwrap_or(r.num_attention_heads);
-        let head_dim = r.head_dim.unwrap_or(r.hidden_size / r.num_attention_heads);
         if r.kv_lora_rank.is_some() {
-            bail!("MLA attention (kv_lora_rank, DeepSeek V2/V3 style) is not supported");
+            bail!(MLA_UNSUPPORTED);
         }
-        if r.num_attention_heads % kv_heads != 0 {
-            bail!("heads ({}) not divisible by kv_heads ({})", r.num_attention_heads, kv_heads);
+        if let Some(e) = kv_heads_error(r.num_attention_heads, kv_heads) {
+            bail!(e);
         }
+        let head_dim = r.head_dim.unwrap_or(r.hidden_size / r.num_attention_heads);
         let rp = r.rope_parameters.as_ref();
         let partial_rotary = r.partial_rotary_factor
             .or_else(|| rp.and_then(|p| p.get("partial_rotary_factor")).and_then(|x| x.as_f64()));
         let hybrid = parse_hybrid(&r, &body, head_dim, partial_rotary)?;
         if hybrid.is_none() {
             if let Some(f) = partial_rotary.filter(|&f| f != 1.0) {
-                bail!("partial_rotary_factor {f} is not supported: the generated RoPE rotates the whole head");
+                bail!(partial_rotary_error(f));
             }
         }
         let moe = match (r.num_experts, r.num_experts_per_tok) {
@@ -682,8 +733,7 @@ impl ModelSpec {
         }
         // Only the hybrid planner reads per-module formats; a dense plan would treat every listed
         // module as the default format, so a dense mixed-precision checkpoint is rejected.
-        ensure!(formats.is_empty() || hybrid.is_some(),
-            "modelopt MIXED_PRECISION is supported only for qwen4_exp (Qwen3.8 Flash Next) so far; dense planning does not read per-module formats yet. Pass --format to override");
+        ensure!(formats.is_empty() || hybrid.is_some(), DENSE_MIXED_UNSUPPORTED);
         let arch = r.architectures.first().cloned().unwrap_or_else(|| "unknown".into());
         let rope_theta = r.rope_theta
             .or_else(|| rp.and_then(|p| p.get("rope_theta")).and_then(|x| x.as_f64()))

@@ -95,6 +95,7 @@ cargo build --release
 ./target/release/sparkforge plan configs/qwen3-30b-a3b.json --format nvfp4 --ctx 65536
 ./target/release/sparkforge plan configs/qwen3.8-flash-next-nvfp4.json   # hybrid: 34 op classes, 7.34 GB/token
 ./target/release/sparkforge emit /path/to/model/config.json --out build  # -> build/<hash>/{model.cu,gemm_tiles.cuh,plan.json,manifest.json}
+./target/release/sparkforge gaps configs/inkling-2-mini.json --json gaps.json   # every reason it can't be planned + every key the parser doesn't read
 cargo test
 
 # On a Spark:
@@ -131,6 +132,11 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`, SHA-747),
   q/k/v projection bias (Qwen2, `attention_bias: true`).
 - Ignored today: sliding-window attention (Mistral v0.1) and DeepSeek-style dense-first layers.
+- `sparkforge gaps <config>` lists all of the above for one config instead of stopping at the first, plus every
+  config key the parser doesn't read (apart from a short list of decode-neutral keys such as token ids and
+  training-only settings), a model family no shipped config covers, and the vision tower as out of scope. The dense
+  path accepts any `model_type`, so a model like Inkling 2 Mini parses today with its sliding windows, softcaps and
+  looped layers ignored; `gaps` is how that shows up. `--json` writes the report for the onboarding harness.
 
 ## Roadmap
 

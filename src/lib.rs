@@ -17,6 +17,7 @@ pub mod hc;
 pub mod gdn;
 pub mod estimate;
 pub mod engine;
+pub mod gaps;
 pub mod load_plan;
 #[cfg(target_os = "linux")]
 mod ple_io;

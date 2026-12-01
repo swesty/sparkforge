@@ -47,6 +47,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// List every reason a config.json can't be planned and every key the parser doesn't read.
+    Gaps {
+        /// Path to a Hugging Face config.json
+        config: PathBuf,
+        /// Also write the report as JSON to this path
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
     /// Write specialized CUDA source + manifest.json into --out.
     Emit {
         #[command(flatten)]
@@ -555,6 +563,22 @@ fn main() -> Result<()> {
         Cmd::Plan { c, json } => {
             let p = build(&c)?;
             if json { println!("{}", serde_json::to_string_pretty(&p)?) } else { print_plan(&p) }
+        }
+        Cmd::Gaps { config, json } => {
+            let r = sparkforge::gaps::report(&std::fs::read_to_string(&config)?)?;
+            println!("{}: family {:?} ({}), {}", config.display(), r.family,
+                if r.supported_family { "supported" } else { "not supported" },
+                if r.parses { "parses" } else { "does not parse" });
+            for g in &r.gaps {
+                let v = g.value.to_string();
+                let v = if v.chars().count() > 60 { format!("{}...", v.chars().take(57).collect::<String>()) } else { v };
+                println!("  {:<14} {} = {v}: {}", g.kind.as_str(), if g.path.is_empty() { "(config)" } else { &g.path }, g.reason);
+            }
+            if r.gaps.is_empty() { println!("  no gaps"); }
+            if !r.unread_complete { println!("  (the parser stopped at a type mismatch, so later keys were not checked for being read)"); }
+            if let Some(p) = json {
+                std::fs::write(&p, serde_json::to_string_pretty(&r)? + "\n")?;
+            }
         }
         Cmd::Emit { c, out } => {
             let p = build(&c)?;
