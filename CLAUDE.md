@@ -15,6 +15,28 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
   passes on a GB10, with the host, CUDA version and numbers recorded in the PR. CI runs only
   `cargo test` and `cargo check --features cuda` (it has no GPU).
 
+## Experiment inputs and GB10 runs (sparkforge-probes)
+
+- **Where they live:** a separate private repo, `sparkforge-probes`: Gitea
+  `gitea.swesty.net/swesty/sparkforge-probes` (primary) and `github.com/swesty/sparkforge-probes`
+  (mirror), cloned at `~/Developer/experiments/sparkforge-probes` on m5. Each ticket gets a
+  `SHA-<n>-<slug>/` directory, and each experiment has a README naming the command, the host and
+  the PR.
+- **Inputs:** a hand-written script, standalone `.cu` prototype, patch or small data file that runs
+  on spark-5 or produces a number for a PR goes there from the start, not in a session scratchpad
+  (files under `/private/tmp` disappear after about 3 days). Commit and push it before the PR cites
+  it. Don't keep outputs that can be rebuilt: `target/`, cubins, `emit/` directories, nsys `.sqlite`
+  exports.
+- **Runs:** save a run whenever a number goes into a PR or a profile informs a design choice, using
+  `tools/save-run.sh <ticket> <label> -- verify <config> --bench` from a sparkforge checkout
+  (`PROFILE=nsys` or `PROFILE=ncu` keeps the report, in Git LFS). It records the command, output,
+  commit, environment and a source hash for each side under `runs/`. If the hashes differ, the
+  spark-5 build was not this tree. Cite the run directory in the PR, and add the headline numbers to
+  `runs/progression.md` after the merge.
+- **Deleting:** before removing anything under spark-5 `~/experiments`, check that every
+  hand-written file in it has a checksum-matched copy in sparkforge-probes, and get an explicit
+  go-ahead naming the directories.
+
 ## Source of truth
 
 - **OpenSpec owns the durable spec.** `openspec/specs/` is the source of truth for what
