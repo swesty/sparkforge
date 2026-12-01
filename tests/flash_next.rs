@@ -1535,3 +1535,37 @@ fn flash_next_attention_reads_selected_fp8_rows_on_gb10() {
         assert!(row[1..].iter().all(|&x| x == 0));
     }
 }
+
+/// Kernels that load weights or constants before their wait, so the loads overlap the previous
+/// kernel. Each one has been checked to read no step data and write nothing global before the
+/// wait; any other kernel's body must start with it.
+const PDL_PREFETCH: &[&str] = &[];
+
+#[test]
+fn every_flash_next_decode_launch_waits_for_its_predecessor_first() {
+    use sparkforge::engine::program::DecodeProgram;
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    let src = &generated.files.iter().find(|(name, _)| name == "model.cu").unwrap().1;
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    // The sampled schedule adds the two temperature kernels to the greedy one.
+    let bound = program.bind_with_sampling(&generated, true).unwrap();
+    for launch in bound.launches.iter().chain(&program.bind(&generated).unwrap().launches) {
+        let entry = launch.kernel.entry.as_str();
+        assert!(launch.pdl, "{entry} is captured without a programmatic edge");
+        let body = codegen::kernel_body(src, entry).unwrap_or_else(|| panic!("no body for {entry}"));
+        let before = &body[1..body.find("pdl_").unwrap_or_else(|| panic!("{entry} never waits"))];
+        assert!(PDL_PREFETCH.contains(&entry) || before.trim().is_empty(),
+            "{entry} runs code before its wait: {}", before.trim());
+    }
+    assert!(generated.pdl.iter().all(|entry| generated.kernels.iter().any(|k| &k.entry == entry && k.status == "generated")));
+}
+
+#[test]
+fn kernel_body_spans_the_braces_of_the_named_kernel_only() {
+    let src = "x\nextern \"C\" __global__ void\nk(int* p) {\n  if (p) { *p = 1; }\n}\n__device__ int k2(int a) { return a; }\nextern \"C\" __global__ void\nk2(int* p) {\n  pdl_wait();\n}\n";
+    assert_eq!(codegen::kernel_body(src, "k"), Some("{\n  if (p) { *p = 1; }\n}"));
+    // The device function k2 is not a kernel; the kernel after it is.
+    assert_eq!(codegen::kernel_body(src, "k2"), Some("{\n  pdl_wait();\n}"));
+    assert_eq!(codegen::kernel_body(src, "missing"), None);
+}

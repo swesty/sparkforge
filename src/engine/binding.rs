@@ -55,6 +55,9 @@ pub struct Launch<'a> {
     pub kernel: &'a KernelEntry,
     /// One device pointer per argument, in manifest order.
     pub args: Vec<Buffer>,
+    /// The kernel waits for its predecessor before touching step data (`Generated::pdl`), so the
+    /// graph may capture it behind a programmatic edge.
+    pub pdl: bool,
 }
 
 #[derive(Debug, Default)]
@@ -118,6 +121,7 @@ impl DecodeProgram<'_> {
                 stage,
                 kernel,
                 args: args.iter().map(|&(_, buffer)| buffer).collect(),
+                pdl: generated.pdl.iter().any(|name| name == entry),
             });
             Ok(())
         };

@@ -165,6 +165,10 @@ enum Cmd {
         /// environment as JSON to this path
         #[arg(long)]
         json: Option<PathBuf>,
+        /// Flash Next: capture the decode graph with plain edges only, so no kernel starts before
+        /// the previous one finishes (programmatic dependent launch off)
+        #[arg(long)]
+        no_pdl: bool,
     },
 }
 
@@ -193,9 +197,10 @@ struct Sampling {
 }
 
 #[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
 fn generate_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, prompt: &[u32], steps: usize,
-    tokenizer: Option<&std::path::Path>, cuda_include: &str, sampling: Sampling,
+    tokenizer: Option<&std::path::Path>, cuda_include: &str, sampling: Sampling, pdl: bool,
 ) -> Result<()> {
     use sparkforge::engine::{binding::Buffer, graph::DecodeGraph, memory::DecodeMemory,
         ple::PleHash, program::DecodeProgram};
@@ -239,7 +244,8 @@ fn generate_flash_next(
     let device = memory.allocate(&stream, checkpoint, &admission)?;
     drop(admission);
     // The binder and arena use the same manifest, exact checkpoint, and address layout.
-    let mut graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device)? };
+    let mut graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device, pdl)? };
+    println!("PDL: {} of {} launches behind programmatic edges", graph.programmatic_edges(), bound.launches.len());
     graph.write_header("position", &0u32.to_le_bytes())?;
     if let Some(seed) = seed {
         // The arena initializes the RNG offset to zero. Forced prompt replays leave it there.
@@ -299,7 +305,7 @@ fn generate_flash_next(
 
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>) -> Result<()> {
+fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
@@ -312,8 +318,9 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     if spec.hybrid.is_some() {
         anyhow::ensure!(check == 0 && bench_ctx.is_empty() && bench_prefill.is_empty(),
             "Flash Next generation currently supports text decode without reference checks or benchmark sweeps");
-        return generate_flash_next(&spec, &ck, prompt, steps, tokenizer, cuda_include, sampling);
+        return generate_flash_next(&spec, &ck, prompt, steps, tokenizer, cuda_include, sampling, pdl);
     }
+    anyhow::ensure!(pdl, "--no-pdl applies to Flash Next decode graphs");
     anyhow::ensure!(sampling.temperature == 0.0, "temperature sampling requires a Flash Next checkpoint");
     sparkforge::reference::require_dense(&spec)?;
     let p = checkpoint_plan(&spec);
@@ -832,8 +839,8 @@ fn main() -> Result<()> {
             drop(admission);
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json } => {
-            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref())?;
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json, no_pdl } => {
+            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl)?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, seed, json } => {
