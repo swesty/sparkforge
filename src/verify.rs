@@ -122,7 +122,7 @@ struct Ctx<'a> {
     rng: Rng,
     /// The result rows and the kernel entries they cover.
     rows: crate::estimate::Rows,
-    /// The kernels launched since the last shared row: each launch of a kernel a shared row covers
+    /// The kernels launched in the open shared-row case: each launch of a kernel a shared row covers
     /// records its entry here. A reference, so a check's launch closures copy it without borrowing
     /// the `Ctx`.
     launches: &'a crate::estimate::Launches,
@@ -149,13 +149,12 @@ impl Ctx<'_> {
         self.rows.push(Row { kernel: kernel.into(), case, err, us, gbs });
     }
 
-    /// Pushes a row for the kernels in `names` ([`crate::estimate::Rows::push_launched`]), with the
-    /// launches recorded since the last shared row as evidence. A kernel the check looked up but
-    /// never launched (or never recorded launching) is not in it, so the row is dropped and every
-    /// kernel in `names` fails at the end.
-    fn push_shared(&mut self, names: &[&str], kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
+    /// Ends a shared-row case with its row ([`crate::estimate::Case::push`]), with the launches
+    /// recorded since the case opened as evidence. A kernel the check looked up but never launched
+    /// (or never recorded launching) is not in it, so the row is dropped and that kernel fails.
+    fn push_case(&mut self, c: crate::estimate::Case<'_>, case: String, err: f64, us: Option<f64>, bytes: f64) {
         let gbs = us.map(|t| bytes / (t * 1e3));
-        self.rows.push_launched(names, self.launches, Row { kernel: kernel.into(), case, err, us, gbs });
+        c.push(&mut self.rows, case, err, us, gbs);
     }
 
     fn rmsnorm(&mut self) -> Result<()> {
@@ -277,7 +276,7 @@ impl Ctx<'_> {
         lens.dedup();
         for len in lens {
             // Each sequence length is its own case: its row needs its own launches.
-            let _case = log.case();
+            let row_case = log.case(&["attn_decode_split", "attn_decode_combine"], "attn_decode (split+combine)", &format!("seq {len}"));
             // seq_len = *pos + 1: the kernel attends over positions 0..=pos.
             let l32 = s.memcpy_stod(&[len as i32 - 1])?;
             let run = |ml: &mut cudarc::driver::CudaSlice<f32>, acc: &mut cudarc::driver::CudaSlice<f32>, out: &mut cudarc::driver::CudaSlice<u16>| -> Result<()> {
@@ -308,7 +307,7 @@ impl Ctx<'_> {
             let us = if self.o.bench && len == ctx {
                 Some(time_us(&s, 50, |_| run(&mut ml, &mut acc, &mut out))?)
             } else { None };
-            self.push_shared(&["attn_decode_split", "attn_decode_combine"], "attn_decode (split+combine)", format!("seq {len}, {kvh}x{splits} CTAs"), err, us, (2 * len * kvh * hd * 2) as f64);
+            self.push_case(row_case, format!("seq {len}, {kvh}x{splits} CTAs"), err, us, (2 * len * kvh * hd * 2) as f64);
         }
         Ok(())
     }
@@ -2077,7 +2076,7 @@ impl Ctx<'_> {
         match l.path {
             MoePath::Bf16Fused => {
                 let (Some((kg, fg)), Some((kd, fd))) = (kernel(self.g, self.e, "moe_gate_up"), kernel(self.g, self.e, "moe_down")) else { return Ok(()) };
-                let _case = log.case();
+                let row_case = log.case(&["moe_gate_up", "moe_down"], "moe layer", "BF16 fused");
                 let (gu_len, d_len) = (2 * inter * h, h * inter);
                 let ws = topk * (gu_len + d_len) * 2 + e * h * 2;
                 let (sets, routers, dram) = rotation(ws)?;
@@ -2157,7 +2156,7 @@ impl Ctx<'_> {
                     ty[0] == f2bf(0.125) && ty[1..].iter().all(|&v| v == 0)
                 };
                 let flag = if topk < 2 || inter < 16 { "slot order not checked (one slot)" } else if order_ok { "slot dots reduced before the combine" } else { "SLOT PARTIALS MIXED BEFORE THE WARP REDUCE" };
-                self.push_shared(&["moe_gate_up", "moe_down"], "moe layer", format!("BF16 fused, experts {gids:?}{tie}: act {ea:.1e}, out {ey:.1e}, {flag}, 3 launches{note}"), if order_ok && bad.is_none() && timed_ok { ea.max(ey) } else { f64::INFINITY }, us, ws as f64);
+                self.push_case(row_case, format!("BF16 fused, experts {gids:?}{tie}: act {ea:.1e}, out {ey:.1e}, {flag}, 3 launches{note}"), if order_ok && bad.is_none() && timed_ok { ea.max(ey) } else { f64::INFINITY }, us, ws as f64);
             }
             MoePath::Composed | MoePath::MixedFused => {
                 use crate::{fp4, mx8};
@@ -2169,7 +2168,7 @@ impl Ctx<'_> {
                 let found: Vec<_> = names.iter().map(|n| kernel(self.g, self.e, n)).collect();
                 if found.iter().any(|k| k.is_none()) { return Ok(()); }
                 let k: Vec<_> = found.into_iter().map(|k| k.expect("checked")).collect();
-                let _case = log.case();
+                let row_case = log.case(names, "moe layer", if l.path == MoePath::Composed { "composed" } else { "F9 mixed" });
                 let fp = |n: &str| self.p.gemv.iter().find(|g| g.linear == n).and_then(|g| g.fp4.clone()).expect("planned");
                 let (f1, f2) = (fp("expert_gate_up"), fp("expert_down"));
                 let mut frng = fp4::Rng(self.rng.next_u64() | 1);
@@ -2455,7 +2454,7 @@ impl Ctx<'_> {
                         else if !off_written { "ROUTED-ONLY OUTPUT NOT WRITTEN" } else if !silu_ok { "SILU TAIL LOST" } else if !small_ok { "SHARED SILU OPERAND NARROWED" }
                         else if !range_ok { "SHARED ROW RANGE LOST" } else if !cancel_ok { "SHARED ROW PRECISION LOST" } else if !zero_ok { "ZERO GATE READ THE SHARED ROW" }
                         else { "repeat bitwise, counters reset" };
-                    self.push_shared(names, "moe layer", format!("F9 mixed, experts {gids:?}{tie}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), \
+                    self.push_case(row_case, format!("F9 mixed, experts {gids:?}{tie}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), \
                         tails silu(-96) x 2^20 {:.3e} (f64 {want:.3e}), shared silu {:e} {:e}, 0.5 x 2^128 -> {:e}, residuals {:e} {:e}, gate 0 x inf -> {:e} {:e}, {flags}, 3 launches \
                         (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits){note}", silu_worst, bf2f(shared_small[0].0), bf2f(shared_small[1].0), bf2f(tout[0]), bf2f(tout[1]), bf2f(tout[2]),
                         bf2f(zout[1]), bf2f(zout[2]), f.gu_routed_ctas, f.gu_shared_ctas, f.gu_splits, f.dn_routed_ctas, f.dn_shared_ctas, f.dn_splits),
@@ -2551,7 +2550,7 @@ impl Ctx<'_> {
                     }
                     note += &rerun(bad);
                 }
-                self.push_shared(names, "moe layer", format!("composed, experts {gids:?}{tie}: gate/up {eg:.1e}, act {ea:.1e}, down {ed:.1e}, out {eo:.1e} (gate {sig:.2}), 7 launches{note}"),
+                self.push_case(row_case, format!("composed, experts {gids:?}{tie}: gate/up {eg:.1e}, act {ea:.1e}, down {ed:.1e}, out {eo:.1e} (gate {sig:.2}), 7 launches{note}"),
                     if bad.is_none() && timed_ok { eg.max(ea).max(ed).max(eo) } else { f64::INFINITY }, us, ws as f64);
             }
         }
@@ -2692,7 +2691,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.prefill_step().context("prefill step")?;
     // A check whose kernel lookup fails returns without a row, so a generated kernel that is not
     // loaded, or whose check no longer runs, fails here instead of dropping out of the table.
-    Ok(c.rows.finish(g, |name| e.func(name).is_some()))
+    Ok(c.rows.finish(&launches, g, |name| e.func(name).is_some()))
 }
 
 /// One `verify-weights` result row.
