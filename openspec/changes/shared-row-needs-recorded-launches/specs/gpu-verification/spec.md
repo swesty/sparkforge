@@ -2,7 +2,7 @@
 
 ### Requirement: Every generated kernel is checked or fails verification
 
-After every check has run, `verify` SHALL add a failing row for each kernel with manifest status `generated` that no check covered, naming it and saying whether the engine loaded it. A row covers the kernel it is named for. A row named for several kernels SHALL cover only kernels whose successful launches were recorded since the previous such row, and SHALL NOT be pushed unless all of them were. A `planned` kernel SHALL NOT need a row.
+After every check has run, `verify` SHALL add a failing row for each kernel with manifest status `generated` that no check covered, naming it and saying whether the engine loaded it. A row covers the kernel it is named for. A row named for several kernels SHALL be pushed only when each has a successful launch recorded since the previous such row; otherwise each kernel without one SHALL get a failing row. A `planned` kernel SHALL NOT need a row.
 
 #### Scenario: A check returns without a row
 - **WHEN** a generated kernel's lookup fails, or its check no longer pushes a row
@@ -25,8 +25,16 @@ After every check has run, `verify` SHALL add a failing row for each kernel with
 - **THEN** no `attn_decode (split+combine)` row is pushed, `attn_decode_combine` gets a failing row naming it, and `verify` exits non-zero
 
 #### Scenario: A shared row's kernel is found but not launched
-- **WHEN** both decode attention kernels are found and the check launches `attn_decode_split` but never launches `attn_decode_combine`, or its launch fails
+- **WHEN** both decode attention kernels are found and the check launches `attn_decode_split` but never launches `attn_decode_combine`
 - **THEN** no `attn_decode (split+combine)` row is pushed, `attn_decode_combine` gets a failing row naming it, and `verify` exits non-zero
+
+#### Scenario: A later case of a shared row lacks a launch
+- **WHEN** one decode attention case launches both kernels and pushes its row, and a later case launches only `attn_decode_split`
+- **THEN** the later case's row is not pushed, `attn_decode_combine` gets a failing row for that case although the earlier row covered it, and `verify` exits non-zero
+
+#### Scenario: A shared row's launch returns an error
+- **WHEN** the launch of a kernel a shared row covers returns an error
+- **THEN** `verify` stops with an error naming that kernel and exits non-zero
 
 #### Scenario: A shared row's label matches a kernel's name
 - **WHEN** a shared row is labelled with a generated kernel's name that is not among the kernels it was pushed for

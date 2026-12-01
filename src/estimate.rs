@@ -57,12 +57,18 @@ impl Rows {
     }
 
     /// Appends `row`, a row for every kernel in `names`, and covers exactly those kernels, only if
-    /// the check launched all of them (`launched`). Otherwise the row is dropped and this returns
-    /// false, so every kernel in `names` gets a failing row from [`Rows::finish`]. A kernel whose
-    /// lookup failed cannot have been launched. The row's own label covers nothing, even if it
-    /// matches a kernel's name.
+    /// the check launched all of them (`launched`). Otherwise the row is dropped, each kernel in
+    /// `names` that was not launched gets a failing row here (so an earlier row covering it does not
+    /// hide this case), the launched ones fail in [`Rows::finish`] unless another row covers them,
+    /// and this returns false. A kernel whose lookup failed cannot have been launched. The row's own
+    /// label covers nothing, even if it matches a kernel's name.
     pub fn push_shared(&mut self, names: &[&str], launched: &[&str], row: Row) -> bool {
-        if !names.iter().all(|n| launched.contains(n)) {
+        let missing: Vec<&str> = names.iter().copied().filter(|n| !launched.contains(n)).collect();
+        if !missing.is_empty() {
+            for name in missing {
+                let case = format!("no recorded launch for the {} row ({})", row.kernel, row.case);
+                self.push(Row { kernel: name.into(), case, err: f64::INFINITY, us: None, gbs: None });
+            }
             return false;
         }
         self.checked.extend(names.iter().map(|e| e.to_string()));

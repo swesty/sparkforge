@@ -135,6 +135,13 @@ fn kernel<'a>(g: &'a Generated, e: &'a Engine, entry: &str) -> Option<(&'a Kerne
     Some((k, e.func(entry)?))
 }
 
+/// Records `k` as launched when `launch` succeeded ([`crate::estimate::Launches::record`]). A launch
+/// error stops `verify` with an error naming the kernel, as every other launch error does, rather
+/// than becoming a row.
+fn launched<T>(log: &crate::estimate::Launches, k: &KernelEntry, launch: std::result::Result<T, cudarc::driver::DriverError>) -> Result<T> {
+    log.record(&k.entry, launch).with_context(|| format!("launching {}", k.entry))
+}
+
 impl Ctx<'_> {
 
     fn push(&mut self, kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
@@ -273,9 +280,9 @@ impl Ctx<'_> {
             let l32 = s.memcpy_stod(&[len as i32 - 1])?;
             let run = |ml: &mut cudarc::driver::CudaSlice<f32>, acc: &mut cudarc::driver::CudaSlice<f32>, out: &mut cudarc::driver::CudaSlice<u16>| -> Result<()> {
                 unsafe {
-                    log.record(&ks.entry, s.launch_builder(fs).arg(&dq).arg(&dk).arg(&dv).arg(&mut *ml).arg(&mut *acc).arg(&l32).arg(&scale)
+                    launched(log, ks, s.launch_builder(fs).arg(&dq).arg(&dk).arg(&dv).arg(&mut *ml).arg(&mut *acc).arg(&l32).arg(&scale)
                         .launch(cfg(ks.grid, ks.block, ks.dyn_smem)))?;
-                    log.record(&kc.entry, s.launch_builder(fc).arg(&*ml).arg(&*acc).arg(&mut *out).launch(cfg(kc.grid, kc.block, 0)))?;
+                    launched(log, kc, s.launch_builder(fc).arg(&*ml).arg(&*acc).arg(&mut *out).launch(cfg(kc.grid, kc.block, 0)))?;
                 }
                 Ok(())
             };
@@ -2086,8 +2093,8 @@ impl Ctx<'_> {
                                  weights: &mut cudarc::driver::CudaSlice<f32>, act: &mut cudarc::driver::CudaSlice<u16>, y: &mut cudarc::driver::CudaSlice<u16>| -> Result<()> {
                     route(&routers[c], logits, counter, ids, weights)?;
                     unsafe {
-                        log.record(&kg.entry, s.launch_builder(fg).arg(&wgu).arg(&*ids).arg(&dx).arg(&mut *act).launch(cfg(kg.grid, kg.block, kg.dyn_smem)))?;
-                        log.record(&kd.entry, s.launch_builder(fd).arg(&wd).arg(&*ids).arg(&*weights).arg(&*act).arg(&mut *y).launch(cfg(kd.grid, kd.block, kd.dyn_smem)))?;
+                        launched(log, kg, s.launch_builder(fg).arg(&wgu).arg(&*ids).arg(&dx).arg(&mut *act).launch(cfg(kg.grid, kg.block, kg.dyn_smem)))?;
+                        launched(log, kd, s.launch_builder(fd).arg(&wd).arg(&*ids).arg(&*weights).arg(&*act).arg(&mut *y).launch(cfg(kd.grid, kd.block, kd.dyn_smem)))?;
                     }
                     Ok(())
                 };
@@ -2142,7 +2149,7 @@ impl Ctx<'_> {
                     (tw8[0], tw8[1]) = (1.0, 1.0);
                     let (dtw, dta, dti, dtw8) = (s.memcpy_stod(&tw)?, s.memcpy_stod(&ta)?, s.memcpy_stod(&tids)?, s.memcpy_stod(&tw8)?);
                     let mut ty = s.memcpy_stod(&vec![0xffffu16; h])?;
-                    unsafe { log.record(&kd.entry, s.launch_builder(fd).arg(&dtw).arg(&dti).arg(&dtw8).arg(&dta).arg(&mut ty).launch(cfg(kd.grid, kd.block, kd.dyn_smem)))? };
+                    unsafe { launched(log, kd, s.launch_builder(fd).arg(&dtw).arg(&dti).arg(&dtw8).arg(&dta).arg(&mut ty).launch(cfg(kd.grid, kd.block, kd.dyn_smem)))? };
                     let ty = s.memcpy_dtov(&ty)?;
                     ty[0] == f2bf(0.125) && ty[1..].iter().all(|&v| v == 0)
                 };
@@ -2215,7 +2222,7 @@ impl Ctx<'_> {
                                    part: &mut CudaSlice<u8>, cnt: &mut CudaSlice<u32>| -> Result<()> {
                         let ka = &k[0];
                         unsafe {
-                            log.record(&ka.0.entry, s.launch_builder(ka.1).arg(r.0).arg(r.1).arg(r.2).arg(ids).arg(x).arg(sh.0).arg(sh.1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
+                            launched(log, ka.0, s.launch_builder(ka.1).arg(r.0).arg(r.1).arg(r.2).arg(ids).arg(x).arg(sh.0).arg(sh.1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
                                 .arg(&mut *part).arg(&mut *cnt).launch(cfg(ka.0.grid, ka.0.block, ka.0.dyn_smem)))?;
                         }
                         Ok(())
@@ -2224,7 +2231,7 @@ impl Ctx<'_> {
                                 out: &mut CudaSlice<u16>, part: &mut CudaSlice<u8>, cnt: &mut CudaSlice<u32>| -> Result<()> {
                         let kb = &k[1];
                         unsafe {
-                            log.record(&kb.0.entry, s.launch_builder(kb.1).arg(r.0).arg(r.1).arg(r.2).arg(ids).arg(weights).arg(act).arg(sh.0).arg(sh.1).arg(sg)
+                            launched(log, kb.0, s.launch_builder(kb.1).arg(r.0).arg(r.1).arg(r.2).arg(ids).arg(weights).arg(act).arg(sh.0).arg(sh.1).arg(sg)
                                 .arg(&mut *out).arg(&mut *part).arg(&mut *cnt).launch(cfg(kb.0.grid, kb.0.block, kb.0.dyn_smem)))?;
                         }
                         Ok(())
@@ -2461,21 +2468,21 @@ impl Ctx<'_> {
                     route(&routers[c], &mut b.logits, &mut b.counter, &mut b.ids, &mut b.weights)?;
                     let (kg, kd, ksg, ksd, ks, kc) = (&k[0], &k[1], &k[2], &k[3], &k[4], &k[5]);
                     unsafe {
-                        log.record(&kg.0.entry, s.launch_builder(kg.1).arg(&w1).arg(&sf1).arg(&gs1).arg(&b.ids).arg(&dx).arg(&mut b.gu).arg(&mut b.part1).arg(&mut b.cnt1)
+                        launched(log, kg.0, s.launch_builder(kg.1).arg(&w1).arg(&sf1).arg(&gs1).arg(&b.ids).arg(&dx).arg(&mut b.gu).arg(&mut b.part1).arg(&mut b.cnt1)
                             .launch(cfg(kg.0.grid, kg.0.block, kg.0.dyn_smem)))?;
                         {
                             let mut shared_gu = b.gu.slice_mut(topk * 2 * inter..);
-                            log.record(&ksg.0.entry, s.launch_builder(ksg.1).arg(mw1).arg(ms1).arg(&dx).arg(&mut shared_gu).launch(cfg(ksg.0.grid, ksg.0.block, ksg.0.dyn_smem)))?;
+                            launched(log, ksg.0, s.launch_builder(ksg.1).arg(mw1).arg(ms1).arg(&dx).arg(&mut shared_gu).launch(cfg(ksg.0.grid, ksg.0.block, ksg.0.dyn_smem)))?;
                         }
-                        log.record(&ks.0.entry, s.launch_builder(ks.1).arg(&b.gu).arg(&mut b.act).launch(cfg(ks.0.grid, ks.0.block, 0)))?;
-                        log.record(&kd.0.entry, s.launch_builder(kd.1).arg(&w2).arg(&sf2).arg(&gs2).arg(&b.ids).arg(&b.act).arg(&mut b.dn).arg(&mut b.part2).arg(&mut b.cnt2)
+                        launched(log, ks.0, s.launch_builder(ks.1).arg(&b.gu).arg(&mut b.act).launch(cfg(ks.0.grid, ks.0.block, 0)))?;
+                        launched(log, kd.0, s.launch_builder(kd.1).arg(&w2).arg(&sf2).arg(&gs2).arg(&b.ids).arg(&b.act).arg(&mut b.dn).arg(&mut b.part2).arg(&mut b.cnt2)
                             .launch(cfg(kd.0.grid, kd.0.block, kd.0.dyn_smem)))?;
                         {
                             let shared_act = b.act.slice(topk * inter..);
                             let mut shared_dn = b.dn.slice_mut(topk * h..);
-                            log.record(&ksd.0.entry, s.launch_builder(ksd.1).arg(mw2).arg(ms2).arg(&shared_act).arg(&mut shared_dn).launch(cfg(ksd.0.grid, ksd.0.block, ksd.0.dyn_smem)))?;
+                            launched(log, ksd.0, s.launch_builder(ksd.1).arg(mw2).arg(ms2).arg(&shared_act).arg(&mut shared_dn).launch(cfg(ksd.0.grid, ksd.0.block, ksd.0.dyn_smem)))?;
                         }
-                        log.record(&kc.0.entry, s.launch_builder(kc.1).arg(&b.dn).arg(&b.weights).arg(&dx).arg(&dgate).arg(&mut b.out).launch(cfg(kc.0.grid, kc.0.block, 0)))?;
+                        launched(log, kc.0, s.launch_builder(kc.1).arg(&b.dn).arg(&b.weights).arg(&dx).arg(&dgate).arg(&mut b.out).launch(cfg(kc.0.grid, kc.0.block, 0)))?;
                     }
                     Ok(())
                 };

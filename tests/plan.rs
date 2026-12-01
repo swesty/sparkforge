@@ -632,7 +632,8 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     }
     // A shared row needs every kernel it names launched (codex-review fp:5961adc4f2d6,
     // fp:4937115d9d90): with only the split launched (here, the combine lookup failed), the row is
-    // dropped, and both kernels get failing rows, so `verify` exits non-zero.
+    // dropped, the combine gets a failing row naming the dropped row, and the split, with no other
+    // row, fails at the end, so `verify` exits non-zero.
     let mut partial = sparkforge::estimate::Rows::default();
     for k in g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_")) {
         partial.push(row(&k.entry));
@@ -641,7 +642,7 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     let out = partial.finish(&g, |_| true);
     assert!(!out.iter().any(|r| r.kernel == "attn_decode (split+combine)"), "no shared row after a partial lookup");
     let failing: Vec<(&str, &str)> = out.iter().filter(|r| r.case != "ok").map(|r| (r.kernel.as_str(), r.case.as_str())).collect();
-    assert_eq!(failing, vec![("attn_decode_split", "generated, but no check ran"), ("attn_decode_combine", "generated, but no check ran")]);
+    assert_eq!(failing, vec![("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (ok)"), ("attn_decode_split", "generated, but no check ran")]);
     assert!(out.iter().filter(|r| r.case != "ok").all(|r| r.err.is_infinite()));
     // Launches are the evidence, not lookups (codex-review fp:b14f1aba3bdc, fp:a9ceec961f9a): both
     // attention kernels are generated and found, but only the split's launch is recorded (the
@@ -663,13 +664,33 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     };
     let (pushed, failing) = attention(&launches, Err("launch failed"));
     assert!(!pushed, "a found kernel whose launch failed is not covered");
-    assert_eq!(failing, vec!["attn_decode_split".to_string(), "attn_decode_combine".to_string()]);
+    assert_eq!(failing, vec!["attn_decode_combine".to_string(), "attn_decode_split".to_string()]);
     let (pushed, failing) = attention(&launches, Ok(()));
     assert!(pushed && failing.is_empty(), "both launches recorded: {failing:?}");
     // Each shared row takes the record: a second row with no launches of its own is dropped.
     assert!(launches.take().is_empty());
     let mut again = sparkforge::estimate::Rows::default();
     assert!(!again.push_launched(&both, &launches, row("attn_decode (split+combine)")));
+    // A passing case does not hide a later one (codex-review fp:a913ca455825): seq 1 records both
+    // launches and pushes its row, seq 1000 records only the split, and the combine still gets a
+    // failing row for seq 1000 although seq 1's row covered it.
+    let mut cases = sparkforge::estimate::Rows::default();
+    for k in g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_")) {
+        cases.push(row(&k.entry));
+    }
+    let case = |c: &str| sparkforge::estimate::Row { kernel: "attn_decode (split+combine)".into(), case: c.into(), err: 0.0, us: None, gbs: None };
+    for e in both {
+        launches.record(e, Ok::<(), ()>(())).unwrap();
+    }
+    assert!(cases.push_launched(&both, &launches, case("seq 1")));
+    launches.record("attn_decode_split", Ok::<(), ()>(())).unwrap();
+    assert!(!cases.push_launched(&both, &launches, case("seq 1000")));
+    let out = cases.finish(&g, |_| true);
+    let failing: Vec<(&str, &str, bool)> = out.iter().filter(|r| r.case != "ok").map(|r| (r.kernel.as_str(), r.case.as_str(), r.err.is_infinite())).collect();
+    assert_eq!(failing, vec![
+        ("attn_decode (split+combine)", "seq 1", false),
+        ("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (seq 1000)", true),
+    ]);
     // A shared row's label covers nothing (codex-review fp:7977f92606bf): labelled with a kernel's
     // name, found for two others, it leaves the labelled kernel failing.
     let mut labelled = sparkforge::estimate::Rows::default();
