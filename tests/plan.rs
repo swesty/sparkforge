@@ -613,7 +613,8 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
             rows.push(row(&k.entry));
         }
         if attention_row {
-            rows.push_covering(&["attn_decode_split", "attn_decode_combine"], row("attn_decode (split+combine)"));
+            let both = ["attn_decode_split", "attn_decode_combine"];
+            assert!(rows.push_shared(&both, &both, row("attn_decode (split+combine)")));
         }
         rows.finish(&g, |name| name != "rmsnorm")
     };
@@ -629,6 +630,28 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
         // Infinite error fails any tolerance, so `verify` counts each and exits non-zero.
         assert!(all.iter().filter(|r| r.case != "ok").all(|r| r.err.is_infinite() && r.us.is_none()));
     }
+    // A shared row needs every kernel it names found (codex-review fp:5961adc4f2d6,
+    // fp:4937115d9d90): after the split lookup succeeds and the combine lookup fails, the row is
+    // dropped, and both kernels get failing rows, so `verify` exits non-zero.
+    let mut partial = sparkforge::estimate::Rows::default();
+    for k in g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_")) {
+        partial.push(row(&k.entry));
+    }
+    assert!(!partial.push_shared(&["attn_decode_split", "attn_decode_combine"], &["attn_decode_split"], row("attn_decode (split+combine)")));
+    let out = partial.finish(&g, |_| true);
+    assert!(!out.iter().any(|r| r.kernel == "attn_decode (split+combine)"), "no shared row after a partial lookup");
+    let failing: Vec<(&str, &str)> = out.iter().filter(|r| r.case != "ok").map(|r| (r.kernel.as_str(), r.case.as_str())).collect();
+    assert_eq!(failing, vec![("attn_decode_split", "generated, but no check ran"), ("attn_decode_combine", "generated, but no check ran")]);
+    assert!(out.iter().filter(|r| r.case != "ok").all(|r| r.err.is_infinite()));
+    // A shared row's label covers nothing (codex-review fp:7977f92606bf): labelled with a kernel's
+    // name, found for two others, it leaves the labelled kernel failing.
+    let mut labelled = sparkforge::estimate::Rows::default();
+    for k in g.kernels.iter().filter(|k| k.status == "generated" && !["rmsnorm", "attn_decode_split", "attn_decode_combine"].contains(&k.entry.as_str())) {
+        labelled.push(row(&k.entry));
+    }
+    assert!(labelled.push_shared(&["rmsnorm", "attn_decode_split"], &["rmsnorm", "attn_decode_split"], row("attn_decode_combine")));
+    let failing: Vec<String> = labelled.finish(&g, |_| true).into_iter().filter(|r| r.case != "ok").map(|r| r.kernel).collect();
+    assert_eq!(failing, vec!["attn_decode_combine".to_string()]);
     // A row for every generated kernel adds nothing.
     let mut full = sparkforge::estimate::Rows::default();
     for k in g.kernels.iter().filter(|k| k.status == "generated") {
