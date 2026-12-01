@@ -34,8 +34,10 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
   spark-5 build was not this tree. Cite the run directory in the PR, and add the headline numbers to
   `runs/progression.md` after the merge.
 - **Deleting:** before removing anything under spark-5 `~/experiments`, check that every
-  hand-written file in it has a checksum-matched copy in sparkforge-probes, and get an explicit
-  go-ahead naming the directories.
+  hand-written file and every native profiler report (`.nsys-rep`, `.ncu-rep`) in it has a
+  checksum-matched copy in sparkforge-probes as pushed to Gitea: compare against `origin/main`
+  after a fetch, not just the local clone. Only skip a report if the user explicitly approved
+  discarding it. Then get an explicit go-ahead naming the directories.
 
 ## Source of truth
 
