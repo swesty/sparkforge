@@ -13,6 +13,37 @@ pub struct Row {
     pub gbs: Option<f64>,
 }
 
+/// `verify`'s result rows and the kernel entries they cover. A row covers the kernel it is named
+/// for, and [`Rows::push_covering`] also covers the entries behind a row named for several kernels
+/// in the same call, so no entry counts as checked without a row. [`Rows::finish`] appends a
+/// failing row for each generated kernel no row covered.
+#[derive(Default)]
+pub struct Rows {
+    rows: Vec<Row>,
+    checked: std::collections::BTreeSet<String>,
+}
+
+impl Rows {
+    pub fn push(&mut self, row: Row) {
+        self.push_covering(&[], row);
+    }
+
+    /// Appends `row`, covering its kernel and `entries`, the kernels the row's check launched.
+    pub fn push_covering(&mut self, entries: &[&str], row: Row) {
+        self.checked.insert(row.kernel.clone());
+        self.checked.extend(entries.iter().map(|e| e.to_string()));
+        self.rows.push(row);
+    }
+
+    /// Every row, then a failing row for each kernel `g` generated that no row covered
+    /// ([`crate::codegen::unchecked_rows`]); `loaded` says whether the engine has its function.
+    pub fn finish(mut self, g: &crate::codegen::Generated, loaded: impl Fn(&str) -> bool) -> Vec<Row> {
+        let unchecked = crate::codegen::unchecked_rows(g, &self.checked, loaded);
+        self.rows.extend(unchecked);
+        self.rows
+    }
+}
+
 /// Sum of isolated kernel times for one decode token (no launch gaps, no graph). None if a kernel
 /// the token needs was not generated or not timed. With a timed `moe layer` row (the whole MoE layer
 /// after attention, router included, as `verify` measures it), that row stands for the layer's MoE.

@@ -567,6 +567,81 @@ fn the_decode_ceiling_over_a_span_is_the_harmonic_mean_of_its_steps() {
 }
 
 #[test]
+fn a_generated_kernel_with_no_verify_row_is_named() {
+    use std::collections::BTreeSet;
+    let nvfp4 = |p: &str| {
+        let s = ModelSpec::from_json(&std::fs::read_to_string(p).unwrap(), Some(sparkforge::config::WeightFormat::Nvfp4)).unwrap();
+        plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 })
+    };
+    let plans = [load("configs/llama-3.1-8b.json"), load("configs/qwen3-30b-a3b.json"), nvfp4("configs/qwen3-30b-a3b.json"), load("configs/qwen3.8-flash-next-nvfp4.json")];
+    for p in &plans {
+        let g = codegen::generate(p);
+        let generated: Vec<&str> = g.kernels.iter().filter(|k| k.status == "generated").map(|k| k.entry.as_str()).collect();
+        assert!(!generated.is_empty());
+        // A row for every generated kernel: nothing unchecked, and planned kernels never count.
+        let all: BTreeSet<String> = generated.iter().map(|e| e.to_string()).collect();
+        assert!(codegen::unchecked_kernels(&g, &all).is_empty(), "{}", p.model.arch);
+        // Each kernel whose check dropped its row is named, in manifest order.
+        for drop in [generated[0], generated[generated.len() / 2], generated[generated.len() - 1]] {
+            let mut cut = all.clone();
+            cut.remove(drop);
+            assert_eq!(codegen::unchecked_kernels(&g, &cut), vec![drop], "{}", p.model.arch);
+        }
+        let none = BTreeSet::new();
+        assert_eq!(codegen::unchecked_kernels(&g, &none), generated, "{}", p.model.arch);
+    }
+    // A row named for two kernels covers neither by its name: decode attention's checker marks
+    // both entries itself, so the row name alone leaves them unchecked.
+    let g = codegen::generate(&plans[0]);
+    let mut rows: BTreeSet<String> = g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_")).map(|k| k.entry.clone()).collect();
+    rows.insert("attn_decode (split+combine)".into());
+    assert_eq!(codegen::unchecked_kernels(&g, &rows), vec!["attn_decode_split", "attn_decode_combine"]);
+    // Through `estimate::Rows`, the path `verify::run` records rows and coverage with. A synthetic
+    // Llama run whose `silu_mul` check pushed no row, whose `rmsnorm` function was never loaded, and
+    // whose decode attention pushed no split+combine row (codex-review fp:e4a0ebea05f1) gets one
+    // failing row for each of those four kernels, in manifest order.
+    let row = |kernel: &str| sparkforge::estimate::Row { kernel: kernel.into(), case: "ok".into(), err: 0.0, us: None, gbs: None };
+    let skip = ["silu_mul", "rmsnorm", "attn_decode_split", "attn_decode_combine"];
+    // The fixture needs all four in the manifest, generated: a renamed entry would otherwise drop
+    // its expected row along with its name (codex-review fp:6e2ad19ed5fe).
+    for e in skip {
+        assert!(g.kernels.iter().any(|k| k.entry == e && k.status == "generated"), "the Llama plan no longer generates {e}");
+    }
+    let run = |attention_row: bool| {
+        let mut rows = sparkforge::estimate::Rows::default();
+        for k in g.kernels.iter().filter(|k| k.status == "generated" && !skip.contains(&k.entry.as_str())) {
+            rows.push(row(&k.entry));
+        }
+        if attention_row {
+            rows.push_covering(&["attn_decode_split", "attn_decode_combine"], row("attn_decode (split+combine)"));
+        }
+        rows.finish(&g, |name| name != "rmsnorm")
+    };
+    let why = |e: &str| if e == "rmsnorm" { "generated, but not loaded" } else { "generated, but no check ran" };
+    for attention_row in [false, true] {
+        let all = run(attention_row);
+        let added: Vec<(&str, &str)> = all.iter().filter(|r| r.case != "ok").map(|r| (r.kernel.as_str(), r.case.as_str())).collect();
+        let want: Vec<(&str, &str)> = g.kernels.iter().map(|k| k.entry.as_str())
+            .filter(|e| skip.contains(e) && (!attention_row || !e.starts_with("attn_decode_"))).map(|e| (e, why(e))).collect();
+        assert_eq!(added, want, "attention row pushed: {attention_row}");
+        assert_eq!(added.len(), if attention_row { 2 } else { 4 });
+        assert!(added.contains(&("rmsnorm", "generated, but not loaded")) && added.contains(&("silu_mul", "generated, but no check ran")));
+        // Infinite error fails any tolerance, so `verify` counts each and exits non-zero.
+        assert!(all.iter().filter(|r| r.case != "ok").all(|r| r.err.is_infinite() && r.us.is_none()));
+    }
+    // A row for every generated kernel adds nothing.
+    let mut full = sparkforge::estimate::Rows::default();
+    for k in g.kernels.iter().filter(|k| k.status == "generated") {
+        full.push(row(&k.entry));
+    }
+    assert!(full.finish(&g, |_| true).iter().all(|r| r.case == "ok"));
+    // The Qwen3-30B-A3B NVFP4 plan's planned prefill GEMMs need no row.
+    let q = codegen::generate(&plans[2]);
+    assert!(q.kernels.iter().any(|k| k.entry == "gemm_qkv_proj" && k.status == "planned"));
+    assert!(!codegen::unchecked_kernels(&q, &BTreeSet::new()).contains(&"gemm_qkv_proj"));
+}
+
+#[test]
 fn a_planned_prefill_kernel_missing_from_the_manifest_is_named() {
     let p = load("configs/llama-3.1-8b.json");
     let g = codegen::generate(&p);

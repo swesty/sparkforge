@@ -2388,6 +2388,28 @@ pub fn missing_prefill_kernels(p: &Plan, g: &Generated) -> Vec<String> {
     out
 }
 
+/// The kernels `g` generated that no `verify` check covered, in manifest order. `checked` holds the
+/// entries the checks exercised: each row's kernel name, plus the entries behind a row named for
+/// more than one kernel (`attn_decode (split+combine)`, `moe layer`). A per-kernel check returns
+/// without a row when its kernel lookup fails, so without this a generated kernel could drop out
+/// of the table while the run still reports no failures. `verify` fails on each one.
+pub fn unchecked_kernels<'a>(g: &'a Generated, checked: &std::collections::BTreeSet<String>) -> Vec<&'a str> {
+    g.kernels.iter().filter(|k| k.status == "generated" && !checked.contains(&k.entry)).map(|k| k.entry.as_str()).collect()
+}
+
+/// The failing rows `verify` appends for [`unchecked_kernels`]: one per kernel, with infinite error
+/// so the run exits non-zero, saying "generated, but not loaded" when `loaded` has no function for
+/// it and "generated, but no check ran" otherwise.
+pub fn unchecked_rows(g: &Generated, checked: &std::collections::BTreeSet<String>, loaded: impl Fn(&str) -> bool) -> Vec<crate::estimate::Row> {
+    unchecked_kernels(g, checked).into_iter().map(|name| crate::estimate::Row {
+        kernel: name.into(),
+        case: if loaded(name) { "generated, but no check ran" } else { "generated, but not loaded" }.into(),
+        err: f64::INFINITY,
+        us: None,
+        gbs: None,
+    }).collect()
+}
+
 pub fn generate(p: &Plan) -> Generated {
     let m = &p.model;
     let mut kernels = vec![];
