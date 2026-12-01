@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out the merge candidate
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # No `ref`: on pull_request, actions/checkout resolves refs/pull/N/merge, which is the
           # tree the merge would produce. That is what the check is asserting about.
