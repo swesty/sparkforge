@@ -7,5 +7,5 @@
 
 ## 2. Verification
 
-- [ ] 2.1 GB10: `verify` passes for Flash Next, Llama 3.1 8B, Qwen3-30B-A3B BF16 and Qwen3-30B-A3B NVFP4 with the guard on, and no row says "generated, but".
-- [ ] 2.2 GB10: with one generated kernel's check made to return without a row, `verify` fails with a row naming that kernel.
+- [x] 2.1 GB10: `verify` passes for Flash Next, Llama 3.1 8B, Qwen3-30B-A3B BF16 and Qwen3-30B-A3B NVFP4 with the guard on, and no row says "generated, but" (21, 51, 35 and 30 rows).
+- [x] 2.2 GB10: with one generated kernel's check made to return without a row, `verify` fails with a row naming that kernel (`silu_mul` on Llama 3.1 8B; main without the guard passes the same run with no `silu_mul` row).
