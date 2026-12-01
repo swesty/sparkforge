@@ -151,7 +151,8 @@ impl Ctx<'_> {
 
     /// Ends a shared-row case with its row ([`crate::estimate::Case::push`]), with the launches
     /// recorded since the case opened as evidence. A kernel the check looked up but never launched
-    /// (or never recorded launching) is not in it, so the row is dropped and that kernel fails.
+    /// (or never recorded launching) is not in it, so the row is dropped and every kernel the case
+    /// names fails.
     fn push_case(&mut self, c: crate::estimate::Case<'_>, case: String, err: f64, us: Option<f64>, bytes: f64) {
         let gbs = us.map(|t| bytes / (t * 1e3));
         c.push(&mut self.rows, case, err, us, gbs);

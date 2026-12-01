@@ -74,9 +74,10 @@ pub struct Case<'a> {
 impl Case<'_> {
     /// Ends the case with its row: labelled with the case's kernel, for `case`, pushed into `rows`
     /// only if every kernel the case names has a launch recorded since the case opened. Otherwise
-    /// the row is dropped, each kernel without a recorded launch gets a failing row (so an earlier
-    /// row covering it does not hide this case), and this returns false. The row's own label
-    /// covers nothing, even if it matches a kernel's name.
+    /// the row is dropped, every kernel the case names gets a failing row (so an earlier row
+    /// covering it does not hide this case), and this returns false: a case either pushes its row
+    /// or fails all its kernels. The row's own label covers nothing, even if it matches a kernel's
+    /// name.
     pub fn push(mut self, rows: &mut Rows, case: String, err: f64, us: Option<f64>, gbs: Option<f64>) -> bool {
         self.pushed = true;
         let launched = self.log.take();
@@ -98,7 +99,8 @@ impl Drop for Case<'_> {
 
 /// `verify`'s result rows and the kernel entries they cover. A row covers the kernel it is named
 /// for, and a shared row ([`Case::push`]) covers the kernels its case names only when the case
-/// launched every one, so no entry counts as checked without a row. [`Rows::finish`] appends a
+/// launched every one (otherwise each of them gets a failing row), so no entry counts as checked
+/// without a row. [`Rows::finish`] appends a
 /// failing row for each kernel of an abandoned case and for each generated kernel no row covered.
 #[derive(Default)]
 pub struct Rows {
@@ -114,13 +116,18 @@ impl Rows {
     }
 
     /// Appends `row` and covers the kernels in `names` if each is in `launched`; otherwise pushes a
-    /// failing row for each one that is not, and returns false. Private: the only evidence a
-    /// shared row takes is its case's recorded launches ([`Case::push`]).
+    /// failing row for every kernel in `names`, and returns false. A kernel without a recorded
+    /// launch says so; one with a launch names the kernels that had none. Private: the only
+    /// evidence a shared row takes is its case's recorded launches ([`Case::push`]).
     fn push_shared(&mut self, names: &[&str], launched: &std::collections::BTreeSet<String>, row: Row) -> bool {
         let missing: Vec<&str> = names.iter().copied().filter(|n| !launched.contains(*n)).collect();
         if !missing.is_empty() {
-            for name in missing {
-                let case = format!("no recorded launch for the {} row ({})", row.kernel, row.case);
+            for &name in names {
+                let case = if missing.contains(&name) {
+                    format!("no recorded launch for the {} row ({})", row.kernel, row.case)
+                } else {
+                    format!("the {} row ({}) was not pushed: no recorded launch of {}", row.kernel, row.case, missing.join(", "))
+                };
                 self.push(Row { kernel: name.into(), case, err: f64::INFINITY, us: None, gbs: None });
             }
             return false;

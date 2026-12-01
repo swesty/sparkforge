@@ -2,7 +2,7 @@
 
 ### Requirement: Every generated kernel is checked or fails verification
 
-After all checks run, `verify` SHALL add a failing row for each kernel with manifest status `generated` that no check covered, naming it and saying whether the engine loaded it. A one-kernel row covers the kernel it is named for. A row for several kernels SHALL be pushed only by its case, once the case recorded a successful launch of each, and covers only those kernels; otherwise each without one SHALL fail. A case ending without its row SHALL fail its kernels. A `planned` kernel needs no row.
+After all checks run, `verify` SHALL add a failing row for each kernel with manifest status `generated` that no check covered, naming it and saying whether the engine loaded it. A one-kernel row covers the kernel it is named for. A row for several kernels SHALL be pushed only by its case, once the case recorded a successful launch of each, and covers only those kernels. A case that does not push its row SHALL fail every kernel it names. A `planned` kernel needs no row.
 
 #### Scenario: A check returns without a row
 - **WHEN** a generated kernel's lookup fails, or its check no longer pushes a row
@@ -26,11 +26,11 @@ After all checks run, `verify` SHALL add a failing row for each kernel with mani
 
 #### Scenario: A shared row's kernel is found but not launched
 - **WHEN** both decode attention kernels are found and the check launches `attn_decode_split` but never launches `attn_decode_combine`
-- **THEN** no `attn_decode (split+combine)` row is pushed, `attn_decode_combine` gets a failing row naming it, and `verify` exits non-zero
+- **THEN** no `attn_decode (split+combine)` row is pushed, `attn_decode_combine` gets a failing row saying it had no recorded launch, `attn_decode_split` gets one saying the row was not pushed, and `verify` exits non-zero
 
 #### Scenario: A later case of a shared row lacks a launch
 - **WHEN** one decode attention case launches both kernels and pushes its row, and a later case launches only `attn_decode_split`
-- **THEN** the later case's row is not pushed, `attn_decode_combine` gets a failing row for that case although the earlier row covered it, and `verify` exits non-zero
+- **THEN** the later case's row is not pushed, `attn_decode_split` and `attn_decode_combine` each get a failing row for that case although the earlier row covered them, and `verify` exits non-zero
 
 #### Scenario: A case ends without its row
 - **WHEN** one decode attention case pushes its row, and a later case launches only `attn_decode_split` and ends (for example by `continue`) without pushing its row
@@ -38,7 +38,7 @@ After all checks run, `verify` SHALL add a failing row for each kernel with mani
 
 #### Scenario: A case's launches end with it
 - **WHEN** one decode attention case launches both kernels and ends without its row, and the next case launches only `attn_decode_split`
-- **THEN** the next case's row is not pushed and `attn_decode_combine` gets a failing row for that case
+- **THEN** the next case's row is not pushed and `attn_decode_split` and `attn_decode_combine` each get a failing row for that case
 
 #### Scenario: Shared-row cases do not nest
 - **WHEN** a check opens a shared-row case while another is still open

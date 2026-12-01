@@ -682,16 +682,16 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     }
     let launches = Launches::default();
     // A shared row needs every kernel it names launched (codex-review fp:5961adc4f2d6,
-    // fp:4937115d9d90): with only the split launched (here, the combine lookup failed), the row is
-    // dropped, the combine gets a failing row naming the dropped row, and the split, with no other
-    // row, fails at the end, so `verify` exits non-zero.
+    // fp:4937115d9d90): with only the split launched, the row is dropped and both kernels fail for
+    // the case (codex-review fp:32895ce8bd99): the combine for its missing launch, the split for
+    // the row that was not pushed, so `verify` exits non-zero.
     let mut partial = fresh();
     let case = launches.case(&both, attn, "ok");
     launches.record("attn_decode_split", ok()).unwrap();
     assert!(!case.push(&mut partial, "ok".into(), 0.0, None, None));
     assert_eq!(failing(partial, &launches), named(&[
+        ("attn_decode_split", "the attn_decode (split+combine) row (ok) was not pushed: no recorded launch of attn_decode_combine"),
         ("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (ok)"),
-        ("attn_decode_split", "generated, but no check ran"),
     ]));
     // Launches are the evidence, not lookups (codex-review fp:b14f1aba3bdc, fp:a9ceec961f9a): both
     // attention kernels are found, but only the split's launch is recorded (the combine's launch
@@ -709,7 +709,7 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     };
     let (pushed, failing_kernels) = attention(Err("launch failed"));
     assert!(!pushed, "a found kernel whose launch failed is not covered");
-    assert_eq!(failing_kernels, vec!["attn_decode_combine".to_string(), "attn_decode_split".to_string()]);
+    assert_eq!(failing_kernels, vec!["attn_decode_split".to_string(), "attn_decode_combine".to_string()]);
     let (pushed, failing_kernels) = attention(Ok(()));
     assert!(pushed && failing_kernels.is_empty(), "both launches recorded: {failing_kernels:?}");
     // Each case needs launches of its own: one that records none is dropped, and launches recorded
@@ -720,12 +720,18 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     }
     let case = launches.case(&both, attn, "ok");
     assert!(!case.push(&mut again, "ok".into(), 0.0, None, None));
-    let case = launches.case(&both, attn, "ok");
+    let case = launches.case(&both, attn, "late");
     launches.record("attn_decode_split", ok()).unwrap();
-    assert!(!case.push(&mut again, "ok".into(), 0.0, None, None));
+    assert!(!case.push(&mut again, "late".into(), 0.0, None, None));
+    assert_eq!(failing(again, &launches), named(&[
+        ("attn_decode_split", "no recorded launch for the attn_decode (split+combine) row (ok)"),
+        ("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (ok)"),
+        ("attn_decode_split", "the attn_decode (split+combine) row (late) was not pushed: no recorded launch of attn_decode_combine"),
+        ("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (late)"),
+    ]));
     // A passing case does not hide a later one (codex-review fp:a913ca455825): seq 1 records both
-    // launches and pushes its row, seq 1000 records only the split, and the combine still gets a
-    // failing row for seq 1000 although seq 1's row covered it.
+    // launches and pushes its row, seq 1000 records only the split, and both kernels still get a
+    // failing row for seq 1000 although seq 1's row covered them.
     let mut cases = fresh();
     let case = launches.case(&both, attn, "seq 1");
     for e in both {
@@ -735,7 +741,10 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     let case = launches.case(&both, attn, "seq 1000");
     launches.record("attn_decode_split", ok()).unwrap();
     assert!(!case.push(&mut cases, "seq 1000".into(), 0.0, None, None));
-    assert_eq!(failing(cases, &launches), named(&[("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (seq 1000)")]));
+    assert_eq!(failing(cases, &launches), named(&[
+        ("attn_decode_split", "the attn_decode (split+combine) row (seq 1000) was not pushed: no recorded launch of attn_decode_combine"),
+        ("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (seq 1000)"),
+    ]));
     // A case that ends without its row fails every kernel it names, even after an earlier case's
     // row covered them (codex-review fp:b8f69a7d30d9): seq 1 pushes its row, seq 1000 launches only
     // the split and ends (a `continue`, say) before pushing, and both kernels fail for seq 1000.
@@ -760,6 +769,7 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
         launches.record("attn_decode_split", ok()).unwrap();
     }
     assert_eq!(failing(abandoned, &launches), named(&[
+        ("attn_decode_split", "the attn_decode (split+combine) row (ctx) was not pushed: no recorded launch of attn_decode_combine"),
         ("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (ctx)"),
         ("attn_decode_split", "the attn_decode (split+combine) case (seq 1000) ended without its row"),
         ("attn_decode_combine", "the attn_decode (split+combine) case (seq 1000) ended without its row"),
