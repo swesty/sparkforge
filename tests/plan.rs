@@ -575,6 +575,25 @@ fn shared_row_cases_do_not_nest() {
 }
 
 #[test]
+#[should_panic(expected = "finished with a shared-row case still open")]
+fn finishing_with_an_open_case_panics() {
+    // Seq 1 covers both attention kernels; seq 1000 is still open when the rows are finished, so
+    // its failing rows would arrive too late. Finishing refuses instead of passing.
+    let g = codegen::generate(&load("configs/llama-3.1-8b.json"));
+    let both = ["attn_decode_split", "attn_decode_combine"];
+    let launches = sparkforge::estimate::Launches::default();
+    let mut rows = sparkforge::estimate::Rows::default();
+    let seq1 = launches.case(&both, "attn_decode (split+combine)", "seq 1");
+    for e in both {
+        launches.record(e, Ok::<(), ()>(())).unwrap();
+    }
+    assert!(seq1.push(&mut rows, "seq 1".into(), 0.0, None, None));
+    let _seq1000 = launches.case(&both, "attn_decode (split+combine)", "seq 1000");
+    launches.record("attn_decode_split", Ok::<(), ()>(())).unwrap();
+    rows.finish(&launches, &g, |_| true);
+}
+
+#[test]
 fn a_generated_kernel_with_no_verify_row_is_named() {
     use std::collections::BTreeSet;
     let nvfp4 = |p: &str| {

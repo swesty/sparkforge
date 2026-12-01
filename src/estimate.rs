@@ -133,7 +133,11 @@ impl Rows {
     /// Every row, then a failing row for each kernel of a case `launches` saw end without its row,
     /// then one for each kernel `g` generated that no row covered
     /// ([`crate::codegen::unchecked_rows`]); `loaded` says whether the engine has its function.
+    ///
+    /// # Panics
+    /// If a case is still open: its failing rows would be queued only after this returns.
     pub fn finish(mut self, launches: &Launches, g: &crate::codegen::Generated, loaded: impl Fn(&str) -> bool) -> Vec<Row> {
+        assert!(!launches.open.get(), "verify finished with a shared-row case still open");
         for row in launches.abandoned.take() {
             self.push(row);
         }

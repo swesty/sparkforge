@@ -2,7 +2,7 @@
 
 - [x] 1.1 `Launches::case(names, kernel, case)` opens a case naming its row's kernels, label and case; `Case::push(rows, case, err, us, gbs)` pushes the row only when each named kernel has a launch recorded since the case opened.
 - [x] 1.2 A case dropped without pushing its row records a failing row for each kernel it names; `Rows::finish(launches, g, loaded)` appends them before the unchecked-kernel rows.
-- [x] 1.3 Opening a case while another is open panics.
+- [x] 1.3 Opening a case while another is open panics, and so does `Rows::finish` with a case open (codex-review `fp:557d84a16936`).
 - [x] 1.4 `Rows::push_shared`, `Rows::push_launched` and `Launches::take` are private; `tests/plan.rs` uses only `Launches::case` and `Case::push`.
 - [x] 1.5 `verify` opens a case for each decode attention sequence length and for each MoE path after its lookups, and pushes each shared row through `Ctx::push_case`.
 - [x] 1.6 Host tests: seq 1 pushes, seq 1000 launches only the split and drops, and both kernels fail for seq 1000; an abandoned case's launches do not count for the next case; launches before a case opens do not count; nested cases panic. Each of these mutations fails a test: the drop pushing no failing rows, `finish` ignoring them, `push` not marking the case pushed, opening a case not emptying the record, the open flag never set or never cleared, and `record` counting a failed launch.

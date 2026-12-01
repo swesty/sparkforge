@@ -44,6 +44,10 @@ After all checks run, `verify` SHALL add a failing row for each kernel with mani
 - **WHEN** a check opens a shared-row case while another is still open
 - **THEN** `verify` stops with a panic saying cases do not nest
 
+#### Scenario: Rows are finished with a case open
+- **WHEN** `verify` finishes its rows while a shared-row case is still open
+- **THEN** it stops with a panic instead of returning a table without that case's failing rows
+
 #### Scenario: A shared row's launch returns an error
 - **WHEN** the launch of a kernel a shared row covers returns an error
 - **THEN** `verify` stops with an error naming that kernel and exits non-zero
