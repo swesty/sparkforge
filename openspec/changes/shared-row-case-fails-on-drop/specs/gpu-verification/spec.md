@@ -2,7 +2,7 @@
 
 ### Requirement: Every generated kernel is checked or fails verification
 
-After every check has run, `verify` SHALL add a failing row for each kernel with manifest status `generated` that no check covered, naming it and saying whether the engine loaded it. A row covers the kernel it is named for. A row named for several kernels SHALL be pushed only by its case, if each kernel has a successful launch recorded in it; otherwise each kernel without one SHALL get a failing row. A case ending without its row SHALL fail its kernels. A `planned` kernel SHALL NOT need a row.
+After all checks run, `verify` SHALL add a failing row for each kernel with manifest status `generated` that no check covered, naming it and saying whether the engine loaded it. A one-kernel row covers the kernel it is named for. A row for several kernels SHALL be pushed only by its case, once the case recorded a successful launch of each, and covers only those kernels; otherwise each without one SHALL fail. A case ending without its row SHALL fail its kernels. A `planned` kernel needs no row.
 
 #### Scenario: A check returns without a row
 - **WHEN** a generated kernel's lookup fails, or its check no longer pushes a row

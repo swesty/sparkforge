@@ -13,7 +13,7 @@ No shipped check takes either path: every case reaches its row push, and every c
 - A case dropped without pushing its row leaves a failing row for each kernel it names, which `Rows::finish` appends. An earlier case's row covering those kernels does not hide it.
 - Cases do not nest: opening one while another is open panics, since each empties the shared record.
 - `Rows::push_shared`, `Rows::push_launched` and `Launches::take` become private; `Rows::finish` takes the `Launches`.
-- The requirement says a shared row is pushed only by its case and that a case ending without its row fails each kernel it names. The scenario "A case ends without its row" now expects both kernels to fail for the abandoned case; "A case's launches end with it" keeps the old scenario's check, and "Shared-row cases do not nest" is added.
+- The requirement says a shared row is pushed only by its case, covers only the kernels whose launches that case recorded (codex-review of PR #70, `fp:12cbf88a5fe5`: the archived text had dropped this, so a shared row's label could be read as covering a kernel), and that a case ending without its row fails each kernel it names. "A row covers the kernel it is named for" now applies only to one-kernel rows. The scenario "A case ends without its row" now expects both kernels to fail for the abandoned case; "A case's launches end with it" keeps the old scenario's check, and "Shared-row cases do not nest" is added.
 
 ## Impact
 
