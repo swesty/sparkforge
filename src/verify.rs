@@ -1940,6 +1940,81 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// The gated QSA sparse attention (`qsa_sparse_attention`) against `qsa::sparse_attention` in
+    /// f64: random BF16 queries and gates, random E4M3 keys and values of magnitude at most 2 (so the
+    /// softmax is not one-hot), at context 1, context 5, the full selection width with some
+    /// selected positions past the query's, and the full width cut short by a -1 in the middle (the
+    /// list ends at its first -1). With `--bench`, microseconds at the full width, K/V warm in L2.
+    fn qsa_attention(&mut self) -> Result<()> {
+        use crate::qsa;
+        let Some(qi) = self.p.qsa_indexer.clone() else { return Ok(()) };
+        let Some((k, f)) = kernel(self.g, self.e, "qsa_sparse_attention") else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let m = &self.p.model;
+        let (h, kv, d, width) = (m.heads as usize, m.kv_heads as usize, m.head_dim as usize, qi.width as usize);
+        let positions = 2 * width;
+        let small = |n: usize, rng: &mut Rng| -> Vec<u8> {
+            (0..n).map(|_| loop {
+                let b = rng.next_u64() as u8;
+                if crate::fp4::e4m3(b).abs() <= 2.0 { break b; }
+            }).collect()
+        };
+        let mut rng = Rng(self.rng.next_u64() | 1);
+        let (keys, values) = (small(positions * kv * d, &mut rng), small(positions * kv * d, &mut rng));
+        let q = self.rng.bf16(h * d);
+        let projection = self.rng.bf16((2 * h + 2 * kv) * d);
+        let (dk, dv, dq, dp) = (s.memcpy_stod(&keys)?, s.memcpy_stod(&values)?, s.memcpy_stod(&q)?, s.memcpy_stod(&projection)?);
+        let mut dsel = s.alloc_zeros::<i32>(width)?;
+        let mut dpos = s.alloc_zeros::<i32>(1)?;
+        let mut dout = s.alloc_zeros::<u16>(h * d)?;
+        // Distinct positions in [0, positions), in random order.
+        let mut shuffled: Vec<i32> = (0..positions as i32).collect();
+        for i in (1..shuffled.len()).rev() {
+            shuffled.swap(i, (rng.next_u64() % (i as u64 + 1)) as usize);
+        }
+        let pad = |mut v: Vec<i32>| { v.resize(width, -1); v };
+        let full = shuffled[..width].to_vec();
+        let mut cut = full.clone();
+        cut[width / 2] = -1;
+        let cases: Vec<(&str, usize, Vec<i32>)> = vec![
+            ("ctx 1", 0, pad(vec![0])),
+            ("ctx 5", 4, pad(vec![0, 1, 2, 3, 4])),
+            ("full width, some past pos", positions - 1 - positions / 8, full.clone()),
+            ("cut at width/2", positions - 1, cut),
+        ];
+        let mut err = 0f64;
+        let mut what = vec![];
+        for (name, pos, selected) in &cases {
+            s.memcpy_htod(selected, &mut dsel)?;
+            s.memcpy_htod(&[*pos as i32], &mut dpos)?;
+            unsafe {
+                s.launch_builder(f).arg(&dq).arg(&dp).arg(&dsel).arg(&dpos).arg(&dk).arg(&dv).arg(&mut dout)
+                    .launch(cfg(k.grid, k.block, k.dyn_smem))?
+            };
+            let want = qsa::sparse_attention(&q, &projection, selected, *pos, &keys, &values, h, kv, d);
+            let e = max_err_scaled(&to_f32(&s.memcpy_dtov(&dout)?), &want);
+            let live = selected.iter().take_while(|&&x| x >= 0).filter(|&&x| x as usize <= *pos).count();
+            what.push(format!("{name} ({live}) {e:.1e}"));
+            err = err.max(e);
+        }
+        // Timed at the full width with every selected position causal.
+        let us = if self.o.bench {
+            s.memcpy_htod(&full, &mut dsel)?;
+            s.memcpy_htod(&[positions as i32 - 1], &mut dpos)?;
+            Some(time_us(&s, 200, |_| {
+                unsafe {
+                    s.launch_builder(f).arg(&dq).arg(&dp).arg(&dsel).arg(&dpos).arg(&dk).arg(&dv).arg(&mut dout)
+                        .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                };
+                Ok(())
+            })?)
+        } else { None };
+        // Bytes: each KV head's selected K and V rows once, queries, gates, output, selection.
+        self.push("qsa_sparse_attention", format!("{h} q / {kv} kv heads x {d}: {}", what.join(", ")), err, us,
+            (width * kv * d * 2 + h * d * 2 * 3 + width * 4) as f64);
+        Ok(())
+    }
+
     /// The MoE router (gpu-verification): random BF16 router weights and input, with exact ties
     /// planted at the top-k boundary (the boundary expert's row copied into its neighbours by id) and
     /// at the top. The logits are compared with f64 (`max_err_scaled`), the ids must equal, exactly,
@@ -2830,6 +2905,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.gemvs().context("gemv")?;
     c.gdn_recurrence().context("gdn recurrence")?;
     c.qsa_indexer().context("qsa indexer")?;
+    c.qsa_attention().context("qsa sparse attention")?;
     c.moe_router().context("moe router")?;
     c.moe_layer().context("moe layer")?;
     c.gemms().context("prefill gemm")?;

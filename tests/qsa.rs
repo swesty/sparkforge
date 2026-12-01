@@ -1,7 +1,33 @@
 //! `qsa`: the CPU reference of the QSA indexer, against the semantics of b12x's
 //! `score_select_reference` and `stream_compress_reference`.
-use sparkforge::qsa::{compress, eligible, gemma_rmsnorm, inv_freq, pool, prepare_query, rope, score_order, scores, select};
+use sparkforge::qsa::{compress, eligible, gemma_rmsnorm, inv_freq, pool, prepare_query, rope, score_order, scores, select, sparse_attention};
 use sparkforge::reference::{bf2f, f2bf};
+
+#[test]
+fn sparse_attention_stops_at_padding_skips_future_keys_and_gates_the_mean() {
+    // E4M3: 0x38 = 1, 0x40 = 2, 0x48 = 4. Two query heads, two KV heads, d = 2.
+    let (h, kv, d) = (2, 2, 2);
+    let zero_q = vec![0u16; h * d];
+    let gate0 = vec![0u16; 2 * h * d]; // sigmoid(0) = 1/2.
+    // [position][kv][d]: kv 0 holds 2, 4, 4 by position; kv 1 holds 1 everywhere.
+    let keys = vec![0u8; 3 * kv * d];
+    let values = vec![0x40, 0x40, 0x38, 0x38, 0x48, 0x48, 0x38, 0x38, 0x48, 0x48, 0x38, 0x38];
+    // Position 2 is past pos 1, and position 0 after the -1 must not count twice.
+    let out = sparse_attention(&zero_q, &gate0, &[0, 2, 1, -1, 0], 1, &keys, &values, h, kv, d);
+    assert_eq!(out, vec![1.5, 1.5, 0.5, 0.5], "equal scores: mean 3 and 1, halved by the gate");
+    // No selected causal position gives zeros.
+    assert!(sparse_attention(&zero_q, &gate0, &[2, -1], 1, &keys, &values, h, kv, d).iter().all(|&x| x == 0.0));
+
+    // Softmax weights: head 0 queries coordinate 0 with 1; position 0's key there is 2.
+    let mut q = zero_q.clone();
+    q[0] = f2bf(1.0);
+    let mut keys = keys;
+    keys[0] = 0x40;
+    let out = sparse_attention(&q, &gate0, &[0, 1], 1, &keys, &values, h, kv, d);
+    let w = (2.0f64 / 2f64.sqrt()).exp();
+    assert!((out[0] - 0.5 * (2.0 * w + 4.0) / (w + 1.0)).abs() < 1e-12);
+    assert_eq!(out[2], 0.5, "head 1 reads KV head 1");
+}
 
 #[test]
 fn exact_ties_go_to_the_lower_group_id_and_order_follows_the_score() {
