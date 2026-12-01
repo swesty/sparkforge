@@ -1536,10 +1536,27 @@ fn flash_next_attention_reads_selected_fp8_rows_on_gb10() {
     }
 }
 
-/// Kernels that load weights or constants before their wait, so the loads overlap the previous
-/// kernel. Each one has been checked to read no step data and write nothing global before the
-/// wait; any other kernel's body must start with it.
-const PDL_PREFETCH: &[&str] = &[];
+/// Kernels that load or prefetch weights before their wait, so the loads overlap the previous
+/// kernel. Before the wait they may name only their weight parameters (`WEIGHTS`); every other
+/// kernel's body must start with the wait.
+const PDL_PREFETCH: &[&str] = &[
+    "gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up",
+    "gemv_gdn_in_proj", "gemv_gdn_out_proj", "gemv_qsa_in_proj", "gemv_qsa_o_proj",
+    "gemv_lm_head", "gemv_ple_key_proj", "gemv_ple_value_proj",
+];
+const WEIGHTS: &[&str] = &["W", "Wd", "Wi"];
+
+/// The parameter names of the generated kernel `entry`, read from its signature.
+fn kernel_params(src: &str, entry: &str) -> Vec<String> {
+    let body = codegen::kernel_body(src, entry).unwrap();
+    let start = body.as_ptr() as usize - src.as_ptr() as usize;
+    let signature = &src[..start];
+    let open = signature.rfind(&format!("\n{entry}(")).unwrap() + entry.len() + 2;
+    let close = signature.rfind(')').unwrap();
+    signature[open..close].split(',').map(|param| {
+        param.trim().rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap().to_string()
+    }).collect()
+}
 
 #[test]
 fn every_flash_next_decode_launch_waits_for_its_predecessor_first() {
@@ -1550,14 +1567,34 @@ fn every_flash_next_decode_launch_waits_for_its_predecessor_first() {
     let program = DecodeProgram::build(&plan, 1).unwrap();
     // The sampled schedule adds the two temperature kernels to the greedy one.
     let bound = program.bind_with_sampling(&generated, true).unwrap();
+    let mut prefetching = std::collections::BTreeSet::new();
     for launch in bound.launches.iter().chain(&program.bind(&generated).unwrap().launches) {
         let entry = launch.kernel.entry.as_str();
         assert!(launch.pdl, "{entry} is captured without a programmatic edge");
         let body = codegen::kernel_body(src, entry).unwrap_or_else(|| panic!("no body for {entry}"));
-        let before = &body[1..body.find("pdl_").unwrap_or_else(|| panic!("{entry} never waits"))];
-        assert!(PDL_PREFETCH.contains(&entry) || before.trim().is_empty(),
-            "{entry} runs code before its wait: {}", before.trim());
+        let before = &body[1..body.find("pdl_entry();").unwrap_or_else(|| panic!("{entry} never waits"))];
+        if PDL_PREFETCH.contains(&entry) {
+            prefetching.insert(entry);
+            let code = before.lines().map(|line| line.split("//").next().unwrap()).collect::<Vec<_>>().join("\n");
+            // Identifiers, except members such as blockIdx.y.
+            let mut words = std::collections::BTreeSet::new();
+            let mut rest = code.as_str();
+            while let Some(start) = rest.find(|c: char| c.is_alphabetic() || c == '_') {
+                let len = rest[start..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len() - start);
+                if !rest[..start].ends_with('.') {
+                    words.insert(&rest[start..start + len]);
+                }
+                rest = &rest[start + len..];
+            }
+            for param in kernel_params(src, entry) {
+                assert!(WEIGHTS.contains(&param.as_str()) || !words.contains(param.as_str()),
+                    "{entry} touches {param} before its wait");
+            }
+        } else {
+            assert!(before.trim().is_empty(), "{entry} runs code before its wait: {}", before.trim());
+        }
     }
+    assert_eq!(prefetching.len(), PDL_PREFETCH.len(), "a listed prefetch kernel is not in the decode step");
     assert!(generated.pdl.iter().all(|entry| generated.kernels.iter().any(|k| &k.entry == entry && k.status == "generated")));
 }
 

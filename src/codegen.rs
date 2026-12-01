@@ -85,6 +85,12 @@ __device__ __forceinline__ void unpack8(const uint4& p, float* f) {
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 __device__ __forceinline__ void pdl_launch_dependents() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 __device__ __forceinline__ void pdl_entry() { pdl_launch_dependents(); pdl_wait(); }
+// Ask L2 to fetch [p, p + bytes) without waiting (p 16-byte aligned, bytes a multiple of 16, the
+// range inside one allocation). One thread issues it before pdl_entry() so a CTA scheduled during
+// the previous kernel's last wave streams its weights while that wave drains.
+__device__ __forceinline__ void prefetch_l2(const void* p, unsigned bytes) {
+  asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(p), "r"(bytes) : "memory");
+}
 "#;
 
 const RMSNORM: &str = r#"
@@ -2113,8 +2119,13 @@ static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
 // (evict-first), each block's scale applied where it cannot overflow f32 early, f32 accumulation.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y@PARAMS@) {
-  pdl_entry();
   using namespace @NS@;
+  // This CTA's rows are contiguous: K bytes each, 16-byte aligned since K is whole 32-byte blocks.
+  if (threadIdx.x == 0) {
+    const int first = blockIdx.x * WARPS;
+    prefetch_l2(W + (size_t)first * K, (unsigned)(min(WARPS, N - first) * K));
+  }
+  pdl_entry();
   extern __shared__ uint4 xs[];  // K/8 vectors of 8 bf16
   for (int c = threadIdx.x; c < K / 8; c += WARPS * 32) xs[c] = reinterpret_cast<const uint4*>(x)[c];
   __syncthreads();
@@ -2321,7 +2332,6 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const bf16* __restrict__ Wd, const bf16* __restrict__ Wi, const bf16* __restrict__ state, const bf16* __restrict__ block,
     const bf16* __restrict__ inj, const float* __restrict__ nw, bf16* __restrict__ state_out, bf16* __restrict__ norm_out,
     bf16* __restrict__ y, float* __restrict__ part, unsigned* __restrict__ count) {
-  pdl_entry();
   using namespace @NS@;
   __shared__ __align__(16) bf16 xn[H];
   __shared__ float red[WARPS];
@@ -2335,6 +2345,8 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 #pragma unroll
     for (int i = 0; i < PER; ++i) wreg[i] = __ldcs(wr + lane + 32 * i);
   }
+  // Weights only above: the step's state, block and injection are read after the wait.
+  pdl_entry();
   const float g = block ? 2.f / (1.f + __expf(-__bfloat162float(inj[s]) / S)) : 0.f;
   float ss = 0.f;
   for (int c = tid; c < H / 8; c += WARPS * 32) {
@@ -2412,7 +2424,6 @@ static_assert(L % 8 == 0 && L / 8 <= 64 && H % WARPS == 0, "HyperConnection up s
 // bf16(sum_s sigmoid(bf16(W[s*H + h] . b)) * normed[s*H + h] / S). The gate logits stay in registers.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ down, const bf16* __restrict__ normed, bf16* __restrict__ out) {
-  pdl_entry();
   using namespace @NS@;
   __shared__ __align__(16) bf16 xs[L];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -2425,6 +2436,8 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
     w0[s] = lane < L / 8 ? __ldcs(wr + lane) : make_uint4(0, 0, 0, 0);
     w1[s] = lane + 32 < L / 8 ? __ldcs(wr + 32 + lane) : make_uint4(0, 0, 0, 0);
   }
+  // Weights only above: down and normed are read after the wait.
+  pdl_entry();
   for (int i = tid; i < L; i += WARPS * 32) {
     const float x = __bfloat162float(down[i]) / S;
     xs[i] = __float2bfloat16(x / (1.f + __expf(-x)));
@@ -2460,8 +2473,13 @@ static_assert(K % 8 == 0, "K must allow 16B vector loads");
 // Decode GEMV y[N] = W[N,K] . x[K], bf16 weights streamed with evict-first loads.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ x, bf16* __restrict__ y) {
-  pdl_entry();
   using namespace @NS@;
+  // This CTA's rows are contiguous: 2K bytes each, a multiple of 16 since K % 8 == 0.
+  if (threadIdx.x == 0) {
+    const int first = blockIdx.x * WARPS * RPW;
+    if (first < N) prefetch_l2(W + (size_t)first * K, (unsigned)(min(WARPS * RPW, N - first) * K * 2));
+  }
+  pdl_entry();
   extern __shared__ uint4 xs[];  // K/8 vectors
   for (int c = threadIdx.x; c < K / 8; c += WARPS * 32) xs[c] = reinterpret_cast<const uint4*>(x)[c];
   __syncthreads();
