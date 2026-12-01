@@ -6,5 +6,5 @@
 
 ## 2. Verification
 
-- [ ] 2.1 GB10: with the `attn_decode_combine` lookup made to fail, Llama 3.1 8B `verify` exits non-zero with no shared row and failing rows naming `attn_decode_split` and `attn_decode_combine`.
-- [ ] 2.2 GB10: the four shipped plans pass with no unchecked kernel: Llama 3.1 8B, Qwen3-30B-A3B BF16 (BF16 fused `moe layer` row), Flash Next NVFP4 (F9 `moe layer` row) and Qwen3-30B-A3B NVFP4 (no shared MoE row).
+- [x] 2.1 GB10: with the `attn_decode_combine` lookup made to fail, Llama 3.1 8B `verify` exits non-zero with no shared row and failing rows naming `attn_decode_split` and `attn_decode_combine` (at `0d001fd`).
+- [x] 2.2 GB10: the four shipped plans pass with no unchecked kernel: Llama 3.1 8B, Qwen3-30B-A3B BF16 (BF16 fused `moe layer` row), Flash Next NVFP4 (F9 `moe layer` row) and Qwen3-30B-A3B NVFP4 (no shared MoE row), at `0d001fd`: 51, 35, 21 and 30 rows.
