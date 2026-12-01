@@ -13,10 +13,11 @@ pub struct Row {
     pub gbs: Option<f64>,
 }
 
-/// The kernel entries `verify` launched since the last shared row, recorded where each launch
+/// The kernel entries `verify` launched in the current shared-row case, recorded where each launch
 /// returns. A shared row takes them as its evidence ([`Rows::push_launched`]), so a kernel a check
-/// found but never dispatched is not covered. Interior mutability lets the launch closures a check
-/// builds record through a shared reference.
+/// found but never dispatched is not covered. Each case opens with [`Launches::case`], so launches
+/// from a case that ended without its row never count for the next one. Interior mutability lets
+/// the launch closures a check builds record through a shared reference.
 #[derive(Default)]
 pub struct Launches(std::cell::RefCell<std::collections::BTreeSet<String>>);
 
@@ -36,6 +37,24 @@ impl Launches {
     /// The entries recorded since the last call, leaving the record empty.
     pub fn take(&self) -> std::collections::BTreeSet<String> {
         std::mem::take(&mut *self.0.borrow_mut())
+    }
+
+    /// Opens one shared-row case: empties the record now, and again when the returned guard drops,
+    /// so a case that returns or continues without pushing its row leaves nothing behind. Bind it
+    /// to a named variable (`let _case = ...`); `let _ = ...` drops it at once.
+    #[must_use = "the case ends when this guard drops"]
+    pub fn case(&self) -> Case<'_> {
+        self.take();
+        Case(self)
+    }
+}
+
+/// One open shared-row case ([`Launches::case`]); dropping it empties the launch record.
+pub struct Case<'a>(&'a Launches);
+
+impl Drop for Case<'_> {
+    fn drop(&mut self) {
+        self.0.take();
     }
 }
 

@@ -5,6 +5,7 @@
 - [x] 1.3 Host test through `estimate::Rows`: both attention kernels found, only the split's launch recorded, the shared row is dropped and both kernels fail; with both recorded, nothing fails; a second shared row without launches of its own is dropped. With `record` counting failed launches, or `push_launched` leaving the record in place, the test fails.
 - [x] 1.4 A dropped shared row adds a failing row for each kernel without a recorded launch; host test: seq 1 records both and pushes, seq 1000 records only the split, and `attn_decode_combine` fails for seq 1000 (with that failing row removed, the test fails).
 - [x] 1.5 A launch error of a kernel behind a shared row stops `verify` with `launching <entry>` in the error (`verify::launched`).
+- [x] 1.6 Each shared-row case opens with `Launches::case()`: each decode attention sequence length, and each MoE path after its lookups. Host test: a case that launches both kernels and ends without its row, then a split-only case: the row is dropped and `attn_decode_combine` fails (with the guard's drop or its open not emptying the record, the test fails).
 
 ## 2. Verification
 
@@ -14,3 +15,4 @@
 - [x] 2.4 GB10: with the `attn_decode_combine` launch skipped only in the seq 1000 case, Llama 3.1 8B `verify` exits non-zero with a failing `attn_decode_combine` row for seq 1000 after the earlier cases passed (at `a886f08`: exit 1, one check above tolerance).
 
 Runs: (sparkforge-probes `runs/2026-12-01-SHA-919-a886f08-*`).
+- [ ] 2.5 GB10: with the seq 37 case continuing without its row after launching both kernels, and seq 1000 skipping the combine launch, Llama 3.1 8B `verify` exits non-zero with a failing `attn_decode_combine` row for seq 1000.

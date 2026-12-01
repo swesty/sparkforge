@@ -671,6 +671,37 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     assert!(launches.take().is_empty());
     let mut again = sparkforge::estimate::Rows::default();
     assert!(!again.push_launched(&both, &launches, row("attn_decode (split+combine)")));
+    // A case that ends without its row leaves no launches behind (codex-review fp:5d3a30a5e787):
+    // the abandoned case launches both kernels, the next launches only the split, and the combine
+    // still fails for the next case.
+    let mut abandoned = sparkforge::estimate::Rows::default();
+    for k in g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_")) {
+        abandoned.push(row(&k.entry));
+    }
+    {
+        let _case = launches.case();
+        for e in both {
+            launches.record(e, Ok::<(), ()>(())).unwrap();
+        }
+    }
+    assert!(launches.take().is_empty(), "an abandoned case's launches are discarded when it ends");
+    for e in both {
+        launches.record(e, Ok::<(), ()>(())).unwrap();
+    }
+    drop(launches.case());
+    {
+        let _case = launches.case();
+        launches.record("attn_decode_split", Ok::<(), ()>(())).unwrap();
+        assert!(!abandoned.push_launched(&both, &launches, row("attn_decode (split+combine)")));
+    }
+    let failing: Vec<String> = abandoned.finish(&g, |_| true).into_iter().filter(|r| r.case != "ok").map(|r| r.kernel).collect();
+    assert_eq!(failing, vec!["attn_decode_combine".to_string(), "attn_decode_split".to_string()]);
+    // Opening a case also discards launches left by code that ran before it.
+    launches.record("attn_decode_combine", Ok::<(), ()>(())).unwrap();
+    {
+        let _case = launches.case();
+        assert!(launches.take().is_empty());
+    }
     // A passing case does not hide a later one (codex-review fp:a913ca455825): seq 1 records both
     // launches and pushes its row, seq 1000 records only the split, and the combine still gets a
     // failing row for seq 1000 although seq 1's row covered it.

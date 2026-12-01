@@ -276,6 +276,8 @@ impl Ctx<'_> {
         lens.retain(|&l| l <= ctx);
         lens.dedup();
         for len in lens {
+            // Each sequence length is its own case: its row needs its own launches.
+            let _case = log.case();
             // seq_len = *pos + 1: the kernel attends over positions 0..=pos.
             let l32 = s.memcpy_stod(&[len as i32 - 1])?;
             let run = |ml: &mut cudarc::driver::CudaSlice<f32>, acc: &mut cudarc::driver::CudaSlice<f32>, out: &mut cudarc::driver::CudaSlice<u16>| -> Result<()> {
@@ -2075,6 +2077,7 @@ impl Ctx<'_> {
         match l.path {
             MoePath::Bf16Fused => {
                 let (Some((kg, fg)), Some((kd, fd))) = (kernel(self.g, self.e, "moe_gate_up"), kernel(self.g, self.e, "moe_down")) else { return Ok(()) };
+                let _case = log.case();
                 let (gu_len, d_len) = (2 * inter * h, h * inter);
                 let ws = topk * (gu_len + d_len) * 2 + e * h * 2;
                 let (sets, routers, dram) = rotation(ws)?;
@@ -2166,6 +2169,7 @@ impl Ctx<'_> {
                 let found: Vec<_> = names.iter().map(|n| kernel(self.g, self.e, n)).collect();
                 if found.iter().any(|k| k.is_none()) { return Ok(()); }
                 let k: Vec<_> = found.into_iter().map(|k| k.expect("checked")).collect();
+                let _case = log.case();
                 let fp = |n: &str| self.p.gemv.iter().find(|g| g.linear == n).and_then(|g| g.fp4.clone()).expect("planned");
                 let (f1, f2) = (fp("expert_gate_up"), fp("expert_down"));
                 let mut frng = fp4::Rng(self.rng.next_u64() | 1);
