@@ -122,6 +122,10 @@ struct Ctx<'a> {
     rng: Rng,
     /// The result rows and the kernel entries they cover.
     rows: crate::estimate::Rows,
+    /// The kernels launched since the last shared row: each launch of a kernel a shared row covers
+    /// records its entry here. A reference, so a check's launch closures copy it without borrowing
+    /// the `Ctx`.
+    launches: &'a crate::estimate::Launches,
 }
 
 /// Looks up a generated kernel and its loaded function. Borrows `g`/`e`, not the `Ctx`, so the
@@ -131,6 +135,13 @@ fn kernel<'a>(g: &'a Generated, e: &'a Engine, entry: &str) -> Option<(&'a Kerne
     Some((k, e.func(entry)?))
 }
 
+/// Records `k` as launched when `launch` succeeded ([`crate::estimate::Launches::record`]). A launch
+/// error stops `verify` with an error naming the kernel, as every other launch error does, rather
+/// than becoming a row.
+fn launched<T>(log: &crate::estimate::Launches, k: &KernelEntry, launch: std::result::Result<T, cudarc::driver::DriverError>) -> Result<T> {
+    log.record(&k.entry, launch).with_context(|| format!("launching {}", k.entry))
+}
+
 impl Ctx<'_> {
 
     fn push(&mut self, kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
@@ -138,14 +149,13 @@ impl Ctx<'_> {
         self.rows.push(Row { kernel: kernel.into(), case, err, us, gbs });
     }
 
-    /// Pushes a row for the kernels in `names` ([`crate::estimate::Rows::push_shared`]). `found`
-    /// are the entries [`kernel`] returned, so a kernel whose lookup failed is never in it: after a
-    /// partial lookup the row is dropped and every kernel in `names` fails at the end. Each caller
-    /// launches every kernel it found before pushing the row.
-    fn push_shared(&mut self, names: &[&str], found: &[&KernelEntry], kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
+    /// Pushes a row for the kernels in `names` ([`crate::estimate::Rows::push_launched`]), with the
+    /// launches recorded since the last shared row as evidence. A kernel the check looked up but
+    /// never launched (or never recorded launching) is not in it, so the row is dropped and every
+    /// kernel in `names` fails at the end.
+    fn push_shared(&mut self, names: &[&str], kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
         let gbs = us.map(|t| bytes / (t * 1e3));
-        let found: Vec<&str> = found.iter().map(|k| k.entry.as_str()).collect();
-        self.rows.push_shared(names, &found, Row { kernel: kernel.into(), case, err, us, gbs });
+        self.rows.push_launched(names, self.launches, Row { kernel: kernel.into(), case, err, us, gbs });
     }
 
     fn rmsnorm(&mut self) -> Result<()> {
@@ -250,7 +260,7 @@ impl Ctx<'_> {
         let (Some((ks, fs)), Some((kc, fc))) = (kernel(self.g, self.e, "attn_decode_split"), kernel(self.g, self.e, "attn_decode_combine")) else {
             return Ok(());
         };
-        let s = self.e.stream().clone();
+        let (s, log) = (self.e.stream().clone(), self.launches);
         let a = &self.p.attn;
         let (hd, kvh, group, splits, heads) = (a.head_dim as usize, a.kv_heads as usize, a.group as usize, a.splits as usize, a.heads as usize);
         let ctx = a.ref_ctx as usize;
@@ -266,13 +276,15 @@ impl Ctx<'_> {
         lens.retain(|&l| l <= ctx);
         lens.dedup();
         for len in lens {
+            // Each sequence length is its own case: its row needs its own launches.
+            let _case = log.case();
             // seq_len = *pos + 1: the kernel attends over positions 0..=pos.
             let l32 = s.memcpy_stod(&[len as i32 - 1])?;
             let run = |ml: &mut cudarc::driver::CudaSlice<f32>, acc: &mut cudarc::driver::CudaSlice<f32>, out: &mut cudarc::driver::CudaSlice<u16>| -> Result<()> {
                 unsafe {
-                    s.launch_builder(fs).arg(&dq).arg(&dk).arg(&dv).arg(&mut *ml).arg(&mut *acc).arg(&l32).arg(&scale)
-                        .launch(cfg(ks.grid, ks.block, ks.dyn_smem))?;
-                    s.launch_builder(fc).arg(&*ml).arg(&*acc).arg(&mut *out).launch(cfg(kc.grid, kc.block, 0))?;
+                    launched(log, ks, s.launch_builder(fs).arg(&dq).arg(&dk).arg(&dv).arg(&mut *ml).arg(&mut *acc).arg(&l32).arg(&scale)
+                        .launch(cfg(ks.grid, ks.block, ks.dyn_smem)))?;
+                    launched(log, kc, s.launch_builder(fc).arg(&*ml).arg(&*acc).arg(&mut *out).launch(cfg(kc.grid, kc.block, 0)))?;
                 }
                 Ok(())
             };
@@ -296,7 +308,7 @@ impl Ctx<'_> {
             let us = if self.o.bench && len == ctx {
                 Some(time_us(&s, 50, |_| run(&mut ml, &mut acc, &mut out))?)
             } else { None };
-            self.push_shared(&["attn_decode_split", "attn_decode_combine"], &[ks, kc], "attn_decode (split+combine)", format!("seq {len}, {kvh}x{splits} CTAs"), err, us, (2 * len * kvh * hd * 2) as f64);
+            self.push_shared(&["attn_decode_split", "attn_decode_combine"], "attn_decode (split+combine)", format!("seq {len}, {kvh}x{splits} CTAs"), err, us, (2 * len * kvh * hd * 2) as f64);
         }
         Ok(())
     }
@@ -1939,7 +1951,7 @@ impl Ctx<'_> {
         use crate::{moe, plan::MoePath};
         let (Some(r), Some(l)) = (self.p.moe_router.clone(), self.p.moe_layer.clone()) else { return Ok(()) };
         let Some((kr, fr)) = kernel(self.g, self.e, "moe_router") else { return Ok(()) };
-        let s = self.e.stream().clone();
+        let (s, log) = (self.e.stream().clone(), self.launches);
         let (e, h, topk, inter, slots) = (r.experts as usize, l.hidden as usize, l.topk as usize, l.inter as usize, l.slots as usize);
         let to_f64 = |v: &[u16]| v.iter().map(|&x| bf2f(x) as f64).collect::<Vec<_>>();
         let x = self.rng.bf16(h);
@@ -2065,6 +2077,7 @@ impl Ctx<'_> {
         match l.path {
             MoePath::Bf16Fused => {
                 let (Some((kg, fg)), Some((kd, fd))) = (kernel(self.g, self.e, "moe_gate_up"), kernel(self.g, self.e, "moe_down")) else { return Ok(()) };
+                let _case = log.case();
                 let (gu_len, d_len) = (2 * inter * h, h * inter);
                 let ws = topk * (gu_len + d_len) * 2 + e * h * 2;
                 let (sets, routers, dram) = rotation(ws)?;
@@ -2083,8 +2096,8 @@ impl Ctx<'_> {
                                  weights: &mut cudarc::driver::CudaSlice<f32>, act: &mut cudarc::driver::CudaSlice<u16>, y: &mut cudarc::driver::CudaSlice<u16>| -> Result<()> {
                     route(&routers[c], logits, counter, ids, weights)?;
                     unsafe {
-                        s.launch_builder(fg).arg(&wgu).arg(&*ids).arg(&dx).arg(&mut *act).launch(cfg(kg.grid, kg.block, kg.dyn_smem))?;
-                        s.launch_builder(fd).arg(&wd).arg(&*ids).arg(&*weights).arg(&*act).arg(&mut *y).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
+                        launched(log, kg, s.launch_builder(fg).arg(&wgu).arg(&*ids).arg(&dx).arg(&mut *act).launch(cfg(kg.grid, kg.block, kg.dyn_smem)))?;
+                        launched(log, kd, s.launch_builder(fd).arg(&wd).arg(&*ids).arg(&*weights).arg(&*act).arg(&mut *y).launch(cfg(kd.grid, kd.block, kd.dyn_smem)))?;
                     }
                     Ok(())
                 };
@@ -2139,12 +2152,12 @@ impl Ctx<'_> {
                     (tw8[0], tw8[1]) = (1.0, 1.0);
                     let (dtw, dta, dti, dtw8) = (s.memcpy_stod(&tw)?, s.memcpy_stod(&ta)?, s.memcpy_stod(&tids)?, s.memcpy_stod(&tw8)?);
                     let mut ty = s.memcpy_stod(&vec![0xffffu16; h])?;
-                    unsafe { s.launch_builder(fd).arg(&dtw).arg(&dti).arg(&dtw8).arg(&dta).arg(&mut ty).launch(cfg(kd.grid, kd.block, kd.dyn_smem))? };
+                    unsafe { launched(log, kd, s.launch_builder(fd).arg(&dtw).arg(&dti).arg(&dtw8).arg(&dta).arg(&mut ty).launch(cfg(kd.grid, kd.block, kd.dyn_smem)))? };
                     let ty = s.memcpy_dtov(&ty)?;
                     ty[0] == f2bf(0.125) && ty[1..].iter().all(|&v| v == 0)
                 };
                 let flag = if topk < 2 || inter < 16 { "slot order not checked (one slot)" } else if order_ok { "slot dots reduced before the combine" } else { "SLOT PARTIALS MIXED BEFORE THE WARP REDUCE" };
-                self.push_shared(&["moe_gate_up", "moe_down"], &[kg, kd], "moe layer", format!("BF16 fused, experts {gids:?}{tie}: act {ea:.1e}, out {ey:.1e}, {flag}, 3 launches{note}"), if order_ok && bad.is_none() && timed_ok { ea.max(ey) } else { f64::INFINITY }, us, ws as f64);
+                self.push_shared(&["moe_gate_up", "moe_down"], "moe layer", format!("BF16 fused, experts {gids:?}{tie}: act {ea:.1e}, out {ey:.1e}, {flag}, 3 launches{note}"), if order_ok && bad.is_none() && timed_ok { ea.max(ey) } else { f64::INFINITY }, us, ws as f64);
             }
             MoePath::Composed | MoePath::MixedFused => {
                 use crate::{fp4, mx8};
@@ -2156,7 +2169,7 @@ impl Ctx<'_> {
                 let found: Vec<_> = names.iter().map(|n| kernel(self.g, self.e, n)).collect();
                 if found.iter().any(|k| k.is_none()) { return Ok(()); }
                 let k: Vec<_> = found.into_iter().map(|k| k.expect("checked")).collect();
-                let found: Vec<&KernelEntry> = k.iter().map(|&(e, _)| e).collect();
+                let _case = log.case();
                 let fp = |n: &str| self.p.gemv.iter().find(|g| g.linear == n).and_then(|g| g.fp4.clone()).expect("planned");
                 let (f1, f2) = (fp("expert_gate_up"), fp("expert_down"));
                 let mut frng = fp4::Rng(self.rng.next_u64() | 1);
@@ -2213,8 +2226,8 @@ impl Ctx<'_> {
                                    part: &mut CudaSlice<u8>, cnt: &mut CudaSlice<u32>| -> Result<()> {
                         let ka = &k[0];
                         unsafe {
-                            s.launch_builder(ka.1).arg(r.0).arg(r.1).arg(r.2).arg(ids).arg(x).arg(sh.0).arg(sh.1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
-                                .arg(&mut *part).arg(&mut *cnt).launch(cfg(ka.0.grid, ka.0.block, ka.0.dyn_smem))?;
+                            launched(log, ka.0, s.launch_builder(ka.1).arg(r.0).arg(r.1).arg(r.2).arg(ids).arg(x).arg(sh.0).arg(sh.1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
+                                .arg(&mut *part).arg(&mut *cnt).launch(cfg(ka.0.grid, ka.0.block, ka.0.dyn_smem)))?;
                         }
                         Ok(())
                     };
@@ -2222,8 +2235,8 @@ impl Ctx<'_> {
                                 out: &mut CudaSlice<u16>, part: &mut CudaSlice<u8>, cnt: &mut CudaSlice<u32>| -> Result<()> {
                         let kb = &k[1];
                         unsafe {
-                            s.launch_builder(kb.1).arg(r.0).arg(r.1).arg(r.2).arg(ids).arg(weights).arg(act).arg(sh.0).arg(sh.1).arg(sg)
-                                .arg(&mut *out).arg(&mut *part).arg(&mut *cnt).launch(cfg(kb.0.grid, kb.0.block, kb.0.dyn_smem))?;
+                            launched(log, kb.0, s.launch_builder(kb.1).arg(r.0).arg(r.1).arg(r.2).arg(ids).arg(weights).arg(act).arg(sh.0).arg(sh.1).arg(sg)
+                                .arg(&mut *out).arg(&mut *part).arg(&mut *cnt).launch(cfg(kb.0.grid, kb.0.block, kb.0.dyn_smem)))?;
                         }
                         Ok(())
                     };
@@ -2442,7 +2455,7 @@ impl Ctx<'_> {
                         else if !off_written { "ROUTED-ONLY OUTPUT NOT WRITTEN" } else if !silu_ok { "SILU TAIL LOST" } else if !small_ok { "SHARED SILU OPERAND NARROWED" }
                         else if !range_ok { "SHARED ROW RANGE LOST" } else if !cancel_ok { "SHARED ROW PRECISION LOST" } else if !zero_ok { "ZERO GATE READ THE SHARED ROW" }
                         else { "repeat bitwise, counters reset" };
-                    self.push_shared(names, &found, "moe layer", format!("F9 mixed, experts {gids:?}{tie}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), \
+                    self.push_shared(names, "moe layer", format!("F9 mixed, experts {gids:?}{tie}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), \
                         tails silu(-96) x 2^20 {:.3e} (f64 {want:.3e}), shared silu {:e} {:e}, 0.5 x 2^128 -> {:e}, residuals {:e} {:e}, gate 0 x inf -> {:e} {:e}, {flags}, 3 launches \
                         (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits){note}", silu_worst, bf2f(shared_small[0].0), bf2f(shared_small[1].0), bf2f(tout[0]), bf2f(tout[1]), bf2f(tout[2]),
                         bf2f(zout[1]), bf2f(zout[2]), f.gu_routed_ctas, f.gu_shared_ctas, f.gu_splits, f.dn_routed_ctas, f.dn_shared_ctas, f.dn_splits),
@@ -2459,21 +2472,21 @@ impl Ctx<'_> {
                     route(&routers[c], &mut b.logits, &mut b.counter, &mut b.ids, &mut b.weights)?;
                     let (kg, kd, ksg, ksd, ks, kc) = (&k[0], &k[1], &k[2], &k[3], &k[4], &k[5]);
                     unsafe {
-                        s.launch_builder(kg.1).arg(&w1).arg(&sf1).arg(&gs1).arg(&b.ids).arg(&dx).arg(&mut b.gu).arg(&mut b.part1).arg(&mut b.cnt1)
-                            .launch(cfg(kg.0.grid, kg.0.block, kg.0.dyn_smem))?;
+                        launched(log, kg.0, s.launch_builder(kg.1).arg(&w1).arg(&sf1).arg(&gs1).arg(&b.ids).arg(&dx).arg(&mut b.gu).arg(&mut b.part1).arg(&mut b.cnt1)
+                            .launch(cfg(kg.0.grid, kg.0.block, kg.0.dyn_smem)))?;
                         {
                             let mut shared_gu = b.gu.slice_mut(topk * 2 * inter..);
-                            s.launch_builder(ksg.1).arg(mw1).arg(ms1).arg(&dx).arg(&mut shared_gu).launch(cfg(ksg.0.grid, ksg.0.block, ksg.0.dyn_smem))?;
+                            launched(log, ksg.0, s.launch_builder(ksg.1).arg(mw1).arg(ms1).arg(&dx).arg(&mut shared_gu).launch(cfg(ksg.0.grid, ksg.0.block, ksg.0.dyn_smem)))?;
                         }
-                        s.launch_builder(ks.1).arg(&b.gu).arg(&mut b.act).launch(cfg(ks.0.grid, ks.0.block, 0))?;
-                        s.launch_builder(kd.1).arg(&w2).arg(&sf2).arg(&gs2).arg(&b.ids).arg(&b.act).arg(&mut b.dn).arg(&mut b.part2).arg(&mut b.cnt2)
-                            .launch(cfg(kd.0.grid, kd.0.block, kd.0.dyn_smem))?;
+                        launched(log, ks.0, s.launch_builder(ks.1).arg(&b.gu).arg(&mut b.act).launch(cfg(ks.0.grid, ks.0.block, 0)))?;
+                        launched(log, kd.0, s.launch_builder(kd.1).arg(&w2).arg(&sf2).arg(&gs2).arg(&b.ids).arg(&b.act).arg(&mut b.dn).arg(&mut b.part2).arg(&mut b.cnt2)
+                            .launch(cfg(kd.0.grid, kd.0.block, kd.0.dyn_smem)))?;
                         {
                             let shared_act = b.act.slice(topk * inter..);
                             let mut shared_dn = b.dn.slice_mut(topk * h..);
-                            s.launch_builder(ksd.1).arg(mw2).arg(ms2).arg(&shared_act).arg(&mut shared_dn).launch(cfg(ksd.0.grid, ksd.0.block, ksd.0.dyn_smem))?;
+                            launched(log, ksd.0, s.launch_builder(ksd.1).arg(mw2).arg(ms2).arg(&shared_act).arg(&mut shared_dn).launch(cfg(ksd.0.grid, ksd.0.block, ksd.0.dyn_smem)))?;
                         }
-                        s.launch_builder(kc.1).arg(&b.dn).arg(&b.weights).arg(&dx).arg(&dgate).arg(&mut b.out).launch(cfg(kc.0.grid, kc.0.block, 0))?;
+                        launched(log, kc.0, s.launch_builder(kc.1).arg(&b.dn).arg(&b.weights).arg(&dx).arg(&dgate).arg(&mut b.out).launch(cfg(kc.0.grid, kc.0.block, 0)))?;
                     }
                     Ok(())
                 };
@@ -2538,7 +2551,7 @@ impl Ctx<'_> {
                     }
                     note += &rerun(bad);
                 }
-                self.push_shared(names, &found, "moe layer", format!("composed, experts {gids:?}{tie}: gate/up {eg:.1e}, act {ea:.1e}, down {ed:.1e}, out {eo:.1e} (gate {sig:.2}), 7 launches{note}"),
+                self.push_shared(names, "moe layer", format!("composed, experts {gids:?}{tie}: gate/up {eg:.1e}, act {ea:.1e}, down {ed:.1e}, out {eo:.1e} (gate {sig:.2}), 7 launches{note}"),
                     if bad.is_none() && timed_ok { eg.max(ea).max(ed).max(eo) } else { f64::INFINITY }, us, ws as f64);
             }
         }
@@ -2655,7 +2668,8 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     crate::codegen::require_generated(g, &p.model.arch)?;
     // One stream, no cross-stream hazards: skip cudarc's per-argument event bookkeeping.
     unsafe { e.ctx().disable_event_tracking() };
-    let mut c = Ctx { p, g, e, o, rng: Rng(o.seed | 1), rows: Default::default() };
+    let launches = crate::estimate::Launches::default();
+    let mut c = Ctx { p, g, e, o, rng: Rng(o.seed | 1), rows: Default::default(), launches: &launches };
     // A prefill kernel the plan schedules but the manifest lacks would otherwise be skipped silently,
     // while `generate` needs it.
     for name in crate::codegen::missing_prefill_kernels(p, g) {
