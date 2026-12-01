@@ -138,10 +138,13 @@ impl Ctx<'_> {
     }
 
     /// Pushes a row named for more than one kernel; `entries` are the kernels its check launched,
-    /// covered by the same call so they never count as checked without the row.
-    fn push_covering(&mut self, entries: &[&str], kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
+    /// covered by the same call so they never count as checked without the row. They are the
+    /// entries [`kernel`] returned, so a kernel whose lookup failed can't be covered: a check that
+    /// finds only some of its kernels must not push the shared row, and the rest fail at the end.
+    fn push_covering(&mut self, entries: &[&KernelEntry], kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
         let gbs = us.map(|t| bytes / (t * 1e3));
-        self.rows.push_covering(entries, Row { kernel: kernel.into(), case, err, us, gbs });
+        let names: Vec<&str> = entries.iter().map(|k| k.entry.as_str()).collect();
+        self.rows.push_covering(&names, Row { kernel: kernel.into(), case, err, us, gbs });
     }
 
     fn rmsnorm(&mut self) -> Result<()> {
@@ -292,7 +295,7 @@ impl Ctx<'_> {
             let us = if self.o.bench && len == ctx {
                 Some(time_us(&s, 50, |_| run(&mut ml, &mut acc, &mut out))?)
             } else { None };
-            self.push_covering(&["attn_decode_split", "attn_decode_combine"], "attn_decode (split+combine)", format!("seq {len}, {kvh}x{splits} CTAs"), err, us, (2 * len * kvh * hd * 2) as f64);
+            self.push_covering(&[ks, kc], "attn_decode (split+combine)", format!("seq {len}, {kvh}x{splits} CTAs"), err, us, (2 * len * kvh * hd * 2) as f64);
         }
         Ok(())
     }
@@ -2140,7 +2143,7 @@ impl Ctx<'_> {
                     ty[0] == f2bf(0.125) && ty[1..].iter().all(|&v| v == 0)
                 };
                 let flag = if topk < 2 || inter < 16 { "slot order not checked (one slot)" } else if order_ok { "slot dots reduced before the combine" } else { "SLOT PARTIALS MIXED BEFORE THE WARP REDUCE" };
-                self.push_covering(&["moe_gate_up", "moe_down"], "moe layer", format!("BF16 fused, experts {gids:?}{tie}: act {ea:.1e}, out {ey:.1e}, {flag}, 3 launches{note}"), if order_ok && bad.is_none() && timed_ok { ea.max(ey) } else { f64::INFINITY }, us, ws as f64);
+                self.push_covering(&[kg, kd], "moe layer", format!("BF16 fused, experts {gids:?}{tie}: act {ea:.1e}, out {ey:.1e}, {flag}, 3 launches{note}"), if order_ok && bad.is_none() && timed_ok { ea.max(ey) } else { f64::INFINITY }, us, ws as f64);
             }
             MoePath::Composed | MoePath::MixedFused => {
                 use crate::{fp4, mx8};
@@ -2152,6 +2155,7 @@ impl Ctx<'_> {
                 let found: Vec<_> = names.iter().map(|n| kernel(self.g, self.e, n)).collect();
                 if found.iter().any(|k| k.is_none()) { return Ok(()); }
                 let k: Vec<_> = found.into_iter().map(|k| k.expect("checked")).collect();
+                let launched: Vec<&KernelEntry> = k.iter().map(|&(e, _)| e).collect();
                 let fp = |n: &str| self.p.gemv.iter().find(|g| g.linear == n).and_then(|g| g.fp4.clone()).expect("planned");
                 let (f1, f2) = (fp("expert_gate_up"), fp("expert_down"));
                 let mut frng = fp4::Rng(self.rng.next_u64() | 1);
@@ -2437,7 +2441,7 @@ impl Ctx<'_> {
                         else if !off_written { "ROUTED-ONLY OUTPUT NOT WRITTEN" } else if !silu_ok { "SILU TAIL LOST" } else if !small_ok { "SHARED SILU OPERAND NARROWED" }
                         else if !range_ok { "SHARED ROW RANGE LOST" } else if !cancel_ok { "SHARED ROW PRECISION LOST" } else if !zero_ok { "ZERO GATE READ THE SHARED ROW" }
                         else { "repeat bitwise, counters reset" };
-                    self.push_covering(names, "moe layer", format!("F9 mixed, experts {gids:?}{tie}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), \
+                    self.push_covering(&launched, "moe layer", format!("F9 mixed, experts {gids:?}{tie}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), \
                         tails silu(-96) x 2^20 {:.3e} (f64 {want:.3e}), shared silu {:e} {:e}, 0.5 x 2^128 -> {:e}, residuals {:e} {:e}, gate 0 x inf -> {:e} {:e}, {flags}, 3 launches \
                         (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits){note}", silu_worst, bf2f(shared_small[0].0), bf2f(shared_small[1].0), bf2f(tout[0]), bf2f(tout[1]), bf2f(tout[2]),
                         bf2f(zout[1]), bf2f(zout[2]), f.gu_routed_ctas, f.gu_shared_ctas, f.gu_splits, f.dn_routed_ctas, f.dn_shared_ctas, f.dn_splits),
@@ -2533,7 +2537,7 @@ impl Ctx<'_> {
                     }
                     note += &rerun(bad);
                 }
-                self.push_covering(names, "moe layer", format!("composed, experts {gids:?}{tie}: gate/up {eg:.1e}, act {ea:.1e}, down {ed:.1e}, out {eo:.1e} (gate {sig:.2}), 7 launches{note}"),
+                self.push_covering(&launched, "moe layer", format!("composed, experts {gids:?}{tie}: gate/up {eg:.1e}, act {ea:.1e}, down {ed:.1e}, out {eo:.1e} (gate {sig:.2}), 7 launches{note}"),
                     if bad.is_none() && timed_ok { eg.max(ea).max(ed).max(eo) } else { f64::INFINITY }, us, ws as f64);
             }
         }

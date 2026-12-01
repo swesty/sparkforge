@@ -629,6 +629,15 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
         // Infinite error fails any tolerance, so `verify` counts each and exits non-zero.
         assert!(all.iter().filter(|r| r.case != "ok").all(|r| r.err.is_infinite() && r.us.is_none()));
     }
+    // A shared row covers only the kernels it names as launched: one that covers
+    // `attn_decode_split` alone leaves `attn_decode_combine` failing (codex-review fp:5961adc4f2d6).
+    let mut partial = sparkforge::estimate::Rows::default();
+    for k in g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_")) {
+        partial.push(row(&k.entry));
+    }
+    partial.push_covering(&["attn_decode_split"], row("attn_decode (split+combine)"));
+    let failing: Vec<(String, String)> = partial.finish(&g, |_| true).into_iter().filter(|r| r.case != "ok").map(|r| (r.kernel, r.case)).collect();
+    assert_eq!(failing, vec![("attn_decode_combine".to_string(), "generated, but no check ran".to_string())]);
     // A row for every generated kernel adds nothing.
     let mut full = sparkforge::estimate::Rows::default();
     for k in g.kernels.iter().filter(|k| k.status == "generated") {
