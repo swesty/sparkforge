@@ -8,7 +8,7 @@ The code can't do that today: decode attention and every MoE layer path return w
 
 - The requirement states that a shared row covers only the kernels its check found and launched, and that a check which finds only some of them pushes no shared row.
 - A new scenario covers a partial lookup failure: `attn_decode_combine` gets a failing row and `verify` exits non-zero.
-- Shared rows go through `estimate::Rows::push_shared(names, launched, row)`, which appends the row and covers its kernels only when every name in `names` was launched, and otherwise drops it so each named kernel fails at the end. In `src/verify.rs`, `Ctx::push_shared` passes the `&KernelEntry` values `kernel()` returned as `launched`, so a kernel whose lookup failed is never among them.
+- Shared rows go through `estimate::Rows::push_shared(names, found, row)`, which appends the row and covers exactly the kernels in `names` only when every one was found, and otherwise drops it so each named kernel fails at the end. The row's own label covers nothing. In `src/verify.rs`, `Ctx::push_shared` passes the `&KernelEntry` values `kernel()` returned as `found`, so a kernel whose lookup failed is never among them. Each check launches every kernel it found before pushing its row; dispatch itself is not recorded.
 
 ## Impact
 

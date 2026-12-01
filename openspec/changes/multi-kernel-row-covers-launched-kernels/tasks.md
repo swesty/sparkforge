@@ -1,8 +1,8 @@
 ## 1. Shared rows need every named kernel launched
 
-- [x] 1.1 `estimate::Rows::push_shared(names, launched, row)` appends and covers only when every named kernel was launched, and drops the row otherwise.
+- [x] 1.1 `estimate::Rows::push_shared(names, found, row)` appends and covers exactly `names` only when every one was found, and drops the row otherwise; the row's label covers nothing.
 - [x] 1.2 `Ctx::push_shared` passes the entries `kernel()` returned: decode attention its split and combine, the BF16 MoE path its gate/up and down, the F9 and composed paths the entries their lookup returned.
-- [x] 1.3 Host test through `estimate::Rows`: after a split-only launch the shared row is dropped and both attention kernels fail; with `push_shared` made to ignore `launched`, the test fails.
+- [x] 1.3 Host test through `estimate::Rows`: after a split-only lookup the shared row is dropped and both attention kernels fail (with `push_shared` made to ignore `found`, the test fails); a shared row labelled `attn_decode_combine` leaves that kernel failing (with the label made to cover, the test fails).
 
 ## 2. Verification
 

@@ -138,13 +138,14 @@ impl Ctx<'_> {
         self.rows.push(Row { kernel: kernel.into(), case, err, us, gbs });
     }
 
-    /// Pushes a row named for the kernels in `names` ([`crate::estimate::Rows::push_shared`]).
-    /// `launched` are the entries [`kernel`] returned, so a kernel whose lookup failed is never in
-    /// it: after a partial lookup the row is dropped and every kernel it names fails at the end.
-    fn push_shared(&mut self, names: &[&str], launched: &[&KernelEntry], kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
+    /// Pushes a row for the kernels in `names` ([`crate::estimate::Rows::push_shared`]). `found`
+    /// are the entries [`kernel`] returned, so a kernel whose lookup failed is never in it: after a
+    /// partial lookup the row is dropped and every kernel in `names` fails at the end. Each caller
+    /// launches every kernel it found before pushing the row.
+    fn push_shared(&mut self, names: &[&str], found: &[&KernelEntry], kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
         let gbs = us.map(|t| bytes / (t * 1e3));
-        let launched: Vec<&str> = launched.iter().map(|k| k.entry.as_str()).collect();
-        self.rows.push_shared(names, &launched, Row { kernel: kernel.into(), case, err, us, gbs });
+        let found: Vec<&str> = found.iter().map(|k| k.entry.as_str()).collect();
+        self.rows.push_shared(names, &found, Row { kernel: kernel.into(), case, err, us, gbs });
     }
 
     fn rmsnorm(&mut self) -> Result<()> {
@@ -2155,7 +2156,7 @@ impl Ctx<'_> {
                 let found: Vec<_> = names.iter().map(|n| kernel(self.g, self.e, n)).collect();
                 if found.iter().any(|k| k.is_none()) { return Ok(()); }
                 let k: Vec<_> = found.into_iter().map(|k| k.expect("checked")).collect();
-                let launched: Vec<&KernelEntry> = k.iter().map(|&(e, _)| e).collect();
+                let found: Vec<&KernelEntry> = k.iter().map(|&(e, _)| e).collect();
                 let fp = |n: &str| self.p.gemv.iter().find(|g| g.linear == n).and_then(|g| g.fp4.clone()).expect("planned");
                 let (f1, f2) = (fp("expert_gate_up"), fp("expert_down"));
                 let mut frng = fp4::Rng(self.rng.next_u64() | 1);
@@ -2441,7 +2442,7 @@ impl Ctx<'_> {
                         else if !off_written { "ROUTED-ONLY OUTPUT NOT WRITTEN" } else if !silu_ok { "SILU TAIL LOST" } else if !small_ok { "SHARED SILU OPERAND NARROWED" }
                         else if !range_ok { "SHARED ROW RANGE LOST" } else if !cancel_ok { "SHARED ROW PRECISION LOST" } else if !zero_ok { "ZERO GATE READ THE SHARED ROW" }
                         else { "repeat bitwise, counters reset" };
-                    self.push_shared(names, &launched, "moe layer", format!("F9 mixed, experts {gids:?}{tie}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), \
+                    self.push_shared(names, &found, "moe layer", format!("F9 mixed, experts {gids:?}{tie}: act {ea:.1e} (routed and shared each), out {eo:.1e}, routed-only out {er:.1e}, gate {gsg:.3} ({es:.1e}), \
                         tails silu(-96) x 2^20 {:.3e} (f64 {want:.3e}), shared silu {:e} {:e}, 0.5 x 2^128 -> {:e}, residuals {:e} {:e}, gate 0 x inf -> {:e} {:e}, {flags}, 3 launches \
                         (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits){note}", silu_worst, bf2f(shared_small[0].0), bf2f(shared_small[1].0), bf2f(tout[0]), bf2f(tout[1]), bf2f(tout[2]),
                         bf2f(zout[1]), bf2f(zout[2]), f.gu_routed_ctas, f.gu_shared_ctas, f.gu_splits, f.dn_routed_ctas, f.dn_shared_ctas, f.dn_splits),
@@ -2537,7 +2538,7 @@ impl Ctx<'_> {
                     }
                     note += &rerun(bad);
                 }
-                self.push_shared(names, &launched, "moe layer", format!("composed, experts {gids:?}{tie}: gate/up {eg:.1e}, act {ea:.1e}, down {ed:.1e}, out {eo:.1e} (gate {sig:.2}), 7 launches{note}"),
+                self.push_shared(names, &found, "moe layer", format!("composed, experts {gids:?}{tie}: gate/up {eg:.1e}, act {ea:.1e}, down {ed:.1e}, out {eo:.1e} (gate {sig:.2}), 7 launches{note}"),
                     if bad.is_none() && timed_ok { eg.max(ea).max(ed).max(eo) } else { f64::INFINITY }, us, ws as f64);
             }
         }

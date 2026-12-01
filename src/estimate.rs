@@ -15,7 +15,7 @@ pub struct Row {
 
 /// `verify`'s result rows and the kernel entries they cover. A row covers the kernel it is named
 /// for, and [`Rows::push_shared`] covers the kernels behind a row named for several of them in the
-/// same call, only when the check launched every one, so no entry counts as checked without a row. [`Rows::finish`] appends a
+/// same call, only when the check found every one, so no entry counts as checked without a row. [`Rows::finish`] appends a
 /// failing row for each generated kernel no row covered.
 #[derive(Default)]
 pub struct Rows {
@@ -24,25 +24,23 @@ pub struct Rows {
 }
 
 impl Rows {
+    /// Appends a row for one kernel, which covers the kernel it is named for.
     pub fn push(&mut self, row: Row) {
-        self.push_covering(&[], row);
-    }
-
-    fn push_covering(&mut self, entries: &[&str], row: Row) {
         self.checked.insert(row.kernel.clone());
-        self.checked.extend(entries.iter().map(|e| e.to_string()));
         self.rows.push(row);
     }
 
-    /// Appends `row`, named for every kernel in `names`, covering them, only if the check
-    /// launched all of them (`launched`). After a partial lookup the row is dropped and returns
-    /// false, so every kernel it names gets a failing row from [`Rows::finish`] instead of the
-    /// launched ones counting as checked.
-    pub fn push_shared(&mut self, names: &[&str], launched: &[&str], row: Row) -> bool {
-        if !names.iter().all(|n| launched.contains(n)) {
+    /// Appends `row`, a row for every kernel in `names`, and covers exactly those kernels, only if
+    /// the check's lookup found all of them (`found`). After a partial lookup the row is dropped
+    /// and this returns false, so every kernel in `names` gets a failing row from [`Rows::finish`].
+    /// The row's own label covers nothing, even if it matches a kernel's name. Whether the check
+    /// then dispatched each kernel it found is the check's own code, not recorded here.
+    pub fn push_shared(&mut self, names: &[&str], found: &[&str], row: Row) -> bool {
+        if !names.iter().all(|n| found.contains(n)) {
             return false;
         }
-        self.push_covering(names, row);
+        self.checked.extend(names.iter().map(|e| e.to_string()));
+        self.rows.push(row);
         true
     }
 

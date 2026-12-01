@@ -23,3 +23,7 @@ After every check has run, `verify` SHALL add a failing row for each kernel with
 #### Scenario: Only some of a shared row's kernels are found
 - **WHEN** both decode attention kernels are generated and `attn_decode_split` is found but `attn_decode_combine` is not
 - **THEN** no `attn_decode (split+combine)` row is pushed, `attn_decode_combine` gets a failing row naming it, and `verify` exits non-zero
+
+#### Scenario: A shared row's label matches a kernel's name
+- **WHEN** a shared row is labelled with a generated kernel's name that is not among the kernels it was pushed for
+- **THEN** that kernel still gets a failing row unless another row covers it
