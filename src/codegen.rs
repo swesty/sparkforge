@@ -1553,32 +1553,132 @@ qsa_qk_norm_rope_kv_append(const bf16* projection, const bf16* qw, const bf16* k
   }
 }
 
-// Each block handles one query head. Online FP32 softmax consumes only selected causal positions.
+namespace qsa_attn_ns {
+// Lanes per key: each lane holds 32 consecutive dimensions of q, of a K/V row and of its partial
+// output, so a warp has 32 / G keys in flight and a block of D threads has 32 groups.
+constexpr int G = D / 32, GROUPS = 32 / G, WARPS = D / 32, NG = WARPS * GROUPS;
+static_assert(G >= 1 && G <= 32 && 32 % G == 0, "head_dim must be a power of two from 32 to 1024");
+// 16 E4M3 values to f32 (exact), element 0 in the lowest byte.
+__device__ void fp8x16(uint4 v, float* f) {
+  const unsigned w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 a = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w[i] & 0xffffu), __NV_E4M3)));
+    const float2 b = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(w[i] >> 16), __NV_E4M3)));
+    f[4 * i] = a.x; f[4 * i + 1] = a.y; f[4 * i + 2] = b.x; f[4 * i + 3] = b.y;
+  }
+}
+// Scale of a partial softmax state with maximum m under the merged maximum top (0 if empty).
+__device__ float rescale(float m, float top) { return m == NEG_INF ? 0.f : expf(m - top); }
+// This lane's 32 dimensions of a K or V row.
+__device__ void load_row(const unsigned char* base, size_t row, uint4& a, uint4& b) {
+  const uint4* p = reinterpret_cast<const uint4*>(base + row);
+  a = __ldg(p); b = __ldg(p + 1);
+}
+// One online-softmax step of a group over one key: score from the K row, then the V row.
+__device__ void attend(const float* x, uint4 k0, uint4 k1, uint4 v0, uint4 v1, unsigned mask,
+    float& maximum, float& denom, float* acc) {
+  float k[32];
+  fp8x16(k0, k); fp8x16(k1, k + 16);
+  float dot = 0.f;
+#pragma unroll
+  for (int j = 0; j < 32; ++j) dot += x[j] * k[j];
+#pragma unroll
+  for (int o = G / 2; o > 0; o >>= 1) dot += __shfl_xor_sync(mask, dot, o);
+  const float score = dot * SCALE;
+  const float next = fmaxf(maximum, score);
+  const float carry = expf(maximum - next), w = expf(score - next);
+  float v[32];
+  fp8x16(v0, v); fp8x16(v1, v + 16);
+#pragma unroll
+  for (int j = 0; j < 32; ++j) acc[j] = acc[j] * carry + w * v[j];
+  denom = denom * carry + w;
+  maximum = next;
+}
+}
+
+// Each block handles one query head; its 32 lane groups walk the selected list in parallel, one
+// key per group at a time, each with its own online FP32 softmax over the selected causal
+// positions. The selected list ends at its first -1 (the indexer pads with -1). Groups merge by an
+// XOR butterfly within the warp, then warps in fixed order: the result does not depend on timing.
 extern "C" __global__ void __launch_bounds__(qsa_attn_ns::D)
 qsa_sparse_attention(const bf16* q, const bf16* projection, const int* selected,
     const int* position, const unsigned char* keys, const unsigned char* values, bf16* out) {
   using namespace qsa_attn_ns;
-  const int head = blockIdx.x, d = threadIdx.x, pos = *position;
+  const int head = blockIdx.x, t = threadIdx.x, pos = *position;
   const int kv = head / (Q / KV);
-  __shared__ float totals[D / 32];
-  const float x = __bfloat162float(q[head * D + d]);
-  float maximum = NEG_INF, denom = 0.f, accum = 0.f;
-  for (int slot = 0; slot < WIDTH; ++slot) {
+  const int warp = t >> 5, lane = t & 31, sub = lane % G, group = warp * GROUPS + lane / G;
+  const unsigned group_mask = G == 32 ? 0xffffffffu : ((1u << G) - 1u) << (lane - sub);
+  __shared__ int live, causal[WIDTH];
+  __shared__ float warp_top[WARPS], warp_denom[WARPS], merged[D];
+  if (t == 0) live = WIDTH;
+  merged[t] = 0.f;
+  __syncthreads();
+  // Stage the selection in shared memory (-1 for a position past pos), so the walk below has no
+  // dependent global load before each row.
+  for (int slot = t; slot < WIDTH; slot += D) {
     const int key = selected[slot];
-    if (key < 0) break; // The indexer pads the selected prefix with -1.
-    if (key > pos) continue;
-    const size_t i = ((size_t)key * KV + kv) * D + d;
-    const float score = sum(x * fp8(keys[i]), totals) * SCALE;
-    const float next = fmaxf(maximum, score);
-    const float carry = expf(maximum - next), w = expf(score - next);
-    accum = accum * carry + w * fp8(values[i]);
-    denom = denom * carry + w;
-    maximum = next;
+    if (key < 0) atomicMin(&live, slot);
+    causal[slot] = key > pos ? -1 : key;
   }
-  const float gate = __bfloat162float(projection[(head * 2 + 1) * D + d]);
+  float x[32], acc[32];
+#pragma unroll
+  for (int j = 0; j < 32; j += 2) {
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(q + head * D + sub * 32 + j));
+    x[j] = f.x; x[j + 1] = f.y;
+    acc[j] = acc[j + 1] = 0.f;
+  }
+  __syncthreads();
+  const int n = live;
+  float maximum = NEG_INF, denom = 0.f;
+  // Two keys per group per step: both rows are requested before either is used.
+  for (int slot = group; slot < n; slot += 2 * NG) {
+    const int a = causal[slot], b = slot + NG < n ? causal[slot + NG] : -1;
+    uint4 ka0, ka1, va0, va1, kb0, kb1, vb0, vb1;
+    if (a >= 0) {
+      const size_t row = ((size_t)a * KV + kv) * D + sub * 32;
+      load_row(keys, row, ka0, ka1); load_row(values, row, va0, va1);
+    }
+    if (b >= 0) {
+      const size_t row = ((size_t)b * KV + kv) * D + sub * 32;
+      load_row(keys, row, kb0, kb1); load_row(values, row, vb0, vb1);
+    }
+    if (a >= 0) attend(x, ka0, ka1, va0, va1, group_mask, maximum, denom, acc);
+    if (b >= 0) attend(x, kb0, kb1, vb0, vb1, group_mask, maximum, denom, acc);
+  }
+  __syncwarp();
+  // Merge the warp's groups: lanes holding the same dimensions exchange states. The combine is
+  // symmetric, so both partners compute the same bits.
+#pragma unroll
+  for (int o = G; o < 32; o <<= 1) {
+    const float om = __shfl_xor_sync(0xffffffffu, maximum, o), od = __shfl_xor_sync(0xffffffffu, denom, o);
+    const float top = fmaxf(maximum, om), a = rescale(maximum, top), b = rescale(om, top);
+#pragma unroll
+    for (int j = 0; j < 32; ++j) acc[j] = acc[j] * a + __shfl_xor_sync(0xffffffffu, acc[j], o) * b;
+    denom = denom * a + od * b;
+    maximum = top;
+  }
+  if (lane == 0) warp_top[warp] = maximum;
+  __syncthreads();
+  float top = NEG_INF;
+#pragma unroll
+  for (int w = 0; w < WARPS; ++w) top = fmaxf(top, warp_top[w]);
+  const float mine = rescale(maximum, top);
+  if (lane == 0) warp_denom[warp] = denom * mine;
+  for (int w = 0; w < WARPS; ++w) {
+    if (warp == w && lane < G) {
+#pragma unroll
+      for (int j = 0; j < 32; ++j) merged[sub * 32 + j] += acc[j] * mine;
+    }
+    __syncthreads();
+  }
+  float total = 0.f;
+#pragma unroll
+  for (int w = 0; w < WARPS; ++w) total += warp_denom[w];
+  const float gate = __bfloat162float(projection[(head * 2 + 1) * D + t]);
   const float sigmoid = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-gate))));
-  const float attn = denom == 0.f ? 0.f : __bfloat162float(__float2bfloat16(accum / denom));
-  out[head * D + d] = __float2bfloat16(attn * sigmoid);
+  const float attn = total == 0.f ? 0.f : __bfloat162float(__float2bfloat16(merged[t] / total));
+  out[head * D + t] = __float2bfloat16(attn * sigmoid);
 }
 "#;
 
@@ -2734,7 +2834,8 @@ pub fn generate(p: &Plan) -> Generated {
             args: vec!["partials", "temperature", "sample_start", "rng_offset", "token", "out", "pos"] });
         let rotary = (m.head_dim as f64 * hybrid.mrope.partial_rotary_factor).round() as u32;
         let qsa_attention = p.qsa_indexer.is_some() && hybrid.qsa.output_gate
-            && m.head_dim.is_multiple_of(32) && m.head_dim <= 1024
+            // qsa_sparse_attention gives each lane 32 dimensions and a key D / 32 lanes.
+            && m.head_dim.is_power_of_two() && (32..=1024).contains(&m.head_dim)
             && m.kv_heads != 0 && m.heads.is_multiple_of(m.kv_heads)
             && rotary >= 2 && rotary <= m.head_dim && rotary.is_multiple_of(2);
         if qsa_attention {
