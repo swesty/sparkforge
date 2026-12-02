@@ -640,13 +640,13 @@ fn onboard(args: &[String]) -> Result<i32> {
             // uv puts the environment in <harness>/.venv. A read-only install (no usable .venv, and
             // the directory not writable) gets one in the user's cache instead, built from uv.lock
             // as shipped (`--locked`: the lock can't be rewritten there either). A .venv counts only
-            // when it holds pyvenv.cfg: an empty or half-made one left by setup would send uv to
-            // build inside the read-only tree. An environment the caller chose with
-            // UV_PROJECT_ENVIRONMENT is left alone.
-            if std::env::var_os("UV_PROJECT_ENVIRONMENT").is_none()
-                && !dir.join(".venv").join("pyvenv.cfg").is_file()
-                && !writable(&dir)
-            {
+            // when it holds pyvenv.cfg and an interpreter that resolves: an empty or half-made one
+            // left by setup, or one whose python link is dangling, would send uv to rebuild inside
+            // the read-only tree. An environment the caller chose with UV_PROJECT_ENVIRONMENT is
+            // left alone.
+            let venv = dir.join(".venv");
+            let usable_venv = venv.join("pyvenv.cfg").is_file() && venv.join("bin").join("python").exists();
+            if std::env::var_os("UV_PROJECT_ENVIRONMENT").is_none() && !usable_venv && !writable(&dir) {
                 c.env("UV_PROJECT_ENVIRONMENT", user_harness_env(&dir)?).arg("--locked");
             }
             c.arg("python");

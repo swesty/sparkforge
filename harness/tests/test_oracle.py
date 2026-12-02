@@ -670,8 +670,29 @@ def test_staging_left_by_a_killed_run_is_removed_by_the_next(tmp_path):
     for leftover in (tmp_path / ".oracle.tmp-killed", tmp_path / ".judge.tmp-killed"):
         (leftover / "reference").mkdir(parents=True)
         (leftover / "reference" / "0.safetensors").write_bytes(b"\0" * 4096)
+        (leftover / oracle.STAGING_MARKER).write_text(oracle.STAGING_MARKER_TEXT)  # as stage() leaves it
     run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=16)
     assert no_staging_left(tmp_path) and oracle.check_pair(out, judge)
+
+
+def test_a_directory_that_only_shares_the_staging_name_is_left_alone(tmp_path):
+    out = tmp_path / "results" / "oracle"
+    mine = tmp_path / "results" / ".oracle.tmp-manual"
+    mine.mkdir(parents=True)
+    (mine / "notes.txt").write_text("keep me")
+    with oracle.publication_lock([out]):
+        did = oracle.clear_staging([out])
+    assert (mine / "notes.txt").read_text() == "keep me"
+    assert any("left" in line and "no oracle staging marker" in line for line in did)
+
+
+def test_published_bundles_carry_no_staging_marker(tmp_path):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    out, judge = tmp_path / "oracle", tmp_path / "judge"
+    run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=16)
+    assert not (out / oracle.STAGING_MARKER).exists() and not (judge / oracle.STAGING_MARKER).exists()
+    assert verify_manifest(out) == [] and verify_manifest(judge) == []
 
 
 def test_a_second_run_publishing_into_the_same_directory_is_refused(tmp_path):
@@ -685,3 +706,35 @@ def test_a_second_run_publishing_into_the_same_directory_is_refused(tmp_path):
     assert p.returncode == 3 and "another oracle run" in p.stdout
     with oracle.publication_lock([out, judge]):  # released: it can be taken again
         pass
+
+
+def test_the_last_boundary_is_the_final_blocks_output_not_the_normed_state(tmp_path):
+    torch = pytest.importorskip("torch")
+    import transformers
+    from safetensors.torch import load_file
+    model = tiny_llama(tmp_path)
+    out = tmp_path / "oracle"
+    run_oracle(model, out, tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    t = load_file(str(out / "reference" / "fixed" / "0.safetensors"))
+    assert {"hidden.0", "hidden.1", "hidden.2", "final_norm"} <= set(t)  # embeddings, 2 blocks, final norm
+    m = transformers.AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16)
+    with torch.no_grad():
+        normed = m.model.norm(t["hidden.2"])
+    assert torch.equal(normed, t["final_norm"])  # final_norm is the norm of the last block's output ...
+    assert not torch.equal(t["hidden.2"], t["final_norm"])  # ... and hidden.2 is that output, unnormed
+
+
+def test_a_backup_that_cant_be_deleted_after_publishing_is_reported_not_raised(tmp_path, monkeypatch):
+    out, judge = fake_bundle(tmp_path / "oracle", "fixed", "a"), fake_bundle(tmp_path / "judge", "held_out", "a")
+    new_out = fake_bundle(tmp_path / ".oracle.tmp-1", "fixed", "b")
+    new_judge = fake_bundle(tmp_path / ".judge.tmp-1", "held_out", "b")
+    real = oracle.shutil.rmtree
+
+    def refuse_backups(p, *a, **k):
+        if Path(p).name.startswith(".oracle.old-"):
+            raise PermissionError(13, "Permission denied", str(p))  # a 0555 directory inside the old bundle
+        real(p, *a, **k)
+    monkeypatch.setattr(oracle.shutil, "rmtree", refuse_backups)
+    kept = commit([(new_judge, judge, "held_out"), (new_out, out, "fixed")])
+    assert oracle.check_pair(out, judge) == "b"
+    assert len(kept) == 1 and "published, but couldn't remove" in kept[0]

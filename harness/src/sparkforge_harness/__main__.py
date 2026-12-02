@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
                   "rerun the oracle", file=sys.stderr)
             return 2
         bar = measure(a.contexts, base, url=a.url, model=a.model, identity=identity, steps=a.steps, reps=a.reps,
-                      gpu=local_gpu())
+                      gpu=local_gpu(), oracle_run=manifest.get("run"), prompts_sha256=want)
         from .files import publish_text
         try:
             publish_text(a.out, json.dumps(bar, indent=2, allow_nan=False) + "\n")

@@ -9,7 +9,8 @@ checkpoint directory can't import a `sparkforge_harness` package shipped in it; 
 command line still resolve against the working directory.
 
 `uv run` keeps the environment in `<harness>/.venv`. When the harness is installed read-only (no
-`.venv` holding `pyvenv.cfg`, so an empty one left by setup doesn't count, and the directory not
+`.venv` holding `pyvenv.cfg` and an interpreter that resolves, so an empty or broken one left by
+setup doesn't count, and the directory not
 writable by the caller, as under a root-owned `/opt/sparkforge`), the
 binary points `UV_PROJECT_ENVIRONMENT` at `$XDG_CACHE_HOME/sparkforge/harness-env-<hash>` (or
 `~/.cache/...`) and passes `--locked`, so the first launch builds a per-user environment from the
@@ -25,7 +26,9 @@ Built so far:
 
 - `oracle <checkpoint> --out <dir> --judge-out <judge-dir> --held-out-prompts <file>`: loads the
   checkpoint in HF transformers (4.56 or later; safetensors only; a checkpoint with `auto_map` is
-  refused), records the hidden state at every layer boundary and the final logits, teacher forced on
+  refused), records the residual stream at every layer boundary (`hidden.0` is the embeddings,
+  `hidden.<i>` the output of decoder block i, the last one captured before the final norm, which is
+  kept separately as `final_norm`) and the final logits, teacher forced on
   the fixed prompts (in `prompts.py`, meant to be visible) and the judge's held-out prompts, measures
   the reference's noise floor from a second run with a different attention implementation, and writes a
   SHA-256 manifest in each directory.
@@ -35,7 +38,9 @@ Built so far:
     tokens and the `--max-tokens` cut, equal a fixed prompt's or are a prefix of one either way, since
     agents can read the fixed references. Positions a held-out prompt shares with the start of a fixed
     one are exposed all the same, so the judge's held-out prompts must diverge from every fixed prompt
-    within their first few tokens; that policy is the prompt author's, not checked here.
+    within their first few tokens, and must never reuse a prompt that was public before (such as the
+    held-out set an earlier revision of this repository shipped); that policy is the prompt author's,
+    not checked here.
   - `--out` (agent-readable) gets the fixed set, the floor and a manifest that also records the
     checkpoint's identity (`provenance.py`), taken before the model loads and checked again before
     publishing: if the checkpoint changed during the run, nothing is published. `--judge-out`
@@ -49,7 +54,9 @@ Built so far:
     holding anything its manifest doesn't list is kept, not deleted, and so is a previous bundle that
     gains such a file while it is being replaced). A run holds an exclusive lock on each destination's
     parent directory, so a second run publishing there stops at once, and it removes the
-    `.<name>.tmp-*` staging a killed run left behind. A directory is replaced only if it
+    `.<name>.tmp-*` staging a killed run left behind (only directories holding the oracle's staging
+    marker; anything else with that name is left and reported). A previous bundle that can't be
+    deleted after publication is reported, not treated as a failed publication. A directory is replaced only if it
     is empty or an oracle bundle of the same kind holding only directories and the regular files its
     manifest lists, so anything the oracle didn't write (a saved `speedbar.json`, a
     symlink, a FIFO) stops the run instead of being deleted.
@@ -69,8 +76,11 @@ Built so far:
     usage record's total.
   - `--url` must be just `http://host:port`: no user name or password, path, query (`?api_key=`) or
     fragment, since only the host and port are used and the URL is saved in the result.
-  - The checkpoint identity is a SHA-256 over every byte of every shard (plus config.json and the
-    index), so it costs one read of the weights per run.
+  - The checkpoint identity is a SHA-256 over every byte of every shard (the top-level
+    `.safetensors` files and every file the index names, subdirectories included) plus config.json and
+    the index, so it costs one read of the weights per run.
+  - `speedbar.json` records the oracle run id and the prompts' SHA-256 it measured, so a bar kept
+    beside a regenerated oracle can be told apart.
   - Two things the checks can't see, so they are the operator's to rule out: a server still holding
     weights it loaded before its root path was switched to another checkpoint (restart vLLM after
     changing what the path holds), and a loopback port that forwards to vLLM on another host mounting

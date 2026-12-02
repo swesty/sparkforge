@@ -9,8 +9,9 @@ two directories may not overlap, so mounting `out` in a sandbox exposes nothing 
 
 out (agent-readable):
     prompts.json                     {"fixed": token ids per prompt} (what every engine is fed)
-    reference/fixed/<n>.safetensors  input_ids, hidden.<i> (HF's hidden_states, embeddings = 0), logits,
-                                     in the dtype the model produced them
+    reference/fixed/<n>.safetensors  input_ids, hidden.<i> (the residual stream at each layer boundary:
+                                     embeddings = 0, then each decoder block's output), final_norm
+                                     (after the final norm), logits, in the dtype the model produced them
     floor/fixed/<n>.safetensors      the same prompts, run with a different attention implementation
     floor.json                       the noise floor (see `floor`)
     manifest.json                    SHA-256 and size of every file above, model and library versions
@@ -112,7 +113,8 @@ def sha256_file(path: Path) -> str:
 def write_manifest(out: Path, meta: dict) -> Path:
     """Checksums every file under `out` except the manifest itself, so a changed oracle file is
     detectable before the judge reads it."""
-    files = sorted(p for p in out.rglob("*") if p.is_file() and p.name != "manifest.json")
+    files = sorted(p for p in out.rglob("*") if p.is_file() and p.name != "manifest.json"
+                   and p != out / STAGING_MARKER)
     manifest = {
         **meta,
         "files": {str(p.relative_to(out)): {"sha256": sha256_file(p), "bytes": p.stat().st_size} for p in files},
@@ -143,18 +145,51 @@ def check_finite(tensors: dict, where: str) -> None:
         raise OracleError(f"{where} has non-finite values in {', '.join(sorted(bad))}")
 
 
+def decoder_layers(model):
+    """The model's list of decoder blocks (`model.model.layers` for Llama, Qwen and most others)."""
+    for get in (lambda m: m.model.layers, lambda m: m.get_decoder().layers):
+        try:
+            layers = get(model)
+        except AttributeError:
+            continue
+        if len(layers):
+            return layers
+    raise OracleError(f"can't find the decoder layers of {type(model).__name__}, so the layer boundaries "
+                      "can't be recorded")
+
+
 def forward_dump(model, ids: list[int], path: Path) -> dict:
     """Runs one teacher-forced forward pass and writes its tensors in the dtype the model produced
-    them (bf16 for a bf16 model, so nothing is rounded); returns them as float32 numpy arrays."""
+    them (bf16 for a bf16 model, so nothing is rounded); returns them as float32 numpy arrays.
+
+    `hidden.<i>` is the residual stream at layer boundary i: the embeddings for i = 0, then the
+    output of decoder block i. HF's `hidden_states` gives exactly that except for its last entry,
+    which Llama-family models take after the final RMSNorm, so the last block's raw output is
+    captured with a forward hook instead, and HF's last entry is kept as `final_norm`."""
     import torch
     from safetensors.torch import save_file
 
-    with torch.no_grad():
-        x = torch.tensor([ids], device=model.device)
-        out = model(input_ids=x, output_hidden_states=True, use_cache=False)
+    layers = decoder_layers(model)
+    captured = {}
+
+    def keep_output(module, args, output):
+        captured["last"] = output[0] if isinstance(output, (tuple, list)) else output
+    handle = layers[-1].register_forward_hook(keep_output)
+    try:
+        with torch.no_grad():
+            x = torch.tensor([ids], device=model.device)
+            out = model(input_ids=x, output_hidden_states=True, use_cache=False)
+    finally:
+        handle.remove()
+    states = out.hidden_states
+    if "last" not in captured or len(states) != len(layers) + 1:
+        raise OracleError(f"{type(model).__name__} gave {len(states)} hidden states for {len(layers)} decoder layers, "
+                          "so its layer boundaries can't be matched up")
     tensors = {"input_ids": x[0].to(torch.int64).cpu().contiguous(), "logits": out.logits[0].cpu().contiguous()}
-    for i, h in enumerate(out.hidden_states):
+    for i, h in enumerate(states[:-1]):
         tensors[f"hidden.{i}"] = h[0].cpu().contiguous()
+    tensors[f"hidden.{len(layers)}"] = captured["last"][0].cpu().contiguous()
+    tensors["final_norm"] = states[-1][0].cpu().contiguous()
     path.parent.mkdir(parents=True, exist_ok=True)
     save_file(tensors, str(path))
     return {k: (v.numpy() if k == "input_ids" else v.float().numpy()) for k, v in tensors.items()}
@@ -289,10 +324,25 @@ def check_outputs(out: Path, judge_out: Path) -> None:
     check_bundle(judge_out, "held_out")
 
 
+STAGING_MARKER = ".sparkforge-oracle-staging"
+STAGING_MARKER_TEXT = "a sparkforge oracle run is building this directory\n"
+
+
 def stage(dest: Path) -> Path:
-    """A fresh temporary directory beside `dest`, so the final rename stays on one filesystem."""
+    """A fresh temporary directory beside `dest`, so the final rename stays on one filesystem. It
+    holds a marker file from creation until just before publication, which is what lets
+    `clear_staging` tell a killed run's staging from a directory that only shares the name."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    return Path(tempfile.mkdtemp(prefix=f".{dest.name}.tmp-", dir=dest.parent))
+    d = Path(tempfile.mkdtemp(prefix=f".{dest.name}.tmp-", dir=dest.parent))
+    (d / STAGING_MARKER).write_text(STAGING_MARKER_TEXT)
+    return d
+
+
+def is_staging(d: Path) -> bool:
+    try:
+        return read_regular(d / STAGING_MARKER).decode("utf-8", "replace") == STAGING_MARKER_TEXT
+    except OSError:
+        return False
 
 
 def set_modes(root: Path, kind: str) -> None:
@@ -350,7 +400,11 @@ def commit(pairs: list[tuple[Path, Path, str]]) -> list[str]:
         except OracleError as e:
             kept.append(f"kept the previous bundle of {dest} at {aside / 'bundle'}: {e}")
             continue
-        shutil.rmtree(aside)
+        try:
+            shutil.rmtree(aside)
+        except OSError as e:
+            # Both new bundles are live, so this is cleanup, not a failed publication.
+            kept.append(f"published, but couldn't remove the previous bundle of {dest} at {aside}: {e}")
     return kept
 
 
@@ -412,16 +466,25 @@ def publication_lock(dests: list[Path]):
 
 
 def clear_staging(dests: list[Path]) -> list[str]:
-    """Removes the `.<name>.tmp-*` staging directories a killed run left beside each destination
-    (a crash or SIGKILL skips the cleanup in `run`). Call it only under `publication_lock`, which
-    guarantees no live run owns them; otherwise each retry would leave another full set of
-    references behind until the disk filled."""
+    """Removes the staging directories a killed run left beside each destination (a crash or
+    SIGKILL skips the cleanup in `run`), so retries don't pile up full sets of references until the
+    disk fills. Only a `.<name>.tmp-*` directory holding the oracle's staging marker is removed; one
+    that merely shares the name is left in place and reported. Call it only under
+    `publication_lock`, which guarantees no live run owns them."""
     did = []
     for dest in dests:
         for p in sorted(dest.parent.glob(f".{glob.escape(dest.name)}.tmp-*")):
-            if p.is_dir() and not p.is_symlink():
+            if not p.is_dir() or p.is_symlink():
+                continue
+            if not is_staging(p):
+                did.append(f"left {p} in place: it has no oracle staging marker, so it may not be the oracle's")
+                continue
+            try:
                 shutil.rmtree(p)
-                did.append(f"removed {p}, staging left by an interrupted run")
+            except OSError as e:
+                did.append(f"couldn't remove {p}, staging left by an interrupted run: {e}")
+                continue
+            did.append(f"removed {p}, staging left by an interrupted run")
     return did
 
 
@@ -481,7 +544,11 @@ def recover(pairs: list[tuple[Path, str]]) -> list[str]:
             except OracleError as e:
                 did.append(f"kept the stale backup {aside}: {e}")
                 continue
-            shutil.rmtree(aside)
+            try:
+                shutil.rmtree(aside)
+            except OSError as e:
+                did.append(f"couldn't remove the stale backup {aside}: {e}")
+                continue
             did.append(f"removed the stale backup {aside}")
     return did
 
@@ -575,6 +642,8 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
         write_manifest(so, {**meta, "set": "fixed"})
         set_modes(sj, "held_out")
         set_modes(so, "fixed")
+        (sj / STAGING_MARKER).unlink()  # last of all: from here on they are bundles, not staging
+        (so / STAGING_MARKER).unlink()
         for line in commit([(sj, judge_out, "held_out"), (so, out, "fixed")]):
             print(f"oracle: {line}", file=sys.stderr)
     finally:

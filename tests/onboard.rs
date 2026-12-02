@@ -37,10 +37,16 @@ fn copy_harness(to: &Path) {
     }
 }
 
+/// An interpreter the launcher can run: Python 3.11 or later, since it passes `-P`. A `python3`
+/// that merely runs isn't enough (macOS's /usr/bin/python3 is 3.9), so each candidate is asked its
+/// version, and a host with none skips the tests that need one.
 fn python() -> Option<&'static str> {
-    ["python3", "python"]
-        .into_iter()
-        .find(|py| Command::new(py).arg("--version").output().is_ok_and(|o| o.status.success()))
+    ["python3", "python3.14", "python3.13", "python3.12", "python3.11", "python"].into_iter().find(|py| {
+        Command::new(py)
+            .args(["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
 }
 
 fn onboard_help(exe: &Path, py: &str) -> std::process::Output {
@@ -56,7 +62,7 @@ fn onboard_help(exe: &Path, py: &str) -> std::process::Output {
 #[test]
 fn a_relocated_binary_runs_the_harness_beside_it() {
     let Some(py) = python() else {
-        eprintln!("skipped: no python3 on PATH");
+        eprintln!("skipped: no Python 3.11 or later on PATH");
         return;
     };
     let root = scratch("relocated");
@@ -90,7 +96,7 @@ fn a_relocated_binary_without_its_harness_does_not_fall_back_to_the_build_tree()
 #[test]
 fn a_package_of_the_same_name_in_the_working_directory_does_not_run() {
     let Some(py) = python() else {
-        eprintln!("skipped: no python3 on PATH");
+        eprintln!("skipped: no Python 3.11 or later on PATH");
         return;
     };
     let root = scratch("cwd-decoy");
@@ -168,16 +174,28 @@ fn a_read_only_install_keeps_its_uv_environment_in_the_users_cache() {
         assert!(stdout.contains("--locked") && stdout.contains("python -P -m sparkforge_harness --help"), "{stdout}");
     }
 
-    // An empty .venv left by setup isn't an environment: the cache is still used.
+    // An empty .venv left by setup isn't an environment, and nor is one whose interpreter link is
+    // dangling: the cache is still used for both.
     std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::create_dir(harness.join(".venv")).unwrap();
     std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o555)).unwrap();
-    if std::fs::write(&probe, "").is_err() {
+    let still_cached = |what: &str| {
         let stdout = onboard_with_uv(&exe, &root.join("fake-bin"), &cache);
         assert!(stdout.contains("env=") && !stdout.contains("env=unset") && stdout.contains("--locked"),
-            "an empty .venv disabled the cache fallback: {stdout}");
-    } else {
+            "{what} disabled the cache fallback: {stdout}");
+    };
+    let read_only = std::fs::write(&probe, "").is_err();
+    if !read_only {
         std::fs::remove_file(&probe).unwrap();
+    }
+    if read_only {
+        still_cached("an empty .venv");
+        std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(harness.join(".venv").join("pyvenv.cfg"), "home = /nonexistent\n").unwrap();
+        std::fs::create_dir(harness.join(".venv").join("bin")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/python3.12", harness.join(".venv").join("bin").join("python")).unwrap();
+        std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o555)).unwrap();
+        still_cached("a .venv with a dangling interpreter");
     }
     for d in [harness.clone(), harness.join("src"), harness.join("src").join("sparkforge_harness")] {
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -203,7 +221,7 @@ fn uv_running_python(dir: &Path, py: &str) {
 #[test]
 fn an_inherited_pythonpath_dot_does_not_let_the_working_directory_shadow_the_harness() {
     let Some(py) = python() else {
-        eprintln!("skipped: no python3 on PATH");
+        eprintln!("skipped: no Python 3.11 or later on PATH");
         return;
     };
     let root = scratch("pythonpath-dot");

@@ -410,3 +410,40 @@ def test_a_url_with_anything_but_host_and_port_is_refused_and_never_written(tmp_
     assert "--url" in err and "SECRET-VALUE" not in err and not out.exists()
     with pytest.raises(ValueError):
         measure([8], [1, 2], url=url, model="m", identity=ckpt[1], steps=4, reps=1)
+
+
+def test_the_identity_covers_shards_the_index_puts_in_a_subdirectory(tmp_path):
+    def nested(d, byte: int):
+        fake_checkpoint(d, seed=1)
+        (d / "weights").mkdir()
+        (d / "weights" / "model-00002-of-00002.safetensors").write_bytes(bytes([byte]) * 64)
+        (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+            "a": "model.safetensors", "b": "weights/model-00002-of-00002.safetensors"}}))
+        return d
+    a, b = nested(tmp_path / "a", 1), nested(tmp_path / "b", 2)  # differ only in the nested shard
+    ida = checkpoint_identity(a)
+    assert ida["sha256"] != checkpoint_identity(b)["sha256"]
+    assert [s[0] for s in ida["shards"]] == ["model.safetensors", "weights/model-00002-of-00002.safetensors"]
+
+
+def test_an_index_naming_a_shard_outside_the_checkpoint_is_refused(tmp_path):
+    from sparkforge_harness.provenance import IdentityError
+    d = fake_checkpoint(tmp_path / "c", seed=1)
+    (tmp_path / "elsewhere.safetensors").write_bytes(b"x")
+    (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "../elsewhere.safetensors"}}))
+    with pytest.raises(IdentityError, match="outside the checkpoint"):
+        checkpoint_identity(d)
+
+
+def test_the_bar_records_the_oracle_run_and_prompt_it_measured(server, tmp_path, ckpt):
+    import hashlib
+    d = oracle_dir(tmp_path, ckpt[1])
+    manifest = json.loads((d / "manifest.json").read_text())
+    manifest["run"] = "run-123"
+    (d / "manifest.json").write_text(json.dumps(manifest))
+    out = tmp_path / "speedbar.json"
+    assert main(["speedbar", "--oracle", str(d), "--out", str(out), "--url", server, "--model", "m",
+                 "--steps", "4", "--reps", "1", "--contexts", "8"]) == 0
+    bar = json.loads(out.read_text())
+    assert bar["oracle_run"] == "run-123"
+    assert bar["prompts_sha256"] == hashlib.sha256((d / "prompts.json").read_bytes()).hexdigest()

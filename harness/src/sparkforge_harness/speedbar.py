@@ -35,6 +35,9 @@ speedbar.json:
     why       (kind "none") why there is no comparable bar
     gpu       the local GPU's name from nvidia-smi, or null when there is none
     checkpoint_identity  the oracle's checkpoint identity the server was checked against
+    oracle_run      the run id of the oracle bundle whose prompt was measured
+    prompts_sha256  the SHA-256 of that bundle's prompts.json, as its manifest recorded it, so a bar
+                    kept beside a regenerated oracle can be told apart from one for its prompt
     contexts  one entry per context: {"ctx", "tok_s", "runs_tok_s"} when measured, or
               {"ctx", "tok_s": null, "why"} when that context has no comparable bar
 """
@@ -256,7 +259,7 @@ def provenance_problem(url: str, model: str, identity: dict) -> str | None:
                 "identity can't be checked against the oracle's")
     try:
         served = checkpoint_identity(path)
-    except OSError as e:
+    except (OSError, ValueError) as e:
         return f"couldn't read the served checkpoint {root}: {e}"
     if served["sha256"] != identity.get("sha256"):
         return (f"the server's {model!r} is checkpoint {root} (identity {served['sha256'][:16]}), not the oracle's "
@@ -265,7 +268,8 @@ def provenance_problem(url: str, model: str, identity: dict) -> str | None:
 
 
 def measure(contexts: list[int], base: list[int], *, url: str | None, model: str | None, identity: dict,
-            steps: int = 256, reps: int = 3, gpu: str | None = None) -> dict:
+            steps: int = 256, reps: int = 3, gpu: str | None = None, oracle_run: str | None = None,
+            prompts_sha256: str | None = None) -> dict:
     """vLLM's bar at each context when a server and model are given and the server is this host's,
     serving the oracle's checkpoint (`identity`); a context vLLM can't measure, and every context
     otherwise, has no comparable bar."""
@@ -276,7 +280,8 @@ def measure(contexts: list[int], base: list[int], *, url: str | None, model: str
         raise ValueError(problem)
     if reps < 1:
         raise ValueError("reps must be at least 1")
-    common = {"gpu": gpu, "checkpoint_identity": identity.get("sha256"), "steps": steps}
+    common = {"gpu": gpu, "checkpoint_identity": identity.get("sha256"), "oracle_run": oracle_run,
+              "prompts_sha256": prompts_sha256, "steps": steps}
 
     def none(why: str, **extra) -> dict:
         return {"kind": "none", "why": why, **extra, **common,

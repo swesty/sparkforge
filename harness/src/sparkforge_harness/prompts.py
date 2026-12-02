@@ -62,7 +62,10 @@ def tokenize_sets(tokenizer, max_tokens: int, held_out: list[str]) -> dict[str, 
     one is still exposed: one that differs from a fixed prompt only in its last token has almost
     every reference row public. How much divergence is enough is the judge's policy, not a rule
     here, so whoever writes the held-out file must make each prompt differ from every fixed one
-    within its first few tokens (not by reusing a fixed prompt's opening)."""
+    within its first few tokens (not by reusing a fixed prompt's opening). The same goes for any text
+    that has been public before, such as a held-out set an earlier revision of this repository
+    shipped: only the current fixed set is checked here, so the judge must not reuse a prompt that
+    was ever published."""
     def ids(text: str) -> list[int]:
         return list(tokenizer(text, add_special_tokens=True)["input_ids"][:max_tokens])
     sets = {"fixed": [ids(t) for t in FIXED], "held_out": [ids(t) for t in held_out]}
