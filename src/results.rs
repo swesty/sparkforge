@@ -235,27 +235,42 @@ pub fn write_json(path: &Path, inputs: &[&Path], value: &impl Serialize) -> Resu
 /// descriptor.
 ///
 /// The temporary name is `.sparkforge-<pid>-<n>.tmp`, at most 47 bytes and not derived from
-/// `path`'s, so any destination name the file system accepts works here. A candidate equal to
-/// `path`'s name or already present is skipped, so the report stays invisible until the rename
-/// and overlapping writes never share or delete each other's files: only a file this call created
-/// is removed. It is created mode 0600, so it is private while written; before the rename it takes
-/// the mode of an existing regular file at `path`, so a refresh never widens a report's mode bits.
-/// A new report stays 0600.
+/// `path`'s, so any destination name the file system accepts works here, except one matching that
+/// pattern (ignoring ASCII case): a report there could replace another write's temporary file.
+/// A path ending in `/` or `/.` is refused, since it names a directory. A candidate already
+/// present, or that the file system resolves to `path`'s entry (a case-insensitive alias), is
+/// skipped, so the report stays invisible until the rename and overlapping writes never share or
+/// delete each other's files: only a file this call created is removed. Just before the rename,
+/// the temporary entry must still be the file this call wrote. It is created mode 0600, so it is
+/// private while written; before the rename it takes the mode of an existing regular file at
+/// `path`, so a refresh never widens a report's mode bits. A new report stays 0600.
 ///
-/// Known limit: only the mode bits carry over, so an extended ACL on an existing report is not
-/// copied to its replacement. Every Spark runs as one account, so no other user's access depends
-/// on one.
+/// After the rename the directory is synced. An I/O error there is returned, because the report
+/// may not survive a crash; a file system that cannot sync a directory (EINVAL, ENOTSUP) is not
+/// an error.
+///
+/// Known limits, out of scope because every Spark runs as one account: only the mode bits carry
+/// over, so an extended ACL on an existing report is not copied to its replacement; `path`'s
+/// directory must be readable as well as writable and searchable (a mode-0300 drop directory
+/// fails); and the input check reads `inputs` again at publication, so retargeting both an input
+/// symlink and a report-directory symlink during one run can slip past it.
 pub fn write_atomic(path: &Path, inputs: &[&Path], bytes: &[u8], write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let ctx = || format!("writing {}", path.display());
-    let name = path.file_name().with_context(|| format!("{} names no file", path.display()))?;
+    let raw = path.as_os_str().as_bytes();
+    let name = path.file_name().filter(|_| !raw.ends_with(b"/") && !raw.ends_with(b"/.")).with_context(|| format!("{} names no file", path.display()))?;
+    if staging_name(name.as_bytes()) {
+        anyhow::bail!("--json {}: names like .sparkforge-<pid>-<n>.tmp are reserved for temporary files", path.display());
+    }
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir = std::fs::File::open(dir).with_context(ctx)?;
     let cname = std::ffi::CString::new(name.as_bytes()).with_context(ctx)?;
-    let (mut f, tmp) = at::stage(&dir, name, || NEXT.fetch_add(1, Ordering::Relaxed)).with_context(ctx)?;
+    let (mut f, tmp) = at::stage(&dir, &cname, || NEXT.fetch_add(1, Ordering::Relaxed)).with_context(ctx)?;
+    // Set once the temporary entry is not this call's file: renamed into place, or replaced.
+    let mut gone = false;
     let result = (|| -> Result<()> {
         write(&mut f, bytes)?;
         if let Some(mode) = at::stat(&dir, &cname, false).filter(|st| st.regular).map(|st| st.mode) {
@@ -265,25 +280,42 @@ pub fn write_atomic(path: &Path, inputs: &[&Path], bytes: &[u8], write: impl FnO
         if let Some(st) = at::stat(&dir, &cname, true) {
             refuse_id(st.id, path, &input_files(inputs)?)?;
         }
+        let m = f.metadata()?;
+        if at::stat(&dir, &tmp, false).map(|st| st.id) != Some((m.dev(), m.ino())) {
+            gone = true;
+            anyhow::bail!("the temporary file {} was replaced while the report was written", tmp.to_string_lossy());
+        }
         at::rename(&dir, &tmp, &cname)?;
-        // Best effort: the rename is durable once the directory is synced.
-        let _ = dir.sync_all();
-        Ok(())
+        gone = true;
+        dir_synced(dir.sync_all()).context("the report was renamed into place, but syncing its directory failed, so it may not survive a crash")
     })();
-    if result.is_err() {
+    if result.is_err() && !gone {
         at::unlink(&dir, &tmp);
     }
     result.with_context(ctx)
 }
 
+/// Whether `name` matches the temporary-file pattern `.sparkforge-*.tmp`, ignoring ASCII case.
+fn staging_name(name: &[u8]) -> bool {
+    let (pre, suf) = (b".sparkforge-", b".tmp");
+    name.len() >= pre.len() + suf.len() && name[..pre.len()].eq_ignore_ascii_case(pre) && name[name.len() - suf.len()..].eq_ignore_ascii_case(suf)
+}
+
+/// A directory sync's result, with "this file system cannot sync a directory" (EINVAL, ENOTSUP)
+/// counted as success.
+fn dir_synced(r: std::io::Result<()>) -> std::io::Result<()> {
+    match r {
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) => Ok(()),
+        r => r,
+    }
+}
+
 /// File operations relative to an open directory (`openat`, `fstatat`, `renameat`, `unlinkat`).
 mod at {
-    use std::ffi::{CStr, CString, OsStr};
+    use std::ffi::{CStr, CString};
     use std::fs::File;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::ffi::OsStrExt;
-
     pub struct Stat {
         pub id: super::FileId,
         pub mode: u32,
@@ -291,20 +323,28 @@ mod at {
     }
 
     /// Creates a new file mode 0600 in `dir` under the first name `.sparkforge-<pid>-<n>.tmp`, `n`
-    /// from `next`, that is not `name` and does not exist yet.
-    pub fn stage(dir: &File, name: &OsStr, mut next: impl FnMut() -> u64) -> io::Result<(File, CString)> {
+    /// from `next`, that does not exist yet and that the file system does not resolve to `name`'s
+    /// entry (a differently cased alias on a case-insensitive file system).
+    pub fn stage(dir: &File, name: &CStr, mut next: impl FnMut() -> u64) -> io::Result<(File, CString)> {
+        use std::os::unix::fs::MetadataExt;
         for _ in 0..64 {
-            let tmp = format!(".sparkforge-{}-{}.tmp", std::process::id(), next());
-            if tmp.as_bytes() == name.as_bytes() { continue }
-            let c = CString::new(tmp)?;
+            let c = CString::new(format!(".sparkforge-{}-{}.tmp", std::process::id(), next()))?;
             let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
             // SAFETY: `c` is NUL-terminated and outlives the call; a non-negative result is a new fd we own.
             let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags, 0o600 as libc::c_uint) };
-            if fd >= 0 {
-                return Ok((unsafe { File::from_raw_fd(fd) }, c));
+            if fd < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::AlreadyExists { return Err(e) }
+                continue;
             }
-            let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::AlreadyExists { return Err(e) }
+            // SAFETY: `fd` is a new descriptor nothing else owns.
+            let f = unsafe { File::from_raw_fd(fd) };
+            let m = f.metadata()?;
+            if stat(dir, name, false).is_some_and(|st| st.id == (m.dev(), m.ino())) {
+                unlink(dir, &c);
+                continue;
+            }
+            return Ok((f, c));
         }
         Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temporary file name"))
     }
@@ -340,21 +380,34 @@ mod at {
     #[cfg(test)]
     mod tests {
         #[test]
-        fn the_staging_name_skips_the_report_name_and_occupied_names() {
-            // codex-review fp:f9dd7e8c5e61: a report named like the next staging candidate, or a
-            // candidate left by an earlier process with the same ID, is skipped, so the staging
-            // file is never the report itself.
+        fn the_staging_name_skips_occupied_names_and_aliases_of_the_report() {
+            // codex-review fp:f9dd7e8c5e61: a candidate left by an earlier process with the same ID
+            // is skipped and kept. fp:87969b6b029b: a report name the file system resolves to the
+            // next candidate (a different case, on a case-insensitive file system) is skipped too,
+            // so the staging file is never the report itself.
+            use std::os::unix::fs::MetadataExt;
             let dir = std::env::temp_dir().join(format!("sparkforge-stage-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let pid = std::process::id();
-            let name = format!(".sparkforge-{pid}-0.tmp");
-            std::fs::write(dir.join(format!(".sparkforge-{pid}-1.tmp")), "left over").unwrap();
+            std::fs::write(dir.join(format!(".sparkforge-{pid}-0.tmp")), "left over").unwrap();
+            let name = format!(".SPARKFORGE-{pid}-1.TMP");
             let d = std::fs::File::open(&dir).unwrap();
             let mut n = 0;
-            let (_, tmp) = super::stage(&d, std::ffi::OsStr::new(&name), || { n += 1; n - 1 }).unwrap();
-            assert_eq!(tmp.to_str().unwrap(), format!(".sparkforge-{pid}-2.tmp"));
-            assert_eq!(std::fs::read_to_string(dir.join(format!(".sparkforge-{pid}-1.tmp"))).unwrap(), "left over");
+            let (f, tmp) = super::stage(&d, &std::ffi::CString::new(name.clone()).unwrap(), || { n += 1; n - 1 }).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join(format!(".sparkforge-{pid}-0.tmp"))).unwrap(), "left over");
+            let staged = f.metadata().unwrap().ino();
+            assert!(std::fs::metadata(dir.join(&name)).map_or(true, |m| m.ino() != staged), "{tmp:?} is an alias of {name}");
             std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn only_a_directory_sync_that_cannot_work_counts_as_synced() {
+            // codex-review fp:ff7b35cf9377: an I/O error syncing the directory is returned.
+            let os = std::io::Error::from_raw_os_error;
+            assert!(super::super::dir_synced(Ok(())).is_ok());
+            assert!(super::super::dir_synced(Err(os(libc::EINVAL))).is_ok());
+            assert!(super::super::dir_synced(Err(os(libc::ENOTSUP))).is_ok());
+            assert_eq!(super::super::dir_synced(Err(os(libc::EIO))).unwrap_err().raw_os_error(), Some(libc::EIO));
         }
     }
 }

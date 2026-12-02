@@ -300,3 +300,51 @@ fn a_report_lands_in_the_directory_it_was_opened_in() {
     assert_eq!(names, vec!["model.safetensors".to_string()]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_report_path_naming_a_directory_is_refused() {
+    // `report.json/` names a directory, so it fails and leaves an existing report.json byte for
+    // byte instead of replacing it (codex-review fp:d79ab4c30f5a).
+    let dir = std::env::temp_dir().join(format!("sparkforge-slash-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("report.json");
+    std::fs::write(&path, "previous report\n").unwrap();
+    for spelling in ["report.json/", "report.json/."] {
+        let err = write_json(&dir.join(spelling), &[], &json!({"passed": true})).unwrap_err();
+        assert!(format!("{err:#}").contains("names no file"), "{err:#}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous report\n");
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(names, vec!["report.json".to_string()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_report_cannot_replace_another_writes_temporary_file() {
+    // A report named like a temporary file, in any ASCII case, is refused, so it cannot replace
+    // a write in progress (codex-review fp:1915f895c39d, fp:87969b6b029b). If the temporary file
+    // is replaced anyway, the write fails, leaves the previous report and keeps the replacement.
+    let dir = std::env::temp_dir().join(format!("sparkforge-staged-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [".sparkforge-1-0.tmp", ".SPARKFORGE-1-0.TMP"] {
+        let err = write_json(&dir.join(name), &[], &json!({"passed": true})).unwrap_err();
+        assert!(format!("{err:#}").contains("reserved for temporary files"), "{err:#}");
+    }
+    let path = dir.join("bench.json");
+    std::fs::write(&path, "previous report\n").unwrap();
+    let err = write_atomic(&path, &[], b"outer\n", |f, b| {
+        use std::io::Write;
+        f.write_all(b)?;
+        let tmp = std::fs::read_dir(&dir)?.map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap().to_str().unwrap().starts_with(".sparkforge-")).unwrap();
+        std::fs::write(dir.join("other"), "another writer\n")?;
+        std::fs::rename(dir.join("other"), tmp)
+    }).unwrap_err();
+    assert!(format!("{err:#}").contains("was replaced"), "{err:#}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous report\n");
+    let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names[1], "bench.json");
+    assert_eq!(std::fs::read_to_string(dir.join(&names[0])).unwrap(), "another writer\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
