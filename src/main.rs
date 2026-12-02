@@ -430,22 +430,36 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     let mut timed = Vec::new();
     for &c in bench_ctx {
         anyhow::ensure!(c >= 1, "a context length of 0");
-        rt.clear_cache()?;
-        rt.set(c, prompt[prompt.len() - 1] as usize)?;
-        rt.step()?;
-        rt.step()?;
-        s.synchronize()?;
-        // An event after each replay times every step on the stream itself, with no host sync
-        // between steps; the wall clock around the loop gives the mean the text reports.
+        // From a zeroed cache at position c, two untimed warm-up steps.
+        let start = |rt: &mut Runtime| -> Result<()> {
+            rt.clear_cache()?;
+            rt.set(c, prompt[prompt.len() - 1] as usize)?;
+            rt.step()?;
+            rt.step()?;
+            Ok(s.synchronize()?)
+        };
+        start(&mut rt)?;
+        // The wall clock around the replays gives the mean the text reports; nothing else runs in it.
         let t0 = std::time::Instant::now();
-        let mut events = vec![s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?];
         for _ in 0..BENCH_STEPS {
             rt.step()?;
-            events.push(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?);
         }
         s.synchronize()?;
         let ms = t0.elapsed().as_secs_f64() * 1e3 / BENCH_STEPS as f64;
-        let step_ms = events.windows(2).map(|w| w[0].elapsed_ms(&w[1]).map(f64::from)).collect::<Result<Vec<_>, _>>()?;
+        // Per-step times only for the JSON report, from a second pass over the same positions with
+        // an event after each replay (no host sync between steps), so they never touch `ms`.
+        let step_ms = if json.is_some() {
+            start(&mut rt)?;
+            let mut events = vec![s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?];
+            for _ in 0..BENCH_STEPS {
+                rt.step()?;
+                events.push(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?);
+            }
+            s.synchronize()?;
+            events.windows(2).map(|w| w[0].elapsed_ms(&w[1]).map(f64::from)).collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         // The timed steps are at positions c + 2 .. c + 2 + BENCH_STEPS, after the two warm-ups.
         let (from, to) = (c + 2, c + 2 + BENCH_STEPS);
         let ceiling = plan::decode_ceiling_over(&spec, &GB10, 2048, from, to);
@@ -453,9 +467,12 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
             1e3 / ms);
         timed.push(sparkforge::results::BenchContext::new(c, [from, to], step_ms, ms, ceiling));
     }
+    // Written before the tolerance check below, with the check's outcome in it, so a report from
+    // a run that fails the check says so.
     if let Some(path) = json {
         let env = sparkforge::runtime::cuda_env(s.context());
-        sparkforge::results::write_json(path, &sparkforge::results::BenchReport { contexts: timed, env })?;
+        let check = sparkforge::results::Check::new(check, worst, TOL, agree);
+        sparkforge::results::write_json(path, &sparkforge::results::BenchReport { check, contexts: timed, env })?;
     }
     anyhow::ensure!(worst < TOL, "logits differ from the CPU reference by {worst:.2e}, above tolerance {TOL:.4}");
     Ok(())

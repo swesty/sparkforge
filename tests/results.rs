@@ -2,7 +2,7 @@
 //! (spec `gpu-runtime`): the layouts, checked on the host.
 use serde_json::json;
 use sparkforge::estimate::Row;
-use sparkforge::results::{cuda_version, median, verify_report, BenchContext, BenchReport, Env};
+use sparkforge::results::{cuda_version, median, verify_report, write_atomic, write_json, BenchContext, BenchReport, Check, Env};
 use sparkforge::{codegen, config::ModelSpec, plan, target::GB10};
 use std::collections::BTreeSet;
 
@@ -51,7 +51,8 @@ fn a_coverage_guard_failure_is_a_failing_row_with_null_error() {
 fn the_bench_record_holds_every_step_the_median_and_the_printed_mean() {
     let c = BenchContext::new(4096, [4098, 4130], vec![35.4, 35.1, 36.0, 35.2], 35.5, 31.9);
     assert_eq!(c.median_ms, (35.2 + 35.4) / 2.0);
-    let j = serde_json::to_value(BenchReport { contexts: vec![c], env: Env::default() }).unwrap();
+    let j = serde_json::to_value(BenchReport { check: Check::Skipped, contexts: vec![c], env: Env::default() }).unwrap();
+    assert_eq!(j["check"], json!({"status": "skipped"}));
     let ctx = &j["contexts"][0];
     assert_eq!(ctx["ctx"], json!(4096));
     assert_eq!(ctx["positions"], json!([4098, 4130]));
@@ -59,7 +60,7 @@ fn the_bench_record_holds_every_step_the_median_and_the_printed_mean() {
     assert_eq!(ctx["mean_ms"], json!(35.5));
     assert_eq!(ctx["tok_s"], json!(1e3 / 35.5));
     assert_eq!(ctx["ceiling_tok_s"], json!(31.9));
-    for k in ["host", "gpu", "nvidia_driver", "cuda_driver_api", "nvrtc", "commit", "dirty"] {
+    for k in ["host", "gpu", "nvidia_driver", "cuda_driver_api", "nvrtc", "commit", "dirty", "commit_source"] {
         assert!(j["env"].get(k).is_some(), "env.{k}");
     }
 }
@@ -78,12 +79,66 @@ fn cuda_versions_read_as_major_minor() {
 }
 
 #[test]
-fn the_host_side_environment_names_the_host_and_commit() {
+fn the_host_side_environment_names_the_host_and_the_build_time_commit() {
     let env = Env::host_side();
     assert!(env.host.as_deref().is_some_and(|h| !h.is_empty()));
-    // The tests run from a git checkout, so the commit is a full hash.
-    let commit = env.commit.expect("commit");
-    assert!(commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit()), "{commit}");
-    assert!(env.dirty.is_some());
     assert!(env.gpu.is_none() && env.nvrtc.is_none());
+    // The commit is the one `build.rs` captured, so it is fixed for this binary whatever the
+    // checkout holds when it runs (codex-review fp:d29007f79d13). Built from a checkout (or with
+    // a marker or override) it is a full hash with a source; from a tree exported without Git
+    // metadata it is absent, and so are the dirty flag and source (codex-review fp:760456f1e176).
+    match &env.commit {
+        Some(commit) => {
+            assert!(commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit()), "{commit}");
+            assert!(matches!(env.commit_source.as_deref(), Some("git" | "spark-sync" | "env")), "{:?}", env.commit_source);
+        }
+        None => assert!(env.dirty.is_none() && env.commit_source.is_none(), "{env:?}"),
+    }
+    assert_eq!(env.commit.as_deref().unwrap_or(""), env!("SPARKFORGE_COMMIT"));
+}
+
+#[test]
+fn the_bench_check_is_skipped_passed_or_failed() {
+    // A report from a run that failed the reference check says so, and a skipped check is not a
+    // pass (codex-review fp:5affa5764072).
+    assert_eq!(Check::new(0, 0.0, 0.015625, 0), Check::Skipped);
+    let passed = Check::new(3, 1e-3, 0.015625, 3);
+    assert!(matches!(passed, Check::Passed { positions: 3, argmax_agree: 3, .. }));
+    assert_eq!(serde_json::to_value(&passed).unwrap(), json!({"status": "passed", "positions": 3, "worst_error": 1e-3, "tolerance": 0.015625, "argmax_agree": 3}));
+    // At the tolerance it fails, as `generate`'s `worst < TOL` rule does.
+    assert!(matches!(Check::new(3, 0.015625, 0.015625, 2), Check::Failed { .. }));
+    // A NaN worst error fails and serializes as null.
+    let nan = serde_json::to_value(Check::new(1, f64::NAN, 0.015625, 0)).unwrap();
+    assert_eq!(nan["status"], json!("failed"));
+    assert!(nan["worst_error"].is_null());
+}
+
+#[test]
+fn a_failed_report_write_keeps_the_previous_report() {
+    // A write that fails partway leaves the previous report byte for byte and no temporary file
+    // (codex-review fp:59150419d08d); a successful one replaces it.
+    let dir = std::env::temp_dir().join(format!("sparkforge-results-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("verify.json");
+    std::fs::write(&path, "previous report\n").unwrap();
+    let err = write_atomic(&path, b"new report that does not fit\n", |f, b| {
+        use std::io::Write;
+        f.write_all(&b[..5])?;
+        Err(std::io::Error::other("no space left on device"))
+    }).unwrap_err();
+    assert!(format!("{err:#}").contains("no space left on device"), "{err:#}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous report\n");
+    let names = |d: &std::path::Path| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names(&dir), vec!["verify.json".to_string()]);
+    write_json(&path, &json!({"passed": true})).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\n  \"passed\": true\n}\n");
+    // A symlink at the destination is replaced, not written through.
+    let target = dir.join("config.json");
+    std::fs::write(&target, "{\"model_type\": \"llama\"}").unwrap();
+    let link = dir.join("report.json");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    write_json(&link, &json!({"passed": false})).unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"model_type\": \"llama\"}");
+    assert!(!std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -5,6 +5,7 @@
 use crate::estimate::Row;
 use anyhow::{Context, Result};
 use serde::Serialize;
+use std::io::Write;
 use std::path::Path;
 
 /// Where and from what a result was produced. A field is `None` when it couldn't be read.
@@ -19,24 +20,28 @@ pub struct Env {
     pub cuda_driver_api: Option<String>,
     /// NVRTC version, which compiles the generated kernels, for example `13.0`.
     pub nvrtc: Option<String>,
-    /// `git rev-parse HEAD` of the source tree this binary was built from, read at run time.
+    /// The commit this binary was built from, captured at build time (`build.rs`), so a binary
+    /// reports its own source even after the checkout moves.
     pub commit: Option<String>,
-    /// Whether that tree had uncommitted changes.
+    /// Whether that tree had uncommitted changes to tracked files when it was built.
     pub dirty: Option<bool>,
+    /// Where the build read the commit: `git`, `spark-sync` (the `.sparkforge-owner` marker in a
+    /// spark-5 rsync copy, which has no `.git`), or `env` (`SPARKFORGE_SOURCE_COMMIT`).
+    pub commit_source: Option<String>,
 }
 
 impl Env {
-    /// The fields the host can read: hostname and source commit. The GPU fields stay `None`.
+    /// The fields the host can read: hostname and the build-time source revision. The GPU fields
+    /// stay `None`. The revision is `None` when the build found none (a tree exported without
+    /// Git metadata and no marker).
     pub fn host_side() -> Env {
-        let git = |args: &[&str]| {
-            std::process::Command::new("git").arg("-C").arg(env!("CARGO_MANIFEST_DIR")).args(args).output().ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        };
+        let built = |v: &'static str| Some(v.to_string()).filter(|v| !v.is_empty());
+        let commit = built(env!("SPARKFORGE_COMMIT"));
         Env {
             host: hostname(),
-            commit: git(&["rev-parse", "HEAD"]),
-            dirty: git(&["status", "--porcelain", "--untracked-files=no"]).map(|s| !s.is_empty()),
+            dirty: built(env!("SPARKFORGE_DIRTY")).map(|d| d == "1"),
+            commit_source: commit.as_ref().map(|_| env!("SPARKFORGE_SOURCE").to_string()),
+            commit,
             ..Env::default()
         }
     }
@@ -101,7 +106,8 @@ pub struct BenchContext {
     pub ctx: usize,
     /// The timed steps' positions, `from..to`.
     pub positions: [usize; 2],
-    /// Each timed step, from CUDA events recorded between graph replays.
+    /// Each timed step, from CUDA events recorded between graph replays in a second pass over the
+    /// same positions, after the wall-clock measurement, so the events never add to `mean_ms`.
     pub step_ms: Vec<f64>,
     pub median_ms: f64,
     /// Wall-clock mean over the timed steps: the ms per token the text output prints.
@@ -112,8 +118,34 @@ pub struct BenchContext {
     pub ceiling_tok_s: f64,
 }
 
+/// The decode bench's reference check (`generate --check N`): skipped, or the positions checked
+/// against the CPU reference, the worst logits error and whether it is under the tolerance (the
+/// rule `generate` exits non-zero on). `argmax_agree` counts positions where the greedy token
+/// matched the reference's; it is reported, not part of the pass rule.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum Check {
+    Skipped,
+    Passed { positions: usize, worst_error: f64, tolerance: f64, argmax_agree: usize },
+    Failed { positions: usize, worst_error: f64, tolerance: f64, argmax_agree: usize },
+}
+
+impl Check {
+    /// `Skipped` for no positions; otherwise `Passed` only when `worst_error < tolerance` (so a NaN
+    /// worst error fails, and serializes as `null`).
+    pub fn new(positions: usize, worst_error: f64, tolerance: f64, argmax_agree: usize) -> Check {
+        match positions {
+            0 => Check::Skipped,
+            _ if worst_error < tolerance => Check::Passed { positions, worst_error, tolerance, argmax_agree },
+            _ => Check::Failed { positions, worst_error, tolerance, argmax_agree },
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct BenchReport {
+    /// The reference check, so a report saved from a run that failed it says so.
+    pub check: Check,
     pub contexts: Vec<BenchContext>,
     pub env: Env,
 }
@@ -135,7 +167,29 @@ pub fn median(xs: &[f64]) -> f64 {
     }
 }
 
-/// Writes `value` as pretty JSON with a trailing newline.
+/// Writes `value` as pretty JSON with a trailing newline, atomically ([`write_atomic`]).
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
-    std::fs::write(path, serde_json::to_string_pretty(value)? + "\n").with_context(|| format!("writing {}", path.display()))
+    let text = serde_json::to_string_pretty(value)? + "\n";
+    write_atomic(path, text.as_bytes(), |f, b| f.write_all(b))
+}
+
+/// Writes `bytes` with `write` to a new temporary file beside `path`, syncs it, and renames it
+/// over `path`. A failure at any step removes the temporary file and leaves an existing `path`
+/// as it was, so a failed refresh never destroys the last complete report. The rename replaces a
+/// symlink at `path` instead of writing through it. `write` is a parameter so a test can inject a
+/// partial write.
+pub fn write_atomic(path: &Path, bytes: &[u8], write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
+    let name = path.file_name().with_context(|| format!("{} names no file", path.display()))?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let tmp = dir.join(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id()));
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        write(&mut f, bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.with_context(|| format!("writing {}", path.display()))
 }
