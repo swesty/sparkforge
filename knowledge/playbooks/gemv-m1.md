@@ -133,6 +133,18 @@ copy.
   shape for `gemv_lm_head` would test the 0.50 ms there. Several loads in flight per thread is a separate experiment
   with a larger chunk (n loads per thread over 1,024 threads is n × 16 KB per CTA); the probe measured 251.2 GB/s at
   64 KB and 243.8–246.3 GB/s from 160 KB, so time it against the one-load geometry, not instead of it.
+  Two constraints on the re-shape (planning check, 2026-12-02):
+  - **The row geometry changes.** `GEMV_MX8` gives each warp one output row: 8 warps per 256-thread CTA, 5 loads
+    of 16 bytes per lane per row at K = 2,560 (code: `src/codegen.rs` `GEMV_MX8`, `src/plan.rs` `plan_gemv_mx8`).
+    That makes each CTA stream about 21 KB of weights, close to the probe's 256-thread, 16 KB case (238.3 GB/s).
+    Keeping one row per warp in a 1,024-thread CTA makes it stream about 84 KB, which is in the probe's
+    64–160 KB band (251.2 to 243.8 GB/s), not the 16 KB case. Getting the 16 KB case needs about 6 rows per CTA,
+    so 5 warps share one row and their partial sums are reduced across warps in shared memory. That is a
+    different kernel, and the fused conv1d epilogue has to stay bit-exact through the new reduction (unverified
+    arithmetic from the code and the probe rows).
+  - **A 1,024-thread CTA can use at most 64 registers per thread** (65,536 registers per SM / 1,024). `gemv_gdn_in_proj`
+    already uses 64 with the conv1d epilogue (measured: probes:SHA-916-decode-byte-budget/ncu-summary-b5efc54.txt),
+    so any added state spills. Check `-Xptxas -v`, or Nsight Compute's register count, before timing.
 - **Is the N = 2,560 gap the wave tail?** Decision experiment (SHA-943): pick split-K and rows per CTA so the grid is a
   whole number of waves (48 SMs × resident CTAs), or persistent CTAs, and measure the grid change before PDL.
 - **Why do `verify --bench`, a cold Nsight Compute launch and the graph disagree?** `gemv_qsa_in_proj` reads 147.8 µs

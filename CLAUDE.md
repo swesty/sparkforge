@@ -14,6 +14,11 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
 - **"Done" for a kernel** means `cargo run --release --features cuda -- verify <config> --bench`
   passes on a GB10, with the host, CUDA version and numbers recorded in the PR. CI runs only
   `cargo test` and `cargo check --features cuda` (it has no GPU).
+- **Before sizing a kernel ticket or choosing a kernel design**, run the `gb10-kernel-planning`
+  skill (`.agents/skills/gb10-kernel-planning/`). It reads the GB10 knowledge pack (`knowledge/`),
+  labels every claim the plan rests on as measured, published, code or unverified, names a decision
+  experiment for each unverified one, looks up newer sm_120/sm_121 work, and writes the findings back
+  to the kernel's playbook.
 
 ## Experiment inputs and GB10 runs (sparkforge-probes)
 
