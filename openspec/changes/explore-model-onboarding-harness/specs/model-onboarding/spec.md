@@ -48,7 +48,7 @@ An unknown key, a missing coding endpoint or limit, or a dollar limit with any c
 
 ### Requirement: The oracle records the reference before any agent starts
 
-Before the first agent starts, the oracle SHALL load the checkpoint in HF transformers and save, teacher-forced on a fixed prompt set and a separate held-out prompt set, the activations at every layer boundary and the final logits, with a checksum of each file. For each bench context it SHALL also save the timed sequence and the reference top-1 token and logprob at every timed position. A run SHALL NOT start agents without a complete oracle.
+Before the first agent starts, the oracle SHALL load the checkpoint in HF transformers and save, teacher-forced on a fixed prompt set and a separate held-out prompt set, the activations at every layer boundary and the final logits, with a checksum of each file. For each bench context it SHALL also save one timed sequence per configured repeat and the reference top-1 token and logprob at every timed position. A run SHALL NOT start agents without a complete oracle.
 
 #### Scenario: Oracle output
 - **WHEN** the oracle finishes for a model
@@ -100,11 +100,19 @@ When vLLM supports the model, the oracle SHALL measure vLLM's single-stream gree
 
 ### Requirement: The bar and the candidates decode the same tokens
 
-For each bench context, the oracle SHALL save the token IDs vLLM produced over its timed steps. The timed sequence SHALL be the held-out prefix followed by those IDs, and the judge SHALL force every candidate and incumbent along exactly that sequence. Without vLLM, the timed sequence SHALL continue with the held-out text's own next tokens.
+For each timed vLLM step, the oracle SHALL save its position and the token it consumed, the first being the token the prefill produced. The judge SHALL prefill every candidate and incumbent with the same held-out prefix and force, at each saved position, the token vLLM consumed there. Without vLLM, the consumed tokens SHALL be the held-out text's own next tokens.
 
 #### Scenario: Identical tokens
-- **WHEN** vLLM and a candidate are timed at 4K
-- **THEN** the token IDs the candidate is given over the timed steps equal the IDs vLLM produced, one for one
+- **WHEN** vLLM's prefill of a 4,096-token prefix produces token A, and its first timed step consumes A at position 4096 and emits B
+- **THEN** the candidate's cache holds the same 4,096 prefix tokens, its first timed step consumes A at position 4096, and its second consumes B at 4097
+
+### Requirement: No timed sequence is seen twice in an attempt
+
+The oracle SHALL record a different timed sequence for each configured repeat at each context, each from its own held-out prefix. Within an attempt, the judge SHALL give each engine each sequence once, in a fresh `--serve-steps` process. Nothing a candidate container writes SHALL outlive its attempt.
+
+#### Scenario: Replaying saved replies
+- **WHEN** a test candidate saves its replies to its writable directory and returns saved replies whenever a sequence repeats
+- **THEN** no sequence repeats within the attempt, the candidate computes every timed step, and its saved replies are gone with its container
 
 ### Requirement: vLLM support is decided from its model registry
 
@@ -120,11 +128,19 @@ Before loading anything, the oracle SHALL check whether vLLM's model registry ha
 
 ### Requirement: Without vLLM support there is no comparable speed bar
 
-When vLLM's registry has no implementation for the model, or `harness.toml` sets the bar to `"none"`, the run SHALL have no speed bar. The report SHALL say so and MAY give tok/s against the planner's byte ceiling for information, but the ceiling SHALL NOT be used as the bar, since it leaves out launch gaps and other overhead.
+When vLLM's registry has no implementation for the model and `harness.toml` sets no bar, or when it sets the bar to `"none"`, the run SHALL have no speed bar. The report SHALL say so and MAY give tok/s against the planner's byte ceiling for information, but the ceiling SHALL NOT be used as the bar, since it leaves out launch gaps and other overhead.
 
 #### Scenario: Architecture vLLM doesn't implement
 - **WHEN** the config's architecture is not in vLLM's registry and `harness.toml` sets no bar
 - **THEN** the run has no speed bar, keeps improving the accepted engine until a limit, and the report says no comparable bar was available
+
+### Requirement: An explicit speed bar holds whatever vLLM supports
+
+A speed bar set in `harness.toml` SHALL be the run's bar whether or not vLLM's registry implements the model.
+
+#### Scenario: Custom bar on an architecture vLLM doesn't implement
+- **WHEN** `harness.toml` sets a bar of 30 tok/s, the architecture is not in vLLM's registry, and the wall-clock limit ends a run whose accepted engine reaches 20 tok/s
+- **THEN** the report names the 30 tok/s bar as missed and the run exits non-zero
 
 ### Requirement: Agents have no GPU, no credentials and no network but the proxy
 
@@ -140,7 +156,11 @@ Agents SHALL run in a sandbox with no GPU device, no credentials in the environm
 
 ### Requirement: The budget proxy holds the key and enforces the spending limit
 
-The proxy SHALL hold the coding endpoint's key, forward each role's requests to the model configured for it, and record the token usage of every response. Once the token or dollar limit is reached, it SHALL refuse further requests and the run SHALL stop.
+The proxy SHALL hold the coding endpoint's key, forward each role's chat-completion requests to the model configured for it, and record the token usage of every response. It SHALL refuse unsent any other route and any request with `n` or `best_of` above 1. Once the token or dollar limit is reached, it SHALL refuse further requests and the run SHALL stop.
+
+#### Scenario: Several choices requested
+- **WHEN** an agent sends a chat completion with `n` 4 and `max_tokens` 800
+- **THEN** the proxy refuses it and a stub endpoint never receives it
 
 #### Scenario: Limit reached mid-run
 - **WHEN** a response takes the run's token count to its limit
@@ -200,15 +220,27 @@ A patch whose cumulative diff from the base commit touches the judge, `verify`, 
 
 ### Requirement: Gap fixes are staged until they can be judged together
 
-Until the first engine is kept, the judge SHALL add to a staging branch each gap patch that applies to the staging head, builds, and passes `verify` and the coverage guard in a candidate container. Once `sparkforge gaps` on the staging head reports nothing left to plan, the judge SHALL judge that head as one whole-model candidate. The incumbent SHALL advance only on a whole-model pass.
+Until the first engine is kept, the judge SHALL add to a staging branch each gap patch that applies to the staging head, builds, passes `verify <config> --allow-gaps` and its coverage guard in a candidate container, and shrinks the gap report without adding a gap. Once `sparkforge gaps` on the staging head reports nothing, the judge SHALL judge that head, with the full `verify <config>`, as one whole-model candidate. The incumbent SHALL advance only on a whole-model pass.
 
 #### Scenario: Two fixes that each fail alone
-- **WHEN** a model needs sliding-window attention and a logit softcap, and one patch adds each
-- **THEN** both are staged, the staging head with both is judged as one candidate, and it is kept if it passes
+- **WHEN** a config's `kv_lora_rank` and `rope_scaling` are both unsupported, one patch fixes `rope_scaling` and a later one `kv_lora_rank`, run through the real parser and verifier
+- **THEN** the first is staged on `verify --allow-gaps` with `kv_lora_rank` listed as skipped, the second empties the gap report, and the staging head is judged with the full `verify` and kept if it passes
 
-#### Scenario: Staged head fails the gate
-- **WHEN** the staging head has no gaps left but fails the correctness gate
-- **THEN** nothing is kept, and the result names the first layer whose error exceeds the gate as the next task
+#### Scenario: Patch that closes no gap
+- **WHEN** a staging patch passes `verify --allow-gaps` but leaves the gap report unchanged
+- **THEN** it is not staged
+
+### Requirement: A failed staged head yields a repair task
+
+When the staging head fails the whole-model judgment, the next task SHALL name the first layer whose error exceeds the gate. When no layer does, it SHALL name each failed output check (top-1 agreement, logprob or log-likelihood) with its measured value and limit.
+
+#### Scenario: Layer over the gate
+- **WHEN** the staging head's layer 12 activations exceed the gate
+- **THEN** the next task names layer 12
+
+#### Scenario: Only the output fails
+- **WHEN** every layer passes but the final logprobs fail, as a wrong final softcap scale would cause
+- **THEN** the next task names the logprob check, its measured value and its limit
 
 ### Requirement: Candidate code is built and run only in a candidate container
 
@@ -220,11 +252,15 @@ The judge SHALL NOT build or run a candidate tree on the host. It SHALL build, v
 
 ### Requirement: The harness reclaims only its own abandoned candidates
 
-Each candidate container SHALL carry the labels `sparkforge.role=candidate` and `sparkforge.run=<run id>`, and a judge SHALL hold `<run>/judge.lock` while its run is alive. Before checking that the GPU is idle, the judge SHALL remove every candidate-labelled container whose run's lock nobody holds, and SHALL touch no other container or process.
+A judge SHALL hold `<run>/judge.lock` while its run is alive, and SHALL record each candidate container's ID and run id in its own state directory after creating the container and before starting it. Before checking that the GPU is idle, the judge SHALL remove only recorded containers whose run's lock nobody holds, and SHALL touch no other container or process.
 
 #### Scenario: Judge killed mid-attempt
 - **WHEN** a judge is killed while its candidate runs GPU work, and a new run starts while an unrelated process also holds the GPU
 - **THEN** the new judge removes the orphaned candidate, leaves the unrelated process running, and refuses to time, naming that process
+
+#### Scenario: Copied labels
+- **WHEN** a serving container carries candidate labels but its ID is in no judge's record
+- **THEN** the judge leaves it running and refuses to time, naming it
 
 ### Requirement: The candidate container has the GPU and nothing else
 

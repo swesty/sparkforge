@@ -31,7 +31,7 @@ Expected GB10 effect: none on the models sparkforge already runs, until an impro
 - `kernel-registry`: storing accepted kernels with their judge records and provenance, looking them up by target, op class, format and shape, and re-verifying them locally before use.
 
 ### Modified Capabilities
-- `gpu-verification`: `verify` can write its result as JSON, so the judge reads numbers rather than text. The nsys ranking and the acceptance rule stay in `model-onboarding`.
+- `gpu-verification`: `verify` can write its result as JSON, so the judge reads numbers rather than text, and `verify --allow-gaps` checks every kernel the planner can plan for a config that still has gaps, so staged gap fixes can be verified before the whole model is supported. The nsys ranking and the acceptance rule stay in `model-onboarding`.
 - `gpu-runtime`: the decode bench (`generate --bench-ctx`) can write its step times as JSON too, and `generate --serve-steps` runs decode one forced token per request, so the judge can time and check each step from outside the candidate.
 - `model-config`: a gap report (`sparkforge gaps`) lists every reason a config can't be planned, not only the first, and every config key the parser doesn't read, so the harness can turn them into tasks and a key like `final_logit_softcapping` can't be silently ignored.
 
