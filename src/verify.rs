@@ -408,12 +408,14 @@ impl Ctx<'_> {
     }
 
     fn temperature_sampler(&mut self) -> Result<()> {
-        let (Some((kp, fp)), Some((ka, fa))) = (
-            kernel(self.g, self.e, "sample_temperature_partials"),
-            kernel(self.g, self.e, "sample_temperature_advance"),
+        let (Some((kp, bp)), Some((ka, ba))) = (
+            bound(self.g, self.e, "sample_temperature_partials"),
+            bound(self.g, self.e, "sample_temperature_advance"),
         ) else { return Ok(()) };
-        let s = self.e.stream().clone();
+        let (s, log) = (self.e.stream().clone(), self.rows);
         let vocab = self.p.model.vocab as usize;
+        // One row for the pair: every case below launches both kernels.
+        let row_case = log.case(&["sample_temperature_partials", "sample_temperature_advance"], "sample_temperature", &format!("vocab {vocab}"));
         let seed = self.o.seed ^ 0x9e3779b900000000;
         let seed_gpu = s.memcpy_stod(&[seed])?;
         let start = s.memcpy_stod(&[2i32])?;
@@ -430,10 +432,10 @@ impl Ctx<'_> {
             out: &mut CudaSlice<i32>, logits: &CudaSlice<u16>, temperature: &CudaSlice<f64>,
         | -> Result<()> {
             unsafe {
-                s.launch_builder(fp).arg(logits).arg(temperature).arg(&seed_gpu).arg(&*offset)
-                    .arg(&*pos).arg(&start).arg(&mut *partials).launch(cfg(kp.grid, kp.block, 0))?;
-                s.launch_builder(fa).arg(&*partials).arg(temperature).arg(&start)
-                    .arg(offset).arg(token).arg(out).arg(pos).launch(cfg(ka.grid, ka.block, 0))?;
+                launched(log, &bp, |f| s.launch_builder(f).arg(logits).arg(temperature).arg(&seed_gpu).arg(&*offset)
+                    .arg(&*pos).arg(&start).arg(&mut *partials).launch(cfg(kp.grid, kp.block, 0)))?;
+                launched(log, &ba, |f| s.launch_builder(f).arg(&*partials).arg(temperature).arg(&start)
+                    .arg(offset).arg(token).arg(out).arg(pos).launch(cfg(ka.grid, ka.block, 0)))?;
             }
             Ok(())
         };
@@ -480,9 +482,7 @@ impl Ctx<'_> {
                 launch(&mut partials, &mut offset, &mut pos, &mut token, &mut out, &logits, &temperature)
             })?)
         } else { None };
-        // One row for the pair: every case above launches both kernels.
-        self.push_shared(&["sample_temperature_partials", "sample_temperature_advance"], &[kp, ka], "sample_temperature",
-            format!("vocab {vocab}, Philox IDs and device advance"), if ok { 0.0 } else { f64::INFINITY }, us, 2.0 * vocab as f64);
+        self.push_case(row_case, format!("vocab {vocab}, Philox IDs and device advance"), if ok { 0.0 } else { f64::INFINITY }, us, 2.0 * vocab as f64);
         Ok(())
     }
 
