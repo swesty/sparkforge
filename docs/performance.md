@@ -127,8 +127,11 @@ looks like access shape, not hardware (SHA-916 comment; this is an inference tha
 bytes from the planner). Two different gaps appear on this page, so each is labelled: "over floor" in the table is a
 kernel's time minus its bytes at the **273 GB/s spec**, counted for bandwidth kernels only (6.52 ms in total, against a
 26.88 ms floor). The whole step, including latency-bound kernels and gaps, is 34.32 ms, which is 6.4 ms over the
-**27.9 ms practical floor** at the measured 262.6 GB/s peak. The first gap is a per-kernel ranking; the second is the
-recoverable total, and the two are not the same number.
+**27.9 ms practical floor** at the measured 262.6 GB/s peak. The first gap is a per-kernel ranking; the second is the gap to a streaming-read
+reference, and the two are not the same number. Neither is a savings estimate. The 27.9 ms floor uses the context-free
+7,337 MB count, which leaves out KV-cache reads and counts GDN state traffic that can be served from L2, and the measured step
+keeps 0.87 ms of latency-bound kernels and 0.06 ms of gaps even if every bandwidth kernel reached the floor. A recoverable-time estimate
+would need the DRAM and cache bytes at the traced context, which this page does not have.
 
 | kernel | launches/step | ms/step | GB/s in graph | % of 273 | ms over floor | ticket |
 |---|---|---|---|---|---|---|

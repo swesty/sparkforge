@@ -71,7 +71,7 @@ that would otherwise be runtime heuristics.
 
 | Module | Role |
 |---|---|
-| `config.rs`, `modules.rs` | Parse HF configs (Llama/Qwen/Mistral-style dense, Qwen3-MoE/Mixtral aliases, `qwen4_exp` hybrid, `quantization_config`, Llama 3 `rope_scaling`) into a `ModelSpec`, and resolve each tensor's weight format from the checkpoint's module identities. Anything it cannot plan correctly is an error, not a silent default. |
+| `config.rs`, `modules.rs` | Parse HF configs (Llama/Qwen/Mistral-style dense, Qwen3-MoE/Mixtral aliases, `qwen4_exp` hybrid, `quantization_config`, Llama 3 `rope_scaling`) into a `ModelSpec`, and resolve each tensor's weight format from the checkpoint's module identities. Most inputs it cannot plan correctly are errors, not silent defaults; a few (Qwen3 q/k norm, `attention_bias: true`) produce a plan with a warning in the `plan` notes and wrong output until implemented (see "Not supported yet"). |
 | `target.rs`, `plan.rs` | GB10 hardware model, and the planner: every linear, decode GEMV grids, prefill GEMM and attention tiles, flash-decoding splits, memory budget and decode roofline. |
 | `codegen.rs` | Emits `model.cu` + `gemm_tiles.cuh` with shapes baked in, plus `manifest.json` (entry, grid, block, dynamic smem, args). |
 | `runtime.rs`, `forward.rs`, `prefill.rs` | NVRTC compile for `sm_121a`, kernel loading via `cudarc`, and the dense decode step captured as one CUDA Graph per step plus chunked prefill. |

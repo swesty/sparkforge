@@ -16,7 +16,7 @@ otherwise, and "run-to-run variation" is about 2%.
 
 | kernel family | latest measurement | bar or ceiling | built in | open work |
 |---|---|---|---|---|
-| BF16 GEMV (Llama `qkv`, `o`, `gate_up`, `down`, `lm_head`) | `lm_head` 235–251 GB/s across days; 12.4 tok/s at 32K (planner 12.2) | about 90% of the 273 GB/s spec | PR #1, #26 (SHA-755) | SHA-805: pick the `lm_head` and router GEMV from the resolved format |
+| BF16 GEMV (Llama `qkv`, `o`, `gate_up`, `down`, `lm_head`) | `lm_head` 235–251 GB/s across days; 12.1 tok/s at 32K end to end (planner 12.2); 12.4 tok/s from summed isolated kernel times | about 90% of the 273 GB/s spec | PR #1, #26 (SHA-755) | SHA-805: pick the `lm_head` and router GEMV from the resolved format |
 | Dense decode attention, `attn_decode_split` + `combine` | 603 µs, 223 GB/s at 32K | – | PR #1 | SHA-749 (profile at 8K, 16-byte `cp.async`, in-kernel merge) |
 | NVFP4 GEMV, dense and grouped experts | Flash Next gate/up 220–224 GB/s (10 experts); Qwen3-30B-A3B gate/up 240 GB/s | 225 GB/s | PR #20 (SHA-756) | PDL (SHA-948) overlaps the 2.1 µs launch gap |
 | MXFP8 GEMV with fused input projections | `gdn_in_proj` 244–250 GB/s; `qsa_in_proj` 246–249; `gdn_out_proj` 235 | 225 GB/s above 10 MB | PR #31 (SHA-768) | SHA-943: whole waves for `gdn_out_proj` and `qsa_o_proj` (76–77% of peak in the graph). `gdn_in_proj` is 1.12 ms per step over the 273 GB/s floor (84% of peak) and has no ticket yet |
