@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 420" width="760" height="420" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif">
+<rect width="760" height="420" rx="10" fill="#ffffff" stroke="#d1d9e0"/>
+<text x="24" y="32" font-size="16" fill="#1f2328" text-anchor="start" font-weight="600">Flash Next decode speed, batch 1, greedy (tok/s, higher is better)</text>
+<text x="24" y="52" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">spark-5 (GB10), same pre-tokenized prompts for every engine. sparkforge rows are unmerged branches.</text>
+<line x1="70" y1="320.0" x2="730" y2="320.0" stroke="#d1d9e0"/>
+<text x="62" y="324.0" font-size="12" fill="#59636e" text-anchor="end" font-weight="normal">0</text>
+<line x1="70" y1="270.0" x2="730" y2="270.0" stroke="#d1d9e0"/>
+<text x="62" y="274.0" font-size="12" fill="#59636e" text-anchor="end" font-weight="normal">10</text>
+<line x1="70" y1="220.0" x2="730" y2="220.0" stroke="#d1d9e0"/>
+<text x="62" y="224.0" font-size="12" fill="#59636e" text-anchor="end" font-weight="normal">20</text>
+<line x1="70" y1="170.0" x2="730" y2="170.0" stroke="#d1d9e0"/>
+<text x="62" y="174.0" font-size="12" fill="#59636e" text-anchor="end" font-weight="normal">30</text>
+<line x1="70" y1="120.0" x2="730" y2="120.0" stroke="#d1d9e0"/>
+<text x="62" y="124.0" font-size="12" fill="#59636e" text-anchor="end" font-weight="normal">40</text>
+<line x1="70" y1="70.0" x2="730" y2="70.0" stroke="#d1d9e0"/>
+<text x="62" y="74.0" font-size="12" fill="#59636e" text-anchor="end" font-weight="normal">50</text>
+<rect x="151.0" y="105.0" width="34" height="215.0" rx="3" fill="#8b949e"/>
+<text x="168.0" y="100.0" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">43.0</text>
+<rect x="193.0" y="178.3" width="34" height="141.7" rx="3" fill="#6e7781"/>
+<text x="210.0" y="173.35" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">28.3</text>
+<rect x="235.0" y="232.9" width="34" height="87.1" rx="3" fill="#d4a72c"/>
+<text x="252.0" y="227.9" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">17.4</text>
+<rect x="277.0" y="175.9" width="34" height="144.1" rx="3" fill="#c026d3"/>
+<text x="294.0" y="170.95" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">28.8</text>
+<text x="235.0" y="342" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="normal">4K context</text>
+<rect x="481.0" y="105.5" width="34" height="214.5" rx="3" fill="#8b949e"/>
+<text x="498.0" y="100.5" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">42.9</text>
+<rect x="523.0" y="179.2" width="34" height="140.8" rx="3" fill="#6e7781"/>
+<text x="540.0" y="174.25" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">28.1</text>
+<rect x="565.0" y="233.8" width="34" height="86.2" rx="3" fill="#d4a72c"/>
+<text x="582.0" y="228.8" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">17.2</text>
+<rect x="607.0" y="176.8" width="34" height="143.2" rx="3" fill="#c026d3"/>
+<text x="624.0" y="171.75" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">28.6</text>
+<text x="565.0" y="342" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="normal">32K context</text>
+<rect x="40" y="356" width="12" height="12" rx="2" fill="#8b949e"/>
+<text x="58" y="366" font-size="12" fill="#1f2328" text-anchor="start" font-weight="normal">vLLM + b12x, MTP k=4 (production)</text>
+<rect x="380" y="356" width="12" height="12" rx="2" fill="#6e7781"/>
+<text x="398" y="366" font-size="12" fill="#1f2328" text-anchor="start" font-weight="normal">vLLM + b12x, MTP off</text>
+<rect x="40" y="378" width="12" height="12" rx="2" fill="#d4a72c"/>
+<text x="58" y="388" font-size="12" fill="#1f2328" text-anchor="start" font-weight="normal">sparkforge at SHA-774 (d73117e)</text>
+<rect x="380" y="378" width="12" height="12" rx="2" fill="#c026d3"/>
+<text x="398" y="388" font-size="12" fill="#1f2328" text-anchor="start" font-weight="normal">sparkforge + SHA-915 (14be126)</text>
+</svg>

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 426" width="760" height="426" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif">
+<rect width="760" height="426" rx="10" fill="#ffffff" stroke="#d1d9e0"/>
+<text x="24" y="32" font-size="16" fill="#1f2328" text-anchor="start" font-weight="600">Where the Flash Next decode step is still above the bandwidth floor</text>
+<text x="24" y="52" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">ms per token over the 273 GB/s floor, per kernel (total 6.52 ms of a 34.32 ms step), spark-5, 4K context.</text>
+<text x="182" y="92" font-size="12" fill="#1f2328" text-anchor="end" font-weight="normal">moe_mixed_gate_up</text>
+<rect x="190" y="78" width="414.3" height="18" rx="3" fill="#c026d3"/>
+<text x="610.323076923077" y="92" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">1.15 ms  (SHA-804)</text>
+<text x="182" y="118" font-size="12" fill="#1f2328" text-anchor="end" font-weight="normal">gemv_gdn_in_proj</text>
+<rect x="190" y="104" width="406.0" height="18" rx="3" fill="#c026d3"/>
+<text x="602.0076923076922" y="118" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">1.12 ms</text>
+<text x="182" y="144" font-size="12" fill="#1f2328" text-anchor="end" font-weight="normal">gemv_hc_down_inject</text>
+<rect x="190" y="130" width="323.2" height="18" rx="3" fill="#c026d3"/>
+<text x="519.2153846153847" y="144" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">0.89 ms  (SHA-941)</text>
+<text x="182" y="170" font-size="12" fill="#1f2328" text-anchor="end" font-weight="normal">gemv_lm_head</text>
+<rect x="190" y="156" width="248.0" height="18" rx="3" fill="#c026d3"/>
+<text x="444.0153846153846" y="170" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">0.69 ms  (SHA-805)</text>
+<text x="182" y="196" font-size="12" fill="#1f2328" text-anchor="end" font-weight="normal">gemv_gdn_out_proj</text>
+<rect x="190" y="182" width="240.8" height="18" rx="3" fill="#c026d3"/>
+<text x="436.7846153846154" y="196" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">0.67 ms  (SHA-943)</text>
+<text x="182" y="222" font-size="12" fill="#1f2328" text-anchor="end" font-weight="normal">moe_mixed_down</text>
+<rect x="190" y="208" width="227.0" height="18" rx="3" fill="#c026d3"/>
+<text x="423.04615384615386" y="222" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">0.63 ms  (SHA-804)</text>
+<text x="182" y="248" font-size="12" fill="#1f2328" text-anchor="end" font-weight="normal">gemv_hc_up</text>
+<rect x="190" y="234" width="183.3" height="18" rx="3" fill="#c026d3"/>
+<text x="379.29999999999995" y="248" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">0.51 ms  (SHA-941)</text>
+<text x="182" y="274" font-size="12" fill="#1f2328" text-anchor="end" font-weight="normal">moe_router</text>
+<rect x="190" y="260" width="129.1" height="18" rx="3" fill="#c026d3"/>
+<text x="325.0692307692308" y="274" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">0.36 ms  (SHA-942)</text>
+<text x="182" y="300" font-size="12" fill="#1f2328" text-anchor="end" font-weight="normal">gemv_qsa_in_proj</text>
+<rect x="190" y="286" width="108.8" height="18" rx="3" fill="#c026d3"/>
+<text x="304.82307692307694" y="300" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">0.30 ms  (SHA-943)</text>
+<text x="182" y="326" font-size="12" fill="#1f2328" text-anchor="end" font-weight="normal">gemv_qsa_o_proj</text>
+<rect x="190" y="312" width="75.9" height="18" rx="3" fill="#c026d3"/>
+<text x="271.9230769230769" y="326" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">0.21 ms  (SHA-943)</text>
+<text x="24" y="360" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">These ten kernels account for the whole 6.52 ms; the other bandwidth kernels net to 0.00.</text>
+<text x="24" y="378" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">Latency-bound kernels add 0.87 ms and gaps between kernels 0.06 ms.</text>
+<text x="24" y="396" font-size="12" fill="#59636e" text-anchor="start" font-weight="normal">Measured streaming-read peak is 262.6 GB/s, so the practical floor is 27.9 ms (SHA-916).</text>
+</svg>
