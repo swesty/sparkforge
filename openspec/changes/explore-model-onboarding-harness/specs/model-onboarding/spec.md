@@ -24,7 +24,7 @@ Brings a new model into sparkforge with a bounded loop of coding agents: an orac
 
 ### Requirement: Run parameters come from one file
 
-`harness.toml` SHALL hold every run parameter: coding endpoint, model and optional tokenizer per role, wall-clock, token, dollar and GPU-time limits, each configured model's prices, parallel agents, acceptance tolerances, speed bar (or `"none"`), baseline retries, bench contexts, sandbox backend and registry use.
+`harness.toml` SHALL hold every run parameter: coding endpoint, model, output cap field, and tokenizer or prompt overhead allowance per role, wall-clock, token, dollar and GPU-time limits, each configured model's prices, parallel agents, acceptance tolerances, speed bar (or `"none"`), baseline retries, bench contexts, sandbox backend and registry use.
 
 #### Scenario: Exact input counts
 - **WHEN** `harness.toml` names a tokenizer for the implementer's model
@@ -32,7 +32,7 @@ Brings a new model into sparkforge with a bounded loop of coding agents: an orac
 
 ### Requirement: Run parameters are checked before any work
 
-An unknown key, a missing coding endpoint or limit, or a dollar limit with any configured model lacking an input or output price, MUST stop the run before the oracle starts, naming the key or model.
+An unknown key, a missing coding endpoint or limit, a model with neither a tokenizer nor a prompt overhead allowance, or a dollar limit with any configured model lacking an input or output price, MUST stop the run before the oracle starts, naming the key or model.
 
 #### Scenario: Misspelled key
 - **WHEN** `harness.toml` contains `wallclock_limit` instead of `wall_clock_limit`
@@ -176,23 +176,35 @@ The proxy SHALL hold the coding endpoint's key, forward each role's chat-complet
 
 ### Requirement: The proxy reserves each request's input and output before forwarding it
 
-Before forwarding a request, the proxy SHALL reserve its input and its output cap together against the remaining budget, priced when a dollar limit is set. Input SHALL be counted with the configured tokenizer, or else estimated as the request body's UTF-8 byte length. A request whose input estimate plus a minimum output doesn't fit SHALL be refused unsent; otherwise the output cap SHALL be lowered to fit.
+Before forwarding a request, the proxy SHALL reserve its input and its output cap together against the remaining budget, priced when a dollar limit is set. A request whose input estimate plus a minimum output doesn't fit SHALL be refused unsent; otherwise the output cap SHALL be lowered to fit.
 
 #### Scenario: Long prompt near the limit
 - **WHEN** 1,000 tokens remain and an agent sends a 16,000-token prompt with `max_tokens` 100
 - **THEN** the proxy refuses it and the endpoint never receives it
 
 #### Scenario: Concurrent requests near the limit
-- **WHEN** 1,000 tokens remain and two agents each send a 100-byte request with `max_tokens` 800
+- **WHEN** 1,000 tokens remain, the allowance is 0, and two agents each send a 100-byte request with `max_tokens` 800
 - **THEN** the first is forwarded with 800, reserving 900, and the second is refused unsent, since its input and a minimum output don't fit in the 100 left
+
+### Requirement: The proxy's input estimate is an upper bound it checks
+
+Input SHALL be counted by rendering the request with the model's configured tokenizer and chat template, or else estimated as the request body's UTF-8 byte length plus the model's prompt overhead allowance. A response whose reported prompt tokens exceed the estimate SHALL stop the run, naming the model.
+
+#### Scenario: Server-side template exceeds the allowance
+- **WHEN** a stub endpoint adds 50 template tokens to every prompt and the model's allowance is 20
+- **THEN** the first response's prompt count exceeds the estimate, and the run stops naming the model
 
 ### Requirement: The proxy sends one output cap
 
-The output cap SHALL be the request's `max_tokens` or `max_completion_tokens`, or the role's configured default when it gives neither. A request giving both with different values SHALL be refused unsent. The proxy SHALL send the reserved cap in both fields.
+The output cap SHALL be the request's `max_tokens` or `max_completion_tokens`, or the role's configured default when it gives neither. A request giving both with different values SHALL be refused unsent. The proxy SHALL send the reserved cap only in the field configured for the model, and remove the other.
 
 #### Scenario: Only max_completion_tokens
-- **WHEN** 1,000 tokens remain and a 100-byte request gives only `max_completion_tokens` 5,000
-- **THEN** the stub endpoint receives `max_tokens` and `max_completion_tokens` both at 900 or less
+- **WHEN** 1,000 tokens remain, the model's cap field is `max_tokens`, and a 100-byte request gives only `max_completion_tokens` 5,000
+- **THEN** a stub endpoint that rejects `max_completion_tokens` receives only `max_tokens`, at 900 or less
+
+#### Scenario: Endpoint that takes only max_completion_tokens
+- **WHEN** the model's cap field is `max_completion_tokens` and a request gives only `max_tokens` 500
+- **THEN** a stub endpoint that rejects `max_tokens` receives only `max_completion_tokens`, at the reserved cap
 
 #### Scenario: Conflicting caps
 - **WHEN** a request gives `max_tokens` 100 and `max_completion_tokens` 5,000
@@ -252,11 +264,19 @@ Until the first engine is kept, the judge SHALL add to a staging branch each gap
 
 ### Requirement: Repairs to a gap-free staging head are judged whole
 
-When the staging head has no blocking record but failed its whole-model judgment, the judge SHALL judge each repair patch as the staging head plus that patch, with the full `verify <config>`, provided the patch adds no blocking record. A pass SHALL be the first keep. A failure SHALL leave the staging head unchanged and give the failed checks to the next task.
+When the staging head has no blocking record but failed its whole-model judgment, the judge SHALL judge each repair patch as the staging head plus that patch, with the full `verify <config>`, provided the patch adds no blocking record. A pass SHALL be the first keep. A failed repair SHALL give its failed checks to the next task, which starts from the staging head.
 
 #### Scenario: Logprob repair earns the first keep
 - **WHEN** the gap-free staging head fails only the logprob check, and a patch fixing the softcap scale leaves the report without blocking records
 - **THEN** the judge judges the staging head with that patch as one candidate and keeps it if it passes
+
+### Requirement: Improving repairs carry forward on staging
+
+A failed repair SHALL be added to the staging branch when every check that passed before still passes and a failing check improved: the first failing layer moved later, or a failed output check moved toward its limit. Otherwise the staging head SHALL stay unchanged. Being added SHALL NOT make it the incumbent.
+
+#### Scenario: Two independent faults
+- **WHEN** the gap-free staging head fails at layers 12 and 20, and a repair fixes layer 12 so the first failure moves to layer 20
+- **THEN** that repair joins the staging branch without being kept, the next task starts from it, and a layer 20 repair on top of it is kept if the whole model then passes
 
 ### Requirement: A failed staged head yields a repair task
 
@@ -280,19 +300,27 @@ The judge SHALL NOT build or run a candidate tree on the host. It SHALL build, v
 
 ### Requirement: The harness reclaims only its own abandoned candidates
 
-A judge SHALL hold `<run>/judge.lock` while its run is alive. Before creating a candidate container, it SHALL record a unique container name and its run id in its own state directory and create the container under that name, then add the container's ID, and SHALL remove the container at once if that write fails. Before checking that the GPU is idle, it SHALL remove only recorded containers whose run's lock nobody holds, and SHALL touch no other container or process.
+A judge SHALL hold `<run>/judge.lock` while its run is alive. Before the GPU-idle check, it SHALL remove only recorded containers whose run's lock nobody holds, matched by ID, or by name and nonce. A name whose live container lacks the nonce SHALL be left alone and reported. The judge SHALL touch no other container or process.
 
 #### Scenario: Judge killed mid-attempt
 - **WHEN** a judge is killed while its candidate runs GPU work, and a new run starts while an unrelated process also holds the GPU
 - **THEN** the new judge removes the orphaned candidate, leaves the unrelated process running, and refuses to time, naming that process
 
-#### Scenario: Killed between create and registration
-- **WHEN** a judge is killed after `docker create` returns and before it records the container's ID
-- **THEN** the next judge finds the container by its recorded name and removes it
-
 #### Scenario: Copied labels
 - **WHEN** a serving container carries candidate labels but its ID is in no judge's record
 - **THEN** the judge leaves it running and refuses to time, naming it
+
+### Requirement: Candidate containers are recorded before they exist
+
+Before creating a candidate container, the judge SHALL record a unique name, a random nonce and its run id in its own state directory, and create the container under that name with the nonce as a label. It SHALL then add the container's ID, and remove the container at once if that write fails.
+
+#### Scenario: Killed between create and registration
+- **WHEN** a judge is killed after `docker create` returns and before it records the container's ID
+- **THEN** the next judge finds the container by its recorded name and nonce and removes it
+
+#### Scenario: Name reused by another container
+- **WHEN** the orphan was removed by hand and an unrelated container now has the recorded name without the nonce
+- **THEN** the judge leaves it running and reports the unresolved record
 
 ### Requirement: The candidate container has the GPU and nothing else
 
@@ -316,11 +344,15 @@ The judge SHALL take correctness and speed only from its own measurements of the
 
 ### Requirement: The bar and the candidate are timed on matching boundaries
 
-Both engines SHALL be timed per decode step at a client on the host, computing one log-softmax per step. vLLM SHALL run with `logprobs` 1 and be timed as the intervals between consecutive streamed tokens. A candidate's step time against the bar SHALL be request-to-reply minus the run's median null-responder round trip. Comparisons between a candidate and the incumbent SHALL use raw times.
+Both engines SHALL be timed at a client on the host from the prefill request to the last timed reply, computing one log-softmax per step, so work moved into prefill still counts. vLLM SHALL run with `logprobs` 1. A candidate's time against the bar SHALL subtract the run's median null-responder round trip once per request. Comparisons between a candidate and the incumbent SHALL use raw times. Per-step decode times SHALL be reported for information only.
 
 #### Scenario: Equal work meets the bar
-- **WHEN** a control candidate takes exactly the bar's step time plus the pipe round trip, and a second control takes 5% longer
+- **WHEN** a control candidate takes exactly the bar's time plus one round trip per request, and a second control takes 5% longer
 - **THEN** the first meets the bar and the second misses it
+
+#### Scenario: Decode moved into prefill
+- **WHEN** a candidate decodes the whole greedy continuation during prefill and answers each timed step at once
+- **THEN** its measured time still includes that decode work, and it meets the bar only if prefill plus decode is as fast as vLLM's
 
 ### Requirement: Every timed step is also a checked step
 
@@ -337,6 +369,14 @@ Every decode step the judge times SHALL come from a held-out sequence, and its r
 #### Scenario: Verify passes, oracle check fails
 - **WHEN** `verify` and the coverage guard pass in the container but the judge's oracle comparison fails
 - **THEN** the judge discards the candidate
+
+### Requirement: The oracle measures with the GPU otherwise idle
+
+The oracle SHALL apply the GPU-idle check before its reference and vLLM measurements and SHALL watch for other GPU processes while each runs. A measurement during which another process used the GPU SHALL be discarded and retried, and the oracle SHALL NOT stop that process.
+
+#### Scenario: Serving lane during the baseline
+- **WHEN** a serving lane handles traffic while the vLLM baseline runs and stops before the first judgment
+- **THEN** that baseline is discarded, no bar is recorded from it, and the lane is never stopped by the harness
 
 ### Requirement: The judge runs with the GPU otherwise idle
 
@@ -364,11 +404,11 @@ The judge SHALL keep a candidate only when `verify` and the coverage guard pass,
 
 ### Requirement: No slower is measured against the best kept engine
 
-The judge SHALL time the incumbent and the candidate in the same session, alternating runs. At each context it SHALL track each kept engine's speed relative to the first kept engine, as the product of the incumbent-relative ratios measured at each keep. A candidate is no slower when its relative speed is within the tolerance of the best relative speed so far at every context.
+The judge SHALL time the incumbent and the candidate in the same session, alternating runs. At each context it SHALL track each kept engine's speed relative to the first kept engine, as the product of the incumbent-relative ratios measured at each keep. Speed SHALL be the end-to-end time defined for the bar. A candidate is no slower when its relative speed is within the tolerance of the best relative speed so far at every context.
 
 #### Scenario: Tolerated slowdowns don't add up
-- **WHEN** with a 1% tolerance, the first kept engine takes 10.00 ms at 4K, then correct candidates take 10.09 ms and 10.18 ms in successive rounds, and every other context passes
-- **THEN** the judge keeps the 10.09 ms candidate and discards the 10.18 ms one, which is 1.8% slower than the best
+- **WHEN** with a 1% tolerance, the first kept engine takes 10.00 s end to end at 4K, then correct candidates take 10.09 s and 10.18 s in successive rounds, and every other context passes
+- **THEN** the judge keeps the 10.09 s candidate and discards the 10.18 s one, which is 1.8% slower than the best
 
 ### Requirement: The judge writes one JSON result per attempt
 
