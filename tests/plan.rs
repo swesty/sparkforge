@@ -566,31 +566,72 @@ fn the_decode_ceiling_over_a_span_is_the_harmonic_mean_of_its_steps() {
     assert_eq!(plan::decode_ceiling_over(&spec, &GB10, 2048, 99, 100), at(100));
 }
 
-#[test]
-#[should_panic(expected = "cases do not nest")]
-fn shared_row_cases_do_not_nest() {
-    let launches = sparkforge::estimate::Launches::default();
-    let _outer = launches.case(&["attn_decode_split"], "attn_decode (split+combine)", "outer");
-    let _inner = launches.case(&["attn_decode_split"], "attn_decode (split+combine)", "inner");
+/// A stand-in for a function the engine loaded: the kernel entry it was built for.
+struct FakeFn(&'static str);
+static FAKE_FNS: [FakeFn; 4] = [FakeFn("attn_decode_split"), FakeFn("attn_decode_combine"), FakeFn("rmsnorm"), FakeFn("silu_mul")];
+
+/// A fake engine's lookup: the function built for `entry`, if any.
+fn fake(entry: &str) -> Option<&'static FakeFn> {
+    FAKE_FNS.iter().find(|f| f.0 == entry)
+}
+
+/// Launches `entry`'s fake function through `rows` with result `r`, checking that the launch gets
+/// that entry's own function.
+fn rec<E>(rows: &sparkforge::estimate::Rows, entry: &str, r: Result<(), E>) -> Result<(), E> {
+    let k = sparkforge::estimate::Bound::find(entry, fake).expect("a fake function for the entry");
+    rows.launch(&k, |f| {
+        assert_eq!(f.0, entry, "a launch gets the function bound to its entry");
+        r
+    })
 }
 
 #[test]
-#[should_panic(expected = "finished with a shared-row case still open")]
-fn finishing_with_an_open_case_panics() {
-    // Seq 1 covers both attention kernels; seq 1000 is still open when the rows are finished, so
-    // its failing rows would arrive too late. Finishing refuses instead of passing.
+#[should_panic(expected = "cases do not nest")]
+fn shared_row_cases_do_not_nest() {
+    let rows = sparkforge::estimate::Rows::default();
+    let _outer = rows.case(&["attn_decode_split"], "attn_decode (split+combine)", "outer");
+    let _inner = rows.case(&["attn_decode_split"], "attn_decode (split+combine)", "inner");
+}
+
+/// A launch is recorded under the entry whose function ran (codex-review fp:3feedfe65ec6,
+/// fp:ffc8b30b79e2): `Bound::find` pairs an entry with the function the engine has for it,
+/// `Rows::launch` hands the closure exactly that function, and records exactly that entry. No
+/// caller passes a name, so the split's launch cannot be recorded as the combine's.
+#[test]
+fn a_launch_is_recorded_under_the_function_that_ran() {
+    use sparkforge::estimate::{Bound, Rows};
     let g = codegen::generate(&load("configs/llama-3.1-8b.json"));
     let both = ["attn_decode_split", "attn_decode_combine"];
-    let launches = sparkforge::estimate::Launches::default();
-    let mut rows = sparkforge::estimate::Rows::default();
-    let seq1 = launches.case(&both, "attn_decode (split+combine)", "seq 1");
-    for e in both {
-        launches.record(e, Ok::<(), ()>(())).unwrap();
-    }
-    assert!(seq1.push(&mut rows, "seq 1".into(), 0.0, None, None));
-    let _seq1000 = launches.case(&both, "attn_decode (split+combine)", "seq 1000");
-    launches.record("attn_decode_split", Ok::<(), ()>(())).unwrap();
-    rows.finish(&launches, &g, |_| true);
+    let attn = "attn_decode (split+combine)";
+    let (split, combine) = (Bound::find(both[0], fake).unwrap(), Bound::find(both[1], fake).unwrap());
+    assert_eq!((split.entry(), combine.entry()), (both[0], both[1]));
+    assert!(Bound::find("gemv_qkv_proj", fake).is_none(), "an entry the engine has no function for is not bound");
+    let rows = Rows::default();
+    let ran = std::cell::RefCell::new(Vec::new());
+    let run = |f: &FakeFn| -> Result<(), &str> {
+        ran.borrow_mut().push(f.0);
+        Ok(())
+    };
+    // Seq 1: both launches run and are recorded, so the row is pushed.
+    let case = rows.case(&both, attn, "seq 1");
+    rows.launch(&split, run).unwrap();
+    rows.launch(&combine, run).unwrap();
+    assert!(case.push("seq 1".into(), 0.0, None, None));
+    // Seq 1000: the split runs; the combine's launch fails, handing back the function it was given,
+    // and is not recorded. The row is dropped and both kernels fail for seq 1000.
+    let case = rows.case(&both, attn, "seq 1000");
+    rows.launch(&split, run).unwrap();
+    assert_eq!(rows.launch(&combine, |f: &FakeFn| Err::<(), _>(f.0)), Err("attn_decode_combine"));
+    assert!(!case.push("seq 1000".into(), 0.0, None, None));
+    // Every function that ran was the one bound to the entry recorded for it.
+    assert_eq!(*ran.borrow(), vec!["attn_decode_split", "attn_decode_combine", "attn_decode_split"]);
+    let out = rows.finish(&g, |_| true);
+    let failing: Vec<(&str, &str)> = out.iter().filter(|r| r.err.is_infinite() && r.kernel.starts_with("attn_decode_")).map(|r| (r.kernel.as_str(), r.case.as_str())).collect();
+    assert_eq!(failing, vec![
+        ("attn_decode_split", "the attn_decode (split+combine) row (seq 1000) was not pushed: no recorded launch of attn_decode_combine"),
+        ("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (seq 1000)"),
+    ]);
+    assert!(out.iter().any(|r| r.kernel == attn && r.case == "seq 1"));
 }
 
 #[test]
@@ -634,39 +675,38 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     for e in skip {
         assert!(g.kernels.iter().any(|k| k.entry == e && k.status == "generated"), "the Llama plan no longer generates {e}");
     }
-    // Shared rows go only through a case (`Launches::case`), whose recorded launches are the
+    // Shared rows go only through a case (`Rows::case`), whose recorded launches are the
     // evidence; `fresh` is a run with a row for every generated kernel but decode attention's two.
-    use sparkforge::estimate::{Launches, Rows};
+    use sparkforge::estimate::Rows;
     let both = ["attn_decode_split", "attn_decode_combine"];
     let attn = "attn_decode (split+combine)";
     let fresh = || {
-        let mut rows = Rows::default();
+        let rows = Rows::default();
         for k in g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_")) {
             rows.push(row(&k.entry));
         }
         rows
     };
     let ok = || Ok::<(), ()>(());
-    let failing = |rows: Rows, launches: &Launches| -> Vec<(String, String)> {
-        let out = rows.finish(launches, &g, |_| true);
+    let failing = |rows: Rows| -> Vec<(String, String)> {
+        let out = rows.finish(&g, |_| true);
         assert!(out.iter().filter(|r| r.case != "ok" && r.err.is_infinite()).all(|r| r.us.is_none()));
         out.into_iter().filter(|r| r.err.is_infinite()).map(|r| (r.kernel, r.case)).collect()
     };
     let named = |v: &[(&str, &str)]| v.iter().map(|(k, c)| (k.to_string(), c.to_string())).collect::<Vec<_>>();
     let run = |attention_row: bool| {
-        let launches = Launches::default();
-        let mut rows = Rows::default();
+        let rows = Rows::default();
         for k in g.kernels.iter().filter(|k| k.status == "generated" && !skip.contains(&k.entry.as_str())) {
             rows.push(row(&k.entry));
         }
         if attention_row {
-            let case = launches.case(&both, attn, "ok");
+            let case = rows.case(&both, attn, "ok");
             for e in both {
-                launches.record(e, ok()).unwrap();
+                rec(&rows, e, ok()).unwrap();
             }
-            assert!(case.push(&mut rows, "ok".into(), 0.0, None, None));
+            assert!(case.push("ok".into(), 0.0, None, None));
         }
-        rows.finish(&launches, &g, |name| name != "rmsnorm")
+        rows.finish(&g, |name| name != "rmsnorm")
     };
     let why = |e: &str| if e == "rmsnorm" { "generated, but not loaded" } else { "generated, but no check ran" };
     for attention_row in [false, true] {
@@ -680,16 +720,15 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
         // Infinite error fails any tolerance, so `verify` counts each and exits non-zero.
         assert!(all.iter().filter(|r| r.case != "ok").all(|r| r.err.is_infinite() && r.us.is_none()));
     }
-    let launches = Launches::default();
     // A shared row needs every kernel it names launched (codex-review fp:5961adc4f2d6,
     // fp:4937115d9d90): with only the split launched, the row is dropped and both kernels fail for
     // the case (codex-review fp:32895ce8bd99): the combine for its missing launch, the split for
     // the row that was not pushed, so `verify` exits non-zero.
-    let mut partial = fresh();
-    let case = launches.case(&both, attn, "ok");
-    launches.record("attn_decode_split", ok()).unwrap();
-    assert!(!case.push(&mut partial, "ok".into(), 0.0, None, None));
-    assert_eq!(failing(partial, &launches), named(&[
+    let partial = fresh();
+    let case = partial.case(&both, attn, "ok");
+    rec(&partial, "attn_decode_split", ok()).unwrap();
+    assert!(!case.push("ok".into(), 0.0, None, None));
+    assert_eq!(failing(partial), named(&[
         ("attn_decode_split", "the attn_decode (split+combine) row (ok) was not pushed: no recorded launch of attn_decode_combine"),
         ("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (ok)"),
     ]));
@@ -697,12 +736,12 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     // attention kernels are found, but only the split's launch is recorded (the combine's launch
     // failed), so the shared row is dropped and both fail. With both recorded, nothing fails.
     let attention = |combine: Result<(), &str>| {
-        let mut rows = fresh();
-        let case = launches.case(&both, attn, "ok");
-        assert_eq!(launches.record("attn_decode_split", Ok::<(), &str>(())), Ok(()));
-        assert_eq!(launches.record("attn_decode_combine", combine), combine, "record returns the launch result unchanged");
-        let pushed = case.push(&mut rows, "ok".into(), 0.0, None, None);
-        let out = rows.finish(&launches, &g, |_| true);
+        let rows = fresh();
+        let case = rows.case(&both, attn, "ok");
+        assert_eq!(rec(&rows, "attn_decode_split", Ok::<(), &str>(())), Ok(()));
+        assert_eq!(rec(&rows, "attn_decode_combine", combine), combine, "record returns the launch result unchanged");
+        let pushed = case.push("ok".into(), 0.0, None, None);
+        let out = rows.finish(&g, |_| true);
         assert_eq!(pushed, out.iter().any(|r| r.kernel == attn));
         let failing: Vec<String> = out.into_iter().filter(|r| r.case != "ok").map(|r| r.kernel).collect();
         (pushed, failing)
@@ -714,16 +753,16 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     assert!(pushed && failing_kernels.is_empty(), "both launches recorded: {failing_kernels:?}");
     // Each case needs launches of its own: one that records none is dropped, and launches recorded
     // before a case opens do not count for it.
-    let mut again = fresh();
+    let again = fresh();
     for e in both {
-        launches.record(e, ok()).unwrap();
+        rec(&again, e, ok()).unwrap();
     }
-    let case = launches.case(&both, attn, "ok");
-    assert!(!case.push(&mut again, "ok".into(), 0.0, None, None));
-    let case = launches.case(&both, attn, "late");
-    launches.record("attn_decode_split", ok()).unwrap();
-    assert!(!case.push(&mut again, "late".into(), 0.0, None, None));
-    assert_eq!(failing(again, &launches), named(&[
+    let case = again.case(&both, attn, "ok");
+    assert!(!case.push("ok".into(), 0.0, None, None));
+    let case = again.case(&both, attn, "late");
+    rec(&again, "attn_decode_split", ok()).unwrap();
+    assert!(!case.push("late".into(), 0.0, None, None));
+    assert_eq!(failing(again), named(&[
         ("attn_decode_split", "no recorded launch for the attn_decode (split+combine) row (ok)"),
         ("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (ok)"),
         ("attn_decode_split", "the attn_decode (split+combine) row (late) was not pushed: no recorded launch of attn_decode_combine"),
@@ -732,16 +771,16 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     // A passing case does not hide a later one (codex-review fp:a913ca455825): seq 1 records both
     // launches and pushes its row, seq 1000 records only the split, and both kernels still get a
     // failing row for seq 1000 although seq 1's row covered them.
-    let mut cases = fresh();
-    let case = launches.case(&both, attn, "seq 1");
+    let cases = fresh();
+    let case = cases.case(&both, attn, "seq 1");
     for e in both {
-        launches.record(e, ok()).unwrap();
+        rec(&cases, e, ok()).unwrap();
     }
-    assert!(case.push(&mut cases, "seq 1".into(), 0.0, None, None));
-    let case = launches.case(&both, attn, "seq 1000");
-    launches.record("attn_decode_split", ok()).unwrap();
-    assert!(!case.push(&mut cases, "seq 1000".into(), 0.0, None, None));
-    assert_eq!(failing(cases, &launches), named(&[
+    assert!(case.push("seq 1".into(), 0.0, None, None));
+    let case = cases.case(&both, attn, "seq 1000");
+    rec(&cases, "attn_decode_split", ok()).unwrap();
+    assert!(!case.push("seq 1000".into(), 0.0, None, None));
+    assert_eq!(failing(cases), named(&[
         ("attn_decode_split", "the attn_decode (split+combine) row (seq 1000) was not pushed: no recorded launch of attn_decode_combine"),
         ("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (seq 1000)"),
     ]));
@@ -749,26 +788,26 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     // row covered them (codex-review fp:b8f69a7d30d9): seq 1 pushes its row, seq 1000 launches only
     // the split and ends (a `continue`, say) before pushing, and both kernels fail for seq 1000.
     // Its launches do not carry over: the next case records only the split and is dropped.
-    let mut abandoned = fresh();
-    let case = launches.case(&both, attn, "seq 1");
+    let abandoned = fresh();
+    let case = abandoned.case(&both, attn, "seq 1");
     for e in both {
-        launches.record(e, ok()).unwrap();
+        rec(&abandoned, e, ok()).unwrap();
     }
-    assert!(case.push(&mut abandoned, "seq 1".into(), 0.0, None, None));
+    assert!(case.push("seq 1".into(), 0.0, None, None));
     {
-        let _case = launches.case(&both, attn, "seq 1000");
+        let _case = abandoned.case(&both, attn, "seq 1000");
         for e in both {
-            launches.record(e, ok()).unwrap();
+            rec(&abandoned, e, ok()).unwrap();
         }
     }
-    let case = launches.case(&both, attn, "ctx");
-    launches.record("attn_decode_split", ok()).unwrap();
-    assert!(!case.push(&mut abandoned, "ctx".into(), 0.0, None, None), "an abandoned case's launches are discarded when it ends");
+    let case = abandoned.case(&both, attn, "ctx");
+    rec(&abandoned, "attn_decode_split", ok()).unwrap();
+    assert!(!case.push("ctx".into(), 0.0, None, None), "an abandoned case's launches are discarded when it ends");
     {
-        let _case = launches.case(&both, attn, "seq 37");
-        launches.record("attn_decode_split", ok()).unwrap();
+        let _case = abandoned.case(&both, attn, "seq 37");
+        rec(&abandoned, "attn_decode_split", ok()).unwrap();
     }
-    assert_eq!(failing(abandoned, &launches), named(&[
+    assert_eq!(failing(abandoned), named(&[
         ("attn_decode_split", "the attn_decode (split+combine) row (ctx) was not pushed: no recorded launch of attn_decode_combine"),
         ("attn_decode_combine", "no recorded launch for the attn_decode (split+combine) row (ctx)"),
         ("attn_decode_split", "the attn_decode (split+combine) case (seq 1000) ended without its row"),
@@ -776,26 +815,29 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
         ("attn_decode_split", "the attn_decode (split+combine) case (seq 37) ended without its row"),
         ("attn_decode_combine", "the attn_decode (split+combine) case (seq 37) ended without its row"),
     ]));
-    // `finish` takes the abandoned cases' rows: a later run starts with none.
-    assert!(failing(fresh(), &launches).iter().all(|(k, _)| k.starts_with("attn_decode_")) && failing(fresh(), &launches).len() == 2);
+    // Cases, launches and rows are one accumulator, so `finish` drains the cases that `abandoned`
+    // opened: no second launch log exists to drain instead (codex-review fp:7661b6388c57,
+    // fp:7763190038da). A fresh accumulator has no abandoned rows, only the two unchecked kernels.
+    assert_eq!(failing(fresh()).iter().map(|(k, c)| (k.as_str(), c.as_str())).collect::<Vec<_>>(),
+        vec![("attn_decode_split", "generated, but no check ran"), ("attn_decode_combine", "generated, but no check ran")]);
     // A shared row's label covers nothing (codex-review fp:7977f92606bf): labelled with a kernel's
     // name, its case naming two others, it leaves the labelled kernel failing.
-    let mut labelled = Rows::default();
+    let labelled = Rows::default();
     for k in g.kernels.iter().filter(|k| k.status == "generated" && !["rmsnorm", "attn_decode_split", "attn_decode_combine"].contains(&k.entry.as_str())) {
         labelled.push(row(&k.entry));
     }
-    let case = launches.case(&["rmsnorm", "attn_decode_split"], "attn_decode_combine", "ok");
+    let case = labelled.case(&["rmsnorm", "attn_decode_split"], "attn_decode_combine", "ok");
     for e in ["rmsnorm", "attn_decode_split"] {
-        launches.record(e, ok()).unwrap();
+        rec(&labelled, e, ok()).unwrap();
     }
-    assert!(case.push(&mut labelled, "ok".into(), 0.0, None, None));
-    assert_eq!(failing(labelled, &launches), named(&[("attn_decode_combine", "generated, but no check ran")]));
+    assert!(case.push("ok".into(), 0.0, None, None));
+    assert_eq!(failing(labelled), named(&[("attn_decode_combine", "generated, but no check ran")]));
     // A row for every generated kernel adds nothing.
-    let mut full = sparkforge::estimate::Rows::default();
+    let full = sparkforge::estimate::Rows::default();
     for k in g.kernels.iter().filter(|k| k.status == "generated") {
         full.push(row(&k.entry));
     }
-    assert!(full.finish(&Launches::default(), &g, |_| true).iter().all(|r| r.case == "ok"));
+    assert!(full.finish(&g, |_| true).iter().all(|r| r.case == "ok"));
     // The Qwen3-30B-A3B NVFP4 plan's planned prefill GEMMs need no row.
     let q = codegen::generate(&plans[2]);
     assert!(q.kernels.iter().any(|k| k.entry == "gemm_qkv_proj" && k.status == "planned"));
