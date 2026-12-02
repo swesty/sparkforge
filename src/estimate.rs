@@ -65,6 +65,9 @@ impl<'a, F> Bound<'a, F> {
 /// assert_eq!(table.len(), 2);
 /// assert!(table.iter().all(|r| r.err.is_infinite() && r.case.ends_with("ended without its row")));
 /// ```
+///
+/// `std::mem::forget` on a case ends its borrow without running its drop, so no failing rows are
+/// queued; [`Rows::finish`] panics instead of returning a table without them.
 #[derive(Default)]
 pub struct Rows {
     rows: RefCell<Vec<Row>>,
@@ -75,6 +78,9 @@ pub struct Rows {
     abandoned: RefCell<Vec<Row>>,
     /// Whether a [`Case`] is open: cases do not nest, since each empties the launch record.
     open: Cell<bool>,
+    /// How many cases have opened, so a launch can tell whether the case it started in is still
+    /// the open one when it returns.
+    serial: Cell<u64>,
 }
 
 impl Rows {
@@ -84,12 +90,20 @@ impl Rows {
         self.rows.borrow_mut().push(row);
     }
 
-    /// Runs `launch` with `k`'s function and, if it returns Ok, records `k`'s entry as launched.
-    /// Returns `launch`'s result unchanged. An entry already recorded allocates nothing, so a timed
-    /// loop pays only the lookup.
+    /// Runs `launch` with `k`'s function and, if it returns Ok, records `k`'s entry as launched in
+    /// the open case. Returns `launch`'s result unchanged. The launch counts only for the case that
+    /// was open when it started and is still open when it returns: a launch outside any case, or
+    /// one whose closure opened or ended a case, counts for none. An entry already recorded
+    /// allocates nothing, so a timed loop pays only the lookup.
+    ///
+    /// The closure is trusted to launch the function it is given: one that returns Ok without
+    /// launching it is still recorded. `verify`'s launch closures each build their launch from that
+    /// function and nothing else.
     pub fn launch<F, T, E>(&self, k: &Bound<'_, F>, launch: impl FnOnce(&F) -> Result<T, E>) -> Result<T, E> {
+        let case = || self.open.get().then(|| self.serial.get());
+        let started_in = case();
         let result = launch(k.func);
-        if result.is_ok() {
+        if result.is_ok() && case() == started_in {
             let mut set = self.launched.borrow_mut();
             if !set.contains(k.entry) {
                 set.insert(k.entry.to_owned());
@@ -110,6 +124,7 @@ impl Rows {
     #[must_use = "a case that drops without pushing its row fails its kernels"]
     pub fn case(&self, names: &[&str], kernel: &str, case: &str) -> Case<'_> {
         assert!(!self.open.replace(true), "a shared-row case is already open; cases do not nest");
+        self.serial.set(self.serial.get() + 1);
         self.launched.borrow_mut().clear();
         Case { rows: self, names: names.iter().map(|n| n.to_string()).collect(), kernel: kernel.into(), case: case.into(), pushed: false }
     }
@@ -138,9 +153,14 @@ impl Rows {
 
     /// Every row, then a failing row for each kernel of a case that ended without its row, then
     /// one for each kernel `g` generated that no row covered ([`crate::codegen::unchecked_rows`]);
-    /// `loaded` says whether the engine has its function. Consumes the accumulator, so no case can
-    /// still be open (it would borrow it) and no launch can be recorded afterwards.
+    /// `loaded` says whether the engine has its function. Consumes the accumulator, so a live case
+    /// cannot still be open (it would borrow it) and no launch can be recorded afterwards.
+    ///
+    /// # Panics
+    /// If a case is still marked open: one passed to `std::mem::forget` never ran its drop, so its
+    /// failing rows were never queued and an earlier case's row could otherwise cover its kernels.
     pub fn finish(self, g: &crate::codegen::Generated, loaded: impl Fn(&str) -> bool) -> Vec<Row> {
+        assert!(!self.open.get(), "verify finished with a shared-row case still open (forgotten instead of dropped)");
         for row in self.abandoned.take() {
             self.push(row);
         }
