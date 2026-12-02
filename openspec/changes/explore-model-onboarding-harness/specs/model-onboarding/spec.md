@@ -22,9 +22,17 @@ Brings a new model into sparkforge with a bounded loop of coding agents: an orac
 - **WHEN** a run has no speed bar, an engine was accepted, and the wall-clock limit ends the run
 - **THEN** it writes the report and exits zero
 
-### Requirement: Run parameters come from one file and are checked before any work
+### Requirement: Run parameters come from one file
 
-`harness.toml` SHALL hold every run parameter: coding endpoint and model per role, wall-clock, token, dollar and GPU-time limits, the price per million input and output tokens of each configured model, parallel agents, acceptance tolerances, speed bar, bench contexts, sandbox backend and registry use. An unknown key, a missing coding endpoint or limit, or a dollar limit with any configured model lacking either price, MUST stop the run before the oracle starts, naming the key or model.
+`harness.toml` SHALL hold every run parameter: coding endpoint, model and optional tokenizer per role, wall-clock, token, dollar and GPU-time limits, each configured model's prices, parallel agents, acceptance tolerances, speed bar (or `"none"`), baseline retries, bench contexts, sandbox backend and registry use.
+
+#### Scenario: Exact input counts
+- **WHEN** `harness.toml` names a tokenizer for the implementer's model
+- **THEN** the proxy counts that role's input tokens with it instead of estimating
+
+### Requirement: Run parameters are checked before any work
+
+An unknown key, a missing coding endpoint or limit, or a dollar limit with any configured model lacking an input or output price, MUST stop the run before the oracle starts, naming the key or model.
 
 #### Scenario: Misspelled key
 - **WHEN** `harness.toml` contains `wallclock_limit` instead of `wall_clock_limit`
@@ -40,7 +48,7 @@ Brings a new model into sparkforge with a bounded loop of coding agents: an orac
 
 ### Requirement: The oracle records the reference before any agent starts
 
-Before the first agent starts, the oracle SHALL load the checkpoint in HF transformers and save, teacher-forced on a fixed prompt set and a separate held-out prompt set, the activations at every layer boundary and the final logits, with a checksum of each file. For each bench context it SHALL also save a held-out token sequence of that length and the reference top-1 token and logprob at every timed position. A run SHALL NOT start agents without a complete oracle.
+Before the first agent starts, the oracle SHALL load the checkpoint in HF transformers and save, teacher-forced on a fixed prompt set and a separate held-out prompt set, the activations at every layer boundary and the final logits, with a checksum of each file. For each bench context it SHALL also save the timed sequence and the reference top-1 token and logprob at every timed position. A run SHALL NOT start agents without a complete oracle.
 
 #### Scenario: Oracle output
 - **WHEN** the oracle finishes for a model
@@ -84,18 +92,38 @@ The oracle SHALL load weights from safetensors only. A checkpoint that needs rem
 
 ### Requirement: The speed bar is vLLM on the same GPU when vLLM runs the model
 
-When vLLM supports the model, the oracle SHALL measure vLLM's single-stream greedy decode on the same GPU at each bench context, on the same pre-tokenized prompts, and that SHALL be the speed bar unless `harness.toml` sets another. The report SHALL say which bar was used.
+When vLLM supports the model, the oracle SHALL measure vLLM's single-stream greedy decode on the same GPU at each bench context, prefilled with a held-out prefix of that length, and that SHALL be the speed bar unless `harness.toml` sets another. The report SHALL say which bar was used.
 
 #### Scenario: vLLM profile kept
 - **WHEN** vLLM runs the model
 - **THEN** the oracle also keeps an Nsight Systems profile of its decode in the run directory
 
-### Requirement: Without vLLM there is no comparable speed bar
+### Requirement: The bar and the candidates decode the same tokens
 
-When vLLM can't run the model and `harness.toml` sets no bar, the run SHALL have no speed bar. The report SHALL say so and MAY give tok/s against the planner's byte ceiling for information, but the ceiling SHALL NOT be used as the bar, since it leaves out launch gaps and other overhead.
+For each bench context, the oracle SHALL save the token IDs vLLM produced over its timed steps. The timed sequence SHALL be the held-out prefix followed by those IDs, and the judge SHALL force every candidate and incumbent along exactly that sequence. Without vLLM, the timed sequence SHALL continue with the held-out text's own next tokens.
 
-#### Scenario: vLLM can't run the model
-- **WHEN** vLLM fails to load the model and `harness.toml` sets no bar
+#### Scenario: Identical tokens
+- **WHEN** vLLM and a candidate are timed at 4K
+- **THEN** the token IDs the candidate is given over the timed steps equal the IDs vLLM produced, one for one
+
+### Requirement: vLLM support is decided from its model registry
+
+Before loading anything, the oracle SHALL check whether vLLM's model registry has an implementation for the config's `architectures`. When it has one and vLLM still fails, the oracle SHALL retry the configured number of times and then stop the run before any agent starts, unless `harness.toml` sets the bar to `"none"`.
+
+#### Scenario: Transient out-of-memory
+- **WHEN** the architecture is in vLLM's registry and every attempt to load it runs out of memory
+- **THEN** the run stops before any agent starts, the report names the baseline failure, and the run exits non-zero
+
+#### Scenario: Explicitly no bar
+- **WHEN** the same failure happens with `speed_bar = "none"` in `harness.toml`
+- **THEN** the run continues with no speed bar
+
+### Requirement: Without vLLM support there is no comparable speed bar
+
+When vLLM's registry has no implementation for the model, or `harness.toml` sets the bar to `"none"`, the run SHALL have no speed bar. The report SHALL say so and MAY give tok/s against the planner's byte ceiling for information, but the ceiling SHALL NOT be used as the bar, since it leaves out launch gaps and other overhead.
+
+#### Scenario: Architecture vLLM doesn't implement
+- **WHEN** the config's architecture is not in vLLM's registry and `harness.toml` sets no bar
 - **THEN** the run has no speed bar, keeps improving the accepted engine until a limit, and the report says no comparable bar was available
 
 ### Requirement: Agents have no GPU, no credentials and no network but the proxy
@@ -122,13 +150,25 @@ The proxy SHALL hold the coding endpoint's key, forward each role's requests to 
 - **WHEN** the wall-clock limit passes while an agent is working
 - **THEN** the run stops that agent, judges nothing further and writes the report
 
-### Requirement: The proxy reserves each request's output before forwarding it
+### Requirement: The proxy reserves each request's input and output before forwarding it
 
-Before forwarding a request, the proxy SHALL reserve its `max_tokens`, priced at the model's output rate when a dollar limit is set, against the remaining budget. It SHALL lower `max_tokens` to fit, refuse the request when nothing remains, and settle the reservation against the reported usage. The report SHALL record any overshoot, which can come only from the prompt tokens of requests in flight.
+Before forwarding a request, the proxy SHALL reserve its input and its `max_tokens` together against the remaining budget, priced when a dollar limit is set. Input SHALL be counted with the configured tokenizer, or else estimated as the request body's UTF-8 byte length. A request whose input estimate plus a minimum output doesn't fit SHALL be refused unsent; otherwise `max_tokens` SHALL be lowered to fit.
+
+#### Scenario: Long prompt near the limit
+- **WHEN** 1,000 tokens remain and an agent sends a 16,000-token prompt with `max_tokens` 100
+- **THEN** the proxy refuses it and the endpoint never receives it
 
 #### Scenario: Concurrent requests near the limit
-- **WHEN** 1,000 tokens remain and two agents each send a request with `max_tokens` 800
-- **THEN** the first is forwarded with 800, the second with at most 200, and the run's output tokens can't pass the limit
+- **WHEN** 1,000 tokens remain and two agents each send a 100-byte request with `max_tokens` 800
+- **THEN** the first is forwarded with 800, reserving 900, and the second is refused unsent, since its input and a minimum output don't fit in the 100 left
+
+### Requirement: Reservations are settled from reported usage or kept
+
+The proxy SHALL settle each reservation against the usage its response reports. A request that was sent but returned no usage SHALL keep its full reservation charged, and the ledger and report SHALL list it as unreconciled. A retry SHALL take a new reservation. The report SHALL record any overshoot.
+
+#### Scenario: Connection lost after billing
+- **WHEN** a stub endpoint processes a request, closes the connection before usage arrives, and the agent retries
+- **THEN** the first request stays charged at its reservation and is listed as unreconciled, and the retry is reserved separately
 
 #### Scenario: Dollar limit
 - **WHEN** a dollar-limited run reaches its limit at the configured prices
@@ -136,11 +176,7 @@ Before forwarding a request, the proxy SHALL reserve its `max_tokens`, priced at
 
 ### Requirement: Agents hand the judge a patch against the incumbent
 
-An agent's only output SHALL be a patch, written against the incumbent commit its task started from. The judge SHALL keep a run-local git repository that only it writes, holding the run's base commit and one commit per kept patch, and SHALL apply each patch to a clean checkout of the current incumbent. A patch whose cumulative diff from the base commit touches the judge, `verify`, the step protocol, the harness, the oracle's files or the knowledge pack MUST be rejected without being built.
-
-#### Scenario: Patch edits verification
-- **WHEN** a patch changes the code that runs `verify`
-- **THEN** the judge rejects it unbuilt and records the rejected paths in the ledger
+An agent's only output SHALL be a patch, written against the incumbent commit its task started from, or against the staging head before the first keep. The judge SHALL keep a run-local git repository that only it writes, holding the run's base commit and one commit per kept patch, and SHALL apply each patch to a clean checkout of the current incumbent.
 
 #### Scenario: Optimizing a file a kept patch added
 - **WHEN** the first kept patch added a loader entry and a new kernel file, and a second patch against that incumbent edits only the kernel
@@ -154,6 +190,26 @@ An agent's only output SHALL be a patch, written against the incumbent commit it
 - **WHEN** a patch doesn't apply to the clean incumbent for any other reason
 - **THEN** the attempt is recorded as failed and nothing is built
 
+### Requirement: Patches may not touch the judge or its inputs
+
+A patch whose cumulative diff from the base commit touches the judge, `verify`, the step protocol, the harness, the oracle's files or the knowledge pack MUST be rejected without being built.
+
+#### Scenario: Patch edits verification
+- **WHEN** a patch changes the code that runs `verify`
+- **THEN** the judge rejects it unbuilt and records the rejected paths in the ledger
+
+### Requirement: Gap fixes are staged until they can be judged together
+
+Until the first engine is kept, the judge SHALL add to a staging branch each gap patch that applies to the staging head, builds, and passes `verify` and the coverage guard in a candidate container. Once `sparkforge gaps` on the staging head reports nothing left to plan, the judge SHALL judge that head as one whole-model candidate. The incumbent SHALL advance only on a whole-model pass.
+
+#### Scenario: Two fixes that each fail alone
+- **WHEN** a model needs sliding-window attention and a logit softcap, and one patch adds each
+- **THEN** both are staged, the staging head with both is judged as one candidate, and it is kept if it passes
+
+#### Scenario: Staged head fails the gate
+- **WHEN** the staging head has no gaps left but fails the correctness gate
+- **THEN** nothing is kept, and the result names the first layer whose error exceeds the gate as the next task
+
 ### Requirement: Candidate code is built and run only in a candidate container
 
 The judge SHALL NOT build or run a candidate tree on the host. It SHALL build, verify, run and profile each candidate, and each registry entry it re-checks, in a container created for that attempt and removed after it. No file the judge owns SHALL be mounted in that container.
@@ -161,6 +217,14 @@ The judge SHALL NOT build or run a candidate tree on the host. It SHALL build, v
 #### Scenario: GPU works, judge files and network don't
 - **WHEN** a test candidate runs a GPU kernel, tries to open a judge-owned test file and tries an outbound connection
 - **THEN** the kernel runs, and the open and the connection both fail
+
+### Requirement: The harness reclaims only its own abandoned candidates
+
+Each candidate container SHALL carry the labels `sparkforge.role=candidate` and `sparkforge.run=<run id>`, and a judge SHALL hold `<run>/judge.lock` while its run is alive. Before checking that the GPU is idle, the judge SHALL remove every candidate-labelled container whose run's lock nobody holds, and SHALL touch no other container or process.
+
+#### Scenario: Judge killed mid-attempt
+- **WHEN** a judge is killed while its candidate runs GPU work, and a new run starts while an unrelated process also holds the GPU
+- **THEN** the new judge removes the orphaned candidate, leaves the unrelated process running, and refuses to time, naming that process
 
 ### Requirement: The candidate container has the GPU and nothing else
 
