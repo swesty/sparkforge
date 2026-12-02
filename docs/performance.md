@@ -41,7 +41,8 @@ How to read the table:
 - **Caveat on the PDL row:** 29.88 tok/s is a separate A/B run (position 4096, 256 steps) on a build that
   also has the PDL switch. Its own PDL-off baseline measured 29.35 and 29.42, so the PDL gain is
   +0.5 tok/s (−0.56 ms per token), not the 1.1 tok/s difference from the 28.81 row.
-- **Status:** none of the sparkforge rows after SHA-774's first one are on `main` yet. See section 5.
+- **Status:** none of the three sparkforge rows can be reproduced from `main`. The SHA-774 row needs the Flash Next
+  runtime in open PR #68, and the SHA-915 and SHA-948 rows need branches stacked on #68 that have no PR yet. See section 5.
 
 ### Time to first token (cold, no prefix-cache hits)
 
@@ -74,9 +75,15 @@ Reproducing DGPP and SGLang on spark-5 with the same harness is the last item in
 
 ## 2. How the decode step got from 57 ms to 34 ms
 
-Batch-1 decode reads every weight once per token, so its speed is set by bytes over bandwidth. The
-planner counts 7,337 MB per token for this checkpoint. The measurements agree with that count to
-within 1% for every GEMV (Nsight Compute, SHA-916).
+Batch-1 decode is limited by the bytes read per token, so its speed is set by bytes over bandwidth. "Bytes per token"
+means the weights and state one decode step actually touches, not the checkpoint size: each of the 48 layers holds 512 routed
+experts, but a token is routed to 10 of them, so only those 10 are read. The planner
+(`plan-b5efc54.txt`, probes `SHA-916-decode-byte-budget`) counts 7,337.3 MB per token from these rows: routed experts 1,327.1 MB
+(10 of 512 per layer: 884.7 MB gate/up plus 442.4 MB down), shared expert 243.3 MB, router 125.8 MB, GDN and QSA projections
+2,794.1 MB, HyperConnection 1,283.2 MB, lm_head 1,271.4 MB, PLE projections 65.5 MB, GDN recurrent state 226.5 MB, and
+0.4 MB of small tensors. These rows sum to 7,337.3 MB. The count is context-free: it excludes KV-cache reads, which the planner
+adds separately (7.388 GB per token at its planning context). The measurements agree with the planned bytes to within 1% for
+every GEMV (Nsight Compute, SHA-916).
 
 | step | what changed | step time at 4K | decode tok/s | ticket |
 |---|---|---|---|---|

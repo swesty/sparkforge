@@ -5,10 +5,16 @@ Every number is copied from docs/performance.md, which cites its source run:
     python3 -I docs/charts/make_charts.py
 """
 import pathlib
+from decimal import Decimal, ROUND_HALF_UP
 
 OUT = pathlib.Path(__file__).resolve().parent.parent
 FONT = "ui-sans-serif, system-ui, -apple-system, sans-serif"
 BG, FG, MUTED, GRID = "#ffffff", "#1f2328", "#59636e", "#d1d9e0"
+
+
+def one_dp(v):
+    """Round half up on the decimal text, so 28.15 shows as 28.2 as in the README tables."""
+    return str(Decimal(str(v)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
 
 
 def svg(w, h, body):
@@ -51,7 +57,7 @@ def decode_chart():
             x = gx + si * (bw + 8)
             y = y0 + plot_h - bh
             b += f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw}" height="{bh:.1f}" rx="3" fill="{col}"/>\n'
-            b += text(x + bw / 2, y - 5, f"{v:.1f}", 12, FG, "middle", "600")
+            b += text(x + bw / 2, y - 5, one_dp(v), 12, FG, "middle", "600")
         b += text(x0 + gi * gw + gw / 2, y0 + plot_h + 22, g, 13, FG, "middle")
     for i, (name, col, _) in enumerate(series):
         lx = 40 + (i % 2) * 340

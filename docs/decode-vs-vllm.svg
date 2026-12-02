@@ -26,11 +26,11 @@
 <rect x="481.0" y="105.5" width="34" height="214.5" rx="3" fill="#8b949e"/>
 <text x="498.0" y="100.5" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">42.9</text>
 <rect x="523.0" y="179.2" width="34" height="140.8" rx="3" fill="#6e7781"/>
-<text x="540.0" y="174.25" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">28.1</text>
+<text x="540.0" y="174.25" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">28.2</text>
 <rect x="565.0" y="233.8" width="34" height="86.2" rx="3" fill="#d4a72c"/>
 <text x="582.0" y="228.8" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">17.2</text>
 <rect x="607.0" y="176.8" width="34" height="143.2" rx="3" fill="#c026d3"/>
-<text x="624.0" y="171.75" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">28.6</text>
+<text x="624.0" y="171.75" font-size="12" fill="#1f2328" text-anchor="middle" font-weight="600">28.7</text>
 <text x="565.0" y="342" font-size="13" fill="#1f2328" text-anchor="middle" font-weight="normal">32K context</text>
 <rect x="40" y="356" width="12" height="12" rx="2" fill="#8b949e"/>
 <text x="58" y="366" font-size="12" fill="#1f2328" text-anchor="start" font-weight="normal">vLLM + b12x, MTP k=4 (production)</text>

@@ -226,9 +226,14 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   `FusedMoE` does for Qwen3-MoE, Qwen3-Next and Flash Next).
 - `moe_gate_up`, `moe_down` — a BF16 MoE layer without a shared expert (Qwen3-30B-A3B) in two launches after the
   router: grouped gate/up with SiLU fused (one warp per slot and row, gate and up rows together), then grouped down
-  with the weighted combine fused (one warp per output row, slots summed in order). Flash Next instead composes its
-  grouped NVFP4 routed GEMVs, MXFP8 shared GEMVs, `silu_mul` over all 11 slots and `moe_combine` (weighted sum plus
-  `sigmoid(x·w_gate)` times the shared expert); fusing those into three launches is SHA-842.
+  with the weighted combine fused (one warp per output row, slots summed in order).
+- `moe_mixed_gate_up`, `moe_mixed_down` — Flash Next's layer (fusion F9, PR #39, SHA-842) in two launches after
+  the router, three in all: routed NVFP4 and shared MXFP8 gate/up with SiLU in the epilogue plus the shared gate's
+  sigmoid, then routed and shared down with the weighted combine in the last arrival's reduce. This is the path in a
+  current Flash Next trace (`MoePath::MixedFused`). The earlier composition, which the planner keeps as the
+  `MoePath::Composed` fallback for widths that are not whole 64-row tiles, used grouped NVFP4 routed GEMVs, MXFP8 shared GEMVs,
+  `silu_mul` over all 11 slots and `moe_combine`: seven launches, 160.9–162.1 µs in the PR #39 session against 142.1–148.3 µs
+  for the three-launch layer (history in Part 2).
 
 Not built yet: grouped MoE prefill GEMM (SHA-777), NVFP4 and MXFP8 prefill GEMMs (SHA-759, SHA-776), W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
 
