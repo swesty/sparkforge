@@ -2,12 +2,12 @@
 
 ## 1. Codegen
 
-- [x] 1.1 PDL helpers (`pdl_entry`, `pdl_wait`, `pdl_launch_dependents`, `prefetch_l2`) and `pdl_entry()` at the start of every Flash Next decode kernel. `Generated.pdl` is read from the source. Verified by `cargo test --test flash_next` (`every_flash_next_decode_launch_waits_for_its_predecessor_first`).
+- [x] 1.1 PDL helpers (`pdl_entry`, `pdl_wait`, `pdl_launch_dependents`, `prefetch_l2`) and `pdl_entry()` at the start of every Flash Next decode kernel. `Generated.pdl` is read from the source. Verified by `cargo test --test flash_next` (`every_flash_next_decode_launch_waits_for_its_predecessor_first`; `a_commented_out_wait_gets_no_programmatic_edge`: a wait inside a `//` or `/* */` comment neither lists the kernel nor passes the ordering check).
 - [x] 1.2 HyperConnection down and up load their weight slices before the wait, and the MXFP8 and BF16 GEMVs prefetch their CTA's rows into L2 before it. The same test checks that nothing but weights is named before the wait in these kernels, and that every other kernel waits first.
 
 ## 2. Runtime
 
-- [x] 2.1 `bind` copies `Generated.pdl` onto each `Launch`. `DecodeGraph::capture` adds a programmatic edge per listed launch through `cuStreamUpdateCaptureDependencies_v2` and checks the edge count. `generate --no-pdl` captures plain edges. Verified by `cargo test` and `cargo check --features cuda`.
+- [x] 2.1 `bind` copies `Generated.pdl` onto each `Launch`. `DecodeGraph::capture` adds a programmatic edge per listed launch after the first (which has no predecessor) through `cuStreamUpdateCaptureDependencies_v2` and checks the edge count. `generate --no-pdl` captures plain edges. Verified by `cargo test` and `cargo check --features cuda`.
 
 ## 3. GB10 verification
 

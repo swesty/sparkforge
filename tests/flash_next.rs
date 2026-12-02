@@ -1558,6 +1558,35 @@ fn kernel_params(src: &str, entry: &str) -> Vec<String> {
     }).collect()
 }
 
+/// Checks that `entry` executes a wait and that only weights come before it: a prefetch kernel names
+/// no parameter but its weights before the wait, and every other kernel has no code before it.
+/// Comments don't count, as code or as a wait.
+fn wait_order(src: &str, entry: &str) -> Result<(), String> {
+    let body = codegen::kernel_body(src, entry).ok_or_else(|| format!("no body for {entry}"))?;
+    let wait = codegen::first_wait(body).ok_or_else(|| format!("{entry} never waits"))?;
+    let code = codegen::strip_comments(&body[1..wait]);
+    if !PDL_PREFETCH.contains(&entry) {
+        return match code.trim() {
+            "" => Ok(()),
+            before => Err(format!("{entry} runs code before its wait: {before}")),
+        };
+    }
+    // Identifiers, except members such as blockIdx.y.
+    let mut words = std::collections::BTreeSet::new();
+    let mut rest = code.as_str();
+    while let Some(start) = rest.find(|c: char| c.is_alphabetic() || c == '_') {
+        let len = rest[start..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len() - start);
+        if !rest[..start].ends_with('.') {
+            words.insert(&rest[start..start + len]);
+        }
+        rest = &rest[start + len..];
+    }
+    match kernel_params(src, entry).into_iter().find(|p| !WEIGHTS.contains(&p.as_str()) && words.contains(p.as_str())) {
+        Some(param) => Err(format!("{entry} touches {param} before its wait")),
+        None => Ok(()),
+    }
+}
+
 #[test]
 fn every_flash_next_decode_launch_waits_for_its_predecessor_first() {
     use sparkforge::engine::program::DecodeProgram;
@@ -1571,31 +1600,41 @@ fn every_flash_next_decode_launch_waits_for_its_predecessor_first() {
     for launch in bound.launches.iter().chain(&program.bind(&generated).unwrap().launches) {
         let entry = launch.kernel.entry.as_str();
         assert!(launch.pdl, "{entry} is captured without a programmatic edge");
-        let body = codegen::kernel_body(src, entry).unwrap_or_else(|| panic!("no body for {entry}"));
-        let before = &body[1..body.find("pdl_entry();").unwrap_or_else(|| panic!("{entry} never waits"))];
+        if let Err(e) = wait_order(src, entry) {
+            panic!("{e}");
+        }
         if PDL_PREFETCH.contains(&entry) {
             prefetching.insert(entry);
-            let code = before.lines().map(|line| line.split("//").next().unwrap()).collect::<Vec<_>>().join("\n");
-            // Identifiers, except members such as blockIdx.y.
-            let mut words = std::collections::BTreeSet::new();
-            let mut rest = code.as_str();
-            while let Some(start) = rest.find(|c: char| c.is_alphabetic() || c == '_') {
-                let len = rest[start..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len() - start);
-                if !rest[..start].ends_with('.') {
-                    words.insert(&rest[start..start + len]);
-                }
-                rest = &rest[start + len..];
-            }
-            for param in kernel_params(src, entry) {
-                assert!(WEIGHTS.contains(&param.as_str()) || !words.contains(param.as_str()),
-                    "{entry} touches {param} before its wait");
-            }
-        } else {
-            assert!(before.trim().is_empty(), "{entry} runs code before its wait: {}", before.trim());
         }
     }
     assert_eq!(prefetching.len(), PDL_PREFETCH.len(), "a listed prefetch kernel is not in the decode step");
     assert!(generated.pdl.iter().all(|entry| generated.kernels.iter().any(|k| &k.entry == entry && k.status == "generated")));
+}
+
+#[test]
+fn a_commented_out_wait_gets_no_programmatic_edge() {
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    let src = &generated.files.iter().find(|(name, _)| name == "model.cu").unwrap().1;
+    let entry = "gemv_gdn_out_proj";
+    assert!(generated.pdl.iter().any(|e| e == entry));
+    let body = codegen::kernel_body(src, entry).unwrap();
+    let at = body.as_ptr() as usize - src.as_ptr() as usize;
+    let wait = at + codegen::first_wait(body).unwrap();
+    assert!(codegen::first_wait(&body[codegen::first_wait(body).unwrap() + 1..]).is_none(), "{entry} has a second wait");
+    for disabled in ["// pdl_entry();", "/* pdl_entry(); */"] {
+        let edited = format!("{}{disabled}{}", &src[..wait], &src[wait + "pdl_entry();".len()..]);
+        assert!(!codegen::pdl_kernels(&edited, &generated.kernels).iter().any(|e| e == entry), "{disabled} still listed");
+        assert_eq!(wait_order(&edited, entry), Err(format!("{entry} never waits")), "{disabled}");
+    }
+}
+
+#[test]
+fn strip_comments_blanks_comments_and_keeps_offsets() {
+    let code = "a(); // b();\nc(); /* d();\n e(); */ f();";
+    let stripped = codegen::strip_comments(code);
+    assert_eq!(stripped.len(), code.len());
+    assert_eq!(stripped, "a();        \nc();        \n         f();");
 }
 
 #[test]

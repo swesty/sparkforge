@@ -51,12 +51,46 @@ pub fn kernel_body<'a>(src: &'a str, entry: &str) -> Option<&'a str> {
     None
 }
 
-/// The generated kernels whose body calls `pdl_entry()` or `pdl_wait()`, taken from the source so
+/// `code` with its `//` and `/* */` comments blanked to spaces (newlines kept), so offsets into it are
+/// offsets into `code`. Generated kernels hold no string or character literals that could contain
+/// `//` or `/*`.
+pub fn strip_comments(code: &str) -> String {
+    let b = code.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        let end = match (b[i], b.get(i + 1)) {
+            (b'/', Some(b'/')) => b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n),
+            (b'/', Some(b'*')) => b[i + 2..].windows(2).position(|w| w == b"*/").map_or(b.len(), |n| i + 2 + n + 2),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        for c in &mut out[i..end] {
+            if *c != b'\n' {
+                *c = b' ';
+            }
+        }
+        i = end;
+    }
+    // Whole comments are blanked, and each ends at an ASCII byte, so no character is split.
+    String::from_utf8(out).expect("blanking whole comments keeps UTF-8 valid")
+}
+
+/// The offset in a kernel body of its first executable wait, `pdl_entry();` or `pdl_wait();`.
+/// A call inside a comment does not count.
+pub fn first_wait(body: &str) -> Option<usize> {
+    let code = strip_comments(body);
+    [code.find("pdl_entry();"), code.find("pdl_wait();")].into_iter().flatten().min()
+}
+
+/// The generated kernels whose body executes `pdl_entry()` or `pdl_wait()`, taken from the source so
 /// the list cannot drift from it.
 pub fn pdl_kernels(src: &str, kernels: &[KernelEntry]) -> Vec<String> {
     kernels.iter()
         .filter(|k| k.status == "generated")
-        .filter(|k| kernel_body(src, &k.entry).is_some_and(|b| b.contains("pdl_entry();") || b.contains("pdl_wait();")))
+        .filter(|k| kernel_body(src, &k.entry).is_some_and(|b| first_wait(b).is_some()))
         .map(|k| k.entry.clone())
         .collect()
 }

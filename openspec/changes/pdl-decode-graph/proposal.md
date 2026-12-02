@@ -13,7 +13,7 @@ Programmatic dependent launch (PDL) lets a kernel's CTAs be scheduled before the
   - The MXFP8 and BF16 GEMVs prefetch each CTA's contiguous weight rows into L2 before it.
   - Every other kernel waits first. That includes the MoE kernels, whose expert addresses come from the router's output.
   - `Generated.pdl` lists the kernels whose body waits.
-- **Runtime:** `DecodeGraph::capture` gives each listed launch a programmatic edge from the previous kernel node, and checks that the captured graph has one programmatic edge per listed launch.
+- **Runtime:** `DecodeGraph::capture` gives each listed launch a programmatic edge from the previous kernel node, and checks that the captured graph has one programmatic edge per listed launch after the first, which has no predecessor.
   - `generate --no-pdl` captures plain edges, for A/B runs.
   - Without a programmatic edge the wait returns at once, so `verify` and the dense path behave as before.
 
