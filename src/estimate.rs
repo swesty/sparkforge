@@ -103,7 +103,7 @@ impl Rows {
         let case = || self.open.get().then(|| self.serial.get());
         let started_in = case();
         let result = launch(k.func);
-        if result.is_ok() && case() == started_in {
+        if result.is_ok() && started_in.is_some() && case() == started_in {
             let mut set = self.launched.borrow_mut();
             if !set.contains(k.entry) {
                 set.insert(k.entry.to_owned());
@@ -272,4 +272,27 @@ pub fn prefill_estimate_us(p: &Plan, rows: &[Row]) -> Result<(f64, u32), String>
         }
     }
     Ok((p.model.layers as f64 * layer + g("gemv_lm_head")?, tokens))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bound, Rows};
+
+    /// A launch outside any case records nothing, so the launch record holds no entries for the
+    /// next case to clear (codex-review fp:f5afdb6ebe39). A launch inside a case still records.
+    #[test]
+    fn a_launch_outside_any_case_records_nothing() {
+        static FUNC: () = ();
+        let rows = Rows::default();
+        for entry in ["attn_decode_split", "attn_decode_combine", "rmsnorm"] {
+            let k = Bound::find(entry, |_| Some(&FUNC)).unwrap();
+            rows.launch(&k, |_| Ok::<(), ()>(())).unwrap();
+        }
+        assert!(rows.launched.borrow().is_empty(), "launches outside any case left {:?}", rows.launched.borrow());
+        let case = rows.case(&["attn_decode_split"], "attn_decode (split+combine)", "seq 1");
+        let k = Bound::find("attn_decode_split", |_| Some(&FUNC)).unwrap();
+        rows.launch(&k, |_| Ok::<(), ()>(())).unwrap();
+        assert_eq!(rows.launched.borrow().iter().map(String::as_str).collect::<Vec<_>>(), ["attn_decode_split"]);
+        assert!(case.push("seq 1".into(), 0.0, None, None));
+    }
 }
