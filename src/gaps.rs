@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -138,6 +139,14 @@ fn unread_paths(readers: &[&BTreeSet<Vec<Seg>>]) -> Vec<Vec<Seg>> {
     kept.iter().filter(|p| !(1..p.len()).any(|n| kept.contains(&p[..n]))).map(|p| p.to_vec()).collect()
 }
 
+/// [`lookup`] for a path written in code (`rope_parameters.mrope_section`, `layer_types[2]`).
+fn lookup_dotted<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    path.split('.').try_fold(v, |v, k| match k.split_once('[') {
+        Some((k, i)) => v.get(k)?.get(i.trim_end_matches(']').parse::<usize>().ok()?),
+        None => v.get(k),
+    })
+}
+
 fn lookup<'a>(v: &'a Value, path: &[Seg]) -> Option<&'a Value> {
     path.iter().try_fold(v, |v, seg| match seg {
         Seg::Key(k) => v.get(k.as_str()),
@@ -188,7 +197,8 @@ pub fn report(text: &str) -> Result<Report> {
         Some(t) => SUPPORTED_MODEL_TYPES.contains(&t),
         None => arch.is_some_and(|a| SUPPORTED_ARCHITECTURES.contains(&a)),
     };
-    let hybrid = model_type.is_some_and(config::is_qwen4);
+    // The same dispatch parsing uses, so an architecture-only Qwen4 config is checked as hybrid.
+    let hybrid = config::is_qwen4_config(model_type, arch);
     if !supported_family {
         let key = if model_type.is_some() { "model_type" } else { "architectures" };
         g.push(GapKind::UnknownFamily, at(key), get(key),
@@ -205,12 +215,16 @@ pub fn report(text: &str) -> Result<Report> {
             g.push(GapKind::Rejected, at(key), get(key), e);
         }
     }
-    // Parsing stops at the first missing qwen4_exp field; each one is a record of its own, at the
-    // path the parser looks for it (inside text_config when the config nests one).
+    // Parsing stops at the first qwen4_exp field it refuses; each missing field and each broken
+    // value rule is a record of its own, at the path the parser reads it from (inside text_config
+    // when the config nests one).
     if hybrid {
-        for f in config::missing_hybrid_fields(&body) {
-            let path = if nested.is_some() { format!("text_config.{f}") } else { f.to_string() };
-            g.push(GapKind::Rejected, path, None, config::missing_field(f));
+        let heads = u32_of("num_attention_heads").filter(|&h| h > 0);
+        let head_dim = u32_of("head_dim").or_else(|| Some(u32_of("hidden_size")? / heads?));
+        for (p, msg) in config::hybrid_errors(&body, u32_of("num_hidden_layers"), head_dim) {
+            let value = lookup_dotted(&body, &p);
+            let path = if nested.is_some() { format!("text_config.{p}") } else { p };
+            g.push(GapKind::Rejected, path, value, msg);
         }
     }
     let rope_key = if get("rope_scaling").is_some() { "rope_scaling" } else { "rope_parameters" };
@@ -226,6 +240,13 @@ pub fn report(text: &str) -> Result<Report> {
         Err(e) => g.push(GapKind::Rejected, at("quantization_config"), get("quantization_config"), format!("{e:#}")),
         Ok((_, map)) if !map.is_empty() && !hybrid => {
             g.push(GapKind::Rejected, at("quantization_config"), get("quantization_config"), config::DENSE_MIXED_UNSUPPORTED.into());
+        }
+        Ok((_, map)) if hybrid => {
+            let mtp = get("mtp_num_hidden_layers").or_else(|| get("mtp").and_then(|m| m.get("num_hidden_layers")));
+            let mtp_layers = mtp.and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
+            if let Err(e) = config::check_hybrid_formats(&map, mtp_layers) {
+                g.push(GapKind::Rejected, at("quantization_config"), get("quantization_config"), format!("{e:#}"));
+            }
         }
         Ok(_) => {}
     }
@@ -279,18 +300,19 @@ pub fn report(text: &str) -> Result<Report> {
         }
     };
 
-    // Keys no reader reads. An unsupported family is checked against every reader, so a key any
-    // supported family reads doesn't count as unread.
+    // Keys the readers this config goes through don't read: the dense fields, plus the qwen4_exp
+    // ones on the hybrid path. A key only the other path reads has no effect on this config, so
+    // it counts as unread (for an unsupported family too, which takes the dense path unless it is
+    // a Qwen4 model).
     let (dense, hybrid_skipped) = config::ignored_paths(&body);
-    let both = hybrid || !supported_family;
-    let readers: Vec<&BTreeSet<Vec<Seg>>> = if both { vec![&dense.paths, &hybrid_skipped.paths] } else { vec![&dense.paths] };
+    let readers: Vec<&BTreeSet<Vec<Seg>>> = if hybrid { vec![&dense.paths, &hybrid_skipped.paths] } else { vec![&dense.paths] };
     let unread_reason = if supported_family {
         "sparkforge's config parser doesn't read this key, so the plan ignores whatever it means"
     } else {
-        "no supported family's parser reads this key, so the plan would ignore whatever it means"
+        "the parser path this config takes doesn't read this key, so the plan would ignore whatever it means"
     };
     // The RoPE objects are raw JSON to the struct walk, so their unread keys come separately.
-    for p in unread_paths(&readers).into_iter().chain(config::rope_ignored(&body, both)) {
+    for p in unread_paths(&readers).into_iter().chain(config::rope_ignored(&body, hybrid)) {
         let simple = match p.as_slice() {
             [Seg::Key(k)] => Some(k.as_str()),
             _ => None,
@@ -324,6 +346,54 @@ pub fn report(text: &str) -> Result<Report> {
     // A walk that stopped early never reached the keys after the mismatch, so they can't be told
     // apart from keys it read. A missing field is reported only after the whole walk.
     let unread_complete = dense.err.as_deref().is_none_or(|e| e.starts_with("missing field"))
-        && (!both || hybrid_skipped.err.is_none());
+        && (!hybrid || hybrid_skipped.err.is_none());
     Ok(Report { family, supported_family, parses, unread_complete, gaps: g.0 })
+}
+
+/// Whether two paths name one file (after symlinks, and across hard links). A path that doesn't
+/// exist names no file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => (x.dev(), x.ino()) == (y.dev(), y.ino()),
+        _ => false,
+    }
+}
+
+/// Writes the report as JSON to `dest` (`gaps --json`) without ever writing through `dest`: the
+/// JSON goes to a new file in the same directory, and a rename then replaces the path `dest`
+/// itself. A symlink put there is replaced, not followed, and a failed write leaves the previous
+/// report as it was. A `dest` that names the config (the same path, a symlink or a hard link) is
+/// refused, checked on the final path just before the rename.
+pub fn write_json(r: &Report, dest: &Path, config: &Path) -> Result<()> {
+    let json = serde_json::to_string_pretty(r)? + "\n";
+    publish(dest, config, |f| std::io::Write::write_all(f, json.as_bytes()), || {})
+}
+
+/// [`write_json`]'s steps, with seams for tests: `write` fills the staging file, and
+/// `before_rename` runs after the identity check, just before the rename.
+#[doc(hidden)]
+pub fn publish(dest: &Path, config: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    before_rename: impl FnOnce()) -> Result<()>
+{
+    let name = dest.file_name().with_context(|| format!("--json {} names no file", dest.display()))?;
+    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // A fresh name each try; create_new never opens an existing file or follows a link.
+    let (tmp, mut f) = (0u32..).find_map(|n| {
+        let tmp = dir.join(format!(".{}.{}.{n}.tmp", name.to_string_lossy(), std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+            r => Some(r.map(|f| (tmp, f)).with_context(|| format!("creating a staging file in {}", dir.display()))),
+        }
+    }).expect("an unbounded range")?;
+    let out = (|| {
+        write(&mut f).and_then(|()| f.sync_all()).with_context(|| format!("writing {}", tmp.display()))?;
+        anyhow::ensure!(!same_file(config, dest), "--json {} is the config {}; refusing to overwrite it", dest.display(), config.display());
+        before_rename();
+        std::fs::rename(&tmp, dest).with_context(|| format!("replacing {}", dest.display()))
+    })();
+    if out.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    out
 }

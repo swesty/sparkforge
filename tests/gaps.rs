@@ -34,13 +34,14 @@ fn several_problems_are_all_reported_while_ordinary_parsing_stops_at_the_first()
 #[test]
 fn a_failure_no_independent_check_covers_is_still_reported() {
     let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
-    v["text_config"]["hc_count"] = json!(0);
+    // A wrong type fails RawHybrid deserialization, which names no single key.
+    v["text_config"]["hc_count"] = json!("four");
     let r = gaps_of(&v);
     assert!(!r.parses);
     let parse = r.gaps.iter().find(|g| g.path.is_empty()).expect("a record for the parse failure");
     assert_eq!(parse.kind, GapKind::Rejected);
     assert!(parse.blocking);
-    assert!(parse.reason.contains("hc_count"), "{}", parse.reason);
+    assert!(parse.reason.contains("parsing qwen4_exp fields"), "{}", parse.reason);
 }
 
 #[test]
@@ -62,8 +63,15 @@ fn every_missing_hybrid_field_is_reported_not_only_the_first() {
 
 #[test]
 fn each_listed_hybrid_field_is_required_with_the_message_the_report_gives() {
-    // The report's independent check and parsing agree on every field it lists.
-    for f in sparkforge::config::HYBRID_REQUIRED {
+    // The report's independent check and parsing agree on every field parsing requires.
+    for f in [
+        "layer_types", "partial_rotary_factor", "rope_parameters.mrope_section",
+        "ple_layer_ids", "ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram", "ngram_vocab_size_base",
+        "output_gate_type",
+        "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "indexer_n_heads", "indexer_head_dim", "indexer_kv_heads", "indexer_compress_ratio", "indexer_budget",
+        "hc_count", "hc_lowrank",
+    ] {
         let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
         let tc = &mut v["text_config"];
         match f.split_once('.') {
@@ -271,4 +279,145 @@ fn the_json_report_never_overwrites_its_config() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let j: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
     assert_eq!(j["supported_family"], json!(false));
+}
+
+// ---- codex-review cycle 2 ----
+
+#[test]
+fn a_missing_hybrid_field_does_not_hide_an_invalid_one() {
+    // codex-review fp:a24b1355730e: parsing stops at the missing layer_types; the zero hc_count is
+    // its own blocking record, with its value.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    v["text_config"].as_object_mut().unwrap().remove("layer_types");
+    v["text_config"]["hc_count"] = json!(0);
+    let r = gaps_of(&v);
+    assert!(!r.parses);
+    assert_eq!(r.paths(GapKind::Rejected), ["text_config.layer_types", "text_config.hc_count"]);
+    let hc = r.gaps.iter().find(|g| g.path == "text_config.hc_count").unwrap();
+    assert_eq!((&hc.value, hc.blocking), (&json!(0), true));
+    assert!(r.gaps.iter().all(|g| !g.path.is_empty()), "{:?}", r.gaps);
+}
+
+/// Single-field faults in Flash Next's config, the path the report names for each, and that
+/// path's value afterwards.
+fn hybrid_faults() -> Vec<(&'static str, Value, &'static str)> {
+    vec![
+        ("hc_count", json!(0), "text_config.hc_count"),
+        ("linear_conv_kernel_dim", json!(0), "text_config.linear_conv_kernel_dim"),
+        ("split_ngram_parts", json!(0), "text_config.split_ngram_parts"),
+        ("full_attention_interval", json!(3), "text_config.layer_types[2]"),
+        ("ngram_size", json!(1), "text_config.ngram_size"),
+        ("ple_embed_dim", json!(2561), "text_config.ple_embed_dim"),
+        ("ple_layer_ids", json!([2, 3]), "text_config.ple_layer_ids"),
+        ("output_gate_type", json!("relu"), "text_config.output_gate_type"),
+    ]
+}
+
+#[test]
+fn each_hybrid_value_rule_is_checked_on_its_own_with_parsings_message() {
+    for (k, x, path) in hybrid_faults() {
+        let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+        v["text_config"][k] = x;
+        let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err());
+        let r = gaps_of(&v);
+        let rejected: Vec<_> = r.gaps.iter().filter(|g| g.kind == GapKind::Rejected).collect();
+        assert_eq!(rejected.len(), 1, "{k}: {:?}", r.gaps);
+        assert_eq!((rejected[0].path.as_str(), &rejected[0].reason), (path, &err), "{k}");
+    }
+    // All of them at once: every one is reported, not only parsing's first. (ngram_size 1 is left
+    // out: the embed_dim rule divides by the head count it defines, so that rule can't run.)
+    let faults: Vec<_> = hybrid_faults().into_iter().filter(|f| f.0 != "ngram_size").collect();
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    for (k, x, _) in &faults {
+        v["text_config"][*k] = x.clone();
+    }
+    let r = gaps_of(&v);
+    let rejected = r.paths(GapKind::Rejected);
+    assert_eq!(rejected.len(), faults.len(), "{rejected:?}");
+    for (k, _, path) in &faults {
+        assert!(rejected.contains(path), "{k}: {rejected:?}");
+    }
+}
+
+#[test]
+fn an_architecture_only_qwen4_config_takes_the_hybrid_path() {
+    // codex-review fp:db43615662df: with no model_type, the Qwen4 architecture still selects the
+    // hybrid reader, so its missing fields block instead of a clean dense report.
+    let mut v = config("configs/llama-3.1-8b.json");
+    v.as_object_mut().unwrap().remove("model_type");
+    v["architectures"] = json!(["Qwen4ExpForConditionalGeneration"]);
+    let err = ModelSpec::from_json(&v.to_string(), None).unwrap_err().to_string();
+    assert!(err.contains("missing layer_types"), "{err}");
+    let r = gaps_of(&v);
+    assert!(!r.parses);
+    let lt = r.gaps.iter().find(|g| g.path == "layer_types").expect("missing layer_types reported");
+    assert!(lt.kind == GapKind::Rejected && lt.blocking);
+}
+
+#[test]
+fn rope_exemptions_follow_the_reader_the_config_takes() {
+    // codex-review fp:5fd63fa481ff: Inkling takes the dense path, which doesn't read
+    // mrope_section; Flash Next's hybrid reader does.
+    let mut v = config("configs/inkling-2-mini.json");
+    v["text_config"]["rope_parameters"] = json!({"mrope_section": [16, 16, 16]});
+    let r = gaps_of(&v);
+    let m = r.gaps.iter().find(|g| g.path == "text_config.rope_parameters.mrope_section").expect("mrope_section listed");
+    assert_eq!((m.kind, &m.value, m.blocking), (GapKind::Unread, &json!([16, 16, 16]), true));
+    let r = gaps_of(&config("configs/qwen3.8-flash-next-nvfp4.json"));
+    assert!(r.gaps.iter().all(|g| !g.path.starts_with("text_config.rope_parameters")), "{:?}", r.gaps);
+}
+
+#[test]
+fn a_rejected_rope_object_still_lists_keys_no_rope_scheme_defines() {
+    // codex-review fp:d50a316bacf9: the yarn rejection covers yarn's own parameters, not an
+    // unrelated vendor key beside them.
+    let mut v = config("configs/llama-3.1-8b.json");
+    v["rope_scaling"]["rope_type"] = json!("yarn");
+    v["rope_scaling"]["vendor_mode"] = json!("manual");
+    let r = gaps_of(&v);
+    assert_eq!(r.paths(GapKind::Rejected), ["rope_scaling"]);
+    assert_eq!(r.paths(GapKind::Unread), ["rope_scaling.vendor_mode"]);
+    assert_eq!(r.gaps.iter().find(|g| g.path == "rope_scaling.vendor_mode").unwrap().value, json!("manual"));
+}
+
+#[test]
+fn a_destination_swapped_for_a_link_to_the_config_after_the_check_is_replaced_not_followed() {
+    // codex-review fp:a3bdeb04fe6d: the report is renamed over the destination path, so a symlink
+    // to the config put there after the identity check is replaced and the config survives.
+    let d = common::dir("gaps-swap");
+    let cfg = d.join("config.json");
+    let bytes = std::fs::read("configs/inkling-2-mini.json").unwrap();
+    std::fs::write(&cfg, &bytes).unwrap();
+    let dest = d.join("gaps.json");
+    std::fs::write(&dest, b"old report\n").unwrap();
+    let swap = || {
+        std::fs::remove_file(&dest).unwrap();
+        std::os::unix::fs::symlink(&cfg, &dest).unwrap();
+    };
+    sparkforge::gaps::publish(&dest, &cfg, |f| std::io::Write::write_all(f, b"{\"new\": true}\n"), swap).unwrap();
+    assert_eq!(std::fs::read(&cfg).unwrap(), bytes);
+    assert!(std::fs::symlink_metadata(&dest).unwrap().file_type().is_file());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"{\"new\": true}\n");
+}
+
+#[test]
+fn a_failed_report_write_leaves_the_previous_report_intact() {
+    // codex-review fp:b84b7df77d00: a write that fails partway (ENOSPC, say) never touches the
+    // previous report, and its staging file is removed.
+    let d = common::dir("gaps-enospc");
+    let cfg = d.join("config.json");
+    std::fs::copy("configs/inkling-2-mini.json", &cfg).unwrap();
+    let dest = d.join("gaps.json");
+    let r = gaps_of(&config("configs/inkling-2-mini.json"));
+    sparkforge::gaps::write_json(&r, &dest, &cfg).unwrap();
+    let previous = std::fs::read(&dest).unwrap();
+    let err = sparkforge::gaps::publish(&dest, &cfg, |f| {
+        std::io::Write::write_all(f, b"{\"partial\": ")?;
+        Err(std::io::Error::other("injected: no space left on device"))
+    }, || {}).unwrap_err();
+    assert!(format!("{err:#}").contains("injected"), "{err:#}");
+    assert_eq!(std::fs::read(&dest).unwrap(), previous);
+    let mut left: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, ["config.json", "gaps.json"]);
 }

@@ -33,16 +33,6 @@ fn checkpoint_plan(spec: &ModelSpec) -> plan::Plan {
     plan::build(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 })
 }
 
-/// Whether two paths name one file (after symlinks, and across hard links). A path that doesn't
-/// exist names no file.
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(x), Ok(y)) => (x.dev(), x.ino()) == (y.dev(), y.ino()),
-        _ => false,
-    }
-}
-
 fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
 }
@@ -575,11 +565,6 @@ fn main() -> Result<()> {
             if json { println!("{}", serde_json::to_string_pretty(&p)?) } else { print_plan(&p) }
         }
         Cmd::Gaps { config, json } => {
-            // Refused before anything is read or written: the same path, a symlink or a hard link
-            // to the config would otherwise be replaced by the report.
-            if let Some(p) = &json {
-                anyhow::ensure!(!same_file(&config, p), "--json {} is the config {}; refusing to overwrite it", p.display(), config.display());
-            }
             let r = sparkforge::gaps::report(&std::fs::read_to_string(&config)?)?;
             println!("{}: family {:?} ({}), {}", config.display(), r.family,
                 if r.supported_family { "supported" } else { "not supported" },
@@ -593,7 +578,7 @@ fn main() -> Result<()> {
             if r.gaps.is_empty() { println!("  no gaps"); }
             if !r.unread_complete { println!("  (the parser stopped at a type mismatch, so later keys were not checked for being read)"); }
             if let Some(p) = json {
-                std::fs::write(&p, serde_json::to_string_pretty(&r)? + "\n")?;
+                sparkforge::gaps::write_json(&r, &p, &config)?;
             }
         }
         Cmd::Emit { c, out } => {

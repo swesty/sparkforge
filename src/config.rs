@@ -67,6 +67,9 @@ fn is_zero(x: &u32) -> bool { *x == 0 }
 /// Fields only the `qwen4_exp` (Qwen3.8 Flash Next) hybrid carries. All are required for it.
 #[derive(Debug, Deserialize)]
 struct RawHybrid {
+    /// Checked by `hybrid_errors` from the raw body; kept here so its type is checked and the gap
+    /// report's unread-key walk counts it as read.
+    #[allow(dead_code)]
     full_attention_interval: Option<u32>,
     // Gated DeltaNet (linear attention)
     linear_num_key_heads: Option<u32>,
@@ -358,6 +361,15 @@ pub(crate) fn linear_attention_error(model_type: &str) -> String {
 
 pub(crate) fn is_qwen4(model_type: &str) -> bool { model_type == "qwen4_exp_text" || model_type == "qwen4_exp" }
 
+/// Whether a config is a `qwen4_exp` model, so it takes the hybrid path: by `model_type` when it
+/// has one, else by its first architecture (the same order the gap report names the family by).
+pub(crate) fn is_qwen4_config(model_type: Option<&str>, arch: Option<&str>) -> bool {
+    match model_type {
+        Some(t) => is_qwen4(t),
+        None => arch.is_some_and(|a| a.starts_with("Qwen4Exp")),
+    }
+}
+
 pub(crate) fn layer_kind(t: &str) -> Result<LayerKind> {
     match t {
         "linear_attention" => Ok(LayerKind::LinearAttention),
@@ -404,11 +416,19 @@ pub(crate) fn ignored_paths(body: &serde_json::Value) -> (Skipped, Skipped) {
     (skipped::<RawConfig>(body), skipped::<RawHybrid>(body))
 }
 
+/// The parameters Hugging Face's RoPE schemes define (`rope_type` and each scheme's own). A RoPE
+/// object [`parse_rope_scaling`] rejects is covered by that rejection for these keys only.
+const ROPE_SCHEME_KEYS: [&str; 14] = [
+    "rope_type", "type", "factor", "original_max_position_embeddings", "attention_factor", "beta_fast", "beta_slow",
+    "short_factor", "long_factor", "low_freq_factor", "high_freq_factor", "mscale", "mscale_all_dim", "truncate",
+];
+
 /// Keys inside `rope_scaling` and `rope_parameters` that parsing doesn't read. The struct walk in
-/// [`ignored_paths`] takes both as raw JSON, so it counts them as read whole. `hybrid` adds the
-/// keys only the `qwen4_exp` reader takes. A copy in `rope_parameters` of a key the top level
-/// shadows counts as read when the two agree. A RoPE object [`parse_rope_scaling`] rejects lists
-/// nothing: the rejection covers it.
+/// [`ignored_paths`] takes both as raw JSON, so it counts them as read whole. `hybrid` (the config
+/// takes the `qwen4_exp` reader) adds the keys only that reader takes. A copy in `rope_parameters`
+/// of a key the top level shadows counts as read when the two agree. In a RoPE object
+/// [`parse_rope_scaling`] rejects, only keys no RoPE scheme defines are listed: the rejection
+/// covers the scheme's own.
 pub(crate) fn rope_ignored(body: &serde_json::Value, hybrid: bool) -> Vec<Vec<Seg>> {
     let present = |k: &str| body.get(k).filter(|v| !v.is_null());
     let scaling = if present("rope_scaling").is_some() { "rope_scaling" } else { "rope_parameters" };
@@ -424,10 +444,10 @@ pub(crate) fn rope_ignored(body: &serde_json::Value, hybrid: bool) -> Vec<Vec<Se
         let mut read = BTreeSet::new();
         if key == scaling {
             let (parsed, keys) = rope_scaling_reads(v);
-            if parsed.is_err() {
-                continue;
-            }
             read.extend(keys);
+            if parsed.is_err() {
+                read.extend(ROPE_SCHEME_KEYS);
+            }
         }
         if key == "rope_parameters" {
             // `from_json` reads these here only when the top level doesn't set them.
@@ -561,37 +581,159 @@ pub fn missing_field(field: &str) -> String {
     format!("qwen4_exp config is missing {field}")
 }
 
-/// The fields `parse_hybrid` requires, by path in the flattened body and in the order it checks
-/// them, so the gap report can name every missing one (parsing stops at the first).
-/// `partial_rotary_factor` may also come from `rope_parameters`.
-pub const HYBRID_REQUIRED: [&str; 22] = [
-    "layer_types", "partial_rotary_factor", "rope_parameters.mrope_section",
-    "ple_layer_ids", "ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram", "ngram_vocab_size_base",
-    "output_gate_type",
-    "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
-    "indexer_n_heads", "indexer_head_dim", "indexer_kv_heads", "indexer_compress_ratio", "indexer_budget",
-    "hc_count", "hc_lowrank",
-];
+fn positive_error(field: &str) -> String {
+    format!("qwen4_exp config field {field} must be positive, got 0")
+}
 
-/// The [`HYBRID_REQUIRED`] fields a flattened body lacks (absent or null).
-pub(crate) fn missing_hybrid_fields(body: &serde_json::Value) -> Vec<&'static str> {
-    let at = |p: &str| p.split('.').try_fold(body, |v, k| v.get(k)).filter(|v| !v.is_null());
-    HYBRID_REQUIRED.into_iter().filter(|&f| match f {
-        "partial_rotary_factor" => at(f).or_else(|| at("rope_parameters.partial_rotary_factor")).is_none(),
-        _ => at(f).is_none(),
-    }).collect()
+/// Collects [`hybrid_errors`]: each item is a path in the flattened body and parsing's message.
+struct HybridErrors<'a> {
+    body: &'a serde_json::Value,
+    out: Vec<(String, String)>,
+}
+
+impl<'a> HybridErrors<'a> {
+    fn get(&self, path: &str) -> Option<&'a serde_json::Value> {
+        path.split('.').try_fold(self.body, |v, k| v.get(k)).filter(|v| !v.is_null())
+    }
+    fn push(&mut self, path: impl Into<String>, msg: String) {
+        self.out.push((path.into(), msg));
+    }
+    /// A present value, or `None` when it is absent or of the wrong type. A wrong type fails
+    /// `RawHybrid` deserialization, which parsing reports on its own.
+    fn opt<T: serde::de::DeserializeOwned>(&self, path: &str) -> Option<T> {
+        self.get(path).and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+    fn need<T: serde::de::DeserializeOwned>(&mut self, path: &str) -> Option<T> {
+        if self.get(path).is_none() {
+            self.push(path, missing_field(path));
+        }
+        self.opt(path)
+    }
+    fn positive(&mut self, path: &str, v: Option<u32>) -> Option<u32> {
+        if v == Some(0) {
+            self.push(path, positive_error(path));
+            return None;
+        }
+        v
+    }
+    fn dim(&mut self, path: &str) -> Option<u32> {
+        let v = self.need(path);
+        self.positive(path, v)
+    }
+    fn opt_dim(&mut self, path: &str) -> Option<u32> {
+        let v = self.opt(path);
+        self.positive(path, v)
+    }
+}
+
+/// Every check `parse_hybrid` makes on the `qwen4_exp` fields, in its order, each run wherever its
+/// own inputs are present and valid: a missing required field, a zero dimension and each value
+/// rule is an item of its own, as (path in the flattened body, parsing's message). Parsing stops
+/// at the first; the gap report lists them all. `layers` and `head_dim` are `None` when the fields
+/// they come from don't parse.
+pub(crate) fn hybrid_errors(body: &serde_json::Value, layers: Option<u32>, head_dim: Option<u32>) -> Vec<(String, String)> {
+    let mut e = HybridErrors { body, out: Vec::new() };
+    let schedule: Option<Vec<LayerKind>> = e.need::<Vec<String>>("layer_types")
+        .and_then(|t| t.iter().map(|t| layer_kind(t).ok()).collect());
+    if let (Some(s), Some(n)) = (&schedule, layers) {
+        if s.len() as u32 != n {
+            e.push("layer_types", format!("layer_types has {} entries but num_hidden_layers is {n}", s.len()));
+        }
+    }
+    match e.opt::<u32>("full_attention_interval") {
+        Some(0) => e.push("full_attention_interval", "full_attention_interval must be positive, got 0".into()),
+        Some(n) => {
+            let want = |i: usize| if (i as u32 + 1).is_multiple_of(n) { LayerKind::FullAttention } else { LayerKind::LinearAttention };
+            if let Some((i, k)) = schedule.iter().flatten().enumerate().find(|&(i, k)| *k != want(i)) {
+                e.push(format!("layer_types[{i}]"), format!("layer {i} is {k:?}, but full_attention_interval {n} puts {:?} there", want(i)));
+            }
+        }
+        None => {}
+    }
+    let factor = e.opt::<f64>("partial_rotary_factor").or_else(|| e.opt("rope_parameters.partial_rotary_factor"));
+    if factor.is_none() && e.get("partial_rotary_factor").is_none() {
+        e.push("partial_rotary_factor", missing_field("partial_rotary_factor"));
+    }
+    // Parsing treats an mrope_section that isn't a list of counts as missing.
+    let sections = e.opt::<Vec<u32>>("rope_parameters.mrope_section");
+    if sections.is_none() {
+        e.push("rope_parameters.mrope_section", missing_field("rope_parameters.mrope_section"));
+    }
+    if let (Some(hd), Some(f), Some(s)) = (head_dim, factor, &sections) {
+        let rotary = (hd as f64 * f).round() as u32;
+        let covered = 2 * s.iter().map(|&x| x as u64).sum::<u64>();
+        if covered != rotary as u64 {
+            e.push("rope_parameters.mrope_section", format!("mrope_section {s:?} covers {covered} dims, but partial_rotary_factor {f} rotates {rotary} of {hd}"));
+        }
+    }
+    let layer_ids = e.need::<Vec<u32>>("ple_layer_ids");
+    let embed_dim = e.dim("ple_embed_dim");
+    e.dim("ple_conv_kernel_size");
+    let ngram_size = e.dim("ngram_size");
+    let heads_per_ngram = e.dim("heads_per_ngram");
+    let vocab_base = e.need::<u64>("ngram_vocab_size_base");
+    e.opt_dim("split_ngram_parts");
+    e.opt_dim("make_ngram_vocab_size_divisible_by");
+    // (ngram_size - 1) * heads_per_ngram, then times the base, checked before either is used.
+    match (ngram_size, heads_per_ngram) {
+        (Some(n), _) if n < 2 => e.push("ngram_size", format!("ngram_size {n} must be at least 2 (orders 2..=ngram_size)")),
+        (Some(n), Some(h)) => match (n - 1).checked_mul(h) {
+            None => e.push("heads_per_ngram", format!("{} n-gram orders times heads_per_ngram {h} overflows the PLE head count", n - 1)),
+            Some(heads) => {
+                if let Some(b) = vocab_base.filter(|&b| (heads as u64).checked_mul(b).is_none()) {
+                    e.push("ngram_vocab_size_base", format!("ngram_vocab_size_base {b} times {heads} PLE heads overflows a 64-bit row count"));
+                }
+                if let Some(d) = embed_dim.filter(|d| d % heads != 0) {
+                    e.push("ple_embed_dim", format!("PLE embed_dim {d} is not divisible into {heads} heads (orders 2..={n})"));
+                }
+            }
+        },
+        _ => {}
+    }
+    // The planner charges one PLE application and one table per token; other placements are not
+    // modelled, so they are rejected rather than mis-budgeted.
+    if let Some(ids) = &layer_ids {
+        if ids.len() != 1 {
+            e.push("ple_layer_ids", format!("ple_layer_ids {ids:?}: exactly one PLE layer is supported"));
+        }
+        for &l in ids.iter().filter(|&&l| layers.is_some_and(|n| l >= n)) {
+            e.push("ple_layer_ids", format!("ple_layer_ids names layer {l}, but there are {}", layers.unwrap_or(0)));
+        }
+    }
+    let (flat_mtp, nested_mtp) = (e.opt::<u32>("mtp_num_hidden_layers"), e.opt::<u32>("mtp.num_hidden_layers"));
+    if let (Some(a), Some(b)) = (flat_mtp, nested_mtp) {
+        if a != b {
+            e.push("mtp_num_hidden_layers", format!("mtp_num_hidden_layers {a} disagrees with mtp.num_hidden_layers {b}"));
+        }
+    }
+    if let Some(gate) = e.need::<String>("output_gate_type").filter(|g| g != "sigmoid") {
+        e.push("output_gate_type", format!("output_gate_type {gate:?} is not supported (sigmoid)"));
+    }
+    // The MTP budget resolves one set of formats for the draft layer; more layers could each carry
+    // their own, so they are rejected until they are budgeted per layer.
+    let mtp_layers = flat_mtp.or(nested_mtp).unwrap_or(0);
+    if mtp_layers > 1 {
+        let path = if flat_mtp.is_some() { "mtp_num_hidden_layers" } else { "mtp.num_hidden_layers" };
+        e.push(path, format!("{mtp_layers} MTP layers: at most one MTP layer is planned so far"));
+    }
+    for f in ["linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "indexer_n_heads", "indexer_head_dim", "indexer_kv_heads", "indexer_compress_ratio", "indexer_budget", "hc_count", "hc_lowrank"]
+    {
+        e.dim(f);
+    }
+    e.out
 }
 
 /// A required dimension: present and positive (zero would divide by zero or underflow later).
 fn dim(v: Option<u32>, field: &str) -> Result<u32> {
     let x = need(v, field)?;
-    ensure!(x > 0, "qwen4_exp config field {field} must be positive, got 0");
+    ensure!(x > 0, positive_error(field));
     Ok(x)
 }
 
 fn parse_hybrid(r: &RawConfig, body: &serde_json::Value, head_dim: u32, partial_rotary: Option<f64>) -> Result<Option<Hybrid>> {
     let model_type = r.model_type.as_deref().unwrap_or("unknown");
-    let qwen4 = is_qwen4(model_type);
+    let qwen4 = is_qwen4_config(r.model_type.as_deref(), r.architectures.first().map(String::as_str));
     // A qwen4_exp model always takes the hybrid path, even with no linear-attention layers: its
     // HyperConnection, PLE and gated sparse attention exist in every variant, and the dense
     // kernels implement none of them.
@@ -608,20 +750,15 @@ fn parse_hybrid(r: &RawConfig, body: &serde_json::Value, head_dim: u32, partial_
     ensure!(schedule.len() as u32 == r.num_hidden_layers,
         "layer_types has {} entries but num_hidden_layers is {}", schedule.len(), r.num_hidden_layers);
     let h: RawHybrid = serde_json::from_value(body.clone()).context("parsing qwen4_exp fields")?;
-    if let Some(n) = h.full_attention_interval {
-        ensure!(n > 0, "full_attention_interval must be positive, got 0");
-        for (i, k) in schedule.iter().enumerate() {
-            let want = if (i as u32 + 1) % n == 0 { LayerKind::FullAttention } else { LayerKind::LinearAttention };
-            ensure!(*k == want, "layer {i} is {k:?}, but full_attention_interval {n} puts {want:?} there");
-        }
+    // Every value rule lives in `hybrid_errors`, which the gap report also runs; the reads below
+    // only take the values it has checked.
+    if let Some((_, e)) = hybrid_errors(body, Some(r.num_hidden_layers), Some(head_dim)).into_iter().next() {
+        bail!(e);
     }
     let rp = r.rope_parameters.as_ref();
     let factor = need(partial_rotary, "partial_rotary_factor")?;
     let sections: Vec<u32> = rp.and_then(|p| p.get("mrope_section")).and_then(|s| serde_json::from_value(s.clone()).ok())
         .with_context(|| missing_field("rope_parameters.mrope_section"))?;
-    let rotary = (head_dim as f64 * factor).round() as u32;
-    ensure!(2 * sections.iter().sum::<u32>() == rotary,
-        "mrope_section {sections:?} covers {} dims, but partial_rotary_factor {factor} rotates {rotary} of {head_dim}", 2 * sections.iter().sum::<u32>());
     let ple = Ple {
         layer_ids: need(h.ple_layer_ids, "ple_layer_ids")?,
         eos_token: body.get("eos_token_id")
@@ -636,30 +773,9 @@ fn parse_hybrid(r: &RawConfig, body: &serde_json::Value, head_dim: u32, partial_
         vocab_multiple: h.make_ngram_vocab_size_divisible_by.map(|x| dim(Some(x), "make_ngram_vocab_size_divisible_by")).transpose()?,
         checked_rows: None,
     };
-    // Checked before `heads()` is used: (ngram_size - 1) * heads_per_ngram, then times the base.
-    ensure!(ple.ngram_size >= 2, "ngram_size {} must be at least 2 (orders 2..=ngram_size)", ple.ngram_size);
-    ensure!((ple.ngram_size - 1).checked_mul(ple.heads_per_ngram).is_some(),
-        "{} n-gram orders times heads_per_ngram {} overflows the PLE head count", ple.ngram_size - 1, ple.heads_per_ngram);
-    ensure!((ple.heads() as u64).checked_mul(ple.vocab_base).is_some(),
-        "ngram_vocab_size_base {} times {} PLE heads overflows a 64-bit row count", ple.vocab_base, ple.heads());
-    ensure!(ple.embed_dim % ple.heads() == 0,
-        "PLE embed_dim {} is not divisible into {} heads (orders 2..={})", ple.embed_dim, ple.heads(), ple.ngram_size);
-    // The planner charges one PLE application and one table per token; other placements are not
-    // modelled, so they are rejected rather than mis-budgeted.
-    ensure!(ple.layer_ids.len() == 1, "ple_layer_ids {:?}: exactly one PLE layer is supported", ple.layer_ids);
-    for &l in &ple.layer_ids {
-        ensure!(l < r.num_hidden_layers, "ple_layer_ids names layer {l}, but there are {}", r.num_hidden_layers);
-    }
     let nested_mtp = h.mtp.as_ref().and_then(|m| m.num_hidden_layers);
-    if let (Some(a), Some(b)) = (h.mtp_num_hidden_layers, nested_mtp) {
-        ensure!(a == b, "mtp_num_hidden_layers {a} disagrees with mtp.num_hidden_layers {b}");
-    }
-    let gate = need(h.output_gate_type, "output_gate_type")?;
-    ensure!(gate == "sigmoid", "output_gate_type {gate:?} is not supported (sigmoid)");
+    need(h.output_gate_type, "output_gate_type")?;
     let mtp_layers = h.mtp_num_hidden_layers.or(nested_mtp).unwrap_or(0);
-    // The MTP budget resolves one set of formats for the draft layer; more layers could each carry
-    // their own, so they are rejected until they are budgeted per layer.
-    ensure!(mtp_layers <= 1, "{mtp_layers} MTP layers: at most one MTP layer is planned so far");
     Ok(Some(Hybrid {
         schedule,
         gdn: Gdn {
@@ -689,7 +805,7 @@ fn parse_hybrid(r: &RawConfig, body: &serde_json::Value, head_dim: u32, partial_
 }
 
 /// Format-map rules the hybrid planner relies on.
-fn check_hybrid_formats(formats: &FormatMap, h: &Hybrid) -> Result<()> {
+pub(crate) fn check_hybrid_formats(formats: &FormatMap, mtp_layers: u32) -> Result<()> {
     for path in formats.modules.keys() {
         // HyperConnection mixers are planned as BF16 GEMVs (down merged with the injection rows).
         ensure!(!path.contains("hyper_connection"),
@@ -697,7 +813,7 @@ fn check_hybrid_formats(formats: &FormatMap, h: &Hybrid) -> Result<()> {
     }
     // With one MTP layer, every `mtp.layers.<n>.<module>` entry names that layer's module, so
     // duplicate entries (the checkpoint lists the experts under two indices) must agree.
-    if h.mtp_layers == 1 {
+    if mtp_layers == 1 {
         let mut seen: BTreeMap<&str, (&str, WeightFormat)> = BTreeMap::new();
         for (path, f) in &formats.modules {
             let Some(rest) = path.strip_prefix("mtp.layers.") else { continue };
@@ -821,7 +937,7 @@ impl ModelSpec {
             None => detect_format(&r.quantization_config)?,
         };
         if let Some(h) = &hybrid {
-            check_hybrid_formats(&formats, h)?;
+            check_hybrid_formats(&formats, h.mtp_layers)?;
         }
         // Only the hybrid planner reads per-module formats; a dense plan would treat every listed
         // module as the default format, so a dense mixed-precision checkpoint is rejected.
