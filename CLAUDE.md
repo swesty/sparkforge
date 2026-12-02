@@ -33,11 +33,37 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
   commit, environment and a source hash for each side under `runs/`. If the hashes differ, the
   spark-5 build was not this tree. Cite the run directory in the PR, and add the headline numbers to
   `runs/progression.md` after the merge.
-- **Deleting:** before removing anything under spark-5 `~/experiments`, check that every
-  hand-written file and every native profiler report (`.nsys-rep`, `.ncu-rep`) in it has a
-  checksum-matched copy in sparkforge-probes as pushed to Gitea: compare against `origin/main`
-  after a fetch, not just the local clone. Only skip a report if the user explicitly approved
-  discarding it. Then get an explicit go-ahead naming the directories.
+- **spark-5 directories:** each ticket builds and runs in its own `~/experiments/sparkforge-sha<n>`,
+  created and refreshed only by `tools/spark-sync.sh <ticket>` from sparkforge-probes. The script
+  mirrors the checkout (rsync `--delete`, so nothing hand-written survives there) and writes a
+  `.sparkforge-owner` marker naming the ticket, branch and commit. Point `save-run.sh` at it with
+  `REMOTE_DIR=~/experiments/sparkforge-sha<n>`. Hand-written inputs never live only on spark-5;
+  they go in sparkforge-probes first.
+- **Deleting a ticket's directory (automatic):** after the PR merges and the issue is Done, the
+  session that owns the ticket runs `tools/spark-reap.sh <ticket> --pr <n>` without asking. It
+  moves the directory to `~/experiments/.trash/` only if all of these hold, and otherwise changes
+  nothing:
+  - the marker names that ticket;
+  - the PR is merged, and the marker's commit is its merge commit or one of its commits;
+  - every file except rebuildable output (`target/`, `__pycache__/`, `emit/`, `*.sqlite`) is
+    byte-identical to that commit;
+  - every `.nsys-rep` / `.ncu-rep` matches an LFS object in sparkforge-probes `origin/main` after
+    a fetch;
+  - no process has its working directory or an open file under it.
+  Put the script's manifest line in the completion note. `spark-reap.sh --purge` deletes trash
+  older than 7 days.
+- **If `spark-reap.sh` refuses:** copy any unique file to sparkforge-probes and push it, then ask
+  for an explicit go-ahead naming the directory, as for any other directory.
+- **Every other directory** under spark-5 `~/experiments` (no marker, or another ticket's: the
+  shared `sparkforge`, baselines, FlashInfer, other sessions') is deleted only after checking that
+  every hand-written file and every `.nsys-rep` / `.ncu-rep` in it has a checksum-matched copy in
+  sparkforge-probes as pushed to Gitea (`origin/main` after a fetch), and after an explicit
+  go-ahead naming the directories. Only skip a report if the user approved discarding it.
+- **Sweep:** `spark-reap.sh --list` shows every marked directory with its ticket and age. When a
+  ticket has been Done or Canceled for 7 days and its session is gone, reap it the same way.
+- **Local worktrees** are removed by the owning session with `wt remove <its branch>` after
+  checking the worktree is clean and at the PR head. Never `wt step prune`: it removes other
+  sessions' merged worktrees too.
 
 ## Source of truth
 
