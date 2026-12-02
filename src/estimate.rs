@@ -1,7 +1,8 @@
 //! The per-token decode estimate `verify --bench` prints, from isolated kernel timings (host only,
 //! so `cargo test` covers the arithmetic without a GPU).
 use crate::plan::Plan;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 
 /// One `verify` result row.
 #[derive(Clone, Debug)]
@@ -13,113 +14,111 @@ pub struct Row {
     pub gbs: Option<f64>,
 }
 
-/// The kernel entries `verify` launched in the open shared-row case, recorded where each launch
-/// returns. A shared row is pushed only through its [`Case`] ([`Case::push`]), which takes these
-/// as its evidence, so a kernel a check found but never dispatched is not covered. Interior
-/// mutability lets the launch closures a check builds record through a shared reference.
-#[derive(Default)]
-pub struct Launches {
-    launched: std::cell::RefCell<std::collections::BTreeSet<String>>,
-    /// Failing rows from cases that ended without their row, for [`Rows::finish`].
-    abandoned: std::cell::RefCell<Vec<Row>>,
-    /// Whether a [`Case`] is open: cases do not nest, since each empties the record.
-    open: std::cell::Cell<bool>,
+/// A kernel entry and the function the engine loaded for it, found together by [`Bound::find`].
+/// [`Rows::launch`] hands the launch closure this function and records this entry, so a launch is
+/// recorded only under the entry whose function ran. `F` is the engine's function type
+/// (`cudarc::driver::CudaFunction` in `verify`); host tests use a stand-in.
+pub struct Bound<'a, F> {
+    entry: &'a str,
+    func: &'a F,
 }
 
-impl Launches {
-    /// Records `entry` as launched when `launch` succeeded, and returns `launch` unchanged. An
-    /// entry already recorded allocates nothing, so a timed loop pays only the lookup.
-    pub fn record<T, E>(&self, entry: &str, launch: Result<T, E>) -> Result<T, E> {
-        if launch.is_ok() {
-            let mut set = self.launched.borrow_mut();
-            if !set.contains(entry) {
-                set.insert(entry.to_owned());
-            }
-        }
-        launch
+impl<'a, F> Bound<'a, F> {
+    /// Pairs `entry` with the function `find` returns for it, or None if it has none.
+    pub fn find<'b: 'a>(entry: &'a str, find: impl FnOnce(&str) -> Option<&'b F>) -> Option<Self> where F: 'b {
+        Some(Bound { entry, func: find(entry)? })
     }
 
-    /// The entries recorded since the last call, leaving the record empty.
-    fn take(&self) -> std::collections::BTreeSet<String> {
-        std::mem::take(&mut *self.launched.borrow_mut())
+    pub fn entry(&self) -> &str {
+        self.entry
+    }
+}
+
+/// `verify`'s one accumulator: the result rows, the kernel entries they cover, and the launches
+/// recorded in the open shared-row case. A row covers the kernel it is named for. A shared row is
+/// pushed only through its [`Case`] ([`Case::push`]) and covers the kernels the case names only
+/// when the case recorded a launch of each ([`Rows::launch`]); otherwise each of them gets a
+/// failing row. [`Rows::finish`] appends a failing row for each kernel of an abandoned case and
+/// for each generated kernel no row covered. Interior mutability lets a check's launch closures
+/// record through a shared reference.
+///
+/// Cases and launches live in the same value as the rows, so a case cannot record into one log
+/// while another is finished: [`Rows::finish`] consumes the accumulator, and an open [`Case`]
+/// borrows it, so finishing with a case open does not compile:
+///
+/// ```compile_fail
+/// # let g = sparkforge::codegen::Generated { arch: String::new(), cache_key: String::new(), files: vec![], kernels: vec![] };
+/// let rows = sparkforge::estimate::Rows::default();
+/// let case = rows.case(&["attn_decode_split", "attn_decode_combine"], "attn_decode (split+combine)", "seq 1000");
+/// let table = rows.finish(&g, |_| true); // error: `rows` is borrowed by `case`
+/// drop(case);
+/// ```
+///
+/// Ending the case first compiles, and the abandoned case fails both its kernels:
+///
+/// ```
+/// # let g = sparkforge::codegen::Generated { arch: String::new(), cache_key: String::new(), files: vec![], kernels: vec![] };
+/// let rows = sparkforge::estimate::Rows::default();
+/// let case = rows.case(&["attn_decode_split", "attn_decode_combine"], "attn_decode (split+combine)", "seq 1000");
+/// drop(case);
+/// let table = rows.finish(&g, |_| true);
+/// assert_eq!(table.len(), 2);
+/// assert!(table.iter().all(|r| r.err.is_infinite() && r.case.ends_with("ended without its row")));
+/// ```
+#[derive(Default)]
+pub struct Rows {
+    rows: RefCell<Vec<Row>>,
+    checked: RefCell<BTreeSet<String>>,
+    /// The entries launched since the open case began.
+    launched: RefCell<BTreeSet<String>>,
+    /// Failing rows from cases that ended without their row, appended by [`Rows::finish`].
+    abandoned: RefCell<Vec<Row>>,
+    /// Whether a [`Case`] is open: cases do not nest, since each empties the launch record.
+    open: Cell<bool>,
+}
+
+impl Rows {
+    /// Appends a row for one kernel, which covers the kernel it is named for.
+    pub fn push(&self, row: Row) {
+        self.checked.borrow_mut().insert(row.kernel.clone());
+        self.rows.borrow_mut().push(row);
+    }
+
+    /// Runs `launch` with `k`'s function and, if it returns Ok, records `k`'s entry as launched.
+    /// Returns `launch`'s result unchanged. An entry already recorded allocates nothing, so a timed
+    /// loop pays only the lookup.
+    pub fn launch<F, T, E>(&self, k: &Bound<'_, F>, launch: impl FnOnce(&F) -> Result<T, E>) -> Result<T, E> {
+        let result = launch(k.func);
+        if result.is_ok() {
+            let mut set = self.launched.borrow_mut();
+            if !set.contains(k.entry) {
+                set.insert(k.entry.to_owned());
+            }
+        }
+        result
     }
 
     /// Opens one shared-row case: the row labelled `kernel` that covers the kernels in `names`, for
-    /// `case` (for example `seq 1000`). Empties the record, so launches from before the case never
-    /// count for it. The case ends when [`Case::push`] pushes its row; if it drops first (a return,
-    /// a `continue`, an error), each kernel in `names` gets a failing row in [`Rows::finish`], so an
-    /// earlier case's row cannot hide it. Bind it to a named variable (`let case = ...`).
+    /// `case` (for example `seq 1000`). Empties the launch record, so launches from before the case
+    /// never count for it. The case ends when [`Case::push`] pushes its row; if it drops first (a
+    /// return, a `continue`, an error), each kernel in `names` gets a failing row in
+    /// [`Rows::finish`], so an earlier case's row cannot hide it. Bind it to a named variable
+    /// (`let case = ...`).
     ///
     /// # Panics
     /// If another case is still open.
     #[must_use = "a case that drops without pushing its row fails its kernels"]
     pub fn case(&self, names: &[&str], kernel: &str, case: &str) -> Case<'_> {
         assert!(!self.open.replace(true), "a shared-row case is already open; cases do not nest");
-        self.take();
-        Case { log: self, names: names.iter().map(|n| n.to_string()).collect(), kernel: kernel.into(), case: case.into(), pushed: false }
-    }
-}
-
-/// One open shared-row case ([`Launches::case`]). [`Case::push`] ends it with its row; dropping it
-/// without one leaves a failing row for each of its kernels. The next case empties the launch
-/// record when it opens, so no launch outlives its case.
-pub struct Case<'a> {
-    log: &'a Launches,
-    names: Vec<String>,
-    kernel: String,
-    case: String,
-    pushed: bool,
-}
-
-impl Case<'_> {
-    /// Ends the case with its row: labelled with the case's kernel, for `case`, pushed into `rows`
-    /// only if every kernel the case names has a launch recorded since the case opened. Otherwise
-    /// the row is dropped, every kernel the case names gets a failing row (so an earlier row
-    /// covering it does not hide this case), and this returns false: a case either pushes its row
-    /// or fails all its kernels. The row's own label covers nothing, even if it matches a kernel's
-    /// name.
-    pub fn push(mut self, rows: &mut Rows, case: String, err: f64, us: Option<f64>, gbs: Option<f64>) -> bool {
-        self.pushed = true;
-        let launched = self.log.take();
-        let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
-        rows.push_shared(&names, &launched, Row { kernel: self.kernel.clone(), case, err, us, gbs })
-    }
-}
-
-impl Drop for Case<'_> {
-    fn drop(&mut self) {
-        self.log.open.set(false);
-        if !self.pushed {
-            let case = format!("the {} case ({}) ended without its row", self.kernel, self.case);
-            let failing = self.names.iter().map(|n| Row { kernel: n.clone(), case: case.clone(), err: f64::INFINITY, us: None, gbs: None });
-            self.log.abandoned.borrow_mut().extend(failing);
-        }
-    }
-}
-
-/// `verify`'s result rows and the kernel entries they cover. A row covers the kernel it is named
-/// for, and a shared row ([`Case::push`]) covers the kernels its case names only when the case
-/// launched every one (otherwise each of them gets a failing row), so no entry counts as checked
-/// without a row. [`Rows::finish`] appends a
-/// failing row for each kernel of an abandoned case and for each generated kernel no row covered.
-#[derive(Default)]
-pub struct Rows {
-    rows: Vec<Row>,
-    checked: std::collections::BTreeSet<String>,
-}
-
-impl Rows {
-    /// Appends a row for one kernel, which covers the kernel it is named for.
-    pub fn push(&mut self, row: Row) {
-        self.checked.insert(row.kernel.clone());
-        self.rows.push(row);
+        self.launched.borrow_mut().clear();
+        Case { rows: self, names: names.iter().map(|n| n.to_string()).collect(), kernel: kernel.into(), case: case.into(), pushed: false }
     }
 
     /// Appends `row` and covers the kernels in `names` if each is in `launched`; otherwise pushes a
     /// failing row for every kernel in `names`, and returns false. A kernel without a recorded
     /// launch says so; one with a launch names the kernels that had none. Private: the only
     /// evidence a shared row takes is its case's recorded launches ([`Case::push`]).
-    fn push_shared(&mut self, names: &[&str], launched: &std::collections::BTreeSet<String>, row: Row) -> bool {
+    fn push_shared(&self, names: &[&str], launched: &BTreeSet<String>, row: Row) -> bool {
         let missing: Vec<&str> = names.iter().copied().filter(|n| !launched.contains(*n)).collect();
         if !missing.is_empty() {
             for &name in names {
@@ -132,25 +131,60 @@ impl Rows {
             }
             return false;
         }
-        self.checked.extend(names.iter().map(|e| e.to_string()));
-        self.rows.push(row);
+        self.checked.borrow_mut().extend(names.iter().map(|e| e.to_string()));
+        self.rows.borrow_mut().push(row);
         true
     }
 
-    /// Every row, then a failing row for each kernel of a case `launches` saw end without its row,
-    /// then one for each kernel `g` generated that no row covered
-    /// ([`crate::codegen::unchecked_rows`]); `loaded` says whether the engine has its function.
-    ///
-    /// # Panics
-    /// If a case is still open: its failing rows would be queued only after this returns.
-    pub fn finish(mut self, launches: &Launches, g: &crate::codegen::Generated, loaded: impl Fn(&str) -> bool) -> Vec<Row> {
-        assert!(!launches.open.get(), "verify finished with a shared-row case still open");
-        for row in launches.abandoned.take() {
+    /// Every row, then a failing row for each kernel of a case that ended without its row, then
+    /// one for each kernel `g` generated that no row covered ([`crate::codegen::unchecked_rows`]);
+    /// `loaded` says whether the engine has its function. Consumes the accumulator, so no case can
+    /// still be open (it would borrow it) and no launch can be recorded afterwards.
+    pub fn finish(self, g: &crate::codegen::Generated, loaded: impl Fn(&str) -> bool) -> Vec<Row> {
+        for row in self.abandoned.take() {
             self.push(row);
         }
-        let unchecked = crate::codegen::unchecked_rows(g, &self.checked, loaded);
-        self.rows.extend(unchecked);
-        self.rows
+        let unchecked = crate::codegen::unchecked_rows(g, &self.checked.borrow(), loaded);
+        let mut rows = self.rows.into_inner();
+        rows.extend(unchecked);
+        rows
+    }
+}
+
+/// One open shared-row case ([`Rows::case`]). [`Case::push`] ends it with its row; dropping it
+/// without one leaves a failing row for each of its kernels. The next case empties the launch
+/// record when it opens, so no launch outlives its case.
+pub struct Case<'a> {
+    rows: &'a Rows,
+    names: Vec<String>,
+    kernel: String,
+    case: String,
+    pushed: bool,
+}
+
+impl Case<'_> {
+    /// Ends the case with its row: labelled with the case's kernel, for `case`, pushed into the
+    /// case's accumulator only if every kernel the case names has a launch recorded since the case
+    /// opened. Otherwise the row is dropped, every kernel the case names gets a failing row (so an
+    /// earlier row covering it does not hide this case), and this returns false: a case either
+    /// pushes its row or fails all its kernels. The row's own label covers nothing, even if it
+    /// matches a kernel's name.
+    pub fn push(mut self, case: String, err: f64, us: Option<f64>, gbs: Option<f64>) -> bool {
+        self.pushed = true;
+        let launched = std::mem::take(&mut *self.rows.launched.borrow_mut());
+        let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
+        self.rows.push_shared(&names, &launched, Row { kernel: self.kernel.clone(), case, err, us, gbs })
+    }
+}
+
+impl Drop for Case<'_> {
+    fn drop(&mut self) {
+        self.rows.open.set(false);
+        if !self.pushed {
+            let case = format!("the {} case ({}) ended without its row", self.kernel, self.case);
+            let failing = self.names.iter().map(|n| Row { kernel: n.clone(), case: case.clone(), err: f64::INFINITY, us: None, gbs: None });
+            self.rows.abandoned.borrow_mut().extend(failing);
+        }
     }
 }
 
