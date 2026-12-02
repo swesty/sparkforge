@@ -13,8 +13,11 @@ Two kinds of reader use it:
 
 - **The onboarding harness's agents** (`openspec/changes/explore-model-onboarding-harness`, decision 11). The sandbox
   mounts this directory read-only, and a patch that touches it is rejected.
-- **Interactive sessions** that size a kernel ticket or choose a kernel design (the GB10 kernel-planning skill,
-  SHA-982). They read the GB10 page and the playbook for the kernel class first, and write what they learn back.
+- **Interactive sessions** that size a kernel ticket or choose a kernel design, through the GB10 kernel-planning
+  skill (`.agents/skills/gb10-kernel-planning/SKILL.md`, invoked as `/gb10-kernel-planning`). They read the GB10 page
+  and the playbook for the kernel class first, list how each claim behind the plan is known, look up newer published
+  work, and write what they learn back. `tests/kernel_planning_skill.rs` fails if a playbook is missing from the
+  skill's kernel-class table or the skill names a page that does not exist.
 
 Every file is written for the pack, under the repository's Apache-2.0 license. No course, book or guide text is copied
 in. `cargo test` (`tests/knowledge.rs`) fails if a file lacks its author and license header, or if the GB10 page
