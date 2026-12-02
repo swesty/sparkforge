@@ -56,6 +56,8 @@ enum Cmd {
         json: Option<PathBuf>,
     },
     /// Model-onboarding harness (the Python package in harness/): `sparkforge onboard --help`.
+    /// Finds harness/ beside the binary (<exe dir>/harness, <exe dir>/../harness, or
+    /// <exe dir>/../../harness for a binary in target/<profile>/), or at $SPARKFORGE_HARNESS.
     /// Runs it with `uv run --project <harness>`, or with $SPARKFORGE_PYTHON when that is set.
     #[command(disable_help_flag = true)]
     Onboard {
@@ -566,15 +568,32 @@ fn print_plan(p: &plan::Plan) {
     for n in &p.notes { println!("note: {n}"); }
 }
 
-/// Runs the harness package and returns its exit code. The package lives in `harness/` beside
-/// this crate, or wherever $SPARKFORGE_HARNESS points. With $SPARKFORGE_PYTHON set, that
+/// Where the harness package is: $SPARKFORGE_HARNESS when set, else the first of
+/// `<exe dir>/harness`, `<exe dir>/../harness` and `<exe dir>/../../harness` (a cargo build in
+/// `target/<profile>/`) that holds a `pyproject.toml`. The exe path is resolved through symlinks
+/// first, so a link on PATH finds the real install. Nothing from the build machine is compiled in,
+/// so a binary copied with its `harness/` works wherever both land.
+fn harness_dir() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("SPARKFORGE_HARNESS").map(PathBuf::from) {
+        anyhow::ensure!(dir.join("pyproject.toml").is_file(),
+            "no harness package at {} (from SPARKFORGE_HARNESS)", dir.display());
+        return Ok(dir);
+    }
+    let exe = std::env::current_exe()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let bin = exe.parent().map(PathBuf::from).unwrap_or_default();
+    let candidates = [bin.join("harness"), bin.join("..").join("harness"), bin.join("..").join("..").join("harness")];
+    candidates.iter().find(|d| d.join("pyproject.toml").is_file()).cloned().ok_or_else(|| anyhow::anyhow!(
+        "no harness package beside {} (looked in {}); copy harness/ next to the binary or set SPARKFORGE_HARNESS",
+        exe.display(), candidates.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")))
+}
+
+/// Runs the harness package and returns its exit code. With $SPARKFORGE_PYTHON set, that
 /// interpreter runs it from source (for a host whose CUDA build of torch lives in its own
 /// environment); otherwise `uv run` builds the package's environment.
 fn onboard(args: &[String]) -> Result<i32> {
     use anyhow::Context;
-    let dir = std::env::var_os("SPARKFORGE_HARNESS").map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("harness"));
-    anyhow::ensure!(dir.join("pyproject.toml").is_file(), "no harness package at {} (set SPARKFORGE_HARNESS)", dir.display());
+    let dir = harness_dir()?;
     let mut cmd = match std::env::var_os("SPARKFORGE_PYTHON") {
         Some(py) => {
             let mut c = std::process::Command::new(py);

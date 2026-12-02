@@ -1,11 +1,29 @@
+import hashlib
 import json
+import os
+import shutil
+import stat
+import subprocess
+import uuid
+import zipfile
 from pathlib import Path
 
 import pytest
 
-from sparkforge_harness.oracle import (OracleError, check_checkpoint, check_outputs, check_transformers,
-                                       verify_manifest, write_manifest)
-from sparkforge_harness.prompts import FIXED, HELD_OUT
+import sparkforge_harness.oracle as oracle
+from sparkforge_harness.oracle import (FORMAT, OracleError, check_checkpoint, check_held_out_path, check_outputs,
+                                       check_transformers, commit, verify_manifest, write_manifest)
+from sparkforge_harness.prompts import FIXED, PromptError, load_held_out
+from sparkforge_harness.provenance import checkpoint_identity
+
+HARNESS = Path(__file__).resolve().parent.parent
+REPO = HARNESS.parent
+
+# Held-out texts for tests only. Production held-out prompts come from the judge's own file.
+TEST_HELD_OUT = [
+    "The ferry timetable changed in winter, and the island school started an hour later because of it.",
+    "for row in table:\n    if row.total > limit:\n        flagged.append(row.id)\n",
+]
 
 
 def ckpt(tmp_path: Path, cfg: dict, weights: bool = True) -> Path:
@@ -57,16 +75,125 @@ def test_the_manifest_catches_a_changed_or_missing_file(tmp_path):
     assert sorted(verify_manifest(tmp_path)) == ["floor.json", "reference/0.safetensors"]
 
 
-def test_the_prompt_sets_are_distinct():
-    assert len(FIXED) >= 4 and len(HELD_OUT) >= 2
-    assert not set(FIXED) & set(HELD_OUT)
+def held_out_file(tmp_path: Path, texts=TEST_HELD_OUT) -> Path:
+    """The judge's held-out file, in storage outside the repository and the output directories."""
+    d = tmp_path / "judge-store"
+    d.mkdir(exist_ok=True)
+    f = d / "held_out.json"
+    f.write_text(json.dumps(texts))
+    return f
 
 
-def tiny_llama(tmp_path: Path) -> Path:
+def test_held_out_prompts_load_from_the_judges_file(tmp_path):
+    assert load_held_out(held_out_file(tmp_path)) == TEST_HELD_OUT
+    for bad in ([], ["ok", ""], {"held_out": ["x"]}, [FIXED[0]]):
+        with pytest.raises(PromptError):
+            load_held_out(held_out_file(tmp_path, bad))
+
+
+def test_the_package_has_no_held_out_set():
+    import sparkforge_harness.prompts as prompts
+    assert not hasattr(prompts, "HELD_OUT") and len(FIXED) >= 4
+
+
+@pytest.mark.parametrize("inside", [REPO / "Cargo.toml", HARNESS / "pyproject.toml",
+                                    Path(oracle.__file__)])
+def test_a_held_out_file_in_the_checkout_or_package_is_refused(tmp_path, inside):
+    with pytest.raises(OracleError, match="inside"):
+        check_held_out_path(inside, tmp_path / "out", tmp_path / "judge")
+
+
+def test_a_held_out_file_in_another_sparkforge_checkout_is_refused(tmp_path):
+    other = tmp_path / "other-checkout"
+    (other / "harness" / "src" / "sparkforge_harness").mkdir(parents=True)
+    f = other / "notes" / "held.json"
+    f.parent.mkdir()
+    f.write_text("[]")
+    with pytest.raises(OracleError, match="sparkforge checkout"):
+        check_held_out_path(f, tmp_path / "out", tmp_path / "judge")
+
+
+@pytest.mark.parametrize("where", ["out", "judge"])
+def test_a_held_out_file_in_an_output_directory_is_refused(tmp_path, where):
+    f = tmp_path / where / "held.json"
+    f.parent.mkdir()
+    f.write_text("[]")
+    with pytest.raises(OracleError, match="inside --"):
+        check_held_out_path(f, tmp_path / "out", tmp_path / "judge")
+
+
+# Fingerprints of the held-out prompts an earlier revision shipped in prompts.py: SHA-256 prefixes of
+# 6-word shingles, so the texts themselves aren't repeated here. Those texts are public now and must
+# never be used as held-out prompts again; this test keeps them out of the source and the wheel.
+OLD_HELD_OUT_SHINGLES = {
+    "89f97ced1651e78f", "782c94794b7d89bd", "7817255374911c8c", "8249240854c691d7", "b8b733ae4c54ba41",
+    "a8a6af21f8d90b76", "4fb3b43a21974cf5", "66a2e9def194669d", "0a005c513e756186", "aa29bdf9f4116a2f",
+    "1ff0a9c18ee55940", "18667371ca17e812", "d33c421f2e4f31ca", "fe41146d38d66b93", "9cc68d09f4305352",
+    "ccff696248348240", "fe58189438e8bad1", "5d3cc8f5bc89a64b",
+}
+
+
+def leaks(text: str, markers: list[str]) -> list[str]:
+    """What in `text` is held out: an old held-out shingle, a marker string, or a HELD_OUT list."""
+    found = [m for m in markers if m in text]
+    words = text.split()
+    found += [f"old held-out shingle at word {i}" for i in range(len(words) - 5)
+              if hashlib.sha256(" ".join(words[i:i + 6]).encode()).hexdigest()[:16] in OLD_HELD_OUT_SHINGLES]
+    if "HELD_OUT = [" in text:
+        found.append("a HELD_OUT list")
+    return found
+
+
+def source_files() -> dict[str, str]:
+    """Every file git tracks or would track in the checkout (tracked and untracked, not ignored)."""
+    try:
+        names = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                               check=True, capture_output=True).stdout.decode().split("\0")
+    except (OSError, subprocess.CalledProcessError):
+        pytest.skip("git isn't available to list the checkout")
+    out = {}
+    for n in filter(None, names):
+        p = REPO / n
+        if p.is_file() and p.stat().st_size < 4 << 20:
+            out[n] = p.read_bytes().decode("utf-8", "replace")
+    return out
+
+
+def test_no_held_out_prompt_or_token_id_is_in_the_source_tree_or_the_wheel(tmp_path):
+    pytest.importorskip("torch")
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv isn't available to build the wheel")
+    # A run with a fresh held-out prompt: neither its text nor its token ids may land in the checkout.
+    marker = "held out " + " ".join(uuid.uuid4().hex[i:i + 4] for i in range(0, 32, 4))
+    texts = [marker, TEST_HELD_OUT[1]]
+    model = tiny_llama(tmp_path, extra_words=marker.split())
+    out, judge = tmp_path / "oracle", tmp_path / "judge"
+    run_oracle(model, out, judge, held_out_file(tmp_path, texts), max_tokens=32)
+    held_ids = json.loads((judge / "prompts.json").read_text())["held_out"]
+    markers = [marker, json.dumps(held_ids), json.dumps(held_ids[0])]
+    assert not any(m in (out / "prompts.json").read_text() for m in markers[1:])
+
+    this_test = str(Path(__file__).resolve().relative_to(REPO))
+    found = {n: f for n, text in source_files().items() if n != this_test and (f := leaks(text, markers))}
+    assert found == {}
+
+    dist = tmp_path / "dist"
+    subprocess.run([uv, "build", "--wheel", "--quiet", "--out-dir", str(dist), str(HARNESS)], check=True,
+                   capture_output=True)
+    (wheel,) = dist.glob("*.whl")
+    with zipfile.ZipFile(wheel) as z:
+        names = z.namelist()
+        assert "sparkforge_harness/prompts.py" in names
+        found = {n: f for n in names if (f := leaks(z.read(n).decode("utf-8", "replace"), markers))}
+    assert found == {}
+
+
+def tiny_llama(tmp_path: Path, extra_words=()) -> Path:
     """A 2-layer random Llama with a word-level tokenizer, built locally (no download)."""
     tokenizers = pytest.importorskip("tokenizers")
     transformers = pytest.importorskip("transformers")
-    words = sorted({w for t in FIXED + HELD_OUT for w in t.split()})
+    words = sorted({w for t in FIXED + TEST_HELD_OUT for w in t.split()} | set(extra_words))
     vocab = {"<unk>": 0, "<s>": 1, **{w: i + 2 for i, w in enumerate(words)}}
     tk = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="<unk>"))
     tk.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
@@ -82,11 +209,11 @@ def tiny_llama(tmp_path: Path) -> Path:
     return out
 
 
-def run_oracle(model: Path, out: Path, judge: Path, **kw) -> dict:
+def run_oracle(model: Path, out: Path, judge: Path, held: Path, **kw) -> dict:
     from sparkforge_harness.floor import FloorError
     from sparkforge_harness.oracle import run
     try:
-        return run(model, out, judge, device="cpu", **kw)
+        return run(model, out, judge, held, device="cpu", **kw)
     except FloorError as e:
         if "bit-identical" in str(e):
             pytest.fail(f"sdpa and eager agreed bit for bit on CPU: {e}")
@@ -97,17 +224,23 @@ def snapshot(*dirs: Path) -> dict:
     return {str(p): p.read_bytes() for d in dirs for p in sorted(d.rglob("*")) if p.is_file()}
 
 
+def no_staging_left(parent: Path) -> bool:
+    return [p.name for p in parent.iterdir() if p.name.startswith(".")] == []
+
+
 def test_the_oracle_splits_fixed_and_held_out_sets_with_a_floor_and_manifests(tmp_path):
     pytest.importorskip("torch")
     model = tiny_llama(tmp_path)
     out, judge = tmp_path / "oracle", tmp_path / "judge"
-    manifest = run_oracle(model, out, judge, max_tokens=32)
+    manifest = run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=32)
     from safetensors import safe_open  # bf16 files load through torch, so check names only here
     with safe_open(str(out / "reference" / "fixed" / "0.safetensors"), "pt") as f:
         keys = set(f.keys())
     assert {"input_ids", "logits", "hidden.0", "hidden.1", "hidden.2"} <= keys  # embeddings + 2 layers
     assert verify_manifest(out) == [] and verify_manifest(judge) == []
     assert "floor.json" in manifest["files"] and "reference/fixed/3.safetensors" in manifest["files"]
+    assert manifest["format"] == FORMAT and manifest["set"] == "fixed"
+    assert manifest["checkpoint_identity"] == checkpoint_identity(model)
     floor = json.loads((out / "floor.json").read_text())
     assert floor["runs"] == ["sdpa", "eager"] and len(floor["per_layer_error"]) == 3
     # Nothing held out is reachable from --out: not its token ids, not its references.
@@ -115,18 +248,48 @@ def test_the_oracle_splits_fixed_and_held_out_sets_with_a_floor_and_manifests(tm
     assert len(json.loads((out / "prompts.json").read_text())["fixed"]) == len(FIXED)
     assert not any("held_out" in str(p) for p in out.rglob("*"))
     held = json.loads((judge / "prompts.json").read_text())
-    assert held.keys() == {"held_out"} and len(held["held_out"]) == len(HELD_OUT)
+    assert held.keys() == {"held_out"} and len(held["held_out"]) == len(TEST_HELD_OUT)
     judge_manifest = json.loads((judge / "manifest.json").read_text())
     assert judge_manifest["run"] == manifest["run"] and judge_manifest["set"] == "held_out"
     assert sorted(judge_manifest["files"]) == ["prompts.json"] + [
-        f"reference/held_out/{n}.safetensors" for n in range(len(HELD_OUT))]
-    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []  # no staging left
+        f"reference/held_out/{n}.safetensors" for n in range(len(TEST_HELD_OUT))]
+    assert no_staging_left(tmp_path)
+
+
+def test_published_bundles_have_explicit_modes_whatever_the_umask(tmp_path):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    out, judge = tmp_path / "oracle", tmp_path / "judge"
+    old = os.umask(0o077)  # what mkdtemp-like defaults would leave: owner-only
+    try:
+        run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=16)
+    finally:
+        os.umask(old)
+
+    def modes(d):
+        return {stat.S_IMODE(p.stat().st_mode) for p in [d, *d.rglob("*")] if p.is_dir()}, \
+               {stat.S_IMODE(p.stat().st_mode) for p in d.rglob("*") if p.is_file()}
+    assert modes(out) == ({0o755}, {0o644})
+    assert modes(judge) == ({0o700}, {0o600})
 
 
 @pytest.mark.parametrize("judge", ["oracle", "oracle/judge", "."])
 def test_the_judge_directory_may_not_overlap_the_agent_directory(tmp_path, judge):
     with pytest.raises(OracleError, match="judge-out"):
         check_outputs(tmp_path / "oracle", tmp_path / judge)
+
+
+def fake_bundle(d: Path, kind: str, run: str, files=("prompts.json",)) -> Path:
+    d.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        (d / f).parent.mkdir(parents=True, exist_ok=True)
+        (d / f).write_text(f"{kind} {run} {f}")
+    write_manifest(d, {"format": FORMAT, "set": kind, "run": run})
+    return d
+
+
+def run_id(d: Path) -> str:
+    return json.loads((d / "manifest.json").read_text())["run"]
 
 
 def test_the_oracle_wont_replace_a_directory_that_isnt_a_bundle(tmp_path):
@@ -136,37 +299,98 @@ def test_the_oracle_wont_replace_a_directory_that_isnt_a_bundle(tmp_path):
         check_outputs(tmp_path / "home", tmp_path / "judge")
 
 
+@pytest.mark.parametrize("manifest", [{"files": {}}, {"format": "other/1", "set": "fixed", "files": {}},
+                                      {"format": FORMAT, "set": "held_out", "files": {}}, ["not", "a", "dict"]])
+def test_a_directory_with_an_unrelated_manifest_is_refused(tmp_path, manifest):
+    d = tmp_path / "oracle"
+    d.mkdir()
+    (d / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(OracleError, match="manifest"):
+        check_outputs(d, tmp_path / "judge")
+
+
+def test_a_file_the_manifest_doesnt_list_stops_the_replacement_and_survives(tmp_path):
+    out = fake_bundle(tmp_path / "oracle", "fixed", "a")
+    (out / "speedbar.json").write_text('{"kind": "vllm"}')
+    with pytest.raises(OracleError, match="speedbar.json"):
+        check_outputs(out, tmp_path / "judge")
+    with pytest.raises(OracleError, match="speedbar.json"):
+        commit([(fake_bundle(tmp_path / "new", "fixed", "b"), out, "fixed")])
+    assert (out / "speedbar.json").read_text() == '{"kind": "vllm"}' and run_id(out) == "a"
+
+
+def test_a_rerun_beside_a_saved_speedbar_refuses_and_keeps_it(tmp_path):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    out, judge, held = tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path)
+    run_oracle(model, out, judge, held, max_tokens=16)
+    (out / "speedbar.json").write_text("{}")
+    before = snapshot(out, judge)
+    with pytest.raises(OracleError, match="speedbar.json"):
+        run_oracle(model, out, judge, held, max_tokens=8)
+    assert snapshot(out, judge) == before and no_staging_left(tmp_path)
+
+
+def test_both_bundles_are_replaced_together(tmp_path):
+    out, judge = fake_bundle(tmp_path / "oracle", "fixed", "a"), fake_bundle(tmp_path / "judge", "held_out", "a")
+    new_out = fake_bundle(tmp_path / ".oracle.tmp-1", "fixed", "b")
+    new_judge = fake_bundle(tmp_path / ".judge.tmp-1", "held_out", "b")
+    commit([(new_judge, judge, "held_out"), (new_out, out, "fixed")])
+    assert run_id(out) == run_id(judge) == "b" and no_staging_left(tmp_path)
+
+
+@pytest.mark.parametrize("fail_on", [".oracle.tmp-", ".judge.tmp-"])
+def test_a_failed_publish_restores_both_previous_bundles(tmp_path, monkeypatch, fail_on):
+    out, judge = fake_bundle(tmp_path / "oracle", "fixed", "a"), fake_bundle(tmp_path / "judge", "held_out", "a")
+    before = snapshot(out, judge)
+    new_out = fake_bundle(tmp_path / ".oracle.tmp-1", "fixed", "b")
+    new_judge = fake_bundle(tmp_path / ".judge.tmp-1", "held_out", "b")
+    real = oracle._move
+
+    def move(src, dst):
+        # Fails moving the staged bundle in, after its destination's backup rename has happened.
+        if src.name.startswith(fail_on):
+            assert not (tmp_path / ("oracle" if "oracle" in fail_on else "judge")).exists()
+            raise OSError(5, "Input/output error")
+        real(src, dst)
+    monkeypatch.setattr(oracle, "_move", move)
+    with pytest.raises(OSError, match="Input/output"):
+        commit([(new_judge, judge, "held_out"), (new_out, out, "fixed")])
+    assert run_id(out) == run_id(judge) == "a" and snapshot(out, judge) == before
+    assert not any(p.name.startswith((".oracle.old-", ".judge.old-")) for p in tmp_path.iterdir())
+
+
 def test_a_failed_retry_leaves_the_last_bundle_intact(tmp_path, monkeypatch):
     pytest.importorskip("torch")
     import transformers
     model = tiny_llama(tmp_path)
-    out, judge = tmp_path / "oracle", tmp_path / "judge"
-    run_oracle(model, out, judge, max_tokens=32)
+    out, judge, held = tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path)
+    run_oracle(model, out, judge, held, max_tokens=32)
     before = snapshot(out, judge)
 
     def corrupt_shard(*a, **k):
         raise OSError("model.safetensors: header is corrupt")
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", corrupt_shard)
     with pytest.raises(OracleError, match="couldn't load"):
-        run_oracle(model, out, judge, max_tokens=16)  # the tokenizer loads; the weights don't
+        run_oracle(model, out, judge, held, max_tokens=16)  # the tokenizer loads; the weights don't
     assert snapshot(out, judge) == before
     assert verify_manifest(out) == [] and verify_manifest(judge) == []
-    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+    assert no_staging_left(tmp_path)
 
 
 def test_a_successful_retry_replaces_the_bundle(tmp_path):
     pytest.importorskip("torch")
     model = tiny_llama(tmp_path)
-    out, judge = tmp_path / "oracle", tmp_path / "judge"
-    run_oracle(model, out, judge, max_tokens=32)
-    manifest = run_oracle(model, out, judge, max_tokens=8)
+    out, judge, held = tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path)
+    first = run_oracle(model, out, judge, held, max_tokens=32)
+    manifest = run_oracle(model, out, judge, held, max_tokens=8)
     assert manifest["max_tokens"] == 8 and verify_manifest(out) == [] and verify_manifest(judge) == []
+    assert manifest["run"] != first["run"] and run_id(judge) == manifest["run"]
     assert all(len(ids) <= 8 for ids in json.loads((out / "prompts.json").read_text())["fixed"])
 
 
 def test_a_nan_in_the_floor_run_publishes_nothing(tmp_path, monkeypatch):
     pytest.importorskip("torch")
-    import sparkforge_harness.oracle as oracle
     real = oracle.forward_dump
 
     def nan_in_eager(model, ids, path):
@@ -178,9 +402,9 @@ def test_a_nan_in_the_floor_run_publishes_nothing(tmp_path, monkeypatch):
     model = tiny_llama(tmp_path)
     out, judge = tmp_path / "oracle", tmp_path / "judge"
     with pytest.raises(OracleError, match="non-finite"):
-        run_oracle(model, out, judge, max_tokens=32)
+        run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=32)
     assert not out.exists() and not judge.exists()
-    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+    assert no_staging_left(tmp_path)
 
 
 @pytest.mark.parametrize("version,ok", [("4.46.3", False), ("4.55.4", False), ("4.56.0", True),
@@ -195,7 +419,7 @@ def test_transformers_older_than_the_dtype_keyword_is_refused(version, ok):
 
 def test_the_declared_transformers_minimum_matches_the_oracle_check():
     import re
-    pyproject = (Path(__file__).parent.parent / "pyproject.toml").read_text()
+    pyproject = (HARNESS / "pyproject.toml").read_text()
     lo = re.search(r'"transformers>=([0-9.]+)"', pyproject).group(1)
     from sparkforge_harness.oracle import MIN_TRANSFORMERS
     assert tuple(int(x) for x in lo.split(".")[:2]) == MIN_TRANSFORMERS

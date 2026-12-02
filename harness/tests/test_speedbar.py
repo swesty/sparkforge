@@ -5,8 +5,28 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+import sparkforge_harness.speedbar as speedbar
 from sparkforge_harness.__main__ import main
+from sparkforge_harness.provenance import checkpoint_identity
 from sparkforge_harness.speedbar import complete, context_prompt, decode_rate, measure
+
+
+def fake_checkpoint(d, seed: int):
+    """A directory shaped like a checkpoint: config.json and one safetensors shard whose tensor data
+    depends on `seed` (same names and sizes for every seed, like two fine-tunes of one model)."""
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "config.json").write_text(json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]}))
+    header = json.dumps({"w": {"dtype": "U8", "shape": [4096], "data_offsets": [0, 4096]}}).encode()
+    data = bytes((seed * 31 + i) % 256 for i in range(4096))
+    (d / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + data)
+    return d
+
+
+@pytest.fixture
+def ckpt(tmp_path):
+    """The oracle's checkpoint, and its identity as the oracle records it."""
+    d = fake_checkpoint(tmp_path / "ckpt-a", seed=1)
+    return d, checkpoint_identity(d)
 
 
 def test_a_context_prompt_has_exactly_ctx_tokens():
@@ -22,11 +42,25 @@ def test_decode_rate_leaves_out_the_first_chunk():
 
 class FakeVllm(BaseHTTPRequestHandler):
     """A streaming /v1/completions server. `mode` picks how it misbehaves; `max_len` rejects a
-    request whose prompt plus decode exceeds it, as a vLLM server started with --max-model-len does."""
+    request whose prompt plus decode exceeds it, as a vLLM server started with --max-model-len does;
+    `truncate_over` cuts a chunked response short for a prompt longer than it; /v1/models lists
+    `served` with `root` as its checkpoint path."""
     bodies: list = []
     status = 200
     mode = "ok"
     max_len = None
+    truncate_over = None
+    served = "m"
+    root = None
+
+    def do_GET(self):
+        body = json.dumps({"object": "list", "data": [{"id": FakeVllm.served, "object": "model",
+                                                       "root": FakeVllm.root}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -37,6 +71,18 @@ class FakeVllm(BaseHTTPRequestHandler):
             return
         if FakeVllm.status != 200:
             self.reply(FakeVllm.status, b"model not found")
+            return
+        if FakeVllm.truncate_over is not None and len(body["prompt"]) > FakeVllm.truncate_over:
+            # A chunked stream that stops mid-chunk, as when the server or a proxy restarts.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            first = f"data: {json.dumps({'choices': [{'text': 'x', 'token_ids': [0]}]})}\n\n".encode()
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(first), first))
+            self.wfile.write(b"400\r\ndata: {\"cho")
+            self.wfile.flush()
+            self.close_connection = True
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -65,10 +111,11 @@ class FakeVllm(BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def server():
+def server(ckpt):
     FakeVllm.bodies, FakeVllm.status, FakeVllm.mode, FakeVllm.max_len = [], 200, "ok", None
+    FakeVllm.truncate_over, FakeVllm.served, FakeVllm.root = None, "m", str(ckpt[0])
     srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeVllm)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
     srv.shutdown()
 
@@ -82,8 +129,8 @@ def no_subprocess(monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", refuse)
 
 
-def test_the_vllm_bar_sends_token_ids_greedy_and_takes_the_median(server):
-    bar = measure([5, 10], [7, 8, 9], url=server, model="m", steps=4, reps=3)
+def test_the_vllm_bar_sends_token_ids_greedy_and_takes_the_median(server, ckpt):
+    bar = measure([5, 10], [7, 8, 9], url=server, model="m", identity=ckpt[1], steps=4, reps=3)
     assert bar["kind"] == "vllm" and [c["ctx"] for c in bar["contexts"]] == [5, 10]
     assert all(len(c["runs_tok_s"]) == 3 and c["tok_s"] > 0 for c in bar["contexts"])
     b = FakeVllm.bodies[0]
@@ -91,72 +138,140 @@ def test_the_vllm_bar_sends_token_ids_greedy_and_takes_the_median(server):
     assert b["min_tokens"] == b["max_tokens"] == 4 and b["ignore_eos"] is True
 
 
-def test_without_a_server_there_is_no_comparable_bar_and_no_planner_ceiling(no_subprocess):
-    bar = measure([4096, 32768], [1], url=None, model=None)
+def test_without_a_server_there_is_no_comparable_bar_and_no_planner_ceiling(no_subprocess, ckpt):
+    bar = measure([4096, 32768], [1], url=None, model=None, identity=ckpt[1])
     assert bar["kind"] == "none" and "no vLLM server" in bar["why"]
     assert [c["tok_s"] for c in bar["contexts"]] == [None, None]
 
 
-def test_when_vllm_cant_serve_the_model_there_is_no_comparable_bar(server, no_subprocess):
+def test_when_vllm_cant_serve_the_model_there_is_no_comparable_bar(server, no_subprocess, ckpt):
     FakeVllm.status = 404
-    bar = measure([4096], [1], url=server, model="m", steps=2, reps=1)
+    bar = measure([4096], [1], url=server, model="m", identity=ckpt[1], steps=2, reps=1)
     assert bar["kind"] == "none" and "HTTP 404" in bar["why"]
     assert bar["contexts"][0]["tok_s"] is None
 
 
-def test_a_32k_server_keeps_the_context_it_measured(server, no_subprocess):
+def test_a_32k_server_keeps_the_context_it_measured(server, no_subprocess, ckpt):
     # The default long run needs 32,768 + steps tokens, more than a 32K server takes.
     FakeVllm.max_len = 32768
-    bar = measure([4096, 32768], [3, 1, 4], url=server, model="m", steps=4, reps=2)
+    bar = measure([4096, 32768], [3, 1, 4], url=server, model="m", identity=ckpt[1], steps=4, reps=2)
     short, long = bar["contexts"]
     assert bar["kind"] == "vllm"
     assert short["ctx"] == 4096 and short["tok_s"] > 0 and len(short["runs_tok_s"]) == 2
     assert long["ctx"] == 32768 and long["tok_s"] is None and "HTTP 400" in long["why"]
 
 
-def test_a_connection_failure_gives_no_comparable_bar(no_subprocess):
-    bar = measure([4096], [1], url="http://127.0.0.1:9", model="m", steps=2, reps=1)
-    assert bar["kind"] == "none" and "no valid measurement" in bar["why"]
+def test_a_connection_failure_gives_no_comparable_bar(no_subprocess, ckpt):
+    bar = measure([4096], [1], url="http://127.0.0.1:9", model="m", identity=ckpt[1], steps=2, reps=1)
+    assert bar["kind"] == "none" and "/v1/models" in bar["why"]
 
 
-def test_a_stream_with_no_decode_window_is_not_a_measurement(server, no_subprocess):
+def test_a_stream_with_no_decode_window_is_not_a_measurement(server, no_subprocess, ckpt):
     FakeVllm.mode = "one_chunk"  # every token arrives in one chunk: there is no second timestamp
     assert "no decode window" in complete(server, "m", [1, 2], 4)["error"]
-    bar = measure([8], [1, 2], url=server, model="m", steps=4, reps=1)
+    bar = measure([8], [1, 2], url=server, model="m", identity=ckpt[1], steps=4, reps=1)
     assert bar["kind"] == "none" and "no decode window" in bar["contexts"][0]["why"]
 
 
-def test_one_step_is_refused_before_anything_is_sent(server):
+def test_one_step_is_refused_before_anything_is_sent(server, ckpt):
     with pytest.raises(ValueError, match="at least 2"):
-        measure([8], [1], url=server, model="m", steps=1, reps=1)
+        measure([8], [1], url=server, model="m", identity=ckpt[1], steps=1, reps=1)
     assert FakeVllm.bodies == []
 
 
-def test_a_short_completion_is_not_a_full_length_measurement(server, no_subprocess):
+def test_a_short_completion_is_not_a_full_length_measurement(server, no_subprocess, ckpt):
     FakeVllm.mode = "short"  # HTTP 200, normal stream, usage reports half the requested tokens
     assert "8 tokens, not the 16 requested" in complete(server, "m", [1, 2], 16)["error"]
-    bar = measure([8], [1, 2], url=server, model="m", steps=16, reps=1)
+    bar = measure([8], [1, 2], url=server, model="m", identity=ckpt[1], steps=16, reps=1)
     assert bar["kind"] == "none" and bar["contexts"][0]["tok_s"] is None
 
 
-def test_a_stream_that_isnt_json_is_not_a_measurement(server, no_subprocess):
+def test_a_stream_that_isnt_json_is_not_a_measurement(server, no_subprocess, ckpt):
     FakeVllm.mode = "garbage"
-    bar = measure([8], [1, 2], url=server, model="m", steps=4, reps=1)
+    bar = measure([8], [1, 2], url=server, model="m", identity=ckpt[1], steps=4, reps=1)
     assert bar["kind"] == "none" and "isn't JSON" in bar["why"]
 
 
-def test_the_cli_writes_no_bar_without_a_server_or_sparkforge_on_path(tmp_path, monkeypatch, no_subprocess):
+def oracle_dir(tmp_path, identity):
+    """The fixed bundle `speedbar --oracle` reads: prompts.json and a manifest with the identity."""
+    d = tmp_path / "oracle"
+    d.mkdir()
+    (d / "prompts.json").write_text(json.dumps({"fixed": [[1, 2, 3]]}))
+    (d / "manifest.json").write_text(json.dumps({"format": "sparkforge-oracle/1", "set": "fixed",
+                                                 "checkpoint_identity": identity, "files": {}}))
+    return d
+
+
+def test_the_cli_writes_no_bar_without_a_server_or_sparkforge_on_path(tmp_path, monkeypatch, no_subprocess, ckpt):
     # Launched by path (./target/debug/sparkforge onboard ...) with no sparkforge on PATH.
     monkeypatch.setenv("PATH", "")
-    (tmp_path / "prompts.json").write_text(json.dumps({"fixed": [[1, 2, 3]]}))
     out = tmp_path / "speedbar.json"
-    assert main(["speedbar", "--prompts", str(tmp_path / "prompts.json"), "--out", str(out)]) == 0
+    assert main(["speedbar", "--oracle", str(oracle_dir(tmp_path, ckpt[1])), "--out", str(out)]) == 0
     bar = json.loads(out.read_text())
     assert bar["kind"] == "none" and [c["ctx"] for c in bar["contexts"]] == [4096, 32768]
+    assert bar["gpu"] is None  # no nvidia-smi on an empty PATH
+
+
+def test_an_interrupted_stream_keeps_the_context_already_measured(server, tmp_path, monkeypatch, ckpt):
+    FakeVllm.truncate_over = 4096  # the 4K run completes; the 32K stream stops mid-chunk
+    monkeypatch.setattr(speedbar, "local_gpu", lambda: "NVIDIA GB10")
+    out = tmp_path / "speedbar.json"
+    assert main(["speedbar", "--oracle", str(oracle_dir(tmp_path, ckpt[1])), "--out", str(out), "--url", server,
+                 "--model", "m", "--steps", "4", "--reps", "1"]) == 0
+    bar = json.loads(out.read_text())
+    short, long = bar["contexts"]
+    assert bar["kind"] == "vllm" and bar["gpu"] == "NVIDIA GB10" and bar["checkpoint_identity"] == ckpt[1]["sha256"]
+    assert short["ctx"] == 4096 and short["tok_s"] > 0
+    assert long["ctx"] == 32768 and long["tok_s"] is None and "IncompleteRead" in long["why"]
+
+
+def test_an_unchanged_alias_serving_a_different_checkpoint_gives_no_bar(server, tmp_path, no_subprocess, ckpt):
+    FakeVllm.root = str(fake_checkpoint(tmp_path / "ckpt-b", seed=2))  # same names and sizes, other weights
+    bar = measure([8], [1, 2], url=server, model="m", identity=ckpt[1], steps=4, reps=1)
+    assert bar["kind"] == "none" and "not the oracle's" in bar["why"] and FakeVllm.bodies == []
+
+
+def test_a_served_root_that_isnt_a_local_checkpoint_gives_no_bar(server, no_subprocess, ckpt):
+    FakeVllm.root = "meta-llama/Llama-3.1-8B-Instruct"
+    bar = measure([8], [1, 2], url=server, model="m", identity=ckpt[1], steps=4, reps=1)
+    assert bar["kind"] == "none" and "isn't a local checkpoint" in bar["why"] and FakeVllm.bodies == []
+
+
+def test_an_alias_the_server_doesnt_list_gives_no_bar(server, no_subprocess, ckpt):
+    FakeVllm.served = "other"
+    bar = measure([8], [1, 2], url=server, model="m", identity=ckpt[1], steps=4, reps=1)
+    assert bar["kind"] == "none" and "doesn't list 'm'" in bar["why"]
+
+
+@pytest.mark.parametrize("url", ["http://192.0.2.10:8000", "http://spark-2.example:8000", "http://[2001:db8::1]:80"])
+def test_a_server_off_loopback_gives_no_bar_and_is_never_contacted(url, no_subprocess, ckpt):
+    bar = measure([8], [1, 2], url=url, model="m", identity=ckpt[1], steps=4, reps=1)
+    assert bar["kind"] == "none" and "isn't on loopback" in bar["why"]
+
+
+@pytest.mark.parametrize("host,ok", [("127.0.0.1", True), ("::1", True), ("localhost", True), ("127.3.0.1", True),
+                                     ("10.0.0.1", False), ("0.0.0.0", False), (None, False)])
+def test_loopback_hosts(host, ok):
+    assert speedbar.is_loopback(host) is ok
+
+
+def test_the_identity_tells_apart_checkpoints_with_the_same_names_and_sizes(tmp_path):
+    a, b = fake_checkpoint(tmp_path / "a", 1), fake_checkpoint(tmp_path / "b", 2)
+    assert checkpoint_identity(a)["sha256"] != checkpoint_identity(b)["sha256"]
+    assert checkpoint_identity(a)["sha256"] == checkpoint_identity(fake_checkpoint(tmp_path / "a2", 1))["sha256"]
+
+
+def test_the_cli_refuses_an_oracle_dir_without_a_checkpoint_identity(tmp_path, capsys):
+    d = tmp_path / "old"
+    d.mkdir()
+    (d / "prompts.json").write_text(json.dumps({"fixed": [[1]]}))
+    (d / "manifest.json").write_text(json.dumps({"files": {}}))
+    assert main(["speedbar", "--oracle", str(d), "--out", str(tmp_path / "o.json")]) == 2
+    assert "checkpoint identity" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("args", [["--steps", "1"], ["--url", "http://x"], ["--reps", "0"]])
 def test_the_cli_rejects_settings_that_cant_measure(tmp_path, args):
     with pytest.raises(SystemExit) as e:
-        main(["speedbar", "--prompts", str(tmp_path / "p.json"), "--out", str(tmp_path / "o.json"), *args])
+        main(["speedbar", "--oracle", str(tmp_path), "--out", str(tmp_path / "o.json"), *args])
     assert e.value.code == 2

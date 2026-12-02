@@ -25,13 +25,17 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument("--judge-out", type=Path, required=True,
                    help="judge-only output for the held-out set (prompts, references, manifest); "
                         "must be outside --out and never mounted where agents or candidates run")
+    o.add_argument("--held-out-prompts", type=Path, required=True,
+                   help="the judge's held-out prompts, a JSON array of strings; must be outside the repository, "
+                        "the installed package, --out and --judge-out")
     o.add_argument("--max-tokens", type=int, default=256, help="tokens per prompt (default 256)")
     o.add_argument("--device", default="auto", help="device_map for transformers (default auto)")
     o.add_argument("--allow-remote-code", action="store_true",
                    help="accept a checkpoint with auto_map (runs only in a container; not built yet)")
 
     s = sub.add_parser("speedbar", help="measure the speed bar: vLLM if it serves the model, else no comparable bar")
-    s.add_argument("--prompts", type=Path, required=True, help="prompts.json from the oracle's --out")
+    s.add_argument("--oracle", type=Path, required=True,
+                   help="the oracle's --out directory (prompts.json, and manifest.json with the checkpoint identity)")
     s.add_argument("--out", type=Path, required=True, help="where to write speedbar.json")
     s.add_argument("--contexts", type=ints, default=[4096, 32768])
     s.add_argument("--url", help="vLLM server, for example http://127.0.0.1:8000")
@@ -51,8 +55,8 @@ def main(argv: list[str] | None = None) -> int:
         from .floor import FloorError
         from .oracle import OracleError, run
         try:
-            manifest = run(a.checkpoint, a.out, a.judge_out, allow_remote_code=a.allow_remote_code,
-                           max_tokens=a.max_tokens, device=a.device)
+            manifest = run(a.checkpoint, a.out, a.judge_out, a.held_out_prompts,
+                           allow_remote_code=a.allow_remote_code, max_tokens=a.max_tokens, device=a.device)
         except (OracleError, FloorError) as e:
             print(f"oracle: {e}", file=sys.stderr)
             return 2
@@ -62,9 +66,18 @@ def main(argv: list[str] | None = None) -> int:
               f"worst layer error {max(floor['per_layer_error']):.3e}")
         return 0
     if a.cmd == "speedbar":
-        from .speedbar import measure
-        base = json.loads(a.prompts.read_text())["fixed"][0]
-        bar = measure(a.contexts, base, url=a.url, model=a.model, steps=a.steps, reps=a.reps)
+        from .speedbar import local_gpu, measure
+        try:
+            base = json.loads((a.oracle / "prompts.json").read_text())["fixed"][0]
+            identity = json.loads((a.oracle / "manifest.json").read_text())["checkpoint_identity"]
+            if not isinstance(identity, dict) or not isinstance(identity.get("sha256"), str):
+                raise ValueError("checkpoint_identity has no sha256")
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+            print(f"speedbar: {a.oracle} isn't a fixed oracle bundle with a checkpoint identity "
+                  f"({type(e).__name__}: {e}); rerun the oracle", file=sys.stderr)
+            return 2
+        bar = measure(a.contexts, base, url=a.url, model=a.model, identity=identity, steps=a.steps, reps=a.reps,
+                      gpu=local_gpu())
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_text(json.dumps(bar, indent=2, allow_nan=False) + "\n")
         print(f"speedbar ({bar['kind']}): " + ", ".join(

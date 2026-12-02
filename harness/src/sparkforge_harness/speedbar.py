@@ -2,31 +2,48 @@
 same pre-tokenized prompt (spec `model-onboarding`, "The speed bar is vLLM on the same GPU when vLLM
 runs the model").
 
-When vLLM can't give a valid measurement at a context (no server, a failed request, or a stream
-that doesn't hold a full-length decode), there is no comparable bar at that context, and the result
-says why. The planner's byte ceiling is never used as the bar: it leaves out launch gaps and other
-overhead, so a candidate could miss it even at full modelled bandwidth ("Without vLLM support there
-is no comparable speed bar").
+A measurement is comparable only when it comes from this host's GPU running the oracle's
+checkpoint: the server must be on loopback (127.0.0.1, ::1 or localhost), and the `root` path its
+/v1/models entry gives for the model must be a local checkpoint whose identity (`provenance`) matches
+the one the oracle recorded. Otherwise, and at any context where vLLM can't give a valid
+measurement (a failed or interrupted request, or a stream that doesn't hold a full-length decode),
+there is no comparable bar, and the result says why. The local GPU's name is recorded either way.
+The planner's byte ceiling is never used as the bar: it leaves out launch gaps and other overhead,
+so a candidate could miss it even at full modelled bandwidth ("Without vLLM support there is no
+comparable speed bar").
 
 The measurement follows the Flash Next vLLM baseline that recorded 28.33 and 28.15 tok/s: the prompt
 goes to /v1/completions as token ids, greedy, exactly `steps` tokens (min_tokens and ignore_eos),
 streamed; decode tok/s = (completion tokens - tokens in the first chunk) / (time of the last chunk -
-time of the first). Standard library only, so it runs wherever vLLM's server is.
+time of the first). Standard library only (plus `nvidia-smi` for the GPU name, when present).
 
 speedbar.json:
     kind      "vllm" when at least one context has a measured bar, "none" when none has
     why       (kind "none") why there is no comparable bar
+    gpu       the local GPU's name from nvidia-smi, or null when there is none
+    checkpoint_identity  the oracle's checkpoint identity the server was checked against
     contexts  one entry per context: {"ctx", "tok_s", "runs_tok_s"} when measured, or
               {"ctx", "tok_s": null, "why"} when that context has no comparable bar
 """
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import math
+import shutil
 import statistics
+import subprocess
 import time
+from pathlib import Path
 from urllib.parse import urlparse
+
+from .provenance import checkpoint_identity
+
+# Errors a request or its stream can raise that mean "no valid measurement at this context", not
+# "stop the run": connection and socket errors, HTTP protocol errors (IncompleteRead on a truncated
+# chunked stream, RemoteDisconnected, BadStatusLine, LineTooLong), and bad chunk sizes or bytes.
+REQUEST_ERRORS = (OSError, http.client.HTTPException, ValueError)
 
 MIN_STEPS = 2  # one token gives no decode window: the rate needs a first and a last chunk
 
@@ -102,7 +119,7 @@ def vllm_context(url: str, model: str, base: list[int], ctx: int, steps: int, re
     for _ in range(reps):
         try:
             r = complete(url, model, context_prompt(base, ctx), steps)
-        except OSError as e:
+        except REQUEST_ERRORS as e:
             r = {"error": f"{type(e).__name__}: {e}"}
         if "error" in r:
             return {"ctx": ctx, "tok_s": None, "why": f"vLLM gave no valid measurement: {r['error']}"}
@@ -110,20 +127,99 @@ def vllm_context(url: str, model: str, base: list[int], ctx: int, steps: int, re
     return {"ctx": ctx, "tok_s": statistics.median(rates), "runs_tok_s": rates}
 
 
-def measure(contexts: list[int], base: list[int], *, url: str | None, model: str | None,
-            steps: int = 256, reps: int = 3) -> dict:
-    """vLLM's bar at each context when a server and model are given; a context vLLM can't measure,
-    and every context when no server is given, has no comparable bar."""
+def local_gpu() -> str | None:
+    """The local GPU's name, or None when nvidia-smi isn't there or fails."""
+    exe = shutil.which("nvidia-smi")
+    if exe is None:
+        return None
+    try:
+        r = subprocess.run([exe, "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True,
+                           timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    names = [line.strip() for line in r.stdout.splitlines() if line.strip()]
+    return ", ".join(names) if r.returncode == 0 and names else None
+
+
+def is_loopback(host: str | None) -> bool:
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def served_root(url: str, model: str, timeout: float = 30) -> str:
+    """The `root` vLLM's /v1/models gives for `model`: the path or repo id it loaded."""
+    u = urlparse(url)
+    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+    try:
+        conn.request("GET", "/v1/models")
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            raise ValueError(f"/v1/models answered HTTP {resp.status}")
+    finally:
+        conn.close()
+    entries = json.loads(body).get("data") or []
+    entry = next((e for e in entries if isinstance(e, dict) and e.get("id") == model), None)
+    if entry is None:
+        raise ValueError(f"/v1/models doesn't list {model!r}")
+    root = entry.get("root")
+    if not isinstance(root, str) or not root:
+        raise ValueError(f"/v1/models gives no root path for {model!r}")
+    return root
+
+
+def provenance_problem(url: str, model: str, identity: dict) -> str | None:
+    """Why a measurement from this server wouldn't be comparable, or None when it would."""
+    host = urlparse(url).hostname
+    if not is_loopback(host):
+        return (f"the server {url} isn't on loopback, so it can't be shown to run on this host's GPU; "
+                "run vLLM here and use 127.0.0.1, ::1 or localhost")
+    try:
+        root = served_root(url, model)
+    except REQUEST_ERRORS as e:
+        return f"couldn't read the served checkpoint from /v1/models: {type(e).__name__}: {e}"
+    path = Path(root)
+    if not (path / "config.json").is_file():
+        return (f"the server's root for {model!r} is {root!r}, which isn't a local checkpoint directory, so its "
+                "identity can't be checked against the oracle's")
+    try:
+        served = checkpoint_identity(path)
+    except OSError as e:
+        return f"couldn't read the served checkpoint {root}: {e}"
+    if served["sha256"] != identity.get("sha256"):
+        return (f"the server's {model!r} is checkpoint {root} (identity {served['sha256'][:16]}), not the oracle's "
+                f"(identity {str(identity.get('sha256'))[:16]})")
+    return None
+
+
+def measure(contexts: list[int], base: list[int], *, url: str | None, model: str | None, identity: dict,
+            steps: int = 256, reps: int = 3, gpu: str | None = None) -> dict:
+    """vLLM's bar at each context when a server and model are given and the server is this host's,
+    serving the oracle's checkpoint (`identity`); a context vLLM can't measure, and every context
+    otherwise, has no comparable bar."""
     if steps < MIN_STEPS:
         raise ValueError(f"steps must be at least {MIN_STEPS}, since one token gives no decode window")
     if reps < 1:
         raise ValueError("reps must be at least 1")
-    if not (url and model):
-        why = "no vLLM server was given"
-        return {"kind": "none", "why": why, "steps": steps,
+    common = {"gpu": gpu, "checkpoint_identity": identity.get("sha256"), "steps": steps}
+
+    def none(why: str, **extra) -> dict:
+        return {"kind": "none", "why": why, **extra, **common,
                 "contexts": [{"ctx": c, "tok_s": None, "why": why} for c in contexts]}
+
+    if not (url and model):
+        return none("no vLLM server was given")
+    problem = provenance_problem(url, model, identity)
+    if problem:
+        return none(problem, url=url, model=model)
     out = [vllm_context(url, model, base, c, steps, reps) for c in contexts]
-    bar = {"kind": "vllm", "url": url, "model": model, "steps": steps, "reps": reps, "contexts": out}
+    bar = {"kind": "vllm", "url": url, "model": model, "reps": reps, **common, "contexts": out}
     if all(c["tok_s"] is None for c in out):
         bar["kind"] = "none"
         bar["why"] = out[0]["why"] if out else "no bench contexts were given"
