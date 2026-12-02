@@ -1,9 +1,18 @@
 # sparkforge model-onboarding harness
 
 The Python half of `sparkforge onboard` (OpenSpec change `explore-model-onboarding-harness`). The Rust
-binary starts it: `sparkforge onboard <command> ...` runs `uv run --project <harness> python -m
-sparkforge_harness <command> ...`, or `$SPARKFORGE_PYTHON -m sparkforge_harness ...` when that variable
-names an interpreter (for a host whose CUDA build of torch lives in its own environment).
+binary starts it: `sparkforge onboard <command> ...` runs `uv run --project <harness> python -P -m
+sparkforge_harness <command> ...`, or `$SPARKFORGE_PYTHON -P -m sparkforge_harness ...` when that
+variable names an interpreter (Python 3.11 or later, for a host whose CUDA build of torch lives in its
+own environment). `-P` keeps the working directory off the import path, so running from a downloaded
+checkpoint directory can't import a `sparkforge_harness` package shipped in it; relative paths on the
+command line still resolve against the working directory.
+
+`uv run` keeps the environment in `<harness>/.venv`. When the harness is installed read-only (no
+`.venv`, and the directory not writable by the caller, as under a root-owned `/opt/sparkforge`), the
+binary points `UV_PROJECT_ENVIRONMENT` at `$XDG_CACHE_HOME/sparkforge/harness-env-<hash>` (or
+`~/.cache/...`) and passes `--locked`, so the first launch builds a per-user environment from the
+shipped `uv.lock`. A `UV_PROJECT_ENVIRONMENT` already set is left alone.
 
 The binary finds this directory from its own location, resolved through symlinks: the first of
 `<exe dir>/harness`, `<exe dir>/../harness` and `<exe dir>/../../harness` (the last covers a cargo build
@@ -21,15 +30,20 @@ Built so far:
   SHA-256 manifest in each directory.
   - The held-out prompts are never in this package. `--held-out-prompts` is a JSON array of strings in
     judge-controlled storage; the oracle refuses a file inside a sparkforge checkout, the installed
-    package, `--out` or `--judge-out`.
+    package, `--out` or `--judge-out`. It also refuses a held-out prompt whose token ids, after special
+    tokens and the `--max-tokens` cut, equal a fixed prompt's or are a prefix of one either way, since
+    agents can read the fixed references.
   - `--out` (agent-readable) gets the fixed set, the floor and a manifest that also records the
     checkpoint's identity (`provenance.py`). `--judge-out` (judge-only) gets the held-out token ids,
     references and their manifest; it must lie outside `--out` and must never be mounted where agents
     or candidates run.
   - Both are built in temporary directories and swapped in together only when the whole run succeeds;
-    if either swap fails, both previous bundles are restored. A directory is replaced only if it is
-    empty or an oracle bundle of the same kind whose files are all in its manifest, so a file the oracle
-    didn't write (a saved `speedbar.json`, say) stops the run instead of being deleted.
+    if either swap fails, both previous bundles are restored. If the process is killed between the two
+    swaps, the directories can hold different runs; `oracle.check_pair` refuses that pair, and the next
+    oracle run restores one run's pair from the `.<name>.old-*` backups before it starts. A directory is
+    replaced only if it is empty or an oracle bundle of the same kind holding only directories and the
+    regular files its manifest lists, so anything the oracle didn't write (a saved `speedbar.json`, a
+    symlink, a FIFO) stops the run instead of being deleted.
   - Modes are explicit: `--out` directories 0755 and files 0644, `--judge-out` 0700 and 0600.
   - A non-finite reference or floor stops the oracle.
 - `speedbar --oracle <out-dir> --out speedbar.json [--url URL --model NAME]`: vLLM's single-stream
@@ -37,9 +51,16 @@ Built so far:
   (127.0.0.1, ::1 or localhost, so it is this host's GPU) and the `root` its `/v1/models` entry gives for
   the model is a local checkpoint with the identity the oracle recorded. Otherwise, and at any context
   where vLLM gives no valid measurement (a failed or interrupted request, a completion shorter than
-  `--steps`, or no decode window), there is no comparable bar, and the result says why. The local GPU's
-  name (from `nvidia-smi`) is recorded. The planner's ceiling is never used as the bar, since it leaves
-  out launch gaps and other overhead.
+  `--steps`, a malformed stream event, or no decode window), there is no comparable bar, and the result
+  says why. The local GPU's name (from `nvidia-smi`) is recorded. The planner's ceiling is never used as
+  the bar, since it leaves out launch gaps and other overhead. `speedbar.json` is written to a temporary
+  file and renamed into place, so a failed write keeps the previous result.
+  - The checkpoint identity is a SHA-256 over every byte of every shard (plus config.json and the
+    index), so it costs one read of the weights per run.
+  - Two things the checks can't see, so they are the operator's to rule out: a server still holding
+    weights it loaded before its root path was switched to another checkpoint (restart vLLM after
+    changing what the path holds), and a loopback port that forwards to vLLM on another host mounting
+    the same checkpoint at the same path (start vLLM on this host).
 
 The agent loop, sandbox, budget proxy and ledger come later.
 

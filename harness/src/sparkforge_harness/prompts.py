@@ -50,7 +50,21 @@ def load_held_out(path: Path) -> list[str]:
 
 def tokenize_sets(tokenizer, max_tokens: int, held_out: list[str]) -> dict[str, list[list[int]]]:
     """Token ids for each set, each prompt cut to `max_tokens`. These ids are what every engine
-    sees, so the oracle, sparkforge and vLLM run on byte-identical input."""
+    sees, so the oracle, sparkforge and vLLM run on byte-identical input.
+
+    Distinct texts can still give overlapping inputs once special tokens are added and both are
+    cut: a held-out text that extends a fixed one becomes the same ids at a short `max_tokens`. A
+    held-out sequence equal to a fixed one, or a prefix of one either way, is refused, since a causal
+    model's reference for a prefix is the start of the longer sequence's reference, which agents can
+    read."""
     def ids(text: str) -> list[int]:
         return list(tokenizer(text, add_special_tokens=True)["input_ids"][:max_tokens])
-    return {"fixed": [ids(t) for t in FIXED], "held_out": [ids(t) for t in held_out]}
+    sets = {"fixed": [ids(t) for t in FIXED], "held_out": [ids(t) for t in held_out]}
+    for h, held in enumerate(sets["held_out"]):
+        for f, fixed in enumerate(sets["fixed"]):
+            n = min(len(held), len(fixed))
+            if held[:n] == fixed[:n]:
+                raise PromptError(f"held-out prompt {h} is {'the same as' if len(held) == len(fixed) else 'a prefix of, or extends,'} "
+                                  f"fixed prompt {f} after tokenizing and cutting to {max_tokens} tokens, so agents "
+                                  "would see its reference; make it differ within the first tokens")
+    return sets

@@ -423,3 +423,127 @@ def test_the_declared_transformers_minimum_matches_the_oracle_check():
     lo = re.search(r'"transformers>=([0-9.]+)"', pyproject).group(1)
     from sparkforge_harness.oracle import MIN_TRANSFORMERS
     assert tuple(int(x) for x in lo.split(".")[:2]) == MIN_TRANSFORMERS
+
+
+def test_a_fifo_in_a_bundle_stops_the_replacement_and_survives(tmp_path):
+    out = fake_bundle(tmp_path / "oracle", "fixed", "a")
+    os.mkfifo(out / "progress.fifo")  # a live consumer's pipe: not a regular file, not listed
+    with pytest.raises(OracleError, match="progress.fifo"):
+        check_outputs(out, tmp_path / "judge")
+    with pytest.raises(OracleError, match="progress.fifo"):
+        commit([(fake_bundle(tmp_path / "new", "fixed", "b"), out, "fixed")])
+    assert stat.S_ISFIFO((out / "progress.fifo").lstat().st_mode) and run_id(out) == "a"
+
+
+def test_a_symlink_at_a_listed_path_stops_the_replacement(tmp_path):
+    out = fake_bundle(tmp_path / "oracle", "fixed", "a")
+    (tmp_path / "elsewhere.json").write_text("{}")
+    (out / "prompts.json").unlink()
+    (out / "prompts.json").symlink_to(tmp_path / "elsewhere.json")
+    with pytest.raises(OracleError, match="prompts.json"):
+        check_outputs(out, tmp_path / "judge")
+
+
+class WordTokenizer:
+    """Whitespace words to stable ids, with a BOS id first, like a real tokenizer's special token."""
+    def __call__(self, text, add_special_tokens=True):
+        ids = [int(hashlib.sha256(w.encode()).hexdigest()[:6], 16) for w in text.split()]
+        return {"input_ids": ([1] if add_special_tokens else []) + ids}
+
+
+def test_a_held_out_prompt_that_matches_a_fixed_one_after_cutting_is_refused():
+    from sparkforge_harness.prompts import tokenize_sets
+    extended = FIXED[0] + " Then the fog lifted and he went to bed."  # a different string ...
+    with pytest.raises(PromptError, match="fixed prompt 0"):
+        tokenize_sets(WordTokenizer(), 16, [extended])  # ... but the same first 16 ids
+    with pytest.raises(PromptError, match="fixed prompt 1"):
+        tokenize_sets(WordTokenizer(), 4096, [" ".join(FIXED[1].split()[:5])])  # a prefix of a fixed prompt
+    sets = tokenize_sets(WordTokenizer(), 16, TEST_HELD_OUT)
+    assert len(sets["held_out"]) == len(TEST_HELD_OUT)
+
+
+def test_the_oracle_refuses_a_held_out_prompt_that_cuts_to_a_fixed_one(tmp_path):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    out, judge = tmp_path / "oracle", tmp_path / "judge"
+    held = held_out_file(tmp_path, [FIXED[0] + " Then the fog lifted."])
+    with pytest.raises(OracleError, match="fixed prompt 0"):
+        run_oracle(model, out, judge, held, max_tokens=16)
+    assert not out.exists() and not judge.exists() and no_staging_left(tmp_path)
+
+
+KILL_DURING_COMMIT = r'''
+import os, signal, sys
+from pathlib import Path
+import sparkforge_harness.oracle as oracle
+point = sys.argv[1]
+judge, out, sj, so = map(Path, sys.argv[2:6])
+real_move, real_rmtree = oracle._move, oracle.shutil.rmtree
+
+def move(src, dst):
+    if point != "after_moves" and src.name.startswith(point):
+        os.kill(os.getpid(), signal.SIGKILL)
+    real_move(src, dst)
+
+def rmtree(p, *a, **k):
+    if point == "after_moves":
+        os.kill(os.getpid(), signal.SIGKILL)
+    real_rmtree(p, *a, **k)
+
+oracle._move = move
+oracle.shutil.rmtree = rmtree
+oracle.commit([(sj, judge, "held_out"), (so, out, "fixed")])
+'''
+
+
+@pytest.mark.parametrize("point,after_kill,recovered", [
+    (".judge.tmp-", "judge missing", "a"),   # killed before the new judge bundle went in
+    ("oracle", "mixed", "a"),                # new judge bundle in, old fixed bundle not yet moved aside
+    (".oracle.tmp-", "fixed missing", "a"),  # killed before the new fixed bundle went in
+    ("after_moves", "both new", "b"),        # both in, the old ones not yet deleted
+])
+def test_a_publication_killed_part_way_is_recovered_to_one_run(tmp_path, point, after_kill, recovered):
+    out, judge = fake_bundle(tmp_path / "oracle", "fixed", "a"), fake_bundle(tmp_path / "judge", "held_out", "a")
+    old = snapshot(out, judge)
+    new_out = fake_bundle(tmp_path / ".oracle.tmp-1", "fixed", "b")
+    new_judge = fake_bundle(tmp_path / ".judge.tmp-1", "held_out", "b")
+    p = subprocess.run([os.sys.executable, "-c", KILL_DURING_COMMIT, point, str(judge), str(out), str(new_judge),
+                        str(new_out)], env={**os.environ, "PYTHONPATH": str(HARNESS / "src")}, capture_output=True)
+    assert p.returncode == -9, p.stderr.decode()
+    state = {"judge missing": lambda: not judge.exists() and run_id(out) == "a",
+             "mixed": lambda: run_id(judge) == "b" and run_id(out) == "a",
+             "fixed missing": lambda: run_id(judge) == "b" and not out.exists(),
+             "both new": lambda: run_id(judge) == run_id(out) == "b"}[after_kill]
+    assert state()
+    if after_kill != "both new":
+        with pytest.raises(OracleError):
+            oracle.check_pair(out, judge)  # a reader refuses the pair until recovery
+
+    oracle.recover([(judge, "held_out"), (out, "fixed")])
+    assert oracle.check_pair(out, judge) == recovered
+    if recovered == "a":
+        assert snapshot(out, judge) == old
+    assert not any(q.name.startswith((".oracle.old-", ".judge.old-")) for q in tmp_path.iterdir())
+    assert oracle.recover([(judge, "held_out"), (out, "fixed")]) == []  # nothing left to do
+
+
+def test_recovery_never_touches_a_backup_that_isnt_a_bundle(tmp_path):
+    out, judge = fake_bundle(tmp_path / "oracle", "fixed", "a"), fake_bundle(tmp_path / "judge", "held_out", "a")
+    stray = tmp_path / ".oracle.old-mine"
+    stray.mkdir()
+    (stray / "notes.txt").write_text("keep me")
+    assert oracle.recover([(judge, "held_out"), (out, "fixed")]) == []
+    assert (stray / "notes.txt").read_text() == "keep me"
+
+
+def test_the_next_oracle_run_recovers_a_killed_publication(tmp_path):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    out, judge, held = tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path)
+    run_oracle(model, out, judge, held, max_tokens=16)
+    # The state a kill between the two renames leaves: judge moved aside, nothing put in its place.
+    aside = tmp_path / ".judge.old-killed"
+    aside.mkdir()
+    judge.rename(aside / "bundle")
+    manifest = run_oracle(model, out, judge, held, max_tokens=8)
+    assert oracle.check_pair(out, judge) == manifest["run"] and no_staging_left(tmp_path)

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use sparkforge::{codegen, config::{ModelSpec, WeightFormat}, plan, target::GB10};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "sparkforge", about = "Model-specialized kernels for DGX Spark (GB10/SM121)")]
@@ -588,12 +588,41 @@ fn harness_dir() -> Result<PathBuf> {
         exe.display(), candidates.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ")))
 }
 
+/// Whether this process may create entries in `dir` (access(2) with W_OK, for the real user).
+fn writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+}
+
+/// Where `uv run` keeps the harness environment when the harness directory has none and can't
+/// take one (an install under a root-owned prefix): a per-user cache directory named after the
+/// harness path, so two installs don't share an environment.
+fn user_harness_env(dir: &Path) -> Result<PathBuf> {
+    use sha2::Digest;
+    let cache = match std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        Some(c) => PathBuf::from(c),
+        None => PathBuf::from(std::env::var_os("HOME").filter(|v| !v.is_empty()).ok_or_else(|| anyhow::anyhow!(
+            "{} isn't writable and neither XDG_CACHE_HOME nor HOME is set, so there is nowhere to put the harness \
+             environment; set UV_PROJECT_ENVIRONMENT", dir.display()))?).join(".cache"),
+    };
+    let key = sha2::Sha256::digest(dir.as_os_str().as_encoded_bytes());
+    let key: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+    Ok(cache.join("sparkforge").join(format!("harness-env-{key}")))
+}
+
 /// Runs the harness package and returns its exit code. With $SPARKFORGE_PYTHON set, that
 /// interpreter runs it from source (for a host whose CUDA build of torch lives in its own
 /// environment); otherwise `uv run` builds the package's environment.
+///
+/// Python runs with `-P`, so the working directory isn't put on the import path: run from a
+/// downloaded checkpoint directory, a `sparkforge_harness` package in it can't replace this one.
+/// The working directory itself is unchanged, so relative paths on the command line keep their
+/// meaning.
 fn onboard(args: &[String]) -> Result<i32> {
     use anyhow::Context;
     let dir = harness_dir()?;
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
     let mut cmd = match std::env::var_os("SPARKFORGE_PYTHON") {
         Some(py) => {
             let mut c = std::process::Command::new(py);
@@ -602,11 +631,19 @@ fn onboard(args: &[String]) -> Result<i32> {
         }
         None => {
             let mut c = std::process::Command::new("uv");
-            c.arg("run").arg("--quiet").arg("--project").arg(&dir).arg("python");
+            c.arg("run").arg("--quiet").arg("--project").arg(&dir);
+            // uv puts the environment in <harness>/.venv. A read-only install (no .venv, and the
+            // directory not writable) gets one in the user's cache instead, built from uv.lock as
+            // shipped (`--locked`: the lock can't be rewritten there either). An environment the
+            // caller chose with UV_PROJECT_ENVIRONMENT is left alone.
+            if std::env::var_os("UV_PROJECT_ENVIRONMENT").is_none() && !dir.join(".venv").exists() && !writable(&dir) {
+                c.env("UV_PROJECT_ENVIRONMENT", user_harness_env(&dir)?).arg("--locked");
+            }
+            c.arg("python");
             c
         }
     };
-    let status = cmd.arg("-m").arg("sparkforge_harness").args(args).status()
+    let status = cmd.arg("-P").arg("-m").arg("sparkforge_harness").args(args).status()
         .context("starting the harness: install uv (https://docs.astral.sh/uv/) or set SPARKFORGE_PYTHON")?;
     Ok(status.code().unwrap_or(1))
 }

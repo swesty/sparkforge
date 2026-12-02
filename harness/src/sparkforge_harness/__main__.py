@@ -78,8 +78,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         bar = measure(a.contexts, base, url=a.url, model=a.model, identity=identity, steps=a.steps, reps=a.reps,
                       gpu=local_gpu())
-        a.out.parent.mkdir(parents=True, exist_ok=True)
-        a.out.write_text(json.dumps(bar, indent=2, allow_nan=False) + "\n")
+        from .files import publish_text
+        try:
+            publish_text(a.out, json.dumps(bar, indent=2, allow_nan=False) + "\n")
+        except OSError as e:
+            print(f"speedbar: couldn't write {a.out} ({e}); any previous result there is unchanged", file=sys.stderr)
+            return 2
         print(f"speedbar ({bar['kind']}): " + ", ".join(
             f"ctx {c['ctx']} {c['tok_s']:.2f} tok/s" if c["tok_s"] is not None else f"ctx {c['ctx']} no comparable bar"
             for c in bar["contexts"]))

@@ -52,6 +52,7 @@ class FakeVllm(BaseHTTPRequestHandler):
     truncate_over = None
     served = "m"
     root = None
+    null_over = None
 
     def do_GET(self):
         body = json.dumps({"object": "list", "data": [{"id": FakeVllm.served, "object": "model",
@@ -95,6 +96,8 @@ class FakeVllm(BaseHTTPRequestHandler):
             chunks = [[i] for i in range(n)]
         if FakeVllm.mode == "garbage":
             self.wfile.write(b"data: {not json\n\n")
+        if FakeVllm.null_over is not None and len(body["prompt"]) > FakeVllm.null_over:
+            self.wfile.write(b"data: null\n\n")  # JSON, but not an event object
         for ids in chunks:
             self.wfile.write(f"data: {json.dumps({'choices': [{'text': 'x', 'token_ids': ids}]})}\n\n".encode())
             self.wfile.flush()
@@ -114,6 +117,7 @@ class FakeVllm(BaseHTTPRequestHandler):
 def server(ckpt):
     FakeVllm.bodies, FakeVllm.status, FakeVllm.mode, FakeVllm.max_len = [], 200, "ok", None
     FakeVllm.truncate_over, FakeVllm.served, FakeVllm.root = None, "m", str(ckpt[0])
+    FakeVllm.null_over = None
     srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeVllm)
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     yield f"http://127.0.0.1:{srv.server_address[1]}"
@@ -275,3 +279,63 @@ def test_the_cli_rejects_settings_that_cant_measure(tmp_path, args):
     with pytest.raises(SystemExit) as e:
         main(["speedbar", "--oracle", str(tmp_path), "--out", str(tmp_path / "o.json"), *args])
     assert e.value.code == 2
+
+
+def test_a_malformed_event_fails_only_its_context(server, tmp_path, monkeypatch, ckpt):
+    FakeVllm.null_over = 4096  # the 4K run completes; the 32K stream carries `data: null`
+    monkeypatch.setattr(speedbar, "local_gpu", lambda: "NVIDIA GB10")
+    out = tmp_path / "speedbar.json"
+    assert main(["speedbar", "--oracle", str(oracle_dir(tmp_path, ckpt[1])), "--out", str(out), "--url", server,
+                 "--model", "m", "--steps", "4", "--reps", "1"]) == 0
+    short, long = json.loads(out.read_text())["contexts"]
+    assert short["ctx"] == 4096 and short["tok_s"] > 0
+    assert long["ctx"] == 32768 and long["tok_s"] is None and "malformed event" in long["why"]
+
+
+@pytest.mark.parametrize("event", [b"null", b"[1, 2]", b'"text"', b'{"choices": "x"}', b'{"choices": [null]}',
+                                   b'{"choices": [{"token_ids": 3}]}', b'{"usage": 5}'])
+def test_each_malformed_event_shape_is_named(event):
+    import json as j
+    assert speedbar.event_problem(j.loads(event)) is not None
+    assert speedbar.event_problem({"choices": [{"text": "x", "token_ids": [1]}], "usage": None}) is None
+
+
+def test_a_failed_write_keeps_the_previous_speedbar(tmp_path, monkeypatch, no_subprocess, ckpt, capsys):
+    import os
+    out = tmp_path / "speedbar.json"
+    out.write_text('{"kind": "vllm", "previous": true}\n')
+    out.chmod(0o640)
+
+    def full_disk(fd):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(os, "fsync", full_disk)
+    assert main(["speedbar", "--oracle", str(oracle_dir(tmp_path, ckpt[1])), "--out", str(out)]) == 2
+    assert out.read_text() == '{"kind": "vllm", "previous": true}\n'
+    assert "No space left" in capsys.readouterr().err
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["ckpt-a", "oracle", "speedbar.json"]
+    monkeypatch.undo()
+    assert main(["speedbar", "--oracle", str(oracle_dir_again(tmp_path, ckpt[1])), "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["kind"] == "none" and (out.stat().st_mode & 0o777) == 0o640
+
+
+def oracle_dir_again(tmp_path, identity):
+    import shutil
+    shutil.rmtree(tmp_path / "oracle")
+    return oracle_dir(tmp_path, identity)
+
+
+def test_the_identity_covers_every_weight_byte(tmp_path):
+    """Two shards with the same config, header, size and first and last MiB, differing in one byte
+    in the middle, as a localized tensor edit would."""
+    def shard_ckpt(d, middle: int):
+        d.mkdir()
+        (d / "config.json").write_text('{"model_type": "llama"}')
+        n = 3 << 20
+        header = json.dumps({"w": {"dtype": "U8", "shape": [n], "data_offsets": [0, n]}}).encode()
+        data = bytearray(n)
+        data[n // 2] = middle
+        (d / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + bytes(data))
+        return d
+    a, b = shard_ckpt(tmp_path / "a", 0), shard_ckpt(tmp_path / "b", 1)
+    assert checkpoint_identity(a)["sha256"] != checkpoint_identity(b)["sha256"]
+    assert checkpoint_identity(a)["scheme"] == "sha256-full/1"

@@ -25,18 +25,24 @@ package. The fixed manifest records the checkpoint's identity (`provenance`), wh
 checks against the server it measures.
 
 Each directory is built in a temporary sibling and both are swapped in together only after the
-whole run succeeds; if either swap fails, both previous bundles are put back. A directory is
-replaced only when it is empty or an oracle bundle of the same kind holding exactly the files its
-manifest lists, so nothing the oracle didn't write is deleted. Published modes are explicit: the
-fixed bundle is world-readable (directories 0755, files 0644), the judge bundle owner-only (0700,
-0600).
+whole run succeeds; if either swap fails, both previous bundles are put back. A process killed
+between the swaps can't roll back, so it can leave the two directories from different runs (each
+manifest carries the run id): `check_pair` refuses such a pair for any reader of both, and the next
+oracle run's `recover` puts one run's pair back from the backups the swap leaves. A directory is
+replaced only when it is empty or an oracle bundle of the same kind holding only directories and
+exactly the regular files its manifest lists, so nothing the oracle didn't write (another file, a
+symlink, a FIFO or socket) is deleted. Published modes are explicit: the fixed bundle is
+world-readable (directories 0755, files 0644), the judge bundle owner-only (0700, 0600).
 """
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import platform
 import shutil
+import stat
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -208,7 +214,16 @@ def check_bundle(d: Path, kind: str) -> None:
             or not isinstance(manifest.get("files"), dict)):
         raise OracleError(f"{d}/manifest.json isn't a {FORMAT} manifest of the {kind} set, so the oracle won't "
                           "replace that directory")
-    live = {str(p.relative_to(d)) for p in d.rglob("*") if (p.is_file() or p.is_symlink()) and p != d / "manifest.json"}
+    # The oracle writes only directories and regular files. Anything else (a symlink, a FIFO, a
+    # socket, a device), listed or not, isn't the oracle's and would be deleted with the directory.
+    entries = list(d.rglob("*"))
+    special = sorted(str(p.relative_to(d)) for p in entries
+                     if p.is_symlink() or not (stat.S_ISDIR(p.lstat().st_mode) or stat.S_ISREG(p.lstat().st_mode)))
+    if special:
+        raise OracleError(f"{d} holds entries that aren't regular files or directories ({', '.join(special)}), which "
+                          "the oracle never writes; move them out before rerunning the oracle, which replaces the "
+                          "whole directory")
+    live = {str(p.relative_to(d)) for p in entries if stat.S_ISREG(p.lstat().st_mode) and p != d / "manifest.json"}
     extra = sorted(live - set(manifest["files"]))
     if extra:
         raise OracleError(f"{d} holds files its oracle manifest doesn't list ({', '.join(extra)}); move them out "
@@ -280,6 +295,93 @@ def commit(pairs: list[tuple[Path, Path, str]]) -> None:
         shutil.rmtree(aside)
 
 
+def bundle_run(d: Path, kind: str) -> str | None:
+    """The run id of the oracle bundle of `kind` at `d`, or None when `d` isn't one. Bundles move by
+    rename, so one with a manifest is whole."""
+    if d.is_symlink() or not d.is_dir():
+        return None
+    try:
+        m = json.loads((d / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(m, dict) or m.get("format") != FORMAT or m.get("set") != kind
+            or not isinstance(m.get("run"), str) or not isinstance(m.get("files"), dict)):
+        return None
+    return m["run"]
+
+
+def check_pair(out: Path, judge_out: Path) -> str:
+    """The run id both published bundles share. A reader that uses both (the judge) calls this
+    first: a pair from different runs, left by a publication that was killed part way, is refused
+    until the next oracle run recovers it."""
+    a, b = bundle_run(out, "fixed"), bundle_run(judge_out, "held_out")
+    if a is None or b is None:
+        raise OracleError(f"{out if a is None else judge_out} isn't a published oracle bundle; run the oracle")
+    if a != b:
+        raise OracleError(f"{out} (run {a}) and {judge_out} (run {b}) come from different oracle runs, as a killed "
+                          "publication leaves them; rerun the oracle, which recovers or rebuilds the pair")
+    return a
+
+
+def _asides(dest: Path) -> list[Path]:
+    """The backups `commit` makes beside `dest` (`.<name>.old-*`), oldest name first."""
+    return sorted(p for p in dest.parent.glob(f".{glob.escape(dest.name)}.old-*") if p.is_dir() and not p.is_symlink())
+
+
+def recover(pairs: list[tuple[Path, str]]) -> list[str]:
+    """Settles a publication that `commit` didn't finish because the process was killed (a crash or
+    SIGKILL skips its rollback). `commit` moves each old bundle to a `.<name>.old-*/bundle` backup
+    before putting the new one in place, so a killed run leaves backups, and maybe a pair from two
+    runs. If the destinations already share a run, the backups are stale and are deleted. Otherwise
+    the newest run that every destination can be given, from its current bundle or a backup, is put
+    back in place. A backup that isn't an oracle bundle of the right kind is never touched. Returns
+    what was done, for the caller to print."""
+    did: list[str] = []
+    sides = []
+    for dest, kind in pairs:
+        backups = []
+        for aside in _asides(dest):
+            if not any(aside.iterdir()):
+                aside.rmdir()  # made by mkdtemp, killed before the rename into it
+                continue
+            run_id = bundle_run(aside / "bundle", kind)
+            if run_id is not None and [p.name for p in aside.iterdir()] == ["bundle"]:
+                backups.append((aside, run_id))
+        sides.append((dest, kind, bundle_run(dest, kind), backups))
+    if not any(backups for *_, backups in sides):
+        return did
+    current = {cur for _, _, cur, _ in sides}
+    if len(current) == 1 and None not in current:
+        target = current.pop()
+    else:
+        common = set.intersection(*({cur} | {r for _, r in backups} for _, _, cur, backups in sides)) - {None}
+        if not common:
+            return [f"a killed publication left backups beside {', '.join(str(d) for d, *_ in sides)} with no pair from "
+                    "one run to restore; this run rebuilds both and leaves the backups in place"]
+        # Prefer a run some destination already holds (the latest publication), else the newest backup.
+        held = [cur for _, _, cur, _ in sides if cur in common]
+        target = held[0] if held else max(common, key=lambda r: max(
+            a.stat().st_mtime for _, _, _, b in sides for a, rr in b if rr == r))
+    for dest, kind, cur, backups in sides:
+        if cur != target:
+            if dest.exists() or dest.is_symlink():
+                if cur is None:
+                    raise OracleError(f"recovering a killed publication would replace {dest}, which isn't an oracle "
+                                      f"bundle of the {kind} set; move it out of the way")
+                aside = Path(tempfile.mkdtemp(prefix=f".{dest.name}.old-", dir=dest.parent))
+                _move(dest, aside / "bundle")
+                backups.append((aside, cur))
+            src = next(a for a, r in backups if r == target)
+            _move(src / "bundle", dest)
+            src.rmdir()
+            backups = [(a, r) for a, r in backups if a != src]
+            did.append(f"restored {dest} to run {target} from a killed publication")
+        for aside, _ in backups:
+            shutil.rmtree(aside)
+            did.append(f"removed the stale backup {aside}")
+    return did
+
+
 def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow_remote_code: bool = False,
         max_tokens: int = 512, device: str = "auto") -> dict:
     """Records the reference and the floor for one checkpoint: the fixed set into `out`, the
@@ -293,6 +395,8 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
     check_transformers(transformers.__version__)
     check_checkpoint(ckpt, allow_remote_code)
     check_outputs(out, judge_out)
+    for line in recover([(judge_out, "held_out"), (out, "fixed")]):
+        print(f"oracle: {line}", file=sys.stderr)
     check_held_out_path(held_out_prompts, out, judge_out)
     try:
         held_out = load_held_out(held_out_prompts)
@@ -303,7 +407,10 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
         so = staged["out"] = stage(out)
         sj = staged["judge"] = stage(judge_out)
         tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False)
-        sets = tokenize_sets(tok, max_tokens, held_out)
+        try:
+            sets = tokenize_sets(tok, max_tokens, held_out)
+        except PromptError as e:
+            raise OracleError(str(e)) from e
         (so / "prompts.json").write_text(json.dumps({"fixed": sets["fixed"]}) + "\n")
         (sj / "prompts.json").write_text(json.dumps({"held_out": sets["held_out"]}) + "\n")
         try:

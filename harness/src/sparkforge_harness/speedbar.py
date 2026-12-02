@@ -8,6 +8,16 @@ checkpoint: the server must be on loopback (127.0.0.1, ::1 or localhost), and th
 the one the oracle recorded. Otherwise, and at any context where vLLM can't give a valid
 measurement (a failed or interrupted request, or a stream that doesn't hold a full-length decode),
 there is no comparable bar, and the result says why. The local GPU's name is recorded either way.
+
+What these checks can't show, since they see only the server's answers and the files on this host:
+- that the server still holds the weights now at its root path: a server started on checkpoint A
+  keeps serving A after the path is switched to B, and the files then match B's oracle. Restart
+  vLLM after changing what its path holds.
+- that a loopback port is vLLM on this host and not a forward (ssh -L, a proxy) to another host that
+  mounts the same checkpoint at the same path. Measure with vLLM started on this host.
+Telling either apart needs the serving process itself (its start time, its listening socket), which
+a containerised vLLM behind a published port doesn't expose to the host, so both stay the
+operator's responsibility.
 The planner's byte ceiling is never used as the bar: it leaves out launch gaps and other overhead,
 so a candidate could miss it even at full modelled bandwidth ("Without vLLM support there is no
 comparable speed bar").
@@ -67,6 +77,26 @@ def decode_rate(chunk_times: list[float], chunk_tokens: list[int | None], comple
     return (completion_tokens - first) / window if window > 0 else None
 
 
+def event_problem(obj) -> str | None:
+    """What's wrong with the shape of one parsed stream event, or None when `complete` can read it:
+    an object whose `usage`, if present, is an object or null, and whose `choices`, if present, is a
+    list of objects, each with `token_ids` a list or null. Anything else (a JSON null, a list, a
+    string) is a malformed event, so that context has no measurement instead of the run stopping."""
+    if not isinstance(obj, dict):
+        return f"a JSON {type(obj).__name__}, not an object"
+    if obj.get("usage") is not None and not isinstance(obj["usage"], dict):
+        return "usage isn't an object"
+    choices = obj.get("choices")
+    if choices is not None and not isinstance(choices, list):
+        return "choices isn't a list"
+    for ch in choices or []:
+        if not isinstance(ch, dict):
+            return "a choice isn't an object"
+        if ch.get("token_ids") is not None and not isinstance(ch["token_ids"], list):
+            return "token_ids isn't a list"
+    return None
+
+
 def complete(url: str, model: str, prompt: list[int], steps: int, timeout: float = 7200) -> dict:
     """One streamed greedy completion. Returns its chunk times, token count and decode tok/s, or
     {"error": ...} when the run isn't a valid `steps`-token measurement: a failed request, a stream
@@ -91,8 +121,11 @@ def complete(url: str, model: str, prompt: list[int], steps: int, timeout: float
                 obj = json.loads(line[5:])
             except ValueError as e:
                 return {"error": f"the stream has a chunk that isn't JSON: {e}"}
+            problem = event_problem(obj)
+            if problem:
+                return {"error": f"the stream has a malformed event ({problem}): {line[5:].strip()[:120]!r}"}
             usage = obj.get("usage") or usage
-            for ch in obj.get("choices", []):
+            for ch in obj.get("choices") or []:
                 ids = ch.get("token_ids")
                 if ch.get("text") or ids:
                     times.append(time.perf_counter() - t0)

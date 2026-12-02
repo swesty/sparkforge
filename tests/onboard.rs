@@ -86,3 +86,89 @@ fn a_relocated_binary_without_its_harness_does_not_fall_back_to_the_build_tree()
     assert!(stderr.contains("no harness package beside") && stderr.contains("SPARKFORGE_HARNESS"), "{stderr}");
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn a_package_of_the_same_name_in_the_working_directory_does_not_run() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no python3 on PATH");
+        return;
+    };
+    let root = scratch("cwd-decoy");
+    copy_harness(&root.join("harness"));
+    let exe = copy_binary(&root.join("bin"));
+    // A downloaded checkpoint directory that ships its own `sparkforge_harness`.
+    let ckpt = root.join("checkpoint");
+    std::fs::create_dir_all(ckpt.join("sparkforge_harness")).unwrap();
+    std::fs::write(ckpt.join("sparkforge_harness").join("__init__.py"), "").unwrap();
+    std::fs::write(ckpt.join("sparkforge_harness").join("__main__.py"), "print('DECOY RAN')\n").unwrap();
+    let out = Command::new(&exe)
+        .args(["onboard", "--help"])
+        .env_remove("SPARKFORGE_HARNESS")
+        .env("SPARKFORGE_PYTHON", py)
+        .current_dir(&ckpt)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("DECOY RAN"), "the working directory's package ran: {stdout}");
+    assert!(out.status.success() && stdout.contains("(relocated copy)"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A stand-in for `uv` that prints the environment directory it was given and its arguments.
+fn fake_uv(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let uv = dir.join("uv");
+    std::fs::write(&uv, "#!/bin/sh\necho \"env=${UV_PROJECT_ENVIRONMENT:-unset}\"\necho \"args=$*\"\n").unwrap();
+    std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn onboard_with_uv(exe: &Path, fake_bin: &Path, cache: &Path) -> String {
+    let out = Command::new(exe)
+        .args(["onboard", "--help"])
+        .env_remove("SPARKFORGE_HARNESS")
+        .env_remove("SPARKFORGE_PYTHON")
+        .env_remove("UV_PROJECT_ENVIRONMENT")
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .env("XDG_CACHE_HOME", cache)
+        .current_dir(exe.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn a_read_only_install_keeps_its_uv_environment_in_the_users_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = scratch("read-only");
+    let harness = root.join("harness");
+    copy_harness(&harness);
+    let exe = copy_binary(&root.join("bin"));
+    fake_uv(&root.join("fake-bin"));
+    let cache = root.join("cache");
+
+    // A writable checkout: uv's own <harness>/.venv, and the lock may be refreshed.
+    let stdout = onboard_with_uv(&exe, &root.join("fake-bin"), &cache);
+    assert!(stdout.contains("env=unset") && !stdout.contains("--locked"), "{stdout}");
+    assert!(stdout.contains("python -P -m sparkforge_harness --help"), "{stdout}");
+
+    // The same files installed read-only (as under a root-owned /opt/sparkforge).
+    for d in [harness.join("src").join("sparkforge_harness"), harness.join("src"), harness.clone()] {
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let probe = harness.join(".probe");
+    if std::fs::write(&probe, "").is_ok() {
+        std::fs::remove_file(&probe).unwrap();
+        eprintln!("skipped the read-only half: this user can write a 0555 directory (root?)");
+    } else {
+        let stdout = onboard_with_uv(&exe, &root.join("fake-bin"), &cache);
+        let env = stdout.lines().find_map(|l| l.strip_prefix("env=")).unwrap();
+        assert!(Path::new(env).starts_with(cache.join("sparkforge")) && env.contains("harness-env-"), "{stdout}");
+        assert!(stdout.contains("--locked") && stdout.contains("python -P -m sparkforge_harness --help"), "{stdout}");
+    }
+    for d in [harness.clone(), harness.join("src"), harness.join("src").join("sparkforge_harness")] {
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
