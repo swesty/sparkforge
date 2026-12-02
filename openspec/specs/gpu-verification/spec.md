@@ -583,6 +583,18 @@ After all checks run, `verify` SHALL add a failing row for each kernel with mani
 - **WHEN** code finishes `verify`'s rows while a shared-row case is still open
 - **THEN** it does not compile: the open case borrows the rows that finishing consumes
 
+#### Scenario: A case is forgotten instead of dropped
+- **WHEN** one decode attention case pushes its row, and a later case launches only `attn_decode_split` and is passed to `std::mem::forget`
+- **THEN** finishing the rows stops with a panic instead of returning a table where the earlier row covers both kernels
+
+#### Scenario: A launch's closure opens or ends a case
+- **WHEN** a launch starts outside any case, or its closure opens a case or ends one before returning
+- **THEN** the launch counts for no case, so a case that needed it gets failing rows
+
+#### Scenario: A launch closure returns Ok without launching
+- **WHEN** a launch closure returns `Ok` without launching the function it was given
+- **THEN** the launch is still recorded: `verify` trusts its own launch closures, each of which builds its launch from that function
+
 #### Scenario: Cases, launches and rows are one accumulator
 - **WHEN** one decode attention case pushes its row and a later case ends without its row
 - **THEN** the table `verify` returns has the later case's failing rows, since there is no second launch log for them to be queued on
