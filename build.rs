@@ -12,9 +12,13 @@ fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
     println!("cargo:rerun-if-env-changed=SPARKFORGE_SOURCE_COMMIT");
     println!("cargo:rerun-if-env-changed=SPARKFORGE_SOURCE_DIRTY");
-    // Only paths that exist: Cargo treats a missing watched path as changed, which would rerun this
-    // script on every build. So a marker added later, with no other change, is not noticed until
-    // the sources or Git state change; spark-sync.sh writes it before each build.
+    // Only paths that exist: Cargo treats a missing watched path as changed, so watching the marker
+    // before it exists reruns this script and recompiles the crate on every build, and so does
+    // watching the package directory (Cargo scans it recursively, `target/` included). A marker
+    // added by hand after a build without one is therefore not noticed until the sources or Git
+    // state change; the build without a source warns how to fix that. spark-sync.sh never makes
+    // that case: it refuses a directory that exists without a marker, writes the marker before
+    // the first build, and rewrites it (a watched change) on every sync.
     let watch = |p: &Path| if p.exists() { println!("cargo:rerun-if-changed={}", p.display()) };
     // What the dirty flag describes (the sources compiled in), and the marker.
     for p in ["build.rs", "Cargo.toml", "Cargo.lock", "src", ".sparkforge-owner"] {
@@ -47,6 +51,7 @@ fn main() {
         let dirty = field("dirty_files:").and_then(|n| n.parse::<u64>().ok()).map(|n| n > 0);
         (field("commit:"), dirty, "spark-sync")
     } else {
+        println!("cargo:warning=no source revision: set SPARKFORGE_SOURCE_COMMIT, build from a Git checkout, or sync with spark-sync.sh; a .sparkforge-owner added later needs `cargo clean -p sparkforge`");
         (None, None, "none")
     };
     println!("cargo:rustc-env=SPARKFORGE_COMMIT={}", commit.unwrap_or_default());
