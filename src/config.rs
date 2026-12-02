@@ -338,8 +338,14 @@ pub(crate) const QUANT_CONFLICT: &str =
 pub(crate) const DENSE_MIXED_UNSUPPORTED: &str =
     "modelopt MIXED_PRECISION is supported only for qwen4_exp (Qwen3.8 Flash Next) so far; dense planning does not read per-module formats yet. Pass --format to override";
 
-pub(crate) fn kv_heads_error(heads: u32, kv_heads: u32) -> Option<String> {
-    (kv_heads == 0 || !heads.is_multiple_of(kv_heads)).then(|| format!("heads ({heads}) not divisible by kv_heads ({kv_heads})"))
+/// The head-count rejection, with the key it names. Zero heads divides evenly by any KV count, so
+/// it is refused first: every derived dimension divides by it.
+pub(crate) fn heads_error(heads: u32, kv_heads: u32) -> Option<(&'static str, String)> {
+    if heads == 0 {
+        return Some(("num_attention_heads", "num_attention_heads must be positive, got 0".into()));
+    }
+    (kv_heads == 0 || !heads.is_multiple_of(kv_heads))
+        .then(|| ("num_key_value_heads", format!("heads ({heads}) not divisible by kv_heads ({kv_heads})")))
 }
 
 pub(crate) fn partial_rotary_error(f: f64) -> String {
@@ -360,38 +366,98 @@ pub(crate) fn layer_kind(t: &str) -> Result<LayerKind> {
     }
 }
 
+/// One step of a path into config.json: an object key or an array index. Paths stay structured so
+/// a key holding a literal `.` (`"vendor.mode"`) is never taken for a nested one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Seg {
+    Key(String),
+    Index(usize),
+}
+
+/// What one reader's walk over a config body skipped, and its error if the walk stopped early (a
+/// type mismatch ends it, so `paths` may then miss keys it never reached).
+pub(crate) struct Skipped {
+    pub paths: BTreeSet<Vec<Seg>>,
+    pub err: Option<String>,
+}
+
 /// The keys of a flattened config body (see [`text_config`]) that each reader skips: first the
 /// fields every model goes through (`RawConfig`), then the `qwen4_exp` hybrid fields
-/// (`RawHybrid`). Paths are dotted (`mtp.hybrid`). The second element is the dense reader's
-/// error, if it stopped early (a type mismatch ends the walk, so its set may be incomplete).
-pub(crate) fn ignored_paths(body: &serde_json::Value) -> ((BTreeSet<String>, Option<String>), BTreeSet<String>) {
-    fn walk(p: &serde_ignored::Path) -> String {
+/// (`RawHybrid`).
+pub(crate) fn ignored_paths(body: &serde_json::Value) -> (Skipped, Skipped) {
+    fn walk(p: &serde_ignored::Path, out: &mut Vec<Seg>) {
         use serde_ignored::Path;
         match p {
-            Path::Root => String::new(),
-            Path::Seq { parent, index } => format!("{}[{index}]", walk(parent)),
-            Path::Map { parent, key } => match walk(parent) {
-                s if s.is_empty() => key.clone(),
-                s => format!("{s}.{key}"),
-            },
+            Path::Root => {}
+            Path::Seq { parent, index } => { walk(parent, out); out.push(Seg::Index(*index)); }
+            Path::Map { parent, key } => { walk(parent, out); out.push(Seg::Key(key.clone())); }
             // `Option` and newtype wrappers add a level that is not a key in the JSON.
-            Path::Some { parent } | Path::NewtypeStruct { parent } | Path::NewtypeVariant { parent } => walk(parent),
+            Path::Some { parent } | Path::NewtypeStruct { parent } | Path::NewtypeVariant { parent } => walk(parent, out),
         }
     }
-    let mut dense = BTreeSet::new();
-    let err = serde_ignored::deserialize::<_, _, RawConfig>(body, |p| { dense.insert(walk(&p)); })
-        .err().map(|e| e.to_string());
-    let mut hybrid = BTreeSet::new();
-    // Every RawHybrid field is optional, so this walk only fails on a type mismatch.
-    let _ = serde_ignored::deserialize::<_, _, RawHybrid>(body, |p| { hybrid.insert(walk(&p)); });
-    ((dense, err), hybrid)
+    fn skipped<T: serde::de::DeserializeOwned>(body: &serde_json::Value) -> Skipped {
+        let mut paths = BTreeSet::new();
+        let err = serde_ignored::deserialize::<_, _, T>(body, |p| { let mut v = Vec::new(); walk(&p, &mut v); paths.insert(v); })
+            .err().map(|e| e.to_string());
+        Skipped { paths, err }
+    }
+    (skipped::<RawConfig>(body), skipped::<RawHybrid>(body))
+}
+
+/// Keys inside `rope_scaling` and `rope_parameters` that parsing doesn't read. The struct walk in
+/// [`ignored_paths`] takes both as raw JSON, so it counts them as read whole. `hybrid` adds the
+/// keys only the `qwen4_exp` reader takes. A copy in `rope_parameters` of a key the top level
+/// shadows counts as read when the two agree. A RoPE object [`parse_rope_scaling`] rejects lists
+/// nothing: the rejection covers it.
+pub(crate) fn rope_ignored(body: &serde_json::Value, hybrid: bool) -> Vec<Vec<Seg>> {
+    let present = |k: &str| body.get(k).filter(|v| !v.is_null());
+    let scaling = if present("rope_scaling").is_some() { "rope_scaling" } else { "rope_parameters" };
+    let same = |a: &serde_json::Value, b: &serde_json::Value| a == b || a.as_f64().is_some_and(|x| b.as_f64() == Some(x));
+    let mut out = Vec::new();
+    for key in ["rope_scaling", "rope_parameters"] {
+        let Some(v) = present(key) else { continue };
+        let Some(obj) = v.as_object() else {
+            // Not an object, so no reader takes anything from it.
+            out.push(vec![Seg::Key(key.into())]);
+            continue;
+        };
+        let mut read = BTreeSet::new();
+        if key == scaling {
+            let (parsed, keys) = rope_scaling_reads(v);
+            if parsed.is_err() {
+                continue;
+            }
+            read.extend(keys);
+        }
+        if key == "rope_parameters" {
+            // `from_json` reads these here only when the top level doesn't set them.
+            for k in ["rope_theta", "partial_rotary_factor"] {
+                if present(k).is_none_or(|top| obj.get(k).is_some_and(|x| same(x, top))) {
+                    read.insert(k);
+                }
+            }
+            if hybrid {
+                read.extend(["mrope_section", "mrope_interleaved"]);
+            }
+        }
+        out.extend(obj.keys().filter(|k| !read.contains(k.as_str())).map(|k| vec![Seg::Key(key.into()), Seg::Key(k.clone())]));
+    }
+    out
 }
 
 pub(crate) fn parse_rope_scaling(v: &Option<serde_json::Value>) -> Result<Option<RopeScaling>> {
     let Some(v) = v.as_ref().filter(|v| !v.is_null()) else { return Ok(None) };
-    let kind = v.get("rope_type").or_else(|| v.get("type")).and_then(|t| t.as_str()).unwrap_or("default");
-    let num = |k: &str| v.get(k).and_then(|x| x.as_f64()).with_context(|| format!("rope_scaling.{k} missing"));
-    match kind {
+    rope_scaling_reads(v).0
+}
+
+/// [`parse_rope_scaling`] on a present value, with the keys it read: `rope_type` wins over the
+/// legacy `type`, which is then never read.
+fn rope_scaling_reads(v: &serde_json::Value) -> (Result<Option<RopeScaling>>, BTreeSet<&'static str>) {
+    let read = std::cell::RefCell::new(BTreeSet::new());
+    let get = |k: &'static str| { read.borrow_mut().insert(k); v.get(k) };
+    let kind = get("rope_type").or_else(|| get("type")).and_then(|t| t.as_str()).unwrap_or("default");
+    let num = |k: &'static str| get(k).and_then(|x| x.as_f64()).with_context(|| format!("rope_scaling.{k} missing"));
+    let parsed = (|| match kind {
         "default" => Ok(None),
         "llama3" => Ok(Some(RopeScaling::Llama3 {
             factor: num("factor")?,
@@ -400,7 +466,8 @@ pub(crate) fn parse_rope_scaling(v: &Option<serde_json::Value>) -> Result<Option
             original_max_pos: num("original_max_position_embeddings")? as u32,
         })),
         other => bail!("rope_scaling type {other:?} is not supported yet (only llama3)"),
-    }
+    })();
+    (parsed, read.into_inner())
 }
 
 /// One `MIXED_PRECISION` entry. Group sizes are fixed by each scheme, so any other size is an error.
@@ -487,7 +554,32 @@ pub(crate) fn text_config(v: serde_json::Value) -> Result<(serde_json::Value, Op
 }
 
 fn need<T>(v: Option<T>, field: &str) -> Result<T> {
-    v.with_context(|| format!("qwen4_exp config is missing {field}"))
+    v.with_context(|| missing_field(field))
+}
+
+pub fn missing_field(field: &str) -> String {
+    format!("qwen4_exp config is missing {field}")
+}
+
+/// The fields `parse_hybrid` requires, by path in the flattened body and in the order it checks
+/// them, so the gap report can name every missing one (parsing stops at the first).
+/// `partial_rotary_factor` may also come from `rope_parameters`.
+pub const HYBRID_REQUIRED: [&str; 22] = [
+    "layer_types", "partial_rotary_factor", "rope_parameters.mrope_section",
+    "ple_layer_ids", "ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram", "ngram_vocab_size_base",
+    "output_gate_type",
+    "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+    "indexer_n_heads", "indexer_head_dim", "indexer_kv_heads", "indexer_compress_ratio", "indexer_budget",
+    "hc_count", "hc_lowrank",
+];
+
+/// The [`HYBRID_REQUIRED`] fields a flattened body lacks (absent or null).
+pub(crate) fn missing_hybrid_fields(body: &serde_json::Value) -> Vec<&'static str> {
+    let at = |p: &str| p.split('.').try_fold(body, |v, k| v.get(k)).filter(|v| !v.is_null());
+    HYBRID_REQUIRED.into_iter().filter(|&f| match f {
+        "partial_rotary_factor" => at(f).or_else(|| at("rope_parameters.partial_rotary_factor")).is_none(),
+        _ => at(f).is_none(),
+    }).collect()
 }
 
 /// A required dimension: present and positive (zero would divide by zero or underflow later).
@@ -505,7 +597,7 @@ fn parse_hybrid(r: &RawConfig, body: &serde_json::Value, head_dim: u32, partial_
     // kernels implement none of them.
     let types = match (&r.layer_types, qwen4) {
         (Some(t), _) => t,
-        (None, true) => bail!("qwen4_exp config is missing layer_types"),
+        (None, true) => bail!(missing_field("layer_types")),
         (None, false) => return Ok(None),
     };
     let schedule = types.iter().map(|t| layer_kind(t)).collect::<Result<Vec<_>>>()?;
@@ -526,7 +618,7 @@ fn parse_hybrid(r: &RawConfig, body: &serde_json::Value, head_dim: u32, partial_
     let rp = r.rope_parameters.as_ref();
     let factor = need(partial_rotary, "partial_rotary_factor")?;
     let sections: Vec<u32> = rp.and_then(|p| p.get("mrope_section")).and_then(|s| serde_json::from_value(s.clone()).ok())
-        .context("qwen4_exp config is missing rope_parameters.mrope_section")?;
+        .with_context(|| missing_field("rope_parameters.mrope_section"))?;
     let rotary = (head_dim as f64 * factor).round() as u32;
     ensure!(2 * sections.iter().sum::<u32>() == rotary,
         "mrope_section {sections:?} covers {} dims, but partial_rotary_factor {factor} rotates {rotary} of {head_dim}", 2 * sections.iter().sum::<u32>());
@@ -685,10 +777,10 @@ impl ModelSpec {
         if r.kv_lora_rank.is_some() {
             bail!(MLA_UNSUPPORTED);
         }
-        if let Some(e) = kv_heads_error(r.num_attention_heads, kv_heads) {
+        if let Some((_, e)) = heads_error(r.num_attention_heads, kv_heads) {
             bail!(e);
         }
-        let head_dim = r.head_dim.unwrap_or(r.hidden_size / r.num_attention_heads);
+        let head_dim = r.head_dim.unwrap_or_else(|| r.hidden_size / r.num_attention_heads);
         let rp = r.rope_parameters.as_ref();
         let partial_rotary = r.partial_rotary_factor
             .or_else(|| rp.and_then(|p| p.get("partial_rotary_factor")).and_then(|x| x.as_f64()));

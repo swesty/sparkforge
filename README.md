@@ -136,7 +136,10 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   config key the parser doesn't read (apart from a short list of decode-neutral keys such as token ids and
   training-only settings), a model family no shipped config covers, and the vision tower as out of scope. The dense
   path accepts any `model_type`, so a model like Inkling 2 Mini parses today with its sliding windows, softcaps and
-  looped layers ignored; `gaps` is how that shows up. `--json` writes the report for the onboarding harness.
+  looped layers ignored; `gaps` is how that shows up. `--json` writes the report for the onboarding harness. Each
+  record gives its kind, config path, value and reason, and `blocking`: an unknown family, a rejection and an unread
+  key block planning; a flagged feature the planner accepts (Qwen3's `qk_norm`) and the vision tower are
+  informational and stay in the report.
 
 ## Roadmap
 

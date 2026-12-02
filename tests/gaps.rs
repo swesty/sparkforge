@@ -1,5 +1,7 @@
 //! `sparkforge gaps` (spec `model-config`): every reason a config can't be planned, and every key
 //! the parser doesn't read.
+mod common;
+
 use serde_json::{json, Value};
 use sparkforge::config::ModelSpec;
 use sparkforge::gaps::{report, GapKind, Report};
@@ -20,6 +22,9 @@ fn several_problems_are_all_reported_while_ordinary_parsing_stops_at_the_first()
     let r = gaps_of(&v);
     assert!(!r.parses);
     assert_eq!(r.paths(GapKind::Rejected), ["kv_lora_rank", "rope_scaling"]);
+    // Both block planning, and the rejected RoPE object's keys aren't listed again as unread.
+    assert!(r.gaps.iter().all(|g| g.blocking), "{:?}", r.gaps);
+    assert_eq!(r.gaps.len(), 2, "{:?}", r.gaps);
     let err = ModelSpec::from_json(&v.to_string(), None).unwrap_err().to_string();
     assert!(err.contains("MLA"), "{err}");
     // The first failure is one of the records, not reported a second time with no path.
@@ -29,22 +34,61 @@ fn several_problems_are_all_reported_while_ordinary_parsing_stops_at_the_first()
 #[test]
 fn a_failure_no_independent_check_covers_is_still_reported() {
     let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
-    v["text_config"].as_object_mut().unwrap().remove("hc_count");
+    v["text_config"]["hc_count"] = json!(0);
     let r = gaps_of(&v);
     assert!(!r.parses);
     let parse = r.gaps.iter().find(|g| g.path.is_empty()).expect("a record for the parse failure");
     assert_eq!(parse.kind, GapKind::Rejected);
+    assert!(parse.blocking);
     assert!(parse.reason.contains("hc_count"), "{}", parse.reason);
 }
 
 #[test]
-fn qwen3_has_no_rejections_and_flags_qk_norm() {
+fn every_missing_hybrid_field_is_reported_not_only_the_first() {
+    // codex-review fp:16e0aeed2b80: parsing stops at the missing layer_types; the report also
+    // names the missing hc_count, each at its own path.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    let tc = v["text_config"].as_object_mut().unwrap();
+    tc.remove("layer_types");
+    tc.remove("hc_count");
+    let r = gaps_of(&v);
+    assert!(!r.parses);
+    assert_eq!(r.paths(GapKind::Rejected), ["text_config.layer_types", "text_config.hc_count"]);
+    let err = ModelSpec::from_json(&v.to_string(), None).unwrap_err().to_string();
+    assert!(err.contains("missing layer_types"), "{err}");
+    // Parsing's first failure is one of those records, not repeated without a path.
+    assert!(r.gaps.iter().all(|g| !g.path.is_empty()), "{:?}", r.gaps);
+}
+
+#[test]
+fn each_listed_hybrid_field_is_required_with_the_message_the_report_gives() {
+    // The report's independent check and parsing agree on every field it lists.
+    for f in sparkforge::config::HYBRID_REQUIRED {
+        let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+        let tc = &mut v["text_config"];
+        match f.split_once('.') {
+            Some((obj, k)) => { tc[obj].as_object_mut().unwrap().remove(k); }
+            None => { tc.as_object_mut().unwrap().remove(f); }
+        }
+        if f == "partial_rotary_factor" {
+            tc["rope_parameters"].as_object_mut().unwrap().remove(f);
+        }
+        let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err());
+        assert_eq!(err, sparkforge::config::missing_field(f), "{f}");
+        let r = gaps_of(&v);
+        assert_eq!(r.paths(GapKind::Rejected), [format!("text_config.{f}")], "{f}");
+    }
+}
+
+#[test]
+fn qwen3_has_no_blocking_record_and_flags_qk_norm_as_informational() {
     let r = gaps_of(&config("configs/qwen3-30b-a3b.json"));
     assert!(r.parses && r.supported_family);
     assert!(r.paths(GapKind::Rejected).is_empty());
-    let flagged: Vec<_> = r.gaps.iter().filter(|g| g.kind == GapKind::Flagged).collect();
-    assert_eq!(flagged.len(), 1);
-    assert_eq!(flagged[0].reason, sparkforge::plan::QK_NORM_NOTE);
+    // Its only record is the informational qk_norm flag.
+    assert_eq!(r.gaps.len(), 1, "{:?}", r.gaps);
+    assert_eq!((r.gaps[0].kind, r.gaps[0].blocking), (GapKind::Flagged, false));
+    assert_eq!(r.gaps[0].reason, sparkforge::plan::QK_NORM_NOTE);
 }
 
 #[test]
@@ -76,12 +120,16 @@ fn inkling_reports_its_family_its_unread_softcap_and_one_vision_record() {
     assert!(!r.supported_family);
     assert_eq!(r.paths(GapKind::UnknownFamily), ["text_config.model_type"]);
     let softcap = r.gaps.iter().find(|g| g.path == "text_config.final_logit_softcapping").expect("softcap listed");
-    assert_eq!((softcap.kind, &softcap.value), (GapKind::Unread, &json!(30.0)));
+    assert_eq!((softcap.kind, &softcap.value, softcap.blocking), (GapKind::Unread, &json!(30.0), true));
     for key in ["text_config.sliding_window_size", "text_config.loop_config", "text_config.model_max_length", "mtp_config"] {
         assert!(r.paths(GapKind::Unread).contains(&key), "{key}");
     }
     assert_eq!(r.paths(GapKind::OutOfScope), ["vision_config"]);
     assert!(r.gaps.iter().all(|g| !g.path.starts_with("vision_config.")));
+    let vision = r.gaps.iter().find(|g| g.path == "vision_config").unwrap();
+    assert!(!vision.blocking);
+    // The unknown family blocks too: only the vision record is informational.
+    assert!(r.gaps.iter().all(|g| g.blocking == (g.path != "vision_config")), "{:?}", r.gaps);
     // Keys some supported family reads aren't unread, and decode-neutral keys aren't listed.
     for key in ["text_config.n_routed_experts", "text_config.hidden_size", "text_config.torch_dtype", "dtype", "eos_token_id"] {
         assert!(r.gaps.iter().all(|g| g.path != key), "{key}");
@@ -129,5 +177,98 @@ fn the_report_serializes_with_snake_case_kinds() {
     let j = serde_json::to_value(&r).unwrap();
     assert_eq!(j["supported_family"], json!(false));
     assert_eq!(j["gaps"][0]["kind"], json!("unknown_family"));
-    assert!(j["gaps"].as_array().unwrap().iter().any(|g| g["kind"] == "out_of_scope"));
+    assert_eq!(j["gaps"][0]["blocking"], json!(true));
+    let vision = j["gaps"].as_array().unwrap().iter().find(|g| g["kind"] == "out_of_scope").unwrap();
+    assert_eq!(vision["blocking"], json!(false));
+}
+
+#[test]
+fn a_rope_key_the_parser_skips_is_reported() {
+    // codex-review fp:733585360da1: rope_type wins over the legacy type spelling, so type has no
+    // effect and is listed with its value.
+    let mut v = config("configs/llama-3.1-8b.json");
+    v["rope_scaling"]["type"] = json!("yarn");
+    let r = gaps_of(&v);
+    assert!(r.parses);
+    let t = r.gaps.iter().find(|g| g.path == "rope_scaling.type").expect("rope_scaling.type listed");
+    assert_eq!((t.kind, &t.value, t.blocking), (GapKind::Unread, &json!("yarn"), true));
+    assert_eq!(r.paths(GapKind::Unread), ["rope_scaling.type"]);
+    // A rope_parameters copy the parser doesn't read counts as read only when it agrees with the
+    // value it shadows (Flash Next repeats partial_rotary_factor there).
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    v["text_config"]["rope_parameters"]["partial_rotary_factor"] = json!(0.5);
+    assert!(gaps_of(&v).paths(GapKind::Unread).contains(&"text_config.rope_parameters.partial_rotary_factor"));
+}
+
+#[test]
+fn an_aborted_hybrid_walk_does_not_claim_complete_unread_coverage() {
+    // codex-review fp:d8c8609b7d25: a malformed mtp stops the hybrid reader's walk before it
+    // reaches the later probe key, so the report can't say every key was checked.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    v["text_config"]["mtp"] = json!(false);
+    v["text_config"]["zz_onboarding_probe"] = json!(true);
+    let r = gaps_of(&v);
+    assert!(!r.parses);
+    assert!(!r.unread_complete, "{:?}", r.gaps);
+}
+
+#[test]
+fn zero_attention_heads_is_a_rejection_not_a_panic() {
+    // codex-review fp:cabd0dd9511d: 0 heads divides evenly by 8 KV heads, and the head_dim
+    // fallback divided by it even when head_dim was given.
+    for head_dim in [Some(128), None] {
+        let mut v = config("configs/llama-3.1-8b.json");
+        v["num_attention_heads"] = json!(0);
+        v["num_key_value_heads"] = json!(8);
+        match head_dim {
+            Some(d) => v["head_dim"] = json!(d),
+            None => { v.as_object_mut().unwrap().remove("head_dim"); }
+        }
+        let err = ModelSpec::from_json(&v.to_string(), None).unwrap_err().to_string();
+        assert!(err.contains("num_attention_heads"), "{err}");
+        let r = gaps_of(&v);
+        assert_eq!(r.paths(GapKind::Rejected), ["num_attention_heads"], "{head_dim:?}");
+    }
+}
+
+#[test]
+fn literal_dots_in_a_key_do_not_hide_it() {
+    // codex-review fp:b8c18e092196: `vendor.mode` is its own key, not a child of `vendor`.
+    let mut v = config("configs/llama-3.1-8b.json");
+    v["vendor"] = json!({"mode": "auto"});
+    v["vendor.mode"] = json!("manual");
+    let r = gaps_of(&v);
+    assert_eq!(r.paths(GapKind::Unread), ["vendor", r#"["vendor.mode"]"#]);
+    let value = |p: &str| &r.gaps.iter().find(|g| g.path == p).unwrap().value;
+    assert_eq!(value("vendor"), &json!({"mode": "auto"}));
+    assert_eq!(value(r#"["vendor.mode"]"#), &json!("manual"));
+}
+
+#[test]
+fn the_json_report_never_overwrites_its_config() {
+    // codex-review fp:3cbdbe5f26bd: the same path, a symlink or a hard link to the config is
+    // refused before anything is written.
+    let d = common::dir("gaps-json");
+    let cfg = d.join("config.json");
+    let bytes = std::fs::read("configs/inkling-2-mini.json").unwrap();
+    std::fs::write(&cfg, &bytes).unwrap();
+    let run = |out: &std::path::Path| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge"))
+            .args(["gaps".as_ref(), cfg.as_os_str(), "--json".as_ref(), out.as_os_str()]).output().unwrap()
+    };
+    let link = d.join("link.json");
+    std::os::unix::fs::symlink(&cfg, &link).unwrap();
+    let hard = d.join("hard.json");
+    std::fs::hard_link(&cfg, &hard).unwrap();
+    for out in [cfg.clone(), d.join(".").join("config.json"), link, hard] {
+        let o = run(&out);
+        assert!(!o.status.success(), "{}", out.display());
+        assert!(String::from_utf8_lossy(&o.stderr).contains("is the config"), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(std::fs::read(&cfg).unwrap(), bytes, "{}", out.display());
+    }
+    let report = d.join("gaps.json");
+    let o = run(&report);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let j: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(j["supported_family"], json!(false));
 }

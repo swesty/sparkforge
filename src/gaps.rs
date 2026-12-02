@@ -4,7 +4,7 @@
 //!
 //! Unread keys come from the parser's own structs (`serde_ignored` over `RawConfig` and
 //! `RawHybrid`), so the list can't drift from what the parser actually reads.
-use crate::config::{self, LayerKind, ModelSpec};
+use crate::config::{self, LayerKind, ModelSpec, Seg};
 use anyhow::{Context, Result};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -35,13 +35,23 @@ impl GapKind {
             GapKind::OutOfScope => "out_of_scope",
         }
     }
+
+    /// Whether a record of this kind blocks planning (spec `model-config`): an unknown family, a
+    /// rejection and an unread key do; a flagged feature the planner accepts and an out-of-scope
+    /// section are informational.
+    pub fn blocks(self) -> bool {
+        !matches!(self, GapKind::Flagged | GapKind::OutOfScope)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Gap {
     pub kind: GapKind,
+    /// Whether this record blocks planning ([`GapKind::blocks`]).
+    pub blocking: bool,
     /// Dotted path in config.json (`text_config.final_logit_softcapping`), or empty when ordinary
-    /// parsing failed for a reason that names no single key.
+    /// parsing failed for a reason that names no single key. A key holding `.`, `[`, `]` or `"`
+    /// is written as a JSON string in brackets (`["vendor.mode"]`), so no two keys share a path.
     pub path: String,
     pub value: Value,
     pub reason: String,
@@ -96,28 +106,50 @@ fn out_of_scope(key: &str) -> Option<&'static str> {
     OUT_OF_SCOPE.iter().find(|(k, _)| *k == key).map(|(_, why)| *why)
 }
 
-/// `p` or one of its dotted ancestors is in `set`.
-fn covered(p: &str, set: &BTreeSet<String>) -> bool {
-    set.contains(p) || p.match_indices('.').any(|(i, _)| set.contains(&p[..i]))
+/// A path as [`Gap::path`] writes it: plain keys joined by `.`, indices as `[i]`, and any other key
+/// as a JSON string in brackets.
+fn render(p: &[Seg]) -> String {
+    let mut s = String::new();
+    for seg in p {
+        match seg {
+            Seg::Key(k) if !k.is_empty() && !k.contains(['.', '[', ']', '"']) => {
+                if !s.is_empty() {
+                    s.push('.');
+                }
+                s.push_str(k);
+            }
+            Seg::Key(k) => s.push_str(&format!("[{}]", Value::from(k.as_str()))),
+            Seg::Index(i) => s.push_str(&format!("[{i}]")),
+        }
+    }
+    s
+}
+
+/// `p` or one of its ancestors is in `set`.
+fn covered(p: &[Seg], set: &BTreeSet<Vec<Seg>>) -> bool {
+    (1..=p.len()).any(|n| set.contains(&p[..n]))
 }
 
 /// Paths no reader reads: skipped (directly or through an ancestor) by every reader, keeping only
 /// the outermost path of each skipped subtree.
-fn unread_paths(readers: &[&BTreeSet<String>]) -> Vec<String> {
-    let all: BTreeSet<&String> = readers.iter().flat_map(|s| s.iter()).collect();
-    let kept: BTreeSet<&str> = all.into_iter().filter(|p| readers.iter().all(|s| covered(p, s))).map(String::as_str).collect();
-    kept.iter().filter(|p| !p.match_indices('.').any(|(i, _)| kept.contains(&p[..i]))).map(|p| p.to_string()).collect()
+fn unread_paths(readers: &[&BTreeSet<Vec<Seg>>]) -> Vec<Vec<Seg>> {
+    let all: BTreeSet<&Vec<Seg>> = readers.iter().flat_map(|s| s.iter()).collect();
+    let kept: BTreeSet<&[Seg]> = all.into_iter().filter(|p| readers.iter().all(|s| covered(p, s))).map(Vec::as_slice).collect();
+    kept.iter().filter(|p| !(1..p.len()).any(|n| kept.contains(&p[..n]))).map(|p| p.to_vec()).collect()
 }
 
-fn lookup<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
-    path.split('.').try_fold(v, |v, k| v.get(k))
+fn lookup<'a>(v: &'a Value, path: &[Seg]) -> Option<&'a Value> {
+    path.iter().try_fold(v, |v, seg| match seg {
+        Seg::Key(k) => v.get(k.as_str()),
+        Seg::Index(i) => v.get(*i),
+    })
 }
 
 struct Gaps(Vec<Gap>);
 
 impl Gaps {
     fn push(&mut self, kind: GapKind, path: String, value: Option<&Value>, reason: String) {
-        self.0.push(Gap { kind, path, value: value.cloned().unwrap_or(Value::Null), reason });
+        self.0.push(Gap { kind, blocking: kind.blocks(), path, value: value.cloned().unwrap_or(Value::Null), reason });
     }
 }
 
@@ -142,6 +174,10 @@ pub fn report(text: &str) -> Result<Report> {
         Some(n) if n.contains_key(k.split(['.', '[']).next().unwrap_or(k)) => format!("text_config.{k}"),
         _ => k.to_string(),
     };
+    let at_path = |p: &[Seg]| match (&nested, p.first()) {
+        (Some(n), Some(Seg::Key(k))) if n.contains_key(k) => render(&[&[Seg::Key("text_config".into())], p].concat()),
+        _ => render(p),
+    };
     let get = |k: &str| body.get(k).filter(|v| !v.is_null());
     let u32_of = |k: &str| get(k).and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok());
 
@@ -165,8 +201,16 @@ pub fn report(text: &str) -> Result<Report> {
     }
     if let Some(heads) = u32_of("num_attention_heads") {
         let kv = u32_of("num_key_value_heads").unwrap_or(heads);
-        if let Some(e) = config::kv_heads_error(heads, kv) {
-            g.push(GapKind::Rejected, at("num_key_value_heads"), get("num_key_value_heads"), e);
+        if let Some((key, e)) = config::heads_error(heads, kv) {
+            g.push(GapKind::Rejected, at(key), get(key), e);
+        }
+    }
+    // Parsing stops at the first missing qwen4_exp field; each one is a record of its own, at the
+    // path the parser looks for it (inside text_config when the config nests one).
+    if hybrid {
+        for f in config::missing_hybrid_fields(&body) {
+            let path = if nested.is_some() { format!("text_config.{f}") } else { f.to_string() };
+            g.push(GapKind::Rejected, path, None, config::missing_field(f));
         }
     }
     let rope_key = if get("rope_scaling").is_some() { "rope_scaling" } else { "rope_parameters" };
@@ -237,21 +281,26 @@ pub fn report(text: &str) -> Result<Report> {
 
     // Keys no reader reads. An unsupported family is checked against every reader, so a key any
     // supported family reads doesn't count as unread.
-    let ((dense, dense_err), hybrid_skipped) = config::ignored_paths(&body);
-    let readers: Vec<&BTreeSet<String>> = if hybrid || !supported_family { vec![&dense, &hybrid_skipped] } else { vec![&dense] };
+    let (dense, hybrid_skipped) = config::ignored_paths(&body);
+    let both = hybrid || !supported_family;
+    let readers: Vec<&BTreeSet<Vec<Seg>>> = if both { vec![&dense.paths, &hybrid_skipped.paths] } else { vec![&dense.paths] };
     let unread_reason = if supported_family {
         "sparkforge's config parser doesn't read this key, so the plan ignores whatever it means"
     } else {
         "no supported family's parser reads this key, so the plan would ignore whatever it means"
     };
-    for p in unread_paths(&readers) {
-        let simple = !p.contains(['.', '[']);
-        if simple && neutral(&p) {
+    // The RoPE objects are raw JSON to the struct walk, so their unread keys come separately.
+    for p in unread_paths(&readers).into_iter().chain(config::rope_ignored(&body, both)) {
+        let simple = match p.as_slice() {
+            [Seg::Key(k)] => Some(k.as_str()),
+            _ => None,
+        };
+        if simple.is_some_and(neutral) {
             continue;
         }
-        match out_of_scope(&p).filter(|_| simple) {
-            Some(why) => g.push(GapKind::OutOfScope, at(&p), lookup(&body, &p), why.into()),
-            None => g.push(GapKind::Unread, at(&p), lookup(&body, &p), unread_reason.into()),
+        match simple.and_then(out_of_scope) {
+            Some(why) => g.push(GapKind::OutOfScope, at_path(&p), lookup(&body, &p), why.into()),
+            None => g.push(GapKind::Unread, at_path(&p), lookup(&body, &p), unread_reason.into()),
         }
     }
     // With a text_config, the parser reads only it plus the keys merged in from the top level, so
@@ -263,14 +312,18 @@ pub fn report(text: &str) -> Result<Report> {
             {
                 continue;
             }
+            let path = render(&[Seg::Key(k.clone())]);
             match out_of_scope(k) {
-                Some(why) => g.push(GapKind::OutOfScope, k.clone(), Some(v), why.into()),
-                None => g.push(GapKind::Unread, k.clone(), Some(v),
+                Some(why) => g.push(GapKind::OutOfScope, path, Some(v), why.into()),
+                None => g.push(GapKind::Unread, path, Some(v),
                     "a top-level key beside text_config: the parser reads the language model's fields only from text_config".into()),
             }
         }
     }
 
-    let unread_complete = dense_err.as_deref().is_none_or(|e| e.starts_with("missing field"));
+    // A walk that stopped early never reached the keys after the mismatch, so they can't be told
+    // apart from keys it read. A missing field is reported only after the whole walk.
+    let unread_complete = dense.err.as_deref().is_none_or(|e| e.starts_with("missing field"))
+        && (!both || hybrid_skipped.err.is_none());
     Ok(Report { family, supported_family, parses, unread_complete, gaps: g.0 })
 }
