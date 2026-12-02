@@ -15,7 +15,7 @@
 ## 3. GB10 verification
 
 - [x] 3.1 `sparkforge verify configs/qwen3.8-flash-next-nvfp4.json --bench` on spark-5 passes all 32 rows: `gemv_hc_down_inject` 3.62e-3 at 29.1 µs (was 31.1), `gemv_hc_down_final` 3.60e-3 at 28.7 µs (was 31.5), both replays bitwise identical, `hc_mixer` 58.2 µs within its 61.9 µs budget. Run: sparkforge-probes `runs/2026-12-02-SHA-941-verify-one-row-down`.
-- [ ] 3.2 Full model on spark-5 (stops the experimental Flash Next lane; ask first): `generate` at position 4096 with a node-level nsys trace, against the same build without this change. Report decode tok/s, `gemv_hc_down_inject`'s critical-path time per step, its in-graph GB/s, and identical greedy output tokens.
+- [x] 3.2 Full model on spark-5: `generate` at position 4096 with a node-level nsys trace, against the same build without this change (SHA-948 head). Decode 29.95 tok/s against 29.75–29.94 for the base across two sessions, so the step is unchanged. `gemv_hc_down_inject`'s critical-path time rose 2.64 → 3.72 ms per step while its predecessors fell by about as much; its start-to-end time is unchanged (5.74 vs 5.76 ms, 96 launches). Greedy tokens are not identical: the reduction order moves an ulp, so 4096 matches through `<|endoftext|>` and the smoke prompt differs from token 11, each build reproducing its own tokens. Runs: sparkforge-probes `runs/2026-12-02-SHA-941-hcdown-*` and `runs/2026-12-02-SHA-941-hcdown3-*`.
 
 ## Workflow follow-up
 

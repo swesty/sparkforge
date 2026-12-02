@@ -23,10 +23,18 @@ A spark-5 prototype of the same 6.64 MB GEMV split that cost three ways:
   This replaces the earlier 48 KB static-shared-memory stream limit.
 - The up kernel (`gemv_hc_up`) is unchanged.
 
-Expected effect on GB10, measured by `sparkforge verify --bench` on spark-5 and by a node-level nsys trace of `generate` at position 4096:
-- `gemv_hc_down_inject` measured 31.1 → 29.1 µs per launch (213 → 228 GB/s), and `gemv_hc_down_final` 31.5 → 28.7 µs, at an unchanged error.
-- One mixer (down + up) measured 62.6 → 58.2 µs, inside its 61.9 µs budget.
-- In the decode graph, which runs the down kernel 96 times per token, that is about 0.2 ms per token, more where the row's weight loads overlap the previous kernel.
+Measured effect on GB10 (spark-5):
+- **In isolation** (`sparkforge verify --bench`): `gemv_hc_down_inject` 31.1 → 29.1 µs per launch (213 → 228 GB/s), and `gemv_hc_down_final` 31.5 → 28.7 µs, at an unchanged error. One mixer (down + up) 62.6 → 58.2 µs, inside its 61.9 µs budget.
+- **In the decode graph** (`generate` at position 4096, against the same build without this change): the step is unchanged.
+  - Decode measured 29.95 tok/s, against 29.75–29.94 for the base build across two sessions.
+  - In the node-level trace, `gemv_hc_down_inject` starts about 1 ms per step later relative to its predecessor's end, so its critical-path time rises by 1.08 ms per step. The kernels before it (`moe_mixed_down`, `gemv_gdn_out_proj`, `gemv_qsa_o_proj`) run faster by about as much.
+  - The isolated gain is absorbed by the overlap between kernels, not lost.
+- **Greedy tokens change.** The new reduction order moves an rrms or a down output by an ulp, and greedy decode follows the flip. At position 4096 the answer is identical through `<|endoftext|>`; the 32-token smoke prompt differs from token 11. Each build reproduces its own tokens.
+
+Why land it with no step gain:
+- The kernel is simpler: no stream partials, arrival counters or last-CTA merge, and the decode arena loses that scratch.
+- Removing the counter also removes one of the hazards programmatic dependent launch has to order: a counter that the next launch's CTAs must not touch before their wait.
+- The isolated speedup becomes a step gain once the window it shares with its predecessor gets shorter.
 
 ## Non-goals
 

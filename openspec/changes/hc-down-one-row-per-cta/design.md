@@ -42,6 +42,7 @@ The decode graph captures every launch behind a programmatic edge (PDL), so a ke
 
 ## Risks / Trade-offs
 
-- [The extra L2 reads (about 20 MB per launch) compete with DRAM streaming] → measured in isolation: 228 GB/s against 213 for the old kernel. A node-level trace of the full step at position 4096 confirms or refutes it in the graph.
+- [The extra L2 reads (about 20 MB per launch) compete with DRAM streaming] → measured in isolation: 228 GB/s against 213 for the old kernel. In the graph at position 4096 the step is unchanged: the kernel starts later relative to its predecessor, and the predecessor runs faster by about as much (proposal.md, Measured effect).
+- [The one-row kernel fits 2 CTAs per SM (69 registers × 320 threads), the old one 3] → this does not explain the later start. `__launch_bounds__(320, 3)` (64 registers, no spills) gave 3 CTAs per SM and the same early start in the graph, so the bound is not part of this change.
 - [`hidden` above 8192 no longer gets a down kernel (the old limit was about 24,320)] → no supported model is that wide. The planner leaves the op `planned`, with no source, rather than emitting a kernel that cannot launch.
 - [Removing `partial`/`count` changes the kernel ABI] → the binding, arena and verify change in the same commit, and the manifest's argument list is checked against the binding at bind time.
