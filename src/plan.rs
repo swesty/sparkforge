@@ -127,6 +127,11 @@ pub struct GemmTile {
 /// rows land in 8 distinct 4-bank groups at both 32- and 64-wide K tiles.
 pub const GEMM_ROW_PAD: u32 = 8;
 
+/// Plan notes for the dense attention features `model-config` flags rather than rejects. The gap
+/// report (`crate::gaps`) lists them with the same words.
+pub const QK_NORM_NOTE: &str = "q/k per-head RMSNorm (q_norm/k_norm) is not generated yet: decode output is wrong for this model until it is";
+pub const QKV_BIAS_NOTE: &str = "q/k/v projection bias is not generated yet: decode output is wrong for this model until it is";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AttnPlan {
     pub head_dim: u32,
@@ -1371,8 +1376,8 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
 
     if m.hybrid.is_none() {
         if m.head_dim % 32 != 0 { notes.push(format!("head_dim {} not a multiple of 32; attention kernel needs a padded path", m.head_dim)); }
-        if m.qk_norm { notes.push("q/k per-head RMSNorm (q_norm/k_norm) is not generated yet: decode output is wrong for this model until it is".into()); }
-        if m.qkv_bias { notes.push("q/k/v projection bias is not generated yet: decode output is wrong for this model until it is".into()); }
+        if m.qk_norm { notes.push(QK_NORM_NOTE.into()); }
+        if m.qkv_bias { notes.push(QKV_BIAS_NOTE.into()); }
         if matches!(m.weights, WeightFormat::Nvfp4) {
             notes.push("NVFP4 weights: decode GEMV dequantizes in registers (W4A16-style); prefill should use mma.sync kind::mxf4nvf4 with on-the-fly activation quantization to actually use FP4 tensor cores".into());
         }
