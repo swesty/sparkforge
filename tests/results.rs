@@ -2,7 +2,8 @@
 //! (spec `gpu-runtime`): the layouts, checked on the host.
 use serde_json::json;
 use sparkforge::estimate::Row;
-use sparkforge::results::{cuda_version, median, verify_report, write_atomic, write_json, BenchContext, BenchReport, Check, Env};
+use sparkforge::estimate::max_err_scaled;
+use sparkforge::results::{cuda_version, median, refuse_input, verify_report, write_atomic, write_json, BenchContext, BenchReport, Check, Env};
 use sparkforge::{codegen, config::ModelSpec, plan, target::GB10};
 use std::collections::BTreeSet;
 
@@ -186,3 +187,60 @@ fn a_refreshed_report_keeps_its_permissions_and_is_private_while_written() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn a_report_path_naming_an_input_is_refused() {
+    // `verify configs/x.json --json configs/x.json` must fail before it runs, not replace the config
+    // (codex-review fp:9a0be9d4c215): the same path however spelled, a symlink or hard link to an
+    // input, and a file inside an input directory (the checkpoint) are refused; a new path or an
+    // unrelated file is not.
+    let dir = std::env::temp_dir().join(format!("sparkforge-inputs-{}", std::process::id()));
+    let ck = dir.join("ckpt");
+    std::fs::create_dir_all(&ck).unwrap();
+    let config = dir.join("config.json");
+    std::fs::write(&config, "{\"model_type\": \"llama\"}").unwrap();
+    std::fs::write(ck.join("model.safetensors"), "weights").unwrap();
+    std::fs::write(dir.join("old.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(&config, dir.join("link.json")).unwrap();
+    std::fs::hard_link(&config, dir.join("hard.json")).unwrap();
+    let inputs = [config.as_path(), ck.as_path()];
+    for dest in [config.clone(), dir.join(".").join("config.json"), dir.join("ckpt/../config.json"), dir.join("link.json"), dir.join("hard.json"), ck.join("model.safetensors")] {
+        let err = refuse_input(&dest, &inputs).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing to overwrite"), "{}: {err:#}", dest.display());
+    }
+    for dest in [dir.join("verify.json"), dir.join("old.json"), dir.join("missing/verify.json")] {
+        refuse_input(&dest, &inputs).unwrap_or_else(|e| panic!("{}: {e:#}", dest.display()));
+    }
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "{\"model_type\": \"llama\"}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_report_name_at_the_file_system_limit_still_writes() {
+    // The temporary name does not embed the destination's, so a 255-byte report name (the limit
+    // on ext4 and APFS) writes instead of failing with ENAMETOOLONG after the run (codex-review
+    // fp:db9e4a2e28d0).
+    let dir = std::env::temp_dir().join(format!("sparkforge-longname-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{}.json", "r".repeat(250)));
+    write_json(&path, &json!({"passed": true})).unwrap();
+    write_json(&path, &json!({"passed": false})).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\n  \"passed\": false\n}\n");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_non_finite_logits_difference_fails_the_reference_check() {
+    // `generate --check` folds each position's `max_err_scaled` into its worst error with
+    // `f64::max`, which drops a NaN; the error is never NaN, because a NaN or infinite difference
+    // on either side counts as infinite, so the worst error and the check fail.
+    let r = [1.0, -2.0, 0.5];
+    assert_eq!(max_err_scaled(&[1.0, -2.0, 0.5], &r), 0.0);
+    for (gpu, r) in [([f32::NAN, -2.0, 0.5], r), ([1.0, f32::INFINITY, 0.5], r), ([1.0, -2.0, 0.5], [f64::NAN, -2.0, 0.5]), ([1.0, -2.0, 0.5], [1.0, f64::INFINITY, 0.5])] {
+        let err = max_err_scaled(&gpu, &r);
+        assert_eq!(err, f64::INFINITY, "{gpu:?} against {r:?}");
+        let worst = [3e-3, err, 1e-3].into_iter().fold(0f64, f64::max);
+        assert!(!(worst < TOL));
+        assert!(matches!(Check::new(3, worst, TOL, 3), Check::Failed { .. }));
+    }
+}

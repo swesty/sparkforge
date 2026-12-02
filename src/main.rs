@@ -285,6 +285,9 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
+    if let Some(path) = json {
+        sparkforge::results::refuse_input(path, &[dir].into_iter().chain(tokenizer).collect::<Vec<_>>())?;
+    }
     let (spec, ck) = open_checkpoint(dir)?;
     if spec.hybrid.is_some() {
         anyhow::ensure!(check == 0 && bench_ctx.is_empty() && bench_prefill.is_empty(),
@@ -348,6 +351,8 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     // build its KV cache, and its logits are compared with the prefill's and then with the next
     // `check - 1` steps'.
     let cw = CheckpointWeights { ck: &ck, b: &b, m };
+    // `max_err_scaled` maps a NaN or infinite difference to infinity, so `max` here never drops a
+    // non-finite error and the tolerance check below fails on one.
     let (mut worst, mut agree) = (0f64, 0usize);
     // Compares the GPU's logits and greedy token from the step at `pos` with the reference's
     // logits `r` there.
@@ -705,6 +710,10 @@ fn main() -> Result<()> {
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, seed, json } => {
             use sparkforge::verify;
+            // Before the run, so a report path naming an input fails at once (codex-review fp:9a0be9d4c215).
+            if let Some(path) = &json {
+                sparkforge::results::refuse_input(path, &[c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).collect::<Vec<_>>())?;
+            }
             let p = build(&c)?;
             let g = codegen::generate(&p);
             // Before any CUDA call, so a planned-only model says so even without a GPU.

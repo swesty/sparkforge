@@ -42,24 +42,7 @@ pub fn max_err(gpu: &[f32], r: &[f64]) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// Worst |gpu - ref| over the tensor's largest |ref|; NaN or inf on the GPU side counts as
-/// infinite error. Used where both sides round every op to bf16 (the decode-step check): a 1-ulp
-/// difference in one op's output is expected there, and a residual add that cancels to near zero
-/// turns it into a large per-element relative error, so the error is measured against the scale
-/// of the whole tensor instead.
-pub fn max_err_scaled(gpu: &[f32], r: &[f64]) -> f64 {
-    assert_eq!(gpu.len(), r.len());
-    let amax = r.iter().fold(0f64, |a, &b| a.max(b.abs())).max(1e-30);
-    gpu.iter()
-        .zip(r)
-        .map(|(&g, &r)| {
-            let d = (g as f64 - r).abs() / amax;
-            if d.is_finite() { d } else { f64::INFINITY }
-        })
-        .fold(0.0, f64::max)
-}
-
-pub use crate::estimate::{token_estimate_us, Row};
+pub use crate::estimate::{max_err_scaled, token_estimate_us, Row};
 
 pub struct Opts {
     pub bench: bool,

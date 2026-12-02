@@ -167,6 +167,34 @@ pub fn median(xs: &[f64]) -> f64 {
     }
 }
 
+/// Refuses a report path that is one of the command's inputs, so `verify configs/x.json --json
+/// configs/x.json` fails before it runs instead of replacing the config. `inputs` are files, or
+/// directories standing for every entry directly inside them (a checkpoint directory). The test
+/// is file identity (device and inode, following symlinks), so the same path spelled
+/// differently, a symlink to an input and a hard link to one are all refused. A `dest` that does
+/// not exist yet is no input.
+pub fn refuse_input(dest: &Path, inputs: &[&Path]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(d) = std::fs::metadata(dest) else { return Ok(()) };
+    let id = |m: &std::fs::Metadata| (m.dev(), m.ino());
+    for &input in inputs {
+        let Ok(m) = std::fs::metadata(input) else { continue };
+        let same = |p: &Path, m: &std::fs::Metadata| -> Result<()> {
+            anyhow::ensure!(id(m) != id(&d), "--json {} is the input {}; refusing to overwrite it", dest.display(), p.display());
+            Ok(())
+        };
+        if !m.is_dir() {
+            same(input, &m)?;
+            continue;
+        }
+        for e in std::fs::read_dir(input).with_context(|| format!("reading {}", input.display()))? {
+            let p = e?.path();
+            if let Ok(m) = std::fs::metadata(&p) { same(&p, &m)? }
+        }
+    }
+    Ok(())
+}
+
 /// Writes `value` as pretty JSON with a trailing newline, atomically ([`write_atomic`]).
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let text = serde_json::to_string_pretty(value)? + "\n";
@@ -180,17 +208,22 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 /// partial write.
 ///
 /// The temporary file's name is unique to this call (process ID and a per-process counter), and
-/// only a file this call created is removed, so overlapping writes never delete each other's. It
-/// is created mode 0600, so it is private while written; before the rename it takes the mode of
-/// an existing regular file at `path`, so a refresh never widens a report's permissions. A new
-/// report stays 0600.
+/// only a file this call created is removed, so overlapping writes never delete each other's. The
+/// name does not include `path`'s, so it is at most 47 bytes and any destination name the file
+/// system accepts also works here. It is created mode 0600, so it is private while written; before
+/// the rename it takes the mode of an existing regular file at `path`, so a refresh never widens
+/// a report's permissions. A new report stays 0600.
+///
+/// Known limit: only the mode bits carry over, so an extended ACL on an existing report is not
+/// copied to its replacement. Every Spark runs as one account, so no other user's access depends
+/// on one.
 pub fn write_atomic(path: &Path, bytes: &[u8], write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = path.file_name().with_context(|| format!("{} names no file", path.display()))?;
+    path.file_name().with_context(|| format!("{} names no file", path.display()))?;
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".{}.{}.{}.tmp", name.to_string_lossy(), std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let tmp = dir.join(format!(".sparkforge-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
         .with_context(|| format!("writing {}", path.display()))?;
     let result = (|| {
