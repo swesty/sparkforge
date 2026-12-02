@@ -1,0 +1,238 @@
+# sparkforge performance: where it stands against vLLM
+
+Last updated 2026-12-02. Every number below comes from a merged PR body, a Linear ticket comment, or a
+saved run in the private `sparkforge-probes` repo (`runs/`, `SHA-<n>-*/`); the source is named next
+to each table. Nothing here was re-measured when this page was written.
+
+![Decode speed against vLLM](decode-vs-vllm.svg)
+
+## 1. The short answer
+
+**Conclusion.** On Qwen3.8 Flash Next at batch 1, sparkforge's decode speed without speculation is level
+with vLLM's, and about a third slower than vLLM's production recipe, which uses speculative decoding.
+Its time to first token is two orders of magnitude behind, because prefill for this model is not built yet.
+
+The comparison is on one DGX Spark (spark-5, GB10, driver 580.178.04, CUDA 13.0), the model
+`Qwen3.8-Flash-Next-NVFP4`, greedy decoding, 256 output tokens, and the same pre-tokenized prompts for
+both engines (one repeated 74-word passage, so it is a speed test, not a quality test). The vLLM side is
+the fleet's production engine (vLLM `0.1.dev21553+gab86b7073`, b12x kernels, fp8 KV cache, prefix caching,
+MTP `k=4`), and also the same engine restarted with MTP off.
+
+### Decode, tok/s
+
+| | 4K context | 32K | 128K | source |
+|---|---|---|---|---|
+| vLLM + b12x, production recipe (MTP k=4) | 43.0 | 42.9 | 55.0 | Linear SHA-914; probes `SHA-774-flash-next-runtime` §2 |
+| vLLM + b12x, same recipe, MTP off | 28.33 | 28.15 | 27.42 | same, §3 |
+| sparkforge at SHA-774 (`d73117e`), no speculation | 17.42 | 17.24 | 16.89 | SHA-774 comment; probes §1 |
+| sparkforge + SHA-915 QSA attention (`14be126`) | **28.81** | **28.65** | not re-measured | SHA-915 comment; probes §5 |
+| sparkforge + SHA-915 + SHA-948 PDL (`45811d9`) | 29.88 at position 4096 | not run | not run | SHA-948 comment; probes `SHA-948-pdl` |
+
+How to read the table:
+
+- **Direct observation:** with SHA-915 in place, sparkforge measured 28.81 and 28.65 tok/s against
+  vLLM's MTP-off 28.33 and 28.15, which is 1.7% and 1.8% faster. The 103-token smoke prompt measured
+  29.48 against 28.63 (3.0% faster).
+- **Direct observation:** against vLLM's production recipe (MTP on), sparkforge's 28.81 tok/s is 33% slower.
+  sparkforge has no speculative decoding yet (SHA-775, status Later).
+- **Caveat on the MTP rows:** vLLM's MTP acceptance on this prompt was 36–67% depending on the run, so
+  the MTP row is noisy (the 128K spread of 38.1 to 56.7 tok/s follows acceptance, not step time). Fleet
+  traffic has run at about 82% acceptance.
+- **Caveat on the PDL row:** 29.88 tok/s is a separate A/B run (position 4096, 256 steps) on a build that
+  also has the PDL switch. Its own PDL-off baseline measured 29.35 and 29.42, so the PDL gain is
+  +0.5 tok/s (−0.56 ms per token), not the 1.1 tok/s difference from the 28.81 row.
+- **Status:** the Flash Next runtime behind the first sparkforge row merged in PR #68 (`675dad5`), but that row was
+  measured at `d73117e`, a commit on the PR branch, and `main` has not been re-measured. The SHA-915 row needs open PR #82, and the
+  SHA-948 row needs a branch with no PR yet. See section 5.
+
+### Time to first token (cold, no prefix-cache hits)
+
+| prompt | vLLM, MTP off | vLLM, MTP on | sparkforge | source |
+|---|---|---|---|---|
+| 4K | 1.22 s | 1.38 s | 140 s | probes §2, §3, §5 |
+| 16K | 4.70 s | 4.98 s | not measured | probes §6 (SHA-914) |
+| 32K | 9.62 s | 10.1 s | 1,129 s | probes §2, §3, §5 |
+| 128K | not measured cold | not measured cold | about 2 h (7,585 s at `d73117e`) | probes §2, §3 |
+
+The 128K row has no cold vLLM figure. Both vLLM runs at 128K reused 28,672 of the 131,072 prompt tokens from the prefix cache, so they are
+not comparable with the zero-hit rows above: 37.1 s with MTP off and 39.2 s with MTP on. They are a lower bound on a cold run, and the
+cold figure is still to be measured. Every other vLLM value in this table is a first run that reported 0 prefix-cache hits
+(0 / 4,096, 0 / 16,384 and 0 / 32,768 prompt tokens, with MTP off and on; `summary.md` in each probes run directory).
+
+sparkforge's number is high because the Flash Next runtime feeds each prompt token through the decode
+graph one at a time. The dense BF16 prefill GEMMs and attention exist (section 6), but the prefill
+kernels for Flash Next's NVFP4 and MXFP8 experts, QSA sparse attention and Gated DeltaNet do not
+(SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, all in Later). The bar for the project is a 16K cold
+prefill under 1.5 s against vLLM's 4.70 s; the compute floor is about 0.74 s (SHA-914).
+
+### Other engines (self-reported, not reproduced here)
+
+- **DGPP** (open source, GB10 only): 43.5–51.9 tok/s with MTP depth 1; cold prefill 1.36 / 4.52 / 18.05 s
+  at 2K / 8K / 32K.
+- **Flux** (GB10): an opt-in 16K prefill at 8,712 tok/s (about 1.9 s), passing 16 of 18 exactness checks.
+- **SGLang**: not in mainline for this model; a PR-branch build reports 41–42 tok/s on two Sparks.
+
+Reproducing DGPP and SGLang on spark-5 with the same harness is the last item in SHA-914's work list.
+
+## 2. How the decode step got from 57 ms to 34 ms
+
+Batch-1 decode is limited by the bytes read per token, so its speed is set by bytes over bandwidth. "Bytes per token"
+means the weights and state one decode step actually touches, not the checkpoint size: each of the 48 layers holds 512 routed
+experts, but a token is routed to 10 of them, so only those 10 are read. The planner
+(`plan-b5efc54.txt`, probes `SHA-916-decode-byte-budget`) counts 7,337.3 MB per token from these rows: routed experts 1,327.1 MB
+(10 of 512 per layer: 884.7 MB gate/up plus 442.4 MB down), shared expert 243.3 MB, router 125.8 MB, GDN and QSA projections
+2,794.1 MB, HyperConnection 1,283.2 MB, lm_head 1,271.4 MB, PLE projections 65.5 MB, GDN recurrent state 226.5 MB, and
+0.4 MB of small tensors. These rows sum to 7,337.3 MB. The count is context-free: it excludes KV-cache reads, which the planner
+adds separately (7.388 GB per token at its planning context). The measurements agree with the planned bytes to within 1% for
+every GEMV (Nsight Compute, SHA-916).
+
+| step | what changed | step time at 4K | decode tok/s | ticket |
+|---|---|---|---|---|
+| Runtime first working | step program, one CUDA graph per step, sampler, PLE | 57.2 ms (GPU span) | 17.4 | SHA-774 |
+| QSA sparse attention rewritten | one CTA per query head walking positions one at a time (1,954 µs per launch) became 32 lane groups with 16-byte FP8 loads (42 µs per launch) | 34.2 ms (GPU span) | 28.8 | SHA-915 |
+| PDL on the decode graph | each kernel starts streaming weights while its predecessor drains | 33.3 ms (GPU span; wall clock 34.03 → 33.47) | 29.9 | SHA-948 |
+| vLLM, MTP off (for reference) | | 35.3 ms per token | 28.3 | SHA-914 |
+
+**Where SHA-915's 23 ms came from (observation).** A node-level Nsight Systems trace of the 4096-token run
+showed `qsa_sparse_attention` growing from 1.12 ms to 23.5 ms per step between position 64–128 and the
+decode region, which was +22.40 ms of the +22.54 ms total growth; every other kernel changed by less
+than 0.12 ms. The growth stops because the attended set stops growing: the indexer selects at most 512 groups of four positions
+(2,048 positions), and the kernel also attends the trailing tokens of the last incomplete group, so the widest case is
+2,051 positions (512 groups plus 3 trailing tokens; the `qsa_sparse_attention` check and benchmark use that 2,051 width). After the
+rewrite the kernel costs 0.50 ms per step for 12 layers, and decode at 4K and 32K is within 3% of the
+103-token rate.
+
+**What PDL did and did not do (observation, with the explanation labelled as inference).** Output tokens
+were identical with PDL on and off on the smoke prompt and the 4096 prompt (the 32,768 prompt was not
+run). The gain is 0.56 ms per token untraced (wall clock, 29.38 → 29.88 tok/s) and 0.92 ms traced (mean step span). The
+0.24–0.76 ms estimate was built from per-launch savings on one GEMV (0.5–1.6 µs × 474 launches), so it is closest to the
+untraced figure: 0.56 ms falls inside it, while the traced 0.92 ms is 0.16 ms above its upper bound. Phase 1
+alone (every kernel waits first) showed no clear gain. The per-kernel trace shows `gemv_hc_up` −1.33 ms and
+`gemv_hc_down_inject` −0.53 ms, offset by `moe_mixed_down` +1.08 ms and `gdn_recurrence` +0.60 ms. Inference,
+not measured: the early weight streams compete with the predecessor's last wave, so part of each
+successor's gain shows up as a loss on the predecessor. The two tests that would settle it are in the
+SHA-948 comment.
+
+## 3. What is left: the byte budget
+
+![Where the step is above the floor](step-budget.svg)
+
+**Floors.** The planner ceiling is 31.9 tok/s (31.3 ms). The 273 GB/s spec would allow 26.88 ms. A streaming-read
+probe on spark-5 reached 262.6 GB/s at best, so the practical floor for 7,337 MB is about 27.9 ms (about 35.8 tok/s).
+The step is 34.3 ms, which is 6.4 ms above the practical floor. Persistent grid-stride loops reach only
+234–240 GB/s, but one-pass grids and 1024-thread CTAs over 16 KB chunks reach 255–263 GB/s, so the gap
+looks like access shape, not hardware (SHA-916 comment; this is an inference that each kernel ticket tests).
+
+**Per-kernel budget** (`runs/2026-12-01-SHA-915-nsys-node-4096`, decode region 4096–4351, sparkforge `b5efc54`;
+bytes from the planner). Two different gaps appear on this page, so each is labelled: "over floor" in the table is a
+kernel's time minus its bytes at the **273 GB/s spec**, counted for bandwidth kernels only (6.52 ms in total, against a
+26.88 ms floor). The whole step, including latency-bound kernels and gaps, is 34.32 ms, which is 6.4 ms over the
+**27.9 ms practical floor** at the measured 262.6 GB/s peak. The first gap is a per-kernel ranking; the second is the gap to a streaming-read
+reference, and the two are not the same number. Neither is a savings estimate. The 27.9 ms floor uses the context-free
+7,337 MB count, which leaves out KV-cache reads and counts GDN state traffic that can be served from L2, and the measured step
+keeps 0.87 ms of latency-bound kernels and 0.06 ms of gaps even if every bandwidth kernel reached the floor. A recoverable-time estimate
+would need the DRAM and cache bytes at the traced context, which this page does not have.
+
+| kernel | launches/step | ms/step | GB/s in graph | % of 273 | ms over floor | ticket |
+|---|---|---|---|---|---|---|
+| `moe_mixed_gate_up` | 48 | 4.98 | 210 | 77% | 1.15 | SHA-804 |
+| `gemv_gdn_in_proj` | 36 | 6.89 | 229 | 84% | 1.12 | **no ticket yet** |
+| `gemv_hc_down_inject` | 96 | 3.24 | 198 | 72% | 0.89 | SHA-941 |
+| `gemv_lm_head` | 1 | 5.34 | 238 | 87% | 0.69 | SHA-805, SHA-781 |
+| `gemv_gdn_out_proj` | 36 | 2.81 | 208 | 76% | 0.67 | SHA-943 |
+| `moe_mixed_down` | 48 | 2.55 | 206 | 75% | 0.63 | SHA-804 |
+| `gemv_hc_up` | 97 | 2.84 | 224 | 82% | 0.51 | SHA-941 |
+| `moe_router` | 48 | 0.82 | 154 | 56% | 0.36 | SHA-942 |
+| `gemv_qsa_in_proj` | 12 | 1.92 | 230 | 84% | 0.30 | SHA-943 |
+| `gemv_qsa_o_proj` | 12 | 0.92 | 211 | 77% | 0.21 | SHA-943 |
+| `gdn_recurrence` | 36 | 0.75 | 303 (writes hit L2) | – | −0.08 | not a target |
+| **bandwidth kernels, total** | | 33.39 | 220 | | **6.52** | |
+| latency-bound kernels (QSA attention 0.51, index select 0.22, others) | 51 | 0.87 | – | – | – | |
+
+**What Nsight Compute says about the large GEMVs (observation).** One launch each, cold L2, real shapes:
+they run at 64–87% of 273 GB/s with 50–77% occupancy, the dominant stall is `long_scoreboard` (warps
+waiting on memory), and six of them run only 1.1–2.5 waves per SM, so the last wave leaves SMs idle.
+Those six kernels make up 337 of the step's 525 launches. `moe_router` launches 64 CTAs (0.22 waves) at
+23% occupancy. The hypothesis that one-row-per-CTA shapes recover the bandwidth held for
+`gemv_hc_down_inject` in isolation (211 → 247 GB/s), but there the fused combine and norm cost more than the
+shape did, so the design that tested best is a separate pre-pass plus a one-row GEMV launched with PDL
+(31.84 → 28.15 µs, SHA-941).
+
+**Levers still open, by ms at stake** (the first four overlap, so the numbers do not add):
+wave tails and PDL on the 337 short launches (4.05 ms over floor together), MoE gate/up and down (1.8 ms), HyperConnection
+GEMVs (1.4 ms), router (0.36 ms), then fewer bytes: FP8 or lossless 12-bit storage for the BF16 tensors
+(`lm_head` is 1.27 GB of BF16; SHA-916, SHA-781), and speculative decoding (SHA-775).
+
+## 4. Dense models, for reference
+
+These runs check the runtime and the kernel families on models with an easy reference. There is no vLLM
+measurement of them on record, so this section makes no comparison.
+
+**Llama 3.1 8B, BF16, end to end** (PR #26, spark-5, CUDA 13.0, 2026-11-26; one CUDA graph per step; the first 24
+steps match the CPU reference with a worst logit error of 1.37e-2 against a tolerance of 1/64):
+
+| context | measured | planner ceiling |
+|---|---|---|
+| 1K | 15.5 tok/s | 15.5 |
+| 4K | 15.0 | 15.1 |
+| 32K | 12.1 | 12.2 |
+
+The BF16 GEMVs already run at about 90% of the 273 GB/s spec (`lm_head` 235–251 GB/s across days), so a
+dense BF16 model has no GEMV headroom left. Its remaining gains are fewer bytes (NVFP4 or W4A16) and fewer launches.
+
+**Qwen3-30B-A3B decode estimate at 32K** (sum of verified kernel times, not an end-to-end run): BF16 24.4 tok/s
+against a planner ceiling of 25.3; NVFP4 39.4 tok/s against 43.5.
+
+## 5. What is merged and what is not
+
+`main` has every kernel, the weight loader, the verify harness, the CPU reference, the dense BF16
+decode and prefill runtime, and (since PR #68) an experimental batch-one Flash Next `generate` path. The QSA attention
+rewrite that brings it to 28.8 tok/s is not on `main` yet.
+
+| work | ticket | state | where |
+|---|---|---|---|
+| Flash Next step runtime (graph per step, arenas, sampler, PLE) | SHA-774 | merged, 28 tok/s gate not met by this PR alone (17.4 tok/s) | PR #68 (`675dad5`) |
+| QSA sparse attention rewrite (23.5 → 0.50 ms per step) | SHA-915 | measured, PR open | PR #82 |
+| PDL across the decode graph (−0.56 ms per token) | SHA-948 | measured, branch stacked on SHA-915, no PR yet | branch `sha-948-…` |
+| HyperConnection GEMV rework | SHA-941 | in progress, prototypes only (branch has no commits past SHA-915) | probes `SHA-916-decode-byte-budget/hcdown-shape` |
+| Decode step below 35 ms: byte budget, FP8 or bf12 for BF16 weights | SHA-916 | in progress; budget and bandwidth probe done | probes `SHA-916-decode-byte-budget` |
+| `moe_router`, MXFP8 waves, MoE gate/up and down | SHA-942, SHA-943, SHA-804 | not started | |
+| MTP speculative decoding | SHA-775 | Later | |
+| Flash Next prefill kernels | SHA-757, 759, 776, 777, 778, 883 | Later | |
+| Golden-activation and logprob harness against the fleet stack | SHA-773 | Soon; needed before any lossy storage and for token parity | |
+
+SHA-774's open items against its own done-when: the 28 tok/s gate (met only with SHA-915 stacked on it, and not re-measured at 128K) and
+teacher-forced logprob agreement with the fleet engine. In the one greedy comparison on record, sparkforge and vLLM
+agreed on the first 12 output tokens of the 103-token smoke prompt and then diverged.
+
+## 6. Prefill (dense models)
+
+Numbers for Llama 3.1 8B shapes on spark-5 (`verify --bench`), which is the dense path that exists today:
+
+| kernel | result | reference |
+|---|---|---|
+| BF16 GEMMs, M = 2048 | 65.6–75.1 TFLOP/s | cuBLAS (PyTorch 2.13) 81.3–100.8 TFLOP/s |
+| `attn_prefill` (FlashAttention-2 style), 2048 / 8192 tokens | 68.4–68.9 / 79.6–80.3 TFLOP/s | a 192 × 64 tile reaches 85.3 at 8192 |
+| Llama 3.1 8B prompt, end to end (`generate`) | 4,176 tok/s at 2,048 tokens (490 ms to first token); 3,859 tok/s at 8,192 | |
+
+The BF16 GEMMs are at 70–92% of cuBLAS depending on the shape; `gemm_down_proj` (K = 14,336) is the weakest at 70%.
+Flash Next's prefill targets, set in SHA-914: every kernel at least 60% of the measured `mma.sync` peak for its
+format (249 TFLOPS for FP8 m16n8k32, 498 TFLOPS for FP4 m16n8k64), and 16K prompts prefilled in 16K chunks so the
+experts are read a quarter as often as with 4K chunks.
+
+## 7. How to reproduce a number
+
+- **Kernel rows:** `cargo run --release --features cuda -- verify <config> --bench` on a GB10. Every PR that cites a number
+  records the host, CUDA version and the run.
+- **Saved runs:** `tools/save-run.sh <ticket> <label> -- verify <config> --bench` in `sparkforge-probes` stores the command,
+  output, commit, environment and a source hash for each side under `runs/`. `PROFILE=nsys` or `PROFILE=ncu` keeps the report.
+- **Decode against vLLM:** `SHA-774-flash-next-runtime/` in `sparkforge-probes` holds the shared prompt builder, the vLLM harness
+  (`vllm-baseline/vllm_baseline.py`), the MTP-off launcher and the context sweep (`context-sweep/run-sweep.sh`).
+- **Budget:** `SHA-916-decode-byte-budget/byte_budget.py` joins `sparkforge plan` output with a node-level trace.
+
+**Things that make rows incomparable.** Session bandwidth varies by a few percent (the Llama `lm_head` read 235–251 GB/s on
+different days). The MoE layer bench moved to DRAM-rotated weight sets in PR #45 and the QSA select bench to L2-evicted keys
+in PR #53, so rows before and after those PRs differ. The vLLM engine shares the GPU and some runs were discarded when it was
+busy. Full-model runs stop the vLLM lane on spark-5 and need approval each time.
+
+Per-kernel history, with the PR behind each number, is in [kernels.md](kernels.md).
