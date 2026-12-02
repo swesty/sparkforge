@@ -27,9 +27,12 @@ a decode runtime (`src/forward.rs` for dense models, `src/engine/` for Flash Nex
   the runtime and must be checked by `verify`. A `planned` entry keeps its launch shape but has no source, is never
   loaded, and `verify` lists it as skipped (code: `src/codegen.rs`, `KernelEntry::status`; spec `kernel-codegen`,
   "Kernel status separates generated code from planned work", "Planned entries have no code and do not run").
-- **A kernel is generated only when its shape preconditions hold.** The planner returns `None` (or leaves a GEMV
-  `planned`) for any shape whose kernel would fail a `static_assert` or a GB10 limit, so a plan never promises a kernel
-  that does not compile. The preconditions below come from those planner checks and the templates' `static_assert`s.
+- **Most kernels are generated only when their shape preconditions hold.** For most op classes the planner returns
+  `None` (or leaves a GEMV `planned`) for a shape whose kernel would fail a `static_assert` or a GB10 limit. That is not
+  a guarantee: dense RMSNorm has no such check, so a hidden size that is not a multiple of 256 (2,688, say) still plans
+  and then fails to compile (see "RMSNorm" below; code: `plan.rs`, `plan_norm`). Treat a clean plan for a new shape as
+  a claim to check with `emit` and a compile, not as proof. The preconditions below come from the planner checks and
+  the templates' `static_assert`s.
 - **Every kernel dimension is a `constexpr`** filled into a template (`fill` replaces `@NAME@` placeholders), so NVRTC
   unrolls per shape (code: `src/codegen.rs`, module doc and `fill`). The manifest's cache key hashes the source; a
   hybrid's key also hashes the plan JSON.

@@ -513,9 +513,10 @@ embedding) in BF16, 2.9 to 5.6 ms at 262.6 GB/s (unverified arithmetic). Flash N
 Argmax over 200K logits is latency-bound; see [playbooks/sampler.md](playbooks/sampler.md).
 
 **Padded vocabularies** (published: Inkling header and modelling code). Inkling's embedding and `unembed` tensors have
-201,024 rows, but HF's `lm_head` has `unpadded_vocab_size` 200,058 rows. An engine that multiplies all 201,024 rows
-reads 4.5 MB more and must keep the 966 padding logits out of the argmax and the logprob normalization (unverified:
-whether those rows are zero was not checked).
+201,024 rows, but HF's `lm_head` has `unpadded_vocab_size` 200,058 rows. An engine must either project only the
+200,058 real rows or keep the 966 padding logits out of the argmax and the logprob normalization, whatever the padding
+rows hold. Zero rows are not safe: they give logits of exactly 0, which win a greedy argmax at any position where every
+real logit is negative, and add 966 to the softmax denominator. Projecting all 201,024 rows also reads 4.5 MB more.
 
 **sparkforge status** (code). Supported: `gemv_lm_head` sized by `vocab_size` (`inventory.rs`), BF16 or MXFP8 per the
 format map. `unpadded_vocab_size` is unread, so today the head would be planned at 201,024 rows.
@@ -565,5 +566,7 @@ follows the layers:
 - **Does the oracle's transformers path quantize activations for the NVFP4 experts, as the checkpoint's
   `required_activation_quantization` says?** If HF runs W4A16 while vLLM runs W4A4, the bar and the reference differ
   numerically. Decision experiment: compare HF and vLLM top-1 agreement on the fixed prompt set before agents start.
-- **Are the 966 padding rows of Inkling's `unembed` zero?** Read them from the checkpoint; if they are not, an engine
-  that multiplies all 201,024 rows must mask them.
+- **Does the accepted engine keep Inkling's 966 padding logits out of selection and normalization?** It must, whether
+  or not the padding rows are zero (see "Padded vocabularies" above). Decision experiment: a crafted step where every
+  real logit is negative; greedy must return a token below 200,058, and the log-probabilities over the real rows must
+  match transformers'.

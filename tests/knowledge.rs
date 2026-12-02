@@ -30,8 +30,17 @@ fn expected_unit(field: &str) -> Option<&'static str> {
 type Entry = (PathBuf, Result<String, &'static str>);
 
 /// Every entry under `dir`, sorted, without following symbolic links: a link or other non-regular entry is reported,
-/// not read, so nothing outside the pack can satisfy a check.
-fn entries_under(dir: &Path) -> Vec<Entry> {
+/// not read, so nothing outside the pack can satisfy a check. `Err` when `dir` itself is not a real directory (a
+/// symbolic link to a pack elsewhere, say).
+fn entries_under(dir: &Path) -> Result<Vec<Entry>, String> {
+    match std::fs::symlink_metadata(dir).map(|m| m.file_type()) {
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+        Ok(k) if k.is_symlink() => {
+            return Err(format!("{}: a symbolic link; the pack must be a real directory in the checkout", dir.display()))
+        }
+        Ok(k) if !k.is_dir() => return Err(format!("{}: not a directory", dir.display())),
+        Ok(_) => {}
+    }
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -51,21 +60,21 @@ fn entries_under(dir: &Path) -> Vec<Entry> {
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    Ok(out)
 }
 
 /// What is wrong with `text`'s header, if anything. The page must open, on its first line, with an HTML comment
-/// holding both the license line and a non-empty `Author:` line; lines anywhere else (a fenced example, say) don't
-/// count.
+/// holding both the license line and a non-empty `Author:` line. The comment ends at the first `-->`, wherever it
+/// sits on its line, so lines after it (or anywhere else, such as a fenced example) don't count.
 fn header_problem(text: &str) -> Option<&'static str> {
-    let mut lines = text.lines();
-    if lines.next().map(str::trim) != Some("<!--") {
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    if first.trim() != "<!--" {
         return Some("does not open with a `<!--` author and license header on its first line");
     }
-    let block: Vec<&str> = lines.take_while(|l| l.trim() != "-->").map(str::trim).collect();
-    if !text.lines().skip(1).any(|l| l.trim() == "-->") {
+    let Some(end) = rest.find("-->") else {
         return Some("its opening header comment is never closed with `-->`");
-    }
+    };
+    let block: Vec<&str> = rest[..end].lines().map(str::trim).collect();
     let license = block.contains(&LICENSE_LINE);
     let author = block.iter().any(|l| l.strip_prefix("Author:").is_some_and(|a| !a.trim().is_empty()));
     match (author, license) {
@@ -91,9 +100,10 @@ fn header_failures(entries: &[Entry]) -> Vec<String> {
         .collect()
 }
 
-/// A value cell parsed as a leading number (thousands separators allowed) and the unit right after it: "25,165,824 B
-/// (24 MiB)" is (25165824, "B"), "48" is (48, ""). `None` when the cell doesn't start with a digit.
-fn value_and_unit(cell: &str) -> Option<(f64, String)> {
+/// A value cell split into its leading number (thousands separators allowed), the unit right after it, and the rest
+/// of the cell: "25,165,824 B (24 MiB)" is (25165824, "B", "(24 MiB)"), "48" is (48, "", ""). `None` when the cell
+/// doesn't start with a digit.
+fn cell_parts(cell: &str) -> Option<(f64, String, String)> {
     let cell = cell.trim();
     if !cell.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
@@ -101,9 +111,49 @@ fn value_and_unit(cell: &str) -> Option<(f64, String)> {
     let end = cell.find(|c: char| !(c.is_ascii_digit() || c == ',' || c == '.')).unwrap_or(cell.len());
     let num: String = cell[..end].chars().filter(|c| *c != ',').collect();
     let value = num.trim_end_matches('.').parse().ok()?;
-    let unit = cell[end..].split_whitespace().next().unwrap_or("");
-    let unit = if unit.starts_with('(') { "" } else { unit };
-    Some((value, unit.to_string()))
+    let after = cell[end..].trim_start();
+    let unit = if after.starts_with('(') { "" } else { after.split_whitespace().next().unwrap_or("") };
+    Some((value, unit.to_string(), after[unit.len()..].trim().to_string()))
+}
+
+/// Bytes per unit, for the units a byte count may be restated in.
+fn bytes_per(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "B" => 1.0,
+        "KiB" => 1024.0,
+        "MiB" => 1024.0 * 1024.0,
+        "GiB" => 1024.0 * 1024.0 * 1024.0,
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        _ => return None,
+    })
+}
+
+/// What is wrong with the text after a cell's value and unit, if anything. Only parenthesized notes may follow; a note
+/// that starts with a number must restate the same quantity ("(24 MiB)" after 25,165,824 B), so a cell can't carry two
+/// different values.
+fn trailing_problem(value: f64, unit: &str, rest: &str) -> Option<String> {
+    let mut s = rest.trim();
+    while !s.is_empty() {
+        let Some(close) = s.strip_prefix('(').and_then(|t| t.find(')')) else {
+            return Some(format!("has text after its value and unit that is not a parenthesized note: \"{s}\""));
+        };
+        let inner = &s[1..=close];
+        s = s[close + 2..].trim_start();
+        if let Some((n, u, _)) = cell_parts(inner) {
+            let same = if u == unit {
+                n == value
+            } else {
+                matches!((bytes_per(unit), bytes_per(&u)), (Some(a), Some(b)) if n * b == value * a)
+            };
+            if !same {
+                let stated = if unit.is_empty() { value.to_string() } else { format!("{value} {unit}") };
+                return Some(format!("restates {stated} as \"{inner}\" in the same cell; the two disagree"));
+            }
+        }
+    }
+    None
 }
 
 /// The data rows of the page's planner-values table (under `PLANNER_SECTION`, up to the next `## ` heading, after
@@ -158,14 +208,18 @@ fn gb10_failures(page: &str, target: &Target) -> Vec<String> {
             continue;
         };
         let expected = n.as_f64().unwrap();
-        match value_and_unit(cell) {
+        match cell_parts(cell) {
             None => out.push(format!("{GB10_PAGE}: `{field}` has no leading number in \"{cell}\"; target.rs has {expected}")),
-            Some((v, _)) if v != expected => out.push(format!("{GB10_PAGE}: `{field}` is {v} on the page but {expected} in src/target.rs")),
-            Some((_, u)) if u != unit => out.push(format!(
+            Some((v, _, _)) if v != expected => out.push(format!("{GB10_PAGE}: `{field}` is {v} on the page but {expected} in src/target.rs")),
+            Some((_, u, _)) if u != unit => out.push(format!(
                 "{GB10_PAGE}: `{field}` has unit \"{u}\" on the page; target.rs's value is in \"{}\"",
                 if unit.is_empty() { "no unit (a count)" } else { unit }
             )),
-            Some(_) => {}
+            Some((v, u, rest)) => {
+                if let Some(why) = trailing_problem(v, &u, &rest) {
+                    out.push(format!("{GB10_PAGE}: `{field}` {why}"));
+                }
+            }
         }
     }
     for f in REQUIRED {
@@ -178,7 +232,7 @@ fn gb10_failures(page: &str, target: &Target) -> Vec<String> {
 
 #[test]
 fn every_pack_file_is_a_markdown_page_with_an_author_and_license_header() {
-    let entries = entries_under(Path::new(PACK));
+    let entries = entries_under(Path::new(PACK)).unwrap_or_else(|e| panic!("{e}"));
     assert!(entries.iter().any(|(p, _)| p == Path::new(GB10_PAGE)), "{GB10_PAGE} is missing from the pack");
     let failures = header_failures(&entries);
     assert!(failures.is_empty(), "knowledge pack files without a valid header:\n{}", failures.join("\n"));
@@ -186,6 +240,8 @@ fn every_pack_file_is_a_markdown_page_with_an_author_and_license_header() {
 
 #[test]
 fn the_gb10_page_agrees_with_target_rs() {
+    let kind = std::fs::symlink_metadata(GB10_PAGE).unwrap_or_else(|e| panic!("{GB10_PAGE}: {e}")).file_type();
+    assert!(kind.is_file(), "{GB10_PAGE}: not a regular file inside the pack");
     let page = std::fs::read_to_string(GB10_PAGE).unwrap();
     let failures = gb10_failures(&page, &GB10);
     assert!(failures.is_empty(), "the GB10 page disagrees with src/target.rs:\n{}", failures.join("\n"));
@@ -207,6 +263,10 @@ fn a_file_without_a_header_fails_naming_the_file() {
             ok("# Header example\n\n```\n<!--\nSPDX-License-Identifier: Apache-2.0\nAuthor: someone\n-->\n```\n"),
         ),
         (PathBuf::from("knowledge/unclosed.md"), ok("<!--\nSPDX-License-Identifier: Apache-2.0\nAuthor: someone\n")),
+        (
+            PathBuf::from("knowledge/closed-early.md"),
+            ok("<!--\n--> end of header\nSPDX-License-Identifier: Apache-2.0\nAuthor: someone\n-->\n"),
+        ),
         (PathBuf::from("knowledge/notes.txt"), ok(GOOD_HEADER)),
         (PathBuf::from("knowledge/blob.md"), Err("not UTF-8 text, so it can't carry the header")),
     ];
@@ -218,6 +278,7 @@ fn a_file_without_a_header_fails_naming_the_file() {
         "knowledge/late.md: does not open with",
         "knowledge/fenced.md: does not open with",
         "knowledge/unclosed.md: its opening header comment is never closed",
+        "knowledge/closed-early.md: no author and license lines in its opening header",
         "knowledge/notes.txt: not a Markdown (.md) page",
         "knowledge/blob.md: not UTF-8",
     ];
@@ -237,10 +298,25 @@ fn a_symlink_in_the_pack_fails_even_when_its_target_has_a_header() {
     std::fs::write(&outside, GOOD_HEADER).unwrap();
     std::fs::write(pack.join("ok.md"), GOOD_HEADER).unwrap();
     std::os::unix::fs::symlink(&outside, pack.join("notes.md")).unwrap();
-    let f = header_failures(&entries_under(&dir.join("knowledge")));
+    let f = header_failures(&entries_under(&dir.join("knowledge")).unwrap());
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(f.len(), 1, "{f:#?}");
     assert!(f[0].ends_with("knowledge/playbooks/notes.md: a symbolic link; pack files must be regular files inside knowledge/"), "{f:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pack_root_that_is_a_symlink_fails_naming_the_root() {
+    let dir = std::env::temp_dir().join(format!("sparkforge-knowledge-root-{}", std::process::id()));
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("gb10.md"), GOOD_HEADER).unwrap();
+    let root = dir.join("knowledge");
+    std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+    let r = entries_under(&root);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let e = r.expect_err("a symlinked root must fail");
+    assert!(e.ends_with("knowledge: a symbolic link; the pack must be a real directory in the checkout"), "{e}");
 }
 
 /// The real GB10 page with one table row's first two cells replaced.
@@ -303,6 +379,19 @@ fn the_right_digits_with_the_wrong_unit_fail_naming_the_field() {
 }
 
 #[test]
+fn a_cell_that_restates_its_value_differently_fails_naming_the_field() {
+    let f = gb10_failures(&page_with("l2_bytes", "25,165,824 B (16 MiB)"), &GB10);
+    assert_eq!(f, [format!("{GB10_PAGE}: `l2_bytes` restates 25165824 B as \"16 MiB\" in the same cell; the two disagree")]);
+    let f = gb10_failures(&page_with("sm_count", "48 (46 usable)"), &GB10);
+    assert_eq!(f, [format!("{GB10_PAGE}: `sm_count` restates 48 as \"46 usable\" in the same cell; the two disagree")]);
+    let f = gb10_failures(&page_with("l2_bytes", "25,165,824 B or 16 MiB"), &GB10);
+    assert_eq!(f, [format!("{GB10_PAGE}: `l2_bytes` has text after its value and unit that is not a parenthesized note: \"or 16 MiB\"")]);
+    // Consistent restatements and plain notes pass.
+    assert!(gb10_failures(&page_with("l2_bytes", "25,165,824 B (24 MiB) (25.165824 MB)"), &GB10).is_empty());
+    assert!(gb10_failures(&page_with("sm_count", "48 (device query)"), &GB10).is_empty());
+}
+
+#[test]
 fn a_planner_row_without_backticks_fails_instead_of_dropping_out() {
     let page = page_with_row("max_threads_per_sm", "max_threads_per_sm", "2,048");
     let f = gb10_failures(&page, &GB10);
@@ -325,10 +414,11 @@ fn a_missing_required_row_or_an_unknown_field_fails() {
 
 #[test]
 fn values_are_read_with_thousands_separators_and_their_unit() {
-    assert_eq!(value_and_unit("25,165,824 B (24 MiB)"), Some((25_165_824.0, "B".into())));
-    assert_eq!(value_and_unit("273 GB/s"), Some((273.0, "GB/s".into())));
-    assert_eq!(value_and_unit("1,536"), Some((1536.0, String::new())));
-    assert_eq!(value_and_unit("114 GiB"), Some((114.0, "GiB".into())));
-    assert_eq!(value_and_unit("48 (device query)"), Some((48.0, String::new())));
-    assert_eq!(value_and_unit("none"), None);
+    let parts = |v: f64, u: &str, r: &str| Some((v, u.to_string(), r.to_string()));
+    assert_eq!(cell_parts("25,165,824 B (24 MiB)"), parts(25_165_824.0, "B", "(24 MiB)"));
+    assert_eq!(cell_parts("273 GB/s"), parts(273.0, "GB/s", ""));
+    assert_eq!(cell_parts("1,536"), parts(1536.0, "", ""));
+    assert_eq!(cell_parts("114 GiB"), parts(114.0, "GiB", ""));
+    assert_eq!(cell_parts("48 (device query)"), parts(48.0, "", "(device query)"));
+    assert_eq!(cell_parts("none"), None);
 }

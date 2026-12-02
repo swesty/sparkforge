@@ -129,6 +129,17 @@ resume from the last accepted row. Two designs:
   unverified). After acceptance, fold only the accepted rows into the state, either in a separate pass or deferred
   into the next step's state load. TensorFold does this for its Qwen 3.5 path (published, below). The state is then
   read and written about once per verify step, as in a single-token step.
+- **Either design must also restore the conv history.** The causal conv1d in `gemv_gdn_in_proj`'s epilogue keeps its
+  own state: the last three inputs of each of 10,240 channels in BF16, 61,440 B per layer, shifted from `conv_in` to
+  `conv_out` each step (code: `conv_state_bytes`; `GDN_CONV_PRE` and `GDN_CONV_STORE` in `src/codegen.rs`). After a
+  partial rejection that history must stand where it stood after the last accepted row, not after row M. With snapshot
+  slots, write a conv history beside each state snapshot: 61,440 B per layer per row, 2.2 MB per row over 36 layers
+  (arithmetic, unverified). With log and fold, rebuild it from the pre-step history followed by the accepted rows'
+  conv inputs, keeping the last three; the verify step computes those inputs anyway. Keep them (10,240 × 2 B = 20 KB
+  per row per layer) until acceptance is known, beside the pre-step history in its own slot (the separate `conv_in` /
+  `conv_out` pointers allow it). Restoring only the recurrent matrix would feed rejected tokens into the next step's
+  convolution. Check for either design: after a partial rejection, the next step's output, state and conv history must
+  match ordinary decode of the accepted prefix.
 
 Our 2026-11-18 study of TensorFold (consumer-gpu-kernel-guide `guides/tensorfold-vs-vllm/report.html`) estimated log
 and fold at about 1–4% of decode at 1–8 streams and about 160 MiB less state per request, for the models that study
