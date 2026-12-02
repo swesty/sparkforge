@@ -22,20 +22,25 @@ disagrees with `src/target.rs`.
 
 ## Pages
 
-| page | what it holds | status |
-|---|---|---|
-| [gb10.md](gb10.md) | Hardware facts, bandwidth by access pattern, compute peaks, occupancy by register count, profiling limits | written |
-| [playbooks/gemv-m1.md](playbooks/gemv-m1.md) | Batch-1 decode GEMV (BF16, MXFP8, NVFP4): current best, what was tried, open questions | written |
-| [playbooks/moe-grouped-gemv.md](playbooks/moe-grouped-gemv.md) | Router and grouped routed-expert GEMVs, the fused MoE layer | written |
-| [moe-routing-flash-next.md](moe-routing-flash-next.md) | Measured routing on Flash Next: distinct experts per window, expert skew | written |
-| `playbooks/gemv-m2-5.md` | GEMVs for 2 to 5 rows (MTP verify, SHA-979) | planned |
-| `playbooks/gdn-recurrence.md`, `qsa-attention.md`, `hyperconnection.md`, `sampler.md` | The other decode kernel classes | planned |
-| `op-catalog.md` | Op classes the planner supports and how one is added | planned |
-| `architecture-patterns.md` | Sliding-window and global attention, looped layers, softcaps, hybrid linear attention, MoE routing variants | planned |
-| `model-history.md` | How Llama 3.1 8B, Qwen3-30B-A3B and Flash Next were brought in | planned |
+| page | what it holds |
+|---|---|
+| [gb10.md](gb10.md) | Hardware facts, bandwidth by access pattern, compute peaks, occupancy by register count, profiling limits |
+| [op-catalog.md](op-catalog.md) | The op classes the planner supports, their config keys, formats, kernels and verify rows, and how one is added |
+| [architecture-patterns.md](architecture-patterns.md) | Current architecture patterns (sliding-window and global attention, looped layers, softcaps, hybrid linear attention, MoE routing variants and more), their decode cost on GB10, and sparkforge's status for each; `gaps` on Inkling 2 Mini |
+| [model-history.md](model-history.md) | How Llama 3.1 8B, Qwen3-30B-A3B and Flash Next were brought in, what went wrong, and lessons for the next model |
+| [moe-routing-flash-next.md](moe-routing-flash-next.md) | Measured routing on Flash Next: distinct experts per window, expert skew |
+| [playbooks/gemv-m1.md](playbooks/gemv-m1.md) | Batch-1 decode GEMV (BF16, MXFP8, NVFP4) |
+| [playbooks/gemv-m2-5.md](playbooks/gemv-m2-5.md) | GEMVs for 2 to 5 rows (MTP verify) |
+| [playbooks/moe-grouped-gemv.md](playbooks/moe-grouped-gemv.md) | Router and grouped routed-expert GEMVs, the fused MoE layer |
+| [playbooks/gdn-recurrence.md](playbooks/gdn-recurrence.md) | Gated DeltaNet decode, and what MTP rollback needs |
+| [playbooks/qsa-attention.md](playbooks/qsa-attention.md) | QSA indexer and sparse attention, dense decode attention, decode by context |
+| [playbooks/hyperconnection.md](playbooks/hyperconnection.md) | The HyperConnection mixer GEMVs |
+| [playbooks/sampler.md](playbooks/sampler.md) | Greedy and temperature sampling, and what MTP verify needs from it |
 
-Until a planned page exists, `docs/kernels.md` (per-kernel scoreboard and history) and `docs/performance.md` (byte
-budget, comparison with vLLM) are the nearest sources.
+Each playbook has the same sections: the limit, current best on GB10 (isolated and in the decode graph), what the
+measurements say, what was tried (failures included), published work not yet tried on GB10, open questions with
+decision experiments, and how to measure. `docs/kernels.md` (per-kernel history) and `docs/performance.md` (byte budget,
+comparison with vLLM) stay the long-form record.
 
 ## How every claim says how it is known
 

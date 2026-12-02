@@ -1,0 +1,285 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+Author: swesty
+-->
+
+# Playbook: QSA sparse attention and the indexer (decode)
+
+Last checked: 2026-12-02 (sparkforge `bcc88bb`, PR #82 open; published work looked up the same day). Labels and
+source names are defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
+
+**Scope:** one decode token through a QSA (query-selected sparse attention) layer of Qwen3.8 Flash Next: 12 of its 48
+layers, every fourth (code: `layer_types` in `configs/qwen3.8-flash-next-nvfp4.json`). Kernels, in launch order:
+`qsa_index_prep` (index query norm and RoPE, raw key ring, group compression), `qsa_index_select` (score every
+compressed 4-token group, keep the best 512), `qsa_qk_norm_rope_kv_append` (q/k norm and RoPE, FP8 K/V append) and
+`qsa_sparse_attention` (attention over the selected positions, with the sigmoid output gate). The input and output
+projections (`gemv_qsa_in_proj`, `gemv_qsa_o_proj`) are GEMVs and live in [gemv-m1.md](gemv-m1.md). The dense decode
+attention of the Llama and Qwen3-30B-A3B paths (`attn_decode_split` + `attn_decode_combine`) has a short section at
+the end. QSA prefill (SHA-757) is not built; prompts still run token by token through the decode graph.
+
+Shapes (code: the config and `src/plan.rs`): 24 query heads, 2 KV heads (GQA group 12), head_dim 256, partial RoPE on
+64 dimensions. Indexer: 4 query heads of 128 against 1 key head, groups of 4 positions, budget 2,048 positions, so the
+selection holds 512 groups plus up to 3 trailing tokens of the incomplete group: **2,051 positions at most**, padded
+with -1. K and V are FP8 E4M3, 1,024 bytes per token per layer (2 KV heads × 256 × K and V). Compressed indexer keys
+are bf16, 256 bytes per group (64 bytes per token per layer), as b12x's QSA contract requires (code: `INDEXER_KEY_BYTES`
+and the planner note on the KV format in `src/plan.rs`).
+
+## The limit
+
+Unlike the GEMVs, decode attention here is not bounded by DRAM bandwidth. Its bytes are small and fixed once the
+context passes 2,048 tokens:
+
+- **Attention reads at most 2.10 MB per layer** (2,051 positions × 1,024 bytes; code: `hybrid_ctx_bytes` in
+  `src/plan.rs`), 8.0 µs at 262.6 GB/s, 96 µs per step for 12 layers. The kernel runs at 42 µs per launch in the
+  graph (measured, below), so the byte floor is not what bounds it.
+- **The indexer scan grows with context:** 256 bytes per completed group, 2.1 MB per layer at 32K and 16.8 MB at
+  262K (code: same function). At 262K that is 64 µs at 262.6 GB/s per layer, the only part of a QSA layer whose
+  bytes grow without limit.
+
+What bounds attention instead (unverified inference from the measurements and the code below; the decision experiments
+are under "Open questions"):
+
+1. **Dependent latency.** The selected positions are known only after `qsa_index_select`'s last CTA finishes, and
+   each position is a scattered 256-byte K row and 256-byte V row per KV head (code: the layout
+   `((position × KV + kv) × D)` in `src/codegen.rs`). A walk over 2,051 positions is a chain of load, dot product,
+   reduction and online-softmax update; how many such chains run at once sets the time.
+2. **Parallelism.** Both the kernel on main and PR #82's rewrite launch one CTA per query head: 24 CTAs on 48 SMs
+   (code: `grid: [heads, 1, 1]` for `qsa_sparse_attention` in `generate`, `src/codegen.rs`). Half the SMs have no
+   attention work.
+3. **Redundant reads.** Each KV head's rows are read by its 12 query-head CTAs: about 25 MB of L2-to-SM traffic per
+   launch for 2.1 MB of unique bytes (code-derived arithmetic). Whether the repeats come from L2 or DRAM in the graph
+   was not measured.
+4. **Fixed per-launch costs:** staging the selection, the merge across lane groups and warps, the output gate.
+
+The gb10-kernel-lab study reached the same conclusion for vLLM's b12x selected-position kernel on this GPU and model:
+one layer's FP8 K/V fits the 24 MB L2, the harness hit L2 98% of the time, and attention is not DRAM-bound, so the
+fixes targeted in-SM latency (measured, lab: lab:REPORT.md §2.3, §9.1; prefill shapes, vLLM's kernel, not
+sparkforge's).
+
+**How much is left.** At 4K the four QSA kernels take 0.84 ms of the 34.3 ms step (measured, table below), against
+6.5 ms that the bandwidth-bound kernels spend over their floor at 273 GB/s
+(measured: probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). If attention ran at its byte floor it would save
+about 0.41 ms per step (0.51 − 0.096; unverified arithmetic). QSA is not the largest decode gap at 4K; the indexer
+scan is what grows at long context (see the context sweep).
+
+## Current best on GB10
+
+Isolated numbers are `verify configs/qwen3.8-flash-next-nvfp4.json --bench` on spark-5 (GB10, CUDA 13.0, driver
+580.178.04). Graph numbers are the node-level trace at positions 4096–4351 with the PR #82 kernel stacked on the
+SHA-774 runtime, sparkforge `14be126` / `b5efc54` (same kernel code) (measured:
+probes:runs/2026-12-01-SHA-915-nsys-node-4096, joined in probes:SHA-916-decode-byte-budget/budget-sha915-4096.md and
+probes:SHA-774-flash-next-runtime/context-sweep/analysis-sha915-n4096.txt).
+
+| kernel | launch shape (code) | isolated | in graph at 4K: per launch, per step (12 layers) | How known |
+|---|---|---|---|---|
+| `qsa_index_prep` | 1 CTA × 128 | 6.1 µs | 6.5 µs, 0.078 ms | measured: probes:runs/2026-12-02-SHA-915-verify-rebased-6e9c8d5, budget |
+| `qsa_index_select` | 96 CTAs × 256, last CTA selects | 4.1 µs at context 1; 13.4–13.5 µs at 2,051 (512 groups, 128 KB of keys); 36.3–37.3 µs at 32K (2.1 MB); 130.9–152.6 µs at 262K (16.8 MB, 110–128 GB/s, 42–49% of peak), keys from DRAM | 18.2 µs (about 1,060 groups), 0.218 ms | measured: baseline run probes:runs/2026-12-01-SHA-baseline-main-835712a-qwen3.8-flash-next-nvfp4 and three SHA-915 verify runs |
+| `qsa_qk_norm_rope_kv_append` | 26 CTAs × 256 (24 q + 2 KV heads) | checked exactly, not timed | 3.0 µs, 0.035 ms | measured: same runs |
+| `qsa_sparse_attention`, main `bcc88bb` (original kernel) | 24 CTAs × 256, one position at a time | 937 µs, K/V warm in L2 | 1,954 µs, 23.5 ms (sparkforge `d73117e`) | measured: probes:runs/2026-12-01-SHA-915-baseline-old-kernel, probes:SHA-774-flash-next-runtime/README.md §4 |
+| `qsa_sparse_attention`, PR #82 (open, not merged) | 24 CTAs × 256, 32 lane groups per CTA | 32.8 µs (65 GB/s of planned bytes, 25% of peak), K/V warm in L2; 33.2 µs at review cycle 2 | 42.0 µs median, p90 43.0, max 183.9 (42.6 µs mean), 0.50–0.51 ms | measured: probes:runs/2026-12-02-SHA-915-verify-rebased-6e9c8d5, probes:runs/2026-12-02-SHA-915-cycle2-verify-flash-next, trace |
+| All four QSA kernels, 48 launches | – | – | 0.84 ms of a 34.3 ms step (2.5%) | measured: budget |
+
+Main at `bcc88bb` still runs the original `qsa_sparse_attention` (code: `HYBRID_ATTENTION` in `src/codegen.rs`); PR #82
+(SHA-915) was open, not merged, when this page was written. Its ticket target was at most 1 ms per step for 12 layers
+and decode at 4K and 32K within 5% of the 103-token rate; both are met (measured, below).
+
+### Decode by context
+
+Full checkpoint, `generate`, greedy, 256 tokens, the same pre-tokenized prompts for both engines (one repeated passage;
+a speed test, not a quality test). Prefill is token by token, so every prompt token replays the decode graph.
+
+| context (tokens) | sparkforge before SHA-915 (`d73117e`) | sparkforge with PR #82's kernel (`14be126`) | vLLM + b12x, MTP off, same host |
+|---|---|---|---|
+| 103 | 26.8 tok/s (27.36 in the SHA-774 run) | 29.48 | 28.63 |
+| 512 | 24.45 | not run | not run |
+| 1,024 | 21.22 | not run | not run |
+| 2,048 | 17.52 | not run | not run |
+| 4,096 | 17.51 (17.42 in the SHA-774 run) | 28.81 (planner ceiling 31.90) | 28.33 |
+| 16,384 | not run | not run | 28.13–28.39 |
+| 32,768 | 17.24 | 28.65 (planner ceiling 31.81) | 28.15 |
+| 131,072 | 16.89 | not run | 27.42 |
+| 262,144 | not run | not run | not run |
+
+How known: measured. Before: probes:runs/2026-12-01-SHA-774-ctx-sweep-{512,1024,2048,4096} and
+probes:SHA-774-flash-next-runtime/README.md §1 and §4. After:
+probes:runs/2026-12-01-SHA-915-ctx-sweep-{smoke,4096,32768}. vLLM: the same README, §3 and §6. With PDL (SHA-948, also
+unmerged) on top, 29.88 tok/s at 4K (measured: probes:SHA-948-pdl/README.md, quoted in `docs/performance.md`). Time to
+first token, still token by token: 140 s at 4K and 1,129 s at 32K with the new kernel (measured: README §5).
+
+## What the measurements say
+
+1. **Before the rewrite, attention was the whole context cost.** From position 64–128 to 4096–4351 the step grew
+   22.54 ms, of which `qsa_sparse_attention` was 22.40 ms; every other kernel changed by less than 0.12 ms. The step
+   rose from 33.8 ms at position 0 to 57.2 ms at 2,048 and stayed flat to 4,351, because the selection stops growing at
+   2,051 positions (measured: probes:SHA-774-flash-next-runtime/context-sweep/analysis-n4096.txt).
+2. **After it, decode is nearly flat with context to 32K.** The step is 33.64 ms at position 0, 34.16 ms at 2,048 and
+   34.22 ms at 4,096; from position 64–128 to 4096–4351 it grows 0.67 ms, of which attention is 0.40 ms and
+   `qsa_index_select` 0.12 ms (measured: analysis-sha915-n4096.txt). Decode at 32K is 0.19 ms per token slower than at
+   4K (28.65 against 28.81 tok/s; unverified arithmetic from measured rates). Above 32K nothing is measured with the new
+   kernel.
+3. **The rewritten kernel is still latency-bound.** It reads 2.10 MB per launch and runs at 19% (graph) to 25%
+   (isolated) of the 262.6 GB/s rate. What changed in PR #82 was parallelism inside each head's CTA, not the launch
+   shape: 32 lane groups of 8 lanes, each lane holding 32 dimensions; each group walks its share of the positions two
+   keys at a time with 16-byte FP8 loads (`__ldg`), its own running max, sum and accumulator; then an XOR butterfly
+   inside the warp and a fixed-order fold across warps, so the output is deterministic (code: PR #82 diff of
+   `src/codegen.rs`). The ticket's other two proposals, splitting positions across CTAs and sharing K/V across the 12
+   query heads of a KV head, were not needed to meet its target and are still untried (code: stated in the PR #82 body).
+4. **The original kernel's cost was one block barrier per position.** 24 CTAs, 33 registers, 32 bytes of shared memory;
+   each CTA walked all 2,051 positions with a block-wide sum (two `__syncthreads`) and two `expf` per position: 0.95 µs
+   per position, 1,954 µs per launch in the graph (measured: SHA-915 description from the trace; code: the kernel at
+   `bcc88bb`).
+5. **The only Nsight Compute report of the new kernel is not representative.** It profiled `verify`'s first launch, the
+   context-1 case with one selected position: 14.1 µs, 128 registers, 21% achieved and 33% theoretical occupancy, 0.25
+   waves, `long_scoreboard` 12.6 and `barrier` 10.6 cycles per issue (measured:
+   probes:SHA-916-decode-byte-budget/ncu-summary-b5efc54.txt, with the caveat in that directory's README). The register
+   count and grid hold at full width; the stall mix does not.
+6. **The indexer's scan reaches about half the peak at 262K, and the select has a fixed tail.** The select takes
+   4.1 µs with no groups and 13.4 µs at 512 groups, whose 128 KB would take under 1 µs to read at the peak; at 262K
+   it moves 16.8 MB at 110–128 GB/s (measured, table above). Inference (unverified): the last CTA's serial threshold
+   search, radix select and sort are most of the time up to a few thousand groups, and the scan dominates beyond. The
+   threshold search almost always gathers its candidates in one pass; a miss costs a second pass (seed 5: 161.2 µs
+   against 124.6–131.6 µs for seeds 1, 3 and 7, before the PR #53 bench change) (measured: `docs/kernels.md` Part 4).
+7. **The select bench changed at PR #53; do not compare across it.** Before, keys could sit in L2 (122.0–126.2 µs at
+   262K); after, L2 is evicted and keys come from DRAM (151.6–151.9 µs), and the base revision reads the same in the
+   new bench (measured: probes:runs/progression.md, "QSA indexer select";
+   `openspec/changes/archive/2026-11-29-qsa-select-bench-cold-keys`). Within the new bench, sessions on 2026-12-01 and
+   2026-12-02 read 130.9–152.6 µs at 262K for the same kernel, the slowest 17% above the fastest (measured: the four verify runs in the
+   table). Compare against a same-session base.
+8. **Isolated and graph times disagree, in the slow direction for attention.** `verify` times attention with K/V warm
+   in L2 (32.8 µs); the graph reads 42 µs (measured: probes:SHA-774-flash-next-runtime/README.md §5, trace).
+   Inference (unverified): in the graph the selected rows come from DRAM, since the step streams 7.3 GB through the
+   24 MB L2 between two visits to a layer, and the kernel overlaps its neighbours.
+9. **vLLM's attention on the same GPU is in the same range.** In vLLM's Flash Next decode with one request, full
+   attention is 1.0% of GPU kernel time (measured, lab: lab:REPORT.md §6). b12x's decode split path, merge included,
+   takes 48.5 µs at 1 row before the lab's patch and 49.6 µs after (measured, lab: lab:REPORT.md §9.8; vLLM's
+   kernel). Inference (unverified): sparkforge's 42 µs in the graph is comparable, but the harnesses differ (paged
+   BF16-converted tiles there, cache state not matched).
+10. **FP8 K/V numerics are checked only against the same bytes.** Keys are rounded to bf16 after norm and RoPE, then
+    converted to E4M3 with saturation and no scale; values are converted straight from the projection (code:
+    `qsa_qk_norm_rope_kv_append` in `src/codegen.rs`). The f64 reference `qsa::sparse_attention` decodes the stored E4M3
+    bytes, so its 6.52e-3 error (tolerance 1/64) measures the kernel's arithmetic, not FP8 quantisation (code:
+    `src/qsa.rs`). Greedy ids against vLLM agreed for the first 12 tokens of the smoke prompt and then differed, before
+    the rewrite; teacher-forced parity (SHA-773) is pending (measured: probes:SHA-774-flash-next-runtime/README.md §2).
+
+## Tried, and what happened
+
+### In sparkforge
+
+| change | kernel | result | How known |
+|---|---|---|---|
+| Indexer select as an 8-bit radix select straight over all scores | `qsa_index_select` | 172.5 µs at 262K with keys in L2 | measured: PR #32 |
+| Threshold search over 256 sorted samples (counting and compacting candidates in one pass), then an exact radix select of 512 in shared memory and a sort, 8-bit radix select kept as the fallback | `qsa_index_select` | 67.9–71.5 µs (L2) / 115.0 µs (DRAM) at 262K in PR #32; 130.9–152.6 µs in today's DRAM bench | measured: PR #32, probes:runs/progression.md |
+| First threshold guess aimed at 3 × 512 candidates | `qsa_index_select` | no second gather pass on the rebased data | measured: SHA-771 completion comment |
+| Score CTAs at 2 per SM (96), the last CTA to finish selects; ties go to the lower group id, NaN ranks first | `qsa_index_select` | adopted; selection exact at contexts 1, 5, 2,051, 32K and 262K with planted ties | code: `plan_qsa_indexer`, `src/qsa.rs`; measured: verify runs |
+| One CTA per query head, block-wide reduction and two `expf` per selected position | `qsa_sparse_attention` | 937 µs isolated, 1,954 µs in the graph, 23.5 ms per step; decode 17.5 tok/s from 2K on | measured: SHA-915 runs |
+| 32 lane groups per head, two keys per step, 16-byte FP8 loads, selection staged in shared memory (an `atomicMin` finds the first -1), deterministic merge | `qsa_sparse_attention` | 32.8 µs isolated, 42.0 µs in the graph, 0.50 ms per step; decode 28.81 / 28.65 tok/s at 4K / 32K | measured: PR #82 (open) |
+| Byte path (one thread per dimension) for a head_dim whose lane groups do not tile a warp, or K/V not 16-byte aligned | `qsa_sparse_attention` | head_dim 96 passes at 5.27e-3; the cycle-1 kernel faulted with `CUDA_ERROR_MISALIGNED_ADDRESS` on K/V one byte off. Decode buffers are 256-byte aligned, so decode takes the vector path | measured: probes:runs/2026-12-02-SHA-915-cycle2-*; code: PR #82 |
+
+### vLLM's b12x selected-position kernel on GB10 (gb10-kernel-lab)
+
+These were measured on spark-5 on vLLM's kernel (`b12x/attention/paged/_selected_forward.py`, b12x 1.5.0), mostly at
+prefill shapes (4,096 query rows per chunk), not on sparkforge's. They are the best evidence on GB10 of what helps a
+selected-position attention kernel and what does not (measured, lab).
+
+| change | result | source |
+|---|---|---|
+| Harness at live shapes (24/2 heads, head_dim 256, FP8 K/V): selection pattern (shared groups, independent, random) changes time by under 1%; L2 hit rate 98%; 2 KV warps fastest (1: +25%, 4: +75%) | not bound by locality or DRAM | lab:REPORT.md §9.1 |
+| Software pipeline: prefetch tile i+1's K/V into registers before QK(i), resolve positions two tiles ahead in a 3-slot ring | 14.04 → 8.68 ms at 16K (1.62×); barrier stall 6.64 → 2.89, registers 168 → 246 with no occupancy loss (shared memory already capped it at 2 CTAs per SM) | lab:REPORT.md §9.3, §2.3 |
+| QK and the online softmax on all 4 warps (8 columns each) instead of warp 0; position lookups issued 2–3 tiles ahead | memory stall 2.81 → 0.60; alone it roughly matched the pipeline, exposing shared-memory pipe pressure | lab:REPORT.md §9.6, §9.9 |
+| Swizzle fix: CuTe's stock 128-byte atom applied to bf16 element offsets XORs 32-byte units; `S<3,3,3>` plus odd-chunk-first stores | `ldmatrix` bank conflicts 46.8% → 0.0%; the K/V gather stores, still 51% after the atom change alone, → 4.6–5.0%; with all three fixes 14.04 → 7.31 ms at 16K (1.92×) | lab:REPORT.md §9.7, §9.8 |
+| Same fixes on the decode split path | 1 row 48.5 → 49.6 µs, 5 rows 48.4 → 48.0 µs: no gain at 1–5 rows; 20 rows 96.2 → 77.8 µs, 40 rows 191.2 → 147.7 µs | lab:REPORT.md §9.8 |
+| TMA (`cp.async.bulk` + mbarrier) per selected row | 0.33× (K and V) and 0.70× (K only) of the pipelined kernel: bulk copies take uniform-register operands, so 32 lanes copying different rows serialise into a loop over lanes. **Rejected** | lab:REPORT.md §9.5 |
+| Row-fastest gather mapping (to remove conflicts) | conflicts gone, 28% slower from worse coalescing. **Rejected** | lab:REPORT.md §9.7 |
+| Multi-row attention over the union of adjacent rows' selections | adjacent-row Jaccard 0.89–0.91 below position 4,096, 0.44–0.69 above; 1.01× / 0.92× / 0.87× at 4–8K / 8–12K / 12–14.5K. **Rejected** for this model | lab:REPORT.md §10 |
+| Shared-memory budget | 42.6 KB per CTA fits 2 per SM; every design had to stay under about 49 KB to keep 2 | lab:REPORT.md §2.3 |
+
+## Published, not yet tried on GB10
+
+Looked up 2026-12-02 in the FlashInfer, vLLM and SGLang repositories and in TensorFold's source; each PR's title, date
+and numbers were read from the PR that day. Numbers are the authors'. Each is an idea to re-derive for 48 SMs, not a
+setting to copy. **No published QSA decode kernel targets FP8 K/V on sm_121**: FlashInfer's QSA API runs FP8 and BF16
+caches on SM80–SM90 only, and lists its NVFP4 Cake targets as cc 10.0, 10.3, 10.7 and 12.0, without 12.1 (FlashInfer
+PR #9474, merged 2026-11-16).
+
+| technique | source, license, date | reported result | what it would test here |
+|---|---|---|---|
+| SM121-only Triton QSA decode kernel: the 12 query heads of a KV head in one CTA, BF16 tensor-core QK and PV with FP32 online-softmax state, long selections split across CTAs, and the last split merging in a fixed order and resetting its counter in the same launch (graph-safe) | SGLang PR #36845, Apache-2.0, merged 2026-08-30 | The kernel is routed only on SM121; its authors report 2.07× geomean over their one-CTA-per-head Triton kernel, on 15 tensors captured from DGX Spark runs. BF16 K/V, not FP8. They also report FlashInfer's TRT-LLM paged decode silently corrupting long-context decode on SM121 (120K–210K returned token 0) | Exactly SHA-915's two untried proposals. Decision experiment below |
+| Gated sparse paged GQA decode over NVFP4 K/V (24/2 heads, head_dim 256, 2,051 selected, 64-token tiles): a fused cooperative form that merges splits in the launch while all CTAs fit at once, else decode + merge; every copy of a tile issued before its compute, 2 stages, L2 evict-first | FlashInfer PR #7345, Apache-2.0, merged 2026-10-25 | RTX PRO 6000 (188 SMs): 12.2 µs per call at 1 row, eager, cold L2; 1.05–1.07× at 32–128 rows. Gated to cc 12.0 | A whole-layer attention near 12 µs is possible on a much wider part; on 48 SMs the co-resident capacity for an in-launch merge is smaller |
+| Single-warp, register-resident merge for 2–8 splits, with no shared memory | FlashInfer PR #10119, Apache-2.0, open since 2026-11-29 | A100: merge 1.10–1.21× faster (0.3–0.6 µs) | If sparkforge splits positions across CTAs, the merge is a few µs at batch 1 and worth keeping off shared memory |
+| One CTA per (row, KV head, chunk of keys) with all query heads of the KV head on 16 MMA rows, 32-key tiles, `mma.sync` for QK and PV, FP32 online softmax, chunk partials merged in chunk order by a separate merge kernel; a decode form keeps the next tile's loads in flight | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `zig/kernels/cuda/flashnext_attn.cu`, commit `6bc8b2854`, 2026-10-15 | No isolated decode number published. BF16 K/V | Same direction as SGLang's: heads on MMA rows so each K/V row is read once per KV head |
+| Load the next tile's key ids and page ids while the current tile computes, so a tile's addresses do not wait on two dependent loads | TensorFold, commit `4523bf008` (2026-11-09), backed out of that change in `0c8d29bd0` (2026-11-13) | No number published | sparkforge stages the whole selection in shared memory once per CTA (PR #82), so only the K/V loads remain on the chain |
+| Indexer scores for several query rows from one read of each compressed key (8 rows per CTA) | TensorFold `202e7e26a`, `flashnext_qsa_tile.cuh`; SGLang PR #51242, Apache-2.0, open since 2026-11-18 | SGLang on MI355X (not GB10): draft-extend selection 44–81% faster | The MTP verify step (M = 2..5, SHA-979): one scan of the compressed keys for all rows instead of one per row |
+
+## Open questions
+
+- **Do split positions and shared K/V cut attention further, and is it worth it?** At most about 0.41 ms per step is
+  left at 4K (unverified arithmetic above). Decision experiment (SHA-915's untried half): one CTA per (KV head, split)
+  holding all 12 query heads, enough splits to fill 48 SMs, an in-launch last-CTA merge in a fixed order; time with
+  `verify --bench` with K/V evicted from L2 and in a node trace at 4K. Worth merging if the graph time falls below
+  20 µs per launch (0.26 ms per step saved); otherwise leave attention alone and spend the time on the GEMVs.
+- **Do the selected rows come from DRAM or L2 in the graph?** The 32.8 µs (warm L2) against 42 µs (graph) gap is
+  unexplained. Decision experiment: Nsight Compute on `verify`'s full-width launch (`--launch-skip` past the context-1
+  and context-5 cases, as probes:SHA-916-decode-byte-budget/README.md asks), once with `--cache-control all` and once
+  with `none`; read `lts__d_sectors_fill_sysmem` and the stall mix.
+- **What does decode cost at 128K and 262K with the new kernel?** Unverified projection: the select's isolated
+  130.9–152.6 µs at 262K × 12 layers is 1.6–1.8 ms per step, against 0.22 ms at 4K, so decode would fall to about
+  27.5–27.7 tok/s at 262K, around vLLM's MTP-off 27.42 at 128K. Decision experiment: `run-sweep.sh` at 131,072 and
+  262,144 with a node trace at each, reading `qsa_index_select`'s per-launch time against position. It stops the
+  spark-5 lane (ask the user first), and token-by-token prefill took 1,129 s at 32K, so a 262K point takes hours until
+  SHA-757 lands.
+- **Is the indexer select's time in the scan or in the last CTA?** Decision experiment: at 2,051, 32K and 262K, time a
+  variant that scores only (no selection) against the full kernel in one session. If the tail dominates up to 32K,
+  parallelise the select across CTAs; if the scan dominates at 262K, reshape it toward the streaming probe's best shape
+  (see [../gb10.md](../gb10.md#bandwidth-by-access-pattern)).
+- **Can the four latency-bound QSA kernels share launches?** 0.84 ms per step across 48 launches at 4K. Candidates
+  (unverified, none tried): `qsa_index_prep` and `qsa_qk_norm_rope_kv_append` in the epilogue of `gemv_qsa_in_proj`,
+  which produces their inputs; the output gate in `gemv_qsa_o_proj`. Decision experiment: fuse one pair, measure the
+  4K step in a trace with and without PDL.
+- **Does FP8 K/V without a scale cost accuracy against vLLM's FP8 cache?** Owned by SHA-773 (teacher-forced parity).
+  A plan that changes the K/V format needs that result first.
+- **How should MTP verify rows (M = 2..5) attend?** Each row has its own selection. The lab's union measurement says
+  adjacent prefill rows' selections have a Jaccard similarity of 0.44–0.69 past position 4,096 (a 2-row union is 72–84% useful) and a union kernel lost there
+  (lab:REPORT.md §10), but verify rows are consecutive positions, not 4,096-row chunks. Decision experiment: dump the
+  selections of 5 consecutive positions at 4K and 32K from a sparkforge run and compute the union's useful fraction
+  before choosing per-row or union attention.
+
+## Measuring QSA kernels on GB10
+
+1. `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --bench` on spark-5. The
+   attention check covers context 1, context 5, the full 2,051 width with positions past the query, a selection cut by
+   -1, and (PR #82) K/V one byte off alignment; its time is the full-width case with K/V warm in L2, so it is optimistic.
+   The select check covers contexts 1, 5, 2,051, 32K and 262K with planted ties, reading keys from DRAM after an L2
+   eviction; if the eviction buffer cannot be allocated the row still checks but reports no time
+   (`openspec/changes/archive/2026-11-30-qsa-select-bench-eviction-oom`).
+2. Read the session's Llama `gemv_lm_head` reference and compare the select's 262K time against a same-session base
+   only (15% spread across sessions, item 7 above).
+3. Save runs with `tools/save-run.sh <ticket> <label> -- verify <config> --bench` from a checkout synced by
+   `tools/spark-sync.sh`, and cite the run directory.
+4. For context behaviour, use `SHA-774-flash-next-runtime/context-sweep/run-sweep.sh` in sparkforge-probes (it pauses
+   and restores the `:8112` lane; ask the user before every stop), then `analyze_trace.py` on the node trace for the
+   per-position step curve and per-kernel growth, and `byte_budget.py` for the latency-bound kernel table. Measure
+   attention at contexts of 2,051 or more, where its work is fixed; measure the indexer at 32K and 262K, where its scan
+   dominates.
+5. For Nsight Compute, use `SHA-916-decode-byte-budget/ncu-verify.sh` (privileged container; GB10 has no `dram__`
+   counters, so read `lts__d_sectors_fill_sysmem`) and skip to the full-width launch (see open questions).
+
+## Dense decode attention (`attn_decode_split` + `attn_decode_combine`)
+
+The Llama 3.1 8B and Qwen3-30B-A3B paths attend densely over a BF16 cache; Flash Next's decode graph runs the QSA
+kernels instead (code: the `qsa_attention` branch of `generate` in `src/codegen.rs`).
+
+- **Design (code: `ATTN` in `src/codegen.rs`, `plan_attn` in `src/plan.rs`):** flash-decoding with one CTA per
+  (KV head, split) serving every query head of the GQA group, so each K/V row is read once per split; 8 warps, one
+  position per warp at a time, lanes splitting head_dim with scalar 2-byte loads; splits chosen so KV heads × splits
+  reaches 2 × 48 SMs, capped at one split per 256 positions; a separate `attn_decode_combine` launch merges the splits.
+- **Speed:** at 32K, Llama 3.1 8B (8 × 12 CTAs) 583.3 µs, 230 GB/s (88% of 262.6), and Qwen3-30B-A3B (4 × 24 CTAs)
+  294.8 µs, 228 GB/s (87%), at main `835712a` in sessions whose `gemv_lm_head` read 235 GB/s (Llama run) and 239 GB/s (Qwen3-30B-A3B run) (measured:
+  probes:runs/2026-12-01-SHA-baseline-main-835712a-llama-3.1-8b and `-qwen3-30b-a3b`). An earlier session measured 603
+  µs, 223 GB/s for Llama (measured: `docs/kernels.md` Part 4, 2026-11-20). Unlike QSA, this kernel streams 134 MB
+  (Llama) per launch at 32K and is DRAM-bound.
+- **Limits:** at GQA group 8 the split kernel uses exactly 128 registers, the `__launch_bounds__(256, 2)` cap, so group
+  16 would spill (measured: ptxas output in `docs/kernels.md` Part 4).
+- **Open work (SHA-749, status Later, re-scoped to QSA):** 16-byte loads through a `cp.async` ring shared by the group,
+  device-side split counts, and a last-CTA merge in the split kernel that removes the combine launch. None is built.
+  A plan that relies on the survey's "about 8× more load instructions than needed" diagnosis (SHA-749 description)
+  should first measure load instructions with Nsight Compute at 8K: that diagnosis is unverified on GB10.

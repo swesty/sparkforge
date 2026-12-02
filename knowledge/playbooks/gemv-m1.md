@@ -58,8 +58,8 @@ already run at about the planner's 235 GB/s in the step.
    launches read faster (174 µs) than either (measured: SHA-974, probes:SHA-916-decode-byte-budget/ncu-summary-b5efc54.txt).
    Treat `verify --bench` as optimistic for large GEMVs and confirm in a trace.
 2. **Each GEMV is latency-bound on its own.** Nsight Compute shows `long_scoreboard` (warps waiting on global loads)
-   as the top stall in every GEMV, memory-unit throughput near 10%, and issue on 10–18% of cycles (measured:
-   probes:SHA-916-decode-byte-budget/ncu-summary-b5efc54.txt, probes:SHA-941-hc-down/README.md, ncu section). More
+   as the top stall in every GEMV, memory throughput 10–15% of peak, and issue on 10.5–17.7% of cycles (measured:
+   probes:SHA-916-decode-byte-budget/ncu-summary-b5efc54.txt for the stalls, probes:runs/2026-12-02-SHA-941-ncu-moe-down/summary.txt for the issue rate). More
    bytes in flight per SM is the lever, not fewer instructions.
 3. **Shape decides the last 10%.** The bandwidth probe reads 262.7 GB/s with 1,024-thread CTAs that each stream a
    contiguous 16 KB chunk, and 230–233 GB/s with 256-thread CTAs over chunks of 64 KB or more. Persistent grid-stride
