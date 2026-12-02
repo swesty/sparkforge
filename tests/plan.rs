@@ -593,6 +593,81 @@ fn shared_row_cases_do_not_nest() {
     let _inner = rows.case(&["attn_decode_split"], "attn_decode (split+combine)", "inner");
 }
 
+/// A case passed to `std::mem::forget` never runs its drop, so its failing rows are never queued
+/// (codex-review fp:4155846ae2da). Seq 1 covers both attention kernels, seq 1000 launches only the
+/// split and is forgotten: finishing refuses instead of returning a table where seq 1's row hides it.
+#[test]
+#[should_panic(expected = "verify finished with a shared-row case still open")]
+fn a_forgotten_case_fails_at_finish() {
+    use sparkforge::estimate::Rows;
+    let g = codegen::generate(&load("configs/llama-3.1-8b.json"));
+    let both = ["attn_decode_split", "attn_decode_combine"];
+    let attn = "attn_decode (split+combine)";
+    let rows = Rows::default();
+    let seq1 = rows.case(&both, attn, "seq 1");
+    for e in both {
+        rec(&rows, e, Ok::<(), ()>(())).unwrap();
+    }
+    assert!(seq1.push("seq 1".into(), 0.0, None, None));
+    let seq1000 = rows.case(&both, attn, "seq 1000");
+    rec(&rows, "attn_decode_split", Ok::<(), ()>(())).unwrap();
+    std::mem::forget(seq1000);
+    rows.finish(&g, |_| true);
+}
+
+/// A launch counts only for the case that was open when it started and is still open when it
+/// returns (codex-review fp:94045a094931): a launch outside any case counts for none, and so does
+/// one whose closure opens a case, or ends one and opens another, before returning.
+#[test]
+fn a_launch_counts_only_for_the_case_it_started_in() {
+    use sparkforge::estimate::{Bound, Rows};
+    let g = codegen::generate(&load("configs/llama-3.1-8b.json"));
+    let both = ["attn_decode_split", "attn_decode_combine"];
+    let attn = "attn_decode (split+combine)";
+    let (split, combine) = (Bound::find(both[0], fake).unwrap(), Bound::find(both[1], fake).unwrap());
+    let attention_failures = |rows: Rows| -> Vec<(String, String)> {
+        rows.finish(&g, |_| true).into_iter().filter(|r| r.err.is_infinite() && r.kernel.starts_with("attn_decode_")).map(|r| (r.kernel, r.case)).collect()
+    };
+    let rejected = |case: &str| vec![
+        ("attn_decode_split".to_string(), format!("no recorded launch for the attn_decode (split+combine) row ({case})")),
+        ("attn_decode_combine".to_string(), format!("the attn_decode (split+combine) row ({case}) was not pushed: no recorded launch of attn_decode_split")),
+    ];
+    // Outside any case: the split's launch counts for no case, so the next case lacks it.
+    let rows = Rows::default();
+    rows.launch(&split, |_| Ok::<(), ()>(())).unwrap();
+    let case = rows.case(&both, attn, "seq 1");
+    rows.launch(&combine, |_| Ok::<(), ()>(())).unwrap();
+    assert!(!case.push("seq 1".into(), 0.0, None, None));
+    assert_eq!(attention_failures(rows), rejected("seq 1"));
+    // The split's closure opens the case it returns: the launch started outside it.
+    let rows = Rows::default();
+    let case = rows.launch(&split, |_| Ok::<_, ()>(rows.case(&both, attn, "seq 37"))).unwrap();
+    rows.launch(&combine, |_| Ok::<(), ()>(())).unwrap();
+    assert!(!case.push("seq 37".into(), 0.0, None, None));
+    assert_eq!(attention_failures(rows), rejected("seq 37"));
+    // The split's closure ends seq 1000 and opens ctx: the launch belongs to neither. Seq 1000 ended
+    // without its row, and ctx lacks the split.
+    let rows = Rows::default();
+    let seq1000 = rows.case(&both, attn, "seq 1000");
+    let ctx = rows.launch(&split, |_| {
+        drop(seq1000);
+        Ok::<_, ()>(rows.case(&both, attn, "ctx"))
+    }).unwrap();
+    rows.launch(&combine, |_| Ok::<(), ()>(())).unwrap();
+    assert!(!ctx.push("ctx".into(), 0.0, None, None));
+    let mut want = rejected("ctx");
+    want.extend(both.iter().map(|k| (k.to_string(), "the attn_decode (split+combine) case (seq 1000) ended without its row".to_string())));
+    assert_eq!(attention_failures(rows), want);
+    // Known limit, pinned so a fix updates it: the closure is trusted to launch the function it is
+    // given, so one that returns Ok without launching is still recorded (codex-review
+    // fp:666e67d85bc1). `verify`'s closures each build their launch from that function.
+    let rows = Rows::default();
+    let case = rows.case(&both, attn, "trusted");
+    rows.launch(&split, |_| Ok::<(), ()>(())).unwrap();
+    rows.launch(&combine, |_| Ok::<(), ()>(())).unwrap();
+    assert!(case.push("trusted".into(), 0.0, None, None));
+}
+
 /// A launch is recorded under the entry whose function ran (codex-review fp:3feedfe65ec6,
 /// fp:ffc8b30b79e2): `Bound::find` pairs an entry with the function the engine has for it,
 /// `Rows::launch` hands the closure exactly that function, and records exactly that entry. No
