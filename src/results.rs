@@ -178,13 +178,26 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 /// as it was, so a failed refresh never destroys the last complete report. The rename replaces a
 /// symlink at `path` instead of writing through it. `write` is a parameter so a test can inject a
 /// partial write.
+///
+/// The temporary file's name is unique to this call (process ID and a per-process counter), and
+/// only a file this call created is removed, so overlapping writes never delete each other's. It
+/// is created mode 0600, so it is private while written; before the rename it takes the mode of
+/// an existing regular file at `path`, so a refresh never widens a report's permissions. A new
+/// report stays 0600.
 pub fn write_atomic(path: &Path, bytes: &[u8], write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().with_context(|| format!("{} names no file", path.display()))?;
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".{}.{}.tmp", name.to_string_lossy(), std::process::id()));
+    let tmp = dir.join(format!(".{}.{}.{}.tmp", name.to_string_lossy(), std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
+        .with_context(|| format!("writing {}", path.display()))?;
     let result = (|| {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         write(&mut f, bytes)?;
+        if let Some(old) = std::fs::symlink_metadata(path).ok().filter(|m| m.file_type().is_file()) {
+            f.set_permissions(std::fs::Permissions::from_mode(old.permissions().mode() & 0o7777))?;
+        }
         f.sync_all()?;
         std::fs::rename(&tmp, path)
     })();

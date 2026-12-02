@@ -142,3 +142,47 @@ fn a_failed_report_write_keeps_the_previous_report() {
     assert!(!std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn overlapping_report_writes_do_not_delete_each_others_files() {
+    // A second write to the same destination while the first is still writing uses its own
+    // temporary file, so both finish and the destination holds one complete report (codex-review
+    // fp:07c8f83a5b91). The last rename wins.
+    let dir = std::env::temp_dir().join(format!("sparkforge-overlap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bench.json");
+    write_atomic(&path, b"outer\n", |f, b| {
+        use std::io::Write;
+        f.write_all(b)?;
+        write_atomic(&path, b"inner\n", |f, b| f.write_all(b)).map_err(std::io::Error::other)
+    }).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "outer\n");
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(names, vec!["bench.json".to_string()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_refreshed_report_keeps_its_permissions_and_is_private_while_written() {
+    // A 0600 report stays 0600 after a refresh, whatever the umask, and the temporary file is
+    // 0600 while it is written (codex-review fp:c5d239865409). A new report is 0600.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = std::env::temp_dir().join(format!("sparkforge-perms-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("verify.json");
+    write_atomic(&path, b"{}\n", |f, b| {
+        use std::io::Write;
+        assert_eq!(f.metadata()?.permissions().mode() & 0o777, 0o600, "the temporary file is private");
+        f.write_all(b)
+    }).unwrap();
+    assert_eq!(mode(&path), 0o600);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    write_json(&path, &json!({"passed": true})).unwrap();
+    assert_eq!(mode(&path), 0o640, "an existing report's mode carries over");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_json(&path, &json!({"passed": false})).unwrap();
+    assert_eq!(mode(&path), 0o600);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
