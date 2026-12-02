@@ -127,10 +127,12 @@ copy.
 
 ## Open questions
 
-- **Does the probe's best shape carry over to a GEMV?** 1,024-thread CTAs, each streaming a contiguous 16 KB chunk of
-  rows with several independent 16-byte loads in flight per thread. Decision experiment (SHA-974): re-shape
-  `gemv_gdn_in_proj` to it and measure in the graph; done at 236 GB/s or more. The same shape for `gemv_lm_head`
-  would test the 0.50 ms there.
+- **Does the probe's best shape carry over to a GEMV?** The probe's 262.7 GB/s case is 1,024-thread CTAs, each
+  streaming a contiguous 16 KB chunk: exactly one 16-byte load per thread, every thread loading. Decision experiment
+  (SHA-974): re-shape `gemv_gdn_in_proj` to that geometry and measure in the graph; done at 236 GB/s or more. The same
+  shape for `gemv_lm_head` would test the 0.50 ms there. Several loads in flight per thread is a separate experiment
+  with a larger chunk (n loads per thread over 1,024 threads is n × 16 KB per CTA); the probe measured 251.2 GB/s at
+  64 KB and 243.8–246.3 GB/s from 160 KB, so time it against the one-load geometry, not instead of it.
 - **Is the N = 2,560 gap the wave tail?** Decision experiment (SHA-943): pick split-K and rows per CTA so the grid is a
   whole number of waves (48 SMs × resident CTAs), or persistent CTAs, and measure the grid change before PDL.
 - **Why do `verify --bench`, a cold Nsight Compute launch and the graph disagree?** `gemv_qsa_in_proj` reads 147.8 µs
