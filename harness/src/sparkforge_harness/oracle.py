@@ -587,7 +587,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
     try:
         so = staged["out"] = stage(out)
         sj = staged["judge"] = stage(judge_out)
-        tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False)
+        tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False, local_files_only=True)
         try:
             sets = tokenize_sets(tok, max_tokens, held_out)
         except PromptError as e:
@@ -595,9 +595,13 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
         (so / "prompts.json").write_text(json.dumps({"fixed": sets["fixed"]}) + "\n")
         (sj / "prompts.json").write_text(json.dumps({"held_out": sets["held_out"]}) + "\n")
         try:
+            # use_kernels=False: transformers 5 loads Hugging Face Hub kernels by default
+            # (USE_HUB_KERNELS defaults to YES), swapping downloaded code into the model on CUDA, so
+            # the reference would stop being plain transformers. local_files_only: the checkpoint is a
+            # local directory, so the oracle never needs the network and fetches nothing.
             model = AutoModelForCausalLM.from_pretrained(
                 ckpt, dtype=torch.bfloat16, use_safetensors=True, trust_remote_code=False,
-                attn_implementation="sdpa", device_map=device)
+                attn_implementation="sdpa", device_map=device, use_kernels=False, local_files_only=True)
         except Exception as e:  # any loader failure means no reference
             raise OracleError(f"HF transformers couldn't load {ckpt}, so no reference is available: "
                               f"{type(e).__name__}: {e}") from e

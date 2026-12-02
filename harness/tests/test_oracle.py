@@ -256,6 +256,34 @@ def test_the_oracle_splits_fixed_and_held_out_sets_with_a_floor_and_manifests(tm
     assert no_staging_left(tmp_path)
 
 
+def test_the_reference_is_plain_transformers_with_no_hub_kernels_and_no_network(tmp_path, monkeypatch):
+    """transformers 5 swaps in Hugging Face Hub kernels unless told not to (USE_HUB_KERNELS defaults to
+    YES), which on CUDA downloads code at load time. The oracle must turn that off itself, whatever
+    the environment says, and load only local files."""
+    pytest.importorskip("torch")
+    import transformers
+    model_dir = tiny_llama(tmp_path)
+    monkeypatch.setenv("USE_HUB_KERNELS", "YES")
+    calls, models = {}, []
+    real_model = transformers.AutoModelForCausalLM.from_pretrained
+    real_tok = transformers.AutoTokenizer.from_pretrained
+
+    def spy_model(*a, **k):
+        calls["model"] = k
+        models.append(real_model(*a, **k))
+        return models[-1]
+
+    def spy_tok(*a, **k):
+        calls["tokenizer"] = k
+        return real_tok(*a, **k)
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", spy_model)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", spy_tok)
+    run_oracle(model_dir, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert calls["model"]["use_kernels"] is False
+    assert calls["model"]["local_files_only"] is True and calls["tokenizer"]["local_files_only"] is True
+    assert getattr(models[0], "use_kernels", False) is False
+
+
 def test_published_bundles_have_explicit_modes_whatever_the_umask(tmp_path):
     pytest.importorskip("torch")
     model = tiny_llama(tmp_path)
