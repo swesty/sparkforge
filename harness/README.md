@@ -43,5 +43,9 @@ Built so far:
 
 The agent loop, sandbox, budget proxy and ledger come later.
 
+Python 3.12 or later. `uv.lock` covers only the hosts the harness runs on, the DGX Spark (Linux
+aarch64) and Apple silicon Macs (`[tool.uv] environments` in `pyproject.toml`), so `uv run` refuses any
+other platform. Add it there and run `uv lock` to support one.
+
 Tests: `uv run --group dev pytest` in this directory. They build a tiny random Llama locally, so no
 model download is needed.
