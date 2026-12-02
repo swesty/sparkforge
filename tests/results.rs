@@ -122,7 +122,7 @@ fn a_failed_report_write_keeps_the_previous_report() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("verify.json");
     std::fs::write(&path, "previous report\n").unwrap();
-    let err = write_atomic(&path, b"new report that does not fit\n", |f, b| {
+    let err = write_atomic(&path, &[], b"new report that does not fit\n", |f, b| {
         use std::io::Write;
         f.write_all(&b[..5])?;
         Err(std::io::Error::other("no space left on device"))
@@ -131,14 +131,14 @@ fn a_failed_report_write_keeps_the_previous_report() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous report\n");
     let names = |d: &std::path::Path| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
     assert_eq!(names(&dir), vec!["verify.json".to_string()]);
-    write_json(&path, &json!({"passed": true})).unwrap();
+    write_json(&path, &[], &json!({"passed": true})).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\n  \"passed\": true\n}\n");
     // A symlink at the destination is replaced, not written through.
     let target = dir.join("config.json");
     std::fs::write(&target, "{\"model_type\": \"llama\"}").unwrap();
     let link = dir.join("report.json");
     std::os::unix::fs::symlink(&target, &link).unwrap();
-    write_json(&link, &json!({"passed": false})).unwrap();
+    write_json(&link, &[], &json!({"passed": false})).unwrap();
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "{\"model_type\": \"llama\"}");
     assert!(!std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
     std::fs::remove_dir_all(&dir).unwrap();
@@ -152,10 +152,10 @@ fn overlapping_report_writes_do_not_delete_each_others_files() {
     let dir = std::env::temp_dir().join(format!("sparkforge-overlap-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("bench.json");
-    write_atomic(&path, b"outer\n", |f, b| {
+    write_atomic(&path, &[], b"outer\n", |f, b| {
         use std::io::Write;
         f.write_all(b)?;
-        write_atomic(&path, b"inner\n", |f, b| f.write_all(b)).map_err(std::io::Error::other)
+        write_atomic(&path, &[], b"inner\n", |f, b| f.write_all(b)).map_err(std::io::Error::other)
     }).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "outer\n");
     let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
@@ -172,17 +172,17 @@ fn a_refreshed_report_keeps_its_permissions_and_is_private_while_written() {
     let dir = std::env::temp_dir().join(format!("sparkforge-perms-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("verify.json");
-    write_atomic(&path, b"{}\n", |f, b| {
+    write_atomic(&path, &[], b"{}\n", |f, b| {
         use std::io::Write;
         assert_eq!(f.metadata()?.permissions().mode() & 0o777, 0o600, "the temporary file is private");
         f.write_all(b)
     }).unwrap();
     assert_eq!(mode(&path), 0o600);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
-    write_json(&path, &json!({"passed": true})).unwrap();
+    write_json(&path, &[], &json!({"passed": true})).unwrap();
     assert_eq!(mode(&path), 0o640, "an existing report's mode carries over");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    write_json(&path, &json!({"passed": false})).unwrap();
+    write_json(&path, &[], &json!({"passed": false})).unwrap();
     assert_eq!(mode(&path), 0o600);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -222,8 +222,8 @@ fn a_report_name_at_the_file_system_limit_still_writes() {
     let dir = std::env::temp_dir().join(format!("sparkforge-longname-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{}.json", "r".repeat(250)));
-    write_json(&path, &json!({"passed": true})).unwrap();
-    write_json(&path, &json!({"passed": false})).unwrap();
+    write_json(&path, &[], &json!({"passed": true})).unwrap();
+    write_json(&path, &[], &json!({"passed": false})).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\n  \"passed\": false\n}\n");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
     std::fs::remove_dir_all(&dir).unwrap();
@@ -240,7 +240,63 @@ fn a_non_finite_logits_difference_fails_the_reference_check() {
         let err = max_err_scaled(&gpu, &r);
         assert_eq!(err, f64::INFINITY, "{gpu:?} against {r:?}");
         let worst = [3e-3, err, 1e-3].into_iter().fold(0f64, f64::max);
-        assert!(!(worst < TOL));
+        assert_eq!(worst, f64::INFINITY, "the fold keeps the failure");
         assert!(matches!(Check::new(3, worst, TOL, 3), Check::Failed { .. }));
     }
+}
+
+#[test]
+fn a_report_inside_a_checkpoint_can_be_refreshed() {
+    // Only the files the loader reads are inputs, so a report written into the checkpoint
+    // directory does not block the same command on its next run (codex-review fp:7b04b9f7c24b);
+    // the config, the index and a shard, and their aliases, are still refused.
+    let dir = std::env::temp_dir().join(format!("sparkforge-ckreport-{}", std::process::id()));
+    let ck = dir.join("ckpt");
+    std::fs::create_dir_all(&ck).unwrap();
+    for f in ["config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors"] {
+        std::fs::write(ck.join(f), f).unwrap();
+    }
+    let report = ck.join("run-report.json");
+    for passed in [true, false] {
+        refuse_input(&report, &[ck.as_path()]).unwrap();
+        write_json(&report, &[ck.as_path()], &json!({ "passed": passed })).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "{\n  \"passed\": false\n}\n");
+    std::os::unix::fs::symlink(ck.join("model.safetensors.index.json"), dir.join("index-link.json")).unwrap();
+    for dest in [ck.join("config.json"), ck.join("model.safetensors.index.json"), ck.join("model-00001-of-00002.safetensors"), dir.join("index-link.json")] {
+        assert!(refuse_input(&dest, &[ck.as_path()]).is_err(), "{}", dest.display());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_report_lands_in_the_directory_it_was_opened_in() {
+    // Retargeting a symlinked report directory onto the checkpoint while the report is written
+    // does not move the report there (codex-review fp:a0da895f58e1): the write stays bound to the
+    // directory opened first. Pointing it at the checkpoint before the write is refused just
+    // before the rename, and leaves no temporary file there. A new report is invisible until the
+    // rename.
+    let dir = std::env::temp_dir().join(format!("sparkforge-retarget-{}", std::process::id()));
+    let (ck, scratch, reports) = (dir.join("ckpt"), dir.join("scratch"), dir.join("reports"));
+    std::fs::create_dir_all(&ck).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(ck.join("model.safetensors"), "weights").unwrap();
+    std::os::unix::fs::symlink(&scratch, &reports).unwrap();
+    let path = reports.join("model.safetensors");
+    write_atomic(&path, &[ck.as_path()], b"{}\n", |f, b| {
+        use std::io::Write;
+        assert!(!path.exists(), "a new report is invisible while it is written");
+        std::fs::remove_file(&reports)?;
+        std::os::unix::fs::symlink(&ck, &reports)?;
+        f.write_all(b)
+    }).unwrap();
+    assert_eq!(std::fs::read_to_string(ck.join("model.safetensors")).unwrap(), "weights");
+    assert_eq!(std::fs::read_to_string(scratch.join("model.safetensors")).unwrap(), "{}\n");
+    // `reports` now points at the checkpoint: the check through the opened directory refuses.
+    let err = write_json(&path, &[ck.as_path()], &json!({"passed": true})).unwrap_err();
+    assert!(format!("{err:#}").contains("refusing to overwrite"), "{err:#}");
+    assert_eq!(std::fs::read_to_string(ck.join("model.safetensors")).unwrap(), "weights");
+    let names: Vec<String> = std::fs::read_dir(&ck).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(names, vec!["model.safetensors".to_string()]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }

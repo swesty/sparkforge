@@ -6,7 +6,7 @@ use crate::estimate::Row;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Where and from what a result was produced. A field is `None` when it couldn't be read.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -169,73 +169,192 @@ pub fn median(xs: &[f64]) -> f64 {
 
 /// Refuses a report path that is one of the command's inputs, so `verify configs/x.json --json
 /// configs/x.json` fails before it runs instead of replacing the config. `inputs` are files, or
-/// directories standing for every entry directly inside them (a checkpoint directory). The test
-/// is file identity (device and inode, following symlinks), so the same path spelled
-/// differently, a symlink to an input and a hard link to one are all refused. A `dest` that does
-/// not exist yet is no input.
+/// checkpoint directories standing for the files the loader reads in them ([`checkpoint_input`]),
+/// so a report written into a checkpoint directory can be refreshed. The test is file identity
+/// (device and inode, following symlinks), so the same path spelled differently, a symlink to an
+/// input and a hard link to one are all refused. A `dest` that does not exist yet is no input.
+/// [`write_atomic`] repeats the test just before it publishes.
 pub fn refuse_input(dest: &Path, inputs: &[&Path]) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let Ok(d) = std::fs::metadata(dest) else { return Ok(()) };
-    let id = |m: &std::fs::Metadata| (m.dev(), m.ino());
+    refuse_id((d.dev(), d.ino()), dest, &input_files(inputs)?)
+}
+
+/// Whether the loader reads the checkpoint file `name`: the config, the shard index and the
+/// shards.
+pub fn checkpoint_input(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n == "config.json" || n.ends_with(".safetensors") || n.ends_with(".safetensors.index.json"))
+}
+
+type FileId = (u64, u64);
+
+/// The identity of each existing file `inputs` names; a directory stands for its
+/// [`checkpoint_input`] entries.
+fn input_files(inputs: &[&Path]) -> Result<Vec<(PathBuf, FileId)>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut files = Vec::new();
     for &input in inputs {
         let Ok(m) = std::fs::metadata(input) else { continue };
-        let same = |p: &Path, m: &std::fs::Metadata| -> Result<()> {
-            anyhow::ensure!(id(m) != id(&d), "--json {} is the input {}; refusing to overwrite it", dest.display(), p.display());
-            Ok(())
-        };
         if !m.is_dir() {
-            same(input, &m)?;
+            files.push((input.to_path_buf(), (m.dev(), m.ino())));
             continue;
         }
         for e in std::fs::read_dir(input).with_context(|| format!("reading {}", input.display()))? {
             let p = e?.path();
-            if let Ok(m) = std::fs::metadata(&p) { same(&p, &m)? }
+            if !p.file_name().is_some_and(checkpoint_input) { continue }
+            if let Ok(m) = std::fs::metadata(&p) { files.push((p, (m.dev(), m.ino()))) }
         }
     }
-    Ok(())
+    Ok(files)
 }
 
-/// Writes `value` as pretty JSON with a trailing newline, atomically ([`write_atomic`]).
-pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
+fn refuse_id(id: FileId, dest: &Path, inputs: &[(PathBuf, FileId)]) -> Result<()> {
+    match inputs.iter().find(|(_, i)| *i == id) {
+        Some((p, _)) => anyhow::bail!("--json {} is the input {}; refusing to overwrite it", dest.display(), p.display()),
+        None => Ok(()),
+    }
+}
+
+/// Writes `value` as pretty JSON with a trailing newline, atomically, never over one of `inputs`
+/// ([`write_atomic`]).
+pub fn write_json(path: &Path, inputs: &[&Path], value: &impl Serialize) -> Result<()> {
     let text = serde_json::to_string_pretty(value)? + "\n";
-    write_atomic(path, text.as_bytes(), |f, b| f.write_all(b))
+    write_atomic(path, inputs, text.as_bytes(), |f, b| f.write_all(b))
 }
 
 /// Writes `bytes` with `write` to a new temporary file beside `path`, syncs it, and renames it
 /// over `path`. A failure at any step removes the temporary file and leaves an existing `path`
 /// as it was, so a failed refresh never destroys the last complete report. The rename replaces a
 /// symlink at `path` instead of writing through it. `write` is a parameter so a test can inject a
-/// partial write.
+/// partial write or a change made while the report is written.
 ///
-/// The temporary file's name is unique to this call (process ID and a per-process counter), and
-/// only a file this call created is removed, so overlapping writes never delete each other's. The
-/// name does not include `path`'s, so it is at most 47 bytes and any destination name the file
-/// system accepts also works here. It is created mode 0600, so it is private while written; before
-/// the rename it takes the mode of an existing regular file at `path`, so a refresh never widens
-/// a report's permissions. A new report stays 0600.
+/// `path`'s directory is opened once, and every later step (the temporary file, the mode, the
+/// input check, the rename) names entries relative to that descriptor, so retargeting a symlink
+/// in `path` while the report is written cannot move where it lands. Just before the rename, the
+/// entry it would replace is checked against `inputs` as [`refuse_input`] does, through the same
+/// descriptor.
+///
+/// The temporary name is `.sparkforge-<pid>-<n>.tmp`, at most 47 bytes and not derived from
+/// `path`'s, so any destination name the file system accepts works here. A candidate equal to
+/// `path`'s name or already present is skipped, so the report stays invisible until the rename
+/// and overlapping writes never share or delete each other's files: only a file this call created
+/// is removed. It is created mode 0600, so it is private while written; before the rename it takes
+/// the mode of an existing regular file at `path`, so a refresh never widens a report's mode bits.
+/// A new report stays 0600.
 ///
 /// Known limit: only the mode bits carry over, so an extended ACL on an existing report is not
 /// copied to its replacement. Every Spark runs as one account, so no other user's access depends
 /// on one.
-pub fn write_atomic(path: &Path, bytes: &[u8], write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+pub fn write_atomic(path: &Path, inputs: &[&Path], bytes: &[u8], write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    path.file_name().with_context(|| format!("{} names no file", path.display()))?;
+    let ctx = || format!("writing {}", path.display());
+    let name = path.file_name().with_context(|| format!("{} names no file", path.display()))?;
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".sparkforge-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)
-        .with_context(|| format!("writing {}", path.display()))?;
-    let result = (|| {
+    let dir = std::fs::File::open(dir).with_context(ctx)?;
+    let cname = std::ffi::CString::new(name.as_bytes()).with_context(ctx)?;
+    let (mut f, tmp) = at::stage(&dir, name, || NEXT.fetch_add(1, Ordering::Relaxed)).with_context(ctx)?;
+    let result = (|| -> Result<()> {
         write(&mut f, bytes)?;
-        if let Some(old) = std::fs::symlink_metadata(path).ok().filter(|m| m.file_type().is_file()) {
-            f.set_permissions(std::fs::Permissions::from_mode(old.permissions().mode() & 0o7777))?;
+        if let Some(mode) = at::stat(&dir, &cname, false).filter(|st| st.regular).map(|st| st.mode) {
+            f.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
         }
         f.sync_all()?;
-        std::fs::rename(&tmp, path)
+        if let Some(st) = at::stat(&dir, &cname, true) {
+            refuse_id(st.id, path, &input_files(inputs)?)?;
+        }
+        at::rename(&dir, &tmp, &cname)?;
+        // Best effort: the rename is durable once the directory is synced.
+        let _ = dir.sync_all();
+        Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        at::unlink(&dir, &tmp);
     }
-    result.with_context(|| format!("writing {}", path.display()))
+    result.with_context(ctx)
+}
+
+/// File operations relative to an open directory (`openat`, `fstatat`, `renameat`, `unlinkat`).
+mod at {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    pub struct Stat {
+        pub id: super::FileId,
+        pub mode: u32,
+        pub regular: bool,
+    }
+
+    /// Creates a new file mode 0600 in `dir` under the first name `.sparkforge-<pid>-<n>.tmp`, `n`
+    /// from `next`, that is not `name` and does not exist yet.
+    pub fn stage(dir: &File, name: &OsStr, mut next: impl FnMut() -> u64) -> io::Result<(File, CString)> {
+        for _ in 0..64 {
+            let tmp = format!(".sparkforge-{}-{}.tmp", std::process::id(), next());
+            if tmp.as_bytes() == name.as_bytes() { continue }
+            let c = CString::new(tmp)?;
+            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            // SAFETY: `c` is NUL-terminated and outlives the call; a non-negative result is a new fd we own.
+            let fd = unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags, 0o600 as libc::c_uint) };
+            if fd >= 0 {
+                return Ok((unsafe { File::from_raw_fd(fd) }, c));
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::AlreadyExists { return Err(e) }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temporary file name"))
+    }
+
+    /// `dir/name`'s identity and mode, following a symlink when `follow`; None if it is missing.
+    pub fn stat(dir: &File, name: &CStr, follow: bool) -> Option<Stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+        // SAFETY: `st` is written in full when fstatat returns 0, and read only then.
+        let st = unsafe {
+            if libc::fstatat(dir.as_raw_fd(), name.as_ptr(), st.as_mut_ptr(), flags) != 0 { return None }
+            st.assume_init()
+        };
+        let mode = st.st_mode as u32;
+        #[allow(clippy::unnecessary_cast)]
+        let id = (st.st_dev as u64, st.st_ino as u64);
+        Some(Stat { id, mode, regular: mode & libc::S_IFMT as u32 == libc::S_IFREG as u32 })
+    }
+
+    pub fn rename(dir: &File, from: &CStr, to: &CStr) -> io::Result<()> {
+        // SAFETY: both names are NUL-terminated and outlive the call.
+        match unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    pub fn unlink(dir: &File, name: &CStr) {
+        // SAFETY: `name` is NUL-terminated and outlives the call.
+        unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn the_staging_name_skips_the_report_name_and_occupied_names() {
+            // codex-review fp:f9dd7e8c5e61: a report named like the next staging candidate, or a
+            // candidate left by an earlier process with the same ID, is skipped, so the staging
+            // file is never the report itself.
+            let dir = std::env::temp_dir().join(format!("sparkforge-stage-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let pid = std::process::id();
+            let name = format!(".sparkforge-{pid}-0.tmp");
+            std::fs::write(dir.join(format!(".sparkforge-{pid}-1.tmp")), "left over").unwrap();
+            let d = std::fs::File::open(&dir).unwrap();
+            let mut n = 0;
+            let (_, tmp) = super::stage(&d, std::ffi::OsStr::new(&name), || { n += 1; n - 1 }).unwrap();
+            assert_eq!(tmp.to_str().unwrap(), format!(".sparkforge-{pid}-2.tmp"));
+            assert_eq!(std::fs::read_to_string(dir.join(format!(".sparkforge-{pid}-1.tmp"))).unwrap(), "left over");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }

@@ -285,8 +285,10 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
+    // A report path naming an input fails before the run (codex-review fp:9a0be9d4c215).
+    let inputs: Vec<&std::path::Path> = [dir].into_iter().chain(tokenizer).collect();
     if let Some(path) = json {
-        sparkforge::results::refuse_input(path, &[dir].into_iter().chain(tokenizer).collect::<Vec<_>>())?;
+        sparkforge::results::refuse_input(path, &inputs)?;
     }
     let (spec, ck) = open_checkpoint(dir)?;
     if spec.hybrid.is_some() {
@@ -477,7 +479,7 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     if let Some(path) = json {
         let env = sparkforge::runtime::cuda_env(s.context());
         let check = sparkforge::results::Check::new(check, worst, TOL, agree);
-        sparkforge::results::write_json(path, &sparkforge::results::BenchReport { check, contexts: timed, env })?;
+        sparkforge::results::write_json(path, &inputs, &sparkforge::results::BenchReport { check, contexts: timed, env })?;
     }
     anyhow::ensure!(worst < TOL, "logits differ from the CPU reference by {worst:.2e}, above tolerance {TOL:.4}");
     Ok(())
@@ -711,8 +713,9 @@ fn main() -> Result<()> {
         Cmd::Verify { c, cuda_include, bench, seed, json } => {
             use sparkforge::verify;
             // Before the run, so a report path naming an input fails at once (codex-review fp:9a0be9d4c215).
+            let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).collect();
             if let Some(path) = &json {
-                sparkforge::results::refuse_input(path, &[c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).collect::<Vec<_>>())?;
+                sparkforge::results::refuse_input(path, &inputs)?;
             }
             let p = build(&c)?;
             let g = codegen::generate(&p);
@@ -751,7 +754,7 @@ fn main() -> Result<()> {
             }
             if let Some(path) = &json {
                 let report = sparkforge::results::verify_report(&rows, verify::TOL, sparkforge::runtime::cuda_env(e.ctx()));
-                sparkforge::results::write_json(path, &report)?;
+                sparkforge::results::write_json(path, &inputs, &report)?;
             }
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
         }
