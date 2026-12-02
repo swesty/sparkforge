@@ -1,0 +1,653 @@
+"""The oracle: before any agent starts, load the checkpoint in HF transformers and record, teacher
+forced on the fixed and held-out prompt sets, the hidden state at every layer boundary and the final
+logits, with a checksum manifest; then measure the reference's noise floor (spec
+`model-onboarding`).
+
+The fixed set goes to `out`, which agents can read but never change. The held-out set goes to
+`judge_out`, which only the judge reads ("Held-out references are visible only to the judge"); the
+two directories may not overlap, so mounting `out` in a sandbox exposes nothing held out.
+
+out (agent-readable):
+    prompts.json                     {"fixed": token ids per prompt} (what every engine is fed)
+    reference/fixed/<n>.safetensors  input_ids, hidden.<i> (the residual stream at each layer boundary:
+                                     embeddings = 0, then each decoder block's output), final_norm
+                                     (after the final norm), logits, in the dtype the model produced them
+    floor/fixed/<n>.safetensors      the same prompts, run with a different attention implementation
+    floor.json                       the noise floor (see `floor`)
+    manifest.json                    SHA-256 and size of every file above, model and library versions
+judge_out (judge-only):
+    prompts.json                     {"held_out": token ids per prompt}
+    reference/held_out/<n>.safetensors
+    manifest.json                    the same, for this directory
+
+The held-out texts come from the judge's own file (`held_out_prompts`), which must lie outside the
+repository checkout, the installed package and both output directories; they are never in the
+package. The fixed manifest records the checkpoint's identity (`provenance`), which `speedbar`
+checks against the server it measures.
+
+Each directory is built in a temporary sibling and both are swapped in together only after the
+whole run succeeds; if either swap fails, both previous bundles are put back. A process killed
+between the swaps can't roll back, so it can leave the two directories from different runs (each
+manifest carries the run id): `check_pair` refuses such a pair for any reader of both, and the next
+oracle run's `recover` puts one run's pair back from the backups the swap leaves. A run holds an
+exclusive lock on each destination's parent directory (`publication_lock`), so it can also remove the
+staging a killed run left (`clear_staging`) without touching a live run's. A directory is
+replaced only when it is empty or an oracle bundle of the same kind holding only directories and
+exactly the regular files its manifest lists, so nothing the oracle didn't write (another file, a
+symlink, a FIFO or socket) is deleted. Published modes are explicit: the fixed bundle is
+world-readable (directories 0755, files 0644), the judge bundle owner-only (0700, 0600).
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import glob
+import hashlib
+import json
+import os
+import platform
+import shutil
+import stat
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+from . import floor as floor_mod
+from .prompts import PromptError, load_held_out, tokenize_sets
+from .files import NotRegular, read_regular
+from .provenance import checkpoint_identity
+
+FORMAT = "sparkforge-oracle/1"
+MODES = {"fixed": (0o755, 0o644), "held_out": (0o700, 0o600)}
+
+
+# `from_pretrained(dtype=...)` arrived in transformers 4.56; before it the keyword reached the model
+# constructor and failed. pyproject.toml declares the same minimum; this check covers an interpreter
+# given by $SPARKFORGE_PYTHON, which runs against whatever that host installed.
+MIN_TRANSFORMERS = (4, 56)
+
+
+class OracleError(Exception):
+    """The oracle can't run on this checkpoint; the run stops before any agent starts."""
+
+
+def check_transformers(version: str) -> None:
+    parts = []
+    for p in version.split(".")[:2]:
+        digits = "".join(c for c in p if c.isdigit()) if p else ""
+        parts.append(int(digits) if digits else 0)
+    if tuple(parts) < MIN_TRANSFORMERS:
+        raise OracleError(f"transformers {version} is older than the oracle's minimum "
+                          f"{'.'.join(map(str, MIN_TRANSFORMERS))}; upgrade it in this interpreter's environment")
+
+
+def check_checkpoint(ckpt: Path, allow_remote_code: bool) -> dict:
+    """Refuses what the oracle won't load: weights that aren't safetensors, and modelling code
+    shipped with the checkpoint (`auto_map`), which would run on the host. Returns config.json."""
+    cfg_path = ckpt / "config.json"
+    if not cfg_path.is_file():
+        raise OracleError(f"{ckpt} has no config.json")
+    cfg = json.loads(cfg_path.read_text())
+    auto_map = cfg.get("auto_map") or (cfg.get("text_config") or {}).get("auto_map")
+    if auto_map:
+        if not allow_remote_code:
+            raise OracleError(f"config.json has auto_map {sorted(auto_map)}: the model needs remote modelling code, "
+                              "which the oracle refuses by default; allow it (harness.toml, or --allow-remote-code) "
+                              "to run it in a container")
+        raise OracleError("running remote modelling code in a container with no network or credentials is not "
+                          "built yet, so a checkpoint with auto_map can't be onboarded")
+    if not any(ckpt.glob("*.safetensors")):
+        raise OracleError(f"{ckpt} has no .safetensors weights; the oracle loads safetensors only")
+    return cfg
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def write_manifest(out: Path, meta: dict) -> Path:
+    """Checksums every file under `out` except the manifest itself, so a changed oracle file is
+    detectable before the judge reads it."""
+    files = sorted(p for p in out.rglob("*") if p.is_file() and p.name != "manifest.json"
+                   and p != out / STAGING_MARKER)
+    manifest = {
+        **meta,
+        "files": {str(p.relative_to(out)): {"sha256": sha256_file(p), "bytes": p.stat().st_size} for p in files},
+    }
+    path = out / "manifest.json"
+    path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return path
+
+
+def verify_manifest(out: Path) -> list[str]:
+    """Paths whose content no longer matches the manifest, or that are missing or not regular files
+    (a FIFO is never opened, since reading one would block)."""
+    manifest = json.loads(read_regular(out / "manifest.json"))
+
+    def matches(p: Path, want: str) -> bool:
+        try:
+            return hashlib.sha256(read_regular(p)).hexdigest() == want
+        except OSError:
+            return False
+    return [rel for rel, rec in manifest["files"].items() if not matches(out / rel, rec["sha256"])]
+
+
+def check_finite(tensors: dict, where: str) -> None:
+    """A reference with NaN or inf can't be judged against, so it stops the oracle."""
+    import numpy as np
+    bad = [k for k, v in tensors.items() if k != "input_ids" and not np.isfinite(v).all()]
+    if bad:
+        raise OracleError(f"{where} has non-finite values in {', '.join(sorted(bad))}")
+
+
+def decoder_layers(model):
+    """The model's list of decoder blocks (`model.model.layers` for Llama, Qwen and most others)."""
+    for get in (lambda m: m.model.layers, lambda m: m.get_decoder().layers):
+        try:
+            layers = get(model)
+        except AttributeError:
+            continue
+        if len(layers):
+            return layers
+    raise OracleError(f"can't find the decoder layers of {type(model).__name__}, so the layer boundaries "
+                      "can't be recorded")
+
+
+def forward_dump(model, ids: list[int], path: Path) -> dict:
+    """Runs one teacher-forced forward pass and writes its tensors in the dtype the model produced
+    them (bf16 for a bf16 model, so nothing is rounded); returns them as float32 numpy arrays.
+
+    `hidden.<i>` is the residual stream at layer boundary i: the embeddings for i = 0, then the
+    output of decoder block i. HF's `hidden_states` gives exactly that except for its last entry,
+    which Llama-family models take after the final RMSNorm, so the last block's raw output is
+    captured with a forward hook instead, and HF's last entry is kept as `final_norm`."""
+    import torch
+    from safetensors.torch import save_file
+
+    layers = decoder_layers(model)
+    captured = {}
+
+    def keep_output(module, args, output):
+        captured["last"] = output[0] if isinstance(output, (tuple, list)) else output
+    handle = layers[-1].register_forward_hook(keep_output)
+    try:
+        with torch.no_grad():
+            x = torch.tensor([ids], device=model.device)
+            out = model(input_ids=x, output_hidden_states=True, use_cache=False)
+    finally:
+        handle.remove()
+    states = out.hidden_states
+    if "last" not in captured or len(states) != len(layers) + 1:
+        raise OracleError(f"{type(model).__name__} gave {len(states)} hidden states for {len(layers)} decoder layers, "
+                          "so its layer boundaries can't be matched up")
+    tensors = {"input_ids": x[0].to(torch.int64).cpu().contiguous(), "logits": out.logits[0].cpu().contiguous()}
+    for i, h in enumerate(states[:-1]):
+        tensors[f"hidden.{i}"] = h[0].cpu().contiguous()
+    tensors[f"hidden.{len(layers)}"] = captured["last"][0].cpu().contiguous()
+    tensors["final_norm"] = states[-1][0].cpu().contiguous()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, str(path))
+    return {k: (v.numpy() if k == "input_ids" else v.float().numpy()) for k, v in tensors.items()}
+
+
+def set_attention(model, impl: str) -> None:
+    if hasattr(model, "set_attn_implementation"):
+        model.set_attn_implementation(impl)
+    else:
+        model.config._attn_implementation = impl
+
+
+def _inside(path: Path, root: Path) -> bool:
+    path, root = path.resolve(), root.resolve()
+    return path == root or root in path.parents
+
+
+def checkout_roots() -> list[Path]:
+    """Directories agents may be given that hold this package's source: the installed package and,
+    when it runs from a source tree, the harness project and the repository checkout around it
+    (the nearest ancestor with `.git`)."""
+    pkg = Path(__file__).resolve().parent
+    roots = [pkg]
+    project = next((d for d in pkg.parents if (d / "pyproject.toml").is_file() and (d / "src" / pkg.name).is_dir()),
+                   None)
+    if project is not None:
+        roots.append(project)
+        repo = next((d for d in (project, *project.parents) if (d / ".git").exists()), None)
+        if repo is not None:
+            roots.append(repo)
+    return roots
+
+
+def check_held_out_path(path: Path, out: Path, judge_out: Path) -> None:
+    """The held-out file must stay where only the judge looks: not in a sparkforge checkout (this
+    one, or any other with the harness source in it), the installed package, or either output
+    directory."""
+    if not path.is_file():
+        raise OracleError(f"held-out prompts file {path} doesn't exist")
+    for root in checkout_roots():
+        if _inside(path, root):
+            raise OracleError(f"held-out prompts file {path} is inside {root}, which ships with or holds the harness "
+                              "source; keep it in judge-controlled storage outside the repository")
+    for d in path.resolve().parents:
+        if (d / "harness" / "src" / "sparkforge_harness").is_dir() or (d / "src" / "sparkforge_harness").is_dir():
+            raise OracleError(f"held-out prompts file {path} is inside a sparkforge checkout ({d}); "
+                              "keep it in judge-controlled storage outside the repository")
+    for flag, d in (("--out", out), ("--judge-out", judge_out)):
+        if _inside(path, d):
+            raise OracleError(f"held-out prompts file {path} is inside {flag} ({d}), which the oracle replaces "
+                              "and (for --out) agents can read")
+
+
+def check_bundle(d: Path, kind: str) -> None:
+    """`d` may be replaced only if it is missing, empty, or an oracle bundle of this kind whose live
+    files are all listed in its manifest (files it lists that are gone are fine: the bundle is
+    damaged and being rebuilt). Anything else would delete something the oracle didn't write."""
+    if not d.exists():
+        return
+    if not d.is_dir() or d.is_symlink():
+        raise OracleError(f"{d} exists and isn't a directory the oracle wrote, so it won't replace it")
+    if not any(d.iterdir()):
+        return
+    try:
+        manifest = json.loads(read_regular(d / "manifest.json"))
+    except NotRegular:
+        raise OracleError(f"{d}/manifest.json isn't a regular file (a symlink, FIFO or other special entry), so "
+                          f"{d} isn't an oracle bundle and the oracle won't replace it")
+    except (OSError, ValueError):
+        raise OracleError(f"{d} isn't an oracle bundle (no readable manifest.json), so the oracle won't replace it")
+    if (not isinstance(manifest, dict) or manifest.get("format") != FORMAT or manifest.get("set") != kind
+            or not isinstance(manifest.get("files"), dict)):
+        raise OracleError(f"{d}/manifest.json isn't a {FORMAT} manifest of the {kind} set, so the oracle won't "
+                          "replace that directory")
+    # The oracle writes only directories and regular files. Anything else (a symlink, a FIFO, a
+    # socket, a device), listed or not, isn't the oracle's and would be deleted with the directory.
+    entries = list(d.rglob("*"))
+    special = sorted(str(p.relative_to(d)) for p in entries
+                     if p.is_symlink() or not (stat.S_ISDIR(p.lstat().st_mode) or stat.S_ISREG(p.lstat().st_mode)))
+    if special:
+        raise OracleError(f"{d} holds entries that aren't regular files or directories ({', '.join(special)}), which "
+                          "the oracle never writes; move them out before rerunning the oracle, which replaces the "
+                          "whole directory")
+    live = {str(p.relative_to(d)) for p in entries if stat.S_ISREG(p.lstat().st_mode) and p != d / "manifest.json"}
+    extra = sorted(live - set(manifest["files"]))
+    if extra:
+        raise OracleError(f"{d} holds files its oracle manifest doesn't list ({', '.join(extra)}); move them out "
+                          "before rerunning the oracle, which replaces the whole directory")
+
+
+def _nearest_existing(p: Path) -> Path:
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p
+
+
+def case_insensitive(d: Path) -> bool:
+    """Whether names in directory `d` ignore case (macOS volumes usually do). Asked of the
+    filesystem (`pathconf`) where it can answer, else probed with a temporary file; when neither
+    works, assumed so, since the caller only refuses more on that answer."""
+    name = os.pathconf_names.get("PC_CASE_SENSITIVE")
+    if name is not None:
+        try:
+            return os.pathconf(d, name) == 0
+        except OSError:
+            pass
+    try:
+        fd, probe = tempfile.mkstemp(prefix=".oracle-case-probe-", dir=d)
+    except OSError:
+        return True
+    try:
+        os.close(fd)
+        p = Path(probe)
+        return (p.parent / p.name.swapcase()).exists()
+    finally:
+        os.unlink(probe)
+
+
+def check_outputs(out: Path, judge_out: Path) -> None:
+    """The two directories may not be the same or nest, since anything under `out` may be shown to
+    agents; and each may replace only what `check_bundle` allows. On a filesystem that ignores case,
+    `results/Oracle` and `results/oracle` are the same directory, so the comparison folds case there;
+    two that already exist are also compared by inode."""
+    a, b = out.resolve(), judge_out.resolve()
+    if any(case_insensitive(_nearest_existing(p)) for p in (a, b)):
+        a, b = Path(str(a).casefold()), Path(str(b).casefold())
+    same = out.exists() and judge_out.exists() and os.path.samefile(out, judge_out)
+    if same or a == b or a in b.parents or b in a.parents:
+        raise OracleError(f"--judge-out ({judge_out}) must be outside --out ({out}) and not contain it: "
+                          "agents can read --out, and held-out references must stay out of their reach")
+    check_bundle(out, "fixed")
+    check_bundle(judge_out, "held_out")
+
+
+STAGING_MARKER = ".sparkforge-oracle-staging"
+STAGING_MARKER_TEXT = "a sparkforge oracle run is building this directory\n"
+
+
+def stage(dest: Path) -> Path:
+    """A fresh temporary directory beside `dest`, so the final rename stays on one filesystem. It
+    holds a marker file from creation until just before publication, which is what lets
+    `clear_staging` tell a killed run's staging from a directory that only shares the name."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    d = Path(tempfile.mkdtemp(prefix=f".{dest.name}.tmp-", dir=dest.parent))
+    (d / STAGING_MARKER).write_text(STAGING_MARKER_TEXT)
+    return d
+
+
+def is_staging(d: Path) -> bool:
+    try:
+        return read_regular(d / STAGING_MARKER).decode("utf-8", "replace") == STAGING_MARKER_TEXT
+    except OSError:
+        return False
+
+
+def set_modes(root: Path, kind: str) -> None:
+    dir_mode, file_mode = MODES[kind]
+    for p in sorted(root.rglob("*")):
+        p.chmod(dir_mode if p.is_dir() else file_mode)
+    root.chmod(dir_mode)
+
+
+def _move(src: Path, dst: Path) -> None:
+    src.rename(dst)
+
+
+def commit(pairs: list[tuple[Path, Path, str]]) -> list[str]:
+    """Moves each staged bundle onto its destination as one unit. Every previous bundle is moved
+    aside first and deleted only after all new ones are in place; if any move fails, the new
+    bundles already placed are removed and every previous bundle goes back where it was. A backup
+    is checked again just before it is deleted, since a file (a `speedbar.json` renamed in by a
+    concurrent run) can land in the old bundle after the check at the start; such a backup is kept.
+    Returns what it kept, for the caller to print."""
+    for _, dest, kind in pairs:
+        check_bundle(dest, kind)  # again: something may have been added during the run
+    backups: list[tuple[Path, Path]] = []
+    placed: list[Path] = []
+    try:
+        for staged, dest, _ in pairs:
+            if dest.exists():
+                aside = Path(tempfile.mkdtemp(prefix=f".{dest.name}.old-", dir=dest.parent))
+                _move(dest, aside / "bundle")
+                backups.append((dest, aside))
+            _move(staged, dest)
+            placed.append(dest)
+    except BaseException as e:
+        problems = []
+        for dest in placed:
+            try:
+                shutil.rmtree(dest)
+            except OSError as err:
+                problems.append(f"remove new {dest}: {err}")
+        for dest, aside in backups:
+            try:
+                (aside / "bundle").rename(dest)
+                aside.rmdir()
+            except OSError as err:
+                problems.append(f"restore {dest} from {aside / 'bundle'}: {err}")
+        if problems:
+            raise OracleError("publishing failed and the previous bundles couldn't all be restored: "
+                              + "; ".join(problems)) from e
+        raise
+    kept = []
+    kinds = {dest: kind for _, dest, kind in pairs}
+    for dest, aside in backups:
+        try:
+            check_bundle(aside / "bundle", kinds[dest])
+        except OracleError as e:
+            kept.append(f"kept the previous bundle of {dest} at {aside / 'bundle'}: {e}")
+            continue
+        try:
+            shutil.rmtree(aside)
+        except OSError as e:
+            # Both new bundles are live, so this is cleanup, not a failed publication.
+            kept.append(f"published, but couldn't remove the previous bundle of {dest} at {aside}: {e}")
+    return kept
+
+
+def bundle_run(d: Path, kind: str) -> str | None:
+    """The run id of the oracle bundle of `kind` at `d`, or None when `d` isn't one. Bundles move by
+    rename, so one with a manifest is whole."""
+    if d.is_symlink() or not d.is_dir():
+        return None
+    try:
+        m = json.loads(read_regular(d / "manifest.json"))
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(m, dict) or m.get("format") != FORMAT or m.get("set") != kind
+            or not isinstance(m.get("run"), str) or not isinstance(m.get("files"), dict)):
+        return None
+    return m["run"]
+
+
+def check_pair(out: Path, judge_out: Path) -> str:
+    """The run id both published bundles share. A reader that uses both (the judge) calls this
+    first: a pair from different runs, left by a publication that was killed part way, is refused
+    until the next oracle run recovers it."""
+    a, b = bundle_run(out, "fixed"), bundle_run(judge_out, "held_out")
+    if a is None or b is None:
+        raise OracleError(f"{out if a is None else judge_out} isn't a published oracle bundle; run the oracle")
+    if a != b:
+        raise OracleError(f"{out} (run {a}) and {judge_out} (run {b}) come from different oracle runs, as a killed "
+                          "publication leaves them; rerun the oracle, which recovers or rebuilds the pair")
+    return a
+
+
+def _asides(dest: Path) -> list[Path]:
+    """The backups `commit` makes beside `dest` (`.<name>.old-*`), oldest name first."""
+    return sorted(p for p in dest.parent.glob(f".{glob.escape(dest.name)}.old-*") if p.is_dir() and not p.is_symlink())
+
+
+@contextlib.contextmanager
+def publication_lock(dests: list[Path]):
+    """Holds an exclusive lock on each destination's parent directory (flock on the directory
+    itself, so nothing is left behind) for a whole run. Two oracle runs therefore can't publish into
+    the same directory at once, and staging names a run finds there belong to no live run. A second
+    run fails at once rather than waiting."""
+    held: list[tuple[int, Path]] = []
+    try:
+        for dest in sorted({d.resolve() for d in dests}, key=str):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if any(os.path.samefile(parent, dest.parent) for _, parent in held):
+                continue  # one lock per directory: a second flock from this process would conflict
+            fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
+            held.append((fd, dest.parent))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise OracleError(f"another oracle run is publishing into {dest.parent}; wait for it to finish") from None
+        yield
+    finally:
+        for fd, _ in held:
+            os.close(fd)
+
+
+def clear_staging(dests: list[Path]) -> list[str]:
+    """Removes the staging directories a killed run left beside each destination (a crash or
+    SIGKILL skips the cleanup in `run`), so retries don't pile up full sets of references until the
+    disk fills. Only a `.<name>.tmp-*` directory holding the oracle's staging marker is removed; one
+    that merely shares the name is left in place and reported. Call it only under
+    `publication_lock`, which guarantees no live run owns them."""
+    did = []
+    for dest in dests:
+        for p in sorted(dest.parent.glob(f".{glob.escape(dest.name)}.tmp-*")):
+            if not p.is_dir() or p.is_symlink():
+                continue
+            if not is_staging(p):
+                did.append(f"left {p} in place: it has no oracle staging marker, so it may not be the oracle's")
+                continue
+            try:
+                shutil.rmtree(p)
+            except OSError as e:
+                did.append(f"couldn't remove {p}, staging left by an interrupted run: {e}")
+                continue
+            did.append(f"removed {p}, staging left by an interrupted run")
+    return did
+
+
+def recover(pairs: list[tuple[Path, str]]) -> list[str]:
+    """Settles a publication that `commit` didn't finish because the process was killed (a crash or
+    SIGKILL skips its rollback). `commit` moves each old bundle to a `.<name>.old-*/bundle` backup
+    before putting the new one in place, so a killed run leaves backups, and maybe a pair from two
+    runs. If the destinations already share a run, the backups are stale and are deleted. Otherwise
+    the newest run that every destination can be given, from its current bundle or a backup, is put
+    back in place. A backup that isn't an oracle bundle of the right kind is never touched. Returns
+    what was done, for the caller to print."""
+    did: list[str] = []
+    sides = []
+    for dest, kind in pairs:
+        backups = []
+        for aside in _asides(dest):
+            if not any(aside.iterdir()):
+                aside.rmdir()  # made by mkdtemp, killed before the rename into it
+                continue
+            run_id = bundle_run(aside / "bundle", kind)
+            if run_id is not None and [p.name for p in aside.iterdir()] == ["bundle"]:
+                backups.append((aside, run_id))
+        sides.append((dest, kind, bundle_run(dest, kind), backups))
+    if not any(backups for *_, backups in sides):
+        return did
+    current = {cur for _, _, cur, _ in sides}
+    if len(current) == 1 and None not in current:
+        target = current.pop()
+    else:
+        common = set.intersection(*({cur} | {r for _, r in backups} for _, _, cur, backups in sides)) - {None}
+        if not common:
+            return [f"a killed publication left backups beside {', '.join(str(d) for d, *_ in sides)} with no pair from "
+                    "one run to restore; this run rebuilds both and leaves the backups in place"]
+        # Prefer a run some destination already holds (the latest publication), else the newest backup.
+        held = [cur for _, _, cur, _ in sides if cur in common]
+        target = held[0] if held else max(common, key=lambda r: max(
+            a.stat().st_mtime for _, _, _, b in sides for a, rr in b if rr == r))
+    for dest, kind, cur, backups in sides:
+        if cur != target:
+            if dest.exists() or dest.is_symlink():
+                if cur is None:
+                    raise OracleError(f"recovering a killed publication would replace {dest}, which isn't an oracle "
+                                      f"bundle of the {kind} set; move it out of the way")
+                aside = Path(tempfile.mkdtemp(prefix=f".{dest.name}.old-", dir=dest.parent))
+                _move(dest, aside / "bundle")
+                backups.append((aside, cur))
+            src = next(a for a, r in backups if r == target)
+            _move(src / "bundle", dest)
+            src.rmdir()
+            backups = [(a, r) for a, r in backups if a != src]
+            did.append(f"restored {dest} to run {target} from a killed publication")
+        for aside, _ in backups:
+            # A backup is deleted only if it still holds nothing but what its manifest lists (the
+            # same rule as replacing a published bundle); one with anything added is kept.
+            try:
+                check_bundle(aside / "bundle", kind)
+            except OracleError as e:
+                did.append(f"kept the stale backup {aside}: {e}")
+                continue
+            try:
+                shutil.rmtree(aside)
+            except OSError as e:
+                did.append(f"couldn't remove the stale backup {aside}: {e}")
+                continue
+            did.append(f"removed the stale backup {aside}")
+    return did
+
+
+def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow_remote_code: bool = False,
+        max_tokens: int = 512, device: str = "auto") -> dict:
+    """Records the reference and the floor for one checkpoint: the fixed set into `out`, the
+    held-out set (texts from `held_out_prompts`) into `judge_out`. Returns `out`'s manifest. The
+    floor's two runs differ only in the attention implementation (sdpa, then eager). Nothing in
+    either directory changes unless the whole run succeeds."""
+    import torch
+    import transformers
+
+    check_transformers(transformers.__version__)
+    cfg = check_checkpoint(ckpt, allow_remote_code)
+    check_outputs(out, judge_out)
+    with publication_lock([out, judge_out]):
+        for line in clear_staging([out, judge_out]) + recover([(judge_out, "held_out"), (out, "fixed")]):
+            print(f"oracle: {line}", file=sys.stderr)
+        return _run_locked(ckpt, out, judge_out, held_out_prompts, cfg, torch, transformers, max_tokens, device)
+
+
+def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, cfg: dict, torch, transformers,
+                max_tokens: int, device: str) -> dict:
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    check_held_out_path(held_out_prompts, out, judge_out)
+    try:
+        held_out = load_held_out(held_out_prompts)
+    except PromptError as e:
+        raise OracleError(str(e)) from e
+    # The identity is taken before anything is loaded and again before publishing. If the files
+    # changed in between (the path switched to another checkpoint while the model held the first),
+    # the references would carry the wrong identity, so the run publishes nothing.
+    identity = checkpoint_identity(ckpt)
+    staged = {}
+    try:
+        so = staged["out"] = stage(out)
+        sj = staged["judge"] = stage(judge_out)
+        tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False)
+        try:
+            sets = tokenize_sets(tok, max_tokens, held_out)
+        except PromptError as e:
+            raise OracleError(str(e)) from e
+        (so / "prompts.json").write_text(json.dumps({"fixed": sets["fixed"]}) + "\n")
+        (sj / "prompts.json").write_text(json.dumps({"held_out": sets["held_out"]}) + "\n")
+        try:
+            model = AutoModelForCausalLM.from_pretrained(
+                ckpt, dtype=torch.bfloat16, use_safetensors=True, trust_remote_code=False,
+                attn_implementation="sdpa", device_map=device)
+        except Exception as e:  # any loader failure means no reference
+            raise OracleError(f"HF transformers couldn't load {ckpt}, so no reference is available: "
+                              f"{type(e).__name__}: {e}") from e
+        model.eval()
+        dirs = {"fixed": so, "held_out": sj}
+        # Each reference is checked as soon as it is written. Only the fixed set's are kept, for the
+        # floor comparison below; a held-out one is dropped at once, so memory doesn't grow with the
+        # size of the judge's set (float32 logits over a 128K vocabulary are 0.5 MB per token).
+        fixed_reference = []
+        for name, prompts in sets.items():
+            for n, ids in enumerate(prompts):
+                r = forward_dump(model, ids, dirs[name] / "reference" / name / f"{n}.safetensors")
+                check_finite(r, f"the {name} reference for prompt {n}")
+                if name == "fixed":
+                    fixed_reference.append(r)
+                del r
+        set_attention(model, "eager")
+        other = [forward_dump(model, ids, so / "floor" / "fixed" / f"{n}.safetensors")
+                 for n, ids in enumerate(sets["fixed"])]
+        for n, o in enumerate(other):
+            check_finite(o, f"the floor run for fixed prompt {n}")
+        noise = floor_mod.floor([floor_mod.compare(r, o) for r, o in zip(fixed_reference, other)])
+        (so / "floor.json").write_text(json.dumps({"runs": ["sdpa", "eager"], **noise}, indent=2,
+                                                  allow_nan=False) + "\n")
+        if checkpoint_identity(ckpt) != identity:
+            raise OracleError(f"{ckpt} changed during the run (its identity before loading differs from its identity "
+                              "now), so the references can't be tied to one checkpoint; nothing was published")
+        meta = {
+            "format": FORMAT,
+            "run": uuid.uuid4().hex,  # the same in both manifests, so a mismatched pair is detectable
+            "checkpoint": str(ckpt),
+            "checkpoint_identity": identity,
+            "model_type": cfg.get("model_type"),
+            "dtype": "bfloat16",
+            "max_tokens": max_tokens,
+            "transformers": transformers.__version__,
+            "torch": torch.__version__,
+            "python": platform.python_version(),
+            "host": platform.node(),
+        }
+        write_manifest(sj, {**meta, "set": "held_out"})
+        write_manifest(so, {**meta, "set": "fixed"})
+        set_modes(sj, "held_out")
+        set_modes(so, "fixed")
+        (sj / STAGING_MARKER).unlink()  # last of all: from here on they are bundles, not staging
+        (so / STAGING_MARKER).unlink()
+        for line in commit([(sj, judge_out, "held_out"), (so, out, "fixed")]):
+            print(f"oracle: {line}", file=sys.stderr)
+    finally:
+        for d in staged.values():
+            if d.exists():
+                shutil.rmtree(d)
+    return json.loads((out / "manifest.json").read_text())

@@ -1,0 +1,97 @@
+# sparkforge model-onboarding harness
+
+The Python half of `sparkforge onboard` (OpenSpec change `explore-model-onboarding-harness`). The Rust
+binary starts it: `sparkforge onboard <command> ...` runs `uv run --project <harness> python -P -m
+sparkforge_harness <command> ...`, or `$SPARKFORGE_PYTHON -P -m sparkforge_harness ...` when that
+variable names an interpreter (Python 3.11 or later, for a host whose CUDA build of torch lives in its
+own environment). `-P` keeps the working directory off the import path, so running from a downloaded
+checkpoint directory can't import a `sparkforge_harness` package shipped in it; relative paths on the
+command line still resolve against the working directory.
+
+`uv run` keeps the environment in `<harness>/.venv`. When the harness is installed read-only (no
+`.venv` holding `pyvenv.cfg` and an interpreter that resolves, so an empty or broken one left by
+setup doesn't count, and the directory not
+writable by the caller, as under a root-owned `/opt/sparkforge`), the
+binary points `UV_PROJECT_ENVIRONMENT` at `$XDG_CACHE_HOME/sparkforge/harness-env-<hash>` (or
+`~/.cache/...`) and passes `--locked`, so the first launch builds a per-user environment from the
+shipped `uv.lock`. A `UV_PROJECT_ENVIRONMENT` already set is left alone.
+
+The binary finds this directory from its own location, resolved through symlinks: the first of
+`<exe dir>/harness`, `<exe dir>/../harness` and `<exe dir>/../../harness` (the last covers a cargo build
+in `target/<profile>/`) that holds `pyproject.toml`. `$SPARKFORGE_HARNESS` overrides the lookup. No
+build-machine path is compiled in, so to install elsewhere, copy the binary and this directory side by
+side (for example `bin/sparkforge` and `harness/`).
+
+Built so far:
+
+- `oracle <checkpoint> --out <dir> --judge-out <judge-dir> --held-out-prompts <file>`: loads the
+  checkpoint in HF transformers (4.56 or later; safetensors only; a checkpoint with `auto_map` is
+  refused), records the residual stream at every layer boundary (`hidden.0` is the embeddings,
+  `hidden.<i>` the output of decoder block i, the last one captured before the final norm, which is
+  kept separately as `final_norm`) and the final logits, teacher forced on
+  the fixed prompts (in `prompts.py`, meant to be visible) and the judge's held-out prompts, measures
+  the reference's noise floor from a second run with a different attention implementation, and writes a
+  SHA-256 manifest in each directory.
+  - The held-out prompts are never in this package. `--held-out-prompts` is a JSON array of strings in
+    judge-controlled storage; the oracle refuses a file inside a sparkforge checkout, the installed
+    package, `--out` or `--judge-out`. It also refuses a held-out prompt whose token ids, after special
+    tokens and the `--max-tokens` cut, equal a fixed prompt's or are a prefix of one either way, since
+    agents can read the fixed references. Positions a held-out prompt shares with the start of a fixed
+    one are exposed all the same, so the judge's held-out prompts must diverge from every fixed prompt
+    within their first few tokens, and must never reuse a prompt that was public before (such as the
+    held-out set an earlier revision of this repository shipped); that policy is the prompt author's,
+    not checked here.
+  - `--out` (agent-readable) gets the fixed set, the floor and a manifest that also records the
+    checkpoint's identity (`provenance.py`), taken before the model loads and checked again before
+    publishing: if the checkpoint changed during the run, nothing is published. `--judge-out`
+    (judge-only) gets the held-out token ids, references and their manifest; it must lie outside
+    `--out` and must never be mounted where agents or candidates run. On a volume that ignores case
+    (macOS, usually), `results/Oracle` and `results/oracle` count as the same directory.
+  - Both are built in temporary directories and swapped in together only when the whole run succeeds;
+    if either swap fails, both previous bundles are restored. If the process is killed between the two
+    swaps, the directories can hold different runs; `oracle.check_pair` refuses that pair, and the next
+    oracle run restores one run's pair from the `.<name>.old-*` backups before it starts (a backup
+    holding anything its manifest doesn't list is kept, not deleted, and so is a previous bundle that
+    gains such a file while it is being replaced). A run holds an exclusive lock on each destination's
+    parent directory, so a second run publishing there stops at once, and it removes the
+    `.<name>.tmp-*` staging a killed run left behind (only directories holding the oracle's staging
+    marker; anything else with that name is left and reported). A previous bundle that can't be
+    deleted after publication is reported, not treated as a failed publication. A directory is replaced only if it
+    is empty or an oracle bundle of the same kind holding only directories and the regular files its
+    manifest lists, so anything the oracle didn't write (a saved `speedbar.json`, a
+    symlink, a FIFO) stops the run instead of being deleted.
+  - Modes are explicit: `--out` directories 0755 and files 0644, `--judge-out` 0700 and 0600.
+  - A non-finite reference or floor stops the oracle.
+- `speedbar --oracle <out-dir> --out speedbar.json [--url URL --model NAME]`: vLLM's single-stream
+  greedy decode at each context. A measurement is comparable only when the server is on loopback
+  (127.0.0.1, ::1 or localhost, so it is this host's GPU) and the `root` its `/v1/models` entry gives for
+  the model is a local checkpoint with the identity the oracle recorded. Otherwise, and at any context
+  where vLLM gives no valid measurement (a failed or interrupted request, a completion shorter than
+  `--steps`, a malformed stream event, or no decode window), there is no comparable bar, and the result
+  says why. The local GPU's name (from `nvidia-smi`) is recorded. The planner's ceiling is never used as
+  the bar, since it leaves out launch gaps and other overhead. `speedbar.json` is written to a temporary
+  file and renamed into place, so a failed write keeps the previous result.
+  - The prompt is checked against the oracle manifest's checksum before anything is sent, and a
+    completion counts only if it ends with `data: [DONE]` and its streamed token ids add up to the
+    usage record's total.
+  - `--url` must be just `http://host:port`: no user name or password, path, query (`?api_key=`) or
+    fragment, since only the host and port are used and the URL is saved in the result.
+  - The checkpoint identity is a SHA-256 over every byte of every shard (the top-level
+    `.safetensors` files and every file the index names, subdirectories included) plus config.json and
+    the index, so it costs one read of the weights per run.
+  - `speedbar.json` records the oracle run id and the prompts' SHA-256 it measured, so a bar kept
+    beside a regenerated oracle can be told apart.
+  - Two things the checks can't see, so they are the operator's to rule out: a server still holding
+    weights it loaded before its root path was switched to another checkpoint (restart vLLM after
+    changing what the path holds), and a loopback port that forwards to vLLM on another host mounting
+    the same checkpoint at the same path (start vLLM on this host). Provenance is also checked once,
+    before the runs, so don't restart vLLM on another checkpoint during a measurement.
+
+The agent loop, sandbox, budget proxy and ledger come later.
+
+Python 3.12 or later. `uv.lock` covers only the hosts the harness runs on, the DGX Spark (Linux
+aarch64) and Apple silicon Macs (`[tool.uv] environments` in `pyproject.toml`), so `uv run` refuses any
+other platform. Add it there and run `uv lock` to support one.
+
+Tests: `uv run --group dev pytest` in this directory. They build a tiny random Llama locally, so no
+model download is needed.
