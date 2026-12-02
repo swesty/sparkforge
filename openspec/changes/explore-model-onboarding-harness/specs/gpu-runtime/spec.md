@@ -12,11 +12,11 @@
 
 ### Requirement: Decode can be driven one forced token at a time
 
-`generate --serve-steps` SHALL read requests on stdin and answer each on stdout. A prefill request gives token ids and is answered once the KV cache is filled. A decode request gives one token, which runs at the next position, and is answered with the top-1 token id for the position after it and, when the request names the expected next token, that token's logprob.
+`generate --serve-steps` SHALL read requests on stdin and answer each on stdout. Every answer predicts the position after the last token consumed: its top-1 token id and, when the request names an expected token for that position, that token's logprob. A prefill request consumes token ids at positions 0 to n-1. A decode request consumes one token at the next position.
 
 #### Scenario: Teacher-forced steps
-- **WHEN** the caller prefills 4,096 held-out tokens and then sends 64 decode requests, one at a time, each forcing the next held-out token
-- **THEN** it returns 64 answers in order, each with that position's top-1 token and the forced token's logprob
+- **WHEN** the caller prefills 4,096 tokens expecting A, then sends a decode request consuming A at position 4096 expecting B, then one consuming B at 4097 expecting C, with A, B and C distinct
+- **THEN** the answers give the top-1 and log P(A) for position 4096, then for position 4097 with log P(B | prefix, A), then for position 4098 with log P(C | prefix, A, B)
 
 #### Scenario: Agrees with greedy generate
 - **WHEN** each decode request forces the top-1 token from the previous answer, starting from the same prompt as `generate`

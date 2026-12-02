@@ -20,7 +20,7 @@
 
 ### Requirement: Verify can check the plannable part of a config with gaps
 
-`verify <config> --allow-gaps` SHALL collect every gap the way `sparkforge gaps` does, plan and check every kernel for the features it can plan, apply the coverage guard to those kernels, and list each skipped gap. It SHALL exit non-zero on any failing check, and its result SHALL say that it is partial. Without `--allow-gaps`, `verify` SHALL keep failing on the first gap.
+`verify <config> --allow-gaps` SHALL collect every gap the way `sparkforge gaps` does, plan and check every kernel for the features it can plan, apply the coverage guard to those kernels, and list each skipped blocking gap. It SHALL exit non-zero on any failing check, and its result SHALL say that it is partial. Without `--allow-gaps`, `verify` SHALL keep failing on the first gap.
 
 #### Scenario: One gap left
 - **WHEN** `verify --allow-gaps` runs on a config whose `rope_scaling` is now supported but whose `kv_lora_rank` is not

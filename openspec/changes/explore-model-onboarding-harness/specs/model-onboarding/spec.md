@@ -100,7 +100,7 @@ When vLLM supports the model, the oracle SHALL measure vLLM's single-stream gree
 
 ### Requirement: The bar and the candidates decode the same tokens
 
-For each timed vLLM step, the oracle SHALL save its position and the token it consumed, the first being the token the prefill produced. The judge SHALL prefill every candidate and incumbent with the same held-out prefix and force, at each saved position, the token vLLM consumed there. Without vLLM, the consumed tokens SHALL be the held-out text's own next tokens.
+For each timed vLLM step, the oracle SHALL save its position and the token it consumed, the first being the token the prefill produced, plus the token the last step produced. The judge SHALL prefill every candidate and incumbent with the same held-out prefix and force, at each saved position, the token vLLM consumed there. When vLLM doesn't supply the bar, the consumed tokens SHALL be the held-out text's own next tokens.
 
 #### Scenario: Identical tokens
 - **WHEN** vLLM's prefill of a 4,096-token prefix produces token A, and its first timed step consumes A at position 4096 and emits B
@@ -116,7 +116,7 @@ The oracle SHALL record a different timed sequence for each configured repeat at
 
 ### Requirement: vLLM support is decided from its model registry
 
-Before loading anything, the oracle SHALL check whether vLLM's model registry has an implementation for the config's `architectures`. When it has one and vLLM still fails, the oracle SHALL retry the configured number of times and then stop the run before any agent starts, unless `harness.toml` sets the bar to `"none"`.
+Before loading anything, the oracle SHALL check whether vLLM's model registry has an implementation for the config's `architectures`. When it has one, `harness.toml` sets no bar, and vLLM still fails, the oracle SHALL retry the configured number of times and then stop the run before any agent starts. When `harness.toml` sets a bar or `"none"`, a vLLM failure SHALL only be noted in the report.
 
 #### Scenario: Transient out-of-memory
 - **WHEN** the architecture is in vLLM's registry and every attempt to load it runs out of memory
@@ -125,6 +125,10 @@ Before loading anything, the oracle SHALL check whether vLLM's model registry ha
 #### Scenario: Explicitly no bar
 - **WHEN** the same failure happens with `speed_bar = "none"` in `harness.toml`
 - **THEN** the run continues with no speed bar
+
+#### Scenario: Custom bar while vLLM fails
+- **WHEN** the same failure happens with a bar of 30 tok/s in `harness.toml`
+- **THEN** the run continues, judges against 30 tok/s on the held-out text's own tokens, and the report notes the vLLM failure
 
 ### Requirement: Without vLLM support there is no comparable speed bar
 
@@ -172,7 +176,7 @@ The proxy SHALL hold the coding endpoint's key, forward each role's chat-complet
 
 ### Requirement: The proxy reserves each request's input and output before forwarding it
 
-Before forwarding a request, the proxy SHALL reserve its input and its `max_tokens` together against the remaining budget, priced when a dollar limit is set. Input SHALL be counted with the configured tokenizer, or else estimated as the request body's UTF-8 byte length. A request whose input estimate plus a minimum output doesn't fit SHALL be refused unsent; otherwise `max_tokens` SHALL be lowered to fit.
+Before forwarding a request, the proxy SHALL reserve its input and its output cap together against the remaining budget, priced when a dollar limit is set. Input SHALL be counted with the configured tokenizer, or else estimated as the request body's UTF-8 byte length. A request whose input estimate plus a minimum output doesn't fit SHALL be refused unsent; otherwise the output cap SHALL be lowered to fit.
 
 #### Scenario: Long prompt near the limit
 - **WHEN** 1,000 tokens remain and an agent sends a 16,000-token prompt with `max_tokens` 100
@@ -181,6 +185,18 @@ Before forwarding a request, the proxy SHALL reserve its input and its `max_toke
 #### Scenario: Concurrent requests near the limit
 - **WHEN** 1,000 tokens remain and two agents each send a 100-byte request with `max_tokens` 800
 - **THEN** the first is forwarded with 800, reserving 900, and the second is refused unsent, since its input and a minimum output don't fit in the 100 left
+
+### Requirement: The proxy sends one output cap
+
+The output cap SHALL be the request's `max_tokens` or `max_completion_tokens`, or the role's configured default when it gives neither. A request giving both with different values SHALL be refused unsent. The proxy SHALL send the reserved cap in both fields.
+
+#### Scenario: Only max_completion_tokens
+- **WHEN** 1,000 tokens remain and a 100-byte request gives only `max_completion_tokens` 5,000
+- **THEN** the stub endpoint receives `max_tokens` and `max_completion_tokens` both at 900 or less
+
+#### Scenario: Conflicting caps
+- **WHEN** a request gives `max_tokens` 100 and `max_completion_tokens` 5,000
+- **THEN** the proxy refuses it and the endpoint never receives it
 
 ### Requirement: Reservations are settled from reported usage or kept
 
@@ -220,15 +236,27 @@ A patch whose cumulative diff from the base commit touches the judge, `verify`, 
 
 ### Requirement: Gap fixes are staged until they can be judged together
 
-Until the first engine is kept, the judge SHALL add to a staging branch each gap patch that applies to the staging head, builds, passes `verify <config> --allow-gaps` and its coverage guard in a candidate container, and shrinks the gap report without adding a gap. Once `sparkforge gaps` on the staging head reports nothing, the judge SHALL judge that head, with the full `verify <config>`, as one whole-model candidate. The incumbent SHALL advance only on a whole-model pass.
+Until the first engine is kept, the judge SHALL add to a staging branch each gap patch that applies to the staging head, builds, passes `verify <config> --allow-gaps` and its coverage guard in a candidate container, and removes at least one blocking gap record without adding one. Once the staging head has no blocking record, the judge SHALL judge it, with the full `verify <config>`, as one whole-model candidate. The incumbent SHALL advance only on a whole-model pass.
 
 #### Scenario: Two fixes that each fail alone
 - **WHEN** a config's `kv_lora_rank` and `rope_scaling` are both unsupported, one patch fixes `rope_scaling` and a later one `kv_lora_rank`, run through the real parser and verifier
-- **THEN** the first is staged on `verify --allow-gaps` with `kv_lora_rank` listed as skipped, the second empties the gap report, and the staging head is judged with the full `verify` and kept if it passes
+- **THEN** the first is staged on `verify --allow-gaps` with `kv_lora_rank` listed as skipped, the second removes the last blocking record, and the staging head is judged with the full `verify` and kept if it passes
+
+#### Scenario: Informational records remain
+- **WHEN** the last blocking record closes on a text-only model whose report still lists an out-of-scope `vision_config` and a flagged `qk_norm`
+- **THEN** the staging head is judged as a whole-model candidate
 
 #### Scenario: Patch that closes no gap
-- **WHEN** a staging patch passes `verify --allow-gaps` but leaves the gap report unchanged
+- **WHEN** a staging patch passes `verify --allow-gaps` but leaves the blocking records unchanged while some remain
 - **THEN** it is not staged
+
+### Requirement: Repairs to a gap-free staging head are judged whole
+
+When the staging head has no blocking record but failed its whole-model judgment, the judge SHALL judge each repair patch as the staging head plus that patch, with the full `verify <config>`, provided the patch adds no blocking record. A pass SHALL be the first keep. A failure SHALL leave the staging head unchanged and give the failed checks to the next task.
+
+#### Scenario: Logprob repair earns the first keep
+- **WHEN** the gap-free staging head fails only the logprob check, and a patch fixing the softcap scale leaves the report without blocking records
+- **THEN** the judge judges the staging head with that patch as one candidate and keeps it if it passes
 
 ### Requirement: A failed staged head yields a repair task
 
@@ -252,11 +280,15 @@ The judge SHALL NOT build or run a candidate tree on the host. It SHALL build, v
 
 ### Requirement: The harness reclaims only its own abandoned candidates
 
-A judge SHALL hold `<run>/judge.lock` while its run is alive, and SHALL record each candidate container's ID and run id in its own state directory after creating the container and before starting it. Before checking that the GPU is idle, the judge SHALL remove only recorded containers whose run's lock nobody holds, and SHALL touch no other container or process.
+A judge SHALL hold `<run>/judge.lock` while its run is alive. Before creating a candidate container, it SHALL record a unique container name and its run id in its own state directory and create the container under that name, then add the container's ID, and SHALL remove the container at once if that write fails. Before checking that the GPU is idle, it SHALL remove only recorded containers whose run's lock nobody holds, and SHALL touch no other container or process.
 
 #### Scenario: Judge killed mid-attempt
 - **WHEN** a judge is killed while its candidate runs GPU work, and a new run starts while an unrelated process also holds the GPU
 - **THEN** the new judge removes the orphaned candidate, leaves the unrelated process running, and refuses to time, naming that process
+
+#### Scenario: Killed between create and registration
+- **WHEN** a judge is killed after `docker create` returns and before it records the container's ID
+- **THEN** the next judge finds the container by its recorded name and removes it
 
 #### Scenario: Copied labels
 - **WHEN** a serving container carries candidate labels but its ID is in no judge's record
@@ -282,9 +314,17 @@ The judge SHALL take correctness and speed only from its own measurements of the
 - **WHEN** a candidate's own output claims a faster step than the judge's timestamps show
 - **THEN** the judge uses its timestamps
 
+### Requirement: The bar and the candidate are timed on matching boundaries
+
+Both engines SHALL be timed per decode step at a client on the host, computing one log-softmax per step. vLLM SHALL run with `logprobs` 1 and be timed as the intervals between consecutive streamed tokens. A candidate's step time against the bar SHALL be request-to-reply minus the run's median null-responder round trip. Comparisons between a candidate and the incumbent SHALL use raw times.
+
+#### Scenario: Equal work meets the bar
+- **WHEN** a control candidate takes exactly the bar's step time plus the pipe round trip, and a second control takes 5% longer
+- **THEN** the first meets the bar and the second misses it
+
 ### Requirement: Every timed step is also a checked step
 
-Every decode step the judge times SHALL come from a held-out sequence, and its reply SHALL be checked against the oracle's timed-position references with the gate's top-1 and logprob limits.
+Every decode step the judge times SHALL come from a held-out sequence, and its reply SHALL be checked with the gate's top-1 and logprob limits. The step that consumes the sequence's token at position p SHALL name the token at p+1 as expected, and SHALL be compared with the oracle's top-1 for position p+1 and its log P(token at p+1 | tokens up to p).
 
 #### Scenario: Fast but wrong on timed steps
 - **WHEN** a candidate passes the correctness pass but its top-1 agreement on the timed steps is below the gate's minimum

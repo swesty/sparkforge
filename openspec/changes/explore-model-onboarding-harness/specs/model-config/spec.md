@@ -29,3 +29,15 @@ The gap report SHALL list every key in `config.json`, including inside `text_con
 #### Scenario: Vision tower
 - **WHEN** a config has a `vision_config` section
 - **THEN** the report lists it as one out-of-scope record, not one record per key inside it
+
+### Requirement: Each gap record says whether it blocks planning
+
+Every gap record SHALL carry `blocking`. An unrecognized `model_type`, a rejected feature, an unsupported quantization scheme and an unread key SHALL be blocking. A flagged feature the planner supports and an out-of-scope section such as `vision_config` SHALL be informational, and SHALL stay in the report.
+
+#### Scenario: Supported model with informational records
+- **WHEN** `configs/qwen3-30b-a3b.json` is checked
+- **THEN** its `qk_norm` record is informational and the report has no blocking record
+
+#### Scenario: Text-only model with a vision tower
+- **WHEN** a config's only records are an out-of-scope `vision_config` and an unread `text_config.final_logit_softcapping`
+- **THEN** the softcap record is blocking and the vision record is informational
