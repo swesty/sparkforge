@@ -9,7 +9,8 @@ checkpoint directory can't import a `sparkforge_harness` package shipped in it; 
 command line still resolve against the working directory.
 
 `uv run` keeps the environment in `<harness>/.venv`. When the harness is installed read-only (no
-`.venv`, and the directory not writable by the caller, as under a root-owned `/opt/sparkforge`), the
+`.venv` holding `pyvenv.cfg`, so an empty one left by setup doesn't count, and the directory not
+writable by the caller, as under a root-owned `/opt/sparkforge`), the
 binary points `UV_PROJECT_ENVIRONMENT` at `$XDG_CACHE_HOME/sparkforge/harness-env-<hash>` (or
 `~/.cache/...`) and passes `--locked`, so the first launch builds a per-user environment from the
 shipped `uv.lock`. A `UV_PROJECT_ENVIRONMENT` already set is left alone.
@@ -39,12 +40,16 @@ Built so far:
     checkpoint's identity (`provenance.py`), taken before the model loads and checked again before
     publishing: if the checkpoint changed during the run, nothing is published. `--judge-out`
     (judge-only) gets the held-out token ids, references and their manifest; it must lie outside
-    `--out` and must never be mounted where agents or candidates run.
+    `--out` and must never be mounted where agents or candidates run. On a volume that ignores case
+    (macOS, usually), `results/Oracle` and `results/oracle` count as the same directory.
   - Both are built in temporary directories and swapped in together only when the whole run succeeds;
     if either swap fails, both previous bundles are restored. If the process is killed between the two
     swaps, the directories can hold different runs; `oracle.check_pair` refuses that pair, and the next
     oracle run restores one run's pair from the `.<name>.old-*` backups before it starts (a backup
-    holding anything its manifest doesn't list is kept, not deleted). A directory is replaced only if it
+    holding anything its manifest doesn't list is kept, not deleted, and so is a previous bundle that
+    gains such a file while it is being replaced). A run holds an exclusive lock on each destination's
+    parent directory, so a second run publishing there stops at once, and it removes the
+    `.<name>.tmp-*` staging a killed run left behind. A directory is replaced only if it
     is empty or an oracle bundle of the same kind holding only directories and the regular files its
     manifest lists, so anything the oracle didn't write (a saved `speedbar.json`, a
     symlink, a FIFO) stops the run instead of being deleted.
@@ -60,14 +65,17 @@ Built so far:
   the bar, since it leaves out launch gaps and other overhead. `speedbar.json` is written to a temporary
   file and renamed into place, so a failed write keeps the previous result.
   - The prompt is checked against the oracle manifest's checksum before anything is sent, and a
-    completion counts only if its streamed token ids add up to the usage record's total.
-  - `--url` may not carry a user name or password (`user:pass@host`), since the URL is saved in the result.
+    completion counts only if it ends with `data: [DONE]` and its streamed token ids add up to the
+    usage record's total.
+  - `--url` must be just `http://host:port`: no user name or password, path, query (`?api_key=`) or
+    fragment, since only the host and port are used and the URL is saved in the result.
   - The checkpoint identity is a SHA-256 over every byte of every shard (plus config.json and the
     index), so it costs one read of the weights per run.
   - Two things the checks can't see, so they are the operator's to rule out: a server still holding
     weights it loaded before its root path was switched to another checkpoint (restart vLLM after
     changing what the path holds), and a loopback port that forwards to vLLM on another host mounting
-    the same checkpoint at the same path (start vLLM on this host).
+    the same checkpoint at the same path (start vLLM on this host). Provenance is also checked once,
+    before the runs, so don't restart vLLM on another checkpoint during a measurement.
 
 The agent loop, sandbox, budget proxy and ledger come later.
 

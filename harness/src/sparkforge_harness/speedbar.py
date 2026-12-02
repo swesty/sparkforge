@@ -15,6 +15,9 @@ What these checks can't show, since they see only the server's answers and the f
   vLLM after changing what its path holds.
 - that a loopback port is vLLM on this host and not a forward (ssh -L, a proxy) to another host that
   mounts the same checkpoint at the same path. Measure with vLLM started on this host.
+- that the same server answered every request: provenance is checked once, before the runs, so a
+  server restarted on the same port and model name with another checkpoint between repeats would
+  have its runs recorded under the first one's identity. Don't restart vLLM during a measurement.
 Telling either apart needs the serving process itself (its start time, its listening socket), which
 a containerised vLLM behind a published port doesn't expose to the host, so both stay the
 operator's responsibility.
@@ -106,7 +109,7 @@ def complete(url: str, model: str, prompt: list[int], steps: int, timeout: float
     body = {"model": model, "prompt": prompt, "max_tokens": steps, "min_tokens": steps, "ignore_eos": True,
             "temperature": 0, "stream": True, "stream_options": {"include_usage": True}, "return_token_ids": True}
     conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
-    times, tokens, usage = [], [], None
+    times, tokens, usage, done = [], [], None, False
     t0 = time.perf_counter()
     try:
         conn.request("POST", "/v1/completions", body=json.dumps(body), headers={"Content-Type": "application/json"})
@@ -115,8 +118,11 @@ def complete(url: str, model: str, prompt: list[int], steps: int, timeout: float
             return {"error": f"HTTP {resp.status}: {resp.read().decode('utf-8', 'replace')[:300]}"}
         for line in resp:
             line = line.strip()
-            if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+            if not line.startswith(b"data:"):
                 continue
+            if line[5:].strip() == b"[DONE]":
+                done = True
+                break
             try:
                 obj = json.loads(line[5:])
             except ValueError as e:
@@ -132,6 +138,10 @@ def complete(url: str, model: str, prompt: list[int], steps: int, timeout: float
                     tokens.append(len(ids) if ids is not None else None)
     finally:
         conn.close()
+    if not done:
+        # A close-delimited stream that just stops looks the same as one that finished, unless the
+        # server's end marker is required.
+        return {"error": "the stream ended without its data: [DONE] marker, so it may have been cut short"}
     n = (usage or {}).get("completion_tokens")
     if not isinstance(n, int):
         return {"error": "the stream ended without a usage record of completion tokens"}
@@ -179,6 +189,22 @@ def local_gpu() -> str | None:
         return None
     names = [line.strip() for line in r.stdout.splitlines() if line.strip()]
     return ", ".join(names) if r.returncode == 0 and names else None
+
+
+def url_problem(url: str) -> str | None:
+    """Why `url` can't be the server address, or None. Only the scheme, host and port are used (the
+    requests go to /v1/models and /v1/completions), and the URL is saved in speedbar.json, so
+    anything else in it (a user name or password, a path, a query such as ?api_key=, a fragment) is
+    refused rather than silently dropped and written out. The URL itself is never echoed."""
+    u = urlparse(url)
+    if u.scheme != "http" or not u.hostname:
+        return "the server URL must be http://host:port"
+    if u.username is not None or u.password is not None:
+        return "the server URL must not carry a user name or password (user:pass@host); it is saved in the result"
+    if u.path not in ("", "/") or u.params or u.query or u.fragment:
+        return ("the server URL must be just http://host:port: a path, query (such as ?api_key=) or fragment "
+                "isn't used, and the URL is saved in the result")
+    return None
 
 
 def is_loopback(host: str | None) -> bool:
@@ -245,8 +271,9 @@ def measure(contexts: list[int], base: list[int], *, url: str | None, model: str
     otherwise, has no comparable bar."""
     if steps < MIN_STEPS:
         raise ValueError(f"steps must be at least {MIN_STEPS}, since one token gives no decode window")
-    if url and (urlparse(url).username is not None or urlparse(url).password is not None):
-        raise ValueError("the server URL must not carry a user name or password; it is saved in the result")
+    problem = url_problem(url) if url else None
+    if problem:
+        raise ValueError(problem)
     if reps < 1:
         raise ValueError("reps must be at least 1")
     common = {"gpu": gpu, "checkpoint_identity": identity.get("sha256"), "steps": steps}

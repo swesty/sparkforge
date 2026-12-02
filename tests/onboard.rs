@@ -167,6 +167,18 @@ fn a_read_only_install_keeps_its_uv_environment_in_the_users_cache() {
         assert!(Path::new(env).starts_with(cache.join("sparkforge")) && env.contains("harness-env-"), "{stdout}");
         assert!(stdout.contains("--locked") && stdout.contains("python -P -m sparkforge_harness --help"), "{stdout}");
     }
+
+    // An empty .venv left by setup isn't an environment: the cache is still used.
+    std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir(harness.join(".venv")).unwrap();
+    std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(&probe, "").is_err() {
+        let stdout = onboard_with_uv(&exe, &root.join("fake-bin"), &cache);
+        assert!(stdout.contains("env=") && !stdout.contains("env=unset") && stdout.contains("--locked"),
+            "an empty .venv disabled the cache fallback: {stdout}");
+    } else {
+        std::fs::remove_file(&probe).unwrap();
+    }
     for d in [harness.clone(), harness.join("src"), harness.join("src").join("sparkforge_harness")] {
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
     }

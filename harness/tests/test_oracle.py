@@ -601,3 +601,87 @@ def test_a_checkpoint_that_changes_during_the_run_publishes_nothing(tmp_path, mo
     with pytest.raises(OracleError, match="changed during the run"):
         run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=16)
     assert not out.exists() and not judge.exists() and no_staging_left(tmp_path)
+
+
+def test_held_out_references_are_not_kept_in_memory(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    import gc
+    import weakref
+    real = oracle.forward_dump
+
+    class Tensors(dict):  # a dict that can be weakly referenced
+        pass
+    held_refs = []
+
+    def tracked(model, ids, path):
+        gc.collect()
+        alive = [n for n, ref in enumerate(held_refs) if ref() is not None]
+        assert alive == [], f"held-out references {alive} are still in memory at the next forward pass"
+        t = Tensors(real(model, ids, path))
+        if "held_out" in path.parts:
+            held_refs.append(weakref.ref(t))
+        return t
+    monkeypatch.setattr(oracle, "forward_dump", tracked)
+    model = tiny_llama(tmp_path)
+    run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert len(held_refs) == len(TEST_HELD_OUT)
+
+
+def test_case_aliases_of_one_directory_are_refused_on_a_case_insensitive_volume(tmp_path, monkeypatch):
+    monkeypatch.setattr(oracle, "case_insensitive", lambda d: True)
+    with pytest.raises(OracleError, match="judge-out"):
+        check_outputs(tmp_path / "results" / "Oracle", tmp_path / "results" / "oracle")
+    with pytest.raises(OracleError, match="judge-out"):
+        check_outputs(tmp_path / "Results" / "oracle", tmp_path / "results" / "oracle" / "judge")
+    monkeypatch.setattr(oracle, "case_insensitive", lambda d: False)
+    check_outputs(tmp_path / "results" / "Oracle", tmp_path / "results" / "oracle")  # distinct where case matters
+
+
+def test_case_aliases_are_refused_on_this_hosts_volume_when_it_ignores_case(tmp_path):
+    if not oracle.case_insensitive(tmp_path):
+        pytest.skip("this volume is case-sensitive")
+    with pytest.raises(OracleError, match="judge-out"):
+        check_outputs(tmp_path / "results" / "Oracle", tmp_path / "results" / "oracle")
+
+
+def test_a_backup_that_gains_a_file_during_publication_is_kept(tmp_path, monkeypatch):
+    out, judge = fake_bundle(tmp_path / "oracle", "fixed", "a"), fake_bundle(tmp_path / "judge", "held_out", "a")
+    new_out = fake_bundle(tmp_path / ".oracle.tmp-1", "fixed", "b")
+    new_judge = fake_bundle(tmp_path / ".judge.tmp-1", "held_out", "b")
+    real = oracle._move
+
+    def move(src, dst):
+        if src == out:  # speedbar renames its result in after commit's check, before the move aside
+            (out / "speedbar.json").write_text('{"kind": "vllm"}')
+        real(src, dst)
+    monkeypatch.setattr(oracle, "_move", move)
+    kept = commit([(new_judge, judge, "held_out"), (new_out, out, "fixed")])
+    assert oracle.check_pair(out, judge) == "b"
+    (backup,) = [q for q in tmp_path.iterdir() if q.name.startswith(".oracle.old-")]
+    assert (backup / "bundle" / "speedbar.json").read_text() == '{"kind": "vllm"}'
+    assert len(kept) == 1 and "speedbar.json" in kept[0]
+    assert not any(q.name.startswith(".judge.old-") for q in tmp_path.iterdir())
+
+
+def test_staging_left_by_a_killed_run_is_removed_by_the_next(tmp_path):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    out, judge = tmp_path / "oracle", tmp_path / "judge"
+    for leftover in (tmp_path / ".oracle.tmp-killed", tmp_path / ".judge.tmp-killed"):
+        (leftover / "reference").mkdir(parents=True)
+        (leftover / "reference" / "0.safetensors").write_bytes(b"\0" * 4096)
+    run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=16)
+    assert no_staging_left(tmp_path) and oracle.check_pair(out, judge)
+
+
+def test_a_second_run_publishing_into_the_same_directory_is_refused(tmp_path):
+    out, judge = tmp_path / "oracle", tmp_path / "elsewhere" / "judge"
+    with oracle.publication_lock([out, judge]):
+        p = subprocess.run([os.sys.executable, "-c",
+                            "import sys; from pathlib import Path; import sparkforge_harness.oracle as o\n"
+                            "try:\n with o.publication_lock([Path(sys.argv[1])]): pass\n"
+                            "except o.OracleError as e: print(e); sys.exit(3)", str(out)],
+                           env={**os.environ, "PYTHONPATH": str(HARNESS / "src")}, capture_output=True, text=True)
+    assert p.returncode == 3 and "another oracle run" in p.stdout
+    with oracle.publication_lock([out, judge]):  # released: it can be taken again
+        pass

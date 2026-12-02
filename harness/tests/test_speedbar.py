@@ -111,7 +111,10 @@ class FakeVllm(BaseHTTPRequestHandler):
             self.wfile.flush()
         total = n if FakeVllm.mode == "sparse" else sum(len(c) for c in chunks)
         usage = {"choices": [], "usage": {"completion_tokens": total}}
-        self.wfile.write(f"data: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode())
+        end = b"" if FakeVllm.mode == "no_done" else b"data: [DONE]\n\n"
+        self.wfile.write(f"data: {json.dumps(usage)}\n\n".encode() + end)
+        if FakeVllm.mode == "no_done":
+            self.close_connection = True  # close-delimited: the stream just stops
 
     def reply(self, status, text):
         self.send_response(status)
@@ -387,4 +390,23 @@ def test_a_url_with_credentials_is_refused_and_never_written(tmp_path, ckpt, cap
     err = capsys.readouterr().err
     assert "user name or password" in err and "hunter2" not in err and not out.exists()
     with pytest.raises(ValueError, match="user name or password"):
+        measure([8], [1, 2], url=url, model="m", identity=ckpt[1], steps=4, reps=1)
+
+
+def test_a_stream_that_stops_before_done_is_not_a_measurement(server, no_subprocess, ckpt):
+    FakeVllm.mode = "no_done"  # every token and a matching usage record, then the connection closes
+    bar = measure([8], [1, 2], url=server, model="m", identity=ckpt[1], steps=4, reps=1)
+    assert bar["kind"] == "none" and "[DONE]" in bar["why"]
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:8000/?api_key=SECRET-VALUE", "http://127.0.0.1:8000/#SECRET-VALUE",
+                                 "http://127.0.0.1:8000/v1?SECRET-VALUE", "https://127.0.0.1:8000"])
+def test_a_url_with_anything_but_host_and_port_is_refused_and_never_written(tmp_path, ckpt, capsys, url):
+    out = tmp_path / "speedbar.json"
+    with pytest.raises(SystemExit):
+        main(["speedbar", "--oracle", str(oracle_dir(tmp_path, ckpt[1])), "--out", str(out), "--url", url,
+              "--model", "m"])
+    err = capsys.readouterr().err
+    assert "--url" in err and "SECRET-VALUE" not in err and not out.exists()
+    with pytest.raises(ValueError):
         measure([8], [1, 2], url=url, model="m", identity=ckpt[1], steps=4, reps=1)

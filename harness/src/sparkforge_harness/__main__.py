@@ -48,12 +48,10 @@ def main(argv: list[str] | None = None) -> int:
         if bool(a.url) != bool(a.model):
             s.error("--url and --model go together")
         if a.url:
-            from urllib.parse import urlparse
-            u = urlparse(a.url)
-            if u.username is not None or u.password is not None:
-                # Not echoed: the URL would put the credentials in logs.
-                s.error("--url must not carry a user name or password (user:pass@host); vLLM's API key, "
-                        "if any, isn't sent from the URL either, and the URL is saved in speedbar.json")
+            from .speedbar import url_problem
+            problem = url_problem(a.url)
+            if problem:
+                s.error(f"--url: {problem}")  # the URL itself isn't echoed: it may hold a credential
         if a.steps < 2:
             s.error("--steps must be at least 2: one token gives no decode window")
         if a.reps < 1:

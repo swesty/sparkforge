@@ -28,7 +28,9 @@ Each directory is built in a temporary sibling and both are swapped in together 
 whole run succeeds; if either swap fails, both previous bundles are put back. A process killed
 between the swaps can't roll back, so it can leave the two directories from different runs (each
 manifest carries the run id): `check_pair` refuses such a pair for any reader of both, and the next
-oracle run's `recover` puts one run's pair back from the backups the swap leaves. A directory is
+oracle run's `recover` puts one run's pair back from the backups the swap leaves. A run holds an
+exclusive lock on each destination's parent directory (`publication_lock`), so it can also remove the
+staging a killed run left (`clear_staging`) without touching a live run's. A directory is
 replaced only when it is empty or an oracle bundle of the same kind holding only directories and
 exactly the regular files its manifest lists, so nothing the oracle didn't write (another file, a
 symlink, a FIFO or socket) is deleted. Published modes are explicit: the fixed bundle is
@@ -36,9 +38,12 @@ world-readable (directories 0755, files 0644), the judge bundle owner-only (0700
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import glob
 import hashlib
 import json
+import os
 import platform
 import shutil
 import stat
@@ -240,11 +245,44 @@ def check_bundle(d: Path, kind: str) -> None:
                           "before rerunning the oracle, which replaces the whole directory")
 
 
+def _nearest_existing(p: Path) -> Path:
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p
+
+
+def case_insensitive(d: Path) -> bool:
+    """Whether names in directory `d` ignore case (macOS volumes usually do). Asked of the
+    filesystem (`pathconf`) where it can answer, else probed with a temporary file; when neither
+    works, assumed so, since the caller only refuses more on that answer."""
+    name = os.pathconf_names.get("PC_CASE_SENSITIVE")
+    if name is not None:
+        try:
+            return os.pathconf(d, name) == 0
+        except OSError:
+            pass
+    try:
+        fd, probe = tempfile.mkstemp(prefix=".oracle-case-probe-", dir=d)
+    except OSError:
+        return True
+    try:
+        os.close(fd)
+        p = Path(probe)
+        return (p.parent / p.name.swapcase()).exists()
+    finally:
+        os.unlink(probe)
+
+
 def check_outputs(out: Path, judge_out: Path) -> None:
     """The two directories may not be the same or nest, since anything under `out` may be shown to
-    agents; and each may replace only what `check_bundle` allows."""
+    agents; and each may replace only what `check_bundle` allows. On a filesystem that ignores case,
+    `results/Oracle` and `results/oracle` are the same directory, so the comparison folds case there;
+    two that already exist are also compared by inode."""
     a, b = out.resolve(), judge_out.resolve()
-    if a == b or a in b.parents or b in a.parents:
+    if any(case_insensitive(_nearest_existing(p)) for p in (a, b)):
+        a, b = Path(str(a).casefold()), Path(str(b).casefold())
+    same = out.exists() and judge_out.exists() and os.path.samefile(out, judge_out)
+    if same or a == b or a in b.parents or b in a.parents:
         raise OracleError(f"--judge-out ({judge_out}) must be outside --out ({out}) and not contain it: "
                           "agents can read --out, and held-out references must stay out of their reach")
     check_bundle(out, "fixed")
@@ -268,10 +306,13 @@ def _move(src: Path, dst: Path) -> None:
     src.rename(dst)
 
 
-def commit(pairs: list[tuple[Path, Path, str]]) -> None:
+def commit(pairs: list[tuple[Path, Path, str]]) -> list[str]:
     """Moves each staged bundle onto its destination as one unit. Every previous bundle is moved
     aside first and deleted only after all new ones are in place; if any move fails, the new
-    bundles already placed are removed and every previous bundle goes back where it was."""
+    bundles already placed are removed and every previous bundle goes back where it was. A backup
+    is checked again just before it is deleted, since a file (a `speedbar.json` renamed in by a
+    concurrent run) can land in the old bundle after the check at the start; such a backup is kept.
+    Returns what it kept, for the caller to print."""
     for _, dest, kind in pairs:
         check_bundle(dest, kind)  # again: something may have been added during the run
     backups: list[tuple[Path, Path]] = []
@@ -301,8 +342,16 @@ def commit(pairs: list[tuple[Path, Path, str]]) -> None:
             raise OracleError("publishing failed and the previous bundles couldn't all be restored: "
                               + "; ".join(problems)) from e
         raise
-    for _, aside in backups:
+    kept = []
+    kinds = {dest: kind for _, dest, kind in pairs}
+    for dest, aside in backups:
+        try:
+            check_bundle(aside / "bundle", kinds[dest])
+        except OracleError as e:
+            kept.append(f"kept the previous bundle of {dest} at {aside / 'bundle'}: {e}")
+            continue
         shutil.rmtree(aside)
+    return kept
 
 
 def bundle_run(d: Path, kind: str) -> str | None:
@@ -336,6 +385,44 @@ def check_pair(out: Path, judge_out: Path) -> str:
 def _asides(dest: Path) -> list[Path]:
     """The backups `commit` makes beside `dest` (`.<name>.old-*`), oldest name first."""
     return sorted(p for p in dest.parent.glob(f".{glob.escape(dest.name)}.old-*") if p.is_dir() and not p.is_symlink())
+
+
+@contextlib.contextmanager
+def publication_lock(dests: list[Path]):
+    """Holds an exclusive lock on each destination's parent directory (flock on the directory
+    itself, so nothing is left behind) for a whole run. Two oracle runs therefore can't publish into
+    the same directory at once, and staging names a run finds there belong to no live run. A second
+    run fails at once rather than waiting."""
+    held: list[tuple[int, Path]] = []
+    try:
+        for dest in sorted({d.resolve() for d in dests}, key=str):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if any(os.path.samefile(parent, dest.parent) for _, parent in held):
+                continue  # one lock per directory: a second flock from this process would conflict
+            fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
+            held.append((fd, dest.parent))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise OracleError(f"another oracle run is publishing into {dest.parent}; wait for it to finish") from None
+        yield
+    finally:
+        for fd, _ in held:
+            os.close(fd)
+
+
+def clear_staging(dests: list[Path]) -> list[str]:
+    """Removes the `.<name>.tmp-*` staging directories a killed run left beside each destination
+    (a crash or SIGKILL skips the cleanup in `run`). Call it only under `publication_lock`, which
+    guarantees no live run owns them; otherwise each retry would leave another full set of
+    references behind until the disk filled."""
+    did = []
+    for dest in dests:
+        for p in sorted(dest.parent.glob(f".{glob.escape(dest.name)}.tmp-*")):
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+                did.append(f"removed {p}, staging left by an interrupted run")
+    return did
 
 
 def recover(pairs: list[tuple[Path, str]]) -> list[str]:
@@ -407,13 +494,19 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
     either directory changes unless the whole run succeeds."""
     import torch
     import transformers
-    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     check_transformers(transformers.__version__)
     cfg = check_checkpoint(ckpt, allow_remote_code)
     check_outputs(out, judge_out)
-    for line in recover([(judge_out, "held_out"), (out, "fixed")]):
-        print(f"oracle: {line}", file=sys.stderr)
+    with publication_lock([out, judge_out]):
+        for line in clear_staging([out, judge_out]) + recover([(judge_out, "held_out"), (out, "fixed")]):
+            print(f"oracle: {line}", file=sys.stderr)
+        return _run_locked(ckpt, out, judge_out, held_out_prompts, cfg, torch, transformers, max_tokens, device)
+
+
+def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, cfg: dict, torch, transformers,
+                max_tokens: int, device: str) -> dict:
+    from transformers import AutoModelForCausalLM, AutoTokenizer
     check_held_out_path(held_out_prompts, out, judge_out)
     try:
         held_out = load_held_out(held_out_prompts)
@@ -443,18 +536,23 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
                               f"{type(e).__name__}: {e}") from e
         model.eval()
         dirs = {"fixed": so, "held_out": sj}
-        reference = {}
+        # Each reference is checked as soon as it is written. Only the fixed set's are kept, for the
+        # floor comparison below; a held-out one is dropped at once, so memory doesn't grow with the
+        # size of the judge's set (float32 logits over a 128K vocabulary are 0.5 MB per token).
+        fixed_reference = []
         for name, prompts in sets.items():
-            reference[name] = [forward_dump(model, ids, dirs[name] / "reference" / name / f"{n}.safetensors")
-                               for n, ids in enumerate(prompts)]
-            for n, r in enumerate(reference[name]):
+            for n, ids in enumerate(prompts):
+                r = forward_dump(model, ids, dirs[name] / "reference" / name / f"{n}.safetensors")
                 check_finite(r, f"the {name} reference for prompt {n}")
+                if name == "fixed":
+                    fixed_reference.append(r)
+                del r
         set_attention(model, "eager")
         other = [forward_dump(model, ids, so / "floor" / "fixed" / f"{n}.safetensors")
                  for n, ids in enumerate(sets["fixed"])]
         for n, o in enumerate(other):
             check_finite(o, f"the floor run for fixed prompt {n}")
-        noise = floor_mod.floor([floor_mod.compare(r, o) for r, o in zip(reference["fixed"], other)])
+        noise = floor_mod.floor([floor_mod.compare(r, o) for r, o in zip(fixed_reference, other)])
         (so / "floor.json").write_text(json.dumps({"runs": ["sdpa", "eager"], **noise}, indent=2,
                                                   allow_nan=False) + "\n")
         if checkpoint_identity(ckpt) != identity:
@@ -477,7 +575,8 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
         write_manifest(so, {**meta, "set": "fixed"})
         set_modes(sj, "held_out")
         set_modes(so, "fixed")
-        commit([(sj, judge_out, "held_out"), (so, out, "fixed")])
+        for line in commit([(sj, judge_out, "held_out"), (so, out, "fixed")]):
+            print(f"oracle: {line}", file=sys.stderr)
     finally:
         for d in staged.values():
             if d.exists():
