@@ -11,6 +11,27 @@ use std::sync::Arc;
 /// Dynamic shared memory a kernel may use without opting in.
 const DEFAULT_DYN_SMEM: u32 = 48 * 1024;
 
+/// The host and GPU a result came from, for `--json` output: the host side
+/// (`results::Env::host_side`) plus this context's device name, the NVIDIA driver, the CUDA
+/// driver API and NVRTC versions. A field that can't be read stays `None`.
+pub fn cuda_env(ctx: &CudaContext) -> crate::results::Env {
+    use crate::results::cuda_version;
+    let mut env = crate::results::Env::host_side();
+    env.gpu = ctx.name().ok();
+    env.nvidia_driver = std::fs::read_to_string("/sys/module/nvidia/version").ok().map(|s| s.trim().to_string());
+    let mut v = 0;
+    // SAFETY: cuDriverGetVersion writes one int through the pointer and needs no context.
+    if unsafe { cudarc::driver::sys::cuDriverGetVersion(&mut v) } == cudarc::driver::sys::CUresult::CUDA_SUCCESS {
+        env.cuda_driver_api = Some(cuda_version(v));
+    }
+    let (mut major, mut minor) = (0, 0);
+    // SAFETY: nvrtcVersion writes one int through each pointer.
+    if unsafe { cudarc::nvrtc::sys::nvrtcVersion(&mut major, &mut minor) } == cudarc::nvrtc::sys::nvrtcResult::NVRTC_SUCCESS {
+        env.nvrtc = Some(format!("{major}.{minor}"));
+    }
+    env
+}
+
 pub struct Engine {
     /// SHA-256 of the source this engine compiled (`codegen::source_digest`): its functions are
     /// that source's, whatever their names. Private, like `funcs`, so neither can be swapped.

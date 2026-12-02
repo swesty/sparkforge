@@ -40,7 +40,13 @@ fn gib(bytes: u64) -> f64 {
 #[derive(Subcommand)]
 enum Cmd {
     /// Print the derived shapes, kernel choices, and memory/throughput budget.
-    Plan(Common),
+    Plan {
+        #[command(flatten)]
+        c: Common,
+        /// Print the plan as JSON instead
+        #[arg(long)]
+        json: bool,
+    },
     /// Write specialized CUDA source + manifest.json into --out.
     Emit {
         #[command(flatten)]
@@ -100,6 +106,9 @@ enum Cmd {
         bench: bool,
         #[arg(long, default_value_t = 0x5eed)]
         seed: u64,
+        /// Also write every result row, the overall pass and the environment as JSON to this path
+        #[arg(long)]
+        json: Option<PathBuf>,
     },
     /// Text generation on a Spark. Dense BF16 uses batched prefill and supports reference
     /// checks. Flash Next NVFP4 uses one CUDA graph replay per prompt and decode token.
@@ -134,6 +143,10 @@ enum Cmd {
         bench_prefill: Vec<usize>,
         #[arg(long, default_value = "/usr/local/cuda/include")]
         cuda_include: String,
+        /// Also write the --bench-ctx timings (every step, median, tok/s, ceiling) and the
+        /// environment as JSON to this path
+        #[arg(long)]
+        json: Option<PathBuf>,
     },
 }
 
@@ -268,7 +281,7 @@ fn generate_flash_next(
 
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], cuda_include: &str, sampling: Sampling) -> Result<()> {
+fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
@@ -414,24 +427,52 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     // Timing at a context length: the attention span is what matters, not the values in it, so
     // each measurement starts from a zeroed cache (a synthetic prefix) and the same input token,
     // whatever was measured before it.
+    let mut timed = Vec::new();
     for &c in bench_ctx {
         anyhow::ensure!(c >= 1, "a context length of 0");
-        rt.clear_cache()?;
-        rt.set(c, prompt[prompt.len() - 1] as usize)?;
-        rt.step()?;
-        rt.step()?;
-        s.synchronize()?;
+        // From a zeroed cache at position c, two untimed warm-up steps.
+        let start = |rt: &mut Runtime| -> Result<()> {
+            rt.clear_cache()?;
+            rt.set(c, prompt[prompt.len() - 1] as usize)?;
+            rt.step()?;
+            rt.step()?;
+            Ok(s.synchronize()?)
+        };
+        start(&mut rt)?;
+        // The wall clock around the replays gives the mean the text reports; nothing else runs in it.
         let t0 = std::time::Instant::now();
         for _ in 0..BENCH_STEPS {
             rt.step()?;
         }
         s.synchronize()?;
         let ms = t0.elapsed().as_secs_f64() * 1e3 / BENCH_STEPS as f64;
+        // Per-step times only for the JSON report, from a second pass over the same positions with
+        // an event after each replay (no host sync between steps), so they never touch `ms`.
+        let step_ms = if json.is_some() {
+            start(&mut rt)?;
+            let mut events = vec![s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?];
+            for _ in 0..BENCH_STEPS {
+                rt.step()?;
+                events.push(s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?);
+            }
+            s.synchronize()?;
+            events.windows(2).map(|w| w[0].elapsed_ms(&w[1]).map(f64::from)).collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         // The timed steps are at positions c + 2 .. c + 2 + BENCH_STEPS, after the two warm-ups.
         let (from, to) = (c + 2, c + 2 + BENCH_STEPS);
         let ceiling = plan::decode_ceiling_over(&spec, &GB10, 2048, from, to);
         println!("ctx {c}: {ms:.2} ms/token, {:.1} tok/s (planner ceiling {ceiling:.1} over the same positions), {BENCH_STEPS} graph replays at positions {from}..{to} over a zeroed prefix",
             1e3 / ms);
+        timed.push(sparkforge::results::BenchContext::new(c, [from, to], step_ms, ms, ceiling));
+    }
+    // Written before the tolerance check below, with the check's outcome in it, so a report from
+    // a run that fails the check says so.
+    if let Some(path) = json {
+        let env = sparkforge::runtime::cuda_env(s.context());
+        let check = sparkforge::results::Check::new(check, worst, TOL, agree);
+        sparkforge::results::write_json(path, &sparkforge::results::BenchReport { check, contexts: timed, env })?;
     }
     anyhow::ensure!(worst < TOL, "logits differ from the CPU reference by {worst:.2e}, above tolerance {TOL:.4}");
     Ok(())
@@ -449,8 +490,6 @@ struct Common {
     /// Context length used for KV budget and attention split choice
     #[arg(long, default_value_t = 32768)]
     ctx: u32,
-    #[arg(long)]
-    json: bool,
     /// Checkpoint directory whose tensor names resolve the per-module formats (otherwise formats
     /// are matched by path from config.json alone)
     #[arg(long)]
@@ -513,9 +552,9 @@ fn print_plan(p: &plan::Plan) {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Plan(c) => {
+        Cmd::Plan { c, json } => {
             let p = build(&c)?;
-            if c.json { println!("{}", serde_json::to_string_pretty(&p)?) } else { print_plan(&p) }
+            if json { println!("{}", serde_json::to_string_pretty(&p)?) } else { print_plan(&p) }
         }
         Cmd::Emit { c, out } => {
             let p = build(&c)?;
@@ -660,11 +699,11 @@ fn main() -> Result<()> {
             drop(admission);
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include } => {
-            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed })?;
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json } => {
+            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref())?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Verify { c, cuda_include, bench, seed } => {
+        Cmd::Verify { c, cuda_include, bench, seed, json } => {
             use sparkforge::verify;
             let p = build(&c)?;
             let g = codegen::generate(&p);
@@ -700,6 +739,10 @@ fn main() -> Result<()> {
                     t / 1e3, tokens as f64 * 1e6 / t),
                 Err(e) if bench => println!("prefill estimate skipped: {e}"),
                 Err(_) => {}
+            }
+            if let Some(path) = &json {
+                let report = sparkforge::results::verify_report(&rows, verify::TOL, sparkforge::runtime::cuda_env(e.ctx()));
+                sparkforge::results::write_json(path, &report)?;
             }
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
         }
