@@ -10,7 +10,7 @@ dependencies = [
     "numpy>=1.26",
     "safetensors>=0.4",
     "torch>=2.4",
-    "transformers>=4.46",
+    "transformers>=4.56",
 ]
 
 [dependency-groups]

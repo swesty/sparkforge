@@ -56,3 +56,13 @@ def test_floor_pools_prompts_and_keeps_the_worst_layer():
     f = floor([compare(a, perturbed(a, 1e-4)), compare(b, perturbed(b, 1e-2))])
     assert f["per_layer_error"] == [max(x, y) for x, y in zip(
         compare(a, perturbed(a, 1e-4))["per_layer_error"], compare(b, perturbed(b, 1e-2))["per_layer_error"])]
+
+
+@pytest.mark.parametrize("where", ["logits", "hidden.1"])
+def test_a_non_finite_floor_stops_the_oracle(where):
+    r = run()
+    other = perturbed(r, 1e-3)
+    other[where] = other[where].copy()
+    other[where][0, 0] = np.nan  # row 0 of the logits is scored: it predicts token 1
+    with pytest.raises(FloorError, match="non-finite"):
+        floor([compare(r, other)])

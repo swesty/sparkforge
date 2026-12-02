@@ -51,8 +51,8 @@ def compare(ref: dict[str, np.ndarray], other: dict[str, np.ndarray]) -> dict:
 def floor(pairs: list[dict]) -> dict:
     """Pools `compare` results over prompts: the worst per-layer error across prompts, top-1
     agreement and logprob differences over every position, and the difference of the mean
-    log-likelihoods. Raises FloorError when the two runs were bit-identical, since a zero floor
-    would make every limit zero."""
+    log-likelihoods. Raises FloorError when a metric is NaN or inf, and when the two runs were
+    bit-identical, since a zero floor would make every limit zero."""
     if not pairs:
         raise FloorError("no prompts to measure a floor on")
     n_layers = len(pairs[0]["per_layer_error"])
@@ -67,6 +67,10 @@ def floor(pairs: list[dict]) -> dict:
         "p99_abs_logprob_diff": float(np.percentile(diffs, 99)) if diffs.size else 0.0,
         "mean_loglik_diff": float(loglik),
     }
+    bad = [k for k, v in out.items() if not all(np.isfinite(v if isinstance(v, list) else [v]))]
+    if bad:
+        raise FloorError(f"the noise floor is non-finite in {', '.join(bad)}: a reference run produced NaN or inf, "
+                         "so its limits would be unusable")
     if (max(per_layer, default=0.0) == 0.0 and out["top1_agreement"] == 1.0
             and out["mean_abs_logprob_diff"] == 0.0 and out["mean_loglik_diff"] == 0.0):
         raise FloorError("the two reference runs are bit-identical, so no floor can be measured; "

@@ -1,21 +1,34 @@
 """The speed bar: vLLM's single-stream greedy decode on the same GPU, at each bench context, on the
-same pre-tokenized prompt; or, when vLLM can't serve the model, the planner's byte ceiling, and the
-result says which (spec `model-onboarding`, "The speed bar is vLLM on the same GPU when vLLM runs
-the model").
+same pre-tokenized prompt (spec `model-onboarding`, "The speed bar is vLLM on the same GPU when vLLM
+runs the model").
 
-The measurement follows the SHA-774 baseline that recorded Flash Next's 28.33 and 28.15 tok/s:
-the prompt goes to /v1/completions as token ids, greedy, exactly `steps` tokens (min_tokens and
-ignore_eos), streamed; decode tok/s = (completion tokens - tokens in the first chunk) / (time of the
-last chunk - time of the first). Standard library only, so it runs wherever vLLM's server is.
+When vLLM can't give a valid measurement at a context (no server, a failed request, or a stream
+that doesn't hold a full-length decode), there is no comparable bar at that context, and the result
+says why. The planner's byte ceiling is never used as the bar: it leaves out launch gaps and other
+overhead, so a candidate could miss it even at full modelled bandwidth ("Without vLLM support there
+is no comparable speed bar").
+
+The measurement follows the Flash Next vLLM baseline that recorded 28.33 and 28.15 tok/s: the prompt
+goes to /v1/completions as token ids, greedy, exactly `steps` tokens (min_tokens and ignore_eos),
+streamed; decode tok/s = (completion tokens - tokens in the first chunk) / (time of the last chunk -
+time of the first). Standard library only, so it runs wherever vLLM's server is.
+
+speedbar.json:
+    kind      "vllm" when at least one context has a measured bar, "none" when none has
+    why       (kind "none") why there is no comparable bar
+    contexts  one entry per context: {"ctx", "tok_s", "runs_tok_s"} when measured, or
+              {"ctx", "tok_s": null, "why"} when that context has no comparable bar
 """
 from __future__ import annotations
 
 import http.client
 import json
+import math
 import statistics
-import subprocess
 import time
 from urllib.parse import urlparse
+
+MIN_STEPS = 2  # one token gives no decode window: the rate needs a first and a last chunk
 
 
 def context_prompt(base: list[int], ctx: int) -> list[int]:
@@ -38,7 +51,10 @@ def decode_rate(chunk_times: list[float], chunk_tokens: list[int | None], comple
 
 
 def complete(url: str, model: str, prompt: list[int], steps: int, timeout: float = 7200) -> dict:
-    """One streamed greedy completion; returns its chunk times, token counts and decode tok/s."""
+    """One streamed greedy completion. Returns its chunk times, token count and decode tok/s, or
+    {"error": ...} when the run isn't a valid `steps`-token measurement: a failed request, a stream
+    that can't be parsed or has no usage record, fewer or more tokens than requested, or no decode
+    window."""
     u = urlparse(url)
     body = {"model": model, "prompt": prompt, "max_tokens": steps, "min_tokens": steps, "ignore_eos": True,
             "temperature": 0, "stream": True, "stream_options": {"include_usage": True}, "return_token_ids": True}
@@ -54,7 +70,10 @@ def complete(url: str, model: str, prompt: list[int], steps: int, timeout: float
             line = line.strip()
             if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
                 continue
-            obj = json.loads(line[5:])
+            try:
+                obj = json.loads(line[5:])
+            except ValueError as e:
+                return {"error": f"the stream has a chunk that isn't JSON: {e}"}
             usage = obj.get("usage") or usage
             for ch in obj.get("choices", []):
                 ids = ch.get("token_ids")
@@ -63,42 +82,49 @@ def complete(url: str, model: str, prompt: list[int], steps: int, timeout: float
                     tokens.append(len(ids) if ids is not None else None)
     finally:
         conn.close()
-    if not usage:
-        return {"error": "the stream ended without a usage record"}
-    return {"ttft_s": times[0] if times else None, "completion_tokens": usage["completion_tokens"],
-            "decode_tok_s": decode_rate(times, tokens, usage["completion_tokens"])}
+    n = (usage or {}).get("completion_tokens")
+    if not isinstance(n, int):
+        return {"error": "the stream ended without a usage record of completion tokens"}
+    if n != steps:
+        return {"error": f"the completion has {n} tokens, not the {steps} requested, so it isn't a "
+                         f"{steps}-step measurement"}
+    rate = decode_rate(times, tokens, n)
+    if rate is None or not math.isfinite(rate) or rate <= 0:
+        return {"error": f"no decode window: {len(times)} token-bearing chunk(s) for {n} tokens"}
+    return {"ttft_s": times[0], "completion_tokens": n, "decode_tok_s": rate}
 
 
-def vllm_bar(url: str, model: str, base: list[int], contexts: list[int], steps: int = 256, reps: int = 3) -> dict:
-    """The median decode tok/s of `reps` runs at each context. The first run at a context is cold;
-    later ones hit vLLM's prefix cache for the prompt, which doesn't change decode speed."""
-    out = []
-    for ctx in contexts:
-        runs = [complete(url, model, context_prompt(base, ctx), steps) for _ in range(reps)]
-        bad = [r["error"] for r in runs if "error" in r or r.get("decode_tok_s") is None]
-        if bad:
-            raise RuntimeError(f"vLLM failed at ctx {ctx}: {bad[0] if bad[0] else 'no decode window'}")
-        rates = [r["decode_tok_s"] for r in runs]
-        out.append({"ctx": ctx, "tok_s": statistics.median(rates), "runs_tok_s": rates})
-    return {"kind": "vllm", "url": url, "model": model, "steps": steps, "contexts": out}
-
-
-def planner_bar(config: str, contexts: list[int], sparkforge: list[str], why: str) -> dict:
-    """The planner's decode ceiling at each context, from `sparkforge plan <config> --ctx <c> --json`."""
-    out = []
-    for ctx in contexts:
-        plan = json.loads(subprocess.run([*sparkforge, "plan", config, "--ctx", str(ctx), "--json"],
-                                         check=True, capture_output=True, text=True).stdout)
-        out.append({"ctx": ctx, "tok_s": plan["budget"]["decode_tok_s_ceiling"]})
-    return {"kind": "planner", "why": why, "contexts": out}
-
-
-def measure(config: str, contexts: list[int], base: list[int], *, url: str | None, model: str | None,
-            sparkforge: list[str], steps: int = 256, reps: int = 3) -> dict:
-    """vLLM when a server and model are given and it serves the model, else the planner's ceiling."""
-    if url and model:
+def vllm_context(url: str, model: str, base: list[int], ctx: int, steps: int, reps: int) -> dict:
+    """The median decode tok/s of `reps` runs at one context, or that context with no bar and the
+    first reason a run wasn't valid. The first run is cold; later ones hit vLLM's prefix cache for
+    the prompt, which doesn't change decode speed."""
+    rates = []
+    for _ in range(reps):
         try:
-            return vllm_bar(url, model, base, contexts, steps, reps)
-        except (OSError, RuntimeError) as e:
-            return planner_bar(config, contexts, sparkforge, f"vLLM couldn't serve the model: {e}")
-    return planner_bar(config, contexts, sparkforge, "no vLLM server was given")
+            r = complete(url, model, context_prompt(base, ctx), steps)
+        except OSError as e:
+            r = {"error": f"{type(e).__name__}: {e}"}
+        if "error" in r:
+            return {"ctx": ctx, "tok_s": None, "why": f"vLLM gave no valid measurement: {r['error']}"}
+        rates.append(r["decode_tok_s"])
+    return {"ctx": ctx, "tok_s": statistics.median(rates), "runs_tok_s": rates}
+
+
+def measure(contexts: list[int], base: list[int], *, url: str | None, model: str | None,
+            steps: int = 256, reps: int = 3) -> dict:
+    """vLLM's bar at each context when a server and model are given; a context vLLM can't measure,
+    and every context when no server is given, has no comparable bar."""
+    if steps < MIN_STEPS:
+        raise ValueError(f"steps must be at least {MIN_STEPS}, since one token gives no decode window")
+    if reps < 1:
+        raise ValueError("reps must be at least 1")
+    if not (url and model):
+        why = "no vLLM server was given"
+        return {"kind": "none", "why": why, "steps": steps,
+                "contexts": [{"ctx": c, "tok_s": None, "why": why} for c in contexts]}
+    out = [vllm_context(url, model, base, c, steps, reps) for c in contexts]
+    bar = {"kind": "vllm", "url": url, "model": model, "steps": steps, "reps": reps, "contexts": out}
+    if all(c["tok_s"] is None for c in out):
+        bar["kind"] = "none"
+        bar["why"] = out[0]["why"] if out else "no bench contexts were given"
+    return bar
