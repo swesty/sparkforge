@@ -424,3 +424,240 @@ fn ple_reader_preserves_layout_and_rejects_modified_shards() {
     let mut out = vec![0; table.bytes_per_row()];
     assert!(reader.gather(&table, &ck, &[0], &mut out).is_err());
 }
+
+
+#[test]
+fn decode_program_resolves_ple_from_the_checkpoint_module() {
+    use sparkforge::engine::program::{DecodeProgram, Stage};
+    let (spec, _) = tiny();
+    let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 });
+    let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
+    assert_eq!(program.stages.iter().filter(|stage| matches!(stage.stage, Stage::Ple { .. }))
+        .map(|stage| stage.stage).collect::<Vec<_>>(), [Stage::Ple { layer: 1 }]);
+}
+
+#[test]
+fn decode_projection_stacks_preserve_bytes_and_checkpoint_row_order() {
+    use sparkforge::engine::{binding::Buffer as Binding, program::Stage, weights::assemble};
+    let (spec, ck) = tiny();
+    let initial = plan(&ck, &spec, PleMode::Disk).unwrap();
+    let total = initial.bytes;
+    let slots = [
+        (Stage::Gdn { layer: 0 }, "layers.0.linear_attn", "in_proj",
+            &["in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"][..]),
+        (Stage::Qsa { layer: 3 }, "layers.3.self_attn", "in_proj",
+            &["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"][..]),
+        (Stage::Moe { layer: 0 }, "layers.0.mlp", "shared_gate_up",
+            &["shared_expert.gate_proj", "shared_expert.up_proj"][..]),
+    ];
+    let packed = assemble(&ck, initial, slots.iter().flat_map(|&(stage, _, stack, _)| {
+        let names = if stack == "in_proj" { ["in_proj.weight", "in_proj.weight_scale"] }
+            else { ["shared_gate_up.weight", "shared_gate_up.weight_scale"] };
+        names.map(|name| Binding::Packed(stage, name))
+    })).unwrap();
+    assert_eq!(packed.bytes, total);
+    let bufs = load(&mut Host, &ck, &packed, 1 << 20).unwrap();
+    verify(&mut Host, &ck, &packed, &bufs).unwrap();
+    for (_, module, stack, members) in slots {
+        for leaf in ["weight", "weight_scale"] {
+            let dest = format!("{module}.{stack}.{leaf}");
+            let index = packed.buffers.iter().position(|buf| buf.name == dest).unwrap();
+            let mut expected = Vec::new();
+            for member in members {
+                let name = format!("{module}.{member}.{leaf}");
+                assert!(packed.buffers.iter().all(|buf| buf.name != name));
+                expected.extend(tensor(&ck, &format!("model.language_model.{name}")));
+            }
+            assert_eq!(bufs[index], expected, "{dest}");
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn decode_memory_allocates_and_zeroes_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_ALLOCATE_DECODE_ARENA").is_none() {
+        return;
+    }
+    use sparkforge::engine::{binding::BoundDecode, memory::DecodeMemory, program::DecodeProgram};
+    let (spec, ck) = tiny();
+    let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 });
+    let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
+    let memory = DecodeMemory::prepare(&program, &BoundDecode::default(), &ck, PleMode::Disk, 128, 1).unwrap();
+    let admission = memory.admit().unwrap();
+    let ctx = cudarc::driver::CudaContext::new(0).unwrap();
+    assert_eq!(ctx.compute_capability().unwrap(), (12, 1));
+    let stream = ctx.default_stream();
+    let device = memory.allocate(&stream, &ck, &admission).unwrap();
+    let bytes = stream.memcpy_dtov(&device.arena).unwrap();
+    assert_eq!(bytes.len() as u64, memory.arena().bytes());
+    assert!(bytes.iter().all(|&v| v == 0));
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn decode_graph_replays_with_live_header_and_weight_addresses_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_CAPTURE_DECODE_GRAPH").is_none() {
+        return;
+    }
+    use sparkforge::{
+        codegen::{Generated, KernelEntry},
+        engine::{
+            binding::{BoundDecode, Buffer as Arg, Launch},
+            graph::DecodeGraph,
+            memory::DecodeMemory,
+            program::{DecodeProgram, Stage},
+        },
+        runtime::Engine,
+    };
+
+    let (spec, ck) = tiny();
+    let plan = sparkforge::plan::build(
+        &spec,
+        &sparkforge::target::GB10,
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 },
+    );
+    let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
+    let entry = |name: &str, args| KernelEntry {
+        entry: name.into(), file: "model.cu".into(), grid: [1, 1, 1],
+        block: 1, dyn_smem: 0, status: "generated", args,
+    };
+    let generated = Generated {
+        arch: plan.target.arch.into(),
+        cache_key: "graph_fixture".into(),
+        files: vec![("model.cu".into(), r#"
+extern "C" __global__ void advance(unsigned *pos) { ++*pos; }
+extern "C" __global__ void publish(const unsigned *pos, const unsigned char *weight, unsigned *out) {
+    *out = *pos + weight[0];
+}
+"#.into())],
+        kernels: vec![
+            entry("advance", vec!["pos"]),
+            entry("publish", vec!["pos", "weight", "out"]),
+        ],
+    };
+    let stage = Stage::Gdn { layer: 0 };
+    let pos = Arg::Header("position");
+    let weight = Arg::Weight(stage, "A_log");
+    let out = Arg::Output(Stage::Head, "logits");
+    let bound = BoundDecode {
+        launches: vec![
+            Launch { stage, kernel: &generated.kernels[0], args: vec![pos] },
+            Launch { stage: Stage::Head, kernel: &generated.kernels[1], args: vec![pos, weight, out] },
+        ],
+        ..Default::default()
+    };
+    let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, 128, 1).unwrap();
+    let admission = memory.admit().unwrap();
+    let engine = Engine::load(&generated, "/usr/local/cuda/include").unwrap();
+    let stream = engine.ctx().new_stream().unwrap();
+    let device = memory.allocate(&stream, &ck, &admission).unwrap();
+    drop(admission);
+    // Fixture kernels only access the first header u32, the first weight byte and the first
+    // output u32. Capture keeps all three allocations live and only the graph accesses them.
+    let mut graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device) }.unwrap();
+    let read = |g: &mut DecodeGraph<'_>, arg| {
+        u32::from_le_bytes(g.read(arg).unwrap()[..4].try_into().unwrap())
+    };
+    assert_eq!(read(&mut graph, pos), 0, "capture must not execute the step");
+    graph.write_header("position", &41u32.to_le_bytes()).unwrap();
+    unsafe { graph.replay() }.unwrap();
+    unsafe { graph.replay() }.unwrap();
+    let weight_byte = tensor(&ck, "model.language_model.layers.0.linear_attn.A_log")[0];
+    assert_eq!(read(&mut graph, pos), 43);
+    assert_eq!(read(&mut graph, out), 43 + u32::from(weight_byte));
+    graph.write_header("position", &7u32.to_le_bytes()).unwrap();
+    unsafe { graph.replay() }.unwrap();
+    assert_eq!(read(&mut graph, out), 8 + u32::from(weight_byte));
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn flash_next_generate_replays_complete_graph_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_FLASH_NEXT_GENERATE").is_none() {
+        return;
+    }
+
+    use serde_json::json;
+    let mut config = common::tiny_config();
+    let text = config["text_config"].as_object_mut().unwrap();
+    for (name, value) in [
+        ("hidden_size", 256), ("head_dim", 128), ("moe_intermediate_size", 64),
+        ("shared_expert_intermediate_size", 64), ("linear_key_head_dim", 128),
+        ("linear_value_head_dim", 128), ("indexer_head_dim", 128),
+        ("hc_lowrank", 16), ("eos_token_id", 0),
+    ] {
+        text.insert(name.into(), json!(value));
+    }
+    text.get_mut("rope_parameters").unwrap()["mrope_section"] = json!([8, 4, 4]);
+    let spec = ModelSpec::from_json(&config.to_string(), None).unwrap();
+    let ts = common::hybrid_tensors(&spec, "layers.1.ple", common::TINY_TABLE_ROWS);
+    let dir = common::write_hybrid("generate", &config, &ts, &common::TINY_VOCAB_SIZES);
+    let file = dir.join("model.safetensors");
+    let mut checkpoint = std::fs::read(&file).unwrap();
+    let header_end = 8 + u64::from_le_bytes(checkpoint[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&checkpoint[8..header_end]).unwrap();
+    // Keep the non-PLE blocks at zero. The sign from the first hashed PLE row and the oldest
+    // dilated PLE convolution tap selects between two output tokens.
+    let bf16_one = 0x3f80u16.to_le_bytes();
+    for (name, dtype, _) in ts {
+        let offsets = &header[&name]["data_offsets"];
+        let start = header_end + offsets[0].as_u64().unwrap() as usize;
+        let end = header_end + offsets[1].as_u64().unwrap() as usize;
+        let values = &mut checkpoint[start..end];
+        if dtype != "I64" {
+            values.fill(0);
+        }
+        if name.ends_with(".weight_scale_2") || name.ends_with(".input_scale") {
+            values.copy_from_slice(&1.0f32.to_le_bytes());
+        } else if dtype == "U8" && name.ends_with(".weight_scale") {
+            values.fill(127); // MXFP8 unit E8M0 scale.
+        } else if name.ends_with(".layer_multipliers") {
+            for (word, multiplier) in values.chunks_exact_mut(8).zip([1i64, 2, 3]) {
+                word.copy_from_slice(&multiplier.to_le_bytes());
+            }
+        } else if name.ends_with(".ngram_embedding.shard_0.weight") {
+            for (row, weights) in values.chunks_exact_mut(8).enumerate() {
+                weights[0] = if row % 2 == 0 { 0x4 } else { 0xc }; // FP4 +2 or -2.
+            }
+        } else if name.contains(".ngram_embedding.") && name.ends_with(".weight_scale") {
+            values.fill(0x38); // E4M3 unit scale.
+        } else if name.ends_with(".ple.value_proj.weight") {
+            values[..2].copy_from_slice(&bf16_one);
+        } else if name.ends_with(".ple.conv1d.weight") {
+            for stream in 0..spec.hybrid.as_ref().unwrap().hc.streams as usize {
+                let offset = stream * spec.hidden as usize * 8;
+                values[offset..offset + 2].copy_from_slice(&0x3e00u16.to_le_bytes()); // 1/8.
+            }
+        } else if name == "lm_head.weight" {
+            let row_bytes = 2 * spec.hidden as usize;
+            values[17 * row_bytes..][..2].copy_from_slice(&bf16_one);
+            values[29 * row_bytes..][..2].copy_from_slice(&0xbf80u16.to_le_bytes());
+        }
+    }
+    std::fs::write(&file, checkpoint).unwrap();
+    let generate = |extra: &[&str]| {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge"))
+            .arg("generate").arg(&dir)
+            .args(["--tokens", "1,2,3,0,5,6,7,8,9,10,11,12", "--steps", "3"])
+            .args(extra)
+            .output().unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stdout}\n{stderr}");
+        let ids = stdout.lines().find_map(|line| line.strip_prefix("output ids: ")).unwrap();
+        serde_json::from_str::<Vec<u32>>(ids).unwrap()
+    };
+    // Rows 4, 9, and 7 give signs +, -, -. At position 12 the tap from position 3 (an EOS)
+    // is positive, making the second result positive too.
+    assert_eq!(generate(&[]), [17, 17, 29]);
+    let seeded = ["--temperature", "64", "--seed", "4294967297"];
+    let sampled = generate(&seeded);
+    assert_eq!(sampled.len(), 3);
+    assert!(sampled.iter().all(|&t| t < spec.vocab));
+    assert_eq!(sampled, generate(&seeded));
+    assert_ne!(sampled, generate(&["--temperature", "64", "--seed", "1"]));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

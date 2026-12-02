@@ -9,7 +9,7 @@ use crate::plan::Plan;
 use crate::runtime::Engine;
 use anyhow::{Context, Result};
 use cudarc::driver::sys::CUevent_flags;
-use cudarc::driver::{CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
 
 pub const TOL: f64 = 1.0 / 64.0;
@@ -351,12 +351,27 @@ impl Ctx<'_> {
         let rows = 3;
         let table = self.rng.bf16(rows * h);
         let dt = s.memcpy_stod(&table)?;
-        let mut dx = s.alloc_zeros::<u16>(h)?;
+        let streams = self.p.model.hybrid.as_ref().map_or(1, |h| h.hc.streams as usize);
+        let mut dx = s.alloc_zeros::<u16>(h * streams)?;
+        let mut history = s.alloc_zeros::<i32>(rows)?;
         let mut same = true;
         for row in 0..rows {
             let tok = s.memcpy_stod(&[row as i32])?;
-            unsafe { s.launch_builder(fe).arg(&dt).arg(&tok).arg(&mut dx).launch(cfg(ke.grid, ke.block, 0))? };
-            same &= s.memcpy_dtov(&dx)? == table[row * h..(row + 1) * h];
+            unsafe {
+                let mut launch = s.launch_builder(fe);
+                launch.arg(&dt).arg(&tok);
+                if self.p.model.hybrid.is_some() {
+                    let pos = s.memcpy_stod(&[row as i32])?;
+                    launch.arg(&pos).arg(&mut history).arg(&mut dx).launch(cfg(ke.grid, ke.block, 0))?;
+                } else {
+                    launch.arg(&mut dx).launch(cfg(ke.grid, ke.block, 0))?;
+                }
+            }
+            let got = s.memcpy_dtov(&dx)?;
+            same &= got.chunks_exact(h).all(|stream| stream == &table[row * h..(row + 1) * h]);
+        }
+        if self.p.model.hybrid.is_some() {
+            same &= s.memcpy_dtov(&history)?.into_iter().eq(0..rows as i32);
         }
         self.push("embed_gather", format!("{rows} rows x {h}, {}", if same { "bitwise" } else { "ROW DIFFERS" }), if same { 0.0 } else { f64::INFINITY }, None, 0.0);
         // Logits in [-1, 1) with the maximum planted twice (the lower index must win) and NaNs placed
@@ -389,6 +404,85 @@ impl Ctx<'_> {
             ok &= s.memcpy_dtov(&tok)?[0] == want && s.memcpy_dtov(&out)?[1] == want && s.memcpy_dtov(&dp)?[0] == 2;
         }
         self.push("argmax_advance", format!("vocab {vocab}, ties, NaN, -inf: {}", if ok { "ok" } else { "WRONG" }), if ok { 0.0 } else { f64::INFINITY }, None, 0.0);
+        Ok(())
+    }
+
+    fn temperature_sampler(&mut self) -> Result<()> {
+        let (Some((kp, bp)), Some((ka, ba))) = (
+            bound(self.g, self.e, "sample_temperature_partials"),
+            bound(self.g, self.e, "sample_temperature_advance"),
+        ) else { return Ok(()) };
+        let (s, log) = (self.e.stream().clone(), self.rows);
+        let vocab = self.p.model.vocab as usize;
+        // One row for the pair: every case below launches both kernels.
+        let row_case = log.case(&["sample_temperature_partials", "sample_temperature_advance"], "sample_temperature", &format!("vocab {vocab}"));
+        let seed = self.o.seed ^ 0x9e3779b900000000;
+        let seed_gpu = s.memcpy_stod(&[seed])?;
+        let start = s.memcpy_stod(&[2i32])?;
+        let mut logits = s.alloc_zeros::<u16>(vocab)?;
+        let mut partials = s.alloc_zeros::<u32>(kp.grid[0] as usize * 3)?;
+        let mut temperature = s.alloc_zeros::<f64>(1)?;
+        let mut offset = s.alloc_zeros::<u64>(1)?;
+        let mut pos = s.alloc_zeros::<i32>(1)?;
+        let mut token = s.alloc_zeros::<i32>(1)?;
+        let mut out = s.alloc_zeros::<i32>(80)?;
+        let launch = |
+            partials: &mut CudaSlice<u32>, offset: &mut CudaSlice<u64>,
+            pos: &mut CudaSlice<i32>, token: &mut CudaSlice<i32>,
+            out: &mut CudaSlice<i32>, logits: &CudaSlice<u16>, temperature: &CudaSlice<f64>,
+        | -> Result<()> {
+            unsafe {
+                launched(log, &bp, |f| s.launch_builder(f).arg(logits).arg(temperature).arg(&seed_gpu).arg(&*offset)
+                    .arg(&*pos).arg(&start).arg(&mut *partials).launch(cfg(kp.grid, kp.block, 0)))?;
+                launched(log, &ba, |f| s.launch_builder(f).arg(&*partials).arg(temperature).arg(&start)
+                    .arg(offset).arg(token).arg(out).arg(pos).launch(cfg(ka.grid, ka.block, 0)))?;
+            }
+            Ok(())
+        };
+        let mut cases = vec![
+            (self.rng.bf16(vocab), 0.5),
+            (vec![0x7f7f; vocab], f64::from(f32::from_bits(1))), // Equal near-max logits, tiny temperature.
+            (vec![0x7fc0; vocab], 1.0),
+            (vec![0xff80; vocab], 1.0),
+        ];
+        // Two positive infinities, with finite logits, negative infinity and NaN elsewhere.
+        if vocab >= 4 {
+            let mut mixed = vec![f2bf(4.0); vocab];
+            mixed[..4].copy_from_slice(&[0xff80, 0x7f80, 0x7fc0, 0x7f80]);
+            cases.push((mixed, 2.0));
+        }
+        let initial_offset = u64::from(u32::MAX) - 2;
+        let samples = 8;
+        let mut ok = true;
+        for (host_logits, temp) in cases {
+            s.memcpy_htod(&host_logits, &mut logits)?;
+            s.memcpy_htod(&[temp], &mut temperature)?;
+            s.memcpy_htod(&[initial_offset], &mut offset)?;
+            s.memcpy_htod(&[0], &mut pos)?;
+            s.memcpy_htod(&[-1], &mut token)?;
+            s.memcpy_htod(&[-1; 80], &mut out)?;
+            for _ in 0..2 + samples {
+                launch(&mut partials, &mut offset, &mut pos, &mut token, &mut out, &logits, &temperature)?;
+            }
+            let written = s.memcpy_dtov(&out)?;
+            let expected: Vec<i32> = (initial_offset..initial_offset + samples)
+                .map(|i| temperature_reference(&host_logits, temp, seed, i) as i32)
+                .collect();
+            ok &= written[..2] == [-1, -1] && written[2..2 + samples as usize] == expected
+                && written[2 + samples as usize..].iter().all(|&id| id == -1);
+            ok &= s.memcpy_dtov(&pos)?[0] == 2 + samples as i32
+                && s.memcpy_dtov(&offset)?[0] == initial_offset + samples
+                && s.memcpy_dtov(&token)?[0] == expected[samples as usize - 1];
+        }
+        let us = if self.o.bench {
+            s.memcpy_htod(&self.rng.bf16(vocab), &mut logits)?;
+            s.memcpy_htod(&[0.8], &mut temperature)?;
+            s.memcpy_htod(&[2], &mut pos)?;
+            Some(time_us(&s, 64, |_| {
+                launch(&mut partials, &mut offset, &mut pos, &mut token, &mut out, &logits, &temperature)
+            })?)
+        } else { None };
+        self.push_case(row_case, format!("vocab {vocab}, Philox IDs and device advance"), if ok { 0.0 } else { f64::INFINITY }, us, 2.0 * vocab as f64);
         Ok(())
     }
 
@@ -1847,6 +1941,216 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// The gated QSA sparse attention (`qsa_sparse_attention`) against `qsa::sparse_attention` in
+    /// f64: random BF16 queries and gates, random E4M3 keys and values of magnitude at most 2 (so the
+    /// softmax is not one-hot), at context 1, context 5, the full selection width with some
+    /// selected positions past the query's, and the full width cut short by a -1 in the middle (the
+    /// list ends at its first -1). With `--bench`, microseconds at the full width, K/V warm in L2.
+    fn qsa_attention(&mut self) -> Result<()> {
+        use crate::qsa;
+        let Some(qi) = self.p.qsa_indexer.clone() else { return Ok(()) };
+        let Some((k, f)) = kernel(self.g, self.e, "qsa_sparse_attention") else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let m = &self.p.model;
+        let (h, kv, d, width) = (m.heads as usize, m.kv_heads as usize, m.head_dim as usize, qi.width as usize);
+        let positions = 2 * width;
+        let small = |n: usize, rng: &mut Rng| -> Vec<u8> {
+            (0..n).map(|_| loop {
+                let b = rng.next_u64() as u8;
+                if crate::fp4::e4m3(b).abs() <= 2.0 { break b; }
+            }).collect()
+        };
+        let mut rng = Rng(self.rng.next_u64() | 1);
+        let (keys, values) = (small(positions * kv * d, &mut rng), small(positions * kv * d, &mut rng));
+        let q = self.rng.bf16(h * d);
+        let projection = self.rng.bf16((2 * h + 2 * kv) * d);
+        let (dk, dv, dq, dp) = (s.memcpy_stod(&keys)?, s.memcpy_stod(&values)?, s.memcpy_stod(&q)?, s.memcpy_stod(&projection)?);
+        let mut dsel = s.alloc_zeros::<i32>(width)?;
+        let mut dpos = s.alloc_zeros::<i32>(1)?;
+        let mut dout = s.alloc_zeros::<u16>(h * d)?;
+        // Distinct positions in [0, positions), in random order.
+        let mut shuffled: Vec<i32> = (0..positions as i32).collect();
+        for i in (1..shuffled.len()).rev() {
+            shuffled.swap(i, (rng.next_u64() % (i as u64 + 1)) as usize);
+        }
+        let pad = |mut v: Vec<i32>| { v.resize(width, -1); v };
+        let full = shuffled[..width].to_vec();
+        let mut cut = full.clone();
+        cut[width / 2] = -1;
+        let cases: Vec<(&str, usize, Vec<i32>)> = vec![
+            ("ctx 1", 0, pad(vec![0])),
+            ("ctx 5", 4, pad(vec![0, 1, 2, 3, 4])),
+            ("full width, some past pos", positions - 1 - positions / 8, full.clone()),
+            ("cut at width/2", positions - 1, cut),
+        ];
+        let mut err = 0f64;
+        let mut what = vec![];
+        for (name, pos, selected) in &cases {
+            s.memcpy_htod(selected, &mut dsel)?;
+            s.memcpy_htod(&[*pos as i32], &mut dpos)?;
+            unsafe {
+                s.launch_builder(f).arg(&dq).arg(&dp).arg(&dsel).arg(&dpos).arg(&dk).arg(&dv).arg(&mut dout)
+                    .launch(cfg(k.grid, k.block, k.dyn_smem))?
+            };
+            let want = qsa::sparse_attention(&q, &projection, selected, *pos, &keys, &values, h, kv, d);
+            let e = max_err_scaled(&to_f32(&s.memcpy_dtov(&dout)?), &want);
+            let live = selected.iter().take_while(|&&x| x >= 0).filter(|&&x| x as usize <= *pos).count();
+            what.push(format!("{name} ({live}) {e:.1e}"));
+            err = err.max(e);
+        }
+        // Timed at the full width with every selected position causal.
+        let us = if self.o.bench {
+            s.memcpy_htod(&full, &mut dsel)?;
+            s.memcpy_htod(&[positions as i32 - 1], &mut dpos)?;
+            Some(time_us(&s, 200, |_| {
+                unsafe {
+                    s.launch_builder(f).arg(&dq).arg(&dp).arg(&dsel).arg(&dpos).arg(&dk).arg(&dv).arg(&mut dout)
+                        .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                };
+                Ok(())
+            })?)
+        } else { None };
+        // Bytes: each KV head's selected K and V rows once, queries, gates, output, selection.
+        self.push("qsa_sparse_attention", format!("{h} q / {kv} kv heads x {d}: {}", what.join(", ")), err, us,
+            (width * kv * d * 2 + h * d * 2 * 3 + width * 4) as f64);
+        Ok(())
+    }
+
+    /// `qsa_qk_norm_rope_kv_append` against `qsa::qk_norm_rope`: random BF16 projections and norm
+    /// weights at positions 0, 7 and 131071 (large rotary angles). Queries are compared with the f64
+    /// reference; each value byte must equal the E4M3 encoding of its BF16 projection; each key byte
+    /// may differ from the encoding of the reference key by at most one code (the GPU's f32 norm sum
+    /// can land the BF16 key on the other side of an E4M3 rounding boundary); other cache rows stay 0.
+    fn qsa_append(&mut self) -> Result<()> {
+        use crate::fp4::{e4m3_encode, e4m3};
+        use crate::qsa;
+        let (Some(hy), Some((k, f))) = (self.p.model.hybrid.clone(), kernel(self.g, self.e, "qsa_qk_norm_rope_kv_append")) else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let m = &self.p.model;
+        let (h, kv, d) = (m.heads as usize, m.kv_heads as usize, m.head_dim as usize);
+        let rot = (m.head_dim as f64 * hy.mrope.partial_rotary_factor).round() as u32;
+        let inv = qsa::inv_freq(m.rope_theta, rot);
+        let (qw, kw) = (self.rng.bf16_scaled(d, 0.5), self.rng.bf16_scaled(d, 0.5));
+        let (dqw, dkw) = (s.memcpy_stod(&qw)?, s.memcpy_stod(&kw)?);
+        let mut dpos = s.alloc_zeros::<i32>(1)?;
+        let mut dq = s.alloc_zeros::<u16>(h * d)?;
+        let (mut err, mut key_off, mut key_far, mut value_off, mut stray) = (0f64, 0usize, 0usize, 0usize, 0usize);
+        let positions = [0usize, 7, 131071];
+        for &pos in &positions {
+            let rows = pos + 2;
+            let mut dk = s.alloc_zeros::<u8>(rows * kv * d)?;
+            let mut dv = s.alloc_zeros::<u8>(rows * kv * d)?;
+            let projection = self.rng.bf16((2 * h + 2 * kv) * d);
+            let dp = s.memcpy_stod(&projection)?;
+            s.memcpy_htod(&[pos as i32], &mut dpos)?;
+            unsafe {
+                s.launch_builder(f).arg(&dp).arg(&dqw).arg(&dkw).arg(&dpos).arg(&mut dq).arg(&mut dk).arg(&mut dv)
+                    .launch(cfg(k.grid, k.block, k.dyn_smem))?
+            };
+            let want_q: Vec<f64> = (0..h).flat_map(|head| qsa::qk_norm_rope(&projection[2 * head * d..(2 * head + 1) * d], &qw, m.rms_eps, pos, &inv))
+                .map(|x| bf2f(x) as f64).collect();
+            err = err.max(max_err_scaled(&to_f32(&s.memcpy_dtov(&dq)?), &want_q));
+            let (keys, values) = (s.memcpy_dtov(&dk)?, s.memcpy_dtov(&dv)?);
+            for head in 0..kv {
+                let want_k = qsa::qk_norm_rope(&projection[(2 * h + head) * d..(2 * h + head + 1) * d], &kw, m.rms_eps, pos, &inv);
+                for c in 0..d {
+                    let i = (pos * kv + head) * d + c;
+                    let (got, want) = (keys[i], e4m3_encode(bf2f(want_k[c])));
+                    if got != want {
+                        // Adjacent codes of one sign differ by one; across zero, both must be zero.
+                        let near = (got ^ want) & 0x80 == 0 && got.abs_diff(want) == 1 || e4m3(got) == 0.0 && e4m3(want) == 0.0;
+                        if near { key_off += 1 } else { key_far += 1 }
+                    }
+                    if values[i] != e4m3_encode(bf2f(projection[(2 * h + kv + head) * d + c])) {
+                        value_off += 1;
+                    }
+                }
+            }
+            stray += keys.iter().chain(&values).enumerate()
+                .filter(|&(i, &b)| b != 0 && (i % (rows * kv * d)) / (kv * d) != pos).count();
+        }
+        let exact = key_far == 0 && value_off == 0 && stray == 0;
+        self.push("qsa_qk_norm_rope_kv_append",
+            format!("{h} q + {kv} kv heads x {d}, rotary {rot}, pos {positions:?}: q {err:.1e}, keys {key_off} one code off, {key_far} further, values {value_off} off, {stray} stray bytes"),
+            if exact { err } else { f64::INFINITY }, None, 0.0);
+        Ok(())
+    }
+
+    /// `ple_ngram_gather` against `ple::ngram_gather`: one random packed NVFP4 row (every nibble,
+    /// finite E4M3 block scales of magnitude at most 4) and a random positive global scale.
+    fn ple_gather(&mut self) -> Result<()> {
+        let (Some(hy), Some((k, f))) = (self.p.model.hybrid.clone(), kernel(self.g, self.e, "ple_ngram_gather")) else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let emb = hy.ple.embed_dim as usize;
+        let mut rng = Rng(self.rng.next_u64() | 1);
+        let mut row: Vec<u8> = (0..emb / 2).map(|_| rng.next_u64() as u8).collect();
+        row.extend((0..emb / 16).map(|_| loop {
+            let b = rng.next_u64() as u8;
+            if crate::fp4::e4m3(b).abs() <= 4.0 { break b; }
+        }));
+        let global = 0.5 + rng.unif().abs();
+        let (drow, dglobal) = (s.memcpy_stod(&row)?, s.memcpy_stod(&[global])?);
+        let mut demb = s.alloc_zeros::<u16>(emb)?;
+        unsafe { s.launch_builder(f).arg(&drow).arg(&dglobal).arg(&mut demb).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+        let err = max_err_scaled(&to_f32(&s.memcpy_dtov(&demb)?), &crate::ple::ngram_gather(&row, global, emb));
+        self.push("ple_ngram_gather", format!("{emb} elements, global scale {global:.3}"), err, None, 0.0);
+        Ok(())
+    }
+
+    /// `ple_conv_norm_apply` against `ple::conv_norm_apply`: random operands, once with a pending
+    /// block output at position 1 (early taps before position 0) and once without one at a position
+    /// past a full history ring (every tap live, the ring wrapped). The output and the history row
+    /// written are compared with f64; every other history row must be unchanged.
+    fn ple_conv(&mut self) -> Result<()> {
+        let (Some(hy), Some((k, f))) = (self.p.model.hybrid.clone(), kernel(self.g, self.e, "ple_conv_norm_apply")) else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let m = &self.p.model;
+        let (h, st, taps, dil) = (m.hidden as usize, hy.hc.streams as usize, hy.ple.conv_kernel as usize, hy.ple.ngram_size as usize);
+        let (ring, wide) = ((taps - 1) * dil, st * h);
+        let mut rng = Rng(self.rng.next_u64() | 1);
+        let mut norm = |n: usize| -> Vec<f32> { (0..n).map(|_| rng.unif() * 0.5).collect() };
+        let (qn, kn, cn) = (norm(wide), norm(wide), norm(wide));
+        let (dqn, dkn, dcn) = (s.memcpy_stod(&qn)?, s.memcpy_stod(&kn)?, s.memcpy_stod(&cn)?);
+        let null = 0u64;
+        let mut dpos = s.alloc_zeros::<i32>(1)?;
+        let mut dout = s.alloc_zeros::<u16>(wide)?;
+        let (mut err, mut stray, mut what) = (0f64, 0usize, vec![]);
+        for (with_block, pos) in [(true, 1usize), (false, ring + 5)] {
+            let state = self.rng.bf16(wide);
+            let block = self.rng.bf16(h);
+            let injection = self.rng.bf16(st);
+            let key = self.rng.bf16(wide);
+            let value = self.rng.bf16(h);
+            let filter = self.rng.bf16_scaled(wide * taps, 0.5);
+            let history = self.rng.bf16(ring * wide);
+            let (dstate, dblock, dinj, dkey, dval, dfilt) = (s.memcpy_stod(&state)?, s.memcpy_stod(&block)?, s.memcpy_stod(&injection)?,
+                s.memcpy_stod(&key)?, s.memcpy_stod(&value)?, s.memcpy_stod(&filter)?);
+            let mut dhist = s.memcpy_stod(&history)?;
+            s.memcpy_htod(&[pos as i32], &mut dpos)?;
+            unsafe {
+                let mut b = s.launch_builder(f);
+                b.arg(&dstate);
+                if with_block { b.arg(&dblock); } else { b.arg(&null); }
+                b.arg(&dinj).arg(&dkey).arg(&dval).arg(&dqn).arg(&dkn).arg(&dcn).arg(&dfilt).arg(&dpos).arg(&mut dhist).arg(&mut dout)
+                    .launch(cfg(k.grid, k.block, k.dyn_smem))?
+            };
+            let inputs = crate::ple::ConvInputs { state: &state, block: with_block.then_some(block.as_slice()), injection: &injection,
+                key: &key, value: &value, query_norm: &qn, key_norm: &kn, conv_norm: &cn, filter: &filter, history: &history };
+            let (want, want_row) = crate::ple::conv_norm_apply(&inputs, st, h, taps, dil, m.rms_eps, pos);
+            let e_out = max_err_scaled(&to_f32(&s.memcpy_dtov(&dout)?), &want);
+            let got_hist = s.memcpy_dtov(&dhist)?;
+            let slot = pos % ring;
+            let want_row: Vec<f64> = want_row.iter().map(|&x| bf2f(x) as f64).collect();
+            let e_row = max_err_scaled(&to_f32(&got_hist[slot * wide..(slot + 1) * wide]), &want_row);
+            stray += (0..ring).filter(|&r| r != slot).map(|r| (0..wide).filter(|&c| got_hist[r * wide + c] != history[r * wide + c]).count()).sum::<usize>();
+            what.push(format!("{} block, pos {pos}: out {e_out:.1e} history {e_row:.1e}", if with_block { "with" } else { "no" }));
+            err = err.max(e_out).max(e_row);
+        }
+        self.push("ple_conv_norm_apply", format!("{st} streams x {h}, {taps} taps {dil} apart: {}, {stray} stray history values", what.join(", ")),
+            if stray == 0 { err } else { f64::INFINITY }, None, 0.0);
+        Ok(())
+    }
+
     /// The MoE router (gpu-verification): random BF16 router weights and input, with exact ties
     /// planted at the top-k boundary (the boundary expert's row copied into its neighbours by id) and
     /// at the top. The logits are compared with f64 (`max_err_scaled`), the ids must equal, exactly,
@@ -2671,6 +2975,50 @@ fn gemm_row(x: &[u16], w: &[u16], n: usize) -> Vec<f64> {
     crate::reference::gemv(w, n, x)
 }
 
+// Scalar reference for Random123 Philox4x32-10.
+fn philox_words(group: u32, step: u64, seed: u64) -> [u32; 4] {
+    let mut counter = [group, 0, step as u32, (step >> 32) as u32];
+    let (mut k0, mut k1) = (seed as u32, (seed >> 32) as u32);
+    for _ in 0..10 {
+        let a = u64::from(counter[0]) * 0xd2511f53;
+        let b = u64::from(counter[2]) * 0xcd9e8d57;
+        counter = [(b >> 32) as u32 ^ counter[1] ^ k0, b as u32,
+                   (a >> 32) as u32 ^ counter[3] ^ k1, a as u32];
+        k0 = k0.wrapping_add(0x9e3779b9);
+        k1 = k1.wrapping_add(0xbb67ae85);
+    }
+    counter
+}
+
+fn temperature_reference(logits: &[u16], temp: f64, seed: u64, step: u64) -> usize {
+    let top = logits.iter().map(|&x| f64::from(bf2f(x))).fold(f64::NEG_INFINITY, f64::max);
+    let mut best = None;
+    for (group, chunk) in logits.chunks(4).enumerate() {
+        for (lane, (&raw, bits)) in chunk.iter().zip(philox_words(group as u32, step, seed)).enumerate() {
+            let logit = f64::from(bf2f(raw));
+            if logit.is_nan() || (top == f64::INFINITY && logit != top) {
+                continue;
+            }
+            let uniform = (f64::from(bits >> 9) + 0.5) / 8_388_608.0;
+            let noise = -(-uniform.ln()).ln();
+            let score = if top == f64::INFINITY { noise }
+                else if top == f64::NEG_INFINITY { 0.0 }
+                else { (logit - top) + temp * noise };
+            if best.is_none_or(|(score_best, _)| score > score_best) {
+                best = Some((score, group * 4 + lane));
+            }
+        }
+    }
+    best.map_or(0, |(_, token)| token)
+}
+
+#[cfg(test)]
+#[test]
+fn philox_matches_random123_zero_vector() {
+    // https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors
+    assert_eq!(philox_words(0, 0, 0), [0x6627e8d5, 0xe169c58d, 0xbc57ac4c, 0x9b00dbd8]);
+}
+
 /// Runs every check; returns the result rows. Callers decide pass/fail with `TOL`.
 pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     crate::codegen::require_generated(g, &p.model.arch)?;
@@ -2689,9 +3037,14 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.silu().context("silu_mul")?;
     c.residual().context("residual_add")?;
     c.token_kernels().context("embed_gather and argmax_advance")?;
+    c.temperature_sampler().context("temperature sampler")?;
     c.gemvs().context("gemv")?;
     c.gdn_recurrence().context("gdn recurrence")?;
     c.qsa_indexer().context("qsa indexer")?;
+    c.qsa_attention().context("qsa sparse attention")?;
+    c.qsa_append().context("qsa q/k norm, rope and kv append")?;
+    c.ple_gather().context("ple ngram gather")?;
+    c.ple_conv().context("ple conv, norm and apply")?;
     c.moe_router().context("moe router")?;
     c.moe_layer().context("moe layer")?;
     c.gemms().context("prefill gemm")?;

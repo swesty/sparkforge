@@ -1,0 +1,201 @@
+//! Checked device layout for Flash Next's batch-one decode state and workspaces.
+use super::{
+    binding::{BoundDecode, Buffer, Launch},
+    program::{DecodeProgram, Stage},
+};
+use anyhow::{bail, ensure, Context, Result};
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+const ALIGNMENT: u64 = 256;
+
+#[derive(Debug)]
+pub struct Arena {
+    ranges: BTreeMap<Buffer, Range<u64>>,
+    bytes: u64,
+}
+
+impl Arena {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Resolve step-local buffers, persistent layer state, and aliases into producer outputs.
+    /// Weights are resolved through the load plan.
+    pub fn range(&self, buffer: Buffer) -> Result<Range<u64>> {
+        if let Buffer::View(stage, name, offset) = buffer {
+            let base = self.range(Buffer::Output(stage, name))?;
+            ensure!(
+                offset < base.end - base.start,
+                "view {buffer:?} is outside its buffer"
+            );
+            let start = base.start + offset;
+            ensure!(
+                start.is_multiple_of(16),
+                "view {buffer:?} is not 16-byte aligned"
+            );
+            return Ok(start..base.end);
+        }
+        self.ranges
+            .get(&buffer)
+            .cloned()
+            .with_context(|| format!("no decode arena buffer {buffer:?}"))
+    }
+}
+
+impl DecodeProgram<'_> {
+    /// Model state is zero-initialized. A state slot is a separate saved GDN state and conv
+    /// history; ordinary decode uses slot zero. The caller must budget weights separately.
+    pub fn arena(&self, bound: &BoundDecode<'_>, capacity: u32, state_slots: u32) -> Result<Arena> {
+        use Buffer::{Header, Layer, Output, Scratch};
+        ensure!(
+            capacity > 0 && capacity <= self.plan.model.max_pos && capacity <= i32::MAX as u32,
+            "invalid decode arena capacity {capacity}"
+        );
+        ensure!(
+            state_slots > 0,
+            "decode arena needs at least one recurrent state slot"
+        );
+        let model = &self.plan.model;
+        let cap = u128::from(capacity);
+        let mut sizes = BTreeMap::new();
+        let mut reserve = |buffer, bytes: u128| -> Result<()> {
+            let bytes = u64::try_from(bytes.max(16)).context("decode buffer size overflows")?;
+            sizes
+                .entry(buffer)
+                .and_modify(|size: &mut u64| *size = (*size).max(bytes))
+                .or_insert(bytes);
+            Ok(())
+        };
+        // Header fields are separate aligned views so graph arguments can address them directly.
+        for name in ["position", "token", "remaining", "rng_offset"] {
+            reserve(Header(name), 8)?;
+        }
+        reserve(Scratch("token_history"), cap * 4)?;
+        reserve(Output(Stage::Head, "logits"), u128::from(model.vocab) * 2)?;
+        for item in &self.stages {
+            if let Stage::Qsa { layer } = item.stage {
+                let bytes = cap * u128::from(model.kv_dim());
+                reserve(Layer(layer, "qsa_k"), bytes)?;
+                reserve(Layer(layer, "qsa_v"), bytes)?;
+            }
+        }
+        for launch in &bound.launches {
+            for &arg in &launch.args {
+                if let Some(bytes) = self.arena_bytes_for(launch, arg, cap, state_slots)? {
+                    reserve(arg, bytes)?;
+                }
+            }
+        }
+
+        let mut arena = Arena {
+            ranges: BTreeMap::new(),
+            bytes: 0,
+        };
+        for (buffer, len) in sizes {
+            let start = arena
+                .bytes
+                .checked_next_multiple_of(ALIGNMENT)
+                .context("decode arena alignment overflows")?;
+            let end = start
+                .checked_add(len)
+                .context("decode arena size overflows")?;
+            arena.ranges.insert(buffer, start..end);
+            arena.bytes = end;
+        }
+        for launch in &bound.launches {
+            for &arg in &launch.args {
+                if matches!(arg, Buffer::View(..)) {
+                    arena
+                        .range(arg)
+                        .with_context(|| format!("resolving {} argument", launch.kernel.entry))?;
+                }
+            }
+        }
+        Ok(arena)
+    }
+
+    fn arena_bytes_for(
+        &self,
+        launch: &Launch<'_>,
+        arg: Buffer,
+        cap: u128,
+        slots: u32,
+    ) -> Result<Option<u128>> {
+        use Buffer::{Header, Layer, ModelWeight, Null, Output, Packed, Scratch, View, Weight};
+        let p = self.plan;
+        let m = &p.model;
+        let h = m.hybrid.as_ref().expect("checked hybrid model");
+        let u = u128::from;
+        let hidden = u(m.hidden);
+        let streams = u(h.hc.streams);
+        let indexer = || p.qsa_indexer.as_ref().context("QSA indexer is not planned");
+        let router = || p.moe_router.as_ref().context("MoE router is not planned");
+        let moe = || p.moe_layer.as_ref().context("MoE layer is not planned");
+        let mixed = || {
+            moe()?
+                .mixed
+                .as_ref()
+                .context("fused MoE workspace is not planned")
+        };
+        let size = match arg {
+            Header("temperature" | "seed" | "sample_start") => 8,
+            Weight(..) | ModelWeight(..) | Packed(..) | Null | View(..) | Header(..) => {
+                return Ok(None)
+            }
+            Layer(_, "ple_conv") => {
+                hidden * streams * u(h.ple.conv_kernel - 1) * u(h.ple.ngram_size) * 2
+            }
+            Layer(_, "gdn_conv") => u128::from(h.gdn.conv_state_bytes()) * u(slots),
+            Layer(_, "gdn_state") => u128::from(h.gdn.state_bytes()) * u(slots),
+            Layer(_, "qsa_k" | "qsa_v") => cap * u(m.kv_dim()),
+            Layer(_, "qsa_raw_ring") => u(indexer()?.compress_ratio) * u(indexer()?.head_dim) * 2,
+            Layer(_, "qsa_compressed_keys") => {
+                (cap / u(indexer()?.compress_ratio)).max(1) * u(indexer()?.head_dim) * 2
+            }
+            Output(Stage::Ple { .. }, "embedding") => u(h.ple.embed_dim) * 2,
+            Output(Stage::Ple { .. }, "key") => hidden * streams * 2,
+            Output(Stage::Ple { .. }, "value") => hidden * 2,
+            Output(Stage::Head, "logits") => u(m.vocab) * 2,
+            Output(_, "wide" | "normalized") => hidden * streams * 2,
+            Output(_, "mixed" | "block") => hidden * 2,
+            Output(stage, "down") => {
+                (u(h.hc.lowrank) + if stage == Stage::MixFinal { 0 } else { streams }) * 2
+            }
+            Output(Stage::Gdn { .. }, "projection") => {
+                u(p.gdn
+                    .as_ref()
+                    .context("GDN projection is not planned")?
+                    .in_proj_rows)
+                    * 2
+            }
+            Output(Stage::Gdn { .. }, "attention") => u(h.gdn.value_dim()) * 2,
+            Output(Stage::Qsa { .. }, "projection") => {
+                (u(m.q_dim()) * (1 + u32::from(h.qsa.output_gate)) as u128
+                    + 2 * u(m.kv_dim())
+                    + u(h.qsa.index_qk_dim()))
+                    * 2
+            }
+            Output(Stage::Qsa { .. }, "attention" | "queries") => u(m.q_dim()) * 2,
+            Output(_, "index_queries") => u(indexer()?.heads) * u(indexer()?.head_dim) * 2,
+            Output(_, "selected") => u(indexer()?.width) * 4,
+            Output(_, "expert_ids" | "expert_weights") => u(router()?.topk) * 4,
+            Output(_, "expert_activations") => u(moe()?.slots) * u(moe()?.inter) * 2,
+            Output(_, "shared_gate") => 4,
+            Scratch("sample_partials") => u(launch.kernel.grid[0]) * 12, // Candidate: two f32 and one i32.
+            Scratch("ple_rows") => u(h.ple.embed_dim) * 9 / 16,
+            Scratch("token_history" | "output_tokens") => cap * 4,
+            Scratch("hc_partials") => streams * (u(h.hc.lowrank) + streams) * 4,
+            Scratch("hc_counters") => u(launch.kernel.grid[0]) * 4,
+            Scratch("qsa_scores") => (cap / u(indexer()?.compress_ratio)) * 4,
+            Scratch("qsa_counter" | "router_counter") => 4,
+            Scratch("router_logits") => u(router()?.experts) * 4,
+            Scratch("moe_gate_up_partials") => u128::from(mixed()?.gu_workspace_bytes),
+            Scratch("moe_gate_up_counters") => u128::from(mixed()?.gu_counter_bytes),
+            Scratch("moe_down_partials") => u128::from(mixed()?.dn_workspace_bytes),
+            Scratch("moe_down_counters") => u128::from(mixed()?.dn_counter_bytes),
+            _ => bail!("no size for decode arena buffer {arg:?}"),
+        };
+        Ok(Some(size))
+    }
+}

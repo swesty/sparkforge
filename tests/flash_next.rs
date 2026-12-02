@@ -165,14 +165,30 @@ fn with_indexer(kernels: &[&'static str]) -> Vec<&'static str> {
     kernels[..at].iter().chain(INDEXER.iter()).chain(kernels[at..].iter()).copied().collect()
 }
 
+/// The decode runtime kernels and projections in manifest order around the existing kernels.
+fn with_decode_runtime(kernels: Vec<&'static str>, qsa: bool, packed_ple: bool) -> Vec<&'static str> {
+    let mut out = vec!["argmax_advance", "sample_temperature_partials", "sample_temperature_advance"];
+    if qsa {
+        out.extend(["qsa_qk_norm_rope_kv_append", "qsa_sparse_attention"]);
+    }
+    if packed_ple {
+        out.extend(["ple_ngram_gather", "ple_conv_norm_apply"]);
+    }
+    let at = kernels.iter().position(|k| matches!(*k, "gdn_recurrence" | "qsa_index_prep")).unwrap_or(kernels.len());
+    out.extend_from_slice(&kernels[..at]);
+    out.extend(["gemv_ple_key_proj", "gemv_ple_value_proj", "gemv_lm_head", "embed_gather"]);
+    out.extend_from_slice(&kernels[at..]);
+    out
+}
+
 #[test]
 fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     let p = plan_of(&spec_of(&raw()).unwrap());
     let g = codegen::generate(&p);
     // One manifest entry per op class, except that `router` and `moe_route_topk` are `moe_router`,
-    // `moe_mixed_gate_up` and `moe_mixed_down`, and the QSA indexer op is two kernels.
-    assert_eq!(g.kernels.len(), p.ops.len() + 2);
-    assert_eq!(generated(&g), (with_indexer(&FLASH_NEXT_KERNELS), 17));
+    // `moe_mixed_gate_up` and `moe_mixed_down`, the QSA indexer op is two kernels, and three entries implement sampling.
+    assert_eq!(g.kernels.len(), p.ops.len() + 5);
+    assert_eq!(generated(&g), (with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true), 28));
     let router = g.kernels.iter().find(|k| k.entry == "moe_router").unwrap();
     assert_eq!((router.grid, router.block, router.dyn_smem), ([64, 1, 1], 256, 5120));
     // F9: 10 splits x 10 slots x 10 (gate, up) tile pairs = 125 routed CTAs, then 641 shared warps
@@ -376,19 +392,19 @@ fn op_exists(p: &plan::Plan, n: &str) {
 }
 
 #[test]
-fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_only_its_mixers() {
+fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_mixers_and_io() {
     // MXFP8 experts have no grouped GEMV, so only the mixers, the MXFP8 projections, the router and
     // the indexer are generated (no MoE layer composes without the grouped routed GEMVs).
     let p = plan_of(&spec_of(&mxfp8_experts()).unwrap());
     let want: Vec<&str> = FLASH_NEXT_KERNELS.iter().copied().filter(|e| !e.starts_with("gemv_expert") && !MOE_LAYER_KERNELS.contains(e)).collect();
     assert!(p.moe_layer.is_none());
     let g = codegen::generate(&p);
-    assert_eq!(generated(&g), (with_indexer(&want), 13));
+    assert_eq!(generated(&g), (with_decode_runtime(with_indexer(&want), true, true), 24));
     // The router is generated but no layer composes, so the top-k op stays in the manifest as planned.
     assert!(g.kernels.iter().any(|k| k.entry == "moe_route_topk" && k.status == "planned"), "moe_route_topk is listed as planned");
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
     let p = plan_of(&spec_of(&nothing_generated()).unwrap());
-    assert_eq!(generated(&codegen::generate(&p)), (HC_KERNELS.to_vec(), 3));
+    assert_eq!(generated(&codegen::generate(&p)), (with_decode_runtime(HC_KERNELS.to_vec(), false, false), 10));
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
     assert!(note.contains("the HyperConnection kernels gemv_hc_down_inject, gemv_hc_down_final, gemv_hc_up are generated"), "{note}");
 }
@@ -623,8 +639,8 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     let g = codegen::generate(&p);
     // No GDN projections; the 36 former GDN layers' attention projections have no map entry (BF16,
     // the most common format, keeps the plain name), so the 12 MXFP8 ones carry a format suffix.
-    assert_eq!(generated(&g), (with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
-        "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), 14));
+    assert_eq!(generated(&g), (with_decode_runtime(with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
+        "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), true, true), 25));
     let mut v = raw();
     v["text_config"].as_object_mut().unwrap().remove("layer_types");
     assert!(format!("{:#}", spec_of(&v).unwrap_err()).contains("missing layer_types"));
@@ -720,7 +736,7 @@ fn the_top_level_model_type_identifies_qwen4_exp() {
     v["text_config"].as_object_mut().unwrap().remove("model_type");
     let p = plan_of(&spec_of(&v).unwrap());
     assert!(p.model.hybrid.is_some());
-    assert_eq!(generated(&codegen::generate(&p)).0, with_indexer(&FLASH_NEXT_KERNELS));
+    assert_eq!(generated(&codegen::generate(&p)).0, with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true));
 }
 
 #[test]
@@ -1296,4 +1312,194 @@ fn the_indexer_stays_planned_when_its_select_kernel_does_not_fit_shared_memory()
     let p = plan_of(&spec_of(&v).unwrap());
     assert!(p.qsa_indexer.is_none(), "{:?}", p.qsa_indexer);
     assert!(p.notes.iter().any(|n| n.contains("qsa_index_select needs 4295005204 B")), "{:#?}", p.notes);
+}
+
+#[test]
+fn flash_next_decode_program_orders_the_ple_boundary_and_accounts_for_each_stage() {
+    use sparkforge::engine::program::{DecodeProgram, Stage};
+
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let stages: Vec<_> = program.stages.iter().map(|stage| stage.stage).collect();
+    assert_eq!(&stages[..7], &[
+        Stage::Embed, Stage::MixAttention { layer: 0 }, Stage::Gdn { layer: 0 },
+        Stage::MixMoe { layer: 0 }, Stage::Moe { layer: 0 }, Stage::Ple { layer: 1 },
+        Stage::MixAttention { layer: 1 },
+    ]);
+    assert_eq!(stages.iter().filter(|s| matches!(s, Stage::Gdn { .. })).count(), 36);
+    assert_eq!(stages.iter().filter(|s| matches!(s, Stage::Qsa { .. })).count(), 12);
+    assert_eq!(stages.iter().filter(|s| matches!(s, Stage::Moe { .. })).count(), 48);
+    assert!(stages.ends_with(&[Stage::MixFinal, Stage::Head]));
+    assert!((program.context_free_bytes / 1e9 - 7.34).abs() < 0.0734);
+    let total_gb = (program.context_free_bytes + program.context_read_bytes) / 1e9;
+    assert!((total_gb - plan.budget.decode_bytes_per_token_gb).abs() < 1e-9);
+    assert!(DecodeProgram::build(&plan, 3).is_err());
+
+    let mut invalid = plan.clone();
+    let op = invalid.ops.iter_mut().find(|op| op.name == "gdn_out_proj").unwrap();
+    op.per_token -= 1;
+    assert!(DecodeProgram::build(&invalid, 1).unwrap_err().to_string().contains("gdn_out_proj"));
+}
+
+#[test]
+fn decode_binding_uses_manifest_abi_and_distinct_runtime_buffers() {
+    use sparkforge::engine::binding::Buffer;
+    use sparkforge::engine::program::{DecodeProgram, Stage};
+
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let mut generated = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let bound = program.bind(&generated).unwrap();
+    assert_eq!(bound.launches.len(), 525);
+    let launches = |stage| bound.launches.iter().filter(move |launch| launch.stage == stage);
+    let entries = |stage| launches(stage).map(|launch| launch.kernel.entry.as_str()).collect::<Vec<_>>();
+    assert_eq!(entries(Stage::Gdn { layer: 0 }), [
+        "gemv_gdn_in_proj", "gdn_recurrence", "gemv_gdn_out_proj",
+    ]);
+    assert_eq!(entries(Stage::Qsa { layer: 3 }), [
+        "gemv_qsa_in_proj", "qsa_index_prep", "qsa_index_select",
+        "qsa_qk_norm_rope_kv_append", "qsa_sparse_attention", "gemv_qsa_o_proj",
+    ]);
+    assert_eq!(entries(Stage::Moe { layer: 0 }), [
+        "moe_router", "moe_mixed_gate_up", "moe_mixed_down",
+    ]);
+    let [in_proj, recurrence, _] = launches(Stage::Gdn { layer: 0 }).collect::<Vec<_>>().try_into().unwrap();
+    assert_eq!(in_proj.args[3], recurrence.args[0]);
+    assert_eq!(in_proj.args[5], Buffer::Layer(0, "gdn_conv"));
+    assert_eq!(recurrence.args[4], Buffer::Layer(0, "gdn_state"));
+    assert_eq!(launches(Stage::Gdn { layer: 1 }).nth(1).unwrap().args[4], Buffer::Layer(1, "gdn_state"));
+
+    let after_ple = launches(Stage::MixAttention { layer: 1 }).next().unwrap();
+    assert_eq!(after_ple.args[2], Buffer::Output(Stage::Ple { layer: 1 }, "wide"));
+    assert_eq!(after_ple.args[3], Buffer::Null);
+    let index = launches(Stage::Qsa { layer: 3 }).nth(1).unwrap();
+    assert_eq!(index.args[0], Buffer::View(Stage::Qsa { layer: 3 }, "projection", 26_624));
+    assert_eq!(index.args[5], Buffer::Header("position"));
+    let router = launches(Stage::Moe { layer: 0 }).next().unwrap();
+    assert_eq!(router.args[0].checkpoint_name().as_deref(), Some("layers.0.mlp.gate.weight"));
+
+    assert_eq!(entries(Stage::Ple { layer: 1 }), [
+        "ple_ngram_gather", "gemv_ple_key_proj", "gemv_ple_value_proj", "ple_conv_norm_apply",
+    ]);
+    let gather = launches(Stage::Ple { layer: 1 }).next().unwrap();
+    assert_eq!(gather.args[0], Buffer::Scratch("ple_rows"));
+    assert_eq!(launches(Stage::Embed).next().unwrap().args[3], Buffer::Scratch("token_history"));
+    assert_eq!(bound.launches.last().unwrap().args[2], Buffer::Scratch("output_tokens"));
+    bound.require_complete().unwrap();
+    let sampled = program.bind_with_sampling(&generated, true).unwrap();
+    sampled.require_complete().unwrap();
+    assert_eq!(sampled.launches.len(), bound.launches.len() + 1);
+    let [partials, advance] = &sampled.launches[sampled.launches.len() - 2..] else { unreachable!() };
+    assert_eq!(partials.kernel.entry, "sample_temperature_partials");
+    assert_eq!(advance.kernel.entry, "sample_temperature_advance");
+    assert_eq!(partials.args[3], advance.args[3]);
+    assert_eq!(partials.args[6], advance.args[0]);
+    let arena = program.arena(&sampled, 4, 1).unwrap();
+    let workspace = arena.range(advance.args[0]).unwrap();
+    assert_eq!(workspace.end - workspace.start, 12 * u64::from(GB10.sm_count));
+
+    generated.kernels.iter_mut().find(|k| k.entry == "qsa_index_select").unwrap().args.swap(0, 1);
+    assert!(program.bind(&generated).unwrap_err().to_string().contains("qsa_index_select"));
+}
+
+#[test]
+fn flash_next_arena_covers_launch_views_context_and_recurrent_snapshots() {
+    use sparkforge::engine::{binding::Buffer, program::{DecodeProgram, Stage}};
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let bound = program.bind(&generated).unwrap();
+    let arena = program.arena(&bound, 4096, 5).unwrap();
+    let bytes = |arg| {
+        let range = arena.range(arg).unwrap();
+        assert!(range.end <= arena.bytes());
+        assert_eq!(range.start % 16, 0);
+        range.end - range.start
+    };
+    for launch in &bound.launches {
+        for &arg in &launch.args {
+            if arg.checkpoint_name().is_none() && arg != Buffer::Null {
+                bytes(arg);
+            }
+        }
+    }
+    assert_eq!(bytes(Buffer::Layer(3, "qsa_k")), 4096 * 512);
+    assert_eq!(bytes(Buffer::Layer(3, "qsa_compressed_keys")), 1024 * 128 * 2);
+    assert_eq!(bytes(Buffer::Layer(0, "gdn_state")), 5 * 48 * 128 * 128 * 4);
+    assert_eq!(bytes(Buffer::View(Stage::Qsa { layer: 3 }, "projection", 26_624)), 5 * 128 * 2);
+    assert_eq!(bytes(Buffer::View(Stage::MixAttention { layer: 0 }, "down", 640)), 8);
+    let a = arena.range(Buffer::Layer(0, "gdn_state")).unwrap();
+    let b = arena.range(Buffer::Layer(1, "gdn_state")).unwrap();
+    assert!(a.end <= b.start);
+    assert!(program.arena(&bound, 0, 1).is_err());
+    assert!(program.arena(&bound, 4096, 0).is_err());
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn flash_next_attention_reads_selected_fp8_rows_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_FLASH_NEXT_GENERATE").is_none() {
+        return;
+    }
+    use cudarc::driver::{LaunchConfig, PushKernelArg};
+    use sparkforge::runtime::Engine;
+
+    let spec = spec_of(&raw()).unwrap();
+    let plan = plan_of(&spec);
+    let generated = codegen::generate(&plan);
+    let engine = Engine::load(&generated, "/usr/local/cuda/include").unwrap();
+    let stream = engine.ctx().new_stream().unwrap();
+    let launch = |name| {
+        let k = generated.kernels.iter().find(|k| k.entry == name).unwrap();
+        (engine.func(name).unwrap(), LaunchConfig {
+            grid_dim: (k.grid[0], k.grid[1], k.grid[2]),
+            block_dim: (k.block, 1, 1),
+            shared_mem_bytes: k.dyn_smem,
+        })
+    };
+    let (q_heads, kv_heads, d) = (spec.heads as usize, spec.kv_heads as usize, spec.head_dim as usize);
+    let mut projection = vec![0u16; (2 * q_heads + 2 * kv_heads) * d];
+    for head in 0..q_heads {
+        projection[2 * head * d + d - 1] = 0x3f80; // Query on an unrotated coordinate.
+    }
+    let norm = stream.alloc_zeros::<u16>(d).unwrap();
+    let mut queries = stream.alloc_zeros::<u16>(q_heads * d).unwrap();
+    let mut keys = stream.alloc_zeros::<u8>(3 * kv_heads * d).unwrap();
+    let mut values = stream.alloc_zeros::<u8>(3 * kv_heads * d).unwrap();
+    let mut proj = stream.alloc_zeros::<u16>(projection.len()).unwrap();
+    let mut position = stream.alloc_zeros::<i32>(1).unwrap();
+    let (append, append_cfg) = launch("qsa_qk_norm_rope_kv_append");
+    for (pos, v) in [[0x4000, 0x4080], [0x4200, 0x4200], [0x40c0, 0x4100]].into_iter().enumerate() {
+        for (kv, value) in v.into_iter().enumerate() {
+            // Give the excluded middle row a nonzero key and larger values.
+            projection[(2 * q_heads + kv + 1) * d - 1] = if pos == 1 { 0x3f80 } else { 0 };
+            projection[(2 * q_heads + kv_heads + kv) * d] = value;
+        }
+        stream.memcpy_htod(&projection, &mut proj).unwrap();
+        stream.memcpy_htod(&[pos as i32], &mut position).unwrap();
+        unsafe {
+            stream.launch_builder(append).arg(&proj).arg(&norm).arg(&norm).arg(&position)
+                .arg(&mut queries).arg(&mut keys).arg(&mut values).launch(append_cfg)
+        }.unwrap();
+    }
+    let q = stream.memcpy_dtov(&queries).unwrap();
+    assert_eq!(q[d - 1], 0x4180); // RMS normalization of a single 1 across 256 columns.
+    let stored = stream.memcpy_dtov(&keys).unwrap();
+    assert_eq!(stored[(kv_heads + 1) * d - 1], 0x58); // E4M3 +16 at position 1.
+
+    let mut selected = vec![-1i32; plan.qsa_indexer.as_ref().unwrap().width as usize];
+    selected[..3].copy_from_slice(&[0, 3, 2]); // 3 is past the current causal position.
+    let selected = stream.memcpy_stod(&selected).unwrap();
+    let mut attention = stream.alloc_zeros::<u16>(q_heads * d).unwrap();
+    let (attend, attend_cfg) = launch("qsa_sparse_attention");
+    unsafe {
+        stream.launch_builder(attend).arg(&queries).arg(&proj).arg(&selected).arg(&position)
+            .arg(&keys).arg(&values).arg(&mut attention).launch(attend_cfg)
+    }.unwrap();
+    let got = stream.memcpy_dtov(&attention).unwrap();
+    for (head, row) in got.chunks_exact(d).enumerate() {
+        // Equal selected scores give a mean of 4 or 6 by KV head. The zero gate halves it.
+        assert_eq!(row[0], if head < q_heads / kv_heads { 0x4000 } else { 0x4040 });
+        assert!(row[1..].iter().all(|&x| x == 0));
+    }
 }

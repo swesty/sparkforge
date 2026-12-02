@@ -1,0 +1,505 @@
+//! Flash Next launch templates. Buffer identities are resolved to arena views before capture.
+use super::program::{DecodeProgram, Stage};
+use crate::codegen::{Generated, KernelEntry};
+use crate::plan::MoePath;
+use anyhow::{bail, ensure, Result};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Buffer {
+    /// Weight relative to the checkpoint module for this stage.
+    Weight(Stage, &'static str),
+    /// A model-level checkpoint tensor named by its canonical path.
+    ModelWeight(&'static str),
+    /// Loader-produced stack of projection rows or their scales.
+    Packed(Stage, &'static str),
+    /// State with a distinct allocation for each layer.
+    Layer(u32, &'static str),
+    /// Step-local value. Stage outputs are named by producer; reuse requires liveness analysis.
+    Output(Stage, &'static str),
+    /// Workspace used by one launch at a time.
+    Scratch(&'static str),
+    /// Entry in the device step header.
+    Header(&'static str),
+    /// Byte view into a producer's output.
+    View(Stage, &'static str, u64),
+    Null,
+}
+
+impl Buffer {
+    /// Match a physical weight binding against the canonical names in the hybrid load plan.
+    /// Packed projection names refer to the assembled loader buffers.
+    pub fn checkpoint_name(self) -> Option<String> {
+        let (stage, name) = match self {
+            Self::Weight(stage, name) | Self::Packed(stage, name) => (stage, name),
+            Self::ModelWeight(name) => return Some(name.into()),
+            _ => return None,
+        };
+        let module = match stage {
+            Stage::MixAttention { layer } => format!("layers.{layer}.attn_hyper_connection"),
+            Stage::MixMoe { layer } => format!("layers.{layer}.mlp_hyper_connection"),
+            Stage::MixFinal => "hyper_connection_mixer".into(),
+            Stage::Gdn { layer } => format!("layers.{layer}.linear_attn"),
+            Stage::Qsa { layer } => format!("layers.{layer}.self_attn"),
+            Stage::Moe { layer } => format!("layers.{layer}.mlp"),
+            Stage::Ple { layer } => format!("layers.{layer}.ple"),
+            Stage::Embed | Stage::Head => return Some(name.into()),
+        };
+        Some(format!("{module}.{name}"))
+    }
+}
+
+#[derive(Debug)]
+pub struct Launch<'a> {
+    pub stage: Stage,
+    pub kernel: &'a KernelEntry,
+    /// One device pointer per argument, in manifest order.
+    pub args: Vec<Buffer>,
+}
+
+#[derive(Debug, Default)]
+pub struct BoundDecode<'a> {
+    pub launches: Vec<Launch<'a>>,
+    pub missing: BTreeSet<&'static str>,
+}
+
+impl BoundDecode<'_> {
+    pub fn require_complete(&self) -> Result<()> {
+        ensure!(
+            self.missing.is_empty(),
+            "Flash Next decode needs: {}",
+            self.missing.iter().copied().collect::<Vec<_>>().join(", ")
+        );
+        Ok(())
+    }
+}
+
+impl DecodeProgram<'_> {
+    /// Bind the reference Flash Next kernel paths. Planned kernels are reported separately so
+    /// the partial launch list cannot be mistaken for a complete decode step.
+    pub fn bind<'a>(&self, generated: &'a Generated) -> Result<BoundDecode<'a>> {
+        self.bind_with_sampling(generated, false)
+    }
+
+    /// Select the sampler once when building the graph. Positive temperatures share one schedule.
+    pub fn bind_with_sampling<'a>(
+        &self,
+        generated: &'a Generated,
+        temperature_sampling: bool,
+    ) -> Result<BoundDecode<'a>> {
+        ensure!(
+            generated.arch == self.plan.target.arch,
+            "decode manifest targets {}",
+            generated.arch
+        );
+        let mut entries = BTreeMap::new();
+        for kernel in &generated.kernels {
+            ensure!(
+                entries.insert(kernel.entry.as_str(), kernel).is_none(),
+                "duplicate kernel in decode manifest: {}",
+                kernel.entry
+            );
+        }
+        let mut bound = BoundDecode::default();
+        let mut add = |stage, entry, args: &[(&str, Buffer)]| -> Result<()> {
+            let Some(&kernel) = entries.get(entry).filter(|k| k.status == "generated") else {
+                bound.missing.insert(entry);
+                return Ok(());
+            };
+            ensure!(
+                kernel
+                    .args
+                    .iter()
+                    .copied()
+                    .eq(args.iter().map(|&(name, _)| name)),
+                "{entry} manifest argument order does not match the runtime binding"
+            );
+            bound.launches.push(Launch {
+                stage,
+                kernel,
+                args: args.iter().map(|&(_, buffer)| buffer).collect(),
+            });
+            Ok(())
+        };
+
+        use Buffer::{Header, Layer, Null, Output, Packed, Scratch, View, Weight};
+        let mut state = Output(Stage::Embed, "wide");
+        let mut block = Null;
+        let mut injection = Null;
+        let mut mixed = Null;
+        let hybrid = self
+            .plan
+            .model
+            .hybrid
+            .as_ref()
+            .expect("a decode program has a hybrid plan");
+        let model_level_ple_table = self
+            .plan
+            .model
+            .resolved
+            .as_ref()
+            .is_some_and(|resolved| resolved.table.has("ple_embedding"));
+        for item in &self.stages {
+            let stage = item.stage;
+            let weight = |name| Weight(stage, name);
+            let packed = |name| Packed(stage, name);
+            let output = |name| Output(stage, name);
+            match stage {
+                Stage::Embed => {
+                    add(
+                        stage,
+                        "embed_gather",
+                        &[
+                            ("table", weight("embed_tokens.weight")),
+                            ("token", Header("token")),
+                            ("pos", Header("position")),
+                            ("history", Scratch("token_history")),
+                            ("wide", output("wide")),
+                        ],
+                    )?;
+                }
+                Stage::Ple { layer } => {
+                    // PLE consumes the wide residual after the preceding MLP combine.
+                    let scale = if model_level_ple_table {
+                        Buffer::ModelWeight("ple_embedding.ngram_embedding.weight_scale_2")
+                    } else {
+                        weight("ple_embedding.ngram_embedding.weight_scale_2")
+                    };
+                    add(
+                        stage,
+                        "ple_ngram_gather",
+                        &[
+                            ("rows", Scratch("ple_rows")),
+                            ("global_scale", scale),
+                            ("embedding", output("embedding")),
+                        ],
+                    )?;
+                    add(
+                        stage,
+                        "gemv_ple_key_proj",
+                        &[
+                            ("W", weight("key_proj.weight")),
+                            ("x", output("embedding")),
+                            ("y", output("key")),
+                        ],
+                    )?;
+                    add(
+                        stage,
+                        "gemv_ple_value_proj",
+                        &[
+                            ("W", weight("value_proj.weight")),
+                            ("x", output("embedding")),
+                            ("y", output("value")),
+                        ],
+                    )?;
+                    add(
+                        stage,
+                        "ple_conv_norm_apply",
+                        &[
+                            ("state", state),
+                            ("block", block),
+                            ("injection", injection),
+                            ("key", output("key")),
+                            ("value", output("value")),
+                            ("query_norm", weight("norm_query.weight")),
+                            ("key_norm", weight("norm_key.weight")),
+                            ("conv_norm", weight("norm_conv.weight")),
+                            ("filter", weight("conv1d.weight")),
+                            ("position", Header("position")),
+                            ("history", Layer(layer, "ple_conv")),
+                            ("out", output("wide")),
+                        ],
+                    )?;
+                    state = output("wide");
+                    block = Null;
+                    injection = Null;
+                }
+                Stage::MixAttention { .. } | Stage::MixMoe { .. } | Stage::MixFinal => {
+                    let final_mix = stage == Stage::MixFinal;
+                    let down = if final_mix {
+                        "gemv_hc_down_final"
+                    } else {
+                        "gemv_hc_down_inject"
+                    };
+                    add(
+                        stage,
+                        down,
+                        &[
+                            ("W_down", weight("input_mix_weight_down.weight")),
+                            (
+                                "W_inject",
+                                if final_mix {
+                                    Null
+                                } else {
+                                    weight("block_inject_weight.weight")
+                                },
+                            ),
+                            ("state", state),
+                            ("block_output", block),
+                            ("injection", injection),
+                            ("norm_weight", weight("hc_norm.weight")),
+                            ("state_out", output("wide")),
+                            ("normalized", output("normalized")),
+                            ("y", output("down")),
+                            ("partial", Scratch("hc_partials")),
+                            ("count", Scratch("hc_counters")),
+                        ],
+                    )?;
+                    mixed = output("mixed");
+                    add(
+                        stage,
+                        "gemv_hc_up",
+                        &[
+                            ("W_up", weight("input_mix_weight_up.weight")),
+                            ("down", output("down")),
+                            ("normalized", output("normalized")),
+                            ("out", mixed),
+                        ],
+                    )?;
+                    state = output("wide");
+                    injection = View(stage, "down", u64::from(hybrid.hc.lowrank) * 2);
+                }
+                Stage::Gdn { layer } => {
+                    ensure!(
+                        self.plan.gdn.is_some(),
+                        "GDN layer {layer} has no fused decode plan"
+                    );
+                    add(
+                        stage,
+                        "gemv_gdn_in_proj",
+                        &[
+                            ("W", packed("in_proj.weight")),
+                            ("S", packed("in_proj.weight_scale")),
+                            ("x", mixed),
+                            ("y", output("projection")),
+                            ("conv_w", weight("conv1d.weight")),
+                            ("conv_in", Layer(layer, "gdn_conv")),
+                            ("conv_out", Layer(layer, "gdn_conv")),
+                        ],
+                    )?;
+                    add(
+                        stage,
+                        "gdn_recurrence",
+                        &[
+                            ("in", output("projection")),
+                            ("A_log", weight("A_log")),
+                            ("dt_bias", weight("dt_bias")),
+                            ("norm_w", weight("norm.weight")),
+                            ("state_in", Layer(layer, "gdn_state")),
+                            ("state_out", Layer(layer, "gdn_state")),
+                            ("y", output("attention")),
+                        ],
+                    )?;
+                    block = output("block");
+                    add(
+                        stage,
+                        "gemv_gdn_out_proj",
+                        &[
+                            ("W", weight("out_proj.weight")),
+                            ("S", weight("out_proj.weight_scale")),
+                            ("x", output("attention")),
+                            ("y", block),
+                        ],
+                    )?;
+                }
+                Stage::Qsa { layer } => {
+                    add(
+                        stage,
+                        "gemv_qsa_in_proj",
+                        &[
+                            ("W", packed("in_proj.weight")),
+                            ("S", packed("in_proj.weight_scale")),
+                            ("x", mixed),
+                            ("y", output("projection")),
+                        ],
+                    )?;
+                    let model = &self.plan.model;
+                    let index_offset = (u64::from(model.q_dim())
+                        * (1 + u64::from(hybrid.qsa.output_gate))
+                        + 2 * u64::from(model.kv_dim()))
+                        * 2;
+                    add(
+                        stage,
+                        "qsa_index_prep",
+                        &[
+                            ("idx_qk", View(stage, "projection", index_offset)),
+                            ("q_w", weight("indexer.q_layernorm.weight")),
+                            ("k_w", weight("indexer.k_layernorm.weight")),
+                            ("raw_ring", Layer(layer, "qsa_raw_ring")),
+                            ("comp", Layer(layer, "qsa_compressed_keys")),
+                            ("pos_p", Header("position")),
+                            ("q_out", output("index_queries")),
+                        ],
+                    )?;
+                    add(
+                        stage,
+                        "qsa_index_select",
+                        &[
+                            ("q", output("index_queries")),
+                            ("comp", Layer(layer, "qsa_compressed_keys")),
+                            ("pos_p", Header("position")),
+                            ("scores", Scratch("qsa_scores")),
+                            ("counter", Scratch("qsa_counter")),
+                            ("selected", output("selected")),
+                        ],
+                    )?;
+                    let keys = Layer(layer, "qsa_k");
+                    let values = Layer(layer, "qsa_v");
+                    add(
+                        stage,
+                        "qsa_qk_norm_rope_kv_append",
+                        &[
+                            ("projection", output("projection")),
+                            ("qw", weight("q_norm.weight")),
+                            ("kw", weight("k_norm.weight")),
+                            ("position", Header("position")),
+                            ("q", output("queries")),
+                            ("keys", keys),
+                            ("values", values),
+                        ],
+                    )?;
+                    add(
+                        stage,
+                        "qsa_sparse_attention",
+                        &[
+                            ("q", output("queries")),
+                            ("projection", output("projection")),
+                            ("selected", output("selected")),
+                            ("position", Header("position")),
+                            ("keys", keys),
+                            ("values", values),
+                            ("out", output("attention")),
+                        ],
+                    )?;
+                    block = output("block");
+                    add(
+                        stage,
+                        "gemv_qsa_o_proj",
+                        &[
+                            ("W", weight("o_proj.weight")),
+                            ("S", weight("o_proj.weight_scale")),
+                            ("x", output("attention")),
+                            ("y", block),
+                        ],
+                    )?;
+                }
+                Stage::Moe { .. } => {
+                    let Some(moe) = self.plan.moe_layer.as_ref() else {
+                        bail!("Flash Next decode has no MoE layer plan");
+                    };
+                    ensure!(
+                        moe.path == MoePath::MixedFused,
+                        "Flash Next runtime binding needs the fused mixed MoE path"
+                    );
+                    add(
+                        stage,
+                        "moe_router",
+                        &[
+                            ("W", weight("gate.weight")),
+                            ("x", mixed),
+                            ("logits", Scratch("router_logits")),
+                            ("counter", Scratch("router_counter")),
+                            ("ids", output("expert_ids")),
+                            ("weights", output("expert_weights")),
+                        ],
+                    )?;
+                    add(
+                        stage,
+                        "moe_mixed_gate_up",
+                        &[
+                            ("W", weight("experts.gate_up.weight")),
+                            ("SF", weight("experts.gate_up.scale")),
+                            ("gscale", weight("experts.weight_scale_2")),
+                            ("ids", output("expert_ids")),
+                            ("x", mixed),
+                            ("Ws", packed("shared_gate_up.weight")),
+                            ("Ss", packed("shared_gate_up.weight_scale")),
+                            ("g", weight("shared_expert_gate.weight")),
+                            ("act", output("expert_activations")),
+                            ("sg", output("shared_gate")),
+                            ("partial", Scratch("moe_gate_up_partials")),
+                            ("count", Scratch("moe_gate_up_counters")),
+                        ],
+                    )?;
+                    block = output("block");
+                    add(
+                        stage,
+                        "moe_mixed_down",
+                        &[
+                            ("W", weight("experts.down.weight")),
+                            ("SF", weight("experts.down.scale")),
+                            ("gscale", weight("experts.weight_scale_2")),
+                            ("ids", output("expert_ids")),
+                            ("weights", output("expert_weights")),
+                            ("act", output("expert_activations")),
+                            ("Ws", weight("shared_expert.down_proj.weight")),
+                            ("Ss", weight("shared_expert.down_proj.weight_scale")),
+                            ("sg", output("shared_gate")),
+                            ("out", block),
+                            ("partial", Scratch("moe_down_partials")),
+                            ("count", Scratch("moe_down_counters")),
+                        ],
+                    )?;
+                }
+                Stage::Head => {
+                    let head = if self.plan.model.tie_embeddings {
+                        "embed_tokens.weight"
+                    } else {
+                        "lm_head.weight"
+                    };
+                    add(
+                        stage,
+                        "gemv_lm_head",
+                        &[("W", weight(head)), ("x", mixed), ("y", output("logits"))],
+                    )?;
+                    if temperature_sampling {
+                        let temperature = Header("temperature");
+                        let offset = Header("rng_offset");
+                        let pos = Header("position");
+                        let start = Header("sample_start");
+                        let partials = Scratch("sample_partials");
+                        add(
+                            stage,
+                            "sample_temperature_partials",
+                            &[
+                                ("logits", output("logits")),
+                                ("temperature", temperature),
+                                ("seed", Header("seed")),
+                                ("rng_offset", offset),
+                                ("pos", pos),
+                                ("sample_start", start),
+                                ("partials", partials),
+                            ],
+                        )?;
+                        add(
+                            stage,
+                            "sample_temperature_advance",
+                            &[
+                                ("partials", partials),
+                                ("temperature", temperature),
+                                ("sample_start", start),
+                                ("rng_offset", offset),
+                                ("token", Header("token")),
+                                ("out", Scratch("output_tokens")),
+                                ("pos", pos),
+                            ],
+                        )?;
+                    } else {
+                        add(
+                            stage,
+                            "argmax_advance",
+                            &[
+                                ("logits", output("logits")),
+                                ("token", Header("token")),
+                                ("out", Scratch("output_tokens")),
+                                ("pos", Header("position")),
+                            ],
+                        )?;
+                    }
+                }
+            }
+        }
+
+        Ok(bound)
+    }
+}

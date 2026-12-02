@@ -333,12 +333,12 @@ activations not included). Walking M down each weight tile
   (`kv_lora_rank`, DeepSeek V2/V3); GPTQ/AWQ with per-channel scales (`group_size: -1`); modelopt quant
   algorithms other than NVFP4 and MIXED_PRECISION; any other `quant_method`; hybrid linear-attention models other
   than `qwen4_exp`; partial rotary on dense models. `--format` overrides the quantization check.
-- Mostly planned: Qwen3.8 Flash Next (`qwen4_exp`). `plan` derives its op classes and byte budget. `emit`
-  generates its two NVFP4 routed-expert GEMVs, its six MXFP8 projection GEMVs, its three HyperConnection mixer kernels,
-  its three MoE kernels (`moe_router`, `moe_mixed_gate_up`, `moe_mixed_down`), its two QSA indexer kernels and its Gated DeltaNet
-  recurrence (with the conv1d in `gemv_gdn_in_proj`) and lists every other op as planned, and `verify` checks those seventeen;
-  `verify-weights` refuses it. `weights` checks its checkpoint tensor by tensor, and `load-weights` copies it into
-  GPU memory.
+- Qwen3.8 Flash Next (`qwen4_exp`) has an experimental batch-one text path in `generate`.
+  It runs a CUDA graph per token with a disk-backed PLE gather before each replay. Pass
+  `--temperature 0.8 --seed 42` for reproducible sampling, or omit the seed to draw a new one.
+  The default temperature of 0 selects greedy decoding. Full-checkpoint
+  parity and throughput are pending. `weights` checks the checkpoint tensor by tensor, and
+  `load-weights` copies its weights into GPU memory.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`),
   q/k/v projection bias (Qwen2, `attention_bias: true`).
 - Also ignored today: sliding-window attention (Mistral v0.1) and DeepSeek-style dense-first layers.

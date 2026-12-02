@@ -101,9 +101,8 @@ enum Cmd {
         #[arg(long, default_value_t = 0x5eed)]
         seed: u64,
     },
-    /// Greedy decode of a dense BF16 checkpoint: the prompt in one prefill pass (prefill GEMMs and
-    /// attention, in chunks of the planned prompt length), then one CUDA Graph per step, with
-    /// optional checks against the CPU reference and timings (needs --features cuda on a Spark).
+    /// Text generation on a Spark. Dense BF16 uses batched prefill and supports reference
+    /// checks. Flash Next NVFP4 uses one CUDA graph replay per prompt and decode token.
     #[cfg(feature = "cuda")]
     Generate {
         /// Checkpoint directory containing config.json and the safetensors
@@ -114,6 +113,12 @@ enum Cmd {
         /// Tokens to generate after the prompt
         #[arg(long, default_value_t = 32)]
         steps: usize,
+        /// Flash Next sampling temperature. Zero selects greedy decode.
+        #[arg(long, default_value_t = 0.0, value_parser = parse_temperature)]
+        temperature: f32,
+        /// Flash Next RNG seed for positive temperature. Defaults to a random seed.
+        #[arg(long)]
+        seed: Option<u64>,
         /// Compare the prefill's logits and those of the next N-1 steps with the CPU reference, streamed
         /// from the checkpoint (the reference runs the whole prompt first)
         #[arg(long, default_value_t = 0)]
@@ -141,12 +146,139 @@ const BENCH_STEPS: usize = 32;
 const BENCH_PREFILLS: usize = 3;
 
 #[cfg(feature = "cuda")]
+fn parse_temperature(value: &str) -> std::result::Result<f32, String> {
+    let temperature = value.parse::<f32>().map_err(|e| e.to_string())?;
+    if temperature.is_finite() && temperature >= 0.0 {
+        Ok(temperature)
+    } else {
+        Err("temperature must be finite and nonnegative".into())
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct Sampling {
+    temperature: f32,
+    seed: Option<u64>,
+}
+
+#[cfg(feature = "cuda")]
+fn generate_flash_next(
+    spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, prompt: &[u32], steps: usize,
+    tokenizer: Option<&std::path::Path>, cuda_include: &str, sampling: Sampling,
+) -> Result<()> {
+    use sparkforge::engine::{binding::Buffer, graph::DecodeGraph, memory::DecodeMemory,
+        ple::PleHash, program::DecodeProgram};
+    use sparkforge::load_plan::{PleMode, PleReader};
+    anyhow::ensure!(!prompt.is_empty() && steps > 0, "need a prompt and at least one step");
+    anyhow::ensure!(prompt.iter().all(|&t| t < spec.vocab), "a prompt token is past the vocabulary of {}", spec.vocab);
+    let capacity = u32::try_from(prompt.len().checked_add(steps - 1)
+        .ok_or_else(|| anyhow::anyhow!("Flash Next decode capacity overflows"))?)?;
+    anyhow::ensure!(capacity <= spec.max_pos, "{capacity} positions exceed max_position_embeddings {}", spec.max_pos);
+    let plan = plan::build(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: capacity });
+    let manifest = codegen::generate(&plan);
+    let program = DecodeProgram::from_resolved_plan(&plan)?;
+    let sample = sampling.temperature > 0.0;
+    let bound = program.bind_with_sampling(&manifest, sample)?;
+    bound.require_complete()?;
+    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, PleMode::Disk, capacity, 1)?;
+    let table = &memory.weights().ple_table;
+    let hash = PleHash::new(spec, checkpoint, table)?;
+    let mut reader = PleReader::new(PleReader::MAX_DEPTH)?;
+    let (row_count, row_bytes) = table.gather_size(1)?;
+    let mut rows = Vec::with_capacity(row_count);
+    let mut packed = vec![0; usize::try_from(row_bytes)?];
+    let decoder = tokenizer.map(sparkforge::tokenizer::Decoder::from_file).transpose()?;
+
+    let seed = if sample {
+        use std::io::Read;
+        Some(match sampling.seed {
+            Some(seed) => seed,
+            None => {
+                let mut bytes = [0; 8];
+                std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                u64::from_le_bytes(bytes)
+            }
+        })
+    } else {
+        None
+    };
+    let admission = memory.admit()?;
+    let engine = sparkforge::runtime::Engine::load(&manifest, cuda_include)?;
+    let stream = engine.ctx().new_stream()?;
+    let device = memory.allocate(&stream, checkpoint, &admission)?;
+    drop(admission);
+    // The binder and arena use the same manifest, exact checkpoint, and address layout.
+    let mut graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device)? };
+    graph.write_header("position", &0u32.to_le_bytes())?;
+    if let Some(seed) = seed {
+        // The arena initializes the RNG offset to zero. Forced prompt replays leave it there.
+        graph.write_header("temperature", &f64::from(sampling.temperature).to_le_bytes())?;
+        graph.write_header("seed", &seed.to_le_bytes())?;
+        graph.write_header("sample_start", &u32::try_from(prompt.len() - 1)?.to_le_bytes())?;
+        println!("temperature: {}, seed: {seed}", sampling.temperature);
+    }
+    let mut step = |graph: &mut DecodeGraph<'_>, history: &[u32], forced: Option<u32>| -> Result<()> {
+        if let Some(token) = forced {
+            graph.write_header("token", &token.to_le_bytes())?;
+        }
+        hash.rows(history, &mut rows)?;
+        reader.gather(table, checkpoint, &rows, &mut packed)?;
+        graph.write_ple_rows(&packed)?;
+        // Position starts at zero and exactly one replay runs for each checked input position.
+        // The token is either validated above or produced by the vocabulary-bounded sampler.
+        unsafe { graph.replay() }?;
+        Ok(())
+    };
+    if let Some(decoder) = &decoder {
+        println!("prompt ({} tokens): {:?}", prompt.len(), decoder.decode(prompt));
+    }
+    let t0 = std::time::Instant::now();
+    for (i, &token) in prompt.iter().enumerate() {
+        step(&mut graph, &prompt[..=i], Some(token))?;
+    }
+    // Disk-backed PLE needs the next token on the host.
+    let read_token = |graph: &mut DecodeGraph<'_>| -> Result<u32> {
+        let bytes = graph.read(Buffer::Header("token"))?;
+        Ok(u32::from_le_bytes(bytes[..4].try_into()?))
+    };
+    let first = read_token(&mut graph)?;
+    let ttft = t0.elapsed().as_secs_f64();
+    let decode_start = std::time::Instant::now();
+    let mut history = prompt.to_vec();
+    let mut output = vec![first];
+    for _ in 1..steps {
+        let current = *output.last().expect("there is a first token");
+        history.push(current);
+        step(&mut graph, &history, None)?;
+        output.push(read_token(&mut graph)?);
+    }
+    let duration = decode_start.elapsed().as_secs_f64();
+    println!("Flash Next: {:.1} ms to first token ({} prompt tokens, token-by-token)",
+        ttft * 1e3, prompt.len());
+    if steps > 1 {
+        println!("decode: {:.2} tok/s ({} replays, {:.2} tok/s planner ceiling)",
+            (steps - 1) as f64 / duration, steps - 1, plan.budget.decode_tok_s_ceiling);
+    }
+    println!("output ids: {output:?}");
+    if let Some(decoder) = &decoder {
+        println!("output: {:?}", decoder.decode(&output));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], cuda_include: &str) -> Result<()> {
+fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], cuda_include: &str, sampling: Sampling) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
     let (spec, ck) = open_checkpoint(dir)?;
+    if spec.hybrid.is_some() {
+        anyhow::ensure!(check == 0 && bench_ctx.is_empty() && bench_prefill.is_empty(),
+            "Flash Next generation currently supports text decode without reference checks or benchmark sweeps");
+        return generate_flash_next(&spec, &ck, prompt, steps, tokenizer, cuda_include, sampling);
+    }
+    anyhow::ensure!(sampling.temperature == 0.0, "temperature sampling requires a Flash Next checkpoint");
     sparkforge::reference::require_dense(&spec)?;
     let p = checkpoint_plan(&spec);
     let m = &p.model;
@@ -528,8 +660,8 @@ fn main() -> Result<()> {
             drop(admission);
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, check, tokenizer, bench_ctx, bench_prefill, cuda_include } => {
-            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include)?;
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include } => {
+            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed })?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, seed } => {

@@ -50,6 +50,24 @@ pub fn rope(x: &[u16], pos: usize, inv: &[f32]) -> Vec<u16> {
     out
 }
 
+/// One head of `qsa_qk_norm_rope_kv_append`: Gemma RMSNorm with weight `w` rounded to bf16, then
+/// NeoX half-split RoPE on the leading `2 * inv.len()` dimensions at `pos`, rounded the way the
+/// kernel rounds: sin and cos to bf16, each product to bf16, their sum to bf16. (The products of two
+/// bf16 values are exact in f32, so only the sums and the norm can round differently on the GPU.)
+pub fn qk_norm_rope(x: &[u16], w: &[u16], eps: f64, pos: usize, inv: &[f32]) -> Vec<u16> {
+    let bf = |v: f64| bf2f(f64_to_bf16(v)) as f64;
+    let xs: Vec<f64> = x.iter().map(|&v| bf2f(v) as f64).collect();
+    let normed: Vec<f64> = gemma_rmsnorm(&xs, w, eps).iter().map(|&v| bf2f(v) as f64).collect();
+    let half = inv.len();
+    let mut out: Vec<u16> = normed.iter().map(|&v| f64_to_bf16(v)).collect();
+    for d in 0..2 * half {
+        let (s, c) = ((pos as f32 * inv[d % half]) as f64).sin_cos();
+        let opposite = if d < half { -normed[d + half] } else { normed[d - half] };
+        out[d] = f64_to_bf16(bf(normed[d] * bf(c)) + bf(opposite * bf(s)));
+    }
+    out
+}
+
 /// The rotated index query of one row: `heads` heads of `head_dim` from `idx_q`, each normalized
 /// with the shared weight `q_w` and rotated at `pos`.
 pub fn prepare_query(idx_q: &[u16], head_dim: usize, q_w: &[u16], eps: f64, pos: usize, inv: &[f32]) -> Vec<u16> {
@@ -119,5 +137,39 @@ pub fn select(scores: &[f32], pos: usize, compress_ratio: usize, group_budget: u
     let tail_start = (pos + 1) / compress_ratio * compress_ratio;
     out.extend((tail_start..=pos).map(|t| t as i32));
     out.resize(width, -1);
+    out
+}
+
+/// f64 reference of the gated sparse attention for one decode row (`qsa_sparse_attention`).
+///
+/// `q` is `[q_heads][d]` bf16. `projection` holds each query head's rows at `2 * head` (unused
+/// here) and `2 * head + 1` (the output gate), `d` bf16 values each. `keys` and `values` are E4M3
+/// rows `[position][kv_heads][d]`. The selected positions end at the first -1; a position past
+/// `pos` is skipped. Each query head uses KV head `head / (q_heads / kv_heads)`, scores
+/// `q . k / sqrt(d)`, takes the softmax-weighted mean of the values, and multiplies it by
+/// `sigmoid(gate)`. No selected causal position gives zeros. Returns `[q_heads][d]`, unrounded.
+#[allow(clippy::too_many_arguments)]
+pub fn sparse_attention(q: &[u16], projection: &[u16], selected: &[i32], pos: usize, keys: &[u8], values: &[u8],
+    q_heads: usize, kv_heads: usize, d: usize) -> Vec<f64> {
+    let e4m3 = crate::fp4::e4m3;
+    let scale = 1.0 / (d as f64).sqrt();
+    let live: Vec<usize> = selected.iter().take_while(|&&k| k >= 0).map(|&k| k as usize).filter(|&k| k <= pos).collect();
+    let mut out = vec![0f64; q_heads * d];
+    for head in 0..q_heads {
+        let kv = head / (q_heads / kv_heads);
+        let qh: Vec<f64> = q[head * d..(head + 1) * d].iter().map(|&x| bf2f(x) as f64).collect();
+        let row = |key: usize| ((key * kv_heads + kv) * d)..((key * kv_heads + kv + 1) * d);
+        let scores: Vec<f64> = live.iter()
+            .map(|&k| keys[row(k)].iter().zip(&qh).map(|(&b, &x)| x * e4m3(b)).sum::<f64>() * scale)
+            .collect();
+        let Some(top) = scores.iter().copied().reduce(f64::max) else { continue };
+        let weights: Vec<f64> = scores.iter().map(|&s| (s - top).exp()).collect();
+        let denom: f64 = weights.iter().sum();
+        for c in 0..d {
+            let mean = live.iter().zip(&weights).map(|(&k, &w)| w * e4m3(values[row(k)][c])).sum::<f64>() / denom;
+            let gate = bf2f(projection[(2 * head + 1) * d + c]) as f64;
+            out[head * d + c] = mean / (1.0 + (-gate).exp());
+        }
+    }
     out
 }

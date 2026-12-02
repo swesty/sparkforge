@@ -236,6 +236,8 @@ pub struct HyperConnection {
 #[derive(Debug, Clone, Serialize)]
 pub struct Ple {
     pub layer_ids: Vec<u32>,
+    #[serde(skip)]
+    pub eos_token: Option<u32>,
     pub embed_dim: u32,
     pub conv_kernel: u32,
     pub ngram_size: u32,
@@ -416,11 +418,12 @@ fn text_config(v: serde_json::Value) -> Result<(serde_json::Value, Option<serde_
             Some(_) => bail!("config.json declares different {k} values at the top level and in text_config"),
         }
     }
-    // The family discriminator: the nested one is more specific (`qwen4_exp_text` under
-    // `qwen4_exp`), so the top level only fills a missing or null nested value.
-    if let Some(mt) = top.remove("model_type").filter(|x| !x.is_null()) {
-        if text.get("model_type").is_none_or(|x| x.is_null()) {
-            text.insert("model_type".into(), mt);
+    // The nested text config owns the model family and the text EOS used for PLE padding.
+    for k in ["model_type", "eos_token_id"] {
+        if text.get(k).is_none_or(|x| x.is_null()) {
+            if let Some(value) = top.remove(k).filter(|x| !x.is_null()) {
+                text.insert(k.into(), value);
+            }
         }
     }
     Ok((serde_json::Value::Object(text), quant_conflict))
@@ -477,6 +480,9 @@ fn parse_hybrid(r: &RawConfig, body: &serde_json::Value, head_dim: u32, partial_
         "mrope_section {sections:?} covers {} dims, but partial_rotary_factor {factor} rotates {rotary} of {head_dim}", 2 * sections.iter().sum::<u32>());
     let ple = Ple {
         layer_ids: need(h.ple_layer_ids, "ple_layer_ids")?,
+        eos_token: body.get("eos_token_id")
+            .and_then(|value| value.as_array().and_then(|list| list.first()).unwrap_or(value).as_u64())
+            .and_then(|id| u32::try_from(id).ok()),
         embed_dim: dim(h.ple_embed_dim, "ple_embed_dim")?,
         conv_kernel: dim(h.ple_conv_kernel_size, "ple_conv_kernel_size")?,
         ngram_size: dim(h.ngram_size, "ngram_size")?,
