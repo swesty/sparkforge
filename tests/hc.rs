@@ -123,7 +123,7 @@ fn down_kernels_exist_at_ranks_the_up_kernel_cannot_take_and_fit_one_row_per_cta
     let p = with("hidden_size", 65536);
     assert!(!has(&p, "hc_down_inject") && !has(&p, "hc_down_final"));
     let p = with("hidden_size", 8448); // 1056 threads
-    assert!(!has(&p, "hc_down_inject") && !has(&p, "hc_down_final"));
+    assert!(!has(&p, "hc_down_inject") && !has(&p, "hc_down_final") && has(&p, "hc_up"), "hidden 8448: only the downs stay planned");
     let p = with("hidden_size", 8192); // 1024 threads
     assert!(has(&p, "hc_down_inject") && has(&p, "hc_down_final"));
 }
