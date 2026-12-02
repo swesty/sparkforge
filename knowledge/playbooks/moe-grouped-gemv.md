@@ -99,9 +99,11 @@ CTAs with 3 K splits, 8 warps each (measured: baseline run output; code: `plan_m
 
 ## Published, not yet tried on GB10
 
-Looked up 2026-12-02; each PR's title, date and quoted numbers were read from the PR itself that day. Numbers are the
-authors'. **No published MoE decode kernel found is tuned or measured for GB10**: the fastest SM12x ones are gated to
-compute capability 12.0 and tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before trusting it.
+Looked up 2026-12-02; each PR's title, date and quoted numbers were read from the PR itself that day, and TensorFold's
+kernels from its source at `202e7e26a` with their commit messages. Numbers are the
+authors'. **Of the published MoE decode kernels found, only TensorFold's NVFP4 expert kernel reports GB10 measurements
+of its own changes.** The fastest FlashInfer SM12x kernels are gated to compute capability 12.0 and tuned for the RTX PRO
+6000's 188 SMs. Re-derive any of them for 48 SMs before trusting it.
 
 | technique | source, license, date | reported result | what it would test here |
 |---|---|---|---|
@@ -111,6 +113,10 @@ compute capability 12.0 and tuned for the RTX PRO 6000's 188 SMs. Re-derive any 
 | Two kernels: gate/up with SwiGLU and no sort or gather, then down with an FP32 top-k weighted reduction | FlashInfer PR #4310, Apache-2.0, open since 2026-08-01 | RTX PRO 6000: 2.17× over CUTLASS at M = 1 | Nothing new: the same split as sparkforge's `Bf16Fused` and F9 layers (code: `MoePath` in `src/plan.rs`) |
 | Few-row grouped GEMM for 2–8 tokens with an expert/entry table built in shared memory, fused with activation quantisation | llama.cpp PR #32065, MIT, merged 2026-11-17 | On GB10 by its authors: the few-row path pays from 2 tokens; Qwen3.6-35B-A3B 1.03–1.10× at 2–8 tokens | The M = 2..5 grouped GEMV (SHA-979): read each distinct expert once for every token row that picked it |
 | Overlap the routing front end with weight streaming, for example an L2 prefetch of the first experts' weights | lab:REPORT.md §13.11 (2026-11-19), proposed for b12x prefill, not built | – | Whether `moe_mixed_down` can prefetch its experts' tiles once `ids` is known (see open questions) |
+| Expert-major plan built on the GPU (`items` = expert, first row, count; `members` = the rows), then one warp per 32 output columns of one expert over the whole K, with `mma.sync m16n8k16`: up to 16 token rows as the A operand, FP4 pairs converted to BF16 as the B operand, the E4M3 block scale applied to each MMA output. No split-K | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `zig/kernels/cuda/nvfp4_experts.cu`, `experts.cuh` | No isolated number published; the same kernel serves 1 to 16 rows | The M = 2..5 verify step (SHA-979): one code path from M = 1 up, each distinct expert read once per window. At M = 1 it wastes 15 of 16 MMA rows, which is free if the kernel stays bandwidth-bound (unverified on GB10) |
+| Equal waves, plus two warps per unit (16 columns each) when every half unit fits the grid, so a one-row plan (Flash Next's 11 items) streams with twice the warps | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `nvfp4_expert_waves` and the half-unit form in `nvfp4_experts.cu`, commit `0afe9dd51`, 2026-10-28 | On GB10 by its authors: gate/up −6% at one row, −11% at four, −2% at five and eight; down −1.5% at four and five. Tokens unchanged | SHA-804's wave tails (`moe_mixed_gate_up` 1.43 waves, `moe_mixed_down` 2.45). Our kernels split K with a last-arrival merge, so the dealing must keep each tile's split order |
+| Two weight stages in registers (16-byte non-coherent loads, refilled right after each is summed) instead of a shared-memory ring on sm_121 | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `nvfp4_experts.cu`, commit `5c592f40f`, 2026-11-19 | On GB10 by its authors: the shared ring halved resident blocks and cost 1.8%; the register ring was level | More bytes in flight per warp at the same occupancy; relevant while `moe_mixed_gate_up` is held to 3 CTAs per SM by 80 registers |
+| Router GEMV rewritten in CUDA in a vLLM kit for DeepSeek-V4.1 | jayleaton/deepseek-v41-tensorfold-spark (Apache-2.0), read in the 2026-11-18 TensorFold study | +4–7% decode | Our `moe_router` runs at 59% of peak with 23% occupancy (SHA-942) |
 
 ## Open questions
 
