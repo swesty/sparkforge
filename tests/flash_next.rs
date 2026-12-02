@@ -1630,6 +1630,31 @@ fn a_commented_out_wait_gets_no_programmatic_edge() {
 }
 
 #[test]
+fn a_wait_some_threads_skip_gets_no_programmatic_edge() {
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    let src = &generated.files.iter().find(|(name, _)| name == "model.cu").unwrap().1;
+    let entry = "gemv_gdn_out_proj";
+    let body = codegen::kernel_body(src, entry).unwrap();
+    let wait = body.as_ptr() as usize - src.as_ptr() as usize + codegen::first_wait(body).unwrap();
+    let call = "pdl_entry();";
+    for skipped in ["if (threadIdx.x == 0) { pdl_entry(); }", "if (threadIdx.x == 0) pdl_entry();", "if (blockIdx.x > 9999) return; pdl_entry();"] {
+        let edited = format!("{}{skipped}{}", &src[..wait], &src[wait + call.len()..]);
+        assert!(!codegen::pdl_kernels(&edited, &generated.kernels).iter().any(|e| e == entry), "{skipped} still listed");
+        assert_eq!(wait_order(&edited, entry), Err(format!("{entry} never waits")), "{skipped}");
+    }
+}
+
+#[test]
+fn a_commented_out_definition_does_not_stand_for_the_live_kernel() {
+    let live = "extern \"C\" __global__ void\nk(const bf16* W, bf16* y) {\n  y[0] = W[0];\n}\n";
+    let src = format!("/*\nextern \"C\" __global__ void\nk(const bf16* W, bf16* y) {{\n  pdl_entry();\n}}\n*/\n{live}");
+    assert_eq!(codegen::kernel_body(&src, "k"), Some("{\n  y[0] = W[0];\n}"));
+    let kernels = vec![codegen::KernelEntry { entry: "k".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32, dyn_smem: 0, status: "generated", args: vec!["W", "y"] }];
+    assert!(codegen::pdl_kernels(&src, &kernels).is_empty());
+}
+
+#[test]
 fn strip_comments_blanks_comments_and_keeps_offsets() {
     let code = "a(); // b();\nc(); /* d();\n e(); */ f();";
     let stripped = codegen::strip_comments(code);

@@ -31,12 +31,15 @@ pub struct Generated {
 /// The body of the generated kernel `entry` in `src`, from the brace after its signature to the
 /// matching one. Kernel names start the line after their `__global__` declaration.
 pub fn kernel_body<'a>(src: &'a str, entry: &str) -> Option<&'a str> {
+    // Declarations and braces are matched on the comment-free text, whose offsets are those of `src`,
+    // so a commented-out definition is never taken for the live one.
+    let code = strip_comments(src);
     let name = format!("\n{entry}(");
-    let at = src.match_indices(&name).map(|(i, _)| i)
-        .find(|&i| src[..i].rsplit('\n').next().is_some_and(|line| line.contains("__global__")))?;
-    let open = at + src[at..].find('{')?;
+    let at = code.match_indices(&name).map(|(i, _)| i)
+        .find(|&i| code[..i].rsplit('\n').next().is_some_and(|line| line.contains("__global__")))?;
+    let open = at + code[at..].find('{')?;
     let mut depth = 0usize;
-    for (i, c) in src[open..].char_indices() {
+    for (i, c) in code[open..].char_indices() {
         match c {
             '{' => depth += 1,
             '}' => {
@@ -78,11 +81,26 @@ pub fn strip_comments(code: &str) -> String {
     String::from_utf8(out).expect("blanking whole comments keeps UTF-8 valid")
 }
 
-/// The offset in a kernel body of its first executable wait, `pdl_entry();` or `pdl_wait();`.
-/// A call inside a comment does not count.
+/// The offset in a kernel body of its first wait that every thread reaches: `pdl_entry();` or
+/// `pdl_wait();` as a statement directly inside the body's braces, after a `;`, `{` or `}`, with no
+/// `return` before it. A call inside a comment, a nested block or an unbraced `if` does not count.
 pub fn first_wait(body: &str) -> Option<usize> {
     let code = strip_comments(body);
-    [code.find("pdl_entry();"), code.find("pdl_wait();")].into_iter().flatten().min()
+    let mut depth = 0usize;
+    for (i, c) in code.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            'p' if depth == 1 && (code[i..].starts_with("pdl_entry();") || code[i..].starts_with("pdl_wait();")) => {
+                let before = code[..i].trim_end();
+                let statement = before.ends_with([';', '{', '}']);
+                let returns = before.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "return");
+                return (statement && !returns).then_some(i);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The generated kernels whose body executes `pdl_entry()` or `pdl_wait()`, taken from the source so
