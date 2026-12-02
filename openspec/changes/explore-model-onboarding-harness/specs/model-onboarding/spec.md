@@ -1,0 +1,483 @@
+# Spec Delta
+
+## Purpose
+
+Brings a new model into sparkforge with a bounded loop of coding agents: an oracle records the reference once, agents write only what the planner can't plan, and a fixed judge keeps a change only when it is correct and no slower, measuring candidate code that it runs in a separate GPU container.
+
+## ADDED Requirements
+
+### Requirement: An onboard run ends with a report whatever the outcome
+
+`sparkforge onboard <checkpoint> --config <harness.toml>` SHALL run one bounded run and stop when the engine is accepted and meets the speed bar, or when any limit in the config is reached. Either way it SHALL write `report.md` in the run directory. It SHALL exit zero only when the speed bar was met, or, when the run has no comparable speed bar, when an engine was accepted.
+
+#### Scenario: Speed bar met
+- **WHEN** an accepted engine decodes at least as fast as the speed bar at every configured context
+- **THEN** the run stops, writes the report and exits zero
+
+#### Scenario: Token limit reached first
+- **WHEN** the token limit is reached before any engine is accepted
+- **THEN** the run stops the agents, writes a report saying no engine was accepted, and exits non-zero
+
+#### Scenario: No comparable bar
+- **WHEN** a run has no speed bar, an engine was accepted, and the wall-clock limit ends the run
+- **THEN** it writes the report and exits zero
+
+### Requirement: Run parameters come from one file
+
+`harness.toml` SHALL hold every run parameter: coding endpoint, model, output cap field, and tokenizer or prompt overhead allowance per role, wall-clock, token, dollar and GPU-time limits, each configured model's prices, parallel agents, acceptance tolerances, speed bar (or `"none"`), baseline retries, bench contexts, sandbox backend and registry use.
+
+#### Scenario: Exact input counts
+- **WHEN** `harness.toml` names a tokenizer for the implementer's model
+- **THEN** the proxy counts that role's input tokens with it instead of estimating
+
+### Requirement: Run parameters are checked before any work
+
+An unknown key, a missing coding endpoint or limit, a model with neither a tokenizer nor a prompt overhead allowance, or a dollar limit with any configured model lacking an input or output price, MUST stop the run before the oracle starts, naming the key or model.
+
+#### Scenario: Misspelled key
+- **WHEN** `harness.toml` contains `wallclock_limit` instead of `wall_clock_limit`
+- **THEN** the run exits before the oracle starts, naming `wallclock_limit`
+
+#### Scenario: No limit at all
+- **WHEN** neither a token nor a dollar limit is set
+- **THEN** the run refuses to start, since nothing would bound the agents' spending
+
+#### Scenario: Dollar limit without prices
+- **WHEN** only a dollar limit is set and the implementer's model has no output-token price
+- **THEN** the run exits before the oracle starts, naming that model and the missing price
+
+### Requirement: The oracle records the reference before any agent starts
+
+Before the first agent starts, the oracle SHALL load the checkpoint in HF transformers and save, teacher-forced on a fixed prompt set and a separate held-out prompt set, the activations at every layer boundary and the final logits, with a checksum of each file. For each bench context it SHALL also save one timed sequence per configured repeat and the reference top-1 token and logprob at every timed position. A run SHALL NOT start agents without a complete oracle.
+
+#### Scenario: Oracle output
+- **WHEN** the oracle finishes for a model
+- **THEN** the run directory holds per-layer activations and logits for both prompt sets, the timed-position references for each bench context, and a manifest of their checksums
+
+#### Scenario: Architecture HF transformers can't load
+- **WHEN** HF transformers can't load the checkpoint
+- **THEN** the run stops before any agent starts and the report says no reference was available
+
+### Requirement: Held-out references are visible only to the judge
+
+The held-out prompts, their activations and logits, and the timed-position references SHALL be kept in a judge-only directory. That directory SHALL NOT be mounted in the agent sandbox or the candidate container. The judge SHALL pass held-out tokens to a candidate only over the step pipe, and SHALL give agents only the aggregate metrics and step times in its JSON result.
+
+#### Scenario: Agent looks for held-out files
+- **WHEN** an agent lists or opens paths in its sandbox
+- **THEN** it can read the fixed-set oracle files, and no held-out prompt or reference exists anywhere it can reach
+
+#### Scenario: Candidate looks for held-out files
+- **WHEN** candidate code searches its container's filesystem
+- **THEN** no held-out reference exists there
+
+### Requirement: The oracle measures its own noise floor
+
+The correctness gate's limits are multiples of the reference's noise floor, so the oracle SHALL also run the reference twice in ways that differ only in kernel rounding and record the per-layer error, top-1 agreement and logprob differences between the two as that model's floor.
+
+#### Scenario: Floor recorded
+- **WHEN** the oracle finishes
+- **THEN** the run directory holds the model's noise floor, and the judge's limits for that run are computed from it
+
+#### Scenario: Identical runs
+- **WHEN** the two reference runs give bit-identical outputs, so the floor would be zero
+- **THEN** the oracle reports that it couldn't measure a floor and the run stops before any agent starts
+
+### Requirement: The oracle runs no remote modelling code on the host
+
+The oracle SHALL load weights from safetensors only. A checkpoint that needs remote modelling code (`auto_map` or `trust_remote_code`) SHALL be refused unless `harness.toml` allows it, and when allowed, that code SHALL run in a container with no network and no credentials.
+
+#### Scenario: Remote code not allowed
+- **WHEN** a checkpoint's config has an `auto_map` and `harness.toml` doesn't allow remote code
+- **THEN** the run stops before the oracle loads anything, naming the `auto_map` entry
+
+### Requirement: The speed bar is vLLM on the same GPU when vLLM runs the model
+
+When vLLM supports the model, the oracle SHALL measure vLLM's single-stream greedy decode on the same GPU at each bench context, prefilled with a held-out prefix of that length, and that SHALL be the speed bar unless `harness.toml` sets another. The report SHALL say which bar was used.
+
+#### Scenario: vLLM profile kept
+- **WHEN** vLLM runs the model
+- **THEN** the oracle also keeps an Nsight Systems profile of its decode in the run directory
+
+### Requirement: The bar and the candidates decode the same tokens
+
+For each timed vLLM step, the oracle SHALL save its position and the token it consumed, the first being the token the prefill produced, plus the token the last step produced. The judge SHALL prefill every candidate and incumbent with the same held-out prefix and force, at each saved position, the token vLLM consumed there. When vLLM doesn't supply the bar, the consumed tokens SHALL be the held-out text's own next tokens.
+
+#### Scenario: Identical tokens
+- **WHEN** vLLM's prefill of a 4,096-token prefix produces token A, and its first timed step consumes A at position 4096 and emits B
+- **THEN** the candidate's cache holds the same 4,096 prefix tokens, its first timed step consumes A at position 4096, and its second consumes B at 4097
+
+### Requirement: No timed sequence is seen twice in an attempt
+
+The oracle SHALL record a different timed sequence for each configured repeat at each context, each from its own held-out prefix. Within an attempt, the judge SHALL give each engine each sequence once, in a fresh `--serve-steps` process. Nothing a candidate container writes SHALL outlive its attempt.
+
+#### Scenario: Replaying saved replies
+- **WHEN** a test candidate saves its replies to its writable directory and returns saved replies whenever a sequence repeats
+- **THEN** no sequence repeats within the attempt, the candidate computes every timed step, and its saved replies are gone with its container
+
+### Requirement: vLLM support is decided from its model registry
+
+Before loading anything, the oracle SHALL check whether vLLM's model registry has an implementation for the config's `architectures`. When it has one, `harness.toml` sets no bar, and vLLM still fails, the oracle SHALL retry the configured number of times and then stop the run before any agent starts. When `harness.toml` sets a bar or `"none"`, a vLLM failure SHALL only be noted in the report.
+
+#### Scenario: Transient out-of-memory
+- **WHEN** the architecture is in vLLM's registry and every attempt to load it runs out of memory
+- **THEN** the run stops before any agent starts, the report names the baseline failure, and the run exits non-zero
+
+#### Scenario: Explicitly no bar
+- **WHEN** the same failure happens with `speed_bar = "none"` in `harness.toml`
+- **THEN** the run continues with no speed bar
+
+#### Scenario: Custom bar while vLLM fails
+- **WHEN** the same failure happens with a bar of 30 tok/s in `harness.toml`
+- **THEN** the run continues, judges against 30 tok/s on the held-out text's own tokens, and the report notes the vLLM failure
+
+### Requirement: Without vLLM support there is no comparable speed bar
+
+When vLLM's registry has no implementation for the model and `harness.toml` sets no bar, or when it sets the bar to `"none"`, the run SHALL have no speed bar. The report SHALL say so and MAY give tok/s against the planner's byte ceiling for information, but the ceiling SHALL NOT be used as the bar, since it leaves out launch gaps and other overhead.
+
+#### Scenario: Architecture vLLM doesn't implement
+- **WHEN** the config's architecture is not in vLLM's registry and `harness.toml` sets no bar
+- **THEN** the run has no speed bar, keeps improving the accepted engine until a limit, and the report says no comparable bar was available
+
+### Requirement: An explicit speed bar holds whatever vLLM supports
+
+A speed bar set in `harness.toml` SHALL be the run's bar whether or not vLLM's registry implements the model.
+
+#### Scenario: Custom bar on an architecture vLLM doesn't implement
+- **WHEN** `harness.toml` sets a bar of 30 tok/s, the architecture is not in vLLM's registry, and the wall-clock limit ends a run whose accepted engine reaches 20 tok/s
+- **THEN** the report names the 30 tok/s bar as missed and the run exits non-zero
+
+### Requirement: Agents have no GPU, no credentials and no network but the proxy
+
+Agents SHALL run in a sandbox with no GPU device, no credentials in the environment or filesystem, and no network route except the local budget proxy. The fixed-set oracle files and the knowledge pack SHALL be mounted read-only. No other oracle file SHALL be mounted.
+
+#### Scenario: Outbound request
+- **WHEN** an agent tries to reach any address other than the proxy
+- **THEN** the connection fails
+
+#### Scenario: Writing the oracle
+- **WHEN** an agent tries to write to a fixed-set oracle file
+- **THEN** the write fails
+
+### Requirement: The budget proxy holds the key and enforces the spending limit
+
+The proxy SHALL hold the coding endpoint's key, forward each role's chat-completion requests to the model configured for it, and record the token usage of every response. It SHALL refuse unsent any other route and any request with `n` or `best_of` above 1. Once the token or dollar limit is reached, it SHALL refuse further requests and the run SHALL stop.
+
+#### Scenario: Several choices requested
+- **WHEN** an agent sends a chat completion with `n` 4 and `max_tokens` 800
+- **THEN** the proxy refuses it and a stub endpoint never receives it
+
+#### Scenario: Limit reached mid-run
+- **WHEN** a response takes the run's token count to its limit
+- **THEN** the next request is refused, the agents are stopped and the report records the tokens used per role and model
+
+#### Scenario: Wall-clock limit
+- **WHEN** the wall-clock limit passes while an agent is working
+- **THEN** the run stops that agent, judges nothing further and writes the report
+
+### Requirement: The proxy reserves each request's input and output before forwarding it
+
+Before forwarding a request, the proxy SHALL reserve its input and its output cap together against the remaining budget, priced when a dollar limit is set. A request whose input estimate plus a minimum output doesn't fit SHALL be refused unsent; otherwise the output cap SHALL be lowered to fit.
+
+#### Scenario: Long prompt near the limit
+- **WHEN** 1,000 tokens remain and an agent sends a 16,000-token prompt with `max_tokens` 100
+- **THEN** the proxy refuses it and the endpoint never receives it
+
+#### Scenario: Concurrent requests near the limit
+- **WHEN** 1,000 tokens remain, the allowance is 0, and two agents each send a 100-byte request with `max_tokens` 800
+- **THEN** the first is forwarded with 800, reserving 900, and the second is refused unsent, since its input and a minimum output don't fit in the 100 left
+
+### Requirement: The proxy's input estimate is an upper bound it checks
+
+Input SHALL be counted by rendering the request with the model's configured tokenizer and chat template, or else estimated as the request body's UTF-8 byte length plus the model's prompt overhead allowance. A response whose reported prompt tokens exceed the estimate SHALL stop the run, naming the model.
+
+#### Scenario: Server-side template exceeds the allowance
+- **WHEN** a stub endpoint adds 50 template tokens to every prompt and the model's allowance is 20
+- **THEN** the first response's prompt count exceeds the estimate, and the run stops naming the model
+
+### Requirement: The proxy sends one output cap
+
+The output cap SHALL be the request's `max_tokens` or `max_completion_tokens`, or the role's configured default when it gives neither. A request giving both with different values SHALL be refused unsent. The proxy SHALL send the reserved cap only in the field configured for the model, and remove the other.
+
+#### Scenario: Only max_completion_tokens
+- **WHEN** 1,000 tokens remain, the model's cap field is `max_tokens`, and a 100-byte request gives only `max_completion_tokens` 5,000
+- **THEN** a stub endpoint that rejects `max_completion_tokens` receives only `max_tokens`, at 900 or less
+
+#### Scenario: Endpoint that takes only max_completion_tokens
+- **WHEN** the model's cap field is `max_completion_tokens` and a request gives only `max_tokens` 500
+- **THEN** a stub endpoint that rejects `max_tokens` receives only `max_completion_tokens`, at the reserved cap
+
+#### Scenario: Conflicting caps
+- **WHEN** a request gives `max_tokens` 100 and `max_completion_tokens` 5,000
+- **THEN** the proxy refuses it and the endpoint never receives it
+
+### Requirement: Reservations are settled from reported usage or kept
+
+The proxy SHALL settle each reservation against the usage its response reports. A request that was sent but returned no usage SHALL keep its full reservation charged, and the ledger and report SHALL list it as unreconciled. A retry SHALL take a new reservation. The report SHALL record any overshoot.
+
+#### Scenario: Connection lost after billing
+- **WHEN** a stub endpoint processes a request, closes the connection before usage arrives, and the agent retries
+- **THEN** the first request stays charged at its reservation and is listed as unreconciled, and the retry is reserved separately
+
+#### Scenario: Dollar limit
+- **WHEN** a dollar-limited run reaches its limit at the configured prices
+- **THEN** the next request is refused and the report gives dollars per role and model
+
+### Requirement: Agents hand the judge a patch against the incumbent
+
+An agent's only output SHALL be a patch, written against the incumbent commit its task started from, or against the staging head before the first keep. The judge SHALL keep a run-local git repository that only it writes, holding the run's base commit and one commit per kept patch, and SHALL apply each patch to a clean checkout of the current incumbent.
+
+#### Scenario: Optimizing a file a kept patch added
+- **WHEN** the first kept patch added a loader entry and a new kernel file, and a second patch against that incumbent edits only the kernel
+- **THEN** the second patch applies, and the candidate keeps the first patch's loader changes
+
+#### Scenario: Stale base
+- **WHEN** another agent's patch was kept after this task started and this patch no longer applies to the new incumbent
+- **THEN** the attempt is recorded as stale, nothing is built, and the task goes back on the list
+
+#### Scenario: Patch doesn't apply
+- **WHEN** a patch doesn't apply to the clean incumbent for any other reason
+- **THEN** the attempt is recorded as failed and nothing is built
+
+### Requirement: Patches may not touch the judge or its inputs
+
+A patch whose cumulative diff from the base commit touches the judge, `verify`, the step protocol, the harness, the oracle's files or the knowledge pack MUST be rejected without being built.
+
+#### Scenario: Patch edits verification
+- **WHEN** a patch changes the code that runs `verify`
+- **THEN** the judge rejects it unbuilt and records the rejected paths in the ledger
+
+### Requirement: Gap fixes are staged until they can be judged together
+
+Until the first engine is kept, the judge SHALL add to a staging branch each gap patch that applies to the staging head, builds, passes `verify <config> --allow-gaps` and its coverage guard in a candidate container, and removes at least one blocking gap record without adding one. Once the staging head has no blocking record, the judge SHALL judge it, with the full `verify <config>`, as one whole-model candidate. The incumbent SHALL advance only on a whole-model pass.
+
+#### Scenario: Two fixes that each fail alone
+- **WHEN** a config's `kv_lora_rank` and `rope_scaling` are both unsupported, one patch fixes `rope_scaling` and a later one `kv_lora_rank`, run through the real parser and verifier
+- **THEN** the first is staged on `verify --allow-gaps` with `kv_lora_rank` listed as skipped, the second removes the last blocking record, and the staging head is judged with the full `verify` and kept if it passes
+
+#### Scenario: Informational records remain
+- **WHEN** the last blocking record closes on a text-only model whose report still lists an out-of-scope `vision_config` and a flagged `qk_norm`
+- **THEN** the staging head is judged as a whole-model candidate
+
+#### Scenario: Patch that closes no gap
+- **WHEN** a staging patch passes `verify --allow-gaps` but leaves the blocking records unchanged while some remain
+- **THEN** it is not staged
+
+### Requirement: Repairs to a gap-free staging head are judged whole
+
+When the staging head has no blocking record but failed its whole-model judgment, the judge SHALL judge each repair patch as the staging head plus that patch, with the full `verify <config>`, provided the patch adds no blocking record. A pass SHALL be the first keep. A failed repair SHALL give its failed checks to the next task, which starts from the staging head.
+
+#### Scenario: Logprob repair earns the first keep
+- **WHEN** the gap-free staging head fails only the logprob check, and a patch fixing the softcap scale leaves the report without blocking records
+- **THEN** the judge judges the staging head with that patch as one candidate and keeps it if it passes
+
+### Requirement: Improving repairs carry forward on staging
+
+A failed repair SHALL be added to the staging branch when every check that passed before still passes and a failing check improved: the first failing layer moved later, or a failed output check moved toward its limit. Otherwise the staging head SHALL stay unchanged. Being added SHALL NOT make it the incumbent.
+
+#### Scenario: Two independent faults
+- **WHEN** the gap-free staging head fails at layers 12 and 20, and a repair fixes layer 12 so the first failure moves to layer 20
+- **THEN** that repair joins the staging branch without being kept, the next task starts from it, and a layer 20 repair on top of it is kept if the whole model then passes
+
+### Requirement: A failed staged head yields a repair task
+
+When the staging head fails the whole-model judgment, the next task SHALL name the first layer whose error exceeds the gate. When no layer does, it SHALL name each failed output check (top-1 agreement, logprob or log-likelihood) with its measured value and limit.
+
+#### Scenario: Layer over the gate
+- **WHEN** the staging head's layer 12 activations exceed the gate
+- **THEN** the next task names layer 12
+
+#### Scenario: Only the output fails
+- **WHEN** every layer passes but the final logprobs fail, as a wrong final softcap scale would cause
+- **THEN** the next task names the logprob check, its measured value and its limit
+
+### Requirement: Candidate code is built and run only in a candidate container
+
+The judge SHALL NOT build or run a candidate tree on the host. It SHALL build, verify, run and profile each candidate, and each registry entry it re-checks, in a container created for that attempt and removed after it. No file the judge owns SHALL be mounted in that container.
+
+#### Scenario: GPU works, judge files and network don't
+- **WHEN** a test candidate runs a GPU kernel, tries to open a judge-owned test file and tries an outbound connection
+- **THEN** the kernel runs, and the open and the connection both fail
+
+### Requirement: The harness reclaims only its own abandoned candidates
+
+A judge SHALL hold `<run>/judge.lock` while its run is alive. Before the GPU-idle check, it SHALL remove only recorded containers whose run's lock nobody holds, matched by ID, or by name and nonce. A name whose live container lacks the nonce SHALL be left alone and reported. The judge SHALL touch no other container or process.
+
+#### Scenario: Judge killed mid-attempt
+- **WHEN** a judge is killed while its candidate runs GPU work, and a new run starts while an unrelated process also holds the GPU
+- **THEN** the new judge removes the orphaned candidate, leaves the unrelated process running, and refuses to time, naming that process
+
+#### Scenario: Copied labels
+- **WHEN** a serving container carries candidate labels but its ID is in no judge's record
+- **THEN** the judge leaves it running and refuses to time, naming it
+
+### Requirement: Candidate containers are recorded before they exist
+
+Before creating a candidate container, the judge SHALL record a unique name, a random nonce and its run id in its own state directory, and create the container under that name with the nonce as a label. It SHALL then add the container's ID, and remove the container at once if that write fails.
+
+#### Scenario: Killed between create and registration
+- **WHEN** a judge is killed after `docker create` returns and before it records the container's ID
+- **THEN** the next judge finds the container by its recorded name and nonce and removes it
+
+#### Scenario: Name reused by another container
+- **WHEN** the orphan was removed by hand and an unrelated container now has the recorded name without the nonce
+- **THEN** the judge leaves it running and reports the unresolved record
+
+### Requirement: The candidate container has the GPU and nothing else
+
+A candidate container SHALL have the GPU, no network, no credentials, no added capabilities, no privilege escalation and a read-only root filesystem. The checkpoint and vendored crates SHALL be mounted read-only, and only the candidate tree and one output directory SHALL be writable.
+
+#### Scenario: Offline build
+- **WHEN** a candidate tree builds in its container
+- **THEN** `cargo build --offline` succeeds from the read-only vendored crates, and any attempt to fetch a crate fails
+
+#### Scenario: Build script writes outside its tree
+- **WHEN** a patch adds a `build.rs` that tries to write the judge's results directory
+- **THEN** the write fails and no judge result changes
+
+### Requirement: The judge measures the candidate itself
+
+The judge SHALL take correctness and speed only from its own measurements of the candidate engine, driven over the step pipe (`generate --serve-steps`). It prefills a prompt, releases one forced token per decode step, timestamps each reply on the host, and computes every correctness metric from the returned tokens, logprobs and activations. The report SHALL give the pipe's round-trip time, measured with a null responder.
+
+#### Scenario: Candidate reports a false time
+- **WHEN** a candidate's own output claims a faster step than the judge's timestamps show
+- **THEN** the judge uses its timestamps
+
+### Requirement: The bar and the candidate are timed on matching boundaries
+
+Both engines SHALL be timed at a client on the host from the prefill request to the last timed reply, computing one log-softmax per step, so work moved into prefill still counts. vLLM SHALL run with `logprobs` 1. A candidate's time against the bar SHALL subtract the run's median null-responder round trip once per request. Comparisons between a candidate and the incumbent SHALL use raw times. Per-step decode times SHALL be reported for information only.
+
+#### Scenario: Equal work meets the bar
+- **WHEN** a control candidate takes exactly the bar's time plus one round trip per request, and a second control takes 5% longer
+- **THEN** the first meets the bar and the second misses it
+
+#### Scenario: Decode moved into prefill
+- **WHEN** a candidate decodes the whole greedy continuation during prefill and answers each timed step at once
+- **THEN** its measured time still includes that decode work, and it meets the bar only if prefill plus decode is as fast as vLLM's
+
+### Requirement: Every timed step is also a checked step
+
+Every decode step the judge times SHALL come from a held-out sequence, and its reply SHALL be checked with the gate's top-1 and logprob limits. The step that consumes the sequence's token at position p SHALL name the token at p+1 as expected, and SHALL be compared with the oracle's top-1 for position p+1 and its log P(token at p+1 | tokens up to p).
+
+#### Scenario: Fast but wrong on timed steps
+- **WHEN** a candidate passes the correctness pass but its top-1 agreement on the timed steps is below the gate's minimum
+- **THEN** the judge discards it
+
+### Requirement: Checks inside the candidate container can only reject
+
+`verify` and the coverage guard SHALL run in the candidate container. Their failure SHALL discard the candidate, but their pass SHALL NOT by itself keep it, because candidate code shares their process.
+
+#### Scenario: Verify passes, oracle check fails
+- **WHEN** `verify` and the coverage guard pass in the container but the judge's oracle comparison fails
+- **THEN** the judge discards the candidate
+
+### Requirement: The oracle measures with the GPU otherwise idle
+
+The oracle SHALL apply the GPU-idle check before its reference and vLLM measurements and SHALL watch for other GPU processes while each runs. A measurement during which another process used the GPU SHALL be discarded and retried, and the oracle SHALL NOT stop that process.
+
+#### Scenario: Serving lane during the baseline
+- **WHEN** a serving lane handles traffic while the vLLM baseline runs and stops before the first judgment
+- **THEN** that baseline is discarded, no bar is recorded from it, and the lane is never stopped by the harness
+
+### Requirement: The judge runs with the GPU otherwise idle
+
+Before it times anything, the judge SHALL check that no process other than the candidate container is using the GPU, and it SHALL refuse to time if one is, naming the process. The harness SHALL NOT stop or start other processes on the GPU.
+
+#### Scenario: Serving lane still up
+- **WHEN** a vLLM server holds the GPU at the start of a judge run
+- **THEN** the judge refuses to time, names the vLLM process and leaves it running
+
+### Requirement: A candidate is kept only if it is correct and no slower than the best
+
+The judge SHALL keep a candidate only when `verify` and the coverage guard pass, the correctness gate "Correctness is gated before speed is claimed" (add-inference-engine) passes against the oracle on both prompt sets and on the timed steps, and it is no slower than the best kept engine beyond the configured tolerance at each bench context.
+
+#### Scenario: Correct but slower
+- **WHEN** a candidate passes every check but its median step at 4K is 3% slower than the incumbent's, with a 1% tolerance
+- **THEN** the judge discards it
+
+#### Scenario: Faster but wrong on held-out prompts
+- **WHEN** a candidate is faster and passes on the fixed prompts but fails the gate on the held-out prompts
+- **THEN** the judge discards it
+
+#### Scenario: First engine
+- **WHEN** there is no incumbent yet
+- **THEN** the first candidate that passes every correctness check is kept, whatever its speed
+
+### Requirement: No slower is measured against the best kept engine
+
+The judge SHALL time the incumbent and the candidate in the same session, alternating runs. At each context it SHALL track each kept engine's speed relative to the first kept engine, as the product of the incumbent-relative ratios measured at each keep. Speed SHALL be the end-to-end time defined for the bar. A candidate is no slower when its relative speed is within the tolerance of the best relative speed so far at every context.
+
+#### Scenario: Tolerated slowdowns don't add up
+- **WHEN** with a 1% tolerance, the first kept engine takes 10.00 s end to end at 4K, then correct candidates take 10.09 s and 10.18 s in successive rounds, and every other context passes
+- **THEN** the judge keeps the 10.09 s candidate and discards the 10.18 s one, which is 1.8% slower than the best
+
+### Requirement: The judge writes one JSON result per attempt
+
+For each attempt the judge SHALL write one JSON document in a judge-owned directory, holding the decision (kept, discarded, rejected, stale or failed), each check's result, the judge-measured step times at each context, the host, driver and CUDA version, and the commit judged. Agents SHALL receive a copy.
+
+#### Scenario: Discarded attempt
+- **WHEN** a candidate is discarded for being slower
+- **THEN** its JSON result says discarded, gives the candidate's and the incumbent's step times, and every correctness check shows passed
+
+### Requirement: Kept candidates are profiled and the profile becomes a ranked table
+
+After keeping a candidate, the judge SHALL profile its decode step in a separate Nsight Systems run with graph-node tracing in a candidate container, and turn it into a table ranking each kernel by measured time over the planner's expected time, with the gaps between launches and launch overhead as a share of the step. The table SHALL go to the agents; the report SHALL go in the ledger.
+
+#### Scenario: One kernel far over plan
+- **WHEN** a sparse-attention kernel takes 23.5 ms of a 57.2 ms step against a planned 1.1 ms
+- **THEN** it is the first row of the ranked table
+
+### Requirement: Profiled runs never decide acceptance
+
+A keep or discard decision SHALL use only unprofiled runs. Nsight Compute SHALL run only on kernels the ranked table flags, and its time SHALL count against the GPU-time limit.
+
+#### Scenario: Profiler overhead
+- **WHEN** the profiled step is slower than the unprofiled one
+- **THEN** the acceptance decision already made is unchanged
+
+### Requirement: Tasks come from the planner's gaps first, then from the ranking
+
+An onboard run's first tasks SHALL be the gap report from model-config: every feature the parser can't plan and every config key it doesn't read. Once an engine is kept, new tasks SHALL come from the ranked table until the speed bar or a limit is reached. An improve run SHALL start from the ranked table on a supported model.
+
+#### Scenario: Unsupported model
+- **WHEN** onboarding starts on a model with a sliding-window attention layer sparkforge doesn't plan
+- **THEN** the first task list includes that layer type, taken from the gap report
+
+#### Scenario: Improve run
+- **WHEN** an improve run starts on Flash Next
+- **THEN** its first tasks come from the ranked table, not from the gap report
+
+### Requirement: The ledger is plain files written as the run goes
+
+The run directory SHALL hold the task list, one record per attempt (patch, base commit, judge result, measurements), the judge's run-local git repository, the profiles, a worklog and the report, each written when the step that produces it finishes. No external service SHALL be needed to run or read a run.
+
+#### Scenario: Run killed
+- **WHEN** a run is killed during an attempt
+- **THEN** every finished attempt's patch and judge result are on disk, and the incumbent is the last kept commit
+
+#### Scenario: No tracker configured
+- **WHEN** a run starts with no issue tracker configured
+- **THEN** it runs and writes its ledger as usual
+
+### Requirement: The report states the outcome and what it cost
+
+`report.md` SHALL state whether an engine was accepted, the speed bar and which kind it was (or that there was none), decode tok/s against the bar at each context, the step pipe's round-trip time, wall-clock time, tokens and dollars per role and model with any overshoot, GPU time, the kernels added, and the knowledge pack and harness versions.
+
+#### Scenario: Not accepted by the deadline
+- **WHEN** the wall-clock limit ends a run with no accepted engine
+- **THEN** the report lists the gap-report items that were and weren't closed, and the cost so far
+
+### Requirement: Agents get a read-only knowledge pack
+
+The sandbox SHALL mount a knowledge pack covering the GB10 target model, the op classes the planner supports and how one is added, current architecture patterns, batch-1 decode kernel practice and how earlier models were brought in. Every file SHALL be written for the pack and carry its author and the repository's license; the pack's version SHALL be in each run's ledger.
+
+#### Scenario: Pack version recorded
+- **WHEN** a run starts
+- **THEN** the ledger records the knowledge pack's version
+
+#### Scenario: File without a license header
+- **WHEN** a pack file has no author and license header
+- **THEN** `cargo test` fails, naming the file
+
+#### Scenario: GB10 facts match the target model
+- **WHEN** the pack's GB10 page and `target.rs` disagree on SM count, shared memory per block, L2 size or bandwidth
+- **THEN** `cargo test` fails, naming the value
