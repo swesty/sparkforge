@@ -32,8 +32,11 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 | sparkforge, QSA attention rewritten (SHA-915) | **28.8 / 28.7 tok/s** | 140 s / – / 1,129 s |
 
 - **Decode** is level with vLLM without speculation (1.7% ahead at 4K and 32K) and 33% behind its
-  production recipe. The step is 34.2 ms against a bandwidth floor of about 27.9 ms; the byte budget
-  names the 6.5 ms in between, kernel by kernel, and each has a ticket.
+  production recipe. The step is 34.2 ms. Measured against the 273 GB/s spec (a 26.9 ms floor), the bandwidth
+  kernels are 6.52 ms over it; latency-bound kernels add 0.87 ms and gaps between kernels 0.06 ms. Measured
+  against the 262.6 GB/s streaming-read peak (a 27.9 ms floor), the whole step is about 6.3 ms over.
+  The byte budget lists the ten kernels behind the 6.52 ms. Nine have a ticket; `gemv_gdn_in_proj` (1.12 ms
+  over, the second largest) has none yet.
 - **Time to first token** is far behind, because Flash Next prefill is not built: prompts run through
   the decode graph one token at a time. The dense BF16 prefill path (Llama 3.1 8B) exists and reaches
   4,176 tok/s at 2,048 tokens.

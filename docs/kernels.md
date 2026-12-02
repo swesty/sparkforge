@@ -19,7 +19,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | BF16 GEMV (Llama `qkv`, `o`, `gate_up`, `down`, `lm_head`) | `lm_head` 235–251 GB/s across days; 12.4 tok/s at 32K (planner 12.2) | about 90% of the 273 GB/s spec | PR #1, #26 (SHA-755) | SHA-805: pick the `lm_head` and router GEMV from the resolved format |
 | Dense decode attention, `attn_decode_split` + `combine` | 603 µs, 223 GB/s at 32K | – | PR #1 | SHA-749 (profile at 8K, 16-byte `cp.async`, in-kernel merge) |
 | NVFP4 GEMV, dense and grouped experts | Flash Next gate/up 220–224 GB/s (10 experts); Qwen3-30B-A3B gate/up 240 GB/s | 225 GB/s | PR #20 (SHA-756) | PDL (SHA-948) overlaps the 2.1 µs launch gap |
-| MXFP8 GEMV with fused input projections | `gdn_in_proj` 244–250 GB/s; `qsa_in_proj` 246–249; `gdn_out_proj` 235 | 225 GB/s above 10 MB | PR #31 (SHA-768) | SHA-943: whole waves for `gdn_out_proj` and `qsa_o_proj` (76–77% of peak in the graph) |
+| MXFP8 GEMV with fused input projections | `gdn_in_proj` 244–250 GB/s; `qsa_in_proj` 246–249; `gdn_out_proj` 235 | 225 GB/s above 10 MB | PR #31 (SHA-768) | SHA-943: whole waves for `gdn_out_proj` and `qsa_o_proj` (76–77% of peak in the graph). `gdn_in_proj` is 1.12 ms per step over the 273 GB/s floor (84% of peak) and has no ticket yet |
 | HyperConnection mixer (down, up) | `hc_mixer` 61.5–61.6 µs, 212–217 GB/s | 61.9 µs (1.15 × bytes / 245 GB/s) | PR #33 (SHA-769) | SHA-941: 1.4 ms per step over the floor |
 | Gated DeltaNet recurrence (+ conv1d epilogue) | 27.6–28.4 µs, 222–228 GB/s | 35 µs | PR #38, #43, #49, #55 (SHA-770) | none: its 303 GB/s in the trace is L2-resident state |
 | QSA indexer (`qsa_index_prep`, `qsa_index_select`) | select 152 µs at 262K context (keys from DRAM); 12.7 µs at 2,051 | – | PR #32 and follow-ups (SHA-771) | none open |
@@ -99,7 +99,10 @@ fused combine and norm cost 3.2 µs of the real kernel's 31.4 µs; a separate pr
 | #45 | 146.2–152.9 µs | 3 | **bench changed**: rotated 35.3 MB weight sets read from DRAM |
 | #51, #54 | 144.6–147.2 µs | 3 | follow-ups |
 
-Streaming floor: 35.3 MB at 258 GB/s is about 126.7 µs for the experts, plus the router's about 16 µs. Qwen3-30B-A3B's decode estimate at 32K went from
+Streaming floor (PR #39): the layer reads 35.3 MB in total, of which the router's weights are about 2.6 MB (512 × 2,560 BF16) and
+the routed and shared experts about 32.7 MB (gate/up 21.8 MB plus down 10.9 MB per layer). The experts alone at 258 GB/s take about
+126.7 µs (32.7 MB / 258 GB/s), and the router measures about 16 µs, so the floor is about 143 µs. Dividing the 35.3 MB total by 258 GB/s
+would give 136.8 µs and wrongly count the router's bytes twice. Qwen3-30B-A3B's decode estimate at 32K went from
 42.99 ms (23.3 tok/s, a launch per expert) to 40.64 ms (24.6 tok/s) with the fused layer (PR #34).
 
 ### Gated DeltaNet recurrence (bar 35 µs)

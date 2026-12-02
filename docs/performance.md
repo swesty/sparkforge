@@ -50,7 +50,12 @@ How to read the table:
 | 4K | 1.22 s | 1.38 s | 140 s | probes §2, §3, §5 |
 | 16K | 4.70 s | 4.98 s | not measured | probes §6 (SHA-914) |
 | 32K | 9.62 s | 10.1 s | 1,129 s | probes §2, §3, §5 |
-| 128K | 37.1 s (28,672 tokens cached) | 39.2 s (28,672 cached) | about 2 h (7,585 s at `d73117e`) | probes §2, §3 |
+| 128K | not measured cold | not measured cold | about 2 h (7,585 s at `d73117e`) | probes §2, §3 |
+
+The 128K row has no cold vLLM figure. Both vLLM runs at 128K reused 28,672 of the 131,072 prompt tokens from the prefix cache, so they are
+not comparable with the zero-hit rows above: 37.1 s with MTP off and 39.2 s with MTP on. They are a lower bound on a cold run, and the
+cold figure is still to be measured. Every other vLLM value in this table is a first run that reported 0 prefix-cache hits
+(0 / 4,096, 0 / 16,384 and 0 / 32,768 prompt tokens, with MTP off and on; `summary.md` in each probes run directory).
 
 sparkforge's number is high because the Flash Next runtime feeds each prompt token through the decode
 graph one at a time. The dense BF16 prefill GEMMs and attention exist (section 6), but the prefill
@@ -83,13 +88,17 @@ within 1% for every GEMV (Nsight Compute, SHA-916).
 **Where SHA-915's 23 ms came from (observation).** A node-level Nsight Systems trace of the 4096-token run
 showed `qsa_sparse_attention` growing from 1.12 ms to 23.5 ms per step between position 64–128 and the
 decode region, which was +22.40 ms of the +22.54 ms total growth; every other kernel changed by less
-than 0.12 ms. The growth stops at 2,048 positions because the indexer selects at most 2,048. After the
+than 0.12 ms. The growth stops because the attended set stops growing: the indexer selects at most 512 groups of four positions
+(2,048 positions), and the kernel also attends the trailing tokens of the last incomplete group, so the widest case is
+2,051 positions (512 groups plus 3 trailing tokens; the `qsa_sparse_attention` check and benchmark use that 2,051 width). After the
 rewrite the kernel costs 0.50 ms per step for 12 layers, and decode at 4K and 32K is within 3% of the
 103-token rate.
 
 **What PDL did and did not do (observation, with the explanation labelled as inference).** Output tokens
 were identical with PDL on and off on the smoke prompt and the 4096 prompt (the 32,768 prompt was not
-run). The gain is 0.56 ms per token untraced and 0.92 ms traced, inside the 0.24–0.76 ms estimate. Phase 1
+run). The gain is 0.56 ms per token untraced (wall clock, 29.38 → 29.88 tok/s) and 0.92 ms traced (mean step span). The
+0.24–0.76 ms estimate was built from per-launch savings on one GEMV (0.5–1.6 µs × 474 launches), so it is closest to the
+untraced figure: 0.56 ms falls inside it, while the traced 0.92 ms is 0.16 ms above its upper bound. Phase 1
 alone (every kernel waits first) showed no clear gain. The per-kernel trace shows `gemv_hc_up` −1.33 ms and
 `gemv_hc_down_inject` −0.53 ms, offset by `moe_mixed_down` +1.08 ms and `gdn_recurrence` +0.60 ms. Inference,
 not measured: the early weight streams compete with the predecessor's last wave, so part of each
@@ -107,12 +116,16 @@ The step is 34.3 ms, which is 6.4 ms above the practical floor. Persistent grid-
 looks like access shape, not hardware (SHA-916 comment; this is an inference that each kernel ticket tests).
 
 **Per-kernel budget** (`runs/2026-12-01-SHA-915-nsys-node-4096`, decode region 4096–4351, sparkforge `b5efc54`;
-bytes from the planner; "over floor" is time minus bytes at 273 GB/s):
+bytes from the planner). Two different gaps appear on this page, so each is labelled: "over floor" in the table is a
+kernel's time minus its bytes at the **273 GB/s spec**, counted for bandwidth kernels only (6.52 ms in total, against a
+26.88 ms floor). The whole step, including latency-bound kernels and gaps, is 34.32 ms, which is 6.4 ms over the
+**27.9 ms practical floor** at the measured 262.6 GB/s peak. The first gap is a per-kernel ranking; the second is the
+recoverable total, and the two are not the same number.
 
 | kernel | launches/step | ms/step | GB/s in graph | % of 273 | ms over floor | ticket |
 |---|---|---|---|---|---|---|
 | `moe_mixed_gate_up` | 48 | 4.98 | 210 | 77% | 1.15 | SHA-804 |
-| `gemv_gdn_in_proj` | 36 | 6.89 | 229 | 84% | 1.12 | (none) |
+| `gemv_gdn_in_proj` | 36 | 6.89 | 229 | 84% | 1.12 | **no ticket yet** |
 | `gemv_hc_down_inject` | 96 | 3.24 | 198 | 72% | 0.89 | SHA-941 |
 | `gemv_lm_head` | 1 | 5.34 | 238 | 87% | 0.69 | SHA-805, SHA-781 |
 | `gemv_gdn_out_proj` | 36 | 2.81 | 208 | 76% | 0.67 | SHA-943 |
