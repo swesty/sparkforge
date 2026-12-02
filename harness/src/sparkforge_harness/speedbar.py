@@ -138,6 +138,13 @@ def complete(url: str, model: str, prompt: list[int], steps: int, timeout: float
     if n != steps:
         return {"error": f"the completion has {n} tokens, not the {steps} requested, so it isn't a "
                          f"{steps}-step measurement"}
+    # The rate divides the tokens after the first chunk by the time the chunks span, so the chunks
+    # must account for every reported token: each one carries its token ids, and they add up to n.
+    if any(t is None for t in tokens):
+        return {"error": "a streamed chunk has text but no token_ids, so the timed tokens can't be counted"}
+    if sum(tokens) != n:
+        return {"error": f"the stream carried {sum(tokens)} token ids but its usage record says {n}, so the "
+                         "decode window can't be timed"}
     rate = decode_rate(times, tokens, n)
     if rate is None or not math.isfinite(rate) or rate <= 0:
         return {"error": f"no decode window: {len(times)} token-bearing chunk(s) for {n} tokens"}
@@ -238,6 +245,8 @@ def measure(contexts: list[int], base: list[int], *, url: str | None, model: str
     otherwise, has no comparable bar."""
     if steps < MIN_STEPS:
         raise ValueError(f"steps must be at least {MIN_STEPS}, since one token gives no decode window")
+    if url and (urlparse(url).username is not None or urlparse(url).password is not None):
+        raise ValueError("the server URL must not carry a user name or password; it is saved in the result")
     if reps < 1:
         raise ValueError("reps must be at least 1")
     common = {"gpu": gpu, "checkpoint_identity": identity.get("sha256"), "steps": steps}

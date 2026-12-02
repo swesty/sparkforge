@@ -32,17 +32,21 @@ Built so far:
     judge-controlled storage; the oracle refuses a file inside a sparkforge checkout, the installed
     package, `--out` or `--judge-out`. It also refuses a held-out prompt whose token ids, after special
     tokens and the `--max-tokens` cut, equal a fixed prompt's or are a prefix of one either way, since
-    agents can read the fixed references.
+    agents can read the fixed references. Positions a held-out prompt shares with the start of a fixed
+    one are exposed all the same, so the judge's held-out prompts must diverge from every fixed prompt
+    within their first few tokens; that policy is the prompt author's, not checked here.
   - `--out` (agent-readable) gets the fixed set, the floor and a manifest that also records the
-    checkpoint's identity (`provenance.py`). `--judge-out` (judge-only) gets the held-out token ids,
-    references and their manifest; it must lie outside `--out` and must never be mounted where agents
-    or candidates run.
+    checkpoint's identity (`provenance.py`), taken before the model loads and checked again before
+    publishing: if the checkpoint changed during the run, nothing is published. `--judge-out`
+    (judge-only) gets the held-out token ids, references and their manifest; it must lie outside
+    `--out` and must never be mounted where agents or candidates run.
   - Both are built in temporary directories and swapped in together only when the whole run succeeds;
     if either swap fails, both previous bundles are restored. If the process is killed between the two
     swaps, the directories can hold different runs; `oracle.check_pair` refuses that pair, and the next
-    oracle run restores one run's pair from the `.<name>.old-*` backups before it starts. A directory is
-    replaced only if it is empty or an oracle bundle of the same kind holding only directories and the
-    regular files its manifest lists, so anything the oracle didn't write (a saved `speedbar.json`, a
+    oracle run restores one run's pair from the `.<name>.old-*` backups before it starts (a backup
+    holding anything its manifest doesn't list is kept, not deleted). A directory is replaced only if it
+    is empty or an oracle bundle of the same kind holding only directories and the regular files its
+    manifest lists, so anything the oracle didn't write (a saved `speedbar.json`, a
     symlink, a FIFO) stops the run instead of being deleted.
   - Modes are explicit: `--out` directories 0755 and files 0644, `--judge-out` 0700 and 0600.
   - A non-finite reference or floor stops the oracle.
@@ -55,6 +59,9 @@ Built so far:
   says why. The local GPU's name (from `nvidia-smi`) is recorded. The planner's ceiling is never used as
   the bar, since it leaves out launch gaps and other overhead. `speedbar.json` is written to a temporary
   file and renamed into place, so a failed write keeps the previous result.
+  - The prompt is checked against the oracle manifest's checksum before anything is sent, and a
+    completion counts only if its streamed token ids add up to the usage record's total.
+  - `--url` may not carry a user name or password (`user:pass@host`), since the URL is saved in the result.
   - The checkpoint identity is a SHA-256 over every byte of every shard (plus config.json and the
     index), so it costs one read of the weights per run.
   - Two things the checks can't see, so they are the operator's to rule out: a server still holding

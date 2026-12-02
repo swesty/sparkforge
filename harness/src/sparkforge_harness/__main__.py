@@ -47,6 +47,13 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "speedbar":
         if bool(a.url) != bool(a.model):
             s.error("--url and --model go together")
+        if a.url:
+            from urllib.parse import urlparse
+            u = urlparse(a.url)
+            if u.username is not None or u.password is not None:
+                # Not echoed: the URL would put the credentials in logs.
+                s.error("--url must not carry a user name or password (user:pass@host); vLLM's API key, "
+                        "if any, isn't sent from the URL either, and the URL is saved in speedbar.json")
         if a.steps < 2:
             s.error("--steps must be at least 2: one token gives no decode window")
         if a.reps < 1:
@@ -66,15 +73,32 @@ def main(argv: list[str] | None = None) -> int:
               f"worst layer error {max(floor['per_layer_error']):.3e}")
         return 0
     if a.cmd == "speedbar":
+        import hashlib
+
+        from .files import read_regular
         from .speedbar import local_gpu, measure
         try:
-            base = json.loads((a.oracle / "prompts.json").read_text())["fixed"][0]
-            identity = json.loads((a.oracle / "manifest.json").read_text())["checkpoint_identity"]
+            manifest = json.loads(read_regular(a.oracle / "manifest.json"))
+            identity = manifest["checkpoint_identity"]
             if not isinstance(identity, dict) or not isinstance(identity.get("sha256"), str):
                 raise ValueError("checkpoint_identity has no sha256")
         except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
             print(f"speedbar: {a.oracle} isn't a fixed oracle bundle with a checkpoint identity "
                   f"({type(e).__name__}: {e}); rerun the oracle", file=sys.stderr)
+            return 2
+        # The prompt is the exact bytes the oracle recorded: checked against the manifest before
+        # anything is sent, so an edited or mixed-in prompts.json can't give a bar for other input.
+        try:
+            raw = read_regular(a.oracle / "prompts.json")
+            want = manifest["files"]["prompts.json"]["sha256"]
+            if hashlib.sha256(raw).hexdigest() != want:
+                raise ValueError("prompts.json doesn't match the checksum in manifest.json")
+            base = json.loads(raw)["fixed"][0]
+            if not isinstance(base, list) or not base or not all(isinstance(t, int) for t in base):
+                raise ValueError("the first fixed prompt isn't a list of token ids")
+        except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
+            print(f"speedbar: {a.oracle}'s fixed prompt can't be used ({type(e).__name__}: {e}); "
+                  "rerun the oracle", file=sys.stderr)
             return 2
         bar = measure(a.contexts, base, url=a.url, model=a.model, identity=identity, steps=a.steps, reps=a.reps,
                       gpu=local_gpu())

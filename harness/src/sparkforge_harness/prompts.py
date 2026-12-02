@@ -56,7 +56,13 @@ def tokenize_sets(tokenizer, max_tokens: int, held_out: list[str]) -> dict[str, 
     cut: a held-out text that extends a fixed one becomes the same ids at a short `max_tokens`. A
     held-out sequence equal to a fixed one, or a prefix of one either way, is refused, since a causal
     model's reference for a prefix is the start of the longer sequence's reference, which agents can
-    read."""
+    read.
+
+    That is the whole check. Every position a held-out sequence shares with the start of a fixed
+    one is still exposed: one that differs from a fixed prompt only in its last token has almost
+    every reference row public. How much divergence is enough is the judge's policy, not a rule
+    here, so whoever writes the held-out file must make each prompt differ from every fixed one
+    within its first few tokens (not by reusing a fixed prompt's opening)."""
     def ids(text: str) -> list[int]:
         return list(tokenizer(text, add_special_tokens=True)["input_ids"][:max_tokens])
     sets = {"fixed": [ids(t) for t in FIXED], "held_out": [ids(t) for t in held_out]}

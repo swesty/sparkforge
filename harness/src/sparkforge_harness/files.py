@@ -1,6 +1,7 @@
-"""Writing a result file without losing the previous one."""
+"""Reading and writing result files safely: a write that fails keeps the old file, and a read refuses anything but a regular file."""
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import tempfile
@@ -37,3 +38,27 @@ def publish_text(path: Path, text: str) -> None:
         except FileNotFoundError:
             pass
         raise
+
+
+class NotRegular(OSError):
+    """The path is a symlink, FIFO, socket, device or directory, not a regular file."""
+
+
+def read_regular(path: Path) -> bytes:
+    """The bytes of `path` if it is a regular file. It is opened without following a symlink and
+    without blocking, then checked on the open descriptor, so a FIFO (which a plain read would wait
+    on forever) or a file swapped for one after a check is refused with `NotRegular`."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.EMLINK):
+            raise NotRegular(e.errno, f"{path} is a symlink") from e
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise NotRegular(f"{path} isn't a regular file")
+        os.set_blocking(fd, True)
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            return f.read()
+    finally:
+        os.close(fd)

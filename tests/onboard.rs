@@ -172,3 +172,47 @@ fn a_read_only_install_keeps_its_uv_environment_in_the_users_cache() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// A stand-in for `uv run --project <dir> ... python <args>` that runs a real interpreter the way
+/// uv does: inherited PYTHONPATH entries first, then the project (where uv's site-packages would put
+/// the installed harness).
+fn uv_running_python(dir: &Path, py: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = Command::new(py).args(["-c", "import sys; print(sys.executable)"]).output().unwrap();
+    let exe = String::from_utf8(exe.stdout).unwrap().trim().to_string();
+    std::fs::create_dir_all(dir).unwrap();
+    let uv = dir.join("uv");
+    std::fs::write(&uv, format!(
+        "#!/bin/sh\nwhile [ \"$1\" != python ]; do [ \"$1\" = --project ] && proj=\"$2\"; shift; done\nshift\n\
+         PYTHONPATH=\"${{PYTHONPATH:+$PYTHONPATH:}}$proj/src\" exec '{exe}' \"$@\"\n")).unwrap();
+    std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn an_inherited_pythonpath_dot_does_not_let_the_working_directory_shadow_the_harness() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no python3 on PATH");
+        return;
+    };
+    let root = scratch("pythonpath-dot");
+    copy_harness(&root.join("harness"));
+    let exe = copy_binary(&root.join("bin"));
+    uv_running_python(&root.join("fake-bin"), py);
+    let ckpt = root.join("checkpoint");
+    std::fs::create_dir_all(ckpt.join("sparkforge_harness")).unwrap();
+    std::fs::write(ckpt.join("sparkforge_harness").join("__init__.py"), "").unwrap();
+    std::fs::write(ckpt.join("sparkforge_harness").join("__main__.py"), "print('DECOY RAN')\n").unwrap();
+    let out = Command::new(&exe)
+        .args(["onboard", "--help"])
+        .env_remove("SPARKFORGE_HARNESS")
+        .env_remove("SPARKFORGE_PYTHON")
+        .env("PYTHONPATH", ".")
+        .env("PATH", format!("{}:/usr/bin:/bin", root.join("fake-bin").display()))
+        .current_dir(&ckpt)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("DECOY RAN"), "PYTHONPATH=. let the working directory's package run: {stdout}");
+    assert!(out.status.success() && stdout.contains("(relocated copy)"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    std::fs::remove_dir_all(&root).unwrap();
+}

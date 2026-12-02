@@ -92,8 +92,16 @@ class FakeVllm(BaseHTTPRequestHandler):
             chunks = [list(range(n))]
         elif FakeVllm.mode == "short":
             chunks = [[i] for i in range(n // 2)]
+        elif FakeVllm.mode == "sparse":
+            chunks = [[0], [1]]  # two timed tokens, but the usage record below claims all n
         else:
             chunks = [[i] for i in range(n)]
+        if FakeVllm.mode == "no_ids":
+            for _ in range(n):
+                self.wfile.write(f"data: {json.dumps({'choices': [{'text': 'x'}]})}\n\n".encode())
+            usage = {"choices": [], "usage": {"completion_tokens": n}}
+            self.wfile.write(f"data: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode())
+            return
         if FakeVllm.mode == "garbage":
             self.wfile.write(b"data: {not json\n\n")
         if FakeVllm.null_over is not None and len(body["prompt"]) > FakeVllm.null_over:
@@ -101,7 +109,8 @@ class FakeVllm(BaseHTTPRequestHandler):
         for ids in chunks:
             self.wfile.write(f"data: {json.dumps({'choices': [{'text': 'x', 'token_ids': ids}]})}\n\n".encode())
             self.wfile.flush()
-        usage = {"choices": [], "usage": {"completion_tokens": sum(len(c) for c in chunks)}}
+        total = n if FakeVllm.mode == "sparse" else sum(len(c) for c in chunks)
+        usage = {"choices": [], "usage": {"completion_tokens": total}}
         self.wfile.write(f"data: {json.dumps(usage)}\n\ndata: [DONE]\n\n".encode())
 
     def reply(self, status, text):
@@ -198,11 +207,14 @@ def test_a_stream_that_isnt_json_is_not_a_measurement(server, no_subprocess, ckp
 
 def oracle_dir(tmp_path, identity):
     """The fixed bundle `speedbar --oracle` reads: prompts.json and a manifest with the identity."""
+    import hashlib
     d = tmp_path / "oracle"
     d.mkdir()
-    (d / "prompts.json").write_text(json.dumps({"fixed": [[1, 2, 3]]}))
+    prompts = json.dumps({"fixed": [[1, 2, 3]]}).encode()
+    (d / "prompts.json").write_bytes(prompts)
+    files = {"prompts.json": {"sha256": hashlib.sha256(prompts).hexdigest(), "bytes": len(prompts)}}
     (d / "manifest.json").write_text(json.dumps({"format": "sparkforge-oracle/1", "set": "fixed",
-                                                 "checkpoint_identity": identity, "files": {}}))
+                                                 "checkpoint_identity": identity, "files": files}))
     return d
 
 
@@ -339,3 +351,40 @@ def test_the_identity_covers_every_weight_byte(tmp_path):
     a, b = shard_ckpt(tmp_path / "a", 0), shard_ckpt(tmp_path / "b", 1)
     assert checkpoint_identity(a)["sha256"] != checkpoint_identity(b)["sha256"]
     assert checkpoint_identity(a)["scheme"] == "sha256-full/1"
+
+
+def test_an_edited_prompt_gives_no_bar_and_sends_nothing(server, tmp_path, ckpt, capsys):
+    d = oracle_dir(tmp_path, ckpt[1])
+    (d / "prompts.json").write_text(json.dumps({"fixed": [[9, 9, 9]]}))  # valid ids, not the oracle's
+    out = tmp_path / "speedbar.json"
+    assert main(["speedbar", "--oracle", str(d), "--out", str(out), "--url", server, "--model", "m",
+                 "--steps", "4", "--reps", "1"]) == 2
+    assert "checksum" in capsys.readouterr().err and not out.exists() and FakeVllm.bodies == []
+
+
+def test_a_fifo_for_the_manifest_is_refused_without_blocking(tmp_path, ckpt, capsys):
+    import os
+    d = oracle_dir(tmp_path, ckpt[1])
+    (d / "manifest.json").unlink()
+    os.mkfifo(d / "manifest.json")
+    assert main(["speedbar", "--oracle", str(d), "--out", str(tmp_path / "o.json")]) == 2
+    assert "regular file" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mode,why", [("sparse", "usage record says"), ("no_ids", "no token_ids")])
+def test_a_stream_whose_token_ids_dont_add_up_is_not_a_measurement(server, no_subprocess, ckpt, mode, why):
+    FakeVllm.mode = mode
+    bar = measure([8], [1, 2], url=server, model="m", identity=ckpt[1], steps=256, reps=1)
+    assert bar["kind"] == "none" and why in bar["why"]
+
+
+def test_a_url_with_credentials_is_refused_and_never_written(tmp_path, ckpt, capsys):
+    url = "http://operator:hunter2-secret@127.0.0.1:8000"
+    out = tmp_path / "speedbar.json"
+    with pytest.raises(SystemExit):
+        main(["speedbar", "--oracle", str(oracle_dir(tmp_path, ckpt[1])), "--out", str(out), "--url", url,
+              "--model", "m"])
+    err = capsys.readouterr().err
+    assert "user name or password" in err and "hunter2" not in err and not out.exists()
+    with pytest.raises(ValueError, match="user name or password"):
+        measure([8], [1, 2], url=url, model="m", identity=ckpt[1], steps=4, reps=1)

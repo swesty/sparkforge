@@ -547,3 +547,57 @@ def test_the_next_oracle_run_recovers_a_killed_publication(tmp_path):
     judge.rename(aside / "bundle")
     manifest = run_oracle(model, out, judge, held, max_tokens=8)
     assert oracle.check_pair(out, judge) == manifest["run"] and no_staging_left(tmp_path)
+
+
+def test_a_stale_backup_holding_an_added_file_is_kept(tmp_path):
+    out, judge = fake_bundle(tmp_path / "oracle", "fixed", "a"), fake_bundle(tmp_path / "judge", "held_out", "a")
+    new_out = fake_bundle(tmp_path / ".oracle.tmp-1", "fixed", "b")
+    new_judge = fake_bundle(tmp_path / ".judge.tmp-1", "held_out", "b")
+    p = subprocess.run([os.sys.executable, "-c", KILL_DURING_COMMIT, "after_moves", str(judge), str(out),
+                        str(new_judge), str(new_out)], env={**os.environ, "PYTHONPATH": str(HARNESS / "src")},
+                       capture_output=True)
+    assert p.returncode == -9, p.stderr.decode()
+    (backup,) = [q for q in tmp_path.iterdir() if q.name.startswith(".oracle.old-")]
+    (backup / "bundle" / "speedbar.json").write_text('{"kind": "vllm"}')  # saved there by hand afterwards
+    did = oracle.recover([(judge, "held_out"), (out, "fixed")])
+    assert oracle.check_pair(out, judge) == "b"
+    assert (backup / "bundle" / "speedbar.json").read_text() == '{"kind": "vllm"}'
+    assert any("kept the stale backup" in line and "speedbar.json" in line for line in did)
+    assert not any(q.name.startswith(".judge.old-") for q in tmp_path.iterdir())  # the clean one goes
+
+
+def test_a_fifo_for_the_manifest_is_refused_without_blocking(tmp_path):
+    out = fake_bundle(tmp_path / "oracle", "fixed", "a")
+    (out / "manifest.json").unlink()
+    os.mkfifo(out / "manifest.json")  # no writer: a plain read would wait forever
+    with pytest.raises(OracleError, match="isn't a regular file"):
+        check_outputs(out, tmp_path / "judge")
+    assert stat.S_ISFIFO((out / "manifest.json").lstat().st_mode)
+    assert oracle.bundle_run(out, "fixed") is None
+
+
+def test_verify_manifest_reports_a_fifo_without_blocking(tmp_path):
+    out = fake_bundle(tmp_path / "oracle", "fixed", "a")
+    (out / "prompts.json").unlink()
+    os.mkfifo(out / "prompts.json")
+    assert verify_manifest(out) == ["prompts.json"]
+
+
+def test_a_checkpoint_that_changes_during_the_run_publishes_nothing(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    out, judge = tmp_path / "oracle", tmp_path / "judge"
+    real = oracle.forward_dump
+    switched = []
+
+    def switch_after_load(m, ids, path):
+        if not switched:  # the model is loaded; now the path's files become another checkpoint's
+            cfg = json.loads((model / "config.json").read_text())
+            cfg["note"] = "checkpoint B"
+            (model / "config.json").write_text(json.dumps(cfg))
+            switched.append(True)
+        return real(m, ids, path)
+    monkeypatch.setattr(oracle, "forward_dump", switch_after_load)
+    with pytest.raises(OracleError, match="changed during the run"):
+        run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=16)
+    assert not out.exists() and not judge.exists() and no_staging_left(tmp_path)

@@ -49,6 +49,7 @@ from pathlib import Path
 
 from . import floor as floor_mod
 from .prompts import PromptError, load_held_out, tokenize_sets
+from .files import NotRegular, read_regular
 from .provenance import checkpoint_identity
 
 FORMAT = "sparkforge-oracle/1"
@@ -117,10 +118,16 @@ def write_manifest(out: Path, meta: dict) -> Path:
 
 
 def verify_manifest(out: Path) -> list[str]:
-    """Paths whose content no longer matches the manifest, or that are missing."""
-    manifest = json.loads((out / "manifest.json").read_text())
-    return [rel for rel, rec in manifest["files"].items()
-            if not (out / rel).is_file() or sha256_file(out / rel) != rec["sha256"]]
+    """Paths whose content no longer matches the manifest, or that are missing or not regular files
+    (a FIFO is never opened, since reading one would block)."""
+    manifest = json.loads(read_regular(out / "manifest.json"))
+
+    def matches(p: Path, want: str) -> bool:
+        try:
+            return hashlib.sha256(read_regular(p)).hexdigest() == want
+        except OSError:
+            return False
+    return [rel for rel, rec in manifest["files"].items() if not matches(out / rel, rec["sha256"])]
 
 
 def check_finite(tensors: dict, where: str) -> None:
@@ -207,7 +214,10 @@ def check_bundle(d: Path, kind: str) -> None:
     if not any(d.iterdir()):
         return
     try:
-        manifest = json.loads((d / "manifest.json").read_text())
+        manifest = json.loads(read_regular(d / "manifest.json"))
+    except NotRegular:
+        raise OracleError(f"{d}/manifest.json isn't a regular file (a symlink, FIFO or other special entry), so "
+                          f"{d} isn't an oracle bundle and the oracle won't replace it")
     except (OSError, ValueError):
         raise OracleError(f"{d} isn't an oracle bundle (no readable manifest.json), so the oracle won't replace it")
     if (not isinstance(manifest, dict) or manifest.get("format") != FORMAT or manifest.get("set") != kind
@@ -301,7 +311,7 @@ def bundle_run(d: Path, kind: str) -> str | None:
     if d.is_symlink() or not d.is_dir():
         return None
     try:
-        m = json.loads((d / "manifest.json").read_text())
+        m = json.loads(read_regular(d / "manifest.json"))
     except (OSError, ValueError):
         return None
     if (not isinstance(m, dict) or m.get("format") != FORMAT or m.get("set") != kind
@@ -377,6 +387,13 @@ def recover(pairs: list[tuple[Path, str]]) -> list[str]:
             backups = [(a, r) for a, r in backups if a != src]
             did.append(f"restored {dest} to run {target} from a killed publication")
         for aside, _ in backups:
+            # A backup is deleted only if it still holds nothing but what its manifest lists (the
+            # same rule as replacing a published bundle); one with anything added is kept.
+            try:
+                check_bundle(aside / "bundle", kind)
+            except OracleError as e:
+                did.append(f"kept the stale backup {aside}: {e}")
+                continue
             shutil.rmtree(aside)
             did.append(f"removed the stale backup {aside}")
     return did
@@ -393,7 +410,7 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     check_transformers(transformers.__version__)
-    check_checkpoint(ckpt, allow_remote_code)
+    cfg = check_checkpoint(ckpt, allow_remote_code)
     check_outputs(out, judge_out)
     for line in recover([(judge_out, "held_out"), (out, "fixed")]):
         print(f"oracle: {line}", file=sys.stderr)
@@ -402,6 +419,10 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
         held_out = load_held_out(held_out_prompts)
     except PromptError as e:
         raise OracleError(str(e)) from e
+    # The identity is taken before anything is loaded and again before publishing. If the files
+    # changed in between (the path switched to another checkpoint while the model held the first),
+    # the references would carry the wrong identity, so the run publishes nothing.
+    identity = checkpoint_identity(ckpt)
     staged = {}
     try:
         so = staged["out"] = stage(out)
@@ -436,12 +457,15 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
         noise = floor_mod.floor([floor_mod.compare(r, o) for r, o in zip(reference["fixed"], other)])
         (so / "floor.json").write_text(json.dumps({"runs": ["sdpa", "eager"], **noise}, indent=2,
                                                   allow_nan=False) + "\n")
+        if checkpoint_identity(ckpt) != identity:
+            raise OracleError(f"{ckpt} changed during the run (its identity before loading differs from its identity "
+                              "now), so the references can't be tied to one checkpoint; nothing was published")
         meta = {
             "format": FORMAT,
             "run": uuid.uuid4().hex,  # the same in both manifests, so a mismatched pair is detectable
             "checkpoint": str(ckpt),
-            "checkpoint_identity": checkpoint_identity(ckpt),
-            "model_type": json.loads((ckpt / "config.json").read_text()).get("model_type"),
+            "checkpoint_identity": identity,
+            "model_type": cfg.get("model_type"),
             "dtype": "bfloat16",
             "max_tokens": max_tokens,
             "transformers": transformers.__version__,

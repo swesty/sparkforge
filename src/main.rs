@@ -632,6 +632,11 @@ fn onboard(args: &[String]) -> Result<i32> {
         None => {
             let mut c = std::process::Command::new("uv");
             c.arg("run").arg("--quiet").arg("--project").arg(&dir);
+            // `-P` keeps the working directory off the import path, but entries the shell put in
+            // PYTHONPATH (`.` is common) still come before the environment's site-packages, so a
+            // package in the working directory could shadow the harness. The environment uv builds
+            // needs none of them.
+            c.env_remove("PYTHONPATH");
             // uv puts the environment in <harness>/.venv. A read-only install (no .venv, and the
             // directory not writable) gets one in the user's cache instead, built from uv.lock as
             // shipped (`--locked`: the lock can't be rewritten there either). An environment the
