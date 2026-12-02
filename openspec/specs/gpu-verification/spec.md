@@ -537,7 +537,7 @@ If the driver has no memory for the select bench's L2 eviction buffer, `verify` 
 
 ### Requirement: Every generated kernel is checked or fails verification
 
-After all checks run, `verify` SHALL add a failing row for each kernel with manifest status `generated` that no check covered, naming it and saying whether the engine loaded it. A one-kernel row covers the kernel it is named for. A row for several kernels SHALL be pushed only by its case, once the case recorded a successful launch of each, and covers only those kernels. A case that does not push its row SHALL fail every kernel it names. A `planned` kernel needs no row.
+After all checks run, `verify` SHALL add a failing row for each kernel with manifest status `generated` that no check covered, naming it and saying whether the engine loaded it. A one-kernel row covers the kernel it is named for. A row for several kernels SHALL be pushed only by its case, once the case recorded a successful launch of each kernel's own function, and covers only those kernels. A case that does not push its row SHALL fail every kernel it names. A `planned` kernel needs no row.
 
 #### Scenario: A check returns without a row
 - **WHEN** a generated kernel's lookup fails, or its check no longer pushes a row
@@ -580,8 +580,16 @@ After all checks run, `verify` SHALL add a failing row for each kernel with mani
 - **THEN** `verify` stops with a panic saying cases do not nest
 
 #### Scenario: Rows are finished with a case open
-- **WHEN** `verify` finishes its rows while a shared-row case is still open
-- **THEN** it stops with a panic instead of returning a table without that case's failing rows
+- **WHEN** code finishes `verify`'s rows while a shared-row case is still open
+- **THEN** it does not compile: the open case borrows the rows that finishing consumes
+
+#### Scenario: Cases, launches and rows are one accumulator
+- **WHEN** one decode attention case pushes its row and a later case ends without its row
+- **THEN** the table `verify` returns has the later case's failing rows, since there is no second launch log for them to be queued on
+
+#### Scenario: A launch is recorded under the function that ran
+- **WHEN** a check launches the function the engine loaded for `attn_decode_split`
+- **THEN** only `attn_decode_split` counts as launched: the launch takes its entry and function from one lookup, and no caller names the kernel
 
 #### Scenario: A shared row's launch returns an error
 - **WHEN** the launch of a kernel a shared row covers returns an error
