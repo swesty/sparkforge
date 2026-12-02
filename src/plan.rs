@@ -63,9 +63,6 @@ pub struct HcGemv {
     /// Down rows past `lowrank` are the next mixer's injection logits (0 for the final mixer).
     pub inject: u32,
     pub grid: [u32; 3],
-    /// f32 stream partials (`streams x N`) and u32 arrival counters (one per row block), down only.
-    pub workspace_bytes: u64,
-    pub counter_bytes: u64,
 }
 
 /// Rows `..end` (after the previous segment's end) take global scale column `col`.
@@ -1022,7 +1019,8 @@ fn plan_gemv(l: &Linear, t: &Target) -> GemvPlan {
     }
 }
 
-/// Warps per block of the HyperConnection kernels: one down row, or one up output, per warp.
+/// Warps per block of the HyperConnection up kernel: one output per warp. The down kernel runs one
+/// row per CTA with `hidden / 8` threads instead.
 pub const HC_WARPS: u32 = 8;
 
 /// The static shared memory a CUDA block may declare (dynamic shared memory can opt in to more;
@@ -1037,29 +1035,29 @@ pub fn plan_gemv_hc(l: &Linear, m: &ModelSpec, t: &Target) -> Option<GemvPlan> {
     if l.format != WeightFormat::Bf16 {
         return None;
     }
-    // The kernels' shape preconditions (their static_asserts and static shared memory), so a plan
-    // never promises a kernel that does not compile: the down kernel gives each lane whole 16-byte
-    // chunks of a stream slice (hidden a multiple of 256) and at most `streams` injection rows; the up kernel holds a
-    // row of the bottleneck in at most two 16-byte chunks per lane (lowrank a multiple of 8, at most
-    // 512) and one output per warp (hidden a multiple of 8).
-    // The down kernel also keeps one stream in static shared memory (2 x hidden bytes, plus the
-    // reduction scratch), which cannot exceed the 48 KB static limit per block.
-    let down_smem = 2 * hidden + 4 * HC_WARPS + 16;
-    let down_ok = hidden.is_multiple_of(256) && down_smem <= HC_STATIC_SMEM && l.n >= lowrank && l.n - lowrank <= streams;
+    // The kernels' shape preconditions (their static_asserts), so a plan never promises a kernel
+    // that does not compile: the down kernel runs hidden / 8 threads per row (whole warps, at most
+    // 1024: hidden a multiple of 256, at most 8192), each owning one 16-byte chunk of every stream,
+    // and takes at most `streams` injection rows; the up kernel holds a row of the bottleneck in at
+    // most two 16-byte chunks per lane (lowrank a multiple of 8, at most 512) and one output per warp
+    // (hidden a multiple of 8). The down kernel's static shared memory is its reduction scratch
+    // (4 x streams x hidden / 256 bytes plus 4 x hidden / 256), far under the 48 KB static limit.
+    let down_threads = hidden / 8;
+    let down_smem = 4 * (streams + 1) * (down_threads / 32);
+    let down_ok = hidden.is_multiple_of(256) && down_threads <= 1024 && down_smem <= HC_STATIC_SMEM
+        && l.n >= lowrank && l.n - lowrank <= streams;
     let up_ok = lowrank.is_multiple_of(8) && lowrank <= 512 && hidden.is_multiple_of(HC_WARPS);
     let hc = match l.name.as_str() {
-        // Grid (row blocks, streams): each CTA computes one stream's combine and norm and that
-        // stream's 2560-wide slice of its rows; the stream partials merge in the last CTA to arrive.
-        "hc_down_inject" | "hc_down_final" if down_ok => {
-            let blocks = ceil_div(l.n, HC_WARPS);
-            HcGemv { kind: "down", streams, hidden, lowrank, inject: l.n - lowrank, grid: [blocks, streams, 1],
-                workspace_bytes: streams as u64 * l.n as u64 * 4, counter_bytes: blocks as u64 * 4 }
-        }
-        "hc_up" if up_ok => HcGemv { kind: "up", streams, hidden, lowrank, inject: 0, grid: [ceil_div(hidden, HC_WARPS), 1, 1], workspace_bytes: 0, counter_bytes: 0 },
+        // One CTA per output row: each normalizes every stream itself and reads its whole contiguous
+        // row (all streams), so no partials or counters cross CTAs.
+        "hc_down_inject" | "hc_down_final" if down_ok => HcGemv { kind: "down", streams, hidden, lowrank, inject: l.n - lowrank,
+            grid: [l.n, 1, 1] },
+        "hc_up" if up_ok => HcGemv { kind: "up", streams, hidden, lowrank, inject: 0, grid: [ceil_div(hidden, HC_WARPS), 1, 1] },
         _ => return None,
     };
+    let warps = if hc.kind == "down" { down_threads / 32 } else { HC_WARPS };
     Some(GemvPlan {
-        linear: l.name.clone(), n: l.n, k: l.k, warps_per_block: HC_WARPS, rows_per_warp: 1, grid: hc.grid[0],
+        linear: l.name.clone(), n: l.n, k: l.k, warps_per_block: warps, rows_per_warp: 1, grid: hc.grid[0],
         smem_bytes: 0,
         est_us: l.bytes_one() * l.active as f64 / (t.dram_bw_effective_gbs * 1e3),
         fp4: None, mxfp8: false, hc: Some(hc),

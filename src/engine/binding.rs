@@ -245,8 +245,6 @@ impl DecodeProgram<'_> {
                             ("state_out", output("wide")),
                             ("normalized", output("normalized")),
                             ("y", output("down")),
-                            ("partial", Scratch("hc_partials")),
-                            ("count", Scratch("hc_counters")),
                         ],
                     )?;
                     mixed = output("mixed");

@@ -57,11 +57,12 @@ fn flash_next_plans_two_kernels_per_mixer() {
     let p = flash_next();
     let g = |n: &str| p.gemv.iter().find(|g| g.linear == n).unwrap().hc.clone().unwrap_or_else(|| panic!("{n} has no HC plan"));
     let (di, df, up) = (g("hc_down_inject"), g("hc_down_final"), g("hc_up"));
-    assert_eq!((di.kind, di.streams, di.hidden, di.lowrank, di.inject, di.grid), ("down", 4, 2560, 320, 4, [41, 4, 1]));
-    assert_eq!((df.inject, df.grid), (0, [40, 4, 1]), "the final mixer has no injection rows");
+    assert_eq!((di.kind, di.streams, di.hidden, di.lowrank, di.inject, di.grid), ("down", 4, 2560, 320, 4, [324, 1, 1]));
+    assert_eq!((df.inject, df.grid), (0, [320, 1, 1]), "the final mixer has no injection rows");
     assert_eq!((up.kind, up.grid), ("up", [320, 1, 1]));
-    // Stream partials 4 x 324 f32 and one counter per row block.
-    assert_eq!((di.workspace_bytes, di.counter_bytes), (4 * 324 * 4, 41 * 4));
+    // One CTA per down row with hidden / 8 = 320 threads (10 warps), so no partials or counters.
+    let warps = |n: &str| p.gemv.iter().find(|g| g.linear == n).unwrap().warps_per_block;
+    assert_eq!((warps("hc_down_inject"), warps("hc_down_final"), warps("hc_up")), (10, 10, 8));
     // The combine and grouped norm are part of the down kernels: no separate op classes, and the
     // same decode bytes as when they were (1,283.2 MB of HyperConnection per token).
     assert!(p.ops.iter().all(|o| o.name != "hc_combine_norm" && o.name != "hc_final_norm"));
@@ -106,7 +107,7 @@ fn without_a_combine_the_block_output_is_never_read() {
 }
 
 #[test]
-fn down_kernels_exist_at_ranks_the_up_kernel_cannot_take_and_respect_static_shared_memory() {
+fn down_kernels_exist_at_ranks_the_up_kernel_cannot_take_and_fit_one_row_per_cta() {
     let with = |key: &str, val: u32| {
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap()).unwrap();
         v["text_config"][key] = val.into();
@@ -118,10 +119,11 @@ fn down_kernels_exist_at_ranks_the_up_kernel_cannot_take_and_respect_static_shar
     assert!(has(&p, "hc_down_inject") && has(&p, "hc_down_final") && !has(&p, "hc_up"));
     let o = Operands::random(4, 256, 321, 4, &mut Rng(3)).unwrap();
     assert_eq!(o.down(true, 1e-6).y.len(), 325);
-    // codex-review fp:aa2434a79f3c: a stream wider than 48 KB of static shared memory (2 B each)
-    // leaves the down kernels planned.
+    // A row's CTA has hidden / 8 threads, at most 1024: wider streams leave the down kernels planned.
     let p = with("hidden_size", 65536);
     assert!(!has(&p, "hc_down_inject") && !has(&p, "hc_down_final"));
-    let p = with("hidden_size", 24320); // 2 x 24320 + 48 = 48,688 B <= 49,152 B
-    assert!(has(&p, "hc_down_inject"));
+    let p = with("hidden_size", 8448); // 1056 threads
+    assert!(!has(&p, "hc_down_inject") && !has(&p, "hc_down_final"));
+    let p = with("hidden_size", 8192); // 1024 threads
+    assert!(has(&p, "hc_down_inject") && has(&p, "hc_down_final"));
 }

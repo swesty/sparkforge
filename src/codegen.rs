@@ -2367,102 +2367,88 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
 
 const HC_DOWN: &str = r#"
 namespace @NS@ {
-constexpr int N = @N@, H = @H@, S = @S@, L = @L@, R = S * H, WARPS = @WARPS@, BLOCKS = (N + WARPS - 1) / WARPS;
+constexpr int N = @N@, H = @H@, S = @S@, L = @L@, R = S * H, HC = H / 8, NW = HC / 32;
 constexpr float EPS = @EPS@;
-constexpr int PER = H / 8 / 32;  // 16-byte weight chunks per lane in one stream's slice of a row
-static_assert(H % 256 == 0 && N >= L && N - L <= S && 2 * H + 4 * WARPS + 16 <= 48 * 1024, "HyperConnection down shape");
+static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S, "HyperConnection down shape");
 }
-// HyperConnection down (fused combine + grouped Gemma RMSNorm + merged down GEMV). CTA (bx, s):
-// stream s's combine comb = bf16(state[s] + 2 sigmoid(inj[s] / S) block) (state alone when block is
-// null), its norm bf16(c * rrms * (1 + w)), and that stream's 2560-wide slice of rows bx*WARPS.. (one
-// per warp; rows past L read Wi, the injection rows). The last CTA of a row block to arrive sums the
-// S stream partials in order, writes y[row] = bf16(sum), and resets its counter. CTAs of row block 0
-// write the combined state and the normalized streams. All pointers 16-byte aligned. `count` (one
-// u32 per row block) must be zero before the first launch and whenever its scratch is reassigned
-// with unknown contents; after that every launch leaves it zero, so launches need no clearing.
-extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
+// HyperConnection down (fused combine + grouped Gemma RMSNorm + down GEMV), one CTA per output row
+// with H/8 threads: thread t owns 16-byte chunk t of every stream. Each stream s combines as
+// comb = bf16(state[s] + 2 sigmoid(inj[s] / S) block) (state alone, bit for bit, when block is
+// null) and normalizes as bf16(t * rrms + t * rrms * w) over its H elements; the row's dot product
+// with the S normalized streams is y[row] = bf16(sum) (rows past L read Wi, the injection rows).
+// Every CTA normalizes all S streams itself, so no partials or counters cross CTAs; CTA 0 writes
+// the combined state and the normalized streams. The row's weights are loaded into registers
+// before the dependency wait, so they stream during the previous kernel's last wave. All pointers
+// 16-byte aligned.
+extern "C" __global__ void __launch_bounds__(@NS@::HC)
 @ENTRY@(const bf16* __restrict__ Wd, const bf16* __restrict__ Wi, const bf16* __restrict__ state, const bf16* __restrict__ block,
     const bf16* __restrict__ inj, const float* __restrict__ nw, bf16* __restrict__ state_out, bf16* __restrict__ norm_out,
-    bf16* __restrict__ y, float* __restrict__ part, unsigned* __restrict__ count) {
+    bf16* __restrict__ y) {
   using namespace @NS@;
-  __shared__ __align__(16) bf16 xn[H];
-  __shared__ float red[WARPS];
-  __shared__ bool last;
-  const int s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int row = blockIdx.x * WARPS + warp;
-  // This warp's whole row slice is loaded before the prologue (evict-first).
-  uint4 wreg[PER];
-  if (row < N) {
-    const uint4* wr = reinterpret_cast<const uint4*>(row < L ? Wd + (size_t)row * R + s * H : Wi + (size_t)(row - L) * R + s * H);
+  __shared__ float red[S][NW];
+  __shared__ float rsum[NW];
+  const int row = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  // The whole contiguous row, chunk t of each stream (evict-first).
+  const uint4* wr = reinterpret_cast<const uint4*>(row < L ? Wd + (size_t)row * R : Wi + (size_t)(row - L) * R);
+  uint4 w[S];
 #pragma unroll
-    for (int i = 0; i < PER; ++i) wreg[i] = __ldcs(wr + lane + 32 * i);
-  }
+  for (int s = 0; s < S; ++s) w[s] = __ldcs(wr + s * HC + t);
   // Weights only above: the step's state, block and injection are read after the wait.
   pdl_entry();
-  const float g = block ? 2.f / (1.f + __expf(-__bfloat162float(inj[s]) / S)) : 0.f;
-  float ss = 0.f;
-  for (int c = tid; c < H / 8; c += WARPS * 32) {
-    const uint4 sv = reinterpret_cast<const uint4*>(state + s * H)[c];
-    const uint4 bv = block ? reinterpret_cast<const uint4*>(block)[c] : make_uint4(0, 0, 0, 0);
+  uint4 cb[S];
+  float ss[S];
+  const uint4 bv = block ? reinterpret_cast<const uint4*>(block)[t] : make_uint4(0, 0, 0, 0);
+  const bf16* be = reinterpret_cast<const bf16*>(&bv);
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    const uint4 sv = reinterpret_cast<const uint4*>(state)[s * HC + t];
     const bf16* se = reinterpret_cast<const bf16*>(&sv);
-    const bf16* be = reinterpret_cast<const bf16*>(&bv);
-    __align__(16) bf16 cb[8];
+    const float g = block ? 2.f / (1.f + __expf(-__bfloat162float(inj[s]) / S)) : 0.f;
+    bf16* c = reinterpret_cast<bf16*>(&cb[s]);
+    ss[s] = 0.f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
       // Without a block output the state passes through bit for bit (state + 0 would turn -0 into +0).
-      cb[j] = block ? __float2bfloat16(__bfloat162float(se[j]) + g * __bfloat162float(be[j])) : se[j];
-      const float v = __bfloat162float(cb[j]);
-      ss += v * v;
+      c[j] = block ? __float2bfloat16(__bfloat162float(se[j]) + g * __bfloat162float(be[j])) : se[j];
+      const float v = __bfloat162float(c[j]);
+      ss[s] += v * v;
     }
-    reinterpret_cast<uint4*>(xn)[c] = *reinterpret_cast<const uint4*>(cb);
-    if (blockIdx.x == 0) reinterpret_cast<uint4*>(state_out + s * H)[c] = *reinterpret_cast<const uint4*>(cb);
   }
-  ss = warp_sum(ss);
-  if (lane == 0) red[warp] = ss;
-  __syncthreads();
-  float tot = 0.f;
 #pragma unroll
-  for (int w = 0; w < WARPS; ++w) tot += red[w];
-  const float rr = rsqrtf(tot / H + EPS);
-  for (int c = tid; c < H / 8; c += WARPS * 32) {
-    __align__(16) bf16 v[8];
-    *reinterpret_cast<uint4*>(v) = reinterpret_cast<const uint4*>(xn)[c];
-    const float4 w0 = reinterpret_cast<const float4*>(nw + s * H)[2 * c], w1 = reinterpret_cast<const float4*>(nw + s * H)[2 * c + 1];
+  for (int s = 0; s < S; ++s) { const float v = warp_sum(ss[s]); if (lane == 0) red[s][warp] = v; }
+  __syncthreads();
+  float acc = 0.f;
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    float tot = 0.f;
+#pragma unroll
+    for (int q = 0; q < NW; ++q) tot += red[s][q];
+    const float rr = rsqrtf(tot / H + EPS);
+    const float4 w0 = reinterpret_cast<const float4*>(nw + s * H)[2 * t], w1 = reinterpret_cast<const float4*>(nw + s * H)[2 * t + 1];
     const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    uint4 xn = cb[s];
+    bf16* v = reinterpret_cast<bf16*>(&xn);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) { const float t = __bfloat162float(v[j]) * rr; v[j] = __float2bfloat16(t + t * wv[j]); }
-    reinterpret_cast<uint4*>(xn)[c] = *reinterpret_cast<const uint4*>(v);
-    if (blockIdx.x == 0) reinterpret_cast<uint4*>(norm_out + s * H)[c] = *reinterpret_cast<const uint4*>(v);
-  }
-  __syncthreads();
-  if (row < N) {
-    float acc = 0.f;
-#pragma unroll
-    for (int i = 0; i < PER; ++i) {
-      const uint4 x = reinterpret_cast<const uint4*>(xn)[lane + 32 * i];
-      const bf16* we = reinterpret_cast<const bf16*>(&wreg[i]);
-      const bf16* xe = reinterpret_cast<const bf16*>(&x);
-      float p = 0.f;
-#pragma unroll
-      for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we[j]), __bfloat162float(xe[j]), p);
-      acc += p;
+    for (int j = 0; j < 8; ++j) { const float u = __bfloat162float(v[j]) * rr; v[j] = __float2bfloat16(u + u * wv[j]); }
+    if (row == 0) {
+      reinterpret_cast<uint4*>(state_out)[s * HC + t] = cb[s];
+      reinterpret_cast<uint4*>(norm_out)[s * HC + t] = xn;
     }
-    acc = warp_sum(acc);
-    if (lane == 0) part[s * N + row] = acc;
-  }
-  __threadfence();
-  __syncthreads();
-  if (tid == 0) last = atomicAdd(&count[blockIdx.x], 1u) == S - 1;
-  __syncthreads();
-  if (!last) return;
-  __threadfence();
-  if (lane == 0 && row < N) {
-    float t = 0.f;
+    const bf16* we = reinterpret_cast<const bf16*>(&w[s]);
+    float p = 0.f;
 #pragma unroll
-    for (int q = 0; q < S; ++q) t += __ldcg(&part[q * N + row]);
-    y[row] = __float2bfloat16(t);
+    for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we[j]), __bfloat162float(v[j]), p);
+    acc += p;
   }
-  if (tid == 0) count[blockIdx.x] = 0;
+  acc = warp_sum(acc);
+  if (lane == 0) rsum[warp] = acc;
+  __syncthreads();
+  if (t == 0) {
+    float sum = 0.f;
+#pragma unroll
+    for (int q = 0; q < NW; ++q) sum += rsum[q];
+    y[row] = __float2bfloat16(sum);
+  }
 }
 "#;
 
@@ -2758,7 +2744,7 @@ fn fp4_entry(entry: String, f: &crate::plan::Fp4Gemv) -> KernelEntry {
 }
 
 /// Arguments of the HyperConnection down and up kernels, in launch order.
-pub const HC_DOWN_ARGS: [&str; 11] = ["W_down", "W_inject", "state", "block_output", "injection", "norm_weight", "state_out", "normalized", "y", "partial", "count"];
+pub const HC_DOWN_ARGS: [&str; 9] = ["W_down", "W_inject", "state", "block_output", "injection", "norm_weight", "state_out", "normalized", "y"];
 pub const HC_UP_ARGS: [&str; 4] = ["W_up", "down", "normalized", "out"];
 
 fn hc_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, eps: f64) -> String {

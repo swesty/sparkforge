@@ -185,8 +185,6 @@ impl DecodeProgram<'_> {
             Scratch("sample_partials") => u(launch.kernel.grid[0]) * 12, // Candidate: two f32 and one i32.
             Scratch("ple_rows") => u(h.ple.embed_dim) * 9 / 16,
             Scratch("token_history" | "output_tokens") => cap * 4,
-            Scratch("hc_partials") => streams * (u(h.hc.lowrank) + streams) * 4,
-            Scratch("hc_counters") => u(launch.kernel.grid[0]) * 4,
             Scratch("qsa_scores") => (cap / u(indexer()?.compress_ratio)) * 4,
             Scratch("qsa_counter" | "router_counter") => 4,
             Scratch("router_logits") => u(router()?.experts) * 4,

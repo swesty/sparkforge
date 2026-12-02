@@ -1342,13 +1342,8 @@ impl Ctx<'_> {
             let mut dso = s.alloc_zeros::<u16>(r)?;
             let mut dno = s.alloc_zeros::<u16>(r)?;
             let mut dy = s.alloc_zeros::<u16>(n)?;
-            // The launch contract: counters zeroed once (here over deliberately dirty scratch), then
-            // every launch leaves them zero, so the launches below need no clearing.
-            let mut part = s.alloc_zeros::<f32>(sn * n)?;
-            let mut cnt = s.memcpy_stod(&vec![0xdead_beefu32; hc.grid[0] as usize])?;
-            s.memset_zeros(&mut cnt)?;
             let mut first = vec![];
-            // Three inputs with a pending combine, then one without, all on the same counters.
+            // Three inputs with a pending combine, then one without.
             let mut inputs: Vec<(Operands, bool)> = (0..3).map(|i| {
                 let mut o = ops.clone();
                 if i > 0 {
@@ -1370,7 +1365,7 @@ impl Ctx<'_> {
                     let mut b = s.launch_builder(f);
                     b.arg(&dwd).arg(&dwi).arg(&dst);
                     if *combine { b.arg(&dblk); } else { b.arg(&null); }
-                    b.arg(&dinj).arg(&dnw).arg(&mut dso).arg(&mut dno).arg(&mut dy).arg(&mut part).arg(&mut cnt);
+                    b.arg(&dinj).arg(&dnw).arg(&mut dso).arg(&mut dno).arg(&mut dy);
                     b.launch(cfg(k.grid, k.block, k.dyn_smem))?;
                 }
                 let y = s.memcpy_dtov(&dy)?;
@@ -1385,14 +1380,14 @@ impl Ctx<'_> {
                     first = y;
                 }
             }
-            // The first input again, over a NaN sentinel: a stale counter or partial cannot pass.
+            // The first input again, over a NaN sentinel: the output must be rewritten, bit for bit.
             {
                 let o = &inputs[0].0;
                 let (dst, dblk, dinj) = (s.memcpy_stod(&o.state)?, s.memcpy_stod(&o.block)?, s.memcpy_stod(&o.injection)?);
                 s.memcpy_htod(&vec![0xffffu16; n], &mut dy)?;
                 unsafe {
                     s.launch_builder(f).arg(&dwd).arg(&dwi).arg(&dst).arg(&dblk).arg(&dinj).arg(&dnw).arg(&mut dso).arg(&mut dno)
-                        .arg(&mut dy).arg(&mut part).arg(&mut cnt).launch(cfg(k.grid, k.block, k.dyn_smem))?
+                        .arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))?
                 };
                 let same = s.memcpy_dtov(&dy)? == first;
                 case = format!("N {n} K {r}, {sn} streams, with and without combine, 4 inputs, replay {}", if same { "bitwise identical" } else { "DIFFERS" });
@@ -1433,7 +1428,6 @@ impl Ctx<'_> {
             let (st, blk, inj) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(h)?, s.alloc_zeros::<u16>(sn)?);
             let nw = s.alloc_zeros::<f32>(r)?;
             let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(n)?);
-            let (mut part, mut cnt) = (s.alloc_zeros::<f32>(sn * n)?, s.alloc_zeros::<u32>(hc.grid[0] as usize)?);
             time_us(&s, 30.max(copies as u32), |i| {
                 let c = i as usize % copies;
                 // The final mixer (n == l) has no injection rows; its W_inject is never read.
@@ -1441,7 +1435,7 @@ impl Ctx<'_> {
                 let wi = if n > l { w.slice(c * wb + l * r..(c + 1) * wb) } else { w.slice(c * wb..c * wb + 8) };
                 unsafe {
                     s.launch_builder(f).arg(&wd).arg(&wi).arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
-                        .arg(&mut part).arg(&mut cnt).launch(cfg(k.grid, k.block, k.dyn_smem))?
+                        .launch(cfg(k.grid, k.block, k.dyn_smem))?
                 };
                 Ok(())
             })
@@ -1476,7 +1470,6 @@ impl Ctx<'_> {
         let (st, blk, inj) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(h)?, s.alloc_zeros::<u16>(sn)?);
         let nw = s.alloc_zeros::<f32>(r)?;
         let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(n)?);
-        let (mut part, mut cnt) = (s.alloc_zeros::<f32>(sn * n)?, s.alloc_zeros::<u32>(hc.grid[0] as usize)?);
         let mut out = s.alloc_zeros::<u16>(h)?;
         let us = time_us(&s, 30.max(copies as u32), |i| {
             let c = i as usize % copies;
@@ -1484,7 +1477,7 @@ impl Ctx<'_> {
             let u = wu.slice(c * ub..(c + 1) * ub);
             unsafe {
                 s.launch_builder(fd).arg(&a).arg(&b).arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
-                    .arg(&mut part).arg(&mut cnt).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
+                    .launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
                 s.launch_builder(fu).arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
             }
             Ok(())
