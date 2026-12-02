@@ -1,0 +1,159 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+Author: swesty
+-->
+
+# Playbook: decode sampler (greedy argmax and Gumbel-max temperature)
+
+Last checked: 2026-12-02 (sparkforge `bcc88bb`, Linear SHA-774, SHA-962 and SHA-775; published work looked up the same
+day). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
+[../gb10.md](../gb10.md).
+
+**Scope:** the last kernels of a decode step, which turn the `lm_head` logits into the next token, write it to the
+output and advance the device-side position so one captured graph replays every step. Greedy decode uses
+`argmax_advance`; positive temperature uses the pair `sample_temperature_partials` + `sample_temperature_advance`
+(Gumbel-max over the full vocabulary with Philox random numbers). Flash Next's vocabulary is 248,320 BF16 logits
+(0.50 MB); Llama 3.1 8B uses the same `argmax_advance` over 128,256. The `lm_head` GEMV that feeds them is in
+[gemv-m1.md](gemv-m1.md). How MTP changes the sampler is at the end of this page.
+
+## The limit
+
+The sampler reads 2 bytes per vocabulary entry, 496,640 B on Flash Next. At 262.6 GB/s that is 1.9 µs, so by bytes the
+sampler is a rounding error (unverified arithmetic). What bounds it is latency: a reduction over 248,320 values to one
+winner, one launch (greedy) or two dependent launches (temperature), and, for temperature, a Philox4x32-10 call per 4
+tokens, two `logf` per token and an FP64 compare per candidate (code: `TEMPERATURE_SAMPLER` in `src/codegen.rs`).
+Which of those dominates is not measured (see open questions).
+
+At M = 1 the sampler is 0.06% of the step: `argmax_advance` took 0.021 ms of a 34.32 ms GPU span at position 4096
+(measured: probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). It is serial, though: it is the step's last
+stage, after `lm_head` (code: `Stage::Head` in `src/engine/binding.rs`), and the next step's embedding gather reads
+its token.
+
+## Current best on GB10
+
+| kernel | what it does per step | time | How known |
+|---|---|---|---|
+| `argmax_advance` (greedy), one CTA of 1,024 threads | argmax of 248,320 BF16 logits, write token and output slot, position + 1 | 20.6 µs per launch in the decode graph at position 4096 (about 24 GB/s) | measured: probes:runs/2026-12-01-SHA-915-nsys-node-4096 with probes:SHA-916-decode-byte-budget/budget-sha915-4096.md (sparkforge `b5efc54`). `verify` checks it but does not time it (code: `token_kernels` in `src/verify.rs`) |
+| `sample_temperature_partials` (48 CTAs × 256 threads) + `sample_temperature_advance` (1 CTA × 256) | Gumbel-max sample at temperature T, write token and output slot, position + 1, RNG offset + 1 | 22.6 µs for the pair, `verify --bench`, temperature 0.8, about 22 GB/s by its 2-bytes-per-logit count | measured: probes:runs/2026-12-02-SHA-774-verify-rebased-main (spark-5, CUDA 13.0, sparkforge `3df79d4`); 22.7 µs in probes:runs/2026-12-02-SHA-774-verify-sampler-device-sentinel (`073aa9e` plus one uncommitted file); `docs/kernels.md` Part 1 |
+
+The two rows are not comparable: the greedy number is in the graph, right after `lm_head` wrote the logits; the
+temperature number is back-to-back launches over one 0.50 MB logits buffer that `verify --bench` writes once (code:
+`temperature_sampler` in `src/verify.rs`), so its logits probably sit in L2 (unverified). Neither kernel has been timed
+the other way.
+
+End to end, greedy and temperature 0.8 (seed 42) decoded at 27.36 and 27.21 tok/s on a 103-token smoke prompt, 32
+tokens each (measured: probes:SHA-774-flash-next-runtime/sparkforge-generate/temperature-smoke.log, sparkforge `d73117e`). One short run per arm does not separate a 0.2 ms
+difference per token from run-to-run noise (unverified).
+
+The sampler kernels merged with the Flash Next runtime in PR #68 (`675dad5`, 2026-12-02; SHA-962 comment and
+`docs/performance.md` §5). `docs/kernels.md` Part 1 still lists them as "SHA-774 (branch)".
+
+## What the code does
+
+- **Greedy** (code: `ARGMAX` in `src/codegen.rs`): each of 1,024 threads strides over the vocabulary keeping its best
+  (value, index); a warp shuffle tree and a shared-memory pass reduce to one. Ties go to the lowest index, NaN never
+  wins (so `-inf` can), and all-NaN logits give token 0. Thread 0 writes `*token`, `out[*pos]` and increments `*pos`.
+  `verify` checks ties, NaN placement and the all-`-inf` and all-NaN cases (code: `token_kernels` in `src/verify.rs`).
+- **Temperature** (code: `TEMPERATURE_SAMPLER` in `src/codegen.rs`): the sample is argmax over tokens of
+  logit + T × Gumbel noise, which draws from softmax(logits / T) without computing a probability. Philox4x32-10 keyed
+  by the request seed gives 4 random words per counter; the counter is (group of 4 token ids, 0, generated-token
+  index), so each token's noise depends only on its id and the step, not on the grid (code). Each word keeps 23 bits,
+  mapped to the midpoint of its bucket in (0, 1), then −log(−log u). Candidates are compared by differences in FP64,
+  (logit_a − logit_b) + T × (noise_a − noise_b), so extreme finite logits do not overflow and equal large logits keep
+  their noise (code comment); infinities are ordered first. The partials kernel runs
+  min(ceil(vocab / 1,024), 48 SMs) = 48 CTAs (code: `sampler_blocks` in `generate`, `src/codegen.rs`); the advance
+  kernel reduces the 48 partials in one CTA, then writes the token and advances position and RNG offset.
+- **Prompt replays draw nothing:** both kernels skip sampling while `pos < sample_start`, so forced prompt tokens leave
+  the RNG offset unchanged (code). `generate` captures either the greedy or the sampling graph, chosen by
+  `--temperature` > 0; the seed is printed for replay (code: `src/main.rs`).
+- **The check:** `verify` replays the same Philox words in a scalar f64 host reference and requires the exact token ids
+  over 8 samples for random logits, equal near-maximum logits at a tiny temperature, all NaN, all `-inf`, and a mix
+  with two `+inf` (code: `temperature_sampler`, `temperature_reference` in `src/verify.rs`).
+- **Not implemented:** top-k, top-p, min-p, repetition penalties, log-probabilities, and any kernel that computes a
+  softmax normaliser (code: none in `src/`). SHA-774's plan listed a top-k/top-p fallback; it was not built.
+
+## Tried, and what happened
+
+| change | result | How known |
+|---|---|---|
+| Greedy argmax on the GPU that also records the token and advances the position, so one captured graph replays every step with no host round trip | adopted; the dense Llama model decodes at its planner ceiling (15.5 / 15.0 / 12.1 tok/s at 1K / 4K / 32K) | code: `ARGMAX`; measured: PR #26, `docs/kernels.md` Part 4 |
+| Full-vocabulary Philox4x32-10 Gumbel-max inside the graph, RNG advanced on the device once per generated token | 22.6 µs for the pair; matches the scalar CPU reference over 248,320 tokens; on a synthetic checkpoint the same seed reproduces output and changing only the seed's upper 32 bits changes it | measured: probes:runs/2026-12-02-SHA-774-verify-rebased-main (22.6 µs); code: the seed test in `tests/load_plan.rs` |
+| Sampler sentinel built in device code (`__device__ empty()`) instead of a namespace-scope constexpr aggregate, which nvcc rejected (codex-review cycle 3) | 22.7 µs against 22.6 µs before, within run-to-run variation | code comment in `TEMPERATURE_SAMPLER`; measured: the two SHA-774 verify runs above |
+
+## Published, not yet tried on GB10
+
+Looked up 2026-12-02 from the pages and source named; numbers are the authors'. No published sampler measurement on
+GB10 was found in that lookup.
+
+| technique | source, license, date | reported result | what it would test here |
+|---|---|---|---|
+| Sorting-free top-k, top-p and min-p sampling: rejection sampling with a rising pivot, and dual-pivot rejection sampling that at least halves the search range each rejected round, all in one kernel | FlashInfer blog "Sorting-Free GPU Kernels for LLM Sampling" (Xing, Ye, Hou, Ceze, Chen), 2025-03-10; FlashInfer is Apache-2.0 | vLLM on 1 × H100: total sampling time down by more than 50% on the three models tested | How to add top-k / top-p without a vocabulary sort, if SHA-774's planned fallback is built |
+| `flashinfer.sampling`: `sampling_from_logits`, `softmax` with temperature, `log_probs`, `top_k_top_p_sampling_from_logits`, `top_k_mask_logits`, and `chain_speculative_sampling` (a fused kernel for chain speculative sampling, after Chen et al. 2023) | FlashInfer documentation, version 0.7.6, read 2026-12-02 | no numbers on that page | `chain_speculative_sampling` is the operation MTP verify needs at temperature > 0: accept or reject each draft against target and draft probabilities, then sample the correction |
+| vLLM's `flashinfer_sample`: FlashInfer's top-k, top-p or combined kernels, used only on CUDA with more than 16 SMs, a supported compute capability and `VLLM_USE_FLASHINFER_SAMPLER` not 0; FlashInfer does not expose post-filter log-probabilities | vLLM `vllm/v1/sample/ops/topk_topp_sampler.py` on `main`, Apache-2.0, read 2026-12-02 | – | GB10's 48 SMs pass the SM gate; whether vLLM treats compute capability 12.1 as supported was not checked |
+| AIR top-k (iteration-fused radix select) and GridSelect | Zhang, Naruse, Li, Wang (NVIDIA), "Parallel Top-K Algorithms on GPU: A Comprehensive Study and New Methods", SC23 (November 2023) | not quoted: the paper's pages refused automated fetches on 2026-12-02 | Top-k over 248,320 logits. sparkforge already has an exact radix select for the QSA indexer: a threshold search over 256 sorted samples, then an 8-bit radix select in shared memory (code: `qsa_index_select`; `docs/kernels.md` Part 2, PR #32) |
+| Per-row best value, its lowest id and the row's log-sum-exp in one kernel (`fn_row_best`, one 1,024-thread CTA per row, two passes over the row); a split form over 32 one-warp CTAs per row with an atomic last-arrival fold that keeps the same bits (`fn_row_best_max`, `fn_row_best_sum`); a per-row top-K by two 8-bit histogram passes over a BF16 order key, then a column-ordered scatter (`fn_row_topk`) | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `zig/kernels/cuda/flashnext_mtp.cu`; split added in commit `b75d16653`, 2026-11-21 | No timing published. The commit says one 1,024-thread CTA per row "fills one SM" on a one-row draft step, which is why the split exists | The MTP shape: max, id and log-sum-exp for M = 5 verify rows in one launch; and the same single-CTA limit as our `argmax_advance` |
+| Block verification: verify the draft block jointly rather than token by token; accepts more drafts at temperature > 0 and leaves greedy output unchanged | Sun et al., via the basetenlabs/deepseek-ultrafast study (Elastic License 2.0, ideas only), SHA-775 comment, 2026-11-20 | – | An option for MTP at temperature > 0 |
+| Sampler tests against an f64 host reference that replays the same Philox numbers, plus chi-square distribution tests | same SHA-775 comment | – | sparkforge does the first; it has no distribution test, so a flaw shared by kernel and reference (SHA-962) passes |
+
+## Open questions
+
+- **Where do 20.6 µs (greedy) and 22.6 µs (temperature) go, against a 1.9 µs byte floor?** `argmax_advance` runs one
+  CTA, so one SM reads the whole vocabulary (unverified inference: it is limited by one SM's load latency). The
+  temperature pair spreads over 48 CTAs but adds Philox, two `logf` per token, an FP64 compare per candidate and a
+  second launch, and lands in the same range (unverified: 20.6 µs is a graph time and 22.6 µs a `verify --bench`
+  time, which are not directly comparable). Decision experiment: Nsight Compute on `verify`'s
+  launches of all three kernels (as root, see [../gb10.md](../gb10.md#measuring-on-gb10)), and a 48-CTA greedy argmax
+  with a last-CTA merge timed in the graph. At M = 1 the prize is at most about 20 µs per step (0.06%); it grows with
+  MTP (below).
+- **Fold the sampler into `lm_head`?** The design lists F11, `lm_head` + sampling, as a planned fusion
+  (`openspec/changes/add-inference-engine/design.md`, decision 7). Inference (unverified): `lm_head`'s CTAs could keep
+  per-CTA best candidates, the last CTA to finish picks the token, and the logits write and re-read and one launch
+  boundary go away. Decision experiment: build it on the greedy path and compare the 4K step in a same-session trace.
+- **Reach the low-probability tail (SHA-962).** With 23 random bits per token the Gumbel noise spans only about 19.45
+  (from −2.81 to 16.64), so a token 20 or more logits behind the leader, at the sampling temperature, can never be
+  sampled for any seed; the `verify` reference uses the same bucket formula and cannot catch it (SHA-962, from two
+  codex-review cycles of PR #68). The same ticket rejects temperatures that round to zero in `f32` (`--temperature
+  1e-50` becomes greedy and ignores `--seed`). Decision experiment (SHA-962): draw more random bits per token, test with
+  controlled random words that a token 20 logits behind wins for some word, compare tail mass against analytic softmax
+  with an independent check, and time the pair in `verify --bench` before and after; more Philox words per token cost
+  more Philox calls (unverified).
+
+## How MTP changes the sampler
+
+MTP speculative decoding (SHA-775, status Later) drafts k = 4 tokens with the MTP layer and verifies them in one
+M = 5 pass. Per speculative step the sampler then runs:
+
+- **once per draft, at M = 1**, on the main `lm_head`'s logits, since the MTP layer has none (SHA-775). Four drafts
+  plus the verify pass put five sampler runs on the critical path of each step; at today's 20.6 µs per greedy argmax
+  that is about 0.1 ms (unverified arithmetic), small against vLLM's measured 63.5–65.1 ms per MTP step on spark-5
+  (measured: probes:SHA-774-flash-next-runtime/README.md §2).
+- **once over the 5 verify rows.** Greedy needs each row's argmax, compared with the next draft, accepting the longest
+  matching prefix plus one bonus token. Greedy output must be identical with MTP on and off (SHA-775 done-when;
+  design.md decision 8), which holds only if each verify row's logits are bitwise those of an M = 1 step (see
+  [gemv-m2-5.md](gemv-m2-5.md#design-constraints-already-decided)) and the tie rule is the same, lowest id first, as
+  `argmax_advance` already uses (code).
+- **Temperature needs probabilities.** Rejection sampling (Chen et al. 2023, the algorithm behind FlashInfer's
+  `chain_speculative_sampling`) accepts draft x with probability min(1, p(x) / q(x)), where p is the target and q the
+  draft distribution at that position, and on rejection samples from the normalised max(0, p − q). That needs each
+  verify row's maximum and log-sum-exp, the draft rows' too, and one uniform draw per position (published method;
+  application here unverified). The current sampler never computes a probability (code), so it cannot serve verify
+  at temperature > 0 as written. The design requires sampling to stay distribution-preserving (design.md, goals).
+- **Which rows, how many CTAs.** One 1,024-thread CTA per row would give 5 CTAs for verify, about the time of one row
+  if rows run in parallel on separate SMs (unverified); TensorFold split its per-row best over 32 CTAs per row because
+  a single row filled only one SM (published, above).
+- **Acceptance sets the payoff.** gb10-kernel-lab measured 82% acceptance on live traffic (92%, 86%, 79%, 72% by draft
+  position, about 4.3 tokens per step) and 47–58% on the A/B prompt (measured in vLLM: lab:REPORT.md §5).
+
+Decision experiment for the MTP sampler (SHA-775): a 5-row kernel returning max, lowest id and log-sum-exp per row,
+timed in `verify --bench` against `argmax_advance` at M = 1 in the same session; done when it costs no more than one
+`argmax_advance` and its greedy ids match `argmax_advance` on each row bitwise.
+
+## Measuring the sampler on GB10
+
+1. `verify <config> --bench` times the temperature pair as one row (`sample_temperature`) and checks greedy without
+   timing it. Note that its logits buffer is reused across launches.
+2. For the in-graph time, a node-level `PROFILE=nsys` trace of `generate` and `byte_budget.py`, which lists the
+   sampler under "kernels with no planner bytes". Run greedy and temperature separately: the graph holds one or the
+   other. A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user before every stop.
+3. Any change to the random-number path must keep `verify`'s exact-id check against the replayed Philox reference,
+   and SHA-962 adds an independent distribution check.

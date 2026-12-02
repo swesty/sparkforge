@@ -1,0 +1,204 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+Author: swesty
+-->
+
+# Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
+
+Last checked: 2026-12-02 (sparkforge `bcc88bb`, Linear SHA-979 and SHA-775; published work looked up the same day).
+Labels and source names are defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md);
+routing statistics are in [../moe-routing-flash-next.md](../moe-routing-flash-next.md).
+
+**Scope:** `Y = W X` for one weight matrix and M = 2 to 5 activation rows, the shape of an MTP verify pass: k = 4
+drafted tokens plus one, so M = k + 1 = 5 (SHA-775). It covers every GEMV class the Flash Next decode step uses: BF16
+(`lm_head`, `moe_router`, the PLE projections), MXFP8 (the GDN and QSA input and output projections, the shared
+expert), dense NVFP4, the grouped NVFP4 routed experts inside the fused MoE layer, and the HyperConnection mixer GEMVs.
+The M = 1 kernels and their numbers are in [gemv-m1.md](gemv-m1.md) and [moe-grouped-gemv.md](moe-grouped-gemv.md).
+The drafts themselves run at M = 1 (SHA-775) and belong to those pages. GDN recurrence, QSA attention and the PLE
+gather also need M > 1 work, owned by SHA-775, not here.
+
+## What is built today
+
+**Nothing for M = 2..5.** Every decode GEMV in sparkforge takes one activation row (code: `plan_gemv`, `plan_gemv_mx8`,
+`plan_gemv_fp4`, `plan_gemv_hc` and `plan_moe_mixed` in `src/plan.rs` have no row-count parameter). SHA-979, which
+owns the variants, is in status Later with no comments (Linear, read 2026-12-02); SHA-775 (MTP) is also Later.
+
+The only multi-row matrix kernel is the BF16 prefill GEMM (`mma.sync m16n8k16`, `cp.async`, `ldmatrix`), whose
+tiles are at least 64 rows tall (code: `plan_gemm_where` in `src/plan.rs`, `bm` in 64 or 128), so at M = 5 it would
+compute 59 padding rows of every 64. It has been timed only at M = 2048 (65.6–75.1 TFLOP/s; measured: PR #27,
+`docs/kernels.md` Part 1). No probe has timed it at small M.
+
+## The limit
+
+**Dense weights cost the same bytes at M = 5 as at M = 1**, if each weight is read once for all rows; only the
+activations and outputs grow, by kilobytes (for example `gemv_gdn_in_proj`'s output is 16,480 × 5 × 2 B = 165 KB at
+M = 5) (unverified arithmetic from the shapes in [gemv-m1.md](gemv-m1.md)). SHA-979's done-when states the same
+target: bytes per step close to the M = 1 bytes for dense weights.
+
+**Routed-expert bytes grow with U**, the number of distinct experts a layer touches across the M tokens. Measured on
+greedy Flash Next, U is 33.3 at M = 5 (sparkforge) and 34.6 (gb10-kernel-lab's vLLM routes), against 10 at M = 1 and
+48.1 for independent uniform routing (measured: [../moe-routing-flash-next.md](../moe-routing-flash-next.md)). With
+the planner's 132.7 MB per expert across 48 layers, a verify step at U = 33 reads about 10.4 GB against 7.34 GB for one
+token (unverified arithmetic in probes:SHA-979-expert-overlap/README.md). At the 262.6 GB/s peak that is a floor of
+about 39.6 ms against 27.9 ms for a plain step (unverified arithmetic). GDN state snapshots for rollback add up to
+0.45 GB of writes per step (unverified estimate in SHA-775).
+
+**Compute is far from the ridge on paper.** The ridge points against 262.6 GB/s are about 474 FLOP per byte for BF16
+`mma.sync`, 948 for FP8, 1,896 for NVFP4 and about 118 for FP32 FMA on CUDA cores (unverified arithmetic in
+[../gb10.md](../gb10.md#compute-peaks); the CUDA-core peak itself is not measured on GB10). A GEMV with M rows does 2M
+FLOP per weight element, so per weight byte: BF16 (2 B per element) M, MXFP8 (1 + 1/32 B) about 1.94 M, NVFP4
+(0.5 + 1/16 B) about 3.56 M. At M = 5 that is 5, 9.7 and 17.8 FLOP per byte, at least 6.6 times below even the
+CUDA-core ridge (unverified arithmetic).
+
+The FLOP ratio is not what decides it; instruction issue, registers and shared memory are. An estimate of the issue
+load (unverified arithmetic, inputs from [../gb10.md](../gb10.md)): 262.6 GB/s over 48 SMs at 2.53 GHz is 2.16 weight
+bytes per SM per cycle, so at M = 5 the multiply-adds alone are 5.4 (BF16), 10.5 (MXFP8) and 19.2 (NVFP4) FP32 FMAs
+per SM per cycle, against 128 FP32 lanes per SM (an unmeasured spec figure). At M = 1 the GEMVs issue on 10.5–17.7% of
+cycles (measured: probes:runs/2026-12-02-SHA-941-ncu-moe-down/summary.txt). If the loads, conversions and scale
+multiplies are shared across rows and only the multiply-adds and the final reductions scale with M, M = 5 adds at most
+about 15 points of issue for NVFP4 and less for the others, and stays bandwidth-bound on CUDA cores. That rests on
+two things nobody has checked: that the per-element dequantisation is shared across rows, and that the extra
+accumulators do not push the kernel past 64 registers (see "Design constraints").
+
+## Current best on GB10
+
+**Nothing measured at M = 2..5 in sparkforge.** The table lists the kernels SHA-979 needs variants for, with their
+M = 1 rate in the decode graph, the number an M = 5 variant has to hold while reading the same bytes. Graph numbers
+are the node-level trace at position 4096, sparkforge `b5efc54` (measured: probes:runs/2026-12-01-SHA-915-nsys-node-4096,
+joined with planned bytes in probes:SHA-916-decode-byte-budget/budget-sha915-4096.md; percentages recomputed against
+262.6 GB/s).
+
+| kernel | format | MB per step at M = 1 | M = 1 in graph, GB/s (%) | M = 2..5 variant | How known |
+|---|---|---|---|---|---|
+| `gemv_gdn_in_proj` | MXFP8 | 1,573.6 | 229 (87%) | none | measured; code |
+| `gemv_lm_head` | BF16 | 1,271.4 | 238 (91%) | none | measured; code |
+| `moe_mixed_gate_up`, `moe_mixed_down` (routed NVFP4 + shared MXFP8) | NVFP4 + MXFP8 | 1,046.9 + 523.7 at 10 experts; grows with U | 210 (80%), 206 (78%) | none | measured; code |
+| `gemv_hc_down_inject`, `gemv_hc_up`, `gemv_hc_down_final` | BF16 | 640.9 + 635.7 + 6.6 | 198 (75%), 224 (85%), 190 (72%) | none | measured; code |
+| `gemv_gdn_out_proj`, `gemv_qsa_in_proj`, `gemv_qsa_o_proj` | MXFP8 | 583.9 + 442.0 + 194.6 | 208 (79%), 230 (88%), 211 (80%) | none | measured; code |
+| `moe_router` | BF16 | 125.8 | 154 (59%) | none | measured; code |
+| `gemv_ple_key_proj`, `gemv_ple_value_proj` | BF16 | 52.4 + 13.1 | 225 (86%), 222 (85%) | none | measured; code |
+
+The one GB10 measurement of a whole verify step comes from vLLM, not sparkforge: with MTP k = 4 its engine step (four
+drafts plus one 5-token verify) took 63.5–65.1 ms at 4K–128K context, against 35.3–36.5 ms per token with MTP off over the same contexts, at
+36–67% draft acceptance on a repeated-passage prompt (measured: probes:SHA-774-flash-next-runtime/README.md §2 and §3;
+`docs/performance.md`). It says nothing about vLLM's GEMVs on their own.
+
+## What the measurements say
+
+1. **No sparkforge measurement exists at M > 1**, so every statement on this page about M = 2..5 speed is unverified
+   or published. Start from the M = 1 lessons in [gemv-m1.md](gemv-m1.md#what-the-measurements-say): the GEMVs are
+   latency-bound alone (`long_scoreboard` first, issue on 10–18% of cycles), wave tails cost the N = 2,560 projections
+   about 8 points, and registers above 64 cost a CTA per SM.
+2. **U at M = 5 is about a third below uniform routing** (33.3 against 48.1), and per-layer U ranges from 25–27 to
+   45–46 (measured: [../moe-routing-flash-next.md](../moe-routing-flash-next.md)). A grouped verify kernel's work per
+   layer therefore varies by almost 2× across layers and from step to step.
+3. **Real routes, not uniform draws, belong in the bench.** A uniform-route bench overstates U at M = 5 by about 44%
+   (unverified arithmetic in the routing page). The dumped routes are in
+   probes:SHA-979-expert-overlap/expert-ids.tsv.gz.
+4. **The gb10-kernel-lab live traffic accepted 82% of drafts** (92%, 86%, 79%, 72% by draft position), about 4.3
+   tokens per verify step, while the A/B benchmark prompt accepted 47–58% (measured in vLLM: lab:REPORT.md §5). The
+   verify GEMVs run every step whatever the acceptance, so their cost per emitted token falls as acceptance rises.
+
+## Design constraints already decided
+
+- **One K-split per linear, chosen for M = k + 1 and reused at M = 1** (decision 8 of
+  `openspec/changes/add-inference-engine/design.md`, "Shape-invariant target math" and "One K-split per linear";
+  D8 in the design amendment, PR #11; SHA-756 and SHA-775 comments, 2026-11-20). Every kernel that runs in both decode
+  and verify must compute each row with the same reduction partition and order, so a position's logits are bitwise
+  identical in both shapes and greedy output does not change with MTP on or off (code: design). The basetenlabs
+  reference lets its split grow with M and so promises only distributional equivalence; sparkforge rejected that
+  (SHA-775 comment).
+- **What that means for today's kernels** (code: `src/plan.rs`): the BF16 and MXFP8 GEMVs do not split K across CTAs
+  (each warp owns whole rows), so only their in-warp lane slicing and shuffle order must stay fixed. The dense NVFP4
+  GEMV splits K to reach about 20 busy warps per SM, with the split computed from tiles × slots (`plan_gemv_fp4`); the
+  F9 MoE kernels compute theirs from the top-k count (`knee_splits`, `plan_moe_mixed`); the HyperConnection down GEMV
+  splits across its 4 streams (`plan_gemv_hc`). Inference (unverified): a verify kernel that derived the MoE split
+  from U instead of the top-k count would change the per-row partition, so the split has to be fixed per linear at
+  plan time, and a graph captured once must cover U from 10 to 50 with a fixed grid (idle CTAs exiting, or persistent
+  CTAs dealing work).
+- **CUDA cores or `mma.sync` is one choice for both shapes.** Inference (unverified): `mma.sync` does not promise the
+  same summation order as a chain of FMAs, so a verify GEMV on tensor cores would force the M = 1 GEMV onto the same
+  tensor-core path to keep bits identical, and that M = 1 path would then have to match today's 89–96% isolated
+  (87–91% in the graph) for the large projections. TensorFold's expert kernel takes this route: one `mma.sync` kernel
+  for 1 to 16 rows (published, below).
+- **Derive tiles, rings and grids from GB10**, not from the datacenter reference: 101,376 B of shared memory per
+  block, 48 SMs (a two-wave grid is about 96 CTAs, not about 300), 24 MiB of L2 (SHA-979, SHA-756 comment; design.md
+  "Transfer rules").
+- **Shared memory for staged activations grows with M.** The BF16 and MXFP8 GEMVs stage the activation row in shared
+  memory, K × 2 bytes per CTA (code: `smem_bytes: l.k * 2` in `plan_gemv` and `plan_gemv_mx8`); the NVFP4 GEMV stages
+  nothing (`smem_bytes: 0`). Staged naively at M = 5, K = 2,560 needs 25,600 B (3 CTAs per SM with the 1 KB per-block
+  reservation), and K = 6,144 (`gemv_gdn_out_proj`, `gemv_qsa_o_proj`) needs 61,440 B, so only one CTA fits per SM
+  (unverified arithmetic from the code and [../gb10.md](../gb10.md)). The HyperConnection down GEMV keeps one stream
+  in static shared memory (2 × hidden bytes plus scratch, under the 48 KB static limit, code: `plan_gemv_hc`): at
+  M = 5 that is about 25.6 KB, still under the limit (unverified arithmetic).
+- **Registers grow with M.** A warp with r output rows holds r × M accumulators per lane (unverified: depends on the
+  kernel). The BF16 GEMV uses up to 4 rows per warp (code: `plan_gemv`), so 20 accumulators at M = 5. Each step past
+  64 registers per thread costs a resident CTA per SM ([../gb10.md](../gb10.md#occupancy-by-register-count), measured).
+
+## Tried, and what happened
+
+Nothing yet at M = 2..5. The nearest probes were functional: on spark-5 a 1-D bulk async copy (`cp.async.bulk` with
+`mbarrier` completion) of 4 KB matched byte for byte, and `cvt.rn.f16x2.e2m1x2` decoded all 256 FP4 byte values,
+so a loader-warp `mma.sync` GEMV is buildable on GB10; its speed was not measured (measured, functional only:
+`openspec/changes/add-inference-engine/design.md`, SHA-756 comment of 2026-11-20).
+
+## Published, not yet tried on GB10
+
+Looked up 2026-12-02; each PR's title, date and quoted numbers were read from the PR itself that day, and TensorFold's
+kernels from its source at `202e7e26a` with their commit messages. Numbers are the authors', not re-run here. "On
+GB10 by its authors" means the authors report a DGX Spark measurement; it is still "not yet tried on GB10" in
+sparkforge until a probe here reproduces it.
+
+| technique | source, license, date | reported result | what it would test here |
+|---|---|---|---|
+| CuTe DSL BF16 skinny GEMM for M = 1, 2 and 4 with per-shape plans chosen by measurement, routed only on capability `(12, 1)` (`SM121_SKINNY_GEMM_PLANS`) | vLLM PR #62956, Apache-2.0, merged 2026-10-31 | On GB10 by its authors, CUDA graph, weights rotated out of L2: 238–283 GB/s at M = 1; 1.04–1.36× faster than cuBLAS at M = 2 and 4. Per shape the time hardly moves with M: (12,576 × 4,096) 429 / 425 / 429 µs and `lm_head` (77,440 × 4,096) 2,663 / 2,655 / 2,581 µs at M = 1 / 2 / 4. With MTP k = 3 (one M = 4 verify plus three M = 1 drafts) the decode step fell 3.6% | The nearest published GB10 evidence that a BF16 GEMV stays bandwidth-bound to M = 4: about 240 GB/s at all three M for the 12,576 × 4,096 shape (unverified arithmetic: 103 MB of BF16 weights over 425–429 µs). The PR does not say whether the kernel uses tensor cores (not checked here) |
+| Few-row GEMM for 2–24 activation columns: each weight read once and decoded into int8 MMA fragments, a per-warp `cp.async` ring, weights prefetched to L2 first on Spark | llama.cpp PRs #31533 (merged 2026-11-12) and #32610 (NVFP4, merged 2026-12-02), MIT | On GB10 by its authors: the tensor-core few-row path only beats the vector kernel from 9 tokens for NVFP4 (from 8 with 4-bit activations); on DGX Spark the few-row verify pass is 1.06–1.16× faster at 12–24 tokens (1.13× is their RTX 5090 figure) | The nearest published GB10 evidence on CUDA cores against tensor cores: in their kernel, tensor cores did not pay below about 8 rows, which covers all of M = 2..5 |
+| Few-row grouped MoE GEMM (MUL_MAT_ID) for 2–8 tokens, an expert/entry table built in shared memory | llama.cpp PR #32065, MIT, merged 2026-11-17 | On GB10 by its authors: pays from 2 tokens; Qwen3.6-35B-A3B 1.03–1.10× at 2–8 tokens | The grouped verify kernel: each distinct expert read once for every token row that picked it |
+| One NVFP4 expert kernel for 1 to 16 rows: `mma.sync m16n8k16` with the token rows as the A operand and FP4 pairs converted to BF16 as the B operand, the E4M3 block scale applied to each MMA output, an expert-major plan built on the GPU, no split-K | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `zig/kernels/cuda/nvfp4_experts.cu` | No isolated number published. At M = 5 it uses 5 of 16 MMA rows | One code path for M = 1 and M = 5, which meets the shape-invariance rule by construction. Whether it holds the bandwidth at M = 1 is the question (unverified on GB10) |
+| Equal-wave dealing of expert work units, two warps per unit when every half unit fits the grid | TensorFold `202e7e26a`, `nvfp4_expert_waves` in `nvfp4_experts.cu`, commit `0afe9dd51`, 2026-10-28 | On GB10 by its authors, routed gate/up: −6% time at one row, −11% at four, −2% at five and eight | Wave tails at verify, where the work per layer moves with U |
+| Gathered-row W4A16 GEMV for a sparse draft `lm_head`: a half-warp per picked row, tokens the fastest grid axis so shared rows hit L2 | FlashInfer PR #9780, Apache-2.0, merged 2026-11-20 | On GB10 by its authors: 217 GB/s at M = 1 | The drafts' `lm_head`: drafts use the main 1.27 GB `lm_head` (SHA-775), so four drafts would read about 5.1 GB per step at M = 1 (unverified arithmetic); a sparse or truncated draft head (SHA-781) cuts that |
+| A loader warp streams pre-packed weights into a shared-memory ring with `cp.async.bulk` and an `mbarrier`; the other warps run `mma.sync` with the weights as the 16-row operand, for 1–16 token rows | basetenlabs/deepseek-ultrafast `76766a9`, Elastic License 2.0 (ideas only, copy no code), studied 2026-11-20 (SHA-756 comment) | Datacenter Blackwell; tuned for about 228 KB of shared memory per SM and about 300 CTAs; its K-split grows with M | The bulk copy and the FP4 conversion work on GB10 (see "Tried"). Ring depth and grid must be re-derived, and the K-split fixed per linear |
+
+## Open questions
+
+- **At what M does a verify GEMV stop being bandwidth-bound on GB10?** The issue estimate above says not before M = 5
+  on CUDA cores (unverified); vLLM's skinny GEMM takes the same time at M = 1, 2 and 4 on GB10 (published, PR #62956);
+  and llama.cpp's GB10 data put the tensor-core crossover at 8–9 rows (published, PR #32610). The claim in SHA-979 and
+  SHA-753 that swap-AB `mma.sync` beats CUDA-core FMA at M ≥ 2 has no GB10 measurement behind it. Decision experiment
+  (SHA-979): time M = 1..8 variants of one MXFP8 GEMV (`gemv_gdn_in_proj`, 16,480 × 2,560) and one BF16 GEMV
+  (`gemv_lm_head` or the Llama `gemv_o_proj`) with `verify --bench`, each as a CUDA-core and an `mma.sync` version,
+  weights rotated out of L2; record the M where GB/s falls more than 5% below M = 1. If the CUDA-core version holds
+  within 5% to M = 5, build the verify variants on CUDA cores.
+- **Can the verify kernel also be the M = 1 kernel without losing bandwidth?** Shape invariance means one path for
+  both. Decision experiment: in the same session, time the M = k + 1 kernel launched at M = 1 against today's M = 1
+  kernel, and check that its row outputs are bitwise equal at M = 1 and M = 5 for the same input row. A loss of more
+  than 2% at M = 1 makes the choice a trade between plain decode and MTP.
+- **Loader-warp `mma.sync` or CUDA-core dequant for the NVFP4 expert shapes?** Decision experiment (SHA-756 comment):
+  benchmark the 2,560 × 640 and 640 × 2,560 expert GEMVs both ways with `verify --bench`, L2 rotated. If the CUDA-core
+  version already reaches about 225 GB/s, the loader-warp design matters mainly for small GEMVs and the verify shapes.
+- **How should a captured graph deal U distinct experts?** At M = 5, U is bounded by 10 and 50 per layer, and its
+  per-layer means range from 25–27 to 45–46 (measured routing). Decision experiment (SHA-979): an M = 5 grouped
+  gate/up and down bench driven by windows of the dumped routes in probes:SHA-979-expert-overlap/expert-ids.tsv.gz,
+  with a fixed grid sized for U = 50 against persistent CTAs; report bytes as U × per-expert bytes with the U used,
+  and GB/s against the M = 1 layer.
+- **Stage activations in shared memory or read them from L2?** At M = 5 and K = 6,144, staging leaves one CTA per SM
+  (unverified arithmetic above). Decision experiment: `gemv_gdn_out_proj` at M = 5 with activations staged, staged in
+  K chunks, and read from global memory (L2), timed in one session.
+- **Does a verify step cost close to its byte floor?** Its floor at U = 33 is about 39.6 ms at 262.6 GB/s against
+  27.9 ms for a plain step (unverified arithmetic). Answered only once the variants exist; measure the M = 5 step in a
+  node-level trace and rank by overlap windows as at M = 1.
+
+## Measuring a verify GEMV on GB10
+
+1. `verify <config> --bench` gets M = 2..5 rows per kernel (SHA-979 done-when: each variant passes against the M = 1
+   kernel). Rotate weights out of L2 as at M = 1 (at least 8 copies of a 43.5 MB matrix), and time real scale bytes
+   for quantised formats ([gemv-m1.md](gemv-m1.md#measuring-a-gemv-on-gb10)).
+2. Check bits, not only tolerance: each row of an M = k + 1 launch must equal the M = 1 launch on that row bitwise,
+   because the spec makes greedy output identical with MTP on and off (design.md decision 8).
+3. Report bytes the way SHA-979 asks: dense weights once per step whatever M; experts as U × per-expert bytes, with
+   the U and the route source (recorded routes, not uniform draws).
+4. Compare against a same-session M = 1 run of the same kernel, and save the run with `tools/save-run.sh <ticket>
+   <label> -- verify <config> --bench` from a checkout synced by `tools/spark-sync.sh`.
+5. A full-model verify step needs SHA-775's runtime. Trace it with `PROFILE=nsys`, then `byte_budget.py` and
+   `window_rank.py` from sparkforge-probes. A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user
+   before every stop.

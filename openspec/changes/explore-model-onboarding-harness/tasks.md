@@ -51,8 +51,8 @@ Each numbered group is sized to become its own Linear issue under SHA-921. Any t
 
 ## 8. Knowledge pack
 
-- [ ] 8.1 Write the pack: the GB10 target model, the op classes the planner supports and how one is added, current architecture patterns (sliding-window and global attention, looped layers, softcaps, hybrid linear attention, MoE routing variants), batch-1 decode kernel practice, and how Llama, Qwen3-30B-A3B and Flash Next were brought in. Only material written for the pack. Verify: each page is reviewed by Shawn in the PR.
-- [ ] 8.2 Pack checks in `cargo test`: every file has an author and license header, and the GB10 page agrees with `target.rs` on SM count, shared memory per block, L2 and bandwidth. Verify: removing a header or editing the SM count makes the test fail, naming the file or value.
+- [x] 8.1 Write the pack: the GB10 target model, the op classes the planner supports and how one is added, current architecture patterns (sliding-window and global attention, looped layers, softcaps, hybrid linear attention, MoE routing variants), batch-1 decode kernel practice, and how Llama, Qwen3-30B-A3B and Flash Next were brought in. Only material written for the pack. Verify: each page is reviewed by Shawn in the PR.
+- [x] 8.2 Pack checks in `cargo test`: every file has an author and license header, and the GB10 page agrees with `target.rs` on SM count, shared memory per block, L2 and bandwidth. Verify: removing a header or editing the SM count makes the test fail, naming the file or value.
 
 ## 9. Kernel registry (local)
 

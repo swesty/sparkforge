@@ -23,9 +23,11 @@ context: |
 
   GB10 facts every proposal must respect: 48 SMs; 101,376 B dynamic smem per block after opt-in
   (48 KB without); 1536 threads and 64K registers per SM; 24 MB L2; ~273 GB/s nominal LPDDR5X,
-  ~245-251 GB/s measured by the BF16 GEMV here. Warp-level `mma.sync` only (BF16 m16n8k16, FP8
+  262.6 GB/s peak streaming read measured on spark-5, 235-251 GB/s for the BF16 GEMV across days
+  (bandwidth by access pattern: knowledge/gb10.md). Warp-level `mma.sync` only (BF16 m16n8k16, FP8
   m16n8k32, block-scaled FP4 `kind::mxf4nvf4` m16n8k64); NO tcgen05, TMEM or WGMMA. Batch-1 decode
-  is DRAM-bandwidth bound, so decode wins come from fewer bytes and fewer launches.
+  is DRAM-bandwidth bound, so decode wins come from fewer bytes and fewer launches. Before sizing
+  kernel work, read knowledge/gb10.md and the kernel class's playbook in knowledge/playbooks/.
 
   Conventions:
   - Every planner number comes from the config or target.rs; no per-model hand tuning.

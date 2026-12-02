@@ -1,0 +1,152 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+Author: swesty
+-->
+
+# Playbook: MoE decode layer and grouped expert GEMVs
+
+Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). Labels and source names are
+defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md); routing statistics are in
+[../moe-routing-flash-next.md](../moe-routing-flash-next.md).
+
+**Scope:** one decode token through an MoE layer: the router GEMV and top-k (`moe_router`), the grouped routed-expert
+GEMVs, the shared expert, SiLU and the weighted combine. Kernels: `moe_mixed_gate_up` and `moe_mixed_down` (Flash
+Next, fusion F9), `moe_gate_up` and `moe_down` (Qwen3-30B-A3B, BF16), and the grouped NVFP4 `gemv_expert_gate_up` /
+`gemv_expert_down` of the composed fallback path.
+
+## The limit
+
+The layer's bytes are fixed by the routing: the router's weights, the top-k experts' weights and the shared expert's.
+For Flash Next (512 experts, top 10, NVFP4 routed experts, an MXFP8 shared expert of the same width, hidden 2,560) a
+layer reads 35.3 MB: about 2.6 MB of router weights and 32.7 MB of experts (gate/up 21.8 MB, down 10.9 MB) (code:
+the planner's byte counts, PR #39). At 262.6 GB/s the experts take 124.5 µs. The router's top-k must finish before
+any routed weight address is known, so its time adds to the experts' unless the next kernel streams something that
+does not depend on it (unverified: no kernel does this yet; see open questions).
+
+Across a step, the three MoE kernels move 1,696 MB of Flash Next's 7,337 MB and take 8.35 ms against a 6.46 ms floor
+at 262.6 GB/s: **1.88 ms per step over the floor**, and `moe_mixed_gate_up` alone, 0.99 ms over, is the largest
+single-kernel gap in the step (the five dense GEMVs of [gemv-m1.md](gemv-m1.md) sum to about 2.4 ms) (measured:
+probes:SHA-916-decode-byte-budget/budget-sha915-4096.md, recomputed at 262.6 GB/s).
+
+## Current best on GB10
+
+Isolated numbers are `verify --bench` at main `835712a` with weights rotated over expert sets read from DRAM
+(measured: probes:runs/2026-12-01-SHA-baseline-main-835712a-*). Graph numbers are the node-level trace at position
+4096, sparkforge `b5efc54` (measured: probes:runs/2026-12-01-SHA-915-nsys-node-4096, with
+probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Percentages are of 262.6 GB/s.
+
+| kernel | what it reads per launch | isolated | in graph, per step (48 layers) | How known |
+|---|---|---|---|---|
+| Flash Next `moe_router` (BF16 512 × 2,560, top 10) | 2.6 MB | 16.3 µs, 161 GB/s (61%) | 0.82 ms, 154 GB/s (59%), 0.34 ms over floor | measured |
+| Flash Next `moe_mixed_gate_up` (10 routed NVFP4 + shared MXFP8 gate/up, SiLU, shared gate) | 21.9 MB (Nsight Compute; planner 21.8) | in the layer row | 4.98 ms, 210 GB/s (80%), 0.99 ms over floor | measured |
+| Flash Next `moe_mixed_down` (routed + shared down, weighted combine) | 11.0 MB (Nsight Compute; planner 10.9) | in the layer row | 2.55 ms, 206 GB/s (78%), 0.55 ms over floor | measured |
+| Flash Next MoE layer, 3 launches | 35.3 MB | 150.9 µs, 234 GB/s (89%); 144.6–147.2 µs in PRs #51 and #54 | 8.35 ms, 203 GB/s (77%) | measured |
+| Qwen3-30B-A3B MoE layer (BF16, 128 experts, top 8, no shared expert), 3 launches | 76.0 MB per expert set | 322–335 µs, 227–236 GB/s (86–90%) | not traced | measured: baseline run, `docs/kernels.md` Part 4 |
+| Qwen3-30B-A3B `moe_router` (128 × 2,048, top 8) | 0.5 MB | 7.9 µs, 66 GB/s | not traced | measured: baseline run |
+| Grouped NVFP4 `gemv_expert_gate_up`, Flash Next, 10 experts | 18.4 MB | 82.8 µs, 223 GB/s (85%) | composed path only | measured: baseline run |
+| Grouped NVFP4 `gemv_expert_down`, Flash Next, 10 experts | 9.2 MB | 43.4 µs, 212 GB/s (81%) | composed path only | measured: baseline run |
+| Grouped NVFP4 `gemv_expert_gate_up`, Qwen3-30B-A3B, 8 experts | 14.2 MB | 58.9 µs, 240–241 GB/s (92%) | – | measured: `docs/kernels.md` Part 4 (2026-11-25) |
+
+The F9 launch geometry in that run: gate/up 125 routed + 81 shared CTAs with 10 K splits; down 150 routed + 320 shared
+CTAs with 3 K splits, 8 warps each (measured: baseline run output; code: `plan_moe_mixed` in `src/plan.rs`).
+
+## What the measurements say
+
+1. **The bytes are right; the rate is not.** Nsight Compute reads 21.90 MB per `moe_mixed_gate_up` launch and 10.95 MB
+   per `moe_mixed_down` launch, what the planner says, with 30.2 of 32 bytes used per DRAM sector (measured:
+   probes:SHA-916-decode-byte-budget/ncu-summary-b5efc54.txt, probes:SHA-941-hc-down/README.md, ncu section).
+   Fewer bytes per layer would need a different format, not a different kernel.
+2. **Each kernel is latency-bound alone, at about 200 GB/s.** `moe_mixed_down` issues on 17.7% of scheduler cycles
+   with 0.23 eligible warps; `long_scoreboard` is the top stall in both (measured: same ncu section).
+3. **Occupancy and wave tails.** Gate/up runs at 80 registers, so 3 CTAs per SM and 50% theoretical occupancy, over
+   1.43 waves; down at 64 registers (67%) over 2.45 waves, with a `membar` stall of 3.8 cycles per issue (measured:
+   probes:SHA-916-decode-byte-budget/ncu-summary-b5efc54.txt). Unverified: that the `membar` comes from down's split-K
+   counters and last-arrival combine, and that these causes make up most of the gap (SHA-804).
+4. **The MoE overlap window gets nothing from overlap.** In the graph, the window `moe_mixed_down > gemv_hc_down_inject
+   > gemv_hc_up` (46 per step) moves 1,110 MB at 195 GB/s, 0.98 ms over plan at 235 GB/s, the top row of the windowed
+   ranking; the DeltaNet window of the same step runs at 233 GB/s, above its kernels' isolated 208–215 GB/s (measured:
+   probes:SHA-977-window-ranking/README.md, probes:SHA-941-hc-down/README.md).
+5. **The MoE kernels start no weight stream before they wait.** On the PDL branch, `moe_mixed_gate_up` and
+   `moe_mixed_down` call `pdl_entry()` (launch dependents, then wait) as their first statement, because their routed
+   weight addresses depend on the router's `ids`; the dense GEMVs prefetch their rows into L2 before waiting (code:
+   `src/codegen.rs` at SHA-941 `2166419`, quoted in probes:SHA-941-hc-down/README.md). Inference (unverified): this is
+   why the MoE window gains nothing from overlap. The shared expert's rows do not depend on `ids` and could be
+   prefetched either way.
+6. **Ten experts per launch pay a fill-and-drain cost.** The same grouped NVFP4 gate/up kernel reads 228–234 GB/s with
+   20 or 40 experts per launch and 220–223 GB/s with 10, captured in a graph or not; nsys shows a 2.1 µs gap between
+   launches (measured: PR #20, SHA-804).
+7. **Shared-memory bank conflicts are real but cheap.** The shared expert's `mx8_dot` reads with a 32-byte stride for
+   16-byte loads, a 2-way conflict; Nsight Compute estimates 3.9% for `moe_mixed_down` (measured: SHA-941 ncu section).
+8. **Expert-set rotation matters for timing.** Random expert draws from one weight table read up to 10% faster from L2
+   reuse, so the bench rotates sets so that no expert is reread within 3 × L2 (measured: `docs/kernels.md` Part 4). The
+   MoE layer bench moved to rotated 35.3 MB sets read from DRAM in PR #45; rows before and after are not comparable.
+9. **No cross-step L2 reuse to count on.** A step streams 7.3 GB through the 24 MB L2, so a hot expert's weights are
+   evicted long before the next token's layer reads them again (unverified inference from the byte budget; the skew in
+   [../moe-routing-flash-next.md](../moe-routing-flash-next.md) does not change that at M = 1).
+
+## Tried, and what happened
+
+| change | result | How known |
+|---|---|---|
+| One grouped launch for all top-k experts instead of a launch per expert (Qwen3-30B-A3B) | decode estimate at 32K 42.99 → 40.64 ms (23.3 → 24.6 tok/s) | measured: PR #34 |
+| Composed Flash Next layer: grouped NVFP4 routed GEMVs, MXFP8 shared GEMVs, `silu_mul` over 11 slots, `moe_combine` (7 launches) | 161.7 µs (217 GB/s) | measured: PR #34 |
+| F9: routed NVFP4 and shared MXFP8 gate/up with SiLU and the shared gate in one kernel; routed and shared down with the combine in the last arrival's reduce (3 launches) | 142.1–148.3 µs against 160.9–162.1 µs for the 7-launch layer in the same session | measured: PR #39 |
+| All loads of a 4-tile group before the math; one global scale per tile | grouped NVFP4 gate/up 211 → 220–223 GB/s; the 4-scales-per-lane version had regressed to 198 GB/s at 68 registers | measured: PR #20 |
+| Split K to the 20-warps-per-SM knee, without the dense GEMV's one-wave cap (the shared expert's CTAs fill the tail) | adopted in F9 | code: `knee_splits`, `plan_moe_mixed` in `src/plan.rs` |
+| Shared down rows summed in f64 in the down partials, so a row sum past the f32 range survives the gate | adopted, no bandwidth cost measured separately | code: `MoeMixedPlan::dn_workspace_bytes` in `src/plan.rs`; PR #42 |
+| PDL phase 2 on the decode graph: dense GEMVs prefetch before the wait, MoE kernels wait first | `moe_mixed_down`'s critical-path time rose 1.08 ms per step while the step fell 0.56 ms overall | measured: probes:SHA-948-pdl/README.md |
+| gb10-kernel-lab: profile vLLM's b12x prefill MoE kernel (4,096-token chunks) toward a rewrite | it filled L2 from DRAM at 178 GB/s, 75% of achievable, reading only 8% more than the unique bytes; the rewrite was stopped as worth 3–5% of prefill. Prefill, not decode, but the same lesson: measure the floor before a rewrite | measured: lab:REPORT.md §13.11 |
+
+## Published, not yet tried on GB10
+
+Looked up 2026-12-02; each PR's title, date and quoted numbers were read from the PR itself that day, and TensorFold's
+kernels from its source at `202e7e26a` with their commit messages. Numbers are the
+authors'. **Of the published MoE decode kernels found, only TensorFold's NVFP4 expert kernel reports GB10 measurements
+of its own changes.** The fastest FlashInfer SM12x kernels are gated to compute capability 12.0 and tuned for the RTX PRO
+6000's 188 SMs. Re-derive any of them for 48 SMs before trusting it.
+
+| technique | source, license, date | reported result | what it would test here |
+|---|---|---|---|
+| One launch for M ≤ 8 that reads the router's top-k ids directly (no routing pre-pass), CUDA-core FP4 dot products with non-coherent loads and an L2 prefetch, SwiGLU fused, phases separated by a grid barrier, grid sized to the fewest CTAs that finish in the fewest rounds | FlashInfer b12x "direct micro" MoE: PR #3066 (merged 2026-04-15), PR #6211 (merged 2026-10-28), Apache-2.0 | RTX PRO 6000: 24.2 µs at 1 token, 8 tokens 118.0 → 88.7 µs. The 8-token path is gated to cc 12.0 | Whether one launch with a grid barrier beats F9's two launches on 48 SMs. A grid barrier needs every CTA resident at once (at most 6 CTAs of 256 threads per SM here), which caps the CTAs that stream weights |
+| Persistent cooperative W4A16 MoE kernel at 1 token; PDL-chained tiles at 4 and 16 tokens | FlashInfer PR #9572, Apache-2.0, merged 2026-12-02 | RTX PRO 6000 at 1 token: 16.45 µs against 20.53 µs for stock b12x. Gated to cc 12.0 and validated SM counts, so GB10 is excluded | A persistent MoE kernel is the alternative to whole-wave grid sizing in SHA-804 |
+| Low-M MXFP8 grouped GEMM with a direct BF16 top-8 combine, chained with PDL | SGLang PR #53369, Apache-2.0, merged 2026-11-27 | RTX PRO 6000 and RTX 5090: −0.49 to −0.77 ms per decode step | The PDL chaining between grouped GEMM and combine; sparkforge's MoE kernels wait before any weight load (see open questions) |
+| Two kernels: gate/up with SwiGLU and no sort or gather, then down with an FP32 top-k weighted reduction | FlashInfer PR #4310, Apache-2.0, open since 2026-08-01 | RTX PRO 6000: 2.17× over CUTLASS at M = 1 | Nothing new: the same split as sparkforge's `Bf16Fused` and F9 layers (code: `MoePath` in `src/plan.rs`) |
+| Few-row grouped GEMM for 2–8 tokens with an expert/entry table built in shared memory, fused with activation quantisation | llama.cpp PR #32065, MIT, merged 2026-11-17 | On GB10 by its authors: the few-row path pays from 2 tokens; Qwen3.6-35B-A3B 1.03–1.10× at 2–8 tokens | The M = 2..5 grouped GEMV (SHA-979): read each distinct expert once for every token row that picked it |
+| Overlap the routing front end with weight streaming, for example an L2 prefetch of the first experts' weights | lab:REPORT.md §13.11 (2026-11-19), proposed for b12x prefill, not built | – | Whether `moe_mixed_down` can prefetch its experts' tiles once `ids` is known (see open questions) |
+| Expert-major plan built on the GPU (`items` = expert, first row, count; `members` = the rows), then one warp per 32 output columns of one expert over the whole K, with `mma.sync m16n8k16`: up to 16 token rows as the A operand, FP4 pairs converted to BF16 as the B operand, the E4M3 block scale applied to each MMA output. No split-K | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `zig/kernels/cuda/nvfp4_experts.cu`, `experts.cuh` | No isolated number published; the same kernel serves 1 to 16 rows | The M = 2..5 verify step (SHA-979): one code path from M = 1 up, each distinct expert read once per window. At M = 1 it wastes 15 of 16 MMA rows, which is free if the kernel stays bandwidth-bound (unverified on GB10) |
+| Equal waves, plus two warps per unit (16 columns each) when every half unit fits the grid, so a one-row plan (Flash Next's 11 items) streams with twice the warps | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `nvfp4_expert_waves` and the half-unit form in `nvfp4_experts.cu`, commit `0afe9dd51`, 2026-10-28 | On GB10 by its authors: gate/up −6% at one row, −11% at four, −2% at five and eight; down −1.5% at four and five. Tokens unchanged | SHA-804's wave tails (`moe_mixed_gate_up` 1.43 waves, `moe_mixed_down` 2.45). Our kernels split K with a last-arrival merge, so the dealing must keep each tile's split order |
+| Two weight stages in registers (16-byte non-coherent loads, refilled right after each is summed) instead of a shared-memory ring on sm_121 | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `nvfp4_experts.cu`, commit `5c592f40f`, 2026-11-19 | On GB10 by its authors: the shared ring halved resident blocks and cost 1.8%; the register ring was level | More bytes in flight per warp at the same occupancy; relevant while `moe_mixed_gate_up` is held to 3 CTAs per SM by 80 registers |
+| Router GEMV rewritten in CUDA in a vLLM kit for DeepSeek-V4.1 | jayleaton/deepseek-v41-tensorfold-spark (Apache-2.0), read in the 2026-11-18 TensorFold study | +4–7% decode | Our `moe_router` runs at 59% of peak with 23% occupancy (SHA-942) |
+
+## Open questions
+
+- **Can `moe_mixed_down` stream its weights during `moe_mixed_gate_up`?** Decision experiment (from
+  probes:SHA-941-hc-down/README.md): in `moe_mixed_gate_up`, call `pdl_launch_dependents()` after its `pdl_wait()`, so
+  its dependents start only once the router has finished; `moe_mixed_down` can then read `ids` and `prefetch_l2` its
+  experts' down tiles and the shared rows before its own wait. Compare the MoE window and the 4K step against a
+  same-session base.
+- **How much do registers and wave tails cost?** Decision experiment (SHA-804): bring gate/up to 64 registers or fewer
+  and size both grids to whole waves on 48 SMs (or persistent CTAs), one change at a time, in the graph. Done at 90% of
+  262.6 GB/s.
+- **Can the router stop being a serial 0.8 ms per step?** It runs 64 CTAs at 23% occupancy, 0.22 waves (measured:
+  ncu summary). Decision experiment (SHA-942): more CTAs over the 512 expert rows with the same deterministic top-k,
+  timed in the graph; and, separately, whether the shared expert's gate/up can run beside it.
+- **Why does Qwen3-30B-A3B's grouped gate/up read 240 GB/s and Flash Next's 223?** Shapes differ (8 experts of
+  1,536 × 2,048 against 10 of 1,280 × 2,560), and so do splits per tile. Not explained. Decision experiment: time the
+  Flash Next shape with 8 experts and the Qwen shape with 10 in one session.
+- **What does a verify step (M = 2..5) cost?** At M = 5 a layer touches about 33 distinct experts, not 50, so a
+  verify step reads about 10.4 GB against 7.34 GB for one token (unverified arithmetic in
+  probes:SHA-979-expert-overlap/README.md from measured routing). A grouped kernel for M > 1 should read each distinct
+  expert once and apply it to every token row that picked it. Owned by SHA-979; the M = 2..5 playbook will hold the
+  measurements.
+
+## Measuring an MoE kernel on GB10
+
+1. `verify <config> --bench` rotates expert sets read from DRAM and checks routing and combine bitwise across replays;
+   keep both when changing the kernel.
+2. Compare against the same-session main build: single runs of the layer spread several percent (PR #42: 145.5–156.4
+   µs over 16 runs, mean 149.9 µs, against main's 149.2 µs in the same session).
+3. Confirm in the graph with `byte_budget.py` and `window_rank.py`, as in [gemv-m1.md](gemv-m1.md#measuring-a-gemv-on-gb10).
+   The MoE window is the unit to rank: a faster `moe_mixed_down` can leave the window unchanged.
+4. For stalls and bytes, Nsight Compute on `verify`'s launches (`-k 'regex:^(moe_mixed_down|moe_mixed_gate_up)$'`), as
+   root, with the cold-L2 default (see probes:SHA-941-hc-down/README.md for the exact command).
