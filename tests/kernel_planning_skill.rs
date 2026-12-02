@@ -29,6 +29,22 @@ fn pack_paths(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The pack paths in the playbook column (the last cell) of the "## Step 0" table's body rows: the routing from kernel
+/// names to playbooks. Mentions elsewhere in the skill don't count, so moving a path out of the table into prose fails.
+fn step0_playbooks(text: &str) -> BTreeSet<String> {
+    let section = text
+        .split_once("\n## Step 0")
+        .map(|(_, rest)| rest.split_once("\n## ").map_or(rest, |(s, _)| s))
+        .expect("SKILL.md must have a \"## Step 0\" section");
+    section
+        .lines()
+        .filter(|l| l.starts_with('|'))
+        .skip(2) // header and separator
+        .filter_map(|row| row.trim().trim_end_matches('|').rsplit('|').next())
+        .flat_map(pack_paths)
+        .collect()
+}
+
 /// Playbook paths (`knowledge/playbooks/<name>.md`) that exist on disk but `named` does not contain.
 fn missing_playbooks(dir: &Path, named: &BTreeSet<String>) -> Vec<String> {
     let mut missing: Vec<String> = std::fs::read_dir(dir)
@@ -68,9 +84,19 @@ fn every_pack_page_the_skill_names_exists() {
 }
 
 #[test]
-fn every_playbook_is_in_the_skill() {
-    let missing = missing_playbooks(&root().join(PLAYBOOKS), &pack_paths(&skill_text()));
-    assert!(missing.is_empty(), "playbooks missing from SKILL.md's kernel-class table:\n{}", missing.join("\n"));
+fn every_playbook_is_in_the_step0_table() {
+    let missing = missing_playbooks(&root().join(PLAYBOOKS), &step0_playbooks(&skill_text()));
+    assert!(missing.is_empty(), "playbooks missing from SKILL.md's Step 0 kernel-class table:\n{}", missing.join("\n"));
+}
+
+#[test]
+fn a_playbook_mentioned_only_in_prose_is_not_routed() {
+    let text = "# Skill\n\n## Step 0: find the kernel class\n\n| kernels | playbook |\n|---|---|\n\
+                | `gemv_*` | `knowledge/playbooks/gemv-m1.md` |\n\
+                | `moe_*` (see `knowledge/playbooks/sampler.md`) | `knowledge/playbooks/moe-grouped-gemv.md` |\n\n\
+                Also read `knowledge/playbooks/sampler.md`.\n\n## Step 1\n\n| a | `knowledge/playbooks/sampler.md` |\n";
+    let got: Vec<String> = step0_playbooks(text).into_iter().collect();
+    assert_eq!(got, ["knowledge/playbooks/gemv-m1.md", "knowledge/playbooks/moe-grouped-gemv.md"]);
 }
 
 #[test]

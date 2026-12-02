@@ -52,10 +52,14 @@ write-back step.
    SM, 101,376 B per block, at most 24 blocks per SM, 65,536 registers, `mma.sync` only, 24 MiB L2, bandwidth by
    access pattern) comes from there, not from memory.
 3. Read the playbook in full. Note its **Last checked** date and the sparkforge commit it names.
-4. Read the ticket and all its comments (`list_comments`; `get_issue` leaves comments out).
-5. Check whether the kernel changed since the playbook was written:
-   `git log --oneline <playbook commit>..origin/main -- src/codegen.rs src/plan.rs src/engine/`. If commits touch this
-   kernel, the playbook's "Current best" row may be stale: mark it so in step 2 instead of relying on it.
+4. If there is a ticket, read it and all its comments (`list_comments`; `get_issue` leaves comments out). A question
+   with no ticket ("why is `gemv_lm_head` slow?") skips this; step 4 says where its result goes.
+5. Check whether the kernel changed since the playbook was written, in the source the plan targets: the checkout you
+   are planning in (a ticket branch that already changed the kernel, or `main`). From that checkout run
+   `git fetch -q origin`, then `git log --oneline <playbook commit>..HEAD -- src/codegen.rs src/plan.rs src/engine/`
+   for commits and `git status --short -- src/` for uncommitted edits. When planning for `main` from another branch,
+   use `origin/main` in place of `HEAD`. If anything touches this kernel, the playbook's "Current best" and "What the
+   measurements say" rows describe older code: mark them stale in step 2 instead of relying on them.
 
 ## Step 2: list the claims the plan rests on
 
@@ -80,10 +84,19 @@ Rules for the table:
 
 - **Trace copied ticket text.** If a ticket says something is true and cites no run, look for the run in
   sparkforge-probes and the playbook. If there is none, it is unverified, however often it has been repeated.
-- **Bound the gain with arithmetic, and label it.** The floor for a bandwidth-bound kernel is
-  `bytes / 262.6 GB/s` (the measured peak, `knowledge/gb10.md`); the most a change can save is the kernel's current
-  time minus that floor. Use the "in graph" time for step-level gains and say which reference (262.6 GB/s measured
-  peak, 273 GB/s spec, 235 GB/s planner) each percentage uses.
+- **Bound the gain with arithmetic, and label it.** The DRAM floor for a bandwidth-bound kernel is
+  `DRAM bytes / 262.6 GB/s` (the measured peak, `knowledge/gb10.md`), where DRAM bytes are the bytes that actually
+  come from DRAM, not every byte the kernel touches. The most a change can save is the kernel's current time minus
+  that floor. Use the "in graph" time for step-level gains and say which reference (262.6 GB/s measured peak, 273 GB/s
+  spec, 235 GB/s planner) each percentage uses.
+  - **Weights in the decode step come from DRAM.** Each weight is read once per step, and a Flash Next step reads
+    about 7.3 GB, far more than the 24 MiB L2, so a weight cannot stay in L2 until the next token (unverified
+    inference from the byte budget and the L2 size).
+  - **Data that may stay in L2 needs a separate bound.** Examples are a small matrix read again within a few MB of
+    traffic, activations, and recently written KV. Count only the bytes expected to miss L2 toward the DRAM floor. If
+    residency is uncertain, label the floor unverified and add a decision experiment: time the same shape cold (L2
+    flushed, or enough rotated copies; `knowledge/gb10.md` warns that 2 copies of a 43.5 MB matrix were not enough)
+    and warm. In Nsight Compute, `lts__d_sectors_fill_sysmem.sum` × 32 B gives the bytes actually read from DRAM.
 - **Check the plan against GB10's limits** from `knowledge/gb10.md`: shared memory per CTA (two CTAs per SM need each
   under about 49 KB), registers and resident CTAs (the occupancy table), waves on 48 SMs, no `wgmma`/`tcgen05`/TMEM/TMA
   multicast, and what bandwidth the plan's access pattern can reach (a persistent grid-stride loop tops out near
@@ -105,6 +118,10 @@ the ticket is sized, and say what each outcome would mean for the plan.
 
 Search for published approaches to this kernel class on sm_120 and sm_121 **since the playbook's Last checked date**.
 Do it even when the date is recent; a search that finds nothing is still a result.
+
+**First check (no playbook, or a playbook without a Last checked date):** search from 2025-01-01, when sm_120
+support first shipped (CUDA 12.8, January 2025). Nothing older targets these GPUs. Write the window you searched
+("2025-01-01 to <today>") in the result. It becomes the new playbook's Last checked line.
 
 Where to look, in this order:
 
@@ -131,10 +148,13 @@ Then check each candidate against GB10 before it goes in the playbook:
 
 ## Step 4: write back
 
-1. **On the ticket:** post the claims table, the lookup (queries, sources read, date, and "nothing newer found" when
-   that is the result) and the recommendation as one Linear comment headed
+1. **On the ticket, if there is one:** post the claims table, the lookup (queries, sources read, the window searched,
+   and "nothing newer found" when that is the result) and the recommendation as one Linear comment headed
    `Planning check (gb10-kernel-planning, <date>)`. If the check changes what the ticket should do or its "done when",
    say so to the user and update the ticket's description only with their agreement.
+   **With no ticket**, the reply to the user carries all of that instead, and nothing is posted to Linear. If the
+   check finds work worth doing, offer to file a ticket for it, and file one only if the user agrees. Playbook
+   findings still go to the playbook (item 2).
 2. **In the playbook:** add new published work as rows of "Published, not yet tried on GB10" (technique; source,
    license, date; reported result; what it would test here), add open questions with their decision experiments, mark
    stale rows, and move the **Last checked** line forward with the date and the sparkforge commit. Keep every page
@@ -142,7 +162,9 @@ Then check each candidate against GB10 before it goes in the playbook:
    `knowledge/README.md` "Updating a page".
 3. **Where the playbook edit goes:** in the kernel ticket's own branch and PR when that work is starting; otherwise in
    a small PR for the ticket the check was run on, through Code Factory (`wt switch`, `wt step commit`, `wt ready`).
-   Never commit to `main` directly.
+   Never commit to `main` directly. Code Factory needs a Linear issue for every PR. **With no ticket**, show the
+   proposed playbook rows in the reply and ask whether to file a ticket for them (or for the work they point to) and
+   open the PR under it.
 4. **After measurement (later, under the kernel ticket):** a kernel PR that measures something updates the playbook's
    "Current best" or "Tried, and what happened" rows with the run directory; a probe that settles an unverified claim
    relabels it **measured** and links the run.
@@ -153,7 +175,8 @@ Reply to the user with, in this order:
 
 1. One sentence: whether the plan holds as written, and the one claim it most depends on.
 2. The claims table.
-3. The lookup: date, queries, what was read, what was kept or rejected and why.
+3. The lookup: the window searched, queries, what was read, what was kept or rejected and why.
 4. Recommended next step, including any decision experiment worth running before sizing, its cost, and whether it
    needs the spark-5 lane stopped (which needs the user's go-ahead).
-5. What was written back (Linear comment link, playbook rows changed and where they will land).
+5. What was written back: the Linear comment link when there is a ticket, and the playbook rows changed and where
+   they will land. With no ticket, the proposed playbook rows and the offer to file a ticket.
