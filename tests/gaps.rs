@@ -316,6 +316,12 @@ fn hybrid_faults() -> Vec<(&'static str, Value, &'static str)> {
     ]
 }
 
+/// Records one fault gives: one, except an interval of 3 on Flash Next's every-4th-layer schedule,
+/// which puts 20 of its 48 layers in the wrong place, each reported (codex-review fp:bdc206b2155b).
+fn interval_records(fault: &str) -> usize {
+    if fault == "full_attention_interval" { 20 } else { 1 }
+}
+
 #[test]
 fn each_hybrid_value_rule_is_checked_on_its_own_with_parsings_message() {
     for (k, x, path) in hybrid_faults() {
@@ -324,7 +330,7 @@ fn each_hybrid_value_rule_is_checked_on_its_own_with_parsings_message() {
         let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err());
         let r = gaps_of(&v);
         let rejected: Vec<_> = r.gaps.iter().filter(|g| g.kind == GapKind::Rejected).collect();
-        assert_eq!(rejected.len(), 1, "{k}: {:?}", r.gaps);
+        assert_eq!(rejected.len(), interval_records(k), "{k}: {:?}", r.gaps);
         assert_eq!((rejected[0].path.as_str(), &rejected[0].reason), (path, &err), "{k}");
     }
     // All of them at once: every one is reported, not only parsing's first. (ngram_size 1 is left
@@ -336,7 +342,7 @@ fn each_hybrid_value_rule_is_checked_on_its_own_with_parsings_message() {
     }
     let r = gaps_of(&v);
     let rejected = r.paths(GapKind::Rejected);
-    assert_eq!(rejected.len(), faults.len(), "{rejected:?}");
+    assert_eq!(rejected.len(), faults.iter().map(|f| interval_records(f.0)).sum::<usize>(), "{rejected:?}");
     for (k, _, path) in &faults {
         assert!(rejected.contains(path), "{k}: {rejected:?}");
     }
@@ -549,4 +555,98 @@ fn a_mirrored_unread_key_is_reported_at_both_paths() {
     let unread = r.paths(GapKind::Unread);
     assert!(unread.contains(&"final_logit_softcapping") && unread.contains(&"text_config.final_logit_softcapping"), "{unread:?}");
     assert!(!unread.contains(&"hidden_size"), "{unread:?}");
+}
+
+// ---- codex-review after the budget reset (cycle 1 of 3) ----
+
+#[test]
+fn an_explicit_null_rotary_factor_is_absent_as_in_parsing() {
+    // codex-review fp:367bcd78d2e2: a nested null is no factor, so Llama plans and the report
+    // matches the one with the key omitted; a quoted factor still blocks.
+    let base = gaps_of(&config("configs/llama-3.1-8b.json"));
+    let mut v = config("configs/llama-3.1-8b.json");
+    v["rope_parameters"] = json!({"partial_rotary_factor": null});
+    let r = gaps_of(&v);
+    assert!(r.parses && r.gaps.is_empty() && base.gaps.is_empty(), "{:?}", r.gaps);
+    ModelSpec::from_json(&v.to_string(), None).unwrap();
+    v["rope_parameters"] = json!({"partial_rotary_factor": "0.5"});
+    assert_eq!(gaps_of(&v).paths(GapKind::Rejected), ["rope_parameters.partial_rotary_factor"]);
+}
+
+#[test]
+fn a_replaced_group_readable_report_keeps_its_group() {
+    // codex-review fp:6ac0ee3765ca: a 0640 report whose group differs from the one a new file gets
+    // keeps that group (and its bits); when the group can't be kept, only the owner's bits are.
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    assert_eq!(sparkforge::gaps::replacement_mode(0o100640, true), 0o640);
+    assert_eq!(sparkforge::gaps::replacement_mode(0o100644, false), 0o600);
+    let d = common::dir("gaps-group");
+    let cfg = d.join("config.json");
+    std::fs::copy("configs/inkling-2-mini.json", &cfg).unwrap();
+    let dest = d.join("gaps.json");
+    std::fs::write(&dest, b"old\n").unwrap();
+    let fresh_gid = std::fs::metadata(&dest).unwrap().gid();
+    // Another group this user belongs to, if any (`id -G`).
+    let ids = std::process::Command::new("id").arg("-G").output().unwrap();
+    let Some(other) = String::from_utf8_lossy(&ids.stdout).split_whitespace()
+        .filter_map(|g| g.parse::<u32>().ok()).find(|&g| g != fresh_gid) else {
+        eprintln!("skipped: this user is in no second group");
+        return;
+    };
+    std::os::unix::fs::chown(&dest, None, Some(other)).unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let r = gaps_of(&config("configs/inkling-2-mini.json"));
+    sparkforge::gaps::write_json(&r, &dest, &cfg).unwrap();
+    let m = std::fs::metadata(&dest).unwrap();
+    assert_eq!((m.gid(), m.permissions().mode() & 0o777), (other, 0o640));
+}
+
+#[test]
+fn every_layer_off_the_full_attention_interval_is_reported() {
+    // codex-review fp:bdc206b2155b: each recognized entry is checked against its own position, and
+    // an unsupported name hides no other mismatch.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    let tc = &mut v["text_config"];
+    tc["num_hidden_layers"] = json!(4);
+    tc["full_attention_interval"] = json!(2);
+    tc["layer_types"] = json!(["full_attention", "linear_attention", "linear_attention", "full_attention"]);
+    let r = gaps_of(&v);
+    let rejected = r.paths(GapKind::Rejected);
+    assert!(rejected.contains(&"text_config.layer_types[0]") && rejected.contains(&"text_config.layer_types[1]"), "{rejected:?}");
+    v["text_config"]["layer_types"][0] = json!("unsupported");
+    let r = gaps_of(&v);
+    let interval = |r: &Report, p: &str| r.gaps.iter().any(|g| g.path == p && g.reason.contains("full_attention_interval 2"));
+    assert!(interval(&r, "text_config.layer_types[1]"), "{:?}", r.gaps);
+    assert!(r.paths(GapKind::Rejected).contains(&"text_config.layer_types[0]"));
+}
+
+#[test]
+fn a_malformed_mtp_object_is_reported_behind_an_earlier_rejection() {
+    // codex-review fp:484453c02087: `mtp: false` is its own record even when parsing stops at MLA.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    v["text_config"]["kv_lora_rank"] = json!(512);
+    v["text_config"]["mtp"] = json!(false);
+    let r = gaps_of(&v);
+    let rejected = r.paths(GapKind::Rejected);
+    assert!(rejected.contains(&"text_config.kv_lora_rank") && rejected.contains(&"text_config.mtp"), "{rejected:?}");
+    // Alone, the record carries parsing's own message, so parsing's failure isn't repeated.
+    v["text_config"].as_object_mut().unwrap().remove("kv_lora_rank");
+    let r = gaps_of(&v);
+    let mtp = r.gaps.iter().find(|g| g.path == "text_config.mtp").unwrap();
+    assert_eq!(format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err()), mtp.reason);
+    assert!(r.gaps.iter().all(|g| !g.path.is_empty()), "{:?}", r.gaps);
+}
+
+#[test]
+fn a_dropped_top_level_eos_id_is_reported_on_the_hybrid_path() {
+    // codex-review fp:f191c47010b0: PLE pads with text_config's eos_token_id, so a different
+    // top-level one is a record; a matching one stays exempt.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    v["text_config"]["eos_token_id"] = json!(7);
+    v["eos_token_id"] = json!(9);
+    let r = gaps_of(&v);
+    let eos = r.gaps.iter().find(|g| g.path == "eos_token_id").expect("the dropped EOS id");
+    assert_eq!((eos.kind, &eos.value, eos.blocking), (GapKind::Unread, &json!(9), true));
+    v["eos_token_id"] = json!(7);
+    assert!(gaps_of(&v).gaps.iter().all(|g| g.path != "eos_token_id"));
 }

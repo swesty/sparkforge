@@ -251,7 +251,8 @@ pub fn report(text: &str) -> Result<Report> {
         Ok(_) => {}
     }
     if !hybrid {
-        let nested_factor = get("rope_parameters").and_then(|p| p.get("partial_rotary_factor"));
+        // A null counts as absent, as in parsing.
+        let nested_factor = get("rope_parameters").and_then(|p| p.get("partial_rotary_factor")).filter(|v| !v.is_null());
         let (key, factor) = match get("partial_rotary_factor") {
             Some(v) => ("partial_rotary_factor", Some(v)),
             None => ("rope_parameters.partial_rotary_factor", nested_factor),
@@ -341,12 +342,20 @@ pub fn report(text: &str) -> Result<Report> {
         for (k, v) in &top {
             let nested_path = render(&[Seg::Key("text_config".into()), Seg::Key(k.clone())]);
             let nested_read = !g.0.iter().any(|x| matches!(x.kind, GapKind::Unread | GapKind::OutOfScope) && x.path == nested_path);
+            // Token IDs are the tokenizer's, except the EOS id the hybrid path pads PLE with: it
+            // comes from text_config, so a different top-level one is dropped.
+            let eos_dropped = hybrid && k == "eos_token_id" && !v.is_null() && n.get(k).is_some_and(|x| !x.is_null() && x != v);
             if matches!(k.as_str(), "text_config" | "quantization_config" | "architectures" | "model_type")
-                || (n.get(k) == Some(v) && nested_read) || neutral(k)
+                || (n.get(k) == Some(v) && nested_read) || (neutral(k) && !eos_dropped)
             {
                 continue;
             }
             let path = render(&[Seg::Key(k.clone())]);
+            if eos_dropped {
+                g.push(GapKind::Unread, path, Some(v), format!(
+                    "a top-level eos_token_id beside text_config's {}: PLE padding uses text_config's, so this one is dropped", n[k]));
+                continue;
+            }
             match out_of_scope(k) {
                 Some(why) => g.push(GapKind::OutOfScope, path, Some(v), why.into()),
                 None => g.push(GapKind::Unread, path, Some(v),
@@ -372,6 +381,14 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// The permission bits a report replacing one with mode `old` gets: the same bits when the new file
+/// has the old one's group, else only the owner's (group and other bits set for one group would
+/// apply to another audience).
+#[doc(hidden)]
+pub fn replacement_mode(old: u32, same_group: bool) -> u32 {
+    if same_group { old & 0o777 } else { old & 0o700 }
+}
+
 /// Writes the report as JSON to `dest` (`gaps --json`) without ever writing through `dest`: the
 /// JSON goes to a new file in the same directory, and a rename then replaces the path `dest`
 /// itself. A symlink put there is replaced, not followed, and a failed write leaves the previous
@@ -393,7 +410,8 @@ pub fn publish(dest: &Path, config: &Path, write: impl FnOnce(&mut std::fs::File
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     // A fresh name each try; create_new never opens an existing file or follows a link. The file
     // starts owner-only (the report repeats unread config values verbatim), so the rename never
-    // widens access: a new report stays 0600, and a replaced one keeps its own permission bits.
+    // widens access: a new report stays 0600, and a replaced one keeps its own group and permission
+    // bits ([`replacement_mode`]).
     let (tmp, mut f) = (0u32..).find_map(|n| {
         let tmp = dir.join(format!(".{}.{}.{n}.tmp", name.to_string_lossy(), std::process::id()));
         match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
@@ -403,7 +421,12 @@ pub fn publish(dest: &Path, config: &Path, write: impl FnOnce(&mut std::fs::File
     }).expect("an unbounded range")?;
     let out = (|| {
         if let Some(m) = std::fs::symlink_metadata(dest).ok().filter(|m| m.is_file()) {
-            let keep = std::fs::Permissions::from_mode(m.permissions().mode() & 0o777);
+            use std::os::unix::fs::MetadataExt;
+            let staged = f.metadata().with_context(|| format!("reading {}", tmp.display()))?.gid();
+            // Group bits mean something only for the group they were set for: take the old
+            // report's group, or keep owner-only bits when this user can't.
+            let same_group = staged == m.gid() || std::os::unix::fs::fchown(&f, None, Some(m.gid())).is_ok();
+            let keep = std::fs::Permissions::from_mode(replacement_mode(m.permissions().mode(), same_group));
             f.set_permissions(keep).with_context(|| format!("setting the permissions of {}", tmp.display()))?;
         }
         write(&mut f).and_then(|()| f.sync_all()).with_context(|| format!("writing {}", tmp.display()))?;

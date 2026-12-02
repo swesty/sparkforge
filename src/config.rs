@@ -688,13 +688,13 @@ pub(crate) fn hybrid_errors(body: &serde_json::Value, layers: Option<u32>, head_
             e.push("layer_types", format!("layer_types has {} entries but num_hidden_layers is {n}", t.len()));
         }
     }
-    let schedule: Option<Vec<LayerKind>> = types
-        .and_then(|t| t.iter().map(|t| t.as_str().and_then(|t| layer_kind(t).ok())).collect());
     match e.opt::<u32>("full_attention_interval") {
         Some(0) => e.push("full_attention_interval", "full_attention_interval must be positive, got 0".into()),
         Some(n) => {
+            // Each recognized entry against its own position, so one bad entry hides no other.
             let want = |i: usize| if (i as u32 + 1).is_multiple_of(n) { LayerKind::FullAttention } else { LayerKind::LinearAttention };
-            if let Some((i, k)) = schedule.iter().flatten().enumerate().find(|&(i, k)| *k != want(i)) {
+            let kinds = types.into_iter().flatten().enumerate().filter_map(|(i, t)| Some((i, layer_kind(t.as_str()?).ok()?)));
+            for (i, k) in kinds.filter(|&(i, k)| k != want(i)).collect::<Vec<_>>() {
                 e.push(format!("layer_types[{i}]"), format!("layer {i} is {k:?}, but full_attention_interval {n} puts {:?} there", want(i)));
             }
         }
@@ -763,6 +763,12 @@ pub(crate) fn hybrid_errors(body: &serde_json::Value, layers: Option<u32>, head_
         }
         for &l in ids.iter().filter(|&&l| layers.is_some_and(|n| l >= n)) {
             e.push("ple_layer_ids", format!("ple_layer_ids names layer {l}, but there are {}", layers.unwrap_or(0)));
+        }
+    }
+    // An mtp that isn't an object hides its child fields; its own type error is a record.
+    if let Some(m) = e.get("mtp").filter(|m| !m.is_object()) {
+        if let Err(err) = serde_json::from_value::<RawMtp>(m.clone()) {
+            e.push("mtp", format!("parsing qwen4_exp fields: {err}"));
         }
     }
     let (flat_mtp, nested_mtp) = (e.opt::<u32>("mtp_num_hidden_layers"), e.opt::<u32>("mtp.num_hidden_layers"));
