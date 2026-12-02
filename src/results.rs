@@ -172,12 +172,44 @@ pub fn median(xs: &[f64]) -> f64 {
 /// checkpoint directories standing for the files the loader reads in them ([`checkpoint_input`]),
 /// so a report written into a checkpoint directory can be refreshed. The test is file identity
 /// (device and inode, following symlinks), so the same path spelled differently, a symlink to an
-/// input and a hard link to one are all refused. A `dest` that does not exist yet is no input.
-/// [`write_atomic`] repeats the test just before it publishes.
+/// input and a hard link to one are all refused. A `dest` that does not exist yet is no input,
+/// unless it would add a file the loader reads to a checkpoint directory in `inputs` (a new
+/// `ckpt/run.safetensors` would block the next run). A `dest` whose metadata cannot be read for
+/// another reason is an error, not a pass. [`write_atomic`] repeats both tests just before it
+/// publishes.
 pub fn refuse_input(dest: &Path, inputs: &[&Path]) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let Ok(d) = std::fs::metadata(dest) else { return Ok(()) };
-    refuse_id((d.dev(), d.ino()), dest, &input_files(inputs)?)
+    match std::fs::metadata(dest) {
+        Ok(d) => refuse_id((d.dev(), d.ino()), dest, &input_files(inputs)?),
+        Err(e) if absent(&e) => {
+            let (Some(name), Some(dir)) = (dest.file_name(), dest.parent()) else { return Ok(()) };
+            let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+            match std::fs::metadata(dir) {
+                Ok(m) => refuse_checkpoint_name((m.dev(), m.ino()), name, dest, inputs),
+                Err(e) if absent(&e) => Ok(()),
+                Err(e) => Err(e).with_context(|| format!("reading {}", dir.display())),
+            }
+        }
+        Err(e) => Err(e).with_context(|| format!("reading {}", dest.display())),
+    }
+}
+
+/// Whether a lookup error means the entry does not exist.
+fn absent(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR))
+}
+
+/// Refuses a new [`checkpoint_input`] file `name` in the directory `dir`, when `dir` is one of the
+/// checkpoint directories in `inputs`.
+fn refuse_checkpoint_name(dir: FileId, name: &std::ffi::OsStr, dest: &Path, inputs: &[&Path]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !checkpoint_input(name) { return Ok(()) }
+    for &input in inputs {
+        if std::fs::metadata(input).is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == dir) {
+            anyhow::bail!("--json {} names a file the loader reads in the checkpoint {}; refusing to overwrite it", dest.display(), input.display());
+        }
+    }
+    Ok(())
 }
 
 /// Whether the loader reads the checkpoint file `name`: the config, the shard index and the
@@ -269,19 +301,24 @@ pub fn write_atomic(path: &Path, inputs: &[&Path], bytes: &[u8], write: impl FnO
     let dir = std::fs::File::open(dir).with_context(ctx)?;
     let cname = std::ffi::CString::new(name.as_bytes()).with_context(ctx)?;
     let (mut f, tmp) = at::stage(&dir, &cname, || NEXT.fetch_add(1, Ordering::Relaxed)).with_context(ctx)?;
+    let me = f.metadata().map(|m| (m.dev(), m.ino())).ok();
     // Set once the temporary entry is not this call's file: renamed into place, or replaced.
     let mut gone = false;
     let result = (|| -> Result<()> {
         write(&mut f, bytes)?;
-        if let Some(mode) = at::stat(&dir, &cname, false).filter(|st| st.regular).map(|st| st.mode) {
+        if let Some(mode) = at::stat(&dir, &cname, false)?.filter(|st| st.regular).map(|st| st.mode) {
             f.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
         }
         f.sync_all()?;
-        if let Some(st) = at::stat(&dir, &cname, true) {
-            refuse_id(st.id, path, &input_files(inputs)?)?;
+        match at::stat(&dir, &cname, true)? {
+            Some(st) => refuse_id(st.id, path, &input_files(inputs)?)?,
+            None => {
+                let d = dir.metadata()?;
+                refuse_checkpoint_name((d.dev(), d.ino()), name, path, inputs)?;
+            }
         }
-        let m = f.metadata()?;
-        if at::stat(&dir, &tmp, false).map(|st| st.id) != Some((m.dev(), m.ino())) {
+        let me = me.context("reading the temporary file's identity")?;
+        if at::stat(&dir, &tmp, false)?.map(|st| st.id) != Some(me) {
             gone = true;
             anyhow::bail!("the temporary file {} was replaced while the report was written", tmp.to_string_lossy());
         }
@@ -289,7 +326,8 @@ pub fn write_atomic(path: &Path, inputs: &[&Path], bytes: &[u8], write: impl FnO
         gone = true;
         dir_synced(dir.sync_all()).context("the report was renamed into place, but syncing its directory failed, so it may not survive a crash")
     })();
-    if result.is_err() && !gone {
+    // Only this call's own file is removed: a staging entry another process replaced stays.
+    if result.is_err() && !gone && me.is_some_and(|me| at::stat(&dir, &tmp, false).ok().flatten().is_some_and(|st| st.id == me)) {
         at::unlink(&dir, &tmp);
     }
     result.with_context(ctx)
@@ -340,7 +378,7 @@ mod at {
             // SAFETY: `fd` is a new descriptor nothing else owns.
             let f = unsafe { File::from_raw_fd(fd) };
             let m = f.metadata()?;
-            if stat(dir, name, false).is_some_and(|st| st.id == (m.dev(), m.ino())) {
+            if stat(dir, name, false)?.is_some_and(|st| st.id == (m.dev(), m.ino())) {
                 unlink(dir, &c);
                 continue;
             }
@@ -349,19 +387,24 @@ mod at {
         Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temporary file name"))
     }
 
-    /// `dir/name`'s identity and mode, following a symlink when `follow`; None if it is missing.
-    pub fn stat(dir: &File, name: &CStr, follow: bool) -> Option<Stat> {
+    /// `dir/name`'s identity and mode, following a symlink when `follow`; None if it does not
+    /// exist (ENOENT, or ENOTDIR through a symlink), and any other lookup error as an error, so a
+    /// failed lookup never reads as "nothing there".
+    pub fn stat(dir: &File, name: &CStr, follow: bool) -> io::Result<Option<Stat>> {
         let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
         let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
         // SAFETY: `st` is written in full when fstatat returns 0, and read only then.
         let st = unsafe {
-            if libc::fstatat(dir.as_raw_fd(), name.as_ptr(), st.as_mut_ptr(), flags) != 0 { return None }
+            if libc::fstatat(dir.as_raw_fd(), name.as_ptr(), st.as_mut_ptr(), flags) != 0 {
+                let e = io::Error::last_os_error();
+                return if super::absent(&e) { Ok(None) } else { Err(e) };
+            }
             st.assume_init()
         };
         let mode = st.st_mode as u32;
         #[allow(clippy::unnecessary_cast)]
         let id = (st.st_dev as u64, st.st_ino as u64);
-        Some(Stat { id, mode, regular: mode & libc::S_IFMT as u32 == libc::S_IFREG as u32 })
+        Ok(Some(Stat { id, mode, regular: mode & libc::S_IFMT as u32 == libc::S_IFREG as u32 }))
     }
 
     pub fn rename(dir: &File, from: &CStr, to: &CStr) -> io::Result<()> {

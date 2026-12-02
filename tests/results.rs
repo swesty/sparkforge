@@ -280,24 +280,25 @@ fn a_report_lands_in_the_directory_it_was_opened_in() {
     let (ck, scratch, reports) = (dir.join("ckpt"), dir.join("scratch"), dir.join("reports"));
     std::fs::create_dir_all(&ck).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
-    std::fs::write(ck.join("model.safetensors"), "weights").unwrap();
+    std::fs::write(ck.join("tokenizer.json"), "weights").unwrap();
+    let input = ck.join("tokenizer.json");
     std::os::unix::fs::symlink(&scratch, &reports).unwrap();
-    let path = reports.join("model.safetensors");
-    write_atomic(&path, &[ck.as_path()], b"{}\n", |f, b| {
+    let path = reports.join("tokenizer.json");
+    write_atomic(&path, &[input.as_path()], b"{}\n", |f, b| {
         use std::io::Write;
         assert!(!path.exists(), "a new report is invisible while it is written");
         std::fs::remove_file(&reports)?;
         std::os::unix::fs::symlink(&ck, &reports)?;
         f.write_all(b)
     }).unwrap();
-    assert_eq!(std::fs::read_to_string(ck.join("model.safetensors")).unwrap(), "weights");
-    assert_eq!(std::fs::read_to_string(scratch.join("model.safetensors")).unwrap(), "{}\n");
+    assert_eq!(std::fs::read_to_string(ck.join("tokenizer.json")).unwrap(), "weights");
+    assert_eq!(std::fs::read_to_string(scratch.join("tokenizer.json")).unwrap(), "{}\n");
     // `reports` now points at the checkpoint: the check through the opened directory refuses.
-    let err = write_json(&path, &[ck.as_path()], &json!({"passed": true})).unwrap_err();
+    let err = write_json(&path, &[input.as_path()], &json!({"passed": true})).unwrap_err();
     assert!(format!("{err:#}").contains("refusing to overwrite"), "{err:#}");
-    assert_eq!(std::fs::read_to_string(ck.join("model.safetensors")).unwrap(), "weights");
+    assert_eq!(std::fs::read_to_string(ck.join("tokenizer.json")).unwrap(), "weights");
     let names: Vec<String> = std::fs::read_dir(&ck).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-    assert_eq!(names, vec!["model.safetensors".to_string()]);
+    assert_eq!(names, vec!["tokenizer.json".to_string()]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -346,5 +347,69 @@ fn a_report_cannot_replace_another_writes_temporary_file() {
     assert_eq!(names.len(), 2, "{names:?}");
     assert_eq!(names[1], "bench.json");
     assert_eq!(std::fs::read_to_string(dir.join(&names[0])).unwrap(), "another writer\n");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_report_cannot_add_a_file_the_loader_reads_to_a_checkpoint() {
+    // A new report named like a shard or config inside the checkpoint would be read as an input
+    // by the next run, so it is refused before the run and at publication, and nothing is created
+    // (codex-review fp:07d05e8470a4). An ordinary report there stays refreshable.
+    let ck = std::env::temp_dir().join(format!("sparkforge-newshard-{}", std::process::id()));
+    std::fs::create_dir_all(&ck).unwrap();
+    std::fs::write(ck.join("model.safetensors"), "weights").unwrap();
+    for name in ["run.safetensors", "run.safetensors.index.json"] {
+        let dest = ck.join(name);
+        let err = refuse_input(&dest, &[ck.as_path()]).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing to overwrite"), "{err:#}");
+        let err = write_json(&dest, &[ck.as_path()], &json!({"passed": true})).unwrap_err();
+        assert!(format!("{err:#}").contains("refusing to overwrite"), "{err:#}");
+    }
+    let report = ck.join("report.json");
+    refuse_input(&report, &[ck.as_path()]).unwrap();
+    write_json(&report, &[ck.as_path()], &json!({"passed": true})).unwrap();
+    write_json(&report, &[ck.as_path()], &json!({"passed": false})).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(&ck).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, vec!["model.safetensors".to_string(), "report.json".to_string()]);
+    std::fs::remove_dir_all(&ck).unwrap();
+}
+
+#[test]
+fn a_destination_that_cannot_be_looked_up_is_an_error_not_a_pass() {
+    // A lookup error other than "does not exist" (here ELOOP, from a symlink to itself) fails the
+    // write instead of skipping the input check (codex-review fp:7b1f32abdc6f).
+    let dir = std::env::temp_dir().join(format!("sparkforge-lookup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("loop.json");
+    std::os::unix::fs::symlink("loop.json", &path).unwrap();
+    assert!(refuse_input(&path, &[]).is_err());
+    let err = write_json(&path, &[], &json!({"passed": true})).unwrap_err();
+    assert_eq!(err.root_cause().downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error()), Some(libc::ELOOP), "{err:#}");
+    assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(names, vec!["loop.json".to_string()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_failed_write_keeps_a_staging_file_another_process_put_there() {
+    // If the staging entry is replaced and the write then fails, cleanup leaves the replacement
+    // and the previous report alone (codex-review fp:79fb715454e0).
+    let dir = std::env::temp_dir().join(format!("sparkforge-cleanup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bench.json");
+    std::fs::write(&path, "previous report\n").unwrap();
+    let mut tmp = None;
+    let err = write_atomic(&path, &[], b"new\n", |_, _| {
+        let t = std::fs::read_dir(&dir)?.map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap().to_str().unwrap().starts_with(".sparkforge-")).unwrap();
+        std::fs::write(dir.join("other"), "another writer\n")?;
+        std::fs::rename(dir.join("other"), &t)?;
+        tmp = Some(t);
+        Err(std::io::Error::other("no space left on device"))
+    }).unwrap_err();
+    assert!(format!("{err:#}").contains("no space left on device"), "{err:#}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous report\n");
+    assert_eq!(std::fs::read_to_string(tmp.unwrap()).unwrap(), "another writer\n");
     std::fs::remove_dir_all(&dir).unwrap();
 }
