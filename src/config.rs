@@ -355,6 +355,34 @@ pub(crate) fn partial_rotary_error(f: f64) -> String {
     format!("partial_rotary_factor {f} is not supported: the generated RoPE rotates the whole head")
 }
 
+pub(crate) fn rotary_type_error(path: &str, v: &serde_json::Value) -> String {
+    format!("{path} {v} is not a number, so the rotated share of the head is unknown")
+}
+
+/// `partial_rotary_factor` where parsing reads it: the top level (already typed by `RawConfig`),
+/// else `rope_parameters`. A nested value that isn't a number is refused rather than ignored,
+/// which would silently rotate the whole head.
+fn rotary_factor(top: Option<f64>, rp: Option<&serde_json::Value>) -> Result<Option<f64>> {
+    if top.is_some() {
+        return Ok(top);
+    }
+    const PATH: &str = "rope_parameters.partial_rotary_factor";
+    match rp.and_then(|p| p.get("partial_rotary_factor")).filter(|x| !x.is_null()) {
+        None => Ok(None),
+        Some(x) => x.as_f64().map(Some).with_context(|| rotary_type_error(PATH, x)),
+    }
+}
+
+/// Families with q/k per-head RMSNorm, by architecture or `model_type` (an export can drop either).
+pub(crate) fn has_qk_norm(model_type: Option<&str>, arch: &str) -> bool {
+    arch.starts_with("Qwen3") || model_type.is_some_and(|t| t.starts_with("qwen3"))
+}
+
+/// Families whose q/k/v projections carry a bias when `attention_bias` doesn't say.
+pub(crate) fn default_qkv_bias(model_type: Option<&str>, arch: &str) -> bool {
+    arch.starts_with("Qwen2") || model_type.is_some_and(|t| t.starts_with("qwen2"))
+}
+
 pub(crate) fn linear_attention_error(model_type: &str) -> String {
     format!("hybrid linear-attention model {model_type:?} is not supported (only qwen4_exp, Qwen3.8 Flash Next)")
 }
@@ -598,10 +626,18 @@ impl<'a> HybridErrors<'a> {
     fn push(&mut self, path: impl Into<String>, msg: String) {
         self.out.push((path.into(), msg));
     }
-    /// A present value, or `None` when it is absent or of the wrong type. A wrong type fails
-    /// `RawHybrid` deserialization, which parsing reports on its own.
-    fn opt<T: serde::de::DeserializeOwned>(&self, path: &str) -> Option<T> {
-        self.get(path).and_then(|v| serde_json::from_value(v.clone()).ok())
+    /// A present `RawHybrid` field's value, or `None` when it is absent or of the wrong type. A
+    /// wrong type is an item of its own, with the message `RawHybrid` deserialization gives, so it
+    /// is reported even when parsing stops before it reaches that deserialization.
+    fn opt<T: serde::de::DeserializeOwned>(&mut self, path: &str) -> Option<T> {
+        let v = self.get(path)?;
+        match serde_json::from_value(v.clone()) {
+            Ok(x) => Some(x),
+            Err(err) => {
+                self.push(path, format!("parsing qwen4_exp fields: {err}"));
+                None
+            }
+        }
     }
     fn need<T: serde::de::DeserializeOwned>(&mut self, path: &str) -> Option<T> {
         if self.get(path).is_none() {
@@ -633,13 +669,27 @@ impl<'a> HybridErrors<'a> {
 /// they come from don't parse.
 pub(crate) fn hybrid_errors(body: &serde_json::Value, layers: Option<u32>, head_dim: Option<u32>) -> Vec<(String, String)> {
     let mut e = HybridErrors { body, out: Vec::new() };
-    let schedule: Option<Vec<LayerKind>> = e.need::<Vec<String>>("layer_types")
-        .and_then(|t| t.iter().map(|t| layer_kind(t).ok()).collect());
-    if let (Some(s), Some(n)) = (&schedule, layers) {
-        if s.len() as u32 != n {
-            e.push("layer_types", format!("layer_types has {} entries but num_hidden_layers is {n}", s.len()));
+    // `layer_types` belongs to `RawConfig`, so it is read raw. Its length is checked on the array
+    // itself: a bad entry (the report names each one) doesn't hide a wrong count.
+    let types = match e.get("layer_types") {
+        None => {
+            e.push("layer_types", missing_field("layer_types"));
+            None
+        }
+        Some(v) => {
+            if !v.is_array() {
+                e.push("layer_types", "layer_types must be a list of layer type names".into());
+            }
+            v.as_array()
+        }
+    };
+    if let (Some(t), Some(n)) = (types, layers) {
+        if t.len() as u32 != n {
+            e.push("layer_types", format!("layer_types has {} entries but num_hidden_layers is {n}", t.len()));
         }
     }
+    let schedule: Option<Vec<LayerKind>> = types
+        .and_then(|t| t.iter().map(|t| t.as_str().and_then(|t| layer_kind(t).ok())).collect());
     match e.opt::<u32>("full_attention_interval") {
         Some(0) => e.push("full_attention_interval", "full_attention_interval must be positive, got 0".into()),
         Some(n) => {
@@ -650,12 +700,27 @@ pub(crate) fn hybrid_errors(body: &serde_json::Value, layers: Option<u32>, head_
         }
         None => {}
     }
-    let factor = e.opt::<f64>("partial_rotary_factor").or_else(|| e.opt("rope_parameters.partial_rotary_factor"));
-    if factor.is_none() && e.get("partial_rotary_factor").is_none() {
-        e.push("partial_rotary_factor", missing_field("partial_rotary_factor"));
-    }
+    // Read where parsing reads it: the top level, else rope_parameters. A value that isn't a number
+    // is refused at its own path (a wrong type at the top level also fails `RawConfig`).
+    let (path, raw) = match e.get("partial_rotary_factor") {
+        Some(v) => ("partial_rotary_factor", Some(v)),
+        None => ("rope_parameters.partial_rotary_factor", e.get("rope_parameters.partial_rotary_factor")),
+    };
+    let factor = match raw {
+        None => {
+            e.push("partial_rotary_factor", missing_field("partial_rotary_factor"));
+            None
+        }
+        Some(v) => {
+            let f = v.as_f64();
+            if f.is_none() {
+                e.push(path, rotary_type_error(path, v));
+            }
+            f
+        }
+    };
     // Parsing treats an mrope_section that isn't a list of counts as missing.
-    let sections = e.opt::<Vec<u32>>("rope_parameters.mrope_section");
+    let sections = e.get("rope_parameters.mrope_section").and_then(|s| serde_json::from_value::<Vec<u32>>(s.clone()).ok());
     if sections.is_none() {
         e.push("rope_parameters.mrope_section", missing_field("rope_parameters.mrope_section"));
     }
@@ -806,10 +871,21 @@ fn parse_hybrid(r: &RawConfig, body: &serde_json::Value, head_dim: u32, partial_
 
 /// Format-map rules the hybrid planner relies on.
 pub(crate) fn check_hybrid_formats(formats: &FormatMap, mtp_layers: u32) -> Result<()> {
+    match hybrid_format_errors(formats, mtp_layers).into_iter().next() {
+        Some(e) => bail!(e),
+        None => Ok(()),
+    }
+}
+
+/// Every break of [`check_hybrid_formats`]'s rules, in its order; parsing stops at the first and
+/// the gap report lists them all.
+pub(crate) fn hybrid_format_errors(formats: &FormatMap, mtp_layers: u32) -> Vec<String> {
+    let mut out = Vec::new();
     for path in formats.modules.keys() {
         // HyperConnection mixers are planned as BF16 GEMVs (down merged with the injection rows).
-        ensure!(!path.contains("hyper_connection"),
-            "quantized_layers lists {path}: quantized HyperConnection weights are not planned yet (they are BF16 in the planner)");
+        if path.contains("hyper_connection") {
+            out.push(format!("quantized_layers lists {path}: quantized HyperConnection weights are not planned yet (they are BF16 in the planner)"));
+        }
     }
     // With one MTP layer, every `mtp.layers.<n>.<module>` entry names that layer's module, so
     // duplicate entries (the checkpoint lists the experts under two indices) must agree.
@@ -818,12 +894,12 @@ pub(crate) fn check_hybrid_formats(formats: &FormatMap, mtp_layers: u32) -> Resu
         for (path, f) in &formats.modules {
             let Some(rest) = path.strip_prefix("mtp.layers.") else { continue };
             let Some((_, module)) = rest.split_once('.') else { continue };
-            if let Some((other, g)) = seen.insert(module, (path, *f)) {
-                ensure!(g == *f, "quantized_layers lists {other} as {g:?} and {path} as {f:?}: conflicting formats for the one MTP layer");
+            if let Some((other, g)) = seen.insert(module, (path, *f)).filter(|&(_, g)| g != *f) {
+                out.push(format!("quantized_layers lists {other} as {g:?} and {path} as {f:?}: conflicting formats for the one MTP layer"));
             }
         }
     }
-    Ok(())
+    out
 }
 
 /// The PLE table's shards, before anything is built per declared shard: `split_ngram_parts` of
@@ -898,8 +974,7 @@ impl ModelSpec {
         }
         let head_dim = r.head_dim.unwrap_or_else(|| r.hidden_size / r.num_attention_heads);
         let rp = r.rope_parameters.as_ref();
-        let partial_rotary = r.partial_rotary_factor
-            .or_else(|| rp.and_then(|p| p.get("partial_rotary_factor")).and_then(|x| x.as_f64()));
+        let partial_rotary = rotary_factor(r.partial_rotary_factor, rp)?;
         let hybrid = parse_hybrid(&r, &body, head_dim, partial_rotary)?;
         if hybrid.is_none() {
             if let Some(f) = partial_rotary.filter(|&f| f != 1.0) {
@@ -967,8 +1042,8 @@ impl ModelSpec {
         let declared_mixed = r.quantization_config.as_ref().is_some_and(is_mixed) || quant_conflict.as_ref().is_some_and(is_mixed);
         Ok(ModelSpec {
             declared_mixed,
-            qk_norm: arch.starts_with("Qwen3"),
-            qkv_bias: r.attention_bias.unwrap_or(arch.starts_with("Qwen2")),
+            qk_norm: has_qk_norm(r.model_type.as_deref(), &arch),
+            qkv_bias: r.attention_bias.unwrap_or(default_qkv_bias(r.model_type.as_deref(), &arch)),
             rope_scaling: parse_rope_scaling(if r.rope_scaling.is_some() { &r.rope_scaling } else { &r.rope_parameters })?,
             arch,
             hidden: r.hidden_size,

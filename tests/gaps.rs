@@ -32,16 +32,19 @@ fn several_problems_are_all_reported_while_ordinary_parsing_stops_at_the_first()
 }
 
 #[test]
-fn a_failure_no_independent_check_covers_is_still_reported() {
+fn a_wrong_type_hybrid_field_is_reported_at_its_path() {
     let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
-    // A wrong type fails RawHybrid deserialization, which names no single key.
+    // A wrong type fails RawHybrid deserialization; the report names the field it fails on, with
+    // parsing's own message, so parsing's failure isn't repeated without a path.
     v["text_config"]["hc_count"] = json!("four");
     let r = gaps_of(&v);
     assert!(!r.parses);
-    let parse = r.gaps.iter().find(|g| g.path.is_empty()).expect("a record for the parse failure");
-    assert_eq!(parse.kind, GapKind::Rejected);
-    assert!(parse.blocking);
-    assert!(parse.reason.contains("parsing qwen4_exp fields"), "{}", parse.reason);
+    assert_eq!(r.paths(GapKind::Rejected), ["text_config.hc_count"]);
+    let hc = &r.gaps[0];
+    assert!(hc.blocking);
+    assert!(hc.reason.contains("parsing qwen4_exp fields"), "{}", hc.reason);
+    let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err());
+    assert_eq!(err, hc.reason);
 }
 
 #[test]
@@ -420,4 +423,130 @@ fn a_failed_report_write_leaves_the_previous_report_intact() {
     let mut left: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     left.sort();
     assert_eq!(left, ["config.json", "gaps.json"]);
+}
+
+// ---- codex-review cycle 3 ----
+
+#[test]
+fn replacing_a_private_report_keeps_it_private_and_a_new_report_is_owner_only() {
+    // codex-review fp:70a6a1aa145b: under umask 022 the staging file would be 0644; it starts
+    // 0600 and takes the replaced report's own bits, so the rename never widens access.
+    use std::os::unix::fs::PermissionsExt;
+    let d = common::dir("gaps-mode");
+    let cfg = d.join("config.json");
+    std::fs::copy("configs/inkling-2-mini.json", &cfg).unwrap();
+    let run = |out: &std::path::Path| {
+        let o = std::process::Command::new("sh")
+            .args(["-c".as_ref(), "umask 022; exec \"$0\" \"$@\"".as_ref(), env!("CARGO_BIN_EXE_sparkforge").as_ref(),
+                "gaps".as_ref(), cfg.as_os_str(), "--json".as_ref(), out.as_os_str()])
+            .output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let private = d.join("private.json");
+    std::fs::write(&private, b"old\n").unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+    run(&private);
+    assert_eq!(mode(&private), 0o600);
+    assert_ne!(std::fs::read(&private).unwrap(), b"old\n");
+    let fresh = d.join("fresh.json");
+    run(&fresh);
+    assert_eq!(mode(&fresh), 0o600);
+    // A report someone made readable stays as readable, no more.
+    let shared = d.join("shared.json");
+    std::fs::write(&shared, b"old\n").unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o640)).unwrap();
+    run(&shared);
+    assert_eq!(mode(&shared), 0o640);
+}
+
+#[test]
+fn a_malformed_hybrid_field_is_reported_behind_an_earlier_rejection() {
+    // codex-review fp:a8a805bc74e3: parsing stops at MLA, before RawHybrid; the wrong-typed
+    // hc_count is still its own record.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    v["text_config"]["kv_lora_rank"] = json!(512);
+    v["text_config"]["hc_count"] = json!("four");
+    let r = gaps_of(&v);
+    assert_eq!(r.paths(GapKind::Rejected), ["text_config.kv_lora_rank", "text_config.hc_count"]);
+    let hc = r.gaps.iter().find(|g| g.path == "text_config.hc_count").unwrap();
+    assert_eq!((&hc.value, hc.blocking), (&json!("four"), true));
+    assert!(hc.reason.contains("invalid type"), "{}", hc.reason);
+}
+
+#[test]
+fn an_invalid_layer_name_does_not_hide_a_wrong_layer_count() {
+    // codex-review fp:8c7731c755ba: the count is checked on the array, not on the converted kinds.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    v["text_config"]["layer_types"] = json!(["unsupported"]);
+    v["text_config"]["num_hidden_layers"] = json!(24);
+    let r = gaps_of(&v);
+    let rejected = r.paths(GapKind::Rejected);
+    assert!(rejected.contains(&"text_config.layer_types[0]"), "{rejected:?}");
+    let count = r.gaps.iter().find(|g| g.path == "text_config.layer_types").expect("the count record");
+    assert!(count.reason.contains("1 entries but num_hidden_layers is 24"), "{}", count.reason);
+}
+
+#[test]
+fn every_unsupported_hybrid_format_entry_is_reported() {
+    // codex-review fp:ef7cdc552bd7: two quantized HyperConnection modules are two records; parsing
+    // still stops at the first.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    let entry = json!({"quant_algo": "NVFP4", "group_size": 16});
+    let q = v["quantization_config"]["quantized_layers"].as_object_mut().unwrap();
+    q.insert("model.language_model.layers.0.hyper_connection.mix_a".into(), entry.clone());
+    q.insert("model.language_model.layers.0.hyper_connection.mix_b".into(), entry);
+    let r = gaps_of(&v);
+    let reasons: Vec<&str> = r.gaps.iter().filter(|g| g.kind == GapKind::Rejected).map(|g| g.reason.as_str()).collect();
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert!(reasons[0].contains("hyper_connection.mix_a") && reasons[1].contains("hyper_connection.mix_b"), "{reasons:?}");
+    let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err());
+    assert_eq!(err, reasons[0]);
+}
+
+#[test]
+fn a_quoted_rotary_factor_is_refused_not_ignored() {
+    // codex-review fp:4b13862eabd7: rope_parameters.partial_rotary_factor "0.5" would have rotated
+    // the whole head; it blocks in the report and in parsing, while a numeric 1.0 still plans.
+    let mut v = config("configs/llama-3.1-8b.json");
+    assert!(v.get("partial_rotary_factor").is_none());
+    v["rope_parameters"] = json!({"partial_rotary_factor": "0.5"});
+    let r = gaps_of(&v);
+    assert!(!r.parses);
+    assert_eq!(r.paths(GapKind::Rejected), ["rope_parameters.partial_rotary_factor"]);
+    assert!(r.gaps[0].blocking && r.gaps[0].reason.contains("not a number"), "{:?}", r.gaps);
+    let err = format!("{:#}", ModelSpec::from_json(&v.to_string(), None).unwrap_err());
+    assert_eq!(err, r.gaps[0].reason);
+    v["rope_parameters"] = json!({"partial_rotary_factor": 1.0});
+    let r = gaps_of(&v);
+    assert!(r.parses && r.gaps.is_empty(), "{:?}", r.gaps);
+}
+
+#[test]
+fn qwen3_moe_keeps_its_rmsnorm_note_without_architectures() {
+    // codex-review fp:3b26b967b367: the family comes from model_type when architectures is empty,
+    // for the plan and the report alike.
+    let mut v = config("configs/qwen3-30b-a3b.json");
+    v["model_type"] = json!("qwen3_moe");
+    v["architectures"] = json!([]);
+    let r = gaps_of(&v);
+    assert!(r.supported_family && r.parses);
+    let note = r.gaps.iter().find(|g| g.kind == GapKind::Flagged).expect("the RMSNorm note");
+    assert_eq!((note.path.as_str(), &note.value, note.blocking), ("model_type", &json!("qwen3_moe"), false));
+    assert!(note.reason.contains("RMSNorm"), "{}", note.reason);
+    assert!(ModelSpec::from_json(&v.to_string(), None).unwrap().qk_norm);
+}
+
+#[test]
+fn a_mirrored_unread_key_is_reported_at_both_paths() {
+    // codex-review fp:9c0d8259f665: the top-level copy is exempt only when the nested copy is read.
+    let mut v = config("configs/qwen3.8-flash-next-nvfp4.json");
+    v["final_logit_softcapping"] = json!(30.0);
+    v["text_config"]["final_logit_softcapping"] = json!(30.0);
+    let hidden = v["text_config"]["hidden_size"].clone();
+    v["hidden_size"] = hidden;
+    let r = gaps_of(&v);
+    let unread = r.paths(GapKind::Unread);
+    assert!(unread.contains(&"final_logit_softcapping") && unread.contains(&"text_config.final_logit_softcapping"), "{unread:?}");
+    assert!(!unread.contains(&"hidden_size"), "{unread:?}");
 }

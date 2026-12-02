@@ -244,8 +244,8 @@ pub fn report(text: &str) -> Result<Report> {
         Ok((_, map)) if hybrid => {
             let mtp = get("mtp_num_hidden_layers").or_else(|| get("mtp").and_then(|m| m.get("num_hidden_layers")));
             let mtp_layers = mtp.and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()).unwrap_or(0);
-            if let Err(e) = config::check_hybrid_formats(&map, mtp_layers) {
-                g.push(GapKind::Rejected, at("quantization_config"), get("quantization_config"), format!("{e:#}"));
+            for e in config::hybrid_format_errors(&map, mtp_layers) {
+                g.push(GapKind::Rejected, at("quantization_config"), get("quantization_config"), e);
             }
         }
         Ok(_) => {}
@@ -256,8 +256,10 @@ pub fn report(text: &str) -> Result<Report> {
             Some(v) => ("partial_rotary_factor", Some(v)),
             None => ("rope_parameters.partial_rotary_factor", nested_factor),
         };
-        if let Some(f) = factor.and_then(Value::as_f64).filter(|&f| f != 1.0) {
-            g.push(GapKind::Rejected, at(key), factor, config::partial_rotary_error(f));
+        match factor.map(|v| (v, v.as_f64())) {
+            Some((_, Some(f))) if f != 1.0 => g.push(GapKind::Rejected, at(key), factor, config::partial_rotary_error(f)),
+            Some((v, None)) => g.push(GapKind::Rejected, at(key), factor, config::rotary_type_error(key, v)),
+            _ => {}
         }
     }
     if let Some(types) = get("layer_types").and_then(Value::as_array) {
@@ -276,19 +278,26 @@ pub fn report(text: &str) -> Result<Report> {
 
     // Accepted, but not generated: the plan reports these as notes (dense models only).
     if !hybrid {
+        // Parsing's own family rules, by architecture or model_type; the record points at whichever
+        // of the two names the family.
         let arch = arch.unwrap_or("unknown");
-        if arch.starts_with("Qwen3") {
-            g.push(GapKind::Flagged, at("architectures"), get("architectures"), crate::plan::QK_NORM_NOTE.into());
+        let family_key = |prefix: &str| if arch.starts_with(prefix) { "architectures" } else { "model_type" };
+        if config::has_qk_norm(model_type, arch) {
+            let k = family_key("Qwen3");
+            g.push(GapKind::Flagged, at(k), get(k), crate::plan::QK_NORM_NOTE.into());
         }
         match get("attention_bias").and_then(Value::as_bool) {
             Some(true) => g.push(GapKind::Flagged, at("attention_bias"), get("attention_bias"), crate::plan::QKV_BIAS_NOTE.into()),
-            None if arch.starts_with("Qwen2") => g.push(GapKind::Flagged, at("architectures"), get("architectures"), crate::plan::QKV_BIAS_NOTE.into()),
+            None if config::default_qkv_bias(model_type, arch) => {
+                let k = family_key("Qwen2");
+                g.push(GapKind::Flagged, at(k), get(k), crate::plan::QKV_BIAS_NOTE.into());
+            }
             _ => {}
         }
     }
 
     // Ordinary parsing's own verdict. Its first failure is one of the records above unless it
-    // failed for a reason no independent check covers (a missing qwen4_exp field, for example).
+    // failed for a reason no independent check covers (a wrong-typed `RawConfig` field, for example).
     let parses = match ModelSpec::from_json(text, None) {
         Ok(_) => true,
         Err(e) => {
@@ -326,11 +335,14 @@ pub fn report(text: &str) -> Result<Report> {
         }
     }
     // With a text_config, the parser reads only it plus the keys merged in from the top level, so
-    // every other top-level key is dropped unless text_config repeats it with the same value.
+    // every other top-level key is dropped unless text_config repeats it with the same value and
+    // the parser reads that copy (an unread copy is already a record, and so is the dropped one).
     if let Some(n) = &nested {
         for (k, v) in &top {
+            let nested_path = render(&[Seg::Key("text_config".into()), Seg::Key(k.clone())]);
+            let nested_read = !g.0.iter().any(|x| matches!(x.kind, GapKind::Unread | GapKind::OutOfScope) && x.path == nested_path);
             if matches!(k.as_str(), "text_config" | "quantization_config" | "architectures" | "model_type")
-                || n.get(k) == Some(v) || neutral(k)
+                || (n.get(k) == Some(v) && nested_read) || neutral(k)
             {
                 continue;
             }
@@ -378,15 +390,22 @@ pub fn publish(dest: &Path, config: &Path, write: impl FnOnce(&mut std::fs::File
 {
     let name = dest.file_name().with_context(|| format!("--json {} names no file", dest.display()))?;
     let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    // A fresh name each try; create_new never opens an existing file or follows a link.
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // A fresh name each try; create_new never opens an existing file or follows a link. The file
+    // starts owner-only (the report repeats unread config values verbatim), so the rename never
+    // widens access: a new report stays 0600, and a replaced one keeps its own permission bits.
     let (tmp, mut f) = (0u32..).find_map(|n| {
         let tmp = dir.join(format!(".{}.{}.{n}.tmp", name.to_string_lossy(), std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
             r => Some(r.map(|f| (tmp, f)).with_context(|| format!("creating a staging file in {}", dir.display()))),
         }
     }).expect("an unbounded range")?;
     let out = (|| {
+        if let Some(m) = std::fs::symlink_metadata(dest).ok().filter(|m| m.is_file()) {
+            let keep = std::fs::Permissions::from_mode(m.permissions().mode() & 0o777);
+            f.set_permissions(keep).with_context(|| format!("setting the permissions of {}", tmp.display()))?;
+        }
         write(&mut f).and_then(|()| f.sync_all()).with_context(|| format!("writing {}", tmp.display()))?;
         anyhow::ensure!(!same_file(config, dest), "--json {} is the config {}; refusing to overwrite it", dest.display(), config.display());
         before_rename();
