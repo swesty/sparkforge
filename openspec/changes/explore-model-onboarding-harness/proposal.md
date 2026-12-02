@@ -1,6 +1,6 @@
 # Proposal
 
-> Status: exploration draft (2026-12-01). The open decisions are settled (design.md, "Settled decisions"); specs and tasks are not written yet.
+> Status: exploration draft (2026-12-01). The open decisions are settled (design.md, "Settled decisions"), and specs and tasks are written.
 
 ## Why
 
@@ -13,8 +13,8 @@ sparkforge already has most of what such a harness needs: a planner that turns a
 ## What Changes
 
 - A `sparkforge onboard <model>` command. Given a Hugging Face checkpoint and a `harness.toml`, it runs agents in a loop until the model passes the judge and beats the speed bar, or until a budget runs out, and writes a report either way.
-- An **oracle** step that runs once per model before any agent starts. It records reference activations and logits under teacher forcing from HF transformers, and an Nsight Systems (nsys) profile of vLLM's decode when vLLM supports the model. Agents can read the oracle's output but never change it.
-- A **judge** that owns the GPU, as a `sparkforge judge` subcommand. It runs the pinned `verify`, the coverage guard, the correctness gate already specified in `add-inference-engine` (here against the oracle's files) and the speed bench, writes one JSON result, and keeps a candidate only when it is correct and no slower. In a separate pass it profiles the kept candidate with nsys and turns the trace into a ranked table (measured against planned microseconds per kernel, and the gaps between launches) that becomes the agents' next task list.
+- An **oracle** step that runs once per model before any agent starts. It records reference activations and logits under teacher forcing from HF transformers, and an Nsight Systems (nsys) profile of vLLM's decode when vLLM supports the model. Agents can read the fixed prompt set's output but never change it; the held-out set's references are visible only to the judge.
+- A **judge**, as a `sparkforge judge` subcommand built from the run's base commit. It never runs candidate code itself: it builds and runs each candidate in a per-attempt GPU container with no network, no credentials and none of the judge's files. It drives the candidate's decode one token at a time, times each step on its own clock, applies the correctness gate already specified in `add-inference-engine` against the oracle (held-out references included, which only the judge can read), writes one JSON result, and keeps a candidate only when it is correct and no slower than the best engine so far. In a separate pass it profiles the kept candidate with nsys and turns the trace into a ranked table (measured against planned microseconds per kernel, and the gaps between launches) that becomes the agents' next task list.
 - A read-only **knowledge pack** mounted in the sandbox: the GB10 target model, the op classes sparkforge plans and how to add one, current architecture patterns, batch-1 decode kernel practice, and how the first three models were brought in. It holds only material written for it, under the repository's license.
 - An **agent sandbox** with no GPU and no secrets. Its only network access is a local proxy to the coding-model endpoint, which holds the API key and counts tokens, so the token budget is enforced outside the agents.
 - A **ledger** of plain files in the run directory: tasks, attempts, measurements, worklog and the final report. A Linear adapter is optional, so nobody needs Linear to use the harness.
@@ -32,14 +32,14 @@ Expected GB10 effect: none on the models sparkforge already runs, until an impro
 
 ### Modified Capabilities
 - `gpu-verification`: `verify` can write its result as JSON, so the judge reads numbers rather than text. The nsys ranking and the acceptance rule stay in `model-onboarding`.
-- `gpu-runtime`: the decode bench (`generate --bench-ctx`), which the judge's "no slower" rule reads, can write its step times as JSON too.
+- `gpu-runtime`: the decode bench (`generate --bench-ctx`) can write its step times as JSON too, and `generate --serve-steps` runs decode one forced token per request, so the judge can time and check each step from outside the candidate.
 - `model-config`: a gap report (`sparkforge gaps`) lists every reason a config can't be planned, not only the first, and every config key the parser doesn't read, so the harness can turn them into tasks and a key like `final_logit_softcapping` can't be silently ignored.
 
 ## Impact
 
 - **Code:** in Rust, a `judge` subcommand, an `onboard` subcommand that starts the orchestrator, and JSON output for `verify` and the bench. In a Python package in this repository, the orchestrator, the oracle, the sandbox driver and the proxy. Also the `registry/` format and the knowledge pack. The existing planner, codegen, loader and `generate` are used as they are.
-- **Dependencies:** a container runtime (Docker by default) for the sandbox, Nsight Systems on the GPU host, Python with HF transformers for the oracle, and an OpenAI-compatible endpoint for the coding models (cloud or local).
-- **Hardware:** one DGX Spark. The oracle's reference model has to fit in its 128 GB of unified memory, so oracle and judge runs stop any serving lane on that GPU first.
+- **Dependencies:** a container runtime (Docker by default) for the agent sandbox, and the NVIDIA Container Toolkit for the candidate container, Nsight Systems on the GPU host, Python with HF transformers for the oracle, and an OpenAI-compatible endpoint for the coding models (cloud or local).
+- **Hardware:** one DGX Spark. The oracle's reference model has to fit in its 128 GB of unified memory, so the user stops any serving lane on that GPU before a run. The judge refuses to time while another process holds the GPU, and the harness never stops or restarts serving itself.
 - **Delivery:** I'll still track this work in Linear through Code Factory; the harness itself doesn't need it.
 
 ## Non-goals

@@ -28,7 +28,7 @@ An entry SHALL contain source or generator parameters only. A cubin, PTX file or
 
 ### Requirement: Recorded numbers are never trusted
 
-Before a run uses an entry, the local judge SHALL compile it, verify it and time it on that machine. An entry that fails locally SHALL NOT be used, and the run SHALL record why.
+Before a run uses an entry, the local judge SHALL compile it, verify it and time it on that machine, in a candidate container (model-onboarding), never on the host. An entry that fails locally SHALL NOT be used, and the run SHALL record why.
 
 #### Scenario: Passes in its record, fails here
 - **WHEN** an entry's record says it passed but local verify fails

@@ -2,13 +2,13 @@
 
 ## Purpose
 
-Brings a new model into sparkforge with a bounded loop of coding agents: an oracle records the reference once, agents write only what the planner can't plan, and a fixed judge on the GPU keeps a change only when it is correct and no slower.
+Brings a new model into sparkforge with a bounded loop of coding agents: an oracle records the reference once, agents write only what the planner can't plan, and a fixed judge keeps a change only when it is correct and no slower, measuring candidate code that it runs in a separate GPU container.
 
 ## ADDED Requirements
 
 ### Requirement: An onboard run ends with a report whatever the outcome
 
-`sparkforge onboard <checkpoint> --config <harness.toml>` SHALL run one bounded run and stop when the engine is accepted and meets the speed bar, or when any limit in the config is reached. Either way it SHALL write `report.md` in the run directory, and it SHALL exit zero only when the speed bar was met.
+`sparkforge onboard <checkpoint> --config <harness.toml>` SHALL run one bounded run and stop when the engine is accepted and meets the speed bar, or when any limit in the config is reached. Either way it SHALL write `report.md` in the run directory. It SHALL exit zero only when the speed bar was met, or, when the run has no comparable speed bar, when an engine was accepted.
 
 #### Scenario: Speed bar met
 - **WHEN** an accepted engine decodes at least as fast as the speed bar at every configured context
@@ -18,9 +18,13 @@ Brings a new model into sparkforge with a bounded loop of coding agents: an orac
 - **WHEN** the token limit is reached before any engine is accepted
 - **THEN** the run stops the agents, writes a report saying no engine was accepted, and exits non-zero
 
+#### Scenario: No comparable bar
+- **WHEN** a run has no speed bar, an engine was accepted, and the wall-clock limit ends the run
+- **THEN** it writes the report and exits zero
+
 ### Requirement: Run parameters come from one file and are checked before any work
 
-`harness.toml` SHALL hold every run parameter: coding endpoint and model per role, wall-clock, token, dollar and GPU-time limits, parallel agents, acceptance tolerances, speed bar, bench contexts, sandbox backend and registry use. An unknown key, or a missing coding endpoint or limit, MUST stop the run before the oracle starts, naming the key.
+`harness.toml` SHALL hold every run parameter: coding endpoint and model per role, wall-clock, token, dollar and GPU-time limits, the price per million input and output tokens of each configured model, parallel agents, acceptance tolerances, speed bar, bench contexts, sandbox backend and registry use. An unknown key, a missing coding endpoint or limit, or a dollar limit with any configured model lacking either price, MUST stop the run before the oracle starts, naming the key or model.
 
 #### Scenario: Misspelled key
 - **WHEN** `harness.toml` contains `wallclock_limit` instead of `wall_clock_limit`
@@ -30,17 +34,33 @@ Brings a new model into sparkforge with a bounded loop of coding agents: an orac
 - **WHEN** neither a token nor a dollar limit is set
 - **THEN** the run refuses to start, since nothing would bound the agents' spending
 
+#### Scenario: Dollar limit without prices
+- **WHEN** only a dollar limit is set and the implementer's model has no output-token price
+- **THEN** the run exits before the oracle starts, naming that model and the missing price
+
 ### Requirement: The oracle records the reference before any agent starts
 
-Before the first agent starts, the oracle SHALL load the checkpoint in HF transformers and save, teacher-forced on a fixed prompt set and a separate held-out prompt set, the activations at every layer boundary and the final logits, with a checksum of each file. A run SHALL NOT start agents without a complete oracle.
+Before the first agent starts, the oracle SHALL load the checkpoint in HF transformers and save, teacher-forced on a fixed prompt set and a separate held-out prompt set, the activations at every layer boundary and the final logits, with a checksum of each file. For each bench context it SHALL also save a held-out token sequence of that length and the reference top-1 token and logprob at every timed position. A run SHALL NOT start agents without a complete oracle.
 
 #### Scenario: Oracle output
 - **WHEN** the oracle finishes for a model
-- **THEN** the run directory holds per-layer activations and logits for both prompt sets and a manifest of their checksums
+- **THEN** the run directory holds per-layer activations and logits for both prompt sets, the timed-position references for each bench context, and a manifest of their checksums
 
 #### Scenario: Architecture HF transformers can't load
 - **WHEN** HF transformers can't load the checkpoint
 - **THEN** the run stops before any agent starts and the report says no reference was available
+
+### Requirement: Held-out references are visible only to the judge
+
+The held-out prompts, their activations and logits, and the timed-position references SHALL be kept in a judge-only directory. That directory SHALL NOT be mounted in the agent sandbox or the candidate container. The judge SHALL pass held-out tokens to a candidate only over the step pipe, and SHALL give agents only the aggregate metrics and step times in its JSON result.
+
+#### Scenario: Agent looks for held-out files
+- **WHEN** an agent lists or opens paths in its sandbox
+- **THEN** it can read the fixed-set oracle files, and no held-out prompt or reference exists anywhere it can reach
+
+#### Scenario: Candidate looks for held-out files
+- **WHEN** candidate code searches its container's filesystem
+- **THEN** no held-out reference exists there
 
 ### Requirement: The oracle measures its own noise floor
 
@@ -64,63 +84,131 @@ The oracle SHALL load weights from safetensors only. A checkpoint that needs rem
 
 ### Requirement: The speed bar is vLLM on the same GPU when vLLM runs the model
 
-When vLLM supports the model, the oracle SHALL measure vLLM's single-stream greedy decode on the same GPU at each bench context, on the same pre-tokenized prompts, and that SHALL be the speed bar unless `harness.toml` sets another. Otherwise the bar SHALL be the planner's byte ceiling. The report SHALL say which bar was used.
-
-#### Scenario: vLLM can't run the model
-- **WHEN** vLLM fails to load the model
-- **THEN** the speed bar is the planner's ceiling and the report names it as the bar used
+When vLLM supports the model, the oracle SHALL measure vLLM's single-stream greedy decode on the same GPU at each bench context, on the same pre-tokenized prompts, and that SHALL be the speed bar unless `harness.toml` sets another. The report SHALL say which bar was used.
 
 #### Scenario: vLLM profile kept
 - **WHEN** vLLM runs the model
 - **THEN** the oracle also keeps an Nsight Systems profile of its decode in the run directory
 
+### Requirement: Without vLLM there is no comparable speed bar
+
+When vLLM can't run the model and `harness.toml` sets no bar, the run SHALL have no speed bar. The report SHALL say so and MAY give tok/s against the planner's byte ceiling for information, but the ceiling SHALL NOT be used as the bar, since it leaves out launch gaps and other overhead.
+
+#### Scenario: vLLM can't run the model
+- **WHEN** vLLM fails to load the model and `harness.toml` sets no bar
+- **THEN** the run has no speed bar, keeps improving the accepted engine until a limit, and the report says no comparable bar was available
+
 ### Requirement: Agents have no GPU, no credentials and no network but the proxy
 
-Agents SHALL run in a sandbox with no GPU device, no credentials in the environment or filesystem, and no network route except the local budget proxy. The oracle's files and the knowledge pack SHALL be mounted read-only.
+Agents SHALL run in a sandbox with no GPU device, no credentials in the environment or filesystem, and no network route except the local budget proxy. The fixed-set oracle files and the knowledge pack SHALL be mounted read-only. No other oracle file SHALL be mounted.
 
 #### Scenario: Outbound request
 - **WHEN** an agent tries to reach any address other than the proxy
 - **THEN** the connection fails
 
 #### Scenario: Writing the oracle
-- **WHEN** an agent tries to write to an oracle file
+- **WHEN** an agent tries to write to a fixed-set oracle file
 - **THEN** the write fails
 
-### Requirement: The budget proxy holds the key and enforces the token limit
+### Requirement: The budget proxy holds the key and enforces the spending limit
 
-The proxy SHALL hold the coding endpoint's key, forward each role's requests to the model configured for it, and record the token usage of every response. Once the token or dollar limit is reached, it SHALL refuse further requests, and the run SHALL stop.
+The proxy SHALL hold the coding endpoint's key, forward each role's requests to the model configured for it, and record the token usage of every response. Once the token or dollar limit is reached, it SHALL refuse further requests and the run SHALL stop.
 
 #### Scenario: Limit reached mid-run
-- **WHEN** a response takes the run's token count past its limit
+- **WHEN** a response takes the run's token count to its limit
 - **THEN** the next request is refused, the agents are stopped and the report records the tokens used per role and model
 
 #### Scenario: Wall-clock limit
 - **WHEN** the wall-clock limit passes while an agent is working
 - **THEN** the run stops that agent, judges nothing further and writes the report
 
-### Requirement: Agents hand the judge a patch and the judge applies it to a clean tree
+### Requirement: The proxy reserves each request's output before forwarding it
 
-An agent's only output SHALL be a patch. The judge SHALL apply it to a clean checkout of the run's base commit, outside the sandbox. A patch that touches the judge, `verify`, the harness, the oracle's files or the knowledge pack MUST be rejected without being built.
+Before forwarding a request, the proxy SHALL reserve its `max_tokens`, priced at the model's output rate when a dollar limit is set, against the remaining budget. It SHALL lower `max_tokens` to fit, refuse the request when nothing remains, and settle the reservation against the reported usage. The report SHALL record any overshoot, which can come only from the prompt tokens of requests in flight.
+
+#### Scenario: Concurrent requests near the limit
+- **WHEN** 1,000 tokens remain and two agents each send a request with `max_tokens` 800
+- **THEN** the first is forwarded with 800, the second with at most 200, and the run's output tokens can't pass the limit
+
+#### Scenario: Dollar limit
+- **WHEN** a dollar-limited run reaches its limit at the configured prices
+- **THEN** the next request is refused and the report gives dollars per role and model
+
+### Requirement: Agents hand the judge a patch against the incumbent
+
+An agent's only output SHALL be a patch, written against the incumbent commit its task started from. The judge SHALL keep a run-local git repository that only it writes, holding the run's base commit and one commit per kept patch, and SHALL apply each patch to a clean checkout of the current incumbent. A patch whose cumulative diff from the base commit touches the judge, `verify`, the step protocol, the harness, the oracle's files or the knowledge pack MUST be rejected without being built.
 
 #### Scenario: Patch edits verification
 - **WHEN** a patch changes the code that runs `verify`
 - **THEN** the judge rejects it unbuilt and records the rejected paths in the ledger
 
+#### Scenario: Optimizing a file a kept patch added
+- **WHEN** the first kept patch added a loader entry and a new kernel file, and a second patch against that incumbent edits only the kernel
+- **THEN** the second patch applies, and the candidate keeps the first patch's loader changes
+
+#### Scenario: Stale base
+- **WHEN** another agent's patch was kept after this task started and this patch no longer applies to the new incumbent
+- **THEN** the attempt is recorded as stale, nothing is built, and the task goes back on the list
+
 #### Scenario: Patch doesn't apply
-- **WHEN** a patch doesn't apply to the clean tree
+- **WHEN** a patch doesn't apply to the clean incumbent for any other reason
 - **THEN** the attempt is recorded as failed and nothing is built
+
+### Requirement: Candidate code is built and run only in a candidate container
+
+The judge SHALL NOT build or run a candidate tree on the host. It SHALL build, verify, run and profile each candidate, and each registry entry it re-checks, in a container created for that attempt and removed after it. No file the judge owns SHALL be mounted in that container.
+
+#### Scenario: GPU works, judge files and network don't
+- **WHEN** a test candidate runs a GPU kernel, tries to open a judge-owned test file and tries an outbound connection
+- **THEN** the kernel runs, and the open and the connection both fail
+
+### Requirement: The candidate container has the GPU and nothing else
+
+A candidate container SHALL have the GPU, no network, no credentials, no added capabilities, no privilege escalation and a read-only root filesystem. The checkpoint and vendored crates SHALL be mounted read-only, and only the candidate tree and one output directory SHALL be writable.
+
+#### Scenario: Offline build
+- **WHEN** a candidate tree builds in its container
+- **THEN** `cargo build --offline` succeeds from the read-only vendored crates, and any attempt to fetch a crate fails
+
+#### Scenario: Build script writes outside its tree
+- **WHEN** a patch adds a `build.rs` that tries to write the judge's results directory
+- **THEN** the write fails and no judge result changes
+
+### Requirement: The judge measures the candidate itself
+
+The judge SHALL take correctness and speed only from its own measurements of the candidate engine, driven over the step pipe (`generate --serve-steps`). It prefills a prompt, releases one forced token per decode step, timestamps each reply on the host, and computes every correctness metric from the returned tokens, logprobs and activations. The report SHALL give the pipe's round-trip time, measured with a null responder.
+
+#### Scenario: Candidate reports a false time
+- **WHEN** a candidate's own output claims a faster step than the judge's timestamps show
+- **THEN** the judge uses its timestamps
+
+### Requirement: Every timed step is also a checked step
+
+Every decode step the judge times SHALL come from a held-out sequence, and its reply SHALL be checked against the oracle's timed-position references with the gate's top-1 and logprob limits.
+
+#### Scenario: Fast but wrong on timed steps
+- **WHEN** a candidate passes the correctness pass but its top-1 agreement on the timed steps is below the gate's minimum
+- **THEN** the judge discards it
+
+### Requirement: Checks inside the candidate container can only reject
+
+`verify` and the coverage guard SHALL run in the candidate container. Their failure SHALL discard the candidate, but their pass SHALL NOT by itself keep it, because candidate code shares their process.
+
+#### Scenario: Verify passes, oracle check fails
+- **WHEN** `verify` and the coverage guard pass in the container but the judge's oracle comparison fails
+- **THEN** the judge discards the candidate
 
 ### Requirement: The judge runs with the GPU otherwise idle
 
-Before it times anything, the judge SHALL check that no other process is using the GPU, and it SHALL refuse to time if one is, naming the process.
+Before it times anything, the judge SHALL check that no process other than the candidate container is using the GPU, and it SHALL refuse to time if one is, naming the process. The harness SHALL NOT stop or start other processes on the GPU.
 
 #### Scenario: Serving lane still up
 - **WHEN** a vLLM server holds the GPU at the start of a judge run
-- **THEN** the judge refuses to time and names the vLLM process
+- **THEN** the judge refuses to time, names the vLLM process and leaves it running
 
-### Requirement: A candidate is kept only if it is correct and no slower
+### Requirement: A candidate is kept only if it is correct and no slower than the best
 
-The judge SHALL keep a candidate only when `verify` and the coverage guard pass, the correctness gate "Correctness is gated before speed is claimed" (add-inference-engine) passes against the oracle on both prompt sets, and its median unprofiled decode step at each bench context is no slower than the incumbent's beyond the configured tolerance.
+The judge SHALL keep a candidate only when `verify` and the coverage guard pass, the correctness gate "Correctness is gated before speed is claimed" (add-inference-engine) passes against the oracle on both prompt sets and on the timed steps, and it is no slower than the best kept engine beyond the configured tolerance at each bench context.
 
 #### Scenario: Correct but slower
 - **WHEN** a candidate passes every check but its median step at 4K is 3% slower than the incumbent's, with a 1% tolerance
@@ -134,17 +222,25 @@ The judge SHALL keep a candidate only when `verify` and the coverage guard pass,
 - **WHEN** there is no incumbent yet
 - **THEN** the first candidate that passes every correctness check is kept, whatever its speed
 
+### Requirement: No slower is measured against the best kept engine
+
+The judge SHALL time the incumbent and the candidate in the same session, alternating runs. At each context it SHALL track each kept engine's speed relative to the first kept engine, as the product of the incumbent-relative ratios measured at each keep. A candidate is no slower when its relative speed is within the tolerance of the best relative speed so far at every context.
+
+#### Scenario: Tolerated slowdowns don't add up
+- **WHEN** with a 1% tolerance, the first kept engine takes 10.00 ms at 4K, then correct candidates take 10.09 ms and 10.18 ms in successive rounds, and every other context passes
+- **THEN** the judge keeps the 10.09 ms candidate and discards the 10.18 ms one, which is 1.8% slower than the best
+
 ### Requirement: The judge writes one JSON result per attempt
 
-For each attempt the judge SHALL write one JSON document outside the sandbox, holding the decision (kept, discarded or rejected), each check's result, the step times at each context, the host, driver and CUDA version, and the commit judged. Agents SHALL receive a copy.
+For each attempt the judge SHALL write one JSON document in a judge-owned directory, holding the decision (kept, discarded, rejected, stale or failed), each check's result, the judge-measured step times at each context, the host, driver and CUDA version, and the commit judged. Agents SHALL receive a copy.
 
 #### Scenario: Discarded attempt
 - **WHEN** a candidate is discarded for being slower
-- **THEN** its JSON result says discarded, gives both step times, and every correctness check shows passed
+- **THEN** its JSON result says discarded, gives the candidate's and the incumbent's step times, and every correctness check shows passed
 
 ### Requirement: Kept candidates are profiled and the profile becomes a ranked table
 
-After keeping a candidate, the judge SHALL profile its decode step in a separate Nsight Systems run with graph-node tracing and turn it into a table ranking each kernel by measured time over the planner's expected time, with the gaps between launches and launch overhead as a share of the step. The table SHALL go to the agents; the report SHALL go in the ledger.
+After keeping a candidate, the judge SHALL profile its decode step in a separate Nsight Systems run with graph-node tracing in a candidate container, and turn it into a table ranking each kernel by measured time over the planner's expected time, with the gaps between launches and launch overhead as a share of the step. The table SHALL go to the agents; the report SHALL go in the ledger.
 
 #### Scenario: One kernel far over plan
 - **WHEN** a sparse-attention kernel takes 23.5 ms of a 57.2 ms step against a planned 1.1 ms
@@ -172,11 +268,11 @@ An onboard run's first tasks SHALL be the gap report from model-config: every fe
 
 ### Requirement: The ledger is plain files written as the run goes
 
-The run directory SHALL hold the task list, one record per attempt (patch, judge result, measurements), the profiles, a worklog and the report, each written when the step that produces it finishes. No external service SHALL be needed to run or read a run.
+The run directory SHALL hold the task list, one record per attempt (patch, base commit, judge result, measurements), the judge's run-local git repository, the profiles, a worklog and the report, each written when the step that produces it finishes. No external service SHALL be needed to run or read a run.
 
 #### Scenario: Run killed
 - **WHEN** a run is killed during an attempt
-- **THEN** every finished attempt's patch and judge result are on disk
+- **THEN** every finished attempt's patch and judge result are on disk, and the incumbent is the last kept commit
 
 #### Scenario: No tracker configured
 - **WHEN** a run starts with no issue tracker configured
@@ -184,7 +280,7 @@ The run directory SHALL hold the task list, one record per attempt (patch, judge
 
 ### Requirement: The report states the outcome and what it cost
 
-`report.md` SHALL state whether an engine was accepted, the speed bar and which kind it was, decode tok/s against the bar at each context, wall-clock time, tokens and dollars per role and model, GPU time, the kernels added, and the knowledge pack and harness versions.
+`report.md` SHALL state whether an engine was accepted, the speed bar and which kind it was (or that there was none), decode tok/s against the bar at each context, the step pipe's round-trip time, wall-clock time, tokens and dollars per role and model with any overshoot, GPU time, the kernels added, and the knowledge pack and harness versions.
 
 #### Scenario: Not accepted by the deadline
 - **WHEN** the wall-clock limit ends a run with no accepted engine
