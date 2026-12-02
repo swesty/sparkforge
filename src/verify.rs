@@ -1944,8 +1944,10 @@ impl Ctx<'_> {
     /// The gated QSA sparse attention (`qsa_sparse_attention`) against `qsa::sparse_attention` in
     /// f64: random BF16 queries and gates, random E4M3 keys and values of magnitude at most 2 (so the
     /// softmax is not one-hot), at context 1, context 5, the full selection width with some
-    /// selected positions past the query's, and the full width cut short by a -1 in the middle (the
-    /// list ends at its first -1). With `--bench`, microseconds at the full width, K/V warm in L2.
+    /// selected positions past the query's, the full width cut short by a -1 in the middle (the
+    /// list ends at its first -1), and the full width again with K and V one byte past an aligned
+    /// base, which takes the kernel's byte path (codex-review fp:91209686e711). With `--bench`,
+    /// microseconds at the full width, K/V warm in L2.
     fn qsa_attention(&mut self) -> Result<()> {
         use crate::qsa;
         let Some(qi) = self.p.qsa_indexer.clone() else { return Ok(()) };
@@ -1977,21 +1979,28 @@ impl Ctx<'_> {
         let full = shuffled[..width].to_vec();
         let mut cut = full.clone();
         cut[width / 2] = -1;
-        let cases: Vec<(&str, usize, Vec<i32>)> = vec![
-            ("ctx 1", 0, pad(vec![0])),
-            ("ctx 5", 4, pad(vec![0, 1, 2, 3, 4])),
-            ("full width, some past pos", positions - 1 - positions / 8, full.clone()),
-            ("cut at width/2", positions - 1, cut),
+        // The same K/V one byte past the start of their own allocations.
+        let n = keys.len();
+        let (mut ok, mut ov) = (s.alloc_zeros::<u8>(n + 1)?, s.alloc_zeros::<u8>(n + 1)?);
+        s.memcpy_htod(&keys, &mut ok.slice_mut(1..))?;
+        s.memcpy_htod(&values, &mut ov.slice_mut(1..))?;
+        let cases: Vec<(&str, usize, Vec<i32>, bool)> = vec![
+            ("ctx 1", 0, pad(vec![0]), false),
+            ("ctx 5", 4, pad(vec![0, 1, 2, 3, 4]), false),
+            ("full width, some past pos", positions - 1 - positions / 8, full.clone(), false),
+            ("cut at width/2", positions - 1, cut, false),
+            ("full width, K/V at +1 byte", positions - 1 - positions / 8, full.clone(), true),
         ];
         let mut err = 0f64;
         let mut what = vec![];
-        for (name, pos, selected) in &cases {
+        for (name, pos, selected, offset) in &cases {
             s.memcpy_htod(selected, &mut dsel)?;
             s.memcpy_htod(&[*pos as i32], &mut dpos)?;
-            unsafe {
-                s.launch_builder(f).arg(&dq).arg(&dp).arg(&dsel).arg(&dpos).arg(&dk).arg(&dv).arg(&mut dout)
-                    .launch(cfg(k.grid, k.block, k.dyn_smem))?
-            };
+            let (kview, vview) = (ok.slice(1..), ov.slice(1..));
+            let mut b = s.launch_builder(f);
+            b.arg(&dq).arg(&dp).arg(&dsel).arg(&dpos);
+            if *offset { b.arg(&kview).arg(&vview); } else { b.arg(&dk).arg(&dv); }
+            unsafe { b.arg(&mut dout).launch(cfg(k.grid, k.block, k.dyn_smem))? };
             let want = qsa::sparse_attention(&q, &projection, selected, *pos, &keys, &values, h, kv, d);
             let e = max_err_scaled(&to_f32(&s.memcpy_dtov(&dout)?), &want);
             let live = selected.iter().take_while(|&&x| x >= 0).filter(|&&x| x as usize <= *pos).count();

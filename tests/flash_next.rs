@@ -1435,6 +1435,38 @@ fn flash_next_arena_covers_launch_views_context_and_recurrent_snapshots() {
     assert!(program.arena(&bound, 4096, 0).is_err());
 }
 
+/// A head_dim that is a multiple of 32 but not a power of two (96, half of it rotary) keeps the
+/// gated QSA attention kernels: `qsa_sparse_attention` takes its byte path there (codex-review
+/// fp:c030322eb08d).
+fn head_dim_96() -> Value {
+    let mut v = raw();
+    let t = &mut v["text_config"];
+    t["head_dim"] = json!(96);
+    t["partial_rotary_factor"] = json!(0.5);
+    t["rope_parameters"]["partial_rotary_factor"] = json!(0.5);
+    t["rope_parameters"]["mrope_section"] = json!([8, 8, 8]);
+    v
+}
+
+#[test]
+fn qsa_attention_is_generated_and_dispatched_for_a_head_dim_of_96() {
+    use sparkforge::engine::program::{DecodeProgram, Stage};
+
+    let spec = spec_of(&head_dim_96()).unwrap();
+    assert_eq!(spec.head_dim, 96);
+    let plan = plan_of(&spec);
+    let g = codegen::generate(&plan);
+    let (entries, _) = generated(&g);
+    for n in ["qsa_qk_norm_rope_kv_append", "qsa_sparse_attention"] {
+        assert!(entries.contains(&n), "{n} is not generated at head_dim 96");
+    }
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let bound = program.bind(&g).unwrap();
+    let attention: Vec<_> = bound.launches.iter()
+        .filter(|l| matches!(l.stage, Stage::Qsa { .. }) && l.kernel.entry == "qsa_sparse_attention").collect();
+    assert_eq!(attention.len(), 12, "one gated QSA attention launch per QSA layer");
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn flash_next_attention_reads_selected_fp8_rows_on_gb10() {

@@ -1555,9 +1555,11 @@ qsa_qk_norm_rope_kv_append(const bf16* projection, const bf16* qw, const bf16* k
 
 namespace qsa_attn_ns {
 // Lanes per key: each lane holds 32 consecutive dimensions of q, of a K/V row and of its partial
-// output, so a warp has 32 / G keys in flight and a block of D threads has 32 groups.
+// output, so a warp has 32 / G keys in flight and a block of D threads has 32 groups. That needs G
+// to divide 32 (a power-of-two head_dim); other multiples of 32 take the byte path.
 constexpr int G = D / 32, GROUPS = 32 / G, WARPS = D / 32, NG = WARPS * GROUPS;
-static_assert(G >= 1 && G <= 32 && 32 % G == 0, "head_dim must be a power of two from 32 to 1024");
+static_assert(D % 32 == 0 && G >= 1 && G <= 32, "head_dim must be a multiple of 32 from 32 to 1024");
+constexpr bool VECTOR = 32 % G == 0;
 // 16 E4M3 values to f32 (exact), element 0 in the lowest byte.
 __device__ void fp8x16(uint4 v, float* f) {
   const unsigned w[4] = {v.x, v.y, v.z, v.w};
@@ -1607,6 +1609,33 @@ qsa_sparse_attention(const bf16* q, const bf16* projection, const int* selected,
   using namespace qsa_attn_ns;
   const int head = blockIdx.x, t = threadIdx.x, pos = *position;
   const int kv = head / (Q / KV);
+  // Byte path: one thread per dimension, one selected key at a time, byte loads. It serves a
+  // head_dim whose lane groups do not tile a warp (codex-review fp:c030322eb08d), and K/V buffers
+  // not 16-byte aligned or a query not 4-byte aligned, which the vector loads below need
+  // (fp:91209686e711). Every thread takes the same branch.
+  const unsigned long long kv_bits = reinterpret_cast<unsigned long long>(keys) | reinterpret_cast<unsigned long long>(values);
+  if (!VECTOR || (kv_bits & 15) || (reinterpret_cast<unsigned long long>(q) & 3)) {
+    __shared__ float totals[WARPS];
+    const float x = __bfloat162float(q[head * D + t]);
+    float maximum = NEG_INF, denom = 0.f, accum = 0.f;
+    for (int slot = 0; slot < WIDTH; ++slot) {
+      const int key = selected[slot];
+      if (key < 0) break; // The indexer pads the selected prefix with -1.
+      if (key > pos) continue;
+      const size_t i = ((size_t)key * KV + kv) * D + t;
+      const float score = sum(x * fp8(keys[i]), totals) * SCALE;
+      const float next = fmaxf(maximum, score);
+      const float carry = expf(maximum - next), w = expf(score - next);
+      accum = accum * carry + w * fp8(values[i]);
+      denom = denom * carry + w;
+      maximum = next;
+    }
+    const float gate = __bfloat162float(projection[(head * 2 + 1) * D + t]);
+    const float sigmoid = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-gate))));
+    const float attn = denom == 0.f ? 0.f : __bfloat162float(__float2bfloat16(accum / denom));
+    out[head * D + t] = __float2bfloat16(attn * sigmoid);
+    return;
+  }
   const int warp = t >> 5, lane = t & 31, sub = lane % G, group = warp * GROUPS + lane / G;
   const unsigned group_mask = G == 32 ? 0xffffffffu : ((1u << G) - 1u) << (lane - sub);
   __shared__ int live, causal[WIDTH];
@@ -2834,8 +2863,9 @@ pub fn generate(p: &Plan) -> Generated {
             args: vec!["partials", "temperature", "sample_start", "rng_offset", "token", "out", "pos"] });
         let rotary = (m.head_dim as f64 * hybrid.mrope.partial_rotary_factor).round() as u32;
         let qsa_attention = p.qsa_indexer.is_some() && hybrid.qsa.output_gate
-            // qsa_sparse_attention gives each lane 32 dimensions and a key D / 32 lanes.
-            && m.head_dim.is_power_of_two() && (32..=1024).contains(&m.head_dim)
+            // qsa_sparse_attention runs D threads: its vector path needs a power-of-two head_dim, its
+            // byte path any multiple of 32.
+            && m.head_dim.is_multiple_of(32) && (32..=1024).contains(&m.head_dim)
             && m.kv_heads != 0 && m.heads.is_multiple_of(m.kv_heads)
             && rotary >= 2 && rotary <= m.head_dim && rotary.is_multiple_of(2);
         if qsa_attention {
