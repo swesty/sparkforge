@@ -7,4 +7,6 @@
 
 ## 2. Verification
 
-- [ ] 2.1 GB10: the four shipped plans pass `verify` with the same row counts (51, 35, 30 and 21).
+- [x] 2.1 GB10: the four shipped plans pass `verify` with the same row counts (at `7e1f9dd`: 51, 35, 30 and 21 rows, none failing, exit 0 each).
+
+Runs: sparkforge-probes `runs/2026-12-02-SHA-960-*`.
