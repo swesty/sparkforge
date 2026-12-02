@@ -1384,7 +1384,9 @@ constexpr int BLOCKS = @BLOCKS@, THREADS = 256, VOCAB = token_ns::VOCAB;
 
 struct Candidate { float logit, noise; int id; };
 static_assert(sizeof(Candidate) == 12, "sampler workspace layout");
-constexpr Candidate EMPTY{0.f, 0.f, VOCAB};
+// The no-candidate sentinel, built in device code: a namespace-scope host constexpr aggregate
+// cannot be copied there (nvcc rejects it; NVRTC happened to accept it).
+__device__ __forceinline__ Candidate empty() { return {0.f, 0.f, VOCAB}; }
 
 // Philox4x32-10. The key is the request seed. Four token IDs share a counter,
 // with disjoint counter coordinates for vocabulary group and generated token.
@@ -1440,7 +1442,7 @@ __device__ __forceinline__ Candidate block_best(Candidate best, double temp, Can
   best = warp_best(best, temp);
   if ((tid & 31) == 0) warps[tid >> 5] = best;
   __syncthreads();
-  if (tid < 32) best = warp_best(tid < THREADS / 32 ? warps[tid] : EMPTY, temp);
+  if (tid < 32) best = warp_best(tid < THREADS / 32 ? warps[tid] : empty(), temp);
   return best;
 }
 }
@@ -1452,7 +1454,7 @@ sample_temperature_partials(const bf16* logits, const double* temperature, const
   if (*pos < *sample_start) return;
   const double temp = *temperature;
   const unsigned long long step = *rng_offset, key = *seed;
-  Candidate best = EMPTY;
+  Candidate best = empty();
   for (unsigned group = blockIdx.x * THREADS + threadIdx.x; group < (VOCAB + 3u) / 4;
        group += BLOCKS * THREADS) {
     const uint4 bits = philox(group, step, key);
@@ -1482,7 +1484,7 @@ sample_temperature_advance(const sampler_ns::Candidate* partials, const double* 
     return;
   }
   const double temp = *temperature;
-  Candidate best = EMPTY;
+  Candidate best = empty();
   for (int i = threadIdx.x; i < BLOCKS; i += THREADS) best = better(best, partials[i], temp);
   __shared__ Candidate warps[THREADS / 32];
   best = block_best(best, temp, warps);
