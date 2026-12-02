@@ -23,7 +23,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | HyperConnection mixer (down, up) | `hc_mixer` 61.5–61.6 µs, 212–217 GB/s | 61.9 µs (1.15 × bytes / 245 GB/s) | PR #33 (SHA-769) | SHA-941: 1.4 ms per step over the floor |
 | Gated DeltaNet recurrence (+ conv1d epilogue) | 27.6–28.4 µs, 222–228 GB/s | 35 µs | PR #38, #43, #49, #55 (SHA-770) | none: its 303 GB/s in the trace is L2-resident state |
 | QSA indexer (`qsa_index_prep`, `qsa_index_select`) | select 152 µs at 262K context (keys from DRAM); 12.7 µs at 2,051 | – | PR #32 and follow-ups (SHA-771) | none open |
-| QSA sparse attention | 32.8 µs per launch (verify); 42 µs in the graph, 0.50 ms per step | at most 1 ms per step | branch for SHA-915, not merged | PR after #68 merges |
+| QSA sparse attention | 32.8 µs per launch (verify); 42 µs in the graph, 0.50 ms per step | at most 1 ms per step | PR #82 open, not merged | PR #82 |
 | MoE router + top-k | 16.3 µs, 161 GB/s (Flash Next) | – | PR #34 (SHA-758) | SHA-942: 64 CTAs at 23% occupancy |
 | MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 144.6–147.2 µs, 3 launches; Qwen3-30B-A3B 322–335 µs | streaming floor about 143 µs | PR #34, #39 (SHA-842) | SHA-804: gate/up at 77%, down at 75% of peak |
 | Sampler (greedy and Gumbel-max temperature), `argmax_advance` | 22.6 µs for the pair, vocabulary 248,320 | – | SHA-774 (branch) | SHA-962 |

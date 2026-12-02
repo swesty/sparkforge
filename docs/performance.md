@@ -41,8 +41,9 @@ How to read the table:
 - **Caveat on the PDL row:** 29.88 tok/s is a separate A/B run (position 4096, 256 steps) on a build that
   also has the PDL switch. Its own PDL-off baseline measured 29.35 and 29.42, so the PDL gain is
   +0.5 tok/s (−0.56 ms per token), not the 1.1 tok/s difference from the 28.81 row.
-- **Status:** none of the three sparkforge rows can be reproduced from `main`. The SHA-774 row needs the Flash Next
-  runtime in open PR #68, and the SHA-915 and SHA-948 rows need branches stacked on #68 that have no PR yet. See section 5.
+- **Status:** the Flash Next runtime behind the first sparkforge row merged in PR #68 (`675dad5`), but that row was
+  measured at `d73117e`, a commit on the PR branch, and `main` has not been re-measured. The SHA-915 row needs open PR #82, and the
+  SHA-948 row needs a branch with no PR yet. See section 5.
 
 ### Time to first token (cold, no prefix-cache hits)
 
@@ -181,14 +182,15 @@ against a planner ceiling of 25.3; NVFP4 39.4 tok/s against 43.5.
 
 ## 5. What is merged and what is not
 
-`main` has every kernel, the weight loader, the verify harness, the CPU reference, and the dense BF16
-decode and prefill runtime. It cannot yet run Flash Next end to end.
+`main` has every kernel, the weight loader, the verify harness, the CPU reference, the dense BF16
+decode and prefill runtime, and (since PR #68) an experimental batch-one Flash Next `generate` path. The QSA attention
+rewrite that brings it to 28.8 tok/s is not on `main` yet.
 
 | work | ticket | state | where |
 |---|---|---|---|
-| Flash Next step runtime (graph per step, arenas, sampler, PLE) | SHA-774 | PR open, 28 tok/s gate not met by this branch alone | PR #68 |
-| QSA sparse attention rewrite (23.5 → 0.50 ms per step) | SHA-915 | measured, branch stacked on #68, PR not opened | branch `sha-915-…` |
-| PDL across the decode graph (−0.56 ms per token) | SHA-948 | measured, branch stacked on SHA-915, PR not opened | branch `sha-948-…` |
+| Flash Next step runtime (graph per step, arenas, sampler, PLE) | SHA-774 | merged, 28 tok/s gate not met by this PR alone (17.4 tok/s) | PR #68 (`675dad5`) |
+| QSA sparse attention rewrite (23.5 → 0.50 ms per step) | SHA-915 | measured, PR open | PR #82 |
+| PDL across the decode graph (−0.56 ms per token) | SHA-948 | measured, branch stacked on SHA-915, no PR yet | branch `sha-948-…` |
 | HyperConnection GEMV rework | SHA-941 | in progress, prototypes only (branch has no commits past SHA-915) | probes `SHA-916-decode-byte-budget/hcdown-shape` |
 | Decode step below 35 ms: byte budget, FP8 or bf12 for BF16 weights | SHA-916 | in progress; budget and bandwidth probe done | probes `SHA-916-decode-byte-budget` |
 | `moe_router`, MXFP8 waves, MoE gate/up and down | SHA-942, SHA-943, SHA-804 | not started | |

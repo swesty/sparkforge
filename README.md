@@ -29,7 +29,7 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 |---|---|---|
 | vLLM + b12x, production recipe (MTP k=4) | 43.0 / 42.9 tok/s | 1.38 s / 4.98 s / 10.1 s |
 | vLLM + b12x, MTP off | 28.3 / 28.2 tok/s | 1.22 s / 4.70 s / 9.6 s |
-| sparkforge, QSA attention rewritten (SHA-915) | **28.8 / 28.7 tok/s** | 140 s / – / 1,129 s |
+| sparkforge, QSA attention rewritten (SHA-915, open PR #82) | **28.8 / 28.7 tok/s** | 140 s / – / 1,129 s |
 
 - **Decode** is level with vLLM without speculation (1.7% ahead at 4K and 32K) and 33% behind its
   production recipe. The step is 34.2 ms. Measured against the 273 GB/s spec (a 26.9 ms floor), the bandwidth
@@ -40,9 +40,9 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 - **Time to first token** is far behind, because Flash Next prefill is not built: prompts run through
   the decode graph one token at a time. The dense BF16 prefill path (Llama 3.1 8B) exists and reaches
   4,176 tok/s at 2,048 tokens.
-- **Not on `main` yet:** the Flash Next runtime (PR #68), the QSA attention rewrite (SHA-915) and PDL
-  (SHA-948) are open branches. `main` has all the kernels, the loader, `verify` and the dense runtime,
-  but cannot run Flash Next end to end.
+- **Merged and not merged:** the Flash Next runtime (SHA-774, PR #68) is on `main`, and its first measurement
+  was 17.4 tok/s. The 28.8 tok/s row needs the QSA attention rewrite (SHA-915), which is in open PR #82 and not on
+  `main`. PDL (SHA-948) is a branch with no PR yet.
 
 What each kernel is, how fast it is, and what changed it: **[docs/kernels.md](docs/kernels.md)**.
 
@@ -137,7 +137,7 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
 Tracked in the Linear project "sparkforge"; the umbrella issue is SHA-914 (beat vLLM, SGLang and DGPP on Flash Next
 decode and time to first token). In order of tokens/s at stake:
 
-1. **Land the Flash Next runtime** (SHA-774, PR #68), then the QSA attention rewrite (SHA-915) and PDL (SHA-948).
+1. **Land the QSA attention rewrite** (SHA-915, PR #82) and PDL (SHA-948) on top of the Flash Next runtime (SHA-774, merged in PR #68).
 2. **Close the decode byte budget** (SHA-916): HyperConnection GEMVs (SHA-941), MoE gate/up and down (SHA-804), router (SHA-942),
    MXFP8 wave tails (SHA-943), then fewer bytes (FP8 or lossless 12-bit storage for the BF16 tensors, gated on the logprob
    harness SHA-773).

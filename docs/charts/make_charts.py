@@ -42,7 +42,7 @@ def decode_chart():
     w, h = 760, 420
     x0, y0, plot_w, plot_h, ymax = 70, 70, 660, 250, 50.0
     b = text(24, 32, "Flash Next decode speed, batch 1, greedy (tok/s, higher is better)", 16, weight="600")
-    b += text(24, 52, "spark-5 (GB10), same pre-tokenized prompts for every engine. sparkforge rows are unmerged branches.", 12, MUTED)
+    b += text(24, 52, "spark-5 (GB10), same pre-tokenized prompts for every engine. the SHA-915 row is unmerged (PR #82).", 12, MUTED)
     for t in range(0, 51, 10):
         y = y0 + plot_h - plot_h * t / ymax
         b += f'<line x1="{x0}" y1="{y:.1f}" x2="{x0+plot_w}" y2="{y:.1f}" stroke="{GRID}"/>\n'
