@@ -432,11 +432,23 @@ After keeping a candidate, the judge SHALL profile its decode step in a separate
 
 ### Requirement: Each launch is charged the time it extends the step
 
-Each kernel launch SHALL be charged its end minus the later of its start and its predecessor's end. Windows with the same sequence of kernel names SHALL be one row, ranked by charged time minus the planner's expected time for the bytes its kernels read. Each row SHALL give its achieved bandwidth and, for each kernel in it, the charged time, the start-to-end time and how early it started.
+Each kernel launch SHALL be charged its end minus the later of its start and the latest end of all earlier launches in the step, or zero if it ends before then. Time from that latest end to a later launch's start SHALL be an idle gap. Charges plus idle gaps SHALL equal the step's span.
 
 #### Scenario: Overlapping launch
 - **WHEN** a launch starts 10 µs before its predecessor ends and runs 30 µs from start to end
-- **THEN** it is charged 20 µs, and the step's charges sum to its span
+- **THEN** it is charged 20 µs
+
+#### Scenario: Nested launches and a gap
+- **WHEN** four launches in order run at A = [0, 100], B = [10, 20], C = [30, 40] and D = [110, 120] µs
+- **THEN** they are charged 100, 0, 0 and 10 µs, with a 10 µs idle gap, summing to the 120 µs span
+
+### Requirement: Rows group windows with the same kernels
+
+Windows with the same sequence of kernel names SHALL be one row, ranked by charged time minus the planner's expected time for the bytes its kernels read. Each row SHALL give its achieved bandwidth and, for each kernel in it, the charged time, the start-to-end time and how early it started.
+
+#### Scenario: Repeated block
+- **WHEN** the same three-kernel window appears in 46 of a step's layers
+- **THEN** the table has one row for it, with its charged time summed over the 46
 
 ### Requirement: Windows are fixed from the incumbent's profile
 
@@ -449,6 +461,26 @@ Windows SHALL be fixed from the incumbent's profile by launch position. A positi
 #### Scenario: Windows don't jitter
 - **WHEN** a kernel's early start crosses the overlap share in some steps but not in its median
 - **THEN** it is in the same window in every step of both profiles
+
+### Requirement: Positions pool only steps with the same launch sequence
+
+Positional timings SHALL pool only profiled steps whose launch sequence matches the profile's most common one; the table SHALL count the steps left out. With no incumbent, as at the first keep, windows SHALL be fixed from the kept candidate's own profile, and rows SHALL be ranked against plan alone, with no comparison to an incumbent.
+
+#### Scenario: A step skips a launch
+- **WHEN** an incumbent profile has steps launching A, B, C and one step launching A, C
+- **THEN** windows are fixed from the A, B, C steps, B and C are never pooled at one position, and the table says one step was left out
+
+#### Scenario: First keep
+- **WHEN** a fresh onboard run keeps its first candidate
+- **THEN** the judge writes a ranked table from that candidate's profile alone, and the agents' next tasks come from it
+
+### Requirement: Changes against the incumbent come from one session
+
+A row's change against the incumbent SHALL be reported only when the incumbent and candidate profiles were taken at the same context in the same session. Otherwise the incumbent's profile SHALL fix the windows only, and the table SHALL report the rows as unpaired, with no regression claimed.
+
+#### Scenario: Unchanged engine, another session
+- **WHEN** the incumbent's profile is from a session that streamed 251 GB/s and an unchanged candidate is profiled in a session that streams 235 GB/s
+- **THEN** the table reports its rows as unpaired and claims no regression
 
 ### Requirement: An isolated gain the step doesn't show is reported as absorbed
 
