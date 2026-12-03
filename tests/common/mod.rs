@@ -1,4 +1,5 @@
-//! Hybrid (`qwen4_exp`) checkpoint fixtures shared by the planning and loading tests.
+//! Hybrid (`qwen4_exp`) checkpoint fixtures shared by the planning and loading tests, and the
+//! fresh scratch directories every test uses ([`dir`]).
 //!
 //! `hybrid_tensors` writes out, by hand, the tensor layout of the reference checkpoint
 //! (`local-inference-lab/Qwen3.8-Flash-Next-NVFP4` revision 6909a5bed089, from its 40 shard
@@ -190,18 +191,27 @@ pub fn fresh_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     b.create(path)
 }
 
-/// A fresh private directory per call. The name is unpredictable (time and a counter), and a
-/// collision with any existing entry picks a new name instead of reusing it.
+/// A fresh private directory per call, for any test's scratch files. The name is unpredictable
+/// (PID, time and a counter), and a collision with any existing entry picks a new name instead of
+/// reusing it ([`dir_from`]), so a test never writes into or deletes a directory it didn't create.
 pub fn dir(name: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    loop {
+    dir_from(|| {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let d = std::env::temp_dir().join(format!(
-            "sparkforge-weights-{}-{nanos}-{}-{name}",
+        std::env::temp_dir().join(format!(
+            "sparkforge-test-{}-{nanos}-{}-{name}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
-        ));
+        ))
+    })
+}
+
+/// Creates the first candidate from `next` that does not exist yet ([`fresh_private_dir`]),
+/// skipping and leaving alone any that do.
+pub fn dir_from(mut next: impl FnMut() -> PathBuf) -> PathBuf {
+    loop {
+        let d = next();
         match fresh_private_dir(&d) {
             Ok(()) => return d,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

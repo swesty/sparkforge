@@ -445,6 +445,24 @@ mod at {
 
     #[cfg(test)]
     mod tests {
+        /// A new private directory for one test: a non-recursive mkdir under an unpredictable
+        /// name, retried on any existing entry, so a test never reuses or deletes a directory it
+        /// didn't create. The crate's version of `tests/common::dir`.
+        fn scratch(name: &str) -> std::path::PathBuf {
+            use std::os::unix::fs::DirBuilderExt;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+                let d = std::env::temp_dir().join(format!("sparkforge-test-{}-{nanos}-{}-{name}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+                match std::fs::DirBuilder::new().mode(0o700).create(&d) {
+                    Ok(()) => return d,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("creating {}: {e}", d.display()),
+                }
+            }
+        }
+
         #[test]
         fn the_staging_name_skips_occupied_names_and_aliases_of_the_report() {
             // codex-review fp:f9dd7e8c5e61: a candidate left by an earlier process with the same ID
@@ -452,8 +470,7 @@ mod at {
             // next candidate (a different case, on a case-insensitive file system) is skipped too,
             // so the staging file is never the report itself.
             use std::os::unix::fs::MetadataExt;
-            let dir = std::env::temp_dir().join(format!("sparkforge-stage-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = scratch("stage");
             let pid = std::process::id();
             std::fs::write(dir.join(format!(".sparkforge-{pid}-0.tmp")), "left over").unwrap();
             let name = format!(".SPARKFORGE-{pid}-1.TMP");
@@ -471,8 +488,7 @@ mod at {
             // codex-review fp:c008c27e1d5b: a staging name another process replaced keeps the
             // replacement; the caller's own file is removed.
             use std::os::unix::fs::MetadataExt;
-            let dir = std::env::temp_dir().join(format!("sparkforge-ours-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = scratch("ours");
             let d = std::fs::File::open(&dir).unwrap();
             let name = std::ffi::CString::new("staged.tmp").unwrap();
             std::fs::write(dir.join("staged.tmp"), "mine").unwrap();

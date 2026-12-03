@@ -3,7 +3,7 @@ use sparkforge::weights::{bind, check_headroom, Checkpoint, HEADROOM_BYTES};
 use std::path::PathBuf;
 
 mod common;
-use common::{dir, fresh_private_dir, write_hybrid};
+use common::{dir, dir_from, fresh_private_dir, write_hybrid};
 
 // Tiny Llama-shaped model: hidden 16, 2 layers, 2 heads / 1 kv head of 8, inter 32, vocab 64.
 const CFG: &str = r#"{"architectures": ["LlamaForCausalLM"], "hidden_size": 16, "intermediate_size": 32,
@@ -75,6 +75,23 @@ fn fixture_dirs_refuse_planted_directories_and_symlinks() {
         assert_eq!(std::fs::metadata(dir("mode")).unwrap().permissions().mode() & 0o777, 0o700);
     }
     assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+}
+
+#[test]
+fn a_scratch_directory_name_that_already_exists_is_skipped_and_left_alone() {
+    // Every test's scratch directory comes from `dir`, which takes the next candidate when one
+    // exists instead of reusing it, so a test can't write into or delete a directory it didn't
+    // create (codex-review fp:292c516e1156).
+    let root = dir("collision");
+    let taken = root.join("taken");
+    std::fs::create_dir(&taken).unwrap();
+    std::fs::write(taken.join("sentinel"), b"not the test's").unwrap();
+    let mut candidates = vec![taken.clone(), root.join("free")].into_iter();
+    let got = dir_from(|| candidates.next().unwrap());
+    assert_eq!(got, root.join("free"));
+    assert_eq!(std::fs::read(taken.join("sentinel")).unwrap(), b"not the test's");
+    assert_eq!(std::fs::read_dir(&got).unwrap().count(), 0, "the directory handed back is new and empty");
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 fn single(name: &str, ts: Vec<(String, Vec<usize>, &str)>) -> PathBuf {
