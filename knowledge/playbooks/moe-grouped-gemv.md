@@ -66,10 +66,10 @@ CTAs with 3 K splits, 8 warps each (measured: baseline run output; code: `plan_m
    > gemv_hc_up` (46 per step) moves 1,110 MB at 195 GB/s, 0.98 ms over plan at 235 GB/s, the top row of the windowed
    ranking; the DeltaNet window of the same step runs at 233 GB/s, above its kernels' isolated 208–215 GB/s (measured:
    probes:SHA-977-window-ranking/README.md, probes:SHA-941-hc-down/README.md).
-5. **The MoE kernels start no weight stream before they wait.** On the PDL branch, `moe_mixed_gate_up` and
+5. **The MoE kernels start no weight stream before they wait.** On main since PR #89, `moe_mixed_gate_up` and
    `moe_mixed_down` call `pdl_entry()` (launch dependents, then wait) as their first statement, because their routed
    weight addresses depend on the router's `ids`; the dense GEMVs prefetch their rows into L2 before waiting (code:
-   `src/codegen.rs` at SHA-941 `2166419`, quoted in probes:SHA-941-hc-down/README.md). Inference (unverified): this is
+   `MOE_MIXED` and `GEMV` in `src/codegen.rs` at `e508b05`). Inference (unverified): this is
    why the MoE window gains nothing from overlap. The shared expert's rows do not depend on `ids` and could be
    prefetched either way.
 6. **Ten experts per launch pay a fill-and-drain cost.** The same grouped NVFP4 gate/up kernel reads 228–234 GB/s with

@@ -5,7 +5,8 @@ Author: swesty
 
 # Playbook: HyperConnection mixer (HC down and up GEMVs)
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). Labels and source names are
+Last checked: 2026-12-03 (sparkforge `e508b05`: the one-row HC down kernel merged in PR #90; published work looked up
+2026-12-02). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** Flash Next's HyperConnection (HC) mixer, which mixes the 4-stream residual (4 × 2,560 BF16 values per
@@ -14,7 +15,9 @@ two kernels (code: `HC_DOWN`, `HC_UP` in `src/codegen.rs`; `plan_gemv_hc` in `sr
 
 - `gemv_hc_down_inject` (96 per token): the pending combine `bf16(state + 2 sigmoid(inj / 4) block_output)`, the
   grouped Gemma RMSNorm of each 2,560-wide stream, and the merged down GEMV, 320 low-rank rows plus the next mixer's 4
-  injection rows (324 × 10,240 BF16, 6.6 MB).
+  injection rows (324 × 10,240 BF16, 6.6 MB). Since PR #90 it runs one CTA of 320 threads per output row, with no
+  stream partials, counters or merge (code: `HC_DOWN`; spec: `openspec/specs/kernel-codegen/spec.md`, "The
+  HyperConnection down kernel combines, normalizes and projects").
 - `gemv_hc_down_final` (1 per token): the same without injection rows (320 × 10,240).
 - `gemv_hc_up` (97 per token): scaled SiLU of the 320 down outputs, the up GEMV (10,240 × 320 BF16, 6.6 MB), sigmoid
   and the gated mean over the 4 streams, with the gate logits kept in registers.
@@ -39,18 +42,19 @@ The two kernels cannot be one without a grid-wide barrier: every up output needs
 
 ## Current best on GB10
 
-Isolated numbers are `verify --bench` over at least 8 rotated weight copies, at main `835712a` (measured:
+The first four rows are main before PR #90: both down rows are the stream-split kernel PR #90 replaced, kept as the
+one-row kernel's baseline; `gemv_hc_up` has not changed since. Isolated numbers are `verify --bench` over at least 8 rotated weight copies, at main `835712a` (measured:
 probes:runs/2026-12-01-SHA-baseline-main-835712a-qwen3.8-flash-next-nvfp4/output.txt). Graph numbers are the
 node-level trace at position 4096, sparkforge `b5efc54`, no PDL (measured: probes:runs/2026-12-01-SHA-915-nsys-node-4096,
 with probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Percentages are of 262.6 GB/s.
 
 | kernel | isolated | in graph | ms per step over the 262.6 floor | How known |
 |---|---|---|---|---|
-| `gemv_hc_down_inject` (324 × 10,240, combine + norm + GEMV + last-CTA merge) | 30.8 µs, 215 GB/s (82%) | 33.8 µs per launch, 3.24 ms per step, 198 GB/s (75%) | 0.80 | measured |
-| `gemv_hc_down_final` (320 × 10,240) | 31.5 µs, 208 GB/s (79%) | 35 µs, 190 GB/s (72%) | 0.01 | measured |
+| `gemv_hc_down_inject`, stream-split (before PR #90; 324 × 10,240, combine + norm + GEMV + last-CTA merge) | 30.8 µs, 215 GB/s (82%) | 33.8 µs per launch, 3.24 ms per step, 198 GB/s (75%) | 0.80 | measured |
+| `gemv_hc_down_final`, stream-split (before PR #90; 320 × 10,240) | 31.5 µs, 208 GB/s (79%) | 35 µs, 190 GB/s (72%) | 0.01 | measured |
 | `gemv_hc_up` (10,240 × 320, SiLU + gated mean) | 29.2 µs, 225 GB/s (86%) | 29.2 µs per launch, 2.84 ms per step, 224 GB/s (85%) | 0.41 | measured |
 | `hc_mixer`, down then up | 61.6 µs, 214 GB/s (81%), against the 61.9 µs bar | about 63 µs (sum of the two rows above) | – | measured; the graph figure is a sum, not a trace of one mixer |
-| One-row HC down branch (SHA-941 `2166419`, not merged) | down 29.1 µs (228 GB/s), mixer 58.2 µs; the old kernel 31.1 µs and 62.6 µs in the same comparison | step unchanged (see "What the measurements say") | – | measured: SHA-941 comment 2026-12-02, probes:runs/2026-12-02-SHA-941-verify-one-row-down |
+| **One-row HC down, on main since PR #90 (`1338fe6`)** | down 29.1 µs (228 GB/s), final 28.7 µs, mixer 58.2 µs; the old kernel 31.1 µs and 62.6 µs in the same comparison. Rebased onto main, another session: down 31.0 → 30.0 µs (214 → 221 GB/s), final 31.5 → 29.8 µs | 4K step unchanged: 29.95 tok/s against 29.75–29.94 for the PDL base (see "What the measurements say") | – | measured: probes:runs/2026-12-02-SHA-941-verify-one-row-down, probes:runs/2026-12-02-SHA-941-verify-rebased-5ff9fab, probes:runs/2026-12-02-SHA-941-hcdown3-* |
 
 Across PR #33's runs the mixer measured 60.8–62.3 µs, on days when the Llama `gemv_lm_head` reference read 236–239
 GB/s instead of the 245 GB/s the bar assumes, so the mixer meets its bar in some sessions and misses it by up to 0.4 µs in
@@ -77,7 +81,7 @@ others (`docs/kernels.md` quotes PR #33's range as 60.9–61.9 µs in Part 2 and
 4. **PDL helps the HC kernels most.** With PDL phase 2, HC down and up load their weight rows into registers before
    `griddepcontrol.wait`. Their critical-path time fell most of any kernel: `gemv_hc_up` −1.33 ms and
    `gemv_hc_down_inject` −0.53 ms per step, offset by `moe_mixed_down` +1.08 ms and `gdn_recurrence` +0.60 ms, for a
-   net −0.56 ms per token at 4K (measured: probes:SHA-948-pdl/README.md; the PDL branch is not merged at `bcc88bb`).
+   net −0.56 ms per token at 4K (measured: probes:SHA-948-pdl/README.md; PDL merged in PR #89, `a91d498`).
    On the down GEMV alone, chaining launches with PDL is worth about 1.6 µs per launch (26.29 against 27.85 µs), each
    launch's weight loads overlapping the previous launch's tail (measured: hcdown-shape README, follow-up).
 5. **An isolated gain on HC down did not reach the step.** The one-row-per-CTA kernel (SHA-941) was about 2 µs faster
@@ -103,18 +107,21 @@ others (`docs/kernels.md` quotes PR #33's range as 60.9–61.9 µs in Part 2 and
    (3.62e-3 in SHA-941's runs; the baseline run and `docs/kernels.md` give 5.06e-3 / 5.1e-3 for the old kernel's
    row), but greedy output differs from the old build from token 11 on the smoke prompt (measured:
    probes:SHA-941-hc-down/README.md). Compare tokens within a build, and expect a reordered kernel to change them.
+   Each thread also adds its four streams' dot products before the CTA reduction, so in f32 a large term in one stream
+   can absorb a small term in another that the old per-stream partials kept; no fixed order is exact, and real weights
+   are not known to hit it (code: `HC_DOWN`; tracked as SHA-1004).
 
 ## Tried, and what happened
 
 | change | result | How known |
 |---|---|---|
-| Two kernels per mixer; down split by stream (grid 41 × 4 of 8 warps), each CTA computing its own stream's combine and norm from L2, weight rows loaded into registers before the prologue; stream partials merged in fixed order by the last CTA to arrive (self-resetting counters) | mixer 60.9–61.9 µs, then 61.5–61.6 µs after rebases; bitwise replay | measured: PR #33; code: `HC_DOWN`, `plan_gemv_hc` |
+| Two kernels per mixer; down split by stream (grid 41 × 4 of 8 warps), each CTA computing its own stream's combine and norm from L2, weight rows loaded into registers before the prologue; stream partials merged in fixed order by the last CTA to arrive (self-resetting counters) | mixer 60.9–61.9 µs, then 61.5–61.6 µs after rebases; bitwise replay. Replaced by the one-row kernel in PR #90 | measured: PR #33 |
 | Up kernel: one warp per output, all 4 rows' loads issued before the SiLU; 16 warps per block against 8 | no difference between 8 and 16 | measured: PR #33, archive design decision 3 |
 | Down kernel without the combine and norm (PR #33 prototype) | about 1 µs saved; superseded by the 3.2 µs split in item 2 | measured: PR #33 |
 | One CTA per contiguous row (324 × 640), bare GEMV | 26.82 µs, 247 GB/s against the real kernel's 31.43 µs, 211 GB/s | measured: probes:SHA-916-decode-byte-budget/hcdown-shape/README.md |
 | One-row GEMV with each CTA computing all four streams' combine and norm itself, 320 / 640 / 1,024 threads | 30.08 / 30.32 / 37.46 µs; no better than a separate pre-pass with plain launches (30.01 µs). Unverified cause: each CTA re-reads about 80 KB from L2, 26 MB in all | measured: hcdown-shape README, follow-up |
 | Separate combine-and-norm pre-pass (4 CTAs, 1.27 µs alone), then the one-row GEMV launched with PDL | **28.15 µs, 236 GB/s**, 3.7 µs (12%) faster than the real kernel's 31.84 µs in the same runs; bit-identical `state_out` and `norm_out` | measured: hcdown-shape README, follow-up (`prologue.cu`); not built in sparkforge, not tried in the graph |
-| One-row HC down in sparkforge (combine and norm still fused, one CTA of 320 threads per row, no merge or counters) | isolated 31.1 → 29.1 µs, mixer 62.6 → 58.2 µs; 4K step unchanged; greedy tokens differ | measured: probes:SHA-941-hc-down/README.md |
+| One-row HC down in sparkforge (combine and norm still fused, one CTA of 320 threads per row, no merge or counters) | isolated 31.1 → 29.1 µs, mixer 62.6 → 58.2 µs; 4K step unchanged; greedy tokens differ. **Merged in PR #90** (`1338fe6`) for simplicity, not speed | measured: probes:SHA-941-hc-down/README.md; code: `HC_DOWN`, `plan_gemv_hc` |
 | Same, with `__launch_bounds__(320, 3)` | 64 registers, 3 CTAs per SM; isolated unchanged (28.7, 29.3 µs; one 41.3 µs outlier), step unchanged | measured: probes:runs/2026-12-02-SHA-941-verify-one-row-3-per-sm, probes:SHA-941-hc-down/README.md |
 | PDL phase 1 (every kernel waits first) | within 0.3 ms of no PDL, opposite signs; no gain claimed | measured: probes:SHA-948-pdl/README.md |
 | PDL phase 2 (HC kernels load weight rows into registers before the wait) | HC up −1.33 ms, HC down −0.53 ms critical path; step −0.56 ms | measured: probes:SHA-948-pdl/README.md |
@@ -142,8 +149,6 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
   MoE side; then build the pre-pass plus one-row GEMV and compare the `moe_mixed_down > gemv_hc_down_inject >
   gemv_hc_up` window and the 4K step against a same-session base. Adopt only if the window falls by more than its
   run-to-run spread.
-- **Land the one-row kernel or keep the old one?** It is simpler (no scratch, counters or merge), meets the mixer bar
-  in isolation and is step-neutral, but changes greedy tokens. Owned by SHA-941; not a speed question.
 - **Fewer HC bytes?** MXFP8 or 4-bit HC weights would remove most of the 1.23 ms over the floor and more (unverified
   arithmetic above). Decision experiment: quantize the HC weights offline, compare logits against BF16 on the fleet
   prompts, and accept only if top-1 agreement and p99 difference stay inside the BF16 run-to-run range (the lab's test,
