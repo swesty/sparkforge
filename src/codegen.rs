@@ -2852,9 +2852,6 @@ fn moe_layer_kernels(l: &crate::plan::MoeLayerPlan, src: &mut String, kernels: &
 /// the NVFP4 GEMV's 4 independent 16-byte weight loads in flight per lane.
 pub const MOE_MIXED_GU_UNROLL: u32 = 2;
 
-
-/// RoPE inverse frequencies exactly as HF transformers computes them in f32:
-/// `1.0 / (base ** (arange(0, dim, 2).float() / dim))`, then `rope_scaling` if present.
 /// The QSA indexer kernels for `qi`, with the model's RMSNorm epsilon and RoPE frequencies.
 fn qsa_indexer_source(p: &Plan, qi: &crate::plan::QsaIndexerPlan) -> String {
     let inv = crate::qsa::inv_freq(p.model.rope_theta, qi.rotary_dim);
@@ -2864,11 +2861,13 @@ fn qsa_indexer_source(p: &Plan, qi: &crate::plan::QsaIndexerPlan) -> String {
         ("INV_FREQ", inv.iter().map(|v| format!("{v:e}f")).collect::<Vec<_>>().join(", "))])
 }
 
+/// RoPE inverse frequencies of a whole head as HF transformers computes them in f32
+/// (`crate::qsa::inv_freq`), then `rope_scaling` if present. `tests/rope_golden.rs` checks them
+/// against transformers' own values.
 pub fn rope_inv_freq(m: &ModelSpec) -> Vec<f32> {
-    let (theta, hd) = (m.rope_theta as f32, m.head_dim);
-    (0..hd / 2)
-        .map(|i| {
-            let f = 1.0f32 / theta.powf((2 * i) as f32 / hd as f32);
+    crate::qsa::inv_freq(m.rope_theta, m.head_dim)
+        .into_iter()
+        .map(|f| {
             match m.rope_scaling {
                 None => f,
                 // transformers `_compute_llama3_parameters`
@@ -2981,7 +2980,7 @@ pub fn generate(p: &Plan) -> Generated {
         kernels.push(KernelEntry { entry: "sample_temperature_advance".into(), file: "model.cu".into(),
             grid: [1, 1, 1], block: 256, dyn_smem: 0, status: "generated",
             args: vec!["partials", "temperature", "sample_start", "rng_offset", "token", "out", "pos"] });
-        let rotary = (m.head_dim as f64 * hybrid.mrope.partial_rotary_factor).round() as u32;
+        let rotary = hybrid.mrope.rotary_dim(m.head_dim);
         let qsa_attention = p.qsa_indexer.is_some() && hybrid.qsa.output_gate
             // qsa_sparse_attention runs D threads: its vector path needs a power-of-two head_dim, its
             // byte path any multiple of 32.

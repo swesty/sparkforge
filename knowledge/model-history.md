@@ -297,3 +297,8 @@ Each lesson names the episode it comes from. Lessons that generalize from one ep
     The next model on the bench, Inkling 2 Mini (`configs/inkling-2-mini.json`, added with `gaps` in PR #72), parses
     with its sliding windows, softcaps and looped layers ignored, which `gaps` is meant to expose (source: `README.md`,
     "Not supported yet").
+13. **Check the model's math against the reference implementation's own numbers, not against sparkforge's formula.**
+    `verify` and the CPU reference took RoPE frequencies from the generator's own function, so nothing checked them
+    until SHA-1036 compared them with transformers' and found Llama 3.1's `inv_freq[6]` and `[32]` 1 ulp off (an f32
+    `powf` that is not correctly rounded on every host). A patch that adds a RoPE scheme brings a transformers golden
+    file and its test with it (`tools/golden/rope_transformers.py`, `tests/rope_golden.rs`) (source: SHA-1036).
