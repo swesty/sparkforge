@@ -148,10 +148,6 @@ impl<E: StepEngine> Session<E> {
         Self { engine, next: None }
     }
 
-    pub fn engine(&self) -> &E {
-        &self.engine
-    }
-
     /// The answer to one request line.
     pub fn answer(&mut self, line: &str) -> Answer {
         match Request::parse(line).and_then(|r| self.run(r)) {
