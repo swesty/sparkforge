@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+import sparkforge_harness.gpu as gpu
 import sparkforge_harness.oracle as oracle
 from sparkforge_harness.oracle import (FORMAT, OracleError, check_checkpoint, check_held_out_path, check_outputs,
                                        check_transformers, commit, verify_manifest, write_manifest)
@@ -1083,24 +1084,40 @@ def test_a_backup_that_cant_be_deleted_after_publishing_is_reported_not_raised(t
 
 # --- The GPU-idle check (spec "The oracle measures with the GPU otherwise idle") --------------------
 
+def arrive_during_pass(monkeypatch, idle_gpu, proc, passes, fail=None):
+    """Wrap `_references` so `proc` appears on the GPU during each pass in `passes` (1-based) and stays
+    listed until the watch has seen it once; then it leaves. Timing-independent: the watch's last look
+    at the end of the pass always sees it. `fail` is raised from those passes after the work runs."""
+    real = oracle._references
+    calls, pending = [], {"on": False}
+
+    def listing():
+        if pending["on"]:
+            pending["on"] = False
+            return [proc]
+        return list(idle_gpu["procs"])
+    monkeypatch.setattr(gpu, "compute_processes", listing)
+
+    def wrapped(*a, **k):
+        calls.append(1)
+        out = real(*a, **k)
+        if len(calls) in passes:
+            pending["on"] = True
+            if fail is not None:
+                raise fail
+        return out
+    monkeypatch.setattr(oracle, "_references", wrapped)
+    return calls
+
+
 def test_references_another_gpu_process_overlapped_are_computed_again_and_it_is_left_running(tmp_path, monkeypatch,
                                                                                               idle_gpu):
     pytest.importorskip("torch")
     from sparkforge_harness.gpu import GpuProcess
     model = tiny_llama(tmp_path)
     lane = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    try:
-        real = oracle._references
-        calls = []
-
-        def overlapped_once(*a, **k):
-            calls.append(1)
-            if len(calls) == 1:  # the lane serves a request during the first pass, and is gone 0.2 s later
-                idle_gpu["procs"] = [GpuProcess(lane.pid, "VLLM::EngineCore", 93808)]
-                threading.Timer(0.2, lambda: idle_gpu.__setitem__("procs", [])).start()
-            return real(*a, **k)
-        monkeypatch.setattr(oracle, "_references", overlapped_once)
-        monkeypatch.setattr(oracle, "IDLE_POLL_S", 0.02)
+    try:  # the lane serves a request during the first pass
+        calls = arrive_during_pass(monkeypatch, idle_gpu, GpuProcess(lane.pid, "VLLM::EngineCore", 93808), {1})
         out, judge = tmp_path / "oracle", tmp_path / "judge"
         run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=32)
         assert len(calls) == 2 and lane.poll() is None
@@ -1110,20 +1127,56 @@ def test_references_another_gpu_process_overlapped_are_computed_again_and_it_is_
         lane.wait()
 
 
+def test_a_pass_that_runs_out_of_memory_while_overlapped_is_retried(tmp_path, monkeypatch, idle_gpu):
+    torch = pytest.importorskip("torch")
+    from sparkforge_harness.gpu import GpuProcess
+    model = tiny_llama(tmp_path)
+    calls = arrive_during_pass(monkeypatch, idle_gpu, GpuProcess(4244, "VLLM::EngineCore", 93808), {1},
+                               fail=torch.cuda.OutOfMemoryError("CUDA out of memory"))
+    out, judge = tmp_path / "oracle", tmp_path / "judge"
+    run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=32)
+    assert len(calls) == 2 and verify_manifest(out) == [] and verify_manifest(judge) == []
+
+
+def test_running_out_of_memory_on_an_idle_gpu_is_not_retried(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    calls = []
+
+    def oom(*a, **k):
+        calls.append(1)
+        raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+    monkeypatch.setattr(oracle, "_references", oom)
+    with pytest.raises(Exception, match="out of memory"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32)
+    assert len(calls) == 1 and not (tmp_path / "oracle").exists()
+
+
+def test_a_process_listed_when_the_pass_starts_spoils_it_before_it_runs(tmp_path, monkeypatch, idle_gpu):
+    pytest.importorskip("torch")
+    from sparkforge_harness.gpu import GpuProcess
+    model = tiny_llama(tmp_path)
+    real, calls, looks = oracle._references, [], []
+    lane = GpuProcess(4245, "python3", 512)
+
+    def listing():  # idle for the wait, then listed at the watch's first look, then gone
+        looks.append(1)
+        return [lane] if len(looks) == 2 else []
+    monkeypatch.setattr(gpu, "compute_processes", listing)
+
+    def counted(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+    monkeypatch.setattr(oracle, "_references", counted)
+    run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32)
+    assert len(calls) == 1 and verify_manifest(tmp_path / "oracle") == []
+
+
 def test_references_overlapped_every_time_publish_nothing(tmp_path, monkeypatch, idle_gpu):
     pytest.importorskip("torch")
     from sparkforge_harness.gpu import GpuProcess
     model = tiny_llama(tmp_path)
-    real = oracle._references
-
-    def always_overlapped(*a, **k):
-        idle_gpu["procs"] = [GpuProcess(4243, "python3", 512)]
-        try:
-            return real(*a, **k)
-        finally:
-            threading.Timer(0.05, lambda: idle_gpu.__setitem__("procs", [])).start()
-    monkeypatch.setattr(oracle, "_references", always_overlapped)
-    monkeypatch.setattr(oracle, "IDLE_POLL_S", 0.02)
+    arrive_during_pass(monkeypatch, idle_gpu, GpuProcess(4243, "python3", 512), {1, 2})
     monkeypatch.setattr(oracle, "OVERLAP_RETRIES", 1)
     with pytest.raises(OracleError, match="every one of 2 reference runs was overlapped.*pid 4243"):
         run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32)

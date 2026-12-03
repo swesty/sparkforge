@@ -48,6 +48,13 @@ def test_a_failed_listing_is_an_error_not_an_idle_gpu(tmp_path, monkeypatch):
         real_compute_processes()()
 
 
+def test_a_listing_that_isnt_text_is_an_error_not_an_idle_gpu(tmp_path, monkeypatch):
+    fake_smi(tmp_path, monkeypatch, "")
+    (tmp_path / "bin" / "nvidia-smi").write_text("#!/bin/sh\nprintf '\\377\\376 bad\\n'\n")
+    with pytest.raises(GpuQueryError, match="couldn't list"):
+        real_compute_processes()()
+
+
 def test_without_nvidia_smi_idleness_cant_be_shown(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path))
     with pytest.raises(GpuQueryError, match="isn't on PATH"):
@@ -94,6 +101,23 @@ def test_a_listing_that_fails_mid_measurement_spoils_it():
     with Watch(set(), poll_s=0.01, query=broken) as w:
         pass
     assert not w.clean and "timed out" in w.why()
+
+
+def test_any_failed_sample_spoils_the_measurement():
+    # The entry and exit looks succeed; one periodic sample in between fails with something other than
+    # GpuQueryError. The polling thread records it instead of dying quietly.
+    import threading
+    looks, sampled = [], threading.Event()
+
+    def listing():
+        looks.append(1)
+        if len(looks) == 2:
+            sampled.set()
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        return []
+    with Watch(set(), poll_s=0.01, query=listing) as w:
+        assert sampled.wait(5)
+    assert not w.clean and "UnicodeDecodeError" in w.why()
 
 
 def test_a_watch_takes_one_last_look_when_the_measurement_ends():

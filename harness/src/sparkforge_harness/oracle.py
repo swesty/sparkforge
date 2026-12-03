@@ -803,11 +803,23 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
         for _ in range(OVERLAP_RETRIES + 1):
             if gpu_on:
                 gpu_mod.wait_idle({os.getpid()}, timeout_s=IDLE_TIMEOUT_S, poll_s=IDLE_POLL_S, say=say)
+            failed = None
             with gpu_mod.Watch({os.getpid()}) if gpu_on else gpu_mod.Unwatched() as watch:
-                noise = _references(model, sets, so, sj)
+                if watch.clean:  # a process already listed at the start spoils the pass before it runs
+                    try:
+                        noise = _references(model, sets, so, sj)
+                    except torch.cuda.OutOfMemoryError as e:  # retried only if another process overlapped
+                        failed = e
             if watch.clean:
+                if failed is not None:
+                    raise failed
                 break
-            say(f"discarded the references: {watch.why()}; computing them again")
+            say(f"discarded the references: {watch.why()}"
+                + (f" (the pass ran out of GPU memory: {failed})" if failed is not None else "")
+                + "; computing them again")
+            failed = None
+            if gpu_on:
+                torch.cuda.empty_cache()
             for d in (so / "reference", so / "floor", sj / "reference"):
                 shutil.rmtree(d, ignore_errors=True)
         else:

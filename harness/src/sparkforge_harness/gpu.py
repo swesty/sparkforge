@@ -84,7 +84,7 @@ def compute_processes() -> list[GpuProcess]:
     try:
         r = subprocess.run([exe, "--query-compute-apps=pid,process_name,used_gpu_memory", "--format=csv,noheader"],
                            capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError) as e:
+    except (OSError, subprocess.SubprocessError, ValueError) as e:  # ValueError: output that isn't text
         raise GpuQueryError(f"nvidia-smi couldn't list GPU processes: {e}") from e
     if r.returncode != 0:
         raise GpuQueryError(f"nvidia-smi couldn't list GPU processes (exit {r.returncode}): {r.stderr.strip()[:200]}")
@@ -136,6 +136,8 @@ class Watch:
                 self.overlap.setdefault(p.pid, p)
         except GpuQueryError as e:
             self.errors.append(str(e))
+        except Exception as e:  # any failed sample spoils the measurement; the polling thread must not die quietly
+            self.errors.append(f"the GPU listing failed: {type(e).__name__}: {e}")
 
     def _run(self) -> None:
         while not self._stop.wait(self.poll_s):
