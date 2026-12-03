@@ -4,7 +4,7 @@
 use serde_json::{json, Value};
 use sparkforge::config::{ModelSpec, RopeScaling, WeightFormat};
 use sparkforge::gaps::{allow_gaps, GapKind};
-use sparkforge::results::{verify_report, Env};
+use sparkforge::results::{verify_report, Env, SkippedGap};
 use sparkforge::{codegen, plan, target::GB10};
 
 const LLAMA: &str = "configs/llama-3.1-8b.json";
@@ -157,13 +157,39 @@ fn a_gap_with_no_plain_form_still_stops_planning() {
 fn the_verify_record_says_partial_and_lists_the_skipped_gaps() {
     let a = allow_gaps(&llama_with_mla().to_string()).unwrap();
     let rows = [sparkforge::estimate::Row { kernel: "rope_kv_append".into(), case: "c".into(), err: 1e-4, us: None, gbs: None }];
-    let j = serde_json::to_value(verify_report(&rows, 1.0 / 64.0, Env::default(), a.skipped)).unwrap();
+    let skipped: Vec<SkippedGap> = a.skipped.iter().map(Into::into).collect();
+    let j = serde_json::to_value(verify_report(&rows, 1.0 / 64.0, Env::default(), skipped)).unwrap();
     assert_eq!((j["passed"].clone(), j["partial"].clone()), (json!(true), json!(true)));
-    assert_eq!(j["skipped"][0]["path"], json!("kv_lora_rank"));
-    assert_eq!((j["skipped"][0]["kind"].clone(), j["skipped"][0]["blocking"].clone()), (json!("rejected"), json!(true)));
+    assert_eq!(j["skipped"], json!([{"kind": "rejected", "path": "kv_lora_rank",
+        "reason": "MLA attention (kv_lora_rank, DeepSeek V2/V3 style) is not supported"}]));
     // Plain verify: not partial, nothing skipped.
     let j = serde_json::to_value(verify_report(&rows, 1.0 / 64.0, Env::default(), vec![])).unwrap();
     assert_eq!((j["partial"].clone(), j["skipped"].clone()), (json!(false), json!([])));
+}
+
+#[test]
+fn the_verify_record_names_an_unread_key_without_copying_its_value() {
+    // codex-review fp:e9c7db826fcf: the verify result travels further than the config, so a value
+    // an unread key holds (here a token) must not reach it; the key's path still does.
+    let token = "hf_sha968TestTokenNotARealOne";
+    let mut c = llama_with_mla();
+    c["hf_token"] = json!(token);
+    let a = allow_gaps(&c.to_string()).unwrap();
+    assert!(a.skipped.iter().any(|g| g.kind == GapKind::Unread && g.path == "hf_token" && g.value == json!(token)));
+    let skipped: Vec<SkippedGap> = a.skipped.iter().map(Into::into).collect();
+    let out = serde_json::to_string(&verify_report(&[], 1.0 / 64.0, Env::default(), skipped)).unwrap();
+    assert!(out.contains("\"hf_token\""), "{out}");
+    assert!(!out.contains(token), "{out}");
+}
+
+#[test]
+fn a_gap_with_no_plain_form_says_how_many_gaps_were_set_aside() {
+    let mut c = llama_with_mla();
+    c["num_key_value_heads"] = json!(0);
+    let err = format!("{:#}", sparkforge::gaps::spec_allowing_gaps(&c.to_string(), None).unwrap_err());
+    assert!(err.contains("nothing to plan even with the 2 blocking gap(s)") && err.contains("kv_heads (0)"), "{err}");
+    let (spec, a) = sparkforge::gaps::spec_allowing_gaps(&llama_with_mla().to_string(), None).unwrap();
+    assert!(a.partial() && spec.rope_scaling.is_some());
 }
 
 /// The scenario on a GB10 with the real verifier: every kernel of the partial plan, rope included,
@@ -181,6 +207,6 @@ fn one_gap_left_passes_the_real_verifier_on_gb10() {
     let failed: Vec<_> = rows.iter().filter(|r| !(r.err < verify::TOL)).map(|r| format!("{} {} {}", r.kernel, r.case, r.err)).collect();
     assert!(failed.is_empty(), "{failed:?}");
     assert!(rows.iter().any(|r| r.kernel.starts_with("rope")), "{:?}", rows.iter().map(|r| &r.kernel).collect::<Vec<_>>());
-    let j = serde_json::to_value(verify_report(&rows, verify::TOL, Env::default(), a.skipped)).unwrap();
+    let j = serde_json::to_value(verify_report(&rows, verify::TOL, Env::default(), a.skipped.iter().map(Into::into).collect())).unwrap();
     assert_eq!((j["passed"].clone(), j["partial"].clone()), (json!(true), json!(true)));
 }

@@ -84,16 +84,33 @@ pub struct VerifyReport {
     /// True when `verify --allow-gaps` planned around blocking gaps: the rows cover only the part
     /// of the config the planner can plan, so a pass is not a pass for the whole model.
     pub partial: bool,
-    /// The blocking gap records the plan set aside (`sparkforge gaps`' records), empty unless partial.
-    pub skipped: Vec<crate::gaps::Gap>,
+    /// The blocking gaps the plan set aside, empty unless partial.
+    pub skipped: Vec<SkippedGap>,
     pub tolerance: f64,
     pub rows: Vec<VerifyRecord>,
     pub env: Env,
 }
 
+/// A gap `verify --allow-gaps` set aside: a `sparkforge gaps` record without its value. The verify
+/// result is shared more widely than the config (a CI artifact, the judge's results), and an unread
+/// key may hold anything, a credential included, so the value stays in the config and in the
+/// owner-only `gaps --json` report.
+#[derive(Clone, Debug, Serialize)]
+pub struct SkippedGap {
+    pub kind: crate::gaps::GapKind,
+    pub path: String,
+    pub reason: String,
+}
+
+impl From<&crate::gaps::Gap> for SkippedGap {
+    fn from(g: &crate::gaps::Gap) -> Self {
+        SkippedGap { kind: g.kind, path: g.path.clone(), reason: g.reason.clone() }
+    }
+}
+
 /// The report for `verify`'s rows, with the same pass rule as its text output (`err < tol`), and
 /// the blocking gaps `verify --allow-gaps` skipped (none for a plain `verify`).
-pub fn verify_report(rows: &[Row], tol: f64, env: Env, skipped: Vec<crate::gaps::Gap>) -> VerifyReport {
+pub fn verify_report(rows: &[Row], tol: f64, env: Env, skipped: Vec<SkippedGap>) -> VerifyReport {
     let rows: Vec<VerifyRecord> = rows.iter().map(|r| VerifyRecord {
         kernel: r.kernel.clone(),
         case: r.case.clone(),

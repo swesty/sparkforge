@@ -591,17 +591,17 @@ fn build_allowing_gaps(c: &Common, allow_gaps: bool) -> Result<(plan::Plan, Opti
         Fmt::Nvfp4 => Some(WeightFormat::Nvfp4),
     };
     let text = std::fs::read_to_string(&c.config)?;
-    let allowed = if allow_gaps { Some(sparkforge::gaps::allow_gaps(&text)?) } else { None };
-    let spec = (|| match (&c.checkpoint, &allowed) {
-        (Some(dir), Some(a)) => sparkforge::weights::spec_from_checkpoint_planned(&sparkforge::weights::resolve_checkpoint_dir(dir)?, fmt, &text, &a.config),
-        (Some(dir), None) => sparkforge::weights::spec_from_checkpoint(&sparkforge::weights::resolve_checkpoint_dir(dir)?, fmt, Some(&text)),
-        (None, Some(a)) => ModelSpec::from_json(&a.config, fmt),
-        (None, None) => ModelSpec::from_json(&text, fmt),
-    })();
-    let spec = match (spec, &allowed) {
-        (Err(e), Some(a)) => return Err(e.context(format!(
-            "--allow-gaps: nothing to plan even with the {} blocking gap(s) `sparkforge gaps` lists set aside", a.skipped.len()))),
-        (s, _) => s?,
+    let (spec, allowed) = match (&c.checkpoint, allow_gaps) {
+        (Some(dir), true) => {
+            let (s, a) = sparkforge::weights::spec_from_checkpoint_allowing_gaps(&sparkforge::weights::resolve_checkpoint_dir(dir)?, fmt, Some(&text))?;
+            (s, Some(a))
+        }
+        (Some(dir), false) => (sparkforge::weights::spec_from_checkpoint(&sparkforge::weights::resolve_checkpoint_dir(dir)?, fmt, Some(&text))?, None),
+        (None, true) => {
+            let (s, a) = sparkforge::gaps::spec_allowing_gaps(&text, fmt)?;
+            (s, Some(a))
+        }
+        (None, false) => (ModelSpec::from_json(&text, fmt)?, None),
     };
     Ok((plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx }), allowed))
 }
@@ -920,7 +920,14 @@ fn main() -> Result<()> {
                 sparkforge::results::refuse_input(path, &inputs)?;
             }
             let (p, allowed) = build_allowing_gaps(&c, allow_gaps)?;
-            let set_aside = allowed.map(|a| a.skipped).unwrap_or_default();
+            let set_aside: Vec<sparkforge::results::SkippedGap> = allowed.iter().flat_map(|a| &a.skipped).map(Into::into).collect();
+            // Before any GPU work, so a run that fails to set up CUDA still names what it set aside.
+            if !set_aside.is_empty() {
+                println!("partial result: planned without {} blocking gap(s), so the kernels they would change are checked as planned without them and the kernels they would add are not checked:", set_aside.len());
+                for gap in &set_aside {
+                    println!("  skipped {:<14} {}: {}", gap.kind.as_str(), if gap.path.is_empty() { "(config)" } else { &gap.path }, gap.reason);
+                }
+            }
             let g = codegen::generate(&p);
             // Before any CUDA call, so a planned-only model says so even without a GPU.
             codegen::require_generated(&g, &p.model.arch)?;
@@ -955,18 +962,12 @@ fn main() -> Result<()> {
                 Err(e) if bench => println!("prefill estimate skipped: {e}"),
                 Err(_) => {}
             }
-            if !set_aside.is_empty() {
-                println!("partial result: planned without {} blocking gap(s), so the kernels they would change are checked as planned without them and the kernels they would add are not checked:", set_aside.len());
-                for gap in &set_aside {
-                    println!("  skipped {:<14} {}: {}", gap.kind.as_str(), if gap.path.is_empty() { "(config)" } else { &gap.path }, gap.reason);
-                }
-            }
             if let Some(path) = &json {
                 let report = sparkforge::results::verify_report(&rows, verify::TOL, sparkforge::runtime::cuda_env(e.ctx()), set_aside.clone());
                 sparkforge::results::write_json(path, &inputs, &report)?;
             }
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
-            if !set_aside.is_empty() { println!("every check passed; the result is partial"); }
+            if !set_aside.is_empty() { println!("every check passed; the result is partial ({} blocking gap(s) skipped, listed above)", set_aside.len()); }
         }
     }
     Ok(())

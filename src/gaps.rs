@@ -442,6 +442,16 @@ pub fn allow_gaps(text: &str) -> Result<AllowGaps> {
     Ok(AllowGaps { config, skipped: r.gaps.into_iter().filter(|g| g.blocking).collect() })
 }
 
+/// The spec `verify --allow-gaps` plans: [`allow_gaps`] on `text`, then ordinary parsing of what it
+/// leaves (with `fmt` as an override). A gap with no plain form still fails parsing, and the error
+/// says how many blocking gaps were set aside.
+pub fn spec_allowing_gaps(text: &str, fmt: Option<config::WeightFormat>) -> Result<(ModelSpec, AllowGaps)> {
+    let a = allow_gaps(text)?;
+    let spec = ModelSpec::from_json(&a.config, fmt).with_context(|| format!(
+        "--allow-gaps: nothing to plan even with the {} blocking gap(s) `sparkforge gaps` lists set aside", a.skipped.len()))?;
+    Ok((spec, a))
+}
+
 /// Whether two paths name one file (after symlinks, and across hard links). A path that doesn't
 /// exist names no file.
 fn same_file(a: &Path, b: &Path) -> bool {

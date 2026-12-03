@@ -146,8 +146,9 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   as grouped-query attention), an unsupported `rope_scaling` or `rope_parameters` type (unscaled RoPE, same
   `rope_theta`), and, on a dense model, a partial rotary factor (full rotary), an unsupported `quantization_config`
   (BF16) and non-full `layer_types` (all full attention). It then checks every generated kernel with the coverage
-  guard, lists every blocking gap record as skipped, and marks the result partial (`partial` and `skipped` in
-  `--json`). A gap with no plain form, such as zero KV heads or a missing hybrid field, still stops it. It exits
+  guard, lists every blocking gap record as skipped (before any GPU work), and marks the result partial (`partial`
+  and `skipped` in `--json`; each skipped record gives its kind, path and reason but not the config value, which
+  may be anything an unread key holds). A gap with no plain form, such as zero KV heads or a missing hybrid field, still stops it. It exits
   non-zero on any failing check. Plain `verify` still fails on the first gap.
 
 ## Roadmap
