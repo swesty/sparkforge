@@ -33,9 +33,14 @@ in one cold launch inside a CUDA graph at 258.8–261.0 GB/s, about 25.5 µs (me
 probes:SHA-916-decode-byte-budget/README.md §3 and `hcdown-shape/README.md`), so about 25 µs per launch, 50 µs per
 mixer, is the practical floor (unverified: a GEMV with its epilogue may not reach the probe's rate).
 
-The ticket bar is **61.9 µs per mixer = 1.15 × 13.2 MB / 245 GB/s** (SHA-769). In the graph the HC kernels take
+The ticket bar is **61.9 µs per mixer = 1.15 × 13.2 MB / 245 GB/s** (SHA-769). In the graph at sparkforge `b5efc54`
+(2026-12-01: the stream-split down kernel, before PDL in PR #89 and the one-row kernel in PR #90), the HC kernels took
 6.11 ms per step against a 4.89 ms floor at 262.6 GB/s, **1.23 ms over** (1.41 ms at the 273 GB/s spec, SHA-941's
-"1.4 ms") (measured: probes:SHA-916-decode-byte-budget/budget-sha915-4096.md, recomputed at 262.6 GB/s).
+"1.4 ms") (measured: probes:SHA-916-decode-byte-budget/budget-sha915-4096.md, recomputed at 262.6 GB/s). That is a
+historical figure. No over-floor figure has been measured on main since: under PDL, critical-path time moves between
+overlapping kernels (items 5 and 7), so the unchanged 4K step does not show that the HC excess is unchanged.
+Re-derive it from a 4K node-level trace of main (`byte_budget.py`, then `window_rank.py` for the HC windows) before
+using it to size a change.
 
 The two kernels cannot be one without a grid-wide barrier: every up output needs every down output (code:
 `openspec/changes/archive/2026-11-28-add-hyperconnection/design.md`, decision 1).
@@ -149,10 +154,11 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
   MoE side; then build the pre-pass plus one-row GEMV and compare the `moe_mixed_down > gemv_hc_down_inject >
   gemv_hc_up` window and the 4K step against a same-session base. Adopt only if the window falls by more than its
   run-to-run spread.
-- **Fewer HC bytes?** MXFP8 or 4-bit HC weights would remove most of the 1.23 ms over the floor and more (unverified
-  arithmetic above). Decision experiment: quantize the HC weights offline, compare logits against BF16 on the fleet
-  prompts, and accept only if top-1 agreement and p99 difference stay inside the BF16 run-to-run range (the lab's test,
-  lab:REPORT.md §13.13); only then plan the kernel.
+- **Fewer HC bytes?** MXFP8 or 4-bit HC weights would remove most of the excess over the floor and more: 1.23 ms at
+  `b5efc54`, before PDL and the one-row kernel; not re-measured on main (see "The limit"; unverified arithmetic above).
+  Decision experiment: quantize the HC weights offline, compare logits against BF16 on the fleet prompts, and accept
+  only if top-1 agreement and p99 difference stay inside the BF16 run-to-run range (the lab's test, lab:REPORT.md
+  §13.13); only then plan the kernel.
 - **What does MTP add?** Each draft runs the MTP layer's 3 HC mixers (SHA-775), and the verify pass runs all 97 at
   M = 5. The M = 2..5 HC GEMVs are part of SHA-979.
 
