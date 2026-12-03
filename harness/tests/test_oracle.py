@@ -383,6 +383,39 @@ def test_a_quantizer_that_cant_dequantize_is_refused(method):
         oracle.quantization_plan({"quantization_config": {"quant_method": method}}, transformers)
 
 
+BNB_4BIT = {"quant_method": "bitsandbytes", "load_in_4bit": True, "bnb_4bit_quant_type": "nf4",
+            "bnb_4bit_compute_dtype": "bfloat16"}
+BNB_8BIT = {"quant_method": "bitsandbytes", "load_in_8bit": True}
+
+
+@pytest.mark.parametrize("qc", [BNB_4BIT, BNB_8BIT, {"quant_method": "fp8", "load_in_4bit": True}],
+                         ids=["bnb-4bit", "bnb-8bit", "load_in_4bit-wins"])
+def test_a_bitsandbytes_checkpoint_is_refused_before_loading(tmp_path, monkeypatch, qc):
+    """transformers resolves a `load_in_4bit`/`load_in_8bit` declaration to its bitsandbytes
+    quantizer whatever `quant_method` says, so the oracle must too."""
+    pytest.importorskip("torch")
+    model = declare_quantization(tiny_llama(tmp_path), qc)
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match="bitsandbytes_[48]bit.*plain modules"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+@pytest.mark.parametrize("qc", [BNB_4BIT, BNB_8BIT, {"quant_method": "fp8", "load_in_8bit": True},
+                                {"quant_method": "fp8", "weight_block_size": [128, 128]}, {"quant_method": "mxfp4"},
+                                {"quant_method": "eetq"}, {"quant_method": "modelopt", "quant_algo": "NVFP4"},
+                                {"quant_method": "bitsandbytes"}])
+def test_the_oracle_resolves_a_declaration_to_the_quantizer_transformers_would_use(qc):
+    transformers = pytest.importorskip("transformers")
+    from transformers.quantizers.auto import AUTO_QUANTIZATION_CONFIG_MAPPING, AutoHfQuantizer, AutoQuantizationConfig
+    method = oracle.effective_quant_method(qc)
+    if AutoHfQuantizer.supports_quant_method(qc):
+        assert type(AutoQuantizationConfig.from_dict(dict(qc))) is AUTO_QUANTIZATION_CONFIG_MAPPING[method]
+    else:  # transformers skips quantization, and the oracle leaves it to the model's own conversion
+        assert method not in AUTO_QUANTIZATION_CONFIG_MAPPING
+        assert oracle.quantization_plan({"quantization_config": qc}, transformers)[0] == {}
+
+
 def test_a_quantizer_that_cant_dequantize_is_refused_before_loading(tmp_path, monkeypatch):
     pytest.importorskip("torch")
     model = declare_quantization(tiny_llama(tmp_path), {"quant_method": "eetq", "weights": "int8"})
@@ -418,6 +451,84 @@ def test_a_modelopt_checkpoint_loads_with_no_quantization_override(tmp_path, mon
     assert manifest["quantization"]["quant_method"] == "modelopt"
 
 
+def test_scaled_weights_whose_scales_nothing_reads_are_refused(tmp_path, monkeypatch):
+    """The block-FP8 fixture relabeled `modelopt`: transformers skips quantization, Llama has no
+    conversion for the scale tensors, and the FP8 weights would load cast to BF16 without them."""
+    pytest.importorskip("torch")
+    model = declare_quantization(fp8_llama(tmp_path), {"quant_method": "modelopt", "quant_algo": "FP8"})
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match=r"checkpoint tensors that nothing read: .*self_attn\.q_proj\.weight_scale_inv"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert len(loads) == 1 and not (tmp_path / "oracle").exists()
+
+
+E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+
+
+def nvfp4_experts(w, denominator=2688.0):
+    """One expert tensor [experts, rows, columns] in Inkling 2's NVFP4 layout: E2M1 codes two per byte
+    (even element in the low nibble), one float8 scale per 16 values and a per-expert factor
+    amax / denominator. The factor is a power of two and every value is exact in bfloat16, so the
+    dequantized tensor is known exactly. Returns the four tensors and the dequantized weights."""
+    import torch
+    e2m1 = torch.tensor(E2M1)
+    experts, rows, columns = w.shape
+    factor = 2.0 ** torch.ceil(torch.log2(w.abs().amax((1, 2)).float() / denominator * 64))
+    blocks = w.float().view(experts, rows, columns // 16, 16)
+    scale = (blocks.abs().amax(-1) / 6.0 / factor[:, None, None]).clamp(min=2.0 ** -9).to(torch.float8_e4m3fn)
+    codes = (blocks / (scale.float() * factor[:, None, None])[..., None])[..., None].sub(e2m1).abs().argmin(-1)
+    dequantized = (e2m1[codes] * scale.float()[..., None] * factor[:, None, None, None]).view(w.shape)
+    codes = codes.view(w.shape)
+    packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(torch.uint8)
+    return ({"": packed, "_scale": scale, "_amax": factor * denominator,
+             "_outer_scale_denominator": torch.full((experts,), denominator)}, dequantized.to(torch.bfloat16))
+
+
+def test_a_modelopt_nvfp4_checkpoint_loads_with_its_scales_applied(tmp_path):
+    """A tiny Inkling 2 Loop with NVFP4 experts, saved in the original checkpoint layout, loads
+    through transformers' own conversion with every quantization tensor read, to exactly the weights
+    of the same checkpoint with its experts stored dequantized in BF16. (The oracle's loader can't
+    load an Inkling checkpoint itself yet, so this checks the plan and the load check it relies on.)"""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Inkling2LoopConfig"):
+        pytest.skip(f"transformers {transformers.__version__} has no Inkling 2 Loop")
+    from safetensors.torch import load_file, save_file
+    text = dict(vocab_size=48, unpadded_vocab_size=40, hidden_size=64, num_hidden_layers=6, num_attention_heads=2,
+                num_key_value_heads=1, head_dim=32, swa_num_attention_heads=2, swa_num_key_value_heads=1,
+                swa_head_dim=32, sliding_window_size=8, d_rel=4, rel_extent=16, layer_types=["hybrid_sliding", "hybrid"] * 3,
+                moe_intermediate_size=32, n_routed_experts=4, num_experts_per_tok=2, n_layers_per_attn_res_block=2,
+                loop_layer_index_start=2, loop_layer_index_end=4, loop_num_passes=2, loop_gate_rank=8, eos_token_id=1)
+    vision = dict(hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2,
+                  projection_hidden_dim=64, text_hidden_size=64, posemb_grid_size=4)
+    torch.manual_seed(0)
+    cls = transformers.Inkling2LoopForConditionalGeneration
+    cls(transformers.Inkling2LoopConfig(text_config=text, vision_config=vision, image_token_id=39)).to(
+        torch.bfloat16).save_pretrained(tmp_path / "bf16")
+    shutil.copytree(tmp_path / "bf16", tmp_path / "nvfp4")
+    tensors = load_file(str(tmp_path / "bf16" / "model.safetensors"))
+    quantized, dequantized = dict(tensors), dict(tensors)
+    experts = [k for k in tensors if k.endswith(("experts.w13_weight", "experts.w2_weight"))]
+    assert experts
+    for k in experts:
+        parts, dequantized[k] = nvfp4_experts(tensors[k])
+        quantized.update({k + suffix: t for suffix, t in parts.items()})
+    save_file(dequantized, str(tmp_path / "bf16" / "model.safetensors"), metadata={"format": "pt"})
+    save_file(quantized, str(tmp_path / "nvfp4" / "model.safetensors"), metadata={"format": "pt"})
+    cfg = json.loads(declare_quantization(tmp_path / "nvfp4", {"quant_method": "modelopt", "quant_algo": "NVFP4"})
+                     .joinpath("config.json").read_text())
+    kwargs, record = oracle.quantization_plan(cfg, transformers)
+    assert kwargs == {} and record["quant_method"] == "modelopt"
+    loaded = {}
+    for name in ("nvfp4", "bf16"):
+        model, info = cls.from_pretrained(tmp_path / name, dtype=torch.bfloat16, output_loading_info=True,
+                                          use_kernels=False, local_files_only=True, **kwargs)
+        oracle.check_load(tmp_path / name, info)
+        loaded[name] = dict(model.named_parameters())
+    assert loaded["nvfp4"].keys() == loaded["bf16"].keys()
+    assert [n for n, p in loaded["nvfp4"].items() if not torch.equal(p, loaded["bf16"][n])] == []
+
+
 def test_an_unquantized_checkpoint_records_no_quantization(tmp_path):
     pytest.importorskip("torch")
     manifest = run_oracle(tiny_llama(tmp_path), tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path),
@@ -437,6 +548,12 @@ def test_a_hub_kernel_request_during_the_load_fails_with_no_network(tmp_path, mo
 
     def fetch():
         hub_kernels.get_kernel("kernels-community/gpt-oss-triton-kernels", version=1)
+    # The control fetch runs with the Hub online and an empty kernel cache, whatever this test
+    # process started with, so only the oracle's guard can explain the difference below.
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", False)
+    (tmp_path / "control-kernels").mkdir()
+    monkeypatch.setenv("KERNELS_CACHE", str(tmp_path / "control-kernels"))
     attempts = refuse_network(monkeypatch)
     with pytest.raises(Exception):
         fetch()
@@ -450,6 +567,38 @@ def test_a_hub_kernel_request_during_the_load_fails_with_no_network(tmp_path, mo
     assert attempts == []
     # The guard is undone afterwards.
     assert {k: os.environ.get(k) for k in env} == env and hub_constants.HF_HUB_OFFLINE == offline
+
+
+def test_overlapping_guards_in_one_process_never_reopen_the_hub(monkeypatch):
+    """Run A is inside the guard; run B asks to enter. B waits until A has restored everything, is
+    then offline for its whole run, and the original settings come back after both."""
+    import threading
+    import huggingface_hub.constants as hub_constants
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", False)
+    a_inside, a_leave, b_inside = threading.Event(), threading.Event(), threading.Event()
+    seen = {}
+
+    def run_a():
+        with oracle.hub_closed():
+            a_inside.set()
+            a_leave.wait(10)
+
+    def run_b():
+        a_inside.wait(10)
+        with oracle.hub_closed():
+            b_inside.set()
+            seen["b"] = (hub_constants.HF_HUB_OFFLINE, os.environ["HF_HUB_OFFLINE"], Path(os.environ["KERNELS_CACHE"]).is_dir())
+    a, b = threading.Thread(target=run_a), threading.Thread(target=run_b)
+    a.start()
+    b.start()
+    assert a_inside.wait(10)
+    assert not b_inside.wait(0.3), "B entered while A was inside"
+    a_leave.set()
+    a.join(10)
+    b.join(10)
+    assert seen["b"] == (True, "1", True)
+    assert hub_constants.HF_HUB_OFFLINE is False and os.environ["HF_HUB_OFFLINE"] == "0"
 
 
 def test_a_weight_missing_from_the_checkpoint_is_refused(tmp_path):

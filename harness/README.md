@@ -36,11 +36,14 @@ Built so far:
   SHA-256 manifest in each directory.
   - Nothing is downloaded while the oracle loads or runs the model: the Hugging Face Hub is kept
     offline and the kernel cache empty, so a quantizer that asks for a Hub kernel fails, with no
-    reference, instead of fetching one. A quantized checkpoint loads into plain BF16 modules: `fp8` and
+    reference, instead of fetching one. Overlapping runs in one process take turns, since those
+    settings are process-wide. A quantized checkpoint loads into plain BF16 modules: `fp8` and
     `mxfp4` through transformers' `dequantize` option; a `quant_method` transformers has no quantizer
     for (ModelOpt's `modelopt`, as in Inkling 2 Mini) through the model's own weight conversion. Any
-    other transformers quantizer is refused before loading. The manifest's `quantization` records the
-    `quant_method` and how the weights loaded. A load that leaves a weight missing or misshapen is
+    other transformers quantizer, resolved as transformers resolves it (a `load_in_4bit` or
+    `load_in_8bit` flag means bitsandbytes), is refused before loading. The manifest's `quantization`
+    records the `quant_method` and how the weights loaded. A load that leaves a weight missing or
+    misshapen, or a checkpoint tensor unread (such as scales the model has no conversion for), is
     refused. The reference doesn't apply a checkpoint's declared activation quantization.
   - The held-out prompts are never in this package. `--held-out-prompts` is a JSON array of strings in
     judge-controlled storage; the oracle refuses a file inside a sparkforge checkout, the installed

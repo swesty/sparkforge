@@ -98,9 +98,13 @@ The oracle SHALL compute the reference with HF transformers' own PyTorch modules
 - **WHEN** a code path in the load or a forward pass asks for a Hub kernel
 - **THEN** no network connection is attempted, the request fails, and the run stops before any agent starts, reporting that no reference was available
 
+#### Scenario: Two runs overlap in one process
+- **WHEN** a second oracle run in the same process starts while the first is still loading or running
+- **THEN** the second waits until the first has finished and restored the Hub settings, so neither runs with the Hub reachable
+
 ### Requirement: Quantized checkpoints load through plain modules
 
-A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mxfp4`) SHALL load with that option, as BF16 plain modules. Any other transformers quantizer SHALL be refused before loading, naming it. A `quant_method` with no transformers quantizer, such as `modelopt`, SHALL load through the model's own weight conversion. The manifest SHALL record the `quant_method` and how the weights were loaded.
+A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mxfp4`) SHALL load with that option, as BF16 plain modules. Any other transformers quantizer, resolved as transformers resolves it, SHALL be refused before loading, naming it. A `quant_method` with no transformers quantizer, such as `modelopt`, SHALL load through the model's own weight conversion. The manifest SHALL record the `quant_method` and how the weights loaded.
 
 #### Scenario: Block FP8 checkpoint
 - **WHEN** the checkpoint's `quant_method` is `fp8`
@@ -110,17 +114,25 @@ A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mx
 - **WHEN** the checkpoint's `quant_method` is `eetq`
 - **THEN** the run stops before the oracle loads anything, naming `eetq`
 
+#### Scenario: BitsAndBytes checkpoint
+- **WHEN** the checkpoint declares `quant_method` `bitsandbytes` with `load_in_4bit`
+- **THEN** the run stops before the oracle loads anything, naming `bitsandbytes_4bit`
+
 #### Scenario: ModelOpt checkpoint
 - **WHEN** the checkpoint's `quant_method` is `modelopt`, as Inkling 2 Mini's is
 - **THEN** the oracle passes no quantization override, the model's own conversion expands the quantized weights, and the manifest records `modelopt`
 
-### Requirement: The oracle refuses a load that leaves weights uninitialized
+### Requirement: The oracle refuses a load that doesn't match the checkpoint
 
-A load that leaves any model weight missing from the checkpoint, or with a shape different from the model's, SHALL stop the run with no reference, naming the weight, because transformers would otherwise initialize it randomly or fail later.
+A load that leaves any model weight missing from the checkpoint or with a shape different from the model's, or leaves any checkpoint tensor unread, SHALL stop the run with no reference, naming it. transformers would otherwise initialize the weight randomly, or skip the tensor, such as the scales of a quantized format the model can't convert.
 
 #### Scenario: Weight left uninitialized
 - **WHEN** loading leaves a model weight missing from the checkpoint or with a different shape
 - **THEN** the run stops with no reference, naming the weight
+
+#### Scenario: Scales nothing reads
+- **WHEN** a checkpoint declares `modelopt` but the model has no conversion for its `weight_scale_inv` tensors
+- **THEN** the run stops with no reference, naming those tensors
 
 ### Requirement: The speed bar is vLLM on the same GPU when vLLM runs the model
 

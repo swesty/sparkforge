@@ -50,6 +50,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -108,6 +109,17 @@ def check_checkpoint(ckpt: Path, allow_remote_code: bool) -> dict:
 DEQUANTIZE_CONFIGS = {"fp8": "FineGrainedFP8Config", "mxfp4": "Mxfp4Config"}
 
 
+def effective_quant_method(qc: dict) -> str | None:
+    """The quantization method transformers resolves a checkpoint's `quantization_config` to, by its
+    own rule (`AutoQuantizationConfig.from_dict` and `supports_quant_method`): a `load_in_4bit` or
+    `load_in_8bit` flag means bitsandbytes whatever `quant_method` says, and otherwise `quant_method`
+    is used as written. None if there is no method at all."""
+    if qc.get("load_in_8bit", False) or qc.get("load_in_4bit", False):
+        return "bitsandbytes_4bit" if qc.get("load_in_4bit", False) else "bitsandbytes_8bit"
+    method = qc.get("quant_method")
+    return method if isinstance(method, str) else None
+
+
 def quantization_plan(cfg: dict, transformers) -> tuple[dict, dict | None]:
     """How the checkpoint's weights load, so the reference is computed by plain modules: the extra
     `from_pretrained` arguments, and what the manifest records (None for an unquantized checkpoint).
@@ -115,9 +127,9 @@ def quantization_plan(cfg: dict, transformers) -> tuple[dict, dict | None]:
     qc = cfg.get("quantization_config")
     if qc is None:
         return {}, None
-    if not isinstance(qc, dict) or not isinstance(qc.get("quant_method"), str):
+    method = effective_quant_method(qc) if isinstance(qc, dict) else None
+    if method is None:
         raise OracleError(f"config.json's quantization_config has no quant_method: {qc!r}")
-    method = qc["quant_method"]
     if method in DEQUANTIZE_CONFIGS:
         config_class = getattr(transformers, DEQUANTIZE_CONFIGS[method], None)
         try:
@@ -127,12 +139,36 @@ def quantization_plan(cfg: dict, transformers) -> tuple[dict, dict | None]:
                               "and the oracle loads only plain modules") from e
         return ({"quantization_config": override},
                 {"quant_method": method, "weights": f"dequantized to bfloat16 by transformers' {method} quantizer"})
-    from transformers.quantizers.auto import AUTO_QUANTIZER_MAPPING
-    if method in AUTO_QUANTIZER_MAPPING:
+    # The registry transformers checks before it skips quantization for an unknown method.
+    from transformers.quantizers.auto import AUTO_QUANTIZATION_CONFIG_MAPPING
+    if method in AUTO_QUANTIZATION_CONFIG_MAPPING:
         raise OracleError(f"quant_method {method} loads through transformers' {method} quantizer, which can't "
                           f"dequantize on load and replaces layers with its own kernels; the oracle loads only plain "
                           f"modules (it can dequantize {', '.join(sorted(DEQUANTIZE_CONFIGS))})")
+    # transformers skips quantization here, so only the model's own weight conversion can read the
+    # quantized tensors; `check_load` refuses the load if any of them goes unread.
     return {}, {"quant_method": method, "weights": "no transformers quantizer; loaded by the model's own weight conversion"}
+
+
+def check_load(ckpt: Path, info: dict) -> None:
+    """Refuses a load whose model isn't the checkpoint's. transformers initializes a weight the
+    checkpoint lacks (or has with another shape), so the reference would be random there; and it
+    skips a checkpoint tensor that no module or weight conversion reads, such as the scales of a
+    quantized format the architecture can't convert, so the weights next to it load unscaled."""
+    problems = []
+    uninitialized = sorted(str(k) for k in [*info.get("missing_keys", ()), *info.get("mismatched_keys", ())])
+    if uninitialized:
+        problems.append(f"weights missing or with a mismatched shape: {', '.join(uninitialized)}")
+    unread = sorted(str(k) for k in info.get("unexpected_keys", ()))
+    if unread:
+        problems.append(f"checkpoint tensors that nothing read: {', '.join(unread)}")
+    if problems:
+        raise OracleError(f"loading {ckpt} left {'; and '.join(problems)}; so no reference is available")
+
+
+# One guard at a time in a process: the environment and huggingface_hub's constant are process-wide,
+# so a second run that entered while the first was inside would see the first restore Hub access.
+_HUB_GUARD = threading.RLock()
 
 
 @contextlib.contextmanager
@@ -141,11 +177,14 @@ def hub_closed():
     the Hub offline (huggingface_hub reads `constants.HF_HUB_OFFLINE` on each request, so no download
     starts), an empty `KERNELS_CACHE` (so no kernel downloaded earlier can load from disk), and
     `USE_HUB_KERNELS=NO` (so transformers' lazy kernel lookups don't try). Some quantizers ask for
-    Hub kernels whatever `use_kernels` says; with this, those requests fail instead. Restored after."""
+    Hub kernels whatever `use_kernels` says; with this, those requests fail instead. Restored after.
+
+    Overlapping runs in one process take turns: a second waits until the first has restored
+    everything, so no run is ever inside with Hub access back on."""
     import huggingface_hub.constants as hub
     names = ("HF_HUB_OFFLINE", "USE_HUB_KERNELS", "KERNELS_CACHE")
-    saved_env, saved_offline = {k: os.environ.get(k) for k in names}, hub.HF_HUB_OFFLINE
-    with tempfile.TemporaryDirectory(prefix="sparkforge-oracle-no-kernels-") as empty:
+    with _HUB_GUARD, tempfile.TemporaryDirectory(prefix="sparkforge-oracle-no-kernels-") as empty:
+        saved_env, saved_offline = {k: os.environ.get(k) for k in names}, hub.HF_HUB_OFFLINE
         os.environ.update(HF_HUB_OFFLINE="1", USE_HUB_KERNELS="NO", KERNELS_CACHE=empty)
         hub.HF_HUB_OFFLINE = True
         try:
@@ -667,11 +706,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
         except Exception as e:  # any loader failure means no reference
             raise OracleError(f"HF transformers couldn't load {ckpt}, so no reference is available: "
                               f"{type(e).__name__}: {e}") from e
-        # transformers initializes a weight the checkpoint lacks, so the reference would be random there.
-        uninitialized = sorted(str(k) for k in [*info.get("missing_keys", ()), *info.get("mismatched_keys", ())])
-        if uninitialized:
-            raise OracleError(f"loading {ckpt} left weights missing or with a mismatched shape, so no reference is "
-                              f"available: {', '.join(uninitialized)}")
+        check_load(ckpt, info)
         model.eval()
         dirs = {"fixed": so, "held_out": sj}
         # Each reference is checked as soon as it is written. Only the fixed set's are kept, for the
