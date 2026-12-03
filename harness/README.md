@@ -26,7 +26,9 @@ Built so far:
 
 - `oracle <checkpoint> --out <dir> --judge-out <judge-dir> --held-out-prompts <file>`: loads the
   checkpoint in HF transformers (4.56 or later; safetensors only; a checkpoint with `auto_map` is
-  refused), records the residual stream at every layer boundary (`hidden.0` is the embeddings,
+  refused; local files only, and with Hugging Face Hub kernels turned off, which transformers 5
+  otherwise downloads and swaps into the model on CUDA), records the residual stream at every layer
+  boundary (`hidden.0` is the embeddings,
   `hidden.<i>` the output of decoder block i, the last one captured before the final norm, which is
   kept separately as `final_norm`) and the final logits, teacher forced on
   the fixed prompts (in `prompts.py`, meant to be visible) and the judge's held-out prompts, measures
