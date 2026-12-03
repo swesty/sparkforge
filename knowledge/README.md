@@ -87,18 +87,20 @@ which measurements it rests on.
 - **Judging a change against a base.** One run of each build is one sample, and timing can drift within a session
   or depend on a run's position, so running all the base runs before all the change runs, or any fixed order, can
   turn either into an apparent gain. To claim a change is faster:
-  - record a seed, then run the two builds in six pairs in one session, each pair's order (base first or change
-    first) a coin flip from the seed. probes:SHA-1057-randomization-test/paired.py prints the order and saves it;
+  - run the two builds in six pairs in one session, each pair's order (base first or change first) a coin flip
+    from a random seed. probes:SHA-1057-randomization-test/paired.py draws the seed, prints the order and saves
+    both. Use the first draw: previewing orders and keeping a preferred one voids the p-value. The extension and
+    any new series draw their own seeds the same way;
   - take each pair's difference d as base minus change, whichever ran first. `paired.py judge` gives the exact
     randomization p-value of the mean d: the share of the 2^n orders the coins could have drawn for n pairs whose
     mean d is at least the one observed. Count a gain if p ≤ 1/64, which at six pairs means every pair favours the
     change (`judge` reports a slowdown the same way);
   - if that fails but the mean d is above zero, run the one extension declared here: four more pairs from a new
-    seed, then judge all ten at p ≤ 1/64. Don't extend twice, and don't extend after a mean at or below zero;
+    drawn seed, then judge all ten at p ≤ 1/64. Don't extend twice, and don't extend after a mean at or below zero;
   - if a run fails, the series is inconclusive: a failure that depends on the order would select which orders
-    survive. Never rerun one member of a pair. Find and fix the cause, then run a new series with a new seed. Report
-    every series that ran, including those that showed no gain; each extra series adds up to 1/64 to the chance of
-    a false gain;
+    survive. Never rerun one member of a pair. Find and fix the cause, then run a new series with a new drawn seed.
+    Report every series that ran, including those that showed no gain; each extra series adds up to 1/32 to the
+    chance of a false gain, since it can pass at either stage;
   - report the mean d and the sign-test bounds `judge` prints on the median paired difference (at six pairs the
     smallest and largest d, each a 98.4% one-sided bound). They bound the gain only if it is the same in every
     run; a gain confined to a few runs can leave them at zero. A test that does not show a gain is inconclusive

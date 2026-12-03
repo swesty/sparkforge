@@ -205,12 +205,12 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
    figures describe a trace; they do not predict a change's gain under PDL. For that, compare the 4K step time of the
    base and the change in randomized paired runs ([../README.md](../README.md), "Reading the numbers").
    probes:SHA-948-pdl/run-pdl-ab.sh runs its configurations one after another in the order listed, and `REPEAT` adds
-   one base run at the end. probes:SHA-1057-randomization-test/paired.py prints a seeded random order of the two
-   builds under distinct names (`paired.py order --seed <n> --pairs 6 --base <…> --change <…> --out order.json`,
-   each `<…>` being `checkout:build dir:extra args`). Run it with that `CONFIGS` and `POINTS=4096 REPEAT=`, or
-   `POINTS="smoke 4096" REPEAT=` to check carryover; then `paired.py judge` reads the saved runs and gives the
-   verdict. If the verdict is EXTEND, `paired.py order --extend order.json --seed <m>` prints the four extra pairs:
-   run them with the same `PREFIX` and judge again.
+   one base run at the end. probes:SHA-1057-randomization-test/paired.py draws a seed and prints its random order
+   of the two builds under distinct names (`paired.py order --pairs 6 --base <…> --change <…> --out order.json`,
+   each `<…>` being `checkout:build dir:extra args`; use the first draw). Run it with that `CONFIGS` and
+   `POINTS=4096 REPEAT=`, or `POINTS="smoke 4096" REPEAT=` to check carryover; then `paired.py judge` reads the saved
+   runs and gives the verdict. If the verdict is EXTEND, `paired.py order --extend order.json` prints the four extra
+   pairs: run them with the same `PREFIX` and judge again.
    A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user before every stop.
 4. Check greedy tokens against the same build, not across builds, when the change reorders a reduction.
 5. For stalls and bytes, Nsight Compute on `verify`'s launch, as root, cold L2 (exact command in
