@@ -5,8 +5,8 @@ Author: swesty
 
 # Playbook: HyperConnection mixer (HC down and up GEMVs)
 
-Last checked: 2026-12-03 (sparkforge `e508b05`: the one-row HC down kernel merged in PR #90; published work looked up
-2026-12-02). Labels and source names are
+Last checked: 2026-12-03 (sparkforge `cd51327`: the one-row HC down kernel merged in PR #90, HC over-floor
+re-measured on main with and without PDL; published work looked up 2026-12-02). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** Flash Next's HyperConnection (HC) mixer, which mixes the 4-stream residual (4 × 2,560 BF16 values per
@@ -33,14 +33,34 @@ in one cold launch inside a CUDA graph at 258.8–261.0 GB/s, about 25.5 µs (me
 probes:SHA-916-decode-byte-budget/README.md §3 and `hcdown-shape/README.md`), so about 25 µs per launch, 50 µs per
 mixer, is the practical floor (unverified: a GEMV with its epilogue may not reach the probe's rate).
 
-The ticket bar is **61.9 µs per mixer = 1.15 × 13.2 MB / 245 GB/s** (SHA-769). In the graph at sparkforge `b5efc54`
-(2026-12-01: the stream-split down kernel, before PDL in PR #89 and the one-row kernel in PR #90), the HC kernels took
-6.11 ms per step against a 4.89 ms floor at 262.6 GB/s, **1.23 ms over** (1.41 ms at the 273 GB/s spec, SHA-941's
-"1.4 ms") (measured: probes:SHA-916-decode-byte-budget/budget-sha915-4096.md, recomputed at 262.6 GB/s). That is a
-historical figure. No over-floor figure has been measured on main since: under PDL, critical-path time moves between
-overlapping kernels (items 5 and 7), so the unchanged 4K step does not show that the HC excess is unchanged.
-Re-derive it from a 4K node-level trace of main (`byte_budget.py`, then `window_rank.py` for the HC windows) before
-using it to size a change.
+The ticket bar is **61.9 µs per mixer = 1.15 × 13.2 MB / 245 GB/s** (SHA-769). The HC floor is 1,283.2 MB per step:
+**4.89 ms at 262.6 GB/s** (4.70 ms at the 273 GB/s spec). How far the HC kernels sit above it depends on whether
+kernels overlap. Node-level traces of `generate` at position 4096, all on the same prompt; main's two in one lane stop
+on 2026-12-03 (measured: probes:runs/2026-12-03-SHA-1027-hc-pdl-nsys-4096, probes:runs/2026-12-03-SHA-1027-hc-nopdl-nsys-4096
+and probes:runs/2026-12-01-SHA-915-nsys-node-4096, computed by probes:SHA-1027-hc-over-floor-main/hc_over_floor.py into
+`hc-over-floor-cd51327.txt`):
+
+| build | step | HC kernels | HC over the 262.6 floor (273) | windows holding HC, over their floor at 262.6 (273) |
+|---|---|---|---|---|
+| `b5efc54`: stream-split down, no PDL (2026-12-01) | 34.32 ms | 6.11 ms start to end | **1.23 ms** (1.41, SHA-941's "1.4 ms") | 4.23 ms (4.84) |
+| main `cd51327`: one-row down, `--no-pdl` | 34.12 ms | 5.97 ms start to end | **1.08 ms** (1.27) | 3.98 ms (4.60) |
+| main `cd51327`: one-row down, PDL on (as shipped) | 33.36 ms | 5.18 ms charged; 9.12 ms start to end | **0.29 ms** charged (0.48); see below | 3.53 ms (4.15) |
+
+- **Without overlap the figure is exact.** With plain graph edges each kernel's start-to-end time is its own, so main
+  without PDL is 1.08 ms over, 0.14 ms less than `b5efc54`. Each figure comes from one trace with no repeat. Earlier 4K
+  steps spread by 0.15 ms between runs (item 5), so the 0.14 ms difference is not shown to be real.
+- **Under PDL no HC-only figure is a measurement.** Start to end (9.12 ms) includes time each HC kernel waits at its PDL
+  gate. The charge (the time each launch extends the step, 5.18 ms) is one way to split the overlap: it credits an HC
+  kernel's weight loads issued before its wait to the kernel before it, and charges the HC kernel for a successor's
+  prefetch that slows it. So 0.29 ms is an attribution, not a bound.
+- **The unit that does not depend on attribution is the window.** The 97 windows per step holding an HC kernel
+  (windows fixed from the PDL trace as in `window_rank.py`) also hold `moe_mixed_down` and the DeltaNet chain: 4,241 MB,
+  a 16.15 ms floor at 262.6 GB/s. They take 19.69 ms with PDL, 3.53 ms over, against 3.98 ms without PDL and
+  4.23 ms at `b5efc54`. That includes the non-HC kernels' own excess.
+- **Sizing:** at the same bytes, a faster HC kernel can gain at most 1.08 ms per step without overlap. Under PDL the
+  gain falls somewhere between the charged 0.29 ms and the windows' 3.53 ms, depending on which kernel the
+  overlap is credited to. A change that removes HC bytes lowers the floor itself by the bytes removed / 262.6 GB/s,
+  which is larger (see "Fewer HC bytes?").
 
 The two kernels cannot be one without a grid-wide barrier: every up output needs every down output (code:
 `openspec/changes/archive/2026-11-28-add-hyperconnection/design.md`, decision 1).
@@ -57,9 +77,9 @@ with probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Percentages are o
 |---|---|---|---|---|
 | `gemv_hc_down_inject`, stream-split (before PR #90; 324 × 10,240, combine + norm + GEMV + last-CTA merge) | 30.8 µs, 215 GB/s (82%) | 33.8 µs per launch, 3.24 ms per step, 198 GB/s (75%) | 0.80 | measured |
 | `gemv_hc_down_final`, stream-split (before PR #90; 320 × 10,240) | 31.5 µs, 208 GB/s (79%) | 35 µs, 190 GB/s (72%) | 0.01 | measured |
-| `gemv_hc_up` (10,240 × 320, SiLU + gated mean) | 29.2 µs, 225 GB/s (86%) | 29.2 µs per launch, 2.84 ms per step, 224 GB/s (85%) | 0.41 | measured |
+| `gemv_hc_up` (10,240 × 320, SiLU + gated mean) | 29.2 µs, 225 GB/s (86%) | 29.2 µs per launch, 2.84 ms per step, 224 GB/s (85%). Main `cd51327` with `--no-pdl`: 28.5 µs, 2.77 ms per step, 230 GB/s (88%), 0.35 over | 0.41 | measured; main: probes:SHA-1027-hc-over-floor-main/budget-nopdl.md |
 | `hc_mixer`, down then up | 61.6 µs, 214 GB/s (81%), against the 61.9 µs bar | about 63 µs (sum of the two rows above) | – | measured; the graph figure is a sum, not a trace of one mixer |
-| **One-row HC down, on main since PR #90 (`1338fe6`)** | down 29.1 µs (228 GB/s), final 28.7 µs, mixer 58.2 µs; the old kernel 31.1 µs and 62.6 µs in the same comparison. Rebased onto main, another session: down 31.0 → 30.0 µs (214 → 221 GB/s), final 31.5 → 29.8 µs | 4K step unchanged: 29.95 tok/s against 29.75–29.94 for the PDL base (see "What the measurements say") | – | measured: probes:runs/2026-12-02-SHA-941-verify-one-row-down, probes:runs/2026-12-02-SHA-941-verify-rebased-5ff9fab, probes:runs/2026-12-02-SHA-941-hcdown3-* |
+| **One-row HC down, on main since PR #90 (`1338fe6`)** | down 29.1 µs (228 GB/s), final 28.7 µs, mixer 58.2 µs; the old kernel 31.1 µs and 62.6 µs in the same comparison. Rebased onto main, another session: down 31.0 → 30.0 µs (214 → 221 GB/s), final 31.5 → 29.8 µs | 4K step unchanged: 29.95 tok/s against 29.75–29.94 for the PDL base (see "What the measurements say"). Main `cd51327` with `--no-pdl`: down 33.0 µs per launch, 3.17 ms per step, 202 GB/s (77%); final 34 µs, 193 GB/s (73%). With PDL on there is no per-kernel figure; see "The limit" | 0.74 without PDL (down 0.73, final 0.01) | measured: probes:runs/2026-12-02-SHA-941-verify-one-row-down, probes:runs/2026-12-02-SHA-941-verify-rebased-5ff9fab, probes:runs/2026-12-02-SHA-941-hcdown3-*; main: probes:SHA-1027-hc-over-floor-main/budget-nopdl.md |
 
 Across PR #33's runs the mixer measured 60.8–62.3 µs, on days when the Llama `gemv_lm_head` reference read 236–239
 GB/s instead of the 245 GB/s the bar assumes, so the mixer meets its bar in some sessions and misses it by up to 0.4 µs in
@@ -154,9 +174,11 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
   MoE side; then build the pre-pass plus one-row GEMV and compare the `moe_mixed_down > gemv_hc_down_inject >
   gemv_hc_up` window and the 4K step against a same-session base. Adopt only if the window falls by more than its
   run-to-run spread.
-- **Fewer HC bytes?** MXFP8 or 4-bit HC weights would remove most of the excess over the floor and more: 1.23 ms at
-  `b5efc54`, before PDL and the one-row kernel; not re-measured on main (see "The limit"; unverified arithmetic above).
-  Decision experiment: quantize the HC weights offline, compare logits against BF16 on the fleet prompts, and accept
+- **Fewer HC bytes?** The bytes are a larger lever than the excess over the floor. That excess is 1.08 ms on main
+  without overlap, and 0.29 ms charged under PDL (see "The limit", measured). 4-bit weights with scales (4.5 bits per
+  value) would read about 361 MB instead of 1,283 MB, lowering the HC floor by about 3.5 ms per step at 262.6 GB/s.
+  MXFP8 (8.25 bits) would read about 662 MB, about 2.4 ms lower (unverified arithmetic: assumes the quantized GEMVs
+  reach the same bandwidth, and ignores the overlap with neighbouring kernels). Decision experiment: quantize the HC weights offline, compare logits against BF16 on the fleet prompts, and accept
   only if top-1 agreement and p99 difference stay inside the BF16 run-to-run range (the lab's test, lab:REPORT.md
   §13.13); only then plan the kernel.
 - **What does MTP add?** Each draft runs the MTP layer's 3 HC mixers (SHA-775), and the verify pass runs all 97 at
@@ -170,7 +192,8 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
 2. Read the Llama `gemv_lm_head` in the same session; the mixer's bar assumes 245 GB/s.
 3. Confirm in the graph with `byte_budget.py` and `window_rank.py`, as in [gemv-m1.md](gemv-m1.md#measuring-a-gemv-on-gb10).
    Rank windows: HC down shares a window with whichever kernel precedes it, and a faster HC down can leave the window
-   unchanged. A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user before every stop.
+   unchanged. For the HC over-floor figure in all three views (start to end, charge, windows), run
+   probes:SHA-1027-hc-over-floor-main/hc_over_floor.py on a PDL trace and a `--no-pdl` trace of the same build. A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user before every stop.
 4. Check greedy tokens against the same build, not across builds, when the change reorders a reduction.
 5. For stalls and bytes, Nsight Compute on `verify`'s launch, as root, cold L2 (exact command in
    probes:SHA-941-hc-down/README.md, ncu section).
