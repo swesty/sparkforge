@@ -21,6 +21,7 @@ pub mod gaps;
 pub mod load_plan;
 #[cfg(target_os = "linux")]
 mod ple_io;
+pub mod ple_worker;
 pub mod plan;
 pub mod ple;
 pub mod qsa;
