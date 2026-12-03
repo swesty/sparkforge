@@ -84,6 +84,20 @@ which measurements it rests on.
   they come from DRAM. The two differ, sometimes by 15% or more, and either can be the higher one.
 - **Session bandwidth varies a few percent from day to day.** The Llama `gemv_lm_head` reference read 235–251 GB/s on
   different days. Compare a change against a measurement from the same session.
+- **Judging a change against a base.** One run of each build is one sample, and timing can drift within a session,
+  so running all the base runs before all the change runs can turn drift into an apparent gain. To claim a change
+  is faster:
+  - interleave the two builds in one session (base, change, base, change, …, at least three pairs) and judge the
+    paired differences, each change run against the base run beside it;
+  - count a gain only if every pair favours the change and the mean paired difference is larger than the largest
+    difference between consecutive base runs in the same series;
+  - before relying on a series, run it once with two names for the same build (an A/A comparison). It must not show
+    a gain.
+
+  A base run on each side of one change run (A-B-A) detects drift, but it gives only one pair. Whether a change
+  speeds the decode step is decided by the step time; an isolated target such as a `verify --bench` bandwidth is a
+  separate question. Per-kernel and window times from a trace explain a step result but do not decide it, because
+  under overlap a kernel's gain can stay hidden or be credited to a neighbour.
 
 ## Updating a page
 
