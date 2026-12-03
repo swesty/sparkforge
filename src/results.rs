@@ -363,6 +363,8 @@ mod at {
     /// Creates a new file mode 0600 in `dir` under the first name `.sparkforge-<pid>-<n>.tmp`, `n`
     /// from `next`, that does not exist yet and that the file system does not resolve to `name`'s
     /// entry (a differently cased alias on a case-insensitive file system).
+    /// A candidate it created but could not check (for example, ENAMETOOLONG looking up an
+    /// over-long `name`) is removed before the error is returned.
     pub fn stage(dir: &File, name: &CStr, mut next: impl FnMut() -> u64) -> io::Result<(File, CString)> {
         use std::os::unix::fs::MetadataExt;
         for _ in 0..64 {
@@ -377,12 +379,16 @@ mod at {
             }
             // SAFETY: `fd` is a new descriptor nothing else owns.
             let f = unsafe { File::from_raw_fd(fd) };
-            let m = f.metadata()?;
-            if stat(dir, name, false)?.is_some_and(|st| st.id == (m.dev(), m.ino())) {
-                unlink(dir, &c);
-                continue;
+            // The file exists from here on, so an error before it is handed back removes it.
+            let alias = f.metadata().and_then(|m| Ok(stat(dir, name, false)?.is_some_and(|st| st.id == (m.dev(), m.ino()))));
+            match alias {
+                Ok(false) => return Ok((f, c)),
+                Ok(true) => unlink(dir, &c),
+                Err(e) => {
+                    unlink(dir, &c);
+                    return Err(e);
+                }
             }
-            return Ok((f, c));
         }
         Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temporary file name"))
     }

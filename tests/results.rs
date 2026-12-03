@@ -413,3 +413,22 @@ fn a_failed_write_keeps_a_staging_file_another_process_put_there() {
     assert_eq!(std::fs::read_to_string(tmp.unwrap()).unwrap(), "another writer\n");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_report_name_over_the_file_system_limit_fails_and_leaves_nothing() {
+    // A 256-byte name (one over the ext4 and APFS limit) fails, and the temporary file created
+    // before the report's name was looked up is removed, so each retry leaves the directory as it
+    // was (codex-review fp:284fed63d467).
+    let dir = std::env::temp_dir().join(format!("sparkforge-overlong-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("previous.json"), "kept\n").unwrap();
+    let path = dir.join(format!("{}.json", "r".repeat(251)));
+    for _ in 0..2 {
+        let err = write_json(&path, &[], &json!({"passed": true})).unwrap_err();
+        let os = err.root_cause().downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error());
+        assert_eq!(os, Some(libc::ENAMETOOLONG), "{err:#}");
+    }
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(names, vec!["previous.json".to_string()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
