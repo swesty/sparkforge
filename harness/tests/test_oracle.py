@@ -4,6 +4,8 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
+import threading
 import uuid
 import zipfile
 from pathlib import Path
@@ -1075,3 +1077,150 @@ def test_a_backup_that_cant_be_deleted_after_publishing_is_reported_not_raised(t
     kept = commit([(new_judge, judge, "held_out"), (new_out, out, "fixed")])
     assert oracle.check_pair(out, judge) == "b"
     assert len(kept) == 1 and "published, but couldn't remove" in kept[0]
+
+
+# --- timed sequences (SHA-969) -------------------------------------------------------------------
+
+def timed_texts(tmp_path: Path, n: int, words: int = 40) -> Path:
+    """Judge-side timed texts from the tiny Llama's vocabulary, each a different shuffle."""
+    import random
+    vocab = sorted({w for t in FIXED + TEST_HELD_OUT for w in t.split()})
+    texts = [" ".join(random.Random(i).choices(vocab, k=words)) for i in range(n)]
+    path = tmp_path / "judge-side" / "timed.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(texts))
+    return path
+
+
+def registry_without(tmp_path: Path) -> str:
+    """A --vllm-python whose registry implements nothing, so the speed bar never starts vLLM."""
+    script = tmp_path / "registry.py"
+    script.write_text("import json\nprint('SPARKFORGE-REGISTRY ' + json.dumps({'version': 'fake', 'archs': []}))\n")
+    return json.dumps([sys.executable, str(script)])
+
+
+def speedbar_cli(model: Path, tmp_path: Path, *extra: str) -> tuple[int, Path]:
+    from sparkforge_harness.__main__ import main
+    jt = tmp_path / "judge-speedbar"
+    rc = main(["speedbar", str(model), "--out", str(tmp_path / "speedbar.json"), "--judge-out", str(jt),
+               "--timed-prompts", str(timed_texts(tmp_path, 2)), "--contexts", "12", "--reps", "2", "--steps", "3",
+               "--vllm-python", registry_without(tmp_path), "--no-profile", *extra])
+    return rc, jt / "timed.json"
+
+
+def test_the_oracle_records_the_reference_at_every_timed_position(tmp_path):
+    pytest.importorskip("torch")
+    from safetensors.numpy import load_file
+    model = tiny_llama(tmp_path)
+    rc, timed = speedbar_cli(model, tmp_path)
+    assert rc == 0
+    bar = json.loads((tmp_path / "speedbar.json").read_text())
+    assert bar["kind"] == "none" and bar["tokens_source"] == "held_out_text"
+    out, judge = tmp_path / "oracle", tmp_path / "judge"
+    manifest = run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=32, timed=timed)
+    doc = json.loads(timed.read_text())
+    assert (judge / "timed.json").read_bytes() == timed.read_bytes()
+    jm = json.loads((judge / "manifest.json").read_text())
+    assert {"timed.json", "timed/12-1.safetensors", "timed/12-2.safetensors"} <= set(jm["files"])
+    assert verify_manifest(judge) == []
+    assert manifest["timed"] == {"source": "held_out_text", "steps": 3, "sequences": [[12, 1], [12, 2]],
+                                 "sha256": hashlib.sha256(timed.read_bytes()).hexdigest()}
+    assert not any("timed" in str(p.relative_to(out)) for p in out.rglob("*"))  # judge-only
+    for q in doc["sequences"]:
+        r = load_file(str(judge / "timed" / f"{q['ctx']}-{q['rep']}.safetensors"))
+        # Row i answers position ctx-1+i: first the prefill's last position, then each timed step.
+        assert r["positions"].tolist() == list(range(q["ctx"] - 1, q["ctx"] + 3))
+        # The tokens the judge forces are exactly the ones the timed steps consumed, then the last.
+        assert r["token"].tolist() == q["consumed"] + [q["last"]]
+        assert (r["logprob"] <= r["top1_logprob"] + 1e-6).all() and (r["top1_logprob"] <= 0).all()
+        # The same rows from a plain teacher-forced pass over the whole sequence.
+        import torch
+        from transformers import AutoModelForCausalLM
+        m = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16, attn_implementation="sdpa")
+        with torch.no_grad():
+            lp = torch.log_softmax(m(torch.tensor([q["prefix"] + q["consumed"]])).logits[0, -4:].float(), -1)
+        assert r["top1"].tolist() == lp.argmax(-1).tolist()
+        assert r["logprob"] == pytest.approx(lp[range(4), r["token"].tolist()].numpy(), abs=1e-4)
+
+
+def test_timed_sequences_for_another_checkpoint_are_refused(tmp_path):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    rc, timed = speedbar_cli(model, tmp_path)
+    doc = json.loads(timed.read_text())
+    doc["checkpoint_identity"] = "0" * 64
+    other = tmp_path / "judge-speedbar" / "other.json"
+    other.write_text(json.dumps(doc))
+    with pytest.raises(OracleError, match="not this checkpoint"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=other)
+    assert not (tmp_path / "oracle").exists()
+
+
+def test_timed_sequences_inside_the_agent_readable_output_are_refused(tmp_path):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    rc, timed = speedbar_cli(model, tmp_path)
+    out = tmp_path / "oracle"
+    out.mkdir()
+    inside = out / "timed.json"
+    shutil.copy(timed, inside)
+    with pytest.raises(OracleError, match="inside --out"):
+        run_oracle(model, out, tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=inside)
+
+
+def test_references_another_gpu_process_overlapped_are_computed_again_and_it_is_left_running(tmp_path, monkeypatch,
+                                                                                              idle_gpu):
+    pytest.importorskip("torch")
+    from sparkforge_harness.gpu import GpuProcess
+    model = tiny_llama(tmp_path)
+    rc, timed = speedbar_cli(model, tmp_path)
+    lane = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        real = oracle._references
+        calls = []
+
+        def overlapped_once(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:  # the lane serves a request during the first pass, and is gone 0.2 s later
+                idle_gpu["procs"] = [GpuProcess(lane.pid, "VLLM::EngineCore", 93808)]
+                threading.Timer(0.2, lambda: idle_gpu.__setitem__("procs", [])).start()
+            return real(*a, **k)
+        monkeypatch.setattr(oracle, "_references", overlapped_once)
+        monkeypatch.setattr(oracle, "IDLE_POLL_S", 0.02)
+        out, judge = tmp_path / "oracle", tmp_path / "judge"
+        run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=32, timed=timed)
+        assert len(calls) == 2 and lane.poll() is None
+        assert verify_manifest(out) == [] and verify_manifest(judge) == []
+    finally:
+        lane.kill()
+        lane.wait()
+
+
+def test_the_oracle_never_starts_while_another_process_holds_the_gpu(tmp_path, monkeypatch, idle_gpu):
+    pytest.importorskip("torch")
+    from sparkforge_harness.gpu import GpuProcess
+    model = tiny_llama(tmp_path)
+    rc, timed = speedbar_cli(model, tmp_path)
+    monkeypatch.setattr(oracle, "IDLE_TIMEOUT_S", 0)
+    idle_gpu["procs"] = [GpuProcess(4242, "VLLM::EngineCore", 93808)]
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match="pid 4242 \\(VLLM::EngineCore.*nothing was published"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=timed)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+def test_the_speedbar_cli_exits_3_when_vllm_should_supply_the_bar_and_cant(tmp_path, capsys):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    script = tmp_path / "registry-llama.py"
+    script.write_text("import json\nprint('SPARKFORGE-REGISTRY ' + json.dumps({'version': 'fake', "
+                      "'archs': ['LlamaForCausalLM']}))\n")
+    oom = json.dumps([sys.executable, "-c", "import sys; print('CUDA out of memory'); sys.exit(1)"])
+    rc, timed = speedbar_cli(model, tmp_path, "--vllm-python", json.dumps([sys.executable, str(script)]),
+                             "--vllm-command", oom, "--vllm-retries", "1")
+    assert rc == 3 and not timed.exists()
+    assert "must stop before any agent starts" in capsys.readouterr().err
+    assert json.loads((tmp_path / "speedbar.json").read_text())["kind"] == "failed"
+    rc, timed = speedbar_cli(model, tmp_path, "--vllm-python", json.dumps([sys.executable, str(script)]),
+                             "--vllm-command", oom, "--vllm-retries", "1", "--speed-bar", "none")
+    assert rc == 0 and json.loads(timed.read_text())["source"] == "held_out_text"

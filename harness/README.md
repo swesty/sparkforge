@@ -24,7 +24,8 @@ side (for example `bin/sparkforge` and `harness/`).
 
 Built so far:
 
-- `oracle <checkpoint> --out <dir> --judge-out <judge-dir> --held-out-prompts <file>`: loads the
+- `oracle <checkpoint> --out <dir> --judge-out <judge-dir> --held-out-prompts <file> --timed
+  <speedbar-judge-dir>/timed.json`: loads the
   checkpoint in HF transformers (4.56 or later; safetensors only; a checkpoint with `auto_map` is
   refused; local files only, and with Hugging Face Hub kernels turned off, which transformers 5
   otherwise downloads and swaps into the model on CUDA), records the residual stream at every layer
@@ -74,32 +75,57 @@ Built so far:
     is empty or an oracle bundle of the same kind holding only directories and the regular files its
     manifest lists, so anything the oracle didn't write (a saved `speedbar.json`, a
     symlink, a FIFO) stops the run instead of being deleted.
+  - The timed sequences from `speedbar` (`--timed`, which must be for this checkpoint) get a reference
+    at every timed position: one teacher-forced sdpa pass over prefix + consumed tokens, keeping
+    float32 top-1, log P of the token the sequence has next (the one the judge forces) and the top-1
+    log P for positions ctx-1 to ctx+steps-1. They go into `--judge-out` (`timed.json`, as given, and
+    `timed/<ctx>-<rep>.safetensors`), never `--out`.
+  - GPU otherwise idle: the oracle waits (up to 600 s) for any other process using the GPU to leave
+    before it loads the model, and if one appears while the references are computed, they are discarded
+    and computed again (up to 3 more times). It never stops the other process.
   - Modes are explicit: `--out` directories 0755 and files 0644, `--judge-out` 0700 and 0600.
   - A non-finite reference or floor stops the oracle.
-- `speedbar --oracle <out-dir> --out speedbar.json [--url URL --model NAME]`: vLLM's single-stream
-  greedy decode at each context. A measurement is comparable only when the server is on loopback
-  (127.0.0.1, ::1 or localhost, so it is this host's GPU) and the `root` its `/v1/models` entry gives for
-  the model is a local checkpoint with the identity the oracle recorded. Otherwise, and at any context
-  where vLLM gives no valid measurement (a failed or interrupted request, a completion shorter than
-  `--steps`, a malformed stream event, or no decode window), there is no comparable bar, and the result
-  says why. The local GPU's name (from `nvidia-smi`) is recorded. The planner's ceiling is never used as
-  the bar, since it leaves out launch gaps and other overhead. `speedbar.json` is written to a temporary
-  file and renamed into place, so a failed write keeps the previous result.
-  - The prompt is checked against the oracle manifest's checksum before anything is sent, and a
-    completion counts only if it ends with `data: [DONE]` and its streamed token ids add up to the
-    usage record's total.
-  - `--url` must be just `http://host:port`: no user name or password, path, query (`?api_key=`) or
-    fragment, since only the host and port are used and the URL is saved in the result.
+- `speedbar <checkpoint> --out speedbar.json --judge-out <judge-dir> --timed-prompts <file>`: runs
+  before the oracle and decides the timed sequences and the speed bar (`speedbar.py` has the details).
+  - Timed sequences: one per bench context (`--contexts`, default 4096,32768) and repeat (`--reps`,
+    default 3), each prefix cut from its own text in `--timed-prompts` (a JSON array of strings in
+    judge-controlled storage, refused inside a sparkforge checkout, the package or `--judge-out`; each
+    text at least context + `--steps` + 1 tokens). Two prefixes, or a prefix and a fixed prompt, may
+    not share their first 16 tokens (one vLLM prefix-cache block).
+  - Support is decided from vLLM's model registry before anything loads: `--vllm-python` (a JSON argv,
+    default `["python3"]`, such as `["docker", "exec", "<container>", "python3"]`) must import the vLLM
+    the server runs; its `ModelRegistry.get_supported_archs()` is checked against the config's
+    `architectures`.
+  - When vLLM implements the model, the speed bar waits for the GPU to be idle, starts vLLM itself
+    (`--vllm-command`, a JSON argv template; default `vllm serve {checkpoint}` on 127.0.0.1, one
+    sequence, prefix caching off, max model length the longest context + steps + 1), checks that the
+    server reports this checkpoint's path (or `--vllm-root`), warms it up on the fixed prompts at each
+    context and decodes each timed sequence once: greedy, `logprobs` 1, steps + 1 tokens. The bar's
+    measure is the client time from the request to the last token (`e2e_s`, median over repeats);
+    decode tok/s is recorded for information. A measurement another GPU process overlapped is discarded
+    and retried with vLLM's prefix cache cleared (`--overlap-retries`, default 3), and one the prefix
+    cache served part of is refused. vLLM is then started once more under Nsight Systems
+    (`--vllm-profile-command`, default `nsys profile` around the default command, or `--no-profile`) for
+    one warm-up and one timed sequence, and the report is kept at `--profile-out` (default beside
+    `--out`). A failed start or measurement is retried `--vllm-retries` times (default 2).
+  - The bar: vLLM's times when it measured and no `--speed-bar` is given; the given tok/s otherwise,
+    whatever vLLM supports; none when vLLM doesn't implement the model or `--speed-bar none`. The
+    planner's ceiling is never the bar. The timed steps consume vLLM's tokens when vLLM supplies the bar,
+    and the held-out text's own next tokens otherwise.
+  - Exit status: 0 with a bar decided; 3 when vLLM implements the model, no bar is set and every attempt
+    failed (`kind` "failed"; the run must stop before any agent starts, and no `timed.json` is written);
+    2 when the inputs are unusable, another process kept the GPU busy, every measurement was overlapped,
+    or no profile was kept.
+  - `--judge-out` (made 0700, files 0600) gets `timed.json` and vLLM's logs. It must be a different
+    directory from the oracle's `--judge-out`, which the oracle replaces as a whole. `speedbar.json`
+    holds no token and is written to a temporary file and renamed into place.
+  - "Using the GPU" means appearing in `nvidia-smi --query-compute-apps`, which on the DGX Spark lists
+    container processes by host PID: a serving lane holding the GPU counts even while idle. The harness
+    never stops another process; on spark-5 the `vllm_qwen38_next` lane has to be stopped by the operator
+    first.
   - The checkpoint identity is a SHA-256 over every byte of every shard (the top-level
     `.safetensors` files and every file the index names, subdirectories included) plus config.json and
     the index, so it costs one read of the weights per run.
-  - `speedbar.json` records the oracle run id and the prompts' SHA-256 it measured, so a bar kept
-    beside a regenerated oracle can be told apart.
-  - Two things the checks can't see, so they are the operator's to rule out: a server still holding
-    weights it loaded before its root path was switched to another checkpoint (restart vLLM after
-    changing what the path holds), and a loopback port that forwards to vLLM on another host mounting
-    the same checkpoint at the same path (start vLLM on this host). Provenance is also checked once,
-    before the runs, so don't restart vLLM on another checkpoint during a measurement.
 
 The agent loop, sandbox, budget proxy and ledger come later.
 
