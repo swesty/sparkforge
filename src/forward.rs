@@ -248,8 +248,10 @@ impl UploadedWeights {
     }
 }
 
-/// The GPU's hidden state after each layer's two residual adds, and its bf16 logits.
+/// The GPU's hidden state after the embedding lookup and after each layer's two residual adds, and
+/// its bf16 logits.
 pub struct GpuTrace {
+    pub embed: Vec<u16>,
     pub after_attn: Vec<Vec<u16>>,
     pub after_mlp: Vec<Vec<u16>>,
     pub logits: Vec<u16>,
@@ -545,14 +547,14 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
-    /// Runs one step with plain launches, copying the hidden state back after every residual add
-    /// (synchronizing each time). If a launch or a readback fails (the device may already have
-    /// advanced its position), the runtime refuses further steps until `set`.
+    /// Runs one step with plain launches, copying the hidden state back after the embedding and
+    /// after every residual add (synchronizing each time). If a launch or a readback fails (the
+    /// device may already have advanced its position), the runtime refuses further steps until `set`.
     pub fn step_traced(&mut self) -> Result<GpuTrace> {
         self.check_step()?;
         let next = self.cur.pos() + 1;
         self.cur.begin(next - 1..next);
-        let mut t = GpuTrace { after_attn: vec![], after_mlp: vec![], logits: vec![] };
+        let mut t = GpuTrace { embed: vec![], after_attn: vec![], after_mlp: vec![], logits: vec![] };
         self.enqueue(Some(&mut t))?;
         t.logits = self.s.memcpy_dtov(&self.logits)?;
         self.cur.finish_at(next);
@@ -581,6 +583,9 @@ impl<'a> Runtime<'a> {
         // One row per launch: the generated rmsnorm reads row blockIdx.x.
         let one = |kn: &Kernel| LaunchConfig { grid_dim: (1, 1, 1), ..kn.cfg() };
         unsafe { s.launch_builder(embed.func).arg(&w.embed).arg(&self.d_token).arg(&mut self.x).launch(embed.cfg())? };
+        if let Some(t) = trace.as_deref_mut() {
+            t.embed = s.memcpy_dtov(&self.x)?;
+        }
         for (l, lw) in w.layers.iter().enumerate() {
             unsafe {
                 s.launch_builder(norm.func).arg(&self.x).arg(&lw.attn_norm).arg(&mut self.xn).arg(&eps).launch(one(norm))?;
