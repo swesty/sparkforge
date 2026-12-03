@@ -87,25 +87,44 @@ which measurements it rests on.
 - **Judging a change against a base.** One run of each build is one sample, and timing can drift within a session
   or depend on a run's position, so running all the base runs before all the change runs, or any fixed order, can
   turn either into an apparent gain. To claim a change is faster:
-  - run the two builds in pairs in one session, at least six pairs, and decide each pair's order (base first or
-    change first) by a coin flip from a recorded seed. probes:SHA-1043-paired-random/paired.py prints such an order
-    and saves it;
-  - take each pair's difference as base minus change, whichever ran first;
-  - count a gain only if every pair favours the change and the mean paired difference is larger than the largest
-    difference between successive base runs in the same series (`paired.py judge` applies this to the saved runs);
-  - before relying on a series, run one with two names for one build (an A/A comparison) in its own random order.
-    It must show no gain for either name.
+  - record a seed, then run the two builds in six pairs in one session, each pair's order (base first or change
+    first) a coin flip from the seed. probes:SHA-1057-randomization-test/paired.py prints the order and saves it;
+  - take each pair's difference d as base minus change, whichever ran first. `paired.py judge` gives the exact
+    randomization p-value of the mean d: the share of the 2^n orders the coins could have drawn for n pairs whose
+    mean d is at least the one observed. Count a gain if p ≤ 1/64, which at six pairs means every pair favours the
+    change (`judge` reports a slowdown the same way);
+  - if that fails but the mean d is above zero, run the one extension declared here: four more pairs from a new
+    seed, then judge all ten at p ≤ 1/64. Don't extend twice, and don't extend after a mean at or below zero;
+  - if a run fails, drop its pair and judge the rest; never rerun one member of a pair later. Report every series
+    that ran, including those that showed no gain;
+  - report the mean d and the sign-test bounds `judge` prints (at six pairs the smallest and largest d, each a
+    98.4% one-sided bound on the gain). A failed test does not show the change is neutral: say the gain is at most
+    the upper bound.
 
-  The random order is what defeats position effects. Every fixed order has a timing pattern that fools it: base-first
-  pairs credit one name with 0.20 ms when odd runs take 9.80 ms and even runs 10.00 ms, and base, change, change,
-  base fails the same way against a 4-run cycle. With a random order, each pair's difference under such a pattern is
-  plus or minus the same amount by the coin, so identical builds pass as a gain for a given name with probability at
-  most 2^-n for n pairs, and for either name at most twice that: 1 in 8 with four pairs, 1 in 32 with six, 1 in 128
-  with eight. That makes a false gain unlikely, not impossible. Simulated over 20,000 seeds, the 2-, 4- and 8-run
-  cycles reach that either-name bound and a steady drift never passes. The cost of the "every pair" test is power:
-  with six pairs, a drift, a 0.05 ms alternation and noise with a 0.05 ms standard deviation, a real 0.25 ms gain
-  passed 92% of the time and a 0.15 ms gain 43% (probes:SHA-1043-paired-random, `simulate.txt`). A base
-  run on each side of one change run (A-B-A) detects drift, but it gives only one pair. Whether a change
+  The random order is what makes the error rate exact. If the two builds were the same and a run's time depended
+  only on its slot in the session (drift, a cycle, noise), each pair's d would be plus or minus the same amount by
+  its coin, so every sign pattern would be equally likely. A false gain then has probability at most 1/64 at six
+  pairs, and at most 1/32 with the extension (1/64 for each stage): unlikely, not impossible. Every fixed order has
+  a timing pattern that fools it every time: base-first pairs credit one name with 0.20 ms when odd runs take
+  9.80 ms and even runs 10.00 ms, and base, change, change, base fails the same way against a 4-run cycle.
+  Simulated over 20,000 series, 2-, 4- and 8-run cycles and a steady drift passed within sampling error of 1/64 at
+  six pairs and at most 0.023 of the time with the extension. With a drift, a 0.05 ms alternation and noise with a
+  0.085 ms standard deviation (the best estimate so far, from two same-build repeat pairs), a real 0.15 ms gain
+  passed 40% of the time at six pairs and 80% with the extension, and a 0.25 ms gain 81% and over 99%
+  respectively (probes:SHA-1057-randomization-test, `simulate.txt`).
+
+  Carryover is an assumption the order cannot remove. If a run's time depends on which build ran just before it,
+  the second run of every pair carries the same shift, and identical builds can pass every time. Each timed window
+  follows a token-by-token 4096-token prefill of the same build lasting over two minutes (`src/main.rs` times only
+  the decode replays after it), which should wash out short-lived state such as clocks and temperature, but not
+  state a build sets up when it allocates. For a headline claim, or a change that alters allocations, repeat the
+  series with each measured run right after its own build's smoke run (`POINTS="smoke 4096"` in the A/B wrapper,
+  about 62 minutes for six pairs instead of 45); if the mean d collapses toward zero, make that the default. `judge`
+  also prints a carryover diagnostic and the prefill time per token; neither decides anything.
+
+  An A/A series (two names for one build) sizes the noise after a change to the rig, such as the driver, the
+  wrapper or its settle time. `judge --aa` prints the standard deviation of d; the series does not pass or fail.
+  A base run on each side of one change run (A-B-A) detects drift, but it gives only one pair. Whether a change
   speeds the decode step is decided by the step time; an isolated target such as a `verify --bench` bandwidth is a
   separate question. Per-kernel and window times from a trace explain a step result but do not decide it, because
   under overlap a kernel's gain can stay hidden or be credited to a neighbour.
