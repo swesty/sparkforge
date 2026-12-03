@@ -2,9 +2,41 @@
 //! build machine's source path, so a binary copied with its `harness/` runs anywhere.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard};
 
 mod common;
+
+/// Held while this file writes a file it later executes and while it starts a process. Linux
+/// refuses to execute a file that any process has open for writing (ETXTBSY), and a child forked
+/// by one test inherits every descriptor open in the process at that moment, including another
+/// test's half-written copy of the binary, until the child's own exec. `Command::spawn` returns
+/// only after that exec, so with every write of an executable and every spawn under this lock, no
+/// child can be holding such a descriptor when a test runs its copy.
+static EXEC: Mutex<()> = Mutex::new(());
+
+fn exec_lock() -> MutexGuard<'static, ()> {
+    // A test that panicked while holding the lock left nothing half-done that matters here.
+    EXEC.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs `cmd` to completion like `Command::output` (stdin closed, stdout and stderr captured),
+/// holding [`EXEC`] only while the child starts.
+fn run(cmd: &mut Command) -> std::io::Result<Output> {
+    let child = {
+        let _exec = exec_lock();
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?
+    };
+    child.wait_with_output()
+}
+
+/// Writes `contents` to `path` and makes it executable, under [`EXEC`].
+fn write_exec(path: &Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let _exec = exec_lock();
+    std::fs::write(path, contents).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
 
 fn scratch(name: &str) -> PathBuf {
     common::dir(&format!("onboard-{name}"))
@@ -13,6 +45,7 @@ fn scratch(name: &str) -> PathBuf {
 fn copy_binary(to_dir: &Path) -> PathBuf {
     std::fs::create_dir_all(to_dir).unwrap();
     let exe = to_dir.join("sparkforge");
+    let _exec = exec_lock();
     std::fs::copy(env!("CARGO_BIN_EXE_sparkforge"), &exe).unwrap();
     exe
 }
@@ -41,20 +74,20 @@ fn copy_harness(to: &Path) {
 /// version, and a host with none skips the tests that need one.
 fn python() -> Option<&'static str> {
     ["python3", "python3.14", "python3.13", "python3.12", "python3.11", "python"].into_iter().find(|py| {
-        Command::new(py)
+        run(Command::new(py)
             .args(["-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)"])
-            .output()
+            )
             .is_ok_and(|o| o.status.success())
     })
 }
 
-fn onboard_help(exe: &Path, py: &str) -> std::process::Output {
-    Command::new(exe)
+fn onboard_help(exe: &Path, py: &str) -> Output {
+    run(Command::new(exe)
         .args(["onboard", "--help"])
         .env_remove("SPARKFORGE_HARNESS")
         .env("SPARKFORGE_PYTHON", py)
         .current_dir(exe.parent().unwrap())
-        .output()
+        )
         .unwrap()
 }
 
@@ -106,12 +139,12 @@ fn a_package_of_the_same_name_in_the_working_directory_does_not_run() {
     std::fs::create_dir_all(ckpt.join("sparkforge_harness")).unwrap();
     std::fs::write(ckpt.join("sparkforge_harness").join("__init__.py"), "").unwrap();
     std::fs::write(ckpt.join("sparkforge_harness").join("__main__.py"), "print('DECOY RAN')\n").unwrap();
-    let out = Command::new(&exe)
+    let out = run(Command::new(&exe)
         .args(["onboard", "--help"])
         .env_remove("SPARKFORGE_HARNESS")
         .env("SPARKFORGE_PYTHON", py)
         .current_dir(&ckpt)
-        .output()
+        )
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("DECOY RAN"), "the working directory's package ran: {stdout}");
@@ -121,15 +154,12 @@ fn a_package_of_the_same_name_in_the_working_directory_does_not_run() {
 
 /// A stand-in for `uv` that prints the environment directory it was given and its arguments.
 fn fake_uv(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(dir).unwrap();
-    let uv = dir.join("uv");
-    std::fs::write(&uv, "#!/bin/sh\necho \"env=${UV_PROJECT_ENVIRONMENT:-unset}\"\necho \"args=$*\"\n").unwrap();
-    std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_exec(&dir.join("uv"), "#!/bin/sh\necho \"env=${UV_PROJECT_ENVIRONMENT:-unset}\"\necho \"args=$*\"\n");
 }
 
 fn onboard_with_uv(exe: &Path, fake_bin: &Path, cache: &Path) -> String {
-    let out = Command::new(exe)
+    let out = run(Command::new(exe)
         .args(["onboard", "--help"])
         .env_remove("SPARKFORGE_HARNESS")
         .env_remove("SPARKFORGE_PYTHON")
@@ -137,7 +167,7 @@ fn onboard_with_uv(exe: &Path, fake_bin: &Path, cache: &Path) -> String {
         .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
         .env("XDG_CACHE_HOME", cache)
         .current_dir(exe.parent().unwrap())
-        .output()
+        )
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -206,15 +236,12 @@ fn a_read_only_install_keeps_its_uv_environment_in_the_users_cache() {
 /// uv does: inherited PYTHONPATH entries first, then the project (where uv's site-packages would put
 /// the installed harness).
 fn uv_running_python(dir: &Path, py: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let exe = Command::new(py).args(["-c", "import sys; print(sys.executable)"]).output().unwrap();
+    let exe = run(Command::new(py).args(["-c", "import sys; print(sys.executable)"])).unwrap();
     let exe = String::from_utf8(exe.stdout).unwrap().trim().to_string();
     std::fs::create_dir_all(dir).unwrap();
-    let uv = dir.join("uv");
-    std::fs::write(&uv, format!(
+    write_exec(&dir.join("uv"), &format!(
         "#!/bin/sh\nwhile [ \"$1\" != python ]; do [ \"$1\" = --project ] && proj=\"$2\"; shift; done\nshift\n\
-         PYTHONPATH=\"${{PYTHONPATH:+$PYTHONPATH:}}$proj/src\" exec '{exe}' \"$@\"\n")).unwrap();
-    std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+         PYTHONPATH=\"${{PYTHONPATH:+$PYTHONPATH:}}$proj/src\" exec '{exe}' \"$@\"\n"));
 }
 
 #[test]
@@ -231,14 +258,14 @@ fn an_inherited_pythonpath_dot_does_not_let_the_working_directory_shadow_the_har
     std::fs::create_dir_all(ckpt.join("sparkforge_harness")).unwrap();
     std::fs::write(ckpt.join("sparkforge_harness").join("__init__.py"), "").unwrap();
     std::fs::write(ckpt.join("sparkforge_harness").join("__main__.py"), "print('DECOY RAN')\n").unwrap();
-    let out = Command::new(&exe)
+    let out = run(Command::new(&exe)
         .args(["onboard", "--help"])
         .env_remove("SPARKFORGE_HARNESS")
         .env_remove("SPARKFORGE_PYTHON")
         .env("PYTHONPATH", ".")
         .env("PATH", format!("{}:/usr/bin:/bin", root.join("fake-bin").display()))
         .current_dir(&ckpt)
-        .output()
+        )
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!stdout.contains("DECOY RAN"), "PYTHONPATH=. let the working directory's package run: {stdout}");
