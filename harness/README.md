@@ -76,6 +76,14 @@ Built so far:
     symlink, a FIFO) stops the run instead of being deleted.
   - Modes are explicit: `--out` directories 0755 and files 0644, `--judge-out` 0700 and 0600.
   - A non-finite reference or floor stops the oracle.
+  - The references are computed with the GPU otherwise idle. Before loading the model on CUDA, the
+    oracle waits (up to 600 s) for every other process `nvidia-smi --query-compute-apps` lists to
+    leave, and stops naming them if they don't; it never stops or signals one. While the references
+    run, the same listing is sampled every 5 s and once at the end; if another process appeared, the
+    references are discarded and computed again (up to 3 more times), and nothing is published if
+    every pass was overlapped. A process that starts and exits between two samples isn't seen, so
+    this is sampled idleness. Without a working `nvidia-smi` a CUDA run stops, since idleness can't
+    be shown; a reference computed on the CPU skips the check.
 - `speedbar --oracle <out-dir> --out speedbar.json [--url URL --model NAME]`: vLLM's single-stream
   greedy decode at each context. A measurement is comparable only when the server is on loopback
   (127.0.0.1, ::1 or localhost, so it is this host's GPU) and the `root` its `/v1/models` entry gives for

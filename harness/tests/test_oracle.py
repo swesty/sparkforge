@@ -4,6 +4,8 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
+import threading
 import uuid
 import zipfile
 from pathlib import Path
@@ -15,6 +17,8 @@ from sparkforge_harness.oracle import (FORMAT, OracleError, check_checkpoint, ch
                                        check_transformers, commit, verify_manifest, write_manifest)
 from sparkforge_harness.prompts import FIXED, PromptError, load_held_out
 from sparkforge_harness.provenance import checkpoint_identity
+
+REAL_USES_GPU = oracle._uses_gpu  # before conftest makes every test check the GPU
 
 HARNESS = Path(__file__).resolve().parent.parent
 REPO = HARNESS.parent
@@ -1075,3 +1079,86 @@ def test_a_backup_that_cant_be_deleted_after_publishing_is_reported_not_raised(t
     kept = commit([(new_judge, judge, "held_out"), (new_out, out, "fixed")])
     assert oracle.check_pair(out, judge) == "b"
     assert len(kept) == 1 and "published, but couldn't remove" in kept[0]
+
+
+# --- The GPU-idle check (spec "The oracle measures with the GPU otherwise idle") --------------------
+
+def test_references_another_gpu_process_overlapped_are_computed_again_and_it_is_left_running(tmp_path, monkeypatch,
+                                                                                              idle_gpu):
+    pytest.importorskip("torch")
+    from sparkforge_harness.gpu import GpuProcess
+    model = tiny_llama(tmp_path)
+    lane = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        real = oracle._references
+        calls = []
+
+        def overlapped_once(*a, **k):
+            calls.append(1)
+            if len(calls) == 1:  # the lane serves a request during the first pass, and is gone 0.2 s later
+                idle_gpu["procs"] = [GpuProcess(lane.pid, "VLLM::EngineCore", 93808)]
+                threading.Timer(0.2, lambda: idle_gpu.__setitem__("procs", [])).start()
+            return real(*a, **k)
+        monkeypatch.setattr(oracle, "_references", overlapped_once)
+        monkeypatch.setattr(oracle, "IDLE_POLL_S", 0.02)
+        out, judge = tmp_path / "oracle", tmp_path / "judge"
+        run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=32)
+        assert len(calls) == 2 and lane.poll() is None
+        assert verify_manifest(out) == [] and verify_manifest(judge) == []
+    finally:
+        lane.kill()
+        lane.wait()
+
+
+def test_references_overlapped_every_time_publish_nothing(tmp_path, monkeypatch, idle_gpu):
+    pytest.importorskip("torch")
+    from sparkforge_harness.gpu import GpuProcess
+    model = tiny_llama(tmp_path)
+    real = oracle._references
+
+    def always_overlapped(*a, **k):
+        idle_gpu["procs"] = [GpuProcess(4243, "python3", 512)]
+        try:
+            return real(*a, **k)
+        finally:
+            threading.Timer(0.05, lambda: idle_gpu.__setitem__("procs", [])).start()
+    monkeypatch.setattr(oracle, "_references", always_overlapped)
+    monkeypatch.setattr(oracle, "IDLE_POLL_S", 0.02)
+    monkeypatch.setattr(oracle, "OVERLAP_RETRIES", 1)
+    with pytest.raises(OracleError, match="every one of 2 reference runs was overlapped.*pid 4243"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32)
+    assert not (tmp_path / "oracle").exists() and not (tmp_path / "judge").exists()
+
+
+def test_the_oracle_never_starts_while_another_process_holds_the_gpu(tmp_path, monkeypatch, idle_gpu):
+    pytest.importorskip("torch")
+    from sparkforge_harness.gpu import GpuProcess
+    model = tiny_llama(tmp_path)
+    monkeypatch.setattr(oracle, "IDLE_TIMEOUT_S", 0)
+    idle_gpu["procs"] = [GpuProcess(4242, "VLLM::EngineCore", 93808)]
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match="pid 4242 \\(VLLM::EngineCore.*nothing was published"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+def test_a_cpu_reference_needs_no_gpu_listing(tmp_path, monkeypatch):
+    # On a host without nvidia-smi the GPU listing raises (an idle GPU can't be shown), but a reference
+    # computed on the CPU doesn't share the GPU, so the oracle doesn't ask for one.
+    pytest.importorskip("torch")
+    import sparkforge_harness.gpu as gpu
+
+    def no_nvidia_smi():
+        raise gpu.GpuQueryError("nvidia-smi isn't on PATH")
+    monkeypatch.setattr(oracle, "_uses_gpu", REAL_USES_GPU)
+    monkeypatch.setattr(gpu, "compute_processes", no_nvidia_smi)
+    model = tiny_llama(tmp_path)
+    run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32)
+    assert (tmp_path / "oracle" / "floor.json").exists()
+
+    class Cuda:
+        class cuda:
+            @staticmethod
+            def is_available():
+                return True
+    assert REAL_USES_GPU(Cuda, "auto") and not REAL_USES_GPU(Cuda, "cpu")
