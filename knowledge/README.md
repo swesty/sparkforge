@@ -27,7 +27,7 @@ disagrees with `src/target.rs`.
 
 | page | what it holds |
 |---|---|
-| [gb10.md](gb10.md) | Hardware facts, bandwidth by access pattern, compute peaks, occupancy by register count, profiling limits |
+| [gb10.md](gb10.md) | Hardware facts, bandwidth by access pattern, compute peaks, occupancy by register count, profiling limits, what Triton and TLX can build for GB10 |
 | [op-catalog.md](op-catalog.md) | The op classes the planner supports, their config keys, formats, kernels and verify rows, and how one is added |
 | [architecture-patterns.md](architecture-patterns.md) | Current architecture patterns (sliding-window and global attention, looped layers, softcaps, hybrid linear attention, MoE routing variants and more), their decode cost on GB10, and sparkforge's status for each; `gaps` on Inkling 2 Mini |
 | [model-history.md](model-history.md) | How Llama 3.1 8B, Qwen3-30B-A3B and Flash Next were brought in, what went wrong, and lessons for the next model |
