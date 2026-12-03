@@ -76,7 +76,7 @@ from . import timed as timed_mod
 from .files import publish_text, read_regular
 from .provenance import checkpoint_identity
 from .vllm_server import (DEFAULT_COMMAND, DEFAULT_PROFILE_COMMAND, SERVED_NAME, Failure, RegistryError, Server,
-                          ServerFailed, counter, local_addresses, reachable_on, fill, http_post, launch_processes, listening, registry,
+                          ServerFailed, counter, exposing_args, local_addresses, reachable_on, fill, http_post, launch_processes, listening, registry,
                           secret_args, served_identity)
 
 FORMAT = "sparkforge-speedbar/2"
@@ -338,6 +338,18 @@ def _launch(template: list[str], ckpt: Path, identity: str, s: Settings, log: Pa
             server.start(s.startup_timeout_s, s.startup_poll_s)
         except ServerFailed as e:
             raise _Attempt(e.summary, e.detail) from e
+        # The harness sends no key, so the server must take requests from this host only: another host
+        # reaching it could add work to a measurement under the server's own (allowed) GPU process.
+        # Checked as soon as it answers, before anything slow (the identity takes a read of the weights).
+        try:
+            addresses = (s.host_addresses or local_addresses)()
+        except Failure as e:
+            raise Stop(f"{e.summary}, so the server can't be shown to listen on loopback only") from e
+        exposed = reachable_on(s.port, addresses)
+        if exposed:
+            raise Stop(f"something answers on port {s.port} at {', '.join(exposed)}, not only on loopback, so other "
+                       "hosts could send the server work during a measurement; bind it to 127.0.0.1 (vllm serve "
+                       f"--host 127.0.0.1; docker: -p 127.0.0.1:{s.port}:{s.port}, or --network host)")
         try:
             root = served_root(url, name)
         except Unauthorized as e:
@@ -365,17 +377,6 @@ def _launch(template: list[str], ckpt: Path, identity: str, s: Settings, log: Pa
             raise Stop(f"the server sees another checkpoint at {root} (identity {seen['sha256'][:16]}, through "
                        f"--vllm-python) than this one ({identity[:16]}); a container may mount another revision "
                        "there, so nothing was measured")
-        # The harness sends no key, so the server must take requests from this host only: another host
-        # reaching it could add work to a measurement under the server's own (allowed) GPU process.
-        try:
-            addresses = (s.host_addresses or local_addresses)()
-        except Failure as e:
-            raise Stop(f"{e.summary}, so the server can't be shown to listen on loopback only") from e
-        exposed = reachable_on(s.port, addresses)
-        if exposed:
-            raise Stop(f"something answers on port {s.port} at {', '.join(exposed)}, not only on loopback, so other "
-                       "hosts could send the server work during a measurement; bind it to 127.0.0.1 (vllm serve "
-                       f"--host 127.0.0.1; docker: -p 127.0.0.1:{s.port}:{s.port}, or --network host)")
     except BaseException:
         server.stop()
         raise
@@ -595,12 +596,24 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
         raise Stop("VLLM_API_KEY is set in the environment the server would inherit, so vLLM would want it on every "
                    "request; the harness never sends a key, because it can't tell what answers on the port before "
                    "sending it. The server listens on loopback only: unset VLLM_API_KEY")
+    if s.served_root is not None and not os.path.isabs(s.served_root):
+        raise Stop(f"--vllm-root must be the absolute path the server loads (a snapshot directory), not "
+                   f"{s.served_root!r}: a Hub id names no revision, so what the server loaded can't be hashed")
+    for flag, template in (("--vllm-command", s.command), ("--vllm-profile-command", s.profile_command)):
+        bad = exposing_args(template or [])
+        if bad:
+            raise Stop(f"{flag} makes the server listen beyond loopback ({' '.join(bad)}); the harness sends no key, so "
+                       "bind it to 127.0.0.1 (--host 127.0.0.1; docker: -p 127.0.0.1:PORT:PORT, or --network host)")
     for flag, template in (("--vllm-command", s.command), ("--vllm-profile-command", s.profile_command)):
         if template is not None and not _uses_served_name(template):
             raise Stop(f"{flag} must pass {{served_name}} to vLLM (--served-model-name {{served_name}}): it is how the "
                        "harness tells the server it started from anything else on the port")
+    # The warm-up sends the fixed prompts repeated out to each context, so those are what a timed
+    # prefix must not share a cache block with, as well as the fixed prompts themselves.
+    warm = [t for f in fixed for t in f]
+    warmups = [context_prompt(warm, ctx) for ctx in s.contexts] if warm else []
     try:
-        seqs = timed_mod.plan(tokenizer, timed_texts, s.contexts, s.reps, s.steps, fixed)
+        seqs = timed_mod.plan(tokenizer, timed_texts, s.contexts, s.reps, s.steps, fixed + warmups)
     except timed_mod.TimedError as e:
         raise Stop(str(e)) from e
     prepare_judge(judge_out)
@@ -737,6 +750,10 @@ def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judg
     return bar, text
 
 
+class Published(OSError):
+    """Both files were published, but a step after that (removing the marker) failed."""
+
+
 @contextlib.contextmanager
 def _locked(*paths: Path):
     """Exclusive flock on each path, in the order given (every writer uses the same order)."""
@@ -780,6 +797,8 @@ def publish(out: Path, judge_out: Path, bar: dict, timed_text: str | None) -> No
         prepare_judge(judge_out)
         with _locked(out.with_name(f".{out.name}.lock"), judge_out / ".timed.json.lock"):
             _publish(out, judge_out, timed_path, bar, timed_text)
+    except Published:
+        raise  # the summary names the report now
     except OSError:
         # This run's report has a path of its own that no published summary names; don't leave it,
         # whether the judge directory, the locks, the summary or the tokens failed.
@@ -842,4 +861,9 @@ def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text
         if not interrupted:
             marker.unlink()  # the previous pair, which matched, is back as it was
         raise OSError(f"couldn't write {timed_path} ({e}); {out} is as it was") from e
-    marker.unlink()
+    try:
+        marker.unlink()
+    except OSError as e:
+        # Both files are in place and match: the summary names this run's report, which stays.
+        raise Published(f"published {out} and {timed_path}, but couldn't remove {marker} ({e}); the oracle refuses "
+                        "the timed.json until it is gone, so remove it by hand") from e

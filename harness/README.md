@@ -104,12 +104,13 @@ Built so far:
     path is resolved once, launched by that path, and hashed again before anything is published. Each
     launch also hashes the checkpoint at the root the server reports (its own path, or `--vllm-root`)
     through `--vllm-python`, which must therefore see the server's filesystem, in its container when it
-    has one (a Hub id is resolved from its cache, as vLLM does). It must match before any prompt is sent,
-    so a container mounting another revision, even at the host's path, can't stand in for it.
+    has one. It must match before any prompt is sent, so a container mounting another revision, even at
+    the host's path, can't stand in for it. `--vllm-root` must be an absolute path (a snapshot
+    directory): a Hub id names no revision, so the cache's default ref may not be what vLLM loaded.
   - No command (`--vllm-command`, `--vllm-profile-command`, `--vllm-python`) may carry a credential:
     an option named for one (`--api-key`, `--private-key`, `--hf-token`) or a `NAME=value` whose name
     says token, key, secret or password (`PRIVATE_KEY=...`), alone, as an option's value
-    (`--env=HF_TOKEN=...`) or as a word of a shell body passed as one argument (`sh -c "export
+    (`--env=HF_TOKEN=...`, docker's attached `-eAPI_KEY=...`) or as a word of a shell body passed as one argument (`sh -c "export
     HF_TOKEN=...; ..."`), is refused before anything runs, since other processes can read command
     lines. Credentials go through the environment, which the server inherits (`docker run -e NAME`
     without a value). Each of the three also takes `@<file>` holding its JSON, which keeps the template
@@ -118,10 +119,13 @@ Built so far:
     checked, and a key sent first would go to whatever took the port. The server listens on loopback
     only and needs none, so a `VLLM_API_KEY` in the environment the server inherits is refused before
     anything runs, and a server that answers `/v1/models` with 401 stops the run. For the same reason
-    the server must take requests from this host only: before any prompt, every launch (the profiled
-    one too) connects to the port at each of the host's own non-loopback addresses (`ip -o addr show`,
-    or `ifconfig`), and the run stops if anything answers there (`vllm serve --host 0.0.0.0`, or
-    `docker run -p PORT:PORT` without `127.0.0.1:`).
+    the server must take requests from this host only. A template that says otherwise (`--host` with
+    anything but a loopback address; after `docker`, `podman` or `nerdctl`, a published port without a
+    loopback address, or `-P`) is refused before anything runs. What a template can't show (a wrapper
+    script) is checked once the server answers `/health`, before anything else: every launch (the
+    profiled one too) connects to the port at each of the host's own non-loopback addresses (`ip -o
+    addr show`, or `ifconfig`), and the run stops if anything answers there. That leaves an exposed
+    wrapper reachable for at most one health poll after it starts listening, with no prompt sent.
   - Before any prompt goes to the port (`--vllm-port`, default 8000), the server answering there must be
     shown to be the one just started: the port must be free before the launch, and `{served_name}` is
     `--vllm-served-name` plus a suffix made for that launch, which `/v1/models` must list. So every
@@ -170,10 +174,13 @@ Built so far:
     leaves it there too. A failed publication, including one whose locks can't be taken, removes this
     run's profile report, and so does any failure before publication (a diagnostics write, the final
     checkpoint check). A FIFO or anything else not a regular file at a log, lock or `--out` path is
-    refused at once, without blocking on it. `--judge-out` must be a directory of the invoking user's
-    own, not a link to one.
+    refused at once, without blocking on it, and so is a server log that another path also names (a
+    hard link). `--judge-out` must be a directory of the invoking user's own, not a link to one. If
+    only the final removal of `.speedbar-publishing` fails, both files are published and the report
+    the summary names stays; the error says to remove the marker by hand.
   - `timed.json` names the summary it belongs to (`summary`, an absolute path), and the oracle refuses a
-    `timed.json` whose summary is missing or records another `timed_sha256`. A judge directory whose
+    `timed.json` whose summary is missing or records another `timed_sha256`, at the start and again
+    just before it publishes, so a publication during the oracle's run leaves nothing published. A judge directory whose
     `timed.json` belongs to another summary that still exists is refused, by the CLI before the run
     and by `publish`, so two summaries never share one set of tokens. A "failed" result removes the earlier `timed.json`.
   - "Using the GPU" means appearing in `nvidia-smi --query-compute-apps`, which on the DGX Spark lists

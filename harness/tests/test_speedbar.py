@@ -476,7 +476,7 @@ def test_prefixes_sharing_a_cache_block_are_refused(env):
     with pytest.raises(Stop, match="share their first 16"):
         speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=t, fixed=FIXED, judge_out=env["judge"],
                      profile=None)
-    with pytest.raises(Stop, match="fixed prompt 0"):
+    with pytest.raises(Stop, match="fixed prompt or warm-up request 0"):
         speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=texts(4), judge_out=env["judge"], profile=None,
                      fixed=[Tok()(texts(1)[0])["input_ids"][:20]])
 
@@ -1450,3 +1450,99 @@ def test_a_token_logprob_that_isnt_a_finite_number_fails_the_measurement(env, mo
     assert bar["kind"] == "failed" and len(bar["vllm"]["attempts"]) == env["s"].retries + 1
     assert all("finite number" in a for a in bar["vllm"]["attempts"]), bar["vllm"]["attempts"]
     assert not (env["judge"] / "timed.json").exists()
+
+
+# --- codex-review cycle 3 after the budget reset on PR #102 --------------------------------------
+
+def test_a_hub_id_as_the_served_root_is_refused_before_anything_runs(env, monkeypatch):
+    env["s"].served_root = "org/model"  # names no revision: the cache's default ref may not be what was loaded
+    with pytest.raises(Stop, match="--vllm-root must be the absolute path"):
+        go(env)
+    assert not env["ready"].exists() and Fake.cfg["bodies"] == []
+    # The identity read refuses a relative root too, even one that exists from where it runs.
+    monkeypatch.chdir(env["ckpt"].parent)
+    with pytest.raises(speedbar.Failure):
+        speedbar.served_identity(env["s"].python, env["ckpt"].name)
+    assert speedbar.served_identity(env["s"].python, str(env["ckpt"]))["sha256"] == checkpoint_identity(env["ckpt"])["sha256"]
+
+
+@pytest.mark.parametrize("extra", [["--host", "0.0.0.0"], ["--host=::"]])
+def test_a_template_binding_beyond_loopback_is_refused_before_launch(env, extra):
+    env["s"].command = stand_in(env["ready"], extra=extra)
+    with pytest.raises(Stop, match="listen beyond loopback"):
+        go(env)
+    assert not env["ready"].exists()
+
+
+def test_published_container_ports_must_name_loopback():
+    run = ["docker", "run", "--rm", "img", "vllm", "serve", "{checkpoint}", "--host", "0.0.0.0"]
+    assert speedbar.exposing_args(["docker", "run", "-p", "8000:8000", "img"]) == ["-p"]
+    assert speedbar.exposing_args(["podman", "run", "--publish=8000:8000", "-P", "img"]) == ["--publish=8000:8000", "-P"]
+    assert speedbar.exposing_args(["docker", "run", "-p0.0.0.0:8000:8000", "img"]) == ["-p0.0.0.0:8000:8000"]
+    assert speedbar.exposing_args(["docker", "run", "-p", "127.0.0.1:8000:8000", "--publish", "[::1]:8000:8000",
+                                   "img", "vllm", "serve", "m", "--host", "127.0.0.1"]) == []
+    assert speedbar.exposing_args(run) == ["--host"]  # inside the container's own namespace too, as written
+    # nsys's -p isn't a container port, and the default commands pass.
+    assert speedbar.exposing_args(["nsys", "profile", "-p", "range@x", "vllm", "serve", "m"]) == []
+    assert speedbar.exposing_args(speedbar.DEFAULT_COMMAND) == speedbar.exposing_args(speedbar.DEFAULT_PROFILE_COMMAND) == []
+
+
+def test_reachability_is_checked_before_the_slow_identity_read(env):
+    env["s"].host_addresses = lambda: ["127.0.0.1"]
+    with pytest.raises(Stop, match="not only on loopback"):
+        go(env)
+    assert "served_identity" not in diagnostics(env)["attempts"][0] and Fake.cfg["bodies"] == []
+
+
+def test_an_attached_docker_env_credential_is_refused(env, capsys):
+    cmd = ["docker", "run", f"-eAPI_KEY={SENTINEL}", "img", "vllm", "serve", "{checkpoint}", "{served_name}"]
+    f = env["tmp"] / "cmd.json"
+    f.write_text(json.dumps(cmd))
+    with pytest.raises(SystemExit) as e:
+        cli(env, "--vllm-command", f"@{f}", "--no-profile")
+    err = capsys.readouterr()
+    assert e.value.code == 2 and "carries a credential" in err.err and SENTINEL not in err.err + err.out
+    assert not env["judge"].exists() and not env["ready"].exists()
+    assert speedbar.secret_args(["-eHF_TOKEN=x", "-v/a:/b", "-eNCCL_DEBUG=INFO", "-e", "HF_TOKEN"]) == ["-eHF_TOKEN=x"]
+
+
+def test_a_failed_marker_removal_after_publishing_keeps_the_report_the_summary_names(env, monkeypatch):
+    real = Path.unlink
+
+    def unlink(self, *a, **kw):
+        if self.name == timed_mod.PUBLISHING:
+            raise OSError("read-only now")
+        return real(self, *a, **kw)
+    monkeypatch.setattr(Path, "unlink", unlink)
+    with pytest.raises(speedbar.Published, match="remove it by hand"):
+        go(env)
+    monkeypatch.undo()
+    bar = json.loads(env["out"].read_text())
+    report = Path(bar["profile"]["path"])
+    assert report.exists() and hashlib.sha256(report.read_bytes()).hexdigest() == bar["profile"]["sha256"]
+    timed = (env["judge"] / "timed.json").read_bytes()
+    assert bar["timed_sha256"] == hashlib.sha256(timed).hexdigest() and (env["judge"] / timed_mod.PUBLISHING).exists()
+
+
+def test_a_hard_linked_server_log_is_refused_and_the_other_file_left_alone(env):
+    env["judge"].mkdir(mode=0o700)
+    other = env["tmp"] / "service.conf"
+    other.write_text("setting = 1\n")
+    other.chmod(0o644)
+    os.link(other, env["judge"] / "vllm-attempt1.log")
+    with pytest.raises(OSError, match="links"):
+        go(env)
+    assert other.read_text() == "setting = 1\n" and oct(other.stat().st_mode & 0o777) == "0o644"
+    assert not env["ready"].exists()
+
+
+def test_a_timed_prefix_matching_the_repeated_warm_up_block_is_refused(env):
+    # The warm-up repeats the fixed prompt [1, 5, 6, 7, 8] out to each context, so its first block is
+    # 1 5 6 7 8 1 5 6 7 8 1 5 6 7 8 1; that block is cached before the first timed prefix arrives.
+    block = " ".join(["5 6 7 8 1"] * 3)
+    env["s"].contexts = [20, 24]  # contexts of a full block or more
+    bad = [block + " " + " ".join(str(9000 + j) for j in range(30))] + texts(3)
+    with pytest.raises(Stop, match="warm-up request"):
+        speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=bad, fixed=FIXED, judge_out=env["judge"],
+                     profile=None)
+    assert not env["ready"].exists()

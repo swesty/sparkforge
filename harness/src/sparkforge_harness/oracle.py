@@ -785,6 +785,34 @@ IDLE_POLL_S = 5
 OVERLAP_RETRIES = 3
 
 
+def _timed_generation(timed: Path, identity_sha: str) -> tuple[bytes, dict]:
+    """The bytes and parsed content of speedbar's timed.json, checked: no publication in transit beside
+    it, for this checkpoint, and exactly the generation its summary names. Raises OracleError."""
+    try:
+        if (Path(timed).parent / timed_mod.PUBLISHING).exists():
+            raise OracleError(f"{timed} sits beside {timed_mod.PUBLISHING}: a speedbar run was stopped while it "
+                              "replaced speedbar.json and timed.json, so the two may be from different runs; "
+                              "rerun speedbar")
+        timed_bytes = read_regular(Path(timed))
+        timed_doc = timed_mod.validate(json.loads(timed_bytes), identity_sha)
+        # The summary it belongs to must name exactly these bytes, or the two are from different
+        # runs (another run published other tokens to the same judge directory, say).
+        summary = timed_doc.get("summary")
+        if summary is None:
+            raise OracleError(f"{timed} names no speedbar summary, so it can't be shown to go with one; use the "
+                              "timed.json speedbar published")
+        try:
+            sb = json.loads(read_regular(Path(summary)))
+        except (OSError, ValueError) as e:
+            raise OracleError(f"{timed} belongs to {summary}, which can't be read ({e}); rerun speedbar") from e
+        if not isinstance(sb, dict) or sb.get("timed_sha256") != hashlib.sha256(timed_bytes).hexdigest():
+            raise OracleError(f"{timed} isn't the generation {summary} names (its timed_sha256 differs), so the "
+                              "two are from different runs; rerun speedbar")
+    except (OSError, ValueError, timed_mod.TimedError) as e:
+        raise OracleError(f"{timed} can't be used as the timed sequences: {e}") from e
+    return timed_bytes, timed_doc
+
+
 def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow_remote_code: bool = False,
         max_tokens: int = 512, device: str = "auto", timed: Path | None = None) -> dict:
     """Records the reference and the floor for one checkpoint: the fixed set into `out`, the
@@ -828,28 +856,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
     identity = checkpoint_identity(ckpt)
     timed_doc, timed_bytes = None, None
     if timed is not None:
-        try:
-            if (Path(timed).parent / timed_mod.PUBLISHING).exists():
-                raise OracleError(f"{timed} sits beside {timed_mod.PUBLISHING}: a speedbar run was stopped while it "
-                                  "replaced speedbar.json and timed.json, so the two may be from different runs; "
-                                  "rerun speedbar")
-            timed_bytes = read_regular(Path(timed))
-            timed_doc = timed_mod.validate(json.loads(timed_bytes), identity["sha256"])
-            # The summary it belongs to must name exactly these bytes, or the two are from different
-            # runs (another run published other tokens to the same judge directory, say).
-            summary = timed_doc.get("summary")
-            if summary is None:
-                raise OracleError(f"{timed} names no speedbar summary, so it can't be shown to go with one; use the "
-                                  "timed.json speedbar published")
-            try:
-                sb = json.loads(read_regular(Path(summary)))
-            except (OSError, ValueError) as e:
-                raise OracleError(f"{timed} belongs to {summary}, which can't be read ({e}); rerun speedbar") from e
-            if not isinstance(sb, dict) or sb.get("timed_sha256") != hashlib.sha256(timed_bytes).hexdigest():
-                raise OracleError(f"{timed} isn't the generation {summary} names (its timed_sha256 differs), so the "
-                                  "two are from different runs; rerun speedbar")
-        except (OSError, ValueError, timed_mod.TimedError) as e:
-            raise OracleError(f"{timed} can't be used as the timed sequences: {e}") from e
+        timed_bytes, timed_doc = _timed_generation(Path(timed), identity["sha256"])
     staged = {}
     try:
         so = staged["out"] = stage(out)
@@ -908,6 +915,11 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
         if checkpoint_identity(ckpt) != identity:
             raise OracleError(f"{ckpt} changed during the run (its identity before loading differs from its identity "
                               "now), so the references can't be tied to one checkpoint; nothing was published")
+        # The references are for the generation read at the start; another speedbar publication since
+        # (to the same summary and judge directory) would leave them for tokens nothing names any more.
+        if timed is not None and _timed_generation(Path(timed), identity["sha256"])[0] != timed_bytes:
+            raise OracleError(f"{timed} was replaced by another speedbar publication while the oracle ran, so the "
+                              "references are for tokens its summary no longer names; nothing was published")
         meta = {
             "format": FORMAT,
             "run": uuid.uuid4().hex,  # the same in both manifests, so a mismatched pair is detectable

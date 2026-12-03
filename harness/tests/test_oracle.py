@@ -1289,3 +1289,26 @@ def test_a_timed_json_its_summary_doesnt_name_is_refused(tmp_path):
     with pytest.raises(OracleError, match="can't be read"):
         run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=timed)
     assert not (tmp_path / "oracle").exists()
+
+
+def test_a_speedbar_publication_while_the_oracle_runs_publishes_nothing(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    rc, timed = speedbar_cli(model, tmp_path)
+    summary = tmp_path / "speedbar.json"
+    real = oracle._references
+
+    def republished(*a, **k):  # generation B lands in the same summary and judge directory meanwhile
+        doc = json.loads(timed.read_text())
+        doc["sequences"][0]["last"] += 1
+        text = json.dumps(doc) + "\n"
+        timed.write_text(text)
+        bar = json.loads(summary.read_text())
+        bar["timed_sha256"] = hashlib.sha256(text.encode()).hexdigest()
+        summary.write_text(json.dumps(bar))
+        return real(*a, **k)
+    monkeypatch.setattr(oracle, "_references", republished)
+    out, judge = tmp_path / "oracle", tmp_path / "judge"
+    with pytest.raises(OracleError, match="replaced by another speedbar publication"):
+        run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=32, timed=timed)
+    assert not out.exists() and not judge.exists()

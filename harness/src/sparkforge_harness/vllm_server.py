@@ -123,7 +123,10 @@ def secret_args(argv: list[str]) -> list[str]:
     def carries(word: str) -> bool:
         if word.startswith("-"):
             option, _, value = word.lstrip("-").partition("=")
-            return _names_secret(option) or assigns_secret(value)  # --hf-token=..., --env=HF_TOKEN=...
+            if _names_secret(option) or assigns_secret(value):  # --hf-token=..., --env=HF_TOKEN=...
+                return True
+            # A short option with its value attached: docker's -eAPI_KEY=...
+            return not word.startswith("--") and len(word) > 2 and assigns_secret(word[2:])
         return assigns_secret(word)
 
     def words(text: str) -> list[str]:
@@ -131,6 +134,43 @@ def secret_args(argv: list[str]) -> list[str]:
         return [w.strip("'\"") for w in re.split(r"[\s;&|()<>`]+", text) if w.strip("'\"")]
 
     return [arg for arg in argv if carries(arg) or (re.search(r"[\s;&|]", arg) and any(map(carries, words(arg))))]
+
+
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+CONTAINER_TOOLS = {"docker", "podman", "nerdctl"}
+
+
+def exposing_args(argv: list[str]) -> list[str]:
+    """The arguments of a launch template that make the server listen beyond loopback, as far as the
+    template shows: `--host` with anything but a loopback address, and, after a container tool, a
+    published port without a loopback address (`-p 8000:8000`, `--publish=8000:8000`, `-P`). A
+    wrapper script can still do either; the reachability check after startup covers that."""
+    out = []
+    container = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        nxt = argv[i + 1] if i + 1 < len(argv) else ""
+        if os.path.basename(a) in CONTAINER_TOOLS:
+            container = True
+        if a == "--host" and nxt not in LOOPBACK_HOSTS:
+            out.append(a)
+        elif a.startswith("--host=") and a.split("=", 1)[1] not in LOOPBACK_HOSTS:
+            out.append(a)
+        elif container:
+            spec = None
+            if a in ("-P", "--publish-all"):
+                out.append(a)
+            elif a in ("-p", "--publish"):
+                spec = nxt
+            elif a.startswith("--publish="):
+                spec = a.split("=", 1)[1]
+            elif a.startswith("-p") and not a.startswith("--") and len(a) > 2:
+                spec = a[2:]
+            if spec is not None and not any(spec.startswith(h + ":") for h in LOOPBACK_HOSTS):
+                out.append(a)
+        i += 1
+    return out
 
 
 def local_addresses() -> list[str]:
@@ -176,9 +216,8 @@ def reachable_on(port: int, addresses: list[str], timeout: float = 1.0) -> list[
 IDENTITY_DRIVER = """
 import os as _os, sys as _sys, json as _json
 _root = _sys.argv[1]
-if not _os.path.isabs(_root):  # a Hub id, which vLLM resolved from its cache the same way
-    from huggingface_hub import snapshot_download
-    _root = snapshot_download(_root, local_files_only=True)
+if not _os.path.isabs(_root):  # a Hub id names no revision; refused before this runs (see speedbar.run)
+    raise SystemExit("the server's root must be an absolute path, not a Hub id")
 print("SPARKFORGE-IDENTITY " + _json.dumps({"path": _root, "sha256": checkpoint_identity(Path(_root))["sha256"]}))
 """
 
@@ -322,8 +361,11 @@ class Server:
         fd = os.open(self.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
                      0o600)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 raise OSError(f"{self.log} isn't a regular file; remove it first")
+            if st.st_nlink != 1:  # another path names the same file, which the chmod and the log would change
+                raise OSError(f"{self.log} has {st.st_nlink} links (another path names the same file); remove it first")
             os.set_blocking(fd, True)
             os.fchmod(fd, 0o600)
             try:

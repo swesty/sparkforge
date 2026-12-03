@@ -63,7 +63,9 @@ def shared_start(a: list[int], b: list[int]) -> int:
 
 
 def check_distinct(prefixes: list[tuple[str, list[int]]], fixed: list[list[int]]) -> None:
-    """Refuses two prefixes, or a prefix and a fixed prompt, that share their first BLOCK tokens."""
+    """Refuses two prefixes, or a prefix and a fixed prompt or warm-up request, that share their first
+    BLOCK tokens. vLLM's prefix cache chains blocks, so a prefix whose first block differs from every
+    other request's can't reuse any of their blocks."""
     for i, (name, p) in enumerate(prefixes):
         for other, q in prefixes[i + 1:]:
             if shared_start(p, q) >= BLOCK:
@@ -71,8 +73,9 @@ def check_distinct(prefixes: list[tuple[str, list[int]]], fixed: list[list[int]]
                                  "prefix cache would reuse one's prefill for the other; give each its own text")
         for f, q in enumerate(fixed):
             if shared_start(p, q) >= BLOCK:
-                raise TimedError(f"timed prefix {name} shares its first {BLOCK} or more tokens with fixed prompt {f}, "
-                                 "which agents can read; make it differ within its first tokens")
+                raise TimedError(f"timed prefix {name} shares its first {BLOCK} or more tokens with fixed prompt or "
+                                 f"warm-up request {f} (agents can read the fixed prompts, and the warm-up would "
+                                 "leave that block cached); make it differ within its first tokens")
 
 
 def plan(tokenizer, texts: list[str], contexts: list[int], reps: int, steps: int,
