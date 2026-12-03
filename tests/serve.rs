@@ -184,6 +184,9 @@ fn logprob_is_one_log_softmax_and_null_when_not_finite() {
     // log-softmax alone would come out finite (-ln 2 here).
     assert_eq!(logprob(&[0.0, f32::NEG_INFINITY, 0.0], 2), None);
     assert_eq!(logprob(&[0.0, f32::INFINITY, 0.0], 2), None);
+    // A token that is not an index of the logits is None, not a panic.
+    assert_eq!(logprob(&[0.0], 1), None);
+    assert_eq!(logprob(&[], 0), None);
     // serde_json writes the missing value as null.
     let answers = run(Constant { logits: vec![0.0, f32::NAN, 0.0], ..Constant::default() }, &[r#"{"prefill": [1], "expect": 2}"#]);
     assert!(answers[0]["logprob"].is_null() && answers[0]["expect"] == 2, "{}", answers[0]);
@@ -488,4 +491,55 @@ fn a_null_operation_still_counts_as_a_second_operation() {
     }
     // None of them moved the sequence: the decode still consumes position 2.
     assert_eq!(answers[4]["position"], 3, "{}", answers[4]);
+}
+
+/// Hands out `chunks` one per `fill_buf`, and fails once with `Interrupted` before chunk `interrupt_at`.
+struct InterruptedOnce {
+    chunks: Vec<Vec<u8>>,
+    next: usize,
+    offset: usize,
+    interrupt_at: usize,
+    interrupted: bool,
+}
+
+impl Read for InterruptedOnce {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = {
+            let src = self.fill_buf()?;
+            let n = src.len().min(buf.len());
+            buf[..n].copy_from_slice(&src[..n]);
+            n
+        };
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for InterruptedOnce {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.next == self.interrupt_at && self.offset == 0 && !self.interrupted {
+            self.interrupted = true;
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        }
+        Ok(self.chunks.get(self.next).map_or(&[], |c| &c[self.offset..]))
+    }
+    fn consume(&mut self, n: usize) {
+        self.offset += n;
+        if self.next < self.chunks.len() && self.offset == self.chunks[self.next].len() {
+            self.next += 1;
+            self.offset = 0;
+        }
+    }
+}
+
+#[test]
+fn a_read_interrupted_mid_line_is_retried_and_the_line_answered_once() {
+    // The decode line arrives in two halves with an interrupted read between them.
+    let chunks = [&b"{\"prefill\": [1, 2]}\n"[..], b"{\"deco", b"de\": 4}\n"].map(|c| c.to_vec()).to_vec();
+    let input = InterruptedOnce { chunks, next: 0, offset: 0, interrupt_at: 2, interrupted: false };
+    let mut out = vec![];
+    serve(Constant::new(16), input, &mut out).unwrap();
+    let answers: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert_eq!(answers[1]["position"], 3, "{}", answers[1]);
 }

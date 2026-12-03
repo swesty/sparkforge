@@ -125,10 +125,11 @@ pub enum Answer {
     Error { error: String },
 }
 
-/// log P(`token`) under `logits`: one log-softmax in f64. `None` when any logit is not finite (an
-/// infinite or NaN logit elsewhere in the vocabulary would otherwise go unseen), or the result is not.
+/// log P(`token`) under `logits`: one log-softmax in f64. `None` when `token` is not an index of
+/// `logits`, when any logit is not finite (an infinite or NaN logit elsewhere in the vocabulary would
+/// otherwise go unseen), or when the result is not.
 pub fn logprob(logits: &[f32], token: usize) -> Option<f64> {
-    if !logits.iter().all(|x| x.is_finite()) {
+    if token >= logits.len() || !logits.iter().all(|x| x.is_finite()) {
         return None;
     }
     let max = logits.iter().fold(f64::NEG_INFINITY, |a, &x| a.max(f64::from(x)));
@@ -271,7 +272,13 @@ fn read_frame(input: &mut impl BufRead, buf: &mut Vec<u8>, limit: usize) -> std:
     buf.clear();
     let (mut any, mut over) = (false, false);
     loop {
-        let available = input.fill_buf()?;
+        // A read interrupted by a signal is retried, as `BufRead::read_until` does; the bytes kept so
+        // far and the framing state stay as they are.
+        let available = match input.fill_buf() {
+            Ok(available) => available,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if available.is_empty() {
             return Ok(if over { Frame::TooLong } else if any { Frame::Line } else { Frame::Eof });
         }
