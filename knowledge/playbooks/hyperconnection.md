@@ -203,13 +203,12 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
    unchanged. For the HC over-floor figure in all three views (start to end, charge, windows), run
    probes:SHA-1027-hc-over-floor-main/hc_over_floor.py on a PDL trace and a `--no-pdl` trace of the same build. Those
    figures describe a trace; they do not predict a change's gain under PDL. For that, compare the 4K step time of the
-   base and the change in counterbalanced interleaved runs ([../README.md](../README.md), "Reading the numbers").
-   probes:SHA-948-pdl/run-pdl-ab.sh runs its configurations one after another, each in a block, and `REPEAT` adds
-   one base run at the end. To interleave, list the same two builds under distinct names in the counterbalanced
-   order, for example
-   `CONFIGS="b1:<base> c1:<change> c2:<change> b2:<base> b3:<base> c3:<change> c4:<change> b4:<base>" POINTS=4096 REPEAT=`
-   (each `<…>` is that configuration's `checkout:build dir:extra args`), and pair the runs b1–c1, c2–b2, b3–c3,
-   c4–b4.
+   base and the change in randomized paired runs ([../README.md](../README.md), "Reading the numbers").
+   probes:SHA-948-pdl/run-pdl-ab.sh runs its configurations one after another in the order listed, and `REPEAT` adds
+   one base run at the end. probes:SHA-1043-paired-random/paired.py prints a seeded random order of the two builds
+   under distinct names (`paired.py order --seed <n> --pairs 6 --base <…> --change <…> --out order.json`, each `<…>`
+   being `checkout:build dir:extra args`); run it with that `CONFIGS`, `POINTS=4096 REPEAT=`, then
+   `paired.py judge` reads the saved runs and applies the rule.
    A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user before every stop.
 4. Check greedy tokens against the same build, not across builds, when the change reorders a reduction.
 5. For stalls and bytes, Nsight Compute on `verify`'s launch, as root, cold L2 (exact command in
