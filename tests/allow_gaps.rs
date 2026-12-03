@@ -204,7 +204,7 @@ fn one_gap_left_passes_the_real_verifier_on_gb10() {
     let g = codegen::generate(&p);
     let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
     let rows = verify::run(&p, &g, &e, &verify::Opts { bench: false, seed: 0x5eed, cuda_include: "/usr/local/cuda/include".into() }).unwrap();
-    let failed: Vec<_> = rows.iter().filter(|r| !(r.err < verify::TOL)).map(|r| format!("{} {} {}", r.kernel, r.case, r.err)).collect();
+    let failed: Vec<_> = rows.iter().filter(|r| r.err.is_nan() || r.err >= verify::TOL).map(|r| format!("{} {} {}", r.kernel, r.case, r.err)).collect();
     assert!(failed.is_empty(), "{failed:?}");
     assert!(rows.iter().any(|r| r.kernel.starts_with("rope")), "{:?}", rows.iter().map(|r| &r.kernel).collect::<Vec<_>>());
     let j = serde_json::to_value(verify_report(&rows, verify::TOL, Env::default(), a.skipped.iter().map(Into::into).collect())).unwrap();
