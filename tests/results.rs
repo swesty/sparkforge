@@ -7,6 +7,8 @@ use sparkforge::results::{cuda_version, median, refuse_input, verify_report, wri
 use sparkforge::{codegen, config::ModelSpec, plan, target::GB10};
 use std::collections::BTreeSet;
 
+mod common;
+
 const TOL: f64 = 1.0 / 64.0;
 
 fn row(kernel: &str, err: f64, us: Option<f64>, gbs: Option<f64>) -> Row {
@@ -118,8 +120,7 @@ fn the_bench_check_is_skipped_passed_or_failed() {
 fn a_failed_report_write_keeps_the_previous_report() {
     // A write that fails partway leaves the previous report byte for byte and no temporary file
     // (codex-review fp:59150419d08d); a successful one replaces it.
-    let dir = std::env::temp_dir().join(format!("sparkforge-results-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::dir("results");
     let path = dir.join("verify.json");
     std::fs::write(&path, "previous report\n").unwrap();
     let err = write_atomic(&path, &[], b"new report that does not fit\n", |f, b| {
@@ -149,8 +150,7 @@ fn overlapping_report_writes_do_not_delete_each_others_files() {
     // A second write to the same destination while the first is still writing uses its own
     // temporary file, so both finish and the destination holds one complete report (codex-review
     // fp:07c8f83a5b91). The last rename wins.
-    let dir = std::env::temp_dir().join(format!("sparkforge-overlap-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::dir("overlap");
     let path = dir.join("bench.json");
     write_atomic(&path, &[], b"outer\n", |f, b| {
         use std::io::Write;
@@ -169,8 +169,7 @@ fn a_refreshed_report_keeps_its_permissions_and_is_private_while_written() {
     // 0600 while it is written (codex-review fp:c5d239865409). A new report is 0600.
     use std::os::unix::fs::PermissionsExt;
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    let dir = std::env::temp_dir().join(format!("sparkforge-perms-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::dir("perms");
     let path = dir.join("verify.json");
     write_atomic(&path, &[], b"{}\n", |f, b| {
         use std::io::Write;
@@ -193,7 +192,7 @@ fn a_report_path_naming_an_input_is_refused() {
     // (codex-review fp:9a0be9d4c215): the same path however spelled, a symlink or hard link to an
     // input, and a file inside an input directory (the checkpoint) are refused; a new path or an
     // unrelated file is not.
-    let dir = std::env::temp_dir().join(format!("sparkforge-inputs-{}", std::process::id()));
+    let dir = common::dir("inputs");
     let ck = dir.join("ckpt");
     std::fs::create_dir_all(&ck).unwrap();
     let config = dir.join("config.json");
@@ -219,8 +218,7 @@ fn a_report_name_at_the_file_system_limit_still_writes() {
     // The temporary name does not embed the destination's, so a 255-byte report name (the limit
     // on ext4 and APFS) writes instead of failing with ENAMETOOLONG after the run (codex-review
     // fp:db9e4a2e28d0).
-    let dir = std::env::temp_dir().join(format!("sparkforge-longname-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::dir("longname");
     let path = dir.join(format!("{}.json", "r".repeat(250)));
     write_json(&path, &[], &json!({"passed": true})).unwrap();
     write_json(&path, &[], &json!({"passed": false})).unwrap();
@@ -250,7 +248,7 @@ fn a_report_inside_a_checkpoint_can_be_refreshed() {
     // Only the files the loader reads are inputs, so a report written into the checkpoint
     // directory does not block the same command on its next run (codex-review fp:7b04b9f7c24b);
     // the config, the index and a shard, and their aliases, are still refused.
-    let dir = std::env::temp_dir().join(format!("sparkforge-ckreport-{}", std::process::id()));
+    let dir = common::dir("ckreport");
     let ck = dir.join("ckpt");
     std::fs::create_dir_all(&ck).unwrap();
     for f in ["config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors"] {
@@ -276,7 +274,7 @@ fn a_report_lands_in_the_directory_it_was_opened_in() {
     // directory opened first. Pointing it at the checkpoint before the write is refused just
     // before the rename, and leaves no temporary file there. A new report is invisible until the
     // rename.
-    let dir = std::env::temp_dir().join(format!("sparkforge-retarget-{}", std::process::id()));
+    let dir = common::dir("retarget");
     let (ck, scratch, reports) = (dir.join("ckpt"), dir.join("scratch"), dir.join("reports"));
     std::fs::create_dir_all(&ck).unwrap();
     std::fs::create_dir_all(&scratch).unwrap();
@@ -306,8 +304,7 @@ fn a_report_lands_in_the_directory_it_was_opened_in() {
 fn a_report_path_naming_a_directory_is_refused() {
     // `report.json/` names a directory, so it fails and leaves an existing report.json byte for
     // byte instead of replacing it (codex-review fp:d79ab4c30f5a).
-    let dir = std::env::temp_dir().join(format!("sparkforge-slash-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::dir("slash");
     let path = dir.join("report.json");
     std::fs::write(&path, "previous report\n").unwrap();
     for spelling in ["report.json/", "report.json/."] {
@@ -325,8 +322,7 @@ fn a_report_cannot_replace_another_writes_temporary_file() {
     // A report named like a temporary file, in any ASCII case, is refused, so it cannot replace
     // a write in progress (codex-review fp:1915f895c39d, fp:87969b6b029b). If the temporary file
     // is replaced anyway, the write fails, leaves the previous report and keeps the replacement.
-    let dir = std::env::temp_dir().join(format!("sparkforge-staged-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::dir("staged");
     for name in [".sparkforge-1-0.tmp", ".SPARKFORGE-1-0.TMP"] {
         let err = write_json(&dir.join(name), &[], &json!({"passed": true})).unwrap_err();
         assert!(format!("{err:#}").contains("reserved for temporary files"), "{err:#}");
@@ -355,8 +351,7 @@ fn a_report_cannot_add_a_file_the_loader_reads_to_a_checkpoint() {
     // A new report named like a shard or config inside the checkpoint would be read as an input
     // by the next run, so it is refused before the run and at publication, and nothing is created
     // (codex-review fp:07d05e8470a4). An ordinary report there stays refreshable.
-    let ck = std::env::temp_dir().join(format!("sparkforge-newshard-{}", std::process::id()));
-    std::fs::create_dir_all(&ck).unwrap();
+    let ck = common::dir("newshard");
     std::fs::write(ck.join("model.safetensors"), "weights").unwrap();
     for name in ["run.safetensors", "run.safetensors.index.json"] {
         let dest = ck.join(name);
@@ -379,8 +374,7 @@ fn a_report_cannot_add_a_file_the_loader_reads_to_a_checkpoint() {
 fn a_destination_that_cannot_be_looked_up_is_an_error_not_a_pass() {
     // A lookup error other than "does not exist" (here ELOOP, from a symlink to itself) fails the
     // write instead of skipping the input check (codex-review fp:7b1f32abdc6f).
-    let dir = std::env::temp_dir().join(format!("sparkforge-lookup-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::dir("lookup");
     let path = dir.join("loop.json");
     std::os::unix::fs::symlink("loop.json", &path).unwrap();
     assert!(refuse_input(&path, &[]).is_err());
@@ -396,8 +390,7 @@ fn a_destination_that_cannot_be_looked_up_is_an_error_not_a_pass() {
 fn a_failed_write_keeps_a_staging_file_another_process_put_there() {
     // If the staging entry is replaced and the write then fails, cleanup leaves the replacement
     // and the previous report alone (codex-review fp:79fb715454e0).
-    let dir = std::env::temp_dir().join(format!("sparkforge-cleanup-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::dir("cleanup");
     let path = dir.join("bench.json");
     std::fs::write(&path, "previous report\n").unwrap();
     let mut tmp = None;
@@ -419,8 +412,7 @@ fn a_report_name_over_the_file_system_limit_fails_and_leaves_nothing() {
     // A 256-byte name (one over the ext4 and APFS limit) fails, and the temporary file created
     // before the report's name was looked up is removed, so each retry leaves the directory as it
     // was (codex-review fp:284fed63d467).
-    let dir = std::env::temp_dir().join(format!("sparkforge-overlong-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::dir("overlong");
     std::fs::write(dir.join("previous.json"), "kept\n").unwrap();
     let path = dir.join(format!("{}.json", "r".repeat(251)));
     for _ in 0..2 {

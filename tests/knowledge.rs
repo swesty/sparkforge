@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+mod common;
+
 use serde_json::Value;
 use sparkforge::target::{Target, GB10};
 
@@ -291,7 +293,7 @@ fn a_file_without_a_header_fails_naming_the_file() {
 #[cfg(unix)]
 #[test]
 fn a_symlink_in_the_pack_fails_even_when_its_target_has_a_header() {
-    let dir = std::env::temp_dir().join(format!("sparkforge-knowledge-link-{}", std::process::id()));
+    let dir = common::dir("knowledge-link");
     let pack = dir.join("knowledge/playbooks");
     std::fs::create_dir_all(&pack).unwrap();
     let outside = dir.join("notes.md");
@@ -307,7 +309,7 @@ fn a_symlink_in_the_pack_fails_even_when_its_target_has_a_header() {
 #[cfg(unix)]
 #[test]
 fn a_pack_root_that_is_a_symlink_fails_naming_the_root() {
-    let dir = std::env::temp_dir().join(format!("sparkforge-knowledge-root-{}", std::process::id()));
+    let dir = common::dir("knowledge-root");
     let elsewhere = dir.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::fs::write(elsewhere.join("gb10.md"), GOOD_HEADER).unwrap();
