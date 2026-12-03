@@ -123,8 +123,9 @@ of its own changes.** The fastest FlashInfer SM12x kernels are gated to compute 
 - **Can `moe_mixed_down` stream its weights during `moe_mixed_gate_up`?** Decision experiment (from
   probes:SHA-941-hc-down/README.md): in `moe_mixed_gate_up`, call `pdl_launch_dependents()` after its `pdl_wait()`, so
   its dependents start only once the router has finished; `moe_mixed_down` can then read `ids` and `prefetch_l2` its
-  experts' down tiles and the shared rows before its own wait. Compare the MoE window and the 4K step against a
-  same-session base.
+  experts' down tiles and the shared rows before its own wait. Time the 4K step against base runs interleaved in the
+  same session; the step decides, by the paired rule in [../README.md](../README.md) ("Reading the numbers"). Rank
+  the MoE window as well, to see where the time moved.
 - **How much do registers and wave tails cost?** Decision experiment (SHA-804): bring gate/up to 64 registers or fewer
   and size both grids to whole waves on 48 SMs (or persistent CTAs), one change at a time, in the graph. Done at 90% of
   262.6 GB/s.

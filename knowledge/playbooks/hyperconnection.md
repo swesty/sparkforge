@@ -63,9 +63,10 @@ and probes:runs/2026-12-01-SHA-915-nsys-node-4096, computed by probes:SHA-1027-h
   hidden behind the previous kernel gains nothing while the step's critical path stays the same (item 5 under "What
   the measurements say": about 2 µs faster in `verify`, 4K step unchanged). The windows' 3.53 ms also includes the MoE
   and DeltaNet kernels' own excess, which a faster HC kernel has not been shown to recover. Under PDL, size an HC
-  change by the 4K step time alone: repeated same-session PDL runs of the base and of the isolated change, counting a
-  gain only if it exceeds the base's run-to-run spread (0.15 ms in item 5). A change that removes HC bytes lowers the
-  floor itself by the bytes removed / 262.6 GB/s, which is larger (see "Fewer HC bytes?").
+  change by the 4K step time alone: base and change runs interleaved in one session and judged on their paired
+  differences ([../README.md](../README.md), "Reading the numbers"). Item 5's 0.15 ms is two base runs either side of
+  one change run (A-B-A): a drift check with one pair, not a paired measurement. A change that removes HC bytes
+  lowers the floor itself by the bytes removed / 262.6 GB/s, which is larger (see "Fewer HC bytes?").
 
 The two kernels cannot be one without a grid-wide barrier: every up output needs every down output (code:
 `openspec/changes/archive/2026-11-28-add-hyperconnection/design.md`, decision 1).
@@ -176,9 +177,10 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
 - **Does the pre-pass plus PDL design (28.15 µs in the prototype) shorten the MoE window in the graph?** The one-row
   change did not, because the window's time did not move. Decision experiment: first run SHA-941's `moe_mixed_down`
   prefetch test ([moe-grouped-gemv.md](moe-grouped-gemv.md), open questions), since the window's loss may be on the
-  MoE side; then build the pre-pass plus one-row GEMV and compare the `moe_mixed_down > gemv_hc_down_inject >
-  gemv_hc_up` window and the 4K step against a same-session base. Adopt only if the window falls by more than its
-  run-to-run spread.
+  MoE side; then build the pre-pass plus one-row GEMV and time the 4K PDL step against base runs interleaved in
+  the same session. Adopt only if the step gains by the paired rule in [../README.md](../README.md) ("Reading the
+  numbers"). Rank the `moe_mixed_down > gemv_hc_down_inject > gemv_hc_up` window too, to see where a gain or loss
+  lands; the window does not decide adoption, since a faster HC down can leave it unchanged while the step gains.
 - **Fewer HC bytes?** The bytes are a larger lever than the excess over the floor. That excess is 1.08 ms on main
   without overlap (measured); under PDL no HC-only excess is measured, and the 0.29 ms charge is an attribution
   (see "The limit"). 4-bit weights with scales (4.5 bits per
@@ -201,7 +203,12 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
    unchanged. For the HC over-floor figure in all three views (start to end, charge, windows), run
    probes:SHA-1027-hc-over-floor-main/hc_over_floor.py on a PDL trace and a `--no-pdl` trace of the same build. Those
    figures describe a trace; they do not predict a change's gain under PDL. For that, compare the 4K step time of the
-   base and the change over repeated runs in one session. A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user before every stop.
+   base and the change in interleaved runs ([../README.md](../README.md), "Reading the numbers").
+   probes:SHA-948-pdl/run-pdl-ab.sh runs its configurations one after another, each in a block, and `REPEAT` adds
+   one base run at the end. To interleave, list the same two builds under distinct names, for example
+   `CONFIGS="b1:<base> c1:<change> b2:<base> c2:<change> b3:<base> c3:<change> b4:<base>" POINTS=4096 REPEAT=`
+   (each `<…>` is that configuration's `checkout:build dir:extra args`).
+   A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user before every stop.
 4. Check greedy tokens against the same build, not across builds, when the change reorders a reduction.
 5. For stalls and bytes, Nsight Compute on `verify`'s launch, as root, cold L2 (exact command in
    probes:SHA-941-hc-down/README.md, ncu section).
