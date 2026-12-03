@@ -835,6 +835,19 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
                                   "rerun speedbar")
             timed_bytes = read_regular(Path(timed))
             timed_doc = timed_mod.validate(json.loads(timed_bytes), identity["sha256"])
+            # The summary it belongs to must name exactly these bytes, or the two are from different
+            # runs (another run published other tokens to the same judge directory, say).
+            summary = timed_doc.get("summary")
+            if summary is None:
+                raise OracleError(f"{timed} names no speedbar summary, so it can't be shown to go with one; use the "
+                                  "timed.json speedbar published")
+            try:
+                sb = json.loads(read_regular(Path(summary)))
+            except (OSError, ValueError) as e:
+                raise OracleError(f"{timed} belongs to {summary}, which can't be read ({e}); rerun speedbar") from e
+            if not isinstance(sb, dict) or sb.get("timed_sha256") != hashlib.sha256(timed_bytes).hexdigest():
+                raise OracleError(f"{timed} isn't the generation {summary} names (its timed_sha256 differs), so the "
+                                  "two are from different runs; rerun speedbar")
         except (OSError, ValueError, timed_mod.TimedError) as e:
             raise OracleError(f"{timed} can't be used as the timed sequences: {e}") from e
     staged = {}

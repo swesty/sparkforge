@@ -1264,3 +1264,28 @@ def test_the_oracle_refuses_tokens_a_stopped_speedbar_publication_left(tmp_path,
     with pytest.raises(OracleError, match="stopped while it replaced"):
         run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=timed)
     assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+def test_a_timed_json_its_summary_doesnt_name_is_refused(tmp_path):
+    # Another run published other tokens to the judge directory, or the summary was replaced: the
+    # summary timed.json names must record exactly its bytes.
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    rc, timed = speedbar_cli(model, tmp_path)
+    summary = tmp_path / "speedbar.json"
+    assert rc == 0 and json.loads(timed.read_text())["summary"] == str(summary.resolve())
+    bar = json.loads(summary.read_text())
+    bar["timed_sha256"] = "0" * 64
+    summary.write_text(json.dumps(bar))
+    with pytest.raises(OracleError, match="isn't the generation"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=timed)
+    doc = json.loads(timed.read_text())
+    del doc["summary"]
+    bare = tmp_path / "judge-speedbar" / "bare.json"
+    bare.write_text(json.dumps(doc))
+    with pytest.raises(OracleError, match="names no speedbar summary"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=bare)
+    summary.unlink()
+    with pytest.raises(OracleError, match="can't be read"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=timed)
+    assert not (tmp_path / "oracle").exists()

@@ -24,6 +24,8 @@ timed.json (judge-only):
     why_source           (held_out_text) why vLLM didn't supply them
     sequences            [{"ctx", "rep", "prefix", "positions", "consumed", "last", "timing"}], where
                          timing is vLLM's chunk times for the sequence, or null
+    summary              the absolute path of the speedbar.json this file belongs to, whose
+                         timed_sha256 is this file's sha256 (added by `speedbar.publish`)
 """
 from __future__ import annotations
 
@@ -120,6 +122,8 @@ def validate(obj, identity: str | None = None) -> dict:
         raise TimedError("steps must be a positive integer")
     if obj.get("source") not in ("vllm", "held_out_text"):
         raise TimedError("source must be \"vllm\" or \"held_out_text\"")
+    if "summary" in obj and not (isinstance(obj["summary"], str) and obj["summary"]):
+        raise TimedError("summary must be the path of a speedbar.json")
     seqs = obj.get("sequences")
     if not isinstance(seqs, list) or not seqs:
         raise TimedError("it has no sequences")

@@ -73,10 +73,10 @@ from urllib.parse import urlparse
 
 from . import gpu as gpu_mod
 from . import timed as timed_mod
-from .files import publish_text
+from .files import publish_text, read_regular
 from .provenance import checkpoint_identity
 from .vllm_server import (DEFAULT_COMMAND, DEFAULT_PROFILE_COMMAND, SERVED_NAME, Failure, RegistryError, Server,
-                          ServerFailed, counter, fill, http_post, launch_processes, listening, registry,
+                          ServerFailed, counter, local_addresses, reachable_on, fill, http_post, launch_processes, listening, registry,
                           secret_args, served_identity)
 
 FORMAT = "sparkforge-speedbar/2"
@@ -180,6 +180,10 @@ def complete(url: str, model: str, prompt: list[int], produce: int, *, logprobs:
                         if not isinstance(tl, list) or len(tl) != len(ids):
                             return {"error": "a streamed chunk has no token_logprobs for its tokens, so the server "
                                              "didn't run with logprobs 1"}
+                        if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+                                   for x in tl):
+                            return {"error": "a streamed chunk has a token logprob that isn't a finite number",
+                                    "detail": repr(tl)[:120]}
                         lps.extend(tl)
     finally:
         conn.close()
@@ -279,6 +283,7 @@ class Settings:
     overlap_retries: int = 3
     watch_poll_s: float = 5  # see `gpu`: each poll costs the measured engine a little
     gpu_query: object = None  # tests replace nvidia-smi
+    host_addresses: object = None  # tests replace the host's address listing (local_addresses)
     env: dict | None = None
 
 
@@ -318,8 +323,9 @@ def _launch(template: list[str], ckpt: Path, identity: str, s: Settings, log: Pa
     this checkpoint as its root. The identity of what the server sees at that root is then taken
     through --vllm-python (which must see the server's filesystem, in its container when it has one)
     and must be this checkpoint's, so a container mounting another revision, at the host's path or
-    another, can't stand in for it. Returns the server, that name and its URL; raises _Attempt, or
-    Stop when the server sees another checkpoint."""
+    another, can't stand in for it. Nothing must answer on the port at any of the host's other
+    addresses, since the harness sends no key. Returns the server, that name and its URL; raises
+    _Attempt, or Stop when the server sees another checkpoint or is reachable beyond loopback."""
     _wait_port_free(s)
     name = f"{s.served_name}-{secrets.token_hex(6)}"
     url = f"http://127.0.0.1:{s.port}"
@@ -359,6 +365,17 @@ def _launch(template: list[str], ckpt: Path, identity: str, s: Settings, log: Pa
             raise Stop(f"the server sees another checkpoint at {root} (identity {seen['sha256'][:16]}, through "
                        f"--vllm-python) than this one ({identity[:16]}); a container may mount another revision "
                        "there, so nothing was measured")
+        # The harness sends no key, so the server must take requests from this host only: another host
+        # reaching it could add work to a measurement under the server's own (allowed) GPU process.
+        try:
+            addresses = (s.host_addresses or local_addresses)()
+        except Failure as e:
+            raise Stop(f"{e.summary}, so the server can't be shown to listen on loopback only") from e
+        exposed = reachable_on(s.port, addresses)
+        if exposed:
+            raise Stop(f"something answers on port {s.port} at {', '.join(exposed)}, not only on loopback, so other "
+                       "hosts could send the server work during a measurement; bind it to 127.0.0.1 (vllm serve "
+                       f"--host 127.0.0.1; docker: -p 127.0.0.1:{s.port}:{s.port}, or --network host)")
     except BaseException:
         server.stop()
         raise
@@ -456,6 +473,7 @@ def _profile(ckpt: Path, identity: str, s: Settings, seq: dict, warm: list[int],
     `diag`)."""
     base = profile.with_name(f"{profile.name}.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(3)}")
     reports = (base.with_name(base.name + ".nsys-rep"), base)
+    diag["report_paths"] = [str(f) for f in reports]  # this run's own: removed if no summary names them
 
     def failed(summary: str, detail: str = "") -> dict:
         diag.update(summary=summary, detail=detail)
@@ -511,9 +529,23 @@ def _profile_call(port: int, path: str, headers: dict | None = None) -> int | st
 
 
 def prepare_judge(judge_out: Path) -> Path:
-    """The judge-only directory, owner-only (0700), made before anything writes into it."""
+    """The judge-only directory, owner-only (0700), made before anything writes into it. It must be a
+    directory itself, not a link to one, and this user's: its mode is changed through a descriptor
+    opened without following a link, so neither the chmod nor the writes reach a directory elsewhere."""
+    judge_out = Path(judge_out)
+    if judge_out.is_symlink():
+        raise OSError(f"{judge_out} is a link; the judge directory must be a directory of its own")
     judge_out.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(judge_out, 0o700)
+    fd = os.open(judge_out, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise OSError(f"{judge_out} isn't a directory")
+        if st.st_uid != os.getuid():
+            raise OSError(f"{judge_out} belongs to uid {st.st_uid}, not this user; the judge directory must be your own")
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
     return judge_out
 
 
@@ -574,10 +606,28 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
     prepare_judge(judge_out)
     diag = {"command": s.command, "profile_command": s.profile_command, "registry": None, "attempts": [],
             "profile": None}
-    try:
-        return _run(ckpt, s, seqs, fixed, judge_out, profile, diag)
-    finally:
+    def diagnostics():
         write_judge(judge_out, "speedbar-diagnostics.json", json.dumps(diag, indent=2, default=str) + "\n")
+
+    try:
+        result = _run(ckpt, s, seqs, fixed, judge_out, profile, diag)
+    except BaseException:
+        _drop_reports(diag)
+        with contextlib.suppress(OSError):
+            diagnostics()
+        raise
+    try:
+        diagnostics()
+    except BaseException:
+        _drop_reports(diag)
+        raise
+    return result
+
+
+def _drop_reports(diag: dict) -> None:
+    """Removes this run's profile report, which no summary names until `publish` commits one."""
+    for f in (diag.get("profile") or {}).get("report_paths") or []:
+        Path(f).unlink(missing_ok=True)
 
 
 def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judge_out: Path, profile: Path | None,
@@ -681,7 +731,7 @@ def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judg
             f"the bar is set to {s.speed_bar}" if s.speed_bar is not None else bar.get("why", ""))}
     doc = {"format": timed_mod.FORMAT, "checkpoint_identity": identity, "steps": s.steps, **doc, "sequences": out}
     timed_mod.validate(doc, identity)
-    text = json.dumps(doc) + "\n"
+    text = json.dumps(doc, allow_nan=False) + "\n"
     bar["tokens_source"] = doc["source"]
     bar["timed_sha256"] = hashlib.sha256(text.encode()).hexdigest()
     return bar, text
@@ -719,6 +769,12 @@ def publish(out: Path, judge_out: Path, bar: dict, timed_text: str | None) -> No
     published summary names) is removed. Raises OSError."""
     out, judge_out = Path(out), Path(judge_out)
     timed_path = judge_out / "timed.json"
+    if timed_text is not None:
+        # timed.json names the one summary it belongs to, which the oracle checks it against.
+        doc = json.loads(timed_text)
+        doc["summary"] = str(out.resolve())
+        timed_text = json.dumps(doc, allow_nan=False) + "\n"
+        bar["timed_sha256"] = hashlib.sha256(timed_text.encode()).hexdigest()
     report = Path(bar["profile"]["path"]) if isinstance(bar.get("profile"), dict) and "path" in bar["profile"] else None
     try:
         prepare_judge(judge_out)
@@ -732,9 +788,27 @@ def publish(out: Path, judge_out: Path, bar: dict, timed_text: str | None) -> No
         raise
 
 
-def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text: str | None) -> None:
+def check_judge_owner(out: Path, judge_out: Path) -> None:
+    """Refuses a judge directory whose timed.json belongs to another summary that still exists:
+    publishing there would leave that summary naming tokens that are gone. Raises OSError."""
     try:
-        old = out.read_text(encoding="utf-8")
+        doc = json.loads(read_regular(Path(judge_out) / "timed.json"))
+    except FileNotFoundError:
+        return
+    except ValueError:
+        return  # not a timed.json anyone can use; publishing replaces it
+    owner = doc.get("summary") if isinstance(doc, dict) else None
+    if isinstance(owner, str) and Path(owner) != Path(out).resolve() and Path(owner).exists():
+        raise OSError(f"{judge_out} holds the timed sequences of another summary, {owner}; publishing here would "
+                      "leave that summary naming tokens that are gone. Use a fresh --judge-out, or remove that "
+                      "summary first")
+
+
+def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text: str | None) -> None:
+    check_judge_owner(out, judge_out)
+    try:
+        # Without following a link or blocking on a FIFO; anything but a regular file there is refused.
+        old = read_regular(out).decode("utf-8")
     except FileNotFoundError:
         old = None
     # Marks the pair as in transit until both are in place: a run killed in between leaves it, and

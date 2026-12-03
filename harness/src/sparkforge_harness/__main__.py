@@ -157,6 +157,7 @@ def speedbar_main(a) -> int:
     profile = None if a.no_profile else (a.profile_out or a.out.with_name(a.out.stem + "-vllm-decode"))
     try:
         check_judge_input(a.timed_prompts, "timed prompts file", [("--judge-out", a.judge_out), ("--out", a.out)])
+        speedbar.check_judge_owner(a.out, a.judge_out)  # before the run, which publish checks again
         texts = load_texts(a.timed_prompts)
         ckpt = a.checkpoint.resolve(strict=True)  # the tokenizer, the identity and vLLM all read this one path
         with hub_closed():

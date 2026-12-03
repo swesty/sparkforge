@@ -31,7 +31,9 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import ipaddress
 import re
+import shutil
 import signal
 import socket
 import stat
@@ -110,21 +112,64 @@ def _names_secret(name: str, assignment: bool = False) -> bool:
 def secret_args(argv: list[str]) -> list[str]:
     """The arguments of `argv` that carry a credential, or name an option that takes one: an option
     such as --api-key or --hf-token (with or without =value), or a NAME=value assignment whose name
-    says credential, alone (`docker run -e HF_TOKEN=...`, `env TOKEN=...`) or as an option's value
-    (`--env=HF_TOKEN=...`). `-e HF_TOKEN` without a value, which passes the variable through from the
-    environment, is fine."""
+    says credential, alone (`docker run -e HF_TOKEN=...`, `env TOKEN=...`), as an option's value
+    (`--env=HF_TOKEN=...`) or as a word of a shell body given as one argument (`sh -c "export
+    HF_TOKEN=...; exec vllm serve ..."`). `-e HF_TOKEN` without a value, which passes the variable
+    through from the environment, is fine."""
     def assigns_secret(text: str) -> bool:
         name = text.split("=", 1)[0]
         return "=" in text and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)) and _names_secret(name, True)
 
+    def carries(word: str) -> bool:
+        if word.startswith("-"):
+            option, _, value = word.lstrip("-").partition("=")
+            return _names_secret(option) or assigns_secret(value)  # --hf-token=..., --env=HF_TOKEN=...
+        return assigns_secret(word)
+
+    def words(text: str) -> list[str]:
+        """The words of a shell or script body passed as one argument (`sh -c "export HF_TOKEN=...; ..."`)."""
+        return [w.strip("'\"") for w in re.split(r"[\s;&|()<>`]+", text) if w.strip("'\"")]
+
+    return [arg for arg in argv if carries(arg) or (re.search(r"[\s;&|]", arg) and any(map(carries, words(arg))))]
+
+
+def local_addresses() -> list[str]:
+    """This host's own addresses other than loopback and link-local, IPv4 and IPv6, from `ip -o addr
+    show` (Linux) or `ifconfig` (macOS). Raises Failure when neither lists any."""
+    for argv in (["ip", "-o", "addr", "show"], ["ifconfig"]):
+        exe = shutil.which(argv[0])
+        if exe is None:
+            continue
+        try:
+            r = subprocess.run([exe, *argv[1:]], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        found = re.findall(r"\binet6?\s+([0-9A-Fa-f:.]+)", r.stdout) if r.returncode == 0 else []
+        if not found:
+            continue
+        out = set()
+        for a in found:
+            try:
+                ip = ipaddress.ip_address(a)
+            except ValueError:
+                continue
+            if not (ip.is_loopback or ip.is_link_local or ip.is_unspecified):
+                out.add(str(ip))
+        return sorted(out)
+    raise Failure("neither `ip -o addr show` nor `ifconfig` lists this host's addresses")
+
+
+def reachable_on(port: int, addresses: list[str], timeout: float = 1.0) -> list[str]:
+    """The addresses among `addresses` where something accepts a TCP connection on `port`. A connection
+    from this host to one of its own addresses goes through the same listeners and port mappings
+    (Docker's included) that another host's would."""
     out = []
-    for arg in argv:
-        if arg.startswith("-"):
-            option, _, value = arg.lstrip("-").partition("=")
-            if _names_secret(option) or assigns_secret(value):  # --hf-token=..., --env=HF_TOKEN=...
-                out.append(arg)
-        elif assigns_secret(arg):
-            out.append(arg)
+    for a in addresses:
+        try:
+            with socket.create_connection((a, port), timeout=timeout):
+                out.append(a)
+        except OSError:
+            pass
     return out
 
 

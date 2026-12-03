@@ -145,7 +145,8 @@ class Fake(BaseHTTPRequestHandler):
         for t in produced(body["prompt"], produce):
             ch = {"text": "x", "token_ids": [t]}
             if body.get("logprobs") and c["mode"] != "no_logprobs":
-                ch["logprobs"] = {"tokens": ["x"], "token_logprobs": [-0.25], "top_logprobs": [{"x": -0.25}]}
+                lp = {"null_logprob": None, "nan_logprob": float("nan")}.get(c["mode"], -0.25)
+                ch["logprobs"] = {"tokens": ["x"], "token_logprobs": [lp], "top_logprobs": [{"x": -0.25}]}
             self.wfile.write(f"data: {json.dumps({'choices': [ch]})}\n\n".encode())
             self.wfile.flush()
         if c["mode"] == "cache_hit" and is_timed(body):
@@ -194,7 +195,7 @@ def listen_while_serving(port, ready, stop):
     while not stop.is_set():
         up = serving(ready)
         if up and srv is None:
-            srv = ThreadingHTTPServer(("127.0.0.1", port), Fake)
+            srv = ThreadingHTTPServer((Fake.cfg.get("bind", "127.0.0.1"), port), Fake)
             threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         elif not up and srv is not None:
             srv.shutdown()
@@ -975,6 +976,7 @@ def test_a_checkpoint_that_changes_while_it_is_measured_publishes_nothing(env):
     with pytest.raises(Stop, match="changed while the speed bar ran|sees another checkpoint"):
         go(env)
     assert not env["out"].exists() and not (env["judge"] / "timed.json").exists()
+    assert reports(env) == []  # a report the profiled launch began is this run's, and nothing names it
 
 
 # --- codex-review cycle 2 on PR #102 -------------------------------------------------------------
@@ -1175,6 +1177,7 @@ def test_a_link_at_a_judge_output_path_is_refused_and_its_target_left_alone(env)
     with pytest.raises(OSError, match="isn't a regular file"):
         go(env)
     assert target.read_text() == "shared" and oct(target.stat().st_mode & 0o777) == "0o640"
+    assert reports(env) == []  # measured and profiled, but nothing will name that report
 
 
 class LateFlush(BaseHTTPRequestHandler):
@@ -1344,3 +1347,106 @@ def test_idleness_between_polls_is_recorded_as_sampled(env):
     assert bar["gpu_idle"] == {"evidence": "sampled", "source": "nvidia-smi --query-compute-apps", "poll_s": 30.0,
                                "interval_level": False}
     assert json.loads(env["out"].read_text())["gpu_idle"]["evidence"] == "sampled"
+
+
+# --- codex-review cycle 2 after the budget reset on PR #102 --------------------------------------
+
+def test_a_server_reachable_beyond_loopback_gets_no_prompt(env):
+    if not speedbar.local_addresses():
+        pytest.skip("this host has no address but loopback")
+    Fake.cfg["bind"] = "0.0.0.0"  # docker -p PORT:PORT, or vllm serve --host 0.0.0.0
+    with pytest.raises(Stop, match="not only on loopback"):
+        go(env)
+    assert Fake.cfg["bodies"] == [] and not serving(env["ready"]) and not env["out"].exists()  # stopped
+
+
+def test_the_profiled_launch_is_checked_for_exposure_too(env):
+    calls = []
+
+    def addresses():  # the measuring launch listens on loopback only; the profiled one doesn't
+        calls.append(1)
+        return [] if len(calls) == 1 else ["127.0.0.1"]
+    env["s"].host_addresses = addresses
+    with pytest.raises(Stop, match="not only on loopback"):
+        go(env)
+    # the four timed prefixes were measured; the profiled server got no prompt at all
+    assert len(calls) == 2 and sum(map(is_timed, Fake.cfg["bodies"])) == 4
+    assert not serving(env["ready"]) and reports(env) == [] and not env["out"].exists()
+
+
+def test_local_addresses_leave_out_loopback_and_a_loopback_listener_is_not_reachable_on_them():
+    addrs = speedbar.local_addresses()
+    assert not any(a.startswith("127.") or a == "::1" for a in addrs)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        assert speedbar.reachable_on(sock.getsockname()[1], addrs) == []
+        assert speedbar.reachable_on(sock.getsockname()[1], ["127.0.0.1"]) == ["127.0.0.1"]
+
+
+def test_a_judge_directory_holding_another_summarys_tokens_is_refused(env, capsys):
+    a = env["out"]
+    go(env)
+    timed_before = (env["judge"] / "timed.json").read_bytes()
+    assert json.loads(timed_before)["summary"] == str(a.resolve())
+    assert json.loads(a.read_text())["timed_sha256"] == hashlib.sha256(timed_before).hexdigest()
+    env["out"] = env["tmp"] / "b.json"
+    with pytest.raises(OSError, match="another summary"):
+        go(env)
+    assert (env["judge"] / "timed.json").read_bytes() == timed_before and not env["out"].exists()
+    # The CLI refuses it before running anything.
+    ready_before = env["ready"].exists()
+    assert cli(env, "--no-profile") == 2 and env["ready"].exists() == ready_before and "another summary" in capsys.readouterr().err
+    a.unlink()  # once that summary is gone, the directory can be reused
+    go(env)
+    assert json.loads((env["judge"] / "timed.json").read_text())["summary"] == str(env["out"].resolve())
+
+
+def test_a_symlinked_judge_directory_is_refused_and_its_target_left_alone(env):
+    shared = env["tmp"] / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    (shared / "timed.json").write_text("someone else's")
+    env["judge"].symlink_to(shared)
+    with pytest.raises(OSError, match="is a link"):
+        go(env)
+    assert oct(shared.stat().st_mode & 0o777) == "0o755" and sorted(os.listdir(shared)) == ["timed.json"]
+    assert (shared / "timed.json").read_text() == "someone else's" and not env["ready"].exists()
+
+
+def test_a_fifo_at_the_summary_path_is_refused_without_blocking_and_the_locks_are_released(env):
+    import fcntl
+    bar, text = speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=texts(4), fixed=FIXED,
+                             judge_out=env["judge"], profile=None)
+    os.mkfifo(env["out"], 0o600)
+    box = _within(10, lambda: speedbar.publish(env["out"], env["judge"], bar, text))
+    assert isinstance(box.get("error"), OSError) and "regular file" in str(box["error"])
+    assert stat.S_ISFIFO(os.lstat(env["out"]).st_mode) and not (env["judge"] / "timed.json").exists()
+    for lock in (env["out"].with_name(f".{env['out'].name}.lock"), env["judge"] / ".timed.json.lock"):
+        with open(lock, "rb") as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises if still held
+
+
+def test_a_credential_in_a_shell_body_from_a_template_file_is_refused(env, capsys):
+    body = f"export HF_TOKEN={SENTINEL}; exec vllm serve {{checkpoint}} --served-model-name {{served_name}}"
+    f = env["tmp"] / "cmd.json"
+    f.write_text(json.dumps(["sh", "-c", body]))
+    with pytest.raises(SystemExit) as e:
+        cli(env, "--vllm-command", f"@{f}", "--no-profile")
+    err = capsys.readouterr()
+    assert e.value.code == 2 and "carries a credential" in err.err and SENTINEL not in err.err + err.out
+    assert not env["judge"].exists() and not env["ready"].exists()
+    for bad in (f"HF_TOKEN={SENTINEL} vllm serve m", f"vllm serve m --api-key {SENTINEL}", f"x;PRIVATE_KEY='{SENTINEL}'"):
+        assert speedbar.secret_args(["bash", "-c", bad]) == ["bash", "-c", bad][2:], bad
+    # A body that passes credentials through, and one that only looks alike, is fine.
+    assert speedbar.secret_args(["sh", "-c", "exec vllm serve m --tokenizer t --max-num-batched-tokens 8 "
+                                             "--ssl-keyfile k"]) == []
+
+
+@pytest.mark.parametrize("mode", ["null_logprob", "nan_logprob"])
+def test_a_token_logprob_that_isnt_a_finite_number_fails_the_measurement(env, mode):
+    Fake.cfg["mode"] = mode
+    bar = go(env)
+    assert bar["kind"] == "failed" and len(bar["vllm"]["attempts"]) == env["s"].retries + 1
+    assert all("finite number" in a for a in bar["vllm"]["attempts"]), bar["vllm"]["attempts"]
+    assert not (env["judge"] / "timed.json").exists()

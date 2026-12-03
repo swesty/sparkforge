@@ -108,15 +108,20 @@ Built so far:
     so a container mounting another revision, even at the host's path, can't stand in for it.
   - No command (`--vllm-command`, `--vllm-profile-command`, `--vllm-python`) may carry a credential:
     an option named for one (`--api-key`, `--private-key`, `--hf-token`) or a `NAME=value` whose name
-    says token, key, secret or password (`PRIVATE_KEY=...`), alone or as an option's value
-    (`--env=HF_TOKEN=...`), is refused before anything runs, since other processes can read command
+    says token, key, secret or password (`PRIVATE_KEY=...`), alone, as an option's value
+    (`--env=HF_TOKEN=...`) or as a word of a shell body passed as one argument (`sh -c "export
+    HF_TOKEN=...; ..."`), is refused before anything runs, since other processes can read command
     lines. Credentials go through the environment, which the server inherits (`docker run -e NAME`
     without a value). Each of the three also takes `@<file>` holding its JSON, which keeps the template
     off the harness's own command line.
   - The harness never sends an API key. It can't tell what answers on the port until that answer is
     checked, and a key sent first would go to whatever took the port. The server listens on loopback
     only and needs none, so a `VLLM_API_KEY` in the environment the server inherits is refused before
-    anything runs, and a server that answers `/v1/models` with 401 stops the run.
+    anything runs, and a server that answers `/v1/models` with 401 stops the run. For the same reason
+    the server must take requests from this host only: before any prompt, every launch (the profiled
+    one too) connects to the port at each of the host's own non-loopback addresses (`ip -o addr show`,
+    or `ifconfig`), and the run stops if anything answers there (`vllm serve --host 0.0.0.0`, or
+    `docker run -p PORT:PORT` without `127.0.0.1:`).
   - Before any prompt goes to the port (`--vllm-port`, default 8000), the server answering there must be
     shown to be the one just started: the port must be free before the launch, and `{served_name}` is
     `--vllm-served-name` plus a suffix made for that launch, which `/v1/models` must list. So every
@@ -128,7 +133,8 @@ Built so far:
     read the command line, take the port after the check and answer as vLLM would still get prompts: the
     fleet runs everything under one account, which can read the judge directory anyway.
   - The bar's measure is the client time from the request to the last token (`e2e_s`, median over
-    repeats); decode tok/s is recorded for information. A measurement another GPU process overlapped is
+    repeats); decode tok/s is recorded for information. Every streamed token must carry a finite
+    logprob, or the measurement fails like any other. A measurement another GPU process overlapped is
     discarded and retried (`--overlap-retries`, default 3); the retry counts only if vLLM's prefix-cache
     hit counter shows it paid for its prefill again, or `/reset_prefix_cache` (a `VLLM_SERVER_DEV_MODE`
     endpoint) answered 200. One the prefix cache served part of is refused. vLLM is then started once
@@ -162,8 +168,14 @@ Built so far:
     `.speedbar-publishing` sits in the judge directory; a run killed in between leaves it, and the oracle
     refuses the `timed.json` beside it until a publication completes; a later publication that fails
     leaves it there too. A failed publication, including one whose locks can't be taken, removes this
-    run's profile report. A FIFO or anything else not a regular file at a log or lock path is refused
-    at once, without blocking on it. A "failed" result removes the earlier `timed.json`.
+    run's profile report, and so does any failure before publication (a diagnostics write, the final
+    checkpoint check). A FIFO or anything else not a regular file at a log, lock or `--out` path is
+    refused at once, without blocking on it. `--judge-out` must be a directory of the invoking user's
+    own, not a link to one.
+  - `timed.json` names the summary it belongs to (`summary`, an absolute path), and the oracle refuses a
+    `timed.json` whose summary is missing or records another `timed_sha256`. A judge directory whose
+    `timed.json` belongs to another summary that still exists is refused, by the CLI before the run
+    and by `publish`, so two summaries never share one set of tokens. A "failed" result removes the earlier `timed.json`.
   - "Using the GPU" means appearing in `nvidia-smi --query-compute-apps`, which on the DGX Spark lists
     container processes by host PID: a serving lane holding the GPU counts even while idle. Without a
     working nvidia-smi nothing is measured (an idle GPU can't be shown); the oracle on the CPU doesn't
