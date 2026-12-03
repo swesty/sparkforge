@@ -1215,3 +1215,140 @@ def test_a_cpu_reference_needs_no_gpu_listing(tmp_path, monkeypatch):
             def is_available():
                 return True
     assert REAL_USES_GPU(Cuda, "auto") and not REAL_USES_GPU(Cuda, "cpu")
+
+
+# --- --timed: references at every timed position, from a sealed speed bar judge directory -----------
+
+def timed_texts(tmp_path: Path, n: int, words: int = 40) -> list[str]:
+    """Judge-side timed texts from the tiny Llama's vocabulary, each a different shuffle."""
+    import random
+    vocab = sorted({w for t in FIXED + TEST_HELD_OUT for w in t.split()})
+    return [" ".join(random.Random(i).choices(vocab, k=words)) for i in range(n)]
+
+
+def sealed_judge(model: Path, tmp_path: Path, name: str = "judge-speedbar", identity: str | None = None,
+                 steps: int = 3) -> Path:
+    """A speed bar run's judge directory as the speed bar writes it: timed.json for two repeats at
+    context 12 (the texts' own tokens), then manifest.json naming it and the agent summary."""
+    from transformers import AutoTokenizer
+    from sparkforge_harness import timed as timed_mod
+    tok = AutoTokenizer.from_pretrained(model)
+    plan = timed_mod.plan(tok, timed_texts(tmp_path, 2), [12], 2, steps, [])
+    doc = {"format": timed_mod.FORMAT, "checkpoint_identity": identity or checkpoint_identity(model)["sha256"],
+           "steps": steps, "source": "held_out_text", "why_source": "test",
+           "sequences": [timed_mod.sequence(q["ctx"], q["rep"], q["prefix"], q["own"]) for q in plan]}
+    judge = timed_mod.create_dir(tmp_path / name, 0o700)
+    (judge / "timed.json").write_text(json.dumps(doc))
+    (judge / "vllm-attempt1.log").write_text("a log the run kept\n")
+    summary = tmp_path / f"{name}-bar" / "speedbar.json"
+    summary.parent.mkdir()
+    summary.write_text(json.dumps({"kind": "none"}))
+    timed_mod.seal(judge, run=f"run-{name}", kind="none", summary=summary)
+    return judge
+
+
+def test_the_oracle_records_the_reference_at_every_timed_position(tmp_path):
+    pytest.importorskip("torch")
+    from safetensors.numpy import load_file
+    model = tiny_llama(tmp_path)
+    timed = sealed_judge(model, tmp_path)
+    out, judge = tmp_path / "oracle", tmp_path / "judge"
+    manifest = run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=32, timed=timed)
+    doc = json.loads((timed / "timed.json").read_text())
+    assert (judge / "timed.json").read_bytes() == (timed / "timed.json").read_bytes()
+    jm = json.loads((judge / "manifest.json").read_text())
+    assert {"timed.json", "timed/12-1.safetensors", "timed/12-2.safetensors"} <= set(jm["files"])
+    assert verify_manifest(judge) == []
+    assert manifest["timed"] == {"source": "held_out_text", "steps": 3, "sequences": [[12, 1], [12, 2]],
+                                 "sha256": hashlib.sha256((timed / "timed.json").read_bytes()).hexdigest(),
+                                 "speedbar_run": "run-judge-speedbar"}
+    assert not any("timed" in str(p.relative_to(out)) for p in out.rglob("*"))  # judge-only
+    import torch
+    from transformers import AutoModelForCausalLM
+    m = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16, attn_implementation="sdpa")
+    for q in doc["sequences"]:
+        r = load_file(str(judge / "timed" / f"{q['ctx']}-{q['rep']}.safetensors"))
+        # Row i answers position ctx-1+i: first the prefill's last position, then each timed step.
+        assert r["positions"].tolist() == list(range(q["ctx"] - 1, q["ctx"] + 3))
+        # The tokens the judge forces are exactly the ones the timed steps consumed, then the last.
+        assert r["token"].tolist() == q["consumed"] + [q["last"]]
+        assert (r["logprob"] <= r["top1_logprob"] + 1e-6).all() and (r["top1_logprob"] <= 0).all()
+        # The same rows from a plain teacher-forced pass over the whole sequence.
+        with torch.no_grad():
+            lp = torch.log_softmax(m(torch.tensor([q["prefix"] + q["consumed"]])).logits[0, -4:].float(), -1)
+        assert r["top1"].tolist() == lp.argmax(-1).tolist()
+        assert r["logprob"] == pytest.approx(lp[range(4), r["token"].tolist()].numpy(), abs=1e-4)
+
+
+def test_timed_sequences_for_another_checkpoint_are_refused(tmp_path):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    timed = sealed_judge(model, tmp_path, identity="0" * 64)
+    with pytest.raises(OracleError, match="not this checkpoint"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=timed)
+    assert not (tmp_path / "oracle").exists()
+
+
+def test_timed_sequences_inside_the_agent_readable_output_are_refused(tmp_path):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    out = tmp_path / "oracle"
+    out.mkdir()
+    timed = sealed_judge(model, out)
+    with pytest.raises(OracleError, match="inside --out"):
+        run_oracle(model, out, tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=timed)
+
+
+@pytest.mark.parametrize("damage", ["unsealed", "timed_changed", "log_changed", "summary_changed", "failed_run",
+                                    "listed_outside"])
+def test_a_judge_directory_that_isnt_one_finished_run_is_refused_before_loading(tmp_path, monkeypatch, damage):
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    timed = sealed_judge(model, tmp_path)
+    m = json.loads((timed / "manifest.json").read_text())
+    if damage == "unsealed":  # the run was stopped before its last write
+        (timed / "manifest.json").unlink()
+        match = "didn't finish"
+    elif damage == "timed_changed":
+        doc = json.loads((timed / "timed.json").read_text())
+        doc["sequences"][0]["last"] = 1 - doc["sequences"][0]["last"] if doc["sequences"][0]["last"] < 2 else 0
+        (timed / "timed.json").write_text(json.dumps(doc))
+        match = "timed.json doesn't match"
+    elif damage == "log_changed":
+        (timed / "vllm-attempt1.log").write_text("edited\n")
+        match = "vllm-attempt1.log doesn't match"
+    elif damage == "summary_changed":  # another run's summary at the same path
+        Path(m["summary"]["path"]).write_text(json.dumps({"kind": "vllm"}))
+        match = "isn't the one this run wrote"
+    elif damage == "failed_run":
+        del m["files"]["timed.json"]
+        (timed / "timed.json").unlink()
+        m["kind"] = "failed"
+        (timed / "manifest.json").write_text(json.dumps(m))
+        match = "decided no timed tokens"
+    else:
+        m["files"]["../escape"] = "0" * 64
+        (timed / "manifest.json").write_text(json.dumps(m))
+        match = "isn't a file inside"
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match=match):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=timed)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+def test_a_timed_prefix_sharing_a_block_with_a_fixed_prompt_is_refused(tmp_path):
+    pytest.importorskip("torch")
+    from transformers import AutoTokenizer
+    from sparkforge_harness import timed as timed_mod
+    model = tiny_llama(tmp_path)
+    tok = AutoTokenizer.from_pretrained(model)
+    fixed0 = tok(FIXED[0], add_special_tokens=True)["input_ids"]
+    assert len(fixed0) >= 20
+    doc = {"format": timed_mod.FORMAT, "checkpoint_identity": checkpoint_identity(model)["sha256"], "steps": 2,
+           "source": "held_out_text", "why_source": "test",
+           "sequences": [timed_mod.sequence(16, 1, fixed0[:16], fixed0[16:19])]}
+    judge = timed_mod.create_dir(tmp_path / "judge-speedbar", 0o700)
+    (judge / "timed.json").write_text(json.dumps(doc))
+    timed_mod.seal(judge, run="r", kind="none", summary=None)
+    with pytest.raises(OracleError, match="fixed prompt"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=judge)

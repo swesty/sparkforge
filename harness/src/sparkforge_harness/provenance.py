@@ -41,10 +41,12 @@ def shard_paths(ckpt: Path, index_bytes: bytes | None) -> list[str]:
             raise IdentityError(f"model.safetensors.index.json isn't a readable index: {e}") from e
         if not isinstance(weight_map, dict) or not all(isinstance(v, str) for v in weight_map.values()):
             raise IdentityError("model.safetensors.index.json has no weight_map of tensor names to shard files")
-        root = ckpt.resolve()
         for rel in set(weight_map.values()):
-            target = (ckpt / rel).resolve()
-            if Path(rel).is_absolute() or root not in target.parents:
+            # The name is checked as written, not through symlinks: a Hugging Face cache snapshot
+            # (snapshots/<rev>/) holds every shard as a symlink into ../../blobs/, and the identity
+            # hashes what the link reads, so only a name that itself leaves the directory is refused.
+            parts = Path(rel).parts
+            if Path(rel).is_absolute() or not parts or ".." in parts:
                 raise IdentityError(f"the index names a shard outside the checkpoint: {rel!r}")
             names.add(Path(rel).as_posix())
     return sorted(names)
