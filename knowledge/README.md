@@ -84,17 +84,21 @@ which measurements it rests on.
   they come from DRAM. The two differ, sometimes by 15% or more, and either can be the higher one.
 - **Session bandwidth varies a few percent from day to day.** The Llama `gemv_lm_head` reference read 235–251 GB/s on
   different days. Compare a change against a measurement from the same session.
-- **Judging a change against a base.** One run of each build is one sample, and timing can drift within a session,
-  so running all the base runs before all the change runs can turn drift into an apparent gain. To claim a change
-  is faster:
-  - interleave the two builds in one session (base, change, base, change, …, at least three pairs) and judge the
-    paired differences, each change run against the base run beside it;
+- **Judging a change against a base.** One run of each build is one sample, and timing can drift within a session
+  or depend on a run's position, so running all the base runs before all the change runs, or always running the
+  base first, can turn either into an apparent gain. To claim a change is faster:
+  - interleave the two builds in one session in a counterbalanced order: base, change, change, base, repeated, at
+    least twice (eight runs, four pairs). Half the pairs then run the base first and half the change first;
+  - pair consecutive runs (1–2, 3–4, …) and take each pair's difference as base minus change, whichever ran first;
   - count a gain only if every pair favours the change and the mean paired difference is larger than the largest
-    difference between consecutive base runs in the same series;
-  - before relying on a series, run it once with two names for the same build (an A/A comparison). It must not show
-    a gain.
+    difference between successive base runs in the same series;
+  - before relying on a series, run the same order once with two names for one build (an A/A comparison). It must
+    show no gain for either name.
 
-  A base run on each side of one change run (A-B-A) detects drift, but it gives only one pair. Whether a change
+  The counterbalanced order is what defeats position effects. If odd runs take 9.80 ms and even runs 10.00 ms
+  whatever the build, base-first pairs credit one name with 0.20 ms in every pair, while counterbalanced pairs
+  alternate +0.20 and −0.20 ms and count no gain (worked in probes:SHA-1042-paired-order). A base run on each side of
+  one change run (A-B-A) detects drift, but it gives only one pair. Whether a change
   speeds the decode step is decided by the step time; an isolated target such as a `verify --bench` bandwidth is a
   separate question. Per-kernel and window times from a trace explain a step result but do not decide it, because
   under overlap a kernel's gain can stay hidden or be credited to a neighbour.
