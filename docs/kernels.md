@@ -20,7 +20,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | Dense decode attention, `attn_decode_split` + `combine` | 603 µs, 223 GB/s at 32K | – | PR #1 | SHA-749 (profile at 8K, 16-byte `cp.async`, in-kernel merge) |
 | NVFP4 GEMV, dense and grouped experts | Flash Next gate/up 220–224 GB/s (10 experts); Qwen3-30B-A3B gate/up 240 GB/s | 225 GB/s | PR #20 (SHA-756) | PDL (SHA-948) overlaps the 2.1 µs launch gap |
 | MXFP8 GEMV with fused input projections | `gdn_in_proj` 244–250 GB/s; `qsa_in_proj` 246–249; `gdn_out_proj` 235 | 225 GB/s above 10 MB | PR #31 (SHA-768) | SHA-943: whole waves for `gdn_out_proj` and `qsa_o_proj` (76–77% of peak in the graph). `gdn_in_proj` is 1.12 ms per step over the 273 GB/s floor (84% of peak) and has no ticket yet |
-| HyperConnection mixer (down, up) | `hc_mixer` 61.5–61.6 µs, 212–217 GB/s | 61.9 µs (1.15 × bytes / 245 GB/s) | PR #33 (SHA-769) | SHA-941: 1.4 ms per step over the floor |
+| HyperConnection mixer (down, up) | `hc_mixer` 61.5–61.6 µs, 212–217 GB/s | 61.9 µs (1.15 × bytes / 245 GB/s) | PR #33 (SHA-769) | SHA-941: 1.4 ms per step over the 273 GB/s floor at `b5efc54`; main `cd51327` 1.27 ms without PDL, and no HC-only figure with PDL (see `knowledge/playbooks/hyperconnection.md`, "The limit") |
 | Gated DeltaNet recurrence (+ conv1d epilogue) | 27.6–28.4 µs, 222–228 GB/s | 35 µs | PR #38, #43, #49, #55 (SHA-770) | none: its 303 GB/s in the trace is L2-resident state |
 | QSA indexer (`qsa_index_prep`, `qsa_index_select`) | select 152 µs at 262K context (keys from DRAM); 12.7 µs at 2,051 | – | PR #32 and follow-ups (SHA-771) | none open |
 | QSA sparse attention | 32.8 µs per launch (verify); 42 µs in the graph, 0.50 ms per step | at most 1 ms per step | PR #82 open, not merged | PR #82 |
