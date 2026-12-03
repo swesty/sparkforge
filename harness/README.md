@@ -102,30 +102,47 @@ Built so far:
     every pass was overlapped. A process that starts and exits between two samples isn't seen, so
     this is sampled idleness. Without a working `nvidia-smi` a CUDA run stops, since idleness can't
     be shown; a reference computed on the CPU skips the check.
-- `speedbar --oracle <out-dir> --out speedbar.json [--url URL --model NAME]`: vLLM's single-stream
-  greedy decode at each context. A measurement is comparable only when the server is on loopback
-  (127.0.0.1, ::1 or localhost, so it is this host's GPU) and the `root` its `/v1/models` entry gives for
-  the model is a local checkpoint with the identity the oracle recorded. Otherwise, and at any context
-  where vLLM gives no valid measurement (a failed or interrupted request, a completion shorter than
-  `--steps`, a malformed stream event, or no decode window), there is no comparable bar, and the result
-  says why. The local GPU's name (from `nvidia-smi`) is recorded. The planner's ceiling is never used as
-  the bar, since it leaves out launch gaps and other overhead. `speedbar.json` is written to a temporary
-  file and renamed into place, so a failed write keeps the previous result.
-  - The prompt is checked against the oracle manifest's checksum before anything is sent, and a
-    completion counts only if it ends with `data: [DONE]` and its streamed token ids add up to the
-    usage record's total.
-  - `--url` must be just `http://host:port`: no user name or password, path, query (`?api_key=`) or
-    fragment, since only the host and port are used and the URL is saved in the result.
-  - The checkpoint identity is a SHA-256 over every byte of every shard (the top-level
+- `speedbar <checkpoint> --out <new-dir> --judge-out <new-dir> --timed-prompts <file> [--vllm-recipe
+  <file>] [--speed-bar none|<tok/s>]`: decides the speed bar and the tokens the timed steps consume. It
+  runs before the oracle, whose `--timed` takes its judge directory.
+  - Support comes from vLLM's model registry for the config's `architectures`, read through the
+    recipe's Python before anything loads. When vLLM implements the model, the harness starts vLLM
+    from the recipe once the GPU is idle, warms it up at each context on the fixed prompts, and
+    decodes each timed sequence once: single stream, greedy, `logprobs` 1, steps+1 tokens. The time is
+    taken at the client, from the request to the last timed token, so work vLLM moves into prefill
+    counts. Each measurement runs under the same GPU watch as the oracle; an overlapped one is
+    discarded and retried, and the other process is never touched.
+  - The bar is vLLM's times when vLLM measured and no bar was set, the set bar otherwise, and none
+    when vLLM doesn't implement the model or the bar is `none`. The planner's ceiling is never the bar.
+    The timed tokens are vLLM's when vLLM supplies the bar, and the held-out text's own otherwise.
+    When vLLM should supply the bar and every attempt fails (`--vllm-retries`), the run exits 3 so
+    nothing starts after it.
+  - A measurement counts only if the stream ends with `data: [DONE]`, every chunk carries token ids
+    (non-negative integers) and a finite logprob for each, and the token ids add up to the usage
+    record's total, which must equal steps+1.
+  - The recipe (a JSON file, format in `recipe.py`) says where vLLM runs (`host` or `docker`, with
+    the image), its program and Python, extra `vllm serve` arguments, environment, and for docker extra
+    mounts and `docker run` options. The harness owns the rest, and a recipe that sets any of it is
+    refused: vLLM listens on 127.0.0.1 at a new free port for each launch, serves a model name made for
+    that launch (which `/v1/models` must list, with this checkpoint as its root, before any prompt is
+    sent), decodes one sequence at a time with prefix caching off, and fits the longest context. A
+    docker launch is `docker run --rm --name <launch name> --network host --gpus all` with the
+    checkpoint mounted read-only at the same path (with the directory its symlinks point into, so a
+    Hugging Face cache snapshot resolves), the recipe's environment passed by name, and `docker stop`
+    when the run ends or gets SIGTERM, SIGHUP or Ctrl-C.
+  - Output: two new directories (an existing path is refused, so nothing is ever replaced).
+    `--out` holds `speedbar.json`, which agents may read and which holds no token. `--judge-out`
+    (owner-only) holds `timed.json`, vLLM's logs and `speedbar-diagnostics.json`, and its last write is
+    `manifest.json` with the sha256 of each of them and of `speedbar.json`. A run that stops (the GPU
+    stayed busy, the checkpoint changed under it, a signal) leaves no manifest, and the oracle refuses
+    a judge directory without one.
+  - Threat model, for the speed bar and the oracle alike: one account runs everything on the host
+    (every Spark runs as `spark`), the recipe is trusted operator configuration, and there is no
+    local adversary. The checks above catch mistakes (a busy GPU, a stale server on the port, a
+    recipe that would change what is measured), not attacks.
+  - The checkpoint identity is a sha256 over every byte of every shard (the top-level
     `.safetensors` files and every file the index names, subdirectories included) plus config.json and
-    the index, so it costs one read of the weights per run.
-  - `speedbar.json` records the oracle run id and the prompts' SHA-256 it measured, so a bar kept
-    beside a regenerated oracle can be told apart.
-  - Two things the checks can't see, so they are the operator's to rule out: a server still holding
-    weights it loaded before its root path was switched to another checkpoint (restart vLLM after
-    changing what the path holds), and a loopback port that forwards to vLLM on another host mounting
-    the same checkpoint at the same path (start vLLM on this host). Provenance is also checked once,
-    before the runs, so don't restart vLLM on another checkpoint during a measurement.
+    the index, so it costs one read of the weights; it is taken before and after the measurements.
 
 The agent loop, sandbox, budget proxy and ledger come later.
 

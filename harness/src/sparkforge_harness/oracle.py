@@ -381,23 +381,23 @@ def checkout_roots() -> list[Path]:
     return roots
 
 
-def check_held_out_path(path: Path, out: Path, judge_out: Path) -> None:
+def check_held_out_path(path: Path, out: Path, judge_out: Path, label: str = "held-out prompts file") -> None:
     """The held-out file must stay where only the judge looks: not in a sparkforge checkout (this
     one, or any other with the harness source in it), the installed package, or either output
     directory."""
     if not path.is_file():
-        raise OracleError(f"held-out prompts file {path} doesn't exist")
+        raise OracleError(f"{label} {path} doesn't exist")
     for root in checkout_roots():
         if _inside(path, root):
-            raise OracleError(f"held-out prompts file {path} is inside {root}, which ships with or holds the harness "
+            raise OracleError(f"{label} {path} is inside {root}, which ships with or holds the harness "
                               "source; keep it in judge-controlled storage outside the repository")
     for d in path.resolve().parents:
         if (d / "harness" / "src" / "sparkforge_harness").is_dir() or (d / "src" / "sparkforge_harness").is_dir():
-            raise OracleError(f"held-out prompts file {path} is inside a sparkforge checkout ({d}); "
+            raise OracleError(f"{label} {path} is inside a sparkforge checkout ({d}); "
                               "keep it in judge-controlled storage outside the repository")
     for flag, d in (("--out", out), ("--judge-out", judge_out)):
         if _inside(path, d):
-            raise OracleError(f"held-out prompts file {path} is inside {flag} ({d}), which the oracle replaces "
+            raise OracleError(f"{label} {path} is inside {flag} ({d}), which the oracle replaces "
                               "and (for --out) agents can read")
 
 

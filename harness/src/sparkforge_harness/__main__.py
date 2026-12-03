@@ -36,29 +36,44 @@ def main(argv: list[str] | None = None) -> int:
                    help="a speed bar run's judge directory (sealed with manifest.json); its timed sequences get "
                         "references at every timed position in --judge-out")
 
-    s = sub.add_parser("speedbar", help="measure the speed bar: vLLM if it serves the model, else no comparable bar")
-    s.add_argument("--oracle", type=Path, required=True,
-                   help="the oracle's --out directory (prompts.json, and manifest.json with the checkpoint identity)")
-    s.add_argument("--out", type=Path, required=True, help="where to write speedbar.json")
+    s = sub.add_parser("speedbar", help="decide the timed sequences and the speed bar (vLLM when its registry "
+                                        "implements the model); runs before the oracle")
+    s.add_argument("checkpoint", type=Path, help="Hugging Face checkpoint directory (safetensors)")
+    s.add_argument("--out", type=Path, required=True,
+                   help="a new directory for speedbar.json, which agents may read (an existing path is refused)")
+    s.add_argument("--judge-out", type=Path, required=True,
+                   help="a new judge-only directory (owner-only) for timed.json, vLLM's logs and the manifest; "
+                        "pass it to `oracle --timed`")
+    s.add_argument("--timed-prompts", type=Path, required=True,
+                   help="the judge's timed texts, a JSON array of strings, one per context and repeat, each at least "
+                        "context + steps + 1 tokens; outside the repository like --held-out-prompts")
     s.add_argument("--contexts", type=ints, default=[4096, 32768])
-    s.add_argument("--url", help="vLLM server, for example http://127.0.0.1:8000")
-    s.add_argument("--model", help="the model name the vLLM server serves")
-    s.add_argument("--steps", type=int, default=256, help="decode steps per run (at least 2; default 256)")
-    s.add_argument("--reps", type=int, default=3)
+    s.add_argument("--reps", type=int, default=3, help="timed sequences per context, each from its own text")
+    s.add_argument("--steps", type=int, default=256, help="timed steps per sequence (at least 2; default 256)")
+    s.add_argument("--speed-bar", help='"none", or a tok/s bar that holds whatever vLLM does; omit to use vLLM')
+    s.add_argument("--vllm-recipe", type=Path,
+                   help="JSON recipe saying where vLLM runs (host or docker) and what it needs; see recipe.py "
+                        "(default: `vllm` and `python3` on this host)")
+    s.add_argument("--vllm-retries", type=int, default=2,
+                   help="further attempts after vLLM fails to start or measure (default 2)")
+    s.add_argument("--startup-timeout", type=float, default=3600)
+    s.add_argument("--idle-timeout", type=float, default=600,
+                   help="how long to wait for other GPU processes to leave before giving up (never stops them)")
+    s.add_argument("--overlap-retries", type=int, default=3)
 
     a = ap.parse_args(argv)
     if a.cmd == "speedbar":
-        if bool(a.url) != bool(a.model):
-            s.error("--url and --model go together")
-        if a.url:
-            from .speedbar import url_problem
-            problem = url_problem(a.url)
-            if problem:
-                s.error(f"--url: {problem}")  # the URL itself isn't echoed: it may hold a credential
         if a.steps < 2:
-            s.error("--steps must be at least 2: one token gives no decode window")
+            s.error("--steps must be at least 2")
         if a.reps < 1:
             s.error("--reps must be at least 1")
+        if a.vllm_retries < 0 or a.overlap_retries < 0:
+            s.error("--vllm-retries and --overlap-retries can't be negative")
+        try:
+            from .speedbar import parse_bar
+            a.speed_bar = parse_bar(a.speed_bar)
+        except ValueError as e:
+            s.error(str(e))
     if a.cmd == "oracle":
         from .floor import FloorError
         from .oracle import OracleError, run
@@ -75,48 +90,84 @@ def main(argv: list[str] | None = None) -> int:
               f"worst layer error {max(floor['per_layer_error']):.3e}")
         return 0
     if a.cmd == "speedbar":
-        import hashlib
-
-        from .files import read_regular
-        from .speedbar import local_gpu, measure
+        from .speedbar import Terminated, stop_on_signals
         try:
-            manifest = json.loads(read_regular(a.oracle / "manifest.json"))
-            identity = manifest["checkpoint_identity"]
-            if not isinstance(identity, dict) or not isinstance(identity.get("sha256"), str):
-                raise ValueError("checkpoint_identity has no sha256")
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
-            print(f"speedbar: {a.oracle} isn't a fixed oracle bundle with a checkpoint identity "
-                  f"({type(e).__name__}: {e}); rerun the oracle", file=sys.stderr)
-            return 2
-        # The prompt is the exact bytes the oracle recorded: checked against the manifest before
-        # anything is sent, so an edited or mixed-in prompts.json can't give a bar for other input.
-        try:
-            raw = read_regular(a.oracle / "prompts.json")
-            want = manifest["files"]["prompts.json"]["sha256"]
-            if hashlib.sha256(raw).hexdigest() != want:
-                raise ValueError("prompts.json doesn't match the checksum in manifest.json")
-            base = json.loads(raw)["fixed"][0]
-            if not isinstance(base, list) or not base or not all(isinstance(t, int) for t in base):
-                raise ValueError("the first fixed prompt isn't a list of token ids")
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as e:
-            print(f"speedbar: {a.oracle}'s fixed prompt can't be used ({type(e).__name__}: {e}); "
-                  "rerun the oracle", file=sys.stderr)
-            return 2
-        bar = measure(a.contexts, base, url=a.url, model=a.model, identity=identity, steps=a.steps, reps=a.reps,
-                      gpu=local_gpu(), oracle_run=manifest.get("run"), prompts_sha256=want)
-        from .files import publish_text
-        try:
-            publish_text(a.out, json.dumps(bar, indent=2, allow_nan=False) + "\n")
-        except OSError as e:
-            print(f"speedbar: couldn't write {a.out} ({e}); any previous result there is unchanged", file=sys.stderr)
-            return 2
-        print(f"speedbar ({bar['kind']}): " + ", ".join(
-            f"ctx {c['ctx']} {c['tok_s']:.2f} tok/s" if c["tok_s"] is not None else f"ctx {c['ctx']} no comparable bar"
-            for c in bar["contexts"]))
-        if bar["kind"] == "none":
-            print(f"speedbar: no comparable bar: {bar['why']}", file=sys.stderr)
-        return 0
+            with stop_on_signals():
+                return speedbar_main(a)
+        except Terminated as e:
+            print(f"speedbar: stopped by signal {e.signum}; the vLLM server it started was stopped, and the judge "
+                  "directory has no manifest", file=sys.stderr)
+            return 128 + e.signum
     return 1
+
+
+def _inside(p: Path, d: Path) -> bool:
+    p, d = p.resolve(), d.resolve()
+    return p == d or d in p.parents
+
+
+def speedbar_main(a) -> int:
+    """Exit 0 with a bar decided (vLLM, explicit or none); 3 when vLLM should have supplied the bar and
+    couldn't, so the run stops before any agent starts; 2 when the inputs or the GPU stop it."""
+    from . import speedbar
+    from .gpu import GpuBusy, GpuQueryError
+    from .oracle import OracleError, check_held_out_path, hub_closed
+    from .prompts import FIXED
+    from .recipe import RecipeError, load
+    from .timed import TimedError, create_dir, load_texts
+
+    def fail(msg) -> int:
+        print(f"speedbar: {msg}", file=sys.stderr)
+        return 2
+    try:
+        rec = load(a.vllm_recipe)
+        if _inside(a.out, a.judge_out) or _inside(a.judge_out, a.out):
+            raise ValueError("--out and --judge-out must be apart: agents read --out, and the judge directory is "
+                             "theirs to never see")
+        for flag, d in (("--out", a.out), ("--judge-out", a.judge_out)):
+            if _inside(d, a.checkpoint):
+                raise ValueError(f"{flag} {d} is inside the checkpoint directory")
+        check_held_out_path(a.timed_prompts, a.out, a.judge_out, label="timed prompts file")
+        texts = load_texts(a.timed_prompts)
+        ckpt = a.checkpoint.resolve(strict=True)  # the tokenizer, the identity and vLLM all read this one path
+        with hub_closed():
+            from transformers import AutoTokenizer
+            tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False, local_files_only=True)
+        fixed = [list(tok(t, add_special_tokens=True)["input_ids"]) for t in FIXED]
+        create_dir(a.out, 0o755)
+        create_dir(a.judge_out, 0o700)
+    except (RecipeError, TimedError, OracleError, OSError, ValueError) as e:
+        return fail(e)
+    s = speedbar.Settings(contexts=a.contexts, reps=a.reps, steps=a.steps, speed_bar=a.speed_bar,
+                          retries=a.vllm_retries, recipe=rec, startup_timeout_s=a.startup_timeout,
+                          idle_timeout_s=a.idle_timeout, overlap_retries=a.overlap_retries)
+    diag: dict = {}
+    try:
+        try:
+            bar, timed_text = speedbar.run(ckpt, s, tokenizer=tok, timed_texts=texts, fixed=fixed,
+                                           logs=a.judge_out, diag=diag, run_id=speedbar.run_id())
+        except BaseException:
+            try:
+                speedbar.write_diagnostics(a.judge_out, diag)
+            except OSError:
+                pass
+            raise
+        speedbar.finish(a.out, a.judge_out, bar, timed_text, diag)
+    except (speedbar.Stop, TimedError, GpuBusy, GpuQueryError, OSError, ValueError) as e:
+        return fail(f"{e}; the judge directory has no manifest, so nothing reads it")
+    for c in bar["contexts"]:
+        print(f"speedbar: vLLM ctx {c['ctx']}: {c['e2e_s']:.3f} s request to last timed token, "
+              f"decode {c['decode_tok_s']:.2f} tok/s (information)")
+    if bar["kind"] == "failed":
+        print(f"speedbar: no bar, and the run must stop before any agent starts: {bar['why']}", file=sys.stderr)
+        return 3
+    if bar["vllm"]["failure"]:
+        print(f"speedbar: note: {bar['vllm']['failure']}", file=sys.stderr)
+    print(f"speedbar ({bar['kind']}): " + {
+        "vllm": "vLLM's times are the bar", "explicit": f"the bar is {bar.get('tok_s')} tok/s",
+        "none": f"no comparable bar: {bar.get('why')}"}[bar["kind"]] + f"; timed tokens from {bar['tokens_source']}; "
+          f"judge directory {a.judge_out}")
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,64 @@
+import json
+
+import pytest
+
+from sparkforge_harness.provenance import checkpoint_identity
+
+
+def fake_checkpoint(d, seed: int):
+    """A directory shaped like a checkpoint: config.json and one safetensors shard whose tensor data
+    depends on `seed` (same names and sizes for every seed, like two fine-tunes of one model)."""
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "config.json").write_text(json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]}))
+    header = json.dumps({"w": {"dtype": "U8", "shape": [4096], "data_offsets": [0, 4096]}}).encode()
+    data = bytes((seed * 31 + i) % 256 for i in range(4096))
+    (d / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + data)
+    return d
+
+
+def test_the_identity_tells_apart_checkpoints_with_the_same_names_and_sizes(tmp_path):
+    a, b = fake_checkpoint(tmp_path / "a", 1), fake_checkpoint(tmp_path / "b", 2)
+    assert checkpoint_identity(a)["sha256"] != checkpoint_identity(b)["sha256"]
+    assert checkpoint_identity(a)["sha256"] == checkpoint_identity(fake_checkpoint(tmp_path / "a2", 1))["sha256"]
+
+
+def test_the_identity_covers_every_weight_byte(tmp_path):
+    """Two shards with the same config, header, size and first and last MiB, differing in one byte
+    in the middle, as a localized tensor edit would."""
+    def shard_ckpt(d, middle: int):
+        d.mkdir()
+        (d / "config.json").write_text('{"model_type": "llama"}')
+        n = 3 << 20
+        header = json.dumps({"w": {"dtype": "U8", "shape": [n], "data_offsets": [0, n]}}).encode()
+        data = bytearray(n)
+        data[n // 2] = middle
+        (d / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + bytes(data))
+        return d
+    a, b = shard_ckpt(tmp_path / "a", 0), shard_ckpt(tmp_path / "b", 1)
+    assert checkpoint_identity(a)["sha256"] != checkpoint_identity(b)["sha256"]
+    assert checkpoint_identity(a)["scheme"] == "sha256-full/1"
+
+
+
+def test_the_identity_covers_shards_the_index_puts_in_a_subdirectory(tmp_path):
+    def nested(d, byte: int):
+        fake_checkpoint(d, seed=1)
+        (d / "weights").mkdir()
+        (d / "weights" / "model-00002-of-00002.safetensors").write_bytes(bytes([byte]) * 64)
+        (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+            "a": "model.safetensors", "b": "weights/model-00002-of-00002.safetensors"}}))
+        return d
+    a, b = nested(tmp_path / "a", 1), nested(tmp_path / "b", 2)  # differ only in the nested shard
+    ida = checkpoint_identity(a)
+    assert ida["sha256"] != checkpoint_identity(b)["sha256"]
+    assert [s[0] for s in ida["shards"]] == ["model.safetensors", "weights/model-00002-of-00002.safetensors"]
+
+
+def test_an_index_naming_a_shard_outside_the_checkpoint_is_refused(tmp_path):
+    from sparkforge_harness.provenance import IdentityError
+    d = fake_checkpoint(tmp_path / "c", seed=1)
+    (tmp_path / "elsewhere.safetensors").write_bytes(b"x")
+    (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "../elsewhere.safetensors"}}))
+    with pytest.raises(IdentityError, match="outside the checkpoint"):
+        checkpoint_identity(d)
+
