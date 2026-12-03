@@ -1157,6 +1157,28 @@ fn a_plan_config_must_be_the_checkpoints_own() {
 }
 
 #[test]
+fn allow_gaps_with_a_checkpoint_plans_the_checkpoints_config_without_its_gaps() {
+    // `verify <config> --checkpoint <dir> --allow-gaps`: the given config must still be the
+    // checkpoint's own; the spec comes from it with the gaps set aside, resolved onto its tensors.
+    // codex-review fp:f7b1f85af926: the gap-free config is made inside the helper from the text read
+    // through the opened directory, so no other config data (another rope_theta) can reach the spec.
+    use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, spec_from_checkpoint_allowing_gaps};
+    let d = single("cfg-allow-gaps", bf16(tensors(false)));
+    let ours = CFG.replace("TIE", "false").replace("\"head_dim\": 8,", "\"head_dim\": 8, \"kv_lora_rank\": 4, \"rope_theta\": 123456.0,");
+    std::fs::write(d.join("config.json"), &ours).unwrap();
+    let dir = resolve_checkpoint_dir(&d).unwrap();
+    assert!(format!("{:#}", spec_from_checkpoint(&dir, None, Some(&ours)).unwrap_err()).contains("kv_lora_rank"));
+    for given in [Some(ours.as_str()), None] {
+        let (s, a) = spec_from_checkpoint_allowing_gaps(&dir, None, given).unwrap();
+        assert!(s.resolved.is_some() && s.vocab == 64 && s.rope_theta == 123456.0);
+        assert_eq!(a.skipped.iter().map(|g| g.path.as_str()).collect::<Vec<_>>(), ["kv_lora_rank"]);
+    }
+    let other = ours.replace("123456.0", "500000.0");
+    let err = format!("{:#}", spec_from_checkpoint_allowing_gaps(&dir, None, Some(&other)).unwrap_err());
+    assert!(err.contains("differs from"), "{err}");
+}
+
+#[test]
 fn a_checkpoint_spec_comes_from_the_checkpoints_own_config() {
     // codex-review fp:4abc58b2da3e: the spec is parsed inside the helper from the config.json read
     // through the opened directory, so a library caller can't resolve another checkpoint's spec

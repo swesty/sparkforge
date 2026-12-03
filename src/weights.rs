@@ -489,12 +489,34 @@ pub fn read_config(dir: &CheckpointDir) -> Result<String> {
 /// modules (codex-review of #17). A caller holding a config file of its own passes its text as
 /// `given`, which must equal the checkpoint's.
 pub fn spec_from_checkpoint(dir: &CheckpointDir, fmt: Option<WeightFormat>, given: Option<&str>) -> Result<ModelSpec> {
+    spec_parsed_from_checkpoint(dir, fmt, given)
+}
+
+/// [`spec_from_checkpoint`] for `verify --allow-gaps`: the spec is
+/// [`crate::gaps::spec_allowing_gaps`] of the checkpoint's own `config.json` (which `given`, when
+/// passed, must equal), resolved onto its tensor names, with the gaps it was planned around. The
+/// gap-free config is made here from the text read through the opened directory, so no caller can
+/// pair this checkpoint with config data other than its own.
+pub fn spec_from_checkpoint_allowing_gaps(dir: &CheckpointDir, fmt: Option<WeightFormat>, given: Option<&str>) -> Result<(ModelSpec, crate::gaps::AllowGaps)> {
+    let text = checkpoint_config(dir, given)?;
+    let (mut spec, allowed) = crate::gaps::spec_allowing_gaps(&text, fmt)?;
+    spec.resolve_modules(tensor_names(dir)?.iter().map(String::as_str))?;
+    Ok((spec, allowed))
+}
+
+/// The checkpoint's own `config.json`, refused when `given` (a config file of the caller's) differs.
+fn checkpoint_config(dir: &CheckpointDir, given: Option<&str>) -> Result<String> {
     let text = read_config(dir)?;
     if let Some(given) = given {
         let ours: serde_json::Value = serde_json::from_str(given).context("parsing the config")?;
         let theirs: serde_json::Value = serde_json::from_str(&text).context("parsing the checkpoint's config.json")?;
         ensure!(ours == theirs, "the config differs from {}'s own config.json; plan with that file, or with the checkpoint it belongs to", dir.path.display());
     }
+    Ok(text)
+}
+
+fn spec_parsed_from_checkpoint(dir: &CheckpointDir, fmt: Option<WeightFormat>, given: Option<&str>) -> Result<ModelSpec> {
+    let text = checkpoint_config(dir, given)?;
     let mut spec = ModelSpec::from_json(&text, fmt)?;
     let names = tensor_names(dir)?;
     spec.resolve_modules(names.iter().map(String::as_str))?;

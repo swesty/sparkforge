@@ -371,6 +371,124 @@ pub fn report(text: &str) -> Result<Report> {
     Ok(Report { family, supported_family, parses, unread_complete, gaps: g.0 })
 }
 
+/// What `verify <config> --allow-gaps` plans and lists (spec `gpu-verification`, "Verify can check
+/// the plannable part of a config with gaps").
+#[derive(Debug)]
+pub struct AllowGaps {
+    /// config.json without the rejected features [`allow_gaps`] can plan around, for ordinary
+    /// parsing. Identical to the input when nothing was removed.
+    pub config: String,
+    /// Every blocking record of the gap report, in report order. Non-empty means the result is
+    /// partial: the plan ignores whatever these keys mean, so the kernels they would change are
+    /// checked as planned without them, and the kernels they would add are not checked at all.
+    pub skipped: Vec<Gap>,
+    /// The rejected records among `skipped` with no plain form: they stay in `config`, so ordinary
+    /// parsing still refuses it while any is left.
+    pub kept: Vec<Gap>,
+}
+
+impl AllowGaps {
+    pub fn partial(&self) -> bool { !self.skipped.is_empty() }
+
+    /// One terminal line per skipped gap, the kept ones marked as still stopping planning. Paths
+    /// and reasons come from the config (an unread key's path is the key itself), so control
+    /// characters are escaped and each record stays on its own line.
+    pub fn lines(&self) -> Vec<String> {
+        self.skipped.iter().map(|g| {
+            let path = if g.path.is_empty() { "(config)".to_string() } else { escape_control(&g.path) };
+            let kept = self.kept.iter().any(|k| k.path == g.path && k.reason == g.reason);
+            format!("  {} {:<14} {path}: {}{}", if kept { "blocks " } else { "skipped" }, g.kind.as_str(), escape_control(&g.reason),
+                if kept { " (no plain form to plan without, so it stays in the config)" } else { "" })
+        }).collect()
+    }
+}
+
+/// `s` with every control character (newline, carriage return, escape, ...) written as its Rust
+/// escape (`\n`, `\r`, `\u{1b}`), for printing text that came from a config.
+pub fn escape_control(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { c.escape_default().to_string() } else { c.to_string() }).collect()
+}
+
+/// Plans around a config's gaps instead of stopping at the first: builds the gap report as
+/// `sparkforge gaps` does, then removes from config.json each rejected feature the planner has a
+/// plain form without, so ordinary parsing plans everything else:
+///
+/// - `kv_lora_rank`: the attention is planned as the grouped-query attention the other keys give;
+/// - an unsupported `rope_scaling` or `rope_parameters` type: its type is removed, so RoPE is
+///   unscaled while its other keys (`rope_theta`) still apply;
+/// - a partial rotary factor other than 1 on a dense model: RoPE covers the whole head;
+/// - an unsupported or conflicting `quantization_config`, or a mixed-precision one on a dense
+///   model: the weights are planned as BF16;
+/// - an unknown or linear-attention `layer_types` on a dense model: every layer is full attention.
+///
+/// Every blocking record is listed in [`AllowGaps::skipped`], including the unread keys and the
+/// unknown family, which never stop parsing. A gap with no plain form (zero heads, a missing hybrid
+/// field, a `text_config` that isn't an object) stays in the returned config, so ordinary parsing
+/// still refuses it and the caller reports that nothing could be planned.
+pub fn allow_gaps(text: &str) -> Result<AllowGaps> {
+    let r = report(text)?;
+    let mut raw: Value = serde_json::from_str(text).context("parsing config.json")?;
+    // The same dispatch parsing uses: on the hybrid path these keys mean something else.
+    let hybrid = {
+        let body = config::text_config(raw.clone()).map(|(b, _)| b).unwrap_or_else(|_| raw.clone());
+        let arch = body.get("architectures").and_then(|a| a.get(0)).and_then(Value::as_str);
+        config::is_qwen4_config(body.get("model_type").and_then(Value::as_str), arch)
+    };
+    let (mut changed, mut kept) = (false, Vec::new());
+    for g in r.gaps.iter().filter(|g| g.kind == GapKind::Rejected) {
+        let (scope, key) = match g.path.strip_prefix("text_config.") {
+            Some(k) => (Some("text_config"), k),
+            None => (None, g.path.as_str()),
+        };
+        let obj = match scope {
+            Some(s) => raw.get_mut(s).and_then(Value::as_object_mut),
+            None => raw.as_object_mut(),
+        };
+        let Some(obj) = obj else {
+            kept.push(g.clone());
+            continue;
+        };
+        // Whether the key has a plain form, apart from whether this record's removal changed
+        // anything (two `layer_types[i]` records remove one array).
+        let mut plain = true;
+        changed |= match key {
+            "kv_lora_rank" | "quantization_config" => obj.remove(key).is_some(),
+            "rope_scaling" | "rope_parameters" => match obj.get_mut(key).and_then(Value::as_object_mut) {
+                Some(rope) => rope.remove("rope_type").is_some() | rope.remove("type").is_some(),
+                None => obj.remove(key).is_some(),
+            },
+            "partial_rotary_factor" if !hybrid => obj.remove(key).is_some(),
+            "rope_parameters.partial_rotary_factor" if !hybrid => obj.get_mut("rope_parameters")
+                .and_then(Value::as_object_mut)
+                .is_some_and(|rope| rope.remove("partial_rotary_factor").is_some()),
+            k if !hybrid && (k == "layer_types" || k.starts_with("layer_types[")) => obj.remove("layer_types").is_some(),
+            _ => {
+                plain = false;
+                false
+            }
+        };
+        if !plain {
+            kept.push(g.clone());
+        }
+    }
+    let config = if changed { serde_json::to_string(&raw)? } else { text.to_string() };
+    Ok(AllowGaps { config, skipped: r.gaps.into_iter().filter(|g| g.blocking).collect(), kept })
+}
+
+/// The spec `verify --allow-gaps` plans: [`allow_gaps`] on `text`, then ordinary parsing of what it
+/// leaves (with `fmt` as an override). A gap with no plain form still fails parsing, and the error
+/// says how many blocking gaps were set aside.
+pub fn spec_allowing_gaps(text: &str, fmt: Option<config::WeightFormat>) -> Result<(ModelSpec, AllowGaps)> {
+    let a = allow_gaps(text)?;
+    let spec = ModelSpec::from_json(&a.config, fmt).with_context(|| match a.kept.len() {
+        0 => format!("--allow-gaps: nothing to plan even with the {} blocking gap(s) `sparkforge gaps` lists set aside", a.skipped.len()),
+        n => format!("--allow-gaps: nothing to plan: {n} gap(s) have no plain form to plan without and stay in the config ({}), besides {} set aside",
+            a.kept.iter().map(|g| if g.path.is_empty() { "(config)".to_string() } else { escape_control(&g.path) }).collect::<Vec<_>>().join(", "),
+            a.skipped.len() - n),
+    })?;
+    Ok((spec, a))
+}
+
 /// Whether two paths name one file (after symlinks, and across hard links). A path that doesn't
 /// exist names no file.
 fn same_file(a: &Path, b: &Path) -> bool {

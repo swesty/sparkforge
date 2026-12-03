@@ -127,6 +127,11 @@ enum Cmd {
         /// Also write every result row, the overall pass and the environment as JSON to this path
         #[arg(long)]
         json: Option<PathBuf>,
+        /// Plan around the config's gaps (as `sparkforge gaps` lists them) instead of stopping at the
+        /// first: check every kernel for the features the planner can plan, list each skipped
+        /// blocking gap, and mark the result partial
+        #[arg(long)]
+        allow_gaps: bool,
     },
     /// Text generation on a Spark. Dense BF16 uses batched prefill and supports reference
     /// checks. Flash Next NVFP4 uses one CUDA graph replay per prompt and decode token.
@@ -574,18 +579,31 @@ struct Common {
 }
 
 fn build(c: &Common) -> Result<plan::Plan> {
+    Ok(build_allowing_gaps(c, &std::fs::read_to_string(&c.config)?, false)?.0)
+}
+
+/// The plan for `c` from `text` (the contents of `c.config`), and with `allow_gaps` the gaps it was
+/// planned around (`verify --allow-gaps`).
+fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan::Plan, Option<sparkforge::gaps::AllowGaps>)> {
     let fmt = match c.format {
         Fmt::Auto => None,
         Fmt::Bf16 => Some(WeightFormat::Bf16),
         Fmt::W4a16 => Some(WeightFormat::W4A16 { group: 128 }),
         Fmt::Nvfp4 => Some(WeightFormat::Nvfp4),
     };
-    let text = std::fs::read_to_string(&c.config)?;
-    let spec = match &c.checkpoint {
-        Some(dir) => sparkforge::weights::spec_from_checkpoint(&sparkforge::weights::resolve_checkpoint_dir(dir)?, fmt, Some(&text))?,
-        None => ModelSpec::from_json(&text, fmt)?,
+    let (spec, allowed) = match (&c.checkpoint, allow_gaps) {
+        (Some(dir), true) => {
+            let (s, a) = sparkforge::weights::spec_from_checkpoint_allowing_gaps(&sparkforge::weights::resolve_checkpoint_dir(dir)?, fmt, Some(text))?;
+            (s, Some(a))
+        }
+        (Some(dir), false) => (sparkforge::weights::spec_from_checkpoint(&sparkforge::weights::resolve_checkpoint_dir(dir)?, fmt, Some(text))?, None),
+        (None, true) => {
+            let (s, a) = sparkforge::gaps::spec_allowing_gaps(text, fmt)?;
+            (s, Some(a))
+        }
+        (None, false) => (ModelSpec::from_json(text, fmt)?, None),
     };
-    Ok(plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx }))
+    Ok((plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx }), allowed))
 }
 
 fn print_plan(p: &plan::Plan) {
@@ -732,8 +750,10 @@ fn main() -> Result<()> {
             for g in &r.gaps {
                 let v = g.value.to_string();
                 let v = if v.chars().count() > 60 { format!("{}...", v.chars().take(57).collect::<String>()) } else { v };
+                // Paths and reasons come from the config: escape control characters so each record stays one line.
+                use sparkforge::gaps::escape_control;
                 println!("  {:<8} {:<14} {} = {v}: {}", if g.blocking { "blocking" } else { "info" }, g.kind.as_str(),
-                    if g.path.is_empty() { "(config)" } else { &g.path }, g.reason);
+                    if g.path.is_empty() { "(config)".into() } else { escape_control(&g.path) }, escape_control(&g.reason));
             }
             if r.gaps.is_empty() { println!("  no gaps"); }
             if !r.unread_complete { println!("  (the parser stopped at a type mismatch, so later keys were not checked for being read)"); }
@@ -894,14 +914,25 @@ fn main() -> Result<()> {
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl)?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Verify { c, cuda_include, bench, seed, json } => {
+        Cmd::Verify { c, cuda_include, bench, seed, json, allow_gaps } => {
             use sparkforge::verify;
             // Before the run, so a report path naming an input fails at once (codex-review fp:9a0be9d4c215).
             let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).collect();
             if let Some(path) = &json {
                 sparkforge::results::refuse_input(path, &inputs)?;
             }
-            let p = build(&c)?;
+            let text = std::fs::read_to_string(&c.config)?;
+            // Before planning and any GPU work, so a run that can't plan or can't set up CUDA still
+            // names every gap it set aside, and which of them still stop planning.
+            if allow_gaps {
+                let listed = sparkforge::gaps::allow_gaps(&text)?;
+                if listed.partial() {
+                    println!("partial result: planning without {} blocking gap(s), so the kernels they would change are checked as planned without them and the kernels they would add are not checked:", listed.skipped.len());
+                    for line in listed.lines() { println!("{line}"); }
+                }
+            }
+            let (p, allowed) = build_allowing_gaps(&c, &text, allow_gaps)?;
+            let set_aside: Vec<sparkforge::results::SkippedGap> = allowed.iter().flat_map(|a| &a.skipped).map(Into::into).collect();
             let g = codegen::generate(&p);
             // Before any CUDA call, so a planned-only model says so even without a GPU.
             codegen::require_generated(&g, &p.model.arch)?;
@@ -937,10 +968,11 @@ fn main() -> Result<()> {
                 Err(_) => {}
             }
             if let Some(path) = &json {
-                let report = sparkforge::results::verify_report(&rows, verify::TOL, sparkforge::runtime::cuda_env(e.ctx()));
+                let report = sparkforge::results::verify_report(&rows, verify::TOL, sparkforge::runtime::cuda_env(e.ctx()), set_aside.clone());
                 sparkforge::results::write_json(path, &inputs, &report)?;
             }
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
+            if !set_aside.is_empty() { println!("every check passed; the result is partial ({} blocking gap(s) skipped, listed above)", set_aside.len()); }
         }
     }
     Ok(())

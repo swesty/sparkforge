@@ -102,6 +102,7 @@ cargo test
 cargo run --release --features cuda -- load configs/llama-3.1-8b.json --cuda-include /usr/local/cuda/include
 cargo run --release --features cuda -- verify configs/llama-3.1-8b.json --bench   # correctness + timing per kernel
 cargo run --release --features cuda -- verify configs/llama-3.1-8b.json --bench --json verify.json   # same, plus every row, the pass and the host/GPU/driver/commit as JSON
+cargo run --release --features cuda -- verify configs/inkling-2-mini.json --allow-gaps   # check the plannable part of a config that still has gaps; lists what it skipped, result partial
 ./target/release/sparkforge weights /path/to/checkpoint          # validate a safetensors checkpoint (host only)
 cargo run --release --features cuda -- verify-weights /path/to/checkpoint   # GEMVs on the real weights vs f64
 cargo run --release --features cuda -- generate /path/to/llama-3.1-8b --tokens 128000,791,... \
@@ -140,6 +141,15 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   record gives its kind, config path, value and reason, and `blocking`: an unknown family, a rejection and an unread
   key block planning; a flagged feature the planner accepts (Qwen3's `qk_norm`) and the vision tower are
   informational and stay in the report.
+- `verify <config> --allow-gaps` checks what can be planned while those gaps remain, for the onboarding harness's
+  staged gap fixes. It plans the config without each rejected feature that has a plain form: `kv_lora_rank` (planned
+  as grouped-query attention), an unsupported `rope_scaling` or `rope_parameters` type (unscaled RoPE, same
+  `rope_theta`), and, on a dense model, a partial rotary factor (full rotary), an unsupported `quantization_config`
+  (BF16) and non-full `layer_types` (all full attention). It then checks every generated kernel with the coverage
+  guard, lists every blocking gap record as skipped (before any GPU work), and marks the result partial (`partial`
+  and `skipped` in `--json`; each skipped record gives its kind, path and reason but not the config value, which
+  may be anything an unread key holds). A gap with no plain form, such as zero KV heads or a missing hybrid field, still stops it. It exits
+  non-zero on any failing check. Plain `verify` still fails on the first gap.
 
 ## Roadmap
 
