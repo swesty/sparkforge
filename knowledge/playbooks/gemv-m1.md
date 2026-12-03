@@ -84,7 +84,7 @@ already run at about the planner's 235 GB/s in the step.
 8. **Overlap with neighbours changes what a kernel costs in the graph.** With programmatic dependent launch (PDL) and
    an L2 prefetch of each CTA's weight rows before `griddepcontrol.wait`, the step fell 0.56 ms at 4K (1.7%), but part
    of each gain moved to the predecessor (`moe_mixed_down` +1.08 ms, `gdn_recurrence` +0.60 ms of critical-path time)
-   (measured: probes:SHA-948-pdl/README.md; the PDL branch is not merged at `bcc88bb`). A kernel made faster in
+   (measured: probes:SHA-948-pdl/README.md; PDL merged in PR #89, `a91d498`). A kernel made faster in
    isolation can leave the step unchanged (see "Tried").
 
 ## Tried, and what happened
