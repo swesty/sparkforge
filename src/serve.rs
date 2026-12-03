@@ -224,6 +224,10 @@ impl<E: StepEngine> Session<E> {
                 (pos + 1, expect, top1, if activations { Some(self.activations(hidden)?) } else { None })
             }
         };
+        // A prediction the caller could not feed back is the engine's fault: it ends the sequence
+        // (`next` is still `None`) instead of going out as an answer.
+        let vocab = self.engine.vocab();
+        ensure!((top1 as usize) < vocab, "the engine predicted token {top1}, past the vocabulary of {vocab}");
         let logprob = match expect {
             Some(t) => {
                 let logits = self.engine.logits()?;

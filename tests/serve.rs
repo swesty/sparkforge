@@ -2,8 +2,9 @@
 //! and answer format, teacher-forced logprobs and activations against the CPU reference decode
 //! step, refused requests, the end of a sequence after an engine failure, and that no step runs
 //! before its request is read or after its answer is due. The GPU side (`serve::Dense`) is checked
-//! on a GB10 against `generate`'s greedy output, and by the last test here when
-//! `SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT` names a Llama 3.1 8B checkpoint.
+//! on a GB10 against `generate`'s greedy output, and by the last test here, which is ignored unless
+//! selected with `--ignored` and needs `SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT` to name a Llama 3.1
+//! 8B checkpoint.
 use anyhow::{bail, Result};
 use serde_json::Value;
 use sparkforge::config::ModelSpec;
@@ -346,6 +347,40 @@ fn the_kv_cache_capacity_bounds_prefills_and_decodes() {
     assert_eq!(answers[4]["position"], 6);
 }
 
+/// `Constant` with the top-1 its prefill and decode report replaced.
+struct Predicts {
+    inner: Constant,
+    prefill: u32,
+    decode: u32,
+}
+
+impl StepEngine for Predicts {
+    fn vocab(&self) -> usize { self.inner.vocab() }
+    fn capacity(&self) -> usize { self.inner.capacity() }
+    fn layers(&self) -> usize { self.inner.layers() }
+    fn hidden(&self) -> usize { self.inner.hidden() }
+    fn prefill(&mut self, t: &[u32]) -> Result<u32> { self.inner.prefill(t).map(|_| self.prefill) }
+    fn decode(&mut self, p: usize, t: u32, a: bool) -> Result<(u32, Option<Vec<Vec<u16>>>)> { self.inner.decode(p, t, a).map(|(_, h)| (self.decode, h)) }
+    fn logits(&mut self) -> Result<Vec<f32>> { self.inner.logits() }
+}
+
+#[test]
+fn a_prediction_past_the_vocabulary_ends_the_sequence() {
+    // The vocabulary is 40, so token 40 could not be fed back: it is an engine error, not an answer.
+    let refused = "the engine predicted token 40, past the vocabulary of 40";
+    let answers = run(Predicts { inner: Constant::new(16), prefill: 40, decode: 1 }, &[r#"{"prefill": [1]}"#, r#"{"decode": 1}"#]);
+    assert_eq!(answers[0]["error"], refused, "{}", answers[0]);
+    assert!(answers[1]["error"].as_str().unwrap().contains("before any prefill"), "{}", answers[1]);
+    let answers = run(
+        Predicts { inner: Constant::new(16), prefill: 39, decode: 40 },
+        &[r#"{"prefill": [1]}"#, r#"{"decode": 39}"#, r#"{"decode": 2}"#, r#"{"prefill": [1]}"#],
+    );
+    assert_eq!((answers[0]["position"].clone(), answers[0]["top1"].clone()), (1.into(), 39.into()), "{}", answers[0]);
+    assert_eq!(answers[1]["error"], refused, "{}", answers[1]);
+    assert!(answers[2]["error"].as_str().unwrap().contains("before any prefill"), "{}", answers[2]);
+    assert_eq!(answers[3]["position"], 1, "{}", answers[3]);
+}
+
 #[test]
 fn an_engine_failure_ends_the_sequence_until_the_next_prefill() {
     let engine = Constant { fail_decode: Some(1), ..Constant::new(64) };
@@ -552,16 +587,17 @@ fn a_read_interrupted_mid_line_is_retried_and_the_line_answered_once() {
 }
 
 /// `serve::Dense` on a GB10, loaded as `generate --serve-steps` loads it, with Llama 3.1 8B at the
-/// path in `SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT`: an empty prefill is an error that leaves the
+/// path in `SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT` (opt-in: it is ignored unless `--ignored` or
+/// `--include-ignored` selects it, and then fails without the checkpoint): an empty prefill is an error that leaves the
 /// runtime as it was, both before a sequence and in the middle of one. The prompt and its greedy
 /// tokens are `generate --tokens 128000,791,6864,315,9822,374`'s (sparkforge-probes
 /// `runs/2026-12-03-SHA-967-llama-3.1-8b-greedy-match-5729ebe`).
 #[cfg(feature = "cuda")]
 #[test]
+#[ignore = "needs a GB10 and SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT; run with --ignored"]
 fn dense_refuses_an_empty_prefill_without_touching_the_runtime_on_gb10() {
-    let Some(dir) = std::env::var_os("SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT") else {
-        return;
-    };
+    let dir = std::env::var_os("SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT")
+        .expect("SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT must name a Llama 3.1 8B checkpoint directory");
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::serve::Dense;
     let dir = sparkforge::weights::resolve_checkpoint_dir(std::path::Path::new(&dir)).unwrap();
