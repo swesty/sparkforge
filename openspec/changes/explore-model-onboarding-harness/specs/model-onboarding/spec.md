@@ -90,6 +90,38 @@ The oracle SHALL load weights from safetensors only. A checkpoint that needs rem
 - **WHEN** a checkpoint's config has an `auto_map` and `harness.toml` doesn't allow remote code
 - **THEN** the run stops before the oracle loads anything, naming the `auto_map` entry
 
+### Requirement: The oracle downloads no kernels
+
+The oracle SHALL compute the reference with HF transformers' own PyTorch modules and SHALL fetch nothing from the network while it loads or runs the checkpoint. It SHALL turn Hub kernel substitution off, load the checkpoint and tokenizer from local files only, and keep the Hugging Face Hub offline with an empty kernel cache for the whole load and every forward pass. A load or forward pass that asks for a Hub kernel SHALL fail and stop the run with no reference.
+
+#### Scenario: A loader asks for a Hub kernel
+- **WHEN** a code path in the load or a forward pass asks for a Hub kernel
+- **THEN** no network connection is attempted, the request fails, and the run stops before any agent starts, reporting that no reference was available
+
+### Requirement: Quantized checkpoints load through plain modules
+
+A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mxfp4`) SHALL load with that option, as BF16 plain modules. Any other transformers quantizer SHALL be refused before loading, naming it. A `quant_method` with no transformers quantizer, such as `modelopt`, SHALL load through the model's own weight conversion. The manifest SHALL record the `quant_method` and how the weights were loaded.
+
+#### Scenario: Block FP8 checkpoint
+- **WHEN** the checkpoint's `quant_method` is `fp8`
+- **THEN** transformers loads it with `dequantize` on, its linear layers are plain BF16 modules, and the manifest records `fp8` and that it was dequantized
+
+#### Scenario: Quantizer that can't dequantize
+- **WHEN** the checkpoint's `quant_method` is `eetq`
+- **THEN** the run stops before the oracle loads anything, naming `eetq`
+
+#### Scenario: ModelOpt checkpoint
+- **WHEN** the checkpoint's `quant_method` is `modelopt`, as Inkling 2 Mini's is
+- **THEN** the oracle passes no quantization override, the model's own conversion expands the quantized weights, and the manifest records `modelopt`
+
+### Requirement: The oracle refuses a load that leaves weights uninitialized
+
+A load that leaves any model weight missing from the checkpoint, or with a shape different from the model's, SHALL stop the run with no reference, naming the weight, because transformers would otherwise initialize it randomly or fail later.
+
+#### Scenario: Weight left uninitialized
+- **WHEN** loading leaves a model weight missing from the checkpoint or with a different shape
+- **THEN** the run stops with no reference, naming the weight
+
 ### Requirement: The speed bar is vLLM on the same GPU when vLLM runs the model
 
 When vLLM supports the model, the oracle SHALL measure vLLM's single-stream greedy decode on the same GPU at each bench context, prefilled with a held-out prefix of that length, and that SHALL be the speed bar unless `harness.toml` sets another. The report SHALL say which bar was used.
