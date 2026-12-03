@@ -327,8 +327,8 @@ pub fn write_atomic(path: &Path, inputs: &[&Path], bytes: &[u8], write: impl FnO
         dir_synced(dir.sync_all()).context("the report was renamed into place, but syncing its directory failed, so it may not survive a crash")
     })();
     // Only this call's own file is removed: a staging entry another process replaced stays.
-    if result.is_err() && !gone && me.is_some_and(|me| at::stat(&dir, &tmp, false).ok().flatten().is_some_and(|st| st.id == me)) {
-        at::unlink(&dir, &tmp);
+    if let (true, false, Some(me)) = (result.is_err(), gone, me) {
+        at::unlink_if_ours(&dir, &tmp, me);
     }
     result.with_context(ctx)
 }
@@ -364,7 +364,9 @@ mod at {
     /// from `next`, that does not exist yet and that the file system does not resolve to `name`'s
     /// entry (a differently cased alias on a case-insensitive file system).
     /// A candidate it created but could not check (for example, ENAMETOOLONG looking up an
-    /// over-long `name`) is removed before the error is returned.
+    /// over-long `name`) is removed before the error is returned, if the entry is still that file.
+    /// Removal is best effort, as in [`super::write_atomic`]'s cleanup: a failed unlink is not
+    /// reported, since it needs the directory to lose write access during the call.
     pub fn stage(dir: &File, name: &CStr, mut next: impl FnMut() -> u64) -> io::Result<(File, CString)> {
         use std::os::unix::fs::MetadataExt;
         for _ in 0..64 {
@@ -379,13 +381,23 @@ mod at {
             }
             // SAFETY: `fd` is a new descriptor nothing else owns.
             let f = unsafe { File::from_raw_fd(fd) };
-            // The file exists from here on, so an error before it is handed back removes it.
-            let alias = f.metadata().and_then(|m| Ok(stat(dir, name, false)?.is_some_and(|st| st.id == (m.dev(), m.ino()))));
-            match alias {
-                Ok(false) => return Ok((f, c)),
-                Ok(true) => unlink(dir, &c),
+            // The file exists from here on, so an error before it is handed back removes it, but
+            // only while the entry is still this file: another process may have replaced it.
+            let m = match f.metadata() {
+                Ok(m) => m,
                 Err(e) => {
+                    // Without its identity the file can only be removed by name; it was created
+                    // an instant ago.
                     unlink(dir, &c);
+                    return Err(e);
+                }
+            };
+            let me = (m.dev(), m.ino());
+            match stat(dir, name, false) {
+                Ok(Some(st)) if st.id == me => unlink(dir, &c),
+                Ok(_) => return Ok((f, c)),
+                Err(e) => {
+                    unlink_if_ours(dir, &c, me);
                     return Err(e);
                 }
             }
@@ -426,6 +438,14 @@ mod at {
         unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
     }
 
+    /// Unlinks `dir/name` only if it is still the file `me` (device, inode), so a failure path
+    /// never removes a file another process put under that name.
+    pub fn unlink_if_ours(dir: &File, name: &CStr, me: super::FileId) {
+        if stat(dir, name, false).ok().flatten().is_some_and(|st| st.id == me) {
+            unlink(dir, name);
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         #[test]
@@ -446,6 +466,28 @@ mod at {
             assert_eq!(std::fs::read_to_string(dir.join(format!(".sparkforge-{pid}-0.tmp"))).unwrap(), "left over");
             let staged = f.metadata().unwrap().ino();
             assert!(std::fs::metadata(dir.join(&name)).map_or(true, |m| m.ino() != staged), "{tmp:?} is an alias of {name}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn failure_cleanup_removes_only_the_callers_own_file() {
+            // codex-review fp:c008c27e1d5b: a staging name another process replaced keeps the
+            // replacement; the caller's own file is removed.
+            use std::os::unix::fs::MetadataExt;
+            let dir = std::env::temp_dir().join(format!("sparkforge-ours-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let d = std::fs::File::open(&dir).unwrap();
+            let name = std::ffi::CString::new("staged.tmp").unwrap();
+            std::fs::write(dir.join("staged.tmp"), "mine").unwrap();
+            let m = std::fs::metadata(dir.join("staged.tmp")).unwrap();
+            let me = (m.dev(), m.ino());
+            std::fs::write(dir.join("other"), "theirs").unwrap();
+            std::fs::rename(dir.join("other"), dir.join("staged.tmp")).unwrap();
+            super::unlink_if_ours(&d, &name, me);
+            assert_eq!(std::fs::read_to_string(dir.join("staged.tmp")).unwrap(), "theirs");
+            let m = std::fs::metadata(dir.join("staged.tmp")).unwrap();
+            super::unlink_if_ours(&d, &name, (m.dev(), m.ino()));
+            assert!(!dir.join("staged.tmp").exists());
             std::fs::remove_dir_all(&dir).unwrap();
         }
 
