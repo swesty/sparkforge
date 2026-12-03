@@ -95,18 +95,24 @@ which measurements it rests on.
     change (`judge` reports a slowdown the same way);
   - if that fails but the mean d is above zero, run the one extension declared here: four more pairs from a new
     seed, then judge all ten at p ≤ 1/64. Don't extend twice, and don't extend after a mean at or below zero;
-  - if a run fails, drop its pair and judge the rest; never rerun one member of a pair later. Report every series
-    that ran, including those that showed no gain;
-  - report the mean d and the sign-test bounds `judge` prints (at six pairs the smallest and largest d, each a
-    98.4% one-sided bound on the gain). A failed test does not show the change is neutral: say the gain is at most
-    the upper bound.
+  - if a run fails, the series is inconclusive: a failure that depends on the order would select which orders
+    survive. Never rerun one member of a pair. Find and fix the cause, then run a new series with a new seed. Report
+    every series that ran, including those that showed no gain; each extra series adds up to 1/64 to the chance of
+    a false gain;
+  - report the mean d and the sign-test bounds `judge` prints on the median paired difference (at six pairs the
+    smallest and largest d, each a 98.4% one-sided bound). They bound the gain only if it is the same in every
+    run; a gain confined to a few runs can leave them at zero. A test that does not show a gain is inconclusive
+    about the mean, not evidence that the change is neutral.
 
   The random order is what makes the error rate exact. If the two builds were the same and a run's time depended
   only on its slot in the session (drift, a cycle, noise), each pair's d would be plus or minus the same amount by
   its coin, so every sign pattern would be equally likely. A false gain then has probability at most 1/64 at six
-  pairs, and at most 1/32 with the extension (1/64 for each stage): unlikely, not impossible. Every fixed order has
-  a timing pattern that fools it every time: base-first pairs credit one name with 0.20 ms when odd runs take
-  9.80 ms and even runs 10.00 ms, and base, change, change, base fails the same way against a 4-run cycle.
+  pairs, and at most 1/32 with the extension (1/64 for each stage): unlikely, not impossible. What the test rejects
+  is "the change makes no difference to any run". Reading a gain as a faster step on average also assumes the
+  change's effect is about the same in every slot: a change 0.10 ms faster in most runs but much slower in a few
+  can pass while slower on average. Every fixed order has a timing pattern that fools it every time: base-first
+  pairs credit one name with 0.20 ms when odd runs take 9.80 ms and even runs 10.00 ms, and base, change, change,
+  base fails the same way against a 4-run cycle.
   Simulated over 20,000 series, 2-, 4- and 8-run cycles and a steady drift passed within sampling error of 1/64 at
   six pairs and at most 0.023 of the time with the extension. With a drift, a 0.05 ms alternation and noise with a
   0.085 ms standard deviation (the best estimate so far, from two same-build repeat pairs), a real 0.15 ms gain
