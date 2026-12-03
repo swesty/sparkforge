@@ -256,6 +256,33 @@ def test_the_oracle_splits_fixed_and_held_out_sets_with_a_floor_and_manifests(tm
     assert no_staging_left(tmp_path)
 
 
+def refuse_network(monkeypatch) -> list:
+    """Record, then refuse, every name lookup and every IP connection made from here on."""
+    import socket
+    attempts = []
+
+    def lookup(host, *a, **k):
+        attempts.append(("getaddrinfo", host))
+        raise socket.gaierror(socket.EAI_NONAME, "network refused by the test")
+
+    def connect(self, address, *a, **k):
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            attempts.append(("connect", address))
+            raise OSError("network refused by the test")
+        return real_connect(self, address, *a, **k)
+
+    def connect_ex(self, address, *a, **k):
+        if self.family in (socket.AF_INET, socket.AF_INET6):
+            attempts.append(("connect_ex", address))
+            return 111  # ECONNREFUSED
+        return real_connect_ex(self, address, *a, **k)
+    real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    return attempts
+
+
 def test_the_reference_is_plain_transformers_with_no_hub_kernels_and_no_network(tmp_path, monkeypatch):
     """transformers 5 swaps in Hugging Face Hub kernels unless told not to (USE_HUB_KERNELS defaults to
     YES), which on CUDA downloads code at load time. The oracle must turn that off itself, whatever
@@ -278,7 +305,11 @@ def test_the_reference_is_plain_transformers_with_no_hub_kernels_and_no_network(
         return real_tok(*a, **k)
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", spy_model)
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", spy_tok)
+    attempts = refuse_network(monkeypatch)
     run_oracle(model_dir, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    # Every attempt is recorded before it is refused, so a loader that catches the error and then
+    # finishes from local files still fails here.
+    assert attempts == []
     assert calls["model"]["use_kernels"] is False
     assert calls["model"]["local_files_only"] is True and calls["tokenizer"]["local_files_only"] is True
     assert getattr(models[0], "use_kernels", False) is False
