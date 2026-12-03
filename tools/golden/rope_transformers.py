@@ -19,9 +19,11 @@
 # Flash Next's positions go through Qwen4ExpTextRotaryEmbedding's interleaved mrope path with text
 # positions: all three (T, H, W) components equal, as the model builds them for text-only input.
 import json
+import os
 import platform
 import re
 import sys
+import tempfile
 
 import torch
 import transformers
@@ -106,8 +108,18 @@ def main(out):
     text = re.sub(r'\[\n\s*("[0-9a-f]{8}"(?:,\n\s*"[0-9a-f]{8}")*)\n\s*\]',
                   lambda m: "[" + re.sub(r",\n\s*", ", ", m.group(1)) + "]", text)
     assert json.loads(text) == doc
-    with open(out, "w") as f:
-        f.write(text + "\n")
+    # Write a temporary file beside the fixture and rename it over the fixture, so an interrupted or
+    # failed run leaves the existing file as it was.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(out)), prefix=".rope_transformers.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, out)
+    except BaseException:
+        os.unlink(tmp)
+        raise
     for c in cases:
         print(c["name"], c["module"], c["rope_type"], "rotary_dim", c["rotary_dim"], "attention_scaling", c["attention_scaling"])
 

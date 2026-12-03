@@ -40,15 +40,17 @@ fn ulps(a: f32, b: f32) -> u32 {
 /// sparkforge's frequencies equal transformers' bit for bit, and so does each angle
 /// `pos as f32 * inv[i]` that the kernels and the references form.
 ///
-/// `torch_off` lists the indices where torch's own f32 pow, on the host that recorded the golden
-/// file, is not the correctly rounded power that sparkforge uses (`qsa::inv_freq`). There the
-/// frequencies must differ by exactly 1 ulp, and the angle and cos/sin checks skip the pair (a
-/// 1-ulp frequency moves the angle at position 131071 by more than 1 ulp of cos).
-fn assert_frequencies(name: &str, ours: &[f32], c: &Value, torch_off: &[usize]) {
+/// `torch_off` lists `(index, bits)` where torch's own f32 pow, on the host that recorded the
+/// golden file, is not the correctly rounded power that sparkforge uses (`qsa::inv_freq`). There
+/// sparkforge's frequency must have exactly the listed bits, 1 ulp from transformers', and the angle
+/// and cos/sin checks skip the pair (a 1-ulp frequency moves the angle at position 131071 by more
+/// than 1 ulp of cos).
+fn assert_frequencies(name: &str, ours: &[f32], c: &Value, torch_off: &[(usize, u32)]) {
     let want = f32s(&c["inv_freq"]);
     assert_eq!(ours.len(), want.len(), "{name}: frequency count");
     for (i, (&a, &b)) in ours.iter().zip(&want).enumerate() {
-        if torch_off.contains(&i) {
+        if let Some(&(_, bits)) = torch_off.iter().find(|&&(j, _)| j == i) {
+            assert_eq!(a.to_bits(), bits, "{name}: inv_freq[{i}] = {a:e} ({:08x}), expected {bits:08x}", a.to_bits());
             assert_eq!(ulps(a, b), 1, "{name}: inv_freq[{i}] = {a:e}, transformers {b:e}: expected torch's 1-ulp pow difference here");
             continue;
         }
@@ -58,30 +60,44 @@ fn assert_frequencies(name: &str, ours: &[f32], c: &Value, torch_off: &[usize]) 
     }
     // sparkforge applies no cos/sin scaling for these RoPE types.
     assert_eq!(c["attention_scaling"].as_f64(), Some(1.0), "{name}: attention_scaling");
+    assert_positions(name, c);
     for p in c["positions"].as_array().unwrap() {
         let pos = p["position"].as_u64().unwrap();
-        for (i, (&inv, &want)) in ours.iter().zip(&f32s(&p["angle"])).enumerate().filter(|(i, _)| !torch_off.contains(i)) {
+        let angles = f32s(&p["angle"]);
+        assert_eq!(angles.len(), ours.len(), "{name}: one angle per frequency at position {pos}");
+        for (i, (&inv, &want)) in ours.iter().zip(&angles).enumerate().filter(|(i, _)| !off(torch_off, *i)) {
             let ang = pos as f32 * inv;
             assert_eq!(ang.to_bits(), want.to_bits(), "{name}: angle at position {pos}, pair {i}");
         }
     }
 }
 
+/// Whether pair `i` is one of `torch_off`'s indices.
+fn off(torch_off: &[(usize, u32)], i: usize) -> bool { torch_off.iter().any(|&(j, _)| j == i) }
+
+/// The golden case holds exactly the four positions the generator records.
+fn assert_positions(name: &str, c: &Value) {
+    let pos: Vec<u64> = c["positions"].as_array().unwrap().iter().map(|p| p["position"].as_u64().unwrap()).collect();
+    assert_eq!(pos, [1, 4095, 32767, 131071], "{name}: positions");
+}
+
 /// transformers' cos and sin use NeoX half-split pairs `(i, i + rot/2)` with one angle per pair, and
 /// sparkforge's exact sin/cos of the same f32 angle (in f64, as `verify` and the references compute
 /// it) rounds to within 1 ulp of transformers' f32 `cos`/`sin`. torch's f32 cos and sin on the CPU
 /// are not correctly rounded; they are accurate to about 1 ulp, so exact equality is not expected.
-fn assert_cos_sin(name: &str, ours: &[f32], c: &Value, torch_off: &[usize]) {
+fn assert_cos_sin(name: &str, ours: &[f32], c: &Value, torch_off: &[(usize, u32)]) {
     let half = ours.len();
     let mut worst = 0;
+    assert_positions(name, c);
     for p in c["positions"].as_array().unwrap() {
         let pos = p["position"].as_u64().unwrap();
         let (cos, sin) = (f32s(&p["cos"]), f32s(&p["sin"]));
-        assert_eq!(cos.len(), 2 * half, "{name}: cos width is the rotary dim");
+        assert_eq!(cos.len(), 2 * half, "{name}: cos width is the rotary dim at position {pos}");
+        assert_eq!(sin.len(), 2 * half, "{name}: sin width is the rotary dim at position {pos}");
         for i in 0..half {
             assert_eq!(cos[i].to_bits(), cos[i + half].to_bits(), "{name}: cos pair ({i}, {}) at {pos}", i + half);
             assert_eq!(sin[i].to_bits(), sin[i + half].to_bits(), "{name}: sin pair ({i}, {}) at {pos}", i + half);
-            if torch_off.contains(&i) { continue; }
+            if off(torch_off, i) { continue; }
             let (s, co) = ((pos as f32 * ours[i]) as f64).sin_cos();
             let (du, dv) = (ulps(co as f32, cos[i]), ulps(s as f32, sin[i]));
             assert!(du <= 1 && dv <= 1, "{name}: position {pos}, pair {i}: cos {co:e} vs {:e} ({du} ulp), sin {s:e} vs {:e} ({dv} ulp)", cos[i], sin[i]);
@@ -132,8 +148,10 @@ fn qwen3_frequencies_match_transformers() {
     assert!(m.rope_scaling.is_none() && m.hybrid.is_none());
     assert_eq!(c["rotary_dim"].as_u64(), Some(m.head_dim as u64));
     let inv = codegen::rope_inv_freq(&m);
-    assert_frequencies("qwen3", &inv, c, &[37]);
-    assert_cos_sin("qwen3", &inv, c, &[37]);
+    // 0x39b229fa = 1 / 2942.727295 (the correctly rounded power) in f32; transformers has 0x39b229fb.
+    let off = [(37, 0x39b229fa)];
+    assert_frequencies("qwen3", &inv, c, &off);
+    assert_cos_sin("qwen3", &inv, c, &off);
 }
 
 /// Flash Next: transformers' `Qwen4ExpTextRotaryEmbedding` with text positions (T = H = W) through
