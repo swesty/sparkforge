@@ -177,7 +177,7 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "json", "no_pdl"])]
         serve_steps: bool,
         /// With --serve-steps: positions the KV cache holds, the longest prefill plus its decode
-        /// steps [default: 8192]
+        /// steps [default: 8192, or max_position_embeddings if smaller]
         #[arg(long)]
         capacity: Option<usize>,
     },
@@ -315,17 +315,17 @@ fn generate_flash_next(
 }
 
 /// `generate --serve-steps`: loads a dense BF16 checkpoint as `generate` does, with a KV cache of
-/// `capacity` positions, captures the step graph, then answers step requests on stdin until it
+/// `capacity` positions (`serve::capacity`), captures the step graph, then answers step requests on stdin until it
 /// closes (`sparkforge::serve`). Only answers go to stdout.
 #[cfg(feature = "cuda")]
-fn serve_steps(dir: &std::path::Path, capacity: usize, cuda_include: &str) -> Result<()> {
+fn serve_steps(dir: &std::path::Path, capacity: Option<usize>, cuda_include: &str) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     let (spec, ck) = open_checkpoint(dir)?;
     anyhow::ensure!(spec.hybrid.is_none(), "--serve-steps drives the dense BF16 runtime; Flash Next decode is not wired to the step pipe yet");
     sparkforge::reference::require_dense(&spec)?;
     let p = checkpoint_plan(&spec);
     let m = &p.model;
-    anyhow::ensure!((1..=m.max_pos as usize).contains(&capacity), "--capacity {capacity} must be 1 to max_position_embeddings {}", m.max_pos);
+    let capacity = sparkforge::serve::capacity(capacity, m.max_pos as usize)?;
     let g = codegen::generate(&p);
     let b = sparkforge::weights::bind(&ck, m)?;
     let splits = p.attn.splits as usize;
@@ -885,7 +885,7 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "cuda")]
         Cmd::Generate { serve_steps: true, dir, capacity, cuda_include, .. } => {
-            serve_steps(&dir, capacity.unwrap_or(8192), &cuda_include)?;
+            serve_steps(&dir, capacity, &cuda_include)?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json, no_pdl, capacity, .. } => {

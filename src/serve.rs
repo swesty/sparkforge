@@ -15,7 +15,7 @@
 //! consumes one token at the next position. Every answer predicts the position after the last token
 //! consumed: `position`, the engine's greedy `top1` for it, and, when the request names an `expect`
 //! token, that token's natural-log probability under the step's logits (`logprob`, one log-softmax
-//! in f64 over the whole vocabulary; `null` when the logits are not finite). A decode request may
+//! in f64 over the whole vocabulary; `null` when any logit is not finite). A decode request may
 //! ask for `activations`: the residual stream at the consumed position at every layer boundary the
 //! oracle records (`hidden.0` is the embedding, `hidden.i` the output of decoder block i), each as
 //! base64 of little-endian bf16.
@@ -74,7 +74,11 @@ pub enum Request {
 
 impl Request {
     pub fn parse(line: &str) -> Result<Self> {
-        let w: Wire = serde_json::from_str(line).context("not a request")?;
+        // A derived struct also accepts its fields positionally from a JSON array; only an object is a
+        // request.
+        let v: serde_json::Value = serde_json::from_str(line).context("not a request")?;
+        ensure!(v.is_object(), "not a request: a request is a JSON object");
+        let w: Wire = serde_json::from_value(v).context("not a request")?;
         Ok(match (w.prefill, w.decode) {
             (Some(tokens), None) => {
                 ensure!(!w.activations, "activations are returned for decode requests only");
@@ -113,8 +117,12 @@ pub enum Answer {
     Error { error: String },
 }
 
-/// log P(`token`) under `logits`: one log-softmax in f64. `None` when the result is not finite.
+/// log P(`token`) under `logits`: one log-softmax in f64. `None` when any logit is not finite (an
+/// infinite or NaN logit elsewhere in the vocabulary would otherwise go unseen), or the result is not.
 pub fn logprob(logits: &[f32], token: usize) -> Option<f64> {
+    if !logits.iter().all(|x| x.is_finite()) {
+        return None;
+    }
     let max = logits.iter().fold(f64::NEG_INFINITY, |a, &x| a.max(f64::from(x)));
     let sum: f64 = logits.iter().map(|&x| (f64::from(x) - max).exp()).sum();
     let lp = f64::from(logits[token]) - max - sum.ln();
@@ -133,6 +141,22 @@ pub fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Default KV cache positions for `generate --serve-steps` when `--capacity` is not given.
+pub const DEFAULT_CAPACITY: usize = 8192;
+
+/// The KV cache positions to serve with: `requested` (`--capacity`) if given, which must be 1 to
+/// `max_pos` (the model's `max_position_embeddings`), or else `DEFAULT_CAPACITY` bounded by `max_pos`.
+pub fn capacity(requested: Option<usize>, max_pos: usize) -> Result<usize> {
+    ensure!(max_pos >= 1, "the model has no positions (max_position_embeddings is 0)");
+    match requested {
+        Some(c) => {
+            ensure!((1..=max_pos).contains(&c), "--capacity {c} must be 1 to max_position_embeddings {max_pos}");
+            Ok(c)
+        }
+        None => Ok(DEFAULT_CAPACITY.min(max_pos)),
+    }
 }
 
 /// One sequence at a time over an engine.
@@ -221,19 +245,27 @@ impl<E: StepEngine> Session<E> {
 
 /// Answers every request line from `input` on `output`, one line each, flushed before the next
 /// request is read. Returns at the end of `input`, or on the first read or write error.
-pub fn serve<E: StepEngine>(engine: E, input: impl BufRead, mut output: impl Write) -> Result<()> {
+pub fn serve<E: StepEngine>(engine: E, mut input: impl BufRead, mut output: impl Write) -> Result<()> {
     let mut session = Session::new(engine);
-    for line in input.lines() {
-        let line = line.context("reading a request")?;
-        if line.trim().is_empty() {
-            continue;
+    let mut bytes = Vec::new();
+    loop {
+        // Framed by newline in bytes, so a line that is not UTF-8 gets an error answer instead of
+        // ending the pipe.
+        bytes.clear();
+        if input.read_until(b'\n', &mut bytes).context("reading a request")? == 0 {
+            return Ok(());
         }
-        let answer = session.answer(&line);
+        let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let answer = match std::str::from_utf8(line) {
+            Ok(line) if line.trim().is_empty() => continue,
+            Ok(line) => session.answer(line),
+            Err(e) => Answer::Error { error: format!("not a request: the line is not UTF-8 ({e})") },
+        };
         serde_json::to_writer(&mut output, &answer)?;
         output.write_all(b"\n")?;
         output.flush().context("writing an answer")?;
     }
-    Ok(())
 }
 
 /// The dense GPU runtime (`forward::Runtime`, with prefill enabled and its step graph captured).

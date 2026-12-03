@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 use sparkforge::config::ModelSpec;
 use sparkforge::reference::{decode_step, DenseWeights, KvCache, Rng};
-use sparkforge::serve::{base64, logprob, serve, StepEngine};
+use sparkforge::serve::{base64, capacity, logprob, serve, StepEngine, DEFAULT_CAPACITY};
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, Read, Write};
 use std::rc::Rc;
@@ -180,9 +180,51 @@ fn logprob_is_one_log_softmax_and_null_when_not_finite() {
     assert!((logprob(&big, 1).unwrap() - (-2.0 - (1.0 + (-2.0f64).exp()).ln())).abs() < 1e-12);
     assert_eq!(logprob(&[0.0, f32::NAN], 0), None);
     assert_eq!(logprob(&[f32::NEG_INFINITY, 0.0], 0), None);
+    // A non-finite logit elsewhere in the vocabulary also gives null, though the expected token's
+    // log-softmax alone would come out finite (-ln 2 here).
+    assert_eq!(logprob(&[0.0, f32::NEG_INFINITY, 0.0], 2), None);
+    assert_eq!(logprob(&[0.0, f32::INFINITY, 0.0], 2), None);
     // serde_json writes the missing value as null.
     let answers = run(Constant { logits: vec![0.0, f32::NAN, 0.0], ..Constant::default() }, &[r#"{"prefill": [1], "expect": 2}"#]);
     assert!(answers[0]["logprob"].is_null() && answers[0]["expect"] == 2, "{}", answers[0]);
+    let answers = run(Constant { logits: vec![0.0, f32::NEG_INFINITY, 0.0], ..Constant::default() }, &[r#"{"prefill": [1], "expect": 2}"#]);
+    assert!(answers[0]["logprob"].is_null() && answers[0]["expect"] == 2, "{}", answers[0]);
+}
+
+#[test]
+fn the_default_capacity_fits_the_model_and_an_explicit_one_must() {
+    assert_eq!(DEFAULT_CAPACITY, 8192);
+    // A 4,096-position model starts without --capacity, at its own limit.
+    assert_eq!(capacity(None, 4096).unwrap(), 4096);
+    assert_eq!(capacity(None, 131_072).unwrap(), 8192);
+    assert_eq!(capacity(Some(4096), 4096).unwrap(), 4096);
+    assert_eq!(capacity(Some(1), 4096).unwrap(), 1);
+    for bad in [0, 4097] {
+        let e = capacity(Some(bad), 4096).unwrap_err().to_string();
+        assert!(e.contains(&format!("--capacity {bad} must be 1 to max_position_embeddings 4096")), "{e}");
+    }
+    assert!(capacity(None, 0).is_err());
+}
+
+#[test]
+fn a_json_array_is_not_a_request() {
+    // A derived struct would read these as the fields prefill, decode, expect, activations.
+    let answers = run(Constant::new(16), &[r#"{"prefill": [1, 2]}"#, "[null, 3, null, false]", r#"{"decode": 4}"#]);
+    assert!(answers[1]["error"].as_str().unwrap().contains("a request is a JSON object"), "{}", answers[1]);
+    assert_eq!(answers[2]["position"], 3, "{}", answers[2]);
+}
+
+#[test]
+fn a_line_that_is_not_utf8_gets_an_error_and_keeps_the_sequence() {
+    let mut out = vec![];
+    let input: &[u8] = b"{\"prefill\": [1, 2]}\n\xff\xfe\n{\"decode\": 4}\r\n{\"decode\": 5}";
+    serve(Constant::new(16), input, &mut out).unwrap();
+    let answers: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(answers.len(), 4, "{answers:?}");
+    assert!(answers[1]["error"].as_str().unwrap().contains("not UTF-8"), "{}", answers[1]);
+    // A CRLF line ending is accepted, and a last line without a newline is still a request.
+    assert_eq!(answers[2]["position"], 3, "{}", answers[2]);
+    assert_eq!(answers[3]["position"], 4, "{}", answers[3]);
 }
 
 /// A stub engine: every step predicts token 1 from `logits`; `fail_decode` makes the nth decode
