@@ -376,7 +376,7 @@ def test_how_each_quantization_loads(qc, override, record):
         assert kwargs["quantization_config"].dequantize is True
 
 
-@pytest.mark.parametrize("method", ["eetq", "fbgemm_fp8", "compressed-tensors", "gptq"])
+@pytest.mark.parametrize("method", ["nvfp4", "eetq", "fbgemm_fp8", "compressed-tensors", "gptq"])
 def test_a_quantizer_that_cant_dequantize_is_refused(method):
     transformers = pytest.importorskip("transformers")
     with pytest.raises(OracleError, match=f"{method}.*plain modules"):
