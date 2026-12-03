@@ -358,9 +358,12 @@ impl StepEngine for Dense<'_, '_> {
         self.m.hidden as usize
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
+        // Refused before the runtime is touched, so an empty prompt from a direct caller leaves the
+        // runtime as it was.
+        let &first = tokens.first().context("an empty prompt")?;
         // Setting position 0 first clears a failed earlier step's stale cursor, which would
         // otherwise refuse the prefill; position 0 attends nothing, so it is always allowed.
-        self.rt.set(0, tokens[0] as usize)?;
+        self.rt.set(0, first as usize)?;
         self.rt.prefill(tokens, 0)?;
         // The copy to pageable host memory returns once the prefill before it has finished.
         Ok(self.rt.tokens(tokens.len() - 1, tokens.len())?[0])

@@ -2,7 +2,8 @@
 //! and answer format, teacher-forced logprobs and activations against the CPU reference decode
 //! step, refused requests, the end of a sequence after an engine failure, and that no step runs
 //! before its request is read or after its answer is due. The GPU side (`serve::Dense`) is checked
-//! on a GB10 against `generate`'s greedy output.
+//! on a GB10 against `generate`'s greedy output, and by the last test here when
+//! `SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT` names a Llama 3.1 8B checkpoint.
 use anyhow::{bail, Result};
 use serde_json::Value;
 use sparkforge::config::ModelSpec;
@@ -381,7 +382,7 @@ fn an_engine_returning_the_wrong_activations_is_an_error() {
 }
 
 /// Hands out one request line per `fill_buf`, and before handing out line n checks that n answer
-/// lines have already been written.
+/// lines have already been written and flushed.
 struct OneLineAtATime {
     lines: Vec<Vec<u8>>,
     next: usize,
@@ -407,7 +408,7 @@ impl BufRead for OneLineAtATime {
     fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
         if self.offset == 0 && self.next < self.lines.len() {
             let answered = self.output.borrow().iter().filter(|&&b| b == b'\n').count();
-            assert_eq!(answered, self.next, "line {} was read before the answer to line {} was written", self.next + 1, self.next);
+            assert_eq!(answered, self.next, "line {} was read before the answer to line {} was flushed", self.next + 1, self.next);
             self.read.set(self.next + 1);
         }
         Ok(self.lines.get(self.next).map_or(&[], |l| &l[self.offset..]))
@@ -421,14 +422,20 @@ impl BufRead for OneLineAtATime {
     }
 }
 
-struct Shared(Rc<RefCell<Vec<u8>>>);
+/// A buffered writer: written bytes reach the shared output only when flushed, so a reader that
+/// checks the shared output sees only flushed answers.
+struct Shared {
+    pending: Vec<u8>,
+    flushed: Rc<RefCell<Vec<u8>>>,
+}
 
 impl Write for Shared {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.borrow_mut().extend_from_slice(buf);
+        self.pending.extend_from_slice(buf);
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
+        self.flushed.borrow_mut().append(&mut self.pending);
         Ok(())
     }
 }
@@ -441,7 +448,7 @@ fn each_step_runs_after_its_request_and_is_answered_before_the_next_is_read() {
     let engine = Constant { lines: Some(read.clone()), ..Constant::new(16) };
     let seen = engine.seen.clone();
     let input = OneLineAtATime { lines: requests.iter().map(|r| format!("{r}\n").into_bytes()).collect(), next: 0, offset: 0, read, output: output.clone() };
-    serve(engine, input, Shared(output.clone())).unwrap();
+    serve(engine, input, Shared { pending: vec![], flushed: output.clone() }).unwrap();
     // Step n ran only once line n had been read, and never with line n + 1 read.
     let lines: Vec<usize> = seen.borrow().iter().map(|c| c.1).collect();
     assert_eq!(lines, [1, 2, 3, 4]);
@@ -542,4 +549,46 @@ fn a_read_interrupted_mid_line_is_retried_and_the_line_answered_once() {
     let answers: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(answers.len(), 2, "{answers:?}");
     assert_eq!(answers[1]["position"], 3, "{}", answers[1]);
+}
+
+/// `serve::Dense` on a GB10, loaded as `generate --serve-steps` loads it, with Llama 3.1 8B at the
+/// path in `SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT`: an empty prefill is an error that leaves the
+/// runtime as it was, both before a sequence and in the middle of one. The prompt and its greedy
+/// tokens are `generate --tokens 128000,791,6864,315,9822,374`'s (sparkforge-probes
+/// `runs/2026-12-03-SHA-967-llama-3.1-8b-greedy-match-5729ebe`).
+#[cfg(feature = "cuda")]
+#[test]
+fn dense_refuses_an_empty_prefill_without_touching_the_runtime_on_gb10() {
+    let Some(dir) = std::env::var_os("SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT") else {
+        return;
+    };
+    use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
+    use sparkforge::serve::Dense;
+    let dir = sparkforge::weights::resolve_checkpoint_dir(std::path::Path::new(&dir)).unwrap();
+    let mut spec = ModelSpec::from_json(&sparkforge::weights::read_config(&dir).unwrap(), None).unwrap();
+    let ck = sparkforge::weights::Checkpoint::open_dir(&dir).unwrap();
+    spec.resolve_modules(ck.tensors.keys().map(String::as_str)).unwrap();
+    let p = sparkforge::plan::build(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+    let m = &p.model;
+    let (capacity, chunk) = (64, 64);
+    let g = sparkforge::codegen::generate(&p);
+    let b = sparkforge::weights::bind(&ck, m).unwrap();
+    let rbytes = runtime_bytes(m, p.attn.splits as usize, capacity) + prefill_bytes(m, chunk);
+    let admission = sparkforge::weights::admit_runtime(&ck, &b, rbytes).unwrap();
+    let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
+    unsafe { e.ctx().disable_event_tracking() };
+    let s = e.ctx().new_stream().unwrap();
+    let dd = sparkforge::device_weights::upload_dense(&s, &ck, &b, m, &admission, rbytes).unwrap();
+    let mut rt = Runtime::new(&s, Kernels::new(&p, &g, &e).unwrap(), m, &dd, capacity).unwrap();
+    rt.enable_prefill(PrefillKernels::new(&p, &g, &e).unwrap(), chunk).unwrap();
+    s.synchronize().unwrap();
+    drop(admission);
+    rt.capture().unwrap();
+    let mut dense = Dense::new(&mut rt, m);
+    let empty = dense.prefill(&[]).unwrap_err();
+    assert!(empty.to_string().contains("an empty prompt"), "{empty:#}");
+    assert_eq!(dense.prefill(&[128000, 791, 6864, 315, 9822, 374]).unwrap(), 264);
+    // In the middle of a sequence: the next decode continues it.
+    dense.prefill(&[]).unwrap_err();
+    assert_eq!(dense.decode(6, 264, false).unwrap().0, 3363);
 }
