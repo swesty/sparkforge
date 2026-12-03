@@ -9,8 +9,11 @@ Graphics clients (Xorg, a desktop shell) aren't compute apps and don't count.
 The harness never stops or signals another process. Before a measurement it waits for the GPU to
 be free of every process it didn't start (`wait_idle`), giving up after a timeout and naming them;
 during a measurement a `Watch` polls the same listing and records any newcomer, so the caller can
-discard the measurement and retry. A process that starts and exits between two polls (0.5 s apart by
-default) isn't seen.
+discard the measurement and retry. The watch polls every 5 s by default, with one more look at the
+end: what it looks for is a process holding a CUDA context, such as a serving lane, which lives far
+longer than that, while each nvidia-smi call costs the measured engine a little (on spark-5,
+2026-12-03, polling every 0.5 s slowed vLLM's Flash Next decode by 0.4-0.7%). A process that starts
+and exits between two polls isn't seen.
 
 On a host without nvidia-smi (the development Macs, CI) the listing is empty: there is no GPU for
 another process to use.
@@ -114,7 +117,7 @@ class Watch:
     process outside `allowed` seen during it; a failed listing counts too, since idleness then
     can't be shown. Use as a context manager around the measurement."""
 
-    def __init__(self, allowed: set[int] = frozenset(), *, poll_s: float = 0.5, query=None):
+    def __init__(self, allowed: set[int] = frozenset(), *, poll_s: float = 5, query=None):
         self.allowed = set(allowed)
         self.poll_s = poll_s
         self.query = query

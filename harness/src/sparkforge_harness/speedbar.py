@@ -253,7 +253,7 @@ class Settings:
     idle_timeout_s: float = 600
     idle_poll_s: float = 5
     overlap_retries: int = 3
-    watch_poll_s: float = 0.5
+    watch_poll_s: float = 5  # see `gpu`: each poll costs the measured engine a little
     gpu_query: object = None  # tests replace nvidia-smi
     env: dict | None = None
 
