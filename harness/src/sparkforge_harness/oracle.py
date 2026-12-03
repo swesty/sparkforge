@@ -40,6 +40,7 @@ world-readable (directories 0755, files 0644), the judge bundle owner-only (0700
 from __future__ import annotations
 
 import contextlib
+import copy
 import fcntl
 import glob
 import hashlib
@@ -148,6 +149,18 @@ def quantization_plan(cfg: dict, transformers) -> tuple[dict, dict | None]:
     # transformers skips quantization here, so only the model's own weight conversion can read the
     # quantized tensors; `check_load` refuses the load if any of them goes unread.
     return {}, {"quant_method": method, "weights": "no transformers quantizer; loaded by the model's own weight conversion"}
+
+
+def approved_config(cfg: dict, transformers):
+    """The model config built from the config.json the oracle checked and planned on, passed to the
+    loader so it can't read a different declaration from the file (a quantizer swapped in after
+    the plan was made would otherwise load)."""
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+    model_type = cfg.get("model_type")
+    if model_type not in CONFIG_MAPPING:
+        raise OracleError(f"config.json's model_type {model_type!r} is not one transformers "
+                          f"{transformers.__version__} knows")
+    return CONFIG_MAPPING[model_type].from_dict(copy.deepcopy(cfg))
 
 
 def check_load(ckpt: Path, info: dict) -> None:
@@ -700,7 +713,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             # ask for Hub kernels regardless fail inside hub_closed(); quant_kwargs dequantizes those
             # that can (quantization_plan).
             model, info = AutoModelForCausalLM.from_pretrained(
-                ckpt, dtype=torch.bfloat16, use_safetensors=True, trust_remote_code=False,
+                ckpt, config=approved_config(cfg, transformers), dtype=torch.bfloat16, use_safetensors=True, trust_remote_code=False,
                 attn_implementation="sdpa", device_map=device, use_kernels=False, local_files_only=True,
                 output_loading_info=True, **quant_kwargs)
         except Exception as e:  # any loader failure means no reference

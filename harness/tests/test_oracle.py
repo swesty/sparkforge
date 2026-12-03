@@ -451,6 +451,21 @@ def test_a_modelopt_checkpoint_loads_with_no_quantization_override(tmp_path, mon
     assert manifest["quantization"]["quant_method"] == "modelopt"
 
 
+def test_the_loader_uses_the_declaration_the_oracle_approved(tmp_path, monkeypatch):
+    """config.json is replaced with a bitsandbytes declaration after the plan is made and just
+    before the loader runs. The loader gets the approved config, so no quantizer is activated (on
+    this host bitsandbytes would fail with ImportError), and the run then publishes nothing because
+    the checkpoint changed."""
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    loads = spy_loader(monkeypatch, before=lambda: declare_quantization(model, BNB_4BIT))
+    with pytest.raises(OracleError, match="changed during the run"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert getattr(loads[0]["model"], "hf_quantizer", None) is None
+    assert getattr(loads[0]["model"].config, "quantization_config", None) is None
+    assert not (tmp_path / "oracle").exists()
+
+
 def test_scaled_weights_whose_scales_nothing_reads_are_refused(tmp_path, monkeypatch):
     """The block-FP8 fixture relabeled `modelopt`: transformers skips quantization, Llama has no
     conversion for the scale tensors, and the FP8 weights would load cast to BF16 without them."""
