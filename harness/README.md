@@ -112,7 +112,8 @@ Built so far:
     says token, key, secret or password (`PRIVATE_KEY=...`), alone, as an option's value
     (`--env=HF_TOKEN=...`, docker's attached `-eAPI_KEY=...`) or as a word of a shell body passed as one argument (`sh -c "export
     HF_TOKEN=...; ..."`, quoted or not: `export "HF_TOKEN"=...`), is refused before anything runs, since other processes can read command
-    lines. Credentials go through the environment, which the server inherits (`docker run -e NAME`
+    lines; so is a URL carrying user information (`https://user:pw@proxy`, `https://<token>@host`).
+    Credentials go through the environment, which the server inherits (`docker run -e NAME`
     without a value). Each of the three also takes `@<file>` holding its JSON, which keeps the template
     off the harness's own command line.
   - The harness never sends an API key. It can't tell what answers on the port until that answer is
@@ -120,8 +121,12 @@ Built so far:
     only and needs none, so a `VLLM_API_KEY` in the environment the server inherits is refused before
     anything runs, and a server that answers `/v1/models` with 401 stops the run. For the same reason
     the server must take requests from this host only. A template that says otherwise (`--host` with
-    anything but a loopback address; after `docker`, `podman` or `nerdctl`, a published port without a
-    loopback address, or `-P`) is refused before anything runs. What a template can't show (a wrapper
+    anything but a loopback address; `docker`, `podman` or `nerdctl` without `--network host`, since a
+    peer container on a bridge reaches the server at its container address; a published port without
+    a loopback address, or `-P`) is refused before anything runs. Once the server answers, every
+    process of the launch must also share the harness's network namespace (compared by the
+    namespace's inode, or, for a root process in a container, by its interfaces and local addresses
+    from `/proc/<pid>/net`, which any user can read), or the run stops. What a template can't show (a wrapper
     script) is checked once the server answers `/health`, before anything else: every launch (the
     profiled one too) connects to the port at each of the host's own non-loopback addresses (`ip -o
     addr show`, or `ifconfig`), and the run stops if anything answers there. That leaves an exposed
@@ -137,7 +142,11 @@ Built so far:
     read the command line, take the port after the check and answer as vLLM would still get prompts: the
     fleet runs everything under one account, which can read the judge directory anyway.
   - The bar's measure is the client time from the request to the last token (`e2e_s`, median over
-    repeats); decode tok/s is recorded for information. Every streamed token must carry a finite
+    repeats); decode tok/s is recorded for information. Every measurement, the first included, needs
+    evidence that it paid for its whole prefill: the command passes `--no-enable-prefix-caching`,
+    vLLM's prefix-cache hit counter is unchanged across it, or a `/reset_prefix_cache` just before it
+    answered 200. Otherwise the attempt fails, since a custom server may cache blocks smaller than the
+    16 tokens the distinct-prefix rule assumes. Every streamed token must carry a finite
     logprob, or the measurement fails like any other. A measurement another GPU process overlapped is
     discarded and retried (`--overlap-retries`, default 3); the retry counts only if vLLM's prefix-cache
     hit counter shows it paid for its prefill again, or `/reset_prefix_cache` (a `VLLM_SERVER_DEV_MODE`
@@ -177,7 +186,8 @@ Built so far:
     refused at once, without blocking on it, and so is a server log that another path also names (a
     hard link). `--judge-out` must be a directory of the invoking user's own, not a link to one. If
     only the final removal of `.speedbar-publishing` fails, both files are published and the report
-    the summary names stays; the error says to remove the marker by hand.
+    the summary names stays; the error says to remove the marker by hand. Any interruption before the
+    summary names the report (SIGTERM while waiting for a lock, say) removes it.
   - `timed.json` names the summary it belongs to (`summary`, an absolute path), and the oracle refuses a
     `timed.json` whose summary is missing or records another `timed_sha256`, at the start and again
     just before it publishes, so a publication during the oracle's run leaves nothing published. A judge directory whose
@@ -185,8 +195,11 @@ Built so far:
     and by `publish`, so two summaries never share one set of tokens. The oracle holds speedbar's
     publication lock (shared) from its last check of the generation until both of its bundles are
     committed. `--out` may not lie inside the checkpoint directory, and an existing file there is
-    replaced only if it is an earlier speedbar summary (otherwise the run is refused and the file kept
-    byte for byte). Publication locks are taken once per file, however each is reached (a hard link).
+    replaced only if it is an earlier speedbar summary, of this format or the previous release's
+    (otherwise the run is refused and the file kept byte for byte). `--judge-out` must be new, empty or
+    one speedbar marked as its own (`.sparkforge-speedbar-judge`), and a `timed.json` there must be
+    speedbar's, so another tool's files are never replaced or deleted. The oracle holds both of
+    speedbar's publication locks, the summary's and the judge directory's, in that order. Publication locks are taken once per file, however each is reached (a hard link).
   - SIGTERM or SIGHUP (a timeout, a closed terminal) stops the run like Ctrl-C: the server it started
     and every process under it are stopped and reaped, the port is released, and the exit status is
     128 + the signal. A "failed" result removes the earlier `timed.json`.

@@ -109,18 +109,24 @@ def _names_secret(name: str, assignment: bool = False) -> bool:
     return False
 
 
+_URL_USERINFO = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]+@")
+
+
 def secret_args(argv: list[str]) -> list[str]:
     """The arguments of `argv` that carry a credential, or name an option that takes one: an option
     such as --api-key or --hf-token (with or without =value), or a NAME=value assignment whose name
     says credential, alone (`docker run -e HF_TOKEN=...`, `env TOKEN=...`), as an option's value
     (`--env=HF_TOKEN=...`) or as a word of a shell body given as one argument (`sh -c "export
     HF_TOKEN=...; exec vllm serve ..."`). `-e HF_TOKEN` without a value, which passes the variable
-    through from the environment, is fine."""
+    through from the environment, is fine. Any URL that carries user information (`https://user:pw@proxy`,
+    `https://<token>@host`) counts too, whatever variable or option holds it."""
     def assigns_secret(text: str) -> bool:
         name = text.split("=", 1)[0]
         return "=" in text and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)) and _names_secret(name, True)
 
     def carries(word: str) -> bool:
+        if _URL_USERINFO.search(word):  # https://user:password@proxy, https://<token>@host
+            return True
         if word.startswith("-"):
             option, _, value = word.lstrip("-").partition("=")
             if _names_secret(option) or assigns_secret(value):  # --hf-token=..., --env=HF_TOKEN=...
@@ -145,17 +151,22 @@ CONTAINER_TOOLS = {"docker", "podman", "nerdctl"}
 
 def exposing_args(argv: list[str]) -> list[str]:
     """The arguments of a launch template that make the server listen beyond loopback, as far as the
-    template shows: `--host` with anything but a loopback address, and, after a container tool, a
-    published port without a loopback address (`-p 8000:8000`, `--publish=8000:8000`, `-P`). A
-    wrapper script can still do either; the reachability check after startup covers that."""
+    template shows: `--host` with anything but a loopback address; a container tool without the
+    host's network (`--network host`), since a peer container on a bridge could reach the server; and
+    a published port without a loopback address (`-p 8000:8000`, `--publish=8000:8000`, `-P`). A
+    wrapper script can still do any of these; the checks after startup (reachability, and the
+    server's network namespace) cover that."""
     out = []
-    container = False
+    container = None
+    host_network = False
     i = 0
     while i < len(argv):
         a = argv[i]
         nxt = argv[i + 1] if i + 1 < len(argv) else ""
-        if os.path.basename(a) in CONTAINER_TOOLS:
-            container = True
+        if os.path.basename(a) in CONTAINER_TOOLS and container is None:
+            container = os.path.basename(a)
+        if container and (a in ("--network=host", "--net=host") or (a in ("--network", "--net") and nxt == "host")):
+            host_network = True
         if a == "--host" and nxt not in LOOPBACK_HOSTS:
             out.append(a)
         elif a.startswith("--host=") and a.split("=", 1)[1] not in LOOPBACK_HOSTS:
@@ -173,6 +184,10 @@ def exposing_args(argv: list[str]) -> list[str]:
             if spec is not None and not any(spec.startswith(h + ":") for h in LOOPBACK_HOSTS):
                 out.append(a)
         i += 1
+    if container and not host_network:
+        # On a bridge network a peer container reaches the server at its container address, which no
+        # host-side check sees; with the host's network the loopback bind and the probe cover it.
+        out.append(f"{container} without --network host")
     return out
 
 
@@ -200,6 +215,38 @@ def local_addresses() -> list[str]:
                 out.add(str(ip))
         return sorted(out)
     raise Failure("neither `ip -o addr show` nor `ifconfig` lists this host's addresses")
+
+
+def _net_fingerprint(pid: str) -> tuple | None:
+    """What identifies the network namespace of /proc/<pid>, from files any user may read: its
+    interface names and its local addresses (IPv4 from net/fib_trie, IPv6 from net/if_inet6)."""
+    base = Path("/proc") / pid / "net"
+    try:
+        names = sorted(line.split(":", 1)[0].strip() for line in (base / "dev").read_text().splitlines()[2:]
+                       if ":" in line)
+        trie = (base / "fib_trie").read_text().splitlines()
+        v4 = sorted({prev.split()[-1] for prev, line in zip(trie, trie[1:]) if "/32 host LOCAL" in line})
+        try:
+            v6 = sorted({line.split()[0] for line in (base / "if_inet6").read_text().splitlines() if line.strip()})
+        except FileNotFoundError:
+            v6 = []
+    except (FileNotFoundError, NotADirectoryError, ProcessLookupError):
+        return None
+    return (tuple(names), tuple(v4), tuple(v6))
+
+
+def same_network(pid: int) -> bool | None:
+    """Whether process `pid` shares this process's network namespace: by the namespace's inode when
+    it can be read, otherwise (a root process in a container, as another user) by `_net_fingerprint`.
+    None when there is no /proc (not Linux) or the process is gone."""
+    try:
+        return os.stat(f"/proc/{pid}/ns/net").st_ino == os.stat("/proc/self/ns/net").st_ino
+    except PermissionError:
+        pass
+    except (FileNotFoundError, NotADirectoryError, ProcessLookupError):
+        return None
+    theirs, ours = _net_fingerprint(str(pid)), _net_fingerprint("self")
+    return None if theirs is None or ours is None else theirs == ours
 
 
 def reachable_on(port: int, addresses: list[str], timeout: float = 1.0) -> list[str]:

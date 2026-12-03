@@ -1322,16 +1322,19 @@ def test_the_oracle_holds_speedbars_publication_lock_from_its_last_check_through
     real = oracle.commit
     held = []
 
-    def committing(*a, **k):  # a speedbar publication now would need that lock exclusively
-        with open(timed.parent / ".timed.json.lock", "rb") as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held.append(False)
-            except BlockingIOError:
-                held.append(True)
+    summary_lock = tmp_path / ".speedbar.json.lock"
+
+    def committing(*a, **k):  # a speedbar publication now would need both locks exclusively
+        for lock in (summary_lock, timed.parent / ".timed.json.lock"):  # the summary's, even from another judge dir
+            with open(lock, "rb") as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                except BlockingIOError:
+                    held.append(True)
         return real(*a, **k)
     monkeypatch.setattr(oracle, "commit", committing)
     run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=timed)
-    assert held == [True]
+    assert held == [True, True]
     with open(timed.parent / ".timed.json.lock", "rb") as f:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)  # and it is released afterwards

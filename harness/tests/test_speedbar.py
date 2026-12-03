@@ -739,7 +739,7 @@ def marker_seen(e):
 
 
 @pytest.mark.parametrize("metrics, reset_status, ok", [
-    (False, 404, False),  # no counter and no reset: nothing shows the retry paid for its prefill
+    (False, 404, False),  # no counter and no reset: nothing shows any measurement paid for its prefill
     (False, 200, True),   # the reset answered
     (True, 404, True),    # the counter shows no cache hit (vLLM without VLLM_SERVER_DEV_MODE)
 ])
@@ -760,9 +760,10 @@ def test_an_overlap_retry_counts_only_with_evidence_its_prefill_wasnt_cached(env
         if ok:
             assert bar["kind"] == "vllm" and bar["contexts"][0]["discarded"] == 1 and bar["vllm"]["attempts"] == []
         else:
-            # That attempt fails; the next one, on a freshly started server with nothing cached, measures.
-            assert len(bar["vllm"]["attempts"]) == 1 and "can't be shown to have paid" in bar["vllm"]["attempts"][0]
-            assert bar["kind"] == "vllm" and bar["contexts"][0]["discarded"] == 0
+            # Not even a first measurement can be shown cold (a custom server may cache any block
+            # size), so every attempt fails.
+            assert bar["kind"] == "failed" and len(bar["vllm"]["attempts"]) == env["s"].retries + 1
+            assert all("can't be shown to have paid" in a for a in bar["vllm"]["attempts"])
     finally:
         lane.kill()
         lane.wait()
@@ -1170,7 +1171,7 @@ def test_a_profiled_run_another_gpu_process_overlaps_keeps_no_report(env):
 
 
 def test_a_link_at_a_judge_output_path_is_refused_and_its_target_left_alone(env):
-    env["judge"].mkdir(mode=0o700)
+    speedbar.prepare_judge(env["judge"])  # speedbar's own judge directory, from an earlier run
     target = env["tmp"] / "service-config.json"
     target.write_text("shared")
     target.chmod(0o640)
@@ -1297,7 +1298,7 @@ def _within(seconds, fn):
 
 
 def test_a_fifo_at_a_server_log_path_is_refused_without_blocking(env):
-    env["judge"].mkdir(mode=0o700)
+    speedbar.prepare_judge(env["judge"])  # speedbar's own judge directory, from an earlier run
     fifo = env["judge"] / "vllm-attempt1.log"
     os.mkfifo(fifo, 0o600)
     box = _within(10, lambda: go(env))
@@ -1477,12 +1478,18 @@ def test_a_template_binding_beyond_loopback_is_refused_before_launch(env, extra)
 
 def test_published_container_ports_must_name_loopback():
     run = ["docker", "run", "--rm", "img", "vllm", "serve", "{checkpoint}", "--host", "0.0.0.0"]
-    assert speedbar.exposing_args(["docker", "run", "-p", "8000:8000", "img"]) == ["-p"]
-    assert speedbar.exposing_args(["podman", "run", "--publish=8000:8000", "-P", "img"]) == ["--publish=8000:8000", "-P"]
-    assert speedbar.exposing_args(["docker", "run", "-p0.0.0.0:8000:8000", "img"]) == ["-p0.0.0.0:8000:8000"]
-    assert speedbar.exposing_args(["docker", "run", "-p", "127.0.0.1:8000:8000", "--publish", "[::1]:8000:8000",
+    h = ["--network", "host"]
+    assert speedbar.exposing_args(["docker", "run", *h, "-p", "8000:8000", "img"]) == ["-p"]
+    assert speedbar.exposing_args(["podman", "run", "--net=host", "--publish=8000:8000", "-P", "img"]) == [
+        "--publish=8000:8000", "-P"]
+    assert speedbar.exposing_args(["docker", "run", "--network=host", "-p0.0.0.0:8000:8000", "img"]) == [
+        "-p0.0.0.0:8000:8000"]
+    assert speedbar.exposing_args(["docker", "run", *h, "-p", "127.0.0.1:8000:8000", "--publish", "[::1]:8000:8000",
                                    "img", "vllm", "serve", "m", "--host", "127.0.0.1"]) == []
-    assert speedbar.exposing_args(run) == ["--host"]  # inside the container's own namespace too, as written
+    # On a bridge network a peer container reaches the server directly, whatever the host mapping.
+    assert speedbar.exposing_args(["docker", "run", "-p", "127.0.0.1:8000:8000", "img", "vllm", "serve", "m",
+                                   "--host", "127.0.0.1"]) == ["docker without --network host"]
+    assert speedbar.exposing_args(run) == ["--host", "docker without --network host"]
     # nsys's -p isn't a container port, and the default commands pass.
     assert speedbar.exposing_args(["nsys", "profile", "-p", "range@x", "vllm", "serve", "m"]) == []
     assert speedbar.exposing_args(speedbar.DEFAULT_COMMAND) == speedbar.exposing_args(speedbar.DEFAULT_PROFILE_COMMAND) == []
@@ -1526,7 +1533,7 @@ def test_a_failed_marker_removal_after_publishing_keeps_the_report_the_summary_n
 
 
 def test_a_hard_linked_server_log_is_refused_and_the_other_file_left_alone(env):
-    env["judge"].mkdir(mode=0o700)
+    speedbar.prepare_judge(env["judge"])  # speedbar's own judge directory, from an earlier run
     other = env["tmp"] / "service.conf"
     other.write_text("setting = 1\n")
     other.chmod(0o644)
@@ -1646,3 +1653,146 @@ def test_a_quoted_shell_export_of_a_credential_is_refused(env, capsys):
     for bad in ('HF_"TOK"EN=x vllm serve m', "export HF_TOKEN='x", "export HF\\_TOKEN=x", "--api'-'key x y"):
         assert speedbar.secret_args(["bash", "-c", bad]), bad
     assert speedbar.secret_args(["sh", "-c", 'exec vllm serve "m" --tokenizer "t"']) == []
+
+
+# --- codex-review cycle 2 after the second budget reset on PR #102 -------------------------------
+
+LEGACY = {"kind": "none", "why": "no vLLM server was given", "gpu": None, "checkpoint_identity": "ab" * 32,
+          "oracle_run": None, "prompts_sha256": None, "steps": 256,
+          "contexts": [{"ctx": 4096, "tok_s": None, "why": "no vLLM server was given"}]}
+
+
+def test_a_summary_from_the_previous_release_is_refreshed_in_place_and_kept_on_failure(env, monkeypatch):
+    legacy = (json.dumps(LEGACY, indent=2) + "\n").encode()
+    env["out"].write_bytes(legacy)
+    real = speedbar.publish_text
+
+    def failing(path, text, **kw):
+        if Path(path).name == "timed.json":
+            raise OSError("disk full")
+        real(path, text, **kw)
+    monkeypatch.setattr(speedbar, "publish_text", failing)
+    with pytest.raises(OSError):
+        go(env)
+    assert env["out"].read_bytes() == legacy  # put back byte for byte
+    monkeypatch.undo()
+    assert go(env)["kind"] == "vllm" and json.loads(env["out"].read_text())["format"] == speedbar.FORMAT
+    env["out"].write_text(json.dumps({"kind": "none", "contexts": []}))  # looks alike, isn't one
+    with pytest.raises(OSError, match="isn't a speedbar summary"):
+        go(env)
+
+
+def test_a_server_in_another_network_namespace_gets_no_prompt(env):
+    env["s"].same_network = lambda pid: False  # a container on a bridge, say
+    with pytest.raises(Stop, match="another network namespace"):
+        go(env)
+    assert Fake.cfg["bodies"] == [] and not serving(env["ready"]) and not env["out"].exists()
+
+
+def test_the_network_namespace_comparison_on_this_host():
+    from sparkforge_harness import vllm_server
+    if not Path("/proc/self/ns/net").exists():
+        assert vllm_server.same_network(os.getpid()) is None  # no /proc: nothing to compare
+        pytest.skip("no /proc on this host")
+    assert vllm_server.same_network(os.getpid()) is True
+    assert vllm_server._net_fingerprint("self") == vllm_server._net_fingerprint(str(os.getpid()))
+
+
+def test_a_url_carrying_credentials_is_refused_from_a_template_file(env, capsys):
+    cmd = ["docker", "run", "--network", "host", f"--env=HTTPS_PROXY=https://user:{SENTINEL}@proxy.example:8443",
+           "img", "vllm", "serve", "{checkpoint}", "{served_name}"]
+    f = env["tmp"] / "cmd.json"
+    f.write_text(json.dumps(cmd))
+    with pytest.raises(SystemExit) as e:
+        cli(env, "--vllm-command", f"@{f}", "--no-profile")
+    err = capsys.readouterr()
+    assert e.value.code == 2 and "carries a credential" in err.err and SENTINEL not in err.err + err.out
+    assert not env["ready"].exists()
+    assert speedbar.secret_args(["--env=X=https://ghp_token@github.com/o/r", "sh", "-c", "curl https://u:p@h/x"]) == [
+        "--env=X=https://ghp_token@github.com/o/r", "curl https://u:p@h/x"]
+    assert speedbar.secret_args(["-e", "HTTPS_PROXY", "--env=HTTPS_PROXY=https://proxy.example:8443"]) == []
+
+
+def test_sigterm_while_waiting_for_the_publication_lock_removes_the_report(env):
+    import fcntl
+    bar, text = speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=texts(4), fixed=FIXED,
+                             judge_out=env["judge"], profile=env["profile"])
+    report = Path(bar["profile"]["path"])
+    assert report.exists()
+    lock = env["out"].with_name(f".{env['out'].name}.lock")
+    with open(lock, "a") as holder:  # another publisher holds the summary's lock
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+        with speedbar.stop_on_signals(), pytest.raises(speedbar.Terminated):
+            speedbar.publish(env["out"], env["judge"], bar, text)
+    assert not report.exists() and not env["out"].exists()
+
+
+def test_an_interruption_after_the_summary_names_the_report_keeps_it(env, monkeypatch):
+    real = speedbar.publish_text
+
+    def interrupted(path, text, **kw):
+        if Path(path).name == "timed.json":
+            raise speedbar.Terminated(signal.SIGTERM)
+        real(path, text, **kw)
+    monkeypatch.setattr(speedbar, "publish_text", interrupted)
+    with pytest.raises(speedbar.Terminated):
+        go(env)
+    bar = json.loads(env["out"].read_text())
+    assert Path(bar["profile"]["path"]).exists() and (env["judge"] / timed_mod.PUBLISHING).exists()
+
+
+def test_a_judge_directory_holding_another_tools_files_is_refused(env):
+    env["judge"].mkdir(mode=0o700)
+    (env["judge"] / "notes.txt").write_text("mine")
+    with pytest.raises(OSError, match="isn't a speedbar judge directory"):
+        go(env)
+    assert os.listdir(env["judge"]) == ["notes.txt"] and not env["ready"].exists()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_another_tools_timed_json_is_never_replaced_or_deleted(env, fails):
+    speedbar.prepare_judge(env["judge"])
+    theirs = env["judge"] / "timed.json"
+    theirs.write_text('{"steps": 3}')
+    if fails:
+        oom(env)  # every attempt fails, which would delete an earlier timed.json of speedbar's
+    with pytest.raises(OSError, match="isn't speedbar's"):
+        go(env)
+    assert theirs.read_text() == '{"steps": 3}' and not env["out"].exists()
+
+
+@pytest.mark.parametrize("command_extra, reset_status, kind", [
+    ([], 404, "failed"),                             # nothing shows even the first prefill was cold
+    ([], 200, "vllm"),                               # a reset before each measurement does
+    (["--no-enable-prefix-caching"], 404, "vllm"),   # the command turns the cache off
+])
+def test_every_measurement_needs_evidence_of_a_cold_prefill(env, command_extra, reset_status, kind):
+    Fake.cfg.update(metrics=False, reset_status=reset_status)
+    if command_extra:
+        env["s"].command = stand_in(env["ready"], extra=command_extra)
+    bar = go(env)
+    assert bar["kind"] == kind
+    if kind == "failed":
+        assert all("can't be shown to have paid" in a for a in bar["vllm"]["attempts"])
+
+
+def test_with_the_cache_off_an_overlap_retry_needs_no_other_evidence(env):
+    lane = subprocess.Popen(SLEEP)
+    try:
+        Fake.cfg.update(metrics=False, reset_status=404)
+        env["s"].command = stand_in(env["ready"], extra=["--no-enable-prefix-caching"])
+        state = {"left": 1}
+
+        def lane_takes_a_request(body):
+            if is_timed(body) and state["left"]:
+                state["left"] -= 1
+                env["gpu"]["procs"] = [GpuProcess(lane.pid, "VLLM::EngineCore", None)]
+                time.sleep(0.1)
+                env["gpu"]["procs"] = []
+        Fake.cfg["on_request"] = lane_takes_a_request
+        bar = go(env)
+        assert bar["kind"] == "vllm" and bar["contexts"][0]["discarded"] == 1 and bar["vllm"]["attempts"] == []
+    finally:
+        lane.kill()
+        lane.wait()

@@ -786,10 +786,9 @@ OVERLAP_RETRIES = 3
 
 
 @contextlib.contextmanager
-def _timed_lock(timed: Path):
-    """A shared flock on speedbar's publication lock beside `timed` (`.timed.json.lock`, which a
-    publication holds exclusively while it replaces speedbar.json and timed.json)."""
-    path = Path(timed).parent / ".timed.json.lock"
+def _shared_lock(path: Path):
+    """A shared flock on one of speedbar's publication locks (beside the summary, and beside
+    timed.json), which a publication holds exclusively while it replaces speedbar.json and timed.json."""
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -936,7 +935,11 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
         # Speedbar's own lock beside timed.json is held (shared) from this check until both bundles are
         # committed, so no publication can land in between.
         if timed is not None:
-            held.enter_context(_timed_lock(Path(timed)))
+            # In the order a speedbar publication takes them: the summary's lock, then timed.json's.
+            # A writer to the same summary with another judge directory needs the first.
+            summary = Path(timed_doc["summary"])
+            held.enter_context(_shared_lock(summary.with_name(f".{summary.name}.lock")))
+            held.enter_context(_shared_lock(Path(timed).parent / ".timed.json.lock"))
         if timed is not None and _timed_generation(Path(timed), identity["sha256"])[0] != timed_bytes:
             raise OracleError(f"{timed} was replaced by another speedbar publication while the oracle ran, so the "
                               "references are for tokens its summary no longer names; nothing was published")

@@ -77,7 +77,7 @@ from . import timed as timed_mod
 from .files import publish_text, read_regular
 from .provenance import checkpoint_identity
 from .vllm_server import (DEFAULT_COMMAND, DEFAULT_PROFILE_COMMAND, SERVED_NAME, Failure, RegistryError, Server,
-                          ServerFailed, counter, exposing_args, local_addresses, reachable_on, fill, http_post, launch_processes, listening, registry,
+                          ServerFailed, counter, exposing_args, local_addresses, reachable_on, same_network, fill, http_post, launch_processes, listening, registry,
                           secret_args, served_identity)
 
 FORMAT = "sparkforge-speedbar/2"
@@ -285,6 +285,7 @@ class Settings:
     watch_poll_s: float = 5  # see `gpu`: each poll costs the measured engine a little
     gpu_query: object = None  # tests replace nvidia-smi
     host_addresses: object = None  # tests replace the host's address listing (local_addresses)
+    same_network: object = None  # tests replace the network-namespace comparison (vllm_server.same_network)
     env: dict | None = None
 
 
@@ -351,6 +352,14 @@ def _launch(template: list[str], ckpt: Path, identity: str, s: Settings, log: Pa
             raise Stop(f"something answers on port {s.port} at {', '.join(exposed)}, not only on loopback, so other "
                        "hosts could send the server work during a measurement; bind it to 127.0.0.1 (vllm serve "
                        f"--host 127.0.0.1; docker: -p 127.0.0.1:{s.port}:{s.port}, or --network host)")
+        # A server in a network namespace of its own (a container on a bridge) can be reached by its
+        # peers at an address no check from here sees, so every process of the launch must share ours.
+        apart = [pid for pid in sorted(launch_processes(server.proc.pid, name))
+                 if (s.same_network or same_network)(pid) is False]
+        if apart:
+            raise Stop(f"the server runs in another network namespace (pid {apart[0]}), where peers (other containers "
+                       "on its bridge) could reach it at an address the harness can't check; run it on the host's "
+                       "network (docker: --network host) bound to 127.0.0.1")
         try:
             root = served_root(url, name)
         except Unauthorized as e:
@@ -405,13 +414,21 @@ def _attribute(server: Server, name: str, s: Settings) -> set[int]:
 
 def _measure_one(url: str, name: str, s: Settings, prefix: list[int], allowed: set[int], server: Server) -> dict:
     """One timed sequence, measured on an otherwise idle GPU. An overlapped run is discarded and
-    retried. The discarded run prefilled the same prefix, so a retry counts only with positive
-    evidence that it paid for its prefill again: vLLM's prefix-cache hit counter read before and
-    after it (and unchanged), or a reset of the prefix cache that answered 200."""
+    retried. Every run, the first included, counts only with positive evidence that it paid for its
+    whole prefill: the command passes --no-enable-prefix-caching, or vLLM's prefix-cache hit counter
+    read before and after it is unchanged, or a reset of the prefix cache just before it answered
+    200. The distinct-prefix rule alone isn't enough, since a custom server may cache smaller blocks."""
     discarded = []
-    cleared = True  # the first run's prefix is fresh: no other prompt shares a cache block with it
+    cache_off = _cache_disabled(s.command)
     for _ in range(s.overlap_retries + 1):
         gpu_mod.wait_idle(allowed, timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
+        cleared = cache_off
+        if not cache_off and (discarded or counter(s.port, "vllm:prefix_cache_hits_total") is None):
+            # The discarded run cached this prefix, or no counter can show a hit: clear the cache first.
+            try:
+                cleared = http_post(s.port, "/reset_prefix_cache") == 200
+            except (OSError, http.client.HTTPException):
+                cleared = False
         hits0 = counter(s.port, "vllm:prefix_cache_hits_total")
         with gpu_mod.Watch(allowed, poll_s=s.watch_poll_s, query=s.gpu_query) as w:
             try:
@@ -429,16 +446,14 @@ def _measure_one(url: str, name: str, s: Settings, prefix: list[int], allowed: s
                     raise _Attempt(f"vLLM's prefix cache supplied {hits1 - hits0:.0f} prompt tokens, so the prefill "
                                    "wasn't timed in full; start vLLM with --no-enable-prefix-caching")
             elif not cleared:
-                raise _Attempt("a retried measurement can't be shown to have paid for its prefill again: /metrics has "
-                               "no vllm:prefix_cache_hits_total and /reset_prefix_cache didn't answer 200")
+                raise _Attempt("the measurement can't be shown to have paid for its whole prefill: the command doesn't "
+                               "pass --no-enable-prefix-caching, /metrics has no vllm:prefix_cache_hits_total, and "
+                               "/reset_prefix_cache didn't answer 200 (a cache block of any size could have been "
+                               "reused)")
             r["discarded"] = discarded
             return r
         discarded.append(w.why())
         _say(f"discarded a measurement: {w.why()}; retrying")
-        try:
-            cleared = http_post(s.port, "/reset_prefix_cache") == 200
-        except (OSError, http.client.HTTPException):
-            cleared = False
     raise Stop(f"every one of {s.overlap_retries + 1} measurements was overlapped by another GPU process "
                f"({discarded[-1]}); the harness never stops another process, so free the GPU and rerun")
 
@@ -530,6 +545,9 @@ def _profile_call(port: int, path: str, headers: dict | None = None) -> int | st
         return type(e).__name__
 
 
+JUDGE_MARK = ".sparkforge-speedbar-judge"
+
+
 def prepare_judge(judge_out: Path) -> Path:
     """The judge-only directory, owner-only (0700), made before anything writes into it. It must be a
     directory itself, not a link to one, and this user's: its mode is changed through a descriptor
@@ -545,6 +563,17 @@ def prepare_judge(judge_out: Path) -> Path:
             raise OSError(f"{judge_out} isn't a directory")
         if st.st_uid != os.getuid():
             raise OSError(f"{judge_out} belongs to uid {st.st_uid}, not this user; the judge directory must be your own")
+        # Only speedbar's own directory: one it made (empty when first used) and marked, so a directory
+        # holding another tool's files is never written into, nor its files replaced or deleted.
+        marker = judge_out / JUDGE_MARK
+        if not marker.exists():
+            entries = os.listdir(judge_out)
+            if entries:
+                raise OSError(f"{judge_out} already holds files ({', '.join(sorted(entries)[:3])}) and isn't a speedbar "
+                              "judge directory; use an empty or new --judge-out")
+            publish_text(marker, "sparkforge speedbar judge directory\n", mode=0o600)
+        elif not stat.S_ISREG(os.lstat(marker).st_mode):
+            raise OSError(f"{marker} isn't a regular file")
         os.fchmod(fd, 0o700)
     finally:
         os.close(fd)
@@ -571,6 +600,12 @@ def write_judge(judge_out: Path, name: str, text: str) -> Path:
     _replaceable(path)
     publish_text(path, text, mode=0o600)
     return path
+
+
+def _cache_disabled(template: list[str] | None) -> bool:
+    """Whether the template itself turns vLLM's prefix cache off (the last word on it wins)."""
+    flags = [a for a in (template or []) if a in ("--no-enable-prefix-caching", "--enable-prefix-caching")]
+    return bool(flags) and flags[-1] == "--no-enable-prefix-caching"
 
 
 def _uses_served_name(template: list[str]) -> bool:
@@ -823,34 +858,45 @@ def publish(out: Path, judge_out: Path, bar: dict, timed_text: str | None) -> No
         timed_text = json.dumps(doc, allow_nan=False) + "\n"
         bar["timed_sha256"] = hashlib.sha256(timed_text.encode()).hexdigest()
     report = Path(bar["profile"]["path"]) if isinstance(bar.get("profile"), dict) and "path" in bar["profile"] else None
+    state = {"named": False}  # whether the summary on disk names this run's report
     try:
         prepare_judge(judge_out)
         with _locked(out.with_name(f".{out.name}.lock"), judge_out / ".timed.json.lock"):
-            _publish(out, judge_out, timed_path, bar, timed_text)
-    except Published:
-        raise  # the summary names the report now
-    except OSError:
-        # This run's report has a path of its own that no published summary names; don't leave it,
-        # whether the judge directory, the locks, the summary or the tokens failed.
-        if report is not None:
+            _publish(out, judge_out, timed_path, bar, timed_text, state)
+    except BaseException:
+        # This run's report has a path of its own; unless the summary on disk names it, nothing does,
+        # whatever stopped the publication (a failed write, a lock, SIGTERM while waiting for one).
+        if report is not None and not state["named"]:
             report.unlink(missing_ok=True)
         raise
 
 
 def check_judge_owner(out: Path, judge_out: Path) -> None:
-    """Refuses a judge directory whose timed.json belongs to another summary that still exists:
-    publishing there would leave that summary naming tokens that are gone. Raises OSError."""
+    """Refuses a judge directory whose timed.json isn't speedbar's, or belongs to another summary that
+    still exists: publishing there would destroy another tool's file, or leave that summary naming
+    tokens that are gone. Raises OSError."""
+    path = Path(judge_out) / "timed.json"
     try:
-        doc = json.loads(read_regular(Path(judge_out) / "timed.json"))
+        doc = json.loads(read_regular(path))
     except FileNotFoundError:
         return
     except ValueError:
-        return  # not a timed.json anyone can use; publishing replaces it
-    owner = doc.get("summary") if isinstance(doc, dict) else None
+        doc = None
+    if not isinstance(doc, dict) or doc.get("format") != timed_mod.FORMAT:
+        raise OSError(f"{path} exists and isn't speedbar's ({timed_mod.FORMAT}); the harness won't replace or delete "
+                      "it, so use another --judge-out")
+    owner = doc.get("summary")
     if isinstance(owner, str) and Path(owner) != Path(out).resolve() and Path(owner).exists():
         raise OSError(f"{judge_out} holds the timed sequences of another summary, {owner}; publishing here would "
                       "leave that summary naming tokens that are gone. Use a fresh --judge-out, or remove that "
                       "summary first")
+
+
+def _legacy_summary(doc: dict) -> bool:
+    """A summary from the speed bar before this format (PR #74): no `format`, kind "vllm" or "none",
+    and its steps, checkpoint identity and per-context list."""
+    return ("format" not in doc and doc.get("kind") in ("vllm", "none") and isinstance(doc.get("contexts"), list)
+            and isinstance(doc.get("steps"), int) and "checkpoint_identity" in doc)
 
 
 def check_replaceable_summary(out: Path) -> bytes | None:
@@ -865,13 +911,13 @@ def check_replaceable_summary(out: Path) -> bytes | None:
         doc = json.loads(old)
     except ValueError:  # not JSON, or not UTF-8
         doc = None
-    if not isinstance(doc, dict) or doc.get("format") != FORMAT:
+    if not (isinstance(doc, dict) and (doc.get("format") == FORMAT or _legacy_summary(doc))):
         raise OSError(f"{out} exists and isn't a speedbar summary ({FORMAT}); the harness won't replace it, so "
                       "choose another --out or remove it first")
     return old
 
 
-def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text: str | None) -> None:
+def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text: str | None, state: dict) -> None:
     check_judge_owner(out, judge_out)
     old = check_replaceable_summary(out)  # kept as bytes, to be put back exactly
     # Marks the pair as in transit until both are in place: a run killed in between leaves it, and
@@ -884,6 +930,7 @@ def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text
     publish_text(marker, json.dumps({"timed_sha256": bar.get("timed_sha256")}) + "\n", mode=0o600)
     try:
         publish_text(out, json.dumps(bar, indent=2, allow_nan=False) + "\n")
+        state["named"] = True
     except OSError:
         if not interrupted:
             marker.unlink()  # nothing was replaced, and what was there matched
@@ -899,6 +946,7 @@ def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text
                 out.unlink(missing_ok=True)
             else:
                 publish_text(out, old)
+            state["named"] = False
         except OSError as e2:  # the marker stays: the pair isn't coherent
             raise OSError(f"couldn't write {timed_path} ({e}), and then couldn't restore {out} ({e2}); remove both "
                           "before using either") from e
