@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import re
+import stat
 import sys
 import tempfile
 
@@ -116,6 +117,8 @@ def main(out):
             f.write(text + "\n")
             f.flush()
             os.fsync(f.fileno())
+        # mkstemp creates the file 0600; keep the fixture's own mode (0644 for a new one).
+        os.chmod(tmp, stat.S_IMODE(os.stat(out).st_mode) if os.path.exists(out) else 0o644)
         os.replace(tmp, out)
     except BaseException:
         os.unlink(tmp)
