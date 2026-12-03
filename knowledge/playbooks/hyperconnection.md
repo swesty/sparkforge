@@ -57,10 +57,15 @@ and probes:runs/2026-12-01-SHA-915-nsys-node-4096, computed by probes:SHA-1027-h
   (windows fixed from the PDL trace as in `window_rank.py`) also hold `moe_mixed_down` and the DeltaNet chain: 4,241 MB,
   a 16.15 ms floor at 262.6 GB/s. They take 19.69 ms with PDL, 3.53 ms over, against 3.98 ms without PDL and
   4.23 ms at `b5efc54`. That includes the non-HC kernels' own excess.
-- **Sizing:** at the same bytes, a faster HC kernel can gain at most 1.08 ms per step without overlap. Under PDL the
-  gain falls somewhere between the charged 0.29 ms and the windows' 3.53 ms, depending on which kernel the
-  overlap is credited to. A change that removes HC bytes lowers the floor itself by the bytes removed / 262.6 GB/s,
-  which is larger (see "Fewer HC bytes?").
+- **Sizing:** at the same bytes and with plain graph edges (`--no-pdl`), a faster HC kernel gains at most its excess:
+  1.08 ms per step if it reaches 262.6 GB/s, 1.27 ms at 273 GB/s. Under PDL the trace gives no range for an HC
+  change's gain: 0.29 ms and 3.53 ms are trace metrics, not bounds. A change that only shortens weight loads already
+  hidden behind the previous kernel gains nothing while the step's critical path stays the same (item 5 under "What
+  the measurements say": about 2 µs faster in `verify`, 4K step unchanged). The windows' 3.53 ms also includes the MoE
+  and DeltaNet kernels' own excess, which a faster HC kernel has not been shown to recover. Under PDL, size an HC
+  change by the 4K step time alone: repeated same-session PDL runs of the base and of the isolated change, counting a
+  gain only if it exceeds the base's run-to-run spread (0.15 ms in item 5). A change that removes HC bytes lowers the
+  floor itself by the bytes removed / 262.6 GB/s, which is larger (see "Fewer HC bytes?").
 
 The two kernels cannot be one without a grid-wide barrier: every up output needs every down output (code:
 `openspec/changes/archive/2026-11-28-add-hyperconnection/design.md`, decision 1).
@@ -175,7 +180,8 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
   gemv_hc_up` window and the 4K step against a same-session base. Adopt only if the window falls by more than its
   run-to-run spread.
 - **Fewer HC bytes?** The bytes are a larger lever than the excess over the floor. That excess is 1.08 ms on main
-  without overlap, and 0.29 ms charged under PDL (see "The limit", measured). 4-bit weights with scales (4.5 bits per
+  without overlap (measured); under PDL no HC-only excess is measured, and the 0.29 ms charge is an attribution
+  (see "The limit"). 4-bit weights with scales (4.5 bits per
   value) would read about 361 MB instead of 1,283 MB, lowering the HC floor by about 3.5 ms per step at 262.6 GB/s.
   MXFP8 (8.25 bits) would read about 662 MB, about 2.4 ms lower (unverified arithmetic: assumes the quantized GEMVs
   reach the same bandwidth, and ignores the overlap with neighbouring kernels). Decision experiment: quantize the HC weights offline, compare logits against BF16 on the fleet prompts, and accept
@@ -193,7 +199,9 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
 3. Confirm in the graph with `byte_budget.py` and `window_rank.py`, as in [gemv-m1.md](gemv-m1.md#measuring-a-gemv-on-gb10).
    Rank windows: HC down shares a window with whichever kernel precedes it, and a faster HC down can leave the window
    unchanged. For the HC over-floor figure in all three views (start to end, charge, windows), run
-   probes:SHA-1027-hc-over-floor-main/hc_over_floor.py on a PDL trace and a `--no-pdl` trace of the same build. A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user before every stop.
+   probes:SHA-1027-hc-over-floor-main/hc_over_floor.py on a PDL trace and a `--no-pdl` trace of the same build. Those
+   figures describe a trace; they do not predict a change's gain under PDL. For that, compare the 4K step time of the
+   base and the change over repeated runs in one session. A full-model run stops the spark-5 Flash Next lane (`:8112`); ask the user before every stop.
 4. Check greedy tokens against the same build, not across builds, when the change reorders a reduction.
 5. For stalls and bytes, Nsight Compute on `verify`'s launch, as root, cold L2 (exact command in
    probes:SHA-941-hc-down/README.md, ncu section).
