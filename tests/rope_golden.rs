@@ -4,7 +4,8 @@
 //! produce on the CPU in f32 (`LlamaRotaryEmbedding`, `Qwen4ExpTextRotaryEmbedding`), for the
 //! config.json files sparkforge ships. `tools/golden/rope_transformers.py` writes it; the file
 //! records the transformers and torch versions and the command. Every f32 is stored as its bit
-//! pattern.
+//! pattern. The same script on spark-5 (Linux aarch64, torch 2.15.0+cu132) writes identical values
+//! (sparkforge-probes `SHA-1036-rope-golden/`).
 //!
 //! Before this test, `verify` and the reference model used the same `rope_inv_freq` as the
 //! generator, so the formula was only checked against itself.
