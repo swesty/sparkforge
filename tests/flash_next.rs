@@ -1535,3 +1535,138 @@ fn flash_next_attention_reads_selected_fp8_rows_on_gb10() {
         assert!(row[1..].iter().all(|&x| x == 0));
     }
 }
+
+/// Kernels that load or prefetch weights before their wait, so the loads overlap the previous
+/// kernel. Before the wait they may name only their weight parameters (`WEIGHTS`); every other
+/// kernel's body must start with the wait.
+const PDL_PREFETCH: &[&str] = &[
+    "gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up",
+    "gemv_gdn_in_proj", "gemv_gdn_out_proj", "gemv_qsa_in_proj", "gemv_qsa_o_proj",
+    "gemv_lm_head", "gemv_ple_key_proj", "gemv_ple_value_proj",
+];
+const WEIGHTS: &[&str] = &["W", "Wd", "Wi"];
+
+/// The parameter names of the generated kernel `entry`, read from its signature.
+fn kernel_params(src: &str, entry: &str) -> Vec<String> {
+    let body = codegen::kernel_body(src, entry).unwrap();
+    let start = body.as_ptr() as usize - src.as_ptr() as usize;
+    let signature = &src[..start];
+    let open = signature.rfind(&format!("\n{entry}(")).unwrap() + entry.len() + 2;
+    let close = signature.rfind(')').unwrap();
+    signature[open..close].split(',').map(|param| {
+        param.trim().rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap().to_string()
+    }).collect()
+}
+
+/// Checks that `entry` executes a wait and that only weights come before it: a prefetch kernel names
+/// no parameter but its weights before the wait, and every other kernel has no code before it.
+/// Comments don't count, as code or as a wait.
+fn wait_order(src: &str, entry: &str) -> Result<(), String> {
+    let body = codegen::kernel_body(src, entry).ok_or_else(|| format!("no body for {entry}"))?;
+    let wait = codegen::first_wait(body).ok_or_else(|| format!("{entry} never waits"))?;
+    let code = codegen::strip_comments(&body[1..wait]);
+    if !PDL_PREFETCH.contains(&entry) {
+        return match code.trim() {
+            "" => Ok(()),
+            before => Err(format!("{entry} runs code before its wait: {before}")),
+        };
+    }
+    // Identifiers, except members such as blockIdx.y.
+    let mut words = std::collections::BTreeSet::new();
+    let mut rest = code.as_str();
+    while let Some(start) = rest.find(|c: char| c.is_alphabetic() || c == '_') {
+        let len = rest[start..].find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(rest.len() - start);
+        if !rest[..start].ends_with('.') {
+            words.insert(&rest[start..start + len]);
+        }
+        rest = &rest[start + len..];
+    }
+    match kernel_params(src, entry).into_iter().find(|p| !WEIGHTS.contains(&p.as_str()) && words.contains(p.as_str())) {
+        Some(param) => Err(format!("{entry} touches {param} before its wait")),
+        None => Ok(()),
+    }
+}
+
+#[test]
+fn every_flash_next_decode_launch_waits_for_its_predecessor_first() {
+    use sparkforge::engine::program::DecodeProgram;
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    let src = &generated.files.iter().find(|(name, _)| name == "model.cu").unwrap().1;
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    // The sampled schedule adds the two temperature kernels to the greedy one.
+    let bound = program.bind_with_sampling(&generated, true).unwrap();
+    let mut prefetching = std::collections::BTreeSet::new();
+    for launch in bound.launches.iter().chain(&program.bind(&generated).unwrap().launches) {
+        let entry = launch.kernel.entry.as_str();
+        assert!(launch.pdl, "{entry} is captured without a programmatic edge");
+        if let Err(e) = wait_order(src, entry) {
+            panic!("{e}");
+        }
+        if PDL_PREFETCH.contains(&entry) {
+            prefetching.insert(entry);
+        }
+    }
+    assert_eq!(prefetching.len(), PDL_PREFETCH.len(), "a listed prefetch kernel is not in the decode step");
+    assert!(generated.pdl.iter().all(|entry| generated.kernels.iter().any(|k| &k.entry == entry && k.status == "generated")));
+}
+
+#[test]
+fn a_commented_out_wait_gets_no_programmatic_edge() {
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    let src = &generated.files.iter().find(|(name, _)| name == "model.cu").unwrap().1;
+    let entry = "gemv_gdn_out_proj";
+    assert!(generated.pdl.iter().any(|e| e == entry));
+    let body = codegen::kernel_body(src, entry).unwrap();
+    let at = body.as_ptr() as usize - src.as_ptr() as usize;
+    let wait = at + codegen::first_wait(body).unwrap();
+    assert!(codegen::first_wait(&body[codegen::first_wait(body).unwrap() + 1..]).is_none(), "{entry} has a second wait");
+    for disabled in ["// pdl_entry();", "/* pdl_entry(); */"] {
+        let edited = format!("{}{disabled}{}", &src[..wait], &src[wait + "pdl_entry();".len()..]);
+        assert!(!codegen::pdl_kernels(&edited, &generated.kernels).iter().any(|e| e == entry), "{disabled} still listed");
+        assert_eq!(wait_order(&edited, entry), Err(format!("{entry} never waits")), "{disabled}");
+    }
+}
+
+#[test]
+fn a_wait_some_threads_skip_gets_no_programmatic_edge() {
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    let src = &generated.files.iter().find(|(name, _)| name == "model.cu").unwrap().1;
+    let entry = "gemv_gdn_out_proj";
+    let body = codegen::kernel_body(src, entry).unwrap();
+    let wait = body.as_ptr() as usize - src.as_ptr() as usize + codegen::first_wait(body).unwrap();
+    let call = "pdl_entry();";
+    for skipped in ["if (threadIdx.x == 0) { pdl_entry(); }", "if (threadIdx.x == 0) pdl_entry();", "if (blockIdx.x > 9999) return; pdl_entry();"] {
+        let edited = format!("{}{skipped}{}", &src[..wait], &src[wait + call.len()..]);
+        assert!(!codegen::pdl_kernels(&edited, &generated.kernels).iter().any(|e| e == entry), "{skipped} still listed");
+        assert_eq!(wait_order(&edited, entry), Err(format!("{entry} never waits")), "{skipped}");
+    }
+}
+
+#[test]
+fn a_commented_out_definition_does_not_stand_for_the_live_kernel() {
+    let live = "extern \"C\" __global__ void\nk(const bf16* W, bf16* y) {\n  y[0] = W[0];\n}\n";
+    let src = format!("/*\nextern \"C\" __global__ void\nk(const bf16* W, bf16* y) {{\n  pdl_entry();\n}}\n*/\n{live}");
+    assert_eq!(codegen::kernel_body(&src, "k"), Some("{\n  y[0] = W[0];\n}"));
+    let kernels = vec![codegen::KernelEntry { entry: "k".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32, dyn_smem: 0, status: "generated", args: vec!["W", "y"] }];
+    assert!(codegen::pdl_kernels(&src, &kernels).is_empty());
+}
+
+#[test]
+fn strip_comments_blanks_comments_and_keeps_offsets() {
+    let code = "a(); // b();\nc(); /* d();\n e(); */ f();";
+    let stripped = codegen::strip_comments(code);
+    assert_eq!(stripped.len(), code.len());
+    assert_eq!(stripped, "a();        \nc();        \n         f();");
+}
+
+#[test]
+fn kernel_body_spans_the_braces_of_the_named_kernel_only() {
+    let src = "x\nextern \"C\" __global__ void\nk(int* p) {\n  if (p) { *p = 1; }\n}\n__device__ int k2(int a) { return a; }\nextern \"C\" __global__ void\nk2(int* p) {\n  pdl_wait();\n}\n";
+    assert_eq!(codegen::kernel_body(src, "k"), Some("{\n  if (p) { *p = 1; }\n}"));
+    // The device function k2 is not a kernel; the kernel after it is.
+    assert_eq!(codegen::kernel_body(src, "k2"), Some("{\n  pdl_wait();\n}"));
+    assert_eq!(codegen::kernel_body(src, "missing"), None);
+}

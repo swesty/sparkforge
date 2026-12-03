@@ -530,13 +530,17 @@ fn decode_graph_replays_with_live_header_and_weight_addresses_on_gb10() {
         files: vec![("model.cu".into(), r#"
 extern "C" __global__ void advance(unsigned *pos) { ++*pos; }
 extern "C" __global__ void publish(const unsigned *pos, const unsigned char *weight, unsigned *out) {
-    *out = *pos + weight[0];
+    const unsigned char w = weight[0];
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    *out = *pos + w;
 }
 "#.into())],
         kernels: vec![
             entry("advance", vec!["pos"]),
             entry("publish", vec!["pos", "weight", "out"]),
         ],
+        // publish reads its weight before the wait and the position advance wrote after it.
+        pdl: vec!["publish".into()],
     };
     let stage = Stage::Gdn { layer: 0 };
     let pos = Arg::Header("position");
@@ -544,33 +548,37 @@ extern "C" __global__ void publish(const unsigned *pos, const unsigned char *wei
     let out = Arg::Output(Stage::Head, "logits");
     let bound = BoundDecode {
         launches: vec![
-            Launch { stage, kernel: &generated.kernels[0], args: vec![pos] },
-            Launch { stage: Stage::Head, kernel: &generated.kernels[1], args: vec![pos, weight, out] },
+            Launch { stage, kernel: &generated.kernels[0], args: vec![pos], pdl: false },
+            Launch { stage: Stage::Head, kernel: &generated.kernels[1], args: vec![pos, weight, out], pdl: true },
         ],
         ..Default::default()
     };
     let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, 128, 1).unwrap();
-    let admission = memory.admit().unwrap();
     let engine = Engine::load(&generated, "/usr/local/cuda/include").unwrap();
-    let stream = engine.ctx().new_stream().unwrap();
-    let device = memory.allocate(&stream, &ck, &admission).unwrap();
-    drop(admission);
-    // Fixture kernels only access the first header u32, the first weight byte and the first
-    // output u32. Capture keeps all three allocations live and only the graph accesses them.
-    let mut graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device) }.unwrap();
-    let read = |g: &mut DecodeGraph<'_>, arg| {
-        u32::from_le_bytes(g.read(arg).unwrap()[..4].try_into().unwrap())
-    };
-    assert_eq!(read(&mut graph, pos), 0, "capture must not execute the step");
-    graph.write_header("position", &41u32.to_le_bytes()).unwrap();
-    unsafe { graph.replay() }.unwrap();
-    unsafe { graph.replay() }.unwrap();
     let weight_byte = tensor(&ck, "model.language_model.layers.0.linear_attn.A_log")[0];
-    assert_eq!(read(&mut graph, pos), 43);
-    assert_eq!(read(&mut graph, out), 43 + u32::from(weight_byte));
-    graph.write_header("position", &7u32.to_le_bytes()).unwrap();
-    unsafe { graph.replay() }.unwrap();
-    assert_eq!(read(&mut graph, out), 8 + u32::from(weight_byte));
+    // Plain edges, then publish behind a programmatic edge from advance: the same results.
+    for pdl in [false, true] {
+        let admission = memory.admit().unwrap();
+        let stream = engine.ctx().new_stream().unwrap();
+        let device = memory.allocate(&stream, &ck, &admission).unwrap();
+        drop(admission);
+        // Fixture kernels only access the first header u32, the first weight byte and the first
+        // output u32. Capture keeps all three allocations live and only the graph accesses them.
+        let mut graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device, pdl) }.unwrap();
+        assert_eq!(graph.programmatic_edges(), usize::from(pdl));
+        let read = |g: &mut DecodeGraph<'_>, arg| {
+            u32::from_le_bytes(g.read(arg).unwrap()[..4].try_into().unwrap())
+        };
+        assert_eq!(read(&mut graph, pos), 0, "capture must not execute the step");
+        graph.write_header("position", &41u32.to_le_bytes()).unwrap();
+        unsafe { graph.replay() }.unwrap();
+        unsafe { graph.replay() }.unwrap();
+        assert_eq!(read(&mut graph, pos), 43);
+        assert_eq!(read(&mut graph, out), 43 + u32::from(weight_byte));
+        graph.write_header("position", &7u32.to_le_bytes()).unwrap();
+        unsafe { graph.replay() }.unwrap();
+        assert_eq!(read(&mut graph, out), 8 + u32::from(weight_byte));
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -647,17 +655,23 @@ fn flash_next_generate_replays_complete_graph_on_gb10() {
         let stdout = String::from_utf8_lossy(&result.stdout);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(result.status.success(), "{stdout}\n{stderr}");
+        // Every launch after the first waits behind a programmatic edge, or none with --no-pdl.
+        let pdl = stdout.lines().find_map(|line| line.strip_prefix("PDL: ")).unwrap();
+        let [edges, launches] = [0, 2].map(|i| pdl.split(' ').nth(i).unwrap().parse::<usize>().unwrap());
+        assert_eq!(edges, if extra.contains(&"--no-pdl") { 0 } else { launches - 1 }, "{pdl}");
         let ids = stdout.lines().find_map(|line| line.strip_prefix("output ids: ")).unwrap();
         serde_json::from_str::<Vec<u32>>(ids).unwrap()
     };
     // Rows 4, 9, and 7 give signs +, -, -. At position 12 the tap from position 3 (an EOS)
     // is positive, making the second result positive too.
     assert_eq!(generate(&[]), [17, 17, 29]);
+    assert_eq!(generate(&["--no-pdl"]), [17, 17, 29]);
     let seeded = ["--temperature", "64", "--seed", "4294967297"];
     let sampled = generate(&seeded);
     assert_eq!(sampled.len(), 3);
     assert!(sampled.iter().all(|&t| t < spec.vocab));
     assert_eq!(sampled, generate(&seeded));
+    assert_eq!(sampled, generate(&[&seeded[..], &["--no-pdl"]].concat()));
     assert_ne!(sampled, generate(&["--temperature", "64", "--seed", "1"]));
     std::fs::remove_dir_all(&dir).unwrap();
 }

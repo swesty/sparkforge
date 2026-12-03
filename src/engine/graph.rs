@@ -6,16 +6,76 @@ use super::{
 use crate::runtime::Engine;
 use anyhow::{ensure, Context, Result};
 use cudarc::driver::{
-    sys::{CUdeviceptr, CUgraphInstantiate_flags, CUstreamCaptureMode},
+    sys::{
+        self, CUdeviceptr, CUgraph, CUgraphDependencyType, CUgraphEdgeData, CUgraphInstantiate_flags,
+        CUgraphNode, CUgraphNodeType, CUstreamCaptureMode, CUstreamCaptureStatus,
+        CUstreamUpdateCaptureDependencies_flags,
+    },
     CudaFunction, CudaGraph, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ptr, sync::Arc};
 
 struct Command<'a> {
     name: &'a str,
     function: &'a CudaFunction,
     config: LaunchConfig,
     pointers: Vec<CUdeviceptr>,
+    /// Captured behind a programmatic edge from the previous launch.
+    programmatic: bool,
+}
+
+/// The graph being captured on `stream` and the nodes its next launch will depend on.
+unsafe fn capture_frontier(stream: &CudaStream) -> Result<(CUgraph, Vec<CUgraphNode>)> {
+    let mut status = CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+    let (mut id, mut graph, mut n) = (0u64, ptr::null_mut(), 0usize);
+    let (mut nodes, mut edges) = (ptr::null(), ptr::null());
+    sys::cuStreamGetCaptureInfo_v3(stream.cu_stream(), &mut status, &mut id, &mut graph, &mut nodes, &mut edges, &mut n)
+        .result()?;
+    ensure!(
+        status == CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE,
+        "decode graph stream is not capturing"
+    );
+    let frontier = if n == 0 { vec![] } else { std::slice::from_raw_parts(nodes, n).to_vec() };
+    Ok((graph, frontier))
+}
+
+/// Give the next captured launch a programmatic edge from the kernel captured last. This is the
+/// edge a launch with `CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION` records (cudarc's
+/// launch builder has no attributes): the next kernel's CTAs may be scheduled once every CTA of the
+/// previous one has called `griddepcontrol.launch_dependents` or exited, and its
+/// `griddepcontrol.wait` returns once the previous kernel has completed and its writes are visible.
+unsafe fn programmatic_edge(stream: &CudaStream) -> Result<()> {
+    let (_, frontier) = capture_frontier(stream)?;
+    let [mut node] = frontier[..] else {
+        anyhow::bail!("a programmatic edge needs one captured predecessor, found {}", frontier.len());
+    };
+    let mut kind = CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+    sys::cuGraphNodeGetType(node, &mut kind).result()?;
+    ensure!(
+        kind == CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL,
+        "a programmatic edge needs a kernel predecessor, found {kind:?}"
+    );
+    let edge = CUgraphEdgeData {
+        from_port: sys::CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC as u8,
+        to_port: 0,
+        type_: CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u8,
+        reserved: [0; 5],
+    };
+    let set = CUstreamUpdateCaptureDependencies_flags::CU_STREAM_SET_CAPTURE_DEPENDENCIES as u32;
+    sys::cuStreamUpdateCaptureDependencies_v2(stream.cu_stream(), &mut node, &edge, 1, set).result()?;
+    Ok(())
+}
+
+/// Programmatic edges in the graph being captured on `stream`.
+unsafe fn programmatic_edges(stream: &CudaStream) -> Result<usize> {
+    let (graph, _) = capture_frontier(stream)?;
+    let mut n = 0usize;
+    sys::cuGraphGetEdges_v2(graph, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), &mut n).result()?;
+    let (mut from, mut to) = (vec![ptr::null_mut(); n], vec![ptr::null_mut(); n]);
+    let mut data = vec![CUgraphEdgeData { from_port: 0, to_port: 0, type_: 0, reserved: [0; 5] }; n];
+    sys::cuGraphGetEdges_v2(graph, from.as_mut_ptr(), to.as_mut_ptr(), data.as_mut_ptr(), &mut n).result()?;
+    let programmatic = CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u8;
+    Ok(data[..n].iter().filter(|edge| edge.type_ == programmatic).count())
 }
 
 /// Owns the device buffers for every captured pointer and borrows the loaded CUDA module.
@@ -26,10 +86,13 @@ pub struct DecodeGraph<'a> {
     device: DeviceMemory,
     memory: &'a DecodeMemory,
     failed: bool,
+    programmatic: usize,
 }
 
 impl<'a> DecodeGraph<'a> {
-    /// Capture one ordered, complete decode step without executing it.
+    /// Capture one ordered, complete decode step without executing it. With `pdl`, each launch
+    /// of a kernel that waits for its predecessor (`Launch::pdl`) is captured behind a
+    /// programmatic edge, so it can start during the previous kernel's last wave.
     ///
     /// # Safety
     /// The bound program must match the compiled source in `engine` and the supplied memory.
@@ -41,6 +104,7 @@ impl<'a> DecodeGraph<'a> {
         bound: &BoundDecode<'_>,
         memory: &'a DecodeMemory,
         device: DeviceMemory,
+        pdl: bool,
     ) -> Result<Self> {
         bound.require_complete()?;
         ensure!(!bound.launches.is_empty(), "decode graph has no launches");
@@ -130,6 +194,7 @@ impl<'a> DecodeGraph<'a> {
                         .copied()
                         .map(resolve)
                         .collect::<Result<_>>()?,
+                    programmatic: pdl && launch.pdl,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -137,7 +202,13 @@ impl<'a> DecodeGraph<'a> {
         stream
             .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
             .context("begin Flash Next decode graph capture")?;
-        let launched = commands.iter().try_for_each(|command| -> Result<()> {
+        // The first launch has no predecessor in the graph to overlap.
+        let expected = commands.iter().skip(1).filter(|command| command.programmatic).count();
+        let launched = commands.iter().enumerate().try_for_each(|(i, command)| -> Result<()> {
+            if i > 0 && command.programmatic {
+                unsafe { programmatic_edge(&stream) }
+                    .with_context(|| format!("programmatic edge to {}", command.name))?;
+            }
             let mut launch = stream.launch_builder(command.function);
             // Raw pointer values avoid recording cudarc synchronization events inside the graph.
             // The graph owns the allocations and its stream orders all accesses.
@@ -148,9 +219,14 @@ impl<'a> DecodeGraph<'a> {
                 .with_context(|| format!("capturing {}", command.name))?;
             Ok(())
         });
+        let counted = launched.and_then(|()| unsafe { programmatic_edges(&stream) });
         let finished = stream
             .end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
-        launched?;
+        let programmatic = counted?;
+        ensure!(
+            programmatic == expected,
+            "decode graph recorded {programmatic} programmatic edges for {expected} programmatic launches"
+        );
         let graph = finished
             .context("end Flash Next decode graph capture")?
             .context("Flash Next decode graph capture recorded no work")?;
@@ -160,7 +236,13 @@ impl<'a> DecodeGraph<'a> {
             device,
             memory,
             failed: false,
+            programmatic,
         })
+    }
+
+    /// Launches captured behind a programmatic edge.
+    pub fn programmatic_edges(&self) -> usize {
+        self.programmatic
     }
 
     /// Initialize one header field, ordered before the next replay on the same stream.

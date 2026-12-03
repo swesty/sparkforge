@@ -47,7 +47,7 @@ impl<'a, F> Bound<'a, F> {
 /// borrows it, so finishing with a case open does not compile:
 ///
 /// ```compile_fail
-/// # let g = sparkforge::codegen::Generated { arch: String::new(), cache_key: String::new(), files: vec![], kernels: vec![] };
+/// # let g = sparkforge::codegen::Generated { arch: String::new(), cache_key: String::new(), files: vec![], kernels: vec![], pdl: vec![] };
 /// let rows = sparkforge::estimate::Rows::default();
 /// let case = rows.case(&["attn_decode_split", "attn_decode_combine"], "attn_decode (split+combine)", "seq 1000");
 /// let table = rows.finish(&g, |_| true); // error: `rows` is borrowed by `case`
@@ -57,7 +57,7 @@ impl<'a, F> Bound<'a, F> {
 /// Ending the case first compiles, and the abandoned case fails both its kernels:
 ///
 /// ```
-/// # let g = sparkforge::codegen::Generated { arch: String::new(), cache_key: String::new(), files: vec![], kernels: vec![] };
+/// # let g = sparkforge::codegen::Generated { arch: String::new(), cache_key: String::new(), files: vec![], kernels: vec![], pdl: vec![] };
 /// let rows = sparkforge::estimate::Rows::default();
 /// let case = rows.case(&["attn_decode_split", "attn_decode_combine"], "attn_decode (split+combine)", "seq 1000");
 /// drop(case);
