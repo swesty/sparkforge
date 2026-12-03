@@ -385,7 +385,7 @@ For a `Composed` layer, `silu_mul` SHALL process every slot (grid y = slots), an
 
 ### Requirement: The HyperConnection down kernel combines, normalizes and projects
 
-The down kernel SHALL take `W_down, W_inject, state, block_output, injection, norm_weight, state_out, normalized, y, partial, count`, all 16-byte aligned. Stream s SHALL be combined as bf16(state[s] + 2 sigmoid(injection[s] / streams) x block_output), or left as the state with no block output, then normalized as bf16(c x rrms x (1 + w)) over that stream. Down rows SHALL be f32 dot products with the normalized streams (`W_down`, then `W_inject`), rounded once to BF16.
+The down kernel SHALL take `W_down, W_inject, state, block_output, injection, norm_weight, state_out, normalized, y`, all 16-byte aligned. Stream s SHALL be combined as bf16(state[s] + 2 sigmoid(injection[s] / streams) x block_output), or left as the state with no block output, then normalized as bf16(c x rrms x (1 + w)) over that stream. Down rows SHALL be f32 dot products with the normalized streams (`W_down`, then `W_inject`), rounded once to BF16, with no state carried between launches.
 
 #### Scenario: Pending combine
 - **WHEN** the down kernel runs with a block output, its injection logits and random state
@@ -395,12 +395,8 @@ The down kernel SHALL take `W_down, W_inject, state, block_output, injection, no
 - **WHEN** the down kernel runs with no block output, while the block buffer it is not given holds NaN
 - **THEN** it normalizes the state as given, the combined state it writes equals the state bit for bit (signed zeros included), and the outputs are finite
 
-### Requirement: HyperConnection stream partials merge deterministically
-
-The down kernel SHALL split K by stream. The last CTA of a row block to arrive SHALL sum the stream partials in stream order and reset its counter. The launcher SHALL zero the counters before the first launch and whenever their scratch is reassigned with unknown contents; after that, repeated launches need no clearing and give bitwise identical outputs.
-
 #### Scenario: Replay
-- **WHEN** the counters are zeroed over dirty scratch once, and the down kernel then runs on four inputs over them, and on the first input again over a NaN sentinel
+- **WHEN** the down kernel runs on four inputs in turn, then on the first input again over a NaN-sentinel output
 - **THEN** the last output is bitwise identical to the first
 
 ### Requirement: The HyperConnection up kernel gates and averages the streams
@@ -510,3 +506,31 @@ When a warp's largest |q| or |k| is 2^57 or more, `gdn_recurrence` SHALL scale i
 #### Scenario: Gate input just past -20
 - **WHEN** a = -20 and dt_bias = -2^-60, with A_log = 20
 - **THEN** the reference takes the x side, and with dt_bias = 0 the general side
+
+### Requirement: Decode kernels read only weights before waiting for the previous kernel
+
+Every Flash Next decode kernel SHALL call `pdl_entry()` (`griddepcontrol.launch_dependents`, then `griddepcontrol.wait`) before it reads any buffer an earlier kernel in the step writes and before any global write. Before that call a kernel SHALL only load its own weights, into registers or as an L2 prefetch.
+
+#### Scenario: Weights before the wait
+- **WHEN** the source of a HyperConnection, MXFP8 or BF16 decode GEMV is read
+- **THEN** the code before `pdl_entry()` names no kernel parameter but its weights
+
+#### Scenario: Every other kernel waits first
+- **WHEN** the source of any other Flash Next decode kernel is read, the MoE kernels included
+- **THEN** `pdl_entry()` is its first statement
+
+### Requirement: Only a wait every thread reaches lists a kernel for PDL
+
+`Generated.pdl` SHALL list every kernel with a wait every thread reaches: a top-level statement of its body, with no `return` before it. A call in a comment, a branch or a nested block SHALL not count, and neither SHALL a commented-out definition of the kernel.
+
+#### Scenario: A commented-out wait
+- **WHEN** a decode GEMV's only `pdl_entry();` is inside a `//` or `/* */` comment
+- **THEN** the kernel is not in `Generated.pdl`, and the ordering check reports that it never waits
+
+#### Scenario: A wait some threads skip
+- **WHEN** a decode GEMV's only wait sits inside `if (threadIdx.x == 0)`, or follows an early `return`
+- **THEN** the kernel is not in `Generated.pdl`, and the ordering check reports that it never waits
+
+#### Scenario: Listed kernels exist
+- **WHEN** Flash Next's kernels are generated
+- **THEN** every entry in `Generated.pdl` is a generated kernel, and every decode launch's kernel is in it
