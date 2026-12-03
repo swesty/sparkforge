@@ -20,6 +20,7 @@
 # positions: all three (T, H, W) components equal, as the model builds them for text-only input.
 import json
 import platform
+import re
 import sys
 
 import torch
@@ -100,9 +101,13 @@ def main(out):
         "command": "cd harness && uv run --frozen python ../tools/golden/rope_transformers.py ../tests/golden/rope_transformers.json",
         "cases": cases,
     }
+    text = json.dumps(doc, indent=1)
+    # One line per array of f32 bit patterns, so the file reads (and diffs) one vector per line.
+    text = re.sub(r'\[\n\s*("[0-9a-f]{8}"(?:,\n\s*"[0-9a-f]{8}")*)\n\s*\]',
+                  lambda m: "[" + re.sub(r",\n\s*", ", ", m.group(1)) + "]", text)
+    assert json.loads(text) == doc
     with open(out, "w") as f:
-        json.dump(doc, f, indent=1)
-        f.write("\n")
+        f.write(text + "\n")
     for c in cases:
         print(c["name"], c["module"], c["rope_type"], "rotary_dim", c["rotary_dim"], "attention_scaling", c["attention_scaling"])
 
