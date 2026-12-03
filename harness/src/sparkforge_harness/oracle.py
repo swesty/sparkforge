@@ -379,6 +379,12 @@ def checkout_roots() -> list[Path]:
     return roots
 
 
+def _uses_gpu(torch, device: str) -> bool:
+    """Whether the reference runs on CUDA: then the GPU must be otherwise idle, and nvidia-smi must work
+    to show it."""
+    return device != "cpu" and torch.cuda.is_available()
+
+
 def check_judge_input(path: Path, label: str, outputs: list[tuple[str, Path]]) -> None:
     """A judge-side input file must stay where only the judge looks: not in a sparkforge checkout
     (this one, or any other with the harness source in it), the installed package, or any of
@@ -394,6 +400,8 @@ def check_judge_input(path: Path, label: str, outputs: list[tuple[str, Path]]) -
             raise OracleError(f"{label} {path} is inside a sparkforge checkout ({d}); "
                               "keep it in judge-controlled storage outside the repository")
     for flag, d in outputs:
+        if path.resolve() == d.resolve():
+            raise OracleError(f"{label} {path} is {flag} ({d}) itself, which the harness would overwrite")
         if _inside(path, d):
             raise OracleError(f"{label} {path} is inside {flag} ({d}), which the harness writes "
                               "and (for --out) agents can read")
@@ -843,7 +851,10 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             except timed_mod.TimedError as e:
                 raise OracleError(str(e)) from e
             (sj / "timed.json").write_bytes(timed_bytes)
-        gpu_mod.wait_idle({os.getpid()}, timeout_s=IDLE_TIMEOUT_S, poll_s=IDLE_POLL_S, say=lambda m: print(f"oracle: {m}", file=sys.stderr))
+        gpu_on = _uses_gpu(torch, device)  # a CPU reference doesn't share the GPU, so it needs no idle GPU
+        if gpu_on:
+            gpu_mod.wait_idle({os.getpid()}, timeout_s=IDLE_TIMEOUT_S, poll_s=IDLE_POLL_S,
+                              say=lambda m: print(f"oracle: {m}", file=sys.stderr))
         try:
             # use_kernels=False: transformers 5 loads Hugging Face Hub kernels by default
             # (USE_HUB_KERNELS defaults to YES), swapping downloaded code into the model on CUDA, so
@@ -861,9 +872,10 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
         check_load(ckpt, info)
         model.eval()
         for attempt in range(OVERLAP_RETRIES + 1):
-            gpu_mod.wait_idle({os.getpid()}, timeout_s=IDLE_TIMEOUT_S, poll_s=IDLE_POLL_S,
-                              say=lambda m: print(f"oracle: {m}", file=sys.stderr))
-            with gpu_mod.Watch({os.getpid()}) as watch:
+            if gpu_on:
+                gpu_mod.wait_idle({os.getpid()}, timeout_s=IDLE_TIMEOUT_S, poll_s=IDLE_POLL_S,
+                                  say=lambda m: print(f"oracle: {m}", file=sys.stderr))
+            with gpu_mod.Watch({os.getpid()}) if gpu_on else gpu_mod.Unwatched() as watch:
                 noise = _references(model, sets, timed_doc, so, sj)
             if watch.clean:
                 break

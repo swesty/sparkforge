@@ -59,7 +59,8 @@ def main(argv: list[str] | None = None) -> int:
                    "to vLLM, a name made for each launch (default: vllm serve, one sequence, prefix caching off)")
     s.add_argument("--vllm-profile-command", type=json.loads,
                    help="the same, under a profiler writing to {profile} (default: nsys profile around the default "
-                        "command)")
+                        "command; required with --vllm-command unless --no-profile, so the profile is of the "
+                        "server that was measured)")
     s.add_argument("--no-profile", action="store_true", help="keep no profile of vLLM's decode")
     s.add_argument("--profile-out", type=Path, help="where the profile goes, without extension "
                    "(default: beside --out, named <out stem>-vllm-decode)")
@@ -69,8 +70,6 @@ def main(argv: list[str] | None = None) -> int:
                         "for that launch, which /v1/models must list (default sparkforge-speedbar)")
     s.add_argument("--vllm-root", help="the checkpoint path the server reports when it sees the checkpoint at "
                    "another path (inside a container)")
-    s.add_argument("--vllm-container", help="the container vLLM's processes run in, when the command starts or "
-                   "enters one: its processes count as the server's on the GPU (docker top)")
     s.add_argument("--startup-timeout", type=float, default=3600)
     s.add_argument("--idle-timeout", type=float, default=600,
                    help="how long to wait for other GPU processes to leave before giving up (never stops them)")
@@ -90,6 +89,9 @@ def main(argv: list[str] | None = None) -> int:
                         ("--vllm-profile-command", a.vllm_profile_command)):
             if v is not None and (not isinstance(v, list) or not v or not all(isinstance(x, str) for x in v)):
                 s.error(f"{flag} must be a JSON array of strings")
+        if a.vllm_command is not None and a.vllm_profile_command is None and not a.no_profile:
+            s.error("--vllm-command needs --vllm-profile-command (the same server under a profiler) or --no-profile; "
+                    "the default profile command would profile the default server, not the one measured")
         try:
             from .speedbar import parse_bar
             a.speed_bar = parse_bar(a.speed_bar)
@@ -129,11 +131,10 @@ def speedbar_main(a) -> int:
         contexts=a.contexts, reps=a.reps, steps=a.steps, speed_bar=a.speed_bar, retries=a.vllm_retries,
         python=a.vllm_python, command=a.vllm_command or list(DEFAULT_COMMAND),
         profile_command=None if a.no_profile else (a.vllm_profile_command or list(DEFAULT_PROFILE_COMMAND)),
-        port=a.vllm_port, served_name=a.vllm_served_name, served_root=a.vllm_root, container=a.vllm_container,
-        startup_timeout_s=a.startup_timeout, idle_timeout_s=a.idle_timeout, overlap_retries=a.overlap_retries)
+        port=a.vllm_port, served_name=a.vllm_served_name, served_root=a.vllm_root, startup_timeout_s=a.startup_timeout, idle_timeout_s=a.idle_timeout, overlap_retries=a.overlap_retries)
     profile = None if a.no_profile else (a.profile_out or a.out.with_name(a.out.stem + "-vllm-decode"))
     try:
-        check_judge_input(a.timed_prompts, "timed prompts file", [("--judge-out", a.judge_out)])
+        check_judge_input(a.timed_prompts, "timed prompts file", [("--judge-out", a.judge_out), ("--out", a.out)])
         texts = load_texts(a.timed_prompts)
         ckpt = a.checkpoint.resolve(strict=True)  # the tokenizer, the identity and vLLM all read this one path
         with hub_closed():

@@ -101,22 +101,34 @@ Built so far:
     sequence, prefix caching off, max model length the longest context + steps + 1), checks that the
     server reports this checkpoint's path (or `--vllm-root`), warms it up on the fixed prompts at each
     context and decodes each timed sequence once: greedy, `logprobs` 1, steps + 1 tokens. The checkpoint
-    path is resolved once, launched by that path, and hashed again before anything is published.
+    path is resolved once, launched by that path, and hashed again before anything is published. When
+    the server sees it at `--vllm-root` (in a container), the checkpoint at that path is hashed through
+    `--vllm-python`, which must see the server's filesystem (a Hub id is resolved from its cache, as vLLM
+    does), and must match before any prompt is sent, so a stale mount can't stand in for it.
+  - No command (`--vllm-command`, `--vllm-profile-command`, `--vllm-python`) may carry a credential:
+    an option named for one (`--api-key`, `--hf-token`) or a `NAME=value` whose name says token, key,
+    secret or password is refused, since other processes can read command lines. Credentials go through
+    the environment, which the server inherits (`docker run -e NAME` without a value).
   - Before any prompt goes to the port (`--vllm-port`, default 8000), the server answering there must be
     shown to be the one just started: the port must be free before the launch, and `{served_name}` is
     `--vllm-served-name` plus a suffix made for that launch, which `/v1/models` must list. So every
-    command must pass `{served_name}` to vLLM. The GPU processes counted as the server's are its process
-    tree, plus the processes of `--vllm-container` (by `docker top`) when vLLM runs in a container; any
-    other GPU process that appears while vLLM starts is waited for, not allowed.
+    command must pass `{served_name}` to vLLM. The GPU processes counted as the server's are the
+    command's process tree and the tree under the process whose arguments hold that name (`vllm serve`,
+    whose child is the engine, in a container too); any other GPU process that appears while vLLM
+    starts, even in the same container, is waited for, not allowed. A process on the same host that can
+    read the command line, take the port after the check and answer as vLLM would still get prompts: the
+    fleet runs everything under one account, which can read the judge directory anyway.
   - The bar's measure is the client time from the request to the last token (`e2e_s`, median over
     repeats); decode tok/s is recorded for information. A measurement another GPU process overlapped is
     discarded and retried (`--overlap-retries`, default 3); the retry counts only if vLLM's prefix-cache
     hit counter shows it paid for its prefill again, or `/reset_prefix_cache` (a `VLLM_SERVER_DEV_MODE`
     endpoint) answered 200. One the prefix cache served part of is refused. vLLM is then started once
-    more under Nsight Systems (`--vllm-profile-command`, default `nsys profile` around the default command, or `--no-profile`) for
-    one warm-up and one timed sequence. The profiler writes to a staging path beside `--profile-out`
-    (default beside `--out`), which replaces the report there only when the run succeeded. A failed start
-    or measurement is retried `--vllm-retries` times (default 2).
+    more under Nsight Systems for one warm-up and one timed sequence (`--vllm-profile-command`; the
+    default is `nsys profile` around the default command, so a custom `--vllm-command` needs its own, or
+    `--no-profile`). Each report gets a path of its own, `<--profile-out>.<UTC time>-<random>.nsys-rep`
+    (`--profile-out` defaults to beside `--out`), so no run replaces a report an earlier
+    `speedbar.json` names with its sha256. A failed start or measurement is retried `--vllm-retries`
+    times (default 2).
   - The bar: vLLM's times when it measured and no `--speed-bar` is given; the given tok/s otherwise,
     whatever vLLM supports; none when vLLM doesn't implement the model or `--speed-bar none`. The
     planner's ceiling is never the bar. The timed steps consume vLLM's tokens when vLLM supplies the bar,
@@ -129,12 +141,17 @@ Built so far:
     starts) gets `timed.json`, vLLM's logs and `speedbar-diagnostics.json`: the commands as run, which
     may carry credentials, and every failure's detail (log tails, what a server answered). It must be a
     different directory from the oracle's `--judge-out`, which the oracle replaces as a whole.
-    `speedbar.json` holds no token, no command and no log text, only summaries the harness wrote.
-  - `speedbar.json` and `timed.json` are published as one generation: the summary first (if it can't be
-    written, neither file changes), then the tokens (if they can't be, the previous summary is put
-    back). A "failed" result removes the earlier `timed.json`.
+    `speedbar.json` holds no token, no command and no log text, only summaries the harness wrote, and
+    may not be the `--timed-prompts` file (directly or through a link).
+  - `speedbar.json` and `timed.json` are published as one generation, under locks beside the summary
+    and in the judge directory so concurrent runs can't interleave them: the summary first (if it can't
+    be written, neither file changes), then the tokens (if they can't be, the previous summary is put
+    back). The summary's `timed_sha256` names the tokens it goes with. A "failed" result removes the
+    earlier `timed.json`.
   - "Using the GPU" means appearing in `nvidia-smi --query-compute-apps`, which on the DGX Spark lists
-    container processes by host PID: a serving lane holding the GPU counts even while idle. The harness
+    container processes by host PID: a serving lane holding the GPU counts even while idle. Without a
+    working nvidia-smi nothing is measured (an idle GPU can't be shown); the oracle on the CPU doesn't
+    check the GPU. The harness
     never stops another process; on spark-5 the `vllm_qwen38_next` lane has to be stopped by the operator
     first.
   - The checkpoint identity is a SHA-256 over every byte of every shard (the top-level

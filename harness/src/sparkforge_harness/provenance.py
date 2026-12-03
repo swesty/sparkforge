@@ -5,8 +5,9 @@ one), and for each shard its path, size and the SHA-256 of its whole content. Th
 .safetensors file at the top of the checkpoint plus every file the index's `weight_map` names, which
 may sit in a subdirectory; a name that leaves the checkpoint directory is refused. Every
 weight byte counts, so two checkpoints get the same identity only if every shard is byte-identical.
-That costs one sequential read of the weights each time an identity is taken (the oracle once, the
-speed bar once per run), which is small next to loading them.
+That costs one sequential read of the weights each time an identity is taken (the oracle before and
+after its run; the speed bar before and after its run, and once more per launch through the server's
+own view when it sees the checkpoint at --vllm-root), which is small next to loading them.
 """
 from __future__ import annotations
 

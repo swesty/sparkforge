@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 import sparkforge_harness.oracle as oracle
+REAL_USES_GPU = oracle._uses_gpu  # before conftest makes every test check the GPU
 from sparkforge_harness.oracle import (FORMAT, OracleError, check_checkpoint, check_held_out_path, check_outputs,
                                        check_transformers, commit, verify_manifest, write_manifest)
 from sparkforge_harness.prompts import FIXED, PromptError, load_held_out
@@ -1228,3 +1229,25 @@ def test_the_speedbar_cli_exits_3_when_vllm_should_supply_the_bar_and_cant(tmp_p
     rc, timed = speedbar_cli(model, tmp_path, "--vllm-python", json.dumps([sys.executable, str(script)]),
                              "--vllm-command", oom, "--vllm-retries", "1", "--speed-bar", "none")
     assert rc == 0 and json.loads(timed.read_text())["source"] == "held_out_text"
+
+
+def test_a_cpu_reference_needs_no_gpu_listing(tmp_path, monkeypatch):
+    # On a host without nvidia-smi the GPU listing raises (an idle GPU can't be shown), but a reference
+    # computed on the CPU doesn't share the GPU, so the oracle doesn't ask for one.
+    pytest.importorskip("torch")
+    import sparkforge_harness.gpu as gpu
+
+    def no_nvidia_smi():
+        raise gpu.GpuQueryError("nvidia-smi isn't on PATH")
+    monkeypatch.setattr(oracle, "_uses_gpu", REAL_USES_GPU)
+    monkeypatch.setattr(gpu, "compute_processes", no_nvidia_smi)
+    model = tiny_llama(tmp_path)
+    run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32)
+    assert (tmp_path / "oracle" / "floor.json").exists()
+
+    class Cuda:
+        class cuda:
+            @staticmethod
+            def is_available():
+                return True
+    assert REAL_USES_GPU(Cuda, "auto") and not REAL_USES_GPU(Cuda, "cpu")

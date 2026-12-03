@@ -16,7 +16,12 @@ for this launch alone, which the server must then list on /v1/models. So every c
 {served_name} to vLLM (`--served-model-name`).
 
 The server's log is created owner-only (0600) before the process starts, since vLLM logs its
-arguments and environment-dependent errors there.
+arguments and environment-dependent errors there. No command may carry a credential (`secret_args`):
+command lines are readable by other processes, so credentials go through the environment.
+
+The processes that belong to a launch (`launch_processes`) are the command's process tree and the
+tree under the process whose arguments hold the launch's served name: `vllm serve`, whose child is
+the engine that holds the GPU, even when a container puts it outside the command's tree.
 
 The registry is queried with a separate Python command (`--vllm-python`, for example
 `["docker", "exec", "lane", "python3"]`), which must import the same vLLM the server command runs.
@@ -81,6 +86,69 @@ def registry(python: list[str], timeout_s: float = 900) -> dict:
     return reg
 
 
+# An option or environment assignment that names a credential. A command line can be read by other
+# processes on the host (ps, /proc/<pid>/cmdline), and so can the harness's own, which holds the
+# templates; credentials go through the environment, which the server inherits and which only its
+# owner can read.
+_SECRET_WORDS = {"token", "secret", "password", "passwd", "credential", "credentials", "apikey"}
+
+
+def _names_secret(name: str) -> bool:
+    """Whether an option or variable name says credential, by its words (`--hf-token`, `VLLM_API_KEY`;
+    not `--tokenizer` or `--max-num-batched-tokens`)."""
+    words = [w for w in re.split(r"[-_.]", name.lower()) if w]
+    return bool(_SECRET_WORDS & set(words)) or ("key" in words and bool({"api", "access"} & set(words)))
+
+
+def secret_args(argv: list[str]) -> list[str]:
+    """The arguments of `argv` that carry a credential, or name an option that takes one: an option
+    such as --api-key or --hf-token (with or without =value), or a NAME=value assignment (`docker run
+    -e HF_TOKEN=...`, `env TOKEN=...`) whose name says credential. `-e HF_TOKEN` without a value,
+    which passes the variable through from the environment, is fine."""
+    out = []
+    for arg in argv:
+        if arg.startswith("-"):
+            if _names_secret(arg.lstrip("-").split("=", 1)[0]):
+                out.append(arg)
+        elif "=" in arg:
+            name = arg.split("=", 1)[0]
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and _names_secret(name):
+                out.append(arg)
+    return out
+
+
+IDENTITY_DRIVER = """
+import os as _os, sys as _sys, json as _json
+_root = _sys.argv[1]
+if not _os.path.isabs(_root):  # a Hub id, which vLLM resolved from its cache the same way
+    from huggingface_hub import snapshot_download
+    _root = snapshot_download(_root, local_files_only=True)
+print("SPARKFORGE-IDENTITY " + _json.dumps({"path": _root, "sha256": checkpoint_identity(Path(_root))["sha256"]}))
+"""
+
+
+def served_identity(python: list[str], root: str, timeout_s: float = 7200) -> dict:
+    """{"path", "sha256"}: the checkpoint identity of `root` as `python` (`--vllm-python`, which must
+    see the server's filesystem, in its container when it has one) reads it. Raises Failure."""
+    from . import provenance
+    code = Path(provenance.__file__).read_text() + IDENTITY_DRIVER
+    try:
+        r = subprocess.run([*python, "-c", code, root], capture_output=True, text=True, timeout=timeout_s)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Failure("couldn't run the --vllm-python command to hash the checkpoint the server sees", str(e)) from e
+    lines = [line for line in r.stdout.splitlines() if line.startswith("SPARKFORGE-IDENTITY ")]
+    if r.returncode != 0 or not lines:
+        tail = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["no output"]
+        raise Failure(f"hashing the checkpoint the server sees failed (exit {r.returncode})", tail[0][:300])
+    try:
+        out = json.loads(lines[-1].split(" ", 1)[1])
+    except ValueError as e:
+        raise Failure("the identity of the checkpoint the server sees isn't JSON", str(e)) from e
+    if not isinstance(out.get("sha256"), str):
+        raise Failure("the identity of the checkpoint the server sees has no sha256")
+    return out
+
+
 def fill(template: list[str], **values) -> list[str]:
     out = []
     for arg in template:
@@ -103,36 +171,34 @@ def listening(port: int, timeout: float = 1) -> bool:
         return False
 
 
-def descendants(root: int) -> set[int]:
-    """`root` and every process under it, from `ps` (empty when `ps` fails)."""
+def launch_processes(root: int, name: str) -> set[int]:
+    """The processes that belong to one launch: `root` (the command started) and every process whose
+    arguments hold `name` (the launch's own served name, which `vllm serve` carries even inside a
+    container started or entered by the command), with every process under them. From
+    `ps -A -ww -o pid= -o ppid= -o args=`, which lists other users' and containers' processes by host
+    PID; empty when `ps` fails."""
     try:
-        r = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["ps", "-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "args="], capture_output=True,
+                           text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return set()
     children: dict[int, list[int]] = {}
+    todo = [root]
     for line in r.stdout.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            children.setdefault(int(parts[1]), []).append(int(parts[0]))
-    out, todo = set(), [root]
+        parts = line.split(None, 2)
+        if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            continue
+        pid, ppid = int(parts[0]), int(parts[1])
+        children.setdefault(ppid, []).append(pid)
+        if len(parts) == 3 and name in parts[2].split():
+            todo.append(pid)
+    out = set()
     while todo:
         p = todo.pop()
         if p not in out:
             out.add(p)
             todo.extend(children.get(p, []))
     return out
-
-
-def container_pids(name: str) -> set[int]:
-    """The host PIDs of a container's processes (`docker top <name> -eo pid`), as nvidia-smi lists
-    them on the host; empty when docker can't say."""
-    try:
-        r = subprocess.run(["docker", "top", name, "-eo", "pid"], capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        return set()
-    if r.returncode != 0:
-        return set()
-    return {int(w) for w in r.stdout.split() if w.isdigit()}
 
 
 def http_get(port: int, path: str, timeout: float = 10) -> tuple[int, bytes]:

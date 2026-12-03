@@ -41,7 +41,8 @@ speedbar.json (agents may read it; it holds no token):
                    the first token to the last, for information), ttft_s and the discarded count
     registry       {"version", "supported"} or {"error"}; architectures, gpu, steps, reps,
                    checkpoint_identity, timed_sha256, vllm (command_sha256, attempts and failure),
-                   profile ({"path", "sha256"}, {"error"} or null)
+                   profile ({"path", "sha256", "capture_calls"}, {"error"} or null; each report has a
+                   path of its own, so an earlier result's report is never replaced)
 Every reason in it is a summary this code wrote. The commands as run (which may carry credentials),
 the logs' tails and whatever a server answered go only to the judge directory.
 timed.json (judge-only): see `timed`.
@@ -52,6 +53,8 @@ speedbar-diagnostics.json (judge-only): the command templates, each attempt's ar
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import http.client
 import json
@@ -72,7 +75,8 @@ from . import timed as timed_mod
 from .files import publish_text
 from .provenance import checkpoint_identity
 from .vllm_server import (DEFAULT_COMMAND, DEFAULT_PROFILE_COMMAND, SERVED_NAME, Failure, RegistryError, Server,
-                          ServerFailed, container_pids, counter, descendants, fill, http_post, listening, registry)
+                          ServerFailed, counter, fill, http_post, launch_processes, listening, registry, secret_args,
+                          served_identity)
 
 FORMAT = "sparkforge-speedbar/2"
 
@@ -256,7 +260,6 @@ class Settings:
     port: int = 8000
     served_name: str = SERVED_NAME  # each launch serves this plus a suffix made for it alone
     served_root: str | None = None  # the path the server reports when it isn't the checkpoint's own
-    container: str | None = None  # the container vLLM's processes run in, when the command uses one
     startup_timeout_s: float = 3600
     startup_poll_s: float = 2
     port_free_timeout_s: float = 60  # a previous attempt's server may take a moment to let go of the port
@@ -297,10 +300,14 @@ def _wait_port_free(s: Settings) -> None:
         time.sleep(min(1.0, max(s.port_free_timeout_s / 10, 0.01)))
 
 
-def _launch(template: list[str], ckpt: Path, s: Settings, log: Path, diag: dict, **extra) -> tuple[Server, str, str]:
+def _launch(template: list[str], ckpt: Path, identity: str, s: Settings, log: Path, diag: dict,
+            **extra) -> tuple[Server, str, str]:
     """Starts a server from `template` and shows that what answers on the port is that server: the
     port was free before the launch, and /v1/models lists the name made for this launch alone, with
-    this checkpoint as its root. Returns the server, that name and its URL; raises _Attempt."""
+    this checkpoint as its root. When the server sees the checkpoint at another path (--vllm-root, in
+    a container), the identity of what it sees there is taken through --vllm-python and must be this
+    checkpoint's, so a stale mount can't stand in for it. Returns the server, that name and its URL;
+    raises _Attempt, or Stop when the server sees another checkpoint."""
     _wait_port_free(s)
     name = f"{s.served_name}-{secrets.token_hex(6)}"
     url = f"http://127.0.0.1:{s.port}"
@@ -323,26 +330,36 @@ def _launch(template: list[str], ckpt: Path, s: Settings, log: Path, diag: dict,
             raise _Attempt("the server reports another checkpoint than this one; when vLLM sees the checkpoint at "
                            "another path (in a container), pass that path as --vllm-root",
                            f"it reports {root!r}, not {str(ckpt)!r}")
+        if root != str(ckpt):
+            try:
+                seen = served_identity(s.python, root)
+            except Failure as e:
+                diag.update(identity_error=str(e))
+                raise Stop(f"{e.summary}, so it can't be shown to serve this checkpoint (details in the judge "
+                           "directory's speedbar-diagnostics.json)") from e
+            diag.update(served_identity=seen)
+            if seen["sha256"] != identity:
+                raise Stop(f"the server sees another checkpoint at {root} (identity {seen['sha256'][:16]}, through "
+                           f"--vllm-python) than this one ({identity[:16]}); a container may mount another revision "
+                           "there, so nothing was measured")
     except BaseException:
         server.stop()
         raise
     return server, name, url
 
 
-def _attribute(server: Server, s: Settings) -> set[int]:
-    """The GPU processes that belong to the server just started: its process tree, and the
-    container's processes when --vllm-container names one. Any other GPU process (one that arrived
-    while vLLM started) is left out, so the measurements wait for it to leave."""
+def _attribute(server: Server, name: str, s: Settings) -> set[int]:
+    """The GPU processes that belong to the server just started: the command's process tree, and the
+    process whose arguments hold this launch's served name (`vllm serve`, in a container too) with
+    everything under it, which is where vLLM's engine runs. Any other GPU process, even one in the
+    same container, is left out, so the measurements wait for it to leave."""
     procs = _gpu_processes(s)
-    if not procs:
-        return set()
-    mine = descendants(server.proc.pid) | (container_pids(s.container) if s.container else set())
+    mine = launch_processes(server.proc.pid, name)
     allowed = {p.pid for p in procs if p.pid in mine}
     if not allowed:
-        raise Stop("none of the GPU processes (" + ", ".join(p.describe() for p in procs) + ") belongs to the vLLM "
-                   "server this harness started (its process tree" + (f" or container {s.container}" if s.container
-                                                                       else "") +
-                   "); when vLLM runs in a container, pass the container's name as --vllm-container")
+        raise Stop("no GPU process belongs to the vLLM server this harness started (its process tree, or the "
+                   f"process serving {name} and those under it); the listing has "
+                   + (", ".join(p.describe() for p in procs) or "none"))
     others = [p for p in procs if p.pid not in allowed]
     if others:
         _say("another GPU process started while vLLM did: " + ", ".join(p.describe() for p in others) +
@@ -390,12 +407,13 @@ def _measure_one(url: str, name: str, s: Settings, prefix: list[int], allowed: s
                f"({discarded[-1]}); the harness never stops another process, so free the GPU and rerun")
 
 
-def _vllm_attempt(ckpt: Path, s: Settings, seqs: list[dict], warm: list[int], log: Path, diag: dict) -> list[dict]:
+def _vllm_attempt(ckpt: Path, identity: str, s: Settings, seqs: list[dict], warm: list[int], log: Path,
+                  diag: dict) -> list[dict]:
     """Starts vLLM, warms it up, measures every timed sequence once, stops it. Raises _Attempt."""
     gpu_mod.wait_idle(set(), timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
-    server, name, url = _launch(s.command, ckpt, s, log, diag)
+    server, name, url = _launch(s.command, ckpt, identity, s, log, diag)
     try:
-        allowed = _attribute(server, s)
+        allowed = _attribute(server, name, s)
         for ctx in s.contexts:
             try:
                 r = complete(url, name, context_prompt(warm, ctx), min(WARMUP_STEPS, s.steps + 1))
@@ -412,54 +430,49 @@ def _vllm_attempt(ckpt: Path, s: Settings, seqs: list[dict], warm: list[int], lo
         server.stop()
 
 
-def _profile(ckpt: Path, s: Settings, seq: dict, warm: list[int], profile: Path, log: Path, diag: dict) -> dict:
-    """Starts vLLM under the profile command for one warm-up and one timed sequence. The profiler
-    writes to a fresh staging path beside `profile`, which replaces the report there only once the
-    run succeeded; a failed run leaves an earlier report, and every other file, as it was. Returns the
-    report's path and sha256, or {"error": summary} (the detail goes to `diag`)."""
-    stage = profile.with_name(f".{profile.name}.{secrets.token_hex(4)}.partial")
-    staged = [(stage.with_name(stage.name + ".nsys-rep"), profile.with_name(profile.name + ".nsys-rep")),
-              (stage, profile)]
+def _profile(ckpt: Path, identity: str, s: Settings, seq: dict, warm: list[int], profile: Path, log: Path,
+             diag: dict) -> dict:
+    """Starts vLLM under the profile command for one warm-up and one timed sequence. The report goes to
+    a path of its own, `<profile>.<UTC time>-<random>` (nsys adds .nsys-rep), so it never replaces an
+    earlier report, which an earlier speedbar.json may name with its sha256; a failed run removes only
+    what it wrote. Returns the report's path and sha256, or {"error": summary} (the detail goes to
+    `diag`)."""
+    base = profile.with_name(f"{profile.name}.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(3)}")
+    reports = (base.with_name(base.name + ".nsys-rep"), base)
 
     def failed(summary: str, detail: str = "") -> dict:
         diag.update(summary=summary, detail=detail)
+        for f in reports:
+            f.unlink(missing_ok=True)
         return {"error": summary}
 
     gpu_mod.wait_idle(set(), timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
     try:
-        try:
-            server, name, url = _launch(s.profile_command, ckpt, s, log, diag, profile=stage)
-        except _Attempt as e:
-            return failed(f"the profiled run failed: {e.summary}", e.detail)
-        capture = None
-        try:
-            r = complete(url, name, context_prompt(warm, seq["ctx"]), s.steps + 1)
-            if "error" not in r:
-                # A profiler started with a capture range (nsys --capture-range=cudaProfilerApi and vLLM's
-                # --profiler-config) records only between these two calls; one profiling the whole server
-                # ignores them, and a server without the endpoints answers 404, which is fine too.
-                capture = _profile_call(s.port, "/start_profile")
-                r = complete(url, name, seq["prefix"], s.steps + 1)
-                capture = [capture, _profile_call(s.port, "/stop_profile")]
-        except REQUEST_ERRORS as e:
-            r = _request_error(e)
-        finally:
-            server.stop()
-        if "error" in r:
-            return failed(f"the profiled run failed: {r['error']}", r.get("detail", ""))
-        for src, final in staged:
-            if src.is_file():
-                with src.open("rb") as f:
-                    digest = hashlib.file_digest(f, "sha256").hexdigest()
-                os.replace(src, final)
-                return {"path": str(final), "sha256": digest, "capture_calls": capture}
-        return failed("the profile command left no report", server.log_tail(3))
+        server, name, url = _launch(s.profile_command, ckpt, identity, s, log, diag, profile=base)
+    except _Attempt as e:
+        return failed(f"the profiled run failed: {e.summary}", e.detail)
+    capture = None
+    try:
+        r = complete(url, name, context_prompt(warm, seq["ctx"]), s.steps + 1)
+        if "error" not in r:
+            # A profiler started with a capture range (nsys --capture-range=cudaProfilerApi and vLLM's
+            # --profiler-config) records only between these two calls; one profiling the whole server
+            # ignores them, and a server without the endpoints answers 404, which is fine too.
+            capture = _profile_call(s.port, "/start_profile")
+            r = complete(url, name, seq["prefix"], s.steps + 1)
+            capture = [capture, _profile_call(s.port, "/stop_profile")]
+    except REQUEST_ERRORS as e:
+        r = _request_error(e)
     finally:
-        for src, _ in staged:
-            try:
-                src.unlink()
-            except FileNotFoundError:
-                pass
+        server.stop()
+    if "error" in r:
+        return failed(f"the profiled run failed: {r['error']}", r.get("detail", ""))
+    for f in reports:
+        if f.is_file():
+            with f.open("rb") as fh:
+                return {"path": str(f), "sha256": hashlib.file_digest(fh, "sha256").hexdigest(),
+                        "capture_calls": capture}
+    return failed("the profile command left no report", server.log_tail(3))
 
 
 def _profile_call(port: int, path: str) -> int | str:
@@ -501,6 +514,13 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
     ckpt = Path(ckpt).resolve(strict=True)  # launched by this path, so a symlink switched later can't change it
     if s.steps < MIN_STEPS:
         raise Stop(f"--steps must be at least {MIN_STEPS}")
+    for flag, argv in (("--vllm-command", s.command), ("--vllm-profile-command", s.profile_command),
+                       ("--vllm-python", s.python)):
+        bad = secret_args(argv or [])
+        if bad:
+            raise Stop(f"{flag} carries a credential on its command line ({len(bad)} argument(s), such as an option "
+                       "named for a token or key), which other processes on the host can read; pass it through the "
+                       "environment instead, which the server inherits (docker: -e NAME without a value)")
     for flag, template in (("--vllm-command", s.command), ("--vllm-profile-command", s.profile_command)):
         if template is not None and not _uses_served_name(template):
             raise Stop(f"{flag} must pass {{served_name}} to vLLM (--served-model-name {{served_name}}): it is how the "
@@ -540,8 +560,8 @@ def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judg
         bar["registry"] = {"error": e.summary}
         diag["registry"] = str(e)
         if s.speed_bar is None:
-            raise Stop(f"{e}; with no bar set in the configuration, vLLM's registry must say whether it implements "
-                       f"{archs}") from e
+            raise Stop(f"{e.summary} (details in the judge directory's speedbar-diagnostics.json); with no bar set "
+                       f"in the configuration, vLLM's registry must say whether it implements {archs}") from e
         bar["vllm"]["failure"] = e.summary
 
     # 3. vLLM, when it implements the model.
@@ -551,7 +571,8 @@ def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judg
             attempt = {"attempt": n + 1}
             diag["attempts"].append(attempt)
             try:
-                measured = _vllm_attempt(ckpt, s, seqs, warm, judge_out / f"vllm-attempt{n + 1}.log", attempt)
+                measured = _vllm_attempt(ckpt, identity, s, seqs, warm, judge_out / f"vllm-attempt{n + 1}.log",
+                                         attempt)
                 break
             except _Attempt as e:
                 attempt.update(summary=e.summary, detail=e.detail)
@@ -575,7 +596,7 @@ def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judg
         if s.profile_command is not None and profile is not None:
             diag["profile"] = {}
             try:
-                bar["profile"] = _profile(ckpt, s, seqs[0], warm, profile, judge_out / "vllm-profile.log",
+                bar["profile"] = _profile(ckpt, identity, s, seqs[0], warm, profile, judge_out / "vllm-profile.log",
                                           diag["profile"])
             except gpu_mod.GpuBusy as e:
                 raise Stop(str(e)) from e
@@ -619,12 +640,33 @@ def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judg
     return bar, text
 
 
+@contextlib.contextmanager
+def _locked(*paths: Path):
+    """Exclusive flock on each path, in the order given (every writer uses the same order)."""
+    with contextlib.ExitStack() as stack:
+        for path in paths:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+
+
 def publish(out: Path, judge_out: Path, bar: dict, timed_text: str | None) -> None:
-    """Publishes speedbar.json and timed.json as one generation. The summary goes first: when it
-    can't be written, neither file changes. When timed.json then can't be written, the previous
-    summary is put back (or the new one removed), so a summary never names tokens that aren't there.
-    A "failed" result removes any earlier timed.json, whose bar it replaces. Raises OSError."""
-    out, timed_path = Path(out), Path(judge_out) / "timed.json"
+    """Publishes speedbar.json and timed.json as one generation. Writers are serialized by locks beside
+    the summary and in the judge directory, so two runs publishing to the same paths can't interleave
+    their files. The summary goes first: when it can't be written, neither file changes. When
+    timed.json then can't be written, the previous summary is put back (or the new one removed), so a
+    summary never names tokens that aren't there; its timed_sha256 lets a reader check the pair. A
+    "failed" result removes any earlier timed.json, whose bar it replaces. Raises OSError."""
+    out, judge_out = Path(out), Path(judge_out)
+    timed_path = judge_out / "timed.json"
+    prepare_judge(judge_out)
+    with _locked(out.with_name(f".{out.name}.lock"), judge_out / ".timed.json.lock"):
+        _publish(out, judge_out, timed_path, bar, timed_text)
+
+
+def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text: str | None) -> None:
     try:
         old = out.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -634,7 +676,7 @@ def publish(out: Path, judge_out: Path, bar: dict, timed_text: str | None) -> No
         if timed_text is None:
             timed_path.unlink(missing_ok=True)
         else:
-            write_judge(Path(judge_out), "timed.json", timed_text)
+            write_judge(judge_out, "timed.json", timed_text)
     except OSError as e:
         try:
             if old is None:

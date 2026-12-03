@@ -48,9 +48,12 @@ def test_a_failed_listing_is_an_error_not_an_idle_gpu(tmp_path, monkeypatch):
         real_compute_processes()()
 
 
-def test_without_nvidia_smi_there_is_no_gpu_to_share(monkeypatch, tmp_path):
+def test_without_nvidia_smi_idleness_cant_be_shown(monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path))
-    assert real_compute_processes()() == []
+    with pytest.raises(GpuQueryError, match="isn't on PATH"):
+        real_compute_processes()()
+    with pytest.raises(GpuQueryError):  # so a wait for an idle GPU never succeeds without it
+        gpu.wait_idle(set(), timeout_s=0, query=real_compute_processes())
 
 
 def test_waiting_for_an_idle_gpu_names_the_holder_and_leaves_it_running():

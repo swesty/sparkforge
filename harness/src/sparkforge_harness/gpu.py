@@ -15,8 +15,9 @@ longer than that, while each nvidia-smi call costs the measured engine a little 
 2026-12-03, polling every 0.5 s slowed vLLM's Flash Next decode by 0.4-0.7%). A process that starts
 and exits between two polls isn't seen.
 
-On a host without nvidia-smi (the development Macs, CI) the listing is empty: there is no GPU for
-another process to use.
+Without a working nvidia-smi, idleness can't be shown, so the listing raises `GpuQueryError` rather
+than reporting an idle GPU. A caller that runs on the CPU (the oracle on a host without CUDA) doesn't
+check the GPU at all and uses `Unwatched` in place of a watch.
 """
 from __future__ import annotations
 
@@ -73,10 +74,12 @@ def parse_compute_apps(text: str) -> list[GpuProcess]:
 
 
 def compute_processes() -> list[GpuProcess]:
-    """Every process using the GPU now; empty on a host without nvidia-smi."""
+    """Every process using the GPU now. Raises `GpuQueryError` when nvidia-smi is missing or fails:
+    an unavailable listing is never taken for an idle GPU."""
     exe = shutil.which("nvidia-smi")
     if exe is None:
-        return []
+        raise GpuQueryError("nvidia-smi isn't on PATH, so other GPU processes can't be seen; a GPU measurement "
+                            "needs it")
     try:
         r = subprocess.run([exe, "--query-compute-apps=pid,process_name,used_gpu_memory", "--format=csv,noheader"],
                            capture_output=True, text=True, timeout=30)
@@ -156,3 +159,19 @@ class Watch:
             return "another process used the GPU during the measurement: " + ", ".join(
                 p.describe() for p in self.overlap.values())
         return "the GPU process listing failed during the measurement: " + "; ".join(self.errors[:2])
+
+
+class Unwatched:
+    """Stands in for a `Watch` around work that runs on the CPU, where GPU processes don't matter."""
+    overlap: dict = {}
+    errors: list = []
+    clean = True
+
+    def __enter__(self) -> "Unwatched":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        pass
+
+    def why(self) -> str:
+        return ""

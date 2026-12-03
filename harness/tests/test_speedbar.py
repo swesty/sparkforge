@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -13,10 +14,12 @@ import pytest
 
 import sparkforge_harness.speedbar as speedbar
 from sparkforge_harness import timed as timed_mod
-from sparkforge_harness.gpu import GpuProcess
+import sparkforge_harness.gpu as gpu_module
+from sparkforge_harness.gpu import GpuProcess, GpuQueryError
 from sparkforge_harness.provenance import checkpoint_identity
 from sparkforge_harness.speedbar import Settings, Stop, complete, decode_rate, parse_bar
 
+REAL_COMPUTE_PROCESSES = gpu_module.compute_processes  # before conftest replaces it
 SLEEP = [sys.executable, "-c", "import time; time.sleep(600)"]
 STEPS = 4
 
@@ -148,6 +151,20 @@ class Fake(BaseHTTPRequestHandler):
         pass
 
 
+# --vllm-python standing in for vLLM's Python: `<it> -c <code> ...` answers the registry query with
+# the architectures given as its first argument, and runs any other code (the identity of the
+# checkpoint the server sees) as Python would.
+FAKE_PYTHON = """import json, sys
+i = sys.argv.index('-c')
+code = sys.argv[i + 1]
+if 'get_supported_archs' in code:
+    print('SPARKFORGE-REGISTRY ' + json.dumps({'version': 'fake-0.1', 'archs': json.loads(sys.argv[1])}))
+else:
+    sys.argv = ['-c'] + sys.argv[i + 2:]
+    exec(compile(code, '<string>', 'exec'), {'__name__': '__main__'})
+"""
+
+
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -186,13 +203,17 @@ def env(tmp_path):
     sup = threading.Thread(target=listen_while_serving, args=(port, ready, stop), daemon=True)
     sup.start()
     reg = tmp_path / "fake_registry.py"
-    reg.write_text("import json, sys\n"
-                   "print('SPARKFORGE-REGISTRY ' + json.dumps({'version': 'fake-0.1', 'archs': json.loads(sys.argv[1])}))\n")
+    reg.write_text(FAKE_PYTHON)
     gpu = {"procs": []}
+
+    def listing():
+        """The running stand-in holds the GPU, as vLLM's engine does, plus whatever a test adds."""
+        m = marker(ready)
+        return ([GpuProcess(m["pid"], "VLLM::EngineCore", 1000)] if m else []) + list(gpu["procs"])
     s = Settings(contexts=[8, 12], reps=2, steps=STEPS, python=[sys.executable, str(reg), '["LlamaForCausalLM"]'],
                  command=stand_in(ready), profile_command=stand_in(ready, report=True),
                  port=port, startup_timeout_s=10, startup_poll_s=0.02, port_free_timeout_s=5, idle_timeout_s=0.3,
-                 overlap_retries=2, idle_poll_s=0.05, watch_poll_s=0.02, gpu_query=lambda: list(gpu["procs"]))
+                 overlap_retries=2, idle_poll_s=0.05, watch_poll_s=0.02, gpu_query=listing)
     yield {"ready": ready, "ckpt": ckpt, "s": s, "gpu": gpu, "judge": tmp_path / "judge", "profile": tmp_path / "vllm-decode",
            "reg": reg, "tmp": tmp_path, "out": tmp_path / "speedbar.json", "port": port}
     stop.set()
@@ -244,7 +265,9 @@ def test_vllm_supplies_the_bar_and_the_tokens_the_timed_steps_consume(env):
     # The warm-up runs on the fixed prompts, never on a timed prefix.
     warm = [b for b in Fake.cfg["bodies"] if not is_timed(b)]
     assert warm and all(b["prompt"][:5] == FIXED[0] for b in warm)
-    assert bar["profile"]["path"] == str(env["profile"]) + ".nsys-rep" and len(bar["profile"]["sha256"]) == 64
+    path = Path(bar["profile"]["path"])
+    assert path.parent == env["profile"].parent and path.name.startswith("vllm-decode.") and path.suffix == ".nsys-rep"
+    assert len(bar["profile"]["sha256"]) == 64
     # The profiled timed sequence sits between a profiler start and stop, for a capture-range profiler.
     assert Fake.cfg["profile_calls"] == ["/start_profile", "/stop_profile"] and bar["profile"]["capture_calls"] == [200, 200]
     assert oct(os.stat(env["judge"]).st_mode & 0o777) == "0o700"
@@ -354,7 +377,7 @@ def test_a_lane_that_overlaps_every_measurement_stops_the_speed_bar(env):
 
 def test_an_unreadable_registry_stops_the_run_unless_a_bar_is_set(env):
     env["s"].python = [sys.executable, "-c", "import sys; sys.exit('ModuleNotFoundError: No module named vllm')"]
-    with pytest.raises(Stop, match="No module named vllm"):
+    with pytest.raises(Stop, match="registry failed \\(exit 1\\)"):
         go(env)
     env["s"].speed_bar = "none"
     bar = go(env)
@@ -367,9 +390,26 @@ def test_a_server_on_another_checkpoint_is_a_failed_attempt(env):
     Fake.cfg["root"] = "/somewhere/else"
     bar = go(env)
     assert bar["kind"] == "failed" and "--vllm-root" in bar["why"]
-    Fake.cfg["root"] = "/models/ckpt"  # the same checkpoint, as a container sees it
-    env["s"].served_root = "/models/ckpt"
+    # The same checkpoint as a container sees it: its identity there, through --vllm-python, matches.
+    view = env["tmp"] / "container-view" / "ckpt"
+    view.parent.mkdir()
+    shutil.copytree(env["ckpt"], view)
+    Fake.cfg["root"] = env["s"].served_root = str(view)
     assert go(env)["kind"] == "vllm"
+    assert diagnostics(env)["attempts"][0]["served_identity"]["sha256"] == checkpoint_identity(env["ckpt"])["sha256"]
+
+
+def test_a_stale_mount_at_the_container_path_gets_no_prompt(env):
+    # The container still mounts another revision at the configured path: same architecture, other weights.
+    view = env["tmp"] / "container-view" / "ckpt"
+    view.parent.mkdir()
+    shutil.copytree(env["ckpt"], view)
+    w = view / "model.safetensors"
+    w.write_bytes(w.read_bytes()[:-1] + b"\x05")
+    Fake.cfg["root"] = env["s"].served_root = str(view)
+    with pytest.raises(Stop, match="sees another checkpoint at .*container-view"):
+        go(env)
+    assert Fake.cfg["bodies"] == [] and not env["out"].exists()  # not a warm-up, not a timed prefix
 
 
 def test_a_prefill_the_prefix_cache_served_is_not_a_measurement(env):
@@ -614,21 +654,45 @@ def test_a_command_that_doesnt_pass_the_served_name_is_refused(env):
 SENTINEL = "SENTINEL-SECRET-7f3a"
 
 
-def test_credentials_in_the_command_and_its_log_stay_judge_only(env, capsys):
-    # A token on the command line, which the server also prints, and a load that fails.
-    env["s"].command = [sys.executable, "-c", f"print('loading with token {SENTINEL}'); raise SystemExit(1)",
-                        "{served_name}", "--api-key", SENTINEL]
+def test_a_credential_on_a_command_line_is_refused_before_anything_runs(env, capsys):
+    # Command lines can be read by other processes (ps); the harness's own holds the templates too.
+    for argv in (stand_in(env["ready"], extra=["--api-key", SENTINEL]), stand_in(env["ready"], extra=[f"--hf-token={SENTINEL}"]),
+                 ["docker", "run", "-e", f"HF_TOKEN={SENTINEL}", "img", "vllm", "serve", "{served_name}"]):
+        env["s"].command = argv
+        with pytest.raises(Stop, match="carries a credential") as e:
+            go(env)
+        assert SENTINEL not in str(e.value) and not env["ready"].exists()
+    env["s"].command = stand_in(env["ready"])
+    env["s"].python = env["s"].python + [f"--token={SENTINEL}"]
+    with pytest.raises(Stop, match="--vllm-python carries a credential"):
+        go(env)
+    assert SENTINEL not in capsys.readouterr().err
+    # Passed through from the environment, and options that only look alike, are fine.
+    assert speedbar.secret_args(["docker", "run", "-e", "HF_TOKEN", "--tokenizer", "t", "--max-num-batched-tokens", "8",
+                                 "--ssl-keyfile", "k"]) == []
+
+
+def test_a_credential_the_server_logs_stays_judge_only(env, capsys):
+    env["s"].env = dict(os.environ, SPARKFORGE_TEST_SECRET=SENTINEL)
+    env["s"].command = [sys.executable, "-c", "import os; print('loading with', os.environ['SPARKFORGE_TEST_SECRET']); "
+                        "raise SystemExit(1)", "{served_name}"]
     env["s"].speed_bar = "none"
     bar = go(env)
     assert bar["kind"] == "none" and bar["vllm"]["attempts"]
     assert SENTINEL not in env["out"].read_text() and SENTINEL not in capsys.readouterr().err
-    diag = (env["judge"] / "speedbar-diagnostics.json")
+    diag = env["judge"] / "speedbar-diagnostics.json"
     assert SENTINEL in diag.read_text() and oct(os.stat(diag).st_mode & 0o777) == "0o600"
-    # And when it measures: the command is in the judge directory only.
-    env["s"].command = stand_in(env["ready"], extra=["--api-key", SENTINEL])
-    env["s"].speed_bar = None
-    assert go(env)["kind"] == "vllm"
-    assert SENTINEL not in env["out"].read_text() and SENTINEL in diagnostics(env)["attempts"][0]["argv"]
+
+
+def test_a_registry_failure_keeps_its_output_out_of_the_cli_streams(env, capsys):
+    env["s"].python = [sys.executable, "-c", f"import sys; sys.exit('wrapper failed with {SENTINEL}')"]
+    with pytest.raises(Stop) as e:
+        go(env)
+    assert SENTINEL not in str(e.value) and SENTINEL not in capsys.readouterr().err
+    assert SENTINEL in diagnostics(env)["registry"]
+    env["s"].speed_bar = "none"
+    go(env)
+    assert SENTINEL not in env["out"].read_text()
 
 
 def test_a_server_answer_is_kept_out_of_the_summary(env):
@@ -732,20 +796,25 @@ def test_a_failed_result_removes_the_tokens_of_the_bar_it_replaces(env):
     assert json.loads(env["out"].read_text())["kind"] == "failed" and not (env["judge"] / "timed.json").exists()
 
 
-def test_a_failed_profile_run_keeps_the_previous_report_and_every_other_file(env):
+def reports(e):
+    return sorted(f.name for f in e["tmp"].iterdir() if f.name.startswith("vllm-decode"))
+
+
+def test_a_profile_run_never_replaces_an_earlier_report_or_any_other_file(env):
     report = env["profile"].with_name(env["profile"].name + ".nsys-rep")
     report.write_text("previous report")
-    env["profile"].write_text("someone's notes")  # the bare path, which the profiler didn't write
+    env["profile"].write_text("someone's notes")  # the bare path
     env["s"].profile_command = [sys.executable, "-c", "raise SystemExit(1)", "{served_name}", "{profile}"]
     bar = go(env)
     assert bar["kind"] == "vllm" and "the profiled run failed" in bar["profile"]["error"]
+    assert reports(env) == ["vllm-decode", "vllm-decode.nsys-rep"]  # nothing added, nothing changed
     assert report.read_text() == "previous report" and env["profile"].read_text() == "someone's notes"
-    assert sorted(f.name for f in env["tmp"].iterdir() if f.name.startswith(".vllm-decode")) == []
     env["s"].profile_command = stand_in(env["ready"], report=True)
     bar = go(env)
-    assert bar["profile"]["path"] == str(report) and report.read_text() == "rep"
-    assert env["profile"].read_text() == "someone's notes"
-    assert sorted(f.name for f in env["tmp"].iterdir() if f.name.startswith(".vllm-decode")) == []
+    new = Path(bar["profile"]["path"])
+    assert new.read_text() == "rep" and new.name not in ("vllm-decode", "vllm-decode.nsys-rep")
+    assert report.read_text() == "previous report" and env["profile"].read_text() == "someone's notes"
+    assert reports(env) == sorted(["vllm-decode", "vllm-decode.nsys-rep", new.name])
 
 
 def test_a_gpu_process_that_arrives_while_vllm_starts_isnt_taken_for_the_server(env):
@@ -781,7 +850,7 @@ def test_gpu_processes_none_of_which_is_the_server_stop_the_speed_bar(env):
     stranger = subprocess.Popen(SLEEP)
     try:
         env["s"].gpu_query = lambda: [GpuProcess(stranger.pid, "VLLM::EngineCore", 1000)] if serving(env["ready"]) else []
-        with pytest.raises(Stop, match="--vllm-container"):
+        with pytest.raises(Stop, match=f"no GPU process belongs to the vLLM server.*pid {stranger.pid}"):
             go(env)
         assert not [b for b in Fake.cfg["bodies"] if is_timed(b)] and stranger.poll() is None
     finally:
@@ -789,45 +858,64 @@ def test_gpu_processes_none_of_which_is_the_server_stop_the_speed_bar(env):
         stranger.wait()
 
 
-def fake_docker(tmp, monkeypatch, pids):
-    bin_ = tmp / "bin"
-    bin_.mkdir(exist_ok=True)
-    docker = bin_ / "docker"
-    docker.write_text("#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"top lane -eo pid\" ] || exit 1\n"
-                      "echo PID\n" + "".join(f"echo {p}\n" for p in pids))
-    docker.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+ENGINE = """import subprocess, sys, time
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])
+print(child.pid, flush=True)
+time.sleep(600)
+"""
 
 
-def test_a_container_named_by_vllm_container_holds_the_servers_gpu_processes(env, monkeypatch):
-    # In a container, the engine is no descendant of the command; docker top gives its host PID,
-    # which is what nvidia-smi lists (checked on spark-5, 2026-12-03).
-    engine = subprocess.Popen(SLEEP)
+def test_the_engine_in_a_container_is_found_by_the_launchs_served_name(env):
+    # In a container, vLLM's engine is no descendant of the command (docker run, docker exec): it is a
+    # child of the `vllm serve` process whose arguments hold the launch's served name (spark-5,
+    # 2026-12-03: VLLM::EngineCore's parent is `vllm serve ... --served-model-name ...`). Another GPU
+    # job in the same container holds no such name and is waited for.
+    started = {}
+    neighbour = subprocess.Popen(SLEEP)
+
+    def listing():
+        m = marker(env["ready"])
+        if not m:
+            return []
+        if m["pid"] not in started:  # "vllm serve <name>" in its container, its engine a child of it
+            serve = subprocess.Popen([sys.executable, "-c", ENGINE, "serve", m["name"]], stdout=subprocess.PIPE, text=True)
+            started[m["pid"]] = (serve, int(serve.stdout.readline()))
+        engine = started[m["pid"]][1]
+        return [GpuProcess(engine, "VLLM::EngineCore", 1000)] + list(env["gpu"]["procs"])
+    env["s"].gpu_query = listing
     try:
-        fake_docker(env["tmp"], monkeypatch, [111, engine.pid])
-        assert speedbar.container_pids("lane") == {111, engine.pid} and speedbar.container_pids("other") == set()
-        env["s"].gpu_query = lambda: [GpuProcess(engine.pid, "VLLM::EngineCore", 1000)] if serving(env["ready"]) else []
-        with pytest.raises(Stop, match="--vllm-container"):
+        env["gpu"]["procs"] = [GpuProcess(neighbour.pid, "python3", 200)]
+        with pytest.raises(Stop, match=f"pid {neighbour.pid} \\(python3, 200 MiB\\)"):  # waited for, never allowed
             go(env)
-        env["s"].container = "lane"
+        assert not [b for b in Fake.cfg["bodies"] if is_timed(b)] and neighbour.poll() is None
+        env["gpu"]["procs"] = []
         assert go(env)["kind"] == "vllm"
     finally:
-        engine.kill()
-        engine.wait()
+        neighbour.kill()
+        neighbour.wait()
+        for serve, engine in started.values():
+            os.kill(engine, 9)
+            serve.kill()
+            serve.wait()
 
 
-def test_descendants_follow_the_whole_process_tree():
-    child = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time; "
-                              "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
-                              "print(p.pid, flush=True); time.sleep(60)"], stdout=subprocess.PIPE, text=True)
+def test_launch_processes_are_the_command_tree_and_the_tree_under_the_served_name():
+    tree = subprocess.Popen([sys.executable, "-c", ENGINE], stdout=subprocess.PIPE, text=True)
+    named = subprocess.Popen([sys.executable, "-c", ENGINE, "--served-model-name", "sparkforge-speedbar-abc123"],
+                             stdout=subprocess.PIPE, text=True)
+    other = subprocess.Popen([sys.executable, "-c", ENGINE, "sparkforge-speedbar-abc1234"], stdout=subprocess.PIPE,
+                             text=True)
     try:
-        grandchild = int(child.stdout.readline())
-        assert {child.pid, grandchild} <= speedbar.descendants(child.pid)
-        assert os.getpid() not in speedbar.descendants(child.pid)
+        kids = [int(x.stdout.readline()) for x in (tree, named, other)]
+        got = speedbar.launch_processes(tree.pid, "sparkforge-speedbar-abc123")
+        assert {tree.pid, kids[0], named.pid, kids[1]} <= got
+        assert not {other.pid, kids[2], os.getpid()} & got  # a longer name isn't this one
     finally:
-        os.kill(grandchild, 9)
-        child.kill()
-        child.wait()
+        for k in kids:
+            os.kill(k, 9)
+        for x in (tree, named, other):
+            x.kill()
+            x.wait()
 
 
 def test_the_checkpoint_is_launched_and_identified_by_the_path_it_had_at_the_start(env):
@@ -838,12 +926,14 @@ def test_the_checkpoint_is_launched_and_identified_by_the_path_it_had_at_the_sta
     current.symlink_to(a)
     switched = []
 
+    base = env["s"].gpu_query
+
     def listing():  # the first look at the GPU (the idle wait before vLLM starts) switches the link
         if not switched:
             current.unlink()
             current.symlink_to(b)
             switched.append(1)
-        return []
+        return base()
     env["s"].gpu_query = listing
     env["ckpt"] = current
     bar = go(env)
@@ -861,3 +951,86 @@ def test_a_checkpoint_that_changes_while_it_is_measured_publishes_nothing(env):
     with pytest.raises(Stop, match="changed while the speed bar ran"):
         go(env)
     assert not env["out"].exists() and not (env["judge"] / "timed.json").exists()
+
+
+# --- codex-review cycle 2 on PR #102 -------------------------------------------------------------
+
+def test_a_gpu_run_without_nvidia_smi_measures_nothing(env, monkeypatch):
+    monkeypatch.setenv("PATH", str(env["tmp"]))  # no nvidia-smi
+    monkeypatch.setattr(gpu_module, "compute_processes", REAL_COMPUTE_PROCESSES)
+    env["s"].gpu_query = None
+    with pytest.raises(GpuQueryError, match="isn't on PATH"):
+        go(env)
+    assert Fake.cfg["bodies"] == [] and not env["ready"].exists() and not env["out"].exists()
+
+
+def test_concurrent_publications_leave_a_matching_pair(env, monkeypatch):
+    bar_a, text_a = speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=texts(4), fixed=FIXED,
+                                 judge_out=env["judge"], profile=None)
+    env["s"].speed_bar = 30.0
+    bar_b, text_b = speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=texts(4), fixed=FIXED,
+                                 judge_out=env["judge"], profile=None)
+    assert text_a != text_b
+    real = speedbar.publish_text
+    a_wrote_summary = threading.Event()
+
+    def slow(path, text):
+        real(path, text)
+        if Path(path) == env["out"] and json.loads(text)["timed_sha256"] == bar_a["timed_sha256"]:
+            a_wrote_summary.set()
+            time.sleep(0.3)  # run B tries to publish here, between A's summary and A's tokens
+    monkeypatch.setattr(speedbar, "publish_text", slow)
+    ta = threading.Thread(target=speedbar.publish, args=(env["out"], env["judge"], bar_a, text_a))
+    ta.start()
+    a_wrote_summary.wait(5)
+    speedbar.publish(env["out"], env["judge"], bar_b, text_b)
+    ta.join()
+    live = (env["judge"] / "timed.json").read_bytes()
+    assert json.loads(env["out"].read_text())["timed_sha256"] == hashlib.sha256(live).hexdigest()
+
+
+def test_a_failed_publication_after_a_profile_leaves_the_previous_report_matching_its_digest(env, monkeypatch):
+    first = go(env)
+    old = Path(first["profile"]["path"])
+    real = speedbar.publish_text
+
+    def full_disk(path, text):
+        if Path(path) == env["out"]:
+            raise OSError(28, "No space left on device")
+        real(path, text)
+    monkeypatch.setattr(speedbar, "publish_text", full_disk)
+    with pytest.raises(OSError):
+        go(env)
+    kept = json.loads(env["out"].read_text())["profile"]
+    assert kept["path"] == str(old)
+    assert hashlib.sha256(old.read_bytes()).hexdigest() == kept["sha256"]
+
+
+def cli(e, *extra):
+    from sparkforge_harness.__main__ import main
+    prompts = e["tmp"] / "timed-texts.json"
+    if not prompts.exists():
+        prompts.write_text(json.dumps(texts(4)))
+    return main(["speedbar", str(e["ckpt"]), "--out", str(e["out"]), "--judge-out", str(e["judge"]),
+                 "--timed-prompts", str(prompts), "--vllm-port", str(e["port"]), *extra])
+
+
+def test_a_custom_bench_command_needs_its_own_profile_command(env, capsys):
+    with pytest.raises(SystemExit) as e:
+        cli(env, "--vllm-command", json.dumps(stand_in(env["ready"])))
+    assert e.value.code == 2 and "--vllm-command needs --vllm-profile-command" in capsys.readouterr().err
+    assert not env["ready"].exists()
+
+
+@pytest.mark.parametrize("via_link", [False, True])
+def test_an_out_path_that_is_the_timed_prompts_is_refused(env, capsys, via_link):
+    prompts = env["tmp"] / "timed-texts.json"
+    prompts.write_text(json.dumps(texts(4)))
+    before = prompts.read_bytes()
+    out = prompts
+    if via_link:
+        out = env["tmp"] / "link.json"
+        out.symlink_to(prompts)
+    env["out"] = out
+    assert cli(env, "--no-profile") == 2
+    assert "would overwrite" in capsys.readouterr().err and prompts.read_bytes() == before
