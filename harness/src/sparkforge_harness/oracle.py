@@ -124,7 +124,7 @@ def effective_quant_method(qc: dict) -> str | None:
 def quantization_plan(cfg: dict, transformers) -> tuple[dict, dict | None]:
     """How the checkpoint's weights load, so the reference is computed by plain modules: the extra
     `from_pretrained` arguments, and what the manifest records (None for an unquantized checkpoint).
-    Raises OracleError for a transformers quantizer that can't dequantize."""
+    Raises OracleError for any method other than one transformers dequantizes on load."""
     qc = cfg.get("quantization_config")
     if qc is None:
         return {}, None
@@ -146,9 +146,35 @@ def quantization_plan(cfg: dict, transformers) -> tuple[dict, dict | None]:
         raise OracleError(f"quant_method {method} loads through transformers' {method} quantizer, which can't "
                           f"dequantize on load and replaces layers with its own kernels; the oracle loads only plain "
                           f"modules (it can dequantize {', '.join(sorted(DEQUANTIZE_CONFIGS))})")
-    # transformers skips quantization here, so only the model's own weight conversion can read the
-    # quantized tensors; `check_load` refuses the load if any of them goes unread.
-    return {}, {"quant_method": method, "weights": "no transformers quantizer; loaded by the model's own weight conversion"}
+    # transformers would skip quantization and leave the tensors to the model's own weight conversion
+    # (ModelOpt's `modelopt`, as in Inkling 2 Mini). Nothing yet checks that such a conversion reads
+    # every scale: a checkpoint missing one would load its weights unscaled with no error.
+    raise OracleError(f"quant_method {method} has no transformers quantizer, so only the model's own weight "
+                      f"conversion could read its quantized tensors, and the oracle can't yet check that it reads "
+                      f"every scale; it loads only formats transformers dequantizes "
+                      f"({', '.join(sorted(DEQUANTIZE_CONFIGS))})")
+
+
+# safetensors dtypes that hold quantized values (8 bits or fewer, or integer codes), which load as
+# nonsense if cast to the model's dtype without their scales.
+QUANTIZED_STORAGE = {"F8_E4M3", "F8_E5M2", "F8_E8M0", "F6_E2M3", "F6_E3M2", "F4", "U8", "I8", "U4", "I4"}
+
+
+def check_unquantized_storage(ckpt: Path) -> None:
+    """A checkpoint that declares no quantization loads every tensor cast to the model's dtype, so
+    one stored in a quantized format would load without its scales. Refuses it, naming the tensors
+    (read from each safetensors header, not the data)."""
+    found = []
+    for f in sorted(ckpt.glob("*.safetensors")):
+        with f.open("rb") as fh:
+            n = int.from_bytes(fh.read(8), "little")
+            header = json.loads(fh.read(n))
+        found += [f"{k} ({v['dtype']})" for k, v in sorted(header.items())
+                  if k != "__metadata__" and v.get("dtype") in QUANTIZED_STORAGE]
+    if found:
+        raise OracleError(f"{ckpt} declares no quantization_config but stores tensors in a quantized format, which "
+                          f"would load without their scales: {', '.join(found[:8])}"
+                          + (f" and {len(found) - 8} more" if len(found) > 8 else ""))
 
 
 def approved_config(cfg: dict, transformers):
@@ -193,7 +219,11 @@ def hub_closed():
     Hub kernels whatever `use_kernels` says; with this, those requests fail instead. Restored after.
 
     Overlapping runs in one process take turns: a second waits until the first has restored
-    everything, so no run is ever inside with Hub access back on."""
+    everything, so no run is ever inside with Hub access back on.
+
+    These settings are process-wide, so while a run is inside, any other Hugging Face Hub request in
+    the same process is offline too. The oracle is meant to run as its own process, as the CLI
+    (`python -m sparkforge_harness oracle`) does; don't call it from a process doing other Hub work."""
     import huggingface_hub.constants as hub
     names = ("HF_HUB_OFFLINE", "USE_HUB_KERNELS", "KERNELS_CACHE")
     with _HUB_GUARD, tempfile.TemporaryDirectory(prefix="sparkforge-oracle-no-kernels-") as empty:
@@ -674,6 +704,8 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
     check_transformers(transformers.__version__)
     cfg = check_checkpoint(ckpt, allow_remote_code)
     quant_kwargs, quantization = quantization_plan(cfg, transformers)
+    if quantization is None:
+        check_unquantized_storage(ckpt)
     check_outputs(out, judge_out)
     with publication_lock([out, judge_out]), hub_closed():
         for line in clear_staging([out, judge_out]) + recover([(judge_out, "held_out"), (out, "fixed")]):

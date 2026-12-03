@@ -92,7 +92,7 @@ The oracle SHALL load weights from safetensors only. A checkpoint that needs rem
 
 ### Requirement: The oracle downloads no kernels
 
-The oracle SHALL compute the reference with HF transformers' own PyTorch modules and SHALL fetch nothing from the network while it loads or runs the checkpoint. It SHALL turn Hub kernel substitution off, load the checkpoint and tokenizer from local files only, and keep the Hugging Face Hub offline with an empty kernel cache for the whole load and every forward pass. A load or forward pass that asks for a Hub kernel SHALL fail and stop the run with no reference.
+The oracle SHALL compute the reference with HF transformers' own PyTorch modules and SHALL fetch nothing from the network while it loads or runs the checkpoint. It SHALL turn Hub kernel substitution off, load the checkpoint and tokenizer from local files only, and keep the Hugging Face Hub offline with an empty kernel cache throughout. A Hub kernel request SHALL fail and stop the run with no reference. As those settings are process-wide, the oracle SHALL run as its own process.
 
 #### Scenario: A loader asks for a Hub kernel
 - **WHEN** a code path in the load or a forward pass asks for a Hub kernel
@@ -104,7 +104,7 @@ The oracle SHALL compute the reference with HF transformers' own PyTorch modules
 
 ### Requirement: Quantized checkpoints load through plain modules
 
-A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mxfp4`) SHALL load with that option, as BF16 plain modules. Any other transformers quantizer, resolved as transformers resolves it, SHALL be refused before loading, naming it. A `quant_method` with no transformers quantizer, such as `modelopt`, SHALL load through the model's own weight conversion. The manifest SHALL record the `quant_method` and how the weights loaded.
+A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mxfp4`) SHALL load with that option, as BF16 plain modules. Every other `quant_method`, resolved as transformers resolves it, SHALL be refused before loading, naming it, including one with no transformers quantizer, such as `modelopt`. So SHALL a checkpoint that declares none but stores tensors in a quantized dtype. The manifest SHALL record the `quant_method` and how the weights loaded.
 
 #### Scenario: Block FP8 checkpoint
 - **WHEN** the checkpoint's `quant_method` is `fp8`
@@ -120,7 +120,11 @@ A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mx
 
 #### Scenario: ModelOpt checkpoint
 - **WHEN** the checkpoint's `quant_method` is `modelopt`, as Inkling 2 Mini's is
-- **THEN** the oracle passes no quantization override, the model's own conversion expands the quantized weights, and the manifest records `modelopt`
+- **THEN** the run stops before the oracle loads anything, naming `modelopt`, because nothing yet checks that the model's own conversion reads every scale
+
+#### Scenario: Quantized weights with no declaration
+- **WHEN** the checkpoint declares no `quantization_config` but stores weights as `F8_E4M3`
+- **THEN** the run stops before the oracle loads anything, naming those tensors
 
 ### Requirement: The oracle refuses a load that doesn't match the checkpoint
 
@@ -130,9 +134,9 @@ A load that leaves any model weight missing from the checkpoint or with a shape 
 - **WHEN** loading leaves a model weight missing from the checkpoint or with a different shape
 - **THEN** the run stops with no reference, naming the weight
 
-#### Scenario: Scales nothing reads
-- **WHEN** a checkpoint declares `modelopt` but the model has no conversion for its `weight_scale_inv` tensors
-- **THEN** the run stops with no reference, naming those tensors
+#### Scenario: Tensor nothing reads
+- **WHEN** the checkpoint holds a tensor that no module or weight conversion reads, such as a stray `weight_scale_inv`
+- **THEN** the run stops with no reference, naming it
 
 ### Requirement: The speed bar is vLLM on the same GPU when vLLM runs the model
 

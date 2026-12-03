@@ -362,8 +362,6 @@ def fp8_llama(tmp_path: Path) -> Path:
      {"quant_method": "fp8", "weights": "dequantized to bfloat16 by transformers' fp8 quantizer"}),
     ({"quant_method": "mxfp4"}, "Mxfp4Config",
      {"quant_method": "mxfp4", "weights": "dequantized to bfloat16 by transformers' mxfp4 quantizer"}),
-    ({"quant_method": "modelopt", "quant_algo": "NVFP4"}, None,
-     {"quant_method": "modelopt", "weights": "no transformers quantizer; loaded by the model's own weight conversion"}),
 ])
 def test_how_each_quantization_loads(qc, override, record):
     transformers = pytest.importorskip("transformers")
@@ -411,9 +409,10 @@ def test_the_oracle_resolves_a_declaration_to_the_quantizer_transformers_would_u
     method = oracle.effective_quant_method(qc)
     if AutoHfQuantizer.supports_quant_method(qc):
         assert type(AutoQuantizationConfig.from_dict(dict(qc))) is AUTO_QUANTIZATION_CONFIG_MAPPING[method]
-    else:  # transformers skips quantization, and the oracle leaves it to the model's own conversion
+    else:  # transformers would skip quantization; the oracle refuses
         assert method not in AUTO_QUANTIZATION_CONFIG_MAPPING
-        assert oracle.quantization_plan({"quantization_config": qc}, transformers)[0] == {}
+        with pytest.raises(OracleError, match="no transformers quantizer"):
+            oracle.quantization_plan({"quantization_config": qc}, transformers)
 
 
 def test_a_quantizer_that_cant_dequantize_is_refused_before_loading(tmp_path, monkeypatch):
@@ -439,18 +438,6 @@ def test_a_block_fp8_checkpoint_loads_dequantized_into_plain_modules(tmp_path, m
                                         "weights": "dequantized to bfloat16 by transformers' fp8 quantizer"}
 
 
-def test_a_modelopt_checkpoint_loads_with_no_quantization_override(tmp_path, monkeypatch):
-    """transformers has no `modelopt` quantizer: it skips quantization and the model's own weight
-    conversion handles the tensors (Inkling 2 Mini's dequantizes its experts). Here the weights are
-    plain BF16, so only the declaration differs from tiny_llama."""
-    pytest.importorskip("torch")
-    model = declare_quantization(tiny_llama(tmp_path), {"quant_method": "modelopt", "quant_algo": "NVFP4"})
-    loads = spy_loader(monkeypatch)
-    manifest = run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
-    assert "quantization_config" not in loads[0]["kwargs"]
-    assert manifest["quantization"]["quant_method"] == "modelopt"
-
-
 def test_the_loader_uses_the_declaration_the_oracle_approved(tmp_path, monkeypatch):
     """config.json is replaced with a bitsandbytes declaration after the plan is made and just
     before the loader runs. The loader gets the approved config, so no quantizer is activated (on
@@ -466,82 +453,60 @@ def test_the_loader_uses_the_declaration_the_oracle_approved(tmp_path, monkeypat
     assert not (tmp_path / "oracle").exists()
 
 
-def test_scaled_weights_whose_scales_nothing_reads_are_refused(tmp_path, monkeypatch):
-    """The block-FP8 fixture relabeled `modelopt`: transformers skips quantization, Llama has no
-    conversion for the scale tensors, and the FP8 weights would load cast to BF16 without them."""
+@pytest.mark.parametrize("qc", [{"quant_method": "modelopt", "quant_algo": "NVFP4"}, {"quant_method": "some-new-format"}])
+def test_a_method_transformers_has_no_quantizer_for_is_refused_before_loading(tmp_path, monkeypatch, qc):
+    """transformers would skip quantization and leave the tensors to the model's own weight
+    conversion, and nothing checks that the conversion reads every scale."""
     pytest.importorskip("torch")
-    model = declare_quantization(fp8_llama(tmp_path), {"quant_method": "modelopt", "quant_algo": "FP8"})
+    model = declare_quantization(tiny_llama(tmp_path), qc)
     loads = spy_loader(monkeypatch)
-    with pytest.raises(OracleError, match=r"checkpoint tensors that nothing read: .*self_attn\.q_proj\.weight_scale_inv"):
+    with pytest.raises(OracleError, match=f"quant_method {qc['quant_method']} has no transformers quantizer"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+def test_a_modelopt_checkpoint_missing_a_scale_is_refused_before_loading(tmp_path, monkeypatch):
+    """The block-FP8 fixture declared `modelopt`, with one projection's scale removed: had it loaded,
+    that FP8 weight would have been cast to BF16 unscaled, with nothing left unread to notice."""
+    pytest.importorskip("torch")
+    from safetensors.torch import load_file, save_file
+    model = fp8_llama(tmp_path)
+    tensors = load_file(str(model / "model.safetensors"))
+    del tensors["model.layers.0.self_attn.q_proj.weight_scale_inv"]
+    save_file(tensors, str(model / "model.safetensors"), metadata={"format": "pt"})
+    declare_quantization(model, {"quant_method": "modelopt", "quant_algo": "FP8"})
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match="modelopt"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+def test_quantized_weights_with_no_declaration_are_refused_before_loading(tmp_path, monkeypatch):
+    """The block-FP8 fixture with its quantization_config removed: transformers would cast the FP8
+    weights to BF16 without their scales."""
+    pytest.importorskip("torch")
+    model = fp8_llama(tmp_path)
+    cfg = json.loads((model / "config.json").read_text())
+    del cfg["quantization_config"]
+    (model / "config.json").write_text(json.dumps(cfg))
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match=r"declares no quantization_config.*self_attn\.q_proj\.weight \(F8_E4M3\)"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+def test_a_checkpoint_tensor_nothing_reads_is_refused(tmp_path, monkeypatch):
+    """A BF16 checkpoint with a stray scale tensor no module reads: transformers would skip it."""
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import load_file, save_file
+    model = tiny_llama(tmp_path)
+    tensors = load_file(str(model / "model.safetensors"))
+    tensors["model.layers.0.self_attn.q_proj.weight_scale_inv"] = torch.ones(1, 1)
+    save_file(tensors, str(model / "model.safetensors"), metadata={"format": "pt"})
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match=r"checkpoint tensors that nothing read: model\.layers\.0\.self_attn\.q_proj\.weight_scale_inv"):
         run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
     assert len(loads) == 1 and not (tmp_path / "oracle").exists()
-
-
-E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
-
-
-def nvfp4_experts(w, denominator=2688.0):
-    """One expert tensor [experts, rows, columns] in Inkling 2's NVFP4 layout: E2M1 codes two per byte
-    (even element in the low nibble), one float8 scale per 16 values and a per-expert factor
-    amax / denominator. The factor is a power of two and every value is exact in bfloat16, so the
-    dequantized tensor is known exactly. Returns the four tensors and the dequantized weights."""
-    import torch
-    e2m1 = torch.tensor(E2M1)
-    experts, rows, columns = w.shape
-    factor = 2.0 ** torch.ceil(torch.log2(w.abs().amax((1, 2)).float() / denominator * 64))
-    blocks = w.float().view(experts, rows, columns // 16, 16)
-    scale = (blocks.abs().amax(-1) / 6.0 / factor[:, None, None]).clamp(min=2.0 ** -9).to(torch.float8_e4m3fn)
-    codes = (blocks / (scale.float() * factor[:, None, None])[..., None])[..., None].sub(e2m1).abs().argmin(-1)
-    dequantized = (e2m1[codes] * scale.float()[..., None] * factor[:, None, None, None]).view(w.shape)
-    codes = codes.view(w.shape)
-    packed = (codes[..., 0::2] | (codes[..., 1::2] << 4)).to(torch.uint8)
-    return ({"": packed, "_scale": scale, "_amax": factor * denominator,
-             "_outer_scale_denominator": torch.full((experts,), denominator)}, dequantized.to(torch.bfloat16))
-
-
-def test_a_modelopt_nvfp4_checkpoint_loads_with_its_scales_applied(tmp_path):
-    """A tiny Inkling 2 Loop with NVFP4 experts, saved in the original checkpoint layout, loads
-    through transformers' own conversion with every quantization tensor read, to exactly the weights
-    of the same checkpoint with its experts stored dequantized in BF16. (The oracle's loader can't
-    load an Inkling checkpoint itself yet, so this checks the plan and the load check it relies on.)"""
-    torch = pytest.importorskip("torch")
-    transformers = pytest.importorskip("transformers")
-    if not hasattr(transformers, "Inkling2LoopConfig"):
-        pytest.skip(f"transformers {transformers.__version__} has no Inkling 2 Loop")
-    from safetensors.torch import load_file, save_file
-    text = dict(vocab_size=48, unpadded_vocab_size=40, hidden_size=64, num_hidden_layers=6, num_attention_heads=2,
-                num_key_value_heads=1, head_dim=32, swa_num_attention_heads=2, swa_num_key_value_heads=1,
-                swa_head_dim=32, sliding_window_size=8, d_rel=4, rel_extent=16, layer_types=["hybrid_sliding", "hybrid"] * 3,
-                moe_intermediate_size=32, n_routed_experts=4, num_experts_per_tok=2, n_layers_per_attn_res_block=2,
-                loop_layer_index_start=2, loop_layer_index_end=4, loop_num_passes=2, loop_gate_rank=8, eos_token_id=1)
-    vision = dict(hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2,
-                  projection_hidden_dim=64, text_hidden_size=64, posemb_grid_size=4)
-    torch.manual_seed(0)
-    cls = transformers.Inkling2LoopForConditionalGeneration
-    cls(transformers.Inkling2LoopConfig(text_config=text, vision_config=vision, image_token_id=39)).to(
-        torch.bfloat16).save_pretrained(tmp_path / "bf16")
-    shutil.copytree(tmp_path / "bf16", tmp_path / "nvfp4")
-    tensors = load_file(str(tmp_path / "bf16" / "model.safetensors"))
-    quantized, dequantized = dict(tensors), dict(tensors)
-    experts = [k for k in tensors if k.endswith(("experts.w13_weight", "experts.w2_weight"))]
-    assert experts
-    for k in experts:
-        parts, dequantized[k] = nvfp4_experts(tensors[k])
-        quantized.update({k + suffix: t for suffix, t in parts.items()})
-    save_file(dequantized, str(tmp_path / "bf16" / "model.safetensors"), metadata={"format": "pt"})
-    save_file(quantized, str(tmp_path / "nvfp4" / "model.safetensors"), metadata={"format": "pt"})
-    cfg = json.loads(declare_quantization(tmp_path / "nvfp4", {"quant_method": "modelopt", "quant_algo": "NVFP4"})
-                     .joinpath("config.json").read_text())
-    kwargs, record = oracle.quantization_plan(cfg, transformers)
-    assert kwargs == {} and record["quant_method"] == "modelopt"
-    loaded = {}
-    for name in ("nvfp4", "bf16"):
-        model, info = cls.from_pretrained(tmp_path / name, dtype=torch.bfloat16, output_loading_info=True,
-                                          use_kernels=False, local_files_only=True, **kwargs)
-        oracle.check_load(tmp_path / name, info)
-        loaded[name] = dict(model.named_parameters())
-    assert loaded["nvfp4"].keys() == loaded["bf16"].keys()
-    assert [n for n, p in loaded["nvfp4"].items() if not torch.equal(p, loaded["bf16"][n])] == []
 
 
 def test_an_unquantized_checkpoint_records_no_quantization(tmp_path):
