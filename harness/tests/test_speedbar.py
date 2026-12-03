@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -1546,3 +1547,102 @@ def test_a_timed_prefix_matching_the_repeated_warm_up_block_is_refused(env):
         speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=bad, fixed=FIXED, judge_out=env["judge"],
                      profile=None)
     assert not env["ready"].exists()
+
+
+# --- codex-review cycle 1 after the second budget reset on PR #102 -------------------------------
+
+WRAP = ("import os, subprocess, sys; c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)']); "
+        "open(sys.argv[1], 'w').write(str(c.pid)); os.execv(sys.executable, [sys.executable, '-c'] + sys.argv[2:])")
+
+
+def _gone(pid, within=10.0):
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_sigterm_mid_measurement_stops_and_reaps_the_server_and_its_children(env):
+    childfile = env["tmp"] / "child.pid"
+    env["s"].command = [sys.executable, "-c", WRAP, str(childfile)] + stand_in(env["ready"])[2:]
+    env["s"].profile_command = None
+
+    def term(body):  # the harness is signalled while a timed prefix decodes
+        if is_timed(body):
+            Fake.cfg["on_request"] = None
+            os.kill(os.getpid(), signal.SIGTERM)
+    Fake.cfg["on_request"] = term
+    before = signal.getsignal(signal.SIGTERM)
+    with speedbar.stop_on_signals():
+        with pytest.raises(speedbar.Terminated):
+            go(env)
+    server_pid = marker_seen(env)["pid"]
+    assert _gone(server_pid) and _gone(int(childfile.read_text()))
+    deadline = time.monotonic() + 10
+    while speedbar.listening(env["port"]) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not speedbar.listening(env["port"]) and not env["out"].exists()
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_the_cli_turns_sigterm_into_an_orderly_exit(monkeypatch, capsys):
+    import sparkforge_harness.__main__ as cli_mod
+    seen = []
+
+    def signalled(a):
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+        finally:
+            seen.append("cleanup ran")
+        return 0
+    monkeypatch.setattr(cli_mod, "speedbar_main", signalled)
+    before = signal.getsignal(signal.SIGTERM)
+    rc = cli_mod.main(["speedbar", "ckpt", "--out", "o.json", "--judge-out", "j", "--timed-prompts", "t.json",
+                       "--no-profile"])
+    assert rc == 128 + signal.SIGTERM and seen == ["cleanup ran"] and signal.getsignal(signal.SIGTERM) == before
+    assert "stopped by signal" in capsys.readouterr().err
+
+
+def test_a_summary_path_holding_something_else_is_never_replaced_and_leaves_no_report(env):
+    env["out"].write_bytes(b"\xff\xfe not a summary")
+    with pytest.raises(OSError, match="isn't a speedbar summary"):
+        go(env)
+    assert env["out"].read_bytes() == b"\xff\xfe not a summary" and reports(env) == []
+
+
+def test_the_checkpoints_config_as_out_is_refused_before_anything_runs(env, capsys):
+    cfg = env["ckpt"] / "config.json"
+    before = cfg.read_bytes()
+    env["out"] = cfg
+    assert cli(env, "--no-profile", "--speed-bar", "30") == 2
+    assert "inside the checkpoint directory" in capsys.readouterr().err
+    assert cfg.read_bytes() == before and not env["ready"].exists() and not env["judge"].exists()
+
+
+def test_hard_linked_publication_locks_are_locked_once(env):
+    bar, text = speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=texts(4), fixed=FIXED,
+                             judge_out=env["judge"], profile=None)
+    a = env["out"].with_name(f".{env['out'].name}.lock")
+    a.write_text("")
+    os.link(a, env["judge"] / ".timed.json.lock")
+    box = _within(5, lambda: speedbar.publish(env["out"], env["judge"], bar, text))
+    assert "error" not in box and env["out"].exists() and (env["judge"] / "timed.json").exists()
+
+
+def test_a_quoted_shell_export_of_a_credential_is_refused(env, capsys):
+    body = f'export "HF_TOKEN"={SENTINEL}; exec vllm serve {{checkpoint}} --served-model-name {{served_name}}'
+    f = env["tmp"] / "cmd.json"
+    f.write_text(json.dumps(["sh", "-c", body]))
+    with pytest.raises(SystemExit) as e:
+        cli(env, "--vllm-command", f"@{f}", "--no-profile")
+    err = capsys.readouterr()
+    assert e.value.code == 2 and "carries a credential" in err.err and SENTINEL not in err.err + err.out
+    assert not env["ready"].exists()
+    for bad in ('HF_"TOK"EN=x vllm serve m', "export HF_TOKEN='x", "export HF\\_TOKEN=x", "--api'-'key x y"):
+        assert speedbar.secret_args(["bash", "-c", bad]), bad
+    assert speedbar.secret_args(["sh", "-c", 'exec vllm serve "m" --tokenizer "t"']) == []

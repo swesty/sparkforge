@@ -62,6 +62,7 @@ import math
 import os
 import secrets
 import shutil
+import signal
 import stat
 import statistics
 import subprocess
@@ -750,6 +751,33 @@ def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judg
     return bar, text
 
 
+class Terminated(BaseException):
+    """SIGTERM or SIGHUP arrived; raised in the main thread so every `finally` (stopping the server
+    this run started) runs, as for Ctrl-C."""
+
+    def __init__(self, signum: int):
+        super().__init__(f"signal {signum}")
+        self.signum = signum
+
+
+@contextlib.contextmanager
+def stop_on_signals(signals=(signal.SIGTERM, signal.SIGHUP)):
+    """Turns the first of `signals` into `Terminated`; later ones are ignored while the cleanup that
+    first one started (stopping and reaping the server) runs."""
+    fired = []
+
+    def handler(signum, frame):
+        if not fired:
+            fired.append(signum)
+            raise Terminated(signum)
+    old = {sig: signal.signal(sig, handler) for sig in signals}
+    try:
+        yield
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
+
+
 class Published(OSError):
     """Both files were published, but a step after that (removing the marker) failed."""
 
@@ -761,15 +789,17 @@ def _locked(*paths: Path):
         seen = set()
         for path in paths:
             path.parent.mkdir(parents=True, exist_ok=True)
-            key = path.parent.resolve() / path.name
-            if key in seen:  # one flock per file: a second descriptor on the same file would wait forever
-                continue
-            seen.add(key)
             # Non-blocking, so a FIFO at the path can't hang the open; it is refused just below.
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
             stack.callback(os.close, fd)
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 raise OSError(f"{path} isn't a regular file; remove it first")
+            # One flock per file, however it is reached (the same path twice, a hard link): a second
+            # descriptor on a file this run already locks would wait for it forever.
+            if (st.st_dev, st.st_ino) in seen:
+                continue
+            seen.add((st.st_dev, st.st_ino))
             fcntl.flock(fd, fcntl.LOCK_EX)
         yield
 
@@ -823,13 +853,27 @@ def check_judge_owner(out: Path, judge_out: Path) -> None:
                       "summary first")
 
 
+def check_replaceable_summary(out: Path) -> bytes | None:
+    """The bytes of the summary at `out`, or None when there is none. Anything there but an earlier
+    speedbar summary (a checkpoint's config.json, an unreadable file, a FIFO, a link) is refused, since
+    publishing would replace it. Read without following a link or blocking. Raises OSError."""
+    try:
+        old = read_regular(out)
+    except FileNotFoundError:
+        return None
+    try:
+        doc = json.loads(old)
+    except ValueError:  # not JSON, or not UTF-8
+        doc = None
+    if not isinstance(doc, dict) or doc.get("format") != FORMAT:
+        raise OSError(f"{out} exists and isn't a speedbar summary ({FORMAT}); the harness won't replace it, so "
+                      "choose another --out or remove it first")
+    return old
+
+
 def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text: str | None) -> None:
     check_judge_owner(out, judge_out)
-    try:
-        # Without following a link or blocking on a FIFO; anything but a regular file there is refused.
-        old = read_regular(out).decode("utf-8")
-    except FileNotFoundError:
-        old = None
+    old = check_replaceable_summary(out)  # kept as bytes, to be put back exactly
     # Marks the pair as in transit until both are in place: a run killed in between leaves it, and
     # the oracle refuses a timed.json beside it (timed.PUBLISHING).
     marker = judge_out / timed_mod.PUBLISHING

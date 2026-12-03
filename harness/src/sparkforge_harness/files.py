@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 
-def publish_text(path: Path, text: str, mode: int | None = None) -> None:
+def publish_text(path: Path, text: str | bytes, mode: int | None = None) -> None:
     """Writes `text` to a temporary file beside `path`, flushes it to disk, then renames it over
     `path`. A failed write (a full disk, a quota) leaves the previous file byte for byte as it was,
     and no temporary file behind. The new file keeps the old one's permission bits; a first write
@@ -27,8 +27,8 @@ def publish_text(path: Path, text: str, mode: int | None = None) -> None:
         mode = 0o666 & ~umask
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
+        with os.fdopen(fd, "wb") as f:
+            f.write(text if isinstance(text, bytes) else text.encode("utf-8"))
             f.flush()
             os.fsync(f.fileno())
         os.chmod(tmp, mode)

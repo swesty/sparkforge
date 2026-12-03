@@ -785,6 +785,21 @@ IDLE_POLL_S = 5
 OVERLAP_RETRIES = 3
 
 
+@contextlib.contextmanager
+def _timed_lock(timed: Path):
+    """A shared flock on speedbar's publication lock beside `timed` (`.timed.json.lock`, which a
+    publication holds exclusively while it replaces speedbar.json and timed.json)."""
+    path = Path(timed).parent / ".timed.json.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OracleError(f"{path} isn't a regular file; remove it first")
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
 def _timed_generation(timed: Path, identity_sha: str) -> tuple[bytes, dict]:
     """The bytes and parsed content of speedbar's timed.json, checked: no publication in transit beside
     it, for this checkpoint, and exactly the generation its summary names. Raises OracleError."""
@@ -858,6 +873,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
     if timed is not None:
         timed_bytes, timed_doc = _timed_generation(Path(timed), identity["sha256"])
     staged = {}
+    held = contextlib.ExitStack()
     try:
         so = staged["out"] = stage(out)
         sj = staged["judge"] = stage(judge_out)
@@ -917,6 +933,10 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
                               "now), so the references can't be tied to one checkpoint; nothing was published")
         # The references are for the generation read at the start; another speedbar publication since
         # (to the same summary and judge directory) would leave them for tokens nothing names any more.
+        # Speedbar's own lock beside timed.json is held (shared) from this check until both bundles are
+        # committed, so no publication can land in between.
+        if timed is not None:
+            held.enter_context(_timed_lock(Path(timed)))
         if timed is not None and _timed_generation(Path(timed), identity["sha256"])[0] != timed_bytes:
             raise OracleError(f"{timed} was replaced by another speedbar publication while the oracle ran, so the "
                               "references are for tokens its summary no longer names; nothing was published")
@@ -947,6 +967,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
         for line in commit([(sj, judge_out, "held_out"), (so, out, "fixed")]):
             print(f"oracle: {line}", file=sys.stderr)
     finally:
+        held.close()
         for d in staged.values():
             if d.exists():
                 shutil.rmtree(d)

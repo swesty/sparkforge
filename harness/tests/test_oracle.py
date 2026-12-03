@@ -1312,3 +1312,26 @@ def test_a_speedbar_publication_while_the_oracle_runs_publishes_nothing(tmp_path
     with pytest.raises(OracleError, match="replaced by another speedbar publication"):
         run_oracle(model, out, judge, held_out_file(tmp_path), max_tokens=32, timed=timed)
     assert not out.exists() and not judge.exists()
+
+
+def test_the_oracle_holds_speedbars_publication_lock_from_its_last_check_through_its_commit(tmp_path, monkeypatch):
+    import fcntl
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    rc, timed = speedbar_cli(model, tmp_path)
+    real = oracle.commit
+    held = []
+
+    def committing(*a, **k):  # a speedbar publication now would need that lock exclusively
+        with open(timed.parent / ".timed.json.lock", "rb") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+        return real(*a, **k)
+    monkeypatch.setattr(oracle, "commit", committing)
+    run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=timed)
+    assert held == [True]
+    with open(timed.parent / ".timed.json.lock", "rb") as f:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)  # and it is released afterwards

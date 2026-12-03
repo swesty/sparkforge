@@ -111,7 +111,7 @@ Built so far:
     an option named for one (`--api-key`, `--private-key`, `--hf-token`) or a `NAME=value` whose name
     says token, key, secret or password (`PRIVATE_KEY=...`), alone, as an option's value
     (`--env=HF_TOKEN=...`, docker's attached `-eAPI_KEY=...`) or as a word of a shell body passed as one argument (`sh -c "export
-    HF_TOKEN=...; ..."`), is refused before anything runs, since other processes can read command
+    HF_TOKEN=...; ..."`, quoted or not: `export "HF_TOKEN"=...`), is refused before anything runs, since other processes can read command
     lines. Credentials go through the environment, which the server inherits (`docker run -e NAME`
     without a value). Each of the three also takes `@<file>` holding its JSON, which keeps the template
     off the harness's own command line.
@@ -182,7 +182,14 @@ Built so far:
     `timed.json` whose summary is missing or records another `timed_sha256`, at the start and again
     just before it publishes, so a publication during the oracle's run leaves nothing published. A judge directory whose
     `timed.json` belongs to another summary that still exists is refused, by the CLI before the run
-    and by `publish`, so two summaries never share one set of tokens. A "failed" result removes the earlier `timed.json`.
+    and by `publish`, so two summaries never share one set of tokens. The oracle holds speedbar's
+    publication lock (shared) from its last check of the generation until both of its bundles are
+    committed. `--out` may not lie inside the checkpoint directory, and an existing file there is
+    replaced only if it is an earlier speedbar summary (otherwise the run is refused and the file kept
+    byte for byte). Publication locks are taken once per file, however each is reached (a hard link).
+  - SIGTERM or SIGHUP (a timeout, a closed terminal) stops the run like Ctrl-C: the server it started
+    and every process under it are stopped and reaped, the port is released, and the exit status is
+    128 + the signal. A "failed" result removes the earlier `timed.json`.
   - "Using the GPU" means appearing in `nvidia-smi --query-compute-apps`, which on the DGX Spark lists
     container processes by host PID: a serving lane holding the GPU counts even while idle. Without a
     working nvidia-smi nothing is measured (an idle GPU can't be shown); the oracle on the CPU doesn't

@@ -130,8 +130,11 @@ def secret_args(argv: list[str]) -> list[str]:
         return assigns_secret(word)
 
     def words(text: str) -> list[str]:
-        """The words of a shell or script body passed as one argument (`sh -c "export HF_TOKEN=...; ..."`)."""
-        return [w.strip("'\"") for w in re.split(r"[\s;&|()<>`]+", text) if w.strip("'\"")]
+        """The words of a shell or script body passed as one argument (`sh -c "export HF_TOKEN=...; ..."`),
+        split on whitespace and shell punctuation after dropping every quote and backslash, so quoting a
+        name (`export "HF_TOKEN"=...`, `HF_"TOK"EN=...`, `HF\\_TOKEN=...`) doesn't hide it, and a body
+        a shell parser couldn't split (an unbalanced quote) is still read."""
+        return [w for w in re.split(r"[\s;&|()<>`]+", re.sub(r"[\"'\\]", "", text)) if w]
 
     return [arg for arg in argv if carries(arg) or (re.search(r"[\s;&|]", arg) and any(map(carries, words(arg))))]
 

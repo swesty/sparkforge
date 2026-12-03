@@ -135,8 +135,23 @@ def main(argv: list[str] | None = None) -> int:
               f"worst layer error {max(floor['per_layer_error']):.3e}")
         return 0
     if a.cmd == "speedbar":
-        return speedbar_main(a)
+        from .speedbar import Terminated, stop_on_signals
+        try:
+            # SIGTERM or SIGHUP (a timeout, a closed terminal) unwinds like Ctrl-C, so the server this
+            # run started is stopped and reaped rather than left holding the GPU and the port.
+            with stop_on_signals():
+                return speedbar_main(a)
+        except Terminated as e:
+            print(f"speedbar: stopped by signal {e.signum}; the vLLM server it started was stopped", file=sys.stderr)
+            return 128 + e.signum
     return 1
+
+
+def ckpt_dir_holds(checkpoint, out) -> bool:
+    """Whether `out` (through any link) lies inside the checkpoint directory."""
+    root = Path(checkpoint).resolve()
+    target = Path(out).resolve()
+    return target == root or root in target.parents
 
 
 def speedbar_main(a) -> int:
@@ -158,6 +173,10 @@ def speedbar_main(a) -> int:
     try:
         check_judge_input(a.timed_prompts, "timed prompts file", [("--judge-out", a.judge_out), ("--out", a.out)])
         speedbar.check_judge_owner(a.out, a.judge_out)  # before the run, which publish checks again
+        if ckpt_dir_holds(a.checkpoint, a.out):
+            raise OSError(f"--out {a.out} is inside the checkpoint directory; speedbar.json mustn't replace a file "
+                          "the checkpoint is made of")
+        speedbar.check_replaceable_summary(a.out)  # likewise
         texts = load_texts(a.timed_prompts)
         ckpt = a.checkpoint.resolve(strict=True)  # the tokenizer, the identity and vLLM all read this one path
         with hub_closed():
