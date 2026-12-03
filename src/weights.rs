@@ -489,13 +489,24 @@ pub fn read_config(dir: &CheckpointDir) -> Result<String> {
 /// modules (codex-review of #17). A caller holding a config file of its own passes its text as
 /// `given`, which must equal the checkpoint's.
 pub fn spec_from_checkpoint(dir: &CheckpointDir, fmt: Option<WeightFormat>, given: Option<&str>) -> Result<ModelSpec> {
+    spec_parsed_from_checkpoint(dir, fmt, given, None)
+}
+
+/// [`spec_from_checkpoint`] for `verify --allow-gaps`: `given` must equal the checkpoint's own
+/// `config.json`, and the spec is parsed from `planned`, the text [`crate::gaps::allow_gaps`] made
+/// from `given`, before it is resolved onto the checkpoint's tensor names.
+pub fn spec_from_checkpoint_planned(dir: &CheckpointDir, fmt: Option<WeightFormat>, given: &str, planned: &str) -> Result<ModelSpec> {
+    spec_parsed_from_checkpoint(dir, fmt, Some(given), Some(planned))
+}
+
+fn spec_parsed_from_checkpoint(dir: &CheckpointDir, fmt: Option<WeightFormat>, given: Option<&str>, planned: Option<&str>) -> Result<ModelSpec> {
     let text = read_config(dir)?;
     if let Some(given) = given {
         let ours: serde_json::Value = serde_json::from_str(given).context("parsing the config")?;
         let theirs: serde_json::Value = serde_json::from_str(&text).context("parsing the checkpoint's config.json")?;
         ensure!(ours == theirs, "the config differs from {}'s own config.json; plan with that file, or with the checkpoint it belongs to", dir.path.display());
     }
-    let mut spec = ModelSpec::from_json(&text, fmt)?;
+    let mut spec = ModelSpec::from_json(planned.unwrap_or(&text), fmt)?;
     let names = tensor_names(dir)?;
     spec.resolve_modules(names.iter().map(String::as_str))?;
     Ok(spec)

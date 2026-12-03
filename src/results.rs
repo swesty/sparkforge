@@ -81,13 +81,19 @@ pub struct VerifyRecord {
 pub struct VerifyReport {
     /// True when every row passed, which is when `verify` exits zero.
     pub passed: bool,
+    /// True when `verify --allow-gaps` planned around blocking gaps: the rows cover only the part
+    /// of the config the planner can plan, so a pass is not a pass for the whole model.
+    pub partial: bool,
+    /// The blocking gap records the plan set aside (`sparkforge gaps`' records), empty unless partial.
+    pub skipped: Vec<crate::gaps::Gap>,
     pub tolerance: f64,
     pub rows: Vec<VerifyRecord>,
     pub env: Env,
 }
 
-/// The report for `verify`'s rows, with the same pass rule as its text output (`err < tol`).
-pub fn verify_report(rows: &[Row], tol: f64, env: Env) -> VerifyReport {
+/// The report for `verify`'s rows, with the same pass rule as its text output (`err < tol`), and
+/// the blocking gaps `verify --allow-gaps` skipped (none for a plain `verify`).
+pub fn verify_report(rows: &[Row], tol: f64, env: Env, skipped: Vec<crate::gaps::Gap>) -> VerifyReport {
     let rows: Vec<VerifyRecord> = rows.iter().map(|r| VerifyRecord {
         kernel: r.kernel.clone(),
         case: r.case.clone(),
@@ -97,7 +103,7 @@ pub fn verify_report(rows: &[Row], tol: f64, env: Env) -> VerifyReport {
         us: r.us,
         gbs: r.gbs,
     }).collect();
-    VerifyReport { passed: rows.iter().all(|r| r.passed), tolerance: tol, rows, env }
+    VerifyReport { passed: rows.iter().all(|r| r.passed), partial: !skipped.is_empty(), skipped, tolerance: tol, rows, env }
 }
 
 /// One context length of the decode bench.

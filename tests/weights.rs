@@ -1157,6 +1157,24 @@ fn a_plan_config_must_be_the_checkpoints_own() {
 }
 
 #[test]
+fn allow_gaps_with_a_checkpoint_plans_the_checkpoints_config_without_its_gaps() {
+    // `verify <config> --checkpoint <dir> --allow-gaps`: the given config must still be the
+    // checkpoint's own; the spec comes from it with the gaps set aside, resolved onto its tensors.
+    use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, spec_from_checkpoint_planned};
+    let d = single("cfg-allow-gaps", bf16(tensors(false)));
+    let ours = CFG.replace("TIE", "false").replace("\"head_dim\": 8,", "\"head_dim\": 8, \"kv_lora_rank\": 4,");
+    std::fs::write(d.join("config.json"), &ours).unwrap();
+    let dir = resolve_checkpoint_dir(&d).unwrap();
+    assert!(format!("{:#}", spec_from_checkpoint(&dir, None, Some(&ours)).unwrap_err()).contains("kv_lora_rank"));
+    let a = sparkforge::gaps::allow_gaps(&ours).unwrap();
+    let s = spec_from_checkpoint_planned(&dir, None, &ours, &a.config).unwrap();
+    assert!(s.resolved.is_some() && s.vocab == 64);
+    let other = ours.replace("\"vocab_size\": 64", "\"vocab_size\": 65");
+    let err = format!("{:#}", spec_from_checkpoint_planned(&dir, None, &other, &a.config).unwrap_err());
+    assert!(err.contains("differs from"), "{err}");
+}
+
+#[test]
 fn a_checkpoint_spec_comes_from_the_checkpoints_own_config() {
     // codex-review fp:4abc58b2da3e: the spec is parsed inside the helper from the config.json read
     // through the opened directory, so a library caller can't resolve another checkpoint's spec

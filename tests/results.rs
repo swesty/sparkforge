@@ -22,7 +22,7 @@ fn verify_rows_serialize_with_the_text_outputs_pass_rule() {
         row("rmsnorm", 1e-4, None, None),
         row("at_tolerance", TOL, None, None),
     ];
-    let r = verify_report(&rows, TOL, Env::default());
+    let r = verify_report(&rows, TOL, Env::default(), vec![]);
     let j = serde_json::to_value(&r).unwrap();
     assert_eq!(j["rows"][0], json!({
         "kernel": "gemv_qkv", "case": "c", "worst_error": 3.8e-3, "tolerance": TOL, "passed": true, "us": 41.2, "gbs": 240.0,
@@ -31,7 +31,7 @@ fn verify_rows_serialize_with_the_text_outputs_pass_rule() {
     assert_eq!((j["rows"][1]["us"].clone(), j["rows"][1]["gbs"].clone()), (json!(null), json!(null)));
     assert_eq!(j["rows"][2]["passed"], json!(false));
     assert_eq!(j["passed"], json!(false));
-    assert!(verify_report(&rows[..2], TOL, Env::default()).passed);
+    assert!(verify_report(&rows[..2], TOL, Env::default(), vec![]).passed);
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn a_coverage_guard_failure_is_a_failing_row_with_null_error() {
     // No check ran at all, so the guard adds a failing row for every generated kernel.
     let guard = codegen::unchecked_rows(&g, &BTreeSet::new(), |_| true);
     assert!(!guard.is_empty());
-    let j = serde_json::to_value(verify_report(&guard, TOL, Env::default())).unwrap();
+    let j = serde_json::to_value(verify_report(&guard, TOL, Env::default(), vec![])).unwrap();
     let first = &j["rows"][0];
     assert_eq!(first["case"], json!("generated, but no check ran"));
     // JSON has no infinity: an infinite error is null, and the row fails.
