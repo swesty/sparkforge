@@ -232,10 +232,11 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     // The conv epilogue covers the q, k and v rows (the first 10,240 of gdn_in_proj).
     assert!(src.contains("namespace gemv_gdn_in_proj_ns {\nconstexpr int QKV = 10240;") && src.contains("conv_out[(size_t)row * 3 + 2] = yv;"), "{src}");
     assert!(src.contains("constexpr int HK = 16, HV = 48, DK = 128, DV = 128, WARPS = 16,"), "{src}");
-    // HyperConnection: down grid (row blocks of 8, 4 streams), up one output per warp.
     let k = |e: &str| g.kernels.iter().find(|k| k.entry == e).unwrap();
-    assert_eq!((k("gemv_hc_down_inject").grid, k("gemv_hc_down_final").grid, k("gemv_hc_up").grid), ([41, 4, 1], [40, 4, 1], [320, 1, 1]));
-    assert_eq!(k("gemv_hc_down_inject").args.len(), 11);
+    // One CTA per down row (320 threads); the up kernel keeps one output per warp.
+    assert_eq!((k("gemv_hc_down_inject").grid, k("gemv_hc_down_final").grid, k("gemv_hc_up").grid), ([324, 1, 1], [320, 1, 1], [320, 1, 1]));
+    assert_eq!((k("gemv_hc_down_inject").block, k("gemv_hc_up").block), (320, 256));
+    assert_eq!(k("gemv_hc_down_inject").args.len(), 9);
     assert!(src.contains("constexpr int N = 324, H = 2560, S = 4, L = 320") && src.contains("constexpr float EPS = 1e-6f;"));
 }
 
