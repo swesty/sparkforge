@@ -79,7 +79,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-profile", action="store_true", help="keep no profile of vLLM's decode")
     s.add_argument("--profile-out", type=Path, help="where the profile goes, without extension "
                    "(default: beside --out, named <out stem>-vllm-decode)")
-    s.add_argument("--vllm-port", type=int, default=8000)
+    s.add_argument("--vllm-port", type=int, default=0,
+                   help="the port for the server; by default each launch takes a new free one, so no forwarding route set up before it reaches the server")
     s.add_argument("--vllm-served-name", default="sparkforge-speedbar",
                    help="the start of the model name each launch serves; {served_name} is this plus a suffix made "
                         "for that launch, which /v1/models must list (default sparkforge-speedbar)")

@@ -68,17 +68,18 @@ import statistics
 import subprocess
 import sys
 import time
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
 from . import gpu as gpu_mod
 from . import timed as timed_mod
-from .files import publish_text, read_regular
+from .files import NotRegular, publish_text, read_regular
 from .provenance import checkpoint_identity
 from .vllm_server import (DEFAULT_COMMAND, DEFAULT_PROFILE_COMMAND, SERVED_NAME, Failure, RegistryError, Server,
-                          ServerFailed, counter, exposing_args, local_addresses, reachable_on, same_network, fill, http_post, launch_processes, listening, registry,
-                          secret_args, served_identity)
+                          ServerFailed, counter, exposing_args, free_port, local_addresses, reachable_on, same_network, fill, http_post, launch_processes, listening, registry,
+                          placeholder_args, secret_args, served_identity)
 
 FORMAT = "sparkforge-speedbar/2"
 
@@ -273,7 +274,7 @@ class Settings:
     python: list[str] = field(default_factory=lambda: ["python3"])
     command: list[str] = field(default_factory=lambda: list(DEFAULT_COMMAND))
     profile_command: list[str] | None = field(default_factory=lambda: list(DEFAULT_PROFILE_COMMAND))
-    port: int = 8000
+    port: int = 0  # 0: a new free port for each launch (vllm_server.free_port)
     served_name: str = SERVED_NAME  # each launch serves this plus a suffix made for it alone
     served_root: str | None = None  # the path the server reports when it isn't the checkpoint's own
     startup_timeout_s: float = 3600
@@ -314,7 +315,7 @@ def _wait_port_free(s: Settings) -> None:
     while listening(s.port):
         if time.monotonic() > deadline:
             raise Stop(f"something already listens on 127.0.0.1:{s.port}, so a server started there couldn't be told "
-                       "from it; the harness never stops another process, so free the port or pass another --vllm-port")
+                       "from it; the harness never stops another process, so free the port or leave --vllm-port unset (each launch then takes a new free one)")
         time.sleep(min(1.0, max(s.port_free_timeout_s / 10, 0.01)))
 
 
@@ -458,10 +459,20 @@ def _measure_one(url: str, name: str, s: Settings, prefix: list[int], allowed: s
                f"({discarded[-1]}); the harness never stops another process, so free the GPU and rerun")
 
 
+def _with_port(s: Settings, diag: dict) -> Settings:
+    """`s` with the port this launch uses: --vllm-port when one was given, otherwise a new free port,
+    so no forwarding route set up before the launch (a reverse proxy left pointing at a fixed local
+    port) can reach the server."""
+    port = s.port or free_port()
+    diag.update(port=port)
+    return dataclasses.replace(s, port=port)
+
+
 def _vllm_attempt(ckpt: Path, identity: str, s: Settings, seqs: list[dict], warm: list[int], log: Path,
                   diag: dict) -> list[dict]:
     """Starts vLLM, warms it up, measures every timed sequence once, stops it. Raises _Attempt."""
     gpu_mod.wait_idle(set(), timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
+    s = _with_port(s, diag)
     server, name, url = _launch(s.command, ckpt, identity, s, log, diag)
     try:
         allowed = _attribute(server, name, s)
@@ -499,6 +510,7 @@ def _profile(ckpt: Path, identity: str, s: Settings, seq: dict, warm: list[int],
         return {"error": summary}
 
     gpu_mod.wait_idle(set(), timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
+    s = _with_port(s, diag)
     try:
         server, name, url = _launch(s.profile_command, ckpt, identity, s, log, diag, profile=base)
     except _Attempt as e:
@@ -641,6 +653,12 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
             raise Stop(f"{flag} makes the server listen beyond loopback ({' '.join(bad)}); the harness sends no key, so "
                        "bind it to 127.0.0.1 (--host 127.0.0.1; docker: -p 127.0.0.1:PORT:PORT, or --network host)")
     for flag, template in (("--vllm-command", s.command), ("--vllm-profile-command", s.profile_command)):
+        bad = placeholder_args(template or [])
+        if bad:
+            raise Stop(f"{flag} puts {{checkpoint}} or {{profile}} inside text a shell or interpreter reads as code "
+                       f"({bad[0]!r}), where a path holding $, a quote or a space would be expanded or run; pass it as "
+                       "an argument of its own and take it positionally (sh -c '... \"$1\" ...' sh {checkpoint})")
+    for flag, template in (("--vllm-command", s.command), ("--vllm-profile-command", s.profile_command)):
         if template is not None and not _uses_served_name(template):
             raise Stop(f"{flag} must pass {{served_name}} to vLLM (--served-model-name {{served_name}}): it is how the "
                        "harness tells the server it started from anything else on the port")
@@ -659,7 +677,7 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
         write_judge(judge_out, "speedbar-diagnostics.json", json.dumps(diag, indent=2, default=str) + "\n")
 
     try:
-        result = _run(ckpt, s, seqs, fixed, judge_out, profile, diag)
+        result = _run(ckpt, s, seqs, fixed, judge_out, profile, diag, _run_id())
     except BaseException:
         _drop_reports(diag)
         with contextlib.suppress(OSError):
@@ -679,8 +697,13 @@ def _drop_reports(diag: dict) -> None:
         Path(f).unlink(missing_ok=True)
 
 
+def _run_id() -> str:
+    """A name for this run's files in the judge directory: its UTC start time and a random suffix."""
+    return f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(3)}"
+
+
 def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judge_out: Path, profile: Path | None,
-         diag: dict) -> tuple[dict, str | None]:
+         diag: dict, run_id: str) -> tuple[dict, str | None]:
     identity = checkpoint_identity(ckpt)["sha256"]
     cfg = json.loads((ckpt / "config.json").read_text())
     archs = cfg.get("architectures") or []
@@ -717,7 +740,7 @@ def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judg
             attempt = {"attempt": n + 1}
             diag["attempts"].append(attempt)
             try:
-                measured = _vllm_attempt(ckpt, identity, s, seqs, warm, judge_out / f"vllm-attempt{n + 1}.log",
+                measured = _vllm_attempt(ckpt, identity, s, seqs, warm, judge_out / f"vllm-attempt{n + 1}.{run_id}.log",
                                          attempt)
                 break
             except _Attempt as e:
@@ -742,7 +765,7 @@ def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judg
         if s.profile_command is not None and profile is not None:
             diag["profile"] = {}
             try:
-                bar["profile"] = _profile(ckpt, identity, s, seqs[0], warm, profile, judge_out / "vllm-profile.log",
+                bar["profile"] = _profile(ckpt, identity, s, seqs[0], warm, profile, judge_out / f"vllm-profile.{run_id}.log",
                                           diag["profile"])
             except gpu_mod.GpuBusy as e:
                 raise Stop(str(e)) from e
@@ -858,17 +881,40 @@ def publish(out: Path, judge_out: Path, bar: dict, timed_text: str | None) -> No
         timed_text = json.dumps(doc, allow_nan=False) + "\n"
         bar["timed_sha256"] = hashlib.sha256(timed_text.encode()).hexdigest()
     report = Path(bar["profile"]["path"]) if isinstance(bar.get("profile"), dict) and "path" in bar["profile"] else None
-    state = {"named": False}  # whether the summary on disk names this run's report
+
+    def drop_unnamed_report():
+        # This run's report has a path of its own; unless the summary on disk names it, nothing does,
+        # whatever stopped the publication (a failed write, a lock, SIGTERM at any point). Decided from
+        # the file on disk, not from how far this code got, so a signal just after the summary's rename
+        # can't take the report it names.
+        if report is not None and not _names_report(out, report):
+            report.unlink(missing_ok=True)
+
     try:
         prepare_judge(judge_out)
         with _locked(out.with_name(f".{out.name}.lock"), judge_out / ".timed.json.lock"):
-            _publish(out, judge_out, timed_path, bar, timed_text, state)
+            try:
+                _publish(out, judge_out, timed_path, bar, timed_text)
+            except BaseException:
+                drop_unnamed_report()  # while the locks still keep other publishers out
+                raise
     except BaseException:
-        # This run's report has a path of its own; unless the summary on disk names it, nothing does,
-        # whatever stopped the publication (a failed write, a lock, SIGTERM while waiting for one).
-        if report is not None and not state["named"]:
-            report.unlink(missing_ok=True)
+        drop_unnamed_report()
         raise
+
+
+def _names_report(out: Path, report: Path) -> bool:
+    """Whether the summary at `out` names `report`. Nothing names it when there is no summary, or what is
+    there isn't a regular file or isn't JSON; any other read error counts as naming it, so a report is
+    only removed when it is known that nothing names it."""
+    try:
+        doc = json.loads(read_regular(out))
+    except (FileNotFoundError, NotRegular, ValueError):
+        return False
+    except OSError:
+        return True
+    prof = doc.get("profile") if isinstance(doc, dict) else None
+    return isinstance(prof, dict) and prof.get("path") == str(report)
 
 
 def check_judge_owner(out: Path, judge_out: Path) -> None:
@@ -917,7 +963,7 @@ def check_replaceable_summary(out: Path) -> bytes | None:
     return old
 
 
-def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text: str | None, state: dict) -> None:
+def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text: str | None) -> None:
     check_judge_owner(out, judge_out)
     old = check_replaceable_summary(out)  # kept as bytes, to be put back exactly
     # Marks the pair as in transit until both are in place: a run killed in between leaves it, and
@@ -930,7 +976,6 @@ def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text
     publish_text(marker, json.dumps({"timed_sha256": bar.get("timed_sha256")}) + "\n", mode=0o600)
     try:
         publish_text(out, json.dumps(bar, indent=2, allow_nan=False) + "\n")
-        state["named"] = True
     except OSError:
         if not interrupted:
             marker.unlink()  # nothing was replaced, and what was there matched
@@ -946,7 +991,6 @@ def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text
                 out.unlink(missing_ok=True)
             else:
                 publish_text(out, old)
-            state["named"] = False
         except OSError as e2:  # the marker stays: the pair isn't coherent
             raise OSError(f"couldn't write {timed_path} ({e}), and then couldn't restore {out} ({e2}); remove both "
                           "before using either") from e

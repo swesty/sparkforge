@@ -65,9 +65,13 @@ def shared_start(a: list[int], b: list[int]) -> int:
 def check_distinct(prefixes: list[tuple[str, list[int]]], fixed: list[list[int]]) -> None:
     """Refuses two prefixes, or a prefix and a fixed prompt or warm-up request, that share their first
     BLOCK tokens. vLLM's prefix cache chains blocks, so a prefix whose first block differs from every
-    other request's can't reuse any of their blocks."""
+    other request's can't reuse any of their blocks. Two identical prefixes, however short (two texts
+    whose first token is the same BOS, at context 1), are refused too: they would time one input twice."""
     for i, (name, p) in enumerate(prefixes):
         for other, q in prefixes[i + 1:]:
+            if p == q:
+                raise TimedError(f"timed prefixes {name} and {other} are the same {len(p)} token(s), so both would time "
+                                 "one input; use a longer context or texts that differ within it")
             if shared_start(p, q) >= BLOCK:
                 raise TimedError(f"timed prefixes {name} and {other} share their first {BLOCK} or more tokens, so vLLM's "
                                  "prefix cache would reuse one's prefill for the other; give each its own text")

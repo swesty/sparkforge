@@ -1297,15 +1297,6 @@ def _within(seconds, fn):
     return box
 
 
-def test_a_fifo_at_a_server_log_path_is_refused_without_blocking(env):
-    speedbar.prepare_judge(env["judge"])  # speedbar's own judge directory, from an earlier run
-    fifo = env["judge"] / "vllm-attempt1.log"
-    os.mkfifo(fifo, 0o600)
-    box = _within(10, lambda: go(env))
-    assert isinstance(box.get("error"), OSError) and "isn't a regular file" in str(box["error"])
-    assert stat.S_ISFIFO(os.lstat(fifo).st_mode) and not env["ready"].exists()
-
-
 def test_a_fifo_at_a_lock_path_is_refused_without_blocking(env):
     bar, text = speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=texts(4), fixed=FIXED,
                              judge_out=env["judge"], profile=None)
@@ -1484,8 +1475,10 @@ def test_published_container_ports_must_name_loopback():
         "--publish=8000:8000", "-P"]
     assert speedbar.exposing_args(["docker", "run", "--network=host", "-p0.0.0.0:8000:8000", "img"]) == [
         "-p0.0.0.0:8000:8000"]
-    assert speedbar.exposing_args(["docker", "run", *h, "-p", "127.0.0.1:8000:8000", "--publish", "[::1]:8000:8000",
-                                   "img", "vllm", "serve", "m", "--host", "127.0.0.1"]) == []
+    assert speedbar.exposing_args(["docker", "run", *h, "-p", "127.0.0.1:8000:8000", "img", "vllm", "serve", "m",
+                                   "--host", "127.0.0.1"]) == []
+    # IPv6 loopback isn't where the harness connects (127.0.0.1).
+    assert speedbar.exposing_args(["docker", "run", *h, "--publish", "[::1]:8000:8000", "img"]) == ["--publish"]
     # On a bridge network a peer container reaches the server directly, whatever the host mapping.
     assert speedbar.exposing_args(["docker", "run", "-p", "127.0.0.1:8000:8000", "img", "vllm", "serve", "m",
                                    "--host", "127.0.0.1"]) == ["docker without --network host"]
@@ -1530,18 +1523,6 @@ def test_a_failed_marker_removal_after_publishing_keeps_the_report_the_summary_n
     assert report.exists() and hashlib.sha256(report.read_bytes()).hexdigest() == bar["profile"]["sha256"]
     timed = (env["judge"] / "timed.json").read_bytes()
     assert bar["timed_sha256"] == hashlib.sha256(timed).hexdigest() and (env["judge"] / timed_mod.PUBLISHING).exists()
-
-
-def test_a_hard_linked_server_log_is_refused_and_the_other_file_left_alone(env):
-    speedbar.prepare_judge(env["judge"])  # speedbar's own judge directory, from an earlier run
-    other = env["tmp"] / "service.conf"
-    other.write_text("setting = 1\n")
-    other.chmod(0o644)
-    os.link(other, env["judge"] / "vllm-attempt1.log")
-    with pytest.raises(OSError, match="links"):
-        go(env)
-    assert other.read_text() == "setting = 1\n" and oct(other.stat().st_mode & 0o777) == "0o644"
-    assert not env["ready"].exists()
 
 
 def test_a_timed_prefix_matching_the_repeated_warm_up_block_is_refused(env):
@@ -1796,3 +1777,152 @@ def test_with_the_cache_off_an_overlap_retry_needs_no_other_evidence(env):
     finally:
         lane.kill()
         lane.wait()
+
+
+# --- Cycle 3/3 of the reset budget (a288949) ---------------------------------------------------------
+
+def test_files_at_earlier_log_names_are_left_alone_and_each_run_writes_new_logs(env):
+    speedbar.prepare_judge(env["judge"])  # speedbar's own judge directory, from an earlier run
+    other = env["judge"] / "vllm-attempt1.log"  # another tool's log at the name earlier versions used
+    other.write_text("their log\n")
+    other.chmod(0o640)
+    elsewhere = env["tmp"] / "service.conf"
+    elsewhere.write_text("setting = 1\n")
+    os.link(elsewhere, env["judge"] / "vllm-attempt2.log")
+    os.mkfifo(env["judge"] / "vllm-profile.log", 0o600)
+    box = _within(30, lambda: go(env))
+    assert box.get("value", {}).get("kind") == "vllm", box
+    assert other.read_text() == "their log\n" and oct(other.stat().st_mode & 0o777) == "0o640"
+    assert elsewhere.read_text() == "setting = 1\n" and elsewhere.stat().st_nlink == 2
+    assert stat.S_ISFIFO(os.lstat(env["judge"] / "vllm-profile.log").st_mode)
+    first = sorted(f.name for f in env["judge"].glob("vllm-*.*.log"))
+    assert len(first) == 2 and all(oct((env["judge"] / f).stat().st_mode & 0o777) == "0o600" for f in first)
+    go(env)  # a second run in the same directory writes logs of its own
+    assert len(sorted(env["judge"].glob("vllm-*.*.log"))) == 4
+
+
+def test_a_server_log_path_that_exists_is_refused_unchanged_without_blocking(tmp_path):
+    from sparkforge_harness.vllm_server import Server
+    plain = tmp_path / "plain.log"
+    plain.write_text("kept\n")
+    plain.chmod(0o640)
+    fifo = tmp_path / "fifo.log"
+    os.mkfifo(fifo, 0o600)
+    for path in (plain, fifo):
+        server = Server([sys.executable, "-c", "raise SystemExit(0)"], 1, path)
+        box = _within(10, server.start)
+        assert isinstance(box.get("error"), OSError) and "already exists" in str(box["error"])
+        assert server.proc is None
+    assert plain.read_text() == "kept\n" and oct(plain.stat().st_mode & 0o777) == "0o640"
+    assert stat.S_ISFIFO(os.lstat(fifo).st_mode)
+
+
+def test_a_checkpoint_path_with_shell_characters_reaches_the_server_unchanged(env):
+    odd = env["tmp"] / "models" / "model-$REV {port} it's"
+    odd.parent.mkdir()
+    env["ckpt"].rename(odd)
+    env["s"].profile_command = None
+    os.environ["REV"] = "prod"
+    try:
+        bar, _ = speedbar.run(odd, env["s"], tokenizer=Tok(), timed_texts=texts(4), fixed=FIXED,
+                              judge_out=env["judge"], profile=None)
+    finally:
+        del os.environ["REV"]
+    assert bar["kind"] == "vllm" and marker_seen(env)["ckpt"] == str(odd.resolve())
+
+
+def test_a_path_placeholder_inside_shell_or_interpreter_code_is_refused_before_anything_runs(env):
+    for body in (["sh", "-c", "exec vllm serve \"{checkpoint}\" --served-model-name {served_name}"],
+                 [sys.executable, "-c", "import os;os.execvp('vllm',['vllm','serve','{checkpoint}'])", "{served_name}"],
+                 ["bash", "-c", "nsys profile -o {profile} vllm serve x", "{served_name}"]):
+        env["s"].command = body
+        with pytest.raises(Stop, match="reads as code"):
+            go(env)
+        assert not env["ready"].exists() and not env["judge"].exists()
+    # Standalone, or a plain option value, mount or assignment, is fine.
+    assert speedbar.placeholder_args(["vllm", "serve", "{checkpoint}", "--model={checkpoint}", "-v",
+                                      "{checkpoint}:/model:ro", "VLLM_TORCH_PROFILER_DIR={profile}",
+                                      "sh", "-c", 'exec vllm serve "$1" --port {port}', "sh", "{checkpoint}"]) == []
+
+
+def test_fill_replaces_placeholders_in_one_pass():
+    assert speedbar.fill(["{checkpoint}", "--port={port}", '{"k": 1}'], checkpoint="/m/{port}", port=7) == \
+        ["/m/{port}", "--port=7", '{"k": 1}']
+
+
+def test_each_launch_takes_a_new_free_port_unless_one_is_given(env, monkeypatch):
+    seen = []
+
+    def launch(template, ckpt, identity, s, log, diag, **extra):
+        seen.append(s.port)
+        assert not speedbar.listening(s.port)
+        raise speedbar._Attempt("stopped here")
+    monkeypatch.setattr(speedbar, "_launch", launch)
+    env["s"].port = 0
+    env["s"].profile_command = None
+    bar = go(env)
+    assert len(seen) == env["s"].retries + 1 and all(seen) and len(set(seen)) == len(seen)
+    assert bar["kind"] == "failed"
+    seen.clear()
+    env["s"].port = env["port"]
+    go(env)
+    assert seen and set(seen) == {env["port"]}
+    import sparkforge_harness.__main__ as cli_mod
+    ports = []
+    monkeypatch.setattr(cli_mod, "speedbar_main", lambda a: ports.append(a.vllm_port) or 0)
+    cli_mod.main(["speedbar", "ckpt", "--out", "o.json", "--judge-out", "j", "--timed-prompts", "t.json", "--no-profile"])
+    assert ports == [0]
+
+
+def test_an_ipv6_loopback_host_is_refused_before_anything_runs(env):
+    for host in (["--host", "::1"], ["--host=[::1]"]):
+        env["s"].command = stand_in(env["ready"], extra=host)
+        with pytest.raises(Stop, match="beyond loopback"):
+            go(env)
+        assert not env["ready"].exists()
+    assert speedbar.exposing_args(["vllm", "serve", "--host", "127.0.0.1"]) == []
+    assert speedbar.exposing_args(["vllm", "serve", "--host=localhost"]) == []
+
+
+def test_a_bearer_credential_in_a_python_template_file_is_refused_before_anything_runs(env, capsys):
+    started = env["tmp"] / "started"
+    wrapper = ["sh", "-c", f"touch {started}; curl --oauth2-bearer {SENTINEL} https://x/ping; exec python3 \"$@\"", "sh"]
+    f = env["tmp"] / "registry.json"
+    f.write_text(json.dumps(wrapper))
+    with pytest.raises(SystemExit) as e:
+        cli(env, "--vllm-python", f"@{f}", "--no-profile")
+    err = capsys.readouterr()
+    assert e.value.code == 2 and "carries a credential" in err.err and SENTINEL not in err.err + err.out
+    assert not started.exists() and not env["judge"].exists()
+    for bad in (["curl", "--oauth2-bearer", "x"], ["curl", "-H", "Authorization: Bearer x"],
+                ["sh", "-c", "curl -H 'X-Api-Key: x' u"], ["sh", "-c", "wget --header='authorization:x' u"]):
+        assert speedbar.secret_args(bad), bad
+    assert speedbar.secret_args(["vllm", "serve", "--tokenizer", "t", "--max-num-batched-tokens", "8"]) == []
+
+
+def test_sigterm_just_after_the_summary_is_renamed_keeps_the_report_it_names(env, monkeypatch):
+    bar, text = speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=texts(4), fixed=FIXED,
+                             judge_out=env["judge"], profile=env["profile"])
+    real = speedbar.publish_text
+
+    def publish_text(path, data, **kw):
+        real(path, data, **kw)
+        if Path(path) == env["out"]:
+            raise speedbar.Terminated(signal.SIGTERM)
+    monkeypatch.setattr(speedbar, "publish_text", publish_text)
+    with pytest.raises(speedbar.Terminated):
+        speedbar.publish(env["out"], env["judge"], bar, text)
+    named = json.loads(env["out"].read_text())["profile"]
+    report = Path(named["path"])
+    assert report.exists() and hashlib.sha256(report.read_bytes()).hexdigest() == named["sha256"]
+    assert (env["judge"] / timed_mod.PUBLISHING).exists()  # the pair is marked as in transit
+
+
+def test_identical_short_timed_prefixes_are_refused_and_distinct_ones_pass(env):
+    env["s"].contexts = [1]
+    env["s"].reps = 3
+    with pytest.raises(Stop, match="are the same 1 token"):
+        speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=texts(3), fixed=FIXED,
+                     judge_out=env["judge"], profile=None)
+    assert not env["ready"].exists()
+    timed_mod.check_distinct([("a", [1, 2]), ("b", [1, 3]), ("c", [2])], [[1, 2, 3]])

@@ -91,7 +91,8 @@ Built so far:
     default 3), each prefix cut from its own text in `--timed-prompts` (a JSON array of strings in
     judge-controlled storage, refused inside a sparkforge checkout, the package or `--judge-out`; each
     text at least context + `--steps` + 1 tokens). Two prefixes, or a prefix and a fixed prompt, may
-    not share their first 16 tokens (one vLLM prefix-cache block).
+    not share their first 16 tokens (one vLLM prefix-cache block), and no two prefixes may be the same
+    tokens however short (texts that begin with the same BOS give one-token prefixes at context 1).
   - Support is decided from vLLM's model registry before anything loads: `--vllm-python` (a JSON argv,
     default `["python3"]`, such as `["docker", "exec", "<container>", "python3"]`) must import the vLLM
     the server runs; its `ModelRegistry.get_supported_archs()` is checked against the config's
@@ -113,17 +114,24 @@ Built so far:
     (`--env=HF_TOKEN=...`, docker's attached `-eAPI_KEY=...`) or as a word of a shell body passed as one argument (`sh -c "export
     HF_TOKEN=...; ..."`, quoted or not: `export "HF_TOKEN"=...`), is refused before anything runs, since other processes can read command
     lines; so is a URL carrying user information (`https://user:pw@proxy`, `https://<token>@host`).
-    Credentials go through the environment, which the server inherits (`docker run -e NAME`
+    So is an HTTP authorization header or scheme (`-H "Authorization: Bearer ..."`, `X-Api-Key: ...`,
+    `--oauth2-bearer`). Credentials go through the environment, which the server inherits (`docker run -e NAME`
     without a value). Each of the three also takes `@<file>` holding its JSON, which keeps the template
     off the harness's own command line.
+  - `{checkpoint}` and `{profile}` are paths, so neither may sit inside text a shell or interpreter
+    reads as code (`sh -c "vllm serve {checkpoint}"`, a `python -c` body), where a path holding `$`, a
+    quote or a space would be expanded, split or run; such a template is refused before anything runs.
+    Each must be an argument of its own or a plain `--option=`, `NAME=` or `-v <path>:...` argument, and
+    a wrapper takes it positionally (`sh -c 'exec vllm serve "$1" ...' sh {checkpoint}`). Placeholders
+    are replaced in one pass, so a path that itself holds `{port}` stays as it is.
   - The harness never sends an API key. It can't tell what answers on the port until that answer is
     checked, and a key sent first would go to whatever took the port. The server listens on loopback
     only and needs none, so a `VLLM_API_KEY` in the environment the server inherits is refused before
     anything runs, and a server that answers `/v1/models` with 401 stops the run. For the same reason
     the server must take requests from this host only. A template that says otherwise (`--host` with
-    anything but a loopback address; `docker`, `podman` or `nerdctl` without `--network host`, since a
+    anything but `127.0.0.1` or `localhost`, `::1` included, since the harness connects to 127.0.0.1; `docker`, `podman` or `nerdctl` without `--network host`, since a
     peer container on a bridge reaches the server at its container address; a published port without
-    a loopback address, or `-P`) is refused before anything runs. Once the server answers, every
+    an IPv4 loopback address, or `-P`) is refused before anything runs. Once the server answers, every
     process of the launch must also share the harness's network namespace (compared by the
     namespace's inode, or, for a root process in a container, by its interfaces and local addresses
     from `/proc/<pid>/net`, which any user can read), or the run stops. What a template can't show (a wrapper
@@ -131,8 +139,11 @@ Built so far:
     profiled one too) connects to the port at each of the host's own non-loopback addresses (`ip -o
     addr show`, or `ifconfig`), and the run stops if anything answers there. That leaves an exposed
     wrapper reachable for at most one health poll after it starts listening, with no prompt sent.
-  - Before any prompt goes to the port (`--vllm-port`, default 8000), the server answering there must be
-    shown to be the one just started: the port must be free before the launch, and `{served_name}` is
+  - Each launch takes a new free port (chosen by the kernel on 127.0.0.1), so a forwarding route set
+    up before it (a reverse proxy whose upstream is a fixed local port, left pointing at a port an
+    earlier server used) doesn't lead to the server. `--vllm-port` fixes the port instead, and then
+    nothing may forward to it: the harness can't see a forward on the host's own loopback. Before any
+    prompt goes to the port, the server answering there must be shown to be the one just started: the port must be free before the launch, and `{served_name}` is
     `--vllm-served-name` plus a suffix made for that launch, which `/v1/models` must list. So every
     command must pass `{served_name}` to vLLM. The GPU processes counted as the server's are the
     command's process tree and the tree under the process with an argument that is that name or ends in
@@ -167,8 +178,10 @@ Built so far:
     failed (`kind` "failed"; the run must stop before any agent starts, and no `timed.json` is written);
     2 when the inputs are unusable, another process kept the GPU busy, every measurement was overlapped,
     or no profile was kept.
-  - `--judge-out` (made 0700 before anything is written, files 0600, logs created 0600 before vLLM
-    starts) gets `timed.json`, vLLM's logs and `speedbar-diagnostics.json`: the commands as run, which
+  - `--judge-out` (made 0700 before anything is written, files 0600) gets `timed.json`, vLLM's logs
+    (`vllm-attempt<n>.<UTC time>-<random>.log` and `vllm-profile.<UTC time>-<random>.log`, each created
+    as a new 0600 file before vLLM starts, so a run never appends to or changes the mode of a file it
+    didn't create; earlier runs' logs stay) and `speedbar-diagnostics.json`: the commands as run, which
     may carry credentials, and every failure's detail (log tails, what a server answered). It must be a
     different directory from the oracle's `--judge-out`, which the oracle replaces as a whole.
     `speedbar.json` holds no token, no command and no log text, only summaries the harness wrote, and
@@ -182,12 +195,13 @@ Built so far:
     refuses the `timed.json` beside it until a publication completes; a later publication that fails
     leaves it there too. A failed publication, including one whose locks can't be taken, removes this
     run's profile report, and so does any failure before publication (a diagnostics write, the final
-    checkpoint check). A FIFO or anything else not a regular file at a log, lock or `--out` path is
-    refused at once, without blocking on it, and so is a server log that another path also names (a
-    hard link). `--judge-out` must be a directory of the invoking user's own, not a link to one. If
+    checkpoint check). A FIFO or anything else not a regular file at a lock or `--out` path is
+    refused at once, without blocking on it. `--judge-out` must be a directory of the invoking user's own, not a link to one. If
     only the final removal of `.speedbar-publishing` fails, both files are published and the report
     the summary names stays; the error says to remove the marker by hand. Any interruption before the
-    summary names the report (SIGTERM while waiting for a lock, say) removes it.
+    summary names the report (SIGTERM while waiting for a lock, say) removes it; whether it does is
+    read from the summary on disk, under the publication locks, so a signal just after the summary is
+    replaced keeps the report it names.
   - `timed.json` names the summary it belongs to (`summary`, an absolute path), and the oracle refuses a
     `timed.json` whose summary is missing or records another `timed_sha256`, at the start and again
     just before it publishes, so a publication during the oracle's run leaves nothing published. A judge directory whose

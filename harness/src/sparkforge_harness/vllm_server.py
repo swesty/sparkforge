@@ -3,9 +3,10 @@ whether it implements an architecture (spec `model-onboarding`, "vLLM support is
 model registry"). Standard library only.
 
 The server command is an argv template, so vLLM can run from a virtualenv, a container or a wrapper
-script. Each argument has these placeholders replaced (plain text replacement, so JSON arguments
-keep their braces): {checkpoint}, {port}, {served_name}, {max_model_len} and, for the profile
-command, {profile}. The process starts in its own session; stopping it sends SIGINT to that whole
+script. Each argument has these placeholders replaced (plain text replacement in one pass, so JSON
+arguments keep their braces): {checkpoint}, {port}, {served_name}, {max_model_len} and, for the
+profile command, {profile}. {checkpoint} and {profile} are paths, so neither may sit inside text a
+shell or interpreter reads as code (`placeholder_args`); a wrapper takes them as arguments. The process starts in its own session; stopping it sends SIGINT to that whole
 process group, then SIGTERM, then SIGKILL, each after a grace period. A command that starts vLLM
 somewhere this group doesn't reach (`docker exec` into a running container, say) must be a wrapper
 that stops vLLM itself when it gets SIGINT.
@@ -15,8 +16,9 @@ goes to it: the port has to be free before the launch, and {served_name} is fill
 for this launch alone, which the server must then list on /v1/models. So every command must pass
 {served_name} to vLLM (`--served-model-name`).
 
-The server's log is created owner-only (0600) before the process starts, since vLLM logs its
-arguments and environment-dependent errors there. No command may carry a credential (`secret_args`):
+The server's log is created owner-only (0600), as a new file, before the process starts, since vLLM
+logs its arguments and environment-dependent errors there; a path that already exists is refused
+and left alone. No command may carry a credential (`secret_args`):
 command lines are readable by other processes, so credentials go through the environment.
 
 The processes that belong to a launch (`launch_processes`) are the command's process tree and the
@@ -93,7 +95,7 @@ def registry(python: list[str], timeout_s: float = 900) -> dict:
 # processes on the host (ps, /proc/<pid>/cmdline), and so can the harness's own, which holds the
 # templates; credentials go through the environment, which the server inherits and which only its
 # owner can read.
-_SECRET_WORDS = {"token", "secret", "password", "passwd", "credential", "credentials", "apikey"}
+_SECRET_WORDS = {"token", "secret", "password", "passwd", "credential", "credentials", "apikey", "bearer"}
 
 
 def _names_secret(name: str, assignment: bool = False) -> bool:
@@ -110,6 +112,9 @@ def _names_secret(name: str, assignment: bool = False) -> bool:
 
 
 _URL_USERINFO = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s/@]+@")
+# A credential in an HTTP header or an authorization scheme: `-H "Authorization: Bearer ..."`,
+# `X-Api-Key: ...`, `Bearer <token>` in a shell body.
+_AUTH_TEXT = re.compile(r"(?i)\b(?:proxy-)?authorization\s*:|\bx-api-key\s*:|\bapi-key\s*:|\bbearer\s+[^\s-]")
 
 
 def secret_args(argv: list[str]) -> list[str]:
@@ -119,13 +124,14 @@ def secret_args(argv: list[str]) -> list[str]:
     (`--env=HF_TOKEN=...`) or as a word of a shell body given as one argument (`sh -c "export
     HF_TOKEN=...; exec vllm serve ..."`). `-e HF_TOKEN` without a value, which passes the variable
     through from the environment, is fine. Any URL that carries user information (`https://user:pw@proxy`,
-    `https://<token>@host`) counts too, whatever variable or option holds it."""
+    `https://<token>@host`) counts too, whatever variable or option holds it, and so does an HTTP
+    authorization header or scheme (`-H "Authorization: Bearer ..."`, `--oauth2-bearer`)."""
     def assigns_secret(text: str) -> bool:
         name = text.split("=", 1)[0]
         return "=" in text and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)) and _names_secret(name, True)
 
     def carries(word: str) -> bool:
-        if _URL_USERINFO.search(word):  # https://user:password@proxy, https://<token>@host
+        if _URL_USERINFO.search(word) or _AUTH_TEXT.search(word):  # https://user:pw@proxy, Authorization: ...
             return True
         if word.startswith("-"):
             option, _, value = word.lstrip("-").partition("=")
@@ -145,13 +151,15 @@ def secret_args(argv: list[str]) -> list[str]:
     return [arg for arg in argv if carries(arg) or (re.search(r"[\s;&|]", arg) and any(map(carries, words(arg))))]
 
 
-LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+# IPv4 loopback only: the harness connects to 127.0.0.1, so a server bound to ::1 would never answer it.
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost"}
 CONTAINER_TOOLS = {"docker", "podman", "nerdctl"}
 
 
 def exposing_args(argv: list[str]) -> list[str]:
     """The arguments of a launch template that make the server listen beyond loopback, as far as the
-    template shows: `--host` with anything but a loopback address; a container tool without the
+    template shows: `--host` with anything but IPv4 loopback (`::1` too, which the harness, connecting
+    to 127.0.0.1, would never reach); a container tool without the
     host's network (`--network host`), since a peer container on a bridge could reach the server; and
     a published port without a loopback address (`-p 8000:8000`, `--publish=8000:8000`, `-P`). A
     wrapper script can still do any of these; the checks after startup (reachability, and the
@@ -295,16 +303,47 @@ def served_identity(python: list[str], root: str, timeout_s: float = 7200) -> di
 
 
 def fill(template: list[str], **values) -> list[str]:
+    """`template` with each placeholder replaced in one pass, so a value that itself holds a placeholder
+    (a checkpoint directory named `{port}`) stays as it is."""
+    names = "|".join(re.escape(k) for k in values)
+    return [re.sub(r"\{(" + names + r")\}", lambda m: str(values[m.group(1)]), arg) if names else arg
+            for arg in template]
+
+
+# Placeholders whose values come from outside the harness (paths), and characters that make an
+# argument something a shell or interpreter reads as code rather than one plain value.
+OUTSIDE_PLACEHOLDERS = ("{checkpoint}", "{profile}")
+_CODE_CHARS = re.compile(r"[\s;&|<>()$`'\"\\{}*?!#~]")
+
+
+def placeholder_args(template: list[str]) -> list[str]:
+    """The arguments of `template` that put {checkpoint} or {profile} inside text a shell or interpreter
+    would read as code (`sh -c "vllm serve {checkpoint} ..."`): there a path holding `$`, a quote or a
+    space would be expanded, split or run. Such a value must be an argument of its own, or a plain
+    `--option=`/`NAME=`/`-v ...:` argument, and a wrapper takes it positionally (`sh -c '... "$1"' sh
+    {checkpoint}`)."""
     out = []
     for arg in template:
-        for k, v in values.items():
-            arg = arg.replace("{" + k + "}", str(v))
-        out.append(arg)
+        if any(p in arg for p in OUTSIDE_PLACEHOLDERS):
+            rest = arg
+            for p in OUTSIDE_PLACEHOLDERS:
+                rest = rest.replace(p, "")
+            if _CODE_CHARS.search(rest):
+                out.append(arg)
     return out
 
 
 class ServerFailed(Failure):
     """The server exited, or never became healthy, before it could be measured."""
+
+
+def free_port() -> int:
+    """A TCP port nothing listens on at 127.0.0.1 now, chosen by the kernel. Each launch takes a new
+    one, so no forwarding route set up earlier (a reverse proxy whose upstream is a fixed local port)
+    leads to the server."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def listening(port: int, timeout: float = 1) -> bool:
@@ -398,26 +437,15 @@ class Server:
         return " | ".join(line.strip()[:200] for line in lines[-n:])
 
     def start(self, timeout_s: float = 3600, poll_s: float = 2, clock=time.monotonic, sleep=time.sleep) -> None:
-        """Starts the command and waits for /health. The log is opened owner-only before the process
-        exists, so nothing it writes is ever readable by others."""
+        """Starts the command and waits for /health. The log is created owner-only, as a new file, before
+        the process exists, so nothing it writes is ever readable by others, and no file that was
+        already there (another tool's log, a link, a FIFO) is changed."""
         self.log.parent.mkdir(parents=True, exist_ok=True)
         try:
-            if not stat.S_ISREG(os.lstat(self.log).st_mode):
-                raise OSError(f"{self.log} isn't a regular file; remove it first")
-        except FileNotFoundError:
-            pass
-        # Non-blocking, so a FIFO put there after that look can't hang the start either (opening one with
-        # no reader fails at once; with a reader, fstat refuses it just below).
-        fd = os.open(self.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
-                     0o600)
+            fd = os.open(self.log, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError as e:
+            raise OSError(f"{self.log} already exists; the server's log is always a new file") from e
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise OSError(f"{self.log} isn't a regular file; remove it first")
-            if st.st_nlink != 1:  # another path names the same file, which the chmod and the log would change
-                raise OSError(f"{self.log} has {st.st_nlink} links (another path names the same file); remove it first")
-            os.set_blocking(fd, True)
-            os.fchmod(fd, 0o600)
             try:
                 self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=fd, stderr=subprocess.STDOUT,
                                              start_new_session=True, env=self.env)
