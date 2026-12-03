@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -467,3 +468,29 @@ def test_a_retry_waits_for_the_lane_to_leave_instead_of_overlapping_it_again(env
     finally:
         lane.kill()
         lane.wait()
+
+
+def test_the_identity_reads_a_hugging_face_cache_snapshot_through_its_symlinks(tmp_path):
+    # spark-5's Flash Next checkpoint is models--org--name/snapshots/<rev>/, every file a symlink
+    # into ../../blobs/<sha>; the first GB10 run stopped on it (2026-12-03).
+    repo = tmp_path / "models--org--m"
+    blobs, snap = repo / "blobs", repo / "snapshots" / "abc123"
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+    flat = fake_checkpoint(tmp_path / "flat")
+    (flat / "model.safetensors").rename(flat / "model-00001-of-00001.safetensors")
+    (flat / "model.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"w": "model-00001-of-00001.safetensors"}}))
+    for f in flat.iterdir():
+        (blobs / f.name).write_bytes(f.read_bytes())
+        (snap / f.name).symlink_to(Path("../../blobs") / f.name)
+    assert checkpoint_identity(snap)["sha256"] == checkpoint_identity(flat)["sha256"]
+
+
+@pytest.mark.parametrize("name", ["../other/model.safetensors", "/abs/model.safetensors", "sub/../../x.safetensors"])
+def test_an_index_naming_a_shard_outside_the_checkpoint_is_refused(tmp_path, name):
+    from sparkforge_harness.provenance import IdentityError
+    d = fake_checkpoint(tmp_path / "c")
+    (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": name}}))
+    with pytest.raises(IdentityError, match="outside the checkpoint"):
+        checkpoint_identity(d)
