@@ -144,6 +144,11 @@ recurrent state rather than reading `hidden_act` and `mamba_ssm_dtype`. Llama 3.
 reports one `info flagged` record for q/k norm (same runs). An agent should treat each `unread` record as a
 question to settle (read it, reject it, or argue it decode-neutral in the parser), not as noise.
 
+A gap fix that adds a RoPE scheme (a new `rope_type`, a partial rotary factor on the dense path) adds the scheme's
+case to `tools/golden/rope_transformers.py`, regenerates `tests/golden/rope_transformers.json` with transformers, and
+compares sparkforge's frequencies and angles with it in `tests/rope_golden.rs`. `verify` builds its reference from
+the generator's own frequencies, so without that test it only checks the formula against itself.
+
 ## The op classes
 
 Each entry gives what the class computes, the config keys that select it, the weight formats it takes, the kernels it

@@ -276,6 +276,16 @@ pub struct Mrope {
     pub interleaved: bool,
 }
 
+impl Mrope {
+    /// The leading dimensions of each head that RoPE rotates (see [`rotary_dim`]).
+    pub fn rotary_dim(&self, head_dim: u32) -> u32 { rotary_dim(head_dim, self.partial_rotary_factor) }
+}
+
+/// The leading dimensions of a head that RoPE rotates, as transformers computes them:
+/// `int(head_dim * partial_rotary_factor)`, the product in f64 and truncated toward zero.
+/// `tests/rope_golden.rs` checks it against transformers' own rotary module.
+pub fn rotary_dim(head_dim: u32, partial_rotary_factor: f64) -> u32 { (head_dim as f64 * partial_rotary_factor) as u32 }
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Hybrid {
     pub schedule: Vec<LayerKind>,
@@ -725,7 +735,7 @@ pub(crate) fn hybrid_errors(body: &serde_json::Value, layers: Option<u32>, head_
         e.push("rope_parameters.mrope_section", missing_field("rope_parameters.mrope_section"));
     }
     if let (Some(hd), Some(f), Some(s)) = (head_dim, factor, &sections) {
-        let rotary = (hd as f64 * f).round() as u32;
+        let rotary = rotary_dim(hd, f);
         let covered = 2 * s.iter().map(|&x| x as u64).sum::<u64>();
         if covered != rotary as u64 {
             e.push("rope_parameters.mrope_section", format!("mrope_section {s:?} covers {covered} dims, but partial_rotary_factor {f} rotates {rotary} of {hd}"));

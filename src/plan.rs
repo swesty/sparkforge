@@ -875,7 +875,7 @@ fn hybrid_other_ops(m: &ModelSpec, h: &Hybrid, f: &Formats) -> Vec<OpClass> {
             2.0 * g.state_bytes() as f64),
         op("gdn_gated_norm", "elementwise", "other", format!("{} heads x {}", g.value_heads, g.value_head_dim), None, ngdn, g.value_head_dim as f64 * 4.0),
         op("qsa_qk_norm_rope_kv_append", "elementwise", "other",
-            format!("{} q + {} kv heads x {}, rotate {} dims", m.heads, m.kv_heads, m.head_dim, (m.head_dim as f64 * h.mrope.partial_rotary_factor).round()),
+            format!("{} q + {} kv heads x {}, rotate {} dims", m.heads, m.kv_heads, m.head_dim, h.mrope.rotary_dim(m.head_dim)),
             None, nqsa, 2.0 * m.head_dim as f64 * 4.0),
         op("qsa_indexer_score_topk", "select", "qsa_context", format!("{} heads x {}, top {} groups of {}", q.indexer_heads, q.indexer_head_dim, q.budget / q.compress_ratio, q.compress_ratio),
             None, nqsa, 0.0),
@@ -1497,7 +1497,7 @@ pub fn decode_ceiling_over(m: &ModelSpec, t: &Target, prefill_tokens: u32, from:
 /// static shared memory fits both the CUDA static limit and the target's per-block limit.
 pub fn plan_qsa_indexer(m: &ModelSpec, h: &Hybrid, t: &Target) -> Option<QsaIndexerPlan> {
     let q = &h.qsa;
-    let rotary_dim = (m.head_dim as f64 * h.mrope.partial_rotary_factor).round() as u32;
+    let rotary_dim = h.mrope.rotary_dim(m.head_dim);
     let group_budget = q.budget / q.compress_ratio.max(1);
     let ok = q.indexer_kv_heads == 1 && q.indexer_head_dim == 128 && q.indexer_heads >= 1 && q.compress_ratio >= 1
         && q.budget.is_multiple_of(q.compress_ratio) && (1..=1024).contains(&group_budget)

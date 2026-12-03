@@ -21,10 +21,17 @@
 //! does) and treats -0 and +0 as equal, so the selection depends only on score values.
 use crate::reference::{bf2f, f64_to_bf16};
 
-/// `inv_freq[i] = 1 / theta^(2i / rotary_dim)`, formed in f32 as HF transformers does.
+/// `inv_freq[i] = 1 / theta^(2i / rotary_dim)`, as HF transformers forms it in f32:
+/// `1.0 / (base ** (arange(0, dim, 2).float() / dim))`. The exponent is an f32 and `theta` is
+/// converted to f32, as torch converts them; the power is correctly rounded to f32 (formed in f64),
+/// and its reciprocal is taken in f32. `tests/rope_golden.rs` checks the values against
+/// transformers' own: f32 `powf` is not correctly rounded on every host (macOS gives
+/// `500000f32.powf(0.5)` as 707.10675; the nearest f32 is 707.1068), and torch's CPU pow on the
+/// host that recorded the golden values matches a correctly rounded power everywhere it was
+/// checked except one index of theta 1e6, where torch itself is 1 ulp away.
 pub fn inv_freq(theta: f64, rotary_dim: u32) -> Vec<f32> {
-    let t = theta as f32;
-    (0..rotary_dim / 2).map(|i| 1.0f32 / t.powf((2 * i) as f32 / rotary_dim as f32)).collect()
+    let t = (theta as f32) as f64;
+    (0..rotary_dim / 2).map(|i| 1.0f32 / t.powf(((2 * i) as f32 / rotary_dim as f32) as f64) as f32).collect()
 }
 
 /// Gemma RMSNorm of `x` (f64 values) with weight `w`: `x * rsqrt(mean(x^2) + eps) * (1 + w)`,

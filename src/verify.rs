@@ -199,8 +199,9 @@ impl Ctx<'_> {
         let m = &self.p.model;
         let (hd, heads, kvh) = (m.head_dim as usize, m.heads as usize, m.kv_heads as usize);
         let n = (heads + 2 * kvh) * hd;
-        // inv_freq comes from the generator (host-side, unit-tested in tests/plan.rs); this check
-        // covers the kernel: precise sin/cos at large angles, the rotation, and the cache writes.
+        // inv_freq comes from the generator (host-side, checked against transformers' values in
+        // tests/rope_golden.rs); this check covers the kernel: precise sin/cos at large angles, the
+        // rotation, and the cache writes.
         let inv_freq = crate::codegen::rope_inv_freq(m);
         let mut positions: Vec<usize> = vec![1, 4095, 32767, m.max_pos as usize - 1];
         positions.retain(|&p| p < m.max_pos as usize);
@@ -2013,7 +2014,7 @@ impl Ctx<'_> {
         let s = self.e.stream().clone();
         let m = &self.p.model;
         let (h, kv, d) = (m.heads as usize, m.kv_heads as usize, m.head_dim as usize);
-        let rot = (m.head_dim as f64 * hy.mrope.partial_rotary_factor).round() as u32;
+        let rot = hy.mrope.rotary_dim(m.head_dim);
         let inv = qsa::inv_freq(m.rope_theta, rot);
         let (qw, kw) = (self.rng.bf16_scaled(d, 0.5), self.rng.bf16_scaled(d, 0.5));
         let (dqw, dkw) = (s.memcpy_stod(&qw)?, s.memcpy_stod(&kw)?);
