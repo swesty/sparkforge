@@ -26,6 +26,9 @@
 //! {"error": "a decode request before any prefill"}
 //! ```
 //!
+//! A request line may be at most `request_limit(capacity)` bytes, enough for a prefill of the whole
+//! KV cache; a longer line is drained without being kept and gets one error answer.
+//!
 //! A request that fails gets an `error` answer and the pipe keeps serving. A refused request
 //! (malformed, out of range, out of order) changes nothing; a failure inside the engine ends the
 //! sequence, so the next request must be a prefill. Blank lines are not requests and get no answer.
@@ -74,11 +77,12 @@ pub enum Request {
 
 impl Request {
     pub fn parse(line: &str) -> Result<Self> {
-        // A derived struct also accepts its fields positionally from a JSON array; only an object is a
-        // request.
+        // A derived struct also accepts its fields positionally from a JSON array, so only an object is
+        // a request. `Wire` is then read from the text itself, not from the `Value`: a `Value` keeps
+        // only the last of repeated keys, while the derived struct refuses a repeated field.
         let v: serde_json::Value = serde_json::from_str(line).context("not a request")?;
         ensure!(v.is_object(), "not a request: a request is a JSON object");
-        let w: Wire = serde_json::from_value(v).context("not a request")?;
+        let w: Wire = serde_json::from_str(line).context("not a request")?;
         Ok(match (w.prefill, w.decode) {
             (Some(tokens), None) => {
                 ensure!(!w.activations, "activations are returned for decode requests only");
@@ -243,24 +247,70 @@ impl<E: StepEngine> Session<E> {
     }
 }
 
+/// The longest request line `serve` keeps, in bytes, for a KV cache of `capacity` positions: room
+/// for a prefill of `capacity` token ids of 10 digits each, a comma and a space, plus 4 KiB for the
+/// rest of the request.
+pub fn request_limit(capacity: usize) -> usize {
+    4096 + 16 * capacity
+}
+
+enum Frame {
+    /// A line (in the buffer, with its newline).
+    Line,
+    /// A line longer than the limit, drained through its newline and not kept.
+    TooLong,
+    Eof,
+}
+
+/// Reads one newline-terminated line into `buf`, keeping at most `limit` bytes of it.
+fn read_frame(input: &mut impl BufRead, buf: &mut Vec<u8>, limit: usize) -> std::io::Result<Frame> {
+    buf.clear();
+    let (mut any, mut over) = (false, false);
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if over { Frame::TooLong } else if any { Frame::Line } else { Frame::Eof });
+        }
+        any = true;
+        let newline = available.iter().position(|&b| b == b'\n');
+        let chunk = &available[..newline.map_or(available.len(), |i| i + 1)];
+        if !over && buf.len() + chunk.len() > limit {
+            over = true;
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        if !over {
+            buf.extend_from_slice(chunk);
+        }
+        let n = chunk.len();
+        input.consume(n);
+        if newline.is_some() {
+            return Ok(if over { Frame::TooLong } else { Frame::Line });
+        }
+    }
+}
+
 /// Answers every request line from `input` on `output`, one line each, flushed before the next
 /// request is read. Returns at the end of `input`, or on the first read or write error.
 pub fn serve<E: StepEngine>(engine: E, mut input: impl BufRead, mut output: impl Write) -> Result<()> {
+    let limit = request_limit(engine.capacity());
     let mut session = Session::new(engine);
     let mut bytes = Vec::new();
     loop {
         // Framed by newline in bytes, so a line that is not UTF-8 gets an error answer instead of
-        // ending the pipe.
-        bytes.clear();
-        if input.read_until(b'\n', &mut bytes).context("reading a request")? == 0 {
-            return Ok(());
-        }
-        let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let answer = match std::str::from_utf8(line) {
-            Ok(line) if line.trim().is_empty() => continue,
-            Ok(line) => session.answer(line),
-            Err(e) => Answer::Error { error: format!("not a request: the line is not UTF-8 ({e})") },
+        // ending the pipe, and bounded, so one long line can't exhaust memory.
+        let answer = match read_frame(&mut input, &mut bytes, limit).context("reading a request")? {
+            Frame::Eof => return Ok(()),
+            Frame::TooLong => Answer::Error { error: format!("not a request: the line is longer than {limit} bytes") },
+            Frame::Line => {
+                let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                match std::str::from_utf8(line) {
+                    Ok(line) if line.trim().is_empty() => continue,
+                    Ok(line) => session.answer(line),
+                    Err(e) => Answer::Error { error: format!("not a request: the line is not UTF-8 ({e})") },
+                }
+            }
         };
         serde_json::to_writer(&mut output, &answer)?;
         output.write_all(b"\n")?;

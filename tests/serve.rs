@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 use sparkforge::config::ModelSpec;
 use sparkforge::reference::{decode_step, DenseWeights, KvCache, Rng};
-use sparkforge::serve::{base64, capacity, logprob, serve, StepEngine, DEFAULT_CAPACITY};
+use sparkforge::serve::{base64, capacity, logprob, request_limit, serve, StepEngine, DEFAULT_CAPACITY};
 use std::cell::{Cell, RefCell};
 use std::io::{BufRead, Read, Write};
 use std::rc::Rc;
@@ -443,4 +443,33 @@ fn each_step_runs_after_its_request_and_is_answered_before_the_next_is_read() {
     let lines: Vec<usize> = seen.borrow().iter().map(|c| c.1).collect();
     assert_eq!(lines, [1, 2, 3, 4]);
     assert_eq!(String::from_utf8(output.borrow().clone()).unwrap().lines().count(), 4);
+}
+
+#[test]
+fn a_repeated_field_is_refused_and_keeps_the_sequence() {
+    // Read as a `Value`, the last `prefill` (null) would erase the first and leave a decode.
+    let answers = run(Constant::new(16), &[r#"{"prefill": [1, 2]}"#, r#"{"prefill": [7], "prefill": null, "decode": 4}"#, r#"{"decode": 4}"#]);
+    assert!(answers[1]["error"].as_str().unwrap().contains("duplicate field `prefill`"), "{}", answers[1]);
+    assert_eq!(answers[2]["position"], 3, "{}", answers[2]);
+}
+
+#[test]
+fn an_oversized_line_is_drained_with_one_error_and_keeps_the_sequence() {
+    let limit = request_limit(16);
+    assert_eq!(limit, 4096 + 16 * 16);
+    // 64 MiB without a newline, streamed: the pipe keeps at most `limit` bytes of it.
+    let huge = std::io::repeat(b'x').take(64 << 20);
+    let input = std::io::BufReader::new(b"{\"prefill\": [1, 2]}\n".chain(huge).chain(&b"\n{\"decode\": 4}\n"[..]));
+    let mut out = vec![];
+    serve(Constant::new(16), input, &mut out).unwrap();
+    let answers: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers[1]["error"], format!("not a request: the line is longer than {limit} bytes"));
+    assert_eq!(answers[2]["position"], 3, "{}", answers[2]);
+    // A prefill of the whole cache with the widest token ids fits the limit: it is refused for its
+    // vocabulary, not its length.
+    let widest = format!(r#"{{"prefill": [{}], "expect": 4294967295}}"#, vec!["4294967295"; 16].join(", "));
+    assert!(widest.len() < limit);
+    let answers = run(Constant::new(16), &[&widest]);
+    assert!(answers[0]["error"].as_str().unwrap().contains("past the vocabulary"), "{}", answers[0]);
 }
