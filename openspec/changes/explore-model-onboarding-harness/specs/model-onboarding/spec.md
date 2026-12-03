@@ -24,7 +24,7 @@ Brings a new model into sparkforge with a bounded loop of coding agents: an orac
 
 ### Requirement: Run parameters come from one file
 
-`harness.toml` SHALL hold every run parameter: coding endpoint, model, output cap field, and tokenizer or prompt overhead allowance per role, wall-clock, token, dollar and GPU-time limits, each configured model's prices, parallel agents, acceptance tolerances, speed bar (or `"none"`), baseline retries, bench contexts, sandbox backend and registry use.
+`harness.toml` SHALL hold every run parameter: coding endpoint, model, output cap field, and tokenizer or prompt overhead allowance per role, wall-clock, token, dollar and GPU-time limits, each configured model's prices, parallel agents, acceptance tolerances, the ranking's overlap share, speed bar (or `"none"`), baseline retries, bench contexts, sandbox backend and registry use.
 
 #### Scenario: Exact input counts
 - **WHEN** `harness.toml` names a tokenizer for the implementer's model
@@ -402,6 +402,10 @@ The judge SHALL keep a candidate only when `verify` and the coverage guard pass,
 - **WHEN** there is no incumbent yet
 - **THEN** the first candidate that passes every correctness check is kept, whatever its speed
 
+#### Scenario: Fewer bits per weight
+- **WHEN** a candidate stores the checkpoint's BF16 `lm_head` as MXFP8, is faster, and passes the correctness gate on both prompt sets and on the timed steps
+- **THEN** the judge keeps it, and its JSON result and the report list `lm_head` as BF16 in the checkpoint and MXFP8 in the engine
+
 ### Requirement: No slower is measured against the best kept engine
 
 The judge SHALL time the incumbent and the candidate in the same session, alternating runs. At each context it SHALL track each kept engine's speed relative to the first kept engine, as the product of the incumbent-relative ratios measured at each keep. Speed SHALL be the end-to-end time defined for the bar. A candidate is no slower when its relative speed is within the tolerance of the best relative speed so far at every context.
@@ -412,7 +416,7 @@ The judge SHALL time the incumbent and the candidate in the same session, altern
 
 ### Requirement: The judge writes one JSON result per attempt
 
-For each attempt the judge SHALL write one JSON document in a judge-owned directory, holding the decision (kept, discarded, rejected, stale or failed), each check's result, the judge-measured step times at each context, the host, driver and CUDA version, and the commit judged. Agents SHALL receive a copy.
+For each attempt the judge SHALL write one JSON document in a judge-owned directory, holding the decision (kept, discarded, rejected, stale or failed), each check's result, the judge-measured step times at each context, the host, driver and CUDA version, the commit judged, and every tensor group stored in a format other than the checkpoint's. Agents SHALL receive a copy.
 
 #### Scenario: Discarded attempt
 - **WHEN** a candidate is discarded for being slower
@@ -420,11 +424,73 @@ For each attempt the judge SHALL write one JSON document in a judge-owned direct
 
 ### Requirement: Kept candidates are profiled and the profile becomes a ranked table
 
-After keeping a candidate, the judge SHALL profile its decode step in a separate Nsight Systems run with graph-node tracing in a candidate container, and turn it into a table ranking each kernel by measured time over the planner's expected time, with the gaps between launches and launch overhead as a share of the step. The table SHALL go to the agents; the report SHALL go in the ledger.
+After keeping a candidate, the judge SHALL profile its decode step in a separate Nsight Systems run with graph-node tracing in a candidate container, and turn it into a ranked table of windows of overlapping launches, with the gaps between launches and launch overhead as a share of the step. The table SHALL go to the agents; the report SHALL go in the ledger.
 
 #### Scenario: One kernel far over plan
 - **WHEN** a sparse-attention kernel takes 23.5 ms of a 57.2 ms step against a planned 1.1 ms
-- **THEN** it is the first row of the ranked table
+- **THEN** the row holding it is first, and it has the largest charged time in that row
+
+### Requirement: Each launch is charged the time it extends the step
+
+Each kernel launch SHALL be charged its end minus the later of its start and the latest end of all earlier launches in the step, or zero if it ends before then. Time from that latest end to a later launch's start SHALL be an idle gap. Charges plus idle gaps SHALL equal the step's span.
+
+#### Scenario: Overlapping launch
+- **WHEN** a launch starts 10 µs before its predecessor ends and runs 30 µs from start to end
+- **THEN** it is charged 20 µs
+
+#### Scenario: Nested launches and a gap
+- **WHEN** four launches in order run at A = [0, 100], B = [10, 20], C = [30, 40] and D = [110, 120] µs
+- **THEN** they are charged 100, 0, 0 and 10 µs, with a 10 µs idle gap, summing to the 120 µs span
+
+### Requirement: Rows group windows with the same kernels
+
+Windows with the same sequence of kernel names SHALL be one row, ranked by charged time minus the planner's expected time for the bytes its kernels read. Each row SHALL give its achieved bandwidth and, for each kernel in it, the charged time, the start-to-end time and how early it started.
+
+#### Scenario: Repeated block
+- **WHEN** the same three-kernel window appears in 46 of a step's layers
+- **THEN** the table has one row for it, with its charged time summed over the 46
+
+### Requirement: Windows are fixed from the incumbent's profile
+
+Windows SHALL be fixed from the incumbent's profile by launch position. A position SHALL join the previous window when its median early start, over the profiled steps, exceeds the configured overlap share of its own start-to-end time. The candidate SHALL be measured over the same windows. When its launch sequence differs from the incumbent's, its windows SHALL be fixed from its own profile, and the table SHALL say that its rows are not comparable to the incumbent's.
+
+#### Scenario: Time moved between overlapping kernels
+- **WHEN** a candidate's HyperConnection down kernel is charged 1.08 ms more per step than the incumbent's, and the kernels it overlaps are charged 1.07 ms less
+- **THEN** every row holding the down kernel changes by less than 0.1 ms per step, and the down kernel is not reported as a regression
+
+#### Scenario: Windows don't jitter
+- **WHEN** a kernel's early start crosses the overlap share in some steps but not in its median
+- **THEN** it is in the same window in every step of both profiles
+
+### Requirement: Positions pool only steps with the same launch sequence
+
+Positional timings SHALL pool only profiled steps whose launch sequence matches the profile's most common one; the table SHALL count the steps left out. With no incumbent, as at the first keep, windows SHALL be fixed from the kept candidate's own profile, and rows SHALL be ranked against plan alone, with no comparison to an incumbent.
+
+#### Scenario: A step skips a launch
+- **WHEN** an incumbent profile has steps launching A, B, C and one step launching A, C
+- **THEN** windows are fixed from the A, B, C steps, B and C are never pooled at one position, and the table says one step was left out
+
+#### Scenario: First keep
+- **WHEN** a fresh onboard run keeps its first candidate
+- **THEN** the judge writes a ranked table from that candidate's profile alone, and the agents' next tasks come from it
+
+### Requirement: Changes against the incumbent come from one session
+
+A row's change against the incumbent SHALL be reported only when the incumbent and candidate profiles were taken at the same context in the same session. Otherwise the incumbent's profile SHALL fix the windows only, and the table SHALL report the rows as unpaired, with no regression claimed.
+
+#### Scenario: Unchanged engine, another session
+- **WHEN** the incumbent's profile is from a session that streamed 251 GB/s and an unchanged candidate is profiled in a session that streams 235 GB/s
+- **THEN** the table reports its rows as unpaired and claims no regression
+
+### Requirement: An isolated gain the step doesn't show is reported as absorbed
+
+The judge SHALL time every generated kernel with `verify --bench` for the candidate and the incumbent in the same session.
+
+A kernel faster than the incumbent's by more than its run-to-run spread, in an attempt whose step is not faster beyond the acceptance tolerance at any context, SHALL be listed in the JSON result as an isolated gain absorbed by the graph, with both kernel times and both step times. For a kept candidate, the ranked table SHALL name the window holding that kernel.
+
+#### Scenario: Faster kernel, same step
+- **WHEN** a candidate's HyperConnection down kernel takes 29.1 µs in `verify --bench` against the incumbent's 31.1 µs, and its 4K step is within 0.3% of the incumbent's
+- **THEN** the JSON result lists that kernel as an isolated gain absorbed by the graph
 
 ### Requirement: Profiled runs never decide acceptance
 
@@ -460,7 +526,7 @@ The run directory SHALL hold the task list, one record per attempt (patch, base 
 
 ### Requirement: The report states the outcome and what it cost
 
-`report.md` SHALL state whether an engine was accepted, the speed bar and which kind it was (or that there was none), decode tok/s against the bar at each context, the step pipe's round-trip time, wall-clock time, tokens and dollars per role and model with any overshoot, GPU time, the kernels added, and the knowledge pack and harness versions.
+`report.md` SHALL state whether an engine was accepted, the speed bar and which kind it was (or that there was none), decode tok/s against the bar at each context, the step pipe's round-trip time, wall-clock time, tokens and dollars per role and model with any overshoot, GPU time, the kernels added, every tensor group stored in a format other than the checkpoint's, and the knowledge pack and harness versions.
 
 #### Scenario: Not accepted by the deadline
 - **WHEN** the wall-clock limit ends a run with no accepted engine
@@ -481,3 +547,19 @@ The sandbox SHALL mount a knowledge pack covering the GB10 target model, the op 
 #### Scenario: GB10 facts match the target model
 - **WHEN** the pack's GB10 page and `target.rs` disagree on SM count, shared memory per block, L2 size or bandwidth
 - **THEN** `cargo test` fails, naming the value
+
+### Requirement: The decode practice orders the byte levers
+
+The pack's decode practice SHALL give the byte levers in this order: measure the bytes each tensor group reads, by storage format; amortize those bytes over more tokens; store fewer bits per weight, which only the correctness gate can accept; overlap latency-bound kernels with weight streaming; and fuse kernels only where the data between them passes through DRAM, or where the time is launch and synchronization.
+
+#### Scenario: Lever order
+- **WHEN** the pack is reviewed
+- **THEN** its decode practice page lists the five levers in that order
+
+### Requirement: The decode practice states the overlap rule
+
+The pack's decode practice SHALL state that a kernel made faster on its own shortens the step only if the window holding it gets shorter, since overlapping kernels can trade time without changing the window, and SHALL cite a measured case.
+
+#### Scenario: Isolated gain absorbed
+- **WHEN** the pack is reviewed
+- **THEN** its decode practice page states the overlap rule and cites a measured case where an isolated kernel gain didn't reach the step
