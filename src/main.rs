@@ -135,7 +135,7 @@ enum Cmd {
         /// Checkpoint directory containing config.json and the safetensors
         dir: PathBuf,
         /// Prompt as comma-separated token ids (the prompt is pre-tokenized)
-        #[arg(long, value_delimiter = ',', required = true)]
+        #[arg(long, value_delimiter = ',', required_unless_present = "serve_steps")]
         tokens: Vec<u32>,
         /// Tokens to generate after the prompt
         #[arg(long, default_value_t = 32)]
@@ -169,6 +169,17 @@ enum Cmd {
         /// the previous one finishes (programmatic dependent launch off)
         #[arg(long)]
         no_pdl: bool,
+        /// Serve the step pipe instead (dense BF16): read one JSON request per line on stdin
+        /// (`{"prefill": [ids], "expect": id}` or `{"decode": id, "expect": id, "activations": true}`)
+        /// and answer each on stdout with the predicted position's top-1 token, the expected token's
+        /// logprob and, on request, the residual stream at every layer boundary. Protocol:
+        /// `sparkforge::serve`. Diagnostics go to stderr.
+        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "json", "no_pdl"])]
+        serve_steps: bool,
+        /// With --serve-steps: positions the KV cache holds, the longest prefill plus its decode
+        /// steps [default: 8192]
+        #[arg(long)]
+        capacity: Option<usize>,
     },
 }
 
@@ -301,6 +312,40 @@ fn generate_flash_next(
         println!("output: {:?}", decoder.decode(&output));
     }
     Ok(())
+}
+
+/// `generate --serve-steps`: loads a dense BF16 checkpoint as `generate` does, with a KV cache of
+/// `capacity` positions, captures the step graph, then answers step requests on stdin until it
+/// closes (`sparkforge::serve`). Only answers go to stdout.
+#[cfg(feature = "cuda")]
+fn serve_steps(dir: &std::path::Path, capacity: usize, cuda_include: &str) -> Result<()> {
+    use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
+    let (spec, ck) = open_checkpoint(dir)?;
+    anyhow::ensure!(spec.hybrid.is_none(), "--serve-steps drives the dense BF16 runtime; Flash Next decode is not wired to the step pipe yet");
+    sparkforge::reference::require_dense(&spec)?;
+    let p = checkpoint_plan(&spec);
+    let m = &p.model;
+    anyhow::ensure!((1..=m.max_pos as usize).contains(&capacity), "--capacity {capacity} must be 1 to max_position_embeddings {}", m.max_pos);
+    let g = codegen::generate(&p);
+    let b = sparkforge::weights::bind(&ck, m)?;
+    let splits = p.attn.splits as usize;
+    let planned = p.gemm.iter().find(|t| t.linear == "qkv_proj").map_or(2048, |t| t.m as usize);
+    let chunk = planned.min(capacity);
+    let rbytes = runtime_bytes(m, splits, capacity) + prefill_bytes(m, chunk);
+    let admission = sparkforge::weights::admit_runtime(&ck, &b, rbytes)?;
+    let e = sparkforge::runtime::Engine::load(&g, cuda_include)?;
+    unsafe { e.ctx().disable_event_tracking() };
+    // The legacy default stream cannot be captured into a graph.
+    let s = e.ctx().new_stream()?;
+    let dd = sparkforge::device_weights::upload_dense(&s, &ck, &b, m, &admission, rbytes)?;
+    let mut rt = Runtime::new(&s, Kernels::new(&p, &g, &e)?, m, &dd, capacity)?;
+    rt.enable_prefill(PrefillKernels::new(&p, &g, &e)?, chunk)?;
+    s.synchronize()?;
+    drop(admission);
+    rt.capture()?;
+    eprintln!("serve-steps: {}, {} layers, loaded {:.2} GiB in {:.1} s; KV cache {capacity} positions, prefill chunks of {chunk}; reading requests on stdin",
+        m.arch, m.layers, gib(dd.bytes_copied), dd.load_secs);
+    sparkforge::serve::serve(sparkforge::serve::Dense::new(&mut rt, m), std::io::stdin().lock(), std::io::stdout().lock())
 }
 
 #[cfg(feature = "cuda")]
@@ -839,7 +884,13 @@ fn main() -> Result<()> {
             drop(admission);
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json, no_pdl } => {
+        Cmd::Generate { serve_steps: true, dir, capacity, cuda_include, .. } => {
+            serve_steps(&dir, capacity.unwrap_or(8192), &cuda_include)?;
+        }
+        #[cfg(feature = "cuda")]
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json, no_pdl, capacity, .. } => {
+            // clap's `requires` counts a flag's default `false` as present, so this is checked here.
+            anyhow::ensure!(capacity.is_none(), "--capacity applies only to --serve-steps");
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl)?;
         }
         #[cfg(feature = "cuda")]
