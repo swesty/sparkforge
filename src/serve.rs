@@ -81,8 +81,12 @@ impl Request {
         // a request. `Wire` is then read from the text itself, not from the `Value`: a `Value` keeps
         // only the last of repeated keys, while the derived struct refuses a repeated field.
         let v: serde_json::Value = serde_json::from_str(line).context("not a request")?;
-        ensure!(v.is_object(), "not a request: a request is a JSON object");
+        let object = v.as_object().context("not a request: a request is a JSON object")?;
         let w: Wire = serde_json::from_str(line).context("not a request")?;
+        // Counted by key, not by value: `{"prefill": null, "decode": 3}` names two operations, though
+        // the null deserializes like an omitted field.
+        let operations = ["prefill", "decode"].iter().filter(|k| object.contains_key(**k)).count();
+        ensure!(operations == 1, "a request names exactly one of `prefill` and `decode`");
         Ok(match (w.prefill, w.decode) {
             (Some(tokens), None) => {
                 ensure!(!w.activations, "activations are returned for decode requests only");

@@ -473,3 +473,19 @@ fn an_oversized_line_is_drained_with_one_error_and_keeps_the_sequence() {
     let answers = run(Constant::new(16), &[&widest]);
     assert!(answers[0]["error"].as_str().unwrap().contains("past the vocabulary"), "{}", answers[0]);
 }
+
+#[test]
+fn a_null_operation_still_counts_as_a_second_operation() {
+    let answers = run(Constant::new(16), &[
+        r#"{"prefill": [1, 2]}"#,
+        r#"{"prefill": null, "decode": 3}"#,
+        r#"{"prefill": [5], "decode": null}"#,
+        r#"{"prefill": null}"#,
+        r#"{"decode": 4}"#,
+    ]);
+    for a in &answers[1..4] {
+        assert!(a["error"].as_str().unwrap().contains("exactly one of `prefill` and `decode`"), "{a}");
+    }
+    // None of them moved the sequence: the decode still consumes position 2.
+    assert_eq!(answers[4]["position"], 3, "{}", answers[4]);
+}
