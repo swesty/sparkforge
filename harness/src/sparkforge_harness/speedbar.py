@@ -353,12 +353,19 @@ def _profile(ckpt: Path, s: Settings, seq: dict, warm: list[int], profile: Path,
             stale.unlink()
     gpu_mod.wait_idle(set(), timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
     server = Server(argv, port, log, env=s.env)
+    capture = None
     try:
         server.start(s.startup_timeout_s, s.startup_poll_s)
-        for prompt in (context_prompt(warm, seq["ctx"]), seq["prefix"]):
-            r = complete(url, s.served_name, prompt, s.steps + 1)
-            if "error" in r:
-                return {"error": f"the profiled run failed: {r['error']}"}
+        r = complete(url, s.served_name, context_prompt(warm, seq["ctx"]), s.steps + 1)
+        if "error" not in r:
+            # A profiler started with a capture range (nsys --capture-range=cudaProfilerApi and vLLM's
+            # --profiler-config) records only between these two calls; one profiling the whole server
+            # ignores them, and a server without the endpoints answers 404, which is fine too.
+            capture = _profile_call(port, "/start_profile")
+            r = complete(url, s.served_name, seq["prefix"], s.steps + 1)
+            capture = [capture, _profile_call(port, "/stop_profile")]
+        if "error" in r:
+            return {"error": f"the profiled run failed: {r['error']}"}
     except (ServerFailed, *REQUEST_ERRORS) as e:
         return {"error": f"the profiled run failed: {e}"}
     finally:
@@ -366,8 +373,17 @@ def _profile(ckpt: Path, s: Settings, seq: dict, warm: list[int], profile: Path,
     for p in (profile.with_name(profile.name + ".nsys-rep"), profile):
         if p.is_file():
             with p.open("rb") as f:
-                return {"path": str(p), "sha256": hashlib.file_digest(f, "sha256").hexdigest()}
+                return {"path": str(p), "sha256": hashlib.file_digest(f, "sha256").hexdigest(),
+                        "capture_calls": capture}
     return {"error": f"the profile command left no report at {profile}(.nsys-rep): {server.log_tail(3)}"}
+
+
+def _profile_call(port: int, path: str) -> int | str:
+    """POSTs a profiler start or stop; returns the HTTP status, or the error."""
+    try:
+        return http_post(port, path, timeout=600)
+    except (OSError, http.client.HTTPException) as e:
+        return f"{type(e).__name__}: {e}"
 
 
 def write_judge(judge_out: Path, name: str, text: str) -> Path:

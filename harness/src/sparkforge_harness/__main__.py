@@ -64,6 +64,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--profile-out", type=Path, help="where the profile goes, without extension "
                    "(default: beside --out, named <out stem>-vllm-decode)")
     s.add_argument("--vllm-port", type=int, default=8000)
+    s.add_argument("--vllm-served-name", default="sparkforge-speedbar",
+                   help="the model name the server serves, when the command sets its own (default sparkforge-speedbar, "
+                        "which the default command passes as {served_name})")
     s.add_argument("--vllm-root", help="the checkpoint path the server reports when it sees the checkpoint at "
                    "another path (inside a container)")
     s.add_argument("--startup-timeout", type=float, default=3600)
@@ -125,7 +128,7 @@ def speedbar_main(a) -> int:
         contexts=a.contexts, reps=a.reps, steps=a.steps, speed_bar=a.speed_bar, retries=a.vllm_retries,
         python=a.vllm_python, command=a.vllm_command or list(DEFAULT_COMMAND),
         profile_command=None if a.no_profile else (a.vllm_profile_command or list(DEFAULT_PROFILE_COMMAND)),
-        port=a.vllm_port, served_root=a.vllm_root, startup_timeout_s=a.startup_timeout,
+        port=a.vllm_port, served_name=a.vllm_served_name, served_root=a.vllm_root, startup_timeout_s=a.startup_timeout,
         idle_timeout_s=a.idle_timeout, overlap_retries=a.overlap_retries)
     profile = None if a.no_profile else (a.profile_out or a.out.with_name(a.out.stem + "-vllm-decode"))
     try:

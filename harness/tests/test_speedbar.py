@@ -97,6 +97,10 @@ class Fake(BaseHTTPRequestHandler):
         c = Fake.cfg
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n)
+        if self.path in ("/start_profile", "/stop_profile"):
+            c["profile_calls"].append(self.path)
+            self.send(200)
+            return
         if self.path == "/reset_prefix_cache":
             c["resets"] += 1
             self.send(200)
@@ -131,7 +135,8 @@ def env(tmp_path):
     ckpt = fake_checkpoint(tmp_path / "ckpt")
     srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
     ready = tmp_path / "ready"
-    Fake.cfg = {"ready": ready, "root": str(ckpt), "mode": "ok", "bodies": [], "hits": 0, "resets": 0, "on_request": None}
+    Fake.cfg = {"ready": ready, "root": str(ckpt), "mode": "ok", "bodies": [], "hits": 0, "resets": 0, "on_request": None,
+                "profile_calls": []}
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
     reg = tmp_path / "fake_registry.py"
     reg.write_text("import json, sys\n"
@@ -184,6 +189,8 @@ def test_vllm_supplies_the_bar_and_the_tokens_the_timed_steps_consume(env):
     warm = [b for b in Fake.cfg["bodies"] if not is_timed(b)]
     assert warm and all(b["prompt"][:5] == FIXED[0] for b in warm)
     assert bar["profile"]["path"] == str(env["profile"]) + ".nsys-rep" and len(bar["profile"]["sha256"]) == 64
+    # The profiled timed sequence sits between a profiler start and stop, for a capture-range profiler.
+    assert Fake.cfg["profile_calls"] == ["/start_profile", "/stop_profile"] and bar["profile"]["capture_calls"] == [200, 200]
     assert oct(os.stat(env["judge"]).st_mode & 0o777) == "0o700"
     assert oct(os.stat(env["judge"] / "timed.json").st_mode & 0o777) == "0o600"
     assert "prefix" not in json.dumps(bar) and str(timed_bodies[0]["prompt"][1]) not in json.dumps(bar)
