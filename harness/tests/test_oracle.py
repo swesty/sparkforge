@@ -315,6 +315,284 @@ def test_the_reference_is_plain_transformers_with_no_hub_kernels_and_no_network(
     assert getattr(models[0], "use_kernels", False) is False
 
 
+def spy_loader(monkeypatch, before=None) -> list:
+    """Records every model load's keyword arguments, and its model, around the real loader."""
+    import transformers
+    real = transformers.AutoModelForCausalLM.from_pretrained
+    loads = []
+
+    def spy(*a, **k):
+        loads.append({"kwargs": k})
+        if before:
+            before()
+        got = real(*a, **k)
+        loads[-1]["model"] = got[0] if isinstance(got, tuple) else got
+        return got
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", spy)
+    return loads
+
+
+def declare_quantization(model_dir: Path, qc: dict) -> Path:
+    cfg = json.loads((model_dir / "config.json").read_text())
+    cfg["quantization_config"] = qc
+    (model_dir / "config.json").write_text(json.dumps(cfg))
+    return model_dir
+
+
+def fp8_llama(tmp_path: Path) -> Path:
+    """tiny_llama with every projection stored as block FP8 (`quant_method` fp8, the DeepSeek-style
+    layout: float8_e4m3fn weights and one float32 `weight_scale_inv` per 128x128 block)."""
+    import torch
+    from safetensors.torch import load_file, save_file
+    model = tiny_llama(tmp_path)
+    tensors = load_file(str(model / "model.safetensors"))
+    for k in [k for k in tensors if k.endswith("proj.weight")]:
+        w = tensors[k].float()
+        scale = w.abs().max() / 448.0  # one block: every tiny matrix is smaller than 128x128
+        tensors[k] = (w / scale).to(torch.float8_e4m3fn)
+        tensors[k.replace(".weight", ".weight_scale_inv")] = scale.reshape(1, 1)
+    save_file(tensors, str(model / "model.safetensors"), metadata={"format": "pt"})
+    return declare_quantization(model, {"quant_method": "fp8", "fmt": "e4m3", "activation_scheme": "dynamic",
+                                        "weight_block_size": [128, 128]})
+
+
+@pytest.mark.parametrize("qc, override, record", [
+    (None, None, None),
+    ({"quant_method": "fp8", "weight_block_size": [128, 128]}, "FineGrainedFP8Config",
+     {"quant_method": "fp8", "weights": "dequantized to bfloat16 by transformers' fp8 quantizer"}),
+    ({"quant_method": "mxfp4"}, "Mxfp4Config",
+     {"quant_method": "mxfp4", "weights": "dequantized to bfloat16 by transformers' mxfp4 quantizer"}),
+])
+def test_how_each_quantization_loads(qc, override, record):
+    transformers = pytest.importorskip("transformers")
+    kwargs, got = oracle.quantization_plan({} if qc is None else {"quantization_config": qc}, transformers)
+    assert got == record
+    if override is None:
+        assert kwargs == {}
+    else:
+        assert type(kwargs["quantization_config"]).__name__ == override
+        assert kwargs["quantization_config"].dequantize is True
+
+
+@pytest.mark.parametrize("method", ["nvfp4", "eetq", "fbgemm_fp8", "compressed-tensors", "gptq"])
+def test_a_quantizer_that_cant_dequantize_is_refused(method):
+    transformers = pytest.importorskip("transformers")
+    with pytest.raises(OracleError, match=f"{method}.*plain modules"):
+        oracle.quantization_plan({"quantization_config": {"quant_method": method}}, transformers)
+
+
+BNB_4BIT = {"quant_method": "bitsandbytes", "load_in_4bit": True, "bnb_4bit_quant_type": "nf4",
+            "bnb_4bit_compute_dtype": "bfloat16"}
+BNB_8BIT = {"quant_method": "bitsandbytes", "load_in_8bit": True}
+
+
+@pytest.mark.parametrize("qc", [BNB_4BIT, BNB_8BIT, {"quant_method": "fp8", "load_in_4bit": True}],
+                         ids=["bnb-4bit", "bnb-8bit", "load_in_4bit-wins"])
+def test_a_bitsandbytes_checkpoint_is_refused_before_loading(tmp_path, monkeypatch, qc):
+    """transformers resolves a `load_in_4bit`/`load_in_8bit` declaration to its bitsandbytes
+    quantizer whatever `quant_method` says, so the oracle must too."""
+    pytest.importorskip("torch")
+    model = declare_quantization(tiny_llama(tmp_path), qc)
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match="bitsandbytes_[48]bit.*plain modules"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+@pytest.mark.parametrize("qc", [BNB_4BIT, BNB_8BIT, {"quant_method": "fp8", "load_in_8bit": True},
+                                {"quant_method": "fp8", "weight_block_size": [128, 128]}, {"quant_method": "mxfp4"},
+                                {"quant_method": "eetq"}, {"quant_method": "modelopt", "quant_algo": "NVFP4"},
+                                {"quant_method": "bitsandbytes"}])
+def test_the_oracle_resolves_a_declaration_to_the_quantizer_transformers_would_use(qc):
+    transformers = pytest.importorskip("transformers")
+    from transformers.quantizers.auto import AUTO_QUANTIZATION_CONFIG_MAPPING, AutoHfQuantizer, AutoQuantizationConfig
+    method = oracle.effective_quant_method(qc)
+    if AutoHfQuantizer.supports_quant_method(qc):
+        assert type(AutoQuantizationConfig.from_dict(dict(qc))) is AUTO_QUANTIZATION_CONFIG_MAPPING[method]
+    else:  # transformers would skip quantization; the oracle refuses
+        assert method not in AUTO_QUANTIZATION_CONFIG_MAPPING
+        with pytest.raises(OracleError, match="no transformers quantizer"):
+            oracle.quantization_plan({"quantization_config": qc}, transformers)
+
+
+def test_a_quantizer_that_cant_dequantize_is_refused_before_loading(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    model = declare_quantization(tiny_llama(tmp_path), {"quant_method": "eetq", "weights": "int8"})
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match="eetq"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+def test_a_block_fp8_checkpoint_loads_dequantized_into_plain_modules(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    model = fp8_llama(tmp_path)
+    loads = spy_loader(monkeypatch)
+    attempts = refuse_network(monkeypatch)
+    manifest = run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert attempts == []
+    assert loads[0]["kwargs"]["quantization_config"].dequantize is True
+    q = loads[0]["model"].model.layers[0].self_attn.q_proj
+    assert type(q) is torch.nn.Linear and q.weight.dtype == torch.bfloat16
+    assert manifest["quantization"] == {"quant_method": "fp8",
+                                        "weights": "dequantized to bfloat16 by transformers' fp8 quantizer"}
+
+
+def test_the_loader_uses_the_declaration_the_oracle_approved(tmp_path, monkeypatch):
+    """config.json is replaced with a bitsandbytes declaration after the plan is made and just
+    before the loader runs. The loader gets the approved config, so no quantizer is activated (on
+    this host bitsandbytes would fail with ImportError), and the run then publishes nothing because
+    the checkpoint changed."""
+    pytest.importorskip("torch")
+    model = tiny_llama(tmp_path)
+    loads = spy_loader(monkeypatch, before=lambda: declare_quantization(model, BNB_4BIT))
+    with pytest.raises(OracleError, match="changed during the run"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert getattr(loads[0]["model"], "hf_quantizer", None) is None
+    assert getattr(loads[0]["model"].config, "quantization_config", None) is None
+    assert not (tmp_path / "oracle").exists()
+
+
+@pytest.mark.parametrize("qc", [{"quant_method": "modelopt", "quant_algo": "NVFP4"}, {"quant_method": "some-new-format"}])
+def test_a_method_transformers_has_no_quantizer_for_is_refused_before_loading(tmp_path, monkeypatch, qc):
+    """transformers would skip quantization and leave the tensors to the model's own weight
+    conversion, and nothing checks that the conversion reads every scale."""
+    pytest.importorskip("torch")
+    model = declare_quantization(tiny_llama(tmp_path), qc)
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match=f"quant_method {qc['quant_method']} has no transformers quantizer"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+def test_a_modelopt_checkpoint_missing_a_scale_is_refused_before_loading(tmp_path, monkeypatch):
+    """The block-FP8 fixture declared `modelopt`, with one projection's scale removed: had it loaded,
+    that FP8 weight would have been cast to BF16 unscaled, with nothing left unread to notice."""
+    pytest.importorskip("torch")
+    from safetensors.torch import load_file, save_file
+    model = fp8_llama(tmp_path)
+    tensors = load_file(str(model / "model.safetensors"))
+    del tensors["model.layers.0.self_attn.q_proj.weight_scale_inv"]
+    save_file(tensors, str(model / "model.safetensors"), metadata={"format": "pt"})
+    declare_quantization(model, {"quant_method": "modelopt", "quant_algo": "FP8"})
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match="modelopt"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+def test_quantized_weights_with_no_declaration_are_refused_before_loading(tmp_path, monkeypatch):
+    """The block-FP8 fixture with its quantization_config removed: transformers would cast the FP8
+    weights to BF16 without their scales."""
+    pytest.importorskip("torch")
+    model = fp8_llama(tmp_path)
+    cfg = json.loads((model / "config.json").read_text())
+    del cfg["quantization_config"]
+    (model / "config.json").write_text(json.dumps(cfg))
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match=r"declares no quantization_config.*self_attn\.q_proj\.weight \(F8_E4M3\)"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == [] and not (tmp_path / "oracle").exists()
+
+
+def test_a_checkpoint_tensor_nothing_reads_is_refused(tmp_path, monkeypatch):
+    """A BF16 checkpoint with a stray scale tensor no module reads: transformers would skip it."""
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import load_file, save_file
+    model = tiny_llama(tmp_path)
+    tensors = load_file(str(model / "model.safetensors"))
+    tensors["model.layers.0.self_attn.q_proj.weight_scale_inv"] = torch.ones(1, 1)
+    save_file(tensors, str(model / "model.safetensors"), metadata={"format": "pt"})
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match=r"checkpoint tensors that nothing read: model\.layers\.0\.self_attn\.q_proj\.weight_scale_inv"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert len(loads) == 1 and not (tmp_path / "oracle").exists()
+
+
+def test_an_unquantized_checkpoint_records_no_quantization(tmp_path):
+    pytest.importorskip("torch")
+    manifest = run_oracle(tiny_llama(tmp_path), tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path),
+                          max_tokens=16)
+    assert manifest["quantization"] is None
+
+
+def test_a_hub_kernel_request_during_the_load_fails_with_no_network(tmp_path, monkeypatch):
+    """A real transformers Hub-kernel fetch (the call MXFP4 makes for its Triton kernels) inside the
+    oracle fails without a connection attempt. The same call outside the oracle does reach for the
+    Hub, so the guard, not the test machine, is what stops it."""
+    pytest.importorskip("torch")
+    pytest.importorskip("kernels")
+    import huggingface_hub.constants as hub_constants
+    from transformers.integrations import hub_kernels
+    model = tiny_llama(tmp_path)
+
+    def fetch():
+        hub_kernels.get_kernel("kernels-community/gpt-oss-triton-kernels", version=1)
+    # The control fetch runs with the Hub online and an empty kernel cache, whatever this test
+    # process started with, so only the oracle's guard can explain the difference below.
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", False)
+    (tmp_path / "control-kernels").mkdir()
+    monkeypatch.setenv("KERNELS_CACHE", str(tmp_path / "control-kernels"))
+    attempts = refuse_network(monkeypatch)
+    with pytest.raises(Exception):
+        fetch()
+    assert any(host == "huggingface.co" for kind, host in attempts if kind == "getaddrinfo"), attempts
+    attempts.clear()
+    env = {k: os.environ.get(k) for k in ("HF_HUB_OFFLINE", "USE_HUB_KERNELS", "KERNELS_CACHE")}
+    offline = hub_constants.HF_HUB_OFFLINE
+    spy_loader(monkeypatch, before=fetch)
+    with pytest.raises(OracleError, match="no reference is available"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert attempts == []
+    # The guard is undone afterwards.
+    assert {k: os.environ.get(k) for k in env} == env and hub_constants.HF_HUB_OFFLINE == offline
+
+
+def test_overlapping_guards_in_one_process_never_reopen_the_hub(monkeypatch):
+    """Run A is inside the guard; run B asks to enter. B waits until A has restored everything, is
+    then offline for its whole run, and the original settings come back after both."""
+    import threading
+    import huggingface_hub.constants as hub_constants
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.setattr(hub_constants, "HF_HUB_OFFLINE", False)
+    a_inside, a_leave, b_inside = threading.Event(), threading.Event(), threading.Event()
+    seen = {}
+
+    def run_a():
+        with oracle.hub_closed():
+            a_inside.set()
+            a_leave.wait(10)
+
+    def run_b():
+        a_inside.wait(10)
+        with oracle.hub_closed():
+            b_inside.set()
+            seen["b"] = (hub_constants.HF_HUB_OFFLINE, os.environ["HF_HUB_OFFLINE"], Path(os.environ["KERNELS_CACHE"]).is_dir())
+    a, b = threading.Thread(target=run_a), threading.Thread(target=run_b)
+    a.start()
+    b.start()
+    assert a_inside.wait(10)
+    assert not b_inside.wait(0.3), "B entered while A was inside"
+    a_leave.set()
+    a.join(10)
+    b.join(10)
+    assert seen["b"] == (True, "1", True)
+    assert hub_constants.HF_HUB_OFFLINE is False and os.environ["HF_HUB_OFFLINE"] == "0"
+
+
+def test_a_weight_missing_from_the_checkpoint_is_refused(tmp_path):
+    pytest.importorskip("torch")
+    from safetensors.torch import load_file, save_file
+    model = tiny_llama(tmp_path)
+    tensors = load_file(str(model / "model.safetensors"))
+    del tensors["model.layers.1.mlp.down_proj.weight"]
+    save_file(tensors, str(model / "model.safetensors"), metadata={"format": "pt"})
+    with pytest.raises(OracleError, match="model.layers.1.mlp.down_proj.weight"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert not (tmp_path / "oracle").exists()
+
+
 def test_published_bundles_have_explicit_modes_whatever_the_umask(tmp_path):
     pytest.importorskip("torch")
     model = tiny_llama(tmp_path)

@@ -40,6 +40,7 @@ world-readable (directories 0755, files 0644), the judge bundle owner-only (0700
 from __future__ import annotations
 
 import contextlib
+import copy
 import fcntl
 import glob
 import hashlib
@@ -50,6 +51,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -100,6 +102,143 @@ def check_checkpoint(ckpt: Path, allow_remote_code: bool) -> dict:
     if not any(ckpt.glob("*.safetensors")):
         raise OracleError(f"{ckpt} has no .safetensors weights; the oracle loads safetensors only")
     return cfg
+
+
+# Quantizers that expand a checkpoint's weights to the model's dtype on load when their `dequantize`
+# loading attribute is set (transformers `get_loading_attributes`), leaving plain modules. Any other
+# transformers quantizer replaces layers with its own kernels, some fetched from the Hugging Face Hub.
+DEQUANTIZE_CONFIGS = {"fp8": "FineGrainedFP8Config", "mxfp4": "Mxfp4Config"}
+
+
+def effective_quant_method(qc: dict) -> str | None:
+    """The quantization method transformers resolves a checkpoint's `quantization_config` to, by its
+    own rule (`AutoQuantizationConfig.from_dict` and `supports_quant_method`): a `load_in_4bit` or
+    `load_in_8bit` flag means bitsandbytes whatever `quant_method` says, and otherwise `quant_method`
+    is used as written. None if there is no method at all."""
+    if qc.get("load_in_8bit", False) or qc.get("load_in_4bit", False):
+        return "bitsandbytes_4bit" if qc.get("load_in_4bit", False) else "bitsandbytes_8bit"
+    method = qc.get("quant_method")
+    return method if isinstance(method, str) else None
+
+
+def quantization_plan(cfg: dict, transformers) -> tuple[dict, dict | None]:
+    """How the checkpoint's weights load, so the reference is computed by plain modules: the extra
+    `from_pretrained` arguments, and what the manifest records (None for an unquantized checkpoint).
+    Raises OracleError for any method other than one transformers dequantizes on load."""
+    qc = cfg.get("quantization_config")
+    if qc is None:
+        return {}, None
+    method = effective_quant_method(qc) if isinstance(qc, dict) else None
+    if method is None:
+        raise OracleError(f"config.json's quantization_config has no quant_method: {qc!r}")
+    if method in DEQUANTIZE_CONFIGS:
+        config_class = getattr(transformers, DEQUANTIZE_CONFIGS[method], None)
+        try:
+            override = config_class(dequantize=True)
+        except TypeError as e:  # None, or a transformers release without the option
+            raise OracleError(f"transformers {transformers.__version__} can't dequantize {method} checkpoints on load, "
+                              "and the oracle loads only plain modules") from e
+        return ({"quantization_config": override},
+                {"quant_method": method, "weights": f"dequantized to bfloat16 by transformers' {method} quantizer"})
+    # The registry transformers checks before it skips quantization for an unknown method.
+    from transformers.quantizers.auto import AUTO_QUANTIZATION_CONFIG_MAPPING
+    if method in AUTO_QUANTIZATION_CONFIG_MAPPING:
+        raise OracleError(f"quant_method {method} loads through transformers' {method} quantizer, which can't "
+                          f"dequantize on load and replaces layers with its own kernels; the oracle loads only plain "
+                          f"modules (it can dequantize {', '.join(sorted(DEQUANTIZE_CONFIGS))})")
+    # transformers would skip quantization and leave the tensors to the model's own weight conversion
+    # (ModelOpt's `modelopt`, as in Inkling 2 Mini). Nothing yet checks that such a conversion reads
+    # every scale: a checkpoint missing one would load its weights unscaled with no error.
+    raise OracleError(f"quant_method {method} has no transformers quantizer, so only the model's own weight "
+                      f"conversion could read its quantized tensors, and the oracle can't yet check that it reads "
+                      f"every scale; it loads only formats transformers dequantizes "
+                      f"({', '.join(sorted(DEQUANTIZE_CONFIGS))})")
+
+
+# safetensors dtypes that hold quantized values (8 bits or fewer, or integer codes), which load as
+# nonsense if cast to the model's dtype without their scales.
+QUANTIZED_STORAGE = {"F8_E4M3", "F8_E5M2", "F8_E8M0", "F6_E2M3", "F6_E3M2", "F4", "U8", "I8", "U4", "I4"}
+
+
+def check_unquantized_storage(ckpt: Path) -> None:
+    """A checkpoint that declares no quantization loads every tensor cast to the model's dtype, so
+    one stored in a quantized format would load without its scales. Refuses it, naming the tensors
+    (read from each safetensors header, not the data)."""
+    found = []
+    for f in sorted(ckpt.glob("*.safetensors")):
+        with f.open("rb") as fh:
+            n = int.from_bytes(fh.read(8), "little")
+            header = json.loads(fh.read(n))
+        found += [f"{k} ({v['dtype']})" for k, v in sorted(header.items())
+                  if k != "__metadata__" and v.get("dtype") in QUANTIZED_STORAGE]
+    if found:
+        raise OracleError(f"{ckpt} declares no quantization_config but stores tensors in a quantized format, which "
+                          f"would load without their scales: {', '.join(found[:8])}"
+                          + (f" and {len(found) - 8} more" if len(found) > 8 else ""))
+
+
+def approved_config(cfg: dict, transformers):
+    """The model config built from the config.json the oracle checked and planned on, passed to the
+    loader so it can't read a different declaration from the file (a quantizer swapped in after
+    the plan was made would otherwise load)."""
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+    model_type = cfg.get("model_type")
+    if model_type not in CONFIG_MAPPING:
+        raise OracleError(f"config.json's model_type {model_type!r} is not one transformers "
+                          f"{transformers.__version__} knows")
+    return CONFIG_MAPPING[model_type].from_dict(copy.deepcopy(cfg))
+
+
+def check_load(ckpt: Path, info: dict) -> None:
+    """Refuses a load whose model isn't the checkpoint's. transformers initializes a weight the
+    checkpoint lacks (or has with another shape), so the reference would be random there; and it
+    skips a checkpoint tensor that no module or weight conversion reads, such as the scales of a
+    quantized format the architecture can't convert, so the weights next to it load unscaled."""
+    problems = []
+    uninitialized = sorted(str(k) for k in [*info.get("missing_keys", ()), *info.get("mismatched_keys", ())])
+    if uninitialized:
+        problems.append(f"weights missing or with a mismatched shape: {', '.join(uninitialized)}")
+    unread = sorted(str(k) for k in info.get("unexpected_keys", ()))
+    if unread:
+        problems.append(f"checkpoint tensors that nothing read: {', '.join(unread)}")
+    if problems:
+        raise OracleError(f"loading {ckpt} left {'; and '.join(problems)}; so no reference is available")
+
+
+# One guard at a time in a process: the environment and huggingface_hub's constant are process-wide,
+# so a second run that entered while the first was inside would see the first restore Hub access.
+_HUB_GUARD = threading.RLock()
+
+
+@contextlib.contextmanager
+def hub_closed():
+    """Keeps every path to a Hugging Face Hub kernel shut while the oracle loads and runs the model:
+    the Hub offline (huggingface_hub reads `constants.HF_HUB_OFFLINE` on each request, so no download
+    starts), an empty `KERNELS_CACHE` (so no kernel downloaded earlier can load from disk), and
+    `USE_HUB_KERNELS=NO` (so transformers' lazy kernel lookups don't try). Some quantizers ask for
+    Hub kernels whatever `use_kernels` says; with this, those requests fail instead. Restored after.
+
+    Overlapping runs in one process take turns: a second waits until the first has restored
+    everything, so no run is ever inside with Hub access back on.
+
+    These settings are process-wide, so while a run is inside, any other Hugging Face Hub request in
+    the same process is offline too. The oracle is meant to run as its own process, as the CLI
+    (`python -m sparkforge_harness oracle`) does; don't call it from a process doing other Hub work."""
+    import huggingface_hub.constants as hub
+    names = ("HF_HUB_OFFLINE", "USE_HUB_KERNELS", "KERNELS_CACHE")
+    with _HUB_GUARD, tempfile.TemporaryDirectory(prefix="sparkforge-oracle-no-kernels-") as empty:
+        saved_env, saved_offline = {k: os.environ.get(k) for k in names}, hub.HF_HUB_OFFLINE
+        os.environ.update(HF_HUB_OFFLINE="1", USE_HUB_KERNELS="NO", KERNELS_CACHE=empty)
+        hub.HF_HUB_OFFLINE = True
+        try:
+            yield
+        finally:
+            hub.HF_HUB_OFFLINE = saved_offline
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 def sha256_file(path: Path) -> str:
@@ -564,15 +703,19 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
 
     check_transformers(transformers.__version__)
     cfg = check_checkpoint(ckpt, allow_remote_code)
+    quant_kwargs, quantization = quantization_plan(cfg, transformers)
+    if quantization is None:
+        check_unquantized_storage(ckpt)
     check_outputs(out, judge_out)
-    with publication_lock([out, judge_out]):
+    with publication_lock([out, judge_out]), hub_closed():
         for line in clear_staging([out, judge_out]) + recover([(judge_out, "held_out"), (out, "fixed")]):
             print(f"oracle: {line}", file=sys.stderr)
-        return _run_locked(ckpt, out, judge_out, held_out_prompts, cfg, torch, transformers, max_tokens, device)
+        return _run_locked(ckpt, out, judge_out, held_out_prompts, cfg, torch, transformers, max_tokens, device,
+                           quant_kwargs, quantization)
 
 
 def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, cfg: dict, torch, transformers,
-                max_tokens: int, device: str) -> dict:
+                max_tokens: int, device: str, quant_kwargs: dict, quantization: dict | None) -> dict:
     from transformers import AutoModelForCausalLM, AutoTokenizer
     check_held_out_path(held_out_prompts, out, judge_out)
     try:
@@ -598,13 +741,17 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             # use_kernels=False: transformers 5 loads Hugging Face Hub kernels by default
             # (USE_HUB_KERNELS defaults to YES), swapping downloaded code into the model on CUDA, so
             # the reference would stop being plain transformers. local_files_only: the checkpoint is a
-            # local directory, so the oracle never needs the network and fetches nothing.
-            model = AutoModelForCausalLM.from_pretrained(
-                ckpt, dtype=torch.bfloat16, use_safetensors=True, trust_remote_code=False,
-                attn_implementation="sdpa", device_map=device, use_kernels=False, local_files_only=True)
+            # local directory, so the oracle never needs the network and fetches nothing. Quantizers that
+            # ask for Hub kernels regardless fail inside hub_closed(); quant_kwargs dequantizes those
+            # that can (quantization_plan).
+            model, info = AutoModelForCausalLM.from_pretrained(
+                ckpt, config=approved_config(cfg, transformers), dtype=torch.bfloat16, use_safetensors=True, trust_remote_code=False,
+                attn_implementation="sdpa", device_map=device, use_kernels=False, local_files_only=True,
+                output_loading_info=True, **quant_kwargs)
         except Exception as e:  # any loader failure means no reference
             raise OracleError(f"HF transformers couldn't load {ckpt}, so no reference is available: "
                               f"{type(e).__name__}: {e}") from e
+        check_load(ckpt, info)
         model.eval()
         dirs = {"fixed": so, "held_out": sj}
         # Each reference is checked as soon as it is written. Only the fixed set's are kept, for the
@@ -636,6 +783,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             "checkpoint_identity": identity,
             "model_type": cfg.get("model_type"),
             "dtype": "bfloat16",
+            "quantization": quantization,
             "max_tokens": max_tokens,
             "transformers": transformers.__version__,
             "torch": torch.__version__,
