@@ -102,7 +102,7 @@ cargo test
 cargo run --release --features cuda -- load configs/llama-3.1-8b.json --cuda-include /usr/local/cuda/include
 cargo run --release --features cuda -- verify configs/llama-3.1-8b.json --bench   # correctness + timing per kernel
 cargo run --release --features cuda -- verify configs/llama-3.1-8b.json --bench --json verify.json   # same, plus every row, the pass and the host/GPU/driver/commit as JSON
-cargo run --release --features cuda -- verify <config> --allow-gaps   # check the plannable part of a config that still has gaps; lists what it skipped, result partial
+cargo run --release --features cuda -- verify configs/inkling-2-mini.json --allow-gaps   # check the plannable part of a config that still has gaps; lists what it skipped, result partial
 ./target/release/sparkforge weights /path/to/checkpoint          # validate a safetensors checkpoint (host only)
 cargo run --release --features cuda -- verify-weights /path/to/checkpoint   # GEMVs on the real weights vs f64
 cargo run --release --features cuda -- generate /path/to/llama-3.1-8b --tokens 128000,791,... \

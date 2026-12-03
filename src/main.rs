@@ -579,29 +579,29 @@ struct Common {
 }
 
 fn build(c: &Common) -> Result<plan::Plan> {
-    Ok(build_allowing_gaps(c, false)?.0)
+    Ok(build_allowing_gaps(c, &std::fs::read_to_string(&c.config)?, false)?.0)
 }
 
-/// The plan for `c`, and with `allow_gaps` the gaps it was planned around (`verify --allow-gaps`).
-fn build_allowing_gaps(c: &Common, allow_gaps: bool) -> Result<(plan::Plan, Option<sparkforge::gaps::AllowGaps>)> {
+/// The plan for `c` from `text` (the contents of `c.config`), and with `allow_gaps` the gaps it was
+/// planned around (`verify --allow-gaps`).
+fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan::Plan, Option<sparkforge::gaps::AllowGaps>)> {
     let fmt = match c.format {
         Fmt::Auto => None,
         Fmt::Bf16 => Some(WeightFormat::Bf16),
         Fmt::W4a16 => Some(WeightFormat::W4A16 { group: 128 }),
         Fmt::Nvfp4 => Some(WeightFormat::Nvfp4),
     };
-    let text = std::fs::read_to_string(&c.config)?;
     let (spec, allowed) = match (&c.checkpoint, allow_gaps) {
         (Some(dir), true) => {
-            let (s, a) = sparkforge::weights::spec_from_checkpoint_allowing_gaps(&sparkforge::weights::resolve_checkpoint_dir(dir)?, fmt, Some(&text))?;
+            let (s, a) = sparkforge::weights::spec_from_checkpoint_allowing_gaps(&sparkforge::weights::resolve_checkpoint_dir(dir)?, fmt, Some(text))?;
             (s, Some(a))
         }
-        (Some(dir), false) => (sparkforge::weights::spec_from_checkpoint(&sparkforge::weights::resolve_checkpoint_dir(dir)?, fmt, Some(&text))?, None),
+        (Some(dir), false) => (sparkforge::weights::spec_from_checkpoint(&sparkforge::weights::resolve_checkpoint_dir(dir)?, fmt, Some(text))?, None),
         (None, true) => {
-            let (s, a) = sparkforge::gaps::spec_allowing_gaps(&text, fmt)?;
+            let (s, a) = sparkforge::gaps::spec_allowing_gaps(text, fmt)?;
             (s, Some(a))
         }
-        (None, false) => (ModelSpec::from_json(&text, fmt)?, None),
+        (None, false) => (ModelSpec::from_json(text, fmt)?, None),
     };
     Ok((plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx }), allowed))
 }
@@ -750,8 +750,10 @@ fn main() -> Result<()> {
             for g in &r.gaps {
                 let v = g.value.to_string();
                 let v = if v.chars().count() > 60 { format!("{}...", v.chars().take(57).collect::<String>()) } else { v };
+                // Paths and reasons come from the config: escape control characters so each record stays one line.
+                use sparkforge::gaps::escape_control;
                 println!("  {:<8} {:<14} {} = {v}: {}", if g.blocking { "blocking" } else { "info" }, g.kind.as_str(),
-                    if g.path.is_empty() { "(config)" } else { &g.path }, g.reason);
+                    if g.path.is_empty() { "(config)".into() } else { escape_control(&g.path) }, escape_control(&g.reason));
             }
             if r.gaps.is_empty() { println!("  no gaps"); }
             if !r.unread_complete { println!("  (the parser stopped at a type mismatch, so later keys were not checked for being read)"); }
@@ -919,15 +921,18 @@ fn main() -> Result<()> {
             if let Some(path) = &json {
                 sparkforge::results::refuse_input(path, &inputs)?;
             }
-            let (p, allowed) = build_allowing_gaps(&c, allow_gaps)?;
-            let set_aside: Vec<sparkforge::results::SkippedGap> = allowed.iter().flat_map(|a| &a.skipped).map(Into::into).collect();
-            // Before any GPU work, so a run that fails to set up CUDA still names what it set aside.
-            if !set_aside.is_empty() {
-                println!("partial result: planned without {} blocking gap(s), so the kernels they would change are checked as planned without them and the kernels they would add are not checked:", set_aside.len());
-                for gap in &set_aside {
-                    println!("  skipped {:<14} {}: {}", gap.kind.as_str(), if gap.path.is_empty() { "(config)" } else { &gap.path }, gap.reason);
+            let text = std::fs::read_to_string(&c.config)?;
+            // Before planning and any GPU work, so a run that can't plan or can't set up CUDA still
+            // names every gap it set aside, and which of them still stop planning.
+            if allow_gaps {
+                let listed = sparkforge::gaps::allow_gaps(&text)?;
+                if listed.partial() {
+                    println!("partial result: planning without {} blocking gap(s), so the kernels they would change are checked as planned without them and the kernels they would add are not checked:", listed.skipped.len());
+                    for line in listed.lines() { println!("{line}"); }
                 }
             }
+            let (p, allowed) = build_allowing_gaps(&c, &text, allow_gaps)?;
+            let set_aside: Vec<sparkforge::results::SkippedGap> = allowed.iter().flat_map(|a| &a.skipped).map(Into::into).collect();
             let g = codegen::generate(&p);
             // Before any CUDA call, so a planned-only model says so even without a GPU.
             codegen::require_generated(&g, &p.model.arch)?;

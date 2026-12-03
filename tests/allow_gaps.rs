@@ -187,9 +187,43 @@ fn a_gap_with_no_plain_form_says_how_many_gaps_were_set_aside() {
     let mut c = llama_with_mla();
     c["num_key_value_heads"] = json!(0);
     let err = format!("{:#}", sparkforge::gaps::spec_allowing_gaps(&c.to_string(), None).unwrap_err());
-    assert!(err.contains("nothing to plan even with the 2 blocking gap(s)") && err.contains("kv_heads (0)"), "{err}");
+    assert!(err.contains("1 gap(s) have no plain form to plan without and stay in the config (num_key_value_heads), besides 1 set aside")
+        && err.contains("kv_heads (0)"), "{err}");
     let (spec, a) = sparkforge::gaps::spec_allowing_gaps(&llama_with_mla().to_string(), None).unwrap();
     assert!(a.partial() && spec.rope_scaling.is_some());
+}
+
+#[test]
+fn every_skipped_gap_is_listed_with_the_ones_that_still_stop_planning_marked() {
+    // codex-review fp:e73caa2afa78: `verify --allow-gaps` prints these lines before planning, so a
+    // gap with no plain form doesn't hide the others, and the two kinds read differently.
+    let mut c = llama_with_mla();
+    c["num_key_value_heads"] = json!(0);
+    let a = allow_gaps(&c.to_string()).unwrap();
+    assert_eq!(a.kept.iter().map(|g| g.path.as_str()).collect::<Vec<_>>(), ["num_key_value_heads"]);
+    let lines = a.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("  skipped rejected       kv_lora_rank: MLA attention")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("  blocks  rejected       num_key_value_heads: ") && l.ends_with("so it stays in the config)")), "{lines:?}");
+    // Two records for one array remove it once; neither is kept.
+    let mut c = llama();
+    c["layer_types"] = json!(std::iter::repeat_n("sliding_attention", 2).chain(std::iter::repeat_n("full_attention", 30)).collect::<Vec<_>>());
+    let a = allow_gaps(&c.to_string()).unwrap();
+    assert_eq!(a.skipped.iter().filter(|g| g.path.starts_with("layer_types[")).count(), 2);
+    assert!(a.kept.is_empty() && a.lines().iter().all(|l| l.starts_with("  skipped ")), "{:?}", a.lines());
+}
+
+#[test]
+fn a_key_with_control_characters_stays_on_one_line() {
+    // codex-review fp:f25fdfa6c898: an unread key's path is the key itself.
+    let mut c = llama_with_mla();
+    c["evil\nskipped rejected       fake\rkey\u{1b}X"] = json!(1);
+    let a = allow_gaps(&c.to_string()).unwrap();
+    let lines = a.lines();
+    assert_eq!(lines.len(), a.skipped.len());
+    assert!(lines.iter().all(|l| !l.chars().any(char::is_control)), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("  skipped unread         evil\\nskipped rejected       fake\\rkey\\u{1b}X: ")), "{lines:?}");
+    assert_eq!(sparkforge::gaps::escape_control("a\tb\u{7f}c"), "a\\tb\\u{7f}c");
 }
 
 /// The scenario on a GB10 with the real verifier: every kernel of the partial plan, rope included,
