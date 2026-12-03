@@ -34,6 +34,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import subprocess
 import time
 from pathlib import Path
@@ -93,11 +94,17 @@ def registry(python: list[str], timeout_s: float = 900) -> dict:
 _SECRET_WORDS = {"token", "secret", "password", "passwd", "credential", "credentials", "apikey"}
 
 
-def _names_secret(name: str) -> bool:
-    """Whether an option or variable name says credential, by its words (`--hf-token`, `VLLM_API_KEY`;
-    not `--tokenizer` or `--max-num-batched-tokens`)."""
-    words = [w for w in re.split(r"[-_.]", name.lower()) if w]
-    return bool(_SECRET_WORDS & set(words)) or ("key" in words and bool({"api", "access"} & set(words)))
+def _names_secret(name: str, assignment: bool = False) -> bool:
+    """Whether an option or variable name says credential, by its words (`--hf-token`, `VLLM_API_KEY`,
+    `PRIVATE_KEY`; not `--tokenizer` or `--max-num-batched-tokens`). Any variable named for a key is
+    one; an option needs more than "key" (`--api-key`, `--private-key`), since `--ssl-keyfile` and the
+    like name paths."""
+    words = set(w for w in re.split(r"[-_.]", name.lower()) if w)
+    if _SECRET_WORDS & words:
+        return True
+    if "key" in words or "keys" in words:
+        return assignment or bool({"api", "access", "private", "secret", "signing", "auth", "ssh"} & words)
+    return False
 
 
 def secret_args(argv: list[str]) -> list[str]:
@@ -108,7 +115,7 @@ def secret_args(argv: list[str]) -> list[str]:
     environment, is fine."""
     def assigns_secret(text: str) -> bool:
         name = text.split("=", 1)[0]
-        return "=" in text and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)) and _names_secret(name)
+        return "=" in text and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)) and _names_secret(name, True)
 
     out = []
     for arg in argv:
@@ -176,9 +183,9 @@ def listening(port: int, timeout: float = 1) -> bool:
 
 
 def launch_processes(root: int, name: str) -> set[int]:
-    """The processes that belong to one launch: `root` (the command started) and every process whose
-    arguments hold `name` (the launch's own served name, which `vllm serve` carries even inside a
-    container started or entered by the command), with every process under them. From
+    """The processes that belong to one launch: `root` (the command started) and every process with an
+    argument that is `name` or ends in `=name` (`--served-model-name=<name>`): the launch's own served name, which `vllm serve` carries even inside a
+    container started or entered by the command, with every process under them. From
     `ps -A -ww -o pid= -o ppid= -o args=`, which lists other users' and containers' processes by host
     PID; empty when `ps` fails."""
     try:
@@ -194,7 +201,7 @@ def launch_processes(root: int, name: str) -> set[int]:
             continue
         pid, ppid = int(parts[0]), int(parts[1])
         children.setdefault(ppid, []).append(pid)
-        if len(parts) == 3 and name in parts[2].split():
+        if len(parts) == 3 and any(w == name or w.endswith("=" + name) for w in parts[2].split()):
             todo.append(pid)
     out = set()
     while todo:
@@ -203,13 +210,6 @@ def launch_processes(root: int, name: str) -> set[int]:
             out.add(p)
             todo.extend(children.get(p, []))
     return out
-
-
-def auth_headers(env: dict | None) -> dict:
-    """The bearer header for a server that requires `VLLM_API_KEY`, which it inherits from `env` (the
-    environment the server starts with); empty when none is set. vLLM leaves /health open."""
-    key = (os.environ if env is None else env).get("VLLM_API_KEY")
-    return {"Authorization": f"Bearer {key}"} if key else {}
 
 
 def http_get(port: int, path: str, timeout: float = 10, headers: dict | None = None) -> tuple[int, bytes]:
@@ -267,8 +267,19 @@ class Server:
         """Starts the command and waits for /health. The log is opened owner-only before the process
         exists, so nothing it writes is ever readable by others."""
         self.log.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
+            if not stat.S_ISREG(os.lstat(self.log).st_mode):
+                raise OSError(f"{self.log} isn't a regular file; remove it first")
+        except FileNotFoundError:
+            pass
+        # Non-blocking, so a FIFO put there after that look can't hang the start either (opening one with
+        # no reader fails at once; with a reader, fstat refuses it just below).
+        fd = os.open(self.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+                     0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"{self.log} isn't a regular file; remove it first")
+            os.set_blocking(fd, True)
             os.fchmod(fd, 0o600)
             try:
                 self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=fd, stderr=subprocess.STDOUT,

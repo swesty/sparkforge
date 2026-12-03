@@ -13,7 +13,8 @@ discard the measurement and retry. The watch polls every 5 s by default, with on
 end: what it looks for is a process holding a CUDA context, such as a serving lane, which lives far
 longer than that, while each nvidia-smi call costs the measured engine a little (on spark-5,
 2026-12-03, polling every 0.5 s slowed vLLM's Flash Next decode by 0.4-0.7%). A process that starts
-and exits between two polls isn't seen.
+and exits between two polls isn't seen, so this is sampled idleness, not interval-level evidence;
+the speed bar records it as such (`gpu_idle` in speedbar.json).
 
 Without a working nvidia-smi, idleness can't be shown, so the listing raises `GpuQueryError` rather
 than reporting an idle GPU. A caller that runs on the CPU (the oracle on a host without CUDA) doesn't

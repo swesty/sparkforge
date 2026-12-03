@@ -107,18 +107,22 @@ Built so far:
     has one (a Hub id is resolved from its cache, as vLLM does). It must match before any prompt is sent,
     so a container mounting another revision, even at the host's path, can't stand in for it.
   - No command (`--vllm-command`, `--vllm-profile-command`, `--vllm-python`) may carry a credential:
-    an option named for one (`--api-key`, `--hf-token`) or a `NAME=value` whose name says token, key,
-    secret or password, alone or as an option's value (`--env=HF_TOKEN=...`), is refused before anything
-    runs, since other processes can read command lines. Credentials go through the environment, which
-    the server inherits (`docker run -e NAME` without a value). Each of the three also takes
-    `@<file>` holding its JSON, which keeps the template off the harness's own command line. When the
-    environment sets `VLLM_API_KEY`, every request to the server's API carries it as a bearer token;
-    it is never written anywhere.
+    an option named for one (`--api-key`, `--private-key`, `--hf-token`) or a `NAME=value` whose name
+    says token, key, secret or password (`PRIVATE_KEY=...`), alone or as an option's value
+    (`--env=HF_TOKEN=...`), is refused before anything runs, since other processes can read command
+    lines. Credentials go through the environment, which the server inherits (`docker run -e NAME`
+    without a value). Each of the three also takes `@<file>` holding its JSON, which keeps the template
+    off the harness's own command line.
+  - The harness never sends an API key. It can't tell what answers on the port until that answer is
+    checked, and a key sent first would go to whatever took the port. The server listens on loopback
+    only and needs none, so a `VLLM_API_KEY` in the environment the server inherits is refused before
+    anything runs, and a server that answers `/v1/models` with 401 stops the run.
   - Before any prompt goes to the port (`--vllm-port`, default 8000), the server answering there must be
     shown to be the one just started: the port must be free before the launch, and `{served_name}` is
     `--vllm-served-name` plus a suffix made for that launch, which `/v1/models` must list. So every
     command must pass `{served_name}` to vLLM. The GPU processes counted as the server's are the
-    command's process tree and the tree under the process whose arguments hold that name (`vllm serve`,
+    command's process tree and the tree under the process with an argument that is that name or ends in
+    `=<name>` (`vllm serve`,
     whose child is the engine, in a container too); any other GPU process that appears while vLLM
     starts, even in the same container, is waited for, not allowed. A process on the same host that can
     read the command line, take the port after the check and answer as vLLM would still get prompts: the
@@ -156,13 +160,17 @@ Built so far:
     be written, neither file changes), then the tokens (if they can't be, the previous summary is put
     back). The summary's `timed_sha256` names the tokens it goes with. While the two are being replaced,
     `.speedbar-publishing` sits in the judge directory; a run killed in between leaves it, and the oracle
-    refuses the `timed.json` beside it until a publication completes. A failed publication removes this
-    run's profile report. A "failed" result removes the earlier `timed.json`.
+    refuses the `timed.json` beside it until a publication completes; a later publication that fails
+    leaves it there too. A failed publication, including one whose locks can't be taken, removes this
+    run's profile report. A FIFO or anything else not a regular file at a log or lock path is refused
+    at once, without blocking on it. A "failed" result removes the earlier `timed.json`.
   - "Using the GPU" means appearing in `nvidia-smi --query-compute-apps`, which on the DGX Spark lists
     container processes by host PID: a serving lane holding the GPU counts even while idle. Without a
     working nvidia-smi nothing is measured (an idle GPU can't be shown); the oracle on the CPU doesn't
-    check the GPU. The harness
-    never stops another process; on spark-5 the `vllm_qwen38_next` lane has to be stopped by the operator
+    check the GPU. The listing is sampled: at the start and end of each measurement and every
+    `watch_poll_s` (5 s) between, so a job that starts and exits between two samples isn't seen.
+    `speedbar.json` says so in `gpu_idle` (`"evidence": "sampled"`, the source, the poll interval,
+    `"interval_level": false`). The harness never stops another process; on spark-5 the `vllm_qwen38_next` lane has to be stopped by the operator
     first.
   - The checkpoint identity is a SHA-256 over every byte of every shard (the top-level
     `.safetensors` files and every file the index names, subdirectories included) plus config.json and

@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -173,9 +174,11 @@ else:
 
 
 def authorized(handler):
-    """A server started with VLLM_API_KEY wants its bearer token on /v1 (vLLM leaves /health open)."""
-    key = Fake.cfg.get("api_key")
-    return not key or handler.headers.get("Authorization") == f"Bearer {key}"
+    """Records any Authorization header the harness sends; a server started with an API key wants one
+    on /v1 (vLLM leaves /health open), and the harness never has one."""
+    if handler.headers.get("Authorization") is not None:
+        Fake.cfg["auth_seen"].append(handler.path)
+    return not Fake.cfg.get("api_key")
 
 
 def free_port():
@@ -211,7 +214,8 @@ def env(tmp_path):
     ready = tmp_path / "ready"
     port = free_port()
     Fake.cfg = {"ready": ready, "root": None, "name": None, "mode": "ok", "bodies": [], "hits": 0, "resets": 0,
-                "on_request": None, "profile_calls": [], "metrics": True, "reset_status": 200, "api_key": None}
+                "on_request": None, "profile_calls": [], "metrics": True, "reset_status": 200, "api_key": None,
+                "auth_seen": []}
     stop = threading.Event()
     sup = threading.Thread(target=listen_while_serving, args=(port, ready, stop), daemon=True)
     sup.start()
@@ -918,15 +922,21 @@ def test_launch_processes_are_the_command_tree_and_the_tree_under_the_served_nam
                              stdout=subprocess.PIPE, text=True)
     other = subprocess.Popen([sys.executable, "-c", ENGINE, "sparkforge-speedbar-abc1234"], stdout=subprocess.PIPE,
                              text=True)
+    joined = subprocess.Popen([sys.executable, "-c", ENGINE, "--served-model-name=sparkforge-speedbar-abc123"],
+                              stdout=subprocess.PIPE, text=True)
+    longer = subprocess.Popen([sys.executable, "-c", ENGINE, "--served-model-name=sparkforge-speedbar-abc1234"],
+                              stdout=subprocess.PIPE, text=True)
+    procs = (tree, named, other, joined, longer)
+    kids = []
     try:
-        kids = [int(x.stdout.readline()) for x in (tree, named, other)]
+        kids = [int(x.stdout.readline()) for x in procs]
         got = speedbar.launch_processes(tree.pid, "sparkforge-speedbar-abc123")
-        assert {tree.pid, kids[0], named.pid, kids[1]} <= got
-        assert not {other.pid, kids[2], os.getpid()} & got  # a longer name isn't this one
+        assert {tree.pid, kids[0], named.pid, kids[1], joined.pid, kids[3]} <= got  # either way vLLM takes it
+        assert not {other.pid, kids[2], longer.pid, kids[4], os.getpid()} & got  # a longer name isn't this one
     finally:
         for k in kids:
             os.kill(k, 9)
-        for x in (tree, named, other):
+        for x in procs:
             x.kill()
             x.wait()
 
@@ -1082,15 +1092,30 @@ def test_a_launch_template_can_come_from_a_file_off_the_command_line(tmp_path):
     assert json_argv(f"@{f}") == ["vllm", "serve", "{checkpoint}"] and json_argv('["a"]') == ["a"]
 
 
-def test_a_server_that_wants_the_environments_api_key_gets_it_and_nothing_records_it(env, capsys):
-    Fake.cfg["api_key"] = SENTINEL
-    assert go(env)["kind"] == "failed"  # without the key: 401 on /v1/models, every attempt
+def test_an_api_key_in_the_servers_environment_is_refused_before_anything_runs(env, monkeypatch):
     env["s"].env = dict(os.environ, VLLM_API_KEY=SENTINEL)
-    bar = go(env)
-    assert bar["kind"] == "vllm" and bar["profile"]["capture_calls"] == [200, 200]
-    for f in [env["out"], *env["judge"].iterdir(), Path(bar["profile"]["path"])]:
-        assert SENTINEL not in f.read_text(errors="replace"), f
-    assert SENTINEL not in capsys.readouterr().err
+    with pytest.raises(Stop, match="unset VLLM_API_KEY") as e:
+        go(env)
+    assert SENTINEL not in str(e.value) and not env["ready"].exists() and not env["out"].exists()
+    env["s"].env = None  # the harness's own environment is what the server inherits then
+    monkeypatch.setenv("VLLM_API_KEY", SENTINEL)
+    with pytest.raises(Stop, match="unset VLLM_API_KEY"):
+        go(env)
+    assert not env["ready"].exists()
+
+
+def test_a_server_that_wants_a_key_stops_the_run_and_is_never_sent_one(env):
+    # Started with --api-key from somewhere the harness can't see (a container's own environment):
+    # the harness sends no key to whatever answers, and doesn't retry against it.
+    Fake.cfg["api_key"] = "configured-elsewhere"
+    with pytest.raises(Stop, match="wants an API key"):
+        go(env)
+    assert Fake.cfg["auth_seen"] == [] and Fake.cfg["bodies"] == []
+    assert len(diagnostics(env)["attempts"]) == 1 and not env["out"].exists()
+
+
+def test_no_request_ever_carries_an_authorization_header(env):
+    assert go(env)["kind"] == "vllm" and Fake.cfg["auth_seen"] == []
 
 
 def test_an_out_inside_the_judge_directory_is_refused(env, capsys):
@@ -1191,3 +1216,131 @@ def test_publication_takes_one_lock_per_file_even_when_the_lock_paths_coincide(e
     t.start()
     t.join(5)
     assert not t.is_alive()
+
+
+# --- codex-review cycle 1 after the budget reset on PR #102 --------------------------------------
+
+def test_a_failed_retry_after_an_interrupted_publication_keeps_the_mark(env, monkeypatch):
+    go(env)
+    marker = env["judge"] / timed_mod.PUBLISHING
+    env["s"].speed_bar = 30.0
+    real = speedbar.publish_text
+
+    def killed(path, text, **kw):
+        if Path(path).name == "timed.json":
+            raise KeyboardInterrupt
+        real(path, text, **kw)
+    monkeypatch.setattr(speedbar, "publish_text", killed)
+    with pytest.raises(KeyboardInterrupt):
+        go(env)
+    assert marker.exists()  # the summary is the new run's, timed.json the old one's
+
+    for fail in ("speedbar.json", "timed.json"):  # the retry fails before, then after, the summary
+        def failing(path, text, **kw):
+            if Path(path).name == fail:
+                raise OSError("disk full")
+            real(path, text, **kw)
+        monkeypatch.setattr(speedbar, "publish_text", failing)
+        with pytest.raises(OSError):
+            go(env)
+        assert marker.exists(), fail  # what's on disk still may not match, so the oracle must still refuse it
+    monkeypatch.undo()
+    go(env)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("fail", ["speedbar.json", "timed.json"])
+def test_a_failed_publication_with_no_mark_before_it_leaves_none(env, monkeypatch, fail):
+    go(env)
+    real = speedbar.publish_text
+
+    def failing(path, text, **kw):
+        if Path(path).name == fail:
+            raise OSError("disk full")
+        real(path, text, **kw)
+    monkeypatch.setattr(speedbar, "publish_text", failing)
+    with pytest.raises(OSError):
+        go(env)
+    assert not (env["judge"] / timed_mod.PUBLISHING).exists()  # the previous pair is untouched or back, and matches
+
+
+def test_a_lock_that_cant_be_opened_still_removes_this_runs_report(env):
+    ro = env["tmp"] / "ro"
+    ro.mkdir()
+    env["out"] = ro / "speedbar.json"
+    ro.chmod(0o500)  # the summary's lock beside it can't be created
+    try:
+        with pytest.raises(OSError):
+            go(env)
+    finally:
+        ro.chmod(0o700)
+    assert reports(env) == [] and not env["out"].exists()
+
+
+def _within(seconds, fn):
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as e:  # noqa: BLE001 - handed back to the test
+            box["error"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(seconds)
+    assert not t.is_alive(), "blocked"
+    return box
+
+
+def test_a_fifo_at_a_server_log_path_is_refused_without_blocking(env):
+    env["judge"].mkdir(mode=0o700)
+    fifo = env["judge"] / "vllm-attempt1.log"
+    os.mkfifo(fifo, 0o600)
+    box = _within(10, lambda: go(env))
+    assert isinstance(box.get("error"), OSError) and "isn't a regular file" in str(box["error"])
+    assert stat.S_ISFIFO(os.lstat(fifo).st_mode) and not env["ready"].exists()
+
+
+def test_a_fifo_at_a_lock_path_is_refused_without_blocking(env):
+    bar, text = speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=texts(4), fixed=FIXED,
+                             judge_out=env["judge"], profile=None)
+    fifo = env["judge"] / ".timed.json.lock"
+    os.mkfifo(fifo, 0o600)
+    box = _within(10, lambda: speedbar.publish(env["out"], env["judge"], bar, text))
+    assert isinstance(box.get("error"), OSError) and "isn't a regular file" in str(box["error"])
+    assert stat.S_ISFIFO(os.lstat(fifo).st_mode) and not env["out"].exists()
+
+
+def test_a_private_key_in_an_option_value_from_a_template_file_is_refused(env, capsys):
+    cmd = ["docker", "run", f"--env=PRIVATE_KEY={SENTINEL}", "img", "vllm", "serve", "{checkpoint}", "{served_name}"]
+    f = env["tmp"] / "cmd.json"
+    f.write_text(json.dumps(cmd))
+    with pytest.raises(SystemExit) as e:
+        cli(env, "--vllm-command", f"@{f}", "--no-profile")
+    err = capsys.readouterr()
+    assert e.value.code == 2 and "carries a credential" in err.err and SENTINEL not in err.err + err.out
+    assert not env["judge"].exists() and not env["ready"].exists()
+    for bad in (["SIGNING_KEY=x"], ["--private-key", "x"], ["--auth-key=x"], ["-e", "DEPLOY_KEYS=x"]):
+        assert speedbar.secret_args(bad), bad
+    # Inherited by name, and options naming key files, are fine.
+    assert speedbar.secret_args(["-e", "PRIVATE_KEY", "--ssl-keyfile", "k", "--key-file=k"]) == []
+
+
+def test_idleness_between_polls_is_recorded_as_sampled(env):
+    stranger = subprocess.Popen(SLEEP)
+    env["s"].watch_poll_s = 30.0  # no sample lands inside a request, only at its start and end
+    try:
+        def flickers(body):  # a GPU job starts and exits while one timed prefix decodes
+            if is_timed(body):
+                env["gpu"]["procs"] = [GpuProcess(stranger.pid, "python3", 300)]
+                time.sleep(0.05)
+                env["gpu"]["procs"] = []
+        Fake.cfg["on_request"] = flickers
+        bar = go(env)
+    finally:
+        stranger.kill()
+        stranger.wait()
+    assert bar["kind"] == "vllm"  # what the samples can't see is accepted, and said to be sampled:
+    assert bar["gpu_idle"] == {"evidence": "sampled", "source": "nvidia-smi --query-compute-apps", "poll_s": 30.0,
+                               "interval_level": False}
+    assert json.loads(env["out"].read_text())["gpu_idle"]["evidence"] == "sampled"

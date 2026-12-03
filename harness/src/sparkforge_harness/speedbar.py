@@ -76,7 +76,7 @@ from . import timed as timed_mod
 from .files import publish_text
 from .provenance import checkpoint_identity
 from .vllm_server import (DEFAULT_COMMAND, DEFAULT_PROFILE_COMMAND, SERVED_NAME, Failure, RegistryError, Server,
-                          ServerFailed, auth_headers, counter, fill, http_post, launch_processes, listening, registry,
+                          ServerFailed, counter, fill, http_post, launch_processes, listening, registry,
                           secret_args, served_identity)
 
 FORMAT = "sparkforge-speedbar/2"
@@ -215,6 +215,10 @@ def local_gpu() -> str | None:
     return ", ".join(names) if r.returncode == 0 and names else None
 
 
+class Unauthorized(ValueError):
+    """The server wants an API key: the harness never sends one (see `run`)."""
+
+
 def served_root(url: str, model: str, timeout: float = 30, headers: dict | None = None) -> str:
     """The `root` vLLM's /v1/models gives for `model`: the path it loaded."""
     u = urlparse(url)
@@ -223,6 +227,8 @@ def served_root(url: str, model: str, timeout: float = 30, headers: dict | None 
         conn.request("GET", "/v1/models", headers=headers or {})
         resp = conn.getresponse()
         body = resp.read()
+        if resp.status == 401:
+            raise Unauthorized("/v1/models answered HTTP 401")
         if resp.status != 200:
             raise ValueError(f"/v1/models answered HTTP {resp.status}")
     finally:
@@ -292,11 +298,6 @@ def _request_error(e: Exception) -> dict:
     return {"error": f"the request failed ({type(e).__name__})", "detail": str(e)}
 
 
-def _auth(s: Settings) -> dict:
-    """The bearer header for a server the environment gives VLLM_API_KEY (never logged or published)."""
-    return auth_headers(s.env)
-
-
 def _gpu_processes(s: Settings) -> list:
     return (s.gpu_query or gpu_mod.compute_processes)()
 
@@ -332,7 +333,11 @@ def _launch(template: list[str], ckpt: Path, identity: str, s: Settings, log: Pa
         except ServerFailed as e:
             raise _Attempt(e.summary, e.detail) from e
         try:
-            root = served_root(url, name, headers=_auth(s))
+            root = served_root(url, name)
+        except Unauthorized as e:
+            raise Stop("the server on the port wants an API key (VLLM_API_KEY or --api-key); the harness never sends "
+                       "one, since it can't tell what answers on the port before sending it. The speed bar's server "
+                       "listens on loopback only, so start it without a key") from e
         except REQUEST_ERRORS as e:
             raise _Attempt(f"what answers on 127.0.0.1:{s.port} doesn't serve this launch's model name, so it isn't "
                            "shown to be the server this harness started (the command must pass {served_name} to vLLM)",
@@ -388,17 +393,17 @@ def _measure_one(url: str, name: str, s: Settings, prefix: list[int], allowed: s
     cleared = True  # the first run's prefix is fresh: no other prompt shares a cache block with it
     for _ in range(s.overlap_retries + 1):
         gpu_mod.wait_idle(allowed, timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
-        hits0 = counter(s.port, "vllm:prefix_cache_hits_total", headers=_auth(s))
+        hits0 = counter(s.port, "vllm:prefix_cache_hits_total")
         with gpu_mod.Watch(allowed, poll_s=s.watch_poll_s, query=s.gpu_query) as w:
             try:
-                r = complete(url, name, prefix, s.steps + 1, headers=_auth(s))
+                r = complete(url, name, prefix, s.steps + 1)
             except REQUEST_ERRORS as e:
                 r = _request_error(e)
         if "error" in r:
             raise _Attempt(f"vLLM gave no valid measurement: {r['error']}", r.get("detail", ""))
         if not server.alive():
             raise _Attempt("the vLLM server exited during the measurement")
-        hits1 = counter(s.port, "vllm:prefix_cache_hits_total", headers=_auth(s))
+        hits1 = counter(s.port, "vllm:prefix_cache_hits_total")
         if w.clean:
             if hits0 is not None and hits1 is not None:
                 if hits1 > hits0:
@@ -412,7 +417,7 @@ def _measure_one(url: str, name: str, s: Settings, prefix: list[int], allowed: s
         discarded.append(w.why())
         _say(f"discarded a measurement: {w.why()}; retrying")
         try:
-            cleared = http_post(s.port, "/reset_prefix_cache", headers=_auth(s)) == 200
+            cleared = http_post(s.port, "/reset_prefix_cache") == 200
         except (OSError, http.client.HTTPException):
             cleared = False
     raise Stop(f"every one of {s.overlap_retries + 1} measurements was overlapped by another GPU process "
@@ -428,7 +433,7 @@ def _vllm_attempt(ckpt: Path, identity: str, s: Settings, seqs: list[dict], warm
         allowed = _attribute(server, name, s)
         for ctx in s.contexts:
             try:
-                r = complete(url, name, context_prompt(warm, ctx), min(WARMUP_STEPS, s.steps + 1), headers=_auth(s))
+                r = complete(url, name, context_prompt(warm, ctx), min(WARMUP_STEPS, s.steps + 1))
             except REQUEST_ERRORS as e:
                 r = _request_error(e)
             if "error" in r:
@@ -469,16 +474,16 @@ def _profile(ckpt: Path, identity: str, s: Settings, seq: dict, warm: list[int],
         # The same ownership and overlap checks as the timed runs: a trace taken while another GPU job
         # ran would show its stalls.
         allowed = _attribute(server, name, s)
-        r = complete(url, name, context_prompt(warm, seq["ctx"]), s.steps + 1, headers=_auth(s))
+        r = complete(url, name, context_prompt(warm, seq["ctx"]), s.steps + 1)
         if "error" not in r:
             gpu_mod.wait_idle(allowed, timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
             # A profiler started with a capture range (nsys --capture-range=cudaProfilerApi and vLLM's
             # --profiler-config) records only between these two calls; one profiling the whole server
             # ignores them, and a server without the endpoints answers 404, which is fine too.
             with gpu_mod.Watch(allowed, poll_s=s.watch_poll_s, query=s.gpu_query) as w:
-                capture = _profile_call(s.port, "/start_profile", _auth(s))
-                r = complete(url, name, seq["prefix"], s.steps + 1, headers=_auth(s))
-                capture = [capture, _profile_call(s.port, "/stop_profile", _auth(s))]
+                capture = _profile_call(s.port, "/start_profile")
+                r = complete(url, name, seq["prefix"], s.steps + 1)
+                capture = [capture, _profile_call(s.port, "/stop_profile")]
             if not w.clean:
                 overlap = w.why()
     except REQUEST_ERRORS as e:
@@ -554,6 +559,10 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
             raise Stop(f"{flag} carries a credential on its command line ({len(bad)} argument(s), such as an option "
                        "named for a token or key), which other processes on the host can read; pass it through the "
                        "environment instead, which the server inherits (docker: -e NAME without a value)")
+    if (os.environ if s.env is None else s.env).get("VLLM_API_KEY"):
+        raise Stop("VLLM_API_KEY is set in the environment the server would inherit, so vLLM would want it on every "
+                   "request; the harness never sends a key, because it can't tell what answers on the port before "
+                   "sending it. The server listens on loopback only: unset VLLM_API_KEY")
     for flag, template in (("--vllm-command", s.command), ("--vllm-profile-command", s.profile_command)):
         if template is not None and not _uses_served_name(template):
             raise Stop(f"{flag} must pass {{served_name}} to vLLM (--served-model-name {{served_name}}): it is how the "
@@ -579,6 +588,11 @@ def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judg
     warm = [t for f in fixed for t in f]
     bar = {"format": FORMAT, "gpu": local_gpu(), "checkpoint_identity": identity, "architectures": archs,
            "steps": s.steps, "reps": s.reps, "contexts": [], "profile": None, "planner_ceiling": None,
+           # What "the GPU was otherwise idle" rests on: nvidia-smi's process listing sampled at the start,
+           # every poll_s and at the end of each measurement. A job that starts and exits between two
+           # samples isn't seen, so this is sampled idleness, not interval-level evidence.
+           "gpu_idle": {"evidence": "sampled", "source": "nvidia-smi --query-compute-apps",
+                        "poll_s": s.watch_poll_s, "interval_level": False},
            "vllm": {"command_sha256": hashlib.sha256(json.dumps(s.command).encode()).hexdigest(),
                     "attempts": [], "failure": None}}
 
@@ -684,8 +698,11 @@ def _locked(*paths: Path):
             if key in seen:  # one flock per file: a second descriptor on the same file would wait forever
                 continue
             seen.add(key)
-            fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            # Non-blocking, so a FIFO at the path can't hang the open; it is refused just below.
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), 0o600)
             stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"{path} isn't a regular file; remove it first")
             fcntl.flock(fd, fcntl.LOCK_EX)
         yield
 
@@ -702,16 +719,17 @@ def publish(out: Path, judge_out: Path, bar: dict, timed_text: str | None) -> No
     published summary names) is removed. Raises OSError."""
     out, judge_out = Path(out), Path(judge_out)
     timed_path = judge_out / "timed.json"
-    prepare_judge(judge_out)
     report = Path(bar["profile"]["path"]) if isinstance(bar.get("profile"), dict) and "path" in bar["profile"] else None
-    with _locked(out.with_name(f".{out.name}.lock"), judge_out / ".timed.json.lock"):
-        try:
+    try:
+        prepare_judge(judge_out)
+        with _locked(out.with_name(f".{out.name}.lock"), judge_out / ".timed.json.lock"):
             _publish(out, judge_out, timed_path, bar, timed_text)
-        except OSError:
-            # This run's report has a path of its own that no published summary names; don't leave it.
-            if report is not None:
-                report.unlink(missing_ok=True)
-            raise
+    except OSError:
+        # This run's report has a path of its own that no published summary names; don't leave it,
+        # whether the judge directory, the locks, the summary or the tokens failed.
+        if report is not None:
+            report.unlink(missing_ok=True)
+        raise
 
 
 def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text: str | None) -> None:
@@ -723,11 +741,15 @@ def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text
     # the oracle refuses a timed.json beside it (timed.PUBLISHING).
     marker = judge_out / timed_mod.PUBLISHING
     _replaceable(marker)
+    # A marker already there means an earlier publication was stopped halfway, so the files on disk
+    # may not match: it stays until this publication completes, whatever fails before then.
+    interrupted = marker.exists()
     publish_text(marker, json.dumps({"timed_sha256": bar.get("timed_sha256")}) + "\n", mode=0o600)
     try:
         publish_text(out, json.dumps(bar, indent=2, allow_nan=False) + "\n")
     except OSError:
-        marker.unlink()  # nothing was replaced
+        if not interrupted:
+            marker.unlink()  # nothing was replaced, and what was there matched
         raise
     try:
         if timed_text is None:
@@ -743,6 +765,7 @@ def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text
         except OSError as e2:  # the marker stays: the pair isn't coherent
             raise OSError(f"couldn't write {timed_path} ({e}), and then couldn't restore {out} ({e2}); remove both "
                           "before using either") from e
-        marker.unlink()  # the previous pair is back as it was
+        if not interrupted:
+            marker.unlink()  # the previous pair, which matched, is back as it was
         raise OSError(f"couldn't write {timed_path} ({e}); {out} is as it was") from e
     marker.unlink()
