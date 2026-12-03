@@ -366,7 +366,10 @@ mod at {
     /// A candidate it created but could not check (for example, ENAMETOOLONG looking up an
     /// over-long `name`) is removed before the error is returned, if the entry is still that file.
     /// Removal is best effort, as in [`super::write_atomic`]'s cleanup: a failed unlink is not
-    /// reported, since it needs the directory to lose write access during the call.
+    /// reported, since it needs the directory to lose write access during the call; if fstat on
+    /// the new descriptor fails, the file stays, since it cannot be identified; and a replacement
+    /// renamed in between the identity check and the unlink would be removed, since POSIX has no
+    /// identity-checked unlink (out of scope: every Spark runs as one account).
     pub fn stage(dir: &File, name: &CStr, mut next: impl FnMut() -> u64) -> io::Result<(File, CString)> {
         use std::os::unix::fs::MetadataExt;
         for _ in 0..64 {
@@ -383,15 +386,9 @@ mod at {
             let f = unsafe { File::from_raw_fd(fd) };
             // The file exists from here on, so an error before it is handed back removes it, but
             // only while the entry is still this file: another process may have replaced it.
-            let m = match f.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    // Without its identity the file can only be removed by name; it was created
-                    // an instant ago.
-                    unlink(dir, &c);
-                    return Err(e);
-                }
-            };
+            // Without the file's identity it cannot be told apart from a replacement, so a failed
+            // fstat returns without removing it.
+            let m = f.metadata()?;
             let me = (m.dev(), m.ino());
             match stat(dir, name, false) {
                 Ok(Some(st)) if st.id == me => unlink(dir, &c),
