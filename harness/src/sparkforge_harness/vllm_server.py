@@ -102,18 +102,22 @@ def _names_secret(name: str) -> bool:
 
 def secret_args(argv: list[str]) -> list[str]:
     """The arguments of `argv` that carry a credential, or name an option that takes one: an option
-    such as --api-key or --hf-token (with or without =value), or a NAME=value assignment (`docker run
-    -e HF_TOKEN=...`, `env TOKEN=...`) whose name says credential. `-e HF_TOKEN` without a value,
-    which passes the variable through from the environment, is fine."""
+    such as --api-key or --hf-token (with or without =value), or a NAME=value assignment whose name
+    says credential, alone (`docker run -e HF_TOKEN=...`, `env TOKEN=...`) or as an option's value
+    (`--env=HF_TOKEN=...`). `-e HF_TOKEN` without a value, which passes the variable through from the
+    environment, is fine."""
+    def assigns_secret(text: str) -> bool:
+        name = text.split("=", 1)[0]
+        return "=" in text and bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)) and _names_secret(name)
+
     out = []
     for arg in argv:
         if arg.startswith("-"):
-            if _names_secret(arg.lstrip("-").split("=", 1)[0]):
+            option, _, value = arg.lstrip("-").partition("=")
+            if _names_secret(option) or assigns_secret(value):  # --hf-token=..., --env=HF_TOKEN=...
                 out.append(arg)
-        elif "=" in arg:
-            name = arg.split("=", 1)[0]
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) and _names_secret(name):
-                out.append(arg)
+        elif assigns_secret(arg):
+            out.append(arg)
     return out
 
 
@@ -201,20 +205,27 @@ def launch_processes(root: int, name: str) -> set[int]:
     return out
 
 
-def http_get(port: int, path: str, timeout: float = 10) -> tuple[int, bytes]:
+def auth_headers(env: dict | None) -> dict:
+    """The bearer header for a server that requires `VLLM_API_KEY`, which it inherits from `env` (the
+    environment the server starts with); empty when none is set. vLLM leaves /health open."""
+    key = (os.environ if env is None else env).get("VLLM_API_KEY")
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def http_get(port: int, path: str, timeout: float = 10, headers: dict | None = None) -> tuple[int, bytes]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        conn.request("GET", path)
+        conn.request("GET", path, headers=headers or {})
         resp = conn.getresponse()
         return resp.status, resp.read()
     finally:
         conn.close()
 
 
-def http_post(port: int, path: str, timeout: float = 60) -> int:
+def http_post(port: int, path: str, timeout: float = 60, headers: dict | None = None) -> int:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        conn.request("POST", path, body=b"")
+        conn.request("POST", path, body=b"", headers=headers or {})
         resp = conn.getresponse()
         resp.read()
         return resp.status
@@ -222,10 +233,10 @@ def http_post(port: int, path: str, timeout: float = 60) -> int:
         conn.close()
 
 
-def counter(port: int, name: str) -> float | None:
+def counter(port: int, name: str, headers: dict | None = None) -> float | None:
     """The sum of a Prometheus counter's samples on /metrics, or None when the server has none."""
     try:
-        status, body = http_get(port, "/metrics")
+        status, body = http_get(port, "/metrics", headers=headers)
     except (OSError, http.client.HTTPException):
         return None
     if status != 200:

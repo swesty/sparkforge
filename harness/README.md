@@ -101,14 +101,19 @@ Built so far:
     sequence, prefix caching off, max model length the longest context + steps + 1), checks that the
     server reports this checkpoint's path (or `--vllm-root`), warms it up on the fixed prompts at each
     context and decodes each timed sequence once: greedy, `logprobs` 1, steps + 1 tokens. The checkpoint
-    path is resolved once, launched by that path, and hashed again before anything is published. When
-    the server sees it at `--vllm-root` (in a container), the checkpoint at that path is hashed through
-    `--vllm-python`, which must see the server's filesystem (a Hub id is resolved from its cache, as vLLM
-    does), and must match before any prompt is sent, so a stale mount can't stand in for it.
+    path is resolved once, launched by that path, and hashed again before anything is published. Each
+    launch also hashes the checkpoint at the root the server reports (its own path, or `--vllm-root`)
+    through `--vllm-python`, which must therefore see the server's filesystem, in its container when it
+    has one (a Hub id is resolved from its cache, as vLLM does). It must match before any prompt is sent,
+    so a container mounting another revision, even at the host's path, can't stand in for it.
   - No command (`--vllm-command`, `--vllm-profile-command`, `--vllm-python`) may carry a credential:
     an option named for one (`--api-key`, `--hf-token`) or a `NAME=value` whose name says token, key,
-    secret or password is refused, since other processes can read command lines. Credentials go through
-    the environment, which the server inherits (`docker run -e NAME` without a value).
+    secret or password, alone or as an option's value (`--env=HF_TOKEN=...`), is refused before anything
+    runs, since other processes can read command lines. Credentials go through the environment, which
+    the server inherits (`docker run -e NAME` without a value). Each of the three also takes
+    `@<file>` holding its JSON, which keeps the template off the harness's own command line. When the
+    environment sets `VLLM_API_KEY`, every request to the server's API carries it as a bearer token;
+    it is never written anywhere.
   - Before any prompt goes to the port (`--vllm-port`, default 8000), the server answering there must be
     shown to be the one just started: the port must be free before the launch, and `{served_name}` is
     `--vllm-served-name` plus a suffix made for that launch, which `/v1/models` must list. So every
@@ -127,8 +132,10 @@ Built so far:
     default is `nsys profile` around the default command, so a custom `--vllm-command` needs its own, or
     `--no-profile`). Each report gets a path of its own, `<--profile-out>.<UTC time>-<random>.nsys-rep`
     (`--profile-out` defaults to beside `--out`), so no run replaces a report an earlier
-    `speedbar.json` names with its sha256. A failed start or measurement is retried `--vllm-retries`
-    times (default 2).
+    `speedbar.json` names with its sha256. The profiled request gets the same ownership check and GPU
+    watch as the timed ones, and an overlapped report is discarded. A failed start or measurement is
+    retried `--vllm-retries` times (default 2). Only stream events that carry a token mark a time, so a
+    text-only flush after the last token doesn't lengthen the bar.
   - The bar: vLLM's times when it measured and no `--speed-bar` is given; the given tok/s otherwise,
     whatever vLLM supports; none when vLLM doesn't implement the model or `--speed-bar none`. The
     planner's ceiling is never the bar. The timed steps consume vLLM's tokens when vLLM supplies the bar,
@@ -142,12 +149,15 @@ Built so far:
     may carry credentials, and every failure's detail (log tails, what a server answered). It must be a
     different directory from the oracle's `--judge-out`, which the oracle replaces as a whole.
     `speedbar.json` holds no token, no command and no log text, only summaries the harness wrote, and
-    may not be the `--timed-prompts` file (directly or through a link).
+    may not be the `--timed-prompts` file (directly or through a link) or inside `--judge-out`. A link or
+    anything but a regular file at a judge output path is refused, never followed.
   - `speedbar.json` and `timed.json` are published as one generation, under locks beside the summary
     and in the judge directory so concurrent runs can't interleave them: the summary first (if it can't
     be written, neither file changes), then the tokens (if they can't be, the previous summary is put
-    back). The summary's `timed_sha256` names the tokens it goes with. A "failed" result removes the
-    earlier `timed.json`.
+    back). The summary's `timed_sha256` names the tokens it goes with. While the two are being replaced,
+    `.speedbar-publishing` sits in the judge directory; a run killed in between leaves it, and the oracle
+    refuses the `timed.json` beside it until a publication completes. A failed publication removes this
+    run's profile report. A "failed" result removes the earlier `timed.json`.
   - "Using the GPU" means appearing in `nvidia-smi --query-compute-apps`, which on the DGX Spark lists
     container processes by host PID: a serving lane holding the GPU counts even while idle. Without a
     working nvidia-smi nothing is measured (an idle GPU can't be shown); the oracle on the CPU doesn't

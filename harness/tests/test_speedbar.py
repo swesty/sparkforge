@@ -108,6 +108,8 @@ class Fake(BaseHTTPRequestHandler):
         m = marker(c["ready"]) or {}
         if self.path == "/health":
             self.send(200 if m else 503)
+        elif self.path.startswith("/v1/") and not authorized(self):
+            self.send(401)
         elif self.path == "/v1/models":
             name = c["name"] or m.get("name")
             self.send(200, json.dumps({"data": [{"id": name, "root": c["root"] or m.get("ckpt")}]}).encode())
@@ -127,6 +129,9 @@ class Fake(BaseHTTPRequestHandler):
         if self.path == "/reset_prefix_cache":
             c["resets"] += 1
             self.send(c["reset_status"])
+            return
+        if not authorized(self):
+            self.send(401)
             return
         body = json.loads(raw)
         c["bodies"].append(body)
@@ -157,12 +162,20 @@ class Fake(BaseHTTPRequestHandler):
 FAKE_PYTHON = """import json, sys
 i = sys.argv.index('-c')
 code = sys.argv[i + 1]
+view = sys.argv[sys.argv.index('--view') + 1] if '--view' in sys.argv[:i] else None
 if 'get_supported_archs' in code:
     print('SPARKFORGE-REGISTRY ' + json.dumps({'version': 'fake-0.1', 'archs': json.loads(sys.argv[1])}))
 else:
-    sys.argv = ['-c'] + sys.argv[i + 2:]
+    # --view <dir>: this Python's filesystem (a container's) has <dir> mounted at every root it is asked about
+    sys.argv = ['-c'] + ([view] if view else sys.argv[i + 2:])
     exec(compile(code, '<string>', 'exec'), {'__name__': '__main__'})
 """
+
+
+def authorized(handler):
+    """A server started with VLLM_API_KEY wants its bearer token on /v1 (vLLM leaves /health open)."""
+    key = Fake.cfg.get("api_key")
+    return not key or handler.headers.get("Authorization") == f"Bearer {key}"
 
 
 def free_port():
@@ -198,7 +211,7 @@ def env(tmp_path):
     ready = tmp_path / "ready"
     port = free_port()
     Fake.cfg = {"ready": ready, "root": None, "name": None, "mode": "ok", "bodies": [], "hits": 0, "resets": 0,
-                "on_request": None, "profile_calls": [], "metrics": True, "reset_status": 200}
+                "on_request": None, "profile_calls": [], "metrics": True, "reset_status": 200, "api_key": None}
     stop = threading.Event()
     sup = threading.Thread(target=listen_while_serving, args=(port, ready, stop), daemon=True)
     sup.start()
@@ -755,10 +768,10 @@ def test_a_summary_that_cant_be_written_leaves_the_previous_pair(env, monkeypatc
     env["s"].speed_bar = 30.0  # a new result with other tokens
     real = speedbar.publish_text
 
-    def full_disk(path, text):
+    def full_disk(path, text, **kw):
         if Path(path) == env["out"]:
             raise OSError(28, "No space left on device")
-        real(path, text)
+        real(path, text, **kw)
     monkeypatch.setattr(speedbar, "publish_text", full_disk)
     with pytest.raises(OSError, match="No space"):
         go(env)
@@ -771,10 +784,10 @@ def test_tokens_that_cant_be_written_put_the_previous_summary_back(env, monkeypa
     env["s"].speed_bar = 30.0
     real = speedbar.publish_text
 
-    def full_disk(path, text):
+    def full_disk(path, text, **kw):
         if Path(path).name == "timed.json":
             raise OSError(28, "No space left on device")
-        real(path, text)
+        real(path, text, **kw)
     monkeypatch.setattr(speedbar, "publish_text", full_disk)
     with pytest.raises(OSError, match="is as it was"):
         go(env)
@@ -948,7 +961,8 @@ def test_a_checkpoint_that_changes_while_it_is_measured_publishes_nothing(env):
             w = env["ckpt"] / "model.safetensors"
             w.write_bytes(w.read_bytes()[:-1] + b"\x07")
     Fake.cfg["on_request"] = rewrite
-    with pytest.raises(Stop, match="changed while the speed bar ran"):
+    # The next launch's check of what the server sees, or the final check, catches it.
+    with pytest.raises(Stop, match="changed while the speed bar ran|sees another checkpoint"):
         go(env)
     assert not env["out"].exists() and not (env["judge"] / "timed.json").exists()
 
@@ -974,8 +988,8 @@ def test_concurrent_publications_leave_a_matching_pair(env, monkeypatch):
     real = speedbar.publish_text
     a_wrote_summary = threading.Event()
 
-    def slow(path, text):
-        real(path, text)
+    def slow(path, text, **kw):
+        real(path, text, **kw)
         if Path(path) == env["out"] and json.loads(text)["timed_sha256"] == bar_a["timed_sha256"]:
             a_wrote_summary.set()
             time.sleep(0.3)  # run B tries to publish here, between A's summary and A's tokens
@@ -994,16 +1008,17 @@ def test_a_failed_publication_after_a_profile_leaves_the_previous_report_matchin
     old = Path(first["profile"]["path"])
     real = speedbar.publish_text
 
-    def full_disk(path, text):
+    def full_disk(path, text, **kw):
         if Path(path) == env["out"]:
             raise OSError(28, "No space left on device")
-        real(path, text)
+        real(path, text, **kw)
     monkeypatch.setattr(speedbar, "publish_text", full_disk)
     with pytest.raises(OSError):
         go(env)
     kept = json.loads(env["out"].read_text())["profile"]
     assert kept["path"] == str(old)
     assert hashlib.sha256(old.read_bytes()).hexdigest() == kept["sha256"]
+    assert reports(env) == [old.name]  # the failed run's own report, which nothing names, is gone
 
 
 def cli(e, *extra):
@@ -1034,3 +1049,145 @@ def test_an_out_path_that_is_the_timed_prompts_is_refused(env, capsys, via_link)
     env["out"] = out
     assert cli(env, "--no-profile") == 2
     assert "would overwrite" in capsys.readouterr().err and prompts.read_bytes() == before
+
+
+# --- codex-review cycle 3 on PR #102 -------------------------------------------------------------
+
+def test_a_container_with_another_revision_at_the_hosts_own_path_gets_no_prompt(env):
+    # The server reports the host's path, but its filesystem (a container's) has other weights there.
+    view = env["tmp"] / "container-fs"
+    shutil.copytree(env["ckpt"], view)
+    w = view / "model.safetensors"
+    w.write_bytes(w.read_bytes()[:-1] + b"\x09")
+    env["s"].python = env["s"].python + ["--view", str(view)]
+    with pytest.raises(Stop, match="sees another checkpoint at .*ckpt"):
+        go(env)
+    assert Fake.cfg["bodies"] == [] and not env["out"].exists()
+
+
+def test_a_credential_in_an_option_value_is_refused_by_the_cli_before_anything_runs(env, capsys):
+    cmd = ["docker", "run", f"--env=HF_TOKEN={SENTINEL}", "img", "vllm", "serve", "{checkpoint}", "{served_name}"]
+    assert speedbar.secret_args(cmd) == [f"--env=HF_TOKEN={SENTINEL}"]
+    with pytest.raises(SystemExit) as e:
+        cli(env, "--vllm-command", json.dumps(cmd), "--no-profile")
+    err = capsys.readouterr()
+    assert e.value.code == 2 and "carries a credential" in err.err and SENTINEL not in err.err + err.out
+    assert not env["judge"].exists() and not env["ready"].exists()
+
+
+def test_a_launch_template_can_come_from_a_file_off_the_command_line(tmp_path):
+    from sparkforge_harness.__main__ import json_argv
+    f = tmp_path / "cmd.json"
+    f.write_text(json.dumps(["vllm", "serve", "{checkpoint}"]))
+    assert json_argv(f"@{f}") == ["vllm", "serve", "{checkpoint}"] and json_argv('["a"]') == ["a"]
+
+
+def test_a_server_that_wants_the_environments_api_key_gets_it_and_nothing_records_it(env, capsys):
+    Fake.cfg["api_key"] = SENTINEL
+    assert go(env)["kind"] == "failed"  # without the key: 401 on /v1/models, every attempt
+    env["s"].env = dict(os.environ, VLLM_API_KEY=SENTINEL)
+    bar = go(env)
+    assert bar["kind"] == "vllm" and bar["profile"]["capture_calls"] == [200, 200]
+    for f in [env["out"], *env["judge"].iterdir(), Path(bar["profile"]["path"])]:
+        assert SENTINEL not in f.read_text(errors="replace"), f
+    assert SENTINEL not in capsys.readouterr().err
+
+
+def test_an_out_inside_the_judge_directory_is_refused(env, capsys):
+    env["out"] = env["judge"] / "timed.json"
+    with pytest.raises(SystemExit) as e:
+        cli(env, "--no-profile")
+    assert e.value.code == 2 and "--out must be outside --judge-out" in capsys.readouterr().err
+    assert not env["ready"].exists()
+
+
+def test_a_publication_killed_between_the_files_leaves_a_mark_the_oracle_honours(env, monkeypatch):
+    go(env)
+    marker = env["judge"] / timed_mod.PUBLISHING
+    assert not marker.exists()
+    env["s"].speed_bar = 30.0
+    real = speedbar.publish_text
+
+    def killed(path, text, **kw):
+        if Path(path).name == "timed.json":
+            raise KeyboardInterrupt  # stands in for a kill between the two replacements
+        real(path, text, **kw)
+    monkeypatch.setattr(speedbar, "publish_text", killed)
+    with pytest.raises(KeyboardInterrupt):
+        go(env)
+    assert marker.exists()
+    monkeypatch.undo()
+    go(env)  # a completed publication clears it
+    assert not marker.exists()
+
+
+def test_a_profiled_run_another_gpu_process_overlaps_keeps_no_report(env):
+    stranger = subprocess.Popen(SLEEP)
+    try:
+        seen = {"timed": 0}
+
+        def arrives(body):
+            if is_timed(body):
+                seen["timed"] += 1
+                if seen["timed"] == 5:  # the profiled sequence, after the four measured ones
+                    env["gpu"]["procs"] = [GpuProcess(stranger.pid, "python3", 300)]
+                    time.sleep(0.1)
+        Fake.cfg["on_request"] = arrives
+        bar = go(env)
+        assert bar["kind"] == "vllm" and "overlapped" in bar["profile"]["error"]
+        assert reports(env) == [] and stranger.poll() is None
+    finally:
+        stranger.kill()
+        stranger.wait()
+
+
+def test_a_link_at_a_judge_output_path_is_refused_and_its_target_left_alone(env):
+    env["judge"].mkdir(mode=0o700)
+    target = env["tmp"] / "service-config.json"
+    target.write_text("shared")
+    target.chmod(0o640)
+    (env["judge"] / "speedbar-diagnostics.json").symlink_to(target)
+    with pytest.raises(OSError, match="isn't a regular file"):
+        go(env)
+    assert target.read_text() == "shared" and oct(target.stat().st_mode & 0o777) == "0o640"
+
+
+class LateFlush(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.end_headers()
+        for i in (1, 2, 3):
+            ch = {"text": "x", "token_ids": [i], "logprobs": {"token_logprobs": [-1.0]}}
+            self.wfile.write(f"data: {json.dumps({'choices': [ch]})}\n\n".encode())
+            self.wfile.flush()
+            time.sleep(0.02)
+        time.sleep(0.4)  # then a text-only flush with no token
+        ch = {"text": "!", "token_ids": [], "logprobs": {"token_logprobs": []}}
+        self.wfile.write(f"data: {json.dumps({'choices': [ch]})}\n\n".encode())
+        self.wfile.write(f"data: {json.dumps({'usage': {'completion_tokens': 3}})}\n\ndata: [DONE]\n\n".encode())
+        self.close_connection = True
+
+    def log_message(self, *a):
+        pass
+
+
+def test_a_text_only_flush_after_the_last_token_isnt_timed():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), LateFlush)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    try:
+        r = complete(f"http://127.0.0.1:{srv.server_address[1]}", "m", [1, 2], 3)
+    finally:
+        srv.shutdown()
+    assert r["tokens"] == [1, 2, 3] and len(r["chunk_times_s"]) == 3 and r["e2e_s"] < 0.3
+
+
+def test_publication_takes_one_lock_per_file_even_when_the_lock_paths_coincide(env):
+    # The CLI refuses an --out inside --judge-out; publish itself still mustn't wait forever on a
+    # second flock of the same lock file.
+    bar, text = speedbar.run(env["ckpt"], env["s"], tokenizer=Tok(), timed_texts=texts(4), fixed=FIXED,
+                             judge_out=env["judge"], profile=None)
+    t = threading.Thread(target=speedbar.publish, args=(env["judge"] / "timed.json", env["judge"], bar, text), daemon=True)
+    t.start()
+    t.join(5)
+    assert not t.is_alive()

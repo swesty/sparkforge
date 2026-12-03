@@ -62,6 +62,7 @@ import math
 import os
 import secrets
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -75,8 +76,8 @@ from . import timed as timed_mod
 from .files import publish_text
 from .provenance import checkpoint_identity
 from .vllm_server import (DEFAULT_COMMAND, DEFAULT_PROFILE_COMMAND, SERVED_NAME, Failure, RegistryError, Server,
-                          ServerFailed, counter, fill, http_post, launch_processes, listening, registry, secret_args,
-                          served_identity)
+                          ServerFailed, auth_headers, counter, fill, http_post, launch_processes, listening, registry,
+                          secret_args, served_identity)
 
 FORMAT = "sparkforge-speedbar/2"
 
@@ -129,7 +130,7 @@ def event_problem(obj) -> str | None:
 
 
 def complete(url: str, model: str, prompt: list[int], produce: int, *, logprobs: bool = True,
-             timeout: float = 7200) -> dict:
+             timeout: float = 7200, headers: dict | None = None) -> dict:
     """One streamed greedy completion of exactly `produce` tokens. Returns the tokens, each
     token-bearing chunk's time since the request was sent and its token count, the tokens' logprobs,
     ttft_s, e2e_s (to the last token) and decode_tok_s; or {"error", "detail"} when the run isn't a valid
@@ -145,7 +146,8 @@ def complete(url: str, model: str, prompt: list[int], produce: int, *, logprobs:
     times, counts, ids_all, lps, usage, done = [], [], [], [], None, False
     t0 = time.perf_counter()
     try:
-        conn.request("POST", "/v1/completions", body=json.dumps(body), headers={"Content-Type": "application/json"})
+        conn.request("POST", "/v1/completions", body=json.dumps(body),
+                     headers={"Content-Type": "application/json", **(headers or {})})
         resp = conn.getresponse()
         if resp.status != 200:
             return {"error": f"HTTP {resp.status}", "detail": resp.read().decode('utf-8', 'replace')[:300]}
@@ -166,13 +168,16 @@ def complete(url: str, model: str, prompt: list[int], produce: int, *, logprobs:
             usage = obj.get("usage") or usage
             for ch in obj.get("choices") or []:
                 ids = ch.get("token_ids")
-                if ch.get("text") or ids:
+                if ids is None and ch.get("text"):
                     times.append(time.perf_counter() - t0)
-                    counts.append(len(ids) if ids is not None else None)
-                    ids_all.extend(ids or [])
+                    counts.append(None)  # text without token ids: refused below, as uncountable
+                elif ids:  # only an event that carries a token marks a time (a text-only flush doesn't)
+                    times.append(time.perf_counter() - t0)
+                    counts.append(len(ids))
+                    ids_all.extend(ids)
                     if logprobs:
                         tl = (ch.get("logprobs") or {}).get("token_logprobs")
-                        if not isinstance(tl, list) or len(tl) != len(ids or []):
+                        if not isinstance(tl, list) or len(tl) != len(ids):
                             return {"error": "a streamed chunk has no token_logprobs for its tokens, so the server "
                                              "didn't run with logprobs 1"}
                         lps.extend(tl)
@@ -210,12 +215,12 @@ def local_gpu() -> str | None:
     return ", ".join(names) if r.returncode == 0 and names else None
 
 
-def served_root(url: str, model: str, timeout: float = 30) -> str:
+def served_root(url: str, model: str, timeout: float = 30, headers: dict | None = None) -> str:
     """The `root` vLLM's /v1/models gives for `model`: the path it loaded."""
     u = urlparse(url)
     conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
     try:
-        conn.request("GET", "/v1/models")
+        conn.request("GET", "/v1/models", headers=headers or {})
         resp = conn.getresponse()
         body = resp.read()
         if resp.status != 200:
@@ -287,6 +292,11 @@ def _request_error(e: Exception) -> dict:
     return {"error": f"the request failed ({type(e).__name__})", "detail": str(e)}
 
 
+def _auth(s: Settings) -> dict:
+    """The bearer header for a server the environment gives VLLM_API_KEY (never logged or published)."""
+    return auth_headers(s.env)
+
+
 def _gpu_processes(s: Settings) -> list:
     return (s.gpu_query or gpu_mod.compute_processes)()
 
@@ -304,10 +314,11 @@ def _launch(template: list[str], ckpt: Path, identity: str, s: Settings, log: Pa
             **extra) -> tuple[Server, str, str]:
     """Starts a server from `template` and shows that what answers on the port is that server: the
     port was free before the launch, and /v1/models lists the name made for this launch alone, with
-    this checkpoint as its root. When the server sees the checkpoint at another path (--vllm-root, in
-    a container), the identity of what it sees there is taken through --vllm-python and must be this
-    checkpoint's, so a stale mount can't stand in for it. Returns the server, that name and its URL;
-    raises _Attempt, or Stop when the server sees another checkpoint."""
+    this checkpoint as its root. The identity of what the server sees at that root is then taken
+    through --vllm-python (which must see the server's filesystem, in its container when it has one)
+    and must be this checkpoint's, so a container mounting another revision, at the host's path or
+    another, can't stand in for it. Returns the server, that name and its URL; raises _Attempt, or
+    Stop when the server sees another checkpoint."""
     _wait_port_free(s)
     name = f"{s.served_name}-{secrets.token_hex(6)}"
     url = f"http://127.0.0.1:{s.port}"
@@ -321,7 +332,7 @@ def _launch(template: list[str], ckpt: Path, identity: str, s: Settings, log: Pa
         except ServerFailed as e:
             raise _Attempt(e.summary, e.detail) from e
         try:
-            root = served_root(url, name)
+            root = served_root(url, name, headers=_auth(s))
         except REQUEST_ERRORS as e:
             raise _Attempt(f"what answers on 127.0.0.1:{s.port} doesn't serve this launch's model name, so it isn't "
                            "shown to be the server this harness started (the command must pass {served_name} to vLLM)",
@@ -330,18 +341,19 @@ def _launch(template: list[str], ckpt: Path, identity: str, s: Settings, log: Pa
             raise _Attempt("the server reports another checkpoint than this one; when vLLM sees the checkpoint at "
                            "another path (in a container), pass that path as --vllm-root",
                            f"it reports {root!r}, not {str(ckpt)!r}")
-        if root != str(ckpt):
-            try:
-                seen = served_identity(s.python, root)
-            except Failure as e:
-                diag.update(identity_error=str(e))
-                raise Stop(f"{e.summary}, so it can't be shown to serve this checkpoint (details in the judge "
-                           "directory's speedbar-diagnostics.json)") from e
-            diag.update(served_identity=seen)
-            if seen["sha256"] != identity:
-                raise Stop(f"the server sees another checkpoint at {root} (identity {seen['sha256'][:16]}, through "
-                           f"--vllm-python) than this one ({identity[:16]}); a container may mount another revision "
-                           "there, so nothing was measured")
+        # Always taken from the server's own view: a container can mount another revision even at the
+        # host's path, so equal path strings prove nothing.
+        try:
+            seen = served_identity(s.python, root)
+        except Failure as e:
+            diag.update(identity_error=str(e))
+            raise Stop(f"{e.summary}, so it can't be shown to serve this checkpoint (details in the judge "
+                       "directory's speedbar-diagnostics.json)") from e
+        diag.update(served_identity=seen)
+        if seen["sha256"] != identity:
+            raise Stop(f"the server sees another checkpoint at {root} (identity {seen['sha256'][:16]}, through "
+                       f"--vllm-python) than this one ({identity[:16]}); a container may mount another revision "
+                       "there, so nothing was measured")
     except BaseException:
         server.stop()
         raise
@@ -376,17 +388,17 @@ def _measure_one(url: str, name: str, s: Settings, prefix: list[int], allowed: s
     cleared = True  # the first run's prefix is fresh: no other prompt shares a cache block with it
     for _ in range(s.overlap_retries + 1):
         gpu_mod.wait_idle(allowed, timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
-        hits0 = counter(s.port, "vllm:prefix_cache_hits_total")
+        hits0 = counter(s.port, "vllm:prefix_cache_hits_total", headers=_auth(s))
         with gpu_mod.Watch(allowed, poll_s=s.watch_poll_s, query=s.gpu_query) as w:
             try:
-                r = complete(url, name, prefix, s.steps + 1)
+                r = complete(url, name, prefix, s.steps + 1, headers=_auth(s))
             except REQUEST_ERRORS as e:
                 r = _request_error(e)
         if "error" in r:
             raise _Attempt(f"vLLM gave no valid measurement: {r['error']}", r.get("detail", ""))
         if not server.alive():
             raise _Attempt("the vLLM server exited during the measurement")
-        hits1 = counter(s.port, "vllm:prefix_cache_hits_total")
+        hits1 = counter(s.port, "vllm:prefix_cache_hits_total", headers=_auth(s))
         if w.clean:
             if hits0 is not None and hits1 is not None:
                 if hits1 > hits0:
@@ -400,7 +412,7 @@ def _measure_one(url: str, name: str, s: Settings, prefix: list[int], allowed: s
         discarded.append(w.why())
         _say(f"discarded a measurement: {w.why()}; retrying")
         try:
-            cleared = http_post(s.port, "/reset_prefix_cache") == 200
+            cleared = http_post(s.port, "/reset_prefix_cache", headers=_auth(s)) == 200
         except (OSError, http.client.HTTPException):
             cleared = False
     raise Stop(f"every one of {s.overlap_retries + 1} measurements was overlapped by another GPU process "
@@ -416,7 +428,7 @@ def _vllm_attempt(ckpt: Path, identity: str, s: Settings, seqs: list[dict], warm
         allowed = _attribute(server, name, s)
         for ctx in s.contexts:
             try:
-                r = complete(url, name, context_prompt(warm, ctx), min(WARMUP_STEPS, s.steps + 1))
+                r = complete(url, name, context_prompt(warm, ctx), min(WARMUP_STEPS, s.steps + 1), headers=_auth(s))
             except REQUEST_ERRORS as e:
                 r = _request_error(e)
             if "error" in r:
@@ -452,21 +464,31 @@ def _profile(ckpt: Path, identity: str, s: Settings, seq: dict, warm: list[int],
     except _Attempt as e:
         return failed(f"the profiled run failed: {e.summary}", e.detail)
     capture = None
+    overlap = None
     try:
-        r = complete(url, name, context_prompt(warm, seq["ctx"]), s.steps + 1)
+        # The same ownership and overlap checks as the timed runs: a trace taken while another GPU job
+        # ran would show its stalls.
+        allowed = _attribute(server, name, s)
+        r = complete(url, name, context_prompt(warm, seq["ctx"]), s.steps + 1, headers=_auth(s))
         if "error" not in r:
+            gpu_mod.wait_idle(allowed, timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
             # A profiler started with a capture range (nsys --capture-range=cudaProfilerApi and vLLM's
             # --profiler-config) records only between these two calls; one profiling the whole server
             # ignores them, and a server without the endpoints answers 404, which is fine too.
-            capture = _profile_call(s.port, "/start_profile")
-            r = complete(url, name, seq["prefix"], s.steps + 1)
-            capture = [capture, _profile_call(s.port, "/stop_profile")]
+            with gpu_mod.Watch(allowed, poll_s=s.watch_poll_s, query=s.gpu_query) as w:
+                capture = _profile_call(s.port, "/start_profile", _auth(s))
+                r = complete(url, name, seq["prefix"], s.steps + 1, headers=_auth(s))
+                capture = [capture, _profile_call(s.port, "/stop_profile", _auth(s))]
+            if not w.clean:
+                overlap = w.why()
     except REQUEST_ERRORS as e:
         r = _request_error(e)
     finally:
         server.stop()
     if "error" in r:
         return failed(f"the profiled run failed: {r['error']}", r.get("detail", ""))
+    if overlap:
+        return failed(f"the profiled run was overlapped, so its report was discarded: {overlap}")
     for f in reports:
         if f.is_file():
             with f.open("rb") as fh:
@@ -475,10 +497,10 @@ def _profile(ckpt: Path, identity: str, s: Settings, seq: dict, warm: list[int],
     return failed("the profile command left no report", server.log_tail(3))
 
 
-def _profile_call(port: int, path: str) -> int | str:
+def _profile_call(port: int, path: str, headers: dict | None = None) -> int | str:
     """POSTs a profiler start or stop; returns the HTTP status, or the error."""
     try:
-        return http_post(port, path, timeout=600)
+        return http_post(port, path, timeout=600, headers=headers)
     except (OSError, http.client.HTTPException) as e:
         return type(e).__name__
 
@@ -490,14 +512,25 @@ def prepare_judge(judge_out: Path) -> Path:
     return judge_out
 
 
+def _replaceable(path: Path) -> None:
+    """Refuses a reserved output path that holds anything but a regular file (a symlink, which a
+    chmod or write would follow to someone else's file, a directory, a FIFO)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"{path} isn't a regular file (a link or something else is there); the harness won't replace "
+                      "or change it, so remove it first")
+
+
 def write_judge(judge_out: Path, name: str, text: str) -> Path:
-    """A judge-only file: the directory owner-only (0700), the file 0600."""
+    """A judge-only file: the directory owner-only (0700), the file a new 0600 file renamed into place
+    (an existing link or other non-file there is refused, never followed)."""
     prepare_judge(judge_out)
     path = judge_out / name
-    if not path.exists():
-        path.touch(mode=0o600)
-    os.chmod(path, 0o600)
-    publish_text(path, text)
+    _replaceable(path)
+    publish_text(path, text, mode=0o600)
     return path
 
 
@@ -644,9 +677,14 @@ def _run(ckpt: Path, s: Settings, seqs: list[dict], fixed: list[list[int]], judg
 def _locked(*paths: Path):
     """Exclusive flock on each path, in the order given (every writer uses the same order)."""
     with contextlib.ExitStack() as stack:
+        seen = set()
         for path in paths:
             path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            key = path.parent.resolve() / path.name
+            if key in seen:  # one flock per file: a second descriptor on the same file would wait forever
+                continue
+            seen.add(key)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
             stack.callback(os.close, fd)
             fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -658,12 +696,22 @@ def publish(out: Path, judge_out: Path, bar: dict, timed_text: str | None) -> No
     their files. The summary goes first: when it can't be written, neither file changes. When
     timed.json then can't be written, the previous summary is put back (or the new one removed), so a
     summary never names tokens that aren't there; its timed_sha256 lets a reader check the pair. A
-    "failed" result removes any earlier timed.json, whose bar it replaces. Raises OSError."""
+    run killed between the two leaves `timed.PUBLISHING` in the judge directory, and the oracle refuses
+    the timed.json beside it until a publication completes. A "failed" result removes any earlier
+    timed.json, whose bar it replaces. When publication fails, this run's profile report (which no
+    published summary names) is removed. Raises OSError."""
     out, judge_out = Path(out), Path(judge_out)
     timed_path = judge_out / "timed.json"
     prepare_judge(judge_out)
+    report = Path(bar["profile"]["path"]) if isinstance(bar.get("profile"), dict) and "path" in bar["profile"] else None
     with _locked(out.with_name(f".{out.name}.lock"), judge_out / ".timed.json.lock"):
-        _publish(out, judge_out, timed_path, bar, timed_text)
+        try:
+            _publish(out, judge_out, timed_path, bar, timed_text)
+        except OSError:
+            # This run's report has a path of its own that no published summary names; don't leave it.
+            if report is not None:
+                report.unlink(missing_ok=True)
+            raise
 
 
 def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text: str | None) -> None:
@@ -671,7 +719,16 @@ def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text
         old = out.read_text(encoding="utf-8")
     except FileNotFoundError:
         old = None
-    publish_text(out, json.dumps(bar, indent=2, allow_nan=False) + "\n")
+    # Marks the pair as in transit until both are in place: a run killed in between leaves it, and
+    # the oracle refuses a timed.json beside it (timed.PUBLISHING).
+    marker = judge_out / timed_mod.PUBLISHING
+    _replaceable(marker)
+    publish_text(marker, json.dumps({"timed_sha256": bar.get("timed_sha256")}) + "\n", mode=0o600)
+    try:
+        publish_text(out, json.dumps(bar, indent=2, allow_nan=False) + "\n")
+    except OSError:
+        marker.unlink()  # nothing was replaced
+        raise
     try:
         if timed_text is None:
             timed_path.unlink(missing_ok=True)
@@ -683,7 +740,9 @@ def _publish(out: Path, judge_out: Path, timed_path: Path, bar: dict, timed_text
                 out.unlink(missing_ok=True)
             else:
                 publish_text(out, old)
-        except OSError as e2:
+        except OSError as e2:  # the marker stays: the pair isn't coherent
             raise OSError(f"couldn't write {timed_path} ({e}), and then couldn't restore {out} ({e2}); remove both "
                           "before using either") from e
+        marker.unlink()  # the previous pair is back as it was
         raise OSError(f"couldn't write {timed_path} ({e}); {out} is as it was") from e
+    marker.unlink()

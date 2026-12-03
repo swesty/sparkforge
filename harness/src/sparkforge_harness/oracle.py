@@ -829,6 +829,10 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
     timed_doc, timed_bytes = None, None
     if timed is not None:
         try:
+            if (Path(timed).parent / timed_mod.PUBLISHING).exists():
+                raise OracleError(f"{timed} sits beside {timed_mod.PUBLISHING}: a speedbar run was stopped while it "
+                                  "replaced speedbar.json and timed.json, so the two may be from different runs; "
+                                  "rerun speedbar")
             timed_bytes = read_regular(Path(timed))
             timed_doc = timed_mod.validate(json.loads(timed_bytes), identity["sha256"])
         except (OSError, ValueError, timed_mod.TimedError) as e:

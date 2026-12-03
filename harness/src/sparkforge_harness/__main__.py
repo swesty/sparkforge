@@ -11,6 +11,20 @@ def ints(s: str) -> list[int]:
     return [int(x) for x in s.split(",") if x]
 
 
+def json_argv(s: str):
+    """A JSON argv given inline, or as @<file> holding it, which keeps a launch template off this
+    process's own command line."""
+    if s.startswith("@"):
+        try:
+            s = Path(s[1:]).read_text()
+        except OSError as e:
+            raise argparse.ArgumentTypeError(f"can't read {s[1:]}: {e}") from e
+    try:
+        return json.loads(s)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"not JSON: {e}") from e
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="sparkforge onboard",
@@ -52,12 +66,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--speed-bar", help='"none", or a tok/s bar that holds whatever vLLM does; omit to use vLLM')
     s.add_argument("--vllm-retries", type=int, default=2,
                    help="further attempts after vLLM fails to start or measure (default 2)")
-    s.add_argument("--vllm-python", type=json.loads, default=["python3"],
-                   help='JSON argv of a Python that imports the vLLM the server runs (default ["python3"])')
-    s.add_argument("--vllm-command", type=json.loads, help="JSON argv template that starts vLLM in the foreground; "
+    s.add_argument("--vllm-python", type=json_argv, default=["python3"],
+                   help='JSON argv of a Python that imports the vLLM the server runs and sees its filesystem (default '
+                        '["python3"]); this and the two commands also take @<file> holding the JSON')
+    s.add_argument("--vllm-command", type=json_argv, help="JSON argv template that starts vLLM in the foreground; "
                    "placeholders {checkpoint} {port} {served_name} {max_model_len}, and it must pass {served_name} "
                    "to vLLM, a name made for each launch (default: vllm serve, one sequence, prefix caching off)")
-    s.add_argument("--vllm-profile-command", type=json.loads,
+    s.add_argument("--vllm-profile-command", type=json_argv,
                    help="the same, under a profiler writing to {profile} (default: nsys profile around the default "
                         "command; required with --vllm-command unless --no-profile, so the profile is of the "
                         "server that was measured)")
@@ -89,6 +104,13 @@ def main(argv: list[str] | None = None) -> int:
                         ("--vllm-profile-command", a.vllm_profile_command)):
             if v is not None and (not isinstance(v, list) or not v or not all(isinstance(x, str) for x in v)):
                 s.error(f"{flag} must be a JSON array of strings")
+            from .vllm_server import secret_args
+            if v is not None and secret_args(v):  # named, never echoed
+                s.error(f"{flag} carries a credential on its command line, which other processes on the host can "
+                        "read; pass it through the environment instead (docker: -e NAME without a value)")
+        if a.out.resolve() == a.judge_out.resolve() or a.judge_out.resolve() in a.out.resolve().parents:
+            s.error("--out must be outside --judge-out: speedbar.json is for agents, and inside the judge directory "
+                    "it could take the place of timed.json or its publication files")
         if a.vllm_command is not None and a.vllm_profile_command is None and not a.no_profile:
             s.error("--vllm-command needs --vllm-profile-command (the same server under a profiler) or --no-profile; "
                     "the default profile command would profile the default server, not the one measured")

@@ -8,18 +8,19 @@ import tempfile
 from pathlib import Path
 
 
-def publish_text(path: Path, text: str) -> None:
+def publish_text(path: Path, text: str, mode: int | None = None) -> None:
     """Writes `text` to a temporary file beside `path`, flushes it to disk, then renames it over
     `path`. A failed write (a full disk, a quota) leaves the previous file byte for byte as it was,
     and no temporary file behind. The new file keeps the old one's permission bits; a first write
-    gets the usual 0666 less the umask."""
+    gets the usual 0666 less the umask. `mode`, when given, is the new file's mode whatever was there."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        old = path.stat()
-        mode = stat.S_IMODE(old.st_mode) if stat.S_ISREG(old.st_mode) else None
-    except FileNotFoundError:
-        mode = None
+    if mode is None:
+        try:
+            old = path.stat()
+            mode = stat.S_IMODE(old.st_mode) if stat.S_ISREG(old.st_mode) else None
+        except FileNotFoundError:
+            mode = None
     if mode is None:
         umask = os.umask(0)
         os.umask(umask)

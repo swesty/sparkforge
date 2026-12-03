@@ -1251,3 +1251,16 @@ def test_a_cpu_reference_needs_no_gpu_listing(tmp_path, monkeypatch):
             def is_available():
                 return True
     assert REAL_USES_GPU(Cuda, "auto") and not REAL_USES_GPU(Cuda, "cpu")
+
+
+def test_the_oracle_refuses_tokens_a_stopped_speedbar_publication_left(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    from sparkforge_harness import timed as timed_mod
+    model = tiny_llama(tmp_path)
+    rc, timed = speedbar_cli(model, tmp_path)
+    assert rc == 0
+    (timed.parent / timed_mod.PUBLISHING).write_text("{}")  # the summary was replaced, the tokens maybe not
+    loads = spy_loader(monkeypatch)
+    with pytest.raises(OracleError, match="stopped while it replaced"):
+        run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=timed)
+    assert loads == [] and not (tmp_path / "oracle").exists()

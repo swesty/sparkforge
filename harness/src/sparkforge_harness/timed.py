@@ -31,6 +31,9 @@ import json
 from pathlib import Path
 
 FORMAT = "sparkforge-timed/1"
+# Left in the judge directory while speedbar.json and timed.json are being replaced; a timed.json
+# beside it may be from another run than the summary, so the oracle refuses it.
+PUBLISHING = ".speedbar-publishing"
 BLOCK = 16  # vLLM's default KV-cache block: the prefix cache shares whole blocks
 
 
