@@ -10,6 +10,14 @@ process group, then SIGTERM, then SIGKILL, each after a grace period. A command 
 somewhere this group doesn't reach (`docker exec` into a running container, say) must be a wrapper
 that stops vLLM itself when it gets SIGINT.
 
+Whatever answers on the port must be shown to be the server this harness started before any prompt
+goes to it: the port has to be free before the launch, and {served_name} is filled with a name made
+for this launch alone, which the server must then list on /v1/models. So every command must pass
+{served_name} to vLLM (`--served-model-name`).
+
+The server's log is created owner-only (0600) before the process starts, since vLLM logs its
+arguments and environment-dependent errors there.
+
 The registry is queried with a separate Python command (`--vllm-python`, for example
 `["docker", "exec", "lane", "python3"]`), which must import the same vLLM the server command runs.
 """
@@ -20,6 +28,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import time
 from pathlib import Path
@@ -39,7 +48,16 @@ REGISTRY_CODE = ("import json, vllm\n"
                  "'archs': sorted(ModelRegistry.get_supported_archs())}))\n")
 
 
-class RegistryError(Exception):
+class Failure(Exception):
+    """A failure with a `summary` this code wrote (safe to publish where agents can read it) and a
+    `detail` that may quote a log or a server's answer (judge-only)."""
+
+    def __init__(self, summary: str, detail: str = ""):
+        super().__init__(summary + (f": {detail}" if detail else ""))
+        self.summary, self.detail = summary, detail
+
+
+class RegistryError(Failure):
     """vLLM's registry couldn't be read, so support can't be decided."""
 
 
@@ -48,15 +66,16 @@ def registry(python: list[str], timeout_s: float = 900) -> dict:
     try:
         r = subprocess.run([*python, "-c", REGISTRY_CODE], capture_output=True, text=True, timeout=timeout_s)
     except (OSError, subprocess.SubprocessError) as e:
-        raise RegistryError(f"couldn't run {python[0]!r} to read vLLM's model registry: {e}") from e
+        raise RegistryError("couldn't run the --vllm-python command to read vLLM's model registry",
+                            f"{python[0]!r}: {e}") from e
     lines = [line for line in r.stdout.splitlines() if line.startswith("SPARKFORGE-REGISTRY ")]
     if r.returncode != 0 or not lines:
         tail = (r.stderr or r.stdout).strip().splitlines()[-1:] or ["no output"]
-        raise RegistryError(f"reading vLLM's model registry failed (exit {r.returncode}): {tail[0][:300]}")
+        raise RegistryError(f"reading vLLM's model registry failed (exit {r.returncode})", tail[0][:300])
     try:
         reg = json.loads(lines[-1].split(" ", 1)[1])
     except ValueError as e:
-        raise RegistryError(f"vLLM's registry listing isn't JSON: {e}") from e
+        raise RegistryError("vLLM's registry listing isn't JSON", str(e)) from e
     if not isinstance(reg.get("archs"), list) or not all(isinstance(a, str) for a in reg["archs"]):
         raise RegistryError("vLLM's registry listing has no list of architectures")
     return reg
@@ -71,8 +90,49 @@ def fill(template: list[str], **values) -> list[str]:
     return out
 
 
-class ServerFailed(Exception):
+class ServerFailed(Failure):
     """The server exited, or never became healthy, before it could be measured."""
+
+
+def listening(port: int, timeout: float = 1) -> bool:
+    """Whether anything accepts connections on 127.0.0.1:`port`."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def descendants(root: int) -> set[int]:
+    """`root` and every process under it, from `ps` (empty when `ps` fails)."""
+    try:
+        r = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid="], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    children: dict[int, list[int]] = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    out, todo = set(), [root]
+    while todo:
+        p = todo.pop()
+        if p not in out:
+            out.add(p)
+            todo.extend(children.get(p, []))
+    return out
+
+
+def container_pids(name: str) -> set[int]:
+    """The host PIDs of a container's processes (`docker top <name> -eo pid`), as nvidia-smi lists
+    them on the host; empty when docker can't say."""
+    try:
+        r = subprocess.run(["docker", "top", name, "-eo", "pid"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if r.returncode != 0:
+        return set()
+    return {int(w) for w in r.stdout.split() if w.isdigit()}
 
 
 def http_get(port: int, path: str, timeout: float = 10) -> tuple[int, bytes]:
@@ -127,18 +187,24 @@ class Server:
         return " | ".join(line.strip()[:200] for line in lines[-n:])
 
     def start(self, timeout_s: float = 3600, poll_s: float = 2, clock=time.monotonic, sleep=time.sleep) -> None:
+        """Starts the command and waits for /health. The log is opened owner-only before the process
+        exists, so nothing it writes is ever readable by others."""
         self.log.parent.mkdir(parents=True, exist_ok=True)
-        with self.log.open("ab") as logf:
+        fd = os.open(self.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.fchmod(fd, 0o600)
             try:
-                self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT,
+                self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=fd, stderr=subprocess.STDOUT,
                                              start_new_session=True, env=self.env)
             except OSError as e:
-                raise ServerFailed(f"couldn't start {self.argv[0]!r}: {e}") from e
+                raise ServerFailed("couldn't start the server command", f"{self.argv[0]!r}: {e}") from e
+        finally:
+            os.close(fd)
         start = clock()
         while True:
             rc = self.proc.poll()
             if rc is not None:
-                raise ServerFailed(f"vLLM exited with status {rc} before it was healthy: {self.log_tail()}")
+                raise ServerFailed(f"vLLM exited with status {rc} before it was healthy", self.log_tail())
             try:
                 status, _ = http_get(self.port, "/health", timeout=5)
                 if status == 200:
@@ -147,7 +213,7 @@ class Server:
                 pass
             if clock() - start > timeout_s:
                 self.stop()
-                raise ServerFailed(f"vLLM wasn't healthy after {timeout_s:.0f} s: {self.log_tail()}")
+                raise ServerFailed(f"vLLM wasn't healthy after {timeout_s:.0f} s", self.log_tail())
             sleep(poll_s)
 
     def alive(self) -> bool:

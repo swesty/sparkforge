@@ -1,5 +1,7 @@
+import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -52,28 +54,43 @@ def produced(prompt, n):
     return [(sum(prompt) + 31 * i) % 900 + 2 for i in range(n)]
 
 
-def serving(ready):
-    """Healthy only while the process that wrote the marker runs, as vLLM is healthy only while it
-    runs: the stand-in commands write their pid there once started."""
+def marker(ready):
+    """What the running stand-in wrote: its pid, the model name and checkpoint it was launched with,
+    and the permission bits of its log (its stdout) as it saw them; None when it isn't running."""
     try:
-        os.kill(int(ready.read_text()), 0)
-        return True
-    except (OSError, ValueError):
-        return False
+        m = json.loads(ready.read_text())
+        os.kill(m["pid"], 0)
+        return m
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
-def stand_in(ready, report=False):
+def serving(ready):
+    """vLLM answers only while it runs: the stand-in commands write the marker once started."""
+    return marker(ready) is not None
+
+
+STAND_IN = """import json, os, sys, time
+ready, name, ckpt = sys.argv[1:4]
+if len(sys.argv) > 4 and sys.argv[4] != '-':  # '-': no profile, only extra arguments after it
+    open(sys.argv[4] + '.nsys-rep', 'w').write('rep')
+print('launched with', ' '.join(sys.argv[5:]), flush=True)
+mode = oct(os.fstat(1).st_mode & 0o777)
+open(ready, 'w').write(json.dumps({'pid': os.getpid(), 'name': name, 'ckpt': ckpt, 'log_mode': mode}))
+time.sleep(600)
+"""
+
+
+def stand_in(ready, report=False, extra=()):
     """A command standing in for vllm serve (or for it under nsys, writing the report first)."""
-    code = "import os, sys, time\n"
-    if report:
-        code += "open(sys.argv[2] + '.nsys-rep', 'w').write('rep')\n"
-    code += "open(sys.argv[1], 'w').write(str(os.getpid()))\ntime.sleep(600)\n"
-    return [sys.executable, "-c", code, str(ready)] + (["{profile}"] if report else [])
+    return ([sys.executable, "-c", STAND_IN, str(ready), "{served_name}", "{checkpoint}"]
+            + (["{profile}"] if report else (["-"] if extra else [])) + list(extra))
 
 
 class Fake(BaseHTTPRequestHandler):
     """A vLLM-shaped server: /health, /v1/models, /metrics, /reset_prefix_cache and a streaming
-    /v1/completions with token ids and logprobs."""
+    /v1/completions with token ids and logprobs. It listens only while a stand-in runs (see `env`),
+    and lists the model name and checkpoint that stand-in was launched with."""
     cfg: dict = {}
 
     def send(self, status, body=b"", ctype="application/json"):
@@ -85,11 +102,13 @@ class Fake(BaseHTTPRequestHandler):
 
     def do_GET(self):
         c = Fake.cfg
+        m = marker(c["ready"]) or {}
         if self.path == "/health":
-            self.send(200 if serving(c["ready"]) else 503)
+            self.send(200 if m else 503)
         elif self.path == "/v1/models":
-            self.send(200, json.dumps({"data": [{"id": speedbar.SERVED_NAME, "root": c["root"]}]}).encode())
-        elif self.path == "/metrics":
+            name = c["name"] or m.get("name")
+            self.send(200, json.dumps({"data": [{"id": name, "root": c["root"] or m.get("ckpt")}]}).encode())
+        elif self.path == "/metrics" and c["metrics"]:
             self.send(200, f"vllm:prefix_cache_hits_total {c['hits']}\n".encode(), "text/plain")
         else:
             self.send(404)
@@ -104,7 +123,7 @@ class Fake(BaseHTTPRequestHandler):
             return
         if self.path == "/reset_prefix_cache":
             c["resets"] += 1
-            self.send(200)
+            self.send(c["reset_status"])
             return
         body = json.loads(raw)
         c["bodies"].append(body)
@@ -129,40 +148,76 @@ class Fake(BaseHTTPRequestHandler):
         pass
 
 
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def listen_while_serving(port, ready, stop):
+    """Binds the fake vLLM on `port` while a stand-in runs and lets go of it once it exits, as a
+    real server holds its port only while it runs."""
+    srv = None
+    while not stop.is_set():
+        up = serving(ready)
+        if up and srv is None:
+            srv = ThreadingHTTPServer(("127.0.0.1", port), Fake)
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        elif not up and srv is not None:
+            srv.shutdown()
+            srv.server_close()
+            srv = None
+        time.sleep(0.005)
+    if srv is not None:
+        srv.shutdown()
+        srv.server_close()
+
+
 @pytest.fixture
 def env(tmp_path):
-    """A checkpoint, a fake vLLM listening on a free port, a registry that implements Llama, and an
-    idle GPU. The server "command" is a sleeper standing in for vllm serve."""
+    """A checkpoint, a fake vLLM that listens on a free port while the server "command" (a sleeper
+    standing in for vllm serve) runs, a registry that implements Llama, and an idle GPU."""
     ckpt = fake_checkpoint(tmp_path / "ckpt")
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
     ready = tmp_path / "ready"
-    Fake.cfg = {"ready": ready, "root": str(ckpt), "mode": "ok", "bodies": [], "hits": 0, "resets": 0, "on_request": None,
-                "profile_calls": []}
-    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+    port = free_port()
+    Fake.cfg = {"ready": ready, "root": None, "name": None, "mode": "ok", "bodies": [], "hits": 0, "resets": 0,
+                "on_request": None, "profile_calls": [], "metrics": True, "reset_status": 200}
+    stop = threading.Event()
+    sup = threading.Thread(target=listen_while_serving, args=(port, ready, stop), daemon=True)
+    sup.start()
     reg = tmp_path / "fake_registry.py"
     reg.write_text("import json, sys\n"
                    "print('SPARKFORGE-REGISTRY ' + json.dumps({'version': 'fake-0.1', 'archs': json.loads(sys.argv[1])}))\n")
     gpu = {"procs": []}
     s = Settings(contexts=[8, 12], reps=2, steps=STEPS, python=[sys.executable, str(reg), '["LlamaForCausalLM"]'],
                  command=stand_in(ready), profile_command=stand_in(ready, report=True),
-                 port=srv.server_address[1], startup_timeout_s=10, startup_poll_s=0.02, idle_timeout_s=0.3, overlap_retries=2,
-                 idle_poll_s=0.05, watch_poll_s=0.02, gpu_query=lambda: list(gpu["procs"]))
+                 port=port, startup_timeout_s=10, startup_poll_s=0.02, port_free_timeout_s=5, idle_timeout_s=0.3,
+                 overlap_retries=2, idle_poll_s=0.05, watch_poll_s=0.02, gpu_query=lambda: list(gpu["procs"]))
     yield {"ready": ready, "ckpt": ckpt, "s": s, "gpu": gpu, "judge": tmp_path / "judge", "profile": tmp_path / "vllm-decode",
-           "reg": reg, "tmp": tmp_path}
-    srv.shutdown()
+           "reg": reg, "tmp": tmp_path, "out": tmp_path / "speedbar.json", "port": port}
+    stop.set()
+    sup.join()
 
 
 def go(e, n_texts=4, **kw):
-    return speedbar.run(e["ckpt"], e["s"], tokenizer=Tok(), timed_texts=texts(n_texts), fixed=FIXED,
-                        judge_out=e["judge"], profile=e["profile"], **kw)
+    """speedbar.run, then publish, as the CLI does; returns the speedbar.json content."""
+    bar, text = speedbar.run(e["ckpt"], e["s"], tokenizer=Tok(), timed_texts=texts(n_texts), fixed=FIXED,
+                             judge_out=e["judge"], profile=e["profile"], **kw)
+    speedbar.publish(e["out"], e["judge"], bar, text)
+    return bar
 
 
 def read_timed(e):
     return json.loads((e["judge"] / "timed.json").read_text())
 
 
+def diagnostics(e):
+    return json.loads((e["judge"] / "speedbar-diagnostics.json").read_text())
+
+
 def oom(e):
-    e["s"].command = [sys.executable, "-c", "import sys; print('torch.OutOfMemoryError: CUDA out of memory'); sys.exit(1)"]
+    e["s"].command = [sys.executable, "-c", "import sys; print('torch.OutOfMemoryError: CUDA out of memory'); sys.exit(1)",
+                      "{served_name}"]
 
 
 def test_vllm_supplies_the_bar_and_the_tokens_the_timed_steps_consume(env):
@@ -212,16 +267,19 @@ def test_an_architecture_missing_from_the_registry_has_no_bar_and_times_the_text
 def test_a_supported_architecture_that_runs_out_of_memory_every_time_stops_the_run(env):
     oom(env)
     bar = go(env)
-    assert bar["kind"] == "failed" and "all 3 attempts failed" in bar["why"] and "out of memory" in bar["why"]
+    assert bar["kind"] == "failed" and "all 3 attempts failed" in bar["why"] and "exited with status 1" in bar["why"]
     assert len(bar["vllm"]["attempts"]) == 3
     assert not (env["judge"] / "timed.json").exists()  # nothing for the oracle to build on
+    # The log's words reach only the judge directory.
+    assert "out of memory" not in env["out"].read_text()
+    assert all("out of memory" in a["detail"] for a in diagnostics(env)["attempts"])
 
 
 def test_the_same_failure_with_the_bar_set_to_none_continues_without_a_bar(env):
     oom(env)
     env["s"].speed_bar = "none"
     bar = go(env)
-    assert bar["kind"] == "none" and "\"none\"" in bar["why"] and "out of memory" in bar["vllm"]["failure"]
+    assert bar["kind"] == "none" and "\"none\"" in bar["why"] and "exited with status 1" in bar["vllm"]["failure"]
     assert read_timed(env)["source"] == "held_out_text"
 
 
@@ -229,7 +287,7 @@ def test_an_explicit_bar_with_vllm_failing_judges_against_it_on_the_texts_own_to
     oom(env)
     env["s"].speed_bar = 30.0
     bar = go(env)
-    assert bar["kind"] == "explicit" and bar["tok_s"] == 30.0 and "out of memory" in bar["vllm"]["failure"]
+    assert bar["kind"] == "explicit" and bar["tok_s"] == 30.0 and "exited with status 1" in bar["vllm"]["failure"]
     assert read_timed(env)["source"] == "held_out_text"
 
 
@@ -300,7 +358,8 @@ def test_an_unreadable_registry_stops_the_run_unless_a_bar_is_set(env):
         go(env)
     env["s"].speed_bar = "none"
     bar = go(env)
-    assert bar["kind"] == "none" and "No module named vllm" in bar["registry"]["error"]
+    assert bar["kind"] == "none" and bar["registry"]["error"] == "reading vLLM's model registry failed (exit 1)"
+    assert "No module named vllm" in diagnostics(env)["registry"]
     assert read_timed(env)["source"] == "held_out_text"
 
 
@@ -332,8 +391,8 @@ def test_a_missing_profile_is_recorded(env):
 
 def test_the_bar_command_has_one_sequence_no_prefix_cache_and_room_for_every_context(env):
     bar = go(env)
-    cmd = bar["vllm"]["command"]
-    assert cmd == stand_in(env["ready"])  # as configured; the default is checked below
+    assert diagnostics(env)["command"] == stand_in(env["ready"])  # as configured; the default is checked below
+    assert bar["vllm"]["command_sha256"] == hashlib.sha256(json.dumps(stand_in(env["ready"])).encode()).hexdigest()
     default = speedbar.fill(speedbar.DEFAULT_COMMAND, checkpoint="/c", port=1, served_name="n", max_model_len=17)
     assert default[:3] == ["vllm", "serve", "/c"] and "--no-enable-prefix-caching" in default
     assert default[default.index("--max-num-seqs") + 1] == "1" and default[default.index("--max-model-len") + 1] == "17"
@@ -494,3 +553,311 @@ def test_an_index_naming_a_shard_outside_the_checkpoint_is_refused(tmp_path, nam
     (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": name}}))
     with pytest.raises(IdentityError, match="outside the checkpoint"):
         checkpoint_identity(d)
+
+
+# --- codex-review cycle 1 on PR #102 -------------------------------------------------------------
+
+class Impostor(BaseHTTPRequestHandler):
+    """Something else on the port: healthy, listing the usual served name and this checkpoint, and
+    counting every completion it is sent."""
+    cfg: dict = {}
+
+    def do_GET(self):
+        body = b"" if self.path == "/health" else json.dumps(
+            {"data": [{"id": speedbar.SERVED_NAME, "root": Impostor.cfg["root"]}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        Impostor.cfg["posts"].append(self.path)
+        self.send_response(500)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+def test_a_port_another_server_already_holds_gets_no_prompt(env):
+    Impostor.cfg = {"root": str(env["ckpt"].resolve()), "posts": []}
+    srv = ThreadingHTTPServer(("127.0.0.1", env["port"]), Impostor)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    env["s"].port_free_timeout_s = 0.2
+    try:
+        with pytest.raises(Stop, match=f"already listens on 127.0.0.1:{env['port']}"):
+            go(env)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert Impostor.cfg["posts"] == [] and not env["ready"].exists()  # never even launched
+
+
+def test_a_server_that_doesnt_list_this_launchs_name_gets_no_prompt(env):
+    # Something answered on the port once the launch began (it took the port first, say), healthy and
+    # naming this checkpoint, but it can't know the name made for this launch.
+    Fake.cfg["name"] = speedbar.SERVED_NAME
+    bar = go(env)
+    assert bar["kind"] == "failed" and "isn't shown to be the server this harness started" in bar["why"]
+    assert Fake.cfg["bodies"] == []  # not a warm-up, not a timed prefix
+    names = [a["argv"][4] for a in diagnostics(env)["attempts"]]
+    assert len(set(names)) == 3 and all(n.startswith(speedbar.SERVED_NAME + "-") for n in names)  # one per launch
+
+
+def test_a_command_that_doesnt_pass_the_served_name_is_refused(env):
+    env["s"].command = [sys.executable, "-c", "pass"]
+    with pytest.raises(Stop, match="--vllm-command must pass \\{served_name\\}"):
+        go(env)
+
+
+SENTINEL = "SENTINEL-SECRET-7f3a"
+
+
+def test_credentials_in_the_command_and_its_log_stay_judge_only(env, capsys):
+    # A token on the command line, which the server also prints, and a load that fails.
+    env["s"].command = [sys.executable, "-c", f"print('loading with token {SENTINEL}'); raise SystemExit(1)",
+                        "{served_name}", "--api-key", SENTINEL]
+    env["s"].speed_bar = "none"
+    bar = go(env)
+    assert bar["kind"] == "none" and bar["vllm"]["attempts"]
+    assert SENTINEL not in env["out"].read_text() and SENTINEL not in capsys.readouterr().err
+    diag = (env["judge"] / "speedbar-diagnostics.json")
+    assert SENTINEL in diag.read_text() and oct(os.stat(diag).st_mode & 0o777) == "0o600"
+    # And when it measures: the command is in the judge directory only.
+    env["s"].command = stand_in(env["ready"], extra=["--api-key", SENTINEL])
+    env["s"].speed_bar = None
+    assert go(env)["kind"] == "vllm"
+    assert SENTINEL not in env["out"].read_text() and SENTINEL in diagnostics(env)["attempts"][0]["argv"]
+
+
+def test_a_server_answer_is_kept_out_of_the_summary(env):
+    Fake.cfg["mode"] = "no_logprobs"
+    bar = go(env)
+    assert "logprobs 1" in bar["why"]  # what this code concluded, not what the server said
+
+
+def test_logs_are_owner_only_from_the_start_whatever_the_umask(env):
+    old = os.umask(0o022)
+    try:
+        go(env)
+        assert marker_seen(env)["log_mode"] == "0o600"  # as the running server saw its log
+        oom(env)
+        go(env)
+    finally:
+        os.umask(old)
+    assert oct(os.stat(env["judge"]).st_mode & 0o777) == "0o700"
+    logs = sorted(env["judge"].glob("*.log"))
+    assert logs and all(oct(os.stat(f).st_mode & 0o777) == "0o600" for f in logs)  # after the failure too
+
+
+def marker_seen(e):
+    return json.loads(e["ready"].read_text())
+
+
+@pytest.mark.parametrize("metrics, reset_status, ok", [
+    (False, 404, False),  # no counter and no reset: nothing shows the retry paid for its prefill
+    (False, 200, True),   # the reset answered
+    (True, 404, True),    # the counter shows no cache hit (vLLM without VLLM_SERVER_DEV_MODE)
+])
+def test_an_overlap_retry_counts_only_with_evidence_its_prefill_wasnt_cached(env, metrics, reset_status, ok):
+    lane = subprocess.Popen(SLEEP)
+    try:
+        Fake.cfg.update(metrics=metrics, reset_status=reset_status)
+        state = {"left": 1}
+
+        def lane_takes_a_request(body):
+            if is_timed(body) and state["left"]:
+                state["left"] -= 1
+                env["gpu"]["procs"] = [GpuProcess(lane.pid, "VLLM::EngineCore", None)]
+                time.sleep(0.1)
+                env["gpu"]["procs"] = []
+        Fake.cfg["on_request"] = lane_takes_a_request
+        bar = go(env)
+        if ok:
+            assert bar["kind"] == "vllm" and bar["contexts"][0]["discarded"] == 1 and bar["vllm"]["attempts"] == []
+        else:
+            # That attempt fails; the next one, on a freshly started server with nothing cached, measures.
+            assert len(bar["vllm"]["attempts"]) == 1 and "can't be shown to have paid" in bar["vllm"]["attempts"][0]
+            assert bar["kind"] == "vllm" and bar["contexts"][0]["discarded"] == 0
+    finally:
+        lane.kill()
+        lane.wait()
+
+
+def test_a_summary_that_cant_be_written_leaves_the_previous_pair(env, monkeypatch):
+    go(env)
+    before = env["out"].read_bytes(), (env["judge"] / "timed.json").read_bytes()
+    env["s"].speed_bar = 30.0  # a new result with other tokens
+    real = speedbar.publish_text
+
+    def full_disk(path, text):
+        if Path(path) == env["out"]:
+            raise OSError(28, "No space left on device")
+        real(path, text)
+    monkeypatch.setattr(speedbar, "publish_text", full_disk)
+    with pytest.raises(OSError, match="No space"):
+        go(env)
+    assert (env["out"].read_bytes(), (env["judge"] / "timed.json").read_bytes()) == before
+
+
+def test_tokens_that_cant_be_written_put_the_previous_summary_back(env, monkeypatch):
+    go(env)
+    before = env["out"].read_bytes(), (env["judge"] / "timed.json").read_bytes()
+    env["s"].speed_bar = 30.0
+    real = speedbar.publish_text
+
+    def full_disk(path, text):
+        if Path(path).name == "timed.json":
+            raise OSError(28, "No space left on device")
+        real(path, text)
+    monkeypatch.setattr(speedbar, "publish_text", full_disk)
+    with pytest.raises(OSError, match="is as it was"):
+        go(env)
+    assert (env["out"].read_bytes(), (env["judge"] / "timed.json").read_bytes()) == before
+    monkeypatch.undo()
+    # A first run whose tokens can't be written leaves no summary at all.
+    env["out"].unlink()
+    (env["judge"] / "timed.json").unlink()
+    monkeypatch.setattr(speedbar, "publish_text", full_disk)
+    with pytest.raises(OSError):
+        go(env)
+    assert not env["out"].exists()
+
+
+def test_a_failed_result_removes_the_tokens_of_the_bar_it_replaces(env):
+    go(env)
+    oom(env)
+    assert go(env)["kind"] == "failed"
+    assert json.loads(env["out"].read_text())["kind"] == "failed" and not (env["judge"] / "timed.json").exists()
+
+
+def test_a_failed_profile_run_keeps_the_previous_report_and_every_other_file(env):
+    report = env["profile"].with_name(env["profile"].name + ".nsys-rep")
+    report.write_text("previous report")
+    env["profile"].write_text("someone's notes")  # the bare path, which the profiler didn't write
+    env["s"].profile_command = [sys.executable, "-c", "raise SystemExit(1)", "{served_name}", "{profile}"]
+    bar = go(env)
+    assert bar["kind"] == "vllm" and "the profiled run failed" in bar["profile"]["error"]
+    assert report.read_text() == "previous report" and env["profile"].read_text() == "someone's notes"
+    assert sorted(f.name for f in env["tmp"].iterdir() if f.name.startswith(".vllm-decode")) == []
+    env["s"].profile_command = stand_in(env["ready"], report=True)
+    bar = go(env)
+    assert bar["profile"]["path"] == str(report) and report.read_text() == "rep"
+    assert env["profile"].read_text() == "someone's notes"
+    assert sorted(f.name for f in env["tmp"].iterdir() if f.name.startswith(".vllm-decode")) == []
+
+
+def test_a_gpu_process_that_arrives_while_vllm_starts_isnt_taken_for_the_server(env):
+    stranger = subprocess.Popen(SLEEP)
+    try:
+        def listing():
+            m = marker(env["ready"])
+            return [GpuProcess(m["pid"], "VLLM::EngineCore", 1000), GpuProcess(stranger.pid, "python3", 500)] if m else []
+        env["s"].gpu_query = listing
+        with pytest.raises(Stop, match=f"pid {stranger.pid} \\(python3, 500 MiB\\)"):
+            go(env)
+        assert not [b for b in Fake.cfg["bodies"] if is_timed(b)] and stranger.poll() is None
+        # Once it leaves, the measurements go ahead with the server's own processes allowed.
+        state = {"stranger": True}
+
+        def leaves():
+            m = marker(env["ready"])
+            if not m:
+                return []
+            if state["stranger"]:
+                threading.Timer(0.1, lambda: state.__setitem__("stranger", False)).start()
+            return [GpuProcess(m["pid"], "VLLM::EngineCore", 1000)] + (
+                [GpuProcess(stranger.pid, "python3", 500)] if state["stranger"] else [])
+        env["s"].gpu_query = leaves
+        env["s"].idle_timeout_s = 5
+        assert go(env)["kind"] == "vllm"
+    finally:
+        stranger.kill()
+        stranger.wait()
+
+
+def test_gpu_processes_none_of_which_is_the_server_stop_the_speed_bar(env):
+    stranger = subprocess.Popen(SLEEP)
+    try:
+        env["s"].gpu_query = lambda: [GpuProcess(stranger.pid, "VLLM::EngineCore", 1000)] if serving(env["ready"]) else []
+        with pytest.raises(Stop, match="--vllm-container"):
+            go(env)
+        assert not [b for b in Fake.cfg["bodies"] if is_timed(b)] and stranger.poll() is None
+    finally:
+        stranger.kill()
+        stranger.wait()
+
+
+def fake_docker(tmp, monkeypatch, pids):
+    bin_ = tmp / "bin"
+    bin_.mkdir(exist_ok=True)
+    docker = bin_ / "docker"
+    docker.write_text("#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"top lane -eo pid\" ] || exit 1\n"
+                      "echo PID\n" + "".join(f"echo {p}\n" for p in pids))
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
+
+
+def test_a_container_named_by_vllm_container_holds_the_servers_gpu_processes(env, monkeypatch):
+    # In a container, the engine is no descendant of the command; docker top gives its host PID,
+    # which is what nvidia-smi lists (checked on spark-5, 2026-12-03).
+    engine = subprocess.Popen(SLEEP)
+    try:
+        fake_docker(env["tmp"], monkeypatch, [111, engine.pid])
+        assert speedbar.container_pids("lane") == {111, engine.pid} and speedbar.container_pids("other") == set()
+        env["s"].gpu_query = lambda: [GpuProcess(engine.pid, "VLLM::EngineCore", 1000)] if serving(env["ready"]) else []
+        with pytest.raises(Stop, match="--vllm-container"):
+            go(env)
+        env["s"].container = "lane"
+        assert go(env)["kind"] == "vllm"
+    finally:
+        engine.kill()
+        engine.wait()
+
+
+def test_descendants_follow_the_whole_process_tree():
+    child = subprocess.Popen([sys.executable, "-c", "import subprocess, sys, time; "
+                              "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+                              "print(p.pid, flush=True); time.sleep(60)"], stdout=subprocess.PIPE, text=True)
+    try:
+        grandchild = int(child.stdout.readline())
+        assert {child.pid, grandchild} <= speedbar.descendants(child.pid)
+        assert os.getpid() not in speedbar.descendants(child.pid)
+    finally:
+        os.kill(grandchild, 9)
+        child.kill()
+        child.wait()
+
+
+def test_the_checkpoint_is_launched_and_identified_by_the_path_it_had_at_the_start(env):
+    a = fake_checkpoint(env["tmp"] / "rev-a")
+    b = fake_checkpoint(env["tmp"] / "rev-b")
+    (b / "model.safetensors").write_bytes((b / "model.safetensors").read_bytes()[:-1] + b"\x01")
+    current = env["tmp"] / "current"
+    current.symlink_to(a)
+    switched = []
+
+    def listing():  # the first look at the GPU (the idle wait before vLLM starts) switches the link
+        if not switched:
+            current.unlink()
+            current.symlink_to(b)
+            switched.append(1)
+        return []
+    env["s"].gpu_query = listing
+    env["ckpt"] = current
+    bar = go(env)
+    assert bar["kind"] == "vllm" and bar["checkpoint_identity"] == checkpoint_identity(a)["sha256"]
+    assert diagnostics(env)["attempts"][0]["argv"][5] == str(a.resolve())  # {checkpoint}: rev-a, as hashed
+    assert read_timed(env)["checkpoint_identity"] == checkpoint_identity(a)["sha256"]
+
+
+def test_a_checkpoint_that_changes_while_it_is_measured_publishes_nothing(env):
+    def rewrite(body):
+        if is_timed(body):
+            w = env["ckpt"] / "model.safetensors"
+            w.write_bytes(w.read_bytes()[:-1] + b"\x07")
+    Fake.cfg["on_request"] = rewrite
+    with pytest.raises(Stop, match="changed while the speed bar ran"):
+        go(env)
+    assert not env["out"].exists() and not (env["judge"] / "timed.json").exists()

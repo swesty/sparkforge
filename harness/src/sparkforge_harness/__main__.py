@@ -55,8 +55,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--vllm-python", type=json.loads, default=["python3"],
                    help='JSON argv of a Python that imports the vLLM the server runs (default ["python3"])')
     s.add_argument("--vllm-command", type=json.loads, help="JSON argv template that starts vLLM in the foreground; "
-                   "placeholders {checkpoint} {port} {served_name} {max_model_len} (default: vllm serve, one "
-                   "sequence, prefix caching off)")
+                   "placeholders {checkpoint} {port} {served_name} {max_model_len}, and it must pass {served_name} "
+                   "to vLLM, a name made for each launch (default: vllm serve, one sequence, prefix caching off)")
     s.add_argument("--vllm-profile-command", type=json.loads,
                    help="the same, under a profiler writing to {profile} (default: nsys profile around the default "
                         "command)")
@@ -65,10 +65,12 @@ def main(argv: list[str] | None = None) -> int:
                    "(default: beside --out, named <out stem>-vllm-decode)")
     s.add_argument("--vllm-port", type=int, default=8000)
     s.add_argument("--vllm-served-name", default="sparkforge-speedbar",
-                   help="the model name the server serves, when the command sets its own (default sparkforge-speedbar, "
-                        "which the default command passes as {served_name})")
+                   help="the start of the model name each launch serves; {served_name} is this plus a suffix made "
+                        "for that launch, which /v1/models must list (default sparkforge-speedbar)")
     s.add_argument("--vllm-root", help="the checkpoint path the server reports when it sees the checkpoint at "
                    "another path (inside a container)")
+    s.add_argument("--vllm-container", help="the container vLLM's processes run in, when the command starts or "
+                   "enters one: its processes count as the server's on the GPU (docker top)")
     s.add_argument("--startup-timeout", type=float, default=3600)
     s.add_argument("--idle-timeout", type=float, default=600,
                    help="how long to wait for other GPU processes to leave before giving up (never stops them)")
@@ -117,7 +119,6 @@ def speedbar_main(a) -> int:
     """Exit 0 with a bar decided (vLLM, explicit or none); 3 when vLLM should have supplied the bar
     and couldn't, so the run stops before any agent starts; 2 when the inputs or the GPU stop it."""
     from . import speedbar
-    from .files import publish_text
     from .gpu import GpuBusy, GpuQueryError
     from .oracle import OracleError, check_judge_input, hub_closed
     from .prompts import FIXED
@@ -128,25 +129,26 @@ def speedbar_main(a) -> int:
         contexts=a.contexts, reps=a.reps, steps=a.steps, speed_bar=a.speed_bar, retries=a.vllm_retries,
         python=a.vllm_python, command=a.vllm_command or list(DEFAULT_COMMAND),
         profile_command=None if a.no_profile else (a.vllm_profile_command or list(DEFAULT_PROFILE_COMMAND)),
-        port=a.vllm_port, served_name=a.vllm_served_name, served_root=a.vllm_root, startup_timeout_s=a.startup_timeout,
-        idle_timeout_s=a.idle_timeout, overlap_retries=a.overlap_retries)
+        port=a.vllm_port, served_name=a.vllm_served_name, served_root=a.vllm_root, container=a.vllm_container,
+        startup_timeout_s=a.startup_timeout, idle_timeout_s=a.idle_timeout, overlap_retries=a.overlap_retries)
     profile = None if a.no_profile else (a.profile_out or a.out.with_name(a.out.stem + "-vllm-decode"))
     try:
         check_judge_input(a.timed_prompts, "timed prompts file", [("--judge-out", a.judge_out)])
         texts = load_texts(a.timed_prompts)
+        ckpt = a.checkpoint.resolve(strict=True)  # the tokenizer, the identity and vLLM all read this one path
         with hub_closed():
             from transformers import AutoTokenizer
-            tok = AutoTokenizer.from_pretrained(a.checkpoint, trust_remote_code=False, local_files_only=True)
+            tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False, local_files_only=True)
         fixed = [list(tok(t, add_special_tokens=True)["input_ids"]) for t in FIXED]
-        bar = speedbar.run(a.checkpoint, s, tokenizer=tok, timed_texts=texts, fixed=fixed, judge_out=a.judge_out,
-                           profile=profile)
+        bar, timed_text = speedbar.run(ckpt, s, tokenizer=tok, timed_texts=texts, fixed=fixed, judge_out=a.judge_out,
+                                       profile=profile)
     except (speedbar.Stop, TimedError, OracleError, GpuBusy, GpuQueryError, OSError, ValueError) as e:
         print(f"speedbar: {e}", file=sys.stderr)
         return 2
     try:
-        publish_text(a.out, json.dumps(bar, indent=2, allow_nan=False) + "\n")
+        speedbar.publish(a.out, a.judge_out, bar, timed_text)
     except OSError as e:
-        print(f"speedbar: couldn't write {a.out} ({e}); any previous result there is unchanged", file=sys.stderr)
+        print(f"speedbar: {e}", file=sys.stderr)
         return 2
     for c in bar["contexts"]:
         print(f"speedbar: vLLM ctx {c['ctx']}: {c['e2e_s']:.3f} s request to last timed token, "

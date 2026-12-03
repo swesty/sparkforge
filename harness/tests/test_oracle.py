@@ -1101,10 +1101,14 @@ def registry_without(tmp_path: Path) -> str:
 
 def speedbar_cli(model: Path, tmp_path: Path, *extra: str) -> tuple[int, Path]:
     from sparkforge_harness.__main__ import main
+    import socket
     jt = tmp_path / "judge-speedbar"
+    with socket.socket() as sock:  # a port nothing listens on, which the speed bar checks before a launch
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
     rc = main(["speedbar", str(model), "--out", str(tmp_path / "speedbar.json"), "--judge-out", str(jt),
                "--timed-prompts", str(timed_texts(tmp_path, 2)), "--contexts", "12", "--reps", "2", "--steps", "3",
-               "--vllm-python", registry_without(tmp_path), "--no-profile", *extra])
+               "--vllm-python", registry_without(tmp_path), "--no-profile", "--vllm-port", str(port), *extra])
     return rc, jt / "timed.json"
 
 
@@ -1215,7 +1219,7 @@ def test_the_speedbar_cli_exits_3_when_vllm_should_supply_the_bar_and_cant(tmp_p
     script = tmp_path / "registry-llama.py"
     script.write_text("import json\nprint('SPARKFORGE-REGISTRY ' + json.dumps({'version': 'fake', "
                       "'archs': ['LlamaForCausalLM']}))\n")
-    oom = json.dumps([sys.executable, "-c", "import sys; print('CUDA out of memory'); sys.exit(1)"])
+    oom = json.dumps([sys.executable, "-c", "import sys; print('CUDA out of memory'); sys.exit(1)", "{served_name}"])
     rc, timed = speedbar_cli(model, tmp_path, "--vllm-python", json.dumps([sys.executable, str(script)]),
                              "--vllm-command", oom, "--vllm-retries", "1")
     assert rc == 3 and not timed.exists()
