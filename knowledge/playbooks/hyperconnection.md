@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: HyperConnection mixer (HC down and up GEMVs)
 
-Last checked: 2026-12-04 (sparkforge `a1d00b9` plus SHA-941's PDL-chained `verify --bench` rows, `094a5eb`; the up
+Last checked: 2026-12-04 (sparkforge `a1d00b9` plus SHA-941's PDL-chained `verify --bench` rows, whole-rotation graphs at `b5731e4`; the up
 kernel's launch-shape causes tested; published work looked up 2026-12-02 to 2026-12-04). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
@@ -95,20 +95,23 @@ others (`docs/kernels.md` quotes PR #33's range as 60.9–61.9 µs in Part 2 and
 its launches captured in one CUDA graph, each behind a programmatic edge from the launch before it (the rows named
 `<kernel> pdl`; `time_us_pdl` in `src/verify.rs`). Each launch's weight loads before its wait then overlap the
 previous launch's tail. The plain rows stay: they are the back-to-back stream launches this page quoted before.
-Three runs on spark-5 at `094a5eb`, 12 rotated copies (8 for the mixer), each graph 30 iterations: 30 launches for a
-kernel's row, 30 down/up pairs (60 launches) for the mixer's, timed per iteration (measured:
-probes:runs/2026-12-04-SHA-941-verify-pdl-chained, `-r2`, `-r3`). The graphs now hold whole weight rotations, at least 30
-iterations, so a replay never starts on copies the previous one just read (`pdl_iters`): 36 launches for a kernel's
-row and 32 pairs (64 launches) for the mixer's. Two runs at `b5731e4` read down_inject 25.8–26.0 µs, down_final
-26.4 µs, up 26.6–26.8 µs and the mixer 53.6–53.9 µs, 245–246 GB/s (measured:
-probes:runs/2026-12-04-SHA-941-verify-pdl-rotations-r1, `-r2`):
+Each graph holds whole weight rotations, at least 30 iterations, so a replay never starts on copies the previous one
+just read (`pdl_iters`): with 12 rotated copies (8 for the mixer) that is 36 launches for a kernel's row and 32
+down/up pairs (64 launches) for the mixer's, timed per iteration. The table is two runs on spark-5 at `b5731e4`, both
+columns from the same runs (measured: probes:runs/2026-12-04-SHA-941-verify-pdl-rotations-r1, `-r2`):
 
-| kernel | plain | PDL-chained | floor at 262.6 GB/s |
+| kernel | plain | PDL-chained (whole rotations) | floor at 262.6 GB/s |
 |---|---|---|---|
-| `gemv_hc_down_inject` (6.63 MB) | 29.0–29.4 µs, 225–228 GB/s | **25.9–26.0 µs, 256 GB/s (97%)** | 25.3 µs |
-| `gemv_hc_down_final` (6.55 MB) | 29.5–29.8 µs, 220–222 GB/s | **26.3–26.6 µs, 246–249 GB/s (94–95%)** | 24.9 µs |
-| `gemv_hc_up` (6.55 MB) | 28.5–29.0 µs, 226–230 GB/s | **26.2–26.8 µs, 245–250 GB/s (93–95%)** | 24.9 µs |
-| `hc_mixer`, down then up (13.2 MB) | 59.7–60.1 µs, 219–221 GB/s | **53.1–53.3 µs, 247–248 GB/s**, against the 61.9 µs bar | 50.2 µs |
+| `gemv_hc_down_inject` (6.63 MB) | 29.1–29.8 µs, 222–228 GB/s | **25.8–26.0 µs, 255–258 GB/s (97–98%)** | 25.3 µs |
+| `gemv_hc_down_final` (6.55 MB) | 29.3–29.7 µs, 221–224 GB/s | **26.4 µs, 248–249 GB/s (94%)** | 24.9 µs |
+| `gemv_hc_up` (6.55 MB) | 28.5–28.9 µs, 227–230 GB/s | **26.6–26.8 µs, 245–246 GB/s (93–94%)** | 24.9 µs |
+| `hc_mixer`, down then up (13.2 MB) | 60.0–60.9 µs, 217–220 GB/s | **53.6–53.9 µs, 245–246 GB/s (93–94%)**, against the 61.9 µs bar | 50.2 µs |
+
+Historical: three earlier runs at `094a5eb` used graphs of 30 iterations, which ended part-way through a rotation (the
+mixer's 30 pairs ended on copy 5 of 8 and the next replay restarted on copy 0), so a replay could start on weights the
+previous one had just read. They read the mixer at 53.1–53.3 µs, 247–248 GB/s, and `gemv_hc_up` at 26.2–26.8 µs;
+compare against the whole-rotation rows above, not these (measured:
+probes:runs/2026-12-04-SHA-941-verify-pdl-chained, `-r2`, `-r3`).
 
 A kernel chained to itself is not its neighbour in the step: in the graph HC down follows a block's output projection
 and HC up follows HC down, so the step's PDL overlap differs. The mixer row chains down and up as the graph does.
@@ -204,7 +207,7 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
 
 - **Does the pre-pass plus PDL design (28.15 µs in the prototype) shorten the MoE window in the graph?** The one-row
   change did not, because the window's time did not move. PDL-chained, today's one-row `gemv_hc_down_inject` already
-  takes 25.9–26.0 µs against a 25.3 µs floor (see "Current best"), so a pre-pass can save at most about 0.7 µs per
+  takes 25.8–26.0 µs against a 25.3 µs floor (see "Current best"), so a pre-pass can save at most about 0.7 µs per
   launch in that view, about 0.07 ms over 96 launches per step if fully exposed (unverified arithmetic); the
   prototype's 28.15 µs was measured against the old kernel with plain launches. Decision experiment: first run SHA-941's `moe_mixed_down`
   prefetch test ([moe-grouped-gemv.md](moe-grouped-gemv.md), open questions), since the window's loss may be on the
