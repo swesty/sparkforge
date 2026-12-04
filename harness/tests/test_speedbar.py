@@ -94,7 +94,8 @@ STAND_IN = textwrap.dedent("""\
             if timed and cfg.get("touch"):
                 with open(cfg["touch"], "ab") as f:
                     f.write(b"x")
-            n = body["max_tokens"] - (1 if mode == "short" and timed else 0)
+            first_timed = timed and sum(json.loads(x)["prompt"][1] >= 1000 for x in open(os.path.join(st, "bodies.jsonl"))) == 1
+            n = body["max_tokens"] - (1 if timed and (mode == "short" or (mode == "short_first" and first_timed)) else 0)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -228,6 +229,9 @@ def test_vllm_supplies_the_bar_and_the_tokens_the_timed_steps_consume(env):
     timed = env.timed_bodies()
     assert sorted(b["prompt"][1] for b in timed) == sorted(q["prefix"][1] for q in doc["sequences"])
     assert all(b["temperature"] == 0 and b["logprobs"] == 1 and b["max_tokens"] == STEPS + 1 for b in timed)
+    # greedy over the model's own logits: every request sets the penalties to neutral
+    assert all((b["repetition_penalty"], b["presence_penalty"], b["frequency_penalty"]) == (1.0, 0.0, 0.0)
+               for b in env.bodies())
     # the judge directory is sealed and readable by the oracle; the summary holds no token
     raw, read, manifest = timed_mod.read(env.judge)
     assert read == doc and manifest["kind"] == "vllm" and manifest["run"] == "run-1"
@@ -246,6 +250,8 @@ def test_the_harness_owns_the_launch_and_the_recipe_adds_to_it(env):
     pairs = dict(zip(argv[2::2], argv[3::2]))
     assert pairs["--host"] == "127.0.0.1" and pairs["--max-model-len"] == str(max(CONTEXTS) + STEPS + 1)
     assert pairs["--max-num-seqs"] == "1" and "--no-enable-prefix-caching" in argv
+    i = argv.index("--generation-config")  # no sampling defaults from generation_config.json
+    assert argv[i + 1] == "vllm"
     assert pairs["--served-model-name"].startswith("sparkforge-speedbar-")
     assert launch["probe"] == "from-the-recipe"  # the recipe's env reached the server
 
@@ -387,6 +393,22 @@ def test_a_measurement_a_serving_lane_overlaps_is_discarded_and_the_lane_left_ru
         lane.wait()
 
 
+def test_an_overlapped_request_that_fails_is_an_overlap_retry_not_a_server_attempt(env):
+    env.cfg["mode"] = "short_first"  # only the first timed request comes back short
+    seen = {"n": 0}
+
+    def during_first_timed():
+        if len(env.timed_bodies()) >= 1 and seen["n"] == 0:
+            seen["n"] = 1
+            return [GpuProcess(4244, "python3", 512)]
+        return []
+    env.listing_hook = during_first_timed
+    env.s.retries = 0
+    bar = env.go()
+    assert bar["kind"] == "vllm" and sum(c["discarded"] for c in bar["contexts"]) == 1
+    assert len(env.launches()) == 1 and bar["vllm"]["attempts"] == []
+
+
 def test_a_retry_waits_for_the_lane_to_leave_instead_of_overlapping_it_again(env):
     looks = {"n": 0, "from": None}
 
@@ -467,7 +489,8 @@ def recipe_doc(**kw):
 
 @pytest.mark.parametrize("arg", ["--port", "--port=8000", "--host", "--served-model-name", "--served_model_name=x",
                                  "--max-model-len", "--max-num-seqs", "--enable-prefix-caching", "--api-key",
-                                 "--uds", "--root-path"])
+                                 "--uds", "--root-path", "--generation-config", "--generation_config=auto",
+                                 "--override-generation-config"])
 def test_a_recipe_that_sets_what_the_harness_owns_is_refused(arg):
     with pytest.raises(RecipeError, match="the harness sets itself"):
         recipe_mod.parse(recipe_doc(args=[arg, "1"]))

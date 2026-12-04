@@ -20,7 +20,10 @@ it needs, never how the harness talks to it:
 The harness owns everything that decides what it measures and how it reaches the server, and a
 recipe that sets any of it is refused (`OWNED_ARGS`, `OWNED_DOCKER_ARGS`): the server listens on
 127.0.0.1 at a port the harness picks for each launch, serves a model name made for that launch,
-decodes one sequence at a time with prefix caching off, and fits the longest bench context. With
+decodes one sequence at a time with prefix caching off, and fits the longest bench context. It also
+loads no generation config (`--generation-config vllm`): vLLM's default `auto` takes sampling
+defaults such as a repetition penalty from the checkpoint's generation_config.json, which would make
+the "greedy" decode depend on a file outside the checkpoint identity. With
 docker the harness runs `docker run --rm --name <launch name> --network host --gpus all` itself,
 mounts the checkpoint read-only at the same path (with the directory its symlinks point into, so a
 Hugging Face cache snapshot resolves), and stops the container with `docker stop`.
@@ -43,7 +46,8 @@ KEYS = {"format", "runner", "image", "vllm", "python", "args", "env", "mounts", 
 # `vllm serve` options the harness sets. vLLM's parser takes `_` for `-` in option names, so names
 # are compared with underscores turned into dashes.
 OWNED_ARGS = ("--host", "--port", "--uds", "--served-model-name", "--max-model-len", "--max-num-seqs",
-              "--enable-prefix-caching", "--no-enable-prefix-caching", "--api-key", "--root-path", "--model")
+              "--enable-prefix-caching", "--no-enable-prefix-caching", "--api-key", "--root-path", "--model",
+              "--generation-config", "--override-generation-config")
 OWNED_DOCKER_ARGS = ("--name", "--rm", "--network", "--net", "-p", "--publish", "-P", "--publish-all",
                      "--entrypoint", "-d", "--detach", "--gpus")
 
@@ -112,7 +116,7 @@ def parse(doc) -> Recipe:
     bad = _owned(r.args, OWNED_ARGS)
     if bad:
         raise RecipeError(f"recipe args set {bad}, which the harness sets itself (bind, port, served name, context "
-                          "length, one sequence, prefix caching off)")
+                          "length, one sequence, prefix caching off, no generation config)")
     bad = _owned(r.docker_args, OWNED_DOCKER_ARGS)
     if bad:
         raise RecipeError(f"recipe docker_args set {bad}, which the harness sets itself (container name and removal, "
@@ -143,7 +147,8 @@ def checkpoint_mount(ckpt: Path) -> Path:
 def serve_args(ckpt: Path, *, port: int, name: str, max_model_len: int) -> list[str]:
     """The `vllm serve` arguments the harness owns, checkpoint first."""
     return ["serve", str(ckpt), "--host", "127.0.0.1", "--port", str(port), "--served-model-name", name,
-            "--max-model-len", str(max_model_len), "--max-num-seqs", "1", "--no-enable-prefix-caching"]
+            "--max-model-len", str(max_model_len), "--max-num-seqs", "1", "--no-enable-prefix-caching",
+            "--generation-config", "vllm"]
 
 
 def _docker(r: Recipe, name: str | None, entry: list[str], rest: list[str], mounts: list[str],

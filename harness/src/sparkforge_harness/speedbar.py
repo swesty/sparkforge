@@ -130,7 +130,10 @@ def complete(port: int, model: str, prompt: list[int], produce: int, *, timeout:
     it isn't a valid measurement. "error" is written here; "detail" may quote the server (judge-only)."""
     body = {"model": model, "prompt": prompt, "max_tokens": produce, "min_tokens": produce, "ignore_eos": True,
             "temperature": 0, "stream": True, "stream_options": {"include_usage": True}, "return_token_ids": True,
-            "logprobs": 1}  # vLLM then computes a log-softmax every step, as the judge's engines do
+            "logprobs": 1,  # vLLM then computes a log-softmax every step, as the judge's engines do
+            # greedy over the model's own logits: no penalty, whatever a generation_config.json says
+            # (the launch also passes --generation-config vllm)
+            "repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     times, counts, ids_all, lps, usage, done = [], [], [], [], None, False
     t0 = time.perf_counter()
@@ -321,17 +324,18 @@ def _attribute(server: Server, name: str, s: Settings) -> set[int]:
 
 
 def _measure_one(server: Server, name: str, s: Settings, prefix: list[int], allowed: set[int]) -> dict:
-    """One timed sequence on an otherwise idle GPU; an overlapped run is discarded and retried."""
+    """One timed sequence on an otherwise idle GPU; an overlapped run is discarded and retried, even when
+    its request failed (the other process may be why), as long as the server is still up."""
     discarded = []
     for _ in range(s.overlap_retries + 1):
         gpu_mod.wait_idle(allowed, timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
         with gpu_mod.Watch(allowed, poll_s=s.watch_poll_s, query=s.gpu_query) as w:
             r = _complete(server.port, name, prefix, s.steps + 1) if w.clean else None
-        if r is not None and "error" in r:
-            raise _Attempt(f"vLLM gave no valid measurement: {r['error']}", r.get("detail", ""))
         if not server.alive():
             raise _Attempt("the vLLM server exited during the measurement")
         if w.clean:
+            if "error" in r:
+                raise _Attempt(f"vLLM gave no valid measurement: {r['error']}", r.get("detail", ""))
             r["discarded"] = discarded
             return r
         discarded.append(w.why())

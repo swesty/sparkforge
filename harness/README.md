@@ -111,7 +111,8 @@ Built so far:
     decodes each timed sequence once: single stream, greedy, `logprobs` 1, steps+1 tokens. The time is
     taken at the client, from the request to the last timed token, so work vLLM moves into prefill
     counts. Each measurement runs under the same GPU watch as the oracle; an overlapped one is
-    discarded and retried, and the other process is never touched.
+    discarded and retried (even when its request failed, while the server is still up), and the other
+    process is never touched.
   - The bar is vLLM's times when vLLM measured and no bar was set, the set bar otherwise, and none
     when vLLM doesn't implement the model or the bar is `none`. The planner's ceiling is never the bar.
     The timed tokens are vLLM's when vLLM supplies the bar, and the held-out text's own otherwise.
@@ -125,7 +126,10 @@ Built so far:
     mounts and `docker run` options. The harness owns the rest, and a recipe that sets any of it is
     refused: vLLM listens on 127.0.0.1 at a new free port for each launch, serves a model name made for
     that launch (which `/v1/models` must list, with this checkpoint as its root, before any prompt is
-    sent), decodes one sequence at a time with prefix caching off, and fits the longest context. A
+    sent), decodes one sequence at a time with prefix caching off, fits the longest context, and loads
+    no generation config (`--generation-config vllm`, so a repetition penalty in the checkpoint's
+    `generation_config.json` can't change the greedy tokens; each request also sets the penalties to
+    neutral). A
     docker launch is `docker run --rm --name <launch name> --network host --gpus all` with the
     checkpoint mounted read-only at the same path (with the directory its symlinks point into, so a
     Hugging Face cache snapshot resolves), the recipe's environment passed by name, and `docker stop`
