@@ -73,54 +73,84 @@ pub struct VerifyRecord {
     pub worst_error: f64,
     pub tolerance: f64,
     pub passed: bool,
+    /// True when the row checks a kernel `verify --allow-gaps` planned in place of the model's own
+    /// ([`crate::gaps::PlainForm`]): it passing verifies nothing about the model.
+    pub stand_in: bool,
     pub us: Option<f64>,
     pub gbs: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct VerifyReport {
-    /// True when every row passed, which is when `verify` exits zero.
+    /// True when every row passed, which is when `verify` exits zero. A stand-in row can only make
+    /// it false: one that fails is still a broken kernel, and one that passes is not counted in
+    /// `verified`.
     pub passed: bool,
     /// True when `verify --allow-gaps` planned around blocking gaps: the rows cover only the part
     /// of the config the planner can plan, so a pass is not a pass for the whole model.
     pub partial: bool,
-    /// The blocking gaps the plan set aside, empty unless partial.
+    /// Rows that passed and check the model's own kernels (not stand-ins).
+    pub verified: usize,
+    /// Stand-in rows, passed or not; none are counted in `verified`.
+    pub stand_ins: usize,
+    /// The blocking gaps the plan set aside, empty unless partial: the work still open for this model.
     pub skipped: Vec<SkippedGap>,
     pub tolerance: f64,
     pub rows: Vec<VerifyRecord>,
     pub env: Env,
 }
 
-/// A gap `verify --allow-gaps` set aside: a `sparkforge gaps` record without its value. The verify
-/// result is shared more widely than the config (a CI artifact, the judge's results), and an unread
-/// key may hold anything, a credential included, so the value stays in the config and in the
-/// owner-only `gaps --json` report.
+/// A gap `verify --allow-gaps` set aside: a `sparkforge gaps` record without its value, plus what
+/// the plan has in its place. The verify result is shared more widely than the config (a CI
+/// artifact, the judge's results), and an unread key may hold anything, a credential included, so
+/// the value stays in the config and in the owner-only `gaps --json` report.
 #[derive(Clone, Debug, Serialize)]
 pub struct SkippedGap {
     pub kind: crate::gaps::GapKind,
     pub path: String,
     pub reason: String,
+    /// What the plan has in place of a removed feature ([`crate::gaps::PlainForm::replaced_by`]);
+    /// null for an unread key, an unknown family, or a gap with no plain form.
+    pub replaced_by: Option<String>,
+    /// The generated kernels the plain form replaced, so their rows are stand-ins.
+    pub stand_in_kernels: Vec<String>,
 }
 
 impl From<&crate::gaps::Gap> for SkippedGap {
     fn from(g: &crate::gaps::Gap) -> Self {
-        SkippedGap { kind: g.kind, path: g.path.clone(), reason: g.reason.clone() }
+        SkippedGap { kind: g.kind, path: g.path.clone(), reason: g.reason.clone(), replaced_by: None, stand_in_kernels: vec![] }
     }
 }
 
-/// The report for `verify`'s rows, with the same pass rule as its text output (`err < tol`), and
-/// the blocking gaps `verify --allow-gaps` skipped (none for a plain `verify`).
-pub fn verify_report(rows: &[Row], tol: f64, env: Env, skipped: Vec<SkippedGap>) -> VerifyReport {
+/// The report for `verify`'s rows, with the same pass rule as its text output (`err < tol`), the
+/// rows that check `stand_ins`, and the blocking gaps `verify --allow-gaps` skipped (none for a
+/// plain `verify`, with no stand-ins).
+pub fn verify_report(rows: &[Row], tol: f64, env: Env, skipped: Vec<SkippedGap>, stand_ins: &crate::gaps::StandIns) -> VerifyReport {
     let rows: Vec<VerifyRecord> = rows.iter().map(|r| VerifyRecord {
         kernel: r.kernel.clone(),
         case: r.case.clone(),
         worst_error: r.err,
         tolerance: tol,
         passed: r.err < tol,
+        stand_in: stand_ins.row(r),
         us: r.us,
         gbs: r.gbs,
     }).collect();
-    VerifyReport { passed: rows.iter().all(|r| r.passed), partial: !skipped.is_empty(), skipped, tolerance: tol, rows, env }
+    VerifyReport {
+        passed: rows.iter().all(|r| r.passed),
+        partial: !skipped.is_empty(),
+        verified: rows.iter().filter(|r| r.passed && !r.stand_in).count(),
+        stand_ins: rows.iter().filter(|r| r.stand_in).count(),
+        skipped,
+        tolerance: tol,
+        rows,
+        env,
+    }
+}
+
+/// The line `verify --allow-gaps` ends a partial result with.
+pub fn partial_summary(r: &VerifyReport) -> String {
+    format!("{} check(s) verified for this model, {} stand-in(s) not counted, {} gap(s) open", r.verified, r.stand_ins, r.skipped.len())
 }
 
 /// One context length of the decode bench.
