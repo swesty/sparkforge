@@ -97,7 +97,11 @@ its launches captured in one CUDA graph, each behind a programmatic edge from th
 previous launch's tail. The plain rows stay: they are the back-to-back stream launches this page quoted before.
 Three runs on spark-5 at `094a5eb`, 12 rotated copies (8 for the mixer), each graph 30 iterations: 30 launches for a
 kernel's row, 30 down/up pairs (60 launches) for the mixer's, timed per iteration (measured:
-probes:runs/2026-12-04-SHA-941-verify-pdl-chained, `-r2`, `-r3`):
+probes:runs/2026-12-04-SHA-941-verify-pdl-chained, `-r2`, `-r3`). The graphs now hold whole weight rotations, at least 30
+iterations, so a replay never starts on copies the previous one just read (`pdl_iters`): 36 launches for a kernel's
+row and 32 pairs (64 launches) for the mixer's. Two runs at `b5731e4` read down_inject 25.8–26.0 µs, down_final
+26.4 µs, up 26.6–26.8 µs and the mixer 53.6–53.9 µs, 245–246 GB/s (measured:
+probes:runs/2026-12-04-SHA-941-verify-pdl-rotations-r1, `-r2`):
 
 | kernel | plain | PDL-chained | floor at 262.6 GB/s |
 |---|---|---|---|
