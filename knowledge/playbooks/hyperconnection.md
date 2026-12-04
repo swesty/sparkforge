@@ -95,7 +95,8 @@ others (`docs/kernels.md` quotes PR #33's range as 60.9–61.9 µs in Part 2 and
 its launches captured in one CUDA graph, each behind a programmatic edge from the launch before it (the rows named
 `<kernel> pdl`; `time_us_pdl` in `src/verify.rs`). Each launch's weight loads before its wait then overlap the
 previous launch's tail. The plain rows stay: they are the back-to-back stream launches this page quoted before.
-Three runs on spark-5 at `094a5eb`, 12 rotated copies (8 for the mixer), graphs of 30 launches (measured:
+Three runs on spark-5 at `094a5eb`, 12 rotated copies (8 for the mixer), each graph 30 iterations: 30 launches for a
+kernel's row, 30 down/up pairs (60 launches) for the mixer's, timed per iteration (measured:
 probes:runs/2026-12-04-SHA-941-verify-pdl-chained, `-r2`, `-r3`):
 
 | kernel | plain | PDL-chained | floor at 262.6 GB/s |

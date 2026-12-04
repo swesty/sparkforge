@@ -1513,7 +1513,7 @@ impl Ctx<'_> {
             };
             let plain = time_us(&s, iters, |i| one(i, s.launch_builder(f)))?;
             let pdl = if chained { Some(time_us_pdl(self.e, iters, |i, ch| one(i, ch.launch(f)?))?) } else { None };
-            Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {iters}, {copies} copies")))))
+            Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {iters} launches, {copies} copies")))))
         } else {
             let wb = r * l;
             let copies = self.hc_copies(wb * 2);
@@ -1531,7 +1531,7 @@ impl Ctx<'_> {
             };
             let plain = time_us(&s, iters, |i| one(i, s.launch_builder(f)))?;
             let pdl = if chained { Some(time_us_pdl(self.e, iters, |i, ch| one(i, ch.launch(f)?))?) } else { None };
-            Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {iters}, {copies} copies")))))
+            Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {iters} launches, {copies} copies")))))
         }
     }
 
@@ -1583,7 +1583,11 @@ impl Ctx<'_> {
         let budget = 1.15 * bytes / (245.0 * 1e3);
         self.push("hc_mixer", format!("gemv_hc_down_inject + gemv_hc_up back to back, {copies} copies; budget {budget:.1} us (1.15 x weights / 245 GB/s)"), 0.0, Some(us), bytes);
         if let Some(t) = pdl {
-            self.push("hc_mixer pdl", format!("the same pairs, PDL-chained graph of {iters}; budget {budget:.1} us"), 0.0, Some(t), bytes);
+            // Timing only: the chained replay's output is not checked, so the row carries the larger
+            // error of the two kernels' own rows (infinite if either is missing or not finite) and
+            // fails whenever either check does.
+            let err = [&kd.entry, &ku.entry].iter().map(|e| self.rows.err(e).filter(|x| x.is_finite()).unwrap_or(f64::INFINITY)).fold(0.0, f64::max);
+            self.push("hc_mixer pdl", format!("the same pairs, PDL-chained graph of {iters} pairs ({} launches); budget {budget:.1} us; timing only, error from the two kernels' rows", 2 * iters), err, Some(t), bytes);
         }
         Ok(())
     }
