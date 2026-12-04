@@ -20,6 +20,11 @@ judge_out (judge-only):
     reference/held_out/<n>.safetensors
     manifest.json                    the same, for this directory
 
+The references are computed with the GPU otherwise idle ("The oracle measures with the GPU
+otherwise idle", `gpu`): the oracle waits for any other GPU process to leave before it loads the
+model, and if one appears while the references are computed they are discarded and computed again.
+It never stops the other process. A reference computed on the CPU shares no GPU and skips this.
+
 The held-out texts come from the judge's own file (`held_out_prompts`), which must lie outside the
 repository checkout, the installed package and both output directories; they are never in the
 package. The fixed manifest records the checkpoint's identity (`provenance`), which `speedbar`
@@ -56,6 +61,7 @@ import uuid
 from pathlib import Path
 
 from . import floor as floor_mod
+from . import gpu as gpu_mod
 from .prompts import PromptError, load_held_out, tokenize_sets
 from .files import NotRegular, read_regular
 from .provenance import checkpoint_identity
@@ -692,6 +698,40 @@ def recover(pairs: list[tuple[Path, str]]) -> list[str]:
     return did
 
 
+def _uses_gpu(torch, device: str) -> bool:
+    """Whether the reference runs on CUDA: then the GPU must be otherwise idle, and nvidia-smi must work
+    to show it."""
+    return device != "cpu" and torch.cuda.is_available()
+
+
+def _references(model, sets: dict, so: Path, sj: Path) -> dict:
+    """Every reference and the floor; returns the floor."""
+    dirs = {"fixed": so, "held_out": sj}
+    set_attention(model, "sdpa")
+    # Each reference is checked as soon as it is written. Only the fixed set's are kept, for the
+    # floor comparison below; a held-out one is dropped at once, so memory doesn't grow with the
+    # size of the judge's set (float32 logits over a 128K vocabulary are 0.5 MB per token).
+    fixed_reference = []
+    for name, prompts in sets.items():
+        for n, ids in enumerate(prompts):
+            r = forward_dump(model, ids, dirs[name] / "reference" / name / f"{n}.safetensors")
+            check_finite(r, f"the {name} reference for prompt {n}")
+            if name == "fixed":
+                fixed_reference.append(r)
+            del r
+    set_attention(model, "eager")
+    other = [forward_dump(model, ids, so / "floor" / "fixed" / f"{n}.safetensors")
+             for n, ids in enumerate(sets["fixed"])]
+    for n, o in enumerate(other):
+        check_finite(o, f"the floor run for fixed prompt {n}")
+    return floor_mod.floor([floor_mod.compare(r, o) for r, o in zip(fixed_reference, other)])
+
+
+IDLE_TIMEOUT_S = 600
+IDLE_POLL_S = 5
+OVERLAP_RETRIES = 3
+
+
 def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow_remote_code: bool = False,
         max_tokens: int = 512, device: str = "auto") -> dict:
     """Records the reference and the floor for one checkpoint: the fixed set into `out`, the
@@ -710,8 +750,11 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
     with publication_lock([out, judge_out]), hub_closed():
         for line in clear_staging([out, judge_out]) + recover([(judge_out, "held_out"), (out, "fixed")]):
             print(f"oracle: {line}", file=sys.stderr)
-        return _run_locked(ckpt, out, judge_out, held_out_prompts, cfg, torch, transformers, max_tokens, device,
-                           quant_kwargs, quantization)
+        try:
+            return _run_locked(ckpt, out, judge_out, held_out_prompts, cfg, torch, transformers, max_tokens, device,
+                               quant_kwargs, quantization)
+        except (gpu_mod.GpuBusy, gpu_mod.GpuQueryError) as e:
+            raise OracleError(f"{e}; nothing was published") from e
 
 
 def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, cfg: dict, torch, transformers,
@@ -737,6 +780,10 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             raise OracleError(str(e)) from e
         (so / "prompts.json").write_text(json.dumps({"fixed": sets["fixed"]}) + "\n")
         (sj / "prompts.json").write_text(json.dumps({"held_out": sets["held_out"]}) + "\n")
+        gpu_on = _uses_gpu(torch, device)  # a CPU reference doesn't share the GPU, so it needs no idle GPU
+        say = lambda m: print(f"oracle: {m}", file=sys.stderr)  # noqa: E731
+        if gpu_on:
+            gpu_mod.wait_idle({os.getpid()}, timeout_s=IDLE_TIMEOUT_S, poll_s=IDLE_POLL_S, say=say)
         try:
             # use_kernels=False: transformers 5 loads Hugging Face Hub kernels by default
             # (USE_HUB_KERNELS defaults to YES), swapping downloaded code into the model on CUDA, so
@@ -753,24 +800,31 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
                               f"{type(e).__name__}: {e}") from e
         check_load(ckpt, info)
         model.eval()
-        dirs = {"fixed": so, "held_out": sj}
-        # Each reference is checked as soon as it is written. Only the fixed set's are kept, for the
-        # floor comparison below; a held-out one is dropped at once, so memory doesn't grow with the
-        # size of the judge's set (float32 logits over a 128K vocabulary are 0.5 MB per token).
-        fixed_reference = []
-        for name, prompts in sets.items():
-            for n, ids in enumerate(prompts):
-                r = forward_dump(model, ids, dirs[name] / "reference" / name / f"{n}.safetensors")
-                check_finite(r, f"the {name} reference for prompt {n}")
-                if name == "fixed":
-                    fixed_reference.append(r)
-                del r
-        set_attention(model, "eager")
-        other = [forward_dump(model, ids, so / "floor" / "fixed" / f"{n}.safetensors")
-                 for n, ids in enumerate(sets["fixed"])]
-        for n, o in enumerate(other):
-            check_finite(o, f"the floor run for fixed prompt {n}")
-        noise = floor_mod.floor([floor_mod.compare(r, o) for r, o in zip(fixed_reference, other)])
+        for _ in range(OVERLAP_RETRIES + 1):
+            if gpu_on:
+                gpu_mod.wait_idle({os.getpid()}, timeout_s=IDLE_TIMEOUT_S, poll_s=IDLE_POLL_S, say=say)
+            failed = None
+            with gpu_mod.Watch({os.getpid()}) if gpu_on else gpu_mod.Unwatched() as watch:
+                if watch.clean:  # a process already listed at the start spoils the pass before it runs
+                    try:
+                        noise = _references(model, sets, so, sj)
+                    except torch.cuda.OutOfMemoryError as e:  # retried only if another process overlapped
+                        failed = e
+            if watch.clean:
+                if failed is not None:
+                    raise failed
+                break
+            say(f"discarded the references: {watch.why()}"
+                + (f" (the pass ran out of GPU memory: {failed})" if failed is not None else "")
+                + "; computing them again")
+            failed = None
+            if gpu_on:
+                torch.cuda.empty_cache()
+            for d in (so / "reference", so / "floor", sj / "reference"):
+                shutil.rmtree(d, ignore_errors=True)
+        else:
+            raise OracleError(f"every one of {OVERLAP_RETRIES + 1} reference runs was overlapped by another GPU process "
+                              f"({watch.why()}); the oracle never stops another process, so free the GPU and rerun")
         (so / "floor.json").write_text(json.dumps({"runs": ["sdpa", "eager"], **noise}, indent=2,
                                                   allow_nan=False) + "\n")
         if checkpoint_identity(ckpt) != identity:
