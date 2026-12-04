@@ -109,12 +109,20 @@ fn time_us_pdl(e: &Engine, iters: u32, mut f: impl for<'a> FnMut(u32, &mut Chain
     anyhow::ensure!(nodes == launches && edges + 1 == launches,
         "PDL timing graph has {nodes} nodes and {edges} programmatic edges for {launches} chained launches");
     let g = finished?.context("PDL timing graph recorded nothing")?;
-    g.launch()?;
-    let a = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    g.launch()?;
-    let b = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    b.synchronize()?;
-    Ok(a.elapsed_ms(&b)? as f64 * 1e3 / iters as f64)
+    let timed = (|| -> Result<f64> {
+        g.launch()?;
+        let a = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+        g.launch()?;
+        let b = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+        b.synchronize()?;
+        Ok(a.elapsed_ms(&b)? as f64 * 1e3 / iters as f64)
+    })();
+    // The caller frees the buffers on its own stream once this returns, so every submitted replay
+    // must finish first, whichever step above failed.
+    let drained = s.synchronize();
+    let us = timed?;
+    drained?;
+    Ok(us)
 }
 
 /// Evicts L2 by writing `bytes` of zeros over a scratch buffer on `s` (`alloc_zeros`, a memset on
@@ -1456,8 +1464,10 @@ impl Ctx<'_> {
         let bytes = gp.n as usize * gp.k as usize * 2;
         let (us, pdl) = if self.o.bench { let (t, c) = self.hc_time(hc, k, f, gp.n as usize, r, l)?; (Some(t), c) } else { (None, None) };
         self.push(entry, case, err, us, bytes as f64);
+        // Timing only: the chained replay's output is not checked, so the row carries the plain
+        // row's error and fails whenever that check does.
         if let Some((t, case)) = pdl {
-            self.push(&format!("{entry} pdl"), case, 0.0, Some(t), bytes as f64);
+            self.push(&format!("{entry} pdl"), format!("{case}; timing only, error from the row above"), err, Some(t), bytes as f64);
         }
         Ok(())
     }
