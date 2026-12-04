@@ -5,8 +5,8 @@ Author: swesty
 
 # Playbook: HyperConnection mixer (HC down and up GEMVs)
 
-Last checked: 2026-12-03 (sparkforge `cd51327`: the one-row HC down kernel merged in PR #90, HC over-floor
-re-measured on main with and without PDL; published work looked up 2026-12-02). Labels and source names are
+Last checked: 2026-12-04 (sparkforge `a1d00b9` plus SHA-941's PDL-chained `verify --bench` rows, `094a5eb`; the up
+kernel's launch-shape causes tested; published work looked up 2026-12-02 to 2026-12-04). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** Flash Next's HyperConnection (HC) mixer, which mixes the 4-stream residual (4 × 2,560 BF16 values per
@@ -91,6 +91,25 @@ Across PR #33's runs the mixer measured 60.8–62.3 µs, on days when the Llama 
 GB/s instead of the 245 GB/s the bar assumes, so the mixer meets its bar in some sessions and misses it by up to 0.4 µs in
 others (`docs/kernels.md` quotes PR #33's range as 60.9–61.9 µs in Part 2 and 60.8–62.3 µs in Part 4) (measured: PR #33, `docs/kernels.md` Part 4). Compare against a same-session reference.
 
+**PDL-chained, as the decode graph launches them.** `verify --bench` also times each HC kernel, and the mixer, with
+its launches captured in one CUDA graph, each behind a programmatic edge from the launch before it (the rows named
+`<kernel> pdl`; `time_us_pdl` in `src/verify.rs`). Each launch's weight loads before its wait then overlap the
+previous launch's tail. The plain rows stay: they are the back-to-back stream launches this page quoted before.
+Three runs on spark-5 at `094a5eb`, 12 rotated copies (8 for the mixer), graphs of 30 launches (measured:
+probes:runs/2026-12-04-SHA-941-verify-pdl-chained, `-r2`, `-r3`):
+
+| kernel | plain | PDL-chained | floor at 262.6 GB/s |
+|---|---|---|---|
+| `gemv_hc_down_inject` (6.63 MB) | 29.0–29.4 µs, 225–228 GB/s | **25.9–26.0 µs, 256 GB/s (97%)** | 25.3 µs |
+| `gemv_hc_down_final` (6.55 MB) | 29.5–29.8 µs, 220–222 GB/s | **26.3–26.6 µs, 246–249 GB/s (94–95%)** | 24.9 µs |
+| `gemv_hc_up` (6.55 MB) | 28.5–29.0 µs, 226–230 GB/s | **26.2–26.8 µs, 245–250 GB/s (93–95%)** | 24.9 µs |
+| `hc_mixer`, down then up (13.2 MB) | 59.7–60.1 µs, 219–221 GB/s | **53.1–53.3 µs, 247–248 GB/s**, against the 61.9 µs bar | 50.2 µs |
+
+A kernel chained to itself is not its neighbour in the step: in the graph HC down follows a block's output projection
+and HC up follows HC down, so the step's PDL overlap differs. The mixer row chains down and up as the graph does.
+So these rows say how close each kernel's own reads come to the floor when its loads may start early; they do not
+predict a change's step gain, which still comes from paired 4K runs.
+
 ## What the measurements say
 
 1. **The bytes are right; the time is lost to how they are read.** Nsight Compute reads 6.72 MB per down launch and
@@ -107,7 +126,9 @@ others (`docs/kernels.md` quotes PR #33's range as 60.9–61.9 µs in Part 2 and
    and a 30% L2 hit rate (unverified cause: each CTA re-reads its stream's state, block output and norm weights from
    L2). The up kernel
    (320 CTAs, 1.33 waves, 48 registers, 71% occupancy) shows `long_scoreboard` 97.1 and `barrier` 22.4 (measured: ncu
-   summary). Over the whole step, GB10's GPU metrics show SMs resident all the time but issuing on 6.5–7.7% of cycles
+   summary). **Stale for the up kernel:** these are `b5efc54` figures from before PDL. Since PDL phase 2 it holds its
+   weight rows in registers before the wait: 69 registers, 3 CTAs per SM, about 2.2 waves (measured: ptxas register count in
+   probes:SHA-941-hc-up/README.md), and removing the barrier or the extra waves does not make it faster (see "Tried"). Over the whole step, GB10's GPU metrics show SMs resident all the time but issuing on 6.5–7.7% of cycles
    while HC down overlaps its predecessor (measured: probes:SHA-941-hc-down/README.md, GPU-metrics section).
 4. **PDL helps the HC kernels most.** With PDL phase 2, HC down and up load their weight rows into registers before
    `griddepcontrol.wait`. Their critical-path time fell most of any kernel: `gemv_hc_up` −1.33 ms and
@@ -154,6 +175,7 @@ others (`docs/kernels.md` quotes PR #33's range as 60.9–61.9 µs in Part 2 and
 | Separate combine-and-norm pre-pass (4 CTAs, 1.27 µs alone), then the one-row GEMV launched with PDL | **28.15 µs, 236 GB/s**, 3.7 µs (12%) faster than the real kernel's 31.84 µs in the same runs; bit-identical `state_out` and `norm_out` | measured: hcdown-shape README, follow-up (`prologue.cu`); not built in sparkforge, not tried in the graph |
 | One-row HC down in sparkforge (combine and norm still fused, one CTA of 320 threads per row, no merge or counters) | isolated 31.1 → 29.1 µs, mixer 62.6 → 58.2 µs; 4K step unchanged; greedy tokens differ. **Merged in PR #90** (`1338fe6`) for simplicity, not speed | measured: probes:SHA-941-hc-down/README.md; code: `HC_DOWN`, `plan_gemv_hc` |
 | Same, with `__launch_bounds__(320, 3)` | 64 registers, 3 CTAs per SM; isolated unchanged (28.7, 29.3 µs; one 41.3 µs outlier), step unchanged | measured: probes:runs/2026-12-02-SHA-941-verify-one-row-3-per-sm, probes:SHA-941-hc-down/README.md |
+| Up kernel launch shape (SHA-941): (w) warp-local SiLU, no CTA barrier; (f) a warp's 4 rows flattened to 5 16-byte chunks per lane, 44 registers, 1.33 waves; (f2) as (f) with 2 outputs per warp, 160 CTAs, one wave | plain 30.01 / 29.99 / 31.08 µs against the real kernel's 29.90; PDL-chained 28.35 / 28.08 / 28.65 against 27.72 (236.4 GB/s). None faster; all outputs equal the real kernel's. The barrier, uneven lanes and wave tail are not where the time goes | measured: probes:SHA-941-hc-up/README.md (medians of five runs, emitted from main `df25795`) |
 | PDL phase 1 (every kernel waits first) | within 0.3 ms of no PDL, opposite signs; no gain claimed | measured: probes:SHA-948-pdl/README.md |
 | PDL phase 2 (HC kernels load weight rows into registers before the wait) | HC up −1.33 ms, HC down −0.53 ms critical path; step −0.56 ms | measured: probes:SHA-948-pdl/README.md |
 
@@ -170,12 +192,16 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
 | Fused up projection and gated mean, gate logits never written (Triton) | lab:REPORT.md §13.4 | measured on GB10: bit-identical, 1.10–1.14× faster at decode sizes, prefill −3.2% | Already sparkforge's `gemv_hc_up` design (fusion F2) |
 | HC normalize split over 256-column slices: 40 blocks per decode row instead of 4, the same partial sums in the same order | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `flashnext_hc.cu` (`fn_hc_normalize_cols`), commit `7ce7737ee`, 2026-10-25 | served one stream 23.83 tok/s against main's 23.58 / 23.66 (host not named in the commit message; TensorFold targets DGX Spark) | The same lesson as item 2: a 4-CTA normalize is too narrow for 48 SMs. Fits the pre-pass design if its 1.27 µs matters |
 | Fused BF16 read-out for prompt passes: the down projection forms the normed rows in shared memory, the up projection recomputes them in its epilogue and mixes the streams there; 3 launches instead of 5 | TensorFold `202e7e26a`, `flashnext_hcn.cu`, commits `12233bee5` and `542deb953` (2026-11-20); receipt `docs/receipts/flashnext-readout-fused/README.md` (2026-11-24) | On GB10 by its authors, prefill: time to first token −3.5% / −2.8% / −3.1% at 8K / 32K / 64K (−3.6% at 2,571 tokens), every output byte equal to the 5-launch chain | A prefill design (HC prefill kernels are milestone M7 in the add-hyperconnection proposal). At decode, recomputing the norm in `gemv_hc_up` instead of reading `normalized` saves little: the normalized streams are 20 KB |
+| Mix as one low-latency split-K CuTe GEMM (FlashInfer PR #4266) with SiLU, sigmoid, gating and the stream reduction in its epilogues; the combine as a separate split-K kernel for small M | LMSYS blog "Qwen3.8 Flash Next" (2026-08-26), no license stated | measured by its authors on **B300** at M = 4: mix 12.36 → 6.03 µs, combine 4.17 → 2.13 µs; no GB10 numbers | Ideas only: a CuTe sm100 mainloop is tuned for datacenter Blackwell and likely needs `tcgen05`/TMA, which GB10 lacks. The epilogue fusion is already `gemv_hc_up`'s (F2); split-K for small M belongs to SHA-979 (M = 2..5) |
 | Decode HC down and up on `mma.sync` tiles over 4-bit affine weights (32-element groups with scale and bias), split K with a separate reduce | TensorFold `202e7e26a`, `flashnext_hc.cu` (`fn_hc_down`, `fn_hc_reduce_act`, `fn_hc_upmix`) | No isolated number published; the receipt above notes the FP4-Local checkpoint's HC weights are BF16, so this path serves requantized checkpoints | The byte lever again, at 4 bits: an accuracy question first (logit agreement), then a kernel |
 
 ## Open questions
 
 - **Does the pre-pass plus PDL design (28.15 µs in the prototype) shorten the MoE window in the graph?** The one-row
-  change did not, because the window's time did not move. Decision experiment: first run SHA-941's `moe_mixed_down`
+  change did not, because the window's time did not move. PDL-chained, today's one-row `gemv_hc_down_inject` already
+  takes 25.9–26.0 µs against a 25.3 µs floor (see "Current best"), so a pre-pass can save at most about 0.7 µs per
+  launch in that view, about 0.07 ms over 96 launches per step if fully exposed (unverified arithmetic); the
+  prototype's 28.15 µs was measured against the old kernel with plain launches. Decision experiment: first run SHA-941's `moe_mixed_down`
   prefetch test ([moe-grouped-gemv.md](moe-grouped-gemv.md), open questions), since the window's loss may be on the
   MoE side; then build the pre-pass plus one-row GEMV and time the 4K PDL step against base runs interleaved in
   the same session. Adopt only if the step gains by the paired rule in [../README.md](../README.md) ("Reading the
@@ -196,7 +222,9 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
 
 1. `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --bench` on spark-5 times each
    HC kernel over rotated weight copies (max(8, 3 × L2)), the mixer against its 61.9 µs bar, and checks the down
-   kernel with and without a pending combine plus a bitwise replay over a NaN sentinel.
+   kernel with and without a pending combine plus a bitwise replay over a NaN sentinel. Each kernel the decode graph
+   captures behind a programmatic edge (`Generated::pdl`) gets a second row, `<kernel> pdl`, timed PDL-chained in
+   one graph; SHA-941's 236 GB/s criterion is read from those rows.
 2. Read the Llama `gemv_lm_head` in the same session; the mixer's bar assumes 245 GB/s.
 3. Confirm in the graph with `byte_budget.py` and `window_rank.py`, as in [gemv-m1.md](gemv-m1.md#measuring-a-gemv-on-gb10).
    Rank windows: HC down shares a window with whichever kernel precedes it, and a faster HC down can leave the window
