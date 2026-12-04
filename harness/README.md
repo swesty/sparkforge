@@ -34,6 +34,24 @@ Built so far:
   the fixed prompts (in `prompts.py`, meant to be visible) and the judge's held-out prompts, measures
   the reference's noise floor from a second run with a different attention implementation, and writes a
   SHA-256 manifest in each directory.
+  - `--timed <dir>` takes a speed bar run's judge directory and records, for each of its timed
+    sequences, the reference at positions ctx-1 to ctx+steps-1 (the prefill's last position, then
+    each timed step's) into `--judge-out` (`timed/<ctx>-<rep>.safetensors`: positions, the token the
+    judge forces there, top-1, its logprob and the top-1 logprob, float32, from one sdpa pass that keeps
+    only those rows' logits). `timed.json` is copied beside them, and the fixed manifest records its
+    sha256 and the speed bar run. `--timed` inside `--out` is refused, since agents read `--out`.
+  - A speed bar judge directory is written once: each run creates a new one (an existing path is
+    refused), and its last write is `manifest.json`, with the sha256 of every other file in it and of
+    the agent-readable summary the run wrote. The oracle refuses a directory without a manifest (a run
+    that didn't finish), a file or summary that no longer matches its sha256, a manifest that lists
+    a path outside the directory, a run that decided no timed tokens, tokens for another checkpoint, and
+    a timed prefix that shares a 16-token prefix-cache block with a fixed prompt. All of this is
+    checked before the model loads. There are no locks: nothing in a sealed directory is ever replaced.
+  - Two timed prefixes that share their first 16 tokens are refused, and so are two identical
+    prefixes however short.
+  - A Hugging Face cache snapshot (`snapshots/<rev>/`, with every shard a symlink into `../../blobs/`)
+    has an identity: an index's shard names are checked as written, and only a name that itself leaves
+    the directory (`..`, an absolute path) is refused.
   - Nothing is downloaded while the oracle loads or runs the model: the Hugging Face Hub is kept
     offline and the kernel cache empty, so a quantizer that asks for a Hub kernel fails, with no
     reference, instead of fetching one. Those settings are process-wide, so the oracle runs as its

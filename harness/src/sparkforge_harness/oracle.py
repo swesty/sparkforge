@@ -18,7 +18,19 @@ out (agent-readable):
 judge_out (judge-only):
     prompts.json                     {"held_out": token ids per prompt}
     reference/held_out/<n>.safetensors
+    timed.json                       (with --timed) the timed sequences the speed bar decided (see
+                                     `timed`), copied as given
+    timed/<ctx>-<rep>.safetensors    the reference at each timed sequence's positions ctx-1 to ctx+steps-1
+                                     (the prefill's last position, then each timed step's): positions,
+                                     token (the token the sequence has next there, which the judge forces),
+                                     top1, logprob (log P of token) and top1_logprob, as float32 from one
+                                     teacher-forced sdpa pass over prefix + consumed
     manifest.json                    the same, for this directory
+
+With --timed, the timed sequences come from a speed bar run's judge directory, which must be sealed
+(its manifest.json and every file it lists check out, `timed.read`) and for this checkpoint. Their
+tokens are vLLM's when vLLM supplies the bar ("The bar and the candidates decode the same tokens"),
+so the reference can only be computed once they are known.
 
 The references are computed with the GPU otherwise idle ("The oracle measures with the GPU
 otherwise idle", `gpu`): the oracle waits for any other GPU process to leave before it loads the
@@ -62,6 +74,7 @@ from pathlib import Path
 
 from . import floor as floor_mod
 from . import gpu as gpu_mod
+from . import timed as timed_mod
 from .prompts import PromptError, load_held_out, tokenize_sets
 from .files import NotRegular, read_regular
 from .provenance import checkpoint_identity
@@ -704,7 +717,40 @@ def _uses_gpu(torch, device: str) -> bool:
     return device != "cpu" and torch.cuda.is_available()
 
 
-def _references(model, sets: dict, so: Path, sj: Path) -> dict:
+def forward_timed(model, seq: dict, path: Path) -> dict:
+    """The reference at a timed sequence's positions ctx-1 .. ctx+steps-1, from one teacher-forced
+    pass over prefix + consumed. Row i is the prediction made at position ctx-1+i, which the
+    sequence answers with consumed[i] (and the last row with `last`)."""
+    import torch
+    from safetensors.torch import save_file
+
+    ids = seq["prefix"] + seq["consumed"]
+    answer = seq["consumed"] + [seq["last"]]
+    k = len(answer)
+    with torch.no_grad():
+        x = torch.tensor([ids], device=model.device)
+        try:
+            # Only the timed rows' logits: over a 32K prefix the full logits alone would be gigabytes.
+            logits = model(input_ids=x, use_cache=False, logits_to_keep=k).logits[0]
+        except TypeError:
+            logits = model(input_ids=x, use_cache=False).logits[0]
+        logits = logits[-k:].float()
+        lp = torch.log_softmax(logits, dim=-1)
+        token = torch.tensor(answer, device=lp.device)
+        tensors = {
+            "positions": torch.arange(seq["ctx"] - 1, seq["ctx"] - 1 + k, dtype=torch.int64),
+            "token": token.to(torch.int64).cpu(),
+            "top1": lp.argmax(dim=-1).to(torch.int64).cpu(),
+            "logprob": lp.gather(-1, token[:, None])[:, 0].cpu(),
+            "top1_logprob": lp.max(dim=-1).values.cpu(),
+        }
+    tensors = {name: v.contiguous() for name, v in tensors.items()}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, str(path))
+    return {name: v.numpy() for name, v in tensors.items()}
+
+
+def _references(model, sets: dict, timed_doc: dict | None, so: Path, sj: Path) -> dict:
     """Every reference and the floor; returns the floor."""
     dirs = {"fixed": so, "held_out": sj}
     set_attention(model, "sdpa")
@@ -719,6 +765,9 @@ def _references(model, sets: dict, so: Path, sj: Path) -> dict:
             if name == "fixed":
                 fixed_reference.append(r)
             del r
+    for q in (timed_doc or {}).get("sequences", []):
+        r = forward_timed(model, q, sj / "timed" / f"{q['ctx']}-{q['rep']}.safetensors")
+        check_finite(r, f"the timed reference for context {q['ctx']} repeat {q['rep']}")
     set_attention(model, "eager")
     other = [forward_dump(model, ids, so / "floor" / "fixed" / f"{n}.safetensors")
              for n, ids in enumerate(sets["fixed"])]
@@ -733,11 +782,12 @@ OVERLAP_RETRIES = 3
 
 
 def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow_remote_code: bool = False,
-        max_tokens: int = 512, device: str = "auto") -> dict:
+        max_tokens: int = 512, device: str = "auto", timed: Path | None = None) -> dict:
     """Records the reference and the floor for one checkpoint: the fixed set into `out`, the
     held-out set (texts from `held_out_prompts`) into `judge_out`. Returns `out`'s manifest. The
     floor's two runs differ only in the attention implementation (sdpa, then eager). Nothing in
-    either directory changes unless the whole run succeeds."""
+    either directory changes unless the whole run succeeds. With `timed` (a speed bar run's judge
+    directory), the timed-position references go into `judge_out` too."""
     import torch
     import transformers
 
@@ -746,19 +796,23 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
     quant_kwargs, quantization = quantization_plan(cfg, transformers)
     if quantization is None:
         check_unquantized_storage(ckpt)
+    if timed is not None and (_inside(Path(timed), out) or Path(timed).resolve() == Path(out).resolve()):
+        raise OracleError(f"--timed ({timed}) is inside --out, which agents can read; the timed sequences are "
+                          "judge-only")
     check_outputs(out, judge_out)
     with publication_lock([out, judge_out]), hub_closed():
         for line in clear_staging([out, judge_out]) + recover([(judge_out, "held_out"), (out, "fixed")]):
             print(f"oracle: {line}", file=sys.stderr)
         try:
             return _run_locked(ckpt, out, judge_out, held_out_prompts, cfg, torch, transformers, max_tokens, device,
-                               quant_kwargs, quantization)
+                               quant_kwargs, quantization, timed)
         except (gpu_mod.GpuBusy, gpu_mod.GpuQueryError) as e:
             raise OracleError(f"{e}; nothing was published") from e
 
 
 def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, cfg: dict, torch, transformers,
-                max_tokens: int, device: str, quant_kwargs: dict, quantization: dict | None) -> dict:
+                max_tokens: int, device: str, quant_kwargs: dict, quantization: dict | None,
+                timed: Path | None = None) -> dict:
     from transformers import AutoModelForCausalLM, AutoTokenizer
     check_held_out_path(held_out_prompts, out, judge_out)
     try:
@@ -769,6 +823,12 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
     # changed in between (the path switched to another checkpoint while the model held the first),
     # the references would carry the wrong identity, so the run publishes nothing.
     identity = checkpoint_identity(ckpt)
+    timed_doc, timed_bytes, timed_manifest = None, None, None
+    if timed is not None:
+        try:
+            timed_bytes, timed_doc, timed_manifest = timed_mod.read(Path(timed), identity["sha256"])
+        except timed_mod.TimedError as e:
+            raise OracleError(f"--timed: {e}") from e
     staged = {}
     try:
         so = staged["out"] = stage(out)
@@ -780,6 +840,14 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             raise OracleError(str(e)) from e
         (so / "prompts.json").write_text(json.dumps({"fixed": sets["fixed"]}) + "\n")
         (sj / "prompts.json").write_text(json.dumps({"held_out": sets["held_out"]}) + "\n")
+        if timed_doc is not None:
+            try:
+                # Agents can read the fixed prompts, so no timed prefix may share a cache block with one.
+                timed_mod.check_distinct([(f"{q['ctx']}/{q['rep']}", q["prefix"]) for q in timed_doc["sequences"]],
+                                         sets["fixed"])
+            except timed_mod.TimedError as e:
+                raise OracleError(str(e)) from e
+            (sj / "timed.json").write_bytes(timed_bytes)
         gpu_on = _uses_gpu(torch, device)  # a CPU reference doesn't share the GPU, so it needs no idle GPU
         say = lambda m: print(f"oracle: {m}", file=sys.stderr)  # noqa: E731
         if gpu_on:
@@ -807,7 +875,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             with gpu_mod.Watch({os.getpid()}) if gpu_on else gpu_mod.Unwatched() as watch:
                 if watch.clean:  # a process already listed at the start spoils the pass before it runs
                     try:
-                        noise = _references(model, sets, so, sj)
+                        noise = _references(model, sets, timed_doc, so, sj)
                     except torch.cuda.OutOfMemoryError as e:  # retried only if another process overlapped
                         failed = e
             if watch.clean:
@@ -820,7 +888,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             failed = None
             if gpu_on:
                 torch.cuda.empty_cache()
-            for d in (so / "reference", so / "floor", sj / "reference"):
+            for d in (so / "reference", so / "floor", sj / "reference", sj / "timed"):
                 shutil.rmtree(d, ignore_errors=True)
         else:
             raise OracleError(f"every one of {OVERLAP_RETRIES + 1} reference runs was overlapped by another GPU process "
@@ -839,6 +907,10 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             "dtype": "bfloat16",
             "quantization": quantization,
             "max_tokens": max_tokens,
+            "timed": None if timed_doc is None else {
+                "source": timed_doc["source"], "steps": timed_doc["steps"],
+                "sequences": [[q["ctx"], q["rep"]] for q in timed_doc["sequences"]],
+                "sha256": hashlib.sha256(timed_bytes).hexdigest(), "speedbar_run": timed_manifest.get("run")},
             "transformers": transformers.__version__,
             "torch": torch.__version__,
             "python": platform.python_version(),

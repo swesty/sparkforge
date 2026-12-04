@@ -32,6 +32,9 @@ def main(argv: list[str] | None = None) -> int:
     o.add_argument("--device", default="auto", help="device_map for transformers (default auto)")
     o.add_argument("--allow-remote-code", action="store_true",
                    help="accept a checkpoint with auto_map (runs only in a container; not built yet)")
+    o.add_argument("--timed", type=Path,
+                   help="a speed bar run's judge directory (sealed with manifest.json); its timed sequences get "
+                        "references at every timed position in --judge-out")
 
     s = sub.add_parser("speedbar", help="measure the speed bar: vLLM if it serves the model, else no comparable bar")
     s.add_argument("--oracle", type=Path, required=True,
@@ -61,7 +64,8 @@ def main(argv: list[str] | None = None) -> int:
         from .oracle import OracleError, run
         try:
             manifest = run(a.checkpoint, a.out, a.judge_out, a.held_out_prompts,
-                           allow_remote_code=a.allow_remote_code, max_tokens=a.max_tokens, device=a.device)
+                           allow_remote_code=a.allow_remote_code, max_tokens=a.max_tokens, device=a.device,
+                           timed=a.timed)
         except (OracleError, FloorError) as e:
             print(f"oracle: {e}", file=sys.stderr)
             return 2
