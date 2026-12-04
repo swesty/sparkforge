@@ -58,9 +58,18 @@ def remove_container(name: str, env: dict | None = None, timeout_s: float = 60) 
     return p.returncode == 0 and not p.stdout.strip()
 
 
-def registry(r: recipe_mod.Recipe, timeout_s: float = 900, env: dict | None = None) -> dict:
+def _left(name: str, leftovers: list | None) -> None:
+    print(f"warning: the container {name} is still there after the harness removed it; remove it with "
+          f"`docker rm -f {name}`", file=sys.stderr)
+    if leftovers is not None:
+        leftovers.append(name)
+
+
+def registry(r: recipe_mod.Recipe, timeout_s: float = 900, env: dict | None = None,
+             leftovers: list | None = None) -> dict:
     """{"version", "archs"} from the vLLM the recipe runs; `env` is the base environment (default: this
-    process's). A docker read runs in a container named for it, removed afterwards even on a timeout."""
+    process's). A docker read runs in a container named for it, removed afterwards even on a timeout;
+    one that survives is appended to `leftovers`."""
     name = f"sparkforge-registry-{secrets.token_hex(4)}" if r.runner == "docker" else None
     argv = recipe_mod.python_argv(r, REGISTRY_CODE, name)
     full_env = recipe_mod.environment(r, env)
@@ -70,8 +79,7 @@ def registry(r: recipe_mod.Recipe, timeout_s: float = 900, env: dict | None = No
         raise RegistryError("couldn't run the recipe's Python to read vLLM's model registry", f"{argv[0]!r}: {e}") from e
     finally:
         if name and not remove_container(name, full_env):
-            print(f"warning: the registry container {name} is still there after the read; remove it with "
-                  f"`docker rm -f {name}`", file=sys.stderr)
+            _left(name, leftovers)
     lines = [line for line in p.stdout.splitlines() if line.startswith("SPARKFORGE-REGISTRY ")]
     if p.returncode != 0 or not lines:
         tail = (p.stderr or p.stdout).strip().splitlines()[-1:] or ["no output"]
@@ -139,10 +147,11 @@ class Server:
     """One vLLM server: `start` waits until /health answers 200, `stop` ends it. `container` is the
     docker container's name for a docker recipe."""
 
-    def __init__(self, argv: list[str], port: int, log: Path, env: dict | None = None, container: str | None = None):
+    def __init__(self, argv: list[str], port: int, log: Path, env: dict | None = None, container: str | None = None,
+                 leftovers: list | None = None):
         self.argv, self.port, self.log, self.env, self.container = argv, port, Path(log), env, container
+        self.leftovers = leftovers  # a container `stop` couldn't confirm gone is appended here
         self.proc: subprocess.Popen | None = None
-        self.leftover: str | None = None  # the container's name if `stop` couldn't confirm it gone
 
     def log_tail(self, n: int = 8) -> str:
         try:
@@ -181,8 +190,12 @@ class Server:
         return self.proc is not None and self.proc.poll() is None
 
     def stop(self, grace_s: float = 90) -> int | None:
-        """Ends the server; returns the command's exit status, or None if nothing was started."""
+        """Ends the server; returns the command's exit status, or None if nothing was started. The
+        container is removed even then: a signal can land after the docker client started and before
+        its handle was kept."""
         if self.proc is None:
+            if self.container and not remove_container(self.container, self.env):
+                _left(self.container, self.leftovers)
             return None
         if self.container:
             try:
@@ -206,5 +219,5 @@ class Server:
         except (ProcessLookupError, PermissionError):
             pass
         if self.container and not remove_container(self.container, self.env):
-            self.leftover = self.container
+            _left(self.container, self.leftovers)
         return self.proc.poll()

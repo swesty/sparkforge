@@ -560,8 +560,10 @@ def test_a_mount_over_the_checkpoint_is_refused_before_anything_starts(tmp_path)
             recipe_mod.check_mounts(r, snap.resolve())
     recipe_mod.check_mounts(recipe_mod.parse(recipe_doc(runner="docker", image="img",
                                                          mounts=["/c:/root/.cache/vllm"])), snap.resolve())
-    with pytest.raises(RecipeError, match="form"):
-        recipe_mod.parse(recipe_doc(runner="docker", image="img", mounts=["relative-only"]))
+    for bad in ("relative-only", "vol:/x", "/a:x", f"/other:/{root}/blobs", "/a:/b/../c", "/a:/b/./c", "/a:/b:z",
+                "/a/:/b"):
+        with pytest.raises(RecipeError, match="form"):
+            recipe_mod.parse(recipe_doc(runner="docker", image="img", mounts=[bad]))
 
 
 @pytest.mark.parametrize("doc,match", [
@@ -622,13 +624,13 @@ FAKE_DOCKER = textwrap.dedent("""\
     if a[0] == "ps":
         name = a[-1].split("=", 1)[1].strip("^/$")
         note(cmd="ps", name=name)
-        if stuck:
+        if stuck == "1" or (stuck == "registry" and name.startswith("sparkforge-registry-")):
             print("c0ffee")
         sys.exit(0)
     if a[0] == "stop":
         name = a[-1]
         note(cmd="stop", name=name)
-        if stuck:
+        if stuck == "1":
             sys.exit(1)
         for line in open(log):
             x = json.loads(line)
@@ -699,12 +701,26 @@ def test_a_container_that_survives_its_stop_is_reported(env, capsys):
     log = docker_env(env)
     env.s.env["FAKE_DOCKER_STUCK"] = "1"
     bar = env.go()
-    serve = docker_calls(log, "run")[1]
-    assert bar["vllm"]["leftover_containers"] == [serve["name"]]
+    reg, serve = docker_calls(log, "run")
+    assert bar["vllm"]["leftover_containers"] == [reg["name"], serve["name"]]
     assert serve["name"] in [c["name"] for c in docker_calls(log, "rm")]
     err = capsys.readouterr().err
     assert f"docker rm -f {serve['name']}" in err and "sparkforge-registry-" in err
     assert not alive(serve["pid"])  # the client itself was still ended
+
+
+def test_a_registry_container_that_survives_is_in_the_saved_bar(env):
+    log = docker_env(env)
+    env.s.env["FAKE_DOCKER_STUCK"] = "registry"
+    bar = env.go()
+    reg, serve = docker_calls(log, "run")
+    assert bar["kind"] == "vllm" and bar["vllm"]["leftover_containers"] == [reg["name"]]
+
+
+def test_stop_removes_the_container_even_without_a_process_handle(env):
+    log = docker_env(env)
+    vllm_server.Server(["true"], 1, env.tmp / "x.log", env=env.s.env, container="sparkforge-speedbar-early").stop()
+    assert docker_calls(log, "rm") == [{"cmd": "rm", "name": "sparkforge-speedbar-early"}]
 
 
 def test_a_run_with_a_mount_over_the_checkpoint_starts_nothing(env):
@@ -861,3 +877,53 @@ def test_the_cli_names_a_refused_api_key_without_its_value(cli_env, capsys):
         out = capsys.readouterr()
         assert rc == 2 and "--api-key" in out.err and "SENTINEL" not in out.err + out.out
         assert not e.out.exists() and not e.judge.exists()
+
+
+def test_vllm_api_key_is_never_passed_and_never_accepted():
+    r = recipe_mod.parse(recipe_doc(env={"A": "1"}))
+    assert recipe_mod.environment(r, {"VLLM_API_KEY": "SENTINEL", "PATH": "/bin"}) == {"PATH": "/bin", "A": "1"}
+    with pytest.raises(RecipeError, match="VLLM_API_KEY"):
+        recipe_mod.parse(recipe_doc(env={"VLLM_API_KEY": "x"}))
+
+
+def test_the_diagnostics_keep_env_names_not_values(env):
+    env.s.recipe.env["HF_TOKEN"] = "SENTINEL-TOKEN"
+    env.go()
+    assert env.diagnostics()["recipe"]["env"] == ["HF_TOKEN", "STANDIN_CFG"]
+    assert "SENTINEL" not in (env.judge / "speedbar-diagnostics.json").read_text()
+
+
+def test_a_summary_write_that_fails_part_way_leaves_no_public_bar(env, monkeypatch):
+    real = speedbar._new_file
+
+    def partial(path, text, mode):
+        if path.name.endswith("speedbar.json.tmp"):
+            real(path, text[:10], mode)
+            raise OSError("Disk quota exceeded")
+        real(path, text, mode)
+    monkeypatch.setattr(speedbar, "_new_file", partial)
+    with pytest.raises(OSError, match="quota"):
+        env.go()
+    assert list(env.out.iterdir()) == [] and not (env.judge / timed_mod.MANIFEST).exists()
+
+
+def test_a_context_the_model_cant_hold_is_refused_before_anything_starts(cli_env, capsys):
+    e = cli_env
+    cfg = json.loads((e.ckpt / "config.json").read_text())
+    (e.ckpt / "config.json").write_text(json.dumps({**cfg, "text_config": {"max_position_embeddings": 12 + STEPS}}))
+    assert cli(e) == 2
+    err = capsys.readouterr().err
+    assert "don't fit" in err and "[12]" in err and "[8]" in err
+    assert e.launches() == [] and not e.out.exists() and not e.judge.exists()
+    assert cli(e, "--contexts", "8") == 0  # the context that fits gives a sealed bar
+    timed_mod.read(e.judge)
+
+
+def test_a_refused_judge_directory_leaves_the_public_one_free_for_the_retry(cli_env, capsys):
+    e = cli_env
+    e.judge.mkdir()
+    (e.judge / "keep").write_text("mine")
+    assert cli(e) == 2 and not e.out.exists() and (e.judge / "keep").read_text() == "mine"
+    capsys.readouterr()
+    e.judge = e.tmp / "judge2"
+    assert cli(e) == 0 and (e.out / "speedbar.json").exists()

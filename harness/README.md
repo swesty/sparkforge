@@ -129,30 +129,49 @@ Built so far:
     sent), decodes one sequence at a time with prefix caching off, fits the longest context, and loads
     no generation config (`--generation-config vllm`, so a repetition penalty in the checkpoint's
     `generation_config.json` can't change the greedy tokens; each request also sets the penalties to
-    neutral). A refused option is named without its value. A docker launch is
+    neutral). A refused option is named without its value. Every other `vllm serve` argument and
+    environment entry is the operator's choice: it is attributed, not judged, through `recipe_sha256`
+    in `speedbar.json`, so a recipe that changes what is measured is visible but not refused.
+    `VLLM_API_KEY` is the one exception: the harness owns it, refuses it in the recipe and drops it
+    from the environment vLLM inherits. Secrets belong in `env`, never in `args`:
+    `speedbar-diagnostics.json` keeps the recipe's arguments but only the names of its environment
+    entries. A docker launch is
     `docker run --rm --name <launch name> --network host --gpus all` with the checkpoint mounted
     read-only at the same path (with the directory its symlinks point into, so a Hugging Face cache
     snapshot resolves; an incidental symlink can widen that read-only mount to an ancestor, which is
     accepted), the recipe's environment passed by name, and `docker stop` when the run ends or gets
     SIGTERM, SIGHUP or Ctrl-C. The recipe's `docker run` options are an allow-list (`--ipc`,
     `--ulimit`, `--shm-size`, `--privileged`), so volumes come only from `mounts` and environment
-    values only from `env`; a mount onto, inside or above the checkpoint mount is refused before
-    anything starts. Every container (the server and the registry read, which gets a name too) is
+    values only from `env`. Each mount is `/host/path:/container/path[:ro|rw]`, both paths absolute
+    and written plainly (no `//`, `.` or `..`), and a mount onto, inside or above the checkpoint
+    mount is refused before anything starts. Every container (the server and the registry read, which gets a name too) is
     removed with `docker rm -f` and checked gone afterwards; one that survives is named on stderr and
     in `speedbar.json` (`vllm.leftover_containers`), and the next measurement waits for its GPU
     process.
   - Output: two new directories (an existing path is refused, so nothing is ever replaced).
     `--out` holds `speedbar.json`, which agents may read and which holds no token. `--judge-out`
     (owner-only) holds `timed.json`, vLLM's logs and `speedbar-diagnostics.json`, and its last write is
-    `manifest.json` with the sha256 of each of them and of `speedbar.json`; if that write fails,
-    `speedbar.json` is removed again. A run that stops (the GPU stayed busy, the checkpoint changed
-    under it, a signal) leaves no manifest, and the oracle refuses a judge directory without one. The
-    checkpoint's identity is taken before the tokenizer loads and again after the measurements, so a
-    checkpoint replaced at any point in between stops the run.
+    `manifest.json` with the sha256 of each of them and of `speedbar.json`. `speedbar.json` is
+    written under a temporary name in `--out`, the judge directory is sealed over those bytes, and
+    only then is the file renamed into place, so a public `speedbar.json` always has a sealed judge
+    directory behind it; a failed write or seal leaves no `speedbar.json`. A run that stops (the GPU
+    stayed busy, the checkpoint changed under it, a signal) leaves no manifest, and the oracle refuses
+    a judge directory without one. If `--judge-out` can't be created, the CLI removes the `--out` it
+    just made, so the same command works on a retry. The checkpoint's identity is taken before the
+    tokenizer loads and again after the measurements, so a checkpoint replaced at any point in
+    between stops the run.
+  - Before anything starts, every context plus steps+1 must fit the checkpoint's
+    `max_position_embeddings` (or `text_config.max_position_embeddings`); otherwise the CLI names the
+    limit and the contexts that fit.
   - Threat model, for the speed bar and the oracle alike: one account runs everything on the host
     (every Spark runs as `spark`), the recipe is trusted operator configuration, and there is no
     local adversary. The checks above catch mistakes (a busy GPU, a stale server on the port, a
-    recipe that would change what is measured), not attacks.
+    recipe that would change what is measured), not attacks. Accepted under that model, and not
+    checked: an incidental symlink that widens the read-only checkpoint mount; recipe arguments that
+    change the measurement (for example `--load-format dummy`), which `recipe_sha256` attributes; a
+    credential written literally into `args`, which reaches the owner-only diagnostics; and, for a
+    `host` recipe, a SIGTERM that lands while vLLM is being spawned, which can leave that vLLM
+    running.
   - The checkpoint identity is a sha256 over every byte of every shard (the top-level
     `.safetensors` files and every file the index names, subdirectories included) plus config.json and
     the index, so it costs one read of the weights; it is taken before and after the measurements.

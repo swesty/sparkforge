@@ -106,6 +106,21 @@ def _inside(p: Path, d: Path) -> bool:
     return p == d or d in p.parents
 
 
+def check_fits(ckpt: Path, contexts: list[int], steps: int) -> None:
+    """Refuses bench contexts the model can't hold: vLLM is measured at each one (spec
+    "model-onboarding"), and a context plus steps+1 tokens over the config's max_position_embeddings
+    (or its text_config's) would stop vLLM from starting at all. No check when the config has neither."""
+    cfg = json.loads((ckpt / "config.json").read_text())
+    limit = cfg.get("max_position_embeddings") or (cfg.get("text_config") or {}).get("max_position_embeddings")
+    if not isinstance(limit, int) or isinstance(limit, bool):
+        return
+    over = [c for c in contexts if c + steps + 1 > limit]
+    if over:
+        fit = [c for c in contexts if c not in over]
+        raise ValueError(f"the model holds {limit} tokens, so contexts {over} don't fit with {steps}+1 timed tokens "
+                         f"after them; pass --contexts with ones that do" + (f" (of these, {fit})" if fit else ""))
+
+
 def speedbar_main(a) -> int:
     """Exit 0 with a bar decided (vLLM, explicit or none); 3 when vLLM should have supplied the bar and
     couldn't, so the run stops before any agent starts; 2 when the inputs or the GPU stop it."""
@@ -132,6 +147,7 @@ def speedbar_main(a) -> int:
         texts = load_texts(a.timed_prompts)
         ckpt = a.checkpoint.resolve(strict=True)  # the tokenizer, the identity and vLLM all read this one path
         check_mounts(rec, ckpt)
+        check_fits(ckpt, a.contexts, a.steps)
         # The identity comes first, so the run's last re-hash covers everything read after it, the
         # tokenizer included.
         identity = checkpoint_identity(ckpt)["sha256"]
@@ -140,7 +156,11 @@ def speedbar_main(a) -> int:
             tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False, local_files_only=True)
         fixed = [list(tok(t, add_special_tokens=True)["input_ids"]) for t in FIXED]
         create_dir(a.out, 0o755)
-        create_dir(a.judge_out, 0o700)
+        try:
+            create_dir(a.judge_out, 0o700)
+        except BaseException:
+            a.out.rmdir()  # this invocation's empty --out, so the same path works on a retry
+            raise
     except (RecipeError, TimedError, OracleError, OSError, ValueError) as e:
         return fail(e)
     s = speedbar.Settings(contexts=a.contexts, reps=a.reps, steps=a.steps, speed_bar=a.speed_bar,

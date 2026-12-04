@@ -277,7 +277,7 @@ def _complete(port: int, model: str, prompt: list[int], produce: int) -> dict:
         return {"error": f"the request failed ({type(e).__name__})", "detail": str(e)}
 
 
-def _launch(ckpt: Path, s: Settings, log: Path, diag: dict) -> tuple[Server, str]:
+def _launch(ckpt: Path, s: Settings, log: Path, diag: dict, leftovers: list) -> tuple[Server, str]:
     """Starts vLLM from the recipe and shows that what answers on the port is that server: /v1/models
     lists the name made for this launch alone, with this checkpoint as its root. Returns the server and
     that name; raises _Attempt."""
@@ -287,7 +287,7 @@ def _launch(ckpt: Path, s: Settings, log: Path, diag: dict) -> tuple[Server, str
     argv = recipe_mod.serve_argv(r, ckpt, port=port, name=name, max_model_len=max(s.contexts) + s.steps + 1)
     diag.update(argv=argv, port=port, log=log.name)
     server = Server(argv, port, log, env=recipe_mod.environment(r, s.env),
-                    container=name if r.runner == "docker" else None)
+                    container=name if r.runner == "docker" else None, leftovers=leftovers)
     try:
         try:
             server.start(s.startup_timeout_s, s.startup_poll_s)
@@ -303,10 +303,6 @@ def _launch(ckpt: Path, s: Settings, log: Path, diag: dict) -> tuple[Server, str
                            f"it reports {root!r}, not {str(ckpt)!r}")
     except BaseException:
         server.stop()
-        if server.leftover:
-            diag["leftover_container"] = server.leftover
-            _say(f"warning: the vLLM container {server.leftover} is still there after stopping it; remove it with "
-                 f"`docker rm -f {server.leftover}`")
         raise
     return server, name
 
@@ -348,10 +344,11 @@ def _measure_one(server: Server, name: str, s: Settings, prefix: list[int], allo
                f"({discarded[-1]}); the harness never stops another process, so free the GPU and rerun")
 
 
-def _vllm_attempt(ckpt: Path, s: Settings, seqs: list[dict], warm: list[int], log: Path, diag: dict) -> list[dict]:
+def _vllm_attempt(ckpt: Path, s: Settings, seqs: list[dict], warm: list[int], log: Path, diag: dict,
+                  leftovers: list) -> list[dict]:
     """Starts vLLM, warms it up, measures every timed sequence once, stops it. Raises _Attempt."""
     gpu_mod.wait_idle(set(), timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
-    server, name = _launch(ckpt, s, log, diag)
+    server, name = _launch(ckpt, s, log, diag, leftovers)
     try:
         allowed = _attribute(server, name, s)
         for ctx in s.contexts:
@@ -365,10 +362,6 @@ def _vllm_attempt(ckpt: Path, s: Settings, seqs: list[dict], warm: list[int], lo
         return out
     finally:
         server.stop()
-        if server.leftover:
-            diag["leftover_container"] = server.leftover
-            _say(f"warning: the vLLM container {server.leftover} is still there after stopping it; remove it with "
-                 f"`docker rm -f {server.leftover}` (the next measurement waits for its GPU process to leave)")
 
 
 def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: list[list[int]], logs: Path,
@@ -394,7 +387,9 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
     except timed_mod.TimedError as e:
         raise Stop(str(e)) from e
     r = s.recipe
-    diag.update(recipe=dataclasses.asdict(r), registry=None, attempts=[])
+    # env by name only: its values may be secrets, and the recipe's sha256 in the bar attributes them
+    diag.update(recipe={**dataclasses.asdict(r), "env": sorted(r.env)}, registry=None, attempts=[])
+    leftovers: list[str] = []
     archs = json.loads((ckpt / "config.json").read_text()).get("architectures") or []
     bar = {"format": FORMAT, "run": run_id, "gpu": local_gpu(), "checkpoint_identity": identity,
            "architectures": archs, "steps": s.steps, "reps": s.reps, "contexts": [],
@@ -408,7 +403,7 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
 
     supported = False
     try:
-        reg = registry(r, env=s.env)
+        reg = registry(r, env=s.env, leftovers=leftovers)
         hits = [a for a in archs if a in set(reg["archs"])]
         bar["registry"] = {"version": reg.get("version"), "supported": hits}
         supported = bool(hits)
@@ -426,7 +421,7 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
             attempt = {"attempt": n + 1}
             diag["attempts"].append(attempt)
             try:
-                measured = _vllm_attempt(ckpt, s, seqs, warm, logs / f"vllm-attempt{n + 1}.log", attempt)
+                measured = _vllm_attempt(ckpt, s, seqs, warm, logs / f"vllm-attempt{n + 1}.log", attempt, leftovers)
                 break
             except _Attempt as e:
                 attempt.update(summary=e.summary, detail=e.detail)
@@ -446,9 +441,8 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
                                     "ttft_s": [m["ttft_s"] for m in runs],
                                     "discarded": sum(len(m["discarded"]) for m in runs)})
 
-    leftover = [a["leftover_container"] for a in diag["attempts"] if "leftover_container" in a]
-    if leftover:
-        bar["vllm"]["leftover_containers"] = leftover
+    if leftovers:  # containers that outlived their removal (the next measurement waits for their GPU use)
+        bar["vllm"]["leftover_containers"] = leftovers
     if checkpoint_identity(ckpt)["sha256"] != identity:
         raise Stop(f"the checkpoint at {ckpt} changed while the speed bar ran (its identity is no longer "
                    f"{identity[:16]}), so its measurements can't be attributed to either version; rerun")
@@ -501,19 +495,22 @@ def write_diagnostics(judge: Path, diag: dict) -> None:
 
 
 def finish(out: Path, judge: Path, bar: dict, timed_text: str | None, diag: dict) -> dict:
-    """Writes a finished run: timed.json (unless the run failed), the diagnostics, speedbar.json, and
-    last the judge manifest, which records speedbar.json's sha256. Returns the manifest. If sealing
-    fails, speedbar.json is removed again, so no bar is left without a sealed judge directory."""
+    """Writes a finished run: timed.json (unless the run failed), the diagnostics, the judge manifest
+    (which records speedbar.json's sha256), and last publishes speedbar.json by renaming it into place.
+    So speedbar.json exists only complete and with a sealed judge directory; on any failure its
+    temporary file is removed."""
     if timed_text is not None:
         _new_file(judge / "timed.json", timed_text, 0o600)
     write_diagnostics(judge, diag)
-    summary = out / "speedbar.json"
-    _new_file(summary, json.dumps(bar, indent=2, allow_nan=False) + "\n", 0o644)
+    summary, tmp = out / "speedbar.json", out / ".speedbar.json.tmp"
     try:
-        return timed_mod.seal(judge, run=bar["run"], kind=bar["kind"], summary=summary)
+        _new_file(tmp, json.dumps(bar, indent=2, allow_nan=False) + "\n", 0o644)
+        manifest = timed_mod.seal(judge, run=bar["run"], kind=bar["kind"], summary=summary, summary_from=tmp)
+        os.rename(tmp, summary)
     except BaseException:
-        summary.unlink(missing_ok=True)
+        tmp.unlink(missing_ok=True)
         raise
+    return manifest
 
 
 class Terminated(BaseException):

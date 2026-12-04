@@ -35,6 +35,12 @@ The checkpoint mount is the deepest directory holding the checkpoint and every s
 it, read-only; an incidental symlink can widen it to an ancestor (accepted: read-only, and the image
 is trusted configuration).
 
+Everything else in `args` and `env` is the operator's measurement choice (a vLLM build needs its own
+flags; Flash Next's recipe has about twenty), so it isn't policed: the bar records the recipe's
+sha256, which attributes it. `args` reach vLLM's command line as written, so secrets belong in `env`,
+which is passed by name. VLLM_API_KEY is the one variable refused, and dropped from the inherited
+environment, because the harness talks to the server without a key.
+
 Threat model (the harness README states it once): one account runs everything on the host, the
 recipe is trusted operator configuration, and there is no local adversary. These checks catch an
 operator's mistake, not an attack.
@@ -43,6 +49,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -60,6 +67,8 @@ OWNED_ARGS = ("--host", "--port", "--uds", "--served-model-name", "--max-model-l
 # `mounts` and the checkpoint, and environment values only from `env` (by name, never on a command
 # line). A new option needs a change here.
 DOCKER_ARGS = {"--ipc": 1, "--ulimit": 1, "--shm-size": 1, "--privileged": 0}
+# Environment the harness keeps from vLLM: it sends no API key, so a key would lock it out.
+OWNED_ENV = {"VLLM_API_KEY"}
 
 
 class RecipeError(ValueError):
@@ -140,6 +149,9 @@ def parse(doc) -> Recipe:
                                             for k, v in env.items()):
         raise RecipeError("recipe env must map variable names to strings")
     r.env = dict(env)
+    if OWNED_ENV & set(r.env):
+        raise RecipeError(f"recipe env sets {sorted(OWNED_ENV & set(r.env))}; the harness talks to the server without "
+                          "an API key")
     if r.runner == "docker":
         if not isinstance(doc.get("image"), str) or not doc["image"]:
             raise RecipeError("a docker recipe needs an image")
@@ -153,8 +165,10 @@ def parse(doc) -> Recipe:
     _docker_args(r.docker_args)
     for m in r.mounts:
         parts = m.split(":")
-        if len(parts) not in (2, 3) or not parts[0] or not parts[1].startswith("/"):
-            raise RecipeError("recipe mounts take the form source:/container/path[:options]")
+        if (len(parts) not in (2, 3) or not all(p.startswith("/") and p == posixpath.normpath(p) for p in parts[:2])
+                or parts[1].startswith("//") or parts[2:] not in ([], ["ro"], ["rw"])):
+            raise RecipeError("recipe mounts take the form /host/path:/container/path[:ro|rw], both paths absolute "
+                              "and written plainly (no //, . or ..)")
     return r
 
 
@@ -185,7 +199,7 @@ def check_mounts(r: Recipe, ckpt: Path) -> None:
         return
     root = PurePosixPath(checkpoint_mount(ckpt))
     for m in r.mounts:
-        dst = PurePosixPath(os.path.normpath(m.split(":")[1]))
+        dst = PurePosixPath(m.split(":")[1])  # parse() refused any spelling but the plain one
         if dst == root or root in dst.parents or dst in root.parents:
             raise RecipeError(f"recipe mount onto {dst} overlaps the checkpoint mount {root}, so the container "
                               "could load other weights than the ones the harness verifies")
@@ -227,5 +241,7 @@ def python_argv(r: Recipe, code: str, name: str | None = None) -> list[str]:
 
 
 def environment(r: Recipe, base: dict | None = None) -> dict[str, str]:
-    """The environment for the recipe's commands: this process's (or `base`) plus the recipe's env."""
-    return {**(os.environ if base is None else base), **r.env}
+    """The environment for the recipe's commands: this process's (or `base`) without OWNED_ENV, plus
+    the recipe's env."""
+    inherited = {k: v for k, v in (os.environ if base is None else base).items() if k not in OWNED_ENV}
+    return {**inherited, **r.env}
