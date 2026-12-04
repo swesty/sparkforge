@@ -151,6 +151,19 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   may be anything an unread key holds). A gap with no plain form, such as zero KV heads or a missing hybrid field, still stops it. It exits
   non-zero on any failing check. Plain `verify` still fails on the first gap.
 
+  A kernel planned in place of the model's own is a *stand-in*: the rope kernels for an unsupported rope type or a
+  partial rotary factor; the attention kernels, the q/k/v projection and `rope_kv_append` for MLA (which rotates only
+  part of each head and caches a compressed latent); every weight GEMV and GEMM, MoE
+  kernels included, for an unsupported quantization; the attention kernels for non-full `layer_types`. Whenever a
+  feature was removed, the decode and prefill step checks run stand-ins too. Their rows read `stand-in` instead of
+  `yes` (`NO (stand-in)` when they fail, which still fails the run) and carry `stand_in: true` in `--json`; none
+  counts as verified. So a partial pass covers only the kernels the model really runs. After the table, "Not
+  implemented for this model yet" lists each skipped gap as the work it leaves: a removed feature with what was
+  planned in its place and its stand-in kernels, an unread key whose effect on the kernels is unknown until someone
+  reads it, or a family nothing has checked the planner's math against. A last line counts the verified checks, the
+  stand-ins and the open gaps. `--json` gives `verified` and `stand_ins`, and each skipped record adds `replaced_by`
+  and `stand_in_kernels`.
+
 ## Roadmap
 
 Tracked in the Linear project "sparkforge"; the umbrella issue is SHA-914 (beat vLLM, SGLang and DGPP on Flash Next
