@@ -136,8 +136,14 @@ fn launched<T>(rows: &crate::estimate::Rows, k: &crate::estimate::Bound<'_, Cuda
 impl Ctx<'_> {
 
     fn push(&mut self, kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
+        self.push_covering(kernel, &[kernel], case, err, us, bytes);
+    }
+
+    /// [`Ctx::push`] for a row that runs other kernels than the one it is named for (`covers`), so
+    /// `verify --allow-gaps` can tell whether it ran a stand-in.
+    fn push_covering(&mut self, kernel: &str, covers: &[&str], case: String, err: f64, us: Option<f64>, bytes: f64) {
         let gbs = us.map(|t| bytes / (t * 1e3));
-        self.rows.push(Row { kernel: kernel.into(), case, err, us, gbs });
+        self.rows.push(Row { kernel: kernel.into(), case, err, us, gbs, covers: covers.iter().map(|c| c.to_string()).collect() });
     }
 
     /// Ends a shared-row case with its row ([`crate::estimate::Case::push`]), with the launches
@@ -1485,7 +1491,7 @@ impl Ctx<'_> {
         })?;
         let bytes = ((db + ub) * 2) as f64;
         let budget = 1.15 * bytes / (245.0 * 1e3);
-        self.push("hc_mixer", format!("gemv_hc_down_inject + gemv_hc_up back to back, {copies} copies; budget {budget:.1} us (1.15 x weights / 245 GB/s)"), 0.0, Some(us), bytes);
+        self.push_covering("hc_mixer", &["gemv_hc_down_inject", "gemv_hc_up"], format!("gemv_hc_down_inject + gemv_hc_up back to back, {copies} copies; budget {budget:.1} us (1.15 x weights / 245 GB/s)"), 0.0, Some(us), bytes);
         Ok(())
     }
 

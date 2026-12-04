@@ -927,25 +927,34 @@ fn main() -> Result<()> {
             if allow_gaps {
                 let listed = sparkforge::gaps::allow_gaps(&text)?;
                 if listed.partial() {
-                    println!("partial result: planning without {} blocking gap(s), so the kernels they would change are checked as planned without them and the kernels they would add are not checked:", listed.skipped.len());
+                    println!("partial result: planning without {} blocking gap(s); a kernel a removed feature replaces is checked as a stand-in and not counted, and the kernels they would add are not checked:", listed.skipped.len());
                     for line in listed.lines() { println!("{line}"); }
                 }
             }
             let (p, allowed) = build_allowing_gaps(&c, &text, allow_gaps)?;
-            let set_aside: Vec<sparkforge::results::SkippedGap> = allowed.iter().flat_map(|a| &a.skipped).map(Into::into).collect();
             let g = codegen::generate(&p);
+            let set_aside: Vec<sparkforge::results::SkippedGap> = allowed.as_ref().map_or_else(Vec::new, |a| a.records(&g));
+            let stand_ins = allowed.as_ref().map_or_else(Default::default, |a| a.stand_ins(&g));
             // Before any CUDA call, so a planned-only model says so even without a GPU.
             codegen::require_generated(&g, &p.model.arch)?;
             let e = sparkforge::runtime::Engine::load(&g, &cuda_include)?;
             let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone() })?;
-            println!("{:<28} {:<30} {:>10} {:>5} {:>10} {:>8}", "kernel", "case", "max err", "ok", "us", "GB/s");
+            // A stand-in row says so in place of yes/NO, and NO beside it when it failed.
+            let ok_width = if rows.iter().any(|r| stand_ins.row(r)) { 13 } else { 5 };
+            println!("{:<28} {:<30} {:>10} {:>ok_width$} {:>10} {:>8}", "kernel", "case", "max err", "ok", "us", "GB/s");
             let mut fails = 0;
             for r in &rows {
                 let ok = r.err < verify::TOL;
                 fails += !ok as usize;
                 let us = r.us.map_or("-".into(), |t| format!("{t:.1}"));
                 let gbs = r.gbs.map_or("-".into(), |b| format!("{b:.0}"));
-                println!("{:<28} {:<30} {:>10.2e} {:>5} {:>10} {:>8}", r.kernel, r.case, r.err, if ok { "yes" } else { "NO" }, us, gbs);
+                let mark = match (ok, stand_ins.row(r)) {
+                    (true, false) => "yes",
+                    (false, false) => "NO",
+                    (true, true) => "stand-in",
+                    (false, true) => "NO (stand-in)",
+                };
+                println!("{:<28} {:<30} {:>10.2e} {:>ok_width$} {:>10} {:>8}", r.kernel, r.case, r.err, mark, us, gbs);
             }
             let skipped: Vec<_> = g.kernels.iter().filter(|k| k.status != "generated").map(|k| k.entry.as_str()).collect();
             if !skipped.is_empty() { println!("not generated yet (skipped): {}", skipped.join(", ")); }
@@ -967,12 +976,18 @@ fn main() -> Result<()> {
                 Err(e) if bench => println!("prefill estimate skipped: {e}"),
                 Err(_) => {}
             }
+            let report = sparkforge::results::verify_report(&rows, verify::TOL, sparkforge::runtime::cuda_env(e.ctx()), set_aside, &stand_ins);
+            // After the table, so a failing run still lists the work it leaves.
+            if let Some(a) = allowed.as_ref().filter(|a| a.partial()) {
+                println!("Not implemented for this model yet ({} gap(s)):", a.skipped.len());
+                for line in a.work_lines(&g) { println!("{line}"); }
+                println!("{}", sparkforge::results::partial_summary(&report));
+            }
             if let Some(path) = &json {
-                let report = sparkforge::results::verify_report(&rows, verify::TOL, sparkforge::runtime::cuda_env(e.ctx()), set_aside.clone());
                 sparkforge::results::write_json(path, &inputs, &report)?;
             }
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
-            if !set_aside.is_empty() { println!("every check passed; the result is partial ({} blocking gap(s) skipped, listed above)", set_aside.len()); }
+            if report.partial { println!("every check passed; the result is partial: only the {} verified check(s) cover kernels this model runs", report.verified); }
         }
     }
     Ok(())

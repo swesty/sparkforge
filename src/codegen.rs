@@ -2954,6 +2954,7 @@ pub fn unchecked_rows(g: &Generated, checked: &std::collections::BTreeSet<String
         err: f64::INFINITY,
         us: None,
         gbs: None,
+        covers: vec![name.into()],
     }).collect()
 }
 

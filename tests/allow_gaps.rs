@@ -3,8 +3,9 @@
 //! result. The kernel checks themselves need a GB10 (the ignored test at the end).
 use serde_json::{json, Value};
 use sparkforge::config::{ModelSpec, RopeScaling, WeightFormat};
-use sparkforge::gaps::{allow_gaps, GapKind};
-use sparkforge::results::{verify_report, Env, SkippedGap};
+use sparkforge::estimate::Row;
+use sparkforge::gaps::{allow_gaps, GapKind, PlainForm, StandIns, PLAIN_FORMS};
+use sparkforge::results::{partial_summary, verify_report, Env, SkippedGap};
 use sparkforge::{codegen, plan, target::GB10};
 
 const LLAMA: &str = "configs/llama-3.1-8b.json";
@@ -23,6 +24,28 @@ fn llama_with_mla() -> Value {
     let mut c = llama();
     c["kv_lora_rank"] = json!(512);
     c
+}
+
+/// Llama 3.1 8B with its llama3 `rope_scaling` changed to yarn, which the parser doesn't support.
+fn llama_with_yarn() -> Value {
+    let mut c = llama();
+    c["rope_scaling"] = json!({"rope_type": "yarn", "factor": 8.0, "original_max_position_embeddings": 8192});
+    c
+}
+
+/// A verify row labelled `kernel` that checks `covers`.
+fn row(kernel: &str, covers: &[&str], err: f64) -> Row {
+    Row { kernel: kernel.into(), case: "c".into(), err, us: None, gbs: None, covers: covers.iter().map(|c| c.to_string()).collect() }
+}
+
+/// The rows `verify` labels for `g`'s kernels: one per kernel, the decode attention pair as its one
+/// shared row, and the two whole-step checks. Each passes.
+fn rows_like_verify(g: &codegen::Generated) -> Vec<Row> {
+    let mut rows: Vec<Row> = g.kernels.iter().filter(|k| k.status == "generated" && !k.entry.starts_with("attn_decode_"))
+        .map(|k| row(&k.entry, &[&k.entry], 1e-3)).collect();
+    rows.push(row("attn_decode (split+combine)", &["attn_decode_split", "attn_decode_combine"], 1e-3));
+    rows.extend(sparkforge::estimate::STEP_CHECKS.map(|s| row(s, &[s], 1e-3)));
+    rows
 }
 
 fn plan_of(spec: &ModelSpec) -> plan::Plan {
@@ -156,14 +179,16 @@ fn a_gap_with_no_plain_form_still_stops_planning() {
 #[test]
 fn the_verify_record_says_partial_and_lists_the_skipped_gaps() {
     let a = allow_gaps(&llama_with_mla().to_string()).unwrap();
-    let rows = [sparkforge::estimate::Row { kernel: "rope_kv_append".into(), case: "c".into(), err: 1e-4, us: None, gbs: None }];
-    let skipped: Vec<SkippedGap> = a.skipped.iter().map(Into::into).collect();
-    let j = serde_json::to_value(verify_report(&rows, 1.0 / 64.0, Env::default(), skipped)).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let rows = [row("rope_kv_append", &["rope_kv_append"], 1e-4)];
+    let j = serde_json::to_value(verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &a.stand_ins(&g))).unwrap();
     assert_eq!((j["passed"].clone(), j["partial"].clone()), (json!(true), json!(true)));
     assert_eq!(j["skipped"], json!([{"kind": "rejected", "path": "kv_lora_rank",
-        "reason": "MLA attention (kv_lora_rank, DeepSeek V2/V3 style) is not supported"}]));
+        "reason": "MLA attention (kv_lora_rank, DeepSeek V2/V3 style) is not supported",
+        "replaced_by": PlainForm::GroupedQueryAttention.replaced_by(),
+        "stand_in_kernels": ["attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite", "gemv_qkv_proj", "gemm_qkv_proj"]}]));
     // Plain verify: not partial, nothing skipped.
-    let j = serde_json::to_value(verify_report(&rows, 1.0 / 64.0, Env::default(), vec![])).unwrap();
+    let j = serde_json::to_value(verify_report(&rows, 1.0 / 64.0, Env::default(), vec![], &StandIns::default())).unwrap();
     assert_eq!((j["partial"].clone(), j["skipped"].clone()), (json!(false), json!([])));
 }
 
@@ -177,7 +202,7 @@ fn the_verify_record_names_an_unread_key_without_copying_its_value() {
     let a = allow_gaps(&c.to_string()).unwrap();
     assert!(a.skipped.iter().any(|g| g.kind == GapKind::Unread && g.path == "hf_token" && g.value == json!(token)));
     let skipped: Vec<SkippedGap> = a.skipped.iter().map(Into::into).collect();
-    let out = serde_json::to_string(&verify_report(&[], 1.0 / 64.0, Env::default(), skipped)).unwrap();
+    let out = serde_json::to_string(&verify_report(&[], 1.0 / 64.0, Env::default(), skipped, &StandIns::default())).unwrap();
     assert!(out.contains("\"hf_token\""), "{out}");
     assert!(!out.contains(token), "{out}");
 }
@@ -241,6 +266,214 @@ fn one_gap_left_passes_the_real_verifier_on_gb10() {
     let failed: Vec<_> = rows.iter().filter(|r| r.err.is_nan() || r.err >= verify::TOL).map(|r| format!("{} {} {}", r.kernel, r.case, r.err)).collect();
     assert!(failed.is_empty(), "{failed:?}");
     assert!(rows.iter().any(|r| r.kernel.starts_with("rope")), "{:?}", rows.iter().map(|r| &r.kernel).collect::<Vec<_>>());
-    let j = serde_json::to_value(verify_report(&rows, verify::TOL, Env::default(), a.skipped.iter().map(Into::into).collect())).unwrap();
+    let stand_ins = a.stand_ins(&g);
+    let j = serde_json::to_value(verify_report(&rows, verify::TOL, Env::default(), a.records(&g), &stand_ins)).unwrap();
     assert_eq!((j["passed"].clone(), j["partial"].clone()), (json!(true), json!(true)));
+    // The real verifier's rows: MLA's attention, its q/k/v projection and the step checks are
+    // stand-ins; rope, the norm, the MLP and lm_head are verified.
+    let marked = |kernel: &str| rows.iter().filter(|r| r.kernel == kernel).map(|r| stand_ins.row(r)).collect::<Vec<_>>();
+    for k in ["attn_decode (split+combine)", "attn_prefill", "gemv_qkv_proj", "gemm_qkv_proj", "decode step", "prefill step"] {
+        assert!(!marked(k).is_empty() && marked(k).iter().all(|&s| s), "{k}: {:?}", marked(k));
+    }
+    for k in ["rope_kv_append", "rmsnorm", "silu_mul", "gemv_gate_up_proj", "gemv_down_proj", "gemv_lm_head"] {
+        assert!(!marked(k).is_empty() && marked(k).iter().all(|&s| !s), "{k}: {:?}", marked(k));
+    }
+}
+
+/// Llama 3.1 8B with yarn RoPE on a GB10: `rope_kv_append` is a stand-in, not verified.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GB10: cargo test --release --features cuda --test allow_gaps -- --ignored"]
+fn a_yarn_rope_is_a_stand_in_on_gb10() {
+    use sparkforge::verify;
+    let a = allow_gaps(&llama_with_yarn().to_string()).unwrap();
+    let p = plan_of(&ModelSpec::from_json(&a.config, None).unwrap());
+    let g = codegen::generate(&p);
+    let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
+    let rows = verify::run(&p, &g, &e, &verify::Opts { bench: false, seed: 0x5eed, cuda_include: "/usr/local/cuda/include".into() }).unwrap();
+    let stand_ins = a.stand_ins(&g);
+    let rope: Vec<&Row> = rows.iter().filter(|r| r.kernel == "rope_kv_append").collect();
+    assert!(!rope.is_empty() && rope.iter().all(|r| stand_ins.row(r)));
+    let report = verify_report(&rows, verify::TOL, Env::default(), a.records(&g), &stand_ins);
+    assert!(report.passed && report.stand_ins >= rope.len() && report.verified + report.stand_ins == rows.len());
+}
+
+/// A config that triggers `form`'s removal rule. The match is exhaustive, so a new plain form
+/// needs a case here.
+fn triggers(form: PlainForm) -> Vec<Value> {
+    let flash_next = || -> Value { serde_json::from_str(&read("configs/qwen3.8-flash-next-nvfp4.json")).unwrap() };
+    match form {
+        PlainForm::GroupedQueryAttention => {
+            let mut f = flash_next();
+            f["text_config"]["kv_lora_rank"] = json!(512);
+            vec![llama_with_mla(), f]
+        }
+        PlainForm::UnscaledRope => {
+            let mut f = flash_next();
+            f["text_config"]["rope_parameters"]["rope_type"] = json!("yarn");
+            vec![llama_with_yarn(), f]
+        }
+        PlainForm::FullRotary => {
+            let mut c = llama();
+            c["partial_rotary_factor"] = json!(0.5);
+            vec![c]
+        }
+        PlainForm::Bf16Weights => {
+            let gptq = json!({"quant_method": "gptq", "bits": 3, "group_size": 128});
+            let (mut c, mut q): (Value, Value) = (llama(), serde_json::from_str(&read("configs/qwen3-30b-a3b.json")).unwrap());
+            c["quantization_config"] = gptq.clone();
+            q["quantization_config"] = gptq;
+            vec![c, q]
+        }
+        PlainForm::FullAttention => {
+            let mut c = llama();
+            c["layer_types"] = json!(vec!["linear_attention"; 32]);
+            vec![c]
+        }
+    }
+}
+
+#[test]
+fn every_removal_rule_names_kernels_its_trigger_generates() {
+    for form in PLAIN_FORMS {
+        let mut seen: Vec<String> = vec![];
+        for c in triggers(form) {
+            let a = allow_gaps(&c.to_string()).unwrap();
+            let gaps: Vec<_> = a.skipped.iter().filter(|g| a.plain_form(g) == Some(form)).collect();
+            assert!(!gaps.is_empty(), "{form:?}: {:?}", skipped(&a));
+            let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap_or_else(|e| panic!("{form:?}: {e:#}"))));
+            for gap in gaps {
+                let kernels = a.stand_in_kernels(gap, &g);
+                assert!(!kernels.is_empty(), "{form:?} at {} replaces no generated kernel", gap.path);
+                seen.extend(kernels);
+            }
+        }
+        // On Llama 3.1 8B (the first trigger) each rule replaces exactly these kernels.
+        let a = allow_gaps(&triggers(form)[0].to_string()).unwrap();
+        let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+        let llama: Vec<String> = a.skipped.iter().filter(|g| a.plain_form(g) == Some(form)).flat_map(|gap| a.stand_in_kernels(gap, &g)).collect();
+        let expected: &[&str] = match form {
+            PlainForm::GroupedQueryAttention => &["attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite", "gemv_qkv_proj", "gemm_qkv_proj"],
+            PlainForm::UnscaledRope | PlainForm::FullRotary => &["rope_kv_append"],
+            PlainForm::Bf16Weights => &["gemv_qkv_proj", "gemv_o_proj", "gemv_gate_up_proj", "gemv_down_proj", "gemv_lm_head",
+                "gemm_qkv_proj", "gemm_o_proj", "gemm_gate_up_proj", "gemm_down_proj"],
+            PlainForm::FullAttention => &["attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite"],
+        };
+        assert_eq!(llama, expected, "{form:?}");
+        // Each kernel a rule names is generated by a config that triggers it, so no name is stale.
+        match form.named() {
+            Some(names) => for n in names { assert!(seen.iter().any(|s| s == n), "{form:?} names {n}, which no trigger generates: {seen:?}") },
+            None => {
+                // Every weight GEMV and GEMM, the MoE kernels included.
+                for k in ["gemv_qkv_proj", "gemm_down_proj", "gemv_lm_head", "moe_gate_up", "moe_down", "gemv_expert_down", "gemm_expert_gate_up"] {
+                    assert!(seen.iter().any(|s| s == k), "{form:?}: {k} not a stand-in: {seen:?}");
+                }
+                assert!(!seen.iter().any(|s| s == "rope_kv_append" || s == "rmsnorm"), "{seen:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mla_marks_attention_qkv_and_the_step_checks_as_stand_ins() {
+    let a = allow_gaps(&llama_with_mla().to_string()).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    let (stand, verified): (Vec<&Row>, Vec<&Row>) = rows.iter().partition(|r| stand_ins.row(r));
+    let names = |v: &[&Row]| v.iter().map(|r| r.kernel.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&stand), ["attn_prefill", "v_nonfinite", "gemv_qkv_proj", "gemm_qkv_proj", "attn_decode (split+combine)", "decode step", "prefill step"]);
+    for k in ["rope_kv_append", "rmsnorm", "silu_mul", "gemv_gate_up_proj", "gemv_down_proj", "gemm_gate_up_proj", "gemm_down_proj", "gemv_lm_head"] {
+        assert!(names(&verified).iter().any(|n| n == k), "{k} should be verified: {:?}", names(&verified));
+    }
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    assert!(report.passed && report.partial);
+    assert_eq!((report.verified, report.stand_ins, report.skipped.len()), (verified.len(), 7, 1));
+    assert_eq!(partial_summary(&report), format!("{} check(s) verified for this model, 7 stand-in(s) not counted, 1 gap(s) open", verified.len()));
+    let j = serde_json::to_value(&report).unwrap();
+    let row_of = |k: &str| j["rows"].as_array().unwrap().iter().find(|r| r["kernel"] == k).unwrap().clone();
+    assert_eq!((row_of("decode step")["stand_in"].clone(), row_of("rope_kv_append")["stand_in"].clone()), (json!(true), json!(false)));
+}
+
+#[test]
+fn a_failing_stand_in_still_fails_the_run_and_is_not_verified() {
+    let a = allow_gaps(&llama_with_yarn().to_string()).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    assert_eq!(stand_ins.entries().iter().map(String::as_str).collect::<Vec<_>>(), ["rope_kv_append"]);
+    let mut rows = rows_like_verify(&g);
+    let rope = rows.iter_mut().find(|r| r.kernel == "rope_kv_append").unwrap();
+    rope.err = f64::INFINITY;
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    assert!(!report.passed, "a broken kernel fails the run, stand-in or not");
+    // rope and the two step checks are stand-ins; nothing else is.
+    assert_eq!((report.stand_ins, report.verified), (3, rows.len() - 3));
+}
+
+#[test]
+fn plain_verify_and_a_partial_plan_that_removed_nothing_have_no_stand_ins() {
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&read(LLAMA), None).unwrap()));
+    let rows = rows_like_verify(&g);
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), vec![], &StandIns::default());
+    assert_eq!((report.verified, report.stand_ins), (rows.len(), 0));
+    // Unread keys and an unknown family change no kernel, so nothing is a stand-in, but the work
+    // list still names each one.
+    let text = read("configs/inkling-2-mini.json");
+    let a = allow_gaps(&text).unwrap();
+    let spec = ModelSpec::from_json(&a.config, None).unwrap();
+    let g = codegen::generate(&plan_of(&spec));
+    let stand_ins = a.stand_ins(&g);
+    assert!(stand_ins.entries().is_empty() && !rows_like_verify(&g).iter().any(|r| stand_ins.row(r)));
+    let lines = a.work_lines(&g);
+    assert_eq!(lines.len(), a.skipped.len());
+    assert!(lines.iter().any(|l| l.starts_with("  text_config.final_logit_softcapping: ") && l.ends_with("; its effect on the kernels is unknown until someone reads it")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("nothing has checked that the planner's math matches this family")), "{lines:?}");
+    assert!(a.records(&g).iter().all(|r| r.replaced_by.is_none() && r.stand_in_kernels.is_empty()));
+}
+
+#[test]
+fn the_work_list_names_what_a_removed_feature_was_planned_as() {
+    let mut c = llama_with_yarn();
+    c["kv_lora_rank"] = json!(512);
+    let a = allow_gaps(&c.to_string()).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let lines = a.work_lines(&g);
+    assert_eq!(lines, [
+        format!("  kv_lora_rank: MLA attention (kv_lora_rank, DeepSeek V2/V3 style) is not supported; planned as {}; stand-in kernels: attn_decode_split, attn_decode_combine, attn_prefill, v_nonfinite, gemv_qkv_proj, gemm_qkv_proj",
+            PlainForm::GroupedQueryAttention.replaced_by()),
+        format!("  rope_scaling: {}; planned as unscaled RoPE with the config's rope_theta; stand-in kernels: rope_kv_append", a.skipped[1].reason),
+    ]);
+}
+
+#[test]
+fn a_shared_row_covers_its_case_kernels_and_a_failing_row_its_own() {
+    // A shared row is a stand-in when a kernel it covers is, though its label names no kernel.
+    static FUNC: () = ();
+    let a = allow_gaps(&llama_with_mla().to_string()).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let rows = sparkforge::estimate::Rows::default();
+    let names = ["attn_decode_split", "attn_decode_combine"];
+    let case = rows.case(&names, "attn_decode (split+combine)", "seq 1");
+    for n in names {
+        rows.launch(&sparkforge::estimate::Bound::find(n, |_| Some(&FUNC)).unwrap(), |_| Ok::<(), ()>(())).unwrap();
+    }
+    assert!(case.push("seq 1".into(), 0.0, None, None));
+    let out = rows.finish(&g, |_| true);
+    assert_eq!((out[0].kernel.as_str(), out[0].covers.as_slice()), ("attn_decode (split+combine)", &names.map(String::from)[..]));
+    let stand_ins = a.stand_ins(&g);
+    assert!(stand_ins.row(&out[0]));
+    // The coverage guard's failing row for each unchecked kernel covers that kernel.
+    let unchecked = |k: &str| out.iter().find(|r| r.kernel == k && r.err.is_infinite()).unwrap();
+    assert_eq!(unchecked("gemv_qkv_proj").covers, ["gemv_qkv_proj"]);
+    assert!(stand_ins.row(unchecked("gemv_qkv_proj")) && !stand_ins.row(unchecked("rope_kv_append")));
+}
+
+#[test]
+fn only_a_rejected_record_has_a_plain_form() {
+    // An unread key with a removable key's name is still only unread: nothing was planned in its place.
+    let a = allow_gaps(&llama_with_mla().to_string()).unwrap();
+    let mut g = a.skipped[0].clone();
+    assert_eq!(a.plain_form(&g), Some(PlainForm::GroupedQueryAttention));
+    g.kind = GapKind::Unread;
+    assert_eq!(a.plain_form(&g), None);
 }
