@@ -179,7 +179,8 @@ def speedbar_main(a) -> int:
             raise
         speedbar.finish(a.out, a.judge_out, bar, timed_text, diag)
     except (speedbar.Stop, TimedError, GpuBusy, GpuQueryError, OSError, ValueError) as e:
-        return fail(f"{e}; the judge directory has no manifest, so nothing reads it")
+        return fail(f"{e}; the judge directory has no manifest, or one whose speedbar.json was never published, "
+                    "so nothing reads it")
     for c in bar["contexts"]:
         print(f"speedbar: vLLM ctx {c['ctx']}: {c['e2e_s']:.3f} s request to last timed token, "
               f"decode {c['decode_tok_s']:.2f} tok/s (information)")

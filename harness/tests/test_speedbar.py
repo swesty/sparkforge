@@ -303,6 +303,53 @@ def test_an_explicit_bar_with_vllm_failing_judges_against_it_on_the_texts_own_to
     assert bar["kind"] == "explicit" and bar["tok_s"] == 30.0 and env.read_timed()["source"] == "held_out_text"
 
 
+def die_before_the_gpu_listing(env):
+    """Every stand-in exits after it answered /health and /v1/models, before the GPU listing shows it."""
+    real = env.listing
+
+    def listing():
+        for x in env.launches():
+            if alive(x["pid"]):
+                os.kill(x["pid"], signal.SIGKILL)
+                while alive(x["pid"]):
+                    time.sleep(0.01)
+        return real()
+    env.s.gpu_query = listing
+
+
+def test_a_server_that_exits_before_it_reaches_the_gpu_is_a_failed_attempt_and_the_explicit_bar_holds(env):
+    die_before_the_gpu_listing(env)
+    env.s.speed_bar = 30.0
+    bar = env.go()
+    assert bar["kind"] == "explicit" and bar["tok_s"] == 30.0 and len(env.launches()) == 3
+    assert "exited before" in bar["vllm"]["failure"] and env.read_timed()["source"] == "held_out_text"
+
+
+def test_a_server_that_exits_before_it_reaches_the_gpu_every_time_fails_the_vllm_bar(env):
+    die_before_the_gpu_listing(env)
+    bar = env.go()
+    assert bar["kind"] == "failed" and "all 3 attempts failed" in bar["why"] and len(env.launches()) == 3
+
+
+def test_a_live_server_missing_from_the_gpu_listing_still_stops_the_run(env):
+    env.s.gpu_query = lambda: list(env.extra_procs)  # the stand-in runs but never shows on the GPU
+    with pytest.raises(Stop, match="no GPU process belongs"):
+        env.go()
+
+
+@pytest.mark.parametrize("where", ["served_root", "_attribute", "_complete"])
+def test_an_interrupt_anywhere_from_launch_to_measurement_stops_the_server(env, monkeypatch, where):
+    real = getattr(speedbar, where)
+
+    def interrupted(*a, **k):
+        real(*a, **k)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(speedbar, where, interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        env.go()
+    assert len(env.launches()) == 1 and not alive(env.launches()[0]["pid"])
+
+
 def test_an_explicit_bar_holds_on_an_architecture_vllm_doesnt_implement(env):
     env.archs = '["MistralForCausalLM"]'
     env.s.recipe = env.recipe()

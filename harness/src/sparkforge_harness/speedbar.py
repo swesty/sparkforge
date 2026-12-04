@@ -277,10 +277,9 @@ def _complete(port: int, model: str, prompt: list[int], produce: int) -> dict:
         return {"error": f"the request failed ({type(e).__name__})", "detail": str(e)}
 
 
-def _launch(ckpt: Path, s: Settings, log: Path, diag: dict, leftovers: list) -> tuple[Server, str]:
-    """Starts vLLM from the recipe and shows that what answers on the port is that server: /v1/models
-    lists the name made for this launch alone, with this checkpoint as its root. Returns the server and
-    that name; raises _Attempt."""
+def _prepare(ckpt: Path, s: Settings, log: Path, diag: dict, leftovers: list) -> tuple[Server, str]:
+    """The server for one launch, not started yet: a new free port and a served name made for this
+    launch alone. Nothing runs until `_launch`, so the caller owns the server before it exists."""
     r = s.recipe
     port = free_port()
     name = f"sparkforge-speedbar-{secrets.token_hex(6)}"
@@ -288,23 +287,25 @@ def _launch(ckpt: Path, s: Settings, log: Path, diag: dict, leftovers: list) -> 
     diag.update(argv=argv, port=port, log=log.name)
     server = Server(argv, port, log, env=recipe_mod.environment(r, s.env),
                     container=name if r.runner == "docker" else None, leftovers=leftovers)
-    try:
-        try:
-            server.start(s.startup_timeout_s, s.startup_poll_s)
-        except ServerFailed as e:
-            raise _Attempt(e.summary, e.detail) from e
-        try:
-            root = served_root(port, name)
-        except REQUEST_ERRORS as e:
-            raise _Attempt(f"what answers on 127.0.0.1:{port} doesn't list this launch's served name, so it isn't "
-                           "shown to be the server this run started", str(e)) from e
-        if root != str(ckpt):
-            raise _Attempt("the server reports another checkpoint path than the one it was started on",
-                           f"it reports {root!r}, not {str(ckpt)!r}")
-    except BaseException:
-        server.stop()
-        raise
     return server, name
+
+
+def _launch(server: Server, name: str, ckpt: Path, s: Settings) -> None:
+    """Starts vLLM and shows that what answers on the port is that server: /v1/models lists the name
+    made for this launch alone, with this checkpoint as its root. Raises _Attempt; the caller stops the
+    server whatever happens."""
+    try:
+        server.start(s.startup_timeout_s, s.startup_poll_s)
+    except ServerFailed as e:
+        raise _Attempt(e.summary, e.detail) from e
+    try:
+        root = served_root(server.port, name)
+    except REQUEST_ERRORS as e:
+        raise _Attempt(f"what answers on 127.0.0.1:{server.port} doesn't list this launch's served name, so it "
+                       "isn't shown to be the server this run started", str(e)) from e
+    if root != str(ckpt):
+        raise _Attempt("the server reports another checkpoint path than the one it was started on",
+                       f"it reports {root!r}, not {str(ckpt)!r}")
 
 
 def _attribute(server: Server, name: str, s: Settings) -> set[int]:
@@ -313,6 +314,9 @@ def _attribute(server: Server, name: str, s: Settings) -> set[int]:
     procs = (s.gpu_query or gpu_mod.compute_processes)()
     mine = launch_processes(server.proc.pid, name)
     allowed = {p.pid for p in procs if p.pid in mine}
+    if not allowed and not server.alive():
+        raise _Attempt("the vLLM server exited before it showed up on the GPU",
+                       f"serving {name}; exit status {server.proc.poll()}")
     if not allowed:
         raise Stop(f"no GPU process belongs to the vLLM server this run started (serving {name}); the listing has "
                    + (", ".join(p.describe() for p in procs) or "none"))
@@ -346,10 +350,13 @@ def _measure_one(server: Server, name: str, s: Settings, prefix: list[int], allo
 
 def _vllm_attempt(ckpt: Path, s: Settings, seqs: list[dict], warm: list[int], log: Path, diag: dict,
                   leftovers: list) -> list[dict]:
-    """Starts vLLM, warms it up, measures every timed sequence once, stops it. Raises _Attempt."""
+    """Starts vLLM, warms it up, measures every timed sequence once, stops it. Raises _Attempt. One
+    try owns the server from before it starts to after the last measurement, so a signal at any point
+    in between still stops it."""
     gpu_mod.wait_idle(set(), timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
-    server, name = _launch(ckpt, s, log, diag, leftovers)
+    server, name = _prepare(ckpt, s, log, diag, leftovers)
     try:
+        _launch(server, name, ckpt, s)
         allowed = _attribute(server, name, s)
         for ctx in s.contexts:
             r = _complete(server.port, name, context_prompt(warm, ctx), min(WARMUP_STEPS, s.steps + 1))

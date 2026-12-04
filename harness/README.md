@@ -154,7 +154,8 @@ Built so far:
     `manifest.json` with the sha256 of each of them and of `speedbar.json`. `speedbar.json` is
     written under a temporary name in `--out`, the judge directory is sealed over those bytes, and
     only then is the file renamed into place, so a public `speedbar.json` always has a sealed judge
-    directory behind it; a failed write or seal leaves no `speedbar.json`. A run that stops (the GPU
+    directory behind it; a failed write or seal leaves no `speedbar.json`, and if the final rename
+    fails the manifest names a `speedbar.json` that doesn't exist, which the oracle refuses. A run that stops (the GPU
     stayed busy, the checkpoint changed under it, a signal) leaves no manifest, and the oracle refuses
     a judge directory without one. If `--judge-out` can't be created, the CLI removes the `--out` it
     just made, so the same command works on a retry. The checkpoint's identity is taken before the
@@ -167,7 +168,10 @@ Built so far:
     (every Spark runs as `spark`), the recipe is trusted operator configuration, and there is no
     local adversary. The checks above catch mistakes (a busy GPU, a stale server on the port, a
     recipe that would change what is measured), not attacks. Accepted under that model, and not
-    checked: an incidental symlink that widens the read-only checkpoint mount; recipe arguments that
+    checked: an incidental symlink that widens the read-only checkpoint mount, or a symlink chain
+    through a directory outside the mount, which fails the load inside the container; a
+    `VLLM_API_KEY` baked into the docker image's environment, which fails every attempt at the
+    `/v1/models` check; recipe arguments that
     change the measurement (for example `--load-format dummy`), which `recipe_sha256` attributes; a
     credential written literally into `args`, which reaches the owner-only diagnostics; and, for a
     `host` recipe, a SIGTERM that lands while vLLM is being spawned, which can leave that vLLM
