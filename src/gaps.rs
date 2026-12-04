@@ -396,8 +396,7 @@ pub struct AllowGaps {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlainForm {
-    /// `kv_lora_rank` (MLA) removed: attention, the q/k/v projections and the RoPE-and-cache-append
-    /// kernel are stand-ins.
+    /// `kv_lora_rank` (MLA) removed: the attention block is a stand-in.
     GroupedQueryAttention,
     /// An unsupported `rope_scaling` or `rope_parameters` type removed.
     UnscaledRope,
@@ -405,27 +404,71 @@ pub enum PlainForm {
     FullRotary,
     /// An unsupported, conflicting or (dense) mixed-precision `quantization_config` removed.
     Bf16Weights,
-    /// Unknown or linear-attention `layer_types` removed (dense): attention and the
-    /// RoPE-and-cache-append kernel are stand-ins.
+    /// Unknown or linear-attention `layer_types` removed (dense): the attention block is a stand-in.
     FullAttention,
 }
 
 pub const PLAIN_FORMS: [PlainForm; 5] =
     [PlainForm::GroupedQueryAttention, PlainForm::UnscaledRope, PlainForm::FullRotary, PlainForm::Bf16Weights, PlainForm::FullAttention];
 
-/// The kernels that apply RoPE: dense, and Flash Next's QSA attention and indexer.
-const ROPE_KERNELS: [&str; 3] = ["rope_kv_append", "qsa_qk_norm_rope_kv_append", "qsa_index_prep"];
-/// Dense attention, decode and prefill (`v_nonfinite` scans V for prefill attention).
-const DENSE_ATTENTION: [&str; 4] = ["attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite"];
-/// Flash Next's QSA attention layers, indexer included.
-const QSA_ATTENTION: [&str; 4] = ["qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_index_select", "qsa_sparse_attention"];
-/// The q/k/v projections, decode GEMV and prefill GEMM (QSA has its own input projection).
-const QKV_PROJECTIONS: [&str; 3] = ["gemv_qkv_proj", "gemm_qkv_proj", "gemv_qsa_in_proj"];
-/// The dense RoPE-and-cache-append kernel, which writes full-attention K/V entries. MLA rotates
-/// only a `qk_rope_head_dim` slice and caches a compressed latent, and a linear-attention layer
-/// has no such cache, so both attention fallbacks replace it (the QSA ones are already attention
-/// kernels).
-const KV_CACHE_WRITER: [&str; 1] = ["rope_kv_append"];
+/// How a weight-reading kernel reads its weights, for [`Facets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weights {
+    /// No weights.
+    None,
+    /// A per-channel vector (a norm weight, a GDN gate parameter, a short convolution).
+    Vector,
+    /// A lookup table read by row (an embedding).
+    Table,
+    /// A weight matrix: a GEMV, a GEMM or an MoE expert kernel.
+    Matrix,
+}
+
+/// What a generated kernel is, for deciding which removal rules replace it ([`facets`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Facets {
+    /// Part of an attention layer: its q/k/v (or QSA input) projections, RoPE and KV-cache write,
+    /// the attention itself, and its output projection, decode and prefill.
+    pub attention_block: bool,
+    /// Applies RoPE.
+    pub applies_rope: bool,
+    pub weights: Weights,
+}
+
+/// The linear layers of an attention block, as planned (the manifest names them bare, or with a
+/// `gemv_` or `gemm_` prefix once generated).
+const ATTENTION_LINEARS: [&str; 8] = ["qkv_proj", "o_proj", "qsa_in_proj", "qsa_q_proj", "qsa_k_proj", "qsa_v_proj", "qsa_index_qk_proj", "qsa_o_proj"];
+/// The other linear layers.
+const OTHER_LINEARS: [&str; 19] = ["gate_up_proj", "down_proj", "lm_head", "router", "expert_gate_up", "expert_down", "shared_gate_up",
+    "shared_down", "hc_down_inject", "hc_down_final", "hc_up", "gdn_in_proj", "gdn_in_proj_qkv", "gdn_in_proj_z", "gdn_in_proj_a",
+    "gdn_in_proj_b", "gdn_out_proj", "ple_key_proj", "ple_value_proj"];
+/// The attention-block kernels that aren't linear layers: dense RoPE-and-cache-append, decode and
+/// prefill attention (`v_nonfinite` scans V for prefill), and Flash Next's QSA attention and indexer.
+const ATTENTION_KERNELS: [&str; 9] = ["rope_kv_append", "attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite",
+    "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_index_select", "qsa_sparse_attention"];
+const APPLIES_ROPE: [&str; 3] = ["rope_kv_append", "qsa_qk_norm_rope_kv_append", "qsa_index_prep"];
+
+/// Every kernel entry the generator can name, classified, or None for one this table doesn't know.
+/// A removal rule replaces an unclassified kernel ([`PlainForm::replaces`]), so a kernel added to
+/// the generator counts as a stand-in until someone classifies it here; a host test fails until then.
+pub fn facets(entry: &str) -> Option<Facets> {
+    let linear = entry.strip_prefix("gemv_").or_else(|| entry.strip_prefix("gemm_")).unwrap_or(entry);
+    let weights = match entry {
+        _ if ATTENTION_LINEARS.contains(&linear) || OTHER_LINEARS.contains(&linear) => Weights::Matrix,
+        "moe_router" | "moe_gate_up" | "moe_down" | "moe_mixed_gate_up" | "moe_mixed_down" | "shared_expert_gate" => Weights::Matrix,
+        "embed_gather" | "ple_ngram_gather" => Weights::Table,
+        "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "gdn_recurrence" | "gdn_conv1d" | "gdn_gated_norm" | "ple_conv_norm_apply" => Weights::Vector,
+        "rope_kv_append" | "attn_decode_split" | "attn_decode_combine" | "attn_prefill" | "v_nonfinite" | "qsa_index_select"
+        | "qsa_sparse_attention" | "residual_add" | "silu_mul" | "argmax_advance"
+        | "sample_temperature_partials" | "sample_temperature_advance" | "moe_route_topk" | "moe_combine" => Weights::None,
+        _ => return None,
+    };
+    Some(Facets {
+        attention_block: ATTENTION_LINEARS.contains(&linear) || ATTENTION_KERNELS.contains(&entry),
+        applies_rope: APPLIES_ROPE.contains(&entry),
+        weights,
+    })
+}
 
 impl PlainForm {
     /// The plain form for a rejected record at `key` (its path without `text_config.`), or None
@@ -453,24 +496,17 @@ impl PlainForm {
         }
     }
 
-    /// The kernels this plain form replaces, by name, or None for [`PlainForm::Bf16Weights`],
-    /// which replaces every weight GEMV and GEMM, the MoE kernels included, whatever their names.
-    pub fn named(self) -> Option<Vec<&'static str>> {
-        match self {
-            PlainForm::UnscaledRope => Some(ROPE_KERNELS.to_vec()),
-            PlainForm::FullRotary => Some(vec!["rope_kv_append"]),
-            PlainForm::GroupedQueryAttention => Some([&DENSE_ATTENTION[..], &QSA_ATTENTION, &QKV_PROJECTIONS, &KV_CACHE_WRITER].concat()),
-            PlainForm::Bf16Weights => None,
-            PlainForm::FullAttention => Some([&DENSE_ATTENTION[..], &KV_CACHE_WRITER].concat()),
-        }
-    }
-
-    /// Whether the generated kernel `entry` is one this plain form replaces: the model would run
-    /// its own kernel there.
+    /// Whether the generated kernel `entry` is one this plain form replaces, so the model would run
+    /// its own kernel there: the attention block for MLA and `layer_types`, the kernels that apply
+    /// RoPE for a rope rule, and every kernel reading a weight matrix or table for a quantization
+    /// rule (norm vectors stay: whether a quantization covers them is unknown, and checkpoints keep
+    /// them BF16). A kernel [`facets`] doesn't know is replaced under every rule.
     pub fn replaces(self, entry: &str) -> bool {
-        match self.named() {
-            Some(names) => names.contains(&entry),
-            None => entry.starts_with("gemv_") || entry.starts_with("gemm_") || entry.starts_with("moe_") || entry == "shared_expert_gate",
+        let Some(f) = facets(entry) else { return true };
+        match self {
+            PlainForm::GroupedQueryAttention | PlainForm::FullAttention => f.attention_block,
+            PlainForm::UnscaledRope | PlainForm::FullRotary => f.applies_rope,
+            PlainForm::Bf16Weights => matches!(f.weights, Weights::Matrix | Weights::Table),
         }
     }
 }
