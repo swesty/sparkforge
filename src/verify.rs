@@ -71,6 +71,13 @@ fn time_us(s: &Arc<CudaStream>, iters: u32, mut f: impl FnMut(u32) -> Result<()>
     Ok(a.elapsed_ms(&b)? as f64 * 1e3 / iters as f64)
 }
 
+/// Iterations for a [`time_us_pdl`] graph over `copies` rotated weight copies: at least 30, in whole
+/// rotations, so each replay ends on the last copy and the next starts on the first. A partial
+/// rotation would leave the next replay's first copies in L2 from the one before.
+fn pdl_iters(copies: usize) -> u32 {
+    (30usize.max(copies).div_ceil(copies.max(1)) * copies.max(1)) as u32
+}
+
 /// The launches of one [`time_us_pdl`] graph, issued in order on its capture stream.
 struct Chain<'a> {
     s: &'a Arc<CudaStream>,
@@ -1512,8 +1519,9 @@ impl Ctx<'_> {
                 Ok(())
             };
             let plain = time_us(&s, iters, |i| one(i, s.launch_builder(f)))?;
-            let pdl = if chained { Some(time_us_pdl(self.e, iters, |i, ch| one(i, ch.launch(f)?))?) } else { None };
-            Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {iters} launches, {copies} copies")))))
+            let pi = pdl_iters(copies);
+            let pdl = if chained { Some(time_us_pdl(self.e, pi, |i, ch| one(i, ch.launch(f)?))?) } else { None };
+            Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {pi} launches, {copies} copies")))))
         } else {
             let wb = r * l;
             let copies = self.hc_copies(wb * 2);
@@ -1530,8 +1538,9 @@ impl Ctx<'_> {
                 Ok(())
             };
             let plain = time_us(&s, iters, |i| one(i, s.launch_builder(f)))?;
-            let pdl = if chained { Some(time_us_pdl(self.e, iters, |i, ch| one(i, ch.launch(f)?))?) } else { None };
-            Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {iters} launches, {copies} copies")))))
+            let pi = pdl_iters(copies);
+            let pdl = if chained { Some(time_us_pdl(self.e, pi, |i, ch| one(i, ch.launch(f)?))?) } else { None };
+            Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {pi} launches, {copies} copies")))))
         }
     }
 
@@ -1567,7 +1576,7 @@ impl Ctx<'_> {
             Ok(())
         })?;
         let pdl = if chained {
-            Some(time_us_pdl(self.e, iters, |i, ch| {
+            Some(time_us_pdl(self.e, pdl_iters(copies), |i, ch| {
                 let c = i as usize % copies;
                 let (a, b) = (wd.slice(c * db..c * db + l * r), wd.slice(c * db + l * r..(c + 1) * db));
                 let u = wu.slice(c * ub..(c + 1) * ub);
@@ -1587,7 +1596,7 @@ impl Ctx<'_> {
             // error of the two kernels' own rows (infinite if either is missing or not finite) and
             // fails whenever either check does.
             let err = [&kd.entry, &ku.entry].iter().map(|e| self.rows.err(e).filter(|x| x.is_finite()).unwrap_or(f64::INFINITY)).fold(0.0, f64::max);
-            self.push("hc_mixer pdl", format!("the same pairs, PDL-chained graph of {iters} pairs ({} launches); budget {budget:.1} us; timing only, error from the two kernels' rows", 2 * iters), err, Some(t), bytes);
+            self.push("hc_mixer pdl", format!("the same pairs, PDL-chained graph of {pi} pairs ({} launches); budget {budget:.1} us; timing only, error from the two kernels' rows", 2 * pdl_iters(copies), pi = pdl_iters(copies)), err, Some(t), bytes);
         }
         Ok(())
     }
@@ -3099,6 +3108,18 @@ fn temperature_reference(logits: &[u16], temp: f64, seed: u64, step: u64) -> usi
         }
     }
     best.map_or(0, |(_, token)| token)
+}
+
+#[cfg(test)]
+#[test]
+fn pdl_iters_are_whole_rotations() {
+    // codex-review on PR #114: 14 copies take 42 iterations, so a replay ends on copy 13.
+    assert_eq!(pdl_iters(14), 42);
+    assert_eq!(pdl_iters(12), 36);
+    assert_eq!(pdl_iters(8), 32);
+    assert_eq!(pdl_iters(30), 30);
+    assert_eq!(pdl_iters(40), 40);
+    assert_eq!((pdl_iters(14) - 1) % 14, 13);
 }
 
 #[cfg(test)]
