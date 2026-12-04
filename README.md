@@ -152,7 +152,8 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   non-zero on any failing check. Plain `verify` still fails on the first gap.
 
   A kernel planned in place of the model's own is a *stand-in*: the rope kernels for an unsupported rope type or a
-  partial rotary factor; the attention kernels and the q/k/v projection for MLA; every weight GEMV and GEMM, MoE
+  partial rotary factor; the attention kernels, the q/k/v projection and `rope_kv_append` for MLA (which rotates only
+  part of each head and caches a compressed latent); every weight GEMV and GEMM, MoE
   kernels included, for an unsupported quantization; the attention kernels for non-full `layer_types`. Whenever a
   feature was removed, the decode and prefill step checks run stand-ins too. Their rows read `stand-in` instead of
   `yes` (`NO (stand-in)` when they fail, which still fails the run) and carry `stand_in: true` in `--json`; none

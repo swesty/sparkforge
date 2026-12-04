@@ -186,7 +186,7 @@ fn the_verify_record_says_partial_and_lists_the_skipped_gaps() {
     assert_eq!(j["skipped"], json!([{"kind": "rejected", "path": "kv_lora_rank",
         "reason": "MLA attention (kv_lora_rank, DeepSeek V2/V3 style) is not supported",
         "replaced_by": PlainForm::GroupedQueryAttention.replaced_by(),
-        "stand_in_kernels": ["attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite", "gemv_qkv_proj", "gemm_qkv_proj"]}]));
+        "stand_in_kernels": ["rope_kv_append", "attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite", "gemv_qkv_proj", "gemm_qkv_proj"]}]));
     // Plain verify: not partial, nothing skipped.
     let j = serde_json::to_value(verify_report(&rows, 1.0 / 64.0, Env::default(), vec![], &StandIns::default())).unwrap();
     assert_eq!((j["partial"].clone(), j["skipped"].clone()), (json!(false), json!([])));
@@ -269,13 +269,13 @@ fn one_gap_left_passes_the_real_verifier_on_gb10() {
     let stand_ins = a.stand_ins(&g);
     let j = serde_json::to_value(verify_report(&rows, verify::TOL, Env::default(), a.records(&g), &stand_ins)).unwrap();
     assert_eq!((j["passed"].clone(), j["partial"].clone()), (json!(true), json!(true)));
-    // The real verifier's rows: MLA's attention, its q/k/v projection and the step checks are
-    // stand-ins; rope, the norm, the MLP and lm_head are verified.
+    // The real verifier's rows: MLA's attention, its q/k/v projection, its RoPE-and-cache-append
+    // and the step checks are stand-ins; the norm, the MLP and lm_head are verified.
     let marked = |kernel: &str| rows.iter().filter(|r| r.kernel == kernel).map(|r| stand_ins.row(r)).collect::<Vec<_>>();
-    for k in ["attn_decode (split+combine)", "attn_prefill", "gemv_qkv_proj", "gemm_qkv_proj", "decode step", "prefill step"] {
+    for k in ["rope_kv_append", "attn_decode (split+combine)", "attn_prefill", "gemv_qkv_proj", "gemm_qkv_proj", "decode step", "prefill step"] {
         assert!(!marked(k).is_empty() && marked(k).iter().all(|&s| s), "{k}: {:?}", marked(k));
     }
-    for k in ["rope_kv_append", "rmsnorm", "silu_mul", "gemv_gate_up_proj", "gemv_down_proj", "gemv_lm_head"] {
+    for k in ["rmsnorm", "silu_mul", "gemv_gate_up_proj", "gemv_down_proj", "gemv_lm_head"] {
         assert!(!marked(k).is_empty() && marked(k).iter().all(|&s| !s), "{k}: {:?}", marked(k));
     }
 }
@@ -353,7 +353,7 @@ fn every_removal_rule_names_kernels_its_trigger_generates() {
         let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
         let llama: Vec<String> = a.skipped.iter().filter(|g| a.plain_form(g) == Some(form)).flat_map(|gap| a.stand_in_kernels(gap, &g)).collect();
         let expected: &[&str] = match form {
-            PlainForm::GroupedQueryAttention => &["attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite", "gemv_qkv_proj", "gemm_qkv_proj"],
+            PlainForm::GroupedQueryAttention => &["rope_kv_append", "attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite", "gemv_qkv_proj", "gemm_qkv_proj"],
             PlainForm::UnscaledRope | PlainForm::FullRotary => &["rope_kv_append"],
             PlainForm::Bf16Weights => &["gemv_qkv_proj", "gemv_o_proj", "gemv_gate_up_proj", "gemv_down_proj", "gemv_lm_head",
                 "gemm_qkv_proj", "gemm_o_proj", "gemm_gate_up_proj", "gemm_down_proj"],
@@ -375,24 +375,24 @@ fn every_removal_rule_names_kernels_its_trigger_generates() {
 }
 
 #[test]
-fn mla_marks_attention_qkv_and_the_step_checks_as_stand_ins() {
+fn mla_marks_attention_qkv_rope_and_the_step_checks_as_stand_ins() {
     let a = allow_gaps(&llama_with_mla().to_string()).unwrap();
     let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
     let stand_ins = a.stand_ins(&g);
     let rows = rows_like_verify(&g);
     let (stand, verified): (Vec<&Row>, Vec<&Row>) = rows.iter().partition(|r| stand_ins.row(r));
     let names = |v: &[&Row]| v.iter().map(|r| r.kernel.clone()).collect::<Vec<_>>();
-    assert_eq!(names(&stand), ["attn_prefill", "v_nonfinite", "gemv_qkv_proj", "gemm_qkv_proj", "attn_decode (split+combine)", "decode step", "prefill step"]);
-    for k in ["rope_kv_append", "rmsnorm", "silu_mul", "gemv_gate_up_proj", "gemv_down_proj", "gemm_gate_up_proj", "gemm_down_proj", "gemv_lm_head"] {
+    assert_eq!(names(&stand), ["rope_kv_append", "attn_prefill", "v_nonfinite", "gemv_qkv_proj", "gemm_qkv_proj", "attn_decode (split+combine)", "decode step", "prefill step"]);
+    for k in ["rmsnorm", "silu_mul", "gemv_gate_up_proj", "gemv_down_proj", "gemm_gate_up_proj", "gemm_down_proj", "gemv_lm_head"] {
         assert!(names(&verified).iter().any(|n| n == k), "{k} should be verified: {:?}", names(&verified));
     }
     let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
     assert!(report.passed && report.partial);
-    assert_eq!((report.verified, report.stand_ins, report.skipped.len()), (verified.len(), 7, 1));
-    assert_eq!(partial_summary(&report), format!("{} check(s) verified for this model, 7 stand-in(s) not counted, 1 gap(s) open", verified.len()));
+    assert_eq!((report.verified, report.stand_ins, report.skipped.len()), (verified.len(), 8, 1));
+    assert_eq!(partial_summary(&report), format!("{} check(s) verified for this model, 8 stand-in(s) not counted, 1 gap(s) open", verified.len()));
     let j = serde_json::to_value(&report).unwrap();
     let row_of = |k: &str| j["rows"].as_array().unwrap().iter().find(|r| r["kernel"] == k).unwrap().clone();
-    assert_eq!((row_of("decode step")["stand_in"].clone(), row_of("rope_kv_append")["stand_in"].clone()), (json!(true), json!(false)));
+    assert_eq!((row_of("decode step")["stand_in"].clone(), row_of("rmsnorm")["stand_in"].clone()), (json!(true), json!(false)));
 }
 
 #[test]
@@ -439,7 +439,7 @@ fn the_work_list_names_what_a_removed_feature_was_planned_as() {
     let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
     let lines = a.work_lines(&g);
     assert_eq!(lines, [
-        format!("  kv_lora_rank: MLA attention (kv_lora_rank, DeepSeek V2/V3 style) is not supported; planned as {}; stand-in kernels: attn_decode_split, attn_decode_combine, attn_prefill, v_nonfinite, gemv_qkv_proj, gemm_qkv_proj",
+        format!("  kv_lora_rank: MLA attention (kv_lora_rank, DeepSeek V2/V3 style) is not supported; planned as {}; stand-in kernels: rope_kv_append, attn_decode_split, attn_decode_combine, attn_prefill, v_nonfinite, gemv_qkv_proj, gemm_qkv_proj",
             PlainForm::GroupedQueryAttention.replaced_by()),
         format!("  rope_scaling: {}; planned as unscaled RoPE with the config's rope_theta; stand-in kernels: rope_kv_append", a.skipped[1].reason),
     ]);
@@ -465,7 +465,7 @@ fn a_shared_row_covers_its_case_kernels_and_a_failing_row_its_own() {
     // The coverage guard's failing row for each unchecked kernel covers that kernel.
     let unchecked = |k: &str| out.iter().find(|r| r.kernel == k && r.err.is_infinite()).unwrap();
     assert_eq!(unchecked("gemv_qkv_proj").covers, ["gemv_qkv_proj"]);
-    assert!(stand_ins.row(unchecked("gemv_qkv_proj")) && !stand_ins.row(unchecked("rope_kv_append")));
+    assert!(stand_ins.row(unchecked("gemv_qkv_proj")) && !stand_ins.row(unchecked("rmsnorm")));
 }
 
 #[test]
