@@ -97,6 +97,11 @@ impl Rows {
         self.rows.borrow_mut().push(row);
     }
 
+    /// The error of the last row pushed for `kernel`, if any.
+    pub fn err(&self, kernel: &str) -> Option<f64> {
+        self.rows.borrow().iter().rev().find(|r| r.kernel == kernel).map(|r| r.err)
+    }
+
     /// Runs `launch` with `k`'s function and, if it returns Ok, records `k`'s entry as launched in
     /// the open case. Returns `launch`'s result unchanged. The launch counts only for the case that
     /// was open when it started and is still open when it returns: a launch outside any case, or
@@ -302,7 +307,21 @@ pub fn max_err_scaled(gpu: &[f32], r: &[f64]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bound, Rows};
+    use super::{Bound, Row, Rows};
+
+    /// `err` gives the last row pushed for a kernel, so a timing-only row can carry that kernel's
+    /// measured error (codex-review on PR #114), and nothing for a kernel with no row.
+    #[test]
+    fn err_is_the_last_row_for_the_kernel() {
+        let rows = Rows::default();
+        let row = |kernel: &str, err: f64| Row { kernel: kernel.into(), case: String::new(), err, us: None, gbs: None, covers: vec![kernel.into()] };
+        rows.push(row("gemv_hc_up", 1e-3));
+        rows.push(row("gemv_hc_down_inject", 2e-3));
+        rows.push(row("gemv_hc_up", 0.5));
+        assert_eq!(rows.err("gemv_hc_up"), Some(0.5));
+        assert_eq!(rows.err("gemv_hc_down_inject"), Some(2e-3));
+        assert_eq!(rows.err("gemv_hc_down_final"), None);
+    }
 
     /// A launch outside any case records nothing, so the launch record holds no entries for the
     /// next case to clear (codex-review fp:f5afdb6ebe39). A launch inside a case still records.
