@@ -13,6 +13,7 @@ import pytest
 import sparkforge_harness.speedbar as speedbar
 from sparkforge_harness import recipe as recipe_mod
 from sparkforge_harness import timed as timed_mod
+from sparkforge_harness import vllm_server
 from sparkforge_harness.gpu import GpuProcess
 from sparkforge_harness.recipe import Recipe, RecipeError
 from sparkforge_harness.speedbar import Settings, Stop, context_prompt, decode_rate, parse_bar
@@ -496,11 +497,71 @@ def test_a_recipe_that_sets_what_the_harness_owns_is_refused(arg):
         recipe_mod.parse(recipe_doc(args=[arg, "1"]))
 
 
+def test_a_refused_option_is_named_without_its_value():
+    for args in (["--api-key=SENTINEL-KEY"], ["--api-key", "SENTINEL-KEY"], ["--api_key=SENTINEL-KEY"]):
+        with pytest.raises(RecipeError, match="--api-key") as e:
+            recipe_mod.parse(recipe_doc(args=args))
+        assert "SENTINEL" not in str(e.value)
+
+
 @pytest.mark.parametrize("arg", ["--network", "--net=bridge", "-p", "--publish", "--name", "--rm", "--entrypoint",
-                                 "--gpus", "-d"])
-def test_docker_options_the_harness_owns_are_refused(arg):
-    with pytest.raises(RecipeError, match="the harness sets itself"):
-        recipe_mod.parse(recipe_doc(runner="docker", image="img", docker_args=[arg, "x"]))
+                                 "--gpus", "-d", "-v", "-v/SENTINEL:/y", "--volume", "--mount=type=bind,src=/SENTINEL",
+                                 "-e", "-eHF_TOKEN=SENTINEL", "--env", "--env=HF_TOKEN=SENTINEL", "--env-file",
+                                 "--volumes-from", "--tmpfs", "--restart", "-dp", "SENTINEL"])
+def test_docker_options_outside_the_allow_list_are_refused_without_their_values(arg):
+    with pytest.raises(RecipeError, match="isn't one a recipe may set") as e:
+        recipe_mod.parse(recipe_doc(runner="docker", image="img", docker_args=[arg, "SENTINEL-VALUE"]))
+    assert "SENTINEL" not in str(e.value)
+
+
+@pytest.mark.parametrize("args,ok", [
+    (["--ipc", "host", "--ulimit", "nofile=1048576:1048576", "--privileged"], True),
+    (["--ipc=host", "--shm-size", "16g"], True),
+    (["--privileged=true"], False), (["--ipc"], False)])
+def test_the_allowed_docker_options_parse_in_both_forms(args, ok):
+    doc = recipe_doc(runner="docker", image="img", docker_args=args)
+    if ok:
+        assert recipe_mod.parse(doc).docker_args == args
+    else:
+        with pytest.raises(RecipeError):
+            recipe_mod.parse(doc)
+
+
+# The two recipes verified on spark-5 (sparkforge-probes SHA-969-speedbar/recipes.json), minus the
+# image ids and env: they must keep parsing and launching the same way.
+VERIFIED = {
+    "flashnext-nospec": {"docker_args": ["--ipc", "host", "--ulimit", "nofile=1048576:1048576", "--privileged"],
+                         "mounts": ["/home/spark/.cache/b12x:/root/.cache/b12x",
+                                    "/home/spark/.cache/flashinfer:/root/.cache/flashinfer",
+                                    "/home/spark/.cache/vllm:/root/.cache/vllm", "/home/spark/.tilelang:/root/.tilelang",
+                                    "/home/spark/.triton:/root/.triton"]},
+    "llama-8b": {"docker_args": ["--ipc", "host"], "mounts": ["/home/spark/.cache/vllm:/root/.cache/vllm"]}}
+
+
+@pytest.mark.parametrize("which", sorted(VERIFIED))
+def test_the_recipes_verified_on_gb10_still_parse_and_launch_the_same_way(tmp_path, which):
+    _, snap = hf_snapshot(tmp_path)
+    r = recipe_mod.parse(recipe_doc(runner="docker", image="img", **VERIFIED[which]))
+    recipe_mod.check_mounts(r, snap.resolve())
+    argv = recipe_mod.serve_argv(r, snap.resolve(), port=8123, name="n", max_model_len=64)
+    i = argv.index("--gpus") + 2
+    n = len(VERIFIED[which]["docker_args"])
+    assert argv[i:i + n] == VERIFIED[which]["docker_args"]
+    vols = [argv[j + 1] for j in range(len(argv)) if argv[j] == "-v"]
+    assert vols[1:] == VERIFIED[which]["mounts"]
+
+
+def test_a_mount_over_the_checkpoint_is_refused_before_anything_starts(tmp_path):
+    repo, snap = hf_snapshot(tmp_path)
+    root = repo.resolve()
+    for dst in (root, root / "snapshots" / "abc123", root / "blobs", root.parent):
+        r = recipe_mod.parse(recipe_doc(runner="docker", image="img", mounts=[f"/other:{dst}:ro"]))
+        with pytest.raises(RecipeError, match="overlaps the checkpoint mount"):
+            recipe_mod.check_mounts(r, snap.resolve())
+    recipe_mod.check_mounts(recipe_mod.parse(recipe_doc(runner="docker", image="img",
+                                                         mounts=["/c:/root/.cache/vllm"])), snap.resolve())
+    with pytest.raises(RecipeError, match="form"):
+        recipe_mod.parse(recipe_doc(runner="docker", image="img", mounts=["relative-only"]))
 
 
 @pytest.mark.parametrize("doc,match", [
@@ -542,8 +603,10 @@ def test_a_docker_launch_mounts_the_snapshot_read_only_and_keeps_the_env_off_the
     assert py[py.index("--network") + 1] == "none" and "--name" not in py and py[-2:] == ["-c", "print(1)"]
 
 
-# A stand-in `docker` for `run` and `stop`: `run` records the container's name and becomes the
-# entrypoint (the image is ignored); `stop -t T <name>` records the stop and ends that process.
+# A stand-in `docker` for `run`, `stop`, `rm` and `ps`: `run` records the container's name and becomes
+# the entrypoint (the image is ignored); `stop -t T <name>` records the stop and ends that process;
+# `rm -f` and `ps` are recorded. With $FAKE_DOCKER_STUCK set, `stop` fails and `ps` still lists the
+# container, as when the daemon keeps it running.
 FAKE_DOCKER = textwrap.dedent("""\
     #!{python}
     import json, os, signal, sys
@@ -552,9 +615,21 @@ FAKE_DOCKER = textwrap.dedent("""\
     def note(**kw):
         with open(log, "a") as f:
             f.write(json.dumps(kw) + "\\n")
+    stuck = os.environ.get("FAKE_DOCKER_STUCK")
+    if a[0] == "rm":
+        note(cmd="rm", name=a[-1])
+        sys.exit(0)
+    if a[0] == "ps":
+        name = a[-1].split("=", 1)[1].strip("^/$")
+        note(cmd="ps", name=name)
+        if stuck:
+            print("c0ffee")
+        sys.exit(0)
     if a[0] == "stop":
         name = a[-1]
         note(cmd="stop", name=name)
+        if stuck:
+            sys.exit(1)
         for line in open(log):
             x = json.loads(line)
             if x.get("cmd") == "run" and x.get("name") == name:
@@ -580,7 +655,8 @@ FAKE_DOCKER = textwrap.dedent("""\
     """)
 
 
-def test_a_docker_recipe_runs_and_stops_its_own_container(env):
+def docker_env(env):
+    """Points env at FAKE_DOCKER with a docker recipe; returns the docker call log's path."""
     bin_dir = env.tmp / "bin"
     bin_dir.mkdir()
     docker = bin_dir / "docker"
@@ -596,16 +672,60 @@ def test_a_docker_recipe_runs_and_stops_its_own_container(env):
     env.s.recipe = env.recipe(runner="docker", image="vllm-img", vllm=[str(standin)],
                               python=[str(registry), env.archs])
     env.s.env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_DOCKER_LOG": str(log)}
+    return log
+
+
+def docker_calls(log, *cmds):
+    return [c for c in (json.loads(x) for x in log.read_text().splitlines()) if c["cmd"] in cmds]
+
+
+def test_a_docker_recipe_runs_and_stops_its_own_container(env):
+    log = docker_env(env)
     bar = env.go()
-    assert bar["kind"] == "vllm" and bar["vllm"]["runner"] == "docker"
-    calls = [json.loads(x) for x in log.read_text().splitlines()]
-    reg, serve, stop = calls
-    assert reg["cmd"] == "run" and reg["network"] == "none" and reg["name"] is None
+    assert bar["kind"] == "vllm" and bar["vllm"]["runner"] == "docker" and "leftover_containers" not in bar["vllm"]
+    reg, serve, stop = docker_calls(log, "run", "stop")
+    assert reg["cmd"] == "run" and reg["network"] == "none" and reg["name"].startswith("sparkforge-registry-")
     assert serve["cmd"] == "run" and serve["network"] == "host" and serve["name"].startswith("sparkforge-speedbar-")
     assert "STANDIN_CFG" in serve["env"] and serve["image"] == "vllm-img"
     root = recipe_mod.checkpoint_mount(env.ckpt)
     assert f"{root}:{root}:ro" in serve["mounts"]
     assert stop == {"cmd": "stop", "name": serve["name"]}
+    # every container the run started is removed and confirmed gone
+    assert [c["name"] for c in docker_calls(log, "rm")] == [reg["name"], serve["name"]]
+    assert [c["name"] for c in docker_calls(log, "ps")] == [reg["name"], serve["name"]]
+
+
+def test_a_container_that_survives_its_stop_is_reported(env, capsys):
+    log = docker_env(env)
+    env.s.env["FAKE_DOCKER_STUCK"] = "1"
+    bar = env.go()
+    serve = docker_calls(log, "run")[1]
+    assert bar["vllm"]["leftover_containers"] == [serve["name"]]
+    assert serve["name"] in [c["name"] for c in docker_calls(log, "rm")]
+    err = capsys.readouterr().err
+    assert f"docker rm -f {serve['name']}" in err and "sparkforge-registry-" in err
+    assert not alive(serve["pid"])  # the client itself was still ended
+
+
+def test_a_run_with_a_mount_over_the_checkpoint_starts_nothing(env):
+    log = docker_env(env)
+    root = recipe_mod.checkpoint_mount(env.ckpt)
+    env.s.recipe.mounts = [f"/elsewhere:{root}:ro"]
+    with pytest.raises(Stop, match="overlaps the checkpoint mount"):
+        env.go()
+    assert not log.exists() and env.launches() == []
+
+
+def test_a_registry_read_that_times_out_removes_its_container(env):
+    log = docker_env(env)
+    hang = env.tmp / "hang.py"
+    hang.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    hang.chmod(0o755)
+    r = env.recipe(runner="docker", image="vllm-img", python=[str(hang)])
+    with pytest.raises(vllm_server.RegistryError):
+        vllm_server.registry(r, timeout_s=1, env=env.s.env)
+    (run,) = docker_calls(log, "run")
+    assert run["name"].startswith("sparkforge-registry-") and docker_calls(log, "rm") == [{"cmd": "rm", "name": run["name"]}]
 
 
 # --- Signals and the command line ---------------------------------------------------------------------
@@ -705,3 +825,39 @@ def test_a_stopped_run_leaves_no_manifest(cli_env, capsys):
     assert (e.judge / "speedbar-diagnostics.json").exists()
     with pytest.raises(timed_mod.TimedError, match="didn't finish"):
         timed_mod.read(e.judge)
+
+
+def test_a_failed_seal_takes_the_public_bar_back(env, monkeypatch):
+    def full_disk(*a, **k):
+        raise OSError("No space left on device")
+    monkeypatch.setattr(timed_mod, "seal", full_disk)
+    with pytest.raises(OSError, match="No space"):
+        env.go()
+    assert not (env.out / "speedbar.json").exists() and not (env.judge / timed_mod.MANIFEST).exists()
+
+
+def test_a_checkpoint_replaced_while_the_tokenizer_loads_is_caught(cli_env, monkeypatch, capsys):
+    import transformers
+    e = cli_env
+
+    def load_then_replace(*a, **k):
+        with open(e.ckpt / "model.safetensors", "ab") as f:
+            f.write(b"x")  # the checkpoint changes after the tokenizer has read it
+        return Tok()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", load_then_replace)
+    assert cli(e) == 2
+    assert "changed while the speed bar ran" in capsys.readouterr().err
+    assert not (e.judge / timed_mod.MANIFEST).exists()
+
+
+def test_the_cli_names_a_refused_api_key_without_its_value(cli_env, capsys):
+    e = cli_env
+    for args in (["--api-key=SENTINEL-KEY"], ["--api-key", "SENTINEL-KEY"]):
+        recipe = e.tmp / "bad-recipe.json"
+        recipe.write_text(json.dumps({"format": recipe_mod.FORMAT, "args": args}))
+        from sparkforge_harness.__main__ import main
+        rc = main(["speedbar", str(e.ckpt), "--out", str(e.out), "--judge-out", str(e.judge), "--timed-prompts",
+                   str(e.tmp / "nowhere.json"), "--vllm-recipe", str(recipe)])
+        out = capsys.readouterr()
+        assert rc == 2 and "--api-key" in out.err and "SENTINEL" not in out.err + out.out
+        assert not e.out.exists() and not e.judge.exists()

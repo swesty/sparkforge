@@ -303,6 +303,10 @@ def _launch(ckpt: Path, s: Settings, log: Path, diag: dict) -> tuple[Server, str
                            f"it reports {root!r}, not {str(ckpt)!r}")
     except BaseException:
         server.stop()
+        if server.leftover:
+            diag["leftover_container"] = server.leftover
+            _say(f"warning: the vLLM container {server.leftover} is still there after stopping it; remove it with "
+                 f"`docker rm -f {server.leftover}`")
         raise
     return server, name
 
@@ -361,16 +365,26 @@ def _vllm_attempt(ckpt: Path, s: Settings, seqs: list[dict], warm: list[int], lo
         return out
     finally:
         server.stop()
+        if server.leftover:
+            diag["leftover_container"] = server.leftover
+            _say(f"warning: the vLLM container {server.leftover} is still there after stopping it; remove it with "
+                 f"`docker rm -f {server.leftover}` (the next measurement waits for its GPU process to leave)")
 
 
 def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: list[list[int]], logs: Path,
-        diag: dict, run_id: str) -> tuple[dict, str | None]:
+        diag: dict, run_id: str, identity: str | None = None) -> tuple[dict, str | None]:
     """Decides the bar and the timed sequences. Returns speedbar.json's content and timed.json's text
     (None when the kind is "failed"). vLLM's logs go to `logs` (the judge directory); `diag` collects
-    what may quote a log or a server (judge-only)."""
+    what may quote a log or a server (judge-only). `identity` is the checkpoint's sha256 taken before
+    the tokenizer was loaded (the CLI does this); without it the identity is taken here, first."""
     ckpt = Path(ckpt).resolve(strict=True)
     if s.steps < MIN_STEPS:
         raise Stop(f"--steps must be at least {MIN_STEPS}")
+    try:
+        recipe_mod.check_mounts(s.recipe, ckpt)
+    except recipe_mod.RecipeError as e:
+        raise Stop(str(e)) from e
+    identity = identity or checkpoint_identity(ckpt)["sha256"]
     # The warm-up sends the fixed prompts repeated out to each context, so a timed prefix mustn't share
     # a cache block with those either.
     warm = [t for f in fixed for t in f]
@@ -381,7 +395,6 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
         raise Stop(str(e)) from e
     r = s.recipe
     diag.update(recipe=dataclasses.asdict(r), registry=None, attempts=[])
-    identity = checkpoint_identity(ckpt)["sha256"]
     archs = json.loads((ckpt / "config.json").read_text()).get("architectures") or []
     bar = {"format": FORMAT, "run": run_id, "gpu": local_gpu(), "checkpoint_identity": identity,
            "architectures": archs, "steps": s.steps, "reps": s.reps, "contexts": [],
@@ -433,6 +446,9 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
                                     "ttft_s": [m["ttft_s"] for m in runs],
                                     "discarded": sum(len(m["discarded"]) for m in runs)})
 
+    leftover = [a["leftover_container"] for a in diag["attempts"] if "leftover_container" in a]
+    if leftover:
+        bar["vllm"]["leftover_containers"] = leftover
     if checkpoint_identity(ckpt)["sha256"] != identity:
         raise Stop(f"the checkpoint at {ckpt} changed while the speed bar ran (its identity is no longer "
                    f"{identity[:16]}), so its measurements can't be attributed to either version; rerun")
@@ -486,13 +502,18 @@ def write_diagnostics(judge: Path, diag: dict) -> None:
 
 def finish(out: Path, judge: Path, bar: dict, timed_text: str | None, diag: dict) -> dict:
     """Writes a finished run: timed.json (unless the run failed), the diagnostics, speedbar.json, and
-    last the judge manifest, which records speedbar.json's sha256. Returns the manifest."""
+    last the judge manifest, which records speedbar.json's sha256. Returns the manifest. If sealing
+    fails, speedbar.json is removed again, so no bar is left without a sealed judge directory."""
     if timed_text is not None:
         _new_file(judge / "timed.json", timed_text, 0o600)
     write_diagnostics(judge, diag)
     summary = out / "speedbar.json"
     _new_file(summary, json.dumps(bar, indent=2, allow_nan=False) + "\n", 0o644)
-    return timed_mod.seal(judge, run=bar["run"], kind=bar["kind"], summary=summary)
+    try:
+        return timed_mod.seal(judge, run=bar["run"], kind=bar["kind"], summary=summary)
+    except BaseException:
+        summary.unlink(missing_ok=True)
+        raise
 
 
 class Terminated(BaseException):

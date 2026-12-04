@@ -13,12 +13,15 @@ it needs, never how the harness talks to it:
                                           used to read its model registry
       "args": ["--gpu-memory-utilization", "0.5"],   further `vllm serve` arguments
       "env": {"NAME": "value"},           environment for vLLM (and the registry read)
-      "mounts": ["/host/dir:/container/dir[:ro]"],   (docker) further volumes, docker -v syntax
-      "docker_args": ["--ipc", "host"]    (docker) further `docker run` options
+      "mounts": ["/host/dir:/container/dir[:ro]"],   (docker) further volumes, docker -v syntax; none
+                                          may cover, sit inside or replace the checkpoint mount
+      "docker_args": ["--ipc", "host"]    (docker) further `docker run` options, only those in
+                                          `DOCKER_ARGS` (--ipc, --ulimit, --shm-size, --privileged)
     }
 
 The harness owns everything that decides what it measures and how it reaches the server, and a
-recipe that sets any of it is refused (`OWNED_ARGS`, `OWNED_DOCKER_ARGS`): the server listens on
+recipe that sets any of it is refused (`OWNED_ARGS`; `docker run` options are an allow-list,
+`DOCKER_ARGS`, so volumes, environment values and the rest can't come in through them): the server listens on
 127.0.0.1 at a port the harness picks for each launch, serves a model name made for that launch,
 decodes one sequence at a time with prefix caching off, and fits the longest bench context. It also
 loads no generation config (`--generation-config vllm`): vLLM's default `auto` takes sampling
@@ -27,6 +30,10 @@ the "greedy" decode depend on a file outside the checkpoint identity. With
 docker the harness runs `docker run --rm --name <launch name> --network host --gpus all` itself,
 mounts the checkpoint read-only at the same path (with the directory its symlinks point into, so a
 Hugging Face cache snapshot resolves), and stops the container with `docker stop`.
+
+The checkpoint mount is the deepest directory holding the checkpoint and every symlink target in
+it, read-only; an incidental symlink can widen it to an ancestor (accepted: read-only, and the image
+is trusted configuration).
 
 Threat model (the harness README states it once): one account runs everything on the host, the
 recipe is trusted operator configuration, and there is no local adversary. These checks catch an
@@ -37,7 +44,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 FORMAT = "sparkforge-vllm-recipe/1"
 RUNNERS = ("host", "docker")
@@ -48,8 +55,11 @@ KEYS = {"format", "runner", "image", "vllm", "python", "args", "env", "mounts", 
 OWNED_ARGS = ("--host", "--port", "--uds", "--served-model-name", "--max-model-len", "--max-num-seqs",
               "--enable-prefix-caching", "--no-enable-prefix-caching", "--api-key", "--root-path", "--model",
               "--generation-config", "--override-generation-config")
-OWNED_DOCKER_ARGS = ("--name", "--rm", "--network", "--net", "-p", "--publish", "-P", "--publish-all",
-                     "--entrypoint", "-d", "--detach", "--gpus")
+# The `docker run` options a recipe may add, with how many values each takes. Anything else is
+# refused: the harness sets the name, removal, network, GPUs and entrypoint, volumes come only from
+# `mounts` and the checkpoint, and environment values only from `env` (by name, never on a command
+# line). A new option needs a change here.
+DOCKER_ARGS = {"--ipc": 1, "--ulimit": 1, "--shm-size": 1, "--privileged": 0}
 
 
 class RecipeError(ValueError):
@@ -75,14 +85,37 @@ def _strings(v, key: str, nonempty: bool = False) -> list[str]:
 
 
 def _owned(argv: list[str], owned: tuple[str, ...]) -> list[str]:
+    """The owned option names `argv` sets; names only, since a value may be a credential."""
     out = []
     for a in argv:
         name = a.split("=", 1)[0]
         if name.startswith("--"):
             name = "--" + name[2:].replace("_", "-")
         if name in owned:
-            out.append(a)
+            out.append(name)
     return out
+
+
+def _docker_args(argv: list[str]) -> None:
+    """Refuses any `docker run` option outside `DOCKER_ARGS`; messages name options, never values."""
+    i = 0
+    while i < len(argv):
+        name, eq, _ = argv[i].partition("=")
+        if name not in DOCKER_ARGS:
+            shown = name if name.startswith("--") else "a short or attached option" if name.startswith("-") else \
+                "a bare word"
+            raise RecipeError(f"recipe docker_args has {shown}, which isn't one a recipe may set (allowed: "
+                              f"{sorted(DOCKER_ARGS)}); volumes go in mounts and environment in env")
+        if DOCKER_ARGS[name] == 0:
+            if eq:
+                raise RecipeError(f"recipe docker_args {name} takes no value")
+            i += 1
+        elif eq:
+            i += 1
+        elif i + 1 < len(argv):
+            i += 2
+        else:
+            raise RecipeError(f"recipe docker_args {name} needs a value")
 
 
 def parse(doc) -> Recipe:
@@ -117,10 +150,11 @@ def parse(doc) -> Recipe:
     if bad:
         raise RecipeError(f"recipe args set {bad}, which the harness sets itself (bind, port, served name, context "
                           "length, one sequence, prefix caching off, no generation config)")
-    bad = _owned(r.docker_args, OWNED_DOCKER_ARGS)
-    if bad:
-        raise RecipeError(f"recipe docker_args set {bad}, which the harness sets itself (container name and removal, "
-                          "host network, GPUs, entrypoint)")
+    _docker_args(r.docker_args)
+    for m in r.mounts:
+        parts = m.split(":")
+        if len(parts) not in (2, 3) or not parts[0] or not parts[1].startswith("/"):
+            raise RecipeError("recipe mounts take the form source:/container/path[:options]")
     return r
 
 
@@ -142,6 +176,19 @@ def checkpoint_mount(ckpt: Path) -> Path:
     ckpt = Path(ckpt).resolve()
     paths = [str(ckpt)] + [str(p.resolve()) for p in ckpt.rglob("*") if p.is_symlink()]
     return Path(os.path.commonpath(paths))
+
+
+def check_mounts(r: Recipe, ckpt: Path) -> None:
+    """Refuses a recipe mount whose container path covers, sits inside or equals the checkpoint mount:
+    it could put other weights under the path the harness verifies on the host."""
+    if r.runner != "docker":
+        return
+    root = PurePosixPath(checkpoint_mount(ckpt))
+    for m in r.mounts:
+        dst = PurePosixPath(os.path.normpath(m.split(":")[1]))
+        if dst == root or root in dst.parents or dst in root.parents:
+            raise RecipeError(f"recipe mount onto {dst} overlaps the checkpoint mount {root}, so the container "
+                              "could load other weights than the ones the harness verifies")
 
 
 def serve_args(ckpt: Path, *, port: int, name: str, max_model_len: int) -> list[str]:
@@ -171,11 +218,12 @@ def serve_argv(r: Recipe, ckpt: Path, *, port: int, name: str, max_model_len: in
     return _docker(r, name, r.vllm, own, [f"{root}:{root}:ro"], "host")
 
 
-def python_argv(r: Recipe, code: str) -> list[str]:
-    """The command that runs `code` in the recipe's Python (the registry read), with no network."""
+def python_argv(r: Recipe, code: str, name: str | None = None) -> list[str]:
+    """The command that runs `code` in the recipe's Python (the registry read), with no network; a
+    docker run gets the container name `name`, so it can be removed."""
     if r.runner == "host":
         return [*r.python, "-c", code]
-    return _docker(r, None, r.python, ["-c", code], [], "none")
+    return _docker(r, name, r.python, ["-c", code], [], "none")
 
 
 def environment(r: Recipe, base: dict | None = None) -> dict[str, str]:

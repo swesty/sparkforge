@@ -113,7 +113,8 @@ def speedbar_main(a) -> int:
     from .gpu import GpuBusy, GpuQueryError
     from .oracle import OracleError, check_held_out_path, hub_closed
     from .prompts import FIXED
-    from .recipe import RecipeError, load
+    from .provenance import checkpoint_identity
+    from .recipe import RecipeError, check_mounts, load
     from .timed import TimedError, create_dir, load_texts
 
     def fail(msg) -> int:
@@ -130,6 +131,10 @@ def speedbar_main(a) -> int:
         check_held_out_path(a.timed_prompts, a.out, a.judge_out, label="timed prompts file")
         texts = load_texts(a.timed_prompts)
         ckpt = a.checkpoint.resolve(strict=True)  # the tokenizer, the identity and vLLM all read this one path
+        check_mounts(rec, ckpt)
+        # The identity comes first, so the run's last re-hash covers everything read after it, the
+        # tokenizer included.
+        identity = checkpoint_identity(ckpt)["sha256"]
         with hub_closed():
             from transformers import AutoTokenizer
             tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False, local_files_only=True)
@@ -145,7 +150,7 @@ def speedbar_main(a) -> int:
     try:
         try:
             bar, timed_text = speedbar.run(ckpt, s, tokenizer=tok, timed_texts=texts, fixed=fixed,
-                                           logs=a.judge_out, diag=diag, run_id=speedbar.run_id())
+                                           logs=a.judge_out, diag=diag, run_id=speedbar.run_id(), identity=identity)
         except BaseException:
             try:
                 speedbar.write_diagnostics(a.judge_out, diag)

@@ -4,7 +4,9 @@
 The command comes from the recipe (`recipe.serve_argv`). The process starts in its own session and
 writes to a log created owner-only, as a new file. Stopping it: for a docker recipe, `docker stop`
 on the launch's container first (killing the docker client alone would leave the container
-running); then SIGINT to the process group, SIGTERM, SIGKILL, each after a grace period.
+running); then SIGINT to the process group, SIGTERM, SIGKILL, each after a grace period; then
+`remove_container`, which removes the container and confirms it is gone. Every container the harness
+starts (server and registry read) has a name made for it, so this works for both.
 
 The processes that belong to a launch (`launch_processes`) are the command's process tree and the
 tree under any process whose arguments hold the launch's served name: `vllm serve`, whose child is
@@ -15,9 +17,11 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import secrets
 import signal
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -42,14 +46,32 @@ class RegistryError(Failure):
     """vLLM's registry couldn't be read, so support can't be decided."""
 
 
+def remove_container(name: str, env: dict | None = None, timeout_s: float = 60) -> bool:
+    """Removes the container `name` (`docker rm -f`) and returns True once `docker ps -a` no longer
+    lists it; False when it is still there or docker can't say."""
+    try:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=timeout_s, env=env)
+        p = subprocess.run(["docker", "ps", "-aq", "--filter", f"name=^/{name}$"], capture_output=True, text=True,
+                           timeout=timeout_s, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return p.returncode == 0 and not p.stdout.strip()
+
+
 def registry(r: recipe_mod.Recipe, timeout_s: float = 900, env: dict | None = None) -> dict:
     """{"version", "archs"} from the vLLM the recipe runs; `env` is the base environment (default: this
-    process's)."""
-    argv = recipe_mod.python_argv(r, REGISTRY_CODE)
+    process's). A docker read runs in a container named for it, removed afterwards even on a timeout."""
+    name = f"sparkforge-registry-{secrets.token_hex(4)}" if r.runner == "docker" else None
+    argv = recipe_mod.python_argv(r, REGISTRY_CODE, name)
+    full_env = recipe_mod.environment(r, env)
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, env=recipe_mod.environment(r, env))
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, env=full_env)
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         raise RegistryError("couldn't run the recipe's Python to read vLLM's model registry", f"{argv[0]!r}: {e}") from e
+    finally:
+        if name and not remove_container(name, full_env):
+            print(f"warning: the registry container {name} is still there after the read; remove it with "
+                  f"`docker rm -f {name}`", file=sys.stderr)
     lines = [line for line in p.stdout.splitlines() if line.startswith("SPARKFORGE-REGISTRY ")]
     if p.returncode != 0 or not lines:
         tail = (p.stderr or p.stdout).strip().splitlines()[-1:] or ["no output"]
@@ -120,6 +142,7 @@ class Server:
     def __init__(self, argv: list[str], port: int, log: Path, env: dict | None = None, container: str | None = None):
         self.argv, self.port, self.log, self.env, self.container = argv, port, Path(log), env, container
         self.proc: subprocess.Popen | None = None
+        self.leftover: str | None = None  # the container's name if `stop` couldn't confirm it gone
 
     def log_tail(self, n: int = 8) -> str:
         try:
@@ -182,4 +205,6 @@ class Server:
             os.killpg(self.proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+        if self.container and not remove_container(self.container, self.env):
+            self.leftover = self.container
         return self.proc.poll()

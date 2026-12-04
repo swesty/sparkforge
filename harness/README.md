@@ -129,17 +129,26 @@ Built so far:
     sent), decodes one sequence at a time with prefix caching off, fits the longest context, and loads
     no generation config (`--generation-config vllm`, so a repetition penalty in the checkpoint's
     `generation_config.json` can't change the greedy tokens; each request also sets the penalties to
-    neutral). A
-    docker launch is `docker run --rm --name <launch name> --network host --gpus all` with the
-    checkpoint mounted read-only at the same path (with the directory its symlinks point into, so a
-    Hugging Face cache snapshot resolves), the recipe's environment passed by name, and `docker stop`
-    when the run ends or gets SIGTERM, SIGHUP or Ctrl-C.
+    neutral). A refused option is named without its value. A docker launch is
+    `docker run --rm --name <launch name> --network host --gpus all` with the checkpoint mounted
+    read-only at the same path (with the directory its symlinks point into, so a Hugging Face cache
+    snapshot resolves; an incidental symlink can widen that read-only mount to an ancestor, which is
+    accepted), the recipe's environment passed by name, and `docker stop` when the run ends or gets
+    SIGTERM, SIGHUP or Ctrl-C. The recipe's `docker run` options are an allow-list (`--ipc`,
+    `--ulimit`, `--shm-size`, `--privileged`), so volumes come only from `mounts` and environment
+    values only from `env`; a mount onto, inside or above the checkpoint mount is refused before
+    anything starts. Every container (the server and the registry read, which gets a name too) is
+    removed with `docker rm -f` and checked gone afterwards; one that survives is named on stderr and
+    in `speedbar.json` (`vllm.leftover_containers`), and the next measurement waits for its GPU
+    process.
   - Output: two new directories (an existing path is refused, so nothing is ever replaced).
     `--out` holds `speedbar.json`, which agents may read and which holds no token. `--judge-out`
     (owner-only) holds `timed.json`, vLLM's logs and `speedbar-diagnostics.json`, and its last write is
-    `manifest.json` with the sha256 of each of them and of `speedbar.json`. A run that stops (the GPU
-    stayed busy, the checkpoint changed under it, a signal) leaves no manifest, and the oracle refuses
-    a judge directory without one.
+    `manifest.json` with the sha256 of each of them and of `speedbar.json`; if that write fails,
+    `speedbar.json` is removed again. A run that stops (the GPU stayed busy, the checkpoint changed
+    under it, a signal) leaves no manifest, and the oracle refuses a judge directory without one. The
+    checkpoint's identity is taken before the tokenizer loads and again after the measurements, so a
+    checkpoint replaced at any point in between stops the run.
   - Threat model, for the speed bar and the oracle alike: one account runs everything on the host
     (every Spark runs as `spark`), the recipe is trusted operator configuration, and there is no
     local adversary. The checks above catch mistakes (a busy GPU, a stale server on the port, a
