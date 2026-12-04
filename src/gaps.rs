@@ -405,7 +405,8 @@ pub enum PlainForm {
     FullRotary,
     /// An unsupported, conflicting or (dense) mixed-precision `quantization_config` removed.
     Bf16Weights,
-    /// Unknown or linear-attention `layer_types` removed (dense).
+    /// Unknown or linear-attention `layer_types` removed (dense): attention and the
+    /// RoPE-and-cache-append kernel are stand-ins.
     FullAttention,
 }
 
@@ -420,10 +421,11 @@ const DENSE_ATTENTION: [&str; 4] = ["attn_decode_split", "attn_decode_combine", 
 const QSA_ATTENTION: [&str; 4] = ["qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_index_select", "qsa_sparse_attention"];
 /// The q/k/v projections, decode GEMV and prefill GEMM (QSA has its own input projection).
 const QKV_PROJECTIONS: [&str; 3] = ["gemv_qkv_proj", "gemm_qkv_proj", "gemv_qsa_in_proj"];
-/// What MLA changes besides attention and the q/k/v projections: the dense RoPE-and-cache-append
-/// kernel. MLA rotates only a `qk_rope_head_dim` slice and caches a compressed latent, so its own
-/// kernel differs from the GQA one (the QSA ones are already attention kernels).
-const MLA_ROPE_CACHE: [&str; 1] = ["rope_kv_append"];
+/// The dense RoPE-and-cache-append kernel, which writes full-attention K/V entries. MLA rotates
+/// only a `qk_rope_head_dim` slice and caches a compressed latent, and a linear-attention layer
+/// has no such cache, so both attention fallbacks replace it (the QSA ones are already attention
+/// kernels).
+const KV_CACHE_WRITER: [&str; 1] = ["rope_kv_append"];
 
 impl PlainForm {
     /// The plain form for a rejected record at `key` (its path without `text_config.`), or None
@@ -457,9 +459,9 @@ impl PlainForm {
         match self {
             PlainForm::UnscaledRope => Some(ROPE_KERNELS.to_vec()),
             PlainForm::FullRotary => Some(vec!["rope_kv_append"]),
-            PlainForm::GroupedQueryAttention => Some([&DENSE_ATTENTION[..], &QSA_ATTENTION, &QKV_PROJECTIONS, &MLA_ROPE_CACHE].concat()),
+            PlainForm::GroupedQueryAttention => Some([&DENSE_ATTENTION[..], &QSA_ATTENTION, &QKV_PROJECTIONS, &KV_CACHE_WRITER].concat()),
             PlainForm::Bf16Weights => None,
-            PlainForm::FullAttention => Some(DENSE_ATTENTION.to_vec()),
+            PlainForm::FullAttention => Some([&DENSE_ATTENTION[..], &KV_CACHE_WRITER].concat()),
         }
     }
 
