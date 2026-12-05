@@ -416,17 +416,23 @@ fn braced(src: &str, at: usize) -> &str {
 
 /// What a kernel computes with, as text: its launch shape and arguments, its body, every
 /// `__device__` function it calls (transitively), and each line of a namespace it uses that names
-/// an identifier that text uses (a constant, a table such as the RoPE frequencies). A kernel that
-/// merely shares a namespace with a constant it never reads doesn't change with that constant.
+/// an identifier that text uses (a constant, a table such as the RoPE frequencies). A namespace is
+/// used through `using namespace ns;` or a qualified name (`rope_ns::HD`); the generator writes
+/// both. A kernel that merely shares a namespace with a constant it never reads doesn't change with
+/// that constant.
 fn kernel_text(g: &codegen::Generated, k: &codegen::KernelEntry) -> String {
-    let src: String = g.files.iter().map(|f| f.1.as_str()).collect();
-    let mut text = codegen::kernel_body(&src, &k.entry).unwrap_or("").to_string();
+    kernel_text_in(&g.files.iter().map(|f| f.1.as_str()).collect::<String>(), k)
+}
+
+/// [`kernel_text`] of `k` in the source `src`.
+fn kernel_text_in(src: &str, k: &codegen::KernelEntry) -> String {
+    let mut text = codegen::kernel_body(src, &k.entry).unwrap_or("").to_string();
     let device: Vec<(&str, &str)> = src.match_indices("__device__").filter_map(|(at, _)| {
         let line = &src[at..at + src[at..].find('\n')?];
         let name = line[..line.find('(')?].split_whitespace().last()?;
         // A definition: its `{` comes before any `;` (a declaration or a comment has none).
         let rest = &src[at..];
-        (rest.find('{')? < rest.find(';').unwrap_or(usize::MAX)).then(|| (name, braced(&src, at)))
+        (rest.find('{')? < rest.find(';').unwrap_or(usize::MAX)).then(|| (name, braced(src, at)))
     }).collect();
     loop {
         let used = idents(&text);
@@ -435,11 +441,17 @@ fn kernel_text(g: &codegen::Generated, k: &codegen::KernelEntry) -> String {
         for b in add { text += b; }
     }
     let used: std::collections::BTreeSet<String> = idents(&text).into_iter().map(String::from).collect();
-    let namespaces: Vec<String> = text.split("using namespace ").skip(1).filter_map(|r| r.split(';').next()).map(String::from).collect();
+    let mut namespaces: std::collections::BTreeSet<String> =
+        text.split("using namespace ").skip(1).filter_map(|r| r.split(';').next()).map(|n| n.trim().to_string()).collect();
+    // The namespace of each qualified name: the identifier just before a `::`.
+    namespaces.extend(text.match_indices("::").filter_map(|(i, _)| {
+        let ns = text[..i].rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?;
+        (!ns.is_empty()).then(|| ns.to_string())
+    }));
     for ns in namespaces {
         for (at, _) in src.match_indices(&format!("namespace {ns} {{")) {
             // Each declaration statement, kept when a name it declares (followed by `=` or `[`) is used.
-            let block = braced(&src, at);
+            let block = braced(src, at);
             // Line comments go first, so a comment can't seem to declare a name (`// SCALE = ...`).
             let inner: String = block[block.find('{').map_or(0, |i| i + 1)..].lines()
                 .map(|l| l.find("//").map_or(l, |i| &l[..i])).collect::<Vec<_>>().join("\n");
@@ -455,6 +467,23 @@ fn kernel_text(g: &codegen::Generated, k: &codegen::KernelEntry) -> String {
         }
     }
     format!("{:?} {} {} {:?}\n{text}", k.grid, k.block, k.dyn_smem, k.args)
+}
+
+#[test]
+fn a_namespace_constant_changes_the_kernels_that_read_it_qualified_or_through_using() {
+    let src = |scale: &str| format!("namespace params {{\nconstexpr float scale = {scale};\nconstexpr float other = 1.0f;\n}}\n\
+        __global__ void\nrmsnorm(float* x) {{\n    x[0] *= params::scale;\n}}\n\
+        __global__ void\nrope_kv_append(float* x) {{\n    using namespace params;\n    x[0] *= scale;\n}}\n\
+        __global__ void\nsilu_mul(float* x) {{\n    x[0] *= 2.0f;\n}}\n");
+    let entry = |e: &str| codegen::KernelEntry { entry: e.into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32, dyn_smem: 0, status: "generated", args: vec![] };
+    let (a, b) = (src("1.0f"), src("2.0f"));
+    for k in ["rmsnorm", "rope_kv_append"] {
+        let (ta, tb) = (kernel_text_in(&a, &entry(k)), kernel_text_in(&b, &entry(k)));
+        assert!(ta.contains("x[0] *="), "{k}: body not found: {ta}");
+        assert_ne!(ta, tb, "{k}: the change to params::scale was missed");
+    }
+    // A kernel that reads no constant of the namespace doesn't change with it.
+    assert_eq!(kernel_text_in(&a, &entry("silu_mul")), kernel_text_in(&b, &entry("silu_mul")));
 }
 
 #[test]
