@@ -440,30 +440,41 @@ fn kernel_text_in(src: &str, k: &codegen::KernelEntry) -> String {
         if add.is_empty() { break; }
         for b in add { text += b; }
     }
-    let used: std::collections::BTreeSet<String> = idents(&text).into_iter().map(String::from).collect();
-    let mut namespaces: std::collections::BTreeSet<String> =
-        text.split("using namespace ").skip(1).filter_map(|r| r.split(';').next()).map(|n| n.trim().to_string()).collect();
-    // The namespace of each qualified name: the identifier just before a `::`.
-    namespaces.extend(text.match_indices("::").filter_map(|(i, _)| {
-        let ns = text[..i].rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?;
-        (!ns.is_empty()).then(|| ns.to_string())
-    }));
-    for ns in namespaces {
-        for (at, _) in src.match_indices(&format!("namespace {ns} {{")) {
-            // Each declaration statement, kept when a name it declares (followed by `=` or `[`) is used.
-            let block = braced(src, at);
-            // Line comments go first, so a comment can't seem to declare a name (`// SCALE = ...`).
-            let inner: String = block[block.find('{').map_or(0, |i| i + 1)..].lines()
-                .map(|l| l.find("//").map_or(l, |i| &l[..i])).collect::<Vec<_>>().join("\n");
-            for stmt in inner.split(';').filter(|st| !st.contains("__device__")) {
-                let declared = stmt.match_indices(['=', '[']).filter_map(|(i, _)| {
-                    stmt[..i].trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().filter(|n| !n.is_empty())
-                });
-                if declared.into_iter().any(|n| used.contains(n)) {
-                    text += stmt;
-                    text += ";\n";
+    // Namespace declarations, followed until no new one is used: a constant read by the kernel may
+    // be defined from another (`DPL = HD / 32`), and changing that one changes the kernel too.
+    let mut kept: std::collections::BTreeSet<String> = Default::default();
+    loop {
+        let used: std::collections::BTreeSet<String> = idents(&text).into_iter().map(String::from).collect();
+        let mut namespaces: std::collections::BTreeSet<String> =
+            text.split("using namespace ").skip(1).filter_map(|r| r.split(';').next()).map(|n| n.trim().to_string()).collect();
+        // The namespace of each qualified name: the identifier just before a `::`.
+        namespaces.extend(text.match_indices("::").filter_map(|(i, _)| {
+            let ns = text[..i].rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next()?;
+            (!ns.is_empty()).then(|| ns.to_string())
+        }));
+        let mut add = vec![];
+        for ns in namespaces {
+            for (at, _) in src.match_indices(&format!("namespace {ns} {{")) {
+                // Each declaration statement, kept when a name it declares (followed by `=` or `[`) is used.
+                let block = braced(src, at);
+                // Line comments go first, so a comment can't seem to declare a name (`// SCALE = ...`).
+                let inner: String = block[block.find('{').map_or(0, |i| i + 1)..].lines()
+                    .map(|l| l.find("//").map_or(l, |i| &l[..i])).collect::<Vec<_>>().join("\n");
+                for stmt in inner.split(';').filter(|st| !st.contains("__device__")) {
+                    let declared = stmt.match_indices(['=', '[']).filter_map(|(i, _)| {
+                        stmt[..i].trim_end().rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().filter(|n| !n.is_empty())
+                    });
+                    if declared.into_iter().any(|n| used.contains(n)) && !kept.contains(stmt) && !add.contains(&stmt.to_string()) {
+                        add.push(stmt.to_string());
+                    }
                 }
             }
+        }
+        if add.is_empty() { break; }
+        for stmt in add {
+            text += &stmt;
+            text += ";\n";
+            kept.insert(stmt);
         }
     }
     format!("{:?} {} {} {:?}\n{text}", k.grid, k.block, k.dyn_smem, k.args)
@@ -471,19 +482,24 @@ fn kernel_text_in(src: &str, k: &codegen::KernelEntry) -> String {
 
 #[test]
 fn a_namespace_constant_changes_the_kernels_that_read_it_qualified_or_through_using() {
-    let src = |scale: &str| format!("namespace params {{\nconstexpr float scale = {scale};\nconstexpr float other = 1.0f;\n}}\n\
+    // `scale` is defined from `base`; each pair changes one of them, `base` reaching the kernels only
+    // through `scale`.
+    let src = |base: &str, factor: &str| format!("namespace params {{\nconstexpr float base = {base};\n\
+        constexpr float scale = base * {factor};\nconstexpr float other = 1.0f;\n}}\n\
         __global__ void\nrmsnorm(float* x) {{\n    x[0] *= params::scale;\n}}\n\
         __global__ void\nrope_kv_append(float* x) {{\n    using namespace params;\n    x[0] *= scale;\n}}\n\
         __global__ void\nsilu_mul(float* x) {{\n    x[0] *= 2.0f;\n}}\n");
     let entry = |e: &str| codegen::KernelEntry { entry: e.into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32, dyn_smem: 0, status: "generated", args: vec![] };
-    let (a, b) = (src("1.0f"), src("2.0f"));
-    for k in ["rmsnorm", "rope_kv_append"] {
-        let (ta, tb) = (kernel_text_in(&a, &entry(k)), kernel_text_in(&b, &entry(k)));
-        assert!(ta.contains("x[0] *="), "{k}: body not found: {ta}");
-        assert_ne!(ta, tb, "{k}: the change to params::scale was missed");
+    let a = src("1.0f", "2.0f");
+    for (what, b) in [("scale", src("1.0f", "3.0f")), ("base, through scale", src("4.0f", "2.0f"))] {
+        for k in ["rmsnorm", "rope_kv_append"] {
+            let (ta, tb) = (kernel_text_in(&a, &entry(k)), kernel_text_in(&b, &entry(k)));
+            assert!(ta.contains("x[0] *="), "{k}: body not found: {ta}");
+            assert_ne!(ta, tb, "{k}: the change to {what} was missed");
+        }
+        // A kernel that reads no constant of the namespace doesn't change with it.
+        assert_eq!(kernel_text_in(&a, &entry("silu_mul")), kernel_text_in(&b, &entry("silu_mul")), "{what}");
     }
-    // A kernel that reads no constant of the namespace doesn't change with it.
-    assert_eq!(kernel_text_in(&a, &entry("silu_mul")), kernel_text_in(&b, &entry("silu_mul")));
 }
 
 #[test]
