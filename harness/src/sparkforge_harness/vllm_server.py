@@ -46,12 +46,12 @@ class RegistryError(Failure):
     """vLLM's registry couldn't be read, so support can't be decided."""
 
 
-def remove_container(name: str, env: dict | None = None, timeout_s: float = 60) -> bool:
-    """Removes the container `name` (`docker rm -f`) and returns True once `docker ps -a` no longer
-    lists it; False when it is still there or docker can't say."""
+def remove_container(name: str, env: dict | None = None, timeout_s: float = 60, docker: str = "docker") -> bool:
+    """Removes the container `name` (`docker rm -f`, with the client `docker`) and returns True once
+    `docker ps -a` no longer lists it; False when it is still there or docker can't say."""
     try:
-        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=timeout_s, env=env)
-        p = subprocess.run(["docker", "ps", "-aq", "--filter", f"name=^/{name}$"], capture_output=True, text=True,
+        subprocess.run([docker, "rm", "-f", name], capture_output=True, timeout=timeout_s, env=env)
+        p = subprocess.run([docker, "ps", "-aq", "--filter", f"name=^/{name}$"], capture_output=True, text=True,
                            timeout=timeout_s, env=env)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -71,14 +71,14 @@ def registry(r: recipe_mod.Recipe, timeout_s: float = 900, env: dict | None = No
     process's). A docker read runs in a container named for it, removed afterwards even on a timeout;
     one that survives is appended to `leftovers`."""
     name = f"sparkforge-registry-{secrets.token_hex(4)}" if r.runner == "docker" else None
-    argv = recipe_mod.python_argv(r, REGISTRY_CODE, name)
+    argv = recipe_mod.host_argv(r, recipe_mod.python_argv(r, REGISTRY_CODE, name), env)
     full_env = recipe_mod.environment(r, env)
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, env=full_env)
     except (OSError, subprocess.SubprocessError, ValueError) as e:
         raise RegistryError("couldn't run the recipe's Python to read vLLM's model registry", f"{argv[0]!r}: {e}") from e
     finally:
-        if name and not remove_container(name, full_env):
+        if name and not remove_container(name, full_env, docker=argv[0]):
             _left(name, leftovers)
     lines = [line for line in p.stdout.splitlines() if line.startswith("SPARKFORGE-REGISTRY ")]
     if p.returncode != 0 or not lines:
@@ -149,6 +149,8 @@ class Server:
 
     def __init__(self, argv: list[str], port: int, log: Path, env: dict | None = None, container: str | None = None,
                  leftovers: list | None = None):
+        # With a container, argv[0] is the host's docker client (recipe.host_argv), which also stops and
+        # removes it.
         self.argv, self.port, self.log, self.env, self.container = argv, port, Path(log), env, container
         self.leftovers = leftovers  # a container `stop` couldn't confirm gone is appended here
         self.proc: subprocess.Popen | None = None
@@ -194,12 +196,12 @@ class Server:
         container is removed even then: a signal can land after the docker client started and before
         its handle was kept."""
         if self.proc is None:
-            if self.container and not remove_container(self.container, self.env):
+            if self.container and not remove_container(self.container, self.env, docker=self.argv[0]):
                 _left(self.container, self.leftovers)
             return None
         if self.container:
             try:
-                subprocess.run(["docker", "stop", "-t", str(int(grace_s)), self.container], capture_output=True,
+                subprocess.run([self.argv[0], "stop", "-t", str(int(grace_s)), self.container], capture_output=True,
                                timeout=grace_s + 30, env=self.env)
             except (OSError, subprocess.SubprocessError):
                 pass  # the signals below still end the client; the container has --rm
@@ -218,6 +220,6 @@ class Server:
             os.killpg(self.proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-        if self.container and not remove_container(self.container, self.env):
+        if self.container and not remove_container(self.container, self.env, docker=self.argv[0]):
             _left(self.container, self.leftovers)
         return self.proc.poll()

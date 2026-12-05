@@ -50,6 +50,7 @@ from __future__ import annotations
 import json
 import os
 import posixpath
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -156,6 +157,10 @@ def parse(doc) -> Recipe:
         if not isinstance(doc.get("image"), str) or not doc["image"]:
             raise RecipeError("a docker recipe needs an image")
         r.image = doc["image"]
+        client = sorted(k for k in r.env if k.startswith("DOCKER_"))
+        if client:
+            raise RecipeError(f"recipe env sets {client}; the docker client runs with the recipe's environment (it "
+                              "passes values to the container by name), so these would redirect the host's docker")
     elif any(k in doc for k in ("image", "mounts", "docker_args")):
         raise RecipeError("image, mounts and docker_args are for runner \"docker\"")
     bad = _owned(r.args, OWNED_ARGS)
@@ -238,6 +243,18 @@ def python_argv(r: Recipe, code: str, name: str | None = None) -> list[str]:
     if r.runner == "host":
         return [*r.python, "-c", code]
     return _docker(r, name, r.python, ["-c", code], [], "none")
+
+
+def docker_exe(base: dict | None = None) -> str:
+    """The host's docker client, found on this process's (or `base`'s) PATH, so a recipe PATH meant for
+    the image can't change which program the harness runs."""
+    path = (os.environ if base is None else base).get("PATH", os.defpath)
+    return shutil.which("docker", path=path) or "docker"
+
+
+def host_argv(r: Recipe, argv: list[str], base: dict | None = None) -> list[str]:
+    """`argv` (from serve_argv or python_argv) with the docker client resolved by `docker_exe`."""
+    return [docker_exe(base), *argv[1:]] if r.runner == "docker" else argv
 
 
 def environment(r: Recipe, base: dict | None = None) -> dict[str, str]:

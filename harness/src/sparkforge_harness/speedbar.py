@@ -203,7 +203,10 @@ def served_root(port: int, model: str, timeout: float = 30) -> str:
             raise ValueError(f"/v1/models answered HTTP {resp.status}")
     finally:
         conn.close()
-    entries = json.loads(body).get("data") or []
+    doc = json.loads(body)
+    if not isinstance(doc, dict) or not isinstance(doc.get("data"), list):
+        raise ValueError("/v1/models didn't answer with a model list")
+    entries = doc["data"]
     entry = next((e for e in entries if isinstance(e, dict) and e.get("id") == model), None)
     if entry is None:
         raise ValueError(f"/v1/models doesn't list {model!r}")
@@ -283,7 +286,8 @@ def _prepare(ckpt: Path, s: Settings, log: Path, diag: dict, leftovers: list) ->
     r = s.recipe
     port = free_port()
     name = f"sparkforge-speedbar-{secrets.token_hex(6)}"
-    argv = recipe_mod.serve_argv(r, ckpt, port=port, name=name, max_model_len=max(s.contexts) + s.steps + 1)
+    argv = recipe_mod.host_argv(r, recipe_mod.serve_argv(r, ckpt, port=port, name=name,
+                                                         max_model_len=max(s.contexts) + s.steps + 1), s.env)
     diag.update(argv=argv, port=port, log=log.name)
     server = Server(argv, port, log, env=recipe_mod.environment(r, s.env),
                     container=name if r.runner == "docker" else None, leftovers=leftovers)

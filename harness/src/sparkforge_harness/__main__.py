@@ -106,12 +106,28 @@ def _inside(p: Path, d: Path) -> bool:
     return p == d or d in p.parents
 
 
+def _rope_scaled(v) -> bool:
+    """Whether a config's rope_scaling / rope_parameters value scales the positions (anything but the
+    default type, an unknown shape included)."""
+    if v is None:
+        return False
+    if not isinstance(v, dict):
+        return True
+    if "rope_type" in v or "type" in v:
+        return (v.get("rope_type") or v.get("type")) != "default"
+    return any(_rope_scaled(x) for x in v.values() if isinstance(x, dict))  # per layer type
+
+
 def check_fits(ckpt: Path, contexts: list[int], steps: int) -> None:
     """Refuses bench contexts the model can't hold: vLLM is measured at each one (spec
     "model-onboarding"), and a context plus steps+1 tokens over the config's max_position_embeddings
-    (or its text_config's) would stop vLLM from starting at all. No check when the config has neither."""
+    (or its text_config's) would stop vLLM from starting at all. No check when the config has neither,
+    or when it scales RoPE: vLLM derives the longer limit itself, and its refusal is a failed attempt."""
     cfg = json.loads((ckpt / "config.json").read_text())
-    limit = cfg.get("max_position_embeddings") or (cfg.get("text_config") or {}).get("max_position_embeddings")
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    if any(_rope_scaled(c.get(k)) for c in (cfg, text) for k in ("rope_scaling", "rope_parameters")):
+        return
+    limit = cfg.get("max_position_embeddings") or text.get("max_position_embeddings")
     if not isinstance(limit, int) or isinstance(limit, bool):
         return
     over = [c for c in contexts if c + steps + 1 > limit]

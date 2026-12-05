@@ -140,7 +140,10 @@ Built so far:
     read-only at the same path (with the directory its symlinks point into, so a Hugging Face cache
     snapshot resolves; an incidental symlink can widen that read-only mount to an ancestor, which is
     accepted), the recipe's environment passed by name, and `docker stop` when the run ends or gets
-    SIGTERM, SIGHUP or Ctrl-C. The recipe's `docker run` options are an allow-list (`--ipc`,
+    SIGTERM, SIGHUP or Ctrl-C. The docker client is the one on the harness's own `PATH`, so a recipe
+    `PATH` meant for the image reaches the container without changing which `docker` runs; a docker
+    recipe that sets a `DOCKER_*` variable is refused, since the client runs with the recipe's
+    environment and those would point it at another daemon. The recipe's `docker run` options are an allow-list (`--ipc`,
     `--ulimit`, `--shm-size`, `--privileged`), so volumes come only from `mounts` and environment
     values only from `env`. Each mount is `/host/path:/container/path[:ro|rw]`, both paths absolute
     and written plainly (no `//`, `.` or `..`), and a mount onto, inside or above the checkpoint
@@ -163,7 +166,9 @@ Built so far:
     between stops the run.
   - Before anything starts, every context plus steps+1 must fit the checkpoint's
     `max_position_embeddings` (or `text_config.max_position_embeddings`); otherwise the CLI names the
-    limit and the contexts that fit.
+    limit and the contexts that fit. A config that scales RoPE (`rope_scaling` or `rope_parameters`
+    of any type but `default`) is left to vLLM, which derives the longer limit itself; its refusal is
+    a failed attempt.
   - Threat model, for the speed bar and the oracle alike: one account runs everything on the host
     (every Spark runs as `spark`), the recipe is trusted operator configuration, and there is no
     local adversary. The checks above catch mistakes (a busy GPU, a stale server on the port, a
@@ -175,7 +180,11 @@ Built so far:
     change the measurement (for example `--load-format dummy`), which `recipe_sha256` attributes; a
     credential written literally into `args`, which reaches the owner-only diagnostics; and, for a
     `host` recipe, a SIGTERM that lands while vLLM is being spawned, which can leave that vLLM
-    running.
+    running; a second signal while `docker stop` is waiting, which can skip the forced removal and
+    leave the container on the GPU; a recipe `HOME`, which changes where the docker client reads its
+    configuration; a container whose name collides with the random one a launch makes (48 bits for a
+    server, 32 for the registry read), which the cleanup would remove; and a power loss right after a
+    run, since the files aren't synced to disk (the oracle refuses a bundle that didn't survive).
   - The checkpoint identity is a sha256 over every byte of every shard (the top-level
     `.safetensors` files and every file the index names, subdirectories included) plus config.json and
     the index, so it costs one read of the weights; it is taken before and after the measurements.

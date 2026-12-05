@@ -81,7 +81,9 @@ STAND_IN = textwrap.dedent("""\
             if self.path == "/health":
                 self.send(200)
             elif self.path == "/v1/models":
-                self.send(200, json.dumps({"data": [{"id": cfg.get("name") or name, "root": cfg.get("root") or ckpt}]}).encode())
+                entry = {"id": cfg.get("name") or name, "root": cfg.get("root") or ckpt}
+                doc = {"models_null": None, "models_data_not_a_list": {"data": entry}}.get(mode, {"data": [entry]})
+                self.send(200, json.dumps(doc).encode())
             else:
                 self.send(404)
         def do_POST(self):
@@ -348,6 +350,14 @@ def test_an_interrupt_anywhere_from_launch_to_measurement_stops_the_server(env, 
     with pytest.raises(KeyboardInterrupt):
         env.go()
     assert len(env.launches()) == 1 and not alive(env.launches()[0]["pid"])
+
+
+@pytest.mark.parametrize("mode", ["models_null", "models_data_not_a_list"])
+def test_a_malformed_model_list_is_a_failed_attempt_and_the_explicit_bar_holds(env, mode):
+    env.cfg["mode"] = mode
+    env.s.speed_bar = 30.0
+    bar = env.go()
+    assert bar["kind"] == "explicit" and len(env.launches()) == 3 and env.read_timed()["source"] == "held_out_text"
 
 
 def test_an_explicit_bar_holds_on_an_architecture_vllm_doesnt_implement(env):
@@ -724,6 +734,24 @@ def docker_env(env):
     return log
 
 
+def test_a_recipe_path_reaches_the_container_and_not_the_host_docker_client(env):
+    log = docker_env(env)
+    env.s.recipe.env["PATH"] = "/opt/image-only/bin"  # where the image keeps its tools; no docker there
+    bar = env.go()
+    assert bar["kind"] == "vllm"
+    reg, serve = docker_calls(log, "run")
+    assert "PATH" in reg["env"] and "PATH" in serve["env"]
+    assert [c["name"] for c in docker_calls(log, "stop")] == [serve["name"]]
+    assert {c["name"] for c in docker_calls(log, "rm")} == {reg["name"], serve["name"]}
+
+
+def test_a_docker_recipe_cant_redirect_the_host_docker_client():
+    with pytest.raises(RecipeError, match="DOCKER_HOST"):
+        recipe_mod.parse(recipe_doc(runner="docker", image="img", vllm=["vllm"], python=["python3"],
+                                    env={"DOCKER_HOST": "tcp://elsewhere:2375"}))
+    recipe_mod.parse(recipe_doc(vllm=["vllm"], python=["python3"], env={"DOCKER_HOST": "x"}))  # host runner: no client
+
+
 def docker_calls(log, *cmds):
     return [c for c in (json.loads(x) for x in log.read_text().splitlines()) if c["cmd"] in cmds]
 
@@ -766,7 +794,8 @@ def test_a_registry_container_that_survives_is_in_the_saved_bar(env):
 
 def test_stop_removes_the_container_even_without_a_process_handle(env):
     log = docker_env(env)
-    vllm_server.Server(["true"], 1, env.tmp / "x.log", env=env.s.env, container="sparkforge-speedbar-early").stop()
+    argv = recipe_mod.host_argv(env.s.recipe, ["docker", "run", "--name", "sparkforge-speedbar-early"], env.s.env)
+    vllm_server.Server(argv, 1, env.tmp / "x.log", env=env.s.env, container="sparkforge-speedbar-early").stop()
     assert docker_calls(log, "rm") == [{"cmd": "rm", "name": "sparkforge-speedbar-early"}]
 
 
@@ -964,6 +993,24 @@ def test_a_context_the_model_cant_hold_is_refused_before_anything_starts(cli_env
     assert e.launches() == [] and not e.out.exists() and not e.judge.exists()
     assert cli(e, "--contexts", "8") == 0  # the context that fits gives a sealed bar
     timed_mod.read(e.judge)
+
+
+@pytest.mark.parametrize("where", ["top", "text_config"])
+def test_a_rope_scaled_model_is_left_to_vllm_to_judge(cli_env, where):
+    e = cli_env
+    cfg = json.loads((e.ckpt / "config.json").read_text())
+    scaled = {"max_position_embeddings": 12 + STEPS, "rope_scaling": {"rope_type": "linear", "factor": 2.0}}
+    (e.ckpt / "config.json").write_text(json.dumps({**cfg, **scaled} if where == "top" else {**cfg, "text_config": scaled}))
+    assert cli(e) == 0  # vLLM's own length check decides; a refusal there would be a failed attempt
+    timed_mod.read(e.judge)
+
+
+def test_default_rope_parameters_keep_the_context_check(tmp_path):
+    from sparkforge_harness.__main__ import check_fits
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"max_position_embeddings": 100, "rope_parameters": {"rope_type": "default", "rope_theta": 1e6}}))
+    with pytest.raises(ValueError, match=r"contexts \[128\] don't fit"):
+        check_fits(tmp_path, [64, 128], 8)
 
 
 def test_a_refused_judge_directory_leaves_the_public_one_free_for_the_retry(cli_env, capsys):
