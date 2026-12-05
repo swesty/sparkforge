@@ -5,8 +5,9 @@ Author: swesty
 
 # Playbook: QSA sparse attention and the indexer (decode)
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`, PR #82 open; published work looked up the same day). Labels and
-source names are defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
+Last checked: 2026-12-02 (sparkforge `bcc88bb`, PR #82 then open, since merged as `71ae378`; published work looked up
+the same day; status lines corrected 2026-12-05). Labels and source names are defined in [../README.md](../README.md);
+hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** one decode token through a QSA (query-selected sparse attention) layer of Qwen3.8 Flash Next: 12 of its 48
 layers, every fourth (code: `layer_types` in `configs/qwen3.8-flash-next-nvfp4.json`). Kernels, in launch order:
@@ -43,9 +44,9 @@ are under "Open questions"):
    each position is a scattered 256-byte K row and 256-byte V row per KV head (code: the layout
    `((position × KV + kv) × D)` in `src/codegen.rs`). A walk over 2,051 positions is a chain of load, dot product,
    reduction and online-softmax update; how many such chains run at once sets the time.
-2. **Parallelism.** Both the kernel on main and PR #82's rewrite launch one CTA per query head: 24 CTAs on 48 SMs
-   (code: `grid: [heads, 1, 1]` for `qsa_sparse_attention` in `generate`, `src/codegen.rs`). Half the SMs have no
-   attention work.
+2. **Parallelism.** Both the original kernel and PR #82's rewrite, now on main, launch one CTA per query head: 24 CTAs
+   on 48 SMs (code: `grid: [heads, 1, 1]` for `qsa_sparse_attention` in `generate`, `src/codegen.rs`). Half the SMs
+   have no attention work.
 3. **Redundant reads.** Each KV head's rows are read by its 12 query-head CTAs: about 25 MB of L2-to-SM traffic per
    launch for 2.1 MB of unique bytes (code-derived arithmetic). Whether the repeats come from L2 or DRAM in the graph
    was not measured.
@@ -75,13 +76,14 @@ probes:SHA-774-flash-next-runtime/context-sweep/analysis-sha915-n4096.txt).
 | `qsa_index_prep` | 1 CTA × 128 | 6.1 µs | 6.5 µs, 0.078 ms | measured: probes:runs/2026-12-02-SHA-915-verify-rebased-6e9c8d5, budget |
 | `qsa_index_select` | 96 CTAs × 256, last CTA selects | 4.1 µs at context 1; 13.4–13.5 µs at 2,051 (512 groups, 128 KB of keys); 36.3–37.3 µs at 32K (2.1 MB); 130.9–152.6 µs at 262K (16.8 MB, 110–128 GB/s, 42–49% of peak), keys from DRAM | 18.2 µs (about 1,060 groups), 0.218 ms | measured: baseline run probes:runs/2026-12-01-SHA-baseline-main-835712a-qwen3.8-flash-next-nvfp4 and three SHA-915 verify runs |
 | `qsa_qk_norm_rope_kv_append` | 26 CTAs × 256 (24 q + 2 KV heads) | checked exactly, not timed | 3.0 µs, 0.035 ms | measured: same runs |
-| `qsa_sparse_attention`, main `bcc88bb` (original kernel) | 24 CTAs × 256, one position at a time | 937 µs, K/V warm in L2 | 1,954 µs, 23.5 ms (sparkforge `d73117e`) | measured: probes:runs/2026-12-01-SHA-915-baseline-old-kernel, probes:SHA-774-flash-next-runtime/README.md §4 |
-| `qsa_sparse_attention`, PR #82 (open, not merged) | 24 CTAs × 256, 32 lane groups per CTA | 32.8 µs (65 GB/s of planned bytes, 25% of peak), K/V warm in L2; 33.2 µs at review cycle 2 | 42.0 µs median, p90 43.0, max 183.9 (42.6 µs mean), 0.50–0.51 ms | measured: probes:runs/2026-12-02-SHA-915-verify-rebased-6e9c8d5, probes:runs/2026-12-02-SHA-915-cycle2-verify-flash-next, trace |
+| `qsa_sparse_attention`, original kernel (main up to `bcc88bb`, replaced by PR #82) | 24 CTAs × 256, one position at a time | 937 µs, K/V warm in L2 | 1,954 µs, 23.5 ms (sparkforge `d73117e`) | measured: probes:runs/2026-12-01-SHA-915-baseline-old-kernel, probes:SHA-774-flash-next-runtime/README.md §4 |
+| `qsa_sparse_attention`, PR #82 (on main since `71ae378`) | 24 CTAs × 256, 32 lane groups per CTA | 32.8 µs (65 GB/s of planned bytes, 25% of peak), K/V warm in L2; 33.2 µs at review cycle 2 | 42.0 µs median, p90 43.0, max 183.9 (42.6 µs mean), 0.50–0.51 ms | measured: probes:runs/2026-12-02-SHA-915-verify-rebased-6e9c8d5, probes:runs/2026-12-02-SHA-915-cycle2-verify-flash-next, trace |
 | All four QSA kernels, 48 launches | – | – | 0.84 ms of a 34.3 ms step (2.5%) | measured: budget |
 
-Main at `bcc88bb` still runs the original `qsa_sparse_attention` (code: `HYBRID_ATTENTION` in `src/codegen.rs`); PR #82
-(SHA-915) was open, not merged, when this page was written. Its ticket target was at most 1 ms per step for 12 layers
-and decode at 4K and 32K within 5% of the 103-token rate; both are met (measured, below).
+Main runs PR #82's `qsa_sparse_attention` (SHA-915), merged on 2026-12-02 as `71ae378` (code: `HYBRID_ATTENTION` in
+`src/codegen.rs`); the page was written at `bcc88bb`, before the merge, when main still ran the original kernel. Its
+ticket target was at most 1 ms per step for 12 layers and decode at 4K and 32K within 5% of the 103-token rate; both
+are met (measured, below).
 
 ### Decode by context
 
@@ -172,7 +174,7 @@ first token, still token by token: 140 s at 4K and 1,129 s at 32K with the new k
 | First threshold guess aimed at 3 × 512 candidates | `qsa_index_select` | no second gather pass on the rebased data | measured: SHA-771 completion comment |
 | Score CTAs at 2 per SM (96), the last CTA to finish selects; ties go to the lower group id, NaN ranks first | `qsa_index_select` | adopted; selection exact at contexts 1, 5, 2,051, 32K and 262K with planted ties | code: `plan_qsa_indexer`, `src/qsa.rs`; measured: verify runs |
 | One CTA per query head, block-wide reduction and two `expf` per selected position | `qsa_sparse_attention` | 937 µs isolated, 1,954 µs in the graph, 23.5 ms per step; decode 17.5 tok/s from 2K on | measured: SHA-915 runs |
-| 32 lane groups per head, two keys per step, 16-byte FP8 loads, selection staged in shared memory (an `atomicMin` finds the first -1), deterministic merge | `qsa_sparse_attention` | 32.8 µs isolated, 42.0 µs in the graph, 0.50 ms per step; decode 28.81 / 28.65 tok/s at 4K / 32K | measured: PR #82 (open) |
+| 32 lane groups per head, two keys per step, 16-byte FP8 loads, selection staged in shared memory (an `atomicMin` finds the first -1), deterministic merge | `qsa_sparse_attention` | 32.8 µs isolated, 42.0 µs in the graph, 0.50 ms per step; decode 28.81 / 28.65 tok/s at 4K / 32K | measured: PR #82 (merged, `71ae378`) |
 | Byte path (one thread per dimension) for a head_dim whose lane groups do not tile a warp, or K/V not 16-byte aligned | `qsa_sparse_attention` | head_dim 96 passes at 5.27e-3; the cycle-1 kernel faulted with `CUDA_ERROR_MISALIGNED_ADDRESS` on K/V one byte off. Decode buffers are 256-byte aligned, so decode takes the vector path | measured: probes:runs/2026-12-02-SHA-915-cycle2-*; code: PR #82 |
 
 ### vLLM's b12x selected-position kernel on GB10 (gb10-kernel-lab)

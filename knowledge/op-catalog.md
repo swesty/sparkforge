@@ -365,9 +365,9 @@ sigmoid output gate from `q_proj`'s extra rows) (code: `codegen.rs`, `HYBRID_ATT
   encoding of the reference and key bytes within one code (code: `verify.rs`, `qsa_attention`, `qsa_append`).
 - Preconditions: a QSA indexer plan, the output gate, `head_dim` a multiple of 32 and at most 1,024 (one thread per
   dimension), heads a multiple of KV heads, an even rotary dim of at least 2 (code: `codegen.rs`, `generate`).
-- Status: the merged kernel is the original one; the rewrite that took Flash Next from 17.4 to 28.8 tok/s at 4K is
-  PR #82, not merged at `bcc88bb` (`docs/kernels.md` Part 1 and Part 2, SHA-915; its decode-step table says 17.4 and its
-  QSA table 17.5 tok/s for the same starting point).
+- Status: main runs the rewrite that took Flash Next from 17.4 to 28.8 tok/s at 4K, PR #82, merged on 2026-12-02 as
+  `71ae378`; it replaced the original kernel (`docs/kernels.md` Part 1 and Part 2, SHA-915; its decode-step table
+  says 17.4 and its QSA table 17.5 tok/s for the same starting point).
 
 **PLE (per-layer n-gram embeddings).** `ple_ngram_gather` (the token's n-gram rows from the NVFP4 table, dequantized),
 `gemv_ple_key_proj` and `gemv_ple_value_proj` (BF16 GEMVs, key widened to the residual width), and
