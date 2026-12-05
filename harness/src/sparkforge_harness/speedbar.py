@@ -1,93 +1,110 @@
-"""The speed bar: vLLM's single-stream greedy decode on the same GPU, at each bench context, on the
-same pre-tokenized prompt (spec `model-onboarding`, "The speed bar is vLLM on the same GPU when vLLM
-runs the model").
+"""The speed bar and the timed sequences (spec `model-onboarding`): "vLLM support is decided from its
+model registry", "The speed bar is vLLM on the same GPU when vLLM runs the model", "An explicit
+speed bar holds whatever vLLM supports", "Without vLLM support there is no comparable speed bar",
+"The bar and the candidate are timed on matching boundaries", "The bar and the candidates decode
+the same tokens" and "The oracle measures with the GPU otherwise idle".
 
-A measurement is comparable only when it comes from this host's GPU running the oracle's
-checkpoint: the server must be on loopback (127.0.0.1, ::1 or localhost), and the `root` path its
-/v1/models entry gives for the model must be a local checkpoint whose identity (`provenance`) matches
-the one the oracle recorded. Otherwise, and at any context where vLLM can't give a valid
-measurement (a failed or interrupted request, or a stream that doesn't hold a full-length decode),
-there is no comparable bar, and the result says why. The local GPU's name is recorded either way.
+This runs before the oracle, whose timed references (`oracle --timed`) are computed over the tokens
+decided here. In order:
 
-What these checks can't show, since they see only the server's answers and the files on this host:
-- that the server still holds the weights now at its root path: a server started on checkpoint A
-  keeps serving A after the path is switched to B, and the files then match B's oracle. Restart
-  vLLM after changing what its path holds.
-- that a loopback port is vLLM on this host and not a forward (ssh -L, a proxy) to another host that
-  mounts the same checkpoint at the same path. Measure with vLLM started on this host.
-- that the same server answered every request: provenance is checked once, before the runs, so a
-  server restarted on the same port and model name with another checkpoint between repeats would
-  have its runs recorded under the first one's identity. Don't restart vLLM during a measurement.
-Telling either apart needs the serving process itself (its start time, its listening socket), which
-a containerised vLLM behind a published port doesn't expose to the host, so both stay the
-operator's responsibility.
-The planner's byte ceiling is never used as the bar: it leaves out launch gaps and other overhead,
-so a candidate could miss it even at full modelled bandwidth ("Without vLLM support there is no
-comparable speed bar").
+1. Each timed sequence's prefix is cut from the judge's timed texts (`timed.plan`): one per bench
+   context and repeat, each from its own text.
+2. vLLM's model registry is asked whether it implements the config's `architectures`, before
+   anything loads, through the recipe's Python (`recipe`, `vllm_server.registry`).
+3. If it does, vLLM is started from the recipe once the GPU is idle, warmed up at each context on
+   the fixed prompts (never on a timed prefix), and each timed sequence is decoded once: single
+   stream, greedy, `logprobs` 1, steps+1 tokens (the prefill's output, then one per timed step). The
+   time is taken here, from sending the request to the last timed token, so work vLLM does in
+   prefill counts. The harness starts every server with prefix caching off, so each prefill is paid
+   in full. A measurement another GPU process overlapped is discarded and retried; the other process
+   is never touched.
+4. The bar: vLLM's times when vLLM measured and no bar was set; the set bar otherwise (`--speed-bar
+   <tok/s>`); none when vLLM doesn't implement the model or the bar is "none". The planner's byte
+   ceiling is never the bar.
+5. The tokens the timed steps consume are vLLM's when vLLM supplies the bar, and the held-out text's
+   own next tokens otherwise.
 
-The measurement follows the Flash Next vLLM baseline that recorded 28.33 and 28.15 tok/s: the prompt
-goes to /v1/completions as token ids, greedy, exactly `steps` tokens (min_tokens and ignore_eos),
-streamed; decode tok/s = (completion tokens - tokens in the first chunk) / (time of the last chunk -
-time of the first). Standard library only (plus `nvidia-smi` for the GPU name, when present).
+When vLLM implements the model, no bar is set and every attempt fails (the configured retries
+included), the kind is "failed" and the caller stops the run before any agent starts. With a bar
+set, or "none", the failure is only recorded.
 
-speedbar.json:
-    kind      "vllm" when at least one context has a measured bar, "none" when none has
-    why       (kind "none") why there is no comparable bar
-    gpu       the local GPU's name from nvidia-smi, or null when there is none
-    checkpoint_identity  the oracle's checkpoint identity the server was checked against
-    oracle_run      the run id of the oracle bundle whose prompt was measured
-    prompts_sha256  the SHA-256 of that bundle's prompts.json, as its manifest recorded it, so a bar
-                    kept beside a regenerated oracle can be told apart from one for its prompt
-    contexts  one entry per context: {"ctx", "tok_s", "runs_tok_s"} when measured, or
-              {"ctx", "tok_s": null, "why"} when that context has no comparable bar
+Each run writes two new directories (an existing path is refused) and never changes them afterwards:
+`--out` (agents may read it) holds speedbar.json; `--judge-out` (owner-only) holds timed.json, vLLM's
+logs and speedbar-diagnostics.json, and last manifest.json (`timed.seal`), which also records
+speedbar.json's sha256. A judge directory without a manifest is from a run that didn't finish.
+
+speedbar.json (holds no token):
+    format         "sparkforge-speedbar/2"
+    run            this run's id (the judge manifest's too)
+    kind           "vllm", "explicit", "none" or "failed"
+    why            (none, failed) the reason
+    tok_s          (explicit) the set bar
+    tokens_source  "vllm" or "held_out_text"
+    contexts       vLLM's measurements when it ran: per context e2e_s (median seconds from request to
+                   last timed token, the bar's measure), runs_e2e_s, decode_tok_s and runs_decode_tok_s
+                   (for information), ttft_s and the discarded count
+    registry       {"version", "supported"} or {"error"}; also architectures, gpu, steps, reps,
+                   checkpoint_identity, timed_sha256, gpu_idle and vllm (recipe_sha256, runner,
+                   attempts, failure)
+Every reason in it is a summary this code wrote; logs and what a server answered go only to the
+judge directory.
 """
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import http.client
-import ipaddress
 import json
 import math
+import os
+import secrets
 import shutil
+import signal
 import statistics
 import subprocess
+import sys
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse
 
+from . import gpu as gpu_mod
+from . import recipe as recipe_mod
+from . import timed as timed_mod
 from .provenance import checkpoint_identity
+from .vllm_server import Failure, RegistryError, Server, ServerFailed, free_port, launch_processes, registry
 
-# Errors a request or its stream can raise that mean "no valid measurement at this context", not
-# "stop the run": connection and socket errors, HTTP protocol errors (IncompleteRead on a truncated
-# chunked stream, RemoteDisconnected, BadStatusLine, LineTooLong), and bad chunk sizes or bytes.
+FORMAT = "sparkforge-speedbar/2"
+
+# Errors a request or its stream can raise that mean "no valid measurement", not "stop the run".
 REQUEST_ERRORS = (OSError, http.client.HTTPException, ValueError)
 
-MIN_STEPS = 2  # one token gives no decode window: the rate needs a first and a last chunk
+MIN_STEPS = 2  # fewer leaves no decode window to time
+WARMUP_STEPS = 32
 
 
 def context_prompt(base: list[int], ctx: int) -> list[int]:
-    """A prompt of exactly `ctx` tokens: the base prompt repeated and cut, so every engine attends
-    over the same span."""
+    """A prompt of exactly `ctx` tokens: the base prompt repeated and cut."""
     if not base:
         raise ValueError("empty base prompt")
-    reps = -(-ctx // len(base))
-    return (base * reps)[:ctx]
+    return (base * -(-ctx // len(base)))[:ctx]
 
 
-def decode_rate(chunk_times: list[float], chunk_tokens: list[int | None], completion_tokens: int) -> float | None:
-    """Decode tok/s from a streamed completion, excluding the first chunk's tokens (they come out of
-    prefill). None when there is nothing after the first chunk."""
+def decode_rate(chunk_times: list[float], chunk_tokens: list[int], completion_tokens: int) -> float | None:
+    """Decode tok/s from a streamed completion, leaving out the first chunk's tokens (they come out
+    of prefill). None when there is nothing after the first chunk."""
     if len(chunk_times) < 2:
         return None
-    first = chunk_tokens[0] if chunk_tokens and chunk_tokens[0] is not None else 1
     window = chunk_times[-1] - chunk_times[0]
-    return (completion_tokens - first) / window if window > 0 else None
+    return (completion_tokens - chunk_tokens[0]) / window if window > 0 else None
+
+
+def _token_id(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
 
 
 def event_problem(obj) -> str | None:
-    """What's wrong with the shape of one parsed stream event, or None when `complete` can read it:
-    an object whose `usage`, if present, is an object or null, and whose `choices`, if present, is a
-    list of objects, each with `token_ids` a list or null. Anything else (a JSON null, a list, a
-    string) is a malformed event, so that context has no measurement instead of the run stopping."""
+    """What's wrong with the shape of one parsed stream event, or None when `complete` can read it."""
     if not isinstance(obj, dict):
         return f"a JSON {type(obj).__name__}, not an object"
     if obj.get("usage") is not None and not isinstance(obj["usage"], dict):
@@ -98,27 +115,33 @@ def event_problem(obj) -> str | None:
     for ch in choices or []:
         if not isinstance(ch, dict):
             return "a choice isn't an object"
-        if ch.get("token_ids") is not None and not isinstance(ch["token_ids"], list):
-            return "token_ids isn't a list"
+        ids = ch.get("token_ids")
+        if ids is not None and (not isinstance(ids, list) or not all(_token_id(t) for t in ids)):
+            return "token_ids isn't a list of token ids"
+        if ch.get("logprobs") is not None and not isinstance(ch["logprobs"], dict):
+            return "logprobs isn't an object"
     return None
 
 
-def complete(url: str, model: str, prompt: list[int], steps: int, timeout: float = 7200) -> dict:
-    """One streamed greedy completion. Returns its chunk times, token count and decode tok/s, or
-    {"error": ...} when the run isn't a valid `steps`-token measurement: a failed request, a stream
-    that can't be parsed or has no usage record, fewer or more tokens than requested, or no decode
-    window."""
-    u = urlparse(url)
-    body = {"model": model, "prompt": prompt, "max_tokens": steps, "min_tokens": steps, "ignore_eos": True,
-            "temperature": 0, "stream": True, "stream_options": {"include_usage": True}, "return_token_ids": True}
-    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
-    times, tokens, usage, done = [], [], None, False
+def complete(port: int, model: str, prompt: list[int], produce: int, *, timeout: float = 7200) -> dict:
+    """One streamed greedy completion of exactly `produce` tokens with `logprobs` 1. Returns the
+    tokens, each token-bearing chunk's time since the request was sent and its token count, the
+    tokens' logprobs, ttft_s, e2e_s (to the last token) and decode_tok_s; or {"error", "detail"} when
+    it isn't a valid measurement. "error" is written here; "detail" may quote the server (judge-only)."""
+    body = {"model": model, "prompt": prompt, "max_tokens": produce, "min_tokens": produce, "ignore_eos": True,
+            "temperature": 0, "stream": True, "stream_options": {"include_usage": True}, "return_token_ids": True,
+            "logprobs": 1,  # vLLM then computes a log-softmax every step, as the judge's engines do
+            # greedy over the model's own logits: no penalty, whatever a generation_config.json says
+            # (the launch also passes --generation-config vllm)
+            "repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    times, counts, ids_all, lps, usage, done = [], [], [], [], None, False
     t0 = time.perf_counter()
     try:
         conn.request("POST", "/v1/completions", body=json.dumps(body), headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         if resp.status != 200:
-            return {"error": f"HTTP {resp.status}: {resp.read().decode('utf-8', 'replace')[:300]}"}
+            return {"error": f"HTTP {resp.status}", "detail": resp.read().decode("utf-8", "replace")[:300]}
         for line in resp:
             line = line.strip()
             if not line.startswith(b"data:"):
@@ -129,55 +152,68 @@ def complete(url: str, model: str, prompt: list[int], steps: int, timeout: float
             try:
                 obj = json.loads(line[5:])
             except ValueError as e:
-                return {"error": f"the stream has a chunk that isn't JSON: {e}"}
+                return {"error": "the stream has a chunk that isn't JSON", "detail": str(e)}
             problem = event_problem(obj)
             if problem:
-                return {"error": f"the stream has a malformed event ({problem}): {line[5:].strip()[:120]!r}"}
+                return {"error": f"the stream has a malformed event ({problem})", "detail": repr(line[5:120])}
             usage = obj.get("usage") or usage
             for ch in obj.get("choices") or []:
                 ids = ch.get("token_ids")
-                if ch.get("text") or ids:
-                    times.append(time.perf_counter() - t0)
-                    tokens.append(len(ids) if ids is not None else None)
+                if ids is None and ch.get("text"):
+                    return {"error": "a streamed chunk has text but no token_ids, so the timed tokens can't be counted"}
+                if not ids:  # only an event that carries a token marks a time
+                    continue
+                times.append(time.perf_counter() - t0)
+                counts.append(len(ids))
+                ids_all.extend(ids)
+                tl = (ch.get("logprobs") or {}).get("token_logprobs")
+                if not isinstance(tl, list) or len(tl) != len(ids):
+                    return {"error": "a streamed chunk has no token_logprobs for its tokens, so the server didn't "
+                                     "run with logprobs 1"}
+                if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in tl):
+                    return {"error": "a streamed chunk has a token logprob that isn't a finite number",
+                            "detail": repr(tl)[:120]}
+                lps.extend(tl)
     finally:
         conn.close()
     if not done:
-        # A close-delimited stream that just stops looks the same as one that finished, unless the
-        # server's end marker is required.
         return {"error": "the stream ended without its data: [DONE] marker, so it may have been cut short"}
     n = (usage or {}).get("completion_tokens")
     if not isinstance(n, int):
         return {"error": "the stream ended without a usage record of completion tokens"}
-    if n != steps:
-        return {"error": f"the completion has {n} tokens, not the {steps} requested, so it isn't a "
-                         f"{steps}-step measurement"}
-    # The rate divides the tokens after the first chunk by the time the chunks span, so the chunks
-    # must account for every reported token: each one carries its token ids, and they add up to n.
-    if any(t is None for t in tokens):
-        return {"error": "a streamed chunk has text but no token_ids, so the timed tokens can't be counted"}
-    if sum(tokens) != n:
-        return {"error": f"the stream carried {sum(tokens)} token ids but its usage record says {n}, so the "
-                         "decode window can't be timed"}
-    rate = decode_rate(times, tokens, n)
+    if n != produce:
+        return {"error": f"the completion has {n} tokens, not the {produce} requested"}
+    if sum(counts) != n:
+        return {"error": f"the stream carried {sum(counts)} token ids but its usage record says {n}"}
+    rate = decode_rate(times, counts, n)
     if rate is None or not math.isfinite(rate) or rate <= 0:
         return {"error": f"no decode window: {len(times)} token-bearing chunk(s) for {n} tokens"}
-    return {"ttft_s": times[0], "completion_tokens": n, "decode_tok_s": rate}
+    return {"tokens": ids_all, "chunk_times_s": times, "chunk_tokens": counts, "token_logprobs": lps,
+            "ttft_s": times[0], "e2e_s": times[-1], "decode_tok_s": rate}
 
 
-def vllm_context(url: str, model: str, base: list[int], ctx: int, steps: int, reps: int) -> dict:
-    """The median decode tok/s of `reps` runs at one context, or that context with no bar and the
-    first reason a run wasn't valid. The first run is cold; later ones hit vLLM's prefix cache for
-    the prompt, which doesn't change decode speed."""
-    rates = []
-    for _ in range(reps):
-        try:
-            r = complete(url, model, context_prompt(base, ctx), steps)
-        except REQUEST_ERRORS as e:
-            r = {"error": f"{type(e).__name__}: {e}"}
-        if "error" in r:
-            return {"ctx": ctx, "tok_s": None, "why": f"vLLM gave no valid measurement: {r['error']}"}
-        rates.append(r["decode_tok_s"])
-    return {"ctx": ctx, "tok_s": statistics.median(rates), "runs_tok_s": rates}
+def served_root(port: int, model: str, timeout: float = 30) -> str:
+    """The `root` /v1/models gives for `model`: the path the server loaded."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", "/v1/models")
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            raise ValueError(f"/v1/models answered HTTP {resp.status}")
+    finally:
+        conn.close()
+    doc = json.loads(body)
+    if not isinstance(doc, dict) or not isinstance(doc.get("data"), list):
+        raise ValueError("/v1/models didn't answer with a model list")
+    entries = doc["data"]
+    entry = next((e for e in entries if isinstance(e, dict) and e.get("id") == model), None)
+    if entry is None:
+        raise ValueError(f"/v1/models doesn't list {model!r}")
+    root = entry.get("root")
+    if not isinstance(root, str) or not root:
+        raise ValueError(f"/v1/models gives no root path for {model!r}")
+    return root
 
 
 def local_gpu() -> str | None:
@@ -188,113 +224,322 @@ def local_gpu() -> str | None:
     try:
         r = subprocess.run([exe, "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True,
                            timeout=30)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
     names = [line.strip() for line in r.stdout.splitlines() if line.strip()]
     return ", ".join(names) if r.returncode == 0 and names else None
 
 
-def url_problem(url: str) -> str | None:
-    """Why `url` can't be the server address, or None. Only the scheme, host and port are used (the
-    requests go to /v1/models and /v1/completions), and the URL is saved in speedbar.json, so
-    anything else in it (a user name or password, a path, a query such as ?api_key=, a fragment) is
-    refused rather than silently dropped and written out. The URL itself is never echoed."""
-    u = urlparse(url)
-    if u.scheme != "http" or not u.hostname:
-        return "the server URL must be http://host:port"
-    if u.username is not None or u.password is not None:
-        return "the server URL must not carry a user name or password (user:pass@host); it is saved in the result"
-    if u.path not in ("", "/") or u.params or u.query or u.fragment:
-        return ("the server URL must be just http://host:port: a path, query (such as ?api_key=) or fragment "
-                "isn't used, and the URL is saved in the result")
-    return None
-
-
-def is_loopback(host: str | None) -> bool:
-    if not host:
-        return False
-    if host == "localhost":
-        return True
+def parse_bar(text: str | None):
+    """`--speed-bar`: None (vLLM supplies the bar), "none", or a positive tok/s."""
+    if text is None or text == "none":
+        return text
     try:
-        return ipaddress.ip_address(host).is_loopback
+        v = float(text)
     except ValueError:
-        return False
+        v = math.nan
+    if not math.isfinite(v) or v <= 0:
+        raise ValueError(f"--speed-bar must be \"none\" or a positive tok/s, not {text!r}")
+    return v
 
 
-def served_root(url: str, model: str, timeout: float = 30) -> str:
-    """The `root` vLLM's /v1/models gives for `model`: the path or repo id it loaded."""
-    u = urlparse(url)
-    conn = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=timeout)
+@dataclass
+class Settings:
+    contexts: list[int]
+    reps: int = 3
+    steps: int = 256
+    speed_bar: object = None  # None, "none" or tok/s
+    retries: int = 2  # further attempts after a failed start or measurement
+    recipe: recipe_mod.Recipe = field(default_factory=recipe_mod.Recipe)
+    startup_timeout_s: float = 3600
+    startup_poll_s: float = 2
+    idle_timeout_s: float = 600
+    idle_poll_s: float = 5
+    overlap_retries: int = 3
+    watch_poll_s: float = 5  # see `gpu`: each poll costs the measured engine a little
+    gpu_query: object = None  # tests replace nvidia-smi
+    env: dict | None = None  # the base environment for the recipe's commands (default: this process's)
+
+
+class Stop(Exception):
+    """The speed bar can't continue (the GPU stayed busy, the inputs are unusable)."""
+
+
+class _Attempt(Failure):
+    """One attempt at vLLM failed; another may be tried."""
+
+
+def _say(msg: str) -> None:
+    print(f"speedbar: {msg}", file=sys.stderr, flush=True)
+
+
+def _complete(port: int, model: str, prompt: list[int], produce: int) -> dict:
     try:
-        conn.request("GET", "/v1/models")
-        resp = conn.getresponse()
-        body = resp.read()
-        if resp.status != 200:
-            raise ValueError(f"/v1/models answered HTTP {resp.status}")
-    finally:
-        conn.close()
-    entries = json.loads(body).get("data") or []
-    entry = next((e for e in entries if isinstance(e, dict) and e.get("id") == model), None)
-    if entry is None:
-        raise ValueError(f"/v1/models doesn't list {model!r}")
-    root = entry.get("root")
-    if not isinstance(root, str) or not root:
-        raise ValueError(f"/v1/models gives no root path for {model!r}")
-    return root
-
-
-def provenance_problem(url: str, model: str, identity: dict) -> str | None:
-    """Why a measurement from this server wouldn't be comparable, or None when it would."""
-    host = urlparse(url).hostname
-    if not is_loopback(host):
-        return (f"the server {url} isn't on loopback, so it can't be shown to run on this host's GPU; "
-                "run vLLM here and use 127.0.0.1, ::1 or localhost")
-    try:
-        root = served_root(url, model)
+        return complete(port, model, prompt, produce)
     except REQUEST_ERRORS as e:
-        return f"couldn't read the served checkpoint from /v1/models: {type(e).__name__}: {e}"
-    path = Path(root)
-    if not (path / "config.json").is_file():
-        return (f"the server's root for {model!r} is {root!r}, which isn't a local checkpoint directory, so its "
-                "identity can't be checked against the oracle's")
+        return {"error": f"the request failed ({type(e).__name__})", "detail": str(e)}
+
+
+def _prepare(ckpt: Path, s: Settings, log: Path, diag: dict, leftovers: list) -> tuple[Server, str]:
+    """The server for one launch, not started yet: a new free port and a served name made for this
+    launch alone. Nothing runs until `_launch`, so the caller owns the server before it exists."""
+    r = s.recipe
+    port = free_port()
+    name = f"sparkforge-speedbar-{secrets.token_hex(6)}"
+    argv = recipe_mod.host_argv(r, recipe_mod.serve_argv(r, ckpt, port=port, name=name,
+                                                         max_model_len=max(s.contexts) + s.steps + 1), s.env)
+    diag.update(argv=argv, port=port, log=log.name)
+    server = Server(argv, port, log, env=recipe_mod.environment(r, s.env),
+                    container=name if r.runner == "docker" else None, leftovers=leftovers)
+    return server, name
+
+
+def _launch(server: Server, name: str, ckpt: Path, s: Settings) -> None:
+    """Starts vLLM and shows that what answers on the port is that server: /v1/models lists the name
+    made for this launch alone, with this checkpoint as its root. Raises _Attempt; the caller stops the
+    server whatever happens."""
     try:
-        served = checkpoint_identity(path)
-    except (OSError, ValueError) as e:
-        return f"couldn't read the served checkpoint {root}: {e}"
-    if served["sha256"] != identity.get("sha256"):
-        return (f"the server's {model!r} is checkpoint {root} (identity {served['sha256'][:16]}), not the oracle's "
-                f"(identity {str(identity.get('sha256'))[:16]})")
-    return None
+        server.start(s.startup_timeout_s, s.startup_poll_s)
+    except ServerFailed as e:
+        raise _Attempt(e.summary, e.detail) from e
+    try:
+        root = served_root(server.port, name)
+    except REQUEST_ERRORS as e:
+        raise _Attempt(f"what answers on 127.0.0.1:{server.port} doesn't list this launch's served name, so it "
+                       "isn't shown to be the server this run started", str(e)) from e
+    if root != str(ckpt):
+        raise _Attempt("the server reports another checkpoint path than the one it was started on",
+                       f"it reports {root!r}, not {str(ckpt)!r}")
 
 
-def measure(contexts: list[int], base: list[int], *, url: str | None, model: str | None, identity: dict,
-            steps: int = 256, reps: int = 3, gpu: str | None = None, oracle_run: str | None = None,
-            prompts_sha256: str | None = None) -> dict:
-    """vLLM's bar at each context when a server and model are given and the server is this host's,
-    serving the oracle's checkpoint (`identity`); a context vLLM can't measure, and every context
-    otherwise, has no comparable bar."""
-    if steps < MIN_STEPS:
-        raise ValueError(f"steps must be at least {MIN_STEPS}, since one token gives no decode window")
-    problem = url_problem(url) if url else None
-    if problem:
-        raise ValueError(problem)
-    if reps < 1:
-        raise ValueError("reps must be at least 1")
-    common = {"gpu": gpu, "checkpoint_identity": identity.get("sha256"), "oracle_run": oracle_run,
-              "prompts_sha256": prompts_sha256, "steps": steps}
+def _attribute(server: Server, name: str, s: Settings) -> set[int]:
+    """The GPU processes that belong to the server just started (`launch_processes`). Any other GPU
+    process is left out, so the measurements wait for it to leave."""
+    procs = (s.gpu_query or gpu_mod.compute_processes)()
+    mine = launch_processes(server.proc.pid, name)
+    allowed = {p.pid for p in procs if p.pid in mine}
+    if not allowed and not server.alive():
+        raise _Attempt("the vLLM server exited before it showed up on the GPU",
+                       f"serving {name}; exit status {server.proc.poll()}")
+    if not allowed:
+        raise Stop(f"no GPU process belongs to the vLLM server this run started (serving {name}); the listing has "
+                   + (", ".join(p.describe() for p in procs) or "none"))
+    others = [p for p in procs if p.pid not in allowed]
+    if others:
+        _say("another GPU process started while vLLM did: " + ", ".join(p.describe() for p in others) +
+             "; the measurements wait for it to leave")
+    return allowed
 
-    def none(why: str, **extra) -> dict:
-        return {"kind": "none", "why": why, **extra, **common,
-                "contexts": [{"ctx": c, "tok_s": None, "why": why} for c in contexts]}
 
-    if not (url and model):
-        return none("no vLLM server was given")
-    problem = provenance_problem(url, model, identity)
-    if problem:
-        return none(problem, url=url, model=model)
-    out = [vllm_context(url, model, base, c, steps, reps) for c in contexts]
-    bar = {"kind": "vllm", "url": url, "model": model, "reps": reps, **common, "contexts": out}
-    if all(c["tok_s"] is None for c in out):
-        bar["kind"] = "none"
-        bar["why"] = out[0]["why"] if out else "no bench contexts were given"
-    return bar
+def _measure_one(server: Server, name: str, s: Settings, prefix: list[int], allowed: set[int]) -> dict:
+    """One timed sequence on an otherwise idle GPU; an overlapped run is discarded and retried, even when
+    its request failed (the other process may be why), as long as the server is still up."""
+    discarded = []
+    for _ in range(s.overlap_retries + 1):
+        gpu_mod.wait_idle(allowed, timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
+        with gpu_mod.Watch(allowed, poll_s=s.watch_poll_s, query=s.gpu_query) as w:
+            r = _complete(server.port, name, prefix, s.steps + 1) if w.clean else None
+        if not server.alive():
+            raise _Attempt("the vLLM server exited during the measurement")
+        if w.clean:
+            if "error" in r:
+                raise _Attempt(f"vLLM gave no valid measurement: {r['error']}", r.get("detail", ""))
+            r["discarded"] = discarded
+            return r
+        discarded.append(w.why())
+        _say(f"discarded a measurement: {w.why()}; retrying")
+    raise Stop(f"every one of {s.overlap_retries + 1} measurements was overlapped by another GPU process "
+               f"({discarded[-1]}); the harness never stops another process, so free the GPU and rerun")
+
+
+def _vllm_attempt(ckpt: Path, s: Settings, seqs: list[dict], warm: list[int], log: Path, diag: dict,
+                  leftovers: list) -> list[dict]:
+    """Starts vLLM, warms it up, measures every timed sequence once, stops it. Raises _Attempt. One
+    try owns the server from before it starts to after the last measurement, so a signal at any point
+    in between still stops it."""
+    gpu_mod.wait_idle(set(), timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
+    server, name = _prepare(ckpt, s, log, diag, leftovers)
+    try:
+        _launch(server, name, ckpt, s)
+        allowed = _attribute(server, name, s)
+        for ctx in s.contexts:
+            r = _complete(server.port, name, context_prompt(warm, ctx), min(WARMUP_STEPS, s.steps + 1))
+            if "error" in r:
+                raise _Attempt(f"the warm-up at context {ctx} failed: {r['error']}", r.get("detail", ""))
+        out = []
+        for q in seqs:
+            _say(f"measuring context {q['ctx']} repeat {q['rep']}")
+            out.append(_measure_one(server, name, s, q["prefix"], allowed))
+        return out
+    finally:
+        server.stop()
+
+
+def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: list[list[int]], logs: Path,
+        diag: dict, run_id: str, identity: str | None = None) -> tuple[dict, str | None]:
+    """Decides the bar and the timed sequences. Returns speedbar.json's content and timed.json's text
+    (None when the kind is "failed"). vLLM's logs go to `logs` (the judge directory); `diag` collects
+    what may quote a log or a server (judge-only). `identity` is the checkpoint's sha256 taken before
+    the tokenizer was loaded (the CLI does this); without it the identity is taken here, first."""
+    ckpt = Path(ckpt).resolve(strict=True)
+    if s.steps < MIN_STEPS:
+        raise Stop(f"--steps must be at least {MIN_STEPS}")
+    try:
+        recipe_mod.check_mounts(s.recipe, ckpt)
+    except recipe_mod.RecipeError as e:
+        raise Stop(str(e)) from e
+    identity = identity or checkpoint_identity(ckpt)["sha256"]
+    # The warm-up sends the fixed prompts repeated out to each context, so a timed prefix mustn't share
+    # a cache block with those either.
+    warm = [t for f in fixed for t in f]
+    warmups = [context_prompt(warm, ctx) for ctx in s.contexts] if warm else []
+    try:
+        seqs = timed_mod.plan(tokenizer, timed_texts, s.contexts, s.reps, s.steps, fixed + warmups)
+    except timed_mod.TimedError as e:
+        raise Stop(str(e)) from e
+    r = s.recipe
+    # env by name only: its values may be secrets, and the recipe's sha256 in the bar attributes them
+    diag.update(recipe={**dataclasses.asdict(r), "env": sorted(r.env)}, registry=None, attempts=[])
+    leftovers: list[str] = []
+    archs = json.loads((ckpt / "config.json").read_text()).get("architectures") or []
+    bar = {"format": FORMAT, "run": run_id, "gpu": local_gpu(), "checkpoint_identity": identity,
+           "architectures": archs, "steps": s.steps, "reps": s.reps, "contexts": [],
+           # nvidia-smi's process listing sampled at the start, every poll_s and at the end of each
+           # measurement: a job that starts and exits between two samples isn't seen.
+           "gpu_idle": {"evidence": "sampled", "source": "nvidia-smi --query-compute-apps",
+                        "poll_s": s.watch_poll_s, "interval_level": False},
+           "vllm": {"runner": r.runner, "attempts": [], "failure": None,
+                    "recipe_sha256": hashlib.sha256(json.dumps(dataclasses.asdict(r), sort_keys=True).encode())
+                    .hexdigest()}}
+
+    supported = False
+    try:
+        reg = registry(r, env=s.env, leftovers=leftovers)
+        hits = [a for a in archs if a in set(reg["archs"])]
+        bar["registry"] = {"version": reg.get("version"), "supported": hits}
+        supported = bool(hits)
+    except RegistryError as e:
+        bar["registry"] = {"error": e.summary}
+        diag["registry"] = str(e)
+        if s.speed_bar is None:
+            raise Stop(f"{e.summary} (details in the judge directory's speedbar-diagnostics.json); with no bar set, "
+                       f"vLLM's registry must say whether it implements {archs}") from e
+        bar["vllm"]["failure"] = e.summary
+
+    measured = None
+    if supported:
+        for n in range(s.retries + 1):
+            attempt = {"attempt": n + 1}
+            diag["attempts"].append(attempt)
+            try:
+                measured = _vllm_attempt(ckpt, s, seqs, warm, logs / f"vllm-attempt{n + 1}.log", attempt, leftovers)
+                break
+            except _Attempt as e:
+                attempt.update(summary=e.summary, detail=e.detail)
+                bar["vllm"]["attempts"].append(e.summary)
+                _say(f"vLLM attempt {n + 1} of {s.retries + 1} failed: {e.summary} (details in the judge directory)")
+            except gpu_mod.GpuBusy as e:
+                raise Stop(str(e)) from e
+        if measured is None:
+            bar["vllm"]["failure"] = (f"vLLM implements {hits[0]} but all {s.retries + 1} attempts failed; the "
+                                      f"last: {bar['vllm']['attempts'][-1]}")
+    if measured is not None:
+        for ctx in s.contexts:
+            runs = [m for q, m in zip(seqs, measured) if q["ctx"] == ctx]
+            e2e, dec = [m["e2e_s"] for m in runs], [m["decode_tok_s"] for m in runs]
+            bar["contexts"].append({"ctx": ctx, "e2e_s": statistics.median(e2e), "runs_e2e_s": e2e,
+                                    "decode_tok_s": statistics.median(dec), "runs_decode_tok_s": dec,
+                                    "ttft_s": [m["ttft_s"] for m in runs],
+                                    "discarded": sum(len(m["discarded"]) for m in runs)})
+
+    if leftovers:  # containers that outlived their removal (the next measurement waits for their GPU use)
+        bar["vllm"]["leftover_containers"] = leftovers
+    if checkpoint_identity(ckpt)["sha256"] != identity:
+        raise Stop(f"the checkpoint at {ckpt} changed while the speed bar ran (its identity is no longer "
+                   f"{identity[:16]}), so its measurements can't be attributed to either version; rerun")
+
+    if s.speed_bar is None and supported and measured is None:
+        bar.update(kind="failed", why=bar["vllm"]["failure"])
+        return bar, None
+    if isinstance(s.speed_bar, float):
+        bar.update(kind="explicit", tok_s=s.speed_bar)
+    elif s.speed_bar == "none":
+        bar.update(kind="none", why="the configuration sets the speed bar to \"none\"")
+    elif measured is not None:
+        bar["kind"] = "vllm"
+    elif "error" in bar["registry"]:
+        bar.update(kind="none", why=bar["registry"]["error"])
+    else:
+        bar.update(kind="none", why=f"vLLM's model registry ({bar['registry']['version']}) has no implementation of "
+                                    f"{archs or 'the config (it names no architectures)'}, so there is no comparable bar")
+
+    if bar["kind"] == "vllm":
+        out = [timed_mod.sequence(q["ctx"], q["rep"], q["prefix"], m["tokens"],
+                                  {k: m[k] for k in ("chunk_times_s", "chunk_tokens", "token_logprobs")})
+               for q, m in zip(seqs, measured)]
+        doc = {"source": "vllm"}
+    else:
+        out = [timed_mod.sequence(q["ctx"], q["rep"], q["prefix"], q["own"]) for q in seqs]
+        doc = {"source": "held_out_text", "why_source": "vLLM doesn't supply the bar: " + (
+            f"the bar is set to {s.speed_bar}" if s.speed_bar is not None else bar.get("why", ""))}
+    doc = {"format": timed_mod.FORMAT, "checkpoint_identity": identity, "steps": s.steps, **doc, "sequences": out}
+    timed_mod.validate(doc, identity)
+    text = json.dumps(doc, allow_nan=False) + "\n"
+    bar["tokens_source"] = doc["source"]
+    bar["timed_sha256"] = hashlib.sha256(text.encode()).hexdigest()
+    return bar, text
+
+
+def run_id() -> str:
+    """This run's id: its UTC start time and a random suffix."""
+    return f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(3)}"
+
+
+def _new_file(path: Path, text: str, mode: int) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with open(fd, "w") as f:
+        f.write(text)
+
+
+def write_diagnostics(judge: Path, diag: dict) -> None:
+    _new_file(judge / "speedbar-diagnostics.json", json.dumps(diag, indent=2, default=str) + "\n", 0o600)
+
+
+def finish(out: Path, judge: Path, bar: dict, timed_text: str | None, diag: dict) -> dict:
+    """Writes a finished run: timed.json (unless the run failed), the diagnostics, the judge manifest
+    (which records speedbar.json's sha256), and last publishes speedbar.json by renaming it into place.
+    So speedbar.json exists only complete and with a sealed judge directory; on any failure its
+    temporary file is removed."""
+    if timed_text is not None:
+        _new_file(judge / "timed.json", timed_text, 0o600)
+    write_diagnostics(judge, diag)
+    summary, tmp = out / "speedbar.json", out / ".speedbar.json.tmp"
+    try:
+        _new_file(tmp, json.dumps(bar, indent=2, allow_nan=False) + "\n", 0o644)
+        manifest = timed_mod.seal(judge, run=bar["run"], kind=bar["kind"], summary=summary, summary_from=tmp)
+        os.rename(tmp, summary)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return manifest
+
+
+class Terminated(BaseException):
+    """SIGTERM or SIGHUP arrived; raised in the main thread so every `finally` (stopping the server)
+    runs, as for Ctrl-C."""
+
+    def __init__(self, signum: int):
+        super().__init__(f"signal {signum}")
+        self.signum = signum
+
+
+@contextmanager
+def stop_on_signals(signals=(signal.SIGTERM, signal.SIGHUP)):
+    def handler(signum, frame):
+        raise Terminated(signum)
+    old = {sig: signal.signal(sig, handler) for sig in signals}
+    try:
+        yield
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
