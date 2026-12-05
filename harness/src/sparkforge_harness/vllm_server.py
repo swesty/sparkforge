@@ -194,32 +194,56 @@ class Server:
     def stop(self, grace_s: float = 90) -> int | None:
         """Ends the server; returns the command's exit status, or None if nothing was started. The
         container is removed even then: a signal can land after the docker client started and before
-        its handle was kept."""
+        its handle was kept.
+
+        A signal (or Ctrl-C) that lands while this waits doesn't cut the cleanup short: it is held, the
+        remaining steps run (the signals to the process group, the forced removal and the check that the
+        container is gone), and then it is raised."""
+        held: list[BaseException] = []
         if self.proc is None:
-            if self.container and not remove_container(self.container, self.env, docker=self.argv[0]):
-                _left(self.container, self.leftovers)
-            return None
-        if self.container:
+            self._remove(held)
+        else:
+            if self.container:
+                try:
+                    subprocess.run([self.argv[0], "stop", "-t", str(int(grace_s)), self.container],
+                                   capture_output=True, timeout=grace_s + 30, env=self.env)
+                except (OSError, subprocess.SubprocessError):
+                    pass  # the signals below still end the client; the container has --rm
+                except BaseException as e:
+                    held.append(e)
+            for sig, wait in ((signal.SIGINT, grace_s), (signal.SIGTERM, 15), (signal.SIGKILL, 15)):
+                if self.proc.poll() is not None:
+                    break
+                try:
+                    os.killpg(self.proc.pid, sig)
+                except ProcessLookupError:
+                    break
+                try:
+                    self.proc.wait(timeout=wait)
+                except subprocess.TimeoutExpired:
+                    continue
+                except BaseException as e:  # interrupted while waiting: go on to the next, harder signal
+                    held.append(e)
+            try:  # children that outlived the leader (an engine core) get the same
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            self._remove(held)
+        if held:
+            raise held[0]
+        return None if self.proc is None else self.proc.poll()
+
+    def _remove(self, held: list[BaseException]) -> None:
+        """Removes the container, if there is one, and records it as left over unless it is shown gone.
+        An interrupt during the removal is held and the removal tried once more."""
+        if not self.container:
+            return
+        gone = False
+        for _ in range(2):
             try:
-                subprocess.run([self.argv[0], "stop", "-t", str(int(grace_s)), self.container], capture_output=True,
-                               timeout=grace_s + 30, env=self.env)
-            except (OSError, subprocess.SubprocessError):
-                pass  # the signals below still end the client; the container has --rm
-        for sig, wait in ((signal.SIGINT, grace_s), (signal.SIGTERM, 15), (signal.SIGKILL, 15)):
-            if self.proc.poll() is not None:
+                gone = remove_container(self.container, self.env, docker=self.argv[0])
                 break
-            try:
-                os.killpg(self.proc.pid, sig)
-            except ProcessLookupError:
-                break
-            try:
-                self.proc.wait(timeout=wait)
-            except subprocess.TimeoutExpired:
-                continue
-        try:  # children that outlived the leader (an engine core) get the same
-            os.killpg(self.proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        if self.container and not remove_container(self.container, self.env, docker=self.argv[0]):
+            except BaseException as e:
+                held.append(e)
+        if not gone:
             _left(self.container, self.leftovers)
-        return self.proc.poll()

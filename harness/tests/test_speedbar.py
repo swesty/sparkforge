@@ -799,6 +799,39 @@ def test_stop_removes_the_container_even_without_a_process_handle(env):
     assert docker_calls(log, "rm") == [{"cmd": "rm", "name": "sparkforge-speedbar-early"}]
 
 
+@pytest.mark.parametrize("at", ["stop", "wait"])
+def test_a_signal_during_shutdown_still_kills_and_removes_the_container(env, monkeypatch, at):
+    log = docker_env(env)
+    real_run, real_wait = vllm_server.subprocess.run, vllm_server.subprocess.Popen.wait
+    hit, stopping = [], []
+
+    def run(argv, *a, **k):  # the signal lands while the client waits on `docker stop`
+        if argv[1] == "stop" and at == "stop" and not hit:
+            hit.append(1)
+            raise KeyboardInterrupt
+        out = real_run(argv, *a, **k)
+        if argv[1] == "stop":
+            stopping.append(1)
+        return out
+
+    def wait(self, *a, **k):  # or while stop() waits for the client after `docker stop` returned
+        if at == "wait" and stopping and not hit and k.get("timeout") is not None:
+            hit.append(1)
+            raise KeyboardInterrupt
+        return real_wait(self, *a, **k)
+    if at == "wait":  # the daemon doesn't stop it, so stop() has to signal the client and wait
+        env.s.env["FAKE_DOCKER_STUCK"] = "1"
+    monkeypatch.setattr(vllm_server.subprocess, "run", run)
+    monkeypatch.setattr(vllm_server.subprocess.Popen, "wait", wait)
+    with pytest.raises(KeyboardInterrupt):
+        env.go()
+    assert hit
+    (serve,) = [c for c in docker_calls(log, "run") if c["name"].startswith("sparkforge-speedbar-")]
+    assert serve["name"] in [c["name"] for c in docker_calls(log, "rm")]  # forced removal still ran
+    assert serve["name"] in [c["name"] for c in docker_calls(log, "ps")]  # and the absence check
+    assert not alive(serve["pid"])
+
+
 def test_a_run_with_a_mount_over_the_checkpoint_starts_nothing(env):
     log = docker_env(env)
     root = recipe_mod.checkpoint_mount(env.ckpt)

@@ -148,7 +148,8 @@ Built so far:
     values only from `env`. Each mount is `/host/path:/container/path[:ro|rw]`, both paths absolute
     and written plainly (no `//`, `.` or `..`), and a mount onto, inside or above the checkpoint
     mount is refused before anything starts. Every container (the server and the registry read, which gets a name too) is
-    removed with `docker rm -f` and checked gone afterwards; one that survives is named on stderr and
+    removed with `docker rm -f` and checked gone afterwards (a signal that lands during that cleanup
+    is held until the removal and the check have run); one that survives is named on stderr and
     in `speedbar.json` (`vllm.leftover_containers`), and the next measurement waits for its GPU
     process.
   - Output: two new directories (an existing path is refused, so nothing is ever replaced).
@@ -180,8 +181,7 @@ Built so far:
     change the measurement (for example `--load-format dummy`), which `recipe_sha256` attributes; a
     credential written literally into `args`, which reaches the owner-only diagnostics; and, for a
     `host` recipe, a SIGTERM that lands while vLLM is being spawned, which can leave that vLLM
-    running; a second signal while `docker stop` is waiting, which can skip the forced removal and
-    leave the container on the GPU; a recipe `HOME`, which changes where the docker client reads its
+    running; a recipe `HOME`, which changes where the docker client reads its
     configuration; a container whose name collides with the random one a launch makes (48 bits for a
     server, 32 for the registry read), which the cleanup would remove; and a power loss right after a
     run, since the files aren't synced to disk (the oracle refuses a bundle that didn't survive).
