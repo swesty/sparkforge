@@ -511,13 +511,43 @@ impl PlainForm {
     }
 }
 
-/// The stand-in kernels of a partial plan ([`PlainForm`]), for telling stand-in `verify` rows
-/// from verified ones. Empty for a plain `verify` and for a partial plan that removed nothing.
+/// Unread keys whose effect on the kernels is known, with the kernels whose rows they may change.
+/// The plan ignores the key, so those kernels run without what it asks for. Any other unread key
+/// may change every row ([`StandIns::unknown`]).
+const UNREAD_EFFECTS: [(&str, &[&str]); 1] = [
+    // A tanh softcap on the logits (`cap * tanh(logits / cap)`): whatever produces or reads them.
+    ("final_logit_softcapping", &["gemv_lm_head", "argmax_advance", "sample_temperature_partials", "sample_temperature_advance"]),
+];
+
+/// The kernels an unread key at `path` (a [`Gap::path`]) may change, when its effect is known
+/// ([`UNREAD_EFFECTS`]), or None: then it may change any of them.
+pub fn unread_effect(path: &str) -> Option<&'static [&'static str]> {
+    let key = path.strip_prefix("text_config.").unwrap_or(path);
+    UNREAD_EFFECTS.iter().find(|(k, _)| *k == key).map(|(_, kernels)| *kernels)
+}
+
+/// Every kernel [`UNREAD_EFFECTS`] names, for checking the table against the generator.
+pub fn unread_effect_kernels() -> impl Iterator<Item = &'static str> {
+    UNREAD_EFFECTS.iter().flat_map(|(_, kernels)| kernels.iter().copied())
+}
+
+/// What a partial plan's `verify` rows check, apart from the model's own kernels:
+/// - the stand-in kernels ([`PlainForm`]): checked, but not the kernels the model runs;
+/// - the rows an unread key may change ([`StandIns::unknown`]): the model's own kernels, run
+///   without whatever the key asks for, so a pass says nothing certain about the model.
+///
+/// Neither counts as verified. Empty for a plain `verify`.
 #[derive(Debug, Default)]
 pub struct StandIns {
     entries: BTreeSet<String>,
     /// Whether any feature was removed, which makes every whole-step check a stand-in.
     removed: bool,
+    /// Whether the plan ignores any unread key, which may change every whole-step check.
+    unread: bool,
+    /// Whether an unread key's effect is unknown ([`unread_effect`] is None): it may change any row.
+    unread_anywhere: bool,
+    /// The kernels unread keys with a known effect may change.
+    unread_entries: BTreeSet<String>,
 }
 
 impl StandIns {
@@ -528,6 +558,16 @@ impl StandIns {
     }
 
     pub fn entries(&self) -> &BTreeSet<String> { &self.entries }
+
+    /// Whether `row` passing says nothing certain about the model because an unread key may change
+    /// what it checks: it is a whole-step check, it covers a kernel an unread key changes, or an
+    /// unread key's effect is unknown. A stand-in row ([`StandIns::row`]) is reported as a
+    /// stand-in instead.
+    pub fn unknown(&self, row: &crate::estimate::Row) -> bool {
+        self.unread && !self.row(row)
+            && (self.unread_anywhere || crate::estimate::STEP_CHECKS.contains(&row.kernel.as_str())
+                || row.covers.iter().any(|c| self.unread_entries.contains(c)))
+    }
 }
 
 impl AllowGaps {
@@ -554,6 +594,13 @@ impl AllowGaps {
         for g in &self.skipped {
             s.removed |= self.plain_form(g).is_some();
             s.entries.extend(self.stand_in_kernels(g, gen));
+            if g.kind == GapKind::Unread {
+                s.unread = true;
+                match unread_effect(&g.path) {
+                    Some(kernels) => s.unread_entries.extend(kernels.iter().map(|k| k.to_string())),
+                    None => s.unread_anywhere = true,
+                }
+            }
         }
         s
     }
@@ -569,9 +616,12 @@ impl AllowGaps {
 
     /// The skipped gaps as the work they leave for this model, one line each after `verify`'s
     /// table: a removed feature with what was planned in its place and its stand-in kernels, an
-    /// unread key whose effect on the kernels nobody knows yet, an unknown family nothing has
-    /// checked the planner against. Text from the config is escaped as in [`AllowGaps::lines`].
+    /// unread key with the kernels it may change (or that nobody knows them yet), an unknown
+    /// family nothing has checked the planner against. Text from the config is escaped as in
+    /// [`AllowGaps::lines`].
     pub fn work_lines(&self, gen: &crate::codegen::Generated) -> Vec<String> {
+        // A stand-in row reads `stand-in` even when an unread key may also change it.
+        let stand_ins = self.stand_ins(gen);
         self.skipped.iter().map(|g| {
             let path = if g.path.is_empty() { "(config)".to_string() } else { escape_control(&g.path) };
             let reason = escape_control(&g.reason);
@@ -581,7 +631,26 @@ impl AllowGaps {
                     let kernels = if kernels.is_empty() { "none generated".to_string() } else { kernels.join(", ") };
                     format!("  {path}: {reason}; planned as {}; stand-in kernels: {kernels}", form.replaced_by())
                 }
-                (GapKind::Unread, None) => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it"),
+                (GapKind::Unread, None) => match unread_effect(&g.path) {
+                    Some(kernels) => {
+                        let generated = kernels.iter().copied().filter(|k| gen.kernels.iter().any(|x| x.status == "generated" && x.entry == *k));
+                        let (stand_in, unknown): (Vec<&str>, Vec<&str>) = generated.partition(|k| stand_ins.entries.contains(*k));
+                        let (mut unknown, mut stand_in) = (unknown, stand_in);
+                        if stand_ins.removed { stand_in.push("the step checks") } else { unknown.push("the step checks") }
+                        let list = |v: &[&str]| match v {
+                            [] => String::new(),
+                            [one] => one.to_string(),
+                            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+                        };
+                        match (unknown.is_empty(), stand_in.is_empty()) {
+                            (false, true) => format!("  {path}: {reason}; it may change {}, so their rows read unknown", list(&unknown)),
+                            (false, false) => format!("  {path}: {reason}; it may change {}, so their rows read unknown, and {}, whose rows read stand-in", list(&unknown), list(&stand_in)),
+                            _ => format!("  {path}: {reason}; it may change only {}, whose rows read stand-in", list(&stand_in)),
+                        }
+                    }
+                    None if stand_ins.removed => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it, so every row that is not a stand-in reads unknown"),
+                    None => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it, so every row reads unknown"),
+                },
                 _ => format!("  {path}: {reason}"),
             }
         }).collect()

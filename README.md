@@ -160,11 +160,20 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   feature governs and checks that every kernel that changes is a stand-in. Whenever a feature was removed, the
   decode and prefill step checks run stand-ins too. Their rows read `stand-in` instead of `yes` (`NO (stand-in)`
   when they fail, which still fails the run) and carry `stand_in: true` in `--json`; none counts as verified. So a
-  partial pass covers only the kernels the model really runs. After the table, "Not implemented for this model yet"
-  lists each skipped gap as the work it leaves: a removed feature with what was planned in its place and its
-  stand-in kernels, an unread key whose effect on the kernels is unknown until someone reads it, or a family nothing
-  has checked the planner's math against. A last line counts the verified checks, the stand-ins and the open gaps.
-  `--json` gives `verified` and `stand_ins`, and each skipped record adds `replaced_by` and `stand_in_kernels`.
+  partial pass covers only the kernels the model really runs.
+
+  An unread key removes nothing, but the plan ignores whatever it asks for, so a row it may change checks the
+  model's own kernel without it. Such a row reads `unknown` (`NO (unknown)` when it fails, which still fails the
+  run), carries `behaviour_unknown: true` in `--json`, and is not counted as verified either. Any unread key may
+  change the decode and prefill step checks. A key whose effect is known changes only its kernels
+  (`final_logit_softcapping`: the kernels that produce or read the logits); any other unread key may change every
+  row, so none is verified. A row that is a stand-in reads `stand-in`.
+
+  After the table, "Not implemented for this model yet" lists each skipped gap as the work it leaves: a removed
+  feature with what was planned in its place and its stand-in kernels, an unread key with the rows it marks
+  unknown, or a family nothing has checked the planner's math against. A last line counts the verified checks, the
+  stand-ins, the checks an unread key may change and the open gaps. `--json` gives `verified`, `stand_ins` and
+  `behaviour_unknown`, and each skipped record adds `replaced_by` and `stand_in_kernels`.
 
 ## Roadmap
 

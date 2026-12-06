@@ -545,7 +545,7 @@ fn mla_marks_the_attention_block_and_the_step_checks_as_stand_ins() {
     let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
     assert!(report.passed && report.partial);
     assert_eq!((report.verified, report.stand_ins, report.skipped.len()), (verified.len(), 10, 1));
-    assert_eq!(partial_summary(&report), format!("{} check(s) verified for this model, 10 stand-in(s) not counted, 1 gap(s) open", verified.len()));
+    assert_eq!(partial_summary(&report), format!("{} check(s) verified for this model, 10 stand-in(s) not counted, 0 check(s) an unread key may change not counted, 1 gap(s) open", verified.len()));
     let j = serde_json::to_value(&report).unwrap();
     let row_of = |k: &str| j["rows"].as_array().unwrap().iter().find(|r| r["kernel"] == k).unwrap().clone();
     assert_eq!((row_of("decode step")["stand_in"].clone(), row_of("rmsnorm")["stand_in"].clone()), (json!(true), json!(false)));
@@ -594,20 +594,146 @@ fn plain_verify_and_a_partial_plan_that_removed_nothing_have_no_stand_ins() {
     let g = codegen::generate(&plan_of(&ModelSpec::from_json(&read(LLAMA), None).unwrap()));
     let rows = rows_like_verify(&g);
     let report = verify_report(&rows, 1.0 / 64.0, Env::default(), vec![], &StandIns::default());
-    assert_eq!((report.verified, report.stand_ins), (rows.len(), 0));
-    // Unread keys and an unknown family remove nothing from the plan, so no rule marks a stand-in;
-    // their effect on the kernels is unknown, and the work list names each one.
+    assert_eq!((report.verified, report.stand_ins, report.behaviour_unknown), (rows.len(), 0, 0));
+    // Unread keys and an unknown family remove nothing from the plan, so no rule marks a stand-in.
+    // Inkling's unread keys include ones whose effect nobody knows, so every row reads unknown,
+    // and the work list names each key with the rows it marks.
     let text = read("configs/inkling-2-mini.json");
     let a = allow_gaps(&text).unwrap();
     let spec = ModelSpec::from_json(&a.config, None).unwrap();
     let g = codegen::generate(&plan_of(&spec));
     let stand_ins = a.stand_ins(&g);
-    assert!(stand_ins.entries().is_empty() && !rows_like_verify(&g).iter().any(|r| stand_ins.row(r)));
+    let rows = rows_like_verify(&g);
+    assert!(stand_ins.entries().is_empty() && !rows.iter().any(|r| stand_ins.row(r)));
+    assert!(rows.iter().all(|r| stand_ins.unknown(r)));
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    assert_eq!((report.verified, report.stand_ins, report.behaviour_unknown), (0, 0, rows.len()));
     let lines = a.work_lines(&g);
     assert_eq!(lines.len(), a.skipped.len());
-    assert!(lines.iter().any(|l| l.starts_with("  text_config.final_logit_softcapping: ") && l.ends_with("; its effect on the kernels is unknown until someone reads it")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("  text_config.final_logit_softcapping: ")
+        && l.ends_with("; it may change gemv_lm_head, argmax_advance and the step checks, so their rows read unknown")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("  text_config.d_rel: ")
+        && l.ends_with("; its effect on the kernels is unknown until someone reads it, so every row reads unknown")), "{lines:?}");
     assert!(lines.iter().any(|l| l.contains("nothing has checked that the planner's math matches this family")), "{lines:?}");
     assert!(a.records(&g).iter().all(|r| r.replaced_by.is_none() && r.stand_in_kernels.is_empty()));
+}
+
+/// Llama 3.1 8B with a tanh logit softcap, which the parser doesn't read.
+fn llama_with_softcap() -> Value {
+    let mut c = llama();
+    c["final_logit_softcapping"] = json!(30.0);
+    c
+}
+
+#[test]
+fn a_logit_softcap_marks_the_logit_rows_and_the_step_checks_unknown() {
+    let a = allow_gaps(&llama_with_softcap().to_string()).unwrap();
+    assert_eq!(skipped(&a), [(GapKind::Unread, "final_logit_softcapping")]);
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    let names = |f: &dyn Fn(&Row) -> bool| rows.iter().filter(|r| f(r)).map(|r| r.kernel.clone()).collect::<Vec<_>>();
+    assert!(names(&|r| stand_ins.row(r)).is_empty());
+    assert_eq!(names(&|r| stand_ins.unknown(r)), ["argmax_advance", "gemv_lm_head", "decode step", "prefill step"]);
+    for k in ["rmsnorm", "rope_kv_append", "gemv_qkv_proj", "attn_prefill", "gemv_down_proj"] {
+        assert!(names(&|r| !stand_ins.unknown(r)).iter().any(|n| n == k), "{k} should be verified");
+    }
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    assert!(report.passed && report.partial);
+    assert_eq!((report.verified, report.stand_ins, report.behaviour_unknown), (rows.len() - 4, 0, 4));
+    assert_eq!(partial_summary(&report), format!("{} check(s) verified for this model, 0 stand-in(s) not counted, 4 check(s) an unread key may change not counted, 1 gap(s) open", rows.len() - 4));
+    let j = serde_json::to_value(&report).unwrap();
+    let row_of = |k: &str| j["rows"].as_array().unwrap().iter().find(|r| r["kernel"] == k).unwrap().clone();
+    assert_eq!((row_of("decode step")["behaviour_unknown"].clone(), row_of("decode step")["passed"].clone()), (json!(true), json!(true)));
+    assert_eq!((row_of("rmsnorm")["behaviour_unknown"].clone(), row_of("gemv_lm_head")["stand_in"].clone()), (json!(false), json!(false)));
+    assert_eq!(j["behaviour_unknown"], json!(4));
+}
+
+#[test]
+fn a_failing_row_an_unread_key_may_change_still_fails_the_run_and_is_not_verified() {
+    let a = allow_gaps(&llama_with_softcap().to_string()).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    // `verify`'s shared sampling row is labelled apart from the kernels it covers, which read the logits.
+    let rows = vec![row("gemv_lm_head", &["gemv_lm_head"], 1.0), row("rmsnorm", &["rmsnorm"], 1e-3),
+        row("sample_temperature", &["sample_temperature_partials", "sample_temperature_advance"], 1e-3)];
+    assert!(stand_ins.unknown(&rows[0]) && !stand_ins.unknown(&rows[1]) && stand_ins.unknown(&rows[2]));
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    assert!(!report.passed);
+    assert_eq!((report.verified, report.behaviour_unknown), (1, 2));
+}
+
+#[test]
+fn an_unread_key_with_no_known_effect_marks_every_row_unknown() {
+    let mut c = llama();
+    c["attention_logit_scale"] = json!(2.0);
+    let a = allow_gaps(&c.to_string()).unwrap();
+    assert_eq!(skipped(&a), [(GapKind::Unread, "attention_logit_scale")]);
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    assert!(rows.iter().all(|r| stand_ins.unknown(r) && !stand_ins.row(r)));
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    assert_eq!((report.verified, report.behaviour_unknown), (0, rows.len()));
+    assert_eq!(a.work_lines(&g), [format!("  attention_logit_scale: {}; its effect on the kernels is unknown until someone reads it, so every row reads unknown", a.skipped[0].reason)]);
+}
+
+#[test]
+fn a_stand_in_row_stays_a_stand_in_when_an_unread_key_may_also_change_it() {
+    // MLA removed and a logit softcap unread: the step checks and the attention block are
+    // stand-ins, the logit kernels read unknown, and nothing is both.
+    let mut c = llama_with_mla();
+    c["final_logit_softcapping"] = json!(30.0);
+    let a = allow_gaps(&c.to_string()).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    let names = |f: &dyn Fn(&Row) -> bool| rows.iter().filter(|r| f(r)).map(|r| r.kernel.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&|r| stand_ins.unknown(r)), ["argmax_advance", "gemv_lm_head"]);
+    assert!(names(&|r| stand_ins.row(r)).iter().any(|n| n == "decode step"));
+    assert!(!rows.iter().any(|r| stand_ins.row(r) && stand_ins.unknown(r)));
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    assert_eq!(report.verified + report.stand_ins + report.behaviour_unknown, rows.len());
+    // The work list agrees with the table: the step checks read stand-in, not unknown.
+    let softcap = a.work_lines(&g).into_iter().find(|l| l.starts_with("  final_logit_softcapping: ")).unwrap();
+    assert!(softcap.ends_with("; it may change gemv_lm_head and argmax_advance, so their rows read unknown, and the step checks, whose rows read stand-in"), "{softcap}");
+
+    // The same for an unread key whose effect nobody knows: the stand-ins still read stand-in.
+    let mut c = llama_with_mla();
+    c["attention_logit_scale"] = json!(0.5);
+    let a = allow_gaps(&c.to_string()).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    assert!(rows.iter().all(|r| stand_ins.row(r) != stand_ins.unknown(r)));
+    let unread = a.work_lines(&g).into_iter().find(|l| l.starts_with("  attention_logit_scale: ")).unwrap();
+    assert!(unread.ends_with("; its effect on the kernels is unknown until someone reads it, so every row that is not a stand-in reads unknown"), "{unread}");
+
+    // A logit kernel that is itself a stand-in (a rejected quantization replaces gemv_lm_head)
+    // is named under stand-in in the work list, as in the table.
+    let mut c = llama_with_softcap();
+    c["quantization_config"] = json!({"quant_method": "gptq", "bits": 3, "group_size": 128});
+    let a = allow_gaps(&c.to_string()).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    let names = |f: &dyn Fn(&Row) -> bool| rows.iter().filter(|r| f(r)).map(|r| r.kernel.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&|r| stand_ins.unknown(r)), ["argmax_advance"]);
+    let softcap = a.work_lines(&g).into_iter().find(|l| l.starts_with("  final_logit_softcapping: ")).unwrap();
+    assert!(softcap.ends_with("; it may change argmax_advance, so their rows read unknown, and gemv_lm_head and the step checks, whose rows read stand-in"), "{softcap}");
+}
+
+#[test]
+fn every_kernel_an_unread_key_names_is_classified_and_generated() {
+    // A stale or misspelt name in the table would silently leave that kernel's rows verified.
+    let generated: std::collections::BTreeSet<String> = every_plannable_spec().iter()
+        .flat_map(|(_, spec)| codegen::generate(&plan_of(spec)).kernels).filter(|k| k.status == "generated").map(|k| k.entry).collect();
+    for k in sparkforge::gaps::unread_effect_kernels() {
+        assert!(facets(k).is_some(), "{k} is not classified in gaps::facets");
+        assert!(generated.contains(k), "no plannable config generates {k}");
+    }
+    assert_eq!(sparkforge::gaps::unread_effect("text_config.final_logit_softcapping"), sparkforge::gaps::unread_effect("final_logit_softcapping"));
+    assert!(sparkforge::gaps::unread_effect("final_logit_softcapping").is_some() && sparkforge::gaps::unread_effect("d_rel").is_none());
 }
 
 #[test]
