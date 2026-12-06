@@ -620,6 +620,8 @@ impl AllowGaps {
     /// family nothing has checked the planner against. Text from the config is escaped as in
     /// [`AllowGaps::lines`].
     pub fn work_lines(&self, gen: &crate::codegen::Generated) -> Vec<String> {
+        // A stand-in row reads `stand-in` even when an unread key may also change it.
+        let stand_ins = self.stand_ins(gen);
         self.skipped.iter().map(|g| {
             let path = if g.path.is_empty() { "(config)".to_string() } else { escape_control(&g.path) };
             let reason = escape_control(&g.reason);
@@ -631,10 +633,22 @@ impl AllowGaps {
                 }
                 (GapKind::Unread, None) => match unread_effect(&g.path) {
                     Some(kernels) => {
-                        let generated: Vec<&str> = kernels.iter().copied().filter(|k| gen.kernels.iter().any(|x| x.status == "generated" && x.entry == *k)).collect();
-                        let generated = if generated.is_empty() { "no generated kernel".to_string() } else { generated.join(", ") };
-                        format!("  {path}: {reason}; it may change {generated} and the step checks, so their rows read unknown")
+                        let generated = kernels.iter().copied().filter(|k| gen.kernels.iter().any(|x| x.status == "generated" && x.entry == *k));
+                        let (stand_in, unknown): (Vec<&str>, Vec<&str>) = generated.partition(|k| stand_ins.entries.contains(*k));
+                        let (mut unknown, mut stand_in) = (unknown, stand_in);
+                        if stand_ins.removed { stand_in.push("the step checks") } else { unknown.push("the step checks") }
+                        let list = |v: &[&str]| match v {
+                            [] => String::new(),
+                            [one] => one.to_string(),
+                            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+                        };
+                        match (unknown.is_empty(), stand_in.is_empty()) {
+                            (false, true) => format!("  {path}: {reason}; it may change {}, so their rows read unknown", list(&unknown)),
+                            (false, false) => format!("  {path}: {reason}; it may change {}, so their rows read unknown, and {}, whose rows read stand-in", list(&unknown), list(&stand_in)),
+                            _ => format!("  {path}: {reason}; it may change only {}, whose rows read stand-in", list(&stand_in)),
+                        }
                     }
+                    None if stand_ins.removed => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it, so every row that is not a stand-in reads unknown"),
                     None => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it, so every row reads unknown"),
                 },
                 _ => format!("  {path}: {reason}"),

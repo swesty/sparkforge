@@ -694,6 +694,33 @@ fn a_stand_in_row_stays_a_stand_in_when_an_unread_key_may_also_change_it() {
     assert!(!rows.iter().any(|r| stand_ins.row(r) && stand_ins.unknown(r)));
     let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
     assert_eq!(report.verified + report.stand_ins + report.behaviour_unknown, rows.len());
+    // The work list agrees with the table: the step checks read stand-in, not unknown.
+    let softcap = a.work_lines(&g).into_iter().find(|l| l.starts_with("  final_logit_softcapping: ")).unwrap();
+    assert!(softcap.ends_with("; it may change gemv_lm_head and argmax_advance, so their rows read unknown, and the step checks, whose rows read stand-in"), "{softcap}");
+
+    // The same for an unread key whose effect nobody knows: the stand-ins still read stand-in.
+    let mut c = llama_with_mla();
+    c["attention_logit_scale"] = json!(0.5);
+    let a = allow_gaps(&c.to_string()).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    assert!(rows.iter().all(|r| stand_ins.row(r) != stand_ins.unknown(r)));
+    let unread = a.work_lines(&g).into_iter().find(|l| l.starts_with("  attention_logit_scale: ")).unwrap();
+    assert!(unread.ends_with("; its effect on the kernels is unknown until someone reads it, so every row that is not a stand-in reads unknown"), "{unread}");
+
+    // A logit kernel that is itself a stand-in (a rejected quantization replaces gemv_lm_head)
+    // is named under stand-in in the work list, as in the table.
+    let mut c = llama_with_softcap();
+    c["quantization_config"] = json!({"quant_method": "gptq", "bits": 3, "group_size": 128});
+    let a = allow_gaps(&c.to_string()).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    let names = |f: &dyn Fn(&Row) -> bool| rows.iter().filter(|r| f(r)).map(|r| r.kernel.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&|r| stand_ins.unknown(r)), ["argmax_advance"]);
+    let softcap = a.work_lines(&g).into_iter().find(|l| l.starts_with("  final_logit_softcapping: ")).unwrap();
+    assert!(softcap.ends_with("; it may change argmax_advance, so their rows read unknown, and gemv_lm_head and the step checks, whose rows read stand-in"), "{softcap}");
 }
 
 #[test]
