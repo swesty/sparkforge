@@ -65,7 +65,7 @@ Each numbered group is sized to become its own Linear issue under SHA-921. Any t
 
 ## 10. Rehearsal and held-out runs
 
-- [ ] 10.1 Pick the rehearsal model, one whose gap report is a subset of Inkling 2 Mini's (sliding-window attention and softcaps, for example), and run `sparkforge onboard` on it with no hand help, by 13 December. Verify: the run directory and report are saved in sparkforge-probes and the outcome, cost and closed gaps are in the PR.
+- [ ] 10.1 Run `sparkforge onboard` on the rehearsal model, Qwen4-35B-A3B (`local-inference-lab/Qwen4-35B-A3B-NVFP4` at `2dcbb0bf`, decode only), with no hand help, by 13 December. The oracle must load it first: transformers 5.26.0 or later for `qwen4_moe` (the harness pins 5.25.0), and a ModelOpt load for `qwen4_moe` with a layout check like the one SHA-1023 adds for Inkling. Its known gaps (SHA-1119) are not closed by hand before the run. Verify: the run directory and report are saved in sparkforge-probes, and the outcome, cost, closed gaps and tok/s against vLLM single-stream on the same GB10 are in the PR.
 - [ ] 10.2 Run `sparkforge onboard` on Inkling 2 Mini, text-only, with no hand help, by 20 December. Verify: the report states accepted or not, tok/s against vLLM on spark-5 at each bench context, and the wall-clock, tokens and GPU time spent, saved in sparkforge-probes.
 
 ## Workflow follow-up
