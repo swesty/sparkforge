@@ -396,8 +396,7 @@ pub struct AllowGaps {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlainForm {
-    /// `kv_lora_rank` (MLA) removed: attention, the q/k/v projections and the RoPE-and-cache-append
-    /// kernel are stand-ins.
+    /// `kv_lora_rank` (MLA) removed: the attention block is a stand-in.
     GroupedQueryAttention,
     /// An unsupported `rope_scaling` or `rope_parameters` type removed.
     UnscaledRope,
@@ -405,25 +404,71 @@ pub enum PlainForm {
     FullRotary,
     /// An unsupported, conflicting or (dense) mixed-precision `quantization_config` removed.
     Bf16Weights,
-    /// Unknown or linear-attention `layer_types` removed (dense).
+    /// Unknown or linear-attention `layer_types` removed (dense): the attention block is a stand-in.
     FullAttention,
 }
 
 pub const PLAIN_FORMS: [PlainForm; 5] =
     [PlainForm::GroupedQueryAttention, PlainForm::UnscaledRope, PlainForm::FullRotary, PlainForm::Bf16Weights, PlainForm::FullAttention];
 
-/// The kernels that apply RoPE: dense, and Flash Next's QSA attention and indexer.
-const ROPE_KERNELS: [&str; 3] = ["rope_kv_append", "qsa_qk_norm_rope_kv_append", "qsa_index_prep"];
-/// Dense attention, decode and prefill (`v_nonfinite` scans V for prefill attention).
-const DENSE_ATTENTION: [&str; 4] = ["attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite"];
-/// Flash Next's QSA attention layers, indexer included.
-const QSA_ATTENTION: [&str; 4] = ["qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_index_select", "qsa_sparse_attention"];
-/// The q/k/v projections, decode GEMV and prefill GEMM (QSA has its own input projection).
-const QKV_PROJECTIONS: [&str; 3] = ["gemv_qkv_proj", "gemm_qkv_proj", "gemv_qsa_in_proj"];
-/// What MLA changes besides attention and the q/k/v projections: the dense RoPE-and-cache-append
-/// kernel. MLA rotates only a `qk_rope_head_dim` slice and caches a compressed latent, so its own
-/// kernel differs from the GQA one (the QSA ones are already attention kernels).
-const MLA_ROPE_CACHE: [&str; 1] = ["rope_kv_append"];
+/// How a weight-reading kernel reads its weights, for [`Facets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weights {
+    /// No weights.
+    None,
+    /// A per-channel vector (a norm weight, a GDN gate parameter, a short convolution).
+    Vector,
+    /// A lookup table read by row (an embedding).
+    Table,
+    /// A weight matrix: a GEMV, a GEMM or an MoE expert kernel.
+    Matrix,
+}
+
+/// What a generated kernel is, for deciding which removal rules replace it ([`facets`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Facets {
+    /// Part of an attention layer: its q/k/v (or QSA input) projections, RoPE and KV-cache write,
+    /// the attention itself, and its output projection, decode and prefill.
+    pub attention_block: bool,
+    /// Applies RoPE.
+    pub applies_rope: bool,
+    pub weights: Weights,
+}
+
+/// The linear layers of an attention block, as planned (the manifest names them bare, or with a
+/// `gemv_` or `gemm_` prefix once generated).
+const ATTENTION_LINEARS: [&str; 8] = ["qkv_proj", "o_proj", "qsa_in_proj", "qsa_q_proj", "qsa_k_proj", "qsa_v_proj", "qsa_index_qk_proj", "qsa_o_proj"];
+/// The other linear layers.
+const OTHER_LINEARS: [&str; 19] = ["gate_up_proj", "down_proj", "lm_head", "router", "expert_gate_up", "expert_down", "shared_gate_up",
+    "shared_down", "hc_down_inject", "hc_down_final", "hc_up", "gdn_in_proj", "gdn_in_proj_qkv", "gdn_in_proj_z", "gdn_in_proj_a",
+    "gdn_in_proj_b", "gdn_out_proj", "ple_key_proj", "ple_value_proj"];
+/// The attention-block kernels that aren't linear layers: dense RoPE-and-cache-append, decode and
+/// prefill attention (`v_nonfinite` scans V for prefill), and Flash Next's QSA attention and indexer.
+const ATTENTION_KERNELS: [&str; 9] = ["rope_kv_append", "attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite",
+    "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_index_select", "qsa_sparse_attention"];
+const APPLIES_ROPE: [&str; 3] = ["rope_kv_append", "qsa_qk_norm_rope_kv_append", "qsa_index_prep"];
+
+/// Every kernel entry the generator can name, classified, or None for one this table doesn't know.
+/// A removal rule replaces an unclassified kernel ([`PlainForm::replaces`]), so a kernel added to
+/// the generator counts as a stand-in until someone classifies it here; a host test fails until then.
+pub fn facets(entry: &str) -> Option<Facets> {
+    let linear = entry.strip_prefix("gemv_").or_else(|| entry.strip_prefix("gemm_")).unwrap_or(entry);
+    let weights = match entry {
+        _ if ATTENTION_LINEARS.contains(&linear) || OTHER_LINEARS.contains(&linear) => Weights::Matrix,
+        "moe_router" | "moe_gate_up" | "moe_down" | "moe_mixed_gate_up" | "moe_mixed_down" | "shared_expert_gate" => Weights::Matrix,
+        "embed_gather" | "ple_ngram_gather" => Weights::Table,
+        "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "gdn_recurrence" | "gdn_conv1d" | "gdn_gated_norm" | "ple_conv_norm_apply" => Weights::Vector,
+        "rope_kv_append" | "attn_decode_split" | "attn_decode_combine" | "attn_prefill" | "v_nonfinite" | "qsa_index_select"
+        | "qsa_sparse_attention" | "residual_add" | "silu_mul" | "argmax_advance"
+        | "sample_temperature_partials" | "sample_temperature_advance" | "moe_route_topk" | "moe_combine" => Weights::None,
+        _ => return None,
+    };
+    Some(Facets {
+        attention_block: ATTENTION_LINEARS.contains(&linear) || ATTENTION_KERNELS.contains(&entry),
+        applies_rope: APPLIES_ROPE.contains(&entry),
+        weights,
+    })
+}
 
 impl PlainForm {
     /// The plain form for a rejected record at `key` (its path without `text_config.`), or None
@@ -451,35 +496,58 @@ impl PlainForm {
         }
     }
 
-    /// The kernels this plain form replaces, by name, or None for [`PlainForm::Bf16Weights`],
-    /// which replaces every weight GEMV and GEMM, the MoE kernels included, whatever their names.
-    pub fn named(self) -> Option<Vec<&'static str>> {
-        match self {
-            PlainForm::UnscaledRope => Some(ROPE_KERNELS.to_vec()),
-            PlainForm::FullRotary => Some(vec!["rope_kv_append"]),
-            PlainForm::GroupedQueryAttention => Some([&DENSE_ATTENTION[..], &QSA_ATTENTION, &QKV_PROJECTIONS, &MLA_ROPE_CACHE].concat()),
-            PlainForm::Bf16Weights => None,
-            PlainForm::FullAttention => Some(DENSE_ATTENTION.to_vec()),
-        }
-    }
-
-    /// Whether the generated kernel `entry` is one this plain form replaces: the model would run
-    /// its own kernel there.
+    /// Whether the generated kernel `entry` is one this plain form replaces, so the model would run
+    /// its own kernel there: the attention block for MLA and `layer_types`, the kernels that apply
+    /// RoPE for a rope rule, and every kernel reading a weight matrix or table for a quantization
+    /// rule (norm vectors stay: whether a quantization covers them is unknown, and checkpoints keep
+    /// them BF16). A kernel [`facets`] doesn't know is replaced under every rule.
     pub fn replaces(self, entry: &str) -> bool {
-        match self.named() {
-            Some(names) => names.contains(&entry),
-            None => entry.starts_with("gemv_") || entry.starts_with("gemm_") || entry.starts_with("moe_") || entry == "shared_expert_gate",
+        let Some(f) = facets(entry) else { return true };
+        match self {
+            PlainForm::GroupedQueryAttention | PlainForm::FullAttention => f.attention_block,
+            PlainForm::UnscaledRope | PlainForm::FullRotary => f.applies_rope,
+            PlainForm::Bf16Weights => matches!(f.weights, Weights::Matrix | Weights::Table),
         }
     }
 }
 
-/// The stand-in kernels of a partial plan ([`PlainForm`]), for telling stand-in `verify` rows
-/// from verified ones. Empty for a plain `verify` and for a partial plan that removed nothing.
+/// Unread keys whose effect on the kernels is known, with the kernels whose rows they may change.
+/// The plan ignores the key, so those kernels run without what it asks for. Any other unread key
+/// may change every row ([`StandIns::unknown`]).
+const UNREAD_EFFECTS: [(&str, &[&str]); 1] = [
+    // A tanh softcap on the logits (`cap * tanh(logits / cap)`): whatever produces or reads them.
+    ("final_logit_softcapping", &["gemv_lm_head", "argmax_advance", "sample_temperature_partials", "sample_temperature_advance"]),
+];
+
+/// The kernels an unread key at `path` (a [`Gap::path`]) may change, when its effect is known
+/// ([`UNREAD_EFFECTS`]), or None: then it may change any of them.
+pub fn unread_effect(path: &str) -> Option<&'static [&'static str]> {
+    let key = path.strip_prefix("text_config.").unwrap_or(path);
+    UNREAD_EFFECTS.iter().find(|(k, _)| *k == key).map(|(_, kernels)| *kernels)
+}
+
+/// Every kernel [`UNREAD_EFFECTS`] names, for checking the table against the generator.
+pub fn unread_effect_kernels() -> impl Iterator<Item = &'static str> {
+    UNREAD_EFFECTS.iter().flat_map(|(_, kernels)| kernels.iter().copied())
+}
+
+/// What a partial plan's `verify` rows check, apart from the model's own kernels:
+/// - the stand-in kernels ([`PlainForm`]): checked, but not the kernels the model runs;
+/// - the rows an unread key may change ([`StandIns::unknown`]): the model's own kernels, run
+///   without whatever the key asks for, so a pass says nothing certain about the model.
+///
+/// Neither counts as verified. Empty for a plain `verify`.
 #[derive(Debug, Default)]
 pub struct StandIns {
     entries: BTreeSet<String>,
     /// Whether any feature was removed, which makes every whole-step check a stand-in.
     removed: bool,
+    /// Whether the plan ignores any unread key, which may change every whole-step check.
+    unread: bool,
+    /// Whether an unread key's effect is unknown ([`unread_effect`] is None): it may change any row.
+    unread_anywhere: bool,
+    /// The kernels unread keys with a known effect may change.
+    unread_entries: BTreeSet<String>,
 }
 
 impl StandIns {
@@ -490,6 +558,16 @@ impl StandIns {
     }
 
     pub fn entries(&self) -> &BTreeSet<String> { &self.entries }
+
+    /// Whether `row` passing says nothing certain about the model because an unread key may change
+    /// what it checks: it is a whole-step check, it covers a kernel an unread key changes, or an
+    /// unread key's effect is unknown. A stand-in row ([`StandIns::row`]) is reported as a
+    /// stand-in instead.
+    pub fn unknown(&self, row: &crate::estimate::Row) -> bool {
+        self.unread && !self.row(row)
+            && (self.unread_anywhere || crate::estimate::STEP_CHECKS.contains(&row.kernel.as_str())
+                || row.covers.iter().any(|c| self.unread_entries.contains(c)))
+    }
 }
 
 impl AllowGaps {
@@ -516,6 +594,13 @@ impl AllowGaps {
         for g in &self.skipped {
             s.removed |= self.plain_form(g).is_some();
             s.entries.extend(self.stand_in_kernels(g, gen));
+            if g.kind == GapKind::Unread {
+                s.unread = true;
+                match unread_effect(&g.path) {
+                    Some(kernels) => s.unread_entries.extend(kernels.iter().map(|k| k.to_string())),
+                    None => s.unread_anywhere = true,
+                }
+            }
         }
         s
     }
@@ -531,9 +616,12 @@ impl AllowGaps {
 
     /// The skipped gaps as the work they leave for this model, one line each after `verify`'s
     /// table: a removed feature with what was planned in its place and its stand-in kernels, an
-    /// unread key whose effect on the kernels nobody knows yet, an unknown family nothing has
-    /// checked the planner against. Text from the config is escaped as in [`AllowGaps::lines`].
+    /// unread key with the kernels it may change (or that nobody knows them yet), an unknown
+    /// family nothing has checked the planner against. Text from the config is escaped as in
+    /// [`AllowGaps::lines`].
     pub fn work_lines(&self, gen: &crate::codegen::Generated) -> Vec<String> {
+        // A stand-in row reads `stand-in` even when an unread key may also change it.
+        let stand_ins = self.stand_ins(gen);
         self.skipped.iter().map(|g| {
             let path = if g.path.is_empty() { "(config)".to_string() } else { escape_control(&g.path) };
             let reason = escape_control(&g.reason);
@@ -543,7 +631,26 @@ impl AllowGaps {
                     let kernels = if kernels.is_empty() { "none generated".to_string() } else { kernels.join(", ") };
                     format!("  {path}: {reason}; planned as {}; stand-in kernels: {kernels}", form.replaced_by())
                 }
-                (GapKind::Unread, None) => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it"),
+                (GapKind::Unread, None) => match unread_effect(&g.path) {
+                    Some(kernels) => {
+                        let generated = kernels.iter().copied().filter(|k| gen.kernels.iter().any(|x| x.status == "generated" && x.entry == *k));
+                        let (stand_in, unknown): (Vec<&str>, Vec<&str>) = generated.partition(|k| stand_ins.entries.contains(*k));
+                        let (mut unknown, mut stand_in) = (unknown, stand_in);
+                        if stand_ins.removed { stand_in.push("the step checks") } else { unknown.push("the step checks") }
+                        let list = |v: &[&str]| match v {
+                            [] => String::new(),
+                            [one] => one.to_string(),
+                            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+                        };
+                        match (unknown.is_empty(), stand_in.is_empty()) {
+                            (false, true) => format!("  {path}: {reason}; it may change {}, so their rows read unknown", list(&unknown)),
+                            (false, false) => format!("  {path}: {reason}; it may change {}, so their rows read unknown, and {}, whose rows read stand-in", list(&unknown), list(&stand_in)),
+                            _ => format!("  {path}: {reason}; it may change only {}, whose rows read stand-in", list(&stand_in)),
+                        }
+                    }
+                    None if stand_ins.removed => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it, so every row that is not a stand-in reads unknown"),
+                    None => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it, so every row reads unknown"),
+                },
                 _ => format!("  {path}: {reason}"),
             }
         }).collect()

@@ -76,6 +76,10 @@ pub struct VerifyRecord {
     /// True when the row checks a kernel `verify --allow-gaps` planned in place of the model's own
     /// ([`crate::gaps::PlainForm`]): it passing verifies nothing about the model.
     pub stand_in: bool,
+    /// True when the row checks the model's own kernels but an unread key the plan ignores may
+    /// change what they compute ([`crate::gaps::StandIns::unknown`]): a pass says nothing certain
+    /// about the model, so it is not counted in `verified`.
+    pub behaviour_unknown: bool,
     pub us: Option<f64>,
     pub gbs: Option<f64>,
 }
@@ -89,10 +93,12 @@ pub struct VerifyReport {
     /// True when `verify --allow-gaps` planned around blocking gaps: the rows cover only the part
     /// of the config the planner can plan, so a pass is not a pass for the whole model.
     pub partial: bool,
-    /// Rows that passed and check the model's own kernels (not stand-ins).
+    /// Rows that passed and check the model's own kernels, with no unread key that may change them.
     pub verified: usize,
     /// Stand-in rows, passed or not; none are counted in `verified`.
     pub stand_ins: usize,
+    /// Rows whose behaviour an unread key may change, passed or not; none are counted in `verified`.
+    pub behaviour_unknown: usize,
     /// The blocking gaps the plan set aside, empty unless partial: the work still open for this model.
     pub skipped: Vec<SkippedGap>,
     pub tolerance: f64,
@@ -123,8 +129,8 @@ impl From<&crate::gaps::Gap> for SkippedGap {
 }
 
 /// The report for `verify`'s rows, with the same pass rule as its text output (`err < tol`), the
-/// rows that check `stand_ins`, and the blocking gaps `verify --allow-gaps` skipped (none for a
-/// plain `verify`, with no stand-ins).
+/// rows that check `stand_ins` or that an unread key may change, and the blocking gaps
+/// `verify --allow-gaps` skipped (none for a plain `verify`, with neither).
 pub fn verify_report(rows: &[Row], tol: f64, env: Env, skipped: Vec<SkippedGap>, stand_ins: &crate::gaps::StandIns) -> VerifyReport {
     let rows: Vec<VerifyRecord> = rows.iter().map(|r| VerifyRecord {
         kernel: r.kernel.clone(),
@@ -133,14 +139,16 @@ pub fn verify_report(rows: &[Row], tol: f64, env: Env, skipped: Vec<SkippedGap>,
         tolerance: tol,
         passed: r.err < tol,
         stand_in: stand_ins.row(r),
+        behaviour_unknown: stand_ins.unknown(r),
         us: r.us,
         gbs: r.gbs,
     }).collect();
     VerifyReport {
         passed: rows.iter().all(|r| r.passed),
         partial: !skipped.is_empty(),
-        verified: rows.iter().filter(|r| r.passed && !r.stand_in).count(),
+        verified: rows.iter().filter(|r| r.passed && !r.stand_in && !r.behaviour_unknown).count(),
         stand_ins: rows.iter().filter(|r| r.stand_in).count(),
+        behaviour_unknown: rows.iter().filter(|r| r.behaviour_unknown).count(),
         skipped,
         tolerance: tol,
         rows,
@@ -150,7 +158,8 @@ pub fn verify_report(rows: &[Row], tol: f64, env: Env, skipped: Vec<SkippedGap>,
 
 /// The line `verify --allow-gaps` ends a partial result with.
 pub fn partial_summary(r: &VerifyReport) -> String {
-    format!("{} check(s) verified for this model, {} stand-in(s) not counted, {} gap(s) open", r.verified, r.stand_ins, r.skipped.len())
+    format!("{} check(s) verified for this model, {} stand-in(s) not counted, {} check(s) an unread key may change not counted, {} gap(s) open",
+        r.verified, r.stand_ins, r.behaviour_unknown, r.skipped.len())
 }
 
 /// One context length of the decode bench.

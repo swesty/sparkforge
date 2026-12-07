@@ -25,7 +25,7 @@ fn verify_rows_serialize_with_the_text_outputs_pass_rule() {
     let r = verify_report(&rows, TOL, Env::default(), vec![], &Default::default());
     let j = serde_json::to_value(&r).unwrap();
     assert_eq!(j["rows"][0], json!({
-        "kernel": "gemv_qkv", "case": "c", "worst_error": 3.8e-3, "tolerance": TOL, "passed": true, "stand_in": false, "us": 41.2, "gbs": 240.0,
+        "kernel": "gemv_qkv", "case": "c", "worst_error": 3.8e-3, "tolerance": TOL, "passed": true, "stand_in": false, "behaviour_unknown": false, "us": 41.2, "gbs": 240.0,
     }));
     // Untimed rows carry no time; an error equal to the tolerance fails, as `err < TOL` does.
     assert_eq!((j["rows"][1]["us"].clone(), j["rows"][1]["gbs"].clone()), (json!(null), json!(null)));
