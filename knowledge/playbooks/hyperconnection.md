@@ -180,10 +180,11 @@ predict a change's step gain, which still comes from paired 4K runs.
 | Down kernel without the combine and norm (PR #33 prototype) | about 1 µs saved; superseded by the 3.2 µs split in item 2 | measured: PR #33 |
 | One CTA per contiguous row (324 × 640), bare GEMV | 26.82 µs, 247 GB/s against the real kernel's 31.43 µs, 211 GB/s | measured: probes:SHA-916-decode-byte-budget/hcdown-shape/README.md |
 | One-row GEMV with each CTA computing all four streams' combine and norm itself, 320 / 640 / 1,024 threads | 30.08 / 30.32 / 37.46 µs; no better than a separate pre-pass with plain launches (30.01 µs). Unverified cause: each CTA re-reads about 80 KB from L2, 26 MB in all | measured: hcdown-shape README, follow-up |
-| Separate combine-and-norm pre-pass (4 CTAs, 1.27 µs alone), then the one-row GEMV launched with PDL | **28.15 µs, 236 GB/s**, 3.7 µs (12%) faster than the real kernel's 31.84 µs in the same runs; bit-identical `state_out` and `norm_out` | measured: hcdown-shape README, follow-up (`prologue.cu`); not built in sparkforge, not tried in the graph |
+| Separate combine-and-norm pre-pass (4 CTAs, 1.27 µs alone), then the one-row GEMV launched with PDL | **28.15 µs, 236 GB/s**, 3.7 µs (12%) faster than the real kernel's 31.84 µs in the same runs; bit-identical `state_out` and `norm_out` | measured: hcdown-shape README, follow-up (`prologue.cu`); against the old 41 × 4 kernel with plain launches. Built in sparkforge: see the pre-pass row below |
 | One-row HC down in sparkforge (combine and norm still fused, one CTA of 320 threads per row, no merge or counters) | isolated 31.1 → 29.1 µs, mixer 62.6 → 58.2 µs; 4K step unchanged; greedy tokens differ. **Merged in PR #90** (`1338fe6`) for simplicity, not speed | measured: probes:SHA-941-hc-down/README.md; code: `HC_DOWN`, `plan_gemv_hc` |
 | Same, with `__launch_bounds__(320, 3)` | 64 registers, 3 CTAs per SM; isolated unchanged (28.7, 29.3 µs; one 41.3 µs outlier), step unchanged | measured: probes:runs/2026-12-02-SHA-941-verify-one-row-3-per-sm, probes:SHA-941-hc-down/README.md |
 | Up kernel launch shape (SHA-941): (w) warp-local SiLU, no CTA barrier; (f) a warp's 4 rows flattened to 5 16-byte chunks per lane, 44 registers, 1.33 waves; (f2) as (f) with 2 outputs per warp, 160 CTAs, one wave | plain 30.01 / 29.99 / 31.08 µs against the real kernel's 29.90; PDL-chained 28.35 / 28.08 / 28.65 against 27.72 (236.4 GB/s). None faster; all outputs equal the real kernel's. The barrier, uneven lanes and wave tail are not where the time goes | measured: probes:SHA-941-hc-up/README.md (medians of five runs, emitted from main `df25795`) |
+| Pre-pass in sparkforge (SHA-941): `hc_down_prepass` (4 CTAs × 320, combine and norm, waits at entry), then a one-row down GEMV of 640 threads on the normalized streams, weights loaded before the wait; against main's fused one-row kernel, both PDL | Probe, PDL-chained: whole mixer −1.21 µs median (17 of 25 rounds), down-only no gain, 320-thread GEMV no gain. `verify --bench`, alternating with main, 3 pairs: `gemv_hc_down_inject pdl` 26.2–26.5 → 25.7–26.0 µs (−0.4 to −0.5 in every pair), `hc_mixer pdl` within spread; plain launches about 1 µs slower, plain mixer 61.4–62.0 µs against the 61.9 µs bar main meets. **4K step, 10 randomized pairs: NO GAIN**, mean d −0.022 ms (p(gain) 0.65), median bounds −0.229 to +0.192 ms. Not adopted | measured: probes:SHA-941-hc-prepass/README.md (patch `prepass-197f7f2.patch`), probes:runs/2026-12-07-SHA-941-verify-ab-\*, probes:runs/2026-12-07-SHA-941-prepass-\*-4096 |
 | PDL phase 1 (every kernel waits first) | within 0.3 ms of no PDL, opposite signs; no gain claimed | measured: probes:SHA-948-pdl/README.md |
 | PDL phase 2 (HC kernels load weight rows into registers before the wait) | HC up −1.33 ms, HC down −0.53 ms critical path; step −0.56 ms | measured: probes:SHA-948-pdl/README.md |
 
@@ -205,16 +206,12 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
 
 ## Open questions
 
-- **Does the pre-pass plus PDL design (28.15 µs in the prototype) shorten the MoE window in the graph?** The one-row
-  change did not, because the window's time did not move. PDL-chained, today's one-row `gemv_hc_down_inject` already
-  takes 25.8–26.0 µs against a 25.3 µs floor (see "Current best"), so a pre-pass can save at most about 0.7 µs per
-  launch in that view, about 0.07 ms over 96 launches per step if fully exposed (unverified arithmetic); the
-  prototype's 28.15 µs was measured against the old kernel with plain launches. Decision experiment: first run SHA-941's `moe_mixed_down`
-  prefetch test ([moe-grouped-gemv.md](moe-grouped-gemv.md), open questions), since the window's loss may be on the
-  MoE side; then build the pre-pass plus one-row GEMV and time the 4K PDL step against base runs interleaved in
-  the same session. Adopt only if the step gains by the paired rule in [../README.md](../README.md) ("Reading the
-  numbers"). Rank the `moe_mixed_down > gemv_hc_down_inject > gemv_hc_up` window too, to see where a gain or loss
-  lands; the window does not decide adoption, since a faster HC down can leave it unchanged while the step gains.
+- **Answered 2026-12-07: the pre-pass does not shorten the step.** Built and timed against main (see the pre-pass
+  row in "Tried"): 0.4–0.5 µs faster per `gemv_hc_down_inject` launch in isolation, PDL-chained, and no gain in the
+  4K step over 10 randomized pairs. At 96 launches the isolated saving bounds the step gain at about 0.05 ms, below
+  what paired step runs resolve here (their median bounds span −0.23 to +0.19 ms). Down-side work that is left: the
+  `moe_mixed_down` prefetch (SHA-1066), since the `moe_mixed_down > gemv_hc_down_inject > gemv_hc_up` window's loss
+  may sit on the MoE side.
 - **Fewer HC bytes?** The bytes are a larger lever than the excess over the floor. That excess is 1.08 ms on main
   without overlap (measured); under PDL no HC-only excess is measured, and the 0.29 ms charge is an attribution
   (see "The limit"). 4-bit weights with scales (4.5 bits per

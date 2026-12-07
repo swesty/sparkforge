@@ -156,7 +156,8 @@ Those six kernels make up 337 of the step's 525 launches. `moe_router` launches 
 23% occupancy. The hypothesis that one-row-per-CTA shapes recover the bandwidth held for
 `gemv_hc_down_inject` in isolation (211 → 247 GB/s), but there the fused combine and norm cost more than the
 shape did, so the design that tested best is a separate pre-pass plus a one-row GEMV launched with PDL
-(31.84 → 28.15 µs, SHA-941).
+(31.84 → 28.15 µs, SHA-941). Built against the later one-row kernel (PR #90) with PDL on, it gained 0.4–0.5 µs per
+launch in isolation but nothing in the 4K step over 10 randomized pairs, so it was not adopted (2026-12-07).
 
 **Levers still open, by ms at stake** (the first four overlap, so the numbers do not add):
 wave tails and PDL on the 337 short launches (4.05 ms over floor together), MoE gate/up and down (1.8 ms), HyperConnection
