@@ -251,6 +251,11 @@ def hub_closed():
     `USE_HUB_KERNELS=NO` (so transformers' lazy kernel lookups don't try). Some quantizers ask for
     Hub kernels whatever `use_kernels` says; with this, those requests fail instead. Restored after.
 
+    It also empties `TIKTOKEN_CACHE_DIR`. transformers reads a tiktoken vocabulary (Qwen4's
+    `tiktoken.model`) through tiktoken, which otherwise keeps a copy of every file it reads under a key
+    made from the file's path and, with no hash given, returns that copy the next time the path is
+    read; a checkpoint replaced at the same path would be tokenized with the old vocabulary.
+
     Overlapping runs in one process take turns: a second waits until the first has restored
     everything, so no run is ever inside with Hub access back on.
 
@@ -258,10 +263,10 @@ def hub_closed():
     the same process is offline too. The oracle is meant to run as its own process, as the CLI
     (`python -m sparkforge_harness oracle`) does; don't call it from a process doing other Hub work."""
     import huggingface_hub.constants as hub
-    names = ("HF_HUB_OFFLINE", "USE_HUB_KERNELS", "KERNELS_CACHE")
+    names = ("HF_HUB_OFFLINE", "USE_HUB_KERNELS", "KERNELS_CACHE", "TIKTOKEN_CACHE_DIR")
     with _HUB_GUARD, tempfile.TemporaryDirectory(prefix="sparkforge-oracle-no-kernels-") as empty:
         saved_env, saved_offline = {k: os.environ.get(k) for k in names}, hub.HF_HUB_OFFLINE
-        os.environ.update(HF_HUB_OFFLINE="1", USE_HUB_KERNELS="NO", KERNELS_CACHE=empty)
+        os.environ.update(HF_HUB_OFFLINE="1", USE_HUB_KERNELS="NO", KERNELS_CACHE=empty, TIKTOKEN_CACHE_DIR="")
         hub.HF_HUB_OFFLINE = True
         try:
             yield
@@ -272,6 +277,15 @@ def hub_closed():
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+
+def load_tokenizer(ckpt: Path):
+    """The checkpoint's tokenizer, built by transformers from the checkpoint's own files. Its code is
+    never run: an `auto_map` in tokenizer_config.json (Qwen4 points one at `tokenization_qwen4.py`) is
+    ignored with `trust_remote_code=False`, and a tiktoken vocabulary is converted by transformers
+    itself. Call it inside `hub_closed()`, which also turns off tiktoken's file cache."""
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False, local_files_only=True)
 
 
 def sha256_file(path: Path) -> str:
@@ -834,7 +848,7 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
 def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, cfg: dict, torch, transformers,
                 max_tokens: int, device: str, quant_kwargs: dict, quantization: dict | None,
                 timed: Path | None = None, layout: modelopt.Layout | None = None) -> dict:
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM
     check_held_out_path(held_out_prompts, out, judge_out)
     try:
         held_out = load_held_out(held_out_prompts)
@@ -854,7 +868,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
     try:
         so = staged["out"] = stage(out)
         sj = staged["judge"] = stage(judge_out)
-        tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False, local_files_only=True)
+        tok = load_tokenizer(ckpt)
         try:
             sets = tokenize_sets(tok, max_tokens, held_out)
         except PromptError as e:

@@ -181,3 +181,26 @@ def rewrite(ckpt: Path, change) -> Path:
     if index.exists():
         index.write_text(json.dumps({"metadata": {}, "weight_map": {k: f for f, ts in by_file.items() for k in ts}}))
     return ckpt
+
+
+def tiktoken_tokenizer(path: Path) -> Path:
+    """A tokenizer laid out like Qwen4's: a byte-level tiktoken vocabulary (`tiktoken.model`; the 256
+    bytes, then "ab", "abc" and " a") and no tokenizer.json, with `auto_map` naming a
+    `tokenization_qwen4.py` that raises if anything imports it. Ids: "ab abc" is [256, 32, 257]."""
+    import base64
+    path.mkdir(parents=True, exist_ok=True)
+    toks = [bytes([i]) for i in range(256)] + [b"ab", b"abc", b" a"]
+    (path / "tiktoken.model").write_text("".join(f"{base64.b64encode(t).decode()} {r}\n" for r, t in enumerate(toks)))
+    (path / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}))
+    (path / "tokenization_qwen4.py").write_text("raise RuntimeError('the checkpoint\\'s tokenizer code ran')\n")
+    n = len(toks)
+    (path / "tokenizer_config.json").write_text(json.dumps({
+        "tokenizer_class": "Qwen4Tokenizer",
+        "auto_map": {"AutoTokenizer": ["tokenization_qwen4.Qwen4Tokenizer", None]},
+        "eos_token": "<|im_end|>", "pad_token": "<|endoftext|>", "bos_token": None, "unk_token": None,
+        "add_bos_token": False,
+        "added_tokens_decoder": {str(n): {"content": "<|endoftext|>", "special": True},
+                                 str(n + 1): {"content": "<|im_end|>", "special": True}},
+        "pretokenize_regex": "\\s+(?!\\S)|\\s+|\\S+",
+    }))
+    return path

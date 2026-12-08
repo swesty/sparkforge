@@ -1352,3 +1352,29 @@ def test_a_timed_prefix_sharing_a_block_with_a_fixed_prompt_is_refused(tmp_path)
     timed_mod.seal(judge, run="r", kind="none", summary=None)
     with pytest.raises(OracleError, match="fixed prompt"):
         run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=judge)
+
+
+def test_a_tiktoken_vocabulary_loads_without_the_checkpoints_code_or_tiktokens_cache(tmp_path, monkeypatch):
+    """Qwen4 ships its vocabulary only as `tiktoken.model`, with `auto_map` pointing at its own
+    tokenizer code. The oracle's tokenizer is transformers' conversion of that file: the checkpoint's
+    code never runs, and a copy tiktoken cached earlier for the same path is not used."""
+    pytest.importorskip("transformers")
+    import base64
+    import hashlib
+    from qwen4_fixture import tiktoken_tokenizer
+    ckpt = tiktoken_tokenizer(tmp_path / "ckpt")
+    # A stale cache entry for this path, as an earlier checkpoint at the same path would have left:
+    # without "abc" and "ab", so "ab abc" would split into bytes.
+    cache = tmp_path / "tiktoken-cache"
+    cache.mkdir()
+    stale = "".join(f"{base64.b64encode(bytes([i])).decode()} {i}\n" for i in range(256))
+    for key in {str(ckpt / "tiktoken.model"), str((ckpt / "tiktoken.model").resolve())}:
+        (cache / hashlib.sha1(key.encode()).hexdigest()).write_text(stale)
+    before = sorted(p.name for p in cache.iterdir())
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
+    with oracle.hub_closed():
+        tok = oracle.load_tokenizer(ckpt)
+    assert tok("ab abc").input_ids == [256, 32, 257]
+    assert tok.eos_token_id == 260
+    assert sorted(p.name for p in cache.iterdir()) == before, "tiktoken wrote to its cache"
+    assert os.environ["TIKTOKEN_CACHE_DIR"] == str(cache)

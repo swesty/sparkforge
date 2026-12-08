@@ -9,6 +9,9 @@ dependencies = [
     "accelerate>=1.0",
     "numpy>=1.26",
     "safetensors>=0.4",
+    # transformers converts a checkpoint that ships only a tiktoken vocabulary (tiktoken.model, as
+    # Qwen4 does) into its own tokenizer with this package, without running the checkpoint's code.
+    "tiktoken>=0.9",
     "torch>=2.4",
     "transformers>=4.56",
 ]

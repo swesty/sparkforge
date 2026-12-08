@@ -106,6 +106,13 @@ The oracle SHALL compute the reference with HF transformers' own PyTorch modules
 - **WHEN** a second oracle run in the same process starts while the first is still loading or running
 - **THEN** the second waits until the first has finished and restored the Hub settings, so neither runs with the Hub reachable
 
+### Requirement: The oracle runs no tokenizer code from the checkpoint
+The oracle's tokenizer SHALL be built by transformers from the checkpoint's own files. Tokenizer code the checkpoint ships SHALL NOT run, so an `auto_map` in `tokenizer_config.json` (Qwen4 has one) is ignored, not refused. A tiktoken vocabulary SHALL be read from the checkpoint each time, never from tiktoken's file cache.
+
+#### Scenario: Tokenizer shipped as a tiktoken vocabulary
+- **WHEN** a checkpoint's tokenizer is only a `tiktoken.model` vocabulary, with an `auto_map` naming the checkpoint's tokenizer code, and tiktoken's cache holds a different vocabulary for the same path
+- **THEN** the oracle tokenizes with the checkpoint's vocabulary, the checkpoint's tokenizer code never runs, and nothing is written to tiktoken's cache
+
 ### Requirement: Quantized checkpoints load through plain modules
 
 A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mxfp4`) SHALL load with that option, as BF16 plain modules. A `modelopt` checkpoint SHALL load only when its `model_type` is one whose ModelOpt layout the harness checks (`qwen4_moe`), and only if its safetensors headers show, before anything loads, that every layer its `quantized_layers` declares has its weight and every scale its format needs (NVFP4: the block, global and input scales; MXFP8: the E8M0 block scale; per-tensor FP8: every row shard and the scale; and the KV-cache scale of each key and value projection when a quantized KV cache is declared), and that no other tensor is stored in a quantized dtype or named as a scale. It SHALL then load as BF16 plain modules dequantized by the harness, except that a per-tensor FP8 embedding table SHALL stay FP8 and be dequantized row by row on lookup, which gives the same values as the dequantized BF16 table. Input and KV-cache scales SHALL NOT be applied, as a BF16 reference quantizes neither activations nor the KV cache. Every other `quant_method`, resolved as transformers resolves it, SHALL be refused before loading, naming it, including `modelopt` for a `model_type` with no layout check. So SHALL a checkpoint that declares none but stores tensors in a quantized dtype. The manifest SHALL record the `quant_method` and how the weights loaded.
