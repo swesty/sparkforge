@@ -90,8 +90,8 @@ That day the Llama `lm_head` read 236–239 GB/s instead of 242–251, so the eq
 Since then (SHA-941, in progress): in isolation a one-row-per-CTA GEMV reaches 247 GB/s against the real kernel's 211, but the
 fused combine and norm cost 3.2 µs of the real kernel's 31.4 µs; a separate pre-pass plus a PDL-launched GEMV measured 28.15 µs.
 Built in sparkforge on 2026-12-07 against today's one-row kernel (PR #90), both under PDL, the pre-pass was 0.4–0.5 µs faster per
-down launch in isolation, and 10 randomized 4K step pairs detected no gain (median paired difference bounded at
-−0.23 to +0.19 ms), so it was not adopted (`knowledge/playbooks/hyperconnection.md`, "Tried, and what happened").
+down launch in isolation, and 10 randomized 4K step pairs detected no gain (median paired difference at least
+−0.229 and at most +0.192 ms, one-sided 98.9% sign-test bounds), so it was not adopted (`knowledge/playbooks/hyperconnection.md`, "Tried, and what happened").
 
 ### MoE layer, Flash Next
 
