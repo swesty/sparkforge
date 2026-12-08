@@ -279,6 +279,27 @@ def hub_closed():
                     os.environ[k] = v
 
 
+@contextlib.contextmanager
+def sequential_load():
+    """Has transformers read each checkpoint tensor onto the device only when the parameter it belongs
+    to is built (`HF_DEACTIVATE_ASYNC_LOAD=1`, restored after). By default transformers 5 hands every
+    tensor to a thread pool that copies it to the device as fast as it can read, while the main
+    thread builds the parameters one at a time. Where a parameter is built from several tensors
+    (Qwen4 stacks 256 experts into one), the copies not yet used pile up beside the parameters already
+    built, so the load needs up to twice the model's memory: on spark-5 it took a GB10 from 118 GiB
+    available to under 2 GiB with Qwen4-35B-A3B's 70 GB not all loaded. A reference doesn't need a
+    fast load. Process-wide, like `hub_closed()`, inside which it runs."""
+    saved = os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")
+    os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("HF_DEACTIVATE_ASYNC_LOAD", None)
+        else:
+            os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = saved
+
+
 def load_tokenizer(ckpt: Path):
     """The checkpoint's tokenizer, built by transformers from the checkpoint's own files. Its code is
     never run: an `auto_map` in tokenizer_config.json (Qwen4 points one at `tokenization_qwen4.py`) is
@@ -907,7 +928,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             # local directory, so the oracle never needs the network and fetches nothing. Quantizers that
             # ask for Hub kernels regardless fail inside hub_closed(); quant_kwargs dequantizes those
             # that can (quantization_plan).
-            with modelopt.fp8_tables(layout) if layout is not None else contextlib.nullcontext():
+            with sequential_load(), modelopt.fp8_tables(layout) if layout is not None else contextlib.nullcontext():
                 model, info = AutoModelForCausalLM.from_pretrained(
                     source, config=approved_config(load_cfg, transformers), dtype=torch.bfloat16, use_safetensors=True,
                     trust_remote_code=False, attn_implementation="sdpa", device_map=device, use_kernels=False,

@@ -1378,3 +1378,23 @@ def test_a_tiktoken_vocabulary_loads_without_the_checkpoints_code_or_tiktokens_c
     assert tok.eos_token_id == 260
     assert sorted(p.name for p in cache.iterdir()) == before, "tiktoken wrote to its cache"
     assert os.environ["TIKTOKEN_CACHE_DIR"] == str(cache)
+
+
+def test_the_model_loads_one_tensor_at_a_time(tmp_path, monkeypatch):
+    """transformers materializes checkpoint tensors through `spawn_materialize`; with a thread pool it
+    copies every tensor to the device ahead of the parameter being built, which doubled Qwen4's
+    expert weights on spark-5. The oracle's load passes no thread pool, and the setting is undone
+    afterwards."""
+    pytest.importorskip("torch")
+    import transformers.core_model_loading as loading
+    real, pools = loading.spawn_materialize, []
+
+    def spy(thread_pool, *a, **k):
+        pools.append(thread_pool)
+        return real(thread_pool, *a, **k)
+    monkeypatch.setattr(loading, "spawn_materialize", spy)
+    monkeypatch.delenv("HF_DEACTIVATE_ASYNC_LOAD", raising=False)
+    model = tiny_llama(tmp_path)
+    run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert pools and all(p is None for p in pools), f"{sum(p is not None for p in pools)} of {len(pools)} via a pool"
+    assert "HF_DEACTIVATE_ASYNC_LOAD" not in os.environ
