@@ -92,10 +92,11 @@ FORMAT = "sparkforge-oracle/1"
 MODES = {"fixed": (0o755, 0o644), "held_out": (0o700, 0o600)}
 
 
-# `from_pretrained(dtype=...)` arrived in transformers 4.56; before it the keyword reached the model
-# constructor and failed. pyproject.toml declares the same minimum; this check covers an interpreter
-# given by $SPARKFORGE_PYTHON, which runs against whatever that host installed.
-MIN_TRANSFORMERS = (4, 56)
+# transformers 5.26 is the first release with `qwen4_moe`, the rehearsal model's architecture, and the
+# version the lock pins (`from_pretrained(dtype=...)`, which the oracle also relies on, arrived in 4.56).
+# pyproject.toml declares the same minimum; this check covers an interpreter given by
+# $SPARKFORGE_PYTHON, which runs against whatever that host installed.
+MIN_TRANSFORMERS = (5, 26)
 
 
 class OracleError(Exception):
@@ -965,7 +966,10 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
                 modelopt.fill_tables(model, ckpt, layout)
             except modelopt.ModelOptError as e:
                 raise OracleError(f"modelopt checkpoint {ckpt}: {e}; so no reference is available") from e
-            shutil.rmtree(staged.pop("dequantized"))  # the model holds its weights now; free the disk early
+            # The model holds its weights now; free the disk early. Registered until the deletion
+            # succeeds, so a failed one is retried by the cleanup below.
+            shutil.rmtree(staged["dequantized"])
+            del staged["dequantized"]
         model.eval()
         for _ in range(OVERLAP_RETRIES + 1):
             if gpu_on:

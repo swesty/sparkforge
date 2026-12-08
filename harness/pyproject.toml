@@ -14,7 +14,8 @@ dependencies = [
     # Qwen4 does) into its own tokenizer with this package, without running the checkpoint's code.
     "tiktoken>=0.9",
     "torch>=2.4",
-    "transformers>=4.56",
+    # 5.26 is the first release with `qwen4_moe` (oracle.MIN_TRANSFORMERS, which must match).
+    "transformers>=5.26",
 ]
 
 [dependency-groups]

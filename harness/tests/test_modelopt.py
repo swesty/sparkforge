@@ -4,6 +4,7 @@ checkpoint missing any scale is refused before anything loads (spec `model-onboa
 checkpoints load through plain modules")."""
 import json
 import math
+import re
 from pathlib import Path
 
 import pytest
@@ -180,6 +181,112 @@ def test_too_little_disk_for_the_dequantized_copy_publishes_nothing(qwen4, tmp_p
     with pytest.raises(OracleError, match=r"dequantized copy needs about .* GB free"):
         run_oracle(quant, tmp_path / "out", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
     assert loads == [] and not (tmp_path / "out").exists() and no_staging_left(tmp_path)
+
+
+def refused_before_loading(quant, tmp_path, monkeypatch, pattern):
+    loads = model_loads(monkeypatch)
+    with pytest.raises(OracleError, match=rf"refused before loading: .*{pattern}"):
+        run_oracle(quant, tmp_path / "out", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == [] and not (tmp_path / "out").exists() and no_staging_left(tmp_path)
+
+
+TABLE = f"{L}.1.ple.ple_embedding.ngram_embedding"
+
+
+@pytest.mark.parametrize("other,why", [
+    ("zzz.layers.1.ple.ple_embedding.ngram_embedding", "isn't at model\\.language_model\\.layers\\.<i>"),
+    (f"{L}.01.ple.ple_embedding.ngram_embedding", "isn't at model\\.language_model\\.layers\\.<i>"),
+    (f"{L}.0.ple.ple_embedding.ngram_embedding", "is on layer 0, which has no n-gram embedding"),
+], ids=["other-prefix", "leading-zero", "no-ple-layer"])
+def test_a_second_fp8_table_declaration_is_refused_before_it_can_stand_in_for_the_real_one(
+        qwen4, tmp_path, monkeypatch, other, why):
+    """A complete, same-shaped FP8 table with different values, declared beside the real one."""
+    quant, _ = qwen4
+
+    def add(ts):
+        for i in range(4):
+            ts[f"{other}.shard_{i}.weight"] = (ts[f"{TABLE}.shard_{i}.weight"].float() * -1).to(torch.float8_e4m3fn)
+        ts[f"{other}.weight_scale"] = ts[f"{TABLE}.weight_scale"].clone()
+    rewrite(quant, add)
+    cfg = json.loads((quant / "config.json").read_text())
+    cfg["quantization_config"]["quantized_layers"][other] = {"quant_algo": "FP8"}
+    (quant / "config.json").write_text(json.dumps(cfg))
+    refused_before_loading(quant, tmp_path, monkeypatch, rf"FP8 table {re.escape(other)} {why}")
+
+
+def own_shard(quant: Path, name: str) -> Path:
+    """Moves one tensor into a safetensors file of its own, keeping the index in step."""
+    from safetensors.torch import load_file, save_file
+    index = json.loads((quant / modelopt.INDEX).read_text())
+    src = quant / index["weight_map"][name]
+    ts = load_file(str(src))
+    t = ts.pop(name)
+    save_file(ts, str(src), metadata={"format": "pt"})
+    dest = quant / "model-extra.safetensors"
+    save_file({name: t}, str(dest), metadata={"format": "pt"})
+    index["weight_map"][name] = dest.name
+    (quant / modelopt.INDEX).write_text(json.dumps(index))
+    return dest
+
+
+def test_a_shard_truncated_after_its_header_is_refused_naming_the_tensor(qwen4, tmp_path, monkeypatch):
+    """An input scale is never opened by the conversion (it isn't applied), so only the header check
+    can notice that its data is gone."""
+    quant, _ = qwen4
+    name = f"{L}.0.mlp.experts.0.gate_proj.input_scale"
+    f = own_shard(quant, name)
+    raw = f.read_bytes()
+    f.write_bytes(raw[:8 + int.from_bytes(raw[:8], "little")])
+    refused_before_loading(quant, tmp_path, monkeypatch, rf"{re.escape(name)}'s data .* runs past .*truncated")
+
+
+def test_an_oversized_header_length_is_refused_without_reading_the_payload(qwen4, tmp_path, monkeypatch):
+    quant, _ = qwen4
+    f = quant / "model-00001-of-00002.safetensors"
+    raw = bytearray(f.read_bytes())
+    raw[:8] = (5 * 10 ** 9).to_bytes(8, "little")
+    f.write_bytes(bytes(raw))
+    # Refused on the declared length alone: reading it would have pulled the payload in first.
+    refused_before_loading(quant, tmp_path, monkeypatch, rf"{f.name} declares a header of 5000000000 bytes")
+
+
+def test_an_unindexed_backup_cannot_supply_a_scale_missing_from_its_indexed_shard(qwen4, tmp_path, monkeypatch):
+    """The index still puts the scale in its shard; an older copy sits in a file the index doesn't name."""
+    from safetensors.torch import load_file, save_file
+    quant, _ = qwen4
+    name = f"{L}.0.linear_attn.out_proj.weight_scale"
+    shard = json.loads((quant / modelopt.INDEX).read_text())["weight_map"][name]
+    ts = load_file(str(quant / shard))
+    stale = ts.pop(name) - 1
+    save_file(ts, str(quant / shard), metadata={"format": "pt"})
+    save_file({name: stale}, str(quant / "backup.safetensors"), metadata={"format": "pt"})
+    refused_before_loading(quant, tmp_path, monkeypatch,
+                           rf"puts tensors in files that don't hold them: {re.escape(name)} \({shard}\)")
+
+
+def test_a_tensor_the_index_does_not_list_is_refused(qwen4, tmp_path, monkeypatch):
+    quant, _ = qwen4
+    name = f"{L}.3.self_attn.k_proj.k_scale"
+    index = json.loads((quant / modelopt.INDEX).read_text())
+    del index["weight_map"][name]
+    (quant / modelopt.INDEX).write_text(json.dumps(index))
+    refused_before_loading(quant, tmp_path, monkeypatch, rf"{re.escape(name)} is stored in .*doesn't list it")
+
+
+def test_a_failed_deletion_of_the_dequantized_copy_is_retried_by_the_cleanup(qwen4, tmp_path, monkeypatch):
+    import shutil
+    quant, _ = qwen4
+    real, failed = shutil.rmtree, []
+
+    def flaky(path, *a, **k):  # the dequantized copy is the staging directory holding an index
+        if not failed and (Path(path) / modelopt.INDEX).exists():
+            failed.append(Path(path))
+            raise OSError("injected: the deletion failed")
+        return real(path, *a, **k)
+    monkeypatch.setattr(oracle.shutil, "rmtree", flaky)
+    with pytest.raises(OSError, match="injected"):
+        run_oracle(quant, tmp_path / "out", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert failed and not failed[0].exists() and no_staging_left(tmp_path)
 
 
 # --- the dequantizers against values computed in float64 from the format definitions ---------------

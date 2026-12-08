@@ -40,6 +40,7 @@ from __future__ import annotations
 import contextlib
 import importlib
 import json
+import math
 import re
 import shutil
 import threading
@@ -54,6 +55,14 @@ QUANTIZED_STORAGE = {"F8_E4M3", "F8_E5M2", "F8_E8M0", "F6_E2M3", "F6_E3M2", "F4"
 SCALE_NAME = re.compile(r"(^|\.)(weight_scale|weight_scale_2|weight_scale_inv|input_scale|k_scale|v_scale|"
                         r"pre_quant_scale|\w*_amax)$")
 SCALAR_SHAPES = ([], [1])
+INDEX = "model.safetensors.index.json"
+# safetensors' own limit on a header's length: a longer declared length is a damaged file, and
+# reading it would pull tensor data into memory before the JSON parse failed.
+MAX_HEADER_BYTES = 100_000_000
+DTYPE_BYTES = {"F64": 8, "I64": 8, "U64": 8, "F32": 4, "I32": 4, "U32": 4, "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
+               "I8": 1, "U8": 1, "BOOL": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1}
+# Where qwen4_moe keeps its n-gram tables: exactly this path, one per PLE layer.
+TABLE_PATH = re.compile(r"model\.language_model\.layers\.(0|[1-9][0-9]*)\.ple\.ple_embedding\.ngram_embedding")
 CHUNK_BYTES = 1 << 30  # the BF16 copy is written in files of about this size, so no file is held whole
 
 
@@ -120,20 +129,87 @@ class Layout:
         }
 
 
-def read_headers(ckpt: Path) -> tuple[dict, dict]:
-    """Every tensor's header entry and file across the checkpoint's safetensors files, read without
-    the data. A tensor stored in two files is refused: which copy loads would be up to the loader."""
-    header, files = {}, {}
-    for f in sorted(ckpt.glob("*.safetensors")):
-        with f.open("rb") as fh:
-            n = int.from_bytes(fh.read(8), "little")
+def checkpoint_files(ckpt: Path) -> tuple[list, dict | None]:
+    """The safetensors files transformers loads, and the index's weight map: the files the index
+    names when there is one, else `model.safetensors`. Another safetensors file in the directory
+    (a backup, a leftover from an interrupted update) is never loaded, so it is never read here."""
+    index = ckpt / INDEX
+    if not index.is_file():
+        if (ckpt / "model.safetensors").is_file():
+            return ["model.safetensors"], None
+        raise ModelOptError(f"{ckpt} has neither {INDEX} nor model.safetensors")
+    try:
+        weight_map = json.loads(index.read_text())["weight_map"]
+    except (ValueError, KeyError, TypeError) as e:
+        raise ModelOptError(f"{INDEX} has no readable weight_map ({type(e).__name__}: {e})") from e
+    if not isinstance(weight_map, dict) or not weight_map or not all(
+            isinstance(f, str) and f and Path(f).name == f for f in weight_map.values()):
+        raise ModelOptError(f"{INDEX}'s weight_map must map each tensor to a file name in {ckpt}")
+    for f in set(weight_map.values()):
+        if not (ckpt / f).is_file():
+            raise ModelOptError(f"{INDEX} puts tensors in {f}, which isn't in {ckpt}")
+    return sorted(set(weight_map.values())), weight_map
+
+
+def _read_header(path: Path) -> dict:
+    """One file's header, refused unless it fits the file and every tensor's data lies inside the
+    file with the size its dtype and shape give: a tensor the conversion never opens (an input or
+    KV-cache scale) is otherwise never checked by safetensors itself."""
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        raw = fh.read(8)
+        n = int.from_bytes(raw, "little") if len(raw) == 8 else None
+        if n is None or n > MAX_HEADER_BYTES or 8 + n > size:
+            raise ModelOptError(f"{path.name} declares a header of {n} bytes in a file of {size} bytes (safetensors "
+                                f"allows at most {MAX_HEADER_BYTES}), so it is damaged")
+        try:
             h = json.loads(fh.read(n))
-        for k, v in h.items():
+        except ValueError as e:
+            raise ModelOptError(f"{path.name}'s header isn't JSON ({e})") from e
+    if not isinstance(h, dict):
+        raise ModelOptError(f"{path.name}'s header isn't a JSON object")
+    data = size - 8 - n
+    for k, v in h.items():
+        if k == "__metadata__":
+            continue
+        offsets, shape = (v.get("data_offsets"), v.get("shape")) if isinstance(v, dict) else (None, None)
+        if not (isinstance(offsets, list) and len(offsets) == 2 and all(isinstance(x, int) for x in offsets)
+                and isinstance(shape, list) and all(isinstance(x, int) and x >= 0 for x in shape)):
+            raise ModelOptError(f"{k} in {path.name} has no valid shape and data_offsets")
+        begin, end = offsets
+        if not 0 <= begin <= end <= data:
+            raise ModelOptError(f"{k}'s data (bytes {begin} to {end}) runs past the {data} bytes of data in "
+                                f"{path.name}, so the file is truncated or damaged")
+        width = DTYPE_BYTES.get(v.get("dtype"))
+        if width is not None and end - begin != math.prod(shape) * width:
+            raise ModelOptError(f"{k} in {path.name} is {v['dtype']} {shape}, {math.prod(shape) * width} bytes, but its "
+                                f"data spans {end - begin}")
+    return h
+
+
+def read_headers(ckpt: Path) -> tuple[dict, dict]:
+    """Every tensor's header entry and file across the files transformers loads (`checkpoint_files`),
+    read without the data. Refuses a damaged file (`_read_header`), a tensor stored in two files
+    (which copy loads would be up to the loader), and any disagreement between the index and the
+    files: a tensor the index puts in a file that doesn't hold it, or one a file holds that the index
+    puts elsewhere or doesn't list."""
+    names, weight_map = checkpoint_files(ckpt)
+    header, files = {}, {}
+    for name in names:
+        for k, v in _read_header(ckpt / name).items():
             if k == "__metadata__":
                 continue
             if k in files:
-                raise ModelOptError(f"{k} is stored in both {files[k]} and {f.name}")
-            header[k], files[k] = v, f.name
+                raise ModelOptError(f"{k} is stored in both {files[k]} and {name}")
+            if weight_map is not None and weight_map.get(k) != name:
+                raise ModelOptError(f"{k} is stored in {name}, but {INDEX} "
+                                    + (f"puts it in {weight_map[k]}" if k in weight_map else "doesn't list it"))
+            header[k], files[k] = v, name
+    if weight_map is not None:
+        missing = sorted(k for k in weight_map if k not in files)
+        if missing:
+            raise ModelOptError(f"{INDEX} puts tensors in files that don't hold them: "
+                                + _names([f"{k} ({weight_map[k]})" for k in missing]))
     return header, files
 
 
@@ -227,6 +303,15 @@ def _qwen4_moe(cfg: dict, layers: dict, header: dict, kv: bool) -> tuple[list, l
         elif algo == "MXFP8":
             linears.append(_mxfp8(header, name, group or 32, kv))
         elif algo == "FP8" and name.endswith(".ngram_embedding"):
+            # By exact path, so no second declaration can resolve to the same embedding and stand in
+            # for its table; and only on a layer that has an n-gram embedding.
+            m = TABLE_PATH.fullmatch(name)
+            if m is None:
+                raise ModelOptError(f"FP8 table {name} isn't at model.language_model.layers.<i>.ple.ple_embedding."
+                                    f"ngram_embedding, the only place qwen4_moe has an n-gram table")
+            if int(m.group(1)) + 1 not in (text.get("ple_layer_ids") or []):
+                raise ModelOptError(f"FP8 table {name} is on layer {m.group(1)}, which has no n-gram embedding "
+                                    f"(text_config.ple_layer_ids is {text.get('ple_layer_ids')!r})")
             if not isinstance(parts, int) or parts < 1:
                 raise ModelOptError(f"text_config.split_ngram_parts is {parts!r}, so {name} can't be checked")
             tables.append(_fp8_table(header, name, parts))
@@ -416,7 +501,6 @@ def _table_class():
 
 
 _PATCH_LOCK = threading.Lock()
-_TABLE_MODULE = re.compile(r"layers\.(\d+)\.ple\.ple_embedding\.ngram_embedding$")
 
 
 @contextlib.contextmanager
@@ -459,9 +543,12 @@ def fill_tables(model, ckpt: Path, layout: Layout) -> None:
             want[i] = ple.ple_embedding.ngram_embedding
     have = {}
     for t in layout.tables:
-        m = _TABLE_MODULE.search(t.name)
+        m = TABLE_PATH.fullmatch(t.name)
         if m is None or int(m.group(1)) not in want:
             raise ModelOptError(f"FP8 table {t.name} matches no n-gram embedding in {type(model).__name__}")
+        if int(m.group(1)) in have:
+            raise ModelOptError(f"FP8 tables {have[int(m.group(1))].name} and {t.name} are both for layer "
+                                f"{m.group(1)}'s n-gram embedding")
         have[int(m.group(1))] = t
     if set(have) != set(want):
         raise ModelOptError(f"n-gram embeddings of layers {sorted(set(want) - set(have))} have no FP8 table")

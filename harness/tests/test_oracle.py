@@ -749,13 +749,13 @@ def test_a_nan_in_the_floor_run_publishes_nothing(tmp_path, monkeypatch):
     assert no_staging_left(tmp_path)
 
 
-@pytest.mark.parametrize("version,ok", [("4.46.3", False), ("4.55.4", False), ("4.56.0", True),
-                                        ("4.57.0.dev0", True), ("5.25.0", True)])
-def test_transformers_older_than_the_dtype_keyword_is_refused(version, ok):
+@pytest.mark.parametrize("version,ok", [("4.56.0", False), ("5.25.0", False), ("5.25.9", False), ("5.26.0", True),
+                                        ("5.27.0.dev0", True), ("6.0.0", True)])
+def test_transformers_older_than_qwen4_moe_is_refused(version, ok):
     if ok:
         check_transformers(version)
     else:
-        with pytest.raises(OracleError, match="older than the oracle's minimum 4.56"):
+        with pytest.raises(OracleError, match="older than the oracle's minimum 5.26"):
             check_transformers(version)
 
 
