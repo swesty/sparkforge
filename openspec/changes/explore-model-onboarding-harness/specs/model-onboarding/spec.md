@@ -54,6 +54,10 @@ Before the first agent starts, the oracle SHALL load the checkpoint in HF transf
 - **WHEN** the oracle finishes for a model
 - **THEN** the run directory holds per-layer activations and logits for both prompt sets, the timed-position references for each bench context, and a manifest of their checksums
 
+#### Scenario: Model with several residual streams
+- **WHEN** the model carries several residual streams, as Qwen4's hyper-connections do
+- **THEN** each layer boundary, the last block's output included, holds every stream side by side, boundary 0 holds the embeddings repeated once per stream, and the state recorded beside the boundaries as the input to the output head is the streams' mixed state
+
 #### Scenario: Architecture HF transformers can't load
 - **WHEN** HF transformers can't load the checkpoint
 - **THEN** the run stops before any agent starts and the report says no reference was available
@@ -92,7 +96,7 @@ The oracle SHALL load weights from safetensors only. A checkpoint that needs rem
 
 ### Requirement: The oracle downloads no kernels
 
-The oracle SHALL compute the reference with HF transformers' own PyTorch modules and SHALL fetch nothing from the network while it loads or runs the checkpoint. It SHALL turn Hub kernel substitution off, load the checkpoint and tokenizer from local files only, and keep the Hugging Face Hub offline with an empty kernel cache throughout. A Hub kernel request SHALL fail and stop the run with no reference. As those settings are process-wide, the oracle SHALL run as its own process.
+The oracle SHALL compute the reference with HF transformers' own PyTorch modules, apart from the FP8 table lookup in "Quantized checkpoints load through plain modules", and SHALL fetch nothing from the network while it loads or runs the checkpoint. It SHALL turn Hub kernel substitution off, load the checkpoint and tokenizer from local files only, and keep the Hugging Face Hub offline with an empty kernel cache throughout. A Hub kernel request SHALL fail and stop the run with no reference. As those settings are process-wide, the oracle SHALL run as its own process.
 
 #### Scenario: A loader asks for a Hub kernel
 - **WHEN** a code path in the load or a forward pass asks for a Hub kernel
@@ -102,9 +106,16 @@ The oracle SHALL compute the reference with HF transformers' own PyTorch modules
 - **WHEN** a second oracle run in the same process starts while the first is still loading or running
 - **THEN** the second waits until the first has finished and restored the Hub settings, so neither runs with the Hub reachable
 
+### Requirement: The oracle runs no tokenizer code from the checkpoint
+The oracle's tokenizer SHALL be built by transformers from the checkpoint's own files. Tokenizer code the checkpoint ships SHALL NOT run, so an `auto_map` in `tokenizer_config.json` (Qwen4 has one) is ignored, not refused. A tiktoken vocabulary SHALL be read from the checkpoint each time, never from tiktoken's file cache.
+
+#### Scenario: Tokenizer shipped as a tiktoken vocabulary
+- **WHEN** a checkpoint's tokenizer is only a `tiktoken.model` vocabulary, with an `auto_map` naming the checkpoint's tokenizer code, and tiktoken's cache holds a different vocabulary for the same path
+- **THEN** the oracle tokenizes with the checkpoint's vocabulary, the checkpoint's tokenizer code never runs, and nothing is written to tiktoken's cache
+
 ### Requirement: Quantized checkpoints load through plain modules
 
-A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mxfp4`) SHALL load with that option, as BF16 plain modules. Every other `quant_method`, resolved as transformers resolves it, SHALL be refused before loading, naming it, including one with no transformers quantizer, such as `modelopt`. So SHALL a checkpoint that declares none but stores tensors in a quantized dtype. The manifest SHALL record the `quant_method` and how the weights loaded.
+A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mxfp4`) SHALL load with that option, as BF16 plain modules. A `modelopt` checkpoint SHALL load only when its `model_type` is one whose ModelOpt layout the harness checks (`qwen4_moe`), and only if its safetensors headers show, before anything loads, that every layer its `quantized_layers` declares has its weight and every scale its format needs (NVFP4: the block, global and input scales; MXFP8: the E8M0 block scale; per-tensor FP8: every row shard and the scale; and the KV-cache scale of each key and value projection when a quantized KV cache is declared), and that no other tensor is stored in a quantized dtype or named as a scale. It SHALL then load as BF16 plain modules dequantized by the harness, except that a per-tensor FP8 embedding table SHALL stay FP8 and be dequantized row by row on lookup, which gives the same values as the dequantized BF16 table. Input and KV-cache scales SHALL NOT be applied, as a BF16 reference quantizes neither activations nor the KV cache. Every other `quant_method`, resolved as transformers resolves it, SHALL be refused before loading, naming it, including `modelopt` for a `model_type` with no layout check. So SHALL a checkpoint that declares none but stores tensors in a quantized dtype. The manifest SHALL record the `quant_method` and how the weights loaded.
 
 #### Scenario: Block FP8 checkpoint
 - **WHEN** the checkpoint's `quant_method` is `fp8`
@@ -118,9 +129,17 @@ A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mx
 - **WHEN** the checkpoint declares `quant_method` `bitsandbytes` with `load_in_4bit`
 - **THEN** the run stops before the oracle loads anything, naming `bitsandbytes_4bit`
 
-#### Scenario: ModelOpt checkpoint
-- **WHEN** the checkpoint's `quant_method` is `modelopt`, as Inkling 2 Mini's is
-- **THEN** the run stops before the oracle loads anything, naming `modelopt`, because nothing yet checks that the model's own conversion reads every scale
+#### Scenario: ModelOpt checkpoint with a checked layout
+- **WHEN** the checkpoint is Qwen4-35B-A3B in ModelOpt's mixed precision (NVFP4 experts, MXFP8 projections, the n-gram table as per-tensor FP8) with every scale present
+- **THEN** the oracle publishes a reference from weights equal, bit for bit, to the checkpoint's BF16-dequantized values, the n-gram table stays FP8 and its lookups return the dequantized table's values, and the manifest records `modelopt` and the input and KV-cache scales it did not apply
+
+#### Scenario: ModelOpt checkpoint missing a scale
+- **WHEN** that checkpoint lacks one NVFP4, MXFP8 or FP8 table scale, or holds a quantized or scale tensor outside its declared layers
+- **THEN** the run stops before the oracle loads anything, naming the tensor
+
+#### Scenario: ModelOpt checkpoint without a layout check
+- **WHEN** the checkpoint's `quant_method` is `modelopt` and its `model_type` has no ModelOpt layout check
+- **THEN** the run stops before the oracle loads anything, naming `modelopt`, because nothing would check that the model's own conversion reads every scale
 
 #### Scenario: Quantized weights with no declaration
 - **WHEN** the checkpoint declares no `quantization_config` but stores weights as `F8_E4M3`
