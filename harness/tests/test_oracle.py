@@ -1382,9 +1382,8 @@ def test_a_tiktoken_vocabulary_loads_without_the_checkpoints_code_or_tiktokens_c
 
 def test_the_model_loads_one_tensor_at_a_time(tmp_path, monkeypatch):
     """transformers materializes checkpoint tensors through `spawn_materialize`; with a thread pool it
-    copies every tensor to the device ahead of the parameter being built, which doubled Qwen4's
-    expert weights on spark-5. The oracle's load passes no thread pool, and the setting is undone
-    afterwards."""
+    reads tensors ahead of the parameters being built, which raised the peak memory of a Qwen4 load on
+    spark-5. The oracle's load passes no thread pool, and the setting is undone afterwards."""
     pytest.importorskip("torch")
     import transformers.core_model_loading as loading
     real, pools = loading.spawn_materialize, []
@@ -1398,3 +1397,21 @@ def test_the_model_loads_one_tensor_at_a_time(tmp_path, monkeypatch):
     run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
     assert pools and all(p is None for p in pools), f"{sum(p is not None for p in pools)} of {len(pools)} via a pool"
     assert "HF_DEACTIVATE_ASYNC_LOAD" not in os.environ
+
+
+def test_the_checkpoint_is_read_with_pread_not_mmap(tmp_path, monkeypatch):
+    """transformers opens each shard through `modeling_utils.safe_open`, by default as a private
+    mapping kept open for the whole load, which on a GB10 held Qwen4's checkpoint twice. Every shard
+    the oracle's load opens uses the `pread` backend, and transformers' own function is back after."""
+    pytest.importorskip("torch")
+    import transformers.modeling_utils as mu
+    real, backends = mu.safe_open, []
+
+    def spy(*a, **k):
+        backends.append(k.get("backend"))
+        return real(*a, **k)
+    monkeypatch.setattr(mu, "safe_open", spy)
+    model = tiny_llama(tmp_path)
+    run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert backends and set(backends) == {"pread"}, backends
+    assert mu.safe_open is spy

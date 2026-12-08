@@ -283,11 +283,10 @@ def hub_closed():
 def sequential_load():
     """Has transformers read each checkpoint tensor onto the device only when the parameter it belongs
     to is built (`HF_DEACTIVATE_ASYNC_LOAD=1`, restored after). By default transformers 5 hands every
-    tensor to a thread pool that copies it to the device as fast as it can read, while the main
-    thread builds the parameters one at a time. Where a parameter is built from several tensors
-    (Qwen4 stacks 256 experts into one), the copies not yet used pile up beside the parameters already
-    built, so the load needs up to twice the model's memory: on spark-5 it took a GB10 from 118 GiB
-    available to under 2 GiB with Qwen4-35B-A3B's 70 GB not all loaded. A reference doesn't need a
+    tensor to a 4-thread pool that reads it and copies it to the device ahead of the main thread,
+    which builds the parameters one at a time, so the tensors read ahead wait in memory. On spark-5,
+    loading a 2-layer cut of Qwen4-35B-A3B (5.06 GiB of parameters) with `pread_shards()`, available
+    memory fell by at most 7.9 GiB this way against 9.1 GiB with the pool. A reference doesn't need a
     fast load. Process-wide, like `hub_closed()`, inside which it runs."""
     saved = os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")
     os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
@@ -298,6 +297,29 @@ def sequential_load():
             os.environ.pop("HF_DEACTIVATE_ASYNC_LOAD", None)
         else:
             os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = saved
+
+
+@contextlib.contextmanager
+def pread_shards():
+    """Has transformers read the safetensors shards with safetensors' `pread` backend instead of
+    `mmap` (restored after). transformers maps every shard privately and keeps them all open until
+    the load ends. On a GB10, copying a tensor from such a mapping to the GPU leaves its pages as
+    private (anonymous) copies, so the whole checkpoint is held a second time in the memory CPU and
+    GPU share: two loads of Qwen4-35B-A3B's 70 GB that way were stopped by a memory guard at under
+    2 GiB available. On spark-5's 2-layer cut of that model (5.06 GiB of parameters) the process's
+    anonymous memory peaked at 5.5 GiB with `mmap` and 1.4 GiB with `pread`. transformers already
+    reads with `pread` on Windows and Apple MPS. Process-wide; runs inside `hub_closed()`."""
+    import transformers.modeling_utils as mu
+    real = mu.safe_open
+
+    def pread_open(*a, **k):
+        k["backend"] = "pread"
+        return real(*a, **k)
+    mu.safe_open = pread_open
+    try:
+        yield
+    finally:
+        mu.safe_open = real
 
 
 def load_tokenizer(ckpt: Path):
@@ -928,7 +950,8 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             # local directory, so the oracle never needs the network and fetches nothing. Quantizers that
             # ask for Hub kernels regardless fail inside hub_closed(); quant_kwargs dequantizes those
             # that can (quantization_plan).
-            with sequential_load(), modelopt.fp8_tables(layout) if layout is not None else contextlib.nullcontext():
+            with sequential_load(), pread_shards(), \
+                    modelopt.fp8_tables(layout) if layout is not None else contextlib.nullcontext():
                 model, info = AutoModelForCausalLM.from_pretrained(
                     source, config=approved_config(load_cfg, transformers), dtype=torch.bfloat16, use_safetensors=True,
                     trust_remote_code=False, attn_implementation="sdpa", device_map=device, use_kernels=False,
