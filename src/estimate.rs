@@ -12,7 +12,14 @@ pub struct Row {
     pub err: f64,
     pub us: Option<f64>,
     pub gbs: Option<f64>,
+    /// The generated kernel entries this row checks: the one it is named for, or a shared row's
+    /// kernels ([`Rows::case`]). A whole-step row ([`STEP_CHECKS`]) runs every kernel of the step;
+    /// it lists only its own label. `verify --allow-gaps` marks a row as a stand-in from these.
+    pub covers: Vec<String>,
 }
+
+/// The rows of `verify`'s whole-step checks, which run every kernel of a decode or prefill step.
+pub const STEP_CHECKS: [&str; 2] = ["decode step", "prefill step"];
 
 /// A kernel entry and the function the engine loaded for it, found together by [`Bound::find`].
 /// [`Rows::launch`] hands the launch closure this function and records this entry, so a launch is
@@ -90,6 +97,11 @@ impl Rows {
         self.rows.borrow_mut().push(row);
     }
 
+    /// The error of the last row pushed for `kernel`, if any.
+    pub fn err(&self, kernel: &str) -> Option<f64> {
+        self.rows.borrow().iter().rev().find(|r| r.kernel == kernel).map(|r| r.err)
+    }
+
     /// Runs `launch` with `k`'s function and, if it returns Ok, records `k`'s entry as launched in
     /// the open case. Returns `launch`'s result unchanged. The launch counts only for the case that
     /// was open when it started and is still open when it returns: a launch outside any case, or
@@ -142,7 +154,7 @@ impl Rows {
                 } else {
                     format!("the {} row ({}) was not pushed: no recorded launch of {}", row.kernel, row.case, missing.join(", "))
                 };
-                self.push(Row { kernel: name.into(), case, err: f64::INFINITY, us: None, gbs: None });
+                self.push(Row { kernel: name.into(), case, err: f64::INFINITY, us: None, gbs: None, covers: vec![name.into()] });
             }
             return false;
         }
@@ -193,7 +205,8 @@ impl Case<'_> {
         self.pushed = true;
         let launched = std::mem::take(&mut *self.rows.launched.borrow_mut());
         let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
-        self.rows.push_shared(&names, &launched, Row { kernel: self.kernel.clone(), case, err, us, gbs })
+        let covers = self.names.clone();
+        self.rows.push_shared(&names, &launched, Row { kernel: self.kernel.clone(), case, err, us, gbs, covers })
     }
 }
 
@@ -202,7 +215,7 @@ impl Drop for Case<'_> {
         self.rows.open.set(false);
         if !self.pushed {
             let case = format!("the {} case ({}) ended without its row", self.kernel, self.case);
-            let failing = self.names.iter().map(|n| Row { kernel: n.clone(), case: case.clone(), err: f64::INFINITY, us: None, gbs: None });
+            let failing = self.names.iter().map(|n| Row { kernel: n.clone(), case: case.clone(), err: f64::INFINITY, us: None, gbs: None, covers: vec![n.clone()] });
             self.rows.abandoned.borrow_mut().extend(failing);
         }
     }
@@ -294,7 +307,21 @@ pub fn max_err_scaled(gpu: &[f32], r: &[f64]) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bound, Rows};
+    use super::{Bound, Row, Rows};
+
+    /// `err` gives the last row pushed for a kernel, so a timing-only row can carry that kernel's
+    /// measured error (codex-review on PR #114), and nothing for a kernel with no row.
+    #[test]
+    fn err_is_the_last_row_for_the_kernel() {
+        let rows = Rows::default();
+        let row = |kernel: &str, err: f64| Row { kernel: kernel.into(), case: String::new(), err, us: None, gbs: None, covers: vec![kernel.into()] };
+        rows.push(row("gemv_hc_up", 1e-3));
+        rows.push(row("gemv_hc_down_inject", 2e-3));
+        rows.push(row("gemv_hc_up", 0.5));
+        assert_eq!(rows.err("gemv_hc_up"), Some(0.5));
+        assert_eq!(rows.err("gemv_hc_down_inject"), Some(2e-3));
+        assert_eq!(rows.err("gemv_hc_down_final"), None);
+    }
 
     /// A launch outside any case records nothing, so the launch record holds no entries for the
     /// next case to clear (codex-review fp:f5afdb6ebe39). A launch inside a case still records.

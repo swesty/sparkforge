@@ -320,7 +320,7 @@ fn the_token_estimate_counts_a_grouped_expert_gemv_once_per_layer() {
     let us = [("rmsnorm", 1.0), ("gemv_qkv_proj", 10.0), ("rope_kv_append", 2.0), ("attn_decode (split+combine)", 20.0),
         ("gemv_o_proj", 8.0), ("gemv_router", 3.0), ("gemv_expert_gate_up", 30.0), ("silu_mul", 0.5), ("gemv_expert_down", 15.0),
         ("gemv_lm_head", 600.0)];
-    let rows: Vec<Row> = us.iter().map(|&(k, t)| Row { kernel: k.into(), case: String::new(), err: 0.0, us: Some(t), gbs: None }).collect();
+    let rows: Vec<Row> = us.iter().map(|&(k, t)| Row { kernel: k.into(), case: String::new(), err: 0.0, us: Some(t), gbs: None, covers: vec![] }).collect();
     // NVFP4: the expert GEMVs are grouped (8 slots in one launch): once per layer; SiLU 8 times.
     let layer = 2.0 + 10.0 + 2.0 + 20.0 + 8.0 + 3.0 + 30.0 + 8.0 * 0.5 + 15.0;
     assert_eq!(token_estimate_us(&qwen3_nvfp4(), &rows), Some(48.0 * layer + 1.0 + 600.0));
@@ -345,7 +345,7 @@ fn the_token_estimate_counts_the_shared_expert_activation() {
     let us = [("rmsnorm", 1.0), ("gemv_qkv_proj", 10.0), ("rope_kv_append", 2.0), ("attn_decode (split+combine)", 20.0),
         ("gemv_o_proj", 8.0), ("gemv_router", 3.0), ("gemv_expert_gate_up", 30.0), ("silu_mul", 0.5), ("gemv_expert_down", 15.0),
         ("gemv_shared_gate_up", 40.0), ("gemv_shared_down", 20.0), ("gemv_lm_head", 600.0)];
-    let rows = |skip: &str| us.iter().filter(|(k, _)| *k != skip).map(|&(k, t)| Row { kernel: k.into(), case: String::new(), err: 0.0, us: Some(t), gbs: None }).collect::<Vec<_>>();
+    let rows = |skip: &str| us.iter().filter(|(k, _)| *k != skip).map(|&(k, t)| Row { kernel: k.into(), case: String::new(), err: 0.0, us: Some(t), gbs: None, covers: vec![] }).collect::<Vec<_>>();
     // BF16 experts: 8 launches each, routed SiLU 8 times, plus the shared GEMVs and their SiLU.
     let layer = 2.0 + 10.0 + 2.0 + 20.0 + 8.0 + 3.0 + 8.0 * (30.0 + 0.5 + 15.0) + 40.0 + 0.5 + 20.0;
     assert_eq!(token_estimate_us(&p, &rows("")), Some(48.0 * layer + 1.0 + 600.0));
@@ -419,7 +419,7 @@ fn the_prefill_estimate_sums_layers_of_gemms_and_attention_and_one_lm_head() {
     use sparkforge::estimate::{prefill_estimate_us, Row};
     let p = load("configs/llama-3.1-8b.json");
     let us = [("gemm_qkv_proj", 1500.0), ("gemm_o_proj", 1000.0), ("gemm_gate_up_proj", 6700.0), ("gemm_down_proj", 3700.0), ("gemv_lm_head", 4400.0)];
-    let row = |k: &str, case: &str, t: Option<f64>| Row { kernel: k.into(), case: case.into(), err: 0.0, us: t, gbs: None };
+    let row = |k: &str, case: &str, t: Option<f64>| Row { kernel: k.into(), case: case.into(), err: 0.0, us: t, gbs: None, covers: vec![] };
     // attn_prefill rows at several lengths: only the planned one (2048 from position 0) counts.
     let attn = || vec![row("attn_prefill", "128 rows from position 0, 128 sampled", None), row("attn_prefill", "2048 rows from position 0, 59 sampled, 50.0 TFLOP/s", Some(900.0)),
         row("attn_prefill", "8192 rows from position 0, 59 sampled, 60.0 TFLOP/s", Some(12000.0))];
@@ -455,7 +455,7 @@ fn the_prefill_estimate_counts_a_shared_experts_gemms() {
     p.model.moe.as_mut().unwrap().shared_experts = 1;
     let experts = p.model.moe.as_ref().unwrap().num_experts as f64;
     let mut us = vec![("gemm_qkv_proj", 600.0), ("gemm_o_proj", 500.0), ("gemm_router", 40.0), ("gemm_expert_gate_up", 25.0), ("gemm_expert_down", 16.0), ("gemv_lm_head", 4000.0), ("attn_prefill", 700.0)];
-    let row = |&(k, t): &(&str, f64)| Row { kernel: k.into(), case: if k == "attn_prefill" { "2048 rows from position 0, 59 sampled".into() } else { String::new() }, err: 0.0, us: Some(t), gbs: None };
+    let row = |&(k, t): &(&str, f64)| Row { kernel: k.into(), case: if k == "attn_prefill" { "2048 rows from position 0, 59 sampled".into() } else { String::new() }, err: 0.0, us: Some(t), gbs: None, covers: vec![] };
     let e = prefill_estimate_us(&p, &us.iter().map(row).collect::<Vec<_>>()).unwrap_err();
     assert!(e.contains("gemm_shared_gate_up"), "{e}");
     us.extend([("gemm_shared_gate_up", 30.0), ("gemm_shared_down", 20.0)]);
@@ -539,8 +539,8 @@ fn a_short_moe_prompt_charges_only_the_experts_it_can_reach() {
     let us = [("gemm_qkv_proj", 6.0), ("gemm_o_proj", 5.0), ("gemm_router", 4.0), ("gemm_expert_gate_up", 3.0), ("gemm_expert_down", 2.0), ("gemv_lm_head", 400.0)];
     let est = |tokens: u32| {
         let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096 });
-        let attn = Row { kernel: "attn_prefill".into(), case: format!("{tokens} rows from position 0, {tokens} sampled"), err: 0.0, us: Some(1.0), gbs: None };
-        let rows: Vec<Row> = us.iter().map(|&(k, t)| Row { kernel: k.into(), case: String::new(), err: 0.0, us: Some(t), gbs: None }).chain([attn]).collect();
+        let attn = Row { kernel: "attn_prefill".into(), case: format!("{tokens} rows from position 0, {tokens} sampled"), err: 0.0, us: Some(1.0), gbs: None, covers: vec![] };
+        let rows: Vec<Row> = us.iter().map(|&(k, t)| Row { kernel: k.into(), case: String::new(), err: 0.0, us: Some(t), gbs: None, covers: vec![] }).chain([attn]).collect();
         prefill_estimate_us(&p, &rows).unwrap()
     };
     let layer = |experts: f64| 6.0 + 1.0 + 5.0 + 4.0 + experts * (3.0 + 2.0);
@@ -743,7 +743,7 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     // Llama run whose `silu_mul` check pushed no row, whose `rmsnorm` function was never loaded, and
     // whose decode attention pushed no split+combine row (codex-review fp:e4a0ebea05f1) gets one
     // failing row for each of those four kernels, in manifest order.
-    let row = |kernel: &str| sparkforge::estimate::Row { kernel: kernel.into(), case: "ok".into(), err: 0.0, us: None, gbs: None };
+    let row = |kernel: &str| sparkforge::estimate::Row { kernel: kernel.into(), case: "ok".into(), err: 0.0, us: None, gbs: None, covers: vec![] };
     let skip = ["silu_mul", "rmsnorm", "attn_decode_split", "attn_decode_combine"];
     // The fixture needs all four in the manifest, generated: a renamed entry would otherwise drop
     // its expected row along with its name (codex-review fp:6e2ad19ed5fe).
@@ -969,7 +969,7 @@ fn kernels_are_bound_to_the_plan_they_were_generated_for() {
 fn a_timed_moe_layer_replaces_the_per_expert_kernels_in_the_token_estimate() {
     use sparkforge::estimate::{token_estimate_us, Row};
     let p = load("configs/qwen3-30b-a3b.json");
-    let row = |k: &str, t: f64| Row { kernel: k.into(), case: String::new(), err: 0.0, us: Some(t), gbs: None };
+    let row = |k: &str, t: f64| Row { kernel: k.into(), case: String::new(), err: 0.0, us: Some(t), gbs: None, covers: vec![] };
     let base = vec![row("rmsnorm", 1.0), row("gemv_qkv_proj", 10.0), row("rope_kv_append", 1.0), row("attn_decode (split+combine)", 20.0), row("gemv_o_proj", 8.0),
         row("gemv_router", 5.0), row("gemv_expert_gate_up", 27.0), row("silu_mul", 2.0), row("gemv_expert_down", 14.0), row("gemv_lm_head", 600.0)];
     let attn = 2.0 + 10.0 + 1.0 + 20.0 + 8.0;

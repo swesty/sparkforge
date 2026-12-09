@@ -151,6 +151,30 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   may be anything an unread key holds). A gap with no plain form, such as zero KV heads or a missing hybrid field, still stops it. It exits
   non-zero on any failing check. Plain `verify` still fails on the first gap.
 
+  A kernel planned in place of the model's own is a *stand-in*. Every kernel the generator names is classified
+  (`gaps::facets`): MLA and non-full `layer_types` replace the whole attention block (the q/k/v or QSA input
+  projections, RoPE and the KV-cache write, attention, and the output projection, decode and prefill); a rope rule
+  replaces the kernels that apply RoPE; an unsupported quantization replaces every kernel that reads a weight matrix
+  or an embedding table (norm vectors stay, since checkpoints keep them BF16). A kernel the table doesn't know is a
+  stand-in under every rule, and a host test fails until it is classified; another perturbs what each removed
+  feature governs and checks that every kernel that changes is a stand-in. Whenever a feature was removed, the
+  decode and prefill step checks run stand-ins too. Their rows read `stand-in` instead of `yes` (`NO (stand-in)`
+  when they fail, which still fails the run) and carry `stand_in: true` in `--json`; none counts as verified. So a
+  partial pass covers only the kernels the model really runs.
+
+  An unread key removes nothing, but the plan ignores whatever it asks for, so a row it may change checks the
+  model's own kernel without it. Such a row reads `unknown` (`NO (unknown)` when it fails, which still fails the
+  run), carries `behaviour_unknown: true` in `--json`, and is not counted as verified either. Any unread key may
+  change the decode and prefill step checks. A key whose effect is known changes only its kernels
+  (`final_logit_softcapping`: the kernels that produce or read the logits); any other unread key may change every
+  row, so none is verified. A row that is a stand-in reads `stand-in`.
+
+  After the table, "Not implemented for this model yet" lists each skipped gap as the work it leaves: a removed
+  feature with what was planned in its place and its stand-in kernels, an unread key with the rows it marks
+  unknown, or a family nothing has checked the planner's math against. A last line counts the verified checks, the
+  stand-ins, the checks an unread key may change and the open gaps. `--json` gives `verified`, `stand_ins` and
+  `behaviour_unknown`, and each skipped record adds `replaced_by` and `stand_in_kernels`.
+
 ## Roadmap
 
 Tracked in the Linear project "sparkforge"; the umbrella issue is SHA-914 (beat vLLM, SGLang and DGPP on Flash Next

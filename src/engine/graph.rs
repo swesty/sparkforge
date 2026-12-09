@@ -44,7 +44,7 @@ unsafe fn capture_frontier(stream: &CudaStream) -> Result<(CUgraph, Vec<CUgraphN
 /// launch builder has no attributes): the next kernel's CTAs may be scheduled once every CTA of the
 /// previous one has called `griddepcontrol.launch_dependents` or exited, and its
 /// `griddepcontrol.wait` returns once the previous kernel has completed and its writes are visible.
-unsafe fn programmatic_edge(stream: &CudaStream) -> Result<()> {
+pub(crate) unsafe fn programmatic_edge(stream: &CudaStream) -> Result<()> {
     let (_, frontier) = capture_frontier(stream)?;
     let [mut node] = frontier[..] else {
         anyhow::bail!("a programmatic edge needs one captured predecessor, found {}", frontier.len());
@@ -67,7 +67,7 @@ unsafe fn programmatic_edge(stream: &CudaStream) -> Result<()> {
 }
 
 /// Programmatic edges in the graph being captured on `stream`.
-unsafe fn programmatic_edges(stream: &CudaStream) -> Result<usize> {
+pub(crate) unsafe fn programmatic_edges(stream: &CudaStream) -> Result<usize> {
     let (graph, _) = capture_frontier(stream)?;
     let mut n = 0usize;
     sys::cuGraphGetEdges_v2(graph, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), &mut n).result()?;
@@ -76,6 +76,14 @@ unsafe fn programmatic_edges(stream: &CudaStream) -> Result<usize> {
     sys::cuGraphGetEdges_v2(graph, from.as_mut_ptr(), to.as_mut_ptr(), data.as_mut_ptr(), &mut n).result()?;
     let programmatic = CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u8;
     Ok(data[..n].iter().filter(|edge| edge.type_ == programmatic).count())
+}
+
+/// Nodes in the graph being captured on `stream`.
+pub(crate) unsafe fn captured_nodes(stream: &CudaStream) -> Result<usize> {
+    let (graph, _) = capture_frontier(stream)?;
+    let mut n = 0usize;
+    sys::cuGraphGetNodes(graph, ptr::null_mut(), &mut n).result()?;
+    Ok(n)
 }
 
 /// Owns the device buffers for every captured pointer and borrows the loaded CUDA module.

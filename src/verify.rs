@@ -71,6 +71,67 @@ fn time_us(s: &Arc<CudaStream>, iters: u32, mut f: impl FnMut(u32) -> Result<()>
     Ok(a.elapsed_ms(&b)? as f64 * 1e3 / iters as f64)
 }
 
+/// Iterations for a [`time_us_pdl`] graph over `copies` rotated weight copies: at least 30, in whole
+/// rotations, so each replay ends on the last copy and the next starts on the first. A partial
+/// rotation would leave the next replay's first copies in L2 from the one before.
+fn pdl_iters(copies: usize) -> u32 {
+    (30usize.max(copies).div_ceil(copies.max(1)) * copies.max(1)) as u32
+}
+
+/// The launches of one [`time_us_pdl`] graph, issued in order on its capture stream.
+struct Chain<'a> {
+    s: &'a Arc<CudaStream>,
+    launches: usize,
+}
+
+impl<'a> Chain<'a> {
+    /// A launch of `f` on the capture stream, behind a programmatic edge from the launch before it
+    /// (none for the first): the edge `DecodeGraph::capture` records with PDL.
+    fn launch<'f>(&mut self, f: &'f CudaFunction) -> Result<cudarc::driver::LaunchArgs<'f>> where 'a: 'f {
+        if self.launches > 0 {
+            unsafe { crate::engine::graph::programmatic_edge(self.s)? };
+        }
+        self.launches += 1;
+        Ok(self.s.launch_builder(f))
+    }
+}
+
+/// Times `iters` iterations the way the decode graph runs them with PDL: `f(i, chain)` issues
+/// iteration `i`'s launches through `chain`, all `iters` are captured into one graph with every
+/// launch after the first behind a programmatic edge, and the graph is replayed once untimed and
+/// once timed. Each kernel launched must wait for its predecessor (`Generated::pdl`), as the decode
+/// graph requires before it adds an edge. The buffers come from `e`'s default stream, which cannot
+/// be captured, so the graph runs on a stream of its own after that stream is drained.
+fn time_us_pdl(e: &Engine, iters: u32, mut f: impl for<'a> FnMut(u32, &mut Chain<'a>) -> Result<()>) -> Result<f64> {
+    use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
+    e.stream().synchronize()?;
+    let s = e.ctx().new_stream()?;
+    s.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+    let mut chain = Chain { s: &s, launches: 0 };
+    let counted = (0..iters).try_for_each(|i| f(i, &mut chain))
+        .and_then(|()| unsafe { Ok((crate::engine::graph::captured_nodes(&s)?, crate::engine::graph::programmatic_edges(&s)?)) });
+    let launches = chain.launches;
+    let finished = s.end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+    let (nodes, edges) = counted?;
+    anyhow::ensure!(nodes == launches && edges + 1 == launches,
+        "PDL timing graph has {nodes} nodes and {edges} programmatic edges for {launches} chained launches");
+    let g = finished?.context("PDL timing graph recorded nothing")?;
+    let timed = (|| -> Result<f64> {
+        g.launch()?;
+        let a = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+        g.launch()?;
+        let b = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
+        b.synchronize()?;
+        Ok(a.elapsed_ms(&b)? as f64 * 1e3 / iters as f64)
+    })();
+    // The caller frees the buffers on its own stream once this returns, so every submitted replay
+    // must finish first, whichever step above failed.
+    let drained = s.synchronize();
+    let us = timed?;
+    drained?;
+    Ok(us)
+}
+
 /// Evicts L2 by writing `bytes` of zeros over a scratch buffer on `s` (`alloc_zeros`, a memset on
 /// the stream), freed in stream order. False, with nothing written, when the driver has no memory
 /// for the buffer (out of memory is not a sticky error, so the context stays usable); any other
@@ -136,8 +197,14 @@ fn launched<T>(rows: &crate::estimate::Rows, k: &crate::estimate::Bound<'_, Cuda
 impl Ctx<'_> {
 
     fn push(&mut self, kernel: &str, case: String, err: f64, us: Option<f64>, bytes: f64) {
+        self.push_covering(kernel, &[kernel], case, err, us, bytes);
+    }
+
+    /// [`Ctx::push`] for a row that runs other kernels than the one it is named for (`covers`), so
+    /// `verify --allow-gaps` can tell whether it ran a stand-in.
+    fn push_covering(&mut self, kernel: &str, covers: &[&str], case: String, err: f64, us: Option<f64>, bytes: f64) {
         let gbs = us.map(|t| bytes / (t * 1e3));
-        self.rows.push(Row { kernel: kernel.into(), case, err, us, gbs });
+        self.rows.push(Row { kernel: kernel.into(), case, err, us, gbs, covers: covers.iter().map(|c| c.to_string()).collect() });
     }
 
     /// Ends a shared-row case with its row ([`crate::estimate::Case::push`]), with the launches
@@ -1408,8 +1475,13 @@ impl Ctx<'_> {
             case = format!("{h} outputs from {sn} x {l}");
         }
         let bytes = gp.n as usize * gp.k as usize * 2;
-        let us = if self.o.bench { Some(self.hc_time(hc, k, f, gp.n as usize, r, l)?) } else { None };
+        let (us, pdl) = if self.o.bench { let (t, c) = self.hc_time(hc, k, f, gp.n as usize, r, l)?; (Some(t), c) } else { (None, None) };
         self.push(entry, case, err, us, bytes as f64);
+        // Timing only: the chained replay's output is not checked, so the row carries the plain
+        // row's error and fails whenever that check does.
+        if let Some((t, case)) = pdl {
+            self.push_covering(&format!("{entry} pdl"), &[entry], format!("{case}; timing only, error from the row above"), err, Some(t), bytes as f64);
+        }
         Ok(())
     }
 
@@ -1418,61 +1490,87 @@ impl Ctx<'_> {
         crate::mx8::bench_copies(bytes, self.p.target.l2_bytes as usize)
     }
 
-    /// Times one HyperConnection kernel over rotated weight copies (activations fixed; weights zero).
-    fn hc_time(&mut self, hc: &crate::plan::HcGemv, k: &KernelEntry, f: &CudaFunction, n: usize, r: usize, l: usize) -> Result<f64> {
+    /// Whether the decode graph captures `entry` behind a programmatic edge (`Generated::pdl`).
+    fn waits(&self, entry: &str) -> bool {
+        self.g.pdl.iter().any(|name| name == entry)
+    }
+
+    /// Times one HyperConnection kernel over rotated weight copies (activations fixed; weights zero):
+    /// back-to-back stream launches, and, for a kernel the decode graph captures behind a
+    /// programmatic edge, the same launches chained by PDL in one graph ([`time_us_pdl`]) with its
+    /// case text.
+    fn hc_time(&mut self, hc: &crate::plan::HcGemv, k: &KernelEntry, f: &CudaFunction, n: usize, r: usize, l: usize) -> Result<(f64, Option<(f64, String)>)> {
         let s = self.e.stream().clone();
         let (sn, h) = (hc.streams as usize, hc.hidden as usize);
+        let chained = self.waits(&k.entry);
         if hc.kind == "down" {
             let wb = n * r;
             let copies = self.hc_copies(wb * 2);
+            let iters = 30.max(copies as u32);
             let w = s.alloc_zeros::<u16>(copies * wb)?;
             let (st, blk, inj) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(h)?, s.alloc_zeros::<u16>(sn)?);
             let nw = s.alloc_zeros::<f32>(r)?;
             let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(n)?);
-            time_us(&s, 30.max(copies as u32), |i| {
+            let mut one = |i: u32, b: cudarc::driver::LaunchArgs<'_>| -> Result<()> {
+                // Shortened to this call, so the builder can take the slices made here.
+                let mut b: cudarc::driver::LaunchArgs<'_> = b;
                 let c = i as usize % copies;
                 // The final mixer (n == l) has no injection rows; its W_inject is never read.
                 let wd = w.slice(c * wb..c * wb + l * r);
                 let wi = if n > l { w.slice(c * wb + l * r..(c + 1) * wb) } else { w.slice(c * wb..c * wb + 8) };
                 unsafe {
-                    s.launch_builder(f).arg(&wd).arg(&wi).arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
+                    b.arg(&wd).arg(&wi).arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
                         .launch(cfg(k.grid, k.block, k.dyn_smem))?
                 };
                 Ok(())
-            })
+            };
+            let plain = time_us(&s, iters, |i| one(i, s.launch_builder(f)))?;
+            let pi = pdl_iters(copies);
+            let pdl = if chained { Some(time_us_pdl(self.e, pi, |i, ch| one(i, ch.launch(f)?))?) } else { None };
+            Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {pi} launches, {copies} copies")))))
         } else {
             let wb = r * l;
             let copies = self.hc_copies(wb * 2);
+            let iters = 30.max(copies as u32);
             let w = s.alloc_zeros::<u16>(copies * wb)?;
             let (d, nm) = (s.alloc_zeros::<u16>(l)?, s.alloc_zeros::<u16>(r)?);
             let mut out = s.alloc_zeros::<u16>(h)?;
-            time_us(&s, 30.max(copies as u32), |i| {
+            let mut one = |i: u32, b: cudarc::driver::LaunchArgs<'_>| -> Result<()> {
+                // Shortened to this call, so the builder can take the slices made here.
+                let mut b: cudarc::driver::LaunchArgs<'_> = b;
                 let c = i as usize % copies;
                 let wu = w.slice(c * wb..(c + 1) * wb);
-                unsafe { s.launch_builder(f).arg(&wu).arg(&d).arg(&nm).arg(&mut out).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                unsafe { b.arg(&wu).arg(&d).arg(&nm).arg(&mut out).launch(cfg(k.grid, k.block, k.dyn_smem))? };
                 Ok(())
-            })
+            };
+            let plain = time_us(&s, iters, |i| one(i, s.launch_builder(f)))?;
+            let pi = pdl_iters(copies);
+            let pdl = if chained { Some(time_us_pdl(self.e, pi, |i, ch| one(i, ch.launch(f)?))?) } else { None };
+            Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {pi} launches, {copies} copies")))))
         }
     }
 
     /// One whole HyperConnection mixer, `gemv_hc_down_inject` then `gemv_hc_up` back to back, over
     /// rotated weight copies: the per-mixer time the kernel-planning budget (1.15 x weights / 245
-    /// GB/s) is checked against.
+    /// GB/s) is checked against. When the decode graph captures both behind programmatic edges, a
+    /// second row times the same pairs chained by PDL in one graph ([`time_us_pdl`]).
     fn hc_mixer_time(&mut self) -> Result<()> {
         let (Some((kd, fd)), Some((ku, fu))) = (kernel(self.g, self.e, "gemv_hc_down_inject"), kernel(self.g, self.e, "gemv_hc_up")) else { return Ok(()) };
         let Some(gd) = self.p.gemv.iter().find(|g| g.linear == "hc_down_inject").cloned() else { return Ok(()) };
         let Some(hc) = gd.hc.clone() else { return Ok(()) };
+        let chained = self.waits(&kd.entry) && self.waits(&ku.entry);
         let s = self.e.stream().clone();
         let (sn, h, l) = (hc.streams as usize, hc.hidden as usize, hc.lowrank as usize);
         let (r, n) = (sn * h, gd.n as usize);
         let (db, ub) = (n * r, r * l);
         let copies = self.hc_copies((db + ub) * 2);
+        let iters = 30.max(copies as u32);
         let (wd, wu) = (s.alloc_zeros::<u16>(copies * db)?, s.alloc_zeros::<u16>(copies * ub)?);
         let (st, blk, inj) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(h)?, s.alloc_zeros::<u16>(sn)?);
         let nw = s.alloc_zeros::<f32>(r)?;
         let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(n)?);
         let mut out = s.alloc_zeros::<u16>(h)?;
-        let us = time_us(&s, 30.max(copies as u32), |i| {
+        let us = time_us(&s, iters, |i| {
             let c = i as usize % copies;
             let (a, b) = (wd.slice(c * db..c * db + l * r), wd.slice(c * db + l * r..(c + 1) * db));
             let u = wu.slice(c * ub..(c + 1) * ub);
@@ -1483,9 +1581,29 @@ impl Ctx<'_> {
             }
             Ok(())
         })?;
+        let pdl = if chained {
+            Some(time_us_pdl(self.e, pdl_iters(copies), |i, ch| {
+                let c = i as usize % copies;
+                let (a, b) = (wd.slice(c * db..c * db + l * r), wd.slice(c * db + l * r..(c + 1) * db));
+                let u = wu.slice(c * ub..(c + 1) * ub);
+                unsafe {
+                    ch.launch(fd)?.arg(&a).arg(&b).arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
+                        .launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
+                    ch.launch(fu)?.arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
+                }
+                Ok(())
+            })?)
+        } else { None };
         let bytes = ((db + ub) * 2) as f64;
         let budget = 1.15 * bytes / (245.0 * 1e3);
-        self.push("hc_mixer", format!("gemv_hc_down_inject + gemv_hc_up back to back, {copies} copies; budget {budget:.1} us (1.15 x weights / 245 GB/s)"), 0.0, Some(us), bytes);
+        self.push_covering("hc_mixer", &["gemv_hc_down_inject", "gemv_hc_up"], format!("gemv_hc_down_inject + gemv_hc_up back to back, {copies} copies; budget {budget:.1} us (1.15 x weights / 245 GB/s)"), 0.0, Some(us), bytes);
+        if let Some(t) = pdl {
+            // Timing only: the chained replay's output is not checked, so the row carries the larger
+            // error of the two kernels' own rows (infinite if either is missing or not finite) and
+            // fails whenever either check does.
+            let err = [&kd.entry, &ku.entry].iter().map(|e| self.rows.err(e).filter(|x| x.is_finite()).unwrap_or(f64::INFINITY)).fold(0.0, f64::max);
+            self.push_covering("hc_mixer pdl", &["gemv_hc_down_inject", "gemv_hc_up"], format!("the same pairs, PDL-chained graph of {pi} pairs ({} launches); budget {budget:.1} us; timing only, error from the two kernels' rows", 2 * pdl_iters(copies), pi = pdl_iters(copies)), err, Some(t), bytes);
+        }
         Ok(())
     }
 
@@ -2996,6 +3114,18 @@ fn temperature_reference(logits: &[u16], temp: f64, seed: u64, step: u64) -> usi
         }
     }
     best.map_or(0, |(_, token)| token)
+}
+
+#[cfg(test)]
+#[test]
+fn pdl_iters_are_whole_rotations() {
+    // codex-review on PR #114: 14 copies take 42 iterations, so a replay ends on copy 13.
+    assert_eq!(pdl_iters(14), 42);
+    assert_eq!(pdl_iters(12), 36);
+    assert_eq!(pdl_iters(8), 32);
+    assert_eq!(pdl_iters(30), 30);
+    assert_eq!(pdl_iters(40), 40);
+    assert_eq!((pdl_iters(14) - 1) % 14, 13);
 }
 
 #[cfg(test)]

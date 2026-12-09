@@ -385,10 +385,276 @@ pub struct AllowGaps {
     /// The rejected records among `skipped` with no plain form: they stay in `config`, so ordinary
     /// parsing still refuses it while any is left.
     pub kept: Vec<Gap>,
+    /// Whether the config takes the hybrid (qwen4_exp) path, where some keys mean something else
+    /// and have no plain form.
+    hybrid: bool,
+}
+
+/// What `verify --allow-gaps` plans in place of a rejected feature it removes, and which kernels
+/// that replaces. Those kernels are *stand-ins*: checked, but not the kernels the model runs, so
+/// a partial result reports them apart and never counts them as verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlainForm {
+    /// `kv_lora_rank` (MLA) removed: the attention block is a stand-in.
+    GroupedQueryAttention,
+    /// An unsupported `rope_scaling` or `rope_parameters` type removed.
+    UnscaledRope,
+    /// A dense partial rotary factor other than 1 removed.
+    FullRotary,
+    /// An unsupported, conflicting or (dense) mixed-precision `quantization_config` removed.
+    Bf16Weights,
+    /// Unknown or linear-attention `layer_types` removed (dense): the attention block is a stand-in.
+    FullAttention,
+}
+
+pub const PLAIN_FORMS: [PlainForm; 5] =
+    [PlainForm::GroupedQueryAttention, PlainForm::UnscaledRope, PlainForm::FullRotary, PlainForm::Bf16Weights, PlainForm::FullAttention];
+
+/// How a weight-reading kernel reads its weights, for [`Facets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weights {
+    /// No weights.
+    None,
+    /// A per-channel vector (a norm weight, a GDN gate parameter, a short convolution).
+    Vector,
+    /// A lookup table read by row (an embedding).
+    Table,
+    /// A weight matrix: a GEMV, a GEMM or an MoE expert kernel.
+    Matrix,
+}
+
+/// What a generated kernel is, for deciding which removal rules replace it ([`facets`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Facets {
+    /// Part of an attention layer: its q/k/v (or QSA input) projections, RoPE and KV-cache write,
+    /// the attention itself, and its output projection, decode and prefill.
+    pub attention_block: bool,
+    /// Applies RoPE.
+    pub applies_rope: bool,
+    pub weights: Weights,
+}
+
+/// The linear layers of an attention block, as planned (the manifest names them bare, or with a
+/// `gemv_` or `gemm_` prefix once generated).
+const ATTENTION_LINEARS: [&str; 8] = ["qkv_proj", "o_proj", "qsa_in_proj", "qsa_q_proj", "qsa_k_proj", "qsa_v_proj", "qsa_index_qk_proj", "qsa_o_proj"];
+/// The other linear layers.
+const OTHER_LINEARS: [&str; 19] = ["gate_up_proj", "down_proj", "lm_head", "router", "expert_gate_up", "expert_down", "shared_gate_up",
+    "shared_down", "hc_down_inject", "hc_down_final", "hc_up", "gdn_in_proj", "gdn_in_proj_qkv", "gdn_in_proj_z", "gdn_in_proj_a",
+    "gdn_in_proj_b", "gdn_out_proj", "ple_key_proj", "ple_value_proj"];
+/// The attention-block kernels that aren't linear layers: dense RoPE-and-cache-append, decode and
+/// prefill attention (`v_nonfinite` scans V for prefill), and Flash Next's QSA attention and indexer.
+const ATTENTION_KERNELS: [&str; 9] = ["rope_kv_append", "attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite",
+    "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_index_select", "qsa_sparse_attention"];
+const APPLIES_ROPE: [&str; 3] = ["rope_kv_append", "qsa_qk_norm_rope_kv_append", "qsa_index_prep"];
+
+/// Every kernel entry the generator can name, classified, or None for one this table doesn't know.
+/// A removal rule replaces an unclassified kernel ([`PlainForm::replaces`]), so a kernel added to
+/// the generator counts as a stand-in until someone classifies it here; a host test fails until then.
+pub fn facets(entry: &str) -> Option<Facets> {
+    let linear = entry.strip_prefix("gemv_").or_else(|| entry.strip_prefix("gemm_")).unwrap_or(entry);
+    let weights = match entry {
+        _ if ATTENTION_LINEARS.contains(&linear) || OTHER_LINEARS.contains(&linear) => Weights::Matrix,
+        "moe_router" | "moe_gate_up" | "moe_down" | "moe_mixed_gate_up" | "moe_mixed_down" | "shared_expert_gate" => Weights::Matrix,
+        "embed_gather" | "ple_ngram_gather" => Weights::Table,
+        "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "gdn_recurrence" | "gdn_conv1d" | "gdn_gated_norm" | "ple_conv_norm_apply" => Weights::Vector,
+        "rope_kv_append" | "attn_decode_split" | "attn_decode_combine" | "attn_prefill" | "v_nonfinite" | "qsa_index_select"
+        | "qsa_sparse_attention" | "residual_add" | "silu_mul" | "argmax_advance"
+        | "sample_temperature_partials" | "sample_temperature_advance" | "moe_route_topk" | "moe_combine" => Weights::None,
+        _ => return None,
+    };
+    Some(Facets {
+        attention_block: ATTENTION_LINEARS.contains(&linear) || ATTENTION_KERNELS.contains(&entry),
+        applies_rope: APPLIES_ROPE.contains(&entry),
+        weights,
+    })
+}
+
+impl PlainForm {
+    /// The plain form for a rejected record at `key` (its path without `text_config.`), or None
+    /// when there is none and the record stays in the config. On the hybrid path a partial rotary
+    /// factor and `layer_types` are the model's own layout, so they have none.
+    fn of(key: &str, hybrid: bool) -> Option<Self> {
+        match key {
+            "kv_lora_rank" => Some(PlainForm::GroupedQueryAttention),
+            "quantization_config" => Some(PlainForm::Bf16Weights),
+            "rope_scaling" | "rope_parameters" => Some(PlainForm::UnscaledRope),
+            "partial_rotary_factor" | "rope_parameters.partial_rotary_factor" if !hybrid => Some(PlainForm::FullRotary),
+            k if !hybrid && (k == "layer_types" || k.starts_with("layer_types[")) => Some(PlainForm::FullAttention),
+            _ => None,
+        }
+    }
+
+    /// What the plan has in place of the feature.
+    pub fn replaced_by(self) -> &'static str {
+        match self {
+            PlainForm::GroupedQueryAttention => "grouped-query attention with the heads, KV heads and head_dim the other keys give",
+            PlainForm::UnscaledRope => "unscaled RoPE with the config's rope_theta",
+            PlainForm::FullRotary => "RoPE over the whole head",
+            PlainForm::Bf16Weights => "weights planned without this quantization_config (BF16 unless another one still applies)",
+            PlainForm::FullAttention => "full attention in every layer",
+        }
+    }
+
+    /// Whether the generated kernel `entry` is one this plain form replaces, so the model would run
+    /// its own kernel there: the attention block for MLA and `layer_types`, the kernels that apply
+    /// RoPE for a rope rule, and every kernel reading a weight matrix or table for a quantization
+    /// rule (norm vectors stay: whether a quantization covers them is unknown, and checkpoints keep
+    /// them BF16). A kernel [`facets`] doesn't know is replaced under every rule.
+    pub fn replaces(self, entry: &str) -> bool {
+        let Some(f) = facets(entry) else { return true };
+        match self {
+            PlainForm::GroupedQueryAttention | PlainForm::FullAttention => f.attention_block,
+            PlainForm::UnscaledRope | PlainForm::FullRotary => f.applies_rope,
+            PlainForm::Bf16Weights => matches!(f.weights, Weights::Matrix | Weights::Table),
+        }
+    }
+}
+
+/// Unread keys whose effect on the kernels is known, with the kernels whose rows they may change.
+/// The plan ignores the key, so those kernels run without what it asks for. Any other unread key
+/// may change every row ([`StandIns::unknown`]).
+const UNREAD_EFFECTS: [(&str, &[&str]); 1] = [
+    // A tanh softcap on the logits (`cap * tanh(logits / cap)`): whatever produces or reads them.
+    ("final_logit_softcapping", &["gemv_lm_head", "argmax_advance", "sample_temperature_partials", "sample_temperature_advance"]),
+];
+
+/// The kernels an unread key at `path` (a [`Gap::path`]) may change, when its effect is known
+/// ([`UNREAD_EFFECTS`]), or None: then it may change any of them.
+pub fn unread_effect(path: &str) -> Option<&'static [&'static str]> {
+    let key = path.strip_prefix("text_config.").unwrap_or(path);
+    UNREAD_EFFECTS.iter().find(|(k, _)| *k == key).map(|(_, kernels)| *kernels)
+}
+
+/// Every kernel [`UNREAD_EFFECTS`] names, for checking the table against the generator.
+pub fn unread_effect_kernels() -> impl Iterator<Item = &'static str> {
+    UNREAD_EFFECTS.iter().flat_map(|(_, kernels)| kernels.iter().copied())
+}
+
+/// What a partial plan's `verify` rows check, apart from the model's own kernels:
+/// - the stand-in kernels ([`PlainForm`]): checked, but not the kernels the model runs;
+/// - the rows an unread key may change ([`StandIns::unknown`]): the model's own kernels, run
+///   without whatever the key asks for, so a pass says nothing certain about the model.
+///
+/// Neither counts as verified. Empty for a plain `verify`.
+#[derive(Debug, Default)]
+pub struct StandIns {
+    entries: BTreeSet<String>,
+    /// Whether any feature was removed, which makes every whole-step check a stand-in.
+    removed: bool,
+    /// Whether the plan ignores any unread key, which may change every whole-step check.
+    unread: bool,
+    /// Whether an unread key's effect is unknown ([`unread_effect`] is None): it may change any row.
+    unread_anywhere: bool,
+    /// The kernels unread keys with a known effect may change.
+    unread_entries: BTreeSet<String>,
+}
+
+impl StandIns {
+    /// Whether `row` checks a stand-in: it covers a stand-in kernel, or it is a whole-step check
+    /// ([`crate::estimate::STEP_CHECKS`]), which runs every kernel, of a plan that removed a feature.
+    pub fn row(&self, row: &crate::estimate::Row) -> bool {
+        (self.removed && crate::estimate::STEP_CHECKS.contains(&row.kernel.as_str())) || row.covers.iter().any(|c| self.entries.contains(c))
+    }
+
+    pub fn entries(&self) -> &BTreeSet<String> { &self.entries }
+
+    /// Whether `row` passing says nothing certain about the model because an unread key may change
+    /// what it checks: it is a whole-step check, it covers a kernel an unread key changes, or an
+    /// unread key's effect is unknown. A stand-in row ([`StandIns::row`]) is reported as a
+    /// stand-in instead.
+    pub fn unknown(&self, row: &crate::estimate::Row) -> bool {
+        self.unread && !self.row(row)
+            && (self.unread_anywhere || crate::estimate::STEP_CHECKS.contains(&row.kernel.as_str())
+                || row.covers.iter().any(|c| self.unread_entries.contains(c)))
+    }
 }
 
 impl AllowGaps {
     pub fn partial(&self) -> bool { !self.skipped.is_empty() }
+
+    /// The plain form `g` (one of [`AllowGaps::skipped`]) was planned as, or None: an unread key,
+    /// an unknown family, or a rejection with no plain form (then it is in [`AllowGaps::kept`]).
+    pub fn plain_form(&self, g: &Gap) -> Option<PlainForm> {
+        if g.kind != GapKind::Rejected || self.kept.iter().any(|k| k.path == g.path && k.reason == g.reason) {
+            return None;
+        }
+        PlainForm::of(g.path.strip_prefix("text_config.").unwrap_or(&g.path), self.hybrid)
+    }
+
+    /// The generated kernels of `gen` that `g`'s plain form replaced, in manifest order.
+    pub fn stand_in_kernels(&self, g: &Gap, gen: &crate::codegen::Generated) -> Vec<String> {
+        let Some(form) = self.plain_form(g) else { return vec![] };
+        gen.kernels.iter().filter(|k| k.status == "generated" && form.replaces(&k.entry)).map(|k| k.entry.clone()).collect()
+    }
+
+    /// Every stand-in kernel of `gen`, the plan built from [`AllowGaps::config`].
+    pub fn stand_ins(&self, gen: &crate::codegen::Generated) -> StandIns {
+        let mut s = StandIns::default();
+        for g in &self.skipped {
+            s.removed |= self.plain_form(g).is_some();
+            s.entries.extend(self.stand_in_kernels(g, gen));
+            if g.kind == GapKind::Unread {
+                s.unread = true;
+                match unread_effect(&g.path) {
+                    Some(kernels) => s.unread_entries.extend(kernels.iter().map(|k| k.to_string())),
+                    None => s.unread_anywhere = true,
+                }
+            }
+        }
+        s
+    }
+
+    /// The `--json` record of each skipped gap, with what it was planned as and its stand-in kernels.
+    pub fn records(&self, gen: &crate::codegen::Generated) -> Vec<crate::results::SkippedGap> {
+        self.skipped.iter().map(|g| crate::results::SkippedGap {
+            replaced_by: self.plain_form(g).map(|f| f.replaced_by().to_string()),
+            stand_in_kernels: self.stand_in_kernels(g, gen),
+            ..g.into()
+        }).collect()
+    }
+
+    /// The skipped gaps as the work they leave for this model, one line each after `verify`'s
+    /// table: a removed feature with what was planned in its place and its stand-in kernels, an
+    /// unread key with the kernels it may change (or that nobody knows them yet), an unknown
+    /// family nothing has checked the planner against. Text from the config is escaped as in
+    /// [`AllowGaps::lines`].
+    pub fn work_lines(&self, gen: &crate::codegen::Generated) -> Vec<String> {
+        // A stand-in row reads `stand-in` even when an unread key may also change it.
+        let stand_ins = self.stand_ins(gen);
+        self.skipped.iter().map(|g| {
+            let path = if g.path.is_empty() { "(config)".to_string() } else { escape_control(&g.path) };
+            let reason = escape_control(&g.reason);
+            match (g.kind, self.plain_form(g)) {
+                (_, Some(form)) => {
+                    let kernels = self.stand_in_kernels(g, gen);
+                    let kernels = if kernels.is_empty() { "none generated".to_string() } else { kernels.join(", ") };
+                    format!("  {path}: {reason}; planned as {}; stand-in kernels: {kernels}", form.replaced_by())
+                }
+                (GapKind::Unread, None) => match unread_effect(&g.path) {
+                    Some(kernels) => {
+                        let generated = kernels.iter().copied().filter(|k| gen.kernels.iter().any(|x| x.status == "generated" && x.entry == *k));
+                        let (stand_in, unknown): (Vec<&str>, Vec<&str>) = generated.partition(|k| stand_ins.entries.contains(*k));
+                        let (mut unknown, mut stand_in) = (unknown, stand_in);
+                        if stand_ins.removed { stand_in.push("the step checks") } else { unknown.push("the step checks") }
+                        let list = |v: &[&str]| match v {
+                            [] => String::new(),
+                            [one] => one.to_string(),
+                            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+                        };
+                        match (unknown.is_empty(), stand_in.is_empty()) {
+                            (false, true) => format!("  {path}: {reason}; it may change {}, so their rows read unknown", list(&unknown)),
+                            (false, false) => format!("  {path}: {reason}; it may change {}, so their rows read unknown, and {}, whose rows read stand-in", list(&unknown), list(&stand_in)),
+                            _ => format!("  {path}: {reason}; it may change only {}, whose rows read stand-in", list(&stand_in)),
+                        }
+                    }
+                    None if stand_ins.removed => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it, so every row that is not a stand-in reads unknown"),
+                    None => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it, so every row reads unknown"),
+                },
+                _ => format!("  {path}: {reason}"),
+            }
+        }).collect()
+    }
 
     /// One terminal line per skipped gap, the kept ones marked as still stopping planning. Paths
     /// and reasons come from the config (an unread key's path is the key itself), so control
@@ -421,7 +687,8 @@ pub fn escape_control(s: &str) -> String {
 ///   model: the weights are planned as BF16;
 /// - an unknown or linear-attention `layer_types` on a dense model: every layer is full attention.
 ///
-/// Every blocking record is listed in [`AllowGaps::skipped`], including the unread keys and the
+/// Each removal's plain form ([`PlainForm`]) names the kernels it replaces, which `verify` reports
+/// as stand-ins. Every blocking record is listed in [`AllowGaps::skipped`], including the unread keys and the
 /// unknown family, which never stop parsing. A gap with no plain form (zero heads, a missing hybrid
 /// field, a `text_config` that isn't an object) stays in the returned config, so ordinary parsing
 /// still refuses it and the caller reports that nothing could be planned.
@@ -448,31 +715,27 @@ pub fn allow_gaps(text: &str) -> Result<AllowGaps> {
             kept.push(g.clone());
             continue;
         };
-        // Whether the key has a plain form, apart from whether this record's removal changed
-        // anything (two `layer_types[i]` records remove one array).
-        let mut plain = true;
-        changed |= match key {
-            "kv_lora_rank" | "quantization_config" => obj.remove(key).is_some(),
-            "rope_scaling" | "rope_parameters" => match obj.get_mut(key).and_then(Value::as_object_mut) {
+        // The key's plain form, if it has one. Whether this record's removal changes anything is a
+        // separate question (two `layer_types[i]` records remove one array).
+        let Some(form) = PlainForm::of(key, hybrid) else {
+            kept.push(g.clone());
+            continue;
+        };
+        changed |= match form {
+            PlainForm::GroupedQueryAttention | PlainForm::Bf16Weights => obj.remove(key).is_some(),
+            PlainForm::UnscaledRope => match obj.get_mut(key).and_then(Value::as_object_mut) {
                 Some(rope) => rope.remove("rope_type").is_some() | rope.remove("type").is_some(),
                 None => obj.remove(key).is_some(),
             },
-            "partial_rotary_factor" if !hybrid => obj.remove(key).is_some(),
-            "rope_parameters.partial_rotary_factor" if !hybrid => obj.get_mut("rope_parameters")
+            PlainForm::FullRotary if key == "partial_rotary_factor" => obj.remove(key).is_some(),
+            PlainForm::FullRotary => obj.get_mut("rope_parameters")
                 .and_then(Value::as_object_mut)
                 .is_some_and(|rope| rope.remove("partial_rotary_factor").is_some()),
-            k if !hybrid && (k == "layer_types" || k.starts_with("layer_types[")) => obj.remove("layer_types").is_some(),
-            _ => {
-                plain = false;
-                false
-            }
+            PlainForm::FullAttention => obj.remove("layer_types").is_some(),
         };
-        if !plain {
-            kept.push(g.clone());
-        }
     }
     let config = if changed { serde_json::to_string(&raw)? } else { text.to_string() };
-    Ok(AllowGaps { config, skipped: r.gaps.into_iter().filter(|g| g.blocking).collect(), kept })
+    Ok(AllowGaps { config, skipped: r.gaps.into_iter().filter(|g| g.blocking).collect(), kept, hybrid })
 }
 
 /// The spec `verify --allow-gaps` plans: [`allow_gaps`] on `text`, then ordinary parsing of what it
