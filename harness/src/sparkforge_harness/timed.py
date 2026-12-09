@@ -182,9 +182,10 @@ def create_dir(path: Path, mode: int) -> Path:
     return path
 
 
-def seal(judge: Path, *, run: str, kind: str, summary: Path | None) -> dict:
-    """Writes `judge`/manifest.json, the run's last write: the sha256 of every other file in the
-    directory and of the summary. Returns the manifest."""
+def seal(judge: Path, *, run: str, kind: str, summary: Path | None, summary_from: Path | None = None) -> dict:
+    """Writes `judge`/manifest.json: the sha256 of every other file in the directory and of the summary.
+    `summary_from` is the summary's content before it is renamed to `summary` (the path recorded), so
+    a caller can publish the summary after the seal. Returns the manifest."""
     judge = Path(judge)
     files = {}
     for p in sorted(judge.rglob("*")):
@@ -194,8 +195,9 @@ def seal(judge: Path, *, run: str, kind: str, summary: Path | None) -> dict:
         if p.is_file() and rel != MANIFEST:
             files[rel] = hashlib.sha256(read_regular(p)).hexdigest()
     doc = {"format": JUDGE_FORMAT, "run": run, "kind": kind, "files": files,
-           "summary": None if summary is None else {"path": str(Path(summary).resolve()),
-                                                    "sha256": hashlib.sha256(read_regular(summary)).hexdigest()}}
+           "summary": None if summary is None else {
+               "path": str(Path(summary).resolve()),
+               "sha256": hashlib.sha256(read_regular(summary_from or summary)).hexdigest()}}
     tmp = judge / f".{MANIFEST}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
