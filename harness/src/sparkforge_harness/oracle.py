@@ -27,6 +27,14 @@ judge_out (judge-only):
                                      teacher-forced sdpa pass over prefix + consumed
     manifest.json                    the same, for this directory
 
+A model with several residual streams (Qwen4's hyper-connections) records every stream side by side
+at each boundary, `hidden.<i>` being [tokens, streams x hidden] with the embeddings repeated per stream
+at boundary 0, and `final_norm` is then the streams' mixed state, the input to lm_head.
+
+A ModelOpt checkpoint (`modelopt`) is read by the harness, not transformers: its layout is checked from
+the safetensors headers before anything loads, a plain BF16 copy is written to a staging directory
+beside `out`, the model is loaded from that copy, and the copy is removed once the model holds it.
+
 With --timed, the timed sequences come from a speed bar run's judge directory, which must be sealed
 (its manifest.json and every file it lists check out, `timed.read`) and for this checkpoint. Their
 tokens are vLLM's when vLLM supplies the bar ("The bar and the candidates decode the same tokens"),
@@ -74,6 +82,7 @@ from pathlib import Path
 
 from . import floor as floor_mod
 from . import gpu as gpu_mod
+from . import modelopt
 from . import timed as timed_mod
 from .prompts import PromptError, load_held_out, tokenize_sets
 from .files import NotRegular, read_regular
@@ -83,10 +92,11 @@ FORMAT = "sparkforge-oracle/1"
 MODES = {"fixed": (0o755, 0o644), "held_out": (0o700, 0o600)}
 
 
-# `from_pretrained(dtype=...)` arrived in transformers 4.56; before it the keyword reached the model
-# constructor and failed. pyproject.toml declares the same minimum; this check covers an interpreter
-# given by $SPARKFORGE_PYTHON, which runs against whatever that host installed.
-MIN_TRANSFORMERS = (4, 56)
+# transformers 5.26 is the first release with `qwen4_moe`, the rehearsal model's architecture, and the
+# version the lock pins (`from_pretrained(dtype=...)`, which the oracle also relies on, arrived in 4.56).
+# pyproject.toml declares the same minimum; this check covers an interpreter given by
+# $SPARKFORGE_PYTHON, which runs against whatever that host installed.
+MIN_TRANSFORMERS = (5, 26)
 
 
 class OracleError(Exception):
@@ -165,13 +175,18 @@ def quantization_plan(cfg: dict, transformers) -> tuple[dict, dict | None]:
         raise OracleError(f"quant_method {method} loads through transformers' {method} quantizer, which can't "
                           f"dequantize on load and replaces layers with its own kernels; the oracle loads only plain "
                           f"modules (it can dequantize {', '.join(sorted(DEQUANTIZE_CONFIGS))})")
-    # transformers would skip quantization and leave the tensors to the model's own weight conversion
-    # (ModelOpt's `modelopt`, as in Inkling 2 Mini). Nothing yet checks that such a conversion reads
-    # every scale: a checkpoint missing one would load its weights unscaled with no error.
+    # transformers would skip quantization and leave the tensors to the model's own weight conversion,
+    # which nothing checks reads every scale: a checkpoint missing one would load its weights unscaled
+    # with no error. The harness reads ModelOpt checkpoints itself instead, for the architectures whose
+    # layout it checks (`modelopt.LAYOUTS`); `run` checks the layout before anything loads.
+    if method == "modelopt" and cfg.get("model_type") in modelopt.LAYOUTS:
+        return {}, {"quant_method": "modelopt"}
+    known = (f"; the harness reads modelopt checkpoints itself only for {', '.join(sorted(modelopt.LAYOUTS))}, and "
+             f"this one's model_type is {cfg.get('model_type')!r}") if method == "modelopt" else ""
     raise OracleError(f"quant_method {method} has no transformers quantizer, so only the model's own weight "
-                      f"conversion could read its quantized tensors, and the oracle can't yet check that it reads "
-                      f"every scale; it loads only formats transformers dequantizes "
-                      f"({', '.join(sorted(DEQUANTIZE_CONFIGS))})")
+                      f"conversion could read its quantized tensors, and the oracle can't check that it reads every "
+                      f"scale; it loads only formats transformers dequantizes "
+                      f"({', '.join(sorted(DEQUANTIZE_CONFIGS))}){known}")
 
 
 # safetensors dtypes that hold quantized values (8 bits or fewer, or integer codes), which load as
@@ -237,6 +252,11 @@ def hub_closed():
     `USE_HUB_KERNELS=NO` (so transformers' lazy kernel lookups don't try). Some quantizers ask for
     Hub kernels whatever `use_kernels` says; with this, those requests fail instead. Restored after.
 
+    It also empties `TIKTOKEN_CACHE_DIR`. transformers reads a tiktoken vocabulary (Qwen4's
+    `tiktoken.model`) through tiktoken, which otherwise keeps a copy of every file it reads under a key
+    made from the file's path and, with no hash given, returns that copy the next time the path is
+    read; a checkpoint replaced at the same path would be tokenized with the old vocabulary.
+
     Overlapping runs in one process take turns: a second waits until the first has restored
     everything, so no run is ever inside with Hub access back on.
 
@@ -244,10 +264,10 @@ def hub_closed():
     the same process is offline too. The oracle is meant to run as its own process, as the CLI
     (`python -m sparkforge_harness oracle`) does; don't call it from a process doing other Hub work."""
     import huggingface_hub.constants as hub
-    names = ("HF_HUB_OFFLINE", "USE_HUB_KERNELS", "KERNELS_CACHE")
+    names = ("HF_HUB_OFFLINE", "USE_HUB_KERNELS", "KERNELS_CACHE", "TIKTOKEN_CACHE_DIR")
     with _HUB_GUARD, tempfile.TemporaryDirectory(prefix="sparkforge-oracle-no-kernels-") as empty:
         saved_env, saved_offline = {k: os.environ.get(k) for k in names}, hub.HF_HUB_OFFLINE
-        os.environ.update(HF_HUB_OFFLINE="1", USE_HUB_KERNELS="NO", KERNELS_CACHE=empty)
+        os.environ.update(HF_HUB_OFFLINE="1", USE_HUB_KERNELS="NO", KERNELS_CACHE=empty, TIKTOKEN_CACHE_DIR="")
         hub.HF_HUB_OFFLINE = True
         try:
             yield
@@ -258,6 +278,58 @@ def hub_closed():
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+
+@contextlib.contextmanager
+def sequential_load():
+    """Has transformers read each checkpoint tensor onto the device only when the parameter it belongs
+    to is built (`HF_DEACTIVATE_ASYNC_LOAD=1`, restored after). By default transformers 5 hands every
+    tensor to a 4-thread pool that reads it and copies it to the device ahead of the main thread,
+    which builds the parameters one at a time, so the tensors read ahead wait in memory. On spark-5,
+    loading a 2-layer cut of Qwen4-35B-A3B (5.06 GiB of parameters) with `pread_shards()`, available
+    memory fell by at most 7.9 GiB this way against 9.1 GiB with the pool. A reference doesn't need a
+    fast load. Process-wide, like `hub_closed()`, inside which it runs."""
+    saved = os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")
+    os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("HF_DEACTIVATE_ASYNC_LOAD", None)
+        else:
+            os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = saved
+
+
+@contextlib.contextmanager
+def pread_shards():
+    """Has transformers read the safetensors shards with safetensors' `pread` backend instead of
+    `mmap` (restored after). transformers maps every shard privately and keeps them all open until
+    the load ends. On a GB10, copying a tensor from such a mapping to the GPU leaves its pages as
+    private (anonymous) copies, so the whole checkpoint is held a second time in the memory CPU and
+    GPU share: two loads of Qwen4-35B-A3B's 70 GB that way were stopped by a memory guard at under
+    2 GiB available. On spark-5's 2-layer cut of that model (5.06 GiB of parameters) the process's
+    anonymous memory peaked at 5.5 GiB with `mmap` and 1.4 GiB with `pread`. transformers already
+    reads with `pread` on Windows and Apple MPS. Process-wide; runs inside `hub_closed()`."""
+    import transformers.modeling_utils as mu
+    real = mu.safe_open
+
+    def pread_open(*a, **k):
+        k["backend"] = "pread"
+        return real(*a, **k)
+    mu.safe_open = pread_open
+    try:
+        yield
+    finally:
+        mu.safe_open = real
+
+
+def load_tokenizer(ckpt: Path):
+    """The checkpoint's tokenizer, built by transformers from the checkpoint's own files. Its code is
+    never run: an `auto_map` in tokenizer_config.json (Qwen4 points one at `tokenization_qwen4.py`) is
+    ignored with `trust_remote_code=False`, and a tiktoken vocabulary is converted by transformers
+    itself. Call it inside `hub_closed()`, which also turns off tiktoken's file cache."""
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False, local_files_only=True)
 
 
 def sha256_file(path: Path) -> str:
@@ -794,8 +866,15 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
     check_transformers(transformers.__version__)
     cfg = check_checkpoint(ckpt, allow_remote_code)
     quant_kwargs, quantization = quantization_plan(cfg, transformers)
+    layout = None
     if quantization is None:
         check_unquantized_storage(ckpt)
+    elif quantization["quant_method"] == "modelopt":
+        try:
+            layout = modelopt.check_layout(ckpt, cfg)
+        except modelopt.ModelOptError as e:
+            raise OracleError(f"modelopt checkpoint {ckpt} refused before loading: {e}") from e
+        quantization = layout.record()
     if timed is not None and (_inside(Path(timed), out) or Path(timed).resolve() == Path(out).resolve()):
         raise OracleError(f"--timed ({timed}) is inside --out, which agents can read; the timed sequences are "
                           "judge-only")
@@ -805,15 +884,15 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
             print(f"oracle: {line}", file=sys.stderr)
         try:
             return _run_locked(ckpt, out, judge_out, held_out_prompts, cfg, torch, transformers, max_tokens, device,
-                               quant_kwargs, quantization, timed)
+                               quant_kwargs, quantization, timed, layout)
         except (gpu_mod.GpuBusy, gpu_mod.GpuQueryError) as e:
             raise OracleError(f"{e}; nothing was published") from e
 
 
 def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, cfg: dict, torch, transformers,
                 max_tokens: int, device: str, quant_kwargs: dict, quantization: dict | None,
-                timed: Path | None = None) -> dict:
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+                timed: Path | None = None, layout: modelopt.Layout | None = None) -> dict:
+    from transformers import AutoModelForCausalLM
     check_held_out_path(held_out_prompts, out, judge_out)
     try:
         held_out = load_held_out(held_out_prompts)
@@ -833,7 +912,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
     try:
         so = staged["out"] = stage(out)
         sj = staged["judge"] = stage(judge_out)
-        tok = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=False, local_files_only=True)
+        tok = load_tokenizer(ckpt)
         try:
             sets = tokenize_sets(tok, max_tokens, held_out)
         except PromptError as e:
@@ -850,6 +929,19 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             (sj / "timed.json").write_bytes(timed_bytes)
         gpu_on = _uses_gpu(torch, device)  # a CPU reference doesn't share the GPU, so it needs no idle GPU
         say = lambda m: print(f"oracle: {m}", file=sys.stderr)  # noqa: E731
+        source, load_cfg = ckpt, cfg
+        if layout is not None:
+            # A plain BF16 copy beside --out, in a staging directory so a killed run's copy is removed
+            # by the next run's clear_staging like any other staging.
+            source = staged["dequantized"] = stage(out)
+            say(f"dequantizing the modelopt checkpoint into {source} (about "
+                f"{modelopt.output_bytes(layout) / 1e9:.1f} GB)")
+            try:
+                modelopt.dequantize_checkpoint(ckpt, layout, source, cfg)
+            except modelopt.ModelOptError as e:
+                raise OracleError(f"modelopt checkpoint {ckpt}: {e}; nothing was published") from e
+            check_unquantized_storage(source)  # every quantized tensor was dequantized or kept out
+            load_cfg = {k: v for k, v in cfg.items() if k != "quantization_config"}
         if gpu_on:
             gpu_mod.wait_idle({os.getpid()}, timeout_s=IDLE_TIMEOUT_S, poll_s=IDLE_POLL_S, say=say)
         try:
@@ -859,14 +951,25 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             # local directory, so the oracle never needs the network and fetches nothing. Quantizers that
             # ask for Hub kernels regardless fail inside hub_closed(); quant_kwargs dequantizes those
             # that can (quantization_plan).
-            model, info = AutoModelForCausalLM.from_pretrained(
-                ckpt, config=approved_config(cfg, transformers), dtype=torch.bfloat16, use_safetensors=True, trust_remote_code=False,
-                attn_implementation="sdpa", device_map=device, use_kernels=False, local_files_only=True,
-                output_loading_info=True, **quant_kwargs)
+            with sequential_load(), pread_shards(), \
+                    modelopt.fp8_tables(layout) if layout is not None else contextlib.nullcontext():
+                model, info = AutoModelForCausalLM.from_pretrained(
+                    source, config=approved_config(load_cfg, transformers), dtype=torch.bfloat16, use_safetensors=True,
+                    trust_remote_code=False, attn_implementation="sdpa", device_map=device, use_kernels=False,
+                    local_files_only=True, output_loading_info=True, **quant_kwargs)
         except Exception as e:  # any loader failure means no reference
-            raise OracleError(f"HF transformers couldn't load {ckpt}, so no reference is available: "
+            raise OracleError(f"HF transformers couldn't load {source}, so no reference is available: "
                               f"{type(e).__name__}: {e}") from e
         check_load(ckpt, info)
+        if layout is not None:
+            try:
+                modelopt.fill_tables(model, ckpt, layout)
+            except modelopt.ModelOptError as e:
+                raise OracleError(f"modelopt checkpoint {ckpt}: {e}; so no reference is available") from e
+            # The model holds its weights now; free the disk early. Registered until the deletion
+            # succeeds, so a failed one is retried by the cleanup below.
+            shutil.rmtree(staged["dequantized"])
+            del staged["dequantized"]
         model.eval()
         for _ in range(OVERLAP_RETRIES + 1):
             if gpu_on:

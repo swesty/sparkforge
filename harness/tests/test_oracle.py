@@ -749,13 +749,13 @@ def test_a_nan_in_the_floor_run_publishes_nothing(tmp_path, monkeypatch):
     assert no_staging_left(tmp_path)
 
 
-@pytest.mark.parametrize("version,ok", [("4.46.3", False), ("4.55.4", False), ("4.56.0", True),
-                                        ("4.57.0.dev0", True), ("5.25.0", True)])
-def test_transformers_older_than_the_dtype_keyword_is_refused(version, ok):
+@pytest.mark.parametrize("version,ok", [("4.56.0", False), ("5.25.0", False), ("5.25.9", False), ("5.26.0", True),
+                                        ("5.27.0.dev0", True), ("6.0.0", True)])
+def test_transformers_older_than_qwen4_moe_is_refused(version, ok):
     if ok:
         check_transformers(version)
     else:
-        with pytest.raises(OracleError, match="older than the oracle's minimum 4.56"):
+        with pytest.raises(OracleError, match="older than the oracle's minimum 5.26"):
             check_transformers(version)
 
 
@@ -1352,3 +1352,66 @@ def test_a_timed_prefix_sharing_a_block_with_a_fixed_prompt_is_refused(tmp_path)
     timed_mod.seal(judge, run="r", kind="none", summary=None)
     with pytest.raises(OracleError, match="fixed prompt"):
         run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=judge)
+
+
+def test_a_tiktoken_vocabulary_loads_without_the_checkpoints_code_or_tiktokens_cache(tmp_path, monkeypatch):
+    """Qwen4 ships its vocabulary only as `tiktoken.model`, with `auto_map` pointing at its own
+    tokenizer code. The oracle's tokenizer is transformers' conversion of that file: the checkpoint's
+    code never runs, and a copy tiktoken cached earlier for the same path is not used."""
+    pytest.importorskip("transformers")
+    import base64
+    import hashlib
+    from qwen4_fixture import tiktoken_tokenizer
+    ckpt = tiktoken_tokenizer(tmp_path / "ckpt")
+    # A stale cache entry for this path, as an earlier checkpoint at the same path would have left:
+    # without "abc" and "ab", so "ab abc" would split into bytes.
+    cache = tmp_path / "tiktoken-cache"
+    cache.mkdir()
+    stale = "".join(f"{base64.b64encode(bytes([i])).decode()} {i}\n" for i in range(256))
+    for key in {str(ckpt / "tiktoken.model"), str((ckpt / "tiktoken.model").resolve())}:
+        (cache / hashlib.sha1(key.encode()).hexdigest()).write_text(stale)
+    before = sorted(p.name for p in cache.iterdir())
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(cache))
+    with oracle.hub_closed():
+        tok = oracle.load_tokenizer(ckpt)
+    assert tok("ab abc").input_ids == [256, 32, 257]
+    assert tok.eos_token_id == 260
+    assert sorted(p.name for p in cache.iterdir()) == before, "tiktoken wrote to its cache"
+    assert os.environ["TIKTOKEN_CACHE_DIR"] == str(cache)
+
+
+def test_the_model_loads_one_tensor_at_a_time(tmp_path, monkeypatch):
+    """transformers materializes checkpoint tensors through `spawn_materialize`; with a thread pool it
+    reads tensors ahead of the parameters being built, which raised the peak memory of a Qwen4 load on
+    spark-5. The oracle's load passes no thread pool, and the setting is undone afterwards."""
+    pytest.importorskip("torch")
+    import transformers.core_model_loading as loading
+    real, pools = loading.spawn_materialize, []
+
+    def spy(thread_pool, *a, **k):
+        pools.append(thread_pool)
+        return real(thread_pool, *a, **k)
+    monkeypatch.setattr(loading, "spawn_materialize", spy)
+    monkeypatch.delenv("HF_DEACTIVATE_ASYNC_LOAD", raising=False)
+    model = tiny_llama(tmp_path)
+    run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert pools and all(p is None for p in pools), f"{sum(p is not None for p in pools)} of {len(pools)} via a pool"
+    assert "HF_DEACTIVATE_ASYNC_LOAD" not in os.environ
+
+
+def test_the_checkpoint_is_read_with_pread_not_mmap(tmp_path, monkeypatch):
+    """transformers opens each shard through `modeling_utils.safe_open`, by default as a private
+    mapping kept open for the whole load, which on a GB10 held Qwen4's checkpoint twice. Every shard
+    the oracle's load opens uses the `pread` backend, and transformers' own function is back after."""
+    pytest.importorskip("torch")
+    import transformers.modeling_utils as mu
+    real, backends = mu.safe_open, []
+
+    def spy(*a, **k):
+        backends.append(k.get("backend"))
+        return real(*a, **k)
+    monkeypatch.setattr(mu, "safe_open", spy)
+    model = tiny_llama(tmp_path)
+    run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert backends and set(backends) == {"pread"}, backends
+    assert mu.safe_open is spy
