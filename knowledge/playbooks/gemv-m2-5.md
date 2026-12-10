@@ -5,9 +5,10 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`, Linear SHA-979 and SHA-775; published work looked up the same day).
-Labels and source names are defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md);
-routing statistics are in [../moe-routing-flash-next.md](../moe-routing-flash-next.md).
+Last checked: 2026-12-10 (sparkforge `7514697`, Linear SHA-979 and SHA-775; published work looked up 2026-12-02 and
+again for FlashInfer v0.7.7 in SHA-1194). Labels and source names are defined in [../README.md](../README.md);
+hardware numbers are in [../gb10.md](../gb10.md); routing statistics are in
+[../moe-routing-flash-next.md](../moe-routing-flash-next.md).
 
 **Scope:** `Y = W X` for one weight matrix and M = 2 to 5 activation rows, the shape of an MTP verify pass: k = 4
 drafted tokens plus one, so M = k + 1 = 5 (SHA-775). It covers every GEMV class the Flash Next decode step uses: BF16
@@ -144,10 +145,10 @@ so a loader-warp `mma.sync` GEMV is buildable on GB10; its speed was not measure
 
 ## Published, not yet tried on GB10
 
-Looked up 2026-12-02; each PR's title, date and quoted numbers were read from the PR itself that day, and TensorFold's
-kernels from its source at `202e7e26a` with their commit messages. Numbers are the authors', not re-run here. "On
-GB10 by its authors" means the authors report a DGX Spark measurement; it is still "not yet tried on GB10" in
-sparkforge until a probe here reproduces it.
+Looked up 2026-12-02 and 2026-12-10 (FlashInfer v0.7.7, SHA-1194); each PR's title, date and quoted numbers were read
+from the PR itself that day, and TensorFold's kernels from its source at `202e7e26a` with their commit messages.
+Numbers are the authors', not re-run here. "On GB10 by its authors" means the authors report a DGX Spark measurement;
+it is still "not yet tried on GB10" in sparkforge until a probe here reproduces it.
 
 | technique | source, license, date | reported result | what it would test here |
 |---|---|---|---|
@@ -158,6 +159,7 @@ sparkforge until a probe here reproduces it.
 | Equal-wave dealing of expert work units, two warps per unit when every half unit fits the grid | TensorFold `202e7e26a`, `nvfp4_expert_waves` in `nvfp4_experts.cu`, commit `0afe9dd51`, 2026-10-28 | On GB10 by its authors, routed gate/up: −6% time at one row, −11% at four, −2% at five and eight | Wave tails at verify, where the work per layer moves with U |
 | Gathered-row W4A16 GEMV for a sparse draft `lm_head`: a half-warp per picked row, tokens the fastest grid axis so shared rows hit L2 | FlashInfer PR #9780, Apache-2.0, merged 2026-11-20 | On GB10 by its authors: 217 GB/s at M = 1 | The drafts' `lm_head`: drafts use the main 1.27 GB `lm_head` (SHA-775), so four drafts would read about 5.1 GB per step at M = 1 (unverified arithmetic); a sparse or truncated draft head (SHA-781) cuts that |
 | A loader warp streams pre-packed weights into a shared-memory ring with `cp.async.bulk` and an `mbarrier`; the other warps run `mma.sync` with the weights as the 16-row operand, for 1–16 token rows | basetenlabs/deepseek-ultrafast `76766a9`, Elastic License 2.0 (ideas only, copy no code), studied 2026-11-20 (SHA-756 comment) | Datacenter Blackwell; tuned for about 228 KB of shared memory per SM and about 300 CTAs; its K-split grows with M | The bulk copy and the FP4 conversion work on GB10 (see "Tried"). Ring depth and grid must be re-derived, and the K-split fixed per linear |
+| Opt-in split-K for the dense Trellis W4A16 GEMM, scoped to SM120/SM121: a stripe schedule with lock-ordered cross-CTA finalize; the plan picks the slice count by heuristics — at most 8 slices, an even split, at least 512 of K per slice for every two live 16-row blocks, every slice co-resident within one SM wave | FlashInfer PR #9731, Apache-2.0, merged 2026-11-24 | RTX PRO 6000 (188 SMs), cold L2: 6144×1024 at M = 1..16, 111.5–116.4 → 32.2–33.2 µs (3.37–3.62× at 8 slices); 4096×6144 at M = 1, 73.8 → 28.5 µs (2.59× at 4 slices). Split-K differs from whole-tile by ≤ 1.1e-4 relative; at a fixed slice count a row's bits are equal across M and positions and neighbours do not matter; every split row was bit-identical across runs and under CUDA-graph replay; the default slice count is within 9% of the fastest swept case (geomean 1.008 over 24) | A published answer to how many splits at M = 2..5 on a small grid: the heuristics are a cross-check for SHA-979's split counts and the 20-warp knee before that ticket is sized, and the bit-stability property is what a graph-replayed verify needs. Trellis/EXL3 is not Flash Next's format, so this is a design reference, not a kernel to port; every count must be re-derived for 48 SMs |
 
 ## Open questions
 
