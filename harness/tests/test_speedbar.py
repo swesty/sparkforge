@@ -1027,6 +1027,22 @@ def test_the_cli_says_a_missing_decode_rate_was_not_measured(cli_env, capsys):
     timed_mod.read(e.judge)  # sealed
 
 
+def test_a_tokenizer_replaced_after_it_loads_is_caught(cli_env, monkeypatch, capsys):
+    """Only tokenizer.json changes, after the tokenizer has read it and before vLLM starts: config,
+    index and weights are untouched, and the run still publishes nothing (SHA-1179, fp:384a0483b9c7)."""
+    import transformers
+    e = cli_env
+    (e.ckpt / "tokenizer.json").write_text('{"version": "old"}')
+
+    def load_then_replace(*a, **k):
+        (e.ckpt / "tokenizer.json").write_text('{"version": "new"}')
+        return Tok()
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", load_then_replace)
+    assert cli(e) == 2
+    assert "changed while the speed bar ran" in capsys.readouterr().err
+    assert not (e.judge / timed_mod.MANIFEST).exists() and not (e.out / "speedbar.json").exists()
+
+
 def test_the_cli_names_a_refused_api_key_without_its_value(cli_env, capsys):
     e = cli_env
     for args in (["--api-key=SENTINEL-KEY"], ["--api-key", "SENTINEL-KEY"]):

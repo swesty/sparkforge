@@ -49,7 +49,7 @@ Built so far:
     checked before the model loads. There are no locks: nothing in a sealed directory is ever replaced.
   - Two timed prefixes that share their first 16 tokens are refused, and so are two identical
     prefixes however short.
-  - A Hugging Face cache snapshot (`snapshots/<rev>/`, with every shard a symlink into `../../blobs/`)
+  - A Hugging Face cache snapshot (`snapshots/<rev>/`, with every file a symlink into `../../blobs/`)
     has an identity: an index's shard names are checked as written, and only a name that itself leaves
     the directory (`..`, an absolute path) is refused.
   - Nothing is downloaded while the oracle loads or runs the model: the Hugging Face Hub is kept
@@ -187,9 +187,17 @@ Built so far:
     configuration; a container whose name collides with the random one a launch makes (48 bits for a
     server, 32 for the registry read), which the cleanup would remove; and a power loss right after a
     run, since the files aren't synced to disk (the oracle refuses a bundle that didn't survive).
-  - The checkpoint identity is a sha256 over every byte of every shard (the top-level
-    `.safetensors` files and every file the index names, subdirectories included) plus config.json and
-    the index, so it costs one read of the weights; it is taken before and after the measurements.
+  - The checkpoint identity (scheme `sha256-full/2`) is a sha256 over every byte of every file at
+    the top of the checkpoint and every file the index names, subdirectories included, symlinks
+    followed. Each one must be a regular file or the identity fails naming it (a broken link, a FIFO,
+    or a directory where config.json, the index or a `*.safetensors` shard should be). Only dotfiles
+    other than `.safetensors` ones, and other directories, are left out. So it covers the weights,
+    config.json, the index and the tokenizer files whatever a model calls them (`tokenizer.json`,
+    `tiktoken.model`, `chat_template.jinja`, ...),
+    and also `generation_config.json` and any incidental file such as a README, which change it too. It
+    costs one read of the checkpoint and is taken before and after the measurements. An identity from
+    `sha256-full/1`, which left out everything but config.json, the index and the shards, never
+    matches a `/2` one, so an oracle run recorded before the change must be rerun to be compared.
 
 The agent loop, sandbox, budget proxy and ledger come later.
 
