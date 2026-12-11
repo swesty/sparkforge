@@ -1620,7 +1620,8 @@ fn moe_gate_up_releases_the_routing_before_down_launches() {
 fn moe_down_prefetches_routed_tiles_only_when_a_cta_covers_whole_tiles() {
     // 768 / 64 = 12 output tiles, not a multiple of the 8 warps per CTA: the F9 kernels still generate,
     // and down skips its routed prefetch (it would span two slots or splits) instead of failing to build.
-    for hidden in [2560, 768] {
+    // 2560 / 64 = 40 tiles, a multiple of 8: the routed prefetch is on. 768 / 64 = 12: it is off.
+    for (hidden, prefetch) in [(2560, true), (768, false)] {
         let mut v = raw();
         match v.get_mut("text_config") {
             Some(text) if text.is_object() => text["hidden_size"] = json!(hidden),
@@ -1636,6 +1637,19 @@ fn moe_down_prefetches_routed_tiles_only_when_a_cta_covers_whole_tiles() {
         assert!(!src.contains("static_assert(H_TILES % WARPS"), "the prefetch layout must not stop other widths building");
         let body = codegen::strip_comments(codegen::kernel_body(src, "moe_mixed_down").unwrap());
         assert!(body.contains("DN_RUN_PREFETCH && blockIdx.x * WARPS < DN_UNITS"), "down's routed prefetch is not guarded");
+        // The guard's value, not just its name: evaluate the emitted condition from the emitted constants.
+        let ns_start = src.find("namespace moe_mixed_ns {").expect("F9 namespace");
+        let ns = codegen::strip_comments(&src[ns_start..]);
+        let constant = |name: &str| -> usize {
+            let at = ns.find(&format!(" {name} = ")).unwrap_or_else(|| panic!("F9 constant {name} is not emitted"));
+            let rest = &ns[at + name.len() + 4..];
+            rest[..rest.find([',', ';']).unwrap()].trim().parse().unwrap_or_else(|_| panic!("F9 constant {name} is not a literal"))
+        };
+        assert!(ns.contains("H_TILES = H / 64,"), "H_TILES is not H / 64");
+        assert!(ns.contains("constexpr bool DN_RUN_PREFETCH = H_TILES % WARPS == 0;"), "the routed-prefetch condition changed");
+        let (h, warps) = (constant("H"), constant("WARPS"));
+        assert_eq!(h, hidden);
+        assert_eq!((h / 64) % warps == 0, prefetch, "H = {hidden}: DN_RUN_PREFETCH is {} with WARPS = {warps}", !prefetch);
     }
 }
 
