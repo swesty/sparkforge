@@ -187,10 +187,13 @@ Built so far:
     configuration; a container whose name collides with the random one a launch makes (48 bits for a
     server, 32 for the registry read), which the cleanup would remove; and a power loss right after a
     run, since the files aren't synced to disk (the oracle refuses a bundle that didn't survive).
-  - The checkpoint identity (scheme `sha256-full/2`) is a sha256 over every byte of every regular
-    file at the top of the checkpoint (symlinks followed, dotfiles other than `.safetensors` ones left
-    out, a broken symlink refused) and every file the index names, subdirectories included. So it covers the weights, config.json, the index and the tokenizer
-    files whatever a model calls them (`tokenizer.json`, `tiktoken.model`, `chat_template.jinja`, ...),
+  - The checkpoint identity (scheme `sha256-full/2`) is a sha256 over every byte of every file at
+    the top of the checkpoint and every file the index names, subdirectories included, symlinks
+    followed. Each one must be a regular file or the identity fails naming it (a broken link, a FIFO,
+    or a directory where config.json, the index or a `*.safetensors` shard should be). Only dotfiles
+    other than `.safetensors` ones, and other directories, are left out. So it covers the weights,
+    config.json, the index and the tokenizer files whatever a model calls them (`tokenizer.json`,
+    `tiktoken.model`, `chat_template.jinja`, ...),
     and also `generation_config.json` and any incidental file such as a README, which change it too. It
     costs one read of the checkpoint and is taken before and after the measurements. An identity from
     `sha256-full/1`, which left out everything but config.json, the index and the shards, never

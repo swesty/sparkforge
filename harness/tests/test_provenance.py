@@ -1,8 +1,10 @@
 import json
+import os
+import re
 
 import pytest
 
-from sparkforge_harness.provenance import checkpoint_identity
+from sparkforge_harness.provenance import IdentityError, checkpoint_identity
 
 
 def fake_checkpoint(d, seed: int):
@@ -111,12 +113,12 @@ def test_a_config_json_that_is_a_directory_is_refused_and_a_symlinked_one_counts
     real = (d / "config.json").read_bytes()
     (d / "config.json").unlink()
     (d / "config.json").mkdir()
-    with pytest.raises(FileNotFoundError, match="no config.json file"):
+    with pytest.raises(IdentityError, match="config.json is a directory"):
         checkpoint_identity(d)
     (d / "config.json").rmdir()
     (tmp_path / "cfgdir").mkdir()
     (d / "config.json").symlink_to(tmp_path / "cfgdir")
-    with pytest.raises(FileNotFoundError, match="no config.json file"):
+    with pytest.raises(IdentityError, match="config.json is a directory"):
         checkpoint_identity(d)
     (d / "config.json").unlink()
     (tmp_path / "config-blob").write_bytes(real)
@@ -147,21 +149,6 @@ def test_an_index_replaced_while_the_files_are_read_is_recorded_as_the_version_i
     got = checkpoint_identity(d)
     assert got == expected  # the first index and its shard, not the second index beside the first's shard
     assert ["model.safetensors.index.json", len(first), prov._sha(first.encode())] in got["files"]
-
-
-@pytest.mark.parametrize("name", ["model.safetensors", "tokenizer.json"])
-def test_a_broken_symlink_is_refused_rather_than_left_out(tmp_path, name):
-    """codex fp:e5f7c6c6fae6: an unindexed snapshot whose weight blob was deleted from the cache
-    must not get an identity with the weights silently missing."""
-    d = fake_checkpoint(tmp_path / "c", seed=1)
-    blob = tmp_path / "blob"
-    blob.write_bytes((d / "model.safetensors").read_bytes())
-    (d / name).unlink(missing_ok=True)
-    (d / name).symlink_to(blob)
-    checkpoint_identity(d)  # whole, it has an identity
-    blob.unlink()
-    with pytest.raises(FileNotFoundError, match=f"{name} is missing or a broken link"):
-        checkpoint_identity(d)
 
 
 @pytest.mark.parametrize("when", ["before the listing", "after the listing"])
@@ -195,3 +182,90 @@ def test_a_dot_prefixed_unindexed_shard_is_covered_and_other_dotfiles_are_not(tm
     assert checkpoint_identity(a)["sha256"] == before["sha256"]
     (a / ".model.safetensors").write_bytes(b"two")
     assert checkpoint_identity(a)["sha256"] != before["sha256"]
+
+
+def _break(path, kind, tmp_path):
+    """Put something other than a regular file at `path`."""
+    path.unlink(missing_ok=True)
+    if kind == "a broken link":
+        path.symlink_to(tmp_path / "deleted-blob")
+    elif kind == "a directory":
+        path.mkdir()
+    elif kind == "a link to a directory":
+        (tmp_path / "somedir").mkdir(exist_ok=True)
+        path.symlink_to(tmp_path / "somedir")
+    elif kind == "a FIFO":
+        os.mkfifo(path)
+    elif kind == "a symlink loop":
+        path.symlink_to(path)
+
+
+KINDS = ["a broken link", "a directory", "a link to a directory", "a FIFO", "a symlink loop"]
+
+
+def indexed_checkpoint(d):
+    d = fake_checkpoint(d, seed=1)
+    (d / "tokenizer.json").write_text("tok")
+    (d / ".model.safetensors").write_bytes(b"dot shard")
+    (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "model.safetensors"}}))
+    return d
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("name", ["config.json", "model.safetensors.index.json", "model.safetensors",
+                                  ".model.safetensors"])
+def test_a_data_name_that_isnt_a_regular_file_fails_the_identity_naming_it(tmp_path, name, kind):
+    """codex fp:e5f7c6c6fae6, fp:9242f20e01a0, fp:ef9f786ba99a: a name a loader reads as checkpoint
+    data (config.json, the index, any *.safetensors, dot-prefixed too) is never left out. Whatever it
+    is instead of a file (a cache blob deleted from under a snapshot, a directory, a FIFO), the call
+    raises naming it, and a FIFO doesn't block it."""
+    d = indexed_checkpoint(tmp_path / "c")
+    checkpoint_identity(d)  # whole, it has an identity
+    _break(d / name, kind, tmp_path)
+    with pytest.raises((FileNotFoundError, IdentityError), match=re.escape(str(d / name))):
+        checkpoint_identity(d)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_any_other_name_fails_the_identity_unless_it_is_a_directory(tmp_path, kind):
+    d = indexed_checkpoint(tmp_path / "c")
+    _break(d / "tokenizer.json", kind, tmp_path)
+    if kind in ("a directory", "a link to a directory"):
+        assert "tokenizer.json" not in [f[0] for f in checkpoint_identity(d)["files"]]
+    else:
+        with pytest.raises((FileNotFoundError, IdentityError), match="tokenizer.json"):
+            checkpoint_identity(d)
+
+
+def test_a_broken_index_link_is_not_the_same_as_no_index(tmp_path):
+    """codex fp:9242f20e01a0: an unindexed checkpoint that gains a dangling index link fails instead
+    of keeping its unindexed identity."""
+    d = fake_checkpoint(tmp_path / "c", seed=1)
+    checkpoint_identity(d)
+    (d / "model.safetensors.index.json").symlink_to(tmp_path / "deleted-blob")
+    with pytest.raises(FileNotFoundError, match="model.safetensors.index.json is missing or a broken link"):
+        checkpoint_identity(d)
+
+
+def test_dot_entries_of_any_kind_and_unindexed_subdirectories_change_nothing(tmp_path):
+    d = fake_checkpoint(tmp_path / "c", seed=1)
+    before = checkpoint_identity(d)
+    (d / ".DS_Store").write_bytes(b"\0")
+    os.mkfifo(d / ".fifo")
+    (d / ".gone").symlink_to(tmp_path / "deleted")
+    (d / "original").mkdir()
+    (d / "original" / "consolidated.safetensors").write_bytes(b"x")
+    assert checkpoint_identity(d) == before
+
+
+def test_an_indexed_shard_with_a_dot_name_is_covered_and_one_that_is_a_directory_fails(tmp_path):
+    d = fake_checkpoint(tmp_path / "c", seed=1)
+    (d / ".shard.bin").write_bytes(b"1")
+    (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": ".shard.bin"}}))
+    before = checkpoint_identity(d)["sha256"]
+    (d / ".shard.bin").write_bytes(b"2")
+    assert checkpoint_identity(d)["sha256"] != before
+    (d / ".shard.bin").unlink()
+    (d / ".shard.bin").mkdir()
+    with pytest.raises(IdentityError, match=re.escape(".shard.bin is a directory")):
+        checkpoint_identity(d)
