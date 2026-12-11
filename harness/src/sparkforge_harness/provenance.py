@@ -3,8 +3,8 @@
 A checkpoint's identity is a SHA-256 over a list of files, each as its path, size and the SHA-256 of
 its whole content: every regular file at the top of the checkpoint (symlinks followed, names
 starting with "." left out) and every file the safetensors index's `weight_map` names, which may sit
-in a subdirectory; a name that leaves the checkpoint directory is refused. config.json must be there.
-So the identity covers the weights, the config and the tokenizer files (tokenizer.json,
+in a subdirectory; a name that leaves the checkpoint directory is refused. config.json must be a
+file (or a symlink to one). So the identity covers the weights, the config and the tokenizer files (tokenizer.json,
 tokenizer_config.json, tiktoken.model, chat_template.jinja and the rest, whatever names a model
 uses), and also generation_config.json and any incidental file such as a README: a change to any of
 them changes the identity. Every byte counts, so two checkpoints get the same identity only if all
@@ -57,15 +57,21 @@ def covered_paths(ckpt: Path, index_bytes: bytes | None) -> list[str]:
     return sorted(names)
 
 
+INDEX = "model.safetensors.index.json"
+
+
 def checkpoint_identity(ckpt: Path) -> dict:
     ckpt = Path(ckpt)
-    (ckpt / "config.json").stat()  # a checkpoint without one is refused, as before, with FileNotFoundError
-    index = ckpt / "model.safetensors.index.json"
+    if not (ckpt / "config.json").is_file():  # a symlink to a file is one; a directory isn't
+        raise FileNotFoundError(f"{ckpt} has no config.json file, so it isn't a checkpoint")
+    index = ckpt / INDEX
     index_bytes = index.read_bytes() if index.is_file() else None
-    rec = {
-        "scheme": SCHEME,
-        "files": [[rel, (ckpt / rel).stat().st_size, file_digest(ckpt / rel)]
-                  for rel in covered_paths(ckpt, index_bytes)],
-    }
+    # The index is recorded from the same bytes its shard list came from, so an index replaced while
+    # the files are read can't pair one version's digest with the other's shards.
+    files = [[rel, (ckpt / rel).stat().st_size, file_digest(ckpt / rel)]
+             for rel in covered_paths(ckpt, index_bytes) if rel != INDEX]
+    if index_bytes is not None:
+        files.append([INDEX, len(index_bytes), _sha(index_bytes)])
+    rec = {"scheme": SCHEME, "files": sorted(files)}
     rec["sha256"] = _sha(json.dumps(rec, sort_keys=True).encode())
     return rec

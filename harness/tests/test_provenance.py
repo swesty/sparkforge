@@ -102,3 +102,48 @@ def test_a_checkpoint_without_a_config_is_refused(tmp_path):
     (d / "config.json").unlink()
     with pytest.raises(FileNotFoundError):
         checkpoint_identity(d)
+
+
+def test_a_config_json_that_is_a_directory_is_refused_and_a_symlinked_one_counts(tmp_path):
+    """codex fp:29fc1f3c156b: a directory at config.json passed a bare existence check and was then
+    left out of the identity."""
+    d = fake_checkpoint(tmp_path / "c", seed=1)
+    real = (d / "config.json").read_bytes()
+    (d / "config.json").unlink()
+    (d / "config.json").mkdir()
+    with pytest.raises(FileNotFoundError, match="no config.json file"):
+        checkpoint_identity(d)
+    (d / "config.json").rmdir()
+    (tmp_path / "cfgdir").mkdir()
+    (d / "config.json").symlink_to(tmp_path / "cfgdir")
+    with pytest.raises(FileNotFoundError, match="no config.json file"):
+        checkpoint_identity(d)
+    (d / "config.json").unlink()
+    (tmp_path / "config-blob").write_bytes(real)
+    (d / "config.json").symlink_to(tmp_path / "config-blob")  # a Hugging Face snapshot's layout
+    ida = checkpoint_identity(d)
+    assert "config.json" in [f[0] for f in ida["files"]]
+    assert ida["sha256"] == checkpoint_identity(fake_checkpoint(tmp_path / "plain", seed=1))["sha256"]
+
+
+def test_an_index_replaced_while_the_files_are_read_is_recorded_as_the_version_its_shards_came_from(
+        tmp_path, monkeypatch):
+    """codex fp:e2bea752c1f4: the shard list and the index's digest must come from the same bytes."""
+    import sparkforge_harness.provenance as prov
+    d = fake_checkpoint(tmp_path / "c", seed=1)
+    (d / "weights").mkdir()
+    (d / "weights" / "a.safetensors").write_bytes(b"a" * 64)
+    (d / "weights" / "b.safetensors").write_bytes(b"b" * 64)
+    first = json.dumps({"weight_map": {"t": "weights/a.safetensors"}})
+    (d / "model.safetensors.index.json").write_text(first)
+    expected = checkpoint_identity(d)
+    listed = prov.covered_paths
+
+    def list_then_replace(ckpt, index_bytes):
+        names = listed(ckpt, index_bytes)
+        (d / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"t": "weights/b.safetensors"}}))
+        return names
+    monkeypatch.setattr(prov, "covered_paths", list_then_replace)
+    got = checkpoint_identity(d)
+    assert got == expected  # the first index and its shard, not the second index beside the first's shard
+    assert ["model.safetensors.index.json", len(first), prov._sha(first.encode())] in got["files"]
