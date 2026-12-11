@@ -77,8 +77,9 @@ pub struct VerifyRecord {
     /// ([`crate::gaps::PlainForm`]): it passing verifies nothing about the model.
     pub stand_in: bool,
     /// True when the row checks the model's own kernels but an unread key the plan ignores may
-    /// change what they compute ([`crate::gaps::StandIns::unknown`]): a pass says nothing certain
-    /// about the model, so it is not counted in `verified`.
+    /// change what they compute, or nothing has checked the planner against the model's family
+    /// ([`crate::gaps::StandIns::unknown`]): a pass says nothing certain about the model, so it is
+    /// not counted in `verified`.
     pub behaviour_unknown: bool,
     pub us: Option<f64>,
     pub gbs: Option<f64>,
