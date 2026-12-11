@@ -198,8 +198,9 @@ def speedbar_main(a) -> int:
         return fail(f"{e}; the judge directory has no manifest, or one whose speedbar.json was never published, "
                     "so nothing reads it")
     for c in bar["contexts"]:
-        print(f"speedbar: vLLM ctx {c['ctx']}: {c['e2e_s']:.3f} s request to last timed token, "
-              f"decode {c['decode_tok_s']:.2f} tok/s (information)")
+        rate = (f"decode {c['decode_tok_s']:.2f} tok/s (information)" if c["decode_tok_s"] is not None
+                else "decode rate not measured (no stream gave a decode window)")
+        print(f"speedbar: vLLM ctx {c['ctx']}: {c['e2e_s']:.3f} s request to last timed token, {rate}")
     if bar["kind"] == "failed":
         print(f"speedbar: no bar, and the run must stop before any agent starts: {bar['why']}", file=sys.stderr)
         return 3

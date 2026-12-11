@@ -110,7 +110,9 @@ Built so far:
     from the recipe once the GPU is idle, warms it up at each context on the fixed prompts, and
     decodes each timed sequence once: single stream, greedy, `logprobs` 1, steps+1 tokens. The time is
     taken at the client, from the request to the last timed token, so work vLLM moves into prefill
-    counts. Each measurement runs under the same GPU watch as the oracle; an overlapped one is
+    counts. The decode rate beside it is for information only: a stream that gives no decode window
+    (every token in one event, as from a server that batches its stream) is still a measurement, with
+    the rate recorded as null. Each measurement runs under the same GPU watch as the oracle; an overlapped one is
     discarded and retried (even when its request failed, while the server is still up), and the other
     process is never touched.
   - The bar is vLLM's times when vLLM measured and no bar was set, the set bar otherwise, and none

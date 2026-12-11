@@ -42,7 +42,8 @@ speedbar.json (holds no token):
     tokens_source  "vllm" or "held_out_text"
     contexts       vLLM's measurements when it ran: per context e2e_s (median seconds from request to
                    last timed token, the bar's measure), runs_e2e_s, decode_tok_s and runs_decode_tok_s
-                   (for information), ttft_s and the discarded count
+                   (for information: null for a run whose stream gave no decode window, and the median
+                   of the runs that have one), ttft_s and the discarded count
     registry       {"version", "supported"} or {"error"}; also architectures, gpu, steps, reps,
                    checkpoint_identity, timed_sha256, gpu_idle and vllm (recipe_sha256, runner,
                    attempts, failure)
@@ -92,7 +93,8 @@ def context_prompt(base: list[int], ctx: int) -> list[int]:
 
 def decode_rate(chunk_times: list[float], chunk_tokens: list[int], completion_tokens: int) -> float | None:
     """Decode tok/s from a streamed completion, leaving out the first chunk's tokens (they come out
-    of prefill). None when there is nothing after the first chunk."""
+    of prefill). None when there is nothing after the first chunk or no time between the first and the
+    last, as when a server sends the whole completion in one event."""
     if len(chunk_times) < 2:
         return None
     window = chunk_times[-1] - chunk_times[0]
@@ -127,7 +129,9 @@ def complete(port: int, model: str, prompt: list[int], produce: int, *, timeout:
     """One streamed greedy completion of exactly `produce` tokens with `logprobs` 1. Returns the
     tokens, each token-bearing chunk's time since the request was sent and its token count, the
     tokens' logprobs, ttft_s, e2e_s (to the last token) and decode_tok_s; or {"error", "detail"} when
-    it isn't a valid measurement. "error" is written here; "detail" may quote the server (judge-only)."""
+    it isn't a valid measurement. "error" is written here; "detail" may quote the server (judge-only).
+    decode_tok_s is information only (the bar is e2e_s), so a stream with no decode window, such as one
+    event carrying every token, is still a measurement, with decode_tok_s None."""
     body = {"model": model, "prompt": prompt, "max_tokens": produce, "min_tokens": produce, "ignore_eos": True,
             "temperature": 0, "stream": True, "stream_options": {"include_usage": True}, "return_token_ids": True,
             "logprobs": 1,  # vLLM then computes a log-softmax every step, as the judge's engines do
@@ -185,11 +189,8 @@ def complete(port: int, model: str, prompt: list[int], produce: int, *, timeout:
         return {"error": f"the completion has {n} tokens, not the {produce} requested"}
     if sum(counts) != n:
         return {"error": f"the stream carried {sum(counts)} token ids but its usage record says {n}"}
-    rate = decode_rate(times, counts, n)
-    if rate is None or not math.isfinite(rate) or rate <= 0:
-        return {"error": f"no decode window: {len(times)} token-bearing chunk(s) for {n} tokens"}
     return {"tokens": ids_all, "chunk_times_s": times, "chunk_tokens": counts, "token_logprobs": lps,
-            "ttft_s": times[0], "e2e_s": times[-1], "decode_tok_s": rate}
+            "ttft_s": times[0], "e2e_s": times[-1], "decode_tok_s": decode_rate(times, counts, n)}
 
 
 def served_root(port: int, model: str, timeout: float = 30) -> str:
@@ -447,8 +448,10 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
         for ctx in s.contexts:
             runs = [m for q, m in zip(seqs, measured) if q["ctx"] == ctx]
             e2e, dec = [m["e2e_s"] for m in runs], [m["decode_tok_s"] for m in runs]
+            rates = [r for r in dec if r is not None]
             bar["contexts"].append({"ctx": ctx, "e2e_s": statistics.median(e2e), "runs_e2e_s": e2e,
-                                    "decode_tok_s": statistics.median(dec), "runs_decode_tok_s": dec,
+                                    "decode_tok_s": statistics.median(rates) if rates else None,
+                                    "runs_decode_tok_s": dec,
                                     "ttft_s": [m["ttft_s"] for m in runs],
                                     "discarded": sum(len(m["discarded"]) for m in runs)})
 
