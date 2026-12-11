@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: MoE decode layer and grouped expert GEMVs
 
-Last checked: 2026-12-10 (sparkforge `68db8e5`; published work looked up 2026-12-02, again for FlashInfer v0.7.7 in
+Last checked: 2026-12-11 (sparkforge `68db8e5` plus SHA-995's branch; published work looked up 2026-12-02, again for FlashInfer v0.7.7 in
 SHA-1194, and for PDL prefetch and memory visibility in SHA-995's planning check). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md); routing statistics are in [../moe-routing-flash-next.md](../moe-routing-flash-next.md).
 
@@ -41,6 +41,7 @@ probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Percentages are of 262
 | Flash Next `moe_mixed_gate_up` (10 routed NVFP4 + shared MXFP8 gate/up, SiLU, shared gate) | 21.9 MB (Nsight Compute; planner 21.8) | in the layer row | 4.98 ms, 210 GB/s (80%), 0.99 ms over floor | measured |
 | Flash Next `moe_mixed_down` (routed + shared down, weighted combine) | 11.0 MB (Nsight Compute; planner 10.9) | in the layer row | 2.55 ms, 206 GB/s (78%), 0.55 ms over floor | measured |
 | Flash Next MoE layer, 3 launches | 35.3 MB | 150.9 µs, 234 GB/s (89%); 144.6–147.2 µs in PRs #51 and #54 | 8.35 ms, 203 GB/s (77%) | measured |
+| Flash Next MoE layer, PDL-chained graph of router, gate/up and down (`verify`'s `moe layer pdl` row) | 35.3 MB plus the router's 2.6 MB | 133.8–141.8 µs per layer with SHA-995's prefetch, against 139.2–146.2 µs without it, 6 alternating rounds | not traced | measured: probes:SHA-995-moe-down-prefetch/README.md (A/B 2) |
 | Qwen3-30B-A3B MoE layer (BF16, 128 experts, top 8, no shared expert), 3 launches | 76.0 MB per expert set | 322–335 µs, 227–236 GB/s (86–90%) | not traced | measured: baseline run, `docs/kernels.md` Part 4 |
 | Qwen3-30B-A3B `moe_router` (128 × 2,048, top 8) | 0.5 MB | 7.9 µs, 66 GB/s | not traced | measured: baseline run |
 | Grouped NVFP4 `gemv_expert_gate_up`, Flash Next, 10 experts | 18.4 MB | 82.8 µs, 223 GB/s (85%) | composed path only | measured: baseline run |
@@ -95,6 +96,7 @@ CTAs with 3 K splits, 8 warps each (measured: baseline run output; code: `plan_m
 | Split K to the 20-warps-per-SM knee, without the dense GEMV's one-wave cap (the shared expert's CTAs fill the tail) | adopted in F9 | code: `knee_splits`, `plan_moe_mixed` in `src/plan.rs` |
 | Shared down rows summed in f64 in the down partials, so a row sum past the f32 range survives the gate | adopted, no bandwidth cost measured separately | code: `MoeMixedPlan::dn_workspace_bytes` in `src/plan.rs`; PR #42 |
 | PDL phase 2 on the decode graph: dense GEMVs prefetch before the wait, MoE kernels wait first | `moe_mixed_down`'s critical-path time rose 1.08 ms per step while the step fell 0.56 ms overall | measured: probes:SHA-948-pdl/README.md |
+| SHA-995: `moe_mixed_gate_up` waits, fences, then releases `moe_mixed_down`; down prefetches its routed tiles (reading `ids` with `__ldcg` as a hint) and both kernels prefetch the shared expert's rows before their wait | adopted. Paired 4K step against main `68db8e5`, 6 of 6 pairs faster (p = 1/64): median 0.28 ms per step (about 0.8%), mean 0.74 ms inflated by one slow base run, sign-test bounds +0.02 to +3.16 ms. Greedy output identical in all 12 runs. The chained layer in `verify` gained about 5 µs per layer | measured: probes:SHA-995-moe-down-prefetch/README.md, runs `2026-12-11-SHA-995-step-*` |
 | gb10-kernel-lab: profile vLLM's b12x prefill MoE kernel (4,096-token chunks) toward a rewrite | it filled L2 from DRAM at 178 GB/s, 75% of achievable, reading only 8% more than the unique bytes; the rewrite was stopped as worth 3–5% of prefill. Prefill, not decode, but the same lesson: measure the floor before a rewrite | measured: lab:REPORT.md §13.11 |
 
 ## Published, not yet tried on GB10
@@ -123,15 +125,16 @@ tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before tr
 
 ## Open questions
 
-- **Can `moe_mixed_down` stream its weights during `moe_mixed_gate_up`?** Built in SHA-995: `moe_mixed_gate_up` waits,
+- **Can `moe_mixed_down` stream its weights during `moe_mixed_gate_up`?** Answered in SHA-995: yes, and the
+  step got about 0.28 ms faster (median, paired rule; see "Tried, and what happened"). `moe_mixed_gate_up` waits,
   runs a device-scope fence, then calls `pdl_launch_dependents()`. A release fence before `launch_dependents`
   synchronizes with the start of the dependent grid (published: CUDA Programming Guide 13.5, "Fine-Grained
   Synchronization", updated 2026-10-31), so `moe_mixed_down`'s CTAs start after the router's `ids` are released.
   Down reads `ids` with `__ldcg` (the buffer is one output reused by every layer, and L1 is not coherent) only as a
   prefetch hint: its loads after the wait read `ids` again, so a stale id costs a wasted prefetch, never a wrong
   result (code: `MOE_MIXED` in `src/codegen.rs`). Both kernels also prefetch the shared expert's rows, which depend on
-  no routing. The step decides, by the paired rule in [../README.md](../README.md) ("Reading the numbers"); rank the
-  MoE window as well, to see where the time moved.
+  no routing. Still open: where the time moved inside the MoE window (an nsys window ranking on both builds), and
+  whether gate/up's routed tiles can start earlier (they depend on the router, which runs right before it).
 - **How much do registers and wave tails cost?** Decision experiment (SHA-804): bring gate/up to 64 registers or fewer
   and size both grids to whole waves on 48 SMs (or persistent CTAs), one change at a time, in the graph. Done at 90% of
   262.6 GB/s.
