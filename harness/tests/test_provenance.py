@@ -182,3 +182,16 @@ def test_a_config_removed_after_the_check_fails_the_identity(tmp_path, monkeypat
     monkeypatch.setattr(prov, "covered_paths", remove_then_list)
     with pytest.raises(FileNotFoundError, match="config.json"):
         checkpoint_identity(d)
+
+
+def test_a_dot_prefixed_unindexed_shard_is_covered_and_other_dotfiles_are_not(tmp_path):
+    """codex fp:c7078d4c3de1: the old `*.safetensors` glob (and the oracle's own) matches
+    .model.safetensors, so its bytes must stay in the identity; .DS_Store still changes nothing."""
+    a = fake_checkpoint(tmp_path / "a", seed=1)
+    (a / ".model.safetensors").write_bytes(b"one")
+    before = checkpoint_identity(a)
+    assert ".model.safetensors" in [f[0] for f in before["files"]]
+    (a / ".DS_Store").write_bytes(b"\0")
+    assert checkpoint_identity(a)["sha256"] == before["sha256"]
+    (a / ".model.safetensors").write_bytes(b"two")
+    assert checkpoint_identity(a)["sha256"] != before["sha256"]

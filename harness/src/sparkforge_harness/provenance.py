@@ -2,7 +2,8 @@
 
 A checkpoint's identity is a SHA-256 over a list of files, each as its path, size and the SHA-256 of
 its whole content: every regular file at the top of the checkpoint (symlinks followed, names
-starting with "." left out) and every file the safetensors index's `weight_map` names, which may sit
+starting with "." left out unless they end in ".safetensors", which the oracle's own scan reads) and
+every file the safetensors index's `weight_map` names, which may sit
 in a subdirectory; a name that leaves the checkpoint directory is refused. config.json must be a
 file (or a symlink to one) and its bytes are always in the identity, and a broken symlink (a cache
 blob deleted from under a snapshot) is refused rather than left out. So the identity covers the weights, the config and the tokenizer files (tokenizer.json,
@@ -37,11 +38,13 @@ class IdentityError(ValueError):
 
 def covered_paths(ckpt: Path, index_bytes: bytes | None) -> list[str]:
     """The paths, relative to `ckpt` and sorted, of the files the identity covers: every regular
-    file at the top of the checkpoint whose name doesn't start with "." and every file the index
+    file at the top of the checkpoint whose name doesn't start with "." (or ends in ".safetensors",
+    since a `*.safetensors` glob matches a dot-prefixed shard) and every file the index
     maps a tensor to. A broken symlink is listed too, so reading it fails instead of the file it
     stood for silently dropping out."""
     names = {p.name for p in ckpt.iterdir()
-             if not p.name.startswith(".") and (p.is_file() or (p.is_symlink() and not p.exists()))}
+             if (not p.name.startswith(".") or p.name.endswith(".safetensors"))
+             and (p.is_file() or (p.is_symlink() and not p.exists()))}
     if index_bytes is not None:
         try:
             weight_map = json.loads(index_bytes).get("weight_map")

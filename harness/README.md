@@ -188,8 +188,8 @@ Built so far:
     server, 32 for the registry read), which the cleanup would remove; and a power loss right after a
     run, since the files aren't synced to disk (the oracle refuses a bundle that didn't survive).
   - The checkpoint identity (scheme `sha256-full/2`) is a sha256 over every byte of every regular
-    file at the top of the checkpoint (symlinks followed, dotfiles left out) and every file the index
-    names, subdirectories included. So it covers the weights, config.json, the index and the tokenizer
+    file at the top of the checkpoint (symlinks followed, dotfiles other than `.safetensors` ones left
+    out, a broken symlink refused) and every file the index names, subdirectories included. So it covers the weights, config.json, the index and the tokenizer
     files whatever a model calls them (`tokenizer.json`, `tiktoken.model`, `chat_template.jinja`, ...),
     and also `generation_config.json` and any incidental file such as a README, which change it too. It
     costs one read of the checkpoint and is taken before and after the measurements. An identity from
