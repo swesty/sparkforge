@@ -167,13 +167,16 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   run), carries `behaviour_unknown: true` in `--json`, and is not counted as verified either. Any unread key may
   change the decode and prefill step checks. A key whose effect is known changes only its kernels
   (`final_logit_softcapping`: the kernels that produce or read the logits); any other unread key may change every
-  row, so none is verified. A row that is a stand-in reads `stand-in`.
+  row, so none is verified. A family no shipped config covers (an `unknown_family` gap) is the same as such a key:
+  every row checks the kernels against the planner's math, which nothing has checked against that family, so every
+  row reads `unknown`. A row that is a stand-in reads `stand-in`.
 
   After the table, "Not implemented for this model yet" lists each skipped gap as the work it leaves: a removed
   feature with what was planned in its place and its stand-in kernels, an unread key with the rows it marks
-  unknown, or a family nothing has checked the planner's math against. A last line counts the verified checks, the
-  stand-ins, the checks an unread key may change and the open gaps. `--json` gives `verified`, `stand_ins` and
-  `behaviour_unknown`, and each skipped record adds `replaced_by` and `stand_in_kernels`.
+  unknown, or a family nothing has checked the planner's math against, with the rows it marks unknown. A last line
+  counts the verified checks, the stand-ins, the checks whose behaviour for this model is unknown and the open gaps.
+  `--json` gives `verified`, `stand_ins` and `behaviour_unknown`, and each skipped record adds `replaced_by` and
+  `stand_in_kernels`.
 
 ## Roadmap
 
