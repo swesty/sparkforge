@@ -402,22 +402,72 @@ pub enum PlainForm {
     UnscaledRope,
     /// A dense partial rotary factor other than 1 removed.
     FullRotary,
-    /// An unsupported, conflicting or (dense) mixed-precision `quantization_config` removed.
+    /// An unsupported, conflicting or (dense) mixed-precision `quantization_config` removed, of a
+    /// format that leaves vector weights and short-convolution filters unquantized
+    /// ([`quantization_keeps_filters`]).
     Bf16Weights,
+    /// The same, of a format that leaves vector weights unquantized but may quantize a
+    /// short-convolution filter ([`quantization_keeps_vectors`] without [`quantization_keeps_filters`]).
+    Bf16WeightsAndFilters,
+    /// The same, of a format that may also quantize vector weights (norms, GDN gate parameters),
+    /// or one nothing establishes leaves them alone.
+    Bf16WeightsAndVectors,
     /// Unknown or linear-attention `layer_types` removed (dense): the attention block is a stand-in.
     FullAttention,
 }
 
-pub const PLAIN_FORMS: [PlainForm; 5] =
-    [PlainForm::GroupedQueryAttention, PlainForm::UnscaledRope, PlainForm::FullRotary, PlainForm::Bf16Weights, PlainForm::FullAttention];
+pub const PLAIN_FORMS: [PlainForm; 7] = [PlainForm::GroupedQueryAttention, PlainForm::UnscaledRope, PlainForm::FullRotary,
+    PlainForm::Bf16Weights, PlainForm::Bf16WeightsAndFilters, PlainForm::Bf16WeightsAndVectors, PlainForm::FullAttention];
+
+/// `quant_method`s whose loaders quantize only linear layers or expert weights, so vector weights
+/// and short-convolution filters keep the checkpoint's own type. Read from transformers `4d70fa3`
+/// (`integrations/awq.py`, `bitsandbytes.py`, `finegrained_fp8.py` for `fp8` and `mxfp8`,
+/// `nvfp4.py`, `mxfp4.py`).
+const LINEAR_ONLY_METHODS: [&str; 8] = ["awq", "bitsandbytes", "bitsandbytes_4bit", "bitsandbytes_8bit", "fp8", "mxfp8", "nvfp4", "mxfp4"];
+
+/// `quant_method`s that quantize no norm weight or gate parameter but may quantize a convolution:
+/// GPTQModel `f9c37be` selects `nn.Embedding`, `nn.Linear`, `nn.Conv1d`, `nn.Conv2d` and
+/// `transformers.Conv1D` (`models/_const.py` `SUPPORTS_MODULE_TYPES`; optimum `483a0ee`
+/// `gptq/utils.py` adds `Conv2d`), and NVIDIA ModelOpt `be1bfe5` registers `nn.Conv1d` for
+/// quantization (`nn/modules/quant_conv.py`), turned off by default only for modules named
+/// `*linear_attn.conv1d*`, `*self_attention.conv1d*` or `*mixer.conv1d*`; its `nn.LayerNorm`
+/// wrapper quantizes only the input.
+const CONVOLUTION_METHODS: [&str; 2] = ["gptq", "modelopt"];
+
+/// Whether `q` is a method in [`LINEAR_ONLY_METHODS`], or `compressed-tensors` whose every scheme
+/// targets only `Linear` (a target may name any module class or `re:` pattern, a norm included).
+fn quantizes_only_linear_layers(q: &Value) -> bool {
+    let method = q.get("quant_method").and_then(Value::as_str).unwrap_or("");
+    let only_linear = |group: &Value| group.get("targets").and_then(Value::as_array)
+        .is_some_and(|t| !t.is_empty() && t.iter().all(|x| x == "Linear"));
+    LINEAR_ONLY_METHODS.contains(&method)
+        || (method == "compressed-tensors" && q.get("config_groups").and_then(Value::as_object)
+            .is_some_and(|groups| !groups.is_empty() && groups.values().all(only_linear)))
+}
+
+/// Whether the rejected `quantization_config` `q` establishes that vector weights (norms, GDN gate
+/// parameters) stay unquantized, so a BF16 plan runs them as the model does: a format that
+/// quantizes only linear layers, or one in [`CONVOLUTION_METHODS`]. Anything else, an unknown
+/// method included, may quantize them.
+pub fn quantization_keeps_vectors(q: &Value) -> bool {
+    quantizes_only_linear_layers(q) || CONVOLUTION_METHODS.contains(&q.get("quant_method").and_then(Value::as_str).unwrap_or(""))
+}
+
+/// Whether `q` also establishes that a short-convolution filter stays unquantized: only a format
+/// that quantizes linear layers alone. [`CONVOLUTION_METHODS`] may quantize the filter.
+pub fn quantization_keeps_filters(q: &Value) -> bool {
+    quantizes_only_linear_layers(q)
+}
 
 /// How a weight-reading kernel reads its weights, for [`Facets`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Weights {
     /// No weights.
     None,
-    /// A per-channel vector (a norm weight, a GDN gate parameter, a short convolution).
+    /// A per-channel vector (a norm weight, a GDN gate parameter).
     Vector,
+    /// A short-convolution filter (a depthwise convolution's weight), with or without vectors.
+    Filter,
     /// A lookup table read by row (an embedding).
     Table,
     /// A weight matrix: a GEMV, a GEMM or an MoE expert kernel.
@@ -457,7 +507,8 @@ pub fn facets(entry: &str) -> Option<Facets> {
         _ if ATTENTION_LINEARS.contains(&linear) || OTHER_LINEARS.contains(&linear) => Weights::Matrix,
         "moe_router" | "moe_gate_up" | "moe_down" | "moe_mixed_gate_up" | "moe_mixed_down" | "shared_expert_gate" => Weights::Matrix,
         "embed_gather" | "ple_ngram_gather" => Weights::Table,
-        "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "gdn_recurrence" | "gdn_conv1d" | "gdn_gated_norm" | "ple_conv_norm_apply" => Weights::Vector,
+        "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "gdn_recurrence" | "gdn_gated_norm" => Weights::Vector,
+        "gdn_conv1d" | "ple_conv_norm_apply" => Weights::Filter,
         "rope_kv_append" | "attn_decode_split" | "attn_decode_combine" | "attn_prefill" | "v_nonfinite" | "qsa_index_select"
         | "qsa_sparse_attention" | "residual_add" | "silu_mul" | "argmax_advance"
         | "sample_temperature_partials" | "sample_temperature_advance" | "moe_route_topk" | "moe_combine" => Weights::None,
@@ -471,13 +522,15 @@ pub fn facets(entry: &str) -> Option<Facets> {
 }
 
 impl PlainForm {
-    /// The plain form for a rejected record at `key` (its path without `text_config.`), or None
-    /// when there is none and the record stays in the config. On the hybrid path a partial rotary
-    /// factor and `layer_types` are the model's own layout, so they have none.
-    fn of(key: &str, hybrid: bool) -> Option<Self> {
+    /// The plain form for a rejected record at `key` (its path without `text_config.`) holding
+    /// `value`, or None when there is none and the record stays in the config. On the hybrid path a
+    /// partial rotary factor and `layer_types` are the model's own layout, so they have none.
+    fn of(key: &str, hybrid: bool, value: &Value) -> Option<Self> {
         match key {
             "kv_lora_rank" => Some(PlainForm::GroupedQueryAttention),
-            "quantization_config" => Some(PlainForm::Bf16Weights),
+            "quantization_config" if quantization_keeps_filters(value) => Some(PlainForm::Bf16Weights),
+            "quantization_config" if quantization_keeps_vectors(value) => Some(PlainForm::Bf16WeightsAndFilters),
+            "quantization_config" => Some(PlainForm::Bf16WeightsAndVectors),
             "rope_scaling" | "rope_parameters" => Some(PlainForm::UnscaledRope),
             "partial_rotary_factor" | "rope_parameters.partial_rotary_factor" if !hybrid => Some(PlainForm::FullRotary),
             k if !hybrid && (k == "layer_types" || k.starts_with("layer_types[")) => Some(PlainForm::FullAttention),
@@ -492,6 +545,8 @@ impl PlainForm {
             PlainForm::UnscaledRope => "unscaled RoPE with the config's rope_theta",
             PlainForm::FullRotary => "RoPE over the whole head",
             PlainForm::Bf16Weights => "weights planned without this quantization_config (BF16 unless another one still applies)",
+            PlainForm::Bf16WeightsAndFilters => "weights planned without this quantization_config (BF16 unless another one still applies), short-convolution filters included",
+            PlainForm::Bf16WeightsAndVectors => "weights planned without this quantization_config (BF16 unless another one still applies), norm and other vector weights included",
             PlainForm::FullAttention => "full attention in every layer",
         }
     }
@@ -499,14 +554,18 @@ impl PlainForm {
     /// Whether the generated kernel `entry` is one this plain form replaces, so the model would run
     /// its own kernel there: the attention block for MLA and `layer_types`, the kernels that apply
     /// RoPE for a rope rule, and every kernel reading a weight matrix or table for a quantization
-    /// rule (norm vectors stay: whether a quantization covers them is unknown, and checkpoints keep
-    /// them BF16). A kernel [`facets`] doesn't know is replaced under every rule.
+    /// rule, plus every kernel reading a short-convolution filter when the format may quantize one
+    /// ([`quantization_keeps_filters`]) and every kernel reading a vector weight when it may quantize
+    /// those too ([`quantization_keeps_vectors`]). A kernel [`facets`] doesn't know is replaced under
+    /// every rule.
     pub fn replaces(self, entry: &str) -> bool {
         let Some(f) = facets(entry) else { return true };
         match self {
             PlainForm::GroupedQueryAttention | PlainForm::FullAttention => f.attention_block,
             PlainForm::UnscaledRope | PlainForm::FullRotary => f.applies_rope,
             PlainForm::Bf16Weights => matches!(f.weights, Weights::Matrix | Weights::Table),
+            PlainForm::Bf16WeightsAndFilters => matches!(f.weights, Weights::Matrix | Weights::Table | Weights::Filter),
+            PlainForm::Bf16WeightsAndVectors => matches!(f.weights, Weights::Matrix | Weights::Table | Weights::Vector | Weights::Filter),
         }
     }
 }
@@ -583,7 +642,7 @@ impl AllowGaps {
         if g.kind != GapKind::Rejected || self.kept.iter().any(|k| k.path == g.path && k.reason == g.reason) {
             return None;
         }
-        PlainForm::of(g.path.strip_prefix("text_config.").unwrap_or(&g.path), self.hybrid)
+        PlainForm::of(g.path.strip_prefix("text_config.").unwrap_or(&g.path), self.hybrid, &g.value)
     }
 
     /// The generated kernels of `gen` that `g`'s plain form replaced, in manifest order.
@@ -732,12 +791,12 @@ pub fn allow_gaps(text: &str) -> Result<AllowGaps> {
         };
         // The key's plain form, if it has one. Whether this record's removal changes anything is a
         // separate question (two `layer_types[i]` records remove one array).
-        let Some(form) = PlainForm::of(key, hybrid) else {
+        let Some(form) = PlainForm::of(key, hybrid, &g.value) else {
             kept.push(g.clone());
             continue;
         };
         changed |= match form {
-            PlainForm::GroupedQueryAttention | PlainForm::Bf16Weights => obj.remove(key).is_some(),
+            PlainForm::GroupedQueryAttention | PlainForm::Bf16Weights | PlainForm::Bf16WeightsAndFilters | PlainForm::Bf16WeightsAndVectors => obj.remove(key).is_some(),
             PlainForm::UnscaledRope => match obj.get_mut(key).and_then(Value::as_object_mut) {
                 Some(rope) => rope.remove("rope_type").is_some() | rope.remove("type").is_some(),
                 None => obj.remove(key).is_some(),
