@@ -522,7 +522,10 @@ fn every_kernel_a_removed_feature_changes_is_a_stand_in() {
     // Independent of the classification: perturb the plain spec in what the removed feature governs,
     // regenerate, and every generated kernel whose launch or source changes must be one the rule
     // replaces. For MLA and layer_types that is the attention head width, for a rope rule the
-    // frequencies, for a quantization rule the weight format.
+    // frequencies, for a quantization rule the weight format. The generator has no quantized vector
+    // weight to switch to, so this checks only the matrix and table side of a quantization rule;
+    // `every_kernel_with_a_vector_weight_argument_is_a_stand_in_when_vectors_may_be_quantized` checks
+    // the vector side from the kernels' arguments.
     for form in PLAIN_FORMS {
         for (i, c) in triggers(form).into_iter().enumerate() {
             let a = allow_gaps(&c.to_string()).unwrap();
@@ -605,6 +608,49 @@ fn a_quantization_with_unknown_vector_coverage_marks_the_short_convolution_and_n
     // replaces every vector kernel, and only the vector variant does.
     for k in ["rmsnorm", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "gdn_recurrence", "gdn_conv1d", "gdn_gated_norm", "ple_conv_norm_apply"] {
         assert!(PlainForm::Bf16WeightsAndVectors.replaces(k) && !PlainForm::Bf16Weights.replaces(k), "{k}");
+    }
+}
+
+/// Every argument name the generated kernels take, by what it carries, read from their signatures
+/// in `src/codegen.rs`: a vector weight (a norm weight, a GDN gate parameter, a short-convolution
+/// filter), a matrix or table weight with its scales (`g` is the shared expert's 1-by-hidden gate),
+/// or no weight at all.
+const VECTOR_WEIGHT_ARGS: [&str; 14] =
+    ["w", "qw", "kw", "q_w", "k_w", "norm_w", "norm_weight", "A_log", "dt_bias", "query_norm", "key_norm", "conv_norm", "filter", "conv_w"];
+const MATRIX_WEIGHT_ARGS: [&str; 15] = ["W", "SF", "gscale", "S", "W_down", "W_inject", "W_up", "Wd", "Wgu", "Ws", "Ss", "g", "table", "rows", "global_scale"];
+const NO_WEIGHT_ARGS: [&str; 66] = [
+    "A", "C", "M", "v", "partials", "n", "flag", "gate_up", "seed", "rng_offset", "x", "y", "out", "logits", "token",
+    "pos", "history", "wide", "part_ml", "part_acc", "q", "k_cache", "v_cache", "pos_p", "scale", "qkv", "start",
+    "scale_log2", "v_bad", "experts", "partial", "count", "in", "state_in", "state_out", "conv_in", "conv_out",
+    "state", "block_output", "injection", "normalized", "down", "ids", "weights", "act", "sg", "counter", "block",
+    "key", "value", "position", "embedding", "idx_qk", "raw_ring", "comp", "q_out", "scores", "selected", "projection",
+    "keys", "values", "h", "d", "eps", "temperature", "sample_start",
+];
+
+#[test]
+fn every_kernel_with_a_vector_weight_argument_is_a_stand_in_when_vectors_may_be_quantized() {
+    // Independent of `gaps::facets`: a kernel that takes a vector weight runs a different input
+    // when a format quantizes vectors, so the vector variant must replace it. An argument this test
+    // doesn't know fails it until someone says what the argument carries.
+    let mut with_vectors = std::collections::BTreeSet::new();
+    let mut unsorted = std::collections::BTreeSet::new();
+    for (label, spec) in every_plannable_spec() {
+        for k in codegen::generate(&plan_of(&spec)).kernels.into_iter().filter(|k| k.status == "generated") {
+            for a in &k.args {
+                if !(VECTOR_WEIGHT_ARGS.contains(a) || MATRIX_WEIGHT_ARGS.contains(a) || NO_WEIGHT_ARGS.contains(a)) {
+                    unsorted.insert(format!("{} takes {a}", k.entry));
+                }
+            }
+            if k.args.iter().any(|a| VECTOR_WEIGHT_ARGS.contains(a)) {
+                assert!(PlainForm::Bf16WeightsAndVectors.replaces(&k.entry), "{label}: {} reads a vector weight but is not a stand-in", k.entry);
+                with_vectors.insert(k.entry);
+            }
+        }
+    }
+    assert!(unsorted.is_empty(), "arguments this test doesn't sort into a vector weight, a matrix weight or no weight: {unsorted:?}");
+    // The generated kernels that read a vector weight today, so the check above is not vacuous.
+    for k in ["rmsnorm", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "ple_conv_norm_apply", "gdn_recurrence", "gemv_gdn_in_proj", "gemv_hc_down_inject"] {
+        assert!(with_vectors.contains(k), "{k}: {with_vectors:?}");
     }
 }
 
