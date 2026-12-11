@@ -545,7 +545,7 @@ fn mla_marks_the_attention_block_and_the_step_checks_as_stand_ins() {
     let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
     assert!(report.passed && report.partial);
     assert_eq!((report.verified, report.stand_ins, report.skipped.len()), (verified.len(), 10, 1));
-    assert_eq!(partial_summary(&report), format!("{} check(s) verified for this model, 10 stand-in(s) not counted, 0 check(s) an unread key may change not counted, 1 gap(s) open", verified.len()));
+    assert_eq!(partial_summary(&report), format!("{} check(s) verified for this model, 10 stand-in(s) not counted, 0 check(s) whose behaviour for this model is unknown not counted, 1 gap(s) open", verified.len()));
     let j = serde_json::to_value(&report).unwrap();
     let row_of = |k: &str| j["rows"].as_array().unwrap().iter().find(|r| r["kernel"] == k).unwrap().clone();
     assert_eq!((row_of("decode step")["stand_in"].clone(), row_of("rmsnorm")["stand_in"].clone()), (json!(true), json!(false)));
@@ -614,7 +614,8 @@ fn plain_verify_and_a_partial_plan_that_removed_nothing_have_no_stand_ins() {
         && l.ends_with("; it may change gemv_lm_head, argmax_advance and the step checks, so their rows read unknown")), "{lines:?}");
     assert!(lines.iter().any(|l| l.starts_with("  text_config.d_rel: ")
         && l.ends_with("; its effect on the kernels is unknown until someone reads it, so every row reads unknown")), "{lines:?}");
-    assert!(lines.iter().any(|l| l.contains("nothing has checked that the planner's math matches this family")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.starts_with("  text_config.model_type: ")
+        && l.ends_with("nothing has checked that the planner's math matches this family; until someone checks it, every row reads unknown")), "{lines:?}");
     assert!(a.records(&g).iter().all(|r| r.replaced_by.is_none() && r.stand_in_kernels.is_empty()));
 }
 
@@ -641,7 +642,7 @@ fn a_logit_softcap_marks_the_logit_rows_and_the_step_checks_unknown() {
     let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
     assert!(report.passed && report.partial);
     assert_eq!((report.verified, report.stand_ins, report.behaviour_unknown), (rows.len() - 4, 0, 4));
-    assert_eq!(partial_summary(&report), format!("{} check(s) verified for this model, 0 stand-in(s) not counted, 4 check(s) an unread key may change not counted, 1 gap(s) open", rows.len() - 4));
+    assert_eq!(partial_summary(&report), format!("{} check(s) verified for this model, 0 stand-in(s) not counted, 4 check(s) whose behaviour for this model is unknown not counted, 1 gap(s) open", rows.len() - 4));
     let j = serde_json::to_value(&report).unwrap();
     let row_of = |k: &str| j["rows"].as_array().unwrap().iter().find(|r| r["kernel"] == k).unwrap().clone();
     assert_eq!((row_of("decode step")["behaviour_unknown"].clone(), row_of("decode step")["passed"].clone()), (json!(true), json!(true)));
@@ -661,6 +662,55 @@ fn a_failing_row_an_unread_key_may_change_still_fails_the_run_and_is_not_verifie
     let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
     assert!(!report.passed);
     assert_eq!((report.verified, report.behaviour_unknown), (1, 2));
+}
+
+/// Llama 3.1 8B under a family no shipped config covers, with no other gap.
+fn llama_as_unknown_family() -> Value {
+    let mut c = llama();
+    c["model_type"] = json!("mistral");
+    c
+}
+
+#[test]
+fn an_unknown_family_marks_every_row_unknown_and_none_verified() {
+    // Every row checks the kernels against the planner's math, which nothing has checked against this family.
+    let a = allow_gaps(&llama_as_unknown_family().to_string()).unwrap();
+    assert_eq!(skipped(&a), [(GapKind::UnknownFamily, "model_type")]);
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    assert!(rows.iter().all(|r| stand_ins.unknown(r) && !stand_ins.row(r)));
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    assert!(report.passed && report.partial);
+    assert_eq!((report.verified, report.stand_ins, report.behaviour_unknown), (0, 0, rows.len()));
+    assert_eq!(partial_summary(&report), format!("0 check(s) verified for this model, 0 stand-in(s) not counted, {} check(s) whose behaviour for this model is unknown not counted, 1 gap(s) open", rows.len()));
+    let j = serde_json::to_value(&report).unwrap();
+    assert!(j["rows"].as_array().unwrap().iter().all(|r| r["behaviour_unknown"] == json!(true) && r["stand_in"] == json!(false)));
+    assert_eq!((j["verified"].clone(), j["skipped"][0]["kind"].clone()), (json!(0), json!("unknown_family")));
+    assert_eq!(a.work_lines(&g), [format!("  model_type: {}; until someone checks it, every row reads unknown", a.skipped[0].reason)]);
+
+    // A failing row still fails the run.
+    let rows = vec![row("rmsnorm", &["rmsnorm"], 1.0), row("gemv_down_proj", &["gemv_down_proj"], 1e-3)];
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    assert!(!report.passed);
+    assert_eq!((report.verified, report.behaviour_unknown), (0, 2));
+}
+
+#[test]
+fn a_stand_in_row_stays_a_stand_in_under_an_unknown_family() {
+    let mut c = llama_with_mla();
+    c["model_type"] = json!("mistral");
+    let a = allow_gaps(&c.to_string()).unwrap();
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    assert!(rows.iter().any(|r| r.kernel == "decode step" && stand_ins.row(r)));
+    assert!(rows.iter().all(|r| stand_ins.row(r) != stand_ins.unknown(r)));
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    assert_eq!(report.verified, 0);
+    assert_eq!(report.stand_ins + report.behaviour_unknown, rows.len());
+    let family = a.work_lines(&g).into_iter().find(|l| l.starts_with("  model_type: ")).unwrap();
+    assert!(family.ends_with("; until someone checks it, every row that is not a stand-in reads unknown"), "{family}");
 }
 
 #[test]

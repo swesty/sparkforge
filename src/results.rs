@@ -93,11 +93,13 @@ pub struct VerifyReport {
     /// True when `verify --allow-gaps` planned around blocking gaps: the rows cover only the part
     /// of the config the planner can plan, so a pass is not a pass for the whole model.
     pub partial: bool,
-    /// Rows that passed and check the model's own kernels, with no unread key that may change them.
+    /// Rows that passed and check the model's own kernels, with nothing that leaves their behaviour
+    /// for the model unknown (an unread key that may change them, or an unchecked family).
     pub verified: usize,
     /// Stand-in rows, passed or not; none are counted in `verified`.
     pub stand_ins: usize,
-    /// Rows whose behaviour an unread key may change, passed or not; none are counted in `verified`.
+    /// Rows whose behaviour for the model is unknown, because an unread key may change them or
+    /// nothing has checked the family, passed or not; none are counted in `verified`.
     pub behaviour_unknown: usize,
     /// The blocking gaps the plan set aside, empty unless partial: the work still open for this model.
     pub skipped: Vec<SkippedGap>,
@@ -129,7 +131,7 @@ impl From<&crate::gaps::Gap> for SkippedGap {
 }
 
 /// The report for `verify`'s rows, with the same pass rule as its text output (`err < tol`), the
-/// rows that check `stand_ins` or that an unread key may change, and the blocking gaps
+/// rows that check `stand_ins` or whose behaviour it leaves unknown, and the blocking gaps
 /// `verify --allow-gaps` skipped (none for a plain `verify`, with neither).
 pub fn verify_report(rows: &[Row], tol: f64, env: Env, skipped: Vec<SkippedGap>, stand_ins: &crate::gaps::StandIns) -> VerifyReport {
     let rows: Vec<VerifyRecord> = rows.iter().map(|r| VerifyRecord {
@@ -158,7 +160,7 @@ pub fn verify_report(rows: &[Row], tol: f64, env: Env, skipped: Vec<SkippedGap>,
 
 /// The line `verify --allow-gaps` ends a partial result with.
 pub fn partial_summary(r: &VerifyReport) -> String {
-    format!("{} check(s) verified for this model, {} stand-in(s) not counted, {} check(s) an unread key may change not counted, {} gap(s) open",
+    format!("{} check(s) verified for this model, {} stand-in(s) not counted, {} check(s) whose behaviour for this model is unknown not counted, {} gap(s) open",
         r.verified, r.stand_ins, r.behaviour_unknown, r.skipped.len())
 }
 

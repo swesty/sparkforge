@@ -927,7 +927,7 @@ fn main() -> Result<()> {
             if allow_gaps {
                 let listed = sparkforge::gaps::allow_gaps(&text)?;
                 if listed.partial() {
-                    println!("partial result: planning without {} blocking gap(s); a kernel a removed feature replaces is checked as a stand-in, a check an unread key may change reads unknown, neither is counted, and the kernels they would add are not checked:", listed.skipped.len());
+                    println!("partial result: planning without {} blocking gap(s); a kernel a removed feature replaces is checked as a stand-in, a check whose behaviour for this model is unknown (an unread key may change it, or nothing has checked the family) reads unknown, neither is counted, and the kernels they would add are not checked:", listed.skipped.len());
                     for line in listed.lines() { println!("{line}"); }
                 }
             }
@@ -939,7 +939,7 @@ fn main() -> Result<()> {
             codegen::require_generated(&g, &p.model.arch)?;
             let e = sparkforge::runtime::Engine::load(&g, &cuda_include)?;
             let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone() })?;
-            // A stand-in row, or one an unread key may change, says so in place of yes/NO, and NO
+            // A stand-in row, or one whose behaviour for the model is unknown, says so in place of yes/NO, and NO
             // beside it when it failed.
             let ok_width = if rows.iter().any(|r| stand_ins.row(r) || stand_ins.unknown(r)) { 13 } else { 5 };
             println!("{:<28} {:<30} {:>10} {:>ok_width$} {:>10} {:>8}", "kernel", "case", "max err", "ok", "us", "GB/s");

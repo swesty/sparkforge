@@ -533,8 +533,9 @@ pub fn unread_effect_kernels() -> impl Iterator<Item = &'static str> {
 
 /// What a partial plan's `verify` rows check, apart from the model's own kernels:
 /// - the stand-in kernels ([`PlainForm`]): checked, but not the kernels the model runs;
-/// - the rows an unread key may change ([`StandIns::unknown`]): the model's own kernels, run
-///   without whatever the key asks for, so a pass says nothing certain about the model.
+/// - the rows whose behaviour for the model is unknown ([`StandIns::unknown`]): the model's own
+///   kernels, run without whatever an unread key asks for, or checked against planner math nothing
+///   has checked against the model's family, so a pass says nothing certain about the model.
 ///
 /// Neither counts as verified. Empty for a plain `verify`.
 #[derive(Debug, Default)]
@@ -542,10 +543,12 @@ pub struct StandIns {
     entries: BTreeSet<String>,
     /// Whether any feature was removed, which makes every whole-step check a stand-in.
     removed: bool,
-    /// Whether the plan ignores any unread key, which may change every whole-step check.
-    unread: bool,
-    /// Whether an unread key's effect is unknown ([`unread_effect`] is None): it may change any row.
-    unread_anywhere: bool,
+    /// Whether the plan ignores an unread key or the family is unchecked: either may change every
+    /// whole-step check.
+    uncertain: bool,
+    /// Whether that may reach any row: an unread key whose effect is unknown ([`unread_effect`] is
+    /// None), or an unknown family, whose every row checks planner math nothing has checked.
+    uncertain_everywhere: bool,
     /// The kernels unread keys with a known effect may change.
     unread_entries: BTreeSet<String>,
 }
@@ -559,13 +562,14 @@ impl StandIns {
 
     pub fn entries(&self) -> &BTreeSet<String> { &self.entries }
 
-    /// Whether `row` passing says nothing certain about the model because an unread key may change
-    /// what it checks: it is a whole-step check, it covers a kernel an unread key changes, or an
-    /// unread key's effect is unknown. A stand-in row ([`StandIns::row`]) is reported as a
-    /// stand-in instead.
+    /// Whether `row` passing says nothing certain about the model, because an unread key may change
+    /// what it checks or nothing has checked the planner against the model's family: it is a
+    /// whole-step check, it covers a kernel an unread key changes, or an unread key's effect is
+    /// unknown, or the family is. A stand-in row ([`StandIns::row`]) is reported as a stand-in
+    /// instead.
     pub fn unknown(&self, row: &crate::estimate::Row) -> bool {
-        self.unread && !self.row(row)
-            && (self.unread_anywhere || crate::estimate::STEP_CHECKS.contains(&row.kernel.as_str())
+        self.uncertain && !self.row(row)
+            && (self.uncertain_everywhere || crate::estimate::STEP_CHECKS.contains(&row.kernel.as_str())
                 || row.covers.iter().any(|c| self.unread_entries.contains(c)))
     }
 }
@@ -594,12 +598,16 @@ impl AllowGaps {
         for g in &self.skipped {
             s.removed |= self.plain_form(g).is_some();
             s.entries.extend(self.stand_in_kernels(g, gen));
-            if g.kind == GapKind::Unread {
-                s.unread = true;
-                match unread_effect(&g.path) {
-                    Some(kernels) => s.unread_entries.extend(kernels.iter().map(|k| k.to_string())),
-                    None => s.unread_anywhere = true,
+            match g.kind {
+                GapKind::Unread => {
+                    s.uncertain = true;
+                    match unread_effect(&g.path) {
+                        Some(kernels) => s.unread_entries.extend(kernels.iter().map(|k| k.to_string())),
+                        None => s.uncertain_everywhere = true,
+                    }
                 }
+                GapKind::UnknownFamily => (s.uncertain, s.uncertain_everywhere) = (true, true),
+                _ => {}
             }
         }
         s
@@ -617,10 +625,11 @@ impl AllowGaps {
     /// The skipped gaps as the work they leave for this model, one line each after `verify`'s
     /// table: a removed feature with what was planned in its place and its stand-in kernels, an
     /// unread key with the kernels it may change (or that nobody knows them yet), an unknown
-    /// family nothing has checked the planner against. Text from the config is escaped as in
+    /// family nothing has checked the planner against; each says which rows it marks unknown,
+    /// as the table does. Text from the config is escaped as in
     /// [`AllowGaps::lines`].
     pub fn work_lines(&self, gen: &crate::codegen::Generated) -> Vec<String> {
-        // A stand-in row reads `stand-in` even when an unread key may also change it.
+        // A stand-in row reads `stand-in` even when an unread key or an unknown family leaves it in doubt.
         let stand_ins = self.stand_ins(gen);
         self.skipped.iter().map(|g| {
             let path = if g.path.is_empty() { "(config)".to_string() } else { escape_control(&g.path) };
@@ -648,9 +657,9 @@ impl AllowGaps {
                             _ => format!("  {path}: {reason}; it may change only {}, whose rows read stand-in", list(&stand_in)),
                         }
                     }
-                    None if stand_ins.removed => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it, so every row that is not a stand-in reads unknown"),
-                    None => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it, so every row reads unknown"),
+                    None => format!("  {path}: {reason}; its effect on the kernels is unknown until someone reads it, so {}", every_row(stand_ins.removed)),
                 },
+                (GapKind::UnknownFamily, None) => format!("  {path}: {reason}; until someone checks it, {}", every_row(stand_ins.removed)),
                 _ => format!("  {path}: {reason}"),
             }
         }).collect()
@@ -667,6 +676,12 @@ impl AllowGaps {
                 if kept { " (no plain form to plan without, so it stays in the config)" } else { "" })
         }).collect()
     }
+}
+
+/// The rows a gap that may change any of them marks unknown: all but the stand-ins, which after a
+/// removal include the step checks.
+fn every_row(removed: bool) -> &'static str {
+    if removed { "every row that is not a stand-in reads unknown" } else { "every row reads unknown" }
 }
 
 /// `s` with every control character (newline, carriage return, escape, ...) written as its Rust
