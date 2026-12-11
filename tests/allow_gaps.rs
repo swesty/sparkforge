@@ -577,6 +577,38 @@ fn a_quantization_that_targets_norms_marks_a_passing_rmsnorm_row_as_a_stand_in()
 }
 
 #[test]
+fn a_quantization_with_unknown_vector_coverage_marks_the_short_convolution_and_norm_rows_of_flash_next_as_stand_ins() {
+    // Flash Next under an unknown method, planned with `--format nvfp4` as `verify` would be: the
+    // generated kernels that read a vector weight are the PLE short convolution and norm, and the
+    // QSA q/k norms. Each must be a stand-in, not merely left out of `verified` by the unread keys.
+    let mut f: Value = serde_json::from_str(&read("configs/qwen3.8-flash-next-nvfp4.json")).unwrap();
+    f["quantization_config"] = json!({"quant_method": "hqq", "nbits": 4});
+    let (spec, a) = sparkforge::gaps::spec_allowing_gaps(&f.to_string(), Some(WeightFormat::Nvfp4)).unwrap();
+    let quant = a.skipped.iter().find(|g| g.path == "quantization_config").unwrap();
+    assert_eq!(a.plain_form(quant), Some(PlainForm::Bf16WeightsAndVectors));
+    let g = codegen::generate(&plan_of(&spec));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    let vector_rows: Vec<&Row> = rows.iter().filter(|r| facets(&r.kernel).is_some_and(|f| f.weights == sparkforge::gaps::Weights::Vector)).collect();
+    let names: Vec<&str> = vector_rows.iter().map(|r| r.kernel.as_str()).collect();
+    assert_eq!(names, ["qsa_qk_norm_rope_kv_append", "ple_conv_norm_apply", "qsa_index_prep"]);
+    assert!(vector_rows.iter().all(|r| stand_ins.row(r) && !stand_ins.unknown(r)), "{names:?}");
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    let j = serde_json::to_value(&report).unwrap();
+    for k in names {
+        assert!(j["rows"].as_array().unwrap().iter().any(|r| r["kernel"] == k && r["stand_in"] == json!(true) && r["passed"] == json!(true)), "{k}");
+    }
+    assert_eq!(report.verified, 0);
+
+    // The GDN gate, short-convolution and gated-norm kernels are only planned here (the plan has no
+    // GDN layout without the checkpoint's mixed-precision map), so they have no row; the rule still
+    // replaces every vector kernel, and only the vector variant does.
+    for k in ["rmsnorm", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "gdn_recurrence", "gdn_conv1d", "gdn_gated_norm", "ple_conv_norm_apply"] {
+        assert!(PlainForm::Bf16WeightsAndVectors.replaces(k) && !PlainForm::Bf16Weights.replaces(k), "{k}");
+    }
+}
+
+#[test]
 fn only_a_format_known_to_quantize_linear_layers_alone_keeps_vector_weights_verified() {
     use sparkforge::gaps::quantization_keeps_vectors as keeps;
     for method in ["gptq", "awq", "bitsandbytes", "bitsandbytes_4bit", "bitsandbytes_8bit", "fp8", "mxfp8", "nvfp4", "mxfp4", "modelopt"] {
