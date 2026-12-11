@@ -320,6 +320,15 @@ fn triggers(form: PlainForm) -> Vec<Value> {
             vec![c]
         }
         PlainForm::Bf16Weights => {
+            let awq = json!({"quant_method": "awq", "bits": 3, "group_size": 128});
+            let (mut c, mut q): (Value, Value) = (llama(), serde_json::from_str(&read("configs/qwen3-30b-a3b.json")).unwrap());
+            c["quantization_config"] = awq.clone();
+            q["quantization_config"] = awq;
+            vec![c, q]
+        }
+        PlainForm::Bf16WeightsAndFilters => {
+            // GPTQ at a width the planner doesn't take. Its Flash Next case, the one with a short
+            // convolution, is `a_gptq_quantization_marks_a_passing_short_convolution_row_as_a_stand_in_and_keeps_the_norms_verified`.
             let gptq = json!({"quant_method": "gptq", "bits": 3, "group_size": 128});
             let (mut c, mut q): (Value, Value) = (llama(), serde_json::from_str(&read("configs/qwen3-30b-a3b.json")).unwrap());
             c["quantization_config"] = gptq.clone();
@@ -370,7 +379,7 @@ fn every_removal_rule_names_kernels_its_trigger_generates() {
             PlainForm::GroupedQueryAttention | PlainForm::FullAttention => &["rope_kv_append", "attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite",
                 "gemv_qkv_proj", "gemv_o_proj", "gemm_qkv_proj", "gemm_o_proj"],
             PlainForm::UnscaledRope | PlainForm::FullRotary => &["rope_kv_append"],
-            PlainForm::Bf16Weights => &["embed_gather", "gemv_qkv_proj", "gemv_o_proj", "gemv_gate_up_proj", "gemv_down_proj", "gemv_lm_head",
+            PlainForm::Bf16Weights | PlainForm::Bf16WeightsAndFilters => &["embed_gather", "gemv_qkv_proj", "gemv_o_proj", "gemv_gate_up_proj", "gemv_down_proj", "gemv_lm_head",
                 "gemm_qkv_proj", "gemm_o_proj", "gemm_gate_up_proj", "gemm_down_proj"],
             PlainForm::Bf16WeightsAndVectors => &["rmsnorm", "embed_gather", "gemv_qkv_proj", "gemv_o_proj", "gemv_gate_up_proj", "gemv_down_proj", "gemv_lm_head",
                 "gemm_qkv_proj", "gemm_o_proj", "gemm_gate_up_proj", "gemm_down_proj"],
@@ -523,9 +532,9 @@ fn every_kernel_a_removed_feature_changes_is_a_stand_in() {
     // regenerate, and every generated kernel whose launch or source changes must be one the rule
     // replaces. For MLA and layer_types that is the attention head width, for a rope rule the
     // frequencies, for a quantization rule the weight format. The generator has no quantized vector
-    // weight to switch to, so this checks only the matrix and table side of a quantization rule;
-    // `every_kernel_with_a_vector_weight_argument_is_a_stand_in_when_vectors_may_be_quantized` checks
-    // the vector side from the kernels' arguments.
+    // weight or filter to switch to, so this checks only the matrix and table side of a quantization
+    // rule; `every_kernel_with_a_vector_weight_argument_is_a_stand_in_when_vectors_may_be_quantized`
+    // checks the vector and filter side from the kernels' arguments.
     for form in PLAIN_FORMS {
         for (i, c) in triggers(form).into_iter().enumerate() {
             let a = allow_gaps(&c.to_string()).unwrap();
@@ -534,7 +543,7 @@ fn every_kernel_a_removed_feature_changes_is_a_stand_in() {
             match form {
                 PlainForm::GroupedQueryAttention | PlainForm::FullAttention => moved.head_dim /= 2,
                 PlainForm::UnscaledRope | PlainForm::FullRotary => moved.rope_theta *= 4.0,
-                PlainForm::Bf16Weights | PlainForm::Bf16WeightsAndVectors =>
+                PlainForm::Bf16Weights | PlainForm::Bf16WeightsAndFilters | PlainForm::Bf16WeightsAndVectors =>
                     moved.weights = if spec.weights == WeightFormat::Bf16 { WeightFormat::Nvfp4 } else { WeightFormat::Bf16 },
             }
             let (g, h) = (codegen::generate(&plan_of(&spec)), codegen::generate(&plan_of(&moved)));
@@ -570,13 +579,49 @@ fn a_quantization_that_targets_norms_marks_a_passing_rmsnorm_row_as_a_stand_in()
     assert_eq!(record["replaced_by"], json!(PlainForm::Bf16WeightsAndVectors.replaced_by()));
     assert!(a.work_lines(&g)[0].contains("norm and other vector weights included; stand-in kernels: rmsnorm, embed_gather, "), "{:?}", a.work_lines(&g));
 
-    // A format whose loader quantizes only linear layers leaves the BF16 norm check verified.
-    let mut c = llama();
-    c["quantization_config"] = json!({"quant_method": "gptq", "bits": 8, "group_size": 128});
-    let a = allow_gaps(&c.to_string()).unwrap();
-    assert_eq!(a.plain_form(&a.skipped[0]), Some(PlainForm::Bf16Weights));
-    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
-    assert!(!a.stand_in_kernels(&a.skipped[0], &g).contains(&"rmsnorm".to_string()));
+    // A format that quantizes no norm weight leaves the BF16 norm check verified.
+    for (q, form) in [(json!({"quant_method": "awq", "bits": 8, "group_size": 128}), PlainForm::Bf16Weights),
+        (json!({"quant_method": "gptq", "bits": 8, "group_size": 128}), PlainForm::Bf16WeightsAndFilters)] {
+        let mut c = llama();
+        c["quantization_config"] = q;
+        let a = allow_gaps(&c.to_string()).unwrap();
+        assert_eq!(a.plain_form(&a.skipped[0]), Some(form));
+        let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+        assert!(!a.stand_in_kernels(&a.skipped[0], &g).contains(&"rmsnorm".to_string()), "{form:?}");
+    }
+}
+
+#[test]
+fn a_gptq_quantization_marks_a_passing_short_convolution_row_as_a_stand_in_and_keeps_the_norms_verified() {
+    // GPTQ may quantize a convolution (GPTQModel selects `nn.Conv1d` and `nn.Conv2d`) but no norm:
+    // on Flash Next, planned as `verify` would, the PLE short-convolution row is a stand-in and out
+    // of `verified`, while the QSA q/k norm rows are not stand-ins of this rule.
+    let mut f: Value = serde_json::from_str(&read("configs/qwen3.8-flash-next-nvfp4.json")).unwrap();
+    f["quantization_config"] = json!({"quant_method": "gptq", "bits": 3, "group_size": 128});
+    let (spec, a) = sparkforge::gaps::spec_allowing_gaps(&f.to_string(), Some(WeightFormat::Nvfp4)).unwrap();
+    let quant = a.skipped.iter().find(|g| g.path == "quantization_config").unwrap();
+    assert_eq!(a.plain_form(quant), Some(PlainForm::Bf16WeightsAndFilters));
+    let g = codegen::generate(&plan_of(&spec));
+    let kernels = a.stand_in_kernels(quant, &g);
+    assert!(kernels.contains(&"ple_conv_norm_apply".to_string()), "{kernels:?}");
+    for k in ["qsa_qk_norm_rope_kv_append", "qsa_index_prep"] {
+        assert!(g.kernels.iter().any(|x| x.entry == k && x.status == "generated") && !kernels.contains(&k.to_string()), "{k}: {kernels:?}");
+    }
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    let conv = rows.iter().find(|r| r.kernel == "ple_conv_norm_apply").unwrap();
+    assert!(conv.err < 1.0 / 64.0 && stand_ins.row(conv) && !stand_ins.unknown(conv));
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    let j = serde_json::to_value(&report).unwrap();
+    let row = j["rows"].as_array().unwrap().iter().find(|r| r["kernel"] == "ple_conv_norm_apply").unwrap();
+    assert_eq!((row["passed"].clone(), row["stand_in"].clone()), (json!(true), json!(true)));
+    assert_eq!(report.verified, rows.iter().filter(|r| !stand_ins.row(r) && !stand_ins.unknown(r)).count());
+    for k in ["gdn_conv1d", "ple_conv_norm_apply"] {
+        assert!(PlainForm::Bf16WeightsAndFilters.replaces(k) && !PlainForm::Bf16Weights.replaces(k), "{k}");
+    }
+    for k in ["rmsnorm", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "gdn_recurrence", "gdn_gated_norm"] {
+        assert!(!PlainForm::Bf16WeightsAndFilters.replaces(k) && PlainForm::Bf16WeightsAndVectors.replaces(k), "{k}");
+    }
 }
 
 #[test]
@@ -592,7 +637,8 @@ fn a_quantization_with_unknown_vector_coverage_marks_the_short_convolution_and_n
     let g = codegen::generate(&plan_of(&spec));
     let stand_ins = a.stand_ins(&g);
     let rows = rows_like_verify(&g);
-    let vector_rows: Vec<&Row> = rows.iter().filter(|r| facets(&r.kernel).is_some_and(|f| f.weights == sparkforge::gaps::Weights::Vector)).collect();
+    use sparkforge::gaps::Weights;
+    let vector_rows: Vec<&Row> = rows.iter().filter(|r| facets(&r.kernel).is_some_and(|f| matches!(f.weights, Weights::Vector | Weights::Filter))).collect();
     let names: Vec<&str> = vector_rows.iter().map(|r| r.kernel.as_str()).collect();
     assert_eq!(names, ["qsa_qk_norm_rope_kv_append", "ple_conv_norm_apply", "qsa_index_prep"]);
     assert!(vector_rows.iter().all(|r| stand_ins.row(r) && !stand_ins.unknown(r)), "{names:?}");
@@ -612,11 +658,12 @@ fn a_quantization_with_unknown_vector_coverage_marks_the_short_convolution_and_n
 }
 
 /// Every argument name the generated kernels take, by what it carries, read from their signatures
-/// in `src/codegen.rs`: a vector weight (a norm weight, a GDN gate parameter, a short-convolution
-/// filter), a matrix or table weight with its scales (`g` is the shared expert's 1-by-hidden gate),
+/// in `src/codegen.rs`: a vector weight (a norm weight, a GDN gate parameter), a short-convolution
+/// filter, a matrix or table weight with its scales (`g` is the shared expert's 1-by-hidden gate),
 /// or no weight at all.
-const VECTOR_WEIGHT_ARGS: [&str; 14] =
-    ["w", "qw", "kw", "q_w", "k_w", "norm_w", "norm_weight", "A_log", "dt_bias", "query_norm", "key_norm", "conv_norm", "filter", "conv_w"];
+const VECTOR_WEIGHT_ARGS: [&str; 12] =
+    ["w", "qw", "kw", "q_w", "k_w", "norm_w", "norm_weight", "A_log", "dt_bias", "query_norm", "key_norm", "conv_norm"];
+const FILTER_WEIGHT_ARGS: [&str; 2] = ["filter", "conv_w"];
 const MATRIX_WEIGHT_ARGS: [&str; 15] = ["W", "SF", "gscale", "S", "W_down", "W_inject", "W_up", "Wd", "Wgu", "Ws", "Ss", "g", "table", "rows", "global_scale"];
 const NO_WEIGHT_ARGS: [&str; 66] = [
     "A", "C", "M", "v", "partials", "n", "flag", "gate_up", "seed", "rng_offset", "x", "y", "out", "logits", "token",
@@ -630,38 +677,54 @@ const NO_WEIGHT_ARGS: [&str; 66] = [
 #[test]
 fn every_kernel_with_a_vector_weight_argument_is_a_stand_in_when_vectors_may_be_quantized() {
     // Independent of `gaps::facets`: a kernel that takes a vector weight runs a different input
-    // when a format quantizes vectors, so the vector variant must replace it. An argument this test
-    // doesn't know fails it until someone says what the argument carries.
+    // when a format quantizes vectors, so the vector variant must replace it; one that takes a
+    // short-convolution filter, when a format quantizes convolutions, so the filter variant must too.
+    // An argument this test doesn't know fails it until someone says what the argument carries.
     let mut with_vectors = std::collections::BTreeSet::new();
+    let mut with_filters = std::collections::BTreeSet::new();
     let mut unsorted = std::collections::BTreeSet::new();
     for (label, spec) in every_plannable_spec() {
         for k in codegen::generate(&plan_of(&spec)).kernels.into_iter().filter(|k| k.status == "generated") {
             for a in &k.args {
-                if !(VECTOR_WEIGHT_ARGS.contains(a) || MATRIX_WEIGHT_ARGS.contains(a) || NO_WEIGHT_ARGS.contains(a)) {
+                if !(VECTOR_WEIGHT_ARGS.contains(a) || FILTER_WEIGHT_ARGS.contains(a) || MATRIX_WEIGHT_ARGS.contains(a) || NO_WEIGHT_ARGS.contains(a)) {
                     unsorted.insert(format!("{} takes {a}", k.entry));
                 }
             }
             if k.args.iter().any(|a| VECTOR_WEIGHT_ARGS.contains(a)) {
                 assert!(PlainForm::Bf16WeightsAndVectors.replaces(&k.entry), "{label}: {} reads a vector weight but is not a stand-in", k.entry);
-                with_vectors.insert(k.entry);
+                with_vectors.insert(k.entry.clone());
+            }
+            if k.args.iter().any(|a| FILTER_WEIGHT_ARGS.contains(a)) {
+                for form in [PlainForm::Bf16WeightsAndFilters, PlainForm::Bf16WeightsAndVectors] {
+                    assert!(form.replaces(&k.entry), "{label}: {} reads a short-convolution filter but is not a stand-in under {form:?}", k.entry);
+                }
+                with_filters.insert(k.entry);
             }
         }
     }
-    assert!(unsorted.is_empty(), "arguments this test doesn't sort into a vector weight, a matrix weight or no weight: {unsorted:?}");
-    // The generated kernels that read a vector weight today, so the check above is not vacuous.
-    for k in ["rmsnorm", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "ple_conv_norm_apply", "gdn_recurrence", "gemv_gdn_in_proj", "gemv_hc_down_inject"] {
+    assert!(unsorted.is_empty(), "arguments this test doesn't sort into a vector weight, a filter, a matrix weight or no weight: {unsorted:?}");
+    // The generated kernels that read a vector weight or a filter today, so the checks above are
+    // not vacuous.
+    for k in ["rmsnorm", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "ple_conv_norm_apply", "gdn_recurrence", "gemv_hc_down_inject"] {
         assert!(with_vectors.contains(k), "{k}: {with_vectors:?}");
+    }
+    for k in ["ple_conv_norm_apply", "gemv_gdn_in_proj"] {
+        assert!(with_filters.contains(k), "{k}: {with_filters:?}");
     }
 }
 
 #[test]
 fn only_a_format_known_to_quantize_linear_layers_alone_keeps_vector_weights_verified() {
-    use sparkforge::gaps::quantization_keeps_vectors as keeps;
-    for method in ["gptq", "awq", "bitsandbytes", "bitsandbytes_4bit", "bitsandbytes_8bit", "fp8", "mxfp8", "nvfp4", "mxfp4", "modelopt"] {
-        assert!(keeps(&json!({"quant_method": method, "bits": 8})), "{method}");
+    use sparkforge::gaps::{quantization_keeps_filters as keeps_filters, quantization_keeps_vectors as keeps};
+    for method in ["awq", "bitsandbytes", "bitsandbytes_4bit", "bitsandbytes_8bit", "fp8", "mxfp8", "nvfp4", "mxfp4"] {
+        assert!(keeps(&json!({"quant_method": method, "bits": 8})) && keeps_filters(&json!({"quant_method": method, "bits": 8})), "{method}");
+    }
+    // These may quantize a convolution but no norm.
+    for method in ["gptq", "modelopt"] {
+        assert!(keeps(&json!({"quant_method": method, "bits": 8})) && !keeps_filters(&json!({"quant_method": method, "bits": 8})), "{method}");
     }
     let ct = |targets: Value| json!({"quant_method": "compressed-tensors", "config_groups": {"group_0": {"targets": targets}}});
-    assert!(keeps(&ct(json!(["Linear"]))));
+    assert!(keeps(&ct(json!(["Linear"]))) && keeps_filters(&ct(json!(["Linear"]))));
     // compressed-tensors applies each scheme to its targets: module classes or `re:` patterns.
     for targets in [json!(["Linear", "LlamaRMSNorm"]), json!(["re:.*norm.*"]), json!(["re:.*proj"]), json!([]), json!("Linear")] {
         assert!(!keeps(&ct(targets.clone())), "{targets}");
@@ -672,7 +735,7 @@ fn only_a_format_known_to_quantize_linear_layers_alone_keeps_vector_weights_veri
     assert!(!keeps(&json!({"quant_method": "compressed-tensors", "config_groups": {}})));
     // Nothing establishes what these leave alone, so their vector kernels are stand-ins.
     for q in [json!({"quant_method": "hqq"}), json!({"quant_method": "gguf"}), json!({"bits": 4}), json!("gptq"), json!(null)] {
-        assert!(!keeps(&q), "{q}");
+        assert!(!keeps(&q) && !keeps_filters(&q), "{q}");
     }
 }
 
