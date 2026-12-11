@@ -1139,7 +1139,7 @@ namespace moe_mixed_ns {
 // *_RCTAS; one NVFP4 64-row tile, or (gate, up) tile pair, of one slot and K split each, in
 // GEMV_FP4's lane layout) and the shared expert's warps after them (MXFP8, `mx8_dot`), so the
 // format of a CTA is fixed by its blockIdx range.
-constexpr int H = @H@, I = @I@, TOPK = @TOPK@, WARPS = 8, THREADS = WARPS * 32;
+constexpr int H = @H@, I = @I@, TOPK = @TOPK@, E = @E@, WARPS = 8, THREADS = WARPS * 32;
 constexpr int GU_SPLITS = @GU_SPLITS@, GU_KTPS = @GU_KTPS@, GU_RCTAS = @GU_RCTAS@, GU_U = @GU_U@;
 constexpr int DN_SPLITS = @DN_SPLITS@, DN_KTPS = @DN_KTPS@, DN_RCTAS = @DN_RCTAS@, DN_U = @DN_U@;
 constexpr int PAIRS = I / 64, H_TILES = H / 64, GU_KT = H / 16, DN_KT = I / 16;
@@ -1149,6 +1149,9 @@ constexpr unsigned DN_ARRIVALS = TOPK * DN_SPLITS + 64 / WARPS;
 // Per expert: 16-byte weight vectors and scale bytes of gate/up (2I x H) and down (H x I).
 constexpr size_t GU_W = (size_t)2 * I * H / 32, GU_SF = (size_t)2 * I * H / 16, DN_W = (size_t)H * I / 32, DN_SF = (size_t)H * I / 16;
 static_assert(I % 64 == 0 && H % 64 == 0, "F9 pairs 64-row gate and up tiles and maps 8 shared down rows per CTA into one tile");
+// A down routed CTA's warps then share one slot and split and take consecutive tiles, so its routed
+// bytes per K tile are one contiguous run (`moe_mixed_down`'s prefetch).
+static_assert(H_TILES % WARPS == 0, "a down routed CTA covers whole tiles of one slot and split");
 static_assert(GU_RCTAS * WARPS >= GU_UNITS && (GU_RCTAS - 1) * WARPS < GU_UNITS, "gate/up routed CTAs");
 static_assert(DN_RCTAS * WARPS >= DN_UNITS && (DN_RCTAS - 1) * WARPS < DN_UNITS, "down routed CTAs");
 static_assert((GU_SPLITS - 1) * GU_KTPS < GU_KT && GU_SPLITS * GU_KTPS >= GU_KT, "every gate/up split holds K tiles");
@@ -1157,6 +1160,11 @@ static_assert((DN_SPLITS - 1) * DN_KTPS < DN_KT && DN_SPLITS * DN_KTPS >= DN_KT,
 // never overflows, so a very negative g keeps its finite tail (g = -96, u = 2^20 gives about -2.0e-34,
 // where g / (1 + exp(-g)) * u is -0). In f64 for the shared expert's f64 sums, never narrowed: one
 // may be past the f32 range, or below it while the product is not (g = 2^-150, u = 2^90 gives 2^-61).
+// prefetch_l2 for a range of scale bytes, whose tensor may be only 4-byte aligned: skipped unless
+// the start and length are whole 16-byte units (a prefetch is a hint, so skipping one is safe).
+__device__ __forceinline__ void prefetch_l2_if_aligned(const void* p, unsigned bytes) {
+  if (((reinterpret_cast<size_t>(p) | bytes) & 15) == 0) prefetch_l2(p, bytes);
+}
 __device__ __forceinline__ bf16 silu_mul_bf16(double g, double u) {
   const double e = exp(-fabs(g));
   return __double2bfloat16(g >= 0.0 ? g / (1.0 + e) * u : g * e / (1.0 + e) * u);
@@ -1185,8 +1193,28 @@ moe_mixed_gate_up(const uint4* __restrict__ W, const unsigned char* __restrict__
                   const int* __restrict__ ids, const bf16* __restrict__ x, const unsigned char* __restrict__ Ws,
                   const unsigned char* __restrict__ Ss, const bf16* __restrict__ g, bf16* __restrict__ act,
                   float* __restrict__ sg, float* __restrict__ partial, unsigned* __restrict__ count) {
-  pdl_entry();
   using namespace moe_mixed_ns;
+  // A shared CTA's gate rows v0.. and up rows I + v0.. are contiguous and depend on no routing, so
+  // they stream into L2 while the router (or its last wave) still runs.
+  if (threadIdx.x == 0 && blockIdx.x >= GU_RCTAS) {
+    const int v0 = (blockIdx.x - GU_RCTAS) * WARPS, rows = min(WARPS, I - v0);
+    if (rows > 0) {
+      prefetch_l2(Ws + (size_t)v0 * H, (unsigned)(rows * H));
+      prefetch_l2(Ws + (size_t)(I + v0) * H, (unsigned)(rows * H));
+      prefetch_l2_if_aligned(Ss + (size_t)v0 * (H / 32), (unsigned)(rows * (H / 32)));
+      prefetch_l2_if_aligned(Ss + (size_t)(I + v0) * (H / 32), (unsigned)(rows * (H / 32)));
+    }
+  }
+  // Wait for the router, then release before letting `moe_mixed_down` launch: a device-scope fence
+  // before launch_dependents synchronizes with the start of the dependent grid (CUDA Programming
+  // Guide, "Fine-Grained Synchronization"), so down's CTAs start after the router's `ids` are
+  // visible and can prefetch their experts' tiles before their own wait. The trigger takes effect
+  // for the whole CTA at its first execution, by a thread that has waited and fenced.
+  pdl_wait();
+  if (threadIdx.x == 0) {
+    __threadfence();
+    pdl_launch_dependents();
+  }
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   if (blockIdx.x >= GU_RCTAS) {
     extern __shared__ uint4 xs[];  // H/8 vectors of 8 bf16
@@ -1323,8 +1351,35 @@ moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF
                const int* __restrict__ ids, const float* __restrict__ weights, const bf16* __restrict__ act,
                const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* __restrict__ sg,
                bf16* __restrict__ out, float* __restrict__ partial, unsigned* __restrict__ count) {
-  pdl_entry();
   using namespace moe_mixed_ns;
+  // Before the wait, warp 0 asks L2 for this CTA's weights: a shared CTA's 8 down rows (contiguous),
+  // or a routed CTA's 8 consecutive tiles of one slot and split, DN_KTPS runs of 8 x 512 weight
+  // bytes and 8 x 64 scale bytes. The routed tiles need the slot's expert: `moe_mixed_gate_up`
+  // released the router's `ids` before launching this grid, and `__ldcg` reads L2, never a line an
+  // earlier layer left in L1. The read is only a hint: the loads after the wait read `ids` again,
+  // so a stale or out-of-range id (verify seeds -1) costs a wasted or skipped prefetch, never a
+  // wrong result. Nothing is written and no counter is touched before the wait.
+  if (threadIdx.x < 32) {
+    const int lane0 = threadIdx.x;
+    if (blockIdx.x >= DN_RCTAS) {
+      if (lane0 == 0) {
+        const int v0 = (blockIdx.x - DN_RCTAS) * WARPS;
+        prefetch_l2(Ws + (size_t)v0 * I, (unsigned)(WARPS * I));
+        prefetch_l2_if_aligned(Ss + (size_t)v0 * (I / 32), (unsigned)(WARPS * (I / 32)));
+      }
+    } else if (blockIdx.x * WARPS < DN_UNITS) {
+      const int u0 = blockIdx.x * WARPS, nt0 = u0 % H_TILES, slot = u0 / H_TILES % TOPK, split = u0 / (H_TILES * TOPK);
+      const int e = __ldcg(ids + slot);
+      if ((unsigned)e < (unsigned)E) {
+        for (int i = lane0; i < DN_KTPS && split * DN_KTPS + i < DN_KT; i += 32) {
+          const int kt = split * DN_KTPS + i;
+          prefetch_l2(W + (size_t)e * DN_W + ((size_t)kt * H_TILES + nt0) * 32, WARPS * 32 * 16);
+          prefetch_l2_if_aligned(SF + (size_t)e * DN_SF + (size_t)kt * H + nt0 * 64, WARPS * 64);
+        }
+      }
+    }
+  }
+  pdl_entry();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   double* const shared_rows = reinterpret_cast<double*>(partial + (size_t)TOPK * DN_SPLITS * H);  // H % 64 == 0: 8-byte aligned
   int nt;
@@ -2815,7 +2870,7 @@ pub const MOE_MIXED_DOWN_ARGS: [&str; 12] = ["W", "SF", "gscale", "ids", "weight
 /// The kernels after `moe_router` for `l`: `moe_gate_up` and `moe_down` (BF16 fused), `silu_mul`
 /// over every slot and `moe_combine` (composed), or `moe_mixed_gate_up` and `moe_mixed_down` (F9;
 /// the source must already hold the FP4 and MXFP8 helpers).
-fn moe_layer_kernels(l: &crate::plan::MoeLayerPlan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+fn moe_layer_kernels(l: &crate::plan::MoeLayerPlan, experts: u32, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     let (h, i, k, w) = (l.hidden, l.inter, l.topk, l.warps);
     match l.path {
         crate::plan::MoePath::Bf16Fused => {
@@ -2834,7 +2889,7 @@ fn moe_layer_kernels(l: &crate::plan::MoeLayerPlan, src: &mut String, kernels: &
         }
         crate::plan::MoePath::MixedFused => {
             let f = l.mixed.as_ref().expect("a MixedFused layer carries its F9 geometry");
-            *src += &fill(MOE_MIXED, &[("H", h.to_string()), ("I", i.to_string()), ("TOPK", k.to_string()),
+            *src += &fill(MOE_MIXED, &[("H", h.to_string()), ("I", i.to_string()), ("TOPK", k.to_string()), ("E", experts.to_string()),
                 ("GU_SPLITS", f.gu_splits.to_string()), ("GU_KTPS", f.gu_kt_per_split.to_string()), ("GU_RCTAS", f.gu_routed_ctas.to_string()),
                 ("GU_U", MOE_MIXED_GU_UNROLL.min(f.gu_kt_per_split).to_string()),
                 ("DN_SPLITS", f.dn_splits.to_string()), ("DN_KTPS", f.dn_kt_per_split.to_string()), ("DN_RCTAS", f.dn_routed_ctas.to_string()),
@@ -3051,7 +3106,7 @@ pub fn generate(p: &Plan) -> Generated {
                             if !std::mem::replace(&mut helpers, true) { src += FP4_HELPERS; }
                             if !std::mem::replace(&mut mx8_helpers, true) { src += MX8_HELPERS; }
                         }
-                        moe_layer_kernels(l, &mut src, &mut kernels);
+                        moe_layer_kernels(l, p.moe_router.as_ref().map_or(0, |r| r.experts), &mut src, &mut kernels);
                         continue;
                     }
                 }
@@ -3156,7 +3211,7 @@ pub fn generate(p: &Plan) -> Generated {
         kernels.push(moe_router_entry(r));
     }
     if let Some(l) = p.moe_layer.as_ref().filter(|l| l.path == crate::plan::MoePath::Bf16Fused) {
-        moe_layer_kernels(l, &mut src, &mut kernels);
+        moe_layer_kernels(l, p.moe_router.as_ref().map_or(0, |r| r.experts), &mut src, &mut kernels);
     }
 
     let (mut helpers, mut mx8_helpers) = (false, false);

@@ -1544,8 +1544,13 @@ const PDL_PREFETCH: &[&str] = &[
     "gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up",
     "gemv_gdn_in_proj", "gemv_gdn_out_proj", "gemv_qsa_in_proj", "gemv_qsa_o_proj",
     "gemv_lm_head", "gemv_ple_key_proj", "gemv_ple_value_proj",
+    "moe_mixed_gate_up", "moe_mixed_down",
 ];
-const WEIGHTS: &[&str] = &["W", "Wd", "Wi"];
+const WEIGHTS: &[&str] = &["W", "Wd", "Wi", "SF", "Ws", "Ss"];
+/// Step outputs a prefetch kernel may read before its wait, only through `__ldcg` (L2, so never a
+/// line an earlier layer left in L1) and only as a prefetch hint: `moe_mixed_down` reads the router's
+/// `ids`, which `moe_mixed_gate_up` releases before launching it.
+const HINTS: &[(&str, &str)] = &[("moe_mixed_down", "ids")];
 
 /// The parameter names of the generated kernel `entry`, read from its signature.
 fn kernel_params(src: &str, entry: &str) -> Vec<String> {
@@ -1582,10 +1587,33 @@ fn wait_order(src: &str, entry: &str) -> Result<(), String> {
         }
         rest = &rest[start + len..];
     }
-    match kernel_params(src, entry).into_iter().find(|p| !WEIGHTS.contains(&p.as_str()) && words.contains(p.as_str())) {
-        Some(param) => Err(format!("{entry} touches {param} before its wait")),
-        None => Ok(()),
+    let hint = |p: &str| HINTS.contains(&(entry, p));
+    if let Some(param) = kernel_params(src, entry).into_iter().find(|p| !WEIGHTS.contains(&p.as_str()) && !hint(p) && words.contains(p.as_str())) {
+        return Err(format!("{entry} touches {param} before its wait"));
     }
+    for &(_, param) in HINTS.iter().filter(|(e, _)| *e == entry) {
+        // Every use of the name as a word must be the first argument of an `__ldcg`.
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let uses: Vec<usize> = code.match_indices(param).map(|(i, _)| i)
+            .filter(|&i| !code[..i].ends_with(is_word) && !code[i + param.len()..].starts_with(is_word)).collect();
+        if uses.is_empty() || uses.iter().any(|&i| !code[..i].trim_end().ends_with("__ldcg(")) {
+            return Err(format!("{entry} reads {param} before its wait other than through __ldcg"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn moe_gate_up_releases_the_routing_before_down_launches() {
+    // `moe_mixed_down` reads `ids` before its wait, so its predecessor must trigger only after its own
+    // wait and a device-scope fence (CUDA Programming Guide, "Fine-Grained Synchronization").
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    let src = &generated.files.iter().find(|(name, _)| name == "model.cu").unwrap().1;
+    let body = codegen::strip_comments(codegen::kernel_body(src, "moe_mixed_gate_up").unwrap());
+    assert!(!body.contains("pdl_entry()"), "moe_mixed_gate_up triggers before it waits");
+    let (wait, fence, trigger) = (body.find("pdl_wait();").unwrap(), body.find("__threadfence();").unwrap(), body.find("pdl_launch_dependents();").unwrap());
+    assert!(wait < fence && fence < trigger, "moe_mixed_gate_up must wait, fence, then launch its dependents");
 }
 
 #[test]

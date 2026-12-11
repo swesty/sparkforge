@@ -2711,6 +2711,9 @@ impl Ctx<'_> {
                     // bytes and weights) and every counter clear, so a set that leaves an output or
                     // the gate unwritten cannot pass on an earlier set's values.
                     let (mut bad, mut us, mut note, mut timed_ok) = (None, None, String::new(), true);
+                    // The PDL-chained timing: microseconds per layer, layers in the graph, and whether the
+                    // final layer's outputs checked.
+                    let mut pdl: Option<(f64, u32, bool)> = None;
                     if self.o.bench {
                         let n = sets.len();
                         seed(&mut b)?;
@@ -2744,6 +2747,30 @@ impl Ctx<'_> {
                             }
                         }
                         note += &rerun(bad);
+                        // The same layers PDL-chained, as the decode graph runs them: router, gate/up
+                        // and down behind programmatic edges, so down's CTAs can prefetch while gate/up
+                        // runs. Over sentinels again; the final layer's routing must be its set's and its
+                        // outputs set 0's bitwise, with every counter clear.
+                        if let (Some(fg), Some(fd)) = (self.e.func(&k[0].0.entry), self.e.func(&k[1].0.entry)) {
+                            seed(&mut b)?;
+                            let np = pdl_iters(n);
+                            let t = time_us_pdl(self.e, np, |i, ch| {
+                                let c = i as usize % n;
+                                let [a1, s1, a2, s2] = shared(c);
+                                let (ka, kb) = (k[0].0, k[1].0);
+                                unsafe {
+                                    ch.launch(fr)?.arg(&routers[c]).arg(&dx).arg(&mut b.logits).arg(&mut b.counter).arg(&mut b.ids).arg(&mut b.weights)
+                                        .launch(cfg(kr.grid, kr.block, kr.dyn_smem))?;
+                                    ch.launch(fg)?.arg(&w1).arg(&sf1).arg(&gs1).arg(&b.ids).arg(&dx).arg(a1).arg(s1).arg(&dgate).arg(&mut b.act).arg(&mut b.sg)
+                                        .arg(&mut b.part1).arg(&mut b.cnt1).launch(cfg(ka.grid, ka.block, ka.dyn_smem))?;
+                                    ch.launch(fd)?.arg(&w2).arg(&sf2).arg(&gs2).arg(&b.ids).arg(&b.weights).arg(&b.act).arg(a2).arg(s2).arg(&b.sg)
+                                        .arg(&mut b.out).arg(&mut b.part2).arg(&mut b.cnt2).launch(cfg(kb.grid, kb.block, kb.dyn_smem))?;
+                                }
+                                Ok(())
+                            })?;
+                            let ok = routed(&sets[(np as usize - 1) % n], &b.logits, &b.ids, &b.weights)? && outputs(&b)? == first && counters_clear(&b)? && s.memcpy_dtov(&b.counter)?[0] == 0;
+                            pdl = Some((t, np, ok));
+                        }
                     }
                     // Routed only: the down launch alone over the same activations (b.act is the
                     // repeat launch's or a bench set's, bitwise raw_act), with sg = 0 in its own buffer, writing over
@@ -2876,6 +2903,15 @@ impl Ctx<'_> {
                         (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits){note}", silu_worst, bf2f(shared_small[0].0), bf2f(shared_small[1].0), bf2f(tout[0]), bf2f(tout[1]), bf2f(tout[2]),
                         bf2f(zout[1]), bf2f(zout[2]), f.gu_routed_ctas, f.gu_shared_ctas, f.gu_splits, f.dn_routed_ctas, f.dn_shared_ctas, f.dn_splits),
                         if ok { ea.max(eo).max(es).max(er) } else { f64::INFINITY }, us, ws as f64);
+                    if let Some((t, np, chained_ok)) = pdl {
+                        // The row above's error when it and the chained layer's outputs check, so this
+                        // row fails whenever either does.
+                        let err = if ok && chained_ok { ea.max(eo).max(es).max(er) } else { f64::INFINITY };
+                        let flag = if chained_ok { "final layer routed and bitwise, counters clear" } else { "CHAINED OUTPUT WRONG" };
+                        self.push_covering("moe layer pdl", &["moe_router", "moe_mixed_gate_up", "moe_mixed_down"],
+                            format!("the same layers, PDL-chained graph of {np} layers ({} launches), {flag}{}", 3 * np, if dram { "" } else { "; expert sets fit L2, timing not comparable" }),
+                            err, dram.then_some(t), ws as f64);
+                    }
                     return Ok(());
                 }
                 struct Bufs { logits: CudaSlice<f32>, counter: CudaSlice<u32>, ids: CudaSlice<i32>, weights: CudaSlice<f32>, gu: CudaSlice<u16>, act: CudaSlice<u16>,
