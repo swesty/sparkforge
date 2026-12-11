@@ -36,7 +36,7 @@ def test_the_identity_covers_every_weight_byte(tmp_path):
         return d
     a, b = shard_ckpt(tmp_path / "a", 0), shard_ckpt(tmp_path / "b", 1)
     assert checkpoint_identity(a)["sha256"] != checkpoint_identity(b)["sha256"]
-    assert checkpoint_identity(a)["scheme"] == "sha256-full/1"
+    assert checkpoint_identity(a)["scheme"] == "sha256-full/2"
 
 
 
@@ -51,7 +51,8 @@ def test_the_identity_covers_shards_the_index_puts_in_a_subdirectory(tmp_path):
     a, b = nested(tmp_path / "a", 1), nested(tmp_path / "b", 2)  # differ only in the nested shard
     ida = checkpoint_identity(a)
     assert ida["sha256"] != checkpoint_identity(b)["sha256"]
-    assert [s[0] for s in ida["shards"]] == ["model.safetensors", "weights/model-00002-of-00002.safetensors"]
+    assert [f[0] for f in ida["files"]] == ["config.json", "model.safetensors", "model.safetensors.index.json",
+                                           "weights/model-00002-of-00002.safetensors"]
 
 
 def test_an_index_naming_a_shard_outside_the_checkpoint_is_refused(tmp_path):
@@ -62,3 +63,42 @@ def test_an_index_naming_a_shard_outside_the_checkpoint_is_refused(tmp_path):
     with pytest.raises(IdentityError, match="outside the checkpoint"):
         checkpoint_identity(d)
 
+
+
+@pytest.mark.parametrize("name", ["tokenizer.json", "tiktoken.model", "chat_template.jinja", "generation_config.json"])
+def test_the_identity_covers_the_tokenizer_and_every_other_top_level_file(tmp_path, name):
+    """Two checkpoints with the same config and weights that differ only in one file beside them, as
+    a tokenizer updated in place would (SHA-1179)."""
+    a, b = fake_checkpoint(tmp_path / "a", 1), fake_checkpoint(tmp_path / "b", 1)
+    (a / name).write_text("one")
+    (b / name).write_text("two")
+    ida = checkpoint_identity(a)
+    assert ida["sha256"] != checkpoint_identity(b)["sha256"]
+    assert name in [f[0] for f in ida["files"]]
+
+
+def test_the_identity_follows_a_symlinked_tokenizer_and_leaves_out_dotfiles_and_subdirectories(tmp_path):
+    """A Hugging Face snapshot holds every file as a symlink into its blobs: the identity reads
+    through the link. A dotfile (.DS_Store, .gitattributes) or a directory nothing indexes beside the
+    checkpoint changes nothing."""
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    (blobs / "t1").write_text("one")
+    (blobs / "t2").write_text("two")
+    a = fake_checkpoint(tmp_path / "a", 1)
+    (a / "tokenizer.json").symlink_to(blobs / "t1")
+    before = checkpoint_identity(a)["sha256"]
+    (a / ".DS_Store").write_bytes(b"\0")
+    (a / "original").mkdir()
+    (a / "original" / "consolidated.pth").write_bytes(b"x")
+    assert checkpoint_identity(a)["sha256"] == before
+    (a / "tokenizer.json").unlink()
+    (a / "tokenizer.json").symlink_to(blobs / "t2")
+    assert checkpoint_identity(a)["sha256"] != before
+
+
+def test_a_checkpoint_without_a_config_is_refused(tmp_path):
+    d = fake_checkpoint(tmp_path / "c", seed=1)
+    (d / "config.json").unlink()
+    with pytest.raises(FileNotFoundError):
+        checkpoint_identity(d)
