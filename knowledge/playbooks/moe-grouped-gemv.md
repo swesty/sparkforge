@@ -5,9 +5,9 @@ Author: swesty
 
 # Playbook: MoE decode layer and grouped expert GEMVs
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). Labels and source names are
-defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md); routing statistics are in
-[../moe-routing-flash-next.md](../moe-routing-flash-next.md).
+Last checked: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
+SHA-1194). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
+[../gb10.md](../gb10.md); routing statistics are in [../moe-routing-flash-next.md](../moe-routing-flash-next.md).
 
 **Scope:** one decode token through an MoE layer: the router GEMV and top-k (`moe_router`), the grouped routed-expert
 GEMVs, the shared expert, SiLU and the weighted combine. Kernels: `moe_mixed_gate_up` and `moe_mixed_down` (Flash
@@ -99,11 +99,11 @@ CTAs with 3 K splits, 8 warps each (measured: baseline run output; code: `plan_m
 
 ## Published, not yet tried on GB10
 
-Looked up 2026-12-02; each PR's title, date and quoted numbers were read from the PR itself that day, and TensorFold's
-kernels from its source at `202e7e26a` with their commit messages. Numbers are the
-authors'. **Of the published MoE decode kernels found, only TensorFold's NVFP4 expert kernel reports GB10 measurements
-of its own changes.** The fastest FlashInfer SM12x kernels are gated to compute capability 12.0 and tuned for the RTX PRO
-6000's 188 SMs. Re-derive any of them for 48 SMs before trusting it.
+Looked up 2026-12-02 and 2026-12-10 (FlashInfer v0.7.7, SHA-1194); each PR's title, date and quoted numbers were read
+from the PR itself that day, and TensorFold's kernels from its source at `202e7e26a` with their commit messages.
+Numbers are the authors'. **Of the published MoE decode kernels found, only TensorFold's NVFP4 expert kernel reports
+GB10 measurements of its own changes.** The fastest FlashInfer SM12x kernels are gated to compute capability 12.0 and
+tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before trusting it.
 
 | technique | source, license, date | reported result | what it would test here |
 |---|---|---|---|
@@ -117,6 +117,7 @@ of its own changes.** The fastest FlashInfer SM12x kernels are gated to compute 
 | Equal waves, plus two warps per unit (16 columns each) when every half unit fits the grid, so a one-row plan (Flash Next's 11 items) streams with twice the warps | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `nvfp4_expert_waves` and the half-unit form in `nvfp4_experts.cu`, commit `0afe9dd51`, 2026-10-28 | On GB10 by its authors: gate/up −6% at one row, −11% at four, −2% at five and eight; down −1.5% at four and five. Tokens unchanged | SHA-804's wave tails (`moe_mixed_gate_up` 1.43 waves, `moe_mixed_down` 2.45). Our kernels split K with a last-arrival merge, so the dealing must keep each tile's split order |
 | Two weight stages in registers (16-byte non-coherent loads, refilled right after each is summed) instead of a shared-memory ring on sm_121 | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `nvfp4_experts.cu`, commit `5c592f40f`, 2026-11-19 | On GB10 by its authors: the shared ring halved resident blocks and cost 1.8%; the register ring was level | More bytes in flight per warp at the same occupancy; relevant while `moe_mixed_gate_up` is held to 3 CTAs per SM by 80 registers |
 | Router GEMV rewritten in CUDA in a vLLM kit for DeepSeek-V4.1 | jayleaton/deepseek-v41-tensorfold-spark (Apache-2.0), read in the 2026-11-18 TensorFold study | +4–7% decode | Our `moe_router` runs at 59% of peak with 23% occupancy (SHA-942) |
+| SM120 NVFP4×NVFP4 CuTe-DSL MegaMoE (persistent megakernel, single- and multi-rank EP) and the nosync large-EP follow-up (across hosts, up to 32 ranks, up to 224 tokens per rank), with shipped tuning artifacts: a decode policy, compact profiles, a fitted cost model and allowlisted token counts, heuristics tuned for DSV4-Flash and GLM5.3-Flash | FlashInfer PRs #4874 and #9657, Apache-2.0, merged 2026-12-02/03 | RTX 6000D with ConnectX-8 hosts: EP8, 1 → 128 tokens per rank, DeepSeek-V4.1-Flash 181.6 → 723.1 µs and GLM-5.3-Flash 171.0 → 597.9 µs (1.2–1.75× over `main`); EP16 across hosts 1.3–2.3× over cake. **Not applicable at batch 1**: every number is expert parallelism across ranks, and the cc gate is 12.0 | No kernel to port at batch 1 on one device. The fitted-cost/allowlist methodology is a cross-check for SHA-804's wave sizing: how FlashInfer decides which token counts a specialised kernel handles, and what it fits the cost model to |
 
 ## Open questions
 

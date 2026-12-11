@@ -5,8 +5,9 @@ Author: swesty
 
 # Playbook: Gated DeltaNet decode (conv1d epilogue and `gdn_recurrence`)
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). Labels and source names are
-defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
+Last checked: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
+SHA-1194). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
+[../gb10.md](../gb10.md).
 
 **Scope:** one decode token through a Gated DeltaNet (GDN) layer of Flash Next after its input projection: the
 depthwise causal conv1d and SiLU fused into the epilogue of `gemv_gdn_in_proj`, and `gdn_recurrence` (q and k L2 norms,
@@ -152,9 +153,9 @@ supported.
 
 ## Published, not yet tried on GB10
 
-Looked up 2026-12-02; each entry's numbers were read from the source that day. Numbers are the authors'. Only one
-entry besides the lab's vLLM study (last row), a third-party Triton patch, reports a GB10 measurement, on a much
-smaller model.
+Looked up 2026-12-02 and 2026-12-10 (FlashInfer v0.7.7, SHA-1194); each entry's numbers were read from the source
+that day. Numbers are the authors'. Only one entry besides the lab's vLLM study (last row), a third-party Triton
+patch, reports a GB10 measurement, on a much smaller model.
 
 | technique | source, license, date | reported result | what it would test here |
 |---|---|---|---|
@@ -165,6 +166,7 @@ smaller model.
 | Log and fold: a verify window logs each row's decay, write and key per layer; `keep` replays only the accepted path onto the state. A later change defers the fold into the next step's state load, writing back at a one-row window or after 24 pending rows | TensorFold `202e7e26a`, `qwen35_keep.cu`; commits `9b8d4aff6` (2026-10-16) and `58c5085fc` (2026-11-02, adapted from Layr-Labs/cudafast-qwen38-27b-tf-engine `d7c540f`) | Snapshotting every row's state took 1.3 GB and capped their 27B model at 8 verify rows; with the log, any window width fits. No time reported | The second MTP design above. Their code path is Qwen 3.5, not Flash Next |
 | ReplaySSM: cache each step's inputs (for GDN, the correction term rather than v) in a ring buffer next to a checkpoint state; speculative commit is a pointer move; flush folds committed records into the checkpoint | arXiv 2610.13778 (Liou, Nover, Naik, Skliar, Shovkun, Shahaf, Dao), 2026-10-09; code github.com/Johnny-Liou/ReplaySSM (license not stated) | Large-batch serving: 1.20–1.47× over tuned vLLM for standard decoding and about 1.8× over vLLM's speculative path (paper's figures) | The same idea as log and fold, measured at large batch; at batch 1 on GB10 its value is the state bytes, not concurrency |
 | SpecLA: store compact factors during verification and recover the accepted state from them | arXiv 2607.16673, 2026-07-18 | H100: up to 1.70× end to end over autoregressive decoding | Another factor-buffer variant; read before designing the SHA-775 log format |
+| Multi-token verify (MTP) for the batch-invariant KDA recurrence: one slot per request, a span-form step over all `1 + S` rows in one launch, and a settle kernel that records what the span overwrites and rolls the slot back to the kept position, so settling with `a` rows kept leaves the slot bit for bit in the state `a` single decode steps leave; two launches, no host read, CUDA-graph capturable. Same release train: cake_gdp state pools with write slots and BF16/FP16 state with stochastic rounding | FlashInfer PR #9782, Apache-2.0, merged 2026-12-03; cake_gdp PRs #9917 and #9991 (merged 2026-11-24) and follow-ups in v0.7.7 | SM100/SM103/SM107 parts only (B200, GB200, B300, GB300, Vera Rubin); the Cake prefill is SM90/SM100a/SM103a — cc 12.1 is in no gate list. Setup: one layer, 16 heads (GLM-5.3-Flash at TP 4), 6 tokens per request, 3.6–5 rows kept on average; CUPTI kernel time of one round, cold L2 | Not portable — the gate lists exclude cc 12.1. A published point in the MTP verify design space SHA-775 is sizing: the frost row above (per-token slots, resume from `accepted − 1`) versus one slot per request plus settle. The bit-for-bit settle property is the acceptance criterion to copy |
 | GDN identity fast path in vLLM prefill: skip the gather and scatter around the conv and recurrence when a batch has no MTP verification rows | lab:REPORT.md §13.6 (gb10-kernel-lab, live vLLM on GB10) | measured on GB10: prefill 5.95–5.97 → 5.71–5.73 s (−4.0%); a later cleanup also dropped a zero fill (§13.7) | A prefill lesson: a verify-shaped code path should cost nothing when no verify rows are present. Relevant when sparkforge adds MTP and GDN prefill (SHA-778) |
 
 ## Open questions

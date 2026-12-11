@@ -5,9 +5,9 @@ Author: swesty
 
 # Playbook: QSA sparse attention and the indexer (decode)
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`, PR #82 then open, since merged as `71ae378`; published work looked up
-the same day; status lines corrected 2026-12-05). Labels and source names are defined in [../README.md](../README.md);
-hardware numbers are in [../gb10.md](../gb10.md).
+Last checked: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 (`bcc88bb`, PR #82 then open,
+since merged as `71ae378`) and again for FlashInfer v0.7.7 in SHA-1194; status lines corrected 2026-12-05). Labels and
+source names are defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** one decode token through a QSA (query-selected sparse attention) layer of Qwen3.8 Flash Next: 12 of its 48
 layers, every fourth (code: `layer_types` in `configs/qwen3.8-flash-next-nvfp4.json`). Kernels, in launch order:
@@ -197,11 +197,13 @@ selected-position attention kernel and what does not (measured, lab).
 
 ## Published, not yet tried on GB10
 
-Looked up 2026-12-02 in the FlashInfer, vLLM and SGLang repositories and in TensorFold's source; each PR's title, date
-and numbers were read from the PR that day. Numbers are the authors'. Each is an idea to re-derive for 48 SMs, not a
-setting to copy. **No published QSA decode kernel targets FP8 K/V on sm_121**: FlashInfer's QSA API runs FP8 and BF16
-caches on SM80–SM90 only, and lists its NVFP4 Cake targets as cc 10.0, 10.3, 10.7 and 12.0, without 12.1 (FlashInfer
-PR #9474, merged 2026-11-16).
+Looked up 2026-12-02 in the FlashInfer, vLLM and SGLang repositories and in TensorFold's source, and again on
+2026-12-10 for FlashInfer v0.7.7 (SHA-1194); each PR's title, date and numbers were read from the PR that day. Numbers
+are the authors'. Each is an idea to re-derive for 48 SMs, not a setting to copy. **No published QSA decode kernel
+targets FP8 K/V on sm_121**: FlashInfer's QSA API runs FP8 and BF16 caches on SM80–SM90 only, and lists its NVFP4 Cake
+targets as cc 10.0, 10.3, 10.7 and 12.0, without 12.1 (FlashInfer PR #9474, merged 2026-11-16). Re-checked against
+v0.7.7 (published 2026-12-10): its SM120 sparse work is MLA geometry (#9356, #9439, rows below) and its QSA indexer is
+SM107-only (#9589, row below); still no sm_121 QSA decode kernel.
 
 | technique | source, license, date | reported result | what it would test here |
 |---|---|---|---|
@@ -211,6 +213,8 @@ PR #9474, merged 2026-11-16).
 | One CTA per (row, KV head, chunk of keys) with all query heads of the KV head on 16 MMA rows, 32-key tiles, `mma.sync` for QK and PV, FP32 online softmax, chunk partials merged in chunk order by a separate merge kernel; a decode form keeps the next tile's loads in flight | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `zig/kernels/cuda/flashnext_attn.cu`, commit `6bc8b2854`, 2026-10-15 | No isolated decode number published. BF16 K/V | Same direction as SGLang's: heads on MMA rows so each K/V row is read once per KV head |
 | Load the next tile's key ids and page ids while the current tile computes, so a tile's addresses do not wait on two dependent loads | TensorFold, commit `4523bf008` (2026-11-09), backed out of that change in `0c8d29bd0` (2026-11-13) | No number published | sparkforge stages the whole selection in shared memory once per CTA (PR #82), so only the K/V loads remain on the chain |
 | Indexer scores for several query rows from one read of each compressed key (8 rows per CTA) | TensorFold `202e7e26a`, `flashnext_qsa_tile.cuh`; SGLang PR #51242, Apache-2.0, open since 2026-11-18 | SGLang on MI355X (not GB10): draft-extend selection 44–81% faster | The MTP verify step (M = 2..5, SHA-979): one scan of the compressed keys for all rows instead of one per row |
+| Fused NVFP4 sparse MLA on SM120: one kernel for query RoPE, attention, inverse output RoPE and FP8 output quantisation (`SparseMLASm120Wrapper.run_mega`), Direct/Merge2/General split plans with the merge inside the launch; IO warps gather KV and requantise V while math warps run QK/softmax/PV | FlashInfer PRs #9356 (prefill) and #9439 (decode mega output), Apache-2.0, merged 2026-11-23/24 | RTX PRO 6000 (188 SMs), warm-L2 CUDA-graph replay, Q = 140 (H = 64, D = 512): fused 1.09–1.37× over the separate-transform pipeline depending on partition and cache (median µs); NVFP4 output values, scales and LSE matched exactly for the same partition; graph replay with poisoned destinations passed | MLA geometry, not Flash Next's QSA — no kernel to port. Idea-level confirmation of the fusion direction SHA-915/PR #82 took (RoPE + attention + merge in one launch, graph-safe), on a much wider part |
+| Fused QSA top-k block indexer: one kernel produces, per packed query token, the compressed key blocks its sparse attention reads (top 512 blocks, deterministic tie-break on the lower block index, ascending token ids with `-1` padding); no runtime allocations, CUDA-graph safe after one eager warm-up | FlashInfer PR #9589, Apache-2.0, merged 2026-12-02 | SM107 (Rubin) only; no fallback implementation exists — other devices raise. Replaces a vendored multi-kernel Triton + CUDA sequence; validated on Rubin silicon, bitwise deterministic run-to-run | The producer side of QSA on a different generation. Flash Next's indexer is already its own kernel; the row records that FlashInfer's only published QSA producer kernel is SM107-gated, which keeps the sm_121 claim above true |
 
 ## Open questions
 
