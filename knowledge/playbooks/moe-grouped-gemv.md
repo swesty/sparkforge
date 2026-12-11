@@ -133,8 +133,11 @@ tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before tr
   Down reads `ids` with `__ldcg` (the buffer is one output reused by every layer, and L1 is not coherent) only as a
   prefetch hint: its loads after the wait read `ids` again, so a stale id costs a wasted prefetch, never a wrong
   result (code: `MOE_MIXED` in `src/codegen.rs`). Both kernels also prefetch the shared expert's rows, which depend on
-  no routing. Still open: where the time moved inside the MoE window (an nsys window ranking on both builds), and
-  whether gate/up's routed tiles can start earlier (they depend on the router, which runs right before it).
+  no routing. The nsys window ranking shows the time moving as intended: `moe_mixed_down` is charged 1,118 µs less
+  per step and `moe_mixed_gate_up` 865 µs more, since down's weights now stream during gate/up; the MoE windows net
+  −255 µs per step and still run about 1.25 ms over plan at 235 GB/s (measured, one trace per build:
+  probes:SHA-995-moe-down-prefetch/README.md). Still open: whether gate/up's routed tiles can start earlier (they
+  depend on the router, which runs right before it).
 - **How much do registers and wave tails cost?** Decision experiment (SHA-804): bring gate/up to 64 registers or fewer
   and size both grids to whole waves on 48 SMs (or persistent CTAs), one change at a time, in the graph. Done at 90% of
   262.6 GB/s.
