@@ -1544,8 +1544,13 @@ const PDL_PREFETCH: &[&str] = &[
     "gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up",
     "gemv_gdn_in_proj", "gemv_gdn_out_proj", "gemv_qsa_in_proj", "gemv_qsa_o_proj",
     "gemv_lm_head", "gemv_ple_key_proj", "gemv_ple_value_proj",
+    "moe_mixed_gate_up", "moe_mixed_down",
 ];
-const WEIGHTS: &[&str] = &["W", "Wd", "Wi"];
+const WEIGHTS: &[&str] = &["W", "Wd", "Wi", "SF", "Ws", "Ss"];
+/// Step outputs a prefetch kernel may read before its wait, only through `__ldcg` (L2, so never a
+/// line an earlier layer left in L1) and only as a prefetch hint: `moe_mixed_down` reads the router's
+/// `ids`, which `moe_mixed_gate_up` releases before launching it.
+const HINTS: &[(&str, &str)] = &[("moe_mixed_down", "ids")];
 
 /// The parameter names of the generated kernel `entry`, read from its signature.
 fn kernel_params(src: &str, entry: &str) -> Vec<String> {
@@ -1582,9 +1587,69 @@ fn wait_order(src: &str, entry: &str) -> Result<(), String> {
         }
         rest = &rest[start + len..];
     }
-    match kernel_params(src, entry).into_iter().find(|p| !WEIGHTS.contains(&p.as_str()) && words.contains(p.as_str())) {
-        Some(param) => Err(format!("{entry} touches {param} before its wait")),
-        None => Ok(()),
+    let hint = |p: &str| HINTS.contains(&(entry, p));
+    if let Some(param) = kernel_params(src, entry).into_iter().find(|p| !WEIGHTS.contains(&p.as_str()) && !hint(p) && words.contains(p.as_str())) {
+        return Err(format!("{entry} touches {param} before its wait"));
+    }
+    for &(_, param) in HINTS.iter().filter(|(e, _)| *e == entry) {
+        // Every use of the name as a word must be the first argument of an `__ldcg`.
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let uses: Vec<usize> = code.match_indices(param).map(|(i, _)| i)
+            .filter(|&i| !code[..i].ends_with(is_word) && !code[i + param.len()..].starts_with(is_word)).collect();
+        if uses.is_empty() || uses.iter().any(|&i| !code[..i].trim_end().ends_with("__ldcg(")) {
+            return Err(format!("{entry} reads {param} before its wait other than through __ldcg"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn moe_gate_up_releases_the_routing_before_down_launches() {
+    // `moe_mixed_down` reads `ids` before its wait, so its predecessor must trigger only after its own
+    // wait and a device-scope fence (CUDA Programming Guide, "Fine-Grained Synchronization").
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    let src = &generated.files.iter().find(|(name, _)| name == "model.cu").unwrap().1;
+    let body = codegen::strip_comments(codegen::kernel_body(src, "moe_mixed_gate_up").unwrap());
+    assert!(!body.contains("pdl_entry()"), "moe_mixed_gate_up triggers before it waits");
+    let (wait, fence, trigger) = (body.find("pdl_wait();").unwrap(), body.find("__threadfence();").unwrap(), body.find("pdl_launch_dependents();").unwrap());
+    assert!(wait < fence && fence < trigger, "moe_mixed_gate_up must wait, fence, then launch its dependents");
+}
+
+#[test]
+fn moe_down_prefetches_routed_tiles_only_when_a_cta_covers_whole_tiles() {
+    // 768 / 64 = 12 output tiles, not a multiple of the 8 warps per CTA: the F9 kernels still generate,
+    // and down skips its routed prefetch (it would span two slots or splits) instead of failing to build.
+    // 2560 / 64 = 40 tiles, a multiple of 8: the routed prefetch is on. 768 / 64 = 12: it is off.
+    for (hidden, prefetch) in [(2560, true), (768, false)] {
+        let mut v = raw();
+        match v.get_mut("text_config") {
+            Some(text) if text.is_object() => text["hidden_size"] = json!(hidden),
+            _ => v["hidden_size"] = json!(hidden),
+        }
+        let plan = plan_of(&spec_of(&v).unwrap());
+        let generated = codegen::generate(&plan);
+        for entry in ["moe_mixed_gate_up", "moe_mixed_down"] {
+            assert!(generated.kernels.iter().any(|k| k.entry == entry && k.status == "generated"), "H = {hidden}: {entry} is not generated");
+        }
+        let src = &generated.files.iter().find(|(name, _)| name == "model.cu").unwrap().1;
+        assert!(src.contains(&format!("H = {hidden},")), "H = {hidden} is not the MoE width");
+        assert!(!src.contains("static_assert(H_TILES % WARPS"), "the prefetch layout must not stop other widths building");
+        let body = codegen::strip_comments(codegen::kernel_body(src, "moe_mixed_down").unwrap());
+        assert!(body.contains("DN_RUN_PREFETCH && blockIdx.x * WARPS < DN_UNITS"), "down's routed prefetch is not guarded");
+        // The guard's value, not just its name: evaluate the emitted condition from the emitted constants.
+        let ns_start = src.find("namespace moe_mixed_ns {").expect("F9 namespace");
+        let ns = codegen::strip_comments(&src[ns_start..]);
+        let constant = |name: &str| -> usize {
+            let at = ns.find(&format!(" {name} = ")).unwrap_or_else(|| panic!("F9 constant {name} is not emitted"));
+            let rest = &ns[at + name.len() + 4..];
+            rest[..rest.find([',', ';']).unwrap()].trim().parse().unwrap_or_else(|_| panic!("F9 constant {name} is not a literal"))
+        };
+        assert!(ns.contains("H_TILES = H / 64,"), "H_TILES is not H / 64");
+        assert!(ns.contains("constexpr bool DN_RUN_PREFETCH = H_TILES % WARPS == 0;"), "the routed-prefetch condition changed");
+        let (h, warps) = (constant("H"), constant("WARPS"));
+        assert_eq!(h, hidden);
+        assert_eq!((h / 64) % warps == 0, prefetch, "H = {hidden}: DN_RUN_PREFETCH is {} with WARPS = {warps}", !prefetch);
     }
 }
 

@@ -102,7 +102,16 @@ impl<'a> Chain<'a> {
 /// once timed. Each kernel launched must wait for its predecessor (`Generated::pdl`), as the decode
 /// graph requires before it adds an edge. The buffers come from `e`'s default stream, which cannot
 /// be captured, so the graph runs on a stream of its own after that stream is drained.
-fn time_us_pdl(e: &Engine, iters: u32, mut f: impl for<'a> FnMut(u32, &mut Chain<'a>) -> Result<()>) -> Result<f64> {
+fn time_us_pdl(e: &Engine, iters: u32, f: impl for<'a> FnMut(u32, &mut Chain<'a>) -> Result<()>) -> Result<f64> {
+    time_us_pdl_reset(e, iters, f, || Ok(()))
+}
+
+/// `time_us_pdl`, with `reset` run between the untimed and the timed replay, once the untimed one
+/// has finished and before the timed one is submitted, outside the timed region: a caller re-seeds
+/// sentinels there so the timed replay must write its outputs again. `reset` must finish its own
+/// work (synchronize its stream) before it returns.
+fn time_us_pdl_reset(e: &Engine, iters: u32, mut f: impl for<'a> FnMut(u32, &mut Chain<'a>) -> Result<()>,
+                     mut reset: impl FnMut() -> Result<()>) -> Result<f64> {
     use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
     e.stream().synchronize()?;
     let s = e.ctx().new_stream()?;
@@ -118,6 +127,8 @@ fn time_us_pdl(e: &Engine, iters: u32, mut f: impl for<'a> FnMut(u32, &mut Chain
     let g = finished?.context("PDL timing graph recorded nothing")?;
     let timed = (|| -> Result<f64> {
         g.launch()?;
+        s.synchronize()?;
+        reset()?;
         let a = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
         g.launch()?;
         let b = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -2711,6 +2722,9 @@ impl Ctx<'_> {
                     // bytes and weights) and every counter clear, so a set that leaves an output or
                     // the gate unwritten cannot pass on an earlier set's values.
                     let (mut bad, mut us, mut note, mut timed_ok) = (None, None, String::new(), true);
+                    // The PDL-chained timing: microseconds per layer, layers in the graph, and whether the
+                    // final layer's outputs checked.
+                    let mut pdl: Option<(f64, u32, bool)> = None;
                     if self.o.bench {
                         let n = sets.len();
                         seed(&mut b)?;
@@ -2744,6 +2758,46 @@ impl Ctx<'_> {
                             }
                         }
                         note += &rerun(bad);
+                        // The same layers PDL-chained, as the decode graph runs them: router, gate/up
+                        // and down behind programmatic edges, so down's CTAs can prefetch while gate/up
+                        // runs. Every layer shares the router's outputs (down reads `ids` before its
+                        // wait), but the final layer writes its activations, gate and output to storage
+                        // of its own, set to sentinels before each replay, so a final layer that skips a
+                        // store cannot pass on an earlier layer's (identical) values. Its routing must be
+                        // its set's and its outputs set 0's bitwise, with every counter clear.
+                        if let (Some(fg), Some(fd)) = (self.e.func(&k[0].0.entry), self.e.func(&k[1].0.entry)) {
+                            seed(&mut b)?;
+                            let np = pdl_iters(n);
+                            let sentinels = |act: &mut CudaSlice<u16>, sg: &mut CudaSlice<f32>, out: &mut CudaSlice<u16>| -> Result<()> {
+                                s.memcpy_htod(&vec![0xffffu16; slots * inter], act)?;
+                                s.memcpy_htod(&[f32::from_bits(u32::MAX)], sg)?;
+                                s.memcpy_htod(&vec![0xffffu16; h], out)?;
+                                s.synchronize()?;
+                                Ok(())
+                            };
+                            let fin = std::cell::RefCell::new((s.alloc_zeros::<u16>(slots * inter)?, s.alloc_zeros::<f32>(1)?, s.alloc_zeros::<u16>(h)?));
+                            { let f = &mut *fin.borrow_mut(); sentinels(&mut f.0, &mut f.1, &mut f.2)?; }
+                            let t = time_us_pdl_reset(self.e, np, |i, ch| {
+                                let c = i as usize % n;
+                                let [a1, s1, a2, s2] = shared(c);
+                                let (ka, kb) = (k[0].0, k[1].0);
+                                let mut own = fin.borrow_mut();
+                                let (act, sg, out) = if i + 1 == np { let f = &mut *own; (&mut f.0, &mut f.1, &mut f.2) } else { (&mut b.act, &mut b.sg, &mut b.out) };
+                                unsafe {
+                                    ch.launch(fr)?.arg(&routers[c]).arg(&dx).arg(&mut b.logits).arg(&mut b.counter).arg(&mut b.ids).arg(&mut b.weights)
+                                        .launch(cfg(kr.grid, kr.block, kr.dyn_smem))?;
+                                    ch.launch(fg)?.arg(&w1).arg(&sf1).arg(&gs1).arg(&b.ids).arg(&dx).arg(a1).arg(s1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
+                                        .arg(&mut b.part1).arg(&mut b.cnt1).launch(cfg(ka.grid, ka.block, ka.dyn_smem))?;
+                                    ch.launch(fd)?.arg(&w2).arg(&sf2).arg(&gs2).arg(&b.ids).arg(&b.weights).arg(&*act).arg(a2).arg(s2).arg(&*sg)
+                                        .arg(&mut *out).arg(&mut b.part2).arg(&mut b.cnt2).launch(cfg(kb.grid, kb.block, kb.dyn_smem))?;
+                                }
+                                Ok(())
+                            }, || { let f = &mut *fin.borrow_mut(); sentinels(&mut f.0, &mut f.1, &mut f.2) })?;
+                            let (fa, fsg, fo) = fin.into_inner();
+                            let final_out = (s.memcpy_dtov(&fa)?, s.memcpy_dtov(&fo)?, s.memcpy_dtov(&fsg)?[0].to_bits());
+                            let ok = routed(&sets[(np as usize - 1) % n], &b.logits, &b.ids, &b.weights)? && final_out == first && counters_clear(&b)? && s.memcpy_dtov(&b.counter)?[0] == 0;
+                            pdl = Some((t, np, ok));
+                        }
                     }
                     // Routed only: the down launch alone over the same activations (b.act is the
                     // repeat launch's or a bench set's, bitwise raw_act), with sg = 0 in its own buffer, writing over
@@ -2876,6 +2930,15 @@ impl Ctx<'_> {
                         (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits){note}", silu_worst, bf2f(shared_small[0].0), bf2f(shared_small[1].0), bf2f(tout[0]), bf2f(tout[1]), bf2f(tout[2]),
                         bf2f(zout[1]), bf2f(zout[2]), f.gu_routed_ctas, f.gu_shared_ctas, f.gu_splits, f.dn_routed_ctas, f.dn_shared_ctas, f.dn_splits),
                         if ok { ea.max(eo).max(es).max(er) } else { f64::INFINITY }, us, ws as f64);
+                    if let Some((t, np, chained_ok)) = pdl {
+                        // The row above's error when it and the chained layer's outputs check, so this
+                        // row fails whenever either does.
+                        let err = if ok && chained_ok { ea.max(eo).max(es).max(er) } else { f64::INFINITY };
+                        let flag = if chained_ok { "final layer routed and bitwise in its own storage, counters clear" } else { "CHAINED OUTPUT WRONG" };
+                        self.push_covering("moe layer pdl", &["moe_router", "moe_mixed_gate_up", "moe_mixed_down"],
+                            format!("the same layers, PDL-chained graph of {np} layers ({} launches), {flag}{}", 3 * np, if dram { "" } else { "; expert sets fit L2, timing not comparable" }),
+                            err, dram.then_some(t), ws as f64);
+                    }
                     return Ok(());
                 }
                 struct Bufs { logits: CudaSlice<f32>, counter: CudaSlice<u32>, ids: CudaSlice<i32>, weights: CudaSlice<f32>, gu: CudaSlice<u16>, act: CudaSlice<u16>,
