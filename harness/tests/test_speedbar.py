@@ -102,11 +102,19 @@ STAND_IN = textwrap.dedent("""\
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            for t in produced(body["prompt"], n):
-                ch = {"text": "x", "token_ids": [-1 if mode == "bad_token" and timed else t]}
+            toks = produced(body["prompt"], n)
+            # cfg "one_event" "all" (or "first", only the first timed request) sends a timed completion
+            # as one event, as a server batching its stream would
+            one = cfg.get("one_event")
+            if timed and (one == "all" or (one == "first" and first_timed)):
+                groups = [toks]
+            else:
+                groups = [[t] for t in toks]
+            for g in groups:
+                ch = {"text": "x" * len(g), "token_ids": [-1 if mode == "bad_token" and timed else t for t in g]}
                 if not (mode == "no_logprobs" and timed):
                     lp = float("nan") if mode == "nan_logprob" and timed else -0.25
-                    ch["logprobs"] = {"tokens": ["x"], "token_logprobs": [lp]}
+                    ch["logprobs"] = {"tokens": ["x"] * len(g), "token_logprobs": [lp] * len(g)}
                 self.wfile.write(("data: " + json.dumps({"choices": [ch]}) + "\\n\\n").encode())
                 self.wfile.flush()
             self.wfile.write(("data: " + json.dumps({"choices": [], "usage": {"completion_tokens": n}}) + "\\n\\n").encode())
@@ -451,6 +459,40 @@ def test_a_measurement_a_serving_lane_overlaps_is_discarded_and_the_lane_left_ru
         lane.wait()
 
 
+def test_a_completion_sent_as_one_event_is_a_measurement_with_no_decode_rate(env):
+    """A server that batches its stream sends every timed token in one event: request to last token is
+    still the bar, and the decode rate, which is information only, is null (SHA-1180)."""
+    env.cfg["one_event"] = "all"
+    env.s.retries = 0
+    bar = env.go()
+    assert bar["kind"] == "vllm" and bar["vllm"]["attempts"] == []
+    for c in bar["contexts"]:
+        assert c["decode_tok_s"] is None and c["runs_decode_tok_s"] == [None, None]
+        assert c["e2e_s"] > 0 and len(c["runs_e2e_s"]) == 2
+    for q in env.read_timed()["sequences"]:  # the timed tokens are the same as from a token-by-token stream
+        out = produced(q["prefix"], STEPS + 1)
+        assert q["consumed"] == out[:STEPS] and q["last"] == out[STEPS]
+    assert json.loads((env.out / "speedbar.json").read_text())["contexts"][0]["decode_tok_s"] is None
+
+
+@pytest.mark.parametrize("mode,why", [("short", "not the 5 requested"), ("no_done", "DONE")])
+def test_a_completion_sent_as_one_event_still_has_to_be_whole(env, mode, why):
+    env.cfg["one_event"], env.cfg["mode"] = "all", mode
+    env.s.retries = 0
+    bar = env.go()
+    assert bar["kind"] == "failed" and why in bar["vllm"]["attempts"][0]
+
+
+def test_a_context_reports_the_median_rate_of_the_runs_that_have_one(env):
+    env.cfg["one_event"] = "first"  # only the first timed request comes back as one event
+    bar = env.go()
+    assert bar["kind"] == "vllm"
+    (mixed,) = [c for c in bar["contexts"] if None in c["runs_decode_tok_s"]]
+    (rate,) = [r for r in mixed["runs_decode_tok_s"] if r is not None]
+    assert mixed["decode_tok_s"] == rate > 0
+    assert all(c["decode_tok_s"] > 0 and None not in c["runs_decode_tok_s"] for c in bar["contexts"] if c is not mixed)
+
+
 def test_an_overlapped_request_that_fails_is_an_overlap_retry_not_a_server_attempt(env):
     env.cfg["mode"] = "short_first"  # only the first timed request comes back short
     seen = {"n": 0}
@@ -537,6 +579,7 @@ def test_parse_bar():
 def test_decode_rate_leaves_out_the_first_chunk():
     assert decode_rate([0.5, 1.5], [1, 10], 11) == 10.0
     assert decode_rate([0.5], [11], 11) is None
+    assert decode_rate([0.5, 0.5], [1, 10], 11) is None  # no time between the first chunk and the last
 
 
 # --- The recipe ---------------------------------------------------------------------------------------
@@ -973,6 +1016,15 @@ def test_a_checkpoint_replaced_while_the_tokenizer_loads_is_caught(cli_env, monk
     assert cli(e) == 2
     assert "changed while the speed bar ran" in capsys.readouterr().err
     assert not (e.judge / timed_mod.MANIFEST).exists()
+
+
+def test_the_cli_says_a_missing_decode_rate_was_not_measured(cli_env, capsys):
+    e = cli_env
+    e.cfg["one_event"] = "all"
+    assert cli(e) == 0
+    out = capsys.readouterr().out
+    assert "decode rate not measured" in out and "request to last timed token" in out
+    timed_mod.read(e.judge)  # sealed
 
 
 def test_the_cli_names_a_refused_api_key_without_its_value(cli_env, capsys):
