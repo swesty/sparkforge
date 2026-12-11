@@ -5,8 +5,8 @@ Author: swesty
 
 # Playbook: MoE decode layer and grouped expert GEMVs
 
-Last checked: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
-SHA-1194). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
+Last checked: 2026-12-10 (sparkforge `68db8e5`; published work looked up 2026-12-02, again for FlashInfer v0.7.7 in
+SHA-1194, and for PDL prefetch and memory visibility in SHA-995's planning check). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md); routing statistics are in [../moe-routing-flash-next.md](../moe-routing-flash-next.md).
 
 **Scope:** one decode token through an MoE layer: the router GEMV and top-k (`moe_router`), the grouped routed-expert
@@ -113,6 +113,8 @@ tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before tr
 | Two kernels: gate/up with SwiGLU and no sort or gather, then down with an FP32 top-k weighted reduction | FlashInfer PR #4310, Apache-2.0, open since 2026-08-01 | RTX PRO 6000: 2.17× over CUTLASS at M = 1 | Nothing new: the same split as sparkforge's `Bf16Fused` and F9 layers (code: `MoePath` in `src/plan.rs`) |
 | Few-row grouped GEMM for 2–8 tokens with an expert/entry table built in shared memory, fused with activation quantisation | llama.cpp PR #32065, MIT, merged 2026-11-17 | On GB10 by its authors: the few-row path pays from 2 tokens; Qwen3.6-35B-A3B 1.03–1.10× at 2–8 tokens | The M = 2..5 grouped GEMV (SHA-979): read each distinct expert once for every token row that picked it |
 | Overlap the routing front end with weight streaming, for example an L2 prefetch of the first experts' weights | lab:REPORT.md §13.11 (2026-11-19), proposed for b12x prefill, not built | – | Whether `moe_mixed_down` can prefetch its experts' tiles once `ids` is known (see open questions) |
+| A shared-expert decode kernel that loads its weights before `griddepcontrol.wait`, with PDL off by default (the launch's predecessor must not write those weights) | cuDNN `MoeGroupedMatmul/shared_expert_decode` documentation (NVIDIA, SM100-class), read 2026-12-10; documentation only, so an idea | none quoted for GB10 | The shared expert's rows depend on no routing, so both F9 kernels can stream them before their wait (SHA-995) |
+| A persistent MoE decode megakernel whose prefetch warps fetch future expert-weight tiles while compute warps work on the current one, ordered by readiness flags and TMA | MonoMoE, arXiv 2609.04244 (2026-08-19); license not checked, idea only | GPU not named in what was read | An alternative to prefetching across a launch boundary; it needs co-resident persistent CTAs, against F9's two launches |
 | Expert-major plan built on the GPU (`items` = expert, first row, count; `members` = the rows), then one warp per 32 output columns of one expert over the whole K, with `mma.sync m16n8k16`: up to 16 token rows as the A operand, FP4 pairs converted to BF16 as the B operand, the E4M3 block scale applied to each MMA output. No split-K | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `zig/kernels/cuda/nvfp4_experts.cu`, `experts.cuh` | No isolated number published; the same kernel serves 1 to 16 rows | The M = 2..5 verify step (SHA-979): one code path from M = 1 up, each distinct expert read once per window. At M = 1 it wastes 15 of 16 MMA rows, which is free if the kernel stays bandwidth-bound (unverified on GB10) |
 | Equal waves, plus two warps per unit (16 columns each) when every half unit fits the grid, so a one-row plan (Flash Next's 11 items) streams with twice the warps | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `nvfp4_expert_waves` and the half-unit form in `nvfp4_experts.cu`, commit `0afe9dd51`, 2026-10-28 | On GB10 by its authors: gate/up −6% at one row, −11% at four, −2% at five and eight; down −1.5% at four and five. Tokens unchanged | SHA-804's wave tails (`moe_mixed_gate_up` 1.43 waves, `moe_mixed_down` 2.45). Our kernels split K with a last-arrival merge, so the dealing must keep each tile's split order |
 | Two weight stages in registers (16-byte non-coherent loads, refilled right after each is summed) instead of a shared-memory ring on sm_121 | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `nvfp4_experts.cu`, commit `5c592f40f`, 2026-11-19 | On GB10 by its authors: the shared ring halved resident blocks and cost 1.8%; the register ring was level | More bytes in flight per warp at the same occupancy; relevant while `moe_mixed_gate_up` is held to 3 CTAs per SM by 80 registers |
@@ -121,12 +123,15 @@ tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before tr
 
 ## Open questions
 
-- **Can `moe_mixed_down` stream its weights during `moe_mixed_gate_up`?** Decision experiment (from
-  probes:SHA-941-hc-down/README.md): in `moe_mixed_gate_up`, call `pdl_launch_dependents()` after its `pdl_wait()`, so
-  its dependents start only once the router has finished; `moe_mixed_down` can then read `ids` and `prefetch_l2` its
-  experts' down tiles and the shared rows before its own wait. Time the 4K step against base runs interleaved in the
-  same session; the step decides, by the paired rule in [../README.md](../README.md) ("Reading the numbers"). Rank
-  the MoE window as well, to see where the time moved.
+- **Can `moe_mixed_down` stream its weights during `moe_mixed_gate_up`?** Built in SHA-995: `moe_mixed_gate_up` waits,
+  runs a device-scope fence, then calls `pdl_launch_dependents()`. A release fence before `launch_dependents`
+  synchronizes with the start of the dependent grid (published: CUDA Programming Guide 13.5, "Fine-Grained
+  Synchronization", updated 2026-10-31), so `moe_mixed_down`'s CTAs start after the router's `ids` are released.
+  Down reads `ids` with `__ldcg` (the buffer is one output reused by every layer, and L1 is not coherent) only as a
+  prefetch hint: its loads after the wait read `ids` again, so a stale id costs a wasted prefetch, never a wrong
+  result (code: `MOE_MIXED` in `src/codegen.rs`). Both kernels also prefetch the shared expert's rows, which depend on
+  no routing. The step decides, by the paired rule in [../README.md](../README.md) ("Reading the numbers"); rank the
+  MoE window as well, to see where the time moved.
 - **How much do registers and wave tails cost?** Decision experiment (SHA-804): bring gate/up to 64 registers or fewer
   and size both grids to whole waves on 48 SMs (or persistent CTAs), one change at a time, in the graph. Done at 90% of
   262.6 GB/s.
