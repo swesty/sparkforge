@@ -402,14 +402,41 @@ pub enum PlainForm {
     UnscaledRope,
     /// A dense partial rotary factor other than 1 removed.
     FullRotary,
-    /// An unsupported, conflicting or (dense) mixed-precision `quantization_config` removed.
+    /// An unsupported, conflicting or (dense) mixed-precision `quantization_config` removed, of a
+    /// format that leaves vector weights unquantized ([`quantization_keeps_vectors`]).
     Bf16Weights,
+    /// The same, of a format that may also quantize vector weights (norms, GDN gate parameters,
+    /// the short convolution), or one nothing establishes leaves them alone.
+    Bf16WeightsAndVectors,
     /// Unknown or linear-attention `layer_types` removed (dense): the attention block is a stand-in.
     FullAttention,
 }
 
-pub const PLAIN_FORMS: [PlainForm; 5] =
-    [PlainForm::GroupedQueryAttention, PlainForm::UnscaledRope, PlainForm::FullRotary, PlainForm::Bf16Weights, PlainForm::FullAttention];
+pub const PLAIN_FORMS: [PlainForm; 6] = [PlainForm::GroupedQueryAttention, PlainForm::UnscaledRope, PlainForm::FullRotary,
+    PlainForm::Bf16Weights, PlainForm::Bf16WeightsAndVectors, PlainForm::FullAttention];
+
+/// `quant_method`s whose loaders quantize only linear layers or expert weights, so vector weights
+/// keep the checkpoint's own type. Read from the source: transformers `4d70fa3`
+/// (`integrations/awq.py`, `bitsandbytes.py`, `finegrained_fp8.py` for `fp8` and `mxfp8`,
+/// `nvfp4.py`, `mxfp4.py`), optimum `483a0ee` (`gptq/utils.py` `get_layers`: `Conv1D`, `Conv2d`,
+/// `Linear`), and NVIDIA ModelOpt `be1bfe5` (it quantizes no norm weight; its `nn.LayerNorm`
+/// wrapper quantizes only the input).
+const LINEAR_ONLY_METHODS: [&str; 10] =
+    ["gptq", "awq", "bitsandbytes", "bitsandbytes_4bit", "bitsandbytes_8bit", "fp8", "mxfp8", "nvfp4", "mxfp4", "modelopt"];
+
+/// Whether the rejected `quantization_config` `q` establishes that vector weights (norms, GDN gate
+/// parameters, the short convolution) stay unquantized, so a BF16 plan runs them as the model does:
+/// a method in [`LINEAR_ONLY_METHODS`], or `compressed-tensors` whose every scheme targets only
+/// `Linear` (a target may name any module class or `re:` pattern, a norm included). Anything else,
+/// an unknown method included, may quantize them.
+pub fn quantization_keeps_vectors(q: &Value) -> bool {
+    let method = q.get("quant_method").and_then(Value::as_str).unwrap_or("");
+    let only_linear = |group: &Value| group.get("targets").and_then(Value::as_array)
+        .is_some_and(|t| !t.is_empty() && t.iter().all(|x| x == "Linear"));
+    LINEAR_ONLY_METHODS.contains(&method)
+        || (method == "compressed-tensors" && q.get("config_groups").and_then(Value::as_object)
+            .is_some_and(|groups| !groups.is_empty() && groups.values().all(only_linear)))
+}
 
 /// How a weight-reading kernel reads its weights, for [`Facets`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -471,13 +498,14 @@ pub fn facets(entry: &str) -> Option<Facets> {
 }
 
 impl PlainForm {
-    /// The plain form for a rejected record at `key` (its path without `text_config.`), or None
-    /// when there is none and the record stays in the config. On the hybrid path a partial rotary
-    /// factor and `layer_types` are the model's own layout, so they have none.
-    fn of(key: &str, hybrid: bool) -> Option<Self> {
+    /// The plain form for a rejected record at `key` (its path without `text_config.`) holding
+    /// `value`, or None when there is none and the record stays in the config. On the hybrid path a
+    /// partial rotary factor and `layer_types` are the model's own layout, so they have none.
+    fn of(key: &str, hybrid: bool, value: &Value) -> Option<Self> {
         match key {
             "kv_lora_rank" => Some(PlainForm::GroupedQueryAttention),
-            "quantization_config" => Some(PlainForm::Bf16Weights),
+            "quantization_config" if quantization_keeps_vectors(value) => Some(PlainForm::Bf16Weights),
+            "quantization_config" => Some(PlainForm::Bf16WeightsAndVectors),
             "rope_scaling" | "rope_parameters" => Some(PlainForm::UnscaledRope),
             "partial_rotary_factor" | "rope_parameters.partial_rotary_factor" if !hybrid => Some(PlainForm::FullRotary),
             k if !hybrid && (k == "layer_types" || k.starts_with("layer_types[")) => Some(PlainForm::FullAttention),
@@ -492,6 +520,7 @@ impl PlainForm {
             PlainForm::UnscaledRope => "unscaled RoPE with the config's rope_theta",
             PlainForm::FullRotary => "RoPE over the whole head",
             PlainForm::Bf16Weights => "weights planned without this quantization_config (BF16 unless another one still applies)",
+            PlainForm::Bf16WeightsAndVectors => "weights planned without this quantization_config (BF16 unless another one still applies), norm and other vector weights included",
             PlainForm::FullAttention => "full attention in every layer",
         }
     }
@@ -499,14 +528,15 @@ impl PlainForm {
     /// Whether the generated kernel `entry` is one this plain form replaces, so the model would run
     /// its own kernel there: the attention block for MLA and `layer_types`, the kernels that apply
     /// RoPE for a rope rule, and every kernel reading a weight matrix or table for a quantization
-    /// rule (norm vectors stay: whether a quantization covers them is unknown, and checkpoints keep
-    /// them BF16). A kernel [`facets`] doesn't know is replaced under every rule.
+    /// rule, plus every kernel reading a vector weight when the format may quantize those too
+    /// ([`quantization_keeps_vectors`]). A kernel [`facets`] doesn't know is replaced under every rule.
     pub fn replaces(self, entry: &str) -> bool {
         let Some(f) = facets(entry) else { return true };
         match self {
             PlainForm::GroupedQueryAttention | PlainForm::FullAttention => f.attention_block,
             PlainForm::UnscaledRope | PlainForm::FullRotary => f.applies_rope,
             PlainForm::Bf16Weights => matches!(f.weights, Weights::Matrix | Weights::Table),
+            PlainForm::Bf16WeightsAndVectors => matches!(f.weights, Weights::Matrix | Weights::Table | Weights::Vector),
         }
     }
 }
@@ -583,7 +613,7 @@ impl AllowGaps {
         if g.kind != GapKind::Rejected || self.kept.iter().any(|k| k.path == g.path && k.reason == g.reason) {
             return None;
         }
-        PlainForm::of(g.path.strip_prefix("text_config.").unwrap_or(&g.path), self.hybrid)
+        PlainForm::of(g.path.strip_prefix("text_config.").unwrap_or(&g.path), self.hybrid, &g.value)
     }
 
     /// The generated kernels of `gen` that `g`'s plain form replaced, in manifest order.
@@ -732,12 +762,12 @@ pub fn allow_gaps(text: &str) -> Result<AllowGaps> {
         };
         // The key's plain form, if it has one. Whether this record's removal changes anything is a
         // separate question (two `layer_types[i]` records remove one array).
-        let Some(form) = PlainForm::of(key, hybrid) else {
+        let Some(form) = PlainForm::of(key, hybrid, &g.value) else {
             kept.push(g.clone());
             continue;
         };
         changed |= match form {
-            PlainForm::GroupedQueryAttention | PlainForm::Bf16Weights => obj.remove(key).is_some(),
+            PlainForm::GroupedQueryAttention | PlainForm::Bf16Weights | PlainForm::Bf16WeightsAndVectors => obj.remove(key).is_some(),
             PlainForm::UnscaledRope => match obj.get_mut(key).and_then(Value::as_object_mut) {
                 Some(rope) => rope.remove("rope_type").is_some() | rope.remove("type").is_some(),
                 None => obj.remove(key).is_some(),

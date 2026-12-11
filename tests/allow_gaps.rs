@@ -326,12 +326,25 @@ fn triggers(form: PlainForm) -> Vec<Value> {
             q["quantization_config"] = gptq;
             vec![c, q]
         }
+        PlainForm::Bf16WeightsAndVectors => {
+            let (mut c, mut q): (Value, Value) = (llama(), serde_json::from_str(&read("configs/qwen3-30b-a3b.json")).unwrap());
+            c["quantization_config"] = quantization_targeting_norms("LlamaRMSNorm");
+            q["quantization_config"] = quantization_targeting_norms("Qwen3MoeRMSNorm");
+            vec![c, q]
+        }
         PlainForm::FullAttention => {
             let mut c = llama();
             c["layer_types"] = json!(vec!["linear_attention"; 32]);
             vec![c]
         }
     }
+}
+
+/// A compressed-tensors INT8 scheme whose targets include the model's RMSNorm class as well as its
+/// linear layers, so the checkpoint stores the norm weights quantized.
+fn quantization_targeting_norms(norm_class: &str) -> Value {
+    json!({"quant_method": "compressed-tensors", "format": "int-quantized", "config_groups": {"group_0": {
+        "targets": ["Linear", norm_class], "weights": {"num_bits": 8, "type": "int", "symmetric": true, "strategy": "channel"}}}})
 }
 
 #[test]
@@ -358,6 +371,8 @@ fn every_removal_rule_names_kernels_its_trigger_generates() {
                 "gemv_qkv_proj", "gemv_o_proj", "gemm_qkv_proj", "gemm_o_proj"],
             PlainForm::UnscaledRope | PlainForm::FullRotary => &["rope_kv_append"],
             PlainForm::Bf16Weights => &["embed_gather", "gemv_qkv_proj", "gemv_o_proj", "gemv_gate_up_proj", "gemv_down_proj", "gemv_lm_head",
+                "gemm_qkv_proj", "gemm_o_proj", "gemm_gate_up_proj", "gemm_down_proj"],
+            PlainForm::Bf16WeightsAndVectors => &["rmsnorm", "embed_gather", "gemv_qkv_proj", "gemv_o_proj", "gemv_gate_up_proj", "gemv_down_proj", "gemv_lm_head",
                 "gemm_qkv_proj", "gemm_o_proj", "gemm_gate_up_proj", "gemm_down_proj"],
         };
         assert_eq!(llama, expected, "{form:?}");
@@ -516,7 +531,8 @@ fn every_kernel_a_removed_feature_changes_is_a_stand_in() {
             match form {
                 PlainForm::GroupedQueryAttention | PlainForm::FullAttention => moved.head_dim /= 2,
                 PlainForm::UnscaledRope | PlainForm::FullRotary => moved.rope_theta *= 4.0,
-                PlainForm::Bf16Weights => moved.weights = if spec.weights == WeightFormat::Bf16 { WeightFormat::Nvfp4 } else { WeightFormat::Bf16 },
+                PlainForm::Bf16Weights | PlainForm::Bf16WeightsAndVectors =>
+                    moved.weights = if spec.weights == WeightFormat::Bf16 { WeightFormat::Nvfp4 } else { WeightFormat::Bf16 },
             }
             let (g, h) = (codegen::generate(&plan_of(&spec)), codegen::generate(&plan_of(&moved)));
             let changed: Vec<&str> = g.kernels.iter().filter(|k| k.status == "generated")
@@ -526,6 +542,59 @@ fn every_kernel_a_removed_feature_changes_is_a_stand_in() {
             let missed: Vec<&&str> = changed.iter().filter(|e| !form.replaces(e)).collect();
             assert!(missed.is_empty(), "{form:?} trigger {i}: {missed:?} change with the feature but aren't stand-ins (changed: {changed:?})");
         }
+    }
+}
+
+#[test]
+fn a_quantization_that_targets_norms_marks_a_passing_rmsnorm_row_as_a_stand_in() {
+    let mut c = llama();
+    c["quantization_config"] = quantization_targeting_norms("LlamaRMSNorm");
+    let a = allow_gaps(&c.to_string()).unwrap();
+    assert_eq!(skipped(&a), [(GapKind::Rejected, "quantization_config")]);
+    assert_eq!(a.plain_form(&a.skipped[0]), Some(PlainForm::Bf16WeightsAndVectors));
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    let stand_ins = a.stand_ins(&g);
+    let rows = rows_like_verify(&g);
+    let rmsnorm = rows.iter().find(|r| r.kernel == "rmsnorm").unwrap();
+    assert!(rmsnorm.err < 1.0 / 64.0 && stand_ins.row(rmsnorm) && !stand_ins.unknown(rmsnorm));
+    let report = verify_report(&rows, 1.0 / 64.0, Env::default(), a.records(&g), &stand_ins);
+    let j = serde_json::to_value(&report).unwrap();
+    let row = j["rows"].as_array().unwrap().iter().find(|r| r["kernel"] == "rmsnorm").unwrap();
+    assert_eq!((row["passed"].clone(), row["stand_in"].clone()), (json!(true), json!(true)));
+    assert_eq!(report.verified, rows.iter().filter(|r| !stand_ins.row(r)).count());
+    let record = &j["skipped"][0];
+    assert!(record["stand_in_kernels"].as_array().unwrap().contains(&json!("rmsnorm")));
+    assert_eq!(record["replaced_by"], json!(PlainForm::Bf16WeightsAndVectors.replaced_by()));
+    assert!(a.work_lines(&g)[0].contains("norm and other vector weights included; stand-in kernels: rmsnorm, embed_gather, "), "{:?}", a.work_lines(&g));
+
+    // A format whose loader quantizes only linear layers leaves the BF16 norm check verified.
+    let mut c = llama();
+    c["quantization_config"] = json!({"quant_method": "gptq", "bits": 8, "group_size": 128});
+    let a = allow_gaps(&c.to_string()).unwrap();
+    assert_eq!(a.plain_form(&a.skipped[0]), Some(PlainForm::Bf16Weights));
+    let g = codegen::generate(&plan_of(&ModelSpec::from_json(&a.config, None).unwrap()));
+    assert!(!a.stand_in_kernels(&a.skipped[0], &g).contains(&"rmsnorm".to_string()));
+}
+
+#[test]
+fn only_a_format_known_to_quantize_linear_layers_alone_keeps_vector_weights_verified() {
+    use sparkforge::gaps::quantization_keeps_vectors as keeps;
+    for method in ["gptq", "awq", "bitsandbytes", "bitsandbytes_4bit", "bitsandbytes_8bit", "fp8", "mxfp8", "nvfp4", "mxfp4", "modelopt"] {
+        assert!(keeps(&json!({"quant_method": method, "bits": 8})), "{method}");
+    }
+    let ct = |targets: Value| json!({"quant_method": "compressed-tensors", "config_groups": {"group_0": {"targets": targets}}});
+    assert!(keeps(&ct(json!(["Linear"]))));
+    // compressed-tensors applies each scheme to its targets: module classes or `re:` patterns.
+    for targets in [json!(["Linear", "LlamaRMSNorm"]), json!(["re:.*norm.*"]), json!(["re:.*proj"]), json!([]), json!("Linear")] {
+        assert!(!keeps(&ct(targets.clone())), "{targets}");
+    }
+    let two = json!({"quant_method": "compressed-tensors", "config_groups": {"a": {"targets": ["Linear"]}, "b": {"targets": ["LlamaRMSNorm"]}}});
+    assert!(!keeps(&two));
+    assert!(!keeps(&json!({"quant_method": "compressed-tensors"})));
+    assert!(!keeps(&json!({"quant_method": "compressed-tensors", "config_groups": {}})));
+    // Nothing establishes what these leave alone, so their vector kernels are stand-ins.
+    for q in [json!({"quant_method": "hqq"}), json!({"quant_method": "gguf"}), json!({"bits": 4}), json!("gptq"), json!(null)] {
+        assert!(!keeps(&q), "{q}");
     }
 }
 

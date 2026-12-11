@@ -155,9 +155,12 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   (`gaps::facets`): MLA and non-full `layer_types` replace the whole attention block (the q/k/v or QSA input
   projections, RoPE and the KV-cache write, attention, and the output projection, decode and prefill); a rope rule
   replaces the kernels that apply RoPE; an unsupported quantization replaces every kernel that reads a weight matrix
-  or an embedding table (norm vectors stay, since checkpoints keep them BF16). A kernel the table doesn't know is a
-  stand-in under every rule, and a host test fails until it is classified; another perturbs what each removed
-  feature governs and checks that every kernel that changes is a stand-in. Whenever a feature was removed, the
+  or an embedding table, and also every kernel that reads a vector weight (a norm, a GDN gate parameter, the short
+  convolution) unless the format is known to quantize only linear layers or expert weights (`gptq`, `awq`,
+  `bitsandbytes`, `fp8`, `mxfp8`, `nvfp4`, `mxfp4`, `modelopt`, or `compressed-tensors` whose schemes all target
+  only `Linear`; `gaps::quantization_keeps_vectors`). A kernel the table doesn't know is a stand-in under every rule,
+  and a host test fails until it is classified; another perturbs what each removed feature governs and checks that
+  every kernel that changes is a stand-in. Whenever a feature was removed, the
   decode and prefill step checks run stand-ins too. Their rows read `stand-in` instead of `yes` (`NO (stand-in)`
   when they fail, which still fails the run) and carry `stand_in: true` in `--json`; none counts as verified. So a
   partial pass covers only the kernels the model really runs.
