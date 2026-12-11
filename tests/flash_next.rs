@@ -1617,6 +1617,29 @@ fn moe_gate_up_releases_the_routing_before_down_launches() {
 }
 
 #[test]
+fn moe_down_prefetches_routed_tiles_only_when_a_cta_covers_whole_tiles() {
+    // 768 / 64 = 12 output tiles, not a multiple of the 8 warps per CTA: the F9 kernels still generate,
+    // and down skips its routed prefetch (it would span two slots or splits) instead of failing to build.
+    for hidden in [2560, 768] {
+        let mut v = raw();
+        match v.get_mut("text_config") {
+            Some(text) if text.is_object() => text["hidden_size"] = json!(hidden),
+            _ => v["hidden_size"] = json!(hidden),
+        }
+        let plan = plan_of(&spec_of(&v).unwrap());
+        let generated = codegen::generate(&plan);
+        for entry in ["moe_mixed_gate_up", "moe_mixed_down"] {
+            assert!(generated.kernels.iter().any(|k| k.entry == entry && k.status == "generated"), "H = {hidden}: {entry} is not generated");
+        }
+        let src = &generated.files.iter().find(|(name, _)| name == "model.cu").unwrap().1;
+        assert!(src.contains(&format!("H = {hidden},")), "H = {hidden} is not the MoE width");
+        assert!(!src.contains("static_assert(H_TILES % WARPS"), "the prefetch layout must not stop other widths building");
+        let body = codegen::strip_comments(codegen::kernel_body(src, "moe_mixed_down").unwrap());
+        assert!(body.contains("DN_RUN_PREFETCH && blockIdx.x * WARPS < DN_UNITS"), "down's routed prefetch is not guarded");
+    }
+}
+
+#[test]
 fn every_flash_next_decode_launch_waits_for_its_predecessor_first() {
     use sparkforge::engine::program::DecodeProgram;
     let plan = plan_of(&spec_of(&raw()).unwrap());

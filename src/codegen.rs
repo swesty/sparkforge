@@ -1149,9 +1149,10 @@ constexpr unsigned DN_ARRIVALS = TOPK * DN_SPLITS + 64 / WARPS;
 // Per expert: 16-byte weight vectors and scale bytes of gate/up (2I x H) and down (H x I).
 constexpr size_t GU_W = (size_t)2 * I * H / 32, GU_SF = (size_t)2 * I * H / 16, DN_W = (size_t)H * I / 32, DN_SF = (size_t)H * I / 16;
 static_assert(I % 64 == 0 && H % 64 == 0, "F9 pairs 64-row gate and up tiles and maps 8 shared down rows per CTA into one tile");
-// A down routed CTA's warps then share one slot and split and take consecutive tiles, so its routed
-// bytes per K tile are one contiguous run (`moe_mixed_down`'s prefetch).
-static_assert(H_TILES % WARPS == 0, "a down routed CTA covers whole tiles of one slot and split");
+// When H_TILES is a multiple of WARPS, a down routed CTA's warps share one slot and split and take
+// consecutive tiles, so its routed bytes per K tile are one contiguous run: `moe_mixed_down`
+// prefetches them before its wait only then. Other widths compute the same way without that prefetch.
+constexpr bool DN_RUN_PREFETCH = H_TILES % WARPS == 0;
 static_assert(GU_RCTAS * WARPS >= GU_UNITS && (GU_RCTAS - 1) * WARPS < GU_UNITS, "gate/up routed CTAs");
 static_assert(DN_RCTAS * WARPS >= DN_UNITS && (DN_RCTAS - 1) * WARPS < DN_UNITS, "down routed CTAs");
 static_assert((GU_SPLITS - 1) * GU_KTPS < GU_KT && GU_SPLITS * GU_KTPS >= GU_KT, "every gate/up split holds K tiles");
@@ -1353,8 +1354,8 @@ moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF
                bf16* __restrict__ out, float* __restrict__ partial, unsigned* __restrict__ count) {
   using namespace moe_mixed_ns;
   // Before the wait, warp 0 asks L2 for this CTA's weights: a shared CTA's 8 down rows (contiguous),
-  // or a routed CTA's 8 consecutive tiles of one slot and split, DN_KTPS runs of 8 x 512 weight
-  // bytes and 8 x 64 scale bytes. The routed tiles need the slot's expert: `moe_mixed_gate_up`
+  // or, when DN_RUN_PREFETCH, a routed CTA's 8 consecutive tiles of one slot and split, DN_KTPS runs
+  // of 8 x 512 weight bytes and 8 x 64 scale bytes. The routed tiles need the slot's expert: `moe_mixed_gate_up`
   // released the router's `ids` before launching this grid, and `__ldcg` reads L2, never a line an
   // earlier layer left in L1. The read is only a hint: the loads after the wait read `ids` again,
   // so a stale or out-of-range id (verify seeds -1) costs a wasted or skipped prefetch, never a
@@ -1367,7 +1368,7 @@ moe_mixed_down(const uint4* __restrict__ W, const unsigned char* __restrict__ SF
         prefetch_l2(Ws + (size_t)v0 * I, (unsigned)(WARPS * I));
         prefetch_l2_if_aligned(Ss + (size_t)v0 * (I / 32), (unsigned)(WARPS * (I / 32)));
       }
-    } else if (blockIdx.x * WARPS < DN_UNITS) {
+    } else if (DN_RUN_PREFETCH && blockIdx.x * WARPS < DN_UNITS) {
       const int u0 = blockIdx.x * WARPS, nt0 = u0 % H_TILES, slot = u0 / H_TILES % TOPK, split = u0 / (H_TILES * TOPK);
       const int e = __ldcg(ids + slot);
       if ((unsigned)e < (unsigned)E) {
