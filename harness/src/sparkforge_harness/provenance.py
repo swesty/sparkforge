@@ -4,7 +4,8 @@ A checkpoint's identity is a SHA-256 over a list of files, each as its path, siz
 its whole content: every regular file at the top of the checkpoint (symlinks followed, names
 starting with "." left out) and every file the safetensors index's `weight_map` names, which may sit
 in a subdirectory; a name that leaves the checkpoint directory is refused. config.json must be a
-file (or a symlink to one). So the identity covers the weights, the config and the tokenizer files (tokenizer.json,
+file (or a symlink to one) and its bytes are always in the identity, and a broken symlink (a cache
+blob deleted from under a snapshot) is refused rather than left out. So the identity covers the weights, the config and the tokenizer files (tokenizer.json,
 tokenizer_config.json, tiktoken.model, chat_template.jinja and the rest, whatever names a model
 uses), and also generation_config.json and any incidental file such as a README: a change to any of
 them changes the identity. Every byte counts, so two checkpoints get the same identity only if all
@@ -37,8 +38,10 @@ class IdentityError(ValueError):
 def covered_paths(ckpt: Path, index_bytes: bytes | None) -> list[str]:
     """The paths, relative to `ckpt` and sorted, of the files the identity covers: every regular
     file at the top of the checkpoint whose name doesn't start with "." and every file the index
-    maps a tensor to."""
-    names = {p.name for p in ckpt.iterdir() if not p.name.startswith(".") and p.is_file()}
+    maps a tensor to. A broken symlink is listed too, so reading it fails instead of the file it
+    stood for silently dropping out."""
+    names = {p.name for p in ckpt.iterdir()
+             if not p.name.startswith(".") and (p.is_file() or (p.is_symlink() and not p.exists()))}
     if index_bytes is not None:
         try:
             weight_map = json.loads(index_bytes).get("weight_map")
@@ -68,8 +71,18 @@ def checkpoint_identity(ckpt: Path) -> dict:
     index_bytes = index.read_bytes() if index.is_file() else None
     # The index is recorded from the same bytes its shard list came from, so an index replaced while
     # the files are read can't pair one version's digest with the other's shards.
-    files = [[rel, (ckpt / rel).stat().st_size, file_digest(ckpt / rel)]
-             for rel in covered_paths(ckpt, index_bytes) if rel != INDEX]
+    files = []
+    for rel in covered_paths(ckpt, index_bytes):
+        if rel == INDEX:
+            continue
+        try:
+            files.append([rel, (ckpt / rel).stat().st_size, file_digest(ckpt / rel)])
+        except FileNotFoundError as e:
+            raise FileNotFoundError(f"{ckpt / rel} is missing or a broken link, so the checkpoint is incomplete") from e
+    # Checked again after the read: a config.json removed after the check above would otherwise
+    # leave an identity that never read it.
+    if "config.json" not in (f[0] for f in files):
+        raise FileNotFoundError(f"{ckpt} has no config.json file, so it isn't a checkpoint")
     if index_bytes is not None:
         files.append([INDEX, len(index_bytes), _sha(index_bytes)])
     rec = {"scheme": SCHEME, "files": sorted(files)}

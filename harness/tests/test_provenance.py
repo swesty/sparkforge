@@ -147,3 +147,38 @@ def test_an_index_replaced_while_the_files_are_read_is_recorded_as_the_version_i
     got = checkpoint_identity(d)
     assert got == expected  # the first index and its shard, not the second index beside the first's shard
     assert ["model.safetensors.index.json", len(first), prov._sha(first.encode())] in got["files"]
+
+
+@pytest.mark.parametrize("name", ["model.safetensors", "tokenizer.json"])
+def test_a_broken_symlink_is_refused_rather_than_left_out(tmp_path, name):
+    """codex fp:e5f7c6c6fae6: an unindexed snapshot whose weight blob was deleted from the cache
+    must not get an identity with the weights silently missing."""
+    d = fake_checkpoint(tmp_path / "c", seed=1)
+    blob = tmp_path / "blob"
+    blob.write_bytes((d / "model.safetensors").read_bytes())
+    (d / name).unlink(missing_ok=True)
+    (d / name).symlink_to(blob)
+    checkpoint_identity(d)  # whole, it has an identity
+    blob.unlink()
+    with pytest.raises(FileNotFoundError, match=f"{name} is missing or a broken link"):
+        checkpoint_identity(d)
+
+
+@pytest.mark.parametrize("when", ["before the listing", "after the listing"])
+def test_a_config_removed_after_the_check_fails_the_identity(tmp_path, monkeypatch, when):
+    """codex fp:c617e3a4c49a: every identity holds the digest of bytes read from config.json, even if
+    config.json disappears between the up-front check and the read."""
+    import sparkforge_harness.provenance as prov
+    d = fake_checkpoint(tmp_path / "c", seed=1)
+    listed = prov.covered_paths
+
+    def remove_then_list(ckpt, index_bytes):
+        if when == "before the listing":
+            (d / "config.json").unlink()
+        names = listed(ckpt, index_bytes)
+        if when == "after the listing":
+            (d / "config.json").unlink()
+        return names
+    monkeypatch.setattr(prov, "covered_paths", remove_then_list)
+    with pytest.raises(FileNotFoundError, match="config.json"):
+        checkpoint_identity(d)
