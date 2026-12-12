@@ -213,9 +213,16 @@ Built so far:
     - A request whose input and the minimum output don't fit is refused. Otherwise its cap is
       lowered to fit and sent only in the field the model takes.
   - **Settling.** Each reservation is settled from the reported usage. A stream is asked to include
-    usage. A reply without usage stays charged at its reservation and is marked unreconciled.
-  - **Stopping.** The run stops (`stop_reason`) when what is left can't cover one more minimal
-    request, or when a reply bills more prompt tokens than the estimate.
+    usage, and the last usage a stream carried is used even if it fails afterwards. A reply without
+    usage stays charged at its reservation and is marked unreconciled. A redirect is never
+    followed, so the key goes only to the endpoint.
+  - **Stopping.** The run stops (`stop_reason`), and no request is sent after it, when:
+    - what has been spent leaves too little for the smallest request any role could send, counted
+      the way its model counts input. Open reservations don't count as spent, since they may settle
+      for less;
+    - a reply bills more prompt tokens than the estimate, or more completion tokens than the cap
+      sent;
+    - the ledger can't be written. The reply is still relayed.
   - **Ledger.** Each request is one JSON line in the ledger file, and `usage()` totals them per role
     and model.
 
