@@ -30,6 +30,8 @@ struct Fault {
     wrong_top1: Vec<usize>,
     /// Add this to every value of this layer boundary's activations.
     bump: Option<(usize, f32)>,
+    /// Make one logit other than the top-1 NaN at these answers, counted as `wrong_top1` is.
+    nan_logit: Vec<usize>,
 }
 
 /// The CPU reference decode step as a step engine, its logits rounded to f32 as the oracle stores
@@ -112,7 +114,12 @@ impl StepEngine for Engine {
         Ok((self.top1(), activations.then_some(hidden)))
     }
     fn logits(&mut self) -> Result<Vec<f32>> {
-        Ok(self.logits.clone())
+        let mut l = self.logits.clone();
+        if self.fault.nan_logit.contains(&(self.answers.get() - 1)) {
+            let other = (argmax(&l) as usize + 1) % l.len();
+            l[other] = f32::NAN;
+        }
+        Ok(l)
     }
 }
 
@@ -378,7 +385,7 @@ fn a_negative_or_non_finite_floor_gives_no_limits() {
 }
 
 fn metrics(top1: f64, value: f64) -> Metrics {
-    Metrics { prompts: 1, positions: 1000, activation_positions: 999, logprob_samples: 999, per_layer_error: vec![value, value], per_layer_rel_rms: vec![0.0, 0.0], top1_agreement: top1, mean_abs_logprob_diff: value, p99_abs_logprob_diff: value, mean_loglik_diff: value }
+    Metrics { prompts: 1, positions: 1000, activation_positions: 999, logprob_samples: 999, nonfinite_final_logits: 0, per_layer_error: vec![value, value], per_layer_rel_rms: vec![0.0, 0.0], top1_agreement: top1, mean_abs_logprob_diff: value, p99_abs_logprob_diff: value, mean_loglik_diff: value }
 }
 
 #[test]
@@ -389,10 +396,11 @@ fn judge_holds_each_bound_at_its_edge_and_fails_nan() {
     assert!(!gate::judge(&metrics(1.0, 0.0301), &l, Scope::Full).unwrap().pass);
     assert!(!gate::judge(&metrics(f64::NAN, 0.0), &l, Scope::Full).unwrap().pass);
     let v = gate::judge(&metrics(1.0, f64::NAN), &l, Scope::Full).unwrap();
-    assert!(v.checks.iter().filter(|c| c.name != "top-1 agreement").all(|c| !c.pass));
+    // Every metric check fails; the count of non-finite final logits is not a metric and is 0.
+    assert!(v.checks.iter().filter(|c| c.name != "top-1 agreement" && c.name != "non-finite final logits").all(|c| !c.pass));
     // Output-only leaves the layers out.
     let v = gate::judge(&metrics(1.0, 0.0), &l, Scope::OutputOnly).unwrap();
-    assert!(v.pass && v.checks.iter().all(|c| !c.name.starts_with("hidden.")) && v.checks.len() == 4);
+    assert!(v.pass && v.checks.iter().all(|c| !c.name.starts_with("hidden.")) && v.checks.len() == 5);
     // A layer count that isn't the floor's is an error, not a verdict.
     let mut m = metrics(1.0, 0.0);
     m.per_layer_error.pop();
@@ -569,7 +577,7 @@ impl gate::Transport for Canned {
 fn answers_that_break_the_protocol_are_refused() {
     let ok1 = r#"{"position":1,"top1":3,"expect":7,"logprob":-1.0}"#;
     let act = base64(&[0u8; 4]);
-    let ok2 = format!(r#"{{"position":2,"top1":3,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
+    let ok2 = format!(r#"{{"position":2,"top1":3,"expect":7,"logprob":-0.5,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
     // Width 2, one boundary, prompt [5, 7].
     assert!(gate::observe(&mut Canned(vec![ok1.into(), ok2.clone()]), &[5, 7], 1, 2).is_ok());
     let cases = [
@@ -581,6 +589,9 @@ fn answers_that_break_the_protocol_are_refused() {
         vec![ok1.into(), ok2.replace(",\"activations\":{\"dtype\":\"bf16\",\"hidden\":[\"AAAAAA==\"]}", "")],
         vec![ok1.into(), r#"{"error":"engine failed"}"#.into()],
         vec![ok1.replace("}", ",\"extra\":1}"), ok2.clone()],
+        // The last row's probe: missing, or echoing another token.
+        vec![ok1.into(), ok2.replace("\"expect\":7,\"logprob\":-0.5,", "")],
+        vec![ok1.into(), ok2.replace("\"expect\":7", "\"expect\":5")],
     ];
     for (i, c) in cases.into_iter().enumerate() {
         assert!(gate::observe(&mut Canned(c), &[5, 7], 1, 2).is_err(), "case {i}");
@@ -877,11 +888,47 @@ fn requests_are_refused_when_a_held_out_reference_is_missing_or_altered() {
 #[test]
 fn a_positive_logprob_is_refused_and_zero_is_valid() {
     let act = base64(&[0u8; 4]);
-    let second = format!(r#"{{"position":2,"top1":3,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
+    let second = format!(r#"{{"position":2,"top1":3,"expect":7,"logprob":-0.5,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
     let first = |lp: &str| format!(r#"{{"position":1,"top1":3,"expect":7,"logprob":{lp}}}"#);
     let e = format!("{:#}", gate::observe(&mut Canned(vec![first("0.001"), second.clone()]), &[5, 7], 1, 2).unwrap_err());
     assert!(e.contains("above 0"), "{e}");
     assert!(gate::observe(&mut Canned(vec![first("0.0"), second.clone()]), &[5, 7], 1, 2).is_ok());
     assert!(gate::observe(&mut Canned(vec![first("-0.0"), second.clone()]), &[5, 7], 1, 2).is_ok());
-    assert!(gate::observe(&mut Canned(vec![first("null"), second]), &[5, 7], 1, 2).is_ok());
+    assert!(gate::observe(&mut Canned(vec![first("null"), second.clone()]), &[5, 7], 1, 2).is_ok());
+    // The last row's probe is checked the same way, and a null there marks the row non-finite.
+    let e = format!("{:#}", gate::observe(&mut Canned(vec![first("-1.0"), second.replace("-0.5", "0.5")]), &[5, 7], 1, 2).unwrap_err());
+    assert!(e.contains("above 0"), "{e}");
+    let run = gate::observe(&mut Canned(vec![first("-1.0"), second.replace("-0.5", "null")]), &[5, 7], 1, 2).unwrap();
+    assert!(!run.final_logits_finite && run.logprob == vec![Some(-1.0)]);
+}
+
+#[test]
+fn a_non_finite_logit_at_a_prompt_s_last_row_fails_the_set() {
+    // 2 prompts of 4: answers 3 and 7 are the last rows, where no next token is scored.
+    let fixed = fixed_bundle("nan-last", &prompts(2, 4), "run-a", None);
+    let r = gate_with(Fault { nan_logit: vec![7], ..Fault::default() }, &fixed, None).unwrap();
+    let c = check(&r, 0, "non-finite final logits");
+    assert_eq!(c.value, 1.0);
+    assert!(!c.pass && !r.pass, "{}", r.text());
+    // Everything else matches the reference: the probe is the only trace.
+    assert!(r.sets[0].verdict.checks.iter().filter(|c| c.name != "non-finite final logits").all(|c| c.pass), "{}", r.text());
+    // The same through a transcript.
+    let t = transcript(&fixed, None, Fault { nan_logit: vec![3], ..Fault::default() });
+    assert!(!gate::gate(&mut replay(&t), &fixed, None).unwrap().pass);
+    // On an earlier row the logprob is null, which already fails the logprob checks.
+    let r = gate_with(Fault { nan_logit: vec![1], ..Fault::default() }, &fixed, None).unwrap();
+    assert!(check(&r, 0, "non-finite final logits").pass && !check(&r, 0, "mean abs logprob diff").pass, "{}", r.text());
+}
+
+#[test]
+fn requests_are_refused_for_a_set_of_one_token_prompts() {
+    let mut out = vec![];
+    let one = fixed_bundle("req-one", &[vec![5], vec![9]], "run-a", None);
+    assert!(gate::write_requests(&one, None, &mut out).is_err());
+    assert!(out.is_empty());
+    let fixed = fixed_bundle("req-one-ok", &prompts(2, 4), "run-a", None);
+    let held = held_out_bundle("req-one-held", &[vec![5], vec![9]], "run-a");
+    let e = format!("{:#}", gate::write_requests(&fixed, Some(&held), &mut out).unwrap_err());
+    assert!(e.contains("every prompt of the held_out set is one token long"), "{e}");
+    assert!(out.is_empty());
 }

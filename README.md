@@ -109,18 +109,22 @@ cargo run --release --features cuda -- generate /path/to/llama-3.1-8b --tokens 1
     --steps 48 --check 3 --tokenizer tokenizer.json --bench-ctx 1024,4096,32768 \
     --bench-prefill 2048,8192   # prompt in one prefill pass, then greedy decode, one graph per step
     # add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
+set -o pipefail   # a failed request writer or engine fails the pipeline, so nothing below grades it
 t=$(mktemp -d)   # a new private directory, so the transcript can't be an existing file or link
 ./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --requests \
-  | ./target/release/sparkforge generate /path/to/llama-3.1-8b --serve-steps > "$t/answers"   # the engine answers every request
-./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --answers "$t/answers" --json gate.json   # correctness gate, below
+  | ./target/release/sparkforge generate /path/to/llama-3.1-8b --serve-steps > "$t/answers" \
+  && ./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --answers "$t/answers" --json gate.json   # correctness gate, below
 ```
 
 `gate` judges any engine that speaks the step pipe (`generate --serve-steps`, protocol in `src/serve.rs`)
 teacher-forced over an onboarding oracle bundle's prompts. `--requests` prints the request lines: for each prompt,
-a prefill of its first token, then one decode per token with activations. No request depends on an answer, so the
+a prefill of its first token, then one decode per token with activations, each naming the next token so the engine reports
+its logprob. The last names its own token: nothing is compared there, but the pipe answers `null` when a logit isn't
+finite, which fails the set. A set whose prompts are all one token long is refused, since it compares nothing. No request depends on an answer, so the
 engine can answer them all from a pipe. `--answers` reads the engine's answers, one line each, and compares its
 top-1 tokens, next-token logprobs and the residual stream at every layer boundary with the oracle's reference.
-The gate never runs the engine: its deadline and exit status belong to whoever runs it. It passes when top-1 agreement is at least 96.5% and
+The gate never runs the engine: its deadline and exit status belong to whoever runs it, so grade only after both
+commands succeed, as the `pipefail` and `&&` above do. It passes when top-1 agreement is at least 96.5% and
 every other metric (per-layer error, mean and p99 absolute logprob difference, mean log-likelihood difference)
 is at most 1.5 times the reference's noise floor, or 1/64 where that floor is zero. It exits 1 on FAIL, and with an error when the transcript
 is short, holds extra answers, or breaks the protocol. The

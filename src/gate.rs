@@ -78,6 +78,9 @@ pub struct Run {
     /// `hidden[i]` is boundary `hidden.i` at `positions`, row-major `[positions, width]`.
     pub hidden: Vec<Vec<f32>>,
     pub width: usize,
+    /// Whether the logits at the last row were finite. No next token is scored there, so this is
+    /// the only trace a non-finite logit at that row leaves when the top-1 is still right.
+    pub final_logits_finite: bool,
 }
 
 /// One oracle file: the prompt and the reference engine's run over every position.
@@ -101,6 +104,7 @@ pub struct PromptResult {
     pub activation_positions: usize,
     pub top1_match: Vec<bool>,
     pub abs_logprob_diff: Vec<f64>,
+    pub final_logits_finite: bool,
     pub loglik_ref: f64,
     pub loglik_other: f64,
 }
@@ -115,6 +119,8 @@ pub struct Metrics {
     pub activation_positions: usize,
     /// Next-token logprobs compared.
     pub logprob_samples: usize,
+    /// Prompts whose last row had a non-finite logit.
+    pub nonfinite_final_logits: usize,
     pub per_layer_error: Vec<f64>,
     /// For information only; no limit applies.
     pub per_layer_rel_rms: Vec<f64>,
@@ -283,7 +289,7 @@ pub fn compare(dump: &Dump, other: &Run) -> Result<PromptResult> {
     let other_lp: Vec<f64> = other.logprob.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
     let abs_logprob_diff = other_lp.iter().zip(&ref_lp).map(|(a, b)| (a - b).abs()).collect();
     let activation_positions = if other.hidden.is_empty() { 0 } else { other.positions.len() };
-    Ok(PromptResult { per_layer_error, per_layer_rel_rms, activation_positions, top1_match, abs_logprob_diff, loglik_ref: mean(&ref_lp), loglik_other: mean(&other_lp) })
+    Ok(PromptResult { per_layer_error, per_layer_rel_rms, activation_positions, top1_match, abs_logprob_diff, final_logits_finite: other.final_logits_finite, loglik_ref: mean(&ref_lp), loglik_other: mean(&other_lp) })
 }
 
 /// Pools prompts as `floor.floor` does: the worst prompt's per-layer error, top-1 agreement and
@@ -304,6 +310,7 @@ pub fn pool(results: &[PromptResult]) -> Result<Metrics> {
         positions: matches.len(),
         activation_positions: results.iter().map(|r| r.activation_positions).sum(),
         logprob_samples: diffs.len(),
+        nonfinite_final_logits: results.iter().filter(|r| !r.final_logits_finite).count(),
         per_layer_error,
         per_layer_rel_rms,
         top1_agreement: if matches.is_empty() { 1.0 } else { matches.iter().filter(|&&m| m).count() as f64 / matches.len() as f64 },
@@ -343,6 +350,8 @@ pub fn judge(m: &Metrics, l: &Limits, scope: Scope) -> Result<Verdict> {
     at_most("mean abs logprob diff".into(), m.mean_abs_logprob_diff, l.mean_abs_logprob_diff);
     at_most("p99 abs logprob diff".into(), m.p99_abs_logprob_diff, l.p99_abs_logprob_diff);
     at_most("mean log-likelihood diff".into(), m.mean_loglik_diff, l.mean_loglik_diff);
+    // No floor applies: an engine whose logits aren't finite is wrong however close its top-1 is.
+    at_most("non-finite final logits".into(), m.nonfinite_final_logits as f64, 0.0);
     checks.insert(0, Check { name: "top-1 agreement".into(), value: m.top1_agreement, limit: l.min_top1, at_least: true, pass: m.top1_agreement >= l.min_top1 });
     Ok(Verdict { pass: checks.iter().all(|c| c.pass), checks })
 }
@@ -423,7 +432,7 @@ impl Dump {
         ensure!(!hidden.is_empty(), "{}: no hidden.0", path.display());
         let extra: Vec<&str> = by.keys().filter(|k| k.starts_with("hidden.") && k[7..].parse::<usize>().is_ok_and(|i| i >= hidden.len())).copied().collect();
         ensure!(extra.is_empty(), "{}: layer boundaries {extra:?} follow a missing one", path.display());
-        Ok(Self { input_ids, run: Run { top1, logprob, positions: (0..n).collect(), hidden, width }, vocab, hidden_bf16 })
+        Ok(Self { input_ids, run: Run { top1, logprob, positions: (0..n).collect(), hidden, width, final_logits_finite: true }, vocab, hidden_bf16 })
     }
 
     /// This run as another engine's, keeping the activations at `positions` only.
@@ -739,10 +748,16 @@ pub fn observe(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: us
     let n = ids.len();
     let (mut top1, mut logprob) = (Vec::with_capacity(n), Vec::with_capacity(n));
     let mut hidden: Vec<Vec<f32>> = vec![Vec::with_capacity(n.saturating_sub(1) * width); boundaries];
+    let mut final_logits_finite = true;
     for (p, request) in requests(ids)?.iter().enumerate() {
-        let s = step(t, request, p + 1, ids.get(p + 1).copied(), boundaries, width)?;
+        let s = step(t, request, p + 1, Some(probe(ids, p)), boundaries, width)?;
         top1.push(s.top1);
-        logprob.extend(s.logprob);
+        if p + 1 < n {
+            logprob.extend(s.logprob);
+        } else {
+            // The finiteness probe: its value is not compared, but `null` means a logit wasn't finite.
+            final_logits_finite = matches!(s.logprob, Some(Some(_)));
+        }
         match (p, s.hidden) {
             (0, None) => {}
             (0, Some(_)) => bail!("the engine sent activations for a prefill"),
@@ -750,20 +765,25 @@ pub fn observe(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: us
             (_, Some(v)) => hidden.iter_mut().zip(v).for_each(|(h, v)| h.extend(v)),
         }
     }
-    Ok(Run { top1, logprob, positions: decode_positions(n), hidden, width })
+    Ok(Run { top1, logprob, positions: decode_positions(n), hidden, width, final_logits_finite })
+}
+
+/// The token the request at position `p` of `ids` names as `expect`: the next token, or at the last
+/// position, which has none, the last token itself. That last logprob is a probe only: the pipe
+/// answers `null` when any logit isn't finite, which is the one check the last row can get.
+fn probe(ids: &[u32], p: usize) -> u32 {
+    ids.get(p + 1).copied().unwrap_or(ids[p])
 }
 
 /// The request lines that drive an engine teacher-forced over `ids`, the stream [`observe`] reads
 /// answers to: a prefill of the first token, then a decode of each later one, each naming its
-/// successor as expected and every decode asking for activations.
+/// successor as expected (the last naming the [`probe`]) and every decode asking for activations.
 pub fn requests(ids: &[u32]) -> Result<Vec<String>> {
     ensure!(!ids.is_empty(), "an empty prompt");
     Ok((0..ids.len())
         .map(|p| {
             let mut req = if p == 0 { serde_json::json!({ "prefill": [ids[0]] }) } else { serde_json::json!({ "decode": ids[p], "activations": true }) };
-            if let Some(&e) = ids.get(p + 1) {
-                req["expect"] = e.into();
-            }
+            req["expect"] = probe(ids, p).into();
             req.to_string()
         })
         .collect())
@@ -786,6 +806,10 @@ pub fn write_requests(fixed: &Path, held_out: Option<&Path>, mut out: impl Write
         for (n, ids) in b.prompts()?.iter().enumerate() {
             b.reference(n, ids)?;
         }
+    }
+    // A set of one-token prompts compares no logprob and no activation, so `gate` can't judge it.
+    for b in std::iter::once(&fixed).chain(held_out.as_ref()) {
+        ensure!(b.prompts()?.iter().any(|p| p.len() > 1), "every prompt of the {} set is one token long, so no logprob or activation would be compared", b.set);
     }
     let mut lines = 0;
     for b in std::iter::once(&fixed).chain(held_out.as_ref()) {
