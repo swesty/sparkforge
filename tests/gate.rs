@@ -577,7 +577,7 @@ impl gate::Transport for Canned {
 fn answers_that_break_the_protocol_are_refused() {
     let ok1 = r#"{"position":1,"top1":3,"expect":7,"logprob":-1.0}"#;
     let act = base64(&[0u8; 4]);
-    let ok2 = format!(r#"{{"position":2,"top1":3,"expect":7,"logprob":-0.5,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
+    let ok2 = format!(r#"{{"position":2,"top1":3,"expect":5,"logprob":-0.5,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
     // Width 2, one boundary, prompt [5, 7].
     assert!(gate::observe(&mut Canned(vec![ok1.into(), ok2.clone()]), &[5, 7], 1, 2).is_ok());
     let cases = [
@@ -590,8 +590,8 @@ fn answers_that_break_the_protocol_are_refused() {
         vec![ok1.into(), r#"{"error":"engine failed"}"#.into()],
         vec![ok1.replace("}", ",\"extra\":1}"), ok2.clone()],
         // The last row's probe: missing, or echoing another token.
-        vec![ok1.into(), ok2.replace("\"expect\":7,\"logprob\":-0.5,", "")],
-        vec![ok1.into(), ok2.replace("\"expect\":7", "\"expect\":5")],
+        vec![ok1.into(), ok2.replace("\"expect\":5,\"logprob\":-0.5,", "")],
+        vec![ok1.into(), ok2.replace("\"expect\":5", "\"expect\":7")],
     ];
     for (i, c) in cases.into_iter().enumerate() {
         assert!(gate::observe(&mut Canned(c), &[5, 7], 1, 2).is_err(), "case {i}");
@@ -888,7 +888,7 @@ fn requests_are_refused_when_a_held_out_reference_is_missing_or_altered() {
 #[test]
 fn a_positive_logprob_is_refused_and_zero_is_valid() {
     let act = base64(&[0u8; 4]);
-    let second = format!(r#"{{"position":2,"top1":3,"expect":7,"logprob":-0.5,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
+    let second = format!(r#"{{"position":2,"top1":3,"expect":5,"logprob":-0.5,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
     let first = |lp: &str| format!(r#"{{"position":1,"top1":3,"expect":7,"logprob":{lp}}}"#);
     let e = format!("{:#}", gate::observe(&mut Canned(vec![first("0.001"), second.clone()]), &[5, 7], 1, 2).unwrap_err());
     assert!(e.contains("above 0"), "{e}");
@@ -929,6 +929,65 @@ fn requests_are_refused_for_a_set_of_one_token_prompts() {
     let fixed = fixed_bundle("req-one-ok", &prompts(2, 4), "run-a", None);
     let held = held_out_bundle("req-one-held", &[vec![5], vec![9]], "run-a");
     let e = format!("{:#}", gate::write_requests(&fixed, Some(&held), &mut out).unwrap_err());
-    assert!(e.contains("every prompt of the held_out set is one token long"), "{e}");
+    assert!(e.contains("the held_out set") && e.contains("no next-token logprobs were compared"), "{e}");
+    assert!(out.is_empty());
+}
+
+#[test]
+fn requests_are_refused_for_a_held_out_set_the_fixed_limits_cant_judge() {
+    // A held-out reference with one layer boundary fewer than the fixed set's limits: valid files,
+    // the same run, but the gate could only fail it after a whole engine run.
+    let fixed = fixed_bundle("req-layers", &prompts(2, 4), "run-a", None);
+    let held = scratch("req-layers-held");
+    let p = prompts(2, 5);
+    put(&held, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "held_out": p })).unwrap());
+    for (n, ids) in p.iter().enumerate() {
+        let mut w = reference_run(ids);
+        w.hidden.pop();
+        put(&held, &format!("reference/held_out/{n}.safetensors"), &dump_bytes(&w));
+    }
+    manifest(&held, "held_out", "run-a");
+    let mut out = vec![];
+    let e = format!("{:#}", gate::write_requests(&fixed, Some(&held), &mut out).unwrap_err());
+    assert!(e.contains("2 layer boundaries were compared, the floor has 3"), "{e}");
+    assert!(out.is_empty());
+}
+
+#[test]
+fn a_transcript_is_refused_for_prompts_it_was_not_recorded_for() {
+    // Two bundles whose prompts differ only in the first token: answers recorded for one would
+    // otherwise score against the other, since every expected successor is the same.
+    let a = vec![vec![5u32, 7, 9, 11]];
+    let b = vec![vec![6u32, 7, 9, 11]];
+    let fa = fixed_bundle("bind-a", &a, "run-a", None);
+    let fb = fixed_bundle("bind-b", &b, "run-b", None);
+    let t = transcript(&fa, None, Fault::default());
+    let e = format!("{:#}", gate::gate(&mut replay(&t), &fb, None).unwrap_err());
+    assert!(e.contains("echoed expect Some(5)"), "{e}");
+    // The same prompts from another oracle run: the answers are the engine's for these requests,
+    // so they are judged.
+    let fa2 = fixed_bundle("bind-a2", &a, "run-c", None);
+    assert!(gate::gate(&mut replay(&t), &fa2, None).unwrap().pass);
+    // Each answer's echo names one token, and together they name the whole prompt.
+    let lines = gate::requests(&a[0]).unwrap();
+    let echoed: Vec<u64> = lines.iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["expect"].as_u64().unwrap()).collect();
+    assert_eq!(echoed, vec![7, 9, 11, 5]);
+}
+
+#[test]
+fn requests_are_refused_when_the_reference_fails_its_own_gate() {
+    // A NaN activation at a decode position of a held-out reference: every file is valid, but no
+    // engine could pass the set, so no engine is run.
+    let fixed = fixed_bundle("req-self", &prompts(2, 4), "run-a", None);
+    let held = scratch("req-self-held");
+    let p = prompts(1, 5);
+    put(&held, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "held_out": p })).unwrap());
+    let mut w = reference_run(&p[0]);
+    w.hidden[1][w.width * 2] = 0x7fc0; // bf16 NaN at position 2
+    put(&held, "reference/held_out/0.safetensors", &dump_bytes(&w));
+    manifest(&held, "held_out", "run-a");
+    let mut out = vec![];
+    let e = format!("{:#}", gate::write_requests(&fixed, Some(&held), &mut out).unwrap_err());
+    assert!(e.contains("fails its own gate") && e.contains("hidden.1 error"), "{e}");
     assert!(out.is_empty());
 }

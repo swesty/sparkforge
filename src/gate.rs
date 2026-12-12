@@ -23,11 +23,22 @@
 //!   log-likelihoods, averaged over prompts.
 //!
 //! An engine is observed over the step pipe (`crate::serve`): a prefill of the first token, then one
-//! decode per token with its successor as `expect` and `activations` on. No request depends on an
-//! answer, so the whole request stream is fixed by the bundle ([`requests`], [`write_requests`]).
-//! The gate judges a recorded transcript of the engine's answers ([`Replay`]) and never runs the
-//! engine itself: whoever runs it (a shell pipeline, the onboarding judge's candidate container)
-//! owns its lifetime, its deadline and its exit status. The pipe returns activations for decode positions only, so the
+//! decode per token with its successor as `expect` and `activations` on. The last row has no
+//! successor, so it names the prompt's first token ([`probe`]): its logprob only shows whether every
+//! logit was finite, and its echo puts that first token in the answers too, so a transcript recorded
+//! for other prompts is refused instead of judged. No request depends on an answer, so the whole
+//! request stream is fixed by the bundle ([`requests`], [`write_requests`]). The gate judges a
+//! recorded transcript of the engine's answers ([`Replay`]) and never runs the engine itself:
+//! whoever runs it (a shell pipeline, the onboarding judge's candidate container) owns its
+//! lifetime, its deadline and its exit status.
+//!
+//! [`grade`] is the one path from bundles to a verdict. The gate runs it on the engine's answers;
+//! [`write_requests`] first runs it on the reference's own run and requires a PASS, so every bundle
+//! check the gate makes has been made before an engine gets a request.
+//!
+//! Trust: the manifest is the bundle's root of trust. Its digests catch a file changed or replaced
+//! after publication, not a bundle written wrong on purpose; every size it declares is believed,
+//! so files are read whole up to that size. The pipe returns activations for decode positions only, so the
 //! per-layer comparison covers positions 1 to n-1. The limits are therefore taken from a floor
 //! computed here over those same positions, from the oracle's two runs, with the same code. That
 //! floor computed over every position must reproduce `floor.json`, which checks that these
@@ -769,10 +780,11 @@ pub fn observe(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: us
 }
 
 /// The token the request at position `p` of `ids` names as `expect`: the next token, or at the last
-/// position, which has none, the last token itself. That last logprob is a probe only: the pipe
-/// answers `null` when any logit isn't finite, which is the one check the last row can get.
-fn probe(ids: &[u32], p: usize) -> u32 {
-    ids.get(p + 1).copied().unwrap_or(ids[p])
+/// position, which has none, the prompt's first token. That last logprob is a probe only: the pipe
+/// answers `null` when any logit isn't finite, which is the one check the last row can get. Its
+/// echo carries the first token, so the echoes of a prompt's answers name every token of it.
+pub fn probe(ids: &[u32], p: usize) -> u32 {
+    ids.get(p + 1).copied().unwrap_or(ids[0])
 }
 
 /// The request lines that drive an engine teacher-forced over `ids`, the stream [`observe`] reads
@@ -790,27 +802,15 @@ pub fn requests(ids: &[u32]) -> Result<Vec<String>> {
 }
 
 /// Writes every request line for the fixed bundle at `fixed` and then the held-out bundle, in the
-/// order [`gate`] reads their answers. The bundles are checked first as `gate` checks them (the
-/// manifests, the run pairing, the floor runs against `floor.json`), so an engine never runs
-/// against a bundle the gate would refuse.
+/// order [`gate`] reads their answers, after [`grade`] has passed the reference's own run, so an
+/// engine never runs against a bundle the gate would refuse.
 pub fn write_requests(fixed: &Path, held_out: Option<&Path>, mut out: impl Write) -> Result<usize> {
-    let fixed = Bundle::open(fixed, "fixed")?;
-    let held_out = held_out.map(|d| Bundle::open(d, "held_out")).transpose()?;
-    if let Some(h) = &held_out {
-        check_pair(&fixed, h)?;
-    }
-    pipe_limits(&fixed)?;
-    // Every reference the answers will be judged against, so no engine runs for a set that can't
-    // be scored. (The fixed set's were read by pipe_limits; the held-out set's are read here.)
-    for b in held_out.iter() {
-        for (n, ids) in b.prompts()?.iter().enumerate() {
-            b.reference(n, ids)?;
-        }
-    }
-    // A set of one-token prompts compares no logprob and no activation, so `gate` can't judge it.
-    for b in std::iter::once(&fixed).chain(held_out.as_ref()) {
-        ensure!(b.prompts()?.iter().any(|p| p.len() > 1), "every prompt of the {} set is one token long, so no logprob or activation would be compared", b.set);
-    }
+    let (fixed, held_out) = open_pair(fixed, held_out)?;
+    // The reference's own run, graded on the same path as an engine's answers: any bundle the gate
+    // can't judge (a set it can't score, a layer count the limits don't have, a reference that is
+    // missing, altered or not BF16) fails here, before an engine runs.
+    let own = grade(&fixed, held_out.as_ref(), |_, r| Ok(r.restricted(&decode_positions(r.input_ids.len()))))?;
+    ensure!(own.pass, "the oracle's reference fails its own gate, so no engine could pass it:\n{}", own.text());
     let mut lines = 0;
     for b in std::iter::once(&fixed).chain(held_out.as_ref()) {
         for ids in b.prompts()? {
@@ -824,20 +824,43 @@ pub fn write_requests(fixed: &Path, held_out: Option<&Path>, mut out: impl Write
     Ok(lines)
 }
 
-/// The whole gate for one set: every prompt of `set` observed over `t` and compared with its
-/// reference, pooled, and judged against `limits`.
-pub fn run_set(t: &mut impl Transport, set: &Bundle, limits: &Limits) -> Result<(Metrics, Verdict)> {
+/// One set graded: every prompt's run from `answer` (given its tokens and its reference) compared with its reference, pooled, and judged against `limits`.
+fn grade_set(set: &Bundle, limits: &Limits, answer: &mut impl FnMut(&[u32], &Dump) -> Result<Run>) -> Result<(Metrics, Verdict)> {
     let prompts = set.prompts()?;
     ensure!(!prompts.is_empty(), "the {} set has no prompts", set.set);
     let mut results = vec![];
     for (n, ids) in prompts.iter().enumerate() {
         let r = set.reference(n, ids)?;
-        let o = observe(t, ids, r.run.hidden.len(), r.run.width).with_context(|| format!("{} prompt {n}", set.set))?;
+        let o = answer(ids, &r).with_context(|| format!("{} prompt {n}", set.set))?;
         results.push(compare(&r, &o)?);
     }
     let m = pool(&results)?;
-    let v = judge(&m, limits, Scope::Full)?;
+    let v = judge(&m, limits, Scope::Full).with_context(|| format!("the {} set", set.set))?;
     Ok((m, v))
+}
+
+/// The one path from bundles to a report: the limits from the fixed bundle's floor runs, then each
+/// set graded with runs from `answer`, the fixed set first. [`gate`] answers from an engine;
+/// [`write_requests`] answers from the reference itself.
+pub fn grade(fixed: &Bundle, held_out: Option<&Bundle>, mut answer: impl FnMut(&[u32], &Dump) -> Result<Run>) -> Result<Report> {
+    let recorded_floor = fixed.floor()?;
+    let (limits, floor) = pipe_limits(fixed)?;
+    let mut sets = vec![];
+    for b in std::iter::once(fixed).chain(held_out) {
+        let (metrics, verdict) = grade_set(b, &limits, &mut answer)?;
+        sets.push(SetResult { set: b.set.clone(), metrics, verdict });
+    }
+    let pass = sets.iter().all(|s| s.verdict.pass);
+    Ok(Report { oracle_run: fixed.run.clone(), recorded_floor, floor, limits, sets, pass })
+}
+
+fn open_pair(fixed: &Path, held_out: Option<&Path>) -> Result<(Bundle, Option<Bundle>)> {
+    let fixed = Bundle::open(fixed, "fixed")?;
+    let held_out = held_out.map(|d| Bundle::open(d, "held_out")).transpose()?;
+    if let Some(h) = &held_out {
+        check_pair(&fixed, h)?;
+    }
+    Ok((fixed, held_out))
 }
 
 /// Refuses a fixed and a held-out bundle from different oracle runs, as a killed publication leaves
@@ -872,20 +895,8 @@ pub struct Report {
 /// The gate over the fixed bundle at `fixed` and, when given, the held-out bundle at `held_out`,
 /// for the engine behind `t`. Limits come from the fixed bundle's floor runs.
 pub fn gate(t: &mut impl Transport, fixed: &Path, held_out: Option<&Path>) -> Result<Report> {
-    let fixed = Bundle::open(fixed, "fixed")?;
-    let held_out = held_out.map(|d| Bundle::open(d, "held_out")).transpose()?;
-    if let Some(h) = &held_out {
-        check_pair(&fixed, h)?;
-    }
-    let recorded_floor = fixed.floor()?;
-    let (limits, floor) = pipe_limits(&fixed)?;
-    let mut sets = vec![];
-    for b in std::iter::once(&fixed).chain(held_out.as_ref()) {
-        let (metrics, verdict) = run_set(t, b, &limits)?;
-        sets.push(SetResult { set: b.set.clone(), metrics, verdict });
-    }
-    let pass = sets.iter().all(|s| s.verdict.pass);
-    Ok(Report { oracle_run: fixed.run.clone(), recorded_floor, floor, limits, sets, pass })
+    let (fixed, held_out) = open_pair(fixed, held_out)?;
+    grade(&fixed, held_out.as_ref(), |ids, r| observe(t, ids, r.run.hidden.len(), r.run.width))
 }
 
 /// Refuses a report path inside one of the oracle directories, so a report can never replace or
