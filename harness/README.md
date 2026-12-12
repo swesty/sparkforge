@@ -199,7 +199,20 @@ Built so far:
     `sha256-full/1`, which left out everything but config.json, the index and the shards, never
     matches a `/2` one, so an oracle run recorded before the change must be rerun to be compared.
 
-The agent loop, sandbox, budget proxy and ledger come later.
+- `sandbox.py`, the agent sandbox (a library; the agent loop will use it): a Docker container an
+  agent works in, with no GPU, no credentials and no network but the budget proxy.
+  - **Isolation.** It runs under `runc` with no GPU device, `--network none`, every capability
+    dropped, no privilege escalation, a read-only root, and the harness user's uid.
+  - **Reaching the proxy.** The proxy's Unix socket is mounted in, and a small forwarder inside
+    listens on `127.0.0.1:8080`. So an agent uses `OPENAI_BASE_URL=http://127.0.0.1:8080/<role>/v1`.
+  - **Environment.** It is a fixed list. The API key in it is a placeholder, and the container is
+    removed unstarted if Docker added anything to it.
+  - **Mounts.** The agent's workspace is the only writable one. The fixed-set oracle directory and
+    the knowledge pack are read-only. No mount may overlap another or a judge-only directory, and
+    none carries host submounts.
+  - Boundary tests run on Linux with Docker (spark-5) and are skipped elsewhere.
+
+The agent loop, budget proxy and ledger come later.
 
 Python 3.12 or later. `uv.lock` covers only the hosts the harness runs on, the DGX Spark (Linux
 aarch64) and Apple silicon Macs (`[tool.uv] environments` in `pyproject.toml`), so `uv run` refuses any
