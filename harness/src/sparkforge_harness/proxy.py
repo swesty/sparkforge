@@ -73,7 +73,8 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Callable
+from types import MappingProxyType
+from typing import Callable, Mapping
 
 CAP_FIELDS = ("max_tokens", "max_completion_tokens")
 MAX_BODY = 32 << 20  # bytes; a request body larger than this is refused unread
@@ -123,19 +124,21 @@ class RoleConfig:
 class ProxyConfig:
     endpoint: str  # the OpenAI-compatible base URL, e.g. https://api.example.com/v1
     api_key: str = field(repr=False)
-    roles: dict[str, RoleConfig]
+    roles: Mapping[str, RoleConfig]  # a read-only copy is kept: the roles checked here are the roles served
     token_limit: int | None = None
     dollar_limit: Fraction | None = None
     min_output: int = 1
     timeout_s: float = 600
 
     def __post_init__(self):
+        object.__setattr__(self, "roles", MappingProxyType(dict(self.roles)))
         if not re.match(r"^https?://", self.endpoint):
             raise ConfigError(f"endpoint {self.endpoint!r} is not an http(s) URL")
-        if any(not (33 <= ord(c) <= 126) for c in self.api_key):
-            # Never echoed: a header-encoding error would otherwise quote the key back.
-            raise ConfigError("the API key holds whitespace, a control character or non-ASCII text (a trailing "
-                              "newline from a key file?); it must be printable ASCII")
+        if not re.fullmatch(r"[A-Za-z0-9._~-]*", self.api_key):
+            # Never echoed: a header-encoding error would otherwise quote the key back. No serializer
+            # escapes these characters, so redacting the key's bytes from a reply removes every copy.
+            raise ConfigError("the API key holds a character other than letters, digits, '.', '_', '~' or '-' "
+                              "(a trailing newline from a key file?)")
         if self.endpoint.startswith("http://") and self.api_key and not _loopback(self.endpoint):
             raise ConfigError(f"endpoint {self.endpoint!r} would get the key in cleartext; use https "
                               f"(plain http is allowed only on loopback)")
@@ -426,6 +429,14 @@ class Proxy:
 
     def __init__(self, config: ProxyConfig, ledger: Path, counters: dict[str, Callable[[dict], int]] | None = None):
         self.config = config
+        # Tokenizers load before the ledger is claimed, so a tokenizer that fails leaves no ledger
+        # behind to block the corrected retry.
+        counters = dict(counters or {})
+        for role in config.roles.values():
+            m = role.model
+            if m.tokenizer is not None and m.model not in counters:
+                counters[m.model] = tokenizer_counter(m.tokenizer)
+        self.counters = counters
         self.ledger = Path(ledger)
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -438,12 +449,6 @@ class Proxy:
         self._ledger_lock = threading.Lock()
         self._ids = iter(range(1, 1 << 62))
         self.records: list[dict] = []
-        counters = dict(counters or {})
-        for role in config.roles.values():
-            m = role.model
-            if m.tokenizer is not None and m.model not in counters:
-                counters[m.model] = tokenizer_counter(m.tokenizer)
-        self.counters = counters
         # Each role's smallest request: one empty user message and the minimum output cap, counted the
         # way its model counts input.
         self.smallest: list[tuple[ModelConfig, int]] = []

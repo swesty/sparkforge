@@ -960,3 +960,44 @@ def test_a_refused_request_with_a_body_ends_its_connection(tmp_path, stub):
         data += chunk
     c.close()
     assert data.startswith(b"HTTP/1.1 404") and b"Connection: close" in data and data.count(b"HTTP/1.1 ") == 1
+
+
+# -- review cycle 6 (the last after the reset) -------------------------------------------------------
+
+@pytest.mark.parametrize("key", ['sk-example"key', "sk-back\\slash", "sk-a/b", "sk-a+b", "sk-<a>&b", "sk-a b"])
+def test_a_key_a_serializer_could_escape_is_refused_without_echoing_it(key):
+    with pytest.raises(px.ConfigError) as e:
+        px.ProxyConfig(endpoint="https://api.example.com/v1", api_key=key,
+                       roles={"implementer": px.RoleConfig(model(), 8)}, token_limit=1000)
+    assert key not in str(e.value)
+    px.ProxyConfig(endpoint="https://api.example.com/v1", api_key="sk-proj_A.b~9-Z",
+                   roles={"implementer": px.RoleConfig(model(), 8)}, token_limit=1000)
+
+
+def test_a_role_added_to_the_callers_dict_after_startup_is_never_served(tmp_path, stub):
+    roles = {"implementer": px.RoleConfig(model(input_price="3", output_price="15"), 256)}
+    p, base, _ = start(tmp_path, stub, roles=roles, token_limit=None, dollar_limit="0.01")
+    roles["free"] = px.RoleConfig(model(model="unpriced-1"), 256)
+    with pytest.raises(TypeError):
+        p.config.roles["free"] = roles["free"]
+    s, _ = post(base + "/free/v1/chat/completions", chat(max_tokens=10))
+    assert s == 404 and stub.bodies == []
+    assert post(base + URL, chat(max_tokens=10))[0] == 200
+
+
+def test_a_tokenizer_that_fails_to_load_leaves_no_ledger_to_block_the_retry(tmp_path, monkeypatch):
+    cfg = px.ProxyConfig(endpoint="https://api.example.com/v1", api_key="k", token_limit=1000,
+                         roles={"implementer": px.RoleConfig(model(tokenizer=str(tmp_path / "tok")), 8)})
+    ledger = tmp_path / "proxy.jsonl"
+
+    def missing(path):
+        raise OSError(f"no tokenizer at {path}")
+    monkeypatch.setattr(px, "tokenizer_counter", missing)
+    with pytest.raises(OSError):
+        px.Proxy(cfg, ledger)
+    assert not ledger.exists()
+    monkeypatch.setattr(px, "tokenizer_counter", lambda path: lambda body: 5)
+    px.Proxy(cfg, ledger)
+    assert ledger.exists()
+    with pytest.raises(px.ConfigError, match="already exists"):
+        px.Proxy(cfg, ledger)
