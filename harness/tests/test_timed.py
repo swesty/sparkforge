@@ -157,3 +157,22 @@ def test_a_hugging_face_cache_snapshot_has_an_identity(tmp_path):
     (snap / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "../../blobs/f00d"}}))
     with pytest.raises(IdentityError, match="outside the checkpoint"):
         checkpoint_identity(snap)
+
+
+def test_seal_names_the_kept_profile_and_read_refuses_another(tmp_path):
+    judge = timed.create_dir(tmp_path / "judge", 0o700)
+    (judge / "timed.json").write_text(json.dumps(doc([timed.sequence(4, 1, [1, 2, 3, 4], [5, 6, 7])], 2)))
+    profile = tmp_path / "vllm-decode.nsys-rep"
+    profile.write_bytes(b"report")
+    m = timed.seal(judge, run="r1", kind="vllm", summary=None, profile=profile)
+    assert m["profile"] == {"path": str(profile.resolve()), "sha256": hashlib.sha256(b"report").hexdigest()}
+    assert timed.read(judge)[2] == m
+    profile.write_bytes(b"another run's")
+    with pytest.raises(timed.TimedError, match="isn't the one this run kept"):
+        timed.read(judge)
+    profile.unlink()
+    with pytest.raises(timed.TimedError, match="can't be read"):
+        timed.read(judge)
+    profile.symlink_to(judge / "timed.json")
+    with pytest.raises(timed.TimedError, match="can't be read"):
+        timed.read(judge)

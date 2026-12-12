@@ -40,7 +40,8 @@ def main(argv: list[str] | None = None) -> int:
                                         "implements the model); runs before the oracle")
     s.add_argument("checkpoint", type=Path, help="Hugging Face checkpoint directory (safetensors)")
     s.add_argument("--out", type=Path, required=True,
-                   help="a new directory for speedbar.json, which agents may read (an existing path is refused)")
+                   help="a new directory for speedbar.json and the profile of vLLM's decode, which agents may read "
+                        "(an existing path is refused)")
     s.add_argument("--judge-out", type=Path, required=True,
                    help="a new judge-only directory (owner-only) for timed.json, vLLM's logs and the manifest; "
                         "pass it to `oracle --timed`")
@@ -52,10 +53,12 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--steps", type=int, default=256, help="timed steps per sequence (at least 2; default 256)")
     s.add_argument("--speed-bar", help='"none", or a tok/s bar that holds whatever vLLM does; omit to use vLLM')
     s.add_argument("--vllm-recipe", type=Path,
-                   help="JSON recipe saying where vLLM runs (host or docker) and what it needs; see recipe.py "
-                        "(default: `vllm` and `python3` on this host)")
+                   help="JSON recipe saying where vLLM runs (host or docker), what it needs and where Nsight Systems "
+                        "is installed (without that no profile is kept); see recipe.py (default: `vllm` and "
+                        "`python3` on this host)")
     s.add_argument("--vllm-retries", type=int, default=2,
-                   help="further attempts after vLLM fails to start or measure (default 2)")
+                   help="further attempts after vLLM fails to start or measure, and again for the profiled launch "
+                        "(default 2)")
     s.add_argument("--startup-timeout", type=float, default=3600)
     s.add_argument("--idle-timeout", type=float, default=600,
                    help="how long to wait for other GPU processes to leave before giving up (never stops them)")
@@ -186,7 +189,8 @@ def speedbar_main(a) -> int:
     try:
         try:
             bar, timed_text = speedbar.run(ckpt, s, tokenizer=tok, timed_texts=texts, fixed=fixed,
-                                           logs=a.judge_out, diag=diag, run_id=speedbar.run_id(), identity=identity)
+                                           logs=a.judge_out, diag=diag, run_id=speedbar.run_id(), identity=identity,
+                                           profile_dir=a.out)
         except BaseException:
             try:
                 speedbar.write_diagnostics(a.judge_out, diag)
@@ -201,6 +205,10 @@ def speedbar_main(a) -> int:
         rate = (f"decode {c['decode_tok_s']:.2f} tok/s (information)" if c["decode_tok_s"] is not None
                 else "decode rate not measured (no stream gave a decode window)")
         print(f"speedbar: vLLM ctx {c['ctx']}: {c['e2e_s']:.3f} s request to last timed token, {rate}")
+    prof = bar.get("profile")
+    if prof and "file" in prof:
+        print(f"speedbar: kept a profile of vLLM's decode at context {prof['ctx']}: {a.out / prof['file']} "
+              f"({prof['bytes']} bytes, sha256 {prof['sha256'][:16]})")
     if bar["kind"] == "failed":
         print(f"speedbar: no bar, and the run must stop before any agent starts: {bar['why']}", file=sys.stderr)
         return 3
