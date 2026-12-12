@@ -2337,7 +2337,10 @@ impl Ctx<'_> {
         let oe = Engine::load(&og, &self.o.cuda_include).context("compiling the other router normalization")?;
         let (ok2, of) = (og.kernels.iter().find(|k| k.entry == "moe_router").expect("generated"), oe.func("moe_router").expect("loaded"));
         let (exact2, clear2, _, err2) = check(oe.stream(), of, ok2, !r.renormalize)?;
-        let us = if self.o.bench {
+        // With `--bench`: the router alone, launch after launch on the stream, and (when it waits for
+        // its predecessor) the same launches PDL-chained in one graph, as the decode graph runs them,
+        // so whatever the router does before its wait overlaps the router before it.
+        let (us, pdl) = if self.o.bench {
             let bytes = e * h * 2;
             let copies = crate::mx8::bench_copies(bytes, self.p.target.l2_bytes as usize);
             let big = s.alloc_zeros::<u16>(copies * e * h)?;
@@ -2346,7 +2349,7 @@ impl Ctx<'_> {
             let mut counter = s.alloc_zeros::<u32>(1)?;
             let mut ids = s.alloc_zeros::<i32>(topk)?;
             let mut weights = s.alloc_zeros::<f32>(topk)?;
-            Some(time_us(&s, 30.max(copies as u32), |i| {
+            let solo = time_us(&s, 30.max(copies as u32), |i| {
                 let c = i as usize % copies;
                 let wc = big.slice(c * e * h..(c + 1) * e * h);
                 unsafe {
@@ -2354,13 +2357,31 @@ impl Ctx<'_> {
                         .launch(cfg(k.grid, k.block, k.dyn_smem))?
                 };
                 Ok(())
-            })?)
-        } else { None };
+            })?;
+            let pdl = if self.waits(&k.entry) {
+                Some((time_us_pdl(self.e, pdl_iters(copies), |i, ch| {
+                    let c = i as usize % copies;
+                    let wc = big.slice(c * e * h..(c + 1) * e * h);
+                    unsafe {
+                        ch.launch(f)?.arg(&wc).arg(&dx).arg(&mut logits).arg(&mut counter).arg(&mut ids).arg(&mut weights)
+                            .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                    };
+                    Ok(())
+                })?, pdl_iters(copies)))
+            } else { None };
+            (Some(solo), pdl)
+        } else { (None, None) };
         let ok = exact && exact2 && clear && clear2;
         let what = if !(clear && clear2) { "COUNTER NOT RESET".to_string() }
             else if ok { format!("ids exact in both launches ({}), counter reset", if differ { "different experts" } else { "the same experts: every row tied" }) }
             else { format!("IDS DIFFER (renormalized {}, other {})", if r.renormalize { exact } else { exact2 }, if r.renormalize { exact2 } else { exact }) };
-        self.push("moe_router", format!("{e} experts x {h}, top {topk}, ties at {t} and {top}, both normalizations, x then -x, {what}"), if ok { err.max(err2) } else { f64::INFINITY }, us, (e * h * 2) as f64);
+        let row_err = if ok { err.max(err2) } else { f64::INFINITY };
+        self.push("moe_router", format!("{e} experts x {h}, top {topk}, ties at {t} and {top}, both normalizations, x then -x, {what}"), row_err, us, (e * h * 2) as f64);
+        if let Some((chained, n)) = pdl {
+            // Timing only: the chained replay's output is not checked, so the row carries the
+            // router row's error and fails whenever it does.
+            self.push_covering("moe_router pdl", &["moe_router"], format!("the same launches, PDL-chained graph of {n}; timing only, error from the moe_router row"), row_err, Some(chained), (e * h * 2) as f64);
+        }
         drop(oe);
         Ok(())
     }
