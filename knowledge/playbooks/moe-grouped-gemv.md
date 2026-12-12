@@ -98,6 +98,7 @@ CTAs with 3 K splits, 8 warps each (measured: baseline run output; code: `plan_m
 | Shared down rows summed in f64 in the down partials, so a row sum past the f32 range survives the gate | adopted, no bandwidth cost measured separately | code: `MoeMixedPlan::dn_workspace_bytes` in `src/plan.rs`; PR #42 |
 | PDL phase 2 on the decode graph: dense GEMVs prefetch before the wait, MoE kernels wait first | `moe_mixed_down`'s critical-path time rose 1.08 ms per step while the step fell 0.56 ms overall | measured: probes:SHA-948-pdl/README.md |
 | SHA-995: `moe_mixed_gate_up` waits, fences, then releases `moe_mixed_down`; down prefetches its routed tiles (reading `ids` with `__ldcg` as a hint) and both kernels prefetch the shared expert's rows before their wait | adopted. Paired 4K step against main `68db8e5`, 6 of 6 pairs faster (p = 1/64): median 0.28 ms per step (about 0.8%), mean 0.74 ms inflated by one slow base run, sign-test bounds +0.02 to +3.16 ms. Greedy output identical in all 12 runs. The chained layer in `verify` gained about 5 µs per layer | measured: probes:SHA-995-moe-down-prefetch/README.md, runs `2026-12-11-SHA-995-step-*` |
+| SHA-942 E1: `moe_router` variants in `verify` (rotated weights, beside the lane): each lane's 10 weight vectors in registers before the PDL wait; a one-warp top-k; both; each CTA's rows L2-prefetched before the wait | registers before the wait: router PDL-chained to itself 17.6 → 12.4 µs (8 of 8 rounds; 211 GB/s), plain 16.2 → 17.4 µs, MoE layer chain −1.95 µs median (5 of 8). One-warp top-k: no change, plain or chained. L2 prefetch: router chain −2.1 µs but MoE layer chain +4.0 µs (5 of 5 slower). Registers before the wait adopted; the step result is pending | measured: probes:SHA-942-moe-router/README.md |
 | gb10-kernel-lab: profile vLLM's b12x prefill MoE kernel (4,096-token chunks) toward a rewrite | it filled L2 from DRAM at 178 GB/s, 75% of achievable, reading only 8% more than the unique bytes; the rewrite was stopped as worth 3–5% of prefill. Prefill, not decode, but the same lesson: measure the floor before a rewrite | measured: lab:REPORT.md §13.11 |
 
 ## Published, not yet tried on GB10
@@ -153,7 +154,9 @@ tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before tr
   237.7 GB/s, about 11.0 µs (measured: [../gb10.md](../gb10.md) bandwidth table). Decision experiments (SHA-942): the
   isolated router with the top-k skipped, with all 10 loads per lane issued at once, and with a one-warp top-k, to split
   its time between the stream and the tail; then the `moe layer pdl` row with the router's weights in registers or L2
-  before its wait. Separately: whether the shared expert's gate/up can run beside it.
+  before its wait. Answered in part (SHA-942 E1, "Tried, and what happened"): the stream before the wait is the cost,
+  the top-k is not; whether the step moves is decided by SHA-942's paired 4K step. Separately: whether the shared
+  expert's gate/up can run beside it.
 - **Why does Qwen3-30B-A3B's grouped gate/up read 240 GB/s and Flash Next's 223?** Shapes differ (8 experts of
   1,536 × 2,048 against 10 of 1,280 × 2,560), and so do splits per tile. Not explained. Decision experiment: time the
   Flash Next shape with 8 experts and the Qwen shape with 10 in one session.
