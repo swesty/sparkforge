@@ -27,9 +27,14 @@
 //!   non-recursively (`bind-recursive=disabled`), so a host mount that happens to sit inside a
 //!   source directory is not carried into the container.
 //!
-//! [`create`] reads the created container's environment back and removes the container unless it
-//! is exactly [`environment`]: the Docker client adds proxy variables from its own configuration
-//! (`proxies` in `~/.docker/config.json`), which can carry a credential.
+//! [`create`] reads the created container back and removes it unless its environment is exactly
+//! [`environment`] and its mounts are exactly these binds: the Docker client adds proxy variables
+//! from its own configuration (`proxies` in `~/.docker/config.json`), which can carry a credential,
+//! and an image under the candidate tag that declares a `VOLUME` would add a writable mount.
+//!
+//! The writable sources (the tree and the output directory) may hold no file with another hard
+//! link: a write through it would change the other name's file, which may be a read-only input.
+//! The judge makes them as fresh copies, which have none.
 //!
 //! The image is [`DOCKERFILE`]: Ubuntu 24.04 (the DGX OS base, so the host's Rust toolchain and
 //! CUDA libraries run in it) plus the C compiler and libc headers that `rustc` links with and the
@@ -144,6 +149,15 @@ fn resolved_mounts(m: &Mounts) -> Result<Vec<(PathBuf, &'static str, bool)>> {
             !s.contains([',', '"', '\'', '\n', '\r']),
             "candidate mount {dst}: {s} contains a character `docker --mount` would split or quote on"
         );
+        if !ro {
+            if let Some(f) = hard_linked_file(&real)? {
+                bail!(
+                    "candidate mount {dst}: {} has another hard link, so a write through it would change a file outside \
+                     the mount; give the candidate a fresh copy",
+                    f.display()
+                );
+            }
+        }
         out.push((real, dst, ro));
     }
     for (i, (a, da, _)) in out.iter().enumerate() {
@@ -157,6 +171,24 @@ fn resolved_mounts(m: &Mounts) -> Result<Vec<(PathBuf, &'static str, bool)>> {
         }
     }
     Ok(out)
+}
+
+/// The first regular file under `dir` (not following symlinks) with more than one hard link.
+fn hard_linked_file(dir: &Path) -> Result<Option<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).with_context(|| format!("listing {}", d.display()))? {
+            let e = e?;
+            let m = std::fs::symlink_metadata(e.path())?;
+            if m.is_dir() {
+                stack.push(e.path());
+            } else if m.is_file() && m.nlink() > 1 {
+                return Ok(Some(e.path()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The container's whole environment. Nothing else is passed: `docker create` copies no variable
@@ -271,21 +303,50 @@ pub fn create(docker: &OsStr, spec: &Spec) -> Result<String> {
         id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "docker create printed {id:?}, not a container ID"
     );
-    if let Err(e) = check_environment(docker, &id) {
+    if let Err(e) = check_container(docker, &id, &spec.mounts) {
         remove(docker, &id).with_context(|| format!("removing {id} after: {e:#}"))?;
         return Err(e);
     }
     Ok(id)
 }
 
-/// The created container's environment, as Docker recorded it, must be [`environment`] and nothing
-/// else.
-fn check_environment(docker: &OsStr, id: &str) -> Result<()> {
+/// The created container, as Docker recorded it, must have [`environment`] and nothing else as its
+/// environment, and exactly the binds of [`create_args`] as its mounts.
+fn check_container(docker: &OsStr, id: &str, mounts: &Mounts) -> Result<()> {
     let raw = run(
-        Command::new(docker).args(["container", "inspect", "--format", "{{json .Config.Env}}", id]).stdin(Stdio::null()),
+        Command::new(docker)
+            .args(["container", "inspect", "--format", "{{json .Config.Env}}\n{{json .Mounts}}", id])
+            .stdin(Stdio::null()),
         "docker container inspect",
     )?;
-    let got: Vec<String> = serde_json::from_str(&raw).context("docker container inspect: .Config.Env is not a JSON list")?;
+    let (env_json, mounts_json) = raw.split_once('\n').context("docker container inspect: expected two lines")?;
+    #[derive(serde::Deserialize)]
+    struct M {
+        #[serde(rename = "Type")]
+        kind: String,
+        #[serde(rename = "Source", default)]
+        source: String,
+        #[serde(rename = "Destination")]
+        destination: String,
+        #[serde(rename = "RW")]
+        rw: bool,
+    }
+    let got_mounts: Vec<M> =
+        serde_json::from_str(mounts_json).context("docker container inspect: .Mounts is not a JSON list")?;
+    let mut got_m: Vec<(String, String, String, bool)> =
+        got_mounts.into_iter().map(|m| (m.kind, m.source, m.destination, m.rw)).collect();
+    let mut want_m: Vec<(String, String, String, bool)> = resolved_mounts(mounts)?
+        .into_iter()
+        .map(|(src, dst, ro)| ("bind".to_string(), src.display().to_string(), dst.to_string(), !ro))
+        .collect();
+    got_m.sort();
+    want_m.sort();
+    if got_m != want_m {
+        let extra: Vec<String> =
+            got_m.iter().filter(|m| !want_m.contains(m)).map(|(k, _, d, rw)| format!("{k} at {d} (rw {rw})")).collect();
+        bail!("candidate container {id} has mounts beyond its binds: {}", extra.join(", "));
+    }
+    let got: Vec<String> = serde_json::from_str(env_json).context("docker container inspect: .Config.Env is not a JSON list")?;
     let mut want: Vec<String> = environment().into_iter().map(|(k, v)| format!("{k}={v}")).collect();
     let mut got_sorted = got.clone();
     want.sort();
@@ -322,10 +383,12 @@ pub fn exec_command<S: AsRef<OsStr>>(docker: &OsStr, id: &str, env: &[(&str, &st
     c
 }
 
-/// Removes the container (`docker rm --force`, which kills what still runs in it) and confirms
+/// Removes the container and its anonymous volumes (`docker rm --force --volumes`, which kills what
+/// still runs in it) and confirms
 /// Docker no longer lists it.
 pub fn remove(docker: &OsStr, id: &str) -> Result<()> {
-    let _ = Command::new(docker).args(["rm", "--force", id]).stdin(Stdio::null()).output();
+    // --volumes: an anonymous volume an image declared goes with the container.
+    let _ = Command::new(docker).args(["rm", "--force", "--volumes", id]).stdin(Stdio::null()).output();
     let left = run(
         Command::new(docker).args(["ps", "--all", "--quiet", "--no-trunc", "--filter", &format!("id={id}")]).stdin(Stdio::null()),
         "docker ps",
@@ -354,7 +417,9 @@ pub fn host_toolchain(rustc: &OsStr) -> Result<PathBuf> {
 /// Vendors the crates of the tree at `manifest_dir` into `dest` (on the host, before any candidate
 /// exists; this is the step that downloads). `dest` must not exist yet. Only crates.io packages are
 /// supported, since [`cargo_build_args`] replaces only that source: a lock file with any other
-/// source (a Git dependency, another registry) is refused before anything is fetched.
+/// source (a Git dependency, another registry) is refused before anything is fetched. Cargo writes
+/// into a staging directory beside `dest`, renamed to `dest` only once it succeeds, so a failed or
+/// interrupted run leaves `dest` absent and can be retried.
 pub fn vendor(cargo: &OsStr, manifest_dir: &Path, dest: &Path) -> Result<()> {
     ensure!(!dest.exists(), "vendor directory {} already exists", dest.display());
     let lock_path = manifest_dir.join("Cargo.lock");
@@ -366,28 +431,46 @@ pub fn vendor(cargo: &OsStr, manifest_dir: &Path, dest: &Path) -> Result<()> {
         lock_path.display(),
         others.join(", ")
     );
-    run(
+    let name = dest.file_name().context("vendor directory has no name")?.to_string_lossy().into_owned();
+    let staging = dest.with_file_name(format!(".{name}.partial"));
+    if staging.exists() {
+        std::fs::remove_dir_all(&staging).with_context(|| format!("removing the earlier partial {}", staging.display()))?;
+    }
+    let result = run(
         Command::new(cargo)
             .args(["vendor", "--locked", "--versioned-dirs", "--manifest-path"])
             .arg(manifest_dir.join("Cargo.toml"))
-            .arg(dest)
+            .arg(&staging)
             .stdin(Stdio::null()),
         "cargo vendor",
     )
-    .map(drop)
+    .and_then(|_| std::fs::rename(&staging, dest).with_context(|| format!("renaming {} to {}", staging.display(), dest.display())));
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
 }
 
-/// The distinct `source` values in a Cargo.lock that are not crates.io.
+/// The distinct package sources in a Cargo.lock that are not crates.io. Every source Cargo records
+/// starts `registry+`, `sparse+` or `git+`, so each occurrence of those is taken, up to its closing
+/// quote, wherever it is: the result doesn't depend on how the `source` key or its spacing is
+/// written.
 fn foreign_sources(lock: &str) -> Vec<String> {
     const CRATES_IO: &[&str] = &[
         "registry+https://github.com/rust-lang/crates.io-index",
         "sparse+https://index.crates.io/",
     ];
-    let mut v: Vec<String> = lock
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("source = \"")?.strip_suffix('"').map(str::to_string))
-        .filter(|s| !CRATES_IO.contains(&s.as_str()))
-        .collect();
+    let mut v: Vec<String> = Vec::new();
+    for kind in ["registry+", "sparse+", "git+"] {
+        for (i, _) in lock.match_indices(kind) {
+            let rest = &lock[i..];
+            let end = rest.find(['"', '\'', '\n']).unwrap_or(rest.len());
+            let src = &rest[..end];
+            if !CRATES_IO.contains(&src) {
+                v.push(src.to_string());
+            }
+        }
+    }
     v.sort();
     v.dedup();
     v
@@ -574,6 +657,11 @@ mod tests {
                     [[package]]\nname = \"d\"\nsource = \"registry+https://other.example/index\"\n\
                     [[package]]\nname = \"local\"\n";
         assert_eq!(foreign_sources(lock), ["git+https://example.com/b?rev=1#abc", "registry+https://other.example/index"]);
+        // However the key is written: compact, single-quoted, a quoted key.
+        for line in ["source=\"git+https://e.example/x#1\"", "source = 'git+https://e.example/x#1'", "\"source\" = \"git+https://e.example/x#1\""] {
+            assert_eq!(foreign_sources(&format!("[[package]]\nname = \"x\"\n{line}\n")), ["git+https://e.example/x#1"], "{line}");
+        }
+        assert_eq!(foreign_sources("source=\"sparse+https://index.crates.io/\"\n"), Vec::<String>::new());
         let real = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock")).unwrap();
         assert!(foreign_sources(&real).is_empty());
 
@@ -584,6 +672,46 @@ mod tests {
         let e = vendor(OsStr::new("/nonexistent/cargo"), root, &root.join("vendored")).unwrap_err().to_string();
         assert!(e.contains("other than crates.io") && e.contains("git+https://example.com/b"), "{e}");
         assert!(!root.join("vendored").exists());
+    }
+
+    #[test]
+    fn a_failed_vendor_leaves_no_destination_and_can_be_retried() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dirs();
+        let root = &d._root.0;
+        std::fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+        // A stand-in cargo that writes into the directory it is given, then fails or succeeds.
+        let cargo = |name: &str, status: i32| {
+            let p = root.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\nfor a; do last=\"$a\"; done\nmkdir -p \"$last\" && echo x > \"$last/crate\"\nexit {status}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let dest = root.join("vendored");
+        assert!(vendor(cargo("fails", 1).as_os_str(), root, &dest).is_err());
+        assert!(!dest.exists() && !root.join(".vendored.partial").exists());
+        vendor(cargo("works", 0).as_os_str(), root, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("crate")).unwrap(), "x\n");
+        // A completed directory is kept, never overwritten.
+        assert!(vendor(cargo("works", 0).as_os_str(), root, &dest).unwrap_err().to_string().contains("already exists"));
+        assert_eq!(std::fs::read_to_string(dest.join("crate")).unwrap(), "x\n");
+    }
+
+    #[test]
+    fn a_writable_mount_with_a_hard_linked_file_is_refused() {
+        let d = dirs();
+        let ckpt = d.mounts.checkpoint.clone().unwrap();
+        std::fs::write(ckpt.join("model.safetensors"), b"weights").unwrap();
+        std::fs::create_dir_all(d.mounts.tree.join("sub")).unwrap();
+        std::fs::hard_link(ckpt.join("model.safetensors"), d.mounts.tree.join("sub/alias")).unwrap();
+        let e = create_args(&spec(d.mounts.clone())).unwrap_err().to_string();
+        assert!(e.contains("sub/alias") && e.contains("hard link"), "{e}");
+        // In a read-only mount the same file is fine: nothing writes through it.
+        std::fs::remove_file(d.mounts.tree.join("sub/alias")).unwrap();
+        std::fs::hard_link(ckpt.join("model.safetensors"), d.mounts.vendor.join("alias")).unwrap();
+        create_args(&spec(d.mounts.clone())).unwrap();
+        std::fs::hard_link(ckpt.join("model.safetensors"), d.mounts.out.join("alias")).unwrap();
+        assert!(create_args(&spec(d.mounts.clone())).unwrap_err().to_string().contains("hard link"));
     }
 
     #[test]

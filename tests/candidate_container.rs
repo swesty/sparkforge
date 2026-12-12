@@ -331,3 +331,40 @@ fn a_lost_create_response_leaves_no_container() {
     drop(guard);
     assert!(named(&real, &spec).listed().is_empty(), "the guard left the container behind");
 }
+
+fn volumes(docker: &OsStr) -> Vec<String> {
+    let o = std::process::Command::new(docker).args(["volume", "ls", "--quiet"]).output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    String::from_utf8_lossy(&o.stdout).split_whitespace().map(String::from).collect()
+}
+
+#[test]
+#[ignore = "needs Docker, the NVIDIA Container Toolkit and a GB10"]
+fn an_image_that_declares_a_volume_is_refused_and_leaves_no_volume() {
+    let s = Scratch::new("volume");
+    let docker = docker();
+    let base = candidate::ensure_image(&docker).unwrap();
+    let tag = format!("sparkforge-candidate-test-volume:{}", std::process::id());
+    let mut b = std::process::Command::new(&docker)
+        .args(["build", "--quiet", "--tag", &tag, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    b.stdin.take().unwrap().write_all(format!("FROM {base}\nVOLUME /scratch\n").as_bytes()).unwrap();
+    let o = b.wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+
+    let before = volumes(&docker);
+    let mut spec = spec("volume", mounts(&s, s.dir("tree"), s.dir("vendor")));
+    spec.image = tag.clone();
+    let guard = named(&docker, &spec);
+    let e = format!("{:#}", candidate::create(&docker, &spec).unwrap_err());
+    assert!(e.contains("mounts beyond its binds") && e.contains("/scratch"), "{e}");
+    assert!(guard.listed().is_empty(), "create left the refused container");
+    let new: Vec<String> = volumes(&docker).into_iter().filter(|v| !before.contains(v)).collect();
+    assert!(new.is_empty(), "the refused container's volume is still there: {new:?}");
+    let _ = std::process::Command::new(&docker).args(["image", "rm", "--force", &tag]).output();
+}
