@@ -199,7 +199,27 @@ Built so far:
     `sha256-full/1`, which left out everything but config.json, the index and the shards, never
     matches a `/2` one, so an oracle run recorded before the change must be rerun to be compared.
 
-The agent loop, sandbox, budget proxy and ledger come later.
+- `proxy.py`, the budget proxy (a library; the agent loop will start it): the only route from an
+  agent to a coding model. It holds the endpoint's key, and an agent's base URL is
+  `<proxy>/<role>/v1`, served on loopback TCP or a Unix socket.
+  - **What it forwards.** It sends `POST <role>/v1/chat/completions` to the endpoint as that role's
+    configured model. It refuses unsent every other route, any `n` or `best_of` above 1, and a
+    request whose `max_tokens` and `max_completion_tokens` differ.
+  - **Reservations.** Each request reserves its input and output cap together against the token
+    limit, and against the dollar limit at the configured prices, before it is forwarded.
+    - The input is counted with the model's tokenizer and chat template when one is configured.
+      Otherwise it is estimated as the forwarded body's byte length plus the model's prompt overhead
+      allowance.
+    - A request whose input and the minimum output don't fit is refused. Otherwise its cap is
+      lowered to fit and sent only in the field the model takes.
+  - **Settling.** Each reservation is settled from the reported usage. A stream is asked to include
+    usage. A reply without usage stays charged at its reservation and is marked unreconciled.
+  - **Stopping.** The run stops (`stop_reason`) when what is left can't cover one more minimal
+    request, or when a reply bills more prompt tokens than the estimate.
+  - **Ledger.** Each request is one JSON line in the ledger file, and `usage()` totals them per role
+    and model.
+
+The agent loop, sandbox and ledger come later.
 
 Python 3.12 or later. `uv.lock` covers only the hosts the harness runs on, the DGX Spark (Linux
 aarch64) and Apple silicon Macs (`[tool.uv] environments` in `pyproject.toml`), so `uv run` refuses any
