@@ -9,6 +9,7 @@ pub mod candidate;
 pub mod cursor;
 pub mod config;
 pub mod inventory;
+pub mod judge;
 pub mod modules;
 pub mod moe;
 pub mod repack;
