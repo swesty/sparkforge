@@ -37,9 +37,13 @@ starts it attached and removes it:
   file with more than one hard link, which could be another name for a judge's file or, in the
   workspace, let a write reach a file outside it. The caller makes each source a real copy.
 * **Ready only when the proxy answers.** The forwarder connects to the proxy socket once before it
-  reports itself ready, so an agent never starts against a dead or stale socket. Its ready file and
-  log are in a directory `mktemp -d` makes for each launch, so nothing already in the workspace (a
-  previous launch's file, or a symlink to a project file) is read or written in its place.
+  reports itself ready, so an agent never starts against a dead or stale socket. It runs as
+  `python3 -I -S`, so no module in the workspace (a `sitecustomize` under `$HOME`, which is the
+  workspace) runs before that check. Its ready file and log are in a directory `mktemp -d` makes in
+  the container's own `/dev/shm`, so nothing in the workspace (a previous launch's file, a symlink
+  to a project file, a regular file named `.tmp`) is read, written or in the way.
+* **One deadline.** `timeout_s` bounds the whole launch, creating and checking the container
+  included; cleanup afterwards has its own allowance of `DOCKER_TIMEOUT_S` per docker command.
 * **One container, by ID.** The container is inspected and started by the ID `docker create`
   returned, never by name, so a container that took the name in between is never started.
 * **Cleanup.** Each `run` labels its container with a fresh nonce and removes, afterwards, the ID
@@ -291,11 +295,13 @@ def create_args(spec: Spec, argv: list[str], nonce: str) -> list[str]:
         a += ["--env", f"{k}={v}"]
     for _, src, dst, ro in mounts:
         a += ["--mount", f"type=bind,source={src},target={dst},bind-recursive=disabled" + (",readonly" if ro else "")]
-    # The shell makes a fresh directory for this launch, starts the forwarder (which writes the ready
-    # file there itself once the proxy answered and it listens), waits for an exact READY line while
-    # the forwarder is alive, then becomes the agent. Nothing the forwarder prints counts as ready.
-    script = (f'mkdir -p "$TMPDIR" && d=$(mktemp -d "$TMPDIR/sparkforge-forward.XXXXXXXX") || exit 1; '
-              f'python3 {FORWARDER_PATH} "$d/ready" > "$d/log" 2>&1 & fwd=$!; '
+    # The shell makes a fresh directory for this launch in the container's /dev/shm, starts the
+    # forwarder isolated from the workspace's Python modules (it writes the ready file itself once
+    # the proxy answered and it listens), waits for an exact READY line while the forwarder is alive,
+    # then becomes the agent. Nothing the forwarder prints counts as ready. TMPDIR is made for the
+    # agent if it can be; the forwarder doesn't need it.
+    script = (f'mkdir -p "$TMPDIR" 2>/dev/null; d=$(mktemp -d /dev/shm/sparkforge-forward.XXXXXXXX) || exit 1; '
+              f'python3 -I -S {FORWARDER_PATH} "$d/ready" > "$d/log" 2>&1 & fwd=$!; '
               f'for i in $(seq 200); do grep -qxF {READY} "$d/ready" 2>/dev/null && break; '
               f'kill -0 $fwd 2>/dev/null || break; sleep 0.05; done; '
               f'grep -qxF {READY} "$d/ready" 2>/dev/null && kill -0 $fwd 2>/dev/null || '
@@ -341,14 +347,15 @@ def _mounts(spec: Spec) -> list[tuple[str, str, str, bool]]:
     return sorted(out)
 
 
-def check_container(spec: Spec, cid: str, docker: str = "docker", env: dict | None = None) -> None:
+def check_container(spec: Spec, cid: str, docker: str = "docker", env: dict | None = None,
+                    timeout: float = DOCKER_TIMEOUT_S) -> None:
     """The created container `cid`, as Docker recorded it, must have `environment(role)` and nothing
     else as its environment (extra variables are named, never their values), exactly the binds of
     `create_args` as its mounts (an image's `VOLUME` would add a writable one), no log driver, and
     the spec's memory limit with no swap beyond it."""
     fmt = "{{json .Config.Env}}\n{{json .Mounts}}\n{{.HostConfig.LogConfig.Type}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}"
     p = subprocess.run([docker, "container", "inspect", "--format", fmt, cid],
-                       capture_output=True, text=True, env=env, timeout=DOCKER_TIMEOUT_S)
+                       capture_output=True, text=True, env=env, timeout=timeout)
     if p.returncode != 0:
         raise SandboxError(f"docker container inspect {spec.name} failed: {p.stderr.strip()}")
     env_json, mounts_json, limits = p.stdout.strip().split("\n", 2)
@@ -445,17 +452,28 @@ _ID = re.compile(r"[0-9a-f]{64}")
 
 def run(spec: Spec, argv: list[str], timeout_s: float, docker: str = "docker", stdin: bytes | None = None,
         env: dict | None = None) -> Outcome:
-    """Runs `argv` as the agent in a sandbox for at most `timeout_s` seconds (the run's wall clock):
-    creates the container under a nonce new to this call, checks it, starts it attached, and removes
-    it afterwards however it ended. Raises `SandboxError` if a check fails or the container survives
+    """Runs `argv` as the agent in a sandbox within `timeout_s` seconds of the call (the run's wall
+    clock, setup included): creates the container under a nonce new to this call, checks it, starts
+    it attached, and removes it afterwards however it ended (cleanup's own docker commands each get
+    up to `DOCKER_TIMEOUT_S`). Raises `SandboxError` if a check fails or the container survives
     removal, so the caller never leaves an agent running unrecorded, and `subprocess.TimeoutExpired`
     (with the kept output) if the agent outlived `timeout_s`. `env` is the docker client's
     environment (default: this process's); none of it reaches the container."""
+    deadline = time.monotonic() + timeout_s
     nonce = secrets.token_hex(8)
     args = create_args(spec, argv, nonce)  # refuses before anything is created
     cid = None
+
+    def budget(cmd: list[str], cap: float) -> float:
+        """What is left of the run's time for the next step, at most `cap`; none left ends the run."""
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(cmd, timeout_s)
+        return min(cap, left)
+
     try:
-        c = subprocess.run([docker, *args], capture_output=True, text=True, env=env, timeout=DOCKER_TIMEOUT_S)
+        c = subprocess.run([docker, *args], capture_output=True, text=True, env=env,
+                           timeout=budget([docker, "create"], DOCKER_TIMEOUT_S))
         ids = _ID.findall(c.stdout)
         cid = ids[0] if len(ids) == 1 else None
         if c.returncode != 0:
@@ -463,8 +481,9 @@ def run(spec: Spec, argv: list[str], timeout_s: float, docker: str = "docker", s
         if cid is None:
             raise SandboxError(f"docker create {spec.name} printed no single container ID ({c.stdout.strip()[:200]!r}), "
                                f"so the container can't be checked and started by ID")
-        check_container(spec, cid, docker, env)
-        code, out, err = _attached([docker, "start", "--attach", "--interactive", cid], stdin or b"", timeout_s, env)
+        check_container(spec, cid, docker, env, timeout=budget([docker, "container", "inspect"], DOCKER_TIMEOUT_S))
+        start = [docker, "start", "--attach", "--interactive", cid]
+        code, out, err = _attached(start, stdin or b"", budget(start, timeout_s), env)
         (o, od), (e, ed) = out.value(), err.value()
         return Outcome(code, o, e, od, ed, nonce)
     finally:

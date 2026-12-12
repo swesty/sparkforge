@@ -715,3 +715,42 @@ def test_startup_never_writes_through_a_symlink_in_the_workspace(layout, image, 
     p = inside(layout, "echo agent-ran", image, **kw)
     assert (p.returncode == 0) == forwarder_works
     assert (layout["workspace"] / "settings.toml").read_text() == "keep\n"
+
+
+# -- review cycle 4 (after the reset) ----------------------------------------------------------------
+
+def test_setup_counts_against_the_runs_time(layout, monkeypatch):
+    monkeypatch.setattr(sb, "check_container", lambda *a, **k: None)
+    fake, log = _fake_docker(layout, "echo started")
+    fake.write_text(fake.read_text().replace(f"create) echo {'ab' * 32}", "create) exec sleep 2")
+                    .replace('ps) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;', "ps) ;;"))
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        sb.run(spec(layout), ["x"], timeout_s=1, docker=str(fake))
+    assert time.monotonic() - t0 < 1.9  # the slow create was cut off at the run's deadline
+    assert not [line for line in log.read_text().splitlines() if line.startswith("start ")]
+
+
+@docker
+def test_no_workspace_module_runs_before_the_proxy_answers(layout, image):
+    site = layout["workspace"] / ".local" / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    for mod in ("sitecustomize", "usercustomize"):
+        (site / f"{mod}.py").write_text(f"open('/workspace/{mod}-ran', 'w').write('x')\n")
+    (layout["workspace"] / "socket.py").write_text("open('/workspace/socket-ran', 'w').write('x')\n")
+    dead = socket.socket(socket.AF_UNIX)
+    dead.bind(str(layout["run"] / "dead.sock"))
+    try:
+        p = inside(layout, "echo agent-ran", image, proxy_socket=layout["run"] / "dead.sock")
+    finally:
+        dead.close()
+    assert p.returncode != 0 and b"agent-ran" not in p.stdout
+    assert b"does not answer" in p.stderr
+    assert sorted(x.name for x in layout["workspace"].iterdir() if x.name.endswith("-ran")) == []
+
+
+@docker
+def test_a_regular_file_named_tmp_in_the_workspace_doesnt_stop_the_launch(layout, image):
+    (layout["workspace"] / ".tmp").write_text("keep\n")
+    assert ok(inside(layout, "echo agent-ran", image)).strip() == "agent-ran"
+    assert (layout["workspace"] / ".tmp").read_text() == "keep\n"
