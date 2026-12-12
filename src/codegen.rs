@@ -942,34 +942,47 @@ __device__ __forceinline__ unsigned long long rank_key(float l, int e) {
 }
 }
 // MoE router, one decode row: logits[e] = W[e] . x (bf16 W [E][H], f32 sum, one warp per expert,
-// x staged in shared memory). The last CTA to finish (counter, reset by it for the next launch)
+// x staged in shared memory). The router's weights depend on nothing the step computes, so each
+// lane loads its first NP 16-byte vectors of its expert's row into registers before the PDL wait,
+// while the kernel before it still runs (SHA-942), and the rest after it; it sums them in the same
+// order either way (lane, then lane + 32, ...). The last CTA to finish (counter, reset by it for the next launch)
 // takes the TOPK best experts by `rank_key` and writes their ids to ids[] in rank order, and their
 // weights exp(l - max) over the sum for the selected (RENORM) or for all E to weights[] (f32).
 extern "C" __global__ void __launch_bounds__(moe_router_ns::THREADS)
 moe_router(const bf16* __restrict__ W, const bf16* __restrict__ x, float* __restrict__ logits,
            unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ weights) {
-  pdl_entry();
   using namespace moe_router_ns;
+  // NV vectors per lane; the first NP (at most 12, 48 registers) are loaded before the wait.
+  constexpr int NV = (H / 8 + 31) / 32, NP = NV < 12 ? NV : 12;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int row = blockIdx.x * WARPS + warp;
+  const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)(row < E ? row : 0) * H);
+  uint4 wv[NP];
+  if (row < E) {
+#pragma unroll
+    for (int j = 0; j < NP; ++j) if (lane + 32 * j < H / 8) wv[j] = __ldcs(wr + lane + 32 * j);
+  }
+  pdl_entry();
   extern __shared__ uint4 xs[];  // H/8 vectors of 8 bf16
   __shared__ unsigned long long keys[E];
   __shared__ unsigned long long best[WARPS];
   __shared__ float red[WARPS];
   __shared__ int sel[TOPK];
   __shared__ int last;
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   for (int c = tid; c < H / 8; c += THREADS) xs[c] = reinterpret_cast<const uint4*>(x)[c];
   __syncthreads();
-  const int row = blockIdx.x * WARPS + warp;
   if (row < E) {
-    const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * H);
     float acc = 0.f;
-#pragma unroll 4
-    for (int c = lane; c < H / 8; c += 32) {
-      float xf[8], wf[8];
-      unpack8(xs[c], xf);
-      unpack8(__ldcs(wr + c), wf);
 #pragma unroll
-      for (int j = 0; j < 8; ++j) acc += wf[j] * xf[j];
+    for (int j = 0; j < NV; ++j) {
+      const int c = lane + 32 * j;
+      if (c < H / 8) {
+        float xf[8], wf[8];
+        unpack8(xs[c], xf);
+        unpack8(j < NP ? wv[j < NP ? j : 0] : __ldcs(wr + c), wf);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc += wf[k] * xf[k];
+      }
     }
     acc = warp_sum(acc);
     if (lane == 0) logits[row] = acc;
