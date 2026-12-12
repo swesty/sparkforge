@@ -20,7 +20,10 @@ class Stub:
     """An OpenAI-compatible endpoint that bills one prompt token per byte of the body it receives
     (plus `template`), and a completion of `completion` tokens or the cap, whichever is smaller."""
 
-    def __init__(self, *, template=0, completion=10**9, reject_field=None, overbill=None, stall_after_usage=0):
+    def __init__(self, *, template=0, completion=10**9, reject_field=None, overbill=None, stall_after_usage=0,
+                 linger_after_done=None, split_usage=False):
+        self.linger_after_done = linger_after_done  # an Event a stream waits on, open, after [DONE]
+        self.split_usage = split_usage              # send the usage event over two data: lines
         self.template, self.completion, self.reject_field = template, completion, reject_field
         self.overbill = overbill                    # report this many completion tokens whatever the cap
         self.stall_after_usage = stall_after_usage  # seconds a stream stalls after its usage event
@@ -62,13 +65,19 @@ class Stub:
                     self.end_headers()
                     self.wfile.write(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
                     if (body.get("stream_options") or {}).get("include_usage"):
-                        self.wfile.write(b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\n")
+                        if stub.split_usage:
+                            self.wfile.write(b'data: {"choices": [], "usage":\ndata: ' + json.dumps(usage).encode() + b"}\n\n")
+                        else:
+                            self.wfile.write(b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\n")
                         if stub.stall_after_usage:
                             self.wfile.flush()
                             time.sleep(stub.stall_after_usage)
                             self.close_connection = True
                             return
                     self.wfile.write(b"data: [DONE]\n\n")
+                    if stub.linger_after_done is not None:
+                        self.wfile.flush()
+                        stub.linger_after_done.wait(10)
                     self.close_connection = True
                     return
                 self._json(200, {"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": usage})
@@ -337,7 +346,7 @@ def test_an_exact_tokenizer_count_replaces_the_estimate(tmp_path, stub):
     m = model(prompt_overhead=None, tokenizer="unused-path")
     p = px.Proxy(px.ProxyConfig(endpoint=stub.url, api_key="k", roles={"implementer": px.RoleConfig(m, 16)},
                                 token_limit=100_000),
-                 tmp_path / "proxy.jsonl", counters={"coder-1": lambda body: 10**6 if body.get("messages") else 1})
+                 tmp_path / "proxy.jsonl", counters={"coder-1": lambda body: 10**6 if any(m.get("content") for m in body.get("messages") or []) else 1})
     base = f"http://127.0.0.1:{px.serve(p).server_address[1]}"
     s, _ = post(f"{base}/implementer/v1/chat/completions", chat())
     assert s == 429  # a million counted tokens don't fit in 100,000
@@ -437,14 +446,22 @@ def test_an_open_reservation_doesnt_stop_a_run_that_still_has_budget(tmp_path):
     stub.server.shutdown()
 
 
-def test_a_remainder_smaller_than_any_byte_counted_request_stops_the_run(tmp_path, stub):
-    p, base, _ = start(tmp_path, stub, token_limit=120)
-    smallest = len(json.dumps({"model": "coder-1", "max_tokens": 1}).encode())
-    assert dict((m.model, n) for m, n in p.smallest) == {"coder-1": smallest}
+def test_a_remainder_smaller_than_the_smallest_chat_request_stops_the_run(tmp_path, stub):
+    p, base, _ = start(tmp_path, stub, token_limit=160)
+    smallest = len(json.dumps({"model": "coder-1", "messages": [{"role": "user", "content": ""}], "max_tokens": 1}).encode())
+    assert dict((m.model, n) for m, n in p.smallest) == {"coder-1": smallest} and smallest == 84
     s, _ = post(base + URL, sized(100, max_tokens=10))
     assert s == 200 and p.usage()["charged_tokens"] == 110
-    # 10 left, and no body the proxy could send counts under `smallest` bytes.
-    assert p.stop_reason and "token limit (120)" in p.stop_reason, p.stop_reason
+    # 50 left: a request needs a `messages` array, and the smallest one counts 84 bytes.
+    assert p.stop_reason and "token limit (160)" in p.stop_reason, p.stop_reason
+
+
+def test_a_remainder_that_fits_the_smallest_chat_request_keeps_the_run_going(tmp_path, stub):
+    p, base, _ = start(tmp_path, stub, token_limit=110 + 84 + 1)
+    s, _ = post(base + URL, sized(100, max_tokens=10))
+    assert s == 200 and p.stop_reason is None
+    s, _ = post(base + URL, chat("", max_tokens=1))  # exactly the smallest request
+    assert s == 200 and len(stub.bodies) == 2
 
 
 def test_an_oversized_prompt_leaves_the_run_going_when_a_smaller_request_fits(tmp_path, stub):
@@ -564,3 +581,112 @@ def test_output_beyond_the_cap_sent_stops_the_run(tmp_path):
     s, _ = post(base + URL, sized(100, max_tokens=10))
     assert s == 429 and len(stub.bodies) == 1
     stub.server.shutdown()
+
+
+# -- review cycle 2 ----------------------------------------------------------------------------------
+
+def test_exhaustion_needs_one_role_to_fit_both_limits():
+    a = model(model="a", input_price=10, output_price=10)   # smallest request: 41 tokens, $0.000410
+    b = model(model="b", input_price=1, output_price=1)     # smallest request: 101 tokens, $0.000101
+    # 50 tokens and $0.000200 left: a fits the tokens but not the dollars, b the dollars but not the tokens.
+    bud = px.Budget(50, Fraction("0.0002"), [(a, 40), (b, 100)], 1)
+    assert bud._exhausted() and "no role's smallest request fits" in bud._exhausted()
+    assert px.Budget(50, Fraction("0.0005"), [(a, 40), (b, 100)], 1)._exhausted() is None   # a fits both
+    assert px.Budget(150, Fraction("0.0002"), [(a, 40), (b, 100)], 1)._exhausted() is None  # b fits both
+
+
+def test_a_request_admitted_before_the_stop_is_released_unsent(tmp_path, stub):
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+    at_gate, go = threading.Event(), threading.Event()
+    permit = p.budget.permit
+
+    def slow_permit(r):
+        at_gate.set()
+        go.wait(10)
+        return permit(r)
+    p.budget.permit = slow_permit
+    out: list = []
+    t = threading.Thread(target=lambda: out.append(post(base + URL, chat(max_tokens=10))))
+    t.start()
+    assert at_gate.wait(10)
+    assert p.budget.held_tokens > 0  # admitted, holding its reservation
+    p.stop("stopped by the test")
+    go.set()
+    t.join(10)
+    assert out[0][0] == 429 and b"the run is stopped" in out[0][1]
+    assert stub.bodies == [] and p.budget.tokens == 0
+    assert p.records[-1]["outcome"] == "refused"
+
+
+def test_a_streams_done_arrives_after_its_charge_is_settled(tmp_path):
+    import http.client
+    linger = threading.Event()
+    stub = Stub(completion=1, linger_after_done=linger)
+    p, base, server = start(tmp_path, stub, token_limit=1000)
+    settle = p.budget.settle
+
+    def slow_settle(r, used):  # a slow settle shows whether [DONE] waits for it
+        time.sleep(0.5)
+        return settle(r, used)
+    p.budget.settle = slow_settle
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+    body = json.dumps(sized(200, max_tokens=800, stream=True, stream_options={"include_usage": True})).encode()
+    conn.request("POST", URL, body=body, headers={"Content-Type": "application/json"})
+    resp = conn.getresponse()
+    while (line := resp.readline()) and line.strip() != b"data: [DONE]":
+        pass
+    assert line.strip() == b"data: [DONE]"
+    # The endpoint still holds the stream open, and the charge is already settled: nothing held.
+    assert not linger.is_set() and p.budget.held_tokens == 0
+    spent = p.budget.spent_tokens
+    assert spent == stub_billed(p) == 201
+    # 200 + 800 were reserved, the whole limit; with them still held the follow-up would not fit.
+    s, _ = post(base + URL, sized(100, max_tokens=700))
+    assert s == 200
+    linger.set()
+    conn.close()
+    stub.server.shutdown()
+
+
+def stub_billed(p):
+    r = [r for r in p.records if r.get("outcome") == "settled"][-1]
+    return r["prompt_tokens"] + r["completion_tokens"]
+
+
+def test_usage_split_across_data_lines_is_settled(tmp_path):
+    stub = Stub(overbill=300, split_usage=True)
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+    s, body = post(base + URL, chat(max_tokens=10, stream=True))
+    assert s == 200 and b'"usage":\ndata: ' in body  # relayed as it came
+    r = p.records[-1]
+    assert r["outcome"] == "settled" and r["completion_tokens"] == 300
+    assert p.stop_reason and "300 completion tokens against the cap of 10" in p.stop_reason
+    s, _ = post(base + URL, chat(max_tokens=10, stream=True))
+    assert s == 429 and len(stub.bodies) == 1
+    stub.server.shutdown()
+
+
+def test_sse_events_joins_data_lines_and_tolerates_crlf_and_comments():
+    lines = [b": keep-alive\r\n", b"\r\n", b"event: x\n", b"data:{\"a\":\n", b"data: 1}\n", b"\n", b"data: [DONE]"]
+    events = list(px.sse_events(iter(lines)))
+    assert [d for _, d in events] == [None, '{"a":\n1}', "[DONE]"]
+    assert b"".join(raw for raw, _ in events) == b"".join(lines)
+
+
+def test_an_environment_proxy_never_sees_the_request(tmp_path, monkeypatch):
+    recorder = Recorder()
+    host, port = recorder.server.server_address
+    for k in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(k, f"http://{host}:{port}")
+    for k in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(k, raising=False)
+    m = model()
+    p = px.Proxy(px.ProxyConfig(endpoint="http://coding.invalid/v1", api_key="sk-test-secret",
+                                roles={"implementer": px.RoleConfig(m, 16)}, token_limit=10_000, timeout_s=5),
+                 tmp_path / "proxy.jsonl")
+    base = f"http://127.0.0.1:{px.serve(p).server_address[1]}"
+    monkeypatch.setenv("no_proxy", "127.0.0.1")  # the test's own request to the proxy goes direct
+    s, _ = post(base + URL, chat(max_tokens=10))
+    assert s == 502  # coding.invalid doesn't resolve; the point is where the request didn't go
+    assert recorder.seen == []
+    recorder.server.shutdown()

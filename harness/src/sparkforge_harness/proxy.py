@@ -26,17 +26,21 @@ listed as unreconciled; a retry is a new request with its own reservation.
 The run stops (every further request is refused, and `stop_reason` says why; the orchestrator stops
 the agents on it) when:
 
-* what has been spent (settled and unreconciled requests, not reservations still open) leaves too
-  little for the smallest request any role could send: its input counted the way its model counts,
-  and `min_output` tokens of output;
+* what has been spent (settled and unreconciled requests, not reservations still open) leaves no
+  role's smallest request room within both limits at once. A role's smallest request is one empty
+  user message with a cap of `min_output`, its input counted the way its model counts;
 * a response bills more prompt tokens than the input estimate, or more completion tokens than the
   cap sent, since the estimate or the cap no longer bounds what a request costs;
 * the ledger can't be written. The reply that was being recorded is still relayed, since the work
   is done; its charge stays in memory.
 
-The stop is checked under the same lock as each reservation, so no request is sent after it. The
-proxy appends one JSON line per request to its ledger file as each finishes. It never follows a
-redirect, so the key goes only to the configured endpoint.
+Admission, the dispatch gate, settling and the stop all happen under the budget's one lock. A
+request admitted before the stop but not yet past the gate is released and never sent; one already
+past the gate is in flight and completes. A request is settled and recorded before the reply that
+ends it is relayed (for a stream, before its `[DONE]` event), so an agent's next request sees its
+charge. Streams are read as whole server-sent events, so usage split over several `data:` lines is
+counted. The proxy appends one JSON line per request to its ledger file. It uses no proxy from the
+environment and never follows a redirect, so the key goes only to the configured endpoint.
 """
 from __future__ import annotations
 
@@ -134,73 +138,145 @@ def cost(m: ModelConfig, prompt: int, completion: int) -> Fraction:
     return (prompt * (m.input_price or 0) + completion * (m.output_price or 0)) / 1_000_000
 
 
-class Budget:
-    """What has been charged so far, thread-safe: `tokens` and `dollars` count open reservations
-    with what has been spent (they bound admission); `spent_tokens` and `spent_dollars` count only
-    settled and unreconciled requests (they decide whether the run is over). `stopped` is the
-    reason the run stopped, set under the same lock reservations take."""
+RESERVED, SENT, DONE = "reserved", "sent", "done"
 
-    def __init__(self, token_limit: int | None, dollar_limit: Fraction | None):
+
+@dataclass
+class Reservation:
+    """One request's hold on the budget: RESERVED when admitted, SENT once past the dispatch gate,
+    DONE when settled or released. Changed only by `Budget`, under its lock."""
+    model: ModelConfig
+    input: int
+    output: int
+    state: str = RESERVED
+
+
+class Budget:
+    """The run's spending, thread-safe. Every transition happens under the one lock: admitting a
+    request (`admit`), letting it through the dispatch gate (`permit`), settling it (`settle`) and
+    stopping the run. What has been spent (settled and unreconciled requests) is kept apart from
+    what open reservations hold: admission counts both, but only spending decides that the run is
+    over, since a reservation may settle for less.
+
+    `floors` is (model, smallest input) for each role: the input of the smallest request that role
+    could send. The run is over when no role's smallest request, with `min_output` tokens of
+    output, fits both limits at once."""
+
+    def __init__(self, token_limit: int | None, dollar_limit: Fraction | None,
+                 floors: list[tuple[ModelConfig, int]] = (), min_output: int = 1):
         self.token_limit, self.dollar_limit = token_limit, dollar_limit
-        self.tokens = 0
-        self.dollars = Fraction(0)
+        self.floors, self.min_output = list(floors), min_output
         self.spent_tokens = 0
         self.spent_dollars = Fraction(0)
+        self.held_tokens = 0
+        self.held_dollars = Fraction(0)
         self.stopped: str | None = None
         self.lock = threading.Lock()
 
+    @property
+    def tokens(self) -> int:
+        """Spent plus held."""
+        return self.spent_tokens + self.held_tokens
+
+    @property
+    def dollars(self) -> Fraction:
+        return self.spent_dollars + self.held_dollars
+
+    def _fit(self, m: ModelConfig, input_tokens: int, cap: int, used_tokens: int, used_dollars: Fraction) -> int:
+        """The largest output up to `cap` that fits both limits after `used` and `input_tokens`
+        (negative when not even the input fits). The only limit arithmetic."""
+        out = cap
+        if self.token_limit is not None:
+            out = min(out, self.token_limit - used_tokens - input_tokens)
+        if self.dollar_limit is not None:
+            room = self.dollar_limit - used_dollars - cost(m, input_tokens, 0)
+            if m.output_price:
+                out = min(out, int(room * 1_000_000 / m.output_price))  # floor: room >= 0 here or out < 0
+            elif room < 0:
+                out = -1
+        return out
+
+    def _stop(self, reason: str) -> None:
+        if self.stopped is None:
+            self.stopped = reason
+
     def stop(self, reason: str) -> None:
         with self.lock:
-            if self.stopped is None:
-                self.stopped = reason
+            self._stop(reason)
 
-    def reserve(self, m: ModelConfig, input_tokens: int, cap: int, min_output: int) -> int | None:
-        """Charges `input_tokens` plus the largest output up to `cap` that fits, and returns that
-        output; None, charging nothing, when the run has stopped or not even `min_output` fits."""
+    def admit(self, m: ModelConfig, input_tokens: int, cap: int, min_output: int) -> Reservation | None:
+        """Holds `input_tokens` and the largest output up to `cap` that fits; None, holding nothing,
+        when the run has stopped or not even `min_output` fits."""
         with self.lock:
             if self.stopped is not None:
                 return None
-            out = cap
-            if self.token_limit is not None:
-                out = min(out, self.token_limit - self.tokens - input_tokens)
-            if self.dollar_limit is not None:
-                room = self.dollar_limit - self.dollars - cost(m, input_tokens, 0)
-                if m.output_price:
-                    out = min(out, int(room * 1_000_000 / m.output_price))  # floor: room >= 0 here or out < 0
-                elif room < 0:
-                    out = -1
+            out = self._fit(m, input_tokens, cap, self.tokens, self.dollars)
             if out < min_output:
                 return None
-            self.tokens += input_tokens + out
-            self.dollars += cost(m, input_tokens, out)
-            return out
+            self.held_tokens += input_tokens + out
+            self.held_dollars += cost(m, input_tokens, out)
+            return Reservation(m, input_tokens, out)
 
-    def settle(self, m: ModelConfig, reserved: tuple[int, int], used: tuple[int, int] | None) -> None:
-        """Replaces a reservation (input, output) with the usage the response reported, or, with no
-        usage, keeps the whole reservation as spent."""
+    def _unhold(self, r: Reservation) -> None:
+        self.held_tokens -= r.input + r.output
+        self.held_dollars -= cost(r.model, r.input, r.output)
+        r.state = DONE
+
+    def permit(self, r: Reservation) -> bool:
+        """The dispatch gate: lets an admitted request be sent unless the run has stopped since, in
+        which case its hold is released and it is never sent."""
         with self.lock:
-            charged = reserved if used is None else used
-            self.tokens += sum(charged) - sum(reserved)
-            self.dollars += cost(m, *charged) - cost(m, *reserved)
+            if r.state != RESERVED:
+                return False
+            if self.stopped is not None:
+                self._unhold(r)
+                return False
+            r.state = SENT
+            return True
+
+    def settle(self, r: Reservation, used: tuple[int, int] | None) -> bool:
+        """Moves a sent request's hold to spending, at the reported usage or, with none, at the whole
+        reservation; then stops the run if the usage overran the estimate or the cap, or if no
+        role's smallest request still fits. Returns False, changing nothing, if `r` was already
+        settled or was never sent."""
+        with self.lock:
+            if r.state != SENT:
+                return False
+            self._unhold(r)
+            charged = (r.input, r.output) if used is None else used
             self.spent_tokens += sum(charged)
-            self.spent_dollars += cost(m, *charged)
+            self.spent_dollars += cost(r.model, *charged)
+            if used is not None:
+                if used[0] > r.input:
+                    self._stop(f"model {r.model.model} billed {used[0]} prompt tokens against an input estimate of "
+                               f"{r.input}: its tokenizer or prompt overhead allowance is wrong")
+                if used[1] > r.output:
+                    self._stop(f"model {r.model.model} billed {used[1]} completion tokens against the cap of {r.output} "
+                               f"sent in {r.model.cap_field}: the endpoint doesn't honour that field")
+            spent = self._exhausted()
+            if spent:
+                self._stop(spent)
+            return True
 
-    def reached(self, smallest: list[tuple[ModelConfig, int]], min_output: int) -> str | None:
-        """Why no further request can be served, if none can: what has been spent leaves too little
-        for the smallest request of any model in `smallest` (model, smallest input), with
-        `min_output` tokens of output. Open reservations don't count: one may settle for less."""
-        with self.lock:
-            if self.token_limit is not None:
-                need = min(i for _, i in smallest) + min_output
-                if self.token_limit - self.spent_tokens < need:
-                    return (f"the token limit ({self.token_limit}) is reached: {self.spent_tokens} spent, and the "
-                            f"smallest request needs {need}")
-            if self.dollar_limit is not None:
-                need_d = min(cost(m, i, min_output) for m, i in smallest)
-                if self.dollar_limit - self.spent_dollars < need_d:
-                    return (f"the dollar limit (${float(self.dollar_limit):.4f}) is reached: "
-                            f"${float(self.spent_dollars):.6f} spent")
+    def _exhausted(self) -> str | None:
+        if not self.floors:
             return None
+        for m, floor in self.floors:
+            if self._fit(m, floor, self.min_output, self.spent_tokens, self.spent_dollars) >= self.min_output:
+                return None
+        parts = []
+        if self.token_limit is not None:
+            parts.append(f"the token limit ({self.token_limit}) has {self.token_limit - self.spent_tokens} left")
+        if self.dollar_limit is not None:
+            parts.append(f"the dollar limit (${float(self.dollar_limit):.4f}) has "
+                         f"${float(self.dollar_limit - self.spent_dollars):.6f} left")
+        return "the budget is spent: " + " and ".join(parts) + ", which no role's smallest request fits"
+
+    def release(self, r: Reservation) -> None:
+        """Gives back an admitted request's hold when it is refused before the gate."""
+        with self.lock:
+            if r.state == RESERVED:
+                self._unhold(r)
 
 
 def tokenizer_counter(path: str) -> Callable[[dict], int]:
@@ -262,16 +338,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # urllib then raises the 3xx as an HTTPError
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
-
-
 class Proxy:
     """The proxy's state: config, budget, ledger and stop reason. `handle` does one request; the
     HTTP server in `serve` calls it."""
 
     def __init__(self, config: ProxyConfig, ledger: Path, counters: dict[str, Callable[[dict], int]] | None = None):
         self.config = config
-        self.budget = Budget(config.token_limit, config.dollar_limit)
         self.ledger = Path(ledger)
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
         self._ledger_lock = threading.Lock()
@@ -283,15 +355,20 @@ class Proxy:
             if m.tokenizer is not None and m.model not in counters:
                 counters[m.model] = tokenizer_counter(m.tokenizer)
         self.counters = counters
-        # The smallest request each model could be sent: no messages, the minimum output cap.
+        # Each role's smallest request: one empty user message and the minimum output cap, counted the
+        # way its model counts input.
         self.smallest: list[tuple[ModelConfig, int]] = []
         for role in config.roles.values():
             mc = role.model
+            body = {"model": mc.model, "messages": [{"role": "user", "content": ""}], mc.cap_field: config.min_output}
             try:
-                n = self._estimate(mc, {"model": mc.model, mc.cap_field: config.min_output})
-            except Exception:  # noqa: BLE001 - a template that needs a message; one token is the floor
+                n = self._estimate(mc, body)
+            except Exception:  # noqa: BLE001 - a template that can't render it; one token is the floor
                 n = 1
             self.smallest.append((mc, max(1, n)))
+        self.budget = Budget(config.token_limit, config.dollar_limit, self.smallest, config.min_output)
+        # No proxy from the environment and no redirects: the key goes only to the endpoint.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
     @property
     def stop_reason(self) -> str | None:
@@ -377,7 +454,7 @@ class Proxy:
                 raise Refused(400, "the request body isn't a JSON object")
             check_choices(req)
             cap = output_cap(req, role.default_max_tokens)
-            self._forward(role, req, cap, base, send, stream_write, opener or _OPENER.open)
+            self._forward(role, req, cap, base, send, stream_write, opener or self._opener.open)
         except Refused as e:
             self.record({**base, "outcome": "refused", "reason": e.reason})
             send(e.status, "application/json", json.dumps({"error": {"message": e.reason, "type": "budget_proxy"}}).encode())
@@ -395,27 +472,41 @@ class Proxy:
             estimate = self._estimate(mc, out)
         except Exception as e:  # noqa: BLE001 - a template that can't render this request
             raise Refused(400, f"model {mc.model}'s chat template can't count this request: {e}") from e
-        granted = self.budget.reserve(mc, estimate, cap, self.config.min_output)
-        if granted is None:
+        res = self.budget.admit(mc, estimate, cap, self.config.min_output)
+        if res is None:
             if self.stop_reason:  # stopped while this request was being counted
                 raise Refused(429, f"the run is stopped: {self.stop_reason}")
             raise Refused(429, f"input estimate {estimate} and the minimum output {self.config.min_output} "
                                f"don't fit in what is left of the budget")
-        out[mc.cap_field] = granted
-        reserved = (estimate, granted)
-        rec = {**base, "input_estimate": estimate, "reserved_output": granted, "requested_output": cap}
-        data = json.dumps(out).encode()
-        http = urllib.request.Request(self.config.endpoint.rstrip("/") + "/chat/completions", data=data, method="POST",
+        out[mc.cap_field] = res.output
+        rec = {**base, "input_estimate": estimate, "reserved_output": res.output, "requested_output": cap}
+        http = urllib.request.Request(self.config.endpoint.rstrip("/") + "/chat/completions", data=json.dumps(out).encode(),
+                                      method="POST",
                                       headers={"Content-Type": "application/json",
                                                "Authorization": f"Bearer {self.config.api_key}",
                                                "Accept": "text/event-stream" if streaming else "application/json"})
-        # The reply goes to the agent only after its usage is settled and recorded, so an agent's
-        # next request always sees this one's charge. A stream is relayed as it arrives and settled
-        # before its connection closes.
-        used = None
+        if not self.budget.permit(res):  # the run stopped after admission: never sent, nothing charged
+            raise Refused(429, f"the run is stopped: {self.stop_reason}")
+
+        last: list[tuple[int, int]] = []  # the last usage seen so far
+
+        def finish() -> None:
+            """Settles and records the request, once: before the reply that ends the exchange is
+            relayed, so the agent's next request always sees this one's charge."""
+            used = last[-1] if last else None
+            if not self.budget.settle(res, used):
+                return
+            if used is None:
+                charged = (res.input, res.output)
+                rec.update(outcome="unreconciled")
+            else:
+                charged = used
+                rec.update(outcome="settled", prompt_tokens=used[0], completion_tokens=used[1])
+            rec.update(charged_tokens=sum(charged), charged_dollars=str(cost(mc, *charged)))
+            self.record(rec)
+
         reply = None
         streamed = False
-        seen: list[tuple[int, int]] = []  # usage events a stream has carried so far
         try:
             try:
                 resp = opener(http, timeout=self.config.timeout_s)
@@ -428,27 +519,42 @@ class Proxy:
                                                                              "type": "budget_proxy"}}).encode())
                 else:
                     # An error reply: relayed, and settled only if it reports usage.
-                    used = self._usage_from_json(payload)
+                    u = self._usage_from_json(payload)
+                    if u is not None:
+                        last.append(u)
                     reply = (e.code, e.headers.get("Content-Type", "application/json"), payload)
             else:
                 with resp:
-                    if streaming:
+                    is_sse = (resp.headers.get("Content-Type") or "").split(";")[0].strip() == "text/event-stream"
+                    if streaming and is_sse:
                         write = stream_write(resp.status)
                         streamed = True
-                        self._relay_stream(resp, write, seen)
+                        for raw, data in sse_events(resp):
+                            if data is not None and data.strip() == "[DONE]":
+                                finish()
+                                write(raw)
+                                break
+                            if data:
+                                try:
+                                    u = usage_of(json.loads(data))
+                                except ValueError:
+                                    u = None
+                                if u is not None:
+                                    last.append(u)
+                            write(raw)
                     else:
                         payload = resp.read()
-                        used = self._usage_from_json(payload)
+                        u = self._usage_from_json(payload)
+                        if u is not None:
+                            last.append(u)
                         reply = (resp.status, resp.headers.get("Content-Type", "application/json"), payload)
-        except (OSError, http_client_errors()) as e:
+        except (OSError, ValueError, http_client_errors()) as e:
             rec["error"] = f"{type(e).__name__}: {e}"
             if not streamed:
                 reply = (502, "application/json", json.dumps({"error": {"message": "the endpoint failed: " + rec["error"],
                                                                          "type": "budget_proxy"}}).encode())
         finally:
-            if streamed and seen:
-                used = seen[-1]  # the last usage the stream carried, even if it failed afterwards
-            self._settle(mc, reserved, used, rec)
+            finish()
         if reply is not None:
             try:
                 send(*reply)
@@ -462,40 +568,33 @@ class Proxy:
         except ValueError:
             return None
 
-    @staticmethod
-    def _relay_stream(resp, write, seen: list) -> None:
-        """Passes each server-sent-events line through as it arrives, appending to `seen` the usage
-        of each `data:` event that carries one (so it survives a failure later in the stream)."""
-        for line in resp:
-            write(line)
-            s = line.strip()
-            if s.startswith(b"data:") and s != b"data: [DONE]":
-                try:
-                    u = usage_of(json.loads(s[5:]))
-                except ValueError:
-                    u = None
-                if u is not None:
-                    seen.append(u)
 
-    def _settle(self, mc: ModelConfig, reserved: tuple[int, int], used: tuple[int, int] | None, rec: dict) -> None:
-        self.budget.settle(mc, reserved, used)
-        if used is None:
-            charged = reserved
-            rec.update(outcome="unreconciled")
-        else:
-            charged = used
-            rec.update(outcome="settled", prompt_tokens=used[0], completion_tokens=used[1])
-            if used[0] > reserved[0]:
-                self.stop(f"model {mc.model} billed {used[0]} prompt tokens against an input estimate of {reserved[0]}: "
-                          f"its tokenizer or prompt overhead allowance is wrong")
-            if used[1] > reserved[1]:
-                self.stop(f"model {mc.model} billed {used[1]} completion tokens against the cap of {reserved[1]} sent "
-                          f"in {mc.cap_field}: the endpoint doesn't honour that field")
-        rec.update(charged_tokens=sum(charged), charged_dollars=str(cost(mc, *charged)))
-        self.record(rec)
-        reached = self.budget.reached(self.smallest, self.config.min_output)
-        if reached:
-            self.stop(reached)
+def sse_events(resp):
+    """Yields each server-sent event of `resp` as (its raw bytes, its data): the event's `data:`
+    lines joined with newlines, or None if it has none (a comment, or `event:`/`id:` fields only).
+    An event ends at a blank line; CRLF and LF both end lines, and `data:` may be followed by one
+    optional space. An unterminated last event is yielded at the end of the stream. An event larger
+    than `MAX_BODY` raises ValueError."""
+    raw: list[bytes] = []
+    data: list[str] = []
+    size = 0
+    for line in resp:
+        raw.append(line)
+        size += len(line)
+        if size > MAX_BODY:
+            raise ValueError(f"a server-sent event is larger than {MAX_BODY} bytes")
+        text = line.rstrip(b"\r\n")
+        if not text:
+            yield b"".join(raw), ("\n".join(data) if data else None)
+            raw, data, size = [], [], 0
+            continue
+        if text.startswith(b"data:"):
+            v = text[5:]
+            if v.startswith(b" "):
+                v = v[1:]
+            data.append(v.decode("utf-8", errors="replace"))
+    if raw:
+        yield b"".join(raw), ("\n".join(data) if data else None)
 
 
 def http_client_errors():
