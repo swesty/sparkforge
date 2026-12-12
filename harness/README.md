@@ -205,11 +205,16 @@ Built so far:
     dropped, no privilege escalation, a read-only root, and the harness user's uid.
   - **Reaching the proxy.** The proxy's Unix socket is mounted in, and a small forwarder inside
     listens on `127.0.0.1:8080`. So an agent uses `OPENAI_BASE_URL=http://127.0.0.1:8080/<role>/v1`.
+    The agent starts only after the forwarder has reached the proxy once and is listening.
   - **Environment.** It is a fixed list. The API key in it is a placeholder, and the container is
     removed unstarted if Docker added anything to it.
   - **Mounts.** The agent's workspace is the only writable one. The fixed-set oracle directory and
     the knowledge pack are read-only. No mount may overlap another or a judge-only directory, and
-    none carries host submounts.
+    none carries host submounts. A mount holding a socket, pipe or device, a directory that can't
+    be listed, or a hard link to a judge-only file is refused.
+  - **Output and cleanup.** `run` keeps the last 8 MiB of each of the agent's output streams and
+    counts the rest. It labels each launch's container with a fresh nonce and afterwards removes it
+    by the ID `docker create` returned and by name and nonce, never another launch's container.
   - Boundary tests run on Linux with Docker (spark-5) and are skipped elsewhere.
 
 The agent loop, budget proxy and ledger come later.

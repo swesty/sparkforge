@@ -26,16 +26,31 @@ starts it attached and removes it:
   source must be an existing directory, none may contain another, and none may overlap a judge-only
   directory the caller names (the oracle's `--judge-out`, the judge's state and results), so no
   held-out file is reachable. Each is bound non-recursively (`bind-recursive=disabled`), so a host
-  mount that sits inside a source directory is not carried in.
+  mount that sits inside a source directory is not carried in. Before anything is created, every
+  directory under each source is listed (one that can't be is refused, since it can't be checked):
+  a socket, pipe or device anywhere refuses the launch, and so does a file that is a hard link to
+  a file under a judge-only directory.
+* **Ready only when the proxy answers.** The forwarder connects to the proxy socket once before it
+  reports itself ready, so an agent never starts against a dead or stale socket; the entrypoint
+  removes any earlier ready file before starting the forwarder, so a previous launch's can't count.
+* **Bounded output.** `run` keeps only the last `OUTPUT_LIMIT` bytes of each of the agent's
+  streams and reports how many it dropped, so a noisy agent can't exhaust the host's memory.
+* **Cleanup.** Each `run` labels its container with a fresh nonce and removes, afterwards, the ID
+  `docker create` returned and any container with its name and that nonce, so a failed launch never
+  touches another launch's container, even one made from the same `Spec`.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 import subprocess
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -56,13 +71,15 @@ ROLE_LABEL = "sparkforge.role=agent"
 KEY_PLACEHOLDER = "the-budget-proxy-holds-the-key"
 READY = "sparkforge-forwarder-listening"  # the forwarder's whole first stdout line once it listens
 DOCKER_TIMEOUT_S = 120  # for each docker command other than the agent's own run
+OUTPUT_LIMIT = 8 << 20  # bytes of each of the agent's output streams `run` keeps (the last ones)
 
 # Relays 127.0.0.1:PORT inside the container to the proxy's Unix socket, one thread pair per
 # connection. Each direction runs to its own end of input and then closes only the other side's
-# write half, so a client that half-closes still gets the whole reply. Written by
-# `write_forwarder` and mounted read-only.
+# write half, so a client that half-closes still gets the whole reply. It first connects to the
+# proxy once, and only once that worked and it listens does it write READY to the file named by its
+# argument. Written by `write_forwarder` and mounted read-only.
 FORWARDER = f'''\
-import socket, threading
+import socket, sys, threading
 
 def pipe(a, b):
     try:
@@ -90,8 +107,17 @@ def serve(conn):
     conn.close()
     up.close()
 
+probe = socket.socket(socket.AF_UNIX)
+try:
+    probe.connect({SOCKET!r})
+except OSError as e:
+    print(f"sparkforge: the budget proxy at {SOCKET} does not answer ({{e}})", file=sys.stderr, flush=True)
+    raise SystemExit(1)
+finally:
+    probe.close()
 srv = socket.create_server(("127.0.0.1", {PORT}))
-print({READY!r}, flush=True)
+with open(sys.argv[1], "w") as f:
+    f.write({READY!r} + "\\n")
 while True:
     c, _ = srv.accept()
     threading.Thread(target=serve, args=(c,), daemon=True).start()
@@ -117,8 +143,7 @@ class Spec:
     knowledge: Path          # read-only: the knowledge pack
     proxy_socket: Path       # the budget proxy's Unix socket
     forwarder: Path          # the forwarder script, from `write_forwarder`
-    judge_only: tuple[Path, ...] = field(default=())  # directories no mount may overlap
-    nonce: str = field(default_factory=lambda: secrets.token_hex(8))  # labels this launch's container
+    judge_only: tuple[Path, ...] = field(default=())  # directories no mount may overlap or link into
     uid: int = field(default_factory=os.getuid)
     gid: int = field(default_factory=os.getgid)
 
@@ -141,23 +166,57 @@ def _resolve(what: str, p: Path, *, kind: str) -> Path:
         raise SandboxError(f"agent sandbox {what}: {r} is not a {kind}")
     if any(c in str(r) for c in ',"\'\n\r'):
         raise SandboxError(f"agent sandbox {what}: {r} contains a character `docker --mount` would split or quote on")
-    if kind == "dir":
-        special = _special_file(r)
-        if special is not None:
-            raise SandboxError(f"agent sandbox {what}: {special} is a socket, pipe or device; only files, directories "
-                               f"and symlinks may be mounted in, so no other host service is reachable")
     return r
 
 
-def _special_file(d: Path) -> Path | None:
-    """The first entry under `d` (not following symlinks) that is neither a regular file, a
-    directory nor a symlink."""
-    for root, dirs, files in os.walk(d):
-        for n in dirs + files:
-            mode = os.lstat(os.path.join(root, n)).st_mode
-            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
-                return Path(root, n)
-    return None
+def _walk(what: str, d: Path):
+    """Yields (path, lstat) for every entry under the directory `d`, not following symlinks.
+    Raises if any directory can't be listed: what it holds can't be checked."""
+    stack = [d]
+    while stack:
+        cur = stack.pop()
+        try:
+            entries = list(os.scandir(cur))
+        except OSError as e:
+            raise SandboxError(f"agent sandbox {what}: {cur} can't be listed ({e.strerror}), so it can't be checked") from e
+        for e in entries:
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError as err:
+                raise SandboxError(f"agent sandbox {what}: {e.path} can't be read ({err.strerror})") from err
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(Path(e.path))
+            yield Path(e.path), st
+
+
+def _judge_files(judge_only) -> dict[tuple[int, int], Path]:
+    """(device, inode) of every regular file under the judge-only paths that exist."""
+    found: dict[tuple[int, int], Path] = {}
+    for j in judge_only:
+        j = Path(j)
+        try:
+            st = j.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            raise SandboxError(f"agent sandbox judge-only path {j} can't be read ({e.strerror})") from e
+        entries = _walk("judge-only directory", j) if stat.S_ISDIR(st.st_mode) else [(j, st)]
+        for p, est in entries:
+            if stat.S_ISREG(est.st_mode):
+                found[(est.st_dev, est.st_ino)] = p
+    return found
+
+
+def _scan(what: str, d: Path, judge: dict[tuple[int, int], Path]) -> None:
+    """Refuses a mounted directory holding a socket, pipe or device, or a hard link to a judge file."""
+    for p, st in _walk(what, d):
+        if stat.S_ISREG(st.st_mode):
+            if (st.st_dev, st.st_ino) in judge:
+                raise SandboxError(f"agent sandbox {what}: {p} is a hard link to the judge-only file "
+                                   f"{judge[(st.st_dev, st.st_ino)]}")
+        elif not (stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+            raise SandboxError(f"agent sandbox {what}: {p} is a socket, pipe or device; only files, directories "
+                               f"and symlinks may be mounted in, so no other host service is reachable")
 
 
 def _overlap(a: Path, b: Path) -> bool:
@@ -179,11 +238,11 @@ def environment(role: str) -> list[tuple[str, str]]:
     ]
 
 
-def create_args(spec: Spec, argv: list[str]) -> list[str]:
-    """`docker create` arguments (without the client) for a container that starts the forwarder,
-    waits for it to listen, then runs `argv` as the agent. Refuses, creating nothing, a spec that
-    would break a boundary."""
-    for what, v in (("name", spec.name), ("run id", spec.run_id), ("role", spec.role), ("nonce", spec.nonce)):
+def create_args(spec: Spec, argv: list[str], nonce: str) -> list[str]:
+    """`docker create` arguments (without the client) for a container, labelled with this launch's
+    `nonce`, that starts the forwarder, waits for it to be ready, then runs `argv` as the agent.
+    Refuses, creating nothing, a spec that would break a boundary."""
+    for what, v in (("name", spec.name), ("run id", spec.run_id), ("role", spec.role), ("nonce", nonce)):
         _token(what, v)
     if not spec.image or spec.image.startswith("-"):
         raise SandboxError(f"agent sandbox image {spec.image!r} is not an image name")
@@ -207,23 +266,30 @@ def create_args(spec: Spec, argv: list[str]) -> list[str]:
     for w, p, _, _ in files:  # a socket or script inside the writable workspace could be replaced by the agent
         if dirs[0][1] in p.parents:
             raise SandboxError(f"agent sandbox {w} ({p}) is inside the writable workspace")
+    judge = _judge_files(spec.judge_only)
+    for w, p, _, _ in dirs:
+        _scan(w, p, judge)
+    fst = spec.forwarder.stat()
+    if (fst.st_dev, fst.st_ino) in judge:
+        raise SandboxError(f"agent sandbox forwarder ({files[1][1]}) is a hard link to a judge-only file")
     a = ["create", "--interactive", "--name", spec.name,
          "--label", ROLE_LABEL, "--label", f"sparkforge.run={spec.run_id}", "--label", f"sparkforge.agent-role={spec.role}",
-         "--label", f"sparkforge.nonce={spec.nonce}",
+         "--label", f"sparkforge.nonce={nonce}",
          "--runtime", "runc", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
          "--read-only", "--user", f"{spec.uid}:{spec.gid}", "--workdir", WORKSPACE]
     for k, v in environment(spec.role):
         a += ["--env", f"{k}={v}"]
     for _, src, dst, ro in mounts:
         a += ["--mount", f"type=bind,source={src},target={dst},bind-recursive=disabled" + (",readonly" if ro else "")]
-    # sh starts the forwarder, waits for its first line (it is listening), then becomes the agent.
-    # The forwarder's stdout and stderr go to separate files, and only an exact READY line on stdout
-    # counts, so no diagnostic can pass for it.
-    script = (f'mkdir -p "$TMPDIR" || exit 1; '
-              f'python3 {FORWARDER_PATH} > "$TMPDIR/forward.ready" 2> "$TMPDIR/forward.log" & '
-              f'for i in $(seq 200); do grep -qxF {READY} "$TMPDIR/forward.ready" 2>/dev/null && break; sleep 0.05; done; '
-              f'grep -qxF {READY} "$TMPDIR/forward.ready" || {{ echo "sparkforge: proxy forwarder did not start" >&2; '
-              f'cat "$TMPDIR/forward.ready" "$TMPDIR/forward.log" >&2; exit 1; }}; '
+    # The shell removes any earlier ready file, starts the forwarder (which writes the file itself
+    # once the proxy answered and it listens), waits for an exact READY line while the forwarder is
+    # alive, then becomes the agent. Nothing the forwarder prints counts as ready.
+    script = (f'mkdir -p "$TMPDIR" && rm -f "$TMPDIR/forward.ready" || exit 1; '
+              f'python3 {FORWARDER_PATH} "$TMPDIR/forward.ready" > "$TMPDIR/forward.log" 2>&1 & fwd=$!; '
+              f'for i in $(seq 200); do grep -qxF {READY} "$TMPDIR/forward.ready" 2>/dev/null && break; '
+              f'kill -0 $fwd 2>/dev/null || break; sleep 0.05; done; '
+              f'grep -qxF {READY} "$TMPDIR/forward.ready" 2>/dev/null && kill -0 $fwd 2>/dev/null || '
+              f'{{ echo "sparkforge: proxy forwarder did not start" >&2; cat "$TMPDIR/forward.log" >&2; exit 1; }}; '
               f'exec "$@"')
     a += ["--entrypoint", "bash", spec.image, "-c", script, "agent", *argv]
     return a
@@ -257,7 +323,7 @@ def ensure_image(docker: str = "docker") -> str:
 
 def _mounts(spec: Spec) -> list[tuple[str, str, str, bool]]:
     """(type, source, destination, writable) for each bind `create_args` gives."""
-    a = create_args(spec, ["true"])
+    a = create_args(spec, ["true"], "check")
     out = []
     for m in (a[i + 1] for i, x in enumerate(a) if x == "--mount"):
         f = dict(kv.split("=", 1) for kv in m.split(",") if "=" in kv)
@@ -288,49 +354,143 @@ def check_container(spec: Spec, docker: str = "docker", env: dict | None = None)
                            f"which may carry a credential")
 
 
+@dataclass
+class Outcome:
+    """How an agent run ended: its exit status, the last `OUTPUT_LIMIT` bytes of each stream, how
+    many earlier bytes of each were dropped, and the nonce its container was labelled with."""
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    stdout_dropped: int
+    stderr_dropped: int
+    nonce: str
+
+
+class _Tail:
+    """The last `limit` bytes fed to it, in memory at most `limit` plus one chunk."""
+
+    def __init__(self, limit: int):
+        self.limit, self.chunks, self.size, self.dropped = limit, deque(), 0, 0
+
+    def feed(self, b: bytes) -> None:
+        self.chunks.append(b)
+        self.size += len(b)
+        while self.chunks and self.size - len(self.chunks[0]) >= self.limit:
+            c = self.chunks.popleft()
+            self.size -= len(c)
+            self.dropped += len(c)
+
+    def value(self) -> tuple[bytes, int]:
+        data = b"".join(self.chunks)
+        cut = max(0, len(data) - self.limit)
+        return data[cut:], self.dropped + cut
+
+
+def _attached(cmd: list[str], stdin: bytes, timeout_s: float, env: dict | None) -> tuple[int, _Tail, _Tail]:
+    """Runs the attached docker client, draining both its streams into bounded tails as they come."""
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    out, err = _Tail(OUTPUT_LIMIT), _Tail(OUTPUT_LIMIT)
+
+    def drain(f, t: _Tail) -> None:
+        with f:
+            while chunk := os.read(f.fileno(), 65536):
+                t.feed(chunk)
+
+    def feed() -> None:
+        try:
+            p.stdin.write(stdin)
+        except OSError:
+            pass
+        finally:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+
+    threads = [threading.Thread(target=drain, args=(p.stdout, out), daemon=True),
+               threading.Thread(target=drain, args=(p.stderr, err), daemon=True),
+               threading.Thread(target=feed, daemon=True)]
+    for t in threads:
+        t.start()
+    try:
+        p.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        for t in threads:  # the client is gone, so its pipes close; don't wait long on anything else
+            t.join(5)
+        raise subprocess.TimeoutExpired(cmd, timeout_s, output=out.value()[0], stderr=err.value()[0]) from None
+    for t in threads:
+        t.join(30)
+    return p.returncode, out, err
+
+
+_ID = re.compile(r"[0-9a-f]{64}")
+
+
 def run(spec: Spec, argv: list[str], timeout_s: float, docker: str = "docker", stdin: bytes | None = None,
-        env: dict | None = None) -> subprocess.CompletedProcess:
+        env: dict | None = None) -> Outcome:
     """Runs `argv` as the agent in a sandbox for at most `timeout_s` seconds (the run's wall clock):
-    creates the container, checks its environment, starts it attached, and removes it afterwards
-    however it ended (`docker rm -f`). Raises `SandboxError` if the environment check fails or the
-    container survives removal, so the caller never leaves an agent running unrecorded. `env` is
-    the docker client's environment (default: this process's); none of it reaches the container."""
-    args = create_args(spec, argv)  # refuses before anything is created
+    creates the container under a nonce new to this call, checks it, starts it attached, and removes
+    it afterwards however it ended. Raises `SandboxError` if a check fails or the container survives
+    removal, so the caller never leaves an agent running unrecorded, and `subprocess.TimeoutExpired`
+    (with the kept output) if the agent outlived `timeout_s`. `env` is the docker client's
+    environment (default: this process's); none of it reaches the container."""
+    nonce = secrets.token_hex(8)
+    args = create_args(spec, argv, nonce)  # refuses before anything is created
+    cid = None
     try:
         c = subprocess.run([docker, *args], capture_output=True, text=True, env=env, timeout=DOCKER_TIMEOUT_S)
+        ids = _ID.findall(c.stdout)
+        cid = ids[0] if len(ids) == 1 else None
         if c.returncode != 0:
             raise SandboxError(f"docker create {spec.name} failed: {c.stderr.strip()}")
         check_container(spec, docker, env)
-        return subprocess.run([docker, "start", "--attach", "--interactive", spec.name], input=stdin or b"",
-                              capture_output=True, timeout=timeout_s, env=env)
+        code, out, err = _attached([docker, "start", "--attach", "--interactive", spec.name], stdin or b"", timeout_s, env)
+        (o, od), (e, ed) = out.value(), err.value()
+        return Outcome(code, o, e, od, ed, nonce)
     finally:
-        left = remove(spec, docker, env)
+        left = remove(spec.name, nonce, cid, docker, env)
         if left:
             raise SandboxError(f"agent sandbox {spec.name} ({', '.join(left)}) is still there after `docker rm -f`; "
                                f"remove it by hand")
 
 
-def remove(spec: Spec, docker: str = "docker", env: dict | None = None) -> list[str]:
-    """Removes, with its anonymous volumes, every container with this launch's name and nonce, and
-    returns the IDs still listed afterwards (none on success). Matching the nonce too means a
-    container another launch made under the same name is never touched, and a container this
-    launch's `docker create` made before failing or timing out is still found."""
-    def listed() -> list[str] | None:
+def remove(name: str, nonce: str, cid: str | None = None, docker: str = "docker", env: dict | None = None,
+           attempts: int = 3) -> list[str]:
+    """Removes, with its anonymous volumes, the container `cid` (the ID `docker create` returned, if
+    it returned one) and every container with this name and launch nonce, and returns what is still
+    there afterwards (nothing on success). Matching the nonce means a container another launch made
+    under the same name is never touched; removing by ID means a failed listing doesn't stop the
+    removal of the container this launch knows it made. Tries up to `attempts` times."""
+    def docker_run(*a: str) -> subprocess.CompletedProcess | None:
         try:
-            p = subprocess.run([docker, "ps", "--all", "--quiet", "--no-trunc", "--filter", f"name=^/{spec.name}$",
-                                "--filter", f"label=sparkforge.nonce={spec.nonce}"],
-                               capture_output=True, text=True, env=env, timeout=DOCKER_TIMEOUT_S)
+            return subprocess.run([docker, *a], capture_output=True, text=True, env=env, timeout=DOCKER_TIMEOUT_S)
         except (OSError, subprocess.SubprocessError):
             return None
-        return p.stdout.split() if p.returncode == 0 else None
 
-    ids = listed()
-    if ids is None:
-        return ["(docker ps failed)"]
-    for cid in ids:
-        try:
-            subprocess.run([docker, "rm", "--force", "--volumes", cid], capture_output=True, env=env, timeout=DOCKER_TIMEOUT_S)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    after = listed()
-    return ["(docker ps failed)"] if after is None else after
+    def listed() -> list[str] | None:
+        p = docker_run("ps", "--all", "--quiet", "--no-trunc", "--filter", f"name=^/{name}$",
+                       "--filter", f"label=sparkforge.nonce={nonce}")
+        return p.stdout.split() if p is not None and p.returncode == 0 else None
+
+    def present() -> list[str]:
+        if cid is not None:  # the container is this ID: ask about it directly
+            p = docker_run("container", "inspect", "--format", "{{.Id}}", cid)
+            if p is not None and p.returncode != 0 and "no such" in p.stderr.lower():
+                return []
+            return [cid] if p is not None and p.returncode == 0 else [f"{cid} (docker inspect failed)"]
+        after = listed()
+        return ["(docker ps failed)"] if after is None else after
+
+    left: list[str] = []
+    for i in range(attempts):
+        targets = ([cid] if cid else []) + [x for x in (listed() or []) if x != cid]
+        for t in targets:
+            docker_run("rm", "--force", "--volumes", t)
+        left = present()
+        if not left:
+            return []
+        if i + 1 < attempts:
+            time.sleep(1)
+    return left

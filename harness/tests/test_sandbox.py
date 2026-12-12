@@ -40,6 +40,7 @@ def layout():
     (d["knowledge"] / "gb10.md").write_text("48 SMs\n")
     sock = socket.socket(socket.AF_UNIX)
     sock.bind(str(d["run"] / "proxy.sock"))
+    sock.listen(64)  # the forwarder's readiness probe connects once; a backlog takes it without an accept
     d["sock"] = sock
     d["socket"] = d["run"] / "proxy.sock"
     d["forwarder"] = sb.write_forwarder(d["run"] / "forward.py")
@@ -65,7 +66,7 @@ def pairs(args: list[str], flag: str) -> list[str]:
 
 def test_create_args_boundaries(layout):
     s = spec(layout)
-    a = sb.create_args(s, ["agent-cli", "--go"])
+    a = sb.create_args(s, ["agent-cli", "--go"], "n1")
     assert a[:2] == ["create", "--interactive"]
     for flag, value in (("--network", "none"), ("--runtime", "runc"), ("--cap-drop", "ALL"),
                         ("--security-opt", "no-new-privileges"), ("--user", f"{os.getuid()}:{os.getgid()}")):
@@ -73,7 +74,7 @@ def test_create_args_boundaries(layout):
     assert "--read-only" in a
     assert not any(x.startswith("--gpus") or x.startswith("--device") or x == "--privileged" for x in a)
     assert set(pairs(a, "--label")) == {sb.ROLE_LABEL, "sparkforge.run=r1", "sparkforge.agent-role=planner",
-                                         f"sparkforge.nonce={s.nonce}"}
+                                         "sparkforge.nonce=n1"}
     assert pairs(a, "--env") == [f"{k}={v}" for k, v in sb.environment("planner")]
     r = {k: layout[k].resolve() for k in ("workspace", "oracle", "knowledge", "socket", "forwarder")}
     assert pairs(a, "--mount") == [
@@ -98,7 +99,7 @@ def test_environment_names_the_proxy_and_no_key():
 def test_nothing_comes_from_the_harness_environment(layout, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key-from-harness")
     monkeypatch.setenv("HF_TOKEN", "hf_real")
-    a = " ".join(sb.create_args(spec(layout), ["x"]))
+    a = " ".join(sb.create_args(spec(layout), ["x"], "n1"))
     assert "sk-real-key-from-harness" not in a and "hf_real" not in a
 
 
@@ -108,12 +109,12 @@ def test_nothing_comes_from_the_harness_environment(layout, monkeypatch):
 ])
 def test_bad_tokens_refused(layout, bad):
     with pytest.raises(sb.SandboxError):
-        sb.create_args(spec(layout, **bad), ["x"])
+        sb.create_args(spec(layout, **bad), ["x"], "n1")
 
 
 def test_empty_command_refused(layout):
     with pytest.raises(sb.SandboxError, match="command"):
-        sb.create_args(spec(layout), [])
+        sb.create_args(spec(layout), [], "n1")
 
 
 def test_judge_only_overlap_refused(layout):
@@ -122,48 +123,48 @@ def test_judge_only_overlap_refused(layout):
     inner.mkdir()
     for j in (inner, layout["oracle"], layout["root"]):
         with pytest.raises(sb.SandboxError, match="judge-only"):
-            sb.create_args(spec(layout, judge_only=(j,)), ["x"])
+            sb.create_args(spec(layout, judge_only=(j,)), ["x"], "n1")
 
 
 def test_judge_only_through_a_symlink_refused(layout):
     link = layout["root"] / "oracle-link"
     link.symlink_to(layout["judge"])
     with pytest.raises(sb.SandboxError, match="judge-only"):
-        sb.create_args(spec(layout, oracle=link), ["x"])
+        sb.create_args(spec(layout, oracle=link), ["x"], "n1")
 
 
 def test_nested_mounts_refused(layout):
     sub = layout["workspace"] / "oracle"
     sub.mkdir()
     with pytest.raises(sb.SandboxError, match="overlap"):
-        sb.create_args(spec(layout, oracle=sub), ["x"])
+        sb.create_args(spec(layout, oracle=sub), ["x"], "n1")
     with pytest.raises(sb.SandboxError, match="overlap"):
-        sb.create_args(spec(layout, knowledge=layout["oracle"]), ["x"])
+        sb.create_args(spec(layout, knowledge=layout["oracle"]), ["x"], "n1")
 
 
 def test_socket_and_forwarder_outside_the_workspace(layout):
     f = sb.write_forwarder(layout["workspace"] / "forward.py")
     with pytest.raises(sb.SandboxError, match="writable workspace"):
-        sb.create_args(spec(layout, forwarder=f), ["x"])
+        sb.create_args(spec(layout, forwarder=f), ["x"], "n1")
 
 
 @pytest.mark.parametrize("field,kind", [("workspace", "dir"), ("oracle", "dir"), ("knowledge", "dir"),
                                         ("proxy_socket", "socket"), ("forwarder", "file")])
 def test_mount_sources_checked(layout, field, kind):
     with pytest.raises(sb.SandboxError, match="doesn't resolve"):
-        sb.create_args(spec(layout, **{field: layout["root"] / "missing"}), ["x"])
+        sb.create_args(spec(layout, **{field: layout["root"] / "missing"}), ["x"], "n1")
     with pytest.raises(sb.SandboxError, match="absolute"):
-        sb.create_args(spec(layout, **{field: Path("relative")}), ["x"])
+        sb.create_args(spec(layout, **{field: Path("relative")}), ["x"], "n1")
     wrong = layout["knowledge"] if kind == "file" else layout["forwarder"]
     with pytest.raises(sb.SandboxError, match="is not a"):
-        sb.create_args(spec(layout, **{field: wrong}), ["x"])
+        sb.create_args(spec(layout, **{field: wrong}), ["x"], "n1")
 
 
 def test_mount_source_with_a_comma_refused(layout):
     odd = layout["root"] / "a,readonly=false"
     odd.mkdir()
     with pytest.raises(sb.SandboxError, match="--mount"):
-        sb.create_args(spec(layout, knowledge=odd), ["x"])
+        sb.create_args(spec(layout, knowledge=odd), ["x"], "n1")
 
 
 def test_image_tag_follows_the_dockerfile():
@@ -195,6 +196,8 @@ class Endpoint:
                     if not chunk:
                         break
                     data += chunk
+                if not data:  # the forwarder's readiness probe
+                    continue
                 head, _, rest = data.partition(b"\r\n\r\n")
                 lines = head.decode().split("\r\n")
                 method, path, _ = lines[0].split(" ", 2)
@@ -214,7 +217,7 @@ def image():
     return sb.ensure_image()
 
 
-def inside(d, script: str, image: str, timeout_s: float = 300, **kw) -> subprocess.CompletedProcess:
+def inside(d, script: str, image: str, timeout_s: float = 300, **kw) -> sb.Outcome:
     s = spec(d, image=image, **kw)
     try:
         return sb.run(s, ["bash", "-c", script], timeout_s=timeout_s)
@@ -223,7 +226,7 @@ def inside(d, script: str, image: str, timeout_s: float = 300, **kw) -> subproce
         assert not left.stdout.strip(), f"{s.name} is still there"
 
 
-def ok(p: subprocess.CompletedProcess) -> str:
+def ok(p: sb.Outcome) -> str:
     assert p.returncode == 0, p.stderr.decode(errors="replace")
     return p.stdout.decode()
 
@@ -364,14 +367,14 @@ def test_a_socket_or_pipe_inside_a_mounted_directory_is_refused(layout):
     other.bind(str(layout["knowledge"] / "service.sock"))
     try:
         with pytest.raises(sb.SandboxError, match="service.sock is a socket"):
-            sb.create_args(spec(layout), ["x"])
+            sb.create_args(spec(layout), ["x"], "n1")
     finally:
         other.close()
         (layout["knowledge"] / "service.sock").unlink()
     (layout["workspace"] / "deep").mkdir()
     os.mkfifo(layout["workspace"] / "deep" / "fifo")
     with pytest.raises(sb.SandboxError, match="fifo is a socket, pipe or device"):
-        sb.create_args(spec(layout), ["x"])
+        sb.create_args(spec(layout), ["x"], "n1")
 
 
 def test_a_stalled_docker_inspect_times_out_and_is_cleaned_up(layout, monkeypatch):
@@ -414,36 +417,40 @@ def test_an_image_that_declares_a_volume_never_runs_and_leaves_no_volume(layout,
             sb.run(s, ["bash", "-c", "echo ran > /workspace/ran"], timeout_s=60)
         assert not (layout["workspace"] / "ran").exists()
         assert _volumes() - before == set()
-        assert sb.remove(s) == []
+        assert not subprocess.run(["docker", "ps", "-aq", "--filter", f"name=^/{s.name}$"], capture_output=True,
+                                  text=True).stdout.strip()
     finally:
         subprocess.run(["docker", "image", "rm", "--force", tag], capture_output=True)
 
 
+def _running(name: str) -> list[str]:
+    return subprocess.run(["docker", "ps", "--quiet", "--filter", f"name=^/{name}$"], capture_output=True,
+                          text=True).stdout.split()
+
+
 @docker
-def test_a_second_launch_under_the_same_name_leaves_the_first_running(layout, image):
-    first = spec(layout, image=image)
+def test_a_second_launch_of_the_same_spec_leaves_the_first_running(layout, image):
+    # The same Spec object, launched again while its first run is alive: the second create fails on
+    # the name, and its cleanup (under its own nonce) must not touch the first run's container.
+    s = spec(layout, image=image)
     result: list = []
-    t = threading.Thread(target=lambda: result.append(sb.run(first, ["sleep", "60"], timeout_s=120)))
+    t = threading.Thread(target=lambda: result.append(sb.run(s, ["sleep", "60"], timeout_s=120)))
     t.start()
     try:
         for _ in range(200):
-            if subprocess.run(["docker", "ps", "--quiet", "--filter", f"name=^/{first.name}$"], capture_output=True,
-                              text=True).stdout.strip():
+            if _running(s.name):
                 break
             time.sleep(0.1)
         else:
             pytest.fail("the first sandbox never started")
-        second = spec(layout, image=image, name=first.name)  # same name, its own nonce
-        assert second.nonce != first.nonce
+        first = _running(s.name)
         with pytest.raises(sb.SandboxError, match="docker create"):
-            sb.run(second, ["true"], timeout_s=60)
-        running = subprocess.run(["docker", "ps", "--quiet", "--filter", f"label=sparkforge.nonce={first.nonce}"],
-                                 capture_output=True, text=True).stdout.strip()
-        assert running, "the second launch removed the first one's container"
+            sb.run(s, ["true"], timeout_s=60)
+        assert _running(s.name) == first, "the second launch removed the first one's container"
     finally:
-        sb.remove(first)
+        subprocess.run(["docker", "rm", "--force", s.name], capture_output=True)
         t.join(30)
-    assert sb.remove(first) == []
+    assert not _running(s.name)
 
 
 @docker
@@ -475,6 +482,8 @@ class EofEndpoint:
                 data = b""
                 while chunk := c.recv(65536):
                     data += chunk
+                if not data:  # the forwarder's readiness probe
+                    continue
                 c.sendall(b"got " + str(len(data)).encode() + b" bytes; " + b"x" * 200_000)
 
 
@@ -493,3 +502,117 @@ print(len(data), data[:20].decode())
 """
     out = ok(inside(layout, f"python3 - <<'EOF'\n{probe}\nEOF", image)).split()
     assert out[0] == str(len(b"got 5000 bytes; ") + 200_000) and out[1:3] == ["got", "5000"], out
+
+
+# -- review cycle 2 ----------------------------------------------------------------------------------
+
+def _fake_docker(layout, start: str) -> tuple[Path, Path]:
+    """A stand-in docker client: `create` prints a container ID, `start` runs `start`, `ps` fails,
+    `rm` records the removal, and `container inspect` answers by whether the container was removed.
+    Every call is logged."""
+    log, gone, fake = layout["root"] / "docker.log", layout["root"] / "removed", layout["root"] / "docker"
+    fake.write_text(f"""#!/bin/sh
+echo "$*" >> {log}
+case "$1" in
+  create) echo {"ab" * 32} ;;
+  start) {start} ;;
+  ps) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;
+  rm) touch {gone} ;;
+  container) if [ -e {gone} ]; then echo "Error: No such container: $5" >&2; exit 1; fi; echo {"ab" * 32} ;;
+esac
+""")
+    fake.chmod(0o755)
+    return fake, log
+
+
+def test_an_agents_output_is_kept_to_its_last_bytes(layout, monkeypatch):
+    monkeypatch.setattr(sb, "check_container", lambda *a, **k: None)
+    monkeypatch.setattr(sb, "OUTPUT_LIMIT", 1 << 20)
+    fake, _ = _fake_docker(layout, "head -c 5000000 /dev/zero; echo out-end; head -c 3000000 /dev/zero >&2; echo err-end >&2")
+    r = sb.run(spec(layout), ["x"], timeout_s=60, docker=str(fake))
+    assert len(r.stdout) == 1 << 20 and r.stdout.endswith(b"\0out-end\n")
+    assert r.stdout_dropped == 5000000 + len(b"out-end\n") - (1 << 20)
+    assert len(r.stderr) == 1 << 20 and r.stderr.endswith(b"\0err-end\n")
+    assert r.stderr_dropped == 3000000 + len(b"err-end\n") - (1 << 20)
+
+
+def test_the_tail_holds_at_most_its_limit_and_a_chunk():
+    t = sb._Tail(1000)
+    peak = 0
+    for i in range(10_000):
+        t.feed(bytes([i % 256]) * 300)
+        peak = max(peak, t.size)
+    assert peak < 1000 + 300
+    data, dropped = t.value()
+    assert len(data) == 1000 and dropped == 10_000 * 300 - 1000 and data[-1] == (9_999 % 256)
+
+
+def test_a_timed_out_agent_is_removed_by_id_when_listing_fails(layout, monkeypatch):
+    monkeypatch.setattr(sb, "check_container", lambda *a, **k: None)
+    fake, log = _fake_docker(layout, "exec sleep 30")
+    with pytest.raises(subprocess.TimeoutExpired):
+        sb.run(spec(layout), ["x"], timeout_s=1, docker=str(fake))
+    assert f"rm --force --volumes {'ab' * 32}" in log.read_text().splitlines()
+
+
+def test_an_unlistable_directory_in_a_mount_is_refused(layout):
+    if os.geteuid() == 0:
+        pytest.skip("root lists any directory")
+    hidden = layout["knowledge"] / "hidden"
+    hidden.mkdir()
+    hidden.chmod(0o111)  # searchable, not listable: a known name inside could still be reached
+    try:
+        with pytest.raises(sb.SandboxError, match="hidden can't be listed"):
+            sb.create_args(spec(layout), ["x"], "n1")
+    finally:
+        hidden.chmod(0o755)
+
+
+@pytest.mark.parametrize("where", ["oracle", "workspace", "knowledge"])
+def test_a_hard_link_to_a_judge_file_is_refused(layout, where):
+    held = layout["judge"] / "deep" / "heldout.json"
+    held.parent.mkdir()
+    held.write_text('{"held": "out"}\n')
+    os.link(held, layout[where] / "reference.json")
+    with pytest.raises(sb.SandboxError, match="hard link to the judge-only file .*heldout.json"):
+        sb.create_args(spec(layout), ["x"], "n1")
+
+
+def test_a_copy_of_a_judge_file_is_not_a_link(layout):
+    held = layout["judge"] / "heldout.json"
+    held.write_text("{}\n")
+    shutil.copy(held, layout["oracle"] / "reference.json")
+    sb.create_args(spec(layout), ["x"], "n1")
+
+
+@docker
+def test_a_ready_file_from_an_earlier_launch_does_not_count(layout, image):
+    tmp = layout["workspace"] / ".tmp"
+    tmp.mkdir()
+    (tmp / "forward.ready").write_text(sb.READY + "\n")
+    slow = layout["run"] / "slow.py"
+    slow.write_text("import time\ntime.sleep(1)\nraise SystemExit('never ready')\n")
+    p = inside(layout, "echo agent-ran", image, forwarder=slow)
+    assert p.returncode != 0 and b"agent-ran" not in p.stdout
+    assert b"forwarder did not start" in p.stderr and b"never ready" in p.stderr
+
+
+@docker
+def test_a_proxy_socket_with_no_listener_stops_the_agent(layout, image):
+    dead = socket.socket(socket.AF_UNIX)
+    dead.bind(str(layout["run"] / "dead.sock"))  # bound, never listening: what a crashed proxy can leave
+    try:
+        p = inside(layout, "echo agent-ran", image, proxy_socket=layout["run"] / "dead.sock")
+    finally:
+        dead.close()
+    assert p.returncode != 0 and b"agent-ran" not in p.stdout
+    assert b"the budget proxy at /run/sparkforge/proxy.sock does not answer" in p.stderr
+
+
+@docker
+def test_a_noisy_agent_is_kept_to_its_last_bytes(layout, image, monkeypatch):
+    monkeypatch.setattr(sb, "OUTPUT_LIMIT", 1 << 20)
+    p = inside(layout, "head -c 30000000 /dev/zero; echo out-end; head -c 30000000 /dev/zero >&2; echo err-end >&2", image)
+    assert p.returncode == 0
+    assert len(p.stdout) == 1 << 20 and p.stdout.endswith(b"out-end\n") and p.stdout_dropped > 28_000_000
+    assert len(p.stderr) == 1 << 20 and p.stderr.endswith(b"err-end\n") and p.stderr_dropped > 28_000_000
