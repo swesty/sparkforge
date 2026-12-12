@@ -199,6 +199,31 @@ Built so far:
     `sha256-full/1`, which left out everything but config.json, the index and the shards, never
     matches a `/2` one, so an oracle run recorded before the change must be rerun to be compared.
 
+- `sandbox.py`, the agent sandbox (a library; the agent loop will use it): a Docker container an
+  agent works in, with no GPU, no credentials and no network but the budget proxy.
+  - **Isolation.** It runs under `runc` with no GPU device, `--network none`, every capability
+    dropped, no privilege escalation, a read-only root, and the harness user's uid. Memory is
+    limited (16 GiB by default, no swap beyond it) and Docker keeps no log of the output.
+  - **Reaching the proxy.** The proxy's Unix socket is mounted in, and a small forwarder inside
+    listens on `127.0.0.1:8080`. So an agent uses `OPENAI_BASE_URL=http://127.0.0.1:8080/<role>/v1`.
+    The agent starts only after the forwarder has reached the proxy once and is listening. The
+    forwarder runs isolated from the workspace's Python modules, with its startup files in the
+    container's own `/dev/shm`.
+  - **Environment.** It is a fixed list. The API key in it is a placeholder, and the container is
+    removed unstarted if Docker added anything to it.
+  - **Mounts.** The agent's workspace is the only writable one. The fixed-set oracle directory and
+    the knowledge pack are read-only. No mount may overlap another or a judge-only directory, and
+    none carries host submounts. A mount with a host mount point inside it, a socket, pipe or
+    device, a directory that can't be listed, or a file with another hard link is refused. These
+    checks catch mistakes; the caller is what keeps held-out files and credentials out, by
+    materialising each source itself (the workspace from the incumbent commit, not a copy of a
+    working tree). The Docker daemon must be this host's, since the checks read the launcher's view
+    of each source and the daemon binds its own.
+  - **Output and cleanup.** `timeout_s` bounds the whole launch, setup included. `run` keeps the
+    last 8 MiB of each of the agent's output streams and counts the rest. It checks and starts the container by the ID `docker create` returned, labels
+    it with a fresh nonce, and afterwards removes it by that ID first and then by name and nonce,
+    never another launch's container.
+  - Boundary tests run on Linux with Docker (spark-5) and are skipped elsewhere.
 - `proxy.py`, the budget proxy (a library; the agent loop will start it): the only route from an
   agent to a coding model. It holds the endpoint's key, and an agent's base URL is
   `<proxy>/<role>/v1`, served on loopback TCP or a Unix socket (whose file `server_close()`
@@ -244,7 +269,7 @@ Built so far:
   - **Ledger.** Each request is one JSON line in the ledger file, and `usage()` totals them per role
     and model.
 
-The agent loop, sandbox and ledger come later.
+The agent loop and ledger come later.
 
 Python 3.12 or later. `uv.lock` covers only the hosts the harness runs on, the DGX Spark (Linux
 aarch64) and Apple silicon Macs (`[tool.uv] environments` in `pyproject.toml`), so `uv run` refuses any
