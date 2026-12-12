@@ -32,8 +32,29 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        // The container wrote as this user, so everything under it is removable.
-        let _ = std::fs::remove_dir_all(&self.0);
+        // The container wrote as this user, so everything under it is this user's, but a candidate
+        // may have left a directory it can't list or enter: give every directory (not following
+        // symlinks) owner rwx first, then remove, and say so if anything is left.
+        fn open_up(d: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+            if let Ok(entries) = std::fs::read_dir(d) {
+                for e in entries.flatten() {
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        open_up(&e.path());
+                    }
+                }
+            }
+        }
+        open_up(&self.0);
+        if let Err(e) = std::fs::remove_dir_all(&self.0) {
+            let msg = format!("couldn't remove the test scratch directory {}: {e}", self.0.display());
+            if std::thread::panicking() {
+                eprintln!("{msg}");
+            } else {
+                panic!("{msg}");
+            }
+        }
     }
 }
 
@@ -94,15 +115,17 @@ fn rustc() -> OsString {
 }
 
 /// The base tree's vendored crates, made once per Cargo.lock and kept under the target directory.
+/// `vendor` publishes the directory whole, by a rename, so one that exists is complete; when two
+/// runs vendor at once, the second finds it taken and uses it.
 fn vendored() -> PathBuf {
     let lock = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock")).unwrap();
     let tag: String = sha2::Sha256::digest(&lock).iter().take(6).map(|b| format!("{b:02x}")).collect();
     let dest = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("candidate-vendor-{tag}"));
-    if !dest.join(".complete").exists() {
-        let _ = std::fs::remove_dir_all(&dest);
+    if !dest.exists() {
         let cargo = std::env::var_os("CARGO").unwrap();
-        candidate::vendor(&cargo, Path::new(env!("CARGO_MANIFEST_DIR")), &dest).unwrap();
-        std::fs::write(dest.join(".complete"), b"").unwrap();
+        if let Err(e) = candidate::vendor(&cargo, Path::new(env!("CARGO_MANIFEST_DIR")), &dest) {
+            assert!(dest.exists(), "vendoring failed: {e:#}");
+        }
     }
     dest.canonicalize().unwrap()
 }
@@ -367,4 +390,21 @@ fn an_image_that_declares_a_volume_is_refused_and_leaves_no_volume() {
     let new: Vec<String> = volumes(&docker).into_iter().filter(|v| !before.contains(v)).collect();
     assert!(new.is_empty(), "the refused container's volume is still there: {new:?}");
     let _ = std::process::Command::new(&docker).args(["image", "rm", "--force", &tag]).output();
+}
+
+#[test]
+#[ignore = "needs Docker, the NVIDIA Container Toolkit and a GB10"]
+fn a_directory_the_candidate_locks_up_is_still_cleaned_away() {
+    let s = Scratch::new("locked");
+    let root = s.0.clone();
+    let docker = docker();
+    {
+        let c = start(&docker, "locked", mounts(&s, s.dir("tree"), s.dir("vendor")));
+        let o = c.sh("mkdir -p /out/locked/inner /work/locked && touch /out/locked/inner/f /work/locked/f && \
+                      chmod 000 /out/locked/inner /out/locked /work/locked");
+        assert!(o.status.success(), "{}", text(&o));
+    }
+    assert!(std::fs::read_dir(root.join("out/locked")).is_err(), "the candidate's chmod didn't take");
+    drop(s);
+    assert!(!root.exists(), "{} is still there", root.display());
 }

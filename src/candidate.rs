@@ -149,15 +149,7 @@ fn resolved_mounts(m: &Mounts) -> Result<Vec<(PathBuf, &'static str, bool)>> {
             !s.contains([',', '"', '\'', '\n', '\r']),
             "candidate mount {dst}: {s} contains a character `docker --mount` would split or quote on"
         );
-        if !ro {
-            if let Some(f) = hard_linked_file(&real)? {
-                bail!(
-                    "candidate mount {dst}: {} has another hard link, so a write through it would change a file outside \
-                     the mount; give the candidate a fresh copy",
-                    f.display()
-                );
-            }
-        }
+        scan(&real, dst, !ro)?;
         out.push((real, dst, ro));
     }
     for (i, (a, da, _)) in out.iter().enumerate() {
@@ -173,22 +165,41 @@ fn resolved_mounts(m: &Mounts) -> Result<Vec<(PathBuf, &'static str, bool)>> {
     Ok(out)
 }
 
-/// The first regular file under `dir` (not following symlinks) with more than one hard link.
-fn hard_linked_file(dir: &Path) -> Result<Option<PathBuf>> {
+/// Checks everything under a mount source `dir` (not following symlinks): only directories,
+/// regular files and symlinks, so no host socket, pipe or device is reachable through the mount;
+/// every directory listable, so nothing is hidden from this check; and, for a `writable` mount,
+/// no regular file with another hard link, since a write through it would change that other
+/// name's file, which may be a read-only input.
+fn scan(dir: &Path, dst: &str, writable: bool) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).with_context(|| format!("listing {}", d.display()))? {
-            let e = e?;
-            let m = std::fs::symlink_metadata(e.path())?;
-            if m.is_dir() {
+        let entries = std::fs::read_dir(&d)
+            .with_context(|| format!("candidate mount {dst}: {} can't be listed, so it can't be checked", d.display()))?;
+        for e in entries {
+            let e = e.with_context(|| format!("candidate mount {dst}: listing {}", d.display()))?;
+            let m = std::fs::symlink_metadata(e.path())
+                .with_context(|| format!("candidate mount {dst}: reading {}", e.path().display()))?;
+            let t = m.file_type();
+            if t.is_dir() {
                 stack.push(e.path());
-            } else if m.is_file() && m.nlink() > 1 {
-                return Ok(Some(e.path()));
+            } else if t.is_file() {
+                ensure!(
+                    !writable || m.nlink() == 1,
+                    "candidate mount {dst}: {} has another hard link, so a write through it would change a file outside \
+                     the mount; give the candidate a fresh copy",
+                    e.path().display()
+                );
+            } else if !t.is_symlink() {
+                bail!(
+                    "candidate mount {dst}: {} is a socket, pipe or device; only files, directories and symlinks may be \
+                     mounted in, so no other host service is reachable",
+                    e.path().display()
+                );
             }
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 /// The container's whole environment. Nothing else is passed: `docker create` copies no variable
@@ -432,7 +443,11 @@ pub fn vendor(cargo: &OsStr, manifest_dir: &Path, dest: &Path) -> Result<()> {
         others.join(", ")
     );
     let name = dest.file_name().context("vendor directory has no name")?.to_string_lossy().into_owned();
-    let staging = dest.with_file_name(format!(".{name}.partial"));
+    // Named for this call (process and sequence number), so a concurrent `vendor` to the same
+    // destination, in this process or another, never touches it.
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staging = dest.with_file_name(format!(".{name}.partial-{}-{n}", std::process::id()));
     if staging.exists() {
         std::fs::remove_dir_all(&staging).with_context(|| format!("removing the earlier partial {}", staging.display()))?;
     }
@@ -689,7 +704,8 @@ mod tests {
         };
         let dest = root.join("vendored");
         assert!(vendor(cargo("fails", 1).as_os_str(), root, &dest).is_err());
-        assert!(!dest.exists() && !root.join(".vendored.partial").exists());
+        let partial = std::fs::read_dir(root).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().contains(".partial"));
+        assert!(!dest.exists() && !partial);
         vendor(cargo("works", 0).as_os_str(), root, &dest).unwrap();
         assert_eq!(std::fs::read_to_string(dest.join("crate")).unwrap(), "x\n");
         // A completed directory is kept, never overwritten.
@@ -712,6 +728,70 @@ mod tests {
         create_args(&spec(d.mounts.clone())).unwrap();
         std::fs::hard_link(ckpt.join("model.safetensors"), d.mounts.out.join("alias")).unwrap();
         assert!(create_args(&spec(d.mounts.clone())).unwrap_err().to_string().contains("hard link"));
+    }
+
+    #[test]
+    fn a_socket_pipe_or_unlistable_directory_in_any_mount_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dirs();
+        let ckpt = d.mounts.checkpoint.clone().unwrap();
+        let sock = std::os::unix::net::UnixListener::bind(ckpt.join("service.sock")).unwrap();
+        let e = create_args(&spec(d.mounts.clone())).unwrap_err().to_string();
+        assert!(e.contains("service.sock is a socket, pipe or device"), "{e}");
+        drop(sock);
+        std::fs::remove_file(ckpt.join("service.sock")).unwrap();
+        let fifo = d.mounts.vendor.join("deep");
+        std::fs::create_dir_all(&fifo).unwrap();
+        let c = std::ffi::CString::new(fifo.join("fifo").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(create_args(&spec(d.mounts.clone())).unwrap_err().to_string().contains("fifo is a socket, pipe or device"));
+        std::fs::remove_file(fifo.join("fifo")).unwrap();
+        create_args(&spec(d.mounts.clone())).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            let hidden = d.mounts.cuda.join("hidden");
+            std::fs::create_dir(&hidden).unwrap();
+            std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o111)).unwrap();
+            let e = create_args(&spec(d.mounts.clone())).unwrap_err().to_string();
+            std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(e.contains("hidden can't be listed"), "{e}");
+        }
+    }
+
+    #[test]
+    fn concurrent_vendors_to_one_destination_leave_one_complete_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = dirs();
+        let root = d._root.0.clone();
+        std::fs::write(root.join("Cargo.lock"), "version = 4\n").unwrap();
+        let cargo = root.join("slow-cargo");
+        // Each run stamps its own pid into a file before a pause and another after it, so a published
+        // copy that mixes two runs' files shows.
+        std::fs::write(
+            &cargo,
+            "#!/bin/sh\nfor a; do last=\"$a\"; done\nmkdir -p \"$last\" && echo $$ > \"$last/first\"\nsleep 0.3\necho $$ > \"$last/second\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dest = root.join("vendored");
+        let results: Vec<Result<()>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..2)
+                .map(|i| {
+                    let (cargo, root, dest) = (&cargo, &root, &dest);
+                    s.spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(150 * i));
+                        vendor(cargo.as_os_str(), root, dest)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        // One publishes; the other finds the destination taken. Either way it is one run's whole copy.
+        assert!(results.iter().filter(|r| r.is_ok()).count() >= 1, "{results:?}");
+        let read = |f: &str| std::fs::read_to_string(dest.join(f)).unwrap();
+        assert_eq!(read("first"), read("second"), "the published copy mixes two runs");
+        let partials: Vec<_> = std::fs::read_dir(&root).unwrap().filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".partial")).collect();
+        assert!(partials.is_empty());
     }
 
     #[test]
