@@ -191,7 +191,7 @@ Built so far:
     the top of the checkpoint and every file the index names, subdirectories included, symlinks
     followed. Each one must be a regular file or the identity fails naming it (a broken link, a FIFO,
     or a directory where config.json, the index or a `*.safetensors` shard should be). Only dotfiles
-    other than `.safetensors` ones, and other directories, are left out. So it covers the weights,
+    other than `.safetensors` ones, and other directories (listable or not), are left out. So it covers the weights,
     config.json, the index and the tokenizer files whatever a model calls them (`tokenizer.json`,
     `tiktoken.model`, `chat_template.jinja`, ...),
     and also `generation_config.json` and any incidental file such as a README, which change it too. It
