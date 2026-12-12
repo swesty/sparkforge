@@ -33,11 +33,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
+import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-
-from .vllm_server import remove_container
 
 DOCKERFILE = """\
 FROM ubuntu:24.04
@@ -54,19 +54,22 @@ FORWARDER_PATH = "/run/sparkforge/forward.py"
 PORT = 8080
 ROLE_LABEL = "sparkforge.role=agent"
 KEY_PLACEHOLDER = "the-budget-proxy-holds-the-key"
+READY = "sparkforge-forwarder-listening"  # the forwarder's whole first stdout line once it listens
+DOCKER_TIMEOUT_S = 120  # for each docker command other than the agent's own run
 
 # Relays 127.0.0.1:PORT inside the container to the proxy's Unix socket, one thread pair per
-# connection. Written by `write_forwarder` and mounted read-only.
+# connection. Each direction runs to its own end of input and then closes only the other side's
+# write half, so a client that half-closes still gets the whole reply. Written by
+# `write_forwarder` and mounted read-only.
 FORWARDER = f'''\
-import socket, sys, threading
+import socket, threading
 
 def pipe(a, b):
     try:
         while data := a.recv(65536):
             b.sendall(data)
+        b.shutdown(socket.SHUT_WR)
     except OSError:
-        pass
-    finally:
         for s in (a, b):
             try:
                 s.shutdown(socket.SHUT_RDWR)
@@ -80,13 +83,15 @@ def serve(conn):
     except OSError:
         conn.close()
         return
-    threading.Thread(target=pipe, args=(conn, up), daemon=True).start()
+    t = threading.Thread(target=pipe, args=(conn, up), daemon=True)
+    t.start()
     pipe(up, conn)
+    t.join()
     conn.close()
     up.close()
 
 srv = socket.create_server(("127.0.0.1", {PORT}))
-print("forwarding", flush=True)
+print({READY!r}, flush=True)
 while True:
     c, _ = srv.accept()
     threading.Thread(target=serve, args=(c,), daemon=True).start()
@@ -113,6 +118,7 @@ class Spec:
     proxy_socket: Path       # the budget proxy's Unix socket
     forwarder: Path          # the forwarder script, from `write_forwarder`
     judge_only: tuple[Path, ...] = field(default=())  # directories no mount may overlap
+    nonce: str = field(default_factory=lambda: secrets.token_hex(8))  # labels this launch's container
     uid: int = field(default_factory=os.getuid)
     gid: int = field(default_factory=os.getgid)
 
@@ -135,7 +141,23 @@ def _resolve(what: str, p: Path, *, kind: str) -> Path:
         raise SandboxError(f"agent sandbox {what}: {r} is not a {kind}")
     if any(c in str(r) for c in ',"\'\n\r'):
         raise SandboxError(f"agent sandbox {what}: {r} contains a character `docker --mount` would split or quote on")
+    if kind == "dir":
+        special = _special_file(r)
+        if special is not None:
+            raise SandboxError(f"agent sandbox {what}: {special} is a socket, pipe or device; only files, directories "
+                               f"and symlinks may be mounted in, so no other host service is reachable")
     return r
+
+
+def _special_file(d: Path) -> Path | None:
+    """The first entry under `d` (not following symlinks) that is neither a regular file, a
+    directory nor a symlink."""
+    for root, dirs, files in os.walk(d):
+        for n in dirs + files:
+            mode = os.lstat(os.path.join(root, n)).st_mode
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+                return Path(root, n)
+    return None
 
 
 def _overlap(a: Path, b: Path) -> bool:
@@ -161,7 +183,7 @@ def create_args(spec: Spec, argv: list[str]) -> list[str]:
     """`docker create` arguments (without the client) for a container that starts the forwarder,
     waits for it to listen, then runs `argv` as the agent. Refuses, creating nothing, a spec that
     would break a boundary."""
-    for what, v in (("name", spec.name), ("run id", spec.run_id), ("role", spec.role)):
+    for what, v in (("name", spec.name), ("run id", spec.run_id), ("role", spec.role), ("nonce", spec.nonce)):
         _token(what, v)
     if not spec.image or spec.image.startswith("-"):
         raise SandboxError(f"agent sandbox image {spec.image!r} is not an image name")
@@ -187,6 +209,7 @@ def create_args(spec: Spec, argv: list[str]) -> list[str]:
             raise SandboxError(f"agent sandbox {w} ({p}) is inside the writable workspace")
     a = ["create", "--interactive", "--name", spec.name,
          "--label", ROLE_LABEL, "--label", f"sparkforge.run={spec.run_id}", "--label", f"sparkforge.agent-role={spec.role}",
+         "--label", f"sparkforge.nonce={spec.nonce}",
          "--runtime", "runc", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
          "--read-only", "--user", f"{spec.uid}:{spec.gid}", "--workdir", WORKSPACE]
     for k, v in environment(spec.role):
@@ -194,20 +217,29 @@ def create_args(spec: Spec, argv: list[str]) -> list[str]:
     for _, src, dst, ro in mounts:
         a += ["--mount", f"type=bind,source={src},target={dst},bind-recursive=disabled" + (",readonly" if ro else "")]
     # sh starts the forwarder, waits for its first line (it is listening), then becomes the agent.
+    # The forwarder's stdout and stderr go to separate files, and only an exact READY line on stdout
+    # counts, so no diagnostic can pass for it.
     script = (f'mkdir -p "$TMPDIR" || exit 1; '
-              f'python3 {FORWARDER_PATH} > "$TMPDIR/forward.log" 2>&1 & '
-              f'for i in $(seq 200); do grep -q forwarding "$TMPDIR/forward.log" 2>/dev/null && break; sleep 0.05; done; '
-              f'grep -q forwarding "$TMPDIR/forward.log" || {{ echo "sparkforge: proxy forwarder did not start" >&2; cat "$TMPDIR/forward.log" >&2; exit 1; }}; '
+              f'python3 {FORWARDER_PATH} > "$TMPDIR/forward.ready" 2> "$TMPDIR/forward.log" & '
+              f'for i in $(seq 200); do grep -qxF {READY} "$TMPDIR/forward.ready" 2>/dev/null && break; sleep 0.05; done; '
+              f'grep -qxF {READY} "$TMPDIR/forward.ready" || {{ echo "sparkforge: proxy forwarder did not start" >&2; '
+              f'cat "$TMPDIR/forward.ready" "$TMPDIR/forward.log" >&2; exit 1; }}; '
               f'exec "$@"')
     a += ["--entrypoint", "bash", spec.image, "-c", script, "agent", *argv]
     return a
 
 
 def write_forwarder(path: Path) -> Path:
-    """Writes the forwarder script (owner read-only) where the sandbox mounts it from."""
+    """Writes the forwarder script, read-only, where the sandbox mounts it from: to a temporary name
+    beside it, then renamed over it, so writing it again over a read-only copy works."""
     path = Path(path)
-    path.write_text(FORWARDER)
-    path.chmod(0o444)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(FORWARDER)
+        tmp.chmod(0o444)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
 
 
@@ -223,14 +255,31 @@ def ensure_image(docker: str = "docker") -> str:
     return tag
 
 
-def check_environment(spec: Spec, docker: str = "docker", env: dict | None = None) -> None:
-    """The created container's environment, as Docker recorded it, must be `environment(role)` and
-    nothing else. Names the extra variables, never their values."""
-    p = subprocess.run([docker, "container", "inspect", "--format", "{{json .Config.Env}}", spec.name],
-                       capture_output=True, text=True, env=env)
+def _mounts(spec: Spec) -> list[tuple[str, str, str, bool]]:
+    """(type, source, destination, writable) for each bind `create_args` gives."""
+    a = create_args(spec, ["true"])
+    out = []
+    for m in (a[i + 1] for i, x in enumerate(a) if x == "--mount"):
+        f = dict(kv.split("=", 1) for kv in m.split(",") if "=" in kv)
+        out.append((f["type"], f["source"], f["target"], "readonly" not in m.split(",")))
+    return sorted(out)
+
+
+def check_container(spec: Spec, docker: str = "docker", env: dict | None = None) -> None:
+    """The created container, as Docker recorded it, must have `environment(role)` and nothing else
+    as its environment (extra variables are named, never their values), and exactly the binds of
+    `create_args` as its mounts (an image's `VOLUME` would add a writable one)."""
+    p = subprocess.run([docker, "container", "inspect", "--format", "{{json .Config.Env}}\n{{json .Mounts}}", spec.name],
+                       capture_output=True, text=True, env=env, timeout=DOCKER_TIMEOUT_S)
     if p.returncode != 0:
         raise SandboxError(f"docker container inspect {spec.name} failed: {p.stderr.strip()}")
-    got = json.loads(p.stdout)
+    env_json, mounts_json = p.stdout.strip().split("\n", 1)
+    got_m = sorted((m["Type"], m.get("Source", ""), m["Destination"], bool(m["RW"])) for m in json.loads(mounts_json))
+    want_m = _mounts(spec)
+    if got_m != want_m:
+        extra = [f"{t} at {d} (writable {rw})" for t, _, d, rw in got_m if (t, _, d, rw) not in want_m]
+        raise SandboxError(f"agent sandbox {spec.name} has mounts beyond its binds: {', '.join(extra) or 'some are missing'}")
+    got = json.loads(env_json)
     want = [f"{k}={v}" for k, v in environment(spec.role)]
     if sorted(got) != sorted(want):
         extra = sorted({e.split("=", 1)[0] for e in got if e not in want})
@@ -248,12 +297,40 @@ def run(spec: Spec, argv: list[str], timeout_s: float, docker: str = "docker", s
     the docker client's environment (default: this process's); none of it reaches the container."""
     args = create_args(spec, argv)  # refuses before anything is created
     try:
-        c = subprocess.run([docker, *args], capture_output=True, text=True, env=env, timeout=120)
+        c = subprocess.run([docker, *args], capture_output=True, text=True, env=env, timeout=DOCKER_TIMEOUT_S)
         if c.returncode != 0:
             raise SandboxError(f"docker create {spec.name} failed: {c.stderr.strip()}")
-        check_environment(spec, docker, env)
+        check_container(spec, docker, env)
         return subprocess.run([docker, "start", "--attach", "--interactive", spec.name], input=stdin or b"",
                               capture_output=True, timeout=timeout_s, env=env)
     finally:
-        if not remove_container(spec.name, env=env, docker=docker):
-            raise SandboxError(f"agent sandbox {spec.name} is still there after `docker rm -f`; remove it by hand")
+        left = remove(spec, docker, env)
+        if left:
+            raise SandboxError(f"agent sandbox {spec.name} ({', '.join(left)}) is still there after `docker rm -f`; "
+                               f"remove it by hand")
+
+
+def remove(spec: Spec, docker: str = "docker", env: dict | None = None) -> list[str]:
+    """Removes, with its anonymous volumes, every container with this launch's name and nonce, and
+    returns the IDs still listed afterwards (none on success). Matching the nonce too means a
+    container another launch made under the same name is never touched, and a container this
+    launch's `docker create` made before failing or timing out is still found."""
+    def listed() -> list[str] | None:
+        try:
+            p = subprocess.run([docker, "ps", "--all", "--quiet", "--no-trunc", "--filter", f"name=^/{spec.name}$",
+                                "--filter", f"label=sparkforge.nonce={spec.nonce}"],
+                               capture_output=True, text=True, env=env, timeout=DOCKER_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return p.stdout.split() if p.returncode == 0 else None
+
+    ids = listed()
+    if ids is None:
+        return ["(docker ps failed)"]
+    for cid in ids:
+        try:
+            subprocess.run([docker, "rm", "--force", "--volumes", cid], capture_output=True, env=env, timeout=DOCKER_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    after = listed()
+    return ["(docker ps failed)"] if after is None else after

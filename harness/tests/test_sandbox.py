@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -71,7 +72,8 @@ def test_create_args_boundaries(layout):
         assert pairs(a, flag) == [value], flag
     assert "--read-only" in a
     assert not any(x.startswith("--gpus") or x.startswith("--device") or x == "--privileged" for x in a)
-    assert set(pairs(a, "--label")) == {sb.ROLE_LABEL, "sparkforge.run=r1", "sparkforge.agent-role=planner"}
+    assert set(pairs(a, "--label")) == {sb.ROLE_LABEL, "sparkforge.run=r1", "sparkforge.agent-role=planner",
+                                         f"sparkforge.nonce={s.nonce}"}
     assert pairs(a, "--env") == [f"{k}={v}" for k, v in sb.environment("planner")]
     r = {k: layout[k].resolve() for k in ("workspace", "oracle", "knowledge", "socket", "forwarder")}
     assert pairs(a, "--mount") == [
@@ -345,3 +347,149 @@ def test_a_proxy_from_the_docker_client_configuration_never_reaches_an_agent(lay
     assert "HTTPS_PROXY" in str(e.value) and secret not in str(e.value)
     left = subprocess.run(["docker", "ps", "-aq", "--filter", f"name=^/{s.name}$"], capture_output=True, text=True)
     assert not left.stdout.strip()
+
+
+# -- review cycle 1 ----------------------------------------------------------------------------------
+
+def test_the_forwarder_can_be_written_again_over_its_read_only_copy(layout):
+    f = layout["forwarder"]  # already written once, mode 0444
+    assert f.stat().st_mode & 0o777 == 0o444
+    sb.write_forwarder(f)
+    assert f.read_text() == sb.FORWARDER and f.stat().st_mode & 0o777 == 0o444
+    assert sorted(p.name for p in f.parent.iterdir()) == ["forward.py", "proxy.sock"]  # no temporary left
+
+
+def test_a_socket_or_pipe_inside_a_mounted_directory_is_refused(layout):
+    other = socket.socket(socket.AF_UNIX)
+    other.bind(str(layout["knowledge"] / "service.sock"))
+    try:
+        with pytest.raises(sb.SandboxError, match="service.sock is a socket"):
+            sb.create_args(spec(layout), ["x"])
+    finally:
+        other.close()
+        (layout["knowledge"] / "service.sock").unlink()
+    (layout["workspace"] / "deep").mkdir()
+    os.mkfifo(layout["workspace"] / "deep" / "fifo")
+    with pytest.raises(sb.SandboxError, match="fifo is a socket, pipe or device"):
+        sb.create_args(spec(layout), ["x"])
+
+
+def test_a_stalled_docker_inspect_times_out_and_is_cleaned_up(layout, monkeypatch):
+    log = layout["root"] / "docker.log"
+    fake = layout["root"] / "docker"
+    fake.write_text(f"""#!/bin/sh
+echo "$*" >> {log}
+case "$1" in
+  create) echo 0123456789abcdef ;;
+  container) sleep 30 ;;
+  ps) ;;
+esac
+""")
+    fake.chmod(0o755)
+    monkeypatch.setattr(sb, "DOCKER_TIMEOUT_S", 1)
+    s = spec(layout)
+    t0 = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        sb.run(s, ["true"], timeout_s=60, docker=str(fake))
+    assert time.monotonic() - t0 < 10
+    cmds = {"create", "container", "start", "ps", "rm"}
+    calls = [w for w in (line.split()[0] for line in log.read_text().splitlines() if line.strip()) if w in cmds]
+    # The stalled inspect gave up; the agent never started; cleanup looked for this launch's container.
+    assert calls == ["create", "container", "ps", "ps"], calls
+
+
+def _volumes() -> set[str]:
+    return set(subprocess.run(["docker", "volume", "ls", "--quiet"], capture_output=True, text=True, check=True).stdout.split())
+
+
+@docker
+def test_an_image_that_declares_a_volume_never_runs_and_leaves_no_volume(layout, image):
+    tag = f"sparkforge-agent-test-volume:{os.getpid()}"
+    subprocess.run(["docker", "build", "--quiet", "--tag", tag, "-"], input=f"FROM {image}\nVOLUME /state\n".encode(),
+                   capture_output=True, check=True)
+    try:
+        before = _volumes()
+        s = spec(layout, image=tag)
+        with pytest.raises(sb.SandboxError, match="mounts beyond its binds: volume at /state"):
+            sb.run(s, ["bash", "-c", "echo ran > /workspace/ran"], timeout_s=60)
+        assert not (layout["workspace"] / "ran").exists()
+        assert _volumes() - before == set()
+        assert sb.remove(s) == []
+    finally:
+        subprocess.run(["docker", "image", "rm", "--force", tag], capture_output=True)
+
+
+@docker
+def test_a_second_launch_under_the_same_name_leaves_the_first_running(layout, image):
+    first = spec(layout, image=image)
+    result: list = []
+    t = threading.Thread(target=lambda: result.append(sb.run(first, ["sleep", "60"], timeout_s=120)))
+    t.start()
+    try:
+        for _ in range(200):
+            if subprocess.run(["docker", "ps", "--quiet", "--filter", f"name=^/{first.name}$"], capture_output=True,
+                              text=True).stdout.strip():
+                break
+            time.sleep(0.1)
+        else:
+            pytest.fail("the first sandbox never started")
+        second = spec(layout, image=image, name=first.name)  # same name, its own nonce
+        assert second.nonce != first.nonce
+        with pytest.raises(sb.SandboxError, match="docker create"):
+            sb.run(second, ["true"], timeout_s=60)
+        running = subprocess.run(["docker", "ps", "--quiet", "--filter", f"label=sparkforge.nonce={first.nonce}"],
+                                 capture_output=True, text=True).stdout.strip()
+        assert running, "the second launch removed the first one's container"
+    finally:
+        sb.remove(first)
+        t.join(30)
+    assert sb.remove(first) == []
+
+
+@docker
+def test_a_forwarder_that_prints_not_forwarding_is_not_ready(layout, image):
+    bad = layout["run"] / "bad.py"
+    bad.write_text("import sys\nprint('not forwarding', flush=True)\nprint('not forwarding', file=sys.stderr)\n"
+                   "raise SystemExit(1)\n")
+    p = inside(layout, "echo agent-ran", image, forwarder=bad)
+    assert p.returncode != 0 and b"agent-ran" not in p.stdout
+    assert b"forwarder did not start" in p.stderr
+
+
+class EofEndpoint:
+    """Reads each connection to end of input, then answers: a server that needs the client's
+    half-close before it replies."""
+
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+        sock.listen(8)
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            with c:
+                data = b""
+                while chunk := c.recv(65536):
+                    data += chunk
+                c.sendall(b"got " + str(len(data)).encode() + b" bytes; " + b"x" * 200_000)
+
+
+@docker
+def test_a_client_that_half_closes_gets_the_whole_reply(layout, image):
+    EofEndpoint(layout["sock"])
+    probe = """
+import socket
+s = socket.create_connection(("127.0.0.1", 8080), timeout=10)
+s.sendall(b"hello" * 1000)
+s.shutdown(socket.SHUT_WR)
+data = b""
+while chunk := s.recv(65536):
+    data += chunk
+print(len(data), data[:20].decode())
+"""
+    out = ok(inside(layout, f"python3 - <<'EOF'\n{probe}\nEOF", image)).split()
+    assert out[0] == str(len(b"got 5000 bytes; ") + 200_000) and out[1:3] == ["got", "5000"], out
