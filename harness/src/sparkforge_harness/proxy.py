@@ -16,7 +16,8 @@ token limit, and of the dollar limit at the configured prices:
 * **Output** is the request's `max_tokens` or `max_completion_tokens`, or the role's default; a
   request giving both with different values is refused. If the input and `min_output` tokens don't
   fit in what is left, the request is refused unsent; otherwise the cap is lowered to fit, and sent
-  only in the field the model takes.
+  only in the field the model takes. A byte-counted body shrinks with its cap's digits, so a request
+  that doesn't fit at its own cap is tried again at the largest cap with fewer digits.
 
 The reservation is settled against the usage the response reports (a stream is asked to report it).
 A request that was sent but reported no usage (the connection closed, it timed out, the reply was
@@ -27,7 +28,8 @@ The run stops (every further request is refused, and `stop_reason` says why; the
 the agents on it) when:
 
 * what has been spent (settled and unreconciled requests, not reservations still open) leaves no
-  role's smallest request room within both limits at once. A role's smallest request is one empty
+  role's smallest request room within both limits at once (checked from the start, so a limit too
+  small for any request stops the run before the first one). A role's smallest request is one empty
   user message with a cap of `min_output`, its input counted the way its model counts;
 * a response bills more prompt tokens than the input estimate, or more completion tokens than the
   cap sent, since the estimate or the cap no longer bounds what a request costs;
@@ -39,11 +41,16 @@ request admitted before the stop but not yet past the gate is released and never
 past the gate is in flight and completes. A request is settled and recorded before the reply that
 ends it is relayed (for a stream, before its `[DONE]` event), so an agent's next request sees its
 charge. Streams are read as whole server-sent events, so usage split over several `data:` lines is
-counted. The proxy appends one JSON line per request to its ledger file. It uses no proxy from the
-environment and never follows a redirect, so the key goes only to the configured endpoint.
+counted. A stream is relayed with chunked transfer encoding and ended with its last chunk only
+after the endpoint's `[DONE]`: a stream the endpoint broke off reaches the agent as an incomplete
+response, never as a finished one. A refused request whose body was left unread is answered with
+`Connection: close`, so the rest of that body is never read as another request. The proxy appends one JSON line per request to its ledger file. It uses no proxy from the
+environment and never follows a redirect, so the key goes only to the configured endpoint, which
+must be HTTPS unless it is on loopback or the key is empty.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -52,6 +59,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -116,6 +124,9 @@ class ProxyConfig:
     def __post_init__(self):
         if not re.match(r"^https?://", self.endpoint):
             raise ConfigError(f"endpoint {self.endpoint!r} is not an http(s) URL")
+        if self.endpoint.startswith("http://") and self.api_key and not _loopback(self.endpoint):
+            raise ConfigError(f"endpoint {self.endpoint!r} would get the key in cleartext; use https "
+                              f"(plain http is allowed only on loopback)")
         if self.token_limit is None and self.dollar_limit is None:
             raise ConfigError("neither a token nor a dollar limit is set, so nothing would bound the agents' spending")
         if self.token_limit is not None and self.token_limit < 1:
@@ -134,8 +145,19 @@ class ProxyConfig:
                 raise ConfigError(f"role name {name!r} must be letters, digits, '_' or '-'")
 
 
+def _loopback(url: str) -> bool:
+    host = urllib.parse.urlsplit(url).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def cost(m: ModelConfig, prompt: int, completion: int) -> Fraction:
-    return (prompt * (m.input_price or 0) + completion * (m.output_price or 0)) / 1_000_000
+    """Exact: a Fraction even when both prices are zero or unset."""
+    return Fraction(prompt * (m.input_price or 0) + completion * (m.output_price or 0), 1_000_000)
 
 
 RESERVED, SENT, DONE = "reserved", "sent", "done"
@@ -272,6 +294,13 @@ class Budget:
                          f"${float(self.dollar_limit - self.spent_dollars):.6f} left")
         return "the budget is spent: " + " and ".join(parts) + ", which no role's smallest request fits"
 
+    def check(self) -> None:
+        """Stops the run if no role's smallest request fits what is left."""
+        with self.lock:
+            spent = self._exhausted()
+            if spent:
+                self._stop(spent)
+
     def release(self, r: Reservation) -> None:
         """Gives back an admitted request's hold when it is refused before the gate."""
         with self.lock:
@@ -367,6 +396,7 @@ class Proxy:
                 n = 1
             self.smallest.append((mc, max(1, n)))
         self.budget = Budget(config.token_limit, config.dollar_limit, self.smallest, config.min_output)
+        self.budget.check()  # limits no request fits stop the run before any traffic
         # No proxy from the environment and no redirects: the key goes only to the endpoint.
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
@@ -433,7 +463,8 @@ class Proxy:
     def handle(self, method: str, path: str, body: bytes | None, send: Callable, stream_write: Callable,
                opener=None) -> None:
         """`send(status, content_type, data)` answers in one piece; `stream_write(status)` starts a
-        streamed answer and returns a function taking each chunk (b"" ends it)."""
+        streamed answer and returns a function taking each chunk; b"" ends it as complete, and a
+        stream never given b"" ends incomplete when its connection closes."""
         rid = next(self._ids)
         m = ROUTE.match(path)
         role_name = m.group(1) if m else None
@@ -467,12 +498,21 @@ class Proxy:
         if streaming:
             opts = out.get("stream_options") if isinstance(out.get("stream_options"), dict) else {}
             out["stream_options"] = {**opts, "include_usage": True}
-        out[mc.cap_field] = cap  # the estimate is taken with the largest cap; the one sent is no longer
-        try:
-            estimate = self._estimate(mc, out)
-        except Exception as e:  # noqa: BLE001 - a template that can't render this request
-            raise Refused(400, f"model {mc.model}'s chat template can't count this request: {e}") from e
-        res = self.budget.admit(mc, estimate, cap, self.config.min_output)
+
+        def admitted(c: int) -> tuple[int, Reservation | None]:
+            # The estimate is taken with the cap `c`; the cap sent is no larger, so no longer.
+            out[mc.cap_field] = c
+            try:
+                est = self._estimate(mc, out)
+            except Exception as e:  # noqa: BLE001 - a template that can't render this request
+                raise Refused(400, f"model {mc.model}'s chat template can't count this request: {e}") from e
+            return est, self.budget.admit(mc, est, c, self.config.min_output)
+
+        estimate, res = admitted(cap)
+        c = cap
+        while res is None and self.stop_reason is None and len(str(c)) > len(str(self.config.min_output)):
+            c = 10 ** (len(str(c)) - 1) - 1  # the largest cap with one digit fewer: a shorter body
+            estimate, res = admitted(c)
         if res is None:
             if self.stop_reason:  # stopped while this request was being counted
                 raise Refused(429, f"the run is stopped: {self.stop_reason}")
@@ -529,10 +569,12 @@ class Proxy:
                     if streaming and is_sse:
                         write = stream_write(resp.status)
                         streamed = True
+                        complete = False
                         for raw, data in sse_events(resp):
                             if data is not None and data.strip() == "[DONE]":
                                 finish()
                                 write(raw)
+                                complete = True
                                 break
                             if data:
                                 try:
@@ -542,6 +584,11 @@ class Proxy:
                                 if u is not None:
                                     last.append(u)
                             write(raw)
+                        if complete:
+                            write(b"")  # the last chunk: only now is the agent's response whole
+                        else:
+                            # Left without its last chunk, so the agent sees an incomplete response.
+                            rec["error"] = "the endpoint's stream ended before [DONE]"
                     else:
                         payload = resp.read()
                         u = self._usage_from_json(payload)
@@ -611,11 +658,14 @@ class _Handler(BaseHTTPRequestHandler):
         pass  # the ledger is the record
 
     def _body(self) -> bytes | None:
+        """The request body, or None, leaving it unread, if its length is missing or too large; the
+        connection is then closed after the answer, so what is left of it is never parsed."""
         try:
             n = int(self.headers.get("Content-Length", ""))
         except ValueError:
-            return None
+            n = -1
         if n < 0 or n > MAX_BODY:
+            self.close_connection = True
             return None
         return self.rfile.read(n)
 
@@ -623,20 +673,22 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
     def _stream(self, status: int):
         self.send_response(status)
         self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
 
         def write(chunk: bytes) -> None:
-            if chunk:
-                self.wfile.write(chunk)
-                self.wfile.flush()
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk) if chunk else b"0\r\n\r\n")
+            self.wfile.flush()
 
         return write
 

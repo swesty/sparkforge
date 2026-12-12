@@ -211,16 +211,21 @@ Built so far:
       Otherwise it is estimated as the forwarded body's byte length plus the model's prompt overhead
       allowance.
     - A request whose input and the minimum output don't fit is refused. Otherwise its cap is
-      lowered to fit and sent only in the field the model takes.
+      lowered to fit and sent only in the field the model takes. A byte-counted request that
+      doesn't fit at its own cap is tried at shorter caps, since the cap's digits are part of it.
   - **Settling.** Each reservation is settled from the reported usage, and recorded, before the
     reply that ends the request is relayed: for a stream, before its `[DONE]` event. So an agent's
     next request sees the charge. A stream is asked to include usage and is read as whole
     server-sent events, and the last usage it carried counts even if it fails afterwards. A reply
-    without usage stays charged at its reservation and is marked unreconciled. The proxy uses no
-    proxy from the environment and follows no redirect, so the key goes only to the endpoint.
+    without usage stays charged at its reservation and is marked unreconciled. A stream is relayed
+    chunked, and ended with its last chunk only after the endpoint's `[DONE]`, so a stream the
+    endpoint broke off reaches the agent as an incomplete response. The proxy uses no proxy from
+    the environment and follows no redirect, so the key goes only to the endpoint, which must be
+    HTTPS unless it is on loopback. Dollar amounts are exact fractions throughout.
   - **Stopping.** The run stops (`stop_reason`) when one of the conditions below holds. A request
     admitted earlier but not yet sent is then released unsent; one already sent completes.
-    - what has been spent leaves no role's smallest request room within both limits at once. The
+    - what has been spent leaves no role's smallest request room within both limits at once
+      (checked from the start, so a limit no request fits stops the run before the first). The
       smallest request is one empty user message with the minimum cap, counted the way that role's
       model counts input. Open reservations don't count as spent, since they may settle for less.
       A request too large for what is left is refused without stopping the run: the orchestrator

@@ -27,6 +27,7 @@ class Stub:
         self.template, self.completion, self.reject_field = template, completion, reject_field
         self.overbill = overbill                    # report this many completion tokens whatever the cap
         self.stall_after_usage = stall_after_usage  # seconds a stream stalls after its usage event
+        self.close_before_done = False              # end a stream (cleanly) before its [DONE] event
         self.bodies: list[dict] = []
         self.headers: list[dict] = []
         self.close_next = 0      # close the connection after reading this many requests, without replying
@@ -74,6 +75,9 @@ class Stub:
                             time.sleep(stub.stall_after_usage)
                             self.close_connection = True
                             return
+                    if stub.close_before_done:
+                        self.close_connection = True
+                        return
                     self.wfile.write(b"data: [DONE]\n\n")
                     if stub.linger_after_done is not None:
                         self.wfile.flush()
@@ -242,9 +246,10 @@ def test_two_concurrent_requests_cant_both_spend_the_remainder(tmp_path, stub):
     t = threading.Thread(target=lambda: first.append(post(f"{base}/implementer/v1/chat/completions", sized(100, max_tokens=800))))
     t.start()
     assert stub.arrived.wait(10)
-    # The first is at the endpoint with 100 + 800 reserved; 100 are left for the second.
+    # The first is at the endpoint with 100 + 800 reserved; 100 are left, which the second's input
+    # alone overruns at any cap.
     assert stub.bodies[0]["max_tokens"] == 800
-    s, body = post(f"{base}/implementer/v1/chat/completions", sized(100, max_tokens=800))
+    s, body = post(f"{base}/implementer/v1/chat/completions", sized(150, max_tokens=800))
     assert s == 429 and b"don't fit" in body
     stub.hold.set()
     t.join(10)
@@ -532,11 +537,25 @@ def test_a_ledger_that_cant_be_written_stops_the_run_and_still_relays_the_reply(
     assert len(stub.bodies) == 1
 
 
+def stream_until_closed(url, body):
+    """Status, and either the whole body or the IncompleteRead a broken-off response raises."""
+    import http.client
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        try:
+            return r.status, r.read()
+        except http.client.IncompleteRead as e:
+            return r.status, e
+
+
 def test_usage_a_stream_carried_before_failing_is_settled(tmp_path):
+    import http.client
     stub = Stub(template=1, stall_after_usage=3)
     p, base, _ = start(tmp_path, stub, token_limit=10_000, timeout_s=1)
-    s, body = post(base + URL, chat(max_tokens=10, stream=True))
-    assert s == 200 and b'"usage"' in body
+    s, got = stream_until_closed(base + URL, chat(max_tokens=10, stream=True))
+    # The agent sees the stream break off, with what came before it.
+    assert s == 200 and isinstance(got, http.client.IncompleteRead) and b'"usage"' in got.partial
     r = p.records[-1]
     assert "error" in r and r["outcome"] == "settled", r
     assert r["prompt_tokens"] == r["input_estimate"] + 1 and r["completion_tokens"] == 10
@@ -681,7 +700,7 @@ def test_an_environment_proxy_never_sees_the_request(tmp_path, monkeypatch):
     for k in ("no_proxy", "NO_PROXY"):
         monkeypatch.delenv(k, raising=False)
     m = model()
-    p = px.Proxy(px.ProxyConfig(endpoint="http://coding.invalid/v1", api_key="sk-test-secret",
+    p = px.Proxy(px.ProxyConfig(endpoint="https://coding.invalid/v1", api_key="sk-test-secret",
                                 roles={"implementer": px.RoleConfig(m, 16)}, token_limit=10_000, timeout_s=5),
                  tmp_path / "proxy.jsonl")
     base = f"http://127.0.0.1:{px.serve(p).server_address[1]}"
@@ -690,3 +709,84 @@ def test_an_environment_proxy_never_sees_the_request(tmp_path, monkeypatch):
     assert s == 502  # coding.invalid doesn't resolve; the point is where the request didn't go
     assert recorder.seen == []
     recorder.server.shutdown()
+
+
+# -- review cycle 3 ----------------------------------------------------------------------------------
+
+def test_a_stream_the_endpoint_breaks_off_reaches_the_agent_as_incomplete(tmp_path):
+    import http.client
+    stub = Stub(completion=1)
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+    s, body = stream_until_closed(base + URL, chat(max_tokens=10, stream=True))
+    assert s == 200 and isinstance(body, bytes) and body.rstrip().endswith(b"data: [DONE]")  # a whole stream
+    stub.close_before_done = True
+    s, got = stream_until_closed(base + URL, chat(max_tokens=10, stream=True))
+    assert s == 200 and isinstance(got, http.client.IncompleteRead), got
+    assert b'"delta"' in got.partial and b"[DONE]" not in got.partial
+    r = p.records[-1]
+    assert r["error"] == "the endpoint's stream ended before [DONE]"
+    assert r["outcome"] == "settled" and r["completion_tokens"] == 1  # the usage it did send still counts
+    stub.server.shutdown()
+
+
+@pytest.mark.parametrize("endpoint, key, ok", [
+    ("http://coding.example.com/v1", "k", False),
+    ("http://10.0.0.5:8000/v1", "k", False),
+    ("http://coding.example.com/v1", "", True),
+    ("http://127.0.0.1:8000/v1", "k", True),
+    ("http://localhost:8000/v1", "k", True),
+    ("http://[::1]:8000/v1", "k", True),
+    ("https://coding.example.com/v1", "k", True),
+])
+def test_a_key_goes_over_plain_http_only_on_loopback(endpoint, key, ok):
+    make = lambda: px.ProxyConfig(endpoint=endpoint, api_key=key, roles={"implementer": px.RoleConfig(model(), 8)},
+                                  token_limit=1000)
+    if ok:
+        make()
+    else:
+        with pytest.raises(px.ConfigError, match="cleartext"):
+            make()
+
+
+def test_a_request_that_fits_at_a_shorter_cap_is_sent_at_it(tmp_path, stub):
+    smallest = len(json.dumps({"model": "coder-1", "messages": [{"role": "user", "content": ""}], "max_tokens": 1}).encode())
+    p, base, _ = start(tmp_path, stub, token_limit=smallest + 1)
+    # At 256 the body is two bytes longer than at 1, so only a one-digit cap fits.
+    s, _ = post(base + URL, chat("", max_tokens=256))
+    assert s == 200 and stub.bodies[-1]["max_tokens"] == 1
+    assert p.usage()["charged_tokens"] == smallest + 1
+
+
+def test_a_limit_no_request_fits_stops_the_run_before_any_request(tmp_path, stub):
+    p, base, _ = start(tmp_path, stub, token_limit=1)
+    assert p.stop_reason and "the budget is spent" in p.stop_reason
+    s, _ = post(base + URL, chat("", max_tokens=1))
+    assert s == 429 and stub.bodies == []
+
+
+def test_a_free_model_keeps_dollar_accounting_exact(tmp_path, stub):
+    free = model(model="free-1", input_price=0, output_price=0)
+    paid = model(model="paid-1", input_price=0, output_price=100)  # $0.0001 per output token
+    p, base, _ = start(tmp_path, stub, roles={"free": px.RoleConfig(free, 8), "paid": px.RoleConfig(paid, 8)},
+                       token_limit=None, dollar_limit=Fraction("0.0003"))
+    assert post(base + "/free/v1/chat/completions", chat(max_tokens=5))[0] == 200
+    assert post(base + "/paid/v1/chat/completions", chat(max_tokens=2))[0] == 200
+    s, _ = post(base + "/paid/v1/chat/completions", chat(max_tokens=1))  # exactly the last $0.0001
+    assert s == 200 and stub.bodies[-1]["max_tokens"] == 1
+    u = p.usage()
+    assert type(u["charged_dollars"]) is Fraction and u["charged_dollars"] == Fraction("0.0003")
+
+
+def test_a_refused_unread_body_ends_the_connection(tmp_path, stub):
+    p, base, server = start(tmp_path, stub)
+    c = socket.create_connection(server.server_address, timeout=10)
+    smuggled = b"GET /implementer/v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n"
+    c.sendall(f"POST {URL} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+              f"Content-Length: {px.MAX_BODY + 1}\r\n\r\n".encode() + smuggled)
+    data = b""
+    while chunk := c.recv(65536):  # the proxy closes after its one answer
+        data += chunk
+    c.close()
+    assert data.startswith(b"HTTP/1.1 413") and b"Connection: close" in data
+    assert data.count(b"HTTP/1.1 ") == 1  # the rest of the body was never read as a request
+    assert [r["outcome"] for r in p.records] == ["refused"]
