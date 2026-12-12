@@ -956,9 +956,9 @@ moe_router(const bf16* __restrict__ W, const bf16* __restrict__ x, float* __rest
   constexpr int NV = (H / 8 + 31) / 32, NP = NV < 12 ? NV : 12;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int row = blockIdx.x * WARPS + warp;
-  const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)(row < E ? row : 0) * H);
   uint4 wv[NP];
   if (row < E) {
+    const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * H);
 #pragma unroll
     for (int j = 0; j < NP; ++j) if (lane + 32 * j < H / 8) wv[j] = __ldcs(wr + lane + 32 * j);
   }
@@ -974,15 +974,25 @@ moe_router(const bf16* __restrict__ W, const bf16* __restrict__ x, float* __rest
   if (row < E) {
     float acc = 0.f;
 #pragma unroll
-    for (int j = 0; j < NV; ++j) {
+    for (int j = 0; j < NP; ++j) {
       const int c = lane + 32 * j;
       if (c < H / 8) {
         float xf[8], wf[8];
         unpack8(xs[c], xf);
-        unpack8(j < NP ? wv[j < NP ? j : 0] : __ldcs(wr + c), wf);
+        unpack8(wv[j], wf);
 #pragma unroll
         for (int k = 0; k < 8; ++k) acc += wf[k] * xf[k];
       }
+    }
+    // Past the first NP vectors (H above 3,072), the rest of the row after the wait, in order.
+    const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * H);
+#pragma unroll 4
+    for (int c = lane + 32 * NP; c < H / 8; c += 32) {
+      float xf[8], wf[8];
+      unpack8(xs[c], xf);
+      unpack8(__ldcs(wr + c), wf);
+#pragma unroll
+      for (int k = 0; k < 8; ++k) acc += wf[k] * xf[k];
     }
     acc = warp_sum(acc);
     if (lane == 0) logits[row] = acc;
