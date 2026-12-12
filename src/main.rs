@@ -55,11 +55,13 @@ enum Cmd {
         #[arg(long)]
         json: Option<PathBuf>,
     },
-    /// Correctness gate: drive a step-pipe engine (`generate --serve-steps`) teacher-forced over an
-    /// onboarding oracle bundle's prompts and compare its top-1 tokens, logprobs and activations
-    /// with the oracle's reference. Passes when top-1 agreement is at least 96.5% and every other
-    /// metric is at most 1.5 times the oracle's noise floor (1/64 where the floor is zero). Exits 1
-    /// on FAIL.
+    /// Correctness gate over a step-pipe engine (`generate --serve-steps`): `--requests` prints the
+    /// request lines that drive it teacher-forced over an onboarding oracle bundle's prompts, and
+    /// `--answers` judges the transcript of its answers against the oracle's reference (top-1
+    /// tokens, logprobs and activations). Passes when top-1 agreement is at least 96.5% and every
+    /// other metric is at most 1.5 times the oracle's noise floor (1/64 where the floor is zero).
+    /// Exits 1 on FAIL. The gate never runs the engine: for example
+    /// `sparkforge gate --oracle O --requests | <engine> > answers && sparkforge gate --oracle O --answers answers`.
     Gate {
         /// The oracle's fixed-set bundle (manifest.json, floor.json, reference/ and floor/)
         #[arg(long)]
@@ -67,16 +69,15 @@ enum Cmd {
         /// Also gate the held-out bundle from the same oracle run
         #[arg(long)]
         held_out: Option<PathBuf>,
+        /// Print the request lines (fixed set, then held-out) on stdout instead of judging
+        #[arg(long, conflicts_with_all = ["answers", "json"], required_unless_present = "answers")]
+        requests: bool,
+        /// The engine's answers to those requests, one line each, as a regular file
+        #[arg(long)]
+        answers: Option<PathBuf>,
         /// Also write the report as JSON to this path
         #[arg(long)]
         json: Option<PathBuf>,
-        /// Seconds to wait for each answer (the first includes the engine's model load) before
-        /// killing the engine
-        #[arg(long, default_value_t = 600.0, value_parser = parse_answer_timeout)]
-        answer_timeout: f64,
-        /// The engine command, after `--`; it must speak the step pipe on stdin and stdout
-        #[arg(last = true, required = true)]
-        engine: Vec<String>,
     },
     /// Model-onboarding harness (the Python package in harness/): `sparkforge onboard --help`.
     /// Finds harness/ beside the binary (<exe dir>/harness, <exe dir>/../harness, or
@@ -758,26 +759,27 @@ fn onboard(args: &[String]) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
-fn parse_answer_timeout(value: &str) -> std::result::Result<f64, String> {
-    let v: f64 = value.parse().map_err(|e| format!("{e}"))?;
-    if v.is_finite() && v > 0.0 && v <= 86400.0 { Ok(v) } else { Err("must be more than 0 and at most 86400 seconds".into()) }
-}
-
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Onboard { args } => std::process::exit(onboard(&args)?),
-        Cmd::Gate { oracle, held_out, json, answer_timeout, engine } => {
+        Cmd::Gate { oracle, held_out, requests: true, .. } => {
+            sparkforge::gate::write_requests(&oracle, held_out.as_deref(), std::io::stdout().lock())?;
+        }
+        Cmd::Gate { oracle, held_out, answers, json, .. } => {
+            let answers = answers.expect("clap requires --answers without --requests");
             let dirs: Vec<&Path> = std::iter::once(oracle.as_path()).chain(held_out.as_deref()).collect();
+            let inputs: Vec<&Path> = dirs.iter().copied().chain([answers.as_path()]).collect();
             if let Some(path) = &json {
                 sparkforge::gate::refuse_inside(path, &dirs)?;
+                sparkforge::results::refuse_input(path, &inputs)?;
             }
-            let mut pipe = sparkforge::gate::Pipe::spawn(&engine, std::time::Duration::from_secs_f64(answer_timeout))?;
-            let report = sparkforge::gate::gate(&mut pipe, &oracle, held_out.as_deref())?;
-            // Before anything is printed or written, so a run whose engine failed isn't reported.
-            pipe.finish()?;
+            let mut replay = sparkforge::gate::open_transcript(&answers)?;
+            let report = sparkforge::gate::gate(&mut replay, &oracle, held_out.as_deref())?;
+            // Before anything is printed or written: surplus answers mean the transcript isn't this run's.
+            replay.finish()?;
             print!("{}", report.text());
             if let Some(path) = &json {
-                sparkforge::results::write_json(path, &dirs, &report)?;
+                sparkforge::results::write_json(path, &inputs, &report)?;
             }
             if !report.pass {
                 std::process::exit(1);

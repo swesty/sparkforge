@@ -22,9 +22,12 @@
 //! - **mean log-likelihood difference**: the absolute difference of the per-prompt mean
 //!   log-likelihoods, averaged over prompts.
 //!
-//! An engine is observed over the step pipe (`crate::serve`), the way the onboarding judge drives a
-//! candidate: a prefill of the first token, then one decode per token with its successor as
-//! `expect` and `activations` on. The pipe returns activations for decode positions only, so the
+//! An engine is observed over the step pipe (`crate::serve`): a prefill of the first token, then one
+//! decode per token with its successor as `expect` and `activations` on. No request depends on an
+//! answer, so the whole request stream is fixed by the bundle ([`requests`], [`write_requests`]).
+//! The gate judges a recorded transcript of the engine's answers ([`Replay`]) and never runs the
+//! engine itself: whoever runs it (a shell pipeline, the onboarding judge's candidate container)
+//! owns its lifetime, its deadline and its exit status. The pipe returns activations for decode positions only, so the
 //! per-layer comparison covers positions 1 to n-1. The limits are therefore taken from a floor
 //! computed here over those same positions, from the oracle's two runs, with the same code. That
 //! floor computed over every position must reproduce `floor.json`, which checks that these
@@ -51,6 +54,7 @@ pub const ORACLE_FORMAT: &str = "sparkforge-oracle/1";
 pub const FLOOR_MATCH: f64 = 1e-6;
 /// The longest answer line read from a step engine. Activations for a large model are a few MB.
 pub const ANSWER_LIMIT: u64 = 256 << 20;
+
 
 /// `floor.json`: the reference's noise floor as the oracle recorded it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -81,6 +85,8 @@ pub struct Run {
 pub struct Dump {
     pub input_ids: Vec<u32>,
     pub run: Run,
+    /// The logits' vocabulary: an engine's top-1 token must be below it.
+    pub vocab: usize,
 }
 
 /// One prompt's comparison, before pooling.
@@ -241,6 +247,11 @@ pub fn compare(dump: &Dump, other: &Run) -> Result<PromptResult> {
     let n = dump.input_ids.len();
     ensure!(other.top1.len() == n, "the engine gave {} top-1 tokens for a prompt of {n}", other.top1.len());
     ensure!(other.logprob.len() == n.saturating_sub(1), "the engine gave {} logprobs for a prompt of {n}", other.logprob.len());
+    // A token outside the vocabulary is no prediction for this model: a protocol error, not a
+    // disagreement the top-1 tolerance may absorb.
+    if let Some((t, &tok)) = other.top1.iter().enumerate().find(|(_, &tok)| tok as usize >= dump.vocab) {
+        bail!("the engine's top-1 token {tok} at position {t} is past the reference vocabulary of {}", dump.vocab);
+    }
     let (mut per_layer_error, mut per_layer_rel_rms) = (vec![], vec![]);
     if !other.hidden.is_empty() {
         ensure!(other.hidden.len() == r.hidden.len(), "the engine gave {} layer boundaries, the reference has {}", other.hidden.len(), r.hidden.len());
@@ -381,6 +392,11 @@ impl Dump {
         ensure!(lt.shape.len() == 2 && lt.shape[0] == n && lt.shape[1] > 0, "{}: logits is {:?}, not [{n}, vocab]", path.display(), lt.shape);
         let vocab = lt.shape[1];
         let logits = f32s(lt, bytes, path)?;
+        // Every row's argmax counts toward agreement, the last row's too, so a non-finite logit
+        // anywhere leaves the reference undefined rather than a row to skip.
+        if let Some(i) = logits.iter().position(|x| !x.is_finite()) {
+            bail!("{}: logit {} at position {} is {}, so the reference is unusable", path.display(), i % vocab, i / vocab, logits[i]);
+        }
         let (mut top1, mut logprob) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for t in 0..n {
             let row: Vec<f64> = logits[t * vocab..(t + 1) * vocab].iter().map(|&x| f64::from(x)).collect();
@@ -402,7 +418,7 @@ impl Dump {
         ensure!(!hidden.is_empty(), "{}: no hidden.0", path.display());
         let extra: Vec<&str> = by.keys().filter(|k| k.starts_with("hidden.") && k[7..].parse::<usize>().is_ok_and(|i| i >= hidden.len())).copied().collect();
         ensure!(extra.is_empty(), "{}: layer boundaries {extra:?} follow a missing one", path.display());
-        Ok(Self { input_ids, run: Run { top1, logprob, positions: (0..n).collect(), hidden, width } })
+        Ok(Self { input_ids, run: Run { top1, logprob, positions: (0..n).collect(), hidden, width }, vocab })
     }
 
     /// This run as another engine's, keeping the activations at `positions` only.
@@ -562,111 +578,56 @@ impl<E: StepEngine> Transport for Session<E> {
     }
 }
 
-/// A step engine in a child process: requests on its stdin, answers on its stdout, its stderr left
-/// to the caller's. Each answer must arrive within the pipe's deadline, or the engine is killed and
-/// the request fails. [`Pipe::finish`] ends it and checks its exit; dropping it closes its stdin,
-/// which ends `serve`, and kills it if it hasn't exited [`PIPE_GRACE`] later.
-pub struct Pipe {
-    child: std::process::Child,
-    stdin: Option<std::process::ChildStdin>,
-    /// Answer lines from a thread reading the engine's stdout, so a read can time out.
-    answers: std::sync::mpsc::Receiver<Result<Vec<u8>>>,
-    deadline: std::time::Duration,
+/// A recorded transcript of an engine's answers, one line each, in request order: the gate's view of
+/// an engine it doesn't run. Each line is read with a length cap, so memory stays at one answer.
+pub struct Replay<R> {
+    input: R,
+    limit: u64,
+    answered: usize,
 }
 
-/// How long a [`Pipe`]'s engine has to exit after its stdin closes.
-pub const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
-/// The default wait for each answer. The first includes the engine's model load.
-pub const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-
-impl Pipe {
-    /// Starts `command`; each answer must arrive within `deadline` of its request.
-    pub fn spawn(command: &[String], deadline: std::time::Duration) -> Result<Self> {
-        let (program, args) = command.split_first().context("no engine command")?;
-        let mut child = std::process::Command::new(program)
-            .args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .with_context(|| format!("starting {program}"))?;
-        let stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let (tx, answers) = std::sync::mpsc::channel();
-        // Ends at the engine's end of output, at a read error, or when the receiver is gone.
-        std::thread::spawn(move || loop {
-            let mut line = Vec::new();
-            let r = (&mut stdout).take(ANSWER_LIMIT + 1).read_until(b'\n', &mut line);
-            let (stop, msg) = match r {
-                Err(e) => (true, Err(anyhow::Error::from(e).context("reading the engine's answer"))),
-                Ok(_) if line.len() as u64 > ANSWER_LIMIT => (true, Err(anyhow::anyhow!("the engine's answer is longer than {ANSWER_LIMIT} bytes"))),
-                Ok(0) => (true, Ok(line)),
-                Ok(_) => (false, Ok(line)),
-            };
-            if tx.send(msg).is_err() || stop {
-                return;
-            }
-        });
-        Ok(Self { child, stdin: Some(stdin), answers, deadline })
+impl<R: BufRead> Replay<R> {
+    /// Answers from `input`, each at most `limit` bytes ([`ANSWER_LIMIT`] for real engines).
+    pub fn new(input: R, limit: u64) -> Self {
+        Self { input, limit, answered: 0 }
     }
 
-    fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-
-    /// Closes the engine's stdin and waits up to [`PIPE_GRACE`] for it to exit. Errors when it
-    /// exits unsuccessfully or has to be killed, so a run whose engine failed at shutdown isn't
-    /// reported as clean.
+    /// Errors unless nothing but whitespace follows the last answer used: a transcript with more
+    /// answers than requests came from other requests or a misbehaving engine.
     pub fn finish(mut self) -> Result<()> {
-        drop(self.stdin.take());
-        let end = std::time::Instant::now() + PIPE_GRACE;
+        let mut rest = [0u8; 4096];
         loop {
-            if let Some(status) = self.child.try_wait().context("waiting for the engine")? {
-                ensure!(status.success(), "the engine exited unsuccessfully after the last answer ({status})");
+            let n = self.input.read(&mut rest).context("reading the end of the transcript")?;
+            if n == 0 {
                 return Ok(());
             }
-            if std::time::Instant::now() >= end {
-                self.kill();
-                bail!("the engine didn't exit within {} s of its input closing, so it was killed", PIPE_GRACE.as_secs());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            ensure!(rest[..n].iter().all(|b| b.is_ascii_whitespace()), "the transcript has more than the {} answers the requests asked for", self.answered);
         }
     }
 }
 
-impl Transport for Pipe {
-    fn ask(&mut self, request: &str) -> Result<String> {
-        let stdin = self.stdin.as_mut().context("the engine's input is closed")?;
-        writeln!(stdin, "{request}").and_then(|_| stdin.flush()).context("writing a request to the engine")?;
-        let line = match self.answers.recv_timeout(self.deadline) {
-            Ok(r) => r?,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                self.kill();
-                bail!("the engine didn't answer within {} s, so it was killed", self.deadline.as_secs_f64());
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
-        };
-        if line.is_empty() {
-            let status = self.child.try_wait().ok().flatten().map_or("still running".into(), |s| s.to_string());
-            bail!("the engine closed its output without answering ({status})");
-        }
-        Ok(String::from_utf8(line).context("the engine's answer is not UTF-8")?.trim_end().to_string())
+impl<R: BufRead> Transport for Replay<R> {
+    fn ask(&mut self, _request: &str) -> Result<String> {
+        let mut line = Vec::new();
+        (&mut self.input).take(self.limit.saturating_add(1)).read_until(b'\n', &mut line).context("reading the transcript")?;
+        ensure!(line.len() as u64 <= self.limit, "answer {} of the transcript is longer than {} bytes", self.answered + 1, self.limit);
+        ensure!(!line.is_empty(), "the transcript ends after {} answers, before the requests do", self.answered);
+        self.answered += 1;
+        Ok(String::from_utf8(line).context("the transcript is not UTF-8")?.trim_end().to_string())
     }
 }
 
-impl Drop for Pipe {
-    fn drop(&mut self) {
-        drop(self.stdin.take());
-        let deadline = std::time::Instant::now() + PIPE_GRACE;
-        while std::time::Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                Err(_) => break,
-            }
-        }
-        self.kill();
-    }
+/// Opens a transcript file as [`read_regular`] opens bundle files: not through a symlink at its last
+/// component, never blocking on a FIFO, and only a regular file.
+pub fn open_transcript(path: &Path) -> Result<Replay<BufReader<std::fs::File>>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    ensure!(f.metadata()?.is_file(), "{} is not a regular file", path.display());
+    Ok(Replay::new(BufReader::new(f), ANSWER_LIMIT))
 }
 
 /// Standard base64 (with padding), as `serve::base64` writes it.
@@ -729,8 +690,8 @@ struct Step {
     hidden: Option<Vec<Vec<f32>>>,
 }
 
-fn step(t: &mut impl Transport, request: serde_json::Value, position: usize, expect: Option<u32>, boundaries: usize, width: usize) -> Result<Step> {
-    let line = t.ask(&request.to_string())?;
+fn step(t: &mut impl Transport, request: &str, position: usize, expect: Option<u32>, boundaries: usize, width: usize) -> Result<Step> {
+    let line = t.ask(request)?;
     let a: WireAnswer = serde_json::from_str(&line).with_context(|| format!("the engine's answer to {request} is not a step answer"))?;
     if let Some(e) = a.error {
         bail!("the engine refused {request}: {e}");
@@ -764,33 +725,61 @@ fn step(t: &mut impl Transport, request: serde_json::Value, position: usize, exp
 /// later one, each naming its successor as expected and every decode asking for activations.
 /// `boundaries` and `width` are the reference's, so a wrong-shaped answer is refused at once.
 pub fn observe(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize) -> Result<Run> {
-    ensure!(!ids.is_empty(), "an empty prompt");
     let n = ids.len();
     let (mut top1, mut logprob) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    let mut hidden: Vec<Vec<f32>> = vec![Vec::with_capacity((n - 1) * width); boundaries];
-    let expect = ids.get(1).copied();
-    let mut req = serde_json::json!({ "prefill": [ids[0]] });
-    if let Some(e) = expect {
-        req["expect"] = e.into();
-    }
-    let s = step(t, req, 1, expect, boundaries, width)?;
-    ensure!(s.hidden.is_none(), "the engine sent activations for a prefill");
-    top1.push(s.top1);
-    logprob.extend(s.logprob);
-    for p in 1..n {
-        let expect = ids.get(p + 1).copied();
-        let mut req = serde_json::json!({ "decode": ids[p], "activations": true });
-        if let Some(e) = expect {
-            req["expect"] = e.into();
-        }
-        let s = step(t, req, p + 1, expect, boundaries, width)?;
+    let mut hidden: Vec<Vec<f32>> = vec![Vec::with_capacity(n.saturating_sub(1) * width); boundaries];
+    for (p, request) in requests(ids)?.iter().enumerate() {
+        let s = step(t, request, p + 1, ids.get(p + 1).copied(), boundaries, width)?;
         top1.push(s.top1);
         logprob.extend(s.logprob);
-        for (h, v) in hidden.iter_mut().zip(s.hidden.context("the engine sent no activations for a decode that asked for them")?) {
-            h.extend(v);
+        match (p, s.hidden) {
+            (0, None) => {}
+            (0, Some(_)) => bail!("the engine sent activations for a prefill"),
+            (_, None) => bail!("the engine sent no activations for a decode that asked for them"),
+            (_, Some(v)) => hidden.iter_mut().zip(v).for_each(|(h, v)| h.extend(v)),
         }
     }
     Ok(Run { top1, logprob, positions: decode_positions(n), hidden, width })
+}
+
+/// The request lines that drive an engine teacher-forced over `ids`, the stream [`observe`] reads
+/// answers to: a prefill of the first token, then a decode of each later one, each naming its
+/// successor as expected and every decode asking for activations.
+pub fn requests(ids: &[u32]) -> Result<Vec<String>> {
+    ensure!(!ids.is_empty(), "an empty prompt");
+    Ok((0..ids.len())
+        .map(|p| {
+            let mut req = if p == 0 { serde_json::json!({ "prefill": [ids[0]] }) } else { serde_json::json!({ "decode": ids[p], "activations": true }) };
+            if let Some(&e) = ids.get(p + 1) {
+                req["expect"] = e.into();
+            }
+            req.to_string()
+        })
+        .collect())
+}
+
+/// Writes every request line for the fixed bundle at `fixed` and then the held-out bundle, in the
+/// order [`gate`] reads their answers. The bundles are checked first as `gate` checks them (the
+/// manifests, the run pairing, the floor runs against `floor.json`), so an engine never runs
+/// against a bundle the gate would refuse.
+pub fn write_requests(fixed: &Path, held_out: Option<&Path>, mut out: impl Write) -> Result<usize> {
+    let fixed = Bundle::open(fixed, "fixed")?;
+    let held_out = held_out.map(|d| Bundle::open(d, "held_out")).transpose()?;
+    if let Some(h) = &held_out {
+        check_pair(&fixed, h)?;
+    }
+    pipe_limits(&fixed)?;
+    let mut lines = 0;
+    for b in std::iter::once(&fixed).chain(held_out.as_ref()) {
+        for ids in b.prompts()? {
+            for r in requests(&ids)? {
+                writeln!(out, "{r}")?;
+                lines += 1;
+            }
+        }
+    }
+    out.flush()?;
+    Ok(lines)
 }
 
 /// The whole gate for one set: every prompt of `set` observed over `t` and compared with its

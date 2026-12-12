@@ -9,7 +9,7 @@ use sha2::Digest;
 use sparkforge::config::ModelSpec;
 use sparkforge::gate::{self, Bundle, Dump, Floor, Limits, Metrics, Scope, MIN_TOP1, ZERO_FLOOR_LIMIT};
 use sparkforge::reference::{decode_step, f2bf, DenseWeights, KvCache, Rng};
-use sparkforge::serve::{base64, Session, StepEngine};
+use sparkforge::serve::{base64, serve, Session, StepEngine};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -603,53 +603,6 @@ fn a_null_logprob_counts_as_an_infinite_difference() {
     assert!(!gate::judge(&m, &l3, Scope::Full).unwrap().pass);
 }
 
-#[test]
-fn an_engine_that_exits_is_an_error_not_a_hang() {
-    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), "exit 3".into()], gate::ANSWER_TIMEOUT).unwrap();
-    let e = format!("{:#}", gate::observe(&mut p, &[1, 2], 1, 2).unwrap_err());
-    assert!(e.contains("closed its output") || e.contains("writing a request"), "{e}");
-}
-
-#[test]
-fn an_engine_command_runs_the_gate_through_a_real_pipe() {
-    // `sh` replaying the answers a reference engine gives, read from a file.
-    let dir = fixed_bundle("pipe", &prompts(1, 3), "run-a", None);
-    let ids = Bundle::open(&dir, "fixed").unwrap().prompts().unwrap()[0].clone();
-    let mut s = Session::new(Engine::new(Fault::default()));
-    let mut lines = vec![];
-    let mut rec = Recorder { inner: &mut s, lines: &mut lines };
-    gate::observe(&mut rec, &ids, 3, 64).unwrap();
-    // In a directory of its own, so concurrent runs of this test never share it.
-    let answers = scratch("pipe-answers").join("answers.txt");
-    std::fs::write(&answers, lines.join("\n") + "\n").unwrap();
-    let script = format!("exec 3<{}; while read -r req; do read -r ans <&3; printf '%s\\n' \"$ans\"; done", answers.display());
-    let b = Bundle::open(&dir, "fixed").unwrap();
-    let (limits, _) = gate::pipe_limits(&b).unwrap();
-    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), script.clone()], gate::ANSWER_TIMEOUT).unwrap();
-    let (m, v) = gate::run_set(&mut p, &b, &limits).unwrap();
-    assert!(v.pass, "{m:?}");
-    p.finish().unwrap();
-    // The same answers from an engine that then exits unsuccessfully: the run is not clean.
-    let failing = format!("{script}; exit 3");
-    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), failing], gate::ANSWER_TIMEOUT).unwrap();
-    assert!(gate::run_set(&mut p, &b, &limits).unwrap().1.pass);
-    let e = format!("{:#}", p.finish().unwrap_err());
-    assert!(e.contains("exited unsuccessfully"), "{e}");
-    std::fs::remove_file(answers).unwrap();
-}
-
-struct Recorder<'a, T> {
-    inner: &'a mut T,
-    lines: &'a mut Vec<String>,
-}
-
-impl<T: gate::Transport> gate::Transport for Recorder<'_, T> {
-    fn ask(&mut self, request: &str) -> Result<String> {
-        let a = self.inner.ask(request)?;
-        self.lines.push(a.clone());
-        Ok(a)
-    }
-}
 
 #[test]
 fn a_nan_activation_fails_its_layer() {
@@ -674,19 +627,6 @@ fn a_nan_activation_fails_its_layer() {
     l.per_layer_error = vec![1.0; 3];
     let v = gate::judge(&m, &l, Scope::Full).unwrap();
     assert!(!v.pass && !v.checks.iter().find(|c| c.name == "hidden.2 error").unwrap().pass);
-}
-
-#[test]
-fn an_engine_that_stops_answering_is_killed_at_the_deadline() {
-    // Reads the request and keeps its output open without answering.
-    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), "read l; sleep 30".into()], std::time::Duration::from_millis(300)).unwrap();
-    let t = std::time::Instant::now();
-    let e = format!("{:#}", gate::observe(&mut p, &[1, 2], 1, 2).unwrap_err());
-    assert!(e.contains("didn't answer within"), "{e}");
-    assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
-    // A partial line without its newline counts as no answer too.
-    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), "read l; printf '{\"position\":1'; sleep 30".into()], std::time::Duration::from_millis(300)).unwrap();
-    assert!(format!("{:#}", gate::observe(&mut p, &[1, 2], 1, 2).unwrap_err()).contains("didn't answer within"));
 }
 
 #[test]
@@ -736,4 +676,159 @@ fn a_manifest_size_of_u64_max_is_a_validation_error() {
     std::fs::write(&m, serde_json::to_vec(&v).unwrap()).unwrap();
     let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
     assert!(e.contains("the manifest says 18446744073709551615"), "{e}");
+}
+
+#[test]
+fn a_non_finite_reference_logit_is_refused_even_in_the_last_row() {
+    let ids = [3u32, 7, 11];
+    let mut w = reference_run(&ids);
+    let last = w.logits.len() - 1;
+    w.logits[last] = f32::NAN;
+    let e = format!("{:#}", Dump::parse(Path::new("ref"), &dump_bytes(&w)).unwrap_err());
+    assert!(e.contains("logit 39 at position 2 is NaN"), "{e}");
+    w.logits[last] = f32::INFINITY;
+    assert!(Dump::parse(Path::new("ref"), &dump_bytes(&w)).is_err());
+}
+
+#[test]
+fn a_top1_token_outside_the_vocabulary_is_an_error_not_a_mismatch() {
+    // 4 prompts of 10 tokens: one wrong token in range still passes at 97.5%.
+    let p = prompts(4, 10);
+    let b_dir = fixed_bundle("vocab", &p, "run-a", None);
+    let b = Bundle::open(&b_dir, "fixed").unwrap();
+    let dumps: Vec<Dump> = p.iter().enumerate().map(|(n, ids)| b.reference(n, ids).unwrap()).collect();
+    let runs = |bad: u32| -> Vec<gate::Run> {
+        dumps.iter().enumerate().map(|(n, d)| {
+            let mut o = d.restricted(&gate::decode_positions(d.input_ids.len()));
+            if n == 1 { o.top1[4] = bad; }
+            o
+        }).collect()
+    };
+    let in_range = (dumps[1].run.top1[4] + 1) % 40;
+    let results: Vec<_> = dumps.iter().zip(runs(in_range)).map(|(d, o)| gate::compare(d, &o).unwrap()).collect();
+    assert_eq!(gate::pool(&results).unwrap().top1_agreement, 0.975);
+    let e = format!("{:#}", gate::compare(&dumps[1], &runs(u32::MAX)[1]).unwrap_err());
+    assert!(e.contains("past the reference vocabulary of 40"), "{e}");
+    assert!(gate::compare(&dumps[1], &runs(40)[1]).is_err());
+}
+
+// ---- transcripts ----
+
+/// The real flow in process: the gate's request lines, the engine's `serve` loop answering them
+/// all, then the gate judging the answers.
+fn transcript(fixed: &Path, held_out: Option<&Path>, fault: Fault) -> Vec<u8> {
+    let mut reqs = vec![];
+    gate::write_requests(fixed, held_out, &mut reqs).unwrap();
+    let mut answers = vec![];
+    serve(Engine::new(fault), reqs.as_slice(), &mut answers).unwrap();
+    answers
+}
+
+fn replay(bytes: &[u8]) -> gate::Replay<&[u8]> {
+    gate::Replay::new(bytes, gate::ANSWER_LIMIT)
+}
+
+#[test]
+fn a_transcript_of_the_engine_s_answers_is_judged_like_the_live_engine() {
+    let fixed = fixed_bundle("tx", &prompts(3, 7), "run-a", None);
+    let held = held_out_bundle("tx-held", &prompts(2, 5), "run-a");
+    let live = gate_with(Fault::default(), &fixed, Some(&held)).unwrap();
+    let t = transcript(&fixed, Some(&held), Fault::default());
+    assert_eq!(t.iter().filter(|&&b| b == b'\n').count(), 3 * 7 + 2 * 5);
+    let mut r = replay(&t);
+    let recorded = gate::gate(&mut r, &fixed, Some(&held)).unwrap();
+    r.finish().unwrap();
+    assert!(recorded.pass);
+    assert_eq!(serde_json::to_value(&recorded.sets).unwrap(), serde_json::to_value(&live.sets).unwrap());
+    // A faulty engine's transcript fails the same way.
+    let t = transcript(&fixed, None, Fault { logit_scale: 2.0, ..Fault::default() });
+    assert!(!gate::gate(&mut replay(&t), &fixed, None).unwrap().pass);
+}
+
+#[test]
+fn a_short_long_or_oversized_transcript_is_an_error() {
+    let fixed = fixed_bundle("tx-bad", &prompts(2, 4), "run-a", None);
+    let t = transcript(&fixed, None, Fault::default());
+    let cut = t[..t.len() - 1].iter().rposition(|&b| b == b'\n').unwrap() + 1;
+    let e = format!("{:#}", gate::gate(&mut replay(&t[..cut]), &fixed, None).unwrap_err());
+    assert!(e.contains("the transcript ends after 7 answers"), "{e}");
+    // One answer too many: the gate's verdict is fine, finish refuses the transcript.
+    let mut extra = t.clone();
+    extra.extend_from_slice(&t[cut..]);
+    let mut r = replay(&extra);
+    gate::gate(&mut r, &fixed, None).unwrap();
+    let e = format!("{:#}", r.finish().unwrap_err());
+    assert!(e.contains("more than the 8 answers"), "{e}");
+    // Trailing whitespace is not an answer.
+    let mut ws = t.clone();
+    ws.extend_from_slice(b"\n  \n");
+    let mut r = replay(&ws);
+    gate::gate(&mut r, &fixed, None).unwrap();
+    r.finish().unwrap();
+    // A line over the limit.
+    let longest = t.split(|&b| b == b'\n').map(|l| l.len()).max().unwrap() as u64;
+    let e = format!("{:#}", gate::gate(&mut gate::Replay::new(t.as_slice(), longest - 1), &fixed, None).unwrap_err());
+    assert!(e.contains("longer than"), "{e}");
+}
+
+#[test]
+fn requests_are_written_only_for_a_bundle_the_gate_accepts() {
+    let p = prompts(2, 5);
+    let refs: Vec<Written> = p.iter().map(|x| reference_run(x)).collect();
+    let mut f = floor_json(&refs, &refs.iter().map(rounded_differently).collect::<Vec<_>>());
+    f.mean_loglik_diff *= 2.0;
+    let dir = fixed_bundle("req-bad", &p, "run-a", Some(f));
+    let mut out = vec![];
+    assert!(gate::write_requests(&dir, None, &mut out).is_err());
+    assert!(out.is_empty());
+    let held = held_out_bundle("req-held", &prompts(1, 4), "run-b");
+    let good = fixed_bundle("req-good", &p, "run-a", None);
+    assert!(gate::write_requests(&good, Some(&held), &mut out).is_err());
+    assert!(out.is_empty());
+    assert_eq!(gate::write_requests(&good, None, &mut out).unwrap(), 10);
+    let first = String::from_utf8(out).unwrap().lines().next().unwrap().to_string();
+    assert_eq!(first, format!(r#"{{"expect":{},"prefill":[{}]}}"#, p[0][1], p[0][0]));
+}
+
+#[test]
+fn a_transcript_must_be_a_regular_file_not_a_link_or_a_fifo() {
+    let dir = scratch("tx-files");
+    let real = dir.join("answers");
+    std::fs::write(&real, b"").unwrap();
+    assert!(gate::open_transcript(&real).is_ok());
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(gate::open_transcript(&link).is_err());
+    let fifo = dir.join("fifo");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    // Opening never blocks, and a FIFO is refused.
+    let e = format!("{:#}", gate::open_transcript(&fifo).err().unwrap());
+    assert!(e.contains("not a regular file"), "{e}");
+}
+
+#[test]
+fn the_cli_writes_requests_and_judges_answers() {
+    let fixed = fixed_bundle("cli", &prompts(2, 5), "run-a", None);
+    let bin = env!("CARGO_BIN_EXE_sparkforge");
+    let out = std::process::Command::new(bin).args(["gate", "--oracle"]).arg(&fixed).arg("--requests").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut answers = vec![];
+    serve(Engine::new(Fault::default()), out.stdout.as_slice(), &mut answers).unwrap();
+    let dir = scratch("cli-out");
+    std::fs::write(dir.join("answers"), &answers).unwrap();
+    let run = |answers: &Path, json: &Path| std::process::Command::new(bin).args(["gate", "--oracle"]).arg(&fixed).arg("--answers").arg(answers).arg("--json").arg(json).output().unwrap();
+    let ok = run(&dir.join("answers"), &dir.join("report.json"));
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    assert!(String::from_utf8_lossy(&ok.stdout).contains(": PASS"));
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["pass"], true);
+    // FAIL exits 1; a report path naming the transcript is refused before anything runs.
+    let mut bad = vec![];
+    serve(Engine::new(Fault { logit_scale: 2.0, ..Fault::default() }), out.stdout.as_slice(), &mut bad).unwrap();
+    std::fs::write(dir.join("bad"), &bad).unwrap();
+    assert_eq!(run(&dir.join("bad"), &dir.join("bad.json")).status.code(), Some(1));
+    let clash = run(&dir.join("answers"), &dir.join("answers"));
+    assert!(!clash.status.success());
+    assert_eq!(std::fs::read(dir.join("answers")).unwrap(), answers);
 }
