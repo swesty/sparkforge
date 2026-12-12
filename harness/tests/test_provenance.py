@@ -269,3 +269,53 @@ def test_an_indexed_shard_with_a_dot_name_is_covered_and_one_that_is_a_directory
     (d / ".shard.bin").mkdir()
     with pytest.raises(IdentityError, match=re.escape(".shard.bin is a directory")):
         checkpoint_identity(d)
+
+
+unprivileged = pytest.mark.skipif(os.geteuid() == 0, reason="root reads past permission bits")
+
+
+@pytest.fixture
+def unreadable(tmp_path):
+    """Make paths unreadable (directories 0o111, enterable but not listable; files 0o000), restoring
+    their modes afterwards so pytest can clean up."""
+    made = []
+
+    def make(path):
+        made.append(path)
+        path.chmod(0o111 if path.is_dir() else 0o000)
+
+    yield make
+    for path in made:
+        path.chmod(0o755)
+
+
+@unprivileged
+def test_an_unindexed_directory_the_harness_cant_list_changes_nothing(tmp_path, unreadable):
+    """codex fp:e7f70a88cd4e: an unindexed directory is left out of the identity, so being unable to
+    list it doesn't stop the identity being taken."""
+    d = indexed_checkpoint(tmp_path / "c")
+    before = checkpoint_identity(d)
+    (d / "original").mkdir()
+    (d / "original" / "consolidated.safetensors").write_bytes(b"x")
+    unreadable(d / "original")
+    assert checkpoint_identity(d) == before
+
+
+@unprivileged
+@pytest.mark.parametrize("name", ["config.json", "model.safetensors.index.json", "model.safetensors"])
+def test_an_unlistable_directory_at_a_data_name_still_fails_naming_it(tmp_path, unreadable, name):
+    d = indexed_checkpoint(tmp_path / "c")
+    _break(d / name, "a directory", tmp_path)
+    unreadable(d / name)
+    with pytest.raises(IdentityError, match=re.escape(f"{d / name} is a directory")):
+        checkpoint_identity(d)
+
+
+@unprivileged
+@pytest.mark.parametrize("name", ["config.json", "model.safetensors.index.json", "model.safetensors",
+                                  "tokenizer.json"])
+def test_an_unreadable_file_still_fails_naming_it(tmp_path, unreadable, name):
+    d = indexed_checkpoint(tmp_path / "c")
+    unreadable(d / name)
+    with pytest.raises(IdentityError, match=re.escape(f"{d / name} can't be opened")):
+        checkpoint_identity(d)
