@@ -378,7 +378,7 @@ fn a_negative_or_non_finite_floor_gives_no_limits() {
 }
 
 fn metrics(top1: f64, value: f64) -> Metrics {
-    Metrics { prompts: 1, positions: 1000, per_layer_error: vec![value, value], per_layer_rel_rms: vec![0.0, 0.0], top1_agreement: top1, mean_abs_logprob_diff: value, p99_abs_logprob_diff: value, mean_loglik_diff: value }
+    Metrics { prompts: 1, positions: 1000, activation_positions: 999, logprob_samples: 999, per_layer_error: vec![value, value], per_layer_rel_rms: vec![0.0, 0.0], top1_agreement: top1, mean_abs_logprob_diff: value, p99_abs_logprob_diff: value, mean_loglik_diff: value }
 }
 
 #[test]
@@ -605,7 +605,7 @@ fn a_null_logprob_counts_as_an_infinite_difference() {
 
 #[test]
 fn an_engine_that_exits_is_an_error_not_a_hang() {
-    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), "exit 3".into()]).unwrap();
+    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), "exit 3".into()], gate::ANSWER_TIMEOUT).unwrap();
     let e = format!("{:#}", gate::observe(&mut p, &[1, 2], 1, 2).unwrap_err());
     assert!(e.contains("closed its output") || e.contains("writing a request"), "{e}");
 }
@@ -619,14 +619,22 @@ fn an_engine_command_runs_the_gate_through_a_real_pipe() {
     let mut lines = vec![];
     let mut rec = Recorder { inner: &mut s, lines: &mut lines };
     gate::observe(&mut rec, &ids, 3, 64).unwrap();
-    let answers = dir.join("../pipe-answers.txt");
+    // In a directory of its own, so concurrent runs of this test never share it.
+    let answers = scratch("pipe-answers").join("answers.txt");
     std::fs::write(&answers, lines.join("\n") + "\n").unwrap();
     let script = format!("exec 3<{}; while read -r req; do read -r ans <&3; printf '%s\\n' \"$ans\"; done", answers.display());
-    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), script]).unwrap();
     let b = Bundle::open(&dir, "fixed").unwrap();
     let (limits, _) = gate::pipe_limits(&b).unwrap();
+    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), script.clone()], gate::ANSWER_TIMEOUT).unwrap();
     let (m, v) = gate::run_set(&mut p, &b, &limits).unwrap();
     assert!(v.pass, "{m:?}");
+    p.finish().unwrap();
+    // The same answers from an engine that then exits unsuccessfully: the run is not clean.
+    let failing = format!("{script}; exit 3");
+    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), failing], gate::ANSWER_TIMEOUT).unwrap();
+    assert!(gate::run_set(&mut p, &b, &limits).unwrap().1.pass);
+    let e = format!("{:#}", p.finish().unwrap_err());
+    assert!(e.contains("exited unsuccessfully"), "{e}");
     std::fs::remove_file(answers).unwrap();
 }
 
@@ -666,4 +674,66 @@ fn a_nan_activation_fails_its_layer() {
     l.per_layer_error = vec![1.0; 3];
     let v = gate::judge(&m, &l, Scope::Full).unwrap();
     assert!(!v.pass && !v.checks.iter().find(|c| c.name == "hidden.2 error").unwrap().pass);
+}
+
+#[test]
+fn an_engine_that_stops_answering_is_killed_at_the_deadline() {
+    // Reads the request and keeps its output open without answering.
+    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), "read l; sleep 30".into()], std::time::Duration::from_millis(300)).unwrap();
+    let t = std::time::Instant::now();
+    let e = format!("{:#}", gate::observe(&mut p, &[1, 2], 1, 2).unwrap_err());
+    assert!(e.contains("didn't answer within"), "{e}");
+    assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+    // A partial line without its newline counts as no answer too.
+    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), "read l; printf '{\"position\":1'; sleep 30".into()], std::time::Duration::from_millis(300)).unwrap();
+    assert!(format!("{:#}", gate::observe(&mut p, &[1, 2], 1, 2).unwrap_err()).contains("didn't answer within"));
+}
+
+#[test]
+fn a_set_of_one_token_prompts_is_an_error_not_a_pass() {
+    let dir = fixed_bundle("one-token", &[vec![5], vec![9]], "run-a", None);
+    let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
+    assert!(e.contains("no next-token logprobs were compared"), "{e}");
+    // Logprobs but no activations: an error for the full verdict only.
+    let mut m = metrics(1.0, 0.0);
+    m.activation_positions = 0;
+    let l = Limits::from_floor(&floor_of(0.01)).unwrap();
+    assert!(gate::judge(&m, &l, Scope::Full).is_err());
+    assert!(gate::judge(&m, &l, Scope::OutputOnly).unwrap().pass);
+}
+
+#[test]
+fn a_non_finite_floor_run_is_refused_even_where_floor_json_agrees() {
+    // An infinite activation at position 0 of the second run, which the decode-position floor never
+    // sees; floor.json records the same infinity, so only finiteness can refuse it.
+    let p = vec![vec![3u32, 7, 11]];
+    let refs: Vec<Written> = p.iter().map(|x| reference_run(x)).collect();
+    let mut others: Vec<Written> = refs.iter().map(rounded_differently).collect();
+    others[0].hidden[1][0] = 0x7f80; // bf16 +inf
+    let recorded = floor_json(&refs, &others);
+    assert!(recorded.per_layer_error[1].is_infinite());
+    let dir = scratch("inf-floor");
+    put(&dir, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "fixed": p })).unwrap());
+    put(&dir, "reference/fixed/0.safetensors", &dump_bytes(&refs[0]));
+    put(&dir, "floor/fixed/0.safetensors", &dump_bytes(&others[0]));
+    // serde_json can't write infinity, so floor.json gets a huge finite stand-in: still refused.
+    let mut f = serde_json::to_value(Floor { per_layer_error: recorded.per_layer_error.iter().map(|v| v.min(f64::MAX)).collect(), ..recorded.clone() }).unwrap();
+    f["runs"] = 2.into();
+    put(&dir, "floor.json", &serde_json::to_vec(&f).unwrap());
+    manifest(&dir, "fixed", "run-a");
+    let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
+    assert!(e.contains("per_layer_error[1]"), "{e}");
+    // And directly: infinity on both sides is not a match.
+    assert!(gate::check_floor(&recorded, &recorded).is_err());
+}
+
+#[test]
+fn a_manifest_size_of_u64_max_is_a_validation_error() {
+    let dir = fixed_bundle("huge-size", &prompts(1, 3), "run-a", None);
+    let m = dir.join("manifest.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&m).unwrap()).unwrap();
+    v["files"]["floor.json"]["bytes"] = u64::MAX.into();
+    std::fs::write(&m, serde_json::to_vec(&v).unwrap()).unwrap();
+    let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
+    assert!(e.contains("the manifest says 18446744073709551615"), "{e}");
 }

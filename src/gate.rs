@@ -88,6 +88,8 @@ pub struct Dump {
 pub struct PromptResult {
     pub per_layer_error: Vec<f64>,
     pub per_layer_rel_rms: Vec<f64>,
+    /// Positions the per-layer comparison covered.
+    pub activation_positions: usize,
     pub top1_match: Vec<bool>,
     pub abs_logprob_diff: Vec<f64>,
     pub loglik_ref: f64,
@@ -100,6 +102,10 @@ pub struct Metrics {
     pub prompts: usize,
     /// Positions whose top-1 was compared.
     pub positions: usize,
+    /// Positions whose activations were compared.
+    pub activation_positions: usize,
+    /// Next-token logprobs compared.
+    pub logprob_samples: usize,
     pub per_layer_error: Vec<f64>,
     /// For information only; no limit applies.
     pub per_layer_rel_rms: Vec<f64>,
@@ -262,7 +268,8 @@ pub fn compare(dump: &Dump, other: &Run) -> Result<PromptResult> {
     let ref_lp: Vec<f64> = r.logprob.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
     let other_lp: Vec<f64> = other.logprob.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
     let abs_logprob_diff = other_lp.iter().zip(&ref_lp).map(|(a, b)| (a - b).abs()).collect();
-    Ok(PromptResult { per_layer_error, per_layer_rel_rms, top1_match, abs_logprob_diff, loglik_ref: mean(&ref_lp), loglik_other: mean(&other_lp) })
+    let activation_positions = if other.hidden.is_empty() { 0 } else { other.positions.len() };
+    Ok(PromptResult { per_layer_error, per_layer_rel_rms, activation_positions, top1_match, abs_logprob_diff, loglik_ref: mean(&ref_lp), loglik_other: mean(&other_lp) })
 }
 
 /// Pools prompts as `floor.floor` does: the worst prompt's per-layer error, top-1 agreement and
@@ -281,6 +288,8 @@ pub fn pool(results: &[PromptResult]) -> Result<Metrics> {
     Ok(Metrics {
         prompts: results.len(),
         positions: matches.len(),
+        activation_positions: results.iter().map(|r| r.activation_positions).sum(),
+        logprob_samples: diffs.len(),
         per_layer_error,
         per_layer_rel_rms,
         top1_agreement: if matches.is_empty() { 1.0 } else { matches.iter().filter(|&&m| m).count() as f64 / matches.len() as f64 },
@@ -301,8 +310,13 @@ pub fn as_floor(m: &Metrics) -> Floor {
     }
 }
 
-/// PASS or FAIL for each metric. A NaN value fails every check.
+/// PASS or FAIL for each metric. A NaN value fails every check. A metric with no samples behind it
+/// is an error, not a pass: a set of one-token prompts compares no logprobs and no activations.
 pub fn judge(m: &Metrics, l: &Limits, scope: Scope) -> Result<Verdict> {
+    ensure!(m.logprob_samples > 0, "no next-token logprobs were compared (every prompt is one token long), so the set can't be judged");
+    if scope == Scope::Full {
+        ensure!(m.activation_positions > 0, "no activations were compared (every prompt is one token long), so the set can't be judged");
+    }
     let mut checks = vec![];
     let mut at_most = |name: String, value: f64, limit: f64| checks.push(Check { name, value, limit, at_least: false, pass: value <= limit });
     if scope == Scope::Full {
@@ -439,7 +453,8 @@ fn read_regular(path: &Path, cap: u64) -> Result<Vec<u8>> {
     ensure!(meta.is_file(), "{} is not a regular file", path.display());
     ensure!(meta.len() <= cap, "{} is {} bytes, more than the {cap} expected", path.display(), meta.len());
     let mut buf = Vec::with_capacity(meta.len() as usize);
-    f.take(cap + 1).read_to_end(&mut buf)?;
+    // `cap` comes from the manifest, so it may be u64::MAX: one more must not overflow.
+    f.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
     ensure!(buf.len() as u64 <= cap, "{} grew past {cap} bytes while it was read", path.display());
     Ok(buf)
 }
@@ -502,7 +517,8 @@ impl Bundle {
 
 /// The floor over every position must reproduce `floor.json`, figure for figure.
 pub fn check_floor(recorded: &Floor, recomputed: &Floor) -> Result<()> {
-    let close = |a: f64, b: f64| (a - b).abs() <= FLOOR_MATCH * a.abs().max(b.abs()) || a == b;
+    // Both finite first: `inf <= inf` would otherwise accept a corrupt floor run.
+    let close = |a: f64, b: f64| a.is_finite() && b.is_finite() && (a - b).abs() <= FLOOR_MATCH * a.abs().max(b.abs());
     ensure!(recorded.per_layer_error.len() == recomputed.per_layer_error.len(), "floor.json has {} layer boundaries, the floor runs {}", recorded.per_layer_error.len(), recomputed.per_layer_error.len());
     let mut pairs: Vec<(String, f64, f64)> = recorded.per_layer_error.iter().zip(&recomputed.per_layer_error).enumerate().map(|(i, (&a, &b))| (format!("per_layer_error[{i}]"), a, b)).collect();
     pairs.extend([
@@ -547,19 +563,25 @@ impl<E: StepEngine> Transport for Session<E> {
 }
 
 /// A step engine in a child process: requests on its stdin, answers on its stdout, its stderr left
-/// to the caller's. When dropped, its stdin is closed, which ends `serve`, and it is killed if it
-/// hasn't exited [`PIPE_GRACE`] later.
+/// to the caller's. Each answer must arrive within the pipe's deadline, or the engine is killed and
+/// the request fails. [`Pipe::finish`] ends it and checks its exit; dropping it closes its stdin,
+/// which ends `serve`, and kills it if it hasn't exited [`PIPE_GRACE`] later.
 pub struct Pipe {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
-    stdout: BufReader<std::process::ChildStdout>,
+    /// Answer lines from a thread reading the engine's stdout, so a read can time out.
+    answers: std::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    deadline: std::time::Duration,
 }
 
-/// How long a dropped [`Pipe`]'s engine has to exit after its stdin closes.
-pub const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a [`Pipe`]'s engine has to exit after its stdin closes.
+pub const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+/// The default wait for each answer. The first includes the engine's model load.
+pub const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 impl Pipe {
-    pub fn spawn(command: &[String]) -> Result<Self> {
+    /// Starts `command`; each answer must arrive within `deadline` of its request.
+    pub fn spawn(command: &[String], deadline: std::time::Duration) -> Result<Self> {
         let (program, args) = command.split_first().context("no engine command")?;
         let mut child = std::process::Command::new(program)
             .args(args)
@@ -568,8 +590,47 @@ impl Pipe {
             .spawn()
             .with_context(|| format!("starting {program}"))?;
         let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        Ok(Self { child, stdin: Some(stdin), stdout })
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (tx, answers) = std::sync::mpsc::channel();
+        // Ends at the engine's end of output, at a read error, or when the receiver is gone.
+        std::thread::spawn(move || loop {
+            let mut line = Vec::new();
+            let r = (&mut stdout).take(ANSWER_LIMIT + 1).read_until(b'\n', &mut line);
+            let (stop, msg) = match r {
+                Err(e) => (true, Err(anyhow::Error::from(e).context("reading the engine's answer"))),
+                Ok(_) if line.len() as u64 > ANSWER_LIMIT => (true, Err(anyhow::anyhow!("the engine's answer is longer than {ANSWER_LIMIT} bytes"))),
+                Ok(0) => (true, Ok(line)),
+                Ok(_) => (false, Ok(line)),
+            };
+            if tx.send(msg).is_err() || stop {
+                return;
+            }
+        });
+        Ok(Self { child, stdin: Some(stdin), answers, deadline })
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Closes the engine's stdin and waits up to [`PIPE_GRACE`] for it to exit. Errors when it
+    /// exits unsuccessfully or has to be killed, so a run whose engine failed at shutdown isn't
+    /// reported as clean.
+    pub fn finish(mut self) -> Result<()> {
+        drop(self.stdin.take());
+        let end = std::time::Instant::now() + PIPE_GRACE;
+        loop {
+            if let Some(status) = self.child.try_wait().context("waiting for the engine")? {
+                ensure!(status.success(), "the engine exited unsuccessfully after the last answer ({status})");
+                return Ok(());
+            }
+            if std::time::Instant::now() >= end {
+                self.kill();
+                bail!("the engine didn't exit within {} s of its input closing, so it was killed", PIPE_GRACE.as_secs());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
 
@@ -577,9 +638,14 @@ impl Transport for Pipe {
     fn ask(&mut self, request: &str) -> Result<String> {
         let stdin = self.stdin.as_mut().context("the engine's input is closed")?;
         writeln!(stdin, "{request}").and_then(|_| stdin.flush()).context("writing a request to the engine")?;
-        let mut line = Vec::new();
-        (&mut self.stdout).take(ANSWER_LIMIT + 1).read_until(b'\n', &mut line).context("reading the engine's answer")?;
-        ensure!(line.len() as u64 <= ANSWER_LIMIT, "the engine's answer is longer than {ANSWER_LIMIT} bytes");
+        let line = match self.answers.recv_timeout(self.deadline) {
+            Ok(r) => r?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.kill();
+                bail!("the engine didn't answer within {} s, so it was killed", self.deadline.as_secs_f64());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+        };
         if line.is_empty() {
             let status = self.child.try_wait().ok().flatten().map_or("still running".into(), |s| s.to_string());
             bail!("the engine closed its output without answering ({status})");
@@ -599,8 +665,7 @@ impl Drop for Pipe {
                 Err(_) => break,
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill();
     }
 }
 

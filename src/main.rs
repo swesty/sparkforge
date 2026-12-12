@@ -70,6 +70,10 @@ enum Cmd {
         /// Also write the report as JSON to this path
         #[arg(long)]
         json: Option<PathBuf>,
+        /// Seconds to wait for each answer (the first includes the engine's model load) before
+        /// killing the engine
+        #[arg(long, default_value_t = 600.0, value_parser = parse_answer_timeout)]
+        answer_timeout: f64,
         /// The engine command, after `--`; it must speak the step pipe on stdin and stdout
         #[arg(last = true, required = true)]
         engine: Vec<String>,
@@ -754,17 +758,23 @@ fn onboard(args: &[String]) -> Result<i32> {
     Ok(status.code().unwrap_or(1))
 }
 
+fn parse_answer_timeout(value: &str) -> std::result::Result<f64, String> {
+    let v: f64 = value.parse().map_err(|e| format!("{e}"))?;
+    if v.is_finite() && v > 0.0 && v <= 86400.0 { Ok(v) } else { Err("must be more than 0 and at most 86400 seconds".into()) }
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Onboard { args } => std::process::exit(onboard(&args)?),
-        Cmd::Gate { oracle, held_out, json, engine } => {
+        Cmd::Gate { oracle, held_out, json, answer_timeout, engine } => {
             let dirs: Vec<&Path> = std::iter::once(oracle.as_path()).chain(held_out.as_deref()).collect();
             if let Some(path) = &json {
                 sparkforge::gate::refuse_inside(path, &dirs)?;
             }
-            let mut pipe = sparkforge::gate::Pipe::spawn(&engine)?;
+            let mut pipe = sparkforge::gate::Pipe::spawn(&engine, std::time::Duration::from_secs_f64(answer_timeout))?;
             let report = sparkforge::gate::gate(&mut pipe, &oracle, held_out.as_deref())?;
-            drop(pipe);
+            // Before anything is printed or written, so a run whose engine failed isn't reported.
+            pipe.finish()?;
             print!("{}", report.text());
             if let Some(path) = &json {
                 sparkforge::results::write_json(path, &dirs, &report)?;

@@ -118,7 +118,9 @@ teacher-forced over an onboarding oracle bundle's prompts: a prefill of each pro
 decode per token with activations. It compares the engine's top-1 tokens, next-token logprobs and the residual
 stream at every layer boundary with the oracle's reference. It passes when top-1 agreement is at least 96.5% and
 every other metric (per-layer error, mean and p99 absolute logprob difference, mean log-likelihood difference)
-is at most 1.5 times the reference's noise floor, or 1/64 where that floor is zero. It exits 1 on FAIL. The
+is at most 1.5 times the reference's noise floor, or 1/64 where that floor is zero. It exits 1 on FAIL, and with an error when the engine
+misses an answer's deadline (`--answer-timeout`, 600 s by default, the first answer including the model load) or
+exits unsuccessfully after its last answer. The
 metrics are `harness/src/sparkforge_harness/floor.py`'s. Because the pipe returns activations only for decode
 positions, the limits come from a floor recomputed from the oracle's two reference runs over those same
 positions. The gate first checks that the same computation over every position reproduces `floor.json`. Every
