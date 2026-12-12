@@ -120,6 +120,9 @@ class RoleConfig:
             raise ConfigError(f"default output cap {self.default_max_tokens} must be at least 1")
 
 
+MIN_KEY_LEN = 16  # long enough that redacting the key can't touch a protocol's own words
+
+
 @dataclass(frozen=True)
 class ProxyConfig:
     endpoint: str  # the OpenAI-compatible base URL, e.g. https://api.example.com/v1
@@ -139,6 +142,11 @@ class ProxyConfig:
             # escapes these characters, so redacting the key's bytes from a reply removes every copy.
             raise ConfigError("the API key holds a character other than letters, digits, '.', '_', '~' or '-' "
                               "(a trailing newline from a key file?)")
+        if 0 < len(self.api_key) < MIN_KEY_LEN:
+            # Redaction replaces the key wherever it appears; a short one could match a stream's own
+            # framing ("data") and break every reply.
+            raise ConfigError(f"the API key is shorter than {MIN_KEY_LEN} characters; give the endpoint's real key "
+                              f"(or none, for an endpoint that takes none)")
         if self.endpoint.startswith("http://") and self.api_key and not _loopback(self.endpoint):
             raise ConfigError(f"endpoint {self.endpoint!r} would get the key in cleartext; use https "
                               f"(plain http is allowed only on loopback)")
@@ -648,7 +656,7 @@ class Proxy:
                     u = self._usage_from_json(payload)
                     if u is not None:
                         last.append(u)
-                    reply = (e.code, e.headers.get("Content-Type", "application/json"), self._redact_bytes(payload))
+                    reply = (e.code, self._redact(e.headers.get("Content-Type", "application/json")), self._redact_bytes(payload))
             else:
                 with resp:
                     ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -681,7 +689,7 @@ class Proxy:
                         u = self._usage_from_json(payload)
                         if u is not None:
                             last.append(u)
-                        reply = (resp.status, resp.headers.get("Content-Type", "application/json"),
+                        reply = (resp.status, self._redact(resp.headers.get("Content-Type", "application/json")),
                                  self._redact_bytes(payload))
         except (OSError, ValueError, http_client_errors()) as e:
             rec["error"] = self._redact(f"{type(e).__name__}: {e}")
@@ -819,7 +827,20 @@ class _UnixServer(ThreadingHTTPServer):
 
     def server_bind(self):
         self.socket.bind(self.server_address)
+        st = os.stat(self.server_address, follow_symlinks=False)
+        self._bound = (st.st_dev, st.st_ino)
         self.server_name, self.server_port = "proxy", 0
+
+    def server_close(self):
+        """Closes the listener and removes its socket file (only if the path still names it), so the
+        next run can listen at the same path."""
+        super().server_close()
+        try:
+            st = os.stat(self.server_address, follow_symlinks=False)
+            if (st.st_dev, st.st_ino) == getattr(self, "_bound", None):
+                os.unlink(self.server_address)
+        except OSError:
+            pass
 
     def get_request(self):
         conn, _ = self.socket.accept()
@@ -828,7 +849,8 @@ class _UnixServer(ThreadingHTTPServer):
 
 def serve(proxy: Proxy, *, host: str = "127.0.0.1", port: int = 0, unix_socket: Path | None = None) -> ThreadingHTTPServer:
     """Starts the proxy on a TCP port (default: a free one on loopback) or a Unix socket, in a daemon
-    thread, and returns the server (`server_address`, `shutdown()`)."""
+    thread, and returns the server (`server_address`, `shutdown()`, then `server_close()`, which
+    also removes the Unix socket file)."""
     handler = type("Handler", (_Handler,), {"proxy": proxy})
     if unix_socket is not None:
         path = Path(unix_socket)

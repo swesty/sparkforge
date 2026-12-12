@@ -201,7 +201,8 @@ Built so far:
 
 - `proxy.py`, the budget proxy (a library; the agent loop will start it): the only route from an
   agent to a coding model. It holds the endpoint's key, and an agent's base URL is
-  `<proxy>/<role>/v1`, served on loopback TCP or a Unix socket.
+  `<proxy>/<role>/v1`, served on loopback TCP or a Unix socket (whose file `server_close()`
+  removes, so the next run can listen at the same path).
   - **What it forwards.** It sends `POST <role>/v1/chat/completions` to the endpoint as that role's
     configured model. It refuses unsent every other route, any `n` or `best_of` above 1, a
     request whose `max_tokens` and `max_completion_tokens` differ, and any content part other than
@@ -223,7 +224,8 @@ Built so far:
     endpoint broke off reaches the agent as an incomplete response. The proxy uses no proxy from
     the environment and follows no redirect, so the key goes only to the endpoint, which must be
     HTTPS unless it is on loopback. The key may hold only letters, digits, `.`, `_`, `~` and `-`
-    (characters no serializer escapes), and errors the proxy relays or records never contain it. Dollar amounts are exact fractions throughout.
+    (characters no serializer escapes) and has at least 16 of them (so taking it out can't touch a
+    stream's framing), and the errors and `Content-Type` the proxy relays or records never contain it. Dollar amounts are exact fractions throughout.
     Each run needs a ledger path that doesn't exist yet; the proxy holds it open and stops the run
     if the path stops naming that file. The roles are copied read-only at startup, and tokenizers load before the ledger is claimed. A
     model name has one configuration across roles, and only a

@@ -32,6 +32,7 @@ class Stub:
         self.progress_then_close = False            # a delta carrying interim usage, then close
         self.content_type = "text/event-stream"     # what a stream is labelled
         self.echo_key_401 = False                   # answer 401 quoting the Authorization header
+        self.error_type = "application/json"        # the Content-Type of that 401
         self.bodies: list[dict] = []
         self.headers: list[dict] = []
         self.close_next = 0      # close the connection after reading this many requests, without replying
@@ -59,7 +60,8 @@ class Stub:
                 if stub.hold is not None:
                     stub.hold.wait(10)
                 if stub.echo_key_401:
-                    return self._json(401, {"error": {"message": f"bad header: Authorization: {self.headers['Authorization']}"}})
+                    return self._json(401, {"error": {"message": f"bad header: Authorization: {self.headers['Authorization']}"}},
+                                      stub.error_type)
                 if stub.reject_field and stub.reject_field in body:
                     return self._json(400, {"error": {"message": f"unsupported parameter {stub.reject_field}"}})
                 cap = body.get("max_tokens", body.get("max_completion_tokens"))
@@ -102,10 +104,10 @@ class Stub:
                     return
                 self._json(200, {"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": usage})
 
-            def _json(self, status, obj):
+            def _json(self, status, obj, ctype="application/json"):
                 data = json.dumps(obj).encode()
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -134,7 +136,7 @@ def start(tmp_path, stub, *, m=None, roles=None, default=256, **cfg):
     m = m or model()
     roles = roles or {"implementer": px.RoleConfig(m, default)}
     cfg.setdefault("token_limit", 1000)
-    p = px.Proxy(px.ProxyConfig(endpoint=stub.url, api_key="sk-test-secret", roles=roles, **cfg), tmp_path / "proxy.jsonl")
+    p = px.Proxy(px.ProxyConfig(endpoint=stub.url, api_key="sk-test-secret-key", roles=roles, **cfg), tmp_path / "proxy.jsonl")
     server = px.serve(p)
     base = f"http://127.0.0.1:{server.server_address[1]}"
     return p, base, server
@@ -350,9 +352,9 @@ def test_other_routes_and_roles_are_refused_unsent(tmp_path, stub):
 def test_the_key_is_the_proxys_and_never_the_agents(tmp_path, stub):
     p, base, _ = start(tmp_path, stub)
     post(f"{base}/implementer/v1/chat/completions", chat(max_tokens=5), headers={"Authorization": "Bearer agent-made-up"})
-    assert stub.headers[-1]["Authorization"] == "Bearer sk-test-secret"
-    assert "sk-test-secret" not in (tmp_path / "proxy.jsonl").read_text()
-    assert "sk-test-secret" not in repr(p.config)
+    assert stub.headers[-1]["Authorization"] == "Bearer sk-test-secret-key"
+    assert "sk-test-secret-key" not in (tmp_path / "proxy.jsonl").read_text()
+    assert "sk-test-secret-key" not in repr(p.config)
 
 
 def test_a_stream_is_asked_for_usage_and_settled_from_it(tmp_path, stub):
@@ -365,7 +367,7 @@ def test_a_stream_is_asked_for_usage_and_settled_from_it(tmp_path, stub):
 
 def test_an_exact_tokenizer_count_replaces_the_estimate(tmp_path, stub):
     m = model(prompt_overhead=None, tokenizer="unused-path")
-    p = px.Proxy(px.ProxyConfig(endpoint=stub.url, api_key="k", roles={"implementer": px.RoleConfig(m, 16)},
+    p = px.Proxy(px.ProxyConfig(endpoint=stub.url, api_key=KEY, roles={"implementer": px.RoleConfig(m, 16)},
                                 token_limit=100_000),
                  tmp_path / "proxy.jsonl", counters={"coder-1": lambda body: 10**6 if any(m.get("content") for m in body.get("messages") or []) else 1})
     base = f"http://127.0.0.1:{px.serve(p).server_address[1]}"
@@ -400,7 +402,7 @@ def test_a_real_chat_template_counts_input(tmp_path):
 
 
 def test_a_unix_socket_serves_the_same_proxy(tmp_path, stub):
-    p = px.Proxy(px.ProxyConfig(endpoint=stub.url, api_key="k", roles={"implementer": px.RoleConfig(model(), 8)},
+    p = px.Proxy(px.ProxyConfig(endpoint=stub.url, api_key=KEY, roles={"implementer": px.RoleConfig(model(), 8)},
                                 token_limit=10_000), tmp_path / "proxy.jsonl")
     short = tempfile.mkdtemp(prefix="px", dir="/tmp")  # macOS caps a socket path at 104 bytes
     sock = Path(short) / "proxy.sock"
@@ -415,8 +417,23 @@ def test_a_unix_socket_serves_the_same_proxy(tmp_path, stub):
         reply += chunk
     assert reply.startswith(b"HTTP/1.1 200") and b'"usage"' in reply
     server.shutdown()
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError):  # not closed yet: a live listener is never replaced
         px.serve(p, unix_socket=sock)
+    server.server_close()
+    assert not sock.exists()
+    p2 = px.Proxy(px.ProxyConfig(endpoint=stub.url, api_key=KEY, roles={"implementer": px.RoleConfig(model(), 8)},
+                                 token_limit=10_000), tmp_path / "proxy2.jsonl")
+    server = px.serve(p2, unix_socket=sock)  # the next run listens at the same path
+    c = socket.socket(socket.AF_UNIX)
+    c.connect(str(sock))
+    c.sendall(b"POST /implementer/v1/chat/completions HTTP/1.1\r\nHost: proxy\r\nContent-Type: application/json\r\n"
+              b"Content-Length: " + str(len(data)).encode() + b"\r\nConnection: close\r\n\r\n" + data)
+    reply = b""
+    while chunk := c.recv(65536):
+        reply += chunk
+    assert reply.startswith(b"HTTP/1.1 200")
+    server.shutdown()
+    server.server_close()
     shutil.rmtree(short)
 
 
@@ -427,7 +444,7 @@ def test_a_unix_socket_serves_the_same_proxy(tmp_path, stub):
     ({"endpoint": "ftp://x"}, "not an http"),
 ])
 def test_a_config_that_cant_bound_spending_is_refused(kw, msg):
-    base = dict(endpoint="https://api.example.com/v1", api_key="k", roles={"implementer": px.RoleConfig(model(), 8)},
+    base = dict(endpoint="https://api.example.com/v1", api_key=KEY, roles={"implementer": px.RoleConfig(model(), 8)},
                 token_limit=1000)
     with pytest.raises(px.ConfigError, match=msg):
         px.ProxyConfig(**{**base, **kw})
@@ -443,6 +460,7 @@ def test_a_model_needs_a_tokenizer_or_an_allowance_and_a_known_cap_field():
 # -- review cycle 1 ----------------------------------------------------------------------------------
 
 URL = "/implementer/v1/chat/completions"
+KEY = "sk-test-key-000000"
 
 
 def test_an_open_reservation_doesnt_stop_a_run_that_still_has_budget(tmp_path):
@@ -531,7 +549,7 @@ def test_a_redirect_is_not_followed_and_the_key_stays_with_the_endpoint(tmp_path
     s, body = post(base + URL, chat(max_tokens=10))
     assert s == 502 and b"redirected (302)" in body
     assert b"127.0.0.1:" + str(other.server.server_address[1]).encode() not in body  # the agent isn't told where
-    assert redirecting.seen == [("POST", "Bearer sk-test-secret")]
+    assert redirecting.seen == [("POST", "Bearer sk-test-secret-key")]
     assert other.seen == []
     assert p.records[-1]["outcome"] == "unreconciled"
     for r in (other, redirecting):
@@ -590,7 +608,7 @@ def test_a_request_being_counted_when_the_run_stops_is_never_sent(tmp_path, stub
         return 1  # every body is billed above this, so the first settled request stops the run
 
     m = model(prompt_overhead=None, tokenizer="unused")
-    p = px.Proxy(px.ProxyConfig(endpoint=stub.url, api_key="k", roles={"implementer": px.RoleConfig(m, 16)},
+    p = px.Proxy(px.ProxyConfig(endpoint=stub.url, api_key=KEY, roles={"implementer": px.RoleConfig(m, 16)},
                                 token_limit=100_000), tmp_path / "proxy.jsonl", counters={"coder-1": count})
     base = f"http://127.0.0.1:{px.serve(p).server_address[1]}"
     slow: list = []
@@ -716,7 +734,7 @@ def test_an_environment_proxy_never_sees_the_request(tmp_path, monkeypatch):
     for k in ("no_proxy", "NO_PROXY"):
         monkeypatch.delenv(k, raising=False)
     m = model()
-    p = px.Proxy(px.ProxyConfig(endpoint="https://coding.invalid/v1", api_key="sk-test-secret",
+    p = px.Proxy(px.ProxyConfig(endpoint="https://coding.invalid/v1", api_key="sk-test-secret-key",
                                 roles={"implementer": px.RoleConfig(m, 16)}, token_limit=10_000, timeout_s=5),
                  tmp_path / "proxy.jsonl")
     base = f"http://127.0.0.1:{px.serve(p).server_address[1]}"
@@ -746,13 +764,13 @@ def test_a_stream_the_endpoint_breaks_off_reaches_the_agent_as_incomplete(tmp_pa
 
 
 @pytest.mark.parametrize("endpoint, key, ok", [
-    ("http://coding.example.com/v1", "k", False),
-    ("http://10.0.0.5:8000/v1", "k", False),
+    ("http://coding.example.com/v1", "sk-test-key-000000", False),
+    ("http://10.0.0.5:8000/v1", "sk-test-key-000000", False),
     ("http://coding.example.com/v1", "", True),
-    ("http://127.0.0.1:8000/v1", "k", True),
-    ("http://localhost:8000/v1", "k", True),
-    ("http://[::1]:8000/v1", "k", True),
-    ("https://coding.example.com/v1", "k", True),
+    ("http://127.0.0.1:8000/v1", "sk-test-key-000000", True),
+    ("http://localhost:8000/v1", "sk-test-key-000000", True),
+    ("http://[::1]:8000/v1", "sk-test-key-000000", True),
+    ("https://coding.example.com/v1", "sk-test-key-000000", True),
 ])
 def test_a_key_goes_over_plain_http_only_on_loopback(endpoint, key, ok):
     make = lambda: px.ProxyConfig(endpoint=endpoint, api_key=key, roles={"implementer": px.RoleConfig(model(), 8)},
@@ -911,7 +929,7 @@ def test_an_endpoint_reply_echoing_the_key_reaches_the_agent_without_it(tmp_path
     stub.echo_key_401 = True
     p, base, _ = start(tmp_path, stub, token_limit=10_000)
     s, body = post(base + URL, chat(max_tokens=10))
-    assert s == 401 and b"Authorization: Bearer <key>" in body and b"sk-test-secret" not in body
+    assert s == 401 and b"Authorization: Bearer <key>" in body and b"sk-test-secret-key" not in body
     stub.server.shutdown()
 
 
@@ -935,9 +953,9 @@ def test_a_ledger_moved_away_mid_run_stops_it(tmp_path, stub, how):
 def test_one_model_name_with_two_configurations_is_refused():
     a, b = model(prompt_overhead=0), model(prompt_overhead=128)
     with pytest.raises(px.ConfigError, match="configure model coder-1 two different ways"):
-        px.ProxyConfig(endpoint="https://api.example.com/v1", api_key="k", token_limit=1000,
+        px.ProxyConfig(endpoint="https://api.example.com/v1", api_key=KEY, token_limit=1000,
                        roles={"planner": px.RoleConfig(a, 8), "implementer": px.RoleConfig(b, 8)})
-    px.ProxyConfig(endpoint="https://api.example.com/v1", api_key="k", token_limit=1000,
+    px.ProxyConfig(endpoint="https://api.example.com/v1", api_key=KEY, token_limit=1000,
                    roles={"planner": px.RoleConfig(a, 8), "implementer": px.RoleConfig(model(prompt_overhead=0), 16)})
 
 
@@ -970,7 +988,7 @@ def test_a_key_a_serializer_could_escape_is_refused_without_echoing_it(key):
         px.ProxyConfig(endpoint="https://api.example.com/v1", api_key=key,
                        roles={"implementer": px.RoleConfig(model(), 8)}, token_limit=1000)
     assert key not in str(e.value)
-    px.ProxyConfig(endpoint="https://api.example.com/v1", api_key="sk-proj_A.b~9-Z",
+    px.ProxyConfig(endpoint="https://api.example.com/v1", api_key="sk-test_key.with~every-char",
                    roles={"implementer": px.RoleConfig(model(), 8)}, token_limit=1000)
 
 
@@ -986,7 +1004,7 @@ def test_a_role_added_to_the_callers_dict_after_startup_is_never_served(tmp_path
 
 
 def test_a_tokenizer_that_fails_to_load_leaves_no_ledger_to_block_the_retry(tmp_path, monkeypatch):
-    cfg = px.ProxyConfig(endpoint="https://api.example.com/v1", api_key="k", token_limit=1000,
+    cfg = px.ProxyConfig(endpoint="https://api.example.com/v1", api_key=KEY, token_limit=1000,
                          roles={"implementer": px.RoleConfig(model(tokenizer=str(tmp_path / "tok")), 8)})
     ledger = tmp_path / "proxy.jsonl"
 
@@ -1001,3 +1019,40 @@ def test_a_tokenizer_that_fails_to_load_leaves_no_ledger_to_block_the_retry(tmp_
     assert ledger.exists()
     with pytest.raises(px.ConfigError, match="already exists"):
         px.Proxy(cfg, ledger)
+
+
+def test_a_short_key_is_refused_so_redaction_cant_break_a_stream():
+    for key in ("data", "DONE", "sk-short-15char"):
+        with pytest.raises(px.ConfigError, match="shorter than 16") as e:
+            px.ProxyConfig(endpoint="https://api.example.com/v1", api_key=key,
+                           roles={"implementer": px.RoleConfig(model(), 8)}, token_limit=1000)
+        assert key not in str(e.value)
+
+
+def test_an_error_header_quoting_the_key_reaches_the_agent_without_it(tmp_path):
+    stub = Stub()
+    stub.echo_key_401 = True
+    stub.error_type = "application/json; diagnostic=sk-test-secret-key"
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+    req = urllib.request.Request(base + URL, data=json.dumps(chat(max_tokens=10)).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=30)
+    assert e.value.code == 401
+    assert "sk-test-secret-key" not in e.value.headers.get("Content-Type") and "<key>" in e.value.headers.get("Content-Type")
+    assert b"sk-test-secret-key" not in e.value.read()
+    stub.server.shutdown()
+
+
+def test_closing_leaves_a_file_that_took_the_sockets_path(tmp_path, stub):
+    p = px.Proxy(px.ProxyConfig(endpoint=stub.url, api_key=KEY, roles={"implementer": px.RoleConfig(model(), 8)},
+                                token_limit=10_000), tmp_path / "proxy.jsonl")
+    short = tempfile.mkdtemp(prefix="px", dir="/tmp")
+    sock = Path(short) / "proxy.sock"
+    server = px.serve(p, unix_socket=sock)
+    server.shutdown()
+    sock.unlink()
+    sock.write_text("someone else's")
+    server.server_close()
+    assert sock.read_text() == "someone else's"
+    shutil.rmtree(short)
