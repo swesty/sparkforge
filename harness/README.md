@@ -217,7 +217,8 @@ Built so far:
     device, a directory that can't be listed, or a file with another hard link is refused. These
     checks catch mistakes; the caller is what keeps held-out files and credentials out, by
     materialising each source itself (the workspace from the incumbent commit, not a copy of a
-    working tree).
+    working tree). The Docker daemon must be this host's, since the checks read the launcher's view
+    of each source and the daemon binds its own.
   - **Output and cleanup.** `timeout_s` bounds the whole launch, setup included. `run` keeps the
     last 8 MiB of each of the agent's output streams and counts the rest. It checks and starts the container by the ID `docker create` returned, labels
     it with a fresh nonce, and afterwards removes it by that ID first and then by name and nonce,

@@ -797,3 +797,48 @@ def test_a_docker_transport_error_never_counts_as_removed(layout):
     fake.chmod(0o755)
     left = sb.remove("sparkforge-agent-test-x", "n1", "ab" * 32, docker=str(fake), attempts=1)
     assert left == [f"{'ab' * 32} (docker inspect failed)"]
+
+
+# -- review cycle 6 (the last after the reset) -------------------------------------------------------
+
+def test_a_failed_create_naming_another_container_never_removes_it(layout):
+    other = "cd" * 32
+    fake, log = _fake_docker(layout, "echo started")
+    fake.write_text(fake.read_text().replace(f"create) echo {'ab' * 32} ;;",
+                                             f'create) echo {other}; echo "Conflict. The name is already in use" >&2; exit 1 ;;')
+                    .replace('ps) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;', "ps) ;;"))
+    with pytest.raises(sb.SandboxError, match="Conflict"):
+        sb.run(spec(layout), ["x"], timeout_s=60, docker=str(fake))
+    calls = log.read_text().splitlines()
+    assert not [line for line in calls if other in line and not line.startswith("create")], calls
+    assert not [line for line in calls if line.startswith("start ")]
+
+
+def test_one_large_directory_stops_at_the_deadline_mid_listing(layout, monkeypatch):
+    for i in range(30):
+        (layout["workspace"] / f"f{i}").write_text("x")
+    real = os.scandir
+
+    class Slow:
+        def __init__(self, p):
+            self.it = real(p)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.it.close()
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            time.sleep(0.1)
+            return next(self.it)
+    fake, log = _fake_docker(layout, "echo started")
+    t0 = time.monotonic()
+    with monkeypatch.context() as m, pytest.raises(subprocess.TimeoutExpired):
+        m.setattr(sb.os, "scandir", Slow)
+        sb.run(spec(layout), ["x"], timeout_s=1, docker=str(fake))
+    assert time.monotonic() - t0 < 1.9
+    assert not log.exists() or "create" not in log.read_text()

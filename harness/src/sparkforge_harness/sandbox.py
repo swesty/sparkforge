@@ -30,7 +30,8 @@ starts it attached and removes it:
   **The caller's contract:** it materialises every source itself, from what it means the agent to
   see (the workspace from the incumbent commit, not a copy of a working tree, so no untracked file
   such as an `.env` comes along), so no held-out file or credential is in one. The checks below
-  catch mistakes in that; they can't prove a source clean. Each source must be an existing
+  catch mistakes in that; they can't prove a source clean. The Docker daemon must be this host's,
+  since the checks read the launcher's view of each source and the daemon binds its own. Each source must be an existing
   directory, none may contain another, and none may overlap a judge-only directory the caller
   names (the oracle's `--judge-out`, the judge's state and results). Each is bound non-recursively (`bind-recursive=disabled`), so a host
   mount that sits inside a source directory is not carried in; since such a bind shows what the
@@ -189,23 +190,40 @@ def _walk(what: str, d: Path, deadline: float | None = None):
     """Yields (path, lstat) for every entry under the directory `d`, not following symlinks.
     Raises if any directory can't be listed (what it holds can't be checked), and
     `subprocess.TimeoutExpired` once the monotonic `deadline` has passed."""
-    stack = [d]
-    while stack:
+    def check_deadline() -> None:
         if deadline is not None and time.monotonic() > deadline:
             raise subprocess.TimeoutExpired([f"agent sandbox scan of the {what}"], 0)
+
+    stack = [d]
+    while stack:
+        check_deadline()
         cur = stack.pop()
         try:
-            entries = list(os.scandir(cur))
+            it = os.scandir(cur)
         except OSError as e:
             raise SandboxError(f"agent sandbox {what}: {cur} can't be listed ({e.strerror}), so it can't be checked") from e
-        for e in entries:
-            try:
-                st = e.stat(follow_symlinks=False)
-            except OSError as err:
-                raise SandboxError(f"agent sandbox {what}: {e.path} can't be read ({err.strerror})") from err
-            if stat.S_ISDIR(st.st_mode):
-                stack.append(Path(e.path))
-            yield Path(e.path), st
+        with it:
+            entries = _listing(what, cur, it)
+            for e in entries:
+                check_deadline()  # per entry, so one large directory can't outlast the deadline
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError as err:
+                    raise SandboxError(f"agent sandbox {what}: {e.path} can't be read ({err.strerror})") from err
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(Path(e.path))
+                yield Path(e.path), st
+
+
+def _listing(what: str, cur, it):
+    """The entries of `it`, read one at a time; a directory that fails part-way can't be checked."""
+    while True:
+        try:
+            yield next(it)
+        except StopIteration:
+            return
+        except OSError as e:
+            raise SandboxError(f"agent sandbox {what}: {cur} can't be listed ({e.strerror}), so it can't be checked") from e
 
 
 def _scan(what: str, d: Path, deadline: float | None = None) -> None:
@@ -478,8 +496,10 @@ def run(spec: Spec, argv: list[str], timeout_s: float, docker: str = "docker", s
     try:
         c = subprocess.run([docker, *args], capture_output=True, text=True, env=env,
                            timeout=budget([docker, "create"], DOCKER_TIMEOUT_S))
-        ids = _ID.findall(c.stdout)
-        cid = ids[0] if len(ids) == 1 else None
+        # Only a create that succeeded names a container of this launch; an ID in a failed create's
+        # output may be another container's (a name conflict), and is never removed.
+        out = c.stdout.strip()
+        cid = out if c.returncode == 0 and _ID.fullmatch(out) else None
         if c.returncode != 0:
             raise SandboxError(f"docker create {spec.name} failed: {c.stderr.strip()}")
         if cid is None:
