@@ -4,7 +4,9 @@ budget proxy holds the key and enforces the spending limit" and the four proxy r
 
 An agent's base URL is `<proxy>/<role>/v1`. The proxy forwards `POST <proxy>/<role>/v1/chat/completions`
 to the endpoint as the model configured for that role, with the key only the proxy holds, and refuses
-unsent every other route and any request asking for more than one choice (`n` or `best_of` above 1).
+unsent every other route, any request asking for more than one choice (`n` or `best_of` above 1),
+and any message content part other than text (an image, audio or file part is billed by what it
+refers to, which the input estimate can't bound).
 
 Before forwarding, it reserves the request's input and output together against what is left of the
 token limit, and of the dollar limit at the configured prices:
@@ -44,9 +46,11 @@ charge. Streams are read as whole server-sent events, so usage split over severa
 counted. A stream is relayed with chunked transfer encoding and ended with its last chunk only
 after the endpoint's `[DONE]`: a stream the endpoint broke off reaches the agent as an incomplete
 response, never as a finished one. A refused request whose body was left unread is answered with
-`Connection: close`, so the rest of that body is never read as another request. The proxy appends one JSON line per request to its ledger file. It uses no proxy from the
+`Connection: close`, so the rest of that body is never read as another request. The proxy appends one JSON line per request to its ledger file, which must not exist when the proxy
+starts: each run has its own, so no earlier run's spending is silently forgotten. It uses no proxy from the
 environment and never follows a redirect, so the key goes only to the configured endpoint, which
-must be HTTPS unless it is on loopback or the key is empty.
+must be HTTPS unless it is on loopback or the key is empty. The key must be printable ASCII
+without whitespace, and no error the proxy relays or records ever contains it.
 """
 from __future__ import annotations
 
@@ -124,6 +128,10 @@ class ProxyConfig:
     def __post_init__(self):
         if not re.match(r"^https?://", self.endpoint):
             raise ConfigError(f"endpoint {self.endpoint!r} is not an http(s) URL")
+        if any(not (33 <= ord(c) <= 126) for c in self.api_key):
+            # Never echoed: a header-encoding error would otherwise quote the key back.
+            raise ConfigError("the API key holds whitespace, a control character or non-ASCII text (a trailing "
+                              "newline from a key file?); it must be printable ASCII")
         if self.endpoint.startswith("http://") and self.api_key and not _loopback(self.endpoint):
             raise ConfigError(f"endpoint {self.endpoint!r} would get the key in cleartext; use https "
                               f"(plain http is allowed only on loopback)")
@@ -350,6 +358,27 @@ def check_choices(body: dict) -> None:
             raise Refused(400, f"{f} {v!r}: the proxy forwards one choice per request")
 
 
+TEXT_PARTS = ("text", "refusal")
+
+
+def check_content(body: dict) -> None:
+    """Refuses a message content part other than text: what an image, audio or file part costs
+    depends on what it refers to, not on the bytes of the request."""
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        raise Refused(400, "the request has no `messages` list")
+    for i, m in enumerate(msgs):
+        content = m.get("content") if isinstance(m, dict) else None
+        if isinstance(content, list):
+            for part in content:
+                kind = part.get("type") if isinstance(part, dict) else None
+                if kind not in TEXT_PARTS:
+                    raise Refused(400, f"message {i} has a {kind!r} content part; the proxy forwards text only, "
+                                       f"since its input estimate can't bound what other parts are billed")
+        elif content is not None and not isinstance(content, str):
+            raise Refused(400, f"message {i}'s content is neither text nor a list of text parts")
+
+
 def usage_of(obj) -> tuple[int, int] | None:
     u = obj.get("usage") if isinstance(obj, dict) else None
     if not isinstance(u, dict):
@@ -375,6 +404,11 @@ class Proxy:
         self.config = config
         self.ledger = Path(ledger)
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.ledger.open("x").close()  # claimed for this run alone
+        except FileExistsError:
+            raise ConfigError(f"the ledger {self.ledger} already exists; each run starts with a ledger of its own, "
+                              f"so an earlier run's spending is never forgotten") from None
         self._ledger_lock = threading.Lock()
         self._ids = iter(range(1, 1 << 62))
         self.records: list[dict] = []
@@ -421,8 +455,11 @@ class Proxy:
                     os.fsync(f.fileno())
             except OSError as e:
                 reason = f"the ledger {self.ledger} can't be written ({e}), so further usage would go unrecorded"
-                print(f"budget proxy: {reason}", file=sys.stderr)
-                self.stop(reason)
+                self.stop(reason)  # first: a diagnostic that fails too must not keep the run going
+                try:
+                    print(f"budget proxy: {reason}", file=sys.stderr)
+                except Exception:  # noqa: BLE001 - stderr closed or full; the stop reason has it
+                    pass
 
     def _estimate(self, mc: ModelConfig, out: dict) -> int:
         if mc.model in self.counters:
@@ -484,6 +521,7 @@ class Proxy:
             if not isinstance(req, dict):
                 raise Refused(400, "the request body isn't a JSON object")
             check_choices(req)
+            check_content(req)
             cap = output_cap(req, role.default_max_tokens)
             self._forward(role, req, cap, base, send, stream_write, opener or self._opener.open)
         except Refused as e:
@@ -570,8 +608,8 @@ class Proxy:
                         write = stream_write(resp.status)
                         streamed = True
                         complete = False
-                        for raw, data in sse_events(resp):
-                            if data is not None and data.strip() == "[DONE]":
+                        for raw, data, ended in sse_events(resp):
+                            if data is not None and data.strip() == "[DONE]" and ended:
                                 finish()
                                 write(raw)
                                 complete = True
@@ -596,7 +634,7 @@ class Proxy:
                             last.append(u)
                         reply = (resp.status, resp.headers.get("Content-Type", "application/json"), payload)
         except (OSError, ValueError, http_client_errors()) as e:
-            rec["error"] = f"{type(e).__name__}: {e}"
+            rec["error"] = self._redact(f"{type(e).__name__}: {e}")
             if not streamed:
                 reply = (502, "application/json", json.dumps({"error": {"message": "the endpoint failed: " + rec["error"],
                                                                          "type": "budget_proxy"}}).encode())
@@ -608,6 +646,14 @@ class Proxy:
             except OSError:
                 pass  # the agent is gone; its request is settled all the same
 
+    def _redact(self, text: str) -> str:
+        """`text` with the key, and its quoted form, taken out."""
+        key = self.config.api_key
+        for form in {key, repr(key)[1:-1], repr(key.encode())[2:-1]} if key else ():
+            if form:
+                text = text.replace(form, "<key>")
+        return text
+
     @staticmethod
     def _usage_from_json(payload: bytes) -> tuple[int, int] | None:
         try:
@@ -617,11 +663,12 @@ class Proxy:
 
 
 def sse_events(resp):
-    """Yields each server-sent event of `resp` as (its raw bytes, its data): the event's `data:`
-    lines joined with newlines, or None if it has none (a comment, or `event:`/`id:` fields only).
-    An event ends at a blank line; CRLF and LF both end lines, and `data:` may be followed by one
-    optional space. An unterminated last event is yielded at the end of the stream. An event larger
-    than `MAX_BODY` raises ValueError."""
+    """Yields each server-sent event of `resp` as (its raw bytes, its data, whether it ended): the
+    data is the event's `data:` lines joined with newlines, or None if it has none (a comment, or
+    `event:`/`id:` fields only). An event ends at a blank line; CRLF and LF both end lines, and
+    `data:` may be followed by one optional space. An unterminated last event is yielded at the end
+    of the stream with `ended` False: the stream broke off inside it. An event larger than
+    `MAX_BODY` raises ValueError."""
     raw: list[bytes] = []
     data: list[str] = []
     size = 0
@@ -632,7 +679,7 @@ def sse_events(resp):
             raise ValueError(f"a server-sent event is larger than {MAX_BODY} bytes")
         text = line.rstrip(b"\r\n")
         if not text:
-            yield b"".join(raw), ("\n".join(data) if data else None)
+            yield b"".join(raw), ("\n".join(data) if data else None), True
             raw, data, size = [], [], 0
             continue
         if text.startswith(b"data:"):
@@ -641,7 +688,7 @@ def sse_events(resp):
                 v = v[1:]
             data.append(v.decode("utf-8", errors="replace"))
     if raw:
-        yield b"".join(raw), ("\n".join(data) if data else None)
+        yield b"".join(raw), ("\n".join(data) if data else None), False
 
 
 def http_client_errors():

@@ -28,6 +28,7 @@ class Stub:
         self.overbill = overbill                    # report this many completion tokens whatever the cap
         self.stall_after_usage = stall_after_usage  # seconds a stream stalls after its usage event
         self.close_before_done = False              # end a stream (cleanly) before its [DONE] event
+        self.unterminated_done = False              # send [DONE] without its blank line, then close
         self.bodies: list[dict] = []
         self.headers: list[dict] = []
         self.close_next = 0      # close the connection after reading this many requests, without replying
@@ -76,6 +77,10 @@ class Stub:
                             self.close_connection = True
                             return
                     if stub.close_before_done:
+                        self.close_connection = True
+                        return
+                    if stub.unterminated_done:
+                        self.wfile.write(b"data: [DONE]\n")
                         self.close_connection = True
                         return
                     self.wfile.write(b"data: [DONE]\n\n")
@@ -688,8 +693,8 @@ def test_usage_split_across_data_lines_is_settled(tmp_path):
 def test_sse_events_joins_data_lines_and_tolerates_crlf_and_comments():
     lines = [b": keep-alive\r\n", b"\r\n", b"event: x\n", b"data:{\"a\":\n", b"data: 1}\n", b"\n", b"data: [DONE]"]
     events = list(px.sse_events(iter(lines)))
-    assert [d for _, d in events] == [None, '{"a":\n1}', "[DONE]"]
-    assert b"".join(raw for raw, _ in events) == b"".join(lines)
+    assert [(d, ended) for _, d, ended in events] == [(None, True), ('{"a":\n1}', True), ("[DONE]", False)]
+    assert b"".join(raw for raw, _, _ in events) == b"".join(lines)
 
 
 def test_an_environment_proxy_never_sees_the_request(tmp_path, monkeypatch):
@@ -790,3 +795,79 @@ def test_a_refused_unread_body_ends_the_connection(tmp_path, stub):
     assert data.startswith(b"HTTP/1.1 413") and b"Connection: close" in data
     assert data.count(b"HTTP/1.1 ") == 1  # the rest of the body was never read as a request
     assert [r["outcome"] for r in p.records] == ["refused"]
+
+
+# -- review cycle 4 (after the reset) ----------------------------------------------------------------
+
+def test_a_key_with_a_newline_is_refused_without_echoing_it():
+    with pytest.raises(px.ConfigError, match="trailing newline") as e:
+        px.ProxyConfig(endpoint="https://api.example.com/v1", api_key="sk-secret-value\n",
+                       roles={"implementer": px.RoleConfig(model(), 8)}, token_limit=1000)
+    assert "sk-secret-value" not in str(e.value)
+
+
+def test_an_error_quoting_the_key_reaches_neither_the_agent_nor_the_ledger(tmp_path, stub):
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+    object.__setattr__(p.config, "api_key", "sk-secret-value\n")  # past the check, as a later bug might be
+    s, body = post(base + URL, chat(max_tokens=10))
+    assert s == 502 and b"Invalid header value" in body
+    assert b"sk-secret-value" not in body and b"<key>" in body
+    assert "sk-secret-value" not in (tmp_path / "proxy.jsonl").read_text()
+    assert stub.bodies == []
+
+
+@pytest.mark.parametrize("part", [
+    {"type": "image_url", "image_url": {"url": "https://example.com/big.png"}},
+    {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+    {"type": "file", "file": {"file_id": "file-1"}},
+    "loose text",
+])
+def test_a_content_part_other_than_text_is_refused_unsent(tmp_path, stub, part):
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+    body = {"model": "x", "messages": [{"role": "user", "content": [{"type": "text", "text": "look"}, part]}], "max_tokens": 10}
+    s, reply = post(base + URL, body)
+    assert s == 400 and b"forwards text only" in reply
+    assert stub.bodies == [] and p.stop_reason is None
+    body["messages"][0]["content"] = [{"type": "text", "text": "look"}]
+    assert post(base + URL, body)[0] == 200
+
+
+def test_an_existing_ledger_is_never_reused(tmp_path, stub):
+    p, base, _ = start(tmp_path, stub, token_limit=1000)
+    assert post(base + URL, chat(max_tokens=10))[0] == 200
+    with pytest.raises(px.ConfigError, match="already exists"):
+        px.Proxy(p.config, tmp_path / "proxy.jsonl")
+    (tmp_path / "empty.jsonl").write_text("")
+    with pytest.raises(px.ConfigError, match="already exists"):
+        px.Proxy(p.config, tmp_path / "empty.jsonl")
+
+
+def test_a_ledger_failure_stops_the_run_even_when_stderr_fails_too(tmp_path, stub, monkeypatch):
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+
+    class Closed:
+        def write(self, *_):
+            raise ValueError("I/O operation on closed file")
+
+        def flush(self):
+            raise ValueError("I/O operation on closed file")
+
+    def full(fd):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(px.os, "fsync", full)
+    monkeypatch.setattr(px.sys, "stderr", Closed())
+    s, body = post(base + URL, chat(max_tokens=10))
+    assert s == 200 and json.loads(body)["choices"][0]["message"]["content"] == "ok"
+    assert p.stop_reason and "No space left" in p.stop_reason
+    assert post(base + URL, chat(max_tokens=10))[0] == 429 and len(stub.bodies) == 1
+
+
+def test_a_done_marker_without_its_blank_line_is_incomplete(tmp_path):
+    import http.client
+    stub = Stub(completion=1)
+    stub.unterminated_done = True
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+    s, got = stream_until_closed(base + URL, chat(max_tokens=10, stream=True))
+    assert s == 200 and isinstance(got, http.client.IncompleteRead), got
+    assert p.records[-1]["error"] == "the endpoint's stream ended before [DONE]"
+    stub.server.shutdown()

@@ -203,8 +203,9 @@ Built so far:
   agent to a coding model. It holds the endpoint's key, and an agent's base URL is
   `<proxy>/<role>/v1`, served on loopback TCP or a Unix socket.
   - **What it forwards.** It sends `POST <role>/v1/chat/completions` to the endpoint as that role's
-    configured model. It refuses unsent every other route, any `n` or `best_of` above 1, and a
-    request whose `max_tokens` and `max_completion_tokens` differ.
+    configured model. It refuses unsent every other route, any `n` or `best_of` above 1, a
+    request whose `max_tokens` and `max_completion_tokens` differ, and any content part other than
+    text (an image, audio or file is billed by what it refers to, which no estimate bounds).
   - **Reservations.** Each request reserves its input and output cap together against the token
     limit, and against the dollar limit at the configured prices, before it is forwarded.
     - The input is counted with the model's tokenizer and chat template when one is configured.
@@ -221,7 +222,9 @@ Built so far:
     chunked, and ended with its last chunk only after the endpoint's `[DONE]`, so a stream the
     endpoint broke off reaches the agent as an incomplete response. The proxy uses no proxy from
     the environment and follows no redirect, so the key goes only to the endpoint, which must be
-    HTTPS unless it is on loopback. Dollar amounts are exact fractions throughout.
+    HTTPS unless it is on loopback. The key must be printable ASCII with no whitespace, and errors
+    the proxy relays or records never contain it. Dollar amounts are exact fractions throughout.
+    Each run needs a ledger path that doesn't exist yet.
   - **Stopping.** The run stops (`stop_reason`) when one of the conditions below holds. A request
     admitted earlier but not yet sent is then released unsent; one already sent completes.
     - what has been spent leaves no role's smallest request room within both limits at once
