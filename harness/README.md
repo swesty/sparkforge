@@ -154,10 +154,35 @@ Built so far:
     is held until the removal and the check have run); one that survives is named on stderr and
     in `speedbar.json` (`vllm.leftover_containers`), and the next measurement waits for its GPU
     process.
+  - A profile of vLLM's decode is kept when the recipe names the host's Nsight Systems installation
+    (`"nsys": "/opt/nvidia/nsight-systems/2025.3.2"`, the directory holding `bin/nsys`) and vLLM
+    measured. After the timed sequences, the harness starts vLLM once more under
+    `<nsys>/bin/nsys profile` (CUDA and NVTX traces, CUDA-graph nodes, no CPU sampling), with
+    `--profiler-config {"profiler":"cuda"}` added to the same `vllm serve` command, so nsys records
+    only between vLLM's `/start_profile` and `/stop_profile` (`--capture-range=cudaProfilerApi`) and
+    ends the server when the capture stops. That launch gets one warm-up at the first context and then
+    the first timed sequence again, inside the capture, so the report holds that sequence's prefill
+    followed by its timed steps. The launch has the same idle check, process attribution and GPU watch
+    as the timed ones; a report another GPU process overlapped is discarded. A profiled launch that
+    fails (to start, to decode, or to leave a non-empty report within 30 minutes of the capture's
+    end) is tried again, `--vllm-retries` more times. Nothing is timed under the profiler, and a
+    recipe can't turn the profiler on for the timed launches (`--profiler-config` is the harness's).
+    The report is copied to `--out` as `vllm-decode.nsys-rep` (0644, owned by the caller) and
+    `speedbar.json` names it under `profile` with its sha256, size, context and repeat. When no
+    profile is kept (no `nsys` in the recipe, no `bin/nsys` there, a GPU that didn't stay idle, every
+    profiled launch failing), `profile` holds the reason instead and the run still exits 0: the bar
+    was measured without the profiler and doesn't depend on it. With docker, the installation is
+    mounted read-only at `/opt/sparkforge-nsys` and nsys writes into a working directory under `--out`
+    (`.vllm-profile-<n>`, mounted read-write at its own path, the only writable path the harness
+    gives the container) that is removed afterwards; a recipe mount overlapping either is refused.
+    Measured on spark-5 on 2026-12-03 with Nsight Systems 2025.3.2 and the lane image's vLLM; a vLLM
+    without `--profiler-config` fails the profiled launch, which costs the profile and not the bar.
   - Output: two new directories (an existing path is refused, so nothing is ever replaced).
-    `--out` holds `speedbar.json`, which agents may read and which holds no token. `--judge-out`
+    `--out` holds `speedbar.json`, which agents may read and which holds no token, and the profile
+    when one was kept. `--judge-out`
     (owner-only) holds `timed.json`, vLLM's logs and `speedbar-diagnostics.json`, and its last write is
-    `manifest.json` with the sha256 of each of them and of `speedbar.json`. `speedbar.json` is
+    `manifest.json` with the sha256 of each of them, of `speedbar.json` and of the profile (which
+    `oracle --timed` checks like the summary). `speedbar.json` is
     written under a temporary name in `--out`, the judge directory is sealed over those bytes, and
     only then is the file renamed into place, so a public `speedbar.json` always has a sealed judge
     directory behind it; a failed write or seal leaves no `speedbar.json`, and if the final rename

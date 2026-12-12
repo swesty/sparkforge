@@ -15,8 +15,10 @@ it needs, never how the harness talks to it:
       "env": {"NAME": "value"},           environment for vLLM (and the registry read)
       "mounts": ["/host/dir:/container/dir[:ro]"],   (docker) further volumes, docker -v syntax; none
                                           may cover, sit inside or replace the checkpoint mount
-      "docker_args": ["--ipc", "host"]    (docker) further `docker run` options, only those in
+      "docker_args": ["--ipc", "host"],   (docker) further `docker run` options, only those in
                                           `DOCKER_ARGS` (--ipc, --ulimit, --shm-size, --privileged)
+      "nsys": "/opt/nvidia/nsight-systems/2025.3.2"   the host's Nsight Systems installation (the
+                                          directory holding bin/nsys); without it no profile is kept
     }
 
 The harness owns everything that decides what it measures and how it reaches the server, and a
@@ -30,6 +32,15 @@ the "greedy" decode depend on a file outside the checkpoint identity. With
 docker the harness runs `docker run --rm --name <launch name> --network host --gpus all` itself,
 mounts the checkpoint read-only at the same path (with the directory its symlinks point into, so a
 Hugging Face cache snapshot resolves), and stops the container with `docker stop`.
+
+With `nsys`, the speed bar starts vLLM once more under the profiler to keep a profile of its decode
+(spec "vLLM profile kept"). The harness builds that command too (`NSYS_OPTIONS`): `<nsys>/bin/nsys
+profile` around the same `vllm serve`, with CUDA and NVTX traces and CUDA-graph nodes, recording only
+between vLLM's /start_profile and /stop_profile (`--capture-range=cudaProfilerApi`, with vLLM's
+`--profiler-config {"profiler":"cuda"}`, which makes those two calls cudaProfilerStart and Stop), and
+ending the server when the capture stops. With docker the installation is mounted read-only at
+`NSYS_MOUNT` and the directory the report is written to read-write at its own path. The timed
+launches never run under a profiler: `--profiler-config` is the harness's own.
 
 The checkpoint mount is the deepest directory holding the checkpoint and every symlink target in
 it, read-only; an incidental symlink can widen it to an ancestor (accepted: read-only, and the image
@@ -56,18 +67,28 @@ from pathlib import Path, PurePosixPath
 
 FORMAT = "sparkforge-vllm-recipe/1"
 RUNNERS = ("host", "docker")
-KEYS = {"format", "runner", "image", "vllm", "python", "args", "env", "mounts", "docker_args"}
+KEYS = {"format", "runner", "image", "vllm", "python", "args", "env", "mounts", "docker_args", "nsys"}
 
 # `vllm serve` options the harness sets. vLLM's parser takes `_` for `-` in option names, so names
 # are compared with underscores turned into dashes.
 OWNED_ARGS = ("--host", "--port", "--uds", "--served-model-name", "--max-model-len", "--max-num-seqs",
               "--enable-prefix-caching", "--no-enable-prefix-caching", "--api-key", "--root-path", "--model",
-              "--generation-config", "--override-generation-config")
+              "--generation-config", "--override-generation-config", "--profiler-config")
 # The `docker run` options a recipe may add, with how many values each takes. Anything else is
 # refused: the harness sets the name, removal, network, GPUs and entrypoint, volumes come only from
 # `mounts` and the checkpoint, and environment values only from `env` (by name, never on a command
 # line). A new option needs a change here.
 DOCKER_ARGS = {"--ipc": 1, "--ulimit": 1, "--shm-size": 1, "--privileged": 0}
+# Where a docker recipe's Nsight Systems installation is mounted, read-only.
+NSYS_MOUNT = "/opt/sparkforge-nsys"
+# `nsys profile` options for the profiled launch, as run on spark-5 on 2026-12-03 (Nsight Systems
+# 2025.3.2, sparkforge-probes runs/2026-12-03-SHA-969-llama-8b-bar-profile): vLLM's engine is a child
+# process (--trace-fork-before-exec), the capture is what lies between cudaProfilerStart and Stop, and
+# the server is shut down when it ends so the report is written without a second signal.
+NSYS_OPTIONS = ("--trace=cuda,nvtx", "--cuda-graph-trace=node", "--trace-fork-before-exec=true",
+                "--capture-range=cudaProfilerApi", "--capture-range-end=stop-shutdown", "--sample=none",
+                "--cpuctxsw=none")
+PROFILER_ARGS = ("--profiler-config", '{"profiler":"cuda"}')
 # Environment the harness keeps from vLLM: it sends no API key, so a key would lock it out.
 OWNED_ENV = {"VLLM_API_KEY"}
 
@@ -86,6 +107,7 @@ class Recipe:
     env: dict[str, str] = field(default_factory=dict)
     mounts: list[str] = field(default_factory=list)
     docker_args: list[str] = field(default_factory=list)
+    nsys: str | None = None
 
 
 def _strings(v, key: str, nonempty: bool = False) -> list[str]:
@@ -100,7 +122,7 @@ def _owned(argv: list[str], owned: tuple[str, ...]) -> list[str]:
     for a in argv:
         name = a.split("=", 1)[0]
         if name.startswith("--"):
-            name = "--" + name[2:].replace("_", "-")
+            name = "--" + name[2:].replace("_", "-").split(".", 1)[0]  # --profiler-config.profiler sets it too
         if name in owned:
             out.append(name)
     return out
@@ -166,8 +188,16 @@ def parse(doc) -> Recipe:
     bad = _owned(r.args, OWNED_ARGS)
     if bad:
         raise RecipeError(f"recipe args set {bad}, which the harness sets itself (bind, port, served name, context "
-                          "length, one sequence, prefix caching off, no generation config)")
+                          "length, one sequence, prefix caching off, no generation config, and the profiler "
+                          "only in the profiled launch)")
     _docker_args(r.docker_args)
+    if "nsys" in doc:
+        v = doc["nsys"]
+        if not isinstance(v, str) or not v.startswith("/") or v != posixpath.normpath(v) or v.startswith("//") \
+                or ":" in v:
+            raise RecipeError("recipe nsys must be the absolute path of the host's Nsight Systems installation, "
+                              "written plainly (no //, . or .., no colon)")
+        r.nsys = v
     for m in r.mounts:
         parts = m.split(":")
         if (len(parts) not in (2, 3) or not all(p.startswith("/") and p == posixpath.normpath(p) for p in parts[:2])
@@ -197,17 +227,33 @@ def checkpoint_mount(ckpt: Path) -> Path:
     return Path(os.path.commonpath(paths))
 
 
-def check_mounts(r: Recipe, ckpt: Path) -> None:
+def _overlap(a: PurePosixPath, b: PurePosixPath) -> bool:
+    return a == b or a in b.parents or b in a.parents
+
+
+def check_mounts(r: Recipe, ckpt: Path, work: Path | None = None) -> None:
     """Refuses a recipe mount whose container path covers, sits inside or equals the checkpoint mount:
-    it could put other weights under the path the harness verifies on the host."""
+    it could put other weights under the path the harness verifies on the host. With `nsys`, the same
+    goes for the mounts the profiled launch adds: the installation at `NSYS_MOUNT` and, when given,
+    `work`, the directory the report is written to."""
     if r.runner != "docker":
         return
     root = PurePosixPath(checkpoint_mount(ckpt))
+    own = [(root, "the checkpoint mount", "so the container could load other weights than the ones the harness "
+                                          "verifies")]
+    if r.nsys:
+        own.append((PurePosixPath(NSYS_MOUNT), "the Nsight Systems mount", "which the profiled launch runs"))
+        if work is not None:
+            own.append((PurePosixPath(Path(work).resolve()), "the profile's directory",
+                        "which the profiled launch writes its report to"))
+        for a, what, _ in own[1:]:
+            if _overlap(a, root):
+                raise RecipeError(f"{what} {a} overlaps the checkpoint mount {root}")
     for m in r.mounts:
         dst = PurePosixPath(m.split(":")[1])  # parse() refused any spelling but the plain one
-        if dst == root or root in dst.parents or dst in root.parents:
-            raise RecipeError(f"recipe mount onto {dst} overlaps the checkpoint mount {root}, so the container "
-                              "could load other weights than the ones the harness verifies")
+        for a, what, why in own:
+            if _overlap(dst, a):
+                raise RecipeError(f"recipe mount onto {dst} overlaps {what} {a}, {why}")
 
 
 def serve_args(ckpt: Path, *, port: int, name: str, max_model_len: int) -> list[str]:
@@ -228,13 +274,29 @@ def _docker(r: Recipe, name: str | None, entry: list[str], rest: list[str], moun
     return argv + ["--entrypoint", entry[0], r.image, *entry[1:], *rest]
 
 
-def serve_argv(r: Recipe, ckpt: Path, *, port: int, name: str, max_model_len: int) -> list[str]:
-    """The command that runs vLLM in the foreground for one launch."""
+def serve_argv(r: Recipe, ckpt: Path, *, port: int, name: str, max_model_len: int,
+               profile: Path | None = None) -> list[str]:
+    """The command that runs vLLM in the foreground for one launch. With `profile` (the recipe must
+    name `nsys`), vLLM runs under `nsys profile`, which writes `<profile>.nsys-rep`; `profile`'s
+    directory must exist, and a docker launch mounts it read-write at its own path."""
     own = serve_args(ckpt, port=port, name=name, max_model_len=max_model_len) + r.args
-    if r.runner == "host":
-        return [*r.vllm, *own]
     root = checkpoint_mount(ckpt)
-    return _docker(r, name, r.vllm, own, [f"{root}:{root}:ro"], "host")
+    mounts = [f"{root}:{root}:ro"]
+    entry = r.vllm
+    if profile is not None:
+        if not r.nsys:
+            raise RecipeError("the recipe names no nsys installation, so there is no profiler to run vLLM under")
+        work = Path(profile).resolve().parent
+        if ":" in str(work):
+            raise RecipeError(f"the profile's directory {work} has a colon in its path, which a docker mount "
+                              "can't carry")
+        nsys = (NSYS_MOUNT if r.runner == "docker" else r.nsys) + "/bin/nsys"
+        entry = [nsys, "profile", "-o", str(work / Path(profile).name), *NSYS_OPTIONS, *r.vllm]
+        own += PROFILER_ARGS
+        mounts += [f"{r.nsys}:{NSYS_MOUNT}:ro", f"{work}:{work}"]
+    if r.runner == "host":
+        return [*entry, *own]
+    return _docker(r, name, entry, own, mounts, "host")
 
 
 def python_argv(r: Recipe, code: str, name: str | None = None) -> list[str]:

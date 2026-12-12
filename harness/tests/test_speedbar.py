@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import signal
@@ -86,10 +87,23 @@ STAND_IN = textwrap.dedent("""\
                 self.send(200, json.dumps(doc).encode())
             else:
                 self.send(404)
+        def event(self, **kw):
+            with open(os.path.join(st, "events.jsonl"), "a") as f:
+                f.write(json.dumps({"pid": os.getpid(), **kw}) + "\\n")
         def do_POST(self):
+            if self.path in ("/start_profile", "/stop_profile"):
+                # vLLM has these only with --profiler-config; under the profiler, stopping the capture
+                # ends the server before it answers (nsys --capture-range-end=stop-shutdown)
+                if "--profiler-config" not in a or cfg.get("profile_404"):
+                    return self.send(404)
+                self.event(profile=self.path[1:].split("_")[0])
+                if self.path == "/stop_profile":
+                    os._exit(0)
+                return self.send(200)
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             with open(os.path.join(st, "bodies.jsonl"), "a") as f:
                 f.write(json.dumps(body) + "\\n")
+            self.event(prompt=body["prompt"], max_tokens=body["max_tokens"])
             timed = body["prompt"][1] >= 1000
             if timed and mode == "hang":
                 import time
@@ -141,6 +155,46 @@ FAKE_PYTHON = textwrap.dedent("""\
     """)
 
 
+# A stand-in for `<installation>/bin/nsys`: `profile -o <base> --options... <command...>` runs the
+# command and, once it ends after a capture (the vLLM stand-in logged a profile stop), writes
+# <base>.nsys-rep. cfg["nsys"] makes it misbehave.
+FAKE_NSYS = textwrap.dedent("""\
+    #!{python}
+    import json, os, subprocess, sys, time
+    a = sys.argv[1:]
+    assert a[:2] == ["profile", "-o"], a
+    base, i = a[2], 3
+    while a[i].startswith("--"):
+        i += 1
+    cfg = json.load(open(os.environ["STANDIN_CFG"]))
+    st, mode = cfg["state"], cfg.get("nsys", "ok")
+    log = os.path.join(st, "nsys.jsonl")
+    n = sum(1 for _ in open(log)) + 1 if os.path.exists(log) else 1
+    with open(log, "a") as f:
+        f.write(json.dumps({{"pid": os.getpid(), "base": base, "options": a[3:i], "command": a[i:]}}) + "\\n")
+    if mode == "fail_first" and n == 1:
+        print("nsys: cannot start the target", flush=True)
+        sys.exit(1)
+    p = subprocess.Popen(a[i:])
+    try:
+        p.wait()
+    except KeyboardInterrupt:
+        p.wait()
+    events = os.path.join(st, "events.jsonl")
+    stopped = os.path.exists(events) and any(
+        json.loads(x).get("profile") == "stop" and json.loads(x)["pid"] == p.pid for x in open(events))
+    if mode == "hang":
+        time.sleep(600)
+    if stopped and mode != "no_report":
+        report = base + ".nsys-rep"
+        if mode == "symlink":
+            os.symlink(cfg["secret"], report)
+        else:
+            with open(report, "wb") as f:
+                f.write(b"" if mode == "empty" else b"nsys report of launch %d" % n)
+    """)
+
+
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -183,6 +237,24 @@ class Env:
         f = self.state / "launches.jsonl"
         return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
 
+    def with_nsys(self) -> Path:
+        """Gives the recipe a stand-in Nsight Systems installation; returns its directory."""
+        root = self.tmp / "nsight-systems"
+        (root / "bin").mkdir(parents=True)
+        exe = root / "bin" / "nsys"
+        exe.write_text(FAKE_NSYS.format(python=sys.executable))
+        exe.chmod(0o755)
+        self.s.recipe.nsys = str(root)
+        return root
+
+    def nsys_launches(self):
+        f = self.state / "nsys.jsonl"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+    def events(self):
+        f = self.state / "events.jsonl"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
     def bodies(self):
         f = self.state / "bodies.jsonl"
         return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
@@ -205,7 +277,7 @@ class Env:
         timed_mod.create_dir(self.judge, 0o700)
         diag = {}
         bar, text = speedbar.run(self.ckpt, self.s, tokenizer=Tok(), timed_texts=texts(n_texts), fixed=FIXED,
-                                 logs=self.judge, diag=diag, run_id="run-1", **kw)
+                                 logs=self.judge, diag=diag, run_id="run-1", profile_dir=self.out, **kw)
         speedbar.finish(self.out, self.judge, bar, text, diag)
         return bar
 
@@ -220,7 +292,7 @@ class Env:
 def env(tmp_path):
     e = Env(tmp_path)
     yield e
-    for x in e.launches():  # nothing a test started outlives it
+    for x in e.launches() + e.nsys_launches():  # nothing a test started outlives it
         assert not alive(x["pid"]), f"stand-in {x['pid']} still running"
 
 
@@ -591,7 +663,8 @@ def recipe_doc(**kw):
 @pytest.mark.parametrize("arg", ["--port", "--port=8000", "--host", "--served-model-name", "--served_model_name=x",
                                  "--max-model-len", "--max-num-seqs", "--enable-prefix-caching", "--api-key",
                                  "--uds", "--root-path", "--generation-config", "--generation_config=auto",
-                                 "--override-generation-config"])
+                                 "--override-generation-config", "--profiler-config",
+                                 "--profiler-config.profiler=cuda", "--profiler_config"])
 def test_a_recipe_that_sets_what_the_harness_owns_is_refused(arg):
     with pytest.raises(RecipeError, match="the harness sets itself"):
         recipe_mod.parse(recipe_doc(args=[arg, "1"]))
@@ -753,6 +826,10 @@ FAKE_DOCKER = textwrap.dedent("""\
     note(cmd="run", name=(opts.get("--name") or [None])[0], pid=os.getpid(), network=opts["--network"][0],
          env=opts.get("-e", []), mounts=opts.get("-v", []), image=image)
     entry = opts["--entrypoint"][0]
+    for m in opts.get("-v", []):  # a program that lives in a mount (the profiler) runs from its host path
+        src, dst = m.split(":")[:2]
+        if entry.startswith(dst + "/"):
+            entry = src + entry[len(dst):]
     os.execvp(entry, [entry] + rest)
     """)
 
@@ -896,6 +973,214 @@ def test_a_registry_read_that_times_out_removes_its_container(env):
     assert run["name"].startswith("sparkforge-registry-") and docker_calls(log, "rm") == [{"cmd": "rm", "name": run["name"]}]
 
 
+# --- The profile of vLLM's decode (spec "vLLM profile kept") -------------------------------------------
+
+def profile_events(env):
+    """What the profiled launch's server was asked, in order: ("profile", "start"|"stop") or
+    ("prompt", second token, max_tokens)."""
+    pid = env.launches()[-1]["pid"]
+    return [("profile", x["profile"]) if "profile" in x else ("prompt", x["prompt"][1], x["max_tokens"])
+            for x in env.events() if x["pid"] == pid]
+
+
+def test_a_recipe_with_nsys_keeps_a_profile_of_one_timed_sequence(env):
+    root = env.with_nsys()
+    bar = env.go()
+    prof = bar["profile"]
+    report = env.out / "vllm-decode.nsys-rep"
+    assert bar["kind"] == "vllm" and prof["file"] == report.name and prof["attempts"] == []
+    assert report.read_bytes() == b"nsys report of launch 1" and prof["bytes"] == 23
+    assert prof["sha256"] == hashlib.sha256(report.read_bytes()).hexdigest()
+    assert (prof["ctx"], prof["rep"], prof["steps"]) == (CONTEXTS[0], 1, STEPS)
+    assert stat.S_IMODE(report.stat().st_mode) == 0o644
+    # only the summary and the report are left where agents read; the working directory is gone
+    assert sorted(p.name for p in env.out.iterdir()) == ["speedbar.json", "vllm-decode.nsys-rep"]
+    # the judge manifest names the report with its sha256, and the reader checks it
+    _, doc, manifest = timed_mod.read(env.judge)
+    assert manifest["profile"] == {"path": str(report.resolve()), "sha256": prof["sha256"]}
+    assert sorted(manifest["files"]) == ["speedbar-diagnostics.json", "timed.json", "vllm-attempt1.log",
+                                         "vllm-profile1.log"]
+    # two launches: the timed one without a profiler, then the profiled one, built by the harness
+    timed_launch, profiled = env.launches()
+    assert "--profiler-config" not in timed_launch["argv"]
+    assert profiled["argv"][-2:] == ["--profiler-config", '{"profiler":"cuda"}']
+    (nsys,) = env.nsys_launches()
+    assert nsys["options"] == list(recipe_mod.NSYS_OPTIONS) and "--capture-range=cudaProfilerApi" in nsys["options"]
+    assert {"--trace=cuda,nvtx", "--capture-range-end=stop-shutdown"} <= set(nsys["options"])
+    assert nsys["command"][:3] == [*env.s.recipe.vllm, "serve"] and str(root) not in nsys["base"]
+    # under the profiler: a warm-up on the fixed prompts, then the first timed sequence inside the capture
+    first = doc["sequences"][0]
+    assert profile_events(env) == [("prompt", FIXED[0][1], STEPS + 1), ("profile", "start"),
+                                   ("prompt", first["prefix"][1], STEPS + 1), ("profile", "stop")]
+    # the bar's tokens and times come from the unprofiled launch alone
+    assert [b["prompt"][1] for b in env.timed_bodies()].count(first["prefix"][1]) == 2
+    assert all(len(c["runs_e2e_s"]) == 2 for c in bar["contexts"])
+    assert env.diagnostics()["profile"][0]["capture_calls"] == [200, "RemoteDisconnected"]
+
+
+def test_a_recipe_without_nsys_keeps_no_profile_and_says_so(env, capsys):
+    bar = env.go()
+    assert bar["kind"] == "vllm" and "nsys" in bar["profile"]["error"] and len(env.launches()) == 1
+    assert sorted(p.name for p in env.out.iterdir()) == ["speedbar.json"]
+    assert "profile" not in timed_mod.read(env.judge)[2]
+    assert "no profile of vLLM's decode was kept" in capsys.readouterr().err
+
+
+def test_nothing_is_profiled_when_vllm_doesnt_measure(env):
+    env.with_nsys()
+    env.archs = '["MistralForCausalLM"]'
+    env.s.recipe.python = env.recipe().python
+    bar = env.go()
+    assert bar["kind"] == "none" and bar["profile"] is None and env.nsys_launches() == []
+
+
+def test_an_installation_without_nsys_starts_no_profiled_launch(env):
+    root = env.with_nsys()
+    (root / "bin" / "nsys").unlink()
+    bar = env.go()
+    assert bar["kind"] == "vllm" and "no bin/nsys" in bar["profile"]["error"] and len(env.launches()) == 1
+
+
+def test_an_overlapped_profile_is_discarded_and_taken_again(env):
+    env.with_nsys()
+    lane = lane_process()
+    seen = {"n": 0}
+
+    def during_first_capture():  # listed from the first capture's start until the watch has seen it once
+        if any(x.get("profile") == "start" for x in env.events()) and seen["n"] == 0:
+            seen["n"] = 1
+            return [GpuProcess(lane.pid, "VLLM::EngineCore", 93808)]
+        return []
+    env.listing_hook = during_first_capture
+    try:
+        bar = env.go()
+        prof = bar["profile"]
+        assert len(prof["attempts"]) == 1 and "overlapped" in prof["attempts"][0] and str(lane.pid) in prof["attempts"][0]
+        # the first launch's report was written but never kept
+        assert (env.out / prof["file"]).read_bytes() == b"nsys report of launch 2" and len(env.nsys_launches()) == 2
+        assert sorted(p.name for p in env.out.iterdir()) == ["speedbar.json", "vllm-decode.nsys-rep"]
+        assert lane.poll() is None and sum(c["discarded"] for c in bar["contexts"]) == 0
+    finally:
+        lane.kill()
+        lane.wait()
+
+
+def test_a_failed_profiled_start_is_retried(env):
+    env.with_nsys()
+    env.cfg["nsys"] = "fail_first"
+    bar = env.go()
+    prof = bar["profile"]
+    assert prof["file"] and len(prof["attempts"]) == 1 and "exited with status 1" in prof["attempts"][0]
+    assert (env.out / prof["file"]).read_bytes() == b"nsys report of launch 2"
+    assert "cannot start the target" in json.dumps(env.diagnostics()["profile"])
+    assert "cannot start" not in json.dumps(bar)  # a log line stays in the judge directory
+
+
+@pytest.mark.parametrize("mode,why", [("no_report", "left no report"), ("empty", "report is empty"),
+                                      ("symlink", "can't be copied")])
+def test_a_profiler_that_leaves_no_usable_report_costs_the_profile_not_the_bar(env, mode, why):
+    env.with_nsys()
+    secret = env.tmp / "secret.txt"
+    secret.write_text("judge-only")
+    env.cfg.update(nsys=mode, secret=str(secret))
+    bar = env.go()
+    prof = bar["profile"]
+    assert bar["kind"] == "vllm" and env.read_timed()["source"] == "vllm"
+    assert "all 3 profiled launches failed" in prof["error"] and why in prof["error"] and len(prof["attempts"]) == 3
+    assert len(env.nsys_launches()) == 3
+    assert sorted(p.name for p in env.out.iterdir()) == ["speedbar.json"]
+    assert "profile" not in timed_mod.read(env.judge)[2]
+
+
+def test_a_vllm_without_the_profiler_endpoints_keeps_no_profile(env):
+    env.with_nsys()
+    env.cfg["profile_404"] = True
+    env.s.retries = 0
+    bar = env.go()
+    assert bar["kind"] == "vllm" and "/start_profile answered 404" in bar["profile"]["error"]
+    assert not (env.out / "vllm-decode.nsys-rep").exists()
+    # nothing was decoded for a capture that never started
+    assert [e for e in profile_events(env) if e[0] == "prompt"] == [("prompt", FIXED[0][1], STEPS + 1)]
+
+
+def test_a_profiler_that_never_finishes_its_report_is_stopped(env):
+    env.with_nsys()
+    env.cfg["nsys"] = "hang"
+    env.s.retries = 0
+    env.s.profile_finish_timeout_s = 0.3
+    bar = env.go()
+    assert bar["kind"] == "vllm" and "hadn't finished its report" in bar["profile"]["error"]
+    assert not alive(env.nsys_launches()[0]["pid"])
+
+
+def test_a_gpu_taken_before_the_profile_costs_the_profile_not_the_bar(env):
+    env.with_nsys()
+    lane = lane_process()
+    # the lane arrives once the timed launch has ended, and stays
+    env.listing_hook = lambda: ([GpuProcess(lane.pid, "VLLM::EngineCore", 93808)]
+                                if env.launches() and not alive(env.launches()[0]["pid"]) else [])
+    try:
+        bar = env.go()
+        assert bar["kind"] == "vllm" and "the GPU isn't idle" in bar["profile"]["error"]
+        assert env.nsys_launches() == [] and lane.poll() is None
+        assert timed_mod.read(env.judge)[1]["source"] == "vllm"
+    finally:
+        lane.kill()
+        lane.wait()
+
+
+def test_a_docker_profile_mounts_the_installation_read_only_and_only_its_own_directory_to_write(env):
+    log = docker_env(env)
+    root = env.with_nsys()
+    bar = env.go()
+    assert bar["profile"]["file"] and (env.out / bar["profile"]["file"]).read_bytes() == b"nsys report of launch 1"
+    reg, serve, profiled = docker_calls(log, "run")
+    work = env.out.resolve() / ".vllm-profile-1"
+    assert f"{root}:{recipe_mod.NSYS_MOUNT}:ro" in profiled["mounts"] and f"{work}:{work}" in profiled["mounts"]
+    assert not [m for m in serve["mounts"] if "nsight" in m or ".vllm-profile" in m]
+    assert not [m for m in profiled["mounts"] if m.split(":")[1] == str(env.out.resolve())]
+    # every container, the profiled one included, is stopped, removed and confirmed gone
+    assert [c["name"] for c in docker_calls(log, "rm")] == [reg["name"], serve["name"], profiled["name"]]
+    assert "leftover_containers" not in bar["vllm"]
+
+
+def test_the_profiled_command_is_the_timed_one_inside_nsys(tmp_path):
+    _, snap = hf_snapshot(tmp_path)
+    kw = dict(port=8123, name="n", max_model_len=64)
+    host = recipe_mod.parse(recipe_doc(vllm=["/venv/bin/vllm"], args=["--enforce-eager"], nsys="/opt/nsys"))
+    plain = recipe_mod.serve_argv(host, snap.resolve(), **kw)
+    argv = recipe_mod.serve_argv(host, snap.resolve(), profile=tmp_path / "work" / "vllm-decode", **kw)
+    assert argv == ["/opt/nsys/bin/nsys", "profile", "-o", str(tmp_path.resolve() / "work" / "vllm-decode"),
+                    *recipe_mod.NSYS_OPTIONS, *plain, *recipe_mod.PROFILER_ARGS]
+    doc = recipe_doc(runner="docker", image="img", mounts=["/c:/root/.cache/vllm"], nsys="/opt/nsys")
+    argv = recipe_mod.serve_argv(recipe_mod.parse(doc), snap.resolve(), profile=tmp_path / "work" / "vllm-decode", **kw)
+    i = argv.index("--entrypoint")
+    assert argv[i + 1:i + 5] == [f"{recipe_mod.NSYS_MOUNT}/bin/nsys", "img", "profile", "-o"]
+    vols = [argv[j + 1] for j in range(len(argv)) if argv[j] == "-v"]
+    work = tmp_path.resolve() / "work"
+    assert vols[1:] == [f"/opt/nsys:{recipe_mod.NSYS_MOUNT}:ro", f"{work}:{work}", "/c:/root/.cache/vllm"]
+    with pytest.raises(RecipeError, match="no nsys installation"):
+        recipe_mod.serve_argv(recipe_mod.parse(recipe_doc()), snap.resolve(), profile=tmp_path / "p", **kw)
+
+
+@pytest.mark.parametrize("nsys", ["opt/nsys", "/opt/nsys/", "/opt/../nsys", "//opt/nsys", "/opt/a:b", "", 3, ["/opt"]])
+def test_a_malformed_nsys_path_is_refused(nsys):
+    with pytest.raises(RecipeError, match="nsys must be the absolute path"):
+        recipe_mod.parse(recipe_doc(nsys=nsys))
+
+
+def test_a_mount_over_the_profilers_mounts_is_refused(tmp_path):
+    _, snap = hf_snapshot(tmp_path)
+    out = tmp_path / "bar"
+    for dst in (recipe_mod.NSYS_MOUNT, recipe_mod.NSYS_MOUNT + "/bin", "/opt", out.resolve(), out.resolve().parent):
+        r = recipe_mod.parse(recipe_doc(runner="docker", image="img", mounts=[f"/other:{dst}"], nsys="/opt/nsys"))
+        with pytest.raises(RecipeError, match="overlaps"):
+            recipe_mod.check_mounts(r, snap.resolve(), out)
+    # without nsys the same mounts are the operator's business
+    recipe_mod.check_mounts(recipe_mod.parse(recipe_doc(runner="docker", image="img", mounts=["/other:/opt"])),
+                            snap.resolve(), out)
+
+
 # --- Signals and the command line ---------------------------------------------------------------------
 
 DRIVER = textwrap.dedent("""\
@@ -937,7 +1222,7 @@ def cli(e, *extra):
     prompts.write_text(json.dumps(texts(4)))
     recipe = e.tmp / "recipe.json"
     recipe.write_text(json.dumps({"format": recipe_mod.FORMAT, "vllm": e.s.recipe.vllm, "python": e.s.recipe.python,
-                                  "env": e.s.recipe.env}))
+                                  "env": e.s.recipe.env, **({"nsys": e.s.recipe.nsys} if e.s.recipe.nsys else {})}))
     e.cfg_path.write_text(json.dumps(e.cfg))
     return main(["speedbar", str(e.ckpt), "--out", str(e.out), "--judge-out", str(e.judge), "--timed-prompts",
                  str(prompts), "--contexts", "8,12", "--reps", "2", "--steps", str(STEPS), "--vllm-recipe", str(recipe),
@@ -960,6 +1245,17 @@ def test_the_cli_writes_two_new_directories_and_seals_the_judge_one(cli_env, cap
     _, doc, manifest = timed_mod.read(e.judge)
     assert doc["source"] == "vllm" and manifest["summary"]["path"] == str((e.out / "speedbar.json").resolve())
     assert "vLLM's times are the bar" in capsys.readouterr().out
+
+
+def test_the_cli_keeps_the_profile_beside_the_bar_and_says_where(cli_env, capsys):
+    e = cli_env
+    e.with_nsys()
+    assert cli(e) == 0
+    assert sorted(p.name for p in e.out.iterdir()) == ["speedbar.json", "vllm-decode.nsys-rep"]
+    bar = json.loads((e.out / "speedbar.json").read_text())
+    assert timed_mod.read(e.judge)[2]["profile"]["sha256"] == bar["profile"]["sha256"]
+    out = capsys.readouterr().out
+    assert f"kept a profile of vLLM's decode at context 8: {e.out / 'vllm-decode.nsys-rep'}" in out
 
 
 def test_the_cli_refuses_an_existing_output_directory_and_leaves_it_alone(cli_env, capsys):
