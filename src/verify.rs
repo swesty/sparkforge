@@ -2722,9 +2722,9 @@ impl Ctx<'_> {
                     // bytes and weights) and every counter clear, so a set that leaves an output or
                     // the gate unwritten cannot pass on an earlier set's values.
                     let (mut bad, mut us, mut note, mut timed_ok) = (None, None, String::new(), true);
-                    // The PDL-chained timing: microseconds per layer, layers in the graph, and whether the
-                    // final layer's outputs checked.
-                    let mut pdl: Option<(f64, u32, bool)> = None;
+                    // The PDL-chained timing: microseconds per layer, layers in the graph, and the first
+                    // layer whose outputs did not check (or the routing and counters, as layer `np`).
+                    let mut pdl: Option<(f64, u32, Option<u32>)> = None;
                     if self.o.bench {
                         let n = sets.len();
                         seed(&mut b)?;
@@ -2761,28 +2761,33 @@ impl Ctx<'_> {
                         // The same layers PDL-chained, as the decode graph runs them: router, gate/up
                         // and down behind programmatic edges, so down's CTAs can prefetch while gate/up
                         // runs. Every layer shares the router's outputs (down reads `ids` before its
-                        // wait), but the final layer writes its activations, gate and output to storage
-                        // of its own, set to sentinels before each replay, so a final layer that skips a
-                        // store cannot pass on an earlier layer's (identical) values. Its routing must be
-                        // its set's and its outputs set 0's bitwise, with every counter clear.
+                        // wait), but each layer writes its activations, gate and output to storage of
+                        // its own, set to sentinels before each replay, so a layer that skips a store
+                        // cannot pass on another layer's (identical) values, and no layer's outputs go
+                        // unread. The final layer's routing must be its set's, every layer's outputs set
+                        // 0's bitwise, and every counter clear.
                         if let (Some(fg), Some(fd)) = (self.e.func(&k[0].0.entry), self.e.func(&k[1].0.entry)) {
                             seed(&mut b)?;
                             let np = pdl_iters(n);
-                            let sentinels = |act: &mut CudaSlice<u16>, sg: &mut CudaSlice<f32>, out: &mut CudaSlice<u16>| -> Result<()> {
-                                s.memcpy_htod(&vec![0xffffu16; slots * inter], act)?;
-                                s.memcpy_htod(&[f32::from_bits(u32::MAX)], sg)?;
-                                s.memcpy_htod(&vec![0xffffu16; h], out)?;
+                            let (sa, ss, so) = (vec![0xffffu16; slots * inter], [f32::from_bits(u32::MAX)], vec![0xffffu16; h]);
+                            let sentinels = |own: &mut Vec<(CudaSlice<u16>, CudaSlice<f32>, CudaSlice<u16>)>| -> Result<()> {
+                                for (act, sg, out) in own.iter_mut() {
+                                    s.memcpy_htod(&sa, act)?;
+                                    s.memcpy_htod(&ss, sg)?;
+                                    s.memcpy_htod(&so, out)?;
+                                }
                                 s.synchronize()?;
                                 Ok(())
                             };
-                            let fin = std::cell::RefCell::new((s.alloc_zeros::<u16>(slots * inter)?, s.alloc_zeros::<f32>(1)?, s.alloc_zeros::<u16>(h)?));
-                            { let f = &mut *fin.borrow_mut(); sentinels(&mut f.0, &mut f.1, &mut f.2)?; }
+                            let own = std::cell::RefCell::new((0..np).map(|_| Ok((s.alloc_zeros::<u16>(slots * inter)?, s.alloc_zeros::<f32>(1)?, s.alloc_zeros::<u16>(h)?)))
+                                .collect::<Result<Vec<_>>>()?);
+                            sentinels(&mut own.borrow_mut())?;
                             let t = time_us_pdl_reset(self.e, np, |i, ch| {
                                 let c = i as usize % n;
                                 let [a1, s1, a2, s2] = shared(c);
                                 let (ka, kb) = (k[0].0, k[1].0);
-                                let mut own = fin.borrow_mut();
-                                let (act, sg, out) = if i + 1 == np { let f = &mut *own; (&mut f.0, &mut f.1, &mut f.2) } else { (&mut b.act, &mut b.sg, &mut b.out) };
+                                let mut own = own.borrow_mut();
+                                let (act, sg, out) = { let f = &mut own[i as usize]; (&mut f.0, &mut f.1, &mut f.2) };
                                 unsafe {
                                     ch.launch(fr)?.arg(&routers[c]).arg(&dx).arg(&mut b.logits).arg(&mut b.counter).arg(&mut b.ids).arg(&mut b.weights)
                                         .launch(cfg(kr.grid, kr.block, kr.dyn_smem))?;
@@ -2792,11 +2797,18 @@ impl Ctx<'_> {
                                         .arg(&mut *out).arg(&mut b.part2).arg(&mut b.cnt2).launch(cfg(kb.grid, kb.block, kb.dyn_smem))?;
                                 }
                                 Ok(())
-                            }, || { let f = &mut *fin.borrow_mut(); sentinels(&mut f.0, &mut f.1, &mut f.2) })?;
-                            let (fa, fsg, fo) = fin.into_inner();
-                            let final_out = (s.memcpy_dtov(&fa)?, s.memcpy_dtov(&fo)?, s.memcpy_dtov(&fsg)?[0].to_bits());
-                            let ok = routed(&sets[(np as usize - 1) % n], &b.logits, &b.ids, &b.weights)? && final_out == first && counters_clear(&b)? && s.memcpy_dtov(&b.counter)?[0] == 0;
-                            pdl = Some((t, np, ok));
+                            }, || sentinels(&mut own.borrow_mut()))?;
+                            let mut wrong = None;
+                            for (l, (fa, fsg, fo)) in own.into_inner().iter().enumerate() {
+                                if (s.memcpy_dtov(fa)?, s.memcpy_dtov(fo)?, s.memcpy_dtov(fsg)?[0].to_bits()) != first {
+                                    wrong = Some(l as u32);
+                                    break;
+                                }
+                            }
+                            if wrong.is_none() && !(routed(&sets[(np as usize - 1) % n], &b.logits, &b.ids, &b.weights)? && counters_clear(&b)? && s.memcpy_dtov(&b.counter)?[0] == 0) {
+                                wrong = Some(np);
+                            }
+                            pdl = Some((t, np, wrong));
                         }
                     }
                     // Routed only: the down launch alone over the same activations (b.act is the
@@ -2930,11 +2942,15 @@ impl Ctx<'_> {
                         (gate/up {} + {} CTAs, {} splits; down {} + {} CTAs, {} splits){note}", silu_worst, bf2f(shared_small[0].0), bf2f(shared_small[1].0), bf2f(tout[0]), bf2f(tout[1]), bf2f(tout[2]),
                         bf2f(zout[1]), bf2f(zout[2]), f.gu_routed_ctas, f.gu_shared_ctas, f.gu_splits, f.dn_routed_ctas, f.dn_shared_ctas, f.dn_splits),
                         if ok { ea.max(eo).max(es).max(er) } else { f64::INFINITY }, us, ws as f64);
-                    if let Some((t, np, chained_ok)) = pdl {
-                        // The row above's error when it and the chained layer's outputs check, so this
+                    if let Some((t, np, wrong)) = pdl {
+                        // The row above's error when it and every chained layer's outputs check, so this
                         // row fails whenever either does.
-                        let err = if ok && chained_ok { ea.max(eo).max(es).max(er) } else { f64::INFINITY };
-                        let flag = if chained_ok { "final layer routed and bitwise in its own storage, counters clear" } else { "CHAINED OUTPUT WRONG" };
+                        let err = if ok && wrong.is_none() { ea.max(eo).max(es).max(er) } else { f64::INFINITY };
+                        let flag = match wrong {
+                            None => "every layer bitwise in its own storage, final layer routed, counters clear".to_string(),
+                            Some(l) if l == np => "CHAINED ROUTING OR COUNTERS WRONG".to_string(),
+                            Some(l) => format!("CHAINED OUTPUT WRONG at layer {l} of {np}"),
+                        };
                         self.push_covering("moe layer pdl", &["moe_router", "moe_mixed_gate_up", "moe_mixed_down"],
                             format!("the same layers, PDL-chained graph of {np} layers ({} launches), {flag}{}", 3 * np, if dram { "" } else { "; expert sets fit L2, timing not comparable" }),
                             err, dram.then_some(t), ws as f64);
