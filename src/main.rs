@@ -55,6 +55,25 @@ enum Cmd {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Correctness gate: drive a step-pipe engine (`generate --serve-steps`) teacher-forced over an
+    /// onboarding oracle bundle's prompts and compare its top-1 tokens, logprobs and activations
+    /// with the oracle's reference. Passes when top-1 agreement is at least 96.5% and every other
+    /// metric is at most 1.5 times the oracle's noise floor (1/64 where the floor is zero). Exits 1
+    /// on FAIL.
+    Gate {
+        /// The oracle's fixed-set bundle (manifest.json, floor.json, reference/ and floor/)
+        #[arg(long)]
+        oracle: PathBuf,
+        /// Also gate the held-out bundle from the same oracle run
+        #[arg(long)]
+        held_out: Option<PathBuf>,
+        /// Also write the report as JSON to this path
+        #[arg(long)]
+        json: Option<PathBuf>,
+        /// The engine command, after `--`; it must speak the step pipe on stdin and stdout
+        #[arg(last = true, required = true)]
+        engine: Vec<String>,
+    },
     /// Model-onboarding harness (the Python package in harness/): `sparkforge onboard --help`.
     /// Finds harness/ beside the binary (<exe dir>/harness, <exe dir>/../harness, or
     /// <exe dir>/../../harness for a binary in target/<profile>/), or at $SPARKFORGE_HARNESS.
@@ -738,6 +757,22 @@ fn onboard(args: &[String]) -> Result<i32> {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Onboard { args } => std::process::exit(onboard(&args)?),
+        Cmd::Gate { oracle, held_out, json, engine } => {
+            let dirs: Vec<&Path> = std::iter::once(oracle.as_path()).chain(held_out.as_deref()).collect();
+            if let Some(path) = &json {
+                sparkforge::gate::refuse_inside(path, &dirs)?;
+            }
+            let mut pipe = sparkforge::gate::Pipe::spawn(&engine)?;
+            let report = sparkforge::gate::gate(&mut pipe, &oracle, held_out.as_deref())?;
+            drop(pipe);
+            print!("{}", report.text());
+            if let Some(path) = &json {
+                sparkforge::results::write_json(path, &dirs, &report)?;
+            }
+            if !report.pass {
+                std::process::exit(1);
+            }
+        }
         Cmd::Plan { c, json } => {
             let p = build(&c)?;
             if json { println!("{}", serde_json::to_string_pretty(&p)?) } else { print_plan(&p) }

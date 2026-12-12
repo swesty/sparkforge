@@ -1,0 +1,669 @@
+//! The correctness gate (`sparkforge::gate`, `sparkforge gate`) on the host: the limits from the
+//! noise floor, the gate's metrics against `floor.py`'s on a hand-built case, the spec's three
+//! scenarios (97.5% top-1 agreement passes, 96.4% fails, doubled logits with top-1 unchanged fail),
+//! and oracle bundles that are refused. Engines are the CPU reference decode step behind the step
+//! pipe (`serve::Session`), driven exactly as a candidate is; the oracle bundles are written here in
+//! the onboarding oracle's format.
+use anyhow::Result;
+use sha2::Digest;
+use sparkforge::config::ModelSpec;
+use sparkforge::gate::{self, Bundle, Dump, Floor, Limits, Metrics, Scope, MIN_TOP1, ZERO_FLOOR_LIMIT};
+use sparkforge::reference::{decode_step, f2bf, DenseWeights, KvCache, Rng};
+use sparkforge::serve::{base64, Session, StepEngine};
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+/// Llama 3.1 8B's config shrunk to 2 layers of width 64 and a vocabulary of 40.
+fn tiny() -> ModelSpec {
+    let mut m = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
+    (m.hidden, m.heads, m.kv_heads, m.head_dim, m.intermediate, m.vocab, m.layers) = (64, 4, 2, 16, 96, 40, 2);
+    m
+}
+
+/// What an engine under test does differently from the reference.
+#[derive(Clone, Default)]
+struct Fault {
+    /// Multiply every logit by this (top-1 unchanged, logprobs not); 0 means 1.
+    logit_scale: f32,
+    /// Answer a wrong top-1 token at these answers, counted from 0 over the whole run.
+    wrong_top1: Vec<usize>,
+    /// Add this to every value of this layer boundary's activations.
+    bump: Option<(usize, f32)>,
+}
+
+/// The CPU reference decode step as a step engine, its logits rounded to f32 as the oracle stores
+/// them, with a [`Fault`].
+struct Engine {
+    m: ModelSpec,
+    w: DenseWeights,
+    cache: KvCache,
+    logits: Vec<f32>,
+    fault: Fault,
+    answers: Rc<Cell<usize>>,
+}
+
+fn weights(m: &ModelSpec) -> DenseWeights {
+    DenseWeights::random(m, m.layers as usize, m.vocab as usize, &mut Rng(0x5eed))
+}
+
+impl Engine {
+    fn new(fault: Fault) -> Self {
+        let m = tiny();
+        let w = weights(&m);
+        let cache = KvCache::new(&m, m.layers as usize, 64);
+        Self { m, w, cache, logits: vec![], fault, answers: Rc::new(Cell::new(0)) }
+    }
+    fn step(&mut self, token: u32, pos: usize) -> Result<Vec<Vec<u16>>> {
+        let t = decode_step(&self.m, &self.w, &mut self.cache, token as usize, pos)?;
+        let scale = if self.fault.logit_scale == 0.0 { 1.0 } else { self.fault.logit_scale };
+        self.logits = t.logits.iter().map(|&x| x as f32 * scale).collect();
+        let h = self.m.hidden as usize;
+        let embed = self.w.embed[token as usize * h..(token as usize + 1) * h].to_vec();
+        let mut hidden: Vec<Vec<u16>> = std::iter::once(embed).chain(t.after_mlp).collect();
+        if let Some((i, d)) = self.fault.bump {
+            hidden[i] = hidden[i].iter().map(|&x| f2bf(sparkforge::reference::bf2f(x) + d)).collect();
+        }
+        Ok(hidden)
+    }
+    fn top1(&self) -> u32 {
+        let n = self.answers.get();
+        self.answers.set(n + 1);
+        let best = argmax(&self.logits);
+        if self.fault.wrong_top1.contains(&n) {
+            (best + 1) % self.m.vocab
+        } else {
+            best
+        }
+    }
+}
+
+fn argmax(row: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, &x) in row.iter().enumerate() {
+        if x > row[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+impl StepEngine for Engine {
+    fn vocab(&self) -> usize {
+        self.m.vocab as usize
+    }
+    fn capacity(&self) -> usize {
+        self.cache.capacity
+    }
+    fn layers(&self) -> usize {
+        self.m.layers as usize
+    }
+    fn hidden(&self) -> usize {
+        self.m.hidden as usize
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
+        for (pos, &t) in tokens.iter().enumerate() {
+            self.step(t, pos)?;
+        }
+        Ok(self.top1())
+    }
+    fn decode(&mut self, pos: usize, token: u32, activations: bool) -> Result<(u32, Option<Vec<Vec<u16>>>)> {
+        let hidden = self.step(token, pos)?;
+        Ok((self.top1(), activations.then_some(hidden)))
+    }
+    fn logits(&mut self) -> Result<Vec<f32>> {
+        Ok(self.logits.clone())
+    }
+}
+
+// ---- writing oracle bundles ----
+
+/// One prompt's run as the oracle writes it.
+#[derive(Clone)]
+struct Written {
+    ids: Vec<u32>,
+    /// [n, vocab]
+    logits: Vec<f32>,
+    vocab: usize,
+    /// hidden[i] is [n, width] bf16
+    hidden: Vec<Vec<u16>>,
+    width: usize,
+}
+
+/// The reference run of `ids`: every position through the CPU decode step.
+fn reference_run(ids: &[u32]) -> Written {
+    let m = tiny();
+    let w = weights(&m);
+    let mut cache = KvCache::new(&m, m.layers as usize, 64);
+    let (vocab, width) = (m.vocab as usize, m.hidden as usize);
+    let mut logits = vec![];
+    let mut hidden = vec![vec![]; m.layers as usize + 1];
+    for (pos, &t) in ids.iter().enumerate() {
+        let tr = decode_step(&m, &w, &mut cache, t as usize, pos).unwrap();
+        logits.extend(tr.logits.iter().map(|&x| x as f32));
+        hidden[0].extend_from_slice(&w.embed[t as usize * width..(t as usize + 1) * width]);
+        for (i, h) in tr.after_mlp.iter().enumerate() {
+            hidden[i + 1].extend_from_slice(h);
+        }
+    }
+    Written { ids: ids.to_vec(), logits, vocab, hidden, width }
+}
+
+/// The reference run again, as a second run with different kernel rounding would give it: each
+/// logit moved by up to 0.01, and some activations by one bf16 step.
+fn rounded_differently(r: &Written) -> Written {
+    let mut o = r.clone();
+    for (i, x) in o.logits.iter_mut().enumerate() {
+        *x += 0.01 * ((i * 7919 % 13) as f32 - 6.0) / 6.0;
+    }
+    for h in &mut o.hidden {
+        for (i, x) in h.iter_mut().enumerate() {
+            if i % 5 == 0 {
+                *x = x.wrapping_add(1);
+            }
+        }
+    }
+    o
+}
+
+fn safetensors(tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) -> Vec<u8> {
+    let mut header = serde_json::Map::new();
+    let mut offset = 0;
+    for (name, dtype, shape, data) in tensors {
+        header.insert(name.to_string(), serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [offset, offset + data.len()] }));
+        offset += data.len();
+    }
+    let h = serde_json::to_vec(&header).unwrap();
+    let mut out = (h.len() as u64).to_le_bytes().to_vec();
+    out.extend(h);
+    for (.., data) in tensors {
+        out.extend(data);
+    }
+    out
+}
+
+fn dump_bytes(w: &Written) -> Vec<u8> {
+    let n = w.ids.len();
+    let mut t: Vec<(String, &str, Vec<usize>, Vec<u8>)> = vec![
+        ("input_ids".into(), "I64", vec![n], w.ids.iter().flat_map(|&x| i64::from(x).to_le_bytes()).collect()),
+        ("logits".into(), "F32", vec![n, w.vocab], w.logits.iter().flat_map(|x| x.to_le_bytes()).collect()),
+    ];
+    for (i, h) in w.hidden.iter().enumerate() {
+        t.push((format!("hidden.{i}"), "BF16", vec![n, w.width], h.iter().flat_map(|x| x.to_le_bytes()).collect()));
+    }
+    safetensors(&t.iter().map(|(a, b, c, d)| (a.as_str(), *b, c.clone(), d.clone())).collect::<Vec<_>>())
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("sparkforge-gate-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn put(dir: &Path, rel: &str, bytes: &[u8]) {
+    let p = dir.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, bytes).unwrap();
+}
+
+/// Writes manifest.json over every file under `dir` (except itself).
+fn manifest(dir: &Path, set: &str, run: &str) {
+    fn walk(root: &Path, d: &Path, out: &mut serde_json::Map<String, serde_json::Value>) {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else if p.file_name().unwrap() != "manifest.json" {
+                let b = std::fs::read(&p).unwrap();
+                let digest: String = sha2::Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect();
+                out.insert(p.strip_prefix(root).unwrap().to_str().unwrap().into(), serde_json::json!({ "sha256": digest, "bytes": b.len() }));
+            }
+        }
+    }
+    let mut files = serde_json::Map::new();
+    walk(dir, dir, &mut files);
+    let m = serde_json::json!({ "format": gate::ORACLE_FORMAT, "set": set, "run": run, "files": files, "model": "tiny" });
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+}
+
+fn parse(w: &Written) -> Dump {
+    Dump::parse(Path::new("test"), &dump_bytes(w)).unwrap()
+}
+
+/// The floor over every position, as `floor.json` records it.
+fn floor_json(refs: &[Written], others: &[Written]) -> Floor {
+    let results: Vec<_> = refs.iter().zip(others).map(|(r, o)| gate::compare(&parse(r), &parse(o).run).unwrap()).collect();
+    gate::as_floor(&gate::pool(&results).unwrap())
+}
+
+/// A fixed-set bundle for `prompts`, run `run`, with `floor.json` from [`floor_json`] unless given.
+fn fixed_bundle(name: &str, prompts: &[Vec<u32>], run: &str, recorded: Option<Floor>) -> PathBuf {
+    let dir = scratch(name);
+    let refs: Vec<Written> = prompts.iter().map(|p| reference_run(p)).collect();
+    let others: Vec<Written> = refs.iter().map(rounded_differently).collect();
+    put(&dir, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "fixed": prompts })).unwrap());
+    for (n, (r, o)) in refs.iter().zip(&others).enumerate() {
+        put(&dir, &format!("reference/fixed/{n}.safetensors"), &dump_bytes(r));
+        put(&dir, &format!("floor/fixed/{n}.safetensors"), &dump_bytes(o));
+    }
+    let mut f = serde_json::to_value(recorded.unwrap_or_else(|| floor_json(&refs, &others))).unwrap();
+    f["runs"] = 2.into();
+    put(&dir, "floor.json", &serde_json::to_vec(&f).unwrap());
+    manifest(&dir, "fixed", run);
+    dir
+}
+
+fn held_out_bundle(name: &str, prompts: &[Vec<u32>], run: &str) -> PathBuf {
+    let dir = scratch(name);
+    put(&dir, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "held_out": prompts })).unwrap());
+    for (n, p) in prompts.iter().enumerate() {
+        put(&dir, &format!("reference/held_out/{n}.safetensors"), &dump_bytes(&reference_run(p)));
+    }
+    manifest(&dir, "held_out", run);
+    dir
+}
+
+/// `count` prompts of `len` tokens each.
+fn prompts(count: usize, len: usize) -> Vec<Vec<u32>> {
+    (0..count).map(|p| (0..len).map(|t| ((t * 7 + p * 11 + 3) % 40) as u32).collect()).collect()
+}
+
+fn gate_with(fault: Fault, fixed: &Path, held_out: Option<&Path>) -> Result<gate::Report> {
+    gate::gate(&mut Session::new(Engine::new(fault)), fixed, held_out)
+}
+
+fn check<'a>(r: &'a gate::Report, set: usize, name: &str) -> &'a gate::Check {
+    r.sets[set].verdict.checks.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("no check {name}"))
+}
+
+// ---- the spec's scenarios ----
+
+#[test]
+fn the_reference_itself_passes_with_every_difference_zero() {
+    let dir = fixed_bundle("self", &prompts(3, 9), "run-a", None);
+    let held = held_out_bundle("self-held", &prompts(2, 6), "run-a");
+    let r = gate_with(Fault::default(), &dir, Some(&held)).unwrap();
+    assert!(r.pass, "{}", r.text());
+    assert_eq!(r.sets.len(), 2);
+    for s in &r.sets {
+        assert_eq!(s.metrics.top1_agreement, 1.0);
+        assert!(s.metrics.per_layer_error.iter().chain(&s.metrics.per_layer_rel_rms).all(|&e| e == 0.0), "{:?}", s.metrics);
+        assert_eq!((s.metrics.mean_abs_logprob_diff, s.metrics.p99_abs_logprob_diff, s.metrics.mean_loglik_diff), (0.0, 0.0, 0.0));
+        // Embedding plus both blocks.
+        assert_eq!(s.metrics.per_layer_error.len(), 3);
+    }
+    assert_eq!(r.sets[0].metrics.positions, 27);
+    // The rounding difference gives every limit a measured floor.
+    assert!(r.floor.per_layer_error.iter().all(|&e| e > 0.0) && r.floor.mean_abs_logprob_diff > 0.0, "{:?}", r.floor);
+}
+
+#[test]
+fn top1_agreement_of_97_5_percent_passes() {
+    // 4 prompts of 10: 40 positions, one wrong.
+    let dir = fixed_bundle("top1-975", &prompts(4, 10), "run-a", None);
+    let r = gate_with(Fault { wrong_top1: vec![17], ..Fault::default() }, &dir, None).unwrap();
+    let c = check(&r, 0, "top-1 agreement");
+    assert_eq!((r.sets[0].metrics.positions, c.value), (40, 0.975));
+    assert!(c.pass && r.pass, "{}", r.text());
+}
+
+#[test]
+fn top1_agreement_of_96_4_percent_fails() {
+    // 4 prompts of 7: 28 positions, one wrong, 27/28 = 96.43%.
+    let dir = fixed_bundle("top1-964", &prompts(4, 7), "run-a", None);
+    let r = gate_with(Fault { wrong_top1: vec![9], ..Fault::default() }, &dir, None).unwrap();
+    let c = check(&r, 0, "top-1 agreement");
+    assert_eq!(r.sets[0].metrics.positions, 28);
+    assert!((c.value - 27.0 / 28.0).abs() < 1e-12);
+    assert!(!c.pass && !r.pass, "{}", r.text());
+    // Only top-1 failed: the logprobs and activations are the reference's.
+    assert!(r.sets[0].verdict.checks.iter().filter(|c| c.name != "top-1 agreement").all(|c| c.pass), "{}", r.text());
+}
+
+#[test]
+fn doubled_logits_with_top1_unchanged_fail() {
+    let dir = fixed_bundle("doubled", &prompts(3, 8), "run-a", None);
+    let r = gate_with(Fault { logit_scale: 2.0, ..Fault::default() }, &dir, None).unwrap();
+    assert_eq!(check(&r, 0, "top-1 agreement").value, 1.0);
+    for name in ["mean abs logprob diff", "p99 abs logprob diff", "mean log-likelihood diff"] {
+        assert!(!check(&r, 0, name).pass, "{name} passed:\n{}", r.text());
+    }
+    assert!(!r.pass);
+    // The activations are untouched.
+    assert!((0..3).all(|i| check(&r, 0, &format!("hidden.{i} error")).pass), "{}", r.text());
+}
+
+#[test]
+fn a_wrong_layer_fails_that_layer_alone() {
+    let dir = fixed_bundle("layer", &prompts(2, 6), "run-a", None);
+    let r = gate_with(Fault { bump: Some((1, 0.5)), ..Fault::default() }, &dir, None).unwrap();
+    assert!(!check(&r, 0, "hidden.1 error").pass, "{}", r.text());
+    assert!(check(&r, 0, "hidden.0 error").pass && check(&r, 0, "hidden.2 error").pass, "{}", r.text());
+    assert!(r.sets[0].metrics.per_layer_rel_rms[1] > 0.0);
+    assert!(!r.pass);
+    assert!(r.text().contains("relative RMS"), "{}", r.text());
+}
+
+#[test]
+fn a_failing_held_out_set_fails_the_gate() {
+    let fixed = fixed_bundle("held-fail", &prompts(2, 6), "run-a", None);
+    let held = held_out_bundle("held-fail-held", &prompts(2, 6), "run-a");
+    // Answers 0 to 11 are the fixed set's 12 positions; the held-out set's start at 12.
+    let r = gate_with(Fault { wrong_top1: vec![12, 13, 14], ..Fault::default() }, &fixed, Some(&held)).unwrap();
+    assert!(r.sets[0].verdict.pass && !r.sets[1].verdict.pass && !r.pass, "{}", r.text());
+}
+
+// ---- limits ----
+
+fn floor_of(v: f64) -> Floor {
+    Floor { per_layer_error: vec![v, 2.0 * v], top1_agreement: 0.98, mean_abs_logprob_diff: v, p99_abs_logprob_diff: 3.0 * v, mean_loglik_diff: v }
+}
+
+#[test]
+fn limits_are_one_and_a_half_floors_and_a_zero_floor_falls_back_to_the_verify_tolerance() {
+    let l = Limits::from_floor(&floor_of(0.01)).unwrap();
+    assert_eq!(l.per_layer_error, vec![1.5 * 0.01, 1.5 * 0.02]);
+    assert_eq!((l.mean_abs_logprob_diff, l.p99_abs_logprob_diff, l.mean_loglik_diff, l.min_top1), (1.5 * 0.01, 1.5 * 0.03, 1.5 * 0.01, 0.965));
+    let zero = Limits::from_floor(&floor_of(0.0)).unwrap();
+    assert_eq!(ZERO_FLOOR_LIMIT, 1.0 / 64.0);
+    assert!(zero.per_layer_error.iter().chain([&zero.mean_abs_logprob_diff, &zero.p99_abs_logprob_diff, &zero.mean_loglik_diff]).all(|&v| v == ZERO_FLOOR_LIMIT));
+}
+
+#[test]
+fn a_negative_or_non_finite_floor_gives_no_limits() {
+    for v in [-1e-3, f64::NAN, f64::INFINITY] {
+        assert!(Limits::from_floor(&floor_of(v)).is_err(), "{v}");
+    }
+}
+
+fn metrics(top1: f64, value: f64) -> Metrics {
+    Metrics { prompts: 1, positions: 1000, per_layer_error: vec![value, value], per_layer_rel_rms: vec![0.0, 0.0], top1_agreement: top1, mean_abs_logprob_diff: value, p99_abs_logprob_diff: value, mean_loglik_diff: value }
+}
+
+#[test]
+fn judge_holds_each_bound_at_its_edge_and_fails_nan() {
+    let l = Limits::from_floor(&Floor { per_layer_error: vec![0.02, 0.02], top1_agreement: 1.0, mean_abs_logprob_diff: 0.02, p99_abs_logprob_diff: 0.02, mean_loglik_diff: 0.02 }).unwrap();
+    assert!(gate::judge(&metrics(MIN_TOP1, 0.03), &l, Scope::Full).unwrap().pass);
+    assert!(!gate::judge(&metrics(0.964, 0.0), &l, Scope::Full).unwrap().pass);
+    assert!(!gate::judge(&metrics(1.0, 0.0301), &l, Scope::Full).unwrap().pass);
+    assert!(!gate::judge(&metrics(f64::NAN, 0.0), &l, Scope::Full).unwrap().pass);
+    let v = gate::judge(&metrics(1.0, f64::NAN), &l, Scope::Full).unwrap();
+    assert!(v.checks.iter().filter(|c| c.name != "top-1 agreement").all(|c| !c.pass));
+    // Output-only leaves the layers out.
+    let v = gate::judge(&metrics(1.0, 0.0), &l, Scope::OutputOnly).unwrap();
+    assert!(v.pass && v.checks.iter().all(|c| !c.name.starts_with("hidden.")) && v.checks.len() == 4);
+    // A layer count that isn't the floor's is an error, not a verdict.
+    let mut m = metrics(1.0, 0.0);
+    m.per_layer_error.pop();
+    assert!(gate::judge(&m, &l, Scope::Full).is_err());
+}
+
+// ---- the metrics are floor.py's ----
+
+/// A hand-built pair of runs whose `floor.py` result is written below. Every value is a short
+/// formula, so sparkforge-probes `SHA-773-gate/floor_py_hand_case.py` builds the same arrays.
+fn hand_runs() -> (Vec<Written>, Vec<Written>) {
+    let (vocab, width, layers) = (5, 3, 2);
+    let (mut refs, mut others) = (vec![], vec![]);
+    for p in 0..2usize {
+        let n = 4 + p;
+        let ids: Vec<u32> = (0..n).map(|t| ((3 * t + p) % 5) as u32).collect();
+        let lr: Vec<f32> = (0..n * vocab).map(|i| { let (t, v) = (i / vocab, i % vocab); (((t * 7 + v * 3 + p) % 11) as f64 * 0.25 - 1.0) as f32 }).collect();
+        let lo: Vec<f32> = (0..n * vocab).map(|i| { let (t, v) = (i / vocab, i % vocab); (f64::from(lr[i]) + ((t + 2 * v + p) % 5) as f64 * 0.2 - 0.4) as f32 }).collect();
+        let hr: Vec<Vec<f32>> = (0..layers).map(|l| (0..n * width).map(|j| { let (t, k) = (j / width, j % width); (((t * 5 + k * 3 + l) % 9) as f64 * 0.5 - 2.0) as f32 }).collect()).collect();
+        let ho: Vec<Vec<f32>> = hr.iter().enumerate().map(|(l, h)| h.iter().enumerate().map(|(j, &x)| { let (t, k) = (j / width, j % width); (f64::from(x) + ((t + k + l) % 4) as f64 * 0.003) as f32 }).collect()).collect();
+        // Stored as f32 here, so the hidden values go in as raw f32 bytes.
+        let to_written = |logits: Vec<f32>, hidden: &[Vec<f32>]| Written { ids: ids.clone(), logits, vocab, hidden: hidden.iter().map(|h| h.iter().flat_map(|x| { let b = x.to_bits(); [b as u16, (b >> 16) as u16] }).collect()).collect(), width };
+        refs.push(to_written(lr, &hr));
+        others.push(to_written(lo, &ho));
+    }
+    (refs, others)
+}
+
+/// [`dump_bytes`] with the activations as F32 (each `hidden` row holds two u16 halves per value).
+fn dump_bytes_f32(w: &Written) -> Vec<u8> {
+    let n = w.ids.len();
+    let mut t: Vec<(String, &str, Vec<usize>, Vec<u8>)> = vec![
+        ("input_ids".into(), "I64", vec![n], w.ids.iter().flat_map(|&x| i64::from(x).to_le_bytes()).collect()),
+        ("logits".into(), "F32", vec![n, w.vocab], w.logits.iter().flat_map(|x| x.to_le_bytes()).collect()),
+    ];
+    for (i, h) in w.hidden.iter().enumerate() {
+        t.push((format!("hidden.{i}"), "F32", vec![n, w.width], h.iter().flat_map(|x| x.to_le_bytes()).collect()));
+    }
+    safetensors(&t.iter().map(|(a, b, c, d)| (a.as_str(), *b, c.clone(), d.clone())).collect::<Vec<_>>())
+}
+
+#[test]
+fn the_metrics_reproduce_floor_py_on_a_hand_built_case() {
+    let (refs, others) = hand_runs();
+    let results: Vec<_> = refs
+        .iter()
+        .zip(&others)
+        .map(|(r, o)| {
+            let (r, o) = (Dump::parse(Path::new("r"), &dump_bytes_f32(r)).unwrap(), Dump::parse(Path::new("o"), &dump_bytes_f32(o)).unwrap());
+            gate::compare(&r, &o.run).unwrap()
+        })
+        .collect();
+    let got = gate::as_floor(&gate::pool(&results).unwrap());
+    // floor.floor([floor.compare(ref, other) for each prompt]) over the same arrays: sparkforge-probes
+    // SHA-773-gate/floor_py_hand_case.py, run against the harness's floor.py with numpy 2.5.5.
+    let want = Floor {
+        per_layer_error: vec![0.004500001668930054, 0.004500001668930054],
+        top1_agreement: 0.8888888888888888,
+        mean_abs_logprob_diff: 0.24917611539383566,
+        p99_abs_logprob_diff: 0.4286428904542975,
+        mean_loglik_diff: 0.05884235095101431,
+    };
+    gate::check_floor(&want, &got).unwrap_or_else(|e| panic!("{e:#}\ngot {got:?}"));
+}
+
+#[test]
+fn percentile_interpolates_as_numpy_does() {
+    // np.percentile's results (numpy 2.5.5), to the last bit or within one rounding.
+    let close = |a: f64, b: f64| (a - b).abs() <= 1e-15 * b.abs();
+    assert!(close(gate::percentile(&[1.0, 2.0, 3.0, 4.0], 99.0), 3.9699999999999998));
+    let v: Vec<f64> = (0..7).map(|i| i as f64 * 0.37).collect();
+    assert!(close(gate::percentile(&v, 99.0), 2.1977999999999995));
+    assert!(close(gate::percentile(&v, 30.0), 0.6659999999999999));
+    assert_eq!(gate::percentile(&[5.0], 99.0), 5.0);
+    assert_eq!(gate::percentile(&[3.0, 1.0, 2.0], 50.0), 2.0);
+    assert!(gate::percentile(&[1.0, f64::NAN], 99.0).is_nan());
+}
+
+// ---- refused bundles ----
+
+#[test]
+fn a_file_that_doesnt_match_the_manifest_is_refused() {
+    let dir = fixed_bundle("tampered", &prompts(2, 5), "run-a", None);
+    let p = dir.join("reference/fixed/1.safetensors");
+    let mut b = std::fs::read(&p).unwrap();
+    let last = b.len() - 1;
+    b[last] ^= 1;
+    std::fs::write(&p, &b).unwrap();
+    let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
+    assert!(e.contains("sha256 digest"), "{e}");
+    b.push(0);
+    std::fs::write(&p, &b).unwrap();
+    let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
+    assert!(e.contains("bytes"), "{e}");
+}
+
+#[test]
+fn a_symlinked_file_is_refused() {
+    let dir = fixed_bundle("symlink", &prompts(2, 5), "run-a", None);
+    let p = dir.join("floor.json");
+    let copy = dir.join("..").join(format!("sparkforge-gate-test-{}-floor-copy.json", std::process::id()));
+    std::fs::rename(&p, &copy).unwrap();
+    std::os::unix::fs::symlink(&copy, &p).unwrap();
+    assert!(gate_with(Fault::default(), &dir, None).is_err());
+    std::fs::remove_file(copy).unwrap();
+}
+
+#[test]
+fn bundles_of_another_format_set_or_run_are_refused() {
+    let dir = fixed_bundle("format", &prompts(2, 5), "run-a", None);
+    let m = dir.join("manifest.json");
+    let text = std::fs::read_to_string(&m).unwrap();
+    std::fs::write(&m, text.replace(gate::ORACLE_FORMAT, "sparkforge-oracle/2")).unwrap();
+    assert!(format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err()).contains("oracle format"));
+    std::fs::write(&m, &text).unwrap();
+    // The fixed bundle given as the held-out one.
+    assert!(format!("{:#}", gate_with(Fault::default(), &dir, Some(&dir)).unwrap_err()).contains("set"));
+    let held = held_out_bundle("format-held", &prompts(1, 5), "run-b");
+    let e = format!("{:#}", gate_with(Fault::default(), &dir, Some(&held)).unwrap_err());
+    assert!(e.contains("different oracle runs"), "{e}");
+}
+
+#[test]
+fn a_floor_json_the_floor_runs_dont_reproduce_is_refused() {
+    let p = prompts(2, 5);
+    let refs: Vec<Written> = p.iter().map(|x| reference_run(x)).collect();
+    let mut f = floor_json(&refs, &refs.iter().map(rounded_differently).collect::<Vec<_>>());
+    f.mean_abs_logprob_diff *= 1.01;
+    let dir = fixed_bundle("floor-off", &p, "run-a", Some(f));
+    let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
+    assert!(e.contains("mean_abs_logprob_diff"), "{e}");
+}
+
+#[test]
+fn a_reference_whose_ids_differ_from_prompts_json_is_refused() {
+    let dir = fixed_bundle("ids", &prompts(2, 5), "run-a", None);
+    put(&dir, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "fixed": [[1, 2, 3, 4, 5], [5, 4, 3, 2, 1]] })).unwrap());
+    manifest(&dir, "fixed", "run-a");
+    let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
+    assert!(e.contains("input_ids differ"), "{e}");
+}
+
+#[test]
+fn a_report_inside_an_oracle_bundle_is_refused() {
+    let dir = fixed_bundle("report", &prompts(1, 3), "run-a", None);
+    assert!(gate::refuse_inside(&dir.join("report.json"), &[&dir]).is_err());
+    assert!(gate::refuse_inside(&dir.join("reference/report.json"), &[&dir]).is_err());
+    assert!(gate::refuse_inside(&dir.join("../elsewhere.json"), &[&dir]).is_ok());
+}
+
+// ---- the pipe ----
+
+#[test]
+fn base64_decodes_what_serve_writes() {
+    for n in 0..12 {
+        let bytes: Vec<u8> = (0..n).map(|i| (i * 37 + 5) as u8).collect();
+        assert_eq!(gate::unbase64(&base64(&bytes)).unwrap(), bytes);
+    }
+    for bad in ["A", "AB=C", "A===", "AB*C", "AA==AAAA"] {
+        assert!(gate::unbase64(bad).is_err(), "{bad}");
+    }
+}
+
+/// A transport that answers with canned lines.
+struct Canned(Vec<String>);
+
+impl gate::Transport for Canned {
+    fn ask(&mut self, _: &str) -> Result<String> {
+        Ok(self.0.remove(0))
+    }
+}
+
+#[test]
+fn answers_that_break_the_protocol_are_refused() {
+    let ok1 = r#"{"position":1,"top1":3,"expect":7,"logprob":-1.0}"#;
+    let act = base64(&[0u8; 4]);
+    let ok2 = format!(r#"{{"position":2,"top1":3,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
+    // Width 2, one boundary, prompt [5, 7].
+    assert!(gate::observe(&mut Canned(vec![ok1.into(), ok2.clone()]), &[5, 7], 1, 2).is_ok());
+    let cases = [
+        vec![ok1.replace("\"position\":1", "\"position\":2"), ok2.clone()],
+        vec![ok1.replace("\"expect\":7", "\"expect\":8"), ok2.clone()],
+        vec![ok1.replace(",\"logprob\":-1.0", ""), ok2.clone()],
+        vec![ok1.into(), ok2.replace("bf16", "f16")],
+        vec![ok1.into(), ok2.replace(&act, &base64(&[0u8; 6]))],
+        vec![ok1.into(), ok2.replace(",\"activations\":{\"dtype\":\"bf16\",\"hidden\":[\"AAAAAA==\"]}", "")],
+        vec![ok1.into(), r#"{"error":"engine failed"}"#.into()],
+        vec![ok1.replace("}", ",\"extra\":1}"), ok2.clone()],
+    ];
+    for (i, c) in cases.into_iter().enumerate() {
+        assert!(gate::observe(&mut Canned(c), &[5, 7], 1, 2).is_err(), "case {i}");
+    }
+}
+
+#[test]
+fn a_null_logprob_counts_as_an_infinite_difference() {
+    let dir = fixed_bundle("null", &prompts(1, 4), "run-a", None);
+    let b = Bundle::open(&dir, "fixed").unwrap();
+    let ids = &b.prompts().unwrap()[0];
+    let r = b.reference(0, ids).unwrap();
+    let mut o = r.restricted(&gate::decode_positions(ids.len()));
+    o.logprob[1] = None;
+    let m = gate::pool(&[gate::compare(&r, &o).unwrap()]).unwrap();
+    assert!(m.mean_abs_logprob_diff.is_nan() || m.mean_abs_logprob_diff.is_infinite());
+    let l = Limits::from_floor(&floor_of(0.01)).unwrap();
+    let mut l3 = l.clone();
+    l3.per_layer_error = vec![1.0; 3];
+    assert!(!gate::judge(&m, &l3, Scope::Full).unwrap().pass);
+}
+
+#[test]
+fn an_engine_that_exits_is_an_error_not_a_hang() {
+    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), "exit 3".into()]).unwrap();
+    let e = format!("{:#}", gate::observe(&mut p, &[1, 2], 1, 2).unwrap_err());
+    assert!(e.contains("closed its output") || e.contains("writing a request"), "{e}");
+}
+
+#[test]
+fn an_engine_command_runs_the_gate_through_a_real_pipe() {
+    // `sh` replaying the answers a reference engine gives, read from a file.
+    let dir = fixed_bundle("pipe", &prompts(1, 3), "run-a", None);
+    let ids = Bundle::open(&dir, "fixed").unwrap().prompts().unwrap()[0].clone();
+    let mut s = Session::new(Engine::new(Fault::default()));
+    let mut lines = vec![];
+    let mut rec = Recorder { inner: &mut s, lines: &mut lines };
+    gate::observe(&mut rec, &ids, 3, 64).unwrap();
+    let answers = dir.join("../pipe-answers.txt");
+    std::fs::write(&answers, lines.join("\n") + "\n").unwrap();
+    let script = format!("exec 3<{}; while read -r req; do read -r ans <&3; printf '%s\\n' \"$ans\"; done", answers.display());
+    let mut p = gate::Pipe::spawn(&["/bin/sh".into(), "-c".into(), script]).unwrap();
+    let b = Bundle::open(&dir, "fixed").unwrap();
+    let (limits, _) = gate::pipe_limits(&b).unwrap();
+    let (m, v) = gate::run_set(&mut p, &b, &limits).unwrap();
+    assert!(v.pass, "{m:?}");
+    std::fs::remove_file(answers).unwrap();
+}
+
+struct Recorder<'a, T> {
+    inner: &'a mut T,
+    lines: &'a mut Vec<String>,
+}
+
+impl<T: gate::Transport> gate::Transport for Recorder<'_, T> {
+    fn ask(&mut self, request: &str) -> Result<String> {
+        let a = self.inner.ask(request)?;
+        self.lines.push(a.clone());
+        Ok(a)
+    }
+}
+
+#[test]
+fn a_nan_activation_fails_its_layer() {
+    let dir = fixed_bundle("nan", &prompts(2, 4), "run-a", None);
+    let b = Bundle::open(&dir, "fixed").unwrap();
+    let ps = b.prompts().unwrap();
+    let results: Vec<_> = ps
+        .iter()
+        .enumerate()
+        .map(|(n, ids)| {
+            let r = b.reference(n, ids).unwrap();
+            let mut o = r.restricted(&gate::decode_positions(ids.len()));
+            if n == 0 {
+                o.hidden[2][5] = f32::NAN;
+            }
+            gate::compare(&r, &o).unwrap()
+        })
+        .collect();
+    let m = gate::pool(&results).unwrap();
+    assert!(m.per_layer_error[2].is_nan() && m.per_layer_error[1] == 0.0, "{m:?}");
+    let mut l = Limits::from_floor(&floor_of(0.01)).unwrap();
+    l.per_layer_error = vec![1.0; 3];
+    let v = gate::judge(&m, &l, Scope::Full).unwrap();
+    assert!(!v.pass && !v.checks.iter().find(|c| c.name == "hidden.2 error").unwrap().pass);
+}

@@ -109,7 +109,21 @@ cargo run --release --features cuda -- generate /path/to/llama-3.1-8b --tokens 1
     --steps 48 --check 3 --tokenizer tokenizer.json --bench-ctx 1024,4096,32768 \
     --bench-prefill 2048,8192   # prompt in one prefill pass, then greedy decode, one graph per step
     # add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
+./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --json gate.json \
+    -- ./target/release/sparkforge generate /path/to/llama-3.1-8b --serve-steps   # correctness gate, below
 ```
+
+`gate` drives any engine that speaks the step pipe (`generate --serve-steps`, protocol in `src/serve.rs`)
+teacher-forced over an onboarding oracle bundle's prompts: a prefill of each prompt's first token, then one
+decode per token with activations. It compares the engine's top-1 tokens, next-token logprobs and the residual
+stream at every layer boundary with the oracle's reference. It passes when top-1 agreement is at least 96.5% and
+every other metric (per-layer error, mean and p99 absolute logprob difference, mean log-likelihood difference)
+is at most 1.5 times the reference's noise floor, or 1/64 where that floor is zero. It exits 1 on FAIL. The
+metrics are `harness/src/sparkforge_harness/floor.py`'s. Because the pipe returns activations only for decode
+positions, the limits come from a floor recomputed from the oracle's two reference runs over those same
+positions. The gate first checks that the same computation over every position reproduces `floor.json`. Every
+bundle file is read only after its sha256 digest and size match the bundle's manifest. A golden dump from any
+other engine is used by writing it in the oracle's format.
 
 Example plan output (Llama 3.1 8B, BF16): weights 15.0 GiB, decode needs about 19.3 GB per token, so the
 ceiling is about 12 tok/s at 235 GB/s. Attention runs 8 kv-heads × 12 splits = 96 CTAs. Prefill tiles land on
