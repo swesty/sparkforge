@@ -29,6 +29,9 @@ class Stub:
         self.stall_after_usage = stall_after_usage  # seconds a stream stalls after its usage event
         self.close_before_done = False              # end a stream (cleanly) before its [DONE] event
         self.unterminated_done = False              # send [DONE] without its blank line, then close
+        self.progress_then_close = False            # a delta carrying interim usage, then close
+        self.content_type = "text/event-stream"     # what a stream is labelled
+        self.echo_key_401 = False                   # answer 401 quoting the Authorization header
         self.bodies: list[dict] = []
         self.headers: list[dict] = []
         self.close_next = 0      # close the connection after reading this many requests, without replying
@@ -55,6 +58,8 @@ class Stub:
                     return
                 if stub.hold is not None:
                     stub.hold.wait(10)
+                if stub.echo_key_401:
+                    return self._json(401, {"error": {"message": f"bad header: Authorization: {self.headers['Authorization']}"}})
                 if stub.reject_field and stub.reject_field in body:
                     return self._json(400, {"error": {"message": f"unsupported parameter {stub.reject_field}"}})
                 cap = body.get("max_tokens", body.get("max_completion_tokens"))
@@ -62,9 +67,15 @@ class Stub:
                          "completion_tokens": stub.overbill if stub.overbill is not None else min(cap, stub.completion)}
                 if body.get("stream"):
                     self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Type", stub.content_type)
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    if stub.progress_then_close:
+                        progress = {"prompt_tokens": usage["prompt_tokens"], "completion_tokens": 1}
+                        self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": {"content": "h"}, "finish_reason": None}],
+                                                                  "usage": progress}).encode() + b"\n\n")
+                        self.close_connection = True
+                        return
                     self.wfile.write(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
                     if (body.get("stream_options") or {}).get("include_usage"):
                         if stub.split_usage:
@@ -871,3 +882,81 @@ def test_a_done_marker_without_its_blank_line_is_incomplete(tmp_path):
     assert s == 200 and isinstance(got, http.client.IncompleteRead), got
     assert p.records[-1]["error"] == "the endpoint's stream ended before [DONE]"
     stub.server.shutdown()
+
+
+# -- review cycle 5 (the second after the reset) -----------------------------------------------------
+
+def test_interim_usage_is_not_taken_for_the_final_count(tmp_path):
+    stub = Stub(completion=1)
+    stub.progress_then_close = True
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+    stream_until_closed(base + URL, chat(max_tokens=50, stream=True,
+                                         stream_options={"include_usage": True, "continuous_usage_stats": True}))
+    assert stub.bodies[-1]["stream_options"] == {"include_usage": True}
+    r = p.records[-1]
+    # Only a progress count arrived: the request stays charged at its whole reservation.
+    assert r["outcome"] == "unreconciled" and r["charged_tokens"] == r["input_estimate"] + 50
+    stub.server.shutdown()
+
+
+def test_final_usage_on_a_finished_choice_counts():
+    final = {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}
+    interim = {"choices": [{"delta": {"content": "x"}, "finish_reason": None}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
+    assert px.final_usage_of(final) == (3, 2) and px.final_usage_of(interim) is None
+    assert px.final_usage_of({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}) == (3, 2)
+
+
+def test_an_endpoint_reply_echoing_the_key_reaches_the_agent_without_it(tmp_path):
+    stub = Stub()
+    stub.echo_key_401 = True
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+    s, body = post(base + URL, chat(max_tokens=10))
+    assert s == 401 and b"Authorization: Bearer <key>" in body and b"sk-test-secret" not in body
+    stub.server.shutdown()
+
+
+@pytest.mark.parametrize("how", ["deleted", "moved", "replaced"])
+def test_a_ledger_moved_away_mid_run_stops_it(tmp_path, stub, how):
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+    assert post(base + URL, chat(max_tokens=10))[0] == 200
+    ledger = tmp_path / "proxy.jsonl"
+    if how == "deleted":
+        ledger.unlink()
+    elif how == "moved":
+        ledger.rename(tmp_path / "elsewhere.jsonl")
+    else:
+        ledger.unlink()
+        ledger.write_text("")
+    s, body = post(base + URL, chat(max_tokens=10))
+    assert s == 429 and b"ledger" in body and len(stub.bodies) == 1  # refused before it was sent
+    assert "while the run was writing it" in p.stop_reason
+
+
+def test_one_model_name_with_two_configurations_is_refused():
+    a, b = model(prompt_overhead=0), model(prompt_overhead=128)
+    with pytest.raises(px.ConfigError, match="configure model coder-1 two different ways"):
+        px.ProxyConfig(endpoint="https://api.example.com/v1", api_key="k", token_limit=1000,
+                       roles={"planner": px.RoleConfig(a, 8), "implementer": px.RoleConfig(b, 8)})
+    px.ProxyConfig(endpoint="https://api.example.com/v1", api_key="k", token_limit=1000,
+                   roles={"planner": px.RoleConfig(a, 8), "implementer": px.RoleConfig(model(prompt_overhead=0), 16)})
+
+
+def test_a_mixed_case_event_stream_is_streamed_and_settled(tmp_path):
+    stub = Stub(completion=1)
+    stub.content_type = "Text/Event-Stream; charset=utf-8"
+    p, base, _ = start(tmp_path, stub, token_limit=10_000)
+    s, body = stream_until_closed(base + URL, chat(max_tokens=10, stream=True))
+    assert s == 200 and isinstance(body, bytes) and body.rstrip().endswith(b"data: [DONE]")
+    assert p.records[-1]["outcome"] == "settled" and p.records[-1]["completion_tokens"] == 1
+    stub.server.shutdown()
+
+
+def test_a_refused_request_with_a_body_ends_its_connection(tmp_path, stub):
+    p, base, server = start(tmp_path, stub)
+    c = socket.create_connection(server.server_address, timeout=10)
+    c.sendall(b"PUT /x HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\npayload\r\n")
+    data = b""
+    while chunk := c.recv(65536):
+        data += chunk
+    c.close()
+    assert data.startswith(b"HTTP/1.1 404") and b"Connection: close" in data and data.count(b"HTTP/1.1 ") == 1

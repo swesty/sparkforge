@@ -21,7 +21,9 @@ token limit, and of the dollar limit at the configured prices:
   only in the field the model takes. A byte-counted body shrinks with its cap's digits, so a request
   that doesn't fit at its own cap is tried again at the largest cap with fewer digits.
 
-The reservation is settled against the usage the response reports (a stream is asked to report it).
+The reservation is settled against the final usage the response reports (a stream is asked to
+report it once, at its end; interim progress counts, as `continuous_usage_stats` would send, are
+not taken for it).
 A request that was sent but reported no usage (the connection closed, it timed out, the reply was
 malformed or an error) may still have been billed, so its whole reservation stays charged and it is
 listed as unreconciled; a retry is a new request with its own reservation.
@@ -47,10 +49,12 @@ counted. A stream is relayed with chunked transfer encoding and ended with its l
 after the endpoint's `[DONE]`: a stream the endpoint broke off reaches the agent as an incomplete
 response, never as a finished one. A refused request whose body was left unread is answered with
 `Connection: close`, so the rest of that body is never read as another request. The proxy appends one JSON line per request to its ledger file, which must not exist when the proxy
-starts: each run has its own, so no earlier run's spending is silently forgotten. It uses no proxy from the
+starts: each run has its own, so no earlier run's spending is silently forgotten. The proxy holds
+the ledger open for the run and stops the run if its path stops naming that file (moved, deleted
+or replaced), since later records would no longer be where the run's are. It uses no proxy from the
 environment and never follows a redirect, so the key goes only to the configured endpoint, which
 must be HTTPS unless it is on loopback or the key is empty. The key must be printable ASCII
-without whitespace, and no error the proxy relays or records ever contains it.
+without whitespace, and nothing the proxy relays or records (its own errors, the endpoint's replies) ever contains it.
 """
 from __future__ import annotations
 
@@ -151,6 +155,13 @@ class ProxyConfig:
         for name in self.roles:
             if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
                 raise ConfigError(f"role name {name!r} must be letters, digits, '_' or '-'")
+        by_name: dict[str, ModelConfig] = {}
+        for role in self.roles.values():
+            m = role.model
+            if by_name.setdefault(m.model, m) != m:
+                # Counting, caps and prices are looked up by model name, so one name means one model.
+                raise ConfigError(f"roles configure model {m.model} two different ways (tokenizer, prompt overhead, "
+                                  f"cap field or prices); give it one configuration")
 
 
 def _loopback(url: str) -> bool:
@@ -379,6 +390,19 @@ def check_content(body: dict) -> None:
             raise Refused(400, f"message {i}'s content is neither text nor a list of text parts")
 
 
+def final_usage_of(obj) -> tuple[int, int] | None:
+    """A stream event's usage if it is the final count: on an event with no choices (where
+    `include_usage` puts it) or one whose every choice has finished. Interim progress counts ride
+    on unfinished choices and are not final."""
+    if not isinstance(obj, dict):
+        return None
+    choices = obj.get("choices")
+    if choices:
+        if not isinstance(choices, list) or not all(isinstance(c, dict) and c.get("finish_reason") for c in choices):
+            return None
+    return usage_of(obj)
+
+
 def usage_of(obj) -> tuple[int, int] | None:
     u = obj.get("usage") if isinstance(obj, dict) else None
     if not isinstance(u, dict):
@@ -405,10 +429,12 @@ class Proxy:
         self.ledger = Path(ledger)
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
         try:
-            self.ledger.open("x").close()  # claimed for this run alone
+            self._ledger_file = self.ledger.open("x", encoding="utf-8")  # claimed for this run alone, held open
         except FileExistsError:
             raise ConfigError(f"the ledger {self.ledger} already exists; each run starts with a ledger of its own, "
                               f"so an earlier run's spending is never forgotten") from None
+        st = os.fstat(self._ledger_file.fileno())
+        self._ledger_id = (st.st_dev, st.st_ino)
         self._ledger_lock = threading.Lock()
         self._ids = iter(range(1, 1 << 62))
         self.records: list[dict] = []
@@ -449,17 +475,30 @@ class Proxy:
         with self._ledger_lock:
             self.records.append(rec)
             try:
-                with open(self.ledger, "a", encoding="utf-8") as f:
-                    f.write(line)
-                    f.flush()
-                    os.fsync(f.fileno())
-            except OSError as e:
+                f = self._ledger_file
+                f.write(line)
+                f.flush()
+                os.fsync(f.fileno())
+                moved = self._ledger_moved()
+                if moved:
+                    raise OSError(moved)
+            except (OSError, ValueError) as e:
                 reason = f"the ledger {self.ledger} can't be written ({e}), so further usage would go unrecorded"
                 self.stop(reason)  # first: a diagnostic that fails too must not keep the run going
                 try:
                     print(f"budget proxy: {reason}", file=sys.stderr)
                 except Exception:  # noqa: BLE001 - stderr closed or full; the stop reason has it
                     pass
+
+    def _ledger_moved(self) -> str | None:
+        """Why the ledger's path no longer names the file this run writes, or None."""
+        try:
+            st = os.stat(self.ledger)
+        except FileNotFoundError:
+            return "it was moved or deleted while the run was writing it"
+        if (st.st_dev, st.st_ino) != self._ledger_id:
+            return "it was replaced by another file while the run was writing it"
+        return None
 
     def _estimate(self, mc: ModelConfig, out: dict) -> int:
         if mc.model in self.counters:
@@ -510,6 +549,9 @@ class Proxy:
         try:
             if method != "POST" or role is None:
                 raise Refused(404, f"{method} {path} is not a configured role's chat completions route")
+            moved = self._ledger_moved()
+            if moved:
+                self.stop(f"the ledger {self.ledger} can't be written ({moved}), so further usage would go unrecorded")
             if self.stop_reason:
                 raise Refused(429, f"the run is stopped: {self.stop_reason}")
             if body is None:
@@ -535,6 +577,7 @@ class Proxy:
         streaming = bool(out.get("stream"))
         if streaming:
             opts = out.get("stream_options") if isinstance(out.get("stream_options"), dict) else {}
+            opts = {k: v for k, v in opts.items() if k != "continuous_usage_stats"}  # final usage only
             out["stream_options"] = {**opts, "include_usage": True}
 
         def admitted(c: int) -> tuple[int, Reservation | None]:
@@ -600,10 +643,11 @@ class Proxy:
                     u = self._usage_from_json(payload)
                     if u is not None:
                         last.append(u)
-                    reply = (e.code, e.headers.get("Content-Type", "application/json"), payload)
+                    reply = (e.code, e.headers.get("Content-Type", "application/json"), self._redact_bytes(payload))
             else:
                 with resp:
-                    is_sse = (resp.headers.get("Content-Type") or "").split(";")[0].strip() == "text/event-stream"
+                    ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                    is_sse = ctype == "text/event-stream"  # media types are case-insensitive
                     if streaming and is_sse:
                         write = stream_write(resp.status)
                         streamed = True
@@ -611,17 +655,17 @@ class Proxy:
                         for raw, data, ended in sse_events(resp):
                             if data is not None and data.strip() == "[DONE]" and ended:
                                 finish()
-                                write(raw)
+                                write(self._redact_bytes(raw))
                                 complete = True
                                 break
                             if data:
                                 try:
-                                    u = usage_of(json.loads(data))
+                                    u = final_usage_of(json.loads(data))
                                 except ValueError:
                                     u = None
                                 if u is not None:
                                     last.append(u)
-                            write(raw)
+                            write(self._redact_bytes(raw))
                         if complete:
                             write(b"")  # the last chunk: only now is the agent's response whole
                         else:
@@ -632,7 +676,8 @@ class Proxy:
                         u = self._usage_from_json(payload)
                         if u is not None:
                             last.append(u)
-                        reply = (resp.status, resp.headers.get("Content-Type", "application/json"), payload)
+                        reply = (resp.status, resp.headers.get("Content-Type", "application/json"),
+                                 self._redact_bytes(payload))
         except (OSError, ValueError, http_client_errors()) as e:
             rec["error"] = self._redact(f"{type(e).__name__}: {e}")
             if not streamed:
@@ -653,6 +698,12 @@ class Proxy:
             if form:
                 text = text.replace(form, "<key>")
         return text
+
+    def _redact_bytes(self, data: bytes) -> bytes:
+        """`data` from the endpoint with the key taken out, so an error that echoes the request's
+        `Authorization` header can't hand the key to the agent."""
+        key = self.config.api_key.encode()
+        return data.replace(key, b"<key>") if key else data
 
     @staticmethod
     def _usage_from_json(payload: bytes) -> tuple[int, int] | None:
@@ -740,6 +791,8 @@ class _Handler(BaseHTTPRequestHandler):
         return write
 
     def _do(self, method: str) -> None:
+        if method != "POST":
+            self.close_connection = True  # refused, with any body it has left unread
         body = self._body() if method == "POST" else b""
         self.proxy.handle(method, self.path, body, self._send, self._stream)
 

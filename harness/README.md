@@ -224,7 +224,9 @@ Built so far:
     the environment and follows no redirect, so the key goes only to the endpoint, which must be
     HTTPS unless it is on loopback. The key must be printable ASCII with no whitespace, and errors
     the proxy relays or records never contain it. Dollar amounts are exact fractions throughout.
-    Each run needs a ledger path that doesn't exist yet.
+    Each run needs a ledger path that doesn't exist yet; the proxy holds it open and stops the run
+    if the path stops naming that file. A model name has one configuration across roles, and only a
+    stream's final usage (not interim progress counts) settles it.
   - **Stopping.** The run stops (`stop_reason`) when one of the conditions below holds. A request
     admitted earlier but not yet sent is then released unsent; one already sent completes.
     - what has been spent leaves no role's smallest request room within both limits at once
