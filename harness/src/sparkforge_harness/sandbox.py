@@ -21,23 +21,30 @@ starts it attached and removes it:
   from its own configuration (`proxies` in `~/.docker/config.json`), which can carry a credential.
 * All capabilities dropped, no privilege escalation, a read-only root filesystem, the harness
   user's uid and gid.
+* **Bounded host resources.** A memory limit (`Spec.memory`, no swap beyond it), so an agent's
+  build can't take the memory the judge and the host need, and no Docker log (`--log-driver
+  none`), so a noisy agent's output never accumulates on the daemon's disk; `run` reads it
+  attached and keeps only the last `OUTPUT_LIMIT` bytes of each stream.
 * **Mounts.** The agent's workspace (its copy of the incumbent tree) is the only writable one. The
   fixed-set oracle directory (`/oracle`) and the knowledge pack (`/knowledge`) are read-only. Each
   source must be an existing directory, none may contain another, and none may overlap a judge-only
   directory the caller names (the oracle's `--judge-out`, the judge's state and results), so no
   held-out file is reachable. Each is bound non-recursively (`bind-recursive=disabled`), so a host
-  mount that sits inside a source directory is not carried in. Before anything is created, every
-  directory under each source is listed (one that can't be is refused, since it can't be checked):
-  a socket, pipe or device anywhere refuses the launch, and so does a file that is a hard link to
-  a file under a judge-only directory.
+  mount that sits inside a source directory is not carried in; since such a bind shows what the
+  host mount covers, a source with any host mount point inside it is refused. Before anything is
+  created, every directory under each source is listed (one that can't be is refused, since it
+  can't be checked): a socket, pipe or device anywhere refuses the launch, and so does a regular
+  file with more than one hard link, which could be another name for a judge's file or, in the
+  workspace, let a write reach a file outside it. The caller makes each source a real copy.
 * **Ready only when the proxy answers.** The forwarder connects to the proxy socket once before it
-  reports itself ready, so an agent never starts against a dead or stale socket; the entrypoint
-  removes any earlier ready file before starting the forwarder, so a previous launch's can't count.
-* **Bounded output.** `run` keeps only the last `OUTPUT_LIMIT` bytes of each of the agent's
-  streams and reports how many it dropped, so a noisy agent can't exhaust the host's memory.
+  reports itself ready, so an agent never starts against a dead or stale socket. Its ready file and
+  log are in a directory `mktemp -d` makes for each launch, so nothing already in the workspace (a
+  previous launch's file, or a symlink to a project file) is read or written in its place.
+* **One container, by ID.** The container is inspected and started by the ID `docker create`
+  returned, never by name, so a container that took the name in between is never started.
 * **Cleanup.** Each `run` labels its container with a fresh nonce and removes, afterwards, the ID
-  `docker create` returned and any container with its name and that nonce, so a failed launch never
-  touches another launch's container, even one made from the same `Spec`.
+  `docker create` returned (first) and any container with its name and that nonce, so a failed
+  launch never touches another launch's container, even one made from the same `Spec`.
 """
 from __future__ import annotations
 
@@ -71,6 +78,7 @@ ROLE_LABEL = "sparkforge.role=agent"
 KEY_PLACEHOLDER = "the-budget-proxy-holds-the-key"
 READY = "sparkforge-forwarder-listening"  # the forwarder's whole first stdout line once it listens
 DOCKER_TIMEOUT_S = 120  # for each docker command other than the agent's own run
+MOUNTINFO = "/proc/self/mountinfo"  # the host mount points a source may not contain (Linux)
 OUTPUT_LIMIT = 8 << 20  # bytes of each of the agent's output streams `run` keeps (the last ones)
 
 # Relays 127.0.0.1:PORT inside the container to the proxy's Unix socket, one thread pair per
@@ -143,7 +151,8 @@ class Spec:
     knowledge: Path          # read-only: the knowledge pack
     proxy_socket: Path       # the budget proxy's Unix socket
     forwarder: Path          # the forwarder script, from `write_forwarder`
-    judge_only: tuple[Path, ...] = field(default=())  # directories no mount may overlap or link into
+    judge_only: tuple[Path, ...] = field(default=())  # directories no mount may overlap
+    memory: int = 16 << 30   # bytes of memory the container may use, swap included
     uid: int = field(default_factory=os.getuid)
     gid: int = field(default_factory=os.getgid)
 
@@ -189,34 +198,29 @@ def _walk(what: str, d: Path):
             yield Path(e.path), st
 
 
-def _judge_files(judge_only) -> dict[tuple[int, int], Path]:
-    """(device, inode) of every regular file under the judge-only paths that exist."""
-    found: dict[tuple[int, int], Path] = {}
-    for j in judge_only:
-        j = Path(j)
-        try:
-            st = j.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError as e:
-            raise SandboxError(f"agent sandbox judge-only path {j} can't be read ({e.strerror})") from e
-        entries = _walk("judge-only directory", j) if stat.S_ISDIR(st.st_mode) else [(j, st)]
-        for p, est in entries:
-            if stat.S_ISREG(est.st_mode):
-                found[(est.st_dev, est.st_ino)] = p
-    return found
-
-
-def _scan(what: str, d: Path, judge: dict[tuple[int, int], Path]) -> None:
-    """Refuses a mounted directory holding a socket, pipe or device, or a hard link to a judge file."""
+def _scan(what: str, d: Path) -> None:
+    """Refuses a mounted directory holding a socket, pipe or device, or a regular file with another
+    hard link (it may be a judge's file, or a file outside a writable mount)."""
     for p, st in _walk(what, d):
         if stat.S_ISREG(st.st_mode):
-            if (st.st_dev, st.st_ino) in judge:
-                raise SandboxError(f"agent sandbox {what}: {p} is a hard link to the judge-only file "
-                                   f"{judge[(st.st_dev, st.st_ino)]}")
+            if st.st_nlink > 1:
+                raise SandboxError(f"agent sandbox {what}: {p} has another hard link, so it may be a judge's file or "
+                                   f"a write through it may change a file outside the mount; mount a real copy")
         elif not (stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode)):
             raise SandboxError(f"agent sandbox {what}: {p} is a socket, pipe or device; only files, directories "
                                f"and symlinks may be mounted in, so no other host service is reachable")
+
+
+def _mount_points() -> list[Path]:
+    """The host's mount points, from `MOUNTINFO` (none where it doesn't exist)."""
+    try:
+        lines = Path(MOUNTINFO).read_text().splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise SandboxError(f"agent sandbox can't read {MOUNTINFO} ({e.strerror}) to check for nested mounts") from e
+    unescape = lambda f: re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f)  # noqa: E731
+    return [Path(unescape(line.split()[4])) for line in lines if len(line.split()) > 4]
 
 
 def _overlap(a: Path, b: Path) -> bool:
@@ -266,30 +270,36 @@ def create_args(spec: Spec, argv: list[str], nonce: str) -> list[str]:
     for w, p, _, _ in files:  # a socket or script inside the writable workspace could be replaced by the agent
         if dirs[0][1] in p.parents:
             raise SandboxError(f"agent sandbox {w} ({p}) is inside the writable workspace")
-    judge = _judge_files(spec.judge_only)
+    if not isinstance(spec.memory, int) or spec.memory < 64 << 20:
+        raise SandboxError(f"agent sandbox memory limit {spec.memory!r} must be an integer of at least 64 MiB")
+    mount_points = _mount_points()
     for w, p, _, _ in dirs:
-        _scan(w, p, judge)
-    fst = spec.forwarder.stat()
-    if (fst.st_dev, fst.st_ino) in judge:
-        raise SandboxError(f"agent sandbox forwarder ({files[1][1]}) is a hard link to a judge-only file")
+        inner = sorted(str(mp) for mp in mount_points if p in mp.parents)
+        if inner:
+            raise SandboxError(f"agent sandbox {w}: {inner[0]} is a host mount point inside {p}; a non-recursive "
+                               f"bind would show what it covers")
+        _scan(w, p)
+    if files[1][1].stat().st_nlink > 1:
+        raise SandboxError(f"agent sandbox forwarder ({files[1][1]}) has another hard link")
     a = ["create", "--interactive", "--name", spec.name,
          "--label", ROLE_LABEL, "--label", f"sparkforge.run={spec.run_id}", "--label", f"sparkforge.agent-role={spec.role}",
          "--label", f"sparkforge.nonce={nonce}",
          "--runtime", "runc", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-         "--read-only", "--user", f"{spec.uid}:{spec.gid}", "--workdir", WORKSPACE]
+         "--read-only", "--user", f"{spec.uid}:{spec.gid}", "--workdir", WORKSPACE,
+         "--memory", str(spec.memory), "--memory-swap", str(spec.memory), "--log-driver", "none"]
     for k, v in environment(spec.role):
         a += ["--env", f"{k}={v}"]
     for _, src, dst, ro in mounts:
         a += ["--mount", f"type=bind,source={src},target={dst},bind-recursive=disabled" + (",readonly" if ro else "")]
-    # The shell removes any earlier ready file, starts the forwarder (which writes the file itself
-    # once the proxy answered and it listens), waits for an exact READY line while the forwarder is
-    # alive, then becomes the agent. Nothing the forwarder prints counts as ready.
-    script = (f'mkdir -p "$TMPDIR" && rm -f "$TMPDIR/forward.ready" || exit 1; '
-              f'python3 {FORWARDER_PATH} "$TMPDIR/forward.ready" > "$TMPDIR/forward.log" 2>&1 & fwd=$!; '
-              f'for i in $(seq 200); do grep -qxF {READY} "$TMPDIR/forward.ready" 2>/dev/null && break; '
+    # The shell makes a fresh directory for this launch, starts the forwarder (which writes the ready
+    # file there itself once the proxy answered and it listens), waits for an exact READY line while
+    # the forwarder is alive, then becomes the agent. Nothing the forwarder prints counts as ready.
+    script = (f'mkdir -p "$TMPDIR" && d=$(mktemp -d "$TMPDIR/sparkforge-forward.XXXXXXXX") || exit 1; '
+              f'python3 {FORWARDER_PATH} "$d/ready" > "$d/log" 2>&1 & fwd=$!; '
+              f'for i in $(seq 200); do grep -qxF {READY} "$d/ready" 2>/dev/null && break; '
               f'kill -0 $fwd 2>/dev/null || break; sleep 0.05; done; '
-              f'grep -qxF {READY} "$TMPDIR/forward.ready" 2>/dev/null && kill -0 $fwd 2>/dev/null || '
-              f'{{ echo "sparkforge: proxy forwarder did not start" >&2; cat "$TMPDIR/forward.log" >&2; exit 1; }}; '
+              f'grep -qxF {READY} "$d/ready" 2>/dev/null && kill -0 $fwd 2>/dev/null || '
+              f'{{ echo "sparkforge: proxy forwarder did not start" >&2; cat "$d/log" >&2; exit 1; }}; '
               f'exec "$@"')
     a += ["--entrypoint", "bash", spec.image, "-c", script, "agent", *argv]
     return a
@@ -331,15 +341,20 @@ def _mounts(spec: Spec) -> list[tuple[str, str, str, bool]]:
     return sorted(out)
 
 
-def check_container(spec: Spec, docker: str = "docker", env: dict | None = None) -> None:
-    """The created container, as Docker recorded it, must have `environment(role)` and nothing else
-    as its environment (extra variables are named, never their values), and exactly the binds of
-    `create_args` as its mounts (an image's `VOLUME` would add a writable one)."""
-    p = subprocess.run([docker, "container", "inspect", "--format", "{{json .Config.Env}}\n{{json .Mounts}}", spec.name],
+def check_container(spec: Spec, cid: str, docker: str = "docker", env: dict | None = None) -> None:
+    """The created container `cid`, as Docker recorded it, must have `environment(role)` and nothing
+    else as its environment (extra variables are named, never their values), exactly the binds of
+    `create_args` as its mounts (an image's `VOLUME` would add a writable one), no log driver, and
+    the spec's memory limit with no swap beyond it."""
+    fmt = "{{json .Config.Env}}\n{{json .Mounts}}\n{{.HostConfig.LogConfig.Type}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}"
+    p = subprocess.run([docker, "container", "inspect", "--format", fmt, cid],
                        capture_output=True, text=True, env=env, timeout=DOCKER_TIMEOUT_S)
     if p.returncode != 0:
         raise SandboxError(f"docker container inspect {spec.name} failed: {p.stderr.strip()}")
-    env_json, mounts_json = p.stdout.strip().split("\n", 1)
+    env_json, mounts_json, limits = p.stdout.strip().split("\n", 2)
+    if limits.split() != ["none", str(spec.memory), str(spec.memory)]:
+        raise SandboxError(f"agent sandbox {spec.name} has log driver, memory and memory+swap {limits!r}, not "
+                           f"'none {spec.memory} {spec.memory}'")
     got_m = sorted((m["Type"], m.get("Source", ""), m["Destination"], bool(m["RW"])) for m in json.loads(mounts_json))
     want_m = _mounts(spec)
     if got_m != want_m:
@@ -445,8 +460,11 @@ def run(spec: Spec, argv: list[str], timeout_s: float, docker: str = "docker", s
         cid = ids[0] if len(ids) == 1 else None
         if c.returncode != 0:
             raise SandboxError(f"docker create {spec.name} failed: {c.stderr.strip()}")
-        check_container(spec, docker, env)
-        code, out, err = _attached([docker, "start", "--attach", "--interactive", spec.name], stdin or b"", timeout_s, env)
+        if cid is None:
+            raise SandboxError(f"docker create {spec.name} printed no single container ID ({c.stdout.strip()[:200]!r}), "
+                               f"so the container can't be checked and started by ID")
+        check_container(spec, cid, docker, env)
+        code, out, err = _attached([docker, "start", "--attach", "--interactive", cid], stdin or b"", timeout_s, env)
         (o, od), (e, ed) = out.value(), err.value()
         return Outcome(code, o, e, od, ed, nonce)
     finally:
@@ -485,8 +503,9 @@ def remove(name: str, nonce: str, cid: str | None = None, docker: str = "docker"
 
     left: list[str] = []
     for i in range(attempts):
-        targets = ([cid] if cid else []) + [x for x in (listed() or []) if x != cid]
-        for t in targets:
+        if cid:  # first, before any listing that could stall
+            docker_run("rm", "--force", "--volumes", cid)
+        for t in [x for x in (listed() or []) if x != cid]:
             docker_run("rm", "--force", "--volumes", t)
         left = present()
         if not left:

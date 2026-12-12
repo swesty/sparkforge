@@ -72,6 +72,7 @@ def test_create_args_boundaries(layout):
                         ("--security-opt", "no-new-privileges"), ("--user", f"{os.getuid()}:{os.getgid()}")):
         assert pairs(a, flag) == [value], flag
     assert "--read-only" in a
+    assert pairs(a, "--memory") == pairs(a, "--memory-swap") == [str(16 << 30)] and pairs(a, "--log-driver") == ["none"]
     assert not any(x.startswith("--gpus") or x.startswith("--device") or x == "--privileged" for x in a)
     assert set(pairs(a, "--label")) == {sb.ROLE_LABEL, "sparkforge.run=r1", "sparkforge.agent-role=planner",
                                          "sparkforge.nonce=n1"}
@@ -383,8 +384,8 @@ def test_a_stalled_docker_inspect_times_out_and_is_cleaned_up(layout, monkeypatc
     fake.write_text(f"""#!/bin/sh
 echo "$*" >> {log}
 case "$1" in
-  create) echo 0123456789abcdef ;;
-  container) sleep 30 ;;
+  create) echo {"cd" * 32} ;;
+  container) case "$*" in *Config.Env*) sleep 30 ;; *) echo "Error: No such container" >&2; exit 1 ;; esac ;;
   ps) ;;
 esac
 """)
@@ -397,8 +398,9 @@ esac
     assert time.monotonic() - t0 < 10
     cmds = {"create", "container", "start", "ps", "rm"}
     calls = [w for w in (line.split()[0] for line in log.read_text().splitlines() if line.strip()) if w in cmds]
-    # The stalled inspect gave up; the agent never started; cleanup looked for this launch's container.
-    assert calls == ["create", "container", "ps", "ps"], calls
+    # The stalled inspect gave up; the agent never started; cleanup removed the container by its ID,
+    # looked for any other with this launch's name and nonce, and checked the ID was gone.
+    assert calls == ["create", "container", "rm", "ps", "container"], calls
 
 
 def _volumes() -> set[str]:
@@ -569,12 +571,26 @@ def test_an_unlistable_directory_in_a_mount_is_refused(layout):
 
 
 @pytest.mark.parametrize("where", ["oracle", "workspace", "knowledge"])
-def test_a_hard_link_to_a_judge_file_is_refused(layout, where):
+@pytest.mark.parametrize("through_symlink", [False, True])
+def test_a_hard_link_to_a_judge_file_is_refused(layout, where, through_symlink):
     held = layout["judge"] / "deep" / "heldout.json"
     held.parent.mkdir()
     held.write_text('{"held": "out"}\n')
     os.link(held, layout[where] / "reference.json")
-    with pytest.raises(sb.SandboxError, match="hard link to the judge-only file .*heldout.json"):
+    judge = layout["judge"]
+    if through_symlink:  # the judge-only path given as a symlink to the real directory
+        judge = layout["root"] / "latest-judge"
+        judge.symlink_to(layout["judge"])
+    with pytest.raises(sb.SandboxError, match="reference.json has another hard link"):
+        sb.create_args(spec(layout, judge_only=(judge,)), ["x"], "n1")
+
+
+def test_a_workspace_hard_linked_to_another_checkout_is_refused(layout):
+    incumbent = layout["root"] / "incumbent"
+    incumbent.mkdir()
+    (incumbent / "settings.toml").write_text("keep\n")
+    os.link(incumbent / "settings.toml", layout["workspace"] / "settings.toml")
+    with pytest.raises(sb.SandboxError, match="settings.toml has another hard link"):
         sb.create_args(spec(layout), ["x"], "n1")
 
 
@@ -616,3 +632,86 @@ def test_a_noisy_agent_is_kept_to_its_last_bytes(layout, image, monkeypatch):
     assert p.returncode == 0
     assert len(p.stdout) == 1 << 20 and p.stdout.endswith(b"out-end\n") and p.stdout_dropped > 28_000_000
     assert len(p.stderr) == 1 << 20 and p.stderr.endswith(b"err-end\n") and p.stderr_dropped > 28_000_000
+
+
+# -- review cycle 3 ----------------------------------------------------------------------------------
+
+def test_a_host_mount_point_inside_a_source_is_refused(layout, monkeypatch):
+    info = layout["root"] / "mountinfo"
+    inside = layout["workspace"].resolve() / "ca che"  # the table holds canonical paths
+    info.write_text(f"22 1 0:21 / /proc rw - proc proc rw\n"
+                    f"36 35 98:0 / {str(inside).replace(' ', chr(92) + '040')} rw - tmpfs tmpfs rw\n")
+    monkeypatch.setattr(sb, "MOUNTINFO", str(info))
+    with pytest.raises(sb.SandboxError, match="ca che is a host mount point inside"):
+        sb.create_args(spec(layout), ["x"], "n1")
+    info.write_text(f"36 35 98:0 / {layout['root']} rw - tmpfs tmpfs rw\n")  # a mount around the sources is fine
+    sb.create_args(spec(layout), ["x"], "n1")
+
+
+def test_the_mount_table_is_read_where_it_exists():
+    if not Path("/proc/self/mountinfo").exists():
+        pytest.skip("no /proc/self/mountinfo here")
+    assert Path("/proc") in sb._mount_points()
+
+
+def test_a_container_is_checked_and_started_by_the_id_create_returned(layout, monkeypatch):
+    checked: list = []
+    monkeypatch.setattr(sb, "check_container", lambda spec, cid, *a, **k: checked.append(cid))
+    fake, log = _fake_docker(layout, "echo started")
+    s = spec(layout)
+    r = sb.run(s, ["x"], timeout_s=60, docker=str(fake))
+    assert r.returncode == 0 and r.stdout == b"started\n"
+    starts = [line for line in log.read_text().splitlines() if line.startswith("start ")]
+    assert checked == ["ab" * 32] and starts == [f"start --attach --interactive {'ab' * 32}"]
+
+
+def test_a_create_that_prints_no_id_never_starts(layout, monkeypatch):
+    monkeypatch.setattr(sb, "check_container", lambda *a, **k: pytest.fail("checked a container with no ID"))
+    fake, log = _fake_docker(layout, "echo started")
+    fake.write_text(fake.read_text().replace(f"create) echo {'ab' * 32}", "create) echo created")
+                    .replace('ps) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;', "ps) ;;"))
+    with pytest.raises(sb.SandboxError, match="no single container ID"):
+        sb.run(spec(layout), ["x"], timeout_s=60, docker=str(fake))
+    assert not [line for line in log.read_text().splitlines() if line.startswith("start ")]
+
+
+def test_cleanup_removes_by_id_before_any_listing(layout, monkeypatch):
+    monkeypatch.setattr(sb, "check_container", lambda *a, **k: None)
+    monkeypatch.setattr(sb, "DOCKER_TIMEOUT_S", 1)
+    fake, log = _fake_docker(layout, "exec sleep 30")
+    fake.write_text(fake.read_text().replace('ps) echo "Cannot connect to the Docker daemon" >&2; exit 1 ;;', "ps) exec sleep 30 ;;"))
+    with pytest.raises(subprocess.TimeoutExpired):
+        sb.run(spec(layout), ["x"], timeout_s=1, docker=str(fake))
+    calls = [line.split()[0] for line in log.read_text().splitlines()]
+    assert calls[:4] == ["create", "start", "rm", "ps"], calls
+
+
+@pytest.mark.parametrize("memory", [0, 1 << 20, "16g"])
+def test_a_memory_limit_below_64_mib_or_not_bytes_is_refused(layout, memory):
+    with pytest.raises(sb.SandboxError, match="memory limit"):
+        sb.create_args(spec(layout, memory=memory), ["x"], "n1")
+
+
+@docker
+def test_an_agent_over_its_memory_limit_is_stopped_in_its_container(layout, image):
+    p = inside(layout, "python3 -c 'b = bytearray(512 << 20); b[::4096] = b\"x\" * len(b[::4096]); print(\"allocated\")'",
+               image, memory=128 << 20)
+    assert p.returncode != 0 and b"allocated" not in p.stdout, (p.returncode, p.stdout, p.stderr)
+
+
+@docker
+@pytest.mark.parametrize("forwarder_works", [True, False])
+def test_startup_never_writes_through_a_symlink_in_the_workspace(layout, image, forwarder_works):
+    (layout["workspace"] / "settings.toml").write_text("keep\n")
+    tmp = layout["workspace"] / ".tmp"
+    tmp.mkdir()
+    for n in ("forward.log", "forward.ready"):
+        (tmp / n).symlink_to("../settings.toml")
+    kw = {}
+    if not forwarder_works:
+        bad = layout["run"] / "bad.py"
+        bad.write_text("raise SystemExit('cannot listen')\n")
+        kw["forwarder"] = bad
+    p = inside(layout, "echo agent-ran", image, **kw)
+    assert (p.returncode == 0) == forwarder_works
+    assert (layout["workspace"] / "settings.toml").read_text() == "keep\n"
