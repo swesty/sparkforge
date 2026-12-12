@@ -26,16 +26,19 @@ starts it attached and removes it:
   none`), so a noisy agent's output never accumulates on the daemon's disk; `run` reads it
   attached and keeps only the last `OUTPUT_LIMIT` bytes of each stream.
 * **Mounts.** The agent's workspace (its copy of the incumbent tree) is the only writable one. The
-  fixed-set oracle directory (`/oracle`) and the knowledge pack (`/knowledge`) are read-only. Each
-  source must be an existing directory, none may contain another, and none may overlap a judge-only
-  directory the caller names (the oracle's `--judge-out`, the judge's state and results), so no
-  held-out file is reachable. Each is bound non-recursively (`bind-recursive=disabled`), so a host
+  fixed-set oracle directory (`/oracle`) and the knowledge pack (`/knowledge`) are read-only.
+  **The caller's contract:** it materialises every source itself, from what it means the agent to
+  see (the workspace from the incumbent commit, not a copy of a working tree, so no untracked file
+  such as an `.env` comes along), so no held-out file or credential is in one. The checks below
+  catch mistakes in that; they can't prove a source clean. Each source must be an existing
+  directory, none may contain another, and none may overlap a judge-only directory the caller
+  names (the oracle's `--judge-out`, the judge's state and results). Each is bound non-recursively (`bind-recursive=disabled`), so a host
   mount that sits inside a source directory is not carried in; since such a bind shows what the
   host mount covers, a source with any host mount point inside it is refused. Before anything is
   created, every directory under each source is listed (one that can't be is refused, since it
   can't be checked): a socket, pipe or device anywhere refuses the launch, and so does a regular
   file with more than one hard link, which could be another name for a judge's file or, in the
-  workspace, let a write reach a file outside it. The caller makes each source a real copy.
+  workspace, let a write reach a file outside it. The scan counts against the launch's deadline.
 * **Ready only when the proxy answers.** The forwarder connects to the proxy socket once before it
   reports itself ready, so an agent never starts against a dead or stale socket. It runs as
   `python3 -I -S`, so no module in the workspace (a `sitecustomize` under `$HOME`, which is the
@@ -182,11 +185,14 @@ def _resolve(what: str, p: Path, *, kind: str) -> Path:
     return r
 
 
-def _walk(what: str, d: Path):
+def _walk(what: str, d: Path, deadline: float | None = None):
     """Yields (path, lstat) for every entry under the directory `d`, not following symlinks.
-    Raises if any directory can't be listed: what it holds can't be checked."""
+    Raises if any directory can't be listed (what it holds can't be checked), and
+    `subprocess.TimeoutExpired` once the monotonic `deadline` has passed."""
     stack = [d]
     while stack:
+        if deadline is not None and time.monotonic() > deadline:
+            raise subprocess.TimeoutExpired([f"agent sandbox scan of the {what}"], 0)
         cur = stack.pop()
         try:
             entries = list(os.scandir(cur))
@@ -202,10 +208,10 @@ def _walk(what: str, d: Path):
             yield Path(e.path), st
 
 
-def _scan(what: str, d: Path) -> None:
+def _scan(what: str, d: Path, deadline: float | None = None) -> None:
     """Refuses a mounted directory holding a socket, pipe or device, or a regular file with another
     hard link (it may be a judge's file, or a file outside a writable mount)."""
-    for p, st in _walk(what, d):
+    for p, st in _walk(what, d, deadline):
         if stat.S_ISREG(st.st_mode):
             if st.st_nlink > 1:
                 raise SandboxError(f"agent sandbox {what}: {p} has another hard link, so it may be a judge's file or "
@@ -246,7 +252,7 @@ def environment(role: str) -> list[tuple[str, str]]:
     ]
 
 
-def create_args(spec: Spec, argv: list[str], nonce: str) -> list[str]:
+def create_args(spec: Spec, argv: list[str], nonce: str, deadline: float | None = None) -> list[str]:
     """`docker create` arguments (without the client) for a container, labelled with this launch's
     `nonce`, that starts the forwarder, waits for it to be ready, then runs `argv` as the agent.
     Refuses, creating nothing, a spec that would break a boundary."""
@@ -282,7 +288,7 @@ def create_args(spec: Spec, argv: list[str], nonce: str) -> list[str]:
         if inner:
             raise SandboxError(f"agent sandbox {w}: {inner[0]} is a host mount point inside {p}; a non-recursive "
                                f"bind would show what it covers")
-        _scan(w, p)
+        _scan(w, p, deadline)
     if files[1][1].stat().st_nlink > 1:
         raise SandboxError(f"agent sandbox forwarder ({files[1][1]}) has another hard link")
     a = ["create", "--interactive", "--name", spec.name,
@@ -337,9 +343,8 @@ def ensure_image(docker: str = "docker") -> str:
     return tag
 
 
-def _mounts(spec: Spec) -> list[tuple[str, str, str, bool]]:
-    """(type, source, destination, writable) for each bind `create_args` gives."""
-    a = create_args(spec, ["true"], "check")
+def mounts_of(a: list[str]) -> list[tuple[str, str, str, bool]]:
+    """(type, source, destination, writable) for each bind in `create_args`' arguments `a`."""
     out = []
     for m in (a[i + 1] for i, x in enumerate(a) if x == "--mount"):
         f = dict(kv.split("=", 1) for kv in m.split(",") if "=" in kv)
@@ -347,11 +352,11 @@ def _mounts(spec: Spec) -> list[tuple[str, str, str, bool]]:
     return sorted(out)
 
 
-def check_container(spec: Spec, cid: str, docker: str = "docker", env: dict | None = None,
-                    timeout: float = DOCKER_TIMEOUT_S) -> None:
+def check_container(spec: Spec, cid: str, want_m: list[tuple[str, str, str, bool]], docker: str = "docker",
+                    env: dict | None = None, timeout: float = DOCKER_TIMEOUT_S) -> None:
     """The created container `cid`, as Docker recorded it, must have `environment(role)` and nothing
-    else as its environment (extra variables are named, never their values), exactly the binds of
-    `create_args` as its mounts (an image's `VOLUME` would add a writable one), no log driver, and
+    else as its environment (extra variables are named, never their values), exactly the binds
+    `want_m` (`mounts_of` the arguments it was created with, so nothing is scanned again) as its mounts (an image's `VOLUME` would add a writable one), no log driver, and
     the spec's memory limit with no swap beyond it."""
     fmt = "{{json .Config.Env}}\n{{json .Mounts}}\n{{.HostConfig.LogConfig.Type}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}"
     p = subprocess.run([docker, "container", "inspect", "--format", fmt, cid],
@@ -363,7 +368,6 @@ def check_container(spec: Spec, cid: str, docker: str = "docker", env: dict | No
         raise SandboxError(f"agent sandbox {spec.name} has log driver, memory and memory+swap {limits!r}, not "
                            f"'none {spec.memory} {spec.memory}'")
     got_m = sorted((m["Type"], m.get("Source", ""), m["Destination"], bool(m["RW"])) for m in json.loads(mounts_json))
-    want_m = _mounts(spec)
     if got_m != want_m:
         extra = [f"{t} at {d} (writable {rw})" for t, _, d, rw in got_m if (t, _, d, rw) not in want_m]
         raise SandboxError(f"agent sandbox {spec.name} has mounts beyond its binds: {', '.join(extra) or 'some are missing'}")
@@ -461,7 +465,7 @@ def run(spec: Spec, argv: list[str], timeout_s: float, docker: str = "docker", s
     environment (default: this process's); none of it reaches the container."""
     deadline = time.monotonic() + timeout_s
     nonce = secrets.token_hex(8)
-    args = create_args(spec, argv, nonce)  # refuses before anything is created
+    args = create_args(spec, argv, nonce, deadline)  # refuses before anything is created
     cid = None
 
     def budget(cmd: list[str], cap: float) -> float:
@@ -481,7 +485,8 @@ def run(spec: Spec, argv: list[str], timeout_s: float, docker: str = "docker", s
         if cid is None:
             raise SandboxError(f"docker create {spec.name} printed no single container ID ({c.stdout.strip()[:200]!r}), "
                                f"so the container can't be checked and started by ID")
-        check_container(spec, cid, docker, env, timeout=budget([docker, "container", "inspect"], DOCKER_TIMEOUT_S))
+        check_container(spec, cid, mounts_of(args), docker, env,
+                        timeout=budget([docker, "container", "inspect"], DOCKER_TIMEOUT_S))
         start = [docker, "start", "--attach", "--interactive", cid]
         code, out, err = _attached(start, stdin or b"", budget(start, timeout_s), env)
         (o, od), (e, ed) = out.value(), err.value()
@@ -514,7 +519,8 @@ def remove(name: str, nonce: str, cid: str | None = None, docker: str = "docker"
     def present() -> list[str]:
         if cid is not None:  # the container is this ID: ask about it directly
             p = docker_run("container", "inspect", "--format", "{{.Id}}", cid)
-            if p is not None and p.returncode != 0 and "no such" in p.stderr.lower():
+            gone = ("no such container", "no such object")  # not "no such host": that confirms nothing
+            if p is not None and p.returncode != 0 and any(g in p.stderr.lower() for g in gone):
                 return []
             return [cid] if p is not None and p.returncode == 0 else [f"{cid} (docker inspect failed)"]
         after = listed()

@@ -754,3 +754,46 @@ def test_a_regular_file_named_tmp_in_the_workspace_doesnt_stop_the_launch(layout
     (layout["workspace"] / ".tmp").write_text("keep\n")
     assert ok(inside(layout, "echo agent-ran", image)).strip() == "agent-ran"
     assert (layout["workspace"] / ".tmp").read_text() == "keep\n"
+
+
+# -- review cycle 5 (the second after the reset) -----------------------------------------------------
+
+def test_a_slow_scan_stops_at_the_deadline_before_anything_is_created(layout, monkeypatch):
+    for i in range(20):
+        (layout["workspace"] / f"d{i}").mkdir()
+    real = os.scandir
+
+    def slow(p):
+        time.sleep(0.2)
+        return real(p)
+    fake, log = _fake_docker(layout, "echo started")
+    t0 = time.monotonic()
+    with monkeypatch.context() as m, pytest.raises(subprocess.TimeoutExpired):
+        m.setattr(sb.os, "scandir", slow)
+        sb.run(spec(layout), ["x"], timeout_s=1, docker=str(fake))
+    assert time.monotonic() - t0 < 1.9
+    assert not log.exists() or "create" not in log.read_text()
+
+
+def test_the_check_after_create_scans_nothing_again(layout, monkeypatch):
+    s = spec(layout)
+    args = sb.create_args(s, ["x"], "n1")
+    want = sb.mounts_of(args)
+    inspected = layout["root"] / "inspected"
+    inspected.write_text(json.dumps([f"{k}={v}" for k, v in sb.environment(s.role)]) + "\n"
+                         + json.dumps([{"Type": t, "Source": src, "Destination": dst, "RW": rw} for t, src, dst, rw in want])
+                         + f"\nnone {s.memory} {s.memory}\n")
+    fake = layout["root"] / "docker"
+    fake.write_text(f"#!/bin/sh\ncat {inspected}\n")
+    fake.chmod(0o755)
+    with monkeypatch.context() as m:  # only around the check: the fixture's cleanup lists directories
+        m.setattr(sb.os, "scandir", lambda p: pytest.fail(f"scanned {p} again"))
+        sb.check_container(s, "ab" * 32, want, docker=str(fake))
+
+
+def test_a_docker_transport_error_never_counts_as_removed(layout):
+    fake = layout["root"] / "docker"
+    fake.write_text('#!/bin/sh\necho "error during connect: dial tcp: lookup dockerhost: no such host" >&2\nexit 1\n')
+    fake.chmod(0o755)
+    left = sb.remove("sparkforge-agent-test-x", "n1", "ab" * 32, docker=str(fake), attempts=1)
+    assert left == [f"{'ab' * 32} (docker inspect failed)"]

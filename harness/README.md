@@ -214,8 +214,10 @@ Built so far:
   - **Mounts.** The agent's workspace is the only writable one. The fixed-set oracle directory and
     the knowledge pack are read-only. No mount may overlap another or a judge-only directory, and
     none carries host submounts. A mount with a host mount point inside it, a socket, pipe or
-    device, a directory that can't be listed, or a file with another hard link is refused, so each
-    source must be a real copy.
+    device, a directory that can't be listed, or a file with another hard link is refused. These
+    checks catch mistakes; the caller is what keeps held-out files and credentials out, by
+    materialising each source itself (the workspace from the incumbent commit, not a copy of a
+    working tree).
   - **Output and cleanup.** `timeout_s` bounds the whole launch, setup included. `run` keeps the
     last 8 MiB of each of the agent's output streams and counts the rest. It checks and starts the container by the ID `docker create` returned, labels
     it with a fresh nonce, and afterwards removes it by that ID first and then by name and nonce,
