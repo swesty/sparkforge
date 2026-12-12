@@ -481,7 +481,11 @@ def _profile(ckpt: Path, s: Settings, seq: dict, warm: list[int], out: Path, log
         return {"error": why, **summary}
     if not r.nsys:
         return none("the recipe names no Nsight Systems installation (its \"nsys\" key)")
-    if not Path(r.nsys, "bin", "nsys").is_file():
+    try:
+        found = Path(r.nsys, "bin", "nsys").is_file()
+    except OSError as e:  # an installation this user can't look into, for one
+        return none(f"the recipe's nsys installation can't be read on this host ({r.nsys}: {type(e).__name__})")
+    if not found:
         return none(f"the recipe's nsys installation has no bin/nsys on this host ({r.nsys})")
     try:
         recipe_mod.check_mounts(r, ckpt, out)

@@ -1047,6 +1047,19 @@ def test_an_installation_without_nsys_starts_no_profiled_launch(env):
     assert bar["kind"] == "vllm" and "no bin/nsys" in bar["profile"]["error"] and len(env.launches()) == 1
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can look into any directory")
+def test_an_installation_the_caller_cant_look_into_costs_the_profile_not_the_bar(env):
+    root = env.with_nsys()
+    root.chmod(0)
+    try:
+        bar = env.go()
+    finally:
+        root.chmod(0o755)
+    assert bar["kind"] == "vllm" and "can't be read on this host" in bar["profile"]["error"]
+    assert "PermissionError" in bar["profile"]["error"] and len(env.launches()) == 1
+    assert timed_mod.read(env.judge)[1]["source"] == "vllm"
+
+
 def test_an_overlapped_profile_is_discarded_and_taken_again(env):
     env.with_nsys()
     lane = lane_process()
