@@ -413,7 +413,9 @@ def _profile_attempt(ckpt: Path, s: Settings, seq: dict, warm: list[int], work: 
     afterwards), and copies the report to the new file `dest`. Returns the copy's sha256 and size.
     Raises _Attempt; an overlapped capture is one, and its report is never copied."""
     gpu_mod.wait_idle(set(), timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
-    timed_mod.create_dir(work, 0o755)
+    # A docker image may run as another user than the caller, who owns `work`; it holds only the
+    # profiler's output for the length of this launch, and the kept report is a copy the caller owns.
+    timed_mod.create_dir(work, 0o777 if s.recipe.runner == "docker" else 0o755)
     try:
         server, name = _prepare(ckpt, s, log, diag, leftovers, profile=work / "vllm-decode")
         try:
@@ -444,6 +446,9 @@ def _profile_attempt(ckpt: Path, s: Settings, seq: dict, warm: list[int], work: 
             if status is None:
                 raise _Attempt(f"the profiler hadn't finished its report {s.profile_finish_timeout_s:.0f} s after "
                                "the capture ended", server.log_tail())
+            if status != 0:  # nsys exits 0 once the report is written, though it ended the server itself
+                raise _Attempt(f"the profiler exited with status {status} after the capture, so its report may "
+                               "not be whole", server.log_tail())
         finally:
             server.stop()
         try:

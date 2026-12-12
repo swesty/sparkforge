@@ -39,7 +39,8 @@ profile` around the same `vllm serve`, with CUDA and NVTX traces and CUDA-graph 
 between vLLM's /start_profile and /stop_profile (`--capture-range=cudaProfilerApi`, with vLLM's
 `--profiler-config {"profiler":"cuda"}`, which makes those two calls cudaProfilerStart and Stop), and
 ending the server when the capture stops. With docker the installation is mounted read-only at
-`NSYS_MOUNT` and the directory the report is written to read-write at its own path. The timed
+`NSYS_MOUNT` and the directory the report is written to read-write at its own path; the speed bar
+makes that directory writable by any user, since an image may run as a user other than the caller. The timed
 launches never run under a profiler: `--profiler-config` is the harness's own.
 
 The checkpoint mount is the deepest directory holding the checkpoint and every symlink target in
@@ -287,7 +288,7 @@ def serve_argv(r: Recipe, ckpt: Path, *, port: int, name: str, max_model_len: in
         if not r.nsys:
             raise RecipeError("the recipe names no nsys installation, so there is no profiler to run vLLM under")
         work = Path(profile).resolve().parent
-        if ":" in str(work):
+        if r.runner == "docker" and ":" in str(work):
             raise RecipeError(f"the profile's directory {work} has a colon in its path, which a docker mount "
                               "can't carry")
         nsys = (NSYS_MOUNT if r.runner == "docker" else r.nsys) + "/bin/nsys"

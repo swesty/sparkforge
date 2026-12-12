@@ -185,6 +185,9 @@ FAKE_NSYS = textwrap.dedent("""\
         json.loads(x).get("profile") == "stop" and json.loads(x)["pid"] == p.pid for x in open(events))
     if mode == "hang":
         time.sleep(600)
+    if os.environ.get("FAKE_DOCKER_LOG"):  # inside the docker stand-in: what an image's own user could do here
+        with open(os.path.join(st, "work_mode"), "w") as f:
+            f.write(oct(os.stat(os.path.dirname(base)).st_mode & 0o777))
     if stopped and mode != "no_report":
         report = base + ".nsys-rep"
         if mode == "symlink":
@@ -192,6 +195,9 @@ FAKE_NSYS = textwrap.dedent("""\
         else:
             with open(report, "wb") as f:
                 f.write(b"" if mode == "empty" else b"nsys report of launch %d" % n)
+    if mode == "export_fails":
+        print("nsys: the report could not be exported", flush=True)
+        sys.exit(1)
     """)
 
 
@@ -1077,7 +1083,8 @@ def test_a_failed_profiled_start_is_retried(env):
 
 
 @pytest.mark.parametrize("mode,why", [("no_report", "left no report"), ("empty", "report is empty"),
-                                      ("symlink", "can't be copied")])
+                                      ("symlink", "can't be copied"),
+                                      ("export_fails", "exited with status 1 after the capture")])
 def test_a_profiler_that_leaves_no_usable_report_costs_the_profile_not_the_bar(env, mode, why):
     env.with_nsys()
     secret = env.tmp / "secret.txt"
@@ -1139,6 +1146,8 @@ def test_a_docker_profile_mounts_the_installation_read_only_and_only_its_own_dir
     assert f"{root}:{recipe_mod.NSYS_MOUNT}:ro" in profiled["mounts"] and f"{work}:{work}" in profiled["mounts"]
     assert not [m for m in serve["mounts"] if "nsight" in m or ".vllm-profile" in m]
     assert not [m for m in profiled["mounts"] if m.split(":")[1] == str(env.out.resolve())]
+    # an image running as another user can write its report: the working directory is open to all
+    assert (env.state / "work_mode").read_text() == "0o777" and not work.exists()
     # every container, the profiled one included, is stopped, removed and confirmed gone
     assert [c["name"] for c in docker_calls(log, "rm")] == [reg["name"], serve["name"], profiled["name"]]
     assert "leftover_containers" not in bar["vllm"]
@@ -1161,6 +1170,11 @@ def test_the_profiled_command_is_the_timed_one_inside_nsys(tmp_path):
     assert vols[1:] == [f"/opt/nsys:{recipe_mod.NSYS_MOUNT}:ro", f"{work}:{work}", "/c:/root/.cache/vllm"]
     with pytest.raises(RecipeError, match="no nsys installation"):
         recipe_mod.serve_argv(recipe_mod.parse(recipe_doc()), snap.resolve(), profile=tmp_path / "p", **kw)
+    # a colon is fine in a host path; only a docker mount can't carry one
+    argv = recipe_mod.serve_argv(host, snap.resolve(), profile=tmp_path / "bar:trial" / "vllm-decode", **kw)
+    assert argv[3] == str(tmp_path.resolve() / "bar:trial" / "vllm-decode")
+    with pytest.raises(RecipeError, match="colon"):
+        recipe_mod.serve_argv(recipe_mod.parse(doc), snap.resolve(), profile=tmp_path / "bar:trial" / "p", **kw)
 
 
 @pytest.mark.parametrize("nsys", ["opt/nsys", "/opt/nsys/", "/opt/../nsys", "//opt/nsys", "/opt/a:b", "", 3, ["/opt"]])
