@@ -2807,7 +2807,8 @@ impl Ctx<'_> {
                             //     but wrong expert), so a store skipped only when its destination already
                             //     holds a non-sentinel value leaves a wrong value as well.
                             // After each run every layer must be its set's routing and set 0's outputs
-                            // bitwise, and every counter clear after both. The scratch the timed replay reuses
+                            // bitwise, and every shared counter clear (checked before the next run can
+                            // clear a counter the run left set). The scratch the timed replay reuses
                             // (`b.act`, `b.sg`, `b.out`) is not touched here.
                             type Own = (CudaSlice<f32>, CudaSlice<i32>, CudaSlice<f32>, CudaSlice<u16>, CudaSlice<f32>, CudaSlice<u16>);
                             let own: Vec<Own> = (0..np).map(|_| Ok((s.alloc_zeros::<f32>(e)?, s.alloc_zeros::<i32>(topk)?, s.alloc_zeros::<f32>(topk)?,
@@ -2839,15 +2840,19 @@ impl Ctx<'_> {
                                 s.synchronize()?;
                                 Ok(())
                             };
-                            // The first layer whose routing or outputs are wrong. The shared counters are
-                            // checked once, after both runs (the launches hold `b` until then).
+                            // The launches and the checks between runs both reach `b` (its counters and
+                            // split workspaces), so it is shared through a RefCell for this replay.
+                            let bc = std::cell::RefCell::new(&mut b);
+                            // The first layer whose routing or outputs are wrong, or `np` when a shared
+                            // counter is not clear.
                             let check = |own: &Vec<Own>| -> Result<Option<u32>> {
                                 for (l, (lg, id, wt, act, sg, out)) in own.iter().enumerate() {
                                     if !routed(set_of(l), lg, id, wt)? || (s.memcpy_dtov(act)?, s.memcpy_dtov(out)?, s.memcpy_dtov(sg)?[0].to_bits()) != first {
                                         return Ok(Some(l as u32));
                                     }
                                 }
-                                Ok(None)
+                                let b = bc.borrow();
+                                Ok((!(counters_clear(&**b)? && s.memcpy_dtov(&b.counter)?[0] == 0)).then_some(np))
                             };
                             fill(&mut own.borrow_mut(), false)?;
                             let over_sentinels = std::cell::Cell::new(None);
@@ -2857,6 +2862,8 @@ impl Ctx<'_> {
                                 let (ka, kb) = (k[0].0, k[1].0);
                                 let mut own = own.borrow_mut();
                                 let (lg, id, wt, act, sg, out) = { let f = &mut own[i as usize]; (&mut f.0, &mut f.1, &mut f.2, &mut f.3, &mut f.4, &mut f.5) };
+                                let mut bm = bc.borrow_mut();
+                                let b = &mut **bm;
                                 unsafe {
                                     ch.launch(fr)?.arg(&routers[c]).arg(&dx).arg(&mut *lg).arg(&mut b.counter).arg(&mut *id).arg(&mut *wt)
                                         .launch(cfg(kr.grid, kr.block, kr.dyn_smem))?;
@@ -2871,9 +2878,7 @@ impl Ctx<'_> {
                                 fill(&mut own.borrow_mut(), true)
                             })?;
                             let over_poison = check(&own.borrow())?;
-                            let counters = (!(counters_clear(&b)? && s.memcpy_dtov(&b.counter)?[0] == 0)).then_some(np);
-                            let every = over_sentinels.get().map(|l| ("over sentinels", l)).or(over_poison.map(|l| ("over poison", l)))
-                                .or(counters.map(|l| ("after both runs", l)));
+                            let every = over_sentinels.get().map(|l| ("over sentinels", l)).or(over_poison.map(|l| ("over poison", l)));
                             pdl = Some((t, np, ok, every));
                         }
                     }
