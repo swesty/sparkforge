@@ -87,6 +87,9 @@ pub struct Dump {
     pub run: Run,
     /// The logits' vocabulary: an engine's top-1 token must be below it.
     pub vocab: usize,
+    /// Whether every `hidden.<i>` tensor was stored as BF16, the only activation format the step
+    /// pipe carries.
+    pub hidden_bf16: bool,
 }
 
 /// One prompt's comparison, before pooling.
@@ -409,16 +412,18 @@ impl Dump {
         }
         let mut hidden = vec![];
         let mut width = 0;
+        let mut hidden_bf16 = true;
         while let Some(t) = by.get(format!("hidden.{}", hidden.len()).as_str()) {
             ensure!(t.shape.len() == 2 && t.shape[0] == n && t.shape[1] > 0, "{}: {} is {:?}, not [{n}, width]", path.display(), t.name, t.shape);
             ensure!(hidden.is_empty() || t.shape[1] == width, "{}: {} is {} wide, hidden.0 {width}", path.display(), t.name, t.shape[1]);
             width = t.shape[1];
+            hidden_bf16 &= t.dtype == "BF16";
             hidden.push(f32s(t, bytes, path)?);
         }
         ensure!(!hidden.is_empty(), "{}: no hidden.0", path.display());
         let extra: Vec<&str> = by.keys().filter(|k| k.starts_with("hidden.") && k[7..].parse::<usize>().is_ok_and(|i| i >= hidden.len())).copied().collect();
         ensure!(extra.is_empty(), "{}: layer boundaries {extra:?} follow a missing one", path.display());
-        Ok(Self { input_ids, run: Run { top1, logprob, positions: (0..n).collect(), hidden, width }, vocab })
+        Ok(Self { input_ids, run: Run { top1, logprob, positions: (0..n).collect(), hidden, width }, vocab, hidden_bf16 })
     }
 
     /// This run as another engine's, keeping the activations at `positions` only.
@@ -522,6 +527,9 @@ impl Bundle {
     fn dump(&self, rel: &str, ids: &[u32]) -> Result<Dump> {
         let d = Dump::parse(&self.dir.join(rel), &self.read(rel)?)?;
         ensure!(d.input_ids == ids, "{}: input_ids differ from prompts.json", self.dir.join(rel).display());
+        // The pipe returns bf16 activations, so a reference in another format would charge the
+        // engine for rounding the reference never had. The oracle writes the model's dtype, bf16.
+        ensure!(d.hidden_bf16, "{}: activations must be BF16, the format the step pipe returns", self.dir.join(rel).display());
         Ok(d)
     }
 
@@ -700,6 +708,9 @@ fn step(t: &mut impl Transport, request: &str, position: usize, expect: Option<u
     let top1 = a.top1.with_context(|| format!("the engine's answer to {request} has no top1"))?;
     ensure!(a.expect == expect, "the engine echoed expect {:?} to {request}", a.expect);
     ensure!(a.logprob.is_some() == expect.is_some(), "the engine's answer to {request} has a logprob exactly when none was asked for, or none when one was");
+    if let Some(Some(lp)) = a.logprob {
+        ensure!(lp <= 0.0, "the engine's answer to {request} has logprob {lp}, above 0, which no probability has");
+    }
     let hidden = match a.activations {
         None => None,
         Some(act) => {
@@ -769,6 +780,13 @@ pub fn write_requests(fixed: &Path, held_out: Option<&Path>, mut out: impl Write
         check_pair(&fixed, h)?;
     }
     pipe_limits(&fixed)?;
+    // Every reference the answers will be judged against, so no engine runs for a set that can't
+    // be scored. (The fixed set's were read by pipe_limits; the held-out set's are read here.)
+    for b in held_out.iter() {
+        for (n, ids) in b.prompts()?.iter().enumerate() {
+            b.reference(n, ids)?;
+        }
+    }
     let mut lines = 0;
     for b in std::iter::once(&fixed).chain(held_out.as_ref()) {
         for ids in b.prompts()? {

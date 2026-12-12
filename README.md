@@ -109,9 +109,10 @@ cargo run --release --features cuda -- generate /path/to/llama-3.1-8b --tokens 1
     --steps 48 --check 3 --tokenizer tokenizer.json --bench-ctx 1024,4096,32768 \
     --bench-prefill 2048,8192   # prompt in one prefill pass, then greedy decode, one graph per step
     # add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
+t=$(mktemp -d)   # a new private directory, so the transcript can't be an existing file or link
 ./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --requests \
-  | ./target/release/sparkforge generate /path/to/llama-3.1-8b --serve-steps > answers   # the engine answers every request
-./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --answers answers --json gate.json   # correctness gate, below
+  | ./target/release/sparkforge generate /path/to/llama-3.1-8b --serve-steps > "$t/answers"   # the engine answers every request
+./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --answers "$t/answers" --json gate.json   # correctness gate, below
 ```
 
 `gate` judges any engine that speaks the step pipe (`generate --serve-steps`, protocol in `src/serve.rs`)

@@ -832,3 +832,56 @@ fn the_cli_writes_requests_and_judges_answers() {
     assert!(!clash.status.success());
     assert_eq!(std::fs::read(dir.join("answers")).unwrap(), answers);
 }
+
+// ---- review cycle 3 ----
+
+#[test]
+fn a_bundle_whose_activations_are_not_bf16_is_refused() {
+    // The pipe carries bf16, so an F32 (or F16) reference would charge rounding to the engine.
+    let ids = vec![3u32, 7, 11];
+    let dir = scratch("f32-ref");
+    let w = reference_run(&ids);
+    // hidden as F32: each bf16 value widened exactly.
+    let wide = Written { hidden: w.hidden.iter().map(|h| h.iter().flat_map(|&x| [0u16, x]).collect()).collect(), ..w.clone() };
+    put(&dir, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "held_out": [ids] })).unwrap());
+    put(&dir, "reference/held_out/0.safetensors", &dump_bytes_f32(&wide));
+    manifest(&dir, "held_out", "run-a");
+    let b = Bundle::open(&dir, "held_out").unwrap();
+    let e = format!("{:#}", b.reference(0, &ids).unwrap_err());
+    assert!(e.contains("activations must be BF16"), "{e}");
+    // The same values parse outside the pipe path, for the floor.py cross-check.
+    assert!(!Dump::parse(Path::new("x"), &dump_bytes_f32(&wide)).unwrap().hidden_bf16);
+}
+
+#[test]
+fn requests_are_refused_when_a_held_out_reference_is_missing_or_altered() {
+    let fixed = fixed_bundle("req-ref", &prompts(2, 4), "run-a", None);
+    let held = held_out_bundle("req-ref-held", &prompts(2, 4), "run-a");
+    let f = held.join("reference/held_out/1.safetensors");
+    let orig = std::fs::read(&f).unwrap();
+    std::fs::remove_file(&f).unwrap();
+    let mut out = vec![];
+    assert!(gate::write_requests(&fixed, Some(&held), &mut out).is_err());
+    assert!(out.is_empty());
+    let mut b = orig.clone();
+    let last = b.len() - 1;
+    b[last] ^= 1;
+    std::fs::write(&f, &b).unwrap();
+    let e = format!("{:#}", gate::write_requests(&fixed, Some(&held), &mut out).unwrap_err());
+    assert!(e.contains("sha256 digest"), "{e}");
+    assert!(out.is_empty());
+    std::fs::write(&f, &orig).unwrap();
+    assert_eq!(gate::write_requests(&fixed, Some(&held), &mut out).unwrap(), 16);
+}
+
+#[test]
+fn a_positive_logprob_is_refused_and_zero_is_valid() {
+    let act = base64(&[0u8; 4]);
+    let second = format!(r#"{{"position":2,"top1":3,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
+    let first = |lp: &str| format!(r#"{{"position":1,"top1":3,"expect":7,"logprob":{lp}}}"#);
+    let e = format!("{:#}", gate::observe(&mut Canned(vec![first("0.001"), second.clone()]), &[5, 7], 1, 2).unwrap_err());
+    assert!(e.contains("above 0"), "{e}");
+    assert!(gate::observe(&mut Canned(vec![first("0.0"), second.clone()]), &[5, 7], 1, 2).is_ok());
+    assert!(gate::observe(&mut Canned(vec![first("-0.0"), second.clone()]), &[5, 7], 1, 2).is_ok());
+    assert!(gate::observe(&mut Canned(vec![first("null"), second]), &[5, 7], 1, 2).is_ok());
+}
