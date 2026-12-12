@@ -35,9 +35,11 @@ manifest.json (judge-only):
     kind      the bar's kind ("vllm", "explicit", "none" or "failed"; a failed run has no timed.json)
     files     {path relative to the directory: sha256} for every other file in it
     summary   {"path", "sha256"} of the agent-readable summary the run wrote, or null
+    profile   {"path", "sha256"} of the profile of vLLM's decode the run kept beside the summary;
+              absent when it kept none
 
-`read` checks the manifest, every file it lists and the summary against their sha256 before
-returning timed.json, so a reader gets one run's files or an error, never a mix.
+`read` checks the manifest, every file it lists, the summary and the profile against their sha256
+before returning timed.json, so a reader gets one run's files or an error, never a mix.
 """
 from __future__ import annotations
 
@@ -47,7 +49,7 @@ import os
 import re
 from pathlib import Path
 
-from .files import NotRegular, read_regular
+from .files import NotRegular, read_regular, sha256_regular
 
 FORMAT = "sparkforge-timed/1"
 JUDGE_FORMAT = "sparkforge-speedbar-judge/1"
@@ -182,10 +184,12 @@ def create_dir(path: Path, mode: int) -> Path:
     return path
 
 
-def seal(judge: Path, *, run: str, kind: str, summary: Path | None, summary_from: Path | None = None) -> dict:
-    """Writes `judge`/manifest.json: the sha256 of every other file in the directory and of the summary.
-    `summary_from` is the summary's content before it is renamed to `summary` (the path recorded), so
-    a caller can publish the summary after the seal. Returns the manifest."""
+def seal(judge: Path, *, run: str, kind: str, summary: Path | None, summary_from: Path | None = None,
+         profile: Path | None = None) -> dict:
+    """Writes `judge`/manifest.json: the sha256 of every other file in the directory, of the summary
+    and of `profile` (the kept profile of vLLM's decode, a file outside the directory), when there is
+    one. `summary_from` is the summary's content before it is renamed to `summary` (the path recorded),
+    so a caller can publish the summary after the seal. Returns the manifest."""
     judge = Path(judge)
     files = {}
     for p in sorted(judge.rglob("*")):
@@ -198,6 +202,8 @@ def seal(judge: Path, *, run: str, kind: str, summary: Path | None, summary_from
            "summary": None if summary is None else {
                "path": str(Path(summary).resolve()),
                "sha256": hashlib.sha256(read_regular(summary_from or summary)).hexdigest()}}
+    if profile is not None:
+        doc["profile"] = {"path": str(Path(profile).resolve()), "sha256": sha256_regular(profile)}
     tmp = judge / f".{MANIFEST}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -254,6 +260,18 @@ def read(judge: Path, identity: str | None = None) -> tuple[bytes, dict, dict]:
         if got != summary["sha256"]:
             raise TimedError(f"the summary {summary['path']} isn't the one this run wrote (its sha256 differs), so "
                              "agents and the judge would see different runs")
+    profile = manifest.get("profile")
+    if profile is not None:
+        if not (isinstance(profile, dict) and isinstance(profile.get("path"), str)
+                and isinstance(profile.get("sha256"), str)):
+            raise TimedError(f"{judge / MANIFEST} names its profile without a path and sha256")
+        try:
+            got = sha256_regular(Path(profile["path"]))
+        except OSError as e:
+            raise TimedError(f"the profile {profile['path']} that {judge / MANIFEST} names can't be read: {e}") from e
+        if got != profile["sha256"]:
+            raise TimedError(f"the profile {profile['path']} isn't the one this run kept (its sha256 differs), so "
+                             "agents would compare against another run's vLLM")
     try:
         doc = validate(json.loads(data["timed.json"]), identity)
     except ValueError as e:

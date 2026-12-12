@@ -191,6 +191,16 @@ class Server:
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    def wait(self, timeout_s: float) -> int | None:
+        """Waits for the command to end by itself; its exit status, or None if it is still running
+        after `timeout_s` (or was never started)."""
+        if self.proc is None:
+            return None
+        try:
+            return self.proc.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return None
+
     def stop(self, grace_s: float = 90) -> int | None:
         """Ends the server; returns the command's exit status, or None if nothing was started. The
         container is removed even then: a signal can land after the docker client started and before

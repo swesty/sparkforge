@@ -18,6 +18,13 @@ decided here. In order:
    prefill counts. The harness starts every server with prefix caching off, so each prefill is paid
    in full. A measurement another GPU process overlapped is discarded and retried; the other process
    is never touched.
+   With an Nsight Systems installation in the recipe (`nsys`), vLLM is then started once more under
+   the profiler (spec "vLLM profile kept"): one warm-up, then the first timed sequence again, with
+   the capture running from just before its request to just after its last token (so its prefill is in
+   the report, ahead of the decode steps), under the same idle check, attribution and watch. An
+   overlapped report is discarded. A failed profiled launch is retried `--vllm-retries` times; after
+   that the bar stands and the summary says why there is no profile. Nothing is timed under the
+   profiler.
 4. The bar: vLLM's times when vLLM measured and no bar was set; the set bar otherwise (`--speed-bar
    <tok/s>`); none when vLLM doesn't implement the model or the bar is "none". The planner's byte
    ceiling is never the bar.
@@ -29,9 +36,9 @@ included), the kind is "failed" and the caller stops the run before any agent st
 set, or "none", the failure is only recorded.
 
 Each run writes two new directories (an existing path is refused) and never changes them afterwards:
-`--out` (agents may read it) holds speedbar.json; `--judge-out` (owner-only) holds timed.json, vLLM's
-logs and speedbar-diagnostics.json, and last manifest.json (`timed.seal`), which also records
-speedbar.json's sha256. A judge directory without a manifest is from a run that didn't finish.
+`--out` (agents may read it) holds speedbar.json and the profile, vllm-decode.nsys-rep; `--judge-out`
+(owner-only) holds timed.json, vLLM's logs and speedbar-diagnostics.json, and last manifest.json
+(`timed.seal`), which also records the sha256 of speedbar.json and of the profile. A judge directory without a manifest is from a run that didn't finish.
 
 speedbar.json (holds no token):
     format         "sparkforge-speedbar/2"
@@ -47,6 +54,9 @@ speedbar.json (holds no token):
     registry       {"version", "supported"} or {"error"}; also architectures, gpu, steps, reps,
                    checkpoint_identity, timed_sha256, gpu_idle and vllm (recipe_sha256, runner,
                    attempts, failure)
+    profile        null when vLLM didn't measure; {"file", "sha256", "bytes", "ctx", "rep", "steps",
+                   "attempts"} for the kept report (a file beside speedbar.json; the capture is that
+                   context's prefill and timed steps); or {"error", "attempts"} saying why none was kept
 Every reason in it is a summary this code wrote; logs and what a server answered go only to the
 judge directory.
 """
@@ -72,6 +82,7 @@ from pathlib import Path
 from . import gpu as gpu_mod
 from . import recipe as recipe_mod
 from . import timed as timed_mod
+from .files import copy_regular
 from .provenance import checkpoint_identity
 from .vllm_server import Failure, RegistryError, Server, ServerFailed, free_port, launch_processes, registry
 
@@ -82,6 +93,7 @@ REQUEST_ERRORS = (OSError, http.client.HTTPException, ValueError)
 
 MIN_STEPS = 2  # fewer leaves no decode window to time
 WARMUP_STEPS = 32
+PROFILE_FILE = "vllm-decode.nsys-rep"  # in --out, beside speedbar.json
 
 
 def context_prompt(base: list[int], ctx: int) -> list[int]:
@@ -260,6 +272,7 @@ class Settings:
     watch_poll_s: float = 5  # see `gpu`: each poll costs the measured engine a little
     gpu_query: object = None  # tests replace nvidia-smi
     env: dict | None = None  # the base environment for the recipe's commands (default: this process's)
+    profile_finish_timeout_s: float = 1800  # for the profiler to write its report once the capture ended
 
 
 class Stop(Exception):
@@ -281,14 +294,17 @@ def _complete(port: int, model: str, prompt: list[int], produce: int) -> dict:
         return {"error": f"the request failed ({type(e).__name__})", "detail": str(e)}
 
 
-def _prepare(ckpt: Path, s: Settings, log: Path, diag: dict, leftovers: list) -> tuple[Server, str]:
+def _prepare(ckpt: Path, s: Settings, log: Path, diag: dict, leftovers: list,
+             profile: Path | None = None) -> tuple[Server, str]:
     """The server for one launch, not started yet: a new free port and a served name made for this
-    launch alone. Nothing runs until `_launch`, so the caller owns the server before it exists."""
+    launch alone. Nothing runs until `_launch`, so the caller owns the server before it exists. With
+    `profile`, the launch runs under the recipe's profiler, which writes `<profile>.nsys-rep`."""
     r = s.recipe
     port = free_port()
     name = f"sparkforge-speedbar-{secrets.token_hex(6)}"
     argv = recipe_mod.host_argv(r, recipe_mod.serve_argv(r, ckpt, port=port, name=name,
-                                                         max_model_len=max(s.contexts) + s.steps + 1), s.env)
+                                                         max_model_len=max(s.contexts) + s.steps + 1,
+                                                         profile=profile), s.env)
     diag.update(argv=argv, port=port, log=log.name)
     server = Server(argv, port, log, env=recipe_mod.environment(r, s.env),
                     container=name if r.runner == "docker" else None, leftovers=leftovers)
@@ -376,12 +392,132 @@ def _vllm_attempt(ckpt: Path, s: Settings, seqs: list[dict], warm: list[int], lo
         server.stop()
 
 
+def _profile_call(port: int, path: str) -> int | str:
+    """POSTs vLLM's profiler start or stop; the HTTP status, or the error's name."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+    try:
+        conn.request("POST", path)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
+    except (OSError, http.client.HTTPException) as e:
+        return type(e).__name__
+    finally:
+        conn.close()
+
+
+def _profile_attempt(ckpt: Path, s: Settings, seq: dict, warm: list[int], work: Path, dest: Path, log: Path,
+                     diag: dict, leftovers: list) -> dict:
+    """Starts vLLM under the profiler, warms it up at the sequence's context, decodes the sequence
+    with the capture on, lets the profiler write its report into `work` (a new directory, removed
+    afterwards), and copies the report to the new file `dest`. Returns the copy's sha256 and size.
+    Raises _Attempt; an overlapped capture is one, and its report is never copied."""
+    gpu_mod.wait_idle(set(), timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
+    # A docker image may run as another user than the caller, who owns `work`; it holds only the
+    # profiler's output for the length of this launch, and the kept report is a copy the caller owns.
+    timed_mod.create_dir(work, 0o777 if s.recipe.runner == "docker" else 0o755)
+    try:
+        server, name = _prepare(ckpt, s, log, diag, leftovers, profile=work / "vllm-decode")
+        try:
+            _launch(server, name, ckpt, s)
+            allowed = _attribute(server, name, s)
+            r = _complete(server.port, name, context_prompt(warm, seq["ctx"]), min(WARMUP_STEPS, s.steps + 1))
+            if "error" in r:
+                raise _Attempt(f"the profiled launch's warm-up failed: {r['error']}", r.get("detail", ""))
+            gpu_mod.wait_idle(allowed, timeout_s=s.idle_timeout_s, poll_s=s.idle_poll_s, query=s.gpu_query, say=_say)
+            start = r = None
+            with gpu_mod.Watch(allowed, poll_s=s.watch_poll_s, query=s.gpu_query) as w:
+                if w.clean:
+                    start = _profile_call(server.port, "/start_profile")
+                    if start == 200:
+                        r = _complete(server.port, name, seq["prefix"], s.steps + 1)
+                        # The profiler ends the server when the capture stops, so this call may see the
+                        # connection drop instead of an answer.
+                        diag["capture_calls"] = [start, _profile_call(server.port, "/stop_profile")]
+            if not w.clean:
+                raise _Attempt(f"the profiled run was overlapped, so its report is discarded: {w.why()}")
+            if start != 200:
+                raise _Attempt(f"vLLM's /start_profile answered {start}, so nothing was captured (the profiled "
+                               f"launch passes {' '.join(recipe_mod.PROFILER_ARGS)}, which this vLLM may not take)")
+            if "error" in r:
+                raise _Attempt(f"the profiled decode failed: {r['error']}", r.get("detail", ""))
+            status = server.wait(s.profile_finish_timeout_s)
+            diag["profiler_exit"] = status
+            if status is None:
+                raise _Attempt(f"the profiler hadn't finished its report {s.profile_finish_timeout_s:.0f} s after "
+                               "the capture ended", server.log_tail())
+            if status != 0:  # nsys exits 0 once the report is written, though it ended the server itself
+                raise _Attempt(f"the profiler exited with status {status} after the capture, so its report may "
+                               "not be whole", server.log_tail())
+        finally:
+            server.stop()
+        try:
+            sha, size = copy_regular(work / PROFILE_FILE, dest)
+        except FileNotFoundError as e:
+            raise _Attempt("the profiler left no report", server.log_tail()) from e
+        except OSError as e:
+            raise _Attempt("the profiler's report can't be copied", str(e)) from e
+        if size == 0:
+            dest.unlink()
+            raise _Attempt("the profiler's report is empty", server.log_tail())
+        return {"sha256": sha, "bytes": size}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        if work.exists():
+            diag["work_left"] = str(work)
+            _say(f"warning: couldn't remove the profiler's working directory {work}")
+
+
+def _profile(ckpt: Path, s: Settings, seq: dict, warm: list[int], out: Path, logs: Path, diag: list,
+             leftovers: list) -> dict:
+    """Keeps a profile of vLLM decoding `seq` as `out`/vllm-decode.nsys-rep and returns speedbar.json's
+    "profile" entry: the kept file, or why there is none. Never raises for a failed profile: the bar
+    was measured without the profiler and stands either way."""
+    r = s.recipe
+    summary: dict = {"attempts": []}
+
+    def none(why: str) -> dict:
+        _say(f"no profile of vLLM's decode was kept: {why}")
+        return {"error": why, **summary}
+    if not r.nsys:
+        return none("the recipe names no Nsight Systems installation (its \"nsys\" key)")
+    try:
+        found = Path(r.nsys, "bin", "nsys").is_file()
+    except OSError as e:  # an installation this user can't look into, for one
+        return none(f"the recipe's nsys installation can't be read on this host ({r.nsys}: {type(e).__name__})")
+    if not found:
+        return none(f"the recipe's nsys installation has no bin/nsys on this host ({r.nsys})")
+    try:
+        recipe_mod.check_mounts(r, ckpt, out)
+    except recipe_mod.RecipeError as e:
+        return none(str(e))
+    for n in range(s.retries + 1):
+        attempt = {"attempt": n + 1}
+        diag.append(attempt)
+        try:
+            _say(f"profiling vLLM's decode at context {seq['ctx']} (attempt {n + 1} of {s.retries + 1})")
+            kept = _profile_attempt(ckpt, s, seq, warm, out / f".vllm-profile-{n + 1}", out / PROFILE_FILE,
+                                    logs / f"vllm-profile{n + 1}.log", attempt, leftovers)
+            return {"file": PROFILE_FILE, **kept, "ctx": seq["ctx"], "rep": seq["rep"], "steps": s.steps, **summary}
+        except _Attempt as e:
+            attempt.update(summary=e.summary, detail=e.detail)
+            summary["attempts"].append(e.summary)
+            _say(f"profile attempt {n + 1} of {s.retries + 1} failed: {e.summary} (details in the judge directory)")
+        except (gpu_mod.GpuBusy, gpu_mod.GpuQueryError, Stop, timed_mod.TimedError, recipe_mod.RecipeError) as e:
+            attempt.update(summary=str(e))
+            return none(str(e))
+    return none(f"all {s.retries + 1} profiled launches failed; the last: {summary['attempts'][-1]}")
+
+
 def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: list[list[int]], logs: Path,
-        diag: dict, run_id: str, identity: str | None = None) -> tuple[dict, str | None]:
+        diag: dict, run_id: str, identity: str | None = None, profile_dir: Path | None = None
+        ) -> tuple[dict, str | None]:
     """Decides the bar and the timed sequences. Returns speedbar.json's content and timed.json's text
     (None when the kind is "failed"). vLLM's logs go to `logs` (the judge directory); `diag` collects
     what may quote a log or a server (judge-only). `identity` is the checkpoint's sha256 taken before
-    the tokenizer was loaded (the CLI does this); without it the identity is taken here, first."""
+    the tokenizer was loaded (the CLI does this); without it the identity is taken here, first.
+    `profile_dir` is where a profile of vLLM's decode is kept when vLLM measured (the CLI passes
+    --out); without it none is attempted."""
     ckpt = Path(ckpt).resolve(strict=True)
     if s.steps < MIN_STEPS:
         raise Stop(f"--steps must be at least {MIN_STEPS}")
@@ -400,11 +536,11 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
         raise Stop(str(e)) from e
     r = s.recipe
     # env by name only: its values may be secrets, and the recipe's sha256 in the bar attributes them
-    diag.update(recipe={**dataclasses.asdict(r), "env": sorted(r.env)}, registry=None, attempts=[])
+    diag.update(recipe={**dataclasses.asdict(r), "env": sorted(r.env)}, registry=None, attempts=[], profile=[])
     leftovers: list[str] = []
     archs = json.loads((ckpt / "config.json").read_text()).get("architectures") or []
     bar = {"format": FORMAT, "run": run_id, "gpu": local_gpu(), "checkpoint_identity": identity,
-           "architectures": archs, "steps": s.steps, "reps": s.reps, "contexts": [],
+           "architectures": archs, "steps": s.steps, "reps": s.reps, "contexts": [], "profile": None,
            # nvidia-smi's process listing sampled at the start, every poll_s and at the end of each
            # measurement: a job that starts and exits between two samples isn't seen.
            "gpu_idle": {"evidence": "sampled", "source": "nvidia-smi --query-compute-apps",
@@ -454,6 +590,8 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
                                     "runs_decode_tok_s": dec,
                                     "ttft_s": [m["ttft_s"] for m in runs],
                                     "discarded": sum(len(m["discarded"]) for m in runs)})
+        if profile_dir is not None:
+            bar["profile"] = _profile(ckpt, s, seqs[0], warm, Path(profile_dir), logs, diag["profile"], leftovers)
 
     if leftovers:  # containers that outlived their removal (the next measurement waits for their GPU use)
         bar["vllm"]["leftover_containers"] = leftovers
@@ -510,7 +648,8 @@ def write_diagnostics(judge: Path, diag: dict) -> None:
 
 def finish(out: Path, judge: Path, bar: dict, timed_text: str | None, diag: dict) -> dict:
     """Writes a finished run: timed.json (unless the run failed), the diagnostics, the judge manifest
-    (which records speedbar.json's sha256), and last publishes speedbar.json by renaming it into place.
+    (which records the sha256 of speedbar.json and of the kept profile, a file `run` left in `out`),
+    and last publishes speedbar.json by renaming it into place.
     So speedbar.json exists only complete and with a sealed judge directory; on any failure its
     temporary file is removed."""
     if timed_text is not None:
@@ -519,7 +658,11 @@ def finish(out: Path, judge: Path, bar: dict, timed_text: str | None, diag: dict
     summary, tmp = out / "speedbar.json", out / ".speedbar.json.tmp"
     try:
         _new_file(tmp, json.dumps(bar, indent=2, allow_nan=False) + "\n", 0o644)
-        manifest = timed_mod.seal(judge, run=bar["run"], kind=bar["kind"], summary=summary, summary_from=tmp)
+        kept = (bar.get("profile") or {}).get("file")
+        manifest = timed_mod.seal(judge, run=bar["run"], kind=bar["kind"], summary=summary, summary_from=tmp,
+                                  profile=out / kept if kept else None)
+        if kept and manifest["profile"]["sha256"] != bar["profile"]["sha256"]:
+            raise Stop(f"{out / kept} changed after the profiler's report was copied there")
         os.rename(tmp, summary)
     except BaseException:
         tmp.unlink(missing_ok=True)
