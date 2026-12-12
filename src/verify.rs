@@ -2767,7 +2767,10 @@ impl Ctx<'_> {
                         // unread. The final layer's routing must be its set's, every layer's outputs set
                         // 0's bitwise, and every counter clear.
                         if let (Some(fg), Some(fd)) = (self.e.func(&k[0].0.entry), self.e.func(&k[1].0.entry)) {
-                            seed(&mut b)?;
+                            // Fresh router outputs only: the chained layers write no `b.act`, `b.sg` or
+                            // `b.out`, so those keep the last bench set's values, which the routed-only
+                            // check below reads as its activations.
+                            seed_route(&mut b.logits, &mut b.ids, &mut b.weights)?;
                             let np = pdl_iters(n);
                             let (sa, ss, so) = (vec![0xffffu16; slots * inter], [f32::from_bits(u32::MAX)], vec![0xffffu16; h]);
                             let sentinels = |own: &mut Vec<(CudaSlice<u16>, CudaSlice<f32>, CudaSlice<u16>)>| -> Result<()> {
@@ -2811,10 +2814,11 @@ impl Ctx<'_> {
                             pdl = Some((t, np, wrong));
                         }
                     }
-                    // Routed only: the down launch alone over the same activations (b.act is the
-                    // repeat launch's or a bench set's, bitwise raw_act), with sg = 0 in its own buffer, writing over
-                    // sentinels (NaN) so a launch that leaves the output alone cannot pass on the
-                    // earlier launch's values.
+                    // Routed only: the down launch alone over the same activations (raw_act, loaded here
+                    // rather than left from whichever launch ran last), with sg = 0 in its own buffer,
+                    // writing over sentinels (NaN) so a launch that leaves the output alone cannot pass
+                    // on the earlier launch's values.
+                    s.memcpy_htod(&raw_act, &mut b.act)?;
                     let sg_off = s.alloc_zeros::<f32>(1)?;
                     s.memcpy_htod(&vec![0xffffu16; h], &mut b.out)?;
                     down((&w2, &sf2, &gs2), &b.ids, &b.weights, &b.act, (&mw2, &ms2), &sg_off, &mut b.out, &mut b.part2, &mut b.cnt2)?;
