@@ -37,10 +37,39 @@ impl Drop for Scratch {
     }
 }
 
+/// Every container with this name and nonce, removed on drop: set up before `docker create`, so a
+/// container whose create response was lost or refused is removed too.
+struct Named {
+    docker: OsString,
+    name: String,
+    nonce: String,
+}
+impl Named {
+    fn listed(&self) -> Vec<String> {
+        let o = std::process::Command::new(&self.docker)
+            .args(["ps", "--all", "--quiet", "--no-trunc", "--filter"])
+            .arg(format!("name=^/{}$", self.name))
+            .arg("--filter")
+            .arg(format!("label=sparkforge.nonce={}", self.nonce))
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "docker ps:\n{}", text(&o));
+        String::from_utf8_lossy(&o.stdout).split_whitespace().map(String::from).collect()
+    }
+}
+impl Drop for Named {
+    fn drop(&mut self) {
+        for id in self.listed() {
+            candidate::remove(&self.docker, &id).expect("removing the test candidate container");
+        }
+    }
+}
+
 /// A started candidate container, removed on drop.
 struct Container {
     docker: OsString,
     id: String,
+    _named: Named,
 }
 impl Container {
     fn exec(&self, argv: &[&str]) -> Output {
@@ -51,11 +80,6 @@ impl Container {
     }
     fn sh(&self, script: &str) -> Output {
         self.exec(&["sh", "-c", script])
-    }
-}
-impl Drop for Container {
-    fn drop(&mut self) {
-        candidate::remove(&self.docker, &self.id).expect("removing the test candidate container");
     }
 }
 
@@ -82,22 +106,40 @@ fn vendored() -> PathBuf {
     }
     dest.canonicalize().unwrap()
 }
-fn start(docker: &OsStr, name: &str, mounts: Mounts) -> Container {
+fn spec(name: &str, mounts: Mounts) -> Spec {
     candidate::prepare_tree(&mounts.tree).unwrap();
     let nonce = format!("{:016x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64);
-    let spec = Spec {
+    Spec {
         name: format!("sparkforge-candidate-test-{name}-{}", std::process::id()),
         nonce,
         run_id: format!("test{}", std::process::id()),
-        image: candidate::ensure_image(docker).unwrap(),
+        image: candidate::ensure_image(&docker()).unwrap(),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         mounts,
-    };
+    }
+}
+
+fn named(docker: &OsStr, spec: &Spec) -> Named {
+    Named { docker: docker.to_os_string(), name: spec.name.clone(), nonce: spec.nonce.clone() }
+}
+
+fn start(docker: &OsStr, name: &str, mounts: Mounts) -> Container {
+    let spec = spec(name, mounts);
+    let guard = named(docker, &spec);
     let id = candidate::create(docker, &spec).unwrap();
-    let c = Container { docker: docker.to_os_string(), id };
+    let c = Container { docker: docker.to_os_string(), id, _named: guard };
     candidate::start(docker, &c.id).unwrap();
     c
+}
+
+/// An executable shell script in the scratch directory, standing in for the Docker client.
+fn client(s: &Scratch, name: &str, body: &str) -> OsString {
+    use std::os::unix::fs::PermissionsExt;
+    let p = s.dir("bin").join(name);
+    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    p.into_os_string()
 }
 
 fn mounts(s: &Scratch, tree: PathBuf, vendor: PathBuf) -> Mounts {
@@ -250,4 +292,42 @@ fn a_crate_fetch_fails_even_with_cargo_told_it_may_use_the_network() {
     let o = c.exec_env(&[("CARGO_NET_OFFLINE", "false")], &["cargo", "fetch"]);
     assert!(!o.status.success(), "a crate was fetched:\n{}", text(&o));
     assert!(!s.0.join("tree/.cargo-home/registry/cache").exists(), "{}", text(&o));
+}
+
+#[test]
+#[ignore = "needs Docker, the NVIDIA Container Toolkit and a GB10"]
+fn a_proxy_from_the_docker_client_configuration_never_reaches_a_candidate() {
+    let s = Scratch::new("proxy");
+    let config = s.dir("docker-config");
+    let secret = "proxy-credential-do-not-leak";
+    std::fs::write(
+        config.join("config.json"),
+        format!("{{\"proxies\": {{\"default\": {{\"httpsProxy\": \"http://builder:{secret}@proxy.example:3128\"}}}}}}"),
+    )
+    .unwrap();
+    let real = docker();
+    let docker = client(&s, "docker-with-proxy", &format!("DOCKER_CONFIG={} exec {} \"$@\"", config.display(), real.to_str().unwrap()));
+    let spec = spec("proxy", mounts(&s, s.dir("tree"), s.dir("vendor")));
+    let guard = named(&real, &spec);
+    let e = format!("{:#}", candidate::create(&docker, &spec).unwrap_err());
+    assert!(e.contains("HTTPS_PROXY") && e.contains("environment is not the fixed one"), "{e}");
+    assert!(!e.contains(secret), "{e}");
+    // create removed the container it refused; nothing is left for the guard.
+    assert!(guard.listed().is_empty());
+}
+
+#[test]
+#[ignore = "needs Docker, the NVIDIA Container Toolkit and a GB10"]
+fn a_lost_create_response_leaves_no_container() {
+    let s = Scratch::new("lost");
+    let real = docker();
+    // A client that creates the container, then prints a notice after the ID.
+    let docker = client(&s, "docker-noisy", &format!("{} \"$@\" || exit $?\n[ \"$1\" = create ] && echo notice\nexit 0", real.to_str().unwrap()));
+    let spec = spec("lost", mounts(&s, s.dir("tree"), s.dir("vendor")));
+    let guard = named(&real, &spec);
+    let e = format!("{:#}", candidate::create(&docker, &spec).unwrap_err());
+    assert!(e.contains("not a container ID"), "{e}");
+    assert_eq!(guard.listed().len(), 1, "the daemon created it before the response was lost");
+    drop(guard);
+    assert!(named(&real, &spec).listed().is_empty(), "the guard left the container behind");
 }

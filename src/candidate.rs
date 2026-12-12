@@ -23,7 +23,13 @@
 //!
 //!   No mount may contain another, so no read-only directory is also reachable through a
 //!   writable one, and none may be a judge-owned directory (the caller's rule: the judge binary,
-//!   the oracle's files, the ledger and earlier results are never passed here).
+//!   the oracle's files, the ledger and earlier results are never passed here). Each is bound
+//!   non-recursively (`bind-recursive=disabled`), so a host mount that happens to sit inside a
+//!   source directory is not carried into the container.
+//!
+//! [`create`] reads the created container's environment back and removes the container unless it
+//! is exactly [`environment`]: the Docker client adds proxy variables from its own configuration
+//! (`proxies` in `~/.docker/config.json`), which can carry a credential.
 //!
 //! The image is [`DOCKERFILE`]: Ubuntu 24.04 (the DGX OS base, so the host's Rust toolchain and
 //! CUDA libraries run in it) plus the C compiler and libc headers that `rustc` links with and the
@@ -195,7 +201,7 @@ pub fn create_args(spec: &Spec) -> Result<Vec<String>> {
         a.extend(["--env".into(), format!("{k}={v}")]);
     }
     for (host, dst, ro) in resolved_mounts(&spec.mounts)? {
-        let mut m = format!("type=bind,source={},target={dst}", host.display());
+        let mut m = format!("type=bind,source={},target={dst},bind-recursive=disabled", host.display());
         if ro {
             m.push_str(",readonly");
         }
@@ -255,7 +261,9 @@ pub fn ensure_image(docker: &OsStr) -> Result<String> {
 }
 
 /// Creates the container stopped and returns its ID. The judge records that ID before
-/// [`start`], and removes the container at once if it can't.
+/// [`start`], and removes the container at once if it can't. A container whose environment is not
+/// exactly [`environment`] (the client added a variable, such as a proxy from its configuration)
+/// is removed here and refused, naming the extra variables but not their values.
 pub fn create(docker: &OsStr, spec: &Spec) -> Result<String> {
     let args = create_args(spec)?;
     let id = run(Command::new(docker).args(&args).stdin(Stdio::null()), "docker create")?;
@@ -263,7 +271,36 @@ pub fn create(docker: &OsStr, spec: &Spec) -> Result<String> {
         id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "docker create printed {id:?}, not a container ID"
     );
+    if let Err(e) = check_environment(docker, &id) {
+        remove(docker, &id).with_context(|| format!("removing {id} after: {e:#}"))?;
+        return Err(e);
+    }
     Ok(id)
+}
+
+/// The created container's environment, as Docker recorded it, must be [`environment`] and nothing
+/// else.
+fn check_environment(docker: &OsStr, id: &str) -> Result<()> {
+    let raw = run(
+        Command::new(docker).args(["container", "inspect", "--format", "{{json .Config.Env}}", id]).stdin(Stdio::null()),
+        "docker container inspect",
+    )?;
+    let got: Vec<String> = serde_json::from_str(&raw).context("docker container inspect: .Config.Env is not a JSON list")?;
+    let mut want: Vec<String> = environment().into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut got_sorted = got.clone();
+    want.sort();
+    got_sorted.sort();
+    if got_sorted != want {
+        let mut extra: Vec<&str> = got.iter().filter(|e| !want.contains(e)).map(|e| e.split('=').next().unwrap_or("")).collect();
+        extra.sort();
+        extra.dedup();
+        bail!(
+            "candidate container {id}'s environment is not the fixed one (unexpected or changed: {}); \
+             a Docker client configuration can add variables such as proxies, which may carry a credential",
+            extra.join(", ")
+        );
+    }
+    Ok(())
 }
 
 pub fn start(docker: &OsStr, id: &str) -> Result<()> {
@@ -315,9 +352,20 @@ pub fn host_toolchain(rustc: &OsStr) -> Result<PathBuf> {
 }
 
 /// Vendors the crates of the tree at `manifest_dir` into `dest` (on the host, before any candidate
-/// exists; this is the step that downloads). `dest` must not exist yet.
+/// exists; this is the step that downloads). `dest` must not exist yet. Only crates.io packages are
+/// supported, since [`cargo_build_args`] replaces only that source: a lock file with any other
+/// source (a Git dependency, another registry) is refused before anything is fetched.
 pub fn vendor(cargo: &OsStr, manifest_dir: &Path, dest: &Path) -> Result<()> {
     ensure!(!dest.exists(), "vendor directory {} already exists", dest.display());
+    let lock_path = manifest_dir.join("Cargo.lock");
+    let lock = std::fs::read_to_string(&lock_path).with_context(|| format!("reading {}", lock_path.display()))?;
+    let others = foreign_sources(&lock);
+    ensure!(
+        others.is_empty(),
+        "{} has packages from sources other than crates.io ({}); a candidate build replaces only crates.io",
+        lock_path.display(),
+        others.join(", ")
+    );
     run(
         Command::new(cargo)
             .args(["vendor", "--locked", "--versioned-dirs", "--manifest-path"])
@@ -327,6 +375,22 @@ pub fn vendor(cargo: &OsStr, manifest_dir: &Path, dest: &Path) -> Result<()> {
         "cargo vendor",
     )
     .map(drop)
+}
+
+/// The distinct `source` values in a Cargo.lock that are not crates.io.
+fn foreign_sources(lock: &str) -> Vec<String> {
+    const CRATES_IO: &[&str] = &[
+        "registry+https://github.com/rust-lang/crates.io-index",
+        "sparse+https://index.crates.io/",
+    ];
+    let mut v: Vec<String> = lock
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("source = \"")?.strip_suffix('"').map(str::to_string))
+        .filter(|s| !CRATES_IO.contains(&s.as_str()))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
 }
 
 #[cfg(test)]
@@ -422,7 +486,7 @@ mod tests {
             (real(&d.mounts.cuda), CUDA, true),
         ];
         for ((src, dst, ro), got) in want.iter().zip(&m) {
-            let mut exp = format!("type=bind,source={src},target={dst}");
+            let mut exp = format!("type=bind,source={src},target={dst},bind-recursive=disabled");
             if *ro {
                 exp.push_str(",readonly");
             }
@@ -500,6 +564,26 @@ mod tests {
         let mut s = spec(d.mounts.clone());
         s.image = "--privileged".into();
         assert!(create_args(&s).is_err());
+    }
+
+    #[test]
+    fn only_crates_io_packages_are_vendored() {
+        let lock = "[[package]]\nname = \"a\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                    [[package]]\nname = \"b\"\nsource = \"git+https://example.com/b?rev=1#abc\"\n\
+                    [[package]]\nname = \"c\"\nsource = \"git+https://example.com/b?rev=1#abc\"\n\
+                    [[package]]\nname = \"d\"\nsource = \"registry+https://other.example/index\"\n\
+                    [[package]]\nname = \"local\"\n";
+        assert_eq!(foreign_sources(lock), ["git+https://example.com/b?rev=1#abc", "registry+https://other.example/index"]);
+        let real = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock")).unwrap();
+        assert!(foreign_sources(&real).is_empty());
+
+        // Refused before cargo runs: the "cargo" here doesn't exist.
+        let d = dirs();
+        let root = &d._root.0;
+        std::fs::write(root.join("Cargo.lock"), lock).unwrap();
+        let e = vendor(OsStr::new("/nonexistent/cargo"), root, &root.join("vendored")).unwrap_err().to_string();
+        assert!(e.contains("other than crates.io") && e.contains("git+https://example.com/b"), "{e}");
+        assert!(!root.join("vendored").exists());
     }
 
     #[test]
