@@ -6,7 +6,7 @@ safetensors index's `weight_map` names (which may sit in a subdirectory; a name 
 checkpoint directory is refused), is opened, symlinks followed, and hashed as a regular file, or the
 call raises naming the path. The only entries left out are names starting with "." that don't end in
 ".safetensors" (never opened), and a directory under any name other than config.json, the index or a
-`*.safetensors` name. So a broken link, a directory, a FIFO or a vanished file where the checkpoint
+`*.safetensors` name (listable or not: nothing in it is read). So a broken link, a directory, a FIFO or a vanished file where the checkpoint
 has data fails the call instead of dropping out, and the identity covers the weights, the config and
 the tokenizer files (tokenizer.json, tokenizer_config.json, tiktoken.model, chat_template.jinja and the
 rest, whatever names a model uses), and also generation_config.json and any incidental file such as a
@@ -78,11 +78,20 @@ def _open(path: Path):
     """`path` opened for reading, symlinks followed, if it is a regular file; None if it is a
     directory; otherwise raises naming it. The type comes from the open descriptor, so what is
     checked is what is read, and O_NONBLOCK keeps a FIFO from blocking the open (it is refused
-    unread)."""
+    unread). A directory the caller can't open because it can't list it (mode 0111, say) is still
+    a directory: its type then comes from `os.stat`, which needs no read permission on it, and
+    nothing in it is read either way."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError as e:
         raise FileNotFoundError(f"{path} is missing or a broken link, so the checkpoint is incomplete") from e
+    except PermissionError as e:
+        try:
+            if stat.S_ISDIR(os.stat(path).st_mode):
+                return None
+        except OSError:
+            pass
+        raise IdentityError(f"{path} can't be opened ({e.strerror}), so the checkpoint can't be identified") from e
     except OSError as e:
         raise IdentityError(f"{path} can't be opened ({e.strerror}), so the checkpoint can't be identified") from e
     mode = os.fstat(fd).st_mode
