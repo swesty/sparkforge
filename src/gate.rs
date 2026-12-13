@@ -13,9 +13,11 @@
 //!
 //! The metrics are the floor's (`floor.py`, add-inference-engine task 2.3), one implementation of
 //! each here:
-//! - **per-layer error**: `max|other - ref| / max|ref|` over a layer boundary's positions, the worst
-//!   prompt counting; the relative RMS `‖other - ref‖₂ / ‖ref‖₂` is reported beside it for
-//!   information;
+//! - **per-layer error**: the relative RMS `‖other - ref‖₂ / ‖ref‖₂` over a layer boundary's
+//!   positions, the worst prompt counting. The largest element's error, `max|other - ref| /
+//!   max|ref|`, is reported beside it for information only: on bf16 activations it moves in whole
+//!   steps of the largest element, so one rounding flip can put a correct engine over a limit that
+//!   is itself one step;
 //! - **top-1 agreement**: the fraction of positions whose greedy token matches the reference's;
 //! - **mean and p99 absolute logprob difference** of each next token (row t predicts token t + 1),
 //!   the p99 interpolated linearly as numpy's default;
@@ -58,8 +60,8 @@ pub const FLOOR_FACTOR: f64 = 1.5;
 /// The limit of a metric whose measured floor is zero: the repo's verify tolerance, relative error
 /// 1/64 (design decision 10), since 1.5 times zero would fail any rounding at all.
 pub const ZERO_FLOOR_LIMIT: f64 = 1.0 / 64.0;
-/// The oracle bundle format this reads.
-pub const ORACLE_FORMAT: &str = "sparkforge-oracle/1";
+/// The oracle bundle format this reads. Format 2 added `per_layer_rel_rms` to `floor.json`.
+pub const ORACLE_FORMAT: &str = "sparkforge-oracle/2";
 /// How far `floor.json` and the floor recomputed over every position may differ, relatively: the
 /// two sum in different orders, so they agree to rounding, not bit for bit.
 pub const FLOOR_MATCH: f64 = 1e-6;
@@ -70,7 +72,10 @@ pub const ANSWER_LIMIT: u64 = 256 << 20;
 /// `floor.json`: the reference's noise floor as the oracle recorded it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Floor {
+    /// The largest element's error at each layer boundary, for information only.
     pub per_layer_error: Vec<f64>,
+    /// The relative RMS error at each layer boundary: the per-layer metric the gate limits.
+    pub per_layer_rel_rms: Vec<f64>,
     pub top1_agreement: f64,
     pub mean_abs_logprob_diff: f64,
     pub p99_abs_logprob_diff: f64,
@@ -132,8 +137,8 @@ pub struct Metrics {
     pub logprob_samples: usize,
     /// Prompts whose last row had a non-finite logit.
     pub nonfinite_final_logits: usize,
-    pub per_layer_error: Vec<f64>,
     /// For information only; no limit applies.
+    pub per_layer_error: Vec<f64>,
     pub per_layer_rel_rms: Vec<f64>,
     pub top1_agreement: f64,
     pub mean_abs_logprob_diff: f64,
@@ -145,7 +150,7 @@ pub struct Metrics {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Limits {
     pub min_top1: f64,
-    pub per_layer_error: Vec<f64>,
+    pub per_layer_rel_rms: Vec<f64>,
     pub mean_abs_logprob_diff: f64,
     pub p99_abs_logprob_diff: f64,
     pub mean_loglik_diff: f64,
@@ -188,12 +193,12 @@ impl Limits {
     /// everything.
     pub fn from_floor(f: &Floor) -> Result<Self> {
         let named = [("mean_abs_logprob_diff", f.mean_abs_logprob_diff), ("p99_abs_logprob_diff", f.p99_abs_logprob_diff), ("mean_loglik_diff", f.mean_loglik_diff)];
-        for (name, v) in named.iter().copied().chain(f.per_layer_error.iter().map(|&v| ("per_layer_error", v))) {
+        for (name, v) in named.iter().copied().chain(f.per_layer_rel_rms.iter().map(|&v| ("per_layer_rel_rms", v))) {
             ensure!(v.is_finite() && v >= 0.0, "the noise floor's {name} is {v}, so no limit can be taken from it");
         }
         Ok(Self {
             min_top1: MIN_TOP1,
-            per_layer_error: f.per_layer_error.iter().map(|&v| limit(v)).collect(),
+            per_layer_rel_rms: f.per_layer_rel_rms.iter().map(|&v| limit(v)).collect(),
             mean_abs_logprob_diff: limit(f.mean_abs_logprob_diff),
             p99_abs_logprob_diff: limit(f.p99_abs_logprob_diff),
             mean_loglik_diff: limit(f.mean_loglik_diff),
@@ -335,6 +340,7 @@ pub fn pool(results: &[PromptResult]) -> Result<Metrics> {
 pub fn as_floor(m: &Metrics) -> Floor {
     Floor {
         per_layer_error: m.per_layer_error.clone(),
+        per_layer_rel_rms: m.per_layer_rel_rms.clone(),
         top1_agreement: m.top1_agreement,
         mean_abs_logprob_diff: m.mean_abs_logprob_diff,
         p99_abs_logprob_diff: m.p99_abs_logprob_diff,
@@ -352,10 +358,10 @@ pub fn judge(m: &Metrics, l: &Limits, scope: Scope) -> Result<Verdict> {
     let mut checks = vec![];
     let mut at_most = |name: String, value: f64, limit: f64| checks.push(Check { name, value, limit, at_least: false, pass: value <= limit });
     if scope == Scope::Full {
-        ensure!(m.per_layer_error.len() == l.per_layer_error.len(), "{} layer boundaries were compared, the floor has {}", m.per_layer_error.len(), l.per_layer_error.len());
-        ensure!(!m.per_layer_error.is_empty(), "no layer boundaries were compared");
-        for (i, (&v, &lim)) in m.per_layer_error.iter().zip(&l.per_layer_error).enumerate() {
-            at_most(format!("hidden.{i} error"), v, lim);
+        ensure!(m.per_layer_rel_rms.len() == l.per_layer_rel_rms.len(), "{} layer boundaries were compared, the floor has {}", m.per_layer_rel_rms.len(), l.per_layer_rel_rms.len());
+        ensure!(!m.per_layer_rel_rms.is_empty(), "no layer boundaries were compared");
+        for (i, (&v, &lim)) in m.per_layer_rel_rms.iter().zip(&l.per_layer_rel_rms).enumerate() {
+            at_most(format!("hidden.{i} relative RMS"), v, lim);
         }
     }
     at_most("mean abs logprob diff".into(), m.mean_abs_logprob_diff, l.mean_abs_logprob_diff);
@@ -563,8 +569,11 @@ impl Bundle {
 pub fn check_floor(recorded: &Floor, recomputed: &Floor) -> Result<()> {
     // Both finite first: `inf <= inf` would otherwise accept a corrupt floor run.
     let close = |a: f64, b: f64| a.is_finite() && b.is_finite() && (a - b).abs() <= FLOOR_MATCH * a.abs().max(b.abs());
-    ensure!(recorded.per_layer_error.len() == recomputed.per_layer_error.len(), "floor.json has {} layer boundaries, the floor runs {}", recorded.per_layer_error.len(), recomputed.per_layer_error.len());
-    let mut pairs: Vec<(String, f64, f64)> = recorded.per_layer_error.iter().zip(&recomputed.per_layer_error).enumerate().map(|(i, (&a, &b))| (format!("per_layer_error[{i}]"), a, b)).collect();
+    ensure!(recorded.per_layer_error.len() == recomputed.per_layer_error.len() && recorded.per_layer_rel_rms.len() == recomputed.per_layer_rel_rms.len(),
+        "floor.json has {} and {} layer boundaries, the floor runs {}", recorded.per_layer_error.len(), recorded.per_layer_rel_rms.len(), recomputed.per_layer_error.len());
+    let per_layer = |name: &str, a: &[f64], b: &[f64]| -> Vec<(String, f64, f64)> { a.iter().zip(b).enumerate().map(|(i, (&a, &b))| (format!("{name}[{i}]"), a, b)).collect() };
+    let mut pairs = per_layer("per_layer_error", &recorded.per_layer_error, &recomputed.per_layer_error);
+    pairs.extend(per_layer("per_layer_rel_rms", &recorded.per_layer_rel_rms, &recomputed.per_layer_rel_rms));
     pairs.extend([
         ("top1_agreement".into(), recorded.top1_agreement, recomputed.top1_agreement),
         ("mean_abs_logprob_diff".into(), recorded.mean_abs_logprob_diff, recomputed.mean_abs_logprob_diff),
@@ -926,7 +935,7 @@ impl Report {
                 if r.verdict.pass { "PASS" } else { "FAIL" }
             );
             for c in &r.verdict.checks {
-                let rms = c.name.strip_prefix("hidden.").and_then(|r| r.split(' ').next()).and_then(|i| i.parse::<usize>().ok()).and_then(|i| r.metrics.per_layer_rel_rms.get(i));
+                let max = c.name.strip_prefix("hidden.").and_then(|r| r.split(' ').next()).and_then(|i| i.parse::<usize>().ok()).and_then(|i| r.metrics.per_layer_error.get(i));
                 s += &format!(
                     "  {:<26} {:>12.6e} {} {:>12.6e}  {}{}\n",
                     c.name,
@@ -934,7 +943,7 @@ impl Report {
                     if c.at_least { ">=" } else { "<=" },
                     c.limit,
                     if c.pass { "PASS" } else { "FAIL" },
-                    rms.map_or(String::new(), |r| format!("  (relative RMS {r:.3e})"))
+                    max.map_or(String::new(), |m| format!("  (max error {m:.3e}, information only)"))
                 );
             }
         }

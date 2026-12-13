@@ -247,7 +247,7 @@ def test_the_oracle_splits_fixed_and_held_out_sets_with_a_floor_and_manifests(tm
     assert manifest["format"] == FORMAT and manifest["set"] == "fixed"
     assert manifest["checkpoint_identity"] == checkpoint_identity(model)
     floor = json.loads((out / "floor.json").read_text())
-    assert floor["runs"] == ["sdpa", "eager"] and len(floor["per_layer_error"]) == 3
+    assert floor["runs"] == ["sdpa", "eager"] and len(floor["per_layer_error"]) == len(floor["per_layer_rel_rms"]) == 3
     # Nothing held out is reachable from --out: not its token ids, not its references.
     assert json.loads((out / "prompts.json").read_text()).keys() == {"fixed"}
     assert len(json.loads((out / "prompts.json").read_text())["fixed"]) == len(FIXED)

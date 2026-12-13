@@ -302,7 +302,7 @@ fn the_reference_itself_passes_with_every_difference_zero() {
     }
     assert_eq!(r.sets[0].metrics.positions, 27);
     // The rounding difference gives every limit a measured floor.
-    assert!(r.floor.per_layer_error.iter().all(|&e| e > 0.0) && r.floor.mean_abs_logprob_diff > 0.0, "{:?}", r.floor);
+    assert!(r.floor.per_layer_error.iter().chain(&r.floor.per_layer_rel_rms).all(|&e| e > 0.0) && r.floor.mean_abs_logprob_diff > 0.0, "{:?}", r.floor);
 }
 
 #[test]
@@ -338,18 +338,19 @@ fn doubled_logits_with_top1_unchanged_fail() {
     }
     assert!(!r.pass);
     // The activations are untouched.
-    assert!((0..3).all(|i| check(&r, 0, &format!("hidden.{i} error")).pass), "{}", r.text());
+    assert!((0..3).all(|i| check(&r, 0, &format!("hidden.{i} relative RMS")).pass), "{}", r.text());
 }
 
 #[test]
 fn a_wrong_layer_fails_that_layer_alone() {
     let dir = fixed_bundle("layer", &prompts(2, 6), "run-a", None);
     let r = gate_with(Fault { bump: Some((1, 0.5)), ..Fault::default() }, &dir, None).unwrap();
-    assert!(!check(&r, 0, "hidden.1 error").pass, "{}", r.text());
-    assert!(check(&r, 0, "hidden.0 error").pass && check(&r, 0, "hidden.2 error").pass, "{}", r.text());
-    assert!(r.sets[0].metrics.per_layer_rel_rms[1] > 0.0);
+    assert!(!check(&r, 0, "hidden.1 relative RMS").pass, "{}", r.text());
+    assert!(check(&r, 0, "hidden.0 relative RMS").pass && check(&r, 0, "hidden.2 relative RMS").pass, "{}", r.text());
+    assert!(r.sets[0].metrics.per_layer_error[1] > 0.0);
     assert!(!r.pass);
-    assert!(r.text().contains("relative RMS"), "{}", r.text());
+    // The largest element's error is printed beside each layer, without a limit of its own.
+    assert!(r.text().contains("information only") && !r.sets[0].verdict.checks.iter().any(|c| c.name.ends_with(" error")), "{}", r.text());
 }
 
 #[test]
@@ -364,17 +365,18 @@ fn a_failing_held_out_set_fails_the_gate() {
 // ---- limits ----
 
 fn floor_of(v: f64) -> Floor {
-    Floor { per_layer_error: vec![v, 2.0 * v], top1_agreement: 0.98, mean_abs_logprob_diff: v, p99_abs_logprob_diff: 3.0 * v, mean_loglik_diff: v }
+    // The largest-element errors are information: no limit is taken from them.
+    Floor { per_layer_error: vec![7.0, 7.0], per_layer_rel_rms: vec![v, 2.0 * v], top1_agreement: 0.98, mean_abs_logprob_diff: v, p99_abs_logprob_diff: 3.0 * v, mean_loglik_diff: v }
 }
 
 #[test]
 fn limits_are_one_and_a_half_floors_and_a_zero_floor_falls_back_to_the_verify_tolerance() {
     let l = Limits::from_floor(&floor_of(0.01)).unwrap();
-    assert_eq!(l.per_layer_error, vec![1.5 * 0.01, 1.5 * 0.02]);
+    assert_eq!(l.per_layer_rel_rms, vec![1.5 * 0.01, 1.5 * 0.02]);
     assert_eq!((l.mean_abs_logprob_diff, l.p99_abs_logprob_diff, l.mean_loglik_diff, l.min_top1), (1.5 * 0.01, 1.5 * 0.03, 1.5 * 0.01, 0.965));
     let zero = Limits::from_floor(&floor_of(0.0)).unwrap();
     assert_eq!(ZERO_FLOOR_LIMIT, 1.0 / 64.0);
-    assert!(zero.per_layer_error.iter().chain([&zero.mean_abs_logprob_diff, &zero.p99_abs_logprob_diff, &zero.mean_loglik_diff]).all(|&v| v == ZERO_FLOOR_LIMIT));
+    assert!(zero.per_layer_rel_rms.iter().chain([&zero.mean_abs_logprob_diff, &zero.p99_abs_logprob_diff, &zero.mean_loglik_diff]).all(|&v| v == ZERO_FLOOR_LIMIT));
 }
 
 #[test]
@@ -385,12 +387,12 @@ fn a_negative_or_non_finite_floor_gives_no_limits() {
 }
 
 fn metrics(top1: f64, value: f64) -> Metrics {
-    Metrics { prompts: 1, positions: 1000, activation_positions: 999, logprob_samples: 999, nonfinite_final_logits: 0, per_layer_error: vec![value, value], per_layer_rel_rms: vec![0.0, 0.0], top1_agreement: top1, mean_abs_logprob_diff: value, p99_abs_logprob_diff: value, mean_loglik_diff: value }
+    Metrics { prompts: 1, positions: 1000, activation_positions: 999, logprob_samples: 999, nonfinite_final_logits: 0, per_layer_error: vec![0.0, 0.0], per_layer_rel_rms: vec![value, value], top1_agreement: top1, mean_abs_logprob_diff: value, p99_abs_logprob_diff: value, mean_loglik_diff: value }
 }
 
 #[test]
 fn judge_holds_each_bound_at_its_edge_and_fails_nan() {
-    let l = Limits::from_floor(&Floor { per_layer_error: vec![0.02, 0.02], top1_agreement: 1.0, mean_abs_logprob_diff: 0.02, p99_abs_logprob_diff: 0.02, mean_loglik_diff: 0.02 }).unwrap();
+    let l = Limits::from_floor(&Floor { per_layer_error: vec![0.0, 0.0], per_layer_rel_rms: vec![0.02, 0.02], top1_agreement: 1.0, mean_abs_logprob_diff: 0.02, p99_abs_logprob_diff: 0.02, mean_loglik_diff: 0.02 }).unwrap();
     assert!(gate::judge(&metrics(MIN_TOP1, 0.03), &l, Scope::Full).unwrap().pass);
     assert!(!gate::judge(&metrics(0.964, 0.0), &l, Scope::Full).unwrap().pass);
     assert!(!gate::judge(&metrics(1.0, 0.0301), &l, Scope::Full).unwrap().pass);
@@ -403,8 +405,12 @@ fn judge_holds_each_bound_at_its_edge_and_fails_nan() {
     assert!(v.pass && v.checks.iter().all(|c| !c.name.starts_with("hidden.")) && v.checks.len() == 5);
     // A layer count that isn't the floor's is an error, not a verdict.
     let mut m = metrics(1.0, 0.0);
-    m.per_layer_error.pop();
+    m.per_layer_rel_rms.pop();
     assert!(gate::judge(&m, &l, Scope::Full).is_err());
+    // A largest-element error over any bound fails nothing: it is information only.
+    let mut m = metrics(1.0, 0.0);
+    m.per_layer_error = vec![1e9, f64::NAN];
+    assert!(gate::judge(&m, &l, Scope::Full).unwrap().pass);
 }
 
 // ---- the metrics are floor.py's ----
@@ -458,12 +464,59 @@ fn the_metrics_reproduce_floor_py_on_a_hand_built_case() {
     // SHA-773-gate/floor_py_hand_case.py, run against the harness's floor.py with numpy 2.5.5.
     let want = Floor {
         per_layer_error: vec![0.004500001668930054, 0.004500001668930054],
+        per_layer_rel_rms: vec![0.004320497061949979, 0.004512601233078835],
         top1_agreement: 0.8888888888888888,
         mean_abs_logprob_diff: 0.24917611539383566,
         p99_abs_logprob_diff: 0.4286428904542975,
         mean_loglik_diff: 0.05884235095101431,
     };
     gate::check_floor(&want, &got).unwrap_or_else(|e| panic!("{e:#}\ngot {got:?}"));
+}
+
+/// A wide layer like a real model's (32 positions of 4096) with one large outlier, as Llama's
+/// residual stream has: the floor run differs from the reference by one bf16 step at every fifth
+/// value, never the outlier. `engine` edits a copy of that floor run.
+fn wide_case(engine: impl Fn(&Written, &mut Written)) -> (Metrics, Limits) {
+    let (n, width, vocab) = (32usize, 4096usize, 5usize);
+    let ids: Vec<u32> = (0..n).map(|t| (t % vocab) as u32).collect();
+    let logits: Vec<f32> = (0..n * vocab).map(|i| (i % 7) as f32 * 0.5).collect();
+    let mut h1: Vec<u16> = (0..n * width).map(|i| f2bf(((i * 2654435761 % 2001) as f32 - 1000.0) / 500.0)).collect();
+    h1[3 * width + 1001] = f2bf(40.0);
+    let embed: Vec<u16> = (0..n * width).map(|i| f2bf((i % 17) as f32 * 0.01)).collect();
+    let reference = Written { ids, logits, vocab, hidden: vec![embed, h1], width };
+    let mut floor_run = reference.clone();
+    for (i, x) in floor_run.hidden[1].iter_mut().enumerate() {
+        if i % 5 == 0 {
+            *x = x.wrapping_add(1);
+        }
+    }
+    let mut other = floor_run.clone();
+    engine(&reference, &mut other);
+    let parse = |w: &Written| Dump::parse(Path::new("w"), &dump_bytes(w)).unwrap();
+    let r = parse(&reference);
+    let floor = gate::as_floor(&gate::pool(&[gate::compare(&r, &parse(&floor_run).run).unwrap()]).unwrap());
+    (gate::pool(&[gate::compare(&r, &parse(&other).run).unwrap()]).unwrap(), Limits::from_floor(&floor).unwrap())
+}
+
+#[test]
+fn a_rounding_flip_at_the_largest_value_passes_and_a_dropped_head_fails() {
+    // Two bf16 steps more at the outlier, as another kernel's rounding can give: the largest-element
+    // error jumps by whole steps of the outlier, the relative RMS hardly moves.
+    let (m, l) = wide_case(|r, o| o.hidden[1][3 * 4096 + 1001] = r.hidden[1][3 * 4096 + 1001] + 2);
+    let v = gate::judge(&m, &l, Scope::Full).unwrap();
+    assert!(v.pass, "{v:?}");
+    let floor_max = 1.0 / 128.0 / 40.0; // at most one step of a value below 2, scaled by the outlier
+    assert!(m.per_layer_error[1] > 10.0 * floor_max, "the old metric would have failed: {m:?}");
+    // One head's 128 dims of 4096 zeroed at every position: the layer fails.
+    let (m, l) = wide_case(|_, o| {
+        for p in 0..32 {
+            o.hidden[1][p * 4096..p * 4096 + 128].fill(0);
+        }
+    });
+    let v = gate::judge(&m, &l, Scope::Full).unwrap();
+    let c = v.checks.iter().find(|c| c.name == "hidden.1 relative RMS").unwrap();
+    assert!(!c.pass && c.value > 10.0 * c.limit, "{c:?}");
+    assert!(v.checks.iter().find(|c| c.name == "hidden.0 relative RMS").unwrap().pass);
 }
 
 #[test]
@@ -509,12 +562,25 @@ fn a_symlinked_file_is_refused() {
 }
 
 #[test]
+fn a_floor_json_without_a_relative_rms_floor_is_refused() {
+    let dir = fixed_bundle("no-rms-floor", &prompts(2, 5), "run-a", None);
+    let mut f: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("floor.json")).unwrap()).unwrap();
+    f.as_object_mut().unwrap().remove("per_layer_rel_rms").unwrap();
+    put(&dir, "floor.json", &serde_json::to_vec(&f).unwrap());
+    manifest(&dir, "fixed", "run-a");
+    let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
+    assert!(e.contains("floor.json is not a noise floor") && e.contains("per_layer_rel_rms"), "{e}");
+}
+
+#[test]
 fn bundles_of_another_format_set_or_run_are_refused() {
     let dir = fixed_bundle("format", &prompts(2, 5), "run-a", None);
     let m = dir.join("manifest.json");
     let text = std::fs::read_to_string(&m).unwrap();
-    std::fs::write(&m, text.replace(gate::ORACLE_FORMAT, "sparkforge-oracle/2")).unwrap();
-    assert!(format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err()).contains("oracle format"));
+    // A format-1 bundle, whose floor.json has no relative RMS floor.
+    std::fs::write(&m, text.replace(gate::ORACLE_FORMAT, "sparkforge-oracle/1")).unwrap();
+    let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
+    assert!(e.contains("oracle format \"sparkforge-oracle/1\"") && e.contains("sparkforge-oracle/2"), "{e}");
     std::fs::write(&m, &text).unwrap();
     // The fixed bundle given as the held-out one.
     assert!(format!("{:#}", gate_with(Fault::default(), &dir, Some(&dir)).unwrap_err()).contains("set"));
@@ -532,6 +598,18 @@ fn a_floor_json_the_floor_runs_dont_reproduce_is_refused() {
     let dir = fixed_bundle("floor-off", &p, "run-a", Some(f));
     let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
     assert!(e.contains("mean_abs_logprob_diff"), "{e}");
+}
+
+#[test]
+fn a_floor_json_whose_relative_rms_floor_differs_is_refused() {
+    // The limits come from the relative RMS, so floor.py and the gate must agree on it too.
+    let p = prompts(2, 5);
+    let refs: Vec<Written> = p.iter().map(|x| reference_run(x)).collect();
+    let mut f = floor_json(&refs, &refs.iter().map(rounded_differently).collect::<Vec<_>>());
+    f.per_layer_rel_rms[2] *= 1.01;
+    let dir = fixed_bundle("rms-floor-off", &p, "run-a", Some(f));
+    let e = format!("{:#}", gate_with(Fault::default(), &dir, None).unwrap_err());
+    assert!(e.contains("per_layer_rel_rms[2]"), "{e}");
 }
 
 #[test]
@@ -610,7 +688,7 @@ fn a_null_logprob_counts_as_an_infinite_difference() {
     assert!(m.mean_abs_logprob_diff.is_nan() || m.mean_abs_logprob_diff.is_infinite());
     let l = Limits::from_floor(&floor_of(0.01)).unwrap();
     let mut l3 = l.clone();
-    l3.per_layer_error = vec![1.0; 3];
+    l3.per_layer_rel_rms = vec![1.0; 3];
     assert!(!gate::judge(&m, &l3, Scope::Full).unwrap().pass);
 }
 
@@ -633,11 +711,11 @@ fn a_nan_activation_fails_its_layer() {
         })
         .collect();
     let m = gate::pool(&results).unwrap();
-    assert!(m.per_layer_error[2].is_nan() && m.per_layer_error[1] == 0.0, "{m:?}");
+    assert!(m.per_layer_rel_rms[2].is_nan() && m.per_layer_error[2].is_nan() && m.per_layer_rel_rms[1] == 0.0, "{m:?}");
     let mut l = Limits::from_floor(&floor_of(0.01)).unwrap();
-    l.per_layer_error = vec![1.0; 3];
+    l.per_layer_rel_rms = vec![1.0; 3];
     let v = gate::judge(&m, &l, Scope::Full).unwrap();
-    assert!(!v.pass && !v.checks.iter().find(|c| c.name == "hidden.2 error").unwrap().pass);
+    assert!(!v.pass && !v.checks.iter().find(|c| c.name == "hidden.2 relative RMS").unwrap().pass);
 }
 
 #[test]
@@ -668,7 +746,8 @@ fn a_non_finite_floor_run_is_refused_even_where_floor_json_agrees() {
     put(&dir, "reference/fixed/0.safetensors", &dump_bytes(&refs[0]));
     put(&dir, "floor/fixed/0.safetensors", &dump_bytes(&others[0]));
     // serde_json can't write infinity, so floor.json gets a huge finite stand-in: still refused.
-    let mut f = serde_json::to_value(Floor { per_layer_error: recorded.per_layer_error.iter().map(|v| v.min(f64::MAX)).collect(), ..recorded.clone() }).unwrap();
+    let finite = |v: &[f64]| v.iter().map(|v| v.min(f64::MAX)).collect();
+    let mut f = serde_json::to_value(Floor { per_layer_error: finite(&recorded.per_layer_error), per_layer_rel_rms: finite(&recorded.per_layer_rel_rms), ..recorded.clone() }).unwrap();
     f["runs"] = 2.into();
     put(&dir, "floor.json", &serde_json::to_vec(&f).unwrap());
     manifest(&dir, "fixed", "run-a");
@@ -988,6 +1067,6 @@ fn requests_are_refused_when_the_reference_fails_its_own_gate() {
     manifest(&held, "held_out", "run-a");
     let mut out = vec![];
     let e = format!("{:#}", gate::write_requests(&fixed, Some(&held), &mut out).unwrap_err());
-    assert!(e.contains("fails its own gate") && e.contains("hidden.1 error"), "{e}");
+    assert!(e.contains("fails its own gate") && e.contains("hidden.1 relative RMS"), "{e}");
     assert!(out.is_empty());
 }
