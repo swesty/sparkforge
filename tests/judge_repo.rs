@@ -479,7 +479,7 @@ fn an_export_never_writes_through_a_link_that_shares_a_directorys_name() {
     let outside = s.path("outside");
     std::fs::create_dir_all(&outside).unwrap();
     // Added to the index directly: a working tree on a case-insensitive file system can't hold both.
-    let target = Command::new(git_exe()).current_dir(&src).args(["hash-object", "-w", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let target = Command::new(git_exe()).current_dir(&src).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").args(["hash-object", "-w", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     {
         use std::io::Write;
         target.stdin.as_ref().unwrap().write_all(outside.as_os_str().as_encoded_bytes()).unwrap();
@@ -604,4 +604,38 @@ fn a_base_holding_a_submodule_is_refused_at_creation() {
     let err = RunRepo::create(git_exe(), &run_dir, &src, &commit).err().unwrap();
     assert!(format!("{err:#}").contains("vendor/dep is a submodule"), "{err:#}");
     assert_eq!(std::fs::read_dir(&run_dir).unwrap().count(), 0);
+}
+
+/// Review finding fp:e37b7bb442de: a `git apply --check` that a signal killed said nothing about
+/// the patch, so `apply` returns an error, even where the task's own base would take the patch.
+#[test]
+fn a_killed_check_is_an_error_and_not_a_patch_outcome() {
+    let r = run("killed");
+    let base = r.repo.base().to_string();
+    let a = r.candidate(&r.patch(&base, |w| write(w, "src/main.rs", "fn main() { run() }\n")), &base);
+    r.repo.keep(&a).unwrap();
+    // applies to the base and not to the incumbent: stale, when git answers
+    let patch = r.patch(&base, |w| write(w, "src/main.rs", "fn main() { other() }\n"));
+    let fake = r.scratch.path("git-killed-on-check");
+    std::fs::write(&fake, "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = --check ]; then kill -KILL $$; fi; done\nexec git \"$@\"\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let broken = RunRepo::open(fake.as_os_str(), &r.scratch.path("run")).unwrap();
+    let err = broken.apply(&patch, &base).expect_err("a killed check must not become a patch outcome");
+    assert!(format!("{err:#}").contains("was killed"), "{err:#}");
+    assert!(matches!(r.repo.apply(&patch, &base).unwrap(), Outcome::Stale { requeue: true, .. }));
+}
+
+/// Review finding fp:af78c02798b3: a patch that changes nothing where it was written is failed,
+/// not requeued, when a later keep stops it applying.
+#[test]
+fn a_patch_that_changed_nothing_on_its_base_is_failed_after_another_keep() {
+    let r = run("noopstale");
+    let base = r.repo.base().to_string();
+    let a = r.candidate(&r.patch(&base, |w| write(w, "src/main.rs", "fn main() { println!() }\n")), &base);
+    r.repo.keep(&a).unwrap();
+    let same = b"diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-fn main() {}\n+fn main() {}\n";
+    match r.repo.apply(same, &base).unwrap() {
+        Outcome::Failed { reason } => assert_eq!(reason, "the patch changes nothing"),
+        other => panic!("expected a failed patch, got {other:?}"),
+    }
 }

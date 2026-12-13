@@ -11,7 +11,7 @@
 //! [`RunRepo::apply`] sorts a patch into one of four [`Outcome`]s, in this order:
 //!
 //! 1. It doesn't apply to the incumbent. If the incumbent has moved since the task's base and the
-//!    patch applies to that base, it is **stale** and the task goes back on the list; otherwise it
+//!    patch applies to that base and changes it, it is **stale** and the task goes back on the list; otherwise it
 //!    **failed**. A patch that applies and changes nothing also failed.
 //! 2. It applies, and the paths that differ between the *base commit* and the resulting tree
 //!    include a protected one ([`PROTECTED`]): **rejected**, with those paths. The diff is taken
@@ -319,6 +319,8 @@ impl RunRepo {
             c.env("GIT_INDEX_FILE", &index).args(["read-tree", head]);
             Self::output(c, "git read-tree")?;
             let checked = apply(true)?;
+            // Killed by a signal, git said nothing about the patch.
+            ensure!(checked.status.code().is_some(), "git apply --check was killed ({})", checked.status);
             if !checked.status.success() {
                 let why = stderr_tail(&checked);
                 return Ok(Err(if why.is_empty() { format!("git apply --check failed ({})", checked.status) } else { why }));
@@ -369,8 +371,14 @@ impl RunRepo {
         let tree = match self.try_apply(&incumbent, patch)? {
             Ok(tree) => tree,
             Err(why) => {
-                if task_base != incumbent && self.try_apply(task_base, patch)?.is_ok() {
-                    return Ok(Outcome::Stale { task_base: task_base.to_string(), incumbent, requeue: true });
+                if task_base != incumbent {
+                    if let Ok(on_base) = self.try_apply(task_base, patch)? {
+                        // A patch that changed nothing where it was written has nothing to retry.
+                        if on_base == self.rev_parse(&format!("{task_base}^{{tree}}"))? {
+                            return Ok(Outcome::Failed { reason: "the patch changes nothing".into() });
+                        }
+                        return Ok(Outcome::Stale { task_base: task_base.to_string(), incumbent, requeue: true });
+                    }
                 }
                 return Ok(Outcome::Failed { reason: format!("the patch doesn't apply to the incumbent: {why}") });
             }
