@@ -223,8 +223,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   with 512 to 3,840 keys above it, compacting them as it counts, radix-selects the best 512 in shared memory and
   sorts them. The output is 2,051 token positions: 4 per group in score order, the trailing tokens, then -1.
 
-- `moe_router` — MoE routing for one decode row: the BF16 router GEMV (one warp per expert, each lane's slice of the
-  router weights loaded into registers before the PDL wait, since they depend on nothing the step computes), then the last CTA ranks
+- `moe_router` — MoE routing for one decode row: the BF16 router GEMV (one warp per expert), then the last CTA ranks
   the logits by a 64-bit key of logit order and inverted expert id (an exact tie goes to the lower id) and writes the
   top-k ids in rank order and their softmax weights (renormalized over the selection with `norm_topk_prob`, as vLLM's
   `FusedMoE` does for Qwen3-MoE, Qwen3-Next and Flash Next).

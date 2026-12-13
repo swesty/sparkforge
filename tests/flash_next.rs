@@ -1544,7 +1544,7 @@ const PDL_PREFETCH: &[&str] = &[
     "gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up",
     "gemv_gdn_in_proj", "gemv_gdn_out_proj", "gemv_qsa_in_proj", "gemv_qsa_o_proj",
     "gemv_lm_head", "gemv_ple_key_proj", "gemv_ple_value_proj",
-    "moe_mixed_gate_up", "moe_mixed_down", "moe_router",
+    "moe_mixed_gate_up", "moe_mixed_down",
 ];
 const WEIGHTS: &[&str] = &["W", "Wd", "Wi", "SF", "Ws", "Ss"];
 /// Step outputs a prefetch kernel may read before its wait, only through `__ldcg` (L2, so never a
