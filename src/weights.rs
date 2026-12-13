@@ -834,6 +834,19 @@ fn read_header(path: &Path, file: &File, file_len: u64, shard: usize) -> Result<
     parse_header(path, &header, data_start, file_len, shard)
 }
 
+/// The tensors of a whole safetensors file already in memory (`bytes`), with the same checks as a
+/// checkpoint shard's header: the length cap, every range inside the data section, and the ranges
+/// tiling it exactly. `start` and `end` index `bytes`.
+pub(crate) fn index_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<TensorInfo>> {
+    let file_len = bytes.len() as u64;
+    ensure!(file_len >= 8, "{}: shorter than a safetensors header", path.display());
+    let n = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    ensure!(n <= MAX_HEADER_BYTES, "{}: header length {n} exceeds the {MAX_HEADER_BYTES}-byte limit", path.display());
+    let data_start = 8u64.checked_add(n).context("header length overflows")?;
+    ensure!(data_start <= file_len, "{}: header length {n} runs past the end of the file", path.display());
+    parse_header(path, &bytes[8..data_start as usize], data_start, file_len, 0)
+}
+
 /// Validates every tensor entry against the data section `[data_start, file_len)` before forming
 /// absolute offsets, then requires the non-empty ranges to tile the data section exactly.
 fn parse_header(path: &Path, header: &[u8], data_start: u64, file_len: u64, shard: usize) -> Result<Vec<TensorInfo>> {
