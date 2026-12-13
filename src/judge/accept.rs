@@ -32,12 +32,26 @@
 //!
 //! Meeting the bar ends a run; it has no part in whether a candidate is kept.
 //!
+//! Both comparisons allow [`ROUNDING`] on top, so a candidate exactly at a limit isn't discarded
+//! by the last bit of a product of ratios.
+//!
 //! Input that can't be judged (a time that isn't a positive finite number, contexts that differ
-//! from the standing's or the bar's, a tolerance outside [0, 1)) is an `Err`, never a decision.
+//! from the run's bench contexts or the bar's, a standing this tolerance couldn't have produced, a
+//! tolerance outside [0, 1)) is an `Err`, never a decision.
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+
+/// The relative slack both comparisons allow for floating-point rounding: a candidate is over a
+/// limit only when it exceeds it by more than this fraction. It is 10 ns in a 10 s measurement, far
+/// below what a timing can resolve.
+pub const ROUNDING: f64 = 1e-9;
+
+/// Whether `value` is at most `limit`, allowing [`ROUNDING`].
+fn at_most(value: f64, limit: f64) -> bool {
+    value <= limit * (1.0 + ROUNDING)
+}
 
 /// What the judge's checks found for a candidate. Each is `true` only when the check ran and
 /// passed.
@@ -99,11 +113,14 @@ impl Standing {
         Standing { contexts: BTreeMap::new() }
     }
 
-    /// A standing read back from a record. Refuses figures no sequence of keeps produces.
+    /// A standing read back from a record. Refuses figures no sequence of keeps produces under any
+    /// tolerance: a kept engine is within the tolerance of the best, and a tolerance is below 1, so
+    /// an incumbent is never twice the best. [`decide`] checks it against the run's own tolerance.
     pub fn from_contexts(contexts: BTreeMap<usize, Relative>) -> Result<Standing> {
         for (ctx, r) in &contexts {
             ensure!(positive(r.incumbent) && positive(r.best), "the standing at context {ctx} has relative times {} and {}, which aren't positive finite numbers", r.incumbent, r.best);
             ensure!(r.best <= r.incumbent, "the standing at context {ctx} has a best relative time {} above its incumbent's {}", r.best, r.incumbent);
+            ensure!(r.incumbent < r.best * 2.0, "the standing at context {ctx} has an incumbent at {} of a best of {}, further behind than any tolerance keeps", r.incumbent, r.best);
         }
         Ok(Standing { contexts })
     }
@@ -201,21 +218,31 @@ fn contexts_of(runs: &[ContextRuns]) -> Result<BTreeSet<usize>> {
     Ok(seen)
 }
 
-/// Decides whether a candidate is kept. `standing` is the run's before this candidate, `runs` the
-/// session's times at each bench context (the incumbent's alongside the candidate's when there is
-/// an incumbent), `tolerance` the fraction a candidate may be slower than the best and still be
-/// kept.
+/// Decides whether a candidate is kept. `standing` is the run's before this candidate, `bench`
+/// the run's bench contexts (from its configuration, not from what was timed), `runs` the
+/// session's times at each of them (the incumbent's alongside the candidate's when there is an
+/// incumbent), `tolerance` the fraction a candidate may be slower than the best and still be kept.
 ///
 /// `runs` may be empty only for a candidate whose timed steps didn't pass, since one that failed
 /// an earlier check is never timed. Every time given is checked whatever the outcome.
-pub fn decide(standing: &Standing, correct: Correctness, runs: &[ContextRuns], tolerance: f64) -> Result<Decision> {
+pub fn decide(standing: &Standing, bench: &BTreeSet<usize>, correct: Correctness, runs: &[ContextRuns], tolerance: f64) -> Result<Decision> {
     ensure!(tolerance.is_finite() && (0.0..1.0).contains(&tolerance), "the tolerance {tolerance} is not a fraction from 0 up to 1");
+    ensure!(!bench.is_empty(), "the run has no bench context");
+    if standing.has_incumbent() {
+        let known: BTreeSet<usize> = standing.contexts.keys().copied().collect();
+        ensure!(&known == bench, "the standing's contexts {known:?} are not the run's bench contexts {bench:?}");
+        for (ctx, r) in &standing.contexts {
+            ensure!(
+                at_most(r.incumbent, r.best * (1.0 + tolerance)),
+                "the standing at context {ctx} has an incumbent at {} of a best of {}, which a tolerance of {tolerance} never keeps",
+                r.incumbent,
+                r.best
+            );
+        }
+    }
     let timed = contexts_of(runs)?;
     ensure!(!(runs.is_empty() && correct.timed_steps), "the timed steps are marked as passed, but no context was timed");
-    if standing.has_incumbent() && !runs.is_empty() {
-        let known: BTreeSet<usize> = standing.contexts.keys().copied().collect();
-        ensure!(timed == known, "the contexts timed {timed:?} are not the run's bench contexts {known:?}");
-    }
+    ensure!(runs.is_empty() || &timed == bench, "the contexts timed {timed:?} are not the run's bench contexts {bench:?}");
     let mut contexts = Vec::with_capacity(runs.len());
     for r in runs {
         let candidate_s = median_time(&r.candidate_s, "the candidate", r.ctx)?;
@@ -244,7 +271,7 @@ pub fn decide(standing: &Standing, correct: Correctness, runs: &[ContextRuns], t
                     relative,
                     best: Some(at.best),
                     slower_than_best: Some(relative / at.best - 1.0),
-                    within_tolerance: relative <= at.best * (1.0 + tolerance),
+                    within_tolerance: at_most(relative, at.best * (1.0 + tolerance)),
                 }
             }
         };
@@ -270,8 +297,10 @@ pub struct BarContext {
     pub bar_s: f64,
     /// `bar_s` plus one round trip per request: the most the candidate may take.
     pub allowed_s: f64,
-    /// `candidate_s` less one round trip per request, for the report.
-    pub adjusted_s: f64,
+    /// `candidate_s` less one round trip per request, for the report. `None` when the round trips
+    /// add up to the whole measurement or more: the null responder was then slower per request
+    /// than this engine, and the difference says nothing. The verdict doesn't use it.
+    pub adjusted_s: Option<f64>,
     pub meets: bool,
 }
 
@@ -303,9 +332,8 @@ pub fn against_bar(runs: &[ContextRuns], bar_s: &BTreeMap<usize, f64>, round_tri
         let candidate_s = median_time(&r.candidate_s, "the candidate", r.ctx)?;
         let bar = *bar_s.get(&r.ctx).context("a timed context the bar lacks")?;
         ensure!(positive(bar), "the speed bar at context {} is {bar} s, which isn't a positive finite number", r.ctx);
-        ensure!(pipe_s < candidate_s, "{requests} round trip(s) of {round_trip_s} s exceed the candidate's whole time {candidate_s} s at context {}", r.ctx);
         let allowed_s = bar + pipe_s;
-        contexts.push(BarContext { ctx: r.ctx, candidate_s, bar_s: bar, allowed_s, adjusted_s: candidate_s - pipe_s, meets: candidate_s <= allowed_s });
+        contexts.push(BarContext { ctx: r.ctx, candidate_s, bar_s: bar, allowed_s, adjusted_s: (pipe_s < candidate_s).then(|| candidate_s - pipe_s), meets: at_most(candidate_s, allowed_s) });
     }
     contexts.sort_by_key(|c| c.ctx);
     Ok(BarVerdict { meets: contexts.iter().all(|c| c.meets), round_trip_s, requests, contexts })

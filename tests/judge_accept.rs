@@ -2,9 +2,20 @@
 //! "A candidate is kept only if it is correct and no slower than the best", "No slower is measured
 //! against the best kept engine", "The bar and the candidate are timed on matching boundaries").
 //! Host tests on plain numbers: no engine, no clock, no GPU.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use sparkforge::judge::accept::{against_bar, decide, ContextRuns, Correctness, Decision, Relative, Standing};
+use sparkforge::judge::accept::{against_bar, ContextRuns, Correctness, Decision, Relative, Standing};
+
+/// `accept::decide` for a run whose bench contexts are the standing's, or with no incumbent the
+/// ones timed.
+fn decide(standing: &Standing, correct: Correctness, runs: &[ContextRuns], tolerance: f64) -> anyhow::Result<Decision> {
+    let bench: BTreeSet<usize> = if standing.has_incumbent() { standing.contexts().keys().copied().collect() } else { runs.iter().map(|r| r.ctx).collect() };
+    sparkforge::judge::accept::decide(standing, &bench, correct, runs, tolerance)
+}
+
+fn bench(contexts: &[usize]) -> BTreeSet<usize> {
+    contexts.iter().copied().collect()
+}
 
 const CORRECT: Correctness = Correctness { verify: true, fixed: true, held_out: true, timed_steps: true };
 const TOLERANCE: f64 = 0.01;
@@ -160,7 +171,8 @@ fn input_that_cant_be_judged_is_an_error() {
     // incumbent times with no incumbent, and a pass on timed steps that were never timed
     assert!(error(decide(&Standing::none(), CORRECT, &[runs(4096, 10.0, Some(10.0))], TOLERANCE)).contains("the run has no incumbent"));
     assert!(error(decide(&standing, CORRECT, &[], TOLERANCE)).contains("no context was timed"));
-    assert!(error(decide(&Standing::none(), CORRECT, &[], TOLERANCE)).contains("no context was timed"));
+    assert!(error(sparkforge::judge::accept::decide(&Standing::none(), &bench(&[4096]), CORRECT, &[], TOLERANCE)).contains("no context was timed"));
+    assert!(error(sparkforge::judge::accept::decide(&Standing::none(), &bench(&[]), CORRECT, &[runs(4096, 10.0, None)], TOLERANCE)).contains("no bench context"));
 }
 
 #[test]
@@ -177,6 +189,8 @@ fn a_standing_round_trips_through_json_and_a_bad_one_is_refused() {
     assert_eq!(serde_json::from_str::<Standing>("{}").unwrap(), Standing::none());
     for bad in [
         r#"{"4096": {"incumbent": 0.9, "best": 1.0}}"#,  // a best no keep produced
+        r#"{"4096": {"incumbent": 1.0, "best": 0.25}}"#, // further behind the best than any tolerance keeps
+        r#"{"4096": {"incumbent": 2.0, "best": 1.0}}"#,
         r#"{"4096": {"incumbent": 0.0, "best": 0.0}}"#,
         r#"{"4096": {"incumbent": -1.0, "best": -2.0}}"#,
         r#"{"4096": {"incumbent": 1.0}}"#,
@@ -202,7 +216,7 @@ fn equal_work_meets_the_bar_and_5_percent_longer_misses_it() {
     let control = |scale: f64| -> Vec<ContextRuns> { bar.iter().map(|(ctx, b)| runs(*ctx, (b + round_trip * requests as f64) * scale, None)).collect() };
     let equal = against_bar(&control(1.0), &bar, round_trip, requests).unwrap();
     assert!(equal.meets && equal.contexts.iter().all(|c| c.meets), "{equal:?}");
-    assert!((equal.contexts[0].adjusted_s - 10.9).abs() < 1e-9);
+    assert!((equal.contexts[0].adjusted_s.unwrap() - 10.9).abs() < 1e-9);
     let slower = against_bar(&control(1.05), &bar, round_trip, requests).unwrap();
     assert!(!slower.meets && slower.contexts.iter().all(|c| !c.meets));
     // without the allowance the equal control would miss: the round trips are what separates them
@@ -233,6 +247,69 @@ fn a_bar_comparison_that_cant_be_made_is_an_error() {
         assert!(error(against_bar(&ok, &BTreeMap::from([(4096, bad)]), 0.0, 257)).contains("the speed bar at context 4096"), "{bad}");
         assert!(error(against_bar(&[runs(4096, bad, None)], &bar, 0.0, 257)).contains("the candidate has the time"), "{bad}");
     }
-    // round trips that add up to more than the whole measurement
-    assert!(error(against_bar(&ok, &bar, 0.05, 257)).contains("exceed the candidate's whole time"));
+}
+
+use sparkforge::judge::accept::decide as decide_for;
+
+/// Review finding fp:b174939e1bcb: the run's bench contexts come from its configuration, so a first
+/// candidate timed at only some of them can't be kept and can't set the list.
+#[test]
+fn a_first_candidate_timed_at_part_of_the_bench_is_an_error() {
+    let both = bench(&[4096, 32768]);
+    let e = error(decide_for(&Standing::none(), &both, CORRECT, &[runs(4096, 10.0, None)], TOLERANCE));
+    assert!(e.contains("are not the run's bench contexts"), "{e}");
+    let e = error(decide_for(&Standing::none(), &bench(&[4096]), CORRECT, &[runs(4096, 10.0, None), runs(32768, 20.0, None)], TOLERANCE));
+    assert!(e.contains("are not the run's bench contexts"), "{e}");
+    let first = kept(decide_for(&Standing::none(), &both, CORRECT, &[runs(4096, 10.0, None), runs(32768, 20.0, None)], TOLERANCE).unwrap());
+    // a standing from a run with other contexts is refused too
+    let e = error(decide_for(&first, &bench(&[4096]), CORRECT, &[runs(4096, 10.0, Some(10.0))], TOLERANCE));
+    assert!(e.contains("the standing's contexts"), "{e}");
+    // even for a candidate that wasn't timed
+    assert!(decide_for(&first, &bench(&[4096]), Correctness { verify: false, timed_steps: false, ..CORRECT }, &[], TOLERANCE).is_err());
+}
+
+/// Review finding fp:c51bbe573125: exactly 1% slower than the best is within a 1% tolerance, though
+/// the product of the two ratios lands one bit above the limit.
+#[test]
+fn a_candidate_exactly_at_the_tolerance_is_kept_whatever_the_rounding() {
+    let standing = first(&[(4096, 12.5)]);
+    let standing = kept(decide(&standing, CORRECT, &[runs(4096, 12.578125, Some(12.5))], TOLERANCE).unwrap());
+    let at = standing.contexts()[&4096];
+    assert!(at.incumbent * (12.625 / 12.578125) > at.best * 1.01, "this sequence no longer lands above the limit; pick another");
+    let third = decide(&standing, CORRECT, &[runs(4096, 12.625, Some(12.578125))], TOLERANCE).unwrap();
+    assert!(third.keep, "{third:?}");
+    // measurably above the limit is still discarded: 1 microsecond in 12.6 s
+    assert!(!decide(&standing, CORRECT, &[runs(4096, 12.625001, Some(12.578125))], TOLERANCE).unwrap().keep);
+    // and the bar's limit is inclusive in the same way
+    let bar = BTreeMap::from([(4096, 12.5)]);
+    assert!(against_bar(&[runs(4096, 12.5 * (1.0 + 1e-12), None)], &bar, 0.0, 257).unwrap().meets);
+    assert!(!against_bar(&[runs(4096, 12.500001, None)], &bar, 0.0, 257).unwrap().meets);
+}
+
+/// Review finding fp:4b848bea4a80: round trips that add up to more than the candidate's whole time
+/// leave no adjusted figure, and the verdict is still the documented comparison.
+#[test]
+fn round_trips_longer_than_the_measurement_still_give_a_verdict() {
+    let v = against_bar(&[runs(4096, 1.0, None)], &BTreeMap::from([(4096, 1.1)]), 0.00390625, 257).unwrap();
+    assert!(v.meets);
+    assert_eq!(v.contexts[0].adjusted_s, None);
+    assert_eq!(v.contexts[0].allowed_s, 1.1 + 0.00390625 * 257.0);
+    // a miss is still a miss
+    let v = against_bar(&[runs(4096, 3.0, None)], &BTreeMap::from([(4096, 1.1)]), 0.00390625, 257).unwrap();
+    assert!(!v.meets && v.contexts[0].adjusted_s.is_some());
+}
+
+/// Review finding fp:c916f50aded0: a standing whose incumbent is further behind the best than this
+/// run's tolerance keeps is a damaged record, not a reason to discard a candidate.
+#[test]
+fn a_standing_the_tolerance_couldnt_produce_is_an_error() {
+    let behind = Standing::from_contexts(BTreeMap::from([(4096, Relative { incumbent: 1.05, best: 1.0 })])).unwrap();
+    let e = error(decide(&behind, CORRECT, &[runs(4096, 10.0, Some(10.0))], TOLERANCE));
+    assert!(e.contains("never keeps"), "{e}");
+    // the same standing is what a 5% tolerance produces
+    assert!(decide(&behind, CORRECT, &[runs(4096, 10.0, Some(10.0))], 0.05).unwrap().keep);
+    // one kept exactly at the tolerance reloads and is judged
+    let edge = kept(decide(&first(&[(4096, 12.5)]), CORRECT, &[runs(4096, 12.625, Some(12.5))], TOLERANCE).unwrap());
+    let back: Standing = serde_json::from_str(&serde_json::to_string(&edge).unwrap()).unwrap();
+    assert!(decide(&back, CORRECT, &[runs(4096, 12.625, Some(12.625))], TOLERANCE).unwrap().keep);
 }
