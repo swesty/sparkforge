@@ -1,0 +1,238 @@
+//! The judge's acceptance rule and speed bar comparison (`tasks.md` 3.4; spec `model-onboarding`,
+//! "A candidate is kept only if it is correct and no slower than the best", "No slower is measured
+//! against the best kept engine", "The bar and the candidate are timed on matching boundaries").
+//! Host tests on plain numbers: no engine, no clock, no GPU.
+use std::collections::BTreeMap;
+
+use sparkforge::judge::accept::{against_bar, decide, ContextRuns, Correctness, Decision, Relative, Standing};
+
+const CORRECT: Correctness = Correctness { verify: true, fixed: true, held_out: true, timed_steps: true };
+const TOLERANCE: f64 = 0.01;
+
+/// One context, every repeat taking the same time.
+fn runs(ctx: usize, candidate: f64, incumbent: Option<f64>) -> ContextRuns {
+    ContextRuns { ctx, candidate_s: vec![candidate; 3], incumbent_s: incumbent.map_or(vec![], |t| vec![t; 3]) }
+}
+
+fn first(times: &[(usize, f64)]) -> Standing {
+    let all: Vec<ContextRuns> = times.iter().map(|(ctx, t)| runs(*ctx, *t, None)).collect();
+    let d = decide(&Standing::none(), CORRECT, &all, TOLERANCE).unwrap();
+    assert!(d.keep);
+    d.standing.unwrap()
+}
+
+fn kept(d: Decision) -> Standing {
+    assert!(d.keep, "{d:?}");
+    d.standing.unwrap()
+}
+
+fn error(r: anyhow::Result<impl std::fmt::Debug>) -> String {
+    format!("{:#}", r.unwrap_err())
+}
+
+#[test]
+fn a_correct_candidate_3_percent_slower_at_one_context_is_discarded() {
+    let standing = first(&[(4096, 10.0), (32768, 20.0)]);
+    // 3% slower at 4K, faster at 32K
+    let d = decide(&standing, CORRECT, &[runs(4096, 10.3, Some(10.0)), runs(32768, 19.0, Some(20.0))], TOLERANCE).unwrap();
+    assert!(!d.keep);
+    assert_eq!(d.too_slow_at, vec![4096]);
+    assert!(d.failed_checks.is_empty());
+    assert_eq!(d.standing, None);
+    let at = &d.contexts[0];
+    assert_eq!((at.ctx, at.within_tolerance), (4096, false));
+    assert!((at.slower_than_best.unwrap() - 0.03).abs() < 1e-12, "{at:?}");
+    assert!(d.contexts[1].within_tolerance);
+}
+
+#[test]
+fn tolerated_slowdowns_dont_add_up() {
+    // 10.00 s, then 10.09 s, then 10.18 s at 4K; the other context never changes.
+    let standing = first(&[(4096, 10.00), (32768, 20.0)]);
+    let second = decide(&standing, CORRECT, &[runs(4096, 10.09, Some(10.00)), runs(32768, 20.0, Some(20.0))], TOLERANCE).unwrap();
+    assert!(second.keep, "0.9% slower than the best is within 1%: {second:?}");
+    let standing = kept(second);
+    let at = standing.contexts()[&4096];
+    assert!((at.incumbent - 1.009).abs() < 1e-12 && at.best == 1.0, "{at:?}");
+    // 10.18 s is 0.9% slower than its incumbent and 1.8% slower than the best
+    let third = decide(&standing, CORRECT, &[runs(4096, 10.18, Some(10.09)), runs(32768, 20.0, Some(20.0))], TOLERANCE).unwrap();
+    assert!(!third.keep);
+    assert_eq!(third.too_slow_at, vec![4096]);
+    let c = &third.contexts[0];
+    assert!((c.ratio.unwrap() - 10.18 / 10.09).abs() < 1e-12);
+    assert!((c.slower_than_best.unwrap() - 0.018).abs() < 1e-12, "{c:?}");
+    // The same engine on a day when everything runs 5% slower is judged the same: only the ratio
+    // within the session counts.
+    let slow_day = decide(&standing, CORRECT, &[runs(4096, 10.18 * 1.05, Some(10.09 * 1.05)), runs(32768, 21.0, Some(21.0))], TOLERANCE).unwrap();
+    assert!(!slow_day.keep);
+    // and a candidate as fast as the incumbent is kept, without moving the best
+    let same = kept(decide(&standing, CORRECT, &[runs(4096, 10.09, Some(10.09)), runs(32768, 20.0, Some(20.0))], TOLERANCE).unwrap());
+    assert_eq!(same, standing);
+}
+
+#[test]
+fn a_faster_candidate_becomes_the_best_and_later_ones_are_measured_against_it() {
+    let standing = first(&[(4096, 10.0)]);
+    let standing = kept(decide(&standing, CORRECT, &[runs(4096, 8.0, Some(10.0))], TOLERANCE).unwrap());
+    assert_eq!(standing.contexts()[&4096], Relative { incumbent: 0.8, best: 0.8 });
+    // 0.5% slower than the new best: kept, and the best stays
+    let standing = kept(decide(&standing, CORRECT, &[runs(4096, 8.04, Some(8.0))], TOLERANCE).unwrap());
+    let at = standing.contexts()[&4096];
+    assert!(at.best == 0.8 && (at.incumbent - 0.804).abs() < 1e-12, "{at:?}");
+    // another 0.8% on top is 1.3% over the best
+    assert!(!decide(&standing, CORRECT, &[runs(4096, 8.04 * 1.008, Some(8.04))], TOLERANCE).unwrap().keep);
+}
+
+#[test]
+fn a_faster_candidate_that_failed_a_check_is_discarded() {
+    let standing = first(&[(4096, 10.0)]);
+    let fast = [runs(4096, 5.0, Some(10.0))];
+    for (wrong, name) in [
+        (Correctness { held_out: false, ..CORRECT }, "held-out prompts"),
+        (Correctness { verify: false, ..CORRECT }, "verify"),
+        (Correctness { fixed: false, ..CORRECT }, "fixed prompts"),
+        (Correctness { timed_steps: false, ..CORRECT }, "timed steps"),
+    ] {
+        let d = decide(&standing, wrong, &fast, TOLERANCE).unwrap();
+        assert!(!d.keep, "{name}");
+        assert_eq!(d.failed_checks, vec![name.to_string()]);
+        assert!(d.too_slow_at.is_empty() && d.standing.is_none());
+    }
+    // a candidate that failed before it was timed has no times
+    let untimed = decide(&standing, Correctness { verify: false, timed_steps: false, ..CORRECT }, &[], TOLERANCE).unwrap();
+    assert!(!untimed.keep && untimed.contexts.is_empty());
+    // the first engine must be correct too
+    assert!(!decide(&Standing::none(), Correctness { held_out: false, ..CORRECT }, &[runs(4096, 1.0, None)], TOLERANCE).unwrap().keep);
+}
+
+#[test]
+fn the_first_correct_candidate_is_kept_whatever_its_times() {
+    for t in [0.001, 10.0, 1.0e6] {
+        let d = decide(&Standing::none(), CORRECT, &[runs(32768, t * 2.0, None), runs(4096, t, None)], TOLERANCE).unwrap();
+        assert!(d.keep);
+        let standing = d.standing.unwrap();
+        assert!(standing.has_incumbent());
+        assert_eq!(standing.contexts().keys().copied().collect::<Vec<_>>(), vec![4096, 32768]);
+        assert!(standing.contexts().values().all(|r| *r == Relative { incumbent: 1.0, best: 1.0 }));
+        assert_eq!(d.contexts.iter().map(|c| c.ctx).collect::<Vec<_>>(), vec![4096, 32768]);
+    }
+}
+
+#[test]
+fn each_engines_figure_is_the_median_of_its_repeats() {
+    let standing = first(&[(4096, 10.0)]);
+    // One repeat of the candidate hit a hiccup. Its median equals the incumbent's.
+    let r = ContextRuns { ctx: 4096, candidate_s: vec![10.0, 30.0, 10.0], incumbent_s: vec![10.0, 10.0, 10.0] };
+    let d = decide(&standing, CORRECT, &[r], TOLERANCE).unwrap();
+    assert!(d.keep);
+    assert_eq!((d.contexts[0].candidate_s, d.contexts[0].incumbent_s), (10.0, Some(10.0)));
+    // Two repeats slow: the median is slow.
+    let r = ContextRuns { ctx: 4096, candidate_s: vec![10.5, 10.5, 10.0], incumbent_s: vec![10.0, 10.0, 10.0] };
+    assert!(!decide(&standing, CORRECT, &[r], TOLERANCE).unwrap().keep);
+}
+
+#[test]
+fn input_that_cant_be_judged_is_an_error() {
+    let standing = first(&[(4096, 10.0), (32768, 20.0)]);
+    let both = |c4: f64, i4: f64| vec![runs(4096, c4, Some(i4)), runs(32768, 20.0, Some(20.0))];
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(error(decide(&standing, CORRECT, &both(bad, 10.0), TOLERANCE)).contains("the candidate has the time"), "{bad}");
+        assert!(error(decide(&standing, CORRECT, &both(10.0, bad), TOLERANCE)).contains("the incumbent has the time"), "{bad}");
+        // a failed candidate's times are checked too
+        assert!(decide(&standing, Correctness { fixed: false, ..CORRECT }, &both(bad, 10.0), TOLERANCE).is_err(), "{bad}");
+    }
+    for bad in [-0.01, 1.0, 2.0, f64::NAN, f64::INFINITY] {
+        assert!(error(decide(&standing, CORRECT, &both(10.0, 10.0), bad)).contains("tolerance"), "{bad}");
+    }
+    // a missing context, an extra one, one named twice
+    assert!(error(decide(&standing, CORRECT, &[runs(4096, 10.0, Some(10.0))], TOLERANCE)).contains("are not the run's bench contexts"));
+    let extra = [runs(4096, 10.0, Some(10.0)), runs(32768, 20.0, Some(20.0)), runs(65536, 40.0, Some(40.0))];
+    assert!(error(decide(&standing, CORRECT, &extra, TOLERANCE)).contains("are not the run's bench contexts"));
+    let twice = [runs(4096, 10.0, Some(10.0)), runs(4096, 9.0, Some(10.0)), runs(32768, 20.0, Some(20.0))];
+    assert!(error(decide(&standing, CORRECT, &twice, TOLERANCE)).contains("timed twice"));
+    // no repeats, or a different number for each engine
+    let none = [ContextRuns { ctx: 4096, candidate_s: vec![], incumbent_s: vec![10.0] }, runs(32768, 20.0, Some(20.0))];
+    assert!(error(decide(&standing, CORRECT, &none, TOLERANCE)).contains("has no time"));
+    let uneven = [ContextRuns { ctx: 4096, candidate_s: vec![10.0, 10.0], incumbent_s: vec![10.0] }, runs(32768, 20.0, Some(20.0))];
+    assert!(error(decide(&standing, CORRECT, &uneven, TOLERANCE)).contains("each engine runs each timed sequence once"));
+    let no_incumbent = [ContextRuns { ctx: 4096, candidate_s: vec![10.0], incumbent_s: vec![] }, runs(32768, 20.0, Some(20.0))];
+    assert!(error(decide(&standing, CORRECT, &no_incumbent, TOLERANCE)).contains("the incumbent has no time"));
+    // incumbent times with no incumbent, and a pass on timed steps that were never timed
+    assert!(error(decide(&Standing::none(), CORRECT, &[runs(4096, 10.0, Some(10.0))], TOLERANCE)).contains("the run has no incumbent"));
+    assert!(error(decide(&standing, CORRECT, &[], TOLERANCE)).contains("no context was timed"));
+    assert!(error(decide(&Standing::none(), CORRECT, &[], TOLERANCE)).contains("no context was timed"));
+}
+
+#[test]
+fn a_standing_round_trips_through_json_and_a_bad_one_is_refused() {
+    let standing = kept(decide(&first(&[(4096, 10.0), (32768, 20.0)]), CORRECT, &[runs(4096, 9.0, Some(10.0)), runs(32768, 20.1, Some(20.0))], TOLERANCE).unwrap());
+    let text = serde_json::to_string(&standing).unwrap();
+    // serde_json reads a float to within one unit in the last place, not always to the bit
+    let back = serde_json::from_str::<Standing>(&text).unwrap();
+    assert_eq!(back.contexts().keys().collect::<Vec<_>>(), standing.contexts().keys().collect::<Vec<_>>());
+    for (ctx, r) in standing.contexts() {
+        let b = back.contexts()[ctx];
+        assert!((b.incumbent - r.incumbent).abs() <= 2.0 * f64::EPSILON && (b.best - r.best).abs() <= 2.0 * f64::EPSILON, "{ctx}: {b:?} {r:?}");
+    }
+    assert_eq!(serde_json::from_str::<Standing>("{}").unwrap(), Standing::none());
+    for bad in [
+        r#"{"4096": {"incumbent": 0.9, "best": 1.0}}"#,  // a best no keep produced
+        r#"{"4096": {"incumbent": 0.0, "best": 0.0}}"#,
+        r#"{"4096": {"incumbent": -1.0, "best": -2.0}}"#,
+        r#"{"4096": {"incumbent": 1.0}}"#,
+        r#"{"4096": {"incumbent": 1.0, "best": 1.0, "extra": 1}}"#,
+    ] {
+        assert!(serde_json::from_str::<Standing>(bad).is_err(), "{bad}");
+    }
+    assert!(Standing::from_contexts(BTreeMap::from([(4096, Relative { incumbent: f64::NAN, best: 1.0 })])).is_err());
+    // a decision serializes with its figures
+    let d = decide(&standing, CORRECT, &[runs(4096, 9.5, Some(9.0)), runs(32768, 20.1, Some(20.1))], TOLERANCE).unwrap();
+    let v = serde_json::to_value(&d).unwrap();
+    assert_eq!(v["keep"], false);
+    assert_eq!(v["too_slow_at"], serde_json::json!([4096]));
+    assert_eq!(v["standing"], serde_json::Value::Null);
+}
+
+/// "Equal work meets the bar": a control taking exactly the bar's time plus one round trip per
+/// request meets it; one taking 5% longer misses it.
+#[test]
+fn equal_work_meets_the_bar_and_5_percent_longer_misses_it() {
+    let bar = BTreeMap::from([(4096, 10.9), (32768, 22.42)]);
+    let (round_trip, requests) = (0.000_137, 257); // a prefill and 256 timed steps
+    let control = |scale: f64| -> Vec<ContextRuns> { bar.iter().map(|(ctx, b)| runs(*ctx, (b + round_trip * requests as f64) * scale, None)).collect() };
+    let equal = against_bar(&control(1.0), &bar, round_trip, requests).unwrap();
+    assert!(equal.meets && equal.contexts.iter().all(|c| c.meets), "{equal:?}");
+    assert!((equal.contexts[0].adjusted_s - 10.9).abs() < 1e-9);
+    let slower = against_bar(&control(1.05), &bar, round_trip, requests).unwrap();
+    assert!(!slower.meets && slower.contexts.iter().all(|c| !c.meets));
+    // without the allowance the equal control would miss: the round trips are what separates them
+    assert!(!against_bar(&control(1.0), &bar, 0.0, requests).unwrap().meets);
+    // slow at one context only is a miss
+    let mut mixed = control(1.0);
+    mixed[1].candidate_s = vec![30.0; 3];
+    let v = against_bar(&mixed, &bar, round_trip, requests).unwrap();
+    assert!(!v.meets && v.contexts[0].meets && !v.contexts[1].meets);
+    // the median over repeats is what is compared
+    let mut noisy = control(1.0);
+    noisy[0].candidate_s[2] = 99.0;
+    assert!(against_bar(&noisy, &bar, round_trip, requests).unwrap().meets);
+}
+
+#[test]
+fn a_bar_comparison_that_cant_be_made_is_an_error() {
+    let bar = BTreeMap::from([(4096, 10.0)]);
+    let ok = [runs(4096, 10.0, None)];
+    assert!(error(against_bar(&ok, &BTreeMap::new(), 0.0, 257)).contains("no context"));
+    assert!(error(against_bar(&ok, &BTreeMap::from([(4096, 10.0), (32768, 20.0)]), 0.0, 257)).contains("are not the speed bar's contexts"));
+    assert!(error(against_bar(&[runs(8192, 10.0, None)], &bar, 0.0, 257)).contains("are not the speed bar's contexts"));
+    assert!(error(against_bar(&ok, &bar, 0.0, 0)).contains("at least one request"));
+    for bad in [-0.001, f64::NAN, f64::INFINITY] {
+        assert!(error(against_bar(&ok, &bar, bad, 257)).contains("isn't a time"), "{bad}");
+    }
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(error(against_bar(&ok, &BTreeMap::from([(4096, bad)]), 0.0, 257)).contains("the speed bar at context 4096"), "{bad}");
+        assert!(error(against_bar(&[runs(4096, bad, None)], &bar, 0.0, 257)).contains("the candidate has the time"), "{bad}");
+    }
+    // round trips that add up to more than the whole measurement
+    assert!(error(against_bar(&ok, &bar, 0.05, 257)).contains("exceed the candidate's whole time"));
+}
