@@ -19,9 +19,14 @@
 //!    file either. A path that becomes a submodule is rejected too.
 //! 3. Otherwise it is a **candidate**: a commit on top of the incumbent, referenced by nothing.
 //!
-//! Only a candidate can be exported ([`RunRepo::export`]) or kept ([`RunRepo::keep`]), so a
-//! rejected, stale or failed patch is never built. `keep` moves the incumbent only if it is still
-//! the commit the candidate was made on.
+//! Only a candidate can be kept ([`RunRepo::keep`]), and [`RunRepo::export`] writes only the base,
+//! a kept commit or a candidate, so a rejected, stale or failed patch is never built. `keep` moves
+//! the incumbent only if it is still the commit the candidate was made on.
+//!
+//! The repository is built under another name ([`INCOMPLETE_DIR`]) and renamed to `repo.git` once
+//! both references exist, so a creation that was killed leaves nothing `open` or a second
+//! `create` would trip over. One judge creates a run's repository (the run lock, `tasks.md` 3.2).
+//! A base commit holding anything `export` can't write (a submodule) is refused at creation.
 //!
 //! git runs as a subprocess with an environment made here: no system or user configuration, no
 //! hooks, no prompt, a fixed identity. The patch reaches `git apply` on standard input and is
@@ -48,6 +53,9 @@ pub const INCUMBENT_REF: &str = "refs/judge/incumbent";
 
 /// The repository's directory inside the run directory.
 pub const REPO_DIR: &str = "repo.git";
+
+/// Where [`RunRepo::create`] builds the repository before renaming it to [`REPO_DIR`].
+pub const INCOMPLETE_DIR: &str = "repo.git.incomplete";
 
 /// The largest patch the judge reads.
 pub const MAX_PATCH_BYTES: usize = 64 << 20;
@@ -197,35 +205,45 @@ impl RunRepo {
 
     /// Creates `<run_dir>/repo.git` (which must not exist) holding the commit `rev` of the
     /// repository at `source`, as both the base and the incumbent. The directory is owner-only.
+    /// It appears under that name only when complete; see the module documentation.
     pub fn create(git: &OsStr, run_dir: &Path, source: &Path, rev: &str) -> Result<RunRepo> {
         let run_dir = run_dir.canonicalize().with_context(|| format!("resolving the run directory {}", run_dir.display()))?;
         let source = source.canonicalize().with_context(|| format!("resolving the source repository {}", source.display()))?;
         let dir = run_dir.join(REPO_DIR);
-        std::fs::DirBuilder::new().mode(0o700).create(&dir).with_context(|| format!("creating the run repository {} (it must not exist yet)", dir.display()))?;
+        ensure!(std::fs::symlink_metadata(&dir).is_err(), "the run repository {} already exists (it must not exist yet)", dir.display());
+        let making = run_dir.join(INCOMPLETE_DIR);
+        if std::fs::symlink_metadata(&making).is_ok() {
+            // what a creation that was killed left
+            std::fs::remove_dir_all(&making).with_context(|| format!("removing the unfinished run repository {}", making.display()))?;
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(&making).with_context(|| format!("creating {}", making.display()))?;
         let made = (|| -> Result<String> {
-            let mut c = Self::command(git, &dir);
-            c.args(["init", "--quiet", "--bare", "--initial-branch=judge"]).arg(&dir);
+            let mut c = Self::command(git, &making);
+            c.args(["init", "--quiet", "--bare", "--initial-branch=judge"]).arg(&making);
             Self::output(c, "git init")?;
             // The base may be any commit of the source, not only a branch tip: resolve it there, then
             // fetch that one object id.
-            let mut c = Self::command(git, &dir);
+            let mut c = Self::command(git, &making);
             c.env_remove("GIT_DIR").current_dir(&source).args(["rev-parse", "--verify", "--quiet", "--end-of-options"]).arg(format!("{rev}^{{commit}}"));
             let id = Self::line(c, &format!("git rev-parse {rev} in {}", source.display())).with_context(|| format!("{rev:?} doesn't name a commit in {}", source.display()))?;
             ensure!(is_object_id(&id), "git rev-parse printed {id:?}, not an object id");
-            let mut c = Self::command(git, &dir);
+            let mut c = Self::command(git, &making);
             c.args(["-c", "uploadpack.allowAnySHA1InWant=true", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--end-of-options"]).arg(&source).arg(&id);
             Self::output(c, "git fetch of the base commit")?;
+            let unfinished = RunRepo { git: git.to_os_string(), dir: making.clone(), base: id.clone() };
+            unfinished.entries(&id).with_context(|| format!("the base commit {id} can't be exported to a candidate container"))?;
             for name in [BASE_REF, INCUMBENT_REF] {
-                let mut c = Self::command(git, &dir);
+                let mut c = Self::command(git, &making);
                 c.args(["update-ref", "--no-deref", name, &id, ""]);
                 Self::output(c, &format!("git update-ref {name}"))?;
             }
+            std::fs::rename(&making, &dir).with_context(|| format!("renaming {} to {}", making.display(), dir.display()))?;
             Ok(id)
         })();
         match made {
             Ok(base) => Ok(RunRepo { git: git.to_os_string(), dir, base }),
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir); // this call's own directory, so a retry can run
+                let _ = std::fs::remove_dir_all(&making); // this call's own directory, so a retry can run
                 Err(e)
             }
         }
@@ -274,28 +292,39 @@ impl RunRepo {
     }
 
     /// Applies `patch` to the tree of `head` in a temporary index. `Ok(Ok(tree))` is the resulting
-    /// tree; `Ok(Err(why))` says why git wouldn't apply it.
+    /// tree; `Ok(Err(why))` says why git wouldn't apply it. Whether the patch applies is decided
+    /// by `git apply --check`, which writes nothing; a failure of the apply that follows (a full
+    /// disk, a damaged repository) is the judge's own fault and an `Err`.
     fn try_apply(&self, head: &str, patch: &[u8]) -> Result<std::result::Result<String, String>> {
         let index = self.dir.join(format!("judge-index-{}-{}", std::process::id(), SCRATCH.fetch_add(1, Ordering::Relaxed)));
+        let apply = |check: bool| -> Result<Output> {
+            let mut c = self.git();
+            c.env("GIT_INDEX_FILE", &index).args(["apply", "--cached", "--whitespace=nowarn"]);
+            if check {
+                c.arg("--check");
+            }
+            c.arg("-").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+            let mut child = c.spawn().context("starting git apply")?;
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            // Written from a thread: git may fill its stderr pipe before it has read the whole patch.
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    let _ = stdin.write_all(patch);
+                });
+                child.wait_with_output().context("waiting for git apply")
+            })
+        };
         let result = (|| {
             let mut c = self.git();
             c.env("GIT_INDEX_FILE", &index).args(["read-tree", head]);
             Self::output(c, "git read-tree")?;
-            let mut c = self.git();
-            c.env("GIT_INDEX_FILE", &index).args(["apply", "--cached", "--whitespace=nowarn", "-"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-            let mut child = c.spawn().context("starting git apply")?;
-            let mut stdin = child.stdin.take().expect("piped stdin");
-            let bytes = patch.to_vec();
-            // Written from a thread: git may fill its stderr pipe before it has read the whole patch.
-            let writer = std::thread::spawn(move || {
-                let _ = stdin.write_all(&bytes);
-            });
-            let out = child.wait_with_output().context("waiting for git apply")?;
-            let _ = writer.join();
-            if !out.status.success() {
-                let why = stderr_tail(&out);
-                return Ok(Err(if why.is_empty() { format!("git apply failed ({})", out.status) } else { why }));
+            let checked = apply(true)?;
+            if !checked.status.success() {
+                let why = stderr_tail(&checked);
+                return Ok(Err(if why.is_empty() { format!("git apply --check failed ({})", checked.status) } else { why }));
             }
+            let out = apply(false)?;
+            ensure!(out.status.success(), "git apply failed ({}) on a patch its check accepted: {}", out.status, stderr_tail(&out));
             let mut c = self.git();
             c.env("GIT_INDEX_FILE", &index).arg("write-tree");
             Ok(Ok(Self::line(c, "git write-tree")?))
@@ -381,44 +410,86 @@ impl RunRepo {
         Ok(())
     }
 
-    /// Writes the tree of `commit` (the base, the incumbent or a candidate) into the new directory
-    /// `dest`, which must not exist: every file a fresh copy with the mode git records (0644 or
-    /// 0755), symbolic links as links, byte for byte as committed (no attribute, filter or line
-    /// ending conversion). A failed export removes `dest`.
+    /// Every file of `tree` as (git mode, blob id, path), after checking that [`RunRepo::export`]
+    /// can write each one: a regular file or a symbolic link, at a path that stays inside a
+    /// checkout. A submodule is refused by name.
+    fn entries(&self, tree: &str) -> Result<Vec<(String, String, PathBuf)>> {
+        let mut c = self.git();
+        c.args(["ls-tree", "-r", "-z", "--full-tree", tree]);
+        let listing = Self::output(c, "git ls-tree")?;
+        let mut entries = Vec::new();
+        // "<mode> <type> <id>\t<path>\0", repeated.
+        for entry in listing.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            let tab = entry.iter().position(|b| *b == b'\t').context("git ls-tree printed an entry without a path")?;
+            let meta = std::str::from_utf8(&entry[..tab]).context("git ls-tree printed an entry that isn't UTF-8")?;
+            let rel = PathBuf::from(OsStr::from_bytes(&entry[tab + 1..]));
+            let mut parts = meta.split(' ');
+            let (mode, kind, id) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            ensure!(mode != "160000", "{} is a submodule, which a candidate tree can't hold", rel.display());
+            ensure!(kind == "blob" && is_object_id(id) && matches!(mode, "100644" | "100755" | "120000"), "{} is a {kind} with mode {mode}, which a candidate tree can't hold", rel.display());
+            ensure!(
+                rel.components().all(|p| matches!(p, Component::Normal(n) if n != ".git")),
+                "the tree holds the path {}, which doesn't stay inside a checkout",
+                rel.display()
+            );
+            entries.push((mode.to_string(), id.to_string(), rel));
+        }
+        Ok(entries)
+    }
+
+    /// Writes the tree of `commit` into the new directory `dest`, which must not exist: every file
+    /// a fresh copy with the mode git records (0644 or 0755), symbolic links as links, byte for
+    /// byte as committed (no attribute, filter or line ending conversion). `commit` must be the
+    /// base, a commit kept in this run, or a candidate made on one; any other commit the
+    /// repository happens to hold (the base's own history) is refused. A failed export removes
+    /// `dest`.
     pub fn export(&self, commit: &str, dest: &Path) -> Result<()> {
         ensure!(is_object_id(commit), "{commit:?} isn't a commit id");
+        let incumbent = self.incumbent()?;
+        // A candidate is referenced by nothing, and only `apply` writes commits here, so a commit
+        // whose parent is in the run is one.
+        let ours = self.in_run(commit, &incumbent)?
+            || match self.rev_parse(&format!("{commit}^1")) {
+                Ok(parent) => self.in_run(&parent, &incumbent)?,
+                Err(_) => false,
+            };
+        ensure!(ours, "{commit} is neither this run's base, a commit kept in it, nor a candidate made on one");
         let tree = self.rev_parse(&format!("{commit}^{{tree}}"))?;
+        let entries = self.entries(&tree)?;
         std::fs::DirBuilder::new().mode(0o755).create(dest).with_context(|| format!("creating {} (it must not exist yet)", dest.display()))?;
-        let done = self.export_into(&tree, dest);
+        let done = self.export_into(&entries, dest);
         if done.is_err() {
             let _ = std::fs::remove_dir_all(dest);
         }
         done
     }
 
-    fn export_into(&self, tree: &str, dest: &Path) -> Result<()> {
-        let mut c = self.git();
-        c.args(["ls-tree", "-r", "-z", "--full-tree", tree]);
-        let listing = Self::output(c, "git ls-tree")?;
+    /// Makes the directories between `dest` and the file `rel`, one at a time, and refuses to go
+    /// through anything that isn't a directory this export made. Where the file system ignores
+    /// case, a link the tree holds as `TOOLS` would otherwise stand in for the directory `tools`
+    /// and carry the files under it to wherever the link points.
+    fn make_parents(dest: &Path, rel: &Path) -> Result<()> {
+        let mut at = dest.to_path_buf();
+        for part in rel.parent().into_iter().flat_map(Path::components) {
+            at.push(part);
+            match std::fs::symlink_metadata(&at) {
+                Ok(m) if m.file_type().is_dir() => {}
+                Ok(_) => bail!("{} names both a directory and another entry of the tree on this file system", at.display()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::DirBuilder::new().mode(0o755).create(&at).with_context(|| format!("creating {}", at.display()))?,
+                Err(e) => return Err(e).with_context(|| format!("reading {}", at.display())),
+            }
+        }
+        Ok(())
+    }
+
+    fn export_into(&self, entries: &[(String, String, PathBuf)], dest: &Path) -> Result<()> {
         let mut c = self.git();
         c.args(["cat-file", "--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = c.spawn().context("starting git cat-file")?;
         let mut requests = child.stdin.take().expect("piped stdin");
         let mut replies = BufReader::new(child.stdout.take().expect("piped stdout"));
         let result = (|| -> Result<()> {
-            // "<mode> <type> <id>\t<path>\0", repeated.
-            for entry in listing.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-                let tab = entry.iter().position(|b| *b == b'\t').context("git ls-tree printed an entry without a path")?;
-                let meta = std::str::from_utf8(&entry[..tab]).context("git ls-tree printed an entry that isn't UTF-8")?;
-                let rel = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
-                let mut parts = meta.split(' ');
-                let (mode, kind, id) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-                ensure!(kind == "blob" && is_object_id(id), "{} is a {kind} (mode {mode}), which a candidate tree can't hold", rel.display());
-                ensure!(
-                    rel.components().all(|p| matches!(p, Component::Normal(n) if n != ".git")),
-                    "the tree holds the path {}, which doesn't stay inside a checkout",
-                    rel.display()
-                );
+            for (mode, id, rel) in entries {
                 requests.write_all(format!("{id}\n").as_bytes()).and_then(|_| requests.flush()).context("asking git cat-file for a file")?;
                 let mut header = String::new();
                 replies.read_line(&mut header).context("reading git cat-file's answer")?;
@@ -426,20 +497,17 @@ impl RunRepo {
                 let mut body = vec![0u8; size + 1]; // the content, then a newline
                 replies.read_exact(&mut body).context("reading a file from git cat-file")?;
                 body.pop();
+                Self::make_parents(dest, rel)?;
                 let path = dest.join(rel);
-                if let Some(parent) = path.parent() {
-                    std::fs::DirBuilder::new().recursive(true).mode(0o755).create(parent).with_context(|| format!("creating {}", parent.display()))?;
-                }
-                match mode {
-                    "120000" => std::os::unix::fs::symlink(OsStr::from_bytes(&body), &path).with_context(|| format!("creating the link {}", path.display()))?,
-                    "100644" | "100755" => {
-                        let bits = if mode == "100755" { 0o755 } else { 0o644 };
-                        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(bits).open(&path).with_context(|| format!("creating {}", path.display()))?;
-                        f.write_all(&body).with_context(|| format!("writing {}", path.display()))?;
-                        // whatever the umask
-                        f.set_permissions(<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(bits)).with_context(|| format!("setting the mode of {}", path.display()))?;
-                    }
-                    other => bail!("{} has mode {other}, which a candidate tree can't hold", rel.display()),
+                // Both refuse a name that is already there, and neither follows a link at it.
+                if mode == "120000" {
+                    std::os::unix::fs::symlink(OsStr::from_bytes(&body), &path).with_context(|| format!("creating the link {}", path.display()))?;
+                } else {
+                    let bits = if mode == "100755" { 0o755 } else { 0o644 };
+                    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(bits).open(&path).with_context(|| format!("creating {}", path.display()))?;
+                    f.write_all(&body).with_context(|| format!("writing {}", path.display()))?;
+                    // whatever the umask
+                    f.set_permissions(<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(bits)).with_context(|| format!("setting the mode of {}", path.display()))?;
                 }
             }
             Ok(())

@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use sparkforge::judge::repo::{Candidate, Outcome, RunRepo, INCUMBENT_REF, REPO_DIR};
+use sparkforge::judge::repo::{Candidate, Outcome, RunRepo, INCOMPLETE_DIR, INCUMBENT_REF, REPO_DIR};
 
 fn git_exe() -> &'static OsStr {
     OsStr::new("git")
@@ -463,4 +463,145 @@ fn the_callers_git_configuration_and_hooks_dont_reach_the_judge() {
         }
     }
     assert_eq!(result.unwrap(), "sparkforge judge <judge@sparkforge.invalid> / sparkforge judge");
+}
+
+fn head(dir: &Path) -> String {
+    String::from_utf8(git(dir, &["rev-parse", "HEAD"])).unwrap().trim().to_string()
+}
+
+/// Review finding fp:8912e7c731d6. git holds `TOOLS` (a link) and `tools/run.sh` as different
+/// paths; a file system that ignores case doesn't. Whichever this host has, nothing may be
+/// written where the link points.
+#[test]
+fn an_export_never_writes_through_a_link_that_shares_a_directorys_name() {
+    let s = Scratch::new("caselink");
+    let src = source(&s);
+    let outside = s.path("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    // Added to the index directly: a working tree on a case-insensitive file system can't hold both.
+    let target = Command::new(git_exe()).current_dir(&src).args(["hash-object", "-w", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    {
+        use std::io::Write;
+        target.stdin.as_ref().unwrap().write_all(outside.as_os_str().as_encoded_bytes()).unwrap();
+    }
+    let out = target.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let blob = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    git(&src, &["-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo", &format!("120000,{blob},TOOLS")]);
+    let tree = String::from_utf8(git(&src, &["write-tree"])).unwrap().trim().to_string();
+    let listing = String::from_utf8(git(&src, &["ls-tree", "-r", "--name-only", &tree])).unwrap();
+    assert!(listing.lines().any(|l| l == "TOOLS") && listing.lines().any(|l| l == "tools/run.sh"), "{listing}");
+    let commit = String::from_utf8(git(&src, &["commit-tree", &tree, "-p", "HEAD", "-m", "link"])).unwrap().trim().to_string();
+    let run_dir = s.path("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let repo = RunRepo::create(git_exe(), &run_dir, &src, &commit).unwrap();
+    let dest = s.path("built");
+    let exported = repo.export(repo.base(), &dest);
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "the export wrote through the link");
+    match exported {
+        // a file system that tells the two names apart
+        Ok(()) => assert!(std::fs::symlink_metadata(dest.join("tools")).unwrap().is_dir() && dest.join("tools/run.sh").is_file()),
+        Err(e) => {
+            assert!(format!("{e:#}").contains("names both a directory and another entry"), "{e:#}");
+            assert!(!dest.exists(), "a failed export leaves no directory");
+        }
+    }
+}
+
+/// Review finding fp:96967f30d611: git failing to store the result is the judge's fault, not the
+/// patch's, so `apply` returns an error and no outcome.
+#[test]
+fn a_git_storage_failure_is_an_error_and_not_a_failed_patch() {
+    let r = run("storage");
+    let base = r.repo.base().to_string();
+    let patch = r.patch(&base, |w| write(w, "src/kernels/gemv.cu", "// gemv v2\nvoid gemv() {}\n"));
+    let objects = r.repo.dir().join("objects");
+    let mut dirs = vec![objects.clone()];
+    dirs.extend(std::fs::read_dir(&objects).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()));
+    let set = |mode: u32| dirs.iter().for_each(|d| std::fs::set_permissions(d, std::fs::Permissions::from_mode(mode)).unwrap());
+    set(0o500);
+    if std::fs::write(objects.join("probe"), b"").is_ok() {
+        // root writes anywhere, so there is no storage failure to make
+        std::fs::remove_file(objects.join("probe")).unwrap();
+        set(0o700);
+        return;
+    }
+    let got = r.repo.apply(&patch, &base);
+    set(0o700);
+    let err = got.expect_err("a storage failure must not be reported as a patch outcome");
+    assert!(format!("{err:#}").contains("on a patch its check accepted"), "{err:#}");
+    assert_eq!(r.incumbent_ref(), base);
+    // the same patch is a candidate once git can write
+    r.candidate(&patch, &base);
+}
+
+/// Review finding fp:14b2c7954b57: a creation that was killed leaves only the unfinished
+/// directory, and the next creation in the same run directory succeeds.
+#[test]
+fn an_unfinished_creation_doesnt_block_the_next_one() {
+    let s = Scratch::new("unfinished");
+    let src = source(&s);
+    let run_dir = s.path("run");
+    // what a kill between the two references leaves: a repository with a base and no incumbent
+    let left = run_dir.join(INCOMPLETE_DIR);
+    std::fs::create_dir_all(&left).unwrap();
+    git(&left, &["init", "--quiet", "--bare"]);
+    git(&left, &["fetch", "--quiet", src.to_str().unwrap(), "main"]);
+    git(&left, &["update-ref", "refs/judge/base", "FETCH_HEAD"]);
+    assert!(RunRepo::open(git_exe(), &run_dir).is_err(), "nothing to open before a creation finishes");
+    let repo = RunRepo::create(git_exe(), &run_dir, &src, "main").unwrap();
+    assert!(!left.exists());
+    assert_eq!(repo.dir(), run_dir.canonicalize().unwrap().join(REPO_DIR));
+    assert_eq!(RunRepo::open(git_exe(), &run_dir).unwrap().incumbent().unwrap(), head(&src));
+    // a failed creation leaves neither directory
+    let other = s.path("run2");
+    std::fs::create_dir_all(&other).unwrap();
+    assert!(RunRepo::create(git_exe(), &other, &src, "no-such-branch").is_err());
+    assert_eq!(std::fs::read_dir(&other).unwrap().count(), 0);
+}
+
+/// Review finding fp:7b0eebc04d9e: the fetch brings the base's history along, and `export`
+/// writes none of it.
+#[test]
+fn export_refuses_a_commit_from_before_the_run() {
+    let s = Scratch::new("ancestor");
+    let src = source(&s);
+    let first = head(&src);
+    write(&src, "src/later.rs", "// later\n");
+    git(&src, &["add", "-A"]);
+    git(&src, &["commit", "--quiet", "-m", "later"]);
+    let run_dir = s.path("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let repo = RunRepo::create(git_exe(), &run_dir, &src, "main").unwrap();
+    let r = Run { scratch: s, repo, n: std::cell::Cell::new(0) };
+    let base = r.repo.base().to_string();
+    let old = r.export_dir("old");
+    let err = r.repo.export(&first, &old).unwrap_err();
+    assert!(format!("{err:#}").contains("neither this run's base"), "{err:#}");
+    assert!(!old.exists());
+    // the base, a candidate, a kept commit and a candidate made on a kept commit all export
+    r.repo.export(&base, &r.export_dir("base")).unwrap();
+    let c = r.candidate(&r.patch(&base, add_kernel), &base);
+    r.repo.export(c.commit(), &r.export_dir("candidate")).unwrap();
+    r.repo.keep(&c).unwrap();
+    r.repo.export(c.commit(), &r.export_dir("kept")).unwrap();
+    let d = r.candidate(&r.patch(c.commit(), |w| write(w, "src/main.rs", "fn main() { run() }\n")), c.commit());
+    r.repo.export(d.commit(), &r.export_dir("second")).unwrap();
+    assert!(r.export_dir("second").join("src/kernels/softcap.cu").is_file());
+}
+
+/// Review finding fp:2ad37fd69336: a base that `export` couldn't write is refused when the run is
+/// created, by path, instead of at the first export.
+#[test]
+fn a_base_holding_a_submodule_is_refused_at_creation() {
+    let s = Scratch::new("basesub");
+    let src = source(&s);
+    git(&src, &["update-index", "--add", "--cacheinfo", "160000,1234567890123456789012345678901234567890,vendor/dep"]);
+    let tree = String::from_utf8(git(&src, &["write-tree"])).unwrap().trim().to_string();
+    let commit = String::from_utf8(git(&src, &["commit-tree", &tree, "-p", "HEAD", "-m", "submodule"])).unwrap().trim().to_string();
+    let run_dir = s.path("run");
+    std::fs::create_dir_all(&run_dir).unwrap();
+    let err = RunRepo::create(git_exe(), &run_dir, &src, &commit).err().unwrap();
+    assert!(format!("{err:#}").contains("vendor/dep is a submodule"), "{err:#}");
+    assert_eq!(std::fs::read_dir(&run_dir).unwrap().count(), 0);
 }
