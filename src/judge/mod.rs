@@ -1,0 +1,6 @@
+//! The onboarding judge: the one authority that decides whether an agent's patch is kept (spec
+//! `model-onboarding`; `tasks.md` section 3). It is this binary, built from a run's base commit, and
+//! it never builds or runs a candidate on the host.
+//!
+//! Built so far: the run repository and patch application ([`repo`], `tasks.md` 3.1).
+pub mod repo;
