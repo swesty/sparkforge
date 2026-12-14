@@ -59,6 +59,10 @@ use crate::serve::{Answer, Request, StepAnswer};
 /// The format of `timed.json` this module reads (`harness/src/sparkforge_harness/timed.py`).
 pub const TIMED_FORMAT: &str = "sparkforge-timed/1";
 
+/// The warm-up may share fewer than this many leading tokens with a timed prefix (and never a
+/// whole prefix): vLLM's KV-cache block, `BLOCK` in `timed.py`.
+pub const SHARED_START: usize = 16;
+
 /// The longest timed answer line kept. A step answer without activations is under 200 bytes.
 pub const ANSWER_LIMIT: u64 = 64 << 10;
 
@@ -358,6 +362,11 @@ impl Running {
                 if at > deadline {
                     return Err(late());
                 }
+                // Nothing may be queued behind the answer either: after the last reply no request
+                // follows to find it. (An end of output here is left for the next request to report.)
+                if self.readable(Duration::ZERO).map_err(io)? && !matches!(self.answers.read(&mut chunk), Ok(0)) {
+                    return Err(Broke::new("the engine wrote more than the one answer to its request"));
+                }
                 line.truncate(end);
                 return match String::from_utf8(line) {
                     Ok(text) => Ok((sent, at, text.trim_end().to_string())),
@@ -384,10 +393,14 @@ pub struct SequenceTiming {
     pub step_s: Vec<f64>,
     /// From each request to its reply, the prefill's first. What [`round_trip`] takes its median of.
     pub round_trip_s: Vec<f64>,
-    /// The engine's greedy token in each reply, the prefill's first.
+    /// The engine's greedy token in each reply, the prefill's first. Not serialized, like
+    /// `logprob`: where the engine agrees with the reference these are the held-out sequence's own
+    /// tokens. The pooled metrics are what a record carries.
+    #[serde(skip)]
     pub top1: Vec<u32>,
     /// The engine's log P of the token the sequence has next, per reply; `None` where its logits
     /// weren't finite.
+    #[serde(skip)]
     pub logprob: Vec<Option<f64>>,
 }
 
@@ -402,6 +415,16 @@ pub enum Outcome {
 /// Runs one timed sequence on a fresh engine. `Err` only when the engine can't be started.
 pub fn drive(seq: &Sequence, cfg: &Config, engine: &mut dyn Launch) -> Result<Outcome> {
     ensure!(!cfg.warmup.is_empty(), "the warm-up prefill has no token");
+    // The warm-up goes to the same process as the timed prefill, so an engine that keeps its
+    // cache could reuse whatever the two share. A whole prefix, or a cache block of it, is refused
+    // (the oracle's rule between timed prefixes and fixed prompts, `timed.py`).
+    let shared = cfg.warmup.iter().zip(&seq.prefix).take_while(|(a, b)| a == b).count();
+    ensure!(
+        shared < seq.prefix.len().min(SHARED_START),
+        "the warm-up prefill shares its first {shared} tokens with the timed prefix of context {} repeat {}, so its work could be reused inside the measurement",
+        seq.ctx,
+        seq.rep
+    );
     let mut running = Running::start(engine.launch()?);
     Ok(match timed(seq, cfg, &mut running) {
         Ok(t) => Outcome::Timed(t),

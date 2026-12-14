@@ -410,6 +410,11 @@ fn each_timed_step_forces_the_recorded_token_and_names_the_next() {
     assert_eq!(seen, want);
     // The toy model is the reference, so every reply agrees with it.
     assert_eq!(run.top1, s.reference.top1);
+    // A serialized run has its times and none of the per-position output, which here is the
+    // held-out continuation itself.
+    let record = serde_json::to_value(&run).unwrap();
+    assert!(record["e2e_s"].is_number() && record["step_s"].is_array());
+    assert!(record.get("top1").is_none() && record.get("logprob").is_none(), "{record}");
     assert_eq!((run.step_s.len(), run.round_trip_s.len(), run.logprob.len()), (STEPS, STEPS + 1, STEPS + 1));
     assert!((run.e2e_s - run.prefill_s - run.step_s.iter().sum::<f64>()).abs() < 1e-9);
 }
@@ -561,6 +566,16 @@ fn an_engine_that_breaks_is_not_measured() {
     // floods its output: refused at the next request, with nothing queued meanwhile
     let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { good(1, r) } else if n == 2 { good(2, r).repeat(20_000) } else { good(n, r) })));
     assert!(w.contains("more than the one answer to its request"), "{w}");
+    // a second line queued behind a reply that ends exactly at the judge's 4096-byte read
+    let w = why(&mut Scripted(move |n, r: &str| {
+        Some(if n == 2 {
+            let reply = good(2, r);
+            format!("{}{}\n{{}}\n", reply.trim_end(), " ".repeat(4096 - reply.len()))
+        } else {
+            good(n, r)
+        })
+    }));
+    assert!(w.contains("more than the one answer to its request"), "{w}");
     // A well-behaved hand-written engine is timed, so each refusal above is for its one fault.
     let attempt = timing::time_attempt(&t, &limits(), &cfg, &mut Scripted(move |n, r: &str| Some(good(n, r))), None).unwrap();
     assert_eq!(timings(&attempt).sequences.len(), 2);
@@ -593,6 +608,17 @@ fn an_engine_that_breaks_is_not_measured() {
     assert!(e.contains("no such engine"), "{e}");
     let e = format!("{:#}", timing::time_attempt(&t, &limits(), &Config { warmup: vec![], ..config() }, &mut Toys::new(Fault::default()), None).unwrap_err());
     assert!(e.contains("warm-up prefill has no token"), "{e}");
+    // A warm-up that is a timed prefix, starts with one, or shares a cache block with one would
+    // let the engine do timed work before the clock starts.
+    let long = timed("breaks-long", &[40], 1);
+    let p = &long.sequences[0].prefix;
+    for (t, warmup) in [(&t, t.sequences[0].prefix.clone()), (&t, [t.sequences[1].prefix.clone(), vec![1, 2]].concat()), (&long, p[..timing::SHARED_START].to_vec())] {
+        let mut engine = Toys::new(Fault::default());
+        let e = format!("{:#}", timing::time_attempt(t, &limits(), &Config { warmup, ..config() }, &mut engine, None).unwrap_err());
+        assert!(e.contains("could be reused inside the measurement"), "{e}");
+    }
+    // One token short of a block is allowed.
+    assert!(timing::time_attempt(&long, &limits(), &Config { warmup: p[..timing::SHARED_START - 1].to_vec(), ..config() }, &mut Toys::new(Fault::default()), None).unwrap().timed_steps_pass());
 }
 
 /// The null responder answers each request at once in the step pipe's shape.
