@@ -180,16 +180,20 @@ tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before tr
     about that many pairs, or a step metric with less spread between runs.
   - **How much of a shorter router the shared prefetch absorbs.** Gate/up's 206 CTAs do not all fit at once. In E5,
     125 routed and 18 of the 81 shared CTAs were resident before the router's ids in every layer, and the last
-    shared CTA issued its prefetch about 70 µs after them (measured). Only those 18 shared CTAs' rows, about 0.38 MB
-    or 1.5 µs of DRAM time at 262.6 GB/s, can stream during the router. That bounds how much DRAM work a shorter
-    router can push into gate/up. It is an upper bound because those CTAs issued their prefetch at least 20 µs
-    before the ids (inference: most of their rows are probably in L2 by then). When the rows actually arrive is not
-    observable from timestamps. Nsight Compute's L2 miss counters on gate/up's shared CTAs would measure cache
-    traffic only. They cannot say whether the rows were usable before or after the handoff. Decision experiment
-    if it matters: vary the router's length under control. Insert a spin of 0, 2, 4 and 8 µs in the router's last
-    CTA before it writes the ids, and time the `moe layer pdl` row and gate/up's first-to-last CTA span. The slope
-    of the layer time against the delay is the share of router time that reaches the layer. A slope below 1 at
-    small delays means the shared prefetch absorbs part of a shorter router.
+    shared CTA issued its prefetch about 70 µs after them (measured). So only those 18 shared CTAs' rows, about
+    0.38 MB, can stream during the router (inference from the CTA count and the row size). That bounds the volume of
+    DRAM reads a shorter router can push into gate/up, not the time. 0.38 MB moves in 1.5 µs at 262.6 GB/s, but that
+    is a best-case transfer time: under contention or queueing the same rows take longer (2.0 µs at 190 GB/s), and
+    the timestamps record when the prefetch was issued, not when the rows arrived. These measurements leave the
+    exposed delay unbounded. Nsight Compute's L2 miss counters on gate/up's shared CTAs would measure cache traffic
+    only; they cannot say whether the rows were usable before or after the handoff. Decision experiment if it
+    matters: insert a spin of 0, 2, 4 and 8 µs in the router's last CTA before it writes the ids, in both main's
+    router and E6's (whose top-k phase is about 1.7 µs shorter, measured: 2.21 against 0.42–0.51 µs), and time the
+    `moe layer pdl` row and gate/up's first-to-last CTA span. The slope of the layer time against the added delay is
+    the layer's sensitivity to a later handoff; it cannot show what an earlier one saves, since every spin moves the
+    handoff later. The gap between E6 and main at the same spin measures an earlier handoff under comparable
+    conditions. If that gap is smaller at a spin of 0 than at 4 or 8 µs, something that completes just before the
+    baseline handoff (the shared prefetch is the candidate) limits what a shorter router can save.
   - **`verify`'s `moe_router` row times an all-tie input.** It streams zero weights (`s.alloc_zeros` for `big` in
     `moe_router()` in `src/verify.rs`), so every logit is 0 and the keys order by id alone (code). A data-dependent
     top-k pays its worst case there: E6 and its variants read 18–23 µs against main's 16 µs, while the layer rows,
