@@ -712,15 +712,23 @@ struct WireActivations {
     hidden: Vec<String>,
 }
 
-struct Step {
-    top1: u32,
-    logprob: Option<Option<f64>>,
-    hidden: Option<Vec<Vec<f32>>>,
+/// One step answer, checked against the request it answers.
+pub(crate) struct Step {
+    pub(crate) top1: u32,
+    /// Present (possibly `None` for non-finite logits) exactly when the request named a token.
+    pub(crate) logprob: Option<Option<f64>>,
+    pub(crate) hidden: Option<Vec<Vec<f32>>>,
 }
 
 fn step(t: &mut impl Transport, request: &str, position: usize, expect: Option<u32>, boundaries: usize, width: usize) -> Result<Step> {
-    let line = t.ask(request)?;
-    let a: WireAnswer = serde_json::from_str(&line).with_context(|| format!("the engine's answer to {request} is not a step answer"))?;
+    parse_step(&t.ask(request)?, request, position, expect, boundaries, width)
+}
+
+/// Reads the answer line `line` to `request` (named in errors only): a step answer for `position`
+/// that echoes `expect`, with any activations shaped as the reference's. The onboarding judge's
+/// timing reads its answers with this too, so there is one reading of the protocol.
+pub(crate) fn parse_step(line: &str, request: &str, position: usize, expect: Option<u32>, boundaries: usize, width: usize) -> Result<Step> {
+    let a: WireAnswer = serde_json::from_str(line).with_context(|| format!("the engine's answer to {request} is not a step answer"))?;
     if let Some(e) = a.error {
         bail!("the engine refused {request}: {e}");
     }

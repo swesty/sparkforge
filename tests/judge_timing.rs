@@ -1,0 +1,616 @@
+//! The judge's timing of engines over the step pipe (`sparkforge::judge::timing`, `tasks.md` 3.4)
+//! on the host. Engines are stand-ins behind the real step pipe (`serve::serve`) on a socket pair:
+//! a toy model whose logits depend on the last token and its position, with faults. The timed
+//! sequences and their references are written here in the oracle's format.
+use sha2::Digest;
+use sparkforge::gate::{Bundle, Limits, MIN_TOP1, ORACLE_FORMAT};
+use sparkforge::judge::accept::{self, Correctness, Standing};
+use sparkforge::judge::timing::{self, Attempt, Candidate, Children, Config, Launch, Outcome, Pipe, Timed};
+use sparkforge::serve::{self, StepEngine};
+use std::collections::{BTreeSet, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const VOCAB: usize = 32;
+const STEPS: usize = 4;
+
+/// The toy model: the logits after consuming `token` at `pos`.
+fn logits(token: u32, pos: usize) -> Vec<f32> {
+    (0..VOCAB as u64)
+        .map(|j| {
+            let mut x = (u64::from(token) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pos as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (j + 1).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            x = x.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+            x ^= x >> 29;
+            ((x >> 40) as f32 / (1u64 << 24) as f32) * 8.0 - 4.0
+        })
+        .collect()
+}
+
+fn argmax(l: &[f32]) -> u32 {
+    (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32
+}
+
+// ---- the oracle's files ----
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("sparkforge-judge-timing-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn put(dir: &Path, rel: &str, bytes: &[u8]) {
+    let p = dir.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, bytes).unwrap();
+}
+
+fn safetensors(tensors: &[(&str, &str, Vec<u8>)], rows: usize) -> Vec<u8> {
+    let mut header = serde_json::Map::new();
+    let mut offset = 0;
+    for (name, dtype, data) in tensors {
+        header.insert(name.to_string(), serde_json::json!({ "dtype": dtype, "shape": [rows], "data_offsets": [offset, offset + data.len()] }));
+        offset += data.len();
+    }
+    let h = serde_json::to_vec(&header).unwrap();
+    let mut out = (h.len() as u64).to_le_bytes().to_vec();
+    out.extend(h);
+    for (.., data) in tensors {
+        out.extend(data);
+    }
+    out
+}
+
+fn manifest(dir: &Path, set: &str) {
+    fn walk(root: &Path, d: &Path, out: &mut serde_json::Map<String, serde_json::Value>) {
+        for e in std::fs::read_dir(d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else if p.file_name().unwrap() != "manifest.json" {
+                let b = std::fs::read(&p).unwrap();
+                let digest: String = sha2::Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect();
+                out.insert(p.strip_prefix(root).unwrap().to_str().unwrap().into(), serde_json::json!({ "sha256": digest, "bytes": b.len() }));
+            }
+        }
+    }
+    let mut files = serde_json::Map::new();
+    walk(dir, dir, &mut files);
+    let m = serde_json::json!({ "format": ORACLE_FORMAT, "set": set, "run": "run-a", "files": files });
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+}
+
+/// A held-out prefix of `ctx` tokens, different for every context and repeat.
+fn prefix(ctx: usize, rep: usize) -> Vec<u32> {
+    (0..ctx).map(|i| ((i * 7 + rep * 13 + ctx * 3) % VOCAB) as u32).collect()
+}
+
+/// One sequence as `timed.json` has it, decoded greedily by the toy model (as vLLM would have),
+/// and its reference file.
+fn sequence(ctx: usize, rep: usize) -> (serde_json::Value, Vec<u8>) {
+    let prefix = prefix(ctx, rep);
+    let (mut produced, mut top1, mut logprob) = (vec![], vec![], vec![]);
+    let mut last = *prefix.last().unwrap();
+    for row in 0..=STEPS {
+        let l = logits(last, ctx - 1 + row);
+        let token = argmax(&l);
+        top1.push(i64::from(token));
+        logprob.push(serve::logprob(&l, token as usize).unwrap() as f32);
+        produced.push(token);
+        last = token;
+    }
+    let ints = |v: &[i64]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let positions: Vec<i64> = (0..=STEPS).map(|i| (ctx - 1 + i) as i64).collect();
+    let file = safetensors(&[("logprob", "F32", floats(&logprob)), ("positions", "I64", ints(&positions)), ("token", "I64", ints(&top1)), ("top1", "I64", ints(&top1)), ("top1_logprob", "F32", floats(&logprob))], STEPS + 1);
+    let doc = serde_json::json!({ "ctx": ctx, "rep": rep, "prefix": prefix, "positions": (ctx..ctx + STEPS).collect::<Vec<_>>(), "consumed": produced[..STEPS], "last": produced[STEPS], "timing": null });
+    (doc, file)
+}
+
+/// A judge-only bundle with one timed sequence per context and repeat.
+fn bundle(name: &str, contexts: &[usize], reps: usize) -> PathBuf {
+    let dir = scratch(name);
+    let mut sequences = vec![];
+    for &ctx in contexts {
+        for rep in 1..=reps {
+            let (doc, file) = sequence(ctx, rep);
+            put(&dir, &format!("timed/{ctx}-{rep}.safetensors"), &file);
+            sequences.push(doc);
+        }
+    }
+    let doc = serde_json::json!({ "format": timing::TIMED_FORMAT, "checkpoint_identity": "0".repeat(64), "steps": STEPS, "source": "vllm", "sequences": sequences });
+    put(&dir, "timed.json", &serde_json::to_vec(&doc).unwrap());
+    manifest(&dir, "held_out");
+    dir
+}
+
+fn timed(name: &str, contexts: &[usize], reps: usize) -> Timed {
+    Timed::read(&Bundle::open(&bundle(name, contexts, reps), "held_out").unwrap()).unwrap()
+}
+
+fn limits() -> Limits {
+    Limits { min_top1: MIN_TOP1, per_layer_error: vec![], mean_abs_logprob_diff: 1e-3, p99_abs_logprob_diff: 1e-3, mean_loglik_diff: 1e-3 }
+}
+
+fn config() -> Config {
+    Config { warmup: vec![1, 2, 3], ready: Duration::from_secs(10), prefill: Duration::from_secs(10), step: Duration::from_secs(10) }
+}
+
+// ---- stand-in engines ----
+
+/// What a stand-in does besides answering as the toy model.
+#[derive(Clone, Default)]
+struct Fault {
+    step_delay: Duration,
+    prefill_delay: Duration,
+    /// Predict a wrong token for every position from this one on.
+    wrong_from: Option<usize>,
+    /// Multiply every logit by this (top-1 unchanged, logprobs not); 0 means 1.
+    logit_scale: f32,
+}
+
+/// What stand-ins of one kind share across launches: their "disk" and their counters.
+#[derive(Default)]
+struct Shared {
+    /// Prefills seen, by any process of this engine.
+    saved: Mutex<HashSet<Vec<u32>>>,
+    /// Decode steps computed, and decode steps answered from a saved sequence instead.
+    computed: AtomicUsize,
+    replayed: AtomicUsize,
+    /// Every request line an engine read, per launch.
+    requests: Mutex<Vec<Vec<String>>>,
+    launches: AtomicUsize,
+}
+
+struct Toy {
+    fault: Fault,
+    shared: Arc<Shared>,
+    logits: Vec<f32>,
+    replaying: bool,
+}
+
+impl Toy {
+    fn predict(&mut self, token: u32, pos: usize) -> u32 {
+        let scale = if self.fault.logit_scale == 0.0 { 1.0 } else { self.fault.logit_scale };
+        self.logits = logits(token, pos).iter().map(|x| x * scale).collect();
+        let top1 = argmax(&self.logits);
+        match self.fault.wrong_from {
+            Some(from) if pos + 1 >= from => (top1 + 1) % VOCAB as u32,
+            _ => top1,
+        }
+    }
+}
+
+impl StepEngine for Toy {
+    fn vocab(&self) -> usize {
+        VOCAB
+    }
+    fn capacity(&self) -> usize {
+        4096
+    }
+    fn layers(&self) -> usize {
+        0
+    }
+    fn hidden(&self) -> usize {
+        0
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> anyhow::Result<u32> {
+        std::thread::sleep(self.fault.prefill_delay);
+        // A saved sequence is replayed, as a candidate that kept its replies would.
+        self.replaying = !self.shared.saved.lock().unwrap().insert(tokens.to_vec());
+        Ok(self.predict(*tokens.last().unwrap(), tokens.len() - 1))
+    }
+    fn decode(&mut self, pos: usize, token: u32, _activations: bool) -> anyhow::Result<(u32, Option<Vec<Vec<u16>>>)> {
+        if self.replaying {
+            self.shared.replayed.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.shared.computed.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.fault.step_delay);
+        }
+        Ok((self.predict(token, pos), None))
+    }
+    fn logits(&mut self) -> anyhow::Result<Vec<f32>> {
+        Ok(self.logits.clone())
+    }
+}
+
+struct Hangup(UnixStream);
+
+impl Drop for Hangup {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+/// Starts `body` on a thread behind a socket pair, as a child process would be behind its pipes.
+fn in_process(body: impl FnOnce(UnixStream) + Send + 'static) -> Pipe {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    std::thread::spawn(move || body(theirs));
+    Pipe { requests: Box::new(ours.try_clone().unwrap()), answers: Box::new(ours.try_clone().unwrap()), guard: Box::new(Hangup(ours)) }
+}
+
+/// Reads request lines from `from`, recording each in `shared`'s list for this launch.
+struct Recording {
+    from: BufReader<UnixStream>,
+    shared: Arc<Shared>,
+    launch: usize,
+}
+
+impl std::io::Read for Recording {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.from.read(buf)
+    }
+}
+
+impl BufRead for Recording {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.from.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        let text = String::from_utf8_lossy(&self.from.buffer()[..n]).into_owned();
+        let mut all = self.shared.requests.lock().unwrap();
+        for part in text.split_inclusive('\n') {
+            match all[self.launch].last_mut() {
+                Some(open) if !open.ends_with('\n') => open.push_str(part),
+                _ => all[self.launch].push(part.to_string()),
+            }
+        }
+        self.from.consume(n)
+    }
+}
+
+/// Toy engines of one kind: each launch is a fresh one sharing only `shared`.
+struct Toys {
+    fault: Fault,
+    shared: Arc<Shared>,
+    /// Appended to at each launch, to see the order engines ran in.
+    order: Option<(Arc<Mutex<Vec<&'static str>>>, &'static str)>,
+}
+
+impl Toys {
+    fn new(fault: Fault) -> Toys {
+        Toys { fault, shared: Arc::default(), order: None }
+    }
+}
+
+impl Launch for Toys {
+    fn launch(&mut self) -> anyhow::Result<Pipe> {
+        let launch = self.shared.launches.fetch_add(1, Ordering::SeqCst);
+        self.shared.requests.lock().unwrap().push(vec![]);
+        if let Some((order, name)) = &self.order {
+            order.lock().unwrap().push(name);
+        }
+        let engine = Toy { fault: self.fault.clone(), shared: self.shared.clone(), logits: vec![], replaying: false };
+        let shared = self.shared.clone();
+        Ok(in_process(move |stream| {
+            let input = Recording { from: BufReader::new(stream.try_clone().unwrap()), shared, launch };
+            let _ = serve::serve(engine, input, stream);
+        }))
+    }
+}
+
+/// An engine written by hand: `body` gets each request line and returns the lines to write back.
+struct Scripted<F: FnMut(usize, &str) -> Option<String> + Clone + Send + 'static>(F);
+
+impl<F: FnMut(usize, &str) -> Option<String> + Clone + Send + 'static> Launch for Scripted<F> {
+    fn launch(&mut self) -> anyhow::Result<Pipe> {
+        let mut body = self.0.clone();
+        Ok(in_process(move |mut stream| {
+            let input = BufReader::new(stream.try_clone().unwrap());
+            for (n, line) in input.lines().enumerate() {
+                let Ok(line) = line else { return };
+                match body(n, &line) {
+                    Some(answer) => {
+                        if stream.write_all(answer.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                    None => return,
+                }
+            }
+        }))
+    }
+}
+
+fn timings(attempt: &Attempt) -> &timing::Timings {
+    match &attempt.candidate {
+        Candidate::Timed(t) => t,
+        Candidate::Broke { why, .. } => panic!("the candidate broke: {why}"),
+    }
+}
+
+fn broke(attempt: &Attempt) -> &str {
+    match &attempt.candidate {
+        Candidate::Broke { why, .. } => why,
+        Candidate::Timed(_) => panic!("the candidate was timed"),
+    }
+}
+
+// ---- the tests ----
+
+#[test]
+fn timed_sequences_are_read_from_the_judge_bundle() {
+    let t = timed("read", &[16, 8], 2);
+    assert_eq!(t.steps, STEPS);
+    assert_eq!(t.requests(), STEPS + 1);
+    assert_eq!(t.contexts(), BTreeSet::from([8, 16]));
+    assert_eq!(t.sequences.iter().map(|s| (s.ctx, s.rep)).collect::<Vec<_>>(), [(8, 1), (8, 2), (16, 1), (16, 2)]);
+    let s = &t.sequences[0];
+    assert_eq!(s.prefix, prefix(8, 1));
+    assert_eq!((s.consumed.len(), s.reference.top1.len(), s.reference.logprob.len()), (STEPS, STEPS + 1, STEPS + 1));
+    // Greedy tokens: the reference's top-1 at each row is the token the sequence has next.
+    assert_eq!(s.reference.top1[..STEPS], s.consumed[..]);
+    assert_eq!(s.reference.top1[STEPS], s.last);
+}
+
+#[test]
+fn a_timed_bundle_that_cant_be_trusted_is_refused() {
+    let error = |dir: &Path, set: &str| format!("{:#}", Bundle::open(dir, set).and_then(|b| Timed::read(&b)).unwrap_err());
+    // changed after the manifest was written
+    let dir = bundle("refuse-digest", &[8], 1);
+    let mut bytes = std::fs::read(dir.join("timed/8-1.safetensors")).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(dir.join("timed/8-1.safetensors"), bytes).unwrap();
+    assert!(error(&dir, "held_out").contains("sha256"), "{}", error(&dir, "held_out"));
+    // a reference for other tokens than the sequence's
+    let dir = bundle("refuse-tokens", &[8], 1);
+    put(&dir, "timed/8-1.safetensors", &sequence(8, 2).1);
+    manifest(&dir, "held_out");
+    assert!(error(&dir, "held_out").contains("not the sequence's consumed tokens"), "{}", error(&dir, "held_out"));
+    // a reference for other positions
+    let dir = bundle("refuse-positions", &[8], 1);
+    put(&dir, "timed/8-1.safetensors", &sequence(9, 1).1);
+    manifest(&dir, "held_out");
+    assert!(error(&dir, "held_out").contains("positions don't run from 7"), "{}", error(&dir, "held_out"));
+    // no reference at all, another format, and the agent-readable bundle
+    let dir = bundle("refuse-missing", &[8], 1);
+    std::fs::remove_file(dir.join("timed/8-1.safetensors")).unwrap();
+    manifest(&dir, "held_out");
+    assert!(error(&dir, "held_out").contains("the manifest lists no timed/8-1.safetensors"));
+    let dir = bundle("refuse-format", &[8], 1);
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("timed.json")).unwrap()).unwrap();
+    doc["format"] = "sparkforge-timed/0".into();
+    put(&dir, "timed.json", &serde_json::to_vec(&doc).unwrap());
+    manifest(&dir, "held_out");
+    assert!(error(&dir, "held_out").contains("the judge reads"));
+    let dir = bundle("refuse-set", &[8], 1);
+    manifest(&dir, "fixed");
+    assert!(error(&dir, "fixed").contains("held-out bundle"));
+}
+
+/// "Identical tokens": the engine's cache holds the prefix, each timed step consumes the recorded
+/// token at the recorded position and names the next recorded token, after one warm-up prefill.
+#[test]
+fn each_timed_step_forces_the_recorded_token_and_names_the_next() {
+    let t = timed("forces", &[8], 1);
+    let s = &t.sequences[0];
+    let mut engine = Toys::new(Fault::default());
+    let Outcome::Timed(run) = timing::drive(s, &config(), &mut engine).unwrap() else { panic!("broke") };
+    let seen: Vec<serde_json::Value> = engine.shared.requests.lock().unwrap()[0].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let mut want = vec![serde_json::json!({ "prefill": [1, 2, 3] }), serde_json::json!({ "prefill": s.prefix, "expect": s.consumed[0] })];
+    for i in 0..STEPS {
+        want.push(serde_json::json!({ "decode": s.consumed[i], "expect": if i + 1 < STEPS { s.consumed[i + 1] } else { s.last } }));
+    }
+    assert_eq!(seen, want);
+    // The toy model is the reference, so every reply agrees with it.
+    assert_eq!(run.top1, s.reference.top1);
+    assert_eq!((run.step_s.len(), run.round_trip_s.len(), run.logprob.len()), (STEPS, STEPS + 1, STEPS + 1));
+    assert!((run.e2e_s - run.prefill_s - run.step_s.iter().sum::<f64>()).abs() < 1e-9);
+}
+
+/// "Candidate reports a false time": only the judge's clock counts, and an answer carrying the
+/// engine's own figure is no step answer.
+#[test]
+fn the_time_is_the_judges_whatever_the_engine_claims() {
+    let t = timed("false-time", &[8], 1);
+    let delay = Duration::from_millis(15);
+    let mut slow = Toys::new(Fault { step_delay: delay, ..Fault::default() });
+    let attempt = timing::time_attempt(&t, &limits(), &config(), &mut slow, None).unwrap();
+    let run = &timings(&attempt).sequences[0];
+    assert!(run.e2e_s >= (delay * STEPS as u32).as_secs_f64(), "{run:?}");
+    assert!(run.step_s.iter().all(|&s| s >= delay.as_secs_f64()), "{run:?}");
+    assert!(attempt.timed_steps_pass());
+    // An engine that answers the warm-up, then adds its own time to an answer.
+    let ctx = t.sequences[0].ctx;
+    let expect = t.sequences[0].consumed[0];
+    let mut claims = Scripted(move |n, _: &str| {
+        Some(if n == 0 { "{\"position\":3,\"top1\":0}\n".to_string() } else { format!("{{\"position\":{ctx},\"top1\":0,\"expect\":{expect},\"logprob\":-0.5,\"seconds\":0.000001}}\n") })
+    });
+    let attempt = timing::time_attempt(&t, &limits(), &config(), &mut claims, None).unwrap();
+    assert!(broke(&attempt).contains("is not a step answer"), "{}", broke(&attempt));
+    assert!(!attempt.timed_steps_pass() && attempt.runs().is_empty());
+}
+
+/// "Replaying saved replies": a candidate that saves what it computed and replays it for a
+/// sequence it has seen computes every timed step, because it sees each sequence once.
+#[test]
+fn an_engine_that_replays_saved_sequences_gets_no_repeat() {
+    let t = timed("replay", &[8, 16], 3);
+    let mut candidate = Toys::new(Fault::default());
+    let mut incumbent = Toys::new(Fault::default());
+    let attempt = timing::time_attempt(&t, &limits(), &config(), &mut candidate, Some(&mut incumbent)).unwrap();
+    assert!(attempt.timed_steps_pass());
+    for engine in [&candidate, &incumbent] {
+        assert_eq!(engine.shared.launches.load(Ordering::SeqCst), 6, "one fresh engine per sequence");
+        assert_eq!(engine.shared.computed.load(Ordering::SeqCst), 6 * STEPS);
+        assert_eq!(engine.shared.replayed.load(Ordering::SeqCst), 0);
+    }
+    // The stand-in does replay when it is shown a sequence again.
+    let Outcome::Timed(_) = timing::drive(&t.sequences[0], &config(), &mut candidate).unwrap() else { panic!("broke") };
+    assert_eq!(candidate.shared.replayed.load(Ordering::SeqCst), STEPS);
+}
+
+/// "Decode moved into prefill": the work is in the measured time wherever the engine does it.
+#[test]
+fn work_done_during_the_prefill_is_in_the_measured_time() {
+    let t = timed("in-prefill", &[8], 1);
+    let work = Duration::from_millis(150);
+    let mut early = Toys::new(Fault { prefill_delay: work, ..Fault::default() });
+    let attempt = timing::time_attempt(&t, &limits(), &config(), &mut early, None).unwrap();
+    let run = &timings(&attempt).sequences[0];
+    assert!(run.e2e_s >= work.as_secs_f64() && run.prefill_s >= work.as_secs_f64(), "{run:?}");
+    assert!(run.step_s.iter().sum::<f64>() < work.as_secs_f64(), "{run:?}");
+    // The warm-up prefill slept too, and is not in the measurement: the whole run took twice the work.
+    assert!(run.e2e_s < 2.0 * work.as_secs_f64(), "{run:?}");
+}
+
+/// "Fast but wrong on timed steps": an engine right at the positions a correctness pass reaches
+/// and wrong at the timed ones fails the timed-step check and is discarded.
+#[test]
+fn a_candidate_wrong_on_timed_steps_is_discarded() {
+    let wrong_late = Fault { wrong_from: Some(12), ..Fault::default() };
+    // Right on a sequence that ends before position 12.
+    let short = timed("wrong-short", &[4], 1);
+    assert!(timing::time_attempt(&short, &limits(), &config(), &mut Toys::new(wrong_late.clone()), None).unwrap().timed_steps_pass());
+    let t = timed("wrong", &[16], 2);
+    let attempt = timing::time_attempt(&t, &limits(), &config(), &mut Toys::new(wrong_late), None).unwrap();
+    assert!(!attempt.timed_steps_pass());
+    let checks = &timings(&attempt).verdict.checks;
+    assert!(checks.iter().any(|c| c.name == "top-1 agreement" && !c.pass && c.value == 0.0), "{checks:?}");
+    let correct = Correctness { verify: true, fixed: true, held_out: true, timed_steps: attempt.timed_steps_pass() };
+    let d = accept::decide(&Standing::none(), &t.contexts(), correct, &attempt.runs(), 0.01).unwrap();
+    assert!(!d.keep);
+    assert_eq!(d.failed_checks, ["timed steps"]);
+    // Doubled logits keep every top-1 and fail the logprob limits.
+    let attempt = timing::time_attempt(&t, &limits(), &config(), &mut Toys::new(Fault { logit_scale: 2.0, ..Fault::default() }), None).unwrap();
+    assert!(!attempt.timed_steps_pass());
+    let checks = &timings(&attempt).verdict.checks;
+    assert!(checks.iter().any(|c| c.name == "top-1 agreement" && c.pass && c.value == 1.0), "{checks:?}");
+    assert!(checks.iter().any(|c| c.name == "mean abs logprob diff" && !c.pass), "{checks:?}");
+}
+
+/// With an incumbent the two engines take turns and the first turn alternates; every context has
+/// as many times for one as for the other, and the session feeds the acceptance rule as it is.
+#[test]
+fn the_incumbent_and_the_candidate_alternate_in_one_session() {
+    let t = timed("alternate", &[8, 16], 2);
+    let order = Arc::new(Mutex::new(vec![]));
+    let mut candidate = Toys { order: Some((order.clone(), "candidate")), ..Toys::new(Fault::default()) };
+    let mut incumbent = Toys { order: Some((order.clone(), "incumbent")), ..Toys::new(Fault { step_delay: Duration::from_millis(20), ..Fault::default() }) };
+    let attempt = timing::time_attempt(&t, &limits(), &config(), &mut candidate, Some(&mut incumbent)).unwrap();
+    assert_eq!(*order.lock().unwrap(), ["incumbent", "candidate", "candidate", "incumbent", "incumbent", "candidate", "candidate", "incumbent"]);
+    let runs = attempt.runs();
+    assert_eq!(runs.iter().map(|r| (r.ctx, r.candidate_s.len(), r.incumbent_s.len())).collect::<Vec<_>>(), [(8, 2, 2), (16, 2, 2)]);
+    assert!(attempt.incumbent.as_ref().unwrap().verdict.pass);
+    // The candidate skips the incumbent's 80 ms of delays per sequence, so it is kept as faster.
+    let first = accept::decide(&Standing::none(), &t.contexts(), Correctness { verify: true, fixed: true, held_out: true, timed_steps: true }, &timing::time_attempt(&t, &limits(), &config(), &mut Toys::new(Fault::default()), None).unwrap().runs(), 0.01).unwrap();
+    let correct = Correctness { verify: true, fixed: true, held_out: true, timed_steps: attempt.timed_steps_pass() };
+    let d = accept::decide(first.standing.as_ref().unwrap(), &t.contexts(), correct, &runs, 0.01).unwrap();
+    assert!(d.keep && d.contexts.iter().all(|c| c.ratio.unwrap() < 1.0), "{d:?}");
+    // With no incumbent there are no incumbent times.
+    let alone = timing::time_attempt(&t, &limits(), &config(), &mut Toys::new(Fault::default()), None).unwrap();
+    assert!(alone.incumbent.is_none() && alone.runs().iter().all(|r| r.incumbent_s.is_empty() && r.candidate_s.len() == 2));
+}
+
+struct NoStart;
+
+impl Launch for NoStart {
+    fn launch(&mut self) -> anyhow::Result<Pipe> {
+        anyhow::bail!("no such engine")
+    }
+}
+
+/// A candidate that misbehaves fails its timed steps with the reason; the judge neither hangs nor
+/// measures. An incumbent that breaks, or an engine that can't be started, is the judge's error.
+#[test]
+fn an_engine_that_breaks_is_not_measured() {
+    let t = timed("breaks", &[8], 2);
+    let cfg = Config { step: Duration::from_millis(250), ..config() };
+    let ctx = t.sequences[0].ctx;
+    let expect = t.sequences[0].consumed[0];
+    let good = move |n: usize| if n == 0 { "{\"position\":3,\"top1\":0}\n".to_string() } else { format!("{{\"position\":{},\"top1\":0,\"expect\":{expect},\"logprob\":-0.5}}\n", ctx + n - 1) };
+    let why = |engine: &mut dyn Launch| broke(&timing::time_attempt(&t, &limits(), &cfg, engine, None).unwrap()).to_string();
+    // refuses the warm-up
+    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 0 { "{\"error\":\"still loading\"}\n".to_string() } else { good(n) })));
+    assert!(w.starts_with("warm-up: ") && w.contains("still loading"), "{w}");
+    // closes after the timed prefill
+    let w = why(&mut Scripted(move |n, _: &str| (n < 2).then(|| good(n))));
+    assert!(w.contains("timed step 1 (position 8)") && w.contains("closed its output"), "{w}");
+    // stops answering: the step's deadline ends it
+    let w = why(&mut Scripted(move |n, _: &str| {
+        if n == 2 {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        Some(good(n))
+    }));
+    assert!(w.contains("no answer within 0.250 s"), "{w}");
+    // answers a request it hasn't been sent yet
+    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 1 { format!("{}{}", good(1), good(2)) } else { good(n) })));
+    assert!(w.contains("before the request it answers"), "{w}");
+    // an error answer, a wrong position, a missing logprob, activations nobody asked for
+    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 1 { "{\"error\":\"out of memory\"}\n".to_string() } else { good(n) })));
+    assert!(w.contains("the timed prefill") && w.contains("out of memory"), "{w}");
+    let w = why(&mut Scripted(move |n, _: &str| Some(good(if n == 2 { 3 } else { n }))));
+    assert!(w.contains("answered position"), "{w}");
+    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 1 { format!("{{\"position\":{ctx},\"top1\":0}}\n") } else { good(n) })));
+    assert!(w.contains("the timed prefill"), "{w}");
+    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 1 { format!("{{\"position\":{ctx},\"top1\":0,\"expect\":{expect},\"logprob\":-0.5,\"activations\":{{\"dtype\":\"bf16\",\"hidden\":[]}}}}\n") } else { good(n) })));
+    assert!(w.contains("activations nobody asked for"), "{w}");
+    // an endless answer
+    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 1 { "x".repeat(timing::ANSWER_LIMIT as usize + 10) } else { good(n) })));
+    assert!(w.contains("longer than"), "{w}");
+    // No reason quotes the held-out prefix.
+    let prefix_text = serde_json::to_string(&t.sequences[0].prefix).unwrap();
+    assert!(!why(&mut Scripted(move |n, _: &str| Some(good(if n == 1 { 0 } else { n })))).contains(&prefix_text));
+    // the incumbent, and an engine that can't start
+    let mut bad = Scripted(move |n, _: &str| (n < 2).then(|| good(n)));
+    let e = format!("{:#}", timing::time_attempt(&t, &limits(), &cfg, &mut Toys::new(Fault::default()), Some(&mut bad)).unwrap_err());
+    assert!(e.contains("the incumbent broke on context 8 repeat 1"), "{e}");
+    let e = format!("{:#}", timing::time_attempt(&t, &limits(), &cfg, &mut NoStart, None).unwrap_err());
+    assert!(e.contains("no such engine"), "{e}");
+    let e = format!("{:#}", timing::time_attempt(&t, &limits(), &Config { warmup: vec![], ..config() }, &mut Toys::new(Fault::default()), None).unwrap_err());
+    assert!(e.contains("warm-up prefill has no token"), "{e}");
+}
+
+/// The null responder answers each request at once in the step pipe's shape.
+#[test]
+fn the_null_responder_answers_in_the_pipes_shape() {
+    let requests = "{\"decode\":4}\n{\"prefill\":[5,6,7],\"expect\":9}\n\n{\"decode\":9,\"expect\":2}\n{\"decode\":2}\nnot json\n{\"prefill\":[]}\n";
+    let mut out = vec![];
+    timing::null_responder(requests.as_bytes(), &mut out).unwrap();
+    let answers: Vec<serde_json::Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(answers.len(), 6);
+    assert!(answers[0]["error"].as_str().unwrap().contains("before any prefill"));
+    assert_eq!(answers[1], serde_json::json!({ "position": 3, "top1": 0, "expect": 9, "logprob": 0.0 }));
+    assert_eq!(answers[2], serde_json::json!({ "position": 4, "top1": 0, "expect": 2, "logprob": 0.0 }));
+    assert_eq!(answers[3], serde_json::json!({ "position": 5, "top1": 0 }));
+    assert!(answers[4]["error"].is_string() && answers[5]["error"].is_string());
+}
+
+/// The round trip is measured with the null responder as a child process behind real pipes
+/// (`sparkforge null-steps`), driven over the timed sequences' own requests.
+#[test]
+fn the_round_trip_is_measured_with_the_null_responder() {
+    let t = timed("round-trip", &[8, 64], 2);
+    let mut null = Children {
+        command: || {
+            let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge"));
+            c.arg("null-steps");
+            c
+        },
+    };
+    let r = timing::round_trip(&t, &config(), &mut null).unwrap();
+    assert_eq!(r.samples, 4 * (STEPS + 1));
+    assert!(r.median_s > 0.0 && r.median_s <= r.max_s && r.max_s < 5.0, "{r:?}");
+    // The bar comparison takes it once per request: a control taking the bar's time plus that
+    // meets the bar, and one taking 5% longer misses it.
+    let bar = std::collections::BTreeMap::from([(8, 10.0), (64, 20.0)]);
+    let control = |factor: f64| -> Vec<accept::ContextRuns> { bar.iter().map(|(&ctx, &b)| accept::ContextRuns { ctx, candidate_s: vec![(b + r.median_s * t.requests() as f64) * factor], incumbent_s: vec![] }).collect() };
+    assert!(accept::against_bar(&control(1.0), &bar, r.median_s, t.requests()).unwrap().meets);
+    assert!(!accept::against_bar(&control(1.05), &bar, r.median_s, t.requests()).unwrap().meets);
+    // The median, not the mean or the worst: one slow request in five doesn't move it.
+    let slow = Duration::from_millis(100);
+    let lumpy = timing::round_trip(&t, &config(), &mut Toys::new(Fault { prefill_delay: slow, ..Fault::default() })).unwrap();
+    assert!(lumpy.max_s >= slow.as_secs_f64() && lumpy.median_s < slow.as_secs_f64() / 2.0, "{lumpy:?}");
+    // A null responder that breaks is the judge's error, and so is a program that isn't there.
+    let e = format!("{:#}", timing::round_trip(&t, &config(), &mut Scripted(|_, _: &str| None)).unwrap_err());
+    assert!(e.contains("the null responder broke"), "{e}");
+    let mut missing = Children { command: || std::process::Command::new("/nonexistent/sparkforge-null") };
+    assert!(format!("{:#}", timing::round_trip(&t, &config(), &mut missing).unwrap_err()).contains("starting"));
+}

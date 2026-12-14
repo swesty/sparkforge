@@ -30,10 +30,12 @@
 //! median(candidate) <= bar + round_trip * requests
 //! ```
 //!
-//! A null responder can't take longer per request than an engine answering through the same pipe,
-//! so round trips that add up to the candidate's whole time or more are a calibration that says
-//! nothing; the candidate then gets no allowance and is compared with the bar as measured. Meeting
-//! the bar ends a run; it has no part in whether a candidate is kept.
+//! A candidate at or under the bar itself meets it whatever the round trip. For one over the bar
+//! the verdict rests on the allowance, and a null responder can't take longer per request than an
+//! engine answering through the same pipe: round trips that add up to that candidate's whole time
+//! or more are a calibration that says nothing, which is an `Err` (measure the round trip again),
+//! never a verdict. So under one calibration a slower candidate never meets a bar a faster one
+//! misses. Meeting the bar ends a run; it has no part in whether a candidate is kept.
 //!
 //! Both comparisons allow [`ROUNDING`] on top, so a candidate exactly at a limit isn't discarded
 //! by the last bit of a product of ratios.
@@ -54,6 +56,13 @@ pub const ROUNDING: f64 = 1e-9;
 /// Whether `value` is at most `limit`, allowing [`ROUNDING`].
 fn at_most(value: f64, limit: f64) -> bool {
     value <= limit * (1.0 + ROUNDING)
+}
+
+/// Whether a standing read back from a record could have been kept under `limit`: [`at_most`] with
+/// the slack twice, since a figure kept exactly at its padded limit can come back from JSON one
+/// unit in the last place higher.
+fn was_at_most(value: f64, limit: f64) -> bool {
+    at_most(value, limit * (1.0 + ROUNDING))
 }
 
 /// What the judge's checks found for a candidate. Each is `true` only when the check ran and
@@ -127,7 +136,7 @@ impl Standing {
             ensure!(positive(r.incumbent) && positive(r.best), "the standing at context {ctx} has relative times {} and {}, which aren't positive finite numbers", r.incumbent, r.best);
             ensure!(r.best <= r.incumbent, "the standing at context {ctx} has a best relative time {} above its incumbent's {}", r.best, r.incumbent);
             ensure!(r.best <= 1.0, "the standing at context {ctx} has a best relative time {}, above the first kept engine's 1", r.best);
-            ensure!(at_most(r.incumbent, r.best * 2.0), "the standing at context {ctx} has an incumbent at {} of a best of {}, further behind than any tolerance keeps", r.incumbent, r.best);
+            ensure!(was_at_most(r.incumbent, r.best * 2.0), "the standing at context {ctx} has an incumbent at {} of a best of {}, further behind than any tolerance keeps", r.incumbent, r.best);
         }
         Ok(Standing { contexts })
     }
@@ -212,7 +221,7 @@ fn positive(x: f64) -> bool {
 }
 
 /// The median of `values`: the middle one, or the mean of the middle two. `values` is not empty.
-fn median(values: &[f64]) -> f64 {
+pub(crate) fn median(values: &[f64]) -> f64 {
     let mut v = values.to_vec();
     v.sort_by(f64::total_cmp);
     let mid = v.len() / 2;
@@ -256,7 +265,7 @@ pub fn decide(standing: &Standing, bench: &BTreeSet<usize>, correct: Correctness
         ensure!(&known == bench, "the standing's contexts {known:?} are not the run's bench contexts {bench:?}");
         for (ctx, r) in &standing.contexts {
             ensure!(
-                at_most(r.incumbent, r.best * (1.0 + tolerance)),
+                was_at_most(r.incumbent, r.best * (1.0 + tolerance)),
                 "the standing at context {ctx} has an incumbent at {} of a best of {}, which a tolerance of {tolerance} never keeps",
                 r.incumbent,
                 r.best
@@ -318,12 +327,11 @@ pub struct BarContext {
     pub candidate_s: f64,
     /// The bar's end-to-end time.
     pub bar_s: f64,
-    /// The most the candidate may take: `bar_s` plus one round trip per request, or `bar_s` alone
-    /// when `adjusted_s` is `None`.
+    /// `bar_s` plus one round trip per request: the most the candidate may take.
     pub allowed_s: f64,
     /// `candidate_s` less one round trip per request, for the report. `None` when the round trips
-    /// add up to the whole measurement or more: the null responder was then slower per request
-    /// than this engine, the calibration says nothing, and no allowance is given.
+    /// add up to the whole measurement or more, which only a candidate at or under the bar itself
+    /// can have (for a slower one that calibration is an error).
     pub adjusted_s: Option<f64>,
     pub meets: bool,
 }
@@ -357,8 +365,17 @@ pub fn against_bar(runs: &[ContextRuns], bar_s: &BTreeMap<usize, f64>, round_tri
         let bar = *bar_s.get(&r.ctx).context("a timed context the bar lacks")?;
         ensure!(positive(bar), "the speed bar at context {} is {bar} s, which isn't a positive finite number", r.ctx);
         let adjusted_s = (pipe_s < candidate_s).then(|| candidate_s - pipe_s);
-        let allowed_s = if adjusted_s.is_some() { bar + pipe_s } else { bar };
-        contexts.push(BarContext { ctx: r.ctx, candidate_s, bar_s: bar, allowed_s, adjusted_s, meets: at_most(candidate_s, allowed_s) });
+        let allowed_s = bar + pipe_s;
+        // Under the bar itself the candidate meets it and the round trip decides nothing.
+        let meets = at_most(candidate_s, bar) || {
+            ensure!(
+                adjusted_s.is_some(),
+                "the null round trip of {round_trip_s} s over {requests} requests is {pipe_s} s, the candidate's whole {candidate_s} s at context {} or more, so it can't be the pipe's share of a time over the bar of {bar} s; measure the round trip again",
+                r.ctx
+            );
+            at_most(candidate_s, allowed_s)
+        };
+        contexts.push(BarContext { ctx: r.ctx, candidate_s, bar_s: bar, allowed_s, adjusted_s, meets });
     }
     contexts.sort_by_key(|c| c.ctx);
     Ok(BarVerdict { meets: contexts.iter().all(|c| c.meets), round_trip_s, requests, contexts })

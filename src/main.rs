@@ -210,6 +210,10 @@ enum Cmd {
         #[arg(long)]
         capacity: Option<usize>,
     },
+    /// The onboarding judge's null responder: answer each step-pipe request on stdin at once,
+    /// computing nothing, so the judge can time the pipe itself (`sparkforge::judge::timing`).
+    #[command(hide = true)]
+    NullSteps,
 }
 
 /// Decode steps timed at each `--bench-ctx` length, after 2 warm-up steps, each from a cleared cache.
@@ -785,6 +789,7 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Cmd::NullSteps => sparkforge::judge::timing::null_responder(std::io::stdin().lock(), std::io::stdout().lock())?,
         Cmd::Plan { c, json } => {
             let p = build(&c)?;
             if json { println!("{}", serde_json::to_string_pretty(&p)?) } else { print_plan(&p) }
