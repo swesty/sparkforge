@@ -464,7 +464,7 @@ fn the_metrics_reproduce_floor_py_on_a_hand_built_case() {
     // SHA-773-gate/floor_py_hand_case.py, run against the harness's floor.py with numpy 2.5.5.
     let want = Floor {
         per_layer_error: vec![0.004500001668930054, 0.004500001668930054],
-        per_layer_rel_rms: vec![0.004320497061949979, 0.004512601233078835],
+        per_layer_rel_rms: vec![0.0041842843401673, 0.0044645427238296665],
         top1_agreement: 0.8888888888888888,
         mean_abs_logprob_diff: 0.24917611539383566,
         p99_abs_logprob_diff: 0.4286428904542975,
@@ -1086,4 +1086,30 @@ fn a_held_out_prompt_longer_than_every_fixed_prompt_is_refused() {
     // As long as the longest fixed prompt is fine.
     let held = held_out_bundle("longer-held-ok", &[vec![1, 4, 4, 4], vec![1, 5, 5, 5, 5, 5]], "run-a");
     assert!(gate_with(Fault::default(), &fixed, Some(&held)).unwrap().pass);
+}
+
+#[test]
+fn the_relative_rms_weighs_prompts_by_their_reference_not_their_worst() {
+    // floor.py's test of the same name: prompt a has reference norm^2 25 and error 0.06, prompt b
+    // norm^2 1 and error 0.1. Over both: sqrt(0.10 / 26), neither the worst prompt (0.1) nor the
+    // mean of the two ratios (0.08). The largest-element error stays the worst prompt's.
+    let prompt = |sums: (f64, f64), max_err: f64| gate::PromptResult {
+        per_layer_error: vec![max_err],
+        per_layer_sums: vec![sums],
+        activation_positions: 1,
+        top1_match: vec![true],
+        abs_logprob_diff: vec![0.0],
+        final_logits_finite: true,
+        loglik_ref: 0.0,
+        loglik_other: 0.0,
+    };
+    let m = gate::pool(&[prompt((0.09, 25.0), 0.075), prompt((0.01, 1.0), 0.1)]).unwrap();
+    assert!((m.per_layer_rel_rms[0] - (0.10f64 / 26.0).sqrt()).abs() < 1e-15, "{m:?}");
+    assert_eq!(m.per_layer_error, vec![0.1]);
+    // A NaN in one prompt makes the pooled value NaN, which fails, instead of being outweighed.
+    let m = gate::pool(&[prompt((f64::NAN, 1.0), 0.0), prompt((0.0, 1e6), 0.0)]).unwrap();
+    assert!(m.per_layer_rel_rms[0].is_nan());
+    // An all-zero reference gives the norm of the difference.
+    let m = gate::pool(&[prompt((0.25, 0.0), 0.5)]).unwrap();
+    assert_eq!(m.per_layer_rel_rms, vec![0.5]);
 }

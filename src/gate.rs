@@ -14,10 +14,13 @@
 //! The metrics are the floor's (`floor.py`, add-inference-engine task 2.3), one implementation of
 //! each here:
 //! - **per-layer error**: the relative RMS `‖other - ref‖₂ / ‖ref‖₂` over a layer boundary's
-//!   positions, the worst prompt counting. The largest element's error, `max|other - ref| /
-//!   max|ref|`, is reported beside it for information only: on bf16 activations it moves in whole
-//!   steps of the largest element, so one rounding flip can put a correct engine over a limit that
-//!   is itself one step;
+//!   positions in every prompt of the set together (squared differences summed over prompts, over
+//!   squared reference values summed). The largest element's error, `max|other - ref| / max|ref|`
+//!   (worst prompt), is reported beside it for information only: on bf16 activations it moves in
+//!   whole steps of the largest element, so one rounding flip can put a correct engine over a limit
+//!   that is itself one step. The set is pooled, not its worst prompt taken, because one prompt's
+//!   error depends on its content, so a worst-prompt limit is set by the hardest prompt of the
+//!   fixed set and a correct engine on other prompts can exceed it;
 //! - **top-1 agreement**: the fraction of positions whose greedy token matches the reference's;
 //! - **mean and p99 absolute logprob difference** of each next token (row t predicts token t + 1),
 //!   the p99 interpolated linearly as numpy's default;
@@ -115,7 +118,9 @@ pub struct Dump {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PromptResult {
     pub per_layer_error: Vec<f64>,
-    pub per_layer_rel_rms: Vec<f64>,
+    /// Per layer boundary: (sum of squared differences, sum of squared reference values), which
+    /// [`pool`] adds up over prompts into the relative RMS.
+    pub per_layer_sums: Vec<(f64, f64)>,
     /// Positions the per-layer comparison covered.
     pub activation_positions: usize,
     pub top1_match: Vec<bool>,
@@ -277,7 +282,7 @@ pub fn compare(dump: &Dump, other: &Run) -> Result<PromptResult> {
     if let Some((t, &tok)) = other.top1.iter().enumerate().find(|(_, &tok)| tok as usize >= dump.vocab) {
         bail!("the engine's top-1 token {tok} at position {t} is past the reference vocabulary of {}", dump.vocab);
     }
-    let (mut per_layer_error, mut per_layer_rel_rms) = (vec![], vec![]);
+    let (mut per_layer_error, mut per_layer_sums) = (vec![], vec![]);
     if !other.hidden.is_empty() {
         ensure!(other.hidden.len() == r.hidden.len(), "the engine gave {} layer boundaries, the reference has {}", other.hidden.len(), r.hidden.len());
         ensure!(other.width == r.width, "the engine's activations are {} wide, the reference's {}", other.width, r.width);
@@ -297,7 +302,7 @@ pub fn compare(dump: &Dump, other: &Run) -> Result<PromptResult> {
                 }
             }
             per_layer_error.push(if scale > 0.0 { diff / scale } else { diff });
-            per_layer_rel_rms.push(if r2 > 0.0 { (d2 / r2).sqrt() } else { d2.sqrt() });
+            per_layer_sums.push((d2, r2));
         }
     }
     let top1_match = other.top1.iter().zip(&r.top1).map(|(a, b)| a == b).collect();
@@ -305,19 +310,26 @@ pub fn compare(dump: &Dump, other: &Run) -> Result<PromptResult> {
     let other_lp: Vec<f64> = other.logprob.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
     let abs_logprob_diff = other_lp.iter().zip(&ref_lp).map(|(a, b)| (a - b).abs()).collect();
     let activation_positions = if other.hidden.is_empty() { 0 } else { other.positions.len() };
-    Ok(PromptResult { per_layer_error, per_layer_rel_rms, activation_positions, top1_match, abs_logprob_diff, final_logits_finite: other.final_logits_finite, loglik_ref: mean(&ref_lp), loglik_other: mean(&other_lp) })
+    Ok(PromptResult { per_layer_error, per_layer_sums, activation_positions, top1_match, abs_logprob_diff, final_logits_finite: other.final_logits_finite, loglik_ref: mean(&ref_lp), loglik_other: mean(&other_lp) })
 }
 
-/// Pools prompts as `floor.floor` does: the worst prompt's per-layer error, top-1 agreement and
-/// logprob differences over every position, and the difference of the mean log-likelihoods.
+/// Pools prompts as `floor.floor` does: each layer's relative RMS over every prompt's positions, the
+/// worst prompt's largest-element error (information), top-1 agreement and logprob differences over
+/// every position, and the difference of the mean log-likelihoods.
 pub fn pool(results: &[PromptResult]) -> Result<Metrics> {
     ensure!(!results.is_empty(), "no prompts to pool");
     let layers = results[0].per_layer_error.len();
-    ensure!(results.iter().all(|r| r.per_layer_error.len() == layers), "prompts were compared over different numbers of layer boundaries");
+    ensure!(results.iter().all(|r| r.per_layer_error.len() == layers && r.per_layer_sums.len() == layers), "prompts were compared over different numbers of layer boundaries");
     // A NaN in one prompt stays NaN, so it can't hide behind another prompt's value.
     let worst = |f: &dyn Fn(&PromptResult) -> f64| results.iter().map(f).fold(0.0f64, nan_max);
     let per_layer_error = (0..layers).map(|i| worst(&|r| r.per_layer_error[i])).collect();
-    let per_layer_rel_rms = (0..layers).map(|i| worst(&|r| r.per_layer_rel_rms[i])).collect();
+    // Summed in prompt order, as `floor.pooled_rel_rms` does; a NaN in any prompt stays NaN.
+    let per_layer_rel_rms = (0..layers)
+        .map(|i| {
+            let (d2, r2) = results.iter().fold((0.0f64, 0.0f64), |(d, r), p| (d + p.per_layer_sums[i].0, r + p.per_layer_sums[i].1));
+            if r2 > 0.0 { (d2 / r2).sqrt() } else { d2.sqrt() }
+        })
+        .collect();
     let matches: Vec<bool> = results.iter().flat_map(|r| r.top1_match.iter().copied()).collect();
     let diffs: Vec<f64> = results.iter().flat_map(|r| r.abs_logprob_diff.iter().copied()).collect();
     let loglik = (mean(&results.iter().map(|r| r.loglik_other).collect::<Vec<_>>()) - mean(&results.iter().map(|r| r.loglik_ref).collect::<Vec<_>>())).abs();
