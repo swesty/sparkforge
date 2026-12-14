@@ -172,17 +172,24 @@ tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before tr
   phase fell from 2.2 to 0.5 µs, and `moe layer pdl` was faster in 7 of 9 rounds. But the paired 4K step judged
   NO GAIN: the mean was +0.111 ms per token and the change was faster in 8 of 10 pairs, but p(gain) was 0.057
   (measured). E6 is not adopted. Still open:
-  - **Whether a 0.1 ms change can be shown at all.** One pair of 4K steps varies by ±0.3 ms. A new pre-registered
-    test needs more pairs (about 16) or a lower-variance step metric. Until then, router changes under about
-    0.2 ms per step cannot be judged.
+  - **How many pairs a 0.1 ms change needs.** The paired rule has no magnitude cutoff: ten differences that
+    are all positive pass at p = 1/1024 whatever their size. What failed here was this set of differences. They
+    ranged from −0.313 to +0.300 ms, with a standard deviation of 0.196 ms (measured). At that spread, a normal
+    approximation gives about 29 pairs for 80% power to detect +0.111 ms at the 1/64 cutoff, and about 35 for
+    +0.100 ms (unverified: the exact test's power was not simulated). A new pre-registered test of E6 would need
+    about that many pairs, or a step metric with less spread between runs.
   - **How much of a shorter router the shared prefetch absorbs.** Gate/up's 206 CTAs do not all fit at once. In E5,
     125 routed and 18 of the 81 shared CTAs were resident before the router's ids in every layer, and the last
     shared CTA issued its prefetch about 70 µs after them (measured). Only those 18 shared CTAs' rows, about 0.38 MB
     or 1.5 µs of DRAM time at 262.6 GB/s, can stream during the router. That bounds how much DRAM work a shorter
     router can push into gate/up. It is an upper bound because those CTAs issued their prefetch at least 20 µs
     before the ids (inference: most of their rows are probably in L2 by then). When the rows actually arrive is not
-    observable from timestamps. Decision experiment if it matters: Nsight Compute's
-    `lts__t_sectors_srcunit_tex_lookup_miss` on gate/up's shared CTAs, with and without the router before them.
+    observable from timestamps. Nsight Compute's L2 miss counters on gate/up's shared CTAs would measure cache
+    traffic only. They cannot say whether the rows were usable before or after the handoff. Decision experiment
+    if it matters: vary the router's length under control. Insert a spin of 0, 2, 4 and 8 µs in the router's last
+    CTA before it writes the ids, and time the `moe layer pdl` row and gate/up's first-to-last CTA span. The slope
+    of the layer time against the delay is the share of router time that reaches the layer. A slope below 1 at
+    small delays means the shared prefetch absorbs part of a shorter router.
   - **`verify`'s `moe_router` row times an all-tie input.** It streams zero weights (`s.alloc_zeros` for `big` in
     `moe_router()` in `src/verify.rs`), so every logit is 0 and the keys order by id alone (code). A data-dependent
     top-k pays its worst case there: E6 and its variants read 18–23 µs against main's 16 µs, while the layer rows,
