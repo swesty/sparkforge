@@ -321,13 +321,14 @@ impl<F: FnMut(usize, &str) -> Option<String> + Clone + Send + 'static> Launch fo
 fn timings(attempt: &Attempt) -> &timing::Timings {
     match &attempt.candidate {
         Candidate::Timed(t) => t,
-        Candidate::Broke { why, .. } => panic!("the candidate broke: {why}"),
+        Candidate::Broke { broke, .. } => panic!("the candidate broke: {broke:?}"),
     }
 }
 
-fn broke(attempt: &Attempt) -> &str {
+/// Why the candidate broke, in the judge's words, then the engine's.
+fn broke(attempt: &Attempt) -> String {
     match &attempt.candidate {
-        Candidate::Broke { why, .. } => why,
+        Candidate::Broke { broke, .. } => format!("{} | {}", broke.why, broke.detail),
         Candidate::Timed(_) => panic!("the candidate was timed"),
     }
 }
@@ -368,6 +369,15 @@ fn a_timed_bundle_that_cant_be_trusted_is_refused() {
     put(&dir, "timed/8-1.safetensors", &sequence(9, 1).1);
     manifest(&dir, "held_out");
     assert!(error(&dir, "held_out").contains("positions don't run from 7"), "{}", error(&dir, "held_out"));
+    // one prefix under two repeat numbers
+    let dir = bundle("refuse-duplicate", &[8], 2);
+    let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("timed.json")).unwrap()).unwrap();
+    doc["sequences"][1] = doc["sequences"][0].clone();
+    doc["sequences"][1]["rep"] = 2.into();
+    put(&dir, "timed.json", &serde_json::to_vec(&doc).unwrap());
+    put(&dir, "timed/8-2.safetensors", &sequence(8, 1).1);
+    manifest(&dir, "held_out");
+    assert!(error(&dir, "held_out").contains("the same prefix as an earlier sequence"), "{}", error(&dir, "held_out"));
     // no reference at all, another format, and the agent-readable bundle
     let dir = bundle("refuse-missing", &[8], 1);
     std::fs::remove_file(dir.join("timed/8-1.safetensors")).unwrap();
@@ -524,42 +534,59 @@ fn an_engine_that_breaks_is_not_measured() {
     let cfg = Config { step: Duration::from_millis(250), ..config() };
     let ctx = t.sequences[0].ctx;
     let expect = t.sequences[0].consumed[0];
-    let good = move |n: usize| if n == 0 { "{\"position\":3,\"top1\":0}\n".to_string() } else { format!("{{\"position\":{},\"top1\":0,\"expect\":{expect},\"logprob\":-0.5}}\n", ctx + n - 1) };
-    let why = |engine: &mut dyn Launch| broke(&timing::time_attempt(&t, &limits(), &cfg, engine, None).unwrap()).to_string();
+    // Both sequences of this bundle are answered alike: the expected token is read off the request.
+    let _ = expect;
+    let good = move |n: usize, request: &str| {
+        let expect = serde_json::from_str::<serde_json::Value>(request).unwrap()["expect"].clone();
+        if n == 0 { "{\"position\":3,\"top1\":0}\n".to_string() } else { format!("{{\"position\":{},\"top1\":0,\"expect\":{expect},\"logprob\":-0.5}}\n", ctx + n - 1) }
+    };
+    let why = |engine: &mut dyn Launch| broke(&timing::time_attempt(&t, &limits(), &cfg, engine, None).unwrap());
     // refuses the warm-up
-    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 0 { "{\"error\":\"still loading\"}\n".to_string() } else { good(n) })));
+    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 0 { "{\"error\":\"still loading\"}\n".to_string() } else { good(n, r) })));
     assert!(w.starts_with("warm-up: ") && w.contains("still loading"), "{w}");
     // closes after the timed prefill
-    let w = why(&mut Scripted(move |n, _: &str| (n < 2).then(|| good(n))));
+    let w = why(&mut Scripted(move |n, r: &str| (n < 2).then(|| good(n, r))));
     assert!(w.contains("timed step 1 (position 8)") && w.contains("closed its output"), "{w}");
     // stops answering: the step's deadline ends it
-    let w = why(&mut Scripted(move |n, _: &str| {
+    let w = why(&mut Scripted(move |n, r: &str| {
         if n == 2 {
             std::thread::sleep(Duration::from_secs(3));
         }
-        Some(good(n))
+        Some(good(n, r))
     }));
     assert!(w.contains("no answer within 0.250 s"), "{w}");
     // answers a request it hasn't been sent yet
-    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 1 { format!("{}{}", good(1), good(2)) } else { good(n) })));
-    assert!(w.contains("before the request it answers"), "{w}");
+    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { format!("{}{}", good(1, r), good(2, r)) } else { good(n, r) })));
+    assert!(w.contains("more than the one answer to its request"), "{w}");
+    // floods its output: refused at the next request, with nothing queued meanwhile
+    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { good(1, r) } else if n == 2 { good(2, r).repeat(20_000) } else { good(n, r) })));
+    assert!(w.contains("more than the one answer to its request"), "{w}");
+    // A well-behaved hand-written engine is timed, so each refusal above is for its one fault.
+    let attempt = timing::time_attempt(&t, &limits(), &cfg, &mut Scripted(move |n, r: &str| Some(good(n, r))), None).unwrap();
+    assert_eq!(timings(&attempt).sequences.len(), 2);
     // an error answer, a wrong position, a missing logprob, activations nobody asked for
-    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 1 { "{\"error\":\"out of memory\"}\n".to_string() } else { good(n) })));
+    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { "{\"error\":\"out of memory\"}\n".to_string() } else { good(n, r) })));
     assert!(w.contains("the timed prefill") && w.contains("out of memory"), "{w}");
-    let w = why(&mut Scripted(move |n, _: &str| Some(good(if n == 2 { 3 } else { n }))));
+    let w = why(&mut Scripted(move |n, r: &str| Some(good(if n == 2 { 3 } else { n }, r))));
     assert!(w.contains("answered position"), "{w}");
-    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 1 { format!("{{\"position\":{ctx},\"top1\":0}}\n") } else { good(n) })));
+    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { format!("{{\"position\":{ctx},\"top1\":0}}\n") } else { good(n, r) })));
     assert!(w.contains("the timed prefill"), "{w}");
-    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 1 { format!("{{\"position\":{ctx},\"top1\":0,\"expect\":{expect},\"logprob\":-0.5,\"activations\":{{\"dtype\":\"bf16\",\"hidden\":[]}}}}\n") } else { good(n) })));
+    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { format!("{{\"position\":{ctx},\"top1\":0,\"expect\":{expect},\"logprob\":-0.5,\"activations\":{{\"dtype\":\"bf16\",\"hidden\":[]}}}}\n") } else { good(n, r) })));
     assert!(w.contains("activations nobody asked for"), "{w}");
     // an endless answer
-    let w = why(&mut Scripted(move |n, _: &str| Some(if n == 1 { "x".repeat(timing::ANSWER_LIMIT as usize + 10) } else { good(n) })));
+    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { "x".repeat(timing::ANSWER_LIMIT as usize + 10) } else { good(n, r) })));
     assert!(w.contains("longer than"), "{w}");
-    // No reason quotes the held-out prefix.
+    // An engine that echoes the held-out prefix in an error, and in a field name: the recorded
+    // reason and the serialized attempt carry neither.
     let prefix_text = serde_json::to_string(&t.sequences[0].prefix).unwrap();
-    assert!(!why(&mut Scripted(move |n, _: &str| Some(good(if n == 1 { 0 } else { n })))).contains(&prefix_text));
+    for leak in [format!("{{\"error\":\"saw {prefix_text}\"}}\n"), format!("{{\"position\":{ctx},\"top1\":0,\"{}\":1}}\n", prefix_text.replace('"', ""))] {
+        let attempt = timing::time_attempt(&t, &limits(), &cfg, &mut Scripted(move |n, r: &str| Some(if n == 1 { leak.clone() } else { good(n, r) })), None).unwrap();
+        let Candidate::Broke { broke, .. } = &attempt.candidate else { panic!("timed") };
+        assert!(broke.detail.contains(&prefix_text.replace('"', "")), "{broke:?}");
+        assert!(!broke.why.contains(&prefix_text) && !serde_json::to_string(&attempt).unwrap().contains(&prefix_text.replace('"', "")), "{broke:?}");
+    }
     // the incumbent, and an engine that can't start
-    let mut bad = Scripted(move |n, _: &str| (n < 2).then(|| good(n)));
+    let mut bad = Scripted(move |n, r: &str| (n < 2).then(|| good(n, r)));
     let e = format!("{:#}", timing::time_attempt(&t, &limits(), &cfg, &mut Toys::new(Fault::default()), Some(&mut bad)).unwrap_err());
     assert!(e.contains("the incumbent broke on context 8 repeat 1"), "{e}");
     let e = format!("{:#}", timing::time_attempt(&t, &limits(), &cfg, &mut NoStart, None).unwrap_err());

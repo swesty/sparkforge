@@ -18,7 +18,8 @@
 //! No request depends on an answer. The end-to-end time runs from the moment the prefill request is
 //! handed to the pipe to the moment the last reply's newline has been read, on this process's
 //! monotonic clock. Nothing an engine says about its own speed is read: an answer with any field
-//! the protocol doesn't have is refused.
+//! the protocol doesn't have is refused. The answer pipe must be empty when a request goes out and
+//! hold exactly one line when its answer is read, and each deadline counts from its request.
 //!
 //! **What is checked.** Every timed reply (the prefill's and each step's) is compared with the
 //! reference row for the position it predicts, and the replies of all sequences are pooled and
@@ -31,7 +32,8 @@
 //!
 //! **Whose failure.** An engine that answers late, wrongly shaped, out of turn or not at all has
 //! broken, which for a candidate is a failed timed-step check ([`Outcome::Broke`]) and never a
-//! measurement. Failing to start an engine, a bundle that can't be read, and an incumbent or null
+//! measurement. The recorded reason is in the judge's words; whatever the engine wrote stays in a
+//! field that is never serialized, since an engine can echo the held-out prefix it was sent. Failing to start an engine, a bundle that can't be read, and an incumbent or null
 //! responder that breaks are the judge's errors (`Err`).
 //!
 //! **The pipe's own cost.** [`null_responder`] answers each request at once without computing
@@ -42,9 +44,9 @@
 //! (`tasks.md` 3.2 and 6.3): [`Launch`] is all this module asks for. [`Children`] starts a plain
 //! child process, which is what the host tests and the null responder use.
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -131,13 +133,15 @@ impl Timed {
         ensure!(w.format == TIMED_FORMAT, "timed.json has format {:?}, the judge reads {TIMED_FORMAT:?}", w.format);
         ensure!(w.steps >= 1, "timed.json has no timed step");
         ensure!(!w.sequences.is_empty(), "timed.json has no sequence");
-        let mut seen = BTreeSet::new();
+        let (mut seen, mut prefixes) = (BTreeSet::new(), BTreeSet::new());
         let mut sequences = Vec::with_capacity(w.sequences.len());
         for s in w.sequences {
             let name = format!("context {} repeat {}", s.ctx, s.rep);
             ensure!(s.ctx >= 1 && s.rep >= 1, "timed.json: {name} is not a positive context and repeat");
             ensure!(seen.insert((s.ctx, s.rep)), "timed.json: {name} appears twice");
             ensure!(s.prefix.len() == s.ctx, "timed.json: {name} has a prefix of {} tokens", s.prefix.len());
+            // One prefix under two repeats would show an engine the same sequence twice.
+            ensure!(prefixes.insert(s.prefix.clone()), "timed.json: {name} has the same prefix as an earlier sequence, so it is no separate repeat");
             ensure!(s.consumed.len() == w.steps, "timed.json: {name} consumes {} tokens, not the {} timed steps", s.consumed.len(), w.steps);
             ensure!(s.positions.iter().copied().eq(s.ctx..s.ctx + w.steps), "timed.json: {name}'s positions don't run from {} to {}", s.ctx, s.ctx + w.steps - 1);
             let rel = format!("timed/{}-{}.safetensors", s.ctx, s.rep);
@@ -189,11 +193,17 @@ pub struct Pipe {
     /// Request lines go here.
     pub requests: Box<dyn Write + Send>,
     /// Answer lines come from here.
-    pub answers: Box<dyn Read + Send>,
+    pub answers: Box<dyn Answers>,
     /// Dropped when the judge is done with the engine, after `requests`: dropping it ends the
     /// engine, whether or not it was still answering.
     pub guard: Box<dyn Send>,
 }
+
+/// Where an engine's answers come from: something to read with a file descriptor to `poll`, such
+/// as a child's stdout or a socket.
+pub trait Answers: Read + std::os::fd::AsFd + Send {}
+
+impl<T: Read + std::os::fd::AsFd + Send> Answers for T {}
 
 /// Starts a fresh engine: one whose process has seen no earlier request.
 pub trait Launch {
@@ -239,11 +249,36 @@ pub struct Config {
     pub step: Duration,
 }
 
-/// A started engine: requests go out through one thread and answers come back through another, so
-/// an engine that stops reading or stops answering costs the judge a deadline, not a hang.
+/// Why an engine broke.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Broke {
+    /// In the judge's words only: nothing here is text the engine chose.
+    pub why: String,
+    /// The engine's own words (an error answer's text, a parser's complaint about its answer), for
+    /// the judge's log. It can repeat anything the engine was sent, a held-out prefix included, so
+    /// it is never serialized.
+    #[serde(skip)]
+    pub detail: String,
+}
+
+impl Broke {
+    fn new(why: impl Into<String>) -> Broke {
+        Broke { why: why.into(), detail: String::new() }
+    }
+
+    fn during(mut self, what: &str) -> Broke {
+        self.why = format!("{what}: {}", self.why);
+        self
+    }
+}
+
+/// A started engine. Requests go out through a thread of their own, and the judge reads the
+/// answers itself after `poll` says there is something to read, so an engine that stops reading or
+/// stops answering costs the judge a deadline, not a hang, and nothing an engine writes is read or
+/// kept before the judge asks for it.
 struct Running {
     requests: Sender<String>,
-    answers: Receiver<(Instant, std::io::Result<Vec<u8>>)>,
+    answers: Box<dyn Answers>,
     _guard: Box<dyn Send>,
 }
 
@@ -258,47 +293,80 @@ impl Running {
                 }
             }
         });
-        let (from_engine, received) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut input = BufReader::new(answers);
-            loop {
-                let mut line = Vec::new();
-                let read = (&mut input).take(ANSWER_LIMIT + 1).read_until(b'\n', &mut line);
-                // The reply's time is when its newline has been read, taken here and not after the
-                // judge's thread wakes.
-                let at = Instant::now();
-                let whole = read.is_ok() && line.ends_with(b"\n");
-                if from_engine.send((at, read.map(|_| line))).is_err() || !whole {
-                    return;
-                }
+        Running { requests: to_engine, answers, _guard: guard }
+    }
+
+    /// Whether the answer pipe has something to read (bytes, or its end) within `wait`.
+    fn readable(&self, wait: Duration) -> std::io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        let mut fd = libc::pollfd { fd: self.answers.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // Rounded up, so a wait shorter than a millisecond still waits.
+        let ms = i32::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
+        loop {
+            // SAFETY: `fd` is one valid pollfd for the duration of the call.
+            let n = unsafe { libc::poll(&mut fd, 1, ms) };
+            if n >= 0 {
+                return Ok(n > 0);
             }
-        });
-        Running { requests: to_engine, answers: received, _guard: guard }
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
     }
 
     /// Sends one request and waits for its answer. Returns when the request was handed to the
     /// pipe, when the answer's newline was read, and the answer; or why the engine broke.
-    fn ask(&mut self, request: &str, within: Duration) -> std::result::Result<(Instant, Instant, String), String> {
-        match self.answers.try_recv() {
-            Err(TryRecvError::Empty) => {}
-            Ok((_, Ok(line))) if line.is_empty() => return Err("the engine closed its output".into()),
-            Ok(_) => return Err("the engine wrote an answer before the request it answers".into()),
-            Err(TryRecvError::Disconnected) => return Err("the engine closed its output".into()),
+    ///
+    /// The answer pipe must be empty when the request goes out and must hold exactly one line
+    /// when the answer is read, so an answer written ahead of its request is refused, whenever the
+    /// judge's thread happens to run. The deadline counts from the request.
+    fn ask(&mut self, request: &str, within: Duration) -> std::result::Result<(Instant, Instant, String), Broke> {
+        let io = |e: std::io::Error| Broke { why: "reading the engine's answers failed".into(), detail: e.to_string() };
+        let mut chunk = [0u8; 4096];
+        if self.readable(Duration::ZERO).map_err(io)? {
+            return Err(Broke::new(match self.answers.read(&mut chunk) {
+                Ok(0) => "the engine closed its output",
+                _ => "the engine wrote output before the request it answers",
+            }));
         }
         let sent = Instant::now();
-        self.requests.send(request.to_string()).map_err(|_| "the engine stopped reading requests".to_string())?;
-        match self.answers.recv_timeout(within) {
-            Err(RecvTimeoutError::Timeout) => Err(format!("no answer within {:.3} s", within.as_secs_f64())),
-            Err(RecvTimeoutError::Disconnected) => Err("the engine closed its output".into()),
-            Ok((_, Err(e))) => Err(format!("reading the engine's answer: {e}")),
-            Ok((_, Ok(line))) if line.is_empty() => Err("the engine closed its output".into()),
-            Ok((_, Ok(line))) if !line.ends_with(b"\n") => Err(if line.len() as u64 > ANSWER_LIMIT { format!("an answer longer than {ANSWER_LIMIT} bytes") } else { "the engine's output ended inside an answer".into() }),
-            // Read before its request went out: the check above raced the reader and lost.
-            Ok((at, Ok(_))) if at < sent => Err("the engine wrote an answer before the request it answers".into()),
-            Ok((at, Ok(line))) => match String::from_utf8(line) {
-                Ok(text) => Ok((sent, at, text.trim_end().to_string())),
-                Err(_) => Err("an answer that is not UTF-8".into()),
-            },
+        let deadline = sent + within;
+        let late = || Broke::new(format!("no answer within {:.3} s", within.as_secs_f64()));
+        self.requests.send(request.to_string()).map_err(|_| Broke::new("the engine stopped reading requests"))?;
+        let mut line = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.readable(left).map_err(io)? {
+                return Err(late());
+            }
+            let n = match self.answers.read(&mut chunk) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io(e)),
+            };
+            // The reply's time: its newline has just been read.
+            let at = Instant::now();
+            if n == 0 {
+                return Err(Broke::new(if line.is_empty() { "the engine closed its output" } else { "the engine's output ended inside an answer" }));
+            }
+            line.extend_from_slice(&chunk[..n]);
+            if let Some(end) = line.iter().position(|&b| b == b'\n') {
+                if end + 1 != line.len() {
+                    return Err(Broke::new("the engine wrote more than the one answer to its request"));
+                }
+                if at > deadline {
+                    return Err(late());
+                }
+                line.truncate(end);
+                return match String::from_utf8(line) {
+                    Ok(text) => Ok((sent, at, text.trim_end().to_string())),
+                    Err(_) => Err(Broke::new("an answer that is not UTF-8")),
+                };
+            }
+            if line.len() as u64 > ANSWER_LIMIT {
+                return Err(Broke::new(format!("an answer longer than {ANSWER_LIMIT} bytes")));
+            }
         }
     }
 }
@@ -327,8 +395,8 @@ pub struct SequenceTiming {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
     Timed(SequenceTiming),
-    /// The engine broke, and why. Nothing was measured.
-    Broke(String),
+    /// The engine broke. Nothing was measured.
+    Broke(Broke),
 }
 
 /// Runs one timed sequence on a fresh engine. `Err` only when the engine can't be started.
@@ -337,29 +405,38 @@ pub fn drive(seq: &Sequence, cfg: &Config, engine: &mut dyn Launch) -> Result<Ou
     let mut running = Running::start(engine.launch()?);
     Ok(match timed(seq, cfg, &mut running) {
         Ok(t) => Outcome::Timed(t),
-        Err(why) => Outcome::Broke(why),
+        Err(broke) => Outcome::Broke(broke),
     })
 }
 
-fn timed(seq: &Sequence, cfg: &Config, engine: &mut Running) -> std::result::Result<SequenceTiming, String> {
-    let parse = |line: &str, request: &str, position: usize, expect: Option<u32>| -> std::result::Result<gate::Step, String> {
-        let step = gate::parse_step(line, request, position, expect, 0, 0).map_err(|e| format!("{e:#}"))?;
-        if step.hidden.is_some() {
-            return Err("the engine sent activations nobody asked for".into());
-        }
-        Ok(step)
+fn timed(seq: &Sequence, cfg: &Config, engine: &mut Running) -> std::result::Result<SequenceTiming, Broke> {
+    // The reason is worded here from what kind of answer it was; the engine's text and the
+    // parser's complaint, which quotes the answer's own field names, go to `detail` only.
+    let parse = |line: &str, request: &str, position: usize, expect: Option<u32>| -> std::result::Result<gate::Step, Broke> {
+        let answer = serde_json::from_str::<serde_json::Value>(line);
+        let detail = match gate::parse_step(line, request, position, expect, 0, 0) {
+            Ok(step) if step.hidden.is_some() => return Err(Broke::new("the engine sent activations nobody asked for")),
+            Ok(step) => return Ok(step),
+            Err(e) => format!("{e:#}"),
+        };
+        let why = match answer {
+            Err(_) => "an answer that is not JSON",
+            Ok(v) if v.get("error").is_some() => "the engine answered with an error",
+            Ok(_) => "an answer that is not the step answer its request calls for",
+        };
+        Err(Broke { why: why.into(), detail })
     };
     let warmup = serde_json::json!({ "prefill": cfg.warmup }).to_string();
-    let (_, _, line) = engine.ask(&warmup, cfg.ready).map_err(|why| format!("warm-up: {why}"))?;
-    parse(&line, "the warm-up prefill", cfg.warmup.len(), None).map_err(|why| format!("warm-up: {why}"))?;
+    let (_, _, line) = engine.ask(&warmup, cfg.ready).map_err(|b| b.during("warm-up"))?;
+    parse(&line, "the warm-up prefill", cfg.warmup.len(), None).map_err(|b| b.during("warm-up"))?;
     let requests = seq.requests();
     let (mut sent_at, mut got_at) = (Vec::with_capacity(requests.len()), Vec::with_capacity(requests.len()));
     let (mut top1, mut logprob) = (Vec::with_capacity(requests.len()), Vec::with_capacity(requests.len()));
     for (row, request) in requests.iter().enumerate() {
         let what = if row == 0 { "the timed prefill".to_string() } else { format!("timed step {row} (position {})", seq.ctx + row - 1) };
-        let (sent, got, line) = engine.ask(request, if row == 0 { cfg.prefill } else { cfg.step }).map_err(|why| format!("{what}: {why}"))?;
+        let (sent, got, line) = engine.ask(request, if row == 0 { cfg.prefill } else { cfg.step }).map_err(|b| b.during(&what))?;
         // The request is named by `what`, not quoted: a prefill line holds the held-out prefix.
-        let step = parse(&line, &what, seq.ctx + row, Some(seq.answer(row))).map_err(|why| format!("{what}: {why}"))?;
+        let step = parse(&line, &what, seq.ctx + row, Some(seq.answer(row))).map_err(|b| b.during(&what))?;
         sent_at.push(sent);
         got_at.push(got);
         top1.push(step.top1);
@@ -417,7 +494,7 @@ fn timings(timed: &Timed, sequences: Vec<SequenceTiming>, limits: &Limits) -> Re
 pub enum Candidate {
     Timed(Timings),
     /// The candidate broke on this sequence. It fails the timed-step check and has no times.
-    Broke { ctx: usize, rep: usize, why: String },
+    Broke { ctx: usize, rep: usize, broke: Broke },
 }
 
 /// One attempt's timing session.
@@ -457,12 +534,12 @@ pub fn time_attempt(timed: &Timed, limits: &Limits, cfg: &Config, candidate: &mu
                 let Some(engine) = incumbent.as_mut() else { continue };
                 match drive(seq, cfg, &mut **engine)? {
                     Outcome::Timed(t) => theirs.push(t),
-                    Outcome::Broke(why) => bail!("the incumbent broke on context {} repeat {}: {why}", seq.ctx, seq.rep),
+                    Outcome::Broke(b) => bail!("the incumbent broke on context {} repeat {}: {} ({})", seq.ctx, seq.rep, b.why, b.detail),
                 }
             } else {
                 match drive(seq, cfg, candidate)? {
                     Outcome::Timed(t) => ours.push(t),
-                    Outcome::Broke(why) => return Ok(Attempt { candidate: Candidate::Broke { ctx: seq.ctx, rep: seq.rep, why }, incumbent: None }),
+                    Outcome::Broke(broke) => return Ok(Attempt { candidate: Candidate::Broke { ctx: seq.ctx, rep: seq.rep, broke }, incumbent: None }),
                 }
             }
         }
@@ -527,7 +604,7 @@ pub fn round_trip(timed: &Timed, cfg: &Config, null: &mut dyn Launch) -> Result<
     for seq in &timed.sequences {
         match drive(seq, cfg, null)? {
             Outcome::Timed(t) => all.extend(t.round_trip_s),
-            Outcome::Broke(why) => bail!("the null responder broke on context {} repeat {}: {why}", seq.ctx, seq.rep),
+            Outcome::Broke(b) => bail!("the null responder broke on context {} repeat {}: {} ({})", seq.ctx, seq.rep, b.why, b.detail),
         }
     }
     ensure!(!all.is_empty(), "there is no timed sequence to measure the round trip with");
