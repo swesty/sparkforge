@@ -59,10 +59,6 @@ use crate::serve::{Answer, Request, StepAnswer};
 /// The format of `timed.json` this module reads (`harness/src/sparkforge_harness/timed.py`).
 pub const TIMED_FORMAT: &str = "sparkforge-timed/1";
 
-/// The warm-up may share fewer than this many leading tokens with a timed prefix (and never a
-/// whole prefix): vLLM's KV-cache block, `BLOCK` in `timed.py`.
-pub const SHARED_START: usize = 16;
-
 /// The longest timed answer line kept. A step answer without activations is under 200 bytes.
 pub const ANSWER_LIMIT: u64 = 64 << 10;
 
@@ -242,8 +238,8 @@ impl<F: FnMut() -> Command> Launch for Children<F> {
 /// How long the judge waits, and what it warms an engine up with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// The untimed prefill sent first. Tokens agents may see (a fixed prompt's), never a timed
-    /// prefix's.
+    /// The untimed prefill sent first. Tokens agents may see (a fixed prompt's), whose first
+    /// token is no timed prefix's first token (so without the BOS token the prefixes start with).
     pub warmup: Vec<u32>,
     /// The longest wait for the warm-up's answer, which covers loading the checkpoint.
     pub ready: Duration,
@@ -416,12 +412,10 @@ pub enum Outcome {
 pub fn drive(seq: &Sequence, cfg: &Config, engine: &mut dyn Launch) -> Result<Outcome> {
     ensure!(!cfg.warmup.is_empty(), "the warm-up prefill has no token");
     // The warm-up goes to the same process as the timed prefill, so an engine that keeps its
-    // cache could reuse whatever the two share. A whole prefix, or a cache block of it, is refused
-    // (the oracle's rule between timed prefixes and fixed prompts, `timed.py`).
-    let shared = cfg.warmup.iter().zip(&seq.prefix).take_while(|(a, b)| a == b).count();
+    // cache could reuse whatever leading tokens the two share. They may share none.
     ensure!(
-        shared < seq.prefix.len().min(SHARED_START),
-        "the warm-up prefill shares its first {shared} tokens with the timed prefix of context {} repeat {}, so its work could be reused inside the measurement",
+        cfg.warmup[0] != seq.prefix[0],
+        "the warm-up prefill starts with the same token as the timed prefix of context {} repeat {}, so its work could be reused inside the measurement",
         seq.ctx,
         seq.rep
     );
@@ -525,8 +519,7 @@ pub enum Candidate {
 pub struct Attempt {
     pub candidate: Candidate,
     /// The incumbent's times from the same session. `None` with no incumbent, or when the
-    /// candidate broke. Its verdict is reported and decides nothing: the incumbent was judged when
-    /// it was kept.
+    /// candidate broke. Its timed steps passed: an incumbent that fails them is an error.
     pub incumbent: Option<Timings>,
 }
 
@@ -568,6 +561,12 @@ pub fn time_attempt(timed: &Timed, limits: &Limits, cfg: &Config, candidate: &mu
         }
     }
     let incumbent = if incumbent.is_some() { Some(timings(timed, theirs, limits)?) } else { None };
+    // An incumbent whose answers are wrong in this session did other work than the engine that
+    // was kept, so its times are no baseline.
+    if let Some(Timings { verdict, .. }) = &incumbent {
+        let failed: Vec<&str> = verdict.checks.iter().filter(|c| !c.pass).map(|c| c.name.as_str()).collect();
+        ensure!(verdict.pass, "the incumbent fails the timed-step check in this session ({}), so its times can't be the baseline", failed.join(", "));
+    }
     Ok(Attempt { candidate: Candidate::Timed(timings(timed, ours, limits)?), incumbent })
 }
 

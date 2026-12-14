@@ -608,17 +608,19 @@ fn an_engine_that_breaks_is_not_measured() {
     assert!(e.contains("no such engine"), "{e}");
     let e = format!("{:#}", timing::time_attempt(&t, &limits(), &Config { warmup: vec![], ..config() }, &mut Toys::new(Fault::default()), None).unwrap_err());
     assert!(e.contains("warm-up prefill has no token"), "{e}");
-    // A warm-up that is a timed prefix, starts with one, or shares a cache block with one would
-    // let the engine do timed work before the clock starts.
-    let long = timed("breaks-long", &[40], 1);
-    let p = &long.sequences[0].prefix;
-    for (t, warmup) in [(&t, t.sequences[0].prefix.clone()), (&t, [t.sequences[1].prefix.clone(), vec![1, 2]].concat()), (&long, p[..timing::SHARED_START].to_vec())] {
+    // A warm-up sharing any leading token with a timed prefix would let the engine do timed work
+    // before the clock starts: a whole prefix, a longer one, or just its first token.
+    let first = t.sequences[0].prefix[0];
+    for warmup in [t.sequences[0].prefix.clone(), [t.sequences[0].prefix.clone(), vec![1, 2]].concat(), vec![first, 31, 30]] {
         let mut engine = Toys::new(Fault::default());
-        let e = format!("{:#}", timing::time_attempt(t, &limits(), &Config { warmup, ..config() }, &mut engine, None).unwrap_err());
+        let e = format!("{:#}", timing::time_attempt(&t, &limits(), &Config { warmup, ..config() }, &mut engine, None).unwrap_err());
         assert!(e.contains("could be reused inside the measurement"), "{e}");
+        assert_eq!(engine.shared.launches.load(Ordering::SeqCst), 0, "refused before the engine starts");
     }
-    // One token short of a block is allowed.
-    assert!(timing::time_attempt(&long, &limits(), &Config { warmup: p[..timing::SHARED_START - 1].to_vec(), ..config() }, &mut Toys::new(Fault::default()), None).unwrap().timed_steps_pass());
+    // An incumbent that answers in shape but wrongly is no baseline.
+    let mut wrong = Toys::new(Fault { wrong_from: Some(0), ..Fault::default() });
+    let e = format!("{:#}", timing::time_attempt(&t, &limits(), &config(), &mut Toys::new(Fault::default()), Some(&mut wrong)).unwrap_err());
+    assert!(e.contains("the incumbent fails the timed-step check in this session (top-1 agreement)"), "{e}");
 }
 
 /// The null responder answers each request at once in the step pipe's shape.
