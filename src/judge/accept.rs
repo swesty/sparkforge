@@ -30,7 +30,10 @@
 //! median(candidate) <= bar + round_trip * requests
 //! ```
 //!
-//! Meeting the bar ends a run; it has no part in whether a candidate is kept.
+//! A null responder can't take longer per request than an engine answering through the same pipe,
+//! so round trips that add up to the candidate's whole time or more are a calibration that says
+//! nothing; the candidate then gets no allowance and is compared with the bar as measured. Meeting
+//! the bar ends a run; it has no part in whether a candidate is kept.
 //!
 //! Both comparisons allow [`ROUNDING`] on top, so a candidate exactly at a limit isn't discarded
 //! by the last bit of a product of ratios.
@@ -100,9 +103,10 @@ pub struct Relative {
 
 /// Where a run stands: each bench context's relative times, or nothing before the first keep.
 /// As JSON it is an object keyed by context. A figure read back can differ from the one written in
-/// its last bit (`serde_json` parses floats that closely), far below any tolerance.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "BTreeMap<usize, Relative>", into = "BTreeMap<usize, Relative>")]
+/// its last bit (`serde_json` parses floats that closely), far below any tolerance. A record that
+/// names a context twice is refused, not read as its last entry.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(into = "BTreeMap<usize, Relative>")]
 pub struct Standing {
     contexts: BTreeMap<usize, Relative>,
 }
@@ -114,13 +118,16 @@ impl Standing {
     }
 
     /// A standing read back from a record. Refuses figures no sequence of keeps produces under any
-    /// tolerance: a kept engine is within the tolerance of the best, and a tolerance is below 1, so
-    /// an incumbent is never twice the best. [`decide`] checks it against the run's own tolerance.
+    /// tolerance: the first kept engine is 1 and the best only falls, so a best is never above 1;
+    /// a kept engine is within the tolerance of the best, and a tolerance is below 1, so an
+    /// incumbent is never beyond twice the best (allowing [`ROUNDING`], as the keep did).
+    /// [`decide`] checks it against the run's own tolerance.
     pub fn from_contexts(contexts: BTreeMap<usize, Relative>) -> Result<Standing> {
         for (ctx, r) in &contexts {
             ensure!(positive(r.incumbent) && positive(r.best), "the standing at context {ctx} has relative times {} and {}, which aren't positive finite numbers", r.incumbent, r.best);
             ensure!(r.best <= r.incumbent, "the standing at context {ctx} has a best relative time {} above its incumbent's {}", r.best, r.incumbent);
-            ensure!(r.incumbent < r.best * 2.0, "the standing at context {ctx} has an incumbent at {} of a best of {}, further behind than any tolerance keeps", r.incumbent, r.best);
+            ensure!(r.best <= 1.0, "the standing at context {ctx} has a best relative time {}, above the first kept engine's 1", r.best);
+            ensure!(at_most(r.incumbent, r.best * 2.0), "the standing at context {ctx} has an incumbent at {} of a best of {}, further behind than any tolerance keeps", r.incumbent, r.best);
         }
         Ok(Standing { contexts })
     }
@@ -135,10 +142,26 @@ impl Standing {
     }
 }
 
-impl TryFrom<BTreeMap<usize, Relative>> for Standing {
-    type Error = anyhow::Error;
-    fn try_from(contexts: BTreeMap<usize, Relative>) -> Result<Standing> {
-        Standing::from_contexts(contexts)
+impl<'de> Deserialize<'de> for Standing {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Standing, D::Error> {
+        struct Contexts;
+        impl<'de> serde::de::Visitor<'de> for Contexts {
+            type Value = Standing;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object of relative times keyed by context")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Standing, A::Error> {
+                use serde::de::Error;
+                let mut contexts = BTreeMap::new();
+                while let Some((ctx, relative)) = map.next_entry::<usize, Relative>()? {
+                    if contexts.insert(ctx, relative).is_some() {
+                        return Err(A::Error::custom(format!("the standing names context {ctx} twice")));
+                    }
+                }
+                Standing::from_contexts(contexts).map_err(A::Error::custom)
+            }
+        }
+        deserializer.deserialize_map(Contexts)
     }
 }
 
@@ -295,11 +318,12 @@ pub struct BarContext {
     pub candidate_s: f64,
     /// The bar's end-to-end time.
     pub bar_s: f64,
-    /// `bar_s` plus one round trip per request: the most the candidate may take.
+    /// The most the candidate may take: `bar_s` plus one round trip per request, or `bar_s` alone
+    /// when `adjusted_s` is `None`.
     pub allowed_s: f64,
     /// `candidate_s` less one round trip per request, for the report. `None` when the round trips
     /// add up to the whole measurement or more: the null responder was then slower per request
-    /// than this engine, and the difference says nothing. The verdict doesn't use it.
+    /// than this engine, the calibration says nothing, and no allowance is given.
     pub adjusted_s: Option<f64>,
     pub meets: bool,
 }
@@ -332,8 +356,9 @@ pub fn against_bar(runs: &[ContextRuns], bar_s: &BTreeMap<usize, f64>, round_tri
         let candidate_s = median_time(&r.candidate_s, "the candidate", r.ctx)?;
         let bar = *bar_s.get(&r.ctx).context("a timed context the bar lacks")?;
         ensure!(positive(bar), "the speed bar at context {} is {bar} s, which isn't a positive finite number", r.ctx);
-        let allowed_s = bar + pipe_s;
-        contexts.push(BarContext { ctx: r.ctx, candidate_s, bar_s: bar, allowed_s, adjusted_s: (pipe_s < candidate_s).then(|| candidate_s - pipe_s), meets: at_most(candidate_s, allowed_s) });
+        let adjusted_s = (pipe_s < candidate_s).then(|| candidate_s - pipe_s);
+        let allowed_s = if adjusted_s.is_some() { bar + pipe_s } else { bar };
+        contexts.push(BarContext { ctx: r.ctx, candidate_s, bar_s: bar, allowed_s, adjusted_s, meets: at_most(candidate_s, allowed_s) });
     }
     contexts.sort_by_key(|c| c.ctx);
     Ok(BarVerdict { meets: contexts.iter().all(|c| c.meets), round_trip_s, requests, contexts })

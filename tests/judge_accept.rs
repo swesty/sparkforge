@@ -190,7 +190,7 @@ fn a_standing_round_trips_through_json_and_a_bad_one_is_refused() {
     for bad in [
         r#"{"4096": {"incumbent": 0.9, "best": 1.0}}"#,  // a best no keep produced
         r#"{"4096": {"incumbent": 1.0, "best": 0.25}}"#, // further behind the best than any tolerance keeps
-        r#"{"4096": {"incumbent": 2.0, "best": 1.0}}"#,
+        r#"{"4096": {"incumbent": 2.1, "best": 1.0}}"#,
         r#"{"4096": {"incumbent": 0.0, "best": 0.0}}"#,
         r#"{"4096": {"incumbent": -1.0, "best": -2.0}}"#,
         r#"{"4096": {"incumbent": 1.0}}"#,
@@ -293,7 +293,7 @@ fn round_trips_longer_than_the_measurement_still_give_a_verdict() {
     let v = against_bar(&[runs(4096, 1.0, None)], &BTreeMap::from([(4096, 1.1)]), 0.00390625, 257).unwrap();
     assert!(v.meets);
     assert_eq!(v.contexts[0].adjusted_s, None);
-    assert_eq!(v.contexts[0].allowed_s, 1.1 + 0.00390625 * 257.0);
+    assert_eq!(v.contexts[0].allowed_s, 1.1);
     // a miss is still a miss
     let v = against_bar(&[runs(4096, 3.0, None)], &BTreeMap::from([(4096, 1.1)]), 0.00390625, 257).unwrap();
     assert!(!v.meets && v.contexts[0].adjusted_s.is_some());
@@ -312,4 +312,53 @@ fn a_standing_the_tolerance_couldnt_produce_is_an_error() {
     let edge = kept(decide(&first(&[(4096, 12.5)]), CORRECT, &[runs(4096, 12.625, Some(12.5))], TOLERANCE).unwrap());
     let back: Standing = serde_json::from_str(&serde_json::to_string(&edge).unwrap()).unwrap();
     assert!(decide(&back, CORRECT, &[runs(4096, 12.625, Some(12.625))], TOLERANCE).unwrap().keep);
+}
+
+/// Review finding fp:0e5f2cf1ba98: whatever `decide` keeps, its standing reloads and judges the
+/// next candidate, also at a tolerance just below 1 with the candidate at the limit.
+#[test]
+fn a_standing_kept_at_the_highest_tolerance_reloads() {
+    let tolerance = 0.999999999;
+    let edge = kept(decide(&first(&[(4096, 10.0)]), CORRECT, &[runs(4096, 20.0, Some(10.0))], tolerance).unwrap());
+    assert_eq!(edge.contexts()[&4096], Relative { incumbent: 2.0, best: 1.0 });
+    let back: Standing = serde_json::from_str(&serde_json::to_string(&edge).unwrap()).unwrap();
+    assert!(decide(&back, CORRECT, &[runs(4096, 20.0, Some(20.0))], tolerance).unwrap().keep);
+    // further behind than any tolerance keeps is still refused
+    assert!(serde_json::from_str::<Standing>(r#"{"4096": {"incumbent": 2.00001, "best": 1.0}}"#).is_err());
+}
+
+/// Review finding fp:1896f60b8b1c: a calibration whose round trips add up to the candidate's whole
+/// time or more gives no allowance, so a candidate slower than the bar doesn't meet it.
+#[test]
+fn an_unusable_calibration_gives_no_allowance() {
+    let bar = BTreeMap::from([(4096, 1.1)]);
+    let v = against_bar(&[runs(4096, 2.0, None)], &bar, 0.0078125, 257).unwrap();
+    assert!(!v.meets && !v.contexts[0].meets, "{v:?}");
+    assert_eq!(v.contexts[0].adjusted_s, None);
+    assert_eq!(v.contexts[0].allowed_s, 1.1);
+    // a usable one still gives it: 0.9 s of round trips in a 2.0 s measurement
+    let v = against_bar(&[runs(4096, 2.0, None)], &bar, 0.9 / 257.0, 257).unwrap();
+    assert!(v.meets && v.contexts[0].adjusted_s.is_some(), "{v:?}");
+}
+
+/// Review finding fp:1e75263a0802: the first kept engine is 1 and the best only falls, so a record
+/// with a best above 1 is refused; an incumbent above 1 with a best of 1 is an ordinary standing.
+#[test]
+fn a_best_above_the_first_kept_engine_is_refused() {
+    let e = serde_json::from_str::<Standing>(r#"{"4096": {"incumbent": 1.02, "best": 1.01}}"#).unwrap_err().to_string();
+    assert!(e.contains("above the first kept engine's 1"), "{e}");
+    let ok: Standing = serde_json::from_str(r#"{"4096": {"incumbent": 1.005, "best": 1.0}}"#).unwrap();
+    assert!(decide(&ok, CORRECT, &[runs(4096, 10.0, Some(10.0))], TOLERANCE).unwrap().keep);
+}
+
+/// Review finding fp:9a43b04e7baa: a record naming a context twice is refused in either order, not
+/// read as its last entry.
+#[test]
+fn a_standing_naming_a_context_twice_is_refused() {
+    let a = r#""4096": {"incumbent": 1.004, "best": 0.995}"#;
+    let b = r#""4096": {"incumbent": 1.004, "best": 1.0}"#;
+    for text in [format!("{{{a}, {b}}}"), format!("{{{b}, {a}}}")] {
+        let e = serde_json::from_str::<Standing>(&text).unwrap_err().to_string();
+        assert!(e.contains("names context 4096 twice"), "{e}");
+    }
 }
