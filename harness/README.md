@@ -73,6 +73,9 @@ Built so far:
     within their first few tokens, and must never reuse a prompt that was public before (such as the
     held-out set an earlier revision of this repository shipped); that policy is the prompt author's,
     not checked here.
+    It also refuses a held-out prompt longer than the longest fixed prompt after the cut: the gate's
+    limits come from the fixed set's noise floor, an engine's error grows with position, and the floor
+    covers only the positions the fixed set reaches.
   - `--out` (agent-readable) gets the fixed set, the floor and a manifest that also records the
     checkpoint's identity (`provenance.py`), taken before the model loads and checked again before
     publishing: if the checkpoint changed during the run, nothing is published. `--judge-out`

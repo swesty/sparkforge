@@ -873,9 +873,15 @@ fn open_pair(fixed: &Path, held_out: Option<&Path>) -> Result<(Bundle, Option<Bu
 }
 
 /// Refuses a fixed and a held-out bundle from different oracle runs, as a killed publication leaves
-/// them (`oracle.check_pair`).
+/// them (`oracle.check_pair`), and a held-out prompt longer than every fixed one: the limits come from
+/// the fixed set's noise floor, an engine's error grows with position, and the floor says nothing
+/// about positions it never reached (`prompts.tokenize_sets` refuses the same when the oracle runs).
 pub fn check_pair(fixed: &Bundle, held_out: &Bundle) -> Result<()> {
     ensure!(fixed.run == held_out.run, "{} (run {}) and {} (run {}) come from different oracle runs; rerun the oracle", fixed.dir.display(), fixed.run, held_out.dir.display(), held_out.run);
+    let longest = fixed.prompts()?.iter().map(Vec::len).max().unwrap_or(0);
+    for (n, p) in held_out.prompts()?.iter().enumerate() {
+        ensure!(p.len() <= longest, "{}: held-out prompt {n} is {} tokens, longer than the longest fixed prompt ({longest}); the limits come from the fixed set's noise floor, which covers only the positions it reaches", held_out.dir.display(), p.len());
+    }
     Ok(())
 }
 

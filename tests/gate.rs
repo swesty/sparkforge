@@ -1016,7 +1016,7 @@ fn requests_are_refused_for_a_set_of_one_token_prompts() {
 fn requests_are_refused_for_a_held_out_set_the_fixed_limits_cant_judge() {
     // A held-out reference with one layer boundary fewer than the fixed set's limits: valid files,
     // the same run, but the gate could only fail it after a whole engine run.
-    let fixed = fixed_bundle("req-layers", &prompts(2, 4), "run-a", None);
+    let fixed = fixed_bundle("req-layers", &prompts(2, 5), "run-a", None);
     let held = scratch("req-layers-held");
     let p = prompts(2, 5);
     put(&held, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "held_out": p })).unwrap());
@@ -1057,7 +1057,7 @@ fn a_transcript_is_refused_for_prompts_it_was_not_recorded_for() {
 fn requests_are_refused_when_the_reference_fails_its_own_gate() {
     // A NaN activation at a decode position of a held-out reference: every file is valid, but no
     // engine could pass the set, so no engine is run.
-    let fixed = fixed_bundle("req-self", &prompts(2, 4), "run-a", None);
+    let fixed = fixed_bundle("req-self", &prompts(2, 5), "run-a", None);
     let held = scratch("req-self-held");
     let p = prompts(1, 5);
     put(&held, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "held_out": p })).unwrap());
@@ -1069,4 +1069,21 @@ fn requests_are_refused_when_the_reference_fails_its_own_gate() {
     let e = format!("{:#}", gate::write_requests(&fixed, Some(&held), &mut out).unwrap_err());
     assert!(e.contains("fails its own gate") && e.contains("hidden.1 relative RMS"), "{e}");
     assert!(out.is_empty());
+}
+
+#[test]
+fn a_held_out_prompt_longer_than_every_fixed_prompt_is_refused() {
+    // The floor comes from the fixed set and an engine's error grows with position, so a held-out
+    // position past the fixed set's longest prompt would be judged against a floor that never saw it.
+    let fixed = fixed_bundle("longer-fixed", &[vec![1, 2, 3, 4, 5, 6], vec![1, 9, 8, 7]], "run-a", None);
+    let held = held_out_bundle("longer-held", &[vec![1, 4, 4, 4], vec![1, 5, 5, 5, 5, 5, 5]], "run-a");
+    let e = format!("{:#}", gate_with(Fault::default(), &fixed, Some(&held)).unwrap_err());
+    assert!(e.contains("held-out prompt 1 is 7 tokens, longer than the longest fixed prompt (6)"), "{e}");
+    let mut out = vec![];
+    let e = format!("{:#}", gate::write_requests(&fixed, Some(&held), &mut out).unwrap_err());
+    assert!(e.contains("longer than the longest fixed prompt"), "{e}");
+    assert!(out.is_empty());
+    // As long as the longest fixed prompt is fine.
+    let held = held_out_bundle("longer-held-ok", &[vec![1, 4, 4, 4], vec![1, 5, 5, 5, 5, 5]], "run-a");
+    assert!(gate_with(Fault::default(), &fixed, Some(&held)).unwrap().pass);
 }

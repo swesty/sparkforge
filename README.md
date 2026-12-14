@@ -135,7 +135,7 @@ value, so one rounding flip there can put a correct engine over a limit that is 
 is short, holds extra answers, or breaks the protocol. The
 metrics are `harness/src/sparkforge_harness/floor.py`'s. Because the pipe returns activations only for decode
 positions, the limits come from a floor recomputed from the oracle's two reference runs over those same
-positions. The gate first checks that the same computation over every position reproduces `floor.json`. Every
+positions. The gate first checks that the same computation over every position reproduces `floor.json`. An engine's error grows with position, so the floor must cover every position the gate judges: four of the fixed prompts reach the 256-token cut, and the oracle and the gate both refuse a held-out prompt longer than the longest fixed one. Every
 bundle file is read only after its sha256 digest and size match the bundle's manifest. A golden dump from any
 other engine is used by writing it in the oracle's format.
 
