@@ -99,7 +99,9 @@ CTAs with 3 K splits, 8 warps each (measured: baseline run output; code: `plan_m
 | PDL phase 2 on the decode graph: dense GEMVs prefetch before the wait, MoE kernels wait first | `moe_mixed_down`'s critical-path time rose 1.08 ms per step while the step fell 0.56 ms overall | measured: probes:SHA-948-pdl/README.md |
 | SHA-995: `moe_mixed_gate_up` waits, fences, then releases `moe_mixed_down`; down prefetches its routed tiles (reading `ids` with `__ldcg` as a hint) and both kernels prefetch the shared expert's rows before their wait | adopted. Paired 4K step against main `68db8e5`, 6 of 6 pairs faster (p = 1/64): median 0.28 ms per step (about 0.8%), mean 0.74 ms inflated by one slow base run, sign-test bounds +0.02 to +3.16 ms. Greedy output identical in all 12 runs. The chained layer in `verify` gained about 5 µs per layer | measured: probes:SHA-995-moe-down-prefetch/README.md, runs `2026-12-11-SHA-995-step-*` |
 | SHA-942 E1: `moe_router` variants in `verify` (rotated weights, beside the lane): each lane's 10 weight vectors in registers before the PDL wait; a one-warp top-k; both; each CTA's rows L2-prefetched before the wait | registers before the wait: router PDL-chained to itself 17.6 → 12.4 µs (8 of 8 rounds; 211 GB/s), plain 16.2 → 17.4 µs, MoE layer chain −1.95 µs median (5 of 8). One-warp top-k: no change, plain or chained. L2 prefetch: router chain −2.1 µs but MoE layer chain +4.0 µs (5 of 5 slower). **Not adopted:** the paired 4K step against main `de0ae17` found no gain: the change was slower in 5 of 6 pairs (differences, base minus change: +0.022, −0.112, −0.641, −0.056, −0.033, −0.101 ms; mean −0.153 ms). p(slower) is 0.031 by the exact one-sided randomization test on the mean over all 64 sign assignments (SHA-1057's `paired.py`); a sign test on the count alone gives 0.109. The judge's verdict was NO GAIN, not SLOWER, which needs p ≤ 1/64. In the trace the router is charged 412 µs less per step and `gemv_hc_up`, the bandwidth-bound kernel before it, 433 µs more: the router's 2.6 MB stream during `gemv_hc_up` and take DRAM time from it. The change was reverted; its commits stay in SHA-942's history (`b880620`, `826a0be`). The router-on-router chain had overstated the gain because its predecessor leaves DRAM idle. With its weights in registers the router still costs 10.9 µs per launch, all of it after the wait | measured: probes:SHA-942-moe-router/README.md |
-| SHA-942 E4: `%globaltimer` stamps per phase in `moe_router` and `moe_mixed_gate_up`, `verify`'s `moe layer pdl` row, main's router (beside the lane, 3 rounds, means over 32 layers) | after the wait: staging `x` 0.93–1.12 µs; the 2.62 MB weight stream 12.4–13.9 µs (189–211 GB/s); the counter 0.79–0.90 µs; loading the keys 0.31–0.33 µs; the top 10 2.21–2.25 µs; softmax and the ids write 0.31–0.34 µs; the handoff to gate/up's wait release 0.92–0.93 µs in each run's first 32 layers and 3.09–3.26 µs after them. The last shared gate/up CTA entered before the router's ids in 0 of 32 layers in every line. The stamps add about 0.4 µs to the router-only row | measured: probes:SHA-942-moe-router/README.md, runs `2026-12-13-SHA-942-e4-*` |
+| SHA-942 E4: `%globaltimer` stamps per phase in `moe_router` and `moe_mixed_gate_up`, `verify`'s `moe layer pdl` row, main's router (beside the lane, 3 rounds, means over 32 layers) | after the wait: staging `x` 0.93–1.12 µs; the 2.62 MB weight stream 12.4–13.9 µs (189–211 GB/s); the counter 0.79–0.90 µs; loading the keys 0.31–0.33 µs; the top 10 2.21–2.25 µs; softmax and the ids write 0.31–0.34 µs; the handoff to gate/up's wait release 0.92–0.93 µs in each run's first 32 layers and 3.09–3.26 µs after them (the second value is an artifact of the stamps' own printf: E5). The last shared gate/up CTA entered before the router's ids in 0 of 32 layers in every line. The stamps add about 0.4 µs to the router-only row | measured: probes:SHA-942-moe-router/README.md, runs `2026-12-13-SHA-942-e4-*` |
+| SHA-942 E5: E4's stamps logged per layer and split into replays offline; gate/up counts its CTAs that entered before the router's ids | the PDL handoff is 0.94–1.17 µs in every replay (plain launch 2.9–3.3 µs). 125 of 125 routed and 18 of 81 shared gate/up CTAs entered before the ids, in every layer; the last shared CTA issued its prefetch about 70 µs after the ids. Phases otherwise as E4 | measured: probes:SHA-942-moe-router/README.md, runs `2026-12-13-SHA-942-e56-e5-*` |
+| SHA-942 E6: the router's top 10 by a threshold (the 10th largest of 16 group maxima, at most 320 candidates) and a parallel rank, no serial rounds; same ids and weights | top-10 phase 2.21 → 0.42–0.51 µs. `moe layer pdl` faster in 7 of 9 rounds (median −2.3 µs per layer). `moe_router` row 16.1 → 18.3 µs, its all-tie input (zero weights) being the rank scan's worst case; variants with one atomic per warp, an early-exit scan or a warp per candidate read 18–23 µs there. **Not adopted:** the paired 4K step against the branch head (src = main `9c11372`) gave NO GAIN: mean d +0.111 ms per token, faster in 8 of 10 pairs, p(gain) 0.057 > 1/64. Greedy output identical in all 20 runs | measured: probes:SHA-942-moe-router/README.md, runs `2026-12-13-SHA-942-e56-*`, `2026-12-14-SHA-942-e6step-*` |
 | gb10-kernel-lab: profile vLLM's b12x prefill MoE kernel (4,096-token chunks) toward a rewrite | it filled L2 from DRAM at 178 GB/s, 75% of achievable, reading only 8% more than the unique bytes; the rewrite was stopped as worth 3–5% of prefill. Prefill, not decode, but the same lesson: measure the floor before a rewrite | measured: lab:REPORT.md §13.11 |
 
 ## Published, not yet tried on GB10
@@ -156,29 +158,35 @@ tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before tr
   isolated router with the top-k skipped, with all 10 loads per lane issued at once, and with a one-warp top-k, to split
   its time between the stream and the tail; then the `moe layer pdl` row with the router's weights in registers or L2
   before its wait. Answered (SHA-942, "Tried, and what happened"): loading the weights before the wait only moves
-  their DRAM time into `gemv_hc_up`, and the step does not gain; the top-k's barriers cost nothing measurable.
-  E4 (SHA-942, "Tried, and what happened") split the router's time after its wait into phases. The part a redesign could remove (the counter, loading the keys,
-  the top-k, the ids write and the handoff) is 4.6–6.9 µs per launch, and the top-k is the largest fixed piece at
-  2.2 µs (measured). A router that writes only its logits, with each `moe_mixed_gate_up` CTA taking the top 10
-  itself, is dropped. The top-k would stay on the critical path inside gate/up, so only the counter and the write
-  (about 1.1 µs) would go. And something would still have to publish the current token's ids for
-  `moe_mixed_down`'s prefetch, which reads `ids` as a hint, or that prefetch would fetch the previous token's
-  experts. Still open:
-  - **A faster top-k in the router**, which keeps the router writing `ids` as now, so down's prefetch is unchanged.
-    Each warp takes the top 10 of its 64 keys with shuffles, then one warp merges the 80 candidates, with no block
-    barrier per round. Saving 1.2–1.7 µs per launch is an unverified estimate. Decision experiment: the variant in
-    `verify`, with bitwise ids and weights against main's router, judged on the `moe layer pdl` row, then on the
-    paired 4K step.
-  - **The handoff** is 0.9 µs in each run's first 32 PDL-chained layers and 3.1–3.3 µs after them (measured; cause
-    unknown). Decision experiment: one stamp line per replay, and a stamp in `moe_mixed_down`.
-  - **How much of a shorter router reaches the step depends on when `moe_mixed_gate_up`'s shared prefetch starts and
-    finishes**, relative to the router's handoff. If the prefetch ends no earlier than the original handoff, a shorter
-    router gains nothing: gate/up still waits for those rows. If the prefetch finishes before the shortened handoff,
-    the router's whole saving reaches the step. In E4 the last of the 81 shared CTAs never entered before the router's
-    ids (0 of 32 layers in every line; measured). How many entered earlier, and when their prefetch finished, was
-    not recorded. So no per-step gain is claimed from the router's timing alone. Decision experiment: stamp each
-    shared CTA's entry and prefetch issue against the router's ids write. A gain counts only when the paired 4K
-    step shows it.
+  their DRAM time into `gemv_hc_up`, and the step does not gain. A one-warp top-k gave no measurable net change, plain or chained. That
+  tests one implementation (still 10 serial rounds), not the cost of the barriers alone, which was not isolated.
+  E4 and E5 (SHA-942, "Tried, and what happened") split the router's time after its wait into phases. The part a
+  redesign could remove (the counter, loading the keys, the top-k, the ids write and the handoff) is about 4.6 µs
+  per launch in the PDL chain, and the top-k is the largest fixed piece at 2.2 µs (measured). The PDL handoff is
+  0.9–1.2 µs in every replay (E5). E4's second regime of 3.1–3.3 µs was an artifact of its own printf. A router
+  that writes only its logits, with each `moe_mixed_gate_up` CTA taking the top 10 itself, is dropped. The top-k
+  would stay on the critical path inside gate/up, so only the counter and the write (about 1.1 µs) would go. And
+  something would still have to publish the current token's ids for `moe_mixed_down`'s prefetch, which reads
+  `ids` as a hint, or that prefetch would fetch the previous token's experts.
+  E6 replaced the 10 rounds with a group-maximum threshold and a parallel rank (same ids, same order). The top-k
+  phase fell from 2.2 to 0.5 µs, and `moe layer pdl` was faster in 7 of 9 rounds. But the paired 4K step judged
+  NO GAIN: the mean was +0.111 ms per token and the change was faster in 8 of 10 pairs, but p(gain) was 0.057
+  (measured). E6 is not adopted. Still open:
+  - **Whether a 0.1 ms change can be shown at all.** One pair of 4K steps varies by ±0.3 ms. A new pre-registered
+    test needs more pairs (about 16) or a lower-variance step metric. Until then, router changes under about
+    0.2 ms per step cannot be judged.
+  - **How much of a shorter router the shared prefetch absorbs.** Gate/up's 206 CTAs do not all fit at once. In E5,
+    125 routed and 18 of the 81 shared CTAs were resident before the router's ids in every layer, and the last
+    shared CTA issued its prefetch about 70 µs after them (measured). Only those 18 shared CTAs' rows, about 0.38 MB
+    or 1.5 µs of DRAM time at 262.6 GB/s, can stream during the router. That bounds how much DRAM work a shorter
+    router can push into gate/up. It is an upper bound because those CTAs issued their prefetch at least 20 µs
+    before the ids (inference: most of their rows are probably in L2 by then). When the rows actually arrive is not
+    observable from timestamps. Decision experiment if it matters: Nsight Compute's
+    `lts__t_sectors_srcunit_tex_lookup_miss` on gate/up's shared CTAs, with and without the router before them.
+  - **`verify`'s `moe_router` row times an all-tie input.** It streams zero weights (`s.alloc_zeros` for `big` in
+    `moe_router()` in `src/verify.rs`), so every logit is 0 and the keys order by id alone (code). A data-dependent
+    top-k pays its worst case there: E6 and its variants read 18–23 µs against main's 16 µs, while the layer rows,
+    whose logits are distinct, got faster. Judge a router change on the layer rows and the step, not on that row.
 - **Why does Qwen3-30B-A3B's grouped gate/up read 240 GB/s and Flash Next's 223?** Shapes differ (8 experts of
   1,536 × 2,048 against 10 of 1,280 × 2,560), and so do splits per tile. Not explained. Decision experiment: time the
   Flash Next shape with 8 experts and the Qwen shape with 10 in one session.
