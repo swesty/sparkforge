@@ -247,7 +247,7 @@ def test_the_oracle_splits_fixed_and_held_out_sets_with_a_floor_and_manifests(tm
     assert manifest["format"] == FORMAT and manifest["set"] == "fixed"
     assert manifest["checkpoint_identity"] == checkpoint_identity(model)
     floor = json.loads((out / "floor.json").read_text())
-    assert floor["runs"] == ["sdpa", "eager"] and len(floor["per_layer_error"]) == 3
+    assert floor["runs"] == ["sdpa", "eager"] and len(floor["per_layer_error"]) == len(floor["per_layer_rel_rms"]) == 3
     # Nothing held out is reachable from --out: not its token ids, not its references.
     assert json.loads((out / "prompts.json").read_text()).keys() == {"fixed"}
     assert len(json.loads((out / "prompts.json").read_text())["fixed"]) == len(FIXED)
@@ -802,6 +802,19 @@ def test_a_held_out_prompt_that_matches_a_fixed_one_after_cutting_is_refused():
         tokenize_sets(WordTokenizer(), 4096, [" ".join(FIXED[1].split()[:5])])  # a prefix of a fixed prompt
     sets = tokenize_sets(WordTokenizer(), 16, TEST_HELD_OUT)
     assert len(sets["held_out"]) == len(TEST_HELD_OUT)
+
+
+def test_a_held_out_prompt_longer_than_every_fixed_prompt_is_refused():
+    # The limits come from the fixed set's noise floor, and an engine's error grows with position.
+    from sparkforge_harness.prompts import tokenize_sets
+    longest = max(len(t.split()) for t in FIXED) + 1  # WordTokenizer: one id per word, plus BOS
+    words = [f"w{i}" for i in range(longest)]
+    with pytest.raises(PromptError, match=f"held-out prompt 1 is {longest + 1} tokens, longer than the longest fixed "
+                                          f"prompt \\({longest}\\)"):
+        tokenize_sets(WordTokenizer(), 4096, ["a short one", " ".join(words)])
+    # As long as the longest fixed prompt is fine, and the cut applies before the comparison.
+    assert len(tokenize_sets(WordTokenizer(), 4096, [" ".join(words[:-1])])["held_out"][0]) == longest
+    assert len(tokenize_sets(WordTokenizer(), 16, [" ".join(words)])["held_out"][0]) == 16
 
 
 def test_the_oracle_refuses_a_held_out_prompt_that_cuts_to_a_fixed_one(tmp_path):

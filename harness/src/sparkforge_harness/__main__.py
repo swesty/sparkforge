@@ -90,7 +90,8 @@ def main(argv: list[str] | None = None) -> int:
         floor = json.loads((a.out / "floor.json").read_text())
         print(f"oracle: {len(manifest['files'])} files in {a.out}, held-out set in {a.judge_out}; "
               f"floor top-1 agreement {floor['top1_agreement']:.4f}, "
-              f"worst layer error {max(floor['per_layer_error']):.3e}")
+              f"worst layer relative RMS {max(floor['per_layer_rel_rms']):.3e} "
+              f"(largest-element error {max(floor['per_layer_error']):.3e})")
         return 0
     if a.cmd == "speedbar":
         from .speedbar import Terminated, stop_on_signals

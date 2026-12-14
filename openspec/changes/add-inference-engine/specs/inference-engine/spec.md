@@ -182,11 +182,24 @@ appears in a later lookup.
 Before a model's tok/s is recorded as a milestone, its engine MUST pass a per-layer activation
 comparison and a teacher-forced check against a reference engine on a fixed reference set. Each
 error SHALL be at most 1.5 times the reference engine's own noise floor, and top-1 agreement SHALL
-meet a minimum rather than fall inside a band.
+meet a minimum rather than fall inside a band. The per-layer error SHALL be the relative RMS
+pooled over the prompt set, at positions the noise floor covers.
 
 #### Scenario: Golden diff
 - **WHEN** the engine processes a teacher-forced reference sequence
-- **THEN** it reports per-layer error, top-1 agreement, logprob differences and mean log-likelihood, each with a PASS or FAIL against its limit
+- **THEN** it reports per-layer relative RMS, top-1 agreement, logprob differences and mean log-likelihood, each with a PASS or FAIL against its limit
+
+#### Scenario: Rounding flip at the largest value
+- **WHEN** an engine's activations differ from the floor run only by two more bf16 steps at a layer's largest value
+- **THEN** the per-layer check passes
+
+#### Scenario: Zeroed attention head
+- **WHEN** one attention head's output is zeroed at every position of a layer
+- **THEN** the per-layer check fails at that layer
+
+#### Scenario: Held-out prompt longer than the floor
+- **WHEN** a held-out prompt is longer than every fixed prompt
+- **THEN** the gate refuses the held-out set instead of judging it
 
 #### Scenario: Closer than the band
 - **WHEN** top-1 agreement is 97.5%, above the reference engine's 96.5–97.1% noise band
