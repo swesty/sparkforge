@@ -105,7 +105,7 @@ See proposal.md (Why). The numbers below come from the research recorded in the 
    - **Per-layer golden diff:** activations dumped teacher-forced from a 4-layer side engine of the fleet stack, compared with the engine's per-layer output.
    - **Reference set:** checked into the repo as token ids: the 4 fleet A/B prompts plus 16 chat transcripts, 256 target tokens each.
    - **Noise floor, measured once:** two fleet-engine runs on the reference set that differ only in kernel rounding (the comparison behind the fleet's 96.5–97.1% top-1 band [obs]). It records:
-     - per-layer activation error, from the side engine;
+     - per-layer activation error, from the side engine: the relative RMS ‖engine − reference‖₂ / ‖reference‖₂ at each layer boundary, pooled over every prompt of the set (squared differences summed over the set's positions, over squared reference values summed). The largest element's error, max|d| / max|r|, is reported for information only;
      - top-1 agreement;
      - mean and 99th-percentile absolute logprob difference of the reference tokens;
      - the difference in mean reference-token log-likelihood.
@@ -116,6 +116,12 @@ See proposal.md (Why). The numbers below come from the research recorded in the 
      - every other metric at most 1.5 times its noise floor. The log-likelihood term catches errors that keep the argmax, such as a mis-scaled output head.
 
      Only a passing run's logprob figures become the baseline for the precision gate (decision 9).
+   - **Why the per-layer error is a pooled relative RMS (SHA-1001, measured on spark-5, Llama 3.1 8B, HF oracle run 6368f66b14374120a20ef707d4489a4f, gate at e6863b7):**
+     - The largest-element error moves in whole bf16 steps of the largest value, and its floor is one or two such steps, so it put a correct GPU engine at exactly 1.000× its limit (layers 29 and 30).
+     - An engine's error grows with position, and so does the floor's (layer 18: 1.25e-2 at positions 1–31, 1.62e-2 at 192–255). With 4 fixed prompts of at most 109 tokens, the correct engine failed 8 held-out prompts of up to 256 tokens by 1.03–1.10×. The fixed set must therefore reach every position the gate judges: four fixed prompts reach the 256-token cut, and a held-out prompt longer than every fixed prompt is refused.
+     - One prompt's error depends on its content: a service log runs about twice the other prompts. Taking the worst prompt let it fail sparkforge's CPU reference at 1.06×, while pooling over the set does not.
+     - Pooled relative RMS, worst layer as a fraction of its limit (fixed / held-out set): GPU engine 0.645 / 0.677, CPU reference 0.637 / 0.776. Five bug checkpoints fail it on both sets: one attention head zeroed (layer 10) 1.78 / 1.69, MLP gate and up swapped 44 / 43, RoPE θ 10000 22 / 22, Llama 3 RoPE scaling removed 1.70 / 2.10, RMSNorm ε 1e-6 13 / 12.
+     - Relative RMS misses a 1% scale error at one layer (0.97× on the held-out set). The logit checks are the guard for errors that small.
    - **Llama first:** SHA-755 proves the runtime on Llama 3.1 8B BF16, which has a simple Hugging Face reference, before Flash Next.
    - *Alternative:* a full scalar Rust reference of GDN, QSA, HC and PLE. Rejected for now: costly, and part of the math is still unread in the fork's source.
 
@@ -130,7 +136,7 @@ See proposal.md (Why). The numbers below come from the research recorded in the 
    | M0 | Flash Next config parsed and planned | 7.34 GB/token ±1%, ceiling 33 tok/s |
    | M1 | Mixed-format loader | load time and resident GiB under the guard |
    | M2 | Standalone decode kernels (`verify --bench`) | GB/s per kernel (≥ 225 for GEMVs ≥ 10 MB), error ≤ 1/64 |
-   | M3 | Golden diff | per-layer error, final-layer top-1 agreement |
+   | M3 | Golden diff | per-layer relative RMS, final-layer top-1 agreement |
    | M4 | End-to-end decode, no MTP, graph per step | tok/s at 4K/32K/128K (≥ 28) |
    | M5 | Fusions + PDL | launches per step (≤ 370), tok/s delta |
    | M6 | MTP k=4 | tok/s on the A/B prompts vs ~50; acceptance; greedy identical |
