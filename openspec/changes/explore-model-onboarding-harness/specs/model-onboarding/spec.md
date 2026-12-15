@@ -427,11 +427,27 @@ Both engines SHALL be timed at a client on the host from the prefill request to 
 
 ### Requirement: Every timed step is also a checked step
 
-Every decode step the judge times SHALL come from a held-out sequence, and its reply SHALL be checked with the gate's top-1 and logprob limits. The step that consumes the sequence's token at position p SHALL name the token at p+1 as expected, and SHALL be compared with the oracle's top-1 for position p+1 and its log P(token at p+1 | tokens up to p).
+Every decode step the judge times SHALL come from a held-out sequence, and its reply SHALL be checked with the gate's top-1 and logprob limits. The step that consumes the sequence's token at position p SHALL be compared with the oracle's top-1 for position p+1 and its log P(token at p+1 | tokens up to p).
 
 #### Scenario: Fast but wrong on timed steps
 - **WHEN** a candidate passes the correctness pass but its top-1 agreement on the timed steps is below the gate's minimum
 - **THEN** the judge discards it
+
+### Requirement: A prediction is answered before its token is sent
+
+The judge SHALL NOT send the token at a position in any request until it has read the reply holding the candidate's top-1 for that position. The logprob for the position comes from the reply to the next request, which consumes that token, and after the last step of a sequence from the reply to a score request.
+
+#### Scenario: Copying the scored token
+- **WHEN** a candidate reports as each top-1 the last token it has seen in any request, with correct logprobs, on a sequence where its own ranking differs from the reference
+- **THEN** its top-1 agreement is what its own ranking earns, and the judge discards it
+
+### Requirement: A reply is bound to its request
+
+The judge SHALL put a random id of its own choosing last in each request, and SHALL accept a reply only if it echoes that id.
+
+#### Scenario: Reply sent ahead of its request
+- **WHEN** a candidate writes a well-formed reply before the request it answers has been sent
+- **THEN** the reply does not carry that request's id, and the judge counts the candidate as broken
 
 ### Requirement: Checks inside the candidate container can only reject
 
