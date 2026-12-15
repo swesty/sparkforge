@@ -192,8 +192,11 @@ tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before tr
     `moe layer pdl` row and gate/up's first-to-last CTA span. The slope of the layer time against the added delay is
     the layer's sensitivity to a later handoff; it cannot show what an earlier one saves, since every spin moves the
     handoff later. The gap between E6 and main at the same spin measures an earlier handoff under comparable
-    conditions. If that gap is smaller at a spin of 0 than at 4 or 8 µs, something that completes just before the
-    baseline handoff (the shared prefetch is the candidate) limits what a shorter router can save.
+    conditions. If that gap is smaller at a spin of 0 than at 4 or 8 µs, other work overlapping the handoff masks
+    part of a shorter router at zero delay. That result does not say whether the work finishes before or after
+    the original handoff: a prerequisite ready 1 µs after it also hides the gap at a spin of 0 and exposes it at 4.
+    Saying when the shared rows become usable needs completion timing, such as a stamp taken in gate/up after its
+    first read of a prefetched shared row returns, on both sides of the handoff.
   - **`verify`'s `moe_router` row times an all-tie input.** It streams zero weights (`s.alloc_zeros` for `big` in
     `moe_router()` in `src/verify.rs`), so every logit is 0 and the keys order by id alone (code). A data-dependent
     top-k pays its worst case there: E6 and its variants read 18–23 µs against main's 16 µs, while the layer rows,
