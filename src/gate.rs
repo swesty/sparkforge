@@ -28,11 +28,24 @@
 //!   log-likelihoods, averaged over prompts.
 //!
 //! An engine is observed over the step pipe (`crate::serve`): a prefill of the first token, then one
-//! decode per token with its successor as `expect` and `activations` on. The last row has no
-//! successor, so it names the prompt's first token ([`probe`]): its logprob only shows whether every
-//! logit was finite, and its echo puts that first token in the answers too, so a transcript recorded
+//! decode per later token with `activations` on, then one score request. No request names a token
+//! before the answer holding that position's top-1: each decode answer carries the logprob of the
+//! token it consumed, which is the row before's. The last row has no successor, so the score
+//! request names the prompt's first token ([`probe`]): its logprob only shows whether every logit
+//! was finite. Every request carries an id, and every answer must echo it. In the stream written
+//! here the id is made from the tokens the engine has been sent so far and the request's place
+//! ([`request_id`]), so it tells an engine nothing about tokens to come, and a transcript recorded
 //! for other prompts is refused instead of judged. No request depends on an answer, so the whole
-//! request stream is fixed by the bundle ([`requests`], [`write_requests`]). The gate judges a
+//! request stream is fixed by the bundle ([`requests`], [`write_requests`]). A transcript shows what
+//! an engine answered, not when: an engine that is handed the whole stream at once can read ahead.
+//! A judge that does not trust the engine sends each request only after the answer before it, and
+//! makes each id unguessable with a random number of its own ([`requests_with`], [`observe_with`]):
+//! the id is still a digest over the tokens sent, so answers recorded under those numbers are
+//! refused for any other prompt.
+//!
+//! Copying is not ruled out where it is right: an engine that reports the token it last consumed
+//! as its top-1 agrees with the reference wherever the reference's top-1 repeats that token, so the
+//! protocol bounds what copying earns to that share, and the top-1 minimum does the rest. The gate judges a
 //! recorded transcript of the engine's answers ([`Replay`]) and never runs the engine itself:
 //! whoever runs it (a shell pipeline, the onboarding judge's candidate container) owns its
 //! lifetime, its deadline and its exit status.
@@ -712,9 +725,9 @@ pub fn unbase64(s: &str) -> Result<Vec<u8>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireAnswer {
+    id: Option<String>,
     position: Option<usize>,
     top1: Option<u32>,
-    expect: Option<u32>,
     #[serde(default, deserialize_with = "present")]
     logprob: Option<Option<f64>>,
     activations: Option<WireActivations>,
@@ -734,21 +747,38 @@ struct WireActivations {
 }
 
 struct Step {
-    top1: u32,
+    /// Absent from a score answer.
+    top1: Option<u32>,
+    /// Absent from a prefill answer; `Some(None)` is the pipe's `null`, a logit that wasn't finite.
     logprob: Option<Option<f64>>,
     hidden: Option<Vec<Vec<f32>>>,
 }
 
-fn step(t: &mut impl Transport, request: &str, position: usize, expect: Option<u32>, boundaries: usize, width: usize) -> Result<Step> {
+/// What a request is, which fixes what its answer must and must not hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A top-1 and nothing else.
+    Prefill,
+    /// A top-1 and the consumed token's logprob.
+    Decode,
+    /// A logprob and no top-1.
+    Score,
+}
+
+fn step(t: &mut impl Transport, request: &str, id: &str, position: usize, kind: Kind, boundaries: usize, width: usize) -> Result<Step> {
     let line = t.ask(request)?;
+    // A derived struct also accepts its fields positionally from a JSON array, so only an object is
+    // an answer (`serve::Request::parse` guards requests the same way). JSON text that starts with
+    // a brace is an object or not JSON at all.
+    ensure!(line.trim_start().starts_with('{'), "the engine's answer to {request} is not a JSON object");
     let a: WireAnswer = serde_json::from_str(&line).with_context(|| format!("the engine's answer to {request} is not a step answer"))?;
     if let Some(e) = a.error {
         bail!("the engine refused {request}: {e}");
     }
+    ensure!(a.id.as_deref() == Some(id), "the engine echoed id {:?} to {request}", a.id);
     ensure!(a.position == Some(position), "the engine answered position {:?} to {request}, expected {position}", a.position);
-    let top1 = a.top1.with_context(|| format!("the engine's answer to {request} has no top1"))?;
-    ensure!(a.expect == expect, "the engine echoed expect {:?} to {request}", a.expect);
-    ensure!(a.logprob.is_some() == expect.is_some(), "the engine's answer to {request} has a logprob exactly when none was asked for, or none when one was");
+    ensure!(a.top1.is_some() == (kind != Kind::Score), "the engine's answer to {request} {}", if kind == Kind::Score { "has a top1, which a score answer does not" } else { "has no top1" });
+    ensure!(a.logprob.is_some() == (kind != Kind::Prefill), "the engine's answer to {request} {}", if kind == Kind::Prefill { "has a logprob, which a prefill answer does not" } else { "has no logprob" });
     if let Some(Some(lp)) = a.logprob {
         ensure!(lp <= 0.0, "the engine's answer to {request} has logprob {lp}, above 0, which no probability has");
     }
@@ -770,56 +800,114 @@ fn step(t: &mut impl Transport, request: &str, position: usize, expect: Option<u
             )
         }
     };
-    Ok(Step { top1, logprob: a.logprob, hidden })
+    Ok(Step { top1: a.top1, logprob: a.logprob, hidden })
 }
 
-/// Drives an engine teacher-forced over `ids`: a prefill of the first token, then a decode of each
-/// later one, each naming its successor as expected and every decode asking for activations.
-/// `boundaries` and `width` are the reference's, so a wrong-shaped answer is refused at once.
+/// Drives an engine teacher-forced over `ids` with the lines of [`requests`]: a prefill of the first
+/// token, a decode of each later one asking for activations, then a score of the [`probe`]. Row p's
+/// top-1 comes from the answer to request p, and its logprob from the answer to request p + 1, the
+/// first to hold the token at p + 1. `boundaries` and `width` are the reference's, so a
+/// wrong-shaped answer is refused at once.
 pub fn observe(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize) -> Result<Run> {
+    observe_over(t, ids, boundaries, width, requests_with(ids, |_| None)?)
+}
+
+/// [`observe`] with ids made from the caller's number for each request (`nonce(p)` for request p,
+/// called once each, in order; see [`request_id_with`]): for a judge that sends ids an engine
+/// can't guess, or that replays answers recorded under them.
+pub fn observe_with(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize, mut nonce: impl FnMut(usize) -> u64) -> Result<Run> {
+    observe_over(t, ids, boundaries, width, requests_with(ids, |p| Some(nonce(p)))?)
+}
+
+fn observe_over(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize, requests: Vec<(String, String)>) -> Result<Run> {
     let n = ids.len();
     let (mut top1, mut logprob) = (Vec::with_capacity(n), Vec::with_capacity(n));
     let mut hidden: Vec<Vec<f32>> = vec![Vec::with_capacity(n.saturating_sub(1) * width); boundaries];
     let mut final_logits_finite = true;
-    for (p, request) in requests(ids)?.iter().enumerate() {
-        let s = step(t, request, p + 1, Some(probe(ids, p)), boundaries, width)?;
-        top1.push(s.top1);
-        if p + 1 < n {
-            logprob.extend(s.logprob);
-        } else {
+    for (p, (id, request)) in requests.iter().enumerate() {
+        let kind = if p == 0 { Kind::Prefill } else if p < n { Kind::Decode } else { Kind::Score };
+        // A score predicts nothing new: its answer names the position the last decode predicted.
+        let s = step(t, request, id, (p + 1).min(n), kind, boundaries, width)?;
+        top1.extend(s.top1);
+        match kind {
+            Kind::Prefill => {}
+            Kind::Decode => logprob.extend(s.logprob),
             // The finiteness probe: its value is not compared, but `null` means a logit wasn't finite.
-            final_logits_finite = matches!(s.logprob, Some(Some(_)));
+            Kind::Score => final_logits_finite = matches!(s.logprob, Some(Some(_))),
         }
-        match (p, s.hidden) {
-            (0, None) => {}
-            (0, Some(_)) => bail!("the engine sent activations for a prefill"),
-            (_, None) => bail!("the engine sent no activations for a decode that asked for them"),
-            (_, Some(v)) => hidden.iter_mut().zip(v).for_each(|(h, v)| h.extend(v)),
+        match (kind, s.hidden) {
+            (Kind::Decode, None) => bail!("the engine sent no activations for a decode that asked for them"),
+            (Kind::Decode, Some(v)) => hidden.iter_mut().zip(v).for_each(|(h, v)| h.extend(v)),
+            (_, None) => {}
+            (Kind::Prefill, Some(_)) => bail!("the engine sent activations for a prefill"),
+            (Kind::Score, Some(_)) => bail!("the engine sent activations for a score"),
         }
     }
     Ok(Run { top1, logprob, positions: decode_positions(n), hidden, width, final_logits_finite })
 }
 
-/// The token the request at position `p` of `ids` names as `expect`: the next token, or at the last
-/// position, which has none, the prompt's first token. That last logprob is a probe only: the pipe
-/// answers `null` when any logit isn't finite, which is the one check the last row can get. Its
-/// echo carries the first token, so the echoes of a prompt's answers name every token of it.
-pub fn probe(ids: &[u32], p: usize) -> u32 {
-    ids.get(p + 1).copied().unwrap_or(ids[0])
+/// The token the score request that closes `ids` names: the prompt's first token. The last
+/// position has no successor, so its logprob is a probe only: the pipe answers `null` when any
+/// logit isn't finite, which is the one check the last row can get.
+pub fn probe(ids: &[u32]) -> u32 {
+    ids[0]
+}
+
+/// The id of request `p` of the stream for `ids`: 16 hex characters of a digest over `p` and the
+/// tokens the engine has been sent once it has read that request, `ids[..=p]` (all of `ids` for the
+/// closing score, whose token is the first). The stream is written before any engine runs, so its
+/// ids can't be random. Made this way, an id holds nothing of the tokens still to come (two
+/// prompts with a common start have the same requests, ids included, until the first token that
+/// differs), and the ids an engine echoes name the tokens its answers are for.
+pub fn request_id(ids: &[u32], p: usize) -> String {
+    request_id_with(ids, p, None)
+}
+
+/// [`request_id`] with the caller's number in the digest. With a random `nonce` an engine can't
+/// compute the id before it has read the request, and the id is still bound to the tokens sent: an
+/// answer recorded for one prompt carries an id no other prompt's request has, under the same
+/// numbers.
+pub fn request_id_with(ids: &[u32], p: usize, nonce: Option<u64>) -> String {
+    use sha2::Digest;
+    let sent = &ids[..(p + 1).min(ids.len())];
+    let mut h = sha2::Sha256::new();
+    h.update(b"sparkforge step request\0");
+    h.update((sent.len() as u64).to_le_bytes());
+    sent.iter().for_each(|t| h.update(t.to_le_bytes()));
+    h.update((p as u64).to_le_bytes());
+    match nonce {
+        None => h.update([0u8]),
+        Some(n) => {
+            h.update([1u8]);
+            h.update(n.to_le_bytes());
+        }
+    }
+    hex(&h.finalize()[..8])
 }
 
 /// The request lines that drive an engine teacher-forced over `ids`, the stream [`observe`] reads
-/// answers to: a prefill of the first token, then a decode of each later one, each naming its
-/// successor as expected (the last naming the [`probe`]) and every decode asking for activations.
+/// answers to: a prefill of the first token, then a decode of each later one asking for
+/// activations, then a score of the [`probe`]; `ids.len() + 1` lines. Each ends with its
+/// [`request_id`], written by hand because the id must be the line's last field.
 pub fn requests(ids: &[u32]) -> Result<Vec<String>> {
+    Ok(requests_with(ids, |_| None)?.into_iter().map(|(_, line)| line).collect())
+}
+
+/// [`requests`] with each id made by [`request_id_with`] from the caller's number for that request
+/// (`nonce(p)` for request p, called once each, in order): each id and its line.
+pub fn requests_with(ids: &[u32], mut nonce: impl FnMut(usize) -> Option<u64>) -> Result<Vec<(String, String)>> {
     ensure!(!ids.is_empty(), "an empty prompt");
-    Ok((0..ids.len())
+    (0..=ids.len())
         .map(|p| {
-            let mut req = if p == 0 { serde_json::json!({ "prefill": [ids[0]] }) } else { serde_json::json!({ "decode": ids[p], "activations": true }) };
-            req["expect"] = probe(ids, p).into();
-            req.to_string()
+            let id = request_id_with(ids, p, nonce(p));
+            let line = match p {
+                0 => format!(r#"{{"prefill":[{}],"id":"{id}"}}"#, ids[0]),
+                p if p < ids.len() => format!(r#"{{"decode":{},"activations":true,"id":"{id}"}}"#, ids[p]),
+                _ => format!(r#"{{"score":{},"id":"{id}"}}"#, probe(ids)),
+            };
+            Ok((id, line))
         })
-        .collect())
+        .collect()
 }
 
 /// Writes every request line for the fixed bundle at `fixed` and then the held-out bundle, in the

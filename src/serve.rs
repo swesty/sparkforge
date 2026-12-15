@@ -6,23 +6,37 @@
 //! One JSON object per line on stdin, one answer per line on stdout, in order:
 //!
 //! ```text
-//! {"prefill": [128000, 791, 6864], "expect": 315}   consumes positions 0..3, predicts position 3
-//! {"decode": 315, "expect": 9822}                    consumes position 3, predicts position 4
-//! {"decode": 9822, "activations": true}              consumes position 4, predicts position 5
+//! {"prefill": [128000, 791, 6864], "id": "00a1"}    consumes positions 0..3, predicts position 3
+//! {"decode": 315, "id": "00a2"}                     consumes position 3, predicts position 4
+//! {"decode": 9822, "activations": true, "id": "00a3"}   consumes position 4, predicts position 5
+//! {"score": 13, "id": "00a4"}                       consumes nothing: log P(13) at position 5
 //! ```
 //!
 //! A prefill starts a new sequence: it consumes its tokens at positions 0 to n-1. A decode request
-//! consumes one token at the next position. Every answer predicts the position after the last token
-//! consumed: `position`, the engine's greedy `top1` for it, and, when the request names an `expect`
-//! token, that token's natural-log probability under the step's logits (`logprob`, one log-softmax
-//! in f64 over the whole vocabulary; `null` when any logit is not finite). A decode request may
-//! ask for `activations`: the residual stream at the consumed position at every layer boundary the
-//! oracle records (`hidden.0` is the embedding, `hidden.i` the output of decoder block i), each as
-//! base64 of little-endian bf16.
+//! consumes one token at the next position. The answer to either predicts the position after the
+//! last token consumed: `position` and the engine's greedy `top1` for it.
+//!
+//! No request names a token for a position whose `top1` has not been answered, so an engine cannot
+//! copy the token it is scored on into its prediction. The token's probability is asked for
+//! afterwards. A decode answer also carries `logprob`: the natural-log probability the token it
+//! consumed had under the logits of the answer before (one log-softmax in f64 over the whole
+//! vocabulary; `null` when any logit is not finite). A `score` request asks the same of one token
+//! at the position last predicted, runs no step and moves nothing; it is how the last position of a
+//! sequence gets its logprob.
+//!
+//! Every request carries an `id` (1 to 64 characters of `0-9a-f`, however the JSON string spells
+//! them) as its last field, and its answer echoes it. A caller that picks ids at random knows an answer was written after its request was
+//! read to the end. An error answer echoes the id when the request could be read that far.
+//!
+//! A decode request may ask for `activations`: the residual stream at the consumed position at every
+//! layer boundary the oracle records (`hidden.0` is the embedding, `hidden.i` the output of decoder
+//! block i), each as base64 of little-endian bf16.
 //!
 //! ```text
-//! {"position": 4, "top1": 9822, "expect": 9822, "logprob": -0.41}
-//! {"position": 5, "top1": 13, "activations": {"dtype": "bf16", "hidden": ["<base64>", ...]}}
+//! {"id": "00a1", "position": 3, "top1": 315}
+//! {"id": "00a2", "position": 4, "top1": 9822, "logprob": -0.41}
+//! {"id": "00a3", "position": 5, "top1": 13, "logprob": -0.07, "activations": {"dtype": "bf16", "hidden": ["<base64>", ...]}}
+//! {"id": "00a4", "position": 5, "logprob": -1.3}
 //! {"error": "a decode request before any prefill"}
 //! ```
 //!
@@ -64,19 +78,62 @@ pub trait StepEngine {
 struct Wire {
     prefill: Option<Vec<u32>>,
     decode: Option<u32>,
-    expect: Option<u32>,
+    score: Option<u32>,
     #[serde(default)]
     activations: bool,
+    id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    Prefill { tokens: Vec<u32>, expect: Option<u32> },
-    Decode { token: u32, expect: Option<u32>, activations: bool },
+    Prefill { tokens: Vec<u32> },
+    Decode { token: u32, activations: bool },
+    /// log P(`token`) at the position last predicted. Runs no step.
+    Score { token: u32 },
+}
+
+/// The longest request id, in characters.
+pub const ID_LIMIT: usize = 64;
+
+/// Whether `id` is 1 to [`ID_LIMIT`] characters of `0-9a-f`.
+pub fn valid_id(id: &str) -> bool {
+    (1..=ID_LIMIT).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The keys of a JSON object in the order they are written, as decoded strings: `"\u0069d"` is `id`.
+struct Keys(Vec<String>);
+
+impl<'de> Deserialize<'de> for Keys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Keys;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Keys, A::Error> {
+                let mut keys = vec![];
+                while let Some(k) = map.next_key::<String>()? {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    keys.push(k);
+                }
+                Ok(Keys(keys))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// The id a request line carries, when the line is an object with a valid one. For error answers:
+/// a request refused for another reason still gets its id echoed.
+fn id_of(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    v.as_object()?.get("id")?.as_str().filter(|id| valid_id(id)).map(str::to_owned)
 }
 
 impl Request {
-    pub fn parse(line: &str) -> Result<Self> {
+    /// The request on `line` and its id.
+    pub fn parse(line: &str) -> Result<(String, Self)> {
         // A derived struct also accepts its fields positionally from a JSON array, so only an object is
         // a request. `Wire` is then read from the text itself, not from the `Value`: a `Value` keeps
         // only the last of repeated keys, while the derived struct refuses a repeated field.
@@ -85,16 +142,22 @@ impl Request {
         let w: Wire = serde_json::from_str(line).context("not a request")?;
         // Counted by key, not by value: `{"prefill": null, "decode": 3}` names two operations, though
         // the null deserializes like an omitted field.
-        let operations = ["prefill", "decode"].iter().filter(|k| object.contains_key(**k)).count();
-        ensure!(operations == 1, "a request names exactly one of `prefill` and `decode`");
-        Ok(match (w.prefill, w.decode) {
-            (Some(tokens), None) => {
-                ensure!(!w.activations, "activations are returned for decode requests only");
-                Request::Prefill { tokens, expect: w.expect }
-            }
-            (None, Some(token)) => Request::Decode { token, expect: w.expect, activations: w.activations },
-            _ => bail!("a request names exactly one of `prefill` and `decode`"),
-        })
+        let operations = ["prefill", "decode", "score"].iter().filter(|k| object.contains_key(**k)).count();
+        ensure!(operations == 1, "a request names exactly one of `prefill`, `decode` and `score`");
+        let id = w.id.context("a request carries an `id`")?;
+        ensure!(valid_id(&id), "an `id` is 1 to {ID_LIMIT} characters of 0-9a-f");
+        // By the order the keys are written in, whatever their spelling: nothing of the request
+        // follows its id.
+        let keys: Keys = serde_json::from_str(line).context("not a request")?;
+        ensure!(keys.0.last().is_some_and(|k| k == "id"), "`id` is the last field of a request");
+        let request = match (w.prefill, w.decode, w.score) {
+            (Some(tokens), None, None) => Request::Prefill { tokens },
+            (None, Some(token), None) => return Ok((id, Request::Decode { token, activations: w.activations })),
+            (None, None, Some(token)) => Request::Score { token },
+            _ => bail!("a request names exactly one of `prefill`, `decode` and `score`"),
+        };
+        ensure!(!w.activations, "activations are returned for decode requests only");
+        Ok((id, request))
     }
 }
 
@@ -107,11 +170,15 @@ pub struct Activations {
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct StepAnswer {
+    /// The request's id.
+    pub id: String,
+    /// The position predicted: the one after the last token consumed.
     pub position: usize,
-    pub top1: u32,
+    /// The greedy token for `position`. Absent from a score answer.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expect: Option<u32>,
-    /// Present (possibly `null`) exactly when `expect` is.
+    pub top1: Option<u32>,
+    /// Present (possibly `null`) in decode and score answers: for a decode, the log probability of
+    /// the token it consumed, under the logits before the step; for a score, of the token it names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprob: Option<Option<f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -122,7 +189,12 @@ pub struct StepAnswer {
 #[serde(untagged)]
 pub enum Answer {
     Step(StepAnswer),
-    Error { error: String },
+    Error {
+        /// The request's id, when the line was a request with a valid one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        error: String,
+    },
 }
 
 /// log P(`token`) under `logits`: one log-softmax in f64. `None` when `token` is not an index of
@@ -183,9 +255,9 @@ impl<E: StepEngine> Session<E> {
 
     /// The answer to one request line.
     pub fn answer(&mut self, line: &str) -> Answer {
-        match Request::parse(line).and_then(|r| self.run(r)) {
+        match Request::parse(line).and_then(|(id, r)| self.run(&id, r)) {
             Ok(a) => Answer::Step(a),
-            Err(e) => Answer::Error { error: format!("{e:#}") },
+            Err(e) => Answer::Error { id: id_of(line), error: format!("{e:#}") },
         }
     }
 
@@ -195,49 +267,53 @@ impl<E: StepEngine> Session<E> {
         Ok(())
     }
 
-    pub fn run(&mut self, request: Request) -> Result<StepAnswer> {
+    /// log P(`token`) under the logits of the last prefill or decode.
+    fn logprob(&mut self, token: u32) -> Result<Option<f64>> {
+        let logits = self.engine.logits()?;
+        ensure!(logits.len() == self.engine.vocab(), "the engine gave {} logits for a vocabulary of {}", logits.len(), self.engine.vocab());
+        Ok(logprob(&logits, token as usize))
+    }
+
+    pub fn run(&mut self, id: &str, request: Request) -> Result<StepAnswer> {
         let capacity = self.engine.capacity();
         // Everything is checked before the engine runs, so a refused request changes nothing.
-        let (position, expect, top1, activations) = match request {
-            Request::Prefill { tokens, expect } => {
+        let (position, top1, logprob, activations) = match request {
+            Request::Prefill { tokens } => {
                 ensure!(!tokens.is_empty(), "an empty prefill");
                 ensure!(tokens.len() <= capacity, "a prefill of {} tokens is past the KV cache's {capacity} positions (--capacity)", tokens.len());
                 for &t in &tokens {
                     self.check_token("prefill", t)?;
                 }
-                if let Some(t) = expect {
-                    self.check_token("expected", t)?;
-                }
                 self.next = None;
                 let top1 = self.engine.prefill(&tokens)?;
-                (tokens.len(), expect, top1, None)
+                (tokens.len(), Some(top1), None, None)
             }
-            Request::Decode { token, expect, activations } => {
+            Request::Decode { token, activations } => {
                 let pos = self.next.context("a decode request before any prefill (or after a failed step, which ends the sequence)")?;
                 ensure!(pos < capacity, "position {pos} is past the KV cache's {capacity} positions (--capacity)");
                 self.check_token("decode", token)?;
-                if let Some(t) = expect {
-                    self.check_token("expected", t)?;
-                }
                 self.next = None;
+                // The consumed token's probability under the prediction it was forced against, read
+                // before the step replaces those logits.
+                let logprob = self.logprob(token)?;
                 let (top1, hidden) = self.engine.decode(pos, token, activations)?;
-                (pos + 1, expect, top1, if activations { Some(self.activations(hidden)?) } else { None })
+                (pos + 1, Some(top1), Some(logprob), if activations { Some(self.activations(hidden)?) } else { None })
+            }
+            Request::Score { token } => {
+                let pos = self.next.context("a score request before any prefill (or after a failed step, which ends the sequence)")?;
+                self.check_token("scored", token)?;
+                self.next = None;
+                (pos, None, Some(self.logprob(token)?), None)
             }
         };
         // A prediction the caller could not feed back is the engine's fault: it ends the sequence
         // (`next` is still `None`) instead of going out as an answer.
-        let vocab = self.engine.vocab();
-        ensure!((top1 as usize) < vocab, "the engine predicted token {top1}, past the vocabulary of {vocab}");
-        let logprob = match expect {
-            Some(t) => {
-                let logits = self.engine.logits()?;
-                ensure!(logits.len() == self.engine.vocab(), "the engine gave {} logits for a vocabulary of {}", logits.len(), self.engine.vocab());
-                Some(logprob(&logits, t as usize))
-            }
-            None => None,
-        };
+        if let Some(top1) = top1 {
+            let vocab = self.engine.vocab();
+            ensure!((top1 as usize) < vocab, "the engine predicted token {top1}, past the vocabulary of {vocab}");
+        }
         self.next = Some(position);
-        Ok(StepAnswer { position, top1, expect, logprob, activations })
+        Ok(StepAnswer { id: id.to_owned(), position, top1, logprob, activations })
     }
 
     fn activations(&self, hidden: Option<Vec<Vec<u16>>>) -> Result<Activations> {
@@ -316,14 +392,14 @@ pub fn serve<E: StepEngine>(engine: E, mut input: impl BufRead, mut output: impl
         // ending the pipe, and bounded, so one long line can't exhaust memory.
         let answer = match read_frame(&mut input, &mut bytes, limit).context("reading a request")? {
             Frame::Eof => return Ok(()),
-            Frame::TooLong => Answer::Error { error: format!("not a request: the line is longer than {limit} bytes") },
+            Frame::TooLong => Answer::Error { id: None, error: format!("not a request: the line is longer than {limit} bytes") },
             Frame::Line => {
                 let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
                 match std::str::from_utf8(line) {
                     Ok(line) if line.trim().is_empty() => continue,
                     Ok(line) => session.answer(line),
-                    Err(e) => Answer::Error { error: format!("not a request: the line is not UTF-8 ({e})") },
+                    Err(e) => Answer::Error { id: None, error: format!("not a request: the line is not UTF-8 ({e})") },
                 }
             }
         };

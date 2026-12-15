@@ -1,6 +1,7 @@
 //! The step pipe (`sparkforge::serve`, behind `generate --serve-steps`) on the host: the request
-//! and answer format, teacher-forced logprobs and activations against the CPU reference decode
-//! step, refused requests, the end of a sequence after an engine failure, and that no step runs
+//! and answer format (no request names a token before its position's top-1 is answered, and every
+//! answer echoes its request's id), teacher-forced logprobs and activations against the CPU
+//! reference decode step, refused requests, the end of a sequence after an engine failure, and that no step runs
 //! before its request is read or after its answer is due. The GPU side (`serve::Dense`) is checked
 //! on a GB10 against `generate`'s greedy output, and by the last test here, which is ignored unless
 //! selected with `--ignored` and needs `SPARKFORGE_TEST_SERVE_STEPS_CHECKPOINT` to name a Llama 3.1
@@ -72,9 +73,23 @@ impl StepEngine for Reference {
     }
 }
 
-/// Serves `requests` (one per line) and returns every answer line, parsed.
+/// `line` with `"id": "<n in hex>"` as its last field, when it is an object that has no id of its
+/// own; anything else as it is.
+fn with_id(line: &str, n: usize) -> String {
+    match line.trim_end().strip_suffix('}') {
+        Some(body) if line.trim_start().starts_with('{') && !line.contains("\"id\"") && !line.contains("\\u0069d") => {
+            let comma = if body.trim_end().ends_with('{') { "" } else { ", " };
+            format!("{body}{comma}\"id\": \"{n:04x}\"}}")
+        }
+        _ => line.to_owned(),
+    }
+}
+
+/// Serves `requests` (one per line, each given an id by [`with_id`] unless it has one) and returns
+/// every answer line, parsed.
 fn run(engine: impl StepEngine, requests: &[&str]) -> Vec<Value> {
     let mut out = vec![];
+    let requests: Vec<String> = requests.iter().enumerate().map(|(n, r)| with_id(r, n)).collect();
     serve(engine, requests.join("\n").as_bytes(), &mut out).unwrap();
     String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
@@ -107,20 +122,33 @@ fn teacher_forced_steps_answer_the_position_after_the_consumed_token() {
     // The scenario needs distinct tokens whose reference logprobs differ.
     assert!(want[0] != want[1] && want[1] != want[2] && want[0] != want[2], "{want:?}");
 
-    let answers = run(Reference::new(8), &[
-        &format!(r#"{{"prefill": {prompt:?}, "expect": {a}}}"#),
-        &format!(r#"{{"decode": {a}, "expect": {b}}}"#),
-        &format!(r#"{{"decode": {b}, "expect": {c}}}"#),
-    ]);
-    assert_eq!(answers.len(), 3);
-    for (i, (ans, (top, expect))) in answers.iter().zip([(top4, a), (top5, b), (top6, c)]).enumerate() {
-        assert_eq!(ans["position"], 4 + i, "{ans}");
-        assert_eq!(ans["top1"], top, "{ans}");
-        assert_eq!(ans["expect"], expect, "{ans}");
+    let requests = [
+        format!(r#"{{"prefill": {prompt:?}, "id": "a0"}}"#),
+        format!(r#"{{"decode": {a}, "id": "a1"}}"#),
+        format!(r#"{{"decode": {b}, "id": "a2"}}"#),
+        format!(r#"{{"score": {c}, "id": "a3"}}"#),
+    ];
+    // No request holds a token before the answer with that position's top-1: the prefill names
+    // nothing but the prompt, and each later request is the first to hold its token.
+    assert!(!requests[0].contains(&format!(" {a},")) && !requests[1].contains(&b.to_string()) && !requests[2].contains(&format!(" {c},")));
+    let answers = run(Reference::new(8), &requests.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(answers.len(), 4);
+    // The prefill predicts position 4 and has no logprob: no token has been named for it yet.
+    assert_eq!((&answers[0]["id"], &answers[0]["position"], &answers[0]["top1"]), (&"a0".into(), &4.into(), &top4.into()), "{}", answers[0]);
+    assert!(answers[0].get("logprob").is_none(), "{}", answers[0]);
+    // Each decode predicts the next position and gives the logprob of the token it consumed.
+    for (i, top) in [(1, top5), (2, top6)] {
+        let ans = &answers[i];
+        assert_eq!((&ans["id"], &ans["position"], &ans["top1"]), (&format!("a{i}").into(), &(4 + i).into(), &top.into()), "{ans}");
         let got = ans["logprob"].as_f64().unwrap();
-        assert!((got - want[i]).abs() < 1e-12, "position {}: logprob {got}, reference {}", 4 + i, want[i]);
-        assert!(ans.get("activations").is_none() && ans.get("error").is_none(), "{ans}");
+        assert!((got - want[i - 1]).abs() < 1e-12, "position {}: logprob {got}, reference {}", 3 + i, want[i - 1]);
     }
+    // The score closes position 6: a logprob, no top-1, and the position does not move.
+    let last = &answers[3];
+    assert_eq!((&last["id"], &last["position"]), (&"a3".into(), &6.into()), "{last}");
+    assert!(last.get("top1").is_none(), "{last}");
+    assert!((last["logprob"].as_f64().unwrap() - want[2]).abs() < 1e-12, "{last}");
+    assert!(answers.iter().all(|a| a.get("activations").is_none() && a.get("error").is_none() && a.get("expect").is_none()), "{answers:?}");
 }
 
 #[test]
@@ -134,11 +162,11 @@ fn feeding_back_the_top1_reproduces_greedy_decode() {
     }
     let mut out = vec![];
     let mut session = sparkforge::serve::Session::new(Reference::new(16));
-    let first = session.run(sparkforge::serve::Request::Prefill { tokens: prompt.to_vec(), expect: None }).unwrap();
-    out.push(first.top1);
+    let first = session.run("00", sparkforge::serve::Request::Prefill { tokens: prompt.to_vec() }).unwrap();
+    out.push(first.top1.unwrap());
     for _ in 3..12 {
         let token = *out.last().unwrap();
-        out.push(session.run(sparkforge::serve::Request::Decode { token, expect: None, activations: false }).unwrap().top1);
+        out.push(session.run("01", sparkforge::serve::Request::Decode { token, activations: false }).unwrap().top1.unwrap());
     }
     assert_eq!(out, want);
 }
@@ -190,10 +218,12 @@ fn logprob_is_one_log_softmax_and_null_when_not_finite() {
     assert_eq!(logprob(&[0.0], 1), None);
     assert_eq!(logprob(&[], 0), None);
     // serde_json writes the missing value as null.
-    let answers = run(Constant { logits: vec![0.0, f32::NAN, 0.0], ..Constant::default() }, &[r#"{"prefill": [1], "expect": 2}"#]);
-    assert!(answers[0]["logprob"].is_null() && answers[0]["expect"] == 2, "{}", answers[0]);
-    let answers = run(Constant { logits: vec![0.0, f32::NEG_INFINITY, 0.0], ..Constant::default() }, &[r#"{"prefill": [1], "expect": 2}"#]);
-    assert!(answers[0]["logprob"].is_null() && answers[0]["expect"] == 2, "{}", answers[0]);
+    for bad in [f32::NAN, f32::NEG_INFINITY] {
+        let answers = run(Constant { logits: vec![0.0, bad, 0.0], capacity: 8, ..Constant::default() }, &[r#"{"prefill": [1]}"#, r#"{"score": 2}"#, r#"{"decode": 2}"#]);
+        for a in &answers[1..] {
+            assert!(a.get("logprob").is_some_and(Value::is_null), "{a}");
+        }
+    }
 }
 
 #[test]
@@ -213,8 +243,8 @@ fn the_default_capacity_fits_the_model_and_an_explicit_one_must() {
 
 #[test]
 fn a_json_array_is_not_a_request() {
-    // A derived struct would read these as the fields prefill, decode, expect, activations.
-    let answers = run(Constant::new(16), &[r#"{"prefill": [1, 2]}"#, "[null, 3, null, false]", r#"{"decode": 4}"#]);
+    // A derived struct would read these as the fields prefill, decode, score, activations, id.
+    let answers = run(Constant::new(16), &[r#"{"prefill": [1, 2]}"#, r#"[null, 3, null, false, "0a"]"#, r#"{"decode": 4}"#]);
     assert!(answers[1]["error"].as_str().unwrap().contains("a request is a JSON object"), "{}", answers[1]);
     assert_eq!(answers[2]["position"], 3, "{}", answers[2]);
 }
@@ -222,7 +252,7 @@ fn a_json_array_is_not_a_request() {
 #[test]
 fn a_line_that_is_not_utf8_gets_an_error_and_keeps_the_sequence() {
     let mut out = vec![];
-    let input: &[u8] = b"{\"prefill\": [1, 2]}\n\xff\xfe\n{\"decode\": 4}\r\n{\"decode\": 5}";
+    let input: &[u8] = b"{\"prefill\": [1, 2], \"id\": \"0\"}\n\xff\xfe\n{\"decode\": 4, \"id\": \"1\"}\r\n{\"decode\": 5, \"id\": \"2\"}";
     serve(Constant::new(16), input, &mut out).unwrap();
     let answers: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(answers.len(), 4, "{answers:?}");
@@ -300,12 +330,12 @@ fn refused_requests_answer_an_error_and_change_nothing() {
         r#"{"prefill": []}"#,
         r#"{"decode": 4, "temperature": 1}"#,
         r#"{"decode": 40}"#,
-        r#"{"decode": 4, "expect": 40}"#,
+        r#"{"score": 40}"#,
         r#"{"decode": -1}"#,
         r#"{"decode": 4294967296}"#,
         r#"{"prefill": [1, 40]}"#,
         "   ",
-        r#"{"decode": 4, "expect": 2}"#,
+        r#"{"decode": 4}"#,
     ]);
     // Blank lines are not requests: 14 answers for 16 lines.
     assert_eq!(answers.len(), 14);
@@ -317,7 +347,7 @@ fn refused_requests_answer_an_error_and_change_nothing() {
     assert!(errors.iter().any(|e| e.contains("empty prefill")));
     assert!(errors.iter().any(|e| e.contains("not a request")));
     assert!(errors.iter().any(|e| e.contains("decode token 40 is past the vocabulary of 40")));
-    assert!(errors.iter().any(|e| e.contains("expected token 40")));
+    assert!(errors.iter().any(|e| e.contains("scored token 40")));
     assert!(errors.iter().any(|e| e.contains("prefill token 40")));
     // The prefill and the last decode ran, and the refused ones in between moved nothing: the last
     // decode still consumes position 3.
@@ -477,7 +507,7 @@ impl Write for Shared {
 
 #[test]
 fn each_step_runs_after_its_request_and_is_answered_before_the_next_is_read() {
-    let requests = [r#"{"prefill": [1, 2]}"#, r#"{"decode": 3}"#, r#"{"decode": 4, "expect": 5}"#, r#"{"decode": 6, "activations": true}"#];
+    let requests = [r#"{"prefill": [1, 2], "id": "0"}"#, r#"{"decode": 3, "id": "1"}"#, r#"{"decode": 4, "id": "2"}"#, r#"{"decode": 6, "activations": true, "id": "3"}"#];
     let read = Rc::new(Cell::new(0));
     let output = Rc::new(RefCell::new(vec![]));
     let engine = Constant { lines: Some(read.clone()), ..Constant::new(16) };
@@ -504,7 +534,7 @@ fn an_oversized_line_is_drained_with_one_error_and_keeps_the_sequence() {
     assert_eq!(limit, 4096 + 16 * 16);
     // 64 MiB without a newline, streamed: the pipe keeps at most `limit` bytes of it.
     let huge = std::io::repeat(b'x').take(64 << 20);
-    let input = std::io::BufReader::new(b"{\"prefill\": [1, 2]}\n".chain(huge).chain(&b"\n{\"decode\": 4}\n"[..]));
+    let input = std::io::BufReader::new(b"{\"prefill\": [1, 2], \"id\": \"0\"}\n".chain(huge).chain(&b"\n{\"decode\": 4, \"id\": \"1\"}\n"[..]));
     let mut out = vec![];
     serve(Constant::new(16), input, &mut out).unwrap();
     let answers: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
@@ -513,7 +543,7 @@ fn an_oversized_line_is_drained_with_one_error_and_keeps_the_sequence() {
     assert_eq!(answers[2]["position"], 3, "{}", answers[2]);
     // A prefill of the whole cache with the widest token ids fits the limit: it is refused for its
     // vocabulary, not its length.
-    let widest = format!(r#"{{"prefill": [{}], "expect": 4294967295}}"#, vec!["4294967295"; 16].join(", "));
+    let widest = format!(r#"{{"prefill": [{}], "id": "{}"}}"#, vec!["4294967295"; 16].join(", "), "f".repeat(sparkforge::serve::ID_LIMIT));
     assert!(widest.len() < limit);
     let answers = run(Constant::new(16), &[&widest]);
     assert!(answers[0]["error"].as_str().unwrap().contains("past the vocabulary"), "{}", answers[0]);
@@ -529,7 +559,7 @@ fn a_null_operation_still_counts_as_a_second_operation() {
         r#"{"decode": 4}"#,
     ]);
     for a in &answers[1..4] {
-        assert!(a["error"].as_str().unwrap().contains("exactly one of `prefill` and `decode`"), "{a}");
+        assert!(a["error"].as_str().unwrap().contains("exactly one of `prefill`, `decode` and `score`"), "{a}");
     }
     // None of them moved the sequence: the decode still consumes position 2.
     assert_eq!(answers[4]["position"], 3, "{}", answers[4]);
@@ -577,13 +607,101 @@ impl BufRead for InterruptedOnce {
 #[test]
 fn a_read_interrupted_mid_line_is_retried_and_the_line_answered_once() {
     // The decode line arrives in two halves with an interrupted read between them.
-    let chunks = [&b"{\"prefill\": [1, 2]}\n"[..], b"{\"deco", b"de\": 4}\n"].map(|c| c.to_vec()).to_vec();
+    let chunks = [&b"{\"prefill\": [1, 2], \"id\": \"0\"}\n"[..], b"{\"deco", b"de\": 4, \"id\": \"1\"}\n"].map(|c| c.to_vec()).to_vec();
     let input = InterruptedOnce { chunks, next: 0, offset: 0, interrupt_at: 2, interrupted: false };
     let mut out = vec![];
     serve(Constant::new(16), input, &mut out).unwrap();
     let answers: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(answers.len(), 2, "{answers:?}");
     assert_eq!(answers[1]["position"], 3, "{}", answers[1]);
+}
+
+#[test]
+fn every_answer_echoes_its_requests_id_and_a_request_without_a_last_valid_id_is_refused() {
+    let engine = Constant::new(16);
+    let seen = engine.seen.clone();
+    let long = "a".repeat(sparkforge::serve::ID_LIMIT);
+    let answers = run(engine, &[
+        r#"{"prefill": [1, 2], "id": "00ff"}"#,
+        &format!(r#"{{"decode": 3, "id" : "{long}" }}"#),
+        // Refused for its token, with an id that can be read: the error echoes it.
+        r#"{"decode": 40, "id": "0b"}"#,
+        // No id, an id that is not 1 to 64 characters of 0-9a-f, and an id that is not last.
+        r#"{"decode": 4, "id": null}"#,
+        r#"{"decode": 4, "id": ""}"#,
+        r#"{"decode": 4, "id": "0B"}"#,
+        r#"{"decode": 4, "id": "xyz"}"#,
+        &format!(r#"{{"decode": 4, "id": "{long}a"}}"#),
+        r#"{"decode": 4, "id": 7}"#,
+        r#"{"id": "0c", "decode": 4}"#,
+        r#"{"decode": 4, "id": "0c", "activations": false}"#,
+        r#"{"decode": 4, "id": "0c"} "#,
+        // JSON may spell a string with escapes: the id is the decoded `0d`, the key the decoded `id`.
+        r#"{"decode": 5, "id": "\u0030d"}"#,
+        r#"{"decode": 6, "\u0069d": "0e"}"#,
+        // An escaped key before the operation is still an id that is not last, and an escape that
+        // decodes outside 0-9a-f is still not an id.
+        r#"{"\u0069d": "0f", "decode": 7}"#,
+        r#"{"decode": 7, "id": "\u0041"}"#,
+    ].map(|r| r.to_owned()).iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(answers.len(), 16);
+    assert_eq!((&answers[12]["id"], &answers[12]["position"]), (&"0d".into(), &5.into()), "{}", answers[12]);
+    assert_eq!((&answers[13]["id"], &answers[13]["position"]), (&"0e".into(), &6.into()), "{}", answers[13]);
+    assert!(answers[14]["error"].as_str().unwrap().contains("`id` is the last field") && answers[14]["id"] == "0f", "{}", answers[14]);
+    assert!(answers[15]["error"].as_str().unwrap().contains("0-9a-f") && answers[15].get("id").is_none(), "{}", answers[15]);
+    assert_eq!((&answers[0]["id"], &answers[1]["id"]), (&"00ff".into(), &long.as_str().into()), "{answers:?}");
+    assert_eq!(answers[2]["id"], "0b", "{}", answers[2]);
+    assert!(answers[2]["error"].as_str().unwrap().contains("decode token 40"), "{}", answers[2]);
+    for (a, why) in answers[3..9].iter().zip(["carries an `id`", "0-9a-f", "0-9a-f", "0-9a-f", "0-9a-f", "not a request"]) {
+        assert!(a["error"].as_str().unwrap().contains(why) && a.get("id").is_none(), "{a} ({why})");
+    }
+    for a in &answers[9..11] {
+        assert!(a["error"].as_str().unwrap().contains("`id` is the last field") && a["id"] == "0c", "{a}");
+    }
+    // None of the refused requests moved the sequence; trailing spaces after the id's brace are
+    // not a field, so the last request runs and consumes position 3.
+    assert_eq!((&answers[11]["id"], &answers[11]["position"]), (&"0c".into(), &4.into()), "{}", answers[11]);
+    let calls: Vec<String> = seen.borrow().iter().map(|c| c.0.clone()).collect();
+    assert_eq!(calls, ["prefill [1, 2]", "decode 3 at 2", "decode 4 at 3", "decode 5 at 4", "decode 6 at 5"]);
+    // A line with no `id` key at all, served as it is (`run` would give it one).
+    let mut out = vec![];
+    serve(Constant::new(16), &b"{\"prefill\": [1]}\n"[..], &mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap().trim_end(), r#"{"error":"a request carries an `id`"}"#);
+}
+
+#[test]
+fn a_score_runs_no_step_and_moves_nothing() {
+    let engine = Constant { logits: vec![0.0, 1.0, 2.0, 0.5], ..Constant::default() };
+    let logits = engine.logits.clone();
+    let seen = engine.seen.clone();
+    let answers = run(Constant { capacity: 8, ..engine }, &[
+        r#"{"score": 2}"#,
+        r#"{"prefill": [1, 2]}"#,
+        r#"{"score": 2}"#,
+        r#"{"score": 3}"#,
+        r#"{"score": 4}"#,
+        r#"{"score": 2, "activations": true}"#,
+        r#"{"score": 2, "decode": 2}"#,
+        r#"{"decode": 3}"#,
+        r#"{"score": 0}"#,
+    ]);
+    assert!(answers[0]["error"].as_str().unwrap().contains("a score request before any prefill"), "{}", answers[0]);
+    // Any number of scores at the position the prefill predicted, each with no top-1.
+    for (a, token) in answers[2..4].iter().zip([2usize, 3]) {
+        assert_eq!(a["position"], 2, "{a}");
+        assert!(a.get("top1").is_none() && a.get("activations").is_none(), "{a}");
+        assert!((a["logprob"].as_f64().unwrap() - direct_logprob(&logits, token)).abs() < 1e-12, "{a}");
+    }
+    assert!(answers[4]["error"].as_str().unwrap().contains("scored token 4 is past the vocabulary of 4"), "{}", answers[4]);
+    assert!(answers[5]["error"].as_str().unwrap().contains("decode requests only"), "{}", answers[5]);
+    assert!(answers[6]["error"].as_str().unwrap().contains("exactly one of"), "{}", answers[6]);
+    // The decode after them still consumes position 2, and the score after it is at position 3.
+    assert_eq!((&answers[7]["position"], &answers[7]["top1"]), (&3.into(), &1.into()), "{}", answers[7]);
+    assert!((answers[7]["logprob"].as_f64().unwrap() - direct_logprob(&logits, 3)).abs() < 1e-12, "{}", answers[7]);
+    assert_eq!(answers[8]["position"], 3, "{}", answers[8]);
+    // The engine ran one prefill and one decode: no score reached it as a step.
+    let calls: Vec<String> = seen.borrow().iter().map(|c| c.0.clone()).collect();
+    assert_eq!(calls, ["prefill [1, 2]", "decode 3 at 2"]);
 }
 
 /// `serve::Dense` on a GB10, loaded as `generate --serve-steps` loads it, with Llama 3.1 8B at the

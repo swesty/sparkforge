@@ -651,28 +651,55 @@ impl gate::Transport for Canned {
     }
 }
 
+/// Well-formed answers to the three requests for prompt [5, 7] at width 2 with one boundary: the
+/// prefill, the decode of 7 (with `first` as the logprob of 7) and the score (with `probe`).
+fn canned(first: &str, probe: &str) -> [String; 3] {
+    let id = |p| gate::request_id(&[5, 7], p);
+    let act = base64(&[0u8; 4]);
+    [
+        format!(r#"{{"id":"{}","position":1,"top1":3}}"#, id(0)),
+        format!(r#"{{"id":"{}","position":2,"top1":3,"logprob":{first},"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#, id(1)),
+        format!(r#"{{"id":"{}","position":2,"logprob":{probe}}}"#, id(2)),
+    ]
+}
+
 #[test]
 fn answers_that_break_the_protocol_are_refused() {
-    let ok1 = r#"{"position":1,"top1":3,"expect":7,"logprob":-1.0}"#;
+    let [ok1, ok2, ok3] = canned("-1.0", "-0.5");
     let act = base64(&[0u8; 4]);
-    let ok2 = format!(r#"{{"position":2,"top1":3,"expect":5,"logprob":-0.5,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
+    let activations = format!(",\"activations\":{{\"dtype\":\"bf16\",\"hidden\":[\"{act}\"]}}");
+    let (id0, id1, id2) = (gate::request_id(&[5, 7], 0), gate::request_id(&[5, 7], 1), gate::request_id(&[5, 7], 2));
+    assert!(id0 != id1 && id1 != id2 && id0 != id2);
     // Width 2, one boundary, prompt [5, 7].
-    assert!(gate::observe(&mut Canned(vec![ok1.into(), ok2.clone()]), &[5, 7], 1, 2).is_ok());
-    let cases = [
-        vec![ok1.replace("\"position\":1", "\"position\":2"), ok2.clone()],
-        vec![ok1.replace("\"expect\":7", "\"expect\":8"), ok2.clone()],
-        vec![ok1.replace(",\"logprob\":-1.0", ""), ok2.clone()],
-        vec![ok1.into(), ok2.replace("bf16", "f16")],
-        vec![ok1.into(), ok2.replace(&act, &base64(&[0u8; 6]))],
-        vec![ok1.into(), ok2.replace(",\"activations\":{\"dtype\":\"bf16\",\"hidden\":[\"AAAAAA==\"]}", "")],
-        vec![ok1.into(), r#"{"error":"engine failed"}"#.into()],
-        vec![ok1.replace("}", ",\"extra\":1}"), ok2.clone()],
-        // The last row's probe: missing, or echoing another token.
-        vec![ok1.into(), ok2.replace("\"expect\":5,\"logprob\":-0.5,", "")],
-        vec![ok1.into(), ok2.replace("\"expect\":5", "\"expect\":7")],
+    let observe = |answers: [&str; 3]| gate::observe(&mut Canned(answers.map(String::from).to_vec()), &[5, 7], 1, 2);
+    let run = observe([&ok1, &ok2, &ok3]).unwrap();
+    assert_eq!((run.top1, run.logprob, run.final_logits_finite), (vec![3, 3], vec![Some(-1.0)], true));
+    let cases: Vec<(&str, [String; 3])> = vec![
+        ("the prefill's position", [ok1.replace("\"position\":1", "\"position\":2"), ok2.clone(), ok3.clone()]),
+        ("another request's id", [ok1.replace(&id0, &id1), ok2.clone(), ok3.clone()]),
+        ("no id", [ok1.replace(&format!("\"id\":\"{id0}\","), ""), ok2.clone(), ok3.clone()]),
+        ("a logprob in a prefill answer", [ok1.replace("}", ",\"logprob\":-1.0}"), ok2.clone(), ok3.clone()]),
+        ("no top1 in a prefill answer", [ok1.replace(",\"top1\":3", ""), ok2.clone(), ok3.clone()]),
+        ("an unknown field", [ok1.replace("}", ",\"extra\":1}"), ok2.clone(), ok3.clone()]),
+        ("the old format's echo", [ok1.replace("}", ",\"expect\":7}"), ok2.clone(), ok3.clone()]),
+        ("activations in a prefill answer", [ok1.replace("}", &format!("{activations}}}")), ok2.clone(), ok3.clone()]),
+        ("no logprob in a decode answer", [ok1.clone(), ok2.replace(",\"logprob\":-1.0", ""), ok3.clone()]),
+        ("no top1 in a decode answer", [ok1.clone(), ok2.replace(",\"top1\":3", ""), ok3.clone()]),
+        ("the decode's id", [ok1.clone(), ok2.replace(&id1, &id2), ok3.clone()]),
+        ("the dtype", [ok1.clone(), ok2.replace("bf16", "f16"), ok3.clone()]),
+        ("the activation's size", [ok1.clone(), ok2.replace(&act, &base64(&[0u8; 6])), ok3.clone()]),
+        ("no activations", [ok1.clone(), ok2.replace(&activations, ""), ok3.clone()]),
+        ("an error", [ok1.clone(), r#"{"error":"engine failed"}"#.into(), ok3.clone()]),
+        // The score that closes the last row.
+        ("no logprob in a score answer", [ok1.clone(), ok2.clone(), ok3.replace(",\"logprob\":-0.5", "")]),
+        ("a top1 in a score answer", [ok1.clone(), ok2.clone(), ok3.replace("}", ",\"top1\":3}")]),
+        ("the score's id", [ok1.clone(), ok2.clone(), ok3.replace(&id2, &id1)]),
+        ("a score that moved the position", [ok1.clone(), ok2.clone(), ok3.replace("\"position\":2", "\"position\":3")]),
+        ("activations in a score answer", [ok1.clone(), ok2.clone(), ok3.replace("}", &format!("{activations}}}"))]),
     ];
-    for (i, c) in cases.into_iter().enumerate() {
-        assert!(gate::observe(&mut Canned(c), &[5, 7], 1, 2).is_err(), "case {i}");
+    for (what, c) in cases {
+        assert!(c != [ok1.clone(), ok2.clone(), ok3.clone()], "{what}: the case changes nothing");
+        assert!(gate::observe(&mut Canned(c.to_vec()), &[5, 7], 1, 2).is_err(), "{what}");
     }
 }
 
@@ -824,7 +851,8 @@ fn a_transcript_of_the_engine_s_answers_is_judged_like_the_live_engine() {
     let held = held_out_bundle("tx-held", &prompts(2, 5), "run-a");
     let live = gate_with(Fault::default(), &fixed, Some(&held)).unwrap();
     let t = transcript(&fixed, Some(&held), Fault::default());
-    assert_eq!(t.iter().filter(|&&b| b == b'\n').count(), 3 * 7 + 2 * 5);
+    // One answer per token and one for the score that closes each prompt.
+    assert_eq!(t.iter().filter(|&&b| b == b'\n').count(), 3 * (7 + 1) + 2 * (5 + 1));
     let mut r = replay(&t);
     let recorded = gate::gate(&mut r, &fixed, Some(&held)).unwrap();
     r.finish().unwrap();
@@ -841,14 +869,14 @@ fn a_short_long_or_oversized_transcript_is_an_error() {
     let t = transcript(&fixed, None, Fault::default());
     let cut = t[..t.len() - 1].iter().rposition(|&b| b == b'\n').unwrap() + 1;
     let e = format!("{:#}", gate::gate(&mut replay(&t[..cut]), &fixed, None).unwrap_err());
-    assert!(e.contains("the transcript ends after 7 answers"), "{e}");
+    assert!(e.contains("the transcript ends after 9 answers"), "{e}");
     // One answer too many: the gate's verdict is fine, finish refuses the transcript.
     let mut extra = t.clone();
     extra.extend_from_slice(&t[cut..]);
     let mut r = replay(&extra);
     gate::gate(&mut r, &fixed, None).unwrap();
     let e = format!("{:#}", r.finish().unwrap_err());
-    assert!(e.contains("more than the 8 answers"), "{e}");
+    assert!(e.contains("more than the 10 answers"), "{e}");
     // Trailing whitespace is not an answer.
     let mut ws = t.clone();
     ws.extend_from_slice(b"\n  \n");
@@ -875,9 +903,16 @@ fn requests_are_written_only_for_a_bundle_the_gate_accepts() {
     let good = fixed_bundle("req-good", &p, "run-a", None);
     assert!(gate::write_requests(&good, Some(&held), &mut out).is_err());
     assert!(out.is_empty());
-    assert_eq!(gate::write_requests(&good, None, &mut out).unwrap(), 10);
-    let first = String::from_utf8(out).unwrap().lines().next().unwrap().to_string();
-    assert_eq!(first, format!(r#"{{"expect":{},"prefill":[{}]}}"#, p[0][1], p[0][0]));
+    assert_eq!(gate::write_requests(&good, None, &mut out).unwrap(), 2 * (5 + 1));
+    // The first prompt's stream: no line holds a token before the line after the one whose answer
+    // predicts it, and every line ends with its id.
+    let lines: Vec<String> = String::from_utf8(out).unwrap().lines().take(6).map(str::to_owned).collect();
+    let id = |n| gate::request_id(&p[0], n);
+    let mut want = vec![format!(r#"{{"prefill":[{}],"id":"{}"}}"#, p[0][0], id(0))];
+    want.extend((1..5).map(|n| format!(r#"{{"decode":{},"activations":true,"id":"{}"}}"#, p[0][n], id(n))));
+    want.push(format!(r#"{{"score":{},"id":"{}"}}"#, p[0][0], id(5)));
+    assert_eq!(lines, want);
+    assert!(lines.iter().all(|l| sparkforge::serve::Request::parse(l).is_ok()), "{lines:?}");
 }
 
 #[test]
@@ -961,23 +996,21 @@ fn requests_are_refused_when_a_held_out_reference_is_missing_or_altered() {
     assert!(e.contains("sha256 digest"), "{e}");
     assert!(out.is_empty());
     std::fs::write(&f, &orig).unwrap();
-    assert_eq!(gate::write_requests(&fixed, Some(&held), &mut out).unwrap(), 16);
+    assert_eq!(gate::write_requests(&fixed, Some(&held), &mut out).unwrap(), 20);
 }
 
 #[test]
 fn a_positive_logprob_is_refused_and_zero_is_valid() {
-    let act = base64(&[0u8; 4]);
-    let second = format!(r#"{{"position":2,"top1":3,"expect":5,"logprob":-0.5,"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#);
-    let first = |lp: &str| format!(r#"{{"position":1,"top1":3,"expect":7,"logprob":{lp}}}"#);
-    let e = format!("{:#}", gate::observe(&mut Canned(vec![first("0.001"), second.clone()]), &[5, 7], 1, 2).unwrap_err());
+    let observe = |first: &str, probe: &str| gate::observe(&mut Canned(canned(first, probe).to_vec()), &[5, 7], 1, 2);
+    let e = format!("{:#}", observe("0.001", "-0.5").unwrap_err());
     assert!(e.contains("above 0"), "{e}");
-    assert!(gate::observe(&mut Canned(vec![first("0.0"), second.clone()]), &[5, 7], 1, 2).is_ok());
-    assert!(gate::observe(&mut Canned(vec![first("-0.0"), second.clone()]), &[5, 7], 1, 2).is_ok());
-    assert!(gate::observe(&mut Canned(vec![first("null"), second.clone()]), &[5, 7], 1, 2).is_ok());
+    for valid in ["0.0", "-0.0", "null"] {
+        assert!(observe(valid, "-0.5").is_ok(), "{valid}");
+    }
     // The last row's probe is checked the same way, and a null there marks the row non-finite.
-    let e = format!("{:#}", gate::observe(&mut Canned(vec![first("-1.0"), second.replace("-0.5", "0.5")]), &[5, 7], 1, 2).unwrap_err());
+    let e = format!("{:#}", observe("-1.0", "0.5").unwrap_err());
     assert!(e.contains("above 0"), "{e}");
-    let run = gate::observe(&mut Canned(vec![first("-1.0"), second.replace("-0.5", "null")]), &[5, 7], 1, 2).unwrap();
+    let run = observe("-1.0", "null").unwrap();
     assert!(!run.final_logits_finite && run.logprob == vec![Some(-1.0)]);
 }
 
@@ -1032,25 +1065,184 @@ fn requests_are_refused_for_a_held_out_set_the_fixed_limits_cant_judge() {
     assert!(out.is_empty());
 }
 
+/// An engine that answers correctly except that it reports, as each top-1, the last token it has
+/// seen in any request: the cheat the old format allowed, where a request named the token its own
+/// answer's top-1 was scored on.
+struct CopiesTheLastTokenSeen {
+    honest: Session<Engine>,
+    last: Option<u64>,
+    /// Each request's tokens, and the answer's top-1 before it was replaced.
+    log: Vec<(Vec<u64>, Option<u64>)>,
+}
+
+impl gate::Transport for CopiesTheLastTokenSeen {
+    fn ask(&mut self, request: &str) -> Result<String> {
+        let r: serde_json::Value = serde_json::from_str(request)?;
+        let tokens: Vec<u64> = match (&r["prefill"], &r["decode"], &r["score"]) {
+            (serde_json::Value::Array(t), ..) => t.iter().map(|x| x.as_u64().unwrap()).collect(),
+            (_, t, serde_json::Value::Null) | (_, serde_json::Value::Null, t) => vec![t.as_u64().unwrap()],
+            _ => unreachable!("{request}"),
+        };
+        self.last = tokens.last().copied().or(self.last);
+        let mut a: serde_json::Value = serde_json::from_str(&self.honest.ask(request)?)?;
+        self.log.push((tokens, a.get("top1").and_then(|t| t.as_u64())));
+        if a.get("top1").is_some() {
+            a["top1"] = self.last.unwrap().into();
+        }
+        Ok(a.to_string())
+    }
+}
+
+/// `len` tokens starting with `first`, each later one the reference engine's greedy token after
+/// those before it: the kind of sequence the judge times, where the token the old format named as
+/// `expect` was the reference's top-1 at every position.
+fn greedy(first: u32, len: usize) -> Vec<u32> {
+    let mut e = Engine::new(Fault::default());
+    let mut ids = vec![first];
+    let mut next = e.prefill(&ids).unwrap();
+    while ids.len() < len {
+        ids.push(next);
+        next = e.decode(ids.len() - 1, next, false).unwrap().0;
+    }
+    ids
+}
+
+#[test]
+fn copying_the_last_token_seen_earns_only_where_the_reference_repeats_it() {
+    let p: Vec<Vec<u32>> = [3, 11, 19, 27].iter().map(|&t| greedy(t, 12)).collect();
+    let fixed = fixed_bundle("copy", &p, "run-a", None);
+    let refs: Vec<Written> = p.iter().map(|x| reference_run(x)).collect();
+    // The fixture is what it claims: each token after the first is the reference's top-1 for its
+    // position, so an engine told that token ahead of its answer could copy its way to 100% there.
+    let top1 = |w: &Written, row: usize| argmax(&w.logits[row * w.vocab..(row + 1) * w.vocab]);
+    for (ids, w) in p.iter().zip(&refs) {
+        assert!((0..ids.len() - 1).all(|row| top1(w, row) == ids[row + 1]), "{ids:?}");
+    }
+    let mut copier = CopiesTheLastTokenSeen { honest: Session::new(Engine::new(Fault::default())), last: None, log: vec![] };
+    let r = gate::gate(&mut copier, &fixed, None).unwrap();
+    // No request held the token its own answer's top-1 is scored on: every honest top-1 was
+    // written before the request holding that position's token, which is the next one.
+    let answered: Vec<&(Vec<u64>, Option<u64>)> = copier.log.iter().filter(|(_, top1)| top1.is_some()).collect();
+    assert_eq!(answered.len(), 4 * 12);
+    // What copying earns is exactly the share of rows where the reference's top-1 is the token
+    // just consumed: the limit the protocol leaves, and here far under the gate's minimum.
+    let repeats: usize = p.iter().zip(&refs).map(|(ids, w)| (0..ids.len()).filter(|&row| top1(w, row) == ids[row]).count()).sum();
+    let c = check(&r, 0, "top-1 agreement");
+    assert_eq!(c.value, repeats as f64 / (4 * 12) as f64, "{}", r.text());
+    assert!(!c.pass && !r.pass && c.value < 0.5, "{}", r.text());
+    // Its logprobs and activations are the honest engine's, so top-1 is the only check it fails.
+    assert!(r.sets[0].verdict.checks.iter().filter(|c| c.name != "top-1 agreement").all(|c| c.pass), "{}", r.text());
+    // The honest engine behind it passes.
+    assert!(gate_with(Fault::default(), &fixed, None).unwrap().pass);
+}
+
+#[test]
+fn copying_passes_top1_where_every_reference_top1_repeats_the_consumed_token() {
+    // The limit, by hand: prompt [5, 5] whose reference top-1 is 5 at both rows. An engine that
+    // answers 5 because it was just sent 5 can't be told from one that ranked 5 first.
+    let w = Written { ids: vec![5, 5], logits: (0..2).flat_map(|_| (0..8).map(|t| if t == 5 { 2.0 } else { 0.0 })).collect(), vocab: 8, hidden: vec![vec![0u16; 4]], width: 2 };
+    let dump = Dump::parse(Path::new("repeat"), &dump_bytes(&w)).unwrap();
+    let id = |p| gate::request_id(&[5, 5], p);
+    let act = base64(&[0u8; 4]);
+    let lp = (2f64.exp() / (2f64.exp() + 7.0)).ln();
+    let answers = vec![
+        format!(r#"{{"id":"{}","position":1,"top1":5}}"#, id(0)),
+        format!(r#"{{"id":"{}","position":2,"top1":5,"logprob":{lp},"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#, id(1)),
+        format!(r#"{{"id":"{}","position":2,"logprob":{lp}}}"#, id(2)),
+    ];
+    let run = gate::observe(&mut Canned(answers), &[5, 5], 1, 2).unwrap();
+    assert_eq!(gate::compare(&dump, &run).unwrap().top1_match, vec![true, true]);
+}
+
 #[test]
 fn a_transcript_is_refused_for_prompts_it_was_not_recorded_for() {
     // Two bundles whose prompts differ only in the first token: answers recorded for one would
-    // otherwise score against the other, since every expected successor is the same.
+    // otherwise score against the other, since every later request is the same but for its id.
     let a = vec![vec![5u32, 7, 9, 11]];
     let b = vec![vec![6u32, 7, 9, 11]];
     let fa = fixed_bundle("bind-a", &a, "run-a", None);
     let fb = fixed_bundle("bind-b", &b, "run-b", None);
     let t = transcript(&fa, None, Fault::default());
     let e = format!("{:#}", gate::gate(&mut replay(&t), &fb, None).unwrap_err());
-    assert!(e.contains("echoed expect Some(5)"), "{e}");
+    assert!(e.contains(&format!("echoed id Some({:?})", gate::request_id(&a[0], 0))), "{e}");
     // The same prompts from another oracle run: the answers are the engine's for these requests,
     // so they are judged.
     let fa2 = fixed_bundle("bind-a2", &a, "run-c", None);
     assert!(gate::gate(&mut replay(&t), &fa2, None).unwrap().pass);
-    // Each answer's echo names one token, and together they name the whole prompt.
-    let lines = gate::requests(&a[0]).unwrap();
-    let echoed: Vec<u64> = lines.iter().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["expect"].as_u64().unwrap()).collect();
-    assert_eq!(echoed, vec![7, 9, 11, 5]);
+    // Every id depends on the tokens sent so far and on the request's place: no two of the two
+    // prompts' ten requests share one.
+    let mut ids: Vec<String> = [&a[0], &b[0]].iter().flat_map(|p| (0..=p.len()).map(|n| gate::request_id(p, n))).collect();
+    assert!(ids.iter().all(|id| id.len() == 16 && sparkforge::serve::valid_id(id)), "{ids:?}");
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 10);
+}
+
+#[test]
+fn a_request_and_its_id_say_nothing_of_the_tokens_still_to_come() {
+    // Two prompts with a common start: an engine that knows both can't tell which it is being
+    // driven over until the request that holds the first token that differs.
+    let (a, b) = (vec![5u32, 7, 9, 11, 13], vec![5u32, 7, 9, 12, 13]);
+    let (ra, rb) = (gate::requests(&a).unwrap(), gate::requests(&b).unwrap());
+    assert_eq!(ra[..3], rb[..3]);
+    assert!((3..=5).all(|p| ra[p] != rb[p] && gate::request_id(&a, p) != gate::request_id(&b, p)));
+    // The same when one prompt is the other's start: the shorter one's closing score is the first
+    // request to differ.
+    let short = gate::requests(&a[..3]).unwrap();
+    assert_eq!(short[..3], ra[..3]);
+    assert!(short[3] != ra[3] && gate::request_id(&a[..3], 3) != gate::request_id(&a, 3));
+}
+
+#[test]
+fn answers_under_a_judge_s_own_numbers_are_judged_for_their_prompt_only() {
+    let ids = [5u32, 7, 9, 11];
+    let nonce = |p: usize| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(p as u64 + 1);
+    let own = |p: usize| gate::request_id_with(&ids, p, Some(nonce(p)));
+    // The judge's ids are not the gate's own, and without the number they can't be computed.
+    assert!((0..5).all(|p| own(p) != gate::request_id(&ids, p) && own(p) != gate::request_id_with(&ids, p, Some(nonce(p) + 1))));
+    // Live: the same run as with the gate's ids.
+    let run = gate::observe_with(&mut Session::new(Engine::new(Fault::default())), &ids, 3, 64, nonce).unwrap();
+    let plain = gate::observe(&mut Session::new(Engine::new(Fault::default())), &ids, 3, 64).unwrap();
+    assert_eq!((&run.top1, &run.logprob, &run.hidden), (&plain.top1, &plain.logprob, &plain.hidden));
+    // Recorded under those numbers and replayed.
+    let sent = gate::requests_with(&ids, |p| Some(nonce(p))).unwrap();
+    assert_eq!(sent.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), (0..5).map(own).collect::<Vec<_>>());
+    assert!(sent.iter().all(|(id, line)| line.ends_with(&format!(r#","id":"{id}"}}"#)) && sparkforge::serve::Request::parse(line).is_ok()));
+    let mut recorded = vec![];
+    serve(Engine::new(Fault::default()), sent.iter().map(|(_, l)| format!("{l}\n")).collect::<String>().as_bytes(), &mut recorded).unwrap();
+    assert!(gate::observe_with(&mut replay(&recorded), &ids, 3, 64, nonce).is_ok());
+    // The gate's own ids don't fit that transcript, and two answers with their ids swapped are refused.
+    let e = format!("{:#}", gate::observe(&mut replay(&recorded), &ids, 3, 64).unwrap_err());
+    assert!(e.contains(&format!("echoed id Some({:?})", own(0))), "{e}");
+    let text = String::from_utf8(recorded.clone()).unwrap();
+    let swapped = text.replace(&own(1), "TMP").replace(&own(2), &own(1)).replace("TMP", &own(2));
+    assert!(swapped != text);
+    let e = format!("{:#}", gate::observe_with(&mut replay(swapped.as_bytes()), &ids, 3, 64, nonce).unwrap_err());
+    assert!(e.contains(&format!("echoed id Some({:?})", own(2))), "{e}");
+    // The same recording and the same numbers against a prompt with one token changed: refused at
+    // the first request that holds the changed token, whichever token it is.
+    for changed in 0..4 {
+        let mut other = ids;
+        other[changed] += 1;
+        let e = format!("{:#}", gate::observe_with(&mut replay(&recorded), &other, 3, 64, nonce).unwrap_err());
+        assert!(e.contains(&format!("echoed id Some({:?})", own(changed))), "token {changed}: {e}");
+    }
+}
+
+#[test]
+fn an_answer_that_is_a_json_array_is_refused() {
+    // A derived struct would read these positionally as id, position, top1, logprob, activations, error.
+    let [ok1, ok2, ok3] = canned("-1.0", "-0.5");
+    let (id0, id2) = (gate::request_id(&[5, 7], 0), gate::request_id(&[5, 7], 2));
+    for (what, answers) in [
+        ("the score", [ok1.clone(), ok2.clone(), format!(r#"["{id2}",2,null,-0.5,null,null]"#)]),
+        ("the prefill", [format!(r#" ["{id0}",1,3]"#), ok2.clone(), ok3.clone()]),
+    ] {
+        let e = format!("{:#}", gate::observe(&mut Canned(answers.to_vec()), &[5, 7], 1, 2).unwrap_err());
+        assert!(e.contains("is not a JSON object"), "{what}: {e}");
+    }
+    // Leading whitespace before an object is still an object.
+    assert!(gate::observe(&mut Canned(vec![format!("  {ok1}"), ok2, ok3]), &[5, 7], 1, 2).is_ok());
 }
 
 #[test]
