@@ -88,7 +88,7 @@ from .prompts import PromptError, load_held_out, tokenize_sets
 from .files import NotRegular, read_regular
 from .provenance import checkpoint_identity
 
-FORMAT = "sparkforge-oracle/1"
+FORMAT = "sparkforge-oracle/2"  # 2: floor.json gained per_layer_rel_rms
 MODES = {"fixed": (0o755, 0o644), "held_out": (0o700, 0o600)}
 
 
