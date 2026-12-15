@@ -327,6 +327,22 @@ fn a_standing_kept_at_the_highest_tolerance_reloads() {
     assert!(serde_json::from_str::<Standing>(r#"{"4096": {"incumbent": 2.00001, "best": 1.0}}"#).is_err());
 }
 
+#[test]
+fn an_allowance_that_overflows_is_reported_as_the_largest_finite_number() {
+    // Finite inputs whose sum, or whose product, is past the largest double (fp:b6a2629c0d77).
+    for (bar, round_trip) in [(1.0e308, 4.0e305), (1.0e308, 1.0e308)] {
+        let v = against_bar(&[runs(4096, 1.0, None)], &BTreeMap::from([(4096, bar)]), round_trip, 257).unwrap();
+        assert!(v.meets && v.contexts[0].meets, "{round_trip}");
+        assert_eq!((v.contexts[0].allowed_s, v.contexts[0].adjusted_s), (f64::MAX, None), "{round_trip}");
+        // The verdict is still numbers when written out.
+        let json = serde_json::to_value(&v).unwrap();
+        assert!(json["contexts"][0]["allowed_s"].is_number(), "{json}");
+    }
+    // A candidate over the bar with such a round trip is still the calibration error.
+    let e = error(against_bar(&[runs(4096, 2.0, None)], &BTreeMap::from([(4096, 1.1)]), 1.0e308, 257));
+    assert!(e.contains("measure the round trip again"), "{e}");
+}
+
 /// Review findings fp:1896f60b8b1c and fp:636839194238: a calibration whose round trips add up to
 /// the whole time of a candidate over the bar is an error, not a pass and not a miss, so a slower
 /// candidate never meets a bar that a faster one misses under the same calibration.

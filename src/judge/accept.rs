@@ -327,7 +327,8 @@ pub struct BarContext {
     pub candidate_s: f64,
     /// The bar's end-to-end time.
     pub bar_s: f64,
-    /// `bar_s` plus one round trip per request: the most the candidate may take.
+    /// `bar_s` plus one round trip per request: the most the candidate may take. Capped at the
+    /// largest finite number.
     pub allowed_s: f64,
     /// `candidate_s` less one round trip per request, for the report. `None` when the round trips
     /// add up to the whole measurement or more, which only a candidate at or under the bar itself
@@ -358,14 +359,16 @@ pub fn against_bar(runs: &[ContextRuns], bar_s: &BTreeMap<usize, f64>, round_tri
     let timed = contexts_of(runs)?;
     let wanted: BTreeSet<usize> = bar_s.keys().copied().collect();
     ensure!(timed == wanted, "the contexts timed {timed:?} are not the speed bar's contexts {wanted:?}");
-    let pipe_s = round_trip_s * requests as f64;
+    // Capped at the largest finite number here and in `allowed_s`: finite inputs can't leave an
+    // infinity in a verdict, which would not survive being written as JSON.
+    let pipe_s = (round_trip_s * requests as f64).min(f64::MAX);
     let mut contexts = Vec::with_capacity(runs.len());
     for r in runs {
         let candidate_s = median_time(&r.candidate_s, "the candidate", r.ctx)?;
         let bar = *bar_s.get(&r.ctx).context("a timed context the bar lacks")?;
         ensure!(positive(bar), "the speed bar at context {} is {bar} s, which isn't a positive finite number", r.ctx);
         let adjusted_s = (pipe_s < candidate_s).then(|| candidate_s - pipe_s);
-        let allowed_s = bar + pipe_s;
+        let allowed_s = (bar + pipe_s).min(f64::MAX);
         // Under the bar itself the candidate meets it and the round trip decides nothing.
         let meets = at_most(candidate_s, bar) || {
             ensure!(
