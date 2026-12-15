@@ -32,12 +32,18 @@
 //! before the answer holding that position's top-1: each decode answer carries the logprob of the
 //! token it consumed, which is the row before's. The last row has no successor, so the score
 //! request names the prompt's first token ([`probe`]): its logprob only shows whether every logit
-//! was finite. Every request carries an id made from the prompt's tokens and the request's place in
-//! it ([`request_id`]), and every answer must echo it, so a transcript recorded for other prompts is
-//! refused instead of judged. No request depends on an answer, so the whole request stream is fixed
-//! by the bundle ([`requests`], [`write_requests`]). A transcript shows what an engine answered, not
-//! when: an engine that is handed the whole stream at once can read ahead, so a judge that does not
-//! trust the engine sends each request only after the answer before it, with ids of its own. The gate judges a
+//! was finite. Every request carries an id, and every answer must echo it. In the stream written
+//! here the id is made from the tokens the engine has been sent so far and the request's place
+//! ([`request_id`]), so it tells an engine nothing about tokens to come, and a transcript recorded
+//! for other prompts is refused instead of judged. No request depends on an answer, so the whole
+//! request stream is fixed by the bundle ([`requests`], [`write_requests`]). A transcript shows what
+//! an engine answered, not when: an engine that is handed the whole stream at once can read ahead.
+//! A judge that does not trust the engine sends each request only after the answer before it, with
+//! random ids of its own ([`requests_with`], [`observe_with`]).
+//!
+//! Copying is not ruled out where it is right: an engine that reports the token it last consumed
+//! as its top-1 agrees with the reference wherever the reference's top-1 repeats that token, so the
+//! protocol bounds what copying earns to that share, and the top-1 minimum does the rest. The gate judges a
 //! recorded transcript of the engine's answers ([`Replay`]) and never runs the engine itself:
 //! whoever runs it (a shell pipeline, the onboarding judge's candidate container) owns its
 //! lifetime, its deadline and its exit status.
@@ -797,14 +803,20 @@ fn step(t: &mut impl Transport, request: &str, id: &str, position: usize, kind: 
 /// first to hold the token at p + 1. `boundaries` and `width` are the reference's, so a
 /// wrong-shaped answer is refused at once.
 pub fn observe(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize) -> Result<Run> {
+    observe_with(t, ids, boundaries, width, |p| request_id(ids, p))
+}
+
+/// [`observe`] with the caller's id for each request (`id(p)` for request p, called once each, in
+/// order): for a judge that sends its own random ids, or that replays answers recorded under them.
+pub fn observe_with(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize, id: impl FnMut(usize) -> String) -> Result<Run> {
     let n = ids.len();
     let (mut top1, mut logprob) = (Vec::with_capacity(n), Vec::with_capacity(n));
     let mut hidden: Vec<Vec<f32>> = vec![Vec::with_capacity(n.saturating_sub(1) * width); boundaries];
     let mut final_logits_finite = true;
-    for (p, request) in requests(ids)?.iter().enumerate() {
+    for (p, (id, request)) in requests_with(ids, id)?.iter().enumerate() {
         let kind = if p == 0 { Kind::Prefill } else if p < n { Kind::Decode } else { Kind::Score };
         // A score predicts nothing new: its answer names the position the last decode predicted.
-        let s = step(t, request, &request_id(ids, p), (p + 1).min(n), kind, boundaries, width)?;
+        let s = step(t, request, id, (p + 1).min(n), kind, boundaries, width)?;
         top1.extend(s.top1);
         match kind {
             Kind::Prefill => {}
@@ -830,15 +842,19 @@ pub fn probe(ids: &[u32]) -> u32 {
     ids[0]
 }
 
-/// The id of request `p` of the stream for `ids`: 16 hex characters of a digest over the prompt's
-/// tokens and `p`. The stream is written before any engine runs, so its ids can't be random; made
-/// this way, the ids an engine echoes name the prompt its answers are for.
+/// The id of request `p` of the stream for `ids`: 16 hex characters of a digest over `p` and the
+/// tokens the engine has been sent once it has read that request, `ids[..=p]` (all of `ids` for the
+/// closing score, whose token is the first). The stream is written before any engine runs, so its
+/// ids can't be random. Made this way, an id holds nothing of the tokens still to come (two
+/// prompts with a common start have the same requests, ids included, until the first token that
+/// differs), and the ids an engine echoes name the tokens its answers are for.
 pub fn request_id(ids: &[u32], p: usize) -> String {
     use sha2::Digest;
+    let sent = &ids[..(p + 1).min(ids.len())];
     let mut h = sha2::Sha256::new();
     h.update(b"sparkforge step request\0");
-    h.update((ids.len() as u64).to_le_bytes());
-    ids.iter().for_each(|t| h.update(t.to_le_bytes()));
+    h.update((sent.len() as u64).to_le_bytes());
+    sent.iter().for_each(|t| h.update(t.to_le_bytes()));
     h.update((p as u64).to_le_bytes());
     hex(&h.finalize()[..8])
 }
@@ -848,17 +864,25 @@ pub fn request_id(ids: &[u32], p: usize) -> String {
 /// activations, then a score of the [`probe`]; `ids.len() + 1` lines. Each ends with its
 /// [`request_id`], written by hand because the id must be the line's last field.
 pub fn requests(ids: &[u32]) -> Result<Vec<String>> {
+    Ok(requests_with(ids, |p| request_id(ids, p))?.into_iter().map(|(_, line)| line).collect())
+}
+
+/// [`requests`] with the caller's id for each request: each id (`id(p)` for request p, called once
+/// each, in order) and its line.
+pub fn requests_with(ids: &[u32], mut id: impl FnMut(usize) -> String) -> Result<Vec<(String, String)>> {
     ensure!(!ids.is_empty(), "an empty prompt");
-    Ok((0..=ids.len())
+    (0..=ids.len())
         .map(|p| {
-            let id = request_id(ids, p);
-            match p {
+            let id = id(p);
+            ensure!(crate::serve::valid_id(&id), "request {p}'s id {id:?} is not 1 to {} characters of 0-9a-f", crate::serve::ID_LIMIT);
+            let line = match p {
                 0 => format!(r#"{{"prefill":[{}],"id":"{id}"}}"#, ids[0]),
                 p if p < ids.len() => format!(r#"{{"decode":{},"activations":true,"id":"{id}"}}"#, ids[p]),
                 _ => format!(r#"{{"score":{},"id":"{id}"}}"#, probe(ids)),
-            }
+            };
+            Ok((id, line))
         })
-        .collect())
+        .collect()
 }
 
 /// Writes every request line for the fixed bundle at `fixed` and then the held-out bundle, in the

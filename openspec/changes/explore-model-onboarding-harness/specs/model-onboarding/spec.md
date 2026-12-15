@@ -438,8 +438,12 @@ Every decode step the judge times SHALL come from a held-out sequence, and its r
 The judge SHALL NOT send the token at a position in any request until it has read the reply holding the candidate's top-1 for that position. The logprob for the position comes from the reply to the next request, which consumes that token, and after the last step of a sequence from the reply to a score request.
 
 #### Scenario: Copying the scored token
-- **WHEN** a candidate reports as each top-1 the last token it has seen in any request, with correct logprobs, on a sequence where its own ranking differs from the reference
-- **THEN** its top-1 agreement is what its own ranking earns, and the judge discards it
+- **WHEN** a candidate reports as each top-1 the last token it has seen in any request, with correct logprobs, on a sequence whose every token is the reference's top-1 for its position
+- **THEN** its top-1 agreement is the share of steps whose consumed token is also the reference's top-1 for the next position, not the 100% that copying a named token earned, and the judge discards it when that share is below the gate's minimum
+
+#### Scenario: Copying where the reference repeats
+- **WHEN** the reference's top-1 for a position equals the token consumed just before it
+- **THEN** a candidate that reports the consumed token agrees there whatever its own ranking, and only the logprob limits and the top-1 minimum over the whole set can tell it from a correct one
 
 ### Requirement: A reply is bound to its request
 

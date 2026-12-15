@@ -77,7 +77,7 @@ impl StepEngine for Reference {
 /// own; anything else as it is.
 fn with_id(line: &str, n: usize) -> String {
     match line.trim_end().strip_suffix('}') {
-        Some(body) if line.trim_start().starts_with('{') && !line.contains("\"id\"") => {
+        Some(body) if line.trim_start().starts_with('{') && !line.contains("\"id\"") && !line.contains("\\u0069d") => {
             let comma = if body.trim_end().ends_with('{') { "" } else { ", " };
             format!("{body}{comma}\"id\": \"{n:04x}\"}}")
         }
@@ -636,8 +636,19 @@ fn every_answer_echoes_its_requests_id_and_a_request_without_a_last_valid_id_is_
         r#"{"id": "0c", "decode": 4}"#,
         r#"{"decode": 4, "id": "0c", "activations": false}"#,
         r#"{"decode": 4, "id": "0c"} "#,
+        // JSON may spell a string with escapes: the id is the decoded `0d`, the key the decoded `id`.
+        r#"{"decode": 5, "id": "\u0030d"}"#,
+        r#"{"decode": 6, "\u0069d": "0e"}"#,
+        // An escaped key before the operation is still an id that is not last, and an escape that
+        // decodes outside 0-9a-f is still not an id.
+        r#"{"\u0069d": "0f", "decode": 7}"#,
+        r#"{"decode": 7, "id": "\u0041"}"#,
     ].map(|r| r.to_owned()).iter().map(String::as_str).collect::<Vec<_>>());
-    assert_eq!(answers.len(), 12);
+    assert_eq!(answers.len(), 16);
+    assert_eq!((&answers[12]["id"], &answers[12]["position"]), (&"0d".into(), &5.into()), "{}", answers[12]);
+    assert_eq!((&answers[13]["id"], &answers[13]["position"]), (&"0e".into(), &6.into()), "{}", answers[13]);
+    assert!(answers[14]["error"].as_str().unwrap().contains("`id` is the last field") && answers[14]["id"] == "0f", "{}", answers[14]);
+    assert!(answers[15]["error"].as_str().unwrap().contains("0-9a-f") && answers[15].get("id").is_none(), "{}", answers[15]);
     assert_eq!((&answers[0]["id"], &answers[1]["id"]), (&"00ff".into(), &long.as_str().into()), "{answers:?}");
     assert_eq!(answers[2]["id"], "0b", "{}", answers[2]);
     assert!(answers[2]["error"].as_str().unwrap().contains("decode token 40"), "{}", answers[2]);
@@ -651,7 +662,7 @@ fn every_answer_echoes_its_requests_id_and_a_request_without_a_last_valid_id_is_
     // not a field, so the last request runs and consumes position 3.
     assert_eq!((&answers[11]["id"], &answers[11]["position"]), (&"0c".into(), &4.into()), "{}", answers[11]);
     let calls: Vec<String> = seen.borrow().iter().map(|c| c.0.clone()).collect();
-    assert_eq!(calls, ["prefill [1, 2]", "decode 3 at 2", "decode 4 at 3"]);
+    assert_eq!(calls, ["prefill [1, 2]", "decode 3 at 2", "decode 4 at 3", "decode 5 at 4", "decode 6 at 5"]);
     // A line with no `id` key at all, served as it is (`run` would give it one).
     let mut out = vec![];
     serve(Constant::new(16), &b"{\"prefill\": [1]}\n"[..], &mut out).unwrap();

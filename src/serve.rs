@@ -24,8 +24,8 @@
 //! at the position last predicted, runs no step and moves nothing; it is how the last position of a
 //! sequence gets its logprob.
 //!
-//! Every request carries an `id` (1 to 64 characters of `0-9a-f`) as its last field, and its answer
-//! echoes it. A caller that picks ids at random knows an answer was written after its request was
+//! Every request carries an `id` (1 to 64 characters of `0-9a-f`, however the JSON string spells
+//! them) as its last field, and its answer echoes it. A caller that picks ids at random knows an answer was written after its request was
 //! read to the end. An error answer echoes the id when the request could be read that far.
 //!
 //! A decode request may ask for `activations`: the residual stream at the consumed position at every
@@ -100,10 +100,28 @@ pub fn valid_id(id: &str) -> bool {
     (1..=ID_LIMIT).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Whether the object `line` ends with `"id": "<id>"}`, so nothing of the request follows its id.
-fn id_is_last(line: &str, id: &str) -> bool {
-    let strip = |s: &str, suffix: &str| s.trim_end().strip_suffix(suffix).map(str::to_owned);
-    strip(line, "}").and_then(|s| strip(&s, &format!("\"{id}\""))).and_then(|s| strip(&s, ":")).and_then(|s| strip(&s, "\"id\"")).is_some()
+/// The keys of a JSON object in the order they are written, as decoded strings: `"\u0069d"` is `id`.
+struct Keys(Vec<String>);
+
+impl<'de> Deserialize<'de> for Keys {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Keys;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<Keys, A::Error> {
+                let mut keys = vec![];
+                while let Some(k) = map.next_key::<String>()? {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    keys.push(k);
+                }
+                Ok(Keys(keys))
+            }
+        }
+        d.deserialize_map(V)
+    }
 }
 
 /// The id a request line carries, when the line is an object with a valid one. For error answers:
@@ -128,7 +146,10 @@ impl Request {
         ensure!(operations == 1, "a request names exactly one of `prefill`, `decode` and `score`");
         let id = w.id.context("a request carries an `id`")?;
         ensure!(valid_id(&id), "an `id` is 1 to {ID_LIMIT} characters of 0-9a-f");
-        ensure!(id_is_last(line, &id), "`id` is the last field of a request");
+        // By the order the keys are written in, whatever their spelling: nothing of the request
+        // follows its id.
+        let keys: Keys = serde_json::from_str(line).context("not a request")?;
+        ensure!(keys.0.last().is_some_and(|k| k == "id"), "`id` is the last field of a request");
         let request = match (w.prefill, w.decode, w.score) {
             (Some(tokens), None, None) => Request::Prefill { tokens },
             (None, Some(token), None) => return Ok((id, Request::Decode { token, activations: w.activations })),

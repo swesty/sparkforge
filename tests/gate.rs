@@ -1093,22 +1093,65 @@ impl gate::Transport for CopiesTheLastTokenSeen {
     }
 }
 
+/// `len` tokens starting with `first`, each later one the reference engine's greedy token after
+/// those before it: the kind of sequence the judge times, where the token the old format named as
+/// `expect` was the reference's top-1 at every position.
+fn greedy(first: u32, len: usize) -> Vec<u32> {
+    let mut e = Engine::new(Fault::default());
+    let mut ids = vec![first];
+    let mut next = e.prefill(&ids).unwrap();
+    while ids.len() < len {
+        ids.push(next);
+        next = e.decode(ids.len() - 1, next, false).unwrap().0;
+    }
+    ids
+}
+
 #[test]
-fn an_engine_that_copies_the_last_token_it_saw_fails_top1_agreement() {
-    let fixed = fixed_bundle("copy", &prompts(4, 10), "run-a", None);
+fn copying_the_last_token_seen_earns_only_where_the_reference_repeats_it() {
+    let p: Vec<Vec<u32>> = [3, 11, 19, 27].iter().map(|&t| greedy(t, 12)).collect();
+    let fixed = fixed_bundle("copy", &p, "run-a", None);
+    let refs: Vec<Written> = p.iter().map(|x| reference_run(x)).collect();
+    // The fixture is what it claims: each token after the first is the reference's top-1 for its
+    // position, so an engine told that token ahead of its answer could copy its way to 100% there.
+    let top1 = |w: &Written, row: usize| argmax(&w.logits[row * w.vocab..(row + 1) * w.vocab]);
+    for (ids, w) in p.iter().zip(&refs) {
+        assert!((0..ids.len() - 1).all(|row| top1(w, row) == ids[row + 1]), "{ids:?}");
+    }
     let mut copier = CopiesTheLastTokenSeen { honest: Session::new(Engine::new(Fault::default())), last: None, log: vec![] };
     let r = gate::gate(&mut copier, &fixed, None).unwrap();
-    // No request held the token its own answer's top-1 is scored on: the honest top-1 for the
-    // next position was written before any request named a token there. The prompts are random,
-    // so the honest top-1 (the reference's) is rarely the token the next request happens to hold.
-    let honest: Vec<u64> = copier.log.iter().filter_map(|(_, top1)| *top1).collect();
-    assert_eq!(honest.len(), 4 * 10);
+    // No request held the token its own answer's top-1 is scored on: every honest top-1 was
+    // written before the request holding that position's token, which is the next one.
+    let answered: Vec<&(Vec<u64>, Option<u64>)> = copier.log.iter().filter(|(_, top1)| top1.is_some()).collect();
+    assert_eq!(answered.len(), 4 * 12);
+    // What copying earns is exactly the share of rows where the reference's top-1 is the token
+    // just consumed: the limit the protocol leaves, and here far under the gate's minimum.
+    let repeats: usize = p.iter().zip(&refs).map(|(ids, w)| (0..ids.len()).filter(|&row| top1(w, row) == ids[row]).count()).sum();
     let c = check(&r, 0, "top-1 agreement");
+    assert_eq!(c.value, repeats as f64 / (4 * 12) as f64, "{}", r.text());
     assert!(!c.pass && !r.pass && c.value < 0.5, "{}", r.text());
     // Its logprobs and activations are the honest engine's, so top-1 is the only check it fails.
     assert!(r.sets[0].verdict.checks.iter().filter(|c| c.name != "top-1 agreement").all(|c| c.pass), "{}", r.text());
     // The honest engine behind it passes.
     assert!(gate_with(Fault::default(), &fixed, None).unwrap().pass);
+}
+
+#[test]
+fn copying_passes_top1_where_every_reference_top1_repeats_the_consumed_token() {
+    // The limit, by hand: prompt [5, 5] whose reference top-1 is 5 at both rows. An engine that
+    // answers 5 because it was just sent 5 can't be told from one that ranked 5 first.
+    let w = Written { ids: vec![5, 5], logits: (0..2).flat_map(|_| (0..8).map(|t| if t == 5 { 2.0 } else { 0.0 })).collect(), vocab: 8, hidden: vec![vec![0u16; 4]], width: 2 };
+    let dump = Dump::parse(Path::new("repeat"), &dump_bytes(&w)).unwrap();
+    let id = |p| gate::request_id(&[5, 5], p);
+    let act = base64(&[0u8; 4]);
+    let lp = (2f64.exp() / (2f64.exp() + 7.0)).ln();
+    let answers = vec![
+        format!(r#"{{"id":"{}","position":1,"top1":5}}"#, id(0)),
+        format!(r#"{{"id":"{}","position":2,"top1":5,"logprob":{lp},"activations":{{"dtype":"bf16","hidden":["{act}"]}}}}"#, id(1)),
+        format!(r#"{{"id":"{}","position":2,"logprob":{lp}}}"#, id(2)),
+    ];
+    let run = gate::observe(&mut Canned(answers), &[5, 5], 1, 2).unwrap();
+    assert_eq!(gate::compare(&dump, &run).unwrap().top1_match, vec![true, true]);
 }
 
 #[test]
@@ -1126,13 +1169,56 @@ fn a_transcript_is_refused_for_prompts_it_was_not_recorded_for() {
     // so they are judged.
     let fa2 = fixed_bundle("bind-a2", &a, "run-c", None);
     assert!(gate::gate(&mut replay(&t), &fa2, None).unwrap().pass);
-    // Every id depends on the whole prompt and on the request's place in it: no two of the two
-    // prompts' ten requests share one, nor does a prompt that is a prefix of another.
-    let mut ids: Vec<String> = [&a[0][..], &b[0][..], &a[0][..3]].iter().flat_map(|p| (0..=p.len()).map(|n| gate::request_id(p, n))).collect();
+    // Every id depends on the tokens sent so far and on the request's place: no two of the two
+    // prompts' ten requests share one.
+    let mut ids: Vec<String> = [&a[0], &b[0]].iter().flat_map(|p| (0..=p.len()).map(|n| gate::request_id(p, n))).collect();
     assert!(ids.iter().all(|id| id.len() == 16 && sparkforge::serve::valid_id(id)), "{ids:?}");
     ids.sort();
     ids.dedup();
-    assert_eq!(ids.len(), 5 + 5 + 4);
+    assert_eq!(ids.len(), 10);
+}
+
+#[test]
+fn a_request_and_its_id_say_nothing_of_the_tokens_still_to_come() {
+    // Two prompts with a common start: an engine that knows both can't tell which it is being
+    // driven over until the request that holds the first token that differs.
+    let (a, b) = (vec![5u32, 7, 9, 11, 13], vec![5u32, 7, 9, 12, 13]);
+    let (ra, rb) = (gate::requests(&a).unwrap(), gate::requests(&b).unwrap());
+    assert_eq!(ra[..3], rb[..3]);
+    assert!((3..=5).all(|p| ra[p] != rb[p] && gate::request_id(&a, p) != gate::request_id(&b, p)));
+    // The same when one prompt is the other's start: the shorter one's closing score is the first
+    // request to differ.
+    let short = gate::requests(&a[..3]).unwrap();
+    assert_eq!(short[..3], ra[..3]);
+    assert!(short[3] != ra[3] && gate::request_id(&a[..3], 3) != gate::request_id(&a, 3));
+}
+
+#[test]
+fn answers_under_a_judge_s_own_ids_are_judged_and_a_swapped_id_is_refused() {
+    let ids = [5u32, 7, 9, 11];
+    let own = |p: usize| format!("{:04x}", 0xbeef - p * 77);
+    // Live, with the judge's ids: the same run as with the gate's.
+    let mut live = Session::new(Engine::new(Fault::default()));
+    let run = gate::observe_with(&mut live, &ids, 3, 64, own).unwrap();
+    let plain = gate::observe(&mut Session::new(Engine::new(Fault::default())), &ids, 3, 64).unwrap();
+    assert_eq!((&run.top1, &run.logprob, &run.hidden), (&plain.top1, &plain.logprob, &plain.hidden));
+    // Recorded under those ids and replayed.
+    let sent = gate::requests_with(&ids, own).unwrap();
+    assert_eq!(sent.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), (0..5).map(own).collect::<Vec<_>>());
+    assert!(sent.iter().all(|(id, line)| line.ends_with(&format!(r#","id":"{id}"}}"#))));
+    let mut recorded = vec![];
+    serve(Engine::new(Fault::default()), sent.iter().map(|(_, l)| format!("{l}\n")).collect::<String>().as_bytes(), &mut recorded).unwrap();
+    assert!(gate::observe_with(&mut replay(&recorded), &ids, 3, 64, own).is_ok());
+    // The gate's own ids don't fit that transcript, and two answers with their ids swapped are refused.
+    let e = format!("{:#}", gate::observe(&mut replay(&recorded), &ids, 3, 64).unwrap_err());
+    assert!(e.contains("echoed id Some(\"beef\")"), "{e}");
+    let text = String::from_utf8(recorded).unwrap();
+    let swapped = text.replace(&own(1), "TMP").replace(&own(2), &own(1)).replace("TMP", &own(2));
+    assert!(swapped != text);
+    let e = format!("{:#}", gate::observe_with(&mut replay(swapped.as_bytes()), &ids, 3, 64, own).unwrap_err());
+    assert!(e.contains(&format!("echoed id Some({:?})", own(2))), "{e}");
+    // An id the pipe would refuse is refused before anything is sent.
+    assert!(gate::requests_with(&ids, |_| "XYZ".into()).is_err());
 }
 
 #[test]
