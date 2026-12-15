@@ -38,8 +38,10 @@
 //! for other prompts is refused instead of judged. No request depends on an answer, so the whole
 //! request stream is fixed by the bundle ([`requests`], [`write_requests`]). A transcript shows what
 //! an engine answered, not when: an engine that is handed the whole stream at once can read ahead.
-//! A judge that does not trust the engine sends each request only after the answer before it, with
-//! random ids of its own ([`requests_with`], [`observe_with`]).
+//! A judge that does not trust the engine sends each request only after the answer before it, and
+//! makes each id unguessable with a random number of its own ([`requests_with`], [`observe_with`]):
+//! the id is still a digest over the tokens sent, so answers recorded under those numbers are
+//! refused for any other prompt.
 //!
 //! Copying is not ruled out where it is right: an engine that reports the token it last consumed
 //! as its top-1 agrees with the reference wherever the reference's top-1 repeats that token, so the
@@ -765,6 +767,10 @@ enum Kind {
 
 fn step(t: &mut impl Transport, request: &str, id: &str, position: usize, kind: Kind, boundaries: usize, width: usize) -> Result<Step> {
     let line = t.ask(request)?;
+    // A derived struct also accepts its fields positionally from a JSON array, so only an object is
+    // an answer (`serve::Request::parse` guards requests the same way). JSON text that starts with
+    // a brace is an object or not JSON at all.
+    ensure!(line.trim_start().starts_with('{'), "the engine's answer to {request} is not a JSON object");
     let a: WireAnswer = serde_json::from_str(&line).with_context(|| format!("the engine's answer to {request} is not a step answer"))?;
     if let Some(e) = a.error {
         bail!("the engine refused {request}: {e}");
@@ -803,17 +809,22 @@ fn step(t: &mut impl Transport, request: &str, id: &str, position: usize, kind: 
 /// first to hold the token at p + 1. `boundaries` and `width` are the reference's, so a
 /// wrong-shaped answer is refused at once.
 pub fn observe(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize) -> Result<Run> {
-    observe_with(t, ids, boundaries, width, |p| request_id(ids, p))
+    observe_over(t, ids, boundaries, width, requests_with(ids, |_| None)?)
 }
 
-/// [`observe`] with the caller's id for each request (`id(p)` for request p, called once each, in
-/// order): for a judge that sends its own random ids, or that replays answers recorded under them.
-pub fn observe_with(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize, id: impl FnMut(usize) -> String) -> Result<Run> {
+/// [`observe`] with ids made from the caller's number for each request (`nonce(p)` for request p,
+/// called once each, in order; see [`request_id_with`]): for a judge that sends ids an engine
+/// can't guess, or that replays answers recorded under them.
+pub fn observe_with(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize, mut nonce: impl FnMut(usize) -> u64) -> Result<Run> {
+    observe_over(t, ids, boundaries, width, requests_with(ids, |p| Some(nonce(p)))?)
+}
+
+fn observe_over(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize, requests: Vec<(String, String)>) -> Result<Run> {
     let n = ids.len();
     let (mut top1, mut logprob) = (Vec::with_capacity(n), Vec::with_capacity(n));
     let mut hidden: Vec<Vec<f32>> = vec![Vec::with_capacity(n.saturating_sub(1) * width); boundaries];
     let mut final_logits_finite = true;
-    for (p, (id, request)) in requests_with(ids, id)?.iter().enumerate() {
+    for (p, (id, request)) in requests.iter().enumerate() {
         let kind = if p == 0 { Kind::Prefill } else if p < n { Kind::Decode } else { Kind::Score };
         // A score predicts nothing new: its answer names the position the last decode predicted.
         let s = step(t, request, id, (p + 1).min(n), kind, boundaries, width)?;
@@ -849,6 +860,14 @@ pub fn probe(ids: &[u32]) -> u32 {
 /// prompts with a common start have the same requests, ids included, until the first token that
 /// differs), and the ids an engine echoes name the tokens its answers are for.
 pub fn request_id(ids: &[u32], p: usize) -> String {
+    request_id_with(ids, p, None)
+}
+
+/// [`request_id`] with the caller's number in the digest. With a random `nonce` an engine can't
+/// compute the id before it has read the request, and the id is still bound to the tokens sent: an
+/// answer recorded for one prompt carries an id no other prompt's request has, under the same
+/// numbers.
+pub fn request_id_with(ids: &[u32], p: usize, nonce: Option<u64>) -> String {
     use sha2::Digest;
     let sent = &ids[..(p + 1).min(ids.len())];
     let mut h = sha2::Sha256::new();
@@ -856,6 +875,13 @@ pub fn request_id(ids: &[u32], p: usize) -> String {
     h.update((sent.len() as u64).to_le_bytes());
     sent.iter().for_each(|t| h.update(t.to_le_bytes()));
     h.update((p as u64).to_le_bytes());
+    match nonce {
+        None => h.update([0u8]),
+        Some(n) => {
+            h.update([1u8]);
+            h.update(n.to_le_bytes());
+        }
+    }
     hex(&h.finalize()[..8])
 }
 
@@ -864,17 +890,16 @@ pub fn request_id(ids: &[u32], p: usize) -> String {
 /// activations, then a score of the [`probe`]; `ids.len() + 1` lines. Each ends with its
 /// [`request_id`], written by hand because the id must be the line's last field.
 pub fn requests(ids: &[u32]) -> Result<Vec<String>> {
-    Ok(requests_with(ids, |p| request_id(ids, p))?.into_iter().map(|(_, line)| line).collect())
+    Ok(requests_with(ids, |_| None)?.into_iter().map(|(_, line)| line).collect())
 }
 
-/// [`requests`] with the caller's id for each request: each id (`id(p)` for request p, called once
-/// each, in order) and its line.
-pub fn requests_with(ids: &[u32], mut id: impl FnMut(usize) -> String) -> Result<Vec<(String, String)>> {
+/// [`requests`] with each id made by [`request_id_with`] from the caller's number for that request
+/// (`nonce(p)` for request p, called once each, in order): each id and its line.
+pub fn requests_with(ids: &[u32], mut nonce: impl FnMut(usize) -> Option<u64>) -> Result<Vec<(String, String)>> {
     ensure!(!ids.is_empty(), "an empty prompt");
     (0..=ids.len())
         .map(|p| {
-            let id = id(p);
-            ensure!(crate::serve::valid_id(&id), "request {p}'s id {id:?} is not 1 to {} characters of 0-9a-f", crate::serve::ID_LIMIT);
+            let id = request_id_with(ids, p, nonce(p));
             let line = match p {
                 0 => format!(r#"{{"prefill":[{}],"id":"{id}"}}"#, ids[0]),
                 p if p < ids.len() => format!(r#"{{"decode":{},"activations":true,"id":"{id}"}}"#, ids[p]),

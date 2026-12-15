@@ -1194,31 +1194,55 @@ fn a_request_and_its_id_say_nothing_of_the_tokens_still_to_come() {
 }
 
 #[test]
-fn answers_under_a_judge_s_own_ids_are_judged_and_a_swapped_id_is_refused() {
+fn answers_under_a_judge_s_own_numbers_are_judged_for_their_prompt_only() {
     let ids = [5u32, 7, 9, 11];
-    let own = |p: usize| format!("{:04x}", 0xbeef - p * 77);
-    // Live, with the judge's ids: the same run as with the gate's.
-    let mut live = Session::new(Engine::new(Fault::default()));
-    let run = gate::observe_with(&mut live, &ids, 3, 64, own).unwrap();
+    let nonce = |p: usize| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(p as u64 + 1);
+    let own = |p: usize| gate::request_id_with(&ids, p, Some(nonce(p)));
+    // The judge's ids are not the gate's own, and without the number they can't be computed.
+    assert!((0..5).all(|p| own(p) != gate::request_id(&ids, p) && own(p) != gate::request_id_with(&ids, p, Some(nonce(p) + 1))));
+    // Live: the same run as with the gate's ids.
+    let run = gate::observe_with(&mut Session::new(Engine::new(Fault::default())), &ids, 3, 64, nonce).unwrap();
     let plain = gate::observe(&mut Session::new(Engine::new(Fault::default())), &ids, 3, 64).unwrap();
     assert_eq!((&run.top1, &run.logprob, &run.hidden), (&plain.top1, &plain.logprob, &plain.hidden));
-    // Recorded under those ids and replayed.
-    let sent = gate::requests_with(&ids, own).unwrap();
+    // Recorded under those numbers and replayed.
+    let sent = gate::requests_with(&ids, |p| Some(nonce(p))).unwrap();
     assert_eq!(sent.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), (0..5).map(own).collect::<Vec<_>>());
-    assert!(sent.iter().all(|(id, line)| line.ends_with(&format!(r#","id":"{id}"}}"#))));
+    assert!(sent.iter().all(|(id, line)| line.ends_with(&format!(r#","id":"{id}"}}"#)) && sparkforge::serve::Request::parse(line).is_ok()));
     let mut recorded = vec![];
     serve(Engine::new(Fault::default()), sent.iter().map(|(_, l)| format!("{l}\n")).collect::<String>().as_bytes(), &mut recorded).unwrap();
-    assert!(gate::observe_with(&mut replay(&recorded), &ids, 3, 64, own).is_ok());
+    assert!(gate::observe_with(&mut replay(&recorded), &ids, 3, 64, nonce).is_ok());
     // The gate's own ids don't fit that transcript, and two answers with their ids swapped are refused.
     let e = format!("{:#}", gate::observe(&mut replay(&recorded), &ids, 3, 64).unwrap_err());
-    assert!(e.contains("echoed id Some(\"beef\")"), "{e}");
-    let text = String::from_utf8(recorded).unwrap();
+    assert!(e.contains(&format!("echoed id Some({:?})", own(0))), "{e}");
+    let text = String::from_utf8(recorded.clone()).unwrap();
     let swapped = text.replace(&own(1), "TMP").replace(&own(2), &own(1)).replace("TMP", &own(2));
     assert!(swapped != text);
-    let e = format!("{:#}", gate::observe_with(&mut replay(swapped.as_bytes()), &ids, 3, 64, own).unwrap_err());
+    let e = format!("{:#}", gate::observe_with(&mut replay(swapped.as_bytes()), &ids, 3, 64, nonce).unwrap_err());
     assert!(e.contains(&format!("echoed id Some({:?})", own(2))), "{e}");
-    // An id the pipe would refuse is refused before anything is sent.
-    assert!(gate::requests_with(&ids, |_| "XYZ".into()).is_err());
+    // The same recording and the same numbers against a prompt with one token changed: refused at
+    // the first request that holds the changed token, whichever token it is.
+    for changed in 0..4 {
+        let mut other = ids;
+        other[changed] += 1;
+        let e = format!("{:#}", gate::observe_with(&mut replay(&recorded), &other, 3, 64, nonce).unwrap_err());
+        assert!(e.contains(&format!("echoed id Some({:?})", own(changed))), "token {changed}: {e}");
+    }
+}
+
+#[test]
+fn an_answer_that_is_a_json_array_is_refused() {
+    // A derived struct would read these positionally as id, position, top1, logprob, activations, error.
+    let [ok1, ok2, ok3] = canned("-1.0", "-0.5");
+    let (id0, id2) = (gate::request_id(&[5, 7], 0), gate::request_id(&[5, 7], 2));
+    for (what, answers) in [
+        ("the score", [ok1.clone(), ok2.clone(), format!(r#"["{id2}",2,null,-0.5,null,null]"#)]),
+        ("the prefill", [format!(r#" ["{id0}",1,3]"#), ok2.clone(), ok3.clone()]),
+    ] {
+        let e = format!("{:#}", gate::observe(&mut Canned(answers.to_vec()), &[5, 7], 1, 2).unwrap_err());
+        assert!(e.contains("is not a JSON object"), "{what}: {e}");
+    }
+    // Leading whitespace before an object is still an object.
+    assert!(gate::observe(&mut Canned(vec![format!("  {ok1}"), ok2, ok3]), &[5, 7], 1, 2).is_ok());
 }
 
 #[test]
