@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: batch-1 decode GEMV (M = 1)
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). Labels and source names are
+Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). FlashInfer 0.7.7 GB10 numbers added 2026-12-16 (SHA-1267). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** one token's `y = W x` for a dense weight matrix: BF16 (`GEMV`), MXFP8 (`GEMV_MX8`) and dense NVFP4
@@ -49,6 +49,58 @@ probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Percentages are of 262
 Llama 3.1 8B decodes end to end at 15.5 / 15.0 / 12.1 tok/s at 1K / 4K / 32K context against a planner ceiling of
 15.5 / 15.1 / 12.2 (measured: PR #26, `docs/kernels.md` Part 4). Inference (unverified): on a dense BF16 model the GEMVs
 already run at about the planner's 235 GB/s in the step.
+
+### External bars: FlashInfer 0.7.7 on this GB10
+
+Measured on spark-5 (GB10, cc 12.1, 48 SMs; FlashInfer 0.7.7, torch 2.13.0+cu130, cutlass-dsl 4.9.0, cuDNN 92000) at
+Flash Next's dense shapes, each cell the fastest of the backends that run on cc 12.1 (`mm_fp4`: b12x, cutlass, cuDNN,
+cute-dsl; `mm_mxfp8`: b12x, cutlass, cuDNN). Times are medians of `bench_gpu_time` (CUPTI) with a cold L2 and the
+read flush, so they are comparable with sparkforge's (see "Measuring on GB10" in [../gb10.md](../gb10.md#measuring-on-gb10)
+for the write-flush trap in older FlashInfer). GB/s counts weight, scale, activation and BF16 output bytes; at M = 1
+the activation and output add under 0.1% to the weight and scale bytes that the "MB per launch" column above counts. Source: probes:SHA-1261-flashinfer-3170/results/summary-cold.md
+and `results/fi-077/results.jsonl` (measured).
+
+| FlashInfer shape (N × K) | sparkforge kernel, MXFP8, isolated | M | best NVFP4 W4A4: backend, µs, GB/s | best MXFP8: backend, µs, GB/s |
+|---|---|---|---|---|
+| `qkvz` 16,384 × 2,560 | `gemv_gdn_in_proj` (16,480 rows: `qkvz` plus `ba`), 174.0 µs, 250 GB/s | 1 | cute-dsl, 101.7, 232 | b12x, 188.3, 230 |
+| | | 8 | cute-dsl, 102.5, 233 | b12x, 190.2, 229 |
+| `out` 2,560 × 6,144 | `gemv_gdn_out_proj`, 235 GB/s; `gemv_qsa_o_proj`, 236 | 1 | cute-dsl, 39.6, 224 | b12x, 72.4, 224 |
+| | | 8 | cute-dsl, 39.6, 225 | b12x, 72.4, 225 |
+| `gu` 1,280 × 2,560 | `gemv_shared_gate_up`, 213 GB/s | 1 | cute-dsl, 9.2, 202 | b12x, 16.0, 212 |
+| | | 8 | cute-dsl, 9.3, 201 | b12x, 17.5, 195 |
+| `down` 2,560 × 640 | `gemv_shared_down`, 181 GB/s | 1 | cute-dsl, 5.2, 178 | b12x, 8.8, 193 |
+| | | 8 | cute-dsl, 5.1, 188 | b12x, 9.0, 194 |
+| `ba` 96 × 2,560 | (inside `gemv_gdn_in_proj`) | 1 | b12x, 5.9, 24 | none: every backend rejects N = 96 ("requires n >= 128 and k >= 128") |
+| | | 8 | b12x, 5.8, 26 | none |
+
+What to take from it:
+
+- **On three of the four MXFP8 shapes, FlashInfer's best MXFP8 is level with or below sparkforge's isolated GEMV at
+  M = 1** (measured, but with different benches): on `qkvz` FlashInfer reads 230 against sparkforge's 250 GB/s (8%
+  lower), on `out` 224 against 235–236 (5% lower), on `gu` 212 against 213 (level). `down` is the exception: FlashInfer
+  reads 193 against sparkforge's 181 GB/s, 7% higher on the 2,560 × 640 shape. The large MXFP8 GEMVs are not missing a
+  FlashInfer bar; the small shape is the open comparison.
+- **NVFP4 W4A4 is faster in time because it reads fewer bytes, not because it streams faster.** The best NVFP4 cell
+  reads 232 GB/s at `qkvz` and 224 at `out`, the same band as MXFP8. Unverified arithmetic: the same `qkvz` weights in
+  NVFP4 are about 55% of the MXFP8 bytes (23.6 MB against 43.3 MB), which is the 101.7 against 188.3 µs.
+- **M = 8 costs little for the best backend.** From M = 1 to 8 the best time grows by at most 2.2% on seven of the
+  eight cells and by 9.6% on MXFP8 `gu` (16.0 to 17.5 µs). There was no M = 2..5 point.
+- **`backend="auto"` is not the bar.** On SM121 `auto` runs cuDNN for every NVFP4 shape and b12x for every MXFP8
+  shape; it is 1.3–2.1× the best NVFP4 time on `ba`, `down`, `gu` and `out` at M ≤ 8
+  (probes:SHA-1261-flashinfer-3170/results/policy-cold-fi-077.txt, measured).
+
+Caveats that apply to every row:
+
+- **Different inputs.** FlashInfer's `mm_fp4` and `mm_mxfp8` take FP4 and FP8 activations that were quantised before
+  timing; sparkforge's GEMVs take BF16 activations. At M = 1 the activation is 2.5 KB (FP8) against 5.1 KB (BF16), so
+  the bytes barely differ, but FlashInfer's time excludes the quantisation step.
+- **One launch per shape.** FlashInfer's rows are a single GEMM with no fused epilogue; `gemv_gdn_in_proj` also runs the
+  conv1d epilogue and covers `ba`.
+- **Different benches.** sparkforge's `verify --bench` rotates at least 8 weight copies; FlashInfer's flush reads a
+  buffer of twice the L2 before each launch. Both keep the weights out of L2, but nobody has timed the two kernels
+  with the same method (the decision experiment under "Open questions").
+- **One run per backend, clocks unlocked,** 30 iterations, the fastest of three or four backends per cell, so the
+  best-of is mildly optimistic.
 
 ## What the measurements say
 
@@ -146,6 +198,16 @@ copy.
   - **A 1,024-thread CTA can use at most 64 registers per thread** (65,536 registers per SM / 1,024). `gemv_gdn_in_proj`
     already uses 64 with the conv1d epilogue (measured: probes:SHA-916-decode-byte-budget/ncu-summary-b5efc54.txt),
     so any added state spills. Check `-Xptxas -v`, or Nsight Compute's register count, before timing.
+- **Is FlashInfer's b12x `mm_mxfp8` really about 8% below `gemv_gdn_in_proj` at M = 1, or is that the benches?** The
+  table above puts b12x at 230 GB/s on `qkvz` (16,384 rows) and sparkforge at 250 GB/s at main `835712a`
+  (probes:runs/progression.md; 244–256 across the bench sessions in probes:runs/pr-bench-lines.md) on 16,480 rows, but
+  each number comes from its own bench. Decision
+  experiment (SHA-1267): in one spark-5 session, time both kernels with one method, either FlashInfer's
+  `bench_gpu_time` (read flush, CUPTI) around sparkforge's launch or sparkforge's rotation of 8 weight copies around
+  `mm_mxfp8(backend="b12x")`, at N = 16,384 and 16,480, K = 2,560, M = 1, counting weight plus scale bytes. If b12x reaches
+  245 GB/s or more under the same method, the gap was the benches and there is nothing to learn from b12x on this
+  shape; if it stays at 232 or less, sparkforge is ahead and the comparison moves to `shared_down` (181 against 193
+  GB/s), the one shape where FlashInfer is ahead; between the two, repeat in a second session before concluding.
 - **Is the N = 2,560 gap the wave tail?** Decision experiment (SHA-943): pick split-K and rows per CTA so the grid is a
   whole number of waves (48 SMs × resident CTAs), or persistent CTAs, and measure the grid change before PDL.
 - **Why do `verify --bench`, a cold Nsight Compute launch and the graph disagree?** `gemv_qsa_in_proj` reads 147.8 µs
