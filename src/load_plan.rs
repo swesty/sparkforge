@@ -399,6 +399,9 @@ fn fill_buffer<D: Device>(dev: &mut D, ck: &Checkpoint, b: &Buffer, dst: &mut D:
                 let n = (len - done).min(stage.len());
                 fill(ck, &b.pieces[i], done as u64, &mut stage[..n])?;
                 dev.write(dst, b.offsets[i] as usize + done, &stage[..n])?;
+                if let Piece::Tensor(t) = &b.pieces[i] {
+                    ck.release(&ck.tensors[t], done as u64, n as u64);
+                }
                 done += n;
             }
             i += 1;
@@ -420,8 +423,24 @@ fn fill_buffer<D: Device>(dev: &mut D, ck: &Checkpoint, b: &Buffer, dst: &mut D:
         }
         fill_parallel(ck, slots)?;
         dev.write(dst, b.offsets[start] as usize, &stage[..used])?;
+        for p in &b.pieces[start..i] {
+            release(ck, p);
+        }
     }
     Ok(())
+}
+
+/// Lets the page cache drop every checkpoint byte `piece` was produced from: the copy reads each
+/// once, and on GB10 the cache it would leave competes with the GPU allocations (SHA-1269).
+fn release(ck: &Checkpoint, piece: &Piece) {
+    let parts = match piece {
+        Piece::Tensor(t) => std::slice::from_ref(t),
+        Piece::PackedFp4 { parts, .. } | Piece::Scales { parts, .. } => parts.as_slice(),
+    };
+    for p in parts {
+        let t = &ck.tensors[p];
+        ck.release(t, 0, t.len());
+    }
 }
 
 fn fill_parallel(ck: &Checkpoint, slots: Vec<(&Piece, &mut [u8])>) -> Result<()> {

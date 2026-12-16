@@ -249,6 +249,9 @@ fn verify_blob(file: &File, name: &str, path: &Path) -> Result<FileStamp> {
             let n = (stamp.len - at).min(buf.len() as u64) as usize;
             pread(file, &mut buf[..n], at).with_context(|| format!("reading {} to verify it", path.display()))?;
             update(&buf[..n]);
+            // Hashed bytes are not read again from here (the copy re-reads what it needs), so the
+            // page cache need not hold the whole checkpoint when the GPU allocations start.
+            drop_cached(file, at, n as u64);
             at += n as u64;
         }
         Ok(())
@@ -640,6 +643,27 @@ struct RawTensor {
     data_offsets: [u64; 2],
 }
 
+/// Advises the kernel that `len` bytes of `file` at `at` won't be read again, so their page-cache
+/// pages can be dropped now (`POSIX_FADV_DONTNEED`; only clean pages wholly inside the range go).
+///
+/// On GB10 GPU memory is system RAM: with the checkpoint's ~100 GB left in the page cache, free
+/// memory sits near 2 GB while the driver allocates the context and the weights, and the NVIDIA
+/// driver (580.178.04) fails some of its allocations instead of waiting for reclaim, sometimes
+/// fatally (SHA-1269). This is advice: an error leaves the pages cached and is not reported.
+fn drop_cached(file: &File, at: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // A zero length would mean "to the end of the file".
+        if let (Ok(at), Ok(len @ 1..)) = (libc::off_t::try_from(at), libc::off_t::try_from(len)) {
+            // SAFETY: posix_fadvise only reads its arguments; the descriptor is open for `file`'s lifetime.
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), at, len, libc::POSIX_FADV_DONTNEED) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, at, len);
+}
+
 fn pread(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -812,6 +836,13 @@ impl Checkpoint {
         ensure!(FileStamp::of(&shard.file)? == shard.stamp,
             "{} was modified since it was opened; refusing to mix checkpoint versions", shard.path.display());
         Ok(())
+    }
+
+    /// Advises the kernel that `len` bytes of tensor `t` from `off` won't be read again, so the page
+    /// cache can drop them (see `drop_cached`). A range past the tensor's end is cut at the end.
+    pub(crate) fn release(&self, t: &TensorInfo, off: u64, len: u64) {
+        let len = len.min(t.len().saturating_sub(off));
+        drop_cached(&self.shards[t.shard].file, t.start + off, len);
     }
 
     /// Reads a whole tensor into `buf` (resized to fit).
