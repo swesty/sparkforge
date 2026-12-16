@@ -263,6 +263,11 @@ impl<F: FnMut() -> Command> Launch for Children<F> {
     }
 }
 
+/// The longest wait a [`Config`] may ask for. A deadline is an `Instant` plus the wait, which
+/// panics when the clock can't hold the sum; a day is far inside what it holds and far past any
+/// real wait.
+pub const LONGEST_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// How long the judge waits, and what it warms an engine up with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -467,6 +472,7 @@ impl Running {
         let io = |e: std::io::Error| (Why::Io, Detail(e.to_string()));
         let bytes = request.as_bytes();
         let sent = Instant::now();
+        // `drive` has refused any wait over `LONGEST_WAIT`, so the sum is one the clock holds.
         let deadline = sent + within;
         let mut written = 0;
         while written < bytes.len() {
@@ -565,9 +571,10 @@ fn random_ids(n: usize) -> Result<Vec<String>> {
     Ok(bytes.chunks_exact(16).map(|c| c.iter().map(|b| format!("{b:02x}")).collect()).collect())
 }
 
-/// One engine's run of one timed sequence, as the judge measured it. Not serializable: `top1` and
-/// `logprob` are the held-out continuation wherever the engine agrees with the reference.
-#[derive(Debug, Clone, PartialEq)]
+/// One engine's run of one timed sequence, as the judge measured it. Not serializable, and `Debug`
+/// prints only how many `top1` and `logprob` entries there are: they are the held-out continuation
+/// wherever the engine agrees with the reference, and anything else an engine chose to put there.
+#[derive(Clone, PartialEq)]
 pub struct SequenceTiming {
     pub ctx: usize,
     pub rep: usize,
@@ -590,6 +597,22 @@ pub struct SequenceTiming {
     pub logprob: Vec<Option<f64>>,
 }
 
+impl fmt::Debug for SequenceTiming {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("SequenceTiming")
+            .field("ctx", &self.ctx)
+            .field("rep", &self.rep)
+            .field("e2e_s", &self.e2e_s)
+            .field("prefill_s", &self.prefill_s)
+            .field("step_s", &self.step_s)
+            .field("score_s", &self.score_s)
+            .field("round_trip_s", &self.round_trip_s)
+            .field("top1", &format_args!("{} held back", self.top1.len()))
+            .field("logprob", &format_args!("{} held back", self.logprob.len()))
+            .finish()
+    }
+}
+
 /// What driving one sequence gave.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -602,6 +625,9 @@ pub enum Outcome {
 /// judge's own inputs are unusable.
 pub fn drive(seq: &Sequence, cfg: &Config, engine: &mut dyn Launch) -> Result<Outcome> {
     ensure!(!cfg.warmup.is_empty(), "the warm-up prefill has no token");
+    for (name, wait) in [("warm-up", cfg.ready), ("prefill", cfg.prefill), ("step", cfg.step)] {
+        ensure!(wait <= LONGEST_WAIT, "the {name} wait of {wait:?} is longer than {LONGEST_WAIT:?}, the longest a deadline is counted for");
+    }
     ensure!(!seq.prefix.is_empty() && !seq.consumed.is_empty(), "context {} repeat {} has no prefix or no timed step", seq.ctx, seq.rep);
     ensure!(seq.prefix.len() == seq.ctx, "context {} repeat {} has a prefix of {} tokens", seq.ctx, seq.rep, seq.prefix.len());
     // The warm-up goes to the same process as the timed prefill, so an engine that keeps its

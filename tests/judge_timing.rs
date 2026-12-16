@@ -895,6 +895,38 @@ fn an_engines_words_reach_only_the_judges_log() {
     }
 }
 
+/// A well-formed answer's tokens are held out too: an engine that agrees with the reference has
+/// answered with the continuation, and nothing printed from the result repeats it.
+#[test]
+fn an_engines_answers_are_not_printed_with_its_times() {
+    let t = timed("answers", &[8], 1);
+    let attempt = timing::time_attempt(&t, &limits(), &config(), &mut Toys::new(Fault::default()), None).unwrap();
+    let s = &timings(&attempt).sequences[0];
+    assert_eq!(s.top1, t.sequences[0].reference.top1);
+    assert_eq!((s.top1.len(), s.logprob.len()), (STEPS + 1, STEPS + 1));
+    for held in [format!("{:?}", s.top1), format!("{:?}", s.logprob)] {
+        for shown in [format!("{s:?}"), format!("{s:#?}"), format!("{attempt:?}"), format!("{:?}", Outcome::Timed(s.clone()))] {
+            assert!(!shown.contains(&held) && shown.contains("e2e_s"), "{shown}");
+        }
+    }
+}
+
+/// A wait too long for the clock to count is refused before any engine starts, not a panic.
+#[test]
+fn a_wait_the_clock_cant_hold_is_refused() {
+    let t = timed("longwait", &[8], 1);
+    let mut never = NoStart;
+    for field in 0..3 {
+        for (wait, fine) in [(Duration::MAX, false), (timing::LONGEST_WAIT + Duration::from_nanos(1), false), (timing::LONGEST_WAIT, true)] {
+            let mut cfg = config();
+            *[&mut cfg.ready, &mut cfg.prefill, &mut cfg.step][field] = wait;
+            let e = format!("{:#}", timing::drive(&t.sequences[0], &cfg, &mut never).unwrap_err());
+            assert_eq!(e.contains("is longer than"), !fine, "{e}");
+            assert!(e.contains(["warm-up", "prefill", "step"][field]) || fine, "{e}");
+        }
+    }
+}
+
 /// The null responder answers each request at once in the step pipe's shape.
 #[test]
 fn the_null_responder_answers_in_the_pipes_shape() {
