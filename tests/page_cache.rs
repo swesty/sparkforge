@@ -8,7 +8,7 @@
 #![cfg(target_os = "linux")]
 
 use anyhow::Result;
-use sparkforge::load_plan::{load, plan, Device, PleMode};
+use sparkforge::load_plan::{load_prefetching, plan, verify, Device, PleMode};
 use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint, TensorInfo};
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -139,7 +139,7 @@ impl Device for Probe<'_> {
 }
 
 #[test]
-fn copying_keeps_little_of_the_checkpoint_cached_and_leaves_none() {
+fn copying_and_reading_back_keep_little_of_the_checkpoint_cached_and_leave_none() {
     // The tiny hybrid model with a PLE table of 21.6 MB (4 shards of 600,000 rows of 8 + 1 bytes),
     // so the file spans thousands of pages.
     const K: i64 = 40_000;
@@ -162,13 +162,18 @@ fn copying_keeps_little_of_the_checkpoint_cached_and_leaves_none() {
         }
         drop_all(&file);
         let mut probe = Probe { file: &file, most: 0 };
-        load(&mut probe, &ck, &plan, 1 << 20).unwrap();
+        // A 1 MiB prefetch window (256 pages), against the copy's 1 GiB on a real checkpoint.
+        let bufs = load_prefetching(&mut probe, &ck, &plan, 1 << 20, 1 << 20).unwrap();
         // Without the advice the copy ends with everything it read cached (all of the file in
         // resident mode). With it, each range goes once copied, so what is cached at any write is
-        // the range being copied, readahead past it, and folios cut by tensor edges.
+        // the range being copied, the prefetch window and readahead past it, and folios cut by
+        // tensor edges.
         eprintln!("{mode:?}: at most {} of {pages} pages cached during the copy", probe.most);
         assert!(probe.most * 4 <= pages, "{mode:?}: {} of {pages} pages were cached at once during the copy", probe.most);
         assert_eq!(cached(), 0, "{mode:?}: pages of the checkpoint are still cached after the copy");
+        // The read-back reads the checkpoint again and drops it again.
+        verify(&mut probe, &ck, &plan, &bufs).unwrap();
+        assert_eq!(cached(), 0, "{mode:?}: pages of the checkpoint are still cached after the read-back");
     }
 }
 

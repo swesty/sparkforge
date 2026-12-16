@@ -3,6 +3,7 @@
 - [x] 1.1 Add `Checkpoint::release` (best-effort `POSIX_FADV_DONTNEED` on Linux, nothing elsewhere) and drop each hashed chunk in `verify_blob`.
 - [x] 1.2 Release each checkpoint range in the hybrid copy (`load_plan::fill_buffer`) after it is produced, for tensor parts and for the parts of packed and scale pieces, and every shard when the copy ends (`Checkpoint::release_all`).
 - [x] 1.3 Print the checkpoint open and weight copy times in Flash Next `generate`.
+- [x] 1.4 Drop what the read-back reads, and prefetch up to 1 GiB ahead of the copy and the read-back (`Ahead`).
 
 ## 2. Verification
 

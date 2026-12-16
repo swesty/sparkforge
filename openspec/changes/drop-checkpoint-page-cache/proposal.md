@@ -15,7 +15,11 @@ buffers, the run dies with `CUDA_ERROR_OUT_OF_MEMORY` (2 of 58 runs in the SHA-9
 - The hybrid GPU copy does the same for each checkpoint range once it has been copied, and for every shard when it
   ends: the kernel drops only whole page-cache folios, so the folios a tensor's edge cuts through outlive the
   per-range advice.
-- The advice is best effort: a failure to drop pages never fails a load.
+- The read-back check drops what it reads the same way.
+- The copy and the read-back then read from disk, so both ask the kernel to read up to 1 GiB ahead of them
+  (`POSIX_FADV_WILLNEED`, in their own order). Without that, the first spark-5 run with the fix opened the checkpoint
+  in 12.1 s, copied in 31.6 s and read back in 20.5 s (72.8 s per run against 42-45 s on main).
+- The advice is best effort: a failure never fails a load.
 
 ## Capabilities
 
@@ -25,7 +29,8 @@ buffers, the run dies with `CUDA_ERROR_OUT_OF_MEMORY` (2 of 58 runs in the SHA-9
 
 ## Impact
 
-`src/weights.rs` (blob verification, new `Checkpoint::release` and `release_all`), `src/load_plan.rs` (the copy),
-and `generate`, which now prints the checkpoint open and weight copy times. The
-read-back check and disk-mode PLE gathers still read through the cache. A load reads from disk what the
-previous run's cache would have held, so load time may grow; SHA-1269 measures it.
+`src/weights.rs` (blob verification, new `Checkpoint::release`, `prefetch` and `release_all`), `src/load_plan.rs`
+(the copy and the read-back, new `load_prefetching`),
+and `generate`, which now prints the checkpoint open and weight copy times. Disk-mode
+PLE gathers still read through the cache. A load reads from disk what the previous run's cache would have held, so
+load time may grow; SHA-1269 measures it.
