@@ -4,7 +4,7 @@
 //! Host tests on plain numbers: no engine, no clock, no GPU.
 use std::collections::{BTreeMap, BTreeSet};
 
-use sparkforge::judge::accept::{against_bar, ContextRuns, Correctness, Decision, Relative, Standing};
+use sparkforge::judge::accept::{against_bar, ContextRuns, Correctness, Decision, Relative, Standing, ROUNDING};
 
 /// `accept::decide` for a run whose bench contexts are the standing's, or with no incumbent the
 /// ones timed.
@@ -293,7 +293,7 @@ fn round_trips_longer_than_the_measurement_still_give_a_verdict() {
     let v = against_bar(&[runs(4096, 1.0, None)], &BTreeMap::from([(4096, 1.1)]), 0.00390625, 257).unwrap();
     assert!(v.meets);
     assert_eq!(v.contexts[0].adjusted_s, None);
-    assert_eq!(v.contexts[0].allowed_s, 1.1);
+    assert_eq!(v.contexts[0].allowed_s, 1.1 + 0.00390625 * 257.0);
     // a miss is still a miss
     let v = against_bar(&[runs(4096, 3.0, None)], &BTreeMap::from([(4096, 1.1)]), 0.00390625, 257).unwrap();
     assert!(!v.meets && v.contexts[0].adjusted_s.is_some());
@@ -327,18 +327,59 @@ fn a_standing_kept_at_the_highest_tolerance_reloads() {
     assert!(serde_json::from_str::<Standing>(r#"{"4096": {"incumbent": 2.00001, "best": 1.0}}"#).is_err());
 }
 
-/// Review finding fp:1896f60b8b1c: a calibration whose round trips add up to the candidate's whole
-/// time or more gives no allowance, so a candidate slower than the bar doesn't meet it.
 #[test]
-fn an_unusable_calibration_gives_no_allowance() {
+fn an_allowance_that_overflows_is_reported_as_the_largest_finite_number() {
+    // Finite inputs whose sum, or whose product, is past the largest double (fp:b6a2629c0d77).
+    for (bar, round_trip) in [(1.0e308, 4.0e305), (1.0e308, 1.0e308)] {
+        let v = against_bar(&[runs(4096, 1.0, None)], &BTreeMap::from([(4096, bar)]), round_trip, 257).unwrap();
+        assert!(v.meets && v.contexts[0].meets, "{round_trip}");
+        assert_eq!((v.contexts[0].allowed_s, v.contexts[0].adjusted_s), (f64::MAX, None), "{round_trip}");
+        // The verdict is still numbers when written out.
+        let json = serde_json::to_value(&v).unwrap();
+        assert!(json["contexts"][0]["allowed_s"].is_number(), "{json}");
+    }
+    // A candidate over the bar with such a round trip is still the calibration error.
+    let e = error(against_bar(&[runs(4096, 2.0, None)], &BTreeMap::from([(4096, 1.1)]), 1.0e308, 257));
+    assert!(e.contains("measure the round trip again"), "{e}");
+}
+
+/// Review findings fp:1896f60b8b1c and fp:636839194238: a calibration whose round trips add up to
+/// the whole time of a candidate over the bar is an error, not a pass and not a miss, so a slower
+/// candidate never meets a bar that a faster one misses under the same calibration.
+#[test]
+fn an_unusable_calibration_is_an_error_for_a_candidate_over_the_bar() {
     let bar = BTreeMap::from([(4096, 1.1)]);
-    let v = against_bar(&[runs(4096, 2.0, None)], &bar, 0.0078125, 257).unwrap();
-    assert!(!v.meets && !v.contexts[0].meets, "{v:?}");
-    assert_eq!(v.contexts[0].adjusted_s, None);
-    assert_eq!(v.contexts[0].allowed_s, 1.1);
-    // a usable one still gives it: 0.9 s of round trips in a 2.0 s measurement
+    // 2.0078125 s of round trips: more than the 2.0 s candidate's whole time, less than the 2.01 s one's
+    let e = error(against_bar(&[runs(4096, 2.0, None)], &bar, 0.0078125, 257));
+    assert!(e.contains("measure the round trip again"), "{e}");
+    // The slower candidate is judged, and whatever it gets the faster one never got a miss.
+    assert!(against_bar(&[runs(4096, 2.01, None)], &bar, 0.0078125, 257).unwrap().meets);
+    // a usable one gives the allowance: 0.9 s of round trips in a 2.0 s measurement
     let v = against_bar(&[runs(4096, 2.0, None)], &bar, 0.9 / 257.0, 257).unwrap();
     assert!(v.meets && v.contexts[0].adjusted_s.is_some(), "{v:?}");
+    // Over a sweep of candidates under one calibration, once one misses no slower one meets.
+    let mut missed = false;
+    for k in 0..400 {
+        let t = 0.5 + 0.01 * f64::from(k);
+        if let Ok(v) = against_bar(&[runs(4096, t, None)], &bar, 0.0078125, 257) {
+            assert!(!(missed && v.meets), "{t} s meets after a faster candidate missed");
+            missed |= !v.meets;
+        }
+    }
+    assert!(missed);
+}
+
+/// Review finding fp:5e1be94e67e8: a standing kept exactly at its padded limit and read back one
+/// unit in the last place higher is still judged at the same tolerance; one materially over isn't.
+#[test]
+fn a_standing_survives_the_last_bit_of_a_json_round_trip() {
+    let tolerance = 8.0 * f64::EPSILON;
+    let limit = (1.0 + tolerance) * (1.0 + ROUNDING);
+    let up = f64::from_bits(limit.to_bits() + 1);
+    let back = Standing::from_contexts(BTreeMap::from([(4096, Relative { incumbent: up, best: 1.0 })])).unwrap();
+    assert!(decide(&back, CORRECT, &[runs(4096, 10.0, Some(10.0))], tolerance).is_ok());
+    let over = Standing::from_contexts(BTreeMap::from([(4096, Relative { incumbent: limit * (1.0 + 3.0 * ROUNDING), best: 1.0 })])).unwrap();
+    assert!(error(decide(&over, CORRECT, &[runs(4096, 10.0, Some(10.0))], tolerance)).contains("never keeps"));
 }
 
 /// Review finding fp:1e75263a0802: the first kept engine is 1 and the best only falls, so a record
