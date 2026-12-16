@@ -240,7 +240,7 @@ struct Sampling {
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn generate_flash_next(
-    spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, prompt: &[u32], steps: usize,
+    spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
     tokenizer: Option<&std::path::Path>, cuda_include: &str, sampling: Sampling, pdl: bool,
 ) -> Result<()> {
     use sparkforge::engine::{binding::Buffer, graph::DecodeGraph, memory::DecodeMemory,
@@ -284,6 +284,9 @@ fn generate_flash_next(
     let stream = engine.ctx().new_stream()?;
     let device = memory.allocate(&stream, checkpoint, &admission)?;
     drop(admission);
+    // Startup cost, which SHA-1269's page-cache advice trades against the driver's allocations.
+    println!("load: checkpoint opened in {open_secs:.1} s, weights copied in {:.1} s and read back in {:.1} s",
+        device.weights.load_secs, device.weights.verify_secs);
     // The binder and arena use the same manifest, exact checkpoint, and address layout.
     let mut graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device, pdl)? };
     println!("PDL: {} of {} launches behind programmatic edges", graph.programmatic_edges(), bound.launches.len());
@@ -389,11 +392,13 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     if let Some(path) = json {
         sparkforge::results::refuse_input(path, &inputs)?;
     }
+    let opened = std::time::Instant::now();
     let (spec, ck) = open_checkpoint(dir)?;
     if spec.hybrid.is_some() {
         anyhow::ensure!(check == 0 && bench_ctx.is_empty() && bench_prefill.is_empty(),
             "Flash Next generation currently supports text decode without reference checks or benchmark sweeps");
-        return generate_flash_next(&spec, &ck, prompt, steps, tokenizer, cuda_include, sampling, pdl);
+        let open_secs = opened.elapsed().as_secs_f64();
+        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, cuda_include, sampling, pdl);
     }
     anyhow::ensure!(pdl, "--no-pdl applies to Flash Next decode graphs");
     anyhow::ensure!(sampling.temperature == 0.0, "temperature sampling requires a Flash Next checkpoint");

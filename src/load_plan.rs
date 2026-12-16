@@ -374,20 +374,34 @@ pub const FILL_THREADS: usize = 16;
 /// Fails before allocating anything when `staging` is zero or smaller than a packed or scale piece
 /// (see `LoadPlan::staging_bytes`).
 pub fn load<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, staging: usize) -> Result<Vec<D::Buf>> {
+    load_prefetching(dev, ck, plan, staging, PREFETCH_BYTES)
+}
+
+/// `load` asking the kernel to read the checkpoint `prefetch` bytes ahead of the copy.
+pub fn load_prefetching<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, staging: usize, prefetch: u64) -> Result<Vec<D::Buf>> {
     ensure!(staging > 0, "the staging buffer must hold at least one byte");
     let need = plan.staging_bytes(ck, 0);
     ensure!(need <= staging as u64, "a packed or scale piece of {need} bytes does not fit the {staging}-byte staging buffer (pieces of that kind are produced whole)");
     let mut stage = vec![0u8; staging];
+    let mut ahead = Ahead::new(ck, prefetch, plan.buffers.iter().flat_map(|b| &b.pieces).flat_map(|p| sources(ck, p)).map(|t| (t, 0, t.len())));
+    let copied = copy_all(dev, ck, plan, &mut stage, &mut ahead);
+    // `fill_buffer` drops what it copied as it goes, except folios a tensor's edge cuts through;
+    // this drops those, and after a failure whatever was read or read ahead.
+    ck.release_all();
+    copied
+}
+
+fn copy_all<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, stage: &mut [u8], ahead: &mut Ahead) -> Result<Vec<D::Buf>> {
     let mut out = Vec::with_capacity(plan.buffers.len());
     for b in &plan.buffers {
         let mut dst = dev.alloc(usize::try_from(b.bytes)?).with_context(|| format!("allocating {} ({} bytes)", b.name, b.bytes))?;
-        fill_buffer(dev, ck, b, &mut dst, &mut stage).with_context(|| format!("copying {}", b.name))?;
+        fill_buffer(dev, ck, b, &mut dst, stage, ahead).with_context(|| format!("copying {}", b.name))?;
         out.push(dst);
     }
     Ok(out)
 }
 
-fn fill_buffer<D: Device>(dev: &mut D, ck: &Checkpoint, b: &Buffer, dst: &mut D::Buf, stage: &mut [u8]) -> Result<()> {
+fn fill_buffer<D: Device>(dev: &mut D, ck: &Checkpoint, b: &Buffer, dst: &mut D::Buf, stage: &mut [u8], ahead: &mut Ahead) -> Result<()> {
     let mut i = 0;
     while i < b.pieces.len() {
         let len = b.pieces[i].len(ck) as usize;
@@ -397,9 +411,15 @@ fn fill_buffer<D: Device>(dev: &mut D, ck: &Checkpoint, b: &Buffer, dst: &mut D:
             let mut done = 0;
             while done < len {
                 let n = (len - done).min(stage.len());
+                ahead.advance(n as u64);
                 fill(ck, &b.pieces[i], done as u64, &mut stage[..n])?;
                 dev.write(dst, b.offsets[i] as usize + done, &stage[..n])?;
                 done += n;
+                // From the tensor's start: a part smaller than a page (or folio) may hold no whole
+                // one, and the pages it shares with earlier parts go once all of them are copied.
+                if let Piece::Tensor(t) = &b.pieces[i] {
+                    ck.release(&ck.tensors[t], 0, done as u64);
+                }
             }
             i += 1;
             continue;
@@ -418,10 +438,92 @@ fn fill_buffer<D: Device>(dev: &mut D, ck: &Checkpoint, b: &Buffer, dst: &mut D:
             slots.push((p, head));
             rest = tail;
         }
+        ahead.advance(b.pieces[start..i].iter().flat_map(|p| sources(ck, p)).map(TensorInfo::len).sum());
         fill_parallel(ck, slots)?;
         dev.write(dst, b.offsets[start] as usize, &stage[..used])?;
+        for p in &b.pieces[start..i] {
+            release(ck, p);
+        }
     }
     Ok(())
+}
+
+/// The checkpoint tensors `piece` is produced from, each read whole.
+fn sources<'a>(ck: &'a Checkpoint, piece: &'a Piece) -> impl Iterator<Item = &'a TensorInfo> {
+    let parts = match piece {
+        Piece::Tensor(t) => std::slice::from_ref(t),
+        Piece::PackedFp4 { parts, .. } | Piece::Scales { parts, .. } => parts.as_slice(),
+    };
+    parts.iter().map(|p| &ck.tensors[p])
+}
+
+/// Lets the page cache drop every checkpoint byte `piece` was produced from: the copy reads each
+/// once, and on GB10 the cache it would leave competes with the GPU allocations (SHA-1269).
+fn release(ck: &Checkpoint, piece: &Piece) {
+    for t in sources(ck, piece) {
+        ck.release(t, 0, t.len());
+    }
+}
+
+/// How far ahead of the copy and the read-back the kernel is asked to read the checkpoint.
+pub const PREFETCH_BYTES: u64 = 1 << 30;
+
+/// Keeps the kernel reading the checkpoint up to `window` bytes ahead of a pass over it, in the
+/// pass's order. With the checkpoint no longer left in the page cache (SHA-1269) the copy and the
+/// read-back find it on disk, and without this they wait on each read in turn.
+struct Ahead<'a> {
+    /// `(tensor, offset, length)` not yet asked for, in the order the pass reads them, at most
+    /// `PREFETCH_CHUNK` each; the first may be what is left of a range asked for in part.
+    ranges: Vec<(&'a TensorInfo, u64, u64)>,
+    next: usize,
+    window: u64,
+    /// Bytes asked for so far, and bytes the pass has started reading. `asked` never passes
+    /// `used + window`.
+    asked: u64,
+    used: u64,
+    ask: Ask<'a>,
+}
+
+/// What `Ahead` does with each range it asks for.
+type Ask<'a> = Box<dyn FnMut(&TensorInfo, u64, u64) + 'a>;
+
+/// The largest range one prefetch asks for, so the window advances in steps much smaller than it.
+const PREFETCH_CHUNK: u64 = 64 << 20;
+
+impl<'a> Ahead<'a> {
+    fn new(ck: &'a Checkpoint, window: u64, ranges: impl Iterator<Item = (&'a TensorInfo, u64, u64)>) -> Self {
+        Self::asking(window, ranges, Box::new(move |t, off, len| ck.prefetch(t, off, len)))
+    }
+
+    /// `new` calling `ask` for each range instead of advising the kernel.
+    fn asking(window: u64, ranges: impl Iterator<Item = (&'a TensorInfo, u64, u64)>, ask: Ask<'a>) -> Self {
+        let ranges = ranges
+            .flat_map(|(t, off, len)| (0..len.div_ceil(PREFETCH_CHUNK)).map(move |i| (t, off + i * PREFETCH_CHUNK, PREFETCH_CHUNK.min(len - i * PREFETCH_CHUNK))))
+            .collect();
+        let mut a = Ahead { ranges, next: 0, window, asked: 0, used: 0, ask };
+        a.advance(0);
+        a
+    }
+
+    /// The pass is about to read `bytes` more: ask for what fits in the window past them, cutting
+    /// the last range at the window's end (its rest is asked for by a later advance).
+    fn advance(&mut self, bytes: u64) {
+        self.used += bytes;
+        while let Some(&(t, off, len)) = self.ranges.get(self.next) {
+            let room = (self.used + self.window).saturating_sub(self.asked);
+            if room == 0 {
+                break;
+            }
+            let n = len.min(room);
+            (self.ask)(t, off, n);
+            self.asked += n;
+            if n == len {
+                self.next += 1;
+            } else {
+                self.ranges[self.next] = (t, off + n, len - n);
+            }
+        }
+    }
 }
 
 fn fill_parallel(ck: &Checkpoint, slots: Vec<(&Piece, &mut [u8])>) -> Result<()> {
@@ -553,11 +655,30 @@ pub fn verify<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, bufs: &[
 
 /// `verify` over the given samples (see `samples_with`).
 pub fn verify_samples<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, bufs: &[D::Buf], samples: &[(usize, usize, u64, u64)]) -> Result<Verified> {
+    let compared = compare_samples(dev, ck, plan, bufs, samples);
+    // `compare_samples` drops each sample once compared, except folios a sample's edge cuts
+    // through; this drops those, and after a mismatch whatever was read or read ahead.
+    ck.release_all();
+    compared
+}
+
+fn compare_samples<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, bufs: &[D::Buf], samples: &[(usize, usize, u64, u64)]) -> Result<Verified> {
     let mut v = Verified::default();
     let mut last_buffer = None;
-    for &(bi, pi, off, len) in samples {
+    // The checkpoint bytes each sample is compared with: a stored tensor's sampled range, or every
+    // part of a packed or scale piece (produced whole).
+    let read = |&(bi, pi, off, len): &(usize, usize, u64, u64)| -> Vec<(&TensorInfo, u64, u64)> {
+        match &plan.buffers[bi].pieces[pi] {
+            Piece::Tensor(t) => vec![(&ck.tensors[t], off, len)],
+            p => sources(ck, p).map(|t| (t, 0, t.len())).collect(),
+        }
+    };
+    let mut ahead = Ahead::new(ck, PREFETCH_BYTES, samples.iter().flat_map(read));
+    for sample @ &(bi, pi, off, len) in samples {
         let b = &plan.buffers[bi];
         let p = &b.pieces[pi];
+        let ranges = read(sample);
+        ahead.advance(ranges.iter().map(|r| r.2).sum());
         // Buffers of exactly this sample's length, freed before the next (`host_scratch_bytes`).
         let mut got = vec![0u8; usize::try_from(len)?];
         dev.read(&bufs[bi], (b.offsets[pi] + off) as usize, &mut got)?;
@@ -579,6 +700,9 @@ pub fn verify_samples<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, 
         if let Some(at) = got.iter().zip(&want).position(|(a, b)| a != b) {
             bail!("{} piece {pi} differs from the checkpoint at byte {} of the compared range (GPU {:#04x}, checkpoint {:#04x})", b.name, off + at as u64, got[at], want[at]);
         }
+        for (t, off, len) in ranges {
+            ck.release(t, off, len);
+        }
         v.pieces += 1;
         v.bytes += len;
         if last_buffer != Some(bi) {
@@ -591,9 +715,36 @@ pub fn verify_samples<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, 
 
 #[cfg(test)]
 mod tests {
-    use super::run_parallel;
+    use super::{run_parallel, Ahead, PREFETCH_BYTES, PREFETCH_CHUNK};
+    use crate::weights::TensorInfo;
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+
+    fn tensor(name: &str, start: u64, len: u64) -> TensorInfo {
+        TensorInfo { name: name.into(), shard: 0, dtype: "U8".into(), shape: vec![len as usize], start, end: start + len }
+    }
+
+    #[test]
+    fn read_ahead_never_asks_past_its_window_and_asks_for_everything() {
+        // A first tensor larger than a prefetch chunk, then a 2 GiB one read 1 MiB at a time.
+        let ts = [tensor("a", 0, PREFETCH_CHUNK + 3), tensor("b", PREFETCH_CHUNK + 3, 2 << 30), tensor("c", (2 << 30) + PREFETCH_CHUNK + 3, 5)];
+        let total: u64 = ts.iter().map(TensorInfo::len).sum();
+        for window in [1 << 20, PREFETCH_BYTES] {
+            let asked = Cell::new(0u64);
+            let mut ahead = Ahead::asking(window, ts.iter().map(|t| (t, 0, t.len())), Box::new(|_, _, n| asked.set(asked.get() + n)));
+            assert!(asked.get() <= window, "{window}: {} asked before reading", asked.get());
+            let mut used = 0;
+            while used < total {
+                let n = (total - used).min(1 << 20);
+                ahead.advance(n);
+                used += n;
+                assert!(asked.get() <= used + window, "{window}: {} asked with {used} read", asked.get());
+            }
+            drop(ahead);
+            assert_eq!(asked.get(), total, "{window}: every byte is asked for once");
+        }
+    }
 
     #[test]
     fn work_finishes_when_helper_threads_cannot_start() {
