@@ -4,6 +4,7 @@
 - [x] 1.2 Release each checkpoint range in the hybrid copy (`load_plan::fill_buffer`) after it is produced, for tensor parts and for the parts of packed and scale pieces, and every shard when the copy ends (`Checkpoint::release_all`).
 - [x] 1.3 Print the checkpoint open and weight copy times in Flash Next `generate`.
 - [x] 1.4 Drop what the read-back reads, and prefetch up to 1 GiB ahead of the copy and the read-back (`Ahead`).
+- [x] 1.5 Review cycle 1: cap each prefetch at the room left in the window; drop every shard on every exit of the copy and the read-back, failures included; release a tensor copied in parts from its start; size the test fixture in bytes, not 4 KiB pages.
 
 ## 2. Verification
 
@@ -19,3 +20,8 @@ sparkforge-probes `SHA-1269-checkpoint-page-cache/` (7dd6649). At ef68ae6: 0 of 
 108 GiB). Each run took 61.9 s against main's 42.7 s: checkpoint open 12.5 s, copy 30.8 s, read-back 11.7 s. First
 token (3,337 ms against 3,368 ms) and decode (29.75 against 29.55 tok/s) did not change. Without the read-ahead
 (e01c25f) runs took 71.5 s, also with 0 of 20 errors.
+
+Review cycle 1 on spark-5: `tests/page_cache.rs` (three tests, three runs each) passes; the resident copy peaks at 387
+of 5,391 pages with 1 MiB staging and 349 with 4 KiB staging. Each fix undone in turn fails its test: per-part
+release leaves 5,379 of 5,391 pages cached during the 4 KiB copy; cleanup only on success leaves 356 pages after a
+failed copy; whole-chunk prefetch fails `read_ahead_never_asks_past_its_window_and_asks_for_everything`.
