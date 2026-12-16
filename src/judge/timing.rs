@@ -80,7 +80,8 @@ use crate::serve::{Answer, Request, StepAnswer};
 /// The format of `timed.json` this module reads (`harness/src/sparkforge_harness/timed.py`).
 pub const TIMED_FORMAT: &str = "sparkforge-timed/1";
 
-/// The longest timed answer line kept. A step answer without activations is under 200 bytes.
+/// The longest timed answer line accepted, in bytes without its newline. A step answer without
+/// activations is under 200 bytes.
 pub const ANSWER_LIMIT: u64 = 64 << 10;
 
 /// The reference at one timed sequence's rows: row i is the prediction made after the prefix and
@@ -419,7 +420,8 @@ impl Running {
     }
 
     /// Waits up to `wait` for the answer pipe to have something to read (bytes, or its end) and,
-    /// when `writing`, for the request pipe to take bytes. Returns which of the two is so.
+    /// when `writing`, for the request pipe to take bytes. Returns which of the two is so: neither
+    /// when the time ran out or a signal interrupted the wait.
     fn wait(&self, writing: bool, wait: Duration) -> std::io::Result<(bool, bool)> {
         // `poll` skips a negative descriptor.
         let mut fds = [
@@ -428,17 +430,17 @@ impl Running {
         ];
         // Rounded up, so a wait shorter than a millisecond still waits.
         let ms = i32::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX);
-        loop {
-            // SAFETY: `fds` is two valid pollfds for the duration of the call.
-            let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
-            if n >= 0 {
-                // An error or hang-up counts as ready: the read or write that follows reports it.
-                return Ok((fds[0].revents != 0, writing && fds[1].revents != 0));
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::Interrupted {
-                return Err(e);
-            }
+        // SAFETY: `fds` is two valid pollfds for the duration of the call.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
+        if n >= 0 {
+            // An error or hang-up counts as ready: the read or write that follows reports it.
+            return Ok((fds[0].revents != 0, writing && fds[1].revents != 0));
+        }
+        match std::io::Error::last_os_error() {
+            // A signal cut the wait short. Nothing is ready as far as this call knows, and the
+            // caller counts what is left of its deadline again, so signals can't stretch it.
+            e if e.kind() == std::io::ErrorKind::Interrupted => Ok((false, false)),
+            e => Err(e),
         }
     }
 
@@ -490,8 +492,12 @@ impl Running {
         let mut line = Vec::new();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || !self.wait(false, left).map_err(io)?.0 {
+            if left.is_zero() {
                 return Err(plain(Why::Late(within)));
+            }
+            // Not readable yet (the wait ended, or a signal cut it short): count the deadline again.
+            if !self.wait(false, left).map_err(io)?.0 {
+                continue;
             }
             let n = match self.answers.read(&mut chunk) {
                 Ok(n) => n,
@@ -505,6 +511,10 @@ impl Running {
             }
             line.extend_from_slice(&chunk[..n]);
             if let Some(end) = line.iter().position(|&b| b == b'\n') {
+                // The limit is on the line without its newline, whenever the newline arrives.
+                if end as u64 > ANSWER_LIMIT {
+                    return Err(plain(Why::TooLong));
+                }
                 if end + 1 != line.len() {
                     return Err(plain(Why::Extra));
                 }

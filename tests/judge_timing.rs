@@ -689,6 +689,16 @@ fn an_engine_that_breaks_is_not_measured() {
     // an endless answer, text that is not JSON, bytes that are not UTF-8, an array
     let (_, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 1 { "x".repeat(timing::ANSWER_LIMIT as usize + 10) } else { good(n, r) })));
     assert_eq!(why, Why::TooLong);
+    // The limit holds for an answer that ends, too: one byte over it is refused though its newline
+    // comes in the same read as its last bytes, and one exactly at it is an answer.
+    let padded = move |n: usize, r: &str, bytes: usize| {
+        let reply = good(n, r);
+        format!("{}{}\n", reply.trim_end(), " ".repeat(bytes - reply.trim_end().len()))
+    };
+    let (stage, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 2 { padded(n, r, timing::ANSWER_LIMIT as usize + 1) } else { good(n, r) })));
+    assert_eq!((stage, why), (step(1), Why::TooLong));
+    let attempt = timing::time_attempt(&t, &limits(), &cfg, &mut Scripted(move |n, r: &str| Some(if n == 2 { padded(n, r, timing::ANSWER_LIMIT as usize) } else { good(n, r) })), None).unwrap();
+    assert_eq!(timings(&attempt).sequences.len(), 2);
     let (_, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 1 { "ready\n".to_string() } else { good(n, r) })));
     assert_eq!(why, Why::NotJson);
     let (_, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 1 { "[]\n".to_string() } else { good(n, r) })));
@@ -776,9 +786,10 @@ fn a_reply_is_bound_to_its_request_by_the_id() {
         let _ = stream.write_all(good(ctx, 2, "{\"id\":\"00\"}").as_bytes());
         std::thread::sleep(Duration::from_secs(2));
     });
+    // Which look finds it is the scheduler's choice: behind the prefill's answer when the judge is
+    // slow to get there, otherwise at the first step, ahead of the request or in place of its answer.
     let (stage, why) = how(&mut unprompted);
-    assert_eq!(stage, step(1));
-    assert!(matches!(why, Why::Early | Why::WrongId | Why::Extra), "{why:?}");
+    assert!(matches!((stage, why), (Stage::Prefill, Why::Extra)) || (stage == step(1) && matches!(why, Why::Early | Why::WrongId | Why::Extra)), "{stage:?} {why:?}");
 }
 
 /// The judge writes requests itself without blocking: an engine that doesn't read a request too
@@ -815,6 +826,45 @@ fn an_engine_that_does_not_read_its_request_costs_a_deadline() {
     };
     let attempt = timing::time_attempt(&t, &limits(), &cfg, &mut closed, None).unwrap();
     assert_eq!((broke(&attempt).stage, broke(&attempt).why), (Stage::WarmUp, Why::StoppedReading));
+}
+
+/// A deadline counts from its request whatever signals arrive: a wait a signal cuts short is taken
+/// up again for what is left of the deadline, not for the whole of it.
+#[test]
+fn signals_do_not_stretch_a_deadline() {
+    extern "C" fn nothing(_: libc::c_int) {}
+    // A handler that does nothing and restarts nothing, so each signal interrupts a `poll`.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+    assert_eq!(unsafe { libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) }, 0);
+    // This thread, the judge's, gets a signal every 50 ms: more often than the 250 ms deadline.
+    let judge = unsafe { libc::pthread_self() } as usize;
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
+    let signals = std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            unsafe { libc::pthread_kill(judge as libc::pthread_t, libc::SIGUSR1) };
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let t = timed("signals", &[8], 1);
+    let ctx = t.sequences[0].ctx;
+    let cfg = Config { step: Duration::from_millis(250), ..config() };
+    // Answers the warm-up and the prefill, then says nothing for longer than the test may take.
+    let mut silent = Scripted(move |n, r: &str| {
+        if n == 2 {
+            std::thread::sleep(Duration::from_secs(20));
+        }
+        Some(good(ctx, n, r))
+    });
+    let started = std::time::Instant::now();
+    let attempt = timing::time_attempt(&t, &limits(), &cfg, &mut silent, None).unwrap();
+    let took = started.elapsed();
+    done.store(true, Ordering::SeqCst);
+    signals.join().unwrap();
+    assert_eq!((broke(&attempt).stage, broke(&attempt).why), (Stage::Step { n: 1, position: ctx }, Why::Late(Duration::from_millis(250))));
+    // Not sooner either: an interrupted wait is not a missed deadline.
+    assert!(took >= Duration::from_millis(250) && took < Duration::from_secs(5), "{took:?}");
 }
 
 /// What an engine writes stays out of everything but the judge's log: an engine can echo the
