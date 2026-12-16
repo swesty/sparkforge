@@ -12,7 +12,9 @@ buffers, the run dies with `CUDA_ERROR_OUT_OF_MEMORY` (2 of 58 runs in the SHA-9
 
 - After hashing each chunk of a blob, the checkpoint opener tells the kernel it will not need those pages
   again (`posix_fadvise(POSIX_FADV_DONTNEED)` on Linux).
-- The hybrid GPU copy does the same for each checkpoint range once it has been copied.
+- The hybrid GPU copy does the same for each checkpoint range once it has been copied, and for every shard when it
+  ends: the kernel drops only whole page-cache folios, so the folios a tensor's edge cuts through outlive the
+  per-range advice.
 - The advice is best effort: a failure to drop pages never fails a load.
 
 ## Capabilities
@@ -23,6 +25,7 @@ buffers, the run dies with `CUDA_ERROR_OUT_OF_MEMORY` (2 of 58 runs in the SHA-9
 
 ## Impact
 
-`src/weights.rs` (blob verification, a new `Checkpoint::release`) and `src/load_plan.rs` (the copy). The
+`src/weights.rs` (blob verification, new `Checkpoint::release` and `release_all`), `src/load_plan.rs` (the copy),
+and `generate`, which now prints the checkpoint open and weight copy times. The
 read-back check and disk-mode PLE gathers still read through the cache. A load reads from disk what the
 previous run's cache would have held, so load time may grow; SHA-1269 measures it.

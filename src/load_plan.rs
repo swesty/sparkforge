@@ -384,6 +384,8 @@ pub fn load<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, staging: u
         fill_buffer(dev, ck, b, &mut dst, &mut stage).with_context(|| format!("copying {}", b.name))?;
         out.push(dst);
     }
+    // `fill_buffer` drops what it copied as it goes, except folios a tensor's edge cuts through.
+    ck.release_all();
     Ok(out)
 }
 

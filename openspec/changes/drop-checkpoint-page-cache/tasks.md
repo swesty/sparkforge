@@ -1,9 +1,13 @@
 ## 1. Implementation
 
-- [ ] 1.1 Add `Checkpoint::release` (best-effort `POSIX_FADV_DONTNEED` on Linux, nothing elsewhere) and drop each hashed chunk in `verify_blob`.
-- [ ] 1.2 Release each checkpoint range in the hybrid copy (`load_plan::fill_buffer`) after it is produced, for tensor parts and for the parts of packed and scale pieces.
+- [x] 1.1 Add `Checkpoint::release` (best-effort `POSIX_FADV_DONTNEED` on Linux, nothing elsewhere) and drop each hashed chunk in `verify_blob`.
+- [x] 1.2 Release each checkpoint range in the hybrid copy (`load_plan::fill_buffer`) after it is produced, for tensor parts and for the parts of packed and scale pieces, and every shard when the copy ends (`Checkpoint::release_all`).
+- [x] 1.3 Print the checkpoint open and weight copy times in Flash Next `generate`.
 
 ## 2. Verification
 
-- [ ] 2.1 Linux tests with `mincore`: an opened blob and a copied hybrid checkpoint leave their pages out of the cache, while disk-mode PLE table pages stay cached.
+- [x] 2.1 Linux tests with `mincore` (`tests/page_cache.rs`): an opened blob keeps at most a quarter of its pages cached, and a cold copy in either PLE mode never has more than a quarter of the checkpoint cached and ends with none.
+
 - [ ] 2.2 spark-5: `oom-hunt.sh` with the patched build (15 runs 30 s apart, 5 runs 180 s apart) logs no `NV_ERR_NO_MEMORY`; record load time and time to first token against main.
+
+Task 2.1 on spark-5 (ext4), three runs: 1,037 of 5,391 pages at most during the resident copy, 135 during the disk copy, none after either; the blob test passed. With the advice disabled both tests fail (5,379 of 5,391 pages during the copy; 8,191 of 8,191 after the open).

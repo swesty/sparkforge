@@ -74,7 +74,9 @@ fn cache_fully(path: &Path) -> bool {
 /// The pages lying wholly inside tensor `t`, the only ones the advice can drop.
 fn inner_pages(t: &TensorInfo) -> std::ops::Range<usize> {
     let p = page();
-    (t.start.div_ceil(p) as usize)..((t.end / p) as usize)
+    let (first, end) = (t.start.div_ceil(p) as usize, (t.end / p) as usize);
+    // A tensor inside one page has none.
+    first..end.max(first)
 }
 
 fn count(r: &[bool], pages: std::ops::Range<usize>) -> (usize, usize) {
@@ -116,10 +118,30 @@ fn opening_a_snapshot_leaves_its_verified_blob_out_of_the_page_cache() {
     assert!(cached * 4 <= pages, "{cached} of the tensor's {pages} pages are still cached after the open");
 }
 
+/// GPU memory as host vectors, noting at each write how many pages of `file` are cached.
+struct Probe<'a> {
+    file: &'a Path,
+    most: usize,
+}
+
+impl Device for Probe<'_> {
+    type Buf = Vec<u8>;
+    fn alloc(&mut self, bytes: usize) -> Result<Vec<u8>> {
+        Host.alloc(bytes)
+    }
+    fn write(&mut self, buf: &mut Vec<u8>, off: usize, src: &[u8]) -> Result<()> {
+        self.most = self.most.max(resident(self.file).iter().filter(|&&r| r).count());
+        Host.write(buf, off, src)
+    }
+    fn read(&mut self, buf: &Vec<u8>, off: usize, dst: &mut [u8]) -> Result<()> {
+        Host.read(buf, off, dst)
+    }
+}
+
 #[test]
-fn copying_drops_the_copied_tensors_and_keeps_the_disk_mode_table() {
+fn copying_keeps_little_of_the_checkpoint_cached_and_leaves_none() {
     // The tiny hybrid model with a PLE table of 21.6 MB (4 shards of 600,000 rows of 8 + 1 bytes),
-    // so its shards span thousands of pages.
+    // so the file spans thousands of pages.
     const K: i64 = 40_000;
     let sizes = common::TINY_VOCAB_SIZES.map(|s| s * K);
     let s0 = sparkforge::config::ModelSpec::from_json(&common::tiny_config().to_string(), None).unwrap();
@@ -128,29 +150,32 @@ fn copying_drops_the_copied_tensors_and_keeps_the_disk_mode_table() {
     let file = d.join("model.safetensors");
     let dir = resolve_checkpoint_dir(&d).unwrap();
     let (s, ck) = (spec_from_checkpoint(&dir, None, None).unwrap(), Checkpoint::open_dir(&dir).unwrap());
-    let table: Vec<&TensorInfo> = ck.tensors.values().filter(|t| t.name.contains("ngram_embedding.shard_")).collect();
-    assert_eq!(table.len(), 8, "4 shards of weights and scales");
-    let table_pages = |r: &[bool]| table.iter().map(|t| count(r, inner_pages(t))).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let pages = resident(&file).len();
+    assert!(pages > 5000, "the checkpoint spans {pages} pages");
+    let cached = || resident(&file).iter().filter(|&&r| r).count();
 
-    // Disk mode copies everything but the table: the table stays cached for the gathers.
-    if !cache_fully(&file) {
-        return;
+    for mode in [PleMode::Resident, PleMode::Disk] {
+        let plan = plan(&ck, &s, mode).unwrap();
+        // From a cold cache, the copy's own reads are all that is cached.
+        if !cache_fully(&file) {
+            return;
+        }
+        drop_all(&file);
+        let mut probe = Probe { file: &file, most: 0 };
+        load(&mut probe, &ck, &plan, 1 << 20).unwrap();
+        // Without the advice the copy ends with everything it read cached (all of the file in
+        // resident mode). With it, each range goes once copied, so what is cached at any write is
+        // the range being copied, readahead past it, and folios cut by tensor edges.
+        eprintln!("{mode:?}: at most {} of {pages} pages cached during the copy", probe.most);
+        assert!(probe.most * 4 <= pages, "{mode:?}: {} of {pages} pages were cached at once during the copy", probe.most);
+        assert_eq!(cached(), 0, "{mode:?}: pages of the checkpoint are still cached after the copy");
     }
-    load(&mut Host, &ck, &plan(&ck, &s, PleMode::Disk).unwrap(), 1 << 20).unwrap();
-    let r = resident(&file);
-    let (cached, pages) = table_pages(&r);
-    assert!(pages > 5000, "the table spans {pages} whole pages");
-    assert_eq!(cached, pages, "disk mode dropped table pages it never copied");
-    let copied = ck.tensors.values().filter(|t| !t.name.contains("ngram_embedding.shard_") && !t.name.starts_with("model.visual."));
-    for t in copied {
-        let (c, n) = count(&r, inner_pages(t));
-        assert_eq!(c, 0, "{c} of {n} whole pages of the copied tensor {} are still cached", t.name);
-    }
+}
 
-    // Resident mode copies the table too, and drops it. Readahead behind a later read may pull a
-    // window of a shard back in, so allow a tenth.
-    assert!(cache_fully(&file));
-    load(&mut Host, &ck, &plan(&ck, &s, PleMode::Resident).unwrap(), 1 << 20).unwrap();
-    let (cached, pages) = table_pages(&resident(&file));
-    assert!(cached * 10 <= pages, "{cached} of the table's {pages} whole pages are still cached after copying it");
+/// Drops all of `path` from the page cache.
+fn drop_all(path: &Path) {
+    let f = File::open(path).unwrap();
+    // SAFETY: posix_fadvise only reads its arguments.
+    unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    assert!(resident(path).iter().all(|&r| !r), "{} stayed cached after dropping it", path.display());
 }

@@ -845,6 +845,15 @@ impl Checkpoint {
         drop_cached(&self.shards[t.shard].file, t.start + off, len);
     }
 
+    /// Advises the kernel that no byte of any shard will be read again soon (see `drop_cached`).
+    /// Dropping only whole page-cache folios, the kernel keeps every folio a tensor's edge cuts
+    /// through after `release`; this drops those too.
+    pub(crate) fn release_all(&self) {
+        for shard in &self.shards {
+            drop_cached(&shard.file, 0, shard.len);
+        }
+    }
+
     /// Reads a whole tensor into `buf` (resized to fit).
     pub fn read_into(&self, t: &TensorInfo, buf: &mut Vec<u8>) -> Result<()> {
         buf.resize(usize::try_from(t.len())?, 0);
