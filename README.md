@@ -128,11 +128,14 @@ top-1 tokens, next-token logprobs and the residual stream at every layer boundar
 The gate never runs the engine: its deadline and exit status belong to whoever runs it, so grade only after every
 command before it succeeds, as the subshell's `set -euo pipefail` above does. It passes when top-1 agreement is at least 96.5% and
 every other metric (per-layer error, mean and p99 absolute logprob difference, mean log-likelihood difference)
-is at most 1.5 times the reference's noise floor, or 1/64 where that floor is zero. It exits 1 on FAIL, and with an error when the transcript
+is at most 1.5 times the reference's noise floor, or 1/64 where that floor is zero. The per-layer error is the relative
+RMS `‖engine − reference‖₂ / ‖reference‖₂` over a layer boundary's positions in every prompt of the set together, not the worst prompt's: one prompt's error depends on its content, so a worst-prompt limit is set by the hardest fixed prompt. The largest
+element's error is printed beside it for information only: on bf16 activations it moves in whole steps of the largest
+value, so one rounding flip there can put a correct engine over a limit that is itself one step. It exits 1 on FAIL, and with an error when the transcript
 is short, holds extra answers, or breaks the protocol. The
 metrics are `harness/src/sparkforge_harness/floor.py`'s. Because the pipe returns activations only for decode
 positions, the limits come from a floor recomputed from the oracle's two reference runs over those same
-positions. The gate first checks that the same computation over every position reproduces `floor.json`. Every
+positions. The gate first checks that the same computation over every position reproduces `floor.json`. An engine's error grows with position, so the floor must cover every position the gate judges: four of the fixed prompts reach the 256-token cut, and the oracle and the gate both refuse a held-out prompt longer than the longest fixed one. Every
 bundle file is read only after its sha256 digest and size match the bundle's manifest. A golden dump from any
 other engine is used by writing it in the oracle's format.
 

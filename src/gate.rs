@@ -13,9 +13,14 @@
 //!
 //! The metrics are the floor's (`floor.py`, add-inference-engine task 2.3), one implementation of
 //! each here:
-//! - **per-layer error**: `max|other - ref| / max|ref|` over a layer boundary's positions, the worst
-//!   prompt counting; the relative RMS `‖other - ref‖₂ / ‖ref‖₂` is reported beside it for
-//!   information;
+//! - **per-layer error**: the relative RMS `‖other - ref‖₂ / ‖ref‖₂` over a layer boundary's
+//!   positions in every prompt of the set together (squared differences summed over prompts, over
+//!   squared reference values summed). The largest element's error, `max|other - ref| / max|ref|`
+//!   (worst prompt), is reported beside it for information only: on bf16 activations it moves in
+//!   whole steps of the largest element, so one rounding flip can put a correct engine over a limit
+//!   that is itself one step. The set is pooled, not its worst prompt taken, because one prompt's
+//!   error depends on its content, so a worst-prompt limit is set by the hardest prompt of the
+//!   fixed set and a correct engine on other prompts can exceed it;
 //! - **top-1 agreement**: the fraction of positions whose greedy token matches the reference's;
 //! - **mean and p99 absolute logprob difference** of each next token (row t predicts token t + 1),
 //!   the p99 interpolated linearly as numpy's default;
@@ -23,11 +28,24 @@
 //!   log-likelihoods, averaged over prompts.
 //!
 //! An engine is observed over the step pipe (`crate::serve`): a prefill of the first token, then one
-//! decode per token with its successor as `expect` and `activations` on. The last row has no
-//! successor, so it names the prompt's first token ([`probe`]): its logprob only shows whether every
-//! logit was finite, and its echo puts that first token in the answers too, so a transcript recorded
+//! decode per later token with `activations` on, then one score request. No request names a token
+//! before the answer holding that position's top-1: each decode answer carries the logprob of the
+//! token it consumed, which is the row before's. The last row has no successor, so the score
+//! request names the prompt's first token ([`probe`]): its logprob only shows whether every logit
+//! was finite. Every request carries an id, and every answer must echo it. In the stream written
+//! here the id is made from the tokens the engine has been sent so far and the request's place
+//! ([`request_id`]), so it tells an engine nothing about tokens to come, and a transcript recorded
 //! for other prompts is refused instead of judged. No request depends on an answer, so the whole
-//! request stream is fixed by the bundle ([`requests`], [`write_requests`]). The gate judges a
+//! request stream is fixed by the bundle ([`requests`], [`write_requests`]). A transcript shows what
+//! an engine answered, not when: an engine that is handed the whole stream at once can read ahead.
+//! A judge that does not trust the engine sends each request only after the answer before it, and
+//! makes each id unguessable with a random number of its own ([`requests_with`], [`observe_with`]):
+//! the id is still a digest over the tokens sent, so answers recorded under those numbers are
+//! refused for any other prompt.
+//!
+//! Copying is not ruled out where it is right: an engine that reports the token it last consumed
+//! as its top-1 agrees with the reference wherever the reference's top-1 repeats that token, so the
+//! protocol bounds what copying earns to that share, and the top-1 minimum does the rest. The gate judges a
 //! recorded transcript of the engine's answers ([`Replay`]) and never runs the engine itself:
 //! whoever runs it (a shell pipeline, the onboarding judge's candidate container) owns its
 //! lifetime, its deadline and its exit status.
@@ -58,8 +76,8 @@ pub const FLOOR_FACTOR: f64 = 1.5;
 /// The limit of a metric whose measured floor is zero: the repo's verify tolerance, relative error
 /// 1/64 (design decision 10), since 1.5 times zero would fail any rounding at all.
 pub const ZERO_FLOOR_LIMIT: f64 = 1.0 / 64.0;
-/// The oracle bundle format this reads.
-pub const ORACLE_FORMAT: &str = "sparkforge-oracle/1";
+/// The oracle bundle format this reads. Format 2 added `per_layer_rel_rms` to `floor.json`.
+pub const ORACLE_FORMAT: &str = "sparkforge-oracle/2";
 /// How far `floor.json` and the floor recomputed over every position may differ, relatively: the
 /// two sum in different orders, so they agree to rounding, not bit for bit.
 pub const FLOOR_MATCH: f64 = 1e-6;
@@ -70,7 +88,10 @@ pub const ANSWER_LIMIT: u64 = 256 << 20;
 /// `floor.json`: the reference's noise floor as the oracle recorded it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Floor {
+    /// The largest element's error at each layer boundary, for information only.
     pub per_layer_error: Vec<f64>,
+    /// The relative RMS error at each layer boundary: the per-layer metric the gate limits.
+    pub per_layer_rel_rms: Vec<f64>,
     pub top1_agreement: f64,
     pub mean_abs_logprob_diff: f64,
     pub p99_abs_logprob_diff: f64,
@@ -110,7 +131,9 @@ pub struct Dump {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PromptResult {
     pub per_layer_error: Vec<f64>,
-    pub per_layer_rel_rms: Vec<f64>,
+    /// Per layer boundary: (sum of squared differences, sum of squared reference values), which
+    /// [`pool`] adds up over prompts into the relative RMS.
+    pub per_layer_sums: Vec<(f64, f64)>,
     /// Positions the per-layer comparison covered.
     pub activation_positions: usize,
     pub top1_match: Vec<bool>,
@@ -132,8 +155,8 @@ pub struct Metrics {
     pub logprob_samples: usize,
     /// Prompts whose last row had a non-finite logit.
     pub nonfinite_final_logits: usize,
-    pub per_layer_error: Vec<f64>,
     /// For information only; no limit applies.
+    pub per_layer_error: Vec<f64>,
     pub per_layer_rel_rms: Vec<f64>,
     pub top1_agreement: f64,
     pub mean_abs_logprob_diff: f64,
@@ -145,7 +168,7 @@ pub struct Metrics {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Limits {
     pub min_top1: f64,
-    pub per_layer_error: Vec<f64>,
+    pub per_layer_rel_rms: Vec<f64>,
     pub mean_abs_logprob_diff: f64,
     pub p99_abs_logprob_diff: f64,
     pub mean_loglik_diff: f64,
@@ -188,12 +211,12 @@ impl Limits {
     /// everything.
     pub fn from_floor(f: &Floor) -> Result<Self> {
         let named = [("mean_abs_logprob_diff", f.mean_abs_logprob_diff), ("p99_abs_logprob_diff", f.p99_abs_logprob_diff), ("mean_loglik_diff", f.mean_loglik_diff)];
-        for (name, v) in named.iter().copied().chain(f.per_layer_error.iter().map(|&v| ("per_layer_error", v))) {
+        for (name, v) in named.iter().copied().chain(f.per_layer_rel_rms.iter().map(|&v| ("per_layer_rel_rms", v))) {
             ensure!(v.is_finite() && v >= 0.0, "the noise floor's {name} is {v}, so no limit can be taken from it");
         }
         Ok(Self {
             min_top1: MIN_TOP1,
-            per_layer_error: f.per_layer_error.iter().map(|&v| limit(v)).collect(),
+            per_layer_rel_rms: f.per_layer_rel_rms.iter().map(|&v| limit(v)).collect(),
             mean_abs_logprob_diff: limit(f.mean_abs_logprob_diff),
             p99_abs_logprob_diff: limit(f.p99_abs_logprob_diff),
             mean_loglik_diff: limit(f.mean_loglik_diff),
@@ -272,7 +295,7 @@ pub fn compare(dump: &Dump, other: &Run) -> Result<PromptResult> {
     if let Some((t, &tok)) = other.top1.iter().enumerate().find(|(_, &tok)| tok as usize >= dump.vocab) {
         bail!("the engine's top-1 token {tok} at position {t} is past the reference vocabulary of {}", dump.vocab);
     }
-    let (mut per_layer_error, mut per_layer_rel_rms) = (vec![], vec![]);
+    let (mut per_layer_error, mut per_layer_sums) = (vec![], vec![]);
     if !other.hidden.is_empty() {
         ensure!(other.hidden.len() == r.hidden.len(), "the engine gave {} layer boundaries, the reference has {}", other.hidden.len(), r.hidden.len());
         ensure!(other.width == r.width, "the engine's activations are {} wide, the reference's {}", other.width, r.width);
@@ -292,7 +315,7 @@ pub fn compare(dump: &Dump, other: &Run) -> Result<PromptResult> {
                 }
             }
             per_layer_error.push(if scale > 0.0 { diff / scale } else { diff });
-            per_layer_rel_rms.push(if r2 > 0.0 { (d2 / r2).sqrt() } else { d2.sqrt() });
+            per_layer_sums.push((d2, r2));
         }
     }
     let top1_match = other.top1.iter().zip(&r.top1).map(|(a, b)| a == b).collect();
@@ -300,19 +323,26 @@ pub fn compare(dump: &Dump, other: &Run) -> Result<PromptResult> {
     let other_lp: Vec<f64> = other.logprob.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
     let abs_logprob_diff = other_lp.iter().zip(&ref_lp).map(|(a, b)| (a - b).abs()).collect();
     let activation_positions = if other.hidden.is_empty() { 0 } else { other.positions.len() };
-    Ok(PromptResult { per_layer_error, per_layer_rel_rms, activation_positions, top1_match, abs_logprob_diff, final_logits_finite: other.final_logits_finite, loglik_ref: mean(&ref_lp), loglik_other: mean(&other_lp) })
+    Ok(PromptResult { per_layer_error, per_layer_sums, activation_positions, top1_match, abs_logprob_diff, final_logits_finite: other.final_logits_finite, loglik_ref: mean(&ref_lp), loglik_other: mean(&other_lp) })
 }
 
-/// Pools prompts as `floor.floor` does: the worst prompt's per-layer error, top-1 agreement and
-/// logprob differences over every position, and the difference of the mean log-likelihoods.
+/// Pools prompts as `floor.floor` does: each layer's relative RMS over every prompt's positions, the
+/// worst prompt's largest-element error (information), top-1 agreement and logprob differences over
+/// every position, and the difference of the mean log-likelihoods.
 pub fn pool(results: &[PromptResult]) -> Result<Metrics> {
     ensure!(!results.is_empty(), "no prompts to pool");
     let layers = results[0].per_layer_error.len();
-    ensure!(results.iter().all(|r| r.per_layer_error.len() == layers), "prompts were compared over different numbers of layer boundaries");
+    ensure!(results.iter().all(|r| r.per_layer_error.len() == layers && r.per_layer_sums.len() == layers), "prompts were compared over different numbers of layer boundaries");
     // A NaN in one prompt stays NaN, so it can't hide behind another prompt's value.
     let worst = |f: &dyn Fn(&PromptResult) -> f64| results.iter().map(f).fold(0.0f64, nan_max);
     let per_layer_error = (0..layers).map(|i| worst(&|r| r.per_layer_error[i])).collect();
-    let per_layer_rel_rms = (0..layers).map(|i| worst(&|r| r.per_layer_rel_rms[i])).collect();
+    // Summed in prompt order, as `floor.pooled_rel_rms` does; a NaN in any prompt stays NaN.
+    let per_layer_rel_rms = (0..layers)
+        .map(|i| {
+            let (d2, r2) = results.iter().fold((0.0f64, 0.0f64), |(d, r), p| (d + p.per_layer_sums[i].0, r + p.per_layer_sums[i].1));
+            if r2 > 0.0 { (d2 / r2).sqrt() } else { d2.sqrt() }
+        })
+        .collect();
     let matches: Vec<bool> = results.iter().flat_map(|r| r.top1_match.iter().copied()).collect();
     let diffs: Vec<f64> = results.iter().flat_map(|r| r.abs_logprob_diff.iter().copied()).collect();
     let loglik = (mean(&results.iter().map(|r| r.loglik_other).collect::<Vec<_>>()) - mean(&results.iter().map(|r| r.loglik_ref).collect::<Vec<_>>())).abs();
@@ -335,6 +365,7 @@ pub fn pool(results: &[PromptResult]) -> Result<Metrics> {
 pub fn as_floor(m: &Metrics) -> Floor {
     Floor {
         per_layer_error: m.per_layer_error.clone(),
+        per_layer_rel_rms: m.per_layer_rel_rms.clone(),
         top1_agreement: m.top1_agreement,
         mean_abs_logprob_diff: m.mean_abs_logprob_diff,
         p99_abs_logprob_diff: m.p99_abs_logprob_diff,
@@ -352,10 +383,10 @@ pub fn judge(m: &Metrics, l: &Limits, scope: Scope) -> Result<Verdict> {
     let mut checks = vec![];
     let mut at_most = |name: String, value: f64, limit: f64| checks.push(Check { name, value, limit, at_least: false, pass: value <= limit });
     if scope == Scope::Full {
-        ensure!(m.per_layer_error.len() == l.per_layer_error.len(), "{} layer boundaries were compared, the floor has {}", m.per_layer_error.len(), l.per_layer_error.len());
-        ensure!(!m.per_layer_error.is_empty(), "no layer boundaries were compared");
-        for (i, (&v, &lim)) in m.per_layer_error.iter().zip(&l.per_layer_error).enumerate() {
-            at_most(format!("hidden.{i} error"), v, lim);
+        ensure!(m.per_layer_rel_rms.len() == l.per_layer_rel_rms.len(), "{} layer boundaries were compared, the floor has {}", m.per_layer_rel_rms.len(), l.per_layer_rel_rms.len());
+        ensure!(!m.per_layer_rel_rms.is_empty(), "no layer boundaries were compared");
+        for (i, (&v, &lim)) in m.per_layer_rel_rms.iter().zip(&l.per_layer_rel_rms).enumerate() {
+            at_most(format!("hidden.{i} relative RMS"), v, lim);
         }
     }
     at_most("mean abs logprob diff".into(), m.mean_abs_logprob_diff, l.mean_abs_logprob_diff);
@@ -563,8 +594,11 @@ impl Bundle {
 pub fn check_floor(recorded: &Floor, recomputed: &Floor) -> Result<()> {
     // Both finite first: `inf <= inf` would otherwise accept a corrupt floor run.
     let close = |a: f64, b: f64| a.is_finite() && b.is_finite() && (a - b).abs() <= FLOOR_MATCH * a.abs().max(b.abs());
-    ensure!(recorded.per_layer_error.len() == recomputed.per_layer_error.len(), "floor.json has {} layer boundaries, the floor runs {}", recorded.per_layer_error.len(), recomputed.per_layer_error.len());
-    let mut pairs: Vec<(String, f64, f64)> = recorded.per_layer_error.iter().zip(&recomputed.per_layer_error).enumerate().map(|(i, (&a, &b))| (format!("per_layer_error[{i}]"), a, b)).collect();
+    ensure!(recorded.per_layer_error.len() == recomputed.per_layer_error.len() && recorded.per_layer_rel_rms.len() == recomputed.per_layer_rel_rms.len(),
+        "floor.json has {} and {} layer boundaries, the floor runs {}", recorded.per_layer_error.len(), recorded.per_layer_rel_rms.len(), recomputed.per_layer_error.len());
+    let per_layer = |name: &str, a: &[f64], b: &[f64]| -> Vec<(String, f64, f64)> { a.iter().zip(b).enumerate().map(|(i, (&a, &b))| (format!("{name}[{i}]"), a, b)).collect() };
+    let mut pairs = per_layer("per_layer_error", &recorded.per_layer_error, &recomputed.per_layer_error);
+    pairs.extend(per_layer("per_layer_rel_rms", &recorded.per_layer_rel_rms, &recomputed.per_layer_rel_rms));
     pairs.extend([
         ("top1_agreement".into(), recorded.top1_agreement, recomputed.top1_agreement),
         ("mean_abs_logprob_diff".into(), recorded.mean_abs_logprob_diff, recomputed.mean_abs_logprob_diff),
@@ -691,9 +725,9 @@ pub fn unbase64(s: &str) -> Result<Vec<u8>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireAnswer {
+    id: Option<String>,
     position: Option<usize>,
     top1: Option<u32>,
-    expect: Option<u32>,
     #[serde(default, deserialize_with = "present")]
     logprob: Option<Option<f64>>,
     activations: Option<WireActivations>,
@@ -714,28 +748,44 @@ struct WireActivations {
 
 /// One step answer, checked against the request it answers.
 pub(crate) struct Step {
-    pub(crate) top1: u32,
-    /// Present (possibly `None` for non-finite logits) exactly when the request named a token.
+    /// Absent from a score answer.
+    pub(crate) top1: Option<u32>,
+    /// Absent from a prefill answer; `Some(None)` is the pipe's `null`, a logit that wasn't finite.
     pub(crate) logprob: Option<Option<f64>>,
     pub(crate) hidden: Option<Vec<Vec<f32>>>,
 }
 
-fn step(t: &mut impl Transport, request: &str, position: usize, expect: Option<u32>, boundaries: usize, width: usize) -> Result<Step> {
-    parse_step(&t.ask(request)?, request, position, expect, boundaries, width)
+/// What a request is, which fixes what its answer must and must not hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A top-1 and nothing else.
+    Prefill,
+    /// A top-1 and the consumed token's logprob.
+    Decode,
+    /// A logprob and no top-1.
+    Score,
 }
 
-/// Reads the answer line `line` to `request` (named in errors only): a step answer for `position`
-/// that echoes `expect`, with any activations shaped as the reference's. The onboarding judge's
-/// timing reads its answers with this too, so there is one reading of the protocol.
-pub(crate) fn parse_step(line: &str, request: &str, position: usize, expect: Option<u32>, boundaries: usize, width: usize) -> Result<Step> {
+fn step(t: &mut impl Transport, request: &str, id: &str, position: usize, kind: Kind, boundaries: usize, width: usize) -> Result<Step> {
+    parse_step(&t.ask(request)?, request, id, position, kind, boundaries, width)
+}
+
+/// Reads the answer line `line` to `request` (named in errors only): a step answer of `kind` for
+/// `position` that echoes `id`, with any activations shaped as the reference's. The onboarding
+/// judge's timing reads its answers with this too, so there is one reading of the protocol.
+pub(crate) fn parse_step(line: &str, request: &str, id: &str, position: usize, kind: Kind, boundaries: usize, width: usize) -> Result<Step> {
+    // A derived struct also accepts its fields positionally from a JSON array, so only an object is
+    // an answer (`serve::Request::parse` guards requests the same way). JSON text that starts with
+    // a brace is an object or not JSON at all.
+    ensure!(line.trim_start().starts_with('{'), "the engine's answer to {request} is not a JSON object");
     let a: WireAnswer = serde_json::from_str(line).with_context(|| format!("the engine's answer to {request} is not a step answer"))?;
     if let Some(e) = a.error {
         bail!("the engine refused {request}: {e}");
     }
+    ensure!(a.id.as_deref() == Some(id), "the engine echoed id {:?} to {request}", a.id);
     ensure!(a.position == Some(position), "the engine answered position {:?} to {request}, expected {position}", a.position);
-    let top1 = a.top1.with_context(|| format!("the engine's answer to {request} has no top1"))?;
-    ensure!(a.expect == expect, "the engine echoed expect {:?} to {request}", a.expect);
-    ensure!(a.logprob.is_some() == expect.is_some(), "the engine's answer to {request} has a logprob exactly when none was asked for, or none when one was");
+    ensure!(a.top1.is_some() == (kind != Kind::Score), "the engine's answer to {request} {}", if kind == Kind::Score { "has a top1, which a score answer does not" } else { "has no top1" });
+    ensure!(a.logprob.is_some() == (kind != Kind::Prefill), "the engine's answer to {request} {}", if kind == Kind::Prefill { "has a logprob, which a prefill answer does not" } else { "has no logprob" });
     if let Some(Some(lp)) = a.logprob {
         ensure!(lp <= 0.0, "the engine's answer to {request} has logprob {lp}, above 0, which no probability has");
     }
@@ -757,56 +807,114 @@ pub(crate) fn parse_step(line: &str, request: &str, position: usize, expect: Opt
             )
         }
     };
-    Ok(Step { top1, logprob: a.logprob, hidden })
+    Ok(Step { top1: a.top1, logprob: a.logprob, hidden })
 }
 
-/// Drives an engine teacher-forced over `ids`: a prefill of the first token, then a decode of each
-/// later one, each naming its successor as expected and every decode asking for activations.
-/// `boundaries` and `width` are the reference's, so a wrong-shaped answer is refused at once.
+/// Drives an engine teacher-forced over `ids` with the lines of [`requests`]: a prefill of the first
+/// token, a decode of each later one asking for activations, then a score of the [`probe`]. Row p's
+/// top-1 comes from the answer to request p, and its logprob from the answer to request p + 1, the
+/// first to hold the token at p + 1. `boundaries` and `width` are the reference's, so a
+/// wrong-shaped answer is refused at once.
 pub fn observe(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize) -> Result<Run> {
+    observe_over(t, ids, boundaries, width, requests_with(ids, |_| None)?)
+}
+
+/// [`observe`] with ids made from the caller's number for each request (`nonce(p)` for request p,
+/// called once each, in order; see [`request_id_with`]): for a judge that sends ids an engine
+/// can't guess, or that replays answers recorded under them.
+pub fn observe_with(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize, mut nonce: impl FnMut(usize) -> u64) -> Result<Run> {
+    observe_over(t, ids, boundaries, width, requests_with(ids, |p| Some(nonce(p)))?)
+}
+
+fn observe_over(t: &mut impl Transport, ids: &[u32], boundaries: usize, width: usize, requests: Vec<(String, String)>) -> Result<Run> {
     let n = ids.len();
     let (mut top1, mut logprob) = (Vec::with_capacity(n), Vec::with_capacity(n));
     let mut hidden: Vec<Vec<f32>> = vec![Vec::with_capacity(n.saturating_sub(1) * width); boundaries];
     let mut final_logits_finite = true;
-    for (p, request) in requests(ids)?.iter().enumerate() {
-        let s = step(t, request, p + 1, Some(probe(ids, p)), boundaries, width)?;
-        top1.push(s.top1);
-        if p + 1 < n {
-            logprob.extend(s.logprob);
-        } else {
+    for (p, (id, request)) in requests.iter().enumerate() {
+        let kind = if p == 0 { Kind::Prefill } else if p < n { Kind::Decode } else { Kind::Score };
+        // A score predicts nothing new: its answer names the position the last decode predicted.
+        let s = step(t, request, id, (p + 1).min(n), kind, boundaries, width)?;
+        top1.extend(s.top1);
+        match kind {
+            Kind::Prefill => {}
+            Kind::Decode => logprob.extend(s.logprob),
             // The finiteness probe: its value is not compared, but `null` means a logit wasn't finite.
-            final_logits_finite = matches!(s.logprob, Some(Some(_)));
+            Kind::Score => final_logits_finite = matches!(s.logprob, Some(Some(_))),
         }
-        match (p, s.hidden) {
-            (0, None) => {}
-            (0, Some(_)) => bail!("the engine sent activations for a prefill"),
-            (_, None) => bail!("the engine sent no activations for a decode that asked for them"),
-            (_, Some(v)) => hidden.iter_mut().zip(v).for_each(|(h, v)| h.extend(v)),
+        match (kind, s.hidden) {
+            (Kind::Decode, None) => bail!("the engine sent no activations for a decode that asked for them"),
+            (Kind::Decode, Some(v)) => hidden.iter_mut().zip(v).for_each(|(h, v)| h.extend(v)),
+            (_, None) => {}
+            (Kind::Prefill, Some(_)) => bail!("the engine sent activations for a prefill"),
+            (Kind::Score, Some(_)) => bail!("the engine sent activations for a score"),
         }
     }
     Ok(Run { top1, logprob, positions: decode_positions(n), hidden, width, final_logits_finite })
 }
 
-/// The token the request at position `p` of `ids` names as `expect`: the next token, or at the last
-/// position, which has none, the prompt's first token. That last logprob is a probe only: the pipe
-/// answers `null` when any logit isn't finite, which is the one check the last row can get. Its
-/// echo carries the first token, so the echoes of a prompt's answers name every token of it.
-pub fn probe(ids: &[u32], p: usize) -> u32 {
-    ids.get(p + 1).copied().unwrap_or(ids[0])
+/// The token the score request that closes `ids` names: the prompt's first token. The last
+/// position has no successor, so its logprob is a probe only: the pipe answers `null` when any
+/// logit isn't finite, which is the one check the last row can get.
+pub fn probe(ids: &[u32]) -> u32 {
+    ids[0]
+}
+
+/// The id of request `p` of the stream for `ids`: 16 hex characters of a digest over `p` and the
+/// tokens the engine has been sent once it has read that request, `ids[..=p]` (all of `ids` for the
+/// closing score, whose token is the first). The stream is written before any engine runs, so its
+/// ids can't be random. Made this way, an id holds nothing of the tokens still to come (two
+/// prompts with a common start have the same requests, ids included, until the first token that
+/// differs), and the ids an engine echoes name the tokens its answers are for.
+pub fn request_id(ids: &[u32], p: usize) -> String {
+    request_id_with(ids, p, None)
+}
+
+/// [`request_id`] with the caller's number in the digest. With a random `nonce` an engine can't
+/// compute the id before it has read the request, and the id is still bound to the tokens sent: an
+/// answer recorded for one prompt carries an id no other prompt's request has, under the same
+/// numbers.
+pub fn request_id_with(ids: &[u32], p: usize, nonce: Option<u64>) -> String {
+    use sha2::Digest;
+    let sent = &ids[..(p + 1).min(ids.len())];
+    let mut h = sha2::Sha256::new();
+    h.update(b"sparkforge step request\0");
+    h.update((sent.len() as u64).to_le_bytes());
+    sent.iter().for_each(|t| h.update(t.to_le_bytes()));
+    h.update((p as u64).to_le_bytes());
+    match nonce {
+        None => h.update([0u8]),
+        Some(n) => {
+            h.update([1u8]);
+            h.update(n.to_le_bytes());
+        }
+    }
+    hex(&h.finalize()[..8])
 }
 
 /// The request lines that drive an engine teacher-forced over `ids`, the stream [`observe`] reads
-/// answers to: a prefill of the first token, then a decode of each later one, each naming its
-/// successor as expected (the last naming the [`probe`]) and every decode asking for activations.
+/// answers to: a prefill of the first token, then a decode of each later one asking for
+/// activations, then a score of the [`probe`]; `ids.len() + 1` lines. Each ends with its
+/// [`request_id`], written by hand because the id must be the line's last field.
 pub fn requests(ids: &[u32]) -> Result<Vec<String>> {
+    Ok(requests_with(ids, |_| None)?.into_iter().map(|(_, line)| line).collect())
+}
+
+/// [`requests`] with each id made by [`request_id_with`] from the caller's number for that request
+/// (`nonce(p)` for request p, called once each, in order): each id and its line.
+pub fn requests_with(ids: &[u32], mut nonce: impl FnMut(usize) -> Option<u64>) -> Result<Vec<(String, String)>> {
     ensure!(!ids.is_empty(), "an empty prompt");
-    Ok((0..ids.len())
+    (0..=ids.len())
         .map(|p| {
-            let mut req = if p == 0 { serde_json::json!({ "prefill": [ids[0]] }) } else { serde_json::json!({ "decode": ids[p], "activations": true }) };
-            req["expect"] = probe(ids, p).into();
-            req.to_string()
+            let id = request_id_with(ids, p, nonce(p));
+            let line = match p {
+                0 => format!(r#"{{"prefill":[{}],"id":"{id}"}}"#, ids[0]),
+                p if p < ids.len() => format!(r#"{{"decode":{},"activations":true,"id":"{id}"}}"#, ids[p]),
+                _ => format!(r#"{{"score":{},"id":"{id}"}}"#, probe(ids)),
+            };
+            Ok((id, line))
         })
-        .collect())
+        .collect()
 }
 
 /// Writes every request line for the fixed bundle at `fixed` and then the held-out bundle, in the
@@ -872,9 +980,15 @@ fn open_pair(fixed: &Path, held_out: Option<&Path>) -> Result<(Bundle, Option<Bu
 }
 
 /// Refuses a fixed and a held-out bundle from different oracle runs, as a killed publication leaves
-/// them (`oracle.check_pair`).
+/// them (`oracle.check_pair`), and a held-out prompt longer than every fixed one: the limits come from
+/// the fixed set's noise floor, an engine's error grows with position, and the floor says nothing
+/// about positions it never reached (`prompts.tokenize_sets` refuses the same when the oracle runs).
 pub fn check_pair(fixed: &Bundle, held_out: &Bundle) -> Result<()> {
     ensure!(fixed.run == held_out.run, "{} (run {}) and {} (run {}) come from different oracle runs; rerun the oracle", fixed.dir.display(), fixed.run, held_out.dir.display(), held_out.run);
+    let longest = fixed.prompts()?.iter().map(Vec::len).max().unwrap_or(0);
+    for (n, p) in held_out.prompts()?.iter().enumerate() {
+        ensure!(p.len() <= longest, "{}: held-out prompt {n} is {} tokens, longer than the longest fixed prompt ({longest}); the limits come from the fixed set's noise floor, which covers only the positions it reaches", held_out.dir.display(), p.len());
+    }
     Ok(())
 }
 
@@ -934,7 +1048,7 @@ impl Report {
                 if r.verdict.pass { "PASS" } else { "FAIL" }
             );
             for c in &r.verdict.checks {
-                let rms = c.name.strip_prefix("hidden.").and_then(|r| r.split(' ').next()).and_then(|i| i.parse::<usize>().ok()).and_then(|i| r.metrics.per_layer_rel_rms.get(i));
+                let max = c.name.strip_prefix("hidden.").and_then(|r| r.split(' ').next()).and_then(|i| i.parse::<usize>().ok()).and_then(|i| r.metrics.per_layer_error.get(i));
                 s += &format!(
                     "  {:<26} {:>12.6e} {} {:>12.6e}  {}{}\n",
                     c.name,
@@ -942,7 +1056,7 @@ impl Report {
                     if c.at_least { ">=" } else { "<=" },
                     c.limit,
                     if c.pass { "PASS" } else { "FAIL" },
-                    rms.map_or(String::new(), |r| format!("  (relative RMS {r:.3e})"))
+                    max.map_or(String::new(), |m| format!("  (max error {m:.3e}, information only)"))
                 );
             }
         }

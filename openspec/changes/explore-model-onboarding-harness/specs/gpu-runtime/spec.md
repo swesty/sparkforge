@@ -12,15 +12,35 @@
 
 ### Requirement: Decode can be driven one forced token at a time
 
-`generate --serve-steps` SHALL read requests on stdin and answer each on stdout. Every answer predicts the position after the last token consumed: its top-1 token id and, when the request names an expected token for that position, that token's logprob. A prefill request consumes token ids at positions 0 to n-1. A decode request consumes one token at the next position.
+`generate --serve-steps` SHALL read requests on stdin and answer each on stdout. A prefill request consumes token ids at positions 0 to n-1, and a decode request consumes one token at the next position. The answer to either SHALL give the top-1 token id for the position after the last token consumed.
 
 #### Scenario: Teacher-forced steps
-- **WHEN** the caller prefills 4,096 tokens expecting A, then sends a decode request consuming A at position 4096 expecting B, then one consuming B at 4097 expecting C, with A, B and C distinct
-- **THEN** the answers give the top-1 and log P(A) for position 4096, then for position 4097 with log P(B | prefix, A), then for position 4098 with log P(C | prefix, A, B)
+- **WHEN** the caller prefills 4,096 tokens, then sends a decode request consuming A at position 4096, then one consuming B at 4097, then a score request naming C, with A, B and C distinct
+- **THEN** the prefill's answer gives the top-1 for position 4096 and no logprob, the first decode's answer gives the top-1 for 4097 and log P(A | prefix), the second gives the top-1 for 4098 and log P(B | prefix, A), and the score's answer gives log P(C | prefix, A, B) with no top-1
 
 #### Scenario: Agrees with greedy generate
 - **WHEN** each decode request forces the top-1 token from the previous answer, starting from the same prompt as `generate`
 - **THEN** the top-1 tokens equal `generate`'s greedy output for the same number of steps
+
+### Requirement: A token's logprob is asked for after its position is predicted
+
+No `--serve-steps` request SHALL name a token for a position whose top-1 has not been answered. The answer to a decode request SHALL give the logprob its consumed token had in the prediction before it. A score request names one token for the position last predicted; it SHALL consume nothing, run no decode step, and be answered with that token's logprob.
+
+#### Scenario: The scored token arrives after the prediction
+- **WHEN** the caller has received the answer holding the top-1 for position p
+- **THEN** no request sent before that answer named or consumed a token at position p
+
+#### Scenario: Scoring runs no step
+- **WHEN** a score request follows a decode request
+- **THEN** the position does not advance and no decode kernel launches
+
+### Requirement: A served answer echoes its request's id
+
+Every `--serve-steps` request SHALL carry an id as its last field, and its answer SHALL echo that id.
+
+#### Scenario: An answer echoes its request's id
+- **WHEN** two requests carry different ids
+- **THEN** each answer carries the id of its own request
 
 ### Requirement: A served step can return its activations
 

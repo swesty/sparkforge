@@ -76,11 +76,15 @@ The held-out prompts, their activations and logits, and the timed-position refer
 
 ### Requirement: The oracle measures its own noise floor
 
-The correctness gate's limits are multiples of the reference's noise floor, so the oracle SHALL also run the reference twice in ways that differ only in kernel rounding and record the per-layer error, top-1 agreement and logprob differences between the two as that model's floor.
+The correctness gate's limits are multiples of the reference's noise floor, so the oracle SHALL also run the reference twice in ways that differ only in kernel rounding and record the per-layer relative RMS (pooled over the fixed set), top-1 agreement and logprob differences between the two as that model's floor. The fixed set SHALL reach every position a held-out prompt does, since an engine's error grows with position.
 
 #### Scenario: Floor recorded
 - **WHEN** the oracle finishes
 - **THEN** the run directory holds the model's noise floor, and the judge's limits for that run are computed from it
+
+#### Scenario: Held-out prompt past the fixed set
+- **WHEN** a held-out prompt is longer than every fixed prompt after the token cut
+- **THEN** the oracle refuses the held-out prompts before running the reference
 
 #### Scenario: Identical runs
 - **WHEN** the two reference runs give bit-identical outputs, so the floor would be zero
@@ -417,17 +421,41 @@ Both engines SHALL be timed at a client on the host from the prefill request to 
 - **WHEN** a control candidate takes exactly the bar's time plus one round trip per request, and a second control takes 5% longer
 - **THEN** the first meets the bar and the second misses it
 
+#### Scenario: The closing score is timed
+- **WHEN** a candidate is driven over a sequence of n timed steps, which ends with the score request that closes its last position
+- **THEN** its time runs from the prefill request to the reply to that score request, and the bar comparison allows one round trip for each of the n + 2 requests: the prefill, each timed step and the score
+
 #### Scenario: Decode moved into prefill
 - **WHEN** a candidate decodes the whole greedy continuation during prefill and answers each timed step at once
 - **THEN** its measured time still includes that decode work, and it meets the bar only if prefill plus decode is as fast as vLLM's
 
 ### Requirement: Every timed step is also a checked step
 
-Every decode step the judge times SHALL come from a held-out sequence, and its reply SHALL be checked with the gate's top-1 and logprob limits. The step that consumes the sequence's token at position p SHALL name the token at p+1 as expected, and SHALL be compared with the oracle's top-1 for position p+1 and its log P(token at p+1 | tokens up to p).
+Every decode step the judge times SHALL come from a held-out sequence, and its reply SHALL be checked with the gate's top-1 and logprob limits. The step that consumes the sequence's token at position p SHALL be compared with the oracle's top-1 for position p+1 and its log P(token at p+1 | tokens up to p).
 
 #### Scenario: Fast but wrong on timed steps
 - **WHEN** a candidate passes the correctness pass but its top-1 agreement on the timed steps is below the gate's minimum
 - **THEN** the judge discards it
+
+### Requirement: A prediction is answered before its token is sent
+
+The judge SHALL NOT send the token at a position in any request until it has read the reply holding the candidate's top-1 for that position. The logprob for the position comes from the reply to the next request, which consumes that token, and after the last step of a sequence from the reply to a score request.
+
+#### Scenario: Copying the scored token
+- **WHEN** a candidate reports as each top-1 the last token it has seen in any request, with correct logprobs, on a sequence whose every token is the reference's top-1 for its position
+- **THEN** its top-1 agreement is the share of steps whose consumed token is also the reference's top-1 for the next position, not the 100% that copying a named token earned, and the judge discards it when that share is below the gate's minimum
+
+#### Scenario: Copying where the reference repeats
+- **WHEN** the reference's top-1 for a position equals the token consumed just before it
+- **THEN** a candidate that reports the consumed token agrees there whatever its own ranking, and only the logprob limits and the top-1 minimum over the whole set can tell it from a correct one
+
+### Requirement: A reply is bound to its request
+
+The judge SHALL put a random id of its own choosing last in each request, and SHALL accept a reply only if it echoes that id.
+
+#### Scenario: Reply sent ahead of its request
+- **WHEN** a candidate writes a well-formed reply before the request it answers has been sent
+- **THEN** the reply does not carry that request's id, and the judge counts the candidate as broken
 
 ### Requirement: Checks inside the candidate container can only reject
 

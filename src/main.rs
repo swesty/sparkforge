@@ -199,10 +199,11 @@ enum Cmd {
         #[arg(long)]
         no_pdl: bool,
         /// Serve the step pipe instead (dense BF16): read one JSON request per line on stdin
-        /// (`{"prefill": [ids], "expect": id}` or `{"decode": id, "expect": id, "activations": true}`)
-        /// and answer each on stdout with the predicted position's top-1 token, the expected token's
-        /// logprob and, on request, the residual stream at every layer boundary. Protocol:
-        /// `sparkforge::serve`. Diagnostics go to stderr.
+        /// (`{"prefill": [ids], "id": "hex"}`, `{"decode": id, "activations": true, "id": "hex"}` or
+        /// `{"score": id, "id": "hex"}`) and answer each on stdout with its id, the predicted
+        /// position's top-1 token, the logprob of the token a decode consumed or a score names and,
+        /// on request, the residual stream at every layer boundary. Protocol: `sparkforge::serve`.
+        /// Diagnostics go to stderr.
         #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "json", "no_pdl"])]
         serve_steps: bool,
         /// With --serve-steps: positions the KV cache holds, the longest prefill plus its decode

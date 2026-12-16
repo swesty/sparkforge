@@ -5,7 +5,7 @@
 use sha2::Digest;
 use sparkforge::gate::{Bundle, Limits, MIN_TOP1, ORACLE_FORMAT};
 use sparkforge::judge::accept::{self, Correctness, Standing};
-use sparkforge::judge::timing::{self, Attempt, Candidate, Children, Config, Launch, Outcome, Pipe, Timed};
+use sparkforge::judge::timing::{self, Attempt, Candidate, Children, Config, EngineBroke, Launch, Outcome, Pipe, Stage, Timed, Why};
 use sparkforge::serve::{self, StepEngine};
 use std::collections::{BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -135,7 +135,7 @@ fn timed(name: &str, contexts: &[usize], reps: usize) -> Timed {
 }
 
 fn limits() -> Limits {
-    Limits { min_top1: MIN_TOP1, per_layer_error: vec![], mean_abs_logprob_diff: 1e-3, p99_abs_logprob_diff: 1e-3, mean_loglik_diff: 1e-3 }
+    Limits { min_top1: MIN_TOP1, per_layer_rel_rms: vec![], mean_abs_logprob_diff: 1e-3, p99_abs_logprob_diff: 1e-3, mean_loglik_diff: 1e-3 }
 }
 
 fn config() -> Config {
@@ -153,6 +153,8 @@ struct Fault {
     wrong_from: Option<usize>,
     /// Multiply every logit by this (top-1 unchanged, logprobs not); 0 means 1.
     logit_scale: f32,
+    /// Report as every top-1 the last token consumed, with the model's own logprobs.
+    copy: bool,
 }
 
 /// What stand-ins of one kind share across launches: their "disk" and their counters.
@@ -180,6 +182,9 @@ impl Toy {
         let scale = if self.fault.logit_scale == 0.0 { 1.0 } else { self.fault.logit_scale };
         self.logits = logits(token, pos).iter().map(|x| x * scale).collect();
         let top1 = argmax(&self.logits);
+        if self.fault.copy {
+            return token;
+        }
         match self.fault.wrong_from {
             Some(from) if pos + 1 >= from => (top1 + 1) % VOCAB as u32,
             _ => top1,
@@ -232,7 +237,7 @@ impl Drop for Hangup {
 fn in_process(body: impl FnOnce(UnixStream) + Send + 'static) -> Pipe {
     let (ours, theirs) = UnixStream::pair().unwrap();
     std::thread::spawn(move || body(theirs));
-    Pipe { requests: Box::new(ours.try_clone().unwrap()), answers: Box::new(ours.try_clone().unwrap()), guard: Box::new(Hangup(ours)) }
+    Pipe { requests: ours.try_clone().unwrap().into(), answers: ours.try_clone().unwrap().into(), guard: Box::new(Hangup(ours)) }
 }
 
 /// Reads request lines from `from`, recording each in `shared`'s list for this launch.
@@ -318,6 +323,22 @@ impl<F: FnMut(usize, &str) -> Option<String> + Clone + Send + 'static> Launch fo
     }
 }
 
+/// An engine that is `body` run on the engine's end of the pipe.
+struct Raw<F: FnOnce(UnixStream) + Clone + Send + 'static>(F);
+
+impl<F: FnOnce(UnixStream) + Clone + Send + 'static> Launch for Raw<F> {
+    fn launch(&mut self) -> anyhow::Result<Pipe> {
+        Ok(in_process(self.0.clone()))
+    }
+}
+
+/// The next request line from `input`, empty at its end.
+fn line_of(input: &mut BufReader<UnixStream>, line: &mut String) -> String {
+    line.clear();
+    let _ = input.read_line(line);
+    line.clone()
+}
+
 fn timings(attempt: &Attempt) -> &timing::Timings {
     match &attempt.candidate {
         Candidate::Timed(t) => t,
@@ -325,11 +346,29 @@ fn timings(attempt: &Attempt) -> &timing::Timings {
     }
 }
 
-/// Why the candidate broke, in the judge's words, then the engine's.
-fn broke(attempt: &Attempt) -> String {
+/// How the candidate broke.
+fn broke(attempt: &Attempt) -> &timing::Broke {
     match &attempt.candidate {
-        Candidate::Broke { broke, .. } => format!("{} | {}", broke.why, broke.detail),
+        Candidate::Broke { broke, .. } => broke,
         Candidate::Timed(_) => panic!("the candidate was timed"),
+    }
+}
+
+/// Why the candidate broke, in the judge's words, then the engine's.
+fn broke_text(attempt: &Attempt) -> String {
+    let b = broke(attempt);
+    format!("{b} | {}", b.detail.for_the_judges_log())
+}
+
+/// A well-formed answer to request `n` of a sequence at context `ctx` (0 is the warm-up, 1 the
+/// timed prefill, then the steps, then the score), echoing the id `request` carries.
+fn good(ctx: usize, n: usize, request: &str) -> String {
+    let id = serde_json::from_str::<serde_json::Value>(request).unwrap()["id"].as_str().unwrap().to_string();
+    match n {
+        0 => format!("{{\"id\":\"{id}\",\"position\":3,\"top1\":0}}\n"),
+        1 => format!("{{\"id\":\"{id}\",\"position\":{ctx},\"top1\":0}}\n"),
+        n if n <= STEPS + 1 => format!("{{\"id\":\"{id}\",\"position\":{},\"top1\":0,\"logprob\":-0.5}}\n", ctx + n - 1),
+        _ => format!("{{\"id\":\"{id}\",\"position\":{},\"logprob\":-0.5}}\n", ctx + STEPS),
     }
 }
 
@@ -339,7 +378,8 @@ fn broke(attempt: &Attempt) -> String {
 fn timed_sequences_are_read_from_the_judge_bundle() {
     let t = timed("read", &[16, 8], 2);
     assert_eq!(t.steps, STEPS);
-    assert_eq!(t.requests(), STEPS + 1);
+    // The prefill, each step, and the score that closes the last position.
+    assert_eq!(t.requests(), STEPS + 2);
     assert_eq!(t.contexts(), BTreeSet::from([8, 16]));
     assert_eq!(t.sequences.iter().map(|s| (s.ctx, s.rep)).collect::<Vec<_>>(), [(8, 1), (8, 2), (16, 1), (16, 2)]);
     let s = &t.sequences[0];
@@ -394,29 +434,43 @@ fn a_timed_bundle_that_cant_be_trusted_is_refused() {
     assert!(error(&dir, "fixed").contains("held-out bundle"));
 }
 
-/// "Identical tokens": the engine's cache holds the prefix, each timed step consumes the recorded
-/// token at the recorded position and names the next recorded token, after one warm-up prefill.
+/// "Identical tokens" and "A prediction is answered before its token is sent": after one warm-up
+/// prefill the engine is sent the prefix, then each recorded token only once the answer predicting
+/// its position is in, then a score of the last token. No request names a token still to come.
 #[test]
-fn each_timed_step_forces_the_recorded_token_and_names_the_next() {
+fn each_timed_step_forces_the_recorded_token_after_its_position_is_answered() {
     let t = timed("forces", &[8], 1);
     let s = &t.sequences[0];
     let mut engine = Toys::new(Fault::default());
     let Outcome::Timed(run) = timing::drive(s, &config(), &mut engine).unwrap() else { panic!("broke") };
-    let seen: Vec<serde_json::Value> = engine.shared.requests.lock().unwrap()[0].iter().map(|l| serde_json::from_str(l).unwrap()).collect();
-    let mut want = vec![serde_json::json!({ "prefill": [1, 2, 3] }), serde_json::json!({ "prefill": s.prefix, "expect": s.consumed[0] })];
-    for i in 0..STEPS {
-        want.push(serde_json::json!({ "decode": s.consumed[i], "expect": if i + 1 < STEPS { s.consumed[i + 1] } else { s.last } }));
-    }
-    assert_eq!(seen, want);
-    // The toy model is the reference, so every reply agrees with it.
+    let seen: Vec<String> = engine.shared.requests.lock().unwrap()[0].clone();
+    let docs: Vec<serde_json::Value> = seen.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+    // Every request ends with an id of 32 random hex characters, each its own.
+    let ids: Vec<&str> = docs.iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert!(ids.iter().all(|id| id.len() == 32 && serve::valid_id(id)), "{ids:?}");
+    assert_eq!(ids.iter().collect::<HashSet<_>>().len(), STEPS + 3);
+    assert!(seen.iter().zip(&ids).all(|(line, id)| line.trim_end().ends_with(&format!("\"id\":\"{id}\"}}"))), "{seen:?}");
+    let without_id = |d: &serde_json::Value| {
+        let mut d = d.clone();
+        d.as_object_mut().unwrap().remove("id");
+        d
+    };
+    let mut want = vec![serde_json::json!({ "prefill": [1, 2, 3] }), serde_json::json!({ "prefill": s.prefix })];
+    want.extend(s.consumed.iter().map(|t| serde_json::json!({ "decode": t })));
+    want.push(serde_json::json!({ "score": s.last }));
+    assert_eq!(docs.iter().map(without_id).collect::<Vec<_>>(), want);
+    // A second run of the same sequence carries other ids.
+    let Outcome::Timed(_) = timing::drive(s, &config(), &mut engine).unwrap() else { panic!("broke") };
+    let again = engine.shared.requests.lock().unwrap()[1].clone();
+    assert!(again.iter().zip(&seen).all(|(a, b)| a != b));
+    // The toy model is the reference, so every answer agrees with it: the top-1 for each position
+    // from the answer that predicts it, its logprob from the answer after.
     assert_eq!(run.top1, s.reference.top1);
-    // A serialized run has its times and none of the per-position output, which here is the
-    // held-out continuation itself.
-    let record = serde_json::to_value(&run).unwrap();
-    assert!(record["e2e_s"].is_number() && record["step_s"].is_array());
-    assert!(record.get("top1").is_none() && record.get("logprob").is_none(), "{record}");
-    assert_eq!((run.step_s.len(), run.round_trip_s.len(), run.logprob.len()), (STEPS, STEPS + 1, STEPS + 1));
-    assert!((run.e2e_s - run.prefill_s - run.step_s.iter().sum::<f64>()).abs() < 1e-9);
+    assert!(run.logprob.iter().zip(&s.reference.logprob).all(|(a, b)| (a.unwrap() - b).abs() < 1e-5), "{run:?}");
+    assert_eq!((run.step_s.len(), run.round_trip_s.len(), run.top1.len(), run.logprob.len()), (STEPS, STEPS + 2, STEPS + 1, STEPS + 1));
+    // The closing score is inside the measured time.
+    assert!((run.e2e_s - run.prefill_s - run.step_s.iter().sum::<f64>() - run.score_s).abs() < 1e-9, "{run:?}");
+    assert!(run.score_s > 0.0);
 }
 
 /// "Candidate reports a false time": only the judge's clock counts, and an answer carrying the
@@ -433,12 +487,10 @@ fn the_time_is_the_judges_whatever_the_engine_claims() {
     assert!(attempt.timed_steps_pass());
     // An engine that answers the warm-up, then adds its own time to an answer.
     let ctx = t.sequences[0].ctx;
-    let expect = t.sequences[0].consumed[0];
-    let mut claims = Scripted(move |n, _: &str| {
-        Some(if n == 0 { "{\"position\":3,\"top1\":0}\n".to_string() } else { format!("{{\"position\":{ctx},\"top1\":0,\"expect\":{expect},\"logprob\":-0.5,\"seconds\":0.000001}}\n") })
-    });
+    let mut claims = Scripted(move |n, r: &str| Some(if n == 1 { good(ctx, n, r).replace("}\n", ",\"seconds\":0.000001}\n") } else { good(ctx, n, r) }));
     let attempt = timing::time_attempt(&t, &limits(), &config(), &mut claims, None).unwrap();
-    assert!(broke(&attempt).contains("is not a step answer"), "{}", broke(&attempt));
+    assert_eq!((broke(&attempt).stage, broke(&attempt).why), (Stage::Prefill, Why::WrongShape));
+    assert!(broke_text(&attempt).contains("is not a step answer"), "{}", broke_text(&attempt));
     assert!(!attempt.timed_steps_pass() && attempt.runs().is_empty());
 }
 
@@ -470,7 +522,7 @@ fn work_done_during_the_prefill_is_in_the_measured_time() {
     let attempt = timing::time_attempt(&t, &limits(), &config(), &mut early, None).unwrap();
     let run = &timings(&attempt).sequences[0];
     assert!(run.e2e_s >= work.as_secs_f64() && run.prefill_s >= work.as_secs_f64(), "{run:?}");
-    assert!(run.step_s.iter().sum::<f64>() < work.as_secs_f64(), "{run:?}");
+    assert!(run.step_s.iter().sum::<f64>() + run.score_s < work.as_secs_f64(), "{run:?}");
     // The warm-up prefill slept too, and is not in the measurement: the whole run took twice the work.
     assert!(run.e2e_s < 2.0 * work.as_secs_f64(), "{run:?}");
 }
@@ -498,6 +550,29 @@ fn a_candidate_wrong_on_timed_steps_is_discarded() {
     let checks = &timings(&attempt).verdict.checks;
     assert!(checks.iter().any(|c| c.name == "top-1 agreement" && c.pass && c.value == 1.0), "{checks:?}");
     assert!(checks.iter().any(|c| c.name == "mean abs logprob diff" && !c.pass), "{checks:?}");
+}
+
+/// "Copying the scored token": an engine that reports as each top-1 the last token it was sent,
+/// with correct logprobs, agrees only where the reference's top-1 repeats the token before it. The
+/// token it is scored on reaches it after its answer, so copying earns nothing.
+#[test]
+fn copying_the_last_token_sent_is_not_agreement() {
+    let t = timed("copy", &[8, 16], 3);
+    let attempt = timing::time_attempt(&t, &limits(), &config(), &mut Toys::new(Fault { copy: true, ..Fault::default() }), None).unwrap();
+    // What copying earns: the rows whose reference top-1 is the token consumed just before.
+    let (mut repeats, mut rows) = (0, 0);
+    for s in &t.sequences {
+        let before = std::iter::once(*s.prefix.last().unwrap()).chain(s.consumed.iter().copied());
+        repeats += before.zip(&s.reference.top1).filter(|(a, b)| a == *b).count();
+        rows += s.reference.top1.len();
+    }
+    assert!(rows == 6 * (STEPS + 1) && (repeats as f64) < MIN_TOP1 * rows as f64, "{repeats} of {rows}");
+    let checks = &timings(&attempt).verdict.checks;
+    let top1 = checks.iter().find(|c| c.name == "top-1 agreement").unwrap();
+    assert!(!top1.pass && (top1.value - repeats as f64 / rows as f64).abs() < 1e-12, "{top1:?}");
+    // Its logprobs are the model's own, so only the top-1 check fails.
+    assert_eq!(checks.iter().filter(|c| !c.pass).map(|c| c.name.as_str()).collect::<Vec<_>>(), ["top-1 agreement"]);
+    assert!(!attempt.timed_steps_pass());
 }
 
 /// With an incumbent the two engines take turns and the first turn alternates; every context has
@@ -537,37 +612,47 @@ impl Launch for NoStart {
 fn an_engine_that_breaks_is_not_measured() {
     let t = timed("breaks", &[8], 2);
     let cfg = Config { step: Duration::from_millis(250), ..config() };
+    // Both sequences of this bundle are at one context, so one hand-written engine answers both.
     let ctx = t.sequences[0].ctx;
-    let expect = t.sequences[0].consumed[0];
-    // Both sequences of this bundle are answered alike: the expected token is read off the request.
-    let _ = expect;
-    let good = move |n: usize, request: &str| {
-        let expect = serde_json::from_str::<serde_json::Value>(request).unwrap()["expect"].clone();
-        if n == 0 { "{\"position\":3,\"top1\":0}\n".to_string() } else { format!("{{\"position\":{},\"top1\":0,\"expect\":{expect},\"logprob\":-0.5}}\n", ctx + n - 1) }
+    let good = move |n: usize, r: &str| good(ctx, n, r);
+    let how = |engine: &mut dyn Launch| -> (Stage, Why, String) {
+        let attempt = timing::time_attempt(&t, &limits(), &cfg, engine, None).unwrap();
+        (broke(&attempt).stage, broke(&attempt).why, broke_text(&attempt))
     };
-    let why = |engine: &mut dyn Launch| broke(&timing::time_attempt(&t, &limits(), &cfg, engine, None).unwrap());
+    let step = |n: usize| Stage::Step { n, position: ctx + n - 1 };
     // refuses the warm-up
-    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 0 { "{\"error\":\"still loading\"}\n".to_string() } else { good(n, r) })));
-    assert!(w.starts_with("warm-up: ") && w.contains("still loading"), "{w}");
+    let (stage, why, text) = how(&mut Scripted(move |n, r: &str| Some(if n == 0 { "{\"error\":\"still loading\"}\n".to_string() } else { good(n, r) })));
+    assert_eq!((stage, why), (Stage::WarmUp, Why::Refused));
+    assert!(text.starts_with("warm-up: the engine answered with an error | ") && text.contains("still loading"), "{text}");
     // closes after the timed prefill
-    let w = why(&mut Scripted(move |n, r: &str| (n < 2).then(|| good(n, r))));
-    assert!(w.contains("timed step 1 (position 8)") && w.contains("closed its output"), "{w}");
+    let (stage, why, text) = how(&mut Scripted(move |n, r: &str| (n < 2).then(|| good(n, r))));
+    assert_eq!((stage, why), (step(1), Why::Closed));
+    assert!(text.starts_with("timed step 1 (position 8): the engine closed its output"), "{text}");
     // stops answering: the step's deadline ends it
-    let w = why(&mut Scripted(move |n, r: &str| {
+    let (stage, why, text) = how(&mut Scripted(move |n, r: &str| {
         if n == 2 {
             std::thread::sleep(Duration::from_secs(3));
         }
         Some(good(n, r))
     }));
-    assert!(w.contains("no answer within 0.250 s"), "{w}");
-    // answers a request it hasn't been sent yet
-    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { format!("{}{}", good(1, r), good(2, r)) } else { good(n, r) })));
-    assert!(w.contains("more than the one answer to its request"), "{w}");
-    // floods its output: refused at the next request, with nothing queued meanwhile
-    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { good(1, r) } else if n == 2 { good(2, r).repeat(20_000) } else { good(n, r) })));
-    assert!(w.contains("more than the one answer to its request"), "{w}");
+    assert_eq!((stage, why), (step(1), Why::Late(Duration::from_millis(250))));
+    assert!(text.contains("no answer within 0.250 s"), "{text}");
+    // the score has a deadline too
+    let (stage, why, _) = how(&mut Scripted(move |n, r: &str| {
+        if n == STEPS + 2 {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        Some(good(n, r))
+    }));
+    assert_eq!((stage, why), (Stage::Score, Why::Late(Duration::from_millis(250))));
+    // answers a request it hasn't been sent yet, in one write with the answer before it
+    let (stage, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 1 { format!("{}{}", good(1, r), good(2, r)) } else { good(n, r) })));
+    assert_eq!((stage, why), (Stage::Prefill, Why::Extra));
+    // floods its output: refused, with nothing queued meanwhile
+    let (_, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 1 { good(1, r) } else if n == 2 { good(2, r).repeat(20_000) } else { good(n, r) })));
+    assert_eq!(why, Why::Extra);
     // a second line queued behind a reply that ends exactly at the judge's 4096-byte read
-    let w = why(&mut Scripted(move |n, r: &str| {
+    let (stage, why, _) = how(&mut Scripted(move |n, r: &str| {
         Some(if n == 2 {
             let reply = good(2, r);
             format!("{}{}\n{{}}\n", reply.trim_end(), " ".repeat(4096 - reply.len()))
@@ -575,35 +660,59 @@ fn an_engine_that_breaks_is_not_measured() {
             good(n, r)
         })
     }));
-    assert!(w.contains("more than the one answer to its request"), "{w}");
-    // A well-behaved hand-written engine is timed, so each refusal above is for its one fault.
+    assert_eq!((stage, why), (step(1), Why::Extra));
+    // A well-behaved hand-written engine is timed, so each refusal here is for its one fault.
     let attempt = timing::time_attempt(&t, &limits(), &cfg, &mut Scripted(move |n, r: &str| Some(good(n, r))), None).unwrap();
     assert_eq!(timings(&attempt).sequences.len(), 2);
-    // an error answer, a wrong position, a missing logprob, activations nobody asked for
-    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { "{\"error\":\"out of memory\"}\n".to_string() } else { good(n, r) })));
-    assert!(w.contains("the timed prefill") && w.contains("out of memory"), "{w}");
-    let w = why(&mut Scripted(move |n, r: &str| Some(good(if n == 2 { 3 } else { n }, r))));
-    assert!(w.contains("answered position"), "{w}");
-    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { format!("{{\"position\":{ctx},\"top1\":0}}\n") } else { good(n, r) })));
-    assert!(w.contains("the timed prefill"), "{w}");
-    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { format!("{{\"position\":{ctx},\"top1\":0,\"expect\":{expect},\"logprob\":-0.5,\"activations\":{{\"dtype\":\"bf16\",\"hidden\":[]}}}}\n") } else { good(n, r) })));
-    assert!(w.contains("activations nobody asked for"), "{w}");
-    // an endless answer
-    let w = why(&mut Scripted(move |n, r: &str| Some(if n == 1 { "x".repeat(timing::ANSWER_LIMIT as usize + 10) } else { good(n, r) })));
-    assert!(w.contains("longer than"), "{w}");
-    // An engine that echoes the held-out prefix in an error, and in a field name: the recorded
-    // reason and the serialized attempt carry neither.
-    let prefix_text = serde_json::to_string(&t.sequences[0].prefix).unwrap();
-    for leak in [format!("{{\"error\":\"saw {prefix_text}\"}}\n"), format!("{{\"position\":{ctx},\"top1\":0,\"{}\":1}}\n", prefix_text.replace('"', ""))] {
-        let attempt = timing::time_attempt(&t, &limits(), &cfg, &mut Scripted(move |n, r: &str| Some(if n == 1 { leak.clone() } else { good(n, r) })), None).unwrap();
-        let Candidate::Broke { broke, .. } = &attempt.candidate else { panic!("timed") };
-        assert!(broke.detail.contains(&prefix_text.replace('"', "")), "{broke:?}");
-        assert!(!broke.why.contains(&prefix_text) && !serde_json::to_string(&attempt).unwrap().contains(&prefix_text.replace('"', "")), "{broke:?}");
-    }
+    // an error answer
+    let (stage, why, text) = how(&mut Scripted(move |n, r: &str| Some(if n == 1 { "{\"error\":\"out of memory\"}\n".to_string() } else { good(n, r) })));
+    assert_eq!((stage, why), (Stage::Prefill, Why::Refused));
+    assert!(text.contains("out of memory"), "{text}");
+    // a wrong position
+    let (stage, why, text) = how(&mut Scripted(move |n, r: &str| Some(good(if n == 2 { 3 } else { n }, r))));
+    assert_eq!((stage, why), (step(1), Why::WrongShape));
+    assert!(text.contains("answered position"), "{text}");
+    // a step answer without the logprob of the token it consumed
+    let (stage, why, text) = how(&mut Scripted(move |n, r: &str| Some(if n == 2 { good(n, r).replace(",\"logprob\":-0.5", "") } else { good(n, r) })));
+    assert_eq!((stage, why), (step(1), Why::WrongShape));
+    assert!(text.contains("has no logprob"), "{text}");
+    // a prefill answer with a logprob, a score answer with a top-1, a logprob above 0
+    let (stage, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 1 { good(n, r).replace("}\n", ",\"logprob\":-0.5}\n") } else { good(n, r) })));
+    assert_eq!((stage, why), (Stage::Prefill, Why::WrongShape));
+    let (stage, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == STEPS + 2 { good(n, r).replace("}\n", ",\"top1\":0}\n") } else { good(n, r) })));
+    assert_eq!((stage, why), (Stage::Score, Why::WrongShape));
+    let (stage, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 3 { good(n, r).replace("-0.5", "0.5") } else { good(n, r) })));
+    assert_eq!((stage, why), (step(2), Why::WrongShape));
+    // activations nobody asked for
+    let (stage, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 2 { good(n, r).replace("}\n", ",\"activations\":{\"dtype\":\"bf16\",\"hidden\":[]}}\n") } else { good(n, r) })));
+    assert_eq!((stage, why), (step(1), Why::Activations));
+    // an endless answer, text that is not JSON, bytes that are not UTF-8, an array
+    let (_, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 1 { "x".repeat(timing::ANSWER_LIMIT as usize + 10) } else { good(n, r) })));
+    assert_eq!(why, Why::TooLong);
+    let (_, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 1 { "ready\n".to_string() } else { good(n, r) })));
+    assert_eq!(why, Why::NotJson);
+    let (_, why, _) = how(&mut Scripted(move |n, r: &str| Some(if n == 1 { "[]\n".to_string() } else { good(n, r) })));
+    assert_eq!(why, Why::WrongId);
+    // the output ends inside an answer
+    let mut cut_short = Raw(move |mut stream: UnixStream| {
+        let mut input = BufReader::new(stream.try_clone().unwrap());
+        for n in 0..3 {
+            let mut line = String::new();
+            let request = line_of(&mut input, &mut line);
+            let answer = if n == 2 { "{\"id\":".to_string() } else { good(n, &request) };
+            if stream.write_all(answer.as_bytes()).is_err() {
+                return;
+            }
+        }
+    });
+    let (stage, why, _) = how(&mut cut_short);
+    assert_eq!((stage, why), (step(1), Why::EndedInsideAnswer));
     // the incumbent, and an engine that can't start
     let mut bad = Scripted(move |n, r: &str| (n < 2).then(|| good(n, r)));
-    let e = format!("{:#}", timing::time_attempt(&t, &limits(), &cfg, &mut Toys::new(Fault::default()), Some(&mut bad)).unwrap_err());
-    assert!(e.contains("the incumbent broke on context 8 repeat 1"), "{e}");
+    let e = timing::time_attempt(&t, &limits(), &cfg, &mut Toys::new(Fault::default()), Some(&mut bad)).unwrap_err();
+    assert_eq!(format!("{e:#}"), "the incumbent broke on context 8 repeat 1: timed step 1 (position 8): the engine closed its output");
+    let typed = e.downcast_ref::<EngineBroke>().unwrap();
+    assert_eq!((typed.who, typed.ctx, typed.rep, typed.broke.why), ("the incumbent", 8, 1, Why::Closed));
     let e = format!("{:#}", timing::time_attempt(&t, &limits(), &cfg, &mut NoStart, None).unwrap_err());
     assert!(e.contains("no such engine"), "{e}");
     let e = format!("{:#}", timing::time_attempt(&t, &limits(), &Config { warmup: vec![], ..config() }, &mut Toys::new(Fault::default()), None).unwrap_err());
@@ -623,19 +732,148 @@ fn an_engine_that_breaks_is_not_measured() {
     assert!(e.contains("the incumbent fails the timed-step check in this session (top-1 agreement)"), "{e}");
 }
 
+/// "Reply sent ahead of its request": a well-formed answer written before its request can't carry
+/// the request's id, and an answer that doesn't echo the id breaks the engine.
+#[test]
+fn a_reply_is_bound_to_its_request_by_the_id() {
+    let t = timed("ids", &[8], 1);
+    let ctx = t.sequences[0].ctx;
+    let cfg = Config { step: Duration::from_millis(500), ..config() };
+    let how = |engine: &mut dyn Launch| -> (Stage, Why) {
+        let attempt = timing::time_attempt(&t, &limits(), &cfg, engine, None).unwrap();
+        (broke(&attempt).stage, broke(&attempt).why)
+    };
+    let step = |n: usize| Stage::Step { n, position: ctx + n - 1 };
+    // Answers every request rightly but for an id of its own.
+    assert_eq!(how(&mut Scripted(move |n, r: &str| Some(if n == 2 { good(ctx, n, &r.replace("\"id\":\"", "\"id\":\"0")) } else { good(ctx, n, r) }))), (step(1), Why::WrongId));
+    // Echoes the id of the request before.
+    let earlier = Arc::new(Mutex::new(String::new()));
+    let mut stale = Scripted(move |n, r: &str| {
+        let before = std::mem::replace(&mut *earlier.lock().unwrap(), r.to_string());
+        Some(if n == 3 { good(ctx, n, &before) } else { good(ctx, n, r) })
+    });
+    assert_eq!(how(&mut stale), (step(2), Why::WrongId));
+    // No id at all.
+    assert_eq!(how(&mut Scripted(move |n, r: &str| Some(if n == 1 { format!("{{\"position\":{ctx},\"top1\":0}}\n") } else { good(ctx, n, r) }))), (Stage::Prefill, Why::WrongId));
+    // Writes the answer to the first step before reading its request, as soon as it has answered
+    // the prefill: the answer is there before the request, or is read as the request's with an id
+    // the engine had to make up. Either way the engine has broken at that step or the one before.
+    let mut ahead = Scripted(move |n, r: &str| {
+        Some(if n == 1 { format!("{}{}", good(ctx, 1, r), good(ctx, 2, "{\"id\":\"00\"}")) } else { good(ctx, n, r) })
+    });
+    let (stage, why) = how(&mut ahead);
+    assert!(matches!((stage, why), (Stage::Prefill, Why::Extra)), "{stage:?} {why:?}");
+    // The same a moment later, when the judge is past its look behind the prefill's answer.
+    let mut unprompted = Raw(move |mut stream: UnixStream| {
+        let mut input = BufReader::new(stream.try_clone().unwrap());
+        for n in 0..2 {
+            let mut line = String::new();
+            if input.read_line(&mut line).unwrap_or(0) == 0 || stream.write_all(good(ctx, n, &line).as_bytes()).is_err() {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        let _ = stream.write_all(good(ctx, 2, "{\"id\":\"00\"}").as_bytes());
+        std::thread::sleep(Duration::from_secs(2));
+    });
+    let (stage, why) = how(&mut unprompted);
+    assert_eq!(stage, step(1));
+    assert!(matches!(why, Why::Early | Why::WrongId | Why::Extra), "{why:?}");
+}
+
+/// The judge writes requests itself without blocking: an engine that doesn't read a request too
+/// long for the pipe to hold costs a deadline, and one that answers while the request is still
+/// being written has answered a request it hasn't been sent.
+#[test]
+fn an_engine_that_does_not_read_its_request_costs_a_deadline() {
+    let t = timed("deaf", &[8], 1);
+    // Reads nothing, and after a moment writes `answer` if there is one.
+    let deaf = |answer: Option<&'static str>| {
+        Raw(move |mut stream: UnixStream| {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(answer) = answer {
+                let _ = stream.write_all(answer.as_bytes());
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        })
+    };
+    // A warm-up of a few megabytes, more than any socket buffers.
+    let cfg = Config { warmup: vec![1; 2_000_000], ready: Duration::from_millis(600), ..config() };
+    let started = std::time::Instant::now();
+    let attempt = timing::time_attempt(&t, &limits(), &cfg, &mut deaf(None), None).unwrap();
+    assert_eq!((broke(&attempt).stage, broke(&attempt).why), (Stage::WarmUp, Why::Late(Duration::from_millis(600))));
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    let attempt = timing::time_attempt(&t, &limits(), &cfg, &mut deaf(Some("{\"id\":\"00\",\"position\":2000000,\"top1\":0}\n")), None).unwrap();
+    assert_eq!((broke(&attempt).stage, broke(&attempt).why), (Stage::WarmUp, Why::Early));
+    // A child that closes its input and keeps its output open has stopped reading.
+    let mut closed = Children {
+        command: || {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.args(["-c", "exec 0<&-; exec sleep 5"]);
+            c
+        },
+    };
+    let attempt = timing::time_attempt(&t, &limits(), &cfg, &mut closed, None).unwrap();
+    assert_eq!((broke(&attempt).stage, broke(&attempt).why), (Stage::WarmUp, Why::StoppedReading));
+}
+
+/// What an engine writes stays out of everything but the judge's log: an engine can echo the
+/// held-out prefix it was sent, in an error's text or in a field's name.
+#[test]
+fn an_engines_words_reach_only_the_judges_log() {
+    let t = timed("leak", &[8], 1);
+    let ctx = t.sequences[0].ctx;
+    let prefix_text = serde_json::to_string(&t.sequences[0].prefix).unwrap().replace('"', "");
+    let leaks = [format!("{{\"error\":\"saw {prefix_text}\"}}\n"), format!("{{\"position\":{ctx},\"top1\":0,\"{prefix_text}\":1,\"id\":\"ID\"}}\n")];
+    for leak in leaks {
+        let answer = move |n: usize, r: &str| {
+            let id = serde_json::from_str::<serde_json::Value>(r).unwrap()["id"].as_str().unwrap().to_string();
+            Some(if n == 1 { leak.replace("ID", &id) } else { good(ctx, n, r) })
+        };
+        let attempt = timing::time_attempt(&t, &limits(), &config(), &mut Scripted(answer.clone()), None).unwrap();
+        let b = broke(&attempt);
+        assert!(b.detail.for_the_judges_log().contains(&prefix_text), "{}", b.detail.for_the_judges_log());
+        for shown in [format!("{b}"), format!("{b:?}"), format!("{attempt:?}"), format!("{:?}", b.detail)] {
+            assert!(!shown.contains(&prefix_text), "{shown}");
+        }
+        // As an incumbent the same engine is the judge's error, whose text has none of it either.
+        let e = timing::time_attempt(&t, &limits(), &config(), &mut Toys::new(Fault::default()), Some(&mut Scripted(answer))).unwrap_err();
+        for shown in [format!("{e:#}"), format!("{e:?}")] {
+            assert!(shown.contains("the incumbent broke") && !shown.contains(&prefix_text), "{shown}");
+        }
+        assert!(e.downcast_ref::<EngineBroke>().unwrap().broke.detail.for_the_judges_log().contains(&prefix_text));
+    }
+}
+
 /// The null responder answers each request at once in the step pipe's shape.
 #[test]
 fn the_null_responder_answers_in_the_pipes_shape() {
-    let requests = "{\"decode\":4}\n{\"prefill\":[5,6,7],\"expect\":9}\n\n{\"decode\":9,\"expect\":2}\n{\"decode\":2}\nnot json\n{\"prefill\":[]}\n";
+    let requests = concat!(
+        "{\"decode\":4,\"id\":\"a0\"}\n",
+        "{\"score\":4,\"id\":\"a1\"}\n",
+        "{\"prefill\":[5,6,7],\"id\":\"a2\"}\n",
+        "\n",
+        "{\"decode\":9,\"id\":\"a3\"}\n",
+        "{\"decode\":2,\"activations\":true,\"id\":\"a4\"}\n",
+        "{\"score\":1,\"id\":\"a5\"}\n",
+        "{\"decode\":3,\"id\":\"a6\"}\n",
+        "not json\n",
+        "{\"prefill\":[],\"id\":\"a7\"}\n",
+        "{\"decode\":3}\n",
+    );
     let mut out = vec![];
     timing::null_responder(requests.as_bytes(), &mut out).unwrap();
     let answers: Vec<serde_json::Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(answers.len(), 6);
-    assert!(answers[0]["error"].as_str().unwrap().contains("before any prefill"));
-    assert_eq!(answers[1], serde_json::json!({ "position": 3, "top1": 0, "expect": 9, "logprob": 0.0 }));
-    assert_eq!(answers[2], serde_json::json!({ "position": 4, "top1": 0, "expect": 2, "logprob": 0.0 }));
-    assert_eq!(answers[3], serde_json::json!({ "position": 5, "top1": 0 }));
-    assert!(answers[4]["error"].is_string() && answers[5]["error"].is_string());
+    assert_eq!(answers.len(), 10);
+    assert!(answers[0]["error"].as_str().unwrap().contains("before any prefill") && answers[0]["id"] == "a0");
+    assert!(answers[1]["error"].as_str().unwrap().contains("before any prefill") && answers[1]["id"] == "a1");
+    assert_eq!(answers[2], serde_json::json!({ "id": "a2", "position": 3, "top1": 0 }));
+    assert_eq!(answers[3], serde_json::json!({ "id": "a3", "position": 4, "top1": 0, "logprob": 0.0 }));
+    assert_eq!(answers[4], serde_json::json!({ "id": "a4", "position": 5, "top1": 0, "logprob": 0.0 }));
+    // A score moves nothing: the decode after it is at the next position.
+    assert_eq!(answers[5], serde_json::json!({ "id": "a5", "position": 5, "logprob": 0.0 }));
+    assert_eq!(answers[6], serde_json::json!({ "id": "a6", "position": 6, "top1": 0, "logprob": 0.0 }));
+    assert!(answers[7]["error"].is_string() && answers[8]["error"].is_string() && answers[9]["error"].is_string());
 }
 
 /// The round trip is measured with the null responder as a child process behind real pipes
@@ -651,7 +889,9 @@ fn the_round_trip_is_measured_with_the_null_responder() {
         },
     };
     let r = timing::round_trip(&t, &config(), &mut null).unwrap();
-    assert_eq!(r.samples, 4 * (STEPS + 1));
+    // Every request inside the timed interval, the closing score among them.
+    assert_eq!(r.samples, 4 * (STEPS + 2));
+    assert_eq!(r.samples, 4 * t.requests());
     assert!(r.median_s > 0.0 && r.median_s <= r.max_s && r.max_s < 5.0, "{r:?}");
     // The bar comparison takes it once per request: a control taking the bar's time plus that
     // meets the bar, and one taking 5% longer misses it.
@@ -659,13 +899,14 @@ fn the_round_trip_is_measured_with_the_null_responder() {
     let control = |factor: f64| -> Vec<accept::ContextRuns> { bar.iter().map(|(&ctx, &b)| accept::ContextRuns { ctx, candidate_s: vec![(b + r.median_s * t.requests() as f64) * factor], incumbent_s: vec![] }).collect() };
     assert!(accept::against_bar(&control(1.0), &bar, r.median_s, t.requests()).unwrap().meets);
     assert!(!accept::against_bar(&control(1.05), &bar, r.median_s, t.requests()).unwrap().meets);
-    // The median, not the mean or the worst: one slow request in five doesn't move it.
-    let slow = Duration::from_millis(100);
+    // The median, not the mean or the worst: one slow request in six doesn't move it (their mean
+    // is over 33 ms).
+    let slow = Duration::from_millis(200);
     let lumpy = timing::round_trip(&t, &config(), &mut Toys::new(Fault { prefill_delay: slow, ..Fault::default() })).unwrap();
-    assert!(lumpy.max_s >= slow.as_secs_f64() && lumpy.median_s < slow.as_secs_f64() / 2.0, "{lumpy:?}");
+    assert!(lumpy.max_s >= slow.as_secs_f64() && lumpy.median_s < slow.as_secs_f64() / 10.0, "{lumpy:?}");
     // A null responder that breaks is the judge's error, and so is a program that isn't there.
-    let e = format!("{:#}", timing::round_trip(&t, &config(), &mut Scripted(|_, _: &str| None)).unwrap_err());
-    assert!(e.contains("the null responder broke"), "{e}");
+    let e = timing::round_trip(&t, &config(), &mut Scripted(|_, _: &str| None)).unwrap_err();
+    assert!(format!("{e:#}").starts_with("the null responder broke on context 8 repeat 1: warm-up: "), "{e:#}");
     let mut missing = Children { command: || std::process::Command::new("/nonexistent/sparkforge-null") };
     assert!(format!("{:#}", timing::round_trip(&t, &config(), &mut missing).unwrap_err()).contains("starting"));
 }
