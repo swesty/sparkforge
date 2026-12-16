@@ -249,6 +249,9 @@ fn verify_blob(file: &File, name: &str, path: &Path) -> Result<FileStamp> {
             let n = (stamp.len - at).min(buf.len() as u64) as usize;
             pread(file, &mut buf[..n], at).with_context(|| format!("reading {} to verify it", path.display()))?;
             update(&buf[..n]);
+            // Hashed bytes are not read again from here (the copy re-reads what it needs), so the
+            // page cache need not hold the whole checkpoint when the GPU allocations start.
+            advise(file, at, n as u64, Advice::Drop);
             at += n as u64;
         }
         Ok(())
@@ -640,6 +643,42 @@ struct RawTensor {
     data_offsets: [u64; 2],
 }
 
+/// Page-cache advice for a byte range of a checkpoint file (`posix_fadvise`, Linux only).
+#[derive(Clone, Copy)]
+enum Advice {
+    /// The range won't be read again, so its pages can be dropped now (`POSIX_FADV_DONTNEED`; only
+    /// clean folios wholly inside the range go).
+    ///
+    /// On GB10 GPU memory is system RAM: with the checkpoint's ~100 GB left in the page cache, free
+    /// memory sits near 2 GB while the driver allocates the context and the weights, and the
+    /// NVIDIA driver (580.178.04) fails some of its allocations instead of waiting for reclaim,
+    /// sometimes fatally (SHA-1269).
+    Drop,
+    /// The range will be read soon: start reading it in the background (`POSIX_FADV_WILLNEED`),
+    /// so a load that no longer finds the checkpoint cached overlaps its disk reads with its work.
+    Prefetch,
+}
+
+/// Gives `advice` for `len` bytes of `file` at `at`. Advice only: an error changes nothing else
+/// and is not reported.
+fn advise(file: &File, at: u64, len: u64, advice: Advice) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let advice = match advice {
+            Advice::Drop => libc::POSIX_FADV_DONTNEED,
+            Advice::Prefetch => libc::POSIX_FADV_WILLNEED,
+        };
+        // A zero length would mean "to the end of the file".
+        if let (Ok(at), Ok(len @ 1..)) = (libc::off_t::try_from(at), libc::off_t::try_from(len)) {
+            // SAFETY: posix_fadvise only reads its arguments; the descriptor is open for `file`'s lifetime.
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), at, len, advice) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, at, len, advice);
+}
+
 fn pread(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -812,6 +851,32 @@ impl Checkpoint {
         ensure!(FileStamp::of(&shard.file)? == shard.stamp,
             "{} was modified since it was opened; refusing to mix checkpoint versions", shard.path.display());
         Ok(())
+    }
+
+    /// Advises the kernel that `len` bytes of tensor `t` from `off` won't be read again, so the page
+    /// cache can drop them (`Advice::Drop`). A range past the tensor's end is cut at the end.
+    pub(crate) fn release(&self, t: &TensorInfo, off: u64, len: u64) {
+        self.advise(t, off, len, Advice::Drop);
+    }
+
+    /// Advises the kernel that `len` bytes of tensor `t` from `off` will be read soon, so it starts
+    /// reading them in the background (`Advice::Prefetch`). A range past the end is cut at the end.
+    pub(crate) fn prefetch(&self, t: &TensorInfo, off: u64, len: u64) {
+        self.advise(t, off, len, Advice::Prefetch);
+    }
+
+    fn advise(&self, t: &TensorInfo, off: u64, len: u64, advice: Advice) {
+        let len = len.min(t.len().saturating_sub(off));
+        advise(&self.shards[t.shard].file, t.start + off, len, advice);
+    }
+
+    /// Advises the kernel that no byte of any shard will be read again soon (`Advice::Drop`).
+    /// Dropping only whole page-cache folios, the kernel keeps every folio a tensor's edge cuts
+    /// through after `release`; this drops those too.
+    pub(crate) fn release_all(&self) {
+        for shard in &self.shards {
+            advise(&shard.file, 0, shard.len, Advice::Drop);
+        }
     }
 
     /// Reads a whole tensor into `buf` (resized to fit).
