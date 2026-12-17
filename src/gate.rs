@@ -746,17 +746,18 @@ struct WireActivations {
     hidden: Vec<String>,
 }
 
-struct Step {
+/// One step answer, checked against the request it answers.
+pub(crate) struct Step {
     /// Absent from a score answer.
-    top1: Option<u32>,
+    pub(crate) top1: Option<u32>,
     /// Absent from a prefill answer; `Some(None)` is the pipe's `null`, a logit that wasn't finite.
-    logprob: Option<Option<f64>>,
-    hidden: Option<Vec<Vec<f32>>>,
+    pub(crate) logprob: Option<Option<f64>>,
+    pub(crate) hidden: Option<Vec<Vec<f32>>>,
 }
 
 /// What a request is, which fixes what its answer must and must not hold.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     /// A top-1 and nothing else.
     Prefill,
     /// A top-1 and the consumed token's logprob.
@@ -766,12 +767,18 @@ enum Kind {
 }
 
 fn step(t: &mut impl Transport, request: &str, id: &str, position: usize, kind: Kind, boundaries: usize, width: usize) -> Result<Step> {
-    let line = t.ask(request)?;
+    parse_step(&t.ask(request)?, request, id, position, kind, boundaries, width)
+}
+
+/// Reads the answer line `line` to `request` (named in errors only): a step answer of `kind` for
+/// `position` that echoes `id`, with any activations shaped as the reference's. The onboarding
+/// judge's timing reads its answers with this too, so there is one reading of the protocol.
+pub(crate) fn parse_step(line: &str, request: &str, id: &str, position: usize, kind: Kind, boundaries: usize, width: usize) -> Result<Step> {
     // A derived struct also accepts its fields positionally from a JSON array, so only an object is
     // an answer (`serve::Request::parse` guards requests the same way). JSON text that starts with
     // a brace is an object or not JSON at all.
     ensure!(line.trim_start().starts_with('{'), "the engine's answer to {request} is not a JSON object");
-    let a: WireAnswer = serde_json::from_str(&line).with_context(|| format!("the engine's answer to {request} is not a step answer"))?;
+    let a: WireAnswer = serde_json::from_str(line).with_context(|| format!("the engine's answer to {request} is not a step answer"))?;
     if let Some(e) = a.error {
         bail!("the engine refused {request}: {e}");
     }
