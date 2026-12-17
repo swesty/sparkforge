@@ -57,7 +57,7 @@ Flash Next's dense shapes, each cell the fastest of the backends that run on cc 
 cute-dsl; `mm_mxfp8`: b12x, cutlass, cuDNN). Times are medians of `bench_gpu_time` (CUPTI) with a cold L2 and the
 read flush, so they are comparable with sparkforge's (see "Measuring on GB10" in [../gb10.md](../gb10.md#measuring-on-gb10)
 for the write-flush trap in older FlashInfer). GB/s counts weight, scale, activation and BF16 output bytes; at M = 1
-the activation and output add under 0.1% to the weight and scale bytes that the "MB per launch" column above counts. Source: probes:SHA-1261-flashinfer-3170/results/summary-cold.md
+the activation and output add 0.07% (MXFP8 `out`) to 1.2% (NVFP4 `ba`) to the weight and scale bytes that the "MB per launch" column above counts, 0.15% on NVFP4 `qkvz` and 0.6% on NVFP4 `down` (computed from the shapes; the harness byte counts for NVFP4 `qkvz`, `down` and `ba` match). Source: probes:SHA-1261-flashinfer-3170/results/summary-cold.md
 and `results/fi-077/results.jsonl` (measured).
 
 | FlashInfer shape (N × K) | sparkforge kernel, MXFP8, isolated | M | best NVFP4 W4A4: backend, µs, GB/s | best MXFP8: backend, µs, GB/s |
@@ -202,12 +202,15 @@ copy.
   table above puts b12x at 230 GB/s on `qkvz` (16,384 rows) and sparkforge at 250 GB/s at main `835712a`
   (probes:runs/progression.md; 244–256 across the bench sessions in probes:runs/pr-bench-lines.md) on 16,480 rows, but
   each number comes from its own bench. Decision
-  experiment (SHA-1267): in one spark-5 session, time both kernels with one method, either FlashInfer's
-  `bench_gpu_time` (read flush, CUPTI) around sparkforge's launch or sparkforge's rotation of 8 weight copies around
-  `mm_mxfp8(backend="b12x")`, at N = 16,384 and 16,480, K = 2,560, M = 1, counting weight plus scale bytes. If b12x reaches
-  245 GB/s or more under the same method, the gap was the benches and there is nothing to learn from b12x on this
-  shape; if it stays at 232 or less, sparkforge is ahead and the comparison moves to `shared_down` (181 against 193
-  GB/s), the one shape where FlashInfer is ahead; between the two, repeat in a second session before concluding.
+  experiment (SHA-1267): in one spark-5 session, time both kernels under both methods, FlashInfer's `bench_gpu_time`
+  (read flush, CUPTI) around sparkforge's launch and sparkforge's rotation of 8 weight copies around
+  `mm_mxfp8(backend="b12x")`, at N = 16,384 and 16,480, K = 2,560, M = 1, counting weight plus scale bytes, three repeats
+  each. The result is the paired ratio sparkforge ÷ b12x within each method, with a tolerance of ±5% (chosen to span the
+  244–256 GB/s spread of sparkforge's own sessions, not derived). If both methods give a ratio inside the tolerance, the
+  gap was the benches and there is nothing to learn from b12x on this shape. If both give sparkforge ahead by more than
+  the tolerance, sparkforge is ahead and the comparison moves to `shared_down` (181 against 193 GB/s), the one shape
+  where FlashInfer is ahead. If the two methods disagree, or a repeat moves a ratio across the tolerance, the method is
+  part of the gap and the question stays open until the repeats agree. No absolute GB/s figure decides it.
 - **Is the N = 2,560 gap the wave tail?** Decision experiment (SHA-943): pick split-K and rows per CTA so the grid is a
   whole number of waves (48 SMs × resident CTAs), or persistent CTAs, and measure the grid change before PDL.
 - **Why do `verify --bench`, a cold Nsight Compute launch and the graph disagree?** `gemv_qsa_in_proj` reads 147.8 µs

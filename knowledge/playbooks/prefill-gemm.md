@@ -17,15 +17,47 @@ prefill (SHA-777) in [moe-grouped-gemv.md](moe-grouped-gemv.md).
 
 ## The limit
 
-At M of 1,024 and up these GEMMs are limited by the tensor cores, not by DRAM. Unverified arithmetic from
-[../gb10.md](../gb10.md#compute-peaks): a weight costs 0.5625 byte in NVFP4 (nibble plus a 1/16 byte scale) and 1.03125
-bytes in MXFP8, so a GEMM does about 3.6 × M FLOP per weight byte in NVFP4 and 1.9 × M in MXFP8, against ridge points
-of about 1,896 and 948 FLOP per byte. The crossover is near M = 500; at M = 1,024 the bytes are already well inside the
-compute time, and activation traffic is ignored.
+Whether a prefill GEMM is limited by the tensor cores or by DRAM depends on the shape, and the smaller shapes are
+memory-limited on paper even at M = 4,096. Unverified arithmetic from [../gb10.md](../gb10.md#compute-peaks), counting
+every byte a GEMM moves: weights with their block scales (0.5625 byte per weight in NVFP4, 1.03125 in MXFP8), the
+quantised activation (M × K at the same rate) and the BF16 output (2 bytes × M × N). Two floors per cell:
 
-**t_floor = 2 M N K / peak**, with the measured `mma.sync` peaks of 498 TFLOPS (NVFP4 `m16n8k64`, `kind::mxf4nvf4`) and
-249 TFLOPS (FP8 `m16n8k32`). For `qkvz` (16,384 × 2,560) at M = 4,096 that is 690 µs in NVFP4 and 1,380 µs in MXFP8
-(unverified arithmetic). The project target is 60% of each peak (`docs/kernels.md`, "Prefill kernels" table).
+- **t_compute = 2 M N K / peak**, with the measured `mma.sync` peaks of 498 TFLOPS (NVFP4 `m16n8k64`,
+  `kind::mxf4nvf4`) and 249 TFLOPS (FP8 `m16n8k32`).
+- **t_dram = all bytes / 262.6 GB/s**, with every output byte assumed to reach DRAM and no activation reuse. This is an
+  upper bound on the DRAM time, not a prediction.
+
+A cell is compute-limited when its FLOP per byte is above the ridge point against 262.6 GB/s: 1,896 in NVFP4 and 948 in
+MXFP8.
+
+| shape | M | NVFP4: FLOP/B, t_compute, t_dram (µs) | MXFP8: FLOP/B, t_compute, t_dram (µs) |
+|---|---|---|---|
+| `qkvz` | 1,024 | 1,465, 172.5, 223.2 | 1,080, 345.0, 302.8 |
+| | 4,096 | 2,099, 690.0, 623.4 | 1,825, 1,379.9, 717.0 |
+| `out` | 1,024 | 1,827, 64.7, 67.1 | 1,152, 129.4, 106.4 |
+| | 4,096 | 2,930, 258.7, 167.5 | 2,041, 517.5, 240.5 |
+| `gu` | 1,024 | 1,130, 13.5, 22.6 | 771, 27.0, 33.1 |
+| | 4,096 | 1,473, 53.9, 69.4 | 1,088, 107.8, 94.0 |
+| `down` | 1,024 | 514, 6.7, 24.9 | 441, 13.5, 29.0 |
+| | 4,096 | 574, 27.0, 89.0 | 529, 53.9, 96.6 |
+
+What the table says (unverified arithmetic; the first bullet's check is measured):
+
+- **Only some cells are compute-limited.** In NVFP4, `out` at M = 4,096 is clearly above the ridge and `qkvz` at
+  M = 4,096 is just above it (the two floors, 690 and 623 µs, are close); `qkvz` and `out` at M = 1,024, `gu` and `down`
+  are below it. In MXFP8, `qkvz` and `out` at both M and `gu` at 4,096 are above the ridge; `gu` at 1,024 and `down` are
+  not. The earlier version of this page counted only weight bytes and called every cell compute-limited from about
+  M = 500; with the activation and output counted that does not follow.
+- **The BF16 output is the largest byte count on the big shapes.** `qkvz` at M = 4,096 writes 134 MB against 23.6 MB of
+  NVFP4 weights, and `down` writes 21 MB against 0.9 MB.
+- **The DRAM floor is an upper bound, and one cell shows it.** FlashInfer's cuDNN NVFP4 `down` at M = 4,096 takes
+  82.9 µs, below the 89.0 µs floor. The harness counted 23,367,680 bytes for that cell, which at 82.9 µs is 281.9 GB/s,
+  above the 262.6 GB/s streaming peak (measured: `results/fi-077/results.jsonl`). So part of the 21 MB output did not
+  reach DRAM inside the timed region. That it stayed in the 24 MiB L2 is an inference; no DRAM write counter was read.
+  How much of each shape's output stays in L2 is the open question under `down` below.
+
+The project target is 60% of each peak (`docs/kernels.md`, "Prefill kernels" table). For NVFP4 `down` at M = 4,096 that
+is 44.9 µs, below both the 89.0 µs DRAM upper bound and the measured 82.9 µs.
 
 ## Current best on GB10
 
@@ -57,9 +89,10 @@ What to take from it:
   of peak on `qkvz`, `out` and `gu` in both formats. A kernel at exactly 60% would be
   slower than FlashInfer's best on those shapes; matching it takes about 63% on `qkvz` and 70% on `out`. The 60% target
   is written against peaks, not against this bar, so SHA-759 and SHA-776 should say which one they mean.
-- **The small-K shape is far lower.** `down` (K = 640) is at 33% (NVFP4) and 51% (MXFP8) at M = 4,096. K = 640 is only
-  10 `k64` steps per output tile in NVFP4, so the tile's fill and drain are a large share (unverified inference, not
-  profiled).
+- **The small-K shape is far lower.** `down` (K = 640) is at 33% (NVFP4) and 51% (MXFP8) at M = 4,096. The traffic table
+  makes memory traffic the first candidate: the 21 MB output against 0.9 MB of NVFP4 weights gives a DRAM upper bound of
+  89.0 µs against a compute floor of 27.0 µs, and the measured 82.9 µs is close to the former. K = 640 is also only 10
+  `k64` steps per output tile in NVFP4, so tile fill and drain are a second candidate. Neither was profiled (unverified).
 - **No backend wins everywhere, and `auto` leaves time on the table.** The fastest backend changes between b12x, cuDNN
   and cute-dsl by shape and M. On SM121 `auto` runs cuDNN for NVFP4 and b12x for MXFP8: at M = 4,096 that costs 1.25×
   on NVFP4 `qkvz` (1,360.7 against 1,089.2 µs) and 1.89× on MXFP8 `out` (1,382.2 against 732.1 µs)
@@ -99,9 +132,16 @@ block-scaled GEMMs from 2025-01-01, as its first-check rule says for a page with
   for `out` at M = 4,096 in each format (tile shape, CTAs per SM, registers, issued `mma` shape, shared-memory stages),
   and write them into this page before choosing sparkforge's tile. If the best kernel issues the same `m16n8k64` and
   `m16n8k32` instructions the peaks use, the 70% is reachable with `mma.sync` and the design question is the tile.
-- **Is the `down` shape (K = 640) worth a separate kernel?** It is at 33–51% of peak, the lowest of the four. Decision
-  experiment: time sparkforge's first NVFP4 GEMM on `down` at M = 4,096 against FlashInfer's 82.9 µs before tuning
-  anything else; if it is within 10%, treat `down` as done and spend the effort on `qkvz` and `out`.
+- **Is the `down` shape (K = 640) worth a separate kernel, and does the 60% target apply to it?** It is at 33–51% of
+  peak, the lowest of the four, and on paper it is memory-limited: 60% of peak is 44.9 µs in NVFP4, below the 89.0 µs
+  DRAM upper bound, so the target cannot be met for this shape unless most of the output stays in L2. Decision
+  experiment (SHA-759, SHA-776): under Nsight Compute on spark-5, as root, capture FlashInfer's `down` kernel at
+  M = 4,096 in each format and read `dram__bytes_write.sum` and `dram__bytes_read.sum`. If the writes are near 21 MB the
+  shape is memory-limited and needs an explicit target; this page does not grant an exception to the 60% rule, and the
+  ticket would have to. If the writes are far below 21 MB the output is staying in L2 and the 33% is a tile or
+  pipeline limit. Then time sparkforge's first NVFP4 GEMM on `down` at M = 4,096 and report two numbers: the ratio to
+  FlashInfer's 82.9 µs and the percent of peak against 60%. Within 10% of FlashInfer is a decision to defer tuning
+  `down` and spend the effort on `qkvz` and `out`; it does not meet the 60% target.
 - **Does the bar change with clocks locked or with the activation quantisation counted?** Neither was measured. Decision
   experiment: repeat the FlashInfer `qkvz` and `out` cells at M = 4,096 with clocks locked and with the activation
   quantiser inside the timed region, in one session.
