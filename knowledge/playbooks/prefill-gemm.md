@@ -24,8 +24,10 @@ quantised activation (M × K at the same rate) and the BF16 output (2 bytes × M
 
 - **t_compute = 2 M N K / peak**, with the measured `mma.sync` peaks of 498 TFLOPS (NVFP4 `m16n8k64`,
   `kind::mxf4nvf4`) and 249 TFLOPS (FP8 `m16n8k32`).
-- **t_dram = all bytes / 262.6 GB/s**, with every output byte assumed to reach DRAM and no activation reuse. This is an
-  upper bound on the DRAM time, not a prediction.
+- **t_dram = all bytes / 262.6 GB/s**, the ideal time to move the assumed bytes at the streaming peak, with every output
+  byte assumed to reach DRAM and no activation reuse. It is a minimum for that traffic, not a prediction: the same bytes
+  at a lower sustained bandwidth take longer (the 23.37 MB of NVFP4 `down` at M = 4,096 take 116.8 µs at 200 GB/s), and
+  if part of the output stays in L2 the real traffic is smaller and the real floor lower.
 
 A cell is compute-limited when its FLOP per byte is above the ridge point against 262.6 GB/s: 1,896 in NVFP4 and 948 in
 MXFP8.
@@ -50,14 +52,17 @@ What the table says (unverified arithmetic; the first bullet's check is measured
   M = 500; with the activation and output counted that does not follow.
 - **The BF16 output is the largest byte count on the big shapes.** `qkvz` at M = 4,096 writes 134 MB against 23.6 MB of
   NVFP4 weights, and `down` writes 21 MB against 0.9 MB.
-- **The DRAM floor is an upper bound, and one cell shows it.** FlashInfer's cuDNN NVFP4 `down` at M = 4,096 takes
-  82.9 µs, below the 89.0 µs floor. The harness counted 23,367,680 bytes for that cell, which at 82.9 µs is 281.9 GB/s,
-  above the 262.6 GB/s streaming peak (measured: `results/fi-077/results.jsonl`). So part of the 21 MB output did not
-  reach DRAM inside the timed region. That it stayed in the 24 MiB L2 is an inference; no DRAM write counter was read.
-  How much of each shape's output stays in L2 is the open question under `down` below.
+- **The assumed traffic is an overestimate for at least one cell.** FlashInfer's cuDNN NVFP4 `down` at M = 4,096 takes
+  82.9 µs, below the 89.0 µs that the assumed 23,367,680 bytes need at the streaming peak. The harness counted those
+  bytes, so 23,367,680 bytes in 82.9 µs is 281.9 GB/s, above the 262.6 GB/s peak (measured: `results/fi-077/results.jsonl`).
+  Fewer than the assumed bytes therefore reached DRAM inside the timed region. That the rest stayed in the 24 MiB L2 is an
+  inference; no DRAM counter was read. How much of each shape's output stays in L2 is the open question under `down`
+  below, and the compute-limited classification above holds only under the full-traffic assumption: L2 retention raises
+  the FLOP per byte of a cell.
 
 The project target is 60% of each peak (`docs/kernels.md`, "Prefill kernels" table). For NVFP4 `down` at M = 4,096 that
-is 44.9 µs, below both the 89.0 µs DRAM upper bound and the measured 82.9 µs.
+is 44.9 µs. Moving 44.9 µs of traffic at the 262.6 GB/s peak is 11.8 MB, so the target needs fewer than 11.8 MB of the
+23.4 MB to reach DRAM, which means at least 11.6 MB of the 21.0 MB output must stay in L2 (arithmetic, unverified).
 
 ## Current best on GB10
 
@@ -90,9 +95,10 @@ What to take from it:
   slower than FlashInfer's best on those shapes; matching it takes about 63% on `qkvz` and 70% on `out`. The 60% target
   is written against peaks, not against this bar, so SHA-759 and SHA-776 should say which one they mean.
 - **The small-K shape is far lower.** `down` (K = 640) is at 33% (NVFP4) and 51% (MXFP8) at M = 4,096. The traffic table
-  makes memory traffic the first candidate: the 21 MB output against 0.9 MB of NVFP4 weights gives a DRAM upper bound of
-  89.0 µs against a compute floor of 27.0 µs, and the measured 82.9 µs is close to the former. K = 640 is also only 10
-  `k64` steps per output tile in NVFP4, so tile fill and drain are a second candidate. Neither was profiled (unverified).
+  makes memory traffic the first candidate: the 21 MB output against 0.9 MB of NVFP4 weights gives an ideal DRAM time of
+  89.0 µs for the assumed traffic against a compute floor of 27.0 µs, and the measured 82.9 µs is close to the former.
+  K = 640 is also only 10 `k64` steps per output tile in NVFP4, so tile fill and drain are a second candidate. Neither
+  was profiled (unverified).
 - **No backend wins everywhere, and `auto` leaves time on the table.** The fastest backend changes between b12x, cuDNN
   and cute-dsl by shape and M. On SM121 `auto` runs cuDNN for NVFP4 and b12x for MXFP8: at M = 4,096 that costs 1.25×
   on NVFP4 `qkvz` (1,360.7 against 1,089.2 µs) and 1.89× on MXFP8 `out` (1,382.2 against 732.1 µs)
@@ -133,15 +139,26 @@ block-scaled GEMMs from 2025-01-01, as its first-check rule says for a page with
   and write them into this page before choosing sparkforge's tile. If the best kernel issues the same `m16n8k64` and
   `m16n8k32` instructions the peaks use, the 70% is reachable with `mma.sync` and the design question is the tile.
 - **Is the `down` shape (K = 640) worth a separate kernel, and does the 60% target apply to it?** It is at 33–51% of
-  peak, the lowest of the four, and on paper it is memory-limited: 60% of peak is 44.9 µs in NVFP4, below the 89.0 µs
-  DRAM upper bound, so the target cannot be met for this shape unless most of the output stays in L2. Decision
-  experiment (SHA-759, SHA-776): under Nsight Compute on spark-5, as root, capture FlashInfer's `down` kernel at
-  M = 4,096 in each format and read `dram__bytes_write.sum` and `dram__bytes_read.sum`. If the writes are near 21 MB the
-  shape is memory-limited and needs an explicit target; this page does not grant an exception to the 60% rule, and the
-  ticket would have to. If the writes are far below 21 MB the output is staying in L2 and the 33% is a tile or
-  pipeline limit. Then time sparkforge's first NVFP4 GEMM on `down` at M = 4,096 and report two numbers: the ratio to
-  FlashInfer's 82.9 µs and the percent of peak against 60%. Within 10% of FlashInfer is a decision to defer tuning
-  `down` and spend the effort on `qkvz` and `out`; it does not meet the 60% target.
+  peak, the lowest of the four, and on paper it is memory-limited. 60% of peak is 44.9 µs in NVFP4, which needs fewer
+  than 11.8 MB of DRAM traffic at the 262.6 GB/s peak against 23.4 MB assumed. Decision experiment (SHA-759, SHA-776):
+  under Nsight Compute on spark-5, as root, capture FlashInfer's `down` kernel at M = 4,096 in each format and read
+  `dram__bytes_read.sum`, `dram__bytes_write.sum` and `gpu__time_duration.sum` for the same launch. Compute
+  (reads + writes) ÷ duration:
+  - At or above 90% of 262.6 GB/s (about 236 GB/s; the threshold is chosen, not derived) the kernel is DRAM-limited
+    whatever the split between reads and writes, since repeated reads can fill the bandwidth while writes stay low. For
+    example, 10 MB written and 11.7 MB read in 82.9 µs is 262 GB/s, which is DRAM-limited and says nothing about the
+    tile.
+  - Below that, DRAM is not the limit by itself, and blaming the tile or pipeline needs further evidence: tensor-pipe
+    utilisation and stall reasons from the same capture.
+  - If DRAM-limited, the shape needs an explicit target; this page does not grant an exception to the 60% rule, and the
+    ticket would have to.
+
+  Then time sparkforge's first NVFP4 GEMM on `down` at M = 4,096 in the same session as FlashInfer's `down` kernel (the
+  82.9 µs above was one unlocked-clock run and is only context) and report two numbers: the ratio to the same-session
+  FlashInfer time and the percent of peak against 60%. Within 10% means at most 1.10 × the same-session time: 83 µs
+  against a 76 µs reference (9.2% slower) qualifies and 90 µs against 76 µs (18.4% slower) does not, whatever the 82.9 µs
+  historical figure says. It is a decision to defer tuning `down` and spend the effort on `qkvz` and `out`; it does not
+  meet the 60% target.
 - **Does the bar change with clocks locked or with the activation quantisation counted?** Neither was measured. Decision
   experiment: repeat the FlashInfer `qkvz` and `out` cells at M = 4,096 with clocks locked and with the activation
   quantiser inside the timed region, in one session.
