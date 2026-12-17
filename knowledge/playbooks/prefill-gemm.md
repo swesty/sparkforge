@@ -50,8 +50,11 @@ What the table says (unverified arithmetic; the first bullet's check is measured
   are below it. In MXFP8, `qkvz` and `out` at both M and `gu` at 4,096 are above the ridge; `gu` at 1,024 and `down` are
   not. The earlier version of this page counted only weight bytes and called every cell compute-limited from about
   M = 500; with the activation and output counted that does not follow.
-- **The BF16 output is the largest byte count on the big shapes.** `qkvz` at M = 4,096 writes 134 MB against 23.6 MB of
-  NVFP4 weights, and `down` writes 21 MB against 0.9 MB.
+- **The largest byte count depends on the cell** (arithmetic from the byte formulas above). The BF16 output is largest
+  in NVFP4 on every cell except `out` at M = 1,024, and in MXFP8 on `qkvz` at M = 4,096 and on `down`. The weights are
+  largest in NVFP4 `out` at 1,024 and in MXFP8 `qkvz`, `out` and `gu` at 1,024. The activation is largest in MXFP8
+  `out` and `gu` at 4,096. For example NVFP4 `qkvz` at 4,096 writes 134 MB against 23.6 MB of weights, and MXFP8 `out`
+  at 4,096 reads 26.0 MB of activation against 16.2 MB of weights and 21.0 MB of output.
 - **The assumed traffic is an overestimate for at least one cell.** FlashInfer's cuDNN NVFP4 `down` at M = 4,096 takes
   82.9 µs, below the 89.0 µs that the assumed 23,367,680 bytes need at the streaming peak. The harness counted those
   bytes, so 23,367,680 bytes in 82.9 µs is 281.9 GB/s, above the 262.6 GB/s peak (measured: `results/fi-077/results.jsonl`).
@@ -144,12 +147,13 @@ block-scaled GEMMs from 2025-01-01, as its first-check rule says for a page with
   under Nsight Compute on spark-5, as root, capture FlashInfer's `down` kernel at M = 4,096 in each format and read
   `dram__bytes_read.sum`, `dram__bytes_write.sum` and `gpu__time_duration.sum` for the same launch. Compute
   (reads + writes) ÷ duration:
-  - At or above 90% of 262.6 GB/s (about 236 GB/s; the threshold is chosen, not derived) the kernel is DRAM-limited
-    whatever the split between reads and writes, since repeated reads can fill the bandwidth while writes stay low. For
-    example, 10 MB written and 11.7 MB read in 82.9 µs is 262 GB/s, which is DRAM-limited and says nothing about the
-    tile.
-  - Below that, DRAM is not the limit by itself, and blaming the tile or pipeline needs further evidence: tensor-pipe
-    utilisation and stall reasons from the same capture.
+  - At or above 236 GB/s (90% of 262.6; chosen, not derived) the kernel is DRAM-limited whatever the split between
+    reads and writes. For example, 10 MB written and 11.7 MB read in 82.9 µs is 262 GB/s.
+  - Below 236 GB/s the capture alone does not decide: a lower rate can still be the sustainable rate for this mix of
+    reads and writes. Measure that rate in the same session with a copy kernel that moves the same read and write bytes.
+    If the kernel is within 10% of it (chosen, not derived) it is DRAM-limited, so 16.6 MB in 82.9 µs (200 GB/s)
+    against a copy kernel that sustains 200 GB/s is DRAM-limited. If it is far below, tensor-pipe utilisation and stall
+    reasons from the same capture are needed before blaming the tile or pipeline.
   - If DRAM-limited, the shape needs an explicit target; this page does not grant an exception to the 60% rule, and the
     ticket would have to.
 

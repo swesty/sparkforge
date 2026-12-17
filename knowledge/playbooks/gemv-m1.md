@@ -205,12 +205,15 @@ copy.
   experiment (SHA-1267): in one spark-5 session, time both kernels under both methods, FlashInfer's `bench_gpu_time`
   (read flush, CUPTI) around sparkforge's launch and sparkforge's rotation of 8 weight copies around
   `mm_mxfp8(backend="b12x")`, at N = 16,384 and 16,480, K = 2,560, M = 1, counting weight plus scale bytes, three repeats
-  each. The result is the paired ratio sparkforge ÷ b12x within each method, with a tolerance of ±5% (chosen to span the
-  244–256 GB/s spread of sparkforge's own sessions, not derived). If both methods give a ratio inside the tolerance, the
-  gap was the benches and there is nothing to learn from b12x on this shape. If both give sparkforge ahead by more than
-  the tolerance, sparkforge is ahead and the comparison moves to `shared_down` (181 against 193 GB/s), the one shape
-  where FlashInfer is ahead. If the two methods disagree, or a repeat moves a ratio across the tolerance, the method is
-  part of the gap and the question stays open until the repeats agree. No absolute GB/s figure decides it.
+  each. The result is r, the bandwidth ratio sparkforge ÷ b12x (GB/s counting weight plus scale bytes; above 1 means
+  sparkforge is faster), within each method, with a tolerance of ±5% (chosen to span the 244–256 GB/s spread of
+  sparkforge's own sessions, not derived). When both methods and all three repeats agree: r between 0.95 and 1.05 (for
+  example 1.00) means the gap was the benches and there is nothing to learn from b12x on this shape; r above 1.05 (for
+  example 1.10) means sparkforge is ahead and the comparison moves to `shared_down` (181 against 193 GB/s), the one shape
+  where FlashInfer is ahead; r below 0.95 (for example 0.90) means b12x is faster under the same method, and the next
+  step is to capture b12x's kernel for this shape under Nsight Compute (tile, CTAs per SM, registers, memory
+  instructions) before looking at `shared_down`. If the two methods disagree, or a repeat moves r across 0.95 or 1.05,
+  the method is part of the gap and the question stays open until the repeats agree. No absolute GB/s figure decides it.
 - **Is the N = 2,560 gap the wave tail?** Decision experiment (SHA-943): pick split-K and rows per CTA so the grid is a
   whole number of waves (48 SMs × resident CTAs), or persistent CTAs, and measure the grid change before PDL.
 - **Why do `verify --bench`, a cold Nsight Compute launch and the graph disagree?** `gemv_qsa_in_proj` reads 147.8 µs
