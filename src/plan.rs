@@ -406,10 +406,11 @@ pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: O
 pub const MOE_COMBINE_SMEM: u32 = 256 / 32 * 4;
 
 /// Shared memory per block of `moe_router`: x staged dynamically (2 x hidden bytes), then the
-/// static keys[E] and best[WARPS] (8 bytes each), red[WARPS], sel[TOPK] and last (4 bytes each),
-/// rounded up to 8 bytes. Returns (dynamic, static).
+/// static keys[E], gmax[ceil(E / 32)] and thr (8 bytes each), ncand, red[WARPS], sel[TOPK] and last
+/// (4 bytes each), rounded up to 16 bytes: x is a uint4 array, so it starts on a 16-byte boundary after
+/// the static storage. Returns (dynamic, static).
 pub fn moe_router_smem(experts: u32, hidden: u32, topk: u32, warps: u32) -> (u32, u32) {
-    (2 * hidden, (8 * experts + 8 * warps + 4 * warps + 4 * topk + 4).next_multiple_of(8))
+    (2 * hidden, (8 * experts + 8 * experts.div_ceil(32) + 8 + 4 + 4 * warps + 4 * topk + 4).next_multiple_of(16))
 }
 
 /// The router plan of an MoE model whose router is a BF16 linear the kernel covers: hidden a
