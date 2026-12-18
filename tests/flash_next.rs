@@ -259,14 +259,14 @@ fn a_mixed_moe_layer_that_is_not_whole_tiles_composes_from_its_gemvs() {
     assert!(note.contains("the MoE kernels moe_router, silu_mul, moe_combine"), "{note}");
     assert_eq!(moe_sequence(&p, &g), COMPOSED_SEQUENCE.to_vec());
     // A target with 4 KiB per block can't stage x (2 x 2,560 bytes) for F9, nor for the router
-    // (plus its 4,240 B of static keys) or the shared gate/up GEMV, so neither the router nor a layer
+    // (plus its 4,312 B of static keys and maxima) or the shared gate/up GEMV, so neither the router nor a layer
     // is planned. The GEMVs that fit stay generated as standalone kernels.
     let small = sparkforge::target::Target { smem_per_block_optin: 4096, ..GB10 };
     let s = spec_of(&raw()).unwrap();
     let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
     assert!(p.moe_router.is_none() && p.moe_layer.is_none());
     assert_eq!(moe_sequence(&p, &codegen::generate(&p)), ["gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_down"]);
-    assert!(p.notes.iter().any(|n| n.starts_with("moe_router needs 9360 B of shared memory per block (5120 B for x, 4240 B static), above the 4096 B")), "{:?}", p.notes);
+    assert!(p.notes.iter().any(|n| n.starts_with("moe_router needs 9432 B of shared memory per block (5120 B for x, 4312 B static), above the 4096 B")), "{:?}", p.notes);
     assert!(!p.notes[0].contains("MoE"), "{}", p.notes[0]);
 }
 
@@ -290,14 +290,14 @@ fn moe_sequence(p: &plan::Plan, g: &codegen::Generated) -> Vec<String> {
 
 #[test]
 fn a_composed_layer_runs_only_when_every_one_of_its_kernels_fits() {
-    // Expert width 4,704 (147 x 32: whole MXFP8 scale blocks, not whole 64-row tiles), so the layer
-    // composes. Its shared down GEMV stages 9,408 bytes, more than the router's 9,360.
+    // Expert width 4,768 (149 x 32: whole MXFP8 scale blocks, not whole 64-row tiles), so the layer
+    // composes. Its shared down GEMV stages 9,536 bytes, more than the router's 9,432.
     let mut v = raw();
-    v["text_config"]["moe_intermediate_size"] = json!(4704);
-    v["text_config"]["shared_expert_intermediate_size"] = json!(4704);
+    v["text_config"]["moe_intermediate_size"] = json!(4768);
+    v["text_config"]["shared_expert_intermediate_size"] = json!(4768);
     let s = spec_of(&v).unwrap();
     let (dynamic, stat) = plan::moe_router_smem(512, 2560, 10, 8);
-    assert_eq!((dynamic, stat), (5120, 4240));
+    assert_eq!((dynamic, stat), (5120, 4312));
     let on = |limit: u32| {
         let t = sparkforge::target::Target { smem_per_block_optin: limit, ..GB10 };
         let p = plan::build(&s, &t, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
@@ -308,10 +308,10 @@ fn a_composed_layer_runs_only_when_every_one_of_its_kernels_fits() {
     let (p, seq) = on(dynamic + stat);
     assert!(p.moe_router.is_some() && p.moe_layer.is_none());
     assert_eq!(seq, vec!["moe_router".to_string(), "gemv_expert_gate_up".into(), "gemv_shared_gate_up".into(), "gemv_expert_down".into()]);
-    assert!(p.notes.iter().any(|n| n.contains("the composed MoE layer needs 9408 B of shared memory per block for gemv_shared_down, above the 9360 B")), "{:?}", p.notes);
+    assert!(p.notes.iter().any(|n| n.contains("the composed MoE layer needs 9536 B of shared memory per block for gemv_shared_down, above the 9432 B")), "{:?}", p.notes);
     assert!(p.notes[0].contains("the MoE router moe_router"), "{}", p.notes[0]);
     // Room for it: the whole composed sequence, every kernel within the limit.
-    let (p, seq) = on(9408);
+    let (p, seq) = on(9536);
     assert_eq!(p.moe_layer.as_ref().map(|l| l.path), Some(plan::MoePath::Composed));
     assert_eq!(seq, COMPOSED_SEQUENCE.to_vec());
 }
