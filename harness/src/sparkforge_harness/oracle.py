@@ -987,9 +987,9 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
         (sj / "prompts.json").write_text(json.dumps({"held_out": sets["held_out"]}) + "\n")
         if timed_doc is not None:
             try:
-                # Agents can read the fixed prompts, so no timed prefix may share a cache block with one.
-                timed_mod.check_distinct([(f"{q['ctx']}/{q['rep']}", q["prefix"]) for q in timed_doc["sequences"]],
-                                         sets["fixed"])
+                # Agents can read the fixed prompts, and an engine is run on the held-out ones before it
+                # is timed, so no timed prefix may open like either.
+                timed_mod.check_bundle(timed_doc["sequences"], sets["fixed"], sets["held_out"])
             except timed_mod.TimedError as e:
                 raise OracleError(str(e)) from e
             (sj / "timed.json").write_bytes(timed_bytes)

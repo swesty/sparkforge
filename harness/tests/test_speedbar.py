@@ -640,7 +640,7 @@ def test_timed_texts_that_cant_give_every_sequence_are_refused(env, n, length, m
 
 
 def test_a_timed_prefix_matching_the_repeated_warm_up_block_is_refused(env):
-    env.s.contexts = [16, 20]  # a prefix shorter than a 16-token cache block can't share one
+    env.s.contexts = [16, 20]
     warm = context_prompt(FIXED[0], 30)
     bad = [" ".join(map(str, warm[1:30]))] + texts(3)  # starts like the warm-up request, after the BOS
     with pytest.raises(Stop, match="warm-up"):
