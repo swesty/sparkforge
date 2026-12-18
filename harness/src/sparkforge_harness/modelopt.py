@@ -108,7 +108,7 @@ class Layout:
     tables: list = field(default_factory=list)
     files: dict = field(default_factory=dict)    # tensor -> safetensors file name
     header: dict = field(default_factory=dict)   # tensor -> {"dtype", "shape", ...}
-    activations: dict = field(default_factory=dict)  # format -> the activation quantization it declares
+    activations: dict = field(default_factory=dict)  # group -> the activation quantization it declares
 
     def consumed(self) -> set:
         """Every checkpoint tensor the quantized layers account for."""
@@ -127,7 +127,7 @@ class Layout:
             for role in lin.unapplied:
                 unapplied[role] = unapplied.get(role, 0) + 1
         declared = {"activations_declared": {
-            "by_format": self.activations, "applied": False,
+            "by_group": self.activations, "applied": False,
             "why": "the reference computes activations in bfloat16; it doesn't apply the quantization the checkpoint "
                    "declares for them"}} if self.activations else {}
         return {
@@ -374,7 +374,9 @@ def _inkling_experts(header: dict, name: str, algo: str, experts) -> Linear:
 def _inkling2_loop(ckpt: Path, cfg: dict, header: dict) -> tuple[list, list, dict]:
     """Inkling 2 Mini as Thinking Machines exports it: `hf_quant_config.json` lists every tensor
     exactly once in a group, cast (float32 or bfloat16) or quantized (the NVFP4 and the MXFP8
-    experts), and the only tensors it leaves out are the quantized experts' scales."""
+    experts), and the only tensors it leaves out are the quantized experts' scales. Its `mtp` groups
+    list the multi-token-prediction weights, which this checkpoint doesn't hold and the oracle
+    doesn't load, so only `model` groups are checked."""
     try:
         hq = json.loads((ckpt / "hf_quant_config.json").read_text())
     except (OSError, ValueError) as e:
@@ -392,26 +394,34 @@ def _inkling2_loop(ckpt: Path, cfg: dict, header: dict) -> tuple[list, list, dic
         tensors = g.get("tensors") if isinstance(g, dict) else None
         if not isinstance(tensors, list) or not tensors:
             raise ModelOptError(f"hf_quant_config.json parameter group {i} lists no tensors")
-        kind = (g.get("compute_dtype"), g.get("weight_transform"), g.get("weight_scale_format"),
-                g.get("weight_block_shape"))
+        kind = (g.get("compute_dtype"), g.get("output_dtype"), g.get("weight_transform"),
+                g.get("weight_scale_format"), g.get("weight_block_shape"))
         for name in tensors:
             if not isinstance(name, str) or name in listed:
                 raise ModelOptError(f"hf_quant_config.json lists {name!r} twice or not as a name")
             listed.add(name)
-            if kind[:2] in {(k, "cast") for k in INKLING_CAST}:
+            if kind[:3] in {(k, k, "cast") for k in INKLING_CAST}:
                 _need(header, name, f"parameter group {i}", "tensor it lists", {INKLING_CAST[kind[0]]})
-            elif kind == ("nvfp4", "nvfp4_nearest", "amax_denominator", [1, 16]):
+            elif kind == ("nvfp4", "uint8", "nvfp4_nearest", "amax_denominator", [1, 16]):
                 linears.append(_inkling_experts(header, name, "NVFP4", experts))
-            elif kind == ("mxfp8", "mxfp8_nearest", None, [32, 32]):
+            elif kind == ("mxfp8", "float8_e4m3fn", "mxfp8_nearest", None, [32, 32]):
                 linears.append(_inkling_experts(header, name, "MXFP8", experts))
             else:
                 raise ModelOptError(f"hf_quant_config.json parameter group {i} is {kind}, which the harness can't "
                                     f"read for inkling2_loop; it reads float32 and bfloat16 casts and the NVFP4 "
                                     f"(amax / denominator) and MXFP8 experts")
         if g.get("required_activation_quantization"):
-            activations[g["compute_dtype"]] = g["required_activation_quantization"]
+            activations[f"group {i} ({kind[0]}, {len(tensors)} tensors)"] = g["required_activation_quantization"]
     # transformers reads every scale it finds beside an expert weight: one hf_quant_config.json doesn't
     # account for (an `_amax` beside an MXFP8 expert) would change how that expert decodes.
+    layers = (cfg.get("text_config") or {}).get("num_hidden_layers")
+    if not isinstance(layers, int) or layers < 1:
+        raise ModelOptError(f"text_config.num_hidden_layers is {layers!r}, so the experts can't be checked")
+    # A projection missing from both the groups and the checkpoint would otherwise pass unnoticed here.
+    for name in (f"model.llm.layers.{i}.mlp.experts.w{p}_weight" for i in range(layers) for p in (13, 2)):
+        if name not in listed:
+            raise ModelOptError(f"hf_quant_config.json lists no {name.split('.')[-1]} for layer "
+                                f"{name.split('.')[3]} ({name}), so that layer's experts would load without it")
     accounted = listed | {s for lin in linears for s in lin.scales.values()}
     unlisted = sorted(set(header) - accounted)
     if unlisted:

@@ -444,7 +444,8 @@ def test_an_inkling_checkpoint_gives_exactly_the_reference_of_its_dequantized_co
         assert [(f, k) for f in rq for k in rq[f] if not torch.equal(rq[f][k], rp[f][k])] == []
     q = m["quantization"]
     assert q["quant_method"] == "modelopt" and q["layers"] == {"NVFP4": 8, "MXFP8": 4, "FP8 tables": 0}
-    assert q["activations_declared"]["by_format"] == {"nvfp4": NVFP4_ACTIVATIONS, "mxfp8": MXFP8_ACTIVATIONS}
+    assert q["activations_declared"]["by_group"] == {"group 2 (nvfp4, 8 tensors)": NVFP4_ACTIVATIONS,
+                                                     "group 3 (mxfp8, 4 tensors)": MXFP8_ACTIVATIONS}
     assert q["activations_declared"]["applied"] is False
     assert no_staging_left(tmp_path)
 
@@ -480,8 +481,10 @@ def test_an_amax_beside_an_mxfp8_expert_is_refused(inkling, tmp_path, monkeypatc
     (lambda hq: hq["model"]["parameter_groups"].append({"compute_dtype": "bfloat16", "weight_transform": "cast",
                                                         "tensors": []}), "parameter group 4 lists no tensors"),
     (lambda hq: hq["model"]["parameter_groups"][3].update(weight_block_shape=[1, 32]), "parameter group 3 is .*can't read"),
+    (lambda hq: hq["model"]["parameter_groups"][2].update(output_dtype="float8_e4m3fn"),
+     "parameter group 2 is .*can't read"),
     (lambda hq: hq.pop("model"), "no inkling2 model.parameter_groups"),
-], ids=["absent-tensor", "empty-group", "unknown-format", "no-groups"])
+], ids=["absent-tensor", "empty-group", "unknown-format", "contradictory-output-dtype", "no-groups"])
 def test_an_inkling_quant_config_the_checkpoint_does_not_match_is_refused(inkling, tmp_path, change, message):
     quant, _ = inkling
     hq = json.loads((quant / "hf_quant_config.json").read_text())
@@ -521,3 +524,31 @@ def test_transformers_own_inkling_conversion_differs_only_by_rounding_each_amax_
             assert torch.equal(own[k], value), k
     assert len(differ) == 8  # the NVFP4 experts; MXFP8 has no amax and matches
     assert [k for k in own if k not in differ and not torch.equal(own[k], copy_[k])] == []
+
+
+def test_an_expert_projection_missing_from_both_the_groups_and_the_checkpoint_is_refused(inkling, tmp_path, monkeypatch):
+    quant, _ = inkling
+    name = f"{E}.4.mlp.experts.w2_weight"
+    rewrite(quant, lambda ts: [ts.pop(k) for k in (name, f"{name}_scale")])
+    hq = json.loads((quant / "hf_quant_config.json").read_text())
+    hq["model"]["parameter_groups"][3]["tensors"].remove(name)
+    (quant / "hf_quant_config.json").write_text(json.dumps(hq))
+    loads = model_loads(monkeypatch)
+    with pytest.raises(OracleError, match=rf"refused before loading: .*\({name.replace('.', r'\.')}\)"):
+        run_oracle(quant, tmp_path / "out", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == []
+
+
+def test_two_groups_of_one_format_keep_their_own_activation_declarations(inkling):
+    quant, _ = inkling
+    hq = json.loads((quant / "hf_quant_config.json").read_text())
+    nvfp4 = hq["model"]["parameter_groups"][2]
+    second = {**nvfp4, "tensors": nvfp4["tensors"][4:],
+              "required_activation_quantization": {**NVFP4_ACTIVATIONS, "rounding": "stochastic"}}
+    nvfp4["tensors"] = nvfp4["tensors"][:4]
+    hq["model"]["parameter_groups"].append(second)
+    (quant / "hf_quant_config.json").write_text(json.dumps(hq))
+    record = modelopt.check_layout(quant, json.loads((quant / "config.json").read_text())).record()
+    assert record["activations_declared"]["by_group"] == {
+        "group 2 (nvfp4, 4 tensors)": NVFP4_ACTIVATIONS, "group 3 (mxfp8, 4 tensors)": MXFP8_ACTIVATIONS,
+        "group 4 (nvfp4, 4 tensors)": {**NVFP4_ACTIVATIONS, "rounding": "stochastic"}}
