@@ -951,8 +951,10 @@ moe_router(const bf16* __restrict__ W, const bf16* __restrict__ x, float* __rest
   pdl_entry();
   using namespace moe_router_ns;
   extern __shared__ uint4 xs[];  // H/8 vectors of 8 bf16
-  __shared__ unsigned long long keys[E];
-  __shared__ unsigned long long best[WARPS];
+  __shared__ unsigned long long keys[E];  // the top-k candidates
+  __shared__ unsigned long long gmax[(E + 31) / 32];
+  __shared__ unsigned long long thr;
+  __shared__ int ncand;
   __shared__ float red[WARPS];
   __shared__ int sel[TOPK];
   __shared__ int last;
@@ -982,28 +984,49 @@ moe_router(const bf16* __restrict__ W, const bf16* __restrict__ x, float* __rest
   if (!last) return;
   __threadfence();
   if (tid == 0) *counter = 0u;
-  for (int e = tid; e < E; e += THREADS) keys[e] = rank_key(__ldcg(logits + e), e);
-  __syncthreads();
-  // TOPK rounds of a block-wide maximum over the keys not yet taken (a taken key is set to 0).
-  for (int i = 0; i < TOPK; ++i) {
-    unsigned long long m = 0ull;
-    for (int e = tid; e < E; e += THREADS) m = keys[e] > m ? keys[e] : m;
+  // The top TOPK without serial rounds (SHA-942 E6). Each thread keeps its keys in registers;
+  // at iteration j a warp's 32 lanes hold group warp + j * WARPS of 32 consecutive keys, so one warp
+  // maximum per iteration gives that group's maximum. The TOPK-th largest group maximum T is at most
+  // the TOPK-th largest key (TOPK distinct groups have a key >= T), so every key of the top TOPK is a
+  // candidate (key >= T); at most TOPK groups hold one, so there are at most TOPK * 32 candidates.
+  // Each candidate's rank is the number of candidates above it (keys are unique), and a candidate of
+  // rank r < TOPK is the r-th selected: the same ids, in the same order, as TOPK rounds of a maximum.
+  constexpr int KPT = (E + THREADS - 1) / THREADS, G = (E + 31) / 32;
+  unsigned long long kr[KPT];
+#pragma unroll
+  for (int j = 0; j < KPT; ++j) {
+    const int e = tid + j * THREADS;
+    kr[j] = e < E ? rank_key(__ldcg(logits + e), e) : 0ull;
+    unsigned long long m = kr[j];
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
       const unsigned long long v = __shfl_xor_sync(0xffffffffu, m, o);
       m = v > m ? v : m;
     }
-    if (lane == 0) best[warp] = m;
-    __syncthreads();
-    if (tid == 0) {
-      unsigned long long b = best[0];
-      for (int w = 1; w < WARPS; ++w) b = best[w] > b ? best[w] : b;
-      const int e = (int)(0xffffffffu - (unsigned)b);
-      sel[i] = e;
-      keys[e] = 0ull;
-    }
-    __syncthreads();
+    if (lane == 0 && e < E) gmax[e >> 5] = m;
   }
+  if (tid == 0) { ncand = 0; if (G < TOPK) thr = 0ull; }
+  __syncthreads();
+  if (G >= TOPK && tid < G) {
+    const unsigned long long me = gmax[tid];
+    int r = 0;
+    for (int j = 0; j < G; ++j) r += gmax[j] > me;
+    if (r == TOPK - 1) thr = me;
+  }
+  __syncthreads();
+  const unsigned long long t = thr;
+#pragma unroll
+  for (int j = 0; j < KPT; ++j)
+    if (kr[j] != 0ull && kr[j] >= t) keys[atomicAdd(&ncand, 1)] = kr[j];
+  __syncthreads();
+  const int C = ncand;
+  for (int c = tid; c < C; c += THREADS) {
+    const unsigned long long me = keys[c];
+    int r = 0;
+    for (int j = 0; j < C; ++j) r += keys[j] > me;
+    if (r < TOPK) sel[r] = (int)(0xffffffffu - (unsigned)me);
+  }
+  __syncthreads();
   // Softmax weights relative to the largest logit (the first selected).
   const float mx = __ldcg(logits + sel[0]);
   float denom = 0.f;
