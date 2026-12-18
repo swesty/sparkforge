@@ -27,6 +27,7 @@ Identify the kernel (from the ticket, a kernel name, or the user's question) and
 |---|---|
 | `gemv_lm_head`, `gemv_gdn_in_proj`, `gemv_gdn_out_proj`, `gemv_qsa_in_proj`, `gemv_qsa_o_proj`, `gemv_shared_*`, any dense `GEMV`, `GEMV_MX8`, `GEMV_FP4` at one token | `knowledge/playbooks/gemv-m1.md` |
 | any GEMV with 2 to 5 rows (MTP verify), swap-AB or `mma.sync` small-M designs | `knowledge/playbooks/gemv-m2-5.md` |
+| NVFP4 W4A4 or MXFP8 GEMM for prefill (M of 1,024 and up; SHA-759, SHA-776), dense BF16 prefill GEMM siblings | `knowledge/playbooks/prefill-gemm.md` |
 | `moe_router`, `moe_route_topk`, `moe_mixed_gate_up`, `moe_mixed_down`, `moe_gate_up`, `moe_down`, `moe_combine` | `knowledge/playbooks/moe-grouped-gemv.md` |
 | `gdn_recurrence`, `gdn_conv1d`, `gdn_norm_and_gates`, `gdn_gated_norm`, MTP rollback of GDN state | `knowledge/playbooks/gdn-recurrence.md` |
 | `qsa_*` (indexer, score/top-k, select, attention), `attn_decode_split`, `attn_decode_combine` | `knowledge/playbooks/qsa-attention.md` |
