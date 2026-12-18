@@ -143,7 +143,7 @@ The oracle's tokenizer SHALL be built by transformers from the checkpoint's own 
 
 ### Requirement: Quantized checkpoints load through plain modules
 
-A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mxfp4`) SHALL load with that option, as BF16 plain modules. A `modelopt` checkpoint SHALL load only when its `model_type` is one whose ModelOpt layout the harness checks (`qwen4_moe`), and only if its safetensors headers show, before anything loads, that every layer its `quantized_layers` declares has its weight and every scale its format needs (NVFP4: the block, global and input scales; MXFP8: the E8M0 block scale; per-tensor FP8: every row shard and the scale; and the KV-cache scale of each key and value projection when a quantized KV cache is declared), and that no other tensor is stored in a quantized dtype or named as a scale. It SHALL then load as BF16 plain modules dequantized by the harness, except that a per-tensor FP8 embedding table SHALL stay FP8 and be dequantized row by row on lookup, which gives the same values as the dequantized BF16 table. Input and KV-cache scales SHALL NOT be applied, as a BF16 reference quantizes neither activations nor the KV cache. Every other `quant_method`, resolved as transformers resolves it, SHALL be refused before loading, naming it, including `modelopt` for a `model_type` with no layout check. So SHALL a checkpoint that declares none but stores tensors in a quantized dtype. The manifest SHALL record the `quant_method` and how the weights loaded.
+A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mxfp4`) SHALL load with that option, as BF16 plain modules. A `modelopt` checkpoint SHALL load only when its `model_type` is one whose ModelOpt layout the harness checks (`qwen4_moe` here; `inkling2_loop` in "Inkling 2 Mini's quantized experts are checked before loading"), and only if its safetensors headers show, before anything loads, that every layer its `quantized_layers` declares has its weight and every scale its format needs (NVFP4: the block, global and input scales; MXFP8: the E8M0 block scale; per-tensor FP8: every row shard and the scale; and the KV-cache scale of each key and value projection when a quantized KV cache is declared), and that no other tensor is stored in a quantized dtype or named as a scale. It SHALL then load as BF16 plain modules dequantized by the harness, except that a per-tensor FP8 embedding table SHALL stay FP8 and be dequantized row by row on lookup, which gives the same values as the dequantized BF16 table. Input and KV-cache scales SHALL NOT be applied, as a BF16 reference quantizes neither activations nor the KV cache. Every other `quant_method`, resolved as transformers resolves it, SHALL be refused before loading, naming it, including `modelopt` for a `model_type` with no layout check. So SHALL a checkpoint that declares none but stores tensors in a quantized dtype. The manifest SHALL record the `quant_method` and how the weights loaded.
 
 #### Scenario: Block FP8 checkpoint
 - **WHEN** the checkpoint's `quant_method` is `fp8`
@@ -172,6 +172,22 @@ A `quant_method` whose transformers quantizer can dequantize on load (`fp8`, `mx
 #### Scenario: Quantized weights with no declaration
 - **WHEN** the checkpoint declares no `quantization_config` but stores weights as `F8_E4M3`
 - **THEN** the run stops before the oracle loads anything, naming those tensors
+
+### Requirement: Inkling 2 Mini's quantized experts are checked before loading
+
+An `inkling2_loop` `modelopt` checkpoint SHALL load only if its safetensors headers show, before anything loads, every tensor its `hf_quant_config.json` groups list, in that group's format; each NVFP4 expert's block scale, per-expert `amax` and outer-scale denominator; each MXFP8 expert's E8M0 block scale; and no other tensor. Its experts SHALL be dequantized with the outer scale `amax / denominator` from the float32 `amax` as stored.
+
+#### Scenario: Inkling 2 Mini's checkpoint
+- **WHEN** the checkpoint is Inkling 2 Mini's (NVFP4 experts in layers 0 to 19, MXFP8 experts in 20 to 23) with every scale present
+- **THEN** the oracle publishes a reference from weights equal, bit for bit, to its BF16-dequantized values, and the manifest records `modelopt` and the activation quantization it did not apply
+
+#### Scenario: transformers' own Inkling load
+- **WHEN** transformers loads the checkpoint itself, which rounds each `amax` to bf16 before its expert conversion
+- **THEN** the reference doesn't follow it: its NVFP4 experts use the float32 `amax`, as vLLM and SGLang do, and nothing else differs
+
+#### Scenario: Inkling checkpoint missing a tensor
+- **WHEN** the checkpoint lacks an expert's weight, block scale, `amax` or denominator, lists a tensor it doesn't hold, or holds one that no group or expert accounts for (such as an `amax` beside an MXFP8 expert)
+- **THEN** the run stops before the oracle loads anything, naming the tensor
 
 ### Requirement: The oracle refuses a load that doesn't match the checkpoint
 
