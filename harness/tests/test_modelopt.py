@@ -5,6 +5,7 @@ checkpoints load through plain modules")."""
 import json
 import math
 import re
+import shutil
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,7 @@ import sparkforge_harness.oracle as oracle
 from sparkforge_harness.oracle import OracleError
 from sparkforge_harness.prompts import FIXED
 from qwen4_fixture import e2m1_value, modelopt_qwen4, rewrite, to_bf16
-from test_oracle import TEST_HELD_OUT, held_out_file, no_staging_left, run_oracle
+from test_oracle import TEST_HELD_OUT, held_out_file, no_staging_left, run_oracle, tiny_inkling
 
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
@@ -165,9 +166,9 @@ def test_an_undeclared_quantized_layer_list_is_refused(qwen4, tmp_path):
 
 
 def test_modelopt_for_an_architecture_with_no_layout_check_is_refused():
-    """Inkling 2 Mini stays refused until SHA-1023 adds its own layout check."""
-    with pytest.raises(OracleError, match=r"modelopt has no transformers quantizer.*only for qwen4_moe.*'inkling2_loop'"):
-        oracle.quantization_plan({"model_type": "inkling2_loop", "quantization_config": {"quant_method": "modelopt"}},
+    with pytest.raises(OracleError, match=r"modelopt has no transformers quantizer.*only for inkling2_loop, "
+                                          r"qwen4_moe.*'qwen3_moe'"):
+        oracle.quantization_plan({"model_type": "qwen3_moe", "quantization_config": {"quant_method": "modelopt"}},
                                  transformers)
 
 
@@ -338,3 +339,185 @@ def test_the_dequantized_copy_size_estimate_is_close(qwen4, tmp_path):
     assert math.isclose(written, modelopt.output_bytes(layout), rel_tol=0.05)
     assert "quantization_config" not in json.loads((dest / "config.json").read_text())
     oracle.check_unquantized_storage(dest)
+
+
+# --- Inkling 2 Mini ---------------------------------------------------------------------------------
+
+E = "model.llm.layers"
+NVFP4_ACTIVATIONS = {"amax_type": "per_token", "block_size": 16, "format": "nvfp4_e2m1", "rounding": "nearest",
+                     "scale_dtype": "float8_e4m3fn", "scale_selection_rule": "fouroversix_mae"}
+MXFP8_ACTIVATIONS = {"block_size": 32, "format": "mxfp8_e4m3", "rounding": "nearest", "scale_dtype": "ue8m0"}
+
+
+def modelopt_inkling(tmp_path: Path) -> tuple[Path, Path]:
+    """A tiny Inkling 2 Loop in Inkling 2 Mini's layout (revision 5703cc20), and a plain BF16 copy
+    holding its expected dequantized values, computed here in float64 and rounded once to float32,
+    then to bfloat16. Layers 0-3 have NVFP4 experts (codes, an E4M3 scale per 16, an outer scale
+    amax / denominator per expert) and layers 4-5 MXFP8 experts (E4M3, an E8M0 exponent per 32). Every
+    other tensor is listed, by dtype, in a float32 or bfloat16 group of `hf_quant_config.json`, and
+    the router biases are float32 as in the real checkpoint. Scales sit in their own file."""
+    from safetensors.torch import load_file, save_file
+    src = tiny_inkling(tmp_path)
+    g = torch.Generator().manual_seed(4321)
+    lut = torch.tensor([e2m1_value(c) for c in range(16)], dtype=torch.float64)
+    weights, scales, expected = {}, {}, {}
+    groups = {"float32": [], "bfloat16": [], "nvfp4": [], "mxfp8": []}
+    for name, t in sorted(load_file(str(src / "model.safetensors")).items()):
+        m = re.fullmatch(r"model\.llm\.layers\.(\d+)\.mlp\.experts\.w(13|2)_weight", name)
+        if m and int(m.group(1)) < 4:
+            e, rows, cols = t.shape
+            codes = torch.randint(0, 16, (e, rows, cols), generator=g, dtype=torch.uint8)
+            block = (0.5 + 1.5 * torch.rand((e, rows, cols // 16), generator=g)).to(torch.float8_e4m3fn)
+            amax = 1 + torch.rand(e, generator=g, dtype=torch.float32)
+            denominator = torch.tensor([6.0 * 448], dtype=torch.float32)
+            weights[name] = codes[..., 0::2] | (codes[..., 1::2] << 4)
+            scales |= {f"{name}_scale": block, f"{name}_amax": amax, f"{name}_outer_scale_denominator": denominator}
+            outer = (amax.double() / denominator.double()).to(torch.float32).double()  # rounded once to float32
+            value = lut[codes.long()] * block.double().repeat_interleave(16, -1) * outer[:, None, None]
+            expected[name] = to_bf16(value)
+            groups["nvfp4"].append(name)
+        elif m:
+            e, rows, cols = t.shape
+            values = (torch.randn((e, rows, cols), generator=g) * 1.5).to(torch.float8_e4m3fn)
+            exps = torch.randint(121, 124, (e, rows, cols // 32), generator=g, dtype=torch.uint8)
+            weights[name], scales[f"{name}_scale"] = values, exps
+            expected[name] = to_bf16(values.double() * torch.pow(2.0, exps.double() - 127).repeat_interleave(32, -1))
+            groups["mxfp8"].append(name)
+        else:
+            t = t.float() if name.endswith(".mlp.gate.bias") else t
+            weights[name] = expected[name] = t
+            groups["float32" if t.dtype == torch.float32 else "bfloat16"].append(name)
+    cast = lambda d: {"compute_dtype": d, "output_dtype": d, "required_activation_quantization": None,  # noqa: E731
+                      "tensors": groups[d], "weight_block_shape": [], "weight_transform": "cast"}
+    hq = {"quant_method": "inkling2", "mtp": {"parameter_groups": []}, "model": {"parameter_groups": [
+        cast("float32"), cast("bfloat16"),
+        {"compute_dtype": "nvfp4", "output_dtype": "uint8", "required_activation_quantization": NVFP4_ACTIVATIONS,
+         "tensors": groups["nvfp4"], "weight_block_shape": [1, 16], "weight_scale_format": "amax_denominator",
+         "weight_transform": "nvfp4_nearest"},
+        {"compute_dtype": "mxfp8", "output_dtype": "float8_e4m3fn", "required_activation_quantization": MXFP8_ACTIVATIONS,
+         "tensors": groups["mxfp8"], "weight_block_shape": [32, 32], "weight_transform": "mxfp8_nearest"}]}}
+    cfg = json.loads((src / "config.json").read_text())
+    quant, plain = tmp_path / "inkling-modelopt", tmp_path / "inkling-plain"
+    for d, files in ((quant, {"model-00001-of-00002.safetensors": weights, "model-00002-of-00002.safetensors": scales}),
+                     (plain, {"model.safetensors": expected})):
+        d.mkdir()
+        for f in src.iterdir():
+            if f.name not in ("model.safetensors", "config.json"):
+                shutil.copy(f, d / f.name)
+        for fname, ts in files.items():
+            save_file({k: v.contiguous() for k, v in ts.items()}, str(d / fname), metadata={"format": "pt"})
+    (quant / "config.json").write_text(json.dumps({**cfg, "quantization_config": {"quant_method": "modelopt",
+                                                                                  "quant_algo": "NVFP4"}}))
+    (quant / "hf_quant_config.json").write_text(json.dumps(hq))
+    (quant / "model.safetensors.index.json").write_text(json.dumps(
+        {"metadata": {}, "weight_map": {k: f for f, ts in files_of(quant).items() for k in ts}}))
+    (plain / "config.json").write_text(json.dumps(cfg))
+    return quant, plain
+
+
+def files_of(d: Path) -> dict:
+    from safetensors import safe_open
+    out = {}
+    for f in sorted(d.glob("*.safetensors")):
+        with safe_open(str(f), framework="pt") as h:
+            out[f.name] = list(h.keys())
+    return out
+
+
+@pytest.fixture
+def inkling(tmp_path):
+    return modelopt_inkling(tmp_path)
+
+
+def test_an_inkling_checkpoint_gives_exactly_the_reference_of_its_dequantized_copy(inkling, tmp_path, monkeypatch):
+    quant, plain = inkling
+    loads = model_loads(monkeypatch)
+    held = held_out_file(tmp_path)
+    m = run_oracle(quant, tmp_path / "q-out", tmp_path / "q-judge", held, max_tokens=16)
+    run_oracle(plain, tmp_path / "p-out", tmp_path / "p-judge", held, max_tokens=16)
+    q_state, p_state = (x.state_dict() for x in loads[:2])
+    assert set(q_state) == set(p_state)
+    assert [k for k in q_state if not torch.equal(q_state[k], p_state[k])] == []
+    for out_q, out_p in (("q-out", "p-out"), ("q-judge", "p-judge")):
+        rq, rp = references(tmp_path / out_q), references(tmp_path / out_p)
+        assert rq.keys() == rp.keys() and rq
+        assert [(f, k) for f in rq for k in rq[f] if not torch.equal(rq[f][k], rp[f][k])] == []
+    q = m["quantization"]
+    assert q["quant_method"] == "modelopt" and q["layers"] == {"NVFP4": 8, "MXFP8": 4, "FP8 tables": 0}
+    assert q["activations_declared"]["by_format"] == {"nvfp4": NVFP4_ACTIVATIONS, "mxfp8": MXFP8_ACTIVATIONS}
+    assert q["activations_declared"]["applied"] is False
+    assert no_staging_left(tmp_path)
+
+
+@pytest.mark.parametrize("tensor", [
+    f"{E}.0.mlp.experts.w13_weight_scale", f"{E}.1.mlp.experts.w2_weight_amax",
+    f"{E}.3.mlp.experts.w13_weight_outer_scale_denominator", f"{E}.5.mlp.experts.w2_weight_scale",
+    f"{E}.4.mlp.experts.w13_weight", f"{E}.2.mlp.experts.w2_weight", f"{E}.0.mlp.gate.bias",
+], ids=["nvfp4-block", "nvfp4-amax", "nvfp4-denominator", "mxfp8-scale", "mxfp8-weight", "nvfp4-weight", "cast"])
+def test_a_missing_inkling_tensor_is_refused_before_loading_naming_it(inkling, tmp_path, monkeypatch, tensor):
+    quant, _ = inkling
+    rewrite(quant, lambda ts: ts.pop(tensor))
+    loads = model_loads(monkeypatch)
+    with pytest.raises(OracleError, match=rf"refused before loading: .* \({tensor.replace('.', r'\.')}\)"):
+        run_oracle(quant, tmp_path / "out", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == [] and not (tmp_path / "out").exists() and no_staging_left(tmp_path)
+
+
+def test_an_amax_beside_an_mxfp8_expert_is_refused(inkling, tmp_path, monkeypatch):
+    """transformers would decode that expert's FP8 values as NVFP4 codes."""
+    quant, _ = inkling
+    name = f"{E}.4.mlp.experts.w13_weight_amax"
+    rewrite(quant, lambda ts: ts.update({name: torch.ones(4)}))
+    loads = model_loads(monkeypatch)
+    with pytest.raises(OracleError, match=rf"neither hf_quant_config\.json nor a quantized expert accounts for: {name}"):
+        run_oracle(quant, tmp_path / "out", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+    assert loads == []
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda hq: hq["model"]["parameter_groups"][1]["tensors"].append("model.llm.not_there.weight"),
+     r"\(model\.llm\.not_there\.weight\)"),
+    (lambda hq: hq["model"]["parameter_groups"].append({"compute_dtype": "bfloat16", "weight_transform": "cast",
+                                                        "tensors": []}), "parameter group 4 lists no tensors"),
+    (lambda hq: hq["model"]["parameter_groups"][3].update(weight_block_shape=[1, 32]), "parameter group 3 is .*can't read"),
+    (lambda hq: hq.pop("model"), "no inkling2 model.parameter_groups"),
+], ids=["absent-tensor", "empty-group", "unknown-format", "no-groups"])
+def test_an_inkling_quant_config_the_checkpoint_does_not_match_is_refused(inkling, tmp_path, change, message):
+    quant, _ = inkling
+    hq = json.loads((quant / "hf_quant_config.json").read_text())
+    change(hq)
+    (quant / "hf_quant_config.json").write_text(json.dumps(hq))
+    with pytest.raises(OracleError, match=rf"refused before loading: .*{message}"):
+        run_oracle(quant, tmp_path / "out", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
+
+
+def test_transformers_own_inkling_conversion_differs_only_by_rounding_each_amax_to_bf16(inkling):
+    """transformers 5.26.0 casts every checkpoint tensor to the model's dtype before its Inkling expert
+    conversion runs, so the float32 per-expert amax reaches it rounded to bfloat16. Otherwise it
+    computes what the harness's copy holds: with that rounding applied to the expected values, the two
+    agree bit for bit. The reference keeps the float32 amax, as the checkpoint stores it and vLLM and
+    SGLang use it."""
+    from safetensors.torch import load_file
+    quant, plain = inkling
+    own = transformers.Inkling2LoopForConditionalGeneration.from_pretrained(quant, dtype=torch.bfloat16).state_dict()
+    copy_ = transformers.Inkling2LoopForConditionalGeneration.from_pretrained(plain, dtype=torch.bfloat16).state_dict()
+    ts = {k: v for f in sorted(quant.glob("*.safetensors")) for k, v in load_file(str(f)).items()}
+    lut = torch.tensor([e2m1_value(c) for c in range(16)], dtype=torch.float64)
+    differ = []
+    for layer in range(6):
+        for src, dst in (("w13", "gate_up_proj"), ("w2", "down_proj")):
+            n, k = f"{E}.{layer}.mlp.experts.{src}_weight", f"model.language_model.layers.{layer}.mlp.experts.{dst}"
+            if not torch.equal(own[k], copy_[k]):
+                differ.append(k)
+            if f"{n}_amax" not in ts:
+                continue
+            packed = ts[n]
+            codes = torch.stack([packed & 0x0F, packed >> 4], dim=-1).flatten(-2).long()
+            outer = (ts[f"{n}_amax"].bfloat16().double() / ts[f"{n}_outer_scale_denominator"].double()
+                     ).to(torch.float32).double()
+            value = to_bf16(lut[codes] * ts[f"{n}_scale"].double().repeat_interleave(16, -1) * outer[:, None, None])
+            if src == "w13":  # transformers' Interleave(dim=1): the even rows, then the odd ones
+                value = torch.cat([value[:, 0::2], value[:, 1::2]], dim=1)
+            assert torch.equal(own[k], value), k
+    assert len(differ) == 8  # the NVFP4 experts; MXFP8 has no amax and matches
+    assert [k for k in own if k not in differ and not torch.equal(own[k], copy_[k])] == []
