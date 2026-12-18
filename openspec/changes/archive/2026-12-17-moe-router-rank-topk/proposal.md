@@ -14,7 +14,8 @@ weights and greedy output.
   r-th selected: the same ids in the same order as k rounds of a maximum.
 - The router's static shared memory changes: the per-warp maxima (`best[WARPS]`, 8 bytes each) go, and the group
   maxima (8 bytes per 32 experts), the threshold (8 bytes) and a candidate count (4 bytes) come in. The planner's
-  per-block check and its scenarios follow.
+  per-block check and its scenarios follow, and it rounds the static part up to 16 bytes rather than 8, since the
+  staged x (a `uint4` array) starts on a 16-byte boundary after it.
 
 ## Capabilities
 
