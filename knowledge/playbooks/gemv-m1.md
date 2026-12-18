@@ -85,14 +85,15 @@ What to take from it:
   NVFP4 are about 55% of the MXFP8 bytes (23.6 MB against 43.3 MB), which is the 101.7 against 188.3 µs.
 - **M = 8 costs little for the best backend.** From M = 1 to 8 the best time grows by at most 2.2% on seven of the
   eight cells and by 9.6% on MXFP8 `gu` (16.0 to 17.5 µs). There was no M = 2..5 point.
-- **`backend="auto"` is not the bar.** On SM121 `auto` runs cuDNN for every NVFP4 shape and b12x for every MXFP8
-  shape; it is 1.3–2.1× the best NVFP4 time on `ba`, `down`, `gu` and `out` at M ≤ 8
+- **`backend="auto"` is not the bar.** On SM121 `auto` runs cuDNN for NVFP4 and b12x for MXFP8 (`ba` has no MXFP8
+  backend); it is 1.3–2.1× the best NVFP4 time on `ba`, `down`, `gu` and `out` at M ≤ 8
   (probes:SHA-1261-flashinfer-3170/results/policy-cold-fi-077.txt, measured).
 
 Caveats that apply to every row:
 
 - **Different inputs.** FlashInfer's `mm_fp4` and `mm_mxfp8` take FP4 and FP8 activations that were quantised before
-  timing; sparkforge's GEMVs take BF16 activations. At M = 1 the activation is 2.5 KB (FP8) against 5.1 KB (BF16), so
+  timing; sparkforge's GEMVs take BF16 activations. At M = 1 the activation is K bytes in FP8 against 2 × K in BF16, block scales not counted: 2,560
+  against 5,120 bytes at K = 2,560, 6,144 against 12,288 at K = 6,144 and 640 against 1,280 at K = 640, so
   the bytes barely differ, but FlashInfer's time excludes the quantisation step.
 - **One launch per shape.** FlashInfer's rows are a single GEMM with no fused epilogue; `gemv_gdn_in_proj` also runs the
   conv1d epilogue and covers `ba`.
@@ -207,13 +208,14 @@ copy.
   `mm_mxfp8(backend="b12x")`, at N = 16,384 and 16,480, K = 2,560, M = 1, counting weight plus scale bytes, three repeats
   each. The result is r, the bandwidth ratio sparkforge ÷ b12x (GB/s counting weight plus scale bytes; above 1 means
   sparkforge is faster), within each method, with a tolerance of ±5% (chosen to span the 244–256 GB/s spread of
-  sparkforge's own sessions, not derived). When both methods and all three repeats agree: r between 0.95 and 1.05 (for
-  example 1.00) means the gap was the benches and there is nothing to learn from b12x on this shape; r above 1.05 (for
+  sparkforge's own sessions, not derived). It decides which kernel is faster under a shared method in this session and
+  does not say why the earlier numbers differed. When both methods and all three repeats agree: r above 1.05 (for
   example 1.10) means sparkforge is ahead and the comparison moves to `shared_down` (181 against 193 GB/s), the one shape
-  where FlashInfer is ahead; r below 0.95 (for example 0.90) means b12x is faster under the same method, and the next
-  step is to capture b12x's kernel for this shape under Nsight Compute (tile, CTAs per SM, registers, memory
+  where FlashInfer is ahead; r between 0.95 and 1.05 (for example 1.00) means the two are level, so b12x has no gap on
+  this shape for sparkforge to close; r below 0.95 (for example 0.90) means b12x is faster under the same method, and the
+  next step is to capture b12x's kernel for this shape under Nsight Compute (tile, CTAs per SM, registers, memory
   instructions) before looking at `shared_down`. If the two methods disagree, or a repeat moves r across 0.95 or 1.05,
-  the method is part of the gap and the question stays open until the repeats agree. No absolute GB/s figure decides it.
+  the method matters and the question stays open until the repeats agree.
 - **Is the N = 2,560 gap the wave tail?** Decision experiment (SHA-943): pick split-K and rows per CTA so the grid is a
   whole number of waves (48 SMs × resident CTAs), or persistent CTAs, and measure the grid change before PDL.
 - **Why do `verify --bench`, a cold Nsight Compute launch and the graph disagree?** `gemv_qsa_in_proj` reads 147.8 µs
