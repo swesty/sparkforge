@@ -514,6 +514,13 @@ fn a_timed_prefix_that_opens_like_earlier_input_is_refused() {
     // The warm-up goes to the same process, so it may share nothing.
     let e = error("warm-up", &two, &[8], 2, &[BOS, 1, 2], &FIXED, &HELD_OUT).unwrap_err();
     assert!(e.contains("shares its first 1 tokens with the warm-up prefill") && e.contains("at most 0"), "{e}");
+    // Nor may a prefix open like a warm-up this run did not pick: any fixed prompt after its first
+    // token is one, and the oracle refuses the same bundle.
+    let unpicked = [(1, vec![9, 7, 6, 5, 4, 3, 2, 1]), (2, b.clone())];
+    let dir = bundle_of("opening-unpicked", &unpicked, &[HELD_OUT.to_vec()]);
+    let e = format!("{:#}", read_as(&dir, "opening-unpicked", &[8], 2, &WARMUP, &[FIXED.to_vec(), vec![BOS, 9, 8]]).unwrap_err());
+    assert!(e.contains("context 8 repeat 1 shares its first 1 tokens with fixed prompt 1 after its first token") && e.contains("at most 0"), "{e}");
+    assert!(read_as(&dir, "opening-unpicked", &[8], 2, &WARMUP, &[FIXED.to_vec(), vec![BOS, 8, 9]]).is_ok());
     // One prefix under two contexts' worth of tokens is still one prefix (two one-token prefixes).
     let e = error("same", &[(1, vec![BOS]), (2, vec![BOS])], &[1], 2, &WARMUP, &FIXED, &HELD_OUT).unwrap_err();
     assert!(e.contains("has the same prefix as"), "{e}");

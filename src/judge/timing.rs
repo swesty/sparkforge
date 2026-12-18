@@ -290,6 +290,9 @@ impl Timed {
         let mut before: Vec<(String, &[u32], usize)> = vec![("the warm-up prefill".into(), expect.warmup, 0)];
         before.extend(fixed_prompts.iter().enumerate().map(|(n, p)| (format!("fixed prompt {n}"), p.as_slice(), SHARED_OPENING)));
         before.extend(held_out.iter().enumerate().map(|(n, p)| (format!("held-out correctness prompt {n}"), p.as_slice(), SHARED_OPENING)));
+        // Every fixed prompt after its first token, as the oracle checks: whichever one a run
+        // warms up with, no timed prefix opens like it.
+        before.extend(fixed_prompts.iter().enumerate().filter(|(_, p)| p.len() > 1).map(|(n, p)| (format!("fixed prompt {n} after its first token (a warm-up)"), &p[1..], 0)));
         check_openings(&sequences, &before)?;
         // The oracle checks the timed prefixes against every fixed prompt without its first token,
         // so a warm-up taken from there is one the bundle was written for.
