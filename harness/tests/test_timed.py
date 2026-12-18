@@ -36,21 +36,38 @@ def test_a_plan_cuts_one_sequence_per_context_and_repeat_in_file_order():
         timed.plan(Tok(), texts(2, length=5), [8], 2, 3, [])
 
 
-def test_prefixes_sharing_a_cache_block_are_refused():
-    same = " ".join(str(j) for j in range(5, 20))  # with the BOS, the same first 16 tokens
+def test_a_prefix_that_opens_like_earlier_input_is_refused():
     tail = lambda k: " ".join(str(k * 100 + j) for j in range(20))  # noqa: E731
-    with pytest.raises(timed.TimedError, match="share their first 16"):
-        timed.plan(Tok(), [same + " " + tail(7), same + " " + tail(8)], [20], 2, 3, [])
-    with pytest.raises(timed.TimedError, match="fixed prompt or warm-up request 0"):
+    # Every text gets the same BOS: one shared token is no opening.
+    timed.plan(Tok(), [tail(7), tail(8)], [8], 2, 3, [[1, 9, 9]])
+    # The same first word after it is.
+    with pytest.raises(timed.TimedError, match="8/1 shares its first 2 tokens with timed sequence 8/2"):
+        timed.plan(Tok(), ["5 " + tail(7), "5 " + tail(8)], [8], 2, 3, [])
+    with pytest.raises(timed.TimedError, match="shares its first 16 tokens with fixed prompt or warm-up request 0"):
+        same = " ".join(str(j) for j in range(5, 20))
         timed.plan(Tok(), [same + " " + tail(7)], [20], 1, 3, [[1] + list(range(5, 20))])
-    timed.plan(Tok(), [" ".join(["5"] * 14) + " " + tail(7), " ".join(["5"] * 14) + " " + tail(8)], [20], 2, 3, [])
+    # A prefix that runs on into another sequence's timed steps: [1, 2, 3] is the head of
+    # [1, 2] + [3, 4, 5], though the two prefixes differ.
+    short, long = ("4/1", [1, 2], [3, 4, 5]), ("5/1", [1, 2, 3], [9, 9, 9])
+    with pytest.raises(timed.TimedError, match="4/1 shares its first 2 tokens with timed sequence 5/1"):
+        timed.check_distinct([short, long], [])
+    with pytest.raises(timed.TimedError, match="5/1 shares its first 3 tokens with timed sequence 4/1"):
+        timed.check_distinct([long, short], [])
+    # The fixed prompts and the held-out correctness prompts of the bundle the sequences go into.
+    seqs = [timed.sequence(3, 1, [1, 2, 3], [4, 5]), timed.sequence(3, 2, [1, 7, 8], [4, 5])]
+    timed.check_bundle(seqs, [[1, 5, 5]], [[1, 6, 6]])
+    with pytest.raises(timed.TimedError, match="3/2 shares its first 2 tokens with fixed prompt 1"):
+        timed.check_bundle(seqs, [[1, 5, 5], [1, 7, 5]], [[1, 6, 6]])
+    with pytest.raises(timed.TimedError, match="3/1 shares its first 3 tokens with held-out correctness prompt 0") as e:
+        timed.check_bundle(seqs, [[1, 5, 5]], [[1, 2, 3, 4]])
+    assert "[" not in str(e.value)  # a refusal names sequences and counts, never a token
 
 
 def test_identical_short_prefixes_are_refused_and_distinct_ones_pass():
     # Texts whose first token is the same BOS give the same one-token prefix at context 1.
     with pytest.raises(timed.TimedError, match="are the same 1 token"):
         timed.plan(Tok(), texts(3), [1], 3, 3, [])
-    timed.check_distinct([("a", [1, 2]), ("b", [1, 3]), ("c", [2])], [[1, 2, 3]])
+    timed.check_distinct([("a", [1, 2], [9]), ("b", [1, 3], [9]), ("c", [2], [9])], [("fixed prompt 0", [1, 4, 3])])
 
 
 def test_a_timed_json_is_validated_field_by_field():
@@ -67,6 +84,15 @@ def test_a_timed_json_is_validated_field_by_field():
             timed.validate(doc([bad], 2))
     with pytest.raises(timed.TimedError, match="appears twice"):
         timed.validate(doc([s, {**s, "prefix": [9, 9, 9, 9]}], 2))
+    # Every context has the same repeats, with none missing; and the sequences don't open alike.
+    at = lambda ctx, rep, first: timed.sequence(ctx, rep, [1] + [first + k for k in range(ctx - 1)], [5, 6, 7])  # noqa: E731
+    full = [at(4, 1, 10), at(4, 2, 20), at(4, 3, 30), at(6, 1, 40), at(6, 2, 50), at(6, 3, 60)]
+    assert timed.validate(doc(full, 2))
+    for drop, match in ((1, "context 4 has repeats \\[1, 3\\], not 1 to 3"), (5, "context 6 has repeats \\[1, 2\\], not 1 to 3")):
+        with pytest.raises(timed.TimedError, match=match):
+            timed.validate(doc(full[:drop] + full[drop + 1:], 2))
+    with pytest.raises(timed.TimedError, match="4/1 shares its first 2 tokens with timed sequence 4/2"):
+        timed.validate(doc([at(4, 1, 10), timed.sequence(4, 2, [1, 10, 99, 98], [5, 6, 7])], 2))
 
 
 def sealed(tmp_path: Path, summary: bool = True) -> Path:

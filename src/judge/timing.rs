@@ -23,6 +23,14 @@
 //! trip for each of the [`Timed::requests`] requests. Nothing an engine says about its own speed is
 //! read: an answer with any field the protocol doesn't have is refused.
 //!
+//! **What a timed prefix may open with.** An engine that kept its work on tokens it had already
+//! seen could skip that much of a timed prefill, in memory within a process or on disk across the
+//! launches of one attempt. So before any engine starts, [`Timed::read`] refuses a prefix that
+//! shares more than [`SHARED_OPENING`] leading tokens with a fixed prompt, a held-out correctness
+//! prompt or another timed sequence (its prefix, consumed tokens and last token together), and any
+//! at all with the warm-up. It also refuses a bundle that is not exactly the run's configured
+//! repeats at each bench context ([`Expected`]).
+//!
 //! **What an engine can know, and when.** A request holds only tokens of positions whose top-1 the
 //! engine has already answered: the prefill holds the prefix, each decode the token at the position
 //! the answer before it predicted, and the score the token at the last predicted position. Each
@@ -130,12 +138,71 @@ fn prefill_line(tokens: &[u32], id: &str) -> String {
     format!("{{\"prefill\":[{}],\"id\":\"{id}\"}}\n", tokens.join(","))
 }
 
-/// The timed sequences of one oracle run, ordered by context and repeat.
+impl Sequence {
+    /// Every token of the sequence in order: the prefix, each consumed token, the last token.
+    fn tokens(&self) -> impl Iterator<Item = u32> + '_ {
+        self.prefix.iter().chain(&self.consumed).copied().chain([self.last])
+    }
+}
+
+/// The most leading tokens a timed prefix may have in common with anything an engine or an agent
+/// saw before it: one, the beginning-of-sequence token a tokenizer puts first. An engine that kept
+/// its work on a shared opening could skip that much of a timed prefill.
+pub const SHARED_OPENING: usize = 1;
+
+/// What the run's configuration says the timed sequences are, and what was visible before them.
+pub struct Expected<'a> {
+    /// The run's bench contexts.
+    pub contexts: &'a BTreeSet<usize>,
+    /// The configured repeats at each context: the sequences are repeats 1 to `reps` of each.
+    pub reps: usize,
+    /// The untimed warm-up prefill every engine is sent before a timed prefix ([`Config::warmup`]).
+    pub warmup: &'a [u32],
+    /// The agent-readable bundle of the same oracle run, for its fixed prompts.
+    pub fixed: &'a Bundle,
+}
+
+/// The timed sequences of one oracle run, ordered by context and repeat. Only [`Timed::read`]
+/// makes one, after checking it against an [`Expected`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Timed {
     /// Timed steps per sequence.
     pub steps: usize,
     pub sequences: Vec<Sequence>,
+    /// The warm-up prefill the sequences' openings were checked against. Private, so no caller
+    /// can build a `Timed` that was not read.
+    warmup: Vec<u32>,
+}
+
+fn shared_opening(a: impl Iterator<Item = u32>, b: impl Iterator<Item = u32>) -> usize {
+    a.zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Refuses a timed prefix that opens like something seen before it. `seen` is every token list an
+/// engine or agent has met by then that is not a timed sequence, with the name the error gives it
+/// and how many leading tokens it may share. A timed sequence is compared with every other one in
+/// full (prefix, consumed tokens, last token), so a prefix that continues into another sequence's
+/// timed steps is refused like one that shares its prefix. The errors name sequences and counts,
+/// never a token.
+fn check_openings(sequences: &[Sequence], seen: &[(String, &[u32], usize)]) -> Result<()> {
+    let name = |s: &Sequence| format!("context {} repeat {}", s.ctx, s.rep);
+    for (i, s) in sequences.iter().enumerate() {
+        for (what, tokens, allowed) in seen {
+            let n = shared_opening(s.prefix.iter().copied(), tokens.iter().copied());
+            ensure!(n <= *allowed, "the timed prefix of {} shares its first {n} tokens with {what}, which is seen before it; at most {allowed} may be shared, so work on them could be done before the clock starts", name(s));
+        }
+        for (j, t) in sequences.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            // One prefix under two repeats would show an engine the same sequence twice, however
+            // short it is (two one-token prefixes share no more than the token allowed).
+            ensure!(s.prefix != t.prefix, "{} has the same prefix as {}, so it is no separate repeat", name(s), name(t));
+            let n = shared_opening(s.prefix.iter().copied(), t.tokens());
+            ensure!(n <= SHARED_OPENING, "the timed prefix of {} shares its first {n} tokens with the sequence of {}; at most {SHARED_OPENING} may be shared, so an engine that keeps its work from one could reuse it in the other", name(s), name(t));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -157,22 +224,31 @@ struct WireSequence {
 
 impl Timed {
     /// Reads `timed.json` and each sequence's reference from the oracle's judge-only bundle (the
-    /// held-out one), every file checked against the bundle's manifest first.
-    pub fn read(judge: &Bundle) -> Result<Timed> {
+    /// held-out one), every file checked against the bundle's manifest first. No engine has been
+    /// started yet, and none is unless all of this holds:
+    ///
+    /// - the sequences are exactly repeats 1 to `expect.reps` of each of `expect.contexts`;
+    /// - no timed prefix shares more than [`SHARED_OPENING`] leading tokens with a fixed prompt, a
+    ///   held-out correctness prompt or another timed sequence, and none with the warm-up, which
+    ///   goes to the same process.
+    pub fn read(judge: &Bundle, expect: &Expected) -> Result<Timed> {
         ensure!(judge.set == "held_out", "the timed sequences are in the held-out bundle, not the {} one", judge.set);
+        let fixed = expect.fixed;
+        ensure!(fixed.set == "fixed", "the fixed prompts are in the fixed bundle, not the {} one", fixed.set);
+        ensure!(fixed.run == judge.run, "{} (run {}) and {} (run {}) come from different oracle runs; rerun the oracle", fixed.dir.display(), fixed.run, judge.dir.display(), judge.run);
+        ensure!(!expect.warmup.is_empty(), "the warm-up prefill has no token");
+        ensure!(!expect.contexts.is_empty() && expect.reps >= 1, "the run configures no bench context or no repeat");
         let w: WireTimed = serde_json::from_slice(&judge.read("timed.json")?).context("timed.json is not a timed-sequence file")?;
         ensure!(w.format == TIMED_FORMAT, "timed.json has format {:?}, the judge reads {TIMED_FORMAT:?}", w.format);
         ensure!(w.steps >= 1, "timed.json has no timed step");
         ensure!(!w.sequences.is_empty(), "timed.json has no sequence");
-        let (mut seen, mut prefixes) = (BTreeSet::new(), BTreeSet::new());
+        let mut seen = BTreeSet::new();
         let mut sequences = Vec::with_capacity(w.sequences.len());
         for s in w.sequences {
             let name = format!("context {} repeat {}", s.ctx, s.rep);
             ensure!(s.ctx >= 1 && s.rep >= 1, "timed.json: {name} is not a positive context and repeat");
             ensure!(seen.insert((s.ctx, s.rep)), "timed.json: {name} appears twice");
             ensure!(s.prefix.len() == s.ctx, "timed.json: {name} has a prefix of {} tokens", s.prefix.len());
-            // One prefix under two repeats would show an engine the same sequence twice.
-            ensure!(prefixes.insert(s.prefix.clone()), "timed.json: {name} has the same prefix as an earlier sequence, so it is no separate repeat");
             ensure!(s.consumed.len() == w.steps, "timed.json: {name} consumes {} tokens, not the {} timed steps", s.consumed.len(), w.steps);
             ensure!(s.positions.iter().copied().eq(s.ctx..s.ctx + w.steps), "timed.json: {name}'s positions don't run from {} to {}", s.ctx, s.ctx + w.steps - 1);
             let rel = format!("timed/{}-{}.safetensors", s.ctx, s.rep);
@@ -181,13 +257,36 @@ impl Timed {
             sequences.push(seq);
         }
         sequences.sort_by_key(|s| (s.ctx, s.rep));
-        Ok(Timed { steps: w.steps, sequences })
+        // The file's own list decides nothing: a bundle that leaves a repeat out would time one
+        // context on fewer sequences than another, with every digest still matching.
+        let want: BTreeSet<(usize, usize)> = expect.contexts.iter().flat_map(|&ctx| (1..=expect.reps).map(move |rep| (ctx, rep))).collect();
+        let missing: Vec<String> = want.difference(&seen).map(|(c, r)| format!("context {c} repeat {r}")).collect();
+        let extra: Vec<String> = seen.difference(&want).map(|(c, r)| format!("context {c} repeat {r}")).collect();
+        ensure!(
+            missing.is_empty() && extra.is_empty(),
+            "timed.json is not the run's {} repeat(s) at each of contexts {:?}: missing [{}], not configured [{}]",
+            expect.reps,
+            expect.contexts,
+            missing.join(", "),
+            extra.join(", ")
+        );
+        let (fixed_prompts, held_out) = (fixed.prompts()?, judge.prompts()?);
+        let mut before: Vec<(String, &[u32], usize)> = vec![("the warm-up prefill".into(), expect.warmup, 0)];
+        before.extend(fixed_prompts.iter().enumerate().map(|(n, p)| (format!("fixed prompt {n}"), p.as_slice(), SHARED_OPENING)));
+        before.extend(held_out.iter().enumerate().map(|(n, p)| (format!("held-out correctness prompt {n}"), p.as_slice(), SHARED_OPENING)));
+        check_openings(&sequences, &before)?;
+        Ok(Timed { steps: w.steps, sequences, warmup: expect.warmup.to_vec() })
     }
 
     /// Requests inside one sequence's timed interval: the prefill, each timed step, and the score
     /// that closes the last position.
     pub fn requests(&self) -> usize {
         self.steps + 2
+    }
+
+    /// The warm-up prefill the sequences were read against, the only one a session may send.
+    pub fn warmup(&self) -> &[u32] {
+        &self.warmup
     }
 
     /// The bench contexts the sequences cover.
@@ -722,6 +821,12 @@ fn timings(timed: &Timed, sequences: Vec<SequenceTiming>, limits: &Limits) -> Re
     Ok(Timings { sequences, metrics, verdict })
 }
 
+/// The sequences' openings were checked against one warm-up; an engine is sent no other.
+fn checked_warmup(timed: &Timed, cfg: &Config) -> Result<()> {
+    ensure!(cfg.warmup == timed.warmup, "the warm-up prefill is not the one the timed sequences were read against, so their openings are unchecked against it");
+    Ok(())
+}
+
 /// What timing a candidate gave.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Candidate {
@@ -778,6 +883,7 @@ impl std::error::Error for EngineBroke {}
 /// each engine gets each sequence once, on a fresh process, the two taking turns and the first
 /// turn alternating. Stops at the first sequence the candidate breaks on.
 pub fn time_attempt(timed: &Timed, limits: &Limits, cfg: &Config, candidate: &mut dyn Launch, mut incumbent: Option<&mut dyn Launch>) -> Result<Attempt> {
+    checked_warmup(timed, cfg)?;
     let (mut ours, mut theirs) = (Vec::with_capacity(timed.sequences.len()), Vec::with_capacity(timed.sequences.len()));
     for (n, seq) in timed.sequences.iter().enumerate() {
         // On even sequences the incumbent goes first, on odd ones the candidate.
@@ -865,6 +971,7 @@ pub struct RoundTrip {
 /// and takes the median time from a request to its reply. `null` must start [`null_responder`]
 /// behind the same kind of pipe the engines use.
 pub fn round_trip(timed: &Timed, cfg: &Config, null: &mut dyn Launch) -> Result<RoundTrip> {
+    checked_warmup(timed, cfg)?;
     let mut all: Vec<f64> = vec![];
     for seq in &timed.sequences {
         match drive(seq, cfg, null)? {

@@ -45,10 +45,14 @@ Built so far:
     the agent-readable summary the run wrote. The oracle refuses a directory without a manifest (a run
     that didn't finish), a file or summary that no longer matches its sha256, a manifest that lists
     a path outside the directory, a run that decided no timed tokens, tokens for another checkpoint, and
-    a timed prefix that shares a 16-token prefix-cache block with a fixed prompt. All of this is
-    checked before the model loads. There are no locks: nothing in a sealed directory is ever replaced.
-  - Two timed prefixes that share their first 16 tokens are refused, and so are two identical
-    prefixes however short.
+    a timed prefix that shares more than its first token with a fixed prompt or a held-out
+    correctness prompt. All of this is checked before the model loads. There are no locks: nothing in
+    a sealed directory is ever replaced.
+  - A timed prefix may share only its first token (the BOS) with a fixed prompt, a held-out
+    correctness prompt or another timed sequence taken whole (prefix, consumed tokens, last token),
+    so the timed texts must differ from their first word on. Two identical prefixes are refused
+    however short. Every context has the same repeats, 1 to n with none missing. The judge checks
+    the same when it reads the bundle.
   - A Hugging Face cache snapshot (`snapshots/<rev>/`, with every file a symlink into `../../blobs/`)
     has an identity: an index's shard names are checked as written, and only a name that itself leaves
     the directory (`..`, an absolute path) is refused.

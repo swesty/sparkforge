@@ -5,7 +5,7 @@
 use sha2::Digest;
 use sparkforge::gate::{Bundle, Limits, MIN_TOP1, ORACLE_FORMAT};
 use sparkforge::judge::accept::{self, Correctness, Standing};
-use sparkforge::judge::timing::{self, Attempt, Candidate, Children, Config, EngineBroke, Launch, Outcome, Pipe, Stage, Timed, Why};
+use sparkforge::judge::timing::{self, Attempt, Candidate, Children, Config, EngineBroke, Expected, Launch, Outcome, Pipe, Stage, Timed, Why};
 use sparkforge::serve::{self, StepEngine};
 use std::collections::{BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -94,7 +94,12 @@ fn prefix(ctx: usize, rep: usize) -> Vec<u32> {
 /// One sequence as `timed.json` has it, decoded greedily by the toy model (as vLLM would have),
 /// and its reference file.
 fn sequence(ctx: usize, rep: usize) -> (serde_json::Value, Vec<u8>) {
-    let prefix = prefix(ctx, rep);
+    sequence_of(rep, prefix(ctx, rep))
+}
+
+/// The same for any prefix, whose length is the context.
+fn sequence_of(rep: usize, prefix: Vec<u32>) -> (serde_json::Value, Vec<u8>) {
+    let ctx = prefix.len();
     let (mut produced, mut top1, mut logprob) = (vec![], vec![], vec![]);
     let mut last = *prefix.last().unwrap();
     for row in 0..=STEPS {
@@ -115,23 +120,58 @@ fn sequence(ctx: usize, rep: usize) -> (serde_json::Value, Vec<u8>) {
 
 /// A judge-only bundle with one timed sequence per context and repeat.
 fn bundle(name: &str, contexts: &[usize], reps: usize) -> PathBuf {
+    let all: Vec<(usize, Vec<u32>)> = contexts.iter().flat_map(|&ctx| (1..=reps).map(move |rep| (rep, prefix(ctx, rep)))).collect();
+    bundle_of(name, &all, &[HELD_OUT.to_vec()])
+}
+
+/// A judge-only bundle with one timed sequence per (repeat, prefix), and these held-out
+/// correctness prompts.
+fn bundle_of(name: &str, all: &[(usize, Vec<u32>)], held_out: &[Vec<u32>]) -> PathBuf {
     let dir = scratch(name);
     let mut sequences = vec![];
-    for &ctx in contexts {
-        for rep in 1..=reps {
-            let (doc, file) = sequence(ctx, rep);
-            put(&dir, &format!("timed/{ctx}-{rep}.safetensors"), &file);
-            sequences.push(doc);
-        }
+    for (rep, prefix) in all {
+        let (doc, file) = sequence_of(*rep, prefix.clone());
+        put(&dir, &format!("timed/{}-{rep}.safetensors", prefix.len()), &file);
+        sequences.push(doc);
     }
     let doc = serde_json::json!({ "format": timing::TIMED_FORMAT, "checkpoint_identity": "0".repeat(64), "steps": STEPS, "source": "vllm", "sequences": sequences });
     put(&dir, "timed.json", &serde_json::to_vec(&doc).unwrap());
+    put(&dir, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "held_out": held_out })).unwrap());
     manifest(&dir, "held_out");
     dir
 }
 
+/// The token every toy text starts with, as a tokenizer's BOS: no toy prefix has it.
+const BOS: u32 = 0;
+/// The fixed prompt agents can read, and the held-out correctness prompt. Neither shares more
+/// than a first token with any toy prefix, whose tokens step by 7.
+const FIXED: [u32; 5] = [BOS, 1, 2, 3, 4];
+const HELD_OUT: [u32; 5] = [BOS, 30, 31, 30, 31];
+/// The warm-up: the fixed prompt without its first token.
+const WARMUP: [u32; 3] = [1, 2, 3];
+
+/// The agent-readable bundle of the same oracle run, with the given fixed prompts.
+fn fixed_bundle(name: &str, prompts: &[Vec<u32>]) -> Bundle {
+    let dir = scratch(&format!("{name}-fixed"));
+    put(&dir, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "fixed": prompts })).unwrap());
+    manifest(&dir, "fixed");
+    Bundle::open(&dir, "fixed").unwrap()
+}
+
+/// Reads the bundle at `dir` as the run configured with `contexts` and `reps`.
+fn read(dir: &Path, name: &str, contexts: &[usize], reps: usize) -> anyhow::Result<Timed> {
+    read_as(dir, name, contexts, reps, &WARMUP, &[FIXED.to_vec()])
+}
+
+/// The same, with this warm-up and these fixed prompts.
+fn read_as(dir: &Path, name: &str, contexts: &[usize], reps: usize, warmup: &[u32], fixed: &[Vec<u32>]) -> anyhow::Result<Timed> {
+    let fixed = fixed_bundle(name, fixed);
+    let contexts: BTreeSet<usize> = contexts.iter().copied().collect();
+    Timed::read(&Bundle::open(dir, "held_out")?, &Expected { contexts: &contexts, reps, warmup, fixed: &fixed })
+}
+
 fn timed(name: &str, contexts: &[usize], reps: usize) -> Timed {
-    Timed::read(&Bundle::open(&bundle(name, contexts, reps), "held_out").unwrap()).unwrap()
+    read(&bundle(name, contexts, reps), name, contexts, reps).unwrap()
 }
 
 fn limits() -> Limits {
@@ -139,7 +179,7 @@ fn limits() -> Limits {
 }
 
 fn config() -> Config {
-    Config { warmup: vec![1, 2, 3], ready: Duration::from_secs(10), prefill: Duration::from_secs(10), step: Duration::from_secs(10) }
+    Config { warmup: WARMUP.to_vec(), ready: Duration::from_secs(10), prefill: Duration::from_secs(10), step: Duration::from_secs(10) }
 }
 
 // ---- stand-in engines ----
@@ -392,7 +432,11 @@ fn timed_sequences_are_read_from_the_judge_bundle() {
 
 #[test]
 fn a_timed_bundle_that_cant_be_trusted_is_refused() {
-    let error = |dir: &Path, set: &str| format!("{:#}", Bundle::open(dir, set).and_then(|b| Timed::read(&b)).unwrap_err());
+    let fixed = fixed_bundle("refuse", &[FIXED.to_vec()]);
+    let error = |dir: &Path, set: &str| {
+        let expect = Expected { contexts: &BTreeSet::from([8]), reps: if dir.to_string_lossy().contains("refuse-duplicate") { 2 } else { 1 }, warmup: &WARMUP, fixed: &fixed };
+        format!("{:#}", Bundle::open(dir, set).and_then(|b| Timed::read(&b, &expect)).unwrap_err())
+    };
     // changed after the manifest was written
     let dir = bundle("refuse-digest", &[8], 1);
     let mut bytes = std::fs::read(dir.join("timed/8-1.safetensors")).unwrap();
@@ -417,7 +461,7 @@ fn a_timed_bundle_that_cant_be_trusted_is_refused() {
     put(&dir, "timed.json", &serde_json::to_vec(&doc).unwrap());
     put(&dir, "timed/8-2.safetensors", &sequence(8, 1).1);
     manifest(&dir, "held_out");
-    assert!(error(&dir, "held_out").contains("the same prefix as an earlier sequence"), "{}", error(&dir, "held_out"));
+    assert!(error(&dir, "held_out").contains("has the same prefix as context 8 repeat"), "{}", error(&dir, "held_out"));
     // no reference at all, another format, and the agent-readable bundle
     let dir = bundle("refuse-missing", &[8], 1);
     std::fs::remove_file(dir.join("timed/8-1.safetensors")).unwrap();
@@ -432,6 +476,97 @@ fn a_timed_bundle_that_cant_be_trusted_is_refused() {
     let dir = bundle("refuse-set", &[8], 1);
     manifest(&dir, "fixed");
     assert!(error(&dir, "fixed").contains("held-out bundle"));
+}
+
+/// "A timed prefix shares no opening with earlier input": a prefix that opens like anything seen
+/// before it is refused when the bundle is read, which is before any engine exists. One shared
+/// token (a tokenizer's BOS) is allowed, except with the warm-up.
+#[test]
+fn a_timed_prefix_that_opens_like_earlier_input_is_refused() {
+    let with_bos = |rest: &[u32]| [&[BOS][..], rest].concat();
+    let (a, b) = (with_bos(&[9, 8, 7, 6, 5, 4, 3]), with_bos(&[20, 21, 22, 23, 24, 25, 26]));
+    let name = "context 8 repeat 1";
+    let error = |tag: &str, all: &[(usize, Vec<u32>)], contexts: &[usize], reps: usize, warmup: &[u32], fixed: &[u32], held_out: &[u32]| {
+        let dir = bundle_of(&format!("opening-{tag}"), all, &[held_out.to_vec()]);
+        read_as(&dir, &format!("opening-{tag}"), contexts, reps, warmup, &[fixed.to_vec()]).map(|_| ()).map_err(|e| format!("{e:#}"))
+    };
+    let two = [(1, a.clone()), (2, b.clone())];
+    // Every text starts with the BOS token: one shared token is no opening.
+    assert_eq!(error("bos", &two, &[8], 2, &WARMUP, &FIXED, &HELD_OUT), Ok(()));
+    // Another timed prefix with the same two first tokens.
+    let e = error("prefix", &[(1, a.clone()), (2, with_bos(&[9, 28, 27, 26, 25, 24, 23]))], &[8], 2, &WARMUP, &FIXED, &HELD_OUT).unwrap_err();
+    assert!(e.contains("shares its first 2 tokens with the sequence of context 8 repeat 2") && e.contains(name), "{e}");
+    // A prefix that runs on into another sequence's timed steps: the longer context's prefix is the
+    // shorter one's prefix and its first consumed token, so the two differ as prefixes.
+    let consumed = sequence_of(1, a.clone()).0["consumed"][0].as_u64().unwrap() as u32;
+    let e = error("nested", &[(1, a.clone()), (1, [a.clone(), vec![consumed]].concat())], &[8, 9], 1, &WARMUP, &FIXED, &HELD_OUT).unwrap_err();
+    assert!(e.contains("context 8 repeat 1 shares its first 8 tokens with the sequence of context 9 repeat 1"), "{e}");
+    // The same under a one-token context, where the two prefixes share only the token allowed: the
+    // longer prefix still opens with the short sequence's first timed step.
+    let consumed = sequence_of(1, vec![BOS]).0["consumed"][0].as_u64().unwrap() as u32;
+    let e = error("steps", &[(1, vec![BOS]), (1, [vec![BOS, consumed], a[2..].to_vec()].concat())], &[1, 8], 1, &WARMUP, &FIXED, &HELD_OUT).unwrap_err();
+    assert!(e.contains("context 8 repeat 1 shares its first 2 tokens with the sequence of context 1 repeat 1"), "{e}");
+    // A fixed prompt agents can read, and a held-out prompt the engine was run on for correctness.
+    let e = error("fixed", &two, &[8], 2, &WARMUP, &[BOS, 9, 1, 2], &HELD_OUT).unwrap_err();
+    assert!(e.contains("shares its first 2 tokens with fixed prompt 0") && e.contains(name), "{e}");
+    let e = error("held-out", &two, &[8], 2, &WARMUP, &FIXED, &[BOS, 20, 21, 1]).unwrap_err();
+    assert!(e.contains("context 8 repeat 2 shares its first 3 tokens with held-out correctness prompt 0"), "{e}");
+    // The warm-up goes to the same process, so it may share nothing.
+    let e = error("warm-up", &two, &[8], 2, &[BOS, 1, 2], &FIXED, &HELD_OUT).unwrap_err();
+    assert!(e.contains("shares its first 1 tokens with the warm-up prefill") && e.contains("at most 0"), "{e}");
+    // One prefix under two contexts' worth of tokens is still one prefix (two one-token prefixes).
+    let e = error("same", &[(1, vec![BOS]), (2, vec![BOS])], &[1], 2, &WARMUP, &FIXED, &HELD_OUT).unwrap_err();
+    assert!(e.contains("has the same prefix as"), "{e}");
+    // No refusal repeats a token of a prefix: they name sequences and counts.
+    let e = error("words", &[(1, a.clone()), (2, [&a[..7], &[31]].concat())], &[8], 2, &WARMUP, &FIXED, &HELD_OUT).unwrap_err();
+    assert!(e.contains("first 7 tokens") && !e.contains("9, 8") && !e.contains("[0"), "{e}");
+}
+
+/// The bundle must be the run's configured repeats at each bench context, whatever its digests say.
+#[test]
+fn a_bundle_that_is_not_the_configured_repeats_is_refused() {
+    let all = |pairs: &[(usize, usize)]| pairs.iter().map(|&(ctx, rep)| (rep, prefix(ctx, rep))).collect::<Vec<_>>();
+    let error = |tag: &str, pairs: &[(usize, usize)], contexts: &[usize], reps: usize| {
+        let dir = bundle_of(&format!("schedule-{tag}"), &all(pairs), &[HELD_OUT.to_vec()]);
+        read(&dir, &format!("schedule-{tag}"), contexts, reps).map(|t| t.sequences.len()).map_err(|e| format!("{e:#}"))
+    };
+    let full = [(8, 1), (8, 2), (8, 3), (16, 1), (16, 2), (16, 3)];
+    assert_eq!(error("full", &full, &[8, 16], 3), Ok(6));
+    // a missing middle repeat, a missing trailing repeat, a missing context
+    let e = error("middle", &[(8, 1), (8, 3), (16, 1), (16, 2), (16, 3)], &[8, 16], 3).unwrap_err();
+    assert!(e.contains("missing [context 8 repeat 2]"), "{e}");
+    let e = error("trailing", &[(8, 1), (8, 2), (8, 3), (16, 1), (16, 2)], &[8, 16], 3).unwrap_err();
+    assert!(e.contains("missing [context 16 repeat 3]"), "{e}");
+    let e = error("context", &[(8, 1), (8, 2), (8, 3)], &[8, 16], 3).unwrap_err();
+    assert!(e.contains("missing [context 16 repeat 1, context 16 repeat 2, context 16 repeat 3]"), "{e}");
+    // more than the run configures: another repeat, another context
+    let e = error("repeat", &full, &[8, 16], 2).unwrap_err();
+    assert!(e.contains("not configured [context 8 repeat 3, context 16 repeat 3]"), "{e}");
+    let e = error("other", &full, &[8], 3).unwrap_err();
+    assert!(e.contains("not configured [context 16 repeat 1"), "{e}");
+    // a run with no context or no repeat configured
+    assert!(error("none", &full, &[], 3).unwrap_err().contains("configures no bench context"));
+    assert!(error("zero", &full, &[8, 16], 0).unwrap_err().contains("configures no bench context"));
+}
+
+/// The fixed prompts come from the same oracle run's agent-readable bundle, and no other.
+#[test]
+fn the_fixed_prompts_are_the_same_runs() {
+    let dir = bundle("pair", &[8], 1);
+    let judge = Bundle::open(&dir, "held_out").unwrap();
+    let contexts = BTreeSet::from([8]);
+    let error = |fixed: &Bundle, warmup: &[u32]| format!("{:#}", Timed::read(&judge, &Expected { contexts: &contexts, reps: 1, warmup, fixed }).unwrap_err());
+    // another run's bundle
+    let other = scratch("pair-other-fixed");
+    put(&other, "prompts.json", &serde_json::to_vec(&serde_json::json!({ "fixed": [FIXED] })).unwrap());
+    manifest(&other, "fixed");
+    let mut m: serde_json::Value = serde_json::from_slice(&std::fs::read(other.join("manifest.json")).unwrap()).unwrap();
+    m["run"] = "run-b".into();
+    std::fs::write(other.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+    assert!(error(&Bundle::open(&other, "fixed").unwrap(), &WARMUP).contains("different oracle runs"));
+    // the held-out bundle given as the fixed one, and no warm-up
+    assert!(error(&judge, &WARMUP).contains("not the held_out one"));
+    assert!(error(&fixed_bundle("pair", &[FIXED.to_vec()]), &[]).contains("warm-up prefill has no token"));
 }
 
 /// "Identical tokens" and "A prediction is answered before its token is sent": after one warm-up
@@ -725,14 +860,22 @@ fn an_engine_that_breaks_is_not_measured() {
     assert_eq!((typed.who, typed.ctx, typed.rep, typed.broke.why), ("the incumbent", 8, 1, Why::Closed));
     let e = format!("{:#}", timing::time_attempt(&t, &limits(), &cfg, &mut NoStart, None).unwrap_err());
     assert!(e.contains("no such engine"), "{e}");
-    let e = format!("{:#}", timing::time_attempt(&t, &limits(), &Config { warmup: vec![], ..config() }, &mut Toys::new(Fault::default()), None).unwrap_err());
+    let e = format!("{:#}", timing::drive(&t.sequences[0], &Config { warmup: vec![], ..config() }, &mut Toys::new(Fault::default())).unwrap_err());
     assert!(e.contains("warm-up prefill has no token"), "{e}");
+    // A session is sent the warm-up its sequences were read against, and no other.
+    for run in 0..2 {
+        let mut engine = Toys::new(Fault::default());
+        let other = Config { warmup: vec![2, 3], ..config() };
+        let e = if run == 0 { timing::time_attempt(&t, &limits(), &other, &mut engine, None).map(|_| ()) } else { timing::round_trip(&t, &other, &mut engine).map(|_| ()) };
+        assert!(format!("{:#}", e.unwrap_err()).contains("not the one the timed sequences were read against"));
+        assert_eq!(engine.shared.launches.load(Ordering::SeqCst), 0, "refused before the engine starts");
+    }
     // A warm-up sharing any leading token with a timed prefix would let the engine do timed work
     // before the clock starts: a whole prefix, a longer one, or just its first token.
     let first = t.sequences[0].prefix[0];
     for warmup in [t.sequences[0].prefix.clone(), [t.sequences[0].prefix.clone(), vec![1, 2]].concat(), vec![first, 31, 30]] {
         let mut engine = Toys::new(Fault::default());
-        let e = format!("{:#}", timing::time_attempt(&t, &limits(), &Config { warmup, ..config() }, &mut engine, None).unwrap_err());
+        let e = format!("{:#}", timing::drive(&t.sequences[0], &Config { warmup, ..config() }, &mut engine).unwrap_err());
         assert!(e.contains("could be reused inside the measurement"), "{e}");
         assert_eq!(engine.shared.launches.load(Ordering::SeqCst), 0, "refused before the engine starts");
     }
@@ -797,7 +940,8 @@ fn a_reply_is_bound_to_its_request_by_the_id() {
 /// being written has answered a request it hasn't been sent.
 #[test]
 fn an_engine_that_does_not_read_its_request_costs_a_deadline() {
-    let t = timed("deaf", &[8], 1);
+    // Read against the warm-up of a few megabytes it is driven with below.
+    let t = read_as(&bundle("deaf", &[8], 1), "deaf", &[8], 1, &vec![1; 2_000_000], &[FIXED.to_vec()]).unwrap();
     // Reads nothing, and after a moment writes `answer` if there is one.
     let deaf = |answer: Option<&'static str>| {
         Raw(move |mut stream: UnixStream| {

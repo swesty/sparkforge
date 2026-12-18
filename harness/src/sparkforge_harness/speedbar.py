@@ -526,8 +526,8 @@ def run(ckpt: Path, s: Settings, *, tokenizer, timed_texts: list[str], fixed: li
     except recipe_mod.RecipeError as e:
         raise Stop(str(e)) from e
     identity = identity or checkpoint_identity(ckpt)["sha256"]
-    # The warm-up sends the fixed prompts repeated out to each context, so a timed prefix mustn't share
-    # a cache block with those either.
+    # The warm-up sends the fixed prompts repeated out to each context, so a timed prefix mustn't
+    # open like those either.
     warm = [t for f in fixed for t in f]
     warmups = [context_prompt(warm, ctx) for ctx in s.contexts] if warm else []
     try:

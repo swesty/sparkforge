@@ -54,6 +54,10 @@ Before the first agent starts, the oracle SHALL load the checkpoint in HF transf
 - **WHEN** the oracle finishes for a model
 - **THEN** the run directory holds per-layer activations and logits for both prompt sets, the timed-position references for each bench context, and a manifest of their checksums
 
+#### Scenario: A bundle missing a configured repeat
+- **WHEN** the run configures three repeats at contexts 4,096 and 32,768 and the bundle holds repeats 1 and 3 at 4,096
+- **THEN** the judge refuses the bundle before any engine is started, whatever its checksums say
+
 #### Scenario: Model with several residual streams
 - **WHEN** the model carries several residual streams, as Qwen4's hyper-connections do
 - **THEN** each layer boundary, the last block's output included, holds every stream side by side, boundary 0 holds the embeddings repeated once per stream, and the state recorded beside the boundaries as the input to the output head is the streams' mixed state
@@ -184,6 +188,22 @@ The oracle SHALL record a different timed sequence for each configured repeat at
 #### Scenario: Replaying saved replies
 - **WHEN** a test candidate saves its replies to its writable directory and returns saved replies whenever a sequence repeats
 - **THEN** no sequence repeats within the attempt, the candidate computes every timed step, and its saved replies are gone with its container
+
+### Requirement: A timed prefix shares no opening with earlier input
+
+A timed prefix SHALL share at most its first token with any fixed prompt, any held-out correctness prompt and any other timed sequence, taken as its prefix followed by its consumed tokens and last token. A timed prefix SHALL share no leading token with the judge's warm-up prefill. The oracle SHALL refuse to write a bundle that breaks this rule, and the judge SHALL refuse to read one, before any engine is started.
+
+#### Scenario: A prefix that opens like a fixed prompt
+- **WHEN** a timed prefix has the same first two tokens as a fixed prompt
+- **THEN** the oracle writes no bundle, and a judge given such a bundle starts no engine
+
+#### Scenario: A prefix that continues another sequence
+- **WHEN** one timed sequence has prefix [7, 8] and consumes 9, and another has prefix [7, 8, 9]
+- **THEN** the bundle is refused, although the two prefixes differ
+
+#### Scenario: A shared first token
+- **WHEN** every timed prefix, fixed prompt and held-out prompt starts with the same beginning-of-sequence token and differs at the second token
+- **THEN** the bundle is accepted
 
 ### Requirement: vLLM support is decided from its model registry
 

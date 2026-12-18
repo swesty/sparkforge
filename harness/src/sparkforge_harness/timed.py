@@ -11,10 +11,19 @@ otherwise they are the held-out text's own next tokens.
 
 The texts come from the judge's own file (`--timed-prompts`), outside the repository like the
 held-out prompts. Each must be long enough for its context plus steps+1 tokens, so that the
-held-out text's own tokens are there whatever vLLM does. Two prefixes that share their first
-`BLOCK` tokens are refused, and so is a prefix sharing them with a fixed prompt (which agents can read,
-and which the speed bar's warm-up uses): vLLM's prefix cache reuses whole 16-token blocks, so a
-shared block would let one timed prefill skip work another one paid for.
+held-out text's own tokens are there whatever vLLM does.
+
+A timed prefix may share at most `SHARED` leading token (the BOS a tokenizer puts first) with
+anything an engine or an agent sees before it: a fixed prompt (which agents can read, and which the
+speed bar's warm-up uses), a held-out correctness prompt, or another timed sequence taken whole
+(prefix, consumed tokens, last token), so a prefix that runs on into another sequence's timed steps
+is refused as well (`check_distinct`). An engine that kept its work on a shared opening, in memory
+or on disk across the launches of one attempt, could skip that much of a timed prefill. The rule
+covers vLLM's prefix cache, which reuses whole 16-token blocks. The judge applies the same rule
+when it reads the bundle (`src/judge/timing.rs`, `SHARED_OPENING`), and so the texts must differ
+from their first word on.
+
+Every context has the same repeats, 1 to n with none missing (`validate`).
 
 timed.json (judge-only):
     format               "sparkforge-timed/1"
@@ -54,7 +63,7 @@ from .files import NotRegular, read_regular, sha256_regular
 FORMAT = "sparkforge-timed/1"
 JUDGE_FORMAT = "sparkforge-speedbar-judge/1"
 MANIFEST = "manifest.json"
-BLOCK = 16  # vLLM's default KV-cache block: the prefix cache shares whole blocks
+SHARED = 1  # leading tokens a timed prefix may share with earlier input: the BOS, and no more
 
 
 class TimedError(Exception):
@@ -80,24 +89,45 @@ def shared_start(a: list[int], b: list[int]) -> int:
     return n
 
 
-def check_distinct(prefixes: list[tuple[str, list[int]]], fixed: list[list[int]]) -> None:
-    """Refuses two prefixes, or a prefix and a fixed prompt or warm-up request, that share their first
-    BLOCK tokens. vLLM's prefix cache chains blocks, so a prefix whose first block differs from every
-    other request's can't reuse any of their blocks. Two identical prefixes, however short (two texts
-    whose first token is the same BOS, at context 1), are refused too: they would time one input twice."""
-    for i, (name, p) in enumerate(prefixes):
-        for other, q in prefixes[i + 1:]:
+def check_distinct(sequences: list[tuple[str, list[int], list[int]]], seen: list[tuple[str, list[int]]]) -> None:
+    """Refuses a timed prefix that opens like earlier input. `sequences` is (name, prefix, the tokens
+    that follow the prefix in the sequence) per timed sequence; `seen` is (what it is, tokens) for
+    everything else an engine or agent sees before a timed prefill.
+
+    A prefix may share at most SHARED leading tokens with an entry of `seen`, and with every other
+    sequence's prefix and following tokens together. Two identical prefixes, however short (two texts
+    whose first token is the same BOS, at context 1), are refused too: they would time one input
+    twice. The errors name sequences and counts, never a token."""
+    for i, (name, p, _) in enumerate(sequences):
+        for what, q in seen:
+            n = shared_start(p, q)
+            if n > SHARED:
+                raise TimedError(f"timed prefix {name} shares its first {n} tokens with {what}, which is seen "
+                                 f"before it; at most {SHARED} may be shared, so work on them could be done before "
+                                 "the clock starts. Make its text differ from the first word on")
+        for j, (other, q, rest) in enumerate(sequences):
+            if i == j:
+                continue
             if p == q:
                 raise TimedError(f"timed prefixes {name} and {other} are the same {len(p)} token(s), so both would time "
                                  "one input; use a longer context or texts that differ within it")
-            if shared_start(p, q) >= BLOCK:
-                raise TimedError(f"timed prefixes {name} and {other} share their first {BLOCK} or more tokens, so vLLM's "
-                                 "prefix cache would reuse one's prefill for the other; give each its own text")
-        for f, q in enumerate(fixed):
-            if shared_start(p, q) >= BLOCK:
-                raise TimedError(f"timed prefix {name} shares its first {BLOCK} or more tokens with fixed prompt or "
-                                 f"warm-up request {f} (agents can read the fixed prompts, and the warm-up would "
-                                 "leave that block cached); make it differ within its first tokens")
+            n = shared_start(p, q + rest)
+            if n > SHARED:
+                raise TimedError(f"timed prefix {name} shares its first {n} tokens with timed sequence {other}; at "
+                                 f"most {SHARED} may be shared, so an engine that keeps its work from one could reuse "
+                                 "it in the other. Give each its own text, different from the first word on")
+
+
+def _named(seqs: list[dict], rest) -> list[tuple[str, list[int], list[int]]]:
+    return [(f"{s['ctx']}/{s['rep']}", s["prefix"], rest(s)) for s in seqs]
+
+
+def check_bundle(seqs: list[dict], fixed: list[list[int]], held_out: list[list[int]]) -> None:
+    """`check_distinct` for a timed.json's sequences against the fixed prompts and the held-out
+    correctness prompts of the bundle they go into."""
+    check_distinct(_named(seqs, lambda s: s["consumed"] + [s["last"]]),
+                   [(f"fixed prompt {n}", f) for n, f in enumerate(fixed)]
+                   + [(f"held-out correctness prompt {n}", h) for n, h in enumerate(held_out)])
 
 
 def plan(tokenizer, texts: list[str], contexts: list[int], reps: int, steps: int,
@@ -118,7 +148,10 @@ def plan(tokenizer, texts: list[str], contexts: list[int], reps: int, steps: int
                                  f"at least {ctx + steps + 1}")
             out.append({"ctx": ctx, "rep": rep, "prefix": ids[:ctx], "own": ids[ctx:ctx + steps + 1]})
             i += 1
-    check_distinct([(f"{s['ctx']}/{s['rep']}", s["prefix"]) for s in out], fixed)
+    # vLLM hasn't decoded yet, so the tokens after a prefix are the text's own: `validate` checks
+    # again with the tokens the sequences end up with.
+    check_distinct(_named(out, lambda s: s["own"]),
+                   [(f"fixed prompt or warm-up request {n}", f) for n, f in enumerate(fixed)])
     return out
 
 
@@ -168,7 +201,13 @@ def validate(obj, identity: str | None = None) -> dict:
             raise TimedError(f"sequence {n} must consume {steps} token ids")
         if not _ints([s.get("last")]):
             raise TimedError(f"sequence {n} has no last produced token")
-    check_distinct([(f"{s['ctx']}/{s['rep']}", s["prefix"]) for s in seqs], [])
+    reps = {ctx: sorted(r for c, r in seen if c == ctx) for ctx, _ in seen}
+    n = max(len(r) for r in reps.values())
+    for ctx, got in sorted(reps.items()):
+        if got != list(range(1, n + 1)):
+            raise TimedError(f"context {ctx} has repeats {got}, not 1 to {n} like the others; every context is "
+                             "timed on the same repeats, with none missing")
+    check_distinct(_named(seqs, lambda s: s["consumed"] + [s["last"]]), [])
     return obj
 
 

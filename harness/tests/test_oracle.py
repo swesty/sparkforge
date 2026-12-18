@@ -1349,22 +1349,32 @@ def test_a_judge_directory_that_isnt_one_finished_run_is_refused_before_loading(
     assert loads == [] and not (tmp_path / "oracle").exists()
 
 
-def test_a_timed_prefix_sharing_a_block_with_a_fixed_prompt_is_refused(tmp_path):
+@pytest.mark.parametrize("like,match", [("fixed", "shares its first 16 tokens with fixed prompt 0"),
+                                        ("fixed_two", "shares its first 2 tokens with fixed prompt 0"),
+                                        ("held_out", "shares its first 8 tokens with held-out correctness prompt 0")])
+def test_a_timed_prefix_that_opens_like_a_prompt_of_the_bundle_is_refused(tmp_path, like, match):
+    """Agents can read the fixed prompts, and an engine is run on the held-out ones before it is timed:
+    a timed prefix may share its BOS with either and no more."""
     pytest.importorskip("torch")
     from transformers import AutoTokenizer
     from sparkforge_harness import timed as timed_mod
     model = tiny_llama(tmp_path)
     tok = AutoTokenizer.from_pretrained(model)
     fixed0 = tok(FIXED[0], add_special_tokens=True)["input_ids"]
-    assert len(fixed0) >= 20
+    held0 = tok(TEST_HELD_OUT[0], add_special_tokens=True)["input_ids"]
+    other = tok(timed_texts(tmp_path, 1)[0], add_special_tokens=False)["input_ids"]
+    assert len(fixed0) >= 20 and len(held0) >= 11 and fixed0[1] != held0[1] and other[0] not in (fixed0[2], held0[1])
+    seq = {"fixed": timed_mod.sequence(16, 1, fixed0[:16], fixed0[16:19]),
+           "fixed_two": timed_mod.sequence(16, 1, fixed0[:2] + other[:14], other[14:17]),
+           "held_out": timed_mod.sequence(8, 1, held0[:8], held0[8:11])}[like]
     doc = {"format": timed_mod.FORMAT, "checkpoint_identity": checkpoint_identity(model)["sha256"], "steps": 2,
-           "source": "held_out_text", "why_source": "test",
-           "sequences": [timed_mod.sequence(16, 1, fixed0[:16], fixed0[16:19])]}
+           "source": "held_out_text", "why_source": "test", "sequences": [seq]}
     judge = timed_mod.create_dir(tmp_path / "judge-speedbar", 0o700)
     (judge / "timed.json").write_text(json.dumps(doc))
     timed_mod.seal(judge, run="r", kind="none", summary=None)
-    with pytest.raises(OracleError, match="fixed prompt"):
+    with pytest.raises(OracleError, match=match):
         run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=32, timed=judge)
+    assert not (tmp_path / "oracle").exists() and not (tmp_path / "judge").exists()
 
 
 def test_a_tiktoken_vocabulary_loads_without_the_checkpoints_code_or_tiktokens_cache(tmp_path, monkeypatch):
