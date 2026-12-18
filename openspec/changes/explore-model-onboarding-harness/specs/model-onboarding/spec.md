@@ -441,6 +441,10 @@ Both engines SHALL be timed at a client on the host from the prefill request to 
 - **WHEN** a control candidate takes exactly the bar's time plus one round trip per request, and a second control takes 5% longer
 - **THEN** the first meets the bar and the second misses it
 
+#### Scenario: The closing score is timed
+- **WHEN** a candidate is driven over a sequence of n timed steps, which ends with the score request that closes its last position
+- **THEN** its time runs from the prefill request to the reply to that score request, and the bar comparison allows one round trip for each of the n + 2 requests: the prefill, each timed step and the score
+
 #### Scenario: Decode moved into prefill
 - **WHEN** a candidate decodes the whole greedy continuation during prefill and answers each timed step at once
 - **THEN** its measured time still includes that decode work, and it meets the bar only if prefill plus decode is as fast as vLLM's

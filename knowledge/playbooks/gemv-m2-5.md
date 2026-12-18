@@ -6,7 +6,7 @@ Author: swesty
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
 Last checked: 2026-12-10 (sparkforge `7514697`, Linear SHA-979 and SHA-775; published work looked up 2026-12-02 and
-again for FlashInfer v0.7.7 in SHA-1194). Labels and source names are defined in [../README.md](../README.md);
+again for FlashInfer v0.7.7 in SHA-1194; its GB10 numbers added 2026-12-16 in SHA-1267). Labels and source names are defined in [../README.md](../README.md);
 hardware numbers are in [../gb10.md](../gb10.md); routing statistics are in
 [../moe-routing-flash-next.md](../moe-routing-flash-next.md).
 
@@ -99,6 +99,16 @@ drafts plus one 5-token verify) took 63.5–65.1 ms at 4K–128K context, agains
 4. **The gb10-kernel-lab live traffic accepted 82% of drafts** (92%, 86%, 79%, 72% by draft position), about 4.3
    tokens per verify step, while the A/B benchmark prompt accepted 47–58% (measured in vLLM: lab:REPORT.md §5). The
    verify GEMVs run every step whatever the acceptance, so their cost per emitted token falls as acceptance rises.
+5. **FlashInfer 0.7.7's fastest GB10 backends barely slow down from M = 1 to M = 8 on the large projections, and
+   less than 25% to M = 32 on every shape** (measured, external: probes:SHA-1261-flashinfer-3170/results/summary-cold.md,
+   best backend per cell, cold L2 with the read flush). NVFP4 `qkvz` (16,384 × 2,560) 101.7 / 102.5 / 104.4 µs at
+   M = 1 / 8 / 32, `out` (2,560 × 6,144) 39.6 / 39.6 / 41.3; MXFP8 `qkvz` 188.3 / 190.2 / 190.6, `out` 72.4 / 72.4 /
+   73.9. The small shapes move more: NVFP4 `gu` (1,280 × 2,560) 9.2 / 9.3 / 11.3 µs (+24% at M = 32, where the fastest
+   backend changes from cute-dsl to b12x), `down` (2,560 × 640) 5.2 / 5.1 / 6.2 (+18%), MXFP8 `gu` 16.0 / 17.5 / 17.1
+   (+9.6% already at M = 8). The full M = 1 and 8 table, with sparkforge's own numbers beside it and the caveats, is
+   in [gemv-m1.md](gemv-m1.md#external-bars-flashinfer-077-on-this-gb10). Limits: these kernels take FP4 and FP8
+   activations, not BF16, so the row does not say whether a BF16 CUDA-core GEMV or an `mma.sync` one holds up to M = 5
+   (the open question below), and the harness has no M = 2..5 point.
 
 ## Design constraints already decided
 
@@ -165,7 +175,9 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
 
 - **At what M does a verify GEMV stop being bandwidth-bound on GB10?** The issue estimate above says not before M = 5
   on CUDA cores (unverified); vLLM's skinny GEMM takes the same time at M = 1, 2 and 4 on GB10 (published, PR #62956);
-  and llama.cpp's GB10 data put the tensor-core crossover at 8–9 rows (published, PR #32610). The claim in SHA-979 and
+  and llama.cpp's GB10 data put the tensor-core crossover at 8–9 rows (published, PR #32610). FlashInfer's own GB10 numbers
+  (item 5 above, measured) are flat to M = 8 on the large projections but use FP4 and FP8 activations and have no
+  M = 2..5 point, so they do not settle the BF16 question. The claim in SHA-979 and
   SHA-753 that swap-AB `mma.sync` beats CUDA-core FMA at M ≥ 2 has no GB10 measurement behind it. Decision experiment
   (SHA-979): time M = 1..8 variants of one MXFP8 GEMV (`gemv_gdn_in_proj`, 16,480 × 2,560) and one BF16 GEMV
   (`gemv_lm_head` or the Llama `gemv_o_proj`) with `verify --bench`, each as a CUDA-core and an `mma.sync` version,

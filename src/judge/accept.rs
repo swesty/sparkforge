@@ -221,7 +221,7 @@ fn positive(x: f64) -> bool {
 }
 
 /// The median of `values`: the middle one, or the mean of the middle two. `values` is not empty.
-fn median(values: &[f64]) -> f64 {
+pub(crate) fn median(values: &[f64]) -> f64 {
     let mut v = values.to_vec();
     v.sort_by(f64::total_cmp);
     let mid = v.len() / 2;
