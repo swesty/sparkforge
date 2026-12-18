@@ -61,13 +61,18 @@ def test_a_prefix_that_opens_like_earlier_input_is_refused():
     with pytest.raises(timed.TimedError, match="3/1 shares its first 3 tokens with held-out correctness prompt 0") as e:
         timed.check_bundle(seqs, [[1, 5, 5]], [[1, 2, 3, 4]])
     assert "[" not in str(e.value)  # a refusal names sequences and counts, never a token
+    # The judge's warm-up is a fixed prompt after its first token, and goes to the process that is
+    # timed next: a prefix starting with a fixed prompt's second token shares its first with it.
+    with pytest.raises(timed.TimedError, match=r"3/1 shares its first 1 tokens with fixed prompt 0 after its first "
+                                               r"token \(the judge's warm-up\).*at most 0"):
+        timed.check_bundle(seqs, [[9, 1, 7]], [[1, 6, 6]])
 
 
 def test_identical_short_prefixes_are_refused_and_distinct_ones_pass():
     # Texts whose first token is the same BOS give the same one-token prefix at context 1.
     with pytest.raises(timed.TimedError, match="are the same 1 token"):
         timed.plan(Tok(), texts(3), [1], 3, 3, [])
-    timed.check_distinct([("a", [1, 2], [9]), ("b", [1, 3], [9]), ("c", [2], [9])], [("fixed prompt 0", [1, 4, 3])])
+    timed.check_distinct([("a", [1, 2], [9]), ("b", [1, 3], [9]), ("c", [2], [9])], [("fixed prompt 0", [1, 4, 3], timed.SHARED)])
 
 
 def test_a_timed_json_is_validated_field_by_field():

@@ -1351,7 +1351,8 @@ def test_a_judge_directory_that_isnt_one_finished_run_is_refused_before_loading(
 
 @pytest.mark.parametrize("like,match", [("fixed", "shares its first 16 tokens with fixed prompt 0"),
                                         ("fixed_two", "shares its first 2 tokens with fixed prompt 0"),
-                                        ("held_out", "shares its first 8 tokens with held-out correctness prompt 0")])
+                                        ("held_out", "shares its first 8 tokens with held-out correctness prompt 0"),
+                                        ("warm_up", "shares its first 1 tokens with fixed prompt 0 after its first token")])
 def test_a_timed_prefix_that_opens_like_a_prompt_of_the_bundle_is_refused(tmp_path, like, match):
     """Agents can read the fixed prompts, and an engine is run on the held-out ones before it is timed:
     a timed prefix may share its BOS with either and no more."""
@@ -1366,7 +1367,9 @@ def test_a_timed_prefix_that_opens_like_a_prompt_of_the_bundle_is_refused(tmp_pa
     assert len(fixed0) >= 20 and len(held0) >= 11 and fixed0[1] != held0[1] and other[0] not in (fixed0[2], held0[1])
     seq = {"fixed": timed_mod.sequence(16, 1, fixed0[:16], fixed0[16:19]),
            "fixed_two": timed_mod.sequence(16, 1, fixed0[:2] + other[:14], other[14:17]),
-           "held_out": timed_mod.sequence(8, 1, held0[:8], held0[8:11])}[like]
+           "held_out": timed_mod.sequence(8, 1, held0[:8], held0[8:11]),
+           # Starts with a fixed prompt's second token: the first token of a warm-up the judge may send.
+           "warm_up": timed_mod.sequence(16, 1, [fixed0[1]] + other[:15], other[15:18])}[like]
     doc = {"format": timed_mod.FORMAT, "checkpoint_identity": checkpoint_identity(model)["sha256"], "steps": 2,
            "source": "held_out_text", "why_source": "test", "sequences": [seq]}
     judge = timed_mod.create_dir(tmp_path / "judge-speedbar", 0o700)

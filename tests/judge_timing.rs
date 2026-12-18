@@ -417,12 +417,12 @@ fn good(ctx: usize, n: usize, request: &str) -> String {
 #[test]
 fn timed_sequences_are_read_from_the_judge_bundle() {
     let t = timed("read", &[16, 8], 2);
-    assert_eq!(t.steps, STEPS);
+    assert_eq!(t.steps(), STEPS);
     // The prefill, each step, and the score that closes the last position.
     assert_eq!(t.requests(), STEPS + 2);
     assert_eq!(t.contexts(), BTreeSet::from([8, 16]));
-    assert_eq!(t.sequences.iter().map(|s| (s.ctx, s.rep)).collect::<Vec<_>>(), [(8, 1), (8, 2), (16, 1), (16, 2)]);
-    let s = &t.sequences[0];
+    assert_eq!(t.sequences().iter().map(|s| (s.ctx, s.rep)).collect::<Vec<_>>(), [(8, 1), (8, 2), (16, 1), (16, 2)]);
+    let s = &t.sequences()[0];
     assert_eq!(s.prefix, prefix(8, 1));
     assert_eq!((s.consumed.len(), s.reference.top1.len(), s.reference.logprob.len()), (STEPS, STEPS + 1, STEPS + 1));
     // Greedy tokens: the reference's top-1 at each row is the token the sequence has next.
@@ -528,7 +528,7 @@ fn a_bundle_that_is_not_the_configured_repeats_is_refused() {
     let all = |pairs: &[(usize, usize)]| pairs.iter().map(|&(ctx, rep)| (rep, prefix(ctx, rep))).collect::<Vec<_>>();
     let error = |tag: &str, pairs: &[(usize, usize)], contexts: &[usize], reps: usize| {
         let dir = bundle_of(&format!("schedule-{tag}"), &all(pairs), &[HELD_OUT.to_vec()]);
-        read(&dir, &format!("schedule-{tag}"), contexts, reps).map(|t| t.sequences.len()).map_err(|e| format!("{e:#}"))
+        read(&dir, &format!("schedule-{tag}"), contexts, reps).map(|t| t.sequences().len()).map_err(|e| format!("{e:#}"))
     };
     let full = [(8, 1), (8, 2), (8, 3), (16, 1), (16, 2), (16, 3)];
     assert_eq!(error("full", &full, &[8, 16], 3), Ok(6));
@@ -544,6 +544,12 @@ fn a_bundle_that_is_not_the_configured_repeats_is_refused() {
     assert!(e.contains("not configured [context 8 repeat 3, context 16 repeat 3]"), "{e}");
     let e = error("other", &full, &[8], 3).unwrap_err();
     assert!(e.contains("not configured [context 16 repeat 1"), "{e}");
+    // a repeat count far past anything a bundle holds is answered from the bundle's size
+    let started = std::time::Instant::now();
+    let e = error("billion", &[(8, 1)], &[8, 16], 1_000_000_000).unwrap_err();
+    assert!(e.contains("missing [context 8 repeat 2, context 8 repeat 3") && e.contains("and 1999999991 more]"), "{e}");
+    assert!(error("overflow", &[(8, 1)], &[8, 16], usize::MAX).unwrap_err().contains("overflows"));
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     // a run with no context or no repeat configured
     assert!(error("none", &full, &[], 3).unwrap_err().contains("configures no bench context"));
     assert!(error("zero", &full, &[8, 16], 0).unwrap_err().contains("configures no bench context"));
@@ -567,6 +573,13 @@ fn the_fixed_prompts_are_the_same_runs() {
     // the held-out bundle given as the fixed one, and no warm-up
     assert!(error(&judge, &WARMUP).contains("not the held_out one"));
     assert!(error(&fixed_bundle("pair", &[FIXED.to_vec()]), &[]).contains("warm-up prefill has no token"));
+    // The oracle checked the timed prefixes against each fixed prompt after its first token, so
+    // the warm-up is the start of one of those: not other tokens, and not the prompt with its BOS.
+    let fixed = fixed_bundle("pair", &[FIXED.to_vec()]);
+    for warmup in [&[2, 3][..], &[1, 2, 3, 4, 5], &[25, 26]] {
+        assert!(error(&fixed, warmup).contains("not the start of a fixed prompt after its first token"), "{warmup:?}");
+    }
+    assert!(Timed::read(&judge, &Expected { contexts: &contexts, reps: 1, warmup: &[1, 2, 3, 4], fixed: &fixed }).is_ok());
 }
 
 /// "Identical tokens" and "A prediction is answered before its token is sent": after one warm-up
@@ -575,7 +588,7 @@ fn the_fixed_prompts_are_the_same_runs() {
 #[test]
 fn each_timed_step_forces_the_recorded_token_after_its_position_is_answered() {
     let t = timed("forces", &[8], 1);
-    let s = &t.sequences[0];
+    let s = &t.sequences()[0];
     let mut engine = Toys::new(Fault::default());
     let Outcome::Timed(run) = timing::drive(s, &config(), &mut engine).unwrap() else { panic!("broke") };
     let seen: Vec<String> = engine.shared.requests.lock().unwrap()[0].clone();
@@ -621,7 +634,7 @@ fn the_time_is_the_judges_whatever_the_engine_claims() {
     assert!(run.step_s.iter().all(|&s| s >= delay.as_secs_f64()), "{run:?}");
     assert!(attempt.timed_steps_pass());
     // An engine that answers the warm-up, then adds its own time to an answer.
-    let ctx = t.sequences[0].ctx;
+    let ctx = t.sequences()[0].ctx;
     let mut claims = Scripted(move |n, r: &str| Some(if n == 1 { good(ctx, n, r).replace("}\n", ",\"seconds\":0.000001}\n") } else { good(ctx, n, r) }));
     let attempt = timing::time_attempt(&t, &limits(), &config(), &mut claims, None).unwrap();
     assert_eq!((broke(&attempt).stage, broke(&attempt).why), (Stage::Prefill, Why::WrongShape));
@@ -644,7 +657,7 @@ fn an_engine_that_replays_saved_sequences_gets_no_repeat() {
         assert_eq!(engine.shared.replayed.load(Ordering::SeqCst), 0);
     }
     // The stand-in does replay when it is shown a sequence again.
-    let Outcome::Timed(_) = timing::drive(&t.sequences[0], &config(), &mut candidate).unwrap() else { panic!("broke") };
+    let Outcome::Timed(_) = timing::drive(&t.sequences()[0], &config(), &mut candidate).unwrap() else { panic!("broke") };
     assert_eq!(candidate.shared.replayed.load(Ordering::SeqCst), STEPS);
 }
 
@@ -696,7 +709,7 @@ fn copying_the_last_token_sent_is_not_agreement() {
     let attempt = timing::time_attempt(&t, &limits(), &config(), &mut Toys::new(Fault { copy: true, ..Fault::default() }), None).unwrap();
     // What copying earns: the rows whose reference top-1 is the token consumed just before.
     let (mut repeats, mut rows) = (0, 0);
-    for s in &t.sequences {
+    for s in t.sequences() {
         let before = std::iter::once(*s.prefix.last().unwrap()).chain(s.consumed.iter().copied());
         repeats += before.zip(&s.reference.top1).filter(|(a, b)| a == *b).count();
         rows += s.reference.top1.len();
@@ -748,7 +761,7 @@ fn an_engine_that_breaks_is_not_measured() {
     let t = timed("breaks", &[8], 2);
     let cfg = Config { step: Duration::from_millis(250), ..config() };
     // Both sequences of this bundle are at one context, so one hand-written engine answers both.
-    let ctx = t.sequences[0].ctx;
+    let ctx = t.sequences()[0].ctx;
     let good = move |n: usize, r: &str| good(ctx, n, r);
     let how = |engine: &mut dyn Launch| -> (Stage, Why, String) {
         let attempt = timing::time_attempt(&t, &limits(), &cfg, engine, None).unwrap();
@@ -860,7 +873,7 @@ fn an_engine_that_breaks_is_not_measured() {
     assert_eq!((typed.who, typed.ctx, typed.rep, typed.broke.why), ("the incumbent", 8, 1, Why::Closed));
     let e = format!("{:#}", timing::time_attempt(&t, &limits(), &cfg, &mut NoStart, None).unwrap_err());
     assert!(e.contains("no such engine"), "{e}");
-    let e = format!("{:#}", timing::drive(&t.sequences[0], &Config { warmup: vec![], ..config() }, &mut Toys::new(Fault::default())).unwrap_err());
+    let e = format!("{:#}", timing::drive(&t.sequences()[0], &Config { warmup: vec![], ..config() }, &mut Toys::new(Fault::default())).unwrap_err());
     assert!(e.contains("warm-up prefill has no token"), "{e}");
     // A session is sent the warm-up its sequences were read against, and no other.
     for run in 0..2 {
@@ -872,10 +885,10 @@ fn an_engine_that_breaks_is_not_measured() {
     }
     // A warm-up sharing any leading token with a timed prefix would let the engine do timed work
     // before the clock starts: a whole prefix, a longer one, or just its first token.
-    let first = t.sequences[0].prefix[0];
-    for warmup in [t.sequences[0].prefix.clone(), [t.sequences[0].prefix.clone(), vec![1, 2]].concat(), vec![first, 31, 30]] {
+    let first = t.sequences()[0].prefix[0];
+    for warmup in [t.sequences()[0].prefix.clone(), [t.sequences()[0].prefix.clone(), vec![1, 2]].concat(), vec![first, 31, 30]] {
         let mut engine = Toys::new(Fault::default());
-        let e = format!("{:#}", timing::drive(&t.sequences[0], &Config { warmup, ..config() }, &mut engine).unwrap_err());
+        let e = format!("{:#}", timing::drive(&t.sequences()[0], &Config { warmup, ..config() }, &mut engine).unwrap_err());
         assert!(e.contains("could be reused inside the measurement"), "{e}");
         assert_eq!(engine.shared.launches.load(Ordering::SeqCst), 0, "refused before the engine starts");
     }
@@ -890,7 +903,7 @@ fn an_engine_that_breaks_is_not_measured() {
 #[test]
 fn a_reply_is_bound_to_its_request_by_the_id() {
     let t = timed("ids", &[8], 1);
-    let ctx = t.sequences[0].ctx;
+    let ctx = t.sequences()[0].ctx;
     let cfg = Config { step: Duration::from_millis(500), ..config() };
     let how = |engine: &mut dyn Launch| -> (Stage, Why) {
         let attempt = timing::time_attempt(&t, &limits(), &cfg, engine, None).unwrap();
@@ -941,7 +954,8 @@ fn a_reply_is_bound_to_its_request_by_the_id() {
 #[test]
 fn an_engine_that_does_not_read_its_request_costs_a_deadline() {
     // Read against the warm-up of a few megabytes it is driven with below.
-    let t = read_as(&bundle("deaf", &[8], 1), "deaf", &[8], 1, &vec![1; 2_000_000], &[FIXED.to_vec()]).unwrap();
+    let warmup = vec![1; 2_000_000];
+    let t = read_as(&bundle("deaf", &[8], 1), "deaf", &[8], 1, &warmup, &[[vec![BOS], warmup.clone()].concat()]).unwrap();
     // Reads nothing, and after a moment writes `answer` if there is one.
     let deaf = |answer: Option<&'static str>| {
         Raw(move |mut stream: UnixStream| {
@@ -992,7 +1006,7 @@ fn signals_do_not_stretch_a_deadline() {
         }
     });
     let t = timed("signals", &[8], 1);
-    let ctx = t.sequences[0].ctx;
+    let ctx = t.sequences()[0].ctx;
     let cfg = Config { step: Duration::from_millis(250), ..config() };
     // Answers the warm-up and the prefill, then says nothing for longer than the test may take.
     let mut silent = Scripted(move |n, r: &str| {
@@ -1016,8 +1030,8 @@ fn signals_do_not_stretch_a_deadline() {
 #[test]
 fn an_engines_words_reach_only_the_judges_log() {
     let t = timed("leak", &[8], 1);
-    let ctx = t.sequences[0].ctx;
-    let prefix_text = serde_json::to_string(&t.sequences[0].prefix).unwrap().replace('"', "");
+    let ctx = t.sequences()[0].ctx;
+    let prefix_text = serde_json::to_string(&t.sequences()[0].prefix).unwrap().replace('"', "");
     let leaks = [format!("{{\"error\":\"saw {prefix_text}\"}}\n"), format!("{{\"position\":{ctx},\"top1\":0,\"{prefix_text}\":1,\"id\":\"ID\"}}\n")];
     for leak in leaks {
         let answer = move |n: usize, r: &str| {
@@ -1046,7 +1060,7 @@ fn an_engines_answers_are_not_printed_with_its_times() {
     let t = timed("answers", &[8], 1);
     let attempt = timing::time_attempt(&t, &limits(), &config(), &mut Toys::new(Fault::default()), None).unwrap();
     let s = &timings(&attempt).sequences[0];
-    assert_eq!(s.top1, t.sequences[0].reference.top1);
+    assert_eq!(s.top1, t.sequences()[0].reference.top1);
     assert_eq!((s.top1.len(), s.logprob.len()), (STEPS + 1, STEPS + 1));
     for held in [format!("{:?}", s.top1), format!("{:?}", s.logprob)] {
         for shown in [format!("{s:?}"), format!("{s:#?}"), format!("{attempt:?}"), format!("{:?}", Outcome::Timed(s.clone()))] {
@@ -1064,7 +1078,7 @@ fn a_wait_the_clock_cant_hold_is_refused() {
         for (wait, fine) in [(Duration::MAX, false), (timing::LONGEST_WAIT + Duration::from_nanos(1), false), (timing::LONGEST_WAIT, true)] {
             let mut cfg = config();
             *[&mut cfg.ready, &mut cfg.prefill, &mut cfg.step][field] = wait;
-            let e = format!("{:#}", timing::drive(&t.sequences[0], &cfg, &mut never).unwrap_err());
+            let e = format!("{:#}", timing::drive(&t.sequences()[0], &cfg, &mut never).unwrap_err());
             assert_eq!(e.contains("is longer than"), !fine, "{e}");
             assert!(e.contains(["warm-up", "prefill", "step"][field]) || fine, "{e}");
         }

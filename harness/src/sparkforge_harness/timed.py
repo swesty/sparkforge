@@ -23,6 +23,11 @@ covers vLLM's prefix cache, which reuses whole 16-token blocks. The judge applie
 when it reads the bundle (`src/judge/timing.rs`, `SHARED_OPENING`), and so the texts must differ
 from their first word on.
 
+The judge's warm-up prefill goes to the same process as the timed prefill, so a timed prefix may
+share no token with it. The warm-up is the start of a fixed prompt after its first token (the
+judge refuses any other), so `check_bundle` refuses a timed prefix whose first token is the second
+token of a fixed prompt.
+
 Every context has the same repeats, 1 to n with none missing (`validate`).
 
 timed.json (judge-only):
@@ -89,21 +94,22 @@ def shared_start(a: list[int], b: list[int]) -> int:
     return n
 
 
-def check_distinct(sequences: list[tuple[str, list[int], list[int]]], seen: list[tuple[str, list[int]]]) -> None:
+def check_distinct(sequences: list[tuple[str, list[int], list[int]]], seen: list[tuple[str, list[int], int]]) -> None:
     """Refuses a timed prefix that opens like earlier input. `sequences` is (name, prefix, the tokens
-    that follow the prefix in the sequence) per timed sequence; `seen` is (what it is, tokens) for
-    everything else an engine or agent sees before a timed prefill.
+    that follow the prefix in the sequence) per timed sequence; `seen` is (what it is, tokens, how
+    many leading tokens a prefix may share with it) for everything else an engine or agent sees
+    before a timed prefill.
 
-    A prefix may share at most SHARED leading tokens with an entry of `seen`, and with every other
-    sequence's prefix and following tokens together. Two identical prefixes, however short (two texts
+    A prefix may share at most the stated leading tokens with an entry of `seen`, and at most SHARED
+    with every other sequence's prefix and following tokens together. Two identical prefixes, however short (two texts
     whose first token is the same BOS, at context 1), are refused too: they would time one input
     twice. The errors name sequences and counts, never a token."""
     for i, (name, p, _) in enumerate(sequences):
-        for what, q in seen:
+        for what, q, allowed in seen:
             n = shared_start(p, q)
-            if n > SHARED:
+            if n > allowed:
                 raise TimedError(f"timed prefix {name} shares its first {n} tokens with {what}, which is seen "
-                                 f"before it; at most {SHARED} may be shared, so work on them could be done before "
+                                 f"before it; at most {allowed} may be shared, so work on them could be done before "
                                  "the clock starts. Make its text differ from the first word on")
         for j, (other, q, rest) in enumerate(sequences):
             if i == j:
@@ -124,10 +130,13 @@ def _named(seqs: list[dict], rest) -> list[tuple[str, list[int], list[int]]]:
 
 def check_bundle(seqs: list[dict], fixed: list[list[int]], held_out: list[list[int]]) -> None:
     """`check_distinct` for a timed.json's sequences against the fixed prompts and the held-out
-    correctness prompts of the bundle they go into."""
+    correctness prompts of the bundle they go into, and against every warm-up the judge may send: a
+    fixed prompt after its first token, with which a prefix may share nothing."""
     check_distinct(_named(seqs, lambda s: s["consumed"] + [s["last"]]),
-                   [(f"fixed prompt {n}", f) for n, f in enumerate(fixed)]
-                   + [(f"held-out correctness prompt {n}", h) for n, h in enumerate(held_out)])
+                   [(f"fixed prompt {n}", f, SHARED) for n, f in enumerate(fixed)]
+                   + [(f"held-out correctness prompt {n}", h, SHARED) for n, h in enumerate(held_out)]
+                   + [(f"fixed prompt {n} after its first token (the judge's warm-up)", f[1:], 0)
+                      for n, f in enumerate(fixed)])
 
 
 def plan(tokenizer, texts: list[str], contexts: list[int], reps: int, steps: int,
@@ -151,7 +160,7 @@ def plan(tokenizer, texts: list[str], contexts: list[int], reps: int, steps: int
     # vLLM hasn't decoded yet, so the tokens after a prefix are the text's own: `validate` checks
     # again with the tokens the sequences end up with.
     check_distinct(_named(out, lambda s: s["own"]),
-                   [(f"fixed prompt or warm-up request {n}", f) for n, f in enumerate(fixed)])
+                   [(f"fixed prompt or warm-up request {n}", f, SHARED) for n, f in enumerate(fixed)])
     return out
 
 

@@ -156,7 +156,8 @@ pub struct Expected<'a> {
     pub contexts: &'a BTreeSet<usize>,
     /// The configured repeats at each context: the sequences are repeats 1 to `reps` of each.
     pub reps: usize,
-    /// The untimed warm-up prefill every engine is sent before a timed prefix ([`Config::warmup`]).
+    /// The untimed warm-up prefill every engine is sent before a timed prefix ([`Config::warmup`]):
+    /// the start of a fixed prompt after its first token.
     pub warmup: &'a [u32],
     /// The agent-readable bundle of the same oracle run, for its fixed prompts.
     pub fixed: &'a Bundle,
@@ -166,13 +167,15 @@ pub struct Expected<'a> {
 /// makes one, after checking it against an [`Expected`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Timed {
-    /// Timed steps per sequence.
-    pub steps: usize,
-    pub sequences: Vec<Sequence>,
-    /// The warm-up prefill the sequences' openings were checked against. Private, so no caller
-    /// can build a `Timed` that was not read.
+    // All private: no caller can build a `Timed` that was not read, or drop a repeat from one
+    // that was.
+    steps: usize,
+    sequences: Vec<Sequence>,
     warmup: Vec<u32>,
 }
+
+/// How many missing or unconfigured sequences a refusal names before it only counts them.
+const NAMED: usize = 8;
 
 fn shared_opening(a: impl Iterator<Item = u32>, b: impl Iterator<Item = u32>) -> usize {
     a.zip(b).take_while(|(x, y)| x == y).count()
@@ -258,23 +261,42 @@ impl Timed {
         }
         sequences.sort_by_key(|s| (s.ctx, s.rep));
         // The file's own list decides nothing: a bundle that leaves a repeat out would time one
-        // context on fewer sequences than another, with every digest still matching.
-        let want: BTreeSet<(usize, usize)> = expect.contexts.iter().flat_map(|&ctx| (1..=expect.reps).map(move |rep| (ctx, rep))).collect();
-        let missing: Vec<String> = want.difference(&seen).map(|(c, r)| format!("context {c} repeat {r}")).collect();
-        let extra: Vec<String> = seen.difference(&want).map(|(c, r)| format!("context {c} repeat {r}")).collect();
-        ensure!(
-            missing.is_empty() && extra.is_empty(),
-            "timed.json is not the run's {} repeat(s) at each of contexts {:?}: missing [{}], not configured [{}]",
-            expect.reps,
-            expect.contexts,
-            missing.join(", "),
-            extra.join(", ")
-        );
+        // context on fewer sequences than another, with every digest still matching. The work
+        // here is bounded by the bundle's size, whatever repeat count the run configures.
+        let configured = |&(ctx, rep): &(usize, usize)| expect.contexts.contains(&ctx) && rep <= expect.reps;
+        let extra = seen.iter().filter(|p| !configured(p)).count();
+        let want = expect.contexts.len().checked_mul(expect.reps).context("the run's contexts times its repeats overflows")?;
+        let missing = want - (seen.len() - extra);
+        if missing > 0 || extra > 0 {
+            let names = |pairs: &mut dyn Iterator<Item = (usize, usize)>, total: usize| {
+                let mut named: Vec<String> = pairs.take(NAMED).map(|(c, r)| format!("context {c} repeat {r}")).collect();
+                if total > NAMED {
+                    named.push(format!("and {} more", total - NAMED));
+                }
+                named.join(", ")
+            };
+            // Lazy: at most the bundle's sequences are passed over before `NAMED` gaps are found.
+            let mut gaps = expect.contexts.iter().flat_map(|&ctx| (1..=expect.reps).map(move |rep| (ctx, rep))).filter(|p| !seen.contains(p));
+            let mut others = seen.iter().copied().filter(|p| !configured(p));
+            anyhow::bail!(
+                "timed.json is not the run's {} repeat(s) at each of contexts {:?}: missing [{}], not configured [{}]",
+                expect.reps,
+                expect.contexts,
+                names(&mut gaps, missing),
+                names(&mut others, extra)
+            );
+        }
         let (fixed_prompts, held_out) = (fixed.prompts()?, judge.prompts()?);
         let mut before: Vec<(String, &[u32], usize)> = vec![("the warm-up prefill".into(), expect.warmup, 0)];
         before.extend(fixed_prompts.iter().enumerate().map(|(n, p)| (format!("fixed prompt {n}"), p.as_slice(), SHARED_OPENING)));
         before.extend(held_out.iter().enumerate().map(|(n, p)| (format!("held-out correctness prompt {n}"), p.as_slice(), SHARED_OPENING)));
         check_openings(&sequences, &before)?;
+        // The oracle checks the timed prefixes against every fixed prompt without its first token,
+        // so a warm-up taken from there is one the bundle was written for.
+        ensure!(
+            fixed_prompts.iter().any(|p| p.len() > 1 && p[1..].starts_with(expect.warmup)),
+            "the warm-up prefill is not the start of a fixed prompt after its first token, which is what the oracle checked the timed prefixes against"
+        );
         Ok(Timed { steps: w.steps, sequences, warmup: expect.warmup.to_vec() })
     }
 
@@ -282,6 +304,17 @@ impl Timed {
     /// that closes the last position.
     pub fn requests(&self) -> usize {
         self.steps + 2
+    }
+
+    /// Timed steps per sequence.
+    pub fn steps(&self) -> usize {
+        self.steps
+    }
+
+    /// The sequences, ordered by context and repeat: exactly the run's configured repeats at
+    /// each bench context.
+    pub fn sequences(&self) -> &[Sequence] {
+        &self.sequences
     }
 
     /// The warm-up prefill the sequences were read against, the only one a session may send.

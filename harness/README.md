@@ -51,7 +51,8 @@ Built so far:
   - A timed prefix may share only its first token (the BOS) with a fixed prompt, a held-out
     correctness prompt or another timed sequence taken whole (prefix, consumed tokens, last token),
     so the timed texts must differ from their first word on. Two identical prefixes are refused
-    however short. Every context has the same repeats, 1 to n with none missing. The judge checks
+    however short. A prefix may not start with the second token of a fixed prompt either: the
+    judge's warm-up is a fixed prompt after its first token. Every context has the same repeats, 1 to n with none missing. The judge checks
     the same when it reads the bundle.
   - A Hugging Face cache snapshot (`snapshots/<rev>/`, with every file a symlink into `../../blobs/`)
     has an identity: an index's shard names are checked as written, and only a name that itself leaves
