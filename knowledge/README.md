@@ -34,6 +34,7 @@ disagrees with `src/target.rs`.
 | [moe-routing-flash-next.md](moe-routing-flash-next.md) | Measured routing on Flash Next: distinct experts per window, expert skew |
 | [playbooks/gemv-m1.md](playbooks/gemv-m1.md) | Batch-1 decode GEMV (BF16, MXFP8, NVFP4) |
 | [playbooks/gemv-m2-5.md](playbooks/gemv-m2-5.md) | GEMVs for 2 to 5 rows (MTP verify) |
+| [playbooks/prefill-gemm.md](playbooks/prefill-gemm.md) | NVFP4 W4A4 and MXFP8 prefill GEMMs (M of 1,024 and up), with FlashInfer 0.7.7's measured bars |
 | [playbooks/moe-grouped-gemv.md](playbooks/moe-grouped-gemv.md) | Router and grouped routed-expert GEMVs, the fused MoE layer |
 | [playbooks/gdn-recurrence.md](playbooks/gdn-recurrence.md) | Gated DeltaNet decode, and what MTP rollback needs |
 | [playbooks/qsa-attention.md](playbooks/qsa-attention.md) | QSA indexer and sparse attention, dense decode attention, decode by context |
