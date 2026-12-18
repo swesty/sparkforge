@@ -194,15 +194,21 @@ def test_no_held_out_prompt_or_token_id_is_in_the_source_tree_or_the_wheel(tmp_p
     assert found == {}
 
 
-def tiny_llama(tmp_path: Path, extra_words=()) -> Path:
-    """A 2-layer random Llama with a word-level tokenizer, built locally (no download)."""
+def word_tokenizer(extra_words=()):
+    """A word-level tokenizer over every word of the fixed and test held-out prompts, and its vocabulary."""
     tokenizers = pytest.importorskip("tokenizers")
     transformers = pytest.importorskip("transformers")
     words = sorted({w for t in FIXED + TEST_HELD_OUT for w in t.split()} | set(extra_words))
     vocab = {"<unk>": 0, "<s>": 1, **{w: i + 2 for i, w in enumerate(words)}}
     tk = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="<unk>"))
     tk.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
-    fast = transformers.PreTrainedTokenizerFast(tokenizer_object=tk, unk_token="<unk>", bos_token="<s>")
+    return transformers.PreTrainedTokenizerFast(tokenizer_object=tk, unk_token="<unk>", bos_token="<s>"), vocab
+
+
+def tiny_llama(tmp_path: Path, extra_words=()) -> Path:
+    """A 2-layer random Llama with a word-level tokenizer, built locally (no download)."""
+    transformers = pytest.importorskip("transformers")
+    fast, vocab = word_tokenizer(extra_words)
     cfg = transformers.LlamaConfig(vocab_size=len(vocab), hidden_size=64, intermediate_size=128, num_hidden_layers=2,
                                    num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=512)
     import torch
@@ -1428,3 +1434,82 @@ def test_the_checkpoint_is_read_with_pread_not_mmap(tmp_path, monkeypatch):
     run_oracle(model, tmp_path / "oracle", tmp_path / "judge", held_out_file(tmp_path), max_tokens=16)
     assert backends and set(backends) == {"pread"}, backends
     assert mu.safe_open is spy
+
+
+# A 6-layer Inkling 2 Loop whose layers 2 and 3 run three times per token: 10 decoder-layer calls, so
+# 11 layer boundaries, the embeddings included. It loads only through the conditional-generation
+# class (a vision tower and a text model) and has no SDPA attention, like Inkling 2 Mini.
+INKLING_CALLS = 2 + 2 * 3 + 2
+
+
+def tiny_inkling(tmp_path: Path, dtype="bfloat16") -> Path:
+    transformers = pytest.importorskip("transformers")
+    import torch
+    fast, vocab = word_tokenizer()
+    n = len(vocab)
+    text = dict(vocab_size=n + n % 2, unpadded_vocab_size=n, hidden_size=64, num_hidden_layers=6, num_attention_heads=2,
+                num_key_value_heads=1, head_dim=32, swa_num_attention_heads=2, swa_num_key_value_heads=1, swa_head_dim=32,
+                sliding_window_size=8, d_rel=4, rel_extent=16, layer_types=["hybrid_sliding", "hybrid"] * 3,
+                moe_intermediate_size=32, n_routed_experts=4, num_experts_per_tok=2, n_layers_per_attn_res_block=2,
+                loop_layer_index_start=2, loop_layer_index_end=4, loop_num_passes=3, loop_gate_rank=8, eos_token_id=1)
+    vision = dict(hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2,
+                  projection_hidden_dim=64, text_hidden_size=64, posemb_grid_size=4)
+    torch.manual_seed(0)
+    cfg = transformers.Inkling2LoopConfig(text_config=text, vision_config=vision, image_token_id=n - 1)
+    model = transformers.Inkling2LoopForConditionalGeneration(cfg)
+    for name, p in model.named_parameters():  # random residual queries, so no attention residual is a plain mean
+        if name.endswith("query"):
+            torch.nn.init.normal_(p, std=0.5)
+    out = tmp_path / "tiny-inkling"
+    model.to(getattr(torch, dtype)).save_pretrained(out, safe_serialization=True)
+    fast.save_pretrained(out)
+    return out
+
+
+def test_an_inkling_checkpoint_records_a_boundary_per_layer_call_and_an_eager_floor(tmp_path):
+    """Inkling 2 Mini loads only through its conditional-generation class, runs layers 6 to 17 three
+    times, and has no SDPA attention. The reference is eager attention computed in float32, with a
+    boundary per decoder-layer call, and the floor is that against plain eager."""
+    torch = pytest.importorskip("torch")
+    import transformers
+    from safetensors.torch import load_file
+    model_dir = tiny_inkling(tmp_path)
+    out, judge = tmp_path / "oracle", tmp_path / "judge"
+    manifest = run_oracle(model_dir, out, judge, held_out_file(tmp_path), max_tokens=32)
+    assert manifest["model_type"] == "inkling2_loop"
+    floor = json.loads((out / "floor.json").read_text())
+    assert floor["runs"] == [oracle.FP32_EAGER, "eager"]
+    assert len(floor["per_layer_rel_rms"]) == INKLING_CALLS + 1 and max(floor["per_layer_rel_rms"]) > 0
+    ref = load_file(str(out / "reference" / "fixed" / "0.safetensors"))
+    assert sorted(k for k in ref if k.startswith("hidden.")) == sorted(f"hidden.{i}" for i in range(INKLING_CALLS + 1))
+    # Each boundary after the embeddings is the output of that decoder-layer call, in call order.
+    m = transformers.Inkling2LoopForConditionalGeneration.from_pretrained(
+        model_dir, dtype=torch.bfloat16, attn_implementation="eager").eval()
+    oracle.set_attention(m, oracle.FP32_EAGER)
+    calls = []
+    for layer in m.get_decoder().layers:
+        layer.register_forward_hook(lambda mod, args, output: calls.append(output))
+    with torch.no_grad():
+        m(input_ids=ref["input_ids"][None], use_cache=False)
+    assert len(calls) == INKLING_CALLS
+    for i, c in enumerate(calls, start=1):
+        assert torch.equal(ref[f"hidden.{i}"], c[0]), f"hidden.{i}"
+
+
+def test_the_float32_eager_attention_is_eager_up_to_rounding(tmp_path):
+    """On float32 inputs the reference's float32 eager attention computes exactly what eager does;
+    on bf16 inputs it differs, so the floor against eager is nonzero."""
+    torch = pytest.importorskip("torch")
+    import transformers
+    ids = torch.tensor([[3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25]])
+    for dtype, same in (("float32", True), ("bfloat16", False)):
+        m = transformers.Inkling2LoopForConditionalGeneration.from_pretrained(
+            tiny_inkling(tmp_path / dtype, dtype), dtype=getattr(torch, dtype), attn_implementation="eager").eval()
+        runs = oracle.attention_runs(False)
+        assert runs == (oracle.FP32_EAGER, "eager")
+        logits = []
+        for impl in runs:
+            oracle.set_attention(m, impl)
+            with torch.no_grad():
+                logits.append(m(input_ids=ids, use_cache=False).logits)
+        assert torch.equal(*logits) == same, dtype

@@ -9,10 +9,13 @@ two directories may not overlap, so mounting `out` in a sandbox exposes nothing 
 
 out (agent-readable):
     prompts.json                     {"fixed": token ids per prompt} (what every engine is fed)
-    reference/fixed/<n>.safetensors  input_ids, hidden.<i> (the residual stream at each layer boundary:
-                                     embeddings = 0, then each decoder block's output), final_norm
-                                     (after the final norm), logits, in the dtype the model produced them
+    reference/fixed/<n>.safetensors  input_ids, hidden.<i> (the state passed between layers at each layer
+                                     boundary: embeddings = 0, then the output of each decoder-layer call in
+                                     call order, so a layer the model runs several times per token gives a
+                                     boundary per call), final_norm (the input to the output head, after
+                                     the final norm), logits, in the dtype the model produced them
     floor/fixed/<n>.safetensors      the same prompts, run with a different attention implementation
+                                     (`attention_runs`)
     floor.json                       the noise floor (see `floor`)
     manifest.json                    SHA-256 and size of every file above, model and library versions
 judge_out (judge-only):
@@ -30,6 +33,10 @@ judge_out (judge-only):
 A model with several residual streams (Qwen4's hyper-connections) records every stream side by side
 at each boundary, `hidden.<i>` being [tokens, streams x hidden] with the embeddings repeated per stream
 at boundary 0, and `final_norm` is then the streams' mixed state, the input to lm_head.
+
+A checkpoint transformers maps to no causal LM class, only to a conditional-generation one (Inkling 2
+Mini: a vision tower and a text model), loads through that class, and only its text path is run
+(`model_loader`).
 
 A ModelOpt checkpoint (`modelopt`) is read by the harness, not transformers: its layout is checked from
 the safetensors headers before anything loads, a plain BF16 copy is written to a staging directory
@@ -392,37 +399,97 @@ def forward_dump(model, ids: list[int], path: Path) -> dict:
     """Runs one teacher-forced forward pass and writes its tensors in the dtype the model produced
     them (bf16 for a bf16 model, so nothing is rounded); returns them as float32 numpy arrays.
 
-    `hidden.<i>` is the residual stream at layer boundary i: the embeddings for i = 0, then the
-    output of decoder block i. HF's `hidden_states` gives exactly that except for its last entry,
-    which Llama-family models take after the final RMSNorm, so the last block's raw output is
-    captured with a forward hook instead, and HF's last entry is kept as `final_norm`."""
+    `hidden.<i>` is the state passed between layers at boundary i: the embeddings for i = 0, then the
+    output of the i-th decoder-layer call (the residual stream for most models; for a model with
+    attention residuals such as Inkling 2 Mini, the partial block, which every later layer reads
+    alongside earlier boundaries). A model that runs some layers several times per token (Inkling's
+    layers 6 to 17, three passes) has a boundary per call, 49 for its 24 layers, and HF's
+    `hidden_states` records one entry per call too. It gives exactly the boundaries except
+    for its last entry, which Llama-family models take after the final RMSNorm, so the last call's
+    raw output is captured with forward hooks instead, and HF's last entry is kept as `final_norm`."""
     import torch
     from safetensors.torch import save_file
 
     layers = decoder_layers(model)
-    captured = {}
+    captured = {"calls": 0}
 
     def keep_output(module, args, output):
+        captured["calls"] += 1
         captured["last"] = output[0] if isinstance(output, (tuple, list)) else output
-    handle = layers[-1].register_forward_hook(keep_output)
+    handles = [layer.register_forward_hook(keep_output) for layer in layers]
     try:
         with torch.no_grad():
             x = torch.tensor([ids], device=model.device)
             out = model(input_ids=x, output_hidden_states=True, use_cache=False)
     finally:
-        handle.remove()
-    states = out.hidden_states
-    if "last" not in captured or len(states) != len(layers) + 1:
-        raise OracleError(f"{type(model).__name__} gave {len(states)} hidden states for {len(layers)} decoder layers, "
-                          "so its layer boundaries can't be matched up")
+        for handle in handles:
+            handle.remove()
+    states, calls = out.hidden_states, captured["calls"]
+    if calls == 0 or len(states) != calls + 1:
+        raise OracleError(f"{type(model).__name__} gave {len(states)} hidden states for {calls} calls of its "
+                          f"{len(layers)} decoder layers, so its layer boundaries can't be matched up")
     tensors = {"input_ids": x[0].to(torch.int64).cpu().contiguous(), "logits": out.logits[0].cpu().contiguous()}
     for i, h in enumerate(states[:-1]):
         tensors[f"hidden.{i}"] = h[0].cpu().contiguous()
-    tensors[f"hidden.{len(layers)}"] = captured["last"][0].cpu().contiguous()
+    tensors[f"hidden.{calls}"] = captured["last"][0].cpu().contiguous()
     tensors["final_norm"] = states[-1][0].cpu().contiguous()
     path.parent.mkdir(parents=True, exist_ok=True)
     save_file(tensors, str(path))
     return {k: (v.numpy() if k == "input_ids" else v.float().numpy()) for k, v in tensors.items()}
+
+
+FP32_EAGER = "sparkforge_eager_fp32"
+
+
+def eager_fp32(module, query, key, value, attention_mask, *args, **kwargs):
+    """The model's own eager attention (its module's `eager_attention_forward`) computed in float32:
+    every floating-point input (query, key, value, mask, and terms such as Inkling's position bias
+    and sinks) is upcast, so the scores, softmax and weighted sum are fp32, and the output is
+    rounded back to the query's dtype once. The reference attention of a model with no SDPA attention
+    (`attention_runs`)."""
+    import torch
+    own = getattr(sys.modules.get(type(module).__module__), "eager_attention_forward", None)
+    if own is None:
+        raise OracleError(f"{type(module).__name__}'s module has no eager_attention_forward to run in float32, so "
+                          "a model without SDPA attention has no reference")
+
+    def up(t):
+        return t.float() if isinstance(t, torch.Tensor) and t.is_floating_point() else t
+    out, weights = own(module, up(query), up(key), up(value), up(attention_mask), *map(up, args),
+                       **{k: up(v) for k, v in kwargs.items()})
+    return out.to(query.dtype), weights
+
+
+def model_loader(config, transformers) -> tuple:
+    """The auto class that builds the checkpoint's model, and the two attention implementations of
+    the floor (`attention_runs`). A checkpoint transformers maps to no causal LM class but to an
+    image-text-to-text one (Inkling 2 Mini) loads through that, and is run on input ids only."""
+    for auto in (transformers.AutoModelForCausalLM, transformers.AutoModelForImageTextToText):
+        try:
+            cls = auto._model_mapping[type(config)]
+        except KeyError:
+            continue
+        return auto, attention_runs(bool(getattr(cls, "_supports_sdpa", False)))
+    raise OracleError(f"transformers {transformers.__version__} has no causal LM or image-text-to-text class for "
+                      f"model_type {getattr(config, 'model_type', None)!r}, so no reference is available")
+
+
+def attention_runs(sdpa: bool) -> tuple[str, str]:
+    """The reference's attention and the floor's second run's, which differ only in rounding: SDPA
+    against eager, or for a model with no SDPA attention (Inkling's per-token sinks), eager computed
+    in float32 against eager. Either way the reference forms attention scores in fp32, as SDPA and
+    the serving engines do, where transformers' eager rounds them to the model's dtype. On Llama 3.2
+    1B, eager against float32 eager tracks SDPA against eager at every layer and passes an SDPA
+    engine (sparkforge-probes `SHA-1023-inkling-oracle`)."""
+    if sdpa:
+        return ("sdpa", "eager")
+    import transformers
+    from transformers.masking_utils import AttentionMaskInterface, eager_mask
+    transformers.AttentionInterface.register(FP32_EAGER, eager_fp32)
+    # Eager's mask too: transformers builds no mask at all for a name it has no mask function for,
+    # so the run would attend to later tokens.
+    AttentionMaskInterface.register(FP32_EAGER, eager_mask)
+    return (FP32_EAGER, "eager")
 
 
 def set_attention(model, impl: str) -> None:
@@ -822,10 +889,10 @@ def forward_timed(model, seq: dict, path: Path) -> dict:
     return {name: v.numpy() for name, v in tensors.items()}
 
 
-def _references(model, sets: dict, timed_doc: dict | None, so: Path, sj: Path) -> dict:
-    """Every reference and the floor; returns the floor."""
+def _references(model, sets: dict, timed_doc: dict | None, so: Path, sj: Path, runs: tuple[str, str]) -> dict:
+    """Every reference (attention `runs[0]`) and the floor (against `runs[1]`); returns the floor."""
     dirs = {"fixed": so, "held_out": sj}
-    set_attention(model, "sdpa")
+    set_attention(model, runs[0])
     # Each reference is checked as soon as it is written. Only the fixed set's are kept, for the
     # floor comparison below; a held-out one is dropped at once, so memory doesn't grow with the
     # size of the judge's set (float32 logits over a 128K vocabulary are 0.5 MB per token).
@@ -840,7 +907,7 @@ def _references(model, sets: dict, timed_doc: dict | None, so: Path, sj: Path) -
     for q in (timed_doc or {}).get("sequences", []):
         r = forward_timed(model, q, sj / "timed" / f"{q['ctx']}-{q['rep']}.safetensors")
         check_finite(r, f"the timed reference for context {q['ctx']} repeat {q['rep']}")
-    set_attention(model, "eager")
+    set_attention(model, runs[1])
     other = [forward_dump(model, ids, so / "floor" / "fixed" / f"{n}.safetensors")
              for n, ids in enumerate(sets["fixed"])]
     for n, o in enumerate(other):
@@ -857,7 +924,7 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
         max_tokens: int = 512, device: str = "auto", timed: Path | None = None) -> dict:
     """Records the reference and the floor for one checkpoint: the fixed set into `out`, the
     held-out set (texts from `held_out_prompts`) into `judge_out`. Returns `out`'s manifest. The
-    floor's two runs differ only in the attention implementation (sdpa, then eager). Nothing in
+    floor's two runs differ only in the attention implementation (`attention_runs`). Nothing in
     either directory changes unless the whole run succeeds. With `timed` (a speed bar run's judge
     directory), the timed-position references go into `judge_out` too."""
     import torch
@@ -892,7 +959,6 @@ def run(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, *, allow
 def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, cfg: dict, torch, transformers,
                 max_tokens: int, device: str, quant_kwargs: dict, quantization: dict | None,
                 timed: Path | None = None, layout: modelopt.Layout | None = None) -> dict:
-    from transformers import AutoModelForCausalLM
     check_held_out_path(held_out_prompts, out, judge_out)
     try:
         held_out = load_held_out(held_out_prompts)
@@ -951,12 +1017,16 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             # local directory, so the oracle never needs the network and fetches nothing. Quantizers that
             # ask for Hub kernels regardless fail inside hub_closed(); quant_kwargs dequantizes those
             # that can (quantization_plan).
+            config = approved_config(load_cfg, transformers)
+            auto, runs = model_loader(config, transformers)
             with sequential_load(), pread_shards(), \
                     modelopt.fp8_tables(layout) if layout is not None else contextlib.nullcontext():
-                model, info = AutoModelForCausalLM.from_pretrained(
-                    source, config=approved_config(load_cfg, transformers), dtype=torch.bfloat16, use_safetensors=True,
-                    trust_remote_code=False, attn_implementation="sdpa", device_map=device, use_kernels=False,
+                model, info = auto.from_pretrained(
+                    source, config=config, dtype=torch.bfloat16, use_safetensors=True,
+                    trust_remote_code=False, attn_implementation=runs[0], device_map=device, use_kernels=False,
                     local_files_only=True, output_loading_info=True, **quant_kwargs)
+        except OracleError:
+            raise
         except Exception as e:  # any loader failure means no reference
             raise OracleError(f"HF transformers couldn't load {source}, so no reference is available: "
                               f"{type(e).__name__}: {e}") from e
@@ -978,7 +1048,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
             with gpu_mod.Watch({os.getpid()}) if gpu_on else gpu_mod.Unwatched() as watch:
                 if watch.clean:  # a process already listed at the start spoils the pass before it runs
                     try:
-                        noise = _references(model, sets, timed_doc, so, sj)
+                        noise = _references(model, sets, timed_doc, so, sj, runs)
                     except torch.cuda.OutOfMemoryError as e:  # retried only if another process overlapped
                         failed = e
             if watch.clean:
@@ -996,7 +1066,7 @@ def _run_locked(ckpt: Path, out: Path, judge_out: Path, held_out_prompts: Path, 
         else:
             raise OracleError(f"every one of {OVERLAP_RETRIES + 1} reference runs was overlapped by another GPU process "
                               f"({watch.why()}); the oracle never stops another process, so free the GPU and rerun")
-        (so / "floor.json").write_text(json.dumps({"runs": ["sdpa", "eager"], **noise}, indent=2,
+        (so / "floor.json").write_text(json.dumps({"runs": list(runs), **noise}, indent=2,
                                                   allow_nan=False) + "\n")
         if checkpoint_identity(ckpt) != identity:
             raise OracleError(f"{ckpt} changed during the run (its identity before loading differs from its identity "

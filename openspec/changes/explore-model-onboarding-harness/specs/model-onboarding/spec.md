@@ -58,6 +58,14 @@ Before the first agent starts, the oracle SHALL load the checkpoint in HF transf
 - **WHEN** the model carries several residual streams, as Qwen4's hyper-connections do
 - **THEN** each layer boundary, the last block's output included, holds every stream side by side, boundary 0 holds the embeddings repeated once per stream, and the state recorded beside the boundaries as the input to the output head is the streams' mixed state
 
+#### Scenario: Model that runs a layer more than once
+- **WHEN** the model runs some decoder layers several times per token, as Inkling 2 Mini runs layers 6 to 17 three times
+- **THEN** each layer boundary after the embeddings is the output of one decoder-layer call, in call order, so Inkling 2 Mini's 24 layers give 49 boundaries; for a model with attention residuals that output is the state the model passes to the next call, not a running sum of every layer
+
+#### Scenario: Checkpoint with only a conditional-generation class
+- **WHEN** HF transformers maps the checkpoint's model type to no causal LM class but to an image-text-to-text class, as for Inkling 2 Mini
+- **THEN** the oracle loads it through that class and runs its text path on token ids only
+
 #### Scenario: Architecture HF transformers can't load
 - **WHEN** HF transformers can't load the checkpoint
 - **THEN** the run stops before any agent starts and the report says no reference was available
@@ -89,6 +97,18 @@ The correctness gate's limits are multiples of the reference's noise floor, so t
 #### Scenario: Identical runs
 - **WHEN** the two reference runs give bit-identical outputs, so the floor would be zero
 - **THEN** the oracle reports that it couldn't measure a floor and the run stops before any agent starts
+
+### Requirement: The floor's two runs differ only in attention arithmetic
+
+The reference SHALL use SDPA attention and the floor's second run eager attention when the model's transformers class supports SDPA. Otherwise the reference SHALL use the model's own eager attention computed in float32 (its inputs, scores, softmax and weighted sum, with eager's causal mask) and the second run plain eager attention.
+
+#### Scenario: Model without SDPA attention
+- **WHEN** the model's transformers class has no SDPA attention, as Inkling 2 Mini's does not
+- **THEN** the reference uses the model's own eager attention computed in float32 with eager's causal mask, the floor's second run uses plain eager attention, and the floor file names both runs
+
+#### Scenario: Model with SDPA attention
+- **WHEN** the model's transformers class supports SDPA
+- **THEN** the reference uses SDPA and the floor's second run eager attention
 
 ### Requirement: The oracle runs no remote modelling code on the host
 
