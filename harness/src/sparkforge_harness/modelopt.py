@@ -32,6 +32,16 @@ float32, then to bfloat16):
 - FP8, per tensor: `shard_<i>.weight` F8_E4M3 [rows_i, dim] for i = 0..n-1, concatenated in index
   order; `weight_scale` [1]. value = e4m3 * weight_scale.
 
+Inkling 2 Mini declares its layout in `hf_quant_config.json` (`quant_method: inkling2`), not in
+`quantized_layers`: parameter groups that list every weight, each with its format. Its experts are
+stacked per layer, `w13_weight` [experts, out, ...] and `w2_weight`. NVFP4 ones carry `_scale` (E4M3,
+one per 16) and an outer scale per expert, `_amax` [experts] / `_outer_scale_denominator` [1],
+rounded once to float32; MXFP8 ones carry `_scale` (E8M0 as U8, one per 32). The arithmetic is
+that of transformers' own conversion (`Inkling2LoopDequantizeExperts`), except that transformers
+5.26.0 casts `_amax` to bfloat16 before the conversion sees it; the harness keeps it float32, as
+stored and as vLLM and SGLang use it. That conversion reads whatever scales it finds: without
+`_amax` it decodes NVFP4 codes as MXFP8, and with no scale at all it casts.
+
 `k_scale` and `v_scale` on the attention projections quantize the KV cache at inference
 (`kv_cache_scheme`); like `input_scale` they must be present where declared and are not applied.
 """
@@ -98,6 +108,7 @@ class Layout:
     tables: list = field(default_factory=list)
     files: dict = field(default_factory=dict)    # tensor -> safetensors file name
     header: dict = field(default_factory=dict)   # tensor -> {"dtype", "shape", ...}
+    activations: dict = field(default_factory=dict)  # group -> the activation quantization it declares
 
     def consumed(self) -> set:
         """Every checkpoint tensor the quantized layers account for."""
@@ -115,7 +126,12 @@ class Layout:
         for lin in self.linears:
             for role in lin.unapplied:
                 unapplied[role] = unapplied.get(role, 0) + 1
+        declared = {"activations_declared": {
+            "by_group": self.activations, "applied": False,
+            "why": "the reference computes activations in bfloat16; it doesn't apply the quantization the checkpoint "
+                   "declares for them"}} if self.activations else {}
         return {
+            **declared,
             "quant_method": "modelopt",
             "weights": ("dequantized to bfloat16 by the harness's ModelOpt reader; FP8 embedding tables kept in FP8 "
                         "and dequantized row by row on lookup, which gives the same values"),
@@ -282,10 +298,16 @@ def _fp8_table(header: dict, name: str, parts: int) -> Table:
     return Table(name, tuple(shards), f"{name}.weight_scale", rows, dim)
 
 
-def _qwen4_moe(cfg: dict, layers: dict, header: dict, kv: bool) -> tuple[list, list]:
+def _qwen4_moe(ckpt: Path, cfg: dict, header: dict) -> tuple[list, list, dict]:
     """Qwen4-35B-A3B as ModelOpt exports it: NVFP4 routed experts (`...mlp.experts`, one linear layer
     per expert and projection), MXFP8 attention and linear-attention projections, and the PLE n-gram
     table as one per-tensor FP8 table in `split_ngram_parts` shards."""
+    qc = cfg.get("quantization_config") or {}
+    layers = qc.get("quantized_layers")
+    if not isinstance(layers, dict) or not layers:
+        raise ModelOptError("quantization_config has no quantized_layers, so which layers are quantized, and how, "
+                            "isn't declared")
+    kv = bool(qc.get("kv_cache_scheme") or qc.get("kv_cache_quant_algo"))
     text = cfg.get("text_config") or {}
     experts, parts = text.get("num_experts"), text.get("split_ngram_parts")
     linears, tables = [], []
@@ -318,12 +340,98 @@ def _qwen4_moe(cfg: dict, layers: dict, header: dict, kv: bool) -> tuple[list, l
         else:
             raise ModelOptError(f"quantized layer {name} is {algo} (group size {group}), which the harness can't read "
                                 f"for qwen4_moe; it reads NVFP4 and MXFP8 linear layers and the FP8 n-gram table")
-    return linears, tables
+    return linears, tables, {}
 
 
-# The architectures whose ModelOpt layout the harness checks. Inkling 2 Mini (`inkling2_loop`) is added
-# by SHA-1023, with its own reader.
-LAYOUTS = {"qwen4_moe": _qwen4_moe}
+INKLING_EXPERTS = re.compile(r"model\.llm\.layers\.(0|[1-9][0-9]*)\.mlp\.experts\.w(13|2)_weight")
+INKLING_CAST = {"float32": "F32", "bfloat16": "BF16"}
+
+
+def _inkling_experts(header: dict, name: str, algo: str, experts) -> Linear:
+    if INKLING_EXPERTS.fullmatch(name) is None:
+        raise ModelOptError(f"{algo} tensor {name} isn't model.llm.layers.<i>.mlp.experts.w13_weight or w2_weight, "
+                            f"the only {algo} tensors inkling2_loop has")
+    w = _need(header, name, name, f"{algo} weight", {"U8"} if algo == "NVFP4" else {"F8_E4M3"})
+    group = 16 if algo == "NVFP4" else 32
+    if len(w["shape"]) != 3 or w["shape"][0] != experts:
+        raise ModelOptError(f"{name} has shape {w['shape']}, not [{experts} experts, out, in]")
+    e, rows, cols = w["shape"]
+    cols *= 2 if algo == "NVFP4" else 1
+    if cols % group:
+        raise ModelOptError(f"{name} holds {cols} values per row, not a multiple of the group size {group}")
+    scales = {"block": f"{name}_scale"}
+    if algo == "NVFP4":
+        _need(header, f"{name}_scale", name, "NVFP4 block scale", {"F8_E4M3"}, [e, rows, cols // group])
+        _need(header, f"{name}_amax", name, "NVFP4 per-expert amax", {"F32"}, [e])
+        _need(header, f"{name}_outer_scale_denominator", name, "NVFP4 outer scale denominator", {"F32"},
+              SCALAR_SHAPES)
+        scales |= {"amax": f"{name}_amax", "denominator": f"{name}_outer_scale_denominator"}
+    else:
+        _need(header, f"{name}_scale", name, "MXFP8 block scale", {"U8", "F8_E8M0"}, [e, rows, cols // group])
+    return Linear(name, algo, group, name, scales, {})
+
+
+def _inkling2_loop(ckpt: Path, cfg: dict, header: dict) -> tuple[list, list, dict]:
+    """Inkling 2 Mini as Thinking Machines exports it: `hf_quant_config.json` lists every tensor
+    exactly once in a group, cast (float32 or bfloat16) or quantized (the NVFP4 and the MXFP8
+    experts), and the only tensors it leaves out are the quantized experts' scales. Its `mtp` groups
+    list the multi-token-prediction weights, which this checkpoint doesn't hold and the oracle
+    doesn't load, so only `model` groups are checked."""
+    try:
+        hq = json.loads((ckpt / "hf_quant_config.json").read_text())
+    except (OSError, ValueError) as e:
+        raise ModelOptError(f"hf_quant_config.json isn't readable JSON ({type(e).__name__}: {e}), so which tensors are "
+                            f"quantized, and how, isn't declared") from e
+    hq = hq if isinstance(hq, dict) else {}
+    model = hq.get("model") if isinstance(hq.get("model"), dict) else {}
+    groups = model.get("parameter_groups")
+    if hq.get("quant_method") != "inkling2" or not isinstance(groups, list) or not groups:
+        raise ModelOptError("hf_quant_config.json has no inkling2 model.parameter_groups, so which tensors are "
+                            "quantized, and how, isn't declared")
+    experts = (cfg.get("text_config") or {}).get("n_routed_experts")
+    linears, listed, activations = [], set(), {}
+    for i, g in enumerate(groups):
+        tensors = g.get("tensors") if isinstance(g, dict) else None
+        if not isinstance(tensors, list) or not tensors:
+            raise ModelOptError(f"hf_quant_config.json parameter group {i} lists no tensors")
+        kind = (g.get("compute_dtype"), g.get("output_dtype"), g.get("weight_transform"),
+                g.get("weight_scale_format"), g.get("weight_block_shape"))
+        for name in tensors:
+            if not isinstance(name, str) or name in listed:
+                raise ModelOptError(f"hf_quant_config.json lists {name!r} twice or not as a name")
+            listed.add(name)
+            if kind[:3] in {(k, k, "cast") for k in INKLING_CAST}:
+                _need(header, name, f"parameter group {i}", "tensor it lists", {INKLING_CAST[kind[0]]})
+            elif kind == ("nvfp4", "uint8", "nvfp4_nearest", "amax_denominator", [1, 16]):
+                linears.append(_inkling_experts(header, name, "NVFP4", experts))
+            elif kind == ("mxfp8", "float8_e4m3fn", "mxfp8_nearest", None, [32, 32]):
+                linears.append(_inkling_experts(header, name, "MXFP8", experts))
+            else:
+                raise ModelOptError(f"hf_quant_config.json parameter group {i} is {kind}, which the harness can't "
+                                    f"read for inkling2_loop; it reads float32 and bfloat16 casts and the NVFP4 "
+                                    f"(amax / denominator) and MXFP8 experts")
+        if g.get("required_activation_quantization"):
+            activations[f"group {i} ({kind[0]}, {len(tensors)} tensors)"] = g["required_activation_quantization"]
+    # transformers reads every scale it finds beside an expert weight: one hf_quant_config.json doesn't
+    # account for (an `_amax` beside an MXFP8 expert) would change how that expert decodes.
+    layers = (cfg.get("text_config") or {}).get("num_hidden_layers")
+    if not isinstance(layers, int) or layers < 1:
+        raise ModelOptError(f"text_config.num_hidden_layers is {layers!r}, so the experts can't be checked")
+    # A projection missing from both the groups and the checkpoint would otherwise pass unnoticed here.
+    for name in (f"model.llm.layers.{i}.mlp.experts.w{p}_weight" for i in range(layers) for p in (13, 2)):
+        if name not in listed:
+            raise ModelOptError(f"hf_quant_config.json lists no {name.split('.')[-1]} for layer "
+                                f"{name.split('.')[3]} ({name}), so that layer's experts would load without it")
+    accounted = listed | {s for lin in linears for s in lin.scales.values()}
+    unlisted = sorted(set(header) - accounted)
+    if unlisted:
+        raise ModelOptError(f"tensors neither hf_quant_config.json nor a quantized expert accounts for: "
+                            f"{_names(unlisted)}")
+    return linears, [], activations
+
+
+# The architectures whose quantized layout the harness checks, each with its own reader.
+LAYOUTS = {"qwen4_moe": _qwen4_moe, "inkling2_loop": _inkling2_loop}
 
 
 def check_layout(ckpt: Path, cfg: dict) -> Layout:
@@ -333,15 +441,9 @@ def check_layout(ckpt: Path, cfg: dict) -> Layout:
     if model_type not in LAYOUTS:
         raise ModelOptError(f"model_type {model_type!r} has no ModelOpt layout check (the harness checks "
                             f"{', '.join(sorted(LAYOUTS))})")
-    qc = cfg.get("quantization_config") or {}
-    layers = qc.get("quantized_layers")
-    if not isinstance(layers, dict) or not layers:
-        raise ModelOptError("quantization_config has no quantized_layers, so which layers are quantized, and how, "
-                            "isn't declared")
     header, files = read_headers(ckpt)
-    kv = bool(qc.get("kv_cache_scheme") or qc.get("kv_cache_quant_algo"))
-    linears, tables = LAYOUTS[model_type](cfg, layers, header, kv)
-    layout = Layout(model_type, linears, tables, files, header)
+    linears, tables, activations = LAYOUTS[model_type](ckpt, cfg, header)
+    layout = Layout(model_type, linears, tables, files, header, activations)
     consumed = layout.consumed()
     stray_quantized = sorted(k for k, v in header.items() if v["dtype"] in QUANTIZED_STORAGE and k not in consumed)
     if stray_quantized:
@@ -386,10 +488,24 @@ def dequantize_fp8(values, scale):
 
 
 def dequantize_linear(lin: Linear, get):
-    """The BF16 weight of one quantized linear layer; `get(name)` reads a checkpoint tensor."""
+    """The BF16 weight of one quantized linear layer; `get(name)` reads a checkpoint tensor. Stacked
+    experts ([experts, out, in], Inkling's) are dequantized one expert at a time."""
+    import torch
+    weight, block = get(lin.weight), get(lin.scales["block"])
+    if weight.dim() == 2:
+        if lin.algo == "NVFP4":
+            return dequantize_nvfp4(weight, block, get(lin.scales["global"]), lin.group)
+        return dequantize_mxfp8(weight, block, lin.group)
     if lin.algo == "NVFP4":
-        return dequantize_nvfp4(get(lin.weight), get(lin.scales["block"]), get(lin.scales["global"]), lin.group)
-    return dequantize_mxfp8(get(lin.weight), get(lin.scales["block"]), lin.group)
+        # One outer scale per expert, amax / denominator rounded once to float32, from the float32 amax
+        # (transformers' own load rounds amax to bfloat16 first).
+        outer = get(lin.scales["amax"]).float() / get(lin.scales["denominator"]).float().reshape(())
+    rows, cols = weight.shape[1], weight.shape[2] * (2 if lin.algo == "NVFP4" else 1)
+    out = torch.empty((weight.shape[0], rows, cols), dtype=torch.bfloat16)
+    for e in range(weight.shape[0]):
+        out[e] = (dequantize_nvfp4(weight[e], block[e], outer[e], lin.group) if lin.algo == "NVFP4"
+                  else dequantize_mxfp8(weight[e], block[e], lin.group))
+    return out
 
 
 def output_bytes(layout: Layout) -> int:
@@ -398,8 +514,8 @@ def output_bytes(layout: Layout) -> int:
     consumed = layout.consumed()
     total = 0
     for lin in layout.linears:
-        out, cols = layout.header[lin.weight]["shape"]
-        total += 2 * out * (2 * cols if lin.algo == "NVFP4" else cols)
+        shape = layout.header[lin.weight]["shape"]
+        total += 2 * math.prod(shape) * (2 if lin.algo == "NVFP4" else 1)
     for k, v in layout.header.items():
         if k not in consumed:
             total += v["data_offsets"][1] - v["data_offsets"][0]
@@ -535,6 +651,8 @@ def fill_tables(model, ckpt: Path, layout: Layout) -> None:
     import torch
     from safetensors import safe_open
 
+    if not layout.tables:  # nothing to fill, and a model without FP8 tables needn't have Qwen4's structure
+        return
     layers = model.model.layers
     want = {}
     for i, layer in enumerate(layers):
