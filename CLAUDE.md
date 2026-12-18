@@ -27,6 +27,10 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
   (mirror), cloned at `~/Developer/experiments/sparkforge-probes` on m5. Each ticket gets a
   `SHA-<n>-<slug>/` directory, and each experiment has a README naming the command, the host and
   the PR.
+- **Scripts:** `save-run.sh`, `spark-sync.sh` and `spark-reap.sh` are in that repo's `tools/`
+  directory, not in sparkforge: `tools/spark-reap.sh` alone does not exist here. Run them as
+  `~/Developer/experiments/sparkforge-probes/tools/<name>` from inside a sparkforge checkout; the
+  `tools/<name>` forms below mean that path.
 - **Inputs:** a hand-written script, standalone `.cu` prototype, patch or small data file that runs
   on spark-5 or produces a number for a PR goes there from the start, not in a session scratchpad
   (files under `/private/tmp` disappear after about 3 days). Commit and push it before the PR cites
@@ -42,12 +46,16 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
   created and refreshed only by `tools/spark-sync.sh <ticket>` from sparkforge-probes. The script
   mirrors the checkout (rsync `--delete`, so nothing hand-written survives there) and writes a
   `.sparkforge-owner` marker naming the ticket, branch and commit. Point `save-run.sh` at it with
-  `REMOTE_DIR=~/experiments/sparkforge-sha<n>`. Hand-written inputs never live only on spark-5;
-  they go in sparkforge-probes first.
+  `REMOTE_DIR=~/experiments/sparkforge-sha<n>`. A ticket's second directory (a paired run's base,
+  a variant) is `SUFFIX=<s> tools/spark-sync.sh <ticket>`, `~/experiments/sparkforge-sha<n>-<s>`,
+  with `<s>` lowercase letters and digits. Hand-written inputs never live only on spark-5; they go
+  in sparkforge-probes first.
 - **Deleting a ticket's directory (automatic):** after the PR merges and the issue is Done, the
-  session that owns the ticket runs `tools/spark-reap.sh <ticket> --pr <n>` without asking. It
-  moves the directory to `~/experiments/.trash/` only if all of these hold, and otherwise changes
-  nothing:
+  session that owns the ticket runs `tools/spark-reap.sh <ticket> --pr <n>` without asking
+  (`--dry-run` shows what it would move). `SUFFIX=<s>` reaps the ticket's `-<s>` directory. A
+  marked directory is reaped this way, never moved by hand, because a hand move skips every check
+  below. The script moves the directory to `~/experiments/.trash/<UTC date>-<name>` only if all of
+  these hold, and otherwise changes nothing:
   - the marker names that ticket;
   - the PR is merged, and the marker's commit is its merge commit or one of its commits;
   - every file except rebuildable output (`target/`, `__pycache__/`, `emit/`, `*.sqlite`) is
@@ -56,7 +64,9 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
     a fetch;
   - no process has its working directory or an open file under it.
   Put the script's manifest line in the completion note. `spark-reap.sh --purge` deletes trash
-  older than 7 days.
+  entries dated more than 7 days ago, by the name's prefix (`20261218-<name>` or
+  `2026-12-18-<name>`); a name with no date is listed as kept, and `--purge --dry-run` lists what
+  it would delete and removes nothing.
 - **If `spark-reap.sh` refuses:** copy any unique file to sparkforge-probes and push it, then ask
   for an explicit go-ahead naming the directory, as for any other directory.
 - **Every other directory** under spark-5 `~/experiments` (no marker, or another ticket's: the
