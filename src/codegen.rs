@@ -2638,13 +2638,14 @@ constexpr int N = @N@, K = @K@, WARPS = @WARPS@, RPW = @RPW@;
 // sign-and-mantissa bytes (lane L's 16 at 16 L), then from EXP0 one 512-byte segment per four
 // steps with the exponent codes (lane L's 16 at 16 L, 4 a step), and a last group of two steps
 // in 256 bytes (8 a lane).
-constexpr int STEPS = K / 256, ROW = K + K / 2, QUADS = STEPS / 4, EXP0 = (STEPS / 2) * 512;
+constexpr int STEPS = K / 256, ROW = K + K / 2, QUADS = STEPS / 4, REST = STEPS % 4, EXP0 = (STEPS / 2) * 512;
 static_assert(K % 512 == 0 && K <= 65536, "12-bit rows hold whole step pairs and 16-bit columns");
 // The 8 weights of one step as f32, each with its BF16 bits: m0 and m1 are the sign-and-mantissa
 // bytes of elements 0-3 and 4-7, e their exponent codes (element j in bits 4j) and base the row's
 // exponent base << 23. Code 15 is an escape: the weight's bits are the entry for its column among
 // the row's escapes, entries (column << 16) | bits. `range` is the row's entry in the row table,
-// read only here: holding each row's escape range in registers cost 10 more per thread.
+// read only here: holding each row's escape range in registers took 90 registers a thread in
+// place of 80 (2 CTAs per SM in place of 3) for no measured gain.
 __device__ __forceinline__ void decode8(unsigned m0, unsigned m1, unsigned e, unsigned base, int col0,
                                         const unsigned* __restrict__ escapes, const unsigned* __restrict__ range, float* f) {
 #pragma unroll
@@ -2692,24 +2693,48 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
     acc[r] = 0.f;
     base[r] = __ldg(table + 2 * min(row0 + r, N - 1) + 1);
   }
-  // Two steps at a time: every row's mantissa vector and exponent word are loaded before any
-  // arithmetic. Four steps at a time read the same bandwidth at 90 registers a thread, against
-  // 62 here (sparkforge-probes SHA-916-decode-byte-budget/bf12-variants).
+  // Four steps at a time: every row's two mantissa vectors and its exponent vector are loaded
+  // before any arithmetic (12 loads in flight with 4 rows per warp). Two steps at a time took
+  // fewer registers but ran about 100 us slower at lm_head's shape on GB10 (sparkforge-probes
+  // SHA-916-decode-byte-budget/bf12-variants).
 #pragma unroll 1
-  for (int p = 0; p < STEPS / 2; ++p) {
-    uint4 a[RPW]; uint2 ex[RPW];
-    // A full group of four steps holds 16 exponent bytes a lane, 8 for each pair; a last group
-    // of two steps holds 8.
-    const int q = p / 2, eoff = q < QUADS ? 16 * lane + 8 * (p & 1) : 8 * lane;
+  for (int q = 0; q < QUADS; ++q) {
+    uint4 a[RPW], b[RPW], ex[RPW];
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
       const unsigned char* row = P + (size_t)min(row0 + r, N - 1) * ROW;
-      a[r] = __ldcs(reinterpret_cast<const uint4*>(row + p * 512) + lane);
-      ex[r] = __ldcs(reinterpret_cast<const uint2*>(row + EXP0 + q * 512 + eoff));
+      a[r] = __ldcs(reinterpret_cast<const uint4*>(row + (2 * q) * 512) + lane);
+      b[r] = __ldcs(reinterpret_cast<const uint4*>(row + (2 * q + 1) * 512) + lane);
+      ex[r] = __ldcs(reinterpret_cast<const uint4*>(row + EXP0 + q * 512) + lane);
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const int c = lane + 32 * (4 * q + s);
+      float xf[8]; unpack8(xs[c], xf);
+#pragma unroll
+      for (int r = 0; r < RPW; ++r) {
+        if (row0 + r < N) {
+          const uint4 m = s < 2 ? a[r] : b[r];
+          const unsigned m0 = (s & 1) ? m.z : m.x, m1 = (s & 1) ? m.w : m.y;
+          const unsigned e = s == 0 ? ex[r].x : s == 1 ? ex[r].y : s == 2 ? ex[r].z : ex[r].w;
+          float wf[8]; decode8(m0, m1, e, base[r], 8 * c, escapes, table + 2 * (row0 + r), wf);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) acc[r] += wf[j] * xf[j];
+        }
+      }
+    }
+  }
+  if (REST == 2) {
+    uint4 a[RPW]; uint2 ex[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+      const unsigned char* row = P + (size_t)min(row0 + r, N - 1) * ROW;
+      a[r] = __ldcs(reinterpret_cast<const uint4*>(row + (2 * QUADS) * 512) + lane);
+      ex[r] = __ldcs(reinterpret_cast<const uint2*>(row + EXP0 + QUADS * 512) + lane);
     }
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
-      const int c = lane + 32 * (2 * p + s);
+      const int c = lane + 32 * (4 * QUADS + s);
       float xf[8]; unpack8(xs[c], xf);
 #pragma unroll
       for (int r = 0; r < RPW; ++r) {
