@@ -2626,6 +2626,143 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 }
 "#;
 
+/// Arguments of the 12-bit BF16 GEMV, in launch order: the packed rows, the row table and the
+/// escape table (`crate::bf12`), then the activation and the output.
+pub const BF12_ARGS: [&str; 5] = ["P", "table", "escapes", "x", "y"];
+
+const GEMV_BF12: &str = r#"
+namespace @NS@ {
+constexpr int N = @N@, K = @K@, WARPS = @WARPS@, RPW = @RPW@;
+// A row is STEPS steps of 256 columns: lane L owns the 8 elements of vector L + 32 s in step s,
+// as in the BF16 GEMV. Packed, it is ROW bytes: one 512-byte segment per pair of steps with the
+// sign-and-mantissa bytes (lane L's 16 at 16 L), then from EXP0 one 512-byte segment per four
+// steps with the exponent codes (lane L's 16 at 16 L, 4 a step), and a last group of two steps
+// in 256 bytes (8 a lane).
+constexpr int STEPS = K / 256, ROW = K + K / 2, QUADS = STEPS / 4, REST = STEPS % 4, EXP0 = (STEPS / 2) * 512;
+static_assert(K % 512 == 0 && K <= 65536, "12-bit rows hold whole step pairs and 16-bit columns");
+// The 8 weights of one step as f32, each with its BF16 bits: m0 and m1 are the sign-and-mantissa
+// bytes of elements 0-3 and 4-7, e their exponent codes (element j in bits 4j) and base the row's
+// exponent base << 23. Code 15 is an escape: the weight's bits are the entry for its column among
+// the row's escapes [e0, e1), entries (column << 16) | bits.
+__device__ __forceinline__ void decode8(unsigned m0, unsigned m1, unsigned e, unsigned base, int col0,
+                                        const unsigned* __restrict__ escapes, unsigned e0, unsigned e1, float* f) {
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const unsigned b = ((j < 4 ? m0 : m1) >> (8 * (j & 3))) & 0xffu;
+    f[j] = __uint_as_float(((b & 0x80u) << 24) | (base + (((e >> (4 * j)) & 15u) << 23)) | ((b & 0x7fu) << 16));
+  }
+  if (((e & (e >> 1) & (e >> 2) & (e >> 3)) & 0x11111111u) != 0u) {  // some code is 15: about 1 weight in 10,000
+#pragma unroll 1
+    for (int j = 0; j < 8; ++j) {
+      if (((e >> (4 * j)) & 15u) != 15u) continue;
+#pragma unroll 1
+      for (unsigned i = e0; i < e1; ++i) {
+        const unsigned v = __ldg(escapes + i);
+        if ((v >> 16) == (unsigned)(col0 + j)) { f[j] = __uint_as_float(v << 16); break; }
+      }
+    }
+  }
+}
+}
+// Decode GEMV y[N] = W[N,K] . x[K] over BF16 weights stored in the lossless 12-bit form. Each
+// weight's BF16 bits are rebuilt in registers and summed in the BF16 GEMV's lane ownership and
+// order, so y has the BF16 GEMV's bits.
+extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
+@ENTRY@(const unsigned char* __restrict__ P, const unsigned* __restrict__ table, const unsigned* __restrict__ escapes,
+        const bf16* __restrict__ x, bf16* __restrict__ y) {
+  using namespace @NS@;
+  // This CTA's packed rows are contiguous: ROW bytes each, a multiple of 16.
+  if (threadIdx.x == 0) {
+    const int first = blockIdx.x * WARPS * RPW;
+    if (first < N) prefetch_l2(P + (size_t)first * ROW, (unsigned)(min(WARPS * RPW, N - first) * ROW));
+  }
+  pdl_entry();
+  extern __shared__ uint4 xs[];  // K/8 vectors
+  for (int c = threadIdx.x; c < K / 8; c += WARPS * 32) xs[c] = reinterpret_cast<const uint4*>(x)[c];
+  __syncthreads();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int row0 = (blockIdx.x * WARPS + warp) * RPW;
+  if (row0 >= N) return;
+  float acc[RPW];
+  unsigned base[RPW], e0[RPW], e1[RPW];
+#pragma unroll
+  for (int r = 0; r < RPW; ++r) {
+    acc[r] = 0.f;
+    const int row = min(row0 + r, N - 1);
+    e0[r] = __ldg(table + 2 * row); base[r] = __ldg(table + 2 * row + 1); e1[r] = __ldg(table + 2 * row + 2);
+  }
+  // Four steps at a time: every row's three loads are issued before any arithmetic.
+#pragma unroll 1
+  for (int q = 0; q < QUADS; ++q) {
+    uint4 a[RPW], b[RPW], ex[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+      const unsigned char* row = P + (size_t)min(row0 + r, N - 1) * ROW;
+      a[r] = __ldcs(reinterpret_cast<const uint4*>(row + (2 * q) * 512) + lane);
+      b[r] = __ldcs(reinterpret_cast<const uint4*>(row + (2 * q + 1) * 512) + lane);
+      ex[r] = __ldcs(reinterpret_cast<const uint4*>(row + EXP0 + q * 512) + lane);
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const int c = lane + 32 * (4 * q + s);
+      float xf[8]; unpack8(xs[c], xf);
+#pragma unroll
+      for (int r = 0; r < RPW; ++r) {
+        if (row0 + r < N) {
+          const uint4 m = s < 2 ? a[r] : b[r];
+          const unsigned m0 = (s & 1) ? m.z : m.x, m1 = (s & 1) ? m.w : m.y;
+          const unsigned e = s == 0 ? ex[r].x : s == 1 ? ex[r].y : s == 2 ? ex[r].z : ex[r].w;
+          float wf[8]; decode8(m0, m1, e, base[r], 8 * c, escapes, e0[r], e1[r], wf);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) acc[r] += wf[j] * xf[j];
+        }
+      }
+    }
+  }
+  if (REST == 2) {
+    uint4 a[RPW]; uint2 ex[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+      const unsigned char* row = P + (size_t)min(row0 + r, N - 1) * ROW;
+      a[r] = __ldcs(reinterpret_cast<const uint4*>(row + (2 * QUADS) * 512) + lane);
+      ex[r] = __ldcs(reinterpret_cast<const uint2*>(row + EXP0 + QUADS * 512) + lane);
+    }
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      const int c = lane + 32 * (4 * QUADS + s);
+      float xf[8]; unpack8(xs[c], xf);
+#pragma unroll
+      for (int r = 0; r < RPW; ++r) {
+        if (row0 + r < N) {
+          float wf[8]; decode8(s ? a[r].z : a[r].x, s ? a[r].w : a[r].y, s ? ex[r].y : ex[r].x, base[r], 8 * c, escapes, e0[r], e1[r], wf);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) acc[r] += wf[j] * xf[j];
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < RPW; ++r) {
+    const float s = warp_sum(acc[r]);
+    if (lane == 0 && row0 + r < N) y[row0 + r] = __float2bfloat16(s);
+  }
+}
+"#;
+
+/// The 12-bit GEMV for `g` (a linear the plan packed, `GemvPlan::bf12`): its source appended to
+/// `src` and its manifest entry, generated when the staged activation fits a block and the width
+/// has a 12-bit layout, else planned with no source. A packed linear never gets the BF16 GEMV.
+fn bf12_kernel(g: &crate::plan::GemvPlan, smem_limit: u32, src: &mut String) -> KernelEntry {
+    let entry = format!("gemv_{}", g.linear);
+    let generated = g.smem_bytes <= smem_limit && crate::bf12::check_width(g.k as usize).is_ok();
+    if generated {
+        *src += &fill(GEMV_BF12, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("N", g.n.to_string()),
+            ("K", g.k.to_string()), ("WARPS", g.warps_per_block.to_string()), ("RPW", g.rows_per_warp.to_string())]);
+    }
+    KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes,
+        status: if generated { "generated" } else { "planned" }, args: BF12_ARGS.to_vec() }
+}
+
 const FP4_HELPERS: &str = r#"
 #include <cuda_fp16.h>
 // NVFP4 helpers (GEMV_FP4). One cvt per byte: two E2M1 codes (low nibble first) to an f16 pair.
@@ -3136,6 +3273,10 @@ pub fn generate(p: &Plan) -> Generated {
                 }
             }
             let gemv = p.gemv.iter().find(|g| g.linear == o.name);
+            if let Some(g) = gemv.filter(|g| g.bf12) {
+                kernels.push(bf12_kernel(g, p.target.smem_per_block_optin, &mut src));
+                continue;
+            }
             if matches!(o.name.as_str(), "lm_head" | "ple_key_proj" | "ple_value_proj")
                 && o.format == Some(crate::config::WeightFormat::Bf16)
             {
@@ -3241,6 +3382,10 @@ pub fn generate(p: &Plan) -> Generated {
     let (mut helpers, mut mx8_helpers) = (false, false);
     for g in &p.gemv {
         let entry = format!("gemv_{}", g.linear);
+        if g.bf12 {
+            kernels.push(bf12_kernel(g, p.target.smem_per_block_optin, &mut src));
+            continue;
+        }
         if let Some(f) = &g.fp4 {
             if !std::mem::replace(&mut helpers, true) { src += FP4_HELPERS; }
             src += &fp4_source(&entry, g, f);

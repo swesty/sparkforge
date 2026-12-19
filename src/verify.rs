@@ -3126,6 +3126,119 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// The 12-bit GEMV of a packed linear (gpu-verification "The 12-bit GEMV is checked bitwise
+    /// against the BF16 GEMV"). Random BF16 weights with planted escapes (row 0 and the last row:
+    /// a zero in the first column and a subnormal in the last; row 1: exactly the per-row limit
+    /// of zeros, negative zeros and subnormals) are packed by the loader's packer and run through
+    /// the kernel; the BF16 GEMV of the same launch shape, compiled in an engine of its own since
+    /// this plan's source has none, runs on the unpacked weights. The row passes only if every
+    /// output has the BF16 GEMV's bits, the outputs are within tolerance of the f64 reference,
+    /// and one row's base moved by one in the row table changes that row's output and no other.
+    /// With `--bench`, both kernels are timed in this run, each on its own bytes.
+    fn bf12_gemv(&mut self, entry: &str, gp: &crate::plan::GemvPlan, k: &KernelEntry, f: &CudaFunction) -> Result<()> {
+        use crate::bf12::{self, ROW_ESCAPES};
+        let s = self.e.stream().clone();
+        let (n, kk) = (gp.n as usize, gp.k as usize);
+        let mut w = self.rng.bf16(n * kk);
+        let x = self.rng.bf16(kk);
+        const SMALL: [u16; 4] = [0x0000, 0x8000, 0x0001, 0x807f];
+        for row in [0, n - 1] {
+            w[row * kk] = SMALL[0];
+            w[row * kk + kk - 1] = SMALL[3];
+        }
+        let limit_row = (n > 2).then_some(1);
+        if let Some(row) = limit_row {
+            // Exponents 120..=126 (2^-7 up to 2^-1), then the limit's worth of escapes spread over the row.
+            for (c, v) in w[row * kk..(row + 1) * kk].iter_mut().enumerate() {
+                *v = (*v & 0x807f) | ((120 + (c % 7) as u16) << 7);
+            }
+            for i in 0..ROW_ESCAPES {
+                w[row * kk + i * (kk / ROW_ESCAPES) + 1] = SMALL[i % 4];
+            }
+        }
+        let packed = bf12::pack(entry, &w, n, kk)?;
+        anyhow::ensure!(limit_row.is_none_or(|r| packed.row(r).1.len() == ROW_ESCAPES), "the planted row holds {} escapes, not the limit of {ROW_ESCAPES}", packed.row(1).1.len());
+        anyhow::ensure!(!packed.row(0).1.is_empty() && !packed.row(n - 1).1.is_empty(), "the planted first- and last-column escapes are missing");
+        let launch_cfg = cfg(k.grid, k.block, k.dyn_smem);
+        let (dp, dt, de, dx) = (s.memcpy_stod(&packed.rows)?, s.memcpy_stod(&packed.table)?, s.memcpy_stod(&packed.escapes)?, s.memcpy_stod(&x)?);
+        let mut dy = s.alloc_zeros::<u16>(n)?;
+        unsafe { s.launch_builder(f).arg(&dp).arg(&dt).arg(&de).arg(&dx).arg(&mut dy).launch(launch_cfg)? };
+        let got = s.memcpy_dtov(&dy)?;
+        // One row's base off by one: that row's output must change, and no other row's.
+        let probe = n / 2;
+        let mut wrong = packed.table.clone();
+        let base = &mut wrong[2 * probe + 1];
+        *base = if *base >> 23 < 200 { *base + (1 << 23) } else { *base - (1 << 23) };
+        let dwrong = s.memcpy_stod(&wrong)?;
+        let mut dbad = s.alloc_zeros::<u16>(n)?;
+        unsafe { s.launch_builder(f).arg(&dp).arg(&dwrong).arg(&de).arg(&dx).arg(&mut dbad).launch(launch_cfg)? };
+        let bad = s.memcpy_dtov(&dbad)?;
+        drop((dwrong, dbad));
+        // The BF16 GEMV at this plan's launch shape, on the weights before packing.
+        let mut other = self.p.clone();
+        other.gemv.iter_mut().find(|g| g.linear == gp.linear).context("the packed linear's plan")?.bf12 = false;
+        let og = crate::codegen::generate(&other);
+        let ok = og.kernels.iter().find(|k| k.entry == entry && k.status == "generated" && k.args == ["W", "x", "y"])
+            .with_context(|| format!("the plan without 12-bit storage generates no BF16 GEMV for {entry}"))?;
+        anyhow::ensure!((ok.grid, ok.block, ok.dyn_smem) == (k.grid, k.block, k.dyn_smem), "the BF16 GEMV of {entry} has another launch shape");
+        let oe = Engine::load(&og, &self.o.cuda_include).context("compiling the BF16 GEMV of the same shape")?;
+        let (os, of) = (oe.stream().clone(), oe.func(entry).context("the BF16 GEMV is loaded")?);
+        let (ow, ox) = (os.memcpy_stod(&w)?, os.memcpy_stod(&x)?);
+        let mut oy = os.alloc_zeros::<u16>(n)?;
+        unsafe { os.launch_builder(of).arg(&ow).arg(&ox).arg(&mut oy).launch(launch_cfg)? };
+        let want = os.memcpy_dtov(&oy)?;
+        let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+        let caught = bad[probe] != want[probe] && bad.iter().zip(&want).enumerate().all(|(r, (a, b))| r == probe || a == b);
+        let xf: Vec<f64> = x.iter().map(|&v| bf2f(v) as f64).collect();
+        let mut r = vec![0f64; n];
+        let chunk = n.div_ceil(16);
+        std::thread::scope(|sc| {
+            for (ci, out) in r.chunks_mut(chunk).enumerate() {
+                let (w, xf) = (&w, &xf);
+                sc.spawn(move || {
+                    for (j, o) in out.iter_mut().enumerate() {
+                        let row = (ci * chunk + j) * kk;
+                        *o = (0..kk).map(|c| bf2f(w[row + c]) as f64 * xf[c]).sum();
+                    }
+                });
+            }
+        });
+        drop(w);
+        let err = max_err(&to_f32(&got), &r);
+        let (bytes12, bytes16) = (bf12::decode_bytes(n, kk) as usize, n * kk * 2);
+        let mut timing = String::new();
+        let us = if self.o.bench {
+            // Each kernel on its own bytes. A matrix under 3 x L2 rotates through zeroed copies of
+            // its rows (code 0 everywhere, so no escapes), as the BF16 GEMV's timing does.
+            let l2 = self.p.target.l2_bytes as usize;
+            let copies = |bytes: usize| if bytes < 3 * l2 { (3 * l2).div_ceil(bytes) } else { 1 };
+            let (c16, c12) = (copies(bytes16), copies(packed.rows.len()));
+            let big16 = if c16 > 1 { Some(os.alloc_zeros::<u16>(c16 * n * kk)?) } else { None };
+            let us16 = time_us(&os, 30.max(c16 as u32), |i| {
+                let off = (i as usize % c16) * n * kk;
+                let v = big16.as_ref().unwrap_or(&ow).slice(off..off + n * kk);
+                unsafe { os.launch_builder(of).arg(&v).arg(&ox).arg(&mut oy).launch(launch_cfg)? };
+                Ok(())
+            })?;
+            drop(big16);
+            let big12 = if c12 > 1 { Some(s.alloc_zeros::<u8>(c12 * packed.rows.len())?) } else { None };
+            let us12 = time_us(&s, 30.max(c12 as u32), |i| {
+                let off = (i as usize % c12) * packed.rows.len();
+                let v = big12.as_ref().unwrap_or(&dp).slice(off..off + packed.rows.len());
+                unsafe { s.launch_builder(f).arg(&v).arg(&dt).arg(&de).arg(&dx).arg(&mut dy).launch(launch_cfg)? };
+                Ok(())
+            })?;
+            timing = format!("; BF16 GEMV of this shape {us16:.1} us, {:.0} GB/s on {:.1} MB, time ratio {:.3}", bytes16 as f64 / (us16 * 1e3), bytes16 as f64 / 1e6, us12 / us16);
+            Some(us12)
+        } else { None };
+        drop(oe);
+        let bitwise = if differ == 0 { "every output has the BF16 GEMV's bits".to_string() } else { format!("{differ} OF {n} OUTPUTS DIFFER FROM THE BF16 GEMV") };
+        let case = format!("N {n} K {kk}, rpw {}, 12-bit rows with {} escapes ({} in one row), {bitwise}, a wrong base is {}{timing}",
+            gp.rows_per_warp, packed.escape_count(), (0..n).map(|r| packed.row(r).1.len()).max().unwrap_or(0), if caught { "caught" } else { "NOT CAUGHT" });
+        self.push(entry, case, if differ == 0 && caught { err } else { f64::INFINITY }, us, bytes12 as f64);
+        Ok(())
+    }
+
     fn gemvs(&mut self) -> Result<()> {
         let s = self.e.stream().clone();
         let l2 = self.p.target.l2_bytes as usize;
@@ -3145,6 +3258,10 @@ impl Ctx<'_> {
             }
             if let Some(hc) = &gp.hc {
                 self.hc_gemv(&entry, &gp, hc, k, f)?;
+                continue;
+            }
+            if gp.bf12 {
+                self.bf12_gemv(&entry, &gp, k, f)?;
                 continue;
             }
             let (n, kk) = (gp.n as usize, gp.k as usize);

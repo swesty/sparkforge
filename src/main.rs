@@ -17,6 +17,24 @@ enum Fmt { Auto, Bf16, W4a16, Nvfp4 }
 #[derive(Clone, Copy, ValueEnum)]
 enum PleArg { Disk, Resident }
 
+/// `--bf16-storage`: how BF16 decode matrices are held in GPU memory.
+#[derive(Clone, Copy, ValueEnum)]
+enum Storage {
+    /// As the checkpoint stores them, 2 bytes a weight
+    Checkpoint,
+    /// Lossless 12-bit rows for each eligible matrix (lm_head of a hybrid model, when BF16 and untied)
+    Bf12,
+}
+
+impl From<Storage> for plan::Bf16Storage {
+    fn from(s: Storage) -> Self {
+        match s {
+            Storage::Checkpoint => plan::Bf16Storage::Checkpoint,
+            Storage::Bf12 => plan::Bf16Storage::Bf12,
+        }
+    }
+}
+
 /// Spec (resolved onto the checkpoint's modules) and opened checkpoint for a checkpoint directory
 /// (config.json beside the weights).
 fn open_checkpoint(dir: &std::path::Path) -> Result<(ModelSpec, sparkforge::weights::Checkpoint)> {
@@ -198,6 +216,10 @@ enum Cmd {
         /// the previous one finishes (programmatic dependent launch off)
         #[arg(long)]
         no_pdl: bool,
+        /// Flash Next: how BF16 decode matrices are held in GPU memory. `bf12` packs lm_head into
+        /// lossless 12-bit rows (the same output bits, three quarters of the bytes read per token)
+        #[arg(long, value_enum, default_value = "checkpoint")]
+        bf16_storage: Storage,
         /// Serve the step pipe instead (dense BF16): read one JSON request per line on stdin
         /// (`{"prefill": [ids], "id": "hex"}`, `{"decode": id, "activations": true, "id": "hex"}` or
         /// `{"score": id, "id": "hex"}`) and answer each on stdout with its id, the predicted
@@ -245,7 +267,7 @@ struct Sampling {
 #[allow(clippy::too_many_arguments)]
 fn generate_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
-    tokenizer: Option<&std::path::Path>, cuda_include: &str, sampling: Sampling, pdl: bool,
+    tokenizer: Option<&std::path::Path>, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
 ) -> Result<()> {
     use sparkforge::engine::{binding::Buffer, graph::DecodeGraph, memory::DecodeMemory,
         ple::PleHash, program::DecodeProgram};
@@ -255,7 +277,10 @@ fn generate_flash_next(
     let capacity = u32::try_from(prompt.len().checked_add(steps - 1)
         .ok_or_else(|| anyhow::anyhow!("Flash Next decode capacity overflows"))?)?;
     anyhow::ensure!(capacity <= spec.max_pos, "{capacity} positions exceed max_position_embeddings {}", spec.max_pos);
-    let plan = plan::build(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: capacity });
+    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: capacity }, storage)?;
+    for note in plan.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
+        println!("{note}");
+    }
     let manifest = codegen::generate(&plan);
     let program = DecodeProgram::from_resolved_plan(&plan)?;
     let sample = sampling.temperature > 0.0;
@@ -387,7 +412,7 @@ fn serve_steps(dir: &std::path::Path, capacity: Option<usize>, cuda_include: &st
 
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool) -> Result<()> {
+fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
@@ -402,9 +427,13 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
         anyhow::ensure!(check == 0 && bench_ctx.is_empty() && bench_prefill.is_empty(),
             "Flash Next generation currently supports text decode without reference checks or benchmark sweeps");
         let open_secs = opened.elapsed().as_secs_f64();
-        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, cuda_include, sampling, pdl);
+        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, cuda_include, sampling, pdl, storage);
     }
     anyhow::ensure!(pdl, "--no-pdl applies to Flash Next decode graphs");
+    // The dense runtime has no eligible linear: say so, as the plan does, and run as stored.
+    for note in plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 }, storage)?.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
+        println!("{note}");
+    }
     anyhow::ensure!(sampling.temperature == 0.0, "temperature sampling requires a Flash Next checkpoint");
     sparkforge::reference::require_dense(&spec)?;
     let p = checkpoint_plan(&spec);
@@ -610,6 +639,10 @@ struct Common {
     /// are matched by path from config.json alone)
     #[arg(long)]
     checkpoint: Option<PathBuf>,
+    /// How BF16 decode matrices are held in GPU memory. `bf12` packs lm_head of a hybrid model
+    /// into lossless 12-bit rows (the same output bits, three quarters of the bytes read per token)
+    #[arg(long, value_enum, default_value = "checkpoint")]
+    bf16_storage: Storage,
 }
 
 fn build(c: &Common) -> Result<plan::Plan> {
@@ -637,7 +670,7 @@ fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan
         }
         (None, false) => (ModelSpec::from_json(text, fmt)?, None),
     };
-    Ok((plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx }), allowed))
+    Ok((plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx }, c.bf16_storage.into())?, allowed))
 }
 
 fn print_plan(p: &plan::Plan) {
@@ -962,14 +995,15 @@ fn main() -> Result<()> {
             drop(admission);
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { serve_steps: true, dir, capacity, cuda_include, .. } => {
+        Cmd::Generate { serve_steps: true, dir, capacity, cuda_include, bf16_storage, .. } => {
+            anyhow::ensure!(matches!(bf16_storage, Storage::Checkpoint), "--bf16-storage applies to Flash Next decode, which --serve-steps does not run");
             serve_steps(&dir, capacity, &cuda_include)?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json, no_pdl, capacity, .. } => {
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json, no_pdl, capacity, bf16_storage, .. } => {
             // clap's `requires` counts a flag's default `false` as present, so this is checked here.
             anyhow::ensure!(capacity.is_none(), "--capacity applies only to --serve-steps");
-            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl)?;
+            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.into())?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, seed, json, allow_gaps } => {

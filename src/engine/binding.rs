@@ -449,11 +449,31 @@ impl DecodeProgram<'_> {
                     } else {
                         "lm_head.weight"
                     };
-                    add(
-                        stage,
-                        "gemv_lm_head",
-                        &[("W", weight(head)), ("x", mixed), ("y", output("logits"))],
-                    )?;
+                    let packed_head = self
+                        .plan
+                        .gemv
+                        .iter()
+                        .any(|g| g.linear == "lm_head" && g.bf12);
+                    if packed_head {
+                        // The loader packs lm_head.weight into these three buffers.
+                        add(
+                            stage,
+                            "gemv_lm_head",
+                            &[
+                                ("P", packed("lm_head.weight.bf12")),
+                                ("table", packed("lm_head.weight.bf12_table")),
+                                ("escapes", packed("lm_head.weight.bf12_escapes")),
+                                ("x", mixed),
+                                ("y", output("logits")),
+                            ],
+                        )?;
+                    } else {
+                        add(
+                            stage,
+                            "gemv_lm_head",
+                            &[("W", weight(head)), ("x", mixed), ("y", output("logits"))],
+                        )?;
+                    }
                     if temperature_sampling {
                         let temperature = Header("temperature");
                         let offset = Header("rng_offset");

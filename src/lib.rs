@@ -4,6 +4,7 @@
 //! Pipeline:  config.json -> ModelSpec -> Plan (shapes + tile/launch choices) -> CUDA source
 //!            -> NVRTC (sm_121a) -> cubin cache -> runtime.
 
+pub mod bf12;
 pub mod codegen;
 pub mod candidate;
 pub mod cursor;
