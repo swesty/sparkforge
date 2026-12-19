@@ -41,13 +41,17 @@ See proposal.md for the motivation and the measurements. The pieces this change 
    Alternative: DGPP's exact layout. Its lane ownership differs from our GEMV's, so outputs would not be bitwise
    ours.
 
-3. **Loads for a group of four steps are issued before any arithmetic** (three loads per row per lane: two mantissa
-   vectors and one exponent vector; with 4 rows per warp, 12 loads in flight). The probe used this shape and read
-   249-261 GB/s.
+3. **Loads for a pair of steps are issued before any arithmetic** (two loads per row per lane: a 16-byte mantissa
+   vector and an 8-byte exponent word; with 4 rows per warp, 8 loads in flight). The first version loaded four steps
+   at a time (12 loads in flight) and kept each row's escape range in registers; it compiled to 90 registers per
+   thread, 2 CTAs per SM. Standalone on spark-5 the two forms and four in between all read 252-263 GB/s with
+   bitwise-equal outputs, so the form with the fewest registers was kept: 62 per thread, 4 CTAs per SM
+   (sparkforge-probes `SHA-916-decode-byte-budget/bf12-variants/`).
 
 4. **Row table: two 32-bit words per row** (the index of the row's first escape, and the base shifted to the f32
-   exponent position), with one closing entry. A lane that meets code 15 scans the row's escapes for its column
-   (a branch taken on about 1 in 10,000 weights). The per-row limit is 64, so the scan is bounded.
+   exponent position), with one closing entry. Each row's base is read once. A lane that meets code 15 reads the
+   row's escape range from the table and scans those escapes for its column (a branch taken on about 1 in 10,000
+   weights). The per-row limit is 64, so the scan is bounded.
 
 5. **Fixed escape table: one entry per 512 weights** (4 bytes each, 0.4% of the BF16 bytes). That is twice the
    worst tensor group measured (9.5e-4) and 14 times `lm_head`'s rate. Exceeding it, or the per-row limit, fails the
