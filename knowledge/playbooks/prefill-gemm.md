@@ -132,6 +132,32 @@ layer (`docs/performance.md`, 1,327.1 MB for 10 experts × 48 layers) and 9.83 M
   742.6× in layer 47. A layer-wide maximum, as FreeToken PR #736 uses, would cost a median of 1.47 bits of E4M3
   block-scale headroom per expert (worst 9.54 bits). The `gate_up` epilogue requantizes its SiLU·mul output with the
   tile's own expert's `down` scale; each M-tile belongs to one expert, so this costs one scalar load per tile.
+- **Every routed-expert weight scale is a normal E4M3** (measured: probes:SHA-759-moe-prefill-routes/scale_bytes.txt,
+  all 7.55e9 `weight_scale` bytes of the 48 layers: no zero, subnormal, NaN or negative byte). The loader's S0E5M3
+  scales (normal byte + 0x40, code: `src/repack.rs`) therefore go back to the UE4M3 `mma` needs with one subtract of
+  `0x40404040` per 4 scales. A checkpoint with zero or subnormal scales would need a slower path; the loader can count
+  them at load time.
+
+**The prefill GEMM reads the decode GEMV's packed weights** (measured:
+probes:SHA-759-moe-prefill-routes/packed-mma/README.md, spark-5, CUDA 13.0, lane up and idle, three runs). The loader
+keeps one copy of the experts (about 68 GB) in the decode GEMV's layout: 16 K × 64 N tiles in lane order, scales
+`(K/16, N)` as S0E5M3 (code: `src/load_plan.rs`, `src/repack.rs`). A one-expert `m16n8k64` kernel reading that layout
+matches the same kernel reading the checkpoint layout bitwise, and both match an f64 reference to 8.2e-8 of the terms'
+size. How:
+
+- One 128-bit shared load gives a thread 4 B registers, one `prmt` each (selectors `0x5140`, `0x7362`), for 4 N columns
+  `q + 16 s`. The epilogue relabels the columns.
+- Inside each 16-value block the K order comes out as `[0,1,2,3,8,9,10,11,4,5,6,7,12,13,14,15]`. Activations must be
+  stored in the same order (bytes `[0,1,4,5,2,3,6,7]` of each 8), which the once-per-layer quantizer does for free.
+- Packed tiles go to shared memory 544 bytes apart, so the two K-tiles a quarter-warp reads land 64 bytes apart in the
+  banks.
+- A scale word is 4 byte loads and the subtract above.
+
+Against the checkpoint layout in the same kernel (BM = BN = BK = 128, 3 stages, 8 warps, weights in L2), the packed
+layout is 10–22% faster on `gate_up` (1,280 × 2,560) and 3–10% slower on `down` (2,560 × 640), at M = 128, 2,048 and
+16,384. Why is not profiled: the likely causes are global-load locality for `gate_up` and the byte-wise scale gather for
+`down` (unverified). That untuned tile reaches 201–226 TFLOPS at M = 16,384, 40–45% of peak. Neither a second copy of
+the experts nor a change to the decode GEMV (SHA-916) is needed.
 
 ## Tried, and what happened
 
@@ -158,23 +184,11 @@ are starting points to re-derive.
 
 ## Open questions
 
-- **Can the prefill expert GEMM read the decode GEMV's weight layout?** The loader keeps one copy of each layer's
-  experts, repacked for the decode GEMV: K-major tiles of 16 K × 64 N with their bytes in the order a warp's lanes load
-  them, and per-16 scales rewritten as S0E5M3 (code: `src/load_plan.rs`, `src/repack.rs`). The routed experts are about
-  68 GB (2.765 MB × 512 × 48), so a second copy in a GEMM layout cannot sit beside them in the 114 GiB budget
-  (unverified arithmetic). `mma.sync kind::mxf4nvf4` takes UE4M3 scales: a normal S0E5M3 byte is the E4M3 byte plus
-  0x40, but E4M3 subnormals were renormalized and need another path back (code: `repack.rs`, `e4m3_to_s0e5m3`).
-  Decision experiment (SHA-759, before sizing): a standalone probe in sparkforge-probes that copies one expert's packed
-  tiles to shared memory, builds `m16n8k64` B and scale fragments from them, checks the product bitwise against a CPU
-  reference, and times one expert at 128 and 2,048 rows against the same kernel reading a plain K-major layout. If the
-  packed layout costs more than a few percent, the choice is between a GEMM that pays it and a load-time layout both
-  kernels can read, which touches the decode GEMV (SHA-916). A small probe; it fits beside the spark-5 lane, but its
-  times are indicative until the lane is idle.
 - **Combine with atomics, or in a fixed order?** BF16 atomics into the token rows (FreeToken) make the output depend on
   the order of the adds, run to run. Writing each routed row's `down` output and summing in a separate pass writes 0.84 GB
   per 16K-token layer (16,384 × 10 rows × 2,560 × 2 B) and reads it back: about 6.4 ms at 262.6 GB/s, more than the
   layer's 5.3 ms DRAM floor (unverified arithmetic). Decision: whether `verify` and the
-  golden-logprob check (SHA-773) need bit-identical repeats; then time the atomic combine in the probe above.
+  golden-logprob check (SHA-773) need bit-identical repeats; then time the atomic combine by extending probes:SHA-759-moe-prefill-routes/packed-mma.
 - **BM = 64 or 128?** At 14.5K tokens BM = 128 pads 20.2% of rows and BM = 64 pads 10.6%, but BM = 64 cuts each
   touched expert into 5.1 M-tiles instead of 2.85, each reading the expert's weights again, from L2 if the tiles of a
   hot expert run together (measured counts: probes:SHA-759-moe-prefill-routes). Decision experiment (SHA-759): time
