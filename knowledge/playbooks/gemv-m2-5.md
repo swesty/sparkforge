@@ -157,7 +157,38 @@ drafts plus one 5-token verify) took 63.5–65.1 ms at 4K–128K context, agains
 
 ## Tried, and what happened
 
-Nothing yet at M = 2..5. The nearest probes were functional: on spark-5 a 1-D bulk async copy (`cp.async.bulk` with
+**Decision experiment D1 (SHA-979, 2026-12-20, spark-5, CUDA 13.0, driver 580.178.04, sparkforge `02b263d`, the
+:8112 lane idle before and after).** sparkforge's CUDA-core width variants (`gemv_<linear>_m<M>`: the M = 1 kernel's
+per-row chain with M accumulators, each weight chunk loaded once for all rows, M rows staged in shared memory) against
+throwaway swap-AB `mma.sync` versions, in one harness with `verify`'s timing method (measured:
+probes:SHA-979-gemv-mma/results/run1, harness and README in probes:SHA-979-gemv-mma). Weight GB/s as a percentage of
+the M = 1 kernel in the same run:
+
+| M | `lm_head` (BF16) CUDA-core | `lm_head` `mma.sync` | `gdn_in_proj` (MXFP8) CUDA-core | x read via L1 | `mma.sync` |
+|---|---|---|---|---|---|
+| 1 | 100.0 (243 GB/s) | 87.1 | 100.0 (265 GB/s) | 98.7 | 52.9 |
+| 4 | 102.9 | 88.0 | 98.4 | 93.2 | 56.4 |
+| 5 | 106.2 | 89.2 | 98.9 | 93.4 | 53.8 |
+| 6 | 106.0 | 89.2 | 93.1 | 89.0 | 55.1 |
+| 7 | 107.9 | 91.6 | 78.8 | 84.5 | 52.4 |
+| 8 | 107.2 | 91.3 | 66.9 | 79.1 | 55.3 |
+
+- **BF16 holds on CUDA cores to M = 8** (measured). The `mma.sync` prototype stays 9–13% below M = 1 at every width.
+- **MXFP8 holds to M = 5, falls at M = 7–8** (measured), and the untuned `mma.sync` prototype is slower still
+  (about 53–57% at every M, including M = 1), so D1's rule keeps CUDA cores for both classes. The prototype reads 8 B
+  per weight row per lane per block; it bounds nothing about a tuned tensor-core MXFP8 GEMV.
+- **Where the MXFP8 rate goes at M = 7–8** (inference from `ptxas -v` and the 101,376 B per-block limit): 35,840 and
+  40,960 B of staged activations and 78–80 registers leave 2 CTAs (16 warps) per SM, below the ~20-warp knee
+  (`FP4_WARPS_PER_SM`). Reading x through L1 instead of staging it recovers M = 8 from 66.9% to 79.1% (measured, same
+  run), so occupancy is part of the loss, not all of it; the rest is unexplained (the per-row work is about 210
+  instructions per 16-byte chunk at M = 8, unverified arithmetic).
+- **Across every Flash Next BF16 and MXFP8 GEMV** (measured, `verify --bench --verify-rows 2,3,4,5,6,7,8`,
+  probes:runs/2026-12-20-SHA-979-widths-d1): every row of every width is bitwise the M = 1 kernel's row. At M = 5,
+  `lm_head` 104.5%, `gdn_in_proj` 97.5%, `qsa_in_proj` 97.2%, `ple_key_proj` 95.1%, `ple_value_proj` 84.2%,
+  `gdn_out_proj` and `qsa_o_proj` (K = 6,144, one CTA per SM from M = 5) 72.3–72.5%, `shared_gate_up` 74.7%,
+  `shared_down` 62.8%. At M = 8 the MXFP8 GEMVs are at 42–69%.
+
+The nearest earlier probes were functional: on spark-5 a 1-D bulk async copy (`cp.async.bulk` with
 `mbarrier` completion) of 4 KB matched byte for byte, and `cvt.rn.f16x2.e2m1x2` decoded all 256 FP4 byte values,
 so a loader-warp `mma.sync` GEMV is buildable on GB10; its speed was not measured (measured, functional only:
 `openspec/changes/add-inference-engine/design.md`, SHA-756 comment of 2026-11-20).
@@ -187,7 +218,10 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
 
 ## Open questions
 
-- **At what M does a verify GEMV stop being bandwidth-bound on GB10?** The issue estimate above says not before M = 5
+- **At what M does a verify GEMV stop being bandwidth-bound on GB10?** Answered for one shape per class by D1 (see
+  "Tried"): BF16 `lm_head` holds to M = 8, MXFP8 `gdn_in_proj` to M = 5 or 6, on CUDA cores. Still open: why the
+  MXFP8 variant falls at M = 7–8 beyond the occupancy that L1 reads restore, and the small and K = 6,144 shapes. The
+  earlier state of this question: the issue estimate above says not before M = 5
   on CUDA cores (unverified); vLLM's skinny GEMM takes the same time at M = 1, 2 and 4 on GB10 (published, PR #62956);
   and llama.cpp's GB10 data put the tensor-core crossover at 8–9 rows (published, PR #32610). FlashInfer's own GB10 numbers
   (item 5 above, measured) are flat to M = 8 on the large projections but use FP4 and FP8 activations and have no

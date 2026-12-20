@@ -59,6 +59,23 @@ sparkforge-probes `SHA-979-*`, not in `src/`.
 **The rule:** keep CUDA cores for a class unless its variant falls more than 5% below its own M = 1 GB/s at a width in
 use (4, 5 or 8) and the `mma.sync` version does not.
 
+**Result (measured 2026-12-20, spark-5, probes:SHA-979-gemv-mma/results/run1):** CUDA cores for both classes.
+Weight GB/s as a percentage of the CUDA-core M = 1 kernel in the same run:
+
+| width | `lm_head` CUDA-core | `lm_head` `mma.sync` | `gdn_in_proj` CUDA-core | `gdn_in_proj` `mma.sync` |
+|---|---|---|---|---|
+| 1 | 100.0 (243 GB/s) | 87.1 | 100.0 (265 GB/s) | 52.9 |
+| 4 | 102.9 | 88.0 | 98.4 | 56.4 |
+| 5 | 106.2 | 89.2 | 98.9 | 53.8 |
+| 8 | 107.2 | 91.3 | 66.9 | 55.3 |
+
+- BF16: the CUDA-core variant holds at 4, 5 and 8, so the rule keeps it.
+- MXFP8: the CUDA-core variant falls more than 5% below M = 1 at width 8, but the `mma.sync` prototype is lower still,
+  so the rule keeps CUDA cores. The prototype is untuned, and its MXFP8 path is at 53% even at M = 1.
+- The MXFP8 width-8 shortfall is not a reason to switch, but it misses the 90% target of 5.2. At M = 7 and 8, 2 CTAs
+  fit per SM because of the staged activations. Reading them through L1 recovers M = 8 to 79.1%. This goes to the
+  staging question (task 3.2), which is now an occupancy question for every MXFP8 GEMV at M ≥ 6, not only K = 6,144.
+
 **Alternative considered:** `mma.sync` for every width, as in TensorFold, where one kernel serves 1–16 rows. It is
 rejected as the default for two reasons:
 

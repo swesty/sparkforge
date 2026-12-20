@@ -13,9 +13,9 @@ from sparkforge-probes. Every number that goes into the PR cites its run directo
 ## 2. Decision experiment (D1)
 
 - [ ] 2.1 Make the BF16 and MXFP8 GEMV templates take M as a `constexpr` with `acc[RPW][M]` (D2) and generate `gemv_gdn_in_proj_m<M>` and `gemv_lm_head_m<M>` for M = 2..8; verify `cargo test` covers the entry names and manifest fields, and `cargo check --features cuda` passes
-- [ ] 2.2 Add the per-width f64 check and the bitwise row check against M = 1 (including the all-rows-equal case) to `verify`; verify on spark-5 that `gemv_gdn_in_proj_m<M>` and `gemv_lm_head_m<M>` pass for M = 2..8, and that a deliberately cross-wired test kernel fails the row check
-- [ ] 2.3 Write the throwaway `mma.sync` swap-AB prototypes of the same two GEMVs in sparkforge-probes `SHA-979-gemv-mma/` with a README naming the command and host; commit and push them before any number is cited
-- [ ] 2.4 Time both versions at M = 1..8 on spark-5 (weights rotated out of L2) and apply the D1 rule per class; verify the decision table (width, CUDA-core GB/s, `mma.sync` GB/s, % of M = 1) is recorded in design.md D1 and in `knowledge/playbooks/gemv-m2-5.md`. If a class moves to `mma.sync`, stop and update this change with openspec-update-change before continuing
+- [x] 2.2 Add the per-width f64 check and the bitwise row check against M = 1 (including the all-rows-equal case) to `verify`; verify on spark-5 that `gemv_gdn_in_proj_m<M>` and `gemv_lm_head_m<M>` pass for M = 2..8, and that a deliberately cross-wired test kernel fails the row check
+- [x] 2.3 Write the throwaway `mma.sync` swap-AB prototypes of the same two GEMVs in sparkforge-probes `SHA-979-gemv-mma/` with a README naming the command and host; commit and push them before any number is cited
+- [x] 2.4 Time both versions at M = 1..8 on spark-5 (weights rotated out of L2) and apply the D1 rule per class; verify the decision table (width, CUDA-core GB/s, `mma.sync` GB/s, % of M = 1) is recorded in design.md D1 and in `knowledge/playbooks/gemv-m2-5.md`. If a class moves to `mma.sync`, stop and update this change with openspec-update-change before continuing
 
 ## 3. Dense width variants
 
