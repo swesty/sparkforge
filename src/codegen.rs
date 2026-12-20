@@ -3195,6 +3195,21 @@ fn mx8_entry(entry: String, g: &crate::plan::GemvPlan, conv: bool) -> KernelEntr
     KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "generated", args }
 }
 
+/// The source of width variant `g` (`gemv_<linear>_m<M>`, without helpers): `GEMV_MX8_ROWS` for an
+/// MXFP8 GEMV (`gdn_in_proj` with the note that its conv1d epilogue is not applied), else
+/// `GEMV_ROWS`.
+fn width_source(entry: &str, g: &crate::plan::GemvPlan) -> String {
+    let mut kv = vec![("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("N", g.n.to_string()), ("K", g.k.to_string()),
+        ("WARPS", g.warps_per_block.to_string()), ("M", g.rows.to_string())];
+    if g.mxfp8 {
+        kv.push(("NOTE", if g.linear == "gdn_in_proj" { GDN_IN_PROJ_ROWS_NOTE.to_string() } else { String::new() }));
+        fill(GEMV_MX8_ROWS, &kv)
+    } else {
+        kv.push(("RPW", g.rows_per_warp.to_string()));
+        fill(GEMV_ROWS, &kv)
+    }
+}
+
 /// The width variants of the BF16 and MXFP8 decode GEMVs (`Plan::gemv_widths`), appended after
 /// the M = 1 kernels: `gemv_<linear>_m<M>` for each variant whose M = 1 kernel `gemv_<linear>` was
 /// generated, `planned` with no source when its staged rows exceed the per-block shared memory.
@@ -3205,32 +3220,43 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     for g in &p.gemv_widths {
         let base = format!("gemv_{}", g.linear);
         let Some(m1) = kernels.iter().find(|k| k.entry == base && k.status == "generated").map(|k| k.args.clone()) else { continue };
-        let entry = format!("{base}_m{}", g.rows);
-        let block = g.warps_per_block * 32;
-        let fits = g.smem_bytes <= p.target.smem_per_block_optin;
-        let ns = format!("{entry}_ns");
-        let common = |src: &mut String, t: &str, extra: Vec<(&str, String)>| {
-            let mut kv = vec![("NS", ns.clone()), ("ENTRY", entry.clone()), ("N", g.n.to_string()), ("K", g.k.to_string()),
-                ("WARPS", g.warps_per_block.to_string()), ("M", g.rows.to_string())];
-            kv.extend(extra);
-            *src += &fill(t, &kv);
-        };
         let args = if g.mxfp8 && (m1 == MX8_ARGS || m1 == GDN_IN_PROJ_ARGS) {
-            if fits {
-                if !std::mem::replace(&mut rows_helpers, true) { *src += MX8_ROWS_HELPERS; }
-                let note = if m1 == GDN_IN_PROJ_ARGS { GDN_IN_PROJ_ROWS_NOTE.to_string() } else { String::new() };
-                common(src, GEMV_MX8_ROWS, vec![("NOTE", note)]);
-            }
             MX8_ARGS.to_vec()
         } else if !g.mxfp8 && m1 == ["W", "x", "y"] {
-            if fits { common(src, GEMV_ROWS, vec![("RPW", g.rows_per_warp.to_string())]); }
             vec!["W", "x", "y"]
         } else {
             continue;
         };
-        kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block, dyn_smem: g.smem_bytes,
+        let entry = format!("{base}_m{}", g.rows);
+        let fits = g.smem_bytes <= p.target.smem_per_block_optin;
+        if fits {
+            if g.mxfp8 && !std::mem::replace(&mut rows_helpers, true) { *src += MX8_ROWS_HELPERS; }
+            *src += &width_source(&entry, g);
+        }
+        kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes,
             status: if fits { "generated" } else { "planned" }, args });
     }
+}
+
+/// A standalone module holding only width variant `g` of `p` and the helpers it needs, with
+/// activation row `from`'s first 16-byte chunk copied over row `into`'s after staging: a kernel
+/// whose row `into` reads part of row `from`. `verify` runs it as the negative control of the
+/// bitwise row check (gpu-verification "Width variants match M = 1 bitwise per row"), which must
+/// flag row `into` and no other. Both rows must be below the variant's width.
+pub fn leaky_width_module(p: &Plan, g: &crate::plan::GemvPlan, from: u32, into: u32) -> Generated {
+    assert!(from < g.rows && into < g.rows && from != into, "rows {from} and {into} of width {}", g.rows);
+    let entry = format!("gemv_{}_m{}", g.linear, g.rows);
+    let mut src = fill(PRELUDE, &[("MODEL", p.model.arch.clone()), ("ARCH", p.target.arch.into())]);
+    if g.mxfp8 { src += MX8_HELPERS; src += MX8_ROWS_HELPERS; }
+    let staged = "  __syncthreads();\n  const int warp";
+    let kernel = width_source(&entry, g);
+    assert_eq!(kernel.matches(staged).count(), 1, "the width templates stage x once");
+    // Thread 0 overwrites the chunk once every row is staged, and a second barrier publishes it.
+    let leak = format!("  __syncthreads();\n  if (threadIdx.x == 0) xs[{into} * (K / 8)] = xs[{from} * (K / 8)];\n  __syncthreads();\n  const int warp");
+    src += &kernel.replacen(staged, &leak, 1);
+    let args = if g.mxfp8 { MX8_ARGS.to_vec() } else { vec!["W", "x", "y"] };
+    let kernels = vec![KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "generated", args }];
+    Generated { arch: p.target.arch.into(), cache_key: format!("leaky-{}-m{}", g.linear, g.rows), files: vec![("model.cu".into(), src)], kernels, pdl: vec![] }
 }
 
 /// The Gated DeltaNet recurrence kernel for `d`, with the model's RMSNorm epsilon.

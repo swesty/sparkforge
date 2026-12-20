@@ -3336,6 +3336,200 @@ impl Ctx<'_> {
     }
 }
 
+/// The weights of one width-variant check: BF16 rows, or MXFP8 bytes and scales.
+enum WidthWeights {
+    Bf16(Vec<u16>),
+    Mx8(crate::mx8::Operands),
+}
+
+impl Ctx<'_> {
+    /// Every generated BF16 and MXFP8 width variant `gemv_<linear>_m<M>`, one linear at a time on
+    /// one set of weights and up to 8 seeded activation rows (gpu-verification "Width variants are
+    /// checked against f64", "... match M = 1 bitwise per row", "... are timed against M = 1"):
+    /// - each row of a width-M launch against the f64 reference of that row;
+    /// - each row bit for bit against the M = 1 kernel run on that row alone, once with M distinct
+    ///   rows and once with every row equal to row 0;
+    /// - for the first variant of width 4 or more in each class (BF16, MXFP8), a copy that reads part
+    ///   of row 3 into row 2 (`codegen::leaky_width_module`) must fail the row check on row 2 alone;
+    /// - with `--bench`, its time over the M = 1 kernel's rotation rule, its weight GB/s and that as
+    ///   a percentage of the M = 1 kernel's GB/s in this run.
+    ///
+    /// The M = 1 kernel of `gemv_gdn_in_proj` writes its q, k and v projections into the conv state
+    /// (`mx8_gemv`); those rows are compared from there.
+    fn width_gemvs(&mut self) -> Result<()> {
+        use cudarc::driver::CudaSlice;
+        let s = self.e.stream().clone();
+        let mut linears: Vec<String> = vec![];
+        for g in &self.p.gemv_widths {
+            if !linears.contains(&g.linear) { linears.push(g.linear.clone()); }
+        }
+        let mut controlled = [false; 2];
+        for lin in linears {
+            let base = format!("gemv_{lin}");
+            let widths: Vec<crate::plan::GemvPlan> = self.p.gemv_widths.iter()
+                .filter(|g| g.linear == lin && kernel(self.g, self.e, &format!("{base}_m{}", g.rows)).is_some()).cloned().collect();
+            let Some(m1) = self.p.gemv.iter().find(|g| g.linear == lin).cloned() else { continue };
+            let Some((k1, f1)) = kernel(self.g, self.e, &base) else { continue };
+            if widths.is_empty() {
+                continue;
+            }
+            let (n, kk) = (m1.n as usize, m1.k as usize);
+            let rows = widths.iter().map(|g| g.rows as usize).max().unwrap_or(1);
+            let weights = if m1.mxfp8 {
+                WidthWeights::Mx8(crate::mx8::Operands::random(n, kk, &mut crate::fp4::Rng(self.rng.next_u64() | 1))?)
+            } else {
+                WidthWeights::Bf16(self.rng.bf16(n * kk))
+            };
+            let (dw, ds): (CudaSlice<u8>, Option<CudaSlice<u8>>) = match &weights {
+                WidthWeights::Mx8(o) => (s.memcpy_stod(&o.w)?, Some(s.memcpy_stod(&o.s)?)),
+                WidthWeights::Bf16(w) => (s.memcpy_stod(&w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?, None),
+            };
+            let x = self.rng.bf16(rows * kk);
+            let conv = self.p.gdn.as_ref().filter(|_| lin == "gdn_in_proj").map(|d| d.qkv_rows as usize);
+            let (cw, cin) = (s.alloc_zeros::<u16>(conv.map_or(1, |q| 4 * q))?, s.alloc_zeros::<u16>(conv.map_or(1, |q| 3 * q))?);
+            let mut cout = s.alloc_zeros::<u16>(conv.map_or(1, |q| 3 * q))?;
+            // The M = 1 kernel on each row alone, and each row's f64 reference.
+            let mut one = vec![];
+            let mut refs = vec![];
+            for m in 0..rows {
+                let xr = &x[m * kk..(m + 1) * kk];
+                let dx = s.memcpy_stod(xr)?;
+                let mut dy = s.alloc_zeros::<u16>(n)?;
+                unsafe {
+                    let mut b = s.launch_builder(f1);
+                    b.arg(&dw);
+                    if let Some(ds) = &ds { b.arg(ds); }
+                    b.arg(&dx).arg(&mut dy);
+                    if conv.is_some() { b.arg(&cw).arg(&cin).arg(&mut cout); }
+                    b.launch(cfg(k1.grid, k1.block, k1.dyn_smem))?;
+                }
+                let mut y = s.memcpy_dtov(&dy)?;
+                if let Some(q) = conv {
+                    let c = s.memcpy_dtov(&cout)?;
+                    (0..q).for_each(|r| y[r] = c[3 * r + 2]);
+                }
+                one.push(y);
+                let xf: Vec<f64> = xr.iter().map(|&v| bf2f(v) as f64).collect();
+                refs.push(match &weights {
+                    WidthWeights::Mx8(o) => o.reference(&xf)?,
+                    WidthWeights::Bf16(w) => {
+                        let mut r = vec![0f64; n];
+                        let chunk = n.div_ceil(16);
+                        std::thread::scope(|sc| {
+                            for (ci, out) in r.chunks_mut(chunk).enumerate() {
+                                let xf = &xf;
+                                sc.spawn(move || {
+                                    for (j, o) in out.iter_mut().enumerate() {
+                                        let row = (ci * chunk + j) * kk;
+                                        *o = (0..kk).map(|c| bf2f(w[row + c]) as f64 * xf[c]).sum();
+                                    }
+                                });
+                            }
+                        });
+                        r
+                    }
+                });
+            }
+            // Rows of a width-M launch of `f` on `xs` (M rows of K) that differ from `want` (M = 1
+            // outputs, one per row), and the launch's outputs.
+            let launch = |f: &CudaFunction, k: &KernelEntry, m: usize, xs: &[u16]| -> Result<Vec<u16>> {
+                let dx = s.memcpy_stod(xs)?;
+                let mut dy = s.alloc_zeros::<u16>(m * n)?;
+                unsafe {
+                    let mut b = s.launch_builder(f);
+                    b.arg(&dw);
+                    if let Some(ds) = &ds { b.arg(ds); }
+                    b.arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))?;
+                }
+                Ok(s.memcpy_dtov(&dy)?)
+            };
+            let differing = |got: &[u16], want: &dyn Fn(usize) -> usize, m: usize| -> Vec<usize> {
+                (0..m).filter(|&r| got[r * n..(r + 1) * n] != one[want(r)][..]).collect()
+            };
+            let list = |v: &[usize]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
+            for wp in &widths {
+                let entry = format!("{base}_m{}", wp.rows);
+                let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
+                let m = wp.rows as usize;
+                let got = launch(f, k, m, &x[..m * kk])?;
+                let distinct = differing(&got, &|r| r, m);
+                let equal = differing(&launch(f, k, m, &x[..kk].repeat(m))?, &|_| 0, m);
+                let err = (0..m).map(|r| max_err(&to_f32(&got[r * n..(r + 1) * n]), &refs[r])).fold(0f64, f64::max);
+                let mut ok = distinct.is_empty() && equal.is_empty();
+                let mut case = format!("M {m}, N {n} K {kk}, rpw {}, ", wp.rows_per_warp);
+                case += &match (distinct.is_empty(), equal.is_empty()) {
+                    (true, true) => "every row has the M = 1 bits (distinct rows and all rows equal)".to_string(),
+                    (d, e) => format!("ROWS {} DIFFER FROM M = 1 WITH DISTINCT ROWS, ROWS {} WITH ALL ROWS EQUAL",
+                        if d { "none".into() } else { list(&distinct) }, if e { "none".into() } else { list(&equal) }),
+                };
+                let class = usize::from(wp.mxfp8);
+                if m >= 4 && !controlled[class] {
+                    controlled[class] = true;
+                    let leaky = crate::codegen::leaky_width_module(self.p, wp, 3, 2);
+                    let le = Engine::load(&leaky, &self.o.cuda_include).with_context(|| format!("compiling the leaky copy of {entry}"))?;
+                    let lf = le.func(&entry).context("the leaky copy is loaded")?;
+                    let ls = le.stream().clone();
+                    let (ldw, lds) = (ls.memcpy_stod(&s.memcpy_dtov(&dw)?)?, match &ds { Some(d) => Some(ls.memcpy_stod(&s.memcpy_dtov(d)?)?), None => None });
+                    let ldx = ls.memcpy_stod(&x[..m * kk])?;
+                    let mut ldy = ls.alloc_zeros::<u16>(m * n)?;
+                    unsafe {
+                        let mut b = ls.launch_builder(lf);
+                        b.arg(&ldw);
+                        if let Some(d) = &lds { b.arg(d); }
+                        b.arg(&ldx).arg(&mut ldy).launch(cfg(k.grid, k.block, k.dyn_smem))?;
+                    }
+                    let caught = differing(&ls.memcpy_dtov(&ldy)?, &|r| r, m);
+                    let fine = caught == [2];
+                    case += &if fine { ", a copy reading part of row 3 into row 2 fails on row 2 alone".to_string() }
+                        else { format!(", A COPY READING PART OF ROW 3 INTO ROW 2 FAILS ON ROWS [{}], NOT ROW 2 ALONE", list(&caught)) };
+                    ok &= fine;
+                }
+                let bytes = match &weights { WidthWeights::Mx8(_) => n * kk + n * kk / crate::mx8::BLOCK, WidthWeights::Bf16(_) => n * kk * 2 };
+                let us = if self.o.bench {
+                    let dx = s.memcpy_stod(&x[..m * kk])?;
+                    let mut dy = s.alloc_zeros::<u16>(m * n)?;
+                    let t = match &weights {
+                        WidthWeights::Mx8(_) => {
+                            // As `mx8_gemv`: zero weights over `bench_copies` copies, scales on both
+                            // sides of the split at 1.
+                            let (wb, sb) = (n * kk, n * kk / crate::mx8::BLOCK);
+                            let copies = crate::mx8::bench_copies(wb + sb, self.p.target.l2_bytes as usize);
+                            let bw = s.alloc_zeros::<u8>(copies * wb)?;
+                            let bs = s.memcpy_stod(&crate::mx8::bench_scales(copies * sb))?;
+                            time_us(&s, 30.max(copies as u32), |i| {
+                                let c = i as usize % copies;
+                                let (w, sc) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));
+                                unsafe { s.launch_builder(f).arg(&w).arg(&sc).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                                Ok(())
+                            })?
+                        }
+                        WidthWeights::Bf16(_) => {
+                            // As `gemvs`: zero weights rotated until 3 x L2 is passed.
+                            let l2 = self.p.target.l2_bytes as usize;
+                            let copies = if bytes < 3 * l2 { (3 * l2).div_ceil(bytes) } else { 1 };
+                            let big = s.alloc_zeros::<u16>(copies * n * kk)?;
+                            time_us(&s, 30.max(copies as u32), |i| {
+                                let off = (i as usize % copies) * n * kk;
+                                let v = big.slice(off..off + n * kk);
+                                unsafe { s.launch_builder(f).arg(&v).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                                Ok(())
+                            })?
+                        }
+                    };
+                    let gbs = bytes as f64 / (t * 1e3);
+                    case += &match self.rows.gbs(&base) {
+                        Some(one) => format!(", {gbs:.0} GB/s = {:.1}% of {base}'s {one:.0} GB/s in this run", 100.0 * gbs / one),
+                        None => format!(", {gbs:.0} GB/s ({base} untimed)"),
+                    };
+                    Some(t)
+                } else { None };
+                self.push(&entry, case, if ok { err } else { f64::INFINITY }, us, bytes as f64);
+            }
+        }
+        Ok(())
+    }
+}
+
 unsafe extern "C" fn wait_for_gate(arg: *mut std::ffi::c_void) {
     // SAFETY: `HostGate::close` passed one strong count of this gate's flag, released here.
     let closed = unsafe { std::sync::Arc::from_raw(arg as *const std::sync::atomic::AtomicBool) };
@@ -3451,6 +3645,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.token_kernels().context("embed_gather and argmax_advance")?;
     c.temperature_sampler().context("temperature sampler")?;
     c.gemvs().context("gemv")?;
+    c.width_gemvs().context("gemv width variants")?;
     c.gdn_recurrence().context("gdn recurrence")?;
     c.qsa_indexer().context("qsa indexer")?;
     c.qsa_attention().context("qsa sparse attention")?;
