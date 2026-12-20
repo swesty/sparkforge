@@ -408,6 +408,16 @@ impl Bf12Pass {
         Ok(self.scanned.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?.contains(tensor))
     }
 
+    /// Rows `first .. first + rows` as the scan for the tables found them, when the tensor's tables
+    /// were built before its rows were packed.
+    fn scanned_rows(&self, tensor: &str, first: usize, rows: usize) -> Result<Option<Vec<(u8, Vec<u32>)>>> {
+        if !self.is_scanned(tensor)? {
+            return Ok(None);
+        }
+        let all = self.rows.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?;
+        Ok(all.get(tensor).and_then(|p| p.get(&0)).and_then(|r| r.get(first..first + rows)).map(<[_]>::to_vec))
+    }
+
     fn record(&self, tensor: &str, first: usize, rows: Vec<(u8, Vec<u32>)>) -> Result<()> {
         if self.is_scanned(tensor)? {
             return Ok(());
@@ -462,11 +472,20 @@ fn fill_in(ck: &Checkpoint, piece: &Piece, off: u64, out: &mut [u8], pass: &Bf12
             ensure!(off == 0, "a packed piece is produced whole");
             let rb = crate::bf12::row_bytes(*k);
             let mut found = Vec::with_capacity(*rows);
+            // Tables already built from a scan (a table filled before these rows): the rows are
+            // packed against the bases the tables hold, and must give the escapes they hold, so
+            // the three buffers describe one matrix even if the checkpoint's bytes changed between
+            // the two reads without tripping the file check.
+            let scanned = pass.scanned_rows(tensor, *first, *rows)?;
             bf12_rows(ck, tensor, *k, *first..first + rows, pass, |row, w| {
-                let base = crate::bf12::window_base(w);
+                let base = scanned.as_ref().map_or_else(|| crate::bf12::window_base(w), |s| s[row - first].0);
                 crate::bf12::pack_row(w, base, &mut out[(row - first) * rb..(row - first + 1) * rb]);
                 let mut escapes = vec![];
                 crate::bf12::row_escapes(w, base, &mut escapes);
+                if let Some(s) = &scanned {
+                    ensure!(crate::bf12::window_base(w) == base && escapes == s[row - first].1,
+                        "{tensor}: row {row} differs from the scan its tables were built from; the checkpoint changed during the load");
+                }
                 // A row over the limit, or a matrix over its table, fails here, before more is kept.
                 crate::bf12::check_row(tensor, row, escapes.len())?;
                 pass.count(tensor, escapes.len(), ck.tensors[tensor].shape[0], *k)?;
