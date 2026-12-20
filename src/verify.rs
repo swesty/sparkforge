@@ -3167,7 +3167,7 @@ impl Ctx<'_> {
         unsafe { s.launch_builder(f).arg(&dp).arg(&dt).arg(&de).arg(&dx).arg(&mut dy).launch(launch_cfg)? };
         let got = s.memcpy_dtov(&dy)?;
         // One row's base off by one: that row's output must change, and no other row's.
-        let probe = n / 2;
+        let probe = bf12::probe_row(n, &planted);
         let mut wrong = packed.table.clone();
         let base = &mut wrong[2 * probe + 1];
         *base = if *base >> 23 < 200 { *base + (1 << 23) } else { *base - (1 << 23) };

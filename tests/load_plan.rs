@@ -771,8 +771,8 @@ fn a_head_bound_in_12_bits_loads_as_three_buffers_sized_from_its_header() {
     // The planned bytes are the bytes allocated, and the read-back unpacks to the stored tensor.
     let staging = packed.staging_bytes(&ck, 1 << 20) as usize;
     // One read of the matrix fills all three buffers: the tables come from the rows as packed.
-    let pass = sparkforge::load_plan::Bf12Pass::default();
-    let mut bufs = sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &pass).unwrap();
+    let mut pass = sparkforge::load_plan::Bf12Pass::default();
+    let mut bufs = sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &mut pass).unwrap();
     assert_eq!(pass.source_bytes(), (n * k * 2) as u64, "the head is read once to pack it");
     assert_eq!(bufs.iter().map(|b| b.len() as u64).sum::<u64>(), packed.bytes);
     // The scratch admission counts covers what the pass holds: 32 bytes a row and the escape entries.
@@ -812,8 +812,8 @@ fn a_head_that_does_not_fit_12_bits_fails_the_load_by_name() {
     let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap();
     // The load stops at the first escape past the table, so the pass never holds more entries
     // than the table it would build (and admission counts for).
-    let pass = sparkforge::load_plan::Bf12Pass::default();
-    let e = format!("{:#}", sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &pass).unwrap_err());
+    let mut pass = sparkforge::load_plan::Bf12Pass::default();
+    let e = format!("{:#}", sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &mut pass).unwrap_err());
     assert!(e.contains(&format!("{HEAD}: at least 819")) && e.contains("above the 8192 the 12-bit escape table holds") && e.contains("--bf16-storage checkpoint"), "{e}");
     assert!(pass.retained_escapes() <= 8192, "{} escape entries kept", pass.retained_escapes());
     assert!(pass.source_bytes() < (8192 * 512 * 2) as u64, "the load stopped before reading the whole head");
@@ -821,7 +821,7 @@ fn a_head_that_does_not_fit_12_bits_fails_the_load_by_name() {
     let (spec, ck) = tiny_wide("load-plan-bf12-twice", |row, col| if col == 0 && row % 2 == 0 { 0 } else { trained(row, col) });
     let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap();
     for _ in 0..2 {
-        sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &pass).unwrap();
+        sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &mut pass).unwrap();
         assert_eq!((pass.retained_escapes(), pass.source_bytes()), (4096, 8192 * 512 * 2));
     }
 }
@@ -832,4 +832,29 @@ fn a_matrix_too_narrow_for_12_bits_is_refused_when_it_is_bound() {
     let (spec, ck) = tiny();
     let e = format!("{:#}", assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap_err());
     assert!(e.contains(HEAD) && e.contains("multiple of 512, got 64"), "{e}");
+}
+
+#[test]
+fn the_three_buffers_load_in_any_order_at_the_exact_escape_limit() {
+    use sparkforge::engine::weights::assemble;
+    // One escape in every row: 8,192, exactly what the table holds.
+    let (spec, ck) = tiny_wide("load-plan-bf12-order", |row, col| if col == row % 512 { 0 } else { trained(row, col) });
+    let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap();
+    let staging = packed.staging_bytes(&ck, 1 << 20) as usize;
+    let names = ["lm_head.weight.bf12", "lm_head.weight.bf12_table", "lm_head.weight.bf12_escapes"];
+    let at = |p: &LoadPlan, name: &str| p.buffers.iter().position(|b| b.name == name).unwrap();
+    let reference = load(&mut Host, &ck, &packed, staging).unwrap();
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        // The same plan with the three buffers moved to the front in this order.
+        let mut p = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap();
+        let mut front: Vec<_> = order.iter().map(|&i| p.buffers[at(&p, names[i])].clone()).collect();
+        p.buffers.retain(|b| !names.contains(&b.name.as_str()));
+        front.append(&mut p.buffers);
+        p.buffers = front;
+        let bufs = load(&mut Host, &ck, &p, staging).unwrap_or_else(|e| panic!("{order:?}: {e:#}"));
+        verify(&mut Host, &ck, &p, &bufs).unwrap_or_else(|e| panic!("{order:?}: {e:#}"));
+        for name in names {
+            assert!(bufs[at(&p, name)] == reference[at(&packed, name)], "{order:?}: {name}");
+        }
+    }
 }

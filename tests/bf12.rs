@@ -37,7 +37,7 @@ fn every_exponent(k: usize) -> Vec<u16> {
 }
 
 #[test]
-fn every_bit_pattern_survives_a_round_trip_at_each_row_layout() {
+fn every_exponent_and_the_special_values_round_trip_at_each_row_layout() {
     // 2 steps (one pair), 4 (one full group), 6 and 10 (full groups and a last group of two).
     for k in [512, 1024, 1536, 2560] {
         let w = every_exponent(k);
@@ -219,4 +219,34 @@ fn a_row_width_with_no_layout_cannot_round_trip_with_a_weight_missing() {
     assert!(e.contains("multiple of 512, got 513"), "{e}");
     let packing = std::panic::catch_unwind(|| bf12::pack_row(&[0x3f80; 513], 120, &mut [0u8; 769]));
     assert!(packing.is_err(), "pack_row accepted 513 columns");
+}
+
+#[test]
+fn all_65536_bit_patterns_round_trip() {
+    // One row per exponent value: both signs and all 128 mantissas, so no row has an escape.
+    for k in [512, 2560] {
+        let w: Vec<u16> = (0..256u16).flat_map(|e| (0..k as u16).map(move |c| bits((c >> 7) & 1, e, c & 127))).collect();
+        let seen: std::collections::BTreeSet<u16> = w.iter().copied().collect();
+        assert_eq!(seen.len(), 65536, "K {k}: every pattern is in the matrix");
+        let p = pack("t", &w, 256, k).unwrap();
+        assert_eq!(p.escape_count(), 0);
+        assert!(unpack(&p).unwrap() == w, "K {k}");
+    }
+}
+
+#[test]
+fn the_wrong_base_probe_avoids_the_row_with_large_escapes() {
+    use sparkforge::bf12::{plant_escapes, probe_row};
+    // Three rows: the middle row is the planted one, so the probe moves to the last row.
+    for (n, k) in [(3, 1024), (3, 2560), (2, 512), (1, 512), (68, 512), (4096, 1024)] {
+        let mut w = random(n * k, 3);
+        let planted = plant_escapes(&mut w, n, k);
+        let probe = probe_row(n, &planted);
+        assert!(probe < n && Some(probe) != planted.limit_row, "{n} x {k}: probe {probe}");
+        // No escape in the probe row is a normal value: its sum is its ordinary weights'.
+        let p = pack("verify", &w, n, k).unwrap();
+        assert!(p.row(probe).1.iter().all(|e| (e >> 7) & 0xff < 127 || !planted.windowed), "{n} x {k}");
+    }
+    let mut w = random(3 * 1024, 3);
+    assert_eq!(probe_row(3, &plant_escapes(&mut w, 3, 1024)), 2);
 }

@@ -231,6 +231,13 @@ pub fn tables<E: AsRef<[u32]>>(tensor: &str, n: usize, k: usize, rows: impl Into
     Ok((table, escapes))
 }
 
+/// The row whose base `verify` moves by one to check that a wrong base is caught: the middle row,
+/// or the last one when the middle row is the one [`plant_escapes`] filled with large escapes,
+/// whose sum those escapes dominate (a doubled remainder could round away).
+pub fn probe_row(n: usize, planted: &Planted) -> usize {
+    if planted.limit_row == Some(n / 2) { n - 1 } else { n / 2 }
+}
+
 /// What [`plant_escapes`] planted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Planted {
