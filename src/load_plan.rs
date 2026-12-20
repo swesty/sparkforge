@@ -373,12 +373,32 @@ pub struct Bf12Pass {
     /// Per tensor, the first row of each piece seen and that piece's rows as (base, escapes).
     rows: std::sync::Mutex<HashMap<String, std::collections::BTreeMap<usize, Vec<(u8, Vec<u32>)>>>>,
     source_bytes: std::sync::atomic::AtomicU64,
+    /// Escape entries found so far, kept or about to be: a matrix past its table's size fails at
+    /// that row, so the pass never holds more entries than the tables it builds.
+    escapes: std::sync::Mutex<HashMap<String, u64>>,
 }
 
 impl Bf12Pass {
     /// Checkpoint bytes read so far to pack rows or to scan for tables.
     pub fn source_bytes(&self) -> u64 {
         self.source_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Escape entries the pass holds for rows it has recorded.
+    pub fn retained_escapes(&self) -> u64 {
+        self.rows.lock().map_or(0, |r| r.values().flat_map(|p| p.values()).flatten().map(|(_, e)| e.len() as u64).sum())
+    }
+
+    /// Counts `found` more escapes of the `n` x `k` matrix `tensor`, and fails by name once the
+    /// matrix holds more than its escape table does.
+    fn count(&self, tensor: &str, found: usize, n: usize, k: usize) -> Result<()> {
+        if found == 0 {
+            return Ok(());
+        }
+        let mut totals = self.escapes.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?;
+        let total = totals.entry(tensor.to_string()).or_default();
+        *total += found as u64;
+        crate::bf12::check_total(tensor, usize::try_from(*total)?, n, k, true)
     }
 
     fn record(&self, tensor: &str, first: usize, rows: Vec<(u8, Vec<u32>)>) -> Result<()> {
@@ -393,23 +413,25 @@ impl Bf12Pass {
             let mut next = 0;
             pieces.iter().all(|(&first, rows)| first == std::mem::replace(&mut next, first + rows.len())) && next == n
         };
-        let seen = self.rows.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?.get(tensor).filter(|p| covered(p)).cloned();
-        let pieces = match seen {
-            Some(pieces) => pieces,
-            None => {
-                let scanned = std::collections::BTreeMap::from([(0, bf12_scan(ck, tensor, n, k, self)?)]);
-                self.rows.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?.insert(tensor.to_string(), scanned.clone());
-                scanned
-            }
-        };
-        crate::bf12::tables(tensor, n, k, pieces.into_values().flatten())
+        let lock = || self.rows.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"));
+        if !lock()?.get(tensor).is_some_and(covered) {
+            // The count restarts with the scan, which sees every row again.
+            self.escapes.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?.remove(tensor);
+            let scanned = bf12_scan(ck, tensor, n, k, self)?;
+            lock()?.insert(tensor.to_string(), std::collections::BTreeMap::from([(0, scanned)]));
+        }
+        // Built from the rows in place: the only copies are the two tables themselves.
+        let rows = lock()?;
+        crate::bf12::tables(tensor, n, k, rows[tensor].values().flatten().map(|(base, escapes)| (*base, escapes)))
     }
 }
 
-/// Host bytes a [`Bf12Pass`] holds for `plan`'s 12-bit matrices: 32 per row and each escape entry.
+/// Host bytes a [`Bf12Pass`] holds for `plan`'s 12-bit matrices at its peak: 32 per row, the escape
+/// entries (at most the table's size, in vectors that may have grown to twice it) and the two
+/// tables while they are built.
 fn bf12_pass_bytes(plan: &LoadPlan) -> u64 {
     plan.buffers.iter().flat_map(|b| &b.pieces).map(|p| match p {
-        Piece::Bf12Table { n, k, .. } => 32 * *n as u64 + crate::bf12::escape_bytes(*n, *k),
+        Piece::Bf12Table { n, k, .. } => 32 * *n as u64 + 3 * crate::bf12::escape_bytes(*n, *k) + crate::bf12::table_bytes(*n),
         _ => 0,
     }).sum()
 }
@@ -435,8 +457,9 @@ fn fill_in(ck: &Checkpoint, piece: &Piece, off: u64, out: &mut [u8], pass: &Bf12
                 crate::bf12::pack_row(w, base, &mut out[(row - first) * rb..(row - first + 1) * rb]);
                 let mut escapes = vec![];
                 crate::bf12::row_escapes(w, base, &mut escapes);
-                // A row over the limit fails here, before its tables are built.
+                // A row over the limit, or a matrix over its table, fails here, before more is kept.
                 crate::bf12::check_row(tensor, row, escapes.len())?;
+                pass.count(tensor, escapes.len(), ck.tensors[tensor].shape[0], *k)?;
                 found.push((base, escapes));
                 Ok(())
             })?;
@@ -498,13 +521,20 @@ fn bf12_scan(ck: &Checkpoint, tensor: &str, n: usize, k: usize, pass: &Bf12Pass)
             let base = crate::bf12::window_base(w);
             let mut escapes = vec![];
             crate::bf12::row_escapes(w, base, &mut escapes);
+            crate::bf12::check_row(tensor, first + rows.len(), escapes.len())?;
+            pass.count(tensor, escapes.len(), n, k)?;
             rows.push((base, escapes));
             Ok(())
         })?;
         found.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?[share] = rows;
         Ok(())
     }, |_| true)?;
-    Ok(found.into_inner().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?.into_iter().flatten().collect())
+    // Into a vector of its final size: collecting the shares would grow it by doubling.
+    let mut rows = Vec::with_capacity(n);
+    for share in found.into_inner().map_err(|_| anyhow::anyhow!("a fill thread panicked"))? {
+        rows.extend(share);
+    }
+    Ok(rows)
 }
 
 /// The parts' bytes back to back: their rows stacked in order, in one allocation of exactly their
@@ -552,6 +582,10 @@ pub fn load_prefetching<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan
 /// `load_prefetching` within `pass`, which afterwards says how many checkpoint bytes the 12-bit
 /// matrices were packed from.
 pub fn load_in<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, staging: usize, prefetch: u64, pass: &Bf12Pass) -> Result<Vec<D::Buf>> {
+    // A pass describes one load: rows and counts from an earlier one would be counted again.
+    pass.rows.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?.clear();
+    pass.escapes.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?.clear();
+    pass.source_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
     ensure!(staging > 0, "the staging buffer must hold at least one byte");
     let need = plan.staging_bytes(ck, 0);
     ensure!(need <= staging as u64, "a packed or scale piece of {need} bytes does not fit the {staging}-byte staging buffer (pieces of that kind are produced whole)");
@@ -643,7 +677,11 @@ fn sources<'a>(ck: &'a Checkpoint, piece: &'a Piece, scanning: bool) -> Vec<(&'a
 /// once, and on GB10 the cache it would leave competes with the GPU allocations (SHA-1269).
 fn release(ck: &Checkpoint, piece: &Piece) {
     for (t, off, len) in sources(ck, piece, false) {
-        ck.release(t, off, len);
+        // A piece of 12-bit rows ends inside a page (or folio) the next piece starts in, and only
+        // whole ones can be dropped: release from the tensor's start, as for a tensor copied in
+        // parts, so each boundary page goes once the piece after it is written.
+        let from = if matches!(piece, Piece::Bf12Rows { .. }) { 0 } else { off };
+        ck.release(t, from, off + len - from);
     }
 }
 

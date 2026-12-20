@@ -36,6 +36,26 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
     }
 }
 
+/// The default plan and generated source of both shipped configs are main's from before this
+/// change (`38ea9c2`, `sparkforge emit <config> --ctx 4096 --prefill-tokens 2048`): the cache key
+/// (a digest of the source and tile header) and the first 16 hex digits of plan.json's SHA-256. A
+/// later change to the planner or the templates changes these on purpose; update them then.
+#[test]
+fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
+    use sha2::Digest;
+    for (config, key, plan_digest) in [
+        ("configs/qwen3.8-flash-next-nvfp4.json", "235a58547fa3a8fc", "67a05767ff69c6f6"),
+        ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
+    ] {
+        let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
+        let p = plan::build(&s, &GB10, &OPTS);
+        assert_eq!(codegen::generate(&p).cache_key, key, "{config}: generated source");
+        let text = serde_json::to_string_pretty(&p).unwrap();
+        let digest: String = sha2::Sha256::digest(text.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+        assert_eq!(digest, plan_digest, "{config}: plan.json");
+    }
+}
+
 #[test]
 fn the_flash_next_head_is_planned_at_its_packed_bytes_and_its_bf16_launch_shape() {
     let s = flash_next();

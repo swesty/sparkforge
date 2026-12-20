@@ -193,3 +193,30 @@ fn planted_escapes_fit_every_matrix_the_format_holds() {
     assert_eq!(p.row(1).1.len(), ROW_ESCAPES);
     assert!(p.escape_count() > ROW_ESCAPES + 4 && (p.escape_count() as u64) < escape_slots(n, k) / 4);
 }
+
+#[test]
+fn the_limit_rows_last_escape_is_a_large_normal_value_with_its_own_bits() {
+    use sparkforge::bf12::plant_escapes;
+    for (n, k) in [(68, 512), (4096, 1024), (300, 2560)] {
+        let mut w = random(n * k, 11);
+        plant_escapes(&mut w, n, k);
+        let p = pack("verify", &w, n, k).unwrap();
+        let (base, escapes) = p.row(1);
+        assert_eq!(escapes.len(), ROW_ESCAPES, "{n} x {k}");
+        // Half are zeros or subnormals, half normal values of 2^10 to 2^14, each with its own bits.
+        let large: Vec<u16> = escapes.iter().map(|e| *e as u16).filter(|v| (v >> 7) & 0xff >= 137).collect();
+        assert_eq!(large.len(), ROW_ESCAPES / 2, "{n} x {k}");
+        assert!(large.iter().all(|v| (137..=140).contains(&((v >> 7) & 0xff))) && large.iter().collect::<std::collections::BTreeSet<_>>().len() == large.len());
+        assert!((escapes[ROW_ESCAPES - 1] as u16 >> 7) & 0xff >= 137, "{n} x {k}: the last escape of the row is one of them");
+        assert!(base as usize + WINDOW <= 137, "{n} x {k}: far above the row's window");
+    }
+}
+
+#[test]
+fn a_row_width_with_no_layout_cannot_round_trip_with_a_weight_missing() {
+    let mut out = vec![0u16; 513];
+    let e = bf12::unpack_row(&[0u8; 769], 120, &[], &mut out).unwrap_err().to_string();
+    assert!(e.contains("multiple of 512, got 513"), "{e}");
+    let packing = std::panic::catch_unwind(|| bf12::pack_row(&[0x3f80; 513], 120, &mut [0u8; 769]));
+    assert!(packing.is_err(), "pack_row accepted 513 columns");
+}

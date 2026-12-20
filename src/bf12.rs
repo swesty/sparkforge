@@ -105,7 +105,13 @@ pub fn window_base(row: &[u16]) -> u8 {
 }
 
 /// Appends `row`'s escapes against `base`, columns ascending.
+///
+/// # Panics
+/// If the row's width has no 12-bit layout (`check_width`): an entry holds its column in 16 bits.
 pub fn row_escapes(row: &[u16], base: u8, escapes: &mut Vec<u32>) {
+    if let Err(e) = check_width(row.len()) {
+        panic!("{e}");
+    }
     let base = base as usize;
     for (col, &v) in row.iter().enumerate() {
         if !(base..base + WINDOW).contains(&exponent(v)) {
@@ -126,8 +132,14 @@ fn offsets(steps: usize, s: usize, lane: usize) -> (usize, usize) {
 
 /// Packs `row` against `base` into `out` (`row_bytes(row.len())` bytes). A weight outside the
 /// window gets the escape code; its bits are in `row_escapes`.
+///
+/// # Panics
+/// If the row's width has no 12-bit layout (`check_width`) or `out` is not `row_bytes` long.
 pub fn pack_row(row: &[u16], base: u8, out: &mut [u8]) {
     let k = row.len();
+    if let Err(e) = check_width(k) {
+        panic!("{e}");
+    }
     assert_eq!(out.len(), row_bytes(k), "a packed row of {k} weights");
     out.fill(0);
     let (steps, base) = (k / STEP, base as usize);
@@ -147,9 +159,11 @@ pub fn pack_row(row: &[u16], base: u8, out: &mut [u8]) {
 }
 
 /// Unpacks one row into `out` (its `k` weights): `packed` is the row's bytes, `base` its base and
-/// `escapes` its own escape entries. Fails when an escape code has no entry, or an entry no code.
+/// `escapes` its own escape entries. Fails when the width has no 12-bit layout, an escape code has
+/// no entry, or an entry no code.
 pub fn unpack_row(packed: &[u8], base: u8, escapes: &[u32], out: &mut [u16]) -> Result<()> {
     let k = out.len();
+    check_width(k)?;
     ensure!(packed.len() == row_bytes(k), "a packed row of {k} weights is {} bytes, got {}", row_bytes(k), packed.len());
     let steps = k / STEP;
     let mut used = 0;
@@ -181,25 +195,38 @@ pub fn check_row(tensor: &str, row: usize, escapes: usize) -> Result<()> {
     Ok(())
 }
 
+/// Fails when a matrix holds more escapes than its table, naming the tensor, the count and what to
+/// run with instead. `at_least` says the count stopped at the first escape past the table.
+pub fn check_total(tensor: &str, escapes: usize, n: usize, k: usize, at_least: bool) -> Result<()> {
+    let slots = escape_slots(n, k);
+    ensure!(escapes as u64 <= slots,
+        "{tensor}: {}{escapes} weights fall outside their rows' exponent windows, above the {slots} the 12-bit escape table holds (one per {WEIGHTS_PER_ESCAPE} weights); run with {FALLBACK}",
+        if at_least { "at least " } else { "" });
+    Ok(())
+}
+
 /// The row table and the escape table of an `n` x `k` matrix from each row's base and escapes, in
 /// row order. Fails, naming `tensor`, when a row is over [`ROW_ESCAPES`] or the matrix holds more
 /// escapes than its table.
-pub fn tables(tensor: &str, n: usize, k: usize, rows: impl IntoIterator<Item = (u8, Vec<u32>)>) -> Result<(Vec<u32>, Vec<u32>)> {
+pub fn tables<E: AsRef<[u32]>>(tensor: &str, n: usize, k: usize, rows: impl IntoIterator<Item = (u8, E)>) -> Result<(Vec<u32>, Vec<u32>)> {
     let slots = usize::try_from(escape_slots(n, k))?;
     let mut table = Vec::with_capacity(2 * (n + 1));
     let mut escapes = Vec::with_capacity(slots);
     let mut count = 0;
+    // Entries past the table's size are counted, not kept, so an over-full matrix costs no
+    // more memory than one that fits.
+    let mut total = 0usize;
     for (row, (base, esc)) in rows.into_iter().enumerate() {
+        let esc = esc.as_ref();
         check_row(tensor, row, esc.len())?;
-        table.extend([escapes.len() as u32, (base as u32) << 23]);
-        escapes.extend(esc);
+        table.extend([total as u32, (base as u32) << 23]);
+        escapes.extend(&esc[..esc.len().min(slots - escapes.len())]);
+        total += esc.len();
         count += 1;
     }
     ensure!(count == n, "{tensor}: {count} rows were packed, of {n}");
-    ensure!(escapes.len() <= slots,
-        "{tensor}: {} weights fall outside their rows' exponent windows, above the {slots} the 12-bit escape table holds (one per {WEIGHTS_PER_ESCAPE} weights); run with {FALLBACK}",
-        escapes.len());
-    table.extend([escapes.len() as u32, 0]);
+    check_total(tensor, total, n, k, false)?;
+    table.extend([total as u32, 0]);
     escapes.resize(slots, 0);
     Ok((table, escapes))
 }
@@ -221,13 +248,19 @@ pub const PLANT_EXACT_BELOW: u64 = 4096;
 /// Plants the escapes `verify` checks into the row-major `n` x `k` BF16 matrix `w` (random values
 /// on entry) without exceeding what the matrix's escape table holds: a zero in the first column
 /// of row 0, a subnormal in the last column of the last row, the same two in the other corners,
-/// and one row (row 1 of three or more) with [`ROW_ESCAPES`] zeros, negative zeros and
-/// subnormals. A matrix whose table holds fewer than [`PLANT_EXACT_BELOW`] entries first has every
+/// and one row (row 1 of three or more) with [`ROW_ESCAPES`] escapes: zeros and subnormals at the
+/// even ones, and at the odd ones (the row's last escape included) normal values of 2^10 to 2^14
+/// with distinct mantissas, far above the row's window, so a lookup that returns the wrong entry,
+/// or none, changes the row's output. A matrix whose table holds fewer than [`PLANT_EXACT_BELOW`] entries first has every
 /// exponent moved into 120..=126, so the only escapes are the planted ones and their number is
 /// known: the corners in the order above while there is room, then the limit row with what is
 /// left (fewer than the limit for a very small matrix, none at all when nothing is left).
+///
+/// # Panics
+/// If the matrix has no rows, its width has no 12-bit layout, or `w` is not `n * k` long.
 pub fn plant_escapes(w: &mut [u16], n: usize, k: usize) -> Planted {
     const SMALL: [u16; 4] = [0x0000, 0x8000, 0x0001, 0x807f];
+    assert!(n > 0 && check_width(k).is_ok(), "a {n} x {k} matrix has no 12-bit form");
     assert_eq!(w.len(), n * k, "a {n} x {k} matrix");
     let slots = escape_slots(n, k);
     let windowed = slots < PLANT_EXACT_BELOW;
@@ -256,7 +289,9 @@ pub fn plant_escapes(w: &mut [u16], n: usize, k: usize) -> Planted {
     if let Some(row) = limit_row {
         window(&mut w[row * k..(row + 1) * k]);
         for i in 0..limit {
-            w[row * k + i * (k / ROW_ESCAPES) + 1] = SMALL[i % 4];
+            // Odd escapes: sign from i, exponent 137..=140, mantissa i (distinct for each).
+            let large = ((i as u16 / 2) % 2) << 15 | (137 + (i as u16 / 4) % 4) << 7 | i as u16;
+            w[row * k + i * (k / ROW_ESCAPES) + 1] = if i % 2 == 1 { large } else { SMALL[(i / 2) % 4] };
         }
     }
     Planted { limit_row, limit: if limit_row.is_some() { limit } else { 0 }, windowed }
@@ -310,6 +345,7 @@ pub fn pack(tensor: &str, w: &[u16], n: usize, k: usize) -> Result<Packed> {
 
 /// The row-major BF16 matrix `p` holds.
 pub fn unpack(p: &Packed) -> Result<Vec<u16>> {
+    check_width(p.k)?;
     let rb = row_bytes(p.k);
     ensure!(p.rows.len() == p.n * rb && p.table.len() == 2 * (p.n + 1), "a packed {} x {} matrix with {} row bytes and {} table words", p.n, p.k, p.rows.len(), p.table.len());
     let mut out = vec![0u16; p.n * p.k];

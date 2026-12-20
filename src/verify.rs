@@ -3134,7 +3134,8 @@ impl Ctx<'_> {
     /// the kernel; the BF16 GEMV of the same launch shape, compiled in an engine of its own since
     /// this plan's source has none, runs on the unpacked weights. The row passes only if every
     /// output has the BF16 GEMV's bits, the outputs are within tolerance of the f64 reference,
-    /// and one row's base moved by one in the row table changes that row's output and no other.
+    /// one row's base moved by one in the row table changes that row's output and no other, and
+    /// so does the flipped sign of the last normal-valued escape of the row at the limit.
     /// With `--bench`, both kernels are timed in this run on these same weights, each on its own
     /// bytes; a matrix under 3 x L2 rotates through copies of them, and the outputs of the last
     /// timed launches must still be the checked ones.
@@ -3143,9 +3144,20 @@ impl Ctx<'_> {
         let s = self.e.stream().clone();
         let (n, kk) = (gp.n as usize, gp.k as usize);
         let mut w = self.rng.bf16(n * kk);
-        let x = self.rng.bf16(kk);
+        let mut x = self.rng.bf16(kk);
         let planted = bf12::plant_escapes(&mut w, n, kk);
         let packed = bf12::pack(entry, &w, n, kk)?;
+        // The limit row's last normal-valued escape (2^10 or more by construction), and an
+        // activation of at least 0.5 at its column, so its value shows in the row's output.
+        let last_escape = planted.limit_row.and_then(|row| {
+            let first = packed.table[2 * row] as usize;
+            let at = packed.row(row).1.iter().rposition(|e| (e >> 7) & 0xff >= 137)?;
+            Some((row, first + at))
+        });
+        if let Some((_, at)) = last_escape {
+            let col = (packed.escapes[at] >> 16) as usize;
+            x[col] = (x[col] & 0x807f) | (126 << 7);
+        }
         anyhow::ensure!(planted.limit_row.is_none_or(|r| packed.row(r).1.len() == planted.limit),
             "the planted row holds {} escapes, not the {} planted", packed.row(1).1.len(), planted.limit);
         anyhow::ensure!(packed.escape_count() > 0 || bf12::escape_slots(n, kk) == 0, "the planted escapes are missing");
@@ -3164,6 +3176,18 @@ impl Ctx<'_> {
         unsafe { s.launch_builder(f).arg(&dp).arg(&dwrong).arg(&de).arg(&dx).arg(&mut dbad).launch(launch_cfg)? };
         let bad = s.memcpy_dtov(&dbad)?;
         drop((dwrong, dbad));
+        // That escape's sign flipped in the escape table: its row's output must change, and no other's.
+        let bad_escape = match last_escape {
+            Some((row, at)) => {
+                let mut wrong = packed.escapes.clone();
+                wrong[at] ^= 0x8000;
+                let dwrong = s.memcpy_stod(&wrong)?;
+                let mut dbad = s.alloc_zeros::<u16>(n)?;
+                unsafe { s.launch_builder(f).arg(&dp).arg(&dt).arg(&dwrong).arg(&dx).arg(&mut dbad).launch(launch_cfg)? };
+                Some((row, s.memcpy_dtov(&dbad)?))
+            }
+            None => None,
+        };
         // The BF16 GEMV at this plan's launch shape, on the weights before packing.
         let mut other = self.p.clone();
         other.gemv.iter_mut().find(|g| g.linear == gp.linear).context("the packed linear's plan")?.bf12 = false;
@@ -3178,7 +3202,9 @@ impl Ctx<'_> {
         unsafe { os.launch_builder(of).arg(&ow).arg(&ox).arg(&mut oy).launch(launch_cfg)? };
         let want = os.memcpy_dtov(&oy)?;
         let differ = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-        let caught = bad[probe] != want[probe] && bad.iter().zip(&want).enumerate().all(|(r, (a, b))| r == probe || a == b);
+        let only = |bad: &[u16], row: usize| bad[row] != want[row] && bad.iter().zip(&want).enumerate().all(|(r, (a, b))| r == row || a == b);
+        let caught = only(&bad, probe);
+        let escape_caught = bad_escape.as_ref().map(|(row, bad)| only(bad, *row));
         let xf: Vec<f64> = x.iter().map(|&v| bf2f(v) as f64).collect();
         let mut r = vec![0f64; n];
         let chunk = n.div_ceil(16);
@@ -3229,6 +3255,12 @@ impl Ctx<'_> {
         let bitwise = if differ == 0 { "every output has the BF16 GEMV's bits".to_string() } else { format!("{differ} OF {n} OUTPUTS DIFFER FROM THE BF16 GEMV") };
         let case = format!("N {n} K {kk}, rpw {}, 12-bit rows with {} escapes ({} in one row), {bitwise}, a wrong base is {}{timing}",
             gp.rows_per_warp, packed.escape_count(), (0..n).map(|r| packed.row(r).1.len()).max().unwrap_or(0), if caught { "caught" } else { "NOT CAUGHT" });
+        let case = match escape_caught {
+            Some(true) => format!("{case}, a wrong last escape of the full row is caught"),
+            Some(false) => format!("{case}, A WRONG LAST ESCAPE OF THE FULL ROW IS NOT CAUGHT"),
+            None => format!("{case}, no normal-valued escape fits this matrix"),
+        };
+        let caught = caught && escape_caught != Some(false);
         let case = if bench_ok { case } else { format!("{case}; THE TIMED COPIES GAVE OTHER OUTPUTS") };
         self.push(entry, case, if differ == 0 && caught && bench_ok { err } else { f64::INFINITY }, us, bytes12 as f64);
         Ok(())

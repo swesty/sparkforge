@@ -810,8 +810,20 @@ fn a_head_that_does_not_fit_12_bits_fails_the_load_by_name() {
     // More escapes than the table's one per 512 weights, each row under its limit.
     let (spec, ck) = tiny_wide("load-plan-bf12-full", |row, col| if col < 2 { 0 } else { trained(row, col) });
     let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap();
-    let e = format!("{:#}", load(&mut Host, &ck, &packed, staging).unwrap_err());
-    assert!(e.contains(&format!("{HEAD}: 16384 weights")) && e.contains("above the 8192 the 12-bit escape table holds"), "{e}");
+    // The load stops at the first escape past the table, so the pass never holds more entries
+    // than the table it would build (and admission counts for).
+    let pass = sparkforge::load_plan::Bf12Pass::default();
+    let e = format!("{:#}", sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &pass).unwrap_err());
+    assert!(e.contains(&format!("{HEAD}: at least 819")) && e.contains("above the 8192 the 12-bit escape table holds") && e.contains("--bf16-storage checkpoint"), "{e}");
+    assert!(pass.retained_escapes() <= 8192, "{} escape entries kept", pass.retained_escapes());
+    assert!(pass.source_bytes() < (8192 * 512 * 2) as u64, "the load stopped before reading the whole head");
+    // A pass is one load's: used again, it starts from nothing instead of counting twice.
+    let (spec, ck) = tiny_wide("load-plan-bf12-twice", |row, col| if col == 0 && row % 2 == 0 { 0 } else { trained(row, col) });
+    let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap();
+    for _ in 0..2 {
+        sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &pass).unwrap();
+        assert_eq!((pass.retained_escapes(), pass.source_bytes()), (4096, 8192 * 512 * 2));
+    }
 }
 
 #[test]
