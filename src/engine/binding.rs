@@ -225,10 +225,35 @@ impl DecodeProgram<'_> {
                     } else {
                         "gemv_hc_down_inject"
                     };
-                    add(
-                        stage,
-                        down,
-                        &[
+                    let rest = [
+                        ("state", state),
+                        ("block_output", block),
+                        ("injection", injection),
+                        ("norm_weight", weight("hc_norm.weight")),
+                        ("state_out", output("wide")),
+                        ("normalized", output("normalized")),
+                        ("y", output("down")),
+                    ];
+                    let packed_down = self
+                        .plan
+                        .gemv
+                        .iter()
+                        .any(|g| g.linear == down.strip_prefix("gemv_").expect("a GEMV entry") && g.bf12);
+                    if packed_down {
+                        // The loader packs both matrices by thread into these buffers; the final
+                        // mixer has no injection matrix.
+                        let inject = |name| if final_mix { Null } else { packed(name) };
+                        let weights = [
+                            ("P_down", packed("input_mix_weight_down.weight.bf12_by_thread")),
+                            ("table_down", packed("input_mix_weight_down.weight.bf12_table")),
+                            ("escapes_down", packed("input_mix_weight_down.weight.bf12_escapes")),
+                            ("P_inject", inject("block_inject_weight.weight.bf12_by_thread")),
+                            ("table_inject", inject("block_inject_weight.weight.bf12_table")),
+                            ("escapes_inject", inject("block_inject_weight.weight.bf12_escapes")),
+                        ];
+                        add(stage, down, &[weights.as_slice(), &rest].concat())?;
+                    } else {
+                        let weights = [
                             ("W_down", weight("input_mix_weight_down.weight")),
                             (
                                 "W_inject",
@@ -238,15 +263,9 @@ impl DecodeProgram<'_> {
                                     weight("block_inject_weight.weight")
                                 },
                             ),
-                            ("state", state),
-                            ("block_output", block),
-                            ("injection", injection),
-                            ("norm_weight", weight("hc_norm.weight")),
-                            ("state_out", output("wide")),
-                            ("normalized", output("normalized")),
-                            ("y", output("down")),
-                        ],
-                    )?;
+                        ];
+                        add(stage, down, &[weights.as_slice(), &rest].concat())?;
+                    }
                     mixed = output("mixed");
                     add(
                         stage,

@@ -1,0 +1,41 @@
+# Spec Delta
+
+## ADDED Requirements
+
+### Requirement: The 12-bit down kernel is checked bitwise against the BF16 down kernel
+
+For a plan with packed down linears, `verify` SHALL run each down kernel's existing checks (the f64 `GatedResidual`
+reference with and without a pending combine, and the replay) on weights packed by the loader's packer, and SHALL
+also run the BF16 down kernel of the same shape on the unpacked weights and require the combined state, the
+normalized streams and the down rows to be bitwise equal for every input.
+
+#### Scenario: Equal
+- **WHEN** `verify` runs on a plan with packed down linears
+- **THEN** each down kernel's row passes only if every output's bits equal the BF16 down kernel's
+
+### Requirement: The down check's weights hold the escapes that can go wrong
+
+The weights of the 12-bit down check SHALL include escapes in the first and last columns of a stream, in a down row
+and in an injection row, and a row at the per-row limit that holds normal values large enough to change the row.
+
+#### Scenario: Planted escapes
+- **WHEN** the check packs its weights for Flash Next's down kernels
+- **THEN** the down matrix and the injection matrix each hold an escape in a first and a last stream column, and one down row holds 64 escapes
+
+#### Scenario: A wrong exponent base
+- **WHEN** one row's base in a row table is off by one
+- **THEN** the row fails
+
+#### Scenario: A wrong escape value
+- **WHEN** the last normal-valued escape of the row at the per-row limit has its sign flipped
+- **THEN** the row fails
+
+### Requirement: The 12-bit down kernel is timed beside the BF16 down kernel
+
+Under `--bench`, `verify` SHALL time the 12-bit down kernel as it times the BF16 one (rotated copies of the packed
+rows, plain and PDL-chained rows, and the `hc_mixer` row), and SHALL time the BF16 down kernel of the same shape in
+the same run and report its time and the ratio.
+
+#### Scenario: Bench rows
+- **WHEN** `verify --bench` runs on a plan with packed down linears
+- **THEN** `gemv_hc_down_inject`, its PDL-chained row and `hc_mixer` report the 12-bit kernel's times with bandwidth on its packed bytes, and the BF16 kernel's time from the same run

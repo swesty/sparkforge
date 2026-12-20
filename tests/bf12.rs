@@ -250,3 +250,133 @@ fn the_wrong_base_probe_avoids_the_row_with_large_escapes() {
     let mut w = random(3 * 1024, 3);
     assert_eq!(probe_row(3, &plant_escapes(&mut w, 3, 1024)), 2);
 }
+
+// The by-thread layout (the HyperConnection down kernel's): thread t of K / 32 owns the chunks t,
+// t + K/32, t + 2K/32 and t + 3K/32.
+use sparkforge::bf12::{pack_in, Layout};
+
+/// Every exponent and the specials, as [`every_exponent`], padded with escape-free rows until the
+/// escape table holds every row's escapes at any width.
+fn every_exponent_padded(k: usize) -> Vec<u16> {
+    let mut w = every_exponent(k);
+    let rows = (256 - WINDOW + 2) * (SPECIALS.len() + 1) * bf12::WEIGHTS_PER_ESCAPE / k;
+    if w.len() < rows * k {
+        w.resize(rows * k, bits(0, 120, 5));
+    }
+    w
+}
+
+#[test]
+fn every_exponent_and_the_special_values_round_trip_by_thread() {
+    for k in [32, 1024, 10_240] {
+        let w = every_exponent_padded(k);
+        let n = w.len() / k;
+        let p = pack_in(Layout::ByThread, "t", &w, n, k).unwrap();
+        assert_eq!(p.rows.len() as u64, bf12::rows_bytes(n, k), "K {k}");
+        assert!(p.escape_count() > 0, "K {k}: the specials outside a row's window are escapes");
+        assert!(unpack(&p).unwrap() == w, "K {k}: unpacked bits differ");
+    }
+}
+
+#[test]
+fn all_65536_bit_patterns_round_trip_by_thread() {
+    for k in [32, 1024, 10_240] {
+        // Every row holds one exponent value, so no row has an escape.
+        let n = if k < 256 { 256 * 256 / k } else { 256 };
+        let w: Vec<u16> = (0..n).flat_map(|r| (0..k).map(move |c| {
+            let (e, p) = if k < 256 { (r * k / 256, (r * k) % 256 + c) } else { (r, c) };
+            bits(((p >> 7) & 1) as u16, e as u16, (p & 127) as u16)
+        })).collect();
+        assert_eq!(w.iter().copied().collect::<std::collections::BTreeSet<u16>>().len(), 65536, "K {k}");
+        let p = pack_in(Layout::ByThread, "t", &w, n, k).unwrap();
+        assert_eq!(p.escape_count(), 0, "K {k}");
+        assert!(unpack(&p).unwrap() == w, "K {k}");
+    }
+}
+
+#[test]
+fn one_threads_bytes_are_contiguous_by_thread() {
+    let k = 10_240;
+    assert_eq!(bf12::row_bytes(k), 15_360);
+    // Column c holds exponent 120 + c % 15 and mantissa c % 128, with the sign of c / 128.
+    let row: Vec<u16> = (0..k).map(|c| bits(((c / 128) % 2) as u16, 120 + (c % WINDOW) as u16, (c % 128) as u16)).collect();
+    let base = window_base(&row);
+    let mut out = vec![0u8; bf12::row_bytes(k)];
+    bf12::pack_row_in(Layout::ByThread, &row, base, &mut out);
+    for t in [0, 1, 17, 319] {
+        for c in 0..4 {
+            for j in 0..8 {
+                let col = 8 * t + 2560 * c + j;
+                let v = row[col];
+                assert_eq!(out[32 * t + 8 * c + j], ((v >> 8) & 0x80) as u8 | (v & 0x7f) as u8, "thread {t} chunk {c} element {j}");
+                let code = (out[k + 16 * t + 4 * c + j / 2] >> (4 * (j & 1))) & 15;
+                assert_eq!(code as usize, ((v >> 7) & 0xff) as usize - base as usize, "thread {t} chunk {c} element {j}");
+            }
+        }
+    }
+}
+
+#[test]
+fn both_layouts_give_the_same_tables() {
+    for k in [1024, 10_240] {
+        let w = every_exponent_padded(k);
+        let n = w.len() / k;
+        let (lane, thread) = (pack("t", &w, n, k).unwrap(), pack_in(Layout::ByThread, "t", &w, n, k).unwrap());
+        assert_eq!((lane.layout, thread.layout), (Layout::ByLane, Layout::ByThread));
+        assert!(lane.table == thread.table && lane.escapes == thread.escapes, "K {k}");
+        assert!(lane.rows != thread.rows, "K {k}: the layouts place bytes differently");
+    }
+}
+
+#[test]
+fn rows_packed_by_thread_do_not_read_back_by_lane() {
+    for k in [1024, 10_240] {
+        let w = every_exponent_padded(k);
+        let n = w.len() / k;
+        let mut p = pack_in(Layout::ByThread, "t", &w, n, k).unwrap();
+        p.layout = Layout::ByLane;
+        assert!(unpack(&p).map_or(true, |u| u != w), "K {k}: rows packed by thread read back by lane");
+    }
+    // At K = 32 there is no by-lane layout at all.
+    let w = vec![bits(0, 120, 5); 32 * 16];
+    let mut p = pack_in(Layout::ByThread, "t", &w, 16, 32).unwrap();
+    p.layout = Layout::ByLane;
+    assert!(unpack(&p).unwrap_err().to_string().contains("multiple of 512"));
+}
+
+#[test]
+fn a_width_with_no_by_thread_layout_is_refused_by_name() {
+    for k in [0, 16, 48, 10_240 + 16] {
+        let e = Layout::ByThread.check(k).unwrap_err().to_string();
+        assert!(e.contains("by thread") && e.contains(&format!("got {k}")), "{e}");
+    }
+    assert!(Layout::ByThread.check(65536).is_ok() && Layout::ByThread.check(65536 + 32).is_err());
+    let e = pack_in(Layout::ByThread, "w", &[0; 48], 1, 48).unwrap_err().to_string();
+    assert!(e.contains("multiple of 32, got 48"), "{e}");
+    assert!(std::panic::catch_unwind(|| bf12::pack_row_in(Layout::ByThread, &[0x3f80; 48], 120, &mut [0u8; 72])).is_err());
+}
+
+#[test]
+fn stream_escapes_sit_in_every_streams_first_and_last_columns() {
+    use sparkforge::bf12::{escape_slots, plant_stream_escapes};
+    // The Flash Next down matrix (320 x 10,240, random weights kept) and injection matrix (4 x
+    // 10,240, a table of 80: windowed, so every escape is a planted one).
+    for (n, k) in [(320, 10_240), (4, 10_240)] {
+        let mut w = random(n * k, 0xd0 + n as u64);
+        let planted = plant_stream_escapes(&mut w, n, k, 4);
+        let p = pack_in(Layout::ByThread, "verify", &w, n, k).unwrap_or_else(|e| panic!("{n} x {k}: {e:#}"));
+        assert!(unpack(&p).unwrap() == w);
+        assert_eq!((planted.limit_row, planted.limit), (Some(1), ROW_ESCAPES), "{n} x {k}");
+        assert_eq!(p.row(1).1.len(), ROW_ESCAPES, "{n} x {k}");
+        let cols = |r: usize| p.row(r).1.iter().map(|e| (e >> 16) as usize).collect::<Vec<_>>();
+        for s in 0..4 {
+            assert!(cols(0).contains(&(2560 * s)), "{n} x {k}: stream {s}'s first column");
+            assert!(cols(n - 1).contains(&(2560 * (s + 1) - 1)), "{n} x {k}: stream {s}'s last column");
+        }
+        assert!(p.escape_count() as u64 <= escape_slots(n, k));
+        if planted.windowed {
+            // Four corners, six more stream edges, the limit row.
+            assert_eq!(p.escape_count(), 4 + 6 + ROW_ESCAPES, "{n} x {k}");
+        }
+    }
+}

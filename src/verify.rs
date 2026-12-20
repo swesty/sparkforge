@@ -1400,100 +1400,260 @@ impl Ctx<'_> {
 
     /// One HyperConnection kernel against the f64 `GatedResidual` reference (`hc::Operands`): the
     /// down kernel with and without a pending combine (its combined state, normalized streams and
-    /// down rows), three inputs on the same counters and a bitwise replay; the up kernel from
-    /// reference down outputs and normalized streams. With `--bench`, each is timed over rotated
-    /// weight copies.
+    /// down rows), three inputs on the same counters and a bitwise replay ([`Ctx::hc_down`]); the up
+    /// kernel from reference down outputs and normalized streams. With `--bench`, each is timed over
+    /// rotated weight copies.
     fn hc_gemv(&mut self, entry: &str, gp: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, k: &KernelEntry, f: &CudaFunction) -> Result<()> {
         use crate::hc::{bf2f as hbf, f2bf, Operands};
+        if hc.kind == "down" {
+            return self.hc_down(entry, gp, hc, k, f);
+        }
+        let s = self.e.stream().clone();
+        let (sn, h, l, inj) = (hc.streams as usize, hc.hidden as usize, hc.lowrank as usize, hc.inject as usize);
+        let r = sn * h;
+        let eps = self.p.model.rms_eps;
+        let mut rng = crate::fp4::Rng(self.rng.next_u64() | 1);
+        let ops = Operands::random(sn, h, l, inj, &mut rng)?;
+        let to_f64 = |v: &[u16]| v.iter().map(|&x| hbf(x)).collect::<Vec<f64>>();
+        let want_down = ops.down(true, eps);
+        let down: Vec<u16> = want_down.y.iter().map(|&v| f2bf(v)).collect();
+        let normed: Vec<u16> = want_down.normalized.iter().map(|&v| f2bf(v)).collect();
+        let want = ops.up(&to_f64(&down), &to_f64(&normed));
+        let (dwu, dd, dn) = (s.memcpy_stod(&ops.w_up)?, s.memcpy_stod(&down)?, s.memcpy_stod(&normed)?);
+        let mut dout = s.alloc_zeros::<u16>(h)?;
+        unsafe { s.launch_builder(f).arg(&dwu).arg(&dd).arg(&dn).arg(&mut dout).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+        let err = max_err(&to_f32(&s.memcpy_dtov(&dout)?), &want);
+        let case = format!("{h} outputs from {sn} x {l}");
+        let bytes = gp.n as usize * gp.k as usize * 2;
+        let (us, pdl) = if self.o.bench { let (t, c) = self.hc_time(hc, k, f, gp.n as usize, r, l)?; (Some(t), c) } else { (None, None) };
+        self.push(entry, case, err, us, bytes as f64);
+        if let Some((t, case)) = pdl {
+            self.push_covering(&format!("{entry} pdl"), &[entry], format!("{case}; timing only, error from the row above"), err, Some(t), bytes as f64);
+        }
+        Ok(())
+    }
+
+    /// A HyperConnection down kernel (`gemv_hc_down_inject`, `gemv_hc_down_final`) against the f64
+    /// `GatedResidual` reference: three inputs with a pending combine and one without (a NaN block
+    /// output that must not be read, a state that must pass through bit for bit), then the first
+    /// input again over a NaN sentinel, which must give the same bits.
+    ///
+    /// For a packed down linear (`GemvPlan::bf12`; gpu-verification "The 12-bit down kernel is
+    /// checked bitwise against the BF16 down kernel") the weights are planted with escapes
+    /// (`bf12::plant_stream_escapes`: the corners, every stream's first and last column, a down row
+    /// and an injection row at the per-row limit with large normal values) and packed by thread by
+    /// the loader's packer. The BF16 down kernel of the same shape, compiled in an engine of its own
+    /// since this plan's source has none, runs the same inputs on the unpacked weights, and the row
+    /// passes only if every combined state, normalized stream and down row has its bits, a row base
+    /// moved by one changes that row's output and nothing else, and so does the flipped sign of the
+    /// last large escape of the down row at the limit. With `--bench`, both kernels are timed in this
+    /// run on rotated copies of these weights, and the last timed launches must still give the
+    /// checked outputs.
+    fn hc_down(&mut self, entry: &str, gp: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, k: &KernelEntry, f: &CudaFunction) -> Result<()> {
+        use crate::bf12::{self, Layout};
+        use crate::hc::{f2bf, Operands};
         let s = self.e.stream().clone();
         let (sn, h, l, inj) = (hc.streams as usize, hc.hidden as usize, hc.lowrank as usize, hc.inject as usize);
         let (r, n) = (sn * h, gp.n as usize);
         let eps = self.p.model.rms_eps;
         let mut rng = crate::fp4::Rng(self.rng.next_u64() | 1);
-        let ops = Operands::random(sn, h, l, inj, &mut rng)?;
-        let to_f64 = |v: &[u16]| v.iter().map(|&x| hbf(x)).collect::<Vec<f64>>();
+        let mut ops = Operands::random(sn, h, l, inj, &mut rng)?;
+        // The packed form, with the escapes that can go wrong planted before anything is computed.
+        let packed = if gp.bf12 {
+            let planted = bf12::plant_stream_escapes(&mut ops.w_down, l, r, sn);
+            let planted_i = (inj > 0).then(|| bf12::plant_stream_escapes(&mut ops.w_inject, inj, r, sn));
+            let pd = bf12::pack_in(Layout::ByThread, entry, &ops.w_down, l, r)?;
+            let pi = if inj > 0 { Some(bf12::pack_in(Layout::ByThread, entry, &ops.w_inject, inj, r)?) } else { None };
+            anyhow::ensure!(planted.limit_row.is_none_or(|row| pd.row(row).1.len() == planted.limit), "the planted down row holds {} escapes, not {}", pd.row(1).1.len(), planted.limit);
+            // The limit row's last large escape (2^10 or more by construction), and a combined state
+            // of 4 with a norm weight of 0 at its column, so its normalized value is well above 1
+            // and its sign shows in the row's output.
+            let last = planted.limit_row.and_then(|row| {
+                let at = pd.row(row).1.iter().rposition(|e| (e >> 7) & 0xff >= 137)?;
+                Some((row, pd.table[2 * row] as usize + at))
+            });
+            if let Some((_, at)) = last {
+                let col = (pd.escapes[at] >> 16) as usize;
+                (ops.state[col], ops.norm[col]) = (f2bf(4.0), 0.0);
+            }
+            // Rows whose large planted escapes dominate their outputs: checked against the reference
+            // on their own, so they do not widen the tolerance of the others.
+            let large: Vec<usize> = planted.limit_row.into_iter().chain(planted_i.and_then(|p| p.limit_row).map(|row| l + row)).collect();
+            Some((pd, pi, planted, last, large))
+        } else { None };
+        let weights = match &packed {
+            Some((pd, pi, ..)) => DownWeights::bf12(&s, pd, pi.as_ref(), &pd.table, &pd.escapes)?,
+            None => DownWeights::Bf16(s.memcpy_stod(&ops.w_down)?, s.memcpy_stod(&if inj > 0 { ops.w_inject.clone() } else { vec![0u16; 8] })?),
+        };
+        let large: &[usize] = packed.as_ref().map_or(&[], |p| p.4.as_slice());
+        let dnw = s.memcpy_stod(&ops.norm)?;
+        let mut out = DownOut::new(&s, r, n)?;
+        // Three inputs with a pending combine, then one without.
+        let mut inputs: Vec<(Operands, bool)> = (0..3).map(|i| {
+            let mut o = ops.clone();
+            if i > 0 {
+                let x = Operands::random(sn, h, l, inj, &mut rng).expect("shape checked");
+                (o.state, o.block, o.injection) = (x.state, x.block, x.injection);
+            }
+            (o, true)
+        }).collect();
+        // Without a combine, a NaN-poisoned block output must not matter (the kernel never reads it),
+        // and the state passes through bit for bit, signed zeros included.
+        let mut poisoned = ops.clone();
+        poisoned.block.iter_mut().for_each(|b| *b = 0x7fc0);
+        (poisoned.state[0], poisoned.state[1]) = (0x8000, 0x0000);
+        inputs.push((poisoned, false));
         let mut err = 0f64;
-        let case;
-        let null = 0u64;
-        if hc.kind == "down" {
-            let (dwd, dnw) = (s.memcpy_stod(&ops.w_down)?, s.memcpy_stod(&ops.norm)?);
-            let dwi = s.memcpy_stod(&if inj > 0 { ops.w_inject.clone() } else { vec![0u16; 8] })?;
-            let mut dso = s.alloc_zeros::<u16>(r)?;
-            let mut dno = s.alloc_zeros::<u16>(r)?;
-            let mut dy = s.alloc_zeros::<u16>(n)?;
-            let mut first = vec![];
-            // Three inputs with a pending combine, then one without.
-            let mut inputs: Vec<(Operands, bool)> = (0..3).map(|i| {
-                let mut o = ops.clone();
-                if i > 0 {
-                    let x = Operands::random(sn, h, l, inj, &mut rng).expect("shape checked");
-                    (o.state, o.block, o.injection) = (x.state, x.block, x.injection);
-                }
-                (o, true)
-            }).collect();
-            // Without a combine, a NaN-poisoned block output must not matter (the kernel never reads it),
-            // and the state passes through bit for bit, signed zeros included.
-            let mut poisoned = ops.clone();
-            poisoned.block.iter_mut().for_each(|b| *b = 0x7fc0);
-            (poisoned.state[0], poisoned.state[1]) = (0x8000, 0x0000);
-            inputs.push((poisoned, false));
-            for (i, (o, combine)) in inputs.iter().enumerate() {
-                let want = o.down(*combine, eps);
-                let (dst, dblk, dinj) = (s.memcpy_stod(&o.state)?, s.memcpy_stod(&o.block)?, s.memcpy_stod(&o.injection)?);
-                unsafe {
-                    let mut b = s.launch_builder(f);
-                    b.arg(&dwd).arg(&dwi).arg(&dst);
-                    if *combine { b.arg(&dblk); } else { b.arg(&null); }
-                    b.arg(&dinj).arg(&dnw).arg(&mut dso).arg(&mut dno).arg(&mut dy);
-                    b.launch(cfg(k.grid, k.block, k.dyn_smem))?;
-                }
-                let y = s.memcpy_dtov(&dy)?;
-                err = err.max(max_err(&to_f32(&y), &want.y));
-                let so = s.memcpy_dtov(&dso)?;
-                if !*combine && so != o.state {
-                    err = f64::INFINITY; // the no-combine state must pass through bit for bit
-                }
-                err = err.max(max_err(&to_f32(&so), &want.state_out));
-                err = err.max(max_err(&to_f32(&s.memcpy_dtov(&dno)?), &want.normalized));
-                if i == 0 {
-                    first = y;
-                }
+        let mut got = vec![];
+        let dins = inputs.iter().map(|(o, c)| DownIn::new(&s, o, *c)).collect::<Result<Vec<_>>>()?;
+        for ((o, combine), din) in inputs.iter().zip(&dins) {
+            let want = o.down(*combine, eps);
+            launch_down(&s, f, k, &weights, din, &dnw, &mut out)?;
+            let (y, so, no) = out.read(&s)?;
+            err = err.max(down_err(&y, &want.y, large));
+            if !*combine && so != o.state {
+                err = f64::INFINITY; // the no-combine state must pass through bit for bit
             }
-            // The first input again, over a NaN sentinel: the output must be rewritten, bit for bit.
-            {
-                let o = &inputs[0].0;
-                let (dst, dblk, dinj) = (s.memcpy_stod(&o.state)?, s.memcpy_stod(&o.block)?, s.memcpy_stod(&o.injection)?);
-                s.memcpy_htod(&vec![0xffffu16; n], &mut dy)?;
-                unsafe {
-                    s.launch_builder(f).arg(&dwd).arg(&dwi).arg(&dst).arg(&dblk).arg(&dinj).arg(&dnw).arg(&mut dso).arg(&mut dno)
-                        .arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))?
-                };
-                let same = s.memcpy_dtov(&dy)? == first;
-                case = format!("N {n} K {r}, {sn} streams, with and without combine, 4 inputs, replay {}", if same { "bitwise identical" } else { "DIFFERS" });
-                if !same {
-                    err = f64::INFINITY;
-                }
-            }
-        } else {
-            let want_down = ops.down(true, eps);
-            let down: Vec<u16> = want_down.y.iter().map(|&v| f2bf(v)).collect();
-            let normed: Vec<u16> = want_down.normalized.iter().map(|&v| f2bf(v)).collect();
-            let want = ops.up(&to_f64(&down), &to_f64(&normed));
-            let (dwu, dd, dn) = (s.memcpy_stod(&ops.w_up)?, s.memcpy_stod(&down)?, s.memcpy_stod(&normed)?);
-            let mut dout = s.alloc_zeros::<u16>(h)?;
-            unsafe { s.launch_builder(f).arg(&dwu).arg(&dd).arg(&dn).arg(&mut dout).launch(cfg(k.grid, k.block, k.dyn_smem))? };
-            err = max_err(&to_f32(&s.memcpy_dtov(&dout)?), &want);
-            case = format!("{h} outputs from {sn} x {l}");
+            err = err.max(max_err(&to_f32(&so), &want.state_out));
+            err = err.max(max_err(&to_f32(&no), &want.normalized));
+            got.push((y, so, no));
         }
-        let bytes = gp.n as usize * gp.k as usize * 2;
-        let (us, pdl) = if self.o.bench { let (t, c) = self.hc_time(hc, k, f, gp.n as usize, r, l)?; (Some(t), c) } else { (None, None) };
-        self.push(entry, case, err, us, bytes as f64);
+        // The first input again, over a NaN sentinel: the output must be rewritten, bit for bit.
+        s.memcpy_htod(&vec![0xffffu16; n], &mut out.y)?;
+        launch_down(&s, f, k, &weights, &dins[0], &dnw, &mut out)?;
+        let same = out.read(&s)?.0 == got[0].0;
+        if !same {
+            err = f64::INFINITY;
+        }
+        let mut case = format!("N {n} K {r}, {sn} streams, with and without combine, 4 inputs, replay {}", if same { "bitwise identical" } else { "DIFFERS" });
+        let mut bytes = (n * r * 2) as f64;
+        let (mut us, mut pdl) = (None, None);
+        if let Some((pd, pi, planted, last, _)) = &packed {
+            bytes = bf12::decode_bytes(n, r) as f64;
+            // One row's base off by one in the down matrix's row table: that row's output changes, and
+            // nothing else; then the last large escape's sign flipped in its escape table.
+            let probe = bf12::probe_row(l, planted);
+            let mut table = pd.table.clone();
+            let base = &mut table[2 * probe + 1];
+            *base = if *base >> 23 < 200 { *base + (1 << 23) } else { *base - (1 << 23) };
+            let only = |bad: &(Vec<u16>, Vec<u16>, Vec<u16>), row: usize| {
+                let (y, so, no) = &got[0];
+                bad.0[row] != y[row] && bad.0.iter().zip(y).enumerate().all(|(i, (a, b))| i == row || a == b) && bad.1 == *so && bad.2 == *no
+            };
+            launch_down(&s, f, k, &DownWeights::bf12(&s, pd, pi.as_ref(), &table, &pd.escapes)?, &dins[0], &dnw, &mut out)?;
+            let base_caught = only(&out.read(&s)?, probe);
+            let escape_caught = match last {
+                Some((row, at)) => {
+                    let mut escapes = pd.escapes.clone();
+                    escapes[*at] ^= 0x8000;
+                    launch_down(&s, f, k, &DownWeights::bf12(&s, pd, pi.as_ref(), &pd.table, &escapes)?, &dins[0], &dnw, &mut out)?;
+                    Some(only(&out.read(&s)?, *row))
+                }
+                None => None,
+            };
+            // The BF16 down kernel at this plan's launch shape, on the weights before packing.
+            let mut other = self.p.clone();
+            other.gemv.iter_mut().find(|g| g.linear == gp.linear).context("the packed linear's plan")?.bf12 = false;
+            let og = crate::codegen::generate(&other);
+            let ok = og.kernels.iter().find(|x| x.entry == entry && x.status == "generated" && x.args == crate::codegen::HC_DOWN_ARGS)
+                .with_context(|| format!("the plan without 12-bit storage generates no BF16 down kernel for {entry}"))?;
+            anyhow::ensure!((ok.grid, ok.block, ok.dyn_smem) == (k.grid, k.block, k.dyn_smem), "the BF16 down kernel of {entry} has another launch shape");
+            let oe = Engine::load(&og, &self.o.cuda_include).context("compiling the BF16 down kernel of the same shape")?;
+            let (os, of) = (oe.stream().clone(), oe.func(entry).context("the BF16 down kernel is loaded")?);
+            let ow = DownWeights::Bf16(os.memcpy_stod(&ops.w_down)?, os.memcpy_stod(&if inj > 0 { ops.w_inject.clone() } else { vec![0u16; 8] })?);
+            let (onw, mut oout) = (os.memcpy_stod(&ops.norm)?, DownOut::new(&os, r, n)?);
+            let oins = inputs.iter().map(|(o, c)| DownIn::new(&os, o, *c)).collect::<Result<Vec<_>>>()?;
+            let mut differ = 0;
+            let mut want16 = vec![];
+            for (oin, g12) in oins.iter().zip(&got) {
+                launch_down(&os, of, ok, &ow, oin, &onw, &mut oout)?;
+                let g16 = oout.read(&os)?;
+                differ += [(&g12.0, &g16.0), (&g12.1, &g16.1), (&g12.2, &g16.2)].iter().map(|(a, b)| a.iter().zip(b.iter()).filter(|(x, y)| x != y).count()).sum::<usize>();
+                want16.push(g16);
+            }
+            let mut timing = String::new();
+            let mut bench_ok = true;
+            if self.o.bench {
+                let (t12, p12, ok12) = self.hc_time_bf12(k, f, pd, pi.as_ref(), &dins[0], &dnw, &got[0].0)?;
+                let (t16, ok16) = hc_time_bf16(&os, of, ok, &ops, inj, &oins[0], &onw, &want16[0].0, self.hc_copies(n * r * 2))?;
+                bench_ok = ok12 && ok16;
+                let b16 = (n * r * 2) as f64;
+                timing = format!("; BF16 down kernel of this shape {t16:.1} us, {:.0} GB/s on {:.1} MB, time ratio {:.3}", b16 / (t16 * 1e3), b16 / 1e6, t12 / t16);
+                us = Some(t12);
+                pdl = p12;
+            }
+            drop(oe);
+            let bitwise = if differ == 0 { "every output has the BF16 down kernel's bits".to_string() } else { format!("{differ} OUTPUTS DIFFER FROM THE BF16 DOWN KERNEL") };
+            let mut extra = format!(", 12-bit rows by thread with {} + {} escapes ({} in one row), {bitwise}, a wrong base is {}",
+                pd.escape_count(), pi.as_ref().map_or(0, |p| p.escape_count()), (0..l).map(|row| pd.row(row).1.len()).max().unwrap_or(0),
+                if base_caught { "caught" } else { "NOT CAUGHT" });
+            extra += match escape_caught {
+                Some(true) => ", a wrong last escape of the full row is caught",
+                Some(false) => ", A WRONG LAST ESCAPE OF THE FULL ROW IS NOT CAUGHT",
+                None => ", no normal-valued escape fits this matrix",
+            };
+            if !bench_ok {
+                extra += "; THE TIMED COPIES GAVE OTHER OUTPUTS";
+            }
+            case += &extra;
+            case += &timing;
+            if differ > 0 || !base_caught || escape_caught == Some(false) || !bench_ok {
+                err = f64::INFINITY;
+            }
+        } else if self.o.bench {
+            let (t, c) = self.hc_time(hc, k, f, n, r, l)?;
+            (us, pdl) = (Some(t), c);
+        }
+        self.push(entry, case, err, us, bytes);
         // Timing only: the chained replay's output is not checked, so the row carries the plain
         // row's error and fails whenever that check does.
-        if let Some((t, case)) = pdl {
-            self.push_covering(&format!("{entry} pdl"), &[entry], format!("{case}; timing only, error from the row above"), err, Some(t), bytes as f64);
+        if let Some((t, c)) = pdl {
+            self.push_covering(&format!("{entry} pdl"), &[entry], format!("{c}; timing only, error from the row above"), err, Some(t), bytes);
         }
         Ok(())
+    }
+
+    /// Times the 12-bit down kernel over rotated copies of the checked packed rows (the copies share
+    /// the one row table and escape table of each matrix), with the checked first input: back to
+    /// back, and chained by PDL when the decode graph captures it behind a programmatic edge. Also
+    /// says whether the last timed launch still gave the checked down rows `want`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn hc_time_bf12(&mut self, k: &KernelEntry, f: &CudaFunction, pd: &crate::bf12::Packed, pi: Option<&crate::bf12::Packed>,
+                    din: &DownIn, dnw: &CudaSlice<f32>, want: &[u16]) -> Result<(f64, Option<(f64, String)>, bool)> {
+        let s = self.e.stream().clone();
+        let rows = pd.rows.len() + pi.map_or(0, |p| p.rows.len());
+        let copies = self.hc_copies(rows);
+        let iters = 30.max(copies as u32);
+        let (bd, bi) = (s.memcpy_stod(&pd.rows.repeat(copies))?, pi.map(|p| s.memcpy_stod(&p.rows.repeat(copies))).transpose()?);
+        let (td, ed) = (s.memcpy_stod(&pd.table)?, s.memcpy_stod(&pd.escapes)?);
+        let ti = pi.map(|p| Ok::<_, anyhow::Error>((s.memcpy_stod(&p.table)?, s.memcpy_stod(&p.escapes)?))).transpose()?;
+        let (rd, ri) = (pd.rows.len(), pi.map_or(0, |p| p.rows.len()));
+        let mut out = DownOut::new(&s, din.state.len(), want.len())?;
+        let null = 0u64;
+        let launch_cfg = cfg(k.grid, k.block, k.dyn_smem);
+        let mut one = |i: u32, b: cudarc::driver::LaunchArgs<'_>| -> Result<()> {
+            // Shortened to this call, so the builder can take the slices made here.
+            let mut b: cudarc::driver::LaunchArgs<'_> = b;
+            let c = i as usize % copies;
+            let vd = bd.slice(c * rd..(c + 1) * rd);
+            b.arg(&vd).arg(&td).arg(&ed);
+            let vi = bi.as_ref().map(|bi| bi.slice(c * ri..(c + 1) * ri));
+            match (&vi, &ti) {
+                (Some(vi), Some((t, e))) => { b.arg(vi).arg(t).arg(e); }
+                _ => { b.arg(&null).arg(&null).arg(&null); }
+            }
+            b.arg(&din.state);
+            if din.combine { b.arg(&din.block); } else { b.arg(&null); }
+            b.arg(&din.injection).arg(dnw).arg(&mut out.state).arg(&mut out.normalized).arg(&mut out.y);
+            unsafe { b.launch(launch_cfg)? };
+            Ok(())
+        };
+        let plain = time_us(&s, iters, |i| one(i, s.launch_builder(f)))?;
+        let pi_iters = pdl_iters(copies);
+        let pdl = if self.waits(&k.entry) { Some(time_us_pdl(self.e, pi_iters, |i, ch| one(i, ch.launch(f)?))?) } else { None };
+        drop(one);
+        let ok = s.memcpy_dtov(&out.y)? == want;
+        Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {pi_iters} launches, {copies} copies"))), ok))
     }
 
     /// Rotated BF16 weight copies for a HyperConnection timing: max(8, enough for 3 x L2).
@@ -1564,7 +1724,9 @@ impl Ctx<'_> {
     /// One whole HyperConnection mixer, `gemv_hc_down_inject` then `gemv_hc_up` back to back, over
     /// rotated weight copies: the per-mixer time the kernel-planning budget (1.15 x weights / 245
     /// GB/s) is checked against. When the decode graph captures both behind programmatic edges, a
-    /// second row times the same pairs chained by PDL in one graph ([`time_us_pdl`]).
+    /// second row times the same pairs chained by PDL in one graph ([`time_us_pdl`]). A packed down
+    /// linear's kernel reads rotated copies of zeroed 12-bit rows (no escape codes, so the time is
+    /// the bytes'), and the row's bytes are its packed bytes.
     fn hc_mixer_time(&mut self) -> Result<()> {
         let (Some((kd, fd)), Some((ku, fu))) = (kernel(self.g, self.e, "gemv_hc_down_inject"), kernel(self.g, self.e, "gemv_hc_up")) else { return Ok(()) };
         let Some(gd) = self.p.gemv.iter().find(|g| g.linear == "hc_down_inject").cloned() else { return Ok(()) };
@@ -1574,20 +1736,38 @@ impl Ctx<'_> {
         let (sn, h, l) = (hc.streams as usize, hc.hidden as usize, hc.lowrank as usize);
         let (r, n) = (sn * h, gd.n as usize);
         let (db, ub) = (n * r, r * l);
-        let copies = self.hc_copies((db + ub) * 2);
+        // The down kernel's weight bytes: BF16, or the packed rows of both matrices.
+        let packed = gd.bf12;
+        let (rd, ri) = (crate::bf12::rows_bytes(l, r) as usize, crate::bf12::rows_bytes(n - l, r) as usize);
+        let down_bytes = if packed { rd + ri } else { db * 2 };
+        let copies = self.hc_copies(down_bytes + ub * 2);
         let iters = 30.max(copies as u32);
-        let (wd, wu) = (s.alloc_zeros::<u16>(copies * db)?, s.alloc_zeros::<u16>(copies * ub)?);
+        let (wd, wu) = (s.alloc_zeros::<u16>(if packed { 8 } else { copies * db })?, s.alloc_zeros::<u16>(copies * ub)?);
+        let (pd, pi) = (s.alloc_zeros::<u8>(if packed { copies * rd } else { 16 })?, s.alloc_zeros::<u8>(if packed { copies * ri.max(16) } else { 16 })?);
+        let (td, ed) = (s.alloc_zeros::<u32>(crate::bf12::table_bytes(l) as usize / 4)?, s.alloc_zeros::<u32>((crate::bf12::escape_slots(l, r) as usize).max(1))?);
+        let (ti, ei) = (s.alloc_zeros::<u32>(crate::bf12::table_bytes(n - l) as usize / 4)?, s.alloc_zeros::<u32>((crate::bf12::escape_slots(n - l, r) as usize).max(1))?);
+        let null = 0u64;
+        let ri16 = ri.max(16);
+        // Copy `c`'s down weights: the BF16 matrices, or the packed rows of both.
+        let views = |c: usize| {
+            if packed {
+                (wd.slice(0..8), wd.slice(0..8), pd.slice(c * rd..(c + 1) * rd), pi.slice(c * ri16..(c + 1) * ri16))
+            } else {
+                (wd.slice(c * db..c * db + l * r), wd.slice(c * db + l * r..(c + 1) * db), pd.slice(0..16), pi.slice(0..16))
+            }
+        };
         let (st, blk, inj) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(h)?, s.alloc_zeros::<u16>(sn)?);
         let nw = s.alloc_zeros::<f32>(r)?;
         let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(n)?);
         let mut out = s.alloc_zeros::<u16>(h)?;
         let us = time_us(&s, iters, |i| {
             let c = i as usize % copies;
-            let (a, b) = (wd.slice(c * db..c * db + l * r), wd.slice(c * db + l * r..(c + 1) * db));
+            let (a, b, pa, pb) = views(c);
             let u = wu.slice(c * ub..(c + 1) * ub);
+            let mut bd = s.launch_builder(fd);
+            if packed { push_packed_down(&mut bd, &pa, &td, &ed, (n > l).then_some((&pb, &ti, &ei)), &null); } else { bd.arg(&a).arg(&b); }
             unsafe {
-                s.launch_builder(fd).arg(&a).arg(&b).arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
-                    .launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
+                bd.arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
                 s.launch_builder(fu).arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
             }
             Ok(())
@@ -1595,17 +1775,18 @@ impl Ctx<'_> {
         let pdl = if chained {
             Some(time_us_pdl(self.e, pdl_iters(copies), |i, ch| {
                 let c = i as usize % copies;
-                let (a, b) = (wd.slice(c * db..c * db + l * r), wd.slice(c * db + l * r..(c + 1) * db));
+                let (a, b, pa, pb) = views(c);
                 let u = wu.slice(c * ub..(c + 1) * ub);
                 unsafe {
-                    ch.launch(fd)?.arg(&a).arg(&b).arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
-                        .launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
+                    let mut bd = ch.launch(fd)?;
+                    if packed { push_packed_down(&mut bd, &pa, &td, &ed, (n > l).then_some((&pb, &ti, &ei)), &null); } else { bd.arg(&a).arg(&b); }
+                    bd.arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
                     ch.launch(fu)?.arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
                 }
                 Ok(())
             })?)
         } else { None };
-        let bytes = ((db + ub) * 2) as f64;
+        let bytes = (if packed { crate::bf12::decode_bytes(n, r) as usize } else { db * 2 } + ub * 2) as f64;
         let budget = 1.15 * bytes / (245.0 * 1e3);
         self.push_covering("hc_mixer", &["gemv_hc_down_inject", "gemv_hc_up"], format!("gemv_hc_down_inject + gemv_hc_up back to back, {copies} copies; budget {budget:.1} us (1.15 x weights / 245 GB/s)"), 0.0, Some(us), bytes);
         if let Some(t) = pdl {
@@ -3334,6 +3515,135 @@ impl Ctx<'_> {
         }
         Ok(())
     }
+}
+
+/// The down kernel's weight arguments: the BF16 matrices, or the 12-bit rows, row table and
+/// escape table of the down matrix and, when the mixer has injection rows, of the injection matrix.
+enum DownWeights {
+    Bf16(CudaSlice<u16>, CudaSlice<u16>),
+    Bf12(Vec<(CudaSlice<u8>, CudaSlice<u32>, CudaSlice<u32>)>),
+}
+
+impl DownWeights {
+    /// The 12-bit buffers of `pd` with its row table and escape table given (so a check can pass a
+    /// wrong one), and of `pi` as packed.
+    fn bf12(s: &Arc<CudaStream>, pd: &crate::bf12::Packed, pi: Option<&crate::bf12::Packed>, table: &[u32], escapes: &[u32]) -> Result<DownWeights> {
+        let mut v = vec![(s.memcpy_stod(&pd.rows)?, s.memcpy_stod(table)?, s.memcpy_stod(escapes)?)];
+        if let Some(p) = pi {
+            v.push((s.memcpy_stod(&p.rows)?, s.memcpy_stod(&p.table)?, s.memcpy_stod(&p.escapes)?));
+        }
+        Ok(DownWeights::Bf12(v))
+    }
+
+    fn push<'a>(&'a self, b: &mut cudarc::driver::LaunchArgs<'a>, null: &'a u64) {
+        match self {
+            DownWeights::Bf16(d, i) => {
+                b.arg(d).arg(i);
+            }
+            DownWeights::Bf12(m) => {
+                for i in 0..2 {
+                    match m.get(i) {
+                        Some((p, t, e)) => { b.arg(p).arg(t).arg(e); }
+                        None => { b.arg(null).arg(null).arg(null); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One input of the down kernel on the device: the state, the pending block output (passed as null
+/// without a combine) and the injection logits.
+struct DownIn {
+    state: CudaSlice<u16>,
+    block: CudaSlice<u16>,
+    injection: CudaSlice<u16>,
+    combine: bool,
+}
+
+impl DownIn {
+    fn new(s: &Arc<CudaStream>, o: &crate::hc::Operands, combine: bool) -> Result<DownIn> {
+        Ok(DownIn { state: s.memcpy_stod(&o.state)?, block: s.memcpy_stod(&o.block)?, injection: s.memcpy_stod(&o.injection)?, combine })
+    }
+}
+
+/// The down kernel's three outputs on the device.
+struct DownOut {
+    state: CudaSlice<u16>,
+    normalized: CudaSlice<u16>,
+    y: CudaSlice<u16>,
+}
+
+impl DownOut {
+    fn new(s: &Arc<CudaStream>, r: usize, n: usize) -> Result<DownOut> {
+        Ok(DownOut { state: s.alloc_zeros::<u16>(r)?, normalized: s.alloc_zeros::<u16>(r)?, y: s.alloc_zeros::<u16>(n)? })
+    }
+
+    /// The down rows, the combined state and the normalized streams.
+    fn read(&self, s: &Arc<CudaStream>) -> Result<(Vec<u16>, Vec<u16>, Vec<u16>)> {
+        Ok((s.memcpy_dtov(&self.y)?, s.memcpy_dtov(&self.state)?, s.memcpy_dtov(&self.normalized)?))
+    }
+}
+
+/// The 12-bit down kernel's six weight arguments: rows `p` with tables `t` and `e`, then the
+/// injection matrix's three, or three nulls for a mixer without injection rows.
+fn push_packed_down<'a>(b: &mut cudarc::driver::LaunchArgs<'a>, p: &'a cudarc::driver::CudaView<'a, u8>, t: &'a CudaSlice<u32>, e: &'a CudaSlice<u32>,
+                        inject: Option<(&'a cudarc::driver::CudaView<'a, u8>, &'a CudaSlice<u32>, &'a CudaSlice<u32>)>, null: &'a u64) {
+    b.arg(p).arg(t).arg(e);
+    match inject {
+        Some((p, t, e)) => { b.arg(p).arg(t).arg(e); }
+        None => { b.arg(null).arg(null).arg(null); }
+    }
+}
+
+/// One launch of a down kernel (BF16 or 12-bit, as `w` says) on one input.
+fn launch_down(s: &Arc<CudaStream>, f: &CudaFunction, k: &KernelEntry, w: &DownWeights, din: &DownIn, nw: &CudaSlice<f32>, out: &mut DownOut) -> Result<()> {
+    let null = 0u64;
+    let mut b = s.launch_builder(f);
+    w.push(&mut b, &null);
+    b.arg(&din.state);
+    if din.combine { b.arg(&din.block); } else { b.arg(&null); }
+    b.arg(&din.injection).arg(nw).arg(&mut out.state).arg(&mut out.normalized).arg(&mut out.y);
+    unsafe { b.launch(cfg(k.grid, k.block, k.dyn_smem))? };
+    Ok(())
+}
+
+/// The down rows' error against the reference, with each of the `large` rows (whose planted large
+/// escapes dominate them) checked on its own, so they do not widen the others' tolerance.
+fn down_err(y: &[u16], want: &[f64], large: &[usize]) -> f64 {
+    let rest: Vec<usize> = (0..y.len()).filter(|i| !large.contains(i)).collect();
+    let pick = |idx: &[usize]| (to_f32(&idx.iter().map(|&i| y[i]).collect::<Vec<_>>()), idx.iter().map(|&i| want[i]).collect::<Vec<f64>>());
+    let (g, w) = pick(&rest);
+    large.iter().filter(|&&i| i < y.len()).fold(max_err(&g, &w), |e, &i| {
+        let (g, w) = pick(&[i]);
+        e.max(max_err(&g, &w))
+    })
+}
+
+/// Times the BF16 down kernel `f` (in its own engine, stream `s`) over `copies` rotated copies of
+/// the checked weights with the checked first input, and says whether the last timed launch still
+/// gave the checked down rows `want`.
+#[allow(clippy::too_many_arguments)]
+fn hc_time_bf16(s: &Arc<CudaStream>, f: &CudaFunction, k: &KernelEntry, ops: &crate::hc::Operands, inj: usize, din: &DownIn,
+                nw: &CudaSlice<f32>, want: &[u16], copies: usize) -> Result<(f64, bool)> {
+    let r = ops.state.len();
+    let (ld, li) = (ops.w_down.len(), ops.w_inject.len());
+    let bd = s.memcpy_stod(&ops.w_down.repeat(copies))?;
+    let bi = s.memcpy_stod(&if inj > 0 { ops.w_inject.repeat(copies) } else { vec![0u16; 8] })?;
+    let mut out = DownOut::new(s, r, want.len())?;
+    let null = 0u64;
+    let t = time_us(s, 30.max(copies as u32), |i| {
+        let c = i as usize % copies;
+        let vd = bd.slice(c * ld..(c + 1) * ld);
+        let vi = if inj > 0 { bi.slice(c * li..(c + 1) * li) } else { bi.slice(0..8) };
+        let mut b = s.launch_builder(f);
+        b.arg(&vd).arg(&vi).arg(&din.state);
+        if din.combine { b.arg(&din.block); } else { b.arg(&null); }
+        b.arg(&din.injection).arg(nw).arg(&mut out.state).arg(&mut out.normalized).arg(&mut out.y);
+        unsafe { b.launch(cfg(k.grid, k.block, k.dyn_smem))? };
+        Ok(())
+    })?;
+    Ok((t, s.memcpy_dtov(&out.y)? == want))
 }
 
 unsafe extern "C" fn wait_for_gate(arg: *mut std::ffi::c_void) {

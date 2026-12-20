@@ -1,6 +1,7 @@
 //! Replace individual MXFP8 projections with the row stacks read by the decode kernels, and a BF16
 //! matrix bound in the 12-bit form with its packed rows and tables.
 use super::{binding::Buffer, program::Stage};
+use crate::bf12::Layout;
 use crate::load_plan::{self, LoadPlan, Piece};
 use crate::weights::Checkpoint;
 use anyhow::{ensure, Context, Result};
@@ -24,24 +25,44 @@ pub fn assemble(
         .enumerate()
         .map(|(i, b)| (b.as_ref().unwrap().name.clone(), i))
         .collect();
-    // A matrix bound as `<tensor>.bf12`, `.bf12_table` or `.bf12_escapes` is stored in the 12-bit
-    // form: its three buffers take the place of its own, at the sizes its shape fixes.
+    // A matrix bound as `<tensor>.bf12` (by lane) or `<tensor>.bf12_by_thread` (by thread), with
+    // `.bf12_table` and `.bf12_escapes`, is stored in the 12-bit form: its three buffers take the
+    // place of its own, at the sizes its shape fixes, its rows laid out for the kernel bound to it.
+    let twelve_bit = |b: &Buffer| -> Result<Option<(String, Option<Layout>)>> {
+        let Buffer::Packed(_, name) = b else { return Ok(None) };
+        let Some((tensor, layout)) = [
+            (".bf12", Some(Layout::ByLane)),
+            (".bf12_by_thread", Some(Layout::ByThread)),
+            (".bf12_table", None),
+            (".bf12_escapes", None),
+        ]
+        .iter()
+        .find_map(|(suffix, layout)| name.strip_suffix(suffix).map(|t| (t, *layout))) else {
+            return Ok(None);
+        };
+        let dest = b.checkpoint_name().context("a 12-bit matrix needs a module")?;
+        Ok(Some((dest[..dest.len() - (name.len() - tensor.len())].to_string(), layout)))
+    };
+    let mut layouts: HashMap<String, Layout> = HashMap::new();
+    for b in &packed {
+        if let Some((canonical, Some(layout))) = twelve_bit(b)? {
+            let prev = *layouts.entry(canonical.clone()).or_insert(layout);
+            ensure!(prev == layout, "{canonical} is bound in the 12-bit form both {} and {}", prev.name(), layout.name());
+        }
+    }
     let mut in_12_bits = BTreeSet::new();
-    for binding in packed {
+    for binding in &packed {
         let Buffer::Packed(stage, name) = binding else {
             unreachable!()
         };
-        if let Some(tensor) = [".bf12", ".bf12_table", ".bf12_escapes"]
-            .iter()
-            .find_map(|suffix| name.strip_suffix(suffix))
-        {
-            let dest = binding
-                .checkpoint_name()
-                .context("a 12-bit matrix needs a module")?;
-            let canonical = dest[..dest.len() - (name.len() - tensor.len())].to_string();
+        let stage = *stage;
+        if let Some((canonical, _)) = twelve_bit(binding)? {
             if !in_12_bits.insert(canonical.clone()) {
                 continue;
             }
+            let layout = *layouts
+                .get(&canonical)
+                .with_context(|| format!("{canonical}'s 12-bit tables are bound without its rows"))?;
             let index = *by_name
                 .get(&canonical)
                 .with_context(|| format!("missing matrix {canonical} for its 12-bit form"))?;
@@ -51,7 +72,7 @@ pub fn assemble(
             let [Piece::Tensor(stored)] = input.pieces.as_slice() else {
                 anyhow::bail!("{canonical} must be one stored tensor");
             };
-            let buffers = load_plan::bf12_buffers(ck, &canonical, stored, input.group)?;
+            let buffers = load_plan::bf12_buffers(ck, &canonical, stored, input.group, layout)?;
             ensure!(
                 buffers.iter().all(|b| !by_name.contains_key(&b.name)),
                 "the 12-bit form of {canonical} conflicts with a stored tensor"
