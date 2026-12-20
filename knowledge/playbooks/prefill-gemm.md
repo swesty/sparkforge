@@ -120,6 +120,19 @@ layer (`docs/performance.md`, 1,327.1 MB for 10 experts × 48 layers) and 9.83 M
   5.9 ms, above the DRAM floor.
 - **Against vLLM:** 4 × 9.2 = 36.8 ms per layer for the same 14.5K tokens, about 7× the 5.3 ms floor.
 
+**The checkpoint's static activation scales** (measured: probes:SHA-759-moe-prefill-routes/input_scales.txt, all
+48 × 512 × 3 `input_scale` and `weight_scale_2` scalars of snapshot `6909a5bed089`, read on the CPU):
+
+- **gate and up share one `input_scale` per layer, the same for all 512 experts** (max/min 1.00 in every layer; 0.0030
+  to 0.0183 across layers), and gate and up share `weight_scale_2` for every expert. Quantizing each token to NVFP4
+  once per layer, before the gather, is therefore exact against the checkpoint's calibration: 16K quantized rows per
+  chunk instead of 160K routed rows. The f64 reference quantizes the same way. A fused `gate_up` GEMM applies one global
+  weight scale per expert in its epilogue.
+- **`down`'s `input_scale` differs per expert:** max/min across a layer's experts is 5.1× to 113.7× in layers 0–46 and
+  742.6× in layer 47. A layer-wide maximum, as FreeToken PR #736 uses, would cost a median of 1.47 bits of E4M3
+  block-scale headroom per expert (worst 9.54 bits). The `gate_up` epilogue requantizes its SiLU·mul output with the
+  tile's own expert's `down` scale; each M-tile belongs to one expert, so this costs one scalar load per tile.
+
 ## Tried, and what happened
 
 Nothing in sparkforge yet. In vLLM's b12x prefill MoE on this GB10 (lab:REPORT.md §13.11, measured): deeper pipelines
@@ -157,12 +170,6 @@ are starting points to re-derive.
   packed layout costs more than a few percent, the choice is between a GEMM that pays it and a load-time layout both
   kernels can read, which touches the decode GEMV (SHA-916). A small probe; it fits beside the spark-5 lane, but its
   times are indicative until the lane is idle.
-- **Quantize each token once, or once per expert?** The checkpoint has an `input_scale` per expert and projection
-  (`[E, 3]`, code: `src/load_plan.rs`). If gate and up share a scale and the scales are close across experts, each token
-  can be quantized to NVFP4 once with the layer's largest scale before the gather, as FreeToken PR #736 does; otherwise
-  every routed row is quantized after the gather, 10 times per token. Decision experiment (CPU only): read the
-  48 × 512 × 3 `input_scale` values from the checkpoint and report the gate/up equality and the spread across experts.
-  The f64 reference must quantize the same way (SHA-1020 asks the same question for Inkling).
 - **Combine with atomics, or in a fixed order?** BF16 atomics into the token rows (FreeToken) make the output depend on
   the order of the adds, run to run. Writing each routed row's `down` output and summing in a separate pass writes 0.84 GB
   per 16K-token layer (16,384 × 10 rows × 2,560 × 2 B) and reads it back: about 6.4 ms at 262.6 GB/s, more than the
