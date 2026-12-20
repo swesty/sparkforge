@@ -1,4 +1,5 @@
-//! Replace individual MXFP8 projections with the row stacks read by the decode kernels.
+//! Replace individual MXFP8 projections with the row stacks read by the decode kernels, and a BF16
+//! matrix bound in the 12-bit form with its packed rows and tables.
 use super::{binding::Buffer, program::Stage};
 use crate::load_plan::{self, LoadPlan, Piece};
 use crate::weights::Checkpoint;
@@ -23,10 +24,43 @@ pub fn assemble(
         .enumerate()
         .map(|(i, b)| (b.as_ref().unwrap().name.clone(), i))
         .collect();
+    // A matrix bound as `<tensor>.bf12`, `.bf12_table` or `.bf12_escapes` is stored in the 12-bit
+    // form: its three buffers take the place of its own, at the sizes its shape fixes.
+    let mut in_12_bits = BTreeSet::new();
     for binding in packed {
         let Buffer::Packed(stage, name) = binding else {
             unreachable!()
         };
+        if let Some(tensor) = [".bf12", ".bf12_table", ".bf12_escapes"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix))
+        {
+            let dest = binding
+                .checkpoint_name()
+                .context("a 12-bit matrix needs a module")?;
+            let canonical = dest[..dest.len() - (name.len() - tensor.len())].to_string();
+            if !in_12_bits.insert(canonical.clone()) {
+                continue;
+            }
+            let index = *by_name
+                .get(&canonical)
+                .with_context(|| format!("missing matrix {canonical} for its 12-bit form"))?;
+            let input = source[index]
+                .take()
+                .with_context(|| format!("{canonical} is already packed"))?;
+            let [Piece::Tensor(stored)] = input.pieces.as_slice() else {
+                anyhow::bail!("{canonical} must be one stored tensor");
+            };
+            let buffers = load_plan::bf12_buffers(ck, &canonical, stored, input.group)?;
+            ensure!(
+                buffers.iter().all(|b| !by_name.contains_key(&b.name)),
+                "the 12-bit form of {canonical} conflicts with a stored tensor"
+            );
+            // The one place the load's bytes change: by amounts the tensor's header fixes.
+            load.bytes = load.bytes - input.bytes + buffers.iter().map(|b| b.bytes).sum::<u64>();
+            load.buffers.extend(buffers);
+            continue;
+        }
         let (stack, leaf) = name
             .split_once('.')
             .context("packed projection needs a tensor suffix")?;

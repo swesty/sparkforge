@@ -49,6 +49,22 @@ pub struct GemvPlan {
     /// prologue or epilogue; `None` (and absent from the JSON) otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hc: Option<HcGemv>,
+    /// The weights are stored in the lossless 12-bit form (`crate::bf12`) and read by the 12-bit
+    /// GEMV, at this plan's launch shape; absent from the JSON when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub bf12: bool,
+}
+
+/// How BF16 decode matrices are stored in GPU memory: a run option, since the checkpoint's format
+/// is BF16 either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Bf16Storage {
+    /// As the checkpoint stores them, 2 bytes a weight.
+    #[default]
+    Checkpoint,
+    /// Each eligible matrix in the lossless 12-bit form (`crate::bf12`). One linear is eligible:
+    /// `lm_head` of a hybrid model, when it is BF16 and not tied to the embedding.
+    Bf12,
 }
 
 /// A HyperConnection mixer kernel (kernel-planning "HyperConnection mixers run as two kernels").
@@ -1017,6 +1033,7 @@ fn plan_gemv(l: &Linear, t: &Target) -> GemvPlan {
         fp4: None,
         mxfp8: false,
         hc: None,
+        bf12: false,
     }
 }
 
@@ -1061,7 +1078,7 @@ pub fn plan_gemv_hc(l: &Linear, m: &ModelSpec, t: &Target) -> Option<GemvPlan> {
         linear: l.name.clone(), n: l.n, k: l.k, warps_per_block: warps, rows_per_warp: 1, grid: hc.grid[0],
         smem_bytes: 0,
         est_us: l.bytes_one() * l.active as f64 / (t.dram_bw_effective_gbs * 1e3),
-        fp4: None, mxfp8: false, hc: Some(hc),
+        fp4: None, mxfp8: false, hc: Some(hc), bf12: false,
     })
 }
 
@@ -1085,6 +1102,7 @@ pub fn plan_gemv_mx8(l: &Linear, t: &Target) -> GemvPlan {
         fp4: None,
         mxfp8: true,
         hc: None,
+        bf12: false,
     }
 }
 
@@ -1157,6 +1175,7 @@ pub fn plan_gemv_fp4(l: &Linear, m: &ModelSpec, t: &Target) -> GemvPlan {
         }),
         mxfp8: false,
         hc: None,
+        bf12: false,
     }
 }
 
@@ -1306,6 +1325,40 @@ fn plan_norm(hidden: u32, t: &Target) -> NormPlan {
 }
 
 pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
+    build_stored(m, t, o, Bf16Storage::Checkpoint).expect("checkpoint storage plans every model `build` plans")
+}
+
+/// Whether `storage` packs `lm` (the output head) into the 12-bit form, with a note when `bf12` was
+/// asked for and the head keeps its stored form. Fails when the head is eligible but its width has
+/// no 12-bit layout or its activation does not fit a block's shared memory.
+fn packs_head(m: &ModelSpec, lm: &Linear, t: &Target, storage: Bf16Storage, notes: &mut Vec<String>) -> anyhow::Result<bool> {
+    if storage == Bf16Storage::Checkpoint {
+        return Ok(false);
+    }
+    let kept = if m.hybrid.is_none() {
+        "this model has no eligible linear (only lm_head of a hybrid model is), so nothing is packed".to_string()
+    } else if m.tie_embeddings {
+        "lm_head is tied to the embedding, whose rows the embedding gather reads as BF16, so it keeps its stored form and nothing is packed".to_string()
+    } else if lm.format != WeightFormat::Bf16 {
+        format!("lm_head is {:?}, not BF16, so nothing is packed", lm.format)
+    } else {
+        use anyhow::Context;
+        crate::bf12::check_width(lm.k as usize).with_context(|| format!("lm_head (K = {}) cannot be planned with BF16 storage bf12", lm.k))?;
+        // The 12-bit GEMV stages the activation like the BF16 GEMV: a width that does not fit a
+        // block has no kernel, and a packed linear never falls back to another one.
+        let staged = plan_gemv(lm, t).smem_bytes;
+        anyhow::ensure!(staged <= t.smem_per_block_optin,
+            "lm_head (K = {}) cannot be planned with BF16 storage bf12: its GEMV stages {staged} B of activations in shared memory, above the {} B a block may use on {}",
+            lm.k, t.smem_per_block_optin, t.name);
+        return Ok(true);
+    };
+    notes.push(format!("BF16 storage bf12: {kept}"));
+    Ok(false)
+}
+
+/// `build` with BF16 storage chosen (`Bf16Storage`). `Checkpoint` gives `build`'s plan and never
+/// fails.
+pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storage) -> anyhow::Result<Plan> {
     let mut notes = vec![];
     let formats = Formats::new(m);
     let ls = match &m.hybrid {
@@ -1316,11 +1369,22 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     // tied head is the embedding, codex-review of #17).
     let lm = Linear { name: "lm_head".into(), n: m.vocab, k: m.hidden, copies: 1, active: 1, format: formats.head(), per_token: 1 };
     let emb = m.vocab as f64 * m.hidden as f64 * formats.embed().bytes_per_elem();
+    let packed_head = packs_head(m, &lm, t, storage, &mut notes)?;
+    let (head_n, head_k) = (lm.n as usize, lm.k as usize);
     let usable = t.usable_mem_gib * (1u64 << 30) as f64;
     let mut ops: Vec<OpClass> = vec![];
     if m.hybrid.is_some() {
         ops = ls.iter().map(|l| linear_op(l, group_of(&l.name))).collect();
-        ops.push(linear_op(&lm, "lm_head"));
+        let mut head = linear_op(&lm, "lm_head");
+        if packed_head {
+            // The 12-bit GEMV reads the packed rows and the row table (kernel-planning "A packed
+            // linear is budgeted at its packed bytes").
+            head.bytes_per_token = crate::bf12::decode_bytes(head_n, head_k) as f64;
+            head.shape += " (12-bit rows)";
+            notes.push(format!("BF16 storage bf12: lm_head is stored in the lossless 12-bit form and reads {:.1} MB per token in place of {:.1} MB ({:.1} MB resident with its escape table)",
+                head.bytes_per_token / 1e6, lm.bytes_one() / 1e6, crate::bf12::resident_bytes(head_n, head_k) as f64 / 1e6));
+        }
+        ops.push(head);
         // A HyperConnection down kernel also combines and normalizes the residual state: it reads
         // and writes the 4-stream BF16 state (counted here as 4 bytes per residual element).
         if let Some(h) = &m.hybrid {
@@ -1348,7 +1412,9 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
             let small: f64 = hybrid_param_bytes(m, h).iter().map(|(_, b)| b).sum();
             // A tied lm_head is the embedding matrix itself; count it once.
             let lm_resident = if m.tie_embeddings { lm.bytes_one() } else { 0.0 };
-            let weights = linear_total - lm_resident + emb + ple_table + mtp_weight_bytes(m, h, &formats) + small;
+            // A packed head is resident as its three 12-bit buffers, not its BF16 bytes.
+            let packed_saving = if packed_head { lm.bytes_one() - crate::bf12::resident_bytes(head_n, head_k) as f64 } else { 0.0 };
+            let weights = linear_total - lm_resident - packed_saving + emb + ple_table + mtp_weight_bytes(m, h, &formats) + small;
             let fixed = h.count(LayerKind::LinearAttention) as f64 * (h.gdn.state_bytes() + h.gdn.conv_state_bytes()) as f64;
             let decode: f64 = ops.iter().map(|o| o.bytes_per_token).sum();
             notes.push(format!("schedule: {} Gated DeltaNet + {} sparse-attention layers, {} HyperConnection mixers per token, PLE at layer(s) {:?}, {} MTP layer(s)",
@@ -1387,6 +1453,12 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else if mx8_rows(l) { plan_gemv_mx8(l, t) } else { plan_gemv_hc(l, m, t).unwrap_or_else(|| plan_gemv(l, t)) };
     let mut gemv: Vec<GemvPlan> = ls.iter().map(gemv_of).collect();
     gemv.push(gemv_of(&lm));
+    if packed_head {
+        // The BF16 plan's grid, warps per block and rows per warp, reading the packed bytes.
+        let head = gemv.last_mut().expect("just pushed");
+        head.bf12 = true;
+        head.est_us = crate::bf12::decode_bytes(head_n, head_k) as f64 / (t.dram_bw_effective_gbs * 1e3);
+    }
     let moe_router = plan_moe_router(m, &ls, t, &mut notes);
     let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref(), t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
@@ -1461,7 +1533,7 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     // Sparse attention reads at most the selected positions, so its splits are sized for those.
     let attn_ctx = m.hybrid.as_ref().map_or(o.ctx, |h| o.ctx.min(h.qsa.selected_positions()));
 
-    Plan {
+    Ok(Plan {
         target: t.clone(), model: m.clone(), linears: ls, gemv, gemm,
         attn: plan_attn(m, t, attn_ctx),
         prefill_attn: if m.hybrid.is_some() { None } else { plan_prefill_attn(m, t, o.prefill_tokens) },
@@ -1480,7 +1552,7 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
         },
         ops,
         notes,
-    }
+    })
 }
 
 /// The decode ceiling (tokens/s) over steps at positions `from..to`, where the step at position p

@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: batch-1 decode GEMV (M = 1)
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). FlashInfer 0.7.7 GB10 numbers added 2026-12-16 (SHA-1267). Labels and source names are
+Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). FlashInfer 0.7.7 GB10 numbers added 2026-12-16 (SHA-1267). Smaller storage for BF16 weights looked up 2026-12-18 and the 12-bit `lm_head` measured 2026-12-19 and 2026-12-20 (SHA-916). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** one token's `y = W x` for a dense weight matrix: BF16 (`GEMV`), MXFP8 (`GEMV_MX8`) and dense NVFP4
@@ -33,6 +33,7 @@ probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Percentages are of 262
 | kernel | format, N × K | MB per launch | isolated GB/s (%) | in graph GB/s (%) | ms per step over the 262.6 floor |
 |---|---|---|---|---|---|
 | Flash Next `gemv_lm_head` | BF16, 248,320 × 2,560 | 1,271 | not timed by `verify` | 238 (91%) | 0.50 |
+| Flash Next `gemv_lm_head` with `--bf16-storage bf12` (`GEMV_BF12`; off by default) | BF16 in lossless 12-bit rows, 248,320 × 2,560 | 955.5 | 245–246 (93–94%), against 247 for the BF16 GEMV of the same shape in the same runs (measured: probes:runs/2026-12-19-SHA-916-bf12-verify-flash-next-227c106-1 and -2, sparkforge `227c106`) | not traced; the 4K step fell 1.43 ms (below) | not traced |
 | Flash Next `gemv_gdn_in_proj` (fused q/k/v, z, a, b, conv1d epilogue) | MXFP8, 16,480 × 2,560 | 43.7 | 250 (95%) | 229 (87%) | 0.90 |
 | Flash Next `gemv_qsa_in_proj` (fused q, k, v, indexer) | MXFP8, 13,952 × 2,560 | 36.8 | 249 (95%) | 230 (88%) | 0.24 |
 | Flash Next `gemv_gdn_out_proj` | MXFP8, 2,560 × 6,144 | 16.2 | 235 (89%) | 208 (79%) | 0.58 |
@@ -156,6 +157,10 @@ Caveats that apply to every row:
 | One CTA per output row instead of a (41, 4) grid with a last-CTA merge | HC down (324 × 10,240 BF16) | isolated GEMV 247 vs 211 GB/s (`docs/kernels.md` Part 2), but the 4K step unchanged (33.39 vs 33.47 ms): its predecessors ran faster while its CTAs waited, and the window finished at the same time (probes:SHA-941-hc-down/README.md) | measured |
 | `__launch_bounds__(320, 3)` to fit 3 CTAs per SM | same one-row HC down | 64 registers, no spills; the early start was not restored and the step unchanged, refuting the occupancy explanation | measured: probes:SHA-941-hc-down/README.md, follow-up |
 
+| Lossless 12-bit rows: a sign-and-mantissa byte and a 4-bit exponent code against a per-row base per weight, escapes in a side table, each weight's BF16 bits rebuilt in registers in the BF16 GEMV's lane ownership and order (the format idea is DGPP's bf12, github.com/HawkBearPig/dgpp, Apache-2.0, read at `ebb753ab`; the layout is sparkforge's) | BF16 `lm_head`, 248,320 × 2,560 | Outputs bitwise equal to the BF16 GEMV. Isolated 3,892–3,902 µs against 5,142–5,147 µs (ratio 0.757–0.758 for 0.752 of the bytes). 4K step 32.00–32.11 ms against 33.37–33.56 ms: every one of six randomized pairs faster by 1.37–1.50 ms, same 256 output ids in all 12 runs | measured: probes:runs/2026-12-19-SHA-916-bf12-verify-flash-next-227c106-1, probes:runs/2026-12-20-SHA-916-bf12-b1-4096 to c6-4096 with probes:SHA-916-decode-byte-budget/bf12-step/order-bf12.json; code: `src/codegen.rs` `GEMV_BF12`, `src/bf12.rs` |
+| In that kernel, two steps of loads in flight per lane (8 loads with 4 rows per warp) instead of four (12 loads) | same | Fewer registers (64 against 80) but slower in 4 of 4 alternating `verify` runs (3,989–4,053 against 3,884–3,953 µs); a standalone probe without the L2 prefetch and PDL entry could not tell them apart | measured: probes:SHA-916-decode-byte-budget/README.md §6 |
+| In that kernel, each row's escape range read from the row table only when a lane meets an escape, instead of held in registers | same | 80 registers in place of 90 (3 CTAs per SM in place of 2 by the register budget), same time (3,850–3,905 against 3,890–3,961 µs, with one disturbed run) | measured: probes:SHA-916-decode-byte-budget/README.md §6 |
+
 ## Published, not yet tried on GB10
 
 Looked up 2026-12-02; each PR's title, date and quoted numbers were read from the PR itself that day, and TensorFold's
@@ -179,7 +184,21 @@ copy.
 | Work units dealt in equal waves: past one resident grid, only ceil(units / waves) warps run and the rest exit, so no wave is a short tail | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `nvfp4_expert_waves` in `nvfp4_experts.cu`, commit `0afe9dd51`, 2026-10-28 | On GB10 by its authors, routed-expert gate/up: −6% time at one row, −11% at four rows, −2% at five and eight | The same tail as our N = 2,560 projections (320 CTAs, 1.67 waves; SHA-943). Cheap to try in a grid-stride form; a split-K kernel must keep its merge order |
 | L2 prefetch of the next layer's dense weights on a side stream while a collective runs, gated per model | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `zig/kernels/cuda/deepseek_v41/l2pf.cu` (DeepSeek only; not in its Flash Next path); measured in the 2026-11-18 study | +0.8–1.9% at TP = 2, +3–4% at TP = 3 on GLM; a loss on Qwen-27B and Nemotron | sparkforge has no collectives, but Flash Next's step has 0.87 ms of kernels that move almost no planned bytes (QSA attention and indexer, sampler; measured: probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Prefetching the next layer's weights during them is untried (unverified) |
 
+Looked up 2026-12-18 for smaller storage of BF16 decode weights (SHA-916), read from the sources that day:
+
+| technique | source, license, date | reported result | what it would test here |
+|---|---|---|---|
+| FP8 (MXFP8-style) `lm_head` in place of BF16 | DGPP's "FP8 dense" rows (github.com/HawkBearPig/dgpp, Apache-2.0); a community TensorFold recipe for Qwen4-35B reporting 99.23% greedy agreement with an MXFP8 head | Half the head's bytes; lossy | Whether an MXFP8 `lm_head` passes sparkforge's correctness gate on Flash Next. It needs the gate first, and a requantized checkpoint or a load-time quantizer; unverified here |
+| PRQ: weights regenerated from a per-block seed, 1–3 bits a weight | FlashInfer PRs #10554 and #10683, Apache-2.0 | By its authors, on datacenter GPUs | Nothing for this checkpoint: it needs a PRQ-trained model. Listed so it is not looked up again |
+
 ## Open questions
+
+- **Do the other BF16 decode matrices keep the 12-bit gain?** The HyperConnection mixers (1,283 MB per token), routers
+  (126 MB) and PLE projections (66 MB) fit the 12-bit form on Flash Next `6909a5be` (0 raw rows, at most 29 escapes
+  in a row; measured: probes:SHA-916-decode-byte-budget/README.md §4), which would take about 360 MB more off the
+  step. They run in other kernels (one CTA per row at K = 10,240, rows of K = 320, the fused router), none timed
+  with 12-bit rows (unverified), and a faster isolated HyperConnection kernel once left the step unchanged
+  (SHA-941). Decision experiment: a 12-bit `gemv_hc_down_inject` judged by a paired 4K step series.
 
 - **Does the probe's best shape carry over to a GEMV?** The probe's 262.7 GB/s case is 1,024-thread CTAs, each
   streaming a contiguous 16 KB chunk: exactly one 16-byte load per thread, every thread loading. Decision experiment

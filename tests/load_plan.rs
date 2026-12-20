@@ -702,3 +702,159 @@ fn ple_worker_hands_off_planar_rows_and_drains_cancelled_steps() {
     assert_eq!(step, next);
     assert_eq!(staging, expected);
 }
+
+/// The tiny checkpoint widened to hidden 512 (the narrowest row the 12-bit form holds) with a
+/// vocabulary of 8,192, so the packed head takes more than one piece. `head(row, col)` gives
+/// `lm_head.weight`'s BF16 bits.
+fn tiny_wide(name: &str, head: impl Fn(usize, usize) -> u16) -> (ModelSpec, Checkpoint) {
+    let mut config = common::tiny_config();
+    let text = config["text_config"].as_object_mut().unwrap();
+    text.insert("hidden_size".into(), serde_json::json!(512));
+    text.insert("vocab_size".into(), serde_json::json!(8192));
+    let s = ModelSpec::from_json(&config.to_string(), None).unwrap();
+    let ts = common::hybrid_tensors(&s, "layers.1.ple", common::TINY_TABLE_ROWS);
+    let d = common::write_hybrid(name, &config, &ts, &common::TINY_VOCAB_SIZES);
+    let file = d.join("model.safetensors");
+    let mut bytes = std::fs::read(&file).unwrap();
+    let header_end = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&bytes[8..header_end]).unwrap();
+    let start = header_end + header[HEAD]["data_offsets"][0].as_u64().unwrap() as usize;
+    for (i, v) in bytes[start..start + 8192 * 512 * 2].chunks_exact_mut(2).enumerate() {
+        v.copy_from_slice(&head(i / 512, i % 512).to_le_bytes());
+    }
+    std::fs::write(&file, bytes).unwrap();
+    let dir = resolve_checkpoint_dir(&d).unwrap();
+    (spec_from_checkpoint(&dir, None, None).unwrap(), Checkpoint::open_dir(&dir).unwrap())
+}
+
+const HEAD: &str = "lm_head.weight";
+
+/// A head like a trained one: each row's exponents within a few values of its own centre, every
+/// mantissa and both signs.
+fn trained(row: usize, col: usize) -> u16 {
+    let exponent = 112 + (row % 9) + (col * 7 + row) % 6;
+    ((col + row) % 2 << 15 | exponent << 7 | (col * 37 + row * 11) % 128) as u16
+}
+
+fn head_bindings() -> [sparkforge::engine::binding::Buffer; 3] {
+    use sparkforge::engine::{binding::Buffer as Binding, program::Stage};
+    ["lm_head.weight.bf12", "lm_head.weight.bf12_table", "lm_head.weight.bf12_escapes"].map(|name| Binding::Packed(Stage::Head, name))
+}
+
+#[test]
+fn a_head_bound_in_12_bits_loads_as_three_buffers_sized_from_its_header() {
+    use sparkforge::bf12;
+    use sparkforge::engine::weights::assemble;
+    let (n, k) = (8192, 512);
+    // Escapes in the first and the last column, a row at the limit, zeros and subnormals.
+    let (spec, ck) = tiny_wide("load-plan-bf12", |row, col| match (row, col) {
+        (0, 0) => 0x0000,
+        (8191, 511) => 0x8001,
+        (5, c) if c % 8 == 3 => [0x0000, 0x8000, 0x0001, 0x007f][c / 8 % 4],
+        _ => trained(row, col),
+    });
+    let initial = plan(&ck, &spec, PleMode::Disk).unwrap();
+    let stored = initial.bytes;
+    assert_eq!(buffer(&initial, "lm_head.weight").bytes, (n * k * 2) as u64);
+    assert!(!initial.buffers.iter().any(|b| b.name.contains("bf12")), "nothing is packed unless a kernel binds it");
+    let packed = assemble(&ck, initial, head_bindings()).unwrap();
+    // Sizes from the shape alone: 1.5 bytes a weight, 8 bytes a row and a closing entry, one
+    // escape entry per 512 weights.
+    let sizes = [("lm_head.weight.bf12", n * k * 3 / 2), ("lm_head.weight.bf12_table", 8 * (n + 1)), ("lm_head.weight.bf12_escapes", 4 * n)];
+    for (name, bytes) in sizes {
+        assert_eq!(buffer(&packed, name).bytes, bytes as u64, "{name}");
+    }
+    assert!(!packed.buffers.iter().any(|b| b.name == "lm_head.weight"));
+    assert!(buffer(&packed, "lm_head.weight.bf12").pieces.len() > 1, "the rows pack in pieces");
+    assert_eq!(packed.bytes, stored - (n * k * 2) as u64 + sizes.iter().map(|s| s.1 as u64).sum::<u64>());
+    assert_eq!(packed.bytes, packed.buffers.iter().map(|b| b.bytes).sum::<u64>());
+    // The planned bytes are the bytes allocated, and the read-back unpacks to the stored tensor.
+    let staging = packed.staging_bytes(&ck, 1 << 20) as usize;
+    // One read of the matrix fills all three buffers: the tables come from the rows as packed.
+    let mut pass = sparkforge::load_plan::Bf12Pass::default();
+    let mut bufs = sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &mut pass).unwrap();
+    assert_eq!(pass.source_bytes(), (n * k * 2) as u64, "the head is read once to pack it");
+    assert_eq!(bufs.iter().map(|b| b.len() as u64).sum::<u64>(), packed.bytes);
+    // The scratch admission counts covers what the pass holds: 32 bytes a row and the escape entries.
+    let plain = plan(&ck, &spec, PleMode::Disk).unwrap();
+    let scratch = |p: &LoadPlan| host_scratch_bytes(p, &ck, 1 << 20, &samples(p, &ck));
+    assert!(scratch(&packed) >= scratch(&plain) + (32 * n + 4 * n) as u64, "{} against {}", scratch(&packed), scratch(&plain));
+    verify(&mut Host, &ck, &packed, &bufs).unwrap();
+    // The same, checked here with the unpacker alone.
+    let at = |name: &str| packed.buffers.iter().position(|b| b.name == name).unwrap();
+    let (rows, table, escapes) = (at("lm_head.weight.bf12"), at("lm_head.weight.bf12_table"), at("lm_head.weight.bf12_escapes"));
+    let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<u32>>();
+    let p = bf12::Packed { n, k, rows: bufs[rows].clone(), table: words(&bufs[table]), escapes: words(&bufs[escapes]) };
+    assert_eq!((p.escape_count(), p.row(5).1.len()), (2 + bf12::ROW_ESCAPES, bf12::ROW_ESCAPES));
+    assert_eq!((p.row(0).1, p.row(8191).1), (&[0u32][..], &[511 << 16 | 0x8001][..]));
+    let unpacked: Vec<u8> = bf12::unpack(&p).unwrap().iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert!(unpacked == tensor(&ck, HEAD), "the unpacked head differs from the checkpoint");
+    // A flipped bit in any of the three buffers fails the read-back.
+    for (buf, byte) in [(rows, 3), (rows, n * k * 3 / 2 - 1), (table, 4 + 2), (escapes, 1)] {
+        bufs[buf][byte] ^= 0x80;
+        assert!(verify(&mut Host, &ck, &packed, &bufs).is_err(), "buffer {} byte {byte}", packed.buffers[buf].name);
+        bufs[buf][byte] ^= 0x80;
+    }
+    verify(&mut Host, &ck, &packed, &bufs).unwrap();
+}
+
+#[test]
+fn a_head_that_does_not_fit_12_bits_fails_the_load_by_name() {
+    use sparkforge::engine::weights::assemble;
+    // Row 9 has 65 weights outside its window: one over the limit.
+    let (spec, ck) = tiny_wide("load-plan-bf12-over", |row, col| if row == 9 && col < 65 { 0 } else { trained(row, col) });
+    let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap();
+    let staging = packed.staging_bytes(&ck, 1 << 20) as usize;
+    let e = format!("{:#}", load(&mut Host, &ck, &packed, staging).unwrap_err());
+    assert!(e.contains(&format!("{HEAD}: row 9 has 65 weights")) && e.contains("limit of 64") && e.contains("--bf16-storage checkpoint"), "{e}");
+    // More escapes than the table's one per 512 weights, each row under its limit.
+    let (spec, ck) = tiny_wide("load-plan-bf12-full", |row, col| if col < 2 { 0 } else { trained(row, col) });
+    let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap();
+    // The load stops at the first escape past the table, so the pass never holds more entries
+    // than the table it would build (and admission counts for).
+    let mut pass = sparkforge::load_plan::Bf12Pass::default();
+    let e = format!("{:#}", sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &mut pass).unwrap_err());
+    assert!(e.contains(&format!("{HEAD}: at least 819")) && e.contains("above the 8192 the 12-bit escape table holds") && e.contains("--bf16-storage checkpoint"), "{e}");
+    assert!(pass.retained_escapes() <= 8192, "{} escape entries kept", pass.retained_escapes());
+    assert!(pass.source_bytes() < (8192 * 512 * 2) as u64, "the load stopped before reading the whole head");
+    // A pass is one load's: used again, it starts from nothing instead of counting twice.
+    let (spec, ck) = tiny_wide("load-plan-bf12-twice", |row, col| if col == 0 && row % 2 == 0 { 0 } else { trained(row, col) });
+    let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap();
+    for _ in 0..2 {
+        sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &mut pass).unwrap();
+        assert_eq!((pass.retained_escapes(), pass.source_bytes()), (4096, 8192 * 512 * 2));
+    }
+}
+
+#[test]
+fn a_matrix_too_narrow_for_12_bits_is_refused_when_it_is_bound() {
+    use sparkforge::engine::weights::assemble;
+    let (spec, ck) = tiny();
+    let e = format!("{:#}", assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap_err());
+    assert!(e.contains(HEAD) && e.contains("multiple of 512, got 64"), "{e}");
+}
+
+#[test]
+fn the_three_buffers_load_in_any_order_at_the_exact_escape_limit() {
+    use sparkforge::engine::weights::assemble;
+    // One escape in every row: 8,192, exactly what the table holds.
+    let (spec, ck) = tiny_wide("load-plan-bf12-order", |row, col| if col == row % 512 { 0 } else { trained(row, col) });
+    let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap();
+    let staging = packed.staging_bytes(&ck, 1 << 20) as usize;
+    let names = ["lm_head.weight.bf12", "lm_head.weight.bf12_table", "lm_head.weight.bf12_escapes"];
+    let at = |p: &LoadPlan, name: &str| p.buffers.iter().position(|b| b.name == name).unwrap();
+    let reference = load(&mut Host, &ck, &packed, staging).unwrap();
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        // The same plan with the three buffers moved to the front in this order.
+        let mut p = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), head_bindings()).unwrap();
+        let mut front: Vec<_> = order.iter().map(|&i| p.buffers[at(&p, names[i])].clone()).collect();
+        p.buffers.retain(|b| !names.contains(&b.name.as_str()));
+        front.append(&mut p.buffers);
+        p.buffers = front;
+        let bufs = load(&mut Host, &ck, &p, staging).unwrap_or_else(|e| panic!("{order:?}: {e:#}"));
+        verify(&mut Host, &ck, &p, &bufs).unwrap_or_else(|e| panic!("{order:?}: {e:#}"));
+        for name in names {
+            assert!(bufs[at(&p, name)] == reference[at(&packed, name)], "{order:?}: {name}");
+        }
+    }
+}

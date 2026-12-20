@@ -165,6 +165,42 @@ wave tails and PDL on the 337 short launches (4.05 ms over floor together), MoE 
 GEMVs (1.4 ms), router (0.36 ms), then fewer bytes: FP8 or lossless 12-bit storage for the BF16 tensors
 (`lm_head` is 1.27 GB of BF16; SHA-916, SHA-781), and speculative decoding (SHA-775).
 
+### Lossless 12-bit storage for `lm_head` (`--bf16-storage bf12`, off by default)
+
+**Conclusion.** Storing `lm_head` in a lossless 12-bit form takes the 4K decode step from 33.4–33.6 ms to
+32.0–32.1 ms with the same output tokens, measured on spark-5 on 2026-12-20.
+
+- **What it is (source: `src/bf12.rs`, `src/codegen.rs` `GEMV_BF12`).** With the option, the loader packs each BF16
+  weight of `lm_head` into a sign-and-mantissa byte and a 4-bit exponent code against a per-row base; a weight outside
+  its row's window of 15 exponents is an escape, held exactly in a side table. The GEMV rebuilds each weight's BF16
+  bits in registers and sums in the BF16 GEMV's lane ownership and order.
+- **Bytes (planner).** `lm_head` reads 955.5 MB per token in place of 1,271.4 MB; the context-free step is 7,022 MB
+  in place of 7,338 MB.
+- **Kernel (measured, `verify --bench --bf16-storage bf12`, sparkforge `227c106`, lane up and idle, two runs).**
+  12-bit GEMV 3,901.9 and 3,891.4 µs (245 and 246 GB/s on 955.5 MB); BF16 GEMV of the same launch shape in the same
+  runs 5,146.7 and 5,142.2 µs (247 GB/s on 1,271.4 MB). All 248,320 outputs have the BF16 GEMV's bits, on random
+  weights with 38,577 escapes and one row at the limit of 64. The kernel uses 80 registers a thread against 54
+  (`nvcc -Xptxas -v` on the emitted kernel), which leaves room for 3 CTAs per SM by the register budget (inferred;
+  not read from Nsight Compute).
+- **Step (measured, six randomized pairs of full-model `generate` runs at a 4,096-token prompt, 256 steps, one lane
+  stop, one build run with and without the option).** Without: 33.367–33.557 ms. With: 32.000–32.113 ms. Every pair
+  favours the option by 1.367–1.495 ms (mean 1.432 ms; exact randomization p = 1/64, `paired.py judge` verdict GAIN).
+  All 12 runs printed the same 256 output ids. Without the option this build emits the same source, plan and
+  manifest as main `38ea9c2`.
+- **Mechanism.** The step is bound by bytes read; the head's launch reads 316 MB fewer, and the saving in the step
+  (1.43 ms) is a little more than the saving in the isolated kernel (1.25 ms).
+- **Limits.** One model, one checkpoint (`6909a5be`), one session. A matrix with more than 64 escapes in a row, or
+  more than one per 512 weights overall, fails the load by name; this checkpoint's `lm_head` has at most 5 in a row.
+  Load time: the read-back took 11.7–11.9 s against 11.0–11.2 s in the six runs of each kind. The step is still above
+  the 32 ms target of SHA-916 by up to 0.1 ms. The HyperConnection, router and PLE matrices (1,475 MB of BF16 per
+  token) are not packed yet; they fit the format on this checkpoint (sparkforge-probes
+  `SHA-916-decode-byte-budget/README.md` §4) but run in other kernels, untimed with 12-bit rows.
+- **To falsify:** `SHA-916-decode-byte-budget/bf12-step/run-series.sh` with a new drawn order; a pair in which the
+  run with the option is not faster, or any run whose output ids differ, contradicts the above.
+
+Runs: sparkforge-probes `runs/2026-12-19-SHA-916-bf12-verify-flash-next-227c106-{1,2}` and
+`runs/2026-12-20-SHA-916-bf12-{b,c}{1..6}-4096`, order `SHA-916-decode-byte-budget/bf12-step/order-bf12.json`.
+
 ## 4. Dense models, for reference
 
 These runs check the runtime and the kernel families on models with an easy reference. There is no vLLM
