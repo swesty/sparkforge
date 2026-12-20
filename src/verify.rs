@@ -888,7 +888,7 @@ impl Ctx<'_> {
         let other = candidates.iter().filter(|&&(h, kv, hd)| h > 0 && kv > 0 && h % kv == 0 && hd % 16 == 0).find_map(|&(h, kv, hd)| {
             let mut o = m.clone();
             (o.heads, o.kv_heads, o.head_dim) = (h, kv, hd);
-            let op = crate::plan::build(&o, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: pa.prompt_tokens, ctx: self.p.budget.ctx });
+            let op = crate::plan::build(&o, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: pa.prompt_tokens, ctx: self.p.budget.ctx, verify_rows: vec![] });
             let og = crate::codegen::generate(&op);
             let complete = op.prefill_attn.is_some() && crate::codegen::missing_prefill_kernels(&op, &og).is_empty()
                 && crate::forward::KERNELS.iter().chain(&crate::forward::PREFILL_KERNELS).all(|n| og.kernels.iter().any(|k| k.entry == *n && k.status == "generated"));

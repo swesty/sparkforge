@@ -49,7 +49,7 @@ fn rows_like_verify(g: &codegen::Generated) -> Vec<Row> {
 }
 
 fn plan_of(spec: &ModelSpec) -> plan::Plan {
-    plan::build(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 })
+    plan::build(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] })
 }
 
 fn entries(spec: &ModelSpec) -> Vec<String> {

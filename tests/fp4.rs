@@ -19,7 +19,7 @@ fn one_expert_operands_hold_one_copy_whatever_the_source_count() {
     // verify's F9 tail fixtures edit and pack one routed expert: its host copy must not grow with
     // the number of experts in the operands it comes from.
     let s = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
-    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] });
     for linear in ["expert_gate_up", "expert_down"] {
         let g = p.gemv.iter().find(|g| g.linear == linear).and_then(|g| g.fp4.clone()).unwrap();
         let (n, k, gst) = (128, 64, g.gscale_stride as usize);

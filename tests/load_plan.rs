@@ -431,7 +431,7 @@ fn decode_program_resolves_ple_from_the_checkpoint_module() {
     use sparkforge::engine::program::{DecodeProgram, Stage};
     let (spec, _) = tiny();
     let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
-        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 });
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] });
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
     assert_eq!(program.stages.iter().filter(|stage| matches!(stage.stage, Stage::Ple { .. }))
         .map(|stage| stage.stage).collect::<Vec<_>>(), [Stage::Ple { layer: 1 }]);
@@ -483,7 +483,7 @@ fn decode_memory_allocates_and_zeroes_on_gb10() {
     use sparkforge::engine::{binding::BoundDecode, memory::DecodeMemory, program::DecodeProgram};
     let (spec, ck) = tiny();
     let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
-        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 });
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] });
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
     let memory = DecodeMemory::prepare(&program, &BoundDecode::default(), &ck, PleMode::Disk, 128, 1).unwrap();
     let admission = memory.admit().unwrap();
@@ -517,7 +517,7 @@ fn decode_graph_replays_with_live_header_and_weight_addresses_on_gb10() {
     let plan = sparkforge::plan::build(
         &spec,
         &sparkforge::target::GB10,
-        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 },
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] },
     );
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
     let entry = |name: &str, args| KernelEntry {

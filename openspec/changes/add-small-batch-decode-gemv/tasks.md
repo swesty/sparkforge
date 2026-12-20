@@ -7,7 +7,7 @@ from sparkforge-probes. Every number that goes into the PR cites its run directo
 ## 1. Plan option and baseline
 
 - [ ] 1.1 Record the M = 1 baseline: on spark-5, run `verify configs/qwen3.8-flash-next-nvfp4.json --bench` on this branch's base (`07e3122`), saved as run `m1-base`; verify the run directory holds GB/s for every M = 1 GEMV, the router and the MoE layer
-- [ ] 1.2 Add `PlanOpts.verify_rows` (2..=8, sorted, de-duplicated) and the `--verify-rows` CLI flag (D6); verify with unit tests that an empty set produces plan JSON, generated source and cache key byte-identical to the base for every config in `configs/`, and that 1 and 9 are refused naming the value
+- [x] 1.2 Add `PlanOpts.verify_rows` (2..=8, sorted, de-duplicated) and the `--verify-rows` CLI flag (D6); verify with unit tests that an empty set produces plan JSON, generated source and cache key byte-identical to the base for every config in `configs/`, and that 1 and 9 are refused naming the value
 - [ ] 1.3 Plan each decode GEMV class per width: BF16, MXFP8, NVFP4 (M = 1 splits kept), HC, router, and the grouped MoE with U_max = min(M × TOPK, experts); pick rows per warp by D3 and stage activations by D4; verify with `cargo test` cases for the kernel-planning scenarios (U_max 50 at M = 5 and 80 at M = 8, `gdn_out_proj` at 98,304 B, `lm_head` at width 8 using 2 rows per warp, NVFP4 split unchanged across widths)
 
 ## 2. Decision experiment (D1)

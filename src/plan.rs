@@ -53,7 +53,13 @@ pub struct GemvPlan {
     /// GEMV, at this plan's launch shape; absent from the JSON when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub bf12: bool,
+    /// Activation rows one launch computes: 1 for a decode GEMV, the verify width M for a width
+    /// variant (`Plan::gemv_widths`); absent from the JSON when 1.
+    #[serde(skip_serializing_if = "is_one")]
+    pub rows: u32,
 }
+
+fn is_one(v: &u32) -> bool { *v == 1 }
 
 /// How BF16 decode matrices are stored in GPU memory: a run option, since the checkpoint's format
 /// is BF16 either way.
@@ -532,10 +538,62 @@ pub struct Plan {
     /// Every distinct decode op of a hybrid plan, with shapes and bytes per token.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ops: Vec<OpClass>,
+    /// The verify widths this plan was built for (`PlanOpts::verify_rows`); absent when none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub verify_rows: Vec<u32>,
+    /// The width variants of the decode GEMVs, each with `rows` = its width M, in width order and,
+    /// within a width, in `gemv` order; absent when there are no verify widths.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gemv_widths: Vec<GemvPlan>,
     pub notes: Vec<String>,
 }
 
-pub struct PlanOpts { pub prefill_tokens: u32, pub ctx: u32 }
+pub struct PlanOpts {
+    pub prefill_tokens: u32,
+    pub ctx: u32,
+    /// Verify widths: the activation-row counts M (2..=8) that speculative verification launches
+    /// at, normalized by [`verify_widths`]. Empty plans exactly what a plan without the option did.
+    pub verify_rows: Vec<u32>,
+}
+
+/// The widest verify launch: 8 activation rows (k = 7 drafts and the bonus token).
+pub const MAX_VERIFY_ROWS: u32 = 8;
+
+/// `rows` sorted and de-duplicated, or an error naming the first width outside 2..=8.
+pub fn verify_widths(rows: &[u32]) -> anyhow::Result<Vec<u32>> {
+    if let Some(bad) = rows.iter().find(|&&m| !(2..=MAX_VERIFY_ROWS).contains(&m)) {
+        anyhow::bail!("verify width {bad} is outside 2..{MAX_VERIFY_ROWS}: a width is the number of activation rows one verify launch computes");
+    }
+    let set: BTreeSet<u32> = rows.iter().copied().collect();
+    Ok(set.into_iter().collect())
+}
+
+/// Accumulators a lane of a BF16 width variant may hold (rows per warp x M), so a variant stays
+/// near its M = 1 register count (design D3).
+pub const WIDTH_ACCUMULATORS: u32 = 16;
+
+/// The width-`rows` variant of a BF16 or MXFP8 decode GEMV `g` (design D3, D4): the same warps and
+/// bytes, rows per warp the first of 4, 2, 1 that satisfies the M = 1 grid rule with at most
+/// `WIDTH_ACCUMULATORS` accumulators (MXFP8 keeps one row per warp), and all `rows` activation
+/// rows staged in shared memory. `None` for any other GEMV class.
+pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target) -> Option<GemvPlan> {
+    if g.fp4.is_some() || g.hc.is_some() || g.bf12 || g.rows != 1 {
+        return None;
+    }
+    let rows_per_warp = if g.mxfp8 { 1 } else {
+        let target_blocks = 4 * t.sm_count;
+        [4u32, 2, 1].into_iter()
+            .find(|&r| r * rows <= WIDTH_ACCUMULATORS && g.n % r == 0 && ceil_div(g.n, g.warps_per_block * r) >= target_blocks)
+            .unwrap_or(1)
+    };
+    Some(GemvPlan {
+        rows_per_warp,
+        grid: ceil_div(g.n, g.warps_per_block * rows_per_warp),
+        smem_bytes: rows * g.k * 2,
+        rows,
+        ..g.clone()
+    })
+}
 
 pub fn linears(m: &ModelSpec) -> Vec<Linear> {
     if let Some(h) = &m.hybrid {
@@ -1034,6 +1092,7 @@ fn plan_gemv(l: &Linear, t: &Target) -> GemvPlan {
         mxfp8: false,
         hc: None,
         bf12: false,
+        rows: 1,
     }
 }
 
@@ -1078,7 +1137,7 @@ pub fn plan_gemv_hc(l: &Linear, m: &ModelSpec, t: &Target) -> Option<GemvPlan> {
         linear: l.name.clone(), n: l.n, k: l.k, warps_per_block: warps, rows_per_warp: 1, grid: hc.grid[0],
         smem_bytes: 0,
         est_us: l.bytes_one() * l.active as f64 / (t.dram_bw_effective_gbs * 1e3),
-        fp4: None, mxfp8: false, hc: Some(hc), bf12: false,
+        fp4: None, mxfp8: false, hc: Some(hc), bf12: false, rows: 1,
     })
 }
 
@@ -1103,6 +1162,7 @@ pub fn plan_gemv_mx8(l: &Linear, t: &Target) -> GemvPlan {
         mxfp8: true,
         hc: None,
         bf12: false,
+        rows: 1,
     }
 }
 
@@ -1176,6 +1236,7 @@ pub fn plan_gemv_fp4(l: &Linear, m: &ModelSpec, t: &Target) -> GemvPlan {
         mxfp8: false,
         hc: None,
         bf12: false,
+        rows: 1,
     }
 }
 
@@ -1459,6 +1520,18 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         head.bf12 = true;
         head.est_us = crate::bf12::decode_bytes(head_n, head_k) as f64 / (t.dram_bw_effective_gbs * 1e3);
     }
+    let verify_rows = verify_widths(&o.verify_rows)?;
+    let mut gemv_widths = vec![];
+    for &rows in &verify_rows {
+        for g in &gemv {
+            let Some(w) = plan_gemv_width(g, rows, t) else { continue };
+            if w.smem_bytes > t.smem_per_block_optin {
+                notes.push(format!("gemv_{}_m{rows} stages {} B of activations ({rows} rows of K = {}), above the {} B a block may use; it stays planned",
+                    w.linear, w.smem_bytes, w.k, t.smem_per_block_optin));
+            }
+            gemv_widths.push(w);
+        }
+    }
     let moe_router = plan_moe_router(m, &ls, t, &mut notes);
     let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref(), t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
@@ -1551,6 +1624,8 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
             decode_tok_s_ceiling: tok_s,
         },
         ops,
+        verify_rows,
+        gemv_widths,
         notes,
     })
 }
@@ -1560,7 +1635,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
 /// time of those steps measures. Panics on an empty span.
 pub fn decode_ceiling_over(m: &ModelSpec, t: &Target, prefill_tokens: u32, from: usize, to: usize) -> f64 {
     assert!(from < to, "an empty span of positions {from}..{to}");
-    let secs: f64 = (from..to).map(|p| 1.0 / build(m, t, &PlanOpts { prefill_tokens, ctx: (p + 1) as u32 }).budget.decode_tok_s_ceiling).sum();
+    let secs: f64 = (from..to).map(|p| 1.0 / build(m, t, &PlanOpts { prefill_tokens, ctx: (p + 1) as u32, verify_rows: vec![] }).budget.decode_tok_s_ceiling).sum();
     (to - from) as f64 / secs
 }
 
