@@ -109,6 +109,20 @@ fn a_head_whose_width_has_no_12_bit_layout_fails_planning_by_name() {
     assert!(e.contains("lm_head (K = 64)") && e.contains("multiple of 512"), "{e}");
 }
 
+#[test]
+fn a_head_whose_activation_does_not_fit_a_block_fails_planning_with_both_sizes() {
+    // Flash Next's head stages 5,120 B of BF16 activations; a target that allows 4,096 has no kernel for it.
+    let mut small = GB10.clone();
+    small.smem_per_block_optin = 4096;
+    let s = flash_next();
+    assert!(plan::build_stored(&s, &small, &OPTS, Bf16Storage::Checkpoint).is_ok());
+    let e = format!("{:#}", plan::build_stored(&s, &small, &OPTS, Bf16Storage::Bf12).unwrap_err());
+    assert!(e.contains("lm_head (K = 2560)") && e.contains("5120 B") && e.contains("4096 B"), "{e}");
+    // At the limit it plans.
+    small.smem_per_block_optin = 5120;
+    assert!(plan::build_stored(&s, &small, &OPTS, Bf16Storage::Bf12).unwrap().gemv.iter().any(|g| g.bf12));
+}
+
 fn model_cu(g: &codegen::Generated) -> &str {
     &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1
 }
@@ -143,7 +157,8 @@ fn a_packed_head_gets_the_12_bit_gemv_and_no_bf16_gemv() {
 }
 
 #[test]
-fn a_packed_head_too_wide_to_stage_stays_planned_with_no_bf16_source() {
+fn a_packed_plan_edited_past_the_staging_limit_stays_planned_with_no_bf16_source() {
+    // Planning refuses this shape; a plan edited afterwards still never reaches the BF16 GEMV.
     let mut p = stored(&flash_next(), Bf16Storage::Bf12).unwrap();
     p.gemv.iter_mut().find(|g| g.linear == "lm_head").unwrap().smem_bytes = GB10.smem_per_block_optin + 2;
     let g = codegen::generate(&p);

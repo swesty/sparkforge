@@ -1330,8 +1330,8 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
 
 /// Whether `storage` packs `lm` (the output head) into the 12-bit form, with a note when `bf12` was
 /// asked for and the head keeps its stored form. Fails when the head is eligible but its width has
-/// no 12-bit layout.
-fn packs_head(m: &ModelSpec, lm: &Linear, storage: Bf16Storage, notes: &mut Vec<String>) -> anyhow::Result<bool> {
+/// no 12-bit layout or its activation does not fit a block's shared memory.
+fn packs_head(m: &ModelSpec, lm: &Linear, t: &Target, storage: Bf16Storage, notes: &mut Vec<String>) -> anyhow::Result<bool> {
     if storage == Bf16Storage::Checkpoint {
         return Ok(false);
     }
@@ -1344,6 +1344,12 @@ fn packs_head(m: &ModelSpec, lm: &Linear, storage: Bf16Storage, notes: &mut Vec<
     } else {
         use anyhow::Context;
         crate::bf12::check_width(lm.k as usize).with_context(|| format!("lm_head (K = {}) cannot be planned with BF16 storage bf12", lm.k))?;
+        // The 12-bit GEMV stages the activation like the BF16 GEMV: a width that does not fit a
+        // block has no kernel, and a packed linear never falls back to another one.
+        let staged = plan_gemv(lm, t).smem_bytes;
+        anyhow::ensure!(staged <= t.smem_per_block_optin,
+            "lm_head (K = {}) cannot be planned with BF16 storage bf12: its GEMV stages {staged} B of activations in shared memory, above the {} B a block may use on {}",
+            lm.k, t.smem_per_block_optin, t.name);
         return Ok(true);
     };
     notes.push(format!("BF16 storage bf12: {kept}"));
@@ -1363,7 +1369,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     // tied head is the embedding, codex-review of #17).
     let lm = Linear { name: "lm_head".into(), n: m.vocab, k: m.hidden, copies: 1, active: 1, format: formats.head(), per_token: 1 };
     let emb = m.vocab as f64 * m.hidden as f64 * formats.embed().bytes_per_elem();
-    let packed_head = packs_head(m, &lm, storage, &mut notes)?;
+    let packed_head = packs_head(m, &lm, t, storage, &mut notes)?;
     let (head_n, head_k) = (lm.n as usize, lm.k as usize);
     let usable = t.usable_mem_gib * (1u64 << 30) as f64;
     let mut ops: Vec<OpClass> = vec![];

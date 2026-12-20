@@ -140,3 +140,56 @@ fn the_flash_next_head_packs_to_its_planned_bytes() {
     assert_eq!(bf12::decode_bytes(n, k), 955_535_360);
     assert_eq!(bf12::resident_bytes(n, k), 248_320 * 3840 + 8 * 248_321 + 4 * 1_241_600);
 }
+
+/// Random BF16 bits in [-1, 1), as `verify` draws its weights.
+fn random(len: usize, seed: u64) -> Vec<u16> {
+    let mut x = seed | 1;
+    (0..len).map(|_| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (((x >> 40) as f32 / (1u64 << 23) as f32 - 1.0).to_bits() >> 16) as u16
+    }).collect()
+}
+
+#[test]
+fn planted_escapes_fit_every_matrix_the_format_holds() {
+    use sparkforge::bf12::{escape_slots, plant_escapes};
+    // (rows, columns, escapes expected in the limit row, corners planted)
+    for (n, k, limit, corners) in [
+        (1, 512, 0, 1),        // one slot: the zero in the first column
+        (2, 512, 0, 2),        // two slots: that and the subnormal in the last column of the last row
+        (3, 512, 0, 3),        // no room left for a limit row
+        (32, 512, 28, 4),      // 32 slots: four corners and 28 in row 1
+        (68, 512, 64, 4),      // exactly room for the limit
+        (3, 2560, 11, 4),      // 15 slots at the Flash Next width
+        (4095, 512, 64, 4),    // the largest table that is planted exactly
+    ] {
+        let mut w = random(n * k, 0x5eed + n as u64);
+        let planted = plant_escapes(&mut w, n, k);
+        assert!(planted.windowed, "{n} x {k}");
+        let p = pack("verify", &w, n, k).unwrap_or_else(|e| panic!("{n} x {k}: {e:#}"));
+        assert_eq!((planted.limit, planted.limit_row), (limit, (limit > 0).then_some(1)), "{n} x {k}");
+        assert_eq!(p.escape_count(), corners + limit, "{n} x {k}: only the planted weights are escapes");
+        assert!(p.escape_count() as u64 <= escape_slots(n, k));
+        if limit > 0 {
+            assert_eq!(p.row(1).1.len(), limit, "{n} x {k}");
+        }
+        assert_eq!(p.row(0).1.first().copied(), Some(0), "{n} x {k}: a zero in the first column");
+        if corners >= 2 {
+            assert_eq!(p.row(n - 1).1.last().copied(), Some(((k - 1) as u32) << 16 | 0x807f), "{n} x {k}: a subnormal in the last column");
+        }
+        assert!(unpack(&p).unwrap() == w);
+    }
+    // A matrix with a large table keeps its random weights (some escape on their own) and gets
+    // the full limit row.
+    let (n, k) = (4096, 1024);
+    let mut w = random(n * k, 7);
+    let before = w.clone();
+    let planted = plant_escapes(&mut w, n, k);
+    assert_eq!((planted.windowed, planted.limit_row, planted.limit), (false, Some(1), ROW_ESCAPES));
+    assert!(w[2 * k..(n - 1) * k] == before[2 * k..(n - 1) * k]);
+    let p = pack("verify", &w, n, k).unwrap();
+    assert_eq!(p.row(1).1.len(), ROW_ESCAPES);
+    assert!(p.escape_count() > ROW_ESCAPES + 4 && (p.escape_count() as u64) < escape_slots(n, k) / 4);
+}

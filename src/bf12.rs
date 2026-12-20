@@ -204,6 +204,64 @@ pub fn tables(tensor: &str, n: usize, k: usize, rows: impl IntoIterator<Item = (
     Ok((table, escapes))
 }
 
+/// What [`plant_escapes`] planted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Planted {
+    /// The row filled to `limit` escapes, if the matrix has room for one.
+    pub limit_row: Option<usize>,
+    /// Escapes in that row: [`ROW_ESCAPES`] when the escape table has room, else what is left of it.
+    pub limit: usize,
+    /// Whether every weight was first moved into one exponent window (a small matrix).
+    pub windowed: bool,
+}
+
+/// Escape slots below which [`plant_escapes`] leaves no escapes to chance.
+pub const PLANT_EXACT_BELOW: u64 = 4096;
+
+/// Plants the escapes `verify` checks into the row-major `n` x `k` BF16 matrix `w` (random values
+/// on entry) without exceeding what the matrix's escape table holds: a zero in the first column
+/// of row 0, a subnormal in the last column of the last row, the same two in the other corners,
+/// and one row (row 1 of three or more) with [`ROW_ESCAPES`] zeros, negative zeros and
+/// subnormals. A matrix whose table holds fewer than [`PLANT_EXACT_BELOW`] entries first has every
+/// exponent moved into 120..=126, so the only escapes are the planted ones and their number is
+/// known: the corners in the order above while there is room, then the limit row with what is
+/// left (fewer than the limit for a very small matrix, none at all when nothing is left).
+pub fn plant_escapes(w: &mut [u16], n: usize, k: usize) -> Planted {
+    const SMALL: [u16; 4] = [0x0000, 0x8000, 0x0001, 0x807f];
+    assert_eq!(w.len(), n * k, "a {n} x {k} matrix");
+    let slots = escape_slots(n, k);
+    let windowed = slots < PLANT_EXACT_BELOW;
+    let window = |row: &mut [u16]| {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = (*v & 0x807f) | ((120 + (c % 7) as u16) << 7);
+        }
+    };
+    if windowed {
+        window(w);
+    }
+    // With random weights about 3 in 100,000 are escapes already (2% of the table); a small
+    // matrix has none, so the budget is exact.
+    let mut room = if windowed { usize::try_from(slots).unwrap_or(usize::MAX) } else { usize::MAX };
+    let mut corners = vec![(0, 0, SMALL[0]), (n - 1, k - 1, SMALL[3]), (0, k - 1, SMALL[3]), (n - 1, 0, SMALL[0])];
+    corners.dedup_by_key(|c| (c.0, c.1));
+    let mut seen = std::collections::BTreeSet::new();
+    for (row, col, v) in corners {
+        if room > 0 && seen.insert((row, col)) {
+            w[row * k + col] = v;
+            room -= 1;
+        }
+    }
+    let limit = ROW_ESCAPES.min(room);
+    let limit_row = (n > 2 && limit > 0).then_some(1);
+    if let Some(row) = limit_row {
+        window(&mut w[row * k..(row + 1) * k]);
+        for i in 0..limit {
+            w[row * k + i * (k / ROW_ESCAPES) + 1] = SMALL[i % 4];
+        }
+    }
+    Planted { limit_row, limit: if limit_row.is_some() { limit } else { 0 }, windowed }
+}
+
 /// An `n` x `k` matrix in the 12-bit form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packed {

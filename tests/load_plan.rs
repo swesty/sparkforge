@@ -770,8 +770,15 @@ fn a_head_bound_in_12_bits_loads_as_three_buffers_sized_from_its_header() {
     assert_eq!(packed.bytes, packed.buffers.iter().map(|b| b.bytes).sum::<u64>());
     // The planned bytes are the bytes allocated, and the read-back unpacks to the stored tensor.
     let staging = packed.staging_bytes(&ck, 1 << 20) as usize;
-    let mut bufs = load(&mut Host, &ck, &packed, staging).unwrap();
+    // One read of the matrix fills all three buffers: the tables come from the rows as packed.
+    let pass = sparkforge::load_plan::Bf12Pass::default();
+    let mut bufs = sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &pass).unwrap();
+    assert_eq!(pass.source_bytes(), (n * k * 2) as u64, "the head is read once to pack it");
     assert_eq!(bufs.iter().map(|b| b.len() as u64).sum::<u64>(), packed.bytes);
+    // The scratch admission counts covers what the pass holds: 32 bytes a row and the escape entries.
+    let plain = plan(&ck, &spec, PleMode::Disk).unwrap();
+    let scratch = |p: &LoadPlan| host_scratch_bytes(p, &ck, 1 << 20, &samples(p, &ck));
+    assert!(scratch(&packed) >= scratch(&plain) + (32 * n + 4 * n) as u64, "{} against {}", scratch(&packed), scratch(&plain));
     verify(&mut Host, &ck, &packed, &bufs).unwrap();
     // The same, checked here with the unpacker alone.
     let at = |name: &str| packed.buffers.iter().position(|b| b.name == name).unwrap();
