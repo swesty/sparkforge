@@ -1,0 +1,93 @@
+## ADDED Requirements
+
+### Requirement: Verify widths are a plan option
+
+The plan SHALL take a set of verify widths. A width is a number M of activation rows that one decode kernel launch
+computes, from 2 to 8.
+
+- The set SHALL be given by `--verify-rows` on `plan`, `generate` and `verify`, as comma-separated integers.
+- The plan SHALL sort the set and remove duplicates.
+- A width outside 2..8 SHALL be rejected with an error naming it.
+
+#### Scenario: Widths normalized
+- **WHEN** `--verify-rows 8,5,5,4` is given
+- **THEN** the plan records the widths 4, 5 and 8
+
+#### Scenario: Width out of range
+- **WHEN** `--verify-rows 9` is given
+- **THEN** planning fails with an error naming width 9 and the range 2..8
+
+### Requirement: A plan without verify widths is unchanged
+
+With no verify widths given, the plan JSON SHALL NOT contain a verify-width field, and every plan, generated source and
+cache key SHALL be byte-identical to the same config planned before this option existed.
+
+#### Scenario: No widths
+- **WHEN** `configs/qwen3.8-flash-next-nvfp4.json` is planned without `--verify-rows`
+- **THEN** the plan JSON and the cache key equal those of the same config planned before verify widths existed
+
+### Requirement: Every decode GEMV class has a plan at each verify width
+
+For each verify width M, the plan SHALL contain a variant of each of the following decode kernels that has an M = 1
+plan:
+
+- every BF16 GEMV;
+- every MXFP8 GEMV;
+- every dense NVFP4 GEMV;
+- the HyperConnection down and up kernels;
+- the MoE router;
+- the mixed MoE layer's gate/up and down kernels.
+
+Each variant SHALL record M, its grid and its shared-memory bytes.
+
+#### Scenario: Flash Next at M = 5
+- **WHEN** `configs/qwen3.8-flash-next-nvfp4.json` is planned with `--verify-rows 5`
+- **THEN** `gdn_in_proj`, `lm_head`, the three HyperConnection kernels, `moe_router` and both mixed MoE kernels each have a width-5 variant
+
+### Requirement: A width variant records the bytes it reads
+
+A dense variant's weight bytes SHALL equal its M = 1 kernel's weight bytes, because each weight is read once for all M
+rows. A routed-expert variant SHALL record its bytes per distinct expert, together with the largest possible distinct
+count U_max = min(M × experts per token, experts per layer).
+
+#### Scenario: Flash Next bytes at M = 5
+- **WHEN** `configs/qwen3.8-flash-next-nvfp4.json` is planned with `--verify-rows 5`
+- **THEN** each dense variant's weight bytes equal its M = 1 kernel's
+- **AND** the MoE variants record U_max 50
+
+#### Scenario: Flash Next at M = 8
+- **WHEN** the same config is planned with `--verify-rows 8`
+- **THEN** the MoE variants record U_max 80
+
+### Requirement: A row's reduction does not depend on the verify width
+
+A variant's per-row reduction SHALL be the same as the M = 1 kernel's for that row:
+
+- the same K-split count and split boundaries;
+- the same lane slicing of K;
+- the same rows-of-a-warp reduction.
+
+The K-split of an NVFP4 GEMV, and of each expert of the mixed MoE layer, SHALL be computed once per linear and used at
+every width. Rows per warp MAY differ by width.
+
+#### Scenario: NVFP4 split fixed
+- **WHEN** a dense NVFP4 GEMV is planned with M = 1 and with verify widths 4, 5 and 8
+- **THEN** every width records the same split count and K tiles per split as M = 1
+
+### Requirement: Width variants respect shared-memory and register limits
+
+A BF16 or MXFP8 variant stages its M activation rows, which takes M × 2 × K bytes.
+
+- When that exceeds the per-block shared-memory limit, the plan SHALL still record the variant, SHALL add a note naming
+  it, its width and its bytes, and codegen SHALL leave it `planned`.
+- A BF16 variant SHALL use the first of 4, 2, 1 rows per warp that meets both of these:
+  - it satisfies the M = 1 grid rule;
+  - rows per warp × M is at most 16.
+
+#### Scenario: Largest Flash Next staging
+- **WHEN** `gdn_out_proj` (K 6,144) is planned at width 8
+- **THEN** it stages 98,304 B, which fits the 101,376 B limit, and it has no shared-memory note
+
+#### Scenario: lm_head at width 8
+- **WHEN** Flash Next's `lm_head` is planned at width 8
+- **THEN** its variant uses 2 rows per warp (2 × 8 = 16 accumulators)

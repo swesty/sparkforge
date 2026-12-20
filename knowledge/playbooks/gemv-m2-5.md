@@ -5,8 +5,9 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
-Last checked: 2026-12-10 (sparkforge `7514697`, Linear SHA-979 and SHA-775; published work looked up 2026-12-02 and
-again for FlashInfer v0.7.7 in SHA-1194; its GB10 numbers added 2026-12-16 in SHA-1267). Labels and source names are defined in [../README.md](../README.md);
+Last checked: 2026-12-18 (sparkforge `07e3122`, Linear SHA-979 and SHA-775; published work looked up 2026-12-02 and
+again for FlashInfer v0.7.7 in SHA-1194, its GB10 numbers added 2026-12-16 in SHA-1267, and once more on 2026-12-18
+for 2026-12-10 to 2026-12-18 in SHA-979's planning check, which found nothing new for this kernel class). Labels and source names are defined in [../README.md](../README.md);
 hardware numbers are in [../gb10.md](../gb10.md); routing statistics are in
 [../moe-routing-flash-next.md](../moe-routing-flash-next.md).
 
@@ -22,7 +23,8 @@ gather also need M > 1 work, owned by SHA-775, not here.
 
 **Nothing for M = 2..5.** Every decode GEMV in sparkforge takes one activation row (code: `plan_gemv`, `plan_gemv_mx8`,
 `plan_gemv_fp4`, `plan_gemv_hc` and `plan_moe_mixed` in `src/plan.rs` have no row-count parameter). SHA-979, which
-owns the variants, is in status Later with no comments (Linear, read 2026-12-02); SHA-775 (MTP) is also Later.
+owns the variants, was in status Later with no comments on 2026-12-02 and moved to In Progress on 2026-12-18 (Linear),
+when its planning check ran; SHA-775 (MTP) is still Later, blocked by SHA-979. Nothing has been built or measured since.
 
 The only multi-row matrix kernel is the BF16 prefill GEMM (`mma.sync m16n8k16`, `cp.async`, `ldmatrix`), whose
 tiles are at least 64 rows tall (code: `plan_gemm_where` in `src/plan.rs`, `bm` in 64 or 128), so at M = 5 it would
@@ -78,6 +80,13 @@ joined with planned bytes in probes:SHA-916-decode-byte-budget/budget-sha915-409
 | `gemv_gdn_out_proj`, `gemv_qsa_in_proj`, `gemv_qsa_o_proj` | MXFP8 | 583.9 + 442.0 + 194.6 | 208 (79%), 230 (88%), 211 (80%) | none | measured; code |
 | `moe_router` | BF16 | 125.8 | 154 (59%) | none | measured; code |
 | `gemv_ple_key_proj`, `gemv_ple_value_proj` | BF16 | 52.4 + 13.1 | 225 (86%), 222 (85%) | none | measured; code |
+
+**Stale rows (checked 2026-12-18).** Two commits since the numbers above changed the MoE kernels, so the
+`moe_mixed_gate_up` / `moe_mixed_down` and `moe_router` rows describe older code: SHA-995 (PR #126) made
+`moe_mixed_down` prefetch its routed tiles and the shared expert's down rows before its PDL wait, and SHA-942 (PR #147)
+rebuilt `moe_router`'s top-k without serial rounds (code: `git log 7514697..origin/main -- src/codegen.rs src/plan.rs
+src/engine/`). The measured step is now 32,988 µs at 4K after SHA-995 and about 33.45 ms at SHA-942's base (measured:
+`runs/progression.md` rows for #126 and #147). The other rows' kernels have no commit since `7514697`.
 
 The one GB10 measurement of a whole verify step comes from vLLM, not sparkforge: with MTP k = 4 its engine step (four
 drafts plus one 5-token verify) took 63.5–65.1 ms at 4K–128K context, against 35.3–36.5 ms per token with MTP off over the same contexts, at
@@ -157,7 +166,12 @@ so a loader-warp `mma.sync` GEMV is buildable on GB10; its speed was not measure
 
 Looked up 2026-12-02 and 2026-12-10 (FlashInfer v0.7.7, SHA-1194); each PR's title, date and quoted numbers were read
 from the PR itself that day, and TensorFold's kernels from its source at `202e7e26a` with their commit messages.
-Numbers are the authors', not re-run here. "On GB10 by its authors" means the authors report a DGX Spark measurement;
+A fourth lookup on 2026-12-18 (window 2026-12-10 to 2026-12-18; four standard searches over vLLM, FlashInfer, llama.cpp,
+SGLang, TensorFold, DGPP and the NVIDIA GB10 forum, results not read past their summaries) found no new pull request
+or kernel for few-row GEMVs on sm_120/sm_121. The nearest hits were not kernels to try: an open DS4 fork PR from
+2026-05-24 that runs a two-token MTP verify as one batched forward (TrevorS/ds4 #14, about +2 tok/s), a DSpark
+write-up whose verifier reads K+1 rows per step (forum, no kernel), and a forum plan for a DP4A small-M GEMV (no
+result). Numbers are the authors', not re-run here. "On GB10 by its authors" means the authors report a DGX Spark measurement;
 it is still "not yet tried on GB10" in sparkforge until a probe here reproduces it.
 
 | technique | source, license, date | reported result | what it would test here |
