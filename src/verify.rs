@@ -2562,7 +2562,10 @@ impl Ctx<'_> {
         };
         for w in self.p.moe_mixed_widths.clone() {
             let (gu_e, dn_e) = (format!("moe_mixed_gate_up_m{}", w.rows), format!("moe_mixed_down_m{}", w.rows));
-            let (Some((kwa, fwa)), Some((kwb, fwb))) = (kernel(self.g, self.e, &gu_e), kernel(self.g, self.e, &dn_e)) else { continue };
+            let (Some((kwa, bwa)), Some((kwb, bwb))) = (bound(self.g, self.e, &gu_e), bound(self.g, self.e, &dn_e)) else { continue };
+            // One shared row covers both kernels, on the evidence of their recorded launches.
+            let log = self.rows;
+            let row_case = log.case(&[&gu_e, &dn_e], &gu_e, &format!("M {}", w.rows));
             let (m, umax, pairs) = (w.rows as usize, w.u_max as usize, inter / 64);
             let x = self.rng.bf16(m * h);
             let dx = s.memcpy_stod(&x)?;
@@ -2616,10 +2619,10 @@ impl Ctx<'_> {
                 let mut out = s.memcpy_stod(&vec![0xffffu16; m * h])?;
                 let mut layer = |act: &mut CudaSlice<u16>, sg: &mut CudaSlice<f32>, out: &mut CudaSlice<u16>, cw1: &mut CudaSlice<u32>, cw2: &mut CudaSlice<u32>| -> Result<()> {
                     unsafe {
-                        s.launch_builder(fwa).arg(&w1).arg(&sf1).arg(&gs1).arg(&dgroups).arg(&dx).arg(&mw1).arg(&ms1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
-                            .arg(&mut pw1).arg(&mut *cw1).launch(cfg(kwa.grid, kwa.block, kwa.dyn_smem))?;
-                        s.launch_builder(fwb).arg(&w2).arg(&sf2).arg(&gs2).arg(&dgroups).arg(&dwts).arg(&*act).arg(&mw2).arg(&ms2).arg(&*sg)
-                            .arg(&mut *out).arg(&mut pw2).arg(&mut *cw2).launch(cfg(kwb.grid, kwb.block, kwb.dyn_smem))?;
+                        launched(log, &bwa, |f| s.launch_builder(f).arg(&w1).arg(&sf1).arg(&gs1).arg(&dgroups).arg(&dx).arg(&mw1).arg(&ms1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
+                            .arg(&mut pw1).arg(&mut *cw1).launch(cfg(kwa.grid, kwa.block, kwa.dyn_smem)))?;
+                        launched(log, &bwb, |f| s.launch_builder(f).arg(&w2).arg(&sf2).arg(&gs2).arg(&dgroups).arg(&dwts).arg(&*act).arg(&mw2).arg(&ms2).arg(&*sg)
+                            .arg(&mut *out).arg(&mut pw2).arg(&mut *cw2).launch(cfg(kwb.grid, kwb.block, kwb.dyn_smem)))?;
                     }
                     Ok(())
                 };
@@ -2652,7 +2655,7 @@ impl Ctx<'_> {
             } else { bad.join("; ") };
             if !timing.is_empty() { case += &format!("; {}", timing.join("; ")); }
             let err = if bad.is_empty() { 0.0 } else { f64::INFINITY };
-            self.push_covering(&gu_e, &[&gu_e, &dn_e], case, err, last_us, last_bytes);
+            self.push_case(row_case, case, err, last_us, last_bytes);
         }
         Ok(())
     }
