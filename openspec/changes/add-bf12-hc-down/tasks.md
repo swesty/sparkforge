@@ -17,13 +17,13 @@
 - [x] 4.1 Add the 12-bit down template and generate it for packed down linears with the BF16 plan's launch shape; verify with `cargo test`: the manifest's arguments, no BF16 down kernel in the source, the packed loads and the base load before `pdl_entry()`, the kernel in `Generated::pdl`, `gemv_hc_up` unchanged
 - [x] 4.2 Bind the six packed buffers in the mixer stages (null injection for the final mixer); verify with the binding tests: every mixer stage binds them, the arena is unchanged, a manifest and a plan that disagree do not bind
 - [x] 4.3 Extend `verify`'s HyperConnection down check for packed weights (reference and replay cases, bitwise against the BF16 kernel in a second engine, wrong base and wrong escape controls, both kernels timed, PDL-chained and `hc_mixer` rows on packed copies) and `bf12::plant_escapes` for per-stream corners; verify with `cargo test` for the planting and `cargo check --features cuda`
-- [ ] 4.4 Run `sparkforge verify configs/qwen3.8-flash-next-nvfp4.json --bench --bf16-storage bf12` on a GB10 with the lane idle and save it with `tools/save-run.sh`: host, CUDA version, the down kernels' rows (bitwise, plain and PDL-chained times against the BF16 kernel), the register count from `kernel_regs.py`
+- [x] 4.4 Run `sparkforge verify configs/qwen3.8-flash-next-nvfp4.json --bench --bf16-storage bf12` on a GB10 with the lane idle and save it with `tools/save-run.sh`: host, CUDA version, the down kernels' rows (bitwise, plain and PDL-chained times against the BF16 kernel), the register count from `kernel_regs.py`
 
 ## 5. Step measurement
 
-- [ ] 5.1 Run `generate` on Flash Next with `--bf16-storage bf12` on main and on this branch on a GB10 and verify the greedy token ids are equal (the lane stops: ask first)
-- [ ] 5.2 Run the paired 4K decode step series, main against this branch, both with `--bf16-storage bf12` (six randomized pairs, `paired.py`), and record the verdict, gain or not, and the load line in the PR and `runs/progression.md`
-- [ ] 5.3 Document the wider eligibility in the README and `docs/performance.md`, add the experiment, the kernel rows and the step result to `knowledge/playbooks/hyperconnection.md` (Last checked forward), and verify `cargo test --test knowledge` passes
+- [x] 5.1 Run `generate` on Flash Next with `--bf16-storage bf12` on main and on this branch on a GB10 and verify the greedy token ids are equal (the lane stops: ask first)
+- [x] 5.2 Run the paired 4K decode step series, main against this branch, both with `--bf16-storage bf12` (six randomized pairs, `paired.py`), and record the verdict, gain or not, and the load line in the PR and `runs/progression.md`
+- [x] 5.3 Document the wider eligibility in the README and `docs/performance.md`, add the experiment, the kernel rows and the step result to `knowledge/playbooks/hyperconnection.md` (Last checked forward), and verify `cargo test --test knowledge` passes
 
 ## Workflow follow-up
 
