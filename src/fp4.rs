@@ -246,3 +246,101 @@ pub fn bench_banks(experts: usize, slots: usize, bytes_one: usize, l2: usize) ->
     let between = (3 * l2).div_ceil(slots * bytes_one);
     (between + 1).div_ceil(experts / slots).max(1)
 }
+
+// ---- NVFP4 activation quantization (kernel-codegen "Activations are quantized to NVFP4 once per
+// token"): the definition `quant_fp4_rows` and the `gate_up` epilogue match bit for bit. Every step
+// is one correctly rounded f32 operation, so the device can repeat it exactly: `__frcp_rn` for the
+// reciprocals (fast math does not touch it), plain products, `__nv_cvt_float_to_fp8` for E4M3, and
+// the comparisons of `e2m1_encode` for E2M1.
+
+/// 1/6 rounded to f32: the block scale is amax x g x (1/6), not a division by 6.
+pub const INV6: f32 = 1.0 / 6.0;
+
+/// The E2M1 code (4 bits) nearest `v`, ties to the even code, saturating to ±6. The sign bit is set
+/// when `v < 0`, so a negative value that rounds to zero is 0x8. NaN is not an input.
+pub fn e2m1_encode(v: f32) -> u8 {
+    let a = v.abs();
+    // Midpoints between neighbours 0, 0.5, 1, 1.5, 2, 3, 4, 6 (codes 0..7); at a midpoint the even
+    // code wins: 0.25 -> 0, 0.75 -> 2, 1.25 -> 2, 1.75 -> 4, 2.5 -> 4, 3.5 -> 6, 5 -> 6.
+    let m = if a <= 0.25 { 0 } else if a < 0.75 { 1 } else if a <= 1.25 { 2 } else if a < 1.75 { 3 }
+        else if a <= 2.5 { 4 } else if a < 3.5 { 5 } else if a <= 5.0 { 6 } else { 7 };
+    m | if v < 0.0 { 8 } else { 0 }
+}
+
+/// One 16-value block at global scale `g` (= 1 / `input_scale`, as f32): its E4M3 scale byte and
+/// 8 code bytes in natural K order (value 2i in the low nibble of byte i, 2i + 1 in the high one).
+/// e = E4M3(amax x g x 1/6); each code is E2M1(x x (g x 1/e)); e = 0 gives zero codes.
+pub fn quantize_block(x: &[f32], g: f32) -> (u8, [u8; 8]) {
+    assert_eq!(x.len(), 16, "an NVFP4 block holds 16 values");
+    let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let e = e4m3_encode(amax * g * INV6);
+    let mut codes = [0u8; 8];
+    if e == 0 {
+        return (0, codes);
+    }
+    let factor = g * (1.0 / e4m3(e) as f32);
+    for (i, c) in codes.iter_mut().enumerate() {
+        *c = e2m1_encode(x[2 * i] * factor) | (e2m1_encode(x[2 * i + 1] * factor) << 4);
+    }
+    (e, codes)
+}
+
+/// Byte order of each stored 8-byte block: stored byte i is natural byte `K_ORDER[i]`. It puts K
+/// values [0..4, 8..12, 4..8, 12..16] in the order the decode GEMV's packed weights present K to
+/// one `m16n8k64` fragment (design.md D2), so A needs no shuffle.
+pub const K_ORDER: [usize; 8] = [0, 1, 4, 5, 2, 3, 6, 7];
+
+/// Bytes of one stored quantized row of `k` values: k/2 code bytes in `K_ORDER`, k/16 scale bytes,
+/// then zeros to a multiple of 16 so every row's 16-byte copies stay aligned.
+pub fn quant_row_bytes(k: usize) -> usize {
+    (k / 2 + k / 16).next_multiple_of(16)
+}
+
+/// Quantizes `rows` rows of `k` f32 values at global scale `g` into the stored layout
+/// (`quant_row_bytes(k)` bytes a row). `k` must be a multiple of 16.
+pub fn quantize_rows_f32(x: &[f32], k: usize, g: f32) -> Vec<u8> {
+    assert!(k.is_multiple_of(16) && x.len().is_multiple_of(k), "{} values are not rows of {k}, or {k} is not whole blocks", x.len());
+    let rb = quant_row_bytes(k);
+    let mut out = vec![0u8; x.len() / k * rb];
+    for (row, dst) in x.chunks_exact(k).zip(out.chunks_exact_mut(rb)) {
+        for (b, blk) in row.chunks_exact(16).enumerate() {
+            let (e, codes) = quantize_block(blk, g);
+            for (i, &n) in K_ORDER.iter().enumerate() {
+                dst[b * 8 + i] = codes[n];
+            }
+            dst[k / 2 + b] = e;
+        }
+    }
+    out
+}
+
+/// `quantize_rows_f32` of BF16 rows (`u16` bits), each value widened exactly: the host definition
+/// `quant_fp4_rows` matches (design.md D9).
+pub fn quantize_rows(x: &[u16], k: usize, g: f32) -> Vec<u8> {
+    let wide: Vec<f32> = x.iter().map(|&b| f32::from_bits(u32::from(b) << 16)).collect();
+    quantize_rows_f32(&wide, k, g)
+}
+
+/// The stored rows' codes back in natural K order (`[rows][k/2]`) and their scales (`[rows][k/16]`).
+pub fn unpermute_rows(stored: &[u8], k: usize) -> (Vec<u8>, Vec<u8>) {
+    let rb = quant_row_bytes(k);
+    assert!(stored.len().is_multiple_of(rb), "{} bytes are not rows of {rb}", stored.len());
+    let (mut codes, mut scales) = (vec![], vec![]);
+    for row in stored.chunks_exact(rb) {
+        for blk in row[..k / 2].chunks_exact(8) {
+            let mut nat = [0u8; 8];
+            for (i, &n) in K_ORDER.iter().enumerate() {
+                nat[n] = blk[i];
+            }
+            codes.extend_from_slice(&nat);
+        }
+        scales.extend_from_slice(&row[k / 2..k / 2 + k / 16]);
+    }
+    (codes, scales)
+}
+
+/// The value one stored row's quantization stands for at index `j` (in units of 1 / g): code x scale.
+pub fn dequant(codes: &[u8], scales: &[u8], k: usize, row: usize, j: usize) -> f64 {
+    let byte = codes[row * k / 2 + j / 2];
+    e2m1(if j % 2 == 0 { byte & 15 } else { byte >> 4 }) * e4m3(scales[row * k / 16 + j / 16])
+}

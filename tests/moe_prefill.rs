@@ -139,3 +139,243 @@ fn sparkforge_plan_prints_both_grouped_kernels() {
     let dn = line("gemm_moe_down_fp4");
     assert!(dn.contains("tile 64x128x128") && dn.contains("stages 4") && dn.contains("smem  61952") && dn.contains("G=10"), "{dn}");
 }
+
+// ---- host quantizer (task 4.1) ----
+
+use sparkforge::fp4::{self, e2m1_encode, quant_row_bytes, quantize_block, quantize_rows, quantize_rows_f32, unpermute_rows, K_ORDER};
+
+#[test]
+fn a_zero_block_gets_scale_zero_and_zero_codes() {
+    assert_eq!(quantize_block(&[0.0; 16], 135.1), (0x00, [0; 8]));
+    // Values too small for the smallest E4M3 step (2^-9) also give e = 0, so zero codes.
+    let tiny = [1e-6f32; 16];
+    assert_eq!(quantize_block(&tiny, 1.0), (0x00, [0; 8]));
+}
+
+#[test]
+fn a_saturated_block_gets_scale_448_and_saturated_codes() {
+    // amax x g / 6 = 1,666.7 > 448: e = 448 (0x7e), and 10,000 / 448 = 22.3 saturates to 6 (code 7).
+    let (e, codes) = quantize_block(&[10_000.0; 16], 1.0);
+    assert_eq!(e, 0x7e);
+    assert_eq!(codes, [0x77; 8]);
+    let (_, neg) = quantize_block(&[-10_000.0; 16], 1.0);
+    assert_eq!(neg, [0xff; 8]);
+}
+
+#[test]
+fn e2m1_rounds_to_nearest_even_and_saturates() {
+    // Midpoints go to the even code: 0.25 -> 0, 0.75 -> 1.0 (2), 1.25 -> 1.0 (2), 1.75 -> 2 (4),
+    // 2.5 -> 2 (4), 3.5 -> 4 (6), 5 -> 4 (6); past them, the next code.
+    let ties = [(0.25, 0), (0.75, 2), (1.25, 2), (1.75, 4), (2.5, 4), (3.5, 6), (5.0, 6)];
+    for (v, code) in ties {
+        assert_eq!(e2m1_encode(v), code, "{v}");
+        assert_eq!(e2m1_encode(-v), code | 8, "-{v}");
+    }
+    for (v, code) in [(0.2501f32, 1), (0.7501, 2), (1.2501, 3), (1.7501, 4), (2.5001, 5), (3.5001, 6), (5.0001, 7), (6.0, 7), (1e9, 7)] {
+        assert_eq!(e2m1_encode(v), code, "{v}");
+    }
+    // Every code's own value encodes to itself.
+    for code in 0u8..16 {
+        if code != 8 {
+            assert_eq!(e2m1_encode(fp4::e2m1(code) as f32), code);
+        }
+    }
+}
+
+#[test]
+fn a_block_rounds_its_codes_and_scale_to_nearest_even() {
+    // amax 6 at g = 1: 6 x (1/6 in f32) = 1.0000000298 -> E4M3 1.0 (0x38), so each code is E2M1(x).
+    let x = [6.0f32, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.75, -5.0, 0.2, 0.3, 0.0, -0.0, 4.0, 1.0];
+    let (e, codes) = quantize_block(&x, 1.0);
+    assert_eq!(e, 0x38);
+    let want: Vec<u8> = x.iter().map(|&v| e2m1_encode(v)).collect();
+    for i in 0..8 {
+        assert_eq!(codes[i], want[2 * i] | (want[2 * i + 1] << 4), "byte {i}");
+    }
+    // E4M3 tie inside a block: the f32 amax whose amax x (1/6) is exactly 1.0625, halfway between
+    // 1.0 (0x38) and 1.125 (0x39), rounds to the even 0x38; the next f32 up rounds to 0x39.
+    let mut a = 6.375f32;
+    while a * fp4::INV6 > 1.0625 {
+        a = f32::from_bits(a.to_bits() - 1);
+    }
+    assert_eq!(a * fp4::INV6, 1.0625, "an f32 amax gives the exact midpoint");
+    let mut blk = [0f32; 16];
+    blk[3] = a;
+    assert_eq!(quantize_block(&blk, 1.0).0, 0x38);
+    blk[3] = f32::from_bits(a.to_bits() + 1);
+    assert_eq!(quantize_block(&blk, 1.0).0, 0x39);
+}
+
+#[test]
+fn stored_rows_are_k_ordered_padded_and_round_trip() {
+    // 2,560 values: 1,280 code bytes + 160 scale bytes = 1,440, already a multiple of 16. 640 values:
+    // 320 + 40 = 360, padded to 368.
+    assert_eq!((quant_row_bytes(2560), quant_row_bytes(640)), (1440, 368));
+    let (rows, k, g) = (3usize, 640usize, 1.0 / 0.0074f32);
+    let mut rng = fp4::Rng(42);
+    let bf16: Vec<u16> = (0..rows * k).map(|_| {
+        let v = ((rng.next() % 2001) as f32 - 1000.0) / 400.0;
+        (v.to_bits() >> 16) as u16
+    }).collect();
+    let stored = quantize_rows(&bf16, k, g);
+    assert_eq!(stored.len(), rows * 368);
+    let (codes, scales) = unpermute_rows(&stored, k);
+    for r in 0..rows {
+        let row = &stored[r * 368..(r + 1) * 368];
+        assert!(row[360..].iter().all(|&b| b == 0), "row {r}: padding is zero");
+        for b in 0..k / 16 {
+            let x: Vec<f32> = bf16[r * k + b * 16..][..16].iter().map(|&h| f32::from_bits(u32::from(h) << 16)).collect();
+            let (e, nat) = quantize_block(&x, g);
+            assert_eq!(scales[r * k / 16 + b], e);
+            assert_eq!(&codes[(r * k + b * 16) / 2..][..8], &nat[..], "row {r} block {b}");
+            for (i, &n) in K_ORDER.iter().enumerate() {
+                assert_eq!(row[b * 8 + i], nat[n], "row {r} block {b}: stored byte {i} is natural byte {n}");
+            }
+        }
+    }
+    // The BF16 entry point is the f32 one on exactly widened values.
+    let wide: Vec<f32> = bf16.iter().map(|&h| f32::from_bits(u32::from(h) << 16)).collect();
+    assert_eq!(quantize_rows_f32(&wide, k, g), stored);
+}
+
+// ---- route table (task 4.2) ----
+
+use sparkforge::moe_prefill::{max_tiles, RouteTable};
+
+/// `tokens` tokens' top-k: k distinct experts each, skewed toward low ids, and weights that sum to 1.
+fn synthetic_routes(tokens: usize, k: usize, experts: u32, seed: u64) -> (Vec<i32>, Vec<f32>) {
+    let mut rng = fp4::Rng(seed);
+    let (mut ids, mut w) = (vec![], vec![]);
+    for _ in 0..tokens {
+        let mut pick: Vec<i32> = vec![];
+        while pick.len() < k {
+            // The square of a uniform skews toward expert 0, as real routes are skewed.
+            let u = (rng.next() % 10_000) as f64 / 10_000.0;
+            let e = ((u * u) * experts as f64) as i32;
+            if !pick.contains(&e) {
+                pick.push(e);
+            }
+        }
+        let raw: Vec<f32> = (0..k).map(|_| 1.0 + (rng.next() % 100) as f32).collect();
+        let sum: f32 = raw.iter().sum();
+        ids.extend(pick);
+        w.extend(raw.iter().map(|r| r / sum));
+    }
+    (ids, w)
+}
+
+#[test]
+fn a_4096_token_table_sorts_rows_by_expert_then_token() {
+    let (t, k, e, bm) = (4096usize, 10usize, 512u32, 64u32);
+    let (ids, w) = synthetic_routes(t, k, e, 7);
+    let rt = RouteTable::build(&ids, &w, t as u32, k as u32, e, bm).unwrap();
+    assert_eq!(rt.rows(), 40_960);
+    // Every token's slots point back to rows holding that token, its expert's range and its weight.
+    for tok in 0..t {
+        for s in 0..k {
+            let r = rt.slot_row[tok * k + s] as usize;
+            assert_eq!(rt.row_token[r] as usize, tok);
+            assert_eq!(rt.row_weight[r], w[tok * k + s]);
+        }
+    }
+    // Tiles cover the rows once, in order; one expert per tile, at most BM rows, the expert's rows
+    // contiguous and in token order.
+    let mut next = 0u32;
+    let mut seen = std::collections::HashSet::new();
+    for (i, &[ex, first, n]) in rt.tiles.iter().enumerate() {
+        assert_eq!(first, next, "tile {i} starts where the previous one ended");
+        assert!((1..=bm).contains(&n), "tile {i} has {n} rows");
+        let prev_same = i > 0 && rt.tiles[i - 1][0] == ex;
+        assert!(prev_same || seen.insert(ex), "expert {ex}'s tiles are contiguous");
+        for r in first..first + n {
+            let (tok, slot) = (rt.row_token[r as usize] as usize, (0..k).find(|&s| rt.slot_row[rt.row_token[r as usize] as usize * k + s] == r).unwrap());
+            assert_eq!(ids[tok * k + slot], ex as i32, "row {r} belongs to expert {ex}");
+            if r > first {
+                assert!(rt.row_token[r as usize - 1] < rt.row_token[r as usize], "rows of expert {ex} in token order");
+            }
+        }
+        next = first + n;
+    }
+    assert_eq!(next as usize, rt.rows());
+    assert!(rt.tiles.len() as u64 <= max_tiles(t as u32, k as u32, e, bm));
+}
+
+#[test]
+fn an_expert_with_37_rows_is_one_ragged_tile() {
+    // 40 tokens of top-2: tokens 0..37 pick expert 3, every token also picks expert 9.
+    let (t, k) = (40usize, 2usize);
+    let ids: Vec<i32> = (0..t).flat_map(|tok| [if tok < 37 { 3 } else { 5 }, 9]).collect();
+    let w = vec![0.5f32; t * k];
+    let rt = RouteTable::build(&ids, &w, t as u32, k as u32, 16, 128).unwrap();
+    assert_eq!(rt.tiles, vec![[3, 0, 37], [5, 37, 3], [9, 40, 40]]);
+    // At BM = 16, expert 3's 37 rows are tiles of 16, 16 and 5.
+    let rt = RouteTable::build(&ids, &w, t as u32, k as u32, 16, 16).unwrap();
+    assert_eq!(&rt.tiles[..3], &[[3, 0, 16], [3, 16, 16], [3, 32, 5]]);
+}
+
+#[test]
+fn a_bad_expert_id_names_the_token_slot_and_id() {
+    let (mut ids, w) = synthetic_routes(8, 10, 512, 3);
+    ids[5 * 10 + 7] = 512;
+    let err = RouteTable::build(&ids, &w, 8, 10, 512, 64).unwrap_err().to_string();
+    assert!(err.contains("token 5, slot 7: expert id 512"), "{err}");
+    ids[5 * 10 + 7] = -1;
+    let err = RouteTable::build(&ids, &w, 8, 10, 512, 64).unwrap_err().to_string();
+    assert!(err.contains("token 5, slot 7: expert id -1"), "{err}");
+}
+
+// ---- staged f64 references (task 4.3) ----
+
+use sparkforge::moe_prefill::ExpertBank;
+
+/// Byte of two E2M1 codes (value 2i low, 2i + 1 high).
+fn pair(lo: u8, hi: u8) -> u8 {
+    lo | (hi << 4)
+}
+
+#[test]
+fn the_staged_references_match_values_worked_by_hand() {
+    // Hidden H = 64, width I = 64, 2 experts. Every 16-value block of the activation is
+    // [6, 1 x 15]: amax 6 at g = 1 gives block scale 6 x (1/6) -> E4M3 1.0, so the codes are
+    // exactly 6 and 1, and each block sums to 21; a row of 4 blocks sums to 84.
+    let (h, i) = (64usize, 64usize);
+    let x: Vec<f32> = (0..h).map(|j| if j % 16 == 0 { 6.0 } else { 1.0 }).collect();
+    let row = quantize_rows_f32(&x, h, 1.0);
+    // gate_up weights, all block scales 1.0 (0x38): expert 0 gate +1 (code 2), up +0.5 (code 1);
+    // expert 1 gate -0.5 (code 9), up +0.5.
+    let mut gu_codes = vec![0u8; 2 * 2 * i * h / 2];
+    for e in 0..2 {
+        for r in 0..2 * i {
+            let code = match (e, r < i) { (0, true) => 2, (1, true) => 9, _ => 1 };
+            gu_codes[(e * 2 * i + r) * h / 2..][..h / 2].fill(pair(code, code));
+        }
+    }
+    let gu_scales = vec![0x38u8; 2 * 2 * i * h / 16];
+    // down weights: expert 0 all +1 (code 2), expert 1 all +2 (code 4), block scales 1.0.
+    let mut dn_codes = vec![pair(2, 2); 2 * h * i / 2];
+    dn_codes[h * i / 2..].fill(pair(4, 4));
+    let dn_scales = vec![0x38u8; 2 * h * i / 16];
+    // weight_scale_2 (gate, up, down) and input_scale (gate, up, down) per expert.
+    let ws2 = [2.0f32, 0.5, 1.0, 0.0625, 1.0, 4.0];
+    let input_scale = [0.25f32, 0.25, 0.5, 0.25, 0.25, 0.125];
+    let bank = ExpertBank { experts: 2, hidden: h, inter: i, gu_codes: &gu_codes, gu_scales: &gu_scales, dn_codes: &dn_codes,
+        dn_scales: &dn_scales, ws2: &ws2, input_scale: &input_scale };
+
+    // Expert 0: gate = 84 x 1 x 0.25 x 2 = 42, up = 84 x 0.5 x 0.25 x 0.5 = 5.25; SiLU(42) = 42 to
+    // 1e-18, so 220.5 in every column.
+    let h0 = bank.gate_up(&row, 0, &[0, 31, 63]).unwrap();
+    assert!(h0.iter().all(|&v| (v - 220.5).abs() < 1e-12), "{h0:?}");
+    // Expert 1: gate = 84 x -0.5 x 0.25 x 1/16 = -0.65625 (every factor exact in f32), up = 84 x 0.5
+    // x 0.25 x 1 = 10.5; SiLU(-0.65625) x 10.5 = -0.65625 / (1 + e^0.65625) x 10.5 = -2.353717...
+    let h1 = bank.gate_up(&row, 1, &[7]).unwrap();
+    let want = -0.65625 / (1.0 + 0.65625f64.exp()) * 10.5;
+    assert!((h1[0] - want).abs() < 1e-12 && (want + 2.353_717).abs() < 1e-6, "{h1:?} vs {want}");
+
+    // down: one token routed to experts 0 and 1 with weights 0.75 and 0.25, both intermediate rows
+    // the same [6, 1 x 15] pattern (dot 84 against all-ones weights). Expert 0: 0.75 x 0.5 x 1.0 x 84
+    // = 31.5; expert 1: 0.25 x 0.125 x 4.0 x (84 x 2) = 21. Sum 52.5 in every column.
+    let rt = RouteTable::build(&[0, 1], &[0.75, 0.25], 1, 2, 2, 64).unwrap();
+    let inter: Vec<u8> = quantize_rows_f32(&x, i, 1.0).repeat(2);
+    let out = bank.down(&rt, &inter, 0, &[0, 40, 63]).unwrap();
+    assert!(out.iter().all(|&v| (v - 52.5).abs() < 1e-12), "{out:?}");
+}

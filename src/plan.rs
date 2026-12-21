@@ -514,7 +514,7 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
             moe_prefill_smem(bm, 2)));
         return None;
     };
-    let max_tiles = tk / u64::from(bm) + ex.min(tk);
+    let max_tiles = crate::moe_prefill::max_tiles(tokens, e.experts_per_tok, e.num_experts, bm);
     // The largest divisor G of the N-tiles whose f32 accumulator slice (T x G x 128 x 4 B) fits half the L2.
     let n_tiles = m.hidden / tile;
     let slice = |g: u32| u64::from(tokens) * u64::from(g) * u64::from(tile) * 4;

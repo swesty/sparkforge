@@ -40,12 +40,12 @@ idle; ask before stopping it. Hand-written probes and data go in sparkforge-prob
 
 ## 4. Host numerics and route table
 
-- [ ] 4.1 Add `fp4::quantize_rows` (design.md D9) and the K-order byte permutation. Verify: `cargo test` passes for a
+- [x] 4.1 Add `fp4::quantize_rows` (design.md D9) and the K-order byte permutation. Verify: `cargo test` passes for a
   zero block, a saturating block, round-to-nearest-even ties for both E4M3 and E2M1, and the permutation round trip.
-- [ ] 4.2 Add the route table builder in `src/moe_prefill.rs` (design.md D6). Verify: `cargo test` covers the
+- [x] 4.2 Add the route table builder in `src/moe_prefill.rs` (design.md D6). Verify: `cargo test` covers the
   4,096-token build (40,960 rows, contiguous experts in token order, slot back-pointers, M-tiles of at most BM), an
   expert with 37 rows, and the bad-id error naming the token, slot and id.
-- [ ] 4.3 Add the staged f64 references: `gate_up` from quantized rows to the f64 SiLU(gate) × up; `down` from given
+- [x] 4.3 Add the staged f64 references: `gate_up` from quantized rows to the f64 SiLU(gate) × up; `down` from given
   intermediate bytes to the weighted per-token sum. Verify: `cargo test` on a 2-expert, 64-wide model against values
   worked by hand.
 
