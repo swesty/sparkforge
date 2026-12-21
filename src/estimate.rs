@@ -341,6 +341,18 @@ pub fn width_occupancy(regs: i32, ctas: u32, planned: Option<u32>) -> String {
     s
 }
 
+/// The clause a width row gains for one other staging of its activations (task 3.2): the staging,
+/// its dynamic shared memory, whether every row kept the M = 1 bits, and with `--bench` its GB/s as
+/// a percentage of the M = 1 kernel's from the same run.
+pub fn staging_clause(label: &str, smem: u32, gbs: Option<f64>, m1_gbs: Option<f64>, same_bits: bool) -> String {
+    let bits = if same_bits { "same bits" } else { "ROWS DIFFER FROM M = 1" };
+    match (gbs, m1_gbs) {
+        (Some(g), Some(one)) => format!("; {label} ({smem} B): {g:.0} GB/s = {:.1}% of M = 1, {bits}", 100.0 * g / one),
+        (Some(g), None) => format!("; {label} ({smem} B): {g:.0} GB/s, {bits}"),
+        (None, _) => format!("; {label} ({smem} B): {bits}"),
+    }
+}
+
 /// The bandwidth clause a width variant's row ends with (task 5.1): its GB/s as a percentage of
 /// `base`'s (the M = 1 kernel) from the same run, or a note that `base` was not timed.
 pub fn width_share(gbs: f64, base: &str, m1_gbs: Option<f64>) -> String {

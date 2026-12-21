@@ -402,3 +402,43 @@ fn a_width_row_records_its_registers_and_ctas_per_sm() {
     assert_eq!(width_occupancy(64, 4, Some(4)), "64 registers, 4 CTAs per SM as planned");
     assert_eq!(width_occupancy(96, 2, Some(4)), "96 registers, 2 CTAs per SM where the plan assumed 4 from nvcc's registers");
 }
+
+/// Task 3.2's stagings: a module per staging holds every generated BF16 and MXFP8 width variant
+/// under the same entry, grid and block, with its own shared memory, and no 12-bit variant.
+#[test]
+fn each_staging_rebuilds_every_bf16_and_mxfp8_width_variant() {
+    use codegen::Staging;
+    let p = widths(FLASH_NEXT, &[2, 5, 8]).unwrap();
+    let g = codegen::generate(&p);
+    let dense: Vec<&codegen::KernelEntry> = g.kernels.iter().filter(|k| k.status == "generated" && width_of(&k.entry).is_some()
+        && p.gemv_widths.iter().any(|w| format!("gemv_{}_m{}", w.linear, w.rows) == k.entry && !w.bf12 && w.hc.is_none() && w.fp4.is_none())).collect();
+    assert!(dense.iter().any(|k| k.entry == "gemv_gdn_in_proj_m8") && dense.iter().any(|k| k.entry == "gemv_lm_head_m5"));
+    for st in [Staging::Chunked, Staging::Direct] {
+        let s = codegen::staged_width_module(&p, &g, st);
+        assert_eq!(s.kernels.len(), dense.len(), "{st:?}");
+        let src = &s.files[0].1;
+        for k in &dense {
+            let sk = s.kernels.iter().find(|x| x.entry == k.entry).unwrap();
+            let w = p.gemv_widths.iter().find(|w| format!("gemv_{}_m{}", w.linear, w.rows) == k.entry).unwrap();
+            assert_eq!((sk.grid, sk.block, sk.args.clone()), (k.grid, k.block, k.args.clone()), "{st:?} {}", k.entry);
+            let smem = match st { Staging::Chunked => w.rows * codegen::staging_tile(w.k) * 2, _ => 0 };
+            assert_eq!(sk.dyn_smem, smem, "{st:?} {}", k.entry);
+            let body = codegen::kernel_body(src, &k.entry).unwrap();
+            match st {
+                Staging::Direct => assert!(!body.contains("__shared__") && !body.contains("__syncthreads") && body.contains("xs = reinterpret_cast<const uint4*>(x)"), "{}", k.entry),
+                _ => assert!(body.contains("for (int t = 0; t < K") && !body.contains("return;"), "{}", k.entry),
+            }
+        }
+    }
+    assert_eq!([640, 2560, 6144, 3072, 1600].map(codegen::staging_tile), [640, 512, 1024, 1024, 1024]);
+    // gdn_out_proj at width 8: 98,304 B whole, 16,384 B in 1,024-column tiles.
+    let s = codegen::staged_width_module(&p, &g, Staging::Chunked);
+    assert_eq!(s.kernels.iter().find(|k| k.entry == "gemv_gdn_out_proj_m8").unwrap().dyn_smem, 16384);
+}
+
+#[test]
+fn a_staging_clause_reports_bits_and_share_of_m1() {
+    use sparkforge::estimate::staging_clause;
+    assert_eq!(staging_clause("K-chunked staging", 16384, Some(150.0), Some(200.0), true), "; K-chunked staging (16384 B): 150 GB/s = 75.0% of M = 1, same bits");
+    assert_eq!(staging_clause("x through L1/L2", 0, None, None, false), "; x through L1/L2 (0 B): ROWS DIFFER FROM M = 1");
+}

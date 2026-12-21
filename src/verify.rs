@@ -49,6 +49,9 @@ pub struct Opts {
     pub seed: u64,
     /// CUDA headers for NVRTC, for the second engine the binding check compiles.
     pub cuda_include: String,
+    /// Also check each BF16 and MXFP8 width variant with K-chunked staging and with x read
+    /// through L1/L2, and with `bench` time them beside the generated kernel (task 3.2).
+    pub width_staging: bool,
 }
 
 fn cfg(grid: [u32; 3], block: u32, smem: u32) -> LaunchConfig {
@@ -3930,6 +3933,15 @@ impl Ctx<'_> {
         }
         // One leak control per width template: BF16, MXFP8, 12-bit.
         let mut controlled = [false; 3];
+        // With --width-staging, every BF16 and MXFP8 variant again with each other staging (task
+        // 3.2), from a module of its own under the same entry names.
+        let staged: Vec<(crate::codegen::Staging, Generated, Engine)> = if self.o.width_staging {
+            [crate::codegen::Staging::Chunked, crate::codegen::Staging::Direct].into_iter().map(|st| {
+                let sg = crate::codegen::staged_width_module(self.p, self.g, st);
+                let se = Engine::load(&sg, &self.o.cuda_include).with_context(|| format!("compiling the width variants with {}", st.label()))?;
+                Ok((st, sg, se))
+            }).collect::<Result<_>>()?
+        } else { vec![] };
         for lin in linears {
             let base = format!("gemv_{lin}");
             let widths: Vec<crate::plan::GemvPlan> = self.p.gemv_widths.iter()
@@ -4063,6 +4075,59 @@ impl Ctx<'_> {
                 y
             };
             let list = |v: &[usize]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
+            // The time of one width-`m` launch of `f` over `bytes` of weights, rotated past L2 by
+            // the M = 1 kernel's rule.
+            let l2 = self.p.target.l2_bytes as usize;
+            let time_width = |f: &CudaFunction, k: &KernelEntry, m: usize, bytes: usize| -> Result<f64> {
+                let dx = s.memcpy_stod(&x[..m * kk])?;
+                let mut dy = s.alloc_zeros::<u16>(m * n)?;
+                let mut dout = s.alloc_zeros::<u16>((m * block).max(1))?;
+                Ok(match &weights {
+                    WidthWeights::Mx8(_) => {
+                        // As `mx8_gemv`: zero weights over `bench_copies` copies, scales on both
+                        // sides of the split at 1.
+                        let (wb, sb) = (n * kk, n * kk / crate::mx8::BLOCK);
+                        let copies = crate::mx8::bench_copies(wb + sb, l2);
+                        let bw = s.alloc_zeros::<u8>(copies * wb)?;
+                        let bs = s.memcpy_stod(&crate::mx8::bench_scales(copies * sb))?;
+                        time_us(&s, 30.max(copies as u32), |i| {
+                            let c = i as usize % copies;
+                            let (w, sc) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));
+                            unsafe {
+                                let mut b = s.launch_builder(f);
+                                b.arg(&w).arg(&sc).arg(&dx).arg(&mut dy);
+                                if conv.is_some() { b.arg(&cw).arg(&din0).arg(&mut dout); }
+                                b.launch(cfg(k.grid, k.block, k.dyn_smem))?
+                            };
+                            Ok(())
+                        })?
+                    }
+                    WidthWeights::Bf16(_) => {
+                        // As `gemvs`: zero weights rotated until 3 x L2 is passed.
+                        let copies = if bytes < 3 * l2 { (3 * l2).div_ceil(bytes) } else { 1 };
+                        let big = s.alloc_zeros::<u16>(copies * n * kk)?;
+                        time_us(&s, 30.max(copies as u32), |i| {
+                            let off = (i as usize % copies) * n * kk;
+                            let v = big.slice(off..off + n * kk);
+                            unsafe { s.launch_builder(f).arg(&v).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                            Ok(())
+                        })?
+                    }
+                    WidthWeights::Bf12(_, pk) => {
+                        // As `bf12_gemv`: copies of the checked rows rotated until 3 x L2 is
+                        // passed, sharing the one row table and escape table.
+                        let (t, e) = dte.as_ref().context("12-bit tables")?;
+                        let copies = if pk.rows.len() < 3 * l2 { (3 * l2).div_ceil(pk.rows.len()) } else { 1 };
+                        let big = s.memcpy_stod(&pk.rows.repeat(copies))?;
+                        time_us(&s, 30.max(copies as u32), |i| {
+                            let off = (i as usize % copies) * pk.rows.len();
+                            let v = big.slice(off..off + pk.rows.len());
+                            unsafe { s.launch_builder(f).arg(&v).arg(t).arg(e).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                            Ok(())
+                        })?
+                    }
+                })
+            };
             for wp in &widths {
                 let entry = format!("{base}_m{}", wp.rows);
                 let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
@@ -4125,60 +4190,21 @@ impl Ctx<'_> {
                     WidthWeights::Bf12(..) => crate::bf12::decode_bytes(n, kk) as usize,
                 };
                 let us = if self.o.bench {
-                    let dx = s.memcpy_stod(&x[..m * kk])?;
-                    let mut dy = s.alloc_zeros::<u16>(m * n)?;
-                    let mut dout = s.alloc_zeros::<u16>((m * block).max(1))?;
-                    let t = match &weights {
-                        WidthWeights::Mx8(_) => {
-                            // As `mx8_gemv`: zero weights over `bench_copies` copies, scales on both
-                            // sides of the split at 1.
-                            let (wb, sb) = (n * kk, n * kk / crate::mx8::BLOCK);
-                            let copies = crate::mx8::bench_copies(wb + sb, self.p.target.l2_bytes as usize);
-                            let bw = s.alloc_zeros::<u8>(copies * wb)?;
-                            let bs = s.memcpy_stod(&crate::mx8::bench_scales(copies * sb))?;
-                            time_us(&s, 30.max(copies as u32), |i| {
-                                let c = i as usize % copies;
-                                let (w, sc) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));
-                                unsafe {
-                                    let mut b = s.launch_builder(f);
-                                    b.arg(&w).arg(&sc).arg(&dx).arg(&mut dy);
-                                    if conv.is_some() { b.arg(&cw).arg(&din0).arg(&mut dout); }
-                                    b.launch(cfg(k.grid, k.block, k.dyn_smem))?
-                                };
-                                Ok(())
-                            })?
-                        }
-                        WidthWeights::Bf16(_) => {
-                            // As `gemvs`: zero weights rotated until 3 x L2 is passed.
-                            let l2 = self.p.target.l2_bytes as usize;
-                            let copies = if bytes < 3 * l2 { (3 * l2).div_ceil(bytes) } else { 1 };
-                            let big = s.alloc_zeros::<u16>(copies * n * kk)?;
-                            time_us(&s, 30.max(copies as u32), |i| {
-                                let off = (i as usize % copies) * n * kk;
-                                let v = big.slice(off..off + n * kk);
-                                unsafe { s.launch_builder(f).arg(&v).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
-                                Ok(())
-                            })?
-                        }
-                        WidthWeights::Bf12(_, pk) => {
-                            // As `bf12_gemv`: copies of the checked rows rotated until 3 x L2 is
-                            // passed, sharing the one row table and escape table.
-                            let (t, e) = dte.as_ref().context("12-bit tables")?;
-                            let l2 = self.p.target.l2_bytes as usize;
-                            let copies = if pk.rows.len() < 3 * l2 { (3 * l2).div_ceil(pk.rows.len()) } else { 1 };
-                            let big = s.memcpy_stod(&pk.rows.repeat(copies))?;
-                            time_us(&s, 30.max(copies as u32), |i| {
-                                let off = (i as usize % copies) * pk.rows.len();
-                                let v = big.slice(off..off + pk.rows.len());
-                                unsafe { s.launch_builder(f).arg(&v).arg(t).arg(e).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
-                                Ok(())
-                            })?
-                        }
-                    };
+                    let t = time_width(f, k, m, bytes)?;
                     let gbs = bytes as f64 / (t * 1e3);
                     case += &crate::estimate::width_share(gbs, &base, self.rows.gbs(&base));
                     Some(t)
                 } else { None };
+                // Task 3.2: the variant with each other staging, held to the same row check and
+                // timed the same way.
+                for (st, sg, se) in &staged {
+                    let Some((sk, sf)) = kernel(sg, se, &entry) else { continue };
+                    let same = differing(&launch(sf, sk, m, &x[..m * kk])?, &one, &one_st, m).is_empty()
+                        && differing(&launch(sf, sk, m, &x[..kk].repeat(m))?, &eq, &eq_st, m).is_empty();
+                    ok &= same;
+                    let gbs = if self.o.bench { Some(bytes as f64 / (time_width(sf, sk, m, bytes)? * 1e3)) } else { None };
+                    case += &crate::estimate::staging_clause(st.label(), sk.dyn_smem, gbs, self.rows.gbs(&base), same);
+                }
                 self.push(&entry, case, if ok { err } else { f64::INFINITY }, us, bytes as f64);
             }
         }

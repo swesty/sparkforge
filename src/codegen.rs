@@ -2282,18 +2282,23 @@ const MX8_ROWS_HELPERS: &str = r#"
 // mx8_dot for M activation rows (xs holds M x K/8 vectors, row m from m * K/8): the chunk's weights
 // are loaded and scaled once; every (i, m) pair runs mx8_dot's per-chunk chain, its f32 or f64
 // choice and its reduction, so out[i][m] equals mx8_dot's out[i] for activation row m alone.
-template <int R, int M, int K>
-__device__ __forceinline__ void mx8_dot_rows(const unsigned char* const (&W)[R], const unsigned char* const (&S)[R], const uint4* xs, int lane, double (&out)[R][M]) {
-  static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
-  float accf[R][M];
-  double accd[R][M];
+// It runs in three parts so a K-chunked kernel can feed it one tile at a time: mx8_rows_init,
+// mx8_rows_acc over chunks [c0, c1) of 16 columns (c0 a multiple of 32, so each lane sees its
+// chunks in mx8_dot's order), with chunk c's activations at xs[m * XS + 2 * (c - xoff)], and
+// mx8_rows_fin.
+template <int R, int M>
+__device__ __forceinline__ void mx8_rows_init(float (&accf)[R][M], double (&accd)[R][M]) {
 #pragma unroll
   for (int i = 0; i < R; ++i)
 #pragma unroll
     for (int m = 0; m < M; ++m) { accf[i][m] = 0.f; accd[i][m] = 0.0; }
+}
+template <int R, int M, int XS>
+__device__ __forceinline__ void mx8_rows_acc(const unsigned char* const (&W)[R], const unsigned char* const (&S)[R], const uint4* xs, int xoff, int c0, int c1, int lane,
+                                             float (&accf)[R][M], double (&accd)[R][M]) {
   constexpr int UNROLL = R >= 4 ? 1 : 4 / R;
 #pragma unroll UNROLL
-  for (int c = lane; c < K / 16; c += 32) {
+  for (int c = c0 + lane; c < c1; c += 32) {
     uint4 wq[R];
     unsigned char sq[R];
 #pragma unroll
@@ -2314,7 +2319,7 @@ __device__ __forceinline__ void mx8_dot_rows(const unsigned char* const (&W)[R],
       }
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        const uint4 xa = xs[m * (K / 8) + 2 * c], xb = xs[m * (K / 8) + 2 * c + 1];
+        const uint4 xa = xs[m * XS + 2 * (c - xoff)], xb = xs[m * XS + 2 * (c - xoff) + 1];
         const unsigned xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
         float part = 0.f;
 #pragma unroll
@@ -2341,6 +2346,9 @@ __device__ __forceinline__ void mx8_dot_rows(const unsigned char* const (&W)[R],
       }
     }
   }
+}
+template <int R, int M>
+__device__ __forceinline__ void mx8_rows_fin(const float (&accf)[R][M], const double (&accd)[R][M], double (&out)[R][M]) {
 #pragma unroll
   for (int i = 0; i < R; ++i)
 #pragma unroll
@@ -2357,6 +2365,15 @@ __device__ __forceinline__ void mx8_dot_rows(const unsigned char* const (&W)[R],
         out[i][m] = acc;
       }
     }
+}
+template <int R, int M, int K>
+__device__ __forceinline__ void mx8_dot_rows(const unsigned char* const (&W)[R], const unsigned char* const (&S)[R], const uint4* xs, int lane, double (&out)[R][M]) {
+  static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
+  float accf[R][M];
+  double accd[R][M];
+  mx8_rows_init(accf, accd);
+  mx8_rows_acc<R, M, K / 8>(W, S, xs, 0, 0, K / 16, lane, accf, accd);
+  mx8_rows_fin(accf, accd, out);
 }
 "#;
 
@@ -2390,6 +2407,119 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
   mx8_dot_rows<1, M, K>(w, sr, xs, lane, v);
   if (lane == 0) {@STORE@
   }
+}
+"#;
+
+/// `GEMV_MX8_ROWS` with the activations staged KT columns at a time (task 3.2's K-chunked
+/// staging): M x KT/8 vectors of shared memory in place of M x K/8. A tile spans whole 32-lane
+/// rounds of 16-column chunks, so each lane runs `mx8_dot_rows`'s chain in its order. No warp
+/// returns early, since every warp meets each tile's barriers: a warp past N computes a clamped
+/// row and does not store it.
+const GEMV_MX8_ROWS_CHUNKED: &str = r#"
+namespace @NS@ {
+constexpr int N = @N@, K = @K@, WARPS = @WARPS@, M = @M@, KT = @KT@;
+static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
+static_assert(KT % 512 == 0 || KT >= K, "a tile is whole 32-lane rounds of 16-column chunks");
+}
+// Width-M MXFP8 decode GEMV y[m][N] = W[N,K] . x[m][K] for m < M (x and y row-major, M rows each),
+// activations staged one K tile at a time.
+extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
+@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y@PARAMS@) {
+  using namespace @NS@;
+  if (threadIdx.x == 0) {
+    const int first = blockIdx.x * WARPS;
+    prefetch_l2(W + (size_t)first * K, (unsigned)(min(WARPS, N - first) * K));
+  }
+  pdl_entry();
+  extern __shared__ uint4 xs[];  // M x KT/8 vectors of 8 bf16, row m from m * KT/8
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const bool live = blockIdx.x * WARPS + warp < N;
+  const int row = min(blockIdx.x * WARPS + warp, N - 1);@PRE@
+  const unsigned char* const w[1] = {W + (size_t)row * K};
+  const unsigned char* const sr[1] = {S + (size_t)row * (K / 32)};
+  float accf[1][M];
+  double accd[1][M];
+  mx8_rows_init(accf, accd);
+#pragma unroll 1
+  for (int t = 0; t < K; t += KT) {
+    const int tv = min(KT, K - t) / 8;  // vectors of each row in this tile
+    __syncthreads();
+    for (int i = threadIdx.x; i < M * tv; i += WARPS * 32) {
+      const int m = i / tv, c = i - m * tv;
+      xs[m * (KT / 8) + c] = reinterpret_cast<const uint4*>(x)[m * (K / 8) + t / 8 + c];
+    }
+    __syncthreads();
+    mx8_rows_acc<1, M, KT / 8>(w, sr, xs, t / 16, t / 16, t / 16 + tv / 2, lane, accf, accd);
+  }
+  double v[1][M];
+  mx8_rows_fin(accf, accd, v);
+  if (lane == 0 && live) {@STORE@
+  }
+}
+"#;
+
+/// `GEMV_ROWS` with the activations staged KT columns at a time (task 3.2's K-chunked staging),
+/// as `GEMV_MX8_ROWS_CHUNKED`: a tile spans whole 32-lane rounds of 8-column vectors, and no warp
+/// returns early.
+const GEMV_ROWS_CHUNKED: &str = r#"
+namespace @NS@ {
+constexpr int N = @N@, K = @K@, WARPS = @WARPS@, RPW = @RPW@, M = @M@, KT = @KT@;
+static_assert(K % 8 == 0, "K must allow 16B vector loads");
+static_assert(KT % 256 == 0 || KT >= K, "a tile is whole 32-lane rounds of 8-column vectors");
+}
+// Width-M decode GEMV y[m][N] = W[N,K] . x[m][K] for m < M, bf16 weights streamed once with
+// evict-first loads for all M rows, activations staged one K tile at a time.
+extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
+@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ x, bf16* __restrict__ y) {
+  using namespace @NS@;
+  if (threadIdx.x == 0) {
+    const int first = blockIdx.x * WARPS * RPW;
+    if (first < N) prefetch_l2(W + (size_t)first * K, (unsigned)(min(WARPS * RPW, N - first) * K * 2));
+  }
+  pdl_entry();
+  extern __shared__ uint4 xs[];  // M x KT/8 vectors, row m from m * KT/8
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int row0 = (blockIdx.x * WARPS + warp) * RPW;
+  float acc[RPW][M];
+#pragma unroll
+  for (int r = 0; r < RPW; ++r)
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[r][m] = 0.f;
+#pragma unroll 1
+  for (int t = 0; t < K / 8; t += KT / 8) {
+    const int tv = min(KT / 8, K / 8 - t);  // vectors of each row in this tile
+    __syncthreads();
+    for (int i = threadIdx.x; i < M * tv; i += WARPS * 32) {
+      const int m = i / tv, c = i - m * tv;
+      xs[m * (KT / 8) + c] = reinterpret_cast<const uint4*>(x)[m * (K / 8) + t + c];
+    }
+    __syncthreads();
+#pragma unroll 4
+    for (int c = t + lane; c < t + tv; c += 32) {
+      float wf[RPW][8];
+#pragma unroll
+      for (int r = 0; r < RPW; ++r)
+        if (row0 + r < N) unpack8(__ldcs(reinterpret_cast<const uint4*>(W + (size_t)(row0 + r) * K) + c), wf[r]);
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float xf[8]; unpack8(xs[m * (KT / 8) + c - t], xf);
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+          if (row0 + r < N) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[r][m] += wf[r][j] * xf[j];
+          }
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+      const float s = warp_sum(acc[r][m]);
+      if (lane == 0 && row0 + r < N) y[(size_t)m * N + row0 + r] = __float2bfloat16(s);
+    }
 }
 "#;
 
@@ -3695,6 +3825,102 @@ pub fn leaky_width_module(p: &Plan, g: &crate::plan::GemvPlan, from: u32, into: 
     let args = if g.mxfp8 { MX8_ARGS.to_vec() } else if g.bf12 { BF12_ARGS.to_vec() } else { vec!["W", "x", "y"] };
     let kernels = vec![KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "generated", args }];
     Generated { arch: p.target.arch.into(), cache_key: format!("leaky-{}-m{}", g.linear, g.rows), files: vec![("model.cu".into(), src)], kernels, pdl: vec![] }
+}
+
+/// How a BF16 or MXFP8 width variant holds its M activation rows (task 3.2). The plan's kernels
+/// use `Whole`; the others exist for `verify --width-staging` to time against it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Staging {
+    /// All M x K activations in shared memory before the dot product (the generated kernels).
+    Whole,
+    /// `staging_tile(K)` columns of each row at a time, between barriers.
+    Chunked,
+    /// None staged: each lane reads its activation vectors from global memory, through L1 and L2.
+    Direct,
+}
+
+/// The most columns of each activation row a K-chunked width variant stages at once.
+pub const STAGING_TILE: u32 = 1024;
+
+/// The columns a K-chunked width variant of K columns stages at once: all K up to
+/// `STAGING_TILE`, else the larger of 1,024 and 512 that divides K (nvcc 13.0 gave the MXFP8
+/// kernel at K = 2,560 216-255 registers with 1,024-column tiles, the last one partial), else
+/// `STAGING_TILE`.
+pub fn staging_tile(k: u32) -> u32 {
+    if k <= STAGING_TILE {
+        return k;
+    }
+    [STAGING_TILE, 512].into_iter().find(|t| k.is_multiple_of(*t)).unwrap_or(STAGING_TILE)
+}
+
+impl Staging {
+    pub fn label(self) -> &'static str {
+        match self {
+            Staging::Whole => "whole staging",
+            Staging::Chunked => "K-chunked staging",
+            Staging::Direct => "x through L1/L2",
+        }
+    }
+    /// The dynamic shared memory a width variant `g` takes with this staging.
+    pub fn smem_bytes(self, g: &crate::plan::GemvPlan) -> u32 {
+        match self {
+            Staging::Whole => g.smem_bytes,
+            Staging::Chunked => g.rows * staging_tile(g.k) * 2,
+            Staging::Direct => 0,
+        }
+    }
+}
+
+/// The source of width variant `g` with `staging`, as `width_source` writes it for `Whole`.
+pub fn staged_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crate::plan::GdnPlan>, staging: Staging) -> String {
+    assert!(!g.bf12 && g.hc.is_none() && g.fp4.is_none(), "{entry}: staging applies to the BF16 and MXFP8 width templates");
+    match staging {
+        Staging::Whole => width_source(entry, g, conv),
+        Staging::Direct => {
+            let src = width_source(entry, g, conv);
+            let start = src.find("  extern __shared__ uint4 xs[];").expect("the width templates stage x");
+            let end = start + src[start..].find("  __syncthreads();\n").expect("staging ends at a barrier") + "  __syncthreads();\n".len();
+            format!("{}  const uint4* const xs = reinterpret_cast<const uint4*>(x);  // read through L1 and L2, not staged\n{}", &src[..start], &src[end..])
+        }
+        Staging::Chunked => {
+            let tile = staging_tile(g.k).to_string();
+            let mut kv = vec![("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("N", g.n.to_string()), ("K", g.k.to_string()),
+                ("WARPS", g.warps_per_block.to_string()), ("M", g.rows.to_string()), ("KT", tile)];
+            if g.mxfp8 {
+                let (params, pre, store) = match conv {
+                    Some(_) => (GDN_CONV_PARAMS, GDN_CONV_PRE, GDN_CONV_ROWS_STORE),
+                    None => ("", "", MX8_ROWS_STORE),
+                };
+                kv.extend([("PARAMS", params.to_string()), ("PRE", pre.to_string()), ("STORE", store.to_string())]);
+                let ns = format!("{entry}_ns");
+                let src = fill(GEMV_MX8_ROWS_CHUNKED, &kv);
+                match conv {
+                    Some(c) => src.replacen(&format!("namespace {ns} {{\n"), &format!("namespace {ns} {{\nconstexpr int QKV = {};\n", c.qkv_rows), 1),
+                    None => src,
+                }
+            } else {
+                kv.push(("RPW", g.rows_per_warp.to_string()));
+                fill(GEMV_ROWS_CHUNKED, &kv)
+            }
+        }
+    }
+}
+
+/// A module of every generated BF16 and MXFP8 width variant of `g` (the plan's generated kernels)
+/// rebuilt with `staging`, under the same entry names and launch grids, for `verify --width-staging`.
+pub fn staged_width_module(p: &Plan, g: &Generated, staging: Staging) -> Generated {
+    let mut src = fill(PRELUDE, &[("MODEL", p.model.arch.clone()), ("ARCH", p.target.arch.into())]);
+    src += MX8_HELPERS;
+    src += MX8_ROWS_HELPERS;
+    let mut kernels = vec![];
+    for w in p.gemv_widths.iter().filter(|w| !w.bf12 && w.hc.is_none() && w.fp4.is_none()) {
+        let entry = format!("gemv_{}_m{}", w.linear, w.rows);
+        let Some(k) = g.kernels.iter().find(|k| k.entry == entry && k.status == "generated") else { continue };
+        let conv = p.gdn.as_ref().filter(|_| w.mxfp8 && k.args == GDN_IN_PROJ_ARGS);
+        src += &staged_width_source(&entry, w, conv, staging);
+        kernels.push(KernelEntry { dyn_smem: staging.smem_bytes(w), ..k.clone() });
+    }
+    Generated { arch: p.target.arch.into(), cache_key: format!("staged-{staging:?}"), files: vec![("model.cu".into(), src)], kernels, pdl: vec![] }
 }
 
 /// The Gated DeltaNet recurrence kernel for `d`, with the model's RMSNorm epsilon.

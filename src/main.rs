@@ -164,6 +164,11 @@ enum Cmd {
         /// Also time each kernel (weights rotated so they cannot sit in L2).
         #[arg(long)]
         bench: bool,
+        /// Also check each BF16 and MXFP8 width variant (--verify-rows) with its activations
+        /// staged a K tile at a time and read through L1/L2 instead of staged, timed beside the
+        /// generated kernel (an experiment: the plan's kernels stage every row whole)
+        #[arg(long, requires = "bench")]
+        width_staging: bool,
         #[arg(long, default_value_t = 0x5eed)]
         seed: u64,
         /// Also write every result row, the overall pass and the environment as JSON to this path
@@ -1010,7 +1015,7 @@ fn main() -> Result<()> {
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.into())?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Verify { c, cuda_include, bench, seed, json, allow_gaps } => {
+        Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps } => {
             use sparkforge::verify;
             // Before the run, so a report path naming an input fails at once (codex-review fp:9a0be9d4c215).
             let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).collect();
@@ -1034,7 +1039,7 @@ fn main() -> Result<()> {
             // Before any CUDA call, so a planned-only model says so even without a GPU.
             codegen::require_generated(&g, &p.model.arch)?;
             let e = sparkforge::runtime::Engine::load(&g, &cuda_include)?;
-            let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone() })?;
+            let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone(), width_staging })?;
             // A stand-in row, or one whose behaviour for the model is unknown, says so in place of yes/NO, and NO
             // beside it when it failed.
             let ok_width = if rows.iter().any(|r| stand_ins.row(r) || stand_ins.unknown(r)) { 13 } else { 5 };
