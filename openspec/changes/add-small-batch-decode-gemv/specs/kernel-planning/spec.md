@@ -80,7 +80,7 @@ A BF16 or MXFP8 variant stages its M activation rows, which takes M × 2 × K by
 
 - When that exceeds the per-block shared-memory limit, the plan SHALL still record the variant, SHALL add a note naming
   it, its width and its bytes, and codegen SHALL leave it `planned`.
-- A BF16 variant, in either storage form, SHALL use the first of 4, 2, 1 rows per warp that meets both of these:
+- A BF16 variant, in either storage form, SHALL start from the first of 4, 2, 1 rows per warp that meets both of these:
   - it satisfies the M = 1 grid rule;
   - rows per warp × M is at most 16.
 
@@ -95,3 +95,15 @@ A BF16 or MXFP8 variant stages its M activation rows, which takes M × 2 × K by
 #### Scenario: 12-bit lm_head at width 5
 - **WHEN** Flash Next is planned with `--bf16-storage bf12 --verify-rows 5`
 - **THEN** `lm_head` has a width-5 variant in the 12-bit form, with the packed bytes of its M = 1 kernel
+
+### Requirement: A 12-bit width variant keeps the M = 1 kernel's CTAs per SM
+
+After the rows-per-warp rule above, a width variant in the 12-bit form SHALL take the next smaller allowed rows per
+warp while the planner's register table for the 12-bit width kernel (nvcc counts) fits it in fewer CTAs per SM than
+the 12-bit M = 1 kernel, unless shared memory holds every allowed choice to the same number. The plan SHALL add a
+note naming the variant, both rows-per-warp values and their CTAs per SM.
+
+#### Scenario: 12-bit lm_head at width 4
+- **WHEN** Flash Next is planned with `--bf16-storage bf12 --verify-rows 4`
+- **THEN** `lm_head`'s width-4 variant uses 2 rows per warp, and the plan has a note that it moved from 4
+- **AND** planned without `--bf16-storage bf12`, `lm_head`'s width-4 variant keeps 4 rows per warp

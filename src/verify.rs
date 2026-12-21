@@ -4072,7 +4072,10 @@ impl Ctx<'_> {
                 let equal = differing(&launch(f, k, m, &x[..kk].repeat(m))?, &eq, &eq_st, m);
                 let err = (0..m).map(|r| max_err(&projection(&got, r), &refs[r])).fold(0f64, f64::max);
                 let mut ok = distinct.is_empty() && equal.is_empty();
-                let mut case = format!("M {m}, N {n} K {kk}, rpw {}, ", wp.rows_per_warp);
+                let threads = k.block;
+                let planned = wp.bf12.then(|| crate::plan::ctas_per_sm(threads, crate::plan::bf12_width_regs(wp.rows_per_warp, wp.rows), wp.smem_bytes, &crate::target::GB10));
+                let occupancy = crate::estimate::width_occupancy(f.num_regs()?, f.occupancy_max_active_blocks_per_multiprocessor(threads, k.dyn_smem as usize, None)?, planned);
+                let mut case = format!("M {m}, N {n} K {kk}, rpw {} ({occupancy}), ", wp.rows_per_warp);
                 case += &match (distinct.is_empty(), equal.is_empty()) {
                     (true, true) if conv.is_some() => "every row's output and conv state have the bits of M = 1 launches chained through the conv state (distinct rows and all rows equal)".to_string(),
                     (true, true) => "every row has the M = 1 bits (distinct rows and all rows equal)".to_string(),

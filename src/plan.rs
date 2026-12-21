@@ -681,12 +681,52 @@ pub fn verify_widths(rows: &[u32]) -> anyhow::Result<Vec<u32>> {
 /// near its M = 1 register count (design D3).
 pub const WIDTH_ACCUMULATORS: u32 = 16;
 
+/// Shared memory the driver reserves for each resident block on sm_8x and later (bytes).
+pub const SMEM_RESERVED_PER_BLOCK: u32 = 1024;
+
+/// Blocks of `threads` threads, each taking `regs` registers a thread and `smem` bytes of shared
+/// memory, that fit on one SM of `t` at once. Registers are allocated in steps of 8 a thread, and
+/// each block also holds `SMEM_RESERVED_PER_BLOCK`.
+pub fn ctas_per_sm(threads: u32, regs: u32, smem: u32, t: &Target) -> u32 {
+    let by_regs = t.regs_per_sm / (threads * regs.max(1).div_ceil(8) * 8);
+    let by_smem = t.smem_per_sm / (smem + SMEM_RESERVED_PER_BLOCK);
+    by_regs.min(by_smem).min(t.max_threads_per_sm / threads)
+}
+
+/// Registers a thread of the 12-bit M = 1 decode GEMV takes (nvcc 13.0 ptxas, sm_121a).
+pub const BF12_M1_REGS: u32 = 80;
+
+/// Registers a thread of the 12-bit width GEMV takes at `rpw` rows per warp and `rows` activation
+/// rows (design D8). Measured with nvcc 13.0 ptxas for sm_121a on `lm_head` (K = 2,560) by
+/// sparkforge-probes `SHA-979-widths/bf12-rpw-regs.sh`; `verify` compiles with NVRTC and records
+/// its own count on each row. A shape the D3 rule never plans (more than 16 accumulators) reads
+/// as 255.
+pub fn bf12_width_regs(rpw: u32, rows: u32) -> u32 {
+    match (rpw, rows) {
+        (4, 2) => 108,
+        (4, 3) => 112,
+        (4, 4) => 116,
+        (2, 2 | 3) => 64,
+        (2, 4) => 72,
+        (2, 5) => 76,
+        (2, 6..=8) => 80,
+        (1, 2..=4) => 48,
+        (1, 5) => 55,
+        (1, 6) => 58,
+        (1, 7) => 57,
+        (1, 8) => 64,
+        _ => 255,
+    }
+}
+
 /// The width-`rows` variant of a BF16 or MXFP8 decode GEMV `g` (design D3, D4): the same warps and
 /// bytes, rows per warp the first of 4, 2, 1 that satisfies the M = 1 grid rule with at most
 /// `WIDTH_ACCUMULATORS` accumulators (MXFP8 keeps one row per warp), and all `rows` activation
-/// rows staged in shared memory. A HyperConnection kernel or a dense NVFP4 GEMV keeps its M = 1
+/// rows staged in shared memory. A 12-bit GEMV then takes the next smaller rows per warp while its
+/// registers keep it under the M = 1 kernel's CTAs per SM and a smaller choice would not (design
+/// D8), with a note in `notes`. A HyperConnection kernel or a dense NVFP4 GEMV keeps its M = 1
 /// launch. `None` for any other GEMV class (routed experts, an M > 1 plan).
-pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target) -> Option<GemvPlan> {
+pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target, notes: &mut Vec<String>) -> Option<GemvPlan> {
     if g.rows != 1 {
         return None;
     }
@@ -704,12 +744,25 @@ pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target) -> Option<GemvPlan> 
     if g.hc.is_some() {
         return Some(GemvPlan { rows, ..g.clone() });
     }
-    let rows_per_warp = if g.mxfp8 { 1 } else {
-        let target_blocks = 4 * t.sm_count;
-        [4u32, 2, 1].into_iter()
-            .find(|&r| r * rows <= WIDTH_ACCUMULATORS && g.n % r == 0 && ceil_div(g.n, g.warps_per_block * r) >= target_blocks)
-            .unwrap_or(1)
-    };
+    let target_blocks = 4 * t.sm_count;
+    let allowed: Vec<u32> = [4u32, 2, 1].into_iter()
+        .filter(|&r| r * rows <= WIDTH_ACCUMULATORS && g.n % r == 0 && ceil_div(g.n, g.warps_per_block * r) >= target_blocks)
+        .collect();
+    let d3 = if g.mxfp8 { 1 } else { allowed.first().copied().unwrap_or(1) };
+    let rows_per_warp = if g.bf12 && !allowed.is_empty() {
+        // The CTAs per SM to keep: the M = 1 kernel's, or the most any allowed choice reaches when
+        // shared memory caps every choice below it.
+        let threads = g.warps_per_block * t.warp_size;
+        let ctas = |r: u32| ctas_per_sm(threads, bf12_width_regs(r, rows), rows * g.k * 2, t);
+        let keep = ctas_per_sm(threads, BF12_M1_REGS, g.k * 2, t).min(allowed.iter().map(|&r| ctas(r)).max().unwrap_or(0));
+        let r = allowed.iter().copied().find(|&r| ctas(r) >= keep).unwrap_or(d3);
+        if r != d3 {
+            notes.push(format!("gemv_{}_m{rows} takes {r} rows per warp in place of {d3} (design D8): {} registers a thread at {d3} fit {} CTAs per SM, \
+{} at {r} fit {}, and the M = 1 kernel fits {} (nvcc 13.0 counts; verify records NVRTC's)",
+                g.linear, bf12_width_regs(d3, rows), ctas(d3), bf12_width_regs(r, rows), ctas(r), ctas_per_sm(threads, BF12_M1_REGS, g.k * 2, t)));
+        }
+        r
+    } else { d3 };
     Some(GemvPlan {
         rows_per_warp,
         grid: ceil_div(g.n, g.warps_per_block * rows_per_warp),
@@ -1648,7 +1701,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let mut gemv_widths = vec![];
     for &rows in &verify_rows {
         for g in &gemv {
-            let Some(w) = plan_gemv_width(g, rows, t) else { continue };
+            let Some(w) = plan_gemv_width(g, rows, t, &mut notes) else { continue };
             if w.smem_bytes > t.smem_per_block_optin {
                 notes.push(format!("gemv_{}_m{rows} stages {} B of activations ({rows} rows of K = {}), above the {} B a block may use; it stays planned",
                     w.linear, w.smem_bytes, w.k, t.smem_per_block_optin));

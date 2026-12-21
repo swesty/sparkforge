@@ -63,6 +63,15 @@ GB/s SHALL be reported beside the M = 1 GB/s measured in the same session, as a 
 - **WHEN** `verify --bench --verify-rows 5,8` runs for Flash Next on a GB10
 - **THEN** the report prints a width-5 and a width-8 step estimate, each with the U it assumed for the MoE layers
 
+### Requirement: A width row records its occupancy
+
+The row of each BF16, MXFP8 or 12-bit width variant SHALL record the kernel's registers per thread and CTAs per SM as
+NVRTC compiled it. A 12-bit row SHALL also say whether its CTAs per SM match what the plan assumed.
+
+#### Scenario: 12-bit lm_head at width 4
+- **WHEN** `verify --bf16-storage bf12 --verify-rows 4` runs for Flash Next on a GB10
+- **THEN** the `gemv_lm_head_m4` row states its registers and CTAs per SM and whether they match the plan's
+
 ### Requirement: A 12-bit width variant is timed over its packed bytes
 
 With `--bench`, a width variant of a linear stored in the 12-bit form SHALL report GB/s over its packed bytes, beside

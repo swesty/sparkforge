@@ -185,8 +185,9 @@ fn a_variant_over_the_shared_memory_limit_is_planned_with_a_note() {
 }
 
 /// Under `--bf16-storage bf12`, `lm_head`'s width variants read the 12-bit form (design D8): the
-/// 12-bit arguments, the packed bytes of the M = 1 kernel, rows per warp by D3, the M = 1
-/// kernel's `decode8`, and a 12-bit M = 1 kernel unchanged by the widths.
+/// 12-bit arguments, the packed bytes of the M = 1 kernel, rows per warp by D3 and the D8
+/// register fallback, the M = 1 kernel's `decode8`, and a 12-bit M = 1 kernel unchanged by the
+/// widths.
 #[test]
 fn a_12_bit_lm_head_has_12_bit_width_variants() {
     let stored = |rows: &[u32]| plan::build_stored(&spec(FLASH_NEXT), &GB10,
@@ -194,7 +195,7 @@ fn a_12_bit_lm_head_has_12_bit_width_variants() {
     let p = stored(&[4, 5, 8]);
     let m1 = one(&p, "lm_head");
     assert!(m1.bf12);
-    for (m, rpw) in [(4, 4), (5, 2), (8, 2)] {
+    for (m, rpw) in [(4, 2), (5, 2), (8, 2)] {
         let w = variant(&p, "lm_head", m);
         assert!(w.bf12, "width {m}");
         assert_eq!((w.rows_per_warp, w.est_us, w.smem_bytes), (rpw, m1.est_us, m * m1.k * 2), "width {m}");
@@ -356,4 +357,48 @@ fn a_width_row_reports_its_gbs_as_a_share_of_its_m1_kernel() {
     use sparkforge::estimate::width_share;
     assert_eq!(width_share(206.4, "gemv_hc_up", Some(224.0)), ", 206 GB/s = 92.1% of gemv_hc_up's 224 GB/s in this run");
     assert_eq!(width_share(150.0, "gemv_o_proj", None), ", 150 GB/s (gemv_o_proj untimed)");
+}
+
+/// D8's register fallback: at 4 rows per warp the 12-bit width kernel takes 108-116 registers at
+/// M = 2..4 (nvcc 13.0), 2 CTAs per SM against the M = 1 kernel's 3, so every width takes 2 rows
+/// per warp, and the plan says so. The BF16 `lm_head` keeps D3's choice.
+#[test]
+fn a_12_bit_lm_head_width_drops_rows_per_warp_where_registers_cost_a_cta() {
+    let all = [2, 3, 4, 5, 6, 7, 8];
+    let p = plan::build_stored(&spec(FLASH_NEXT), &GB10,
+        &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: all.to_vec() }, plan::Bf16Storage::Bf12).unwrap();
+    assert_eq!(all.map(|m| variant(&p, "lm_head", m).rows_per_warp), [2; 7]);
+    for m in [2, 3, 4] {
+        let note = format!("gemv_lm_head_m{m} takes 2 rows per warp in place of 4 (design D8)");
+        assert!(p.notes.iter().any(|n| n.starts_with(&note)), "no note {note:?} in {:?}", p.notes);
+    }
+    assert!(!p.notes.iter().any(|n| n.starts_with("gemv_lm_head_m5 takes")), "width 5 keeps D3's 2 rows per warp");
+    let bf16 = widths(FLASH_NEXT, &all).unwrap();
+    assert_eq!(all.map(|m| variant(&bf16, "lm_head", m).rows_per_warp), [4, 4, 4, 2, 2, 2, 2]);
+}
+
+/// CTAs per SM of a 256-thread block on GB10, from registers (allocated in steps of 8 per thread),
+/// shared memory (with the 1 KB the driver reserves per block) and threads.
+#[test]
+fn ctas_per_sm_counts_registers_shared_memory_and_threads() {
+    // 65,536 / (256 x 80) = 3.2; the M = 1 12-bit lm_head.
+    assert_eq!(plan::ctas_per_sm(256, 80, 5120, &GB10), 3);
+    // 108 registers allocate as 112: 65,536 / (256 x 112) = 2.3.
+    assert_eq!(plan::ctas_per_sm(256, 108, 2 * 5120, &GB10), 2);
+    // 55 allocates as 56: 4.6 by registers, but 5 x 5,120 B + 1 KB = 26,624 B fits 3 times in 102,400 B.
+    assert_eq!(plan::ctas_per_sm(256, 55, 5 * 5120, &GB10), 3);
+    // Width 8 stages 40,960 B: 2 by shared memory whatever the registers.
+    assert_eq!(plan::ctas_per_sm(256, 48, 8 * 5120, &GB10), 2);
+    // 1,536 threads per SM cap a 256-thread block at 6.
+    assert_eq!(plan::ctas_per_sm(256, 16, 0, &GB10), 6);
+}
+
+/// A width row records the kernel's NVRTC registers and CTAs per SM, and for a 12-bit row whether
+/// they match what the plan assumed (design D8).
+#[test]
+fn a_width_row_records_its_registers_and_ctas_per_sm() {
+    use sparkforge::estimate::width_occupancy;
+    assert_eq!(width_occupancy(72, 3, None), "72 registers, 3 CTAs per SM");
+    assert_eq!(width_occupancy(64, 4, Some(4)), "64 registers, 4 CTAs per SM as planned");
+    assert_eq!(width_occupancy(96, 2, Some(4)), "96 registers, 2 CTAs per SM where the plan assumed 4 from nvcc's registers");
 }

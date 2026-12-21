@@ -261,8 +261,25 @@ counts are a proxy.
 - The M = 1 kernel, unchanged here: 80 registers, 40 bytes of spill stores.
 - Measured in `runs/2026-12-21-SHA-979-widths-bf12-fix`, with M = 1 at 230 GB/s: M = 2..4 ran at 217, 218 and
   209 GB/s; M = 5..8 ran at 229–232 GB/s.
-- The register fallback above is not built: the planner does not read register counts. M = 2..4 keep rows per warp
-  4 and lose 5–9% bandwidth, consistent with a lost CTA per SM (inference, not profiled).
+- The fallback above is built. The planner reads a register table for the 12-bit width kernel, measured with nvcc
+  13.0 ptxas on spark-5 for `lm_head` (K = 2,560) by sparkforge-probes `SHA-979-widths/bf12-rpw-regs.sh`:
+
+  | rows per warp | M = 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+  |---|---|---|---|---|---|---|---|
+  | 4 | 108 | 112 | 116 | — | — | — | — |
+  | 2 | 64 | 64 | 72 | 76 | 80 | 80 | 80 |
+  | 1 | 48 | 48 | 48 | 55 | 58 | 57 | 64 |
+
+  CTAs per SM for a 256-thread block are the smallest of three limits: registers (rounded up to a multiple of 8 a
+  thread, out of 65,536), shared memory (M × K × 2 bytes plus the 1 KB reserved per block, out of 102,400 B) and
+  1,536 threads per SM. The planner keeps the M = 1 kernel's 3 CTAs per SM, or the most any allowed choice reaches
+  when shared memory caps them all, and takes the largest allowed rows per warp that does. Every 12-bit width then
+  takes 2 rows per warp: widths 2..4 move from 2 CTAs per SM to 4, 4 and 3, with a plan note each.
+- Counterexample (measured): shared memory holds widths 7 and 8 to 2 CTAs per SM at either rows per warp, and they
+  ran at 229 GB/s, 99.6% of M = 1. So a lost CTA does not explain the 5–9% loss at widths 2..4 on its own
+  (unverified), and the fallback's gain is a prediction until spark-5 measures it (task 3.7).
+- `verify` records each width row's registers and CTAs per SM as NVRTC compiled it, and for a 12-bit row whether they
+  match the plan's.
 
 **Checks.** `verify` compares each row with the 12-bit M = 1 kernel bitwise. It times the variant over packed bytes
 against that kernel.
@@ -272,7 +289,7 @@ against that kernel.
 - **[Risk] A width template drifts from its M = 1 kernel's arithmetic.** → Mitigation: the bitwise row check on every
   `verify` run, with distinct rows, equal rows and a leak control that must fail.
 - **[Risk] Register growth at M = 8 drops a CTA per SM.** → Mitigation: the D3 cap on accumulators. The bench records
-  registers per thread for each variant from the NVRTC compile log.
+  registers per thread and CTAs per SM for each variant from the loaded function's attributes (the occupancy API).
 - **[Risk, measured] MXFP8 variants fall below the targets at M ≥ 6, and the K = 6,144 projections already at
   M = 5.** For example, `gdn_in_proj` is at 66.9% of M = 1 at width 8 (D1). → Mitigation: task 3.2 compares staging
   schemes and occupancy and records the shortfall with its cause if no scheme meets the target.

@@ -328,6 +328,19 @@ pub fn width_step_estimates(p: &Plan, rows: &[Row]) -> Vec<WidthStep> {
     out
 }
 
+/// The occupancy clause of a width row: the registers a thread and CTAs per SM of the kernel as
+/// NVRTC compiled it, and for a 12-bit row whether that matches the CTAs per SM the plan assumed
+/// from nvcc's register count (design D8).
+pub fn width_occupancy(regs: i32, ctas: u32, planned: Option<u32>) -> String {
+    let mut s = format!("{regs} registers, {ctas} CTAs per SM");
+    match planned {
+        Some(p) if p == ctas => s += " as planned",
+        Some(p) => s += &format!(" where the plan assumed {p} from nvcc's registers"),
+        None => {}
+    }
+    s
+}
+
 /// The bandwidth clause a width variant's row ends with (task 5.1): its GB/s as a percentage of
 /// `base`'s (the M = 1 kernel) from the same run, or a note that `base` was not timed.
 pub fn width_share(gbs: f64, base: &str, m1_gbs: Option<f64>) -> String {
