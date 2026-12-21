@@ -2728,6 +2728,149 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 }
 "#;
 
+/// The width-M HyperConnection down (design D2): `HC_DOWN`'s per-token work for M tokens in order,
+/// the row's weights loaded once. Token m reads `state + m R`, `block + m H` and `inj + m YS`, and
+/// writes `y[m YS + row]`; CTA 0 writes token m's combined state and normalized streams at `m R`.
+/// YS, the token stride of every width down's output, is `hc_down_inject`'s N, so the inject and
+/// final downs, the next mixer's injection read and `HC_UP_ROWS` agree on one layout.
+const HC_DOWN_ROWS: &str = r#"
+namespace @NS@ {
+constexpr int N = @N@, H = @H@, S = @S@, L = @L@, R = S * H, HC = H / 8, NW = HC / 32, M = @M@, YS = @YS@;
+constexpr float EPS = @EPS@;
+static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S && N <= YS, "HyperConnection down shape");
+}
+// Width-M HyperConnection down: HC_DOWN's combine, grouped RMSNorm and row dot product for each of
+// M tokens in order, one CTA per output row, the row's weights read once for all M tokens.
+extern "C" __global__ void __launch_bounds__(@NS@::HC)
+@ENTRY@(const bf16* __restrict__ Wd, const bf16* __restrict__ Wi, const bf16* __restrict__ state, const bf16* __restrict__ block,
+    const bf16* __restrict__ inj, const float* __restrict__ nw, bf16* __restrict__ state_out, bf16* __restrict__ norm_out,
+    bf16* __restrict__ y) {
+  using namespace @NS@;
+  __shared__ float red[S][NW];
+  __shared__ float rsum[NW];
+  const int row = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  const uint4* wr = reinterpret_cast<const uint4*>(row < L ? Wd + (size_t)row * R : Wi + (size_t)(row - L) * R);
+  uint4 w[S];
+#pragma unroll
+  for (int s = 0; s < S; ++s) w[s] = __ldcs(wr + s * HC + t);
+  pdl_entry();
+#pragma unroll 1
+  for (int m = 0; m < M; ++m) {
+    const bf16* const st = state + (size_t)m * R;
+    const bf16* const bl = block ? block + (size_t)m * H : nullptr;
+    const bf16* const ij = inj + (size_t)m * YS;
+    uint4 cb[S];
+    float ss[S];
+    const uint4 bv = bl ? reinterpret_cast<const uint4*>(bl)[t] : make_uint4(0, 0, 0, 0);
+    const bf16* be = reinterpret_cast<const bf16*>(&bv);
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+      const uint4 sv = reinterpret_cast<const uint4*>(st)[s * HC + t];
+      const bf16* se = reinterpret_cast<const bf16*>(&sv);
+      const float g = bl ? 2.f / (1.f + __expf(-__bfloat162float(ij[s]) / S)) : 0.f;
+      bf16* c = reinterpret_cast<bf16*>(&cb[s]);
+      ss[s] = 0.f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        c[j] = bl ? __float2bfloat16(__bfloat162float(se[j]) + g * __bfloat162float(be[j])) : se[j];
+        const float v = __bfloat162float(c[j]);
+        ss[s] += v * v;
+      }
+    }
+#pragma unroll
+    for (int s = 0; s < S; ++s) { const float v = warp_sum(ss[s]); if (lane == 0) red[s][warp] = v; }
+    __syncthreads();
+    float acc = 0.f;
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+      float tot = 0.f;
+#pragma unroll
+      for (int q = 0; q < NW; ++q) tot += red[s][q];
+      const float rr = rsqrtf(tot / H + EPS);
+      const float4 w0 = reinterpret_cast<const float4*>(nw + s * H)[2 * t], w1 = reinterpret_cast<const float4*>(nw + s * H)[2 * t + 1];
+      const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+      uint4 xn = cb[s];
+      bf16* v = reinterpret_cast<bf16*>(&xn);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) { const float u = __bfloat162float(v[j]) * rr; v[j] = __float2bfloat16(u + u * wv[j]); }
+      if (row == 0) {
+        reinterpret_cast<uint4*>(state_out + (size_t)m * R)[s * HC + t] = cb[s];
+        reinterpret_cast<uint4*>(norm_out + (size_t)m * R)[s * HC + t] = xn;
+      }
+      const bf16* we = reinterpret_cast<const bf16*>(&w[s]);
+      float p = 0.f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we[j]), __bfloat162float(v[j]), p);
+      acc += p;
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) rsum[warp] = acc;
+    __syncthreads();
+    if (t == 0) {
+      float sum = 0.f;
+#pragma unroll
+      for (int q = 0; q < NW; ++q) sum += rsum[q];
+      y[(size_t)m * YS + row] = __float2bfloat16(sum);
+    }
+  }
+}
+"#;
+
+/// The width-M HyperConnection up (design D2): `HC_UP` for M tokens, the S weight rows of each
+/// output held in registers once. Token m reads `down + m YS` (YS as in `HC_DOWN_ROWS`) and
+/// `normed + m S H`, and writes `out[m H + h]`.
+const HC_UP_ROWS: &str = r#"
+namespace @NS@ {
+constexpr int H = @H@, S = @S@, L = @L@, WARPS = @WARPS@, M = @M@, YS = @YS@;
+static_assert(L % 8 == 0 && L / 8 <= 64 && H % WARPS == 0 && L <= YS, "HyperConnection up shape");
+}
+// Width-M HyperConnection up: HC_UP's scaled SiLU, up GEMV, sigmoid and gated mean for each of M
+// tokens, the weights read once for all M.
+extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
+@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ down, const bf16* __restrict__ normed, bf16* __restrict__ out) {
+  using namespace @NS@;
+  __shared__ __align__(16) bf16 xs[M][L];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int h = blockIdx.x * WARPS + warp;
+  uint4 w0[S], w1[S];
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)(s * H + h) * L);
+    w0[s] = lane < L / 8 ? __ldcs(wr + lane) : make_uint4(0, 0, 0, 0);
+    w1[s] = lane + 32 < L / 8 ? __ldcs(wr + 32 + lane) : make_uint4(0, 0, 0, 0);
+  }
+  pdl_entry();
+  for (int i = tid; i < M * L; i += WARPS * 32) {
+    const int m = i / L, j = i - m * L;
+    const float x = __bfloat162float(down[(size_t)m * YS + j]) / S;
+    xs[m][j] = __float2bfloat16(x / (1.f + __expf(-x)));
+  }
+  __syncthreads();
+#pragma unroll 1
+  for (int m = 0; m < M; ++m) {
+    const uint4 x0 = lane < L / 8 ? reinterpret_cast<const uint4*>(xs[m])[lane] : make_uint4(0, 0, 0, 0);
+    const uint4 x1 = lane + 32 < L / 8 ? reinterpret_cast<const uint4*>(xs[m])[32 + lane] : make_uint4(0, 0, 0, 0);
+    const bf16* xe0 = reinterpret_cast<const bf16*>(&x0);
+    const bf16* xe1 = reinterpret_cast<const bf16*>(&x1);
+    float acc = 0.f;
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+      const bf16* we0 = reinterpret_cast<const bf16*>(&w0[s]);
+      const bf16* we1 = reinterpret_cast<const bf16*>(&w1[s]);
+      float p = 0.f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we0[j]), __bfloat162float(xe0[j]), p);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we1[j]), __bfloat162float(xe1[j]), p);
+      p = warp_sum(p);
+      const float logit = __bfloat162float(__float2bfloat16(p));
+      acc += __bfloat162float(normed[(size_t)m * S * H + s * H + h]) / (1.f + __expf(-logit));
+    }
+    if (lane == 0) out[(size_t)m * H + h] = __float2bfloat16(acc / S);
+  }
+}
+"#;
+
 const GEMV: &str = r#"
 namespace @NS@ {
 constexpr int N = @N@, K = @K@, WARPS = @WARPS@, RPW = @RPW@;
@@ -2772,8 +2915,8 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 }
 "#;
 
-/// The width-M BF16 decode GEMV (kernel-codegen "Width variants are generated from the M = 1
-/// source"): `GEMV` with M activation rows. Each lane loads a 16-byte weight chunk once and runs one
+/// The width-M BF16 decode GEMV (kernel-codegen "Width variants are separate entries beside an
+/// unchanged M = 1 kernel"): `GEMV` with M activation rows. Each lane loads a 16-byte weight chunk once and runs one
 /// multiply-add chain per (row, activation row) against it; chain (r, m) sees the same chunks in
 /// the same order, the same products and the same `warp_sum` as an M = 1 launch on row m, so row
 /// m's outputs have the M = 1 bits whatever the other rows hold (design D2).
@@ -3296,6 +3439,23 @@ fn hc_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, e
     }
 }
 
+/// The token stride of the width HyperConnection kernels' down output (`HC_DOWN_ROWS`): the N of
+/// `hc_down_inject`, or of the plan's widest down kernel when it has none.
+pub fn hc_down_stride(p: &Plan) -> u32 {
+    p.gemv.iter().find(|g| g.linear == "hc_down_inject").map(|g| g.n)
+        .unwrap_or_else(|| p.gemv.iter().filter(|g| g.hc.as_ref().is_some_and(|h| h.kind == "down")).map(|g| g.n).max().unwrap_or(0))
+}
+
+/// The source of the width-M HyperConnection kernel `g` (`gemv_hc_*_m<M>`).
+fn hc_width_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, eps: f64, ys: u32) -> String {
+    let common = [("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("H", hc.hidden.to_string()), ("S", hc.streams.to_string()),
+        ("L", hc.lowrank.to_string()), ("WARPS", g.warps_per_block.to_string()), ("M", g.rows.to_string()), ("YS", ys.to_string())];
+    match hc.kind {
+        "down" => fill(HC_DOWN_ROWS, &[common.as_slice(), &[("N", g.n.to_string()), ("EPS", format!("{eps:e}f"))]].concat()),
+        _ => fill(HC_UP_ROWS, &common),
+    }
+}
+
 fn hc_entry(entry: String, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv) -> KernelEntry {
     let args = if hc.kind == "down" { HC_DOWN_ARGS.to_vec() } else { HC_UP_ARGS.to_vec() };
     KernelEntry { entry, file: "model.cu".into(), grid: hc.grid, block: g.warps_per_block * 32, dyn_smem: 0, status: "generated", args }
@@ -3369,9 +3529,10 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
         let Some(m1) = kernels.iter().find(|k| k.entry == base && k.status == "generated").map(|k| k.args.clone()) else { continue };
         // The M = 1 kernel's arguments say whether it runs the GDN conv epilogue.
         let conv = p.gdn.as_ref().filter(|_| g.mxfp8 && m1 == GDN_IN_PROJ_ARGS);
-        let args = if g.mxfp8 && (m1 == MX8_ARGS || m1 == GDN_IN_PROJ_ARGS) || g.bf12 && m1 == BF12_ARGS {
+        let hc = g.hc.as_ref().filter(|h| m1 == if h.kind == "down" { HC_DOWN_ARGS.to_vec() } else { HC_UP_ARGS.to_vec() });
+        let args = if g.mxfp8 && (m1 == MX8_ARGS || m1 == GDN_IN_PROJ_ARGS) || g.bf12 && m1 == BF12_ARGS || hc.is_some() {
             m1.clone()
-        } else if !g.mxfp8 && !g.bf12 && m1 == ["W", "x", "y"] {
+        } else if !g.mxfp8 && !g.bf12 && g.hc.is_none() && m1 == ["W", "x", "y"] {
             vec!["W", "x", "y"]
         } else {
             continue;
@@ -3380,7 +3541,10 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
         let fits = g.smem_bytes <= p.target.smem_per_block_optin;
         if fits {
             if g.mxfp8 && !std::mem::replace(&mut rows_helpers, true) { *src += MX8_ROWS_HELPERS; }
-            *src += &width_source(&entry, g, conv);
+            *src += &match hc {
+                Some(h) => hc_width_source(&entry, g, h, p.model.rms_eps, hc_down_stride(p)),
+                None => width_source(&entry, g, conv),
+            };
         }
         kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes,
             status: if fits { "generated" } else { "planned" }, args });

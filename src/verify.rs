@@ -3336,6 +3336,172 @@ impl Ctx<'_> {
     }
 }
 
+impl Ctx<'_> {
+    /// The width variants of the HyperConnection kernels (design D2). Each token gets its own
+    /// state, block output and injection logits (down) or down outputs and normalized streams
+    /// (up). Every token's outputs, the combined state and normalized streams included, must have
+    /// the bits of the M = 1 kernel run on that token alone, with distinct tokens and with every
+    /// token equal to token 0, the down kernels with and without a pending combine; and be within
+    /// tolerance of the f64 `GatedResidual` reference. With `--bench`, each is timed over rotated
+    /// weight copies beside the M = 1 kernel's GB/s from this run.
+    fn hc_widths(&mut self) -> Result<()> {
+        use crate::hc::{bf2f as hbf, f2bf, Operands};
+        let s = self.e.stream().clone();
+        let eps = self.p.model.rms_eps;
+        let ys = crate::codegen::hc_down_stride(self.p) as usize;
+        let null = 0u64;
+        for wp in self.p.gemv_widths.clone() {
+            let Some(hc) = wp.hc.clone() else { continue };
+            let base = format!("gemv_{}", wp.linear);
+            let entry = format!("{base}_m{}", wp.rows);
+            let (Some((k1, f1)), Some((k, f))) = (kernel(self.g, self.e, &base), kernel(self.g, self.e, &entry)) else { continue };
+            let (sn, h, l, inj) = (hc.streams as usize, hc.hidden as usize, hc.lowrank as usize, hc.inject as usize);
+            let (r, n, m) = (sn * h, wp.n as usize, wp.rows as usize);
+            let mut rng = crate::fp4::Rng(self.rng.next_u64() | 1);
+            let ops = Operands::random(sn, h, l, inj, &mut rng)?;
+            let mut tokens = vec![ops.clone()];
+            for _ in 1..m {
+                let x = Operands::random(sn, h, l, inj, &mut rng)?;
+                let mut o = ops.clone();
+                (o.state, o.block, o.injection) = (x.state, x.block, x.injection);
+                tokens.push(o);
+            }
+            let to_f64 = |v: &[u16]| v.iter().map(|&x| hbf(x)).collect::<Vec<f64>>();
+            // Lays each token's `part` out at `stride` in one buffer of `m` tokens.
+            let strided = |part: &dyn Fn(&Operands) -> Vec<u16>, toks: &[Operands], stride: usize| -> Vec<u16> {
+                let mut v = vec![0u16; toks.len() * stride];
+                for (t, o) in toks.iter().enumerate() {
+                    let x = part(o);
+                    v[t * stride..t * stride + x.len()].copy_from_slice(&x);
+                }
+                v
+            };
+            let mut err = 0f64;
+            let mut bad: Vec<String> = vec![];
+            if hc.kind == "down" {
+                let (dwd, dnw) = (s.memcpy_stod(&ops.w_down)?, s.memcpy_stod(&ops.norm)?);
+                let dwi = s.memcpy_stod(&if inj > 0 { ops.w_inject.clone() } else { vec![0u16; 8] })?;
+                // One launch of `f` on `toks` (one token for the M = 1 kernel): y at `stride` per
+                // token, then the combined state and the normalized streams.
+                let launch = |f: &CudaFunction, k: &KernelEntry, toks: &[Operands], stride: usize, combine: bool| -> Result<[Vec<u16>; 3]> {
+                    let t = toks.len();
+                    let st = s.memcpy_stod(&toks.iter().flat_map(|o| o.state.clone()).collect::<Vec<u16>>())?;
+                    let blk = s.memcpy_stod(&toks.iter().flat_map(|o| o.block.clone()).collect::<Vec<u16>>())?;
+                    let ij = s.memcpy_stod(&strided(&|o: &Operands| o.injection.clone(), toks, stride.max(sn)))?;
+                    let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(t * r)?, s.alloc_zeros::<u16>(t * r)?, s.alloc_zeros::<u16>(t * stride)?);
+                    unsafe {
+                        let mut b = s.launch_builder(f);
+                        b.arg(&dwd).arg(&dwi).arg(&st);
+                        if combine { b.arg(&blk); } else { b.arg(&null); }
+                        b.arg(&ij).arg(&dnw).arg(&mut so).arg(&mut no).arg(&mut y);
+                        b.launch(cfg(k.grid, k.block, k.dyn_smem))?;
+                    }
+                    Ok([s.memcpy_dtov(&y)?, s.memcpy_dtov(&so)?, s.memcpy_dtov(&no)?])
+                };
+                for combine in [true, false] {
+                    let one: Vec<[Vec<u16>; 3]> = tokens.iter().map(|o| launch(f1, k1, std::slice::from_ref(o), n, combine)).collect::<Result<_>>()?;
+                    let same = vec![tokens[0].clone(); m];
+                    for (label, toks, want) in [("distinct", &tokens, (0..m).collect::<Vec<_>>()), ("equal", &same, vec![0; m])] {
+                        let got = launch(f, k, toks, ys, combine)?;
+                        let rows: Vec<usize> = (0..m).filter(|&t| {
+                            let w = &one[want[t]];
+                            got[0][t * ys..t * ys + n] != w[0][..] || got[1][t * r..(t + 1) * r] != w[1][..] || got[2][t * r..(t + 1) * r] != w[2][..]
+                        }).collect();
+                        if !rows.is_empty() {
+                            bad.push(format!("TOKENS {rows:?} DIFFER FROM M = 1 ({label} tokens, combine {combine})"));
+                        }
+                        if label == "distinct" {
+                            for (t, o) in tokens.iter().enumerate() {
+                                let d = o.down(combine, eps);
+                                err = err.max(max_err(&to_f32(&got[0][t * ys..t * ys + n]), &d.y));
+                                err = err.max(max_err(&to_f32(&got[1][t * r..(t + 1) * r]), &d.state_out));
+                                err = err.max(max_err(&to_f32(&got[2][t * r..(t + 1) * r]), &d.normalized));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let dwu = s.memcpy_stod(&ops.w_up)?;
+                let inputs = |o: &Operands| -> (Vec<u16>, Vec<u16>) {
+                    let d = o.down(true, eps);
+                    (d.y.iter().map(|&v| f2bf(v)).collect(), d.normalized.iter().map(|&v| f2bf(v)).collect())
+                };
+                let ins: Vec<(Vec<u16>, Vec<u16>)> = tokens.iter().map(inputs).collect();
+                let launch = |f: &CudaFunction, k: &KernelEntry, ins: &[&(Vec<u16>, Vec<u16>)], stride: usize| -> Result<Vec<u16>> {
+                    let mut down = vec![0u16; ins.len() * stride];
+                    for (t, (d, _)) in ins.iter().enumerate() { down[t * stride..t * stride + d.len()].copy_from_slice(d); }
+                    let dd = s.memcpy_stod(&down)?;
+                    let dn = s.memcpy_stod(&ins.iter().flat_map(|(_, nm)| nm.clone()).collect::<Vec<u16>>())?;
+                    let mut out = s.alloc_zeros::<u16>(ins.len() * h)?;
+                    unsafe { s.launch_builder(f).arg(&dwu).arg(&dd).arg(&dn).arg(&mut out).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                    Ok(s.memcpy_dtov(&out)?)
+                };
+                let one: Vec<Vec<u16>> = ins.iter().map(|i| launch(f1, k1, &[i], i.0.len())).collect::<Result<_>>()?;
+                let distinct: Vec<&(Vec<u16>, Vec<u16>)> = ins.iter().collect();
+                let same = vec![&ins[0]; m];
+                for (label, xs, want) in [("distinct", &distinct, (0..m).collect::<Vec<_>>()), ("equal", &same, vec![0; m])] {
+                    let got = launch(f, k, xs, ys)?;
+                    let rows: Vec<usize> = (0..m).filter(|&t| got[t * h..(t + 1) * h] != one[want[t]][..]).collect();
+                    if !rows.is_empty() {
+                        bad.push(format!("TOKENS {rows:?} DIFFER FROM M = 1 ({label} tokens)"));
+                    }
+                    if label == "distinct" {
+                        for (t, (d, nm)) in ins.iter().enumerate() {
+                            err = err.max(max_err(&to_f32(&got[t * h..(t + 1) * h]), &ops.up(&to_f64(d), &to_f64(nm))));
+                        }
+                    }
+                }
+            }
+            let mut case = format!("M {m}, {} {n} x {}, {sn} streams, token stride {ys}, ", hc.kind, wp.k);
+            case += &if bad.is_empty() {
+                format!("every token has the M = 1 bits (distinct tokens and all tokens equal{})", if hc.kind == "down" { ", with and without combine" } else { "" })
+            } else { bad.join("; ") };
+            let bytes = n * wp.k as usize * 2;
+            let us = if self.o.bench {
+                // As `hc_time`: zero weights over rotated copies, activations fixed.
+                let t = if hc.kind == "down" {
+                    let wb = n * r;
+                    let copies = self.hc_copies(wb * 2);
+                    let w = s.alloc_zeros::<u16>(copies * wb)?;
+                    let (st, blk, ij) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * h)?, s.alloc_zeros::<u16>(m * ys)?);
+                    let nw = s.alloc_zeros::<f32>(r)?;
+                    let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * ys)?);
+                    time_us(&s, 30.max(copies as u32), |i| {
+                        let c = i as usize % copies;
+                        let wd = w.slice(c * wb..c * wb + l * r);
+                        let wi = if n > l { w.slice(c * wb + l * r..(c + 1) * wb) } else { w.slice(c * wb..c * wb + 8) };
+                        unsafe {
+                            s.launch_builder(f).arg(&wd).arg(&wi).arg(&st).arg(&blk).arg(&ij).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
+                                .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                        };
+                        Ok(())
+                    })?
+                } else {
+                    let wb = r * l;
+                    let copies = self.hc_copies(wb * 2);
+                    let w = s.alloc_zeros::<u16>(copies * wb)?;
+                    let (d, nm) = (s.alloc_zeros::<u16>(m * ys)?, s.alloc_zeros::<u16>(m * r)?);
+                    let mut out = s.alloc_zeros::<u16>(m * h)?;
+                    time_us(&s, 30.max(copies as u32), |i| {
+                        let c = i as usize % copies;
+                        let wu = w.slice(c * wb..(c + 1) * wb);
+                        unsafe { s.launch_builder(f).arg(&wu).arg(&d).arg(&nm).arg(&mut out).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                        Ok(())
+                    })?
+                };
+                let gbs = bytes as f64 / (t * 1e3);
+                case += &match self.rows.gbs(&base) {
+                    Some(one) => format!(", {gbs:.0} GB/s = {:.1}% of {base}'s {one:.0} GB/s in this run", 100.0 * gbs / one),
+                    None => format!(", {gbs:.0} GB/s ({base} untimed)"),
+                };
+                Some(t)
+            } else { None };
+            self.push(&entry, case, if bad.is_empty() { err } else { f64::INFINITY }, us, bytes as f64);
+        }
+        Ok(())
+    }
+}
+
 /// Expected rows of a width check: each row's output and, with the GDN conv, the state it left.
 type RowsAndStates = (Vec<Vec<u16>>, Vec<Vec<u16>>);
 
@@ -3375,6 +3541,10 @@ impl Ctx<'_> {
             let widths: Vec<crate::plan::GemvPlan> = self.p.gemv_widths.iter()
                 .filter(|g| g.linear == lin && kernel(self.g, self.e, &format!("{base}_m{}", g.rows)).is_some()).cloned().collect();
             let Some(m1) = self.p.gemv.iter().find(|g| g.linear == lin).cloned() else { continue };
+            // The HyperConnection kernels have inputs of their own (`hc_widths`).
+            if m1.hc.is_some() {
+                continue;
+            }
             let Some((k1, f1)) = kernel(self.g, self.e, &base) else { continue };
             if widths.is_empty() {
                 continue;
@@ -3737,6 +3907,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.temperature_sampler().context("temperature sampler")?;
     c.gemvs().context("gemv")?;
     c.width_gemvs().context("gemv width variants")?;
+    c.hc_widths().context("HyperConnection width variants")?;
     c.gdn_recurrence().context("gdn recurrence")?;
     c.qsa_indexer().context("qsa indexer")?;
     c.qsa_attention().context("qsa sparse attention")?;

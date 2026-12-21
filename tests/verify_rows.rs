@@ -76,7 +76,8 @@ fn every_config_plans_and_generates_at_every_width() {
             let src = codegen::kernel_body(&g.files[0].1, &k.entry);
             assert!(src.is_some(), "{config}: {} has no source", k.entry);
             let ns = g.files[0].1.split(&format!("namespace {}_ns {{\n", k.entry)).nth(1).unwrap_or_else(|| panic!("{config}: {} has no namespace", k.entry));
-            assert!(ns.split('}').next().unwrap().contains(&format!(", M = {m};")), "{config}: {}", k.entry);
+            let consts = ns.split('}').next().unwrap();
+            assert!(consts.contains(&format!(", M = {m};")) || consts.contains(&format!(", M = {m},")), "{config}: {}", k.entry);
             assert!((2..=8).contains(&m), "{}", k.entry);
         }
         assert!(seen > 0, "{config}: no width variant generated");
@@ -108,7 +109,10 @@ fn a_width_variant_reads_its_m1_bytes_and_stages_m_rows() {
     for w in &p.gemv_widths {
         let g = one(&p, &w.linear);
         assert_eq!((w.n, w.k, w.est_us, w.mxfp8), (g.n, g.k, g.est_us, g.mxfp8), "{} at {}", w.linear, w.rows);
-        assert_eq!(w.smem_bytes, w.rows * w.k * 2, "{} at {}", w.linear, w.rows);
+        // A GEMV stages M activation rows; a HyperConnection kernel keeps its M = 1 launch, its
+        // per-token scratch static.
+        let staged = if w.hc.is_some() { (g.smem_bytes, g.grid, g.warps_per_block) } else { (w.rows * w.k * 2, w.grid, w.warps_per_block) };
+        assert_eq!((w.smem_bytes, w.grid, w.warps_per_block), staged, "{} at {}", w.linear, w.rows);
     }
     // The largest Flash Next staging: K = 6,144 at width 8, under the 101,376 B per-block limit.
     assert_eq!(variant(&p, "gdn_out_proj", 8).smem_bytes, 98_304);
@@ -202,4 +206,21 @@ fn a_12_bit_lm_head_has_12_bit_width_variants() {
     }
     let plain = codegen::generate(&stored(&[]));
     assert_eq!(codegen::kernel_body(src, "gemv_lm_head"), codegen::kernel_body(&plain.files[0].1, "gemv_lm_head"));
+}
+
+/// The HyperConnection kernels get width variants with their M = 1 launch (design D2), and every
+/// width kernel uses `hc_down_inject`'s N as the token stride of the down output.
+#[test]
+fn flash_next_hyperconnection_kernels_have_width_variants() {
+    let p = widths(FLASH_NEXT, &[5]).unwrap();
+    let g = codegen::generate(&p);
+    let src = &g.files[0].1;
+    for (m1, kind) in [("hc_down_inject", "down"), ("hc_down_final", "down"), ("hc_up", "up")] {
+        let w = variant(&p, m1, 5);
+        assert_eq!((w.hc.as_ref().unwrap().kind, w.grid), (kind, one(&p, m1).grid), "{m1}");
+        let (a, b) = (g.kernels.iter().find(|k| k.entry == format!("gemv_{m1}")).unwrap(), g.kernels.iter().find(|k| k.entry == format!("gemv_{m1}_m5")).unwrap());
+        assert_eq!((b.status, &b.args, b.grid, b.block, b.dyn_smem), ("generated", &a.args, a.grid, a.block, a.dyn_smem), "{m1}");
+        let ns = src.split(&format!("namespace gemv_{m1}_m5_ns {{\n")).nth(1).unwrap();
+        assert!(ns.split('}').next().unwrap().contains(", M = 5, YS = 324;"), "{m1}");
+    }
 }

@@ -577,8 +577,13 @@ pub const WIDTH_ACCUMULATORS: u32 = 16;
 /// `WIDTH_ACCUMULATORS` accumulators (MXFP8 keeps one row per warp), and all `rows` activation
 /// rows staged in shared memory. `None` for any other GEMV class.
 pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target) -> Option<GemvPlan> {
-    if g.fp4.is_some() || g.hc.is_some() || g.rows != 1 {
+    if g.fp4.is_some() || g.rows != 1 {
         return None;
+    }
+    // The HyperConnection kernels keep their M = 1 launch: one CTA per down row or one warp per up
+    // output, M tokens each, their static shared memory per token (design D2).
+    if g.hc.is_some() {
+        return Some(GemvPlan { rows, ..g.clone() });
     }
     let rows_per_warp = if g.mxfp8 { 1 } else {
         let target_blocks = 4 * t.sm_count;
