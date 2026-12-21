@@ -469,6 +469,74 @@ pub fn plan_moe_router_width(r: &MoeRouterPlan, rows: u32, t: &Target, notes: &m
     Some(MoeRouterWidth { rows, u_max, ctas: r.ctas, smem_bytes: dynamic, static_smem_bytes: stat, groups_len: 1 + u_max * (1 + rows) })
 }
 
+/// A width-M F9 layer (`moe_mixed_gate_up_m<M>`, `moe_mixed_down_m<M>`, design D5) on the
+/// router's distinct-expert groups: a fixed grid for U_max groups whose warps past the launch's U
+/// exit, each live group's expert read once for every row that selected it, with the M = 1 layer's
+/// K splits so each (row, slot) product keeps its M = 1 bits.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MoeMixedWidth {
+    pub rows: u32,
+    /// The largest distinct-expert count of `rows` rows: min(rows x top-k, experts).
+    pub u_max: u32,
+    /// Gate/up: splits x u_max x inter/64 routed warps, then the M = 1 layer's shared CTAs.
+    pub gu_routed_ctas: u32,
+    pub gu_shared_ctas: u32,
+    /// Down: splits x u_max x hidden/64 routed warps, then hidden/8 shared CTAs.
+    pub dn_routed_ctas: u32,
+    pub dn_shared_ctas: u32,
+    /// Every row's x (2 x rows x hidden) and every row's shared activation (2 x rows x inter),
+    /// staged by the shared CTAs.
+    pub gu_smem_bytes: u32,
+    pub dn_smem_bytes: u32,
+    /// f32 gate/up partials per (row, slot) (`rows x topk x splits x 2 inter`, 0 with one split)
+    /// and a u32 counter per (group, tile pair) (`u_max x inter/64`, 0 with one split).
+    pub gu_workspace_bytes: u64,
+    pub gu_counter_bytes: u64,
+    /// Down partials: f32 per (row, slot) (`rows x topk x splits x hidden`), then each row's shared
+    /// rows as f64 (`rows x hidden`); u32 counters (`hidden/64`).
+    pub dn_workspace_bytes: u64,
+    pub dn_counter_bytes: u64,
+    /// Weight and scale bytes one distinct routed expert adds (gate/up and down, NVFP4), and the
+    /// shared expert's (MXFP8, read once for every row).
+    pub expert_bytes: u64,
+    pub shared_bytes: u64,
+}
+
+/// The width-`rw.rows` F9 layer of `l` on router width `rw`, or `None` with a note when the staged
+/// rows don't fit a block's shared memory. `l` must be a `MixedFused` layer.
+pub fn plan_moe_mixed_width(l: &MoeLayerPlan, rw: &MoeRouterWidth, t: &Target, notes: &mut Vec<String>) -> Option<MoeMixedWidth> {
+    let f = l.mixed.as_ref()?;
+    let (rows, u_max, h, i, k) = (rw.rows, rw.u_max, l.hidden, l.inter, l.topk);
+    let (gu_smem_bytes, dn_smem_bytes) = (2 * rows * h, 2 * rows * i);
+    if gu_smem_bytes.max(dn_smem_bytes) > t.smem_per_block_optin {
+        notes.push(format!("moe_mixed_gate_up_m{rows} and moe_mixed_down_m{rows} stage {} B of rows, above the {} B per-block limit; they are not planned",
+            gu_smem_bytes.max(dn_smem_bytes), t.smem_per_block_optin));
+        return None;
+    }
+    let (pairs, h_tiles) = (i / FP4_TILE_N, h / FP4_TILE_N);
+    let (r, u, k64, h64, i64) = (u64::from(rows), u64::from(u_max), u64::from(k), u64::from(h), u64::from(i));
+    let (gu_workspace_bytes, gu_counter_bytes) = if f.gu_splits > 1 {
+        (r * k64 * u64::from(f.gu_splits) * 2 * i64 * 4, u * u64::from(pairs) * 4)
+    } else {
+        (0, 0)
+    };
+    // NVFP4: half a byte per weight plus one scale byte per 16; MXFP8: a byte per weight plus one per 32.
+    let w = 3 * h64 * i64;
+    Some(MoeMixedWidth {
+        rows, u_max,
+        gu_routed_ctas: (f.gu_splits * u_max * pairs).div_ceil(FP4_WARPS),
+        gu_shared_ctas: f.gu_shared_ctas,
+        dn_routed_ctas: (f.dn_splits * u_max * h_tiles).div_ceil(FP4_WARPS),
+        dn_shared_ctas: f.dn_shared_ctas,
+        gu_smem_bytes, dn_smem_bytes,
+        gu_workspace_bytes, gu_counter_bytes,
+        dn_workspace_bytes: r * k64 * u64::from(f.dn_splits) * h64 * 4 + r * h64 * 8,
+        dn_counter_bytes: u64::from(h_tiles) * 4,
+        expert_bytes: w / 2 + w / 16,
+        shared_bytes: w + w / 32,
+    })
+}
+
 /// The router plan of an MoE model whose router is a BF16 linear the kernel covers: hidden a
 /// multiple of 8 (16-byte loads), at most 1,024 experts and top-k at most 32, and its shared
 /// memory (`moe_router_smem`) within `t`'s per-block limits; a router that doesn't fit gets a note
@@ -582,6 +650,10 @@ pub struct Plan {
     /// The width variants of `moe_router`, in width order; absent when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moe_router_widths: Vec<MoeRouterWidth>,
+    /// The width variants of an F9 MoE layer, one per router width, in width order; absent when
+    /// there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moe_mixed_widths: Vec<MoeMixedWidth>,
     pub notes: Vec<String>,
 }
 
@@ -1578,6 +1650,8 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let moe_router_widths: Vec<MoeRouterWidth> = moe_router.as_ref()
         .map(|r| verify_rows.iter().filter_map(|&rows| plan_moe_router_width(r, rows, t, &mut notes)).collect()).unwrap_or_default();
     let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref(), t, &mut notes);
+    let moe_mixed_widths: Vec<MoeMixedWidth> = moe_layer.as_ref().filter(|l| l.path == MoePath::MixedFused)
+        .map(|l| moe_router_widths.iter().filter_map(|w| plan_moe_mixed_width(l, w, t, &mut notes)).collect()).unwrap_or_default();
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
     if gdn.is_some() {
         // The conv1d runs in the epilogue of the fused input projection, and the gated RMSNorm at
@@ -1671,6 +1745,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         verify_rows,
         gemv_widths,
         moe_router_widths,
+        moe_mixed_widths,
         notes,
     })
 }

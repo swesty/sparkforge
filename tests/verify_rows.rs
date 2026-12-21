@@ -75,7 +75,9 @@ fn every_config_plans_and_generates_at_every_width() {
             seen += 1;
             let src = codegen::kernel_body(&g.files[0].1, &k.entry);
             assert!(src.is_some(), "{config}: {} has no source", k.entry);
-            let ns = g.files[0].1.split(&format!("namespace {}_ns {{\n", k.entry)).nth(1).unwrap_or_else(|| panic!("{config}: {} has no namespace", k.entry));
+            // The two F9 kernels of a width share one namespace.
+            let name = if k.entry.starts_with("moe_mixed_") { format!("moe_mixed_m{m}") } else { k.entry.clone() };
+            let ns = g.files[0].1.split(&format!("namespace {name}_ns {{\n")).nth(1).unwrap_or_else(|| panic!("{config}: {} has no namespace", k.entry));
             let consts = ns.split('}').next().unwrap();
             assert!(consts.contains(&format!(", M = {m};")) || consts.contains(&format!(", M = {m},")), "{config}: {}", k.entry);
             assert!((2..=8).contains(&m), "{}", k.entry);
@@ -245,4 +247,38 @@ fn flash_next_router_has_width_variants_with_u_max() {
     }
     // No widths, no width router.
     assert!(widths(FLASH_NEXT, &[]).unwrap().moe_router_widths.is_empty());
+}
+
+/// The width F9 layer (design D5): a fixed grid for U_max groups (50 at M = 5, 80 at M = 8) with
+/// the M = 1 layer's K splits, every row's x and shared activation staged, the router's `groups`
+/// in place of `ids`, and the M = 1 namespace under its own name.
+#[test]
+fn flash_next_mixed_moe_has_width_variants_on_the_u_max_grid() {
+    let p = widths(FLASH_NEXT, &[5, 8]).unwrap();
+    let l = p.moe_layer.as_ref().unwrap();
+    let f = l.mixed.as_ref().unwrap();
+    let w: Vec<(u32, u32)> = p.moe_mixed_widths.iter().map(|w| (w.rows, w.u_max)).collect();
+    assert_eq!(w, vec![(5, 50), (8, 80)]);
+    let g = codegen::generate(&p);
+    let src = &g.files[0].1;
+    for w in &p.moe_mixed_widths {
+        let (pairs, tiles) = (l.inter / 64, l.hidden / 64);
+        assert_eq!(w.gu_routed_ctas, (f.gu_splits * w.u_max * pairs).div_ceil(8));
+        assert_eq!(w.dn_routed_ctas, (f.dn_splits * w.u_max * tiles).div_ceil(8));
+        // One distinct expert: gate/up and down in NVFP4 (4.5 bits a weight).
+        assert_eq!(w.expert_bytes, 3 * u64::from(l.hidden * l.inter) * 9 / 16);
+        for (kind, grid, smem, args) in [
+            ("gate_up", w.gu_routed_ctas + f.gu_shared_ctas, 2 * w.rows * l.hidden, codegen::MOE_MIXED_ROWS_GATE_UP_ARGS),
+            ("down", w.dn_routed_ctas + f.dn_shared_ctas, 2 * w.rows * l.inter, codegen::MOE_MIXED_ROWS_DOWN_ARGS),
+        ] {
+            let e = format!("moe_mixed_{kind}_m{}", w.rows);
+            let k = g.kernels.iter().find(|k| k.entry == e).unwrap_or_else(|| panic!("{e} missing"));
+            assert_eq!((k.status, k.grid, k.block, k.dyn_smem), ("generated", [grid, 1, 1], 256, smem), "{e}");
+            assert_eq!(k.args, args.to_vec(), "{e}");
+            assert!(src.contains(&format!("\n{e}(const uint4* __restrict__ W")), "{e} has no definition");
+        }
+        let ns = src.split(&format!("namespace moe_mixed_m{}_ns {{\n", w.rows)).nth(1).unwrap();
+        assert!(ns.contains(&format!("THREADS = WARPS * 32, M = {}, UMAX = {};", w.rows, w.u_max)) && ns.contains(&format!("GU_SPLITS = {}", f.gu_splits)));
+    }
+    assert!(widths(FLASH_NEXT, &[]).unwrap().moe_mixed_widths.is_empty());
 }

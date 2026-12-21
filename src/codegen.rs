@@ -3794,17 +3794,401 @@ fn moe_layer_kernels(l: &crate::plan::MoeLayerPlan, experts: u32, src: &mut Stri
         }
         crate::plan::MoePath::MixedFused => {
             let f = l.mixed.as_ref().expect("a MixedFused layer carries its F9 geometry");
-            *src += &fill(MOE_MIXED, &[("H", h.to_string()), ("I", i.to_string()), ("TOPK", k.to_string()), ("E", experts.to_string()),
-                ("GU_SPLITS", f.gu_splits.to_string()), ("GU_KTPS", f.gu_kt_per_split.to_string()), ("GU_RCTAS", f.gu_routed_ctas.to_string()),
-                ("GU_U", MOE_MIXED_GU_UNROLL.min(f.gu_kt_per_split).to_string()),
-                ("DN_SPLITS", f.dn_splits.to_string()), ("DN_KTPS", f.dn_kt_per_split.to_string()), ("DN_RCTAS", f.dn_routed_ctas.to_string()),
-                ("DN_U", FP4_UNROLL.min(f.dn_kt_per_split).to_string())]);
+            *src += &fill(MOE_MIXED, &moe_mixed_fills(l, experts));
             let block = crate::plan::FP4_WARPS * 32;
             kernels.push(KernelEntry { entry: "moe_mixed_gate_up".into(), file: "model.cu".into(), grid: [f.gu_routed_ctas + f.gu_shared_ctas, 1, 1], block,
                 dyn_smem: h * 2, status: "generated", args: MOE_MIXED_GATE_UP_ARGS.to_vec() });
             kernels.push(KernelEntry { entry: "moe_mixed_down".into(), file: "model.cu".into(), grid: [f.dn_routed_ctas + f.dn_shared_ctas, 1, 1], block,
                 dyn_smem: i * 2, status: "generated", args: MOE_MIXED_DOWN_ARGS.to_vec() });
         }
+    }
+}
+
+/// The width-M F9 kernels (`moe_mixed_gate_up_m<M>`, `moe_mixed_down_m<M>`, design D5), after the
+/// M = 1 F9 namespace renamed to `@NS@` with M and UMAX added (`moe_mixed_width_source`). They read
+/// the width router's `groups` in place of `ids`, and run the M = 1 kernels' chains per row.
+const MOE_MIXED_ROWS_KERNELS: &str = r#"// F9 gate/up, M decode rows (x [M][H]; act [M][TOPK + 1][I] with row m's slot s at act[m][s] and
+// its shared activation at act[m][TOPK]; sg [M]), on the groups of `moe_router_m<M>`: groups[0] = U,
+// then per group g its expert and each row's slot in it (-1 for a row that did not select it).
+// Routed warp u < GU_WUNITS: pair p = u % PAIRS, group g = u / PAIRS % UMAX, split
+// q = u / (PAIRS * UMAX). A warp of a group at or past U exits before reading weights. A live warp
+// streams gate tile p and up tile p + PAIRS of g's expert once over split q's K tiles, and each row
+// with a slot in g runs the M = 1 chain on them against its own x (the same tiles, K split and
+// order, tail zeros included), so act[m][s] has the bits M = 1 gives row m's slot s. Partials go
+// to partial[m][s][split][2I]; the last split of (g, p) reduces each of g's rows in split order and
+// resets its counter. Shared warp v: rows v and I + v against every row's x (`mx8_dot_rows`); warp
+// v = I writes sg[m] with M = 1's chain per row.
+extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
+@GU@(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
+     const int* __restrict__ groups, const bf16* __restrict__ x, const unsigned char* __restrict__ Ws,
+     const unsigned char* __restrict__ Ss, const bf16* __restrict__ g, bf16* __restrict__ act,
+     float* __restrict__ sg, float* __restrict__ partial, unsigned* __restrict__ count) {
+  using namespace @NS@;
+  constexpr int GU_WUNITS = GU_SPLITS * UMAX * PAIRS, GU_WRCTAS = (GU_WUNITS + WARPS - 1) / WARPS;
+  if (threadIdx.x == 0 && blockIdx.x >= GU_WRCTAS) {
+    const int v0 = (blockIdx.x - GU_WRCTAS) * WARPS, rows = min(WARPS, I - v0);
+    if (rows > 0) {
+      prefetch_l2(Ws + (size_t)v0 * H, (unsigned)(rows * H));
+      prefetch_l2(Ws + (size_t)(I + v0) * H, (unsigned)(rows * H));
+      prefetch_l2_if_aligned(Ss + (size_t)v0 * (H / 32), (unsigned)(rows * (H / 32)));
+      prefetch_l2_if_aligned(Ss + (size_t)(I + v0) * (H / 32), (unsigned)(rows * (H / 32)));
+    }
+  }
+  // As M = 1: wait for the router, then release before letting the down launch start.
+  pdl_wait();
+  if (threadIdx.x == 0) {
+    __threadfence();
+    pdl_launch_dependents();
+  }
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (blockIdx.x >= GU_WRCTAS) {
+    extern __shared__ uint4 xs[];  // M x H/8 vectors, row m from m * H/8
+    for (int c = threadIdx.x; c < M * (H / 8); c += THREADS) xs[c] = reinterpret_cast<const uint4*>(x)[c];
+    __syncthreads();
+    const int v = (blockIdx.x - GU_WRCTAS) * WARPS + warp;
+    if (v < I) {
+      const unsigned char* const w[2] = {Ws + (size_t)v * H, Ws + (size_t)(I + v) * H};
+      const unsigned char* const sr[2] = {Ss + (size_t)v * (H / 32), Ss + (size_t)(I + v) * (H / 32)};
+      double d[2][M];
+      mx8_dot_rows<2, M, H>(w, sr, xs, lane, d);
+      if (lane == 0) {
+#pragma unroll
+        for (int m = 0; m < M; ++m) act[((size_t)m * (TOPK + 1) + TOPK) * I + v] = silu_mul_bf16(d[0][m], d[1][m]);
+      }
+    } else if (v == I) {
+      for (int m = 0; m < M; ++m) {
+        float dot = 0.f;
+        for (int c = lane; c < H / 8; c += 32) {
+          float xf[8], gf[8];
+          unpack8(xs[m * (H / 8) + c], xf);
+          unpack8(reinterpret_cast<const uint4*>(g)[c], gf);
+#pragma unroll
+          for (int j = 0; j < 8; ++j) dot += xf[j] * gf[j];
+        }
+        dot = warp_sum(dot);
+        if (lane == 0) sg[m] = 1.f / (1.f + __expf(-dot));
+      }
+    }
+    return;
+  }
+  const int u = blockIdx.x * WARPS + warp;
+  if (u >= GU_WUNITS) return;
+  const int pair = u % PAIRS, grp = u / PAIRS % UMAX, split = u / (PAIRS * UMAX);
+  if (grp >= __ldg(groups)) return;  // past U: no weights read, no counter touched
+  const int* const gr = groups + 1 + grp * (1 + M);
+  int slot[M];
+#pragma unroll
+  for (int m = 0; m < M; ++m) slot[m] = __ldg(gr + 1 + m);
+  constexpr int NT = 2 * PAIRS, N = 2 * I;
+  const int e = __ldg(gr);
+  const uint4* wg = W + (size_t)e * GU_W + (size_t)pair * 32 + lane;
+  const uint4* wu = wg + (size_t)PAIRS * 32;
+  const unsigned* sfg = reinterpret_cast<const unsigned*>(SF + (size_t)e * GU_SF + pair * 64) + (lane & 15);
+  const unsigned* sfu = sfg + PAIRS * 16;
+  const int sbase = (lane >> 4) * 8 + ((lane & 15) >> 1);
+  const uint2* xr = reinterpret_cast<const uint2*>(x) + (lane & 1);  // row m from m * H/4
+  const float gsg = __ldg(gscale + (size_t)e * 3), gsu = __ldg(gscale + (size_t)e * 3 + 1);
+  const float gpg[4] = {gsg, gsg, gsg, gsg}, gpu[4] = {gsu, gsu, gsu, gsu};
+  float ag[M][4], au[M][4];
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int p = 0; p < 4; ++p) ag[m][p] = au[m][p] = 0.f;
+  const int kt0 = split * GU_KTPS;
+  constexpr bool TAIL = GU_SPLITS * GU_KTPS != GU_KT;
+  for (int i0 = 0; i0 < GU_KTPS; i0 += GU_U) {
+    uint4 vg[GU_U], vu[GU_U];
+    unsigned cg[GU_U], cu[GU_U];
+    bool in[GU_U];
+#pragma unroll
+    for (int i = 0; i < GU_U; ++i) {
+      const int kt = kt0 + i0 + i;
+      in[i] = (GU_KTPS % GU_U == 0 || i0 + i < GU_KTPS) && (!TAIL || kt < GU_KT);
+      if (in[i]) {
+        vg[i] = __ldcs(wg + (size_t)kt * NT * 32);
+        vu[i] = __ldcs(wu + (size_t)kt * NT * 32);
+        cg[i] = __ldg(sfg + (size_t)kt * (N / 4));
+        cu[i] = __ldg(sfu + (size_t)kt * (N / 4));
+      } else {
+        vg[i] = vu[i] = make_uint4(0u, 0u, 0u, 0u);
+        cg[i] = cu[i] = 0u;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < GU_U; ++i) {
+      const int kt = kt0 + i0 + i;
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        if (slot[m] < 0) continue;  // uniform across the warp
+        const uint2 x0 = in[i] ? __ldg(xr + (size_t)m * (H / 4) + kt * 4) : make_uint2(0u, 0u);
+        const uint2 x1 = in[i] ? __ldg(xr + (size_t)m * (H / 4) + kt * 4 + 2) : make_uint2(0u, 0u);
+        fp4_tile_fma(vg[i], x0, x1, cg[i], sbase, gpg, ag[m]);
+        fp4_tile_fma(vu[i], x0, x1, cu[i], sbase, gpu, au[m]);
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int p = 0; p < 4; ++p) { ag[m][p] += __shfl_xor_sync(0xffffffffu, ag[m][p], 1); au[m][p] += __shfl_xor_sync(0xffffffffu, au[m][p], 1); }
+  const int row0 = pair * 64 + (lane >> 1);
+  if (GU_SPLITS == 1) {
+    if (!(lane & 1)) {
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        if (slot[m] < 0) continue;
+        bf16* ar = act + ((size_t)m * (TOPK + 1) + slot[m]) * I;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) ar[row0 + 16 * p] = silu_mul_bf16(ag[m][p], au[m][p]);
+      }
+    }
+    return;
+  }
+  // Split-K with M = 1's release/acquire pattern, one counter per (group, pair).
+  if (!(lane & 1)) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      if (slot[m] < 0) continue;
+      float* part = partial + ((size_t)m * TOPK + slot[m]) * GU_SPLITS * N;
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        part[(size_t)split * N + row0 + 16 * p] = ag[m][p];
+        part[(size_t)split * N + I + row0 + 16 * p] = au[m][p];
+      }
+    }
+  }
+  __threadfence();
+  __syncwarp();
+  unsigned* cnt = count + grp * PAIRS + pair;
+  unsigned prev = 0;
+  if (lane == 0) {
+    __threadfence();
+    prev = atomicAdd(cnt, 1u);
+    __threadfence();
+  }
+  prev = __shfl_sync(0xffffffffu, prev, 0);
+  if (prev != GU_SPLITS - 1) return;
+  __syncwarp();
+  __threadfence();
+  for (int m = 0; m < M; ++m) {
+    if (slot[m] < 0) continue;
+    const float* part = partial + ((size_t)m * TOPK + slot[m]) * GU_SPLITS * N;
+    bf16* ar = act + ((size_t)m * (TOPK + 1) + slot[m]) * I;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = pair * 64 + lane + 32 * h;
+      float sgate = 0.f, sup = 0.f;
+#pragma unroll
+      for (int q = 0; q < GU_SPLITS; ++q) { sgate += __ldcg(part + (size_t)q * N + r); sup += __ldcg(part + (size_t)q * N + I + r); }
+      ar[r] = silu_mul_bf16(sgate, sup);
+    }
+  }
+  if (lane == 0) *cnt = 0u;
+}
+
+// F9 down with the combine, M decode rows (weights [M][TOPK], act as the gate/up variant writes
+// it, sg [M], out [M][H]): out[m][h] is M = 1's out[h] for row m. Routed warp u < DN_WUNITS: tile
+// nt = u % H_TILES, group g = u / H_TILES % UMAX, split q = u / (H_TILES * UMAX); a warp past U exits
+// without arriving. A live warp streams g's tile once and each row with a slot s in g runs M = 1's
+// chain against act[m][s], publishing partial[m][s][split][H]. Shared CTA c computes rows 8c ..
+// 8c + 7 for every row (`mx8_dot_rows`, every row's shared activation staged), then each row's f64
+// sums follow the routed partials (shared_rows[m][H]). A tile's counter takes U x DN_SPLITS routed
+// arrivals and its 8 shared ones; the last reduces every row in M = 1's order and resets it.
+extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
+@DN@(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
+     const int* __restrict__ groups, const float* __restrict__ weights, const bf16* __restrict__ act,
+     const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* __restrict__ sg,
+     bf16* __restrict__ out, float* __restrict__ partial, unsigned* __restrict__ count) {
+  using namespace @NS@;
+  constexpr int DN_WUNITS = DN_SPLITS * UMAX * H_TILES, DN_WRCTAS = (DN_WUNITS + WARPS - 1) / WARPS;
+  // M = 1's prefetch before the wait, with the group's expert in place of the slot's (-1 past U).
+  if (threadIdx.x < 32) {
+    const int lane0 = threadIdx.x;
+    if (blockIdx.x >= DN_WRCTAS) {
+      if (lane0 == 0) {
+        const int v0 = (blockIdx.x - DN_WRCTAS) * WARPS;
+        prefetch_l2(Ws + (size_t)v0 * I, (unsigned)(WARPS * I));
+        prefetch_l2_if_aligned(Ss + (size_t)v0 * (I / 32), (unsigned)(WARPS * (I / 32)));
+      }
+    } else if (DN_RUN_PREFETCH && blockIdx.x * WARPS < DN_WUNITS) {
+      const int u0 = blockIdx.x * WARPS, nt0 = u0 % H_TILES, grp = u0 / H_TILES % UMAX, split = u0 / (H_TILES * UMAX);
+      const int e = __ldcg(groups + 1 + grp * (1 + M));
+      if ((unsigned)e < (unsigned)E) {
+        for (int i = lane0; i < DN_KTPS && split * DN_KTPS + i < DN_KT; i += 32) {
+          const int kt = split * DN_KTPS + i;
+          prefetch_l2(W + (size_t)e * DN_W + ((size_t)kt * H_TILES + nt0) * 32, WARPS * 32 * 16);
+          prefetch_l2_if_aligned(SF + (size_t)e * DN_SF + (size_t)kt * H + nt0 * 64, WARPS * 64);
+        }
+      }
+    }
+  }
+  pdl_entry();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  double* const shared_rows = reinterpret_cast<double*>(partial + (size_t)M * TOPK * DN_SPLITS * H);  // H % 64 == 0: 8-byte aligned
+  int nt;
+  if (blockIdx.x >= DN_WRCTAS) {
+    extern __shared__ uint4 as[];  // M x I/8 vectors: row m's shared activation from m * I/8
+    for (int c = threadIdx.x; c < M * (I / 8); c += THREADS) {
+      const int m = c / (I / 8);
+      as[c] = reinterpret_cast<const uint4*>(act + ((size_t)m * (TOPK + 1) + TOPK) * I)[c - m * (I / 8)];
+    }
+    __syncthreads();
+    const int v = (blockIdx.x - DN_WRCTAS) * WARPS + warp;
+    const unsigned char* const w[1] = {Ws + (size_t)v * I};
+    const unsigned char* const sr[1] = {Ss + (size_t)v * (I / 32)};
+    double d[1][M];
+    mx8_dot_rows<1, M, I>(w, sr, as, lane, d);
+    if (lane == 0) {
+#pragma unroll
+      for (int m = 0; m < M; ++m) shared_rows[(size_t)m * H + v] = d[0][m];
+    }
+    __threadfence();
+    __syncthreads();
+    if (warp != 0) return;
+    nt = (blockIdx.x - DN_WRCTAS) * WARPS / 64;
+  } else {
+    const int u = blockIdx.x * WARPS + warp;
+    if (u >= DN_WUNITS) return;
+    nt = u % H_TILES;
+    const int grp = u / H_TILES % UMAX, split = u / (H_TILES * UMAX);
+    if (grp >= __ldg(groups)) return;  // past U: no weights read, no arrival
+    const int* const gr = groups + 1 + grp * (1 + M);
+    int slot[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) slot[m] = __ldg(gr + 1 + m);
+    const int e = __ldg(gr);
+    const uint4* w = W + (size_t)e * DN_W + (size_t)nt * 32 + lane;
+    const unsigned* sf = reinterpret_cast<const unsigned*>(SF + (size_t)e * DN_SF + nt * 64) + (lane & 15);
+    const int sbase = (lane >> 4) * 8 + ((lane & 15) >> 1);
+    const float gs = __ldg(gscale + (size_t)e * 3 + 2);
+    const float gp[4] = {gs, gs, gs, gs};
+    float acc[M][4];
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int p = 0; p < 4; ++p) acc[m][p] = 0.f;
+    const int kt0 = split * DN_KTPS;
+    constexpr bool TAIL = DN_SPLITS * DN_KTPS != DN_KT;
+    for (int i0 = 0; i0 < DN_KTPS; i0 += DN_U) {
+      uint4 wv[DN_U];
+      unsigned sc[DN_U];
+      bool in[DN_U];
+#pragma unroll
+      for (int i = 0; i < DN_U; ++i) {
+        const int kt = kt0 + i0 + i;
+        in[i] = (DN_KTPS % DN_U == 0 || i0 + i < DN_KTPS) && (!TAIL || kt < DN_KT);
+        if (in[i]) {
+          wv[i] = __ldcs(w + (size_t)kt * H_TILES * 32);
+          sc[i] = __ldg(sf + (size_t)kt * (H / 4));
+        } else {
+          wv[i] = make_uint4(0u, 0u, 0u, 0u);
+          sc[i] = 0u;
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < DN_U; ++i) {
+        const int kt = kt0 + i0 + i;
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+          if (slot[m] < 0) continue;  // uniform across the warp
+          const uint2* xr = reinterpret_cast<const uint2*>(act + ((size_t)m * (TOPK + 1) + slot[m]) * I) + (lane & 1);
+          const uint2 x0 = in[i] ? __ldg(xr + kt * 4) : make_uint2(0u, 0u);
+          const uint2 x1 = in[i] ? __ldg(xr + kt * 4 + 2) : make_uint2(0u, 0u);
+          fp4_tile_fma(wv[i], x0, x1, sc[i], sbase, gp, acc[m]);
+        }
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int p = 0; p < 4; ++p) acc[m][p] += __shfl_xor_sync(0xffffffffu, acc[m][p], 1);
+    if (!(lane & 1)) {
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        if (slot[m] < 0) continue;
+        float* part = partial + (((size_t)m * TOPK + slot[m]) * DN_SPLITS + split) * H;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) part[nt * 64 + (lane >> 1) + 16 * p] = acc[m][p];
+      }
+    }
+    __threadfence();
+    __syncwarp();
+  }
+  unsigned* cnt = count + nt;
+  unsigned prev = 0;
+  if (lane == 0) {
+    __threadfence();
+    prev = atomicAdd(cnt, 1u);
+    __threadfence();
+  }
+  prev = __shfl_sync(0xffffffffu, prev, 0);
+  const unsigned arrivals = (unsigned)__ldg(groups) * DN_SPLITS + 64 / WARPS;
+  if (prev != arrivals - 1) return;
+  __syncwarp();
+  __threadfence();
+  for (int m = 0; m < M; ++m) {
+    const float gate = __ldg(sg + m);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = nt * 64 + lane + 32 * h;
+      float total = 0.f;
+      for (int s = 0; s < TOPK; ++s) {
+        float y = 0.f;
+#pragma unroll
+        for (int q = 0; q < DN_SPLITS; ++q) y += __ldcg(partial + (((size_t)m * TOPK + s) * DN_SPLITS + q) * H + r);
+        total += __ldg(weights + m * TOPK + s) * y;
+      }
+      out[(size_t)m * H + r] = gate == 0.f ? __float2bfloat16(total)
+                                           : __double2bfloat16(fma((double)gate, __ldcg(shared_rows + (size_t)m * H + r), (double)total));
+    }
+  }
+  if (lane == 0) *cnt = 0u;
+}
+"#;
+
+/// Arguments of the width-M F9 kernels: M = 1's, with the router's `groups` in place of `ids`.
+pub const MOE_MIXED_ROWS_GATE_UP_ARGS: [&str; 12] = ["W", "SF", "gscale", "groups", "x", "Ws", "Ss", "g", "act", "sg", "partial", "count"];
+pub const MOE_MIXED_ROWS_DOWN_ARGS: [&str; 12] = ["W", "SF", "gscale", "groups", "weights", "act", "Ws", "Ss", "sg", "out", "partial", "count"];
+
+/// The F9 namespace of `l` filled as M = 1 fills it (`MOE_MIXED` up to its first kernel).
+fn moe_mixed_fills(l: &crate::plan::MoeLayerPlan, experts: u32) -> Vec<(&'static str, String)> {
+    let f = l.mixed.as_ref().expect("a MixedFused layer carries its F9 geometry");
+    vec![("H", l.hidden.to_string()), ("I", l.inter.to_string()), ("TOPK", l.topk.to_string()), ("E", experts.to_string()),
+        ("GU_SPLITS", f.gu_splits.to_string()), ("GU_KTPS", f.gu_kt_per_split.to_string()), ("GU_RCTAS", f.gu_routed_ctas.to_string()),
+        ("GU_U", MOE_MIXED_GU_UNROLL.min(f.gu_kt_per_split).to_string()),
+        ("DN_SPLITS", f.dn_splits.to_string()), ("DN_KTPS", f.dn_kt_per_split.to_string()), ("DN_RCTAS", f.dn_routed_ctas.to_string()),
+        ("DN_U", FP4_UNROLL.min(f.dn_kt_per_split).to_string())]
+}
+
+/// The source of the width-`w.rows` F9 kernels: M = 1's namespace under `moe_mixed_m<M>_ns` with M
+/// and UMAX added, then `MOE_MIXED_ROWS_KERNELS`. The source must already hold the FP4, MXFP8 and
+/// MXFP8-rows helpers.
+fn moe_mixed_width_source(l: &crate::plan::MoeLayerPlan, experts: u32, w: &crate::plan::MoeMixedWidth) -> String {
+    let split = MOE_MIXED.find("// F9 gate/up, one decode row").expect("MOE_MIXED has its gate/up comment");
+    let consts = "WARPS = 8, THREADS = WARPS * 32;";
+    assert_eq!(MOE_MIXED[..split].matches(consts).count(), 1, "MOE_MIXED declares THREADS once");
+    let ns = MOE_MIXED[..split].replacen("namespace moe_mixed_ns {", "namespace @NS@ {", 1)
+        .replacen(consts, "WARPS = 8, THREADS = WARPS * 32, M = @M@, UMAX = @UMAX@;", 1);
+    let mut kv = moe_mixed_fills(l, experts);
+    kv.extend([("NS", format!("moe_mixed_m{}_ns", w.rows)), ("GU", format!("moe_mixed_gate_up_m{}", w.rows)), ("DN", format!("moe_mixed_down_m{}", w.rows)),
+        ("M", w.rows.to_string()), ("UMAX", w.u_max.to_string())]);
+    fill(&(ns + MOE_MIXED_ROWS_KERNELS), &kv)
+}
+
+/// The width F9 kernels of `p` (`Plan::moe_mixed_widths`), appended when the M = 1 F9 kernels were
+/// generated.
+fn moe_mixed_width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let Some(l) = p.moe_layer.as_ref().filter(|l| l.path == crate::plan::MoePath::MixedFused) else { return };
+    if p.moe_mixed_widths.is_empty() || !kernels.iter().any(|k| k.entry == "moe_mixed_gate_up" && k.status == "generated") { return; }
+    if !src.contains("__device__ __forceinline__ void mx8_dot_rows(") { *src += MX8_ROWS_HELPERS; }
+    let experts = p.moe_router.as_ref().map_or(0, |r| r.experts);
+    let block = crate::plan::FP4_WARPS * 32;
+    for w in &p.moe_mixed_widths {
+        *src += &moe_mixed_width_source(l, experts, w);
+        kernels.push(KernelEntry { entry: format!("moe_mixed_gate_up_m{}", w.rows), file: "model.cu".into(), grid: [w.gu_routed_ctas + w.gu_shared_ctas, 1, 1],
+            block, dyn_smem: w.gu_smem_bytes, status: "generated", args: MOE_MIXED_ROWS_GATE_UP_ARGS.to_vec() });
+        kernels.push(KernelEntry { entry: format!("moe_mixed_down_m{}", w.rows), file: "model.cu".into(), grid: [w.dn_routed_ctas + w.dn_shared_ctas, 1, 1],
+            block, dyn_smem: w.dn_smem_bytes, status: "generated", args: MOE_MIXED_ROWS_DOWN_ARGS.to_vec() });
     }
 }
 
@@ -4077,6 +4461,7 @@ pub fn generate(p: &Plan) -> Generated {
         }
         width_kernels(p, &mut src, &mut kernels);
         router_width_kernels(p, &mut src, &mut kernels);
+        moe_mixed_width_kernels(p, &mut src, &mut kernels);
         let mut h = Sha256::new();
         // Nothing is generated, so the plan itself (formats, budget) is what distinguishes two
         // variants; key on it so their emitted artifacts never share a directory.
