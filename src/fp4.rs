@@ -256,15 +256,23 @@ pub fn bench_banks(experts: usize, slots: usize, bytes_one: usize, l2: usize) ->
 /// 1/6 rounded to f32: the block scale is amax x g x (1/6), not a division by 6.
 pub const INV6: f32 = 1.0 / 6.0;
 
+/// The global scale g of an `input_scale`: one correctly rounded f32 reciprocal (`__frcp_rn` on the
+/// device).
+pub fn global_scale(input_scale: f32) -> f32 {
+    1.0 / input_scale
+}
+
 /// The E2M1 code (4 bits) nearest `v`, ties to the even code, saturating to ±6. The sign bit is set
-/// when `v < 0`, so a negative value that rounds to zero is 0x8. NaN is not an input.
+/// only for a negative value whose magnitude code is nonzero, so zero is always 0x0: the device runs
+/// with denormals flushed, which turns a tiny negative product into -0, and the codes still agree.
+/// NaN is not an input.
 pub fn e2m1_encode(v: f32) -> u8 {
     let a = v.abs();
     // Midpoints between neighbours 0, 0.5, 1, 1.5, 2, 3, 4, 6 (codes 0..7); at a midpoint the even
     // code wins: 0.25 -> 0, 0.75 -> 2, 1.25 -> 2, 1.75 -> 4, 2.5 -> 4, 3.5 -> 6, 5 -> 6.
     let m = if a <= 0.25 { 0 } else if a < 0.75 { 1 } else if a <= 1.25 { 2 } else if a < 1.75 { 3 }
         else if a <= 2.5 { 4 } else if a < 3.5 { 5 } else if a <= 5.0 { 6 } else { 7 };
-    m | if v < 0.0 { 8 } else { 0 }
+    m | if v < 0.0 && m != 0 { 8 } else { 0 }
 }
 
 /// One 16-value block at global scale `g` (= 1 / `input_scale`, as f32): its E4M3 scale byte and
@@ -278,7 +286,9 @@ pub fn quantize_block(x: &[f32], g: f32) -> (u8, [u8; 8]) {
     if e == 0 {
         return (0, codes);
     }
-    let factor = g * (1.0 / e4m3(e) as f32);
+    // One f32 division (correctly rounded, as `__frcp_rn`): every E4M3 value is exact in f32, and an
+    // f64 reciprocal rounded to f32 could round twice.
+    let factor = g * (1.0f32 / e4m3(e) as f32);
     for (i, c) in codes.iter_mut().enumerate() {
         *c = e2m1_encode(x[2 * i] * factor) | (e2m1_encode(x[2 * i + 1] * factor) << 4);
     }

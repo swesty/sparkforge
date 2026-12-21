@@ -470,10 +470,19 @@ pub fn moe_prefill_stage_bytes(bm: u32) -> u32 {
     bm * MOE_PREFILL_A_ROW + bm * (bk / 16) + (bk / 16) * (bn / 64) * MOE_PREFILL_TILE_SMEM + (bk / 16) * bn
 }
 
-/// Shared memory of a grouped prefill GEMM with `stages` stages at `bm` rows: the stages, then the
-/// tile's row tokens and routing weights (8 bytes per row).
-pub fn moe_prefill_smem(bm: u32, stages: u32) -> u32 {
-    stages * moe_prefill_stage_bytes(bm) + bm * 8
+/// f32 columns of one row of the `gate_up` epilogue's staging buffer: the tile's 64 gate and 64 up
+/// columns plus 4 of pad, so rows start in different banks.
+pub const MOE_PREFILL_EPI_ROW: u32 = MOE_PREFILL_BN + 4;
+
+/// Shared memory of a grouped prefill GEMM with `stages` stages at `bm` rows: the stages (for
+/// `gate_up`, at least the epilogue's staging buffer, which reuses them once the K loop is done),
+/// then the tile's row tokens and routing weights (8 bytes per row). The `gate_up` epilogue stages
+/// gate and up in shared memory because a 16-column quantization block of the intermediate spans
+/// two warps' fragments (columns 0-7 and 8-15), and gate and up columns sit in different warps.
+pub fn moe_prefill_smem(bm: u32, stages: u32, gate_up: bool) -> u32 {
+    let pipe = stages * moe_prefill_stage_bytes(bm);
+    let epi = if gate_up { bm * MOE_PREFILL_EPI_ROW * 4 } else { 0 };
+    pipe.max(epi) + bm * 8
 }
 
 /// The grouped W4A4 prefill plan for `tokens`-token chunks, or None with a note in `notes` saying
@@ -508,10 +517,10 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
     let bm = if tk >= MOE_PREFILL_BM128_ROWS * ex { 128 } else { 64 };
     let limit = t.smem_per_block_optin;
     // The most stages of 2, 3 and 4 that fit, and no more than the K loop has blocks.
-    let stages = |kdim: u32| (2..=4u32).rev().filter(|&s| s <= (kdim / MOE_PREFILL_BK).max(2)).find(|&s| moe_prefill_smem(bm, s) <= limit);
-    let (Some(gu), Some(dn)) = (stages(m.hidden), stages(e.expert_intermediate)) else {
-        notes.push(format!("the grouped W4A4 prefill GEMMs need {} B of shared memory per block for 2 stages at BM = {bm}, above the {limit} B per-block limit; they are not planned",
-            moe_prefill_smem(bm, 2)));
+    let stages = |kdim: u32, gate_up: bool| (2..=4u32).rev().filter(|&s| s <= (kdim / MOE_PREFILL_BK).max(2)).find(|&s| moe_prefill_smem(bm, s, gate_up) <= limit);
+    let (Some(gu), Some(dn)) = (stages(m.hidden, true), stages(e.expert_intermediate, false)) else {
+        notes.push(format!("the grouped W4A4 prefill GEMMs need {} B of shared memory per block for 2 stages at BM = {bm} (gemm_moe_gate_up_fp4 with its epilogue), above the {limit} B per-block limit; they are not planned",
+            moe_prefill_smem(bm, 2, true)));
         return None;
     };
     let max_tiles = crate::moe_prefill::max_tiles(tokens, e.experts_per_tok, e.num_experts, bm);
@@ -522,8 +531,8 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
     Some(MoePrefillPlan {
         experts: e.num_experts, topk: e.experts_per_tok, hidden: m.hidden, inter: e.expert_intermediate, tokens,
         bm, bn: MOE_PREFILL_BN, bk: MOE_PREFILL_BK, warps: 8,
-        gate_up_stages: gu, gate_up_smem: moe_prefill_smem(bm, gu),
-        down_stages: dn, down_smem: moe_prefill_smem(bm, dn),
+        gate_up_stages: gu, gate_up_smem: moe_prefill_smem(bm, gu, true),
+        down_stages: dn, down_smem: moe_prefill_smem(bm, dn, false),
         max_tiles: u32::try_from(max_tiles).ok()?, down_group,
     })
 }

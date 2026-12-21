@@ -96,8 +96,15 @@ there is no room for it.
 - **Epilogue:** it scales both halves (gate/up `input_scale` times each projection's own `weight_scale_2`), forms
   SiLU(gate) · up in f32, and requantizes with the tile's expert's `down` `input_scale`. Each M-tile belongs to one
   expert, so that is one scalar per tile.
-- **Requantization:** a 16-column block's amax is a reduce across the lanes that hold those columns after the
-  relabel: quad shuffles, no shared memory.
+- **Requantization:** the epilogue stages the scaled gate and up accumulators in shared memory (BM × 132 f32, reusing
+  the drained pipeline buffers), then each thread forms SiLU(gate) · up for one (row, 16-column block), takes its amax
+  and writes the 8 code bytes and the scale byte.
+  - The proposal had a quad-shuffle amax with no shared memory. Building it showed that a 16-column block of the
+    intermediate spans two warps' columns (nw = 0 and 1 of an N-tile half), and a gate column and its up column sit in
+    different warps, so no lane group holds a whole block. The staging is the smallest change that keeps the fusion.
+  - Cost: BM × 132 × 4 B is a floor on `gate_up`'s shared memory: 67,584 B at BM = 128, under the 4-stage pipeline's
+    84,992 B, so GB10's plans do not change. On a 49,152 B target the 16K plan needs 68,608 B and gets no grouped plan
+    and a note; the 4K plan (BM = 64, floor 33,792 B) still fits 3 stages in 46,592 B.
 - **Output:** rows go to their sorted row in the D1 layout (`down`'s K order), with no padding rows.
 
 The alternative, a separate SiLU·mul kernel, would write and read a BF16 intermediate of 163,840 × 1,280 × 2 B =

@@ -46,3 +46,25 @@ fn block_scaled_fp4_mma_compiles_and_runs_through_the_runtime_options() {
     let out = s.memcpy_dtov(&d).unwrap();
     assert!(out.iter().all(|&v| v == -96.0), "outputs {:?}", &out[..8]);
 }
+
+/// The grouped prefill kernels (SHA-759) of Flash Next's generated source compile and load through
+/// the engine at both block heights: BM 64 (2,048 prefill tokens) and BM 128 (16,384, whose gate_up
+/// asks for 84,992 B of dynamic shared memory), with no local memory, so no spill.
+#[test]
+fn flash_next_grouped_prefill_kernels_load_through_the_engine_without_spilling() {
+    use cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES;
+    use sparkforge::{codegen, config::ModelSpec, plan, runtime::Engine, target::GB10};
+    let spec = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
+    for (tokens, bm) in [(2048, 64), (16_384, 128)] {
+        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096 });
+        assert_eq!(p.moe_prefill.as_ref().unwrap().bm, bm);
+        let g = codegen::generate(&p);
+        let e = Engine::load(&g, "/usr/local/cuda/include").unwrap_or_else(|err| panic!("{tokens} tokens: {err:#}"));
+        for k in codegen::MOE_PREFILL_KERNELS {
+            let f = e.func(k).unwrap_or_else(|| panic!("{tokens} tokens: {k} not loaded"));
+            let local = f.get_attribute(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES).unwrap();
+            eprintln!("{tokens} tokens: {k}: {} registers, {local} B local", f.num_regs().unwrap());
+            assert_eq!(local, 0, "{tokens} tokens: {k} uses local memory");
+        }
+    }
+}

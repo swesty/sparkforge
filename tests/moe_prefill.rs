@@ -86,20 +86,28 @@ fn stages_are_the_most_that_fit_a_gb10_block() {
 }
 
 #[test]
-fn a_49152_byte_target_gets_two_stages() {
+fn a_49152_byte_target_gets_no_grouped_plan_and_a_note() {
+    // Two stages are 2 x 20,992 = 41,984 B, but the gate_up epilogue stages 128 rows x 132 f32 =
+    // 67,584 B (plus 1,024 B of row tokens and weights): 68,608 B > 49,152.
     let small = Target { smem_per_block_optin: 49_152, ..GB10 };
-    let g = plan_at(&raw(), 16_384, &small).moe_prefill.expect("2 stages fit in 49,152 B");
-    // 2 x 20,992 + 1,024 = 43,008 B; 3 stages would be 64,000.
-    assert_eq!((g.gate_up_stages, g.gate_up_smem, g.down_stages), (2, 43_008, 2));
+    let p = plan_at(&raw(), 16_384, &small);
+    assert!(p.moe_prefill.is_none());
+    let n = note_with(&p, "grouped W4A4 prefill GEMMs need 68608 B").expect("a note names the shared memory");
+    assert!(n.contains("49152 B per-block limit"), "{n}");
+    // At 4,096 tokens (BM = 64) the floor is 64 x 132 x 4 + 512 = 34,304 B: 2 stages of 15,360 fit
+    // under it, 3 (46,080 + 512) too, 4 (61,952) do not.
+    let g = plan_at(&raw(), 4_096, &small).moe_prefill.expect("BM = 64 fits 49,152 B");
+    assert_eq!((g.gate_up_stages, g.gate_up_smem, g.down_stages, g.down_smem), (3, 46_592, 3, 46_592));
 }
 
 #[test]
 fn a_target_that_cannot_hold_two_stages_gets_a_note() {
-    let tiny = Target { smem_per_block_optin: 40_000, ..GB10 };
-    let p = plan_at(&raw(), 16_384, &tiny);
+    // At 4,096 tokens (BM = 64), 2 stages need max(30,720, 33,792 epilogue) + 512 = 34,304 B.
+    let tiny = Target { smem_per_block_optin: 30_000, ..GB10 };
+    let p = plan_at(&raw(), 4_096, &tiny);
     assert!(p.moe_prefill.is_none());
-    let n = note_with(&p, "grouped W4A4 prefill GEMMs need 43008 B").expect("a note names the shared memory");
-    assert!(n.contains("40000 B per-block limit"), "{n}");
+    let n = note_with(&p, "grouped W4A4 prefill GEMMs need 34304 B").expect("a note names the shared memory");
+    assert!(n.contains("30000 B per-block limit"), "{n}");
 }
 
 #[test]
@@ -169,7 +177,7 @@ fn e2m1_rounds_to_nearest_even_and_saturates() {
     let ties = [(0.25, 0), (0.75, 2), (1.25, 2), (1.75, 4), (2.5, 4), (3.5, 6), (5.0, 6)];
     for (v, code) in ties {
         assert_eq!(e2m1_encode(v), code, "{v}");
-        assert_eq!(e2m1_encode(-v), code | 8, "-{v}");
+        assert_eq!(e2m1_encode(-v), if code == 0 { 0 } else { code | 8 }, "-{v}: a negative zero code is never written");
     }
     for (v, code) in [(0.2501f32, 1), (0.7501, 2), (1.2501, 3), (1.7501, 4), (2.5001, 5), (3.5001, 6), (5.0001, 7), (6.0, 7), (1e9, 7)] {
         assert_eq!(e2m1_encode(v), code, "{v}");
@@ -378,4 +386,58 @@ fn the_staged_references_match_values_worked_by_hand() {
     let inter: Vec<u8> = quantize_rows_f32(&x, i, 1.0).repeat(2);
     let out = bank.down(&rt, &inter, 0, &[0, 40, 63]).unwrap();
     assert!(out.iter().all(|&v| (v - 52.5).abs() < 1e-12), "{out:?}");
+}
+
+// ---- generated kernels (tasks 5.1-5.3) ----
+
+use sparkforge::codegen::{self, MOE_PREFILL_KERNELS};
+
+#[test]
+fn flash_next_generates_the_five_grouped_prefill_kernels_with_planned_shapes() {
+    let p = plan_at(&raw(), 16_384, &GB10);
+    let g = codegen::generate(&p);
+    let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
+    for k in MOE_PREFILL_KERNELS {
+        let e = g.kernels.iter().find(|e| e.entry == k).unwrap_or_else(|| panic!("{k} not in the manifest"));
+        assert_eq!(e.status, "generated", "{k}");
+        assert!(codegen::kernel_body(src, k).is_some(), "{k} has a body in model.cu");
+    }
+    let entry = |k: &str| g.kernels.iter().find(|e| e.entry == k).unwrap();
+    // gate_up: I/64 = 10 column blocks by the 1,792 M-tile bound, the plan's shared memory.
+    assert_eq!((entry("gemm_moe_gate_up_fp4").grid, entry("gemm_moe_gate_up_fp4").dyn_smem), ([10, 1792, 1], 84_992));
+    // down: one N group (G = 1) per launch.
+    assert_eq!((entry("gemm_moe_down_fp4").grid, entry("gemm_moe_down_fp4_ordered").dyn_smem), ([1, 1792, 1], 84_992));
+    // Every shape is a constexpr from the plan; QH = 1,280 + 160, QI = 320 + 40 padded to 368.
+    for line in ["constexpr int E = 512, TOPK = 10, H = 2560, I = 640, TOKENS = 16384;",
+        "constexpr int BM = 128, BN = 128, BK = 128, THREADS = 256, GROUP = 1;",
+        "constexpr int GU_STAGES = 4, DN_STAGES = 4;", "constexpr int QH = 1440, QI = 368;",
+        "static_assert(GU_MAIN + BM * 8 == 84992", "static_assert(DN_MAIN + BM * 8 == 84992"] {
+        assert!(src.contains(line), "model.cu lacks `{line}`");
+    }
+    assert!(src.contains("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64"));
+    // The per-linear prefill GEMMs of the experts have no source and are never generated.
+    for k in ["gemm_expert_gate_up", "gemm_expert_down"] {
+        assert!(codegen::kernel_body(src, k).is_none(), "{k} has no source");
+        assert!(g.kernels.iter().filter(|e| e.entry == k).all(|e| e.status == "planned"), "{k} stays planned");
+    }
+}
+
+#[test]
+fn without_a_grouped_plan_no_grouped_kernel_is_listed() {
+    let mut v = raw();
+    let ql = v["quantization_config"]["quantized_layers"].as_object_mut().unwrap();
+    for (k, e) in ql.iter_mut() {
+        if k.ends_with("mlp.experts") {
+            *e = json!({"quant_algo": "W4A16_NVFP4", "group_size": 16});
+        }
+    }
+    for p in [plan_at(&v, 16_384, &GB10), plan_at(&raw(), 16_384, &Target { arch: "sm_121", ..GB10 }),
+        plan::build(&spec_of(&serde_json::from_str(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap()).unwrap()), &GB10, &plan::PlanOpts { prefill_tokens: 4096, ctx: 4096 })] {
+        let g = codegen::generate(&p);
+        let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
+        for k in MOE_PREFILL_KERNELS {
+            assert!(g.kernels.iter().all(|e| e.entry != k), "{}: {k} is listed", p.model.arch);
+            assert!(codegen::kernel_body(src, k).is_none(), "{}: {k} has source", p.model.arch);
+        }
+    }
 }

@@ -26,15 +26,19 @@ The grouped prefill plan SHALL use BM = 128 rows when the planned prompt tokens 
 
 ### Requirement: The grouped plan fits its pipeline in one block's shared memory
 
-The grouped prefill plan SHALL use the most stages among 2, 3 and 4 whose padded operand and scale buffers fit the target's shared memory per block, and SHALL record each kernel's bytes. When 2 stages do not fit, no grouped plan SHALL be recorded and a note SHALL say why.
+The grouped prefill plan SHALL use the most stages among 2, 3 and 4 whose padded operand and scale buffers fit the target's shared memory per block, counting `gate_up`'s epilogue staging (BM × 132 f32) as a floor on its bytes, and SHALL record each kernel's bytes. When 2 stages do not fit, no grouped plan SHALL be recorded and a note SHALL say why.
 
 #### Scenario: GB10
 - **WHEN** Flash Next is planned for GB10
 - **THEN** each grouped kernel's recorded shared memory is at most 101,376 bytes
 
 #### Scenario: Smaller target
-- **WHEN** the same model is planned for a target with 49,152 bytes per block
-- **THEN** the grouped kernels get 2 stages, or no grouped plan and a note naming the shared-memory limit
+- **WHEN** the same model is planned for 16,384 tokens on a target with 49,152 bytes per block
+- **THEN** no grouped plan is recorded, and a note names the 68,608 bytes `gate_up` needs with its epilogue and the 49,152-byte limit
+
+#### Scenario: Smaller target, 4K chunk
+- **WHEN** the same model is planned for 4,096 tokens on a target with 49,152 bytes per block
+- **THEN** the grouped kernels get BM = 64 and 3 stages, 46,592 bytes
 
 ### Requirement: The grouped grid is bounded without reading the route table
 

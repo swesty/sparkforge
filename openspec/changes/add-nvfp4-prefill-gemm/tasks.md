@@ -51,12 +51,12 @@ idle; ask before stopping it. Hand-written probes and data go in sparkforge-prob
 
 ## 5. Kernels and host launch
 
-- [ ] 5.1 Generate `quant_fp4_rows` from the plan and list it in the manifest. Verify: a `cargo test` checks the
+- [x] 5.1 Generate `quant_fp4_rows` from the plan and list it in the manifest. Verify: a `cargo test` checks the
   manifest status and the `constexpr` shapes in the source, and `cargo check --features cuda` passes.
-- [ ] 5.2 Generate `gemm_moe_gate_up_fp4` (design.md D2, D4, D10). Verify: a `cargo test` checks the manifest entry
+- [x] 5.2 Generate `gemm_moe_gate_up_fp4` (design.md D2, D4, D10). Verify: a `cargo test` checks the manifest entry
   and the source's shapes, `cargo check --features cuda` passes, and the kernel compiles on spark-5 with no spills
   (`-Xptxas -v` or NVRTC log).
-- [ ] 5.3 Generate `gemm_moe_down_fp4` in atomic mode (N-group order, f32 reduction) and ordered mode, plus
+- [x] 5.3 Generate `gemm_moe_down_fp4` in atomic mode (N-group order, f32 reduction) and ordered mode, plus
   `moe_prefill_combine`. Verify: as in 5.2, for all three entries.
 - [ ] 5.4 Add the checked host launch in `src/moe_prefill.rs`, bound to the layer's decode buffers. Verify: `cargo
   test` covers each refusal (T over the plan, a short or misaligned buffer, a table built for another T, k or BM, a
