@@ -280,6 +280,11 @@ counts are a proxy.
   (unverified), and the fallback's gain is a prediction until spark-5 measures it (task 3.7).
 - `verify` records each width row's registers and CTAs per SM as NVRTC compiled it, and for a 12-bit row whether they
   match the plan's.
+- Measured with the fallback (spark-5, sparkforge `66899f7`, sparkforge-probes `runs/2026-12-21-SHA-979-widths-bf12-fallback`):
+  at 2 rows per warp every width ran at 99.2–102.5% of the 12-bit M = 1 kernel (228–236 GB/s against 230), and widths
+  2..4 rose from 91.0–95.1%. NVRTC compiled every width at 64 registers (nvcc: 64–80), so at M = 4 its build fits 4
+  CTAs per SM where the plan assumed 3; the choice is the same. The run does not separate the two things the move
+  changed (CTAs per SM and rows per warp).
 
 **Checks.** `verify` compares each row with the 12-bit M = 1 kernel bitwise. It times the variant over packed bytes
 against that kernel.

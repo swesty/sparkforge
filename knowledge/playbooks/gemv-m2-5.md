@@ -5,7 +5,8 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
-Last checked: 2026-12-18 (sparkforge `07e3122`, Linear SHA-979 and SHA-775; published work looked up 2026-12-02 and
+Last checked: 2026-12-21 (sparkforge SHA-979 branch at `66d0bb4`, runs on spark-5 that day; before that 2026-12-18 at
+`07e3122`, Linear SHA-979 and SHA-775; published work looked up 2026-12-02 and
 again for FlashInfer v0.7.7 in SHA-1194, its GB10 numbers added 2026-12-16 in SHA-1267, and once more on 2026-12-18
 for 2026-12-10 to 2026-12-18 in SHA-979's planning check, which found nothing new for this kernel class). Labels and source names are defined in [../README.md](../README.md);
 hardware numbers are in [../gb10.md](../gb10.md); routing statistics are in
@@ -21,15 +22,27 @@ gather also need M > 1 work, owned by SHA-775, not here.
 
 ## What is built today
 
-**Nothing for M = 2..5.** Every decode GEMV in sparkforge takes one activation row (code: `plan_gemv`, `plan_gemv_mx8`,
-`plan_gemv_fp4`, `plan_gemv_hc` and `plan_moe_mixed` in `src/plan.rs` have no row-count parameter). SHA-979, which
-owns the variants, was in status Later with no comments on 2026-12-02 and moved to In Progress on 2026-12-18 (Linear),
-when its planning check ran; SHA-775 (MTP) is still Later, blocked by SHA-979. Nothing has been built or measured since.
+**Width variants for M = 2..8 of every Flash Next decode GEMV class, behind `--verify-rows`** (code: SHA-979 branch,
+`plan_gemv_width`, `plan_moe_router_width` and `plan_moe_mixed_width` in `src/plan.rs`, `width_kernels` in
+`src/codegen.rs`). Nothing in the engine launches them yet: SHA-775 (MTP) and SHA-884 (DFlash2) wire them in. With no
+`--verify-rows` the plan, source and cache key are byte-identical to a build without the option (code: tests
+`no_widths_plans_and_generates_what_main_did`, `widths_leave_every_m1_kernel_unchanged`).
 
-The only multi-row matrix kernel is the BF16 prefill GEMM (`mma.sync m16n8k16`, `cp.async`, `ldmatrix`), whose
-tiles are at least 64 rows tall (code: `plan_gemm_where` in `src/plan.rs`, `bm` in 64 or 128), so at M = 5 it would
-compute 59 padding rows of every 64. It has been timed only at M = 2048 (65.6–75.1 TFLOP/s; measured: PR #27,
-`docs/kernels.md` Part 1). No probe has timed it at small M.
+- **BF16 and MXFP8** (`gemv_<linear>_m<M>`): the M = 1 kernel's per-row chain with `acc[RPW][M]`, each weight chunk
+  loaded once for all rows, all M activation rows staged in shared memory. Rows per warp: the first of 4, 2, 1 that
+  meets the M = 1 grid rule with RPW × M ≤ 16 (MXFP8 keeps 1). The 12-bit `lm_head` then drops to 2 rows per warp
+  where 4 would cost a CTA per SM by its nvcc register count (design D8 fallback).
+- **`gemv_gdn_in_proj_m<M>`** runs the conv1d epilogue token by token and writes M per-token state blocks (layout
+  posted on SHA-775).
+- **Dense NVFP4** keeps its M = 1 launch and K splits; **HyperConnection** keeps one CTA per down row or one warp per
+  up output, M tokens each.
+- **MoE**: `moe_router_m<M>` writes ids, weights and the ascending distinct-expert list; `moe_mixed_gate_up_m<M>` and
+  `moe_mixed_down_m<M>` run on a fixed grid sized for U_max = min(M × 10, 512) groups, idle groups exiting.
+- **Every row of every width is bitwise the M = 1 kernel's row** on spark-5, for distinct rows and for all rows equal
+  (measured: probes:runs/2026-12-21-SHA-979-widths-all-fix, `-widths-bf12-fix`, `-widths-inkling`).
+
+The only multi-row matrix kernel before SHA-979 was the BF16 prefill GEMM (`mma.sync m16n8k16`), whose tiles are at
+least 64 rows tall; it has not been timed at small M.
 
 ## The limit
 
@@ -81,6 +94,32 @@ joined with planned bytes in probes:SHA-916-decode-byte-budget/budget-sha915-409
 | `moe_router` | BF16 | 125.8 | 154 (59%) | none | measured; code |
 | `gemv_ple_key_proj`, `gemv_ple_value_proj` | BF16 | 52.4 + 13.1 | 225 (86%), 222 (85%) | none | measured; code |
 
+**Measured at M = 5 and M = 8 (2026-12-21, spark-5, CUDA 13.0, driver 580.178.04, sparkforge `66d0bb4`, `verify
+--bench --verify-rows 2,3,4,5,6,7,8`, probes:runs/2026-12-21-SHA-979-widths-all-fix).** Weight GB/s of each variant as
+a percentage of its M = 1 kernel in the same run; the targets are 95% at M = 5 and 90% at M = 8:
+
+| kernel | format, K | M = 5 | M = 8 |
+|---|---|---|---|
+| `gemv_lm_head` | BF16, 2,560 | 101.8 | 103.6 |
+| `gemv_ple_key_proj` | BF16, 2,560 | 92.1 | 85.6 |
+| `gemv_ple_value_proj` | BF16, 2,560 | 76.3 | 69.5 |
+| `gemv_gdn_in_proj` (with conv) | MXFP8, 2,560 | 93.3 | 67.5 |
+| `gemv_qsa_in_proj` | MXFP8, 2,560 | 99.6 | 68.4 |
+| `gemv_gdn_out_proj`, `gemv_qsa_o_proj` | MXFP8, 6,144 | 74.2, 68.8 | 55.9, 56.0 |
+| `gemv_shared_gate_up`, `gemv_shared_down` | MXFP8, 2,560 and 640 | 74.9, 65.8 | 56.5, 44.5 |
+| `gemv_hc_up` | BF16 | 91.9 | 81.5 |
+| `gemv_hc_down_inject`, `gemv_hc_down_final` | BF16 | 53.5, 54.0 | 36.5, 37.8 |
+
+- **The 12-bit `lm_head`** at 4 rows per warp ran at 91.0–95.1% of its M = 1 kernel at M = 2..4 (108–116 registers,
+  nvcc) and 99.6–101.0% at M = 5..8 (2 rows per warp) (measured: `-widths-bf12-fix`).
+- **The MoE layer on recorded routes** (layer 20 of probes:SHA-979-expert-overlap/expert-ids.tsv.gz): U = 33 at
+  M = 5 and U = 53 at M = 8. The gate/up kernel took 433.5 µs at M = 5 (222 GB/s over U × 2.76 MB plus the 5.07 MB
+  shared expert), 1.52× less than five M = 1 layers, and 769.4 µs at M = 8 (197 GB/s), 1.40× less than eight.
+- **A verify step estimate** (the sum of isolated times of the 13 widened kernel classes, MoE at the recorded U;
+  attention, the GDN recurrence and the norms left out): 52.15 ms at width 5 against 157.36 ms for five single-token
+  steps of the same kernels (3.02×), and 77.64 ms at width 8 against 251.77 ms (3.24×). It is an upper bound on the
+  gain, not a measured step.
+
 **Stale rows (checked 2026-12-18).** Two commits since the numbers above changed the MoE kernels, so the
 `moe_mixed_gate_up` / `moe_mixed_down` and `moe_router` rows describe older code: SHA-995 (PR #126) made
 `moe_mixed_down` prefetch its routed tiles and the shared expert's down rows before its PDL wait, and SHA-942 (PR #147)
@@ -95,8 +134,9 @@ drafts plus one 5-token verify) took 63.5–65.1 ms at 4K–128K context, agains
 
 ## What the measurements say
 
-1. **No sparkforge measurement exists at M > 1**, so every statement on this page about M = 2..5 speed is unverified
-   or published. Start from the M = 1 lessons in [gemv-m1.md](gemv-m1.md#what-the-measurements-say): the GEMVs are
+1. **sparkforge's own M > 1 numbers are the table above** (measured, 2026-12-21). The large BF16 and MXFP8 projections
+   hold at M = 5; the K = 6,144 MXFP8 projections, the small-N shared expert, `ple_value_proj` and the HyperConnection
+   down GEMV do not. Start from the M = 1 lessons in [gemv-m1.md](gemv-m1.md#what-the-measurements-say): the GEMVs are
    latency-bound alone (`long_scoreboard` first, issue on 10–18% of cycles), wave tails cost the N = 2,560 projections
    about 8 points, and registers above 64 cost a CTA per SM.
 2. **U at M = 5 is about a third below uniform routing** (33.3 against 48.1), and per-layer U ranges from 25–27 to
@@ -238,11 +278,12 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
 - **Loader-warp `mma.sync` or CUDA-core dequant for the NVFP4 expert shapes?** Decision experiment (SHA-756 comment):
   benchmark the 2,560 × 640 and 640 × 2,560 expert GEMVs both ways with `verify --bench`, L2 rotated. If the CUDA-core
   version already reaches about 225 GB/s, the loader-warp design matters mainly for small GEMVs and the verify shapes.
-- **How should a captured graph deal U distinct experts?** At M = 5, U is bounded by 10 and 50 per layer, and its
-  per-layer means range from 25–27 to 45–46 (measured routing). Decision experiment (SHA-979): an M = 5 grouped
-  gate/up and down bench driven by windows of the dumped routes in probes:SHA-979-expert-overlap/expert-ids.tsv.gz,
-  with a fixed grid sized for U = 50 against persistent CTAs; report bytes as U × per-expert bytes with the U used,
-  and GB/s against the M = 1 layer.
+- **How should a captured graph deal U distinct experts? Answered: a fixed grid sized for U_max, idle groups exiting.**
+  The idle cost, the gap between the layer's GB/s at the recorded U and at U_max on the same grid, was −0.5% to +0.9%
+  at M = 5 and +0.5% to +1.0% at M = 8 in three spark-5 runs, with one +14.6% outlier at M = 8 in a run where the
+  storage option cannot touch the MoE (measured: probes:runs/2026-12-21-SHA-979-widths-all-fix, `-widths-bf12-fix`,
+  `-widths-all`; design.md of `add-small-batch-decode-gemv`). Under the 5% threshold, so persistent CTAs were not
+  built. Falsifying test: a plan with `u_max = 53` timed against the U_max = 80 grid at M = 8 on the same routes.
 - **Stage activations in shared memory or read them from L2?** At M = 5 and K = 6,144, staging leaves one CTA per SM
   (unverified arithmetic above). Decision experiment: `gemv_gdn_out_proj` at M = 5 with activations staged, staged in
   K chunks, and read from global memory (L2), timed in one session.
