@@ -1361,7 +1361,8 @@ fn packs_head(m: &ModelSpec, lm: &Linear, t: &Target, storage: Bf16Storage) -> a
 /// The HyperConnection down linears `storage` packs into the 12-bit form (by thread, for the
 /// 12-bit down kernel): each BF16 `hc_down_inject` / `hc_down_final` that gets the down kernel.
 /// Fails, naming the linear, when the mixer's stream count is not the 4 the by-thread layout
-/// holds or its width has no by-thread layout.
+/// holds, its width has no by-thread layout, or its shape gets no down kernel (hidden not a
+/// multiple of 256 or above 8192, more injection rows than streams).
 fn packs_down(m: &ModelSpec, ls: &[Linear], t: &Target, storage: Bf16Storage) -> anyhow::Result<Vec<String>> {
     use anyhow::Context;
     let Some(h) = m.hybrid.as_ref().filter(|_| storage == Bf16Storage::Bf12) else { return Ok(vec![]) };
@@ -1371,9 +1372,13 @@ fn packs_down(m: &ModelSpec, ls: &[Linear], t: &Target, storage: Bf16Storage) ->
             "{} cannot be planned with BF16 storage bf12: the 12-bit down kernel reads a mixer of {} streams, this one has {}; run with {}",
             l.name, crate::bf12::THREAD_CHUNKS, h.hc.streams, crate::bf12::FALLBACK);
         crate::bf12::Layout::ByThread.check(l.k as usize).with_context(|| format!("{} (K = {}) cannot be planned with BF16 storage bf12", l.name, l.k))?;
-        if plan_gemv_hc(l, m, t).is_some() {
-            packed.push(l.name.clone());
-        }
+        // The 12-bit kernel has the BF16 down kernel's launch shape: a linear that gets no down
+        // kernel would be packed for a kernel that cannot run, so it fails here, never silently
+        // staying BF16.
+        anyhow::ensure!(plan_gemv_hc(l, m, t).is_some(),
+            "{} cannot be planned with BF16 storage bf12: the 12-bit down kernel runs hidden / 8 threads per row, so it needs hidden a multiple of 256 and at most 8192 and at most {} injection rows; this mixer has hidden {} and {} injection rows; run with {}",
+            l.name, h.hc.streams, m.hidden, l.n.saturating_sub(h.hc.lowrank), crate::bf12::FALLBACK);
+        packed.push(l.name.clone());
     }
     Ok(packed)
 }

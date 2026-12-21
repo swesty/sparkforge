@@ -145,6 +145,21 @@ fn a_mixer_with_another_stream_count_fails_planning_by_name() {
     assert!(e.contains("hc_down_inject cannot be planned with BF16 storage bf12") && e.contains("4 streams, this one has 2") && e.contains("--bf16-storage checkpoint"), "{e}");
 }
 
+#[test]
+fn a_mixer_whose_shape_gets_no_down_kernel_fails_planning_by_name() {
+    // Four streams of 128 (a 512-wide residual, which the by-thread layout holds) and a tied head,
+    // so neither the stream count, the width nor the head check fails first: the down kernel needs
+    // hidden a multiple of 256.
+    let mut v = common::raw();
+    v["text_config"]["hidden_size"] = json!(128);
+    v["tie_word_embeddings"] = json!(true);
+    v["text_config"]["tie_word_embeddings"] = json!(true);
+    let s = ModelSpec::from_json(&v.to_string(), None).unwrap();
+    let e = format!("{:#}", stored(&s, Bf16Storage::Bf12).unwrap_err());
+    assert!(e.contains("hc_down_inject cannot be planned with BF16 storage bf12") && e.contains("hidden a multiple of 256")
+        && e.contains("this mixer has hidden 128") && e.contains("--bf16-storage checkpoint"), "{e}");
+}
+
 /// `p` without its storage notes and with nothing else changed.
 fn without_notes(p: &Plan) -> Value {
     let mut v = json_of(p);

@@ -1617,7 +1617,7 @@ impl Ctx<'_> {
                 // The same kernel on zeroed packed rows and tables (no escape codes), the workload
                 // `hc_mixer` times, so the down row and the mixer row compare like with like.
                 let dims = MixerDims { sn, h, l, n };
-                let (z12, zp12) = mixer_time(self.e, (k, f), None, self.waits(&k.entry), true, &dims, self.hc_copies(dims.weight_bytes(true)))?;
+                let (z12, zp12) = mixer_time(self.e, (k, f), None, self.waits(&k.entry), true, &dims, self.hc_copies(dims.down_bytes(true)))?;
                 let chained16 = og.pdl.iter().any(|x| x == entry);
                 let (t16, p16, ok16) = hc_time_bf16(&oe, of, ok, chained16, &ops, inj, &oins[0], &onw, &want16[0].0, self.hc_copies(n * r * 2))?;
                 bench_ok = ok12 && ok16;
@@ -3663,12 +3663,16 @@ struct MixerDims {
 }
 
 impl MixerDims {
-    /// Weight bytes one mixer's copy holds: the up matrix's BF16, and the down matrices' BF16 or
-    /// their packed rows.
-    fn weight_bytes(&self, packed: bool) -> usize {
+    /// Weight bytes one copy of the down matrices holds: their BF16, or their packed rows (the
+    /// tables are shared by every copy). A down-only timing rotates copies of these alone.
+    fn down_bytes(&self, packed: bool) -> usize {
         let r = self.sn * self.h;
-        let down = if packed { (crate::bf12::rows_bytes(self.l, r) + crate::bf12::rows_bytes(self.n - self.l, r)) as usize } else { self.n * r * 2 };
-        down + r * self.l * 2
+        if packed { (crate::bf12::rows_bytes(self.l, r) + crate::bf12::rows_bytes(self.n - self.l, r)) as usize } else { self.n * r * 2 }
+    }
+
+    /// Weight bytes one mixer's copy holds: the down matrices' and the up matrix's BF16.
+    fn weight_bytes(&self, packed: bool) -> usize {
+        self.down_bytes(packed) + self.sn * self.h * self.l * 2
     }
 
     /// Bytes one mixer reads per token, the row's bandwidth basis.
@@ -3690,7 +3694,7 @@ fn mixer_time(e: &Engine, (kd, fd): (&KernelEntry, &CudaFunction), up: Option<(&
     let (db, ub) = (n * r, r * l);
     let iters = 30.max(copies as u32);
     let (rd, ri) = (crate::bf12::rows_bytes(l, r) as usize, crate::bf12::rows_bytes(n - l, r) as usize);
-    let (wd, wu) = (s.alloc_zeros::<u16>(if packed { 8 } else { copies * db })?, s.alloc_zeros::<u16>(copies * ub)?);
+    let (wd, wu) = (s.alloc_zeros::<u16>(if packed { 8 } else { copies * db })?, s.alloc_zeros::<u16>(if up.is_some() { copies * ub } else { ub })?);
     let (pd, pi) = (s.alloc_zeros::<u8>(if packed { copies * rd } else { 16 })?, s.alloc_zeros::<u8>(if packed { copies * ri.max(16) } else { 16 })?);
     let (td, ed) = (s.alloc_zeros::<u32>(crate::bf12::table_bytes(l) as usize / 4)?, s.alloc_zeros::<u32>((crate::bf12::escape_slots(l, r) as usize).max(1))?);
     let (ti, ei) = (s.alloc_zeros::<u32>(crate::bf12::table_bytes(n - l) as usize / 4)?, s.alloc_zeros::<u32>((crate::bf12::escape_slots(n - l, r) as usize).max(1))?);
@@ -3711,7 +3715,7 @@ fn mixer_time(e: &Engine, (kd, fd): (&KernelEntry, &CudaFunction), up: Option<(&
     let us = time_us(&s, iters, |i| {
         let c = i as usize % copies;
         let (a, b, pa, pb) = views(c);
-        let u = wu.slice(c * ub..(c + 1) * ub);
+        let u = if up.is_some() { wu.slice(c * ub..(c + 1) * ub) } else { wu.slice(0..ub) };
         let mut bd = s.launch_builder(fd);
         if packed { push_packed_down(&mut bd, &pa, &td, &ed, (n > l).then_some((&pb, &ti, &ei)), &null); } else { bd.arg(&a).arg(&b); }
         unsafe {
@@ -3726,7 +3730,7 @@ fn mixer_time(e: &Engine, (kd, fd): (&KernelEntry, &CudaFunction), up: Option<(&
         Some(time_us_pdl(e, pdl_iters(copies), |i, ch| {
             let c = i as usize % copies;
             let (a, b, pa, pb) = views(c);
-            let u = wu.slice(c * ub..(c + 1) * ub);
+            let u = if up.is_some() { wu.slice(c * ub..(c + 1) * ub) } else { wu.slice(0..ub) };
             unsafe {
                 let mut bd = ch.launch(fd)?;
                 if packed { push_packed_down(&mut bd, &pa, &td, &ed, (n > l).then_some((&pb, &ti, &ei)), &null); } else { bd.arg(&a).arg(&b); }
@@ -3852,6 +3856,23 @@ fn temperature_reference(logits: &[u16], temp: f64, seed: u64, step: u64) -> usi
 }
 
 #[cfg(test)]
+#[test]
+fn hc_timings_rotate_at_least_three_l2s_of_the_bytes_they_read() {
+    // Flash Next's injecting mixer: 4 streams of 2,560, 320 low-rank rows, 324 down rows.
+    let dims = MixerDims { sn: 4, h: 2560, l: 320, n: 324 };
+    for l2 in [16usize << 20, 24 << 20] {
+        for packed in [false, true] {
+            // A down-only timing reads only the down rows; the mixer reads the up matrix as well.
+            for read in [dims.down_bytes(packed), dims.weight_bytes(packed)] {
+                let copies = crate::mx8::bench_copies(read, l2);
+                assert!(copies * read >= 3 * l2, "L2 {l2}, packed {packed}: {copies} copies of {read} bytes");
+            }
+        }
+    }
+    // The packed down rows alone are 12-bit: three quarters of the BF16 matrices.
+    assert_eq!(dims.down_bytes(true) * 4, dims.down_bytes(false) * 3);
+}
+
 #[test]
 fn pdl_iters_are_whole_rotations() {
     // codex-review on PR #114: 14 copies take 42 iterations, so a replay ends on copy 13.
