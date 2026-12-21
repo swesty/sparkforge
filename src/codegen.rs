@@ -2531,6 +2531,107 @@ extern "C" __global__ void __launch_bounds__(@NS@::HC)
 }
 "#;
 
+/// Arguments of the 12-bit HyperConnection down kernel, in launch order: the packed rows, the row
+/// table and the escape table of the down matrix and of the injection matrix (`crate::bf12`, by
+/// thread; the injection three null for the final mixer), then the BF16 down kernel's others.
+pub const HC_DOWN_BF12_ARGS: [&str; 13] = ["P_down", "table_down", "escapes_down", "P_inject", "table_inject", "escapes_inject",
+    "state", "block_output", "injection", "norm_weight", "state_out", "normalized", "y"];
+
+const HC_DOWN_BF12: &str = r#"
+namespace @NS@ {
+constexpr int N = @N@, H = @H@, S = @S@, L = @L@, R = S * H, HC = H / 8, NW = HC / 32, ROW = R + R / 2;
+constexpr float EPS = @EPS@;
+static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S, "HyperConnection down shape");
+static_assert(S == 4 && R <= 65536, "12-bit rows by thread hold 4 streams and 16-bit columns");
+@DECODE8@}
+// HyperConnection down over weights stored in the lossless 12-bit form, by thread (`crate::bf12`):
+// the BF16 down kernel (HC_DOWN) with each weight's BF16 bits rebuilt in registers, so the combined
+// state, the normalized streams and y have its bits. Thread t owns chunk t of every stream, columns
+// s H + 8 t: its 32 sign-and-mantissa bytes at 32 t of the packed row (two chunks per vector) and
+// its 16 exponent bytes at R + 16 t (4 per chunk). Rows past L read the injection matrix's packed
+// rows and tables (null for the final mixer, which has none). The packed bytes and the row's base
+// are loaded before the dependency wait, 3 loads where the BF16 kernel issues 4; a stream's weights
+// are decoded where they are used.
+extern "C" __global__ void __launch_bounds__(@NS@::HC)
+@ENTRY@(const unsigned char* __restrict__ Pd, const unsigned* __restrict__ Td, const unsigned* __restrict__ Ed,
+    const unsigned char* __restrict__ Pi, const unsigned* __restrict__ Ti, const unsigned* __restrict__ Ei,
+    const bf16* __restrict__ state, const bf16* __restrict__ block, const bf16* __restrict__ inj, const float* __restrict__ nw,
+    bf16* __restrict__ state_out, bf16* __restrict__ norm_out, bf16* __restrict__ y) {
+  using namespace @NS@;
+  __shared__ float red[S][NW];
+  __shared__ float rsum[NW];
+  const int row = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  const bool down = row < L;
+  const int r = down ? row : row - L;
+  const unsigned char* pr = (down ? Pd : Pi) + (size_t)r * ROW;
+  const unsigned* range = (down ? Td : Ti) + 2 * r;
+  const unsigned* esc = down ? Ed : Ei;
+  // Thread t's packed bytes (evict-first) and the row's base.
+  const uint4 a = __ldcs(reinterpret_cast<const uint4*>(pr) + 2 * t);
+  const uint4 b = __ldcs(reinterpret_cast<const uint4*>(pr) + 2 * t + 1);
+  const uint4 ex = __ldcs(reinterpret_cast<const uint4*>(pr + R) + t);
+  const unsigned base = __ldg(range + 1);
+  // Weights only above: the step's state, block and injection are read after the wait.
+  pdl_entry();
+  uint4 cb[S];
+  float ss[S];
+  const uint4 bv = block ? reinterpret_cast<const uint4*>(block)[t] : make_uint4(0, 0, 0, 0);
+  const bf16* be = reinterpret_cast<const bf16*>(&bv);
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    const uint4 sv = reinterpret_cast<const uint4*>(state)[s * HC + t];
+    const bf16* se = reinterpret_cast<const bf16*>(&sv);
+    const float g = block ? 2.f / (1.f + __expf(-__bfloat162float(inj[s]) / S)) : 0.f;
+    bf16* c = reinterpret_cast<bf16*>(&cb[s]);
+    ss[s] = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      // Without a block output the state passes through bit for bit (state + 0 would turn -0 into +0).
+      c[j] = block ? __float2bfloat16(__bfloat162float(se[j]) + g * __bfloat162float(be[j])) : se[j];
+      const float v = __bfloat162float(c[j]);
+      ss[s] += v * v;
+    }
+  }
+#pragma unroll
+  for (int s = 0; s < S; ++s) { const float v = warp_sum(ss[s]); if (lane == 0) red[s][warp] = v; }
+  __syncthreads();
+  float acc = 0.f;
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    float tot = 0.f;
+#pragma unroll
+    for (int q = 0; q < NW; ++q) tot += red[s][q];
+    const float rr = rsqrtf(tot / H + EPS);
+    const float4 w0 = reinterpret_cast<const float4*>(nw + s * H)[2 * t], w1 = reinterpret_cast<const float4*>(nw + s * H)[2 * t + 1];
+    const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    uint4 xn = cb[s];
+    bf16* v = reinterpret_cast<bf16*>(&xn);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { const float u = __bfloat162float(v[j]) * rr; v[j] = __float2bfloat16(u + u * wv[j]); }
+    if (row == 0) {
+      reinterpret_cast<uint4*>(state_out)[s * HC + t] = cb[s];
+      reinterpret_cast<uint4*>(norm_out)[s * HC + t] = xn;
+    }
+    const uint4 m = s < 2 ? a : b;
+    const unsigned e = s == 0 ? ex.x : s == 1 ? ex.y : s == 2 ? ex.z : ex.w;
+    float we[8]; decode8((s & 1) ? m.z : m.x, (s & 1) ? m.w : m.y, e, base, s * H + 8 * t, esc, range, we);
+    float p = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) p = fmaf(we[j], __bfloat162float(v[j]), p);
+    acc += p;
+  }
+  acc = warp_sum(acc);
+  if (lane == 0) rsum[warp] = acc;
+  __syncthreads();
+  if (t == 0) {
+    float sum = 0.f;
+#pragma unroll
+    for (int q = 0; q < NW; ++q) sum += rsum[q];
+    y[row] = __float2bfloat16(sum);
+  }
+}
+"#;
+
 const HC_UP: &str = r#"
 namespace @NS@ {
 constexpr int H = @H@, S = @S@, L = @L@, WARPS = @WARPS@;
@@ -2630,17 +2731,9 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 /// escape table (`crate::bf12`), then the activation and the output.
 pub const BF12_ARGS: [&str; 5] = ["P", "table", "escapes", "x", "y"];
 
-const GEMV_BF12: &str = r#"
-namespace @NS@ {
-constexpr int N = @N@, K = @K@, WARPS = @WARPS@, RPW = @RPW@;
-// A row is STEPS steps of 256 columns: lane L owns the 8 elements of vector L + 32 s in step s,
-// as in the BF16 GEMV. Packed, it is ROW bytes: one 512-byte segment per pair of steps with the
-// sign-and-mantissa bytes (lane L's 16 at 16 L), then from EXP0 one 512-byte segment per four
-// steps with the exponent codes (lane L's 16 at 16 L, 4 a step), and a last group of two steps
-// in 256 bytes (8 a lane).
-constexpr int STEPS = K / 256, ROW = K + K / 2, QUADS = STEPS / 4, REST = STEPS % 4, EXP0 = (STEPS / 2) * 512;
-static_assert(K % 512 == 0 && K <= 65536, "12-bit rows hold whole step pairs and 16-bit columns");
-// The 8 weights of one step as f32, each with its BF16 bits: m0 and m1 are the sign-and-mantissa
+/// The 12-bit decode of 8 weights both 12-bit kernels use (`GEMV_BF12`, `HC_DOWN_BF12`), spliced
+/// into each kernel's namespace.
+const BF12_DECODE8: &str = r#"// The 8 weights of one step as f32, each with its BF16 bits: m0 and m1 are the sign-and-mantissa
 // bytes of elements 0-3 and 4-7, e their exponent codes (element j in bits 4j) and base the row's
 // exponent base << 23. Code 15 is an escape: the weight's bits are the entry for its column among
 // the row's escapes, entries (column << 16) | bits. `range` is the row's entry in the row table,
@@ -2666,7 +2759,19 @@ __device__ __forceinline__ void decode8(unsigned m0, unsigned m1, unsigned e, un
     }
   }
 }
-}
+"#;
+
+const GEMV_BF12: &str = r#"
+namespace @NS@ {
+constexpr int N = @N@, K = @K@, WARPS = @WARPS@, RPW = @RPW@;
+// A row is STEPS steps of 256 columns: lane L owns the 8 elements of vector L + 32 s in step s,
+// as in the BF16 GEMV. Packed, it is ROW bytes: one 512-byte segment per pair of steps with the
+// sign-and-mantissa bytes (lane L's 16 at 16 L), then from EXP0 one 512-byte segment per four
+// steps with the exponent codes (lane L's 16 at 16 L, 4 a step), and a last group of two steps
+// in 256 bytes (8 a lane).
+constexpr int STEPS = K / 256, ROW = K + K / 2, QUADS = STEPS / 4, REST = STEPS % 4, EXP0 = (STEPS / 2) * 512;
+static_assert(K % 512 == 0 && K <= 65536, "12-bit rows hold whole step pairs and 16-bit columns");
+@DECODE8@}
 // Decode GEMV y[N] = W[N,K] . x[K] over BF16 weights stored in the lossless 12-bit form. Each
 // weight's BF16 bits are rebuilt in registers and summed in the BF16 GEMV's lane ownership and
 // order, so y has the BF16 GEMV's bits.
@@ -2761,7 +2866,7 @@ fn bf12_kernel(g: &crate::plan::GemvPlan, smem_limit: u32, src: &mut String) -> 
     let entry = format!("gemv_{}", g.linear);
     let generated = g.smem_bytes <= smem_limit && crate::bf12::check_width(g.k as usize).is_ok();
     if generated {
-        *src += &fill(GEMV_BF12, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("N", g.n.to_string()),
+        *src += &fill(GEMV_BF12, &[("DECODE8", BF12_DECODE8.to_string()), ("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("N", g.n.to_string()),
             ("K", g.k.to_string()), ("WARPS", g.warps_per_block.to_string()), ("RPW", g.rows_per_warp.to_string())]);
     }
     KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes,
@@ -2968,18 +3073,35 @@ fn fp4_entry(entry: String, f: &crate::plan::Fp4Gemv) -> KernelEntry {
 pub const HC_DOWN_ARGS: [&str; 9] = ["W_down", "W_inject", "state", "block_output", "injection", "norm_weight", "state_out", "normalized", "y"];
 pub const HC_UP_ARGS: [&str; 4] = ["W_up", "down", "normalized", "out"];
 
+/// Whether a packed HyperConnection linear has the 12-bit down kernel: a down linear of 4 streams
+/// whose width has the by-thread layout. Any other packed HyperConnection linear gets no kernel,
+/// never the BF16 one.
+fn hc_bf12_generated(g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv) -> bool {
+    hc.kind == "down" && hc.streams as usize == crate::bf12::THREAD_CHUNKS && crate::bf12::Layout::ByThread.check(g.k as usize).is_ok()
+}
+
+/// The HyperConnection kernel's source for `g`: the BF16 down or up kernel, or the 12-bit down
+/// kernel for a packed down linear (`GemvPlan::bf12`), or nothing for a packed linear without one.
 fn hc_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, eps: f64) -> String {
     let common = [("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("H", hc.hidden.to_string()), ("S", hc.streams.to_string()),
         ("L", hc.lowrank.to_string()), ("WARPS", g.warps_per_block.to_string())];
     match hc.kind {
+        _ if g.bf12 && !hc_bf12_generated(g, hc) => String::new(),
+        "down" if g.bf12 => fill(HC_DOWN_BF12, &[&[("DECODE8", BF12_DECODE8.to_string())], common.as_slice(),
+            &[("N", g.n.to_string()), ("EPS", format!("{eps:e}f"))]].concat()),
         "down" => fill(HC_DOWN, &[common.as_slice(), &[("N", g.n.to_string()), ("EPS", format!("{eps:e}f"))]].concat()),
         _ => fill(HC_UP, &common),
     }
 }
 
 fn hc_entry(entry: String, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv) -> KernelEntry {
-    let args = if hc.kind == "down" { HC_DOWN_ARGS.to_vec() } else { HC_UP_ARGS.to_vec() };
-    KernelEntry { entry, file: "model.cu".into(), grid: hc.grid, block: g.warps_per_block * 32, dyn_smem: 0, status: "generated", args }
+    let args = match hc.kind {
+        "down" if g.bf12 => HC_DOWN_BF12_ARGS.to_vec(),
+        "down" => HC_DOWN_ARGS.to_vec(),
+        _ => HC_UP_ARGS.to_vec(),
+    };
+    let status = if g.bf12 && !hc_bf12_generated(g, hc) { "planned" } else { "generated" };
+    KernelEntry { entry, file: "model.cu".into(), grid: hc.grid, block: g.warps_per_block * 32, dyn_smem: 0, status, args }
 }
 
 /// Arguments of every generated MXFP8 GEMV, in launch order.
@@ -3278,7 +3400,7 @@ pub fn generate(p: &Plan) -> Generated {
                 }
             }
             let gemv = p.gemv.iter().find(|g| g.linear == o.name);
-            if let Some(g) = gemv.filter(|g| g.bf12) {
+            if let Some(g) = gemv.filter(|g| g.bf12 && g.hc.is_none()) {
                 kernels.push(bf12_kernel(g, p.target.smem_per_block_optin, &mut src));
                 continue;
             }

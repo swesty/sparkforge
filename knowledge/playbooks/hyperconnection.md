@@ -5,8 +5,9 @@ Author: swesty
 
 # Playbook: HyperConnection mixer (HC down and up GEMVs)
 
-Last checked: 2026-12-04 (sparkforge `a1d00b9` plus SHA-941's PDL-chained `verify --bench` rows, whole-rotation graphs at `b5731e4`; the up
-kernel's launch-shape causes tested; published work looked up 2026-12-02 to 2026-12-04). Labels and source names are
+Last checked: 2026-12-21 (the 12-bit down kernel under `--bf16-storage bf12` measured at sparkforge `8ebe170`, SHA-916;
+before that 2026-12-04: sparkforge `a1d00b9` plus SHA-941's PDL-chained `verify --bench` rows, whole-rotation graphs at
+`b5731e4`; the up kernel's launch-shape causes tested; published work looked up 2026-12-02 to 2026-12-04). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** Flash Next's HyperConnection (HC) mixer, which mixes the 4-stream residual (4 × 2,560 BF16 values per
@@ -185,6 +186,7 @@ predict a change's step gain, which still comes from paired 4K runs.
 | Same, with `__launch_bounds__(320, 3)` | 64 registers, 3 CTAs per SM; isolated unchanged (28.7, 29.3 µs; one 41.3 µs outlier), step unchanged | measured: probes:runs/2026-12-02-SHA-941-verify-one-row-3-per-sm, probes:SHA-941-hc-down/README.md |
 | Up kernel launch shape (SHA-941): (w) warp-local SiLU, no CTA barrier; (f) a warp's 4 rows flattened to 5 16-byte chunks per lane, 44 registers, 1.33 waves; (f2) as (f) with 2 outputs per warp, 160 CTAs, one wave | plain 30.01 / 29.99 / 31.08 µs against the real kernel's 29.90; PDL-chained 28.35 / 28.08 / 28.65 against 27.72 (236.4 GB/s). None faster; all outputs equal the real kernel's. The barrier, uneven lanes and wave tail are not where the time goes | measured: probes:SHA-941-hc-up/README.md (medians of five runs, emitted from main `df25795`) |
 | Pre-pass in sparkforge (SHA-941): `hc_down_prepass` (4 CTAs × 320, combine and norm, waits at entry), then a one-row down GEMV of 640 threads on the normalized streams, weights loaded before the wait; against main's fused one-row kernel, both PDL | Probe, PDL-chained: whole mixer −1.21 µs median (17 of 25 rounds), down-only no gain, 320-thread GEMV no gain. `verify --bench`, alternating with main, 3 pairs: `gemv_hc_down_inject pdl` 26.2–26.5 → 25.7–26.0 µs (−0.4 to −0.5 in every pair), `hc_mixer pdl` within spread; plain launches about 1 µs slower, plain mixer 61.4–62.0 µs against the 61.9 µs bar main meets. **4K step, 10 randomized pairs: NO GAIN** (no gain detected), mean d −0.022 ms (p(gain) 0.65), median paired difference at least −0.229 and at most +0.192 ms (one-sided 98.9% sign-test bounds), which include both a gain and a loss. Not adopted | measured: probes:SHA-941-hc-prepass/README.md (patch `prepass-197f7f2.patch`), probes:runs/2026-12-07-SHA-941-verify-ab-\*, probes:runs/2026-12-07-SHA-941-prepass-\*-4096 |
+| Lossless 12-bit down weights (`--bf16-storage bf12`, SHA-916): `HC_DOWN_BF12` reads each thread's 32 sign-and-mantissa bytes and 16 exponent bytes (packed by thread, `Layout::ByThread`) before the PDL wait and rebuilds the BF16 bits in registers; 482.9 MB per token in place of 643.6 MB | Bitwise equal to the BF16 down kernel (all three outputs); a wrong base, a wrong escape and a zeroed stream-boundary escape are caught. Against the BF16 kernel in the same run and mode, on escape-free (zeroed) rows rotated over three L2s: inject 23.2 / 29.1 µs plain, 20.2 / 26.6 µs PDL-chained; final 23.3 / 28.7 and 20.4 / 25.8 µs (0.76–0.81 for 0.75 of the bytes); whole mixer 51.6 / 60.5 µs plain and 44.8 / 51.4 µs chained (0.85–0.91 across three runs; × 96 mixers ≈ the step gain). On the check's weights, with 64 escapes in one row, inject is 31.0 µs: one CTA per row, so the slowest row sets the time. 62 registers against 69. **4K step, 6 randomized pairs: GAIN**, 32.00–32.13 → 31.44–31.67 ms (base main with `lm_head` packed), every pair faster by 0.467–0.563 ms (mean 0.499, p = 1/64), same 256 output ids in all 12 runs. A timing-only kernel skipping one stream's loads had gained 0.243 ms. **Merged behind the option** | measured: probes:runs/2026-12-21-SHA-916-bf12-hcdown-verify-flash-next-3632696, probes:SHA-916-decode-byte-budget/bf12-hcdown/README.md, probes:SHA-916-decode-byte-budget/hc-bytes; code: `HC_DOWN_BF12` |
 | PDL phase 1 (every kernel waits first) | within 0.3 ms of no PDL, opposite signs; no gain claimed | measured: probes:SHA-948-pdl/README.md |
 | PDL phase 2 (HC kernels load weight rows into registers before the wait) | HC up −1.33 ms, HC down −0.53 ms critical path; step −0.56 ms | measured: probes:SHA-948-pdl/README.md |
 
@@ -224,7 +226,14 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
   be on the MoE side. Decision experiment: rank the window in nsys traces of the 4K PDL step for main and for the
   pre-pass build (`git am` probes:SHA-941-hc-prepass/prepass-197f7f2.patch on `a1da23d`), runs interleaved in one
   session; this stops the vLLM lane.
-- **Fewer HC bytes?** The bytes are a larger lever than the excess over the floor. That excess is 1.08 ms on main
+- **Fewer HC bytes? Partly answered 2026-12-21: yes for the down linears, losslessly.** The 12-bit down kernel reads
+  160.6 MB fewer per token and shortened the 4K step by 0.47–0.56 ms in every one of six pairs (see "Tried"). On
+  escape-free rows the down kernel takes 0.76–0.81 of the BF16 kernel's time; the whole mixer saves 5–9 µs, which
+  accounts for the step gain. Time a 12-bit kernel on escape-free rows too, rotated over three L2s of the bytes it
+  reads: a test row at the escape limit sets a one-row-per-CTA kernel's time, and an under-rotated timing read 265
+  GB/s, above the floor (measured: the `-3632696` and `-6bbc4ce` runs). Open: the up linear (640 MB per token) in the same
+  format, which needs its own layout for `HC_UP`'s row ownership. The rest of this item is from before that run.
+  The bytes are a larger lever than the excess over the floor. That excess is 1.08 ms on main
   without overlap (measured); under PDL no HC-only excess is measured, and the 0.29 ms charge is an attribution
   (see "The limit"). 4-bit weights with scales (4.5 bits per
   value) would read about 361 MB instead of 1,283 MB, lowering the HC floor by about 3.5 ms per step at 262.6 GB/s.

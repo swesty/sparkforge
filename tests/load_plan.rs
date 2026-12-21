@@ -784,7 +784,7 @@ fn a_head_bound_in_12_bits_loads_as_three_buffers_sized_from_its_header() {
     let at = |name: &str| packed.buffers.iter().position(|b| b.name == name).unwrap();
     let (rows, table, escapes) = (at("lm_head.weight.bf12"), at("lm_head.weight.bf12_table"), at("lm_head.weight.bf12_escapes"));
     let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<u32>>();
-    let p = bf12::Packed { n, k, rows: bufs[rows].clone(), table: words(&bufs[table]), escapes: words(&bufs[escapes]) };
+    let p = bf12::Packed { layout: bf12::Layout::ByLane, n, k, rows: bufs[rows].clone(), table: words(&bufs[table]), escapes: words(&bufs[escapes]) };
     assert_eq!((p.escape_count(), p.row(5).1.len()), (2 + bf12::ROW_ESCAPES, bf12::ROW_ESCAPES));
     assert_eq!((p.row(0).1, p.row(8191).1), (&[0u32][..], &[511 << 16 | 0x8001][..]));
     let unpacked: Vec<u8> = bf12::unpack(&p).unwrap().iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -857,4 +857,135 @@ fn the_three_buffers_load_in_any_order_at_the_exact_escape_limit() {
             assert!(bufs[at(&p, name)] == reference[at(&packed, name)], "{order:?}: {name}");
         }
     }
+}
+
+/// Rewrites tensor `name` of the single-file checkpoint in `dir` with `bits(row, col)` (BF16).
+fn rewrite_bf16(dir: &std::path::Path, name: &str, bits: impl Fn(usize, usize) -> u16) {
+    let file = dir.join("model.safetensors");
+    let mut bytes = std::fs::read(&file).unwrap();
+    let header_end = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: serde_json::Value = serde_json::from_slice(&bytes[8..header_end]).unwrap();
+    let t = &header[name];
+    let k = t["shape"][1].as_u64().unwrap() as usize;
+    let (a, b) = (t["data_offsets"][0].as_u64().unwrap() as usize, t["data_offsets"][1].as_u64().unwrap() as usize);
+    for (i, v) in bytes[header_end + a..header_end + b].chunks_exact_mut(2).enumerate() {
+        v.copy_from_slice(&bits(i / k, i % k).to_le_bytes());
+    }
+    std::fs::write(&file, bytes).unwrap();
+}
+
+const MIX0: &str = "layers.0.attn_hyper_connection";
+const MIXF: &str = "hyper_connection_mixer";
+
+/// The tiny checkpoint at hidden `hidden` with the head and every mixer's down and injection
+/// matrices trained-like, those two with escapes in a stream's first and last columns.
+fn tiny_mixers(name: &str, hidden: usize) -> (ModelSpec, Checkpoint) {
+    let mut config = common::tiny_config();
+    let text = config["text_config"].as_object_mut().unwrap();
+    text.insert("hidden_size".into(), serde_json::json!(hidden));
+    let s = ModelSpec::from_json(&config.to_string(), None).unwrap();
+    let ts = common::hybrid_tensors(&s, "layers.1.ple", common::TINY_TABLE_ROWS);
+    let d = common::write_hybrid(name, &config, &ts, &common::TINY_VOCAB_SIZES);
+    let res = 4 * hidden;
+    for (t, ..) in ts.iter().filter(|t| t.0.ends_with("input_mix_weight_down.weight") || t.0.ends_with("block_inject_weight.weight")) {
+        let rows = if t.ends_with("down.weight") { 8 } else { 4 };
+        rewrite_bf16(&d, t, |row, col| match (row, col) {
+            (0, 0) => 0x0000,
+            (r, c) if r == rows - 1 && c == res - 1 => 0x8001,
+            (0, c) if c == hidden => 0x0001,
+            _ => trained(row, col),
+        });
+    }
+    rewrite_bf16(&d, HEAD, trained);
+    let dir = resolve_checkpoint_dir(&d).unwrap();
+    (spec_from_checkpoint(&dir, None, None).unwrap(), Checkpoint::open_dir(&dir).unwrap())
+}
+
+/// The 12-bit bindings of a mixer stage's down matrix and, unless it is the final mixer, its
+/// injection matrix: by thread, as the 12-bit down kernel binds them.
+fn mixer_bindings(stage: sparkforge::engine::program::Stage) -> Vec<sparkforge::engine::binding::Buffer> {
+    use sparkforge::engine::{binding::Buffer as Binding, program::Stage};
+    let mut v = vec![
+        "input_mix_weight_down.weight.bf12_by_thread", "input_mix_weight_down.weight.bf12_table", "input_mix_weight_down.weight.bf12_escapes",
+    ];
+    if stage != Stage::MixFinal {
+        v.extend(["block_inject_weight.weight.bf12_by_thread", "block_inject_weight.weight.bf12_table", "block_inject_weight.weight.bf12_escapes"]);
+    }
+    v.into_iter().map(|name| Binding::Packed(stage, name)).collect()
+}
+
+#[test]
+fn a_mixers_down_and_injection_matrices_load_by_thread_as_six_buffers() {
+    use sparkforge::bf12::{self, Layout};
+    use sparkforge::engine::{program::Stage, weights::assemble};
+    // A 512-wide residual: 4 streams of hidden 128; 8 down rows, 4 injection rows.
+    let (spec, ck) = tiny_mixers("load-plan-bf12-mixer", 128);
+    let k = 512;
+    let initial = plan(&ck, &spec, PleMode::Disk).unwrap();
+    let stored = initial.bytes;
+    let bindings: Vec<_> = mixer_bindings(Stage::MixAttention { layer: 0 }).into_iter().chain(mixer_bindings(Stage::MixFinal)).collect();
+    let packed = assemble(&ck, initial, bindings).unwrap();
+    let mut matrices = vec![];
+    for (module, tensor, n) in [(MIX0, "input_mix_weight_down.weight", 8), (MIX0, "block_inject_weight.weight", 4), (MIXF, "input_mix_weight_down.weight", 8)] {
+        let name = format!("{module}.{tensor}");
+        assert!(!packed.buffers.iter().any(|b| b.name == name), "{name} is replaced");
+        assert!(!packed.buffers.iter().any(|b| b.name == format!("{name}.bf12")), "{name} has no by-lane rows");
+        for (suffix, bytes) in [(".bf12_by_thread", n * k * 3 / 2), (".bf12_table", 8 * (n + 1)), (".bf12_escapes", 4 * (n * k / 512))] {
+            assert_eq!(buffer(&packed, &format!("{name}{suffix}")).bytes, bytes as u64, "{name}{suffix}");
+        }
+        matrices.push((name, n));
+    }
+    // The other mixers keep their stored matrices; only the six (and three) bound buffers changed.
+    assert!(packed.buffers.iter().any(|b| b.name == "layers.0.mlp_hyper_connection.input_mix_weight_down.weight"));
+    let saved: u64 = matrices.iter().map(|(_, n)| (n * k * 2 - n * k * 3 / 2 - 8 * (n + 1) - 4 * (n * k / 512)) as u64).sum();
+    assert_eq!(packed.bytes, stored - saved);
+    assert_eq!(packed.bytes, packed.buffers.iter().map(|b| b.bytes).sum::<u64>());
+    // One read of each matrix fills its three buffers.
+    let staging = packed.staging_bytes(&ck, 1 << 20) as usize;
+    let mut pass = sparkforge::load_plan::Bf12Pass::default();
+    let mut bufs = sparkforge::load_plan::load_in(&mut Host, &ck, &packed, staging, 1 << 20, &mut pass).unwrap();
+    assert_eq!(pass.source_bytes(), matrices.iter().map(|(_, n)| (n * k * 2) as u64).sum::<u64>());
+    verify(&mut Host, &ck, &packed, &bufs).unwrap();
+    let at = |name: &str| packed.buffers.iter().position(|b| b.name == name).unwrap();
+    let words = |b: &[u8]| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<u32>>();
+    for (name, n) in &matrices {
+        let (rows, table, escapes) = (at(&format!("{name}.bf12_by_thread")), at(&format!("{name}.bf12_table")), at(&format!("{name}.bf12_escapes")));
+        let p = bf12::Packed { layout: Layout::ByThread, n: *n, k, rows: bufs[rows].clone(), table: words(&bufs[table]), escapes: words(&bufs[escapes]) };
+        assert_eq!(p.escape_count(), 3, "{name}: a zero, a subnormal and a stream's first column");
+        let full = format!("model.language_model.{name}");
+        assert!(bf12::unpack(&p).unwrap().iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>() == tensor(&ck, &full), "{name}");
+        // Read as if packed by lane, the rows are not the matrix.
+        let lane = bf12::Packed { layout: Layout::ByLane, ..p };
+        assert!(bf12::unpack(&lane).map_or(true, |w| w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>() != tensor(&ck, &full)), "{name}");
+        // A flipped bit in any of the three buffers fails the read-back.
+        for (buf, byte) in [(rows, 3), (rows, n * k * 3 / 2 - 1), (table, 4 + 2), (escapes, 1)] {
+            bufs[buf][byte] ^= 0x80;
+            assert!(verify(&mut Host, &ck, &packed, &bufs).is_err(), "{name}: buffer {} byte {byte}", packed.buffers[buf].name);
+            bufs[buf][byte] ^= 0x80;
+        }
+    }
+    verify(&mut Host, &ck, &packed, &bufs).unwrap();
+}
+
+#[test]
+fn the_head_loads_by_lane_beside_mixers_by_thread() {
+    use sparkforge::engine::{program::Stage, weights::assemble};
+    // Hidden 512: the head is 512 wide (by lane), the residual 2,048 (by thread).
+    let (spec, ck) = tiny_mixers("load-plan-bf12-both", 512);
+    let bindings: Vec<_> = head_bindings().into_iter().chain(mixer_bindings(Stage::MixMoe { layer: 0 })).collect();
+    let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), bindings).unwrap();
+    let rows = |name: &str| match &buffer(&packed, name).pieces[0] {
+        sparkforge::load_plan::Piece::Bf12Rows { layout, .. } => *layout,
+        p => panic!("{name}: {p:?}"),
+    };
+    assert_eq!(rows("lm_head.weight.bf12"), sparkforge::bf12::Layout::ByLane);
+    assert_eq!(rows("layers.0.mlp_hyper_connection.input_mix_weight_down.weight.bf12_by_thread"), sparkforge::bf12::Layout::ByThread);
+    let staging = packed.staging_bytes(&ck, 1 << 20) as usize;
+    let bufs = load(&mut Host, &ck, &packed, staging).unwrap();
+    verify(&mut Host, &ck, &packed, &bufs).unwrap();
+    // One matrix bound both ways is refused.
+    use sparkforge::engine::binding::Buffer as Binding;
+    let both = [Binding::Packed(Stage::Head, "lm_head.weight.bf12"), Binding::Packed(Stage::Head, "lm_head.weight.bf12_by_thread")];
+    let e = format!("{:#}", assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), both).unwrap_err());
+    assert!(e.contains("lm_head.weight is bound in the 12-bit form both by lane and by thread"), "{e}");
 }

@@ -94,7 +94,7 @@ cargo build --release
 ./target/release/sparkforge plan configs/llama-3.1-8b.json
 ./target/release/sparkforge plan configs/qwen3-30b-a3b.json --format nvfp4 --ctx 65536
 ./target/release/sparkforge plan configs/qwen3.8-flash-next-nvfp4.json   # hybrid: 34 op classes, 7.34 GB/token
-./target/release/sparkforge plan configs/qwen3.8-flash-next-nvfp4.json --bf16-storage bf12   # lm_head in lossless 12-bit rows: 955.5 MB/token in place of 1,271.4
+./target/release/sparkforge plan configs/qwen3.8-flash-next-nvfp4.json --bf16-storage bf12   # lm_head and the HC down linears in lossless 12-bit rows: 6.86 GB/token context-free in place of 7.34
 ./target/release/sparkforge emit /path/to/model/config.json --out build  # -> build/<hash>/{model.cu,gemm_tiles.cuh,plan.json,manifest.json}
 ./target/release/sparkforge gaps configs/inkling-2-mini.json --json gaps.json   # every reason it can't be planned + every key the parser doesn't read
 cargo test
@@ -147,9 +147,11 @@ ceiling is about 12 tok/s at 235 GB/s. Attention runs 8 kv-heads × 12 splits = 
 `--bf16-storage <checkpoint|bf12>` (on `plan`, `emit`, `load`, `verify` and `generate`; default `checkpoint`) chooses how
 BF16 decode matrices are held in GPU memory. `bf12` packs each eligible matrix while loading it into a lossless
 12-bit form (`src/bf12.rs`): a sign-and-mantissa byte per weight, a 4-bit exponent code against a per-row base, and a
-side table for the few weights outside a row's window of 15 exponents. Its GEMV rebuilds each weight's BF16 bits in
-registers, so the outputs are bitwise those of the BF16 GEMV while a decode token reads three quarters of the bytes.
-One linear is eligible so far: `lm_head` of a hybrid model, when it is BF16 and not tied to the embedding. A matrix
+side table for the few weights outside a row's window of 15 exponents. Its kernels rebuild each weight's BF16 bits in
+registers, so the outputs are bitwise those of the BF16 kernels while a decode token reads three quarters of the bytes.
+Eligible linears of a hybrid model: `lm_head`, when it is BF16 and not tied to the embedding, and the HyperConnection
+down linears (`hc_down_inject` and `hc_down_final`, the down and injection matrices of each mixer), packed in the
+layout their one-row kernel reads. A mixer of other than 4 streams fails planning by name. A matrix
 with more than 64 such weights in a row, or more than one per 512 overall, fails the load with a message naming it;
 nothing falls back on its own.
 

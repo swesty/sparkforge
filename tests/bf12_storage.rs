@@ -74,19 +74,90 @@ fn the_flash_next_head_is_planned_at_its_packed_bytes_and_its_bf16_launch_shape(
     // escape table (one 4-byte entry per 512 weights) and the row table's closing entry.
     let saved = 1_271_398_400.0 - 955_535_360.0;
     let ctx_free = |p: &Plan| p.budget.decode_bytes_per_token_ctx_free_gb.unwrap() * 1e9;
-    assert!((ctx_free(&bf16) - ctx_free(&bf12) - saved).abs() < 1.0);
+    assert!((ctx_free(&bf16) - ctx_free(&bf12) - saved - DOWN_SAVING).abs() < 1.0);
     assert!(bf12.budget.decode_tok_s_ceiling > bf16.budget.decode_tok_s_ceiling);
-    let resident = (bf16.budget.weight_gib - bf12.budget.weight_gib) * (1u64 << 30) as f64;
+    let resident = (bf16.budget.weight_gib - bf12.budget.weight_gib) * (1u64 << 30) as f64 - DOWN_RESIDENT_SAVING;
     assert!((resident - (saved - 8.0 - 4.0 * 1_241_600.0)).abs() < 64.0, "{resident}");
-    // The plan lists what is packed, and nothing else changed.
+    // The plan says what the head reads, and nothing but the packed linears changed.
     let notes = storage_notes(&bf12);
-    assert!(notes.len() == 1 && notes[0].contains("lm_head is stored in the lossless 12-bit form") && notes[0].contains("955.5 MB per token in place of 1271.4 MB"), "{notes:?}");
-    for (x, y) in bf16.gemv.iter().zip(&bf12.gemv).filter(|(x, _)| x.linear != "lm_head") {
+    assert!(notes.iter().any(|n| n.contains("lm_head is stored in the lossless 12-bit form") && n.contains("955.5 MB per token in place of 1271.4 MB")), "{notes:?}");
+    for (x, y) in bf16.gemv.iter().zip(&bf12.gemv).filter(|(x, _)| !PACKED.contains(&x.linear.as_str())) {
         assert_eq!(serde_json::to_value(x).unwrap(), serde_json::to_value(y).unwrap(), "{}", x.linear);
     }
-    for (x, y) in bf16.ops.iter().zip(&bf12.ops).filter(|(x, _)| x.name != "lm_head") {
+    for (x, y) in bf16.ops.iter().zip(&bf12.ops).filter(|(x, _)| !PACKED.contains(&x.name.as_str())) {
         assert_eq!(serde_json::to_value(x).unwrap(), serde_json::to_value(y).unwrap(), "{}", x.name);
     }
+}
+
+/// The linears Flash Next packs under `bf12`.
+const PACKED: [&str; 3] = ["lm_head", "hc_down_inject", "hc_down_final"];
+/// Bytes per token the packed down linears save: 96 injecting mixers of 324 x 10,240 and the final
+/// one of 320 x 10,240, each row 2 x 10,240 bytes as BF16 and 15,360 + 8 packed.
+const DOWN_SAVING: f64 = 643_563_520.0 - 482_924_032.0;
+/// Resident bytes they save: their packed rows, row tables and escape tables against BF16. An
+/// injecting mixer loads as two matrices (320 down rows, 4 injection rows), each with its own row
+/// table and closing entry: 321 + 5 = 326 table entries, and 6,400 + 80 escape entries.
+const DOWN_RESIDENT_SAVING: f64 = 96.0 * (6_635_520.0 - (324.0 * 15_360.0 + 8.0 * 326.0 + 4.0 * (6400.0 + 80.0)))
+    + (6_553_600.0 - (320.0 * 15_360.0 + 8.0 * 321.0 + 4.0 * 6400.0));
+
+#[test]
+fn flash_next_packs_the_head_and_both_down_linears_and_lists_them() {
+    let s = flash_next();
+    let (bf16, bf12) = (stored(&s, Bf16Storage::Checkpoint).unwrap(), stored(&s, Bf16Storage::Bf12).unwrap());
+    let packed: Vec<&str> = bf12.gemv.iter().filter(|g| g.bf12).map(|g| g.linear.as_str()).collect();
+    assert_eq!(packed.iter().copied().collect::<std::collections::BTreeSet<_>>(), PACKED.into_iter().collect());
+    let notes = storage_notes(&bf12);
+    assert!(notes.contains(&"BF16 storage bf12: packed in the lossless 12-bit form: lm_head, hc_down_inject, hc_down_final"), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("HyperConnection down linears are stored in the lossless 12-bit form and read 482.9 MB per token in place of 643.6 MB")), "{notes:?}");
+    // Per launch: 324 (or 320) rows of 15,360 packed bytes and 8 of row table, on top of the
+    // 4-stream residual state the kernel reads and writes (4 bytes per residual element).
+    let res = 4.0 * 10_240.0;
+    for (name, launches, bf16_bytes, bf12_bytes) in [("hc_down_inject", 96.0, 6_635_520.0, 4_979_232.0), ("hc_down_final", 1.0, 6_553_600.0, 4_917_760.0)] {
+        let op = |p: &Plan| p.ops.iter().find(|o| o.name == name).unwrap().clone();
+        let (a, b) = (op(&bf16), op(&bf12));
+        assert_eq!((a.bytes_per_token / launches - res, b.bytes_per_token / launches - res), (bf16_bytes, bf12_bytes), "{name}");
+        assert!(b.shape.ends_with(" (12-bit rows)") && b.format == a.format, "{name}");
+        let g = |p: &Plan| p.gemv.iter().find(|g| g.linear == name).unwrap().clone();
+        let (x, y) = (g(&bf16), g(&bf12));
+        assert!(y.bf12 && !x.bf12, "{name}");
+        // The BF16 kernel's launch: one block of hidden / 8 = 320 threads per output row.
+        assert_eq!((y.grid, y.warps_per_block, y.rows_per_warp, y.smem_bytes), (x.grid, x.warps_per_block, x.rows_per_warp, x.smem_bytes), "{name}");
+        assert_eq!((y.warps_per_block, y.hc.as_ref().unwrap()), (10, x.hc.as_ref().unwrap()), "{name}");
+        assert!((y.est_us / x.est_us - bf12_bytes / bf16_bytes).abs() < 1e-3, "{name}");
+    }
+    let total = |p: &Plan| p.ops.iter().filter(|o| o.name.starts_with("hc_down")).map(|o| o.bytes_per_token).sum::<f64>() - 97.0 * res;
+    assert_eq!((total(&bf16), total(&bf12)), (643_563_520.0, 482_924_032.0));
+    // The up kernel is unchanged.
+    let up = |p: &Plan| serde_json::to_value(p.gemv.iter().find(|g| g.linear == "hc_up").unwrap()).unwrap();
+    assert_eq!(up(&bf12), up(&bf16));
+    let resident = (bf16.budget.weight_gib - bf12.budget.weight_gib) * (1u64 << 30) as f64;
+    let head_saving = 1_271_398_400.0 - (955_535_360.0 + 8.0 + 4.0 * 1_241_600.0);
+    assert!((resident - head_saving - DOWN_RESIDENT_SAVING).abs() < 64.0, "{resident}");
+}
+
+#[test]
+fn a_mixer_with_another_stream_count_fails_planning_by_name() {
+    let mut v = common::raw();
+    v["text_config"]["hc_count"] = json!(2);
+    let s = ModelSpec::from_json(&v.to_string(), None).unwrap();
+    assert!(stored(&s, Bf16Storage::Checkpoint).is_ok());
+    let e = format!("{:#}", stored(&s, Bf16Storage::Bf12).unwrap_err());
+    assert!(e.contains("hc_down_inject cannot be planned with BF16 storage bf12") && e.contains("4 streams, this one has 2") && e.contains("--bf16-storage checkpoint"), "{e}");
+}
+
+#[test]
+fn a_mixer_whose_shape_gets_no_down_kernel_fails_planning_by_name() {
+    // Four streams of 128 (a 512-wide residual, which the by-thread layout holds) and a tied head,
+    // so neither the stream count, the width nor the head check fails first: the down kernel needs
+    // hidden a multiple of 256.
+    let mut v = common::raw();
+    v["text_config"]["hidden_size"] = json!(128);
+    v["tie_word_embeddings"] = json!(true);
+    v["text_config"]["tie_word_embeddings"] = json!(true);
+    let s = ModelSpec::from_json(&v.to_string(), None).unwrap();
+    let e = format!("{:#}", stored(&s, Bf16Storage::Bf12).unwrap_err());
+    assert!(e.contains("hc_down_inject cannot be planned with BF16 storage bf12") && e.contains("hidden a multiple of 256")
+        && e.contains("this mixer has hidden 128") && e.contains("--bf16-storage checkpoint"), "{e}");
 }
 
 /// `p` without its storage notes and with nothing else changed.
@@ -105,9 +176,13 @@ fn a_tied_head_keeps_its_stored_form_and_the_plan_says_why() {
     assert!(s.tie_embeddings);
     let (bf16, bf12) = (stored(&s, Bf16Storage::Checkpoint).unwrap(), stored(&s, Bf16Storage::Bf12).unwrap());
     let notes = storage_notes(&bf12);
-    assert!(notes.len() == 1 && notes[0].contains("tied to the embedding") && notes[0].contains("nothing is packed"), "{notes:?}");
-    assert_eq!(without_notes(&bf12), json_of(&bf16));
-    assert_eq!(codegen::generate(&bf12).files, codegen::generate(&bf16).files);
+    assert!(notes.iter().any(|n| n.contains("lm_head is tied to the embedding") && n.contains("keeps its stored form")), "{notes:?}");
+    assert!(notes.contains(&"BF16 storage bf12: packed in the lossless 12-bit form: hc_down_inject, hc_down_final"), "{notes:?}");
+    // The head is planned as stored; only the down linears changed.
+    let head = |p: &Plan| (serde_json::to_value(p.gemv.iter().find(|g| g.linear == "lm_head").unwrap()).unwrap(),
+        serde_json::to_value(p.ops.iter().find(|o| o.name == "lm_head").unwrap()).unwrap());
+    assert_eq!(head(&bf12), head(&bf16));
+    assert!(bf12.gemv.iter().filter(|g| g.bf12).all(|g| g.linear.starts_with("hc_down")));
 }
 
 #[test]
@@ -169,8 +244,8 @@ fn a_packed_head_gets_the_12_bit_gemv_and_no_bf16_gemv() {
     assert!(src12.contains("constexpr int N = 248320, K = 2560, WARPS = 8, RPW = 4;\n// A row is STEPS steps"));
     // It waits for its predecessor like the kernel it replaces, so the graph keeps its PDL edge.
     assert_eq!(g12.pdl, g16.pdl);
-    // Every other manifest entry is the same.
-    let others = |g: &codegen::Generated| serde_json::to_value(g.kernels.iter().filter(|k| k.entry != "gemv_lm_head").collect::<Vec<_>>()).unwrap();
+    // Every manifest entry but the packed linears' is the same.
+    let others = |g: &codegen::Generated| serde_json::to_value(g.kernels.iter().filter(|k| !PACKED.iter().any(|p| k.entry == format!("gemv_{p}"))).collect::<Vec<_>>()).unwrap();
     assert_eq!(others(&g12), others(&g16));
     codegen::require_generated_for(&bf12, &g12).unwrap();
     assert!(codegen::require_generated_for(&bf16, &g12).is_err(), "a packed manifest is not the BF16 plan's");
@@ -208,9 +283,109 @@ fn the_decode_step_binds_the_packed_rows_and_both_tables() {
     assert_eq!(args[..3], ["lm_head.weight.bf12", "lm_head.weight.bf12_table", "lm_head.weight.bf12_escapes"].map(|n| Buffer::Packed(Stage::Head, n)));
     assert_eq!(args[3..], args16[1..], "the same activation and logits");
     assert_eq!(args[0].checkpoint_name().as_deref(), Some("lm_head.weight.bf12"));
-    // A manifest and a plan that disagree on the head's storage do not bind.
-    assert!(p12.bind(&g16).unwrap_err().to_string().contains("gemv_lm_head"));
-    assert!(p16.bind(&g12).unwrap_err().to_string().contains("gemv_lm_head"));
+    // A manifest and a plan that disagree on the head's storage alone do not bind.
+    let mut head_only = bf12.clone();
+    head_only.gemv.iter_mut().filter(|g| g.linear.starts_with("hc_down")).for_each(|g| g.bf12 = false);
+    let g_head = codegen::generate(&head_only);
+    assert!(DecodeProgram::build(&head_only, 1).unwrap().bind(&g16).unwrap_err().to_string().contains("gemv_lm_head"));
+    assert!(p16.bind(&g_head).unwrap_err().to_string().contains("gemv_lm_head"));
     // The arena is the same: only weights changed.
     assert_eq!(p12.arena(&b12, 4096, 1).unwrap().bytes(), p16.arena(&b16, 4096, 1).unwrap().bytes());
+}
+
+#[test]
+fn packed_down_linears_get_the_12_bit_down_kernel_and_no_bf16_down_kernel() {
+    let s = flash_next();
+    let (bf16, bf12) = (stored(&s, Bf16Storage::Checkpoint).unwrap(), stored(&s, Bf16Storage::Bf12).unwrap());
+    let (g16, g12) = (codegen::generate(&bf16), codegen::generate(&bf12));
+    let entry = |g: &codegen::Generated, e: &str| g.kernels.iter().find(|k| k.entry == e).unwrap().clone();
+    let (src16, src12) = (model_cu(&g16), model_cu(&g12));
+    for e in ["gemv_hc_down_inject", "gemv_hc_down_final"] {
+        let (k16, k12) = (entry(&g16, e), entry(&g12, e));
+        assert_eq!(k16.args, codegen::HC_DOWN_ARGS.to_vec());
+        assert_eq!(k12.args, ["P_down", "table_down", "escapes_down", "P_inject", "table_inject", "escapes_inject",
+            "state", "block_output", "injection", "norm_weight", "state_out", "normalized", "y"]);
+        // The BF16 kernel's launch: one block of 320 threads per output row.
+        assert_eq!((k12.status, k12.grid, k12.block, k12.dyn_smem), ("generated", k16.grid, k16.block, k16.dyn_smem), "{e}");
+        assert_eq!(src12.matches(&format!("\n{e}(")).count(), 1, "{e}");
+        assert!(src12.contains(&format!("{e}(const unsigned char* __restrict__ Pd, const unsigned* __restrict__ Td, const unsigned* __restrict__ Ed,")), "{e}");
+        assert!(src16.contains(&format!("{e}(const bf16* __restrict__ Wd")) && !src12.contains(&format!("{e}(const bf16* __restrict__ Wd")), "{e}");
+        // Thread t's three packed loads and the row's base come before the wait, the step's data after it.
+        let body = codegen::kernel_body(src12, e).unwrap();
+        let wait = body.find("pdl_entry();").unwrap();
+        for load in ["__ldcs(reinterpret_cast<const uint4*>(pr) + 2 * t)", "__ldcs(reinterpret_cast<const uint4*>(pr) + 2 * t + 1)",
+            "__ldcs(reinterpret_cast<const uint4*>(pr + R) + t)", "__ldg(range + 1)"] {
+            assert!(body.find(load).is_some_and(|i| i < wait), "{e}: {load}");
+        }
+        assert_eq!(body.matches("__ldcs(").count(), 3, "{e}: 3 loads of packed bytes where the BF16 kernel issues 4");
+        for step in ["state)[", "block)[", "inj[s]"] {
+            assert!(body.find(step).is_some_and(|i| i > wait), "{e}: {step} is read after the wait");
+        }
+        assert!(body.contains("decode8(") && body.contains("p = fmaf(we[j], __bfloat162float(v[j]), p);"), "{e}");
+    }
+    // The source holds no BF16 down kernel at all, and the 12-bit kernel's constants are Flash Next's.
+    assert!(!src12.contains("const bf16* __restrict__ Wd") && src16.contains("const bf16* __restrict__ Wd"));
+    assert!(src12.contains("constexpr int N = 324, H = 2560, S = 4, L = 320, R = S * H, HC = H / 8, NW = HC / 32, ROW = R + R / 2;"));
+    // Both wait for their predecessor, as the BF16 kernels do.
+    for e in ["gemv_hc_down_inject", "gemv_hc_down_final"] {
+        assert!(g12.pdl.iter().any(|p| p == e) && g16.pdl.iter().any(|p| p == e), "{e}");
+    }
+    // The up kernel is unchanged, entry and source.
+    assert_eq!(serde_json::to_value(entry(&g12, "gemv_hc_up")).unwrap(), serde_json::to_value(entry(&g16, "gemv_hc_up")).unwrap());
+    assert_eq!(codegen::kernel_body(src12, "gemv_hc_up"), codegen::kernel_body(src16, "gemv_hc_up"));
+    codegen::require_generated_for(&bf12, &g12).unwrap();
+}
+
+#[test]
+fn a_packed_hyperconnection_linear_without_a_12_bit_kernel_stays_planned() {
+    // hc_up is not eligible; a plan edited to pack it gets no kernel, never the BF16 up kernel.
+    let mut p = stored(&flash_next(), Bf16Storage::Bf12).unwrap();
+    p.gemv.iter_mut().find(|g| g.linear == "hc_up").unwrap().bf12 = true;
+    let g = codegen::generate(&p);
+    let k = g.kernels.iter().find(|k| k.entry == "gemv_hc_up").unwrap();
+    assert_eq!(k.status, "planned");
+    assert!(!model_cu(&g).contains("\ngemv_hc_up("));
+}
+
+#[test]
+fn every_mixer_stage_binds_both_matrices_packed_by_thread() {
+    use sparkforge::engine::binding::Buffer;
+    use sparkforge::engine::program::{DecodeProgram, Stage};
+    let s = flash_next();
+    let (bf16, bf12) = (stored(&s, Bf16Storage::Checkpoint).unwrap(), stored(&s, Bf16Storage::Bf12).unwrap());
+    let (g16, g12) = (codegen::generate(&bf16), codegen::generate(&bf12));
+    let (p16, p12) = (DecodeProgram::build(&bf16, 1).unwrap(), DecodeProgram::build(&bf12, 1).unwrap());
+    let (b16, b12) = (p16.bind(&g16).unwrap(), p12.bind(&g12).unwrap());
+    b12.require_complete().unwrap();
+    let downs = |b: &sparkforge::engine::binding::BoundDecode<'_>| b.launches.iter().filter(|l| l.kernel.entry.starts_with("gemv_hc_down")).map(|l| (l.stage, l.kernel.entry.clone(), l.args.clone(), l.pdl)).collect::<Vec<_>>();
+    let (d16, d12) = (downs(&b16), downs(&b12));
+    // 96 injecting mixers and the final one, in the same stages and order, each still behind a PDL edge.
+    assert_eq!(d12.len(), 97);
+    assert_eq!(d12.iter().filter(|d| d.1 == "gemv_hc_down_final").count(), 1);
+    for ((stage, e, args, pdl), (stage16, e16, args16, pdl16)) in d12.iter().zip(&d16) {
+        assert_eq!((stage, e, pdl), (stage16, e16, pdl16));
+        let p = |name| Buffer::Packed(*stage, name);
+        assert_eq!(args[..3], [p("input_mix_weight_down.weight.bf12_by_thread"), p("input_mix_weight_down.weight.bf12_table"), p("input_mix_weight_down.weight.bf12_escapes")], "{stage:?}");
+        if *stage == Stage::MixFinal {
+            assert_eq!(args[3..6], [Buffer::Null; 3], "the final mixer has no injection matrix");
+            assert_eq!(args16[1], Buffer::Null);
+        } else {
+            assert_eq!(args[3..6], [p("block_inject_weight.weight.bf12_by_thread"), p("block_inject_weight.weight.bf12_table"), p("block_inject_weight.weight.bf12_escapes")], "{stage:?}");
+            assert_eq!(args16[1], Buffer::Weight(*stage, "block_inject_weight.weight"));
+        }
+        assert_eq!(args16[0], Buffer::Weight(*stage, "input_mix_weight_down.weight"));
+        assert_eq!(args[6..], args16[2..], "{stage:?}: the same state, block, injection, norm and outputs");
+    }
+    assert_eq!(d12[0].2[0].checkpoint_name().as_deref(), Some("layers.0.attn_hyper_connection.input_mix_weight_down.weight.bf12_by_thread"));
+    // The arena is the same: only weights changed.
+    assert_eq!(p12.arena(&b12, 4096, 1).unwrap().bytes(), p16.arena(&b16, 4096, 1).unwrap().bytes());
+    // A manifest and a plan that disagree on the down linears' storage do not bind.
+    let mut head_only = bf12.clone();
+    head_only.gemv.iter_mut().filter(|g| g.linear.starts_with("hc_down")).for_each(|g| g.bf12 = false);
+    let e = DecodeProgram::build(&head_only, 1).unwrap().bind(&g12).unwrap_err().to_string();
+    assert!(e.contains("gemv_hc_down"), "{e}");
+    let mut down_only = bf16.clone();
+    down_only.gemv.iter_mut().filter(|g| g.linear.starts_with("hc_down")).for_each(|g| g.bf12 = true);
+    let e = DecodeProgram::build(&down_only, 1).unwrap().bind(&g16).unwrap_err().to_string();
+    assert!(e.contains("gemv_hc_down"), "{e}");
 }

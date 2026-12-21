@@ -192,14 +192,69 @@ GEMVs (1.4 ms), router (0.36 ms), then fewer bytes: FP8 or lossless 12-bit stora
 - **Limits.** One model, one checkpoint (`6909a5be`), one session. A matrix with more than 64 escapes in a row, or
   more than one per 512 weights overall, fails the load by name; this checkpoint's `lm_head` has at most 5 in a row.
   Load time: the read-back took 11.7–11.9 s against 11.0–11.2 s in the six runs of each kind. The step is still above
-  the 32 ms target of SHA-916 by up to 0.1 ms. The HyperConnection, router and PLE matrices (1,475 MB of BF16 per
-  token) are not packed yet; they fit the format on this checkpoint (sparkforge-probes
-  `SHA-916-decode-byte-budget/README.md` §4) but run in other kernels, untimed with 12-bit rows.
+  the 32 ms target of SHA-916 by up to 0.1 ms; packing the HyperConnection down linears as well brings it below
+  (next section). The HyperConnection up, router and PLE matrices (about 831 MB of BF16 per token) are not packed yet;
+  they fit the format on this checkpoint (sparkforge-probes `SHA-916-decode-byte-budget/README.md` §4) but run in
+  other kernels, untimed with 12-bit rows.
 - **To falsify:** `SHA-916-decode-byte-budget/bf12-step/run-series.sh` with a new drawn order; a pair in which the
   run with the option is not faster, or any run whose output ids differ, contradicts the above.
 
 Runs: sparkforge-probes `runs/2026-12-19-SHA-916-bf12-verify-flash-next-227c106-{1,2}` and
 `runs/2026-12-20-SHA-916-bf12-{b,c}{1..6}-4096`, order `SHA-916-decode-byte-budget/bf12-step/order-bf12.json`.
+
+### Lossless 12-bit storage for the HyperConnection down linears (same option)
+
+**Conclusion.** With `--bf16-storage bf12`, packing the HyperConnection down linears as well as `lm_head` takes the 4K
+decode step from 32.00–32.13 ms to 31.44–31.67 ms with the same output tokens, below SHA-916's 32 ms target, measured
+on spark-5 on 2026-12-21.
+
+- **What it is (source: `src/codegen.rs` `HC_DOWN_BF12`, `src/bf12.rs` `Layout::ByThread`).** The down kernel's
+  weights (`hc_down_inject`: 320 down rows plus 4 injection rows, 10,240 wide; `hc_down_final`: 320 rows) are packed
+  in the same 12-bit format, laid out by thread: each of the CTA's 320 threads reads its 32 sign-and-mantissa bytes as
+  two 16-byte loads and its 16 exponent bytes as one, before the PDL wait, as the BF16 kernel reads its rows. Each
+  weight's BF16 bits are rebuilt in registers and summed in the BF16 kernel's order. A mixer of other than 4 streams
+  fails planning by name.
+- **Bytes (planner).** The down linears read 482.9 MB per token in place of 643.6 MB; with `lm_head` the context-free
+  step is 6,861 MB in place of 7,022 MB (7,338 MB without the option).
+- **Kernel (measured, `verify --bench --bf16-storage bf12`, sparkforge `3632696`, lane up and idle at the start;
+  every BF16 time is from the same run, in the same mode).** Outputs, `state_out` and `normalized` are bitwise those of
+  the BF16 down kernel on every input; a wrong row base, a wrong escape and a zeroed stream-boundary escape are each
+  caught. The check's weights put 64 escapes in one row of each matrix, so their times are not the checkpoint's (at
+  most 29 in a row); the escape-free column reads zeroed packed rows, rotated over at least three L2s of the bytes
+  read.
+
+  | row | 12-bit, checked weights | 12-bit, escape-free | BF16 |
+  |---|---|---|---|
+  | `gemv_hc_down_inject` | 31.0 µs (1.066) | 23.2 µs (0.798) | 29.1 µs |
+  | `gemv_hc_down_inject pdl` | 27.3 µs (1.028) | 20.2 µs (0.758), 246 GB/s | 26.6 µs |
+  | `gemv_hc_down_final` | 26.0 µs (0.906) | 23.3 µs (0.811) | 28.7 µs |
+  | `gemv_hc_down_final pdl` | 20.6 µs (0.797) | 20.4 µs (0.791) | 25.8 µs |
+  | `hc_mixer` (down then up) | — | 51.6 µs (0.852) | 60.5 µs |
+  | `hc_mixer pdl` | — | 44.8 µs (0.872) | 51.4 µs |
+
+  The BF16 mixer read 56.6–56.7 µs plain and 49.3–49.4 µs chained in two earlier runs (`bc01356`, `6bbc4ce`), so the
+  mixer ratio is 0.85–0.91 across runs (cause of the spread unverified; the lane was checked idle only at the start).
+  An earlier escape-free run at `6bbc4ce` rotated only 8 copies of 4.98 MB, below three L2s, and read up to 265 GB/s,
+  above the floor: superseded. 62 registers a thread against 69 (`nvcc -Xptxas -v`), which leaves room for 3 CTAs of
+  320 threads per SM instead of 2 by the register budget (inferred).
+- **Step (measured, six randomized pairs of full-model `generate` runs at a 4,096-token prompt, 256 steps, one lane
+  stop; base main `01f7f93`, change `8ebe170`, both with the option).** Base 32.000–32.134 ms, change 31.437–31.666
+  ms. Every pair favours the change by 0.467–0.563 ms (mean 0.499 ms; exact randomization p = 1/64, verdict GAIN).
+  All 12 runs printed the same 256 output ids.
+- **Mechanism (measured in part).** On escape-free rows the 12-bit down kernel takes 0.76–0.81 of the BF16
+  kernel's time for 0.75 of its bytes, so it stays close to bound by bytes read, saving about 6 µs a launch. With the
+  check's weights it is slower because one row holds 64 escapes and each CTA owns one row: the slowest row sets the
+  kernel's time (inferred from the two columns; not profiled). The whole mixer saves 5–9 µs, and 96 mixers × about
+  5 µs is the 0.50 ms the step gained. A timing-only kernel that skipped one stream's loads had gained 0.243 ms
+  (probes `SHA-916-decode-byte-budget/hc-bytes`). An earlier reading of `bc01356`'s rows, that the down kernel alone
+  was slower and the gain was only in the pair, compared escape-heavy and escape-free weights and is withdrawn.
+- **Limits.** One model, one checkpoint (`6909a5be`), one session. Load: weights copied in 30.9–33.4 s and read back
+  in 12.1–12.7 s, against 30.5–30.9 s and 11.8–12.0 s for main with the option.
+- **To falsify:** `SHA-916-decode-byte-budget/bf12-hcdown/run-series.sh` with a new drawn order; a pair in which the
+  change is not faster, or any run whose output ids differ, contradicts the above.
+
+Runs: sparkforge-probes `runs/2026-12-21-SHA-916-bf12-hcdown-verify-flash-next-3632696` (earlier: `-6bbc4ce`, `-bc01356`, `-8ebe170-idle`) and
+`runs/2026-12-21-SHA-916-hcdown-{b,c}{1..6}-4096`, order `SHA-916-decode-byte-budget/bf12-hcdown/order-hcdown.json`.
 
 ## 4. Dense models, for reference
 

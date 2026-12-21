@@ -22,7 +22,8 @@ enum PleArg { Disk, Resident }
 enum Storage {
     /// As the checkpoint stores them, 2 bytes a weight
     Checkpoint,
-    /// Lossless 12-bit rows for each eligible matrix (lm_head of a hybrid model, when BF16 and untied)
+    /// Lossless 12-bit rows for each eligible matrix of a hybrid model (lm_head when BF16 and
+    /// untied, the HyperConnection down and injection matrices when the mixer has 4 streams)
     Bf12,
 }
 
@@ -216,8 +217,9 @@ enum Cmd {
         /// the previous one finishes (programmatic dependent launch off)
         #[arg(long)]
         no_pdl: bool,
-        /// Flash Next: how BF16 decode matrices are held in GPU memory. `bf12` packs lm_head into
-        /// lossless 12-bit rows (the same output bits, three quarters of the bytes read per token)
+        /// Flash Next: how BF16 decode matrices are held in GPU memory. `bf12` packs lm_head and the
+        /// HyperConnection down matrices into lossless 12-bit rows (the same output bits, three
+        /// quarters of the bytes read per token)
         #[arg(long, value_enum, default_value = "checkpoint")]
         bf16_storage: Storage,
         /// Serve the step pipe instead (dense BF16): read one JSON request per line on stdin
@@ -639,8 +641,9 @@ struct Common {
     /// are matched by path from config.json alone)
     #[arg(long)]
     checkpoint: Option<PathBuf>,
-    /// How BF16 decode matrices are held in GPU memory. `bf12` packs lm_head of a hybrid model
-    /// into lossless 12-bit rows (the same output bits, three quarters of the bytes read per token)
+    /// How BF16 decode matrices are held in GPU memory. `bf12` packs lm_head and the
+    /// HyperConnection down matrices of a hybrid model into lossless 12-bit rows (the same output
+    /// bits, three quarters of the bytes read per token)
     #[arg(long, value_enum, default_value = "checkpoint")]
     bf16_storage: Storage,
 }
