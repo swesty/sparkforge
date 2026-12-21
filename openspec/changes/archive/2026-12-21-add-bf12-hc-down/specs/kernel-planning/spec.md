@@ -6,8 +6,8 @@
 
 BF16 storage SHALL be `checkpoint` unless the caller selects `bf12`. With `bf12`, each eligible linear is planned
 in the 12-bit form and every other linear is unchanged. The eligible linears are those of a hybrid model that are
-BF16 and are one of: `lm_head`, when it is not tied to the embedding; `hc_down_inject` and `hc_down_final`, when
-the mixer has 4 streams. The plan SHALL list which linears are packed.
+BF16 and are one of: `lm_head`, when it is not tied to the embedding; `hc_down_inject` and `hc_down_final`. The
+plan SHALL list which linears are packed.
 
 #### Scenario: Default
 - **WHEN** no storage option is given
@@ -18,18 +18,33 @@ the mixer has 4 streams. The plan SHALL list which linears are packed.
 - **THEN** the head is planned in its stored form and a plan note says why
 
 #### Scenario: Nothing eligible
-- **WHEN** `bf12` storage is selected for a model with no eligible linear
+- **WHEN** `bf12` storage is selected for a model with no eligible linear and no BF16 HyperConnection down linear
 - **THEN** planning succeeds, no linear is packed, and a plan note says so
 
 #### Scenario: Flash Next
 - **WHEN** Flash Next is planned with `bf12` storage
 - **THEN** `lm_head`, `hc_down_inject` and `hc_down_final` are packed, `hc_up` and every other linear are not, and a plan note lists the three
 
+## ADDED Requirements
+
+### Requirement: A down linear the 12-bit kernel cannot take fails bf12 planning
+
+With `bf12` storage, a BF16 HyperConnection down linear that the 12-bit down kernel cannot take (a mixer of other
+than 4 streams, or a shape that gets no down kernel) SHALL fail planning, naming the linear, whatever else is or is
+not eligible.
+
 #### Scenario: A mixer the 12-bit down kernel does not support
 - **WHEN** `bf12` storage is selected for a hybrid model whose mixer has a stream count other than 4
 - **THEN** planning fails, naming the linear and the stream count
 
-## ADDED Requirements
+#### Scenario: A tied head and an unsupported mixer
+- **WHEN** `bf12` storage is selected for a hybrid model that ties `lm_head` to the embedding and whose mixer has 2 streams
+- **THEN** planning fails, naming the down linear and the stream count, although the head alone would leave nothing eligible
+
+#### Scenario: A mixer shape with no down kernel
+- **WHEN** `bf12` storage is selected for a hybrid model of 4 streams whose hidden size is not a multiple of 256
+- **THEN** planning fails, naming the linear and its hidden size
+
 
 ### Requirement: A packed HyperConnection down linear is budgeted at its packed bytes
 
