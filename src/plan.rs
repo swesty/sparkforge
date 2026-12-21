@@ -684,10 +684,20 @@ pub const WIDTH_ACCUMULATORS: u32 = 16;
 /// The width-`rows` variant of a BF16 or MXFP8 decode GEMV `g` (design D3, D4): the same warps and
 /// bytes, rows per warp the first of 4, 2, 1 that satisfies the M = 1 grid rule with at most
 /// `WIDTH_ACCUMULATORS` accumulators (MXFP8 keeps one row per warp), and all `rows` activation
-/// rows staged in shared memory. `None` for any other GEMV class.
+/// rows staged in shared memory. A HyperConnection kernel or a dense NVFP4 GEMV keeps its M = 1
+/// launch. `None` for any other GEMV class (routed experts, an M > 1 plan).
 pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target) -> Option<GemvPlan> {
-    if g.fp4.is_some() || g.rows != 1 {
+    if g.rows != 1 {
         return None;
+    }
+    // A dense NVFP4 GEMV keeps its M = 1 launch and K splits (design D3): each warp's weight tile
+    // serves all M rows, and the split partials are per row. Routed experts have the MoE layer's
+    // own variants.
+    if let Some(f) = &g.fp4 {
+        if f.experts > 0 || f.slots != 1 {
+            return None;
+        }
+        return Some(GemvPlan { rows, fp4: Some(Fp4Gemv { workspace_bytes: f.workspace_bytes * u64::from(rows), ..f.clone() }), ..g.clone() });
     }
     // The HyperConnection kernels keep their M = 1 launch: one CTA per down row or one warp per up
     // output, M tokens each, their static shared memory per token (design D2).

@@ -282,3 +282,30 @@ fn flash_next_mixed_moe_has_width_variants_on_the_u_max_grid() {
     }
     assert!(widths(FLASH_NEXT, &[]).unwrap().moe_mixed_widths.is_empty());
 }
+
+/// A dense NVFP4 GEMV keeps its M = 1 launch and K splits at every width (design D3), with a split
+/// partial per row; routed experts get no GEMV width variant (the MoE layer has its own).
+#[test]
+fn dense_nvfp4_widths_keep_the_m1_splits() {
+    let p = widths("configs/inkling-2-mini.json", &[4, 5, 8]).unwrap();
+    let g = codegen::generate(&p);
+    let mut seen = 0;
+    for m1 in p.gemv.iter().filter(|g| g.fp4.as_ref().is_some_and(|f| f.experts == 0)) {
+        let f1 = m1.fp4.as_ref().unwrap();
+        for rows in [4u32, 5, 8] {
+            let v = variant(&p, &m1.linear, rows);
+            let f = v.fp4.as_ref().unwrap();
+            assert_eq!((f.splits, f.kt_per_split, f.grid, f.counter_bytes), (f1.splits, f1.kt_per_split, f1.grid, f1.counter_bytes), "{} at {rows}", m1.linear);
+            assert_eq!(f.workspace_bytes, f1.workspace_bytes * u64::from(rows));
+            let e = format!("gemv_{}_m{rows}", m1.linear);
+            let k = g.kernels.iter().find(|k| k.entry == e).unwrap_or_else(|| panic!("{e} missing"));
+            assert_eq!((k.status, k.grid, k.dyn_smem), ("generated", f1.grid, 0), "{e}");
+            assert_eq!(k.args, codegen::FP4_ARGS.to_vec());
+            seen += 1;
+        }
+    }
+    assert!(seen >= 6, "inkling's dense NVFP4 GEMVs (qkv_proj, o_proj) at 3 widths: {seen}");
+    // Flash Next's NVFP4 linears are all routed experts.
+    let fl = widths(FLASH_NEXT, &[5]).unwrap();
+    assert!(fl.gemv_widths.iter().all(|g| g.fp4.is_none()));
+}

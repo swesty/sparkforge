@@ -3399,6 +3399,123 @@ extern "C" __global__ void __launch_bounds__(256)
 }
 "#;
 
+/// The width-M dense NVFP4 GEMV (`gemv_<linear>_m<M>`, design D2): appended to `GEMV_FP4`'s
+/// namespace by `fp4_width_source`.
+const GEMV_FP4_ROWS_KERNEL: &str = r#"// NVFP4 x BF16 decode GEMV at width M (dense): y[m][N] for M activation rows x[m][K], on the
+// M = 1 grid and K splits. Each warp's weight vectors, scale words and global scales serve all M
+// rows, and row m runs the M = 1 chain on them (fp4_tile_fma per K tile in order, the tail's zero
+// tiles included, the split partials summed in split order), so y[m] has the bits M = 1 gives x[m].
+// Partials are per row (partial[m][SPLITS][N]); one counter per tile covers every row.
+extern "C" __global__ void __launch_bounds__(256)
+@ENTRY@(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
+        const int* __restrict__ experts, const bf16* __restrict__ x, bf16* __restrict__ y,
+        float* __restrict__ partial, unsigned* __restrict__ count) {
+  using namespace @NS@;
+  static_assert(!GROUPED && X_STRIDE == 0, "width variants are dense");
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int nt = blockIdx.x * 8 + warp, split = blockIdx.y;
+  if (nt >= N_TILES) return;
+  const uint4* w = W + (size_t)nt * 32 + lane;
+  const unsigned* sf = reinterpret_cast<const unsigned*>(SF + nt * 64) + (lane & 15);
+  const int sbase = (lane >> 4) * 8 + ((lane & 15) >> 1);
+  const uint2* xr = reinterpret_cast<const uint2*>(x) + (lane & 1);  // row m from m * K/4
+  const int row0 = nt * 64 + (lane >> 1);
+  float gp[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) gp[p] = __ldg(gscale + seg_col(TILE_SEGMENTS ? nt * 64 : row0 + 16 * p));
+  float acc[M][4];
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int p = 0; p < 4; ++p) acc[m][p] = 0.f;
+  const int kt0 = split * KT_PER_SPLIT;
+  constexpr int U = @UNROLL@;
+  for (int i0 = 0; i0 < KT_PER_SPLIT; i0 += U) {
+    uint4 wv[U];
+    unsigned sc[U];
+    bool in[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int kt = kt0 + i0 + u;
+      in[u] = (KT_PER_SPLIT % U == 0 || i0 + u < KT_PER_SPLIT) && (!TAIL || kt < K_TILES);
+      if (in[u]) {
+        wv[u] = __ldcs(w + (size_t)kt * N_TILES * 32);
+        sc[u] = __ldg(sf + (size_t)kt * (N / 4));
+      } else {
+        wv[u] = make_uint4(0u, 0u, 0u, 0u);
+        sc[u] = 0u;
+      }
+    }
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int kt = kt0 + i0 + u;
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        const uint2 x0 = in[u] ? __ldg(xr + (size_t)m * (K / 4) + kt * 4) : make_uint2(0u, 0u);
+        const uint2 x1 = in[u] ? __ldg(xr + (size_t)m * (K / 4) + kt * 4 + 2) : make_uint2(0u, 0u);
+        fp4_tile_fma(wv[u], x0, x1, sc[u], sbase, gp, acc[m]);
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int p = 0; p < 4; ++p) acc[m][p] += __shfl_xor_sync(0xffffffffu, acc[m][p], 1);
+  if (SPLITS == 1) {
+    if (!(lane & 1)) {
+#pragma unroll
+      for (int m = 0; m < M; ++m)
+#pragma unroll
+        for (int p = 0; p < 4; ++p) y[(size_t)m * N + row0 + 16 * p] = __float2bfloat16(acc[m][p]);
+    }
+    return;
+  }
+  // Split-K with the M = 1 release/acquire pattern.
+  if (!(lane & 1)) {
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+      for (int p = 0; p < 4; ++p) partial[((size_t)m * SPLITS + split) * N + row0 + 16 * p] = acc[m][p];
+  }
+  __threadfence();
+  __syncwarp();
+  unsigned* cnt = count + nt;
+  unsigned prev = 0;
+  if (lane == 0) {
+    __threadfence();
+    prev = atomicAdd(cnt, 1u);
+    __threadfence();
+  }
+  prev = __shfl_sync(0xffffffffu, prev, 0);
+  if (prev != SPLITS - 1) return;
+  __syncwarp();
+  __threadfence();
+  for (int m = 0; m < M; ++m) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = nt * 64 + lane + 32 * h;
+      float sum = 0.f;
+#pragma unroll
+      for (int q = 0; q < SPLITS; ++q) sum += __ldcg(partial + ((size_t)m * SPLITS + q) * N + r);
+      y[(size_t)m * N + r] = __float2bfloat16(sum);
+    }
+  }
+  if (lane == 0) *cnt = 0u;
+}
+"#;
+
+/// The source of a dense NVFP4 width variant: `fp4_source`'s namespace with M added, then
+/// `GEMV_FP4_ROWS_KERNEL`.
+fn fp4_width_source(entry: &str, g: &crate::plan::GemvPlan, f: &crate::plan::Fp4Gemv) -> String {
+    let one = fp4_source(entry, g, f);
+    let split = one.find("// NVFP4 x BF16 decode GEMV").expect("GEMV_FP4 has its kernel comment");
+    let consts = "SPLITS = @SPLITS@, KT_PER_SPLIT = @KTPS@;";
+    assert_eq!(GEMV_FP4.matches(consts).count(), 1, "GEMV_FP4 declares its splits once");
+    let ns = one[..split].replacen(&format!("SPLITS = {}, KT_PER_SPLIT = {};", f.splits, f.kt_per_split),
+        &format!("SPLITS = {}, KT_PER_SPLIT = {}, M = {};", f.splits, f.kt_per_split, g.rows), 1);
+    ns + &fill(GEMV_FP4_ROWS_KERNEL, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.into()), ("UNROLL", FP4_UNROLL.min(f.kt_per_split).to_string())])
+}
+
 /// Argument names of every NVFP4 GEMV, dense or grouped (a dense one ignores `experts`; with one
 /// split, `partial` and `count` are unused).
 pub const FP4_ARGS: [&str; 8] = ["W", "SF", "gscale", "experts", "x", "y", "partial", "count"];
@@ -3530,9 +3647,10 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
         // The M = 1 kernel's arguments say whether it runs the GDN conv epilogue.
         let conv = p.gdn.as_ref().filter(|_| g.mxfp8 && m1 == GDN_IN_PROJ_ARGS);
         let hc = g.hc.as_ref().filter(|h| m1 == if h.kind == "down" { HC_DOWN_ARGS.to_vec() } else { HC_UP_ARGS.to_vec() });
-        let args = if g.mxfp8 && (m1 == MX8_ARGS || m1 == GDN_IN_PROJ_ARGS) || g.bf12 && m1 == BF12_ARGS || hc.is_some() {
+        let fp4 = g.fp4.as_ref().filter(|_| m1 == FP4_ARGS);
+        let args = if g.mxfp8 && (m1 == MX8_ARGS || m1 == GDN_IN_PROJ_ARGS) || g.bf12 && m1 == BF12_ARGS || hc.is_some() || fp4.is_some() {
             m1.clone()
-        } else if !g.mxfp8 && !g.bf12 && g.hc.is_none() && m1 == ["W", "x", "y"] {
+        } else if !g.mxfp8 && !g.bf12 && g.hc.is_none() && g.fp4.is_none() && m1 == ["W", "x", "y"] {
             vec!["W", "x", "y"]
         } else {
             continue;
@@ -3541,10 +3659,15 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
         let fits = g.smem_bytes <= p.target.smem_per_block_optin;
         if fits {
             if g.mxfp8 && !std::mem::replace(&mut rows_helpers, true) { *src += MX8_ROWS_HELPERS; }
-            *src += &match hc {
-                Some(h) => hc_width_source(&entry, g, h, p.model.rms_eps, hc_down_stride(p)),
-                None => width_source(&entry, g, conv),
+            *src += &match (hc, fp4) {
+                (Some(h), _) => hc_width_source(&entry, g, h, p.model.rms_eps, hc_down_stride(p)),
+                (None, Some(f)) => fp4_width_source(&entry, g, f),
+                (None, None) => width_source(&entry, g, conv),
             };
+        }
+        if let Some(f) = fp4 {
+            kernels.push(fp4_entry(entry, f));
+            continue;
         }
         kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes,
             status: if fits { "generated" } else { "planned" }, args });

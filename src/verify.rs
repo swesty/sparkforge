@@ -3820,6 +3820,108 @@ enum WidthWeights {
 }
 
 impl Ctx<'_> {
+    /// Every generated dense NVFP4 width variant (gpu-verification "Width variants are checked
+    /// against f64", "... match M = 1 bitwise per row", "... are timed against M = 1"), on one set
+    /// of random NVFP4 weights and up to 8 activation rows:
+    /// - each row against its f64 reference;
+    /// - each row bit for bit against the M = 1 kernel run on that row alone, with distinct rows and
+    ///   with every row equal to row 0;
+    /// - with more than one split, the replay check of `fp4_gemv` at every width: 63 more launches
+    ///   on the same workspace and counters, then the first input again over a NaN sentinel, which
+    ///   must give the first launch's bits, with every counter back at 0;
+    /// - with `--bench`, its time over dense copies rotated past 3 x L2 (as `fp4_time`), and its
+    ///   GB/s against the M = 1 kernel's in this run.
+    fn fp4_widths(&mut self) -> Result<()> {
+        use crate::fp4::{Operands, Rng as FpRng};
+        let s = self.e.stream().clone();
+        let mut linears: Vec<String> = vec![];
+        for g in self.p.gemv_widths.iter().filter(|g| g.fp4.is_some()) {
+            if !linears.contains(&g.linear) { linears.push(g.linear.clone()); }
+        }
+        for lin in linears {
+            let base = format!("gemv_{lin}");
+            let Some(m1) = self.p.gemv.iter().find(|g| g.linear == lin).cloned() else { continue };
+            let Some(f1p) = m1.fp4.clone() else { continue };
+            let Some((k1, f1)) = kernel(self.g, self.e, &base) else { continue };
+            let widths: Vec<crate::plan::GemvPlan> = self.p.gemv_widths.iter()
+                .filter(|g| g.linear == lin && kernel(self.g, self.e, &format!("{base}_m{}", g.rows)).is_some()).cloned().collect();
+            if widths.is_empty() { continue; }
+            let (n, kk, splits) = (m1.n as usize, m1.k as usize, f1p.splits as usize);
+            let tiles = n / crate::plan::FP4_TILE_N as usize;
+            let rows = widths.iter().map(|g| g.rows as usize).max().unwrap_or(1);
+            let ops = Operands::random(&f1p, n, kk, 1, &mut FpRng(self.rng.next_u64() | 1));
+            let (w, sf) = ops.packed()?;
+            let (dw, dsf, dgs, did) = (s.memcpy_stod(&w)?, s.memcpy_stod(&sf)?, s.memcpy_stod(&ops.gscale)?, s.memcpy_stod(&[0i32])?);
+            let x = self.rng.bf16(rows * kk);
+            // A launch of `f` on `m` rows `xs`, on the given workspace and counters.
+            let launch = |f: &CudaFunction, k: &KernelEntry, m: usize, xs: &CudaSlice<u16>, part: &mut CudaSlice<f32>, cnt: &mut CudaSlice<u32>| -> Result<Vec<u16>> {
+                let mut dy = s.memcpy_stod(&vec![0xffffu16; m * n])?;
+                unsafe {
+                    s.launch_builder(f).arg(&dw).arg(&dsf).arg(&dgs).arg(&did).arg(xs).arg(&mut dy).arg(&mut *part).arg(&mut *cnt)
+                        .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                };
+                Ok(s.memcpy_dtov(&dy)?)
+            };
+            let mut p1 = s.alloc_zeros::<f32>((splits * n).max(1))?;
+            let mut c1 = s.alloc_zeros::<u32>(tiles.max(1))?;
+            let one: Vec<Vec<u16>> = (0..rows).map(|m| launch(f1, k1, 1, &s.memcpy_stod(&x[m * kk..(m + 1) * kk])?, &mut p1, &mut c1)).collect::<Result<_>>()?;
+            let refs: Vec<Vec<f64>> = (0..rows).map(|m| ops.reference(&f1p, &[], &x[m * kk..(m + 1) * kk].iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>())).collect::<Result<_>>()?;
+            let bytes = n * kk / 2 + n * kk / 16;
+            let list = |v: &[usize]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
+            for wp in &widths {
+                let entry = format!("{base}_m{}", wp.rows);
+                let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
+                let m = wp.rows as usize;
+                let mut part = s.alloc_zeros::<f32>((m * splits * n).max(1))?;
+                let mut cnt = s.alloc_zeros::<u32>(tiles.max(1))?;
+                let dxd = s.memcpy_stod(&x[..m * kk])?;
+                let dxe = s.memcpy_stod(&x[..kk].repeat(m))?;
+                let got = launch(f, k, m, &dxd, &mut part, &mut cnt)?;
+                // Rows of `got` that differ from M = 1 on row `want(r)`.
+                let differ = |got: &[u16], want: fn(usize) -> usize| -> Vec<usize> { (0..m).filter(|&r| got[r * n..(r + 1) * n] != one[want(r)][..]).collect() };
+                let distinct = differ(&got, |r| r);
+                let equal = differ(&launch(f, k, m, &dxe, &mut part, &mut cnt)?, |_| 0);
+                let err = (0..m).map(|r| max_err(&to_f32(&got[r * n..(r + 1) * n]), &refs[r])).fold(0f64, f64::max);
+                let mut ok = distinct.is_empty() && equal.is_empty();
+                let mut case = format!("M {m}, N {n} K {kk}, {splits} split(s) as M = 1, ");
+                case += &if ok { "every row has the M = 1 bits (distinct rows and all rows equal)".to_string() } else {
+                    format!("ROWS [{}] DIFFER FROM M = 1 WITH DISTINCT ROWS, ROWS [{}] WITH ALL ROWS EQUAL", list(&distinct), list(&equal))
+                };
+                if splits > 1 {
+                    for i in 0..63 { launch(f, k, m, if i % 2 == 0 { &dxe } else { &dxd }, &mut part, &mut cnt)?; }
+                    let same = launch(f, k, m, &dxd, &mut part, &mut cnt)? == got && s.memcpy_dtov(&cnt)?.iter().all(|&c| c == 0);
+                    case += if same { ", replay bitwise identical with counters reset" } else { ", REPLAY DIFFERS OR A COUNTER IS LEFT SET" };
+                    ok &= same;
+                }
+                let us = if self.o.bench {
+                    let l2 = self.p.target.l2_bytes as usize;
+                    let copies = if bytes < 3 * l2 { (3 * l2).div_ceil(bytes) } else { 1 };
+                    let (wb, sb) = (n * kk / 2, n * kk / 16);
+                    let (bw, bs) = (s.alloc_zeros::<u8>(copies * wb)?, s.alloc_zeros::<u8>(copies * sb)?);
+                    let bg = s.alloc_zeros::<f32>(f1p.segments.len().max(1) * 4)?;
+                    let mut dy = s.alloc_zeros::<u16>(m * n)?;
+                    let t = time_us(&s, 30.max(copies as u32), |i| {
+                        let c = i as usize % copies;
+                        let (w, sf) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));
+                        unsafe {
+                            s.launch_builder(f).arg(&w).arg(&sf).arg(&bg).arg(&did).arg(&dxd).arg(&mut dy).arg(&mut part).arg(&mut cnt)
+                                .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                        };
+                        Ok(())
+                    })?;
+                    let gbs = bytes as f64 / (t * 1e3);
+                    case += &match self.rows.gbs(&base) {
+                        Some(one) => format!(", {gbs:.0} GB/s = {:.0}% of {base}'s {one:.0} GB/s in this run", 100.0 * gbs / one),
+                        None => format!(", {gbs:.0} GB/s ({base} untimed)"),
+                    };
+                    Some(t)
+                } else { None };
+                self.push(&entry, case, if ok { err } else { f64::INFINITY }, us, bytes as f64);
+            }
+        }
+        Ok(())
+    }
+
     /// Every generated BF16 and MXFP8 width variant `gemv_<linear>_m<M>`, one linear at a time on
     /// one set of weights and up to 8 seeded activation rows (gpu-verification "Width variants are
     /// checked against f64", "... match M = 1 bitwise per row", "... are timed against M = 1"):
@@ -3847,8 +3949,9 @@ impl Ctx<'_> {
             let widths: Vec<crate::plan::GemvPlan> = self.p.gemv_widths.iter()
                 .filter(|g| g.linear == lin && kernel(self.g, self.e, &format!("{base}_m{}", g.rows)).is_some()).cloned().collect();
             let Some(m1) = self.p.gemv.iter().find(|g| g.linear == lin).cloned() else { continue };
-            // The HyperConnection kernels have inputs of their own (`hc_widths`).
-            if m1.hc.is_some() {
+            // The HyperConnection kernels and dense NVFP4 GEMVs have inputs of their own
+            // (`hc_widths`, `fp4_widths`).
+            if m1.hc.is_some() || m1.fp4.is_some() {
                 continue;
             }
             let Some((k1, f1)) = kernel(self.g, self.e, &base) else { continue };
@@ -4214,6 +4317,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.gemvs().context("gemv")?;
     c.width_gemvs().context("gemv width variants")?;
     c.hc_widths().context("HyperConnection width variants")?;
+    c.fp4_widths().context("NVFP4 width variants")?;
     c.router_widths().context("MoE router width variants")?;
     c.moe_mixed_widths().context("F9 MoE width variants")?;
     c.gdn_recurrence().context("gdn recurrence")?;
