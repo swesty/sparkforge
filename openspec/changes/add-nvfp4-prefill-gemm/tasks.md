@@ -103,7 +103,7 @@ idle; ask before stopping it. Hand-written probes and data go in sparkforge-prob
 
 ## 8. Integration
 
-- [ ] 8.1 Run `openspec validate add-nvfp4-prefill-gemm --strict`, `cargo test` and `cargo check --features cuda`.
+- [x] 8.1 Run `openspec validate add-nvfp4-prefill-gemm --strict`, `cargo test` and `cargo check --features cuda`.
   Verify: all pass, then `wt ready` opens the PR with "Part of SHA-759".
 
 ## Workflow follow-up
