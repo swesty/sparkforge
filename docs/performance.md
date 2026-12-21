@@ -216,26 +216,37 @@ on spark-5 on 2026-12-21.
   fails planning by name.
 - **Bytes (planner).** The down linears read 482.9 MB per token in place of 643.6 MB; with `lm_head` the context-free
   step is 6,861 MB in place of 7,022 MB (7,338 MB without the option).
-- **Kernel (measured, `verify --bench --bf16-storage bf12`, sparkforge `8ebe170`, lane up and idle).** Outputs,
-  `state_out` and `normalized` are bitwise those of the BF16 down kernel on every input; a wrong row base and a wrong
-  escape are each caught. `gemv_hc_down_inject` 31.3 µs against the BF16 kernel's 30.2 µs in the same run (27.3 µs
-  PDL-chained); `gemv_hc_down_final` 26.5 against 29.8 µs (20.8 µs PDL-chained); `hc_mixer` 53.5 µs (46.7 µs
-  PDL-chained). 62 registers a thread against 69 (`nvcc -Xptxas -v`), which leaves room for 3 CTAs of 320 threads per
-  SM instead of 2 by the register budget (inferred).
+- **Kernel (measured, `verify --bench --bf16-storage bf12`, sparkforge `bc01356`, lane up and idle; every BF16 time
+  is from the same run, in the same mode).** Outputs, `state_out` and `normalized` are bitwise those of the BF16 down
+  kernel on every input; a wrong row base and a wrong escape are each caught.
+
+  | row | 12-bit | BF16 | ratio |
+  |---|---|---|---|
+  | `gemv_hc_down_inject` | 30.9 µs | 29.0 µs | 1.064 |
+  | `gemv_hc_down_inject pdl` | 27.5 µs | 26.2 µs | 1.048 |
+  | `gemv_hc_down_final` | 25.9 µs | 29.1 µs | 0.892 |
+  | `gemv_hc_down_final pdl` | 21.1 µs | 25.7 µs | 0.820 |
+  | `hc_mixer` (down then up) | 51.4 µs | 56.6 µs | 0.908 |
+  | `hc_mixer pdl` | 44.5 µs | 49.4 µs | 0.901 |
+
+  62 registers a thread against 69 (`nvcc -Xptxas -v`), which leaves room for 3 CTAs of 320 threads per SM instead of
+  2 by the register budget (inferred). An earlier run at `8ebe170` gave the same picture for the rows it had.
 - **Step (measured, six randomized pairs of full-model `generate` runs at a 4,096-token prompt, 256 steps, one lane
   stop; base main `01f7f93`, change `8ebe170`, both with the option).** Base 32.000–32.134 ms, change 31.437–31.666
   ms. Every pair favours the change by 0.467–0.563 ms (mean 0.499 ms; exact randomization p = 1/64, verdict GAIN).
   All 12 runs printed the same 256 output ids.
-- **Mechanism (inferred, not profiled).** In isolation the inject kernel is not faster plain, yet the step gained
-  0.50 ms, more than the 0.243 ms of a timing-only kernel that skipped one stream's loads (probes
-  `SHA-916-decode-byte-budget/hc-bytes`). In the graph HC down overlaps its predecessor through PDL, in a window
-  shared with `moe_mixed_down` that is not DRAM-saturated; fewer bytes and fewer registers may both help there.
+- **Mechanism (measured in part).** The inject kernel alone is 5–6% slower than the BF16 one, plain and chained, but
+  the whole mixer, down then up, is about 5 µs faster in both modes, and 96 mixers × about 5 µs is the 0.50 ms the step
+  gained. So the gain is in the down-then-up pair, not the down kernel alone. Why (inferred, not profiled):
+  `gemv_hc_up` loads its weights before its PDL wait, and a down kernel reading 25% fewer DRAM bytes leaves those
+  loads more bandwidth. A timing-only kernel that skipped one stream's loads had gained 0.243 ms (probes
+  `SHA-916-decode-byte-budget/hc-bytes`).
 - **Limits.** One model, one checkpoint (`6909a5be`), one session. Load: weights copied in 30.9–33.4 s and read back
   in 12.1–12.7 s, against 30.5–30.9 s and 11.8–12.0 s for main with the option.
 - **To falsify:** `SHA-916-decode-byte-budget/bf12-hcdown/run-series.sh` with a new drawn order; a pair in which the
   change is not faster, or any run whose output ids differ, contradicts the above.
 
-Runs: sparkforge-probes `runs/2026-12-21-SHA-916-bf12-hcdown-verify-flash-next-8ebe170-idle` and
+Runs: sparkforge-probes `runs/2026-12-21-SHA-916-bf12-hcdown-verify-flash-next-bc01356` (and `-8ebe170-idle`) and
 `runs/2026-12-21-SHA-916-hcdown-{b,c}{1..6}-4096`, order `SHA-916-decode-byte-budget/bf12-hcdown/order-hcdown.json`.
 
 ## 4. Dense models, for reference
