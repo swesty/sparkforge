@@ -45,6 +45,18 @@ Each check SHALL cover sampled tokens across all columns and every row of sample
 - **WHEN** the `gate_up` epilogue uses expert 0's `down` `input_scale` for every expert, or a ragged M-tile skips its last row, or the routing weight is applied twice
 - **THEN** a stage check fails
 
+### Requirement: The gate_up check follows saturation and checks block scales
+
+In a `gate_up` block whose scale saturated at 448, the check SHALL compare a reference value beyond the block's range as that range's bound. On rows checked in every column, each block's scale SHALL be within one E4M3 step of the f64 scale, amax / 6 / `input_scale`.
+
+#### Scenario: Saturated block
+- **WHEN** a block's f64 values exceed 6 x 448 x `input_scale` and the kernel stores scale 448 with code 6
+- **THEN** those values pass
+
+#### Scenario: A block given too large a scale
+- **WHEN** a fully checked row's block holds small values with the largest scale byte, so every code rounds to 0 within half a step
+- **THEN** the `gate_up` check fails on the block's scale
+
 ### Requirement: The two combine modes agree, and the ordered one repeats exactly
 
 `verify` SHALL run the atomic and the ordered `down` paths on the same intermediate, each over an accumulator preset to the same nonzero values. Both SHALL be within tolerance of the reference. The ordered path SHALL run again over a NaN-sentinel accumulator preset the same way, and the check SHALL fail unless the two ordered accumulators are bitwise identical.

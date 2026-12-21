@@ -529,3 +529,146 @@ fn a_short_missing_wrong_sized_or_misaligned_buffer_is_refused() {
     let e = refusal(&p, 0, t, shape(&p, t), mode, &b);
     assert!(e.contains("no down_rows buffer is bound"), "{e}");
 }
+
+// ---- 6.1: route files and chunks ----
+
+use sparkforge::moe_prefill::{parse_routes, read_routes};
+
+fn route_bytes(tokens: u32, k: u32, ids: &[i32], weights: &[f32]) -> Vec<u8> {
+    let mut b = vec![];
+    b.extend(tokens.to_le_bytes());
+    b.extend(k.to_le_bytes());
+    ids.iter().for_each(|i| b.extend(i.to_le_bytes()));
+    weights.iter().for_each(|w| b.extend(w.to_le_bytes()));
+    b
+}
+
+#[test]
+fn a_route_file_round_trips_and_chunks_repeat_its_first_tokens() {
+    // 3 tokens of 2 experts.
+    let ids = [5, 1, 0, 7, 2, 2];
+    let w = [0.5f32, 0.25, 0.75, 0.125, 1.0, 0.0625];
+    let r = parse_routes(&route_bytes(3, 2, &ids, &w), 8).unwrap();
+    assert_eq!((r.tokens, r.k, r.ids.as_slice(), r.weights.as_slice()), (3, 2, &ids[..], &w[..]));
+    let (ci, cw, repeated) = r.chunk(5);
+    assert_eq!(ci, [5, 1, 0, 7, 2, 2, 5, 1, 0, 7]);
+    assert_eq!((cw[6], cw[9], repeated), (0.5, 0.125, 2));
+    let (ci, _, repeated) = r.chunk(2);
+    assert_eq!((ci, repeated), (vec![5, 1, 0, 7], 0));
+}
+
+#[test]
+fn a_short_long_or_out_of_range_route_file_names_the_file_and_first_bad_token() {
+    let ids: Vec<i32> = (0..8).collect();
+    let w = vec![0.1f32; 8];
+    let good = route_bytes(4, 2, &ids, &w);
+    // Cut in the ids: token 2 (ids 4, 5) is the first incomplete one.
+    let e = format!("{:#}", parse_routes(&good[..8 + 4 * 5], 8).unwrap_err());
+    assert!(e.contains("token 2's ids are cut off"), "{e}");
+    // Cut in the weights: token 3.
+    let e = format!("{:#}", parse_routes(&good[..good.len() - 4], 8).unwrap_err());
+    assert!(e.contains("token 3's weights are cut off"), "{e}");
+    let mut long = good.clone();
+    long.push(0);
+    assert!(format!("{:#}", parse_routes(&long, 8).unwrap_err()).contains("1 more than that"));
+    // Id 7 at token 3, slot 1 is out of range for 7 experts.
+    let e = format!("{:#}", parse_routes(&good, 7).unwrap_err());
+    assert!(e.contains("token 3, slot 1: expert id 7 is not in 0..7"), "{e}");
+    // The file name is in the error.
+    let dir = std::env::temp_dir().join(format!("sha759-routes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("l00.bin");
+    std::fs::write(&path, &good[..good.len() - 4]).unwrap();
+    let e = format!("{:#}", read_routes(&path, 8).unwrap_err());
+    assert!(e.contains("l00.bin") && e.contains("token 3"), "{e}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---- 6.2: the random inputs and the intermediate comparison ----
+
+use sparkforge::moe_prefill::{half_step, intermediate_excess, Synthetic, DOWN_SCALE_SPREAD};
+
+fn small_synthetic() -> (Synthetic, Vec<u16>) {
+    let (h, i) = (256, 128);
+    let mut rng = sparkforge::reference::Rng(0x5eed);
+    let sample = rng.bf16(32 * h);
+    (Synthetic::generate(8, h, i, &sample, 7).unwrap(), sample)
+}
+
+#[test]
+fn random_inputs_span_the_down_scales_and_every_normal_exponent() {
+    let (s, _) = small_synthetic();
+    let dn: Vec<f32> = (0..s.experts).map(|e| s.input_scale[e * 3 + 2]).collect();
+    let (lo, hi) = dn.iter().fold((f32::MAX, 0f32), |(a, b), &v| (a.min(v), b.max(v)));
+    assert!(f64::from(hi / lo) >= 743.0 && f64::from(hi / lo) <= DOWN_SCALE_SPREAD * 1.0001, "{}", hi / lo);
+    // Gate and up share one input scale across the layer, as the checkpoint does.
+    assert!((0..s.experts).all(|e| s.input_scale[e * 3] == s.input_scale[0] && s.input_scale[e * 3 + 1] == s.input_scale[0]));
+    for scales in [&s.gu_scales, &s.dn_scales] {
+        for exp in 1..=15u8 {
+            assert!(scales.iter().any(|&b| b >> 3 == exp && b != 0x7f), "exponent field {exp}");
+        }
+        assert!(scales.iter().all(|&b| (1..=15).contains(&(b >> 3)) && b != 0x7f), "every scale byte is normal E4M3");
+    }
+    let (packed, nonnormal) = s.packed().unwrap();
+    assert_eq!(nonnormal, 0);
+    // The packed weights hold the same bytes, rearranged.
+    let mut back = vec![0u8; 2 * 128 * 256 / 2];
+    sparkforge::repack::unpack_fp4(&packed[0][..back.len()], 2 * 128, 256, &mut back).unwrap();
+    assert_eq!(back, s.gu_codes[..back.len()]);
+}
+
+#[test]
+fn a_host_quantized_intermediate_is_within_half_a_step_and_a_wrong_scale_is_not() {
+    let (s, sample) = small_synthetic();
+    let (h, i) = (s.hidden, s.inter);
+    let q = quantize_rows(&sample[..h], h, fp4::global_scale(s.input_scale[0]));
+    let cols: Vec<usize> = (0..i).collect();
+    let r = s.bank().gate_up(&q, 3, &cols).unwrap();
+    let isd = s.input_scale[3 * 3 + 2];
+    let stored = quantize_rows_f32(&r.iter().map(|&v| v as f32).collect::<Vec<_>>(), i, fp4::global_scale(isd));
+    assert_eq!(intermediate_excess(&stored, i, isd, &cols, &r), 0.0);
+    // The same codes read with another expert's down scale (as if the epilogue used the wrong
+    // one) are off by more than half a step.
+    let other = s.input_scale[2];
+    assert_ne!(other, isd);
+    let amax = r.iter().fold(0f64, |a, &v| a.max(v.abs()));
+    assert!(intermediate_excess(&stored, i, other, &cols, &r) / amax > 1.0 / 64.0);
+    assert_eq!((half_step(0x3), half_step(0x4), half_step(0x5), half_step(0x6), half_step(0xf)), (0.25, 0.5, 0.5, 1.0, 1.0));
+}
+
+#[test]
+fn a_saturated_block_compares_against_its_range_and_a_wrongly_saturated_one_fails() {
+    use sparkforge::moe_prefill::{intermediate_excess_counted, E4M3_MAX};
+    let i = 16;
+    let cols: Vec<usize> = (0..i).collect();
+    // One block whose amax is 4x past what scale 448 holds at input_scale 1: the quantizer
+    // saturates the scale to 448 and the largest values to code 6.
+    let refs: Vec<f64> = (0..i).map(|c| if c == 0 { 4.0 * 6.0 * 448.0 } else { 100.0 * c as f64 }).collect();
+    let stored = quantize_rows_f32(&refs.iter().map(|&v| v as f32).collect::<Vec<_>>(), i, 1.0);
+    let (_, scales) = unpermute_rows(&stored, i);
+    assert_eq!(scales[0], E4M3_MAX);
+    let (excess, saturated) = intermediate_excess_counted(&stored, i, 1.0, &cols, &refs);
+    assert_eq!((excess, saturated), (0.0, 1));
+    // A block of small values stored with scale 448 (codes all 0) is not saved by the bound.
+    let small: Vec<f64> = (0..i).map(|c| 1.0 + c as f64).collect();
+    let mut wrong = quantize_rows_f32(&small.iter().map(|&v| v as f32).collect::<Vec<_>>(), i, 1.0);
+    wrong[..8].fill(0);
+    wrong[8] = E4M3_MAX;
+    let (excess, saturated) = intermediate_excess_counted(&wrong, i, 1.0, &cols, &small);
+    assert!(excess >= 15.0 && saturated == 0, "{excess} {saturated}");
+}
+
+#[test]
+fn the_16k_chunk_of_a_14568_token_prefill_repeats_1816_and_skips_name_the_flag() {
+    // The probes prefill's length, k = 10: the 16K chunk is all of it, then its first 1,816 tokens.
+    let (t, k) = (14_568u32, 10usize);
+    let ids: Vec<i32> = (0..t as usize * k).map(|n| (n % 512) as i32).collect();
+    let w: Vec<f32> = (0..t as usize * k).map(|n| n as f32).collect();
+    let r = parse_routes(&route_bytes(t, k as u32, &ids, &w), 512).unwrap();
+    let (ci, cw, repeated) = r.chunk(16_384);
+    assert_eq!((repeated, ci.len(), cw[14_568 * k], cw[16_383 * k]), (1816, 16_384 * k, 0.0, (1815 * k) as f32));
+    assert_eq!(&ci[..k], &ci[14_568 * k..14_569 * k]);
+    let (_, _, repeated) = r.chunk(4096);
+    assert_eq!(repeated, 0);
+    assert!(sparkforge::moe_prefill::SKIP_NO_ROUTES.contains("--moe-routes"));
+}

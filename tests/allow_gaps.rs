@@ -35,7 +35,7 @@ fn llama_with_yarn() -> Value {
 
 /// A verify row labelled `kernel` that checks `covers`.
 fn row(kernel: &str, covers: &[&str], err: f64) -> Row {
-    Row { kernel: kernel.into(), case: "c".into(), err, us: None, gbs: None, covers: covers.iter().map(|c| c.to_string()).collect() }
+    Row { kernel: kernel.into(), case: "c".into(), err, us: None, gbs: None, covers: covers.iter().map(|c| c.to_string()).collect(), skipped: false }
 }
 
 /// The rows `verify` labels for `g`'s kernels: one per kernel, the decode attention pair as its one
@@ -263,7 +263,7 @@ fn one_gap_left_passes_the_real_verifier_on_gb10() {
     let p = plan_of(&ModelSpec::from_json(&a.config, None).unwrap());
     let g = codegen::generate(&p);
     let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
-    let rows = verify::run(&p, &g, &e, &verify::Opts { bench: false, seed: 0x5eed, cuda_include: "/usr/local/cuda/include".into() }).unwrap();
+    let rows = verify::run(&p, &g, &e, &verify::Opts { bench: false, seed: 0x5eed, cuda_include: "/usr/local/cuda/include".into(), moe_routes: None }).unwrap();
     let failed: Vec<_> = rows.iter().filter(|r| r.err.is_nan() || r.err >= verify::TOL).map(|r| format!("{} {} {}", r.kernel, r.case, r.err)).collect();
     assert!(failed.is_empty(), "{failed:?}");
     assert!(rows.iter().any(|r| r.kernel.starts_with("rope")), "{:?}", rows.iter().map(|r| &r.kernel).collect::<Vec<_>>());
@@ -291,7 +291,7 @@ fn a_yarn_rope_is_a_stand_in_on_gb10() {
     let p = plan_of(&ModelSpec::from_json(&a.config, None).unwrap());
     let g = codegen::generate(&p);
     let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
-    let rows = verify::run(&p, &g, &e, &verify::Opts { bench: false, seed: 0x5eed, cuda_include: "/usr/local/cuda/include".into() }).unwrap();
+    let rows = verify::run(&p, &g, &e, &verify::Opts { bench: false, seed: 0x5eed, cuda_include: "/usr/local/cuda/include".into(), moe_routes: None }).unwrap();
     let stand_ins = a.stand_ins(&g);
     let rope: Vec<&Row> = rows.iter().filter(|r| r.kernel == "rope_kv_append").collect();
     assert!(!rope.is_empty() && rope.iter().all(|r| stand_ins.row(r)));

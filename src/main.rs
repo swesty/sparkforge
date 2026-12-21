@@ -175,6 +175,11 @@ enum Cmd {
         /// blocking gap, and mark the result partial
         #[arg(long)]
         allow_gaps: bool,
+        /// Directory of route files from a real prefill (`l<LL>.bin`, sparkforge-probes
+        /// `SHA-759-moe-prefill-routes/routes`): the grouped NVFP4 prefill checks replay them.
+        /// Without it those checks are reported as skipped.
+        #[arg(long)]
+        moe_routes: Option<PathBuf>,
     },
     /// Text generation on a Spark. Dense BF16 uses batched prefill and supports reference
     /// checks. Flash Next NVFP4 uses one CUDA graph replay per prompt and decode token.
@@ -1025,10 +1030,10 @@ fn main() -> Result<()> {
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.into())?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Verify { c, cuda_include, bench, seed, json, allow_gaps } => {
+        Cmd::Verify { c, cuda_include, bench, seed, json, allow_gaps, moe_routes } => {
             use sparkforge::verify;
             // Before the run, so a report path naming an input fails at once (codex-review fp:9a0be9d4c215).
-            let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).collect();
+            let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).chain(moe_routes.as_deref()).collect();
             if let Some(path) = &json {
                 sparkforge::results::refuse_input(path, &inputs)?;
             }
@@ -1049,13 +1054,17 @@ fn main() -> Result<()> {
             // Before any CUDA call, so a planned-only model says so even without a GPU.
             codegen::require_generated(&g, &p.model.arch)?;
             let e = sparkforge::runtime::Engine::load(&g, &cuda_include)?;
-            let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone() })?;
+            let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone(), moe_routes: moe_routes.clone() })?;
             // A stand-in row, or one whose behaviour for the model is unknown, says so in place of yes/NO, and NO
             // beside it when it failed.
-            let ok_width = if rows.iter().any(|r| stand_ins.row(r) || stand_ins.unknown(r)) { 13 } else { 5 };
+            let ok_width = if rows.iter().any(|r| stand_ins.row(r) || stand_ins.unknown(r)) { 13 } else if rows.iter().any(|r| r.skipped) { 7 } else { 5 };
             println!("{:<28} {:<30} {:>10} {:>ok_width$} {:>10} {:>8}", "kernel", "case", "max err", "ok", "us", "GB/s");
             let mut fails = 0;
             for r in &rows {
+                if r.skipped {
+                    println!("{:<28} {:<30} {:>10} {:>ok_width$} {:>10} {:>8}", r.kernel, r.case, "-", "skipped", "-", "-");
+                    continue;
+                }
                 let ok = r.err < verify::TOL;
                 fails += !ok as usize;
                 let us = r.us.map_or("-".into(), |t| format!("{t:.1}"));
@@ -1099,6 +1108,9 @@ fn main() -> Result<()> {
             }
             if let Some(path) = &json {
                 sparkforge::results::write_json(path, &inputs, &report)?;
+            }
+            if report.skipped_checks > 0 {
+                println!("{} check(s) skipped for a missing input (see their rows); they are not counted as verified", report.skipped_checks);
             }
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
             if report.partial { println!("every check passed; the result is partial: only the {} verified check(s) cover kernels this model runs as it runs them", report.verified); }

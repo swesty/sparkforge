@@ -64,13 +64,13 @@ idle; ask before stopping it. Hand-written probes and data go in sparkforge-prob
 
 ## 6. Verification rows
 
-- [ ] 6.1 Add `verify --moe-routes <dir>`: the route file reader, the 4K and 16K chunks, and skip rows without the
+- [x] 6.1 Add `verify --moe-routes <dir>`: the route file reader, the 4K and 16K chunks, and skip rows without the
   flag. Verify: `cargo test` covers a short file, an out-of-range id (naming the file and token), the 16K chunk's
   1,816 repeated tokens, and the skip message naming the flag.
-- [ ] 6.2 Add the grouped inputs and the per-stage checks. The inputs have a `down` `input_scale` spread of at least
+- [x] 6.2 Add the grouped inputs and the per-stage checks. The inputs have a `down` `input_scale` spread of at least
   743× and every normal E4M3 exponent. Verify: `verify --moe-routes` for Flash Next on spark-5 passes every stage on
   both chunks. Record the worst errors.
-- [ ] 6.3 Add the combine-mode checks: atomic and ordered over the same preset accumulator, and the ordered repeat over
+- [x] 6.3 Add the combine-mode checks: atomic and ordered over the same preset accumulator, and the ordered repeat over
   a NaN sentinel. Verify: both pass on spark-5, and the ordered accumulators are bitwise identical.
 - [ ] 6.4 Run each mutation from the specs on spark-5, then revert it:
   - expert 0's `down` scale used for every expert;

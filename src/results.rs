@@ -81,16 +81,21 @@ pub struct VerifyRecord {
     /// ([`crate::gaps::StandIns::unknown`]): a pass says nothing certain about the model, so it is
     /// not counted in `verified`.
     pub behaviour_unknown: bool,
+    /// True when the check did not run because an input it needs was not given (`case` says
+    /// which): not passed, not counted as a failure, not counted in `verified`.
+    pub skipped: bool,
     pub us: Option<f64>,
     pub gbs: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct VerifyReport {
-    /// True when every row passed, which is when `verify` exits zero. A stand-in row can only make
-    /// it false: one that fails is still a broken kernel, and one that passes is not counted in
-    /// `verified`.
+    /// True when every row passed or was skipped, which is when `verify` exits zero. A stand-in row
+    /// can only make it false: one that fails is still a broken kernel, and one that passes is not
+    /// counted in `verified`. A skipped row is counted in `skipped_checks`, never in `verified`.
     pub passed: bool,
+    /// Rows whose check did not run because an input it needs was not given.
+    pub skipped_checks: usize,
     /// True when `verify --allow-gaps` planned around blocking gaps: the rows cover only the part
     /// of the config the planner can plan, so a pass is not a pass for the whole model.
     pub partial: bool,
@@ -140,14 +145,16 @@ pub fn verify_report(rows: &[Row], tol: f64, env: Env, skipped: Vec<SkippedGap>,
         case: r.case.clone(),
         worst_error: r.err,
         tolerance: tol,
-        passed: r.err < tol,
+        passed: !r.skipped && r.err < tol,
         stand_in: stand_ins.row(r),
         behaviour_unknown: stand_ins.unknown(r),
+        skipped: r.skipped,
         us: r.us,
         gbs: r.gbs,
     }).collect();
     VerifyReport {
-        passed: rows.iter().all(|r| r.passed),
+        passed: rows.iter().all(|r| r.passed || r.skipped),
+        skipped_checks: rows.iter().filter(|r| r.skipped).count(),
         partial: !skipped.is_empty(),
         verified: rows.iter().filter(|r| r.passed && !r.stand_in && !r.behaviour_unknown).count(),
         stand_ins: rows.iter().filter(|r| r.stand_in).count(),

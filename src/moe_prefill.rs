@@ -95,6 +95,18 @@ impl RouteTable {
         Ok(())
     }
 
+    /// Each sorted row's expert, from the M-tiles. Fails if a row is in no tile.
+    pub fn row_expert(&self) -> Result<Vec<u32>> {
+        let mut e = vec![u32::MAX; self.rows()];
+        for t in &self.tiles {
+            e[t[1] as usize..(t[1] + t[2]) as usize].fill(t[0]);
+        }
+        if let Some(r) = e.iter().position(|&x| x == u32::MAX) {
+            bail!("row {r} is in no M-tile");
+        }
+        Ok(e)
+    }
+
     /// What the table was built for.
     pub fn shape(&self) -> RouteShape {
         RouteShape { tokens: self.tokens, k: self.k, bm: self.bm, experts: self.experts }
@@ -211,6 +223,68 @@ pub fn check_launch(p: &MoePrefillPlan, layer: &str, nonnormal: u64, tokens: u32
     Ok(())
 }
 
+/// The case of each grouped prefill row `verify` reports as skipped without route files.
+pub const SKIP_NO_ROUTES: &str = "skipped: needs --moe-routes <dir>";
+
+/// One layer's routes from a real prefill (gpu-verification "Grouped prefill checks replay routes
+/// from a real prefill"): per token, its k expert ids and routing weights.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerRoutes {
+    pub tokens: u32,
+    pub k: u32,
+    /// `[tokens][k]` each.
+    pub ids: Vec<i32>,
+    pub weights: Vec<f32>,
+}
+
+/// Reads a route file (sparkforge-probes `SHA-759-moe-prefill-routes/routes/l<LL>.bin`, design.md
+/// D8): little-endian u32 tokens, u32 k, then i32 ids `[tokens][k]` and f32 weights `[tokens][k]`.
+/// Fails naming the file and the first bad token when the file is shorter than its header says or
+/// longer, or an id is not in `0..experts`.
+pub fn read_routes(path: &std::path::Path, experts: u32) -> Result<LayerRoutes> {
+    let b = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_routes(&b, experts).with_context(|| format!("route file {}", path.display()))
+}
+
+/// [`read_routes`] on bytes already read.
+pub fn parse_routes(b: &[u8], experts: u32) -> Result<LayerRoutes> {
+    ensure!(b.len() >= 8, "{} bytes, short of the 8-byte header", b.len());
+    let word = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let (tokens, k) = (word(0), word(4));
+    ensure!(tokens > 0 && k > 0, "the header says {tokens} tokens of {k} experts");
+    let n = tokens as usize * k as usize;
+    let body = b.len() - 8;
+    if body < 8 * n {
+        // The ids come first, then the weights: the first token either section leaves incomplete.
+        let first = if body < 4 * n { body / 4 / k as usize } else { (body - 4 * n) / 4 / k as usize };
+        let what = if body < 4 * n { "ids" } else { "weights" };
+        bail!("the header says {tokens} tokens of {k}, but the file has {} bytes after it, short of {}: token {first}'s {what} are cut off", body, 8 * n);
+    }
+    ensure!(body == 8 * n, "the header says {tokens} tokens of {k}, but the file has {} bytes after it, {} more than that", body, body - 8 * n);
+    let ids: Vec<i32> = b[8..8 + 4 * n].chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+    let weights: Vec<f32> = b[8 + 4 * n..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    if let Some(i) = ids.iter().position(|&id| id < 0 || id as u32 >= experts) {
+        bail!("token {}, slot {}: expert id {} is not in 0..{experts}", i / k as usize, i % k as usize, ids[i]);
+    }
+    Ok(LayerRoutes { tokens, k, ids, weights })
+}
+
+impl LayerRoutes {
+    /// A chunk of `tokens` tokens: the layer's tokens in order, then its first tokens again until
+    /// there are `tokens` (the 16K chunk of a 14,568-token prefill repeats 1,816). Returns the ids
+    /// and weights, `[tokens][k]` each, and how many tokens were repeats.
+    pub fn chunk(&self, tokens: u32) -> (Vec<i32>, Vec<f32>, u32) {
+        let k = self.k as usize;
+        let (mut ids, mut weights) = (Vec::with_capacity(tokens as usize * k), Vec::with_capacity(tokens as usize * k));
+        for t in 0..tokens as usize {
+            let src = t % self.tokens as usize;
+            ids.extend_from_slice(&self.ids[src * k..][..k]);
+            weights.extend_from_slice(&self.weights[src * k..][..k]);
+        }
+        (ids, weights, tokens.saturating_sub(self.tokens))
+    }
+}
+
 /// The grouped grid's M-tile bound for `tokens` tokens (kernel-planning "The grouped grid is
 /// bounded without reading the route table"): floor(T k / BM) + min(E, T k). Each expert with n
 /// rows has ceil(n / BM) <= floor(n / BM) + 1 tiles, and at most min(E, T k) experts have rows.
@@ -286,16 +360,21 @@ impl ExpertBank<'_> {
     /// bytes each, as the `gate_up` kernel wrote them): each slot's row is the block-scaled dot
     /// product times the expert's `down` `input_scale` and `weight_scale_2`.
     pub fn down(&self, table: &RouteTable, inter: &[u8], token: usize, cols: &[usize]) -> Result<Vec<f64>> {
+        self.down_with(table, &table.row_expert()?, inter, token, cols)
+    }
+
+    /// [`ExpertBank::down`] with the table's [`RouteTable::row_expert`] computed once by the caller.
+    pub fn down_with(&self, table: &RouteTable, row_expert: &[u32], inter: &[u8], token: usize, cols: &[usize]) -> Result<Vec<f64>> {
         self.check()?;
         let (h, i, k) = (self.hidden, self.inter, table.k as usize);
         let rb = crate::fp4::quant_row_bytes(i);
         ensure!(inter.len() == table.rows() * rb, "{} intermediate bytes for {} rows of {rb}", inter.len(), table.rows());
+        ensure!(row_expert.len() == table.rows(), "{} row experts for {} rows", row_expert.len(), table.rows());
         ensure!(token < table.tokens as usize, "token {token} of {}", table.tokens);
         let mut out = vec![0f64; cols.len()];
         for s in 0..k {
             let r = table.slot_row[token * k + s] as usize;
-            let expert = table.tiles.iter().find(|t| (t[1] as usize..(t[1] + t[2]) as usize).contains(&r)).map(|t| t[0] as usize)
-                .ok_or_else(|| anyhow::anyhow!("row {r} is in no M-tile"))?;
+            let expert = row_expert[r] as usize;
             let (a_codes, a_scales) = crate::fp4::unpermute_rows(&inter[r * rb..(r + 1) * rb], i);
             let scale = f64::from(table.row_weight[r]) * f64::from(self.input_scale[expert * 3 + 2]) * f64::from(self.ws2[expert * 3 + 2]);
             for (o, &n) in out.iter_mut().zip(cols) {
@@ -431,4 +510,231 @@ mod device {
         }
         Ok(())
     }
+}
+
+// ---- The grouped checks' random inputs (gpu-verification "Grouped prefill inputs cover the scale
+// range per expert") and their comparisons.
+
+/// The `down` `input_scale` spread across a layer's experts in the random inputs: the checkpoint's
+/// 742.6x (layer 47), rounded up so the f32 values are still at least 743x apart.
+pub const DOWN_SCALE_SPREAD: f64 = 743.5;
+
+/// Where a typical block's E4M3 scale (amax / 6 / input_scale) lands for the geometric-mean
+/// expert: sqrt(2^-6 x 448), the middle of E4M3's normal scales, so a 743.5x spread stays inside
+/// them with about 6x to spare on each side.
+const TYPICAL_BLOCK_SCALE: f64 = 2.65;
+
+/// One layer of random NVFP4 experts in checkpoint format, with scales calibrated on sample rows so
+/// that gate and up are of order 1, every `down` `input_scale` keeps its blocks' scales inside
+/// E4M3, and the layer's `down` `input_scale` values span [`DOWN_SCALE_SPREAD`].
+pub struct Synthetic {
+    pub experts: usize,
+    pub hidden: usize,
+    pub inter: usize,
+    pub gu_codes: Vec<u8>,
+    pub gu_scales: Vec<u8>,
+    pub dn_codes: Vec<u8>,
+    pub dn_scales: Vec<u8>,
+    pub ws2: Vec<f32>,
+    pub input_scale: Vec<f32>,
+}
+
+fn random_bytes(n: usize, rng: &mut crate::fp4::Rng) -> Vec<u8> {
+    let mut v = vec![0u8; n];
+    for c in v.chunks_mut(8) {
+        c.copy_from_slice(&rng.next().to_le_bytes()[..c.len()]);
+    }
+    v
+}
+
+/// Block scales for `experts` copies of `per` bytes: normal E4M3 with an exponent field of 5..=9
+/// (0.25 to 7.5), and in each copy the exponent fields 1..=15 once each, spread over the copy.
+fn random_scales(experts: usize, per: usize, rng: &mut crate::fp4::Rng) -> Vec<u8> {
+    let mut v: Vec<u8> = (0..experts * per).map(|_| {
+        let r = rng.next() >> 32;
+        (((5 + r % 5) as u8) << 3) | ((r >> 8) & 7) as u8
+    }).collect();
+    for e in 0..experts {
+        for x in 0..15usize {
+            // Exponent field x + 1; mantissa x & 7, which is 6 for field 15 (0x7f is NaN).
+            v[e * per + x * (per / 15)] = (((x + 1) as u8) << 3) | (x & 7) as u8;
+        }
+    }
+    v
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[v.len() / 2]
+}
+
+/// 2^u for u uniform in [-1/2, 1/2): a per-expert factor that keeps every expert's scales apart.
+fn jitter(rng: &mut crate::fp4::Rng) -> f64 {
+    ((rng.next() >> 11) as f64 / (1u64 << 53) as f64 - 0.5).exp2()
+}
+
+impl Synthetic {
+    /// Random experts of the given shape, calibrated on `sample` (BF16 rows of `hidden` values
+    /// drawn like the checks' activations).
+    pub fn generate(experts: usize, hidden: usize, inter: usize, sample: &[u16], seed: u64) -> Result<Self> {
+        ensure!(experts >= 2 && hidden % 64 == 0 && inter % 64 == 0 && !sample.is_empty() && sample.len() % hidden == 0,
+            "random experts need 2 or more experts, widths that are multiples of 64 and whole sample rows");
+        let mut rng = crate::fp4::Rng(seed | 1);
+        let (h, i) = (hidden, inter);
+        let mut s = Synthetic {
+            experts, hidden, inter,
+            gu_codes: random_bytes(experts * 2 * i * h / 2, &mut rng),
+            gu_scales: random_scales(experts, 2 * i * h / 16, &mut rng),
+            dn_codes: random_bytes(experts * h * i / 2, &mut rng),
+            dn_scales: random_scales(experts, h * i / 16, &mut rng),
+            ws2: vec![1.0; experts * 3],
+            input_scale: vec![1.0; experts * 3],
+        };
+        let rows = sample.len() / h;
+        let pick = |rng: &mut crate::fp4::Rng, n: usize| (rng.next() % n as u64) as usize;
+        // Gate/up input scale, one for the layer: the median block lands on TYPICAL_BLOCK_SCALE.
+        let amax: Vec<f64> = sample.chunks_exact(16).map(|b| b.iter().fold(0f64, |a, &v| a.max(f64::from(crate::reference::bf2f(v)).abs())))
+            .filter(|&a| a > 0.0).collect();
+        ensure!(!amax.is_empty(), "the calibration sample is all zero");
+        let is_gu = (median(amax) / (6.0 * TYPICAL_BLOCK_SCALE)) as f32;
+        for e in 0..experts {
+            s.input_scale[e * 3] = is_gu;
+            s.input_scale[e * 3 + 1] = is_gu;
+        }
+        let q = crate::fp4::quantize_rows(sample, h, crate::fp4::global_scale(is_gu));
+        let rb = crate::fp4::quant_row_bytes(h);
+        let unq: Vec<(Vec<u8>, Vec<u8>)> = q.chunks_exact(rb).map(|r| crate::fp4::unpermute_rows(r, h)).collect();
+        // Gate and up weight_scale_2: the median |gate| and |up| come out at 1.5.
+        let (mut mg, mut mu) = (vec![], vec![]);
+        for _ in 0..256 {
+            let (t, e, j) = (pick(&mut rng, rows), pick(&mut rng, experts), pick(&mut rng, i));
+            let w = |r: usize| (&s.gu_codes[(e * 2 * i + r) * h / 2..][..h / 2], &s.gu_scales[(e * 2 * i + r) * h / 16..][..h / 16]);
+            let ((gc, gs), (uc, us)) = (w(j), w(i + j));
+            mg.push((dot_q(&unq[t].0, &unq[t].1, gc, gs) * f64::from(is_gu)).abs());
+            mu.push((dot_q(&unq[t].0, &unq[t].1, uc, us) * f64::from(is_gu)).abs());
+        }
+        let (mg, mu) = (median(mg), median(mu));
+        for e in 0..experts {
+            s.ws2[e * 3] = (1.5 / mg * jitter(&mut rng)) as f32;
+            s.ws2[e * 3 + 1] = (1.5 / mu * jitter(&mut rng)) as f32;
+        }
+        // Down input scales: the median intermediate block lands on TYPICAL_BLOCK_SCALE for the
+        // geometric-mean expert, and the experts span DOWN_SCALE_SPREAD in a shuffled order.
+        let cols: Vec<usize> = (0..i).collect();
+        let pairs: Vec<(usize, usize)> = (0..16).map(|_| (pick(&mut rng, rows), pick(&mut rng, experts))).collect();
+        let hs: Vec<Vec<f64>> = pairs.iter().map(|&(t, e)| s.bank().gate_up(&q[t * rb..(t + 1) * rb], e, &cols)).collect::<Result<_>>()?;
+        let amax: Vec<f64> = hs.iter().flat_map(|r| r.chunks_exact(16).map(|b| b.iter().fold(0f64, |a, &v| a.max(v.abs())))).filter(|&a| a > 0.0).collect();
+        let mid = median(amax) / (6.0 * TYPICAL_BLOCK_SCALE);
+        let mut order: Vec<usize> = (0..experts).collect();
+        for k in (1..experts).rev() {
+            order.swap(k, pick(&mut rng, k + 1));
+        }
+        for (e, &o) in order.iter().enumerate() {
+            let u = o as f64 / (experts - 1) as f64 - 0.5;
+            s.input_scale[e * 3 + 2] = (mid * DOWN_SCALE_SPREAD.powf(u)) as f32;
+        }
+        // Down weight_scale_2: one routed row's median |down| output comes out at 1.
+        let ib = crate::fp4::quant_row_bytes(i);
+        let mut md = vec![];
+        for (&(_, e), hrow) in pairs.iter().zip(&hs) {
+            let isd = s.input_scale[e * 3 + 2];
+            let hq = crate::fp4::quantize_rows_f32(&hrow.iter().map(|&v| v as f32).collect::<Vec<_>>(), i, crate::fp4::global_scale(isd));
+            let (ac, asf) = crate::fp4::unpermute_rows(&hq[..ib], i);
+            for _ in 0..16 {
+                let n = pick(&mut rng, h);
+                let (wc, ws) = (&s.dn_codes[(e * h + n) * i / 2..][..i / 2], &s.dn_scales[(e * h + n) * i / 16..][..i / 16]);
+                md.push((dot_q(&ac, &asf, wc, ws) * f64::from(isd)).abs());
+            }
+        }
+        let md = median(md);
+        for e in 0..experts {
+            s.ws2[e * 3 + 2] = (1.0 / md * jitter(&mut rng)) as f32;
+        }
+        Ok(s)
+    }
+
+    /// The f64 reference over these experts.
+    pub fn bank(&self) -> ExpertBank<'_> {
+        ExpertBank { experts: self.experts, hidden: self.hidden, inter: self.inter, gu_codes: &self.gu_codes, gu_scales: &self.gu_scales,
+            dn_codes: &self.dn_codes, dn_scales: &self.dn_scales, ws2: &self.ws2, input_scale: &self.input_scale }
+    }
+
+    /// The decode GEMV's buffers (`load_plan`'s grouped layout): `gate_up.weight`, `gate_up.scale`,
+    /// `down.weight`, `down.scale`, every expert tile-packed and its scales `(K/16, N)` S0E5M3; and
+    /// how many of the scale bytes are not normal (the loader's count, which a launch refuses).
+    pub fn packed(&self) -> Result<([Vec<u8>; 4], u64)> {
+        use crate::repack::{pack_fp4, s0e5m3_is_normal, scales_s0e5m3};
+        let (e, h, i) = (self.experts, self.hidden, self.inter);
+        let mut out = [vec![0u8; self.gu_codes.len()], vec![0u8; self.gu_scales.len()], vec![0u8; self.dn_codes.len()], vec![0u8; self.dn_scales.len()]];
+        let [guw, gus, dnw, dns] = &mut out;
+        for x in 0..e {
+            let (gc, gs, dc, ds) = (2 * i * h / 2, 2 * i * h / 16, h * i / 2, h * i / 16);
+            pack_fp4(&self.gu_codes[x * gc..][..gc], 2 * i, h, &mut guw[x * gc..][..gc])?;
+            scales_s0e5m3(&self.gu_scales[x * gs..][..gs], 2 * i, h, &mut gus[x * gs..][..gs])?;
+            pack_fp4(&self.dn_codes[x * dc..][..dc], h, i, &mut dnw[x * dc..][..dc])?;
+            scales_s0e5m3(&self.dn_scales[x * ds..][..ds], h, i, &mut dns[x * ds..][..ds])?;
+        }
+        let nonnormal = out[1].iter().chain(&out[3]).filter(|&&b| !s0e5m3_is_normal(b)).count() as u64;
+        Ok((out, nonnormal))
+    }
+}
+
+/// Half the wider gap of the E2M1 grid on either side of `code`'s magnitude (0, 0.5, 1, 1.5, 2, 3,
+/// 4, 6): the most an exact value can differ from the code it rounds to, in block-scale units.
+pub fn half_step(code: u8) -> f64 {
+    match code & 7 {
+        0..=3 => 0.25,
+        4 | 5 => 0.5,
+        _ => 1.0,
+    }
+}
+
+/// The largest finite E4M3 byte (448): the block scale the quantizer saturates to.
+pub const E4M3_MAX: u8 = 0x7e;
+
+/// How far one stored intermediate row (`fp4::quant_row_bytes(inter)` bytes, as `gate_up` wrote it)
+/// is from the f64 values `refs` at columns `cols`, beyond half a code step at each value's block
+/// scale (D8): the largest absolute excess, infinite for a non-finite decoded value.
+///
+/// The quantizer saturates (D9), so in a block whose scale byte is [`E4M3_MAX`] a reference beyond
+/// the block's range, +-6 x 448 x `input_scale`, is compared as that bound.
+///
+/// The half step is at the kernel's own block scale, so a value check alone would pass a block
+/// given too large a scale (its codes all round to 0 within half a step). When `cols` is the whole
+/// row, each block's scale byte must also be within one E4M3 step (1/8, or 2^-9 below the normal
+/// range) of the f64 scale amax / 6 / `input_scale`, or both must saturate; a block that is not
+/// counts as an infinite excess.
+pub fn intermediate_excess(stored: &[u8], inter: usize, input_scale: f32, cols: &[usize], refs: &[f64]) -> f64 {
+    intermediate_excess_counted(stored, inter, input_scale, cols, refs).0
+}
+
+/// [`intermediate_excess`], and how many of the values were beyond a saturated block's range.
+pub fn intermediate_excess_counted(stored: &[u8], inter: usize, input_scale: f32, cols: &[usize], refs: &[f64]) -> (f64, usize) {
+    let (codes, scales) = crate::fp4::unpermute_rows(stored, inter);
+    if cols.len() == inter && cols.iter().enumerate().all(|(j, &c)| j == c) {
+        for (b, blk) in refs.chunks_exact(16).enumerate() {
+            let want = blk.iter().fold(0f64, |a, &v| a.max(v.abs())) / 6.0 / f64::from(input_scale);
+            let got = crate::fp4::e4m3(scales[b]);
+            let ok = (scales[b] == E4M3_MAX && want >= 448.0) || (got - want).abs() <= (want / 8.0).max(2f64.powi(-9)) * (1.0 + 1e-9);
+            if !ok {
+                return (f64::INFINITY, 0);
+            }
+        }
+    }
+    let mut saturated = 0;
+    let worst = cols.iter().zip(refs).map(|(&c, &r)| {
+        let code = (codes[c / 2] >> (4 * (c & 1))) & 15;
+        let byte = scales[c / 16];
+        let scale = crate::fp4::e4m3(byte) * f64::from(input_scale);
+        let r = if byte == E4M3_MAX && r.abs() > 6.0 * scale {
+            saturated += 1;
+            r.clamp(-6.0 * scale, 6.0 * scale)
+        } else {
+            r
+        };
+        let v = crate::fp4::e2m1(code) * scale;
+        let d = ((v - r).abs() - half_step(code) * scale).max(0.0);
+        if v.is_finite() && d.is_finite() { d } else { f64::INFINITY }
+    }).fold(0.0, f64::max);
+    (worst, saturated)
 }

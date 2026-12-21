@@ -185,6 +185,13 @@ runs on the device.
   - The quantizer is checked bitwise, everywhere.
 - **Why the `gate_up` tolerance is half a code step:** an f64 value near an E2M1 rounding boundary can round the other
   way from the kernel's f32 value. Comparing codes would then fail without a bug.
+- **Two refinements from the first GB10 run** (spark-5, 2026-12-21):
+  - The quantizer saturates (D9). The random experts' smallest `down` `input_scale` puts a few blocks past 6 × 448
+    (1 to 6 values per chunk), where the f64 value was up to 2× the stored bound. In a block whose scale byte is 448,
+    a reference beyond the range now compares as the bound.
+  - Half a step at the kernel's own block scale would pass a block given too large a scale, since all its codes round
+    to 0 within half a step. On the fully checked rows, each block's scale byte must also be within one E4M3 step of
+    the f64 scale.
 
 ### D9. The host quantizer is the definition
 
