@@ -441,3 +441,91 @@ fn without_a_grouped_plan_no_grouped_kernel_is_listed() {
         }
     }
 }
+
+// ---- 5.4: the checked launch, on the host (no GPU, nothing launched) ----
+
+use sparkforge::moe_prefill::{check_launch, needs, Bound, Combine, RouteShape};
+
+const LAYER: &str = "layers.7.mlp.experts";
+
+/// Every buffer `needs` lists, at its size, 256-byte aligned like a cudaMalloc.
+fn bind_all(p: &MoePrefillPlan, tokens: u32, mode: Combine) -> Vec<Bound> {
+    needs(p, tokens, mode).into_iter().enumerate().map(|(i, n)| Bound { arg: n.arg, bytes: n.bytes, addr: 0x7f00_0000_0000 + (i as u64) * (1 << 36) }).collect()
+}
+
+fn shape(p: &MoePrefillPlan, tokens: u32) -> RouteShape {
+    RouteShape { tokens, k: p.topk, bm: p.bm, experts: p.experts }
+}
+
+fn refusal(p: &MoePrefillPlan, nonnormal: u64, tokens: u32, routes: RouteShape, mode: Combine, b: &[Bound]) -> String {
+    format!("{:#}", check_launch(p, LAYER, nonnormal, tokens, routes, mode, b).expect_err("the launch is refused"))
+}
+
+#[test]
+fn a_well_bound_launch_passes_in_both_modes_and_at_a_shorter_chunk() {
+    let p = grouped(16_384);
+    for mode in [Combine::Atomic, Combine::Ordered] {
+        for t in [16_384, 4_096, 1] {
+            check_launch(&p, LAYER, 0, t, shape(&p, t), mode, &bind_all(&p, t, mode)).unwrap();
+        }
+    }
+    // The weight buffers are one layer's, whatever T: gate_up 512 x 1,280 x 2,560 / 2 bytes.
+    let n = needs(&p, 1, Combine::Atomic);
+    let gu = n.iter().find(|n| n.arg == "gate_up.weight").unwrap();
+    assert_eq!((gu.bytes, gu.exact), (512 * 1280 * 2560 / 2, true));
+    // Ordered mode adds the sorted rows and the slot table; atomic binds neither.
+    assert!(!n.iter().any(|n| n.arg == "down_rows" || n.arg == "slot_row"));
+}
+
+#[test]
+fn a_chunk_over_the_plan_is_refused_naming_both_lengths() {
+    let p = grouped(16_384);
+    let e = refusal(&p, 0, 16_385, shape(&p, 16_385), Combine::Atomic, &bind_all(&p, 16_385, Combine::Atomic));
+    assert!(e.contains("16385-token chunk") && e.contains("16384-token grouped plan") && e.contains(LAYER), "{e}");
+    let e = refusal(&p, 0, 0, shape(&p, 0), Combine::Atomic, &bind_all(&p, 0, Combine::Atomic));
+    assert!(e.contains("at least one token"), "{e}");
+}
+
+#[test]
+fn a_layer_with_a_non_normal_scale_is_refused_naming_the_layer_and_count() {
+    let p = grouped(4096);
+    let e = refusal(&p, 1, 4096, shape(&p, 4096), Combine::Atomic, &bind_all(&p, 4096, Combine::Atomic));
+    assert!(e.contains(LAYER) && e.contains("1 routed-expert scale bytes are zero or subnormal"), "{e}");
+}
+
+#[test]
+fn a_table_built_for_another_t_k_or_bm_is_refused() {
+    let p = grouped(16_384);
+    let b = bind_all(&p, 8192, Combine::Atomic);
+    let good = shape(&p, 8192);
+    for (what, s) in [("T", RouteShape { tokens: 8191, ..good }), ("k", RouteShape { k: 8, ..good }), ("BM", RouteShape { bm: 64, ..good }),
+                      ("experts", RouteShape { experts: 256, ..good })] {
+        let e = refusal(&p, 0, 8192, s, Combine::Atomic, &b);
+        assert!(e.contains("the route table was built for") && e.contains("this launch is 8192 tokens, k = 10, BM = 128, 512 experts"), "{what}: {e}");
+    }
+}
+
+#[test]
+fn a_short_missing_wrong_sized_or_misaligned_buffer_is_refused() {
+    let p = grouped(16_384);
+    let (t, mode) = (16_384, Combine::Ordered);
+    let set = |arg: &str, f: &dyn Fn(&mut Bound)| {
+        let mut b = bind_all(&p, t, mode);
+        f(b.iter_mut().find(|b| b.arg == arg).unwrap());
+        refusal(&p, 0, t, shape(&p, t), mode, &b)
+    };
+    // 163,840 sorted rows of 368 bytes.
+    let e = set("inter", &|b| b.bytes -= 1);
+    assert!(e.contains("inter holds 60293119 B, short of the 60293120 B 16384 tokens need"), "{e}");
+    // `down` given gate_up's buffer: twice the bytes, so only an exact size catches it.
+    let e = set("down.weight", &|b| b.bytes *= 2);
+    assert!(e.contains("down.weight holds 838860800 B; one layer's is 419430400 B"), "{e}");
+    let e = set("x", &|b| b.addr += 8);
+    assert!(e.contains("x at 0x") && e.contains("is not 16-byte aligned"), "{e}");
+    let e = set("tiles", &|b| b.bytes = 16 * 1791);
+    assert!(e.contains("tiles holds 28656 B, short of the 28672 B"), "{e}");
+    // Ordered mode without its sorted-row buffer.
+    let b: Vec<Bound> = bind_all(&p, t, mode).into_iter().filter(|b| b.arg != "down_rows").collect();
+    let e = refusal(&p, 0, t, shape(&p, t), mode, &b);
+    assert!(e.contains("no down_rows buffer is bound"), "{e}");
+}

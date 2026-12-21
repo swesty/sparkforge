@@ -58,7 +58,7 @@ idle; ask before stopping it. Hand-written probes and data go in sparkforge-prob
   (`-Xptxas -v` or NVRTC log).
 - [x] 5.3 Generate `gemm_moe_down_fp4` in atomic mode (N-group order, f32 reduction) and ordered mode, plus
   `moe_prefill_combine`. Verify: as in 5.2, for all three entries.
-- [ ] 5.4 Add the checked host launch in `src/moe_prefill.rs`, bound to the layer's decode buffers. Verify: `cargo
+- [x] 5.4 Add the checked host launch in `src/moe_prefill.rs`, bound to the layer's decode buffers. Verify: `cargo
   test` covers each refusal (T over the plan, a short or misaligned buffer, a table built for another T, k or BM, a
   nonzero scale count) on the host-side check, with no launch.
 
