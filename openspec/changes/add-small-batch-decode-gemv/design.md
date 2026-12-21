@@ -177,6 +177,19 @@ M = 8.
 
 **Combine.** Each row combines as `sum_{s<TOPK} w[row][s] * y[row][s]` in that row's slot order, which matches M = 1.
 
+**As built (code; not yet run on a GB10).**
+
+- The router publishes `groups`: groups[0] = U, then for each of U_max groups its expert (ascending, −1 past U)
+  and each row's slot in it (−1 for a row that did not select it). This replaces the row mask.
+- Gate/up and down take `groups` in place of `ids`. Unit u maps to (tile, group, split) as M = 1 maps it to
+  (tile, slot, split), with U_max in place of TOPK.
+- Split partials are per (row, slot), M × the M = 1 workspace. A gate/up counter is per (group, tile pair).
+  The down counter's target is U × splits plus the 8 shared arrivals, read from groups[0], so an idle warp neither
+  reads weights nor arrives.
+- Registers (nvcc 13.0, sm_121a, no spills): gate/up uses 107 at M = 2, 172 at M = 5 and 250 at M = 8, against
+  78 at M = 1; down uses 77, 106 and 128, against 62. At 250 registers a 256-thread CTA fits once per SM.
+  Task 4.3's bench decides whether that occupancy costs bandwidth.
+
 **Byte accounting.** Expert bytes are U × per-expert bytes. Verification reports them with the U of the recorded
 routes (`SHA-979-expert-overlap/expert-ids.tsv.gz`), not with uniform draws.
 

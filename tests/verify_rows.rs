@@ -143,6 +143,10 @@ fn flash_next_width_5_entries_are_generated_beside_their_m1_kernels() {
     let body = codegen::kernel_body(src, "gemv_gdn_in_proj_m5").unwrap();
     assert!(body.contains("for (int m = 0; m < M; ++m)") && body.contains("conv_out + ((size_t)m * QKV + row) * 3"), "{body}");
     assert!(body.contains("c0 = c1; c1 = c2; c2 = yv;"), "{body}");
+    // The spec's width-5 manifest: the three HyperConnection kernels, the router and both F9 kernels.
+    for e in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5", "gemv_hc_up_m5", "moe_router_m5", "moe_mixed_gate_up_m5", "moe_mixed_down_m5"] {
+        assert_eq!(entry(e).status, "generated", "{e}");
+    }
 }
 
 /// Widths add entries and change no M = 1 kernel (design D2a): for every config, every kernel of a
