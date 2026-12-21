@@ -577,7 +577,7 @@ pub const WIDTH_ACCUMULATORS: u32 = 16;
 /// `WIDTH_ACCUMULATORS` accumulators (MXFP8 keeps one row per warp), and all `rows` activation
 /// rows staged in shared memory. `None` for any other GEMV class.
 pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target) -> Option<GemvPlan> {
-    if g.fp4.is_some() || g.hc.is_some() || g.bf12 || g.rows != 1 {
+    if g.fp4.is_some() || g.hc.is_some() || g.rows != 1 {
         return None;
     }
     let rows_per_warp = if g.mxfp8 { 1 } else {

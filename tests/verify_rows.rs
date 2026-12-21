@@ -75,7 +75,8 @@ fn every_config_plans_and_generates_at_every_width() {
             seen += 1;
             let src = codegen::kernel_body(&g.files[0].1, &k.entry);
             assert!(src.is_some(), "{config}: {} has no source", k.entry);
-            assert!(g.files[0].1.contains(&format!("namespace {}_ns {{\nconstexpr int N = ", k.entry)), "{config}: {}", k.entry);
+            let ns = g.files[0].1.split(&format!("namespace {}_ns {{\n", k.entry)).nth(1).unwrap_or_else(|| panic!("{config}: {} has no namespace", k.entry));
+            assert!(ns.split('}').next().unwrap().contains(&format!(", M = {m};")), "{config}: {}", k.entry);
             assert!((2..=8).contains(&m), "{}", k.entry);
         }
         assert!(seen > 0, "{config}: no width variant generated");
@@ -120,7 +121,7 @@ fn flash_next_width_5_entries_are_generated_beside_their_m1_kernels() {
     let g = codegen::generate(&p);
     let entry = |e: &str| g.kernels.iter().find(|k| k.entry == e).unwrap_or_else(|| panic!("{e} missing"));
     for (m1, m5, args) in [
-        ("gemv_gdn_in_proj", "gemv_gdn_in_proj_m5", vec!["W", "S", "x", "y"]),
+        ("gemv_gdn_in_proj", "gemv_gdn_in_proj_m5", vec!["W", "S", "x", "y", "conv_w", "conv_in", "conv_out"]),
         ("gemv_lm_head", "gemv_lm_head_m5", vec!["W", "x", "y"]),
     ] {
         let (a, b) = (entry(m1), entry(m5));
@@ -130,14 +131,31 @@ fn flash_next_width_5_entries_are_generated_beside_their_m1_kernels() {
     }
     let src = &g.files[0].1;
     assert!(src.contains("namespace gemv_lm_head_m5_ns {\nconstexpr int N = 248320, K = 2560, WARPS = 8, RPW = 2, M = 5;"));
-    // The width variant of the fused GDN projection stores the projection alone, and says so.
+    // The width variant of the fused GDN projection runs the conv token by token on its 10,240
+    // q, k and v channels and writes the state after each token as its own block (D7).
+    assert!(src.contains("namespace gemv_gdn_in_proj_m5_ns {\nconstexpr int QKV = 10240;\nconstexpr int N = 16480, K = 2560, WARPS = 8, M = 5;"));
     let body = codegen::kernel_body(src, "gemv_gdn_in_proj_m5").unwrap();
-    assert!(!body.contains("conv"), "{body}");
-    assert!(src.contains("fused conv1d epilogue is not applied at width M"));
-    // The M = 1 kernels are byte-identical to a plan without widths.
-    let plain = codegen::generate(&widths(FLASH_NEXT, &[]).unwrap());
-    for m1 in ["gemv_gdn_in_proj", "gemv_lm_head", "gemv_qsa_o_proj"] {
-        assert_eq!(codegen::kernel_body(src, m1), codegen::kernel_body(&plain.files[0].1, m1), "{m1}");
+    assert!(body.contains("for (int m = 0; m < M; ++m)") && body.contains("conv_out + ((size_t)m * QKV + row) * 3"), "{body}");
+    assert!(body.contains("c0 = c1; c1 = c2; c2 = yv;"), "{body}");
+}
+
+/// Widths add entries and change no M = 1 kernel (design D2a): for every config, every kernel of a
+/// plan without widths is in the plan with widths 4, 5 and 8, with the same status and the same
+/// body, and every added entry is a width variant.
+#[test]
+fn widths_leave_every_m1_kernel_unchanged() {
+    for config in CONFIGS {
+        let plain = codegen::generate(&widths(config, &[]).unwrap());
+        let wide = codegen::generate(&widths(config, &[4, 5, 8]).unwrap());
+        let (a, b) = (&plain.files[0].1, &wide.files[0].1);
+        for k in &plain.kernels {
+            let w = wide.kernels.iter().find(|w| w.entry == k.entry).unwrap_or_else(|| panic!("{config}: {} missing", k.entry));
+            assert_eq!((w.status, &w.args, w.grid, w.block, w.dyn_smem), (k.status, &k.args, k.grid, k.block, k.dyn_smem), "{config}: {}", k.entry);
+            assert_eq!(codegen::kernel_body(b, &k.entry), codegen::kernel_body(a, &k.entry), "{config}: {}", k.entry);
+        }
+        for w in wide.kernels.iter().filter(|w| !plain.kernels.iter().any(|k| k.entry == w.entry)) {
+            assert!(matches!(width_of(&w.entry), Some(4 | 5 | 8)), "{config}: {} is not a width variant", w.entry);
+        }
     }
 }
 
@@ -154,4 +172,34 @@ fn a_variant_over_the_shared_memory_limit_is_planned_with_a_note() {
     assert!(codegen::kernel_body(&g.files[0].1, "gemv_down_proj_m4").is_none());
     // Its M = 1 kernel and the narrower variants still fit.
     assert_eq!(g.kernels.iter().find(|k| k.entry == "gemv_down_proj").unwrap().status, "generated");
+}
+
+/// Under `--bf16-storage bf12`, `lm_head`'s width variants read the 12-bit form (design D8): the
+/// 12-bit arguments, the packed bytes of the M = 1 kernel, rows per warp by D3, the M = 1
+/// kernel's `decode8`, and a 12-bit M = 1 kernel unchanged by the widths.
+#[test]
+fn a_12_bit_lm_head_has_12_bit_width_variants() {
+    let stored = |rows: &[u32]| plan::build_stored(&spec(FLASH_NEXT), &GB10,
+        &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: rows.to_vec() }, plan::Bf16Storage::Bf12).unwrap();
+    let p = stored(&[4, 5, 8]);
+    let m1 = one(&p, "lm_head");
+    assert!(m1.bf12);
+    for (m, rpw) in [(4, 4), (5, 2), (8, 2)] {
+        let w = variant(&p, "lm_head", m);
+        assert!(w.bf12, "width {m}");
+        assert_eq!((w.rows_per_warp, w.est_us, w.smem_bytes), (rpw, m1.est_us, m * m1.k * 2), "width {m}");
+    }
+    let g = codegen::generate(&p);
+    let src = &g.files[0].1;
+    for m in [4, 5, 8] {
+        let e = format!("gemv_lm_head_m{m}");
+        let k = g.kernels.iter().find(|k| k.entry == e).unwrap();
+        assert_eq!((k.status, k.args.clone()), ("generated", codegen::BF12_ARGS.to_vec()), "{e}");
+        let ns = src.split(&format!("namespace {e}_ns {{\n")).nth(1).unwrap();
+        assert!(ns.starts_with(&format!("constexpr int N = 248320, K = 2560, WARPS = 8, RPW = {}, M = {m};", variant(&p, "lm_head", m).rows_per_warp)), "{e}");
+        assert!(ns.contains("__device__ __forceinline__ void decode8("), "{e}");
+        assert!(codegen::kernel_body(src, &e).unwrap().contains("acc[r][m] += wf[r][j] * xf[j]"), "{e}");
+    }
+    let plain = codegen::generate(&stored(&[]));
+    assert_eq!(codegen::kernel_body(src, "gemv_lm_head"), codegen::kernel_body(&plain.files[0].1, "gemv_lm_head"));
 }

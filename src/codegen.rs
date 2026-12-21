@@ -2361,16 +2361,17 @@ __device__ __forceinline__ void mx8_dot_rows(const unsigned char* const (&W)[R],
 "#;
 
 /// The width-M MXFP8 decode GEMV: `GEMV_MX8` with M activation rows through `mx8_dot_rows`, one
-/// output row per warp, stored to y[m][N].
+/// output row per warp, stored to y[m][N] by `@STORE@` (`MX8_ROWS_STORE`, or `GDN_CONV_ROWS_STORE`
+/// for `gemv_gdn_in_proj` with the M = 1 kernel's `GDN_CONV_PARAMS` and `GDN_CONV_PRE`).
 const GEMV_MX8_ROWS: &str = r#"
 namespace @NS@ {
 constexpr int N = @N@, K = @K@, WARPS = @WARPS@, M = @M@;
 static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
 }
 // Width-M MXFP8 decode GEMV y[m][N] = W[N,K] . x[m][K] for m < M (x and y row-major, M rows each):
-// E4M3 weights and UE8M0 scales as stored, read once for all M rows.@NOTE@
+// E4M3 weights and UE8M0 scales as stored, read once for all M rows.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y) {
+@ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y@PARAMS@) {
   using namespace @NS@;
   if (threadIdx.x == 0) {
     const int first = blockIdx.x * WARPS;
@@ -2382,22 +2383,42 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
   __syncthreads();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int row = blockIdx.x * WARPS + warp;
-  if (row >= N) return;
+  if (row >= N) return;@PRE@
   const unsigned char* const w[1] = {W + (size_t)row * K};
   const unsigned char* const sr[1] = {S + (size_t)row * (K / 32)};
   double v[1][M];
   mx8_dot_rows<1, M, K>(w, sr, xs, lane, v);
-  if (lane == 0) {
-#pragma unroll
-    for (int m = 0; m < M; ++m) y[(size_t)m * N + row] = __double2bfloat16(v[0][m]);
+  if (lane == 0) {@STORE@
   }
 }
 "#;
 
-/// The note on a width variant of `gemv_gdn_in_proj`, which stores the projection without the M = 1
-/// kernel's fused conv1d epilogue: across M tokens of one launch the conv is a sequence (token m
-/// reads tokens m - 1 and m - 2), which this change has not designed yet.
-const GDN_IN_PROJ_ROWS_NOTE: &str = "\n// The projection only: the M = 1 kernel's fused conv1d epilogue is not applied at width M.";
+/// The store of a width-M MXFP8 GEMV without an epilogue.
+const MX8_ROWS_STORE: &str = r#"
+#pragma unroll
+    for (int m = 0; m < M; ++m) y[(size_t)m * N + row] = __double2bfloat16(v[0][m]);"#;
+
+/// The store of `gemv_gdn_in_proj_m<M>` (design D7): lane 0 holds its channel's M projections and
+/// runs `GDN_CONV_STORE`'s epilogue on them in token order, as M consecutive M = 1 launches would,
+/// the state shifting in registers. Block m of `conv_out` (QKV x 3, the M = 1 state layout) gets
+/// the state after token m, so a runtime that accepts j tokens passes block j - 1 as the next
+/// step's `conv_in`.
+const GDN_CONV_ROWS_STORE: &str = r#"
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const bf16 yv = __double2bfloat16(v[0][m]);
+      if (row < QKV) {
+        // f32 sum oldest first, then SiLU, as GDN_CONV_STORE.
+        const float a = __bfloat162float(c0) * __uint_as_float(cwv.x << 16) + __bfloat162float(c1) * __uint_as_float(cwv.x & 0xffff0000u)
+                      + __bfloat162float(c2) * __uint_as_float(cwv.y << 16) + __bfloat162float(yv) * __uint_as_float(cwv.y & 0xffff0000u);
+        y[(size_t)m * N + row] = __float2bfloat16(a / (1.f + __expf(-a)));
+        bf16* const st = conv_out + ((size_t)m * QKV + row) * 3;
+        st[0] = c1; st[1] = c2; st[2] = yv;
+        c0 = c1; c1 = c2; c2 = yv;
+      } else {
+        y[(size_t)m * N + row] = yv;
+      }
+    }"#;
 
 // The epilogue of the fused Gated DeltaNet input projection (`gemv_gdn_in_proj`, GEMV_MX8 with
 // GDN_CONV_*): the q, k and v rows (rows < QKV) go through the depthwise causal conv1d of kernel 4
@@ -2938,6 +2959,120 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 }
 "#;
 
+/// The kernel of the width-M 12-bit GEMV (design D8), after the 12-bit M = 1 kernel's namespace
+/// (`decode8` included, with `M` added): each step's weights are rebuilt once per row and applied
+/// to all M activation rows, each (row, activation row) sum in the M = 1 kernel's order, so row m
+/// has the bits the 12-bit M = 1 kernel gives on activation row m alone.
+const GEMV_BF12_ROWS_KERNEL: &str = r#"// Width-M decode GEMV y[m][N] = W[N,K] . x[m][K] for m < M over BF16 weights in the lossless
+// 12-bit form, read once for all M rows (x and y row-major, M rows each).
+extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
+@ENTRY@(const unsigned char* __restrict__ P, const unsigned* __restrict__ table, const unsigned* __restrict__ escapes,
+        const bf16* __restrict__ x, bf16* __restrict__ y) {
+  using namespace @NS@;
+  if (threadIdx.x == 0) {
+    const int first = blockIdx.x * WARPS * RPW;
+    if (first < N) prefetch_l2(P + (size_t)first * ROW, (unsigned)(min(WARPS * RPW, N - first) * ROW));
+  }
+  pdl_entry();
+  extern __shared__ uint4 xs[];  // M x K/8 vectors, row m from m * K/8
+  for (int c = threadIdx.x; c < M * (K / 8); c += WARPS * 32) xs[c] = reinterpret_cast<const uint4*>(x)[c];
+  __syncthreads();
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int row0 = (blockIdx.x * WARPS + warp) * RPW;
+  if (row0 >= N) return;
+  float acc[RPW][M];
+  unsigned base[RPW];
+#pragma unroll
+  for (int r = 0; r < RPW; ++r) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[r][m] = 0.f;
+    base[r] = __ldg(table + 2 * min(row0 + r, N - 1) + 1);
+  }
+#pragma unroll 1
+  for (int q = 0; q < QUADS; ++q) {
+    uint4 a[RPW], b[RPW], ex[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+      const unsigned char* row = P + (size_t)min(row0 + r, N - 1) * ROW;
+      a[r] = __ldcs(reinterpret_cast<const uint4*>(row + (2 * q) * 512) + lane);
+      b[r] = __ldcs(reinterpret_cast<const uint4*>(row + (2 * q + 1) * 512) + lane);
+      ex[r] = __ldcs(reinterpret_cast<const uint4*>(row + EXP0 + q * 512) + lane);
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const int c = lane + 32 * (4 * q + s);
+      float wf[RPW][8];
+#pragma unroll
+      for (int r = 0; r < RPW; ++r) {
+        if (row0 + r < N) {
+          const uint4 m = s < 2 ? a[r] : b[r];
+          const unsigned m0 = (s & 1) ? m.z : m.x, m1 = (s & 1) ? m.w : m.y;
+          const unsigned e = s == 0 ? ex[r].x : s == 1 ? ex[r].y : s == 2 ? ex[r].z : ex[r].w;
+          decode8(m0, m1, e, base[r], 8 * c, escapes, table + 2 * (row0 + r), wf[r]);
+        }
+      }
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float xf[8]; unpack8(xs[m * (K / 8) + c], xf);
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+          if (row0 + r < N) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[r][m] += wf[r][j] * xf[j];
+          }
+        }
+      }
+    }
+  }
+  if (REST == 2) {
+    uint4 a[RPW]; uint2 ex[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+      const unsigned char* row = P + (size_t)min(row0 + r, N - 1) * ROW;
+      a[r] = __ldcs(reinterpret_cast<const uint4*>(row + (2 * QUADS) * 512) + lane);
+      ex[r] = __ldcs(reinterpret_cast<const uint2*>(row + EXP0 + QUADS * 512) + lane);
+    }
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      const int c = lane + 32 * (4 * QUADS + s);
+      float wf[RPW][8];
+#pragma unroll
+      for (int r = 0; r < RPW; ++r)
+        if (row0 + r < N) decode8(s ? a[r].z : a[r].x, s ? a[r].w : a[r].y, s ? ex[r].y : ex[r].x, base[r], 8 * c, escapes, table + 2 * (row0 + r), wf[r]);
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float xf[8]; unpack8(xs[m * (K / 8) + c], xf);
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+          if (row0 + r < N) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[r][m] += wf[r][j] * xf[j];
+          }
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int m = 0; m < M; ++m)
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+      const float s = warp_sum(acc[r][m]);
+      if (lane == 0 && row0 + r < N) y[(size_t)m * N + row0 + r] = __float2bfloat16(s);
+    }
+}
+"#;
+
+/// The source of a width-M 12-bit GEMV: the 12-bit M = 1 template's namespace (its constants with
+/// `M` added, and `decode8`), then `GEMV_BF12_ROWS_KERNEL`.
+fn bf12_width_source(entry: &str, g: &crate::plan::GemvPlan) -> String {
+    let split = GEMV_BF12.find("// Decode GEMV y[N]").expect("GEMV_BF12 has its kernel comment");
+    let consts = "RPW = @RPW@;";
+    assert_eq!(GEMV_BF12[..split].matches(consts).count(), 1, "GEMV_BF12 declares RPW once");
+    let template = GEMV_BF12[..split].replacen(consts, "RPW = @RPW@, M = @M@;", 1) + GEMV_BF12_ROWS_KERNEL;
+    fill(&template, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("N", g.n.to_string()), ("K", g.k.to_string()),
+        ("WARPS", g.warps_per_block.to_string()), ("RPW", g.rows_per_warp.to_string()), ("M", g.rows.to_string())])
+}
+
 /// The 12-bit GEMV for `g` (a linear the plan packed, `GemvPlan::bf12`): its source appended to
 /// `src` and its manifest entry, generated when the staged activation fits a block and the width
 /// has a 12-bit layout, else planned with no source. A packed linear never gets the BF16 GEMV.
@@ -3196,14 +3331,26 @@ fn mx8_entry(entry: String, g: &crate::plan::GemvPlan, conv: bool) -> KernelEntr
 }
 
 /// The source of width variant `g` (`gemv_<linear>_m<M>`, without helpers): `GEMV_MX8_ROWS` for an
-/// MXFP8 GEMV (`gdn_in_proj` with the note that its conv1d epilogue is not applied), else
-/// `GEMV_ROWS`.
-fn width_source(entry: &str, g: &crate::plan::GemvPlan) -> String {
+/// MXFP8 GEMV, with `conv` (the Gated DeltaNet plan) running the conv1d epilogue token by token on
+/// its first `qkv_rows` rows (D7), the 12-bit width GEMV for a packed linear (D8), else `GEMV_ROWS`.
+fn width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crate::plan::GdnPlan>) -> String {
+    if g.bf12 {
+        return bf12_width_source(entry, g);
+    }
     let mut kv = vec![("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("N", g.n.to_string()), ("K", g.k.to_string()),
         ("WARPS", g.warps_per_block.to_string()), ("M", g.rows.to_string())];
     if g.mxfp8 {
-        kv.push(("NOTE", if g.linear == "gdn_in_proj" { GDN_IN_PROJ_ROWS_NOTE.to_string() } else { String::new() }));
-        fill(GEMV_MX8_ROWS, &kv)
+        let (params, pre, store) = match conv {
+            Some(_) => (GDN_CONV_PARAMS, GDN_CONV_PRE, GDN_CONV_ROWS_STORE),
+            None => ("", "", MX8_ROWS_STORE),
+        };
+        kv.extend([("PARAMS", params.to_string()), ("PRE", pre.to_string()), ("STORE", store.to_string())]);
+        let ns = format!("{entry}_ns");
+        let src = fill(GEMV_MX8_ROWS, &kv);
+        match conv {
+            Some(c) => src.replacen(&format!("namespace {ns} {{\n"), &format!("namespace {ns} {{\nconstexpr int QKV = {};\n", c.qkv_rows), 1),
+            None => src,
+        }
     } else {
         kv.push(("RPW", g.rows_per_warp.to_string()));
         fill(GEMV_ROWS, &kv)
@@ -3220,9 +3367,11 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     for g in &p.gemv_widths {
         let base = format!("gemv_{}", g.linear);
         let Some(m1) = kernels.iter().find(|k| k.entry == base && k.status == "generated").map(|k| k.args.clone()) else { continue };
-        let args = if g.mxfp8 && (m1 == MX8_ARGS || m1 == GDN_IN_PROJ_ARGS) {
-            MX8_ARGS.to_vec()
-        } else if !g.mxfp8 && m1 == ["W", "x", "y"] {
+        // The M = 1 kernel's arguments say whether it runs the GDN conv epilogue.
+        let conv = p.gdn.as_ref().filter(|_| g.mxfp8 && m1 == GDN_IN_PROJ_ARGS);
+        let args = if g.mxfp8 && (m1 == MX8_ARGS || m1 == GDN_IN_PROJ_ARGS) || g.bf12 && m1 == BF12_ARGS {
+            m1.clone()
+        } else if !g.mxfp8 && !g.bf12 && m1 == ["W", "x", "y"] {
             vec!["W", "x", "y"]
         } else {
             continue;
@@ -3231,7 +3380,7 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
         let fits = g.smem_bytes <= p.target.smem_per_block_optin;
         if fits {
             if g.mxfp8 && !std::mem::replace(&mut rows_helpers, true) { *src += MX8_ROWS_HELPERS; }
-            *src += &width_source(&entry, g);
+            *src += &width_source(&entry, g, conv);
         }
         kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes,
             status: if fits { "generated" } else { "planned" }, args });
@@ -3242,19 +3391,21 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
 /// activation row `from`'s first 16-byte chunk copied over row `into`'s after staging: a kernel
 /// whose row `into` reads part of row `from`. `verify` runs it as the negative control of the
 /// bitwise row check (gpu-verification "Width variants match M = 1 bitwise per row"), which must
-/// flag row `into` and no other. Both rows must be below the variant's width.
+/// flag row `into` and no other. Both rows must be below the variant's width. The copy has no
+/// epilogue: the GDN conv makes a row depend on the rows before it, so `verify` takes its control
+/// from a linear without one.
 pub fn leaky_width_module(p: &Plan, g: &crate::plan::GemvPlan, from: u32, into: u32) -> Generated {
     assert!(from < g.rows && into < g.rows && from != into, "rows {from} and {into} of width {}", g.rows);
     let entry = format!("gemv_{}_m{}", g.linear, g.rows);
     let mut src = fill(PRELUDE, &[("MODEL", p.model.arch.clone()), ("ARCH", p.target.arch.into())]);
     if g.mxfp8 { src += MX8_HELPERS; src += MX8_ROWS_HELPERS; }
     let staged = "  __syncthreads();\n  const int warp";
-    let kernel = width_source(&entry, g);
+    let kernel = width_source(&entry, g, None);
     assert_eq!(kernel.matches(staged).count(), 1, "the width templates stage x once");
     // Thread 0 overwrites the chunk once every row is staged, and a second barrier publishes it.
     let leak = format!("  __syncthreads();\n  if (threadIdx.x == 0) xs[{into} * (K / 8)] = xs[{from} * (K / 8)];\n  __syncthreads();\n  const int warp");
     src += &kernel.replacen(staged, &leak, 1);
-    let args = if g.mxfp8 { MX8_ARGS.to_vec() } else { vec!["W", "x", "y"] };
+    let args = if g.mxfp8 { MX8_ARGS.to_vec() } else if g.bf12 { BF12_ARGS.to_vec() } else { vec!["W", "x", "y"] };
     let kernels = vec![KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "generated", args }];
     Generated { arch: p.target.arch.into(), cache_key: format!("leaky-{}-m{}", g.linear, g.rows), files: vec![("model.cu".into(), src)], kernels, pdl: vec![] }
 }

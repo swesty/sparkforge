@@ -3336,10 +3336,15 @@ impl Ctx<'_> {
     }
 }
 
-/// The weights of one width-variant check: BF16 rows, or MXFP8 bytes and scales.
+/// Expected rows of a width check: each row's output and, with the GDN conv, the state it left.
+type RowsAndStates = (Vec<Vec<u16>>, Vec<Vec<u16>>);
+
+/// The weights of one width-variant check: BF16 rows, MXFP8 bytes and scales, or BF16 rows with
+/// planted escapes and their 12-bit packing.
 enum WidthWeights {
     Bf16(Vec<u16>),
     Mx8(crate::mx8::Operands),
+    Bf12(Vec<u16>, crate::bf12::Packed),
 }
 
 impl Ctx<'_> {
@@ -3363,7 +3368,8 @@ impl Ctx<'_> {
         for g in &self.p.gemv_widths {
             if !linears.contains(&g.linear) { linears.push(g.linear.clone()); }
         }
-        let mut controlled = [false; 2];
+        // One leak control per width template: BF16, MXFP8, 12-bit.
+        let mut controlled = [false; 3];
         for lin in linears {
             let base = format!("gemv_{lin}");
             let widths: Vec<crate::plan::GemvPlan> = self.p.gemv_widths.iter()
@@ -3377,42 +3383,70 @@ impl Ctx<'_> {
             let rows = widths.iter().map(|g| g.rows as usize).max().unwrap_or(1);
             let weights = if m1.mxfp8 {
                 WidthWeights::Mx8(crate::mx8::Operands::random(n, kk, &mut crate::fp4::Rng(self.rng.next_u64() | 1))?)
+            } else if m1.bf12 {
+                // With planted escapes, as `bf12_gemv`, so the escape path runs at every width.
+                let mut w = self.rng.bf16(n * kk);
+                crate::bf12::plant_escapes(&mut w, n, kk);
+                let packed = crate::bf12::pack(&base, &w, n, kk)?;
+                WidthWeights::Bf12(w, packed)
             } else {
                 WidthWeights::Bf16(self.rng.bf16(n * kk))
             };
+            // The weight arguments: W (or the 12-bit rows P), then the MXFP8 scales or the 12-bit
+            // row table and escape table.
             let (dw, ds): (CudaSlice<u8>, Option<CudaSlice<u8>>) = match &weights {
                 WidthWeights::Mx8(o) => (s.memcpy_stod(&o.w)?, Some(s.memcpy_stod(&o.s)?)),
                 WidthWeights::Bf16(w) => (s.memcpy_stod(&w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?, None),
+                WidthWeights::Bf12(_, pk) => (s.memcpy_stod(&pk.rows)?, None),
+            };
+            let dte: Option<(CudaSlice<u32>, CudaSlice<u32>)> = match &weights {
+                WidthWeights::Bf12(_, pk) => Some((s.memcpy_stod(&pk.table)?, s.memcpy_stod(&pk.escapes)?)),
+                _ => None,
             };
             let x = self.rng.bf16(rows * kk);
-            let conv = self.p.gdn.as_ref().filter(|_| lin == "gdn_in_proj").map(|d| d.qkv_rows as usize);
-            let (cw, cin) = (s.alloc_zeros::<u16>(conv.map_or(1, |q| 4 * q))?, s.alloc_zeros::<u16>(conv.map_or(1, |q| 3 * q))?);
-            let mut cout = s.alloc_zeros::<u16>(conv.map_or(1, |q| 3 * q))?;
-            // The M = 1 kernel on each row alone, and each row's f64 reference.
-            let mut one = vec![];
+            // `gemv_gdn_in_proj` runs the conv1d epilogue on its first `qkv_rows` rows (D7): with
+            // random conv weights and a random starting state every conv term is live.
+            let conv = self.p.gdn.as_ref().filter(|_| k1.args == crate::codegen::GDN_IN_PROJ_ARGS).map(|d| d.qkv_rows as usize);
+            let cw = s.memcpy_stod(&conv.map_or(vec![0], |q| self.rng.bf16(4 * q)))?;
+            let state0 = conv.map_or(vec![0], |q| self.rng.bf16(3 * q));
+            // The M = 1 kernel on `count` rows of `xs`: each row alone, or with the conv as
+            // consecutive decode steps from `state0`, each fed the state the one before wrote. Each
+            // row's output, and with the conv the state it left.
+            let m1_run = |xs: &[u16], count: usize| -> Result<RowsAndStates> {
+                let (mut ys, mut states, mut state) = (vec![], vec![], state0.clone());
+                for m in 0..count {
+                    let dx = s.memcpy_stod(&xs[m * kk..(m + 1) * kk])?;
+                    let mut dy = s.alloc_zeros::<u16>(n)?;
+                    let din = s.memcpy_stod(&state)?;
+                    let mut dout = s.alloc_zeros::<u16>(state.len())?;
+                    unsafe {
+                        let mut b = s.launch_builder(f1);
+                        b.arg(&dw);
+                        if let Some(ds) = &ds { b.arg(ds); }
+                        if let Some((t, e)) = &dte { b.arg(t).arg(e); }
+                        b.arg(&dx).arg(&mut dy);
+                        if conv.is_some() { b.arg(&cw).arg(&din).arg(&mut dout); }
+                        b.launch(cfg(k1.grid, k1.block, k1.dyn_smem))?;
+                    }
+                    ys.push(s.memcpy_dtov(&dy)?);
+                    if conv.is_some() {
+                        state = s.memcpy_dtov(&dout)?;
+                        states.push(state.clone());
+                    }
+                }
+                Ok((ys, states))
+            };
+            // Expected rows with distinct rows, and with every row equal to row 0. A chain's
+            // first m rows are the chain of width m, so one chain serves every width.
+            let (one, one_st) = m1_run(&x, rows)?;
+            let (eq, eq_st) = if conv.is_some() { m1_run(&x[..kk].repeat(rows), rows)? } else { (vec![one[0].clone(); rows], vec![]) };
             let mut refs = vec![];
             for m in 0..rows {
                 let xr = &x[m * kk..(m + 1) * kk];
-                let dx = s.memcpy_stod(xr)?;
-                let mut dy = s.alloc_zeros::<u16>(n)?;
-                unsafe {
-                    let mut b = s.launch_builder(f1);
-                    b.arg(&dw);
-                    if let Some(ds) = &ds { b.arg(ds); }
-                    b.arg(&dx).arg(&mut dy);
-                    if conv.is_some() { b.arg(&cw).arg(&cin).arg(&mut cout); }
-                    b.launch(cfg(k1.grid, k1.block, k1.dyn_smem))?;
-                }
-                let mut y = s.memcpy_dtov(&dy)?;
-                if let Some(q) = conv {
-                    let c = s.memcpy_dtov(&cout)?;
-                    (0..q).for_each(|r| y[r] = c[3 * r + 2]);
-                }
-                one.push(y);
                 let xf: Vec<f64> = xr.iter().map(|&v| bf2f(v) as f64).collect();
                 refs.push(match &weights {
                     WidthWeights::Mx8(o) => o.reference(&xf)?,
-                    WidthWeights::Bf16(w) => {
+                    WidthWeights::Bf16(w) | WidthWeights::Bf12(w, _) => {
                         let mut r = vec![0f64; n];
                         let chunk = n.div_ceil(16);
                         std::thread::scope(|sc| {
@@ -3430,21 +3464,38 @@ impl Ctx<'_> {
                     }
                 });
             }
-            // Rows of a width-M launch of `f` on `xs` (M rows of K) that differ from `want` (M = 1
-            // outputs, one per row), and the launch's outputs.
-            let launch = |f: &CudaFunction, k: &KernelEntry, m: usize, xs: &[u16]| -> Result<Vec<u16>> {
+            // A width-M launch of `f` on `xs` (M rows of K): its M output rows and, with the conv,
+            // its M state blocks (M = 1 layout each, from `state0`).
+            let block = conv.map_or(0, |q| 3 * q);
+            let din0 = s.memcpy_stod(&state0)?;
+            let launch = |f: &CudaFunction, k: &KernelEntry, m: usize, xs: &[u16]| -> Result<(Vec<u16>, Vec<u16>)> {
                 let dx = s.memcpy_stod(xs)?;
                 let mut dy = s.alloc_zeros::<u16>(m * n)?;
+                let mut dout = s.alloc_zeros::<u16>((m * block).max(1))?;
                 unsafe {
                     let mut b = s.launch_builder(f);
                     b.arg(&dw);
                     if let Some(ds) = &ds { b.arg(ds); }
-                    b.arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))?;
+                    if let Some((t, e)) = &dte { b.arg(t).arg(e); }
+                    b.arg(&dx).arg(&mut dy);
+                    if conv.is_some() { b.arg(&cw).arg(&din0).arg(&mut dout); }
+                    b.launch(cfg(k.grid, k.block, k.dyn_smem))?;
                 }
-                Ok(s.memcpy_dtov(&dy)?)
+                Ok((s.memcpy_dtov(&dy)?, if conv.is_some() { s.memcpy_dtov(&dout)? } else { vec![] }))
             };
-            let differing = |got: &[u16], want: &dyn Fn(usize) -> usize, m: usize| -> Vec<usize> {
-                (0..m).filter(|&r| got[r * n..(r + 1) * n] != one[want(r)][..]).collect()
+            // Rows of a launch's outputs `got` (and state blocks) that differ from the expected
+            // rows `want` (and states).
+            let differing = |got: &(Vec<u16>, Vec<u16>), want: &[Vec<u16>], want_st: &[Vec<u16>], m: usize| -> Vec<usize> {
+                (0..m).filter(|&r| got.0[r * n..(r + 1) * n] != want[r][..] || (block > 0 && got.1[r * block..(r + 1) * block] != want_st[r][..])).collect()
+            };
+            // A row's projection: with the conv, its first `qkv_rows` values are the newest
+            // column of the state it left, as `mx8_gemv` reads them.
+            let projection = |got: &(Vec<u16>, Vec<u16>), r: usize| -> Vec<f32> {
+                let mut y = to_f32(&got.0[r * n..(r + 1) * n]);
+                if let Some(q) = conv {
+                    (0..q).for_each(|i| y[i] = bf2f(got.1[r * block + 3 * i + 2]));
+                }
+                y
             };
             let list = |v: &[usize]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
             for wp in &widths {
@@ -3452,42 +3503,63 @@ impl Ctx<'_> {
                 let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
                 let m = wp.rows as usize;
                 let got = launch(f, k, m, &x[..m * kk])?;
-                let distinct = differing(&got, &|r| r, m);
-                let equal = differing(&launch(f, k, m, &x[..kk].repeat(m))?, &|_| 0, m);
-                let err = (0..m).map(|r| max_err(&to_f32(&got[r * n..(r + 1) * n]), &refs[r])).fold(0f64, f64::max);
+                let distinct = differing(&got, &one, &one_st, m);
+                let equal = differing(&launch(f, k, m, &x[..kk].repeat(m))?, &eq, &eq_st, m);
+                let err = (0..m).map(|r| max_err(&projection(&got, r), &refs[r])).fold(0f64, f64::max);
                 let mut ok = distinct.is_empty() && equal.is_empty();
                 let mut case = format!("M {m}, N {n} K {kk}, rpw {}, ", wp.rows_per_warp);
                 case += &match (distinct.is_empty(), equal.is_empty()) {
+                    (true, true) if conv.is_some() => "every row's output and conv state have the bits of M = 1 launches chained through the conv state (distinct rows and all rows equal)".to_string(),
                     (true, true) => "every row has the M = 1 bits (distinct rows and all rows equal)".to_string(),
                     (d, e) => format!("ROWS {} DIFFER FROM M = 1 WITH DISTINCT ROWS, ROWS {} WITH ALL ROWS EQUAL",
                         if d { "none".into() } else { list(&distinct) }, if e { "none".into() } else { list(&equal) }),
                 };
-                let class = usize::from(wp.mxfp8);
-                if m >= 4 && !controlled[class] {
+                // The state check's own control: a state block changed at row 3 must fail row 3
+                // alone.
+                if conv.is_some() && m >= 4 && ok {
+                    let mut bad = got.clone();
+                    bad.1[3 * block] ^= 1;
+                    let caught = differing(&bad, &one, &one_st, m);
+                    let fine = caught == [3];
+                    case += &if fine { ", a state block changed at row 3 fails on row 3 alone".to_string() }
+                        else { format!(", A STATE BLOCK CHANGED AT ROW 3 FAILS ON ROWS [{}], NOT ROW 3 ALONE", list(&caught)) };
+                    ok &= fine;
+                }
+                // The leak control needs rows that do not depend on each other, so a linear with the
+                // conv never provides it.
+                let class = if wp.mxfp8 { 1 } else if wp.bf12 { 2 } else { 0 };
+                if m >= 4 && conv.is_none() && !controlled[class] {
                     controlled[class] = true;
                     let leaky = crate::codegen::leaky_width_module(self.p, wp, 3, 2);
                     let le = Engine::load(&leaky, &self.o.cuda_include).with_context(|| format!("compiling the leaky copy of {entry}"))?;
                     let lf = le.func(&entry).context("the leaky copy is loaded")?;
                     let ls = le.stream().clone();
                     let (ldw, lds) = (ls.memcpy_stod(&s.memcpy_dtov(&dw)?)?, match &ds { Some(d) => Some(ls.memcpy_stod(&s.memcpy_dtov(d)?)?), None => None });
+                    let ldte = match &dte { Some((t, e)) => Some((ls.memcpy_stod(&s.memcpy_dtov(t)?)?, ls.memcpy_stod(&s.memcpy_dtov(e)?)?)), None => None };
                     let ldx = ls.memcpy_stod(&x[..m * kk])?;
                     let mut ldy = ls.alloc_zeros::<u16>(m * n)?;
                     unsafe {
                         let mut b = ls.launch_builder(lf);
                         b.arg(&ldw);
                         if let Some(d) = &lds { b.arg(d); }
+                        if let Some((t, e)) = &ldte { b.arg(t).arg(e); }
                         b.arg(&ldx).arg(&mut ldy).launch(cfg(k.grid, k.block, k.dyn_smem))?;
                     }
-                    let caught = differing(&ls.memcpy_dtov(&ldy)?, &|r| r, m);
+                    let caught = differing(&(ls.memcpy_dtov(&ldy)?, vec![]), &one, &one_st, m);
                     let fine = caught == [2];
                     case += &if fine { ", a copy reading part of row 3 into row 2 fails on row 2 alone".to_string() }
                         else { format!(", A COPY READING PART OF ROW 3 INTO ROW 2 FAILS ON ROWS [{}], NOT ROW 2 ALONE", list(&caught)) };
                     ok &= fine;
                 }
-                let bytes = match &weights { WidthWeights::Mx8(_) => n * kk + n * kk / crate::mx8::BLOCK, WidthWeights::Bf16(_) => n * kk * 2 };
+                let bytes = match &weights {
+                    WidthWeights::Mx8(_) => n * kk + n * kk / crate::mx8::BLOCK,
+                    WidthWeights::Bf16(_) => n * kk * 2,
+                    WidthWeights::Bf12(..) => crate::bf12::decode_bytes(n, kk) as usize,
+                };
                 let us = if self.o.bench {
                     let dx = s.memcpy_stod(&x[..m * kk])?;
                     let mut dy = s.alloc_zeros::<u16>(m * n)?;
+                    let mut dout = s.alloc_zeros::<u16>((m * block).max(1))?;
                     let t = match &weights {
                         WidthWeights::Mx8(_) => {
                             // As `mx8_gemv`: zero weights over `bench_copies` copies, scales on both
@@ -3499,7 +3571,12 @@ impl Ctx<'_> {
                             time_us(&s, 30.max(copies as u32), |i| {
                                 let c = i as usize % copies;
                                 let (w, sc) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));
-                                unsafe { s.launch_builder(f).arg(&w).arg(&sc).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                                unsafe {
+                                    let mut b = s.launch_builder(f);
+                                    b.arg(&w).arg(&sc).arg(&dx).arg(&mut dy);
+                                    if conv.is_some() { b.arg(&cw).arg(&din0).arg(&mut dout); }
+                                    b.launch(cfg(k.grid, k.block, k.dyn_smem))?
+                                };
                                 Ok(())
                             })?
                         }
@@ -3512,6 +3589,20 @@ impl Ctx<'_> {
                                 let off = (i as usize % copies) * n * kk;
                                 let v = big.slice(off..off + n * kk);
                                 unsafe { s.launch_builder(f).arg(&v).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                                Ok(())
+                            })?
+                        }
+                        WidthWeights::Bf12(_, pk) => {
+                            // As `bf12_gemv`: copies of the checked rows rotated until 3 x L2 is
+                            // passed, sharing the one row table and escape table.
+                            let (t, e) = dte.as_ref().context("12-bit tables")?;
+                            let l2 = self.p.target.l2_bytes as usize;
+                            let copies = if pk.rows.len() < 3 * l2 { (3 * l2).div_ceil(pk.rows.len()) } else { 1 };
+                            let big = s.memcpy_stod(&pk.rows.repeat(copies))?;
+                            time_us(&s, 30.max(copies as u32), |i| {
+                                let off = (i as usize % copies) * pk.rows.len();
+                                let v = big.slice(off..off + pk.rows.len());
+                                unsafe { s.launch_builder(f).arg(&v).arg(t).arg(e).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
                                 Ok(())
                             })?
                         }
