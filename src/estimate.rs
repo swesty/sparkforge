@@ -328,6 +328,15 @@ pub fn width_step_estimates(p: &Plan, rows: &[Row]) -> Vec<WidthStep> {
     out
 }
 
+/// The bandwidth clause a width variant's row ends with (task 5.1): its GB/s as a percentage of
+/// `base`'s (the M = 1 kernel) from the same run, or a note that `base` was not timed.
+pub fn width_share(gbs: f64, base: &str, m1_gbs: Option<f64>) -> String {
+    match m1_gbs {
+        Some(one) => format!(", {gbs:.0} GB/s = {:.1}% of {base}'s {one:.0} GB/s in this run", 100.0 * gbs / one),
+        None => format!(", {gbs:.0} GB/s ({base} untimed)"),
+    }
+}
+
 /// The report line of `w`.
 pub fn width_step_line(w: &WidthStep) -> String {
     let u = w.u.map_or(String::new(), |u| format!(", MoE at U = {u} (recorded routes)"));

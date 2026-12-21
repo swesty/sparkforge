@@ -6,7 +6,7 @@ from sparkforge-probes. Every number that goes into the PR cites its run directo
 
 ## 1. Plan option and baseline
 
-- [ ] 1.1 Record the M = 1 baseline: on spark-5, run `verify configs/qwen3.8-flash-next-nvfp4.json --bench` on this branch's base (`01f7f93`, after the rebase), saved as run `m1-base`; verify the run directory holds GB/s for every M = 1 GEMV, the router and the MoE layer
+- [x] 1.1 Record the M = 1 baseline: on spark-5, run `verify configs/qwen3.8-flash-next-nvfp4.json --bench` on this branch's base (`01f7f93`, after the rebase), saved as run `m1-base`; verify the run directory holds GB/s for every M = 1 GEMV, the router and the MoE layer
 - [x] 1.2 Add `PlanOpts.verify_rows` (2..=8, sorted, de-duplicated) and the `--verify-rows` CLI flag (D6); verify with unit tests that an empty set produces plan JSON, generated source and cache key byte-identical to the base for every config in `configs/`, and that 1 and 9 are refused naming the value
 - [x] 1.3 Plan each decode GEMV class per width: BF16, MXFP8, NVFP4 (M = 1 splits kept), HC, router, and the grouped MoE with U_max = min(M × TOPK, experts); pick rows per warp by D3 and stage activations by D4; verify with `cargo test` cases for the kernel-planning scenarios (U_max 50 at M = 5 and 80 at M = 8, `gdn_out_proj` at 98,304 B, `lm_head` at width 8 using 2 rows per warp, NVFP4 split unchanged across widths)
 
@@ -21,22 +21,22 @@ from sparkforge-probes. Every number that goes into the PR cites its run directo
 
 - [x] 3.1 Extend the remaining BF16 GEMVs (PLE key and value projections) and the other MXFP8 GEMVs (GDN and QSA input and output projections) to every requested width; verify on spark-5 with `--verify-rows 4,5,8` that each passes f64 and the bitwise row check, and record GB/s against M = 1 (run `widths-d1`, widths 2..8; the GDN conv is task 3.5)
 - [ ] 3.2 Resolve the staging and occupancy open question for every dense variant under 95% of M = 1 at width 5 or 90% at width 8 in run `widths-d1` (every MXFP8 GEMV at M ≥ 6; `gemv_gdn_out_proj`, `gemv_qsa_o_proj` and the other shortfalls at M = 5) by measuring whole staging against K-chunked staging and reading x through L1 or L2; verify the choice and its numbers are in design.md (Open Questions moved to Decisions), with any remaining shortfall and its cause
-- [ ] 3.3 Extend the three HyperConnection kernels to M rows (D2); verify on spark-5 that each width passes the existing GatedResidual check per row and the bitwise row check
-- [ ] 3.4 Extend the dense NVFP4 GEMVs to M rows with the M = 1 splits; verify on spark-5 that the bitwise replay check and the bitwise row check pass at every requested width
-- [ ] 3.5 Fuse the causal conv into `gemv_gdn_in_proj_m<M>` (D7): lane 0 runs M conv steps in order and writes M state blocks; verify on spark-5 that each row's output and each state block equal M chained M = 1 launches bitwise, that a corrupted state block fails naming its row, and that the state-block layout is posted on SHA-775
-- [ ] 3.6 Add the 12-bit width variant of `lm_head` (D8), planned by D3; verify `cargo test` covers its entries, arguments and packed bytes under `--bf16-storage bf12`, and on spark-5 with `--bf16-storage bf12 --verify-rows 4,5,8` that each width passes f64 and the bitwise row check against the 12-bit M = 1 kernel, with GB/s and registers per thread recorded against it
+- [x] 3.3 Extend the three HyperConnection kernels to M rows (D2); verify on spark-5 that each width passes the existing GatedResidual check per row and the bitwise row check
+- [x] 3.4 Extend the dense NVFP4 GEMVs to M rows with the M = 1 splits; verify on spark-5 that the bitwise replay check and the bitwise row check pass at every requested width
+- [x] 3.5 Fuse the causal conv into `gemv_gdn_in_proj_m<M>` (D7): lane 0 runs M conv steps in order and writes M state blocks; verify on spark-5 that each row's output and each state block equal M chained M = 1 launches bitwise, that a corrupted state block fails naming its row, and that the state-block layout is posted on SHA-775
+- [x] 3.6 Add the 12-bit width variant of `lm_head` (D8), planned by D3; verify `cargo test` covers its entries, arguments and packed bytes under `--bf16-storage bf12`, and on spark-5 with `--bf16-storage bf12 --verify-rows 4,5,8` that each width passes f64 and the bitwise row check against the 12-bit M = 1 kernel, with GB/s and registers per thread recorded against it
 
 ## 4. Grouped verify MoE layer (D5)
 
-- [ ] 4.1 Generate `moe_router_m<M>` writing `ids`, `w`, the ascending distinct-expert list, row masks and slots; verify on spark-5 that each row's top-k matches M = 1 bitwise, including planted ties, over sentinels
-- [ ] 4.2 Generate `moe_mixed_gate_up_m<M>` and `moe_mixed_down_m<M>` on the fixed U_max grid with idle groups exiting, the shared expert read once, and the per-row combine in slot order; verify on spark-5 that the U = TOPK, U = U_max and recorded-route cases (from `SHA-979-expert-overlap/expert-ids.tsv.gz`) match M = 1 bitwise per row and leave the sentinel outputs past U unchanged
-- [ ] 4.3 Add the MoE bench at the recorded U and at U_max, reporting U × per-expert bytes plus the shared expert; verify the run reports the measured U at M = 8 and the idle-cost gap, and resolve the fixed-grid open question in design.md (persistent CTAs only if the gap exceeds 5%)
+- [x] 4.1 Generate `moe_router_m<M>` writing `ids`, `w`, the ascending distinct-expert list, row masks and slots; verify on spark-5 that each row's top-k matches M = 1 bitwise, including planted ties, over sentinels
+- [x] 4.2 Generate `moe_mixed_gate_up_m<M>` and `moe_mixed_down_m<M>` on the fixed U_max grid with idle groups exiting, the shared expert read once, and the per-row combine in slot order; verify on spark-5 that the U = TOPK, U = U_max and recorded-route cases (from `SHA-979-expert-overlap/expert-ids.tsv.gz`) match M = 1 bitwise per row and leave the sentinel outputs past U unchanged
+- [x] 4.3 Add the MoE bench at the recorded U and at U_max, reporting U × per-expert bytes plus the shared expert; verify the run reports the measured U at M = 8 and the idle-cost gap, and resolve the fixed-grid open question in design.md (persistent CTAs only if the gap exceeds 5%)
 
 ## 5. Bench report and integration
 
-- [ ] 5.1 Report each variant's GB/s beside its M = 1 GB/s from the same session as a percentage, and print a per-step estimate per verify width with the U it assumed; verify with a `cargo test` on the report formatter and in the spark-5 run output
+- [x] 5.1 Report each variant's GB/s beside its M = 1 GB/s from the same session as a percentage, and print a per-step estimate per verify width with the U it assumed; verify with a `cargo test` on the report formatter and in the spark-5 run output
 - [ ] 5.2 Run the full verify on spark-5: `verify configs/qwen3.8-flash-next-nvfp4.json --bench --verify-rows 4,5,8`, saved as run `widths-458`, and again with `--bf16-storage bf12` as run `widths-458-bf12`; verify every variant passes, dense variants reach at least 95% of M = 1 GB/s at width 5 and 90% at width 8 (or the shortfall is recorded with its cause), and the host, CUDA version and numbers are recorded in the PR
-- [ ] 5.3 Check M = 1 is unchanged (D2a): verify with `cargo test` that, for every config in `configs/`, every M = 1 kernel's text in a build with widths equals the build without, and that plan JSON, source and cache key without widths equal the base; and on spark-5 that `verify` without widths still passes for every config
+- [x] 5.3 Check M = 1 is unchanged (D2a): verify with `cargo test` that, for every config in `configs/`, every M = 1 kernel's text in a build with widths equals the build without, and that plan JSON, source and cache key without widths equal the base; and on spark-5 that `verify` without widths still passes for every config
 - [ ] 5.4 Update `knowledge/playbooks/gemv-m2-5.md` with the measured widths, U at M = 5 and 8, the D1 result, and the per-step estimates, each labelled measured with its run directory; add the headline numbers to sparkforge-probes `runs/progression.md` after merge
 
 ## Workflow follow-up

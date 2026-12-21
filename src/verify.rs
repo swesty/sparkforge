@@ -3785,10 +3785,7 @@ impl Ctx<'_> {
                     })?
                 };
                 let gbs = bytes as f64 / (t * 1e3);
-                case += &match self.rows.gbs(&base) {
-                    Some(one) => format!(", {gbs:.0} GB/s = {:.1}% of {base}'s {one:.0} GB/s in this run", 100.0 * gbs / one),
-                    None => format!(", {gbs:.0} GB/s ({base} untimed)"),
-                };
+                case += &crate::estimate::width_share(gbs, &base, self.rows.gbs(&base));
                 Some(t)
             } else { None };
             self.push(&entry, case, if bad.is_empty() { err } else { f64::INFINITY }, us, bytes as f64);
@@ -3902,10 +3899,7 @@ impl Ctx<'_> {
                         Ok(())
                     })?;
                     let gbs = bytes as f64 / (t * 1e3);
-                    case += &match self.rows.gbs(&base) {
-                        Some(one) => format!(", {gbs:.0} GB/s = {:.0}% of {base}'s {one:.0} GB/s in this run", 100.0 * gbs / one),
-                        None => format!(", {gbs:.0} GB/s ({base} untimed)"),
-                    };
+                    case += &crate::estimate::width_share(gbs, &base, self.rows.gbs(&base));
                     Some(t)
                 } else { None };
                 self.push(&entry, case, if ok { err } else { f64::INFINITY }, us, bytes as f64);
@@ -4179,10 +4173,7 @@ impl Ctx<'_> {
                         }
                     };
                     let gbs = bytes as f64 / (t * 1e3);
-                    case += &match self.rows.gbs(&base) {
-                        Some(one) => format!(", {gbs:.0} GB/s = {:.1}% of {base}'s {one:.0} GB/s in this run", 100.0 * gbs / one),
-                        None => format!(", {gbs:.0} GB/s ({base} untimed)"),
-                    };
+                    case += &crate::estimate::width_share(gbs, &base, self.rows.gbs(&base));
                     Some(t)
                 } else { None };
                 self.push(&entry, case, if ok { err } else { f64::INFINITY }, us, bytes as f64);

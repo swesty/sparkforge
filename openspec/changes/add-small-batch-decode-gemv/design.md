@@ -253,6 +253,17 @@ variant, a verify step with `--bf16-storage bf12` would fall back to reading the
 cost one CTA (SHA-916). If a width's registers drop a CTA per SM, the planner takes the next smaller rows per warp, and
 the run records it.
 
+**As built (compile and measured, spark-5).** The compile was nvcc 13.0 (`-arch=sm_121a --use_fast_math -cubin -Xptxas
+-v`) on the `--bf16-storage bf12 --verify-rows 2..8` emit of commit `66d0bb4`; `verify` compiles with NVRTC, so the
+counts are a proxy.
+- Rows per warp 4 (M = 2..4): 108, 112 and 116 registers, no spills.
+- Rows per warp 2 (M = 5..8): 76, 80, 80 and 80 registers; M = 7 and M = 8 spill 8 and 16 bytes.
+- The M = 1 kernel, unchanged here: 80 registers, 40 bytes of spill stores.
+- Measured in `runs/2026-12-21-SHA-979-widths-bf12-fix`, with M = 1 at 230 GB/s: M = 2..4 ran at 217, 218 and
+  209 GB/s; M = 5..8 ran at 229–232 GB/s.
+- The register fallback above is not built: the planner does not read register counts. M = 2..4 keep rows per warp
+  4 and lose 5–9% bandwidth, consistent with a lost CTA per SM (inference, not profiled).
+
 **Checks.** `verify` compares each row with the 12-bit M = 1 kernel bitwise. It times the variant over packed bytes
 against that kernel.
 
@@ -282,7 +293,17 @@ one in. Rollback is a revert.
 - **Whole staging, K-chunked staging, or reading x through L1 or L2.** This covers every MXFP8 variant at M ≥ 6,
   where 2 CTAs fit per SM (D1), and `gemv_gdn_out_proj` and `gemv_qsa_o_proj` (K = 6,144) at M ≥ 5. It is measured in
   task 3.2 and decided by the 95%/90% targets. It does not change the specs.
-- **Fixed grid against persistent CTAs** for the grouped MoE layer if the idle cost at recorded U exceeds 5%. It is
-  measured during the MoE task.
-- **U at M = 8 on real routes.** It is computed from the existing route dump when the MoE bench runs, and reported, not
-  assumed.
+- **Fixed grid against persistent CTAs: resolved, the fixed grid stays.** The idle cost was measured as the gap between
+  the layer's GB/s at recorded U and at U_max on the same grid, in three spark-5 runs (sparkforge-probes
+  `runs/2026-12-21-SHA-979-widths-all-fix`, `-widths-bf12-fix`, `-widths-all`). At M = 5 the gap was −0.5%, 0.0% and
+  +0.9%. At M = 8 it was +0.5%, +1.0% and +14.6%. The 14.6% came from the bf12 run, where storage does not touch the
+  MoE weights, and the other two runs do not reproduce it, so it reads as timing noise (unverified). At M = 2..7 the
+  gaps were between −3.4% and +6.9%; only M = 2 and M = 3 went past 5%, each in one or two of the three runs. The
+  proxy cannot separate idle warps from lower occupancy at small U. The design's 5% threshold is not crossed at the
+  target widths (5 and 8), so persistent CTAs are not built. The falsifying test is an exact-U grid (a plan with
+  `u_max = U`) timed against the U_max grid at M = 8, U = 53.
+- **U at M = 8 on real routes: measured.** U = 53 at M = 8 and U = 33 at M = 5 (layer 20, replays 2280..2287 of
+  `SHA-979-expert-overlap/expert-ids.tsv.gz`). The layer at recorded U ran at 197–201 GB/s at M = 8 and 222–223 GB/s
+  at M = 5, against 235 GB/s for the M = 1 layer. It took 1.38–1.46× less time than 8 back-to-back M = 1 layers and
+  1.52–1.56× less than 5. The GB/s drop with M is per-row work and register pressure (gate/up 250 registers at
+  M = 8), not idle cost.

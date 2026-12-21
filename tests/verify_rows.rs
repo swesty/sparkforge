@@ -350,3 +350,10 @@ fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
     partial.iter_mut().find(|r| r.kernel == "gemv_lm_head_m8").unwrap().us = None;
     assert_eq!(width_step_estimates(&p, &partial).iter().map(|w| w.rows).collect::<Vec<_>>(), vec![5]);
 }
+
+#[test]
+fn a_width_row_reports_its_gbs_as_a_share_of_its_m1_kernel() {
+    use sparkforge::estimate::width_share;
+    assert_eq!(width_share(206.4, "gemv_hc_up", Some(224.0)), ", 206 GB/s = 92.1% of gemv_hc_up's 224 GB/s in this run");
+    assert_eq!(width_share(150.0, "gemv_o_proj", None), ", 150 GB/s (gemv_o_proj untimed)");
+}
