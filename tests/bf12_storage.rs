@@ -143,6 +143,14 @@ fn a_mixer_with_another_stream_count_fails_planning_by_name() {
     assert!(stored(&s, Bf16Storage::Checkpoint).is_ok());
     let e = format!("{:#}", stored(&s, Bf16Storage::Bf12).unwrap_err());
     assert!(e.contains("hc_down_inject cannot be planned with BF16 storage bf12") && e.contains("4 streams, this one has 2") && e.contains("--bf16-storage checkpoint"), "{e}");
+    // A tied head leaves the head ineligible; the unsupported mixer still fails planning, rather
+    // than the plan succeeding with nothing packed (kernel-planning, "A tied head and an
+    // unsupported mixer").
+    v["tie_word_embeddings"] = json!(true);
+    v["text_config"]["tie_word_embeddings"] = json!(true);
+    let s = ModelSpec::from_json(&v.to_string(), None).unwrap();
+    let e = format!("{:#}", stored(&s, Bf16Storage::Bf12).unwrap_err());
+    assert!(e.contains("hc_down_inject cannot be planned with BF16 storage bf12") && e.contains("4 streams, this one has 2"), "{e}");
 }
 
 #[test]
