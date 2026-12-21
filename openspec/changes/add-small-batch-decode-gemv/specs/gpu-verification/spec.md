@@ -20,6 +20,16 @@ coincidence. A mismatch SHALL fail the check and name the kernel, the width and 
 - **WHEN** a width-8 kernel adds any part of row 3's activations into row 2's output
 - **THEN** the bitwise row check fails for row 2 at width 8, even if row 2 is within the f64 tolerance
 
+### Requirement: The GDN conv rows are checked against chained M = 1 launches
+
+For the conv channels of `gemv_gdn_in_proj_m<M>`, the M = 1 reference SHALL be M launches run in order, each fed the
+conv state the previous one wrote. Every conv state block the variant writes SHALL also be compared bitwise with the
+state the matching launch wrote.
+
+#### Scenario: Conv state written per token
+- **WHEN** `gemv_gdn_in_proj_m5` writes a state block for row 3 that differs from the state the fourth chained M = 1 launch wrote
+- **THEN** the check fails and names the kernel, width 5 and row 3
+
 ### Requirement: The verify MoE layer is checked across its distinct-expert range
 
 `verify` SHALL check the width-M MoE layer with at least these routings:
@@ -52,3 +62,12 @@ GB/s SHALL be reported beside the M = 1 GB/s measured in the same session, as a 
 #### Scenario: Per-step estimate
 - **WHEN** `verify --bench --verify-rows 5,8` runs for Flash Next on a GB10
 - **THEN** the report prints a width-5 and a width-8 step estimate, each with the U it assumed for the MoE layers
+
+### Requirement: A 12-bit width variant is timed over its packed bytes
+
+With `--bench`, a width variant of a linear stored in the 12-bit form SHALL report GB/s over its packed bytes, beside
+the 12-bit M = 1 kernel's GB/s from the same session.
+
+#### Scenario: 12-bit lm_head at width 5
+- **WHEN** `verify --bench --bf16-storage bf12 --verify-rows 5` runs for Flash Next on a GB10
+- **THEN** `gemv_lm_head_m5` reports GB/s over the packed bytes and its percentage of the 12-bit `gemv_lm_head` from the same run

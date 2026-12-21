@@ -31,7 +31,7 @@ cache key SHALL be byte-identical to the same config planned before this option 
 For each verify width M, the plan SHALL contain a variant of each of the following decode kernels that has an M = 1
 plan:
 
-- every BF16 GEMV;
+- every BF16 GEMV, including one the plan stores in the 12-bit form;
 - every MXFP8 GEMV;
 - every dense NVFP4 GEMV;
 - the HyperConnection down and up kernels;
@@ -47,7 +47,7 @@ Each variant SHALL record M, its grid and its shared-memory bytes.
 ### Requirement: A width variant records the bytes it reads
 
 A dense variant's weight bytes SHALL equal its M = 1 kernel's weight bytes, because each weight is read once for all M
-rows. A routed-expert variant SHALL record its bytes per distinct expert, together with the largest possible distinct
+rows. For a linear stored in the 12-bit form these are the packed bytes. A routed-expert variant SHALL record its bytes per distinct expert, together with the largest possible distinct
 count U_max = min(M × experts per token, experts per layer).
 
 #### Scenario: Flash Next bytes at M = 5
@@ -80,7 +80,7 @@ A BF16 or MXFP8 variant stages its M activation rows, which takes M × 2 × K by
 
 - When that exceeds the per-block shared-memory limit, the plan SHALL still record the variant, SHALL add a note naming
   it, its width and its bytes, and codegen SHALL leave it `planned`.
-- A BF16 variant SHALL use the first of 4, 2, 1 rows per warp that meets both of these:
+- A BF16 variant, in either storage form, SHALL use the first of 4, 2, 1 rows per warp that meets both of these:
   - it satisfies the M = 1 grid rule;
   - rows per warp × M is at most 16.
 
@@ -91,3 +91,7 @@ A BF16 or MXFP8 variant stages its M activation rows, which takes M × 2 × K by
 #### Scenario: lm_head at width 8
 - **WHEN** Flash Next's `lm_head` is planned at width 8
 - **THEN** its variant uses 2 rows per warp (2 × 8 = 16 accumulators)
+
+#### Scenario: 12-bit lm_head at width 5
+- **WHEN** Flash Next is planned with `--bf16-storage bf12 --verify-rows 5`
+- **THEN** `lm_head` has a width-5 variant in the 12-bit form, with the packed bytes of its M = 1 kernel

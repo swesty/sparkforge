@@ -19,6 +19,11 @@ See proposal.md for why. What the code does today:
   - Then `moe_mixed_gate_up` and `moe_mixed_down`, which hold one slot per chosen expert (10 for Flash Next) plus the
     shared expert.
   - The combine is `sum_{s<TOPK} w[s] * y_s` in slot (rank) order.
+- **The GDN input projection** (`gemv_gdn_in_proj`, MXFP8) fuses the depthwise causal conv1d (kernel 4) and SiLU for
+  its q, k and v channels. Each channel's state is its last three projected inputs (`conv_in[row*3..]`), and the
+  kernel writes the shifted state to `conv_out`. The z, a and b rows are stored as projected.
+- **The 12-bit `lm_head`** (SHA-916, `--bf16-storage bf12`, opt-in) stores BF16 `lm_head` losslessly in 12 bits a
+  weight and runs `GEMV_BF12`: 3.89 ms against 5.14 ms for the BF16 GEMV at M = 1 on spark-5.
 - **Shape invariance.** Decision 8 of `add-inference-engine/design.md` requires every kernel that runs at M = 1 and at
   M = k + 1 to compute each row with the same reduction partition and order, so greedy output is bitwise the same with
   speculation on and off.
@@ -32,10 +37,12 @@ See proposal.md for why. What the code does today:
 
 **Goals:**
 
-- One source per kernel class, with M as a `constexpr`. The M = 1 instance replaces today's kernel and runs at least as
-  fast, within 2%.
+- A width template per kernel class beside an unchanged M = 1 kernel (D2a). The default source, its cache key and
+  every M = 1 kernel stay as they are.
 - Rows bitwise invariant in M by construction: a row's lane slicing, K-split and reduction order are functions of the
-  row and K only.
+  row and K only. `verify` checks it on every run.
+- The GDN conv run token by token inside the projection, with the state after each token kept for rollback (D7).
+- A width variant for every BF16 storage form the plan offers, including the 12-bit `lm_head` (D8).
 - A grouped verify MoE layer whose bytes follow U, launched with a fixed grid, so one captured graph covers every U.
 
 **Non-Goals:**
@@ -102,6 +109,30 @@ gpu-verification compares each row bit for bit against the M = 1 kernel.
 
 **Alternative considered:** regroup K across rows for wider loads. It is rejected because it breaks decision 8.
 
+### D2a. Separate width templates, not one source (revised 2026-12-21)
+
+The first version of this change asked for one source per class, with today's kernel as its M = 1 instance. That
+conflicts with D6: a parametric rewrite of the M = 1 templates changes the default source text and cache key, and puts
+M = 1 speed at risk.
+
+**The decision.**
+
+- Each class gets a width template, such as `GEMV_ROWS` for BF16 and `GEMV_MX8_ROWS` with `mx8_dot_rows` for MXFP8.
+- The width template repeats the M = 1 kernel's per-row chain: the same chunk order, the same f32 or f64 path choice,
+  the same `warp_sum`.
+- The M = 1 templates are not edited.
+
+**How equality is enforced.** Bitwise equality is a checked property, not a structural one. `verify` compares every
+row of every variant with the M = 1 kernel twice: once with distinct rows, once with all rows equal. A deliberately
+leaky copy of one kernel per class must fail on exactly the leaked row.
+
+**Cost.** Two texts per class can drift apart. A drift shows up as a `verify` failure, not as a silent change.
+
+**Alternative considered:** one parametric source per class. It is rejected because it changes the default source.
+
+**Effect on testing.** It also makes an M = 1 timing comparison unnecessary: no M = 1 kernel changes, and a unit test
+checks that.
+
 ### D3. Rows per warp at a width
 
 Rows per warp can vary with M without changing any row's bits, because a row's reduction does not depend on its
@@ -164,15 +195,65 @@ With no widths, the plan JSON omits the field, and the generated source and cach
 This is the same guarantee the hybrid change gave dense plans. Entries are named `gemv_<linear>_m<M>`,
 `moe_router_m<M>`, `moe_mixed_gate_up_m<M>` and so on.
 
+### D7. The GDN conv runs token by token inside the width-M projection
+
+**Why the conv can stay fused.** Across the M tokens of a verify step the conv is a sequence: token m reads the
+projections of tokens m − 1, m − 2 and m − 3, or the incoming state for the first ones. The MXFP8 GEMV runs one row
+per warp, so after its M `warp_sum`s lane 0 holds all M projections of its channel.
+
+**What lane 0 does.** Lane 0 runs the M = 1 epilogue M times in order, in registers:
+
+- the same f32 sum, oldest first, then SiLU;
+- the state shifts by one per token;
+- token m's output goes to `y[m*N + row]`;
+- the state after token m goes to block m of `conv_out`, which is M blocks in the M = 1 state layout.
+
+**What the runtime does.** A runtime that accepts j tokens passes block j − 1 as the next step's `conv_in`. Rollback
+is a pointer choice, with no recompute and no extra kernel.
+
+**Cost.** M × 3 BF16 values per conv channel written, small beside the weight stream.
+
+**Row invariance.** Each conv row's output equals the output of M chained M = 1 launches (gpu-verification). Row m
+does depend on rows below m, so the "whatever the neighbours" clause excludes these channels.
+
+**Coordination.** The block layout is the contract SHA-775's rollback consumes, so it is posted on SHA-775 before
+task 3.5 lands.
+
+**Alternatives considered:**
+
+- Store the projection and run a separate M-token conv kernel. It adds a launch and a round trip through memory per
+  GDN layer.
+- Write only the final state. Rollback would then need the rejected tokens' projections to undo the shifts.
+
+### D8. A 12-bit width variant of `lm_head`
+
+`lm_head` is the largest GEMV in the step: 1.27 GB in BF16, 0.95 GB in the 12-bit form. Without a 12-bit width
+variant, a verify step with `--bf16-storage bf12` would fall back to reading the BF16 bytes.
+
+**Shape of the kernel.** `GEMV_BF12` gains the D2 shape:
+
+- `decode8` rebuilds each weight's BF16 bits once per chunk;
+- then M multiply-add chains run against `xs[m]`, with `acc[RPW][M]`;
+- rows per warp come from D3.
+
+**Register risk (unverified).** The M = 1 kernel runs at 80 registers, which allows 3 CTAs per SM. 90 registers would
+cost one CTA (SHA-916). If a width's registers drop a CTA per SM, the planner takes the next smaller rows per warp, and
+the run records it.
+
+**Checks.** `verify` compares each row with the 12-bit M = 1 kernel bitwise. It times the variant over packed bytes
+against that kernel.
+
 ## Risks / Trade-offs
 
-- **[Risk] The M = 1 instance of the new source is slower than today's kernel** because the loop structure changes.
-  → Mitigation: the task times the parent commit's build and the new build back to back on spark-5 with
-  `tools/save-run.sh`, and an M = 1 regression above 2% fails the task.
+- **[Risk] A width template drifts from its M = 1 kernel's arithmetic.** → Mitigation: the bitwise row check on every
+  `verify` run, with distinct rows, equal rows and a leak control that must fail.
 - **[Risk] Register growth at M = 8 drops a CTA per SM.** → Mitigation: the D3 cap on accumulators. The bench records
   registers per thread for each variant from the NVRTC compile log.
-- **[Risk] The CUDA-core variant falls off at M = 8 for BF16 `lm_head`.** → Mitigation: the D1 experiment decides
-  before broad implementation. The fallback is `mma.sync` for that class at all widths, with M = 1 moving with it.
+- **[Risk, measured] MXFP8 variants fall below the targets at M ≥ 6, and the K = 6,144 projections already at
+  M = 5.** For example, `gdn_in_proj` is at 66.9% of M = 1 at width 8 (D1). → Mitigation: task 3.2 compares staging
+  schemes and occupancy and records the shortfall with its cause if no scheme meets the target.
+- **[Risk] The per-token conv-state layout does not fit SHA-775's rollback.** → Mitigation: the layout is agreed on
+  SHA-775 before task 3.5 lands.
 - **[Risk] U varies 25–46 per layer and step to step**, so a fixed U_max grid idles CTAs. → Mitigation: idle groups
   exit after one read of U. Their cost is measured as the gap between GB/s at the recorded U and GB/s at U_max.
 - **[Trade-off] Separate entries per width multiply NVRTC compile time and module size.** Only the widths asked for are
@@ -185,8 +266,9 @@ one in. Rollback is a revert.
 
 ## Open Questions
 
-- **Whole staging, K-chunked staging or L2 reads** for `gemv_gdn_out_proj` and `gemv_qsa_o_proj` (K = 6,144) at
-  M ≥ 5. This is measured during the MXFP8 task and decided by the 95%/90% targets. It does not change the specs.
+- **Whole staging, K-chunked staging, or reading x through L1 or L2.** This covers every MXFP8 variant at M ≥ 6,
+  where 2 CTAs fit per SM (D1), and `gemv_gdn_out_proj` and `gemv_qsa_o_proj` (K = 6,144) at M ≥ 5. It is measured in
+  task 3.2 and decided by the 95%/90% targets. It does not change the specs.
 - **Fixed grid against persistent CTAs** for the grouped MoE layer if the idle cost at recorded U exceeds 5%. It is
   measured during the MoE task.
 - **U at M = 8 on real routes.** It is computed from the existing route dump when the MoE bench runs, and reported, not

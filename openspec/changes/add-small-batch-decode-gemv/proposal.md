@@ -20,14 +20,17 @@ measured in sparkforge until these variants exist.
   - A plan option takes the verify widths to build: any set of M in 2..8.
   - Every decode GEMV class the Flash Next step uses gets a plan per width.
   - The default is no widths, so every existing plan, plan JSON and cache key stays byte-identical.
-- **Codegen:** each GEMV source takes M as a `constexpr`.
-  - The M = 1 kernel and each `gemv_<linear>_m<M>` variant come from the same source.
-  - Each row's reduction (lane slicing, K-split, shuffle order) does not depend on M, so a row's output is bitwise the
-    same at every M. This is decision 8 of `add-inference-engine`: greedy output must not change when speculation is
-    on.
+- **Codegen:** each kernel class gets a width template beside its M = 1 template.
+  - Each `gemv_<linear>_m<M>` variant computes every row with the M = 1 kernel's per-row arithmetic (lane slicing,
+    K-split, multiply-add order, shuffle order), so a row's output is bitwise the same at every M. This is decision 8
+    of `add-inference-engine`: greedy output must not change when speculation is on.
+  - The M = 1 kernels are not touched: their source text is the same with or without widths, and `verify` checks
+    every row of every variant bit for bit against them.
 - **Kernel classes covered:**
-  - BF16 GEMVs: `lm_head`, the PLE key and value projections, `moe_router`.
-  - MXFP8 GEMVs: the GDN and QSA input and output projections.
+  - BF16 GEMVs: `lm_head`, the PLE key and value projections, `moe_router`. `lm_head` also in the lossless 12-bit form
+    from SHA-916 (`--bf16-storage bf12`).
+  - MXFP8 GEMVs: the GDN and QSA input and output projections. The GDN input projection keeps its fused causal conv1d,
+    run token by token, and writes the conv state after each token so a rejected draft can be rolled back.
   - The three HyperConnection mixer kernels.
   - The F9 mixed MoE layer: router top-k per row, a grouped gate/up and down that reads each distinct expert once for
     the rows that picked it, and the per-row combine in the same slot order as M = 1.
@@ -68,7 +71,7 @@ measured in sparkforge until these variants exist.
 - The DFlash2 drafter's own forward pass (SHA-884).
 - Request batching (B > 1, paged KV), which stays in SHA-753.
 - Widths above 8, and the prefill GEMM.
-- Changing any M = 1 kernel's speed. An M = 1 regression above 2% is a failure.
+- Changing any M = 1 kernel. Its source text is the same with or without widths.
 
 ## Capabilities
 
@@ -85,9 +88,10 @@ None.
   - a K-split that does not depend on M;
   - a grouped expert plan sized for the largest possible U.
 - `kernel-codegen`:
-  - M as a `constexpr`;
-  - per-width entries generated from the M = 1 source;
+  - per-width entries from width templates beside unchanged M = 1 kernels;
   - row-invariant reductions;
+  - the GDN input projection's conv run token by token, with a state block per token;
+  - 12-bit width variants for linears stored in the 12-bit form;
   - the verify MoE layer reads each distinct expert once and combines per row in slot order.
 - `gpu-verification`:
   - per-width checks against f64;
