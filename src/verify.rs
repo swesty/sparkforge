@@ -1476,10 +1476,30 @@ impl Ctx<'_> {
                 let col = (pd.escapes[at] >> 16) as usize;
                 (ops.state[col], ops.norm[col]) = (f2bf(4.0), 0.0);
             }
-            // Rows whose large planted escapes dominate their outputs: checked against the reference
-            // on their own, so they do not widen the tolerance of the others.
-            let large: Vec<usize> = planted.limit_row.into_iter().chain(planted_i.and_then(|p| p.limit_row).map(|row| l + row)).collect();
-            Some((pd, pi, planted, last, large))
+            // Row 0's large escape at a stream's first column, where the by-thread chunks change owner
+            // (`plant_stream_escapes`): stream 1's in the down matrix, stream 2's in the injection
+            // matrix, each with the same state and norm weight, so zeroing it changes its row.
+            let width = r / sn;
+            let boundary = |p: &bf12::Packed, col: usize| p.row(0).1.iter().position(|e| (e >> 16) as usize == col && (e >> 7) & 0xff >= 137)
+                .map(|at| p.table[0] as usize + at);
+            let bd = if sn > 1 { boundary(&pd, width) } else { None };
+            let bi = if sn > 2 { pi.as_ref().and_then(|p| boundary(p, 2 * width)) } else { None };
+            for (found, col) in [(bd.is_some(), width), (bi.is_some(), 2 * width)] {
+                if found {
+                    (ops.state[col], ops.norm[col]) = (f2bf(4.0), 0.0);
+                }
+            }
+            // Rows whose large planted escapes dominate their outputs (the limit rows, and row 0 of
+            // each matrix with more than one stream): checked against the reference on their own, so
+            // they do not widen the tolerance of the others.
+            let mut large: Vec<usize> = planted.limit_row.into_iter().chain(planted_i.and_then(|p| p.limit_row).map(|row| l + row)).collect();
+            if sn > 1 {
+                large.push(0);
+                if inj > 0 {
+                    large.push(l);
+                }
+            }
+            Some((pd, pi, planted, last, large, bd, bi))
         } else { None };
         let weights = match &packed {
             Some((pd, pi, ..)) => DownWeights::bf12(&s, pd, pi.as_ref(), &pd.table, &pd.escapes)?,
@@ -1528,7 +1548,7 @@ impl Ctx<'_> {
         let mut case = format!("N {n} K {r}, {sn} streams, with and without combine, 4 inputs, replay {}", if same { "bitwise identical" } else { "DIFFERS" });
         let mut bytes = (n * r * 2) as f64;
         let (mut us, mut pdl) = (None, None);
-        if let Some((pd, pi, planted, last, _)) = &packed {
+        if let Some((pd, pi, planted, last, _, bd, bi)) = &packed {
             bytes = bf12::decode_bytes(n, r) as f64;
             // One row's base off by one in the down matrix's row table: that row's output changes, and
             // nothing else; then the last large escape's sign flipped in its escape table.
@@ -1551,6 +1571,21 @@ impl Ctx<'_> {
                 }
                 None => None,
             };
+            // Each stream-boundary escape's value zeroed (its column kept): only its row may change,
+            // so a decoder that read a zero there instead of the escape would fail the comparison.
+            let mut zero_caught = vec![];
+            if let Some(at) = bd {
+                let mut escapes = pd.escapes.clone();
+                escapes[*at] &= 0xffff_0000;
+                launch_down(&s, f, k, &DownWeights::bf12(&s, pd, pi.as_ref(), &pd.table, &escapes)?, &dins[0], &dnw, &mut out)?;
+                zero_caught.push(("down", only(&out.read(&s)?, 0)));
+            }
+            if let (Some(at), Some(p)) = (bi, pi.as_ref()) {
+                let mut zeroed = p.clone();
+                zeroed.escapes[*at] &= 0xffff_0000;
+                launch_down(&s, f, k, &DownWeights::bf12(&s, pd, Some(&zeroed), &pd.table, &pd.escapes)?, &dins[0], &dnw, &mut out)?;
+                zero_caught.push(("injection", only(&out.read(&s)?, l)));
+            }
             // The BF16 down kernel at this plan's launch shape, on the weights before packing.
             let mut other = self.p.clone();
             other.gemv.iter_mut().find(|g| g.linear == gp.linear).context("the packed linear's plan")?.bf12 = false;
@@ -1579,15 +1614,21 @@ impl Ctx<'_> {
             let mut bench_ok = true;
             if self.o.bench {
                 let (t12, p12, ok12) = self.hc_time_bf12(k, f, pd, pi.as_ref(), &dins[0], &dnw, &got[0].0)?;
+                // The same kernel on zeroed packed rows and tables (no escape codes), the workload
+                // `hc_mixer` times, so the down row and the mixer row compare like with like.
+                let dims = MixerDims { sn, h, l, n };
+                let (z12, zp12) = mixer_time(self.e, (k, f), None, self.waits(&k.entry), true, &dims, self.hc_copies(dims.weight_bytes(true)))?;
                 let chained16 = og.pdl.iter().any(|x| x == entry);
                 let (t16, p16, ok16) = hc_time_bf16(&oe, of, ok, chained16, &ops, inj, &oins[0], &onw, &want16[0].0, self.hc_copies(n * r * 2))?;
                 bench_ok = ok12 && ok16;
                 let b16 = (n * r * 2) as f64;
-                timing = format!("; BF16 down kernel of this shape {t16:.1} us, {:.0} GB/s on {:.1} MB, time ratio {:.3}", b16 / (t16 * 1e3), b16 / 1e6, t12 / t16);
+                timing = format!("; BF16 down kernel of this shape {t16:.1} us, {:.0} GB/s on {:.1} MB, time ratio {:.3}; escape-free (zeroed rows, as hc_mixer) {z12:.1} us, time ratio {:.3}",
+                    b16 / (t16 * 1e3), b16 / 1e6, t12 / t16, z12 / t16);
                 us = Some(t12);
                 // The chained row carries the BF16 kernel's chained time from this run, or says it has none.
                 pdl = p12.map(|(t, c)| match p16 {
-                    Some(t16) => (t, format!("{c}; BF16 down kernel of this shape PDL-chained {t16:.1} us, time ratio {:.3}", t / t16)),
+                    Some(t16) => (t, format!("{c}; BF16 down kernel of this shape PDL-chained {t16:.1} us, time ratio {:.3}{}", t / t16,
+                        zp12.map_or(String::new(), |z| format!("; escape-free PDL-chained {z:.1} us, time ratio {:.3}", z / t16)))),
                     None => (t, format!("{c}; the BF16 down kernel is not PDL-chained in the plan without 12-bit storage")),
                 });
             }
@@ -1601,12 +1642,19 @@ impl Ctx<'_> {
                 Some(false) => ", A WRONG LAST ESCAPE OF THE FULL ROW IS NOT CAUGHT",
                 None => ", no normal-valued escape fits this matrix",
             };
+            for (m, caught) in &zero_caught {
+                extra += &if *caught { format!(", a zeroed stream-boundary escape of the {m} matrix is caught") } else { format!(", A ZEROED STREAM-BOUNDARY ESCAPE OF THE {} MATRIX IS NOT CAUGHT", m.to_uppercase()) };
+            }
+            if sn > 1 && zero_caught.len() < 1 + usize::from(inj > 0 && sn > 2) {
+                extra += ", NO STREAM-BOUNDARY ESCAPE WAS FOUND TO ZERO";
+            }
             if !bench_ok {
                 extra += "; THE TIMED COPIES GAVE OTHER OUTPUTS";
             }
             case += &extra;
             case += &timing;
-            if differ > 0 || !base_caught || escape_caught == Some(false) || !bench_ok {
+            let zero_missed = zero_caught.iter().any(|(_, c)| !c) || (sn > 1 && zero_caught.len() < 1 + usize::from(inj > 0 && sn > 2));
+            if differ > 0 || !base_caught || escape_caught == Some(false) || zero_missed || !bench_ok {
                 err = f64::INFINITY;
             }
         } else if self.o.bench {
@@ -1745,7 +1793,7 @@ impl Ctx<'_> {
         let dims = MixerDims { sn: hc.streams as usize, h: hc.hidden as usize, l: hc.lowrank as usize, n: gd.n as usize };
         let packed = gd.bf12;
         let copies = self.hc_copies(dims.weight_bytes(packed));
-        let (us, pdl) = mixer_time(self.e, (kd, fd), (ku, fu), chained, packed, &dims, copies)?;
+        let (us, pdl) = mixer_time(self.e, (kd, fd), Some((ku, fu)), chained, packed, &dims, copies)?;
         let (mut base, mut pdl_base) = (String::new(), String::new());
         if packed {
             let mut other = self.p.clone();
@@ -1764,7 +1812,7 @@ impl Ctx<'_> {
             anyhow::ensure!(okd.args == crate::codegen::HC_DOWN_ARGS, "the plan without 12-bit storage generates no BF16 down kernel");
             let ochained = ["gemv_hc_down_inject", "gemv_hc_up"].iter().all(|e| og.pdl.iter().any(|x| x == e));
             let ocopies = self.hc_copies(dims.weight_bytes(false));
-            let (t16, p16) = mixer_time(&oe, (okd, ofd), (oku, ofu), ochained, false, &dims, ocopies)?;
+            let (t16, p16) = mixer_time(&oe, (okd, ofd), Some((oku, ofu)), ochained, false, &dims, ocopies)?;
             base = format!("; the BF16 mixer of this shape {t16:.1} us, time ratio {:.3}", us / t16);
             pdl_base = match (pdl, p16) {
                 (Some(t), Some(t16)) => format!("; the BF16 mixer PDL-chained {t16:.1} us, time ratio {:.3}", t / t16),
@@ -3630,11 +3678,11 @@ impl MixerDims {
     }
 }
 
-/// Times `copies` rotations of one mixer (`kd` then `ku`) in engine `e`, back to back and, when
-/// `chained`, PDL-chained in one graph of whole rotations. Weights and activations are zero: a
+/// Times `copies` rotations of one mixer (`kd` then the `up` kernel, or `kd` alone without one) in
+/// engine `e`, back to back and, when `chained`, PDL-chained in one graph of whole rotations. Weights and activations are zero: a
 /// packed down kernel reads zeroed 12-bit rows with zero tables (no escape codes), so the time is
 /// the bytes'.
-fn mixer_time(e: &Engine, (kd, fd): (&KernelEntry, &CudaFunction), (ku, fu): (&KernelEntry, &CudaFunction), chained: bool, packed: bool,
+fn mixer_time(e: &Engine, (kd, fd): (&KernelEntry, &CudaFunction), up: Option<(&KernelEntry, &CudaFunction)>, chained: bool, packed: bool,
               dims: &MixerDims, copies: usize) -> Result<(f64, Option<f64>)> {
     let s = e.stream().clone();
     let MixerDims { sn, h, l, n } = *dims;
@@ -3668,7 +3716,9 @@ fn mixer_time(e: &Engine, (kd, fd): (&KernelEntry, &CudaFunction), (ku, fu): (&K
         if packed { push_packed_down(&mut bd, &pa, &td, &ed, (n > l).then_some((&pb, &ti, &ei)), &null); } else { bd.arg(&a).arg(&b); }
         unsafe {
             bd.arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
-            s.launch_builder(fu).arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
+            if let Some((ku, fu)) = up {
+                s.launch_builder(fu).arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
+            }
         }
         Ok(())
     })?;
@@ -3681,7 +3731,9 @@ fn mixer_time(e: &Engine, (kd, fd): (&KernelEntry, &CudaFunction), (ku, fu): (&K
                 let mut bd = ch.launch(fd)?;
                 if packed { push_packed_down(&mut bd, &pa, &td, &ed, (n > l).then_some((&pb, &ti, &ei)), &null); } else { bd.arg(&a).arg(&b); }
                 bd.arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
-                ch.launch(fu)?.arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
+                if let Some((ku, fu)) = up {
+                    ch.launch(fu)?.arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
+                }
             }
             Ok(())
         })?)

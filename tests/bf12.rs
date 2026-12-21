@@ -373,6 +373,14 @@ fn stream_escapes_sit_in_every_streams_first_and_last_columns() {
             assert!(cols(0).contains(&(2560 * s)), "{n} x {k}: stream {s}'s first column");
             assert!(cols(n - 1).contains(&(2560 * (s + 1) - 1)), "{n} x {k}: stream {s}'s last column");
         }
+        // Stream 0 starts on the zero corner; streams 1 to 3 start on a nonzero normal escape of
+        // 2^10, so dropping it changes the row (a zero there would decode the same either way).
+        let first = |s: usize| w[2560 * s];
+        assert_eq!(first(0), 0x0000, "{n} x {k}");
+        for s in 1..4 {
+            assert_eq!((first(s) >> 7) & 0xff, 137, "{n} x {k}: stream {s}'s first column is 2^10");
+            assert_ne!(first(s) & 0x7f, 0, "{n} x {k}: stream {s}'s escape has its own mantissa");
+        }
         assert!(p.escape_count() as u64 <= escape_slots(n, k));
         if planted.windowed {
             // Four corners, six more stream edges, the limit row.

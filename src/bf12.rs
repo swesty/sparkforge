@@ -333,8 +333,11 @@ pub fn plant_escapes(w: &mut [u16], n: usize, k: usize) -> Planted {
 }
 
 /// [`plant_escapes`] for a matrix whose columns are `streams` equal streams (the HyperConnection
-/// down matrix's 4): after the four corners, a zero in each stream's first column of row 0 and a
-/// subnormal in its last column of the last row, then the limit row with what is left.
+/// down matrix's 4): after the four corners, an escape in each stream's first column of row 0 and a
+/// subnormal in its last column of the last row, then the limit row with what is left. The first
+/// column of stream 0 is the zero corner; the first column of each later stream, where the
+/// by-thread layout's chunks change owner, holds a large normal value (2^10, mantissa `s`, sign
+/// alternating), so a decoder that drops that escape, or reads another, changes row 0's output.
 ///
 /// # Panics
 /// If the matrix has no rows, `streams` does not divide `k`, the width fits no 12-bit layout, or
@@ -358,9 +361,11 @@ pub fn plant_stream_escapes(w: &mut [u16], n: usize, k: usize, streams: usize) -
     // matrix has none, so the budget is exact.
     let mut room = if windowed { usize::try_from(slots).unwrap_or(usize::MAX) } else { usize::MAX };
     let width = k / streams;
+    // Row 0's escape at stream `s`'s first column: the zero corner for stream 0, else 2^10.
+    let boundary = |s: usize| if s == 0 { SMALL[0] } else { ((s as u16 % 2) << 15) | (137 << 7) | s as u16 };
     let mut corners = vec![(0, 0, SMALL[0]), (n - 1, k - 1, SMALL[3]), (0, k - 1, SMALL[3]), (n - 1, 0, SMALL[0])];
     for s in 0..streams {
-        corners.extend([(0, s * width, SMALL[0]), (n - 1, (s + 1) * width - 1, SMALL[3])]);
+        corners.extend([(0, s * width, boundary(s)), (n - 1, (s + 1) * width - 1, SMALL[3])]);
     }
     let mut seen = std::collections::BTreeSet::new();
     for (row, col, v) in corners {
