@@ -268,6 +268,73 @@ pub fn token_estimate_us(p: &Plan, rows: &[Row]) -> Option<f64> {
     Some(p.model.layers as f64 * layer + g("rmsnorm")? + g("gemv_lm_head")?)
 }
 
+/// The kernels of a width-M verify step that have width variants, from isolated kernel times
+/// (gpu-verification "Width variants are timed against M = 1 in the same session"): each decode
+/// GEMV width variant `verify` timed, times its launches per token, plus per MoE layer the width
+/// router and the width F9 layer (timed at the recorded routes' U), against the same kernels at
+/// M = 1 run for M single-token steps (the `moe layer` row for the MoE: router and F9 layer,
+/// PDL-chained). Kernels without width variants (attention, the GDN recurrence, norms, gathers)
+/// are in neither sum.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WidthStep {
+    pub rows: u32,
+    /// The distinct experts the MoE time assumed (`moe::recorded_u`), when the model has an F9 width layer.
+    pub u: Option<u32>,
+    pub width_us: f64,
+    pub m1_us: f64,
+    /// Kernels summed on each side.
+    pub kernels: usize,
+}
+
+/// A `WidthStep` per verify width of `p` whose kernels are all timed in `rows`; a width with an
+/// untimed kernel (or none) is left out.
+pub fn width_step_estimates(p: &Plan, rows: &[Row]) -> Vec<WidthStep> {
+    let t: HashMap<&str, f64> = rows.iter().filter_map(|r| Some((r.kernel.as_str(), r.us?))).collect();
+    let present = |k: &str| rows.iter().any(|r| r.kernel == k);
+    let linears = crate::plan::linears(&p.model);
+    // Launches per token of a linear: the hybrid plan's op count, else the linear's own, else 1
+    // (the LM head).
+    let per_token = |l: &str| -> f64 {
+        p.ops.iter().find(|o| o.name == l).map(|o| o.per_token as f64)
+            .or_else(|| linears.iter().find(|x| x.name == l).map(|x| x.per_token as f64))
+            .unwrap_or(1.0)
+    };
+    let layers = p.model.layers as f64;
+    let mut out = vec![];
+    'width: for &m in &p.verify_rows {
+        let (mut width_us, mut m1_us, mut kernels) = (0.0, 0.0, 0);
+        for g in p.gemv_widths.iter().filter(|g| g.rows == m) {
+            let (base, entry) = (format!("gemv_{}", g.linear), format!("gemv_{}_m{m}", g.linear));
+            // A variant `verify` has no row for was not generated (its class has its own kernel).
+            if !present(&entry) { continue; }
+            let (Some(w), Some(one)) = (t.get(entry.as_str()), t.get(base.as_str())) else { continue 'width };
+            width_us += per_token(&g.linear) * w;
+            m1_us += m as f64 * per_token(&g.linear) * one;
+            kernels += 1;
+        }
+        let mut u = None;
+        if p.moe_mixed_widths.iter().any(|w| w.rows == m) {
+            let (Some(r), Some(f), Some(one)) = (t.get(format!("moe_router_m{m}").as_str()), t.get(format!("moe_mixed_gate_up_m{m}").as_str()), t.get("moe layer"))
+                else { continue };
+            width_us += layers * (r + f);
+            m1_us += m as f64 * layers * one;
+            kernels += 1;
+            u = Some(crate::moe::recorded_u(m as usize) as u32);
+        }
+        if kernels > 0 {
+            out.push(WidthStep { rows: m, u, width_us, m1_us, kernels });
+        }
+    }
+    out
+}
+
+/// The report line of `w`.
+pub fn width_step_line(w: &WidthStep) -> String {
+    let u = w.u.map_or(String::new(), |u| format!(", MoE at U = {u} (recorded routes)"));
+    format!("verify step at width {}, sum of isolated times of the {} widened kernel classes{u}: {:.2} ms against {:.2} ms for {} single-token steps of the same kernels ({:.2}x); attention, the GDN recurrence and norms not included",
+        w.rows, w.kernels, w.width_us / 1e3, w.m1_us / 1e3, w.rows, w.m1_us / w.width_us)
+}
+
 /// Prefill time for the planned prompt length from isolated kernel times: per layer the q/k/v,
 /// o_proj and MLP GEMMs (for MoE, the router, one expert GEMM pair per expert the prompt can reach
 /// at the planned tokens per expert, and the shared expert's pair) and `attn_prefill` over the whole prompt from position

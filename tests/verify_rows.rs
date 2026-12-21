@@ -309,3 +309,40 @@ fn dense_nvfp4_widths_keep_the_m1_splits() {
     let fl = widths(FLASH_NEXT, &[5]).unwrap();
     assert!(fl.gemv_widths.iter().all(|g| g.fp4.is_none()));
 }
+
+/// The per-width step estimate (gpu-verification "Per-step estimate"): Flash Next at widths 5 and
+/// 8, each width variant's time times its launches per token, the width router and F9 layer per
+/// MoE layer at the recorded routes' U (33 at 5 rows, 53 at 8), against M single-token steps of
+/// the same kernels. A variant with no row (not generated) is skipped; a width with an untimed
+/// one has no estimate.
+#[test]
+fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
+    use sparkforge::estimate::{width_step_estimates, width_step_line, Row, WidthStep};
+    let p = widths(FLASH_NEXT, &[5, 8]).unwrap();
+    let row = |k: String, t: f64| Row { kernel: k, case: String::new(), err: 0.0, us: Some(t), gbs: None, covers: vec![] };
+    // Every M = 1 GEMV at 1 us and every width variant at 2 us, except lm_head: 100 and 150.
+    let per_token: Vec<(String, f64)> = p.ops.iter().map(|o| (o.name.clone(), o.per_token as f64)).collect();
+    let timed = ["gdn_in_proj", "gdn_out_proj", "qsa_in_proj", "qsa_o_proj", "hc_down_inject", "hc_down_final", "hc_up", "ple_key_proj", "ple_value_proj", "lm_head"];
+    let mut rows = vec![row("moe layer".into(), 40.0)];
+    for l in timed {
+        let (one, w) = if l == "lm_head" { (100.0, 150.0) } else { (1.0, 2.0) };
+        rows.push(row(format!("gemv_{l}"), one));
+        for m in [5, 8] { rows.push(row(format!("gemv_{l}_m{m}"), w)); }
+    }
+    for m in [5, 8] {
+        rows.push(row(format!("moe_router_m{m}"), 5.0));
+        rows.push(row(format!("moe_mixed_gate_up_m{m}"), 60.0));
+    }
+    let pt = |l: &str| per_token.iter().find(|(n, _)| n == l).map_or(1.0, |x| x.1);
+    let dense: f64 = timed.iter().filter(|&&l| l != "lm_head").map(|&l| pt(l)).sum();
+    let est = width_step_estimates(&p, &rows);
+    let want = |m: u32, u: u32| WidthStep { rows: m, u: Some(u), width_us: 2.0 * dense + 150.0 + 48.0 * 65.0,
+        m1_us: m as f64 * (dense + 100.0 + 48.0 * 40.0), kernels: timed.len() + 1 };
+    assert_eq!(est, vec![want(5, 33), want(8, 53)]);
+    let line = width_step_line(&est[0]);
+    assert!(line.starts_with("verify step at width 5,") && line.contains("U = 33 (recorded routes)") && line.contains("5 single-token steps"), "{line}");
+    // An untimed variant drops its width.
+    let mut partial = rows.clone();
+    partial.iter_mut().find(|r| r.kernel == "gemv_lm_head_m8").unwrap().us = None;
+    assert_eq!(width_step_estimates(&p, &partial).iter().map(|w| w.rows).collect::<Vec<_>>(), vec![5]);
+}

@@ -1069,6 +1069,9 @@ fn main() -> Result<()> {
                     println!("  before the MoE layer kernels (router GEMV and a launch per expert): {:.2} ms -> {:.1} tok/s", t / 1e3, 1e6 / t);
                 }
             }
+            for w in sparkforge::estimate::width_step_estimates(&p, &rows) {
+                println!("{}", sparkforge::estimate::width_step_line(&w));
+            }
             match sparkforge::estimate::prefill_estimate_us(&p, &rows) {
                 Ok((t, tokens)) => println!("prefill, sum of isolated GEMM and attention times for a {tokens}-token prompt: {:.1} ms -> {:.0} tok/s (norms, RoPE and activations not included)",
                     t / 1e3, tokens as f64 * 1e6 / t),

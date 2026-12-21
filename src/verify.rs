@@ -2483,7 +2483,7 @@ impl Ctx<'_> {
     /// are given, not computed (the width router has its own check): `groups` is built on the host
     /// from each row's ids, as `moe_router_m<M>` writes it. Three routings per width: every row the
     /// same experts (U = top-k), no expert shared (U = U_max), and M consecutive recorded Flash Next
-    /// decode positions (`RECORDED_ROUTES`). Each row's activations, shared gate and output must
+    /// decode positions (`moe::RECORDED_ROUTES`). Each row's activations, shared gate and output must
     /// have the bits of the M = 1 layer run on that row alone, over sentinels; the gate/up counters
     /// of groups at or past U hold a sentinel that must survive (idle warps touch nothing), and
     /// every other counter must be back at 0. With `--bench`, the recorded and U_max routings are
@@ -2502,15 +2502,18 @@ impl Ctx<'_> {
         let mut routings: Vec<(u32, &str, Vec<Vec<i32>>)> = vec![];
         for w in &self.p.moe_mixed_widths {
             let m = w.rows as usize;
-            let rec: Vec<Vec<i32>> = RECORDED_ROUTES.iter().take(m).map(|r| r.iter().map(|&v| v % e as i32).take(topk).collect()).collect();
-            if rec.len() == m && rec.iter().all(|r| r.len() == topk) {
+            // Flash Next's routes (top 10 of 512); another model's experts keep them only while each
+            // row's ids stay distinct.
+            let rec: Vec<Vec<i32>> = crate::moe::RECORDED_ROUTES.iter().take(m).map(|r| r.iter().map(|&v| v % e as i32).take(topk).collect()).collect();
+            let recorded = rec.len() == m && rec.iter().all(|r| r.len() == topk && r.iter().collect::<std::collections::BTreeSet<_>>().len() == topk);
+            if recorded {
                 routings.push((w.rows, "same", vec![rec[0].clone(); m]));
             }
             // Distinct ids 5k mod E (5 is odd, so k -> 5k is one-to-one mod a power of two, and
             // distinct for any E above 5 x U_max), each row's in descending order.
             let disjoint: Vec<Vec<i32>> = (0..m).map(|row| (0..topk).rev().map(|j| ((5 * (row * topk + j)) % e) as i32).collect()).collect();
             routings.push((w.rows, "disjoint", disjoint));
-            if rec.len() == m && rec.iter().all(|r| r.len() == topk) { routings.push((w.rows, "recorded", rec)); }
+            if recorded { routings.push((w.rows, "recorded", rec)); }
         }
         // One distinct random expert for every id any routing uses.
         let mut used: Vec<i32> = routings.iter().flat_map(|r| r.2.iter().flatten().copied()).collect();
@@ -3792,20 +3795,6 @@ impl Ctx<'_> {
 }
 
 /// One router launch's logits, ids, weights, groups and counter after it.
-/// Flash Next's routes at layer 20 for greedy decode replays 2280..2287 (rank order), from
-/// sparkforge-probes `SHA-979-expert-overlap/expert-ids.tsv.gz` (spark-5, 2026-12-02): U = 33 over
-/// the first 5 rows and 53 over all 8. The width F9 check's recorded routing takes the first M rows.
-const RECORDED_ROUTES: [[i32; 10]; 8] = [
-    [105, 137, 502, 483, 349, 114, 160, 230, 123, 39],
-    [349, 327, 459, 488, 123, 474, 478, 170, 138, 34],
-    [445, 349, 160, 218, 339, 412, 125, 478, 105, 154],
-    [225, 256, 39, 142, 90, 213, 246, 349, 105, 170],
-    [170, 478, 349, 474, 401, 157, 488, 385, 459, 138],
-    [56, 78, 507, 335, 413, 215, 423, 170, 55, 290],
-    [56, 346, 75, 138, 109, 78, 214, 55, 18, 296],
-    [55, 78, 485, 248, 16, 296, 15, 109, 56, 348],
-];
-
 type RouterOut = (Vec<f32>, Vec<i32>, Vec<f32>, Vec<i32>, u32);
 
 /// Expected rows of a width check: each row's output and, with the GDN conv, the state it left.
