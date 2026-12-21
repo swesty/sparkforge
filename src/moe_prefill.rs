@@ -387,8 +387,56 @@ impl ExpertBank<'_> {
     }
 }
 
+// ---- The grouped bench's arithmetic (gpu-verification "The grouped prefill bench reports per-layer
+// time against its floor").
+
+/// GB10's best one-pass DRAM read, 262.6 GB/s: the reference for "% of peak" (measured:
+/// probes:SHA-916-decode-byte-budget §3, recorded in `knowledge/gb10.md`).
+pub const MEASURED_DRAM_GBS: f64 = 262.6;
+
+/// GB10's block-scaled NVFP4 `mma.sync m16n8k64` peak, 498 TFLOP/s (measured: lab REPORT §13.16,
+/// recorded in `knowledge/gb10.md`).
+pub const FP4_MMA_PEAK_TFLOPS: f64 = 498.0;
+
+/// One expert's weight and scale bytes: `gate_up` (2I x H) and `down` (H x I), half a byte per
+/// weight and one scale byte per 16, so 9/16 byte per weight.
+pub fn expert_bytes(hidden: u32, inter: u32) -> u64 {
+    3 * u64::from(hidden) * u64::from(inter) * 9 / 16
+}
+
+/// The time to read `touched` experts' weights and scales once at [`MEASURED_DRAM_GBS`], in ms: a
+/// layer's floor when nothing else costs.
+pub fn weight_floor_ms(touched: usize, hidden: u32, inter: u32) -> f64 {
+    touched as f64 * expert_bytes(hidden, inter) as f64 / (MEASURED_DRAM_GBS * 1e9) * 1e3
+}
+
+/// `gate_up`'s FLOPs over `rows` routed rows (padding not counted): 2 x rows x 2I x H.
+pub fn gate_up_flops(rows: usize, hidden: u32, inter: u32) -> f64 {
+    2.0 * rows as f64 * 2.0 * f64::from(inter) * f64::from(hidden)
+}
+
+/// `down`'s FLOPs over `rows` routed rows: 2 x rows x H x I.
+pub fn down_flops(rows: usize, hidden: u32, inter: u32) -> f64 {
+    2.0 * rows as f64 * f64::from(hidden) * f64::from(inter)
+}
+
+/// Copies of the expert table the bench rotates through so that, between two reads of one copy,
+/// the launches read at least 3 x L2 bytes: one when the touched experts alone are that many bytes.
+pub fn bench_copies(touched_bytes: u64, l2_bytes: u64) -> usize {
+    usize::try_from((3 * l2_bytes).div_ceil(touched_bytes.max(1))).unwrap_or(usize::MAX).max(1)
+}
+
+impl RouteTable {
+    /// The experts with at least one row.
+    pub fn touched(&self) -> usize {
+        let mut e: Vec<u32> = self.tiles.iter().map(|t| t[0]).collect();
+        e.dedup();
+        e.len()
+    }
+}
+
 #[cfg(feature = "cuda")]
-pub use device::{launch, Activations, DeviceRoutes, LayerExperts};
+pub use device::{launch, Activations, DeviceRoutes, Grouped, LayerExperts};
 
 #[cfg(feature = "cuda")]
 mod device {
@@ -461,6 +509,119 @@ mod device {
         LaunchConfig { grid_dim: (grid[0], grid[1], grid[2]), block_dim: (256, 1, 1), shared_mem_bytes: smem }
     }
 
+    /// One layer's grouped launch, bound to its buffers after [`check_launch`] passed on them. It
+    /// holds the activations it was checked with, so each stage runs only on checked buffers; the
+    /// bench times the stages one by one.
+    pub struct Grouped<'r, 'b> {
+        e: &'r Engine,
+        p: &'r MoePrefillPlan,
+        w: &'r LayerExperts<'r>,
+        routes: &'r DeviceRoutes,
+        a: &'r mut Activations<'b>,
+        mode: Combine,
+        sm: u32,
+        tiles: u32,
+        tokens: i32,
+    }
+
+    impl<'r, 'b> Grouped<'r, 'b> {
+        /// Checks the buffers ([`check_launch`]) and binds them. Nothing is launched.
+        #[allow(clippy::too_many_arguments)]
+        pub fn bind(e: &'r Engine, p: &'r MoePrefillPlan, layer: &str, nonnormal: u64, tokens: u32, w: &'r LayerExperts<'r>,
+                    routes: &'r DeviceRoutes, a: &'r mut Activations<'b>, mode: Combine) -> Result<Self> {
+            let s = e.stream();
+            let mut b = vec![
+                bound(s, "gate_up.weight", w.gate_up_weight), bound(s, "gate_up.scale", w.gate_up_scale),
+                bound(s, "down.weight", w.down_weight), bound(s, "down.scale", w.down_scale),
+                bound(s, "weight_scale_2", w.weight_scale_2), bound(s, "input_scale", w.input_scale),
+                bound(s, "x", a.x), bound(s, "q", a.q), bound(s, "inter", a.inter), bound(s, "acc", a.acc),
+                bound(s, "row_token", &routes.row_token), bound(s, "row_weight", &routes.row_weight),
+                bound(s, "slot_row", &routes.slot_row), bound(s, "tiles", &routes.tiles), bound(s, "tile_count", &routes.tile_count),
+            ];
+            if let Some(d) = a.down_rows.as_deref() {
+                b.push(bound(s, "down_rows", d));
+            }
+            check_launch(p, layer, nonnormal, tokens, routes.shape, mode, &b)?;
+            for k in crate::codegen::MOE_PREFILL_KERNELS {
+                e.func(k).with_context(|| format!("{k} is not loaded: the engine was built without a grouped plan"))?;
+            }
+            Ok(Self {
+                e, p, w, routes, a, mode,
+                sm: u32::try_from(e.ctx().attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)?,
+                tiles: u32::try_from(max_tiles(tokens, p.topk, p.experts, p.bm))?,
+                tokens: i32::try_from(tokens)?,
+            })
+        }
+
+        fn f(&self, name: &str) -> &'r cudarc::driver::CudaFunction {
+            self.e.func(name).expect("bind checked every grouped kernel is loaded")
+        }
+
+        /// `quant_fp4_rows`: `x` into `q`.
+        pub fn quant(&mut self) -> Result<()> {
+            let (s, f, a, w) = (self.e.stream(), self.f("quant_fp4_rows"), &mut *self.a, self.w);
+            // SAFETY: the buffers passed `check_launch` against the plan the kernels were generated
+            // from, and the argument order is the kernel's signature.
+            unsafe { s.launch_builder(f).arg(a.x).arg(w.input_scale).arg(&mut *a.q).arg(&self.tokens).launch(cfg([8 * self.sm, 1, 1], 0))? };
+            Ok(())
+        }
+
+        /// `gemm_moe_gate_up_fp4`: `q` into `inter`.
+        pub fn gate_up(&mut self) -> Result<()> {
+            let (s, f, a, w, r, p) = (self.e.stream(), self.f("gemm_moe_gate_up_fp4"), &mut *self.a, self.w, self.routes, self.p);
+            // SAFETY: as in `quant`.
+            unsafe {
+                s.launch_builder(f).arg(&*a.q).arg(&r.row_token).arg(&r.tiles).arg(&r.tile_count)
+                    .arg(w.gate_up_weight).arg(w.gate_up_scale).arg(w.weight_scale_2).arg(w.input_scale).arg(&mut *a.inter)
+                    .launch(cfg([p.inter / 64, self.tiles, 1], p.gate_up_smem))?
+            };
+            Ok(())
+        }
+
+        /// `down` in the bound mode: one launch per N group, adding into `acc` (atomic) or storing
+        /// the sorted rows (ordered).
+        pub fn down(&mut self) -> Result<()> {
+            let (s, w, r, p) = (self.e.stream(), self.w, self.routes, self.p);
+            let down = self.f(match self.mode { Combine::Atomic => "gemm_moe_down_fp4", Combine::Ordered => "gemm_moe_down_fp4_ordered" });
+            let a = &mut *self.a;
+            let out: &mut CudaSlice<f32> = match self.mode {
+                Combine::Atomic => &mut *a.acc,
+                Combine::Ordered => a.down_rows.as_deref_mut().context("ordered combine without down_rows")?,
+            };
+            for g in 0..p.hidden / 128 / p.down_group {
+                let g = i32::try_from(g)?;
+                // SAFETY: as in `quant`.
+                unsafe {
+                    s.launch_builder(down).arg(&*a.inter).arg(&r.row_token).arg(&r.row_weight).arg(&r.tiles).arg(&r.tile_count)
+                        .arg(w.down_weight).arg(w.down_scale).arg(w.weight_scale_2).arg(w.input_scale).arg(&mut *out).arg(&g)
+                        .launch(cfg([p.down_group, self.tiles, 1], p.down_smem))?
+                };
+            }
+            Ok(())
+        }
+
+        /// `moe_prefill_combine`: the ordered rows into `acc` in slot order. Ordered mode only.
+        pub fn combine(&mut self) -> Result<()> {
+            anyhow::ensure!(self.mode == Combine::Ordered, "the slot-order combine runs only in ordered mode");
+            let (s, f, a, r) = (self.e.stream(), self.f("moe_prefill_combine"), &mut *self.a, self.routes);
+            let rows = a.down_rows.as_deref().context("ordered combine without down_rows")?;
+            // SAFETY: as in `quant`.
+            unsafe { s.launch_builder(f).arg(rows).arg(&r.slot_row).arg(&mut *a.acc).arg(&self.tokens).launch(cfg([4 * self.sm, 1, 1], 0))? };
+            Ok(())
+        }
+
+        /// The whole layer: quant, gate_up, down, and in ordered mode the combine.
+        pub fn run(&mut self) -> Result<()> {
+            self.quant()?;
+            self.gate_up()?;
+            self.down()?;
+            if self.mode == Combine::Ordered {
+                self.combine()?;
+            }
+            Ok(())
+        }
+    }
+
     /// Runs one layer's routed experts for `tokens` tokens on `e`'s stream, adding their output into
     /// `a.acc`: `quant_fp4_rows`, `gemm_moe_gate_up_fp4`, then `down` in `mode` (one atomic launch
     /// per N group, or the ordered rows and `moe_prefill_combine`). Nothing is launched unless
@@ -468,47 +629,7 @@ mod device {
     #[allow(clippy::too_many_arguments)]
     pub fn launch(e: &Engine, p: &MoePrefillPlan, layer: &str, nonnormal: u64, tokens: u32, w: &LayerExperts, routes: &DeviceRoutes,
                   a: &mut Activations, mode: Combine) -> Result<()> {
-        let s = e.stream();
-        let mut b = vec![
-            bound(s, "gate_up.weight", w.gate_up_weight), bound(s, "gate_up.scale", w.gate_up_scale),
-            bound(s, "down.weight", w.down_weight), bound(s, "down.scale", w.down_scale),
-            bound(s, "weight_scale_2", w.weight_scale_2), bound(s, "input_scale", w.input_scale),
-            bound(s, "x", a.x), bound(s, "q", a.q), bound(s, "inter", a.inter), bound(s, "acc", a.acc),
-            bound(s, "row_token", &routes.row_token), bound(s, "row_weight", &routes.row_weight),
-            bound(s, "slot_row", &routes.slot_row), bound(s, "tiles", &routes.tiles), bound(s, "tile_count", &routes.tile_count),
-        ];
-        if let Some(d) = a.down_rows.as_deref() {
-            b.push(bound(s, "down_rows", d));
-        }
-        check_launch(p, layer, nonnormal, tokens, routes.shape, mode, &b)?;
-        let f = |name: &str| e.func(name).with_context(|| format!("{name} is not loaded: the engine was built without a grouped plan"));
-        let sm = u32::try_from(e.ctx().attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?)?;
-        let tiles = u32::try_from(max_tiles(tokens, p.topk, p.experts, p.bm))?;
-        let t = i32::try_from(tokens)?;
-        // SAFETY: every pointer argument was checked above for its size and alignment against the
-        // plan the kernels were generated from, and the argument order is the kernels' signatures.
-        unsafe {
-            s.launch_builder(f("quant_fp4_rows")?).arg(a.x).arg(w.input_scale).arg(&mut *a.q).arg(&t).launch(cfg([8 * sm, 1, 1], 0))?;
-            s.launch_builder(f("gemm_moe_gate_up_fp4")?).arg(&*a.q).arg(&routes.row_token).arg(&routes.tiles).arg(&routes.tile_count)
-                .arg(w.gate_up_weight).arg(w.gate_up_scale).arg(w.weight_scale_2).arg(w.input_scale).arg(&mut *a.inter)
-                .launch(cfg([p.inter / 64, tiles, 1], p.gate_up_smem))?;
-            let (down, out): (_, &mut CudaSlice<f32>) = match mode {
-                Combine::Atomic => (f("gemm_moe_down_fp4")?, &mut *a.acc),
-                Combine::Ordered => (f("gemm_moe_down_fp4_ordered")?, a.down_rows.as_deref_mut().context("ordered combine without down_rows")?),
-            };
-            for g in 0..p.hidden / 128 / p.down_group {
-                let g = i32::try_from(g)?;
-                s.launch_builder(down).arg(&*a.inter).arg(&routes.row_token).arg(&routes.row_weight).arg(&routes.tiles).arg(&routes.tile_count)
-                    .arg(w.down_weight).arg(w.down_scale).arg(w.weight_scale_2).arg(w.input_scale).arg(&mut *out).arg(&g)
-                    .launch(cfg([p.down_group, tiles, 1], p.down_smem))?;
-            }
-            if mode == Combine::Ordered {
-                let rows = a.down_rows.as_deref().context("ordered combine without down_rows")?;
-                s.launch_builder(f("moe_prefill_combine")?).arg(rows).arg(&routes.slot_row).arg(&mut *a.acc).arg(&t)
-                    .launch(cfg([4 * sm, 1, 1], 0))?;
-            }
-        }
-        Ok(())
+        Grouped::bind(e, p, layer, nonnormal, tokens, w, routes, a, mode)?.run()
     }
 }
 

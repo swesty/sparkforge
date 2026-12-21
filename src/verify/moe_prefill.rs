@@ -154,12 +154,15 @@ impl Ctx<'_> {
         s.memcpy_htod(&preset, &mut d_acc)?;
         run(Combine::Ordered, &mut d_acc, Some(&mut d_rows), &mut d_q, &mut d_inter)?;
         let acc_repeat = s.memcpy_dtov(&d_acc)?;
-        drop((d_rows, d_guw, d_gus, d_dnw, d_dns));
+        drop(d_rows);
+        let bench = if self.o.bench { Some(self.moe_prefill_bench(e, gp, inp, &table, &w, &d_routes, &d_x, &mut d_q, &mut d_inter, &mut d_acc)?) } else { None };
+        drop((d_guw, d_gus, d_dnw, d_dns));
 
         // quant_fp4_rows: bitwise against the host quantizer, every byte (the pad is zero on both).
         let want = crate::fp4::quantize_rows(&x, h, crate::fp4::global_scale(syn.input_scale[0]));
         let bad = q.iter().zip(&want).filter(|(a, b)| a != b).count();
-        self.push("quant_fp4_rows", format!("{label}: {bad} bytes differ"), if bad == 0 { 0.0 } else { f64::INFINITY }, None, 0.0);
+        let err_quant = if bad == 0 { 0.0 } else { f64::INFINITY };
+        self.push("quant_fp4_rows", format!("{label}: {bad} bytes differ"), err_quant, None, 0.0);
 
         // gate_up: sampled tokens' every column, and every row at sampled columns, within half a
         // code step of the f64 SiLU(gate) x up at the row's block scale, plus the scaled tolerance.
@@ -223,12 +226,74 @@ impl Ctx<'_> {
         let got = |acc: &[f32]| -> Vec<f32> { picks.iter().flat_map(|&(tok, cols)| cols.iter().map(move |&c| acc[tok * h + c])).collect() };
         let (atomic, ordered) = (got(&acc_atomic), got(&acc_ordered));
         let atomic_vs_ordered = max_err_scaled(&atomic, &ordered.iter().map(|&v| f64::from(v)).collect::<Vec<_>>());
-        self.push("gemm_moe_down_fp4", format!("{label}: atomic, preset acc"), max_err_scaled(&atomic, &want).max(atomic_vs_ordered), None, 0.0);
+        let err_down = max_err_scaled(&atomic, &want).max(atomic_vs_ordered);
+        self.push("gemm_moe_down_fp4", format!("{label}: atomic, preset acc"), err_down, None, 0.0);
         self.push_covering("gemm_moe_down_fp4_ordered", &["gemm_moe_down_fp4_ordered", "moe_prefill_combine"], format!("{label}: ordered, preset acc"),
             max_err_scaled(&ordered, &want), None, 0.0);
         let differ = acc_ordered.iter().zip(&acc_repeat).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
         self.push_covering("moe_prefill_combine", &["gemm_moe_down_fp4_ordered", "moe_prefill_combine"],
             format!("{label}: repeat over NaN rows, {differ} differ"), if differ == 0 { 0.0 } else { f64::INFINITY }, None, 0.0);
+
+        // The bench rows carry their stage's check error, so a fast but wrong stage still fails.
+        if let Some(b) = bench {
+            let tflops = |flops: f64, us: f64| flops / (us * 1e-6) / 1e12;
+            let pct = |tf: f64| 100.0 * tf / mp::FP4_MMA_PEAK_TFLOPS;
+            let (gu_tf, dn_tf) = (tflops(mp::gate_up_flops(r, gp.hidden, gp.inter), b.gate_up_us), tflops(mp::down_flops(r, gp.hidden, gp.inter), b.down_us));
+            self.push("quant_fp4_rows", format!("{label}: bench"), err_quant, Some(b.quant_us), (tu * h * 2 + tu * qh) as f64);
+            self.push("gemm_moe_gate_up_fp4", format!("{label}: bench, {gu_tf:.0} TFLOP/s ({:.0}% of peak)", pct(gu_tf)), err_gu, Some(b.gate_up_us), 0.0);
+            self.push("gemm_moe_down_fp4", format!("{label}: bench atomic, {dn_tf:.0} TFLOP/s ({:.0}% of peak)", pct(dn_tf)), err_down, Some(b.down_us), 0.0);
+            let floor = mp::weight_floor_ms(b.touched, gp.hidden, gp.inter);
+            let copies = if b.copies > 1 { format!(", {} copies", b.copies) } else { String::new() };
+            self.push_covering("grouped moe layer", &["quant_fp4_rows", "gemm_moe_gate_up_fp4", "gemm_moe_down_fp4"],
+                format!("{label}: {:.2} ms, floor {floor:.2} ms ({} experts{copies})", b.layer_us / 1e3, b.touched),
+                err_quant.max(err_gu).max(err_down), Some(b.layer_us), b.touched as f64 * mp::expert_bytes(gp.hidden, gp.inter) as f64);
+        }
         Ok(())
     }
+
+    /// Times one chunk's atomic path stage by stage and whole, from DRAM: when the touched experts
+    /// are under 3 x L2 bytes, the launches rotate over copies of the expert table
+    /// ([`mp::bench_copies`]).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_prefill_bench(&mut self, e: &Engine, gp: &MoePrefillPlan, inp: &Inputs, table: &RouteTable, w: &mp::LayerExperts, routes: &mp::DeviceRoutes,
+                         x: &CudaSlice<u16>, q: &mut CudaSlice<u8>, inter: &mut CudaSlice<u8>, acc: &mut CudaSlice<f32>) -> Result<Bench> {
+        let s = e.stream().clone();
+        let touched = table.touched();
+        let copies = mp::bench_copies(touched as u64 * mp::expert_bytes(gp.hidden, gp.inter), self.p.target.l2_bytes);
+        let [guw, gus, dnw, dns] = inp.packed;
+        let extra: Vec<[CudaSlice<u8>; 4]> = (1..copies).map(|_| Ok([s.memcpy_stod(guw)?, s.memcpy_stod(gus)?, s.memcpy_stod(dnw)?, s.memcpy_stod(dns)?]))
+            .collect::<Result<_>>()?;
+        let mut ws = vec![mp::LayerExperts { gate_up_weight: w.gate_up_weight, gate_up_scale: w.gate_up_scale, down_weight: w.down_weight,
+            down_scale: w.down_scale, weight_scale_2: w.weight_scale_2, input_scale: w.input_scale }];
+        ws.extend(extra.iter().map(|[a, b, c, d]| mp::LayerExperts { gate_up_weight: a, gate_up_scale: b, down_weight: c, down_scale: d,
+            weight_scale_2: w.weight_scale_2, input_scale: w.input_scale }));
+        // Whole rotations, at least 10 launches.
+        let iters = (10usize.div_ceil(copies) * copies) as u32;
+        let layer = format!("random experts on layer {ROUTE_LAYER}'s routes");
+        let mut a = mp::Activations { x, q, inter, acc, down_rows: None };
+        let mut time = |stage: fn(&mut mp::Grouped) -> Result<()>| -> Result<f64> {
+            super::time_us(&s, iters, |i| {
+                let mut g = mp::Grouped::bind(e, gp, &layer, inp.nonnormal, gp.tokens, &ws[i as usize % copies], routes, &mut a, Combine::Atomic)?;
+                stage(&mut g)
+            })
+        };
+        Ok(Bench {
+            quant_us: time(|g| g.quant())?,
+            gate_up_us: time(|g| g.gate_up())?,
+            down_us: time(|g| g.down())?,
+            layer_us: time(|g| g.run())?,
+            touched,
+            copies,
+        })
+    }
+}
+
+/// One chunk's timings ([`Ctx::moe_prefill_bench`]), in microseconds.
+struct Bench {
+    quant_us: f64,
+    gate_up_us: f64,
+    down_us: f64,
+    layer_us: f64,
+    touched: usize,
+    copies: usize,
 }

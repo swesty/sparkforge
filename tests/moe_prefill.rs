@@ -672,3 +672,29 @@ fn the_16k_chunk_of_a_14568_token_prefill_repeats_1816_and_skips_name_the_flag()
     assert_eq!(repeated, 0);
     assert!(sparkforge::moe_prefill::SKIP_NO_ROUTES.contains("--moe-routes"));
 }
+
+// ---- 7.1: the bench arithmetic ----
+
+#[test]
+fn the_bench_floor_flops_and_copies_follow_the_routed_rows_and_touched_experts() {
+    use sparkforge::moe_prefill::{bench_copies, down_flops, expert_bytes, gate_up_flops, weight_floor_ms, FP4_MMA_PEAK_TFLOPS, MEASURED_DRAM_GBS};
+    // Flash Next: 1,280 x 2,560 + 2,560 x 640 weights at 9/16 byte.
+    assert_eq!(expert_bytes(2560, 640), 2_764_800);
+    // All 512 experts touched: 1.4156 GB at 262.6 GB/s.
+    let floor = weight_floor_ms(512, 2560, 640);
+    assert!((floor - 512.0 * 2_764_800.0 / 262.6e6).abs() < 1e-9 && (5.38..5.40).contains(&floor), "{floor}");
+    // A 16K chunk's 163,840 routed rows: 1.07 TFLOP in gate_up (2.16 ms at peak), half that in down.
+    assert_eq!(gate_up_flops(163_840, 2560, 640), 2.0 * 163_840.0 * 1280.0 * 2560.0);
+    assert_eq!(down_flops(163_840, 2560, 640) * 2.0, gate_up_flops(163_840, 2560, 640));
+    assert!((gate_up_flops(163_840, 2560, 640) / (FP4_MMA_PEAK_TFLOPS * 1e12) * 1e3 - 2.156).abs() < 1e-3);
+    // Copies: one when the touched experts are 3 x L2 or more; else enough that 3 x L2 bytes pass
+    // between two reads of a copy.
+    let l2 = 24 << 20;
+    assert_eq!(bench_copies(512 * 2_764_800, l2), 1);
+    assert_eq!(bench_copies(3 * l2, l2), 1);
+    assert_eq!(bench_copies(10 * 2_764_800, l2), 3);
+    assert_eq!(MEASURED_DRAM_GBS, 262.6);
+    // Touched experts come from the table's tiles, once per expert however many tiles it has.
+    let t = RouteTable::build(&[3, 3, 3, 5], &[1.0; 4], 2, 2, 8, 2).unwrap();
+    assert_eq!((t.tiles.len(), t.touched()), (3, 2));
+}

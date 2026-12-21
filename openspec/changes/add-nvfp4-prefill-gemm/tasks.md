@@ -72,7 +72,7 @@ idle; ask before stopping it. Hand-written probes and data go in sparkforge-prob
   both chunks. Record the worst errors.
 - [x] 6.3 Add the combine-mode checks: atomic and ordered over the same preset accumulator, and the ordered repeat over
   a NaN sentinel. Verify: both pass on spark-5, and the ordered accumulators are bitwise identical.
-- [ ] 6.4 Run each mutation from the specs on spark-5, then revert it:
+- [x] 6.4 Run each mutation from the specs on spark-5, then revert it:
   - expert 0's `down` scale used for every expert;
   - a dropped ragged row;
   - the routing weight applied twice;
@@ -82,7 +82,7 @@ idle; ask before stopping it. Hand-written probes and data go in sparkforge-prob
 
 ## 7. Bench and decision experiments
 
-- [ ] 7.1 Add the grouped bench rows: per-layer ms, the weight floor from touched-expert bytes and the target's
+- [x] 7.1 Add the grouped bench rows: per-layer ms, the weight floor from touched-expert bytes and the target's
   measured bandwidth, and `gate_up` and `down` TFLOP/s from routed rows. Launches rotate over expert-table copies when
   the touched bytes are under 3 × L2. Verify: `cargo test` covers the floor and FLOP arithmetic and the copy count,
   and `verify --bench --moe-routes` prints the rows on spark-5.
