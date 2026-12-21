@@ -993,6 +993,10 @@ fn main() -> Result<()> {
                 println!("MemAvailable: {:.1} GiB before the copy, {} with the weights resident",
                     gib(w.mem_available_before), w.mem_available_after.map_or("unknown".into(), |a| format!("{:.1} GiB", gib(a))));
                 println!("read back {} pieces of {} buffers ({:.2} MB) in {:.2} s: all match the checkpoint", w.verified.pieces, w.verified.buffers, w.verified.bytes as f64 / 1e6, w.verify_secs);
+                println!("routed-expert scale bytes that are zero or subnormal E4M3 (the grouped prefill GEMMs refuse a layer with any):");
+                for (group, n) in &w.nonnormal_scales {
+                    println!("  {group:<28} {n}");
+                }
             }
             if mode == load_plan::PleMode::Disk {
                 let mut reader = load_plan::PleReader::new(gather_queue_depth)?;

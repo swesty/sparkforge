@@ -30,12 +30,13 @@ idle; ask before stopping it. Hand-written probes and data go in sparkforge-prob
 
 ## 3. Scale count at load
 
-- [ ] 3.1 Count zero and subnormal routed-expert scale bytes per layer in `src/repack.rs` and `src/load_plan.rs`, and
+- [x] 3.1 Count zero and subnormal routed-expert scale bytes per layer in `src/repack.rs` and `src/load_plan.rs`, and
   keep the count with the layer's buffers. Verify:
   - a tiny-checkpoint test with one 0x03 `down` byte gives count 1, and the decode GEMV's reference still reads
     3 × 2^-9;
   - a test with only normal bytes gives 0;
-  - `verify-weights` on spark-5 prints 0 for every Flash Next layer.
+  - `load-weights` (the hybrid loader; `verify-weights` loads dense checkpoints) on spark-5 prints 0 for every Flash
+    Next layer.
 
 ## 4. Host numerics and route table
 

@@ -391,9 +391,28 @@ pub struct Bf12Pass {
     /// Tensors whose rows came from a scan (a table filled before its rows): complete already, so
     /// rows packed afterwards are neither recorded nor counted again.
     scanned: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Per routed-expert group (`layers.<l>.mlp.experts`), the `gate_up.scale` and `down.scale`
+    /// bytes whose E4M3 value is zero or subnormal (weight-loading "The loader counts routed-expert
+    /// scales that are not normal E4M3"). Every group whose scales were loaded has an entry.
+    nonnormal_scales: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
 impl Bf12Pass {
+    /// Per routed-expert group the load filled, its scale bytes that are zero or subnormal E4M3:
+    /// what the grouped prefill launch checks before reading the scales as `byte - 0x40`.
+    pub fn nonnormal_scales(&self) -> std::collections::BTreeMap<String, u64> {
+        self.nonnormal_scales.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+
+    /// Adds the non-normal bytes of `scales`, the S0E5M3 contents of buffer `buffer`, to its group.
+    fn count_scales(&self, buffer: &str, scales: &[u8]) -> Result<()> {
+        let Some(group) = buffer.strip_suffix(".gate_up.scale").or_else(|| buffer.strip_suffix(".down.scale")) else { return Ok(()) };
+        let found = scales.iter().filter(|&&b| !crate::repack::s0e5m3_is_normal(b)).count() as u64;
+        let mut m = self.nonnormal_scales.lock().map_err(|_| anyhow::anyhow!("scale counts poisoned"))?;
+        *m.entry(group.to_string()).or_default() += found;
+        Ok(())
+    }
+
     /// Checkpoint bytes read so far to pack rows or to scan for tables.
     pub fn source_bytes(&self) -> u64 {
         self.source_bytes.load(std::sync::atomic::Ordering::Relaxed)
@@ -690,6 +709,14 @@ fn fill_buffer<D: Device>(dev: &mut D, ck: &Checkpoint, b: &Buffer, dst: &mut D:
         }
         ahead.advance(b.pieces[start..i].iter().flat_map(|p| sources(ck, p, false)).map(|r| r.2).sum());
         fill_parallel(ck, slots, pass)?;
+        let mut at = 0;
+        for p in &b.pieces[start..i] {
+            let len = p.len(ck) as usize;
+            if matches!(p, Piece::Scales { .. }) {
+                pass.count_scales(&b.name, &stage[at..at + len])?;
+            }
+            at += len;
+        }
         dev.write(dst, b.offsets[start] as usize, &stage[..used])?;
         for p in &b.pieces[start..i] {
             release(ck, p);

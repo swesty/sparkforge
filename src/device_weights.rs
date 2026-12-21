@@ -172,6 +172,9 @@ pub struct HybridWeights {
     pub mem_available_after: Option<u64>,
     pub verified: crate::load_plan::Verified,
     pub verify_secs: f64,
+    /// Per routed-expert group (`layers.<l>.mlp.experts`), its scale bytes that are zero or
+    /// subnormal E4M3 (`load_plan::Bf12Pass::nonnormal_scales`).
+    pub nonnormal_scales: std::collections::BTreeMap<String, u64>,
 }
 
 /// Copies every buffer of `plan` into GPU memory, then reads samples back and compares them with
@@ -182,13 +185,15 @@ pub fn load_hybrid(stream: &Arc<CudaStream>, ck: &Checkpoint, plan: &crate::load
     let mem_available_before = admission.confirm(plan.bytes, overhead, mem_available)?;
     let mut gpu = Gpu(stream.clone());
     let t0 = Instant::now();
-    let buffers = crate::load_plan::load(&mut gpu, ck, plan, usize::try_from(staging)?)?;
+    let mut pass = crate::load_plan::Bf12Pass::default();
+    let buffers = crate::load_plan::load_in(&mut gpu, ck, plan, usize::try_from(staging)?, crate::load_plan::PREFETCH_BYTES, &mut pass)?;
     stream.synchronize()?;
     let load_secs = t0.elapsed().as_secs_f64();
     let mem_available_after = mem_available();
     let t1 = Instant::now();
     let verified = crate::load_plan::verify(&mut gpu, ck, plan, &buffers)?;
-    Ok(HybridWeights { buffers, load_secs, mem_available_before, mem_available_after, verified, verify_secs: t1.elapsed().as_secs_f64() })
+    Ok(HybridWeights { buffers, load_secs, mem_available_before, mem_available_after, verified, verify_secs: t1.elapsed().as_secs_f64(),
+        nonnormal_scales: pass.nonnormal_scales() })
 }
 
 /// One timed run of reading PLE rows from the checkpoint into pinned memory and copying them to
