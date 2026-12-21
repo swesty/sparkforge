@@ -3596,13 +3596,14 @@ pub const MOE_PREFILL_COMBINE_ARGS: &[&str] = &["down_rows", "slot_row", "acc", 
 pub const MOE_PREFILL_KERNELS: [&str; 5] = ["quant_fp4_rows", "gemm_moe_gate_up_fp4", "gemm_moe_down_fp4", "gemm_moe_down_fp4_ordered", "moe_prefill_combine"];
 
 const MOE_PREFILL: &str = r#"
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 // Grouped NVFP4 W4A4 prefill of the routed experts. Shapes from the grouped prefill plan:
 // quant_fp4_rows quantizes each token once (gate/up input_scale is layer-wide); gemm_moe_gate_up_fp4
 // runs every expert's M-tiles (route table) on mma.sync kind::mxf4nvf4 m16n8k64 with SiLU(gate) x up
-// and the per-expert requantization fused; gemm_moe_down_fp4 adds each routed row into its token's f32
-// accumulator (one N group per launch), and its ordered twin stores the rows for moe_prefill_combine.
+// and the per-expert requantization fused; gemm_moe_down_fp4 adds each routed row into its token's BF16
+// accumulator (one N group per launch), and its ordered twin stores f32 rows for moe_prefill_combine.
 // Both GEMMs read the decode GEMV's packed experts: 16 K x 64 N tiles of 512 bytes in lane order and
 // (K/16, N) S0E5M3 scales, whose UE4M3 word is the packed word minus 0x40404040 (the host launch
 // refuses a layer with any scale that is not a normal E4M3).
@@ -3843,14 +3844,16 @@ gemm_moe_gate_up_fp4(const unsigned char* __restrict__ q, const unsigned* __rest
 
 // One block per (128 hidden columns of N group `group`, M-tile): the tile's sorted intermediate rows
 // times the expert's down N-tiles, scaled by its down input_scale, weight_scale_2 and each row's
-// routing weight. ORDERED stores row r's output at out[r][:]; otherwise it is added into its token's
-// row of the f32 accumulator out[token][:] (red.global.add), which is never cleared here.
+// routing weight. ORDERED stores row r's f32 output at out[r][:]; otherwise it is added into its token's
+// row of the BF16 accumulator out[token][:], one bf16x2 reduction per column pair, and never cleared
+// here. BF16 halves the f32 accumulator's bytes, so an N group of twice the columns stays in L2 and
+// the intermediate is read half as often (SHA-759 task 7.3: 11.4 against 14.2 ms at 16K on GB10).
 template <bool ORDERED>
 __device__ __forceinline__ void mp_down(const unsigned char* __restrict__ inter, const unsigned* __restrict__ row_token,
                                         const float* __restrict__ row_weight, const uint4* __restrict__ tiles,
                                         const unsigned* __restrict__ tile_count, const unsigned char* __restrict__ Wd,
                                         const unsigned char* __restrict__ SF, const float* __restrict__ ws2,
-                                        const float* __restrict__ input_scale, float* __restrict__ out, int group) {
+                                        const float* __restrict__ input_scale, void* __restrict__ out, int group) {
   using namespace moe_prefill_ns;
   if (blockIdx.y >= *tile_count) return;
   const uint4 tl = tiles[blockIdx.y];
@@ -3880,11 +3883,10 @@ __device__ __forceinline__ void mp_down(const unsigned char* __restrict__ inter,
         const float s = sd * wt[lr];
         const float v0 = acc[mi][ni][2 * hf] * s, v1 = acc[mi][ni][2 * hf + 1] * s;
         if (ORDERED) {
-          *reinterpret_cast<float2*>(out + (size_t)(first + lr) * H + col) = make_float2(v0, v1);
+          *reinterpret_cast<float2*>(static_cast<float*>(out) + (size_t)(first + lr) * H + col) = make_float2(v0, v1);
         } else {
-          float* o = out + (size_t)row_token[first + lr] * H + col;
-          atomicAdd(o, v0);
-          atomicAdd(o + 1, v1);
+          __nv_bfloat16* o = static_cast<__nv_bfloat16*>(out) + (size_t)row_token[first + lr] * H + col;
+          atomicAdd(reinterpret_cast<__nv_bfloat162*>(o), __floats2bfloat162_rn(v0, v1));
         }
       }
 }
@@ -3893,7 +3895,7 @@ extern "C" __global__ void __launch_bounds__(256, 1)
 gemm_moe_down_fp4(const unsigned char* __restrict__ inter, const unsigned* __restrict__ row_token, const float* __restrict__ row_weight,
                   const uint4* __restrict__ tiles, const unsigned* __restrict__ tile_count, const unsigned char* __restrict__ Wd,
                   const unsigned char* __restrict__ SF, const float* __restrict__ ws2, const float* __restrict__ input_scale,
-                  float* __restrict__ out, int group) {
+                  __nv_bfloat16* __restrict__ out, int group) {
   mp_down<false>(inter, row_token, row_weight, tiles, tile_count, Wd, SF, ws2, input_scale, out, group);
 }
 
@@ -3905,21 +3907,25 @@ gemm_moe_down_fp4_ordered(const unsigned char* __restrict__ inter, const unsigne
   mp_down<true>(inter, row_token, row_weight, tiles, tile_count, Wd, SF, ws2, input_scale, out, group);
 }
 
-// acc[t][:] += down_rows[slot_row[t][0]][:], then slot 1, ... slot TOPK - 1: one f32 add per slot, in slot
-// order, so two runs on the same inputs give the same bits.
+// acc[t][:] = bf16(f32(acc[t][:]) + down_rows[slot_row[t][0]][:] + ... + down_rows[slot_row[t][TOPK - 1]][:]):
+// one f32 add per slot, in slot order, and one rounding to BF16, so two runs on the same inputs give the
+// same bits.
 extern "C" __global__ void __launch_bounds__(256)
-moe_prefill_combine(const float* __restrict__ down_rows, const unsigned* __restrict__ slot_row, float* __restrict__ acc, int tokens) {
+moe_prefill_combine(const float* __restrict__ down_rows, const unsigned* __restrict__ slot_row, __nv_bfloat16* __restrict__ acc, int tokens) {
   using namespace moe_prefill_ns;
   const size_t n = (size_t)tokens * (H / 4);
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
     const size_t t = i / (H / 4), c4 = i % (H / 4);
-    float4 a = reinterpret_cast<float4*>(acc)[i];
+    __nv_bfloat162* a2 = reinterpret_cast<__nv_bfloat162*>(acc) + 2 * i;
+    const float2 lo = __bfloat1622float2(a2[0]), hi = __bfloat1622float2(a2[1]);
+    float4 a = make_float4(lo.x, lo.y, hi.x, hi.y);
 #pragma unroll
     for (int s = 0; s < TOPK; ++s) {
       const float4 v = reinterpret_cast<const float4*>(down_rows + (size_t)slot_row[t * TOPK + s] * H)[c4];
       a.x += v.x; a.y += v.y; a.z += v.z; a.w += v.w;
     }
-    reinterpret_cast<float4*>(acc)[i] = a;
+    a2[0] = __floats2bfloat162_rn(a.x, a.y);
+    a2[1] = __floats2bfloat162_rn(a.z, a.w);
   }
 }
 "#;

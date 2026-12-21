@@ -120,7 +120,8 @@ impl Ctx<'_> {
         }
         // The accumulator's preset, of the order of the experts' output (`Synthetic` scales one
         // routed row's median output to 1).
-        let preset: Vec<f32> = (0..tu * h).map(|_| self.rng.unif()).collect();
+        // BF16, as the accumulator is.
+        let preset: Vec<u16> = (0..tu * h).map(|_| crate::reference::f2bf(self.rng.unif())).collect();
         let syn = inp.syn;
         let [guw, gus, dnw, dns] = inp.packed;
         let (d_guw, d_gus, d_dnw, d_dns) = (s.memcpy_stod(guw)?, s.memcpy_stod(gus)?, s.memcpy_stod(dnw)?, s.memcpy_stod(dns)?);
@@ -133,7 +134,7 @@ impl Ctx<'_> {
         let mut d_inter = s.alloc_zeros::<u8>(r * qi)?;
         let mut d_acc = s.memcpy_stod(&preset)?;
         let layer = format!("random experts on layer {ROUTE_LAYER}'s routes");
-        let run = |mode: Combine, acc: &mut CudaSlice<f32>, rows: Option<&mut CudaSlice<f32>>, q: &mut CudaSlice<u8>, inter: &mut CudaSlice<u8>| -> Result<()> {
+        let run = |mode: Combine, acc: &mut CudaSlice<u16>, rows: Option<&mut CudaSlice<f32>>, q: &mut CudaSlice<u8>, inter: &mut CudaSlice<u8>| -> Result<()> {
             let mut a = mp::Activations { x: &d_x, q, inter, acc, down_rows: rows };
             mp::launch(e, gp, &layer, inp.nonnormal, t, &w, &d_routes, &mut a, mode)?;
             s.synchronize()?;
@@ -220,17 +221,17 @@ impl Ctx<'_> {
         let want = par_map(picks.len(), |n| -> Result<Vec<f64>> {
             let (tok, cols) = picks[n];
             let d = bank.down_with(&table, &row_expert, &inter, tok, cols)?;
-            Ok(d.iter().zip(cols).map(|(v, &c)| v + f64::from(preset[tok * h + c])).collect())
+            Ok(d.iter().zip(cols).map(|(v, &c)| v + f64::from(crate::reference::bf2f(preset[tok * h + c]))).collect())
         }).into_iter().collect::<Result<Vec<_>>>()?;
         let want: Vec<f64> = want.into_iter().flatten().collect();
-        let got = |acc: &[f32]| -> Vec<f32> { picks.iter().flat_map(|&(tok, cols)| cols.iter().map(move |&c| acc[tok * h + c])).collect() };
+        let got = |acc: &[u16]| -> Vec<f32> { picks.iter().flat_map(|&(tok, cols)| cols.iter().map(move |&c| crate::reference::bf2f(acc[tok * h + c]))).collect() };
         let (atomic, ordered) = (got(&acc_atomic), got(&acc_ordered));
         let atomic_vs_ordered = max_err_scaled(&atomic, &ordered.iter().map(|&v| f64::from(v)).collect::<Vec<_>>());
         let err_down = max_err_scaled(&atomic, &want).max(atomic_vs_ordered);
         self.push("gemm_moe_down_fp4", format!("{label}: atomic, preset acc"), err_down, None, 0.0);
         self.push_covering("gemm_moe_down_fp4_ordered", &["gemm_moe_down_fp4_ordered", "moe_prefill_combine"], format!("{label}: ordered, preset acc"),
             max_err_scaled(&ordered, &want), None, 0.0);
-        let differ = acc_ordered.iter().zip(&acc_repeat).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let differ = acc_ordered.iter().zip(&acc_repeat).filter(|(a, b)| a != b).count();
         self.push_covering("moe_prefill_combine", &["gemm_moe_down_fp4_ordered", "moe_prefill_combine"],
             format!("{label}: repeat over NaN rows, {differ} differ"), if differ == 0 { 0.0 } else { f64::INFINITY }, None, 0.0);
 
@@ -256,7 +257,7 @@ impl Ctx<'_> {
     /// ([`mp::bench_copies`]).
     #[allow(clippy::too_many_arguments)]
     fn moe_prefill_bench(&mut self, e: &Engine, gp: &MoePrefillPlan, inp: &Inputs, table: &RouteTable, w: &mp::LayerExperts, routes: &mp::DeviceRoutes,
-                         x: &CudaSlice<u16>, q: &mut CudaSlice<u8>, inter: &mut CudaSlice<u8>, acc: &mut CudaSlice<f32>) -> Result<Bench> {
+                         x: &CudaSlice<u16>, q: &mut CudaSlice<u8>, inter: &mut CudaSlice<u8>, acc: &mut CudaSlice<u16>) -> Result<Bench> {
         let s = e.stream().clone();
         let touched = table.touched();
         let copies = mp::bench_copies(touched as u64 * mp::expert_bytes(gp.hidden, gp.inter), self.p.target.l2_bytes);

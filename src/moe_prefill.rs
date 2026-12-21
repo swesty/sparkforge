@@ -189,7 +189,7 @@ pub fn needs(p: &MoePrefillPlan, tokens: u32, mode: Combine) -> Vec<Need> {
         n("tiles", tiles * 16, 16),
         n("tile_count", 4, 4),
         n("inter", r * crate::fp4::quant_row_bytes(i), 16),
-        n("acc", t * h * 4, 16),
+        n("acc", t * h * 2, 16),
     ];
     if mode == Combine::Ordered {
         v.extend([n("down_rows", r * h * 4, 16), n("slot_row", r * 4, 4)]);
@@ -495,8 +495,8 @@ mod device {
         pub q: &'a mut CudaSlice<u8>,
         /// Sorted intermediate rows, `[T k][fp4::quant_row_bytes(I)]`.
         pub inter: &'a mut CudaSlice<u8>,
-        /// F32 `[T][H]` accumulator the experts' output is added into; never cleared here.
-        pub acc: &'a mut CudaSlice<f32>,
+        /// BF16 `[T][H]` accumulator the experts' output is added into; never cleared here.
+        pub acc: &'a mut CudaSlice<u16>,
         /// F32 `[T k][H]` sorted `down` rows: [`Combine::Ordered`] only.
         pub down_rows: Option<&'a mut CudaSlice<f32>>,
     }
@@ -584,18 +584,21 @@ mod device {
             let (s, w, r, p) = (self.e.stream(), self.w, self.routes, self.p);
             let down = self.f(match self.mode { Combine::Atomic => "gemm_moe_down_fp4", Combine::Ordered => "gemm_moe_down_fp4_ordered" });
             let a = &mut *self.a;
-            let out: &mut CudaSlice<f32> = match self.mode {
-                Combine::Atomic => &mut *a.acc,
-                Combine::Ordered => a.down_rows.as_deref_mut().context("ordered combine without down_rows")?,
-            };
+            if self.mode == Combine::Ordered {
+                a.down_rows.as_deref().context("ordered combine without down_rows")?;
+            }
             for g in 0..p.hidden / 128 / p.down_group {
                 let g = i32::try_from(g)?;
-                // SAFETY: as in `quant`.
-                unsafe {
-                    s.launch_builder(down).arg(&*a.inter).arg(&r.row_token).arg(&r.row_weight).arg(&r.tiles).arg(&r.tile_count)
-                        .arg(w.down_weight).arg(w.down_scale).arg(w.weight_scale_2).arg(w.input_scale).arg(&mut *out).arg(&g)
-                        .launch(cfg([p.down_group, self.tiles, 1], p.down_smem))?
+                let mut b = s.launch_builder(down);
+                b.arg(&*a.inter).arg(&r.row_token).arg(&r.row_weight).arg(&r.tiles).arg(&r.tile_count)
+                    .arg(w.down_weight).arg(w.down_scale).arg(w.weight_scale_2).arg(w.input_scale);
+                // The atomic kernel adds into the BF16 accumulator; the ordered one stores f32 rows.
+                match (self.mode, a.down_rows.as_deref_mut()) {
+                    (Combine::Ordered, Some(rows)) => b.arg(rows),
+                    _ => b.arg(&mut *a.acc),
                 };
+                // SAFETY: as in `quant`.
+                unsafe { b.arg(&g).launch(cfg([p.down_group, self.tiles, 1], p.down_smem))? };
             }
             Ok(())
         }

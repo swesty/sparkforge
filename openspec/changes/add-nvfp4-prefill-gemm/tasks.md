@@ -56,7 +56,7 @@ idle; ask before stopping it. Hand-written probes and data go in sparkforge-prob
 - [x] 5.2 Generate `gemm_moe_gate_up_fp4` (design.md D2, D4, D10). Verify: a `cargo test` checks the manifest entry
   and the source's shapes, `cargo check --features cuda` passes, and the kernel compiles on spark-5 with no spills
   (`-Xptxas -v` or NVRTC log).
-- [x] 5.3 Generate `gemm_moe_down_fp4` in atomic mode (N-group order, f32 reduction) and ordered mode, plus
+- [x] 5.3 Generate `gemm_moe_down_fp4` in atomic mode (N-group order, f32 reduction; BF16 since 7.3) and ordered mode, plus
   `moe_prefill_combine`. Verify: as in 5.2, for all three entries.
 - [x] 5.4 Add the checked host launch in `src/moe_prefill.rs`, bound to the layer's decode buffers. Verify: `cargo
   test` covers each refusal (T over the plan, a short or misaligned buffer, a table built for another T, k or BM, a

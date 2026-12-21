@@ -28,8 +28,9 @@ Two experiments on spark-5 settled the design inputs (probes:SHA-759-moe-prefill
   global scales and SiLU·mul, then requantizes to NVFP4 with the expert's own `down` `input_scale`.
 - **Grouped `down` kernel** `gemm_moe_down_fp4`: it multiplies each row by its routing weight and the global scales.
   It has two generated modes:
-  - **atomic:** each row's output is added into an f32 `[tokens, hidden]` accumulator with `red.global.add`. This is
-    the production path, so the sum's rounding order varies from run to run.
+  - **atomic:** each row's output is added into a BF16 `[tokens, hidden]` accumulator, one `bf16x2` reduction per
+    column pair. This is the production path, so the sum's rounding order varies from run to run. (The proposal
+    planned f32; the task 7.3 experiment chose BF16, design.md D5.)
   - **ordered:** each routed row's output is stored, then `moe_prefill_combine` sums every token's rows in slot order.
     Repeats are bitwise identical. `verify` uses this mode, and SHA-773's golden check can too. It is never the
     production path.

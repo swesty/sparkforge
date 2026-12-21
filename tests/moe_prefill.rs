@@ -127,11 +127,14 @@ fn the_grid_bounds_m_tiles_without_the_route_table() {
 }
 
 #[test]
-fn the_down_group_keeps_the_accumulator_slice_in_half_the_l2() {
-    // 20 N-tiles. 16,384 x 128 x 4 B = 8 MiB per tile: G = 2 would be 16 MiB > 12 MiB, so G = 1.
-    assert_eq!(grouped(16_384).down_group, 1);
-    // 4,096 x 128 x 4 B = 2 MiB per tile: G = 5 is 10 MiB; the next divisor, 10, is 20 MiB.
-    assert_eq!(grouped(4_096).down_group, 5);
+fn the_down_group_keeps_the_bf16_accumulator_slice_in_half_the_l2() {
+    // 20 N-tiles. 16,384 x 128 x 2 B = 4 MiB per tile: G = 2 is 8 MiB; the next divisor, 4, would be
+    // 16 MiB > 12 MiB.
+    assert_eq!(grouped(16_384).down_group, 2);
+    // 4,096 x 128 x 2 B = 1 MiB per tile: G = 10 is 10 MiB; the next divisor, 20, is 20 MiB.
+    assert_eq!(grouped(4_096).down_group, 10);
+    // 2,048 tokens: all 20 N-tiles are 10 MiB, one launch.
+    assert_eq!(grouped(2_048).down_group, 20);
 }
 
 #[test]
@@ -139,13 +142,13 @@ fn sparkforge_plan_prints_both_grouped_kernels() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).args(["plan", CFG]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8(out.stdout).unwrap();
-    // `plan` sizes for 2,048-token chunks: 40 rows per expert, so BM = 64; 2,048 x 128 x 4 B = 1 MiB
-    // per N-tile, so G = 10 (10 MiB).
+    // `plan` sizes for 2,048-token chunks: 40 rows per expert, so BM = 64; 2,048 x 128 x 2 B of BF16
+    // accumulator = 0.5 MiB per N-tile, so all 20 fit (G = 20, 10 MiB).
     let line = |k: &str| text.lines().find(|l| l.trim_start().starts_with(k)).unwrap_or_else(|| panic!("no {k} line in:\n{text}"));
     let gu = line("gemm_moe_gate_up_fp4");
     assert!(gu.contains("tile 64x128x128") && gu.contains("stages 4") && gu.contains("smem  61952"), "{gu}");
     let dn = line("gemm_moe_down_fp4");
-    assert!(dn.contains("tile 64x128x128") && dn.contains("stages 4") && dn.contains("smem  61952") && dn.contains("G=10"), "{dn}");
+    assert!(dn.contains("tile 64x128x128") && dn.contains("stages 4") && dn.contains("smem  61952") && dn.contains("G=20"), "{dn}");
 }
 
 // ---- host quantizer (task 4.1) ----
@@ -405,11 +408,11 @@ fn flash_next_generates_the_five_grouped_prefill_kernels_with_planned_shapes() {
     let entry = |k: &str| g.kernels.iter().find(|e| e.entry == k).unwrap();
     // gate_up: I/64 = 10 column blocks by the 1,792 M-tile bound, the plan's shared memory.
     assert_eq!((entry("gemm_moe_gate_up_fp4").grid, entry("gemm_moe_gate_up_fp4").dyn_smem), ([10, 1792, 1], 84_992));
-    // down: one N group (G = 1) per launch.
-    assert_eq!((entry("gemm_moe_down_fp4").grid, entry("gemm_moe_down_fp4_ordered").dyn_smem), ([1, 1792, 1], 84_992));
+    // down: one N group (G = 2) per launch.
+    assert_eq!((entry("gemm_moe_down_fp4").grid, entry("gemm_moe_down_fp4_ordered").dyn_smem), ([2, 1792, 1], 84_992));
     // Every shape is a constexpr from the plan; QH = 1,280 + 160, QI = 320 + 40 padded to 368.
     for line in ["constexpr int E = 512, TOPK = 10, H = 2560, I = 640, TOKENS = 16384;",
-        "constexpr int BM = 128, BN = 128, BK = 128, THREADS = 256, GROUP = 1;",
+        "constexpr int BM = 128, BN = 128, BK = 128, THREADS = 256, GROUP = 2;",
         "constexpr int GU_STAGES = 4, DN_STAGES = 4;", "constexpr int QH = 1440, QI = 368;",
         "static_assert(GU_MAIN + BM * 8 == 84992", "static_assert(DN_MAIN + BM * 8 == 84992"] {
         assert!(src.contains(line), "model.cu lacks `{line}`");

@@ -63,7 +63,7 @@ For each M-tile, `gemm_moe_gate_up_fp4` SHALL gather its rows' quantized tokens.
 
 ### Requirement: The down kernel adds each routed row into the token's accumulator
 
-`gemm_moe_down_fp4` SHALL multiply each sorted row's f32 product by the expert's `down` `input_scale`, its `down` `weight_scale_2` and the row's routing weight. In atomic mode it SHALL add the result into the token's row of an f32 accumulator with a reduction to global memory, in the planned N-group order; it SHALL NOT clear the accumulator.
+`gemm_moe_down_fp4` SHALL multiply each sorted row's f32 product by the expert's `down` `input_scale`, its `down` `weight_scale_2` and the row's routing weight. In atomic mode it SHALL add the result into the token's row of a BF16 accumulator, one `bf16x2` reduction to global memory per column pair, in the planned N-group order; it SHALL NOT clear the accumulator.
 
 #### Scenario: Accumulates onto existing values
 - **WHEN** the accumulator holds 1.0 everywhere before the launch
@@ -71,7 +71,7 @@ For each M-tile, `gemm_moe_gate_up_fp4` SHALL gather its rows' quantized tokens.
 
 ### Requirement: The ordered mode sums each token's experts in slot order
 
-In ordered mode, `gemm_moe_down_fp4` SHALL store each sorted row's weighted f32 output, and `moe_prefill_combine` SHALL add a token's rows to its accumulator row in slot order 0 to k-1, one f32 add per slot. Two runs on the same inputs SHALL give bitwise identical accumulators.
+In ordered mode, `gemm_moe_down_fp4` SHALL store each sorted row's weighted f32 output, and `moe_prefill_combine` SHALL add a token's rows to its BF16 accumulator row in slot order 0 to k-1, one f32 add per slot, and round the sum to BF16 once. Two runs on the same inputs SHALL give bitwise identical accumulators.
 
 #### Scenario: Repeat
 - **WHEN** the ordered path runs twice on the same chunk and accumulator contents

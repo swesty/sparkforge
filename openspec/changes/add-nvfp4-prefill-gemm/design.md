@@ -110,7 +110,7 @@ there is no room for it.
 The alternative, a separate SiLU·mul kernel, would write and read a BF16 intermediate of 163,840 × 1,280 × 2 B =
 0.42 GB per 16K layer (unverified arithmetic).
 
-### D5. The combine: f32 atomics in N-group order in production, an ordered path for verification
+### D5. The combine: BF16 atomics in N-group order in production, an ordered path for verification
 
 The user decided on 2026-12-20 that production uses atomics and verification uses a fixed order, run to run.
 
@@ -127,15 +127,36 @@ R = 163,840 routed rows, hidden H = 2,560, 262.6 GB/s (unverified arithmetic):
 
 The weights alone take 5.3 ms, so the combine can add half to all of that again.
 
-**Chosen for the spec:** (b), with an f32 accumulator. f32 keeps the sum of 10 terms at full precision; a BF16
+**First chosen for the spec:** (b), with an f32 accumulator. f32 keeps the sum of 10 terms at full precision; a BF16
 accumulator rounds after every add.
 
 **Decision experiment (task 7.3):** time (a), (b) and (b′) on the replayed 16K chunk. Keep (b) unless (b′) is faster
 and passes the stage tolerance. If (b′) wins, update the kernel-planning and kernel-codegen deltas: accumulator type
 and the G rule.
 
-**Ordered mode:** the down kernel stores f32 rows, and `moe_prefill_combine` sums each token's 10 rows in slot order.
-It exists for `verify` and for SHA-773's golden check, where bitwise repeats matter; its cost does not matter there.
+**Result (measured, 2026-12-21, spark-5 GB10, CUDA 13.0.88; probes:SHA-759-moe-prefill-routes/combine and
+`runs/2026-12-21-SHA-759-grouped-prefill-combine-*`):** (b′) is faster and passes, so the spec now says BF16. Each
+variant is a patch over the generator, run through `verify --bench --moe-routes` on layer 47's replayed routes.
+
+| variant | `down` ms, 2K / 4K / 16K | layer ms, 2K / 4K / 16K | worst `down` error (TOL 1/64) |
+|---|---|---|---|
+| (a) f32, expert order | 3.79 / 6.29 / 23.46 | 7.61 / 11.02 / 34.06 | 2.5e-7 |
+| (b) f32, N-group order (G 20 / 5 / 1) | 3.17 / 4.50 / 14.21 | 6.94 / 9.33 / 24.36 | 2.5e-7 |
+| (c) control: (b) at G 20 / 10 / 2 | 3.67 / 5.50 / 16.10 | 7.44 / 10.49 / 26.19 | 2.5e-7 |
+| (d) (b) with one `float2` atomic per column pair | 2.87 / 4.12 / 13.09 | 6.88 / 8.86 / 23.07 | 2.5e-7 |
+| (b′) BF16 `bf16x2` atomics, G 20 / 10 / 2 | 2.86 / 4.00 / 11.36 | 6.72 / 8.92 / 21.08 | 8.1e-3 / 1.1e-2 / 4.9e-3 |
+
+- (c) is slower than (b): at G = 2 an f32 slice is 16 MiB, over half the L2, so the halved intermediate reads do not
+  pay. (d) shows the scalar atomics' count costs as much as BF16 at 2K and 4K; only at 16K does (b′) pull ahead
+  (2.0 ms a layer), from a G = 2 that only a 2-byte accumulator fits in L2.
+- BF16's cost is precision: the worst error is 69% of the tolerance (4K), against 2.5e-7 for f32. The BF16 output
+  is also the residual stream's type, so SHA-777 needs no f32-to-BF16 pass after the layer.
+- Untried: f32 `float2` atomics in N-group order (d) are the fallback if a later golden check (SHA-773) finds BF16
+  accumulation too coarse.
+
+**Ordered mode:** the down kernel stores f32 rows, and `moe_prefill_combine` adds each token's 10 rows to its BF16
+accumulator row in f32, in slot order, and rounds once. It exists for `verify` and for SHA-773's golden check, where
+bitwise repeats matter; its cost does not matter there.
 
 **Alternatives rejected:**
 

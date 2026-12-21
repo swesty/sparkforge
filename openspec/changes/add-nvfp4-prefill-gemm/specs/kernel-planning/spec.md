@@ -50,8 +50,8 @@ The grouped plan SHALL bound the M-tiles of a chunk of T tokens as floor(T x k /
 
 ### Requirement: The down kernel's N groups keep the accumulator slice in L2
 
-The grouped `down` plan SHALL group G of the hidden width's 128-column N-tiles, where G is the largest divisor of hidden / 128 for which T x G x 128 x 4 bytes is at most half the target's L2, and at least 1. Every M-tile SHALL run for one group before any M-tile starts the next group.
+The grouped `down` plan SHALL group G of the hidden width's 128-column N-tiles, where G is the largest divisor of hidden / 128 for which the BF16 accumulator slice, T x G x 128 x 2 bytes, is at most half the target's L2, and at least 1. Every M-tile SHALL run for one group before any M-tile starts the next group.
 
 #### Scenario: Flash Next at two chunk sizes on GB10
 - **WHEN** the group is sized for 16,384 tokens, and again for 4,096 tokens (hidden 2,560, so 20 N-tiles; L2 24 MiB)
-- **THEN** G is 1 for the first (8 MiB) and 5 for the second (10 MiB)
+- **THEN** G is 2 for the first (8 MiB) and 10 for the second (10 MiB)

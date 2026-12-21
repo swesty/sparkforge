@@ -424,7 +424,7 @@ pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: O
 /// Grouped NVFP4 W4A4 prefill of the routed experts (kernel-planning "W4A4 routed experts get a
 /// grouped prefill plan"): `quant_fp4_rows` quantizes each token once, `gemm_moe_gate_up_fp4` runs
 /// every expert's M-tiles in one launch with SiLU and the per-expert requantization fused, and
-/// `gemm_moe_down_fp4` adds each routed row into its token's f32 accumulator, one N group at a time.
+/// `gemm_moe_down_fp4` adds each routed row into its token's BF16 accumulator, one N group at a time.
 /// Both GEMMs read the decode GEMV's packed experts (`src/repack.rs`).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MoePrefillPlan {
@@ -524,9 +524,9 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
         return None;
     };
     let max_tiles = crate::moe_prefill::max_tiles(tokens, e.experts_per_tok, e.num_experts, bm);
-    // The largest divisor G of the N-tiles whose f32 accumulator slice (T x G x 128 x 4 B) fits half the L2.
+    // The largest divisor G of the N-tiles whose BF16 accumulator slice (T x G x 128 x 2 B) fits half the L2.
     let n_tiles = m.hidden / tile;
-    let slice = |g: u32| u64::from(tokens) * u64::from(g) * u64::from(tile) * 4;
+    let slice = |g: u32| u64::from(tokens) * u64::from(g) * u64::from(tile) * 2;
     let down_group = (1..=n_tiles).filter(|g| n_tiles.is_multiple_of(*g) && slice(*g) <= t.l2_bytes / 2).max().unwrap_or(1);
     Some(MoePrefillPlan {
         experts: e.num_experts, topk: e.experts_per_tok, hidden: m.hidden, inter: e.expert_intermediate, tokens,
