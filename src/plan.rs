@@ -435,6 +435,40 @@ pub fn moe_router_smem(experts: u32, hidden: u32, topk: u32, warps: u32) -> (u32
     (2 * hidden, (8 * experts + 8 * experts.div_ceil(32) + 8 + 4 + 4 * warps + 4 * topk + 4).next_multiple_of(16))
 }
 
+/// A width-M `moe_router` (`moe_router_m<M>`, design D5): the M rows' logits, each row's top-k as
+/// at M = 1, and the distinct experts of the M rows with each row's slot in each.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MoeRouterWidth {
+    pub rows: u32,
+    /// The largest distinct-expert count of `rows` rows: min(rows x top-k, experts).
+    pub u_max: u32,
+    pub ctas: u32,
+    /// x staged for every row (2 x rows x hidden, dynamic) and the static storage.
+    pub smem_bytes: u32,
+    pub static_smem_bytes: u32,
+    /// i32 entries of the `groups` output: U, then per group its expert and each row's slot.
+    pub groups_len: u32,
+}
+
+/// Shared memory of `moe_router_m<M>` (dynamic, static): `moe_router_smem` with x for M rows and
+/// sel[M][TOPK] in place of sel[TOPK], plus each expert's group index and a count per 32 experts.
+pub fn moe_router_width_smem(experts: u32, hidden: u32, topk: u32, warps: u32, rows: u32) -> (u32, u32) {
+    let (_, one) = moe_router_smem(experts, hidden, topk, warps);
+    (2 * rows * hidden, (one + 4 * (rows - 1) * topk + 4 * experts + 4 * experts.div_ceil(32)).next_multiple_of(16))
+}
+
+/// The width-`rows` router of `r`, or `None` with a note when its shared memory does not fit.
+pub fn plan_moe_router_width(r: &MoeRouterPlan, rows: u32, t: &Target, notes: &mut Vec<String>) -> Option<MoeRouterWidth> {
+    let (dynamic, stat) = moe_router_width_smem(r.experts, r.hidden, r.topk, r.warps, rows);
+    if stat > STATIC_SMEM_LIMIT.min(t.smem_per_block_optin) || dynamic + stat > t.smem_per_block_optin {
+        notes.push(format!("moe_router_m{rows} needs {} B of shared memory per block ({dynamic} B for x, {stat} B static), above the {} B per-block limit; it is not planned",
+            dynamic + stat, t.smem_per_block_optin));
+        return None;
+    }
+    let u_max = (rows * r.topk).min(r.experts);
+    Some(MoeRouterWidth { rows, u_max, ctas: r.ctas, smem_bytes: dynamic, static_smem_bytes: stat, groups_len: 1 + u_max * (1 + rows) })
+}
+
 /// The router plan of an MoE model whose router is a BF16 linear the kernel covers: hidden a
 /// multiple of 8 (16-byte loads), at most 1,024 experts and top-k at most 32, and its shared
 /// memory (`moe_router_smem`) within `t`'s per-block limits; a router that doesn't fit gets a note
@@ -545,6 +579,9 @@ pub struct Plan {
     /// within a width, in `gemv` order; absent when there are no verify widths.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gemv_widths: Vec<GemvPlan>,
+    /// The width variants of `moe_router`, in width order; absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moe_router_widths: Vec<MoeRouterWidth>,
     pub notes: Vec<String>,
 }
 
@@ -1538,6 +1575,8 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         }
     }
     let moe_router = plan_moe_router(m, &ls, t, &mut notes);
+    let moe_router_widths: Vec<MoeRouterWidth> = moe_router.as_ref()
+        .map(|r| verify_rows.iter().filter_map(|&rows| plan_moe_router_width(r, rows, t, &mut notes)).collect()).unwrap_or_default();
     let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref(), t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
     if gdn.is_some() {
@@ -1631,6 +1670,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         ops,
         verify_rows,
         gemv_widths,
+        moe_router_widths,
         notes,
     })
 }

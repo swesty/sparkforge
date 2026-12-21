@@ -97,6 +97,11 @@ impl Rows {
         self.rows.borrow_mut().push(row);
     }
 
+    /// The microseconds of the last timed row pushed for `kernel`, if any.
+    pub fn us(&self, kernel: &str) -> Option<f64> {
+        self.rows.borrow().iter().rev().find_map(|r| (r.kernel == kernel).then_some(r.us).flatten())
+    }
+
     /// The weight GB/s of the last timed row pushed for `kernel`, if any.
     pub fn gbs(&self, kernel: &str) -> Option<f64> {
         self.rows.borrow().iter().rev().find_map(|r| (r.kernel == kernel).then_some(r.gbs).flatten())

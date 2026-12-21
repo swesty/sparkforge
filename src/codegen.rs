@@ -3580,6 +3580,182 @@ fn gdn_rec_source(d: &crate::plan::GdnPlan, eps: f64) -> String {
         ("WARPS", d.warps.to_string()), ("EPS", format!("{:e}f", eps as f32))])
 }
 
+/// The kernel of `moe_router_m<M>` (design D5), after the M = 1 router's namespace (renamed, with
+/// M and UMAX added): the M rows' logits, one warp per expert with an accumulator per row in the
+/// M = 1 order; then the last CTA runs the M = 1 selection and softmax on each row in turn, so
+/// each row's ids and weights have the M = 1 bits, and writes `groups`: U, then for each of UMAX
+/// groups its expert (ascending id, -1 past U) and each row's slot in it (-1 for a row that did
+/// not pick it).
+const MOE_ROUTER_ROWS_KERNEL: &str = r#"// MoE router, M decode rows (x, logits, ids and weights row-major, M rows each).
+extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
+@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ x, float* __restrict__ logits,
+           unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ weights, int* __restrict__ groups) {
+  pdl_entry();
+  using namespace @NS@;
+  extern __shared__ uint4 xs[];  // M x H/8 vectors, row m from m * H/8
+  __shared__ unsigned long long keys[E];
+  __shared__ unsigned long long gmax[(E + 31) / 32];
+  __shared__ unsigned long long thr;
+  __shared__ int ncand;
+  __shared__ float red[WARPS];
+  __shared__ int sel[M][TOPK];
+  __shared__ int last;
+  __shared__ int gidx[E];
+  __shared__ int gcnt[(E + 31) / 32];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  for (int c = tid; c < M * (H / 8); c += THREADS) xs[c] = reinterpret_cast<const uint4*>(x)[c];
+  __syncthreads();
+  const int row = blockIdx.x * WARPS + warp;
+  if (row < E) {
+    const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * H);
+    float acc[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[m] = 0.f;
+#pragma unroll 4
+    for (int c = lane; c < H / 8; c += 32) {
+      float wf[8];
+      unpack8(__ldcs(wr + c), wf);
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float xf[8];
+        unpack8(xs[m * (H / 8) + c], xf);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[m] += wf[j] * xf[j];
+      }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const float a = warp_sum(acc[m]);
+      if (lane == 0) logits[(size_t)m * E + row] = a;
+    }
+  }
+  __threadfence();
+  __syncthreads();
+  if (tid == 0) last = atomicAdd(counter, 1u) == (unsigned)(CTAS - 1);
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  if (tid == 0) *counter = 0u;
+  constexpr int KPT = (E + THREADS - 1) / THREADS, G = (E + 31) / 32;
+#pragma unroll 1
+  for (int m = 0; m < M; ++m) {
+    const float* const lg = logits + (size_t)m * E;
+    __syncthreads();  // the previous row's readers of the shared candidates are done
+    unsigned long long kr[KPT];
+#pragma unroll
+    for (int j = 0; j < KPT; ++j) {
+      const int e = tid + j * THREADS;
+      kr[j] = e < E ? rank_key(__ldcg(lg + e), e) : 0ull;
+      unsigned long long mm = kr[j];
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const unsigned long long v = __shfl_xor_sync(0xffffffffu, mm, o);
+        mm = v > mm ? v : mm;
+      }
+      if (lane == 0 && e < E) gmax[e >> 5] = mm;
+    }
+    if (tid == 0) { ncand = 0; if (G < TOPK) thr = 0ull; }
+    __syncthreads();
+    if (G >= TOPK && tid < G) {
+      const unsigned long long me = gmax[tid];
+      int r = 0;
+      for (int j = 0; j < G; ++j) r += gmax[j] > me;
+      if (r == TOPK - 1) thr = me;
+    }
+    __syncthreads();
+    const unsigned long long t = thr;
+#pragma unroll
+    for (int j = 0; j < KPT; ++j)
+      if (kr[j] != 0ull && kr[j] >= t) keys[atomicAdd(&ncand, 1)] = kr[j];
+    __syncthreads();
+    const int C = ncand;
+    for (int c = tid; c < C; c += THREADS) {
+      const unsigned long long me = keys[c];
+      int r = 0;
+      for (int j = 0; j < C; ++j) r += keys[j] > me;
+      if (r < TOPK) sel[m][r] = (int)(0xffffffffu - (unsigned)me);
+    }
+    __syncthreads();
+    const float mx = __ldcg(lg + sel[m][0]);
+    float denom = 0.f;
+    if (RENORM) {
+      for (int i = 0; i < TOPK; ++i) denom += expf(__ldcg(lg + sel[m][i]) - mx);
+    } else {
+      float part = 0.f;
+      for (int e = tid; e < E; e += THREADS) part += expf(__ldcg(lg + e) - mx);
+      part = warp_sum(part);
+      if (lane == 0) red[warp] = part;
+      __syncthreads();
+      for (int w = 0; w < WARPS; ++w) denom += red[w];
+    }
+    if (tid < TOPK) {
+      ids[m * TOPK + tid] = sel[m][tid];
+      weights[m * TOPK + tid] = expf(__ldcg(lg + sel[m][tid]) - mx) / denom;
+    }
+  }
+  // The distinct experts in ascending id: a flag per expert, a count per 32 experts by ballot, an
+  // exclusive scan of the counts, then each flagged expert's group index.
+  for (int e = tid; e < E; e += THREADS) gidx[e] = 0;
+  __syncthreads();
+  for (int i = tid; i < M * TOPK; i += THREADS) gidx[sel[i / TOPK][i % TOPK]] = 1;
+  __syncthreads();
+  for (int g = warp; g < G; g += WARPS) {
+    const int e = g * 32 + lane;
+    const unsigned b = __ballot_sync(0xffffffffu, e < E && gidx[e] != 0);
+    if (lane == 0) gcnt[g] = __popc(b);
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int run = 0;
+    for (int g = 0; g < G; ++g) { const int c = gcnt[g]; gcnt[g] = run; run += c; }
+    groups[0] = run;
+  }
+  __syncthreads();
+  for (int g = warp; g < G; g += WARPS) {
+    const int e = g * 32 + lane;
+    const bool f = e < E && gidx[e] != 0;
+    const unsigned b = __ballot_sync(0xffffffffu, f);
+    if (f) gidx[e] = gcnt[g] + __popc(b & ((1u << lane) - 1u));
+  }
+  for (int i = tid; i < UMAX * (1 + M); i += THREADS) groups[1 + i] = -1;
+  __syncthreads();
+  for (int i = tid; i < M * TOPK; i += THREADS) {
+    const int m = i / TOPK, s = i % TOPK, e = sel[m][s], u = gidx[e];
+    groups[1 + u * (1 + M)] = e;
+    groups[1 + u * (1 + M) + 1 + m] = s;
+  }
+}
+"#;
+
+/// Arguments of `moe_router_m<M>`, in launch order.
+pub const MOE_ROUTER_ROWS_ARGS: [&str; 7] = ["W", "x", "logits", "counter", "ids", "weights", "groups"];
+
+/// The source of `moe_router_m<M>`: the M = 1 router's namespace under the width entry's name, with
+/// M and UMAX added, then `MOE_ROUTER_ROWS_KERNEL`.
+fn moe_router_width_source(r: &crate::plan::MoeRouterPlan, w: &crate::plan::MoeRouterWidth) -> String {
+    let entry = format!("moe_router_m{}", w.rows);
+    let split = MOE_ROUTER.find("// MoE router, one decode row").expect("MOE_ROUTER has its kernel comment");
+    let consts = "THREADS = WARPS * 32;";
+    assert_eq!(MOE_ROUTER[..split].matches(consts).count(), 1, "MOE_ROUTER declares THREADS once");
+    let ns = MOE_ROUTER[..split].replacen("namespace moe_router_ns {", "namespace @NS@ {", 1)
+        .replacen(consts, "THREADS = WARPS * 32, M = @M@, UMAX = @UMAX@;", 1);
+    fill(&(ns + MOE_ROUTER_ROWS_KERNEL), &[("NS", format!("{entry}_ns")), ("ENTRY", entry), ("E", r.experts.to_string()), ("H", r.hidden.to_string()),
+        ("TOPK", r.topk.to_string()), ("WARPS", r.warps.to_string()), ("CTAS", r.ctas.to_string()), ("RENORM", r.renormalize.to_string()),
+        ("M", w.rows.to_string()), ("UMAX", w.u_max.to_string())])
+}
+
+/// The width routers of `p` (`Plan::moe_router_widths`), appended when the M = 1 router was
+/// generated.
+fn router_width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let Some(r) = &p.moe_router else { return };
+    if !kernels.iter().any(|k| k.entry == "moe_router" && k.status == "generated") { return; }
+    for w in &p.moe_router_widths {
+        *src += &moe_router_width_source(r, w);
+        kernels.push(KernelEntry { entry: format!("moe_router_m{}", w.rows), file: "model.cu".into(), grid: [w.ctas, 1, 1], block: r.warps * 32,
+            dyn_smem: w.smem_bytes, status: "generated", args: MOE_ROUTER_ROWS_ARGS.to_vec() });
+    }
+}
+
 /// The MoE router kernel for `r`.
 fn moe_router_source(r: &crate::plan::MoeRouterPlan) -> String {
     fill(MOE_ROUTER, &[("E", r.experts.to_string()), ("H", r.hidden.to_string()), ("TOPK", r.topk.to_string()), ("WARPS", r.warps.to_string()),
@@ -3900,6 +4076,7 @@ pub fn generate(p: &Plan) -> Generated {
             kernels.push(KernelEntry { entry: o.name.clone(), file: "model.cu".into(), grid: [grid, 1, 1], block, dyn_smem: 0, status: "planned", args: vec![] });
         }
         width_kernels(p, &mut src, &mut kernels);
+        router_width_kernels(p, &mut src, &mut kernels);
         let mut h = Sha256::new();
         // Nothing is generated, so the plan itself (formats, budget) is what distinguishes two
         // variants; key on it so their emitted artifacts never share a directory.
@@ -4009,6 +4186,7 @@ pub fn generate(p: &Plan) -> Generated {
         });
     }
     width_kernels(p, &mut src, &mut kernels);
+    router_width_kernels(p, &mut src, &mut kernels);
 
     let mut h = Sha256::new();
     h.update(p.target.arch.as_bytes()); h.update(src.as_bytes()); h.update(tiles.as_bytes());

@@ -2365,6 +2365,119 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// The width routers (design D5). Random router weights with exact ties planted (two experts
+    /// copied from others) and M distinct rows, row 1 the negation of row 0. Each row's ids and
+    /// weights must have the bits of `moe_router` run on that row alone, with distinct rows and
+    /// with every row equal to row 0; its logits must match f64; `groups` (filled with a sentinel
+    /// first) must hold U, the distinct experts in ascending id with each row's slot, and -1 past
+    /// U; and the last CTA must reset the counter. With `--bench`, timed over rotated weight
+    /// copies beside `moe_router`'s time in this run.
+    fn router_widths(&mut self) -> Result<()> {
+        let Some(r) = self.p.moe_router.clone() else { return Ok(()) };
+        let Some((k1, f1)) = kernel(self.g, self.e, "moe_router") else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let (e, h, topk) = (r.experts as usize, r.hidden as usize, r.topk as usize);
+        let mut w = self.rng.bf16(e * h);
+        // Ties: expert e - 1 copies expert 0 and expert 1 copies expert e - 2, for every row.
+        let row0 = w[..h].to_vec();
+        w[(e - 1) * h..].copy_from_slice(&row0);
+        let row = w[(e - 2) * h..(e - 1) * h].to_vec();
+        w[h..2 * h].copy_from_slice(&row);
+        let dw = s.memcpy_stod(&w)?;
+        for wr in self.p.moe_router_widths.clone() {
+            let entry = format!("moe_router_m{}", wr.rows);
+            let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
+            let (m, umax) = (wr.rows as usize, wr.u_max as usize);
+            let mut x = self.rng.bf16(m * h);
+            if m > 1 {
+                let neg: Vec<u16> = x[..h].iter().map(|&v| v ^ 0x8000).collect();
+                x[h..2 * h].copy_from_slice(&neg);
+            }
+            // The router on rows `xs`: (logits, ids, weights, groups, counter after).
+            let run = |f: &CudaFunction, k: &KernelEntry, rows: usize, xs: &[u16], groups: usize| -> Result<RouterOut> {
+                let dx = s.memcpy_stod(xs)?;
+                let mut logits = s.memcpy_stod(&vec![f32::NAN; rows * e])?;
+                let mut counter = s.alloc_zeros::<u32>(1)?;
+                let mut ids = s.memcpy_stod(&vec![-7i32; rows * topk])?;
+                let mut weights = s.memcpy_stod(&vec![f32::NAN; rows * topk])?;
+                let mut g = s.memcpy_stod(&vec![0x7eadbeefi32; groups.max(1)])?;
+                unsafe {
+                    let mut b = s.launch_builder(f);
+                    b.arg(&dw).arg(&dx).arg(&mut logits).arg(&mut counter).arg(&mut ids).arg(&mut weights);
+                    if groups > 0 { b.arg(&mut g); }
+                    b.launch(cfg(k.grid, k.block, k.dyn_smem))?;
+                }
+                Ok((s.memcpy_dtov(&logits)?, s.memcpy_dtov(&ids)?, s.memcpy_dtov(&weights)?, s.memcpy_dtov(&g)?, s.memcpy_dtov(&counter)?[0]))
+            };
+            let one: Vec<(Vec<i32>, Vec<u32>)> = (0..m).map(|i| run(f1, k1, 1, &x[i * h..(i + 1) * h], 0)
+                .map(|o| (o.1, o.2.iter().map(|v| v.to_bits()).collect()))).collect::<Result<_>>()?;
+            // The expected groups for per-row ids `ids`.
+            let want_groups = |ids: &[&[i32]]| -> Vec<i32> {
+                let mut uniq: Vec<i32> = ids.iter().flat_map(|r| r.iter().copied()).collect();
+                uniq.sort_unstable();
+                uniq.dedup();
+                let mut g = vec![-1i32; 1 + umax * (1 + m)];
+                g[0] = uniq.len() as i32;
+                for (u, &ex) in uniq.iter().enumerate() {
+                    g[1 + u * (1 + m)] = ex;
+                    for (row, r) in ids.iter().enumerate() {
+                        if let Some(slot) = r.iter().position(|&v| v == ex) { g[1 + u * (1 + m) + 1 + row] = slot as i32; }
+                    }
+                }
+                g
+            };
+            let mut bad: Vec<String> = vec![];
+            let mut err = 0f64;
+            let mut us_seen = vec![];
+            for (label, xs, want) in [("distinct", x.clone(), (0..m).collect::<Vec<_>>()), ("equal", x[..h].repeat(m), vec![0; m])] {
+                let (logits, ids, weights, groups, counter) = run(f, k, m, &xs, wr.groups_len as usize)?;
+                let rows: Vec<usize> = (0..m).filter(|&i| ids[i * topk..(i + 1) * topk] != one[want[i]].0[..]
+                    || weights[i * topk..(i + 1) * topk].iter().map(|v| v.to_bits()).collect::<Vec<_>>() != one[want[i]].1).collect();
+                if !rows.is_empty() { bad.push(format!("ROWS {rows:?} DIFFER FROM M = 1 ({label} rows)")); }
+                let per_row: Vec<&[i32]> = (0..m).map(|i| &one[want[i]].0[..]).collect();
+                if groups != want_groups(&per_row) { bad.push(format!("GROUPS WRONG ({label} rows)")); }
+                if counter != 0 { bad.push(format!("COUNTER NOT RESET ({label} rows)")); }
+                us_seen.push(groups[0]);
+                if label == "distinct" {
+                    for i in 0..m {
+                        let xf: Vec<f64> = xs[i * h..(i + 1) * h].iter().map(|&v| bf2f(v) as f64).collect();
+                        let want: Vec<f64> = (0..e).map(|ex| w[ex * h..(ex + 1) * h].iter().zip(&xf).map(|(&a, b)| bf2f(a) as f64 * b).sum()).collect();
+                        err = err.max(max_err_scaled(&logits[i * e..(i + 1) * e], &want));
+                    }
+                }
+            }
+            let mut case = format!("M {m}, {e} experts x {h}, top {topk}, U {} with distinct rows and {} with rows equal (U_max {umax}), ", us_seen[0], us_seen[1]);
+            case += &if bad.is_empty() { "every row's ids and weights have the M = 1 bits, groups exact over sentinels, counter reset".to_string() } else { bad.join("; ") };
+            let bytes = e * h * 2;
+            let us = if self.o.bench {
+                let copies = crate::mx8::bench_copies(bytes, self.p.target.l2_bytes as usize);
+                let big = s.alloc_zeros::<u16>(copies * e * h)?;
+                let dx = s.memcpy_stod(&x)?;
+                let mut logits = s.alloc_zeros::<f32>(m * e)?;
+                let mut counter = s.alloc_zeros::<u32>(1)?;
+                let mut ids = s.alloc_zeros::<i32>(m * topk)?;
+                let mut weights = s.alloc_zeros::<f32>(m * topk)?;
+                let mut g = s.alloc_zeros::<i32>(wr.groups_len as usize)?;
+                let t = time_us(&s, 30.max(copies as u32), |i| {
+                    let c = i as usize % copies;
+                    let wc = big.slice(c * e * h..(c + 1) * e * h);
+                    unsafe {
+                        s.launch_builder(f).arg(&wc).arg(&dx).arg(&mut logits).arg(&mut counter).arg(&mut ids).arg(&mut weights).arg(&mut g)
+                            .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                    };
+                    Ok(())
+                })?;
+                case += &match self.rows.us("moe_router") {
+                    Some(one) => format!(", {t:.1} us = {:.2} x moe_router's {one:.1} us in this run", t / one),
+                    None => format!(", {t:.1} us (moe_router untimed)"),
+                };
+                Some(t)
+            } else { None };
+            self.push(&entry, case, if bad.is_empty() { err } else { f64::INFINITY }, us, bytes as f64);
+        }
+        Ok(())
+    }
+
     /// A complete MoE decode layer (gpu-verification): `moe_router` on random router weights picks
     /// the experts, random weights fill only those experts' slots of full-size expert buffers, and
     /// every later stage runs as the layer runs it. Each stage is compared (`max_err_scaled`) with
@@ -3502,6 +3615,9 @@ impl Ctx<'_> {
     }
 }
 
+/// One router launch's logits, ids, weights, groups and counter after it.
+type RouterOut = (Vec<f32>, Vec<i32>, Vec<f32>, Vec<i32>, u32);
+
 /// Expected rows of a width check: each row's output and, with the GDN conv, the state it left.
 type RowsAndStates = (Vec<Vec<u16>>, Vec<Vec<u16>>);
 
@@ -3908,6 +4024,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.gemvs().context("gemv")?;
     c.width_gemvs().context("gemv width variants")?;
     c.hc_widths().context("HyperConnection width variants")?;
+    c.router_widths().context("MoE router width variants")?;
     c.gdn_recurrence().context("gdn recurrence")?;
     c.qsa_indexer().context("qsa indexer")?;
     c.qsa_attention().context("qsa sparse attention")?;

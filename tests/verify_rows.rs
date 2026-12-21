@@ -224,3 +224,25 @@ fn flash_next_hyperconnection_kernels_have_width_variants() {
         assert!(ns.split('}').next().unwrap().contains(", M = 5, YS = 324;"), "{m1}");
     }
 }
+
+/// The width router (design D5): U_max = min(M x top-k, experts), 50 at M = 5 and 80 at M = 8 for
+/// Flash Next (top 10 of 512), with its M = 1 namespace (`rank_key`) under its own name.
+#[test]
+fn flash_next_router_has_width_variants_with_u_max() {
+    let p = widths(FLASH_NEXT, &[5, 8]).unwrap();
+    let r = p.moe_router.as_ref().unwrap();
+    let w: Vec<(u32, u32, u32)> = p.moe_router_widths.iter().map(|w| (w.rows, w.u_max, w.groups_len)).collect();
+    assert_eq!(w, vec![(5, 50, 1 + 50 * 6), (8, 80, 1 + 80 * 9)]);
+    let g = codegen::generate(&p);
+    let src = &g.files[0].1;
+    for w in &p.moe_router_widths {
+        let e = format!("moe_router_m{}", w.rows);
+        let k = g.kernels.iter().find(|k| k.entry == e).unwrap();
+        assert_eq!((k.status, k.grid, k.block, k.dyn_smem), ("generated", [r.ctas, 1, 1], r.warps * 32, 2 * w.rows * r.hidden), "{e}");
+        assert_eq!(k.args, codegen::MOE_ROUTER_ROWS_ARGS.to_vec());
+        let ns = src.split(&format!("namespace {e}_ns {{\n")).nth(1).unwrap();
+        assert!(ns.contains(&format!("THREADS = WARPS * 32, M = {}, UMAX = {};", w.rows, w.u_max)) && ns.contains("rank_key("), "{e}");
+    }
+    // No widths, no width router.
+    assert!(widths(FLASH_NEXT, &[]).unwrap().moe_router_widths.is_empty());
+}
