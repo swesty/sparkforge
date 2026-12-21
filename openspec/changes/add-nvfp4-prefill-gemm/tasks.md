@@ -86,18 +86,18 @@ idle; ask before stopping it. Hand-written probes and data go in sparkforge-prob
   measured bandwidth, and `gate_up` and `down` TFLOP/s from routed rows. Launches rotate over expert-table copies when
   the touched bytes are under 3 × L2. Verify: `cargo test` covers the floor and FLOP arithmetic and the copy count,
   and `verify --bench --moe-routes` prints the rows on spark-5.
-- [ ] 7.2 Decision experiment for BM (design.md D7): time BM = 64 and 128 on both chunks. If they disagree with the
+- [x] 7.2 Decision experiment for BM (design.md D7): time BM = 64 and 128 on both chunks. If they disagree with the
   256-row threshold, move it and update the kernel-planning delta and its tests. Verify: the four timings and the
   decision are written in `knowledge/playbooks/prefill-gemm.md`, citing the saved run.
-- [ ] 7.3 Decision experiment for the combine (design.md D5): time atomics in expert order, atomics in N-group order
+- [x] 7.3 Decision experiment for the combine (design.md D5): time atomics in expert order, atomics in N-group order
   with f32, and N-group order with BF16 (G = 2), on the 16K chunk, as a probe in sparkforge-probes built from the
   generated source. Keep f32 in N-group order unless BF16 is faster and passes 6.2's tolerance; otherwise update the
   deltas. Verify: the timings and the decision are in the playbook, and the probe is pushed.
-- [ ] 7.4 Run `tools/save-run.sh SHA-759 grouped-prefill -- verify configs/qwen3.8-flash-next-nvfp4.json --bench
+- [x] 7.4 Run `tools/save-run.sh SHA-759 grouped-prefill -- verify configs/qwen3.8-flash-next-nvfp4.json --bench
   --moe-routes <dir>` on spark-5 (`sparkforge verify --bench` on a GB10 for every new kernel). Verify: every grouped
   row passes, and the run directory holds per-layer ms against the floor and against b12x's 36.8 ms, and the TFLOPS
   for each kernel. The PR records the host, CUDA version and those numbers.
-- [ ] 7.5 Update `knowledge/playbooks/prefill-gemm.md` ("Current best", "Tried") and `docs/kernels.md` with the
+- [x] 7.5 Update `knowledge/playbooks/prefill-gemm.md` ("Current best", "Tried") and `docs/kernels.md` with the
   measured numbers, and close the playbook's combine and BM open questions. Verify: `cargo test --test knowledge
   --test kernel_planning_skill` passes.
 

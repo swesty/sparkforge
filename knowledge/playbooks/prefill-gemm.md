@@ -6,12 +6,14 @@ Author: swesty
 
 # Playbook: prefill GEMMs (NVFP4 W4A4 and MXFP8, M of 1,024 and up)
 
-Last checked: 2026-12-20 (sparkforge `38ea9c2`; published work searched for 2025-01-01 to 2026-12-20 in the SHA-759
-planning check; FlashInfer 0.7.7 measured on spark-5 in SHA-1261, added in SHA-1267). Labels and source names are
+Last checked: 2026-12-21 (sparkforge `ca22cea`, the SHA-759 grouped kernels measured on spark-5; published work
+searched for 2025-01-01 to 2026-12-20 in the SHA-759 planning check; FlashInfer 0.7.7 measured on spark-5 in SHA-1261,
+added in SHA-1267). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** the projections of Flash Next at prompt-chunk sizes: `y = x Wᵀ` with M tokens, FP4 (NVFP4, block 16) or
-FP8 (MXFP8, block 32) weights and activations. SHA-759 is the NVFP4 W4A4 GEMM, SHA-776 the MXFP8 GEMM. Neither is built.
+FP8 (MXFP8, block 32) weights and activations. SHA-759 is the NVFP4 W4A4 GEMM, built as Flash Next's grouped routed-expert kernels (not yet wired into a prefill;
+SHA-777 does that); SHA-776 is the MXFP8 GEMM, not built.
 Decode GEMVs (M = 1) are in [gemv-m1.md](gemv-m1.md), MTP verify rows in [gemv-m2-5.md](gemv-m2-5.md), grouped MoE
 prefill (SHA-777) in [moe-grouped-gemv.md](moe-grouped-gemv.md).
 
@@ -34,8 +36,30 @@ DRAM and not by the tensor cores. No DRAM counter has been read for any cell her
 
 ## Current best on GB10
 
-sparkforge has no NVFP4 or MXFP8 prefill GEMM. Its BF16 GEMM reaches 65.6–75.1 TFLOPS at M = 2,048 against cuBLAS's
-81.3–100.8 (measured: PR #27, SHA-751, `docs/kernels.md`). The only NVFP4 and MXFP8 numbers on this GB10 are FlashInfer's.
+sparkforge has no dense NVFP4 or MXFP8 prefill GEMM. Its BF16 GEMM reaches 65.6–75.1 TFLOPS at M = 2,048 against
+cuBLAS's 81.3–100.8 (measured: PR #27, SHA-751, `docs/kernels.md`).
+
+### sparkforge grouped NVFP4 W4A4 routed experts (SHA-759)
+
+Measured: `verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-21, vLLM lane
+resident and idle), sparkforge `ca22cea`, run probes:runs/2026-12-21-SHA-759-grouped-prefill-1729Z. Layer 47's routes
+replayed from the 14,568-token prompt (16K repeats its first 1,816 tokens), random experts with the checkpoint's scale
+spread, launches rotated over expert-table copies so the weights come from DRAM. Floor: the touched experts' bytes at
+262.6 GB/s. TFLOPS counts routed rows only.
+
+| tokens | BM | `quant_fp4_rows` | `gate_up` | `down` (BF16 atomics) | layer | floor (experts) |
+|---|---|---|---|---|---|---|
+| 2,048 | 64 | 22.7 µs | 3.86 ms, 35 TFLOPS (7%) | 2.85 ms, 24 TFLOPS (5%) | 6.81 ms | 3.99 ms (379) |
+| 4,096 | 64 | 88.7 µs | 4.80 ms, 56 TFLOPS (11%) | 4.18 ms, 32 TFLOPS (6%) | 8.92 ms | 4.29 ms (407) |
+| 16,384 | 128 | 473 µs | 9.24 ms, 116 TFLOPS (23%) | 11.33 ms, 47 TFLOPS (10%) | 20.87 ms | 4.59 ms (436) |
+
+- **Against vLLM:** b12x takes 36.8 ms a layer for the 14,568 tokens (4 chunks of 4,096); the grouped kernels take
+  20.87 ms for 16,384 in one chunk, 1.98× less per token.
+- **Against the floor:** 4.5× at 16K, 2.1× at 4K. Neither GEMM is near its compute or DRAM limit: `gate_up` at 23% of
+  peak and `down` at 10%. `down` (K = 640, ten 64-wide K steps a tile) takes longer than `gate_up` with half the FLOPs.
+- Design: 8 warps, BN = BK = 128, 4 stages (3 for the 49,152-byte target at 4K), cp.async, the decode GEMV's packed
+  experts read directly, each token quantized once per layer, the `gate_up` epilogue staged in shared memory (BM × 132
+  f32). Every kernel has 0 bytes of spill at BM 64 and 128.
 
 ### External bars: FlashInfer 0.7.7 on this GB10
 
@@ -161,7 +185,27 @@ the experts nor a change to the decode GEMV (SHA-916) is needed.
 
 ## Tried, and what happened
 
-Nothing in sparkforge yet. In vLLM's b12x prefill MoE on this GB10 (lab:REPORT.md §13.11, measured): deeper pipelines
+In sparkforge (SHA-759, measured on spark-5 as in "Current best", runs under probes:runs/2026-12-21-SHA-759-*; each
+variant a patch over the generator, timed by the same `verify --bench --moe-routes`; probes:SHA-759-moe-prefill-routes
+README has the patches and scripts):
+
+- **BM, 64 or 128** (layer ms, BM 64 / BM 128): 2,048 tokens 7.09–7.11 / 7.30; 4,096 9.28–9.42 / 9.40 (a tie within
+  the about 1.5% run-to-run spread); 16,384 25.63 / 24.42–24.49. The plan's rule, BM = 128 from 256 rows per expert
+  (40, 80 and 320 rows at these sizes), picks the faster or tied tile at all three. At 16K BM 128 wins on `gate_up`
+  (9.20 against 10.53 ms) and loses slightly on `down` (14.37 against 14.17 ms), so a per-kernel BM is worth at most
+  about 0.2 ms.
+- **The `down` combine** (`down` ms at 16K; layer ms in brackets): f32 atomics with M-tiles in expert order (all 20 N
+  tiles a launch) 23.46 [34.06]; f32 in N-group order, G = 1 (the first plan) 14.21 [24.36]; f32 at G = 2, a 16 MiB
+  slice over half the L2, 16.10 [26.19]; f32 with one `float2` atomic per column pair 13.09 [23.07]; BF16 `bf16x2`
+  atomics at G = 2 11.36 [21.08]. BF16 was chosen. Its worst error is 1.1e-2 of the 1/64 tolerance at 4K (f32: 2.5e-7).
+  The `float2` atomics match BF16 at 2K and 4K; only at 16K, where a 2-byte slice fits twice the columns in L2,
+  does BF16 pull ahead. If SHA-773's golden check finds BF16 accumulation too coarse, the `float2` f32 variant costs
+  2.0 ms a layer at 16K.
+- **`gate_up`'s epilogue in registers:** not possible as first designed. A 16-value requantization block spans two
+  warps' columns, so the epilogue stages the scaled gate and up values in shared memory (BM × 132 f32), which sets a
+  floor on the kernel's shared memory (design.md D4 of the OpenSpec change).
+
+In vLLM's b12x prefill MoE on this GB10 (lab:REPORT.md §13.11, measured): deeper pipelines
 (2 → 4 stages, 54,272 → 97,280 B of shared memory) and a no-barrier variant gave no gain, and a 128 × 128 tile override
 made real-text prefill slower (5.43 → 5.77 s). Its limit at 4,096-token chunks is DRAM, not the pipeline.
 
@@ -184,16 +228,17 @@ are starting points to re-derive.
 
 ## Open questions
 
-- **Combine with atomics, or in a fixed order?** BF16 atomics into the token rows (FreeToken) make the output depend on
-  the order of the adds, run to run. Writing each routed row's `down` output and summing in a separate pass writes 0.84 GB
-  per 16K-token layer (16,384 × 10 rows × 2,560 × 2 B) and reads it back: about 6.4 ms at 262.6 GB/s, more than the
-  layer's 5.3 ms DRAM floor (unverified arithmetic). Decision: whether `verify` and the
-  golden-logprob check (SHA-773) need bit-identical repeats; then time the atomic combine by extending probes:SHA-759-moe-prefill-routes/packed-mma.
-- **BM = 64 or 128?** At 14.5K tokens BM = 128 pads 20.2% of rows and BM = 64 pads 10.6%, but BM = 64 cuts each
-  touched expert into 5.1 M-tiles instead of 2.85, each reading the expert's weights again, from L2 if the tiles of a
-  hot expert run together (measured counts: probes:SHA-759-moe-prefill-routes). Decision experiment (SHA-759): time
-  both tiles on routes replayed from lab `data/moe-routes/`, not uniform routes, which overstate experts touched and
-  understate skew ([../moe-routing-flash-next.md](../moe-routing-flash-next.md)).
+- **Closed (SHA-759): combine with atomics, or in a fixed order?** Production uses BF16 atomics in N-group order;
+  `verify` uses an ordered path (f32 rows summed in slot order, one BF16 rounding) that repeats bitwise. Timings under
+  "Tried".
+- **Closed (SHA-759): BM = 64 or 128?** The 256-rows-per-expert threshold holds on replayed routes; timings under
+  "Tried".
+- **Why is the grouped layer 4.5× its weight floor at 16K?** `gate_up` runs at 23% of peak and `down` at 10%, and
+  `down` takes longer than `gate_up` with half the FLOPs. Likely causes, none measured: `down`'s short K loop (ten
+  64-wide steps, so the 4-stage pipeline barely fills), each N group re-reading the 59 MB intermediate (10 groups at
+  16K), and the atomics' L2 traffic. Decision experiment: under Nsight Compute on spark-5, as root, capture one
+  `gemm_moe_down_fp4` and one `gemm_moe_gate_up_fp4` launch of the 16K chunk and read `dram__bytes_read.sum`,
+  `lts__t_sectors_op_red.sum`, tensor-pipe utilisation and stall reasons, and write them on this page.
 - **What does the 70% kernel on `out` look like?** FlashInfer's cuDNN backend reaches 70–71% of peak on `out` at
   M = 4,096 in both formats, and b12x is 1.9× slower than cuDNN on MXFP8 `out` at that M while it wins at M ≤ 128.
   Decision experiment (SHA-759, SHA-776): under Nsight Compute on spark-5, as root, capture the best backend's kernel
