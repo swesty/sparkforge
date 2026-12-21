@@ -1559,6 +1559,10 @@ impl Ctx<'_> {
                 .with_context(|| format!("the plan without 12-bit storage generates no BF16 down kernel for {entry}"))?;
             anyhow::ensure!((ok.grid, ok.block, ok.dyn_smem) == (k.grid, k.block, k.dyn_smem), "the BF16 down kernel of {entry} has another launch shape");
             let oe = Engine::load(&og, &self.o.cuda_include).context("compiling the BF16 down kernel of the same shape")?;
+            // As `run` does for this engine: the PDL timing captures its launches on a stream of its own,
+            // and cudarc's per-argument events, recorded on the default stream, would make the capture
+            // depend on uncaptured work (CUDA_ERROR_STREAM_CAPTURE_ISOLATION).
+            unsafe { oe.ctx().disable_event_tracking() };
             let (os, of) = (oe.stream().clone(), oe.func(entry).context("the BF16 down kernel is loaded")?);
             let ow = DownWeights::Bf16(os.memcpy_stod(&ops.w_down)?, os.memcpy_stod(&if inj > 0 { ops.w_inject.clone() } else { vec![0u16; 8] })?);
             let (onw, mut oout) = (os.memcpy_stod(&ops.norm)?, DownOut::new(&os, r, n)?);
@@ -1575,12 +1579,17 @@ impl Ctx<'_> {
             let mut bench_ok = true;
             if self.o.bench {
                 let (t12, p12, ok12) = self.hc_time_bf12(k, f, pd, pi.as_ref(), &dins[0], &dnw, &got[0].0)?;
-                let (t16, ok16) = hc_time_bf16(&os, of, ok, &ops, inj, &oins[0], &onw, &want16[0].0, self.hc_copies(n * r * 2))?;
+                let chained16 = og.pdl.iter().any(|x| x == entry);
+                let (t16, p16, ok16) = hc_time_bf16(&oe, of, ok, chained16, &ops, inj, &oins[0], &onw, &want16[0].0, self.hc_copies(n * r * 2))?;
                 bench_ok = ok12 && ok16;
                 let b16 = (n * r * 2) as f64;
                 timing = format!("; BF16 down kernel of this shape {t16:.1} us, {:.0} GB/s on {:.1} MB, time ratio {:.3}", b16 / (t16 * 1e3), b16 / 1e6, t12 / t16);
                 us = Some(t12);
-                pdl = p12;
+                // The chained row carries the BF16 kernel's chained time from this run, or says it has none.
+                pdl = p12.map(|(t, c)| match p16 {
+                    Some(t16) => (t, format!("{c}; BF16 down kernel of this shape PDL-chained {t16:.1} us, time ratio {:.3}", t / t16)),
+                    None => (t, format!("{c}; the BF16 down kernel is not PDL-chained in the plan without 12-bit storage")),
+                });
             }
             drop(oe);
             let bitwise = if differ == 0 { "every output has the BF16 down kernel's bits".to_string() } else { format!("{differ} OUTPUTS DIFFER FROM THE BF16 DOWN KERNEL") };
@@ -1726,75 +1735,51 @@ impl Ctx<'_> {
     /// GB/s) is checked against. When the decode graph captures both behind programmatic edges, a
     /// second row times the same pairs chained by PDL in one graph ([`time_us_pdl`]). A packed down
     /// linear's kernel reads rotated copies of zeroed 12-bit rows (no escape codes, so the time is
-    /// the bytes'), and the row's bytes are its packed bytes.
+    /// the bytes'), the row's bytes are its packed bytes, and both rows also carry the BF16 mixer's
+    /// time from the same run: the plan without 12-bit down storage, in an engine of its own.
     fn hc_mixer_time(&mut self) -> Result<()> {
         let (Some((kd, fd)), Some((ku, fu))) = (kernel(self.g, self.e, "gemv_hc_down_inject"), kernel(self.g, self.e, "gemv_hc_up")) else { return Ok(()) };
         let Some(gd) = self.p.gemv.iter().find(|g| g.linear == "hc_down_inject").cloned() else { return Ok(()) };
         let Some(hc) = gd.hc.clone() else { return Ok(()) };
         let chained = self.waits(&kd.entry) && self.waits(&ku.entry);
-        let s = self.e.stream().clone();
-        let (sn, h, l) = (hc.streams as usize, hc.hidden as usize, hc.lowrank as usize);
-        let (r, n) = (sn * h, gd.n as usize);
-        let (db, ub) = (n * r, r * l);
-        // The down kernel's weight bytes: BF16, or the packed rows of both matrices.
+        let dims = MixerDims { sn: hc.streams as usize, h: hc.hidden as usize, l: hc.lowrank as usize, n: gd.n as usize };
         let packed = gd.bf12;
-        let (rd, ri) = (crate::bf12::rows_bytes(l, r) as usize, crate::bf12::rows_bytes(n - l, r) as usize);
-        let down_bytes = if packed { rd + ri } else { db * 2 };
-        let copies = self.hc_copies(down_bytes + ub * 2);
-        let iters = 30.max(copies as u32);
-        let (wd, wu) = (s.alloc_zeros::<u16>(if packed { 8 } else { copies * db })?, s.alloc_zeros::<u16>(copies * ub)?);
-        let (pd, pi) = (s.alloc_zeros::<u8>(if packed { copies * rd } else { 16 })?, s.alloc_zeros::<u8>(if packed { copies * ri.max(16) } else { 16 })?);
-        let (td, ed) = (s.alloc_zeros::<u32>(crate::bf12::table_bytes(l) as usize / 4)?, s.alloc_zeros::<u32>((crate::bf12::escape_slots(l, r) as usize).max(1))?);
-        let (ti, ei) = (s.alloc_zeros::<u32>(crate::bf12::table_bytes(n - l) as usize / 4)?, s.alloc_zeros::<u32>((crate::bf12::escape_slots(n - l, r) as usize).max(1))?);
-        let null = 0u64;
-        let ri16 = ri.max(16);
-        // Copy `c`'s down weights: the BF16 matrices, or the packed rows of both.
-        let views = |c: usize| {
-            if packed {
-                (wd.slice(0..8), wd.slice(0..8), pd.slice(c * rd..(c + 1) * rd), pi.slice(c * ri16..(c + 1) * ri16))
-            } else {
-                (wd.slice(c * db..c * db + l * r), wd.slice(c * db + l * r..(c + 1) * db), pd.slice(0..16), pi.slice(0..16))
+        let copies = self.hc_copies(dims.weight_bytes(packed));
+        let (us, pdl) = mixer_time(self.e, (kd, fd), (ku, fu), chained, packed, &dims, copies)?;
+        let (mut base, mut pdl_base) = (String::new(), String::new());
+        if packed {
+            let mut other = self.p.clone();
+            for g in other.gemv.iter_mut().filter(|g| g.bf12 && g.hc.is_some()) {
+                g.bf12 = false;
             }
-        };
-        let (st, blk, inj) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(h)?, s.alloc_zeros::<u16>(sn)?);
-        let nw = s.alloc_zeros::<f32>(r)?;
-        let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(n)?);
-        let mut out = s.alloc_zeros::<u16>(h)?;
-        let us = time_us(&s, iters, |i| {
-            let c = i as usize % copies;
-            let (a, b, pa, pb) = views(c);
-            let u = wu.slice(c * ub..(c + 1) * ub);
-            let mut bd = s.launch_builder(fd);
-            if packed { push_packed_down(&mut bd, &pa, &td, &ed, (n > l).then_some((&pb, &ti, &ei)), &null); } else { bd.arg(&a).arg(&b); }
-            unsafe {
-                bd.arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
-                s.launch_builder(fu).arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
-            }
-            Ok(())
-        })?;
-        let pdl = if chained {
-            Some(time_us_pdl(self.e, pdl_iters(copies), |i, ch| {
-                let c = i as usize % copies;
-                let (a, b, pa, pb) = views(c);
-                let u = wu.slice(c * ub..(c + 1) * ub);
-                unsafe {
-                    let mut bd = ch.launch(fd)?;
-                    if packed { push_packed_down(&mut bd, &pa, &td, &ed, (n > l).then_some((&pb, &ti, &ei)), &null); } else { bd.arg(&a).arg(&b); }
-                    bd.arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
-                    ch.launch(fu)?.arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
-                }
-                Ok(())
-            })?)
-        } else { None };
-        let bytes = (if packed { crate::bf12::decode_bytes(n, r) as usize } else { db * 2 } + ub * 2) as f64;
+            let og = crate::codegen::generate(&other);
+            let oe = Engine::load(&og, &self.o.cuda_include).context("compiling the BF16 mixer of the same shape")?;
+            // As `run` does for this engine: the PDL timing captures its launches on a stream of its own,
+            // and cudarc's per-argument events, recorded on the default stream, would make the capture
+            // depend on uncaptured work (CUDA_ERROR_STREAM_CAPTURE_ISOLATION).
+            unsafe { oe.ctx().disable_event_tracking() };
+            let (Some((okd, ofd)), Some((oku, ofu))) = (kernel(&og, &oe, "gemv_hc_down_inject"), kernel(&og, &oe, "gemv_hc_up")) else {
+                anyhow::bail!("the plan without 12-bit storage generates no BF16 mixer kernels");
+            };
+            anyhow::ensure!(okd.args == crate::codegen::HC_DOWN_ARGS, "the plan without 12-bit storage generates no BF16 down kernel");
+            let ochained = ["gemv_hc_down_inject", "gemv_hc_up"].iter().all(|e| og.pdl.iter().any(|x| x == e));
+            let ocopies = self.hc_copies(dims.weight_bytes(false));
+            let (t16, p16) = mixer_time(&oe, (okd, ofd), (oku, ofu), ochained, false, &dims, ocopies)?;
+            base = format!("; the BF16 mixer of this shape {t16:.1} us, time ratio {:.3}", us / t16);
+            pdl_base = match (pdl, p16) {
+                (Some(t), Some(t16)) => format!("; the BF16 mixer PDL-chained {t16:.1} us, time ratio {:.3}", t / t16),
+                _ => "; the BF16 mixer is not PDL-chained in the plan without 12-bit storage".into(),
+            };
+        }
+        let bytes = dims.decode_bytes(packed);
         let budget = 1.15 * bytes / (245.0 * 1e3);
-        self.push_covering("hc_mixer", &["gemv_hc_down_inject", "gemv_hc_up"], format!("gemv_hc_down_inject + gemv_hc_up back to back, {copies} copies; budget {budget:.1} us (1.15 x weights / 245 GB/s)"), 0.0, Some(us), bytes);
+        self.push_covering("hc_mixer", &["gemv_hc_down_inject", "gemv_hc_up"], format!("gemv_hc_down_inject + gemv_hc_up back to back, {copies} copies; budget {budget:.1} us (1.15 x weights / 245 GB/s){base}"), 0.0, Some(us), bytes);
         if let Some(t) = pdl {
             // Timing only: the chained replay's output is not checked, so the row carries the larger
             // error of the two kernels' own rows (infinite if either is missing or not finite) and
             // fails whenever either check does.
             let err = [&kd.entry, &ku.entry].iter().map(|e| self.rows.err(e).filter(|x| x.is_finite()).unwrap_or(f64::INFINITY)).fold(0.0, f64::max);
-            self.push_covering("hc_mixer pdl", &["gemv_hc_down_inject", "gemv_hc_up"], format!("the same pairs, PDL-chained graph of {pi} pairs ({} launches); budget {budget:.1} us; timing only, error from the two kernels' rows", 2 * pdl_iters(copies), pi = pdl_iters(copies)), err, Some(t), bytes);
+            self.push_covering("hc_mixer pdl", &["gemv_hc_down_inject", "gemv_hc_up"], format!("the same pairs, PDL-chained graph of {pi} pairs ({} launches); budget {budget:.1} us; timing only, error from the two kernels' rows{pdl_base}", 2 * pdl_iters(copies), pi = pdl_iters(copies)), err, Some(t), bytes);
         }
         Ok(())
     }
@@ -3620,30 +3605,122 @@ fn down_err(y: &[u16], want: &[f64], large: &[usize]) -> f64 {
     })
 }
 
-/// Times the BF16 down kernel `f` (in its own engine, stream `s`) over `copies` rotated copies of
-/// the checked weights with the checked first input, and says whether the last timed launch still
-/// gave the checked down rows `want`.
+/// The shape of one HyperConnection mixer: `sn` streams of `h`, `l` low-rank rows, `n` down rows
+/// (`l` plus the injection rows).
+struct MixerDims {
+    sn: usize,
+    h: usize,
+    l: usize,
+    n: usize,
+}
+
+impl MixerDims {
+    /// Weight bytes one mixer's copy holds: the up matrix's BF16, and the down matrices' BF16 or
+    /// their packed rows.
+    fn weight_bytes(&self, packed: bool) -> usize {
+        let r = self.sn * self.h;
+        let down = if packed { (crate::bf12::rows_bytes(self.l, r) + crate::bf12::rows_bytes(self.n - self.l, r)) as usize } else { self.n * r * 2 };
+        down + r * self.l * 2
+    }
+
+    /// Bytes one mixer reads per token, the row's bandwidth basis.
+    fn decode_bytes(&self, packed: bool) -> f64 {
+        let r = self.sn * self.h;
+        (if packed { crate::bf12::decode_bytes(self.n, r) as usize } else { self.n * r * 2 } + r * self.l * 2) as f64
+    }
+}
+
+/// Times `copies` rotations of one mixer (`kd` then `ku`) in engine `e`, back to back and, when
+/// `chained`, PDL-chained in one graph of whole rotations. Weights and activations are zero: a
+/// packed down kernel reads zeroed 12-bit rows with zero tables (no escape codes), so the time is
+/// the bytes'.
+fn mixer_time(e: &Engine, (kd, fd): (&KernelEntry, &CudaFunction), (ku, fu): (&KernelEntry, &CudaFunction), chained: bool, packed: bool,
+              dims: &MixerDims, copies: usize) -> Result<(f64, Option<f64>)> {
+    let s = e.stream().clone();
+    let MixerDims { sn, h, l, n } = *dims;
+    let r = sn * h;
+    let (db, ub) = (n * r, r * l);
+    let iters = 30.max(copies as u32);
+    let (rd, ri) = (crate::bf12::rows_bytes(l, r) as usize, crate::bf12::rows_bytes(n - l, r) as usize);
+    let (wd, wu) = (s.alloc_zeros::<u16>(if packed { 8 } else { copies * db })?, s.alloc_zeros::<u16>(copies * ub)?);
+    let (pd, pi) = (s.alloc_zeros::<u8>(if packed { copies * rd } else { 16 })?, s.alloc_zeros::<u8>(if packed { copies * ri.max(16) } else { 16 })?);
+    let (td, ed) = (s.alloc_zeros::<u32>(crate::bf12::table_bytes(l) as usize / 4)?, s.alloc_zeros::<u32>((crate::bf12::escape_slots(l, r) as usize).max(1))?);
+    let (ti, ei) = (s.alloc_zeros::<u32>(crate::bf12::table_bytes(n - l) as usize / 4)?, s.alloc_zeros::<u32>((crate::bf12::escape_slots(n - l, r) as usize).max(1))?);
+    let null = 0u64;
+    let ri16 = ri.max(16);
+    // Copy `c`'s down weights: the BF16 matrices, or the packed rows of both.
+    let views = |c: usize| {
+        if packed {
+            (wd.slice(0..8), wd.slice(0..8), pd.slice(c * rd..(c + 1) * rd), pi.slice(c * ri16..(c + 1) * ri16))
+        } else {
+            (wd.slice(c * db..c * db + l * r), wd.slice(c * db + l * r..(c + 1) * db), pd.slice(0..16), pi.slice(0..16))
+        }
+    };
+    let (st, blk, inj) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(h)?, s.alloc_zeros::<u16>(sn)?);
+    let nw = s.alloc_zeros::<f32>(r)?;
+    let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(n)?);
+    let mut out = s.alloc_zeros::<u16>(h)?;
+    let us = time_us(&s, iters, |i| {
+        let c = i as usize % copies;
+        let (a, b, pa, pb) = views(c);
+        let u = wu.slice(c * ub..(c + 1) * ub);
+        let mut bd = s.launch_builder(fd);
+        if packed { push_packed_down(&mut bd, &pa, &td, &ed, (n > l).then_some((&pb, &ti, &ei)), &null); } else { bd.arg(&a).arg(&b); }
+        unsafe {
+            bd.arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
+            s.launch_builder(fu).arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
+        }
+        Ok(())
+    })?;
+    let pdl = if chained {
+        Some(time_us_pdl(e, pdl_iters(copies), |i, ch| {
+            let c = i as usize % copies;
+            let (a, b, pa, pb) = views(c);
+            let u = wu.slice(c * ub..(c + 1) * ub);
+            unsafe {
+                let mut bd = ch.launch(fd)?;
+                if packed { push_packed_down(&mut bd, &pa, &td, &ed, (n > l).then_some((&pb, &ti, &ei)), &null); } else { bd.arg(&a).arg(&b); }
+                bd.arg(&st).arg(&blk).arg(&inj).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y).launch(cfg(kd.grid, kd.block, kd.dyn_smem))?;
+                ch.launch(fu)?.arg(&u).arg(&y).arg(&no).arg(&mut out).launch(cfg(ku.grid, ku.block, ku.dyn_smem))?;
+            }
+            Ok(())
+        })?)
+    } else { None };
+    Ok((us, pdl))
+}
+
+/// Times the BF16 down kernel `f` (in its own engine `e`) over `copies` rotated copies of the
+/// checked weights with the checked first input: back to back, and, when `chained` (the decode
+/// graph captures it behind a programmatic edge), chained by PDL in one graph of whole rotations,
+/// as the 12-bit kernel's rows are. Also says whether the last timed launch still gave the checked
+/// down rows `want`.
 #[allow(clippy::too_many_arguments)]
-fn hc_time_bf16(s: &Arc<CudaStream>, f: &CudaFunction, k: &KernelEntry, ops: &crate::hc::Operands, inj: usize, din: &DownIn,
-                nw: &CudaSlice<f32>, want: &[u16], copies: usize) -> Result<(f64, bool)> {
+fn hc_time_bf16(e: &Engine, f: &CudaFunction, k: &KernelEntry, chained: bool, ops: &crate::hc::Operands, inj: usize, din: &DownIn,
+                nw: &CudaSlice<f32>, want: &[u16], copies: usize) -> Result<(f64, Option<f64>, bool)> {
+    let s = e.stream().clone();
     let r = ops.state.len();
     let (ld, li) = (ops.w_down.len(), ops.w_inject.len());
     let bd = s.memcpy_stod(&ops.w_down.repeat(copies))?;
     let bi = s.memcpy_stod(&if inj > 0 { ops.w_inject.repeat(copies) } else { vec![0u16; 8] })?;
-    let mut out = DownOut::new(s, r, want.len())?;
+    let mut out = DownOut::new(&s, r, want.len())?;
     let null = 0u64;
-    let t = time_us(s, 30.max(copies as u32), |i| {
+    let launch_cfg = cfg(k.grid, k.block, k.dyn_smem);
+    let mut one = |i: u32, b: cudarc::driver::LaunchArgs<'_>| -> Result<()> {
+        // Shortened to this call, so the builder can take the slices made here.
+        let mut b: cudarc::driver::LaunchArgs<'_> = b;
         let c = i as usize % copies;
         let vd = bd.slice(c * ld..(c + 1) * ld);
         let vi = if inj > 0 { bi.slice(c * li..(c + 1) * li) } else { bi.slice(0..8) };
-        let mut b = s.launch_builder(f);
         b.arg(&vd).arg(&vi).arg(&din.state);
         if din.combine { b.arg(&din.block); } else { b.arg(&null); }
         b.arg(&din.injection).arg(nw).arg(&mut out.state).arg(&mut out.normalized).arg(&mut out.y);
-        unsafe { b.launch(cfg(k.grid, k.block, k.dyn_smem))? };
+        unsafe { b.launch(launch_cfg)? };
         Ok(())
-    })?;
-    Ok((t, s.memcpy_dtov(&out.y)? == want))
+    };
+    let plain = time_us(&s, 30.max(copies as u32), |i| one(i, s.launch_builder(f)))?;
+    let pdl = if chained { Some(time_us_pdl(e, pdl_iters(copies), |i, ch| one(i, ch.launch(f)?))?) } else { None };
+    drop(one);
+    Ok((plain, pdl, s.memcpy_dtov(&out.y)? == want))
 }
 
 unsafe extern "C" fn wait_for_gate(arg: *mut std::ffi::c_void) {

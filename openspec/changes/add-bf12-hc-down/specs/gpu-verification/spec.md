@@ -34,8 +34,9 @@ and in an injection row, and a row at the per-row limit that holds normal values
 
 Under `--bench`, `verify` SHALL time the 12-bit down kernel as it times the BF16 one (rotated copies of the packed
 rows, plain and PDL-chained rows, and the `hc_mixer` row), and SHALL time the BF16 down kernel of the same shape in
-the same run and report its time and the ratio.
+the same run in the same mode for each of those rows (plain, PDL-chained when the plan without 12-bit storage chains
+it, and the whole mixer with the BF16 down kernel) and report its time and the ratio on that row.
 
 #### Scenario: Bench rows
 - **WHEN** `verify --bench` runs on a plan with packed down linears
-- **THEN** `gemv_hc_down_inject`, its PDL-chained row and `hc_mixer` report the 12-bit kernel's times with bandwidth on its packed bytes, and the BF16 kernel's time from the same run
+- **THEN** `gemv_hc_down_inject`, its PDL-chained row, `hc_mixer` and its PDL-chained row report the 12-bit kernel's times with bandwidth on its packed bytes, and each row also reports the BF16 kernel's (or BF16 mixer's) time in the same mode from the same run and the time ratio

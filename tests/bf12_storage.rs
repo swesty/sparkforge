@@ -94,8 +94,10 @@ const PACKED: [&str; 3] = ["lm_head", "hc_down_inject", "hc_down_final"];
 /// Bytes per token the packed down linears save: 96 injecting mixers of 324 x 10,240 and the final
 /// one of 320 x 10,240, each row 2 x 10,240 bytes as BF16 and 15,360 + 8 packed.
 const DOWN_SAVING: f64 = 643_563_520.0 - 482_924_032.0;
-/// Resident bytes they save: their packed rows, row tables and escape tables against BF16.
-const DOWN_RESIDENT_SAVING: f64 = 96.0 * (6_635_520.0 - (324.0 * 15_360.0 + 8.0 * 325.0 + 4.0 * 6480.0))
+/// Resident bytes they save: their packed rows, row tables and escape tables against BF16. An
+/// injecting mixer loads as two matrices (320 down rows, 4 injection rows), each with its own row
+/// table and closing entry: 321 + 5 = 326 table entries, and 6,400 + 80 escape entries.
+const DOWN_RESIDENT_SAVING: f64 = 96.0 * (6_635_520.0 - (324.0 * 15_360.0 + 8.0 * 326.0 + 4.0 * (6400.0 + 80.0)))
     + (6_553_600.0 - (320.0 * 15_360.0 + 8.0 * 321.0 + 4.0 * 6400.0));
 
 #[test]

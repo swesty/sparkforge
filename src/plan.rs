@@ -1459,9 +1459,15 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
             let small: f64 = hybrid_param_bytes(m, h).iter().map(|(_, b)| b).sum();
             // A tied lm_head is the embedding matrix itself; count it once.
             let lm_resident = if m.tie_embeddings { lm.bytes_one() } else { 0.0 };
-            // A packed head is resident as its three 12-bit buffers, not its BF16 bytes.
+            // A packed head is resident as its three 12-bit buffers, not its BF16 bytes. A packed down
+            // linear is two matrices as loaded (the low-rank down rows and the injection rows), each
+            // with its own three buffers, so its row tables close twice.
+            let down_resident = |l: &Linear| {
+                let lowrank = h.hc.lowrank.min(l.n);
+                [lowrank, l.n - lowrank].iter().filter(|&&n| n > 0).map(|&n| crate::bf12::resident_bytes(n as usize, l.k as usize)).sum::<u64>() as f64
+            };
             let packed_saving = if packed_head { lm.bytes_one() - crate::bf12::resident_bytes(head_n, head_k) as f64 } else { 0.0 }
-                + down_linears().map(|l| (l.bytes_one() - crate::bf12::resident_bytes(l.n as usize, l.k as usize) as f64) * l.per_token as f64).sum::<f64>();
+                + down_linears().map(|l| (l.bytes_one() - down_resident(l)) * l.per_token as f64).sum::<f64>();
             let weights = linear_total - lm_resident - packed_saving + emb + ple_table + mtp_weight_bytes(m, h, &formats) + small;
             let fixed = h.count(LayerKind::LinearAttention) as f64 * (h.gdn.state_bytes() + h.gdn.conv_state_bytes()) as f64;
             let decode: f64 = ops.iter().map(|o| o.bytes_per_token).sum();
