@@ -6,25 +6,25 @@ idle; ask before stopping it. Hand-written probes and data go in sparkforge-prob
 
 ## 1. Toolchain and route data
 
-- [ ] 1.1 Compile one block-scaled `mma.sync kind::mxf4nvf4 m16n8k64` through `runtime`'s NVRTC options on spark-5.
+- [x] 1.1 Compile one block-scaled `mma.sync kind::mxf4nvf4 m16n8k64` through `runtime`'s NVRTC options on spark-5.
   Verify: a `--features cuda` test that compiles and launches it passes on spark-5. If NVRTC refuses with `sm_121a`,
   change the option so it targets the `compute_121a` virtual architecture, add the gpu-runtime delta, and verify the
   existing kernels still compile.
-- [ ] 1.2 Write `export_routes.py` in sparkforge-probes. It converts lab `data/moe-routes` (`fd48d80`) into per-layer
+- [x] 1.2 Write `export_routes.py` in sparkforge-probes. It converts lab `data/moe-routes` (`fd48d80`) into per-layer
   `routes/l<LL>.bin` (u32 tokens, u32 k, i32 ids, f32 weights), stored in LFS, with a README section. Verify: the
   script re-reads the files and reproduces `results.txt`'s experts-touched and busiest-expert medians, and the commit
   is pushed to Gitea.
 
 ## 2. Grouped prefill plan
 
-- [ ] 2.1 Add the grouped W4A4 plan to `src/plan.rs`:
+- [x] 2.1 Add the grouped W4A4 plan to `src/plan.rs`:
   - eligibility, BN = BK = 128 and 8 warps;
   - the BM rule, the stage search with shared-memory bytes, the grid bound, and the down kernel's N-group size G;
   - the notes for weight-only experts, a width that does not tile, and a target too small.
 
   Verify: one `cargo test` per kernel-planning scenario (Flash Next, weight-only, width 704, BM at 16,384 and 4,096,
   the 49,152-byte target, 1,792 M-tiles, G = 1 and G = 5) passes.
-- [ ] 2.2 Show the grouped plan in `sparkforge plan` output. Verify: the output for
+- [x] 2.2 Show the grouped plan in `sparkforge plan` output. Verify: the output for
   `configs/qwen3.8-flash-next-nvfp4.json` names both grouped kernels with BM, stages, shared-memory bytes and G, and
   any test of the plan output is updated.
 

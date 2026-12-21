@@ -421,6 +421,113 @@ pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: O
     fits("composed", (need.0, &need.1), notes).then(|| base(MoePath::Composed, true))
 }
 
+/// Grouped NVFP4 W4A4 prefill of the routed experts (kernel-planning "W4A4 routed experts get a
+/// grouped prefill plan"): `quant_fp4_rows` quantizes each token once, `gemm_moe_gate_up_fp4` runs
+/// every expert's M-tiles in one launch with SiLU and the per-expert requantization fused, and
+/// `gemm_moe_down_fp4` adds each routed row into its token's f32 accumulator, one N group at a time.
+/// Both GEMMs read the decode GEMV's packed experts (`src/repack.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MoePrefillPlan {
+    pub experts: u32,
+    pub topk: u32,
+    pub hidden: u32,
+    /// Expert width I: `gate_up` is 2I x hidden, `down` hidden x I.
+    pub inter: u32,
+    /// Most prompt tokens one launch takes (the chunk T the plan was sized for).
+    pub tokens: u32,
+    pub bm: u32,
+    pub bn: u32,
+    pub bk: u32,
+    pub warps: u32,
+    pub gate_up_stages: u32,
+    pub gate_up_smem: u32,
+    pub down_stages: u32,
+    pub down_smem: u32,
+    /// The grid's M-tile bound: floor(T k / BM) + min(E, T k). Blocks past the route table's tile
+    /// count exit.
+    pub max_tiles: u32,
+    /// The down kernel's N group: 128-column N-tiles every M-tile finishes before the next group.
+    pub down_group: u32,
+}
+
+/// The grouped prefill GEMMs' N and K tile (`MoePrefillPlan`): 128 columns are two packed 64-wide
+/// N-tiles (for `gate_up`, 64 gate and the same 64 up columns), 128 K is 8 packed 16-deep K-tiles.
+pub const MOE_PREFILL_BN: u32 = 128;
+pub const MOE_PREFILL_BK: u32 = 128;
+/// Average routed rows per expert at and above which the grouped GEMMs use 128-row M-tiles.
+pub const MOE_PREFILL_BM128_ROWS: u64 = 256;
+/// Shared-memory row stride of the gathered A rows: BK/2 code bytes plus 16 of pad, so `ldmatrix`
+/// reads of 8 rows hit distinct bank groups.
+pub const MOE_PREFILL_A_ROW: u32 = MOE_PREFILL_BK / 2 + 16;
+/// Shared-memory stride of one packed 512-byte weight tile: K-tile neighbours land 64 bytes apart
+/// in banks.
+pub const MOE_PREFILL_TILE_SMEM: u32 = 544;
+
+/// Bytes of one pipeline stage of a grouped prefill GEMM at `bm` rows: the A rows, their scales
+/// (BK/16 per row), BK/16 x BN/64 packed weight tiles, and the weight scales (BK/16 x BN).
+pub fn moe_prefill_stage_bytes(bm: u32) -> u32 {
+    let (bn, bk) = (MOE_PREFILL_BN, MOE_PREFILL_BK);
+    bm * MOE_PREFILL_A_ROW + bm * (bk / 16) + (bk / 16) * (bn / 64) * MOE_PREFILL_TILE_SMEM + (bk / 16) * bn
+}
+
+/// Shared memory of a grouped prefill GEMM with `stages` stages at `bm` rows: the stages, then the
+/// tile's row tokens and routing weights (8 bytes per row).
+pub fn moe_prefill_smem(bm: u32, stages: u32) -> u32 {
+    stages * moe_prefill_stage_bytes(bm) + bm * 8
+}
+
+/// The grouped W4A4 prefill plan for `tokens`-token chunks, or None with a note in `notes` saying
+/// why: routed experts that are weight-only NVFP4 (no activation scale), a hidden or expert width
+/// that is not whole 128-wide tiles, a target without the `a` architecture (block-scaled `mma`), or
+/// a target whose blocks cannot hold two stages. Models whose routed experts are not NVFP4 get
+/// neither a plan nor a note.
+pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, notes: &mut Vec<String>) -> Option<MoePrefillPlan> {
+    let e = m.moe.as_ref()?;
+    let routed: Vec<&Linear> = ls.iter().filter(|l| is_routed_expert(l)).collect();
+    let fp4 = |l: &&Linear| matches!(l.format, WeightFormat::Nvfp4 | WeightFormat::Nvfp4WeightOnly);
+    if routed.is_empty() || !routed.iter().all(fp4) {
+        return None;
+    }
+    if routed.iter().any(|l| l.format == WeightFormat::Nvfp4WeightOnly) {
+        notes.push("routed experts are weight-only NVFP4 (W4A16) in some layers: they have no activation scale for W4A4 prefill, so no grouped prefill GEMM is planned".into());
+        return None;
+    }
+    let tile = MOE_PREFILL_BN;
+    for (what, width) in [("hidden width", m.hidden), ("expert width", e.expert_intermediate)] {
+        if !width.is_multiple_of(tile) {
+            notes.push(format!("the grouped W4A4 prefill GEMMs need the {what} to be a multiple of {tile}; {width} is not, so they are not planned"));
+            return None;
+        }
+    }
+    if !t.arch.ends_with('a') {
+        notes.push(format!("the grouped W4A4 prefill GEMMs need block-scaled mma.sync, which only the `a` architecture has; {} is not one, so they are not planned", t.arch));
+        return None;
+    }
+    // T k / E >= 256 rows per expert on average, compared without dividing.
+    let (ex, tk) = (u64::from(e.num_experts), u64::from(tokens) * u64::from(e.experts_per_tok));
+    let bm = if tk >= MOE_PREFILL_BM128_ROWS * ex { 128 } else { 64 };
+    let limit = t.smem_per_block_optin;
+    // The most stages of 2, 3 and 4 that fit, and no more than the K loop has blocks.
+    let stages = |kdim: u32| (2..=4u32).rev().filter(|&s| s <= (kdim / MOE_PREFILL_BK).max(2)).find(|&s| moe_prefill_smem(bm, s) <= limit);
+    let (Some(gu), Some(dn)) = (stages(m.hidden), stages(e.expert_intermediate)) else {
+        notes.push(format!("the grouped W4A4 prefill GEMMs need {} B of shared memory per block for 2 stages at BM = {bm}, above the {limit} B per-block limit; they are not planned",
+            moe_prefill_smem(bm, 2)));
+        return None;
+    };
+    let max_tiles = tk / u64::from(bm) + ex.min(tk);
+    // The largest divisor G of the N-tiles whose f32 accumulator slice (T x G x 128 x 4 B) fits half the L2.
+    let n_tiles = m.hidden / tile;
+    let slice = |g: u32| u64::from(tokens) * u64::from(g) * u64::from(tile) * 4;
+    let down_group = (1..=n_tiles).filter(|g| n_tiles.is_multiple_of(*g) && slice(*g) <= t.l2_bytes / 2).max().unwrap_or(1);
+    Some(MoePrefillPlan {
+        experts: e.num_experts, topk: e.experts_per_tok, hidden: m.hidden, inter: e.expert_intermediate, tokens,
+        bm, bn: MOE_PREFILL_BN, bk: MOE_PREFILL_BK, warps: 8,
+        gate_up_stages: gu, gate_up_smem: moe_prefill_smem(bm, gu),
+        down_stages: dn, down_smem: moe_prefill_smem(bm, dn),
+        max_tiles: u32::try_from(max_tiles).ok()?, down_group,
+    })
+}
+
 /// Static shared memory of `moe_combine`: one f32 per warp of its 256 threads.
 pub const MOE_COMBINE_SMEM: u32 = 256 / 32 * 4;
 
@@ -530,6 +637,9 @@ pub struct Plan {
     pub moe_router: Option<MoeRouterPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moe_layer: Option<MoeLayerPlan>,
+    /// Grouped W4A4 prefill of the routed experts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_prefill: Option<MoePrefillPlan>,
     pub norm: NormPlan,
     pub budget: Budget,
     /// Every distinct decode op of a hybrid plan, with shapes and bytes per token.
@@ -1525,6 +1635,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     }
     let moe_router = plan_moe_router(m, &ls, t, &mut notes);
     let moe_layer = plan_moe_layer(m, &ls, &gemv, moe_router.as_ref(), t, &mut notes);
+    let moe_prefill = plan_moe_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
     if gdn.is_some() {
         // The conv1d runs in the epilogue of the fused input projection, and the gated RMSNorm at
@@ -1605,6 +1716,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         gdn,
         moe_router,
         moe_layer,
+        moe_prefill,
         norm: plan_norm(m.hidden, t),
         budget: Budget {
             weight_gib: weight_bytes / (1u64 << 30) as f64,

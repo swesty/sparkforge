@@ -32,6 +32,18 @@ pub fn cuda_env(ctx: &CudaContext) -> crate::results::Env {
     env
 }
 
+/// Compile CUDA source to PTX with the options every generated module uses: NVRTC for `sm_121a`
+/// (the `a` target, which the block-scaled FP4 `mma.sync` needs), C++17 and fast math.
+pub fn compile(src: &str, cuda_include: &str) -> Result<cudarc::nvrtc::Ptx> {
+    let opts = CompileOptions {
+        arch: Some("sm_121a"),
+        include_paths: vec![cuda_include.to_string()],
+        options: vec!["--std=c++17".into(), "--use_fast_math".into()],
+        ..Default::default()
+    };
+    compile_ptx_with_opts(src, opts).context("NVRTC compile")
+}
+
 pub struct Engine {
     /// SHA-256 of the source this engine compiled (`codegen::source_digest`): its functions are
     /// that source's, whatever their names. Private, like `funcs`, so neither can be swapped.
@@ -49,13 +61,7 @@ impl Engine {
         let (maj, min) = ctx.compute_capability()?;
         anyhow::ensure!((maj, min) == (12, 1), "expected GB10 (cc 12.1), found {maj}.{min}");
         let src = &g.files.iter().find(|(n, _)| n == "model.cu").context("model.cu missing")?.1;
-        let opts = CompileOptions {
-            arch: Some("sm_121a"),
-            include_paths: vec![cuda_include.to_string()],
-            options: vec!["--std=c++17".into(), "--use_fast_math".into()],
-            ..Default::default()
-        };
-        let ptx = compile_ptx_with_opts(src, opts).context("NVRTC compile")?;
+        let ptx = compile(src, cuda_include)?;
         let module = ctx.load_module(ptx)?;
         let mut funcs = HashMap::new();
         for k in g.kernels.iter().filter(|k| k.status == "generated") {

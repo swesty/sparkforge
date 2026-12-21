@@ -676,6 +676,16 @@ fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan
     Ok((plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx }, c.bf16_storage.into())?, allowed))
 }
 
+/// The grouped W4A4 prefill plan's lines of `sparkforge plan` (none without one).
+fn print_moe_prefill(p: &plan::Plan) {
+    let Some(g) = &p.moe_prefill else { return };
+    println!("\nGrouped W4A4 prefill of the routed experts (mma.sync kind::mxf4nvf4, chunks of up to {} tokens, smem <= {} B):", g.tokens, p.target.smem_per_block_optin);
+    println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6}  M-tiles <= {}", "gemm_moe_gate_up_fp4",
+        2 * g.inter, g.hidden, g.bm, g.bn, g.bk, g.gate_up_stages, g.warps, g.gate_up_smem, g.max_tiles);
+    println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6}  M-tiles <= {}  N group G={} ({} of {} N-tiles)", "gemm_moe_down_fp4",
+        g.hidden, g.inter, g.bm, g.bn, g.bk, g.down_stages, g.warps, g.down_smem, g.max_tiles, g.down_group, g.down_group, g.hidden / g.bn);
+}
+
 fn print_plan(p: &plan::Plan) {
     let m = &p.model;
     println!("== {} on {} ({}) ==", m.arch, p.target.name, p.target.arch);
@@ -696,6 +706,7 @@ fn print_plan(p: &plan::Plan) {
         }
         println!("\nContext-free bytes per token by group:");
         for (g, bytes) in plan::bytes_by_group(p) { println!("  {:<18} {:>9.1} MB", g, bytes / 1e6); }
+        print_moe_prefill(p);
         for n in &p.notes { println!("note: {n}"); }
         return;
     }
@@ -708,6 +719,7 @@ fn print_plan(p: &plan::Plan) {
         }
     }
     println!("\nPrefill GEMM tiles (mma.sync, smem <= {} B):", p.target.smem_per_block_optin);
+    print_moe_prefill(p);
     for t in &p.gemm { println!("  {:<16} M={:<5} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} (64x{}) smem {:>6} ctas/SM {} wave_eff {:.2} L2 group {}", t.linear, t.m, t.n, t.k, t.bm, t.bn, t.bk, t.stages, t.warps, t.warp_n, t.smem_bytes, t.ctas_per_sm, t.wave_efficiency, t.group_n); }
     let a = &p.attn;
     println!("\nDecode attention: grid {}x{} (kv_heads x splits), {} warps, smem {} B, GQA group {}", a.grid[0], a.grid[1], a.warps, a.smem_bytes, a.group);
