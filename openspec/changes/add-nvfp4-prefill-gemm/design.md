@@ -208,8 +208,11 @@ runs on the device.
     × 5,120, plus 8 tokens × 10 experts × 1,280 × 2,560).
   - `down` starts from the kernel's own intermediate bytes, so a column costs 640 multiply-adds per routed row.
   - The quantizer is checked bitwise, everywhere.
-- **Why the `gate_up` tolerance is half a code step:** an f64 value near an E2M1 rounding boundary can round the other
-  way from the kernel's f32 value. Comparing codes would then fail without a bug.
+- **Why the `gate_up` check compares values, not codes:** an f64 value near an E2M1 rounding boundary can round the
+  other way from the kernel's f32 value. Comparing codes would then fail without a bug. Each value is compared with the
+  range that rounds to its stored code (halfway to each neighbour, so asymmetric at 2 and 4: PR #155 review cycle 2
+  replaced a symmetric half step that let 3.25 pass as 4), and a value just across a boundary is a tiny excess under
+  the scaled tolerance.
 - **Two refinements from the first GB10 run** (spark-5, 2026-12-21):
   - The quantizer saturates (D9). The random experts' smallest `down` `input_scale` puts a few blocks past 6 × 448
     (1 to 6 values per chunk), where the f64 value was up to 2× the stored bound. In a block whose scale byte is 448,

@@ -96,7 +96,11 @@ The grouped kernels SHALL read expert weights and scales from the decode GEMV's 
 
 ### Requirement: A route table is validated before it reaches the device
 
-A route table SHALL reach the device only through a constructor that validates it: every row's token below T, a finite routing weight per row, `slot_row` a permutation of the rows whose slot (t, s) is a row of token t, and M-tiles of 1 to BM rows of an expert below E covering the rows in order.
+A route table SHALL reach the device only through a constructor that validates it: every row's token below T, a finite routing weight per row, `slot_row` a permutation of the rows whose slot (t, s) is a row of token t, M-tiles of 1 to BM rows of an expert below E covering the rows in order, and each token's k slots in k distinct experts.
+
+#### Scenario: Repeated expert in a token
+- **WHEN** a route file gives one token expert 0 in all ten slots
+- **THEN** the table is refused naming the token and two of the slots, before `verify --bench` allocates anything
 
 #### Scenario: Route table index out of range
 - **WHEN** a valid table's first row is given token T
@@ -112,21 +116,24 @@ The host call SHALL fail before launching unless the engine's compiled source ho
 
 ### Requirement: Grouped prefill launches go through a checked host call
 
-A host call SHALL launch the grouped kernels for T tokens with the planned grid bound. It SHALL fail before launching when:
-- T exceeds the planned tokens;
+A host call SHALL launch the grouped kernels for T tokens with the planned grid bound, on a checked layer. It SHALL fail before launching when:
+- the layer was checked for another expert count or width than the plan's;
+- T exceeds the planned tokens, or its M-tiles exceed CUDA's grid height;
 - a buffer is shorter than T and the plan need, or misaligned for its copies;
-- the route table was built for another T, k or BM;
-- the layer has any scale byte that is not normal E4M3;
-- the layer's gate and up `input_scale` values are not one finite, positive value across its experts, or any `down` `input_scale` is not finite and positive.
-
-#### Scenario: Gate and up input scales differ across experts
-- **WHEN** expert 0's gate and up input scales are 0.001 and expert 1's are 0.01
-- **THEN** the launch fails naming expert 1 and both values
-
-#### Scenario: Layer with a subnormal scale
-- **WHEN** a layer's routed-expert scales include one subnormal byte
-- **THEN** the launch fails naming the layer and the count, and nothing is launched
+- the route table was built for another T, k or BM.
 
 #### Scenario: Chunk larger than planned
 - **WHEN** a 16,385-token chunk is launched on a plan for 16,384 tokens
 - **THEN** the launch fails naming both lengths
+
+### Requirement: A grouped launch takes a layer's buffers only as a checked layer
+
+A launch SHALL take a layer's six expert buffers only as a checked layer, whose one constructor reads the buffers' scales back once and fails, naming the layer, unless: each buffer is exactly one layer's size and aligned; every `gate_up.scale` and `down.scale` byte is a normal E4M3 scale; every gate and up `input_scale` is one finite, positive value and every `down` one finite and positive; every `weight_scale_2` is finite and positive. No separately built record SHALL stand in for these facts.
+
+#### Scenario: Gate and up input scales differ across experts
+- **WHEN** expert 0's gate and up input scales are 0.001 and expert 1's are 0.01
+- **THEN** the layer check fails naming expert 1 and both values, whatever another layer's check found
+
+#### Scenario: Layer with a subnormal scale
+- **WHEN** a layer's routed-expert scales include one subnormal byte
+- **THEN** the layer check fails naming the layer and the count, and nothing is launched

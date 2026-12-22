@@ -1002,12 +1002,6 @@ fn main() -> Result<()> {
                 for (group, n) in &w.nonnormal_scales {
                     println!("  {group:<28} {n}");
                 }
-                // The grouped kernels quantize each token at one gate/up input scale per layer.
-                for (group, s) in &w.layer_scales {
-                    if let Err(e) = &s.input_scale {
-                        println!("  {group}: the grouped prefill GEMMs refuse it: {e}");
-                    }
-                }
             }
             if mode == load_plan::PleMode::Disk {
                 let mut reader = load_plan::PleReader::new(gather_queue_depth)?;

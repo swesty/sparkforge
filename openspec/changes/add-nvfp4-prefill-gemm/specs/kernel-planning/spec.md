@@ -48,6 +48,14 @@ The grouped plan SHALL bound the M-tiles of a chunk of T tokens as floor(T x k /
 - **WHEN** the grid is sized for 16,384 tokens at BM = 128
 - **THEN** it allows 1,280 + 512 = 1,792 M-tiles
 
+### Requirement: The grouped plan's M-tile bound fits CUDA's grid height
+
+The M-tile bound is the grouped GEMMs' grid height, so a chunk whose bound exceeds 65,535 SHALL get no grouped plan and a note naming the bound.
+
+#### Scenario: Largest Flash Next chunk
+- **WHEN** Flash Next is planned for 832,307 and for 832,308 tokens
+- **THEN** the first plan's bound is 65,535, and the second gets no grouped plan and a note naming 65,536 M-tiles
+
 ### Requirement: The down kernel's N groups keep the accumulator slice in L2
 
 The grouped `down` plan SHALL group G of the hidden width's 128-column N-tiles, where G is the largest divisor of hidden / 128 for which the BF16 accumulator slice, T x G x 128 x 2 bytes, is at most half the target's L2, and at least 1. Every M-tile SHALL run for one group before any M-tile starts the next group.

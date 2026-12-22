@@ -32,7 +32,7 @@ The grouped checks SHALL use random expert weights whose `down` `input_scale` va
 
 On each replayed chunk, `verify` SHALL check:
 - `quant_fp4_rows` bitwise against the host quantizer;
-- the `gate_up` intermediate, dequantized, against the f64 SiLU(gate) x up within half a code step at its block's scale plus the scaled tolerance;
+- the `gate_up` intermediate, dequantized, against the f64 SiLU(gate) x up within the range that rounds to its stored code at its block's scale, plus the scaled tolerance;
 - the `down` accumulator against an f64 reference that starts from the kernel's own intermediate bytes, within the scaled tolerance.
 
 Each check SHALL cover sampled tokens across all columns and every row of sampled columns.
@@ -59,7 +59,11 @@ In a `gate_up` block whose scale saturated at 448, the check SHALL compare a ref
 
 #### Scenario: A scale two codes below the reference at an exponent boundary
 - **WHEN** a block of [12, 0, ...] at `input_scale` 1 (reference scale 2.0) is stored with scale 1.75 and code 6
-- **THEN** the check fails, though 1.75 is within 1/8 of 2.0 and 10.5 is within half a code step of 12; scale 1.875 passes
+- **THEN** the check fails, though 1.75 is within 1/8 of 2.0; scale 1.875 passes
+
+#### Scenario: A value rounded up across the narrow side of its code's range
+- **WHEN** a block of [6, 3.25, 0, ...] at scale 1 stores 4 for 3.25
+- **THEN** the check fails: 4's range starts at 3.5, though 3.25 is within 4's wider half gap of 1
 
 ### Requirement: The two combine modes agree, and the ordered one repeats exactly
 

@@ -49,7 +49,6 @@ pub(super) struct Inputs<'a> {
     pub routes: &'a mp::LayerRoutes,
     pub syn: &'a Synthetic,
     pub packed: &'a [Vec<u8>; 4],
-    pub scales: mp::LayerScales,
 }
 
 impl Ctx<'_> {
@@ -74,8 +73,9 @@ impl Ctx<'_> {
         let (h, i) = (gp.hidden as usize, gp.inter as usize);
         let sample = self.rng.bf16(64 * h);
         let syn = Synthetic::generate(gp.experts as usize, h, i, &sample, self.o.seed)?;
-        let (packed, nonnormal) = syn.packed()?;
-        let inputs = Inputs { routes: &routes, syn: &syn, packed: &packed, scales: mp::LayerScales::new(nonnormal, &syn.input_scale) };
+        // The launch's layer check counts non-normal scale bytes itself.
+        let (packed, _) = syn.packed()?;
+        let inputs = Inputs { routes: &routes, syn: &syn, packed: &packed };
         let mut sizes = CHUNKS.to_vec();
         if !sizes.contains(&gp.tokens) {
             sizes.insert(0, gp.tokens);
@@ -133,10 +133,10 @@ impl Ctx<'_> {
         let mut d_q = s.alloc_zeros::<u8>(tu * qh)?;
         let mut d_inter = s.alloc_zeros::<u8>(r * qi)?;
         let mut d_acc = s.memcpy_stod(&preset)?;
-        let layer = format!("random experts on layer {ROUTE_LAYER}'s routes");
+        let layer = mp::GroupedLayer::read_back(&s, gp, &format!("random experts on layer {ROUTE_LAYER}'s routes"), &w)?;
         let run = |mode: Combine, acc: &mut CudaSlice<u16>, rows: Option<&mut CudaSlice<f32>>, q: &mut CudaSlice<u8>, inter: &mut CudaSlice<u8>| -> Result<()> {
             let mut a = mp::Activations { x: &d_x, q, inter, acc, down_rows: rows };
-            mp::launch(e, gp, &layer, &inp.scales, t, &w, &d_routes, &mut a, mode)?;
+            mp::launch(e, gp, &layer, t, &d_routes, &mut a, mode)?;
             s.synchronize()?;
             Ok(())
         };
@@ -156,6 +156,7 @@ impl Ctx<'_> {
         run(Combine::Ordered, &mut d_acc, Some(&mut d_rows), &mut d_q, &mut d_inter)?;
         let acc_repeat = s.memcpy_dtov(&d_acc)?;
         drop(d_rows);
+        drop(layer);
         let bench = if self.o.bench { Some(self.moe_prefill_bench(e, gp, inp, &table, &w, &d_routes, &d_x, &mut d_q, &mut d_inter, &mut d_acc)?) } else { None };
         drop((d_guw, d_gus, d_dnw, d_dns));
 
@@ -166,7 +167,7 @@ impl Ctx<'_> {
         self.push("quant_fp4_rows", format!("{label}: {bad} bytes differ"), err_quant, None, 0.0);
 
         // gate_up: sampled tokens' every column, and every row at sampled columns, within half a
-        // code step of the f64 SiLU(gate) x up at the row's block scale, plus the scaled tolerance.
+        // the values that round to each stored code (`code_bounds`) of the f64 SiLU(gate) x up at the row's block scale, plus the scaled tolerance.
         let bank = syn.bank();
         let tokens = distinct(&mut self.rng, tu, SAMPLED_TOKENS);
         let ncols = if tu <= 4096 { 16 } else { 4 };
@@ -262,6 +263,12 @@ impl Ctx<'_> {
         let touched = table.touched();
         let copies = mp::bench_stage_copies(touched, gp.hidden, gp.inter, self.p.target.l2_bytes);
         let [guw, gus, dnw, dns] = inp.packed;
+        // The copies are whole expert tables: refuse before copying more than the GPU has free
+        // (codex-review fp:c2c1da6e832b on #155).
+        let need = (copies as u64 - 1) * [guw, gus, dnw, dns].iter().map(|b| b.len() as u64).sum::<u64>();
+        let (free, _) = cudarc::driver::result::mem_get_info()?;
+        ensure!(need <= free as u64 / 2, "the bench's {} extra expert-table copies for {touched} touched experts need {:.1} GB, over half the {:.1} GB free",
+            copies - 1, need as f64 / 1e9, free as f64 / 1e9);
         let extra: Vec<[CudaSlice<u8>; 4]> = (1..copies).map(|_| Ok([s.memcpy_stod(guw)?, s.memcpy_stod(gus)?, s.memcpy_stod(dnw)?, s.memcpy_stod(dns)?]))
             .collect::<Result<_>>()?;
         let mut ws = vec![mp::LayerExperts { gate_up_weight: w.gate_up_weight, gate_up_scale: w.gate_up_scale, down_weight: w.down_weight,
@@ -270,11 +277,12 @@ impl Ctx<'_> {
             weight_scale_2: w.weight_scale_2, input_scale: w.input_scale }));
         // Whole rotations, at least 10 launches.
         let iters = (10usize.div_ceil(copies) * copies) as u32;
-        let layer = format!("random experts on layer {ROUTE_LAYER}'s routes");
+        let name = format!("random experts on layer {ROUTE_LAYER}'s routes");
+        let layers: Vec<mp::GroupedLayer<CudaSlice<u8>>> = ws.iter().map(|w| mp::GroupedLayer::read_back(&s, gp, &name, w)).collect::<Result<_>>()?;
         let mut a = mp::Activations { x, q, inter, acc, down_rows: None };
         let mut time = |stage: fn(&mut mp::Grouped) -> Result<()>| -> Result<f64> {
             super::time_us(&s, iters, |i| {
-                let mut g = mp::Grouped::bind(e, gp, &layer, &inp.scales, gp.tokens, &ws[i as usize % copies], routes, &mut a, Combine::Atomic)?;
+                let mut g = mp::Grouped::bind(e, gp, &layers[i as usize % copies], gp.tokens, routes, &mut a, Combine::Atomic)?;
                 stage(&mut g)
             })
         };

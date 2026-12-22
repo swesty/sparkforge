@@ -175,9 +175,6 @@ pub struct HybridWeights {
     /// Per routed-expert group (`layers.<l>.mlp.experts`), its scale bytes that are zero or
     /// subnormal E4M3 (`load_plan::Bf12Pass::nonnormal_scales`).
     pub nonnormal_scales: std::collections::BTreeMap<String, u64>,
-    /// Per routed-expert group, what a grouped prefill launch checks of its scales
-    /// (`load_plan::Bf12Pass::layer_scales`).
-    pub layer_scales: std::collections::BTreeMap<String, crate::moe_prefill::LayerScales>,
 }
 
 /// Copies every buffer of `plan` into GPU memory, then reads samples back and compares them with
@@ -196,7 +193,7 @@ pub fn load_hybrid(stream: &Arc<CudaStream>, ck: &Checkpoint, plan: &crate::load
     let t1 = Instant::now();
     let verified = crate::load_plan::verify(&mut gpu, ck, plan, &buffers)?;
     Ok(HybridWeights { buffers, load_secs, mem_available_before, mem_available_after, verified, verify_secs: t1.elapsed().as_secs_f64(),
-        nonnormal_scales: pass.nonnormal_scales(), layer_scales: pass.layer_scales() })
+        nonnormal_scales: pass.nonnormal_scales() })
 }
 
 /// One timed run of reading PLE rows from the checkpoint into pinned memory and copying them to

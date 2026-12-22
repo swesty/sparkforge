@@ -447,34 +447,68 @@ fn without_a_grouped_plan_no_grouped_kernel_is_listed() {
 
 // ---- 5.4: the checked launch, on the host (no GPU, nothing launched) ----
 
-use sparkforge::moe_prefill::{check_launch, needs, Bound, Combine, LayerScales, RouteShape};
+use sparkforge::moe_prefill::{check_launch, needs, Bound, Combine, GroupedLayer, RouteShape, LAYER_ARGS};
 
 const LAYER: &str = "layers.7.mlp.experts";
 
-/// Every buffer `needs` lists, at its size, 256-byte aligned like a cudaMalloc.
+/// A stand-in for one of a layer's six device buffers: its size and address, and what reading it
+/// back returns (`data`, or `bytes` copies of a normal S0E5M3 scale byte).
+#[derive(Clone)]
+struct Fake {
+    bytes: usize,
+    addr: u64,
+    data: Option<Vec<u8>>,
+}
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// One layer's six buffers at their sizes, 256-byte aligned like a cudaMalloc, with normal scale
+/// bytes, unit `weight_scale_2` and gate/up `input_scale` 1.
+fn fakes(p: &MoePrefillPlan) -> Vec<Fake> {
+    let n = needs(p, 1, Combine::Atomic);
+    LAYER_ARGS.iter().enumerate().map(|(i, arg)| {
+        let bytes = n.iter().find(|n| n.arg == *arg).unwrap().bytes;
+        let data = matches!(*arg, "weight_scale_2" | "input_scale").then(|| f32_bytes(&vec![1.0; bytes / 4]));
+        Fake { bytes, addr: 0x7e00_0000_0000 + (i as u64) * (1 << 36), data }
+    }).collect()
+}
+
+fn layer<'a>(p: &MoePrefillPlan, f: &'a [Fake]) -> anyhow::Result<GroupedLayer<'a, Fake>> {
+    GroupedLayer::check(p, LAYER, std::array::from_fn(|i| &f[i]), |b| (b.bytes, b.addr),
+        |b| Ok(b.data.clone().unwrap_or_else(|| vec![0x78; b.bytes])))
+}
+
+fn layer_refusal(p: &MoePrefillPlan, f: &[Fake]) -> String {
+    format!("{:#}", layer(p, f).err().expect("the layer is refused"))
+}
+
+/// Every non-layer buffer `needs` lists, at its size, 256-byte aligned like a cudaMalloc.
 fn bind_all(p: &MoePrefillPlan, tokens: u32, mode: Combine) -> Vec<Bound> {
-    needs(p, tokens, mode).into_iter().enumerate().map(|(i, n)| Bound { arg: n.arg, bytes: n.bytes, addr: 0x7f00_0000_0000 + (i as u64) * (1 << 36) }).collect()
+    needs(p, tokens, mode).into_iter().filter(|n| !LAYER_ARGS.contains(&n.arg)).enumerate()
+        .map(|(i, n)| Bound { arg: n.arg, bytes: n.bytes, addr: 0x7f00_0000_0000 + (i as u64) * (1 << 36) }).collect()
 }
 
 fn shape(p: &MoePrefillPlan, tokens: u32) -> RouteShape {
     RouteShape { tokens, k: p.topk, bm: p.bm, experts: p.experts }
 }
 
-/// A layer whose scales the loader found fine but for `nonnormal` non-normal bytes.
-fn scales(nonnormal: u64) -> LayerScales {
-    LayerScales { nonnormal, input_scale: Ok(1.0) }
-}
-
-fn refusal(p: &MoePrefillPlan, nonnormal: u64, tokens: u32, routes: RouteShape, mode: Combine, b: &[Bound]) -> String {
-    format!("{:#}", check_launch(p, LAYER, &scales(nonnormal), tokens, routes, mode, b).expect_err("the launch is refused"))
+fn refusal(p: &MoePrefillPlan, tokens: u32, routes: RouteShape, mode: Combine, b: &[Bound]) -> String {
+    let f = fakes(p);
+    let l = layer(p, &f).unwrap();
+    format!("{:#}", check_launch(p, &l, tokens, routes, mode, b).expect_err("the launch is refused"))
 }
 
 #[test]
 fn a_well_bound_launch_passes_in_both_modes_and_at_a_shorter_chunk() {
     let p = grouped(16_384);
+    let f = fakes(&p);
+    let l = layer(&p, &f).unwrap();
+    assert_eq!((l.name(), l.input_scale()), (LAYER, 1.0));
     for mode in [Combine::Atomic, Combine::Ordered] {
         for t in [16_384, 4_096, 1] {
-            check_launch(&p, LAYER, &scales(0), t, shape(&p, t), mode, &bind_all(&p, t, mode)).unwrap();
+            check_launch(&p, &l, t, shape(&p, t), mode, &bind_all(&p, t, mode)).unwrap();
         }
     }
     // The weight buffers are one layer's, whatever T: gate_up 512 x 1,280 x 2,560 / 2 bytes.
@@ -488,17 +522,23 @@ fn a_well_bound_launch_passes_in_both_modes_and_at_a_shorter_chunk() {
 #[test]
 fn a_chunk_over_the_plan_is_refused_naming_both_lengths() {
     let p = grouped(16_384);
-    let e = refusal(&p, 0, 16_385, shape(&p, 16_385), Combine::Atomic, &bind_all(&p, 16_385, Combine::Atomic));
+    let e = refusal(&p, 16_385, shape(&p, 16_385), Combine::Atomic, &bind_all(&p, 16_385, Combine::Atomic));
     assert!(e.contains("16385-token chunk") && e.contains("16384-token grouped plan") && e.contains(LAYER), "{e}");
-    let e = refusal(&p, 0, 0, shape(&p, 0), Combine::Atomic, &bind_all(&p, 0, Combine::Atomic));
+    let e = refusal(&p, 0, shape(&p, 0), Combine::Atomic, &bind_all(&p, 0, Combine::Atomic));
     assert!(e.contains("at least one token"), "{e}");
 }
 
 #[test]
 fn a_layer_with_a_non_normal_scale_is_refused_naming_the_layer_and_count() {
     let p = grouped(4096);
-    let e = refusal(&p, 1, 4096, shape(&p, 4096), Combine::Atomic, &bind_all(&p, 4096, Combine::Atomic));
-    assert!(e.contains(LAYER) && e.contains("1 routed-expert scale bytes are zero or subnormal"), "{e}");
+    for (i, what) in [(1, "gate_up.scale"), (3, "down.scale")] {
+        let mut f = fakes(&p);
+        let mut d = vec![0x78u8; f[i].bytes];
+        d[100] = 0x33; // the S0E5M3 byte of a subnormal E4M3 scale
+        f[i].data = Some(d);
+        let e = layer_refusal(&p, &f);
+        assert!(e.contains(LAYER) && e.contains(&format!("1 {what} bytes are zero or subnormal")), "{e}");
+    }
 }
 
 #[test]
@@ -508,7 +548,7 @@ fn a_table_built_for_another_t_k_or_bm_is_refused() {
     let good = shape(&p, 8192);
     for (what, s) in [("T", RouteShape { tokens: 8191, ..good }), ("k", RouteShape { k: 8, ..good }), ("BM", RouteShape { bm: 64, ..good }),
                       ("experts", RouteShape { experts: 256, ..good })] {
-        let e = refusal(&p, 0, 8192, s, Combine::Atomic, &b);
+        let e = refusal(&p, 8192, s, Combine::Atomic, &b);
         assert!(e.contains("the route table was built for") && e.contains("this launch is 8192 tokens, k = 10, BM = 128, 512 experts"), "{what}: {e}");
     }
 }
@@ -520,22 +560,32 @@ fn a_short_missing_wrong_sized_or_misaligned_buffer_is_refused() {
     let set = |arg: &str, f: &dyn Fn(&mut Bound)| {
         let mut b = bind_all(&p, t, mode);
         f(b.iter_mut().find(|b| b.arg == arg).unwrap());
-        refusal(&p, 0, t, shape(&p, t), mode, &b)
+        refusal(&p, t, shape(&p, t), mode, &b)
     };
     // 163,840 sorted rows of 368 bytes.
     let e = set("inter", &|b| b.bytes -= 1);
     assert!(e.contains("inter holds 60293119 B, short of the 60293120 B 16384 tokens need"), "{e}");
-    // `down` given gate_up's buffer: twice the bytes, so only an exact size catches it.
-    let e = set("down.weight", &|b| b.bytes *= 2);
-    assert!(e.contains("down.weight holds 838860800 B; one layer's is 419430400 B"), "{e}");
     let e = set("x", &|b| b.addr += 8);
     assert!(e.contains("x at 0x") && e.contains("is not 16-byte aligned"), "{e}");
     let e = set("tiles", &|b| b.bytes = 16 * 1791);
     assert!(e.contains("tiles holds 28656 B, short of the 28672 B"), "{e}");
     // Ordered mode without its sorted-row buffer.
     let b: Vec<Bound> = bind_all(&p, t, mode).into_iter().filter(|b| b.arg != "down_rows").collect();
-    let e = refusal(&p, 0, t, shape(&p, t), mode, &b);
+    let e = refusal(&p, t, shape(&p, t), mode, &b);
     assert!(e.contains("no down_rows buffer is bound"), "{e}");
+    // `down` given gate_up's buffer: twice the bytes, so only the layer's exact size catches it;
+    // and a misaligned scale buffer.
+    let mut f = fakes(&p);
+    f[2] = f[0].clone();
+    assert!(layer_refusal(&p, &f).contains("down.weight holds 838860800 B; one layer's is 419430400 B"));
+    let mut f = fakes(&p);
+    f[5].addr += 2;
+    assert!(layer_refusal(&p, &f).contains("input_scale at 0x") );
+    // An extra `down.weight` in `bound` does not stand in for the layer's own.
+    let mut b = bind_all(&p, t, mode);
+    b.insert(0, Bound { arg: "down.weight", bytes: 1, addr: 3 });
+    let f = fakes(&p);
+    check_launch(&p, &layer(&p, &f).unwrap(), t, shape(&p, t), mode, &b).unwrap();
 }
 
 // ---- 6.1: route files and chunks ----
@@ -594,7 +644,7 @@ fn a_short_long_or_out_of_range_route_file_names_the_file_and_first_bad_token() 
 
 // ---- 6.2: the random inputs and the intermediate comparison ----
 
-use sparkforge::moe_prefill::{half_step, intermediate_excess, Synthetic, DOWN_SCALE_SPREAD};
+use sparkforge::moe_prefill::{code_bounds, intermediate_excess, Synthetic, DOWN_SCALE_SPREAD};
 
 fn small_synthetic() -> (Synthetic, Vec<u16>) {
     let (h, i) = (256, 128);
@@ -641,7 +691,8 @@ fn a_host_quantized_intermediate_is_within_half_a_step_and_a_wrong_scale_is_not(
     assert_ne!(other, isd);
     let amax = r.iter().fold(0f64, |a, &v| a.max(v.abs()));
     assert!(intermediate_excess(&stored, i, other, &cols, &r) / amax > 1.0 / 64.0);
-    assert_eq!((half_step(0x3), half_step(0x4), half_step(0x5), half_step(0x6), half_step(0xf)), (0.25, 0.5, 0.5, 1.0, 1.0));
+    assert_eq!((code_bounds(0x0), code_bounds(0x3), code_bounds(0x4), code_bounds(0x6)), ((-0.25, 0.25), (1.25, 1.75), (1.75, 2.5), (3.5, 5.0)));
+    assert_eq!((code_bounds(0x7), code_bounds(0xe), code_bounds(0x8)), ((5.0, f64::INFINITY), (-5.0, -3.5), (-0.25, 0.25)));
 }
 
 #[test]
@@ -703,7 +754,7 @@ fn the_bench_floor_flops_and_copies_follow_the_routed_rows_and_touched_experts()
     assert_eq!(bench_copies(10 * 2_764_800, l2), 3);
     assert_eq!(MEASURED_DRAM_GBS, 262.6);
     // Touched experts come from the table's tiles, once per expert however many tiles it has.
-    let t = RouteTable::build(&[3, 3, 3, 5], &[1.0; 4], 2, 2, 8, 2).unwrap();
+    let t = RouteTable::build(&[3, 3, 3, 5], &[1.0; 4], 4, 1, 8, 2).unwrap();
     assert_eq!((t.tiles.len(), t.touched()), (3, 2));
 }
 
@@ -771,10 +822,14 @@ fn a_layer_whose_experts_have_different_gate_or_up_input_scales_is_refused() {
     assert_eq!(layer_input_scale(&v).unwrap(), 0.001);
     v[5] = 0.0;
     assert!(format!("{:#}", layer_input_scale(&v).unwrap_err()).contains("expert 1 down input_scale is 0, not finite and positive"));
-    // The launch refuses the layer, naming it and the mismatch.
+    // A layer whose buffers hold those scales is refused, naming it and the mismatch.
     let p = grouped(4096);
-    let mixed = LayerScales::new(0, &[0.001, 0.001, 0.5, 0.01, 0.01, 0.7]);
-    let e = format!("{:#}", check_launch(&p, LAYER, &mixed, 4096, shape(&p, 4096), Combine::Atomic, &bind_all(&p, 4096, Combine::Atomic)).unwrap_err());
+    let mut f = fakes(&p);
+    let mut is = vec![0.001f32; 512 * 3];
+    is[3] = 0.01;
+    is[4] = 0.01;
+    f[5].data = Some(f32_bytes(&is));
+    let e = layer_refusal(&p, &f);
     assert!(e.contains(LAYER) && e.contains("one gate/up scale per layer"), "{e}");
 }
 
@@ -849,4 +904,84 @@ fn a_route_header_whose_length_overflows_is_an_error_not_a_panic() {
     b.extend((1u32 << 30).to_le_bytes());
     let e = format!("{:#}", parse_routes(&b, 512).unwrap_err());
     assert!(e.contains("2147483648 tokens of 1073741824") && (e.contains("address range") || e.contains("short of")), "{e}");
+}
+
+// ---- PR #155 review cycle 2 ----
+
+#[test]
+fn a_token_with_a_repeated_expert_is_refused_before_any_bench_allocation() {
+    // The review's case: one token, ten slots, expert 0 in each.
+    let e = format!("{:#}", RouteTable::build(&[0; 10], &[0.1; 10], 1, 10, 512, 64).unwrap_err());
+    assert!(e.contains("token 0: expert id 0 is in slots 0 and 1; top-k picks distinct experts"), "{e}");
+    // Ten distinct experts are fine, and validate passes them.
+    let ids: Vec<i32> = (0..10).collect();
+    RouteTable::build(&ids, &[0.1; 10], 1, 10, 512, 64).unwrap().validate().unwrap();
+    // A table edited after build so one token's two slots land in one expert's tile fails validate.
+    let mut t = small_table();
+    t.tiles = vec![[0, 0, 2], [0, 2, 2], [2, 4, 2]];
+    let e = format!("{:#}", t.validate().unwrap_err());
+    assert!(e.contains("top-k picks distinct experts"), "{e}");
+}
+
+#[test]
+fn a_code_rounded_up_across_the_narrow_side_of_its_range_fails() {
+    // The review's case: [6, 3.25, 0, ...] at scale 1 stores 6 and 3 (code 5); storing 4 (code 6)
+    // for 3.25 is wrong, since 4's range starts at 3.5, though 3.25 is within 4's wider half gap of 1.
+    let i = 16;
+    let cols: Vec<usize> = (0..i).collect();
+    let mut refs = vec![0.0f64; i];
+    refs[0] = 6.0;
+    refs[1] = 3.25;
+    let good = quantize_rows_f32(&refs.iter().map(|&v| v as f32).collect::<Vec<_>>(), i, 1.0);
+    let (codes, scales) = unpermute_rows(&good, i);
+    assert_eq!((codes[0], scales[0]), (0x57, 0x38));
+    assert_eq!(intermediate_excess(&good, i, 1.0, &cols, &refs), 0.0);
+    let mut bad = good.clone();
+    bad[0] = 0x67;
+    let excess = intermediate_excess(&bad, i, 1.0, &cols, &refs);
+    assert_eq!(excess, 0.25);
+    assert!(excess / 6.0 > 1.0 / 64.0);
+}
+
+#[test]
+fn the_grouped_plan_stops_at_cudas_grid_height() {
+    // BM 128, 512 experts, k = 10: floor(10 T / 128) + 512 M-tiles. 832,307 tokens is 65,535;
+    // one more is 65,536.
+    let last = grouped(832_307);
+    assert_eq!((last.bm, last.max_tiles), (128, 65_535));
+    let p = plan_at(&raw(), 832_308, &GB10);
+    assert!(p.moe_prefill.is_none());
+    assert!(note_with(&p, "needs 65536 M-tiles, over CUDA's grid height of 65535").is_some(), "{:#?}", p.notes);
+    // The review's 1,048,576-token chunk is refused the same way.
+    assert!(plan_at(&raw(), 1 << 20, &GB10).moe_prefill.is_none());
+}
+
+#[test]
+fn a_layer_checked_once_cannot_vouch_for_another_layers_buffers() {
+    // The review's case (fp:89ad6048b83f): layer A has uniform scales, layer B has expert 1's gate
+    // and up at 0.01 against expert 0's 0.001, with buffers of the same sizes. Every fact a launch
+    // relies on comes from the buffers the layer holds, so B is refused however A was checked, and
+    // A's weights with B's input_scale are refused too.
+    let p = grouped(4096);
+    let a = fakes(&p);
+    layer(&p, &a).unwrap();
+    let mut b = fakes(&p);
+    let mut is = vec![0.001f32; 512 * 3];
+    is[3] = 0.01;
+    is[4] = 0.01;
+    b[5].data = Some(f32_bytes(&is));
+    assert!(layer_refusal(&p, &b).contains("expert 1 gate input_scale is 1e-2, but expert 0 gate's is 1e-3"));
+    let mut mixed = a.clone();
+    mixed[5] = b[5].clone();
+    assert!(layer_refusal(&p, &mixed).contains("expert 1 gate input_scale"));
+    // A layer checked for one model's shapes is refused by another plan.
+    let other = plan_at(&{ let mut v = raw(); v["text_config"]["moe_intermediate_size"] = json!(512); v }, 4096, &GB10).moe_prefill.unwrap();
+    let e = format!("{:#}", check_launch(&other, &layer(&p, &a).unwrap(), 4096, shape(&other, 4096), Combine::Atomic, &bind_all(&other, 4096, Combine::Atomic)).unwrap_err());
+    assert!(e.contains("checked for 512 experts of 2560 x 640, but the plan is 512 experts of 2560 x 512"), "{e}");
+    // weight_scale_2 must be finite and positive.
+    let mut f = fakes(&p);
+    let mut ws = vec![1.0f32; 512 * 3];
+    ws[7] = f32::NAN;
+    f[4].data = Some(f32_bytes(&ws));
+    assert!(layer_refusal(&p, &f).contains("expert 2 up weight_scale_2 is NaN"));
 }

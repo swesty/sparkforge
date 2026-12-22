@@ -450,6 +450,9 @@ pub struct MoePrefillPlan {
     pub down_group: u32,
 }
 
+/// CUDA's largest grid y dimension: the grouped prefill GEMMs' M-tile bound must fit it.
+pub const CUDA_MAX_GRID_Y: u32 = 65_535;
+
 /// The grouped prefill GEMMs' N and K tile (`MoePrefillPlan`): 128 columns are two packed 64-wide
 /// N-tiles (for `gate_up`, 64 gate and the same 64 up columns), 128 K is 8 packed 16-deep K-tiles.
 pub const MOE_PREFILL_BN: u32 = 128;
@@ -524,6 +527,11 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
         return None;
     };
     let max_tiles = crate::moe_prefill::max_tiles(tokens, e.experts_per_tok, e.num_experts, bm);
+    // The M-tiles are the GEMMs' grid height (codex-review fp:4672e12ccace on #155).
+    if max_tiles > u64::from(CUDA_MAX_GRID_Y) {
+        notes.push(format!("a {tokens}-token chunk needs {max_tiles} M-tiles, over CUDA's grid height of {CUDA_MAX_GRID_Y}; the grouped W4A4 prefill GEMMs are not planned at this chunk size"));
+        return None;
+    }
     // The largest divisor G of the N-tiles whose BF16 accumulator slice (T x G x 128 x 2 B) fits half the L2.
     let n_tiles = m.hidden / tile;
     let slice = |g: u32| u64::from(tokens) * u64::from(g) * u64::from(tile) * 2;
