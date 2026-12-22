@@ -793,8 +793,12 @@ With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up` 
 - **THEN** it prints the 16K chunk's per-layer ms beside its weight floor, and `gate_up` and `down` TFLOP/s on separate rows
 
 #### Scenario: Experts not reread from L2
-- **WHEN** a timed stage's touched expert bytes are fewer than 3 x L2
-- **THEN** the launches rotate over copies of the expert table, as the grouped GEMV bench does, counted from the stage that reads least (`down`), so no timed launch reads an expert copy the previous 3 x L2 bytes of reads left in L2
+- **WHEN** a timed stage's touched expert bytes, less one expert's, are fewer than 3 x L2
+- **THEN** the launches rotate over the fewest copies of the expert table, counted from the stage that reads least (`down`), for which the bytes read between two reads of one expert in one copy (the copies' launch bytes less that expert's own) are at least 3 x L2, so no timed launch reads an expert copy the previous 3 x L2 bytes of reads left in L2
+
+#### Scenario: 82 experts
+- **WHEN** a chunk's routes touch 82 Flash Next experts (`down` reads 75,571,200 bytes a launch, over 3 x 24 MiB)
+- **THEN** the bench rotates over 2 copies, since one copy leaves only the other 81 experts' 74,649,600 bytes between two reads of an expert; 83 experts need 1
 
 #### Scenario: Ten experts
 - **WHEN** every token routes to the same ten Flash Next experts (`down` reads 9,216,000 bytes a launch)

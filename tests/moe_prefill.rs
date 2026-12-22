@@ -1021,3 +1021,48 @@ fn the_down_group_is_one_tile_when_even_one_tile_is_over_half_the_l2() {
     assert_eq!(grouped(49_152).down_group, 1);
     assert_eq!(grouped(49_153).down_group, 1);
 }
+
+// ---- PR #156 (archive) review cycle 2 ----
+
+#[test]
+fn the_atomic_error_bound_counts_half_steps_at_each_intermediate_sum() {
+    use sparkforge::reference::{bf2f, f2bf};
+    // The review's case: 1.0, then +255, eight +1, -255. 257 rounds to even at 256, where a BF16
+    // step is 2, so every +1 is lost.
+    let adds = [255.0f32].into_iter().chain([1.0; 8]).chain([-255.0]).collect::<Vec<_>>();
+    let mut a = f2bf(1.0);
+    let mut bound = 0.0f64;
+    for &c in &adds {
+        a = f2bf(bf2f(a) + c);
+        let r = f64::from(bf2f(a)).abs();
+        // Half a BF16 step at the add's result: 2^(exponent - 8).
+        bound += if r == 0.0 { 0.0 } else { 2f64.powi(r.log2().floor() as i32 - 8) };
+    }
+    let exact = 1.0 + adds.iter().map(|&c| f64::from(c)).sum::<f64>();
+    let err = (exact - f64::from(bf2f(a))).abs();
+    assert_eq!((bf2f(a), exact, err), (1.0, 9.0, 8.0));
+    // 256 after each of the first nine adds (half a step there is 1), then 1.0.
+    assert_eq!(bound, 9.0 + 2f64.powi(-8));
+    assert!(err <= bound);
+    // The bound at the start or the end alone misses it.
+    assert!(err > 10.0 * 2f64.powi(-8) && err > 10.0 * 2f64.powi(3 - 8));
+}
+
+#[test]
+fn bench_copies_count_the_bytes_between_two_reads_of_one_expert() {
+    use sparkforge::moe_prefill::{bench_stage_copies, down_expert_bytes};
+    let (h, i, l2) = (2560, 640, 24u64 << 20);
+    let e = down_expert_bytes(h, i);
+    assert_eq!((e, 82 * e), (921_600, 75_571_200));
+    // The review's case: 82 experts are over 3 x L2 a launch, but one copy leaves only 81 between
+    // two reads of an expert.
+    assert!(82 * e > 3 * l2 && 81 * e < 3 * l2);
+    assert_eq!(bench_stage_copies(82, h, i, l2), 2);
+    assert_eq!(bench_stage_copies(83, h, i, l2), 1);
+    // For every count up to a real chunk's, c copies leave at least 3 x L2 between two reads.
+    for touched in 1..=512usize {
+        let c = bench_stage_copies(touched, h, i, l2) as u64;
+        assert!(c * touched as u64 * e - e >= 3 * l2, "{touched} experts, {c} copies");
+        assert!(c == 1 || (c - 1) * touched as u64 * e - e < 3 * l2, "{touched} experts: {c} is not the least");
+    }
+}

@@ -680,11 +680,15 @@ For each M-tile, `gemm_moe_gate_up_fp4` SHALL gather its rows' quantized tokens.
 
 ### Requirement: The atomic combine's error is bounded by k BF16 half-steps
 
-Each atomic add rounds to BF16, so the atomic path's error per element SHALL be bounded by k half-steps of BF16 at the accumulator's magnitude, plus each contribution's own BF16 rounding, and not by the stage tolerance: k same-sign contributions under half a step can all be lost. Production SHALL keep the atomic BF16 path unless SHA-773's golden logprobs show the loss matters.
+Each atomic add rounds to BF16, so the atomic path's error per element SHALL be bounded by the sum, over its k adds, of half a BF16 step at that add's result, plus each contribution's own BF16 rounding, and not by the stage tolerance. An add's result is the running sum in the order the atomics land. k same-sign contributions under half a step can all be lost. Production SHALL keep the atomic BF16 path unless SHA-773's golden logprobs show the loss matters.
 
 #### Scenario: Aligned contributions under half a step
 - **WHEN** an element at 1.0 receives 10 contributions of 0.0035 each (half a BF16 step above 1.0 is 2^-8)
 - **THEN** the atomic path leaves it at 1.0, within the bound of 10 x 2^-8, and the ordered path gives 1.03125
+
+#### Scenario: Cancelling contributions
+- **WHEN** an element at 1.0 receives +255, eight contributions of +1, then -255, in that order
+- **THEN** the atomic path gives 1.0 against the exact 9: each +1 is lost at the intermediate 256, where half a BF16 step is 1, and the error of 8 is within the bound summed over the ten results (256 nine times, then 1: 9 x 1 + 2^-8 = 9.00390625); with mixed signs an intermediate sum can be far larger than the start or the end, and ten half-steps at 1.0 or at 9 would not cover it
 
 ### Requirement: The ordered mode sums each token's experts in slot order
 
