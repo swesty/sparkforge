@@ -16,6 +16,17 @@ pub struct Row {
     /// kernels ([`Rows::case`]). A whole-step row ([`STEP_CHECKS`]) runs every kernel of the step;
     /// it lists only its own label. `verify --allow-gaps` marks a row as a stand-in from these.
     pub covers: Vec<String>,
+    /// True when the check did not run because an input it needs was not given (`case` says
+    /// which): the row neither passes nor fails, and is not counted as verified.
+    pub skipped: bool,
+}
+
+impl Row {
+    /// A row for a check that did not run because an input it needs was not given, saying which
+    /// in `case`. Its error is NaN, so a reader that ignores `skipped` sees a failure, not a pass.
+    pub fn skip(kernel: &str, case: String) -> Row {
+        Row { kernel: kernel.into(), case, err: f64::NAN, us: None, gbs: None, covers: vec![kernel.into()], skipped: true }
+    }
 }
 
 /// The rows of `verify`'s whole-step checks, which run every kernel of a decode or prefill step.
@@ -154,7 +165,7 @@ impl Rows {
                 } else {
                     format!("the {} row ({}) was not pushed: no recorded launch of {}", row.kernel, row.case, missing.join(", "))
                 };
-                self.push(Row { kernel: name.into(), case, err: f64::INFINITY, us: None, gbs: None, covers: vec![name.into()] });
+                self.push(Row { kernel: name.into(), case, err: f64::INFINITY, us: None, gbs: None, covers: vec![name.into()], skipped: false });
             }
             return false;
         }
@@ -206,7 +217,7 @@ impl Case<'_> {
         let launched = std::mem::take(&mut *self.rows.launched.borrow_mut());
         let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
         let covers = self.names.clone();
-        self.rows.push_shared(&names, &launched, Row { kernel: self.kernel.clone(), case, err, us, gbs, covers })
+        self.rows.push_shared(&names, &launched, Row { kernel: self.kernel.clone(), case, err, us, gbs, covers, skipped: false })
     }
 }
 
@@ -215,7 +226,7 @@ impl Drop for Case<'_> {
         self.rows.open.set(false);
         if !self.pushed {
             let case = format!("the {} case ({}) ended without its row", self.kernel, self.case);
-            let failing = self.names.iter().map(|n| Row { kernel: n.clone(), case: case.clone(), err: f64::INFINITY, us: None, gbs: None, covers: vec![n.clone()] });
+            let failing = self.names.iter().map(|n| Row { kernel: n.clone(), case: case.clone(), err: f64::INFINITY, us: None, gbs: None, covers: vec![n.clone()], skipped: false });
             self.rows.abandoned.borrow_mut().extend(failing);
         }
     }
@@ -314,7 +325,7 @@ mod tests {
     #[test]
     fn err_is_the_last_row_for_the_kernel() {
         let rows = Rows::default();
-        let row = |kernel: &str, err: f64| Row { kernel: kernel.into(), case: String::new(), err, us: None, gbs: None, covers: vec![kernel.into()] };
+        let row = |kernel: &str, err: f64| Row { kernel: kernel.into(), case: String::new(), err, us: None, gbs: None, covers: vec![kernel.into()], skipped: false };
         rows.push(row("gemv_hc_up", 1e-3));
         rows.push(row("gemv_hc_down_inject", 2e-3));
         rows.push(row("gemv_hc_up", 0.5));

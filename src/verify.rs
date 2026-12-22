@@ -22,6 +22,8 @@ pub const GDN_BUDGET_US: f64 = 35.0;
 pub use crate::reference::{bf2f, f2bf};
 use crate::reference::Rng;
 
+mod moe_prefill;
+
 /// Layers of random weights the decode-step check runs.
 pub const STEP_LAYERS: usize = 2;
 
@@ -49,6 +51,9 @@ pub struct Opts {
     pub seed: u64,
     /// CUDA headers for NVRTC, for the second engine the binding check compiles.
     pub cuda_include: String,
+    /// Route files from a real prefill for the grouped NVFP4 prefill checks (`--moe-routes`);
+    /// without them those checks are skipped rows.
+    pub moe_routes: Option<std::path::PathBuf>,
 }
 
 fn cfg(grid: [u32; 3], block: u32, smem: u32) -> LaunchConfig {
@@ -215,7 +220,7 @@ impl Ctx<'_> {
     /// `verify --allow-gaps` can tell whether it ran a stand-in.
     fn push_covering(&mut self, kernel: &str, covers: &[&str], case: String, err: f64, us: Option<f64>, bytes: f64) {
         let gbs = us.map(|t| bytes / (t * 1e3));
-        self.rows.push(Row { kernel: kernel.into(), case, err, us, gbs, covers: covers.iter().map(|c| c.to_string()).collect() });
+        self.rows.push(Row { kernel: kernel.into(), case, err, us, gbs, covers: covers.iter().map(|c| c.to_string()).collect(), skipped: false });
     }
 
     /// Ends a shared-row case with its row ([`crate::estimate::Case::push`]), with the launches
@@ -3920,6 +3925,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.moe_router().context("moe router")?;
     c.moe_layer().context("moe layer")?;
     c.gemms().context("prefill gemm")?;
+    c.moe_prefill().context("grouped nvfp4 prefill")?;
     c.decode_step().context("decode step")?;
     c.prefill_attention().context("prefill attention")?;
     c.prefill_step().context("prefill step")?;

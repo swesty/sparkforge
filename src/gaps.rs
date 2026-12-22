@@ -506,12 +506,16 @@ pub fn facets(entry: &str) -> Option<Facets> {
     let weights = match entry {
         _ if ATTENTION_LINEARS.contains(&linear) || OTHER_LINEARS.contains(&linear) => Weights::Matrix,
         "moe_router" | "moe_gate_up" | "moe_down" | "moe_mixed_gate_up" | "moe_mixed_down" | "shared_expert_gate" => Weights::Matrix,
+        // The grouped NVFP4 prefill experts, and the activation quantizer that reads the checkpoint's
+        // per-expert input scale (it exists only because of the quantization).
+        "gemm_moe_gate_up_fp4" | "gemm_moe_down_fp4" | "gemm_moe_down_fp4_ordered" | "quant_fp4_rows" => Weights::Matrix,
         "embed_gather" | "ple_ngram_gather" => Weights::Table,
         "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "gdn_recurrence" | "gdn_gated_norm" => Weights::Vector,
         "gdn_conv1d" | "ple_conv_norm_apply" => Weights::Filter,
         "rope_kv_append" | "attn_decode_split" | "attn_decode_combine" | "attn_prefill" | "v_nonfinite" | "qsa_index_select"
         | "qsa_sparse_attention" | "residual_add" | "silu_mul" | "argmax_advance"
-        | "sample_temperature_partials" | "sample_temperature_advance" | "moe_route_topk" | "moe_combine" => Weights::None,
+        | "sample_temperature_partials" | "sample_temperature_advance" | "moe_route_topk" | "moe_combine"
+        | "moe_prefill_combine" => Weights::None,
         _ => return None,
     };
     Some(Facets {

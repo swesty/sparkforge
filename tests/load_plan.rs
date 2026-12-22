@@ -989,3 +989,66 @@ fn the_head_loads_by_lane_beside_mixers_by_thread() {
     let e = format!("{:#}", assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), both).unwrap_err());
     assert!(e.contains("lm_head.weight is bound in the 12-bit form both by lane and by thread"), "{e}");
 }
+
+/// The tiny checkpoint with every routed-expert scale byte made a normal E4M3 (exponent 7, its
+/// mantissa kept), and `down_byte` written into the first `down_proj` scale byte of layer 0's expert
+/// 1 when given. The tiny writer's scale bytes cycle through 0..127, zeros and subnormals included.
+fn tiny_with_expert_scales(name: &str, down_byte: Option<u8>) -> Checkpoint {
+    let (_, ck) = tiny();
+    let path = ck.shards[0].path.clone();
+    let mut bytes = std::fs::read(&path).unwrap();
+    for (n, t) in &ck.tensors {
+        if n.contains(".mlp.experts.") && n.ends_with(".weight_scale") {
+            assert_eq!(ck.shards.len(), 1);
+            for b in &mut bytes[t.start as usize..(t.start + t.len()) as usize] {
+                *b = 0x38 | (*b & 7);
+            }
+        }
+    }
+    if let Some(v) = down_byte {
+        bytes[ck.tensors[&format!("{L0}.1.down_proj.weight_scale")].start as usize] = v;
+    }
+    let d = common::dir(name);
+    std::fs::write(d.join("model.safetensors"), &bytes).unwrap();
+    std::fs::copy(ck.dir.join("config.json"), d.join("config.json")).unwrap();
+    Checkpoint::open(&d).unwrap()
+}
+
+#[test]
+fn one_subnormal_down_scale_is_counted_for_its_layer_and_still_loads() {
+    let (s, _) = tiny();
+    let ck = tiny_with_expert_scales("load-plan-subnormal-scale", Some(0x03));
+    let p = plan(&ck, &s, PleMode::Resident).unwrap();
+    let mut pass = sparkforge::load_plan::Bf12Pass::default();
+    let bufs = sparkforge::load_plan::load_in(&mut Host, &ck, &p, 1 << 20, 1 << 20, &mut pass).unwrap();
+    let counts = pass.nonnormal_scales();
+    let groups: Vec<&str> = counts.keys().map(String::as_str).collect();
+    assert_eq!(groups, ["layers.0.mlp.experts", "layers.1.mlp.experts", "layers.2.mlp.experts", "layers.3.mlp.experts", "mtp.layers.0.mlp.experts"]);
+    assert_eq!(counts["layers.0.mlp.experts"], 1);
+    assert!(counts.iter().filter(|(g, _)| *g != "layers.0.mlp.experts").all(|(_, &n)| n == 0), "{counts:?}");
+    // Decode is unchanged: down.scale holds (I/16 = 2 blocks, H = 64 rows) per expert, so expert 1's
+    // row 0, block 0 is byte 128, and the GEMV reads it as 3 x 2^-9.
+    let down = &bufs[p.buffers.iter().position(|b| b.name == "layers.0.mlp.experts.down.scale").unwrap()];
+    assert_eq!(sparkforge::fp4::s0e5m3(down[128]), 3.0 * 2f32.powi(-9));
+}
+
+#[test]
+fn only_normal_expert_scales_count_zero() {
+    let (s, _) = tiny();
+    let ck = tiny_with_expert_scales("load-plan-normal-scales", None);
+    let p = plan(&ck, &s, PleMode::Resident).unwrap();
+    let mut pass = sparkforge::load_plan::Bf12Pass::default();
+    sparkforge::load_plan::load_in(&mut Host, &ck, &p, 1 << 20, 1 << 20, &mut pass).unwrap();
+    let counts = pass.nonnormal_scales();
+    assert_eq!(counts.len(), 5);
+    assert!(counts.values().all(|&n| n == 0), "{counts:?}");
+}
+
+#[test]
+fn the_normal_test_matches_every_e4m3_byte() {
+    // Every finite non-negative E4M3 byte: normal exactly when its exponent field is nonzero.
+    for b in 0u8..0x7f {
+        let normal = (b >> 3) & 0xf != 0;
+        assert_eq!(sparkforge::repack::s0e5m3_is_normal(e4m3_to_s0e5m3(b).unwrap()), normal, "{b:#04x}");
+    }
+}

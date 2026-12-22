@@ -175,6 +175,11 @@ enum Cmd {
         /// blocking gap, and mark the result partial
         #[arg(long)]
         allow_gaps: bool,
+        /// Directory of route files from a real prefill (`l<LL>.bin`, sparkforge-probes
+        /// `SHA-759-moe-prefill-routes/routes`): the grouped NVFP4 prefill checks replay them.
+        /// Without it those checks are reported as skipped.
+        #[arg(long)]
+        moe_routes: Option<PathBuf>,
     },
     /// Text generation on a Spark. Dense BF16 uses batched prefill and supports reference
     /// checks. Flash Next NVFP4 uses one CUDA graph replay per prompt and decode token.
@@ -676,6 +681,16 @@ fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan
     Ok((plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx }, c.bf16_storage.into())?, allowed))
 }
 
+/// The grouped W4A4 prefill plan's lines of `sparkforge plan` (none without one).
+fn print_moe_prefill(p: &plan::Plan) {
+    let Some(g) = &p.moe_prefill else { return };
+    println!("\nGrouped W4A4 prefill of the routed experts (mma.sync kind::mxf4nvf4, chunks of up to {} tokens, smem <= {} B):", g.tokens, p.target.smem_per_block_optin);
+    println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6}  M-tiles <= {}", "gemm_moe_gate_up_fp4",
+        2 * g.inter, g.hidden, g.bm, g.bn, g.bk, g.gate_up_stages, g.warps, g.gate_up_smem, g.max_tiles);
+    println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6}  M-tiles <= {}  N group G={} ({} of {} N-tiles)", "gemm_moe_down_fp4",
+        g.hidden, g.inter, g.bm, g.bn, g.bk, g.down_stages, g.warps, g.down_smem, g.max_tiles, g.down_group, g.down_group, g.hidden / g.bn);
+}
+
 fn print_plan(p: &plan::Plan) {
     let m = &p.model;
     println!("== {} on {} ({}) ==", m.arch, p.target.name, p.target.arch);
@@ -696,6 +711,7 @@ fn print_plan(p: &plan::Plan) {
         }
         println!("\nContext-free bytes per token by group:");
         for (g, bytes) in plan::bytes_by_group(p) { println!("  {:<18} {:>9.1} MB", g, bytes / 1e6); }
+        print_moe_prefill(p);
         for n in &p.notes { println!("note: {n}"); }
         return;
     }
@@ -708,6 +724,7 @@ fn print_plan(p: &plan::Plan) {
         }
     }
     println!("\nPrefill GEMM tiles (mma.sync, smem <= {} B):", p.target.smem_per_block_optin);
+    print_moe_prefill(p);
     for t in &p.gemm { println!("  {:<16} M={:<5} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} (64x{}) smem {:>6} ctas/SM {} wave_eff {:.2} L2 group {}", t.linear, t.m, t.n, t.k, t.bm, t.bn, t.bk, t.stages, t.warps, t.warp_n, t.smem_bytes, t.ctas_per_sm, t.wave_efficiency, t.group_n); }
     let a = &p.attn;
     println!("\nDecode attention: grid {}x{} (kv_heads x splits), {} warps, smem {} B, GQA group {}", a.grid[0], a.grid[1], a.warps, a.smem_bytes, a.group);
@@ -981,6 +998,10 @@ fn main() -> Result<()> {
                 println!("MemAvailable: {:.1} GiB before the copy, {} with the weights resident",
                     gib(w.mem_available_before), w.mem_available_after.map_or("unknown".into(), |a| format!("{:.1} GiB", gib(a))));
                 println!("read back {} pieces of {} buffers ({:.2} MB) in {:.2} s: all match the checkpoint", w.verified.pieces, w.verified.buffers, w.verified.bytes as f64 / 1e6, w.verify_secs);
+                println!("routed-expert scale bytes that are zero or subnormal E4M3 (the grouped prefill GEMMs refuse a layer with any):");
+                for (group, n) in &w.nonnormal_scales {
+                    println!("  {group:<28} {n}");
+                }
             }
             if mode == load_plan::PleMode::Disk {
                 let mut reader = load_plan::PleReader::new(gather_queue_depth)?;
@@ -1009,10 +1030,10 @@ fn main() -> Result<()> {
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.into())?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Verify { c, cuda_include, bench, seed, json, allow_gaps } => {
+        Cmd::Verify { c, cuda_include, bench, seed, json, allow_gaps, moe_routes } => {
             use sparkforge::verify;
             // Before the run, so a report path naming an input fails at once (codex-review fp:9a0be9d4c215).
-            let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).collect();
+            let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).chain(moe_routes.as_deref()).collect();
             if let Some(path) = &json {
                 sparkforge::results::refuse_input(path, &inputs)?;
             }
@@ -1033,13 +1054,17 @@ fn main() -> Result<()> {
             // Before any CUDA call, so a planned-only model says so even without a GPU.
             codegen::require_generated(&g, &p.model.arch)?;
             let e = sparkforge::runtime::Engine::load(&g, &cuda_include)?;
-            let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone() })?;
+            let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone(), moe_routes: moe_routes.clone() })?;
             // A stand-in row, or one whose behaviour for the model is unknown, says so in place of yes/NO, and NO
             // beside it when it failed.
-            let ok_width = if rows.iter().any(|r| stand_ins.row(r) || stand_ins.unknown(r)) { 13 } else { 5 };
+            let ok_width = if rows.iter().any(|r| stand_ins.row(r) || stand_ins.unknown(r)) { 13 } else if rows.iter().any(|r| r.skipped) { 7 } else { 5 };
             println!("{:<28} {:<30} {:>10} {:>ok_width$} {:>10} {:>8}", "kernel", "case", "max err", "ok", "us", "GB/s");
             let mut fails = 0;
             for r in &rows {
+                if r.skipped {
+                    println!("{:<28} {:<30} {:>10} {:>ok_width$} {:>10} {:>8}", r.kernel, r.case, "-", "skipped", "-", "-");
+                    continue;
+                }
                 let ok = r.err < verify::TOL;
                 fails += !ok as usize;
                 let us = r.us.map_or("-".into(), |t| format!("{t:.1}"));
@@ -1083,6 +1108,9 @@ fn main() -> Result<()> {
             }
             if let Some(path) = &json {
                 sparkforge::results::write_json(path, &inputs, &report)?;
+            }
+            if report.skipped_checks > 0 {
+                println!("{} check(s) skipped for a missing input (see their rows); they are not counted as verified", report.skipped_checks);
             }
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
             if report.partial { println!("every check passed; the result is partial: only the {} verified check(s) cover kernels this model runs as it runs them", report.verified); }
