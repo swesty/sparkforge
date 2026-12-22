@@ -111,14 +111,53 @@ fn a_width_variant_reads_its_m1_bytes_and_stages_m_rows() {
     for w in &p.gemv_widths {
         let g = one(&p, &w.linear);
         assert_eq!((w.n, w.k, w.est_us, w.mxfp8), (g.n, g.k, g.est_us, g.mxfp8), "{} at {}", w.linear, w.rows);
-        // A GEMV stages M activation rows; a HyperConnection kernel keeps its M = 1 launch, its
-        // per-token scratch static.
-        let staged = if w.hc.is_some() { (g.smem_bytes, g.grid, g.warps_per_block) } else { (w.rows * w.k * 2, w.grid, w.warps_per_block) };
-        assert_eq!((w.smem_bytes, w.grid, w.warps_per_block), staged, "{} at {}", w.linear, w.rows);
+        // A GEMV stages M activation rows unless it reads them through L1 and L2; a
+        // HyperConnection kernel keeps its M = 1 launch, its per-token scratch static.
+        let smem = match (w.hc.is_some(), w.staging) {
+            (true, _) => g.smem_bytes,
+            (false, plan::Staging::Direct) => 0,
+            (false, _) => w.rows * w.k * 2,
+        };
+        assert_eq!((w.smem_bytes, w.grid, w.warps_per_block), (smem, if w.hc.is_some() { g.grid } else { w.grid }, w.warps_per_block), "{} at {}", w.linear, w.rows);
     }
-    // The largest Flash Next staging: K = 6,144 at width 8, under the 101,376 B per-block limit.
-    assert_eq!(variant(&p, "gdn_out_proj", 8).smem_bytes, 98_304);
+    // gdn_out_proj at width 8 would stage 98,304 B, one CTA per SM; it reads x directly instead.
+    assert_eq!(plan::Staging::Whole.smem_bytes(variant(&p, "gdn_out_proj", 8)), 98_304);
+    assert_eq!((variant(&p, "gdn_out_proj", 8).staging, variant(&p, "gdn_out_proj", 8).smem_bytes), (plan::Staging::Direct, 0));
     assert!(!p.notes.iter().any(|n| n.contains("_m8 stages")), "no shared-memory note: {:?}", p.notes);
+}
+
+/// Design D4: an MXFP8 variant reads x through L1 and L2 where its staged rows would fit fewer
+/// than 3 CTAs per SM (102,400 B per SM, 1,024 B reserved a block); BF16 variants always stage.
+#[test]
+fn an_mxfp8_width_reads_x_directly_where_staging_fits_fewer_than_3_ctas() {
+    let p = widths(FLASH_NEXT, &[2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let direct = |linear: &str| -> Vec<u32> {
+        (2..=8).filter(|&m| variant(&p, linear, m).staging == plan::Staging::Direct).collect()
+    };
+    // K = 6,144: 2 x 12,288 B fits 4 CTAs, 3 x 12,288 B fits 2.
+    assert_eq!(direct("gdn_out_proj"), [3, 4, 5, 6, 7, 8]);
+    assert_eq!(direct("qsa_o_proj"), [3, 4, 5, 6, 7, 8]);
+    // K = 2,560: 6 x 5,120 B fits 3 CTAs, 7 x 5,120 B fits 2.
+    assert_eq!(direct("gdn_in_proj"), [7, 8]);
+    assert_eq!(direct("qsa_in_proj"), [7, 8]);
+    assert_eq!(direct("shared_gate_up"), [7, 8]);
+    // K = 640 always fits.
+    assert!(direct("shared_down").is_empty());
+    // BF16 variants stage whole at every width.
+    for linear in ["lm_head", "ple_key_proj", "ple_value_proj"] {
+        assert!(direct(linear).is_empty(), "{linear}");
+    }
+    let g = codegen::generate(&p);
+    let src = &g.files.iter().find(|f| f.0 == "model.cu").unwrap().1;
+    for (entry, direct) in [("gemv_gdn_out_proj_m5", true), ("gemv_gdn_in_proj_m8", true), ("gemv_gdn_in_proj_m6", false), ("gemv_lm_head_m8", false)] {
+        let body = codegen::kernel_body(src, entry).unwrap();
+        let k = g.kernels.iter().find(|k| k.entry == entry).unwrap();
+        assert_eq!((k.status, body.contains("__shared__"), k.dyn_smem == 0), ("generated", !direct, direct), "{entry}");
+    }
+    // The plan JSON names the staging only where it is not whole.
+    let text = serde_json::to_string(&p).unwrap();
+    assert_eq!(text.matches("\"staging\":\"direct\"").count(), 6 + 6 + 2 + 2 + 2);
+    assert!(!text.contains("\"staging\":\"whole\""));
 }
 
 #[test]
@@ -413,7 +452,7 @@ fn each_staging_rebuilds_every_bf16_and_mxfp8_width_variant() {
     let dense: Vec<&codegen::KernelEntry> = g.kernels.iter().filter(|k| k.status == "generated" && width_of(&k.entry).is_some()
         && p.gemv_widths.iter().any(|w| format!("gemv_{}_m{}", w.linear, w.rows) == k.entry && !w.bf12 && w.hc.is_none() && w.fp4.is_none())).collect();
     assert!(dense.iter().any(|k| k.entry == "gemv_gdn_in_proj_m8") && dense.iter().any(|k| k.entry == "gemv_lm_head_m5"));
-    for st in [Staging::Chunked, Staging::Direct] {
+    for st in [Staging::Whole, Staging::Chunked, Staging::Direct] {
         let s = codegen::staged_width_module(&p, &g, st);
         assert_eq!(s.kernels.len(), dense.len(), "{st:?}");
         let src = &s.files[0].1;
@@ -421,12 +460,17 @@ fn each_staging_rebuilds_every_bf16_and_mxfp8_width_variant() {
             let sk = s.kernels.iter().find(|x| x.entry == k.entry).unwrap();
             let w = p.gemv_widths.iter().find(|w| format!("gemv_{}_m{}", w.linear, w.rows) == k.entry).unwrap();
             assert_eq!((sk.grid, sk.block, sk.args.clone()), (k.grid, k.block, k.args.clone()), "{st:?} {}", k.entry);
-            let smem = match st { Staging::Chunked => w.rows * codegen::staging_tile(w.k) * 2, _ => 0 };
+            let smem = match st { Staging::Whole => w.rows * w.k * 2, Staging::Chunked => w.rows * codegen::staging_tile(w.k) * 2, Staging::Direct => 0 };
             assert_eq!(sk.dyn_smem, smem, "{st:?} {}", k.entry);
             let body = codegen::kernel_body(src, &k.entry).unwrap();
             match st {
                 Staging::Direct => assert!(!body.contains("__shared__") && !body.contains("__syncthreads") && body.contains("xs = reinterpret_cast<const uint4*>(x)"), "{}", k.entry),
-                _ => assert!(body.contains("for (int t = 0; t < K") && !body.contains("return;"), "{}", k.entry),
+                Staging::Whole => assert!(body.contains("extern __shared__ uint4 xs[];") && !body.contains("for (int t = 0; t < K"), "{}", k.entry),
+                Staging::Chunked => assert!(body.contains("for (int t = 0; t < K") && !body.contains("return;"), "{}", k.entry),
+            }
+            // The plan's own staging rebuilds the generated kernel byte for byte.
+            if w.staging == st {
+                assert_eq!(body, codegen::kernel_body(&g.files[0].1, &k.entry).unwrap(), "{st:?} {}", k.entry);
             }
         }
     }

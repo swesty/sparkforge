@@ -3737,13 +3737,19 @@ fn mx8_entry(entry: String, g: &crate::plan::GemvPlan, conv: bool) -> KernelEntr
     KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "generated", args }
 }
 
-/// The source of width variant `g` (`gemv_<linear>_m<M>`, without helpers): `GEMV_MX8_ROWS` for an
-/// MXFP8 GEMV, with `conv` (the Gated DeltaNet plan) running the conv1d epilogue token by token on
-/// its first `qkv_rows` rows (D7), the 12-bit width GEMV for a packed linear (D8), else `GEMV_ROWS`.
+/// The source of width variant `g` (`gemv_<linear>_m<M>`, without helpers): the 12-bit width GEMV
+/// for a packed linear (D8), else the BF16 or MXFP8 width template with the plan's staging (D4).
 fn width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crate::plan::GdnPlan>) -> String {
     if g.bf12 {
         return bf12_width_source(entry, g);
     }
+    staged_width_source(entry, g, conv, g.staging)
+}
+
+/// The whole-staging source of BF16 or MXFP8 width variant `g`: `GEMV_MX8_ROWS` for an MXFP8 GEMV,
+/// with `conv` (the Gated DeltaNet plan) running the conv1d epilogue token by token on its first
+/// `qkv_rows` rows (D7), else `GEMV_ROWS`.
+fn whole_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crate::plan::GdnPlan>) -> String {
     let mut kv = vec![("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("N", g.n.to_string()), ("K", g.k.to_string()),
         ("WARPS", g.warps_per_block.to_string()), ("M", g.rows.to_string())];
     if g.mxfp8 {
@@ -3810,74 +3816,34 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
 /// bitwise row check (gpu-verification "Width variants match M = 1 bitwise per row"), which must
 /// flag row `into` and no other. Both rows must be below the variant's width. The copy has no
 /// epilogue: the GDN conv makes a row depend on the rows before it, so `verify` takes its control
-/// from a linear without one.
+/// from a linear without one. The copy always stages x whole, even for a variant planned to read x
+/// through L1 and L2: the control tests the row check, and a staged row is where the copy can go.
 pub fn leaky_width_module(p: &Plan, g: &crate::plan::GemvPlan, from: u32, into: u32) -> Generated {
     assert!(from < g.rows && into < g.rows && from != into, "rows {from} and {into} of width {}", g.rows);
     let entry = format!("gemv_{}_m{}", g.linear, g.rows);
     let mut src = fill(PRELUDE, &[("MODEL", p.model.arch.clone()), ("ARCH", p.target.arch.into())]);
     if g.mxfp8 { src += MX8_HELPERS; src += MX8_ROWS_HELPERS; }
     let staged = "  __syncthreads();\n  const int warp";
-    let kernel = width_source(&entry, g, None);
+    let kernel = if g.bf12 { width_source(&entry, g, None) } else { whole_width_source(&entry, g, None) };
     assert_eq!(kernel.matches(staged).count(), 1, "the width templates stage x once");
     // Thread 0 overwrites the chunk once every row is staged, and a second barrier publishes it.
     let leak = format!("  __syncthreads();\n  if (threadIdx.x == 0) xs[{into} * (K / 8)] = xs[{from} * (K / 8)];\n  __syncthreads();\n  const int warp");
     src += &kernel.replacen(staged, &leak, 1);
     let args = if g.mxfp8 { MX8_ARGS.to_vec() } else if g.bf12 { BF12_ARGS.to_vec() } else { vec!["W", "x", "y"] };
-    let kernels = vec![KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes, status: "generated", args }];
+    let smem = if g.bf12 { g.smem_bytes } else { Staging::Whole.smem_bytes(g) };
+    let kernels = vec![KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: smem, status: "generated", args }];
     Generated { arch: p.target.arch.into(), cache_key: format!("leaky-{}-m{}", g.linear, g.rows), files: vec![("model.cu".into(), src)], kernels, pdl: vec![] }
 }
 
-/// How a BF16 or MXFP8 width variant holds its M activation rows (task 3.2). The plan's kernels
-/// use `Whole`; the others exist for `verify --width-staging` to time against it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Staging {
-    /// All M x K activations in shared memory before the dot product (the generated kernels).
-    Whole,
-    /// `staging_tile(K)` columns of each row at a time, between barriers.
-    Chunked,
-    /// None staged: each lane reads its activation vectors from global memory, through L1 and L2.
-    Direct,
-}
+pub use crate::plan::{staging_tile, Staging, STAGING_TILE};
 
-/// The most columns of each activation row a K-chunked width variant stages at once.
-pub const STAGING_TILE: u32 = 1024;
-
-/// The columns a K-chunked width variant of K columns stages at once: all K up to
-/// `STAGING_TILE`, else the larger of 1,024 and 512 that divides K (nvcc 13.0 gave the MXFP8
-/// kernel at K = 2,560 216-255 registers with 1,024-column tiles, the last one partial), else
-/// `STAGING_TILE`.
-pub fn staging_tile(k: u32) -> u32 {
-    if k <= STAGING_TILE {
-        return k;
-    }
-    [STAGING_TILE, 512].into_iter().find(|t| k.is_multiple_of(*t)).unwrap_or(STAGING_TILE)
-}
-
-impl Staging {
-    pub fn label(self) -> &'static str {
-        match self {
-            Staging::Whole => "whole staging",
-            Staging::Chunked => "K-chunked staging",
-            Staging::Direct => "x through L1/L2",
-        }
-    }
-    /// The dynamic shared memory a width variant `g` takes with this staging.
-    pub fn smem_bytes(self, g: &crate::plan::GemvPlan) -> u32 {
-        match self {
-            Staging::Whole => g.smem_bytes,
-            Staging::Chunked => g.rows * staging_tile(g.k) * 2,
-            Staging::Direct => 0,
-        }
-    }
-}
-
-/// The source of width variant `g` with `staging`, as `width_source` writes it for `Whole`.
+/// The source of BF16 or MXFP8 width variant `g` with `staging`, whatever staging its plan chose.
 pub fn staged_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crate::plan::GdnPlan>, staging: Staging) -> String {
     assert!(!g.bf12 && g.hc.is_none() && g.fp4.is_none(), "{entry}: staging applies to the BF16 and MXFP8 width templates");
     match staging {
-        Staging::Whole => width_source(entry, g, conv),
+        Staging::Whole => whole_width_source(entry, g, conv),
         Staging::Direct => {
-            let src = width_source(entry, g, conv);
+            let src = whole_width_source(entry, g, conv);
             let start = src.find("  extern __shared__ uint4 xs[];").expect("the width templates stage x");
             let end = start + src[start..].find("  __syncthreads();\n").expect("staging ends at a barrier") + "  __syncthreads();\n".len();
             format!("{}  const uint4* const xs = reinterpret_cast<const uint4*>(x);  // read through L1 and L2, not staged\n{}", &src[..start], &src[end..])
@@ -3908,6 +3874,7 @@ pub fn staged_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<
 
 /// A module of every generated BF16 and MXFP8 width variant of `g` (the plan's generated kernels)
 /// rebuilt with `staging`, under the same entry names and launch grids, for `verify --width-staging`.
+/// A variant whose plan already uses `staging` is rebuilt too; `verify` skips it.
 pub fn staged_width_module(p: &Plan, g: &Generated, staging: Staging) -> Generated {
     let mut src = fill(PRELUDE, &[("MODEL", p.model.arch.clone()), ("ARCH", p.target.arch.into())]);
     src += MX8_HELPERS;

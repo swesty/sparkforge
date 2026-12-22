@@ -3933,10 +3933,10 @@ impl Ctx<'_> {
         }
         // One leak control per width template: BF16, MXFP8, 12-bit.
         let mut controlled = [false; 3];
-        // With --width-staging, every BF16 and MXFP8 variant again with each other staging (task
-        // 3.2), from a module of its own under the same entry names.
+        // With --width-staging, every BF16 and MXFP8 variant again with each staging its plan did not
+        // choose (task 3.2), from a module of its own under the same entry names.
         let staged: Vec<(crate::codegen::Staging, Generated, Engine)> = if self.o.width_staging {
-            [crate::codegen::Staging::Chunked, crate::codegen::Staging::Direct].into_iter().map(|st| {
+            [crate::codegen::Staging::Whole, crate::codegen::Staging::Chunked, crate::codegen::Staging::Direct].into_iter().map(|st| {
                 let sg = crate::codegen::staged_width_module(self.p, self.g, st);
                 let se = Engine::load(&sg, &self.o.cuda_include).with_context(|| format!("compiling the width variants with {}", st.label()))?;
                 Ok((st, sg, se))
@@ -4140,7 +4140,8 @@ impl Ctx<'_> {
                 let threads = k.block;
                 let planned = wp.bf12.then(|| crate::plan::ctas_per_sm(threads, crate::plan::bf12_width_regs(wp.rows_per_warp, wp.rows), wp.smem_bytes, &crate::target::GB10));
                 let occupancy = crate::estimate::width_occupancy(f.num_regs()?, f.occupancy_max_active_blocks_per_multiprocessor(threads, k.dyn_smem as usize, None)?, planned);
-                let mut case = format!("M {m}, N {n} K {kk}, rpw {} ({occupancy}), ", wp.rows_per_warp);
+                let mut case = format!("M {m}, N {n} K {kk}, rpw {} ({occupancy}){}, ", wp.rows_per_warp,
+                    if wp.staging == crate::plan::Staging::Direct { ", x through L1/L2" } else { "" });
                 case += &match (distinct.is_empty(), equal.is_empty()) {
                     (true, true) if conv.is_some() => "every row's output and conv state have the bits of M = 1 launches chained through the conv state (distinct rows and all rows equal)".to_string(),
                     (true, true) => "every row has the M = 1 bits (distinct rows and all rows equal)".to_string(),
@@ -4197,7 +4198,7 @@ impl Ctx<'_> {
                 } else { None };
                 // Task 3.2: the variant with each other staging, held to the same row check and
                 // timed the same way.
-                for (st, sg, se) in &staged {
+                for (st, sg, se) in staged.iter().filter(|(st, ..)| *st != wp.staging) {
                     let Some((sk, sf)) = kernel(sg, se, &entry) else { continue };
                     let same = differing(&launch(sf, sk, m, &x[..m * kk])?, &one, &one_st, m).is_empty()
                         && differing(&launch(sf, sk, m, &x[..kk].repeat(m))?, &eq, &eq_st, m).is_empty();

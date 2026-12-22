@@ -57,7 +57,65 @@ pub struct GemvPlan {
     /// variant (`Plan::gemv_widths`); absent from the JSON when 1.
     #[serde(skip_serializing_if = "is_one")]
     pub rows: u32,
+    /// How a BF16 or MXFP8 width variant holds its M activation rows (design D4); absent from the
+    /// JSON for whole staging, which every M = 1 GEMV and most variants use.
+    #[serde(skip_serializing_if = "Staging::is_whole")]
+    pub staging: Staging,
 }
+
+/// How a BF16 or MXFP8 width variant holds its M activation rows (design D4). The planner picks
+/// `Whole` or `Direct`; `Chunked` exists for `verify --width-staging` to time against them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Staging {
+    /// All M x K activations in shared memory before the dot product.
+    #[default]
+    Whole,
+    /// `staging_tile(K)` columns of each row at a time, between barriers.
+    Chunked,
+    /// None staged: each lane reads its activation vectors from global memory, through L1 and L2.
+    Direct,
+}
+
+/// The most columns of each activation row a K-chunked width variant stages at once.
+pub const STAGING_TILE: u32 = 1024;
+
+/// The columns a K-chunked width variant of K columns stages at once: all K up to
+/// `STAGING_TILE`, else the larger of 1,024 and 512 that divides K (nvcc 13.0 gave the MXFP8
+/// kernel at K = 2,560 216-255 registers with 1,024-column tiles, the last one partial), else
+/// `STAGING_TILE`.
+pub fn staging_tile(k: u32) -> u32 {
+    if k <= STAGING_TILE {
+        return k;
+    }
+    [STAGING_TILE, 512].into_iter().find(|t| k.is_multiple_of(*t)).unwrap_or(STAGING_TILE)
+}
+
+impl Staging {
+    pub fn is_whole(&self) -> bool { *self == Staging::Whole }
+    pub fn label(self) -> &'static str {
+        match self {
+            Staging::Whole => "whole staging",
+            Staging::Chunked => "K-chunked staging",
+            Staging::Direct => "x through L1/L2",
+        }
+    }
+    /// The dynamic shared memory a width variant `g` takes with this staging.
+    pub fn smem_bytes(self, g: &GemvPlan) -> u32 {
+        match self {
+            Staging::Whole => g.rows * g.k * 2,
+            Staging::Chunked => g.rows * staging_tile(g.k) * 2,
+            Staging::Direct => 0,
+        }
+    }
+}
+
+/// An MXFP8 width variant reads x through L1 and L2 when whole staging's shared memory would fit
+/// fewer than this many CTAs on an SM (design D4). Measured on spark-5 (sparkforge-probes runs
+/// `2026-12-21-SHA-979-widths-staging` and `-r2`): every MXFP8 variant below 3 CTAs ran faster
+/// reading x directly, except `shared_gate_up` at width 8 (3 points slower in both runs); at 3
+/// or more the gain was mixed.
+pub const DIRECT_X_BELOW_CTAS: u32 = 3;
 
 fn is_one(v: &u32) -> bool { *v == 1 }
 
@@ -722,7 +780,8 @@ pub fn bf12_width_regs(rpw: u32, rows: u32) -> u32 {
 /// The width-`rows` variant of a BF16 or MXFP8 decode GEMV `g` (design D3, D4): the same warps and
 /// bytes, rows per warp the first of 4, 2, 1 that satisfies the M = 1 grid rule with at most
 /// `WIDTH_ACCUMULATORS` accumulators (MXFP8 keeps one row per warp), and all `rows` activation
-/// rows staged in shared memory. A 12-bit GEMV then takes the next smaller rows per warp while its
+/// rows staged in shared memory, except an MXFP8 variant whose staged rows would fit fewer than
+/// `DIRECT_X_BELOW_CTAS` CTAs per SM, which reads them through L1 and L2. A 12-bit GEMV then takes the next smaller rows per warp while its
 /// registers keep it under the M = 1 kernel's CTAs per SM and a smaller choice would not (design
 /// D8), with a note in `notes`. A HyperConnection kernel or a dense NVFP4 GEMV keeps its M = 1
 /// launch. `None` for any other GEMV class (routed experts, an M > 1 plan).
@@ -763,11 +822,16 @@ pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target, notes: &mut Vec<Stri
         }
         r
     } else { d3 };
+    // An MXFP8 variant whose staged rows would leave fewer than `DIRECT_X_BELOW_CTAS` CTAs on an
+    // SM reads x through L1 and L2 instead (design D4).
+    let whole = rows * g.k * 2;
+    let staging = if g.mxfp8 && t.smem_per_sm / (whole + SMEM_RESERVED_PER_BLOCK) < DIRECT_X_BELOW_CTAS { Staging::Direct } else { Staging::Whole };
     Some(GemvPlan {
         rows_per_warp,
         grid: ceil_div(g.n, g.warps_per_block * rows_per_warp),
-        smem_bytes: rows * g.k * 2,
+        smem_bytes: if staging == Staging::Direct { 0 } else { whole },
         rows,
+        staging,
         ..g.clone()
     })
 }
@@ -1270,6 +1334,7 @@ fn plan_gemv(l: &Linear, t: &Target) -> GemvPlan {
         hc: None,
         bf12: false,
         rows: 1,
+        staging: Staging::Whole,
     }
 }
 
@@ -1314,7 +1379,7 @@ pub fn plan_gemv_hc(l: &Linear, m: &ModelSpec, t: &Target) -> Option<GemvPlan> {
         linear: l.name.clone(), n: l.n, k: l.k, warps_per_block: warps, rows_per_warp: 1, grid: hc.grid[0],
         smem_bytes: 0,
         est_us: l.bytes_one() * l.active as f64 / (t.dram_bw_effective_gbs * 1e3),
-        fp4: None, mxfp8: false, hc: Some(hc), bf12: false, rows: 1,
+        fp4: None, mxfp8: false, hc: Some(hc), bf12: false, rows: 1, staging: Staging::Whole,
     })
 }
 
@@ -1340,6 +1405,7 @@ pub fn plan_gemv_mx8(l: &Linear, t: &Target) -> GemvPlan {
         hc: None,
         bf12: false,
         rows: 1,
+        staging: Staging::Whole,
     }
 }
 
@@ -1414,6 +1480,7 @@ pub fn plan_gemv_fp4(l: &Linear, m: &ModelSpec, t: &Target) -> GemvPlan {
         hc: None,
         bf12: false,
         rows: 1,
+        staging: Staging::Whole,
     }
 }
 
