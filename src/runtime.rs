@@ -48,6 +48,9 @@ pub struct Engine {
     /// SHA-256 of the source this engine compiled (`codegen::source_digest`): its functions are
     /// that source's, whatever their names. Private, like `funcs`, so neither can be swapped.
     digest: String,
+    /// The source compiled, for checks that a launch's plan is the one its kernels were generated
+    /// from (`moe_prefill::check_compiled`).
+    src: String,
     /// The context the functions were loaded in; private so it can't be swapped for another.
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
@@ -77,7 +80,7 @@ impl Engine {
             funcs.insert(k.entry.clone(), f);
         }
         let stream = ctx.default_stream();
-        Ok(Self { digest: crate::codegen::source_digest(src), ctx, stream, module, funcs })
+        Ok(Self { digest: crate::codegen::source_digest(src), src: src.clone(), ctx, stream, module, funcs })
     }
 
     /// The CUDA context the functions were loaded in.
@@ -107,5 +110,9 @@ impl Engine {
     /// `codegen::source_digest` of the source compiled.
     pub fn digest(&self) -> &str {
         &self.digest
+    }
+    /// The source compiled.
+    pub fn source(&self) -> &str {
+        &self.src
     }
 }

@@ -1052,3 +1052,39 @@ fn the_normal_test_matches_every_e4m3_byte() {
         assert_eq!(sparkforge::repack::s0e5m3_is_normal(e4m3_to_s0e5m3(b).unwrap()), normal, "{b:#04x}");
     }
 }
+
+#[test]
+fn each_w4a4_expert_group_records_whether_its_gate_and_up_input_scales_are_one_value() {
+    let (s, _) = tiny();
+    let ck = tiny_with_expert_scales("load-plan-input-scales", None);
+    let path = ck.shards[0].path.clone();
+    let mut bytes = std::fs::read(&path).unwrap();
+    // Every routed expert's input scales 0.5, then layer 1's expert 1 up scale 0.25.
+    for (n, t) in &ck.tensors {
+        if n.contains(".mlp.experts.") && n.ends_with(".input_scale") {
+            bytes[t.start as usize..(t.start + 4) as usize].copy_from_slice(&0.5f32.to_le_bytes());
+        }
+    }
+    let t = &ck.tensors["model.language_model.layers.1.mlp.experts.1.up_proj.input_scale"];
+    bytes[t.start as usize..(t.start + 4) as usize].copy_from_slice(&0.25f32.to_le_bytes());
+    let d = common::dir("load-plan-input-scales-edited");
+    std::fs::write(d.join("model.safetensors"), &bytes).unwrap();
+    std::fs::copy(ck.dir.join("config.json"), d.join("config.json")).unwrap();
+    let ck = Checkpoint::open(&d).unwrap();
+    let p = plan(&ck, &s, PleMode::Resident).unwrap();
+    let mut pass = sparkforge::load_plan::Bf12Pass::default();
+    sparkforge::load_plan::load_in(&mut Host, &ck, &p, 1 << 20, 1 << 20, &mut pass).unwrap();
+    let scales = pass.layer_scales();
+    // The MTP experts are weight-only (no input_scale): no grouped launch, no record.
+    let groups: Vec<&str> = scales.keys().map(String::as_str).collect();
+    assert_eq!(groups, ["layers.0.mlp.experts", "layers.1.mlp.experts", "layers.2.mlp.experts", "layers.3.mlp.experts"]);
+    for (g, l) in &scales {
+        if g == "layers.1.mlp.experts" {
+            let e = l.input_scale.as_ref().unwrap_err();
+            assert!(e.contains("expert 1 up input_scale is 2.5e-1, but expert 0 gate's is 5e-1"), "{e}");
+        } else {
+            assert_eq!(l.input_scale, Ok(0.5), "{g}");
+        }
+        assert_eq!(l.nonnormal, 0, "{g}");
+    }
+}

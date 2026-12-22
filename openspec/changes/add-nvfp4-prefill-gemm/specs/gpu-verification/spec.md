@@ -47,7 +47,7 @@ Each check SHALL cover sampled tokens across all columns and every row of sample
 
 ### Requirement: The gate_up check follows saturation and checks block scales
 
-In a `gate_up` block whose scale saturated at 448, the check SHALL compare a reference value beyond the block's range as that range's bound. On rows checked in every column, each block's scale SHALL be within one E4M3 step of the f64 scale, amax / 6 / `input_scale`.
+In a `gate_up` block whose scale saturated at 448, the check SHALL compare a reference value beyond the block's range as that range's bound. On rows checked in every column, each block's scale byte SHALL be within one E4M3 code of the f64 scale, amax / 6 / `input_scale`, rounded to its nearest E4M3 code (ties to even, saturating at 448), so the bound is one representable step at an exponent boundary and in the subnormal range too.
 
 #### Scenario: Saturated block
 - **WHEN** a block's f64 values exceed 6 x 448 x `input_scale` and the kernel stores scale 448 with code 6
@@ -56,6 +56,10 @@ In a `gate_up` block whose scale saturated at 448, the check SHALL compare a ref
 #### Scenario: A block given too large a scale
 - **WHEN** a fully checked row's block holds small values with the largest scale byte, so every code rounds to 0 within half a step
 - **THEN** the `gate_up` check fails on the block's scale
+
+#### Scenario: A scale two codes below the reference at an exponent boundary
+- **WHEN** a block of [12, 0, ...] at `input_scale` 1 (reference scale 2.0) is stored with scale 1.75 and code 6
+- **THEN** the check fails, though 1.75 is within 1/8 of 2.0 and 10.5 is within half a code step of 12; scale 1.875 passes
 
 ### Requirement: The two combine modes agree, and the ordered one repeats exactly
 
@@ -81,5 +85,9 @@ With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up` 
 - **THEN** it prints the 16K chunk's per-layer ms beside its weight floor, and `gate_up` and `down` TFLOP/s on separate rows
 
 #### Scenario: Experts not reread from L2
-- **WHEN** a chunk's touched experts are fewer bytes than 3 x L2
-- **THEN** the launches rotate over copies of the expert table, as the grouped GEMV bench does, so no launch reads an expert copy the previous 3 x L2 bytes of reads left in L2
+- **WHEN** a timed stage's touched expert bytes are fewer than 3 x L2
+- **THEN** the launches rotate over copies of the expert table, as the grouped GEMV bench does, counted from the stage that reads least (`down`), so no timed launch reads an expert copy the previous 3 x L2 bytes of reads left in L2
+
+#### Scenario: Ten experts
+- **WHEN** every token routes to the same ten Flash Next experts (`down` reads 9,216,000 bytes a launch)
+- **THEN** the bench rotates over 9 copies, and `gate_up`, `down` and the whole layer each read at least 3 x 24 MiB between two reads of a copy

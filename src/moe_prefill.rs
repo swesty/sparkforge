@@ -111,6 +111,45 @@ impl RouteTable {
     pub fn shape(&self) -> RouteShape {
         RouteShape { tokens: self.tokens, k: self.k, bm: self.bm, experts: self.experts }
     }
+
+    /// Checks every index the kernels follow, so a table changed after [`RouteTable::build`] (its
+    /// fields are public) cannot send a launch outside its buffers (codex-review fp:7cce37e3dee0):
+    /// - the four lists hold T k entries (tiles at most the grid bound);
+    /// - each row's token is below T and its weight is finite;
+    /// - `slot_row` is a permutation of the rows, and slot (t, s)'s row is token t's;
+    /// - the M-tiles cover the rows in order, each of 1..=BM rows of one expert below E.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.tokens > 0 && self.k > 0 && self.bm > 0 && self.experts > 0,
+            "the table is for {} tokens, k = {}, BM = {}, {} experts: all must be above zero", self.tokens, self.k, self.bm, self.experts);
+        let rows = usize::try_from(u64::from(self.tokens) * u64::from(self.k))?;
+        ensure!(self.row_token.len() == rows && self.row_weight.len() == rows && self.slot_row.len() == rows,
+            "{} row tokens, {} row weights and {} slot rows for {rows} routed rows", self.row_token.len(), self.row_weight.len(), self.slot_row.len());
+        if let Some(r) = self.row_token.iter().position(|&t| t >= self.tokens) {
+            bail!("row {r}'s token {} is not below {}", self.row_token[r], self.tokens);
+        }
+        if let Some(r) = self.row_weight.iter().position(|w| !w.is_finite()) {
+            bail!("row {r}'s routing weight {} is not finite", self.row_weight[r]);
+        }
+        let mut seen = vec![false; rows];
+        let k = self.k as usize;
+        for (i, &r) in self.slot_row.iter().enumerate() {
+            let (t, sl) = (i / k, i % k);
+            ensure!((r as usize) < rows, "token {t}, slot {sl}: row {r} is not below {rows}");
+            ensure!(!std::mem::replace(&mut seen[r as usize], true), "token {t}, slot {sl}: row {r} is another slot's too");
+            ensure!(self.row_token[r as usize] as usize == t, "token {t}, slot {sl}: row {r} is token {}'s", self.row_token[r as usize]);
+        }
+        let bound = max_tiles(self.tokens, self.k, self.experts, self.bm);
+        ensure!(self.tiles.len() as u64 <= bound, "{} M-tiles exceed the grid bound {bound}", self.tiles.len());
+        let mut next = 0u64;
+        for (i, &[e, first, n]) in self.tiles.iter().enumerate() {
+            ensure!(e < self.experts, "M-tile {i}: expert {e} is not below {}", self.experts);
+            ensure!(n >= 1 && n <= self.bm, "M-tile {i}: {n} rows, not 1..={}", self.bm);
+            ensure!(u64::from(first) == next, "M-tile {i} starts at row {first}, not {next} where the tile before it ends");
+            next += u64::from(n);
+        }
+        ensure!(next == rows as u64, "the M-tiles cover {next} rows of {rows}");
+        Ok(())
+    }
 }
 
 /// What a route table was built for: the chunk's tokens T, experts per token k, M-tile rows BM and
@@ -197,19 +236,71 @@ pub fn needs(p: &MoePrefillPlan, tokens: u32, mode: Combine) -> Vec<Need> {
     v
 }
 
+/// The one gate/up activation scale of a layer's `[E, 3]` (gate, up, down) `input_scale` table:
+/// the grouped kernels quantize each token once, at `input_scale[0]`, for every expert (design.md
+/// D2), which is right only when every gate and up scale is that value. Fails naming the first
+/// expert and projection that differs, or any scale that is not finite and positive
+/// (codex-review fp:2a875f8c409c).
+pub fn layer_input_scale(input_scale: &[f32]) -> Result<f32> {
+    ensure!(!input_scale.is_empty() && input_scale.len() % 3 == 0, "{} input scales are not [E, 3]", input_scale.len());
+    let proj = ["gate", "up", "down"];
+    if let Some(i) = input_scale.iter().position(|v| !(v.is_finite() && *v > 0.0)) {
+        bail!("expert {} {} input_scale is {}, not finite and positive", i / 3, proj[i % 3], input_scale[i]);
+    }
+    let g = input_scale[0];
+    if let Some(i) = (0..input_scale.len()).filter(|i| i % 3 != 2).find(|&i| input_scale[i].to_bits() != g.to_bits()) {
+        bail!("expert {} {} input_scale is {:e}, but expert 0 gate's is {g:e}: the grouped kernels quantize every token once at one gate/up scale per layer",
+            i / 3, proj[i % 3], input_scale[i]);
+    }
+    Ok(g)
+}
+
+/// What the loader found in one layer's routed-expert scales, which a grouped launch checks
+/// (it cannot read them back from the device on every launch).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayerScales {
+    /// Scale bytes that are zero or subnormal E4M3 (`load_plan::Bf12Pass::nonnormal_scales`).
+    pub nonnormal: u64,
+    /// [`layer_input_scale`] of the `input_scale` buffer's values, or why it failed.
+    pub input_scale: std::result::Result<f32, String>,
+}
+
+impl LayerScales {
+    /// The record for a layer with `nonnormal` such scale bytes and these `input_scale` values.
+    pub fn new(nonnormal: u64, input_scale: &[f32]) -> Self {
+        Self { nonnormal, input_scale: layer_input_scale(input_scale).map_err(|e| format!("{e:#}")) }
+    }
+}
+
+/// Fails unless `src`, the source an engine compiled, holds the grouped kernels generated for `p`
+/// (kernel-codegen "Grouped prefill launches go through a checked host call"): two plans of one
+/// model share kernel names but not their N group or tile bound, so an engine built for one chunk
+/// size must not launch with another's plan (codex-review fp:2bf00f15a8ba).
+pub fn check_compiled(src: &str, p: &MoePrefillPlan) -> Result<()> {
+    ensure!(src.contains(&crate::codegen::moe_prefill_source(p)),
+        "the engine's grouped kernels were not generated for this plan ({} tokens, BM = {}, N group {}): build the engine from the plan it launches with",
+        p.tokens, p.bm, p.down_group);
+    Ok(())
+}
+
 /// The checks a grouped launch passes before anything runs (kernel-codegen "Grouped prefill
 /// launches go through a checked host call"). It fails, naming what is wrong, when:
 /// - `tokens` is zero or over the plan's tokens;
-/// - `layer` has any routed-expert scale byte that is not normal E4M3 (`nonnormal`, the loader's
-///   count): the kernels convert scales by subtraction, which is wrong for those (design.md D3);
+/// - `layer` has any routed-expert scale byte that is not normal E4M3 (`scales.nonnormal`, the
+///   loader's count): the kernels convert scales by subtraction, which is wrong for those (design.md D3);
+/// - `layer`'s gate and up input scales are not one finite, positive value ([`layer_input_scale`]);
 /// - the route table was built for another T, k, BM or expert count;
 /// - a buffer [`needs`] lists is missing, short (or not exactly a weight buffer's size), or not
 ///   aligned for its widest access.
-pub fn check_launch(p: &MoePrefillPlan, layer: &str, nonnormal: u64, tokens: u32, routes: RouteShape, mode: Combine, bound: &[Bound]) -> Result<()> {
+pub fn check_launch(p: &MoePrefillPlan, layer: &str, scales: &LayerScales, tokens: u32, routes: RouteShape, mode: Combine, bound: &[Bound]) -> Result<()> {
     ensure!(tokens > 0, "{layer}: a grouped launch needs at least one token");
     ensure!(tokens <= p.tokens, "{layer}: a {tokens}-token chunk is over the {}-token grouped plan", p.tokens);
+    let nonnormal = scales.nonnormal;
     ensure!(nonnormal == 0,
         "{layer}: {nonnormal} routed-expert scale bytes are zero or subnormal E4M3, which the grouped kernels' scale conversion reads wrong");
+    if let Err(e) = &scales.input_scale {
+        bail!("{layer}: {e}");
+    }
     routes.check_for(p, tokens).with_context(|| layer.to_string())?;
     for need in needs(p, tokens, mode) {
         let b = bound.iter().find(|b| b.arg == need.arg).ok_or_else(|| anyhow::anyhow!("{layer}: no {} buffer is bound", need.arg))?;
@@ -252,7 +343,9 @@ pub fn parse_routes(b: &[u8], experts: u32) -> Result<LayerRoutes> {
     let word = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
     let (tokens, k) = (word(0), word(4));
     ensure!(tokens > 0 && k > 0, "the header says {tokens} tokens of {k} experts");
-    let n = tokens as usize * k as usize;
+    // Checked: a header's product can pass any length check once it wraps (codex-review fp:a34813541cf8).
+    let n = (tokens as usize).checked_mul(k as usize).filter(|n| n.checked_mul(8).is_some())
+        .ok_or_else(|| anyhow::anyhow!("the header says {tokens} tokens of {k}: {} bytes of ids and weights is past this machine's address range", u128::from(tokens) * u128::from(k) * 8))?;
     let body = b.len() - 8;
     if body < 8 * n {
         // The ids come first, then the weights: the first token either section leaves incomplete.
@@ -420,10 +513,26 @@ pub fn down_flops(rows: usize, hidden: u32, inter: u32) -> f64 {
     2.0 * rows as f64 * f64::from(hidden) * f64::from(inter)
 }
 
-/// Copies of the expert table the bench rotates through so that, between two reads of one copy,
-/// the launches read at least 3 x L2 bytes: one when the touched experts alone are that many bytes.
-pub fn bench_copies(touched_bytes: u64, l2_bytes: u64) -> usize {
-    usize::try_from((3 * l2_bytes).div_ceil(touched_bytes.max(1))).unwrap_or(usize::MAX).max(1)
+/// Copies of the expert table a timed stage rotates through, when each of its launches reads
+/// `stage_bytes` of weights and scales, so that between two reads of one expert in one copy the
+/// launches read at least 3 x L2 bytes: c copies put c x `stage_bytes` between them (the rest of
+/// that launch, c - 1 whole launches and the start of the next), and one copy is enough when
+/// `stage_bytes` alone is 3 x L2.
+pub fn bench_copies(stage_bytes: u64, l2_bytes: u64) -> usize {
+    usize::try_from((3 * l2_bytes).div_ceil(stage_bytes.max(1))).unwrap_or(usize::MAX).max(1)
+}
+
+/// One expert's `down` weight and scale bytes (H x I at 9/16 byte): the least any timed stage of
+/// the grouped bench reads per touched expert, so the stage that sets its copy count
+/// (codex-review fp:dfc5fae18bf2). `gate_up` reads twice that, the whole layer three times.
+pub fn down_expert_bytes(hidden: u32, inter: u32) -> u64 {
+    u64::from(hidden) * u64::from(inter) * 9 / 16
+}
+
+/// Copies the grouped bench allocates for `touched` experts: enough for every stage it times
+/// ([`bench_copies`] of the `down` stage, the one that reads least).
+pub fn bench_stage_copies(touched: usize, hidden: u32, inter: u32, l2_bytes: u64) -> usize {
+    bench_copies(touched as u64 * down_expert_bytes(hidden, inter), l2_bytes)
 }
 
 impl RouteTable {
@@ -440,7 +549,7 @@ pub use device::{launch, Activations, DeviceRoutes, Grouped, LayerExperts};
 
 #[cfg(feature = "cuda")]
 mod device {
-    use super::{check_launch, max_tiles, Bound, Combine, RouteShape, RouteTable};
+    use super::{check_compiled, check_launch, max_tiles, Bound, Combine, LayerScales, RouteShape, RouteTable};
     use crate::plan::MoePrefillPlan;
     use crate::runtime::Engine;
     use anyhow::{Context, Result};
@@ -460,21 +569,24 @@ mod device {
         pub input_scale: &'a CudaSlice<u8>,
     }
 
-    /// A chunk's route table on the device: what SHA-777 fills on the GPU, or a host-built table
-    /// copied up ([`DeviceRoutes::upload`]).
+    /// A chunk's route table on the device, made only by [`DeviceRoutes::upload`] from a table that
+    /// passed [`RouteTable::validate`]: its fields are private, so the indices the kernels follow
+    /// are the checked ones. SHA-777's device-built table needs its own checked constructor.
     pub struct DeviceRoutes {
-        pub shape: RouteShape,
-        pub row_token: CudaSlice<u32>,
-        pub row_weight: CudaSlice<f32>,
-        pub slot_row: CudaSlice<u32>,
+        shape: RouteShape,
+        row_token: CudaSlice<u32>,
+        row_weight: CudaSlice<f32>,
+        slot_row: CudaSlice<u32>,
         /// Four u32 per M-tile (expert, first row, rows, 0), at least the grid bound's entries.
-        pub tiles: CudaSlice<u32>,
-        pub tile_count: CudaSlice<u32>,
+        tiles: CudaSlice<u32>,
+        tile_count: CudaSlice<u32>,
     }
 
     impl DeviceRoutes {
-        /// Copies `t` to the device, its tiles padded to the grid bound for its tokens.
+        /// Checks `t` ([`RouteTable::validate`]) and copies it to the device, its tiles padded to the
+        /// grid bound for its tokens.
         pub fn upload(stream: &Arc<CudaStream>, t: &RouteTable) -> Result<Self> {
+            t.validate().context("the route table")?;
             let cap = usize::try_from(max_tiles(t.tokens, t.k, t.experts, t.bm))?;
             Ok(Self {
                 shape: t.shape(),
@@ -525,10 +637,12 @@ mod device {
     }
 
     impl<'r, 'b> Grouped<'r, 'b> {
-        /// Checks the buffers ([`check_launch`]) and binds them. Nothing is launched.
+        /// Checks that `e` compiled `p`'s grouped kernels ([`check_compiled`]) and the buffers
+        /// ([`check_launch`]), and binds them. Nothing is launched.
         #[allow(clippy::too_many_arguments)]
-        pub fn bind(e: &'r Engine, p: &'r MoePrefillPlan, layer: &str, nonnormal: u64, tokens: u32, w: &'r LayerExperts<'r>,
+        pub fn bind(e: &'r Engine, p: &'r MoePrefillPlan, layer: &str, scales: &LayerScales, tokens: u32, w: &'r LayerExperts<'r>,
                     routes: &'r DeviceRoutes, a: &'r mut Activations<'b>, mode: Combine) -> Result<Self> {
+            check_compiled(e.source(), p).with_context(|| layer.to_string())?;
             let s = e.stream();
             let mut b = vec![
                 bound(s, "gate_up.weight", w.gate_up_weight), bound(s, "gate_up.scale", w.gate_up_scale),
@@ -541,7 +655,7 @@ mod device {
             if let Some(d) = a.down_rows.as_deref() {
                 b.push(bound(s, "down_rows", d));
             }
-            check_launch(p, layer, nonnormal, tokens, routes.shape, mode, &b)?;
+            check_launch(p, layer, scales, tokens, routes.shape, mode, &b)?;
             for k in crate::codegen::MOE_PREFILL_KERNELS {
                 e.func(k).with_context(|| format!("{k} is not loaded: the engine was built without a grouped plan"))?;
             }
@@ -630,9 +744,9 @@ mod device {
     /// per N group, or the ordered rows and `moe_prefill_combine`). Nothing is launched unless
     /// [`check_launch`] passes on the bound buffers.
     #[allow(clippy::too_many_arguments)]
-    pub fn launch(e: &Engine, p: &MoePrefillPlan, layer: &str, nonnormal: u64, tokens: u32, w: &LayerExperts, routes: &DeviceRoutes,
+    pub fn launch(e: &Engine, p: &MoePrefillPlan, layer: &str, scales: &LayerScales, tokens: u32, w: &LayerExperts, routes: &DeviceRoutes,
                   a: &mut Activations, mode: Combine) -> Result<()> {
-        Grouped::bind(e, p, layer, nonnormal, tokens, w, routes, a, mode)?.run()
+        Grouped::bind(e, p, layer, scales, tokens, w, routes, a, mode)?.run()
     }
 }
 
@@ -825,11 +939,34 @@ pub const E4M3_MAX: u8 = 0x7e;
 ///
 /// The half step is at the kernel's own block scale, so a value check alone would pass a block
 /// given too large a scale (its codes all round to 0 within half a step). When `cols` is the whole
-/// row, each block's scale byte must also be within one E4M3 step (1/8, or 2^-9 below the normal
-/// range) of the f64 scale amax / 6 / `input_scale`, or both must saturate; a block that is not
-/// counts as an infinite excess.
+/// row, each block's scale byte must also be within one E4M3 code of [`scale_code`] of the f64
+/// scale amax / 6 / `input_scale` (codes, not a relative bound, so the check is one step wide at
+/// an exponent boundary too: codex-review fp:1a794cd8e363); a block that is not counts as an
+/// infinite excess.
 pub fn intermediate_excess(stored: &[u8], inter: usize, input_scale: f32, cols: &[usize], refs: &[f64]) -> f64 {
     intermediate_excess_counted(stored, inter, input_scale, cols, refs).0
+}
+
+/// The non-negative E4M3 code nearest `scale` (ties to the even code), saturating to
+/// [`E4M3_MAX`]: the block scale byte an exact quantizer stores. Positive E4M3 codes are in value
+/// order, so one code apart is one representable step, subnormals included.
+pub fn scale_code(scale: f64) -> u8 {
+    if !(scale > 0.0) {
+        return 0;
+    }
+    if scale >= 448.0 {
+        return E4M3_MAX;
+    }
+    let lo = (0..E4M3_MAX).rev().find(|&c| crate::fp4::e4m3(c) <= scale).unwrap_or(0);
+    let (a, b) = (scale - crate::fp4::e4m3(lo), crate::fp4::e4m3(lo + 1) - scale);
+    if a < b || (a == b && lo & 1 == 0) { lo } else { lo + 1 }
+}
+
+/// Whether a stored block scale byte is within one E4M3 code of [`scale_code`]`(want)`: the
+/// kernel computes amax in f32 from its own SiLU and product, so its scale may round to the
+/// neighbouring code, but not two away. A sign bit or NaN byte is never within.
+pub fn scale_within_one_code(byte: u8, want: f64) -> bool {
+    byte <= E4M3_MAX && (i16::from(byte) - i16::from(scale_code(want))).abs() <= 1
 }
 
 /// [`intermediate_excess`], and how many of the values were beyond a saturated block's range.
@@ -838,9 +975,7 @@ pub fn intermediate_excess_counted(stored: &[u8], inter: usize, input_scale: f32
     if cols.len() == inter && cols.iter().enumerate().all(|(j, &c)| j == c) {
         for (b, blk) in refs.chunks_exact(16).enumerate() {
             let want = blk.iter().fold(0f64, |a, &v| a.max(v.abs())) / 6.0 / f64::from(input_scale);
-            let got = crate::fp4::e4m3(scales[b]);
-            let ok = (scales[b] == E4M3_MAX && want >= 448.0) || (got - want).abs() <= (want / 8.0).max(2f64.powi(-9)) * (1.0 + 1e-9);
-            if !ok {
+            if !scale_within_one_code(scales[b], want) {
                 return (f64::INFINITY, 0);
             }
         }

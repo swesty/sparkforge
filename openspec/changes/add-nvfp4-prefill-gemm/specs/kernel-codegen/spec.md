@@ -65,9 +65,18 @@ For each M-tile, `gemm_moe_gate_up_fp4` SHALL gather its rows' quantized tokens.
 
 `gemm_moe_down_fp4` SHALL multiply each sorted row's f32 product by the expert's `down` `input_scale`, its `down` `weight_scale_2` and the row's routing weight. In atomic mode it SHALL add the result into the token's row of a BF16 accumulator, one `bf16x2` reduction to global memory per column pair, in the planned N-group order; it SHALL NOT clear the accumulator.
 
+
 #### Scenario: Accumulates onto existing values
 - **WHEN** the accumulator holds 1.0 everywhere before the launch
 - **THEN** every element afterwards is 1.0 plus the sum of that token's 10 weighted expert outputs, within tolerance
+
+### Requirement: The atomic combine's error is bounded by k BF16 half-steps
+
+Each atomic add rounds to BF16, so the atomic path's error per element SHALL be bounded by k half-steps of BF16 at the accumulator's magnitude, plus each contribution's own BF16 rounding, and not by the stage tolerance: k same-sign contributions under half a step can all be lost. Production SHALL keep the atomic BF16 path unless SHA-773's golden logprobs show the loss matters.
+
+#### Scenario: Aligned contributions under half a step
+- **WHEN** an element at 1.0 receives 10 contributions of 0.0035 each (half a BF16 step above 1.0 is 2^-8)
+- **THEN** the atomic path leaves it at 1.0, within the bound of 10 x 2^-8, and the ordered path gives 1.03125
 
 ### Requirement: The ordered mode sums each token's experts in slot order
 
@@ -85,13 +94,34 @@ The grouped kernels SHALL read expert weights and scales from the decode GEMV's 
 - **WHEN** a layer's grouped launch is bound
 - **THEN** its weight and scale arguments are the `gate_up.weight`, `gate_up.scale`, `down.weight` and `down.scale` buffers the decode GEMV reads
 
+### Requirement: A route table is validated before it reaches the device
+
+A route table SHALL reach the device only through a constructor that validates it: every row's token below T, a finite routing weight per row, `slot_row` a permutation of the rows whose slot (t, s) is a row of token t, and M-tiles of 1 to BM rows of an expert below E covering the rows in order.
+
+#### Scenario: Route table index out of range
+- **WHEN** a valid table's first row is given token T
+- **THEN** the upload fails naming the row and the token
+
+### Requirement: A grouped launch runs only kernels generated for its plan
+
+The host call SHALL fail before launching unless the engine's compiled source holds the grouped kernels generated for the launch's plan: plans of one model at two chunk sizes share kernel names but not their N group or tile bound.
+
+#### Scenario: Engine built for another chunk size
+- **WHEN** an engine compiled for 2,048 tokens (N group 20) is launched with the 4,096-token plan (N group 10)
+- **THEN** the launch fails before any GPU work, naming the plan the kernels were not generated for
+
 ### Requirement: Grouped prefill launches go through a checked host call
 
 A host call SHALL launch the grouped kernels for T tokens with the planned grid bound. It SHALL fail before launching when:
 - T exceeds the planned tokens;
 - a buffer is shorter than T and the plan need, or misaligned for its copies;
 - the route table was built for another T, k or BM;
-- the layer has any scale byte that is not normal E4M3.
+- the layer has any scale byte that is not normal E4M3;
+- the layer's gate and up `input_scale` values are not one finite, positive value across its experts, or any `down` `input_scale` is not finite and positive.
+
+#### Scenario: Gate and up input scales differ across experts
+- **WHEN** expert 0's gate and up input scales are 0.001 and expert 1's are 0.01
+- **THEN** the launch fails naming expert 1 and both values
 
 #### Scenario: Layer with a subnormal scale
 - **WHEN** a layer's routed-expert scales include one subnormal byte

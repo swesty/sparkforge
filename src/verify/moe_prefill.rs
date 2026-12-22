@@ -49,7 +49,7 @@ pub(super) struct Inputs<'a> {
     pub routes: &'a mp::LayerRoutes,
     pub syn: &'a Synthetic,
     pub packed: &'a [Vec<u8>; 4],
-    pub nonnormal: u64,
+    pub scales: mp::LayerScales,
 }
 
 impl Ctx<'_> {
@@ -75,7 +75,7 @@ impl Ctx<'_> {
         let sample = self.rng.bf16(64 * h);
         let syn = Synthetic::generate(gp.experts as usize, h, i, &sample, self.o.seed)?;
         let (packed, nonnormal) = syn.packed()?;
-        let inputs = Inputs { routes: &routes, syn: &syn, packed: &packed, nonnormal };
+        let inputs = Inputs { routes: &routes, syn: &syn, packed: &packed, scales: mp::LayerScales::new(nonnormal, &syn.input_scale) };
         let mut sizes = CHUNKS.to_vec();
         if !sizes.contains(&gp.tokens) {
             sizes.insert(0, gp.tokens);
@@ -136,7 +136,7 @@ impl Ctx<'_> {
         let layer = format!("random experts on layer {ROUTE_LAYER}'s routes");
         let run = |mode: Combine, acc: &mut CudaSlice<u16>, rows: Option<&mut CudaSlice<f32>>, q: &mut CudaSlice<u8>, inter: &mut CudaSlice<u8>| -> Result<()> {
             let mut a = mp::Activations { x: &d_x, q, inter, acc, down_rows: rows };
-            mp::launch(e, gp, &layer, inp.nonnormal, t, &w, &d_routes, &mut a, mode)?;
+            mp::launch(e, gp, &layer, &inp.scales, t, &w, &d_routes, &mut a, mode)?;
             s.synchronize()?;
             Ok(())
         };
@@ -252,15 +252,15 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// Times one chunk's atomic path stage by stage and whole, from DRAM: when the touched experts
-    /// are under 3 x L2 bytes, the launches rotate over copies of the expert table
-    /// ([`mp::bench_copies`]).
+    /// Times one chunk's atomic path stage by stage and whole, from DRAM: when a timed stage's
+    /// touched weights are under 3 x L2 bytes, the launches rotate over copies of the expert table,
+    /// as many as the `down` stage, which reads least, needs ([`mp::bench_stage_copies`]).
     #[allow(clippy::too_many_arguments)]
     fn moe_prefill_bench(&mut self, e: &Engine, gp: &MoePrefillPlan, inp: &Inputs, table: &RouteTable, w: &mp::LayerExperts, routes: &mp::DeviceRoutes,
                          x: &CudaSlice<u16>, q: &mut CudaSlice<u8>, inter: &mut CudaSlice<u8>, acc: &mut CudaSlice<u16>) -> Result<Bench> {
         let s = e.stream().clone();
         let touched = table.touched();
-        let copies = mp::bench_copies(touched as u64 * mp::expert_bytes(gp.hidden, gp.inter), self.p.target.l2_bytes);
+        let copies = mp::bench_stage_copies(touched, gp.hidden, gp.inter, self.p.target.l2_bytes);
         let [guw, gus, dnw, dns] = inp.packed;
         let extra: Vec<[CudaSlice<u8>; 4]> = (1..copies).map(|_| Ok([s.memcpy_stod(guw)?, s.memcpy_stod(gus)?, s.memcpy_stod(dnw)?, s.memcpy_stod(dns)?]))
             .collect::<Result<_>>()?;
@@ -274,7 +274,7 @@ impl Ctx<'_> {
         let mut a = mp::Activations { x, q, inter, acc, down_rows: None };
         let mut time = |stage: fn(&mut mp::Grouped) -> Result<()>| -> Result<f64> {
             super::time_us(&s, iters, |i| {
-                let mut g = mp::Grouped::bind(e, gp, &layer, inp.nonnormal, gp.tokens, &ws[i as usize % copies], routes, &mut a, Combine::Atomic)?;
+                let mut g = mp::Grouped::bind(e, gp, &layer, &inp.scales, gp.tokens, &ws[i as usize % copies], routes, &mut a, Combine::Atomic)?;
                 stage(&mut g)
             })
         };

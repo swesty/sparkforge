@@ -151,6 +151,10 @@ variant is a patch over the generator, run through `verify --bench --moe-routes`
   (2.0 ms a layer), from a G = 2 that only a 2-byte accumulator fits in L2.
 - BF16's cost is precision: the worst error is 69% of the tolerance (4K), against 2.5e-7 for f32. The BF16 output
   is also the residual stream's type, so SHA-777 needs no f32-to-BF16 pass after the layer.
+- The 69% is on random routes and outputs. Review (PR #155, codex fp:15917676051d) showed a worse case: k
+  contributions of one sign, each under half a BF16 step of the accumulator, are each rounded away, so the loss is
+  bounded by k half-steps (10 x 2^-8 = 3.9% at 1.0), not by the 1/64 stage tolerance. The kernel-codegen delta states
+  that bound. The user decided on 2026-12-22 to keep BF16 unless it shows accuracy problems on real outputs.
 - Untried: f32 `float2` atomics in N-group order (d) are the fallback if a later golden check (SHA-773) finds BF16
   accumulation too coarse.
 

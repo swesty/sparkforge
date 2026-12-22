@@ -447,7 +447,7 @@ fn without_a_grouped_plan_no_grouped_kernel_is_listed() {
 
 // ---- 5.4: the checked launch, on the host (no GPU, nothing launched) ----
 
-use sparkforge::moe_prefill::{check_launch, needs, Bound, Combine, RouteShape};
+use sparkforge::moe_prefill::{check_launch, needs, Bound, Combine, LayerScales, RouteShape};
 
 const LAYER: &str = "layers.7.mlp.experts";
 
@@ -460,8 +460,13 @@ fn shape(p: &MoePrefillPlan, tokens: u32) -> RouteShape {
     RouteShape { tokens, k: p.topk, bm: p.bm, experts: p.experts }
 }
 
+/// A layer whose scales the loader found fine but for `nonnormal` non-normal bytes.
+fn scales(nonnormal: u64) -> LayerScales {
+    LayerScales { nonnormal, input_scale: Ok(1.0) }
+}
+
 fn refusal(p: &MoePrefillPlan, nonnormal: u64, tokens: u32, routes: RouteShape, mode: Combine, b: &[Bound]) -> String {
-    format!("{:#}", check_launch(p, LAYER, nonnormal, tokens, routes, mode, b).expect_err("the launch is refused"))
+    format!("{:#}", check_launch(p, LAYER, &scales(nonnormal), tokens, routes, mode, b).expect_err("the launch is refused"))
 }
 
 #[test]
@@ -469,7 +474,7 @@ fn a_well_bound_launch_passes_in_both_modes_and_at_a_shorter_chunk() {
     let p = grouped(16_384);
     for mode in [Combine::Atomic, Combine::Ordered] {
         for t in [16_384, 4_096, 1] {
-            check_launch(&p, LAYER, 0, t, shape(&p, t), mode, &bind_all(&p, t, mode)).unwrap();
+            check_launch(&p, LAYER, &scales(0), t, shape(&p, t), mode, &bind_all(&p, t, mode)).unwrap();
         }
     }
     // The weight buffers are one layer's, whatever T: gate_up 512 x 1,280 x 2,560 / 2 bytes.
@@ -700,4 +705,148 @@ fn the_bench_floor_flops_and_copies_follow_the_routed_rows_and_touched_experts()
     // Touched experts come from the table's tiles, once per expert however many tiles it has.
     let t = RouteTable::build(&[3, 3, 3, 5], &[1.0; 4], 2, 2, 8, 2).unwrap();
     assert_eq!((t.tiles.len(), t.touched()), (3, 2));
+}
+
+// ---- PR #155 review cycle 1 ----
+
+#[test]
+fn an_engine_built_for_one_chunk_size_is_refused_with_another_sizes_plan() {
+    use sparkforge::moe_prefill::check_compiled;
+    // 2,048 and 4,096 tokens both tile at BM 64 but group 20 and 10 N-tiles: the kernel names and
+    // model shapes match, and the 2,048-token kernels would address 2,560..3,839 of 2,560 columns.
+    let (p2, p4) = (grouped(2048), grouped(4096));
+    assert_eq!((p2.bm, p4.bm, p2.down_group, p4.down_group), (64, 64, 20, 10));
+    let src2 = &codegen::generate(&plan_at(&raw(), 2048, &GB10)).files[0].1;
+    check_compiled(src2, &p2).unwrap();
+    let e = format!("{:#}", check_compiled(src2, &p4).unwrap_err());
+    assert!(e.contains("not generated for this plan (4096 tokens, BM = 64, N group 10)"), "{e}");
+}
+
+/// A valid 3-token, k = 2 table over 4 experts at BM 2.
+fn small_table() -> RouteTable {
+    RouteTable::build(&[0, 1, 1, 2, 0, 1], &[0.5; 6], 3, 2, 4, 2).unwrap()
+}
+
+#[test]
+fn a_route_table_with_an_index_outside_its_buffers_fails_validation() {
+    small_table().validate().unwrap();
+    let bad = |f: &dyn Fn(&mut RouteTable)| {
+        let mut t = small_table();
+        f(&mut t);
+        format!("{:#}", t.validate().unwrap_err())
+    };
+    // The review's case: a row's token past the chunk, which gate_up gathers and down adds into.
+    let e = bad(&|t| t.row_token[0] = 3);
+    assert!(e.contains("row 0's token 3 is not below 3"), "{e}");
+    let e = bad(&|t| t.slot_row[1] = 6);
+    assert!(e.contains("token 0, slot 1: row 6 is not below 6"), "{e}");
+    let e = bad(&|t| t.slot_row[1] = t.slot_row[0]);
+    assert!(e.contains("is another slot's too"), "{e}");
+    let e = bad(&|t| t.tiles[0][0] = 4);
+    assert!(e.contains("M-tile 0: expert 4 is not below 4"), "{e}");
+    let e = bad(&|t| t.tiles[0][2] = 0);
+    assert!(e.contains("M-tile 0: 0 rows, not 1..=2"), "{e}");
+    let e = bad(&|t| t.tiles[1][1] += 1);
+    assert!(e.contains("M-tile 1 starts at row"), "{e}");
+    let e = bad(&|t| { t.tiles.pop(); });
+    assert!(e.contains("the M-tiles cover 5 rows of 6"), "{e}");
+    let e = bad(&|t| t.row_weight[2] = f32::NAN);
+    assert!(e.contains("row 2's routing weight NaN is not finite"), "{e}");
+    let e = bad(&|t| { t.row_token.pop(); });
+    assert!(e.contains("5 row tokens, 6 row weights and 6 slot rows for 6 routed rows"), "{e}");
+}
+
+#[test]
+fn a_layer_whose_experts_have_different_gate_or_up_input_scales_is_refused() {
+    use sparkforge::moe_prefill::layer_input_scale;
+    // The review's case: expert 0's gate and up at 0.001, expert 1's at 0.01; down scales differ
+    // per expert and are allowed to.
+    let mut v = vec![0.001f32, 0.001, 0.5, 0.01, 0.01, 0.7];
+    let e = format!("{:#}", layer_input_scale(&v).unwrap_err());
+    assert!(e.contains("expert 1 gate input_scale is 1e-2, but expert 0 gate's is 1e-3"), "{e}");
+    v[3] = 0.001;
+    let e = format!("{:#}", layer_input_scale(&v).unwrap_err());
+    assert!(e.contains("expert 1 up input_scale"), "{e}");
+    v[4] = 0.001;
+    assert_eq!(layer_input_scale(&v).unwrap(), 0.001);
+    v[5] = 0.0;
+    assert!(format!("{:#}", layer_input_scale(&v).unwrap_err()).contains("expert 1 down input_scale is 0, not finite and positive"));
+    // The launch refuses the layer, naming it and the mismatch.
+    let p = grouped(4096);
+    let mixed = LayerScales::new(0, &[0.001, 0.001, 0.5, 0.01, 0.01, 0.7]);
+    let e = format!("{:#}", check_launch(&p, LAYER, &mixed, 4096, shape(&p, 4096), Combine::Atomic, &bind_all(&p, 4096, Combine::Atomic)).unwrap_err());
+    assert!(e.contains(LAYER) && e.contains("one gate/up scale per layer"), "{e}");
+}
+
+#[test]
+fn the_atomic_bf16_combine_loses_aligned_contributions_under_half_a_step() {
+    use sparkforge::reference::{bf2f, f2bf};
+    // The review's case: an accumulator at 1.0 and ten slots of 0.1 x 36/1024 each. Every bf16x2
+    // atomic rounds 1.0 + 0.0035 back to 1.0 (half a BF16 step above 1.0 is 2^-8), whatever the
+    // order, where the ordered path adds in f32 and rounds once.
+    let c = 0.1f32 * 36.0 / 1024.0;
+    let atomic = (0..10).fold(f2bf(1.0), |a, _| f2bf(bf2f(a) + bf2f(f2bf(c))));
+    let ordered = f2bf((0..10).fold(1.0f32, |a, _| a + c));
+    assert_eq!((bf2f(atomic), bf2f(ordered)), (1.0, 1.03125));
+    // So the atomic path's error is bounded by k half-steps of the accumulator, not by 1/64 of
+    // the largest value: 10 x 2^-8 here, 3.9% of 1.0 (kernel-codegen "atomic combine precision").
+    let want = 1.0 + 10.0 * f64::from(c);
+    assert!((want - 1.0) / want > 1.0 / 64.0 && want - 1.0 <= 10.0 * 2f64.powi(-8));
+}
+
+#[test]
+fn a_block_scale_two_e4m3_codes_from_the_reference_fails_at_an_exponent_boundary() {
+    use sparkforge::moe_prefill::{scale_code, scale_within_one_code};
+    // The review's case: a block of [12, 0, ...] at input scale 1 wants scale 2.0 (0x40). 1.875
+    // (0x3f) is the next code down; 1.75 (0x3e) is two, but within 1/8 of 2.0.
+    assert_eq!(scale_code(2.0), 0x40);
+    assert!(scale_within_one_code(0x3f, 2.0) && scale_within_one_code(0x41, 2.0));
+    assert!(!scale_within_one_code(0x3e, 2.0));
+    // Saturation and the subnormal range are one code apart too.
+    assert_eq!((scale_code(448.0), scale_code(1e6), scale_code(0.0)), (0x7e, 0x7e, 0x00));
+    assert!(scale_within_one_code(0x7e, 1e6) && !scale_within_one_code(0x7c, 1e6));
+    assert_eq!(scale_code(3.0 * 2f64.powi(-9)), 0x03);
+    assert!(scale_within_one_code(0x02, 3.0 * 2f64.powi(-9)) && !scale_within_one_code(0x05, 3.0 * 2f64.powi(-9)));
+    // Through the row check: scale 1.75 with code 6 (10.5) passes the value check alone, but the
+    // whole-row scale check fails it; 1.875 with code 6 (11.25) passes both.
+    let i = 16;
+    let cols: Vec<usize> = (0..i).collect();
+    let mut refs = vec![0.0f64; i];
+    refs[0] = 12.0;
+    let row = |scale: u8| {
+        let mut r = quantize_rows_f32(&[0.0; 16], i, 1.0);
+        r[0] = 0x07;
+        r[8] = scale;
+        r
+    };
+    assert_eq!(sparkforge::moe_prefill::intermediate_excess(&row(0x3e), i, 1.0, &cols[..1], &refs[..1]), 0.0);
+    assert_eq!(sparkforge::moe_prefill::intermediate_excess(&row(0x3e), i, 1.0, &cols, &refs), f64::INFINITY);
+    assert_eq!(sparkforge::moe_prefill::intermediate_excess(&row(0x3f), i, 1.0, &cols, &refs), 0.0);
+}
+
+#[test]
+fn bench_copies_cover_three_l2_for_every_timed_stage_with_ten_experts() {
+    use sparkforge::moe_prefill::{bench_copies, bench_stage_copies, down_expert_bytes, expert_bytes};
+    let (h, i, l2) = (2560, 640, 24u64 << 20);
+    // The review's case: every token on the same ten experts. down reads 9,216,000 bytes a launch,
+    // gate_up twice that, the whole layer three times.
+    let down = 10 * down_expert_bytes(h, i);
+    assert_eq!((down, 3 * down), (9_216_000, 10 * expert_bytes(h, i)));
+    let copies = bench_stage_copies(10, h, i, l2);
+    assert_eq!(copies, 9);
+    for (stage, bytes) in [("down", down), ("gate_up", 2 * down), ("layer", 3 * down)] {
+        assert!(copies as u64 * bytes >= 3 * l2, "{stage}: {copies} x {bytes} B");
+        assert!(bench_copies(bytes, l2) <= copies, "{stage}");
+    }
+    // A real chunk's hundreds of experts need one copy.
+    assert_eq!(bench_stage_copies(436, h, i, l2), 1);
+}
+
+#[test]
+fn a_route_header_whose_length_overflows_is_an_error_not_a_panic() {
+    // The review's case: 2^31 tokens of 2^30 slots in an 8-byte file.
+    let mut b = (1u32 << 31).to_le_bytes().to_vec();
+    b.extend((1u32 << 30).to_le_bytes());
+    let e = format!("{:#}", parse_routes(&b, 512).unwrap_err());
+    assert!(e.contains("2147483648 tokens of 1073741824") && (e.contains("address range") || e.contains("short of")), "{e}");
 }

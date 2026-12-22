@@ -395,6 +395,8 @@ pub struct Bf12Pass {
     /// bytes whose E4M3 value is zero or subnormal (weight-loading "The loader counts routed-expert
     /// scales that are not normal E4M3"). Every group whose scales were loaded has an entry.
     nonnormal_scales: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Per routed-expert group, its `input_scale` buffer's bytes (F32 `[E, 3]`), as loaded.
+    input_scales: std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
 }
 
 impl Bf12Pass {
@@ -402,6 +404,29 @@ impl Bf12Pass {
     /// what the grouped prefill launch checks before reading the scales as `byte - 0x40`.
     pub fn nonnormal_scales(&self) -> std::collections::BTreeMap<String, u64> {
         self.nonnormal_scales.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+
+    /// Per routed-expert group the load filled with activation scales (the W4A4 groups a grouped
+    /// prefill launch can run), what that launch checks of its scales: the non-normal count and
+    /// whether its gate and up input scales are one value (`moe_prefill::layer_input_scale`).
+    pub fn layer_scales(&self) -> std::collections::BTreeMap<String, crate::moe_prefill::LayerScales> {
+        let nonnormal = self.nonnormal_scales();
+        let inputs = self.input_scales.lock().map(|m| m.clone()).unwrap_or_default();
+        inputs.into_iter().map(|(g, b)| {
+            let v: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            let scales = crate::moe_prefill::LayerScales::new(nonnormal.get(&g).copied().unwrap_or(0), &v);
+            (g, scales)
+        }).collect()
+    }
+
+    /// Keeps `bytes`, at `offset` of the `total`-byte buffer `buffer`, when it is a routed-expert
+    /// group's `input_scale`.
+    fn keep_input_scales(&self, buffer: &str, offset: usize, bytes: &[u8], total: u64) -> Result<()> {
+        let Some(group) = buffer.strip_suffix(".input_scale").filter(|g| g.ends_with(".mlp.experts")) else { return Ok(()) };
+        let mut m = self.input_scales.lock().map_err(|_| anyhow::anyhow!("input scales poisoned"))?;
+        let buf = m.entry(group.to_string()).or_insert_with(|| vec![0; total as usize]);
+        buf.get_mut(offset..offset + bytes.len()).context("input_scale bytes past the buffer")?.copy_from_slice(bytes);
+        Ok(())
     }
 
     /// Adds the non-normal bytes of `scales`, the S0E5M3 contents of buffer `buffer`, to its group.
@@ -717,6 +742,7 @@ fn fill_buffer<D: Device>(dev: &mut D, ck: &Checkpoint, b: &Buffer, dst: &mut D:
             }
             at += len;
         }
+        pass.keep_input_scales(&b.name, b.offsets[start] as usize, &stage[..used], b.bytes)?;
         dev.write(dst, b.offsets[start] as usize, &stage[..used])?;
         for p in &b.pieces[start..i] {
             release(ck, p);
