@@ -165,7 +165,7 @@ wave tails and PDL on the 337 short launches (4.05 ms over floor together), MoE 
 GEMVs (1.4 ms), router (0.36 ms), then fewer bytes: FP8 or lossless 12-bit storage for the BF16 tensors
 (`lm_head` is 1.27 GB of BF16; SHA-916, SHA-781), and speculative decoding (SHA-775).
 
-### Lossless 12-bit storage for `lm_head` (`--bf16-storage bf12`, off by default)
+### Lossless 12-bit storage for `lm_head` (`--bf16-storage bf12`; the default, `auto`, since 2026-12-22)
 
 **Conclusion.** Storing `lm_head` in a lossless 12-bit form takes the 4K decode step from 33.4–33.6 ms to
 32.0–32.1 ms with the same output tokens, measured on spark-5 on 2026-12-20.
@@ -203,6 +203,11 @@ Runs: sparkforge-probes `runs/2026-12-19-SHA-916-bf12-verify-flash-next-227c106-
 `runs/2026-12-20-SHA-916-bf12-{b,c}{1..6}-4096`, order `SHA-916-decode-byte-budget/bf12-step/order-bf12.json`.
 
 ### Lossless 12-bit storage for the HyperConnection down linears (same option)
+
+Both sections were measured with `--bf16-storage bf12`, against runs without it. Since 2026-12-22 the default is
+`auto`, which plans Flash Next exactly as `bf12` does (`lm_head`, `hc_down_inject` and `hc_down_final` packed; only
+the storage name in the plan notes differs, `tests/bf12_storage.rs`); `--bf16-storage checkpoint` gives the old
+default.
 
 **Conclusion.** With `--bf16-storage bf12`, packing the HyperConnection down linears as well as `lm_head` takes the 4K
 decode step from 32.00–32.13 ms to 31.44–31.67 ms with the same output tokens, below SHA-916's 32 ms target, measured

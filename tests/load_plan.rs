@@ -1052,3 +1052,61 @@ fn the_normal_test_matches_every_e4m3_byte() {
         assert_eq!(sparkforge::repack::s0e5m3_is_normal(e4m3_to_s0e5m3(b).unwrap()), normal, "{b:#04x}");
     }
 }
+
+/// The weight bindings of `storage`'s decode program for `spec`, as `DecodeMemory::prepare` hands
+/// them to `assemble`.
+fn decode_bindings(spec: &ModelSpec, storage: sparkforge::plan::Bf16Storage) -> Vec<sparkforge::engine::binding::Buffer> {
+    use sparkforge::engine::program::DecodeProgram;
+    let p = sparkforge::plan::build_stored(spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 }, storage).unwrap();
+    let g = sparkforge::codegen::generate(&p);
+    let program = DecodeProgram::build(&p, 1).unwrap();
+    let bound = program.bind(&g).unwrap();
+    bound.launches.iter().flat_map(|l| l.args.iter().copied()).collect()
+}
+
+#[test]
+fn under_auto_a_kept_head_loads_as_stored_beside_packed_mixers() {
+    use sparkforge::engine::weights::assemble;
+    use sparkforge::plan::Bf16Storage;
+    // Hidden 256: the head (K = 256) has no by-lane layout, so `auto` keeps it; the residual of
+    // 1,024 gets the 12-bit down kernel.
+    let (spec, ck) = tiny_mixers("load-plan-auto", 256);
+    // The tiny model has no fused decode program, so the bindings follow the plan's 12-bit flags
+    // the way the decode binding does (`flash_next_binds_the_same_weights_under_auto_and_bf12`).
+    let p = sparkforge::plan::build_stored(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 }, Bf16Storage::Auto).unwrap();
+    let packs = |linear: &str| p.gemv.iter().find(|g| g.linear == linear).unwrap().bf12;
+    assert!(!packs("lm_head") && packs("hc_down_inject") && packs("hc_down_final"));
+    use sparkforge::engine::program::Stage;
+    let bindings: Vec<_> = mixer_bindings(Stage::MixAttention { layer: 0 }).into_iter().chain(mixer_bindings(Stage::MixFinal)).collect();
+    let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), bindings).unwrap();
+    let (n, k) = (spec.vocab as u64, 256u64);
+    assert_eq!(buffer(&packed, HEAD).bytes, n * k * 2, "the head loads as stored");
+    assert!(!packed.buffers.iter().any(|b| b.name.starts_with("lm_head.weight.bf12")), "no row or escape table for the head");
+    let res = 4 * 256;
+    for (module, tensor, rows) in [(MIX0, "input_mix_weight_down.weight", 8), (MIX0, "block_inject_weight.weight", 4), (MIXF, "input_mix_weight_down.weight", 8)] {
+        let name = format!("{module}.{tensor}");
+        assert!(!packed.buffers.iter().any(|b| b.name == name), "{name} is replaced");
+        for (suffix, bytes) in [(".bf12_by_thread", rows * res * 3 / 2), (".bf12_table", 8 * (rows + 1)), (".bf12_escapes", 4 * (rows * res / 512))] {
+            assert_eq!(buffer(&packed, &format!("{name}{suffix}")).bytes, bytes as u64, "{name}{suffix}");
+        }
+    }
+    let staging = packed.staging_bytes(&ck, 1 << 20) as usize;
+    let bufs = load(&mut Host, &ck, &packed, staging).unwrap();
+    verify(&mut Host, &ck, &packed, &bufs).unwrap();
+    assert!(bufs[packed.buffers.iter().position(|b| b.name == HEAD).unwrap()] == tensor(&ck, HEAD));
+    // `bf12` refuses the same checkpoint at planning, before any weight is read.
+    assert!(sparkforge::plan::build_stored(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 }, Bf16Storage::Bf12).is_err());
+}
+
+#[test]
+fn flash_next_binds_the_same_weights_under_auto_and_bf12() {
+    // `assemble` is a function of the checkpoint's load plan and these bindings, so equal bindings
+    // give Flash Next the same buffers and bytes under both storages.
+    use sparkforge::plan::Bf16Storage;
+    let s = ModelSpec::from_json(&common::raw().to_string(), None).unwrap();
+    let (auto, bf12) = (decode_bindings(&s, Bf16Storage::Auto), decode_bindings(&s, Bf16Storage::Bf12));
+    assert_eq!(auto, bf12);
+    let packed = |b: &[sparkforge::engine::binding::Buffer]| b.iter().filter_map(|b| b.checkpoint_name()).filter(|n| n.contains(".bf12")).collect::<std::collections::BTreeSet<_>>();
+    assert!(packed(&auto).contains("lm_head.weight.bf12") && packed(&auto).iter().any(|n| n.ends_with("input_mix_weight_down.weight.bf12_by_thread")));
+    assert!(packed(&decode_bindings(&s, Bf16Storage::Checkpoint)).is_empty());
+}

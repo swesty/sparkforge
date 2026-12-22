@@ -68,6 +68,21 @@ pub enum Bf16Storage {
     /// HyperConnection down linears (`hc_down_inject`, `hc_down_final`) when the mixer has 4
     /// streams.
     Bf12,
+    /// Each eligible matrix a 12-bit kernel takes in the 12-bit form, as under `Bf12`; an eligible
+    /// matrix `Bf12` would fail planning on keeps its stored form, and a plan note names it and the
+    /// reason. A model with no hybrid mixer plans as under `Checkpoint`, with no note.
+    Auto,
+}
+
+impl Bf16Storage {
+    /// The name the CLI and the plan notes use.
+    pub fn name(self) -> &'static str {
+        match self {
+            Bf16Storage::Checkpoint => "checkpoint",
+            Bf16Storage::Bf12 => "bf12",
+            Bf16Storage::Auto => "auto",
+        }
+    }
 }
 
 /// A HyperConnection mixer kernel (kernel-planning "HyperConnection mixers run as two kernels").
@@ -1458,9 +1473,20 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
     build_stored(m, t, o, Bf16Storage::Checkpoint).expect("checkpoint storage plans every model `build` plans")
 }
 
-/// Whether `storage` packs `lm` (the output head) into the 12-bit form, and when `bf12` was asked
-/// for and the head keeps its stored form, why. Fails when the head is eligible but its width has
-/// no 12-bit layout or its activation does not fit a block's shared memory.
+/// An eligible linear no 12-bit kernel takes. Under `bf12` planning fails, naming `subject` and
+/// `reason`; under `auto` the linear keeps its stored form and the returned note says why (the
+/// checkpoint advice is `bf12`'s alone).
+fn refuse(storage: Bf16Storage, subject: &str, reason: &str) -> anyhow::Result<String> {
+    match storage {
+        Bf16Storage::Auto => Ok(format!("{subject} keeps its stored form: {reason}")),
+        _ => anyhow::bail!("{subject} cannot be planned with BF16 storage {}: {reason}; run with {}", storage.name(), crate::bf12::FALLBACK),
+    }
+}
+
+/// Whether `storage` packs `lm` (the output head) into the 12-bit form, and when the head keeps
+/// its stored form under `bf12` or `auto`, why. Under `bf12` it fails when the head is eligible but
+/// its width has no 12-bit layout or its activation does not fit a block's shared memory; under
+/// `auto` that head keeps its stored form (`refuse`).
 fn packs_head(m: &ModelSpec, lm: &Linear, t: &Target, storage: Bf16Storage) -> anyhow::Result<(bool, Option<String>)> {
     if storage == Bf16Storage::Checkpoint {
         return Ok((false, None));
@@ -1472,42 +1498,50 @@ fn packs_head(m: &ModelSpec, lm: &Linear, t: &Target, storage: Bf16Storage) -> a
     } else if lm.format != WeightFormat::Bf16 {
         format!("lm_head is {:?}, not BF16, so it keeps its stored form", lm.format)
     } else {
-        use anyhow::Context;
-        crate::bf12::check_width(lm.k as usize).with_context(|| format!("lm_head (K = {}) cannot be planned with BF16 storage bf12", lm.k))?;
         // The 12-bit GEMV stages the activation like the BF16 GEMV: a width that does not fit a
         // block has no kernel, and a packed linear never falls back to another one.
-        let staged = plan_gemv(lm, t).smem_bytes;
-        anyhow::ensure!(staged <= t.smem_per_block_optin,
-            "lm_head (K = {}) cannot be planned with BF16 storage bf12: its GEMV stages {staged} B of activations in shared memory, above the {} B a block may use on {}",
-            lm.k, t.smem_per_block_optin, t.name);
-        return Ok((true, None));
+        let refusal = crate::bf12::check_width(lm.k as usize).err().map(|e| format!("{e:#}")).or_else(|| {
+            let staged = plan_gemv(lm, t).smem_bytes;
+            (staged > t.smem_per_block_optin).then(|| format!(
+                "its GEMV stages {staged} B of activations in shared memory, above the {} B a block may use on {}", t.smem_per_block_optin, t.name))
+        });
+        match refusal {
+            None => return Ok((true, None)),
+            Some(reason) => refuse(storage, &format!("lm_head (K = {})", lm.k), &reason)?,
+        }
     };
     Ok((false, Some(kept)))
 }
 
 /// The HyperConnection down linears `storage` packs into the 12-bit form (by thread, for the
-/// 12-bit down kernel): each BF16 `hc_down_inject` / `hc_down_final` that gets the down kernel.
-/// Fails, naming the linear, when the mixer's stream count is not the 4 the by-thread layout
-/// holds, its width has no by-thread layout, or its shape gets no down kernel (hidden not a
-/// multiple of 256 or above 8192, more injection rows than streams).
-fn packs_down(m: &ModelSpec, ls: &[Linear], t: &Target, storage: Bf16Storage) -> anyhow::Result<Vec<String>> {
-    use anyhow::Context;
-    let Some(h) = m.hybrid.as_ref().filter(|_| storage == Bf16Storage::Bf12) else { return Ok(vec![]) };
-    let mut packed = vec![];
+/// 12-bit down kernel): each BF16 `hc_down_inject` / `hc_down_final` that gets the down kernel;
+/// and, under `auto`, a note for each one that keeps its stored form. One gets no 12-bit kernel
+/// when the mixer's stream count is not the 4 the by-thread layout holds, its width has no
+/// by-thread layout, or its shape gets no down kernel (hidden not a multiple of 256 or above
+/// 8192, more injection rows than streams); under `bf12` that fails planning, naming the linear.
+fn packs_down(m: &ModelSpec, ls: &[Linear], t: &Target, storage: Bf16Storage) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let Some(h) = m.hybrid.as_ref().filter(|_| storage != Bf16Storage::Checkpoint) else { return Ok((vec![], vec![])) };
+    let (mut packed, mut kept) = (vec![], vec![]);
     for l in ls.iter().filter(|l| matches!(l.name.as_str(), "hc_down_inject" | "hc_down_final") && l.format == WeightFormat::Bf16) {
-        anyhow::ensure!(h.hc.streams as usize == crate::bf12::THREAD_CHUNKS,
-            "{} cannot be planned with BF16 storage bf12: the 12-bit down kernel reads a mixer of {} streams, this one has {}; run with {}",
-            l.name, crate::bf12::THREAD_CHUNKS, h.hc.streams, crate::bf12::FALLBACK);
-        crate::bf12::Layout::ByThread.check(l.k as usize).with_context(|| format!("{} (K = {}) cannot be planned with BF16 storage bf12", l.name, l.k))?;
-        // The 12-bit kernel has the BF16 down kernel's launch shape: a linear that gets no down
-        // kernel would be packed for a kernel that cannot run, so it fails here, never silently
-        // staying BF16.
-        anyhow::ensure!(plan_gemv_hc(l, m, t).is_some(),
-            "{} cannot be planned with BF16 storage bf12: the 12-bit down kernel runs hidden / 8 threads per row, so it needs hidden a multiple of 256 and at most 8192 and at most {} injection rows; this mixer has hidden {} and {} injection rows; run with {}",
-            l.name, h.hc.streams, m.hidden, l.n.saturating_sub(h.hc.lowrank), crate::bf12::FALLBACK);
-        packed.push(l.name.clone());
+        let refusal = if h.hc.streams as usize != crate::bf12::THREAD_CHUNKS {
+            Some((l.name.clone(), format!("the 12-bit down kernel reads a mixer of {} streams, this one has {}", crate::bf12::THREAD_CHUNKS, h.hc.streams)))
+        } else if let Err(e) = crate::bf12::Layout::ByThread.check(l.k as usize) {
+            Some((format!("{} (K = {})", l.name, l.k), format!("{e:#}")))
+        } else if plan_gemv_hc(l, m, t).is_none() {
+            // The 12-bit kernel has the BF16 down kernel's launch shape: a linear that gets no
+            // down kernel would be packed for a kernel that cannot run, so it is never packed.
+            Some((l.name.clone(), format!(
+                "the 12-bit down kernel runs hidden / 8 threads per row, so it needs hidden a multiple of 256 and at most 8192 and at most {} injection rows; this mixer has hidden {} and {} injection rows",
+                h.hc.streams, m.hidden, l.n.saturating_sub(h.hc.lowrank))))
+        } else {
+            None
+        };
+        match refusal {
+            None => packed.push(l.name.clone()),
+            Some((subject, reason)) => kept.push(refuse(storage, &subject, &reason)?),
+        }
     }
-    Ok(packed)
+    Ok((packed, kept))
 }
 
 /// `build` with BF16 storage chosen (`Bf16Storage`). `Checkpoint` gives `build`'s plan and never
@@ -1524,15 +1558,21 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let lm = Linear { name: "lm_head".into(), n: m.vocab, k: m.hidden, copies: 1, active: 1, format: formats.head(), per_token: 1 };
     let emb = m.vocab as f64 * m.hidden as f64 * formats.embed().bytes_per_elem();
     let (packed_head, head_kept) = packs_head(m, &lm, t, storage)?;
-    let packed_down = packs_down(m, &ls, t, storage)?;
-    if storage == Bf16Storage::Bf12 {
+    let (packed_down, down_kept) = packs_down(m, &ls, t, storage)?;
+    let name = storage.name();
+    // `auto` leaves the plan of a model with no hybrid mixer as it was: nothing in one is eligible.
+    if storage == Bf16Storage::Bf12 || (storage == Bf16Storage::Auto && m.hybrid.is_some()) {
         let packed: Vec<&str> = packed_head.then_some("lm_head").into_iter().chain(packed_down.iter().map(String::as_str)).collect();
-        match (head_kept, packed.is_empty()) {
-            (Some(kept), true) => notes.push(format!("BF16 storage bf12: {kept}; nothing is packed")),
-            (kept, _) => {
-                notes.extend(kept.map(|k| format!("BF16 storage bf12: {k}")));
-                notes.push(format!("BF16 storage bf12: packed in the lossless 12-bit form: {}", packed.join(", ")));
+        let mut kept: Vec<String> = head_kept.into_iter().chain(down_kept).collect();
+        if packed.is_empty() {
+            match kept.last_mut() {
+                Some(k) => k.push_str("; nothing is packed"),
+                None => kept.push("nothing is packed".into()),
             }
+        }
+        notes.extend(kept.iter().map(|k| format!("BF16 storage {name}: {k}")));
+        if !packed.is_empty() {
+            notes.push(format!("BF16 storage {name}: packed in the lossless 12-bit form: {}", packed.join(", ")));
         }
     }
     let is_down = |name: &str| packed_down.iter().any(|d| d == name);
@@ -1548,7 +1588,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
             // linear is budgeted at its packed bytes").
             head.bytes_per_token = crate::bf12::decode_bytes(head_n, head_k) as f64;
             head.shape += " (12-bit rows)";
-            notes.push(format!("BF16 storage bf12: lm_head is stored in the lossless 12-bit form and reads {:.1} MB per token in place of {:.1} MB ({:.1} MB resident with its escape table)",
+            notes.push(format!("BF16 storage {name}: lm_head is stored in the lossless 12-bit form and reads {:.1} MB per token in place of {:.1} MB ({:.1} MB resident with its escape table)",
                 head.bytes_per_token / 1e6, lm.bytes_one() / 1e6, crate::bf12::resident_bytes(head_n, head_k) as f64 / 1e6));
         }
         ops.push(head);
@@ -1561,7 +1601,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
             }
             let bf16: f64 = down_linears().map(|l| l.bytes_one() * l.per_token as f64).sum();
             let packed: f64 = down_linears().map(|l| crate::bf12::decode_bytes(l.n as usize, l.k as usize) as f64 * l.per_token as f64).sum();
-            notes.push(format!("BF16 storage bf12: the HyperConnection down linears are stored in the lossless 12-bit form and read {:.1} MB per token in place of {:.1} MB",
+            notes.push(format!("BF16 storage {name}: the HyperConnection down linears are stored in the lossless 12-bit form and read {:.1} MB per token in place of {:.1} MB",
                 packed / 1e6, bf16 / 1e6));
         }
         // A HyperConnection down kernel also combines and normalizes the residual state: it reads

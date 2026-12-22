@@ -399,3 +399,136 @@ fn every_mixer_stage_binds_both_matrices_packed_by_thread() {
     let e = DecodeProgram::build(&down_only, 1).unwrap().bind(&g16).unwrap_err().to_string();
     assert!(e.contains("gemv_hc_down"), "{e}");
 }
+
+/// `p`'s JSON with the storage name in its notes replaced by `bf12`.
+fn as_bf12(p: &Plan) -> String {
+    serde_json::to_string(p).unwrap().replace("BF16 storage auto:", "BF16 storage bf12:")
+}
+
+#[test]
+fn flash_next_under_auto_is_flash_next_under_bf12_apart_from_the_notes() {
+    let s = flash_next();
+    let (auto, bf12) = (stored(&s, Bf16Storage::Auto).unwrap(), stored(&s, Bf16Storage::Bf12).unwrap());
+    assert_eq!(as_bf12(&auto), serde_json::to_string(&bf12).unwrap());
+    assert!(storage_notes(&auto).iter().all(|n| n.starts_with("BF16 storage auto: ")), "{:?}", storage_notes(&auto));
+    assert!(storage_notes(&auto).contains(&"BF16 storage auto: packed in the lossless 12-bit form: lm_head, hc_down_inject, hc_down_final"));
+    assert_eq!(codegen::generate(&auto).files, codegen::generate(&bf12).files);
+}
+
+#[test]
+fn a_model_with_no_hybrid_mixer_plans_under_auto_as_stored_with_no_note() {
+    for config in ["configs/llama-3.1-8b.json", "configs/qwen3-30b-a3b.json"] {
+        let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
+        assert!(s.hybrid.is_none(), "{config}");
+        let (bf16, auto) = (stored(&s, Bf16Storage::Checkpoint).unwrap(), stored(&s, Bf16Storage::Auto).unwrap());
+        assert_eq!(serde_json::to_string(&auto).unwrap(), serde_json::to_string(&bf16).unwrap(), "{config}");
+        assert!(storage_notes(&auto).is_empty(), "{config}");
+    }
+}
+
+#[test]
+fn a_head_width_with_no_12_bit_layout_keeps_its_stored_form_under_auto() {
+    // Four streams of 256: the down linears take the 12-bit down kernel, the head (K = 256) has no
+    // by-lane layout.
+    let mut v = common::raw();
+    v["text_config"]["hidden_size"] = json!(256);
+    let s = ModelSpec::from_json(&v.to_string(), None).unwrap();
+    let (bf16, auto) = (stored(&s, Bf16Storage::Checkpoint).unwrap(), stored(&s, Bf16Storage::Auto).unwrap());
+    let notes = storage_notes(&auto);
+    assert!(notes.iter().any(|n| n.starts_with("BF16 storage auto: lm_head (K = 256) keeps its stored form: ") && n.contains("multiple of 512")
+        && !n.contains("--bf16-storage")), "{notes:?}");
+    assert!(notes.contains(&"BF16 storage auto: packed in the lossless 12-bit form: hc_down_inject, hc_down_final"), "{notes:?}");
+    let head = |p: &Plan| (serde_json::to_value(p.gemv.iter().find(|g| g.linear == "lm_head").unwrap()).unwrap(),
+        serde_json::to_value(p.ops.iter().find(|o| o.name == "lm_head").unwrap()).unwrap());
+    assert_eq!(head(&auto), head(&bf16), "the head keeps its BF16 GEMV and bytes");
+    let packed: std::collections::BTreeSet<&str> = auto.gemv.iter().filter(|g| g.bf12).map(|g| g.linear.as_str()).collect();
+    assert_eq!(packed, ["hc_down_inject", "hc_down_final"].into_iter().collect());
+    let e = format!("{:#}", stored(&s, Bf16Storage::Bf12).unwrap_err());
+    assert!(e.contains("lm_head (K = 256) cannot be planned with BF16 storage bf12") && e.contains("--bf16-storage checkpoint"), "{e}");
+}
+
+#[test]
+fn a_mixer_with_another_stream_count_keeps_its_down_linears_under_auto() {
+    let mut v = common::raw();
+    v["text_config"]["hc_count"] = json!(2);
+    let s = ModelSpec::from_json(&v.to_string(), None).unwrap();
+    let (bf16, auto) = (stored(&s, Bf16Storage::Checkpoint).unwrap(), stored(&s, Bf16Storage::Auto).unwrap());
+    let notes = storage_notes(&auto);
+    for name in ["hc_down_inject", "hc_down_final"] {
+        assert!(notes.iter().any(|n| n.starts_with(&format!("BF16 storage auto: {name} keeps its stored form: ")) && n.contains("4 streams, this one has 2")), "{name}: {notes:?}");
+    }
+    assert!(notes.contains(&"BF16 storage auto: packed in the lossless 12-bit form: lm_head"), "{notes:?}");
+    let downs = |p: &Plan| serde_json::to_value(p.gemv.iter().filter(|g| g.linear.starts_with("hc_down")).collect::<Vec<_>>()).unwrap();
+    assert_eq!(downs(&auto), downs(&bf16), "the down linears keep the BF16 down kernel");
+    assert!(stored(&s, Bf16Storage::Bf12).is_err());
+}
+
+#[test]
+fn a_mixer_shape_with_no_down_kernel_keeps_its_down_linears_under_auto() {
+    // Four streams of 128 and a tied head: nothing is eligible that a 12-bit kernel takes.
+    let mut v = common::raw();
+    v["text_config"]["hidden_size"] = json!(128);
+    v["tie_word_embeddings"] = json!(true);
+    v["text_config"]["tie_word_embeddings"] = json!(true);
+    let s = ModelSpec::from_json(&v.to_string(), None).unwrap();
+    let (bf16, auto) = (stored(&s, Bf16Storage::Checkpoint).unwrap(), stored(&s, Bf16Storage::Auto).unwrap());
+    let notes = storage_notes(&auto);
+    for name in ["hc_down_inject", "hc_down_final"] {
+        assert!(notes.iter().any(|n| n.starts_with(&format!("BF16 storage auto: {name} keeps its stored form: ")) && n.contains("this mixer has hidden 128")), "{name}: {notes:?}");
+    }
+    assert!(notes.last().unwrap().ends_with("; nothing is packed"), "{notes:?}");
+    assert_eq!(without_notes(&auto), without_notes(&bf16));
+    assert!(auto.gemv.iter().all(|g| !g.bf12));
+    assert!(stored(&s, Bf16Storage::Bf12).is_err());
+}
+
+#[test]
+fn the_tiny_hybrid_plans_under_auto_with_nothing_packed() {
+    // hidden 64: no head layout and no down kernel; the CLI's default plans it.
+    let s = ModelSpec::from_json(&common::tiny_config().to_string(), None).unwrap();
+    let (bf16, auto) = (stored(&s, Bf16Storage::Checkpoint).unwrap(), stored(&s, Bf16Storage::Auto).unwrap());
+    assert_eq!(without_notes(&auto), without_notes(&bf16));
+    let notes = storage_notes(&auto);
+    assert!(notes.iter().any(|n| n.contains("lm_head (K = 64) keeps its stored form")) && notes.last().unwrap().ends_with("; nothing is packed"), "{notes:?}");
+    assert!(stored(&s, Bf16Storage::Bf12).is_err());
+}
+
+fn plan_cli(args: &[&str]) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).arg("plan").args(args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn the_cli_plans_flash_next_in_12_bits_by_default_and_as_stored_with_checkpoint() {
+    let config = "configs/qwen3.8-flash-next-nvfp4.json";
+    let default = plan_cli(&[config]);
+    assert!(default.contains("note: BF16 storage auto: packed in the lossless 12-bit form: lm_head, hc_down_inject, hc_down_final"), "{default}");
+    for name in PACKED {
+        assert!(default.lines().any(|l| l.trim_start().starts_with(&format!("{name} ")) && l.contains("(12-bit rows)")), "{name}: {default}");
+    }
+    assert!(default.contains("(6.861 GB context-free)"), "{default}");
+    let checkpoint = plan_cli(&[config, "--bf16-storage", "checkpoint"]);
+    assert!(checkpoint.contains("(7.338 GB context-free)") && !checkpoint.contains("12-bit") && !checkpoint.contains("BF16 storage"), "{checkpoint}");
+    // A dense model's default plan is its checkpoint plan.
+    assert_eq!(plan_cli(&["configs/llama-3.1-8b.json"]), plan_cli(&["configs/llama-3.1-8b.json", "--bf16-storage", "checkpoint"]));
+}
+
+/// `generate --serve-steps` (dense BF16, no Flash Next decode) refuses an explicit storage option
+/// and accepts the default; the missing checkpoint fails after that check.
+#[cfg(feature = "cuda")]
+#[test]
+fn serve_steps_refuses_only_an_explicit_storage_option() {
+    let run = |extra: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge"))
+            .args(["generate", "/nonexistent/sparkforge-checkpoint", "--serve-steps"]).args(extra).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    for storage in ["checkpoint", "bf12", "auto"] {
+        let e = run(&["--bf16-storage", storage]);
+        assert!(e.contains("--bf16-storage applies to Flash Next decode, which --serve-steps does not run"), "{storage}: {e}");
+    }
+    let e = run(&[]);
+    assert!(!e.contains("--bf16-storage") && e.contains("sparkforge-checkpoint"), "{e}");
+}
