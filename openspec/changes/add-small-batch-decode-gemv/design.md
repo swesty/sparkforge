@@ -146,17 +146,50 @@ as measured in `knowledge/gb10.md`.
 
 The MXFP8 GEMV stays at one row per warp.
 
-### D4. Activations staged per width, with a fit rule
+### D4. Activations staged per width, with a fit rule and a direct-read rule (revised 2026-12-22)
 
 Staged x grows to M × 2K bytes. Every Flash Next shape fits the 101,376 B per-block limit at M = 8: the largest is
 K = 6,144 at 98,304 B. But that leaves one CTA per SM.
 
-**The rule.** The planner stages all M rows when M × 2K fits. A variant that does not fit stays `planned` with a note,
-which is today's rule extended.
+**The fit rule.** The planner stages all M rows when M × 2K fits. A variant that does not fit stays `planned` with a
+note, which is today's rule extended.
 
-**Deferred.** Whether K-chunked staging or L2 reads beat whole staging at large M × K is an open question below. It is
-deferred because it does not change the specs: the requirement fixes the fit rule and the speed targets, not the
-staging scheme.
+**The direct-read rule (task 3.2).** An MXFP8 variant reads x from global memory through L1 and L2 (no dynamic shared
+memory, no staging barrier) when staging would fit fewer than 3 CTAs per SM by shared memory alone:
+102,400 / (M × 2K + 1,024) < 3. On Flash Next that is K = 6,144 (`gdn_out_proj`, `qsa_o_proj`) at widths 3–8 and
+K = 2,560 (`gdn_in_proj`, `qsa_in_proj`, `shared_gate_up`) at widths 7–8. BF16 variants keep whole staging. The plan
+records `staging: direct` on the variant (`GemvPlan::staging`), absent for whole staging so plans without widths keep
+their bytes. The direct source is the staged template with its staging block replaced by a pointer to x, so the dot
+product, its order and its bits are unchanged.
+
+**Measured (spark-5, two runs of `verify --width-staging`, sparkforge-probes `runs/2026-12-21-SHA-979-widths-staging`
+and `-r2`), % of M = 1 GB/s, whole → K-chunked → direct:**
+
+| variant | CTAs/SM staged | run 1 | run 2 |
+|---|---|---|---|
+| `qsa_o_proj` m5 (K 6,144) | 1 | 73.6 → 82.9 → 92.2 | 67.1 → 82.5 → 91.5 |
+| `gdn_out_proj` m5 | 1 | 73.4 → 82.6 → 80.6 | 74.1 → 82.1 → 82.8 |
+| `gdn_out_proj` / `qsa_o_proj` m8 | 1 | 56.0 / 56.2 → ~71 → ~69 | 52.9–56.7 → ~70 → ~69 |
+| `gdn_in_proj` m8 (K 2,560) | 2 | 63.7 → 88.9 → 86.9 | 67.5 → 90.5 → 86.6 |
+| `qsa_in_proj` m8 | 2 | 72.0 → 89.3 → 89.3 | 81.0 → 99.8 → 99.7 |
+| `shared_gate_up` m8 | 2 | 56.4 → 54.6 → 53.1 | 56.1 → 55.1 → 53.4 |
+| `gdn_in_proj` m6 | 3 | 90.3 → 92.5 → 89.2 | 98.0 → 85.7 → 95.1 |
+
+Every variant and staging kept the M = 1 bits.
+
+**Why direct reads and not K-chunked staging.** Both beat whole staging below 3 CTAs, by similar amounts at K = 2,560.
+Direct reads win at K = 6,144 width 5 in both runs for `qsa_o_proj` and tie for `gdn_out_proj`. They also need no
+barriers and no new template: chunked staging needed a tile that divides K to avoid 216–255 registers and spills at
+K = 2,560 (nvcc 13.0). Inference (unverified): x is at most 96 KB, so it stays in the 24 MiB L2 and the warps' repeat
+reads are L2 hits, while the freed shared memory lets 4 CTAs overlap weight reads.
+
+**Counterexample.** `shared_gate_up` at width 8 is about 3 points slower with direct reads in both runs. It is kept
+under the rule because the loss is small, and the shared expert is about 1% of the step's bytes.
+
+**What remains below target after D4.** (a) K = 6,144 at width 8 still reaches only about 69% of M = 1 with any
+staging. (b) `shared_down` (K 640), `shared_gate_up` and `ple_value_proj` gain nothing from any staging. These have
+small grids (N 1,280–2,560), so the suspected cause is too few warps to hide latency once each carries M
+accumulators (unverified). Both go to SHA-1313, the tensor-core path, and are recorded in the PR with their numbers.
 
 ### D5. The grouped verify MoE layer
 
@@ -296,8 +329,9 @@ against that kernel.
 - **[Risk] Register growth at M = 8 drops a CTA per SM.** → Mitigation: the D3 cap on accumulators. The bench records
   registers per thread and CTAs per SM for each variant from the loaded function's attributes (the occupancy API).
 - **[Risk, measured] MXFP8 variants fall below the targets at M ≥ 6, and the K = 6,144 projections already at
-  M = 5.** For example, `gdn_in_proj` is at 66.9% of M = 1 at width 8 (D1). → Mitigation: task 3.2 compares staging
-  schemes and occupancy and records the shortfall with its cause if no scheme meets the target.
+  M = 5.** For example, `gdn_in_proj` is at 66.9% of M = 1 at width 8 (D1). → Mitigation: D4's direct-read rule
+  (task 3.2) lifts the variants that staging held below 3 CTAs per SM. The shortfalls that remain are listed in D4
+  with their suspected causes and go to SHA-1313.
 - **[Risk] The per-token conv-state layout does not fit SHA-775's rollback.** → Mitigation: the layout is agreed on
   SHA-775 before task 3.5 lands.
 - **[Risk] U varies 25–46 per layer and step to step**, so a fixed U_max grid idles CTAs. → Mitigation: idle groups
@@ -312,9 +346,8 @@ one in. Rollback is a revert.
 
 ## Open Questions
 
-- **Whole staging, K-chunked staging, or reading x through L1 or L2.** This covers every MXFP8 variant at M ≥ 6,
-  where 2 CTAs fit per SM (D1), and `gemv_gdn_out_proj` and `gemv_qsa_o_proj` (K = 6,144) at M ≥ 5. It is measured in
-  task 3.2 and decided by the 95%/90% targets. It does not change the specs.
+- **Whole staging, K-chunked staging, or reading x through L1 or L2: resolved, see D4.** MXFP8 variants read x
+  directly below 3 CTAs per SM; everything else stages whole.
 - **Fixed grid against persistent CTAs: resolved, the fixed grid stays.** The idle cost was measured as the gap between
   the layer's GB/s at recorded U and at U_max on the same grid, in three spark-5 runs (sparkforge-probes
   `runs/2026-12-21-SHA-979-widths-all-fix`, `-widths-bf12-fix`, `-widths-all`). At M = 5 the gap was −0.5%, 0.0% and

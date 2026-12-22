@@ -76,7 +76,7 @@ every width. Rows per warp MAY differ by width.
 
 ### Requirement: Width variants respect shared-memory and register limits
 
-A BF16 or MXFP8 variant stages its M activation rows, which takes M × 2 × K bytes.
+A staged variant takes M × 2 × K bytes of shared memory for its M activation rows.
 
 - When that exceeds the per-block shared-memory limit, the plan SHALL still record the variant, SHALL add a note naming
   it, its width and its bytes, and codegen SHALL leave it `planned`.
@@ -85,8 +85,8 @@ A BF16 or MXFP8 variant stages its M activation rows, which takes M × 2 × K by
   - rows per warp × M is at most 16.
 
 #### Scenario: Largest Flash Next staging
-- **WHEN** `gdn_out_proj` (K 6,144) is planned at width 8
-- **THEN** it stages 98,304 B, which fits the 101,376 B limit, and it has no shared-memory note
+- **WHEN** `lm_head` (BF16, K 2,560) is planned at width 8
+- **THEN** it stages 40,960 B, which fits the 101,376 B limit, and it has no shared-memory note
 
 #### Scenario: lm_head at width 8
 - **WHEN** Flash Next's `lm_head` is planned at width 8
@@ -95,6 +95,22 @@ A BF16 or MXFP8 variant stages its M activation rows, which takes M × 2 × K by
 #### Scenario: 12-bit lm_head at width 5
 - **WHEN** Flash Next is planned with `--bf16-storage bf12 --verify-rows 5`
 - **THEN** `lm_head` has a width-5 variant in the 12-bit form, with the packed bytes of its M = 1 kernel
+
+### Requirement: An MXFP8 width variant reads x directly where staging costs occupancy
+
+An MXFP8 width variant SHALL read its activation rows from global memory through L1 and L2, with no dynamic shared
+memory and no staging barrier, when staging all M rows would fit fewer than 3 CTAs per SM by shared memory alone
+(the target's shared memory per SM divided by M × 2 × K plus the 1,024 B reserved per block). It SHALL stage them
+otherwise. The plan SHALL record the choice on the variant, and SHALL leave it out of the plan for a staged one.
+
+#### Scenario: gdn_out_proj at width 8
+- **WHEN** Flash Next is planned with `--verify-rows 8`
+- **THEN** `gdn_out_proj`'s width-8 variant reads x directly with 0 B of dynamic shared memory, where staging would
+  take 98,304 B and fit 1 CTA per SM
+
+#### Scenario: gdn_in_proj at widths 6 and 7
+- **WHEN** Flash Next is planned with `--verify-rows 6,7`
+- **THEN** `gdn_in_proj`'s width-6 variant stages 30,720 B (3 CTAs per SM) and its width-7 variant reads x directly
 
 ### Requirement: A 12-bit width variant keeps the M = 1 kernel's CTAs per SM
 
