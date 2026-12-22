@@ -798,4 +798,4 @@ With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up` 
 
 #### Scenario: Ten experts
 - **WHEN** every token routes to the same ten Flash Next experts (`down` reads 9,216,000 bytes a launch)
-- **THEN** the bench rotates over 9 copies, and `gate_up`, `down` and the whole layer each read at least 3 x 24 MiB between two reads of a copy
+- **THEN** the bench rotates over 9 copies: between two reads of one expert in one copy, a stage reads the rest of that launch, 8 whole launches and the start of the next, 9 launches' bytes less that expert's (`down`: 82,944,000 - 921,600 bytes), so `gate_up`, `down` and the whole layer each read at least 3 x 24 MiB there

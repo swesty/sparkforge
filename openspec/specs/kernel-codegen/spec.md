@@ -704,7 +704,7 @@ The grouped kernels SHALL read expert weights and scales from the decode GEMV's 
 
 ### Requirement: A route table is validated before it reaches the device
 
-A route table SHALL reach the device only through a constructor that validates it: every row's token below T, a finite routing weight per row, `slot_row` a permutation of the rows whose slot (t, s) is a row of token t, M-tiles of 1 to BM rows of an expert below E covering the rows in order, and each token's k slots in k distinct experts.
+A route table SHALL reach the device only through a constructor that validates it: every row's token below T, a finite routing weight per row, `slot_row` a permutation of the rows whose slot (t, s) is a row of token t, M-tiles of 1 to BM rows of an expert below E covering the rows in order, no more M-tiles than the plan's M-tile bound for its T, k, E and BM, and each token's k slots in k distinct experts.
 
 #### Scenario: Repeated expert in a token
 - **WHEN** a route file gives one token expert 0 in all ten slots
@@ -713,6 +713,10 @@ A route table SHALL reach the device only through a constructor that validates i
 #### Scenario: Route table index out of range
 - **WHEN** a valid table's first row is given token T
 - **THEN** the upload fails naming the row and the token
+
+#### Scenario: More M-tiles than the bound
+- **WHEN** 4,096 tokens route to the same ten experts at BM 64, and each expert's 4,096 rows are split into 128 tiles of 32 rows
+- **THEN** validation fails naming 1,280 M-tiles against the bound of 1,152
 
 ### Requirement: A grouped launch runs only kernels generated for its plan
 
@@ -728,11 +732,15 @@ A host call SHALL launch the grouped kernels for T tokens with the planned grid 
 - the layer was checked for another expert count or width than the plan's;
 - T exceeds the planned tokens, or its M-tiles exceed CUDA's grid height;
 - a buffer is shorter than T and the plan need, or misaligned for its copies;
-- the route table was built for another T, k or BM.
+- the route table was built for another T, k, BM or expert count.
 
 #### Scenario: Chunk larger than planned
 - **WHEN** a 16,385-token chunk is launched on a plan for 16,384 tokens
 - **THEN** the launch fails naming both lengths
+
+#### Scenario: Route table for another expert count
+- **WHEN** a table built for 1,024 experts, using expert 512, is launched on a 512-expert plan
+- **THEN** the launch fails naming both expert counts
 
 ### Requirement: A grouped launch takes a layer's buffers only as a checked layer
 

@@ -985,3 +985,39 @@ fn a_layer_checked_once_cannot_vouch_for_another_layers_buffers() {
     f[4].data = Some(f32_bytes(&ws));
     assert!(layer_refusal(&p, &f).contains("expert 2 up weight_scale_2 is NaN"));
 }
+
+// ---- PR #156 (archive) review cycle 1: spec statements the code already enforced ----
+
+#[test]
+fn a_route_table_built_for_another_expert_count_is_refused_at_launch() {
+    use sparkforge::moe_prefill::RouteTable;
+    // The review's case: a table for 1,024 experts that uses expert 512, on a 512-expert plan.
+    let ids: Vec<i32> = (503..513).collect();
+    let t = RouteTable::build(&ids, &[0.1; 10], 1, 10, 1024, 64).unwrap();
+    t.validate().unwrap();
+    let e = format!("{:#}", t.check_for(&grouped(4_096), 1).unwrap_err());
+    assert!(e.contains("1024 experts") && e.contains("512 experts"), "{e}");
+}
+
+#[test]
+fn a_route_table_with_more_tiles_than_the_plan_bound_fails_validation() {
+    use sparkforge::moe_prefill::{max_tiles, RouteTable};
+    // The review's case: 4,096 tokens on the same ten experts, each expert's 4,096 rows split into
+    // 128 tiles of 32 rows (legal sizes at BM 64): 1,280 tiles against a bound of 1,152.
+    let ids: Vec<i32> = (0..4_096).flat_map(|_| 0..10).collect();
+    let mut t = RouteTable::build(&ids, &vec![0.1; ids.len()], 4_096, 10, 512, 64).unwrap();
+    t.validate().unwrap();
+    t.tiles = t.tiles.iter().flat_map(|&[e, first, n]| [[e, first, n / 2], [e, first + n / 2, n - n / 2]]).collect();
+    assert_eq!((t.tiles.len(), max_tiles(4_096, 10, 512, 64)), (1_280, 1_152));
+    let e = format!("{:#}", t.validate().unwrap_err());
+    assert!(e.contains("1280 M-tiles exceed the grid bound 1152"), "{e}");
+}
+
+#[test]
+fn the_down_group_is_one_tile_when_even_one_tile_is_over_half_the_l2() {
+    // One 128-column tile's BF16 slice is T x 256 B; half of GB10's 24 MiB L2 is 12,582,912 B.
+    // 49,152 tokens fit it exactly; 49,153 do not, and the plan still runs one tile per group.
+    assert_eq!(49_152 * 256, 12_582_912);
+    assert_eq!(grouped(49_152).down_group, 1);
+    assert_eq!(grouped(49_153).down_group, 1);
+}

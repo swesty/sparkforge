@@ -730,8 +730,12 @@ The M-tile bound is the grouped GEMMs' grid height, so a chunk whose bound excee
 
 ### Requirement: The down kernel's N groups keep the accumulator slice in L2
 
-The grouped `down` plan SHALL group G of the hidden width's 128-column N-tiles, where G is the largest divisor of hidden / 128 for which the BF16 accumulator slice, T x G x 128 x 2 bytes, is at most half the target's L2, and at least 1. Every M-tile SHALL run for one group before any M-tile starts the next group.
+The grouped `down` plan SHALL group G of the hidden width's 128-column N-tiles, where G is the largest divisor of hidden / 128 for which the BF16 accumulator slice, T x G x 128 x 2 bytes, is at most half the target's L2; when no divisor fits, G SHALL be 1. Every M-tile SHALL run for one group before any M-tile starts the next group.
 
 #### Scenario: Flash Next at two chunk sizes on GB10
 - **WHEN** the group is sized for 16,384 tokens, and again for 4,096 tokens (hidden 2,560, so 20 N-tiles; L2 24 MiB)
 - **THEN** G is 2 for the first (8 MiB) and 10 for the second (10 MiB)
+
+#### Scenario: One tile over half the L2
+- **WHEN** Flash Next is planned for 49,152 and for 49,153 tokens on GB10
+- **THEN** G is 1 for both: one tile's slice is exactly 12 MiB for the first and over it for the second, which still gets a grouped plan
