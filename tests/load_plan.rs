@@ -581,13 +581,9 @@ extern "C" __global__ void publish(const unsigned *pos, const unsigned char *wei
     }
 }
 
-#[cfg(feature = "cuda")]
-#[test]
-fn flash_next_generate_replays_complete_graph_on_gb10() {
-    if std::env::var_os("SPARKFORGE_TEST_FLASH_NEXT_GENERATE").is_none() {
-        return;
-    }
-
+/// The tiny hybrid config at the shapes the fused decode program takes (hidden 256: four streams
+/// of 256 for the HyperConnection down kernel, a 256-wide head).
+fn decodable_tiny_config() -> serde_json::Value {
     use serde_json::json;
     let mut config = common::tiny_config();
     let text = config["text_config"].as_object_mut().unwrap();
@@ -600,6 +596,17 @@ fn flash_next_generate_replays_complete_graph_on_gb10() {
         text.insert(name.into(), json!(value));
     }
     text.get_mut("rope_parameters").unwrap()["mrope_section"] = json!([8, 4, 4]);
+    config
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn flash_next_generate_replays_complete_graph_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_FLASH_NEXT_GENERATE").is_none() {
+        return;
+    }
+
+    let config = decodable_tiny_config();
     let spec = ModelSpec::from_json(&config.to_string(), None).unwrap();
     let ts = common::hybrid_tensors(&spec, "layers.1.ple", common::TINY_TABLE_ROWS);
     let dir = common::write_hybrid("generate", &config, &ts, &common::TINY_VOCAB_SIZES);
@@ -1066,27 +1073,46 @@ fn decode_bindings(spec: &ModelSpec, storage: sparkforge::plan::Bf16Storage) -> 
 
 #[test]
 fn under_auto_a_kept_head_loads_as_stored_beside_packed_mixers() {
-    use sparkforge::engine::weights::assemble;
+    use sparkforge::engine::{binding::Buffer as Binding, program::{DecodeProgram, Stage}, weights::assemble};
     use sparkforge::plan::Bf16Storage;
     // Hidden 256: the head (K = 256) has no by-lane layout, so `auto` keeps it; the residual of
-    // 1,024 gets the 12-bit down kernel.
-    let (spec, ck) = tiny_mixers("load-plan-auto", 256);
-    // The tiny model has no fused decode program, so the bindings follow the plan's 12-bit flags
-    // the way the decode binding does (`flash_next_binds_the_same_weights_under_auto_and_bf12`).
+    // 1,024 gets the 12-bit down kernel. The mixer matrices are trained-like so they pack.
+    let config = decodable_tiny_config();
+    let s = ModelSpec::from_json(&config.to_string(), None).unwrap();
+    let ts = common::hybrid_tensors(&s, "layers.1.ple", common::TINY_TABLE_ROWS);
+    let d = common::write_hybrid("load-plan-auto", &config, &ts, &common::TINY_VOCAB_SIZES);
+    for (t, ..) in ts.iter().filter(|t| t.0.ends_with("input_mix_weight_down.weight") || t.0.ends_with("block_inject_weight.weight")) {
+        rewrite_bf16(&d, t, |row, col| if (row, col) == (0, 0) { 0 } else { trained(row, col) });
+    }
+    let dir = resolve_checkpoint_dir(&d).unwrap();
+    let (spec, ck) = (spec_from_checkpoint(&dir, None, None).unwrap(), Checkpoint::open_dir(&dir).unwrap());
+    // The production path: plan, source, decode program, binding (`DecodeMemory::prepare`).
     let p = sparkforge::plan::build_stored(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128 }, Bf16Storage::Auto).unwrap();
-    let packs = |linear: &str| p.gemv.iter().find(|g| g.linear == linear).unwrap().bf12;
-    assert!(!packs("lm_head") && packs("hc_down_inject") && packs("hc_down_final"));
-    use sparkforge::engine::program::Stage;
-    let bindings: Vec<_> = mixer_bindings(Stage::MixAttention { layer: 0 }).into_iter().chain(mixer_bindings(Stage::MixFinal)).collect();
+    let g = sparkforge::codegen::generate(&p);
+    let program = DecodeProgram::build(&p, 1).unwrap();
+    let bound = program.bind(&g).unwrap();
+    let bindings: Vec<Binding> = bound.launches.iter().flat_map(|l| l.args.iter().copied()).collect();
+    assert!(bindings.contains(&Binding::Weight(Stage::Head, "lm_head.weight")), "the head binds its stored matrix");
+    assert!(!bindings.iter().any(|b| matches!(b, Binding::Packed(Stage::Head, _))), "and nothing packed");
+    let mixers: Vec<Stage> = bound.launches.iter().filter(|l| l.kernel.entry.starts_with("gemv_hc_down")).map(|l| l.stage).collect();
+    assert!(!mixers.is_empty() && mixers.contains(&Stage::MixFinal));
+    for stage in &mixers {
+        for b in mixer_bindings(*stage) {
+            assert!(bindings.contains(&b), "{b:?}");
+        }
+    }
     let packed = assemble(&ck, plan(&ck, &spec, PleMode::Disk).unwrap(), bindings).unwrap();
     let (n, k) = (spec.vocab as u64, 256u64);
     assert_eq!(buffer(&packed, HEAD).bytes, n * k * 2, "the head loads as stored");
     assert!(!packed.buffers.iter().any(|b| b.name.starts_with("lm_head.weight.bf12")), "no row or escape table for the head");
     let res = 4 * 256;
-    for (module, tensor, rows) in [(MIX0, "input_mix_weight_down.weight", 8), (MIX0, "block_inject_weight.weight", 4), (MIXF, "input_mix_weight_down.weight", 8)] {
+    for (module, tensor) in [(MIX0, "input_mix_weight_down.weight"), (MIX0, "block_inject_weight.weight"), (MIXF, "input_mix_weight_down.weight")] {
         let name = format!("{module}.{tensor}");
         assert!(!packed.buffers.iter().any(|b| b.name == name), "{name} is replaced");
-        for (suffix, bytes) in [(".bf12_by_thread", rows * res * 3 / 2), (".bf12_table", 8 * (rows + 1)), (".bf12_escapes", 4 * (rows * res / 512))] {
+        // Rows from the checkpoint's shape; the three buffers at the sizes that shape fixes.
+        let rows = ck.tensors[&format!("model.language_model.{name}")].shape[0] as usize;
+        assert_eq!(buffer(&packed, &format!("{name}.bf12_table")).bytes, 8 * (rows as u64 + 1), "{name}");
+        for (suffix, bytes) in [(".bf12_by_thread", rows * res * 3 / 2), (".bf12_escapes", 4 * (rows * res / 512))] {
             assert_eq!(buffer(&packed, &format!("{name}{suffix}")).bytes, bytes as u64, "{name}{suffix}");
         }
     }

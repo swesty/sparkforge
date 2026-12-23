@@ -46,8 +46,9 @@ See proposal.md for why. Current state (sparkforge `4cafcc1`):
    §4 and §9: at most 29 escapes per row against 64, at most 41 per injection table against 80).
 
 4. **CLI default.** `Storage` gains `Auto`; `Common.bf16_storage` defaults to `auto`. On `generate` the field becomes
-   `Option<Storage>` with no clap default, resolved to `Auto` for decode; `--serve-steps` rejects `Some(_)` only, so
-   the default no longer trips it. Alternative: keep a clap default and ask clap whether the value came from the
+   `Option<Storage>` with no clap default, resolved to `Auto` for decode; `--serve-steps` rejects only an explicit
+   `bf12` or `auto` (no option and an explicit `checkpoint`, which it accepted before, still run it), so the default
+   no longer trips it. Alternative: keep a clap default and ask clap whether the value came from the
    command line. Rejected: the derive API does not expose the value source without dropping to `ArgMatches`.
 
 5. **Measurement.** No kernel source changes, so `verify --bench` of Flash Next with no option (now `auto`) must

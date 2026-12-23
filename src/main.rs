@@ -1025,7 +1025,10 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "cuda")]
         Cmd::Generate { serve_steps: true, dir, capacity, cuda_include, bf16_storage, .. } => {
-            anyhow::ensure!(bf16_storage.is_none(), "--bf16-storage applies to Flash Next decode, which --serve-steps does not run");
+            // The step pipe serves dense BF16 as the checkpoint stores it: no option or an explicit
+            // `checkpoint` (accepted before `auto` existed) runs it, a packing storage does not.
+            anyhow::ensure!(matches!(bf16_storage, None | Some(Storage::Checkpoint)),
+                "--bf16-storage bf12 and auto apply to Flash Next decode, which --serve-steps does not run; omit the option or pass checkpoint");
             serve_steps(&dir, capacity, &cuda_include)?;
         }
         #[cfg(feature = "cuda")]

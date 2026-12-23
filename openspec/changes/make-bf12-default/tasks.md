@@ -8,7 +8,7 @@
 
 ## 2. CLI default
 
-- [x] 2.1 Add `auto` to the `Storage` value enum and make it the default of `--bf16-storage` on `plan`, `emit`, `load`, `verify` and `generate`; on `generate` take `Option<Storage>` resolved to `auto`, and let `--serve-steps` reject only an explicit value. Update the option's help text. Verify: a CLI test runs `plan configs/qwen3.8-flash-next-nvfp4.json` with no option and finds the three packed linears and the 12-bit byte budget, and with `--bf16-storage checkpoint` finds the 7.34 GB budget; `cargo check --features cuda` passes.
+- [x] 2.1 Add `auto` to the `Storage` value enum and make it the default of `--bf16-storage` on `plan`, `emit`, `load`, `verify` and `generate`; on `generate` take `Option<Storage>` resolved to `auto`, and let `--serve-steps` reject only an explicit `bf12` or `auto` (no option and an explicit `checkpoint` still run it). Update the option's help text. Verify: a CLI test runs `plan configs/qwen3.8-flash-next-nvfp4.json` with no option and finds the three packed linears and the 12-bit byte budget, and with `--bf16-storage checkpoint` finds the 7.34 GB budget; `cargo check --features cuda` passes.
 - [x] 2.2 Update README (`--bf16-storage` paragraph: values, default `auto`, what `auto` keeps; the plan example lines), `docs/performance.md` and the "off by default" rows in `knowledge/playbooks/gemv-m1.md` and `knowledge/playbooks/hyperconnection.md`. Verify: `cargo test --test knowledge` passes and `grep -rn "off by default" README.md docs knowledge` no longer describes 12-bit storage.
 
 ## 3. GB10 checks (spark-5)

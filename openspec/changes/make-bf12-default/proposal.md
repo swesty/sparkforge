@@ -23,8 +23,8 @@ hybrid models (the tiny hybrid test checkpoint, hidden 256, has an `lm_head` K t
 - A matrix whose data does not fit the 12-bit form (more than 64 escapes in a row, or more than the escape table
   holds) still fails the load under `auto`, naming the tensor and `--bf16-storage checkpoint`. The fit depends on the
   weights, which are read after the plan's memory budget is fixed; Flash Next's checkpoint fits (measured).
-- `generate --serve-steps` (dense BF16 step pipe) keeps rejecting an explicit `--bf16-storage` and no longer trips
-  on the default.
+- `generate --serve-steps` (dense BF16 step pipe) runs as before with no option or an explicit `--bf16-storage
+  checkpoint`, and rejects an explicit `bf12` or `auto`; the new default does not trip it.
 
 Expected effect on GB10: Flash Next's default 4K decode step goes from 33.4-33.6 ms (about 29.8 tok/s) to about
 31.4-31.7 ms (about 31.7 tok/s), the `bf12` figure, since `auto` packs the same three linears. Measured with a paired
