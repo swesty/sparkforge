@@ -429,6 +429,20 @@ fn a_model_with_no_hybrid_mixer_plans_under_auto_as_stored_with_no_note() {
 }
 
 #[test]
+fn a_tied_dense_model_plans_under_auto_as_stored_with_no_note() {
+    // A dense model has no hybrid mixer, so a tied head adds no note under `auto` (kernel-planning
+    // "A model that is not hybrid keeps its plan by default"); `bf12` still says nothing is packed.
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap()).unwrap();
+    v["tie_word_embeddings"] = json!(true);
+    let s = ModelSpec::from_json(&v.to_string(), None).unwrap();
+    assert!(s.tie_embeddings && s.hybrid.is_none());
+    let (bf16, auto, bf12) = (stored(&s, Bf16Storage::Checkpoint).unwrap(), stored(&s, Bf16Storage::Auto).unwrap(), stored(&s, Bf16Storage::Bf12).unwrap());
+    assert_eq!(serde_json::to_string(&auto).unwrap(), serde_json::to_string(&bf16).unwrap());
+    assert!(storage_notes(&auto).is_empty());
+    assert!(storage_notes(&bf12).iter().any(|n| n.contains("nothing is packed")), "{:?}", storage_notes(&bf12));
+}
+
+#[test]
 fn a_head_width_with_no_12_bit_layout_keeps_its_stored_form_under_auto() {
     // Four streams of 256: the down linears take the 12-bit down kernel, the head (K = 256) has no
     // by-lane layout.
