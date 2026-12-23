@@ -620,11 +620,13 @@ embedding; `hc_down_inject` and `hc_down_final`. The plan SHALL list which linea
 - **THEN** no linear is packed and the plan is the one the model had before 12-bit storage existed, byte for byte
 
 #### Scenario: A model that is not hybrid keeps its plan by default
-- **WHEN** a dense or MoE model (no hybrid mixer, so no eligible linear) is planned with no storage option
+- **WHEN** a dense or MoE model (no hybrid mixer, so no eligible linear) is planned with no storage option or with
+  `auto`, whether or not it ties `lm_head` to the embedding
 - **THEN** its plan is its `checkpoint` plan byte for byte, with no storage note
 
 #### Scenario: A tied head stays BF16
-- **WHEN** `bf12` or `auto` storage is selected and the model ties `lm_head` to the embedding
+- **WHEN** `bf12` storage is selected, or `auto` storage for a hybrid model, and the model ties `lm_head` to the
+  embedding
 - **THEN** the head is planned in its stored form and a plan note says why
 
 #### Scenario: Nothing eligible
