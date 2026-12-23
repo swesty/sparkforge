@@ -23,8 +23,12 @@ enum Storage {
     /// As the checkpoint stores them, 2 bytes a weight
     Checkpoint,
     /// Lossless 12-bit rows for each eligible matrix of a hybrid model (lm_head when BF16 and
-    /// untied, the HyperConnection down and injection matrices when the mixer has 4 streams)
+    /// untied, the HyperConnection down and injection matrices when the mixer has 4 streams);
+    /// planning fails on an eligible matrix no 12-bit kernel takes
     Bf12,
+    /// As bf12 for each eligible matrix a 12-bit kernel takes; any other keeps its stored form and
+    /// the plan notes say why. A model with no hybrid mixer plans as with checkpoint
+    Auto,
 }
 
 impl From<Storage> for plan::Bf16Storage {
@@ -32,6 +36,7 @@ impl From<Storage> for plan::Bf16Storage {
         match s {
             Storage::Checkpoint => plan::Bf16Storage::Checkpoint,
             Storage::Bf12 => plan::Bf16Storage::Bf12,
+            Storage::Auto => plan::Bf16Storage::Auto,
         }
     }
 }
@@ -222,11 +227,11 @@ enum Cmd {
         /// the previous one finishes (programmatic dependent launch off)
         #[arg(long)]
         no_pdl: bool,
-        /// Flash Next: how BF16 decode matrices are held in GPU memory. `bf12` packs lm_head and the
-        /// HyperConnection down matrices into lossless 12-bit rows (the same output bits, three
-        /// quarters of the bytes read per token)
-        #[arg(long, value_enum, default_value = "checkpoint")]
-        bf16_storage: Storage,
+        /// Flash Next: how BF16 decode matrices are held in GPU memory. `auto` packs lm_head and the
+        /// HyperConnection down matrices into lossless 12-bit rows where a 12-bit kernel takes them
+        /// (the same output bits, three quarters of the bytes read per token) [default: auto]
+        #[arg(long, value_enum)]
+        bf16_storage: Option<Storage>,
         /// Serve the step pipe instead (dense BF16): read one JSON request per line on stdin
         /// (`{"prefill": [ids], "id": "hex"}`, `{"decode": id, "activations": true, "id": "hex"}` or
         /// `{"score": id, "id": "hex"}`) and answer each on stdout with its id, the predicted
@@ -646,10 +651,10 @@ struct Common {
     /// are matched by path from config.json alone)
     #[arg(long)]
     checkpoint: Option<PathBuf>,
-    /// How BF16 decode matrices are held in GPU memory. `bf12` packs lm_head and the
-    /// HyperConnection down matrices of a hybrid model into lossless 12-bit rows (the same output
-    /// bits, three quarters of the bytes read per token)
-    #[arg(long, value_enum, default_value = "checkpoint")]
+    /// How BF16 decode matrices are held in GPU memory. `auto` packs lm_head and the
+    /// HyperConnection down matrices of a hybrid model into lossless 12-bit rows where a 12-bit
+    /// kernel takes them (the same output bits, three quarters of the bytes read per token)
+    #[arg(long, value_enum, default_value = "auto")]
     bf16_storage: Storage,
 }
 
@@ -1020,14 +1025,17 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "cuda")]
         Cmd::Generate { serve_steps: true, dir, capacity, cuda_include, bf16_storage, .. } => {
-            anyhow::ensure!(matches!(bf16_storage, Storage::Checkpoint), "--bf16-storage applies to Flash Next decode, which --serve-steps does not run");
+            // The step pipe serves dense BF16 as the checkpoint stores it: no option or an explicit
+            // `checkpoint` (accepted before `auto` existed) runs it, a packing storage does not.
+            anyhow::ensure!(matches!(bf16_storage, None | Some(Storage::Checkpoint)),
+                "--bf16-storage bf12 and auto apply to Flash Next decode, which --serve-steps does not run; omit the option or pass checkpoint");
             serve_steps(&dir, capacity, &cuda_include)?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json, no_pdl, capacity, bf16_storage, .. } => {
             // clap's `requires` counts a flag's default `false` as present, so this is checked here.
             anyhow::ensure!(capacity.is_none(), "--capacity applies only to --serve-steps");
-            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.into())?;
+            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into())?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, seed, json, allow_gaps, moe_routes } => {
