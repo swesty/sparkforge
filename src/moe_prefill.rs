@@ -580,11 +580,9 @@ pub fn down_flops(rows: usize, hidden: u32, inter: u32) -> f64 {
     2.0 * rows as f64 * f64::from(hidden) * f64::from(inter)
 }
 
-/// Copies of the expert table a timed stage rotates through, when each of its launches reads
-/// `stage_bytes` of weights and scales, so that between two reads of one expert in one copy the
-/// launches read at least 3 x L2 bytes: c copies put c x `stage_bytes` between them (the rest of
-/// that launch, c - 1 whole launches and the start of the next), and one copy is enough when
-/// `stage_bytes` alone is 3 x L2.
+/// Copies of a weight set a timed stage rotates through, when each of its launches reads
+/// `stage_bytes`, so that c x `stage_bytes` is at least 3 x L2. For the grouped bench, where one
+/// expert is read again after c x `stage_bytes` less its own bytes, use [`bench_stage_copies`].
 pub fn bench_copies(stage_bytes: u64, l2_bytes: u64) -> usize {
     usize::try_from((3 * l2_bytes).div_ceil(stage_bytes.max(1))).unwrap_or(usize::MAX).max(1)
 }
@@ -596,10 +594,17 @@ pub fn down_expert_bytes(hidden: u32, inter: u32) -> u64 {
     u64::from(hidden) * u64::from(inter) * 9 / 16
 }
 
-/// Copies the grouped bench allocates for `touched` experts: enough for every stage it times
-/// ([`bench_copies`] of the `down` stage, the one that reads least).
+/// Copies the grouped bench allocates for `touched` experts, counted from the `down` stage, the
+/// one that reads least: between two reads of one expert in one copy, a stage reads the rest of
+/// that launch, c - 1 whole launches and the start of the next, c x its launch bytes less that
+/// expert's own, and c is the least for which that is at least 3 x L2 (codex-review
+/// fp:ea86070f59ce: 82 touched experts read 75,571,200 bytes a launch, over 3 x 24 MiB, but one
+/// copy leaves only the other 81 between reads). `gate_up` and the whole layer read 2 and 3 times
+/// `down`'s bytes per expert, so they clear the bound too.
 pub fn bench_stage_copies(touched: usize, hidden: u32, inter: u32, l2_bytes: u64) -> usize {
-    bench_copies(touched as u64 * down_expert_bytes(hidden, inter), l2_bytes)
+    let expert = down_expert_bytes(hidden, inter);
+    let stage = (touched as u64).saturating_mul(expert).max(1);
+    usize::try_from((3 * l2_bytes + expert).div_ceil(stage)).unwrap_or(usize::MAX).max(1)
 }
 
 impl RouteTable {

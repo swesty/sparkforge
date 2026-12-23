@@ -985,3 +985,84 @@ fn a_layer_checked_once_cannot_vouch_for_another_layers_buffers() {
     f[4].data = Some(f32_bytes(&ws));
     assert!(layer_refusal(&p, &f).contains("expert 2 up weight_scale_2 is NaN"));
 }
+
+// ---- PR #156 (archive) review cycle 1: spec statements the code already enforced ----
+
+#[test]
+fn a_route_table_built_for_another_expert_count_is_refused_at_launch() {
+    use sparkforge::moe_prefill::RouteTable;
+    // The review's case: a table for 1,024 experts that uses expert 512, on a 512-expert plan.
+    let ids: Vec<i32> = (503..513).collect();
+    let t = RouteTable::build(&ids, &[0.1; 10], 1, 10, 1024, 64).unwrap();
+    t.validate().unwrap();
+    let e = format!("{:#}", t.check_for(&grouped(4_096), 1).unwrap_err());
+    assert!(e.contains("1024 experts") && e.contains("512 experts"), "{e}");
+}
+
+#[test]
+fn a_route_table_with_more_tiles_than_the_plan_bound_fails_validation() {
+    use sparkforge::moe_prefill::{max_tiles, RouteTable};
+    // The review's case: 4,096 tokens on the same ten experts, each expert's 4,096 rows split into
+    // 128 tiles of 32 rows (legal sizes at BM 64): 1,280 tiles against a bound of 1,152.
+    let ids: Vec<i32> = (0..4_096).flat_map(|_| 0..10).collect();
+    let mut t = RouteTable::build(&ids, &vec![0.1; ids.len()], 4_096, 10, 512, 64).unwrap();
+    t.validate().unwrap();
+    t.tiles = t.tiles.iter().flat_map(|&[e, first, n]| [[e, first, n / 2], [e, first + n / 2, n - n / 2]]).collect();
+    assert_eq!((t.tiles.len(), max_tiles(4_096, 10, 512, 64)), (1_280, 1_152));
+    let e = format!("{:#}", t.validate().unwrap_err());
+    assert!(e.contains("1280 M-tiles exceed the grid bound 1152"), "{e}");
+}
+
+#[test]
+fn the_down_group_is_one_tile_when_even_one_tile_is_over_half_the_l2() {
+    // One 128-column tile's BF16 slice is T x 256 B; half of GB10's 24 MiB L2 is 12,582,912 B.
+    // 49,152 tokens fit it exactly; 49,153 do not, and the plan still runs one tile per group.
+    assert_eq!(49_152 * 256, 12_582_912);
+    assert_eq!(grouped(49_152).down_group, 1);
+    assert_eq!(grouped(49_153).down_group, 1);
+}
+
+// ---- PR #156 (archive) review cycle 2 ----
+
+#[test]
+fn the_atomic_error_bound_counts_half_steps_at_each_intermediate_sum() {
+    use sparkforge::reference::{bf2f, f2bf};
+    // The review's case: 1.0, then +255, eight +1, -255. 257 rounds to even at 256, where a BF16
+    // step is 2, so every +1 is lost.
+    let adds = [255.0f32].into_iter().chain([1.0; 8]).chain([-255.0]).collect::<Vec<_>>();
+    let mut a = f2bf(1.0);
+    let mut bound = 0.0f64;
+    for &c in &adds {
+        a = f2bf(bf2f(a) + c);
+        let r = f64::from(bf2f(a)).abs();
+        // Half a BF16 step at the add's result: 2^(exponent - 8).
+        bound += if r == 0.0 { 0.0 } else { 2f64.powi(r.log2().floor() as i32 - 8) };
+    }
+    let exact = 1.0 + adds.iter().map(|&c| f64::from(c)).sum::<f64>();
+    let err = (exact - f64::from(bf2f(a))).abs();
+    assert_eq!((bf2f(a), exact, err), (1.0, 9.0, 8.0));
+    // 256 after each of the first nine adds (half a step there is 1), then 1.0.
+    assert_eq!(bound, 9.0 + 2f64.powi(-8));
+    assert!(err <= bound);
+    // The bound at the start or the end alone misses it.
+    assert!(err > 10.0 * 2f64.powi(-8) && err > 10.0 * 2f64.powi(3 - 8));
+}
+
+#[test]
+fn bench_copies_count_the_bytes_between_two_reads_of_one_expert() {
+    use sparkforge::moe_prefill::{bench_stage_copies, down_expert_bytes};
+    let (h, i, l2) = (2560, 640, 24u64 << 20);
+    let e = down_expert_bytes(h, i);
+    assert_eq!((e, 82 * e), (921_600, 75_571_200));
+    // The review's case: 82 experts are over 3 x L2 a launch, but one copy leaves only 81 between
+    // two reads of an expert.
+    assert!(82 * e > 3 * l2 && 81 * e < 3 * l2);
+    assert_eq!(bench_stage_copies(82, h, i, l2), 2);
+    assert_eq!(bench_stage_copies(83, h, i, l2), 1);
+    // For every count up to a real chunk's, c copies leave at least 3 x L2 between two reads.
+    for touched in 1..=512usize {
+        let c = bench_stage_copies(touched, h, i, l2) as u64;
+        assert!(c * touched as u64 * e - e >= 3 * l2, "{touched} experts, {c} copies");
+        assert!(c == 1 || (c - 1) * touched as u64 * e - e < 3 * l2, "{touched} experts: {c} is not the least");
+    }
+}
