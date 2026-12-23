@@ -207,7 +207,11 @@ Runs: sparkforge-probes `runs/2026-12-19-SHA-916-bf12-verify-flash-next-227c106-
 Both sections were measured with `--bf16-storage bf12`, against runs without it. Since 2026-12-22 the default is
 `auto`, which plans Flash Next exactly as `bf12` does (`lm_head`, `hc_down_inject` and `hc_down_final` packed; only
 the storage name in the plan notes differs, `tests/bf12_storage.rs`); `--bf16-storage checkpoint` gives the old
-default.
+default. Measured on the default itself (spark-5, 2026-12-22/23, sparkforge `bde21be`, six randomized pairs of 4K
+`generate` in one build): 31.47–31.78 ms with no option against 33.37–33.59 ms with `--bf16-storage checkpoint`, every
+pair faster by 1.79–1.99 ms (mean 1.86 ms, p = 1/64, GAIN), the same 256 output ids in every run; read-back 11.8–12.6 s
+against 10.9–11.6 s. One checkpoint run failed to load (CUDA out of memory) and its pair was rerun whole (sparkforge-probes
+`SHA-916-decode-byte-budget/bf12-default/README.md`).
 
 **Conclusion.** With `--bf16-storage bf12`, packing the HyperConnection down linears as well as `lm_head` takes the 4K
 decode step from 32.00–32.13 ms to 31.44–31.67 ms with the same output tokens, below SHA-916's 32 ms target, measured

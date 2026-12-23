@@ -15,7 +15,7 @@
 
 - [x] 3.1 `cargo test --release --features cuda` on spark-5 at the branch head, including the tiny hybrid `generate` test with no storage option (its head is kept under `auto`). Verify: all pass; record host, CUDA version and commit in the PR.
 - [x] 3.2 `verify configs/qwen3.8-flash-next-nvfp4.json --bench` with no storage option (lane up, idle) via `tools/save-run.sh`. Verify: every row passes and the 12-bit `gemv_lm_head` and down kernel rows are present and bitwise equal to their BF16 kernels; run directory cited in the PR.
-- [ ] 3.3 Paired 4K step series (needs a go-ahead to stop the spark-5 lane): six randomized pairs of `generate` at a 4,096-token prompt, 256 steps, one build, no option against `--bf16-storage checkpoint`, judged with `paired.py`; report the load's open, copy and read-back seconds for both. Verify: verdict and per-pair ms recorded in the PR and `runs/progression.md`, the same output ids in every run, and the default step below 32 ms.
+- [x] 3.3 Paired 4K step series (needs a go-ahead to stop the spark-5 lane): six randomized pairs of `generate` at a 4,096-token prompt, 256 steps, one build, no option against `--bf16-storage checkpoint`, judged with `paired.py`; report the load's open, copy and read-back seconds for both. Verify: verdict and per-pair ms recorded in the PR and `runs/progression.md`, the same output ids in every run, and the default step below 32 ms.
 
 ## Workflow follow-up
 
