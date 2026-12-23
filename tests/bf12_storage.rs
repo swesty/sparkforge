@@ -223,6 +223,8 @@ fn a_head_whose_activation_does_not_fit_a_block_fails_planning_with_both_sizes()
     assert!(plan::build_stored(&s, &small, &OPTS, Bf16Storage::Checkpoint).is_ok());
     let e = format!("{:#}", plan::build_stored(&s, &small, &OPTS, Bf16Storage::Bf12).unwrap_err());
     assert!(e.contains("lm_head (K = 2560)") && e.contains("5120 B") && e.contains("4096 B"), "{e}");
+    // The BF16 GEMV stages the same activation, so checkpoint storage is not offered as the remedy.
+    assert!(!e.contains("--bf16-storage"), "{e}");
     // At the limit it plans.
     small.smem_per_block_optin = 5120;
     assert!(plan::build_stored(&s, &small, &OPTS, Bf16Storage::Bf12).unwrap().gemv.iter().any(|g| g.bf12));

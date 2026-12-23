@@ -1474,12 +1474,13 @@ pub fn build(m: &ModelSpec, t: &Target, o: &PlanOpts) -> Plan {
 }
 
 /// An eligible linear no 12-bit kernel takes. Under `bf12` planning fails, naming `subject` and
-/// `reason`; under `auto` the linear keeps its stored form and the returned note says why (the
-/// checkpoint advice is `bf12`'s alone).
-fn refuse(storage: Bf16Storage, subject: &str, reason: &str) -> anyhow::Result<String> {
+/// `reason`, and when `checkpoint` storage would plan it (`fixed_by_checkpoint`) says to run with
+/// that; under `auto` the linear keeps its stored form and the returned note says why.
+fn refuse(storage: Bf16Storage, subject: &str, reason: &str, fixed_by_checkpoint: bool) -> anyhow::Result<String> {
     match storage {
         Bf16Storage::Auto => Ok(format!("{subject} keeps its stored form: {reason}")),
-        _ => anyhow::bail!("{subject} cannot be planned with BF16 storage {}: {reason}; run with {}", storage.name(), crate::bf12::FALLBACK),
+        _ if fixed_by_checkpoint => anyhow::bail!("{subject} cannot be planned with BF16 storage {}: {reason}; run with {}", storage.name(), crate::bf12::FALLBACK),
+        _ => anyhow::bail!("{subject} cannot be planned with BF16 storage {}: {reason}", storage.name()),
     }
 }
 
@@ -1500,14 +1501,16 @@ fn packs_head(m: &ModelSpec, lm: &Linear, t: &Target, storage: Bf16Storage) -> a
     } else {
         // The 12-bit GEMV stages the activation like the BF16 GEMV: a width that does not fit a
         // block has no kernel, and a packed linear never falls back to another one.
-        let refusal = crate::bf12::check_width(lm.k as usize).err().map(|e| format!("{e:#}")).or_else(|| {
+        // A width with no 12-bit layout is the 12-bit form's limit (checkpoint storage plans it);
+        // the staging limit is the BF16 GEMV's as well, so checkpoint storage is no remedy for it.
+        let refusal = crate::bf12::check_width(lm.k as usize).err().map(|e| (format!("{e:#}"), true)).or_else(|| {
             let staged = plan_gemv(lm, t).smem_bytes;
-            (staged > t.smem_per_block_optin).then(|| format!(
-                "its GEMV stages {staged} B of activations in shared memory, above the {} B a block may use on {}", t.smem_per_block_optin, t.name))
+            (staged > t.smem_per_block_optin).then(|| (format!(
+                "its GEMV stages {staged} B of activations in shared memory, above the {} B a block may use on {}", t.smem_per_block_optin, t.name), false))
         });
         match refusal {
             None => return Ok((true, None)),
-            Some(reason) => refuse(storage, &format!("lm_head (K = {})", lm.k), &reason)?,
+            Some((reason, fixed)) => refuse(storage, &format!("lm_head (K = {})", lm.k), &reason, fixed)?,
         }
     };
     Ok((false, Some(kept)))
@@ -1538,7 +1541,7 @@ fn packs_down(m: &ModelSpec, ls: &[Linear], t: &Target, storage: Bf16Storage) ->
         };
         match refusal {
             None => packed.push(l.name.clone()),
-            Some((subject, reason)) => kept.push(refuse(storage, &subject, &reason)?),
+            Some((subject, reason)) => kept.push(refuse(storage, &subject, &reason, true)?),
         }
     }
     Ok((packed, kept))
