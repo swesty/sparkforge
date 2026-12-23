@@ -4,10 +4,10 @@
 
 ### Requirement: BF16 storage is a run option
 
-BF16 storage SHALL be `checkpoint`, `bf12` or `auto`, and a command given no storage option SHALL use `auto`. With
-`bf12` or `auto`, each eligible linear is planned in the 12-bit form and every other linear is unchanged. The
-eligible linears are those of a hybrid model that are BF16 and are one of: `lm_head`, when it is not tied to the
-embedding; `hc_down_inject` and `hc_down_final`. The plan SHALL list which linears are packed.
+BF16 storage SHALL be `checkpoint`, `bf12` or `auto`, and no storage option SHALL mean `auto`. `bf12` packs every
+eligible linear into the 12-bit form or fails planning; `auto` packs each eligible linear a 12-bit kernel takes and
+keeps the rest in their stored form. Eligible: a hybrid model's BF16 `lm_head` when untied, `hc_down_inject` and
+`hc_down_final`. Other linears are unchanged. The plan SHALL list which linears are packed.
 
 #### Scenario: Default
 - **WHEN** no storage option is given
