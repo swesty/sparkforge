@@ -126,6 +126,19 @@ fn a_width_variant_reads_its_m1_bytes_and_stages_m_rows() {
     assert!(!p.notes.iter().any(|n| n.contains("_m8 stages")), "no shared-memory note: {:?}", p.notes);
 }
 
+/// The leak control stages x whole even for a variant planned to read it directly, and its module
+/// records that shared memory, which `verify` launches it with.
+#[test]
+fn the_leak_control_of_a_direct_variant_stages_x_with_its_own_shared_memory() {
+    let p = widths(FLASH_NEXT, &[4]).unwrap();
+    let w = variant(&p, "gdn_out_proj", 4);
+    assert_eq!((w.staging, w.smem_bytes), (plan::Staging::Direct, 0));
+    let leaky = codegen::leaky_width_module(&p, w, 3, 2);
+    assert_eq!(leaky.kernels[0].dyn_smem, 4 * 6144 * 2);
+    let body = codegen::kernel_body(&leaky.files[0].1, "gemv_gdn_out_proj_m4").unwrap();
+    assert!(body.contains("extern __shared__ uint4 xs[];") && body.contains("xs[2 * (K / 8)] = xs[3 * (K / 8)]"));
+}
+
 /// Design D4: an MXFP8 variant reads x through L1 and L2 where its staged rows would fit fewer
 /// than 3 CTAs per SM (102,400 B per SM, 1,024 B reserved a block); BF16 variants always stage.
 #[test]

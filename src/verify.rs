@@ -4177,7 +4177,9 @@ impl Ctx<'_> {
                         b.arg(&ldw);
                         if let Some(d) = &lds { b.arg(d); }
                         if let Some((t, e)) = &ldte { b.arg(t).arg(e); }
-                        b.arg(&ldx).arg(&mut ldy).launch(cfg(k.grid, k.block, k.dyn_smem))?;
+                        // The leaky copy stages x even where the plan reads it directly, so it
+                        // launches with its own shared memory, not the planned kernel's.
+                        b.arg(&ldx).arg(&mut ldy).launch(cfg(k.grid, k.block, leaky.kernels[0].dyn_smem))?;
                     }
                     let caught = differing(&(ls.memcpy_dtov(&ldy)?, vec![]), &one, &one_st, m);
                     let fine = caught == [2];
