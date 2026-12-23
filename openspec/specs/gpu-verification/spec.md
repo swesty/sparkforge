@@ -649,3 +649,157 @@ time ratio.
 #### Scenario: Bench row
 - **WHEN** `verify --bench` runs on a plan with a packed `lm_head`
 - **THEN** it prints the packed kernel's microseconds and GB/s on its packed bytes, and the BF16 kernel's on its bytes, from the same run
+
+### Requirement: The 12-bit down kernel is checked bitwise against the BF16 down kernel
+
+For a plan with packed down linears, `verify` SHALL run each down kernel's existing checks (the f64 `GatedResidual`
+reference with and without a pending combine, and the replay) on weights packed by the loader's packer, and SHALL
+also run the BF16 down kernel of the same shape on the unpacked weights and require the combined state, the
+normalized streams and the down rows to be bitwise equal for every input.
+
+#### Scenario: Equal
+- **WHEN** `verify` runs on a plan with packed down linears
+- **THEN** each down kernel's row passes only if every output's bits equal the BF16 down kernel's
+
+### Requirement: The down check's weights hold the escapes that can go wrong
+
+The weights of the 12-bit down check SHALL include escapes in the first and last columns of a stream, in a down row
+and in an injection row, and a row at the per-row limit that holds normal values large enough to change the row. In
+each matrix, an escape at the first column of a stream after the first SHALL be a nonzero normal value large enough to
+change its row, so that a decoder reading zero in its place fails.
+
+#### Scenario: Planted escapes
+- **WHEN** the check packs its weights for Flash Next's down kernels
+- **THEN** the down matrix and the injection matrix each hold an escape in a first and a last stream column, and one down row holds 64 escapes
+
+#### Scenario: A wrong exponent base
+- **WHEN** one row's base in a row table is off by one
+- **THEN** the row fails
+
+#### Scenario: A wrong escape value
+- **WHEN** the last normal-valued escape of the row at the per-row limit has its sign flipped
+- **THEN** the row fails
+
+#### Scenario: A zeroed stream-boundary escape
+- **WHEN** the value of a nonzero escape at a stream's first column is replaced by zero, in the down matrix or in the injection matrix
+- **THEN** that row's output changes and no other output does, and the check reports it caught
+
+### Requirement: The 12-bit down kernel is timed beside the BF16 down kernel
+
+Under `--bench`, `verify` SHALL time the 12-bit down kernel as it times the BF16 one (rotated copies of the packed
+rows, plain and PDL-chained rows, and the `hc_mixer` row), and SHALL time the BF16 down kernel of the same shape in
+the same run in the same mode for each of those rows (plain, PDL-chained when the plan without 12-bit storage chains
+it, and the whole mixer with the BF16 down kernel) and report its time and the ratio on that row.
+
+#### Scenario: Bench rows
+- **WHEN** `verify --bench` runs on a plan with packed down linears
+- **THEN** `gemv_hc_down_inject`, its PDL-chained row, `hc_mixer` and its PDL-chained row report the 12-bit kernel's times with bandwidth on its packed bytes, and each row also reports the BF16 kernel's (or BF16 mixer's) time in the same mode from the same run and the time ratio
+
+### Requirement: The 12-bit down kernel is also timed without escapes
+
+Under `--bench`, each 12-bit down kernel's row SHALL also report the kernel's time on zeroed packed rows and tables
+(the escape-free workload the `hc_mixer` row times), plain and PDL-chained, with its ratio to the BF16 kernel.
+
+#### Scenario: Escape-free rows
+- **WHEN** `verify --bench` runs on a plan with packed down linears
+- **THEN** `gemv_hc_down_inject` and its PDL-chained row each report an escape-free 12-bit time and its ratio to the BF16 kernel's time in the same mode
+
+### Requirement: Grouped prefill checks replay routes from a real prefill
+
+`verify --moe-routes <dir>` SHALL read a layer's routes (token count, k, then per token k expert ids and k routing weights) and build two chunks from it:
+- a 4K chunk: the layer's first 4,096 tokens;
+- a 16K chunk: all the layer's tokens, then its first tokens again until there are 16,384.
+
+Without the flag, each grouped prefill row SHALL be a skip naming the flag.
+
+#### Scenario: Flash Next routes
+- **WHEN** `verify --moe-routes <probes>/SHA-759-moe-prefill-routes/routes` runs for Flash Next
+- **THEN** the grouped rows run on a 4,096-token and a 16,384-token chunk, the second built from 14,568 real tokens and 1,816 repeated ones
+
+#### Scenario: No routes
+- **WHEN** `verify` runs for Flash Next without `--moe-routes`
+- **THEN** each grouped prefill row is reported as skipped with a message naming `--moe-routes`, and no row reports a pass
+
+#### Scenario: Malformed file
+- **WHEN** a route file is shorter than its header says, or names an expert id of at least the model's experts
+- **THEN** `verify` fails naming the file and the first bad token
+
+### Requirement: Grouped prefill inputs cover the scale range per expert
+
+The grouped checks SHALL use random expert weights whose `down` `input_scale` values span at least 743x across the layer's experts, as in the checkpoint's layer 47, and whose scale bytes cover every normal E4M3 exponent. The activations SHALL be random BF16 rows with some all-zero 16-value blocks.
+
+#### Scenario: Wide down scales
+- **WHEN** the grouped inputs are generated
+- **THEN** the largest `down` `input_scale` divided by the smallest is at least 743, and each normal E4M3 exponent appears in some weight scale byte
+
+### Requirement: Each grouped prefill stage is checked against its own reference
+
+On each replayed chunk, `verify` SHALL check:
+- `quant_fp4_rows` bitwise against the host quantizer;
+- the `gate_up` intermediate, dequantized, against the f64 SiLU(gate) x up within the range that rounds to its stored code at its block's scale, plus the scaled tolerance;
+- the `down` accumulator against an f64 reference that starts from the kernel's own intermediate bytes, within the scaled tolerance.
+
+Each check SHALL cover sampled tokens across all columns and every row of sampled columns.
+
+#### Scenario: Both chunks on GB10
+- **WHEN** `verify --moe-routes` runs for Flash Next on a GB10
+- **THEN** every stage passes on the 4K and the 16K chunk
+
+#### Scenario: Mutations are caught
+- **WHEN** the `gate_up` epilogue uses expert 0's `down` `input_scale` for every expert, or a ragged M-tile skips its last row, or the routing weight is applied twice
+- **THEN** a stage check fails
+
+### Requirement: The gate_up check follows saturation and checks block scales
+
+In a `gate_up` block whose scale saturated at 448, the check SHALL compare a reference value beyond the block's range as that range's bound. On rows checked in every column, each block's scale byte SHALL be within one E4M3 code of the f64 scale, amax / 6 / `input_scale`, rounded to its nearest E4M3 code (ties to even, saturating at 448), so the bound is one representable step at an exponent boundary and in the subnormal range too.
+
+#### Scenario: Saturated block
+- **WHEN** a block's f64 values exceed 6 x 448 x `input_scale` and the kernel stores scale 448 with code 6
+- **THEN** those values pass
+
+#### Scenario: A block given too large a scale
+- **WHEN** a fully checked row's block holds small values with the largest scale byte, so every code rounds to 0 within half a step
+- **THEN** the `gate_up` check fails on the block's scale
+
+#### Scenario: A scale two codes below the reference at an exponent boundary
+- **WHEN** a block of [12, 0, ...] at `input_scale` 1 (reference scale 2.0) is stored with scale 1.75 and code 6
+- **THEN** the check fails, though 1.75 is within 1/8 of 2.0; scale 1.875 passes
+
+#### Scenario: A value rounded up across the narrow side of its code's range
+- **WHEN** a block of [6, 3.25, 0, ...] at scale 1 stores 4 for 3.25
+- **THEN** the check fails: 4's range starts at 3.5, though 3.25 is within 4's wider half gap of 1
+
+### Requirement: The two combine modes agree, and the ordered one repeats exactly
+
+`verify` SHALL run the atomic and the ordered `down` paths on the same intermediate, each over an accumulator preset to the same nonzero values. Both SHALL be within tolerance of the reference. The ordered path SHALL run again over a NaN-sentinel accumulator preset the same way, and the check SHALL fail unless the two ordered accumulators are bitwise identical.
+
+#### Scenario: Ordered repeat
+- **WHEN** the ordered path runs twice on the 16K chunk
+- **THEN** the accumulators are bitwise identical, and the atomic path is within tolerance of both
+
+#### Scenario: Combine skips a slot
+- **WHEN** `moe_prefill_combine` leaves out each token's last slot
+- **THEN** the ordered path's reference check fails
+
+### Requirement: The grouped prefill bench reports per-layer time against its floor
+
+With `--bench` and `--moe-routes`, `verify` SHALL time the quantizer, `gate_up` and the atomic `down` path on each chunk, reading the experts from DRAM. It SHALL report:
+- per-layer ms;
+- the layer's weight floor: the touched experts' weight and scale bytes over the target's measured DRAM bandwidth;
+- TFLOP/s for `gate_up` and for `down` separately, from routed rows (padding not counted), against the 498 TFLOP/s peak.
+
+#### Scenario: Flash Next 16K chunk on GB10
+- **WHEN** `verify --bench --moe-routes` runs for Flash Next on spark-5
+- **THEN** it prints the 16K chunk's per-layer ms beside its weight floor, and `gate_up` and `down` TFLOP/s on separate rows
+
+#### Scenario: Experts not reread from L2
+- **WHEN** a timed stage's touched expert bytes, less one expert's, are fewer than 3 x L2
+- **THEN** the launches rotate over the fewest copies of the expert table, counted from the stage that reads least (`down`), for which the bytes read between two reads of one expert in one copy (the copies' launch bytes less that expert's own) are at least 3 x L2, so no timed launch reads an expert copy the previous 3 x L2 bytes of reads left in L2
+
+#### Scenario: 82 experts
+- **WHEN** a chunk's routes touch 82 Flash Next experts (`down` reads 75,571,200 bytes a launch, over 3 x 24 MiB)
+- **THEN** the bench rotates over 2 copies, since one copy leaves only the other 81 experts' 74,649,600 bytes between two reads of an expert; 83 experts need 1
+
+#### Scenario: Ten experts
+- **WHEN** every token routes to the same ten Flash Next experts (`down` reads 9,216,000 bytes a launch)
+- **THEN** the bench rotates over 9 copies: between two reads of one expert in one copy, a stage reads the rest of that launch, 8 whole launches and the start of the next, 9 launches' bytes less that expert's (`down`: 82,944,000 - 921,600 bytes), so `gate_up`, `down` and the whole layer each read at least 3 x 24 MiB there

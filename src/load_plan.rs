@@ -15,9 +15,11 @@
 //!   Repacking moves bytes and changes no count, so each buffer holds exactly the bytes of the
 //!   tensors it replaces.
 //! - **A BF16 matrix stored in 12 bits** (`crate::bf12`, the engine's `--bf16-storage bf12`)
-//!   becomes three buffers in place of its own (`bf12_buffers`): `<tensor>.bf12` (the packed rows,
-//!   in pieces of a few megabytes packed in parallel), `<tensor>.bf12_table` (the row table) and
-//!   `<tensor>.bf12_escapes` (the escape table). Their sizes come from the tensor's shape alone.
+//!   becomes three buffers in place of its own (`bf12_buffers`): the packed rows (in pieces of a
+//!   few megabytes packed in parallel), named `<tensor>.bf12` in the 12-bit GEMV's layout (by
+//!   lane) or `<tensor>.bf12_by_thread` in the HyperConnection down kernel's (by thread),
+//!   `<tensor>.bf12_table` (the row table) and `<tensor>.bf12_escapes` (the escape table). Their
+//!   sizes come from the tensor's shape alone; the tables are the same in both layouts.
 //! - **Everything else** is copied as stored, one buffer per tensor, named by its canonical name.
 //! - **The PLE n-gram table** (28.8 GB in the reference) is either resident (its shards copied as
 //!   stored) or left on disk, where `PleTable::gather` reads the rows a token needs. The table's
@@ -47,8 +49,9 @@ pub enum Piece {
     PackedFp4 { parts: Vec<String>, n: usize, k: usize },
     /// The per-16 E4M3 scales of the same stacked rows, as `(k/16, n)` S0E5M3 bytes.
     Scales { parts: Vec<String>, n: usize, k: usize },
-    /// Rows `first .. first + rows` of BF16 tensor `tensor` (`k` wide) in the 12-bit form.
-    Bf12Rows { tensor: String, k: usize, first: usize, rows: usize },
+    /// Rows `first .. first + rows` of BF16 tensor `tensor` (`k` wide) in the 12-bit form, laid
+    /// out for the kernel that reads them.
+    Bf12Rows { tensor: String, layout: crate::bf12::Layout, k: usize, first: usize, rows: usize },
     /// The row table of the `n` x `k` BF16 tensor `tensor` in the 12-bit form.
     Bf12Table { tensor: String, n: usize, k: usize },
     /// Its escape table, at the size the shape fixes.
@@ -72,18 +75,27 @@ impl Piece {
 /// several, so the fill threads pack them in parallel.
 pub const BF12_PIECE_BYTES: usize = 4 << 20;
 
+/// The suffix of the packed-rows buffer in `layout`: `.bf12` by lane, `.bf12_by_thread` by thread.
+pub fn bf12_rows_suffix(layout: crate::bf12::Layout) -> &'static str {
+    match layout {
+        crate::bf12::Layout::ByLane => ".bf12",
+        crate::bf12::Layout::ByThread => ".bf12_by_thread",
+    }
+}
+
 /// The three buffers that replace BF16 matrix `tensor` (a checkpoint name) when it is stored in
-/// the 12-bit form, named `<name>.bf12`, `<name>.bf12_table` and `<name>.bf12_escapes`. Fails
-/// unless the tensor is a 2-D BF16 matrix whose width has a 12-bit layout.
-pub fn bf12_buffers(ck: &Checkpoint, name: &str, tensor: &str, group: &'static str) -> Result<[Buffer; 3]> {
+/// the 12-bit form in `layout`, named `<name>` with `bf12_rows_suffix(layout)`,
+/// `<name>.bf12_table` and `<name>.bf12_escapes`. Fails unless the tensor is a 2-D BF16 matrix
+/// whose width has that layout.
+pub fn bf12_buffers(ck: &Checkpoint, name: &str, tensor: &str, group: &'static str, layout: crate::bf12::Layout) -> Result<[Buffer; 3]> {
     let t = ck.tensors.get(tensor).with_context(|| format!("{tensor} is not in the checkpoint"))?;
     ensure!(t.dtype == "BF16" && t.shape.len() == 2, "{tensor} is {} {:?}; 12-bit storage packs a 2-D BF16 matrix", t.dtype, t.shape);
     let (n, k) = (t.shape[0], t.shape[1]);
-    crate::bf12::check_width(k).with_context(|| format!("{tensor} cannot be stored in 12 bits"))?;
+    layout.check(k).with_context(|| format!("{tensor} cannot be stored in 12 bits"))?;
     let per = (BF12_PIECE_BYTES / crate::bf12::row_bytes(k)).max(1);
-    let rows = (0..n).step_by(per).map(|first| Piece::Bf12Rows { tensor: tensor.into(), k, first, rows: per.min(n - first) }).collect();
+    let rows = (0..n).step_by(per).map(|first| Piece::Bf12Rows { tensor: tensor.into(), layout, k, first, rows: per.min(n - first) }).collect();
     Ok([
-        buffer(ck, format!("{name}.bf12"), group, rows),
+        buffer(ck, format!("{name}{}", bf12_rows_suffix(layout)), group, rows),
         buffer(ck, format!("{name}.bf12_table"), group, vec![Piece::Bf12Table { tensor: tensor.into(), n, k }]),
         buffer(ck, format!("{name}.bf12_escapes"), group, vec![Piece::Bf12Escapes { tensor: tensor.into(), n, k }]),
     ])
@@ -379,9 +391,28 @@ pub struct Bf12Pass {
     /// Tensors whose rows came from a scan (a table filled before its rows): complete already, so
     /// rows packed afterwards are neither recorded nor counted again.
     scanned: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Per routed-expert group (`layers.<l>.mlp.experts`), the `gate_up.scale` and `down.scale`
+    /// bytes whose E4M3 value is zero or subnormal (weight-loading "The loader counts routed-expert
+    /// scales that are not normal E4M3"). Every group whose scales were loaded has an entry.
+    nonnormal_scales: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
 }
 
 impl Bf12Pass {
+    /// Per routed-expert group the load filled, its scale bytes that are zero or subnormal E4M3:
+    /// what the grouped prefill launch checks before reading the scales as `byte - 0x40`.
+    pub fn nonnormal_scales(&self) -> std::collections::BTreeMap<String, u64> {
+        self.nonnormal_scales.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+
+    /// Adds the non-normal bytes of `scales`, the S0E5M3 contents of buffer `buffer`, to its group.
+    fn count_scales(&self, buffer: &str, scales: &[u8]) -> Result<()> {
+        let Some(group) = buffer.strip_suffix(".gate_up.scale").or_else(|| buffer.strip_suffix(".down.scale")) else { return Ok(()) };
+        let found = scales.iter().filter(|&&b| !crate::repack::s0e5m3_is_normal(b)).count() as u64;
+        let mut m = self.nonnormal_scales.lock().map_err(|_| anyhow::anyhow!("scale counts poisoned"))?;
+        *m.entry(group.to_string()).or_default() += found;
+        Ok(())
+    }
+
     /// Checkpoint bytes read so far to pack rows or to scan for tables.
     pub fn source_bytes(&self) -> u64 {
         self.source_bytes.load(std::sync::atomic::Ordering::Relaxed)
@@ -468,7 +499,7 @@ fn fill_in(ck: &Checkpoint, piece: &Piece, off: u64, out: &mut [u8], pass: &Bf12
             ensure!(off == 0, "a scale piece is produced whole");
             scales_s0e5m3(&stacked(ck, parts)?, *n, *k, out)
         }
-        Piece::Bf12Rows { tensor, k, first, rows } => {
+        Piece::Bf12Rows { tensor, layout, k, first, rows } => {
             ensure!(off == 0, "a packed piece is produced whole");
             let rb = crate::bf12::row_bytes(*k);
             let mut found = Vec::with_capacity(*rows);
@@ -479,7 +510,7 @@ fn fill_in(ck: &Checkpoint, piece: &Piece, off: u64, out: &mut [u8], pass: &Bf12
             let scanned = pass.scanned_rows(tensor, *first, *rows)?;
             bf12_rows(ck, tensor, *k, *first..first + rows, pass, |row, w| {
                 let base = scanned.as_ref().map_or_else(|| crate::bf12::window_base(w), |s| s[row - first].0);
-                crate::bf12::pack_row(w, base, &mut out[(row - first) * rb..(row - first + 1) * rb]);
+                crate::bf12::pack_row_in(*layout, w, base, &mut out[(row - first) * rb..(row - first + 1) * rb]);
                 let mut escapes = vec![];
                 crate::bf12::row_escapes(w, base, &mut escapes);
                 if let Some(s) = &scanned {
@@ -678,6 +709,14 @@ fn fill_buffer<D: Device>(dev: &mut D, ck: &Checkpoint, b: &Buffer, dst: &mut D:
         }
         ahead.advance(b.pieces[start..i].iter().flat_map(|p| sources(ck, p, false)).map(|r| r.2).sum());
         fill_parallel(ck, slots, pass)?;
+        let mut at = 0;
+        for p in &b.pieces[start..i] {
+            let len = p.len(ck) as usize;
+            if matches!(p, Piece::Scales { .. }) {
+                pass.count_scales(&b.name, &stage[at..at + len])?;
+            }
+            at += len;
+        }
         dev.write(dst, b.offsets[start] as usize, &stage[..used])?;
         for p in &b.pieces[start..i] {
             release(ck, p);
@@ -700,7 +739,7 @@ fn sources<'a>(ck: &'a Checkpoint, piece: &'a Piece, scanning: bool) -> Vec<(&'a
         Piece::Bf12Table { tensor, .. } if scanning => vec![whole(tensor)],
         Piece::Bf12Table { .. } | Piece::Bf12Escapes { .. } => vec![],
         Piece::PackedFp4 { parts, .. } | Piece::Scales { parts, .. } => parts.iter().map(whole).collect(),
-        Piece::Bf12Rows { tensor, k, first, rows } => vec![(&ck.tensors[tensor], (first * 2 * k) as u64, (rows * 2 * k) as u64)],
+        Piece::Bf12Rows { tensor, k, first, rows, .. } => vec![(&ck.tensors[tensor], (first * 2 * k) as u64, (rows * 2 * k) as u64)],
     }
 }
 
@@ -946,13 +985,13 @@ fn compare_samples<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, buf
                 fill_in(ck, p, off, &mut w, &pass)?;
                 want = w;
             }
-            Piece::Bf12Rows { tensor, k, first, rows } => {
+            Piece::Bf12Rows { tensor, layout, k, first, rows } => {
                 // Unpacked with the row table and the escapes as the GPU holds them, and compared
                 // with the checkpoint's rows, so an error in any of the three buffers shows here.
                 let mut w = vec![0u8; rows * 2 * k];
                 ck.read_range(&ck.tensors[tensor], (first * 2 * k) as u64, &mut w)?;
                 want = w;
-                got = bf12_read_back(dev, plan, bufs, tensor, *k, *first, *rows, &got)?;
+                got = bf12_read_back(dev, plan, bufs, tensor, *layout, *k, *first, *rows, &got)?;
             }
             Piece::PackedFp4 { parts, n, k } => {
                 // Compared in the checkpoint's own layout, so a repack error shows here too.
@@ -979,9 +1018,9 @@ fn compare_samples<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, buf
 }
 
 /// Rows `first .. first + rows` of 12-bit tensor `tensor` as BF16 bytes, unpacked from their
-/// packed bytes `packed` with the row table and escape entries read back from `bufs`.
+/// packed bytes `packed` (laid out in `layout`) with the row table and escape entries read back from `bufs`.
 #[allow(clippy::too_many_arguments)]
-fn bf12_read_back<D: Device>(dev: &mut D, plan: &LoadPlan, bufs: &[D::Buf], tensor: &str, k: usize, first: usize, rows: usize, packed: &[u8]) -> Result<Vec<u8>> {
+fn bf12_read_back<D: Device>(dev: &mut D, plan: &LoadPlan, bufs: &[D::Buf], tensor: &str, layout: crate::bf12::Layout, k: usize, first: usize, rows: usize, packed: &[u8]) -> Result<Vec<u8>> {
     let find = |is: &dyn Fn(&Piece) -> bool| plan.buffers.iter().position(|b| b.pieces.first().is_some_and(is))
         .with_context(|| format!("the load plan has the 12-bit rows of {tensor} without their tables"));
     let table = find(&|p| matches!(p, Piece::Bf12Table { tensor: t, .. } if t == tensor))?;
@@ -1002,7 +1041,7 @@ fn bf12_read_back<D: Device>(dev: &mut D, plan: &LoadPlan, bufs: &[D::Buf], tens
     for (r, (p, o)) in packed.chunks_exact(rb).zip(out.chunks_exact_mut(2 * k)).enumerate() {
         let (a, b) = (t[2 * r] as usize, t[2 * r + 2] as usize);
         ensure!(e0 <= a && a <= b && b <= e1, "{tensor}: row {}'s escapes {a}..{b} are out of order in the row table", first + r);
-        crate::bf12::unpack_row(p, (t[2 * r + 1] >> 23) as u8, &e[a - e0..b - e0], &mut w).with_context(|| format!("{tensor} row {}", first + r))?;
+        crate::bf12::unpack_row_in(layout, p, (t[2 * r + 1] >> 23) as u8, &e[a - e0..b - e0], &mut w).with_context(|| format!("{tensor} row {}", first + r))?;
         for (o, v) in o.chunks_exact_mut(2).zip(&w) {
             o.copy_from_slice(&v.to_le_bytes());
         }

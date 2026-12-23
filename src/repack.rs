@@ -120,6 +120,13 @@ pub fn e4m3_to_s0e5m3(b: u8) -> Result<u8> {
     Ok(((6 + s) << 3) | frac)
 }
 
+/// Whether an S0E5M3 byte came from a normal E4M3 scale. A normal E4M3 byte (0x08..=0x7e) becomes
+/// 0x48..=0xbe; zero stays 0 and a subnormal renormalizes to 0x30..=0x47. Only from a normal one is
+/// the E4M3 byte the S0E5M3 byte minus 0x40, which the grouped prefill GEMMs rely on.
+pub fn s0e5m3_is_normal(b: u8) -> bool {
+    b >= 0x48
+}
+
 /// Rewrites `[n, k/16]` E4M3 scales as `(k/16, n)` S0E5M3 bytes.
 pub fn scales_s0e5m3(sf: &[u8], n: usize, k: usize, out: &mut [u8]) -> Result<()> {
     ensure!(k % TILE_K == 0, "{k} inputs aren't whole 16-element scale blocks");

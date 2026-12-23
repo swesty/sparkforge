@@ -12,7 +12,7 @@ mod common;
 const TOL: f64 = 1.0 / 64.0;
 
 fn row(kernel: &str, err: f64, us: Option<f64>, gbs: Option<f64>) -> Row {
-    Row { kernel: kernel.into(), case: "c".into(), err, us, gbs, covers: vec![kernel.into()] }
+    Row { kernel: kernel.into(), case: "c".into(), err, us, gbs, covers: vec![kernel.into()], skipped: false }
 }
 
 #[test]
@@ -25,13 +25,26 @@ fn verify_rows_serialize_with_the_text_outputs_pass_rule() {
     let r = verify_report(&rows, TOL, Env::default(), vec![], &Default::default());
     let j = serde_json::to_value(&r).unwrap();
     assert_eq!(j["rows"][0], json!({
-        "kernel": "gemv_qkv", "case": "c", "worst_error": 3.8e-3, "tolerance": TOL, "passed": true, "stand_in": false, "behaviour_unknown": false, "us": 41.2, "gbs": 240.0,
+        "kernel": "gemv_qkv", "case": "c", "worst_error": 3.8e-3, "tolerance": TOL, "passed": true, "stand_in": false, "behaviour_unknown": false, "skipped": false, "us": 41.2, "gbs": 240.0,
     }));
     // Untimed rows carry no time; an error equal to the tolerance fails, as `err < TOL` does.
     assert_eq!((j["rows"][1]["us"].clone(), j["rows"][1]["gbs"].clone()), (json!(null), json!(null)));
     assert_eq!(j["rows"][2]["passed"], json!(false));
     assert_eq!(j["passed"], json!(false));
     assert!(verify_report(&rows[..2], TOL, Env::default(), vec![], &Default::default()).passed);
+}
+
+#[test]
+fn a_skipped_row_neither_passes_nor_fails_and_is_not_verified() {
+    let rows = [row("rmsnorm", 1e-4, None, None), Row::skip("quant_fp4_rows", "skipped: needs --moe-routes <dir>".into())];
+    let r = verify_report(&rows, TOL, Env::default(), vec![], &Default::default());
+    let j = serde_json::to_value(&r).unwrap();
+    // The skip's NaN error is null, and it does not pass, so a reader that ignores `skipped` sees a
+    // failing row; the report passes, and counts it as skipped rather than verified.
+    assert_eq!((j["rows"][1]["skipped"].clone(), j["rows"][1]["passed"].clone(), j["rows"][1]["worst_error"].clone()), (json!(true), json!(false), json!(null)));
+    assert_eq!((r.passed, r.skipped_checks, r.verified), (true, 1, 1));
+    // A failing row still fails the report beside a skip.
+    assert!(!verify_report(&[rows[1].clone(), row("x", 1.0, None, None)], TOL, Env::default(), vec![], &Default::default()).passed);
 }
 
 #[test]

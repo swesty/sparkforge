@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: batch-1 decode GEMV (M = 1)
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). FlashInfer 0.7.7 GB10 numbers added 2026-12-16 (SHA-1267). Smaller storage for BF16 weights looked up 2026-12-18 and the 12-bit `lm_head` measured 2026-12-19 and 2026-12-20 (SHA-916). Labels and source names are
+Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). FlashInfer 0.7.7 GB10 numbers added 2026-12-16 (SHA-1267). Smaller storage for BF16 weights looked up 2026-12-18 and the 12-bit `lm_head` measured 2026-12-19 and 2026-12-20, the 12-bit HyperConnection down 2026-12-21, both the default since 2026-12-22 (SHA-916). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** one token's `y = W x` for a dense weight matrix: BF16 (`GEMV`), MXFP8 (`GEMV_MX8`) and dense NVFP4
@@ -33,7 +33,7 @@ probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Percentages are of 262
 | kernel | format, N × K | MB per launch | isolated GB/s (%) | in graph GB/s (%) | ms per step over the 262.6 floor |
 |---|---|---|---|---|---|
 | Flash Next `gemv_lm_head` | BF16, 248,320 × 2,560 | 1,271 | not timed by `verify` | 238 (91%) | 0.50 |
-| Flash Next `gemv_lm_head` with `--bf16-storage bf12` (`GEMV_BF12`; off by default) | BF16 in lossless 12-bit rows, 248,320 × 2,560 | 955.5 | 245–246 (93–94%), against 247 for the BF16 GEMV of the same shape in the same runs (measured: probes:runs/2026-12-19-SHA-916-bf12-verify-flash-next-227c106-1 and -2, sparkforge `227c106`) | not traced; the 4K step fell 1.43 ms (below) | not traced |
+| Flash Next `gemv_lm_head` with `--bf16-storage bf12` (`GEMV_BF12`; the default, `auto`, plans it the same since 2026-12-22) | BF16 in lossless 12-bit rows, 248,320 × 2,560 | 955.5 | 245–246 (93–94%), against 247 for the BF16 GEMV of the same shape in the same runs (measured: probes:runs/2026-12-19-SHA-916-bf12-verify-flash-next-227c106-1 and -2, sparkforge `227c106`) | not traced; the 4K step fell 1.43 ms (below) | not traced |
 | Flash Next `gemv_gdn_in_proj` (fused q/k/v, z, a, b, conv1d epilogue) | MXFP8, 16,480 × 2,560 | 43.7 | 250 (95%) | 229 (87%) | 0.90 |
 | Flash Next `gemv_qsa_in_proj` (fused q, k, v, indexer) | MXFP8, 13,952 × 2,560 | 36.8 | 249 (95%) | 230 (88%) | 0.24 |
 | Flash Next `gemv_gdn_out_proj` | MXFP8, 2,560 × 6,144 | 16.2 | 235 (89%) | 208 (79%) | 0.58 |
@@ -199,6 +199,10 @@ Looked up 2026-12-18 for smaller storage of BF16 decode weights (SHA-916), read 
   step. They run in other kernels (one CTA per row at K = 10,240, rows of K = 320, the fused router), none timed
   with 12-bit rows (unverified), and a faster isolated HyperConnection kernel once left the step unchanged
   (SHA-941). Decision experiment: a 12-bit `gemv_hc_down_inject` judged by a paired 4K step series.
+  **Answered for the HyperConnection down linears, 2026-12-21: yes.** `HC_DOWN_BF12` (sparkforge `8ebe170`) is
+  bitwise equal to the BF16 down kernel and took the 4K step from 32.00–32.13 to 31.44–31.67 ms, every one of six
+  randomized pairs faster (mean 0.499 ms, p = 1/64) (measured: probes:SHA-916-decode-byte-budget/bf12-hcdown/README.md;
+  details in [hyperconnection.md](hyperconnection.md), "Tried"). Still open for the up linear, routers and PLE.
 
 - **Does the probe's best shape carry over to a GEMV?** The probe's 262.7 GB/s case is 1,024-thread CTAs, each
   streaming a contiguous 16 KB chunk: exactly one 16-byte load per thread, every thread loading. Decision experiment

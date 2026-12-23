@@ -512,11 +512,11 @@ NOT fail a load.
 
 ### Requirement: A BF16 matrix can load in a lossless 12-bit form
 
-With BF16 storage set to `bf12`, each eligible BF16 matrix SHALL load as three buffers: the packed rows (1.5 bytes
-per weight), a row table (the row's exponent base and the start of its escapes) and an escape table. A packed
-weight holds its sign and mantissa byte and a 4-bit code: codes 0 to 14 are an exponent offset from the row's base,
-and code 15 marks a weight whose exact BF16 bits are in the escape table. Unpacking SHALL give back every stored
-BF16 bit pattern.
+With BF16 storage set to `bf12` or `auto`, each BF16 matrix the plan packs SHALL load as three buffers: the packed
+rows (1.5 bytes per weight), a row table (the row's exponent base and the start of its escapes) and an escape table.
+A packed weight holds its sign and mantissa byte and a 4-bit code: codes 0 to 14 are an exponent offset from the
+row's base, and code 15 marks a weight whose exact BF16 bits are in the escape table. Unpacking SHALL give back every
+stored BF16 bit pattern.
 
 #### Scenario: Round trip
 - **WHEN** a matrix holding zeros, negative zeros, subnormals, infinities, NaNs and every exponent is packed and unpacked on the host
@@ -529,6 +529,10 @@ BF16 bit pattern.
 #### Scenario: Default storage
 - **WHEN** BF16 storage is `checkpoint`
 - **THEN** every BF16 matrix loads as stored and no row or escape table is allocated
+
+#### Scenario: Auto loads what the plan packs
+- **WHEN** a load plan is built with `auto` storage for a model whose plan keeps an eligible linear in its stored form
+- **THEN** that linear's matrix loads as stored with no row or escape table, and each packed matrix gets its three buffers
 
 ### Requirement: A matrix that does not fit the 12-bit form fails the load
 
@@ -544,3 +548,56 @@ fall back to another form on its own.
 #### Scenario: The budget is known from the header
 - **WHEN** the load plan is built from a checkpoint's headers with `bf12` storage
 - **THEN** the three buffers of each eligible matrix have their final sizes, and the planned load bytes equal the bytes allocated
+
+#### Scenario: Auto storage does not fall back after reading the weights
+- **WHEN** a matrix the `auto` plan packs has a row over the per-row escape limit
+- **THEN** the load fails as under `bf12`, naming the tensor and `checkpoint` storage, and no matrix is loaded in another form
+
+### Requirement: A 12-bit matrix is laid out for the kernel that reads it
+
+Each matrix stored in the 12-bit form SHALL use the row layout of the kernel bound to it, by lane (the layout the
+12-bit GEMV reads) or by thread, fixed when the buffers are planned. The row table and the escape table SHALL be
+the same in both layouts.
+
+#### Scenario: The layouts differ only in where a row's bytes sit
+- **WHEN** one matrix is packed by lane and by thread
+- **THEN** the two row tables and the two escape tables are equal
+
+#### Scenario: The HyperConnection matrices of Flash Next
+- **WHEN** a load plan is built for a decode program whose down kernels are bound in the 12-bit form
+- **THEN** each mixer's `input_mix_weight_down.weight` and `block_inject_weight.weight` become three buffers each in the by-thread layout, sized from their headers, and `lm_head.weight` keeps the by-lane layout
+
+#### Scenario: A layout the unpacker was not given
+- **WHEN** rows packed by thread are read back as if packed by lane
+- **THEN** the read-back check fails
+
+### Requirement: The by-thread layout keeps one thread's bytes together
+
+In the by-thread layout a row of K weights SHALL be K / 32 threads, thread t owning the four 8-weight chunks t,
+t + K/32, t + 2K/32 and t + 3K/32. The row SHALL hold thread t's 32 sign-and-mantissa bytes at offset 32 t (its
+chunks in that order), then from offset K its 16 exponent bytes at 16 t (4 per chunk, element j of a chunk in bits
+4 j). K SHALL be a multiple of 32 and at most 65,536.
+
+#### Scenario: Round trip by thread
+- **WHEN** a matrix holding zeros, negative zeros, subnormals, infinities, NaNs and every exponent is packed by thread and unpacked on the host
+- **THEN** every element has its original 16 bits
+
+#### Scenario: One thread's bytes are contiguous
+- **WHEN** a row of 10,240 weights is packed by thread
+- **THEN** it is 15,360 bytes, and the weights of thread t (columns 8 t, 2,560 + 8 t, 5,120 + 8 t and 7,680 + 8 t, 8 each) are the 32 bytes at 32 t and the 16 bytes at 10,240 + 16 t
+
+#### Scenario: A width with no by-thread layout
+- **WHEN** a row of 48 weights is packed by thread
+- **THEN** packing is refused, naming the width
+
+### Requirement: The loader counts routed-expert scales that are not normal E4M3
+
+While converting routed-expert scales to S0E5M3, the loader SHALL count, per layer, the `gate_up.scale` and `down.scale` bytes whose E4M3 value is zero or subnormal, and keep the count with the layer's buffers. The count SHALL NOT change what the decode GEMV loads or reads.
+
+#### Scenario: This checkpoint
+- **WHEN** Flash Next snapshot `6909a5bed089` is loaded
+- **THEN** every layer's count is 0
+
+#### Scenario: One subnormal byte
+- **WHEN** the tiny checkpoint has one expert `down` scale byte of 0x03
+- **THEN** that layer's count is 1, the load succeeds, and the decode GEMV still reads that block as 3 x 2^-9

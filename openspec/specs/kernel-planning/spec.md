@@ -606,21 +606,36 @@ When the GDN plan exists, the planner SHALL NOT emit `gdn_conv1d` or `gdn_gated_
 
 ### Requirement: BF16 storage is a run option
 
-BF16 storage SHALL be `checkpoint` unless the caller selects `bf12`. With `bf12`, each eligible linear is planned
-in the 12-bit form and every other linear is unchanged. In this version one linear is eligible: `lm_head` of a
-hybrid model, when it is BF16 and not tied to the embedding. The plan SHALL list which linears are packed.
+BF16 storage SHALL be `checkpoint`, `bf12` or `auto`, and no storage option SHALL mean `auto`. `bf12` packs every
+eligible linear into the 12-bit form or fails planning; `auto` packs each eligible linear a 12-bit kernel takes and
+keeps the rest in their stored form. Eligible: a hybrid model's BF16 `lm_head` when untied, `hc_down_inject` and
+`hc_down_final`. Other linears are unchanged. The plan SHALL list which linears are packed.
 
 #### Scenario: Default
 - **WHEN** no storage option is given
-- **THEN** the plan is the same as before this change, byte for byte
+- **THEN** storage is `auto`
+
+#### Scenario: Checkpoint storage
+- **WHEN** `checkpoint` storage is selected
+- **THEN** no linear is packed and the plan is the one the model had before 12-bit storage existed, byte for byte
+
+#### Scenario: A model that is not hybrid keeps its plan by default
+- **WHEN** a dense or MoE model (no hybrid mixer, so no eligible linear) is planned with no storage option or with
+  `auto`, whether or not it ties `lm_head` to the embedding
+- **THEN** its plan is its `checkpoint` plan byte for byte, with no storage note
 
 #### Scenario: A tied head stays BF16
-- **WHEN** `bf12` storage is selected and the model ties `lm_head` to the embedding
+- **WHEN** `bf12` storage is selected, or `auto` storage for a hybrid model, and the model ties `lm_head` to the
+  embedding
 - **THEN** the head is planned in its stored form and a plan note says why
 
 #### Scenario: Nothing eligible
-- **WHEN** `bf12` storage is selected for a model with no eligible linear
+- **WHEN** `bf12` storage is selected for a model with no eligible linear and no BF16 HyperConnection down linear
 - **THEN** planning succeeds, no linear is packed, and a plan note says so
+
+#### Scenario: Flash Next
+- **WHEN** Flash Next is planned with `bf12` storage, with `auto` storage, or with no storage option
+- **THEN** `lm_head`, `hc_down_inject` and `hc_down_final` are packed, `hc_up` and every other linear are not, and a plan note lists the three
 
 ### Requirement: A packed linear is budgeted at its packed bytes
 
@@ -634,3 +649,129 @@ bytes per row), and its memory SHALL also count the escape table. The decode est
 #### Scenario: Launch shape
 - **WHEN** a linear is packed
 - **THEN** its GEMV keeps the BF16 plan's grid, warps per block and rows per warp
+
+### Requirement: A down linear the 12-bit kernel cannot take fails bf12 planning
+
+With `bf12` storage, a BF16 HyperConnection down linear that the 12-bit down kernel cannot take (a mixer of other
+than 4 streams, or a shape that gets no down kernel) SHALL fail planning, naming the linear, whatever else is or is
+not eligible.
+
+#### Scenario: A mixer the 12-bit down kernel does not support
+- **WHEN** `bf12` storage is selected for a hybrid model whose mixer has a stream count other than 4
+- **THEN** planning fails, naming the linear and the stream count
+
+#### Scenario: A tied head and an unsupported mixer
+- **WHEN** `bf12` storage is selected for a hybrid model that ties `lm_head` to the embedding and whose mixer has 2 streams
+- **THEN** planning fails, naming the down linear and the stream count, although the head alone would leave nothing eligible
+
+#### Scenario: A mixer shape with no down kernel
+- **WHEN** `bf12` storage is selected for a hybrid model of 4 streams whose hidden size is not a multiple of 256
+- **THEN** planning fails, naming the linear and its hidden size
+
+### Requirement: A packed HyperConnection down linear is budgeted at its packed bytes
+
+A packed `hc_down_inject` or `hc_down_final` SHALL count 1.5 bytes per weight plus 8 bytes per row as its weight
+bytes per launch, on top of the residual state bytes its kernel reads and writes, and its memory SHALL also count
+its escape tables. Its kernel SHALL keep the BF16 plan's grid and threads per block.
+
+#### Scenario: Flash Next down kernels
+- **WHEN** Flash Next is planned with `bf12` storage
+- **THEN** `hc_down_inject` reads 4,979,232 weight bytes per launch (324 rows of 15,360 bytes plus 8 bytes each) in place of 6,635,520, `hc_down_final` 4,917,760 in place of 6,553,600, and the two together 482.9 MB per token in place of 643.6 MB
+
+#### Scenario: Launch shape
+- **WHEN** the down linears are packed
+- **THEN** each keeps one block of `hidden / 8` threads per output row
+
+### Requirement: W4A4 routed experts get a grouped prefill plan
+
+When a model's routed-expert linears are NVFP4 with static activation scales (`Nvfp4`, not `Nvfp4WeightOnly`) and both the hidden width and the expert width are multiples of 128, the planner SHALL record one grouped prefill plan per model for `gemm_moe_gate_up_fp4` and `gemm_moe_down_fp4`, with BN = BK = 128, 8 warps, and a block size of 64 or 128 rows.
+
+#### Scenario: Flash Next
+- **WHEN** `configs/qwen3.8-flash-next-nvfp4.json` is planned
+- **THEN** the plan has a grouped prefill plan for 512 experts, top-10, `gate_up` N = 1,280 and K = 2,560, `down` N = 2,560 and K = 640
+
+#### Scenario: Weight-only experts
+- **WHEN** a model's routed experts are `Nvfp4WeightOnly`
+- **THEN** no grouped prefill plan is recorded, and the plan notes that its routed experts have no activation scale for W4A4 prefill
+
+#### Scenario: Width that does not tile
+- **WHEN** a W4A4 model's expert width is 704
+- **THEN** no grouped prefill plan is recorded, and a note names the expert width and the 128 it must divide by
+
+### Requirement: The grouped plan's block rows follow the average rows per expert
+
+The grouped prefill plan SHALL use BM = 128 rows when the planned prompt tokens times experts per token, divided by the number of experts, is at least 256, and BM = 64 otherwise.
+
+#### Scenario: Flash Next at two chunk sizes
+- **WHEN** Flash Next is planned with 16,384 prompt tokens, and again with 4,096
+- **THEN** the first plan has BM = 128 (320 rows per expert on average) and the second BM = 64 (80)
+
+### Requirement: The grouped plan fits its pipeline in one block's shared memory
+
+The grouped prefill plan SHALL use the most stages among 2, 3 and 4 whose padded operand and scale buffers fit the target's shared memory per block, counting `gate_up`'s epilogue staging (BM × 132 f32) as a floor on its bytes, and SHALL record each kernel's bytes. When 2 stages do not fit, no grouped plan SHALL be recorded and a note SHALL say why.
+
+#### Scenario: GB10
+- **WHEN** Flash Next is planned for GB10
+- **THEN** each grouped kernel's recorded shared memory is at most 101,376 bytes
+
+#### Scenario: Smaller target
+- **WHEN** the same model is planned for 16,384 tokens on a target with 49,152 bytes per block
+- **THEN** no grouped plan is recorded, and a note names the 68,608 bytes `gate_up` needs with its epilogue and the 49,152-byte limit
+
+#### Scenario: Smaller target, 4K chunk
+- **WHEN** the same model is planned for 4,096 tokens on a target with 49,152 bytes per block
+- **THEN** the grouped kernels get BM = 64 and 3 stages, 46,592 bytes
+
+### Requirement: The grouped grid is bounded without reading the route table
+
+The grouped plan SHALL bound the M-tiles of a chunk of T tokens as floor(T x k / BM) + min(E, T x k), where k is experts per token and E is the number of experts, so a launch needs no device-to-host read of the route table. Blocks past the table's tile count SHALL exit without writing.
+
+#### Scenario: Flash Next 16K chunk
+- **WHEN** the grid is sized for 16,384 tokens at BM = 128
+- **THEN** it allows 1,280 + 512 = 1,792 M-tiles
+
+### Requirement: The grouped plan's M-tile bound fits CUDA's grid height
+
+The M-tile bound is the grouped GEMMs' grid height, so a chunk whose bound exceeds 65,535 SHALL get no grouped plan and a note naming the bound.
+
+#### Scenario: Largest Flash Next chunk
+- **WHEN** Flash Next is planned for 832,307 and for 832,308 tokens
+- **THEN** the first plan's bound is 65,535, and the second gets no grouped plan and a note naming 65,536 M-tiles
+
+### Requirement: The down kernel's N groups keep the accumulator slice in L2
+
+The grouped `down` plan SHALL group G of the hidden width's 128-column N-tiles, where G is the largest divisor of hidden / 128 for which the BF16 accumulator slice, T x G x 128 x 2 bytes, is at most half the target's L2; when no divisor fits, G SHALL be 1. Every M-tile SHALL run for one group before any M-tile starts the next group.
+
+#### Scenario: Flash Next at two chunk sizes on GB10
+- **WHEN** the group is sized for 16,384 tokens, and again for 4,096 tokens (hidden 2,560, so 20 N-tiles; L2 24 MiB)
+- **THEN** G is 2 for the first (8 MiB) and 10 for the second (10 MiB)
+
+#### Scenario: One tile over half the L2
+- **WHEN** Flash Next is planned for 49,152 and for 49,153 tokens on GB10
+- **THEN** G is 1 for both: one tile's slice is exactly 12 MiB for the first and over it for the second, which still gets a grouped plan
+
+### Requirement: Auto storage keeps a linear no 12-bit kernel takes in its stored form
+
+With `auto` storage, an eligible linear that `bf12` storage would fail planning on SHALL keep its stored BF16 form
+and its BF16 kernel, and a plan note SHALL name the linear and the reason. Every other eligible linear SHALL be
+packed as under `bf12`, so a model `bf12` plans in full gets the same plan under `auto`.
+
+#### Scenario: A head width with no 12-bit layout
+- **WHEN** `auto` storage is selected for a hybrid model with an untied BF16 `lm_head` whose K is not a multiple of 512
+- **THEN** planning succeeds, `lm_head` keeps its BF16 GEMV, and a plan note names `lm_head` and its K
+
+#### Scenario: A mixer the 12-bit down kernel does not support
+- **WHEN** `auto` storage is selected for a hybrid model whose mixer has a stream count other than 4
+- **THEN** planning succeeds, the down linears keep the BF16 down kernel, and a plan note names them and the stream count
+
+#### Scenario: A mixer shape with no down kernel
+- **WHEN** `auto` storage is selected for a hybrid model of 4 streams whose hidden size is not a multiple of 256
+- **THEN** planning succeeds, the down linears keep their stored form, and a plan note names them and the hidden size
+
+#### Scenario: Flash Next under auto is Flash Next under bf12
+- **WHEN** Flash Next is planned with `auto` storage and with `bf12` storage
+- **THEN** the two plans are byte for byte the same apart from the storage name in their notes
+
+#### Scenario: Explicit bf12 stays strict
+- **WHEN** `bf12` storage is selected for a model that `auto` plans with a kept linear
+- **THEN** planning fails as before, naming the linear

@@ -43,15 +43,16 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 }
 
 /// With no widths, every config's plan.json and generated source are main's from before the option
-/// (`01f7f93`, `sparkforge plan <config> --json --ctx 4096` and `sparkforge emit <config> --ctx
-/// 4096`): the first 16 hex digits of plan.json's SHA-256 and the cache key.
+/// (`0aec3f1`, `sparkforge plan <config> --json --ctx 4096 --bf16-storage checkpoint` and
+/// `sparkforge emit <config> --ctx 4096 --bf16-storage checkpoint`): the first 16 hex digits of
+/// plan.json's SHA-256 and the cache key.
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
     for (config, key, plan_digest) in [
-        ("configs/inkling-2-mini.json", "4678d59fddcfeec3", "bbed2d4c97ed1363"),
+        ("configs/inkling-2-mini.json", "4fe005256e36f0bc", "cbca6e8477b43020"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "235a58547fa3a8fc", "67a05767ff69c6f6"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "377a867a4020d498", "623502e400c3de48"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();
@@ -376,7 +377,7 @@ fn dense_nvfp4_widths_keep_the_m1_splits() {
 fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
     use sparkforge::estimate::{width_step_estimates, width_step_line, Row, WidthStep};
     let p = widths(FLASH_NEXT, &[5, 8]).unwrap();
-    let row = |k: String, t: f64| Row { kernel: k, case: String::new(), err: 0.0, us: Some(t), gbs: None, covers: vec![] };
+    let row = |k: String, t: f64| Row { kernel: k, case: String::new(), err: 0.0, us: Some(t), gbs: None, covers: vec![], skipped: false };
     // Every M = 1 GEMV at 1 us and every width variant at 2 us, except lm_head: 100 and 150.
     let per_token: Vec<(String, f64)> = p.ops.iter().map(|o| (o.name.clone(), o.per_token as f64)).collect();
     let timed = ["gdn_in_proj", "gdn_out_proj", "qsa_in_proj", "qsa_o_proj", "hc_down_inject", "hc_down_final", "hc_up", "ple_key_proj", "ple_value_proj", "lm_head"];
