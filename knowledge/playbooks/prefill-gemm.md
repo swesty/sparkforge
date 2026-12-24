@@ -265,8 +265,10 @@ are starting points to re-derive.
   free time to hide it in, so the saving is the traffic less the epilogue's instructions. The post's own compiled
   baseline moved no more DRAM bytes than its fused kernel, so the traffic saving may not appear if L2 holds the
   intermediates; at M = 4,096 they are 59 MB against GB10's 24 MiB. Decision experiment (SHA-776): build the GEMM plain, then with the epilogue, and time plain + separate kernel against fused at
-  M = 1,024 and 4,096 in one session, reading DRAM bytes for each under Nsight Compute. Fuse if the pair is slower by
-  more than the session's noise.
+  M = 1,024 and 4,096 in one session, reading DRAM bytes for each under Nsight Compute. Compare the outputs
+  first: the fused kernel skips the BF16 rounding between the GEMM and the norm, so its q, K and V need not match the
+  separate kernel's bits. Both must be within `verify`'s tolerance of the f64 reference, with the fused error no larger
+  than the separate one's. Then fuse if the separate pair is slower by more than the session's noise.
 - **Does an FP8 `mma.sync` GEMM lose accuracy as K grows?** The post found two FP8 routes on Hopper whose error
   against an FP64 reference grew with K, and fixed them by promoting the accumulators at a cost of 5% of kernel time
   (published, 2026-12-23, H200; not yet tried on GB10, where the instruction differs). Decision experiment (SHA-776):

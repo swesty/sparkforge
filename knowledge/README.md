@@ -90,8 +90,9 @@ which measurements it rests on.
   replacing the sigmoid with a clamped line, which passed a cosine-similarity check of 0.95 and failed a stricter one
   (published, run on sm_121 by its author, not reproduced here:
   [kernelbench-agents-vs-compile](https://github.com/ianbarber/kernelbench-agents-vs-compile), last pushed 2026-05-22,
-  read 2026-12-24; no license, ideas only). Before sizing a ticket, multiply the hoped-for kernel gain by the kernel's
-  share of the step.
+  read 2026-12-24; no license, ideas only). Before sizing a ticket, work out what the step can gain: a
+  kernel that takes a share f of the step and gets s times faster saves f × (1 − 1/s) of the step's time, if nothing
+  else changes. At f = 10% and s = 3.91 that is 7.4%.
 - **Session bandwidth varies a few percent from day to day.** The Llama `gemv_lm_head` reference read 235–251 GB/s on
   different days. Compare a change against a measurement from the same session.
 - **Judging a change against a base.** One run of each build is one sample, and timing can drift within a session
@@ -146,6 +147,26 @@ which measurements it rests on.
   speeds the decode step is decided by the step time; an isolated target such as a `verify --bench` bandwidth is a
   separate question. Per-kernel and window times from a trace explain a step result but do not decide it, because
   under overlap a kernel's gain can stay hidden or be credited to a neighbour.
+
+## Parked knobs
+
+Ideas nobody is working on, kept here so they are not lost. Each names the cheap measurement that would justify a
+ticket. When one is measured, record the result here; when it gets a ticket, replace the entry with the issue number.
+
+- **Precompile the kernels instead of compiling at every start.** `Engine::load` compiles all of `model.cu` with NVRTC
+  each time it opens the GPU, and nothing in it caches the result (code: `src/runtime.rs`). How long that takes is not
+  recorded anywhere we found. Black Forest Labs cut a server's warmup from 40.3 s (cold compile cache) and 17.1 s (warm)
+  to 2.2 s by shipping precompiled kernels (published, one B200 run each, against torch.compile, so not our case:
+  [Narrow Kernels](https://bfl.ai/research/narrow-kernels), 2026-12-23, read 2026-12-24). It would shorten start-up and
+  each `verify` run, not a decode step. **Measure first:** time `compile` and `load_module` inside `Engine::load` for
+  the Flash Next config on spark-5. If they are a small part of start-up next to loading weights, drop the idea;
+  otherwise try a cubin cache keyed by the source digest, compiler version and options.
+- **Verify kernels on real activations.** `verify` draws most inputs uniformly from [-1, 1), and `verify-weights` uses
+  real weights for five dense projections but still random activations (code: `src/verify.rs`). Real activations have
+  outliers, which matter most where a kernel quantises them to FP8 or FP4 with a shared scale (unverified inference).
+  **Measure first:** capture one layer's activations from a Flash Next run, feed them to the grouped NVFP4 prefill
+  kernels, and compare the error against the f64 reference with the error on random inputs. If real inputs are
+  clearly worse, add captured inputs to `verify`; if not, random inputs are enough.
 
 ## Updating a page
 
