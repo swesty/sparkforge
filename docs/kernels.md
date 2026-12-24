@@ -252,7 +252,25 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   its token's BF16 accumulator with `bf16x2` atomics, one N group of 128-column tiles a launch, sized so the
   accumulator slice stays in half the L2. The ordered twin stores f32 rows and `moe_prefill_combine` adds them in slot
   order and rounds once, so `verify` can check bitwise repeats. BM is 128 at 256 or more rows per expert, else 64.
-  Not yet wired into a prefill (SHA-777).
+  The MoE-layer call below runs them on a route table built on the device.
+
+- `gemm_moe_router`, `moe_prefill_topk`, `moe_route_count`, `moe_route_scan`, `moe_route_scatter`, `mx8_to_bf16`,
+  `gemm_moe_shared_gate_up`, `gemm_moe_shared_down`, `moe_prefill_shared_combine` — the rest of Flash Next's MoE layer
+  at prefill (SHA-777), around the grouped routed experts above. `moe_prefill::layer` is one checked call per layer:
+  every buffer, the plan and the compiled source are checked before its first launch, then it runs
+  1. `gemm_moe_router`, the BF16 prefill GEMM with f32 output, for the router logits `[T][512]`;
+  2. `moe_prefill_topk`, one warp per token, ranking with the decode router's key (ties to the lower id, NaN above
+     every number) and weighting as the decode router does;
+  3. `moe_route_count`, `moe_route_scan` and `moe_route_scatter`, a counting sort in blocks of 32 tokens that writes
+     the route table `RouteTable::build` would, bitwise;
+  4. the shared expert: `gemm_moe_shared_gate_up`, `silu_mul` (INTER 640) and `gemm_moe_shared_down` on an exact BF16
+     copy of the MXFP8 weights, then `moe_prefill_shared_combine`, which applies the shared gate's sigmoid and seeds the
+     accumulator with the shared output;
+  5. the grouped routed experts, whose `down` adds into that accumulator.
+  `mx8_to_bf16` makes the BF16 copy once at setup (`SharedBf16::build`, 471,859,200 B for 48 layers) and refuses a
+  scale byte outside 10..=246, where every E4M3 value times the scale is a normal BF16 value. The three GEMMs share
+  the dense GEMM template, now with an output type; dense sources and cache keys are unchanged. Not yet called by a
+  Flash Next prefill: `Runtime::prefill_chunk` runs dense models only.
 
 Not built yet: MXFP8 prefill GEMMs (SHA-776), W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
 

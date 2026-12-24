@@ -54,7 +54,7 @@ sparkforge-probes `SHA-777-moe-prefill-layer/` first.
 - [x] 4.3 Add `MoePrefillScratch` and `moe_prefill::layer` (D6), with every check in the spec before the first launch.
   Verify: `cargo test` covers 16,385 tokens on a 16,384 plan, a logits buffer one element short, and expert buffers of
   another layer shape, each failing before any launch with the names the spec gives.
-- [ ] 4.4 Update `docs/kernels.md` with the new kernels and the layer call's order. Verify: the kernels' names in the
+- [x] 4.4 Update `docs/kernels.md` with the new kernels and the layer call's order. Verify: the kernels' names in the
   doc match the manifest (`cargo test --test knowledge` and any doc-name test pass).
 
 ## 5. Verification rows
