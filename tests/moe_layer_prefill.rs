@@ -385,7 +385,7 @@ fn a_swap_at_the_cutoff_within_the_bound_is_a_tie_and_outside_it_fails_naming_th
 
 #[test]
 fn first_difference_names_the_field_and_index() {
-    let ids: Vec<i32> = (0..8 * 2).map(|i| (i * 7 % 13) as i32).collect();
+    let ids: Vec<i32> = (0..8 * 2).map(|i| i * 7 % 13).collect();
     let w: Vec<f32> = (0..16).map(|i| 0.1 * (1 + i % 3) as f32).collect();
     let a = RouteTable::build(&ids, &w, 8, 2, 16, 4).unwrap();
     assert_eq!(a.first_difference(&a.clone()), None);
@@ -459,4 +459,49 @@ fn rotated_weights_span_three_l2s() {
     assert_eq!(rotation_copies(512 * 2560 * 2, l2), 29);
     assert_eq!(rotation_copies(3 * 640 * 2560 * 2, l2), 8);
     assert_eq!(rotation_copies(1 << 30, l2), 1);
+}
+
+// ---- Task 7.1: `load-weights --check-moe-prefill` (design D10) ----
+
+fn sparkforge(args: &[&str]) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).args(args).output().unwrap()
+}
+
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn the_moe_prefill_check_is_refused_without_cuda() {
+    // `load-weights` exists only in a CUDA build, so the check's flag is refused with it.
+    let out = sparkforge(&["load-weights", "/nonexistent", "--check-moe-prefill"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("unrecognized subcommand 'load-weights'"), "{err}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn load_weights_parses_the_moe_prefill_check() {
+    let out = sparkforge(&["load-weights", "--help"]);
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && help.contains("--check-moe-prefill") && help.contains("--cuda-include"), "{help}");
+    // The check needs the weights on the GPU, which --gather-only skips: refused before any file is read.
+    let out = sparkforge(&["load-weights", "/nonexistent", "--check-moe-prefill", "--gather-only"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("cannot be used with"), "{err}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn the_moe_prefill_check_summary_counts_every_token_over_the_bar() {
+    use sparkforge::moe_prefill_real::{summarize, TOKENS};
+    let tol = 1.0 / 64.0;
+    let diffs = [(0, 1e-3), (1, tol), (2, 2e-3), (4, 5e-4), (5, f64::NAN), (6, 3e-3)];
+    let r = summarize(47, &diffs, 1);
+    // A NaN is the worst token; exactly 1/64 is over the bar, as is the NaN.
+    assert_eq!((r.layer, r.worst_token, r.over, r.ties), (47, 5, 2, 1));
+    assert!(r.max_diff.is_nan());
+    // total_cmp puts the NaN last: sorted 5e-4, 1e-3, 2e-3, 3e-3, 1/64, NaN; the median is the 4th.
+    assert_eq!(r.median_diff, 3e-3);
+    let line = r.line();
+    assert!(line.contains(&format!("{} of {TOKENS} tokens compared (1 with a cutoff tie)", TOKENS - 1)) && line.contains("token 5") && line.contains("2 at or over 1/64"), "{line}");
+    let clean = summarize(0, &[(0, 1e-3), (1, 2e-3)], 0);
+    assert_eq!((clean.worst_token, clean.over, clean.max_diff), (1, 0, 2e-3));
 }

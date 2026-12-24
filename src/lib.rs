@@ -48,3 +48,5 @@ pub mod device_weights;
 pub mod forward;
 #[cfg(feature = "cuda")]
 pub mod prefill;
+#[cfg(feature = "cuda")]
+pub mod moe_prefill_real;

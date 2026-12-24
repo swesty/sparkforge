@@ -159,6 +159,12 @@ enum Cmd {
         /// Time disk PLE gathering and uploading without loading model weights to the GPU.
         #[arg(long)]
         gather_only: bool,
+        /// After the read-back, check the MoE prefill layer against the decode MoE chain on the
+        /// loaded weights (layers 0 and 47, 64 random tokens).
+        #[arg(long, conflicts_with = "gather_only")]
+        check_moe_prefill: bool,
+        #[arg(long, default_value = "/usr/local/cuda/include")]
+        cuda_include: String,
     },
     /// Run every generated kernel on the GPU against a CPU reference (needs --features cuda on a Spark).
     #[cfg(feature = "cuda")]
@@ -963,7 +969,7 @@ fn main() -> Result<()> {
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
         }
         #[cfg(feature = "cuda")]
-        Cmd::LoadWeights { dir, ple, gather_tokens, gather_queue_depth, gather_only } => {
+        Cmd::LoadWeights { dir, ple, gather_tokens, gather_queue_depth, gather_only, check_moe_prefill, cuda_include } => {
             use sparkforge::{device_weights, load_plan, weights};
             let t0 = std::time::Instant::now();
             let (spec, ck) = open_checkpoint(&dir)?;
@@ -982,6 +988,8 @@ fn main() -> Result<()> {
                     + if gather_queue_depth == 0 { 0 } else { load_plan::PleReader::WORKSPACE_BYTES }
             } else { 0 };
             let overhead = if gather_only { gather_peak } else { load_plan::hybrid_overhead_bytes(&lp, scratch, gather_tokens)?.max(gather_peak) };
+            // The MoE prefill check runs after the load with the weights resident, so its memory adds.
+            let overhead = overhead + if check_moe_prefill { sparkforge::moe_prefill_real::overhead_bytes(&spec, &lp)? } else { 0 };
             let weight_bytes = if gather_only { 0 } else { lp.bytes };
             let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
             let gather = if mode == load_plan::PleMode::Disk {
@@ -1030,6 +1038,17 @@ fn main() -> Result<()> {
                     println!("PLE gather run {run} (seed {seed:#x}): {} tokens x {} rows ({:.2} MB) read into pinned memory in {:.3} ms ({:.1} us/token), copied to the GPU in {:.3} ms",
                         g.tokens, g.rows / g.tokens, g.bytes as f64 / 1e6, g.gather_secs * 1e3, g.gather_secs * 1e6 / g.tokens as f64, g.copy_secs * 1e3);
                 }
+            }
+            if check_moe_prefill {
+                let w = w.as_ref().expect("--check-moe-prefill conflicts with --gather-only");
+                let t = std::time::Instant::now();
+                let results = sparkforge::moe_prefill_real::check(&spec, &lp, &w.buffers, &cuda_include, 0x5eed)?;
+                for r in &results {
+                    println!("{}", r.line());
+                }
+                let over: usize = results.iter().map(|r| r.over).sum();
+                anyhow::ensure!(over == 0, "MoE prefill check: {over} tokens differ from decode by 1/64 or more of their largest value");
+                println!("MoE prefill check passed in {:.1} s", t.elapsed().as_secs_f64());
             }
             drop(w);
             drop(admission);

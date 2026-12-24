@@ -89,7 +89,7 @@ sparkforge-probes `SHA-777-moe-prefill-layer/` first.
 
 ## 7. Real weights
 
-- [ ] 7.1 Add `load-weights --check-moe-prefill` (D10): layers 0 and 47, 64 unit-RMS tokens, the layer call against the
+- [x] 7.1 Add `load-weights --check-moe-prefill` (D10): layers 0 and 47, 64 unit-RMS tokens, the layer call against the
   decode MoE chain per token, ids compared up to cutoff ties. Verify: `cargo test` covers the flag's parsing and its
   refusal without `--features cuda`.
 - [ ] 7.2 With the owner's go-ahead to stop the spark-5 lane, run `load-weights --ple disk --check-moe-prefill` on the

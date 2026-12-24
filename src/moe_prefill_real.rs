@@ -1,0 +1,207 @@
+//! `load-weights --check-moe-prefill` (OpenSpec change `add-moe-prefill-layer`, design D10,
+//! gpu-verification "Real-weight MoE prefill matches decode"): after the checkpoint is loaded and
+//! read back, one MoE prefill layer call for layers 0 and 47 on 64 random tokens of unit RMS, each
+//! token compared with the decode chain (`moe_router`, `moe_mixed_gate_up`, `moe_mixed_down`) run on
+//! that token alone, on the same loaded bytes.
+use crate::config::ModelSpec;
+use crate::load_plan::LoadPlan;
+use crate::moe_prefill::{self as mp, Combine};
+use crate::plan::{self, MoePath};
+use crate::reference::{bf2f, f2bf};
+use crate::runtime::Engine;
+use crate::shared_bf16::{SharedBf16, SharedMx8};
+use anyhow::{ensure, Context, Result};
+use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+
+/// The layers checked: the first and the last.
+pub const LAYERS: [u32; 2] = [0, 47];
+/// Tokens per layer call.
+pub const TOKENS: usize = 64;
+/// The plan the kernels are generated for: the production chunk.
+const PLAN_TOKENS: u32 = 16_384;
+
+/// One layer's result over the tokens whose experts agree: each token's largest difference between
+/// the prefill output and decode's, scaled by the token's largest decode value, summarized as the
+/// largest (and its token), the median and the count at or over 1/64; and the tokens whose experts
+/// differ only by a cutoff tie. Decode's routed experts are W4A16 and the prefill's W4A4, so the
+/// difference includes NVFP4 activation rounding, not only summation order.
+#[derive(Debug, Clone, Copy)]
+pub struct LayerResult {
+    pub layer: u32,
+    pub max_diff: f64,
+    pub worst_token: usize,
+    pub median_diff: f64,
+    pub over: usize,
+    pub ties: usize,
+}
+
+impl LayerResult {
+    /// The line `load-weights` prints for the layer.
+    pub fn line(&self) -> String {
+        format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie), largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64",
+            self.layer, TOKENS - self.ties, self.ties, self.max_diff, self.worst_token, self.median_diff, self.over)
+    }
+}
+
+/// Summarizes one layer's per-token differences (`(token, difference)`, tied tokens left out).
+pub fn summarize(layer: u32, diffs: &[(usize, f64)], ties: usize) -> LayerResult {
+    let (worst_token, max_diff) = diffs.iter().copied().fold((0, 0f64), |(wt, m), (t, d)| if d > m || d.is_nan() && !m.is_nan() { (t, d) } else { (wt, m) });
+    let mut sorted: Vec<f64> = diffs.iter().map(|d| d.1).collect();
+    sorted.sort_by(f64::total_cmp);
+    let median_diff = if sorted.is_empty() { 0.0 } else { sorted[sorted.len() / 2] };
+    let over = diffs.iter().filter(|d| d.1.is_nan() || d.1 >= crate::verify::TOL).count();
+    LayerResult { layer, max_diff, worst_token, median_diff, over, ties }
+}
+
+/// The index of the load plan's buffer `layers.<layer>.mlp.<suffix>` (or a name ending in
+/// `.layers.<layer>.mlp.<suffix>`), outside the MTP layers.
+fn index(lp: &LoadPlan, layer: u32, suffix: &str) -> Result<usize> {
+    let tail = format!("layers.{layer}.mlp.{suffix}");
+    let dotted = format!(".{tail}");
+    let hits: Vec<usize> = lp.buffers.iter().enumerate()
+        .filter(|(_, b)| (b.name == tail || b.name.ends_with(&dotted)) && !b.name.starts_with("mtp.") && !b.name.contains(".mtp."))
+        .map(|(i, _)| i).collect();
+    ensure!(hits.len() == 1, "{} loaded buffers are {tail}, not one", hits.len());
+    Ok(hits[0])
+}
+
+fn find<'a>(lp: &LoadPlan, bufs: &'a [CudaSlice<u8>], layer: u32, suffix: &str) -> Result<&'a CudaSlice<u8>> {
+    Ok(&bufs[index(lp, layer, suffix)?])
+}
+
+/// The plans the check runs on: the model's at a 16K prefill chunk.
+fn plans(spec: &ModelSpec) -> Result<plan::Plan> {
+    Ok(plan::build(spec, &crate::target::GB10, &plan::PlanOpts { prefill_tokens: PLAN_TOKENS, ctx: 4096 }))
+}
+
+/// Memory the check adds to a `load-weights` run, for admission: the layer call's scratch at the
+/// 16K plan, one layer's stacked MXFP8 gate·up and BF16 shared copy, the host read-back of one
+/// layer's routed scales and the router, and 256 MiB for the compiled module and small buffers.
+pub fn overhead_bytes(spec: &ModelSpec, lp: &LoadPlan) -> Result<u64> {
+    let p = plans(spec)?;
+    let (Some(l), Some(g)) = (p.moe_layer_prefill.as_ref(), p.moe_prefill.as_ref()) else {
+        anyhow::bail!("{}: no MoE-layer prefill plan at {PLAN_TOKENS} tokens", spec.arch);
+    };
+    let (t, k, h, si) = (u64::from(l.tokens), u64::from(l.topk), u64::from(l.hidden), u64::from(l.shared_inter));
+    let sc = &l.scratch;
+    let scratch = sc.logits + 8 * t * k + sc.counts + sc.shared_gate_up + sc.shared_act + sc.shared_out
+        + t * crate::fp4::quant_row_bytes(h as usize) as u64 + t * k * crate::fp4::quant_row_bytes(g.inter as usize) as u64;
+    let shared = 2 * si * h * (1 + 1) + 3 * si * h * 2;
+    let host = ["experts.gate_up.scale", "experts.down.scale", "experts.weight_scale_2", "experts.input_scale", "gate.weight"].iter()
+        .map(|x| Ok(lp.buffers[index(lp, LAYERS[0], x)?].bytes)).sum::<Result<u64>>()?;
+    Ok(scratch + shared + host + (256 << 20))
+}
+
+/// Runs the check on the loaded checkpoint (`lp`'s buffers, in its order) and returns one result per
+/// layer of [`LAYERS`], every token measured. Fails naming the layer and token when a token's experts
+/// differ beyond a cutoff tie; the caller fails a result with any token at or over 1/64.
+pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_include: &str, seed: u64) -> Result<Vec<LayerResult>> {
+    ensure!(bufs.len() == lp.buffers.len(), "{} buffers loaded for a plan of {}", bufs.len(), lp.buffers.len());
+    let p = plans(spec)?;
+    let (Some(l), Some(g), Some(dec), Some(router)) = (p.moe_layer_prefill.clone(), p.moe_prefill.clone(), p.moe_layer.clone(), p.moe_router.clone()) else {
+        anyhow::bail!("{}: no MoE-layer prefill plan, grouped plan or decode MoE layer at {PLAN_TOKENS} tokens", spec.arch);
+    };
+    ensure!(dec.path == MoePath::MixedFused, "the decode reference is the fused mixed MoE path; this model plans {:?}", dec.path);
+    let mixed = dec.mixed.clone().context("a MixedFused layer carries its F9 geometry")?;
+    ensure!(LAYERS.iter().all(|&x| x < spec.layers), "{} has {} layers", spec.arch, spec.layers);
+    let generated = crate::codegen::generate(&p);
+    let e = Engine::load(&generated, cuda_include).context("compiling the MoE kernels")?;
+    let s = e.stream().clone();
+    let entry = |name: &str| -> Result<(&crate::codegen::KernelEntry, &cudarc::driver::CudaFunction)> {
+        let k = generated.kernels.iter().find(|k| k.entry == name).with_context(|| format!("{name} is not in the manifest"))?;
+        Ok((k, e.func(name).with_context(|| format!("{name} is not loaded"))?))
+    };
+    let (kr, kg, kd) = (entry("moe_router")?, entry("moe_mixed_gate_up")?, entry("moe_mixed_down")?);
+    let cfg = |k: &crate::codegen::KernelEntry| LaunchConfig { grid_dim: (k.grid[0], k.grid[1], k.grid[2]), block_dim: (k.block, 1, 1), shared_mem_bytes: k.dyn_smem };
+    let (h, si, ne, k) = (l.hidden as usize, l.shared_inter as usize, l.experts as usize, l.topk as usize);
+    ensure!(router.experts as usize == ne && dec.topk as usize == k && dec.hidden as usize == h, "the decode and prefill plans disagree on the layer's shape");
+
+    // 64 random tokens, each scaled to unit RMS, then rounded to BF16.
+    let mut rng = crate::reference::Rng(seed.max(1));
+    let x: Vec<u16> = (0..TOKENS).flat_map(|_| {
+        let row: Vec<f32> = (0..h).map(|_| rng.unif()).collect();
+        let rms = (row.iter().map(|v| v * v).sum::<f32>() / h as f32).sqrt();
+        row.into_iter().map(move |v| f2bf(v / rms)).collect::<Vec<_>>()
+    }).collect();
+    let d_x = s.memcpy_stod(&x)?;
+    let mut scratch = mp::MoePrefillScratch::new(&s, &l, &g, false)?;
+    let mut acc = s.alloc_zeros::<u16>(TOKENS * h)?;
+    // Decode's per-token buffers.
+    let words = |bytes: u64| (bytes as usize / 4).max(1);
+    let (mut logits, mut counter, mut ids, mut weights) = (s.alloc_zeros::<f32>(ne)?, s.alloc_zeros::<u32>(1)?, s.alloc_zeros::<i32>(k)?, s.alloc_zeros::<f32>(k)?);
+    let (mut act, mut sg, mut out) = (s.alloc_zeros::<u16>(dec.slots as usize * dec.inter as usize)?, s.alloc_zeros::<f32>(1)?, s.alloc_zeros::<u16>(h)?);
+    let (mut part1, mut cnt1) = (s.alloc_zeros::<u8>((mixed.gu_workspace_bytes as usize).max(4))?, s.alloc_zeros::<u32>(words(mixed.gu_counter_bytes))?);
+    let (mut part2, mut cnt2) = (s.alloc_zeros::<u8>((mixed.dn_workspace_bytes as usize).max(4))?, s.alloc_zeros::<u32>(words(mixed.dn_counter_bytes))?);
+
+    let mut results = vec![];
+    for layer in LAYERS {
+        let name = format!("layer {layer}");
+        let w_router = find(lp, bufs, layer, "gate.weight")?;
+        let w_gate = find(lp, bufs, layer, "shared_expert_gate.weight")?;
+        let (gpw, gps) = (find(lp, bufs, layer, "shared_expert.gate_proj.weight")?, find(lp, bufs, layer, "shared_expert.gate_proj.weight_scale")?);
+        let (upw, ups) = (find(lp, bufs, layer, "shared_expert.up_proj.weight")?, find(lp, bufs, layer, "shared_expert.up_proj.weight_scale")?);
+        let (dnw, dns) = (find(lp, bufs, layer, "shared_expert.down_proj.weight")?, find(lp, bufs, layer, "shared_expert.down_proj.weight_scale")?);
+        // The shared gate and up rows stacked, as decode's packed `shared_gate_up` holds them.
+        ensure!(gpw.len() == si * h && upw.len() == si * h && gps.len() == si * h / 32 && ups.len() == si * h / 32,
+            "{name}: the shared gate and up projections are not {si} x {h} MXFP8");
+        let (mut guw, mut gus) = (s.alloc_zeros::<u8>(2 * si * h)?, s.alloc_zeros::<u8>(2 * si * h / 32)?);
+        s.memcpy_dtod(gpw, &mut guw.slice_mut(0..si * h))?;
+        s.memcpy_dtod(upw, &mut guw.slice_mut(si * h..2 * si * h))?;
+        s.memcpy_dtod(gps, &mut gus.slice_mut(0..si * h / 32))?;
+        s.memcpy_dtod(ups, &mut gus.slice_mut(si * h / 32..2 * si * h / 32))?;
+        let copy = SharedBf16::build(&e, &l, &[(name.clone(), SharedMx8 { gate_up_weight: &guw, gate_up_scale: &gus, down_weight: dnw, down_scale: dns })])?;
+        let ex = mp::LayerExperts {
+            gate_up_weight: find(lp, bufs, layer, "experts.gate_up.weight")?, gate_up_scale: find(lp, bufs, layer, "experts.gate_up.scale")?,
+            down_weight: find(lp, bufs, layer, "experts.down.weight")?, down_scale: find(lp, bufs, layer, "experts.down.scale")?,
+            weight_scale_2: find(lp, bufs, layer, "experts.weight_scale_2")?, input_scale: find(lp, bufs, layer, "experts.input_scale")?,
+        };
+        let experts = mp::GroupedLayer::read_back(&s, &g, &format!("{name} experts"), &ex)?;
+        let w = mp::LayerWeights { router: w_router, gate: w_gate, shared: &copy.layers[0], experts: &experts };
+        mp::layer(&e, &l, &g, &w, &d_x, TOKENS as u32, &mut scratch, &mut acc, Combine::Atomic).with_context(|| format!("{name}: the prefill layer call"))?;
+        s.synchronize()?;
+        let got = s.memcpy_dtov(&acc)?;
+        let pids = s.memcpy_dtov(&scratch.ids.slice(0..TOKENS * k))?;
+
+        // Logit bounds for the tie check, from the router's bytes: K 2^-23 sum |w x| per logit.
+        let wr: Vec<f64> = s.memcpy_dtov(w_router)?.as_chunks::<2>().0.iter().map(|&b| f64::from(bf2f(u16::from_le_bytes(b)))).collect();
+        let (mut diffs, mut ties) = (Vec::with_capacity(TOKENS), 0usize);
+        for t in 0..TOKENS {
+            let xt = d_x.slice(t * h..(t + 1) * h);
+            // SAFETY: the loaded buffers are the decode binding's (router [E][H], routed experts in
+            // the decode layout, shared gate·up stacked as decode packs it, shared down), each sized
+            // by the load plan, and the scratch is sized from the decode plan's F9 geometry; the
+            // argument orders are the kernels' (`MOE_ROUTER`, `MOE_MIXED_*_ARGS`).
+            unsafe {
+                s.launch_builder(kr.1).arg(w_router).arg(&xt).arg(&mut logits).arg(&mut counter).arg(&mut ids).arg(&mut weights).launch(cfg(kr.0))?;
+                s.launch_builder(kg.1).arg(ex.gate_up_weight).arg(ex.gate_up_scale).arg(ex.weight_scale_2).arg(&ids).arg(&xt).arg(&guw).arg(&gus).arg(w_gate)
+                    .arg(&mut act).arg(&mut sg).arg(&mut part1).arg(&mut cnt1).launch(cfg(kg.0))?;
+                s.launch_builder(kd.1).arg(ex.down_weight).arg(ex.down_scale).arg(ex.weight_scale_2).arg(&ids).arg(&weights).arg(&act).arg(dnw).arg(dns).arg(&sg)
+                    .arg(&mut out).arg(&mut part2).arg(&mut cnt2).launch(cfg(kd.0))?;
+            }
+            let want = s.memcpy_dtov(&out)?;
+            let dids: Vec<u32> = s.memcpy_dtov(&ids)?.into_iter().map(|v| v as u32).collect();
+            let pt: Vec<u32> = pids[t * k..][..k].iter().map(|&v| v as u32).collect();
+            let (mut a, mut b) = (pt.clone(), dids.clone());
+            a.sort_unstable();
+            b.sort_unstable();
+            if a != b {
+                let xr: Vec<f64> = x[t * h..][..h].iter().map(|&v| f64::from(bf2f(v))).collect();
+                let (mut l64, mut bound) = (vec![0f64; ne], vec![0f64; ne]);
+                for ei in 0..ne {
+                    let (d, abs) = wr[ei * h..][..h].iter().zip(&xr).fold((0f64, 0f64), |(d, a), (w, x)| (d + w * x, a + (w * x).abs()));
+                    l64[ei] = d;
+                    bound[ei] = h as f64 * 2f64.powi(-23) * abs + d.abs() * 2f64.powi(-24);
+                }
+                mp::ids_match_f64(&pt, &l64, &bound).with_context(|| format!("{name}, token {t}: the prefill experts {pt:?} against decode's {dids:?}"))?;
+                mp::ids_match_f64(&dids, &l64, &bound).with_context(|| format!("{name}, token {t}: decode's experts {dids:?} against the prefill's {pt:?}"))?;
+                ties += 1;
+                continue;
+            }
+            let dmax = want.iter().map(|&v| f64::from(bf2f(v)).abs()).fold(0f64, f64::max).max(1e-30);
+            let diff = got[t * h..][..h].iter().zip(&want).map(|(&g, &w)| (f64::from(bf2f(g)) - f64::from(bf2f(w))).abs() / dmax).fold(0f64, |m, d| if d.is_finite() { m.max(d) } else { f64::INFINITY });
+            diffs.push((t, diff));
+        }
+        results.push(summarize(layer, &diffs, ties));
+    }
+    Ok(results)
+}
