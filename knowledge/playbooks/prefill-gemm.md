@@ -186,8 +186,9 @@ the experts nor a change to the decode GEMV (SHA-916) is needed.
 
 ### Where the 16K layer's time goes (SHA-1314)
 
-**Neither grouped kernel waits for DRAM or for the tensor cores.** `down` spends its time in its output stage and
-`gate_up` issuing loads. Measured on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, Nsight Compute 2025.3.1, clocks not
+**Neither grouped kernel saturates DRAM bandwidth or the tensor cores.** `down` spends its time in its output stage and
+`gate_up` in its loads. The counters do not say how much of a load's wait is DRAM latency and how much is L2 or the SM's
+own queues. Measured on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, Nsight Compute 2025.3.1, clocks not
 locked, vLLM lane resident and idle, 2026-12-24), sparkforge `0aec3f1`, layer 47's replayed routes, cold L2:
 probes:SHA-1314-prefill-ncu/README.md.
 
@@ -204,10 +205,10 @@ The three causes SHA-759 listed, and the two SHA-1314 added:
 
 - **`down`'s short K loop: half right.** The epilogue dominates (63% of samples). Filling the pipeline does not: the
   prologue that contains the fill is 14%.
-- **Each N group re-reading the 59 MB intermediate: real, but not the limit.** A launch reads 114 MB from DRAM, and 59 MB
+- **Each N group re-reading the 59 MB intermediate: real, but it does not saturate DRAM.** A launch reads 114 MB from DRAM, and 59 MB
   of intermediate, 40 MB of weights and 8 MB of accumulator predict 107. It does so at 84 GB/s, a third of the 262.6 peak.
-- **The atomics' L2 traffic: not the limit.** L2 is a third busy (`lts__throughput` 33% of peak; the atomics' sectors
-  are 11%). The atomics' cost is inside the SM. `mp_down` reads `row_token[first + lr]` inside the output loop, so a
+- **The atomics' L2 traffic: does not saturate L2.** L2 is a third busy (`lts__throughput` 33% of peak; the atomics' sectors
+  are 11%). What costs time is waiting on each one. `mp_down` reads `row_token[first + lr]` inside the output loop, so a
   thread reads the token index from global memory again before each of its 32 atomics, and 43% of the kernel's samples
   wait for that value. The atomics also return a value ([../gb10.md](../gb10.md#measuring-on-gb10)).
 - **`gate_up` bound by its epilogue: no** (14%). **By gathering token rows: partly.** The K loop's loads are 44% of
@@ -217,9 +218,12 @@ The three causes SHA-759 listed, and the two SHA-1314 added:
 - **One block per SM, a cause nobody had listed.** 148–152 registers and 84,992 B of shared memory allow one 8-warp block,
   so an SM's tensor cores idle while that block loads or writes.
 
-**The weight floor is not this design's floor.** By these counters a layer moves about 2.36 GB (`gate_up` 1,010 MB in and
-131 MB out, `down` 1,134 MB in and 84 MB out, the last computed), 9.0 ms at 262.6 GB/s, against the 4.59 ms floor of the
-weights alone (unverified arithmetic). Getting under 9.0 ms needs less traffic, not only a faster kernel.
+**The weight floor leaves out half the traffic.** With a cold L2 before every launch a layer moves about 2.36 GB:
+`gate_up` 1,010 MB in and 131 MB out, `down`'s ten launches 1,134 MB in (all ten counted) and 84 MB out (computed). That
+is 9.0 ms at 262.6 GB/s, against 4.59 ms for the weights alone. It is an estimate for cold launches, not a floor for the
+real sequence (unverified arithmetic): back to back, a launch may find part of the intermediate or the accumulator still
+in L2, and nobody has counted that. If little is retained, getting well under 9.0 ms needs less traffic as well as a
+faster kernel.
 
 ## Tried, and what happened
 
@@ -239,8 +243,11 @@ sparkforge yet; runs probes:runs/2026-12-24-SHA-1314-variant-*, `verify --bench 
   layer's routes, scaled).
 - 3.0 of the 3.65 ms come from v2, a few lines in `mp_down`. Plain stores in place of the adds (wrong results, a bound)
   give 7.63 ms, so v2 leaves about 1 ms in the adds.
-- The second block helps `gate_up` by 0.6 ms at 16K, and `down` only at 4K and below. BM 64 loses to BM 128 with one
-  block per SM (next list) and wins with two.
+- **The two-block step always changed something else too,** so its gain belongs to the combination. At 4K, where BM stays
+  64, going from one block and 4 stages to two blocks and 3 stages takes `gate_up` from 4.85–4.93 to 4.48–4.53 ms (v6) and
+  `down` from 3.65–3.78 to 3.35 ms (v5, one run; v6 3.33–3.43). At 16K BM also drops from 128 to 64: `gate_up` gains
+  about 0.6 ms and `down` nothing beyond the spread. That the second block, and not the shallower pipeline, gives the 4K
+  gain is an inference (unverified); one block at 3 stages would separate them.
 
 In sparkforge (SHA-759, measured on spark-5 as in "Current best", runs under probes:runs/2026-12-21-SHA-759-*; each
 variant a patch over the generator, timed by the same `verify --bench --moe-routes`; probes:SHA-759-moe-prefill-routes
@@ -294,7 +301,7 @@ are starting points to re-derive.
 - **Closed (SHA-759): BM = 64 or 128?** The 256-rows-per-expert threshold holds on replayed routes; timings under
   "Tried".
 - **Closed (SHA-1314): why is the grouped layer 4.5× its weight floor at 16K?** `down` re-reads a token index before every
-  atomic, `gate_up` is held up issuing loads, and only one block fits on an SM. Counters under "Where the 16K layer's time
+  atomic, `gate_up` is held up by its loads, and only one block fits on an SM. Counters under "Where the 16K layer's time
   goes", the fix (v6) under "Tried".
 - **How much of `gate_up`'s load cost can go?** After v6 the K loop's loads are 57% of its samples, and the bound on the
   shipped kernel was 3.4 ms. Untried idea: one warp copies the packed weight tiles in bulk while the others gather token
