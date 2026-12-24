@@ -75,10 +75,17 @@ anything.
 
 When the plan stores a BF16 linear in the lossless 12-bit form, its width variants SHALL read that form and take the
 12-bit GEMV's arguments. Each row SHALL have the bits of the 12-bit M = 1 kernel, which are the BF16 GEMV's bits.
+A HyperConnection down linear stored in 12 bits has no width kernel yet: the manifest SHALL list its variants as
+`planned` with the 12-bit HyperConnection down kernel's arguments, and the plan SHALL add a note naming each one.
 
 #### Scenario: lm_head at width 5 in 12 bits
 - **WHEN** Flash Next is generated with `--bf16-storage bf12 --verify-rows 5`
 - **THEN** the manifest lists `gemv_lm_head_m5` as `generated` with the arguments `P`, `table`, `escapes`, `x` and `y`
+
+#### Scenario: HyperConnection down at width 5 in 12 bits
+- **WHEN** Flash Next is generated with the default storage (`auto`) and `--verify-rows 5`
+- **THEN** the manifest lists `gemv_hc_down_inject_m5` and `gemv_hc_down_final_m5` as `planned` with the 12-bit HyperConnection down kernel's arguments, and the plan has a note for each
+- **AND** with `--bf16-storage checkpoint` both are `generated`
 
 ### Requirement: The verify MoE layer runs a fixed grid for any distinct-expert count
 

@@ -500,3 +500,28 @@ fn a_staging_clause_reports_bits_and_share_of_m1() {
     assert_eq!(staging_clause("K-chunked staging", 16384, Some(150.0), Some(200.0), true), "; K-chunked staging (16384 B): 150 GB/s = 75.0% of M = 1, same bits");
     assert_eq!(staging_clause("x through L1/L2", 0, None, None, false), "; x through L1/L2 (0 B): ROWS DIFFER FROM M = 1");
 }
+
+/// Under `auto` storage Flash Next's HyperConnection down linears are stored in 12 bits, and there
+/// is no 12-bit HyperConnection down width kernel yet: their width variants are listed as planned
+/// with the 12-bit kernel's arguments and a plan note, not dropped; `hc_up` and the checkpoint
+/// storage's BF16 down variants are generated.
+#[test]
+fn a_12_bit_hyperconnection_down_width_is_listed_as_planned() {
+    let build = |storage| plan::build_stored(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![5] }, storage).unwrap();
+    let auto = build(plan::Bf16Storage::Auto);
+    let g = codegen::generate(&auto);
+    for down in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5"] {
+        let k = g.kernels.iter().find(|k| k.entry == down).unwrap_or_else(|| panic!("{down} is in the manifest"));
+        assert_eq!(k.status, "planned", "{down}");
+        assert_eq!(k.args, codegen::HC_DOWN_BF12_ARGS.to_vec(), "{down}");
+        let base = down.trim_start_matches("gemv_").trim_end_matches("_m5");
+        assert!(auto.notes.iter().any(|n| n.starts_with(&format!("{down} stays planned: {base} is stored in the lossless 12-bit form"))), "{down}: note");
+    }
+    assert!(g.kernels.iter().any(|k| k.entry == "gemv_hc_up_m5" && k.status == "generated"));
+    let checkpoint = build(plan::Bf16Storage::Checkpoint);
+    let g = codegen::generate(&checkpoint);
+    for down in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5"] {
+        assert!(g.kernels.iter().any(|k| k.entry == down && k.status == "generated"), "{down} under checkpoint storage");
+    }
+    assert!(!checkpoint.notes.iter().any(|n| n.contains("stays planned: hc_down")));
+}

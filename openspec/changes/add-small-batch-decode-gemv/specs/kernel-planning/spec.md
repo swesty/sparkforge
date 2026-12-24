@@ -122,4 +122,4 @@ note naming the variant, both rows-per-warp values and their CTAs per SM.
 #### Scenario: 12-bit lm_head at width 4
 - **WHEN** Flash Next is planned with `--bf16-storage bf12 --verify-rows 4`
 - **THEN** `lm_head`'s width-4 variant uses 2 rows per warp, and the plan has a note that it moved from 4
-- **AND** planned without `--bf16-storage bf12`, `lm_head`'s width-4 variant keeps 4 rows per warp
+- **AND** planned with `--bf16-storage checkpoint`, `lm_head`'s width-4 variant keeps 4 rows per warp

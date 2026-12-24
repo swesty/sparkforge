@@ -8,7 +8,7 @@ variant that is `planned` SHALL be listed as skipped.
 
 #### Scenario: Flash Next at width 5
 - **WHEN** `verify` runs for `configs/qwen3.8-flash-next-nvfp4.json` with `--verify-rows 5`
-- **THEN** every `_m5` dense GEMV, `moe_router_m5` and the width-5 MoE layer are checked against f64, and the report shows the width beside each name
+- **THEN** every generated `_m5` dense GEMV, `moe_router_m5` and the width-5 MoE layer are checked against f64, and the report shows the width beside each name
 
 ### Requirement: Width variants match M = 1 bitwise per row
 

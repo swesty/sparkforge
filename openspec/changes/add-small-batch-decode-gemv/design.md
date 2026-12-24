@@ -101,7 +101,10 @@ M launch performs exactly the operations an M = 1 launch performs on that row.
 
 - **NVFP4:** keeps its plan's `splits`, which are computed from the M = 1 tile count and the knee. They do not depend
   on M, which meets "one K-split per linear" trivially. Partials gain an M dimension.
-- **HC down kernel** (one CTA per output row, reading all streams): gains M token rows per CTA.
+- **HC down kernel** (one CTA per output row, reading all streams): gains M token rows per CTA. This is the BF16
+  kernel only. Since `--bf16-storage auto` became the default (merged from main on 2026-12-23), Flash Next's two HC
+  down linears are stored in 12 bits, and their width variants stay `planned` with a note until a 12-bit HC down
+  width kernel exists (SHA-1322). `--bf16-storage checkpoint` generates the BF16 width kernels.
 - **HC up kernel:** gains M rows per warp output.
 
 **Checking it.** NVRTC contracts `a * b + c` the same way in every instance, but this is checked rather than trusted:

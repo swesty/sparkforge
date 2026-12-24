@@ -3902,6 +3902,14 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     for g in &p.gemv_widths {
         let base = format!("gemv_{}", g.linear);
         let Some(m1) = kernels.iter().find(|k| k.entry == base && k.status == "generated").map(|k| k.args.clone()) else { continue };
+        // A HyperConnection down linear stored in 12 bits has no width kernel yet: its variants are
+        // listed as planned, with the 12-bit kernel's arguments, so the gap shows in the manifest
+        // and in verify's skipped list rather than the variant going missing (design D2).
+        if let Some(h) = g.hc.as_ref().filter(|h| g.bf12 && h.kind == "down") {
+            kernels.push(KernelEntry { entry: format!("{base}_m{}", g.rows), file: "model.cu".into(), grid: h.grid, block: g.warps_per_block * 32,
+                dyn_smem: 0, status: "planned", args: HC_DOWN_BF12_ARGS.to_vec() });
+            continue;
+        }
         // The M = 1 kernel's arguments say whether it runs the GDN conv epilogue.
         let conv = p.gdn.as_ref().filter(|_| g.mxfp8 && m1 == GDN_IN_PROJ_ARGS);
         let hc = g.hc.as_ref().filter(|h| m1 == if h.kind == "down" { HC_DOWN_ARGS.to_vec() } else { HC_UP_ARGS.to_vec() });
