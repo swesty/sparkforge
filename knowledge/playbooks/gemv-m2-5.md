@@ -157,11 +157,13 @@ kernel rows pass under checkpoint storage; under `auto` 121 pass and the 14 HC d
   and one barrier round per token. Computing the combine and norm once per token, outside the 324 row CTAs, is the
   obvious fix; it belongs with the 12-bit HC down width kernel (SHA-1322).
 - **Verify step estimates** (same method as above, with the shared expert counted once: the MixedFused layer computes
-  it, so `shared_gate_up` / `shared_down` leave both sides of the sum at a mixed width; recomputed from the runs' own
-  rows, since the run printed 51.29 / 75.40 ms with them in): checkpoint 49.60 ms at width 5 against 151.44 ms for
-  five single-token steps (3.05×), 72.96 ms at width 8 against 242.30 ms (3.32×), over 11 kernel classes. Under
-  `auto` the estimate also leaves out the planned HC down variants (9 classes), so its 42.54 / 63.52 ms are not
-  comparable.
+  it, so `shared_gate_up` / `shared_down` leave both sides of the sum at a mixed width). Measured at `ef7faec`
+  (probes:runs/2026-12-24-SHA-979-widths-review1-checkpoint): 49.74 ms at width 5 against 149.75 ms for five
+  single-token steps (3.01×), 70.95 ms at width 8 against 239.61 ms (3.38×), over 11 kernel classes. The `850c42e`
+  run printed 51.29 / 75.40 ms with the shared expert in twice. Under `auto` the estimate also leaves out the
+  planned HC down variants (9 classes: 43.18 ms at width 5, 63.68 ms at width 8), so it is not comparable.
+- **The width MoE layer against an f64 reference** (added in review): every row of every routing, the new
+  `identical` routing included, sits within 3.7e-3 at widths 2–8 (tolerance 1/64).
 
 **Stale rows (checked 2026-12-18).** Two commits since the numbers above changed the MoE kernels, so the
 `moe_mixed_gate_up` / `moe_mixed_down` and `moe_router` rows describe older code: SHA-995 (PR #126) made

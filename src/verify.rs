@@ -2596,6 +2596,9 @@ impl Ctx<'_> {
     /// copies beside `moe_router`'s time in this run.
     fn router_widths(&mut self) -> Result<()> {
         let Some(r) = self.p.moe_router.clone() else { return Ok(()) };
+        // With no width requested, draw nothing: every later check keeps the inputs it gets
+        // without --verify-rows.
+        if self.p.moe_router_widths.is_empty() { return Ok(()); }
         let Some((k1, f1)) = kernel(self.g, self.e, "moe_router") else { return Ok(()) };
         let s = self.e.stream().clone();
         let (e, h, topk) = (r.experts as usize, r.hidden as usize, r.topk as usize);
