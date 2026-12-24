@@ -5,7 +5,8 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
-Last checked: 2026-12-21 (sparkforge SHA-979 branch at `66d0bb4`, runs on spark-5 that day; before that 2026-12-18 at
+Last checked: 2026-12-24 (sparkforge SHA-979 branch at `850c42e` with main `0aec3f1` merged in, runs on spark-5 that
+day; before that 2026-12-21 at `66d0bb4`, and 2026-12-18 at
 `07e3122`, Linear SHA-979 and SHA-775; published work looked up 2026-12-02 and
 again for FlashInfer v0.7.7 in SHA-1194, its GB10 numbers added 2026-12-16 in SHA-1267, and once more on 2026-12-18
 for 2026-12-10 to 2026-12-18 in SHA-979's planning check, which found nothing new for this kernel class). Labels and source names are defined in [../README.md](../README.md);
@@ -29,13 +30,17 @@ gather also need M > 1 work, owned by SHA-775, not here.
 `no_widths_plans_and_generates_what_main_did`, `widths_leave_every_m1_kernel_unchanged`).
 
 - **BF16 and MXFP8** (`gemv_<linear>_m<M>`): the M = 1 kernel's per-row chain with `acc[RPW][M]`, each weight chunk
-  loaded once for all rows, all M activation rows staged in shared memory. Rows per warp: the first of 4, 2, 1 that
+  loaded once for all rows. BF16 variants stage all M activation rows in shared memory; an MXFP8 variant reads x
+  through L1/L2 instead where staging would fit fewer than 3 CTAs per SM (K = 6,144 at M ≥ 3, K = 2,560 at M ≥ 7;
+  design D4 of `add-small-batch-decode-gemv`). Rows per warp: the first of 4, 2, 1 that
   meets the M = 1 grid rule with RPW × M ≤ 16 (MXFP8 keeps 1). The 12-bit `lm_head` then drops to 2 rows per warp
   where 4 would cost a CTA per SM by its nvcc register count (design D8 fallback).
 - **`gemv_gdn_in_proj_m<M>`** runs the conv1d epilogue token by token and writes M per-token state blocks (layout
   posted on SHA-775).
 - **Dense NVFP4** keeps its M = 1 launch and K splits; **HyperConnection** keeps one CTA per down row or one warp per
-  up output, M tokens each.
+  up output, M tokens each. The down width kernel is BF16 only: under the default `--bf16-storage auto` (SHA-916)
+  Flash Next's two HC down linears are stored in 12 bits, and their width variants are listed `planned` with a plan
+  note until a 12-bit HC down width kernel exists (SHA-1322). `--bf16-storage checkpoint` generates them.
 - **MoE**: `moe_router_m<M>` writes ids, weights and the ascending distinct-expert list; `moe_mixed_gate_up_m<M>` and
   `moe_mixed_down_m<M>` run on a fixed grid sized for U_max = min(M × 10, 512) groups, idle groups exiting.
 - **Every row of every width is bitwise the M = 1 kernel's row** on spark-5, for distinct rows and for all rows equal
@@ -119,6 +124,40 @@ a percentage of its M = 1 kernel in the same run; the targets are 95% at M = 5 a
   attention, the GDN recurrence and the norms left out): 52.15 ms at width 5 against 157.36 ms for five single-token
   steps of the same kernels (3.02×), and 77.64 ms at width 8 against 251.77 ms (3.24×). It is an upper bound on the
   gain, not a measured step.
+
+**Measured on the merged tree (2026-12-24, spark-5, CUDA 13.0.88, driver 580.178.04, sparkforge `850c42e`, `verify
+--bench --verify-rows 2,3,4,5,6,7,8`; probes:runs/2026-12-24-SHA-979-widths-merged-checkpoint and
+`-widths-merged-auto`, the second with `--width-staging`).** Same measure and targets as the table above. All 135
+kernel rows pass under checkpoint storage; under `auto` 121 pass and the 14 HC down width variants are planned.
+
+| kernel | format, K | checkpoint M = 5 | M = 8 | auto M = 5 | M = 8 |
+|---|---|---|---|---|---|
+| `gemv_lm_head` | BF16 (12-bit under auto), 2,560 | 101.8 | 103.8 | 100.4 | 100.5 |
+| `gemv_ple_key_proj` | BF16, 2,560 | 96.4 | 94.4 | 88.9 | 95.7 |
+| `gemv_ple_value_proj` | BF16, 2,560 | 74.1 | 71.7 | 72.3 | 69.5 |
+| `gemv_gdn_in_proj` (with conv) | MXFP8, 2,560 | 92.3 | 84.0 | 98.3 | 85.1 |
+| `gemv_qsa_in_proj` | MXFP8, 2,560 | 100.3 | 81.1 | 96.6 | 80.2 |
+| `gemv_gdn_out_proj`, `gemv_qsa_o_proj` | MXFP8, 6,144 | 91.6, 91.4 | 68.7, 60.8 | 91.7, 87.9 | 68.6, 68.6 |
+| `gemv_shared_gate_up`, `gemv_shared_down` | MXFP8, 2,560 and 640 | 75.7, 65.9 | 53.1, 45.0 | 74.8, 61.2 | 52.5, 44.7 |
+| `gemv_hc_up` | BF16 | 94.1 | 83.2 | 93.0 | 81.9 |
+| `gemv_hc_down_inject`, `gemv_hc_down_final` | BF16 / 12-bit | 53.5, 54.7 | 37.4, 38.3 | planned | planned |
+
+- **Direct x reads** (D4) lifted the K = 6,144 projections at M = 5 from 68.8–74.2% (12-21 table) to 87.9–91.7%, and
+  `gdn_in_proj` / `qsa_in_proj` at M = 8 from 67.5 / 68.4% to 80.2–85.1%. Four `--width-staging` runs compare whole,
+  K-chunked and direct staging per variant in design D4; at K = 2,560 and M = 8 K-chunked staging was ahead of direct
+  in all four (by 2.0–5.6 points for `gdn_in_proj`, 0.0–7.8 for `qsa_in_proj`), followed up in SHA-1317.
+- **Run-to-run spread is several points.** `qsa_o_proj` at M = 8 read 60.8% in one run and 68.6% in the other with
+  the same kernel; single-run differences under about 8 points between variants are not evidence.
+- **The HC down width kernel grows about 7.7 µs per token**: `gemv_hc_down_inject` 29.9 µs at M = 1 (222 GB/s), 34.0
+  at M = 2, 55.9 at M = 5 and 80.1 at M = 8 (measured, checkpoint run), still 3.0× less than eight M = 1 launches. Cause (code, with the size
+  an unverified estimate): each of its 324 CTAs walks the M tokens in order (`#pragma unroll 1` in `HC_DOWN_ROWS`) and,
+  for every token, re-reads that token's whole 4 × 2,560 state (20 KB) and recomputes the same combine and grouped
+  RMSNorm behind two `__syncthreads`, so only the weight read is shared across tokens: about 6.6 MB of extra L2 reads
+  and one barrier round per token. Computing the combine and norm once per token, outside the 324 row CTAs, is the
+  obvious fix; it belongs with the 12-bit HC down width kernel (SHA-1322).
+- **Verify step estimates** (same method as above): checkpoint 51.29 ms at width 5 against 157.49 ms for five
+  single-token steps (3.07×), 75.40 ms at width 8 against 251.98 ms (3.34×). Under `auto` the estimate leaves out the
+  planned HC down variants (11 classes instead of 13), so its 44.29 / 65.98 ms are not comparable.
 
 **Stale rows (checked 2026-12-18).** Two commits since the numbers above changed the MoE kernels, so the
 `moe_mixed_gate_up` / `moe_mixed_down` and `moe_router` rows describe older code: SHA-995 (PR #126) made
@@ -284,9 +323,9 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   storage option cannot touch the MoE (measured: probes:runs/2026-12-21-SHA-979-widths-all-fix, `-widths-bf12-fix`,
   `-widths-all`; design.md of `add-small-batch-decode-gemv`). Under the 5% threshold, so persistent CTAs were not
   built. Falsifying test: a plan with `u_max = 53` timed against the U_max = 80 grid at M = 8 on the same routes.
-- **Stage activations in shared memory or read them from L2?** At M = 5 and K = 6,144, staging leaves one CTA per SM
-  (unverified arithmetic above). Decision experiment: `gemv_gdn_out_proj` at M = 5 with activations staged, staged in
-  K chunks, and read from global memory (L2), timed in one session.
+- **Stage activations in shared memory or read them from L2? Answered (D4, 2026-12-22, four runs to 2026-12-24):**
+  an MXFP8 variant reads x through L1/L2 where staging fits fewer than 3 CTAs per SM; BF16 keeps whole staging. See
+  "Measured on the merged tree" above. Still open: K-chunked staging at K = 2,560, M = 7–8 (SHA-1317).
 - **Does a verify step cost close to its byte floor?** Its floor at U = 33 is about 39.6 ms at 262.6 GB/s against
   27.9 ms for a plain step (unverified arithmetic). Answered only once the variants exist; measure the M = 5 step in a
   node-level trace and rank by overlap windows as at M = 1.

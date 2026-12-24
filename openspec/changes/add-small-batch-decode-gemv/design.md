@@ -165,35 +165,36 @@ records `staging: direct` on the variant (`GemvPlan::staging`), absent for whole
 their bytes. The direct source is the staged template with its staging block replaced by a pointer to x, so the dot
 product, its order and its bits are unchanged.
 
-**Measured (spark-5, three runs of `verify --width-staging`, sparkforge-probes `runs/2026-12-21-SHA-979-widths-staging`
-and `-r2`, and `runs/2026-12-23-SHA-979-widths-direct-r2`, the generated plan with direct reads, commit `afd5e85`),
+**Measured (spark-5, four runs of `verify --width-staging`, sparkforge-probes `runs/2026-12-21-SHA-979-widths-staging`
+and `-r2`, `runs/2026-12-23-SHA-979-widths-direct-r2`, the generated plan with direct reads, commit `afd5e85`, and
+`runs/2026-12-24-SHA-979-widths-merged-auto`, the same plan after merging main, commit `850c42e`),
 % of M = 1 GB/s, whole → K-chunked → direct:**
 
-| variant | CTAs/SM staged | run 1 | run 2 | run 3 (generated plan) |
-|---|---|---|---|---|
-| `qsa_o_proj` m5 (K 6,144) | 1 | 73.6 → 82.9 → 92.2 | 67.1 → 82.5 → 91.5 | 71.1 → 82.6 → 79.3 |
-| `gdn_out_proj` m5 | 1 | 73.4 → 82.6 → 80.6 | 74.1 → 82.1 → 82.8 | 73.7 → 82.3 → 91.3 |
-| `gdn_out_proj` / `qsa_o_proj` m8 | 1 | 56.0 / 56.2 → ~71 → ~69 | 52.9–56.7 → ~70 → ~69 | 55.6 / 56.1 → 69.3 / 70.1 → 68.4 / 68.7 |
-| `gdn_in_proj` m8 (K 2,560) | 2 | 63.7 → 88.9 → 86.9 | 67.5 → 90.5 → 86.6 | 67.0 → 90.2 → 84.6 |
-| `qsa_in_proj` m8 | 2 | 72.0 → 89.3 → 89.3 | 81.0 → 99.8 → 99.7 | 71.1 → 87.9 → 84.8 |
-| `shared_gate_up` m8 | 2 | 56.4 → 54.6 → 53.1 | 56.1 → 55.1 → 53.4 | 55.7 → 53.9 → 53.2 |
-| `gdn_in_proj` m6 | 3 | 90.3 → 92.5 → 89.2 | 98.0 → 85.7 → 95.1 | 95.3 → 91.2 → 90.1 |
+| variant | CTAs/SM staged | run 1 | run 2 | run 3 (generated plan) | run 4 (merged) |
+|---|---|---|---|---|---|
+| `qsa_o_proj` m5 (K 6,144) | 1 | 73.6 → 82.9 → 92.2 | 67.1 → 82.5 → 91.5 | 71.1 → 82.6 → 79.3 | 74.5 → 82.1 → 87.9 |
+| `gdn_out_proj` m5 | 1 | 73.4 → 82.6 → 80.6 | 74.1 → 82.1 → 82.8 | 73.7 → 82.3 → 91.3 | 74.3 → 82.4 → 91.7 |
+| `gdn_out_proj` / `qsa_o_proj` m8 | 1 | 56.0 / 56.2 → ~71 → ~69 | 52.9–56.7 → ~70 → ~69 | 55.6 / 56.1 → 69.3 / 70.1 → 68.4 / 68.7 | 55.9 / 56.0 → 69.9 / 69.9 → 68.6 / 68.6 |
+| `gdn_in_proj` m8 (K 2,560) | 2 | 63.7 → 88.9 → 86.9 | 67.5 → 90.5 → 86.6 | 67.0 → 90.2 → 84.6 | 68.8 → 90.3 → 85.1 |
+| `qsa_in_proj` m8 | 2 | 72.0 → 89.3 → 89.3 | 81.0 → 99.8 → 99.7 | 71.1 → 87.9 → 84.8 | 70.8 → 88.0 → 80.2 |
+| `shared_gate_up` m8 | 2 | 56.4 → 54.6 → 53.1 | 56.1 → 55.1 → 53.4 | 55.7 → 53.9 → 53.2 | 55.8 → 53.5 → 52.5 |
+| `gdn_in_proj` m6 | 3 | 90.3 → 92.5 → 89.2 | 98.0 → 85.7 → 95.1 | 95.3 → 91.2 → 90.1 | 91.0 → 92.9 → 93.9 |
 
-Every variant and staging kept the M = 1 bits in all three runs. In run 3, all 135 kernel rows of the plan pass, and the
+Every variant and staging kept the M = 1 bits in all four runs. In run 3, all 135 kernel rows of the plan pass, and the
 18 direct-planned variants beat whole staging at 16 of 18 widths (by 2.9 to 19.3 points).
 
 **Why direct reads and not K-chunked staging.** Both beat whole staging below 3 CTAs. Between the two, the three runs
-are noisy and do not pick one cleanly. At K = 6,144 width 5, direct minus chunked is +9.3, +9.0 and −3.3 points for
-`qsa_o_proj`, and −2.0, +0.7 and +9.0 for `gdn_out_proj` (mean +3.8). At K = 6,144 width 8 the two are within 2 points.
-At K = 2,560 width 8, chunked is ahead in every run: by 2.0, 3.9 and 5.6 points for `gdn_in_proj`, and by 0.0, 0.1 and
-3.1 for `qsa_in_proj`. Direct reads are kept everywhere because they need no barriers and no new template: chunked staging needed a tile that divides K to avoid 216–255 registers and spills at
+are noisy and do not pick one cleanly. At K = 6,144 width 5, direct minus chunked is +9.3, +9.0, −3.3 and +5.8 points
+for `qsa_o_proj`, and −2.0, +0.7, +9.0 and +9.3 for `gdn_out_proj` (mean +4.7). At K = 6,144 width 8 the two are within
+2 points. At K = 2,560 width 8, chunked is ahead in every run: by 2.0, 3.9, 5.6 and 5.2 points for `gdn_in_proj`, and by
+0.0, 0.1, 3.1 and 7.8 for `qsa_in_proj`. Direct reads are kept everywhere because they need no barriers and no new template: chunked staging needed a tile that divides K to avoid 216–255 registers and spills at
 K = 2,560 (nvcc 13.0). Inference (unverified): x is at most 96 KB, so it stays in the 24 MiB L2 and the warps' repeat
 reads are L2 hits, while the freed shared memory lets 4 CTAs overlap weight reads.
 
 **Counterexamples.** `shared_gate_up` is slower with direct reads than whole staging: at width 8 by about 3 points in
-all three runs, and at width 7 by 6.7 points in run 3 (55.8 against 62.5). It is kept under the rule because the shared
+all four runs, and at width 7 by 6.7 and 2.6 points in runs 3 and 4. It is kept under the rule because the shared
 expert is about 1% of the step's bytes. At width 8, `gdn_in_proj` would gain 2–6 points from K-chunked staging and
-`qsa_in_proj` 0–3 (above). A per-shape choice of chunked staging at K = 2,560 widths 7–8 is left as a follow-up: it
+`qsa_in_proj` 0–8 (above). A per-shape choice of chunked staging at K = 2,560 widths 7–8 is left as a follow-up: it
 needs a tile that divides K (above). Its gain, estimated from run 3's launch times, is about 0.55 ms of the 73.5 ms
 width-8 verify step (0.7%): 13.1 µs × 36 GDN layers plus 6.2 µs × 12 QSA layers (inference from one run).
 
