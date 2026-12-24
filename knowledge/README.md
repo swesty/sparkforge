@@ -53,7 +53,8 @@ Each claim carries one of four labels. A table has a "How known" column instead.
 - **measured** — measured on a GB10, with a link to the run: a sparkforge-probes `runs/` directory or probe README,
   or gb10-kernel-lab data.
 - **published** — from a published source, with the source and its date, and the words "not yet tried on GB10" until
-  a probe has tried it here.
+  a probe has tried it here. A claim added from 2026-12-24 on also gives a URL (or `owner/repo` and a pull request
+  number) and the date it was read, because posts and READMEs change after they are cited.
 - **code** — what sparkforge's own source does, with the file. It says how the code works, not how fast it runs.
 - **unverified** — anything else, including inferences drawn from measurements and model memory. A ticket that relies
   on an unverified claim names a decision experiment for it, as the SHA-756 comment does: what to run, and what result
@@ -83,6 +84,14 @@ which measurements it rests on.
 - **"In the graph"** means a node-level Nsight Systems trace of the whole decode step, where kernels overlap their
   neighbours. **"Isolated"** means `sparkforge verify --bench`: back-to-back launches of one kernel, weights rotated so
   they come from DRAM. The two differ, sometimes by 15% or more, and either can be the higher one.
+- **An isolated gain does not predict a step gain.** In a third-party study on a DGX Spark (Qwen3-1.7B, PyTorch), a
+  fused attention-prelude kernel that was 3.91× faster alone made the prefill-heavy workload 1.010× faster. Its author
+  warns that the 3.91× baseline was a Python loop of 8 launches. A SwiGLU candidate in the same study "won" by
+  replacing the sigmoid with a clamped line, which passed a cosine-similarity check of 0.95 and failed a stricter one
+  (published, run on sm_121 by its author, not reproduced here:
+  [kernelbench-agents-vs-compile](https://github.com/ianbarber/kernelbench-agents-vs-compile), last pushed 2026-05-22,
+  read 2026-12-24; no license, ideas only). Before sizing a ticket, multiply the hoped-for kernel gain by the kernel's
+  share of the step.
 - **Session bandwidth varies a few percent from day to day.** The Llama `gemv_lm_head` reference read 235–251 GB/s on
   different days. Compare a change against a measurement from the same session.
 - **Judging a change against a base.** One run of each build is one sample, and timing can drift within a session

@@ -6,8 +6,9 @@ Author: swesty
 # Playbook: QSA sparse attention and the indexer (decode)
 
 Last checked: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 (`bcc88bb`, PR #82 then open,
-since merged as `71ae378`) and again for FlashInfer v0.7.7 in SHA-1194; status lines corrected 2026-12-05). Labels and
-source names are defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
+since merged as `71ae378`) and again for FlashInfer v0.7.7 in SHA-1194; status lines corrected 2026-12-05; 2026-12-24,
+SHA-1318: one post and the papers it cites, not a new search). Labels and source names are
+defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** one decode token through a QSA (query-selected sparse attention) layer of Qwen3.8 Flash Next: 12 of its 48
 layers, every fourth (code: `layer_types` in `configs/qwen3.8-flash-next-nvfp4.json`). Kernels, in launch order:
@@ -214,6 +215,8 @@ SM107-only (#9589, row below); still no sm_121 QSA decode kernel.
 | Load the next tile's key ids and page ids while the current tile computes, so a tile's addresses do not wait on two dependent loads | TensorFold, commit `4523bf008` (2026-11-09), backed out of that change in `0c8d29bd0` (2026-11-13) | No number published | sparkforge stages the whole selection in shared memory once per CTA (PR #82), so only the K/V loads remain on the chain |
 | Indexer scores for several query rows from one read of each compressed key (8 rows per CTA) | TensorFold `202e7e26a`, `flashnext_qsa_tile.cuh`; SGLang PR #51242, Apache-2.0, open since 2026-11-18 | SGLang on MI355X (not GB10): draft-extend selection 44–81% faster | The MTP verify step (M = 2..5, SHA-979): one scan of the compressed keys for all rows instead of one per row |
 | Fused NVFP4 sparse MLA on SM120: one kernel for query RoPE, attention, inverse output RoPE and FP8 output quantisation (`SparseMLASm120Wrapper.run_mega`), Direct/Merge2/General split plans with the merge inside the launch; IO warps gather KV and requantise V while math warps run QK/softmax/PV | FlashInfer PRs #9356 (prefill) and #9439 (decode mega output), Apache-2.0, merged 2026-11-23/24 | RTX PRO 6000 (188 SMs), warm-L2 CUDA-graph replay, Q = 140 (H = 64, D = 512): fused 1.09–1.37× over the separate-transform pipeline depending on partition and cache (median µs); NVFP4 output values, scales and LSE matched exactly for the same partition; graph replay with poisoned destinations passed | MLA geometry, not Flash Next's QSA — no kernel to port. Idea-level confirmation of the fusion direction SHA-915/PR #82 took (RoPE + attention + merge in one launch, graph-safe), on a much wider part |
+| ExpCast: skip the exponential when the probabilities go to FP8 anyway. The E4M3 code is `round(clip(8(z + 15) + β, 0, 120))` with β = −0.35, one multiply-add per score `z`, and each row is normalised by the sum of its quantised probabilities | VC-Attention, [arXiv 2609.15810](https://arxiv.org/abs/2609.15810), read 2026-12-24; license not checked, idea only | Same byte as exponential plus cast on 79.6% of scores, one code away on the rest. RTX PRO 6000, 4-bit form with the paper's value smoothing: 3.67× over BF16 FlashAttention-4 | Prefill QSA attention (SHA-757), and only if P is FP8 on the tensor cores and the exponential is what limits the kernel. Neither is known. It changes outputs, so it needs an accuracy check on the model. The paper's V-Smooth reorders tokens for non-causal video attention and does not carry over as is |
+| Polynomial `2^x` on FMA units for 10–25% of the softmax entries, the hardware exponential for the rest | FlashAttention-4, [arXiv 2603.05451](https://arxiv.org/abs/2603.05451), read in part 2026-12-24; the paper says the code is permissively licensed | B200, where the exponential unit does 16 operations per clock per SM. Degree 3 matches the hardware to 1 BF16 ULP on 99% of inputs. It costs registers | Same place and same condition as ExpCast, with a much smaller change to the outputs. Our decode attention calls `expf` twice per score and the dense prefill attention `exp2f` once (code: `src/codegen.rs`); decode attention is latency-bound, so nothing suggests it would gain there |
 | Fused QSA top-k block indexer: one kernel produces, per packed query token, the compressed key blocks its sparse attention reads (top 512 blocks, deterministic tie-break on the lower block index, ascending token ids with `-1` padding); no runtime allocations, CUDA-graph safe after one eager warm-up | FlashInfer PR #9589, Apache-2.0, merged 2026-12-02 | SM107 (Rubin) only; no fallback implementation exists — other devices raise. Replaces a vendored multi-kernel Triton + CUDA sequence; validated on Rubin silicon, bitwise deterministic run-to-run | The producer side of QSA on a different generation. Flash Next's indexer is already its own kernel; the row records that FlashInfer's only published QSA producer kernel is SM107-gated, which keeps the sm_121 claim above true |
 
 ## Open questions
@@ -233,6 +236,13 @@ SM107-only (#9589, row below); still no sm_121 QSA decode kernel.
   262,144 with a node trace at each, reading `qsa_index_select`'s per-launch time against position. It stops the
   spark-5 lane (ask the user first), and token-by-token prefill took 1,129 s at 32K, so a 262K point takes hours until
   SHA-757 lands.
+- **Are the select's bench times inflated by its own L2 flush?** `evict_l2` evicts by writing 72 MiB of zeros, then
+  three warm-up launches run before the timed ones (code: `src/verify.rs`, since `bf7bd7b`, 2026-11-30, so before
+  the runs behind this page's isolated select times). A flush that writes inflated FlashInfer's cold times up to 2× on GB10 (measured, see
+  [../gb10.md](../gb10.md#measuring-on-gb10)), because dirty lines are written back during the timed kernel. The effect
+  here is unverified. The warm-ups touch about 50 MB at 262K but under 0.5 MB at 2,051, so the short contexts are the
+  exposed ones. Decision experiment: time 2,051, 32K and 262K with the write flush and with one that reads, in one
+  session. If they differ, change `evict_l2` to read and mark the select's isolated times stale.
 - **Is the indexer select's time in the scan or in the last CTA?** Decision experiment: at 2,051, 32K and 262K, time a
   variant that scores only (no selection) against the full kernel in one session. If the tail dominates up to 32K,
   parallelise the select across CTAs; if the scan dominates at 262K, reshape it toward the streaming probe's best shape
