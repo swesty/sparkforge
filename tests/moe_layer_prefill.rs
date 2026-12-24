@@ -419,3 +419,44 @@ fn route_files_lists_only_the_present_layers_in_order() {
     assert_eq!(route_files(&d, 8).len(), 2);
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+// ---- 6.1: the bench's sums and labels, from fixed row times ----
+
+use sparkforge::moe_prefill::{rotation_copies, BenchSums, LayerTimes, OnceTimes, VLLM_ROUTED_BARS};
+
+fn times(layer: u32, routed_ms: f64, table_ms: f64) -> LayerTimes {
+    LayerTimes { layer, table_us: table_ms * 1e3, quant_us: 1e3, gate_up_us: 12e3, down_us: 7e3, routed_us: routed_ms * 1e3 }
+}
+
+const ONCE: OnceTimes = OnceTimes { router_us: 600.0, topk_us: 150.0, shared_us: 1250.0 };
+
+#[test]
+fn the_48_layer_sums_charge_router_and_shared_once_per_layer() {
+    let layers: Vec<LayerTimes> = (0..48).map(|l| times(l, 20.0 + f64::from(l) / 8.0, 0.25)).collect();
+    let s = BenchSums::new(&layers, &ONCE, 48);
+    // routed: 48 x 20 + (0 + ... + 47) / 8 = 960 + 141 = 1101 ms.
+    assert!((s.routed_ms - 1101.0).abs() < 1e-9, "{}", s.routed_ms);
+    assert!((s.router_ms - 48.0 * 0.75).abs() < 1e-9 && (s.shared_ms - 48.0 * 1.25).abs() < 1e-9 && (s.routing_ms - 12.0).abs() < 1e-9);
+    assert!((s.total_ms - (1101.0 + 36.0 + 12.0 + 60.0)).abs() < 1e-9);
+    assert_eq!(s.line(16_384), format!("MoE ms per 16K prefill (48 layers): routed 1101.0 [{VLLM_ROUTED_BARS}], router 36.0 (GEMM + top-k), \
+routing 12.0 (route table), shared 60.0, total 1209.0"));
+    assert!(VLLM_ROUTED_BARS.contains("1,766 ms real text (36.8 ms x 48 layers, 14,568 tokens)") && VLLM_ROUTED_BARS.contains("1,366 ms random tokens (16K)"));
+}
+
+#[test]
+fn one_layer_says_the_sums_cover_1_of_48() {
+    let s = BenchSums::new(&[times(47, 21.5, 0.3)], &ONCE, 48);
+    assert_eq!((s.layers, s.of), (1, 48));
+    assert!((s.total_ms - (21.5 + 0.75 + 0.3 + 1.25)).abs() < 1e-9);
+    assert!(s.line(16_384).starts_with("MoE ms per 16K prefill (the sums cover 1 of 48 layers): routed 21.5 ["), "{}", s.line(16_384));
+    assert_eq!(times(47, 21.5, 0.3).line(), "layer 47: routed 21.50 ms (quant 1.00, gate_up 12.00, down 7.00), route table 0.300 ms");
+}
+
+#[test]
+fn rotated_weights_span_three_l2s() {
+    let l2 = 24 << 20;
+    // The router, 512 x 2560 BF16 (2.6 MB): 29 copies; the shared copy (9.8 MB): 8; 1 GB: 1.
+    assert_eq!(rotation_copies(512 * 2560 * 2, l2), 29);
+    assert_eq!(rotation_copies(3 * 640 * 2560 * 2, l2), 8);
+    assert_eq!(rotation_copies(1 << 30, l2), 1);
+}

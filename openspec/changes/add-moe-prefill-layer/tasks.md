@@ -59,20 +59,20 @@ sparkforge-probes `SHA-777-moe-prefill-layer/` first.
 
 ## 5. Verification rows
 
-- [ ] 5.1 Add the router and top-k rows (D8) to `verify`. Verify: `cargo run --release --features cuda -- verify
+- [x] 5.1 Add the router and top-k rows (D8) to `verify`. Verify: `cargo run --release --features cuda -- verify
   configs/qwen3.8-flash-next-nvfp4.json` on spark-5 passes both rows and prints the cutoff-tie count. A mutation that
   swaps a token's 9th and 10th ids fails the top-k row, naming the token (kept as a mutation script in
   sparkforge-probes).
-- [ ] 5.2 Extend `--moe-routes` to read every present `l<LL>.bin`, and add the bitwise route-table rows for each
+- [x] 5.2 Extend `--moe-routes` to read every present `l<LL>.bin`, and add the bitwise route-table rows for each
   layer at 4K and 16K and for the router's own ids. Verify: `verify --moe-routes <probes>/SHA-759-moe-prefill-routes/routes`
   on spark-5 passes 97 table rows; with only `l47.bin` present it runs one layer and says so.
-- [ ] 5.3 Add the shared-copy row and the layer rows (ordered against the f64 reference, a repeat bitwise, atomic
+- [x] 5.3 Add the shared-copy row and the layer rows (ordered against the f64 reference, a repeat bitwise, atomic
   against ordered within k + 1 half-steps). Verify: they pass on spark-5, and a mutation that skips the shared write
   fails the layer row, naming the first token.
 
 ## 6. Bench
 
-- [ ] 6.1 Add the 48-layer bench (D9) to `verify --bench --moe-routes`: per-layer routed and route-table rows, router,
+- [x] 6.1 Add the 48-layer bench (D9) to `verify --bench --moe-routes`: per-layer routed and route-table rows, router,
   top-k and shared timed once, the sums, and both bars with their labels. Verify: `cargo test` checks the sums and
   labels from fixed row times, including the one-layer case.
 - [ ] 6.2 Run `sparkforge verify --bench --moe-routes` on spark-5 for Flash Next, beside the idle lane, saved with

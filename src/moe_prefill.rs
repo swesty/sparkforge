@@ -513,6 +513,81 @@ impl LayerRoutes {
     }
 }
 
+/// vLLM's routed-expert-only bars for Flash Next's MoE prefill (sparkforge-probes
+/// `SHA-759-moe-prefill-routes`, b12x on spark-5), as the bench prints them beside its routed sum.
+pub const VLLM_ROUTED_BARS: &str = "vLLM b12x routed only: 1,766 ms real text (36.8 ms x 48 layers, 14,568 tokens), 1,366 ms random tokens (16K)";
+
+/// One replayed layer's bench at the plan's tokens, in microseconds: its device route table, then
+/// the routed stages and the whole routed launch (atomic).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerTimes {
+    pub layer: u32,
+    pub table_us: f64,
+    pub quant_us: f64,
+    pub gate_up_us: f64,
+    pub down_us: f64,
+    pub routed_us: f64,
+}
+
+/// The stages whose shapes are the same in every layer and do not depend on routing, timed once and
+/// charged to every layer (design.md D9), in microseconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OnceTimes {
+    pub router_us: f64,
+    pub topk_us: f64,
+    pub shared_us: f64,
+}
+
+/// The bench's sums over the replayed layers, in milliseconds (gpu-verification "The MoE prefill
+/// bench covers every replayed layer").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BenchSums {
+    /// Layers summed, of the model's.
+    pub layers: usize,
+    pub of: u32,
+    /// The routed experts (quantizer, `gate_up`, `down`), per layer as timed.
+    pub routed_ms: f64,
+    /// The router GEMM and the top-k, charged once per layer.
+    pub router_ms: f64,
+    /// The device route table, per layer as timed.
+    pub routing_ms: f64,
+    /// The shared expert, charged once per layer.
+    pub shared_ms: f64,
+    pub total_ms: f64,
+}
+
+impl BenchSums {
+    pub fn new(layers: &[LayerTimes], once: &OnceTimes, of: u32) -> Self {
+        let n = layers.len() as f64;
+        let routed_ms = layers.iter().map(|l| l.routed_us).sum::<f64>() / 1e3;
+        let routing_ms = layers.iter().map(|l| l.table_us).sum::<f64>() / 1e3;
+        let (router_ms, shared_ms) = (n * (once.router_us + once.topk_us) / 1e3, n * once.shared_us / 1e3);
+        Self { layers: layers.len(), of, routed_ms, router_ms, routing_ms, shared_ms, total_ms: routed_ms + router_ms + routing_ms + shared_ms }
+    }
+
+    /// The summary the bench prints: "MoE ms per 16K prefill" with each sum, how many layers they
+    /// cover, and vLLM's bars beside the routed sum.
+    pub fn line(&self, tokens: u32) -> String {
+        let cover = if self.layers as u32 == self.of { format!("{} layers", self.layers) } else { format!("the sums cover {} of {} layers", self.layers, self.of) };
+        format!("MoE ms per {}K prefill ({cover}): routed {:.1} [{VLLM_ROUTED_BARS}], router {:.1} (GEMM + top-k), routing {:.1} (route table), shared {:.1}, total {:.1}",
+            tokens / 1024, self.routed_ms, self.router_ms, self.routing_ms, self.shared_ms, self.total_ms)
+    }
+}
+
+impl LayerTimes {
+    /// One layer's bench row: the routed launch and its stages, and the route table.
+    pub fn line(&self) -> String {
+        format!("layer {}: routed {:.2} ms (quant {:.2}, gate_up {:.2}, down {:.2}), route table {:.3} ms", self.layer, self.routed_us / 1e3,
+            self.quant_us / 1e3, self.gate_up_us / 1e3, self.down_us / 1e3, self.table_us / 1e3)
+    }
+}
+
+/// Copies of a weight buffer of `bytes` that a timed loop rotates over so that each launch reads
+/// its weights from DRAM: enough to span 3 x L2.
+pub fn rotation_copies(bytes: u64, l2_bytes: u64) -> usize {
+    usize::try_from((3 * l2_bytes).div_ceil(bytes.max(1))).unwrap_or(usize::MAX).max(1)
+}
+
 /// The route files present in `dir` for a model of `layers` layers (`l<LL>.bin`, design.md D8 of
 /// SHA-759), in layer order.
 pub fn route_files(dir: &std::path::Path, layers: u32) -> Vec<(u32, std::path::PathBuf)> {
@@ -734,6 +809,10 @@ impl RouteTable {
 
 #[cfg(feature = "cuda")]
 pub use device::{launch, layer, Activations, CheckedIds, DeviceRoutes, Grouped, LayerExperts, LayerWeights, MoePrefillScratch};
+/// The bench's single stages of [`layer`], unchecked: for `verify --bench`, after a layer call passed
+/// on the same buffers.
+#[cfg(feature = "cuda")]
+pub(crate) use device::{gemm_launch as bench_gemm, shared as bench_shared};
 
 #[cfg(feature = "cuda")]
 mod device {
@@ -1141,7 +1220,7 @@ mod device {
 
     /// Launches the BF16 prefill GEMM `gemm_<tile.linear>`: C = A . W^T for `tokens` rows. The
     /// caller checked the buffers against the tile's N and K.
-    fn gemm_launch<W: cudarc::driver::DeviceRepr, C: cudarc::driver::DeviceRepr>(e: &Engine, t: &crate::plan::GemmTile, a: &CudaSlice<u16>, w: &CudaSlice<W>,
+    pub(crate) fn gemm_launch<W: cudarc::driver::DeviceRepr, C: cudarc::driver::DeviceRepr>(e: &Engine, t: &crate::plan::GemmTile, a: &CudaSlice<u16>, w: &CudaSlice<W>,
                                                                                  c: &mut CudaSlice<C>, tokens: u32) -> Result<()> {
         let name = format!("gemm_{}", t.linear);
         let f = e.func(&name).with_context(|| format!("{name} is not loaded"))?;

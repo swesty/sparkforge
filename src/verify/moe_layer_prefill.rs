@@ -167,9 +167,14 @@ impl Ctx<'_> {
         let random = RandomLayer::generate(&mut self.rng, &l, &g, self.o.seed)?;
         let dev = DeviceLayer::upload(e, &random)?;
         let mut scratch = mp::MoePrefillScratch::new(e.stream(), &l, &g, true)?;
-        self.layer_check(e, &l, &g, &random, &dev, &mut scratch).context("MoE prefill layer")?;
+        let check_err = self.layer_check(e, &l, &g, &random, &dev, &mut scratch).context("MoE prefill layer")?;
         match self.o.moe_routes.clone() {
-            Some(dir) => self.replayed_tables(e, &l, &g, &dir, &mut scratch).context("replayed route tables")?,
+            Some(dir) => {
+                self.replayed_tables(e, &l, &g, &dir, &mut scratch).context("replayed route tables")?;
+                if self.o.bench {
+                    self.layer_bench(e, &l, &g, &random, &dev, &mut scratch, &dir, check_err).context("MoE prefill bench")?;
+                }
+            }
             None => self.rows.push(Row::skip("moe_route_scatter", format!("replayed tables {}", mp::SKIP_NO_ROUTES))),
         }
         Ok(())
@@ -212,7 +217,7 @@ impl Ctx<'_> {
 
     /// One layer call in each mode on [`LAYER_TOKENS`] random tokens, every stage checked.
     fn layer_check(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, r: &RandomLayer, dev: &DeviceLayer,
-                   scratch: &mut mp::MoePrefillScratch) -> Result<()> {
+                   scratch: &mut mp::MoePrefillScratch) -> Result<f64> {
         let s = e.stream().clone();
         let t = LAYER_TOKENS;
         let (tu, k, h, si, ne) = (t as usize, l.topk as usize, l.hidden as usize, l.shared_inter as usize, l.experts as usize);
@@ -253,16 +258,19 @@ impl Ctx<'_> {
             "the layer's BF16 shared copy differs from the host dequantization");
         drop(copy);
 
-        self.router_rows(l, r, &x, &out)?;
-        self.table_row(g, &out, "router ids")?;
-        self.shared_rows(l, &x, &gu_bf16, &dn_bf16, &out);
-        self.layer_rows(l, g, r, &x, &gu_bf16, &dn_bf16, &out, &acc_repeat, &acc_atomic)
+        let errs = [
+            self.router_rows(l, r, &x, &out)?,
+            self.table_row(g, &out, "router ids")?,
+            self.shared_rows(l, &x, &gu_bf16, &dn_bf16, &out),
+            self.layer_rows(l, g, r, &x, &gu_bf16, &dn_bf16, &out, &acc_repeat, &acc_atomic)?,
+        ];
+        Ok(errs.into_iter().fold(0.0, f64::max))
     }
 
     /// `gemm_moe_router` against f64 within the f32 accumulation bound, and `moe_prefill_topk`
     /// against `moe::route` on the device's logits and against a routing of the f64 logits up to
     /// cutoff ties.
-    fn router_rows(&mut self, l: &MoeLayerPrefillPlan, r: &RandomLayer, x: &[u16], out: &Outputs) -> Result<()> {
+    fn router_rows(&mut self, l: &MoeLayerPrefillPlan, r: &RandomLayer, x: &[u16], out: &Outputs) -> Result<f64> {
         let (h, ne, k) = (l.hidden as usize, l.experts as usize, l.topk as usize);
         let tu = out.logits.len() / ne;
         let wf: Vec<f64> = r.router.iter().map(|&v| f64::from(bf2f(v))).collect();
@@ -291,6 +299,7 @@ impl Ctx<'_> {
         }
         let err = if ratio <= 1.0 { worst / amax.max(1e-30) } else { f64::INFINITY };
         self.push("gemm_moe_router", format!("{tu} tok x {ne}: f32 logits at {ratio:.3} of the accumulation bound"), err, None, 0.0);
+        let router_err = err;
 
         // The top-k: exactly moe::route on the device logits; then ties against the f64 logits.
         let (mut bad, mut werr, mut ties, mut f64_bad) = (None, 0f64, 0usize, None);
@@ -314,24 +323,24 @@ impl Ctx<'_> {
         let why = bad.or(f64_bad).map_or(String::new(), |b| format!("; FAILS at {b}"));
         self.push("moe_prefill_topk", format!("{tu} tok: ids = moe::route on the device logits, weights within {werr:.1e}; {ties} tokens with a cutoff tie against the f64 logits{why}"),
             if ok { werr } else { f64::INFINITY }, None, 0.0);
-        Ok(())
+        Ok(router_err.max(if ok { werr } else { f64::INFINITY }))
     }
 
     /// The device route table against [`RouteTable::build`] on the same ids and weights, bitwise: one
     /// row for the scatter, and a row for count and scan carrying its result.
-    fn table_row(&mut self, g: &MoePrefillPlan, out: &Outputs, what: &str) -> Result<()> {
+    fn table_row(&mut self, g: &MoePrefillPlan, out: &Outputs, what: &str) -> Result<f64> {
         let t = out.table.tokens;
         let host = RouteTable::build(&out.ids, &out.weights, t, g.topk, g.experts, g.bm)?;
         let (case, err) = table_case(&format!("{what}, {t} tok"), &out.table, &host);
         for k in TABLE_KERNELS {
             self.push_covering(k, &TABLE_KERNELS, case.clone(), err, None, 0.0);
         }
-        Ok(())
+        Ok(err)
     }
 
     /// The shared GEMMs, each against f64 from the device's own input: gate·up from x and the BF16
     /// copy; down from the device's activation.
-    fn shared_rows(&mut self, l: &MoeLayerPrefillPlan, x: &[u16], gu: &[u16], dn: &[u16], out: &Outputs) {
+    fn shared_rows(&mut self, l: &MoeLayerPrefillPlan, x: &[u16], gu: &[u16], dn: &[u16], out: &Outputs) -> f64 {
         let (h, si) = (l.hidden as usize, l.shared_inter as usize);
         let tu = x.len() / h;
         let tokens = super::moe_prefill::distinct(&mut self.rng, tu, SAMPLED_TOKENS);
@@ -353,6 +362,7 @@ impl Ctx<'_> {
         let e_dn = stage(&mut self.rng, h, si, dn, &out.shared_act, &out.shared_out);
         self.push("gemm_moe_shared_gate_up", format!("{tu} tok x {}: {SAMPLED_TOKENS} tok every column, the rest at {SAMPLED_COLS}", 2 * si), e_gu, None, 0.0);
         self.push("gemm_moe_shared_down", format!("{tu} tok x {h}, from the device's activation"), e_dn, None, 0.0);
+        e_gu.max(e_dn)
     }
 
     /// The whole layer in ordered mode against f64 (the shared expert from x through the BF16 copy
@@ -360,7 +370,7 @@ impl Ctx<'_> {
     /// intermediate); a repeat bitwise; the atomic mode within k + 1 BF16 half-steps per token.
     #[allow(clippy::too_many_arguments)]
     fn layer_rows(&mut self, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, r: &RandomLayer, x: &[u16], gu: &[u16], dn: &[u16], out: &Outputs,
-                  repeat: &[u16], atomic: &[u16]) -> Result<()> {
+                  repeat: &[u16], atomic: &[u16]) -> Result<f64> {
         let (h, si, k) = (l.hidden as usize, l.shared_inter as usize, l.topk as usize);
         let tu = x.len() / h;
         let tokens = super::moe_prefill::distinct(&mut self.rng, tu, SAMPLED_TOKENS);
@@ -426,9 +436,10 @@ impl Ctx<'_> {
                 }
             }
         }
+        let atomic_err = if worst <= 1.0 { 0.0 } else { f64::INFINITY };
         self.push_covering("moe_prefill_shared_combine", &covers, format!("{tu} tok: atomic at {worst:.2} of k + 1 half-steps (at the token's largest partial sum) from the ordered (worst token {at})"),
-            if worst <= 1.0 { 0.0 } else { f64::INFINITY }, None, 0.0);
-        Ok(())
+            atomic_err, None, 0.0);
+        Ok(err.max(if differ == 0 { 0.0 } else { f64::INFINITY }).max(atomic_err))
     }
 
     /// The device table on every present layer's replayed routes at each of [`TABLE_CHUNKS`],
@@ -475,5 +486,100 @@ fn table_case(label: &str, dev: &RouteTable, host: &RouteTable) -> (String, f64)
     match dev.first_difference(host) {
         None => (format!("{label}: equal to the host table, {} M-tiles", host.tiles.len()), 0.0),
         Some(d) => (format!("{label}: differs from the host table at {d}"), f64::INFINITY),
+    }
+}
+
+/// The bench's row name: no single kernel, every stage of the layer.
+const BENCH_ROW: &str = "moe prefill layer bench";
+
+impl Ctx<'_> {
+    /// Times the layer at the plan's tokens (design.md D9): the router GEMM, top-k and shared expert
+    /// once, weights rotated out of L2; then on every present layer's replayed routes the device
+    /// route table and the routed stages, from DRAM. Prints a row per layer and the sums beside
+    /// vLLM's routed-only bars. Every row carries the checks' error, so a fast but wrong stage fails.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_bench(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, r: &RandomLayer, dev: &DeviceLayer,
+                   scratch: &mut mp::MoePrefillScratch, dir: &std::path::Path, check_err: f64) -> Result<()> {
+        let s = e.stream().clone();
+        let t = l.tokens;
+        let (tu, h) = (t as usize, l.hidden as usize);
+        let l2 = self.p.target.l2_bytes;
+        let x = s.memcpy_stod(&self.rng.bf16(tu * h))?;
+        let mut acc = s.alloc_zeros::<u16>(tu * h)?;
+        let experts = mp::GroupedLayer::read_back(&s, g, LAYER_NAME, &dev.experts())?;
+        // Rotated copies: the router's weights, and the shared expert's BF16 copy (one per "layer").
+        let router_bytes = bytes_of_u16(&r.router);
+        let rc = mp::rotation_copies(router_bytes.len() as u64, l2);
+        let routers: Vec<CudaSlice<u8>> = (0..rc).map(|_| s.memcpy_stod(&router_bytes)).collect::<std::result::Result<_, _>>()?;
+        let sc = mp::rotation_copies(shared_bf16::copy_bytes(1, l.hidden.into(), l.shared_inter.into()), l2);
+        let shared = SharedBf16::build(e, l, &(0..sc).map(|i| (format!("{LAYER_NAME} copy {i}"), dev.shared_mx8())).collect::<Vec<_>>())?;
+        let weights = |i: usize| mp::LayerWeights { router: &routers[i % rc], gate: dev.gate(), shared: &shared.layers[i % sc], experts: &experts };
+        // One checked call at the plan's tokens before anything is timed.
+        mp::layer(e, l, g, &weights(0), &x, t, scratch, &mut acc, Combine::Atomic)?;
+        s.synchronize()?;
+        let whole = |c: usize| (10usize.div_ceil(c) * c) as u32;
+        let router_us = super::time_us(&s, whole(rc), |i| mp::bench_gemm(e, &l.router, &x, &routers[i as usize % rc], &mut scratch.logits, t))?;
+        let topk_us = super::time_us(&s, 10, |_| mp::CheckedIds::topk(e, l, g, &scratch.logits, &mut scratch.ids, &mut scratch.weights, t).map(|_| ()))?;
+        let gu_us = super::time_us(&s, whole(sc), |i| mp::bench_gemm(e, &l.shared_gate_up, &x, shared.layers[i as usize % sc].gate_up(), &mut scratch.shared_gate_up, t))?;
+        let dn_us = super::time_us(&s, whole(sc), |i| mp::bench_gemm(e, &l.shared_down, &scratch.shared_act, shared.layers[i as usize % sc].down(), &mut scratch.shared_out, t))?;
+        let shared_us = super::time_us(&s, whole(sc), |i| mp::bench_shared(e, l, &weights(i as usize), &x, t, scratch, &mut acc))?;
+        let once = mp::OnceTimes { router_us, topk_us, shared_us };
+        let tf = |n: u32, k: u32, us: f64| 2.0 * f64::from(t) * f64::from(n) * f64::from(k) / (us * 1e-6) / 1e12;
+        self.push("gemm_moe_router", format!("{t} tok: bench, {:.0} TFLOP/s, {rc} weight copies", tf(l.router.n, l.router.k, router_us)), check_err, Some(router_us), 0.0);
+        self.push("moe_prefill_topk", format!("{t} tok: bench"), check_err, Some(topk_us), (tu * l.experts as usize * 4) as f64);
+        self.push("gemm_moe_shared_gate_up", format!("{t} tok: bench, {:.0} TFLOP/s, {sc} weight copies", tf(l.shared_gate_up.n, l.shared_gate_up.k, gu_us)), check_err, Some(gu_us), 0.0);
+        self.push("gemm_moe_shared_down", format!("{t} tok: bench, {:.0} TFLOP/s, {sc} weight copies", tf(l.shared_down.n, l.shared_down.k, dn_us)), check_err, Some(dn_us), 0.0);
+        self.push_covering(BENCH_ROW, &["gemm_moe_shared_gate_up", "silu_mul", "gemm_moe_shared_down", "moe_prefill_shared_combine"],
+            format!("{t} tok: shared expert (gate_up, silu_mul, down, gated write) {:.2} ms", shared_us / 1e3), check_err, Some(shared_us), 0.0);
+
+        // The replayed layers: tables first (the copies the routed stages rotate over depend on the
+        // experts the busiest layer touches), then each layer's table and routed stages.
+        let files = mp::route_files(dir, self.p.model.layers);
+        let mut chunks = vec![];
+        for (layer, path) in &files {
+            let routes = mp::read_routes(path, g.experts)?;
+            let (ids, w, _) = routes.chunk(t);
+            let host = RouteTable::build(&ids, &w, t, g.topk, g.experts, g.bm)?;
+            chunks.push((*layer, ids, w, host));
+        }
+        let copies = chunks.iter().map(|c| mp::bench_stage_copies(c.3.touched(), g.hidden, g.inter, l2)).max().unwrap_or(1);
+        let [guw, gus, dnw, dns] = &r.packed;
+        let need = (copies as u64 - 1) * [guw, gus, dnw, dns].iter().map(|b| b.len() as u64).sum::<u64>();
+        let (free, _) = cudarc::driver::result::mem_get_info()?;
+        ensure!(need <= free as u64 / 2, "the bench's {} extra expert-table copies need {:.1} GB, over half the {:.1} GB free", copies - 1, need as f64 / 1e9, free as f64 / 1e9);
+        let extra: Vec<[CudaSlice<u8>; 4]> = (1..copies).map(|_| Ok([s.memcpy_stod(guw)?, s.memcpy_stod(gus)?, s.memcpy_stod(dnw)?, s.memcpy_stod(dns)?]))
+            .collect::<Result<_>>()?;
+        let base = dev.experts();
+        let mut ws = vec![base];
+        ws.extend(extra.iter().map(|[a, b, c, d]| mp::LayerExperts { gate_up_weight: a, gate_up_scale: b, down_weight: c, down_scale: d,
+            weight_scale_2: base.weight_scale_2, input_scale: base.input_scale }));
+        let layers: Vec<mp::GroupedLayer<CudaSlice<u8>>> = ws.iter().map(|w| mp::GroupedLayer::read_back(&s, g, LAYER_NAME, w)).collect::<Result<_>>()?;
+        let iters = whole(copies);
+        let mut rows = vec![];
+        let mut worst = check_err;
+        for (layer, ids, w, host) in &chunks {
+            let checked = mp::CheckedIds::upload(&s, l, ids, w, t, &mut scratch.ids, &mut scratch.weights)?;
+            let routes = scratch.routes.as_mut().context("the layer call built no route table")?;
+            let counts = &mut scratch.counts;
+            let table_us = super::time_us(&s, 10, |_| routes.rebuild(e, l, g, &checked, counts))?;
+            let (_, table_err) = table_case("", &routes.download(&s)?, host);
+            let routes = scratch.routes.as_ref().expect("rebuilt above");
+            let mut a = mp::Activations { x: &x, q: &mut scratch.q, inter: &mut scratch.inter, acc: &mut acc, down_rows: None };
+            let mut time = |stage: fn(&mut mp::Grouped) -> Result<()>| -> Result<f64> {
+                super::time_us(&s, iters, |i| stage(&mut mp::Grouped::bind(e, g, &layers[i as usize % copies], t, routes, &mut a, Combine::Atomic)?))
+            };
+            let lt = mp::LayerTimes { layer: *layer, table_us, quant_us: time(|g| g.quant())?, gate_up_us: time(|g| g.gate_up())?, down_us: time(|g| g.down())?,
+                routed_us: time(|g| g.run())? };
+            let err = check_err.max(table_err);
+            worst = worst.max(err);
+            let floor = mp::weight_floor_ms(host.touched(), g.hidden, g.inter);
+            self.push_covering(BENCH_ROW, &["moe_route_count", "moe_route_scan", "moe_route_scatter", "quant_fp4_rows", "gemm_moe_gate_up_fp4", "gemm_moe_down_fp4"],
+                format!("{}, floor {floor:.2} ms ({} experts)", lt.line(), host.touched()), err, Some(lt.routed_us + lt.table_us), 0.0);
+            rows.push(lt);
+        }
+        let sums = mp::BenchSums::new(&rows, &once, self.p.model.layers);
+        let covers: Vec<&str> = MOE_LAYER_PREFILL_KERNELS.iter().chain(&["quant_fp4_rows", "gemm_moe_gate_up_fp4", "gemm_moe_down_fp4"]).copied().collect();
+        self.push_covering(BENCH_ROW, &covers, sums.line(t), worst, Some(sums.total_ms * 1e3), 0.0);
+        Ok(())
     }
 }
