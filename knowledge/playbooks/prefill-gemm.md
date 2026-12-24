@@ -6,14 +6,15 @@ Author: swesty
 
 # Playbook: prefill GEMMs (NVFP4 W4A4 and MXFP8, M of 1,024 and up)
 
-Last checked: 2026-12-24 (sparkforge `0aec3f1`, the grouped kernels profiled on spark-5 in SHA-1314; published work
+Last checked: 2026-12-24 (sparkforge `0aec3f1`, the grouped kernels profiled on spark-5 in SHA-1314; the BF16 GEMM at
+M = 16,384 measured in SHA-777, run probes:runs/2026-12-24-SHA-777-moe-prefill-layer; published work
 searched for 2025-01-01 to 2026-12-20 in the SHA-759 planning check and to 2026-12-24 in SHA-1314's; FlashInfer 0.7.7 measured on spark-5 in SHA-1261,
 added in SHA-1267). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** the projections of Flash Next at prompt-chunk sizes: `y = x Wᵀ` with M tokens, FP4 (NVFP4, block 16) or
-FP8 (MXFP8, block 32) weights and activations. SHA-759 is the NVFP4 W4A4 GEMM, built as Flash Next's grouped routed-expert kernels (not yet wired into a prefill;
-SHA-777 does that); SHA-776 is the MXFP8 GEMM, not built.
+FP8 (MXFP8, block 32) weights and activations. SHA-759 is the NVFP4 W4A4 GEMM, built as Flash Next's grouped routed-expert kernels; SHA-777 wraps them in a checked
+MoE-layer call that no Flash Next prefill calls yet; SHA-776 is the MXFP8 GEMM, not built.
 Decode GEMVs (M = 1) are in [gemv-m1.md](gemv-m1.md), MTP verify rows in [gemv-m2-5.md](gemv-m2-5.md), grouped MoE
 prefill (SHA-777) in [moe-grouped-gemv.md](moe-grouped-gemv.md).
 
@@ -39,6 +40,23 @@ The grouped kernels' counters are under "Where the 16K layer's time goes".
 
 sparkforge has no dense NVFP4 or MXFP8 prefill GEMM. Its BF16 GEMM reaches 65.6–75.1 TFLOPS at M = 2,048 against
 cuBLAS's 81.3–100.8 (measured: PR #27, SHA-751, `docs/kernels.md`).
+
+At M = 16,384 the same BF16 template runs Flash Next's MoE-layer GEMMs (SHA-777), all three on a 128 × 256 × 32 tile
+with 3 stages, 92,160 B of shared memory and 8 warps (code: `plan_moe_prefill_layer` in `src/plan.rs`). Measured:
+`verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-24, vLLM lane resident and
+idle), run probes:runs/2026-12-24-SHA-777-moe-prefill-layer, weights rotated over copies spanning 3 × L2:
+
+| GEMM | N × K | output | time | TFLOPS | weight copies |
+|---|---|---|---|---|---|
+| `gemm_moe_router` | 512 × 2,560 | f32 | 888 µs | 48 | 29 |
+| `gemm_moe_shared_gate_up` | 1,280 × 2,560 | BF16 | 1,564 µs | 69 | 8 |
+| `gemm_moe_shared_down` | 2,560 × 640 | BF16 | 883 µs | 61 | 8 |
+
+The router is the slowest per FLOP, and why is not profiled. Two candidates: at 92,160 B only one CTA fits an SM, so
+its 256 CTAs are 5.33 waves on 48 SMs, the last a third full (arithmetic; `gate_up`'s 640 are 13.3 waves); and its f32
+output is 33.5 MB, twice a BF16 one. SHA-777's planning check had predicted about 0.6 ms at 70 TFLOPS (unverified
+arithmetic then; measured 0.89 ms now). Decision experiment: an Nsight Compute run of `gemm_moe_router` at M = 16,384
+for achieved occupancy, tail-wave time and DRAM write bytes.
 
 ### sparkforge grouped NVFP4 W4A4 routed experts (SHA-759)
 

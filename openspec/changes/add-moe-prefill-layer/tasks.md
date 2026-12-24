@@ -75,12 +75,12 @@ sparkforge-probes `SHA-777-moe-prefill-layer/` first.
 - [x] 6.1 Add the 48-layer bench (D9) to `verify --bench --moe-routes`: per-layer routed and route-table rows, router,
   top-k and shared timed once, the sums, and both bars with their labels. Verify: `cargo test` checks the sums and
   labels from fixed row times, including the one-layer case.
-- [ ] 6.2 Run `sparkforge verify --bench --moe-routes` on spark-5 for Flash Next, beside the idle lane, saved with
+- [x] 6.2 Run `sparkforge verify --bench --moe-routes` on spark-5 for Flash Next, beside the idle lane, saved with
   `tools/save-run.sh SHA-777 moe-prefill-layer -- verify configs/qwen3.8-flash-next-nvfp4.json --bench --moe-routes
   <routes>`. This covers every new kernel. Verify: the run directory under sparkforge-probes `runs/` holds the 48
   per-layer rows, the sums ("MoE ms per 16K prefill" for routed, router, routing, shared and total) and both bars, and
   is pushed to Gitea.
-- [ ] 6.3 Write the measured numbers back:
+- [x] 6.3 Write the measured numbers back:
   - `knowledge/playbooks/moe-grouped-gemv.md` gets this planning check's four published rows, the routed 48-layer sum
     and the stage split, and moves "Last checked" forward;
   - `knowledge/playbooks/prefill-gemm.md` gets the router and shared GEMM TFLOPS at M = 16,384.

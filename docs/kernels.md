@@ -35,7 +35,8 @@ otherwise, and "run-to-run variation" is about 2%.
 |---|---|---|---|---|
 | BF16 GEMM (`mma.sync m16n8k16`, `cp.async`, `ldmatrix`) | 65.6–75.1 TFLOP/s at M = 2048 | cuBLAS 81.3–100.8 | PR #27 (SHA-751) | SHA-830: any K % 8 == 0 |
 | `attn_prefill` (FlashAttention-2 style) | 68.4–68.9 TFLOP/s at 2,048 tokens, 79.6–80.3 at 8,192 | a 192 × 64 tile reaches 85.3 at 8,192 | PR #28 (SHA-828) | SHA-757 (QSA sparse prefill reuses it) |
-| Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 20.87 ms a layer for 16,384 tokens (`gate_up` 116 TFLOP/s, 23% of peak; `down` 47, 10%) | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759 | SHA-777 (route table on the device, wiring into prefill); `down` and the 4.5× gap to the floor |
+| Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 20.87 ms a layer for 16,384 tokens (`gate_up` 116 TFLOP/s, 23% of peak; `down` 47, 10%) | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759 | SHA-1314: `down` and the 4.0–4.7× gap to the floor (every layer, 21.1–22.4 ms at 16K) |
+| MoE layer at prefill (router GEMM, top-k, device route table, shared expert on an exact BF16 copy, grouped routed experts), Flash Next | 1,288 ms per 16K prefill over 48 layers' real routes: routed 1,051, shared 181, router and top-k 50, route table 6 | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777 | a Flash Next `prefill_chunk` to call it; SHA-776 (MXFP8 shared expert) |
 | MXFP8 GEMM, GDN chunked prefill | not built | targets: 60% of the measured FP4 (498) and FP8 (249 TFLOPS) peaks | – | SHA-776, SHA-778 |
 
 ### Loader, reference and harness

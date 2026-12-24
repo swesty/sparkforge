@@ -5,15 +5,19 @@ Author: swesty
 
 # Playbook: MoE decode layer and grouped expert GEMVs
 
-Last checked: 2026-12-12 (sparkforge `de0ae17`; published work looked up 2026-12-02, again for FlashInfer v0.7.7 in
-SHA-1194, for PDL prefetch and memory visibility in SHA-995's planning check, and for router GEMV and top-k kernels on
-sm_120/sm_121 from 2025-01-01 to 2026-12-12 in SHA-942's planning check). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
+Last checked: 2026-12-24 (decode: sparkforge `de0ae17`; the MoE layer at prefill measured in SHA-777, run
+probes:runs/2026-12-24-SHA-777-moe-prefill-layer; published work looked up 2026-12-02, again for FlashInfer v0.7.7 in
+SHA-1194, for PDL prefetch and memory visibility in SHA-995's planning check, for router GEMV and top-k kernels on
+sm_120/sm_121 from 2025-01-01 to 2026-12-12 in SHA-942's planning check, and for MoE prefill routing from 2026-12-12 to
+2026-12-24 in SHA-777's). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md); routing statistics are in [../moe-routing-flash-next.md](../moe-routing-flash-next.md).
 
 **Scope:** one decode token through an MoE layer: the router GEMV and top-k (`moe_router`), the grouped routed-expert
 GEMVs, the shared expert, SiLU and the weighted combine. Kernels: `moe_mixed_gate_up` and `moe_mixed_down` (Flash
 Next, fusion F9), `moe_gate_up` and `moe_down` (Qwen3-30B-A3B, BF16), and the grouped NVFP4 `gemv_expert_gate_up` /
-`gemv_expert_down` of the composed fallback path.
+`gemv_expert_down` of the composed fallback path. The whole MoE layer at prefill (router GEMM, top-k, device route
+table, shared expert and the grouped routed experts, SHA-777) is in its own section below; the grouped routed GEMMs'
+kernel detail is in [prefill-gemm.md](prefill-gemm.md).
 
 ## The limit
 
@@ -51,6 +55,36 @@ probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Percentages are of 262
 
 The F9 launch geometry in that run: gate/up 125 routed + 81 shared CTAs with 10 K splits; down 150 routed + 320 shared
 CTAs with 3 K splits, 8 warps each (measured: baseline run output; code: `plan_moe_mixed` in `src/plan.rs`).
+
+### MoE layer at prefill, Flash Next (SHA-777)
+
+Measured: `verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-24, vLLM lane
+resident and idle), run probes:runs/2026-12-24-SHA-777-moe-prefill-layer. At 16,384 tokens a layer, each of the 48
+layers' real routes replayed (the 14,568-token prompt, its first 1,816 tokens repeated); random experts, shared
+expert, router and gate; the router, top-k and shared expert timed once and charged to every layer, their weights
+rotated over copies spanning 3 × L2; the route table and the routed stages timed per layer from DRAM.
+
+| stage | per layer | per 16K prefill (48 layers) |
+|---|---|---|
+| routed experts (quantizer, `gate_up`, `down` with BF16 atomics) | 21.1–22.4 ms (`gate_up` 8.9–9.6, `down` 11.8–12.4, quant 0.47–0.51) | 1,051.3 ms |
+| shared expert on its exact BF16 copy (`gate_up` GEMM, `silu_mul`, `down` GEMM, gated write) | 3.78 ms | 181.3 ms |
+| router GEMM (f32 logits) and top-k | 0.888 + 0.152 ms | 49.9 ms |
+| device route table (count, scan, scatter) | 0.111–0.123 ms | 5.8 ms |
+| total | | 1,288.3 ms |
+
+- **Against vLLM** (b12x, routed experts only): 1,766 ms on real text (36.8 ms × 48 layers for 14,568 tokens) and
+  1,366 ms on a random-token 16K prompt (measured: lab:REPORT.md §13.8, §13.11). The routed sum is 1,051 ms. Neither
+  bar is for exactly 16,384 real tokens.
+- **The routed time barely depends on the layer.** Touched experts range 436 (layer 47) to 510, and the weight floors
+  4.59–5.37 ms, but the routed time stays at 21.1–22.4 ms, 4.0–4.7× its floor. Layer 47, with the fewest experts, is not
+  the cheapest (21.7 ms; layer 0 is, at 21.1). The kernels are not DRAM-bound at 16K; SHA-1314 profiles why.
+- **SHA-777's planning predictions, graded:** routed ≈ 1.0 s (48 × layer 47; measured 1.05 s); router ≈ 0.6 ms at
+  70 TFLOPS (measured 0.89 ms, 48 TFLOPS); top-k plus route table ≲ 0.3 ms (measured 0.27 ms); shared expert ≈ 2.1–2.5
+  ms a layer (measured 3.78 ms: its two GEMMs take 2.45 ms, `silu_mul` and the gated write the other 1.33 ms, by
+  difference); MoE total ≈ 1.15 s (measured 1.29 s).
+- Checks in the same run: the router's f32 logits within 0.001 of their accumulation bound, the top-k equal to
+  `moe::route` on the device logits, 97 device route tables bitwise equal to the host's, and the ordered layer within
+  2.5e-3 of its f64 reference.
 
 ## What the measurements say
 
@@ -128,6 +162,10 @@ tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before tr
 | Router GEMV and top-k in one launch: each thread loads its slice of its expert's row into registers **before** the PDL wait, then reads `x` after it; the last CTA to arrive runs softmax and top-k in one warp with register shuffles, no block barriers (256 experts, top 8 at most) | Sparkles (github.com/devteapot/Sparkles), `src/models/qwen4/kernels_moe.cu`, `moe_router_bf16_topk_fused_kernel`, pushed 2026-12-10; **no license**, ideas only | A GB10 engine; no isolated router number published | Both halves of SHA-942: the router's weights depend on nothing in the step, so they can be in registers before the wait, and a one-warp top-k drops the 10 rounds of block barriers. Flash Next needs 512 experts and top 10 |
 | Router GEMV rewritten in CUDA in a vLLM kit for DeepSeek-V4.1 | jayleaton/deepseek-v41-tensorfold-spark (Apache-2.0), read in the 2026-11-18 TensorFold study | +4–7% decode | Our `moe_router` runs at 59% of peak with 23% occupancy (SHA-942) |
 | SM120 NVFP4×NVFP4 CuTe-DSL MegaMoE (persistent megakernel, single- and multi-rank EP) and the nosync large-EP follow-up (across hosts, up to 32 ranks, up to 224 tokens per rank), with shipped tuning artifacts: a decode policy, compact profiles, a fitted cost model and allowlisted token counts, heuristics tuned for DSV4-Flash and GLM5.3-Flash | FlashInfer PRs #4874 and #9657, Apache-2.0, merged 2026-12-02/03 | RTX 6000D with ConnectX-8 hosts: EP8, 1 → 128 tokens per rank, DeepSeek-V4.1-Flash 181.6 → 723.1 µs and GLM-5.3-Flash 171.0 → 597.9 µs (1.2–1.75× over `main`); EP16 across hosts 1.3–2.3× over cake. **Not applicable at batch 1**: every number is expert parallelism across ranks, and the cc gate is 12.0 | No kernel to port at batch 1 on one device. The fitted-cost/allowlist methodology is a cross-check for SHA-804's wave sizing: how FlashInfer decides which token counts a specialised kernel handles, and what it fits the cost model to |
+| Unified SM120 NVFP4 MoE with a fused prefill: a 32-CTA routing histogram fused with per-token quantization, then scan and scatter, and GEMM2 summing into the BF16 output with `red.global.add.noftz.bf16x2`; `mma.sync kind::mxf4nvf4` only | SGLang PR #56196, open since 2026-12-08; license not shown on the PR page, idea only | RTX 5090: 32K MoE time 394.5 → 85.8 ms; layer 0 at T = 8,192 597.4 µs | The same structure as SHA-759 and SHA-777. Fusing the histogram into the quantizer would save `moe_route_count`'s pass over the ids (0.12 ms a layer for the whole table) |
+| The router's top-k fused with a per-CTA expert histogram, then a prefix scan and scatter | FlashInfer fork local-inference-lab PR #478, merged 2026-12-15; license not shown on the PR page, idea only | RTX PRO 6000: +1.7% to +2.4% at M = 512–1,024, −1.4% at 2,048 | Fusing `moe_route_count` into `moe_prefill_topk`; small at best, as the route table is 5.8 ms of 1,288 per prefill |
+| Rows sorted by expert once, each token quantized once, the router top-k in one kernel (CUTLASS grouped GEMMs) | qvac-fabric PR #659, open since 2026-12-03; license not shown on the PR page, idea only | On GB10 by its authors, Inkling-2-Mini: pp16384 1,952 → 2,708 tok/s (ubatch 2,048) | A GB10 confirmation of SHA-777's layout; nothing to port (CUTLASS grouped GEMMs) |
+| An activation-stationary grouped `down`: each persistent CTA keeps a 64-row activation tile in shared memory and walks its expert's N tiles, fed by TMA | Legion PR #330, merged 2026-12-10; license not shown on the PR page, idea only | On GB10 by its authors: BF16 `down` 2.18 → 1.84 ms a layer at 4K | For SHA-1314: the grouped NVFP4 `down` takes 11.8–12.4 ms a layer at 16K, 10% of peak |
 
 ## Open questions
 
