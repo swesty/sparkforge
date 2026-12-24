@@ -391,12 +391,21 @@ fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
         rows.push(row(format!("moe_router_m{m}"), 5.0));
         rows.push(row(format!("moe_mixed_gate_up_m{m}"), 60.0));
     }
+    // The shared expert's standalone GEMVs are timed too, but the F9 layer (and the `moe layer`
+    // row) already computes the shared expert: they are in neither sum.
+    for l in ["shared_gate_up", "shared_down"] {
+        rows.push(row(format!("gemv_{l}"), 7.0));
+        for m in [5, 8] { rows.push(row(format!("gemv_{l}_m{m}"), 9.0)); }
+    }
     let pt = |l: &str| per_token.iter().find(|(n, _)| n == l).map_or(1.0, |x| x.1);
     let dense: f64 = timed.iter().filter(|&&l| l != "lm_head").map(|&l| pt(l)).sum();
     let est = width_step_estimates(&p, &rows);
     let want = |m: u32, u: u32| WidthStep { rows: m, u: Some(u), width_us: 2.0 * dense + 150.0 + 48.0 * 65.0,
         m1_us: m as f64 * (dense + 100.0 + 48.0 * 40.0), kernels: timed.len() + 1 };
     assert_eq!(est, vec![want(5, 33), want(8, 53)]);
+    let mut slower = rows.clone();
+    for r in slower.iter_mut().filter(|r| r.kernel.starts_with("gemv_shared_")) { r.us = r.us.map(|t| 10.0 * t); }
+    assert_eq!(width_step_estimates(&p, &slower), est, "the standalone shared-expert times change neither sum");
     let line = width_step_line(&est[0]);
     assert!(line.starts_with("verify step at width 5,") && line.contains("U = 33 (recorded routes)") && line.contains("5 single-token steps"), "{line}");
     // An untimed variant drops its width.
@@ -524,4 +533,34 @@ fn a_12_bit_hyperconnection_down_width_is_listed_as_planned() {
         assert!(g.kernels.iter().any(|k| k.entry == down && k.status == "generated"), "{down} under checkpoint storage");
     }
     assert!(!checkpoint.notes.iter().any(|n| n.contains("stays planned: hc_down")));
+}
+
+/// A variant that reads x directly can be wider than whole staging allows: at width 8 and K =
+/// 8,192, staging takes 131,072 B against a block's 101,376 B. Its whole-staging copy for
+/// `--width-staging` is listed as planned with no source, and it cannot be the row check's leak
+/// control (whose copy stages x whole); at K = 6,144 (98,304 B) both still fit.
+#[test]
+fn a_direct_variant_too_wide_to_stage_whole_gets_no_whole_copy_and_no_leak_control() {
+    let mut p = widths(FLASH_NEXT, &[8]).unwrap();
+    let w = p.gemv_widths.iter().find(|w| w.linear == "gdn_out_proj" && w.rows == 8).unwrap().clone();
+    assert_eq!((w.staging, w.k), (plan::Staging::Direct, 6144));
+    assert!(codegen::leak_control_fits(&p, &w));
+    let wide = p.gemv_widths.iter_mut().find(|w| w.linear == "gdn_out_proj" && w.rows == 8).unwrap();
+    wide.k = 8192;
+    let wide = wide.clone();
+    assert!(!codegen::leak_control_fits(&p, &wide), "131,072 B of whole staging does not fit");
+    let g = codegen::generate(&p);
+    let entry = "gemv_gdn_out_proj_m8";
+    assert!(g.kernels.iter().any(|k| k.entry == entry && k.status == "generated" && k.dyn_smem == 0));
+    let whole = codegen::staged_width_module(&p, &g, codegen::Staging::Whole);
+    let k = whole.kernels.iter().find(|k| k.entry == entry).unwrap();
+    assert_eq!((k.status, k.dyn_smem), ("planned", 131_072));
+    assert!(!whole.files[0].1.contains(&format!("{entry}(")), "no source for a staging that cannot launch");
+    for st in [codegen::Staging::Chunked, codegen::Staging::Direct] {
+        let m = codegen::staged_width_module(&p, &g, st);
+        let k = m.kernels.iter().find(|k| k.entry == entry).unwrap();
+        assert_eq!(k.status, "generated", "{st:?}");
+        assert!(k.dyn_smem <= GB10.smem_per_block_optin, "{st:?}");
+    }
+    assert!(std::panic::catch_unwind(|| codegen::leaky_width_module(&p, &wide, 3, 2)).is_err(), "the leaky copy refuses a staging that does not fit");
 }

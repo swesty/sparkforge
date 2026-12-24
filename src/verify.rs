@@ -2720,6 +2720,9 @@ impl Ctx<'_> {
         let (e, h, topk, inter) = (r.experts as usize, l.hidden as usize, l.topk as usize, l.inter as usize);
         let slots = topk + 1;
         const SENTINEL: u32 = 0x7ead_beef;
+        let to_f64 = |v: &[u16]| v.iter().map(|&x| bf2f(x) as f64).collect::<Vec<_>>();
+        // g * u * sigmoid(g) in its stable form, as the M = 1 layer check computes it.
+        let silu = |g: f64, u: f64| { let e = (-g.abs()).exp(); if g >= 0.0 { g * u / (1.0 + e) } else { g * u * e / (1.0 + e) } };
         // Each routing of each width, as per-row ids.
         let mut routings: Vec<(u32, &str, Vec<Vec<i32>>)> = vec![];
         for w in &self.p.moe_mixed_widths {
@@ -2728,12 +2731,17 @@ impl Ctx<'_> {
             // row's ids stay distinct.
             let rec: Vec<Vec<i32>> = crate::moe::RECORDED_ROUTES.iter().take(m).map(|r| r.iter().map(|&v| v % e as i32).take(topk).collect()).collect();
             let recorded = rec.len() == m && rec.iter().all(|r| r.len() == topk && r.iter().collect::<std::collections::BTreeSet<_>>().len() == topk);
-            if recorded {
-                routings.push((w.rows, "same", vec![rec[0].clone(); m]));
-            }
             // Distinct ids 5k mod E (5 is odd, so k -> 5k is one-to-one mod a power of two, and
             // distinct for any E above 5 x U_max), each row's in descending order.
             let disjoint: Vec<Vec<i32>> = (0..m).map(|row| (0..topk).rev().map(|j| ((5 * (row * topk + j)) % e) as i32).collect()).collect();
+            // "identical": every row is row 0 (its activations, ids and router weights), so U is the
+            // experts per token and every group holds M copies of one row. "same": the same ids,
+            // each row with its own activations and weights.
+            let first = if recorded { rec[0].clone() } else { disjoint[0].clone() };
+            routings.push((w.rows, "identical", vec![first.clone(); m]));
+            if recorded {
+                routings.push((w.rows, "same", vec![first; m]));
+            }
             routings.push((w.rows, "disjoint", disjoint));
             if recorded { routings.push((w.rows, "recorded", rec)); }
         }
@@ -2789,13 +2797,9 @@ impl Ctx<'_> {
             let log = self.rows;
             let row_case = log.case(&[&gu_e, &dn_e], &gu_e, &format!("M {}", w.rows));
             let (m, umax, pairs) = (w.rows as usize, w.u_max as usize, inter / 64);
-            let x = self.rng.bf16(m * h);
-            let dx = s.memcpy_stod(&x)?;
-            let dxs: Vec<CudaSlice<u16>> = (0..m).map(|i| Ok(s.memcpy_stod(&x[i * h..(i + 1) * h])?)).collect::<Result<_>>()?;
+            let x_all = self.rng.bf16(m * h);
             // Router weights: positive, distinct per row and slot.
-            let wts: Vec<f32> = self.rng.bf16(m * topk).iter().map(|&v| bf2f(v).abs() + 0.01).collect();
-            let dwts = s.memcpy_stod(&wts)?;
-            let dwrows: Vec<CudaSlice<f32>> = (0..m).map(|i| Ok(s.memcpy_stod(&wts[i * topk..(i + 1) * topk])?)).collect::<Result<_>>()?;
+            let wts_all: Vec<f32> = self.rng.bf16(m * topk).iter().map(|&v| bf2f(v).abs() + 0.01).collect();
             let (mut pw1, mut pw2) = (s.alloc_zeros::<u8>((w.gu_workspace_bytes as usize).max(4))?, s.alloc_zeros::<u8>((w.dn_workspace_bytes as usize).max(4))?);
             let mut cw1 = s.alloc_zeros::<u32>(words(w.gu_counter_bytes))?;
             let mut cw2 = s.alloc_zeros::<u32>(words(w.dn_counter_bytes))?;
@@ -2818,7 +2822,16 @@ impl Ctx<'_> {
             let mut timing: Vec<String> = vec![];
             let mut last_us = None;
             let mut last_bytes = 0f64;
+            let mut worst = (0f64, String::new());
             for (_, label, ids) in routings.iter().filter(|r| r.0 == w.rows) {
+                // This routing's rows: row 0 repeated for "identical", else each row its own.
+                let (x, wts): (Vec<u16>, Vec<f32>) = if *label == "identical" {
+                    (x_all[..h].repeat(m), wts_all[..topk].repeat(m))
+                } else { (x_all.clone(), wts_all.clone()) };
+                let dx = s.memcpy_stod(&x)?;
+                let dxs: Vec<CudaSlice<u16>> = (0..m).map(|i| Ok(s.memcpy_stod(&x[i * h..(i + 1) * h])?)).collect::<Result<_>>()?;
+                let dwts = s.memcpy_stod(&wts)?;
+                let dwrows: Vec<CudaSlice<f32>> = (0..m).map(|i| Ok(s.memcpy_stod(&wts[i * topk..(i + 1) * topk])?)).collect::<Result<_>>()?;
                 let groups = groups_of(ids);
                 let u = groups[0] as usize;
                 let dgroups = s.memcpy_stod(&groups)?;
@@ -2853,11 +2866,38 @@ impl Ctx<'_> {
                 let rows: Vec<usize> = (0..m).filter(|&i| gact[i * slots * inter..(i + 1) * slots * inter] != want[i].0[..]
                     || gsg[i].to_bits() != want[i].1 || gout[i * h..(i + 1) * h] != want[i].2[..]).collect();
                 if !rows.is_empty() { bad.push(format!("ROWS {rows:?} DIFFER FROM M = 1 ({label}, U {u})")); }
+                // An f64 reference of every row, independent of the M = 1 kernels, staged as the
+                // M = 1 layer check stages it: activations from f64 gate/up sums of the row's x, the
+                // output from f64 down rows of the GPU's activations, and the shared expert's gate.
+                // Routed and shared activations are scored apart (the shared ones are far larger).
+                for i in 0..m {
+                    let xf = to_f64(&x[i * h..(i + 1) * h]);
+                    let local: Vec<u32> = ids[i].iter().map(|v| used.binary_search(v).expect("every routed id has operands") as u32).collect();
+                    let mut gu_ref = o1.reference(&f1, &local, &xf)?;
+                    gu_ref.extend(m1.reference(&xf)?);
+                    let act_ref: Vec<f64> = (0..slots).flat_map(|si| { let g = &gu_ref; (0..inter).map(move |rr| silu(g[si * 2 * inter + rr], g[si * 2 * inter + inter + rr])) }).collect();
+                    let ra = &gact[i * slots * inter..(i + 1) * slots * inter];
+                    let ga = to_f64(ra);
+                    let mut dn_ref = o2.reference(&f2, &local, &ga[..topk * inter])?;
+                    dn_ref.extend(m2.reference(&ga[topk * inter..])?);
+                    let sig = crate::moe::sigmoid(xf.iter().zip(&gate).map(|(a, &b)| a * bf2f(b) as f64).sum());
+                    let rw = &wts[i * topk..(i + 1) * topk];
+                    let out_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| rw[si] as f64 * dn_ref[si * h + hh]).sum::<f64>() + sig * dn_ref[topk * h + hh]).collect();
+                    let (sa, ta) = (to_f32(ra), topk * inter);
+                    let ea = max_err_scaled(&sa[..ta], &act_ref[..ta]).max(max_err_scaled(&sa[ta..], &act_ref[ta..]));
+                    let eo = max_err_scaled(&to_f32(&gout[i * h..(i + 1) * h]), &out_ref);
+                    let es = (gsg[i] as f64 - sig).abs() / sig.abs().max(1e-30);
+                    let ei = ea.max(eo).max(es);
+                    // NaN (a sentinel the kernel never wrote) counts as the worst error.
+                    let ei = if ei.is_nan() { f64::INFINITY } else { ei };
+                    if ei >= TOL { bad.push(format!("ROW {i} OFF THE f64 REFERENCE ({label}, U {u}): act {ea:.1e}, out {eo:.1e}, gate {es:.1e}")); }
+                    if ei > worst.0 || worst.1.is_empty() { worst = (ei, format!("{label} row {i}")); }
+                }
                 let got1 = s.memcpy_dtov(&cw1)?;
                 if got1 != cnt1 { bad.push(format!("GATE/UP COUNTERS WRONG ({label}: idle groups must keep the sentinel, live ones end at 0)")); }
                 if s.memcpy_dtov(&cw2)?.iter().any(|&c| c != 0) { bad.push(format!("DOWN COUNTERS NOT RESET ({label})")); }
                 summary.push(format!("{label} U {u}"));
-                if self.o.bench && *label != "same" {
+                if self.o.bench && *label != "same" && *label != "identical" {
                     // Every timed launch starts with the idle counters at 0, as a decode graph's do.
                     s.memcpy_htod(&vec![0u32; words(w.gu_counter_bytes)], &mut cw1)?;
                     let tw = time_us(&s, 30, |_| layer(&mut act, &mut sg, &mut out, &mut cw1, &mut cw2))?;
@@ -2873,10 +2913,11 @@ impl Ctx<'_> {
             }
             let mut case = format!("M {m}, top {topk} of {e}, U_max {umax}, {}: ", summary.join(", "));
             case += &if bad.is_empty() {
-                "every row's activations, gate and output have the M = 1 bits over sentinels; idle groups touched nothing; counters reset".to_string()
+                format!("every row's activations, gate and output have the M = 1 bits over sentinels and are within the f64 reference (worst {:.1e}, {}); \
+                         idle groups touched nothing; counters reset", worst.0, worst.1)
             } else { bad.join("; ") };
             if !timing.is_empty() { case += &format!("; {}", timing.join("; ")); }
-            let err = if bad.is_empty() { 0.0 } else { f64::INFINITY };
+            let err = if bad.is_empty() { worst.0 } else { f64::INFINITY };
             self.push_case(row_case, case, err, last_us, last_bytes);
         }
         Ok(())
@@ -4381,7 +4422,7 @@ impl Ctx<'_> {
                 // The leak control needs rows that do not depend on each other, so a linear with the
                 // conv never provides it.
                 let class = if wp.mxfp8 { 1 } else if wp.bf12 { 2 } else { 0 };
-                if m >= 4 && conv.is_none() && !controlled[class] {
+                if m >= 4 && conv.is_none() && !controlled[class] && crate::codegen::leak_control_fits(self.p, wp) {
                     controlled[class] = true;
                     let leaky = crate::codegen::leaky_width_module(self.p, wp, 3, 2);
                     let le = Engine::load(&leaky, &self.o.cuda_include).with_context(|| format!("compiling the leaky copy of {entry}"))?;
@@ -4420,7 +4461,12 @@ impl Ctx<'_> {
                 // Task 3.2: the variant with each other staging, held to the same row check and
                 // timed the same way.
                 for (st, sg, se) in staged.iter().filter(|(st, ..)| *st != wp.staging) {
-                    let Some((sk, sf)) = kernel(sg, se, &entry) else { continue };
+                    let Some((sk, sf)) = kernel(sg, se, &entry) else {
+                        if let Some(pk) = sg.kernels.iter().find(|k| k.entry == entry) {
+                            case += &format!("; {} ({} B): above the {} B a block may use, not run", st.label(), pk.dyn_smem, self.p.target.smem_per_block_optin);
+                        }
+                        continue;
+                    };
                     let same = differing(&launch(sf, sk, m, &x[..m * kk])?, &one, &one_st, m).is_empty()
                         && differing(&launch(sf, sk, m, &x[..kk].repeat(m))?, &eq, &eq_st, m).is_empty();
                     ok &= same;

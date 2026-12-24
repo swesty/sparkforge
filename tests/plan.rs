@@ -132,6 +132,16 @@ fn gemv_whose_staged_activations_exceed_smem_is_planned_not_generated() {
     for k in g.kernels.iter().filter(|k| k.status == "generated") {
         assert!(k.dyn_smem <= GB10.smem_per_block_optin, "{k:?}");
     }
+    // At width 2 (262,144 B staged) the variant of the planned M = 1 kernel is listed as planned,
+    // with the M = 1 kernel's arguments and no source, not dropped.
+    let p = plan::build(&spec(wide).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![2] });
+    let g = codegen::generate(&p);
+    let m1 = g.kernels.iter().find(|k| k.entry == "gemv_down_proj").unwrap();
+    let m2 = g.kernels.iter().find(|k| k.entry == "gemv_down_proj_m2").expect("the width-2 variant is in the manifest");
+    assert_eq!((m2.status, m2.dyn_smem), ("planned", 262_144));
+    assert_eq!(m2.args, m1.args);
+    assert!(!g.files[0].1.contains("gemv_down_proj_m2("));
+    assert!(p.notes.iter().any(|n| n.starts_with("gemv_down_proj_m2 stages 262144 B")), "{:#?}", p.notes);
 }
 
 #[test]

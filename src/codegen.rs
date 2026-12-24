@@ -3901,7 +3901,17 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     let mut rows_helpers = false;
     for g in &p.gemv_widths {
         let base = format!("gemv_{}", g.linear);
-        let Some(m1) = kernels.iter().find(|k| k.entry == base && k.status == "generated").map(|k| k.args.clone()) else { continue };
+        let Some(m1k) = kernels.iter().find(|k| k.entry == base) else { continue };
+        if m1k.status != "generated" {
+            // The M = 1 kernel is planned (its staged activation exceeds a block's shared memory, or
+            // its storage has no kernel yet): its width variants are listed as planned with its
+            // arguments, so the manifest still names every planned variant and verify skips them.
+            let (args, grid) = (m1k.args.clone(), g.hc.as_ref().map_or([g.grid, 1, 1], |h| h.grid));
+            kernels.push(KernelEntry { entry: format!("{base}_m{}", g.rows), file: "model.cu".into(), grid, block: g.warps_per_block * 32,
+                dyn_smem: g.smem_bytes, status: "planned", args });
+            continue;
+        }
+        let m1 = m1k.args.clone();
         // A HyperConnection down linear stored in 12 bits has no width kernel yet: its variants are
         // listed as planned, with the 12-bit kernel's arguments, so the gap shows in the manifest
         // and in verify's skipped list rather than the variant going missing (design D2).
@@ -3940,6 +3950,13 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     }
 }
 
+/// Whether width variant `g` can serve as the row check's leak control: its leaky copy stages x
+/// whole ([`leaky_width_module`]), so that staging must fit a block even when the variant itself
+/// reads x directly.
+pub fn leak_control_fits(p: &Plan, g: &crate::plan::GemvPlan) -> bool {
+    Staging::Whole.smem_bytes(g) <= p.target.smem_per_block_optin
+}
+
 /// A standalone module holding only width variant `g` of `p` and the helpers it needs, with
 /// activation row `from`'s first 16-byte chunk copied over row `into`'s after staging: a kernel
 /// whose row `into` reads part of row `from`. `verify` runs it as the negative control of the
@@ -3950,6 +3967,7 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
 /// through L1 and L2: the control tests the row check, and a staged row is where the copy can go.
 pub fn leaky_width_module(p: &Plan, g: &crate::plan::GemvPlan, from: u32, into: u32) -> Generated {
     assert!(from < g.rows && into < g.rows && from != into, "rows {from} and {into} of width {}", g.rows);
+    assert!(leak_control_fits(p, g), "the leaky copy of gemv_{}_m{} stages more than a block may use", g.linear, g.rows);
     let entry = format!("gemv_{}_m{}", g.linear, g.rows);
     let mut src = fill(PRELUDE, &[("MODEL", p.model.arch.clone()), ("ARCH", p.target.arch.into())]);
     if g.mxfp8 { src += MX8_HELPERS; src += MX8_ROWS_HELPERS; }
@@ -4014,8 +4032,12 @@ pub fn staged_width_module(p: &Plan, g: &Generated, staging: Staging) -> Generat
         let entry = format!("gemv_{}_m{}", w.linear, w.rows);
         let Some(k) = g.kernels.iter().find(|k| k.entry == entry && k.status == "generated") else { continue };
         let conv = p.gdn.as_ref().filter(|_| w.mxfp8 && k.args == GDN_IN_PROJ_ARGS);
-        src += &staged_width_source(&entry, w, conv, staging);
-        kernels.push(KernelEntry { dyn_smem: staging.smem_bytes(w), ..k.clone() });
+        let smem = staging.smem_bytes(w);
+        // A staging the block cannot hold (whole staging of a variant planned to read x directly)
+        // is listed as planned with no source: verify reports it as not run.
+        let fits = smem <= p.target.smem_per_block_optin;
+        if fits { src += &staged_width_source(&entry, w, conv, staging); }
+        kernels.push(KernelEntry { dyn_smem: smem, status: if fits { "generated" } else { "planned" }, ..k.clone() });
     }
     Generated { arch: p.target.arch.into(), cache_key: format!("staged-{staging:?}"), files: vec![("model.cu".into(), src)], kernels, pdl: vec![] }
 }
@@ -4140,10 +4162,13 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
     }
   }
   // The distinct experts in ascending id: a flag per expert, a count per 32 experts by ballot, an
-  // exclusive scan of the counts, then each flagged expert's group index.
+  // exclusive scan of the counts, then each flagged expert's group index. Rows that pick the same
+  // expert set its flag atomically, and only the expert's own scan thread publishes its id, so no
+  // two threads store to one address in a phase.
   for (int e = tid; e < E; e += THREADS) gidx[e] = 0;
+  for (int i = tid; i < UMAX * (1 + M); i += THREADS) groups[1 + i] = -1;
   __syncthreads();
-  for (int i = tid; i < M * TOPK; i += THREADS) gidx[sel[i / TOPK][i % TOPK]] = 1;
+  for (int i = tid; i < M * TOPK; i += THREADS) atomicOr(&gidx[sel[i / TOPK][i % TOPK]], 1);
   __syncthreads();
   for (int g = warp; g < G; g += WARPS) {
     const int e = g * 32 + lane;
@@ -4161,13 +4186,16 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
     const int e = g * 32 + lane;
     const bool f = e < E && gidx[e] != 0;
     const unsigned b = __ballot_sync(0xffffffffu, f);
-    if (f) gidx[e] = gcnt[g] + __popc(b & ((1u << lane) - 1u));
+    if (f) {
+      const int u = gcnt[g] + __popc(b & ((1u << lane) - 1u));
+      gidx[e] = u;
+      groups[1 + u * (1 + M)] = e;
+    }
   }
-  for (int i = tid; i < UMAX * (1 + M); i += THREADS) groups[1 + i] = -1;
   __syncthreads();
+  // Row m picks an expert at most once, so each (group, row) slot has one writer.
   for (int i = tid; i < M * TOPK; i += THREADS) {
-    const int m = i / TOPK, s = i % TOPK, e = sel[m][s], u = gidx[e];
-    groups[1 + u * (1 + M)] = e;
+    const int m = i / TOPK, s = i % TOPK, u = gidx[sel[m][s]];
     groups[1 + u * (1 + M) + 1 + m] = s;
   }
 }

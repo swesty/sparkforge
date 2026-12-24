@@ -123,7 +123,8 @@ a percentage of its M = 1 kernel in the same run; the targets are 95% at M = 5 a
 - **A verify step estimate** (the sum of isolated times of the 13 widened kernel classes, MoE at the recorded U;
   attention, the GDN recurrence and the norms left out): 52.15 ms at width 5 against 157.36 ms for five single-token
   steps of the same kernels (3.02×), and 77.64 ms at width 8 against 251.77 ms (3.24×). It is an upper bound on the
-  gain, not a measured step.
+  gain, not a measured step. These figures count the shared expert twice (its `_m<M>` GEMVs on top of the MixedFused
+  layer that already computes it); the corrected merged-tree figures are below.
 
 **Measured on the merged tree (2026-12-24, spark-5, CUDA 13.0.88, driver 580.178.04, sparkforge `850c42e`, `verify
 --bench --verify-rows 2,3,4,5,6,7,8`; probes:runs/2026-12-24-SHA-979-widths-merged-checkpoint and
@@ -155,9 +156,12 @@ kernel rows pass under checkpoint storage; under `auto` 121 pass and the 14 HC d
   RMSNorm behind two `__syncthreads`, so only the weight read is shared across tokens: about 6.6 MB of extra L2 reads
   and one barrier round per token. Computing the combine and norm once per token, outside the 324 row CTAs, is the
   obvious fix; it belongs with the 12-bit HC down width kernel (SHA-1322).
-- **Verify step estimates** (same method as above): checkpoint 51.29 ms at width 5 against 157.49 ms for five
-  single-token steps (3.07×), 75.40 ms at width 8 against 251.98 ms (3.34×). Under `auto` the estimate leaves out the
-  planned HC down variants (11 classes instead of 13), so its 44.29 / 65.98 ms are not comparable.
+- **Verify step estimates** (same method as above, with the shared expert counted once: the MixedFused layer computes
+  it, so `shared_gate_up` / `shared_down` leave both sides of the sum at a mixed width; recomputed from the runs' own
+  rows, since the run printed 51.29 / 75.40 ms with them in): checkpoint 49.60 ms at width 5 against 151.44 ms for
+  five single-token steps (3.05×), 72.96 ms at width 8 against 242.30 ms (3.32×), over 11 kernel classes. Under
+  `auto` the estimate also leaves out the planned HC down variants (9 classes), so its 42.54 / 63.52 ms are not
+  comparable.
 
 **Stale rows (checked 2026-12-18).** Two commits since the numbers above changed the MoE kernels, so the
 `moe_mixed_gate_up` / `moe_mixed_down` and `moe_router` rows describe older code: SHA-995 (PR #126) made

@@ -285,7 +285,8 @@ pub fn token_estimate_us(p: &Plan, rows: &[Row]) -> Option<f64> {
 /// router and the width F9 layer (timed at the recorded routes' U), against the same kernels at
 /// M = 1 run for M single-token steps (the `moe layer` row for the MoE: router and F9 layer,
 /// PDL-chained). Kernels without width variants (attention, the GDN recurrence, norms, gathers)
-/// are in neither sum.
+/// are in neither sum. The width F9 layer computes the shared expert, as the `moe layer` row does,
+/// so with it the standalone shared-expert GEMVs ([`MIXED_LAYER_SHARED`]) are in neither sum either.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WidthStep {
     pub rows: u32,
@@ -299,6 +300,9 @@ pub struct WidthStep {
 
 /// A `WidthStep` per verify width of `p` whose kernels are all timed in `rows`; a width with an
 /// untimed kernel (or none) is left out.
+/// The shared expert's GEMVs, which the mixed MoE layer computes inside its own kernels.
+pub const MIXED_LAYER_SHARED: [&str; 2] = ["shared_gate_up", "shared_down"];
+
 pub fn width_step_estimates(p: &Plan, rows: &[Row]) -> Vec<WidthStep> {
     let t: HashMap<&str, f64> = rows.iter().filter_map(|r| Some((r.kernel.as_str(), r.us?))).collect();
     let present = |k: &str| rows.iter().any(|r| r.kernel == k);
@@ -314,7 +318,8 @@ pub fn width_step_estimates(p: &Plan, rows: &[Row]) -> Vec<WidthStep> {
     let mut out = vec![];
     'width: for &m in &p.verify_rows {
         let (mut width_us, mut m1_us, mut kernels) = (0.0, 0.0, 0);
-        for g in p.gemv_widths.iter().filter(|g| g.rows == m) {
+        let mixed = p.moe_mixed_widths.iter().any(|w| w.rows == m);
+        for g in p.gemv_widths.iter().filter(|g| g.rows == m && !(mixed && MIXED_LAYER_SHARED.contains(&g.linear.as_str()))) {
             let (base, entry) = (format!("gemv_{}", g.linear), format!("gemv_{}_m{m}", g.linear));
             // A variant `verify` has no row for was not generated (its class has its own kernel).
             if !present(&entry) { continue; }
