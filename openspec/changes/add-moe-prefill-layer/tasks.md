@@ -7,7 +7,7 @@ sparkforge-probes `SHA-777-moe-prefill-layer/` first.
 
 ## 1. Checkpoint facts
 
-- [ ] 1.1 Write `shared_scales.py` in sparkforge-probes `SHA-777-moe-prefill-layer/`. On the CPU, it reads every
+- [x] 1.1 Write `shared_scales.py` in sparkforge-probes `SHA-777-moe-prefill-layer/`. On the CPU, it reads every
   shared-expert `weight_scale` byte (gate, up, down) of the 48 layers of snapshot `6909a5bed089` and every
   `mlp.gate.weight` and `mlp.shared_expert_gate.weight` dtype and shape, then prints the scale-byte histogram's minimum
   and maximum per matrix. Verify: the script runs on spark-5 without the GPU, its output shows every byte in 10..=246
@@ -15,7 +15,7 @@ sparkforge-probes `SHA-777-moe-prefill-layer/` first.
 
 ## 2. Plan
 
-- [ ] 2.1 Add `plan_moe_prefill_layer` to `src/plan.rs`:
+- [x] 2.1 Add `plan_moe_prefill_layer` to `src/plan.rs`:
   - three BF16 tiles from `plan_gemm` at M = T;
   - the route block of 32 tokens and the block count;
   - every scratch size;
@@ -23,7 +23,7 @@ sparkforge-probes `SHA-777-moe-prefill-layer/` first.
 
   Verify: one `cargo test` per kernel-planning scenario passes (Flash Next at 16K tiles and scratch, router in MXFP8,
   512 blocks, no `gemm_shared_gate_up` generated).
-- [ ] 2.2 Show the MoE-layer prefill plan in `sparkforge plan` output. Verify: the output for
+- [x] 2.2 Show the MoE-layer prefill plan in `sparkforge plan` output. Verify: the output for
   `configs/qwen3.8-flash-next-nvfp4.json --prefill-tokens 16384` names the three tiles and the scratch total, and the
   plan-output test is updated.
 

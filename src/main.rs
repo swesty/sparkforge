@@ -694,6 +694,17 @@ fn print_moe_prefill(p: &plan::Plan) {
         2 * g.inter, g.hidden, g.bm, g.bn, g.bk, g.gate_up_stages, g.warps, g.gate_up_smem, g.max_tiles);
     println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6}  M-tiles <= {}  N group G={} ({} of {} N-tiles)", "gemm_moe_down_fp4",
         g.hidden, g.inter, g.bm, g.bn, g.bk, g.down_stages, g.warps, g.down_smem, g.max_tiles, g.down_group, g.down_group, g.hidden / g.bn);
+    let Some(l) = &p.moe_layer_prefill else { return };
+    let s = &l.scratch;
+    println!("\nMoE layer at prefill (router, top-k, device route table, shared expert on its BF16 copy; scratch {} B for {} tokens):", s.total(), l.tokens);
+    for (t, out) in [(&l.router, "f32 logits"), (&l.shared_gate_up, "bf16"), (&l.shared_down, "bf16")] {
+        println!("  {:<24} M={:<5} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6} L2 group {}  {out}", format!("gemm_{}", t.linear),
+            t.m, t.n, t.k, t.bm, t.bn, t.bk, t.stages, t.warps, t.smem_bytes, t.group_n);
+    }
+    println!("  routing: {} blocks of {} tokens, {} per-block expert counts, route table for <= {} M-tiles", l.route_blocks, l.route_block,
+        u64::from(l.route_blocks) * u64::from(l.experts), l.max_tiles);
+    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gate·up {} act {} out {}", s.logits, s.ids, s.weights, s.counts,
+        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gate_up, s.shared_act, s.shared_out);
 }
 
 fn print_plan(p: &plan::Plan) {
