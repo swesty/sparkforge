@@ -125,3 +125,226 @@ fn sparkforge_plan_prints_the_layer_tiles_and_scratch_at_16k() {
     assert!(head.contains(&format!("scratch {} B for 16384 tokens", p.scratch.total())), "{head}");
     assert!(line("routing:").contains("512 blocks of 32 tokens, 262144 per-block expert counts, route table for <= 1792 M-tiles"));
 }
+
+// ---- 3.1: the GEMM output type and the layer's three GEMMs ----
+
+use sparkforge::codegen::{self, GemmOut, MOE_LAYER_PREFILL_KERNELS};
+
+fn model_cu(g: &codegen::Generated) -> &str {
+    &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1
+}
+
+#[test]
+fn the_dense_models_source_and_cache_key_are_unchanged() {
+    // `bf12_storage` pins Llama's key from before this change; Qwen3-30B-A3B (dense attention, MoE)
+    // is pinned here at its value before the GEMM template gained an output type.
+    for (config, key) in [("configs/llama-3.1-8b.json", "372eee9e207d8b39"), ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be")] {
+        let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
+        let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+        assert!(p.moe_layer_prefill.is_none(), "{config}");
+        let g = codegen::generate(&p);
+        assert_eq!(g.cache_key, key, "{config}");
+        let src = model_cu(&g);
+        assert!(!src.contains("@C_T@") && !src.contains("@PACK2@") && !src.contains("float2*>(C"), "{config}: every GEMM stores BF16");
+        for t in &p.gemm {
+            assert!(src.contains(&codegen::gemm_source(t, GemmOut::Bf16)), "{config}: gemm_{} is the BF16 form", t.linear);
+        }
+    }
+}
+
+#[test]
+fn flash_next_generates_the_three_layer_gemms_with_the_plans_launch() {
+    let p = plan_at(&raw(), 16_384, &GB10);
+    let l = p.moe_layer_prefill.as_ref().unwrap();
+    let g = codegen::generate(&p);
+    let src = model_cu(&g);
+    for k in MOE_LAYER_PREFILL_KERNELS {
+        let e = g.kernels.iter().find(|e| e.entry == k).unwrap_or_else(|| panic!("{k} not in the manifest"));
+        assert_eq!(e.status, "generated", "{k}");
+        assert!(codegen::kernel_body(src, k).is_some(), "{k} has a body in model.cu");
+    }
+    for t in [&l.router, &l.shared_gate_up, &l.shared_down] {
+        let name = format!("gemm_{}", t.linear);
+        let e = g.kernels.iter().find(|e| e.entry == name).unwrap();
+        // One block per BM x BN tile of the planned T, the tile's warps and shared memory.
+        assert_eq!((e.grid, e.block, e.dyn_smem), ([16_384u32.div_ceil(t.bm) * t.n / t.bn, 1, 1], t.warps * 32, t.smem_bytes), "{name}");
+        assert_eq!(e.args, ["A", "W", "C", "M"], "{name}");
+    }
+    // The router stores f32 pairs; the shared GEMMs BF16 pairs.
+    let body = |k: &str| codegen::kernel_body(src, k).unwrap();
+    assert!(src.contains("gemm_moe_router(const bf16* __restrict__ A, const bf16* __restrict__ W, float* __restrict__ C, int M)"));
+    assert!(body("gemm_moe_router").contains("*reinterpret_cast<float2*>(C + (size_t)r * N + c) = make_float2(acc[i][j][0], acc[i][j][1]);"));
+    for k in ["gemm_moe_shared_gate_up", "gemm_moe_shared_down"] {
+        assert!(src.contains(&format!("{k}(const bf16* __restrict__ A, const bf16* __restrict__ W, bf16* __restrict__ C, int M)")), "{k}");
+        assert!(body(k).contains("__floats2bfloat162_rn(acc[i][j][0], acc[i][j][1])"), "{k}");
+    }
+    assert!(src.contains("constexpr int N = 512, K = 2560, BM = 128, BN = 256, BK = 32, STAGES = 3"), "the router's shapes are the plan's");
+}
+
+// ---- 3.3: the device route-table build's host check ----
+
+use sparkforge::moe_prefill::{check_layer, check_table_build, layer_needs, needs, Bound, Combine, GroupedLayer, LAYER_ARGS, ROUTE_ARGS};
+use sparkforge::plan::MoePrefillPlan;
+
+#[test]
+fn a_route_table_build_refuses_short_buffers_naming_both_lengths() {
+    let l = layer_plan(16_384);
+    let (n, c) = (163_840, 512 * 512);
+    check_table_build(&l, 16_384, n, n, c).unwrap();
+    check_table_build(&l, 1, 10, 10, 512).unwrap();
+    let e = |t, i, w, k| format!("{:#}", check_table_build(&l, t, i, w, k).unwrap_err());
+    assert_eq!(e(16_384, n - 1, n, c), "the ids buffer holds 163839 entries; 16384 tokens of 10 need 163840");
+    assert_eq!(e(16_384, n, n - 1, c), "the weights buffer holds 163839 entries; 16384 tokens of 10 need 163840");
+    assert_eq!(e(16_384, n, n, c - 1), "the counts buffer holds 262143 entries; 512 blocks of 512 experts need 262144");
+    assert_eq!(e(0, n, n, c), "a route-table build needs at least one token");
+    assert_eq!(e(16_385, 2 * n, 2 * n, 2 * c), "a 16385-token route-table build is over the 16384-token plan");
+}
+
+// ---- 4.1: the layer call's host check ----
+
+const EXPERTS: &str = "layers.7.mlp.experts";
+
+/// One of a layer's six expert buffers: its size, its address and what reading it back returns.
+struct Fake {
+    bytes: usize,
+    addr: u64,
+    data: Option<Vec<u8>>,
+}
+
+/// The grouped plan's six expert buffers at their sizes, 256-byte aligned, with normal scale bytes
+/// and unit f32 scales.
+fn fakes(g: &MoePrefillPlan) -> Vec<Fake> {
+    let n = needs(g, 1, Combine::Atomic);
+    LAYER_ARGS.iter().enumerate().map(|(i, arg)| {
+        let bytes = n.iter().find(|n| n.arg == *arg).unwrap().bytes;
+        let data = matches!(*arg, "weight_scale_2" | "input_scale").then(|| 1f32.to_le_bytes().repeat(bytes / 4));
+        Fake { bytes, addr: 0x7e00_0000_0000 + (i as u64) * (1 << 36), data }
+    }).collect()
+}
+
+fn experts<'a>(g: &MoePrefillPlan, f: &'a [Fake]) -> GroupedLayer<'a, Fake> {
+    GroupedLayer::check(g, EXPERTS, std::array::from_fn(|i| &f[i]), |b| (b.bytes, b.addr), |b| Ok(b.data.clone().unwrap_or_else(|| vec![0x78; b.bytes])))
+        .unwrap()
+}
+
+/// Every buffer a layer call of `tokens` tokens binds besides the experts' and the route table it
+/// builds, at its size, 256-byte aligned.
+fn bind_layer(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, tokens: u32) -> Vec<Bound> {
+    let grouped = needs(g, tokens, Combine::Atomic).into_iter().filter(|n| !LAYER_ARGS.contains(&n.arg) && !ROUTE_ARGS.contains(&n.arg));
+    let mut out: Vec<Bound> = vec![];
+    for (i, n) in grouped.chain(layer_needs(l, tokens)).enumerate() {
+        if !out.iter().any(|b| b.arg == n.arg) {
+            out.push(Bound { arg: n.arg, bytes: n.bytes, addr: 0x7f00_0000_0000 + (i as u64) * (1 << 36) });
+        }
+    }
+    out
+}
+
+fn plans(tokens: u32) -> (MoeLayerPrefillPlan, MoePrefillPlan) {
+    let p = plan_at(&raw(), tokens, &GB10);
+    (p.moe_layer_prefill.unwrap(), p.moe_prefill.unwrap())
+}
+
+#[test]
+fn a_layer_call_at_the_plans_tokens_and_below_passes() {
+    let (l, g) = plans(16_384);
+    let f = fakes(&g);
+    let x = experts(&g, &f);
+    for t in [1, 31, 4096, 16_384] {
+        check_layer(&l, &g, &x, t, Combine::Atomic, &bind_layer(&l, &g, t)).unwrap_or_else(|e| panic!("{t} tokens: {e:#}"));
+    }
+}
+
+#[test]
+fn a_layer_call_refuses_a_chunk_over_the_plan_and_zero_tokens() {
+    let (l, g) = plans(16_384);
+    let f = fakes(&g);
+    let x = experts(&g, &f);
+    let b = bind_layer(&l, &g, 16_384);
+    let e = |t| format!("{:#}", check_layer(&l, &g, &x, t, Combine::Atomic, &b).unwrap_err());
+    assert_eq!(e(16_385), format!("{EXPERTS}: a 16385-token chunk is over the 16384-token MoE-layer plan"));
+    assert_eq!(e(0), format!("{EXPERTS}: a layer call needs at least one token"));
+}
+
+#[test]
+fn a_layer_call_refuses_logits_one_float_short() {
+    let (l, g) = plans(16_384);
+    let f = fakes(&g);
+    let x = experts(&g, &f);
+    let mut b = bind_layer(&l, &g, 16_384);
+    let logits = b.iter_mut().find(|b| b.arg == "logits").unwrap();
+    assert_eq!(logits.bytes, 16_384 * 512 * 4);
+    logits.bytes -= 4;
+    let e = format!("{:#}", check_layer(&l, &g, &x, 16_384, Combine::Atomic, &b).unwrap_err());
+    assert!(e.starts_with(&format!("{EXPERTS}: ")) && e.contains("logits") && e.contains(&(16_384 * 512 * 4 - 4).to_string()), "{e}");
+    // Without it at all, the refusal names the missing buffer.
+    b.retain(|b| b.arg != "logits");
+    assert_eq!(format!("{:#}", check_layer(&l, &g, &x, 16_384, Combine::Atomic, &b).unwrap_err()), format!("{EXPERTS}: no logits buffer is bound"));
+}
+
+#[test]
+fn a_layer_call_refuses_experts_checked_for_another_shape() {
+    let (l, g) = plans(16_384);
+    let mut v = raw();
+    v["text_config"]["moe_intermediate_size"] = json!(512);
+    let other = plan_at(&v, 16_384, &GB10).moe_prefill.unwrap();
+    assert_eq!(other.inter, 512);
+    let f = fakes(&other);
+    let x = experts(&other, &f);
+    let e = format!("{:#}", check_layer(&l, &g, &x, 16_384, Combine::Atomic, &bind_layer(&l, &g, 16_384)).unwrap_err());
+    assert_eq!(e, format!("{EXPERTS}: the experts were checked for 512 experts of 2560 x 512, but the plan is 512 experts of 2560 x 640"));
+}
+
+// ---- 3.4: the shared expert's BF16 copy, on the host ----
+
+use sparkforge::shared_bf16::{self, bf16_bits, check_scales, dequant, edge_matrix, finite_codes};
+
+#[test]
+fn scale_bytes_10_through_246_are_accepted_and_9_and_247_refused() {
+    for ok in [10u8, 11, 127, 245, 246] {
+        check_scales("layer 0: shared down", &[ok; 40], 640).unwrap();
+    }
+    for bad in [0u8, 9, 247, 255] {
+        let mut s = vec![127u8; 2 * 20];
+        s[20 + 3] = bad; // row 1, block 3 of a K = 640 matrix
+        assert_eq!(format!("{:#}", check_scales("layer 5: shared down", &s, 640).unwrap_err()),
+            format!("layer 5: shared down: the scale byte of row 1, block 3 is {bad}, outside 10..=246, where the BF16 copy of every E4M3 value is exact"));
+    }
+}
+
+#[test]
+fn every_finite_code_at_the_edge_scales_is_a_bf16_value_equal_to_the_f64_product() {
+    assert_eq!(finite_codes().len(), 254);
+    for s in [10u8, 127, 246] {
+        for c in finite_codes() {
+            let b = bf16_bits(c, s);
+            let v = f32::from_bits(u32::from(b) << 16) as f64;
+            let want = sparkforge::mx8::e4m3(c) * sparkforge::mx8::ue8m0(s);
+            assert_eq!(v.to_bits(), want.to_bits(), "code {c:#04x} at scale {s}");
+            assert!(v == 0.0 || v.abs() >= f32::MIN_POSITIVE as f64, "code {c:#04x} at scale {s} is subnormal");
+        }
+    }
+    // The largest: 448 x 2^119 = 1.75 x 2^127, BF16 exponent 254, mantissa 0b1100000.
+    assert_eq!(bf16_bits(0x7e, 246), (254 << 7) | 0x60);
+    assert_eq!(f32::from_bits(u32::from(bf16_bits(0x7e, 246)) << 16), 448.0 * 2f32.powi(119));
+    // The smallest: 2^-9 x 2^-117 = 2^-126, BF16's smallest normal; -0 keeps its sign.
+    assert_eq!(bf16_bits(0x01, 10), 1 << 7);
+    assert_eq!(bf16_bits(0x80, 127), 0x8000);
+    // An E4M3 NaN stays a NaN with its sign.
+    assert_eq!((bf16_bits(0x7f, 127), bf16_bits(0xff, 127)), (0x7fc0, 0xffc0));
+}
+
+#[test]
+fn the_edge_matrix_dequantizes_block_by_block() {
+    let (w, s) = edge_matrix(3, 64, &[10, 127, 246]);
+    assert_eq!(s, [10, 127, 246, 10, 127, 246]);
+    let d = dequant(&w, &s, 64);
+    for (i, (&c, &b)) in w.iter().zip(&d).enumerate() {
+        assert_eq!(b, bf16_bits(c, s[i / 32]), "value {i}");
+    }
+}
+
+#[test]
+fn the_48_layer_flash_next_copy_is_471859200_bytes() {
+    assert_eq!(shared_bf16::copy_bytes(48, 2560, 640), 471_859_200);
+}

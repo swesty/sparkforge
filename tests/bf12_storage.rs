@@ -47,7 +47,7 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "0064feb24a36d28d", "eb36d58ed25e6e9c"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "effcc313be0a05c0", "eb36d58ed25e6e9c"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();

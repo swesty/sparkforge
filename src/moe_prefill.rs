@@ -4,7 +4,7 @@
 //!
 //! The route table is the contract with SHA-777, which builds the same table on the device: the
 //! kernels read routing from nothing else.
-use crate::plan::MoePrefillPlan;
+use crate::plan::{MoeLayerPrefillPlan, MoePrefillPlan};
 use anyhow::{bail, ensure, Context, Result};
 
 /// A chunk's routing, sorted by expert (kernel-codegen "A route table is the grouped kernels' only
@@ -381,6 +381,74 @@ pub fn check_launch<B>(p: &MoePrefillPlan, l: &GroupedLayer<B>, tokens: u32, rou
     Ok(())
 }
 
+// ---- The whole MoE layer at prefill (OpenSpec change `add-moe-prefill-layer`): the checks of a
+// device route-table build and of a layer call, on the host. ----
+
+/// Fails before any launch unless a device route-table build of `tokens` tokens can run under the
+/// layer plan `l` (kernel-codegen "A device-built route table comes only from checked ids"): at
+/// least one token and no more than the plan's T; ids and weights buffers of at least T k entries
+/// and a counts buffer of at least the blocks' counts (`ids`, `weights` and `counts` are their
+/// lengths in entries). Each refusal names both lengths.
+pub fn check_table_build(l: &MoeLayerPrefillPlan, tokens: u32, ids: usize, weights: usize, counts: usize) -> Result<()> {
+    ensure!(tokens > 0, "a route-table build needs at least one token");
+    ensure!(tokens <= l.tokens, "a {tokens}-token route-table build is over the {}-token plan", l.tokens);
+    let n = tokens as usize * l.topk as usize;
+    ensure!(ids >= n, "the ids buffer holds {ids} entries; {tokens} tokens of {} need {n}", l.topk);
+    ensure!(weights >= n, "the weights buffer holds {weights} entries; {tokens} tokens of {} need {n}", l.topk);
+    let c = tokens.div_ceil(l.route_block) as usize * l.experts as usize;
+    ensure!(counts >= c, "the counts buffer holds {counts} entries; {} blocks of {} experts need {c}", tokens.div_ceil(l.route_block), l.experts);
+    Ok(())
+}
+
+/// The scratch buffers a layer call of `tokens` tokens binds besides the grouped stage's
+/// ([`needs`]), with what each must hold: the layer plan's sizes for `tokens`
+/// (kernel-planning "The MoE-layer prefill plan sizes the layer's scratch").
+pub fn layer_needs(l: &MoeLayerPrefillPlan, tokens: u32) -> Vec<Need> {
+    let s = crate::plan::MoeLayerScratch::for_tokens(tokens, l.experts, l.topk, l.hidden, l.shared_inter, 0, tokens.div_ceil(l.route_block));
+    let n = |arg, bytes: u64, align| Need { arg, bytes: bytes as usize, exact: false, align };
+    vec![
+        n("logits", s.logits, 8), n("ids", s.ids, 4), n("weights", s.weights, 4), n("counts", s.counts, 4),
+        n("shared_gate_up", s.shared_gate_up, 16), n("shared_act", s.shared_act, 16), n("shared_out", s.shared_out, 16),
+    ]
+}
+
+/// The route-table buffers a layer call builds itself, at the plan's size, before the grouped stage.
+pub const ROUTE_ARGS: [&str; 5] = ["row_token", "row_weight", "slot_row", "tiles", "tile_count"];
+
+/// What a layer call checks before its first launch (kernel-codegen "The MoE prefill layer launches
+/// through one checked call"), on the host. It fails, naming the layer, when:
+/// - `tokens` is zero or over the layer plan's T, or the grouped plan is not the layer plan's;
+/// - `experts` was checked for another expert count or width than the grouped plan's, or the
+///   chunk's M-tiles are over CUDA's grid height;
+/// - a buffer the grouped stage binds ([`needs`], less the route table the call builds) or a
+///   scratch buffer of [`layer_needs`] is missing, short for `tokens`, or misaligned. The six expert
+///   buffers are `experts`' own; `bound` gives the rest.
+pub fn check_layer<B>(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, experts: &GroupedLayer<B>, tokens: u32, mode: Combine, bound: &[Bound]) -> Result<()> {
+    let layer = experts.name();
+    ensure!(tokens > 0, "{layer}: a layer call needs at least one token");
+    ensure!(tokens <= l.tokens, "{layer}: a {tokens}-token chunk is over the {}-token MoE-layer plan", l.tokens);
+    ensure!((g.tokens, g.experts, g.topk, g.hidden) == (l.tokens, l.experts, l.topk, l.hidden),
+        "{layer}: the grouped plan ({} tokens, {} experts, k = {}, hidden {}) is not the layer plan's ({} tokens, {} experts, k = {}, hidden {})",
+        g.tokens, g.experts, g.topk, g.hidden, l.tokens, l.experts, l.topk, l.hidden);
+    ensure!(experts.dims == (g.experts, g.hidden, g.inter), "{layer}: the experts were checked for {} experts of {} x {}, but the plan is {} experts of {} x {}",
+        experts.dims.0, experts.dims.1, experts.dims.2, g.experts, g.hidden, g.inter);
+    let tiles = max_tiles(tokens, g.topk, g.experts, g.bm);
+    ensure!(tiles <= u64::from(crate::plan::CUDA_MAX_GRID_Y), "{layer}: {tiles} M-tiles are over CUDA's grid height of {}", crate::plan::CUDA_MAX_GRID_Y);
+    for need in needs(g, tokens, mode).into_iter().filter(|n| !ROUTE_ARGS.contains(&n.arg)).chain(layer_needs(l, tokens)) {
+        let b = experts.bound.iter().chain(bound).find(|b| b.arg == need.arg).ok_or_else(|| anyhow::anyhow!("{layer}: no {} buffer is bound", need.arg))?;
+        check_bound(layer, &need, b, tokens)?;
+    }
+    Ok(())
+}
+
+/// Fails unless `src`, the source an engine compiled, holds the MoE-layer prefill kernels generated
+/// for `l` with route M-tiles of `bm` rows: two plans share kernel names but not their shapes.
+pub fn check_layer_compiled(src: &str, l: &MoeLayerPrefillPlan, bm: u32) -> Result<()> {
+    let core = crate::codegen::moe_layer_prefill_source(l, bm, true);
+    ensure!(src.contains(&core), "the engine's MoE-layer prefill kernels were not generated for this plan ({} tokens, BM = {bm}): build the engine from the plan it launches with", l.tokens);
+    Ok(())
+}
+
 /// The case of each grouped prefill row `verify` reports as skipped without route files.
 pub const SKIP_NO_ROUTES: &str = "skipped: needs --moe-routes <dir>";
 
@@ -617,12 +685,12 @@ impl RouteTable {
 }
 
 #[cfg(feature = "cuda")]
-pub use device::{launch, Activations, DeviceRoutes, Grouped, LayerExperts};
+pub use device::{launch, layer, Activations, CheckedIds, DeviceRoutes, Grouped, LayerExperts, LayerWeights, MoePrefillScratch};
 
 #[cfg(feature = "cuda")]
 mod device {
-    use super::{check_compiled, check_launch, max_tiles, Bound, Combine, GroupedLayer, RouteShape, RouteTable};
-    use crate::plan::MoePrefillPlan;
+    use super::{check_compiled, check_launch, check_layer, check_layer_compiled, check_table_build, max_tiles, Bound, Combine, GroupedLayer, RouteShape, RouteTable};
+    use crate::plan::{MoeLayerPrefillPlan, MoePrefillPlan};
     use crate::runtime::Engine;
     use anyhow::{Context, Result};
     use cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT;
@@ -681,6 +749,136 @@ mod device {
                 tiles: stream.memcpy_stod(&t.tile_words(cap)?)?,
                 tile_count: stream.memcpy_stod(&[u32::try_from(t.tiles.len())?])?,
             })
+        }
+    }
+
+    impl DeviceRoutes {
+        /// Builds a chunk's route table on the device (design.md D3) from `ids`, the only source a
+        /// device-built table takes: the prefill top-k's output in this layer call, or host routes
+        /// that passed [`RouteTable::build`]. Its buffers are sized for the plan's T, so
+        /// [`DeviceRoutes::rebuild`] can reuse them for any chunk up to T. `counts` is the per-block
+        /// count scratch (`[blocks][E]` u32). Nothing is launched unless every check passes.
+        pub fn build(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, ids: &CheckedIds, counts: &mut CudaSlice<u32>) -> Result<Self> {
+            let s = e.stream();
+            let rows = l.tokens as usize * l.topk as usize;
+            let cap = usize::try_from(max_tiles(l.tokens, l.topk, l.experts, g.bm))?;
+            let mut r = Self {
+                shape: RouteShape { tokens: 0, k: l.topk, bm: g.bm, experts: l.experts },
+                row_token: s.alloc_zeros(rows)?, row_weight: s.alloc_zeros(rows)?, slot_row: s.alloc_zeros(rows)?,
+                tiles: s.alloc_zeros(cap * 4)?, tile_count: s.alloc_zeros(1)?,
+            };
+            r.rebuild(e, l, g, ids, counts)?;
+            Ok(r)
+        }
+
+        /// [`DeviceRoutes::build`] into this table's buffers: `moe_route_count`, `moe_route_scan`,
+        /// then `moe_route_scatter`. The table is for `ids`' tokens afterwards.
+        pub fn rebuild(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, ids: &CheckedIds, counts: &mut CudaSlice<u32>) -> Result<()> {
+            check_layer_compiled(e.source(), l, g.bm)?;
+            anyhow::ensure!((ids.k, ids.experts) == (l.topk, l.experts), "the ids are for k = {} of {} experts; the layer plan is k = {} of {}", ids.k, ids.experts, l.topk, l.experts);
+            anyhow::ensure!((g.tokens, g.topk, g.experts) == (l.tokens, l.topk, l.experts), "the grouped plan is not the layer plan's");
+            let tokens = ids.tokens;
+            check_table_build(l, tokens, ids.ids.len(), ids.weights.len(), counts.len())?;
+            let rows = tokens as usize * l.topk as usize;
+            let cap = max_tiles(tokens, l.topk, l.experts, g.bm) as usize;
+            anyhow::ensure!(self.row_token.len() >= rows && self.row_weight.len() >= rows && self.slot_row.len() >= rows && self.tiles.len() >= cap * 4,
+                "the route table's buffers hold {} rows and {} M-tiles; {tokens} tokens need {rows} and {cap}", self.row_token.len(), self.tiles.len() / 4);
+            for k in ["moe_route_count", "moe_route_scan", "moe_route_scatter"] {
+                e.func(k).with_context(|| format!("{k} is not loaded: the engine was built without a MoE-layer prefill plan"))?;
+            }
+            let (s, t) = (e.stream(), i32::try_from(tokens)?);
+            let (blocks, ethreads) = (tokens.div_ceil(l.route_block), l.experts.div_ceil(32) * 32);
+            let c = |grid: u32, block: u32| LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 };
+            // The shape changes first: a failure below leaves a table no launch accepts.
+            self.shape.tokens = 0;
+            // SAFETY: the buffers passed `check_table_build` and the length checks above for `tokens`
+            // tokens, the engine compiled this plan's kernels, and the argument order is each kernel's.
+            unsafe {
+                s.launch_builder(e.func("moe_route_count").unwrap()).arg(ids.ids).arg(&mut *counts).arg(&t).launch(c(blocks, 256))?;
+                s.launch_builder(e.func("moe_route_scan").unwrap()).arg(&mut *counts).arg(&mut self.tiles).arg(&mut self.tile_count).arg(&t).launch(c(1, ethreads))?;
+                s.launch_builder(e.func("moe_route_scatter").unwrap()).arg(ids.ids).arg(ids.weights).arg(&*counts)
+                    .arg(&mut self.row_token).arg(&mut self.row_weight).arg(&mut self.slot_row).arg(&t).launch(c(blocks, ethreads))?;
+            }
+            self.shape.tokens = tokens;
+            Ok(())
+        }
+
+        /// The table as the host reads it: its rows, slot rows and the M-tiles up to the tile count.
+        pub fn download(&self, s: &Arc<CudaStream>) -> Result<RouteTable> {
+            let RouteShape { tokens, k, bm, experts } = self.shape;
+            let rows = tokens as usize * k as usize;
+            let count = s.memcpy_dtov(&self.tile_count)?[0] as usize;
+            let words = s.memcpy_dtov(&self.tiles)?;
+            anyhow::ensure!(count * 4 <= words.len(), "the tile count {count} is past the {} M-tiles the table holds", words.len() / 4);
+            Ok(RouteTable {
+                tokens, k, bm, experts,
+                row_token: s.memcpy_dtov(&self.row_token.slice(0..rows))?,
+                row_weight: s.memcpy_dtov(&self.row_weight.slice(0..rows))?,
+                slot_row: s.memcpy_dtov(&self.slot_row.slice(0..rows))?,
+                tiles: words[..count * 4].chunks_exact(4).map(|w| [w[0], w[1], w[2]]).collect(),
+            })
+        }
+
+        /// What the table was built for.
+        pub fn shape(&self) -> RouteShape {
+            self.shape
+        }
+    }
+
+    /// A chunk's top-k ids and weights on the device (`[T][k]` each), as a route-table build takes
+    /// them (kernel-codegen "A device-built route table comes only from checked ids"): made only by
+    /// the prefill top-k ([`CheckedIds::topk`]) or from host routes that pass [`RouteTable::build`]
+    /// ([`CheckedIds::upload`]). It borrows the buffers, so they cannot change before the build.
+    pub struct CheckedIds<'a> {
+        ids: &'a CudaSlice<i32>,
+        weights: &'a CudaSlice<f32>,
+        tokens: u32,
+        k: u32,
+        experts: u32,
+    }
+
+    impl<'a> CheckedIds<'a> {
+        /// Runs `moe_prefill_topk` on the f32 router logits of `tokens` tokens into `ids` and
+        /// `weights`. Fails before launching unless the buffers hold `tokens` tokens' worth.
+        pub fn topk(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, logits: &CudaSlice<f32>, ids: &'a mut CudaSlice<i32>,
+                    weights: &'a mut CudaSlice<f32>, tokens: u32) -> Result<Self> {
+            check_layer_compiled(e.source(), l, g.bm)?;
+            anyhow::ensure!(tokens > 0 && tokens <= l.tokens, "a {tokens}-token top-k is not 1..={} tokens", l.tokens);
+            let (n, ne) = (tokens as usize * l.topk as usize, tokens as usize * l.experts as usize);
+            anyhow::ensure!(logits.len() >= ne, "the logits buffer holds {} floats; {tokens} tokens of {} experts need {ne}", logits.len(), l.experts);
+            anyhow::ensure!(ids.len() >= n, "the ids buffer holds {} entries; {tokens} tokens of {} need {n}", ids.len(), l.topk);
+            anyhow::ensure!(weights.len() >= n, "the weights buffer holds {} entries; {tokens} tokens of {} need {n}", weights.len(), l.topk);
+            let f = e.func("moe_prefill_topk").context("moe_prefill_topk is not loaded: the engine was built without a MoE-layer prefill plan")?;
+            let t = i32::try_from(tokens)?;
+            let cfg = LaunchConfig { grid_dim: (tokens.div_ceil(8), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+            // SAFETY: the buffers hold `tokens` tokens' logits, ids and weights (checked above), and
+            // the argument order is the kernel's.
+            unsafe { e.stream().launch_builder(f).arg(logits).arg(&mut *ids).arg(&mut *weights).arg(&t).launch(cfg)? };
+            Ok(Self { ids, weights, tokens, k: l.topk, experts: l.experts })
+        }
+
+        /// Checks host routes (`[tokens][k]` ids and weights) with [`RouteTable::build`] and
+        /// [`RouteTable::validate`] (ids in range and distinct per token, weights finite), then
+        /// copies them into `ids` and `weights`. Nothing is copied unless they pass.
+        pub fn upload(s: &Arc<CudaStream>, l: &MoeLayerPrefillPlan, host_ids: &[i32], host_weights: &[f32], tokens: u32,
+                      ids: &'a mut CudaSlice<i32>, weights: &'a mut CudaSlice<f32>) -> Result<Self> {
+            anyhow::ensure!(tokens > 0 && tokens <= l.tokens, "a {tokens}-token route upload is not 1..={} tokens", l.tokens);
+            RouteTable::build(host_ids, host_weights, tokens, l.topk, l.experts, 1)?.validate()?;
+            let n = host_ids.len();
+            anyhow::ensure!(ids.len() >= n && weights.len() >= n, "the ids and weights buffers hold {} and {} entries; {tokens} tokens of {} need {n}", ids.len(), weights.len(), l.topk);
+            s.memcpy_htod(host_ids, &mut ids.slice_mut(0..n))?;
+            s.memcpy_htod(host_weights, &mut weights.slice_mut(0..n))?;
+            Ok(Self { ids, weights, tokens, k: l.topk, experts: l.experts })
+        }
+
+        /// The ids and weights as the host reads them, `[tokens][k]` each.
+        pub fn download(&self, s: &Arc<CudaStream>) -> Result<(Vec<i32>, Vec<f32>)> {
+            let n = self.tokens as usize * self.k as usize;
+            Ok((s.memcpy_dtov(&self.ids.slice(0..n))?, s.memcpy_dtov(&self.weights.slice(0..n))?))
+        }
+
+        pub fn tokens(&self) -> u32 {
+            self.tokens
         }
     }
 
@@ -822,6 +1020,149 @@ mod device {
             }
             Ok(())
         }
+    }
+
+    /// A MoE layer call's scratch, sized by the plans for their T once and reused across layers
+    /// (design.md D6). The fields are public for the checks that read them back; a layer call
+    /// checks every one against the plan's size for its chunk before launching.
+    pub struct MoePrefillScratch {
+        /// F32 `[T][E]` router logits.
+        pub logits: CudaSlice<f32>,
+        /// The top-k's `[T][k]` ids and weights.
+        pub ids: CudaSlice<i32>,
+        pub weights: CudaSlice<f32>,
+        /// U32 `[blocks][E]`.
+        pub counts: CudaSlice<u32>,
+        /// BF16 `[T][2 si]`, `[T][si]` and `[T][H]`: the shared expert's gate·up, activation and output.
+        pub shared_gate_up: CudaSlice<u16>,
+        pub shared_act: CudaSlice<u16>,
+        pub shared_out: CudaSlice<u16>,
+        /// The grouped stage's quantized rows and sorted intermediate, and in ordered mode its f32
+        /// sorted `down` rows.
+        pub q: CudaSlice<u8>,
+        pub inter: CudaSlice<u8>,
+        pub down_rows: Option<CudaSlice<f32>>,
+        /// The route table, built by the first layer call and rebuilt by each one after it.
+        pub routes: Option<DeviceRoutes>,
+    }
+
+    impl MoePrefillScratch {
+        /// Allocates every buffer at its planned size for T; `ordered` adds the ordered mode's rows
+        /// (T k x H f32, 1.68 GB for Flash Next at 16K: verification only).
+        pub fn new(s: &Arc<CudaStream>, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, ordered: bool) -> Result<Self> {
+            let (t, k, h) = (l.tokens as usize, l.topk as usize, l.hidden as usize);
+            let sc = &l.scratch;
+            Ok(Self {
+                logits: s.alloc_zeros(t * l.experts as usize)?,
+                ids: s.alloc_zeros(t * k)?,
+                weights: s.alloc_zeros(t * k)?,
+                counts: s.alloc_zeros(usize::try_from(sc.counts / 4)?)?,
+                shared_gate_up: s.alloc_zeros(usize::try_from(sc.shared_gate_up / 2)?)?,
+                shared_act: s.alloc_zeros(usize::try_from(sc.shared_act / 2)?)?,
+                shared_out: s.alloc_zeros(usize::try_from(sc.shared_out / 2)?)?,
+                q: s.alloc_zeros(t * crate::fp4::quant_row_bytes(h))?,
+                inter: s.alloc_zeros(t * k * crate::fp4::quant_row_bytes(g.inter as usize))?,
+                down_rows: if ordered { Some(s.alloc_zeros(t * k * h)?) } else { None },
+                routes: None,
+            })
+        }
+
+        /// The scratch buffers as the layer check sees them.
+        fn bound(&self, s: &CudaStream) -> Vec<Bound> {
+            let mut b = vec![
+                bound(s, "logits", &self.logits), bound(s, "ids", &self.ids), bound(s, "weights", &self.weights), bound(s, "counts", &self.counts),
+                bound(s, "shared_gate_up", &self.shared_gate_up), bound(s, "shared_act", &self.shared_act), bound(s, "shared_out", &self.shared_out),
+                bound(s, "q", &self.q), bound(s, "inter", &self.inter),
+            ];
+            if let Some(d) = &self.down_rows {
+                b.push(bound(s, "down_rows", d));
+            }
+            b
+        }
+    }
+
+    /// One layer's weights for a MoE prefill call: the BF16 router `[E][H]` and shared gate `[H]`
+    /// (the loader's bytes), the shared expert's BF16 copy, and the checked routed experts.
+    #[derive(Clone, Copy)]
+    pub struct LayerWeights<'a> {
+        pub router: &'a CudaSlice<u8>,
+        pub gate: &'a CudaSlice<u8>,
+        pub shared: &'a crate::shared_bf16::SharedLayer,
+        pub experts: &'a GroupedLayer<'a, CudaSlice<u8>>,
+    }
+
+    /// Launches the BF16 prefill GEMM `gemm_<tile.linear>`: C = A . W^T for `tokens` rows. The
+    /// caller checked the buffers against the tile's N and K.
+    fn gemm_launch<W: cudarc::driver::DeviceRepr, C: cudarc::driver::DeviceRepr>(e: &Engine, t: &crate::plan::GemmTile, a: &CudaSlice<u16>, w: &CudaSlice<W>,
+                                                                                 c: &mut CudaSlice<C>, tokens: u32) -> Result<()> {
+        let name = format!("gemm_{}", t.linear);
+        let f = e.func(&name).with_context(|| format!("{name} is not loaded"))?;
+        let m = i32::try_from(tokens)?;
+        let cfg = LaunchConfig { grid_dim: (tokens.div_ceil(t.bm) * (t.n / t.bn), 1, 1), block_dim: (t.warps * 32, 1, 1), shared_mem_bytes: t.smem_bytes };
+        // SAFETY: the layer call checked A, W and C for `tokens` rows of this tile's N and K; the
+        // argument order is the GEMM's.
+        unsafe { e.stream().launch_builder(f).arg(a).arg(w).arg(c).arg(&m).launch(cfg)? };
+        Ok(())
+    }
+
+    /// One MoE layer at prefill for `tokens` tokens of `x` (BF16 `[T][H]`), written into `acc` (BF16
+    /// `[T][H]`, whatever it held): router GEMM, top-k, route table, shared expert and its gated
+    /// write, then the grouped quantizer, `gate_up` and `down` (and in ordered mode the slot-order
+    /// combine). Every check runs before the first launch (kernel-codegen "The MoE prefill layer
+    /// launches through one checked call").
+    #[allow(clippy::too_many_arguments)]
+    pub fn layer(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
+                 scratch: &mut MoePrefillScratch, acc: &mut CudaSlice<u16>, mode: Combine) -> Result<()> {
+        let s = e.stream();
+        let name = w.experts.name().to_string();
+        let mut b = scratch.bound(s);
+        b.extend([bound(s, "x", x), bound(s, "acc", acc)]);
+        check_layer(l, g, w.experts, tokens, mode, &b)?;
+        check_compiled(e.source(), g).with_context(|| name.clone())?;
+        check_layer_compiled(e.source(), l, g.bm).with_context(|| name.clone())?;
+        let (h, si, ex) = (l.hidden as usize, l.shared_inter as usize, l.experts as usize);
+        anyhow::ensure!(w.router.len() == ex * h * 2, "{name}: the router holds {} B; {ex} x {h} BF16 is {} B", w.router.len(), ex * h * 2);
+        anyhow::ensure!(w.gate.len() == h * 2, "{name}: the shared gate holds {} B; {h} BF16 is {} B", w.gate.len(), h * 2);
+        anyhow::ensure!(w.shared.dims() == (l.hidden, l.shared_inter) && w.shared.gate_up().len() == 2 * si * h && w.shared.down().len() == h * si,
+            "{name}: the shared copy {} was made for hidden {} and width {}, not the plan's {h} and {si}", w.shared.name(), w.shared.dims().0, w.shared.dims().1);
+        for k in crate::codegen::MOE_LAYER_PREFILL_KERNELS.iter().chain(&crate::codegen::MOE_PREFILL_KERNELS) {
+            e.func(k).with_context(|| format!("{name}: {k} is not loaded"))?;
+        }
+        // The router's f32 logits, the top-k and the route table.
+        gemm_launch(e, &l.router, x, w.router, &mut scratch.logits, tokens)?;
+        {
+            let ids = CheckedIds::topk(e, l, g, &scratch.logits, &mut scratch.ids, &mut scratch.weights, tokens)?;
+            match scratch.routes.as_mut() {
+                Some(r) => r.rebuild(e, l, g, &ids, &mut scratch.counts)?,
+                None => scratch.routes = Some(DeviceRoutes::build(e, l, g, &ids, &mut scratch.counts)?),
+            }
+        }
+        // The shared expert on its BF16 copy, its gated output written over the accumulator.
+        shared(e, l, w, x, tokens, scratch, acc)?;
+        // The routed experts add into it.
+        let routes = scratch.routes.as_ref().expect("built above");
+        let mut a = Activations { x, q: &mut scratch.q, inter: &mut scratch.inter, acc, down_rows: scratch.down_rows.as_mut() };
+        Grouped::bind(e, g, w.experts, tokens, routes, &mut a, mode)?.run()
+    }
+
+    /// The shared expert of a layer call on its BF16 copy: `gemm_moe_shared_gate_up`, `silu_mul`,
+    /// `gemm_moe_shared_down`, then `moe_prefill_shared_combine` writes bf16(sigmoid(x . gate) x
+    /// shared) over `acc`. Called by [`layer`] after its checks; the bench times it on its own.
+    pub(crate) fn shared(e: &Engine, l: &MoeLayerPrefillPlan, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32, scratch: &mut MoePrefillScratch,
+                  acc: &mut CudaSlice<u16>) -> Result<()> {
+        let s = e.stream();
+        let t = i32::try_from(tokens)?;
+        gemm_launch(e, &l.shared_gate_up, x, w.shared.gate_up(), &mut scratch.shared_gate_up, tokens)?;
+        let silu = e.func("silu_mul").context("silu_mul is not loaded")?;
+        let cfg = |grid: (u32, u32, u32)| LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        // SAFETY: `layer` checked the scratch for `tokens` rows of 2 si and si; silu_mul was generated
+        // at the shared width (its INTER), one row per grid y.
+        unsafe { s.launch_builder(silu).arg(&scratch.shared_gate_up).arg(&mut scratch.shared_act).launch(cfg(((l.shared_inter / 8).div_ceil(256), tokens, 1)))? };
+        gemm_launch(e, &l.shared_down, &scratch.shared_act, w.shared.down(), &mut scratch.shared_out, tokens)?;
+        let comb = e.func("moe_prefill_shared_combine").context("moe_prefill_shared_combine is not loaded")?;
+        // SAFETY: x, the gate row, the shared output and acc hold `tokens` rows of H (checked by `layer`).
+        unsafe { s.launch_builder(comb).arg(x).arg(w.gate).arg(&scratch.shared_out).arg(acc).arg(&t).launch(cfg((tokens.div_ceil(8), 1, 1)))? };
+        Ok(())
     }
 
     /// Runs one layer's routed experts for `tokens` tokens on `e`'s stream, adding their output into

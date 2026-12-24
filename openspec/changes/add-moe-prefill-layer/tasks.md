@@ -29,7 +29,7 @@ sparkforge-probes `SHA-777-moe-prefill-layer/` first.
 
 ## 3. Kernels
 
-- [ ] 3.1 Give the `GEMM` template an output type, and generate `gemm_moe_router` (f32), `gemm_moe_shared_gate_up` and
+- [x] 3.1 Give the `GEMM` template an output type, and generate `gemm_moe_router` (f32), `gemm_moe_shared_gate_up` and
   `gemm_moe_shared_down` (BF16) from the layer plan. Verify:
   - a `cargo test` shows the dense models' generated source and cache key unchanged;
   - a test shows Flash Next's manifest has the three entries with the plan's grid, block and shared memory.
