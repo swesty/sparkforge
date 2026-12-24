@@ -41,6 +41,10 @@
 - **WHEN** the layer check runs on random experts, a random shared expert and router, and 4,096 tokens
 - **THEN** the ordered output is below 1/64 of the reference, a repeat is bitwise identical, and the atomic output is within its bound of the ordered one
 
+#### Scenario: Atomic adds round at the running sum
+- **WHEN** a token's routed rows partly cancel its shared output
+- **THEN** each half-step of the atomic bound is taken at the largest magnitude a partial sum of that token can reach (the shared seed's absolute value plus its routed rows'), not at the final output's
+
 #### Scenario: Shared expert left out
 - **WHEN** the layer call skips the shared expert's write
 - **THEN** the layer row fails, naming the first token whose shared part is missing

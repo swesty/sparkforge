@@ -21,7 +21,7 @@ pub const CHUNKS: [u32; 2] = [4096, 16_384];
 const SAMPLED_TOKENS: usize = 8;
 
 /// `f(0..n)` over the machine's cores, in order.
-fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub(super) fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(8, |c| c.get()).min(n.max(1));
     let per = n.div_ceil(threads.max(1)).max(1);
     let f = &f;
@@ -36,7 +36,7 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
 }
 
 /// Distinct values in `0..n`, `count` of them (all of `0..n` when `count >= n`), sorted.
-fn distinct(rng: &mut crate::reference::Rng, n: usize, count: usize) -> Vec<usize> {
+pub(super) fn distinct(rng: &mut crate::reference::Rng, n: usize, count: usize) -> Vec<usize> {
     let mut picked = std::collections::BTreeSet::new();
     while picked.len() < count.min(n) {
         picked.insert((rng.next_u64() % n as u64) as usize);

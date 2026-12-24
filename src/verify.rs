@@ -22,6 +22,7 @@ pub const GDN_BUDGET_US: f64 = 35.0;
 pub use crate::reference::{bf2f, f2bf};
 use crate::reference::Rng;
 
+mod moe_layer_prefill;
 mod moe_prefill;
 
 /// Layers of random weights the decode-step check runs.
@@ -3926,6 +3927,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.moe_layer().context("moe layer")?;
     c.gemms().context("prefill gemm")?;
     c.moe_prefill().context("grouped nvfp4 prefill")?;
+    c.moe_layer_prefill().context("moe prefill layer")?;
     c.decode_step().context("decode step")?;
     c.prefill_attention().context("prefill attention")?;
     c.prefill_step().context("prefill step")?;

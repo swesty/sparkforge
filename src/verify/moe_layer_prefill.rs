@@ -1,0 +1,479 @@
+//! The MoE-layer prefill checks (OpenSpec change `add-moe-prefill-layer`, gpu-verification, design
+//! D8): one layer call on random experts, a random shared expert, router and gate, each stage checked
+//! against a reference that starts from the device's output of the stage before it, so a tie or a
+//! rounding upstream cannot fail a stage downstream. Then the shared copy on synthetic edge codes,
+//! and with `--moe-routes` the device route table on every present layer's replayed routes.
+use super::moe_prefill::par_map;
+use super::{kernel, max_err_scaled, Ctx, Row, TOL};
+use crate::codegen::MOE_LAYER_PREFILL_KERNELS;
+use crate::moe_prefill::{self as mp, Combine, RouteTable, Synthetic};
+use crate::plan::{MoeLayerPrefillPlan, MoePrefillPlan};
+use crate::reference::bf2f;
+use crate::runtime::Engine;
+use crate::shared_bf16::{self, SharedBf16, SharedMx8};
+use anyhow::{ensure, Context, Result};
+use cudarc::driver::CudaSlice;
+
+/// The plan the checks compile for: the production chunk, so a 16,384-token table fits it.
+pub const PLAN_TOKENS: u32 = 16_384;
+/// The layer call's chunk (gpu-verification "The MoE prefill layer is checked against a staged f64
+/// reference").
+pub const LAYER_TOKENS: u32 = 4096;
+/// The replayed-route chunks whose device tables are checked.
+pub const TABLE_CHUNKS: [u32; 2] = [4096, 16_384];
+/// Tokens whose every column is checked; every other token is checked at sampled columns.
+const SAMPLED_TOKENS: usize = 8;
+const SAMPLED_COLS: usize = 16;
+/// A top-k weight is checked against `moe::route`'s f64 weight on the same logits within this.
+const WEIGHT_TOL: f64 = 1e-5;
+
+/// The route-table kernels, which one table check covers.
+const TABLE_KERNELS: [&str; 3] = ["moe_route_count", "moe_route_scan", "moe_route_scatter"];
+
+fn bytes_of_u16(v: &[u16]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+/// A random MXFP8 matrix of `rows` x `k`: E4M3 codes of either sign with exponent fields 5..=8 (0.25
+/// to 3.75) and scale bytes 119..=122, near the checkpoint's 111..=119, so values are of order 0.02.
+fn random_mx8(rng: &mut crate::reference::Rng, rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    let w = (0..rows * k).map(|_| {
+        let r = rng.next_u64();
+        (((r & 1) << 7) | ((5 + (r >> 1) % 4) << 3) | ((r >> 3) % 8)) as u8
+    }).collect();
+    let s = (0..rows * k / shared_bf16::BLOCK).map(|_| 119 + (rng.next_u64() % 4) as u8).collect();
+    (w, s)
+}
+
+/// One random layer, host side: routed experts, the shared expert's MXFP8 matrices (gate·up
+/// `[2 si][H]`, down `[H][si]`), the router `[E][H]` and the shared gate `[H]` in BF16.
+pub(super) struct RandomLayer {
+    pub syn: Synthetic,
+    pub packed: [Vec<u8>; 4],
+    pub shared: [Vec<u8>; 4],
+    pub router: Vec<u16>,
+    pub gate: Vec<u16>,
+}
+
+impl RandomLayer {
+    pub fn generate(rng: &mut crate::reference::Rng, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, seed: u64) -> Result<Self> {
+        let (h, si) = (l.hidden as usize, l.shared_inter as usize);
+        let sample = rng.bf16(64 * h);
+        let syn = Synthetic::generate(g.experts as usize, h, g.inter as usize, &sample, seed)?;
+        let (packed, _) = syn.packed()?;
+        let (guw, gus) = random_mx8(rng, 2 * si, h);
+        let (dnw, dns) = random_mx8(rng, h, si);
+        // Uniform in +-0.035 (sigma 0.02): logits and the gate's dot of order 0.6 on unit activations.
+        let router = rng.bf16_scaled(l.experts as usize * h, 0.035);
+        let gate = rng.bf16_scaled(h, 0.035);
+        Ok(Self { syn, packed, shared: [guw, gus, dnw, dns], router, gate })
+    }
+}
+
+/// A random layer's device buffers.
+pub(super) struct DeviceLayer {
+    experts: [CudaSlice<u8>; 6],
+    shared: [CudaSlice<u8>; 4],
+    router: CudaSlice<u8>,
+    gate: CudaSlice<u8>,
+}
+
+impl DeviceLayer {
+    pub fn upload(e: &Engine, r: &RandomLayer) -> Result<Self> {
+        let s = e.stream();
+        let [a, b, c, d] = &r.packed;
+        let experts = [s.memcpy_stod(a)?, s.memcpy_stod(b)?, s.memcpy_stod(c)?, s.memcpy_stod(d)?,
+            s.memcpy_stod(&f32_bytes(&r.syn.ws2))?, s.memcpy_stod(&f32_bytes(&r.syn.input_scale))?];
+        let [a, b, c, d] = &r.shared;
+        let shared = [s.memcpy_stod(a)?, s.memcpy_stod(b)?, s.memcpy_stod(c)?, s.memcpy_stod(d)?];
+        Ok(Self { experts, shared, router: s.memcpy_stod(&bytes_of_u16(&r.router))?, gate: s.memcpy_stod(&bytes_of_u16(&r.gate))? })
+    }
+
+    pub fn experts(&self) -> mp::LayerExperts<'_> {
+        let [a, b, c, d, ws2, is] = &self.experts;
+        mp::LayerExperts { gate_up_weight: a, gate_up_scale: b, down_weight: c, down_scale: d, weight_scale_2: ws2, input_scale: is }
+    }
+
+    pub fn shared_mx8(&self) -> SharedMx8<'_> {
+        let [a, b, c, d] = &self.shared;
+        SharedMx8 { gate_up_weight: a, gate_up_scale: b, down_weight: c, down_scale: d }
+    }
+
+    pub fn router(&self) -> &CudaSlice<u8> {
+        &self.router
+    }
+
+    pub fn gate(&self) -> &CudaSlice<u8> {
+        &self.gate
+    }
+}
+
+/// The name the random layer's checks give it.
+pub(super) const LAYER_NAME: &str = "random MoE layer";
+
+/// What one layer call left in its scratch and accumulator, read back.
+struct Outputs {
+    logits: Vec<f32>,
+    ids: Vec<i32>,
+    weights: Vec<f32>,
+    table: RouteTable,
+    /// The ordered mode's f32 `down` rows, weighted, in sorted-row order.
+    down_rows: Vec<f32>,
+    inter: Vec<u8>,
+    shared_gate_up: Vec<u16>,
+    shared_act: Vec<u16>,
+    shared_out: Vec<u16>,
+    acc: Vec<u16>,
+}
+
+/// BF16 NaN, the accumulator's preset: a layer call overwrites every element it owns.
+const NAN_BF16: u16 = 0x7fc0;
+
+impl Ctx<'_> {
+    /// The MoE-layer prefill checks on kernels generated for [`PLAN_TOKENS`] (this run's own when its
+    /// plan is that size). A kernel missing from the engine is reported by the coverage guard.
+    pub(super) fn moe_layer_prefill(&mut self) -> Result<()> {
+        let (Some(_), Some(_)) = (&self.p.moe_layer_prefill, &self.p.moe_prefill) else { return Ok(()) };
+        if MOE_LAYER_PREFILL_KERNELS.iter().any(|k| kernel(self.g, self.e, k).is_none()) {
+            return Ok(());
+        }
+        let own = self.p.moe_layer_prefill.as_ref().is_some_and(|l| l.tokens == PLAN_TOKENS);
+        let op = if own { None } else {
+            Some(crate::plan::build(&self.p.model, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: PLAN_TOKENS, ctx: self.p.budget.ctx }))
+        };
+        let p = op.as_ref().unwrap_or(self.p);
+        let (Some(l), Some(g)) = (p.moe_layer_prefill.clone(), p.moe_prefill.clone()) else {
+            for k in MOE_LAYER_PREFILL_KERNELS.iter().filter(|k| **k != "silu_mul") {
+                self.rows.push(Row { kernel: (*k).into(), case: format!("no MoE-layer prefill plan at {PLAN_TOKENS} tokens"), err: f64::INFINITY,
+                    us: None, gbs: None, covers: vec![(*k).into()], skipped: false });
+            }
+            return Ok(());
+        };
+        let oe = match &op {
+            None => None,
+            Some(op) => {
+                let oe = Engine::load(&crate::codegen::generate(op), &self.o.cuda_include).context("compiling the MoE-layer kernels for 16,384 tokens")?;
+                // SAFETY: as for the grouped checks' second engine, one stream and no cross-stream use.
+                unsafe { oe.ctx().disable_event_tracking() };
+                Some(oe)
+            }
+        };
+        let e = oe.as_ref().unwrap_or(self.e);
+        self.shared_copy_check(e, &l).context("BF16 shared copy")?;
+        let random = RandomLayer::generate(&mut self.rng, &l, &g, self.o.seed)?;
+        let dev = DeviceLayer::upload(e, &random)?;
+        let mut scratch = mp::MoePrefillScratch::new(e.stream(), &l, &g, true)?;
+        self.layer_check(e, &l, &g, &random, &dev, &mut scratch).context("MoE prefill layer")?;
+        match self.o.moe_routes.clone() {
+            Some(dir) => self.replayed_tables(e, &l, &g, &dir, &mut scratch).context("replayed route tables")?,
+            None => self.rows.push(Row::skip("moe_route_scatter", format!("replayed tables {}", mp::SKIP_NO_ROUTES))),
+        }
+        Ok(())
+    }
+
+    /// `mx8_to_bf16` on synthetic matrices of the layer's shapes holding every finite E4M3 code under
+    /// scale bytes 10, 127 and 246, bitwise against the host copy; then scale bytes 9 and 247 must be
+    /// refused naming the byte.
+    fn shared_copy_check(&mut self, e: &Engine, l: &MoeLayerPrefillPlan) -> Result<()> {
+        let s = e.stream();
+        let (h, si) = (l.hidden as usize, l.shared_inter as usize);
+        let scales = [10u8, 127, 246];
+        let (gw, gs) = shared_bf16::edge_matrix(2 * si, h, &scales);
+        let (dw, ds) = shared_bf16::edge_matrix(h, si, &scales);
+        let mut d = [s.memcpy_stod(&gw)?, s.memcpy_stod(&gs)?, s.memcpy_stod(&dw)?, s.memcpy_stod(&ds)?];
+        fn mx8(d: &[CudaSlice<u8>; 4]) -> SharedMx8<'_> {
+            SharedMx8 { gate_up_weight: &d[0], gate_up_scale: &d[1], down_weight: &d[2], down_scale: &d[3] }
+        }
+        let copy = SharedBf16::build(e, l, &[("edge codes".into(), mx8(&d))])?;
+        let (got_gu, got_dn) = (s.memcpy_dtov(copy.layers[0].gate_up())?, s.memcpy_dtov(copy.layers[0].down())?);
+        let differ = shared_bf16::dequant(&gw, &gs, h).iter().zip(&got_gu).filter(|(a, b)| a != b).count()
+            + shared_bf16::dequant(&dw, &ds, si).iter().zip(&got_dn).filter(|(a, b)| a != b).count();
+        drop(copy);
+        // One out-of-range byte at row 3, block 1 of each matrix in turn.
+        let mut refused = vec![];
+        for (bad, at, k) in [(9u8, 3usize, si), (247, 1, h)] {
+            let mut sc = if at == 3 { ds.clone() } else { gs.clone() };
+            let good = sc.clone();
+            sc[3 * (k / shared_bf16::BLOCK) + 1] = bad;
+            s.memcpy_htod(&sc, &mut d[at])?;
+            let r = SharedBf16::build(e, l, &[("edge codes".into(), mx8(&d))]);
+            refused.push(matches!(&r, Err(err) if format!("{err:#}").contains(&format!("row 3, block 1 is {bad},"))));
+            s.memcpy_htod(&good, &mut d[at])?;
+        }
+        let ok = differ == 0 && refused.iter().all(|&r| r);
+        self.push("mx8_to_bf16", format!("every finite code at scale bytes 10, 127, 246: {differ} differ; bytes 9 and 247 refused: {}",
+            if refused.iter().all(|&r| r) { "yes" } else { "NO" }), if ok { 0.0 } else { f64::INFINITY }, None, 0.0);
+        Ok(())
+    }
+
+    /// One layer call in each mode on [`LAYER_TOKENS`] random tokens, every stage checked.
+    fn layer_check(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, r: &RandomLayer, dev: &DeviceLayer,
+                   scratch: &mut mp::MoePrefillScratch) -> Result<()> {
+        let s = e.stream().clone();
+        let t = LAYER_TOKENS;
+        let (tu, k, h, si, ne) = (t as usize, l.topk as usize, l.hidden as usize, l.shared_inter as usize, l.experts as usize);
+        let x = self.rng.bf16(tu * h);
+        let d_x = s.memcpy_stod(&x)?;
+        let copy = SharedBf16::build(e, l, &[(LAYER_NAME.into(), dev.shared_mx8())])?;
+        let experts = mp::GroupedLayer::read_back(&s, g, LAYER_NAME, &dev.experts())?;
+        let w = mp::LayerWeights { router: dev.router(), gate: dev.gate(), shared: &copy.layers[0], experts: &experts };
+        let mut acc = s.memcpy_stod(&vec![NAN_BF16; tu * h])?;
+        let run = |mode: Combine, scratch: &mut mp::MoePrefillScratch, acc: &mut CudaSlice<u16>| -> Result<Vec<u16>> {
+            s.memcpy_htod(&vec![NAN_BF16; tu * h], acc)?;
+            mp::layer(e, l, g, &w, &d_x, t, scratch, acc, mode)?;
+            s.synchronize()?;
+            Ok(s.memcpy_dtov(acc)?)
+        };
+        let acc_ordered = run(Combine::Ordered, scratch, &mut acc)?;
+        let n = tu * k;
+        let out = Outputs {
+            logits: s.memcpy_dtov(&scratch.logits.slice(0..tu * ne))?,
+            ids: s.memcpy_dtov(&scratch.ids.slice(0..n))?,
+            weights: s.memcpy_dtov(&scratch.weights.slice(0..n))?,
+            table: scratch.routes.as_ref().context("the layer call built no route table")?.download(&s)?,
+            down_rows: s.memcpy_dtov(&scratch.down_rows.as_ref().context("ordered scratch without down rows")?.slice(0..n * h))?,
+            inter: s.memcpy_dtov(&scratch.inter.slice(0..n * crate::fp4::quant_row_bytes(g.inter as usize)))?,
+            shared_gate_up: s.memcpy_dtov(&scratch.shared_gate_up.slice(0..tu * 2 * si))?,
+            shared_act: s.memcpy_dtov(&scratch.shared_act.slice(0..tu * si))?,
+            shared_out: s.memcpy_dtov(&scratch.shared_out.slice(0..tu * h))?,
+            acc: acc_ordered,
+        };
+        let acc_repeat = run(Combine::Ordered, scratch, &mut acc)?;
+        let acc_atomic = run(Combine::Atomic, scratch, &mut acc)?;
+        drop(experts);
+        let gu_bf16 = shared_bf16::dequant(&r.shared[0], &r.shared[1], h);
+        let dn_bf16 = shared_bf16::dequant(&r.shared[2], &r.shared[3], si);
+        // The copy the layer ran on is the host's, bitwise (checked on edge codes above; here on the
+        // layer's own bytes, so the references below may use the host copy).
+        ensure!(s.memcpy_dtov(copy.layers[0].gate_up())? == gu_bf16 && s.memcpy_dtov(copy.layers[0].down())? == dn_bf16,
+            "the layer's BF16 shared copy differs from the host dequantization");
+        drop(copy);
+
+        self.router_rows(l, r, &x, &out)?;
+        self.table_row(g, &out, "router ids")?;
+        self.shared_rows(l, &x, &gu_bf16, &dn_bf16, &out);
+        self.layer_rows(l, g, r, &x, &gu_bf16, &dn_bf16, &out, &acc_repeat, &acc_atomic)
+    }
+
+    /// `gemm_moe_router` against f64 within the f32 accumulation bound, and `moe_prefill_topk`
+    /// against `moe::route` on the device's logits and against a routing of the f64 logits up to
+    /// cutoff ties.
+    fn router_rows(&mut self, l: &MoeLayerPrefillPlan, r: &RandomLayer, x: &[u16], out: &Outputs) -> Result<()> {
+        let (h, ne, k) = (l.hidden as usize, l.experts as usize, l.topk as usize);
+        let tu = out.logits.len() / ne;
+        let wf: Vec<f64> = r.router.iter().map(|&v| f64::from(bf2f(v))).collect();
+        // Per token: the f64 logits and each logit's bound, K 2^-23 sum |w x| (truncating f32
+        // accumulation of exact BF16 products) plus the f32 store's half ulp.
+        let unit = h as f64 * 2f64.powi(-23);
+        let per = par_map(tu, |t| {
+            let xr: Vec<f64> = x[t * h..][..h].iter().map(|&v| f64::from(bf2f(v))).collect();
+            let (mut l64, mut b) = (vec![0f64; ne], vec![0f64; ne]);
+            for e in 0..ne {
+                let w = &wf[e * h..][..h];
+                let (dot, abs) = w.iter().zip(&xr).fold((0f64, 0f64), |(d, a), (w, x)| (d + w * x, a + (w * x).abs()));
+                l64[e] = dot;
+                b[e] = unit * abs + dot.abs() * 2f64.powi(-24);
+            }
+            (l64, b)
+        });
+        let (mut ratio, mut worst, mut amax) = (0f64, 0f64, 0f64);
+        for (t, (l64, b)) in per.iter().enumerate() {
+            for e in 0..ne {
+                let d = (f64::from(out.logits[t * ne + e]) - l64[e]).abs();
+                ratio = ratio.max(if d.is_finite() { d / b[e].max(1e-300) } else { f64::INFINITY });
+                worst = worst.max(d);
+                amax = amax.max(l64[e].abs());
+            }
+        }
+        let err = if ratio <= 1.0 { worst / amax.max(1e-30) } else { f64::INFINITY };
+        self.push("gemm_moe_router", format!("{tu} tok x {ne}: f32 logits at {ratio:.3} of the accumulation bound"), err, None, 0.0);
+
+        // The top-k: exactly moe::route on the device logits; then ties against the f64 logits.
+        let (mut bad, mut werr, mut ties, mut f64_bad) = (None, 0f64, 0usize, None);
+        for t in 0..tu {
+            let lg = &out.logits[t * ne..][..ne];
+            let (want, ww) = crate::moe::route(lg, k, l.norm_topk_prob);
+            let got: Vec<u32> = out.ids[t * k..][..k].iter().map(|&i| i as u32).collect();
+            if got != want && bad.is_none() {
+                bad = Some(format!("token {t}: ids {got:?}, moe::route {want:?}"));
+            }
+            for (j, &w) in ww.iter().enumerate() {
+                werr = werr.max((f64::from(out.weights[t * k + j]) - w).abs());
+            }
+            match mp::ids_match_f64(&got, &per[t].0, &per[t].1) {
+                Ok(tie) => ties += usize::from(tie),
+                Err(e) if f64_bad.is_none() => f64_bad = Some(format!("token {t}: {e:#}")),
+                Err(_) => {}
+            }
+        }
+        let ok = bad.is_none() && f64_bad.is_none() && werr <= WEIGHT_TOL;
+        let why = bad.or(f64_bad).map_or(String::new(), |b| format!("; FAILS at {b}"));
+        self.push("moe_prefill_topk", format!("{tu} tok: ids = moe::route on the device logits, weights within {werr:.1e}; {ties} tokens with a cutoff tie against the f64 logits{why}"),
+            if ok { werr } else { f64::INFINITY }, None, 0.0);
+        Ok(())
+    }
+
+    /// The device route table against [`RouteTable::build`] on the same ids and weights, bitwise: one
+    /// row for the scatter, and a row for count and scan carrying its result.
+    fn table_row(&mut self, g: &MoePrefillPlan, out: &Outputs, what: &str) -> Result<()> {
+        let t = out.table.tokens;
+        let host = RouteTable::build(&out.ids, &out.weights, t, g.topk, g.experts, g.bm)?;
+        let (case, err) = table_case(&format!("{what}, {t} tok"), &out.table, &host);
+        for k in TABLE_KERNELS {
+            self.push_covering(k, &TABLE_KERNELS, case.clone(), err, None, 0.0);
+        }
+        Ok(())
+    }
+
+    /// The shared GEMMs, each against f64 from the device's own input: gate·up from x and the BF16
+    /// copy; down from the device's activation.
+    fn shared_rows(&mut self, l: &MoeLayerPrefillPlan, x: &[u16], gu: &[u16], dn: &[u16], out: &Outputs) {
+        let (h, si) = (l.hidden as usize, l.shared_inter as usize);
+        let tu = x.len() / h;
+        let tokens = super::moe_prefill::distinct(&mut self.rng, tu, SAMPLED_TOKENS);
+        let picks = |rng: &mut crate::reference::Rng, n: usize| -> Vec<(usize, Vec<usize>)> {
+            let cols = super::moe_prefill::distinct(rng, n, SAMPLED_COLS);
+            tokens.iter().map(|&t| (t, (0..n).collect())).chain((0..tu).map(|t| (t, cols.clone()))).collect()
+        };
+        let dot = |w: &[u16], a: &[u16]| -> f64 { w.iter().zip(a).map(|(&w, &a)| f64::from(bf2f(w)) * f64::from(bf2f(a))).sum() };
+        let stage = |rng: &mut crate::reference::Rng, n: usize, kk: usize, w: &[u16], input: &[u16], got: &[u16]| -> f64 {
+            let p = picks(rng, n);
+            let want: Vec<f64> = par_map(p.len(), |i| {
+                let (t, cols) = &p[i];
+                cols.iter().map(|&c| dot(&w[c * kk..][..kk], &input[t * kk..][..kk])).collect::<Vec<_>>()
+            }).into_iter().flatten().collect();
+            let g: Vec<f32> = p.iter().flat_map(|(t, cols)| cols.iter().map(move |&c| bf2f(got[t * n + c]))).collect();
+            max_err_scaled(&g, &want)
+        };
+        let e_gu = stage(&mut self.rng, 2 * si, h, gu, x, &out.shared_gate_up);
+        let e_dn = stage(&mut self.rng, h, si, dn, &out.shared_act, &out.shared_out);
+        self.push("gemm_moe_shared_gate_up", format!("{tu} tok x {}: {SAMPLED_TOKENS} tok every column, the rest at {SAMPLED_COLS}", 2 * si), e_gu, None, 0.0);
+        self.push("gemm_moe_shared_down", format!("{tu} tok x {h}, from the device's activation"), e_dn, None, 0.0);
+    }
+
+    /// The whole layer in ordered mode against f64 (the shared expert from x through the BF16 copy
+    /// and the gate's sigmoid, plus the routed experts from the device's ids, weights and
+    /// intermediate); a repeat bitwise; the atomic mode within k + 1 BF16 half-steps per token.
+    #[allow(clippy::too_many_arguments)]
+    fn layer_rows(&mut self, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, r: &RandomLayer, x: &[u16], gu: &[u16], dn: &[u16], out: &Outputs,
+                  repeat: &[u16], atomic: &[u16]) -> Result<()> {
+        let (h, si, k) = (l.hidden as usize, l.shared_inter as usize, l.topk as usize);
+        let tu = x.len() / h;
+        let tokens = super::moe_prefill::distinct(&mut self.rng, tu, SAMPLED_TOKENS);
+        let cols = super::moe_prefill::distinct(&mut self.rng, h, SAMPLED_COLS);
+        let mut picks: Vec<(usize, Vec<usize>)> = (0..tu).map(|t| (t, if tokens.contains(&t) { (0..h).collect() } else { cols.clone() })).collect();
+        picks.sort_by_key(|p| p.0);
+        let bank = r.syn.bank();
+        let table = &out.table;
+        let row_expert = table.row_expert()?;
+        let gate: Vec<f64> = r.gate.iter().map(|&v| f64::from(bf2f(v))).collect();
+        let want = par_map(picks.len(), |i| -> Result<Vec<f64>> {
+            let (t, cols) = &picks[i];
+            let xr: Vec<f64> = x[t * h..][..h].iter().map(|&v| f64::from(bf2f(v))).collect();
+            let dot = |w: &[u16]| -> f64 { w.iter().zip(&xr).map(|(&w, x)| f64::from(bf2f(w)) * x).sum() };
+            let act: Vec<f64> = (0..si).map(|j| {
+                let (gv, uv) = (dot(&gu[j * h..][..h]), dot(&gu[(si + j) * h..][..h]));
+                gv / (1.0 + (-gv).exp()) * uv
+            }).collect();
+            let sg = crate::moe::sigmoid(gate.iter().zip(&xr).map(|(a, b)| a * b).sum());
+            let routed = bank.down_with(table, &row_expert, &out.inter, *t, cols)?;
+            Ok(cols.iter().zip(routed).map(|(&c, rv)| {
+                let shared: f64 = dn[c * si..][..si].iter().zip(&act).map(|(&w, a)| f64::from(bf2f(w)) * a).sum();
+                sg * shared + rv
+            }).collect())
+        }).into_iter().collect::<Result<Vec<_>>>()?;
+        let amax = want.iter().flatten().fold(0f64, |a, &v| a.max(v.abs())).max(1e-30);
+        let (mut err, mut first) = (0f64, None);
+        for ((t, cols), wv) in picks.iter().zip(&want) {
+            for (&c, &w) in cols.iter().zip(wv) {
+                let d = (f64::from(bf2f(out.acc[t * h + c])) - w).abs() / amax;
+                let d = if d.is_finite() { d } else { f64::INFINITY };
+                if d >= TOL && first.is_none() {
+                    first = Some(format!("; first token over 1/64: {t} (col {c}: got {:.4e}, want {w:.4e})", bf2f(out.acc[t * h + c])));
+                }
+                err = err.max(d);
+            }
+        }
+        let covers: Vec<&str> = MOE_LAYER_PREFILL_KERNELS.iter().chain(&["quant_fp4_rows", "gemm_moe_gate_up_fp4", "gemm_moe_down_fp4_ordered", "moe_prefill_combine"])
+            .copied().collect();
+        self.push_covering("moe_prefill_shared_combine", &covers, format!("{tu} tok, BM {}: ordered layer against f64 ({SAMPLED_TOKENS} tok every column, the rest at {SAMPLED_COLS}){}",
+            g.bm, first.unwrap_or_default()), err, None, 0.0);
+        let differ = out.acc.iter().zip(repeat).filter(|(a, b)| a != b).count();
+        self.push_covering("moe_prefill_shared_combine", &covers, format!("{tu} tok: ordered repeat over a NaN accumulator, {differ} differ"),
+            if differ == 0 { 0.0 } else { f64::INFINITY }, None, 0.0);
+        // Atomic: k roundings of the running sum and the ordered mode's one, each at most half a
+        // BF16 step at the largest magnitude a partial sum of the token can reach, |seed| + sum of
+        // |row| (the seed is the ordered output less its f32 rows, to within its own rounding).
+        let (mut worst, mut at) = (0f64, 0usize);
+        for t in 0..tu {
+            let o = &out.acc[t * h..][..h];
+            let a = &atomic[t * h..][..h];
+            let rows: Vec<&[f32]> = out.table.slot_row[t * k..][..k].iter().map(|&r| &out.down_rows[r as usize * h..][..h]).collect();
+            let m = (0..h).map(|c| {
+                let (sum, abs) = rows.iter().fold((0f64, 0f64), |(s, a), r| (s + f64::from(r[c]), a + f64::from(r[c]).abs()));
+                (f64::from(bf2f(o[c])) - sum).abs() + abs
+            }).fold(0f64, f64::max);
+            let half = if m > 0.0 && m.is_finite() { 2f64.powi(m.log2().floor() as i32 - 8) } else { 0.0 };
+            for (&ov, &av) in o.iter().zip(a) {
+                let d = (f64::from(bf2f(av)) - f64::from(bf2f(ov))).abs();
+                let ratio = if d == 0.0 { 0.0 } else if half > 0.0 && d.is_finite() { d / ((k + 1) as f64 * half) } else { f64::INFINITY };
+                if ratio > worst {
+                    (worst, at) = (ratio, t);
+                }
+            }
+        }
+        self.push_covering("moe_prefill_shared_combine", &covers, format!("{tu} tok: atomic at {worst:.2} of k + 1 half-steps (at the token's largest partial sum) from the ordered (worst token {at})"),
+            if worst <= 1.0 { 0.0 } else { f64::INFINITY }, None, 0.0);
+        Ok(())
+    }
+
+    /// The device table on every present layer's replayed routes at each of [`TABLE_CHUNKS`],
+    /// bitwise against the host table from the same routes.
+    fn replayed_tables(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, dir: &std::path::Path, scratch: &mut mp::MoePrefillScratch) -> Result<()> {
+        let s = e.stream().clone();
+        let files = mp::route_files(dir, self.p.model.layers);
+        ensure!(!files.is_empty(), "{}: no route files l00.bin..l{:02}.bin", dir.display(), self.p.model.layers - 1);
+        let present = format!("{} of {} layers' route files", files.len(), self.p.model.layers);
+        let (mut tables, mut first_bad) = (0usize, None::<String>);
+        for (layer, path) in &files {
+            let routes = mp::read_routes(path, g.experts)?;
+            ensure!(routes.k == g.topk, "{}: {} experts per token, but the model routes {}", path.display(), routes.k, g.topk);
+            for t in TABLE_CHUNKS {
+                let (ids, weights, repeated) = routes.chunk(t);
+                let checked = mp::CheckedIds::upload(&s, l, &ids, &weights, t, &mut scratch.ids, &mut scratch.weights)?;
+                match scratch.routes.as_mut() {
+                    Some(r) => r.rebuild(e, l, g, &checked, &mut scratch.counts)?,
+                    None => scratch.routes = Some(mp::DeviceRoutes::build(e, l, g, &checked, &mut scratch.counts)?),
+                }
+                let dev = scratch.routes.as_ref().expect("built above").download(&s)?;
+                let host = RouteTable::build(&ids, &weights, t, g.topk, g.experts, g.bm)?;
+                let rep = if repeated > 0 { format!(" ({repeated} rep)") } else { String::new() };
+                let (case, err) = table_case(&format!("layer {layer}, {t} tok{rep}"), &dev, &host);
+                if err > 0.0 && first_bad.is_none() {
+                    first_bad = Some(case.clone());
+                }
+                tables += 1;
+                self.push_covering("moe_route_scatter", &TABLE_KERNELS, case, err, None, 0.0);
+            }
+        }
+        // Count and scan get one row for all the replayed tables, carrying the first failure.
+        let case = format!("{tables} replayed tables ({present}, {:?} tok): {}", TABLE_CHUNKS, first_bad.as_deref().unwrap_or("all equal to the host tables"));
+        let err = if first_bad.is_none() { 0.0 } else { f64::INFINITY };
+        for k in ["moe_route_count", "moe_route_scan"] {
+            self.push_covering(k, &TABLE_KERNELS, case.clone(), err, None, 0.0);
+        }
+        Ok(())
+    }
+}
+
+/// A table row's case and error: equal, or the first field and index where the device table differs.
+fn table_case(label: &str, dev: &RouteTable, host: &RouteTable) -> (String, f64) {
+    match dev.first_difference(host) {
+        None => (format!("{label}: equal to the host table, {} M-tiles", host.tiles.len()), 0.0),
+        Some(d) => (format!("{label}: differs from the host table at {d}"), f64::INFINITY),
+    }
+}

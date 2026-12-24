@@ -513,6 +513,54 @@ impl LayerRoutes {
     }
 }
 
+/// The route files present in `dir` for a model of `layers` layers (`l<LL>.bin`, design.md D8 of
+/// SHA-759), in layer order.
+pub fn route_files(dir: &std::path::Path, layers: u32) -> Vec<(u32, std::path::PathBuf)> {
+    (0..layers).map(|l| (l, dir.join(format!("l{l:02}.bin")))).filter(|(_, p)| p.is_file()).collect()
+}
+
+impl RouteTable {
+    /// The first field where `self` and `other` differ, with its index: `shape`, then `row_token`,
+    /// `row_weight` (bitwise), `slot_row` and `tiles` (a length mismatch is at the shorter length).
+    /// `None` when they are bitwise equal (gpu-verification "The device route table is checked
+    /// bitwise against the host table").
+    pub fn first_difference(&self, other: &RouteTable) -> Option<String> {
+        fn first<T: PartialEq>(a: &[T], b: &[T]) -> Option<usize> {
+            a.iter().zip(b).position(|(x, y)| x != y).or((a.len() != b.len()).then(|| a.len().min(b.len())))
+        }
+        if self.shape() != other.shape() {
+            return Some(format!("shape ({:?} against {:?})", self.shape(), other.shape()));
+        }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        [("row_token", first(&self.row_token, &other.row_token)), ("row_weight", first(&bits(&self.row_weight), &bits(&other.row_weight))),
+         ("slot_row", first(&self.slot_row, &other.slot_row)), ("tiles", first(&self.tiles, &other.tiles))]
+            .into_iter().find_map(|(f, i)| i.map(|i| format!("{f}[{i}]")))
+    }
+}
+
+/// Compares one token's selected `ids` (the device's, from its f32 logits) with a routing of its f64
+/// logits `l64`, where `bound[e]` bounds expert e's f32 logit error (gpu-verification "The prefill
+/// router and top-k are checked against f64"). Returns whether the selections differ, which is
+/// allowed only for experts within both bounds of the f64 cutoff (the k-th largest f64 logit): a
+/// cutoff tie. Fails naming the first expert that is selected on one side only and is not tied.
+pub fn ids_match_f64(ids: &[u32], l64: &[f64], bound: &[f64]) -> Result<bool> {
+    let k = ids.len();
+    ensure!(k > 0 && k <= l64.len() && bound.len() == l64.len(), "{k} ids for {} logits and {} bounds", l64.len(), bound.len());
+    let mut order: Vec<usize> = (0..l64.len()).collect();
+    order.sort_by(|&a, &b| l64[b].total_cmp(&l64[a]).then(a.cmp(&b)));
+    let want: std::collections::BTreeSet<usize> = order[..k].iter().copied().collect();
+    let got: std::collections::BTreeSet<usize> = ids.iter().map(|&e| e as usize).collect();
+    ensure!(got.len() == k && got.iter().all(|&e| e < l64.len()), "the ids {ids:?} are not {k} distinct experts below {}", l64.len());
+    let cut = l64[order[k - 1]];
+    let tied = |e: usize| (l64[e] - cut).abs() <= bound[e] + bound[order[k - 1]];
+    for &e in got.symmetric_difference(&want) {
+        let side = if got.contains(&e) { "selected, but not in the f64 top-k" } else { "in the f64 top-k, but not selected" };
+        ensure!(tied(e), "expert {e} is {side}: its f64 logit {:.6e} is {:.3e} from the cutoff {cut:.6e}, over the bound {:.3e}",
+            l64[e], (l64[e] - cut).abs(), bound[e] + bound[order[k - 1]]);
+    }
+    Ok(got != want)
+}
+
 /// The grouped grid's M-tile bound for `tokens` tokens (kernel-planning "The grouped grid is
 /// bounded without reading the route table"): floor(T k / BM) + min(E, T k). Each expert with n
 /// rows has ceil(n / BM) <= floor(n / BM) + 1 tiles, and at most min(E, T k) experts have rows.

@@ -357,3 +357,65 @@ fn the_edge_matrix_dequantizes_block_by_block() {
 fn the_48_layer_flash_next_copy_is_471859200_bytes() {
     assert_eq!(shared_bf16::copy_bytes(48, 2560, 640), 471_859_200);
 }
+
+// ---- 5.1 and 5.2: the verify rows' host comparisons ----
+
+use sparkforge::moe_prefill::{ids_match_f64, route_files, RouteTable};
+
+#[test]
+fn ids_equal_to_the_f64_top_k_are_not_a_tie() {
+    let l64: Vec<f64> = (0..16).map(|e| e as f64).collect();
+    let b = vec![1e-6; 16];
+    assert!(!ids_match_f64(&[15, 14, 13], &l64, &b).unwrap());
+    // Order within the selection does not matter for the f64 comparison.
+    assert!(!ids_match_f64(&[13, 15, 14], &l64, &b).unwrap());
+}
+
+#[test]
+fn a_swap_at_the_cutoff_within_the_bound_is_a_tie_and_outside_it_fails_naming_the_expert() {
+    let mut l64: Vec<f64> = (0..16).map(|e| e as f64).collect();
+    l64[12] = 13.0 - 1e-7; // 12 and 13 level within the bounds
+    let b = vec![1e-6; 16];
+    assert!(ids_match_f64(&[15, 14, 12], &l64, &b).unwrap());
+    let e = format!("{:#}", ids_match_f64(&[15, 14, 3], &l64, &b).unwrap_err());
+    assert!(e.starts_with("expert 3 is selected, but not in the f64 top-k"), "{e}");
+    let e = format!("{:#}", ids_match_f64(&[15, 14, 14], &l64, &b).unwrap_err());
+    assert!(e.contains("not 3 distinct experts"), "{e}");
+}
+
+#[test]
+fn first_difference_names_the_field_and_index() {
+    let ids: Vec<i32> = (0..8 * 2).map(|i| (i * 7 % 13) as i32).collect();
+    let w: Vec<f32> = (0..16).map(|i| 0.1 * (1 + i % 3) as f32).collect();
+    let a = RouteTable::build(&ids, &w, 8, 2, 16, 4).unwrap();
+    assert_eq!(a.first_difference(&a.clone()), None);
+    let mut b = a.clone();
+    b.row_weight[5] = -b.row_weight[5];
+    assert_eq!(a.first_difference(&b).as_deref(), Some("row_weight[5]"));
+    let mut b = a.clone();
+    b.tiles.pop();
+    assert_eq!(a.first_difference(&b), Some(format!("tiles[{}]", a.tiles.len() - 1)));
+    let mut b = a.clone();
+    b.bm = 8;
+    assert!(a.first_difference(&b).unwrap().starts_with("shape"));
+    // -0 and +0 weights differ bitwise.
+    let mut z = a.clone();
+    z.row_weight[0] = 0.0;
+    let mut nz = z.clone();
+    nz.row_weight[0] = -0.0;
+    assert_eq!(z.first_difference(&nz).as_deref(), Some("row_weight[0]"));
+}
+
+#[test]
+fn route_files_lists_only_the_present_layers_in_order() {
+    let d = std::env::temp_dir().join(format!("sf-route-files-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    for l in [47, 0, 7] {
+        std::fs::write(d.join(format!("l{l:02}.bin")), b"x").unwrap();
+    }
+    std::fs::create_dir_all(d.join("l03.bin")).unwrap(); // a directory is not a route file
+    let got: Vec<u32> = route_files(&d, 48).into_iter().map(|(l, _)| l).collect();
+    assert_eq!(got, [0, 7, 47]);
+    assert_eq!(route_files(&d, 8).len(), 2);
+    std::fs::remove_dir_all(&d).unwrap();
+}
