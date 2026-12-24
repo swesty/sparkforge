@@ -200,6 +200,15 @@ fn a_route_table_build_refuses_short_buffers_naming_both_lengths() {
     assert_eq!(e(16_385, 2 * n, 2 * n, 2 * c), "a 16385-token route-table build is over the 16384-token plan");
 }
 
+#[test]
+fn a_replayed_route_naming_expert_512_is_refused_on_the_host() {
+    let (l, g) = plans(16_384);
+    let mut ids: Vec<i32> = (0..4 * 10).map(|i| i % 10).collect();
+    ids[2 * 10 + 7] = 512;
+    let e = sparkforge::moe_prefill::RouteTable::build(&ids, &[0.1; 40], 4, l.topk, l.experts, g.bm).unwrap_err();
+    assert_eq!(format!("{e:#}"), "token 2, slot 7: expert id 512 is not in 0..512");
+}
+
 // ---- 4.1: the layer call's host check ----
 
 const EXPERTS: &str = "layers.7.mlp.experts";

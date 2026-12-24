@@ -33,25 +33,25 @@ sparkforge-probes `SHA-777-moe-prefill-layer/` first.
   `gemm_moe_shared_down` (BF16) from the layer plan. Verify:
   - a `cargo test` shows the dense models' generated source and cache key unchanged;
   - a test shows Flash Next's manifest has the three entries with the plan's grid, block and shared memory.
-- [ ] 3.2 Generate `moe_prefill_topk` (D2). Verify: a `cargo test` checks the generated source compiles in the NVRTC
+- [x] 3.2 Generate `moe_prefill_topk` (D2). Verify: a `cargo test` checks the generated source compiles in the NVRTC
   test harness, and a `--features cuda` test on spark-5 gives the two kernel-codegen top-k scenarios (tie at the cutoff
   to the lower id, identical tokens) exactly.
-- [ ] 3.3 Generate `moe_route_count`, `moe_route_scan` and `moe_route_scatter` (D3). Verify: a `--features cuda` test
+- [x] 3.3 Generate `moe_route_count`, `moe_route_scan` and `moe_route_scatter` (D3). Verify: a `--features cuda` test
   on spark-5 builds tables from random routes of 1, 31, 32, 33, 4,096 and 16,384 tokens and from the ten-experts route,
   and each equals `RouteTable::build`. The 16,384-token build is repeated and is bitwise identical.
-- [ ] 3.4 Generate `mx8_to_bf16` (D4) and `moe_prefill_shared_combine` (D5), plus `silu_mul` at INTER = 640 if no
+- [x] 3.4 Generate `mx8_to_bf16` (D4) and `moe_prefill_shared_combine` (D5), plus `silu_mul` at INTER = 640 if no
   generated `silu_mul` already has that width. Verify: a `--features cuda` test checks every finite E4M3 code under
   scale bytes 10, 127 and 246 bitwise against a host dequantization, and checks that a gate logit of -200 writes zero.
 
 ## 4. Host side
 
-- [ ] 4.1 Add `DeviceRoutes::build` (D3): the plan's shape, from the layer call's top-k buffers or from host-validated
+- [x] 4.1 Add `DeviceRoutes::build` (D3): the plan's shape, from the layer call's top-k buffers or from host-validated
   routes. Verify: `cargo test` covers the host refusals (id 512, an ids buffer of 163,839 for 16,384 tokens), and no
   other constructor of `DeviceRoutes` exists (`grep`).
-- [ ] 4.2 Add `SharedBf16::build` (D4): the scale-range check that names the layer, matrix, position and value, then
+- [x] 4.2 Add `SharedBf16::build` (D4): the scale-range check that names the layer, matrix, position and value, then
   the copy. Verify: `cargo test` checks the range edges 9, 10, 246 and 247 on host bytes, and a `--features cuda` test
   builds the 48-layer size of 471,859,200 bytes from synthetic buffers.
-- [ ] 4.3 Add `MoePrefillScratch` and `moe_prefill::layer` (D6), with every check in the spec before the first launch.
+- [x] 4.3 Add `MoePrefillScratch` and `moe_prefill::layer` (D6), with every check in the spec before the first launch.
   Verify: `cargo test` covers 16,385 tokens on a 16,384 plan, a logits buffer one element short, and expert buffers of
   another layer shape, each failing before any launch with the names the spec gives.
 - [ ] 4.4 Update `docs/kernels.md` with the new kernels and the layer call's order. Verify: the kernels' names in the

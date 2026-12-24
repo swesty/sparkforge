@@ -66,6 +66,13 @@ fn assert_routes_match(logits: &[f32], ids: &[i32], w: &[f32]) {
 // ---- 3.2: the top-k ----
 
 #[test]
+fn nvrtc_compiles_every_layer_kernel_into_the_engine() {
+    for k in codegen::MOE_LAYER_PREFILL_KERNELS {
+        assert!(fx().e.func(k).is_some(), "{k} is not in the compiled engine");
+    }
+}
+
+#[test]
 fn a_tie_at_the_cutoff_goes_to_the_lower_id() {
     let e = fx().l.experts as usize;
     let mut logits = vec![0f32; 2 * e];
