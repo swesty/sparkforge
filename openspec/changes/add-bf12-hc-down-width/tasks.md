@@ -16,10 +16,10 @@
 
 ## 3. GB10 measurement and documentation
 
-- [ ] 3.1 Lane stop (ask the user first). On spark-5, run `tools/save-run.sh SHA-1322 widths-auto -- verify configs/qwen3.8-flash-next-nvfp4.json --bench --verify-rows 2,3,4,5,6,7,8` under the default storage. Verify: every row passes; all 14 HC down width rows say every token has the 12-bit M = 1 bits; the width-5 and width-8 estimates sum 11 classes. Record the host, CUDA version, the 12-bit HC down times at M = 2..8 and their per-token slope, and the estimates against the checkpoint run's 49.74 / 70.95 ms.
-- [ ] 3.2 In the same lane stop, run `tools/save-run.sh SHA-1322 widths-checkpoint -- verify configs/qwen3.8-flash-next-nvfp4.json --bench --bf16-storage checkpoint --verify-rows 2,3,4,5,6,7,8`. Verify: the BF16 width rows still pass, and their times are within the merged run's spread.
-- [ ] 3.3 Update `knowledge/playbooks/hyperconnection.md`: Last checked 2026-12-25; a published row for NyoomFloat12; a "Tried" row with the 12-bit width measurements; an open question on the per-token prologue, decided by the slope from 3.1. Update `knowledge/playbooks/gemv-m2-5.md` to drop "planned until SHA-1322" and add the auto rows. Verify: `cargo test --test knowledge`.
-- [ ] 3.4 `openspec validate add-bf12-hc-down-width --strict` passes. Verify: the command's output.
+- [x] 3.1 Lane stop (ask the user first). On spark-5, run `tools/save-run.sh SHA-1322 widths-auto -- verify configs/qwen3.8-flash-next-nvfp4.json --bench --verify-rows 2,3,4,5,6,7,8` under the default storage. Verify: every row passes; all 14 HC down width rows say every token has the 12-bit M = 1 bits; the width-5 and width-8 estimates sum 11 classes. Record the host, CUDA version, the 12-bit HC down times at M = 2..8 and their per-token slope, and the estimates against the checkpoint run's 49.74 / 70.95 ms.
+- [x] 3.2 In the same lane stop, run `tools/save-run.sh SHA-1322 widths-checkpoint -- verify configs/qwen3.8-flash-next-nvfp4.json --bench --bf16-storage checkpoint --verify-rows 2,3,4,5,6,7,8`. Verify: the BF16 width rows still pass, and their times are within the merged run's spread.
+- [x] 3.3 Update `knowledge/playbooks/hyperconnection.md`: Last checked 2026-12-25; a published row for NyoomFloat12; a "Tried" row with the 12-bit width measurements; an open question on the per-token prologue, decided by the slope from 3.1. Update `knowledge/playbooks/gemv-m2-5.md` to drop "planned until SHA-1322" and add the auto rows. Verify: `cargo test --test knowledge`.
+- [x] 3.4 `openspec validate add-bf12-hc-down-width --strict` passes. Verify: the command's output.
 
 ## Workflow follow-up
 
