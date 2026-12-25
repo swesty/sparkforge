@@ -390,6 +390,7 @@ pub fn check_launch<B>(p: &MoePrefillPlan, l: &GroupedLayer<B>, tokens: u32, rou
 /// and a counts buffer of at least the blocks' counts (`ids`, `weights` and `counts` are their
 /// lengths in entries). Each refusal names both lengths.
 pub fn check_table_build(l: &MoeLayerPrefillPlan, tokens: u32, ids: usize, weights: usize, counts: usize) -> Result<()> {
+    check_route_block(l)?;
     ensure!(tokens > 0, "a route-table build needs at least one token");
     ensure!(tokens <= l.tokens, "a {tokens}-token route-table build is over the {}-token plan", l.tokens);
     let n = tokens as usize * l.topk as usize;
@@ -439,6 +440,7 @@ pub const ROUTE_ARGS: [&str; 5] = ["row_token", "row_weight", "slot_row", "tiles
 ///   buffers are `experts`' own; `bound` gives the rest.
 pub fn check_layer<B>(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, experts: &GroupedLayer<B>, tokens: u32, mode: Combine, bound: &[Bound]) -> Result<()> {
     let layer = experts.name();
+    check_route_block(l).with_context(|| layer.to_string())?;
     ensure!(tokens > 0, "{layer}: a layer call needs at least one token");
     ensure!(tokens <= l.tokens, "{layer}: a {tokens}-token chunk is over the {}-token MoE-layer plan", l.tokens);
     ensure!((g.tokens, g.experts, g.topk, g.hidden) == (l.tokens, l.experts, l.topk, l.hidden),
@@ -471,6 +473,28 @@ pub fn check_layer<B>(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, experts: &Gro
         let b = experts.bound.iter().chain(bound).find(|b| b.arg == need.arg).ok_or_else(|| anyhow::anyhow!("{layer}: no {} buffer is bound", need.arg))?;
         check_bound(layer, &need, b, tokens)?;
     }
+    Ok(())
+}
+
+/// The largest difference between one token's device top-k weights `got` and the host's `want`, or
+/// the first slot whose weight or difference is NaN or infinite (codex-review fp:74fe8ee1835c:
+/// `f64::max` drops a NaN, so such a weight passed).
+pub fn weight_error(got: &[f32], want: &[f64]) -> std::result::Result<f64, usize> {
+    let mut worst = 0f64;
+    for (j, (&g, &w)) in got.iter().zip(want).enumerate() {
+        let d = (f64::from(g) - w).abs();
+        if !d.is_finite() {
+            return Err(j);
+        }
+        worst = worst.max(d);
+    }
+    Ok(worst)
+}
+
+/// Fails unless the plan's route block, which the table's buffers and launches divide by, is at
+/// least one token (codex-review fp:3b05719aabaf: a plan changed to 0 panicked).
+pub fn check_route_block(l: &MoeLayerPrefillPlan) -> Result<()> {
+    ensure!(l.route_block > 0, "the layer plan's route block is 0 tokens; the route table counts tokens in blocks of at least 1");
     Ok(())
 }
 
@@ -726,6 +750,26 @@ pub struct InterStage {
     pub worst_steps: f64,
     /// Values whose code or block scale differs from decode's activation rounded the same way.
     pub flips: usize,
+    /// Blocks whose stored scale is larger than any the prefill's quantizer could have picked
+    /// within [`INTER_STEPS`] of decode's activation ([`scale_fits`]); any fails the stage.
+    pub bad_scales: usize,
+}
+
+/// Whether a stored block scale byte could come from a quantizer whose values are within
+/// [`INTER_STEPS`] steps of decode's activation block of absolute maximum `amax` (codex-review
+/// fp:b3a8c345f9c6: zero codes under an inflated scale are within a few steps of anything). With
+/// S the stored scale and A = amax / (6 `input_scale`), the quantizer picked S as the E4M3 rounding of
+/// its own block's A', so S <= (17/16) A' + 2^-10; each stored value is within a step of the
+/// prefill's activation and W = [`INTER_STEPS`] steps of decode's, so |A' - A| <= (W + 1) max(S, 2^-9) / 6.
+/// Hence S (1 - (17/16)(W + 1)/6) <= (17/16) A + 2^-10 once S >= 2^-9; a smaller S needs no bound.
+/// A NaN or negative byte never fits. A scale too small is caught by the steps themselves.
+pub fn scale_fits(byte: u8, amax: f64, input_scale: f32) -> bool {
+    if byte > E4M3_MAX {
+        return false;
+    }
+    let s = crate::fp4::e4m3(byte);
+    let a = amax / (6.0 * f64::from(input_scale));
+    s < 2f64.powi(-9) || s * (1.0 - 17.0 / 16.0 * (INTER_STEPS + 1.0) / 6.0) <= 17.0 / 16.0 * a + 2f64.powi(-10)
 }
 
 /// Stages one slot's intermediate: see [`InterStage`]. `act.len()` is `n`, a multiple of 16.
@@ -738,6 +782,8 @@ pub fn inter_stage(stored: &[u8], act: &[u16], input_scale: f32) -> Result<Inter
     let want = crate::fp4::quantize_rows_f32(&d, n, crate::fp4::global_scale(input_scale));
     let (wc, ws) = crate::fp4::unpermute_rows(&want, n);
     let (mut values, mut worst_steps, mut flips) = (Vec::with_capacity(n), 0f64, 0usize);
+    let bad_scales = d.as_chunks::<16>().0.iter().zip(&scales)
+        .filter(|(blk, &b)| !scale_fits(b, blk.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs())), input_scale)).count();
     for j in 0..n {
         let p = crate::fp4::dequant(&codes, &scales, n, 0, j) * is;
         let step = crate::fp4::e4m3(scales[j / 16]).max(2f64.powi(-9)) * is;
@@ -746,7 +792,7 @@ pub fn inter_stage(stored: &[u8], act: &[u16], input_scale: f32) -> Result<Inter
         flips += usize::from(p != crate::fp4::dequant(&wc, &ws, n, 0, j) * is);
         values.push(p);
     }
-    Ok(InterStage { values, worst_steps, flips })
+    Ok(InterStage { values, worst_steps, flips, bad_scales })
 }
 
 /// `f(0..n)` in order, split across the machine's threads (the f64 references).
@@ -1165,6 +1211,20 @@ mod device {
                     .arg(&mut self.row_token).arg(&mut self.row_weight).arg(&mut self.slot_row).arg(&t).launch(c(blocks, ethreads))?;
             }
             self.shape.tokens = tokens;
+            Ok(())
+        }
+
+        /// Fills the table with values a rebuild always overwrites and no check accepts: every row
+        /// names token 0 with a NaN weight, every slot row 0, and no M-tile. The shape is kept, so a
+        /// layer call that skipped its rebuild runs on these and fails its checks instead of reusing
+        /// an earlier call's table (codex-review fp:5e8f0719fcea). Every index stays in range.
+        pub fn invalidate(&mut self, s: &Arc<CudaStream>) -> Result<()> {
+            s.memset_zeros(&mut self.row_token)?;
+            s.memset_zeros(&mut self.slot_row)?;
+            s.memset_zeros(&mut self.tiles)?;
+            s.memset_zeros(&mut self.tile_count)?;
+            let nan = vec![f32::NAN; self.row_weight.len()];
+            s.memcpy_htod(&nan, &mut self.row_weight)?;
             Ok(())
         }
 

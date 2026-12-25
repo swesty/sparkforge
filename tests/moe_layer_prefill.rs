@@ -819,3 +819,85 @@ fn the_routed_check_rebuilds_the_intermediate_from_x_and_catches_one_that_never_
     q1[5] ^= 0x10;
     assert_eq!(routed_check(&bank, &x, s.input_scale[0], &table, &q1, &inter, &tokens, &cols).unwrap().quant_bad, 1);
 }
+
+// ---- codex-review cycle 4 ----
+
+#[test]
+fn an_inflated_block_scale_over_zero_codes_fails_the_intermediate_stage() {
+    // fp:b3a8c345f9c6: 640 decode activations of 1.0 at input scale 1.0, and a stored row of zero
+    // codes under the finite scale 448 in every block. Its values are all 0, 1/448 steps from 1.0,
+    // under the 3-step bar; the scale bound catches every block.
+    use sparkforge::fp4::{quant_row_bytes, unpermute_rows};
+    use sparkforge::moe_prefill::{inter_stage, scale_fits, E4M3_MAX, INTER_STEPS};
+    use sparkforge::reference::f2bf;
+    let n = 640;
+    let act = vec![f2bf(1.0); n];
+    // A stored row: n/2 code bytes, then n/16 block scales, then the pad.
+    let mut row = vec![0u8; quant_row_bytes(n)];
+    row[n / 2..n / 2 + n / 16].fill(E4M3_MAX);
+    let (codes, scales) = unpermute_rows(&row, n);
+    assert!(codes.iter().all(|&c| c == 0) && scales == vec![E4M3_MAX; n / 16]);
+    let stage = inter_stage(&row, &act, 1.0).unwrap();
+    assert!((stage.worst_steps - 1.0 / 448.0).abs() < 1e-12 && stage.worst_steps <= INTER_STEPS, "the steps alone pass it: {}", stage.worst_steps);
+    assert_eq!(stage.bad_scales, n / 16);
+    // The bound: a saturated scale fits a block whose values reach its range, not one of 1.0.
+    assert!(!scale_fits(E4M3_MAX, 1.0, 1.0) && scale_fits(E4M3_MAX, 448.0 * 6.0, 1.0));
+    assert!(!scale_fits(0x7f, 1e9, 1.0), "a NaN byte never fits");
+}
+
+#[test]
+fn a_quantizer_within_the_bar_never_trips_the_scale_bound() {
+    // Random activation blocks spanning normal and subnormal scales; the stored row quantizes the
+    // decode block moved by up to one step per value (more than the real check's 1.04), and the
+    // decode block alone (no move). No block's scale may fail.
+    use sparkforge::fp4::{e4m3, quantize_rows_f32, unpermute_rows};
+    use sparkforge::moe_prefill::{inter_stage, scale_fits};
+    use sparkforge::reference::{bf2f, f2bf, Rng};
+    let mut rng = Rng(0x5ca1e);
+    let n = 64;
+    let mut checked = 0;
+    for trial in 0..4000 {
+        let mag = 2f64.powi(-14 + (trial % 24) as i32);
+        let d: Vec<f32> = (0..n).map(|_| bf2f(f2bf(((rng.next_u64() % 2001) as f64 / 1000.0 - 1.0) as f32 * mag as f32))).collect();
+        let is = [1.0f32, 0.0123, 3.5][trial % 3];
+        let base = quantize_rows_f32(&d, n, 1.0 / is);
+        let (_, sc) = unpermute_rows(&base, n);
+        let moved: Vec<f32> = d.iter().enumerate().map(|(j, &v)| {
+            let step = (e4m3(sc[j / 16]).max(2f64.powi(-9)) * f64::from(is)) as f32;
+            v + step * (((rng.next_u64() % 2001) as f32 / 1000.0) - 1.0)
+        }).collect();
+        for stored in [base.clone(), quantize_rows_f32(&moved, n, 1.0 / is)] {
+            let act: Vec<u16> = d.iter().map(|&v| f2bf(v)).collect();
+            let st = inter_stage(&stored, &act, is).unwrap();
+            if st.worst_steps <= sparkforge::moe_prefill::INTER_STEPS {
+                assert_eq!(st.bad_scales, 0, "trial {trial}, scale {is}, magnitude {mag:e}");
+                checked += 1;
+            }
+        }
+        let _ = scale_fits;
+    }
+    assert!(checked > 7000, "{checked}");
+}
+
+#[test]
+fn a_nan_top_k_weight_fails_naming_its_slot() {
+    // fp:74fe8ee1835c: f64::max drops a NaN, so the weight check passed one.
+    use sparkforge::moe_prefill::weight_error;
+    assert_eq!(weight_error(&[0.5, 0.25], &[0.5, 0.25]), Ok(0.0));
+    assert_eq!(weight_error(&[0.5, f32::NAN, 0.25], &[0.5, 0.25, 0.25]), Err(1));
+    assert_eq!(weight_error(&[f32::INFINITY], &[0.5]), Err(0));
+    assert!((weight_error(&[0.5, 0.26], &[0.5, 0.25]).unwrap() - 0.01).abs() < 1e-7);
+}
+
+#[test]
+fn a_zero_route_block_is_refused_without_a_panic() {
+    // fp:3b05719aabaf: the scratch sizes and the table's checks divide by it.
+    let (mut l, g) = plans(16_384);
+    let f = fakes(&g);
+    let x = experts(&g, &f);
+    l.route_block = 0;
+    let e = format!("{:#}", check_layer(&l, &g, &x, 16_384, Combine::Atomic, &bind_layer(&plans(16_384).0, &g, 16_384)).unwrap_err());
+    assert!(e.contains("the layer plan's route block is 0 tokens"), "{e}");
+    let e = format!("{:#}", check_table_build(&l, 16_384, 1 << 20, 1 << 20, 1 << 24).unwrap_err());
+    assert!(e.contains("the layer plan's route block is 0 tokens"), "{e}");
+}

@@ -130,12 +130,18 @@ struct Outputs {
     acc: Vec<u16>,
 }
 
+/// A layer call's routing as read back: logits and weights as bits, ids, and the route table.
+type Routing = (Vec<u32>, Vec<i32>, Vec<u32>, RouteTable);
+
 /// BF16 NaN, the accumulator's preset: a layer call overwrites every element it owns.
 const NAN_BF16: u16 = 0x7fc0;
 
-/// Fills every scratch buffer a layer call writes after the route table with 0xff bytes: NaN in
-/// f32 and BF16, and in NVFP4 rows a NaN block scale.
-fn poison(s: &std::sync::Arc<cudarc::driver::CudaStream>, sc: &mut mp::MoePrefillScratch) -> Result<()> {
+/// Fills every scratch buffer a layer call writes. The buffers after the route table get 0xff
+/// bytes: NaN in f32 and BF16, and in NVFP4 rows a NaN block scale. The routing buffers get values
+/// that keep every index the kernels take from them in range (codex-review fp:5e8f0719fcea): logits
+/// of -7, ids 0..k for every token (distinct experts, as the count kernel needs), NaN weights, zero
+/// counts and an invalidated route table ([`mp::DeviceRoutes::invalidate`]).
+fn poison(s: &std::sync::Arc<cudarc::driver::CudaStream>, sc: &mut mp::MoePrefillScratch, k: usize) -> Result<()> {
     fn fill<T>(s: &std::sync::Arc<cudarc::driver::CudaStream>, b: &mut CudaSlice<T>) -> Result<()> {
         use cudarc::driver::DevicePtrMut;
         let n = b.num_bytes();
@@ -143,6 +149,14 @@ fn poison(s: &std::sync::Arc<cudarc::driver::CudaStream>, sc: &mut mp::MoePrefil
         // SAFETY: the whole allocation, on its own stream.
         unsafe { cudarc::driver::result::memset_d8_async(ptr, 0xff, n, s.cu_stream())? };
         Ok(())
+    }
+    s.memcpy_htod(&vec![-7.0f32; sc.logits.len()], &mut sc.logits)?;
+    let ids: Vec<i32> = (0..sc.ids.len()).map(|i| (i % k) as i32).collect();
+    s.memcpy_htod(&ids, &mut sc.ids)?;
+    fill(s, &mut sc.weights)?;
+    s.memset_zeros(&mut sc.counts)?;
+    if let Some(r) = sc.routes.as_mut() {
+        r.invalidate(s)?;
     }
     fill(s, &mut sc.q)?;
     fill(s, &mut sc.inter)?;
@@ -260,7 +274,7 @@ impl Ctx<'_> {
         let mut acc = s.memcpy_stod(&vec![NAN_BF16; tu * h])?;
         let run = |mode: Combine, scratch: &mut mp::MoePrefillScratch, acc: &mut CudaSlice<u16>| -> Result<Vec<u16>> {
             s.memcpy_htod(&vec![NAN_BF16; tu * h], acc)?;
-            poison(&s, scratch)?;
+            poison(&s, scratch, k)?;
             mp::layer(e, l, g, &w, &d_x, t, scratch, acc, mode)?;
             s.synchronize()?;
             Ok(s.memcpy_dtov(acc)?)
@@ -281,8 +295,19 @@ impl Ctx<'_> {
         };
         let qn = tu * crate::fp4::quant_row_bytes(h);
         let q = s.memcpy_dtov(&scratch.q.slice(0..qn))?;
+        // What a later call left in the routing buffers: its logits (as bits), ids, weights and table.
+        let routing = |scratch: &mp::MoePrefillScratch| -> Result<Routing> {
+            Ok((s.memcpy_dtov(&scratch.logits.slice(0..tu * ne))?.iter().map(|v| v.to_bits()).collect(),
+                s.memcpy_dtov(&scratch.ids.slice(0..n))?,
+                s.memcpy_dtov(&scratch.weights.slice(0..n))?.iter().map(|v| v.to_bits()).collect(),
+                scratch.routes.as_ref().context("the layer call built no route table")?.download(&s)?))
+        };
+        let ordered_routing = (out.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), out.ids.clone(),
+                               out.weights.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), out.table.clone());
         let acc_repeat = run(Combine::Ordered, scratch, &mut acc)?;
+        let repeat_routing = routing(scratch)? == ordered_routing;
         let acc_atomic = run(Combine::Atomic, scratch, &mut acc)?;
+        let atomic_routing = routing(scratch)? == ordered_routing;
         // The atomic call's quantized x and intermediate are the ordered call's, bitwise: the same x
         // and routes, and each was poisoned before the call.
         let atomic_same = s.memcpy_dtov(&scratch.q.slice(0..qn))? == q && s.memcpy_dtov(&scratch.inter.slice(0..out.inter.len()))? == out.inter;
@@ -299,7 +324,16 @@ impl Ctx<'_> {
             "the layer's BF16 shared copy differs from the host dequantization");
         drop(copy);
 
+        // Each call's routing is the ordered call's, bitwise: each started from poisoned buffers, so a
+        // stage one call skipped leaves its poison.
+        let same = repeat_routing && atomic_routing;
+        let routing_err = if same { 0.0 } else { f64::INFINITY };
+        let routing_kernels = ["gemm_moe_router", "moe_prefill_topk", "moe_route_count", "moe_route_scan", "moe_route_scatter"];
+        self.push_covering("moe_prefill_topk", &routing_kernels, format!("{tu} tok: the repeat and atomic calls' logits, ids, weights and route table {} the ordered call's, from poisoned buffers{}",
+            if same { "equal" } else { "DIFFER from" }, match (repeat_routing, atomic_routing) { (false, _) => " (repeat differs)", (_, false) => " (atomic differs)", _ => "" }),
+            routing_err, None, 0.0);
         let errs = [
+            routing_err,
             self.router_rows(l, r, &x, &out)?,
             self.table_row(g, &out, "router ids")?,
             self.routed_rows(g, r, &x, &q, &out, atomic_same)?,
@@ -352,8 +386,14 @@ impl Ctx<'_> {
             if got != want && bad.is_none() {
                 bad = Some(format!("token {t}: ids {got:?}, moe::route {want:?}"));
             }
-            for (j, &w) in ww.iter().enumerate() {
-                werr = werr.max((f64::from(out.weights[t * k + j]) - w).abs());
+            match mp::weight_error(&out.weights[t * k..][..k], &ww) {
+                Ok(e) => werr = werr.max(e),
+                Err(j) => {
+                    werr = f64::INFINITY;
+                    if bad.is_none() {
+                        bad = Some(format!("token {t}, slot {j}: weight {}", out.weights[t * k + j]));
+                    }
+                }
             }
             match mp::ids_match_f64(&got, &per[t].0, &per[t].1) {
                 Ok(tie) => ties += usize::from(tie),

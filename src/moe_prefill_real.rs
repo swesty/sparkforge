@@ -53,6 +53,8 @@ pub struct LayerResult {
     pub gu_worst_expert: u32,
     pub gu_flips: usize,
     pub gu_values: usize,
+    /// Blocks whose stored scale no quantizer within the bar could pick ([`mp::scale_fits`]).
+    pub gu_bad_scales: usize,
     /// The production (atomic) output against the ordered one, in units of its bound
     /// ([`mp::atomic_steps`]: at most 1 passes), and its worst token.
     pub atomic_steps: f64,
@@ -66,15 +68,15 @@ impl LayerResult {
     /// tie compared nothing: codex-review fp:91d9791f254e), the intermediate within
     /// [`mp::INTER_STEPS`], no token's output at or over 1/64, and the atomic output within its bound.
     pub fn passed(&self) -> bool {
-        self.compared > 0 && self.over == 0 && self.gu_worst_steps <= mp::INTER_STEPS && self.atomic_steps <= 1.0
+        self.compared > 0 && self.over == 0 && self.gu_worst_steps <= mp::INTER_STEPS && self.gu_bad_scales == 0 && self.atomic_steps <= 1.0
     }
 }
 
 impl LayerResult {
     /// The line `load-weights` prints for the layer.
     pub fn line(&self) -> String {
-        format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie); gate·up: intermediate within {:.2} steps of decode's (token {}, expert {}; bar {}), {} of {} values rounded differently; down on the prefill's rows: ordered output's largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64; atomic output at {:.2} of its bound from the ordered (token {}); against plain W4A16 decode: median {:.3e}, largest {:.3e}",
-            self.layer, self.compared, self.ties, self.gu_worst_steps, self.gu_worst_token, self.gu_worst_expert, mp::INTER_STEPS, self.gu_flips, self.gu_values,
+        format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie); gate·up: intermediate within {:.2} steps of decode's (token {}, expert {}; bar {}), {} of {} values rounded differently, {} block scales over their bound; down on the prefill's rows: ordered output's largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64; atomic output at {:.2} of its bound from the ordered (token {}); against plain W4A16 decode: median {:.3e}, largest {:.3e}",
+            self.layer, self.compared, self.ties, self.gu_worst_steps, self.gu_worst_token, self.gu_worst_expert, mp::INTER_STEPS, self.gu_flips, self.gu_values, self.gu_bad_scales,
             self.max_diff, self.worst_token, self.median_diff, self.over, self.atomic_steps, self.atomic_worst_token, self.w4a16_median, self.w4a16_max)
     }
 }
@@ -100,7 +102,7 @@ pub fn summarize(layer: u32, diffs: &[(usize, f64)], w4a16: &[f64], ties: usize)
     let over = diffs.iter().filter(|d| d.1.is_nan() || d.1 >= crate::verify::TOL).count();
     let w4a16_max = w4a16.iter().copied().fold(0f64, |m, d| if d.is_nan() { d } else { m.max(d) });
     LayerResult { layer, max_diff, worst_token, median_diff, over, ties, w4a16_median: median(w4a16), w4a16_max,
-                  gu_worst_steps: 0.0, gu_worst_token: 0, gu_worst_expert: 0, gu_flips: 0, gu_values: 0, atomic_steps: 0.0, atomic_worst_token: 0, compared: diffs.len() }
+                  gu_worst_steps: 0.0, gu_worst_token: 0, gu_worst_expert: 0, gu_flips: 0, gu_values: 0, gu_bad_scales: 0, atomic_steps: 0.0, atomic_worst_token: 0, compared: diffs.len() }
 }
 
 /// The index of the load plan's buffer `layers.<layer>.mlp.<suffix>` (or a name ending in
@@ -247,7 +249,7 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
             }
         }
         let (mut diffs, mut gaps, mut ties) = (Vec::with_capacity(TOKENS), Vec::with_capacity(TOKENS), 0usize);
-        let (mut gu_worst, mut gu_flips) = ((0usize, 0f64, 0u32), 0usize);
+        let (mut gu_worst, mut gu_flips, mut gu_bad_scales) = ((0usize, 0f64, 0u32), 0usize, 0usize);
         for t in 0..TOKENS {
             let (xt, xqt) = (d_x.slice(t * h..(t + 1) * h), d_xq.slice(t * h..(t + 1) * h));
             // SAFETY (every launch below): the loaded buffers are the decode binding's (router
@@ -305,6 +307,7 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
                     gu_worst = (t, stage.worst_steps, e);
                 }
                 gu_flips += stage.flips;
+                gu_bad_scales += stage.bad_scales;
                 for (dst, &v) in staged[slot * inter..][..inter].iter_mut().zip(&stage.values) {
                     *dst = f2bf(v as f32);
                 }
@@ -320,7 +323,7 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
             gaps.push(rel_diff(&got[t * h..][..h], &plain));
         }
         let mut r = summarize(layer, &diffs, &gaps, ties);
-        (r.gu_worst_token, r.gu_worst_steps, r.gu_worst_expert, r.gu_flips, r.gu_values) = (gu_worst.0, gu_worst.1, gu_worst.2, gu_flips, (TOKENS - ties) * k * inter);
+        (r.gu_worst_token, r.gu_worst_steps, r.gu_worst_expert, r.gu_flips, r.gu_values, r.gu_bad_scales) = (gu_worst.0, gu_worst.1, gu_worst.2, gu_flips, (TOKENS - ties) * k * inter, gu_bad_scales);
         (r.atomic_worst_token, r.atomic_steps) = atomic_worst;
         results.push(r);
     }
