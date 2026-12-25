@@ -85,6 +85,16 @@ rotated over copies spanning 3 × L2; the route table and the routed stages time
 - Checks in the same run: the router's f32 logits within 0.001 of their accumulation bound, the top-k equal to
   `moe::route` on the device logits, 97 device route tables bitwise equal to the host's, and the ordered layer within
   2.5e-3 of its f64 reference.
+- **Real weights (measured, spark-5, probes `SHA-777-moe-prefill-layer/real-check`, run 4 passes).** On the Flash Next
+  checkpoint, layers 0 and 47, 64 random unit-RMS tokens, the prefill picks the same experts as decode on every token.
+  W4A4 prefill differs from W4A16 decode by a median 0.09–0.13 of a token's largest MoE output value (largest 0.24):
+  that is NVFP4 activation rounding, reproduced in f64 on the host (`w4a4_gap.py`), not a kernel error. vLLM's b12x
+  prefill makes the same W4A4 choice; whether it costs end-to-end quality is unmeasured. A check against decode has to
+  feed decode the prefill's rounding and stage it: re-rounding decode's BF16 intermediate flips E2M1 codes and E4M3
+  scales near thresholds (median 0.011–0.019 in the host model), and the BF16 atomic combine adds 0.006–0.008 (largest
+  0.019) on its own. Staged, the intermediate is within 1.04 block steps of decode's and the ordered output within
+  7.9e-3; the atomic output is at 0.73 of its bound. The gate/up `input_scale` is one value over the 512 experts in
+  both layers; `down`'s varies per expert (249 and 286 distinct values).
 
 ## What the measurements say
 
