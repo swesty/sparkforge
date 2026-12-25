@@ -530,6 +530,17 @@ fn a_staging_clause_reports_bits_and_share_of_m1() {
     assert_eq!(staging_clause("x through L1/L2", 0, None, None, false), "; x through L1/L2 (0 B): ROWS DIFFER FROM M = 1");
 }
 
+/// The weight prologue of HyperConnection down width kernel `down` in `src`: its text from its
+/// entry to its own dependency wait, which must come before its per-token loop. The search stops at
+/// the next kernel, so another kernel's wait cannot stand in; `None` when `down` has no wait there.
+fn hc_width_prologue<'a>(src: &'a str, down: &str) -> Option<&'a str> {
+    let body = &src[src.find(&format!("\n{down}("))?..];
+    let end = ["\nnamespace ", "\nextern \"C\""].iter().filter_map(|m| body[1..].find(m).map(|e| e + 1)).min().unwrap_or(body.len());
+    let kernel = &body[..end];
+    let wait = kernel.find("pdl_entry();")?;
+    (wait < kernel.find("for (int m = 0; m < M; ++m)")?).then(|| &kernel[..wait])
+}
+
 /// Under `auto` storage Flash Next's HyperConnection down linears are stored in 12 bits, and their
 /// width variants are generated with the 12-bit kernel's arguments: the 12-bit fill of the width
 /// template, which decodes the row's weights before the dependency wait. The checkpoint storage's
@@ -537,11 +548,9 @@ fn a_staging_clause_reports_bits_and_share_of_m1() {
 #[test]
 fn a_12_bit_hyperconnection_down_width_is_generated() {
     let build = |storage| plan::build_stored(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![5] }, storage).unwrap();
-    // The width kernel's text from its entry to its dependency wait: the weight prologue.
+    let source = |g: &codegen::Generated| g.files.iter().find(|(n, _)| n == "model.cu").expect("model.cu").1.clone();
     let prologue = |g: &codegen::Generated, down: &str| -> String {
-        let src = &g.files.iter().find(|(n, _)| n == "model.cu").expect("model.cu").1;
-        let at = src.find(&format!("\n{down}(")).unwrap_or_else(|| panic!("{down} has source"));
-        src[at..at + src[at..].find("pdl_entry();").expect("waits")].to_string()
+        hc_width_prologue(&source(g), down).unwrap_or_else(|| panic!("{down} waits before its token loop")).to_string()
     };
     let auto = build(plan::Bf16Storage::Auto);
     let g = codegen::generate(&auto);
@@ -552,6 +561,13 @@ fn a_12_bit_hyperconnection_down_width_is_generated() {
         assert!(prologue(&g, down).contains("decode8("), "{down} decodes before the wait");
     }
     assert!(!auto.notes.iter().any(|n| n.contains("stays planned: hc_down")), "{:?}", auto.notes);
+    // Without its own wait the kernel fails the check, though the kernels after it still wait.
+    let src = source(&g);
+    let at = src.find("\ngemv_hc_down_inject_m5(").expect("source");
+    let cut = at + src[at..].find("  pdl_entry();\n").expect("waits");
+    let no_wait = format!("{}{}", &src[..cut], &src[cut + "  pdl_entry();\n".len()..]);
+    assert!(hc_width_prologue(&no_wait, "gemv_hc_down_inject_m5").is_none());
+    assert!(no_wait[cut..].contains("pdl_entry();") && hc_width_prologue(&no_wait, "gemv_hc_down_final_m5").is_some());
     assert!(g.kernels.iter().any(|k| k.entry == "gemv_hc_up_m5" && k.status == "generated"));
     let checkpoint = build(plan::Bf16Storage::Checkpoint);
     let g = codegen::generate(&checkpoint);

@@ -4066,16 +4066,21 @@ impl Ctx<'_> {
                     let copies = self.hc_copies(MixerDims { sn, h, l, n }.down_bytes(true));
                     let (rd, ri) = (rows_bytes(l, r) as usize, (rows_bytes(n - l, r) as usize).max(16));
                     let (pd, pi) = (s.alloc_zeros::<u8>(copies * rd)?, s.alloc_zeros::<u8>(copies * ri)?);
-                    let (td, ed) = (s.alloc_zeros::<u32>(table_bytes(l) as usize / 4)?, s.alloc_zeros::<u32>((escape_slots(l, r) as usize).max(1))?);
-                    let (ti, ei) = (s.alloc_zeros::<u32>(table_bytes(n - l) as usize / 4)?, s.alloc_zeros::<u32>((escape_slots(n - l, r) as usize).max(1))?);
+                    // Each copy has its own zeroed row table, rotated with its rows. The escape tables are
+                    // never read: zeroed rows hold no escape code.
+                    let (tld, tli) = (table_bytes(l) as usize / 4, (table_bytes(n - l) as usize / 4).max(1));
+                    let (td, ed) = (s.alloc_zeros::<u32>(copies * tld)?, s.alloc_zeros::<u32>((escape_slots(l, r) as usize).max(1))?);
+                    let (ti, ei) = (s.alloc_zeros::<u32>(copies * tli)?, s.alloc_zeros::<u32>((escape_slots(n - l, r) as usize).max(1))?);
                     let (st, blk, ij) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * h)?, s.alloc_zeros::<u16>(m * ys)?);
                     let nw = s.alloc_zeros::<f32>(r)?;
                     let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * ys)?);
                     time_us(&s, 30.max(copies as u32), |i| {
                         let c = i as usize % copies;
                         let (pa, pb) = (pd.slice(c * rd..(c + 1) * rd), pi.slice(c * ri..(c + 1) * ri));
+                        let (ta, tb) = (td.slice(c * tld..(c + 1) * tld), ti.slice(c * tli..(c + 1) * tli));
                         let mut b = s.launch_builder(f);
-                        push_packed_down(&mut b, &pa, &td, &ed, (n > l).then_some((&pb, &ti, &ei)), &null);
+                        b.arg(&pa).arg(&ta).arg(&ed);
+                        if n > l { b.arg(&pb).arg(&tb).arg(&ei); } else { b.arg(&null).arg(&null).arg(&null); }
                         unsafe { b.arg(&st).arg(&blk).arg(&ij).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y).launch(cfg(k.grid, k.block, k.dyn_smem))? };
                         Ok(())
                     })?
