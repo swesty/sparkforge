@@ -2007,10 +2007,6 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
                 notes.push(format!("gemv_{}_m{rows} stages {} B of activations ({rows} rows of K = {}), above the {} B a block may use; it stays planned",
                     w.linear, w.smem_bytes, w.k, t.smem_per_block_optin));
             }
-            if w.bf12 && w.hc.as_ref().is_some_and(|h| h.kind == "down") {
-                notes.push(format!("gemv_{}_m{rows} stays planned: {} is stored in the lossless 12-bit form and there is no 12-bit HyperConnection down width kernel yet (--bf16-storage checkpoint generates the BF16 one)",
-                    w.linear, w.linear));
-            }
             gemv_widths.push(w);
         }
     }
