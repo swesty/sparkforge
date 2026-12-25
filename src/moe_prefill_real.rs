@@ -3,10 +3,13 @@
 //! read back, one MoE prefill layer call for layers 0 and 47 on 64 random tokens of unit RMS, each
 //! token compared with the decode chain (`moe_router`, `moe_mixed_gate_up`, `moe_mixed_down`) run on
 //! that token alone, on the same loaded bytes. Decode's routed experts are W4A16 and the prefill's
-//! W4A4, so decode is fed the prefill's NVFP4-rounded activations ([`mp::nvfp4_round_bf16`]: x at
-//! the layer's gate/up `input_scale`, each routed slot's SiLU·up at its expert's down one) and the
-//! 1/64 bar applies to that; the plain W4A16 gap (about 0.1 of a token's largest value on Flash
-//! Next, probes `SHA-777-moe-prefill-layer/real-check`) is reported beside it.
+//! W4A4, and re-rounding an intermediate on one side flips codes near thresholds (about 0.01-0.02 of
+//! a token's largest value: probes `SHA-777-moe-prefill-layer/real-check`), so the comparison is
+//! staged, as design D8 stages the synthetic checks. gate·up: decode runs on x rounded to NVFP4 at
+//! the layer's gate/up `input_scale` ([`mp::nvfp4_round_bf16`]), and each routed slot's stored
+//! intermediate row is held within [`mp::INTER_STEPS`] block steps of decode's activation
+//! ([`mp::inter_stage`]). down: decode's down runs on those stored rows, dequantized, and the
+//! output is held below 1/64. The plain W4A16 gap (about 0.1) is printed beside them.
 use crate::config::ModelSpec;
 use crate::load_plan::LoadPlan;
 use crate::moe_prefill::{self as mp, Combine};
@@ -40,13 +43,30 @@ pub struct LayerResult {
     pub ties: usize,
     pub w4a16_median: f64,
     pub w4a16_max: f64,
+    /// Stage 1 (gate·up): the largest |stored - decode| over the block step
+    /// ([`mp::InterStage::worst_steps`]), its token and expert, the values whose rounding differs
+    /// from decode's, and the values compared.
+    pub gu_worst_steps: f64,
+    pub gu_worst_token: usize,
+    pub gu_worst_expert: u32,
+    pub gu_flips: usize,
+    pub gu_values: usize,
+}
+
+impl LayerResult {
+    /// Whether both stages pass: the intermediate within [`mp::INTER_STEPS`] and no token's output at
+    /// or over 1/64.
+    pub fn passed(&self) -> bool {
+        self.over == 0 && self.gu_worst_steps <= mp::INTER_STEPS
+    }
 }
 
 impl LayerResult {
     /// The line `load-weights` prints for the layer.
     pub fn line(&self) -> String {
-        format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie), against decode on the same NVFP4-rounded activations: largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64; against plain W4A16 decode: median {:.3e}, largest {:.3e}",
-            self.layer, TOKENS - self.ties, self.ties, self.max_diff, self.worst_token, self.median_diff, self.over, self.w4a16_median, self.w4a16_max)
+        format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie); gate·up: intermediate within {:.2} steps of decode's (token {}, expert {}; bar {}), {} of {} values rounded differently; down on the prefill's rows: largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64; against plain W4A16 decode: median {:.3e}, largest {:.3e}",
+            self.layer, TOKENS - self.ties, self.ties, self.gu_worst_steps, self.gu_worst_token, self.gu_worst_expert, mp::INTER_STEPS, self.gu_flips, self.gu_values,
+            self.max_diff, self.worst_token, self.median_diff, self.over, self.w4a16_median, self.w4a16_max)
     }
 }
 
@@ -70,7 +90,8 @@ pub fn summarize(layer: u32, diffs: &[(usize, f64)], w4a16: &[f64], ties: usize)
     let median_diff = median(&diffs.iter().map(|d| d.1).collect::<Vec<_>>());
     let over = diffs.iter().filter(|d| d.1.is_nan() || d.1 >= crate::verify::TOL).count();
     let w4a16_max = w4a16.iter().copied().fold(0f64, |m, d| if d.is_nan() { d } else { m.max(d) });
-    LayerResult { layer, max_diff, worst_token, median_diff, over, ties, w4a16_median: median(w4a16), w4a16_max }
+    LayerResult { layer, max_diff, worst_token, median_diff, over, ties, w4a16_median: median(w4a16), w4a16_max,
+                  gu_worst_steps: 0.0, gu_worst_token: 0, gu_worst_expert: 0, gu_flips: 0, gu_values: 0 }
 }
 
 /// The index of the load plan's buffer `layers.<layer>.mlp.<suffix>` (or a name ending in
@@ -114,7 +135,7 @@ pub fn overhead_bytes(spec: &ModelSpec, lp: &LoadPlan) -> Result<u64> {
 
 /// Runs the check on the loaded checkpoint (`lp`'s buffers, in its order) and returns one result per
 /// layer of [`LAYERS`], every token measured. Fails naming the layer and token when a token's experts
-/// differ beyond a cutoff tie; the caller fails a result with any token at or over 1/64.
+/// differ beyond a cutoff tie; the caller fails a result that has not [`LayerResult::passed`].
 pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_include: &str, seed: u64) -> Result<Vec<LayerResult>> {
     ensure!(bufs.len() == lp.buffers.len(), "{} buffers loaded for a plan of {}", bufs.len(), lp.buffers.len());
     let p = plans(spec)?;
@@ -191,7 +212,13 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         let xq: Vec<u16> = x.chunks_exact(h).flat_map(|r| mp::nvfp4_round_bf16(&r.iter().map(|&v| bf2f(v)).collect::<Vec<_>>(), in_scale[0])).collect();
         let d_xq = s.memcpy_stod(&xq)?;
         let inter = dec.inter as usize;
+        ensure!(inter == g.inter as usize, "decode's width {inter} is not the grouped plan's {}", g.inter);
+        // The prefill's route table and its sorted intermediate rows, as the layer call left them.
+        let table = scratch.routes.as_ref().context("the layer call builds the route table")?.download(&s)?;
+        let qi = crate::fp4::quant_row_bytes(inter);
+        let inter_rows = s.memcpy_dtov(&scratch.inter.slice(0..TOKENS * k * qi))?;
         let (mut diffs, mut gaps, mut ties) = (Vec::with_capacity(TOKENS), Vec::with_capacity(TOKENS), 0usize);
+        let (mut gu_worst, mut gu_flips) = ((0usize, 0f64, 0u32), 0usize);
         for t in 0..TOKENS {
             let (xt, xqt) = (d_x.slice(t * h..(t + 1) * h), d_xq.slice(t * h..(t + 1) * h));
             // SAFETY (every launch below): the loaded buffers are the decode binding's (router
@@ -217,20 +244,6 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
             let plain = s.memcpy_dtov(&out)?;
             let act_x = s.memcpy_dtov(&act)?;
             let dids: Vec<u32> = s.memcpy_dtov(&ids)?.into_iter().map(|v| v as u32).collect();
-            // The routed slots' SiLU·up rounded at each expert's down input_scale, the shared slot
-            // (the last) as decode computed it.
-            let mut act_w4a4 = act_x.clone();
-            for (slot, &e) in dids.iter().enumerate() {
-                let row: Vec<f32> = act_q[slot * inter..][..inter].iter().map(|&v| bf2f(v)).collect();
-                act_w4a4[slot * inter..][..inter].copy_from_slice(&mp::nvfp4_round_bf16(&row, in_scale[e as usize * 3 + 2]));
-            }
-            s.memcpy_htod(&act_w4a4, &mut act)?;
-            // SAFETY: as above.
-            unsafe {
-                s.launch_builder(kd.1).arg(ex.down_weight).arg(ex.down_scale).arg(ex.weight_scale_2).arg(&ids).arg(&weights).arg(&act).arg(dnw).arg(dns).arg(&sg)
-                    .arg(&mut out).arg(&mut part2).arg(&mut cnt2).launch(cfg(kd.0))?;
-            }
-            let want = s.memcpy_dtov(&out)?;
             let pt: Vec<u32> = pids[t * k..][..k].iter().map(|&v| v as u32).collect();
             let (mut a, mut b) = (pt.clone(), dids.clone());
             a.sort_unstable();
@@ -248,10 +261,38 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
                 ties += 1;
                 continue;
             }
+            // Stage 1, gate·up: each routed slot's stored intermediate row (found through the
+            // prefill's route table by expert) against decode's activation on the same rounded x.
+            // Stage 2, down: decode's down on those rows, dequantized, with the shared slot (the
+            // last) as decode computed it, against the prefill's output.
+            let mut staged = act_x.clone();
+            for (slot, &e) in dids.iter().enumerate() {
+                let j = pt.iter().position(|&p| p == e).context("the id sets are equal")?;
+                let row = table.slot_row[t * k + j] as usize;
+                let stage = mp::inter_stage(&inter_rows[row * qi..][..qi], &act_q[slot * inter..][..inter], in_scale[e as usize * 3 + 2])
+                    .with_context(|| format!("{name}, token {t}, expert {e}"))?;
+                // A NaN is kept once seen: it fails the layer.
+                if !gu_worst.1.is_nan() && (stage.worst_steps.is_nan() || stage.worst_steps > gu_worst.1) {
+                    gu_worst = (t, stage.worst_steps, e);
+                }
+                gu_flips += stage.flips;
+                for (dst, &v) in staged[slot * inter..][..inter].iter_mut().zip(&stage.values) {
+                    *dst = f2bf(v as f32);
+                }
+            }
+            s.memcpy_htod(&staged, &mut act)?;
+            // SAFETY: as above.
+            unsafe {
+                s.launch_builder(kd.1).arg(ex.down_weight).arg(ex.down_scale).arg(ex.weight_scale_2).arg(&ids).arg(&weights).arg(&act).arg(dnw).arg(dns).arg(&sg)
+                    .arg(&mut out).arg(&mut part2).arg(&mut cnt2).launch(cfg(kd.0))?;
+            }
+            let want = s.memcpy_dtov(&out)?;
             diffs.push((t, rel_diff(&got[t * h..][..h], &want)));
             gaps.push(rel_diff(&got[t * h..][..h], &plain));
         }
-        results.push(summarize(layer, &diffs, &gaps, ties));
+        let mut r = summarize(layer, &diffs, &gaps, ties);
+        (r.gu_worst_token, r.gu_worst_steps, r.gu_worst_expert, r.gu_flips, r.gu_values) = (gu_worst.0, gu_worst.1, gu_worst.2, gu_flips, (TOKENS - ties) * k * inter);
+        results.push(r);
     }
     Ok(results)
 }

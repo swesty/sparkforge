@@ -187,13 +187,20 @@ Neither bar is for exactly 16,384 real tokens, and the label says so.
 Decode's routed experts are W4A16 and the prefill's W4A4. The first run (probes
 `SHA-777-moe-prefill-layer/real-check`) compared against plain decode: the experts matched on all 128 tokens, and the
 outputs differed by a median 0.094 and 0.128 of each token's largest value. A host f64 run of both maths on the
-checkpoint (`w4a4_gap.py`) gives 0.091 and 0.127: that is the activation-rounding gap, not a kernel error. So decode is
-fed the prefill's rounding: x rounded to NVFP4 at the layer's gate/up `input_scale` for the routed slots (the shared
-slot and gate take x), and each routed slot's SiLU·up downloaded, rounded at its expert's `down` `input_scale` and
-uploaded before `moe_mixed_down`. 1/64 applies to that comparison; the plain W4A16 gap is printed beside it.
+checkpoint (`w4a4_gap.py`) gives 0.091 and 0.127: that is the activation-rounding gap, not a kernel error.
 
-This is the only check on real bytes. It needs the full checkpoint loaded with nothing else on the GPU, so it runs only
-with the spark-5 vLLM lane stopped, after the owner's go-ahead.
+The second run fed decode the prefill's rounding (x and the re-rounded SiLU·up) and still failed: median 0.015 and
+0.018, largest 0.043. Re-rounding decode's BF16 activation flips E2M1 codes and E4M3 block scales near their thresholds,
+and the host model of exactly that gives median 0.011 and 0.019, largest 0.09 and 0.06. So the check is staged, as D8
+stages the synthetic checks:
+- `gate_up`: decode runs on x rounded to NVFP4 at the layer's gate/up `input_scale` (the shared slot and gate on x);
+  each routed slot's stored intermediate row, found through the prefill's route table, is held within 3 steps of
+  decode's activation, a step being the block's E4M3 scale times the expert's `down` `input_scale` (one E2M1 code away
+  is at most 2 steps, rounding adds at most 1). Values rounded differently are counted.
+- `down`: decode's `moe_mixed_down` runs on those stored rows, dequantized, with the shared slot as decode computed it,
+  and the output is held below 1/64.
+
+The plain W4A16 gap is printed beside them.
 
 ## Risks / Trade-offs
 

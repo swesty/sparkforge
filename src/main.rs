@@ -1046,8 +1046,9 @@ fn main() -> Result<()> {
                 for r in &results {
                     println!("{}", r.line());
                 }
-                let over: usize = results.iter().map(|r| r.over).sum();
-                anyhow::ensure!(over == 0, "MoE prefill check: {over} tokens differ from decode by 1/64 or more of their largest value");
+                let failed: Vec<String> = results.iter().filter(|r| !r.passed()).map(|r| r.layer.to_string()).collect();
+                anyhow::ensure!(failed.is_empty(), "MoE prefill check: layer {} fails (an intermediate over {} steps, or a token's output at or over 1/64)",
+                    failed.join(" and "), sparkforge::moe_prefill::INTER_STEPS);
                 println!("MoE prefill check passed in {:.1} s", t.elapsed().as_secs_f64());
             }
             drop(w);

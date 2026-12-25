@@ -506,8 +506,15 @@ fn the_moe_prefill_check_summary_counts_every_token_over_the_bar() {
     let line = r.line();
     assert!(line.contains(&format!("{} of {TOKENS} tokens compared (1 with a cutoff tie)", TOKENS - 1)) && line.contains("token 5") && line.contains("2 at or over 1/64")
         && line.contains("plain W4A16 decode: median 1.100e-1, largest 2.000e-1"), "{line}");
-    let clean = summarize(0, &[(0, 1e-3), (1, 2e-3)], &[0.1, 0.1], 0);
+    assert!(!r.passed());
+    let mut clean = summarize(0, &[(0, 1e-3), (1, 2e-3)], &[0.1, 0.1], 0);
     assert_eq!((clean.worst_token, clean.over, clean.max_diff), (1, 0, 2e-3));
+    assert!(clean.passed());
+    // The gate·up stage fails a layer on its own, and a NaN step count fails it.
+    clean.gu_worst_steps = 3.5;
+    assert!(!clean.passed());
+    clean.gu_worst_steps = f64::NAN;
+    assert!(!clean.passed());
 }
 
 #[cfg(feature = "cuda")]
@@ -544,4 +551,33 @@ fn nvfp4_rounding_matches_the_stored_rows_the_prefill_reads() {
     let again = nvfp4_round_bf16(&got.iter().map(|&v| bf2f(v)).collect::<Vec<_>>(), input_scale);
     assert!(again.iter().zip(&got).all(|(&a, &b)| (bf2f(a) - bf2f(b)).abs() <= bf2f(b).abs() * 2f32.powi(-7)));
     assert!(nvfp4_round_bf16(&[0.0; 16], input_scale).iter().all(|&v| v == 0));
+}
+
+#[test]
+fn the_intermediate_stage_scores_flips_in_steps_and_a_shuffled_row_fails() {
+    use sparkforge::fp4;
+    use sparkforge::moe_prefill::{inter_stage, INTER_STEPS};
+    use sparkforge::reference::{f2bf, Rng};
+    let mut rng = Rng(0x1777);
+    let (n, is) = (640usize, 7.301e-3f32);
+    let act: Vec<u16> = (0..n).map(|_| f2bf(rng.unif() * 0.5)).collect();
+    let act_f: Vec<f32> = act.iter().map(|&v| sparkforge::reference::bf2f(v)).collect();
+    let stored = fp4::quantize_rows_f32(&act_f, n, fp4::global_scale(is));
+    // The prefill's row is decode's activation rounded: no flips, within half a step plus a little.
+    let same = inter_stage(&stored, &act, is).unwrap();
+    assert_eq!(same.flips, 0);
+    assert!(same.worst_steps <= 1.0 + 1e-9, "{}", same.worst_steps);
+    // One code moved one step (the low nibble of stored byte 0 is value 0): one flip, within the bound.
+    let mut flipped = stored.clone();
+    let c = flipped[0] & 7;
+    flipped[0] = (flipped[0] & 0xf8) | if c < 7 { c + 1 } else { c - 1 };
+    let one = inter_stage(&flipped, &act, is).unwrap();
+    assert_eq!(one.flips, 1);
+    assert!(one.worst_steps <= INTER_STEPS, "{}", one.worst_steps);
+    // Another token's row in this slot (a wrong row from the route table) is far outside it.
+    let other: Vec<f32> = (0..n).map(|_| rng.unif() * 0.5).collect();
+    let wrong = fp4::quantize_rows_f32(&other, n, fp4::global_scale(is));
+    let bad = inter_stage(&wrong, &act, is).unwrap();
+    assert!(bad.worst_steps > INTER_STEPS && bad.flips > n / 2, "{} {}", bad.worst_steps, bad.flips);
+    assert!(inter_stage(&stored[1..], &act, is).is_err());
 }

@@ -66,13 +66,14 @@ With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: ro
 
 ### Requirement: Real-weight MoE prefill matches decode
 
-`load-weights --check-moe-prefill` SHALL load the checkpoint, then run one MoE prefill layer call for layers 0 and 47 on 64 random tokens of unit RMS. Each token SHALL be compared with the decode MoE kernels run on that token alone, fed the prefill's NVFP4-rounded activations. Where the ids agree, the outputs SHALL agree below 1/64. A token whose ids differ SHALL count only when the differing experts are tied at the cutoff within the logit bound, and it is reported.
+`load-weights --check-moe-prefill` SHALL load the checkpoint, then run one MoE prefill layer call for layers 0 and 47 on 64 random tokens of unit RMS. Each token SHALL be compared, stage by stage, with the decode MoE kernels run on that token alone. Where the ids agree, both stages SHALL pass. Differing ids SHALL count only as a reported cutoff tie within the logit bound.
 
 #### Scenario: Flash Next checkpoint
 - **WHEN** the check runs on spark-5 with the reference checkpoint loaded
 - **THEN** both layers pass, and it prints the largest difference and the number of tokens with a cutoff tie
 
-#### Scenario: Decode computes the prefill's W4A4 math
+#### Scenario: The comparison is staged on the prefill's rounding
 - **WHEN** a token is compared
-- **THEN** decode's routed slots take x rounded to NVFP4 at the layer's gate/up `input_scale`, and each slot's SiLU·up rounded at its expert's `down` `input_scale`, both dequantized and rounded to BF16, while the shared expert and its gate take x itself
-- **AND** the difference from plain W4A16 decode (about 0.1 of a token's largest value on Flash Next) is printed for information and is not held to 1/64
+- **THEN** decode's `gate_up` takes x rounded to NVFP4 at the layer's gate/up `input_scale` (the shared slot and gate take x), and each routed slot's stored intermediate row is within 3 steps of decode's activation, a step being the row block's E4M3 scale times the expert's `down` `input_scale`
+- **AND** decode's `down` takes those stored rows, dequantized, and its output is held below 1/64 of the token's largest value
+- **AND** the difference from plain W4A16 decode (about 0.1 on Flash Next) and the count of intermediate values rounded differently are printed for information

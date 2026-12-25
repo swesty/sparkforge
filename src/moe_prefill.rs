@@ -632,6 +632,47 @@ pub fn nvfp4_round_bf16(x: &[f32], input_scale: f32) -> Vec<u16> {
     }).collect()
 }
 
+/// One routed slot's intermediate as the real-weight check stages it (gpu-verification "Real-weight
+/// MoE prefill matches decode"): the prefill's stored row (`fp4::quant_row_bytes(n)` bytes, codes in
+/// K order, as `gemm_moe_gate_up_fp4` wrote it) against decode's BF16 activation `act` for the same
+/// token and expert, both at the expert's `down` `input_scale`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterStage {
+    /// The stored row dequantized as `down` reads it: code x E4M3 block scale x `input_scale`.
+    pub values: Vec<f64>,
+    /// The largest |stored - decode| over its block's step s = max(block scale, 2^-9) x `input_scale`
+    /// (the E2M1 grid is spaced at most 2 s apart, so a stored value one code away from decode's
+    /// rounding is within 2 s, plus the half step of that rounding).
+    pub worst_steps: f64,
+    /// Values whose code or block scale differs from decode's activation rounded the same way.
+    pub flips: usize,
+}
+
+/// Stages one slot's intermediate: see [`InterStage`]. `act.len()` is `n`, a multiple of 16.
+pub fn inter_stage(stored: &[u8], act: &[u16], input_scale: f32) -> Result<InterStage> {
+    let n = act.len();
+    ensure!(n.is_multiple_of(16) && stored.len() == crate::fp4::quant_row_bytes(n), "a {}-byte row for {n} values", stored.len());
+    let (codes, scales) = crate::fp4::unpermute_rows(stored, n);
+    let is = f64::from(input_scale);
+    let d: Vec<f32> = act.iter().map(|&v| crate::reference::bf2f(v)).collect();
+    let want = crate::fp4::quantize_rows_f32(&d, n, crate::fp4::global_scale(input_scale));
+    let (wc, ws) = crate::fp4::unpermute_rows(&want, n);
+    let (mut values, mut worst_steps, mut flips) = (Vec::with_capacity(n), 0f64, 0usize);
+    for j in 0..n {
+        let p = crate::fp4::dequant(&codes, &scales, n, 0, j) * is;
+        let step = crate::fp4::e4m3(scales[j / 16]).max(2f64.powi(-9)) * is;
+        let r = (p - f64::from(d[j])).abs() / step;
+        worst_steps = if r.is_nan() || worst_steps.is_nan() { f64::NAN } else { worst_steps.max(r) };
+        flips += usize::from(p != crate::fp4::dequant(&wc, &ws, n, 0, j) * is);
+        values.push(p);
+    }
+    Ok(InterStage { values, worst_steps, flips })
+}
+
+/// The bound [`InterStage::worst_steps`] is held to: one E2M1 step (at most 2 block-scale units) plus
+/// the half step of rounding (at most 1).
+pub const INTER_STEPS: f64 = 3.0;
+
 /// Compares one token's selected `ids` (the device's, from its f32 logits) with a routing of its f64
 /// logits `l64`, where `bound[e]` bounds expert e's f32 logit error (gpu-verification "The prefill
 /// router and top-k are checked against f64"). Returns whether the selections differ, which is
