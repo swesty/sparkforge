@@ -2,7 +2,7 @@ use sparkforge::{codegen, config::ModelSpec, plan, target::GB10};
 
 fn load(p: &str) -> plan::Plan {
     let s = ModelSpec::from_json(&std::fs::read_to_string(p).unwrap(), None).unwrap();
-    plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 })
+    plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] })
 }
 
 #[test]
@@ -114,7 +114,7 @@ fn unimplemented_attention_features_are_flagged_in_the_plan() {
 #[test]
 fn attention_splits_stay_valid_below_at_and_above_256_tokens() {
     let s = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
-    let splits = |ctx| plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx }).attn.splits;
+    let splits = |ctx| plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx, verify_rows: vec![] }).attn.splits;
     assert_eq!((splits(128), splits(255), splits(256), splits(512), splits(32768)), (1, 1, 1, 2, 12));
 }
 
@@ -123,7 +123,7 @@ fn gemv_whose_staged_activations_exceed_smem_is_planned_not_generated() {
     // down_proj K = 4 * 16384 = 65536 -> 131072 B of staged activations, above 101376 B.
     let wide = r#"{"hidden_size": 16384, "num_hidden_layers": 1, "num_attention_heads": 128,
                    "num_key_value_heads": 8, "vocab_size": 4096}"#;
-    let p = plan::build(&spec(wide).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+    let p = plan::build(&spec(wide).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
     let g = codegen::generate(&p);
     let down = g.kernels.iter().find(|k| k.entry == "gemv_down_proj").unwrap();
     assert_eq!(down.status, "planned");
@@ -132,6 +132,16 @@ fn gemv_whose_staged_activations_exceed_smem_is_planned_not_generated() {
     for k in g.kernels.iter().filter(|k| k.status == "generated") {
         assert!(k.dyn_smem <= GB10.smem_per_block_optin, "{k:?}");
     }
+    // At width 2 (262,144 B staged) the variant of the planned M = 1 kernel is listed as planned,
+    // with the M = 1 kernel's arguments and no source, not dropped.
+    let p = plan::build(&spec(wide).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![2] });
+    let g = codegen::generate(&p);
+    let m1 = g.kernels.iter().find(|k| k.entry == "gemv_down_proj").unwrap();
+    let m2 = g.kernels.iter().find(|k| k.entry == "gemv_down_proj_m2").expect("the width-2 variant is in the manifest");
+    assert_eq!((m2.status, m2.dyn_smem), ("planned", 262_144));
+    assert_eq!(m2.args, m1.args);
+    assert!(!g.files[0].1.contains("gemv_down_proj_m2("));
+    assert!(p.notes.iter().any(|n| n.starts_with("gemv_down_proj_m2 stages 262144 B")), "{:#?}", p.notes);
 }
 
 #[test]
@@ -165,7 +175,7 @@ fn nvfp4_gemvs_that_do_not_tile_stay_planned() {
     // hidden 2016: o_proj and down_proj have N = 2016, not a multiple of 64.
     let s = spec(r#"{"hidden_size": 2016, "head_dim": 128, "intermediate_size": 4096, "num_hidden_layers": 2, "num_attention_heads": 16,
                      "num_key_value_heads": 4, "vocab_size": 4096, "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"}}"#).unwrap();
-    let g = codegen::generate(&plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 }));
+    let g = codegen::generate(&plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] }));
     let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
     let status = |e: &str| g.kernels.iter().find(|k| k.entry == e).unwrap().status;
     for e in ["gemv_o_proj", "gemv_down_proj"] {
@@ -182,7 +192,7 @@ fn a_wide_nvfp4_gemv_needs_no_shared_memory() {
     // down_proj K = 65536: the BF16 GEMV could not stage it, the NVFP4 one stages nothing.
     let s = spec(r#"{"hidden_size": 16384, "num_hidden_layers": 1, "num_attention_heads": 128, "num_key_value_heads": 8,
                      "vocab_size": 4096, "quantization_config": {"quant_method": "modelopt", "quant_algo": "NVFP4"}}"#).unwrap();
-    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
     let g = codegen::generate(&p);
     let down = g.kernels.iter().find(|k| k.entry == "gemv_down_proj").unwrap();
     assert_eq!((down.status, down.dyn_smem), ("generated", 0));
@@ -206,7 +216,7 @@ fn a_tied_dense_head_takes_the_resolved_embedding_format() {
     // embedding matrix, so both take the resolved format, counted once.
     let mut s = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
     s.tie_embeddings = true;
-    let opts = plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 };
+    let opts = plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] };
     let bf16 = plan::build(&s, &GB10, &opts);
     s.formats.modules.insert("model.embed_tokens".into(), sparkforge::config::WeightFormat::Mxfp8);
     s.resolve_modules(["model.embed_tokens.weight", "model.layers.0.self_attn.q_proj.weight"]).unwrap();
@@ -240,7 +250,7 @@ fn an_mxfp8_head_with_no_mxfp8_plan_stays_planned() {
     s.tie_embeddings = true;
     s.formats.modules.insert("model.embed_tokens".into(), sparkforge::config::WeightFormat::Mxfp8);
     s.resolve_modules(["model.embed_tokens.weight", "model.layers.0.self_attn.q_proj.weight"]).unwrap();
-    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
     let head = p.gemv.iter().find(|g| g.linear == "lm_head").unwrap();
     assert!(!head.mxfp8 && head.smem_bytes == 8208, "{head:?}");
     let g = codegen::generate(&p);
@@ -266,7 +276,7 @@ fn a_tile_reads_one_global_scale_only_when_segments_end_on_tile_boundaries() {
     let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3-30b-a3b.json").unwrap()).unwrap();
     v["moe_intermediate_size"] = 800.into();
     let s = ModelSpec::from_json(&v.to_string(), Some(sparkforge::config::WeightFormat::Nvfp4)).unwrap();
-    let w = src(&plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 }));
+    let w = src(&plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] }));
     assert!(ns(&w, "gemv_expert_gate_up").contains("constexpr bool TILE_SEGMENTS = false;"));
     assert!(ns(&w, "gemv_expert_down").contains("constexpr bool TILE_SEGMENTS = true;"));
 }
@@ -274,7 +284,7 @@ fn a_tile_reads_one_global_scale_only_when_segments_end_on_tile_boundaries() {
 fn qwen3_nvfp4() -> plan::Plan {
     let s = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3-30b-a3b.json").unwrap(),
         Some(sparkforge::config::WeightFormat::Nvfp4)).unwrap();
-    plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 })
+    plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] })
 }
 
 fn fp4_of<'a>(p: &'a plan::Plan, linear: &str) -> &'a plan::Fp4Gemv {
@@ -337,7 +347,7 @@ fn the_token_estimate_counts_the_shared_expert_activation() {
     let with_shared = |width: u32| {
         let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3-30b-a3b.json").unwrap()).unwrap();
         v["shared_expert_intermediate_size"] = width.into();
-        plan::build(&spec(&v.to_string()).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 })
+        plan::build(&spec(&v.to_string()).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] })
     };
     // A shared expert at the routed width (768), so the generated `silu_mul` fits it.
     let p = with_shared(768);
@@ -440,7 +450,7 @@ fn a_bf16_shape_gets_a_tile_that_divides_it_when_one_exists() {
     // dividing tile has a generated kernel.
     let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap()).unwrap();
     v["intermediate_size"] = 14400.into();
-    let p = plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+    let p = plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
     let t = p.gemm.iter().find(|t| t.linear == "gate_up_proj").unwrap();
     assert_eq!(t.n, 28800);
     assert_eq!(t.n % t.bn, 0, "{t:?}");
@@ -499,7 +509,7 @@ fn a_k_no_tile_divides_leaves_that_prefill_gemm_unplanned_and_says_why() {
     let qwen3 = |inter: u32| {
         let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3-30b-a3b.json").unwrap()).unwrap();
         v["moe_intermediate_size"] = inter.into();
-        plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 })
+        plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] })
     };
     let p = qwen3(1000);
     assert!(!p.gemm.iter().any(|t| t.linear == "expert_down"), "{:?}", p.gemm);
@@ -523,7 +533,7 @@ fn a_tile_search_emptied_by_target_limits_is_not_blamed_on_k() {
     let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3-30b-a3b.json").unwrap()).unwrap();
     v["moe_intermediate_size"] = 1056.into();
     let small = sparkforge::target::Target { smem_per_block_optin: 16 * 1024, ..GB10 };
-    let p = plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+    let p = plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
     let note = p.notes.iter().find(|n| n.contains("prefill GEMM for expert_down")).expect("a note names the unplanned GEMM");
     assert!(note.contains("K=1056") && note.contains("limits") && !note.contains("K-tail"), "{note}");
     // The MoE summary counts the grouped tiles it chose rather than claiming it chose them.
@@ -538,7 +548,7 @@ fn a_short_moe_prompt_charges_only_the_experts_it_can_reach() {
     let e = spec.moe.clone().unwrap();
     let us = [("gemm_qkv_proj", 6.0), ("gemm_o_proj", 5.0), ("gemm_router", 4.0), ("gemm_expert_gate_up", 3.0), ("gemm_expert_down", 2.0), ("gemv_lm_head", 400.0)];
     let est = |tokens: u32| {
-        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096 });
+        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096, verify_rows: vec![] });
         let attn = Row { kernel: "attn_prefill".into(), case: format!("{tokens} rows from position 0, {tokens} sampled"), err: 0.0, us: Some(1.0), gbs: None, covers: vec![], skipped: false };
         let rows: Vec<Row> = us.iter().map(|&(k, t)| Row { kernel: k.into(), case: String::new(), err: 0.0, us: Some(t), gbs: None, covers: vec![], skipped: false }).chain([attn]).collect();
         prefill_estimate_us(&p, &rows).unwrap()
@@ -557,7 +567,7 @@ fn a_short_moe_prompt_charges_only_the_experts_it_can_reach() {
 #[test]
 fn the_decode_ceiling_over_a_span_is_the_harmonic_mean_of_its_steps() {
     let spec = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
-    let at = |ctx: u32| plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx }).budget.decode_tok_s_ceiling;
+    let at = |ctx: u32| plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx, verify_rows: vec![] }).budget.decode_tok_s_ceiling;
     // `generate --bench-ctx 1` times the steps at positions 3..35, which read 4 to 35 positions.
     let span = plan::decode_ceiling_over(&spec, &GB10, 2048, 3, 35);
     let want = 32.0 / (4..=35).map(|c| 1.0 / at(c)).sum::<f64>();
@@ -714,7 +724,7 @@ fn a_generated_kernel_with_no_verify_row_is_named() {
     use std::collections::BTreeSet;
     let nvfp4 = |p: &str| {
         let s = ModelSpec::from_json(&std::fs::read_to_string(p).unwrap(), Some(sparkforge::config::WeightFormat::Nvfp4)).unwrap();
-        plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 })
+        plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] })
     };
     let plans = [load("configs/llama-3.1-8b.json"), load("configs/qwen3-30b-a3b.json"), nvfp4("configs/qwen3-30b-a3b.json"), load("configs/qwen3.8-flash-next-nvfp4.json")];
     for p in &plans {
@@ -931,7 +941,7 @@ fn a_planned_prefill_kernel_missing_from_the_manifest_is_named() {
     assert!(codegen::missing_prefill_kernels(&p, &cut).contains(&"v_nonfinite".to_string()));
     // A planned-but-not-generated entry (here a W4A16 GEMM) is not a gap.
     let s = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), Some(sparkforge::config::WeightFormat::W4A16 { group: 128 })).unwrap();
-    let q = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+    let q = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
     let gq = codegen::generate(&q);
     assert!(gq.kernels.iter().any(|k| k.entry == "gemm_qkv_proj" && k.status != "generated"));
     assert!(codegen::missing_prefill_kernels(&q, &gq).is_empty());
@@ -948,7 +958,7 @@ fn kernels_are_bound_to_the_plan_they_were_generated_for() {
     // Half the heads at twice the head dimension: the same projection widths, other kernels.
     let mut s = p.model.clone();
     (s.heads, s.kv_heads, s.head_dim) = (16, 4, 256);
-    let q = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    let q = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] });
     assert_eq!((q.model.q_dim(), q.model.kv_dim()), (p.model.q_dim(), p.model.kv_dim()));
     let gq = codegen::generate(&q);
     let e = codegen::require_generated_for(&p, &gq).unwrap_err().to_string();
@@ -989,7 +999,7 @@ fn a_bf16_fused_layer_whose_down_staging_passes_u32_is_rejected() {
     v["moe_intermediate_size"] = (1u64 << 26).into();
     v["num_experts_per_tok"] = 32.into();
     let s = ModelSpec::from_json(&v.to_string(), None).unwrap();
-    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] });
     assert!(p.moe_router.is_some(), "the router still fits");
     assert!(p.moe_layer.is_none(), "no layer whose moe_down cannot launch");
     assert!(p.notes.iter().any(|n| n.contains("BF16 fused MoE layer needs 4294967296 B") && n.contains("moe_down")), "{:?}", p.notes);
@@ -1001,7 +1011,7 @@ fn a_bf16_fused_layer_is_planned_only_while_moe_down_fits_a_block() {
     // moe_down stages top-k x width bf16 activations: 2 x 8 x 768 = 12,288 B for Qwen3-30B-A3B
     // (moe_gate_up stages 4,096 B of x, and the router 5,256 B).
     let s = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3-30b-a3b.json").unwrap(), None).unwrap();
-    let at = |limit: u32| plan::build(&s, &sparkforge::target::Target { smem_per_block_optin: limit, ..GB10 }, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    let at = |limit: u32| plan::build(&s, &sparkforge::target::Target { smem_per_block_optin: limit, ..GB10 }, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] });
     let p = at(12288);
     assert_eq!(p.moe_layer.as_ref().map(|l| l.path), Some(plan::MoePath::Bf16Fused));
     assert!(codegen::generate(&p).kernels.iter().any(|k| k.entry == "moe_down" && k.dyn_smem == 12288));

@@ -11,7 +11,7 @@ fn raw() -> Value {
 }
 
 fn plan_of(v: &Value) -> plan::Plan {
-    plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 })
+    plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] })
 }
 
 fn generated(p: &plan::Plan) -> Vec<String> {

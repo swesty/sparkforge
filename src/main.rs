@@ -54,7 +54,7 @@ fn open_checkpoint(dir: &std::path::Path) -> Result<(ModelSpec, sparkforge::weig
 }
 
 fn checkpoint_plan(spec: &ModelSpec) -> plan::Plan {
-    plan::build(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 })
+    plan::build(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] })
 }
 
 fn gib(bytes: u64) -> f64 {
@@ -170,6 +170,11 @@ enum Cmd {
         /// Also time each kernel (weights rotated so they cannot sit in L2).
         #[arg(long)]
         bench: bool,
+        /// Also check each BF16 and MXFP8 width variant (--verify-rows) with its activations
+        /// staged a K tile at a time and read through L1/L2 instead of staged, timed beside the
+        /// generated kernel (an experiment: the plan's kernels stage every row whole)
+        #[arg(long, requires = "bench")]
+        width_staging: bool,
         #[arg(long, default_value_t = 0x5eed)]
         seed: u64,
         /// Also write every result row, the overall pass and the environment as JSON to this path
@@ -289,7 +294,7 @@ fn generate_flash_next(
     let capacity = u32::try_from(prompt.len().checked_add(steps - 1)
         .ok_or_else(|| anyhow::anyhow!("Flash Next decode capacity overflows"))?)?;
     anyhow::ensure!(capacity <= spec.max_pos, "{capacity} positions exceed max_position_embeddings {}", spec.max_pos);
-    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: capacity }, storage)?;
+    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: capacity, verify_rows: vec![] }, storage)?;
     for note in plan.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
     }
@@ -443,7 +448,7 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     }
     anyhow::ensure!(pdl, "--no-pdl applies to Flash Next decode graphs");
     // The dense runtime has no eligible linear: say so, as the plan does, and run as stored.
-    for note in plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 }, storage)?.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
+    for note in plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] }, storage)?.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
     }
     anyhow::ensure!(sampling.temperature == 0.0, "temperature sampling requires a Flash Next checkpoint");
@@ -656,6 +661,10 @@ struct Common {
     /// kernel takes them (the same output bits, three quarters of the bytes read per token)
     #[arg(long, value_enum, default_value = "auto")]
     bf16_storage: Storage,
+    /// Verify widths to plan, generate and check width variants for: comma-separated activation-row
+    /// counts M in 2..8, the rows one speculative verify launch computes (k drafts + 1)
+    #[arg(long, value_delimiter = ',')]
+    verify_rows: Vec<u32>,
 }
 
 fn build(c: &Common) -> Result<plan::Plan> {
@@ -683,7 +692,7 @@ fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan
         }
         (None, false) => (ModelSpec::from_json(text, fmt)?, None),
     };
-    Ok((plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx }, c.bf16_storage.into())?, allowed))
+    Ok((plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx, verify_rows: c.verify_rows.clone() }, c.bf16_storage.into())?, allowed))
 }
 
 /// The grouped W4A4 prefill plan's lines of `sparkforge plan` (none without one).
@@ -1038,7 +1047,7 @@ fn main() -> Result<()> {
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into())?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Verify { c, cuda_include, bench, seed, json, allow_gaps, moe_routes } => {
+        Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes } => {
             use sparkforge::verify;
             // Before the run, so a report path naming an input fails at once (codex-review fp:9a0be9d4c215).
             let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).chain(moe_routes.as_deref()).collect();
@@ -1062,7 +1071,7 @@ fn main() -> Result<()> {
             // Before any CUDA call, so a planned-only model says so even without a GPU.
             codegen::require_generated(&g, &p.model.arch)?;
             let e = sparkforge::runtime::Engine::load(&g, &cuda_include)?;
-            let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone(), moe_routes: moe_routes.clone() })?;
+            let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone(), width_staging, moe_routes: moe_routes.clone() })?;
             // A stand-in row, or one whose behaviour for the model is unknown, says so in place of yes/NO, and NO
             // beside it when it failed.
             let ok_width = if rows.iter().any(|r| stand_ins.row(r) || stand_ins.unknown(r)) { 13 } else if rows.iter().any(|r| r.skipped) { 7 } else { 5 };
@@ -1100,6 +1109,9 @@ fn main() -> Result<()> {
                 if let Some(t) = verify::token_estimate_us(&p, &before) {
                     println!("  before the MoE layer kernels (router GEMV and a launch per expert): {:.2} ms -> {:.1} tok/s", t / 1e3, 1e6 / t);
                 }
+            }
+            for w in sparkforge::estimate::width_step_estimates(&p, &rows) {
+                println!("{}", sparkforge::estimate::width_step_line(&w));
             }
             match sparkforge::estimate::prefill_estimate_us(&p, &rows) {
                 Ok((t, tokens)) => println!("prefill, sum of isolated GEMM and attention times for a {tokens}-token prompt: {:.1} ms -> {:.0} tok/s (norms, RoPE and activations not included)",

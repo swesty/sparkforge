@@ -50,7 +50,7 @@ fn a_skipped_row_neither_passes_nor_fails_and_is_not_verified() {
 #[test]
 fn a_coverage_guard_failure_is_a_failing_row_with_null_error() {
     let s = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
-    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
     let g = codegen::generate(&p);
     // No check ran at all, so the guard adds a failing row for every generated kernel.
     let guard = codegen::unchecked_rows(&g, &BTreeSet::new(), |_| true);
