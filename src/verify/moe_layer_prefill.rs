@@ -249,6 +249,10 @@ impl Ctx<'_> {
         };
         let acc_repeat = run(Combine::Ordered, scratch, &mut acc)?;
         let acc_atomic = run(Combine::Atomic, scratch, &mut acc)?;
+        // The seed the routed rows add into, for the atomic bound.
+        mp::shared_seed(e, l, g, &w, &d_x, t, scratch, &mut acc)?;
+        s.synchronize()?;
+        let seed = s.memcpy_dtov(&acc)?;
         drop(experts);
         let gu_bf16 = shared_bf16::dequant(&r.shared[0], &r.shared[1], h);
         let dn_bf16 = shared_bf16::dequant(&r.shared[2], &r.shared[3], si);
@@ -262,7 +266,7 @@ impl Ctx<'_> {
             self.router_rows(l, r, &x, &out)?,
             self.table_row(g, &out, "router ids")?,
             self.shared_rows(l, &x, &gu_bf16, &dn_bf16, &out),
-            self.layer_rows(l, g, r, &x, &gu_bf16, &dn_bf16, &out, &acc_repeat, &acc_atomic)?,
+            self.layer_rows(l, g, r, &x, &gu_bf16, &dn_bf16, &out, &acc_repeat, &acc_atomic, &seed)?,
         ];
         Ok(errs.into_iter().fold(0.0, f64::max))
     }
@@ -370,7 +374,7 @@ impl Ctx<'_> {
     /// intermediate); a repeat bitwise; the atomic mode within k + 1 BF16 half-steps per token.
     #[allow(clippy::too_many_arguments)]
     fn layer_rows(&mut self, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, r: &RandomLayer, x: &[u16], gu: &[u16], dn: &[u16], out: &Outputs,
-                  repeat: &[u16], atomic: &[u16]) -> Result<f64> {
+                  repeat: &[u16], atomic: &[u16], seed: &[u16]) -> Result<f64> {
         let (h, si, k) = (l.hidden as usize, l.shared_inter as usize, l.topk as usize);
         let tu = x.len() / h;
         let tokens = super::moe_prefill::distinct(&mut self.rng, tu, SAMPLED_TOKENS);
@@ -419,7 +423,7 @@ impl Ctx<'_> {
         let (mut worst, mut at) = (0f64, 0usize);
         for t in 0..tu {
             let rows: Vec<&[f32]> = out.table.slot_row[t * k..][..k].iter().map(|&r| &out.down_rows[r as usize * h..][..h]).collect();
-            let ratio = crate::moe_prefill::atomic_steps(&out.acc[t * h..][..h], &atomic[t * h..][..h], &rows);
+            let ratio = crate::moe_prefill::atomic_steps(&seed[t * h..][..h], &out.acc[t * h..][..h], &atomic[t * h..][..h], &rows);
             if ratio > worst {
                 (worst, at) = (ratio, t);
             }

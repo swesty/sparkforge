@@ -297,3 +297,44 @@ fn a_closed_shared_gate_writes_zero_and_the_seed_overwrites_a_nan_accumulator() 
         assert!((got - want).abs() <= want.abs() / 128.0 + 1e-30, "element {i}: {got} against {want}");
     }
 }
+
+// ---- codex-review fp:a0783ac4b4bf: a reused route table is checked before the first launch ----
+
+#[test]
+fn a_short_reused_route_table_is_refused_before_the_router_launches() {
+    use sparkforge::moe_prefill::{layer, needs, Combine, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch, LAYER_ARGS};
+    let f = fx();
+    let s = f.e.stream();
+    let (h, ex, k) = (f.l.hidden as usize, f.l.experts as usize, f.l.topk as usize);
+    // Neutral experts at the plan's sizes: normal scale bytes and unit f32 scales (the layer's
+    // checks read them back), as the host check's fakes are.
+    let n = needs(&f.g, 1, Combine::Atomic);
+    let bufs: Vec<CudaSlice<u8>> = LAYER_ARGS.iter().map(|arg| {
+        let bytes = n.iter().find(|n| n.arg == *arg).unwrap().bytes;
+        let v = if matches!(*arg, "weight_scale_2" | "input_scale") { 1f32.to_le_bytes().repeat(bytes / 4) } else { vec![0x78; bytes] };
+        s.memcpy_stod(&v).unwrap()
+    }).collect();
+    let ex_bufs = LayerExperts { gate_up_weight: &bufs[0], gate_up_scale: &bufs[1], down_weight: &bufs[2], down_scale: &bufs[3],
+                                 weight_scale_2: &bufs[4], input_scale: &bufs[5] };
+    let experts = GroupedLayer::read_back(s, &f.g, "neutral layer", &ex_bufs).unwrap();
+    let sh = shared_mx8(&[127]);
+    let copy = SharedBf16::build(&f.e, &f.l, &[("neutral layer".into(), mx8(&sh))]).unwrap();
+    let (router, gate) = (s.alloc_zeros::<u8>(ex * h * 2).unwrap(), s.alloc_zeros::<u8>(h * 2).unwrap());
+    let w = LayerWeights { router: &router, gate: &gate, shared: &copy.layers[0], experts: &experts };
+    let tokens = 4096u32;
+    let (x, mut acc) = (s.alloc_zeros::<u16>(tokens as usize * h).unwrap(), s.alloc_zeros::<u16>(tokens as usize * h).unwrap());
+    let mut scratch = MoePrefillScratch::new(s, &f.l, &f.g, false).unwrap();
+    // Sentinels where the router and the top-k would write.
+    let (logits0, ids0) = (vec![7.0f32; scratch.logits.len()], vec![-5i32; scratch.ids.len()]);
+    s.memcpy_htod(&logits0, &mut scratch.logits).unwrap();
+    s.memcpy_htod(&ids0, &mut scratch.ids).unwrap();
+    // A table uploaded for one token: buffers of 10 rows.
+    let (ids, wt) = routes(1, 0x51);
+    let one = RouteTable::build(&ids, &wt, 1, f.l.topk, f.l.experts, f.g.bm).unwrap();
+    scratch.routes = Some(DeviceRoutes::upload(s, &one).unwrap());
+    let e = format!("{:#}", layer(&f.e, &f.l, &f.g, &w, &x, tokens, &mut scratch, &mut acc, Combine::Atomic).unwrap_err());
+    assert!(e.contains(&format!("the route table's buffers hold {k} rows")), "{e}");
+    s.synchronize().unwrap();
+    assert!(s.memcpy_dtov(&scratch.logits).unwrap() == logits0, "the router launched before the refusal");
+    assert!(s.memcpy_dtov(&scratch.ids).unwrap() == ids0, "the top-k launched before the refusal");
+}

@@ -412,14 +412,28 @@ pub fn layer_needs(l: &MoeLayerPrefillPlan, tokens: u32) -> Vec<Need> {
     ]
 }
 
+/// Fails unless a route table built as `shape`, with buffers of `rows` rows and `tiles` M-tiles, can
+/// be rebuilt for `tokens` tokens of these plans: the same k, BM and expert count (a rebuild keeps
+/// them; codex-review fp:481d3ccd71ca), and room for the chunk's rows and M-tile bound. A layer call
+/// runs it on a table it reuses before its first launch (codex-review fp:a0783ac4b4bf).
+pub fn check_route_reuse(shape: RouteShape, rows: usize, tiles: usize, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, tokens: u32) -> Result<()> {
+    ensure!((shape.k, shape.bm, shape.experts) == (l.topk, g.bm, l.experts),
+        "the route table was made for k = {}, BM = {}, {} experts; this plan is k = {}, BM = {}, {} experts",
+        shape.k, shape.bm, shape.experts, l.topk, g.bm, l.experts);
+    let need = tokens as usize * l.topk as usize;
+    let cap = usize::try_from(max_tiles(tokens, l.topk, l.experts, g.bm))?;
+    ensure!(rows >= need && tiles >= cap, "the route table's buffers hold {rows} rows and {tiles} M-tiles; {tokens} tokens need {need} and {cap}");
+    Ok(())
+}
+
 /// The route-table buffers a layer call builds itself, at the plan's size, before the grouped stage.
 pub const ROUTE_ARGS: [&str; 5] = ["row_token", "row_weight", "slot_row", "tiles", "tile_count"];
 
 /// What a layer call checks before its first launch (kernel-codegen "The MoE prefill layer launches
 /// through one checked call"), on the host. It fails, naming the layer, when:
 /// - `tokens` is zero or over the layer plan's T, or the grouped plan is not the layer plan's;
-/// - `experts` was checked for another expert count or width than the grouped plan's, or the
-///   chunk's M-tiles are over CUDA's grid height;
+/// - `experts` was checked for another expert count or width than the grouped plan's, a GEMM tile's
+///   N or K is not the layer's, or the chunk's M-tiles are over CUDA's grid height;
 /// - a buffer the grouped stage binds ([`needs`], less the route table the call builds) or a
 ///   scratch buffer of [`layer_needs`] is missing, short for `tokens`, or misaligned. The six expert
 ///   buffers are `experts`' own; `bound` gives the rest.
@@ -432,6 +446,12 @@ pub fn check_layer<B>(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, experts: &Gro
         g.tokens, g.experts, g.topk, g.hidden, l.tokens, l.experts, l.topk, l.hidden);
     ensure!(experts.dims == (g.experts, g.hidden, g.inter), "{layer}: the experts were checked for {} experts of {} x {}, but the plan is {} experts of {} x {}",
         experts.dims.0, experts.dims.1, experts.dims.2, g.experts, g.hidden, g.inter);
+    // The three GEMMs launch from their tiles' N and K, the buffers are checked from the layer's
+    // dimensions: they must agree (codex-review fp:5dded52454a4).
+    for (t, n, k, what) in [(&l.router, l.experts, l.hidden, "router"), (&l.shared_gate_up, 2 * l.shared_inter, l.hidden, "shared gate_up"),
+                            (&l.shared_down, l.hidden, l.shared_inter, "shared down")] {
+        ensure!((t.n, t.k) == (n, k), "{layer}: the {what} GEMM tile is N = {}, K = {}; the layer's dimensions make it N = {n}, K = {k}", t.n, t.k);
+    }
     let tiles = max_tiles(tokens, g.topk, g.experts, g.bm);
     ensure!(tiles <= u64::from(crate::plan::CUDA_MAX_GRID_Y), "{layer}: {tiles} M-tiles are over CUDA's grid height of {}", crate::plan::CUDA_MAX_GRID_Y);
     for need in needs(g, tokens, mode).into_iter().filter(|n| !ROUTE_ARGS.contains(&n.arg)).chain(layer_needs(l, tokens)) {
@@ -442,10 +462,16 @@ pub fn check_layer<B>(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, experts: &Gro
 }
 
 /// Fails unless `src`, the source an engine compiled, holds the MoE-layer prefill kernels generated
-/// for `l` with route M-tiles of `bm` rows: two plans share kernel names but not their shapes.
+/// for `l` with route M-tiles of `bm` rows, and one `silu_mul` of the shared expert's width: two
+/// plans share kernel names but not their shapes.
 pub fn check_layer_compiled(src: &str, l: &MoeLayerPrefillPlan, bm: u32) -> Result<()> {
     let core = crate::codegen::moe_layer_prefill_source(l, bm, true);
     ensure!(src.contains(&core), "the engine's MoE-layer prefill kernels were not generated for this plan ({} tokens, BM = {bm}): build the engine from the plan it launches with", l.tokens);
+    // `silu_mul` may come from another path, so it is left out of `core`: its width must still be
+    // the shared expert's (codex-review fp:5dded52454a4).
+    let silu = format!("namespace silu_ns {{ constexpr int INTER = {}; ", l.shared_inter);
+    ensure!(src.matches("namespace silu_ns {").count() == 1 && src.contains(&silu),
+        "the engine's silu_mul was not generated for the shared expert's width {}: build the engine from the plan it launches with", l.shared_inter);
     Ok(())
 }
 
@@ -676,15 +702,13 @@ pub const INTER_STEPS: f64 = 3.0;
 /// One token's atomic-mode output against its ordered-mode output, in units of the bound
 /// (gpu-verification "Atomic adds round at the running sum"): k roundings of the running sum and the
 /// ordered mode's one, each at most half a BF16 step at the largest magnitude a partial sum of the
-/// token can reach, |seed| + sum of |row| (the seed is the ordered output less its f32 rows, to
-/// within its own rounding). `rows` are the token's k weighted f32 `down` rows. At most 1 passes; a
-/// NaN or infinite difference is infinite.
-pub fn atomic_steps(ordered: &[u16], atomic: &[u16], rows: &[&[f32]]) -> f64 {
+/// token can reach, |seed| + sum of |row|. `seed` is the shared expert's gated BF16 output the
+/// routed rows add into (read from the device, not inferred from the rounded ordered output, which
+/// near a power of two doubles the bound: codex-review fp:fbf452fceaf6); `rows` are the token's k
+/// weighted f32 `down` rows. At most 1 passes; a NaN or infinite difference is infinite.
+pub fn atomic_steps(seed: &[u16], ordered: &[u16], atomic: &[u16], rows: &[&[f32]]) -> f64 {
     let bf = |v: u16| f64::from(crate::reference::bf2f(v));
-    let m = (0..ordered.len()).map(|c| {
-        let (sum, abs) = rows.iter().fold((0f64, 0f64), |(s, a), r| (s + f64::from(r[c]), a + f64::from(r[c]).abs()));
-        (bf(ordered[c]) - sum).abs() + abs
-    }).fold(0f64, f64::max);
+    let m = (0..ordered.len()).map(|c| bf(seed[c]).abs() + rows.iter().map(|r| f64::from(r[c]).abs()).sum::<f64>()).fold(0f64, f64::max);
     let half = if m > 0.0 && m.is_finite() { 2f64.powi(m.log2().floor() as i32 - 8) } else { 0.0 };
     ordered.iter().zip(atomic).map(|(&o, &a)| {
         let d = (bf(a) - bf(o)).abs();
@@ -887,7 +911,7 @@ impl RouteTable {
 }
 
 #[cfg(feature = "cuda")]
-pub use device::{launch, layer, Activations, CheckedIds, DeviceRoutes, Grouped, LayerExperts, LayerWeights, MoePrefillScratch};
+pub use device::{launch, layer, shared_seed, Activations, CheckedIds, DeviceRoutes, Grouped, LayerExperts, LayerWeights, MoePrefillScratch};
 /// The bench's single stages of [`layer`], unchecked: for `verify --bench`, after a layer call passed
 /// on the same buffers.
 #[cfg(feature = "cuda")]
@@ -895,7 +919,7 @@ pub(crate) use device::{gemm_launch as bench_gemm, shared as bench_shared};
 
 #[cfg(feature = "cuda")]
 mod device {
-    use super::{check_compiled, check_launch, check_layer, check_layer_compiled, check_table_build, max_tiles, Bound, Combine, GroupedLayer, RouteShape, RouteTable};
+    use super::{check_compiled, check_launch, check_layer, check_layer_compiled, check_route_reuse, check_table_build, max_tiles, Bound, Combine, GroupedLayer, RouteShape, RouteTable};
     use crate::plan::{MoeLayerPrefillPlan, MoePrefillPlan};
     use crate::runtime::Engine;
     use anyhow::{Context, Result};
@@ -977,18 +1001,22 @@ mod device {
             Ok(r)
         }
 
+        /// [`check_route_reuse`] on this table's shape and buffers.
+        pub fn fits(&self, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, tokens: u32) -> Result<()> {
+            let rows = self.row_token.len().min(self.row_weight.len()).min(self.slot_row.len());
+            check_route_reuse(self.shape, rows, self.tiles.len() / 4, l, g, tokens)
+        }
+
         /// [`DeviceRoutes::build`] into this table's buffers: `moe_route_count`, `moe_route_scan`,
-        /// then `moe_route_scatter`. The table is for `ids`' tokens afterwards.
+        /// then `moe_route_scatter`. The table is for `ids`' tokens afterwards; a table made for
+        /// another k, BM or expert count is refused ([`check_route_reuse`]).
         pub fn rebuild(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, ids: &CheckedIds, counts: &mut CudaSlice<u32>) -> Result<()> {
             check_layer_compiled(e.source(), l, g.bm)?;
             anyhow::ensure!((ids.k, ids.experts) == (l.topk, l.experts), "the ids are for k = {} of {} experts; the layer plan is k = {} of {}", ids.k, ids.experts, l.topk, l.experts);
             anyhow::ensure!((g.tokens, g.topk, g.experts) == (l.tokens, l.topk, l.experts), "the grouped plan is not the layer plan's");
             let tokens = ids.tokens;
             check_table_build(l, tokens, ids.ids.len(), ids.weights.len(), counts.len())?;
-            let rows = tokens as usize * l.topk as usize;
-            let cap = max_tiles(tokens, l.topk, l.experts, g.bm) as usize;
-            anyhow::ensure!(self.row_token.len() >= rows && self.row_weight.len() >= rows && self.slot_row.len() >= rows && self.tiles.len() >= cap * 4,
-                "the route table's buffers hold {} rows and {} M-tiles; {tokens} tokens need {rows} and {cap}", self.row_token.len(), self.tiles.len() / 4);
+            self.fits(l, g, tokens)?;
             for k in ["moe_route_count", "moe_route_scan", "moe_route_scatter"] {
                 e.func(k).with_context(|| format!("{k} is not loaded: the engine was built without a MoE-layer prefill plan"))?;
             }
@@ -1319,21 +1347,7 @@ mod device {
     #[allow(clippy::too_many_arguments)]
     pub fn layer(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
                  scratch: &mut MoePrefillScratch, acc: &mut CudaSlice<u16>, mode: Combine) -> Result<()> {
-        let s = e.stream();
-        let name = w.experts.name().to_string();
-        let mut b = scratch.bound(s);
-        b.extend([bound(s, "x", x), bound(s, "acc", acc)]);
-        check_layer(l, g, w.experts, tokens, mode, &b)?;
-        check_compiled(e.source(), g).with_context(|| name.clone())?;
-        check_layer_compiled(e.source(), l, g.bm).with_context(|| name.clone())?;
-        let (h, si, ex) = (l.hidden as usize, l.shared_inter as usize, l.experts as usize);
-        anyhow::ensure!(w.router.len() == ex * h * 2, "{name}: the router holds {} B; {ex} x {h} BF16 is {} B", w.router.len(), ex * h * 2);
-        anyhow::ensure!(w.gate.len() == h * 2, "{name}: the shared gate holds {} B; {h} BF16 is {} B", w.gate.len(), h * 2);
-        anyhow::ensure!(w.shared.dims() == (l.hidden, l.shared_inter) && w.shared.gate_up().len() == 2 * si * h && w.shared.down().len() == h * si,
-            "{name}: the shared copy {} was made for hidden {} and width {}, not the plan's {h} and {si}", w.shared.name(), w.shared.dims().0, w.shared.dims().1);
-        for k in crate::codegen::MOE_LAYER_PREFILL_KERNELS.iter().chain(&crate::codegen::MOE_PREFILL_KERNELS) {
-            e.func(k).with_context(|| format!("{name}: {k} is not loaded"))?;
-        }
+        preflight(e, l, g, w, x, tokens, scratch, acc, mode)?;
         // The router's f32 logits, the top-k and the route table.
         gemm_launch(e, &l.router, x, w.router, &mut scratch.logits, tokens)?;
         {
@@ -1349,6 +1363,42 @@ mod device {
         let routes = scratch.routes.as_ref().expect("built above");
         let mut a = Activations { x, q: &mut scratch.q, inter: &mut scratch.inter, acc, down_rows: scratch.down_rows.as_mut() };
         Grouped::bind(e, g, w.experts, tokens, routes, &mut a, mode)?.run()
+    }
+
+    /// The seed a layer call's routed rows add into: the shared expert's gated BF16 output for
+    /// `tokens` tokens of `x`, written over `acc` by the same kernels [`layer`] runs, after the
+    /// same checks. The atomic bound takes it ([`super::atomic_steps`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn shared_seed(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
+                       scratch: &mut MoePrefillScratch, acc: &mut CudaSlice<u16>) -> Result<()> {
+        preflight(e, l, g, w, x, tokens, scratch, acc, Combine::Atomic)?;
+        shared(e, l, w, x, tokens, scratch, acc)
+    }
+
+    /// Every check [`layer`] makes before its first launch.
+    #[allow(clippy::too_many_arguments)]
+    fn preflight(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
+                 scratch: &MoePrefillScratch, acc: &CudaSlice<u16>, mode: Combine) -> Result<()> {
+        let s = e.stream();
+        let name = w.experts.name().to_string();
+        let mut b = scratch.bound(s);
+        b.extend([bound(s, "x", x), bound(s, "acc", acc)]);
+        check_layer(l, g, w.experts, tokens, mode, &b)?;
+        check_compiled(e.source(), g).with_context(|| name.clone())?;
+        check_layer_compiled(e.source(), l, g.bm).with_context(|| name.clone())?;
+        let (h, si, ex) = (l.hidden as usize, l.shared_inter as usize, l.experts as usize);
+        anyhow::ensure!(w.router.len() == ex * h * 2, "{name}: the router holds {} B; {ex} x {h} BF16 is {} B", w.router.len(), ex * h * 2);
+        anyhow::ensure!(w.gate.len() == h * 2, "{name}: the shared gate holds {} B; {h} BF16 is {} B", w.gate.len(), h * 2);
+        anyhow::ensure!(w.shared.dims() == (l.hidden, l.shared_inter) && w.shared.gate_up().len() == 2 * si * h && w.shared.down().len() == h * si,
+            "{name}: the shared copy {} was made for hidden {} and width {}, not the plan's {h} and {si}", w.shared.name(), w.shared.dims().0, w.shared.dims().1);
+        for k in crate::codegen::MOE_LAYER_PREFILL_KERNELS.iter().chain(&crate::codegen::MOE_PREFILL_KERNELS) {
+            e.func(k).with_context(|| format!("{name}: {k} is not loaded"))?;
+        }
+        // A route table the scratch reuses is rebuilt in place: it must fit before anything launches.
+        if let Some(r) = &scratch.routes {
+            r.fits(l, g, tokens).with_context(|| name.clone())?;
+        }
+        Ok(())
     }
 
     /// The shared expert of a layer call on its BF16 copy: `gemm_moe_shared_gate_up`, `silu_mul`,

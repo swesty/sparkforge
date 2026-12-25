@@ -57,13 +57,16 @@ pub struct LayerResult {
     /// ([`mp::atomic_steps`]: at most 1 passes), and its worst token.
     pub atomic_steps: f64,
     pub atomic_worst_token: usize,
+    /// Tokens whose staged comparison ran (their experts agree).
+    pub compared: usize,
 }
 
 impl LayerResult {
-    /// Whether both stages pass: the intermediate within [`mp::INTER_STEPS`] and no token's output at
-    /// or over 1/64.
+    /// Whether both stages pass: at least one token compared (a layer whose every token is a cutoff
+    /// tie compared nothing: codex-review fp:91d9791f254e), the intermediate within
+    /// [`mp::INTER_STEPS`], no token's output at or over 1/64, and the atomic output within its bound.
     pub fn passed(&self) -> bool {
-        self.over == 0 && self.gu_worst_steps <= mp::INTER_STEPS && self.atomic_steps <= 1.0
+        self.compared > 0 && self.over == 0 && self.gu_worst_steps <= mp::INTER_STEPS && self.atomic_steps <= 1.0
     }
 }
 
@@ -71,7 +74,7 @@ impl LayerResult {
     /// The line `load-weights` prints for the layer.
     pub fn line(&self) -> String {
         format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie); gate·up: intermediate within {:.2} steps of decode's (token {}, expert {}; bar {}), {} of {} values rounded differently; down on the prefill's rows: ordered output's largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64; atomic output at {:.2} of its bound from the ordered (token {}); against plain W4A16 decode: median {:.3e}, largest {:.3e}",
-            self.layer, TOKENS - self.ties, self.ties, self.gu_worst_steps, self.gu_worst_token, self.gu_worst_expert, mp::INTER_STEPS, self.gu_flips, self.gu_values,
+            self.layer, self.compared, self.ties, self.gu_worst_steps, self.gu_worst_token, self.gu_worst_expert, mp::INTER_STEPS, self.gu_flips, self.gu_values,
             self.max_diff, self.worst_token, self.median_diff, self.over, self.atomic_steps, self.atomic_worst_token, self.w4a16_median, self.w4a16_max)
     }
 }
@@ -97,7 +100,7 @@ pub fn summarize(layer: u32, diffs: &[(usize, f64)], w4a16: &[f64], ties: usize)
     let over = diffs.iter().filter(|d| d.1.is_nan() || d.1 >= crate::verify::TOL).count();
     let w4a16_max = w4a16.iter().copied().fold(0f64, |m, d| if d.is_nan() { d } else { m.max(d) });
     LayerResult { layer, max_diff, worst_token, median_diff, over, ties, w4a16_median: median(w4a16), w4a16_max,
-                  gu_worst_steps: 0.0, gu_worst_token: 0, gu_worst_expert: 0, gu_flips: 0, gu_values: 0, atomic_steps: 0.0, atomic_worst_token: 0 }
+                  gu_worst_steps: 0.0, gu_worst_token: 0, gu_worst_expert: 0, gu_flips: 0, gu_values: 0, atomic_steps: 0.0, atomic_worst_token: 0, compared: diffs.len() }
 }
 
 /// The index of the load plan's buffer `layers.<layer>.mlp.<suffix>` (or a name ending in
@@ -214,6 +217,10 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         s.synchronize()?;
         let got = s.memcpy_dtov(&acc)?;
         let got_atomic = s.memcpy_dtov(&acc_atomic)?;
+        // The seed the routed rows add into, for the atomic bound.
+        mp::shared_seed(&e, &l, &g, &w, &d_x, TOKENS as u32, &mut scratch, &mut acc_atomic).with_context(|| format!("{name}: the shared seed"))?;
+        s.synchronize()?;
+        let seed = s.memcpy_dtov(&acc_atomic)?;
         let pids = s.memcpy_dtov(&scratch.ids.slice(0..TOKENS * k))?;
 
         // Logit bounds for the tie check, from the router's bytes: K 2^-23 sum |w x| per logit.
@@ -234,8 +241,8 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         let mut atomic_worst = (0usize, 0f64);
         for t in 0..TOKENS {
             let rows: Vec<&[f32]> = table.slot_row[t * k..][..k].iter().map(|&r| &down_rows[r as usize * h..][..h]).collect();
-            let ratio = mp::atomic_steps(&got[t * h..][..h], &got_atomic[t * h..][..h], &rows);
-            if ratio > atomic_worst.1 {
+            let ratio = mp::atomic_steps(&seed[t * h..][..h], &got[t * h..][..h], &got_atomic[t * h..][..h], &rows);
+            if ratio > atomic_worst.1 || ratio.is_nan() {
                 atomic_worst = (t, ratio);
             }
         }

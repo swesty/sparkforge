@@ -504,7 +504,7 @@ fn the_moe_prefill_check_summary_counts_every_token_over_the_bar() {
     // The W4A16 gap is information: sorted 0.08, 0.09, 0.1, 0.11, 0.12, 0.2.
     assert_eq!((r.w4a16_median, r.w4a16_max), (0.11, 0.2));
     let line = r.line();
-    assert!(line.contains(&format!("{} of {TOKENS} tokens compared (1 with a cutoff tie)", TOKENS - 1)) && line.contains("token 5") && line.contains("2 at or over 1/64")
+    assert!(line.contains(&format!("6 of {TOKENS} tokens compared (1 with a cutoff tie)")) && line.contains("token 5") && line.contains("2 at or over 1/64")
         && line.contains("plain W4A16 decode: median 1.100e-1, largest 2.000e-1"), "{line}");
     assert!(!r.passed());
     let mut clean = summarize(0, &[(0, 1e-3), (1, 2e-3)], &[0.1, 0.1], 0);
@@ -521,6 +521,10 @@ fn the_moe_prefill_check_summary_counts_every_token_over_the_bar() {
     assert!(!clean.passed());
     clean.atomic_steps = 1.0;
     assert!(clean.passed());
+    // codex-review fp:91d9791f254e: every token a cutoff tie compares nothing, which is not a pass.
+    let none = summarize(0, &[], &[], TOKENS);
+    assert_eq!((none.compared, none.ties), (0, TOKENS));
+    assert!(!none.passed());
 }
 
 #[cfg(feature = "cuda")]
@@ -595,9 +599,72 @@ fn the_atomic_output_is_scored_in_half_steps_at_the_largest_partial_sum() {
     // Two rows of 3.0 on a seed of 2.0: the ordered output is 8.0 and the largest partial sum
     // |seed| + sum |row| is 8.0, whose BF16 half step is 2^(3-8) = 1/32; k + 1 = 3 of them is 3/32.
     let rows: [&[f32]; 2] = [&[3.0], &[3.0]];
-    let ordered = [f2bf(8.0)];
-    assert_eq!(atomic_steps(&ordered, &ordered, &rows), 0.0);
-    assert_eq!(atomic_steps(&ordered, &[f2bf(8.0625)], &rows), 0.0625 / (3.0 / 32.0));
-    assert!(atomic_steps(&ordered, &[f2bf(8.125)], &rows) > 1.0);
-    assert_eq!(atomic_steps(&ordered, &[f2bf(f32::NAN)], &rows), f64::INFINITY);
+    let (seed, ordered) = ([f2bf(2.0)], [f2bf(8.0)]);
+    assert_eq!(atomic_steps(&seed, &ordered, &ordered, &rows), 0.0);
+    assert_eq!(atomic_steps(&seed, &ordered, &[f2bf(8.0625)], &rows), 0.0625 / (3.0 / 32.0));
+    assert!(atomic_steps(&seed, &ordered, &[f2bf(8.125)], &rows) > 1.0);
+    assert_eq!(atomic_steps(&seed, &ordered, &[f2bf(f32::NAN)], &rows), f64::INFINITY);
+}
+
+#[test]
+fn the_atomic_bound_takes_the_real_seed_not_one_inferred_below_a_power_of_two() {
+    // codex-review fp:fbf452fceaf6: a zero seed and rows of 1023/1024 then nine zeros, ordered output
+    // 1. Inferring the seed from the rounded output (1/1024) put the largest partial sum at 1 and
+    // allowed 11/256; with the real seed it is 1023/1024, whose half step is 2^-9, so 11/512, and an
+    // atomic output of 1.03125 fails.
+    use sparkforge::moe_prefill::atomic_steps;
+    use sparkforge::reference::f2bf;
+    let mut v: Vec<Vec<f32>> = vec![vec![1023.0 / 1024.0]];
+    v.extend((0..9).map(|_| vec![0.0]));
+    let rows: Vec<&[f32]> = v.iter().map(|r| r.as_slice()).collect();
+    let r = atomic_steps(&[f2bf(0.0)], &[f2bf(1.0)], &[f2bf(1.03125)], &rows);
+    assert!((r - (1.0 / 32.0) / (11.0 / 512.0)).abs() < 1e-12 && r > 1.0, "{r}");
+}
+
+#[test]
+fn a_layer_plan_whose_shared_width_disagrees_with_its_gemm_tiles_is_refused() {
+    // codex-review fp:5dded52454a4: the shared width changed without the tiles; the buffers are
+    // bound for the changed width, so only the tile check can catch it.
+    let (mut l, g) = plans(16_384);
+    let f = fakes(&g);
+    let x = experts(&g, &f);
+    l.shared_inter = 512;
+    let e = format!("{:#}", check_layer(&l, &g, &x, 16_384, Combine::Atomic, &bind_layer(&l, &g, 16_384)).unwrap_err());
+    assert_eq!(e, format!("{EXPERTS}: the shared gate_up GEMM tile is N = 1280, K = 2560; the layer's dimensions make it N = 1024, K = 2560"));
+    let (mut l, _) = plans(16_384);
+    l.router.k = 2048;
+    let e = format!("{:#}", check_layer(&l, &g, &x, 16_384, Combine::Atomic, &bind_layer(&l, &g, 16_384)).unwrap_err());
+    assert!(e.contains("the router GEMM tile is N = 512, K = 2048"), "{e}");
+}
+
+#[test]
+fn the_compiled_silu_mul_must_have_the_shared_width() {
+    use sparkforge::moe_prefill::check_layer_compiled;
+    let p = plan_at(&raw(), 16_384, &GB10);
+    let (l, g) = (p.moe_layer_prefill.clone().unwrap(), p.moe_prefill.clone().unwrap());
+    let src = sparkforge::codegen::generate(&p).files.into_iter().find(|(n, _)| n == "model.cu").unwrap().1;
+    check_layer_compiled(&src, &l, g.bm).unwrap();
+    let at = "namespace silu_ns { constexpr int INTER = 640; ";
+    assert_eq!(src.matches(at).count(), 1);
+    let other = src.replace(at, "namespace silu_ns { constexpr int INTER = 512; ");
+    let e = format!("{:#}", check_layer_compiled(&other, &l, g.bm).unwrap_err());
+    assert!(e.contains("silu_mul was not generated for the shared expert's width 640"), "{e}");
+}
+
+#[test]
+fn a_reused_route_table_must_match_the_plans_shape_and_hold_the_chunk() {
+    // codex-review fp:481d3ccd71ca and fp:a0783ac4b4bf.
+    use sparkforge::moe_prefill::{check_route_reuse, max_tiles, RouteShape};
+    let (l, g) = plans(16_384);
+    let shape = RouteShape { tokens: 4096, k: l.topk, bm: g.bm, experts: l.experts };
+    let (rows, tiles) = (16_384 * 10, max_tiles(16_384, 10, 512, g.bm) as usize);
+    check_route_reuse(shape, rows, tiles, &l, &g, 16_384).unwrap();
+    // Built under a plan with 64-row M-tiles: refused even though its buffers are large enough.
+    let other = RouteShape { bm: 64, ..shape };
+    let e = format!("{:#}", check_route_reuse(other, rows, 2 * tiles, &l, &g, 4096).unwrap_err());
+    assert_eq!(e, format!("the route table was made for k = 10, BM = 64, 512 experts; this plan is k = 10, BM = {}, 512 experts", g.bm));
+    // A table for one token, reused for 4,096: refused naming both sizes.
+    let one = max_tiles(1, 10, 512, g.bm) as usize;
+    let e = format!("{:#}", check_route_reuse(shape, 10, one, &l, &g, 4096).unwrap_err());
+    assert_eq!(e, format!("the route table's buffers hold 10 rows and {one} M-tiles; 4096 tokens need 40960 and {}", max_tiles(4096, 10, 512, g.bm)));
 }
