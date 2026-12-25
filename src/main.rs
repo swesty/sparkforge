@@ -1056,7 +1056,7 @@ fn main() -> Result<()> {
                     println!("{}", r.line());
                 }
                 let failed: Vec<String> = results.iter().filter(|r| !r.passed()).map(|r| r.layer.to_string()).collect();
-                anyhow::ensure!(failed.is_empty(), "MoE prefill check: layer {} fails (no token compared, an intermediate over {} steps or a block scale over its bound, a token's output at or over 1/64, or the atomic output over its bound)",
+                anyhow::ensure!(failed.is_empty(), "MoE prefill check: layer {} fails (no token compared, an intermediate over {} steps or a block scale over its bound or out of reach of its codes, a token's output at or over 1/64, or the atomic output over its bound)",
                     failed.join(" and "), sparkforge::moe_prefill::INTER_STEPS);
                 println!("MoE prefill check passed in {:.1} s", t.elapsed().as_secs_f64());
             }

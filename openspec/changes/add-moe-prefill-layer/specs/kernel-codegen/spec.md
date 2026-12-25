@@ -85,6 +85,10 @@ It SHALL fail before the first launch when:
 - **WHEN** 16,385 tokens are passed to a layer call planned for 16,384
 - **THEN** it fails before any launch, naming both lengths
 
+#### Scenario: Expert buffer smaller than its check was told
+- **WHEN** a layer's `down.weight` holds 4 KiB but its check was given the plan's size
+- **THEN** the call fails before any launch, naming the layer, the buffer and both sizes
+
 #### Scenario: Logits buffer one element short
 - **WHEN** the logits scratch holds 16,384 × 512 - 1 floats
 - **THEN** the call fails before any launch, naming the buffer and both sizes

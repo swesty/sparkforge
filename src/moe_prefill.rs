@@ -323,6 +323,18 @@ impl<'a, B> GroupedLayer<'a, B> {
         Ok(Self { name: name.to_string(), dims: (p.experts, p.hidden, p.inter), bufs, bound, input_scale })
     }
 
+    /// Fails unless `actual`, each buffer's bytes and address read from the buffer itself in
+    /// [`LAYER_ARGS`] order, is what [`GroupedLayer::check`] was given (codex-review fp:6ed7125dd877:
+    /// `check` takes the caller's measurements, so a layer checked with false ones could carry an
+    /// undersized buffer past every size check). The device calls make it before their first launch.
+    pub fn check_measured(&self, actual: [(usize, u64); 6]) -> Result<()> {
+        for (b, (bytes, addr)) in self.bound.iter().zip(actual) {
+            ensure!((b.bytes, b.addr) == (bytes, addr), "{}: the {} buffer is {bytes} B at {addr:#x}; it was checked as {} B at {:#x}",
+                self.name, b.arg, b.bytes, b.addr);
+        }
+        Ok(())
+    }
+
     /// The layer's name, as checks and errors give it.
     pub fn name(&self) -> &str {
         &self.name
@@ -692,6 +704,14 @@ pub fn rotation_copies(bytes: u64, l2_bytes: u64) -> usize {
     usize::try_from((3 * l2_bytes).div_ceil(bytes.max(1))).unwrap_or(usize::MAX).max(1)
 }
 
+/// Copies of the shared expert's BF16 weights its three timed loops rotate over, each from the bytes
+/// that loop reads (codex-review fp:70ec30323459): `[whole expert, gate·up alone, down alone]`. The
+/// bench builds the largest and each loop rotates over its own count.
+pub fn shared_rotation(h: u64, si: u64, l2_bytes: u64) -> [usize; 3] {
+    use crate::shared_bf16::{copy_bytes, down_bytes, gate_up_bytes};
+    [copy_bytes(1, h, si), gate_up_bytes(h, si), down_bytes(h, si)].map(|b| rotation_copies(b, l2_bytes))
+}
+
 /// The route files present in `dir` for a model of `layers` layers (`l<LL>.bin`, design.md D8 of
 /// SHA-759), in layer order.
 pub fn route_files(dir: &std::path::Path, layers: u32) -> Vec<(u32, std::path::PathBuf)> {
@@ -751,7 +771,9 @@ pub struct InterStage {
     /// Values whose code or block scale differs from decode's activation rounded the same way.
     pub flips: usize,
     /// Blocks whose stored scale is larger than any the prefill's quantizer could have picked
-    /// within [`INTER_STEPS`] of decode's activation ([`scale_fits`]); any fails the stage.
+    /// within [`INTER_STEPS`] of decode's activation ([`scale_fits`]), or whose largest code is
+    /// smaller than the quantizer gives its block's largest value under that scale
+    /// ([`min_top_code`]); any fails the stage.
     pub bad_scales: usize,
 }
 
@@ -772,6 +794,32 @@ pub fn scale_fits(byte: u8, amax: f64, input_scale: f32) -> bool {
     s < 2f64.powi(-9) || s * (1.0 - 17.0 / 16.0 * (INTER_STEPS + 1.0) / 6.0) <= 17.0 / 16.0 * a + 2f64.powi(-10)
 }
 
+/// The smallest magnitude code (0..=7, E2M1 0 to 6) the quantizer can give a block's largest value
+/// under the stored scale byte `b` (codex-review fp:150deb030315: zero codes under a scale of 0.5 are
+/// within the step bar of a block of ones, and that scale fits it). The quantizer picks b as the E4M3
+/// rounding of y = amax g / 6 and codes amax at amax g / S = 6 y / S, so the smallest y that rounds to
+/// b gives the smallest code: 7 (the value 6) for every normal scale, less for some subnormal ones.
+/// The f32 rounding of the quantizer's products is covered by a 2^-20 margin toward the lower code.
+/// Byte 0 (zero codes) and a byte over [`E4M3_MAX`] give 0.
+pub fn min_top_code(b: u8) -> u8 {
+    static TABLE: std::sync::OnceLock<[u8; 128]> = std::sync::OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        let mut t = [0u8; 128];
+        for b in 1..=E4M3_MAX {
+            // Bisect the positive f32s (ordered by their bits) for the first that rounds to b.
+            let (mut lo, mut hi) = ((crate::fp4::e4m3(b - 1) as f32).to_bits(), (crate::fp4::e4m3(b) as f32).to_bits());
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if crate::fp4::e4m3_encode(f32::from_bits(mid)) >= b { hi = mid } else { lo = mid }
+            }
+            let r = 6.0 * f64::from(f32::from_bits(hi)) / crate::fp4::e4m3(b);
+            t[usize::from(b)] = crate::fp4::e2m1_encode((r * (1.0 - 2f64.powi(-20))) as f32) & 7;
+        }
+        t
+    });
+    t.get(usize::from(b)).copied().unwrap_or(0)
+}
+
 /// Stages one slot's intermediate: see [`InterStage`]. `act.len()` is `n`, a multiple of 16.
 pub fn inter_stage(stored: &[u8], act: &[u16], input_scale: f32) -> Result<InterStage> {
     let n = act.len();
@@ -782,8 +830,11 @@ pub fn inter_stage(stored: &[u8], act: &[u16], input_scale: f32) -> Result<Inter
     let want = crate::fp4::quantize_rows_f32(&d, n, crate::fp4::global_scale(input_scale));
     let (wc, ws) = crate::fp4::unpermute_rows(&want, n);
     let (mut values, mut worst_steps, mut flips) = (Vec::with_capacity(n), 0f64, 0usize);
-    let bad_scales = d.as_chunks::<16>().0.iter().zip(&scales)
-        .filter(|(blk, &b)| !scale_fits(b, blk.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs())), input_scale)).count();
+    let bad_scales = d.as_chunks::<16>().0.iter().zip(&scales).zip(codes.as_chunks::<8>().0)
+        .filter(|((blk, &b), cb)| {
+            let top = cb.iter().map(|&c| (c & 7).max((c >> 4) & 7)).max().unwrap_or(0);
+            !scale_fits(b, blk.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs())), input_scale) || top < min_top_code(b)
+        }).count();
     for j in 0..n {
         let p = crate::fp4::dequant(&codes, &scales, n, 0, j) * is;
         let step = crate::fp4::e4m3(scales[j / 16]).max(2f64.powi(-9)) * is;
@@ -896,8 +947,11 @@ pub fn atomic_steps(seed: &[u16], ordered: &[u16], atomic: &[u16], rows: &[&[f32
 /// Compares one token's selected `ids` (the device's, from its f32 logits) with a routing of its f64
 /// logits `l64`, where `bound[e]` bounds expert e's f32 logit error (gpu-verification "The prefill
 /// router and top-k are checked against f64"). Returns whether the selections differ, which is
-/// allowed only for experts within both bounds of the f64 cutoff (the k-th largest f64 logit): a
-/// cutoff tie. Fails naming the first expert that is selected on one side only and is not tied.
+/// allowed only when some logits within each expert's own bound make `ids` the top k: a cutoff tie.
+/// That holds exactly when no selected expert's upper end l64 + bound lies below an unselected
+/// expert's lower end l64 - bound (codex-review fp:e265bbc450aa: measuring each changed expert from
+/// the cutoff with the cutoff's bound excused selections the intervals rule out). Fails naming the
+/// selected expert with the lowest upper end and the unselected one with the highest lower end.
 pub fn ids_match_f64(ids: &[u32], l64: &[f64], bound: &[f64]) -> Result<bool> {
     let k = ids.len();
     ensure!(k > 0 && k <= l64.len() && bound.len() == l64.len(), "{k} ids for {} logits and {} bounds", l64.len(), bound.len());
@@ -906,14 +960,18 @@ pub fn ids_match_f64(ids: &[u32], l64: &[f64], bound: &[f64]) -> Result<bool> {
     let want: std::collections::BTreeSet<usize> = order[..k].iter().copied().collect();
     let got: std::collections::BTreeSet<usize> = ids.iter().map(|&e| e as usize).collect();
     ensure!(got.len() == k && got.iter().all(|&e| e < l64.len()), "the ids {ids:?} are not {k} distinct experts below {}", l64.len());
-    let cut = l64[order[k - 1]];
-    let tied = |e: usize| (l64[e] - cut).abs() <= bound[e] + bound[order[k - 1]];
-    for &e in got.symmetric_difference(&want) {
-        let side = if got.contains(&e) { "selected, but not in the f64 top-k" } else { "in the f64 top-k, but not selected" };
-        ensure!(tied(e), "expert {e} is {side}: its f64 logit {:.6e} is {:.3e} from the cutoff {cut:.6e}, over the bound {:.3e}",
-            l64[e], (l64[e] - cut).abs(), bound[e] + bound[order[k - 1]]);
+    if got == want {
+        return Ok(false);
     }
-    Ok(got != want)
+    let (hi, lo) = (|e: usize| l64[e] + bound[e], |e: usize| l64[e] - bound[e]);
+    let low = *got.iter().min_by(|&&a, &&b| hi(a).total_cmp(&hi(b))).expect("k > 0");
+    let high = (0..l64.len()).filter(|e| !got.contains(e)).max_by(|&a, &b| lo(a).total_cmp(&lo(b)));
+    if let Some(o) = high {
+        ensure!(hi(low) >= lo(o) && hi(low).is_finite() && lo(o).is_finite(),
+            "expert {low} is selected over expert {o}, which its bound cannot reach: f64 logits {:.6e} + {:.3e} and {:.6e} - {:.3e}",
+            l64[low], bound[low], l64[o], bound[o]);
+    }
+    Ok(true)
 }
 
 /// The grouped grid's M-tile bound for `tokens` tokens (kernel-planning "The grouped grid is
@@ -1126,6 +1184,11 @@ mod device {
             let l = Self::check(p, name, bufs, |b| (b.num_bytes(), b.device_ptr(stream).0), |b| Ok(stream.memcpy_dtov(b)?))?;
             stream.synchronize()?;
             Ok(l)
+        }
+
+        /// [`GroupedLayer::check_measured`] against the six device buffers' own sizes and addresses.
+        pub fn check_allocations(&self, s: &CudaStream) -> Result<()> {
+            self.check_measured(self.bufs.map(|b| (b.num_bytes(), b.device_ptr(s).0)))
         }
     }
 
@@ -1353,6 +1416,7 @@ mod device {
                     routes: &'r DeviceRoutes, a: &'r mut Activations<'b>, mode: Combine) -> Result<Self> {
             check_compiled(e.source(), p).with_context(|| l.name().to_string())?;
             let s = e.stream();
+            l.check_allocations(s)?;
             let [gate_up_weight, gate_up_scale, down_weight, down_scale, weight_scale_2, input_scale] = l.bufs;
             let w = LayerExperts { gate_up_weight, gate_up_scale, down_weight, down_scale, weight_scale_2, input_scale };
             let mut b = vec![
@@ -1572,6 +1636,7 @@ mod device {
                  scratch: &MoePrefillScratch, acc: &CudaSlice<u16>, mode: Combine) -> Result<()> {
         let s = e.stream();
         let name = w.experts.name().to_string();
+        w.experts.check_allocations(s)?;
         let mut b = scratch.bound(s);
         b.extend([bound(s, "x", x), bound(s, "acc", acc)]);
         check_layer(l, g, w.experts, tokens, mode, &b)?;

@@ -251,6 +251,24 @@ fn bind_layer(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, tokens: u32) -> Vec<B
     out
 }
 
+#[test]
+fn a_layer_checked_with_false_measurements_fails_against_its_buffers() {
+    // fp:6ed7125dd877: `check` takes the caller's sizes, so the device calls compare them with the
+    // buffers' own before the first launch.
+    let (_, g) = plans(16_384);
+    let f = fakes(&g);
+    let ex = experts(&g, &f);
+    let measured: [(usize, u64); 6] = std::array::from_fn(|i| (f[i].bytes, f[i].addr));
+    ex.check_measured(measured).unwrap();
+    let mut short = measured;
+    short[2].0 -= 256;
+    let e = format!("{:#}", ex.check_measured(short).unwrap_err());
+    assert!(e.starts_with(&format!("{EXPERTS}: the down.weight buffer is {} B at", f[2].bytes - 256)) && e.contains(&format!("checked as {} B", f[2].bytes)), "{e}");
+    let mut moved = measured;
+    moved[5].1 += 16;
+    assert!(format!("{:#}", ex.check_measured(moved).unwrap_err()).contains("the input_scale buffer"));
+}
+
 fn plans(tokens: u32) -> (MoeLayerPrefillPlan, MoePrefillPlan) {
     let p = plan_at(&raw(), tokens, &GB10);
     (p.moe_layer_prefill.unwrap(), p.moe_prefill.unwrap())
@@ -380,9 +398,26 @@ fn a_swap_at_the_cutoff_within_the_bound_is_a_tie_and_outside_it_fails_naming_th
     let b = vec![1e-6; 16];
     assert!(ids_match_f64(&[15, 14, 12], &l64, &b).unwrap());
     let e = format!("{:#}", ids_match_f64(&[15, 14, 3], &l64, &b).unwrap_err());
-    assert!(e.starts_with("expert 3 is selected, but not in the f64 top-k"), "{e}");
+    assert!(e.starts_with("expert 3 is selected over expert 13, which its bound cannot reach"), "{e}");
     let e = format!("{:#}", ids_match_f64(&[15, 14, 14], &l64, &b).unwrap_err());
     assert!(e.contains("not 3 distinct experts"), "{e}");
+}
+
+#[test]
+fn a_selection_the_per_expert_bounds_rule_out_is_not_a_tie() {
+    // fp:e265bbc450aa: expert 2 (at most 0.998) cannot displace expert 0 (at least 1.002), though
+    // each is within the cutoff's bound plus its own of the cutoff 1.000.
+    let (l64, b) = ([1.005, 1.000, 0.995], [0.003, 0.010, 0.003]);
+    let e = format!("{:#}", ids_match_f64(&[1, 2], &l64, &b).unwrap_err());
+    assert!(e.starts_with("expert 2 is selected over expert 0"), "{e}");
+    // Expert 2 can displace expert 1, whose wide bound reaches down to 0.990.
+    assert!(ids_match_f64(&[0, 2], &l64, &b).unwrap());
+    // A displaced expert's own bound counts, not only the cutoff's: 1 can reach below 2 here.
+    let (l64, b) = ([2.0, 1.0, 0.9, 0.0], [0.0, 0.08, 0.03, 0.0]);
+    assert!(ids_match_f64(&[0, 2], &l64, &b).unwrap());
+    assert!(ids_match_f64(&[0, 3], &l64, &b).is_err());
+    // A NaN bound is never a tie.
+    assert!(ids_match_f64(&[0, 2], &l64, &[0.0, f64::NAN, 0.03, 0.0]).is_err());
 }
 
 #[test]
@@ -461,6 +496,21 @@ fn rotated_weights_span_three_l2s() {
     assert_eq!(rotation_copies(512 * 2560 * 2, l2), 29);
     assert_eq!(rotation_copies(3 * 640 * 2560 * 2, l2), 8);
     assert_eq!(rotation_copies(1 << 30, l2), 1);
+}
+
+#[test]
+fn each_shared_expert_loop_rotates_three_l2s_of_what_it_reads() {
+    // fp:70ec30323459: the gate·up (6.6 MB) and down (3.3 MB) loops time one matrix each, so the
+    // whole copy's 8 left them 50 and 25 MiB of rotation; they need 12 and 24.
+    use sparkforge::moe_prefill::shared_rotation;
+    use sparkforge::shared_bf16::{copy_bytes, down_bytes, gate_up_bytes};
+    let l2 = 24u64 << 20;
+    let (h, si) = (2560, 640);
+    assert_eq!(shared_rotation(h, si, l2), [8, 12, 24]);
+    assert_eq!(gate_up_bytes(h, si) + down_bytes(h, si), copy_bytes(1, h, si));
+    for (bytes, copies) in [copy_bytes(1, h, si), gate_up_bytes(h, si), down_bytes(h, si)].into_iter().zip(shared_rotation(h, si, l2)) {
+        assert!(bytes * copies as u64 >= 3 * l2 && bytes * (copies as u64 - 1) < 3 * l2, "{bytes} x {copies}");
+    }
 }
 
 // ---- Task 7.1: `load-weights --check-moe-prefill` (design D10) ----
@@ -843,6 +893,31 @@ fn an_inflated_block_scale_over_zero_codes_fails_the_intermediate_stage() {
     // The bound: a saturated scale fits a block whose values reach its range, not one of 1.0.
     assert!(!scale_fits(E4M3_MAX, 1.0, 1.0) && scale_fits(E4M3_MAX, 448.0 * 6.0, 1.0));
     assert!(!scale_fits(0x7f, 1e9, 1.0), "a NaN byte never fits");
+}
+
+#[test]
+fn zero_codes_under_a_scale_no_quantizer_pairs_with_them_fail_the_intermediate_stage() {
+    // fp:150deb030315: a block of ones at input scale 1.0 stored as zero codes under the scale 0.5.
+    // Each value is 2 steps from decode's, under the 3-step bar, and 0.5 fits a block of ones; but
+    // the quantizer codes a block's largest value near 6 under any normal scale, never 0.
+    use sparkforge::fp4::{e4m3, e4m3_encode, quant_row_bytes};
+    use sparkforge::moe_prefill::{inter_stage, min_top_code, scale_fits, E4M3_MAX};
+    use sparkforge::reference::f2bf;
+    let n = 16;
+    let act = vec![f2bf(1.0); n];
+    let half = e4m3_encode(0.5);
+    assert_eq!(e4m3(half), 0.5);
+    assert!(scale_fits(half, 1.0, 1.0), "the scale alone passes");
+    let mut row = vec![0u8; quant_row_bytes(n)];
+    row[n / 2] = half;
+    let stage = inter_stage(&row, &act, 1.0).unwrap();
+    assert_eq!(stage.worst_steps, 2.0);
+    assert_eq!(stage.bad_scales, 1);
+    // Every normal scale needs the top code 6 (magnitude code 7); zero codes need scale byte 0.
+    assert!((8..=E4M3_MAX).all(|b| min_top_code(b) == 7), "{:?}", (1..8).map(min_top_code).collect::<Vec<_>>());
+    assert_eq!((min_top_code(0), min_top_code(0x7f), min_top_code(0x80)), (0, 0, 0));
+    // The subnormal scales: 2^-9 is reached from y just over 2^-10 (code 3, magnitude 5).
+    assert_eq!(min_top_code(1), 5);
 }
 
 #[test]

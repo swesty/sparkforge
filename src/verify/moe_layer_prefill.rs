@@ -597,8 +597,8 @@ impl Ctx<'_> {
         let router_bytes = bytes_of_u16(&r.router);
         let rc = mp::rotation_copies(router_bytes.len() as u64, l2);
         let routers: Vec<CudaSlice<u8>> = (0..rc).map(|_| s.memcpy_stod(&router_bytes)).collect::<std::result::Result<_, _>>()?;
-        let sc = mp::rotation_copies(shared_bf16::copy_bytes(1, l.hidden.into(), l.shared_inter.into()), l2);
-        let shared = SharedBf16::build(e, l, &(0..sc).map(|i| (format!("{LAYER_NAME} copy {i}"), dev.shared_mx8())).collect::<Vec<_>>())?;
+        let [sc, gc, dc] = mp::shared_rotation(l.hidden.into(), l.shared_inter.into(), l2);
+        let shared = SharedBf16::build(e, l, &(0..sc.max(gc).max(dc)).map(|i| (format!("{LAYER_NAME} copy {i}"), dev.shared_mx8())).collect::<Vec<_>>())?;
         let weights = |i: usize| mp::LayerWeights { router: &routers[i % rc], gate: dev.gate(), shared: &shared.layers[i % sc], experts: &experts };
         // One checked call at the plan's tokens before anything is timed.
         mp::layer(e, l, g, &weights(0), &x, t, scratch, &mut acc, Combine::Atomic)?;
@@ -606,15 +606,15 @@ impl Ctx<'_> {
         let whole = |c: usize| (10usize.div_ceil(c) * c) as u32;
         let router_us = super::time_us(&s, whole(rc), |i| mp::bench_gemm(e, &l.router, &x, &routers[i as usize % rc], &mut scratch.logits, t))?;
         let topk_us = super::time_us(&s, 10, |_| mp::CheckedIds::topk(e, l, g, &scratch.logits, &mut scratch.ids, &mut scratch.weights, t).map(|_| ()))?;
-        let gu_us = super::time_us(&s, whole(sc), |i| mp::bench_gemm(e, &l.shared_gate_up, &x, shared.layers[i as usize % sc].gate_up(), &mut scratch.shared_gate_up, t))?;
-        let dn_us = super::time_us(&s, whole(sc), |i| mp::bench_gemm(e, &l.shared_down, &scratch.shared_act, shared.layers[i as usize % sc].down(), &mut scratch.shared_out, t))?;
+        let gu_us = super::time_us(&s, whole(gc), |i| mp::bench_gemm(e, &l.shared_gate_up, &x, shared.layers[i as usize % gc].gate_up(), &mut scratch.shared_gate_up, t))?;
+        let dn_us = super::time_us(&s, whole(dc), |i| mp::bench_gemm(e, &l.shared_down, &scratch.shared_act, shared.layers[i as usize % dc].down(), &mut scratch.shared_out, t))?;
         let shared_us = super::time_us(&s, whole(sc), |i| mp::bench_shared(e, l, &weights(i as usize), &x, t, scratch, &mut acc))?;
         let once = mp::OnceTimes { router_us, topk_us, shared_us };
         let tf = |n: u32, k: u32, us: f64| 2.0 * f64::from(t) * f64::from(n) * f64::from(k) / (us * 1e-6) / 1e12;
         self.push("gemm_moe_router", format!("{t} tok: bench, {:.0} TFLOP/s, {rc} weight copies", tf(l.router.n, l.router.k, router_us)), check_err, Some(router_us), 0.0);
         self.push("moe_prefill_topk", format!("{t} tok: bench"), check_err, Some(topk_us), (tu * l.experts as usize * 4) as f64);
-        self.push("gemm_moe_shared_gate_up", format!("{t} tok: bench, {:.0} TFLOP/s, {sc} weight copies", tf(l.shared_gate_up.n, l.shared_gate_up.k, gu_us)), check_err, Some(gu_us), 0.0);
-        self.push("gemm_moe_shared_down", format!("{t} tok: bench, {:.0} TFLOP/s, {sc} weight copies", tf(l.shared_down.n, l.shared_down.k, dn_us)), check_err, Some(dn_us), 0.0);
+        self.push("gemm_moe_shared_gate_up", format!("{t} tok: bench, {:.0} TFLOP/s, {gc} weight copies", tf(l.shared_gate_up.n, l.shared_gate_up.k, gu_us)), check_err, Some(gu_us), 0.0);
+        self.push("gemm_moe_shared_down", format!("{t} tok: bench, {:.0} TFLOP/s, {dc} weight copies", tf(l.shared_down.n, l.shared_down.k, dn_us)), check_err, Some(dn_us), 0.0);
         self.push_covering(BENCH_ROW, &["gemm_moe_shared_gate_up", "silu_mul", "gemm_moe_shared_down", "moe_prefill_shared_combine"],
             format!("{t} tok: shared expert (gate_up, silu_mul, down, gated write) {:.2} ms", shared_us / 1e3), check_err, Some(shared_us), 0.0);
 

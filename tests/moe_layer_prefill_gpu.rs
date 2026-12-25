@@ -298,6 +298,46 @@ fn a_closed_shared_gate_writes_zero_and_the_seed_overwrites_a_nan_accumulator() 
     }
 }
 
+// ---- codex-review fp:6ed7125dd877: the experts' own allocations are checked before the first launch ----
+
+#[test]
+fn an_undersized_expert_buffer_checked_with_false_sizes_is_refused_before_the_router_launches() {
+    use cudarc::driver::DevicePtr;
+    use sparkforge::moe_prefill::{layer, needs, Combine, GroupedLayer, LayerWeights, MoePrefillScratch, LAYER_ARGS};
+    let f = fx();
+    let s = f.e.stream();
+    let (h, ex) = (f.l.hidden as usize, f.l.experts as usize);
+    let n = needs(&f.g, 1, Combine::Atomic);
+    let want: Vec<usize> = LAYER_ARGS.iter().map(|arg| n.iter().find(|n| n.arg == *arg).unwrap().bytes).collect();
+    // down.weight is 4 KiB; the rest are full size, normal scale bytes and unit f32 scales.
+    let bufs: Vec<CudaSlice<u8>> = LAYER_ARGS.iter().zip(&want).map(|(arg, &bytes)| {
+        let v = match *arg { "weight_scale_2" | "input_scale" => 1f32.to_le_bytes().repeat(bytes / 4), "down.weight" => vec![0; 4096], _ => vec![0x78; bytes] };
+        s.memcpy_stod(&v).unwrap()
+    }).collect();
+    // A view that reports every buffer at the plan's size, and a read that returns valid scales.
+    let view = |b: &CudaSlice<u8>| {
+        let i = bufs.iter().position(|x| std::ptr::eq(x, b)).unwrap();
+        (want[i], b.device_ptr(s).0)
+    };
+    let experts = GroupedLayer::check(&f.g, "false layer", std::array::from_fn(|i| &bufs[i]), view, |b| Ok(s.memcpy_dtov(b)?)).unwrap();
+    let sh = shared_mx8(&[127]);
+    let copy = SharedBf16::build(&f.e, &f.l, &[("false layer".into(), mx8(&sh))]).unwrap();
+    let (router, gate) = (s.alloc_zeros::<u8>(ex * h * 2).unwrap(), s.alloc_zeros::<u8>(h * 2).unwrap());
+    let w = LayerWeights { router: &router, gate: &gate, shared: &copy.layers[0], experts: &experts };
+    let tokens = 4096u32;
+    let x = s.alloc_zeros::<u16>(tokens as usize * h).unwrap();
+    let acc0 = vec![0x7fc1u16; tokens as usize * h];
+    let mut acc = s.memcpy_stod(&acc0).unwrap();
+    let mut scratch = MoePrefillScratch::new(s, &f.l, &f.g, false).unwrap();
+    let logits0 = vec![7.0f32; scratch.logits.len()];
+    s.memcpy_htod(&logits0, &mut scratch.logits).unwrap();
+    let e = format!("{:#}", layer(&f.e, &f.l, &f.g, &w, &x, tokens, &mut scratch, &mut acc, Combine::Atomic).unwrap_err());
+    assert!(e.contains("false layer: the down.weight buffer is 4096 B at") && e.contains(&format!("checked as {} B", want[2])), "{e}");
+    s.synchronize().unwrap();
+    assert!(s.memcpy_dtov(&scratch.logits).unwrap() == logits0, "the router launched before the refusal");
+    assert!(s.memcpy_dtov(&acc).unwrap() == acc0, "the shared expert wrote the accumulator before the refusal");
+}
+
 // ---- codex-review fp:a0783ac4b4bf: a reused route table is checked before the first launch ----
 
 #[test]

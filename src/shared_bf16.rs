@@ -68,7 +68,17 @@ pub fn edge_matrix(rows: usize, k: usize, scales: &[u8]) -> (Vec<u8>, Vec<u8>) {
 /// Bytes of the BF16 copies for `layers` layers of a shared expert of width `si` at hidden `h`:
 /// gate·up (2 si x h) and down (h x si), 2 bytes a value.
 pub fn copy_bytes(layers: u64, h: u64, si: u64) -> u64 {
-    layers * (2 * si * h + h * si) * 2
+    layers * (gate_up_bytes(h, si) + down_bytes(h, si))
+}
+
+/// Bytes of one layer's BF16 gate·up copy (2 si x h).
+pub fn gate_up_bytes(h: u64, si: u64) -> u64 {
+    2 * si * h * 2
+}
+
+/// Bytes of one layer's BF16 down copy (h x si).
+pub fn down_bytes(h: u64, si: u64) -> u64 {
+    h * si * 2
 }
 
 #[cfg(feature = "cuda")]

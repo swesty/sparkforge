@@ -7,7 +7,7 @@
 `verify` SHALL check the prefill router on random BF16 inputs and router weights for a 4,096-token chunk:
 - each f32 logit against an f64 reference, within a bound on f32 accumulation error;
 - every token's ids and weights against `moe::route` on the device's own logits;
-- the ids against a routing of the f64 logits, where a mismatch counts only for experts tied with the cutoff within the logit bound.
+- the ids against a routing of the f64 logits, where a mismatch is a cutoff tie only if each expert's own logit bound makes the selection possible.
 
 #### Scenario: Flash Next router
 - **WHEN** `verify` runs for Flash Next on a GB10
@@ -87,7 +87,7 @@ With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: ro
 
 #### Scenario: The comparison is staged on the prefill's rounding
 - **WHEN** a token is compared
-- **THEN** decode's `gate_up` takes x rounded to NVFP4 at the layer's gate/up `input_scale` (the shared slot and gate take x), and each routed slot's stored intermediate row is within 3 steps of decode's activation, a step being the row block's E4M3 scale times the expert's `down` `input_scale`
+- **THEN** decode's `gate_up` takes x rounded to NVFP4 at the layer's gate/up `input_scale` (the shared slot and gate take x), and each routed slot's stored intermediate row is within 3 steps of decode's activation, a step being the row block's E4M3 scale times the expert's `down` `input_scale`, and each block's scale is one the prefill's quantizer could pick near decode's block and could pair with the block's largest code
 - **AND** decode's `down` takes those stored rows, dequantized, and the prefill's ordered-mode output is held below 1/64 of the token's largest value
 - **AND** the prefill's atomic-mode output is held to the atomic bound against its ordered output
 - **AND** the difference from plain W4A16 decode (about 0.1 on Flash Next) and the count of intermediate values rounded differently are printed for information
