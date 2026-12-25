@@ -11,4 +11,4 @@
 
 ## Risks
 
-- A compiler could drop a read whose result is unused. The kernel stores its accumulator on one value of it, so the loads stay.
+- A compiler could drop a read whose result is unused. The loads are `ld.volatile`, which both the compiler and the PTX assembler keep (a plain `ld.global` inside `asm volatile` was removed by the assembler, and the slow start came back). The kernel then needs no output: nothing it writes can leave a dirty line, and the buffer is the eviction's only allocation, so its out-of-memory path is the only one.

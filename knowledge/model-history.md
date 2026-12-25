@@ -203,7 +203,7 @@ What went wrong, and how it was found:
   PR #45 and the QSA select bench to L2-evicted keys in PR #53; at #53 the base revision read the same as the new
   build under the new bench (151.7–151.8 against 151.6–151.9 µs), so the jump was the bench, not the kernel
   (measured: PR #53, probes:runs/progression.md). SHA-1319 changed the select's eviction from a write to a read, which
-  lowered its times at 2,051 and 32K tokens by about 3% (measured: probes:SHA-1319-select-flush/README.md).
+  lowered its times at 2,051 and 32K tokens by about 2% and 3% (measured: probes:SHA-1319-select-flush/README.md).
 
 ### 4. The step runtime (SHA-774, PR #68, merged 2026-12-01)
 

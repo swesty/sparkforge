@@ -151,17 +151,16 @@ fn time_us_pdl_reset(e: &Engine, iters: u32, mut f: impl for<'a> FnMut(u32, &mut
     Ok(us)
 }
 
-/// The kernel [`evict_l2`] launches: reads `n` 16-byte words of `p`. The store on one value of the
-/// accumulator keeps the loads from being compiled away.
+/// The kernel [`evict_l2`] launches: reads `n` 16-byte words of `p` and writes nothing. No result
+/// is used, so the load itself must be `ld.volatile`: with a plain `ld.global` in `asm volatile`, the
+/// PTX assembler removed the loads and nothing was evicted (SHA-1319).
 const READ_FLUSH: &str = r#"
-extern "C" __global__ void read_flush(const uint4* __restrict__ p, unsigned n, unsigned* sink) {
+extern "C" __global__ void read_flush(const uint4* p, unsigned n) {
   const unsigned step = gridDim.x * blockDim.x;
-  unsigned acc = 0;
   for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
-    const uint4 v = p[i];
-    acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    unsigned x, y, z, w;
+    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "l"(p + i));
   }
-  if (acc == 0x9e3779b9u) *sink = acc;
 }
 "#;
 
@@ -173,8 +172,8 @@ fn read_flush(e: &Engine, cuda_include: &str) -> Result<CudaFunction> {
 
 /// Evicts L2 by reading `bytes` of a scratch buffer on `s` with `flush` ([`read_flush`]), freed in
 /// stream order. It never writes the buffer: an eviction that writes leaves L2 full of dirty lines,
-/// and their write-back slowed the first timed launches (SHA-1319: the select read about 3% high at
-/// 2,051 and 32K tokens). Setup's own dirty lines are written back during the read. False, with nothing read,
+/// and their write-back slowed the first timed launches (SHA-1319: the select read about 2% high at
+/// 2,051 tokens and 3% high at 32K). Setup's own dirty lines are written back during the read. False, with nothing read,
 /// when the driver has no memory for the buffer (out of memory is not a sticky error, so the
 /// context stays usable); any other error is returned.
 fn evict_l2(s: &Arc<CudaStream>, flush: &CudaFunction, bytes: usize) -> Result<bool> {
@@ -184,10 +183,9 @@ fn evict_l2(s: &Arc<CudaStream>, flush: &CudaFunction, bytes: usize) -> Result<b
         Err(cudarc::driver::DriverError(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    let mut sink = s.alloc_zeros::<u32>(1)?;
     let words = u32::try_from(bytes / 16).context("the L2 eviction buffer is too large")?;
-    // SAFETY: the kernel reads words 0..n of a buffer of that size and writes at most the sink.
-    unsafe { s.launch_builder(flush).arg(&scratch).arg(&words).arg(&mut sink).launch(cfg([192, 1, 1], 256, 0))? };
+    // SAFETY: the kernel reads words 0..n of a buffer of that size and writes nothing.
+    unsafe { s.launch_builder(flush).arg(&scratch).arg(&words).launch(cfg([192, 1, 1], 256, 0))? };
     Ok(true)
 }
 
