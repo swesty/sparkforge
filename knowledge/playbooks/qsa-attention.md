@@ -7,7 +7,8 @@ Author: swesty
 
 Last checked: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 (`bcc88bb`, PR #82 then open,
 since merged as `71ae378`) and again for FlashInfer v0.7.7 in SHA-1194; status lines corrected 2026-12-05; 2026-12-24,
-SHA-1318: one post and the papers it cites, not a new search). Labels and source names are
+SHA-1318: one post and the papers it cites, not a new search;
+2026-12-25, SHA-1319: the select bench's flush only). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** one decode token through a QSA (query-selected sparse attention) layer of Qwen3.8 Flash Next: 12 of its 48
@@ -75,7 +76,7 @@ probes:SHA-774-flash-next-runtime/context-sweep/analysis-sha915-n4096.txt).
 | kernel | launch shape (code) | isolated | in graph at 4K: per launch, per step (12 layers) | How known |
 |---|---|---|---|---|
 | `qsa_index_prep` | 1 CTA × 128 | 6.1 µs | 6.5 µs, 0.078 ms | measured: probes:runs/2026-12-02-SHA-915-verify-rebased-6e9c8d5, budget |
-| `qsa_index_select` | 96 CTAs × 256, last CTA selects | 4.1 µs at context 1; 13.4–13.5 µs at 2,051 (512 groups, 128 KB of keys); 36.3–37.3 µs at 32K (2.1 MB); 130.9–152.6 µs at 262K (16.8 MB, 110–128 GB/s, 42–49% of peak), keys from DRAM | 18.2 µs (about 1,060 groups), 0.218 ms | measured: baseline run probes:runs/2026-12-01-SHA-baseline-main-835712a-qwen3.8-flash-next-nvfp4 and three SHA-915 verify runs |
+| `qsa_index_select` | 96 CTAs × 256, last CTA selects | 4.1 µs at context 1; 12.8 µs at 2,051 (512 groups, 128 KB of keys); 35.5 µs at 32K (2.1 MB) (one run each, read flush, SHA-1319); 130.9–152.6 µs at 262K (16.8 MB, 110–128 GB/s, 42–49% of peak), keys from DRAM. **Stale:** 13.4–13.5 µs at 2,051 and 36.3–37.3 µs at 32K, taken with the write flush (item 7 below) | 18.2 µs (about 1,060 groups), 0.218 ms | measured: baseline run probes:runs/2026-12-01-SHA-baseline-main-835712a-qwen3.8-flash-next-nvfp4 and three SHA-915 verify runs; 2,051 and 32K: probes:runs/2026-12-25-SHA-1319-verify-read-flush |
 | `qsa_qk_norm_rope_kv_append` | 26 CTAs × 256 (24 q + 2 KV heads) | checked exactly, not timed | 3.0 µs, 0.035 ms | measured: same runs |
 | `qsa_sparse_attention`, original kernel (main up to `bcc88bb`, replaced by PR #82) | 24 CTAs × 256, one position at a time | 937 µs, K/V warm in L2 | 1,954 µs, 23.5 ms (sparkforge `d73117e`) | measured: probes:runs/2026-12-01-SHA-915-baseline-old-kernel, probes:SHA-774-flash-next-runtime/README.md §4 |
 | `qsa_sparse_attention`, PR #82 (on main since `71ae378`) | 24 CTAs × 256, 32 lane groups per CTA | 32.8 µs (65 GB/s of planned bytes, 25% of peak), K/V warm in L2; 33.2 µs at review cycle 2 | 42.0 µs median, p90 43.0, max 183.9 (42.6 µs mean), 0.50–0.51 ms | measured: probes:runs/2026-12-02-SHA-915-verify-rebased-6e9c8d5, probes:runs/2026-12-02-SHA-915-cycle2-verify-flash-next, trace |
@@ -137,7 +138,7 @@ first token, still token by token: 140 s at 4K and 1,129 s at 32K with the new k
    probes:SHA-916-decode-byte-budget/ncu-summary-b5efc54.txt, with the caveat in that directory's README). The register
    count and grid hold at full width; the stall mix does not.
 6. **The indexer's scan reaches about half the peak at 262K, and the select has a fixed tail.** The select takes
-   4.1 µs with no groups and 13.4 µs at 512 groups, whose 128 KB would take under 1 µs to read at the peak; at 262K
+   4.1 µs with no groups and 12.8 µs at 512 groups, whose 128 KB would take under 1 µs to read at the peak; at 262K
    it moves 16.8 MB at 110–128 GB/s (measured, table above). Inference (unverified): the last CTA's serial threshold
    search, radix select and sort are most of the time up to a few thousand groups, and the scan dominates beyond. The
    threshold search almost always gathers its candidates in one pass; a miss costs a second pass (seed 5: 161.2 µs
@@ -148,6 +149,11 @@ first token, still token by token: 140 s at 4K and 1,129 s at 32K with the new k
    `openspec/changes/archive/2026-11-29-qsa-select-bench-cold-keys`). Within the new bench, sessions on 2026-12-01 and
    2026-12-02 read 130.9–152.6 µs at 262K for the same kernel, the slowest 17% above the fastest (measured: the four verify runs in the
    table). Compare against a same-session base.
+   **It changed again in SHA-1319.** The eviction used to write 72 MiB of zeros, and writing those dirty lines back slowed
+   the first timed launches. It now reads. In 40 paired trials in each of two runs the old flush read 0.30 and 0.33 µs
+   high at 2,051 and 1.23 and 1.01 µs high at 32K (about 3%), with no measurable difference at 5 or 262K (measured:
+   probes:SHA-1319-select-flush/README.md). Times at 2,051 and 32K from before the change are stale by that much.
+   Setup's own writes leave L2 dirty too: with no flush, the first launches were as slow as with the write flush.
 8. **Isolated and graph times disagree, in the slow direction for attention.** `verify` times attention with K/V warm
    in L2 (32.8 µs); the graph reads 42 µs (measured: probes:SHA-774-flash-next-runtime/README.md §5, trace).
    Inference (unverified): in the graph the selected rows come from DRAM, since the step streams 7.3 GB through the
@@ -236,14 +242,6 @@ SM107-only (#9589, row below); still no sm_121 QSA decode kernel.
   262,144 with a node trace at each, reading `qsa_index_select`'s per-launch time against position. It stops the
   spark-5 lane (ask the user first), and token-by-token prefill took 1,129 s at 32K, so a 262K point takes hours until
   SHA-757 lands.
-- **Are the select's bench times inflated by its own L2 flush?** `evict_l2` evicts by writing 72 MiB of zeros, then
-  three warm-up launches run before the timed ones (code: `src/verify.rs`, since `bf7bd7b`, 2026-11-30, so before
-  the runs behind this page's isolated select times). A flush that writes inflated FlashInfer's cold times up to 2× on GB10 (measured, see
-  [../gb10.md](../gb10.md#measuring-on-gb10)), because dirty lines are written back during the timed kernel. The effect
-  here is unverified. The warm-ups touch about 50 MB at 262K but under 0.5 MB at 2,051, so the short contexts are the
-  exposed ones. Decision experiment: time 2,051, 32K and 262K with the write flush and with one that reads, in
-  randomized pairs in one session (SHA-1319). If the write flush is slower by more than the spread between repeats of
-  the same flush, change `evict_l2` to read and mark the select's isolated times stale; otherwise leave both alone.
 - **Is the indexer select's time in the scan or in the last CTA?** Decision experiment: at 2,051, 32K and 262K, time a
   variant that scores only (no selection) against the full kernel in one session. If the tail dominates up to 32K,
   parallelise the select across CTAs; if the scan dominates at 262K, reshape it toward the streaming probe's best shape
@@ -266,7 +264,7 @@ SM107-only (#9589, row below); still no sm_121 QSA decode kernel.
    attention check covers context 1, context 5, the full 2,051 width with positions past the query, a selection cut by
    -1, and (PR #82) K/V one byte off alignment; its time is the full-width case with K/V warm in L2, so it is optimistic.
    The select check covers contexts 1, 5, 2,051, 32K and 262K with planted ties, reading keys from DRAM after an L2
-   eviction; if the eviction buffer cannot be allocated the row still checks but reports no time
+   eviction that reads; if the eviction buffer cannot be allocated the row still checks but reports no time
    (`openspec/changes/archive/2026-11-30-qsa-select-bench-eviction-oom`).
 2. Read the session's Llama `gemv_lm_head` reference and compare the select's 262K time against a same-session base
    only (15% spread across sessions, item 7 above).

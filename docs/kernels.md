@@ -127,6 +127,7 @@ would give 136.8 µs and wrongly count the router's bytes twice. Qwen3-30B-A3B's
 | #32 | 67.9–71.5 µs (L2) / 115.0 µs (DRAM) | final design: a threshold search over 256 sorted samples, then an exact radix select |
 | #36, #37 | 122.0–126.2 µs | hardened verify; ties placed by the GPU's own scores |
 | #53 | 151.6–151.9 µs | **bench changed**: keys read from DRAM with L2 evicted; the base revision reads the same in the new bench |
+| SHA-1319 | 135.3 µs | **bench changed**: L2 evicted by reading, not writing; no measurable difference at 262K, about 3% lower at 2,051 and 32K; kernel unchanged |
 
 ### QSA sparse attention (SHA-915, PR #82)
 
