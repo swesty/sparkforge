@@ -75,5 +75,6 @@ With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: ro
 #### Scenario: The comparison is staged on the prefill's rounding
 - **WHEN** a token is compared
 - **THEN** decode's `gate_up` takes x rounded to NVFP4 at the layer's gate/up `input_scale` (the shared slot and gate take x), and each routed slot's stored intermediate row is within 3 steps of decode's activation, a step being the row block's E4M3 scale times the expert's `down` `input_scale`
-- **AND** decode's `down` takes those stored rows, dequantized, and its output is held below 1/64 of the token's largest value
+- **AND** decode's `down` takes those stored rows, dequantized, and the prefill's ordered-mode output is held below 1/64 of the token's largest value
+- **AND** the prefill's atomic-mode output is held to the atomic bound against its ordered output
 - **AND** the difference from plain W4A16 decode (about 0.1 on Flash Next) and the count of intermediate values rounded differently are printed for information

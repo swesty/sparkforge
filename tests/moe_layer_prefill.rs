@@ -515,6 +515,12 @@ fn the_moe_prefill_check_summary_counts_every_token_over_the_bar() {
     assert!(!clean.passed());
     clean.gu_worst_steps = f64::NAN;
     assert!(!clean.passed());
+    // So does the atomic output past its bound from the ordered one.
+    clean.gu_worst_steps = 1.0;
+    clean.atomic_steps = 1.01;
+    assert!(!clean.passed());
+    clean.atomic_steps = 1.0;
+    assert!(clean.passed());
 }
 
 #[cfg(feature = "cuda")]
@@ -580,4 +586,18 @@ fn the_intermediate_stage_scores_flips_in_steps_and_a_shuffled_row_fails() {
     let bad = inter_stage(&wrong, &act, is).unwrap();
     assert!(bad.worst_steps > INTER_STEPS && bad.flips > n / 2, "{} {}", bad.worst_steps, bad.flips);
     assert!(inter_stage(&stored[1..], &act, is).is_err());
+}
+
+#[test]
+fn the_atomic_output_is_scored_in_half_steps_at_the_largest_partial_sum() {
+    use sparkforge::moe_prefill::atomic_steps;
+    use sparkforge::reference::f2bf;
+    // Two rows of 3.0 on a seed of 2.0: the ordered output is 8.0 and the largest partial sum
+    // |seed| + sum |row| is 8.0, whose BF16 half step is 2^(3-8) = 1/32; k + 1 = 3 of them is 3/32.
+    let rows: [&[f32]; 2] = [&[3.0], &[3.0]];
+    let ordered = [f2bf(8.0)];
+    assert_eq!(atomic_steps(&ordered, &ordered, &rows), 0.0);
+    assert_eq!(atomic_steps(&ordered, &[f2bf(8.0625)], &rows), 0.0625 / (3.0 / 32.0));
+    assert!(atomic_steps(&ordered, &[f2bf(8.125)], &rows) > 1.0);
+    assert_eq!(atomic_steps(&ordered, &[f2bf(f32::NAN)], &rows), f64::INFINITY);
 }

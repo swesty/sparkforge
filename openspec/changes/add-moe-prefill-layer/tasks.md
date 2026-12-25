@@ -91,7 +91,8 @@ sparkforge-probes `SHA-777-moe-prefill-layer/` first.
 
 - [x] 7.1 Add `load-weights --check-moe-prefill` (D10): layers 0 and 47, 64 unit-RMS tokens, the layer call against the
   decode MoE chain per token, staged (gate·up on NVFP4-rounded x against the stored intermediate within 3 steps; down on
-  the stored rows below 1/64; the plain W4A16 gap printed beside them), ids compared up to cutoff ties. Verify:
+  the stored rows, the ordered output below 1/64 and the atomic one within its bound of it; the plain W4A16 gap
+  printed beside them), ids compared up to cutoff ties. Verify:
   `cargo test` covers the flag's parsing and its refusal without `--features cuda`, the host rounding against the
   stored rows the prefill reads, and the stage score of an exact, a one-code-flipped and a wrong row.
 - [ ] 7.2 With the owner's go-ahead to stop the spark-5 lane, run `load-weights --ple disk --check-moe-prefill` on the

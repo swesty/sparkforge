@@ -9,7 +9,9 @@
 //! the layer's gate/up `input_scale` ([`mp::nvfp4_round_bf16`]), and each routed slot's stored
 //! intermediate row is held within [`mp::INTER_STEPS`] block steps of decode's activation
 //! ([`mp::inter_stage`]). down: decode's down runs on those stored rows, dequantized, and the
-//! output is held below 1/64. The plain W4A16 gap (about 0.1) is printed beside them.
+//! ordered-mode output is held below 1/64; the production atomic output is held to its bound
+//! against the ordered one ([`mp::atomic_steps`]), as its BF16 adds round at the running sum (about
+//! 0.01 of a token's largest value). The plain W4A16 gap (about 0.1) is printed beside them.
 use crate::config::ModelSpec;
 use crate::load_plan::LoadPlan;
 use crate::moe_prefill::{self as mp, Combine};
@@ -51,22 +53,26 @@ pub struct LayerResult {
     pub gu_worst_expert: u32,
     pub gu_flips: usize,
     pub gu_values: usize,
+    /// The production (atomic) output against the ordered one, in units of its bound
+    /// ([`mp::atomic_steps`]: at most 1 passes), and its worst token.
+    pub atomic_steps: f64,
+    pub atomic_worst_token: usize,
 }
 
 impl LayerResult {
     /// Whether both stages pass: the intermediate within [`mp::INTER_STEPS`] and no token's output at
     /// or over 1/64.
     pub fn passed(&self) -> bool {
-        self.over == 0 && self.gu_worst_steps <= mp::INTER_STEPS
+        self.over == 0 && self.gu_worst_steps <= mp::INTER_STEPS && self.atomic_steps <= 1.0
     }
 }
 
 impl LayerResult {
     /// The line `load-weights` prints for the layer.
     pub fn line(&self) -> String {
-        format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie); gate·up: intermediate within {:.2} steps of decode's (token {}, expert {}; bar {}), {} of {} values rounded differently; down on the prefill's rows: largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64; against plain W4A16 decode: median {:.3e}, largest {:.3e}",
+        format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie); gate·up: intermediate within {:.2} steps of decode's (token {}, expert {}; bar {}), {} of {} values rounded differently; down on the prefill's rows: ordered output's largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64; atomic output at {:.2} of its bound from the ordered (token {}); against plain W4A16 decode: median {:.3e}, largest {:.3e}",
             self.layer, TOKENS - self.ties, self.ties, self.gu_worst_steps, self.gu_worst_token, self.gu_worst_expert, mp::INTER_STEPS, self.gu_flips, self.gu_values,
-            self.max_diff, self.worst_token, self.median_diff, self.over, self.w4a16_median, self.w4a16_max)
+            self.max_diff, self.worst_token, self.median_diff, self.over, self.atomic_steps, self.atomic_worst_token, self.w4a16_median, self.w4a16_max)
     }
 }
 
@@ -91,7 +97,7 @@ pub fn summarize(layer: u32, diffs: &[(usize, f64)], w4a16: &[f64], ties: usize)
     let over = diffs.iter().filter(|d| d.1.is_nan() || d.1 >= crate::verify::TOL).count();
     let w4a16_max = w4a16.iter().copied().fold(0f64, |m, d| if d.is_nan() { d } else { m.max(d) });
     LayerResult { layer, max_diff, worst_token, median_diff, over, ties, w4a16_median: median(w4a16), w4a16_max,
-                  gu_worst_steps: 0.0, gu_worst_token: 0, gu_worst_expert: 0, gu_flips: 0, gu_values: 0 }
+                  gu_worst_steps: 0.0, gu_worst_token: 0, gu_worst_expert: 0, gu_flips: 0, gu_values: 0, atomic_steps: 0.0, atomic_worst_token: 0 }
 }
 
 /// The index of the load plan's buffer `layers.<layer>.mlp.<suffix>` (or a name ending in
@@ -116,7 +122,7 @@ fn plans(spec: &ModelSpec) -> Result<plan::Plan> {
 }
 
 /// Memory the check adds to a `load-weights` run, for admission: the layer call's scratch at the
-/// 16K plan, one layer's stacked MXFP8 gate·up and BF16 shared copy, the host read-back of one
+/// 16K plan with its ordered rows, one layer's stacked MXFP8 gate·up and BF16 shared copy, the host read-back of one
 /// layer's routed scales and the router, and 256 MiB for the compiled module and small buffers.
 pub fn overhead_bytes(spec: &ModelSpec, lp: &LoadPlan) -> Result<u64> {
     let p = plans(spec)?;
@@ -130,7 +136,9 @@ pub fn overhead_bytes(spec: &ModelSpec, lp: &LoadPlan) -> Result<u64> {
     let shared = 2 * si * h * (1 + 1) + 3 * si * h * 2;
     let host = ["experts.gate_up.scale", "experts.down.scale", "experts.weight_scale_2", "experts.input_scale", "gate.weight"].iter()
         .map(|x| Ok(lp.buffers[index(lp, LAYERS[0], x)?].bytes)).sum::<Result<u64>>()?;
-    Ok(scratch + shared + host + (256 << 20))
+    // The ordered call's f32 rows (T k H, 1.68 GB at 16K) and the decode-side copies of 64 tokens.
+    let ordered = t * k * h * 4;
+    Ok(scratch + ordered + shared + host + (256 << 20))
 }
 
 /// Runs the check on the loaded checkpoint (`lp`'s buffers, in its order) and returns one result per
@@ -165,8 +173,10 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         row.into_iter().map(move |v| f2bf(v / rms)).collect::<Vec<_>>()
     }).collect();
     let d_x = s.memcpy_stod(&x)?;
-    let mut scratch = mp::MoePrefillScratch::new(&s, &l, &g, false)?;
-    let mut acc = s.alloc_zeros::<u16>(TOKENS * h)?;
+    // Ordered rows too: the decode comparison is on the ordered output (one rounding), and the
+    // atomic output is held to its own bound against it.
+    let mut scratch = mp::MoePrefillScratch::new(&s, &l, &g, true)?;
+    let (mut acc, mut acc_atomic) = (s.alloc_zeros::<u16>(TOKENS * h)?, s.alloc_zeros::<u16>(TOKENS * h)?);
     // Decode's per-token buffers.
     let words = |bytes: u64| (bytes as usize / 4).max(1);
     let (mut logits, mut counter, mut ids, mut weights) = (s.alloc_zeros::<f32>(ne)?, s.alloc_zeros::<u32>(1)?, s.alloc_zeros::<i32>(k)?, s.alloc_zeros::<f32>(k)?);
@@ -198,9 +208,12 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         };
         let experts = mp::GroupedLayer::read_back(&s, &g, &format!("{name} experts"), &ex)?;
         let w = mp::LayerWeights { router: w_router, gate: w_gate, shared: &copy.layers[0], experts: &experts };
-        mp::layer(&e, &l, &g, &w, &d_x, TOKENS as u32, &mut scratch, &mut acc, Combine::Atomic).with_context(|| format!("{name}: the prefill layer call"))?;
+        // Atomic (production) first, then ordered, so the scratch holds the ordered call's rows.
+        mp::layer(&e, &l, &g, &w, &d_x, TOKENS as u32, &mut scratch, &mut acc_atomic, Combine::Atomic).with_context(|| format!("{name}: the atomic prefill layer call"))?;
+        mp::layer(&e, &l, &g, &w, &d_x, TOKENS as u32, &mut scratch, &mut acc, Combine::Ordered).with_context(|| format!("{name}: the ordered prefill layer call"))?;
         s.synchronize()?;
         let got = s.memcpy_dtov(&acc)?;
+        let got_atomic = s.memcpy_dtov(&acc_atomic)?;
         let pids = s.memcpy_dtov(&scratch.ids.slice(0..TOKENS * k))?;
 
         // Logit bounds for the tie check, from the router's bytes: K 2^-23 sum |w x| per logit.
@@ -217,6 +230,15 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         let table = scratch.routes.as_ref().context("the layer call builds the route table")?.download(&s)?;
         let qi = crate::fp4::quant_row_bytes(inter);
         let inter_rows = s.memcpy_dtov(&scratch.inter.slice(0..TOKENS * k * qi))?;
+        let down_rows = s.memcpy_dtov(&scratch.down_rows.as_ref().context("an ordered scratch has down rows")?.slice(0..TOKENS * k * h))?;
+        let mut atomic_worst = (0usize, 0f64);
+        for t in 0..TOKENS {
+            let rows: Vec<&[f32]> = table.slot_row[t * k..][..k].iter().map(|&r| &down_rows[r as usize * h..][..h]).collect();
+            let ratio = mp::atomic_steps(&got[t * h..][..h], &got_atomic[t * h..][..h], &rows);
+            if ratio > atomic_worst.1 {
+                atomic_worst = (t, ratio);
+            }
+        }
         let (mut diffs, mut gaps, mut ties) = (Vec::with_capacity(TOKENS), Vec::with_capacity(TOKENS), 0usize);
         let (mut gu_worst, mut gu_flips) = ((0usize, 0f64, 0u32), 0usize);
         for t in 0..TOKENS {
@@ -292,6 +314,7 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         }
         let mut r = summarize(layer, &diffs, &gaps, ties);
         (r.gu_worst_token, r.gu_worst_steps, r.gu_worst_expert, r.gu_flips, r.gu_values) = (gu_worst.0, gu_worst.1, gu_worst.2, gu_flips, (TOKENS - ties) * k * inter);
+        (r.atomic_worst_token, r.atomic_steps) = atomic_worst;
         results.push(r);
     }
     Ok(results)

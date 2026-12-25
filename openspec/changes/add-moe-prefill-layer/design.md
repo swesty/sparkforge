@@ -198,7 +198,10 @@ stages the synthetic checks:
   decode's activation, a step being the block's E4M3 scale times the expert's `down` `input_scale` (one E2M1 code away
   is at most 2 steps, rounding adds at most 1). Values rounded differently are counted.
 - `down`: decode's `moe_mixed_down` runs on those stored rows, dequantized, with the shared slot as decode computed it,
-  and the output is held below 1/64.
+  and the ordered-mode output is held below 1/64. The third run held the atomic output to 1/64 and failed 3 tokens of
+  layer 0 (largest 0.019, median 0.006 and 0.008): the BF16 adds round at the running sum, and the host model of that
+  combine alone gives median 0.006 and 0.008, largest 0.012 and 0.018. So the atomic output is held to the atomic bound
+  against the ordered one (gpu-verification "Atomic adds round at the running sum"), as the synthetic layer row does.
 
 The plain W4A16 gap is printed beside them.
 

@@ -673,6 +673,25 @@ pub fn inter_stage(stored: &[u8], act: &[u16], input_scale: f32) -> Result<Inter
 /// the half step of rounding (at most 1).
 pub const INTER_STEPS: f64 = 3.0;
 
+/// One token's atomic-mode output against its ordered-mode output, in units of the bound
+/// (gpu-verification "Atomic adds round at the running sum"): k roundings of the running sum and the
+/// ordered mode's one, each at most half a BF16 step at the largest magnitude a partial sum of the
+/// token can reach, |seed| + sum of |row| (the seed is the ordered output less its f32 rows, to
+/// within its own rounding). `rows` are the token's k weighted f32 `down` rows. At most 1 passes; a
+/// NaN or infinite difference is infinite.
+pub fn atomic_steps(ordered: &[u16], atomic: &[u16], rows: &[&[f32]]) -> f64 {
+    let bf = |v: u16| f64::from(crate::reference::bf2f(v));
+    let m = (0..ordered.len()).map(|c| {
+        let (sum, abs) = rows.iter().fold((0f64, 0f64), |(s, a), r| (s + f64::from(r[c]), a + f64::from(r[c]).abs()));
+        (bf(ordered[c]) - sum).abs() + abs
+    }).fold(0f64, f64::max);
+    let half = if m > 0.0 && m.is_finite() { 2f64.powi(m.log2().floor() as i32 - 8) } else { 0.0 };
+    ordered.iter().zip(atomic).map(|(&o, &a)| {
+        let d = (bf(a) - bf(o)).abs();
+        if d == 0.0 { 0.0 } else if half > 0.0 && d.is_finite() { d / ((rows.len() + 1) as f64 * half) } else { f64::INFINITY }
+    }).fold(0f64, f64::max)
+}
+
 /// Compares one token's selected `ids` (the device's, from its f32 logits) with a routing of its f64
 /// logits `l64`, where `bound[e]` bounds expert e's f32 logit error (gpu-verification "The prefill
 /// router and top-k are checked against f64"). Returns whether the selections differ, which is

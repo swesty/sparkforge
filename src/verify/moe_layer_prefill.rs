@@ -415,25 +415,13 @@ impl Ctx<'_> {
         let differ = out.acc.iter().zip(repeat).filter(|(a, b)| a != b).count();
         self.push_covering("moe_prefill_shared_combine", &covers, format!("{tu} tok: ordered repeat over a NaN accumulator, {differ} differ"),
             if differ == 0 { 0.0 } else { f64::INFINITY }, None, 0.0);
-        // Atomic: k roundings of the running sum and the ordered mode's one, each at most half a
-        // BF16 step at the largest magnitude a partial sum of the token can reach, |seed| + sum of
-        // |row| (the seed is the ordered output less its f32 rows, to within its own rounding).
+        // Atomic: within k + 1 BF16 half-steps at the token's largest partial sum (`atomic_steps`).
         let (mut worst, mut at) = (0f64, 0usize);
         for t in 0..tu {
-            let o = &out.acc[t * h..][..h];
-            let a = &atomic[t * h..][..h];
             let rows: Vec<&[f32]> = out.table.slot_row[t * k..][..k].iter().map(|&r| &out.down_rows[r as usize * h..][..h]).collect();
-            let m = (0..h).map(|c| {
-                let (sum, abs) = rows.iter().fold((0f64, 0f64), |(s, a), r| (s + f64::from(r[c]), a + f64::from(r[c]).abs()));
-                (f64::from(bf2f(o[c])) - sum).abs() + abs
-            }).fold(0f64, f64::max);
-            let half = if m > 0.0 && m.is_finite() { 2f64.powi(m.log2().floor() as i32 - 8) } else { 0.0 };
-            for (&ov, &av) in o.iter().zip(a) {
-                let d = (f64::from(bf2f(av)) - f64::from(bf2f(ov))).abs();
-                let ratio = if d == 0.0 { 0.0 } else if half > 0.0 && d.is_finite() { d / ((k + 1) as f64 * half) } else { f64::INFINITY };
-                if ratio > worst {
-                    (worst, at) = (ratio, t);
-                }
+            let ratio = crate::moe_prefill::atomic_steps(&out.acc[t * h..][..h], &atomic[t * h..][..h], &rows);
+            if ratio > worst {
+                (worst, at) = (ratio, t);
             }
         }
         let atomic_err = if worst <= 1.0 { 0.0 } else { f64::INFINITY };
