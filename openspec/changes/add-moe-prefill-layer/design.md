@@ -184,6 +184,14 @@ Neither bar is for exactly 16,384 real tokens, and the label says so.
 2. runs one layer call on 64 random unit-RMS rows;
 3. runs the decode `moe_router` → `moe_mixed_gate_up` → `moe_mixed_down` chain on each row alone, and compares.
 
+Decode's routed experts are W4A16 and the prefill's W4A4. The first run (probes
+`SHA-777-moe-prefill-layer/real-check`) compared against plain decode: the experts matched on all 128 tokens, and the
+outputs differed by a median 0.094 and 0.128 of each token's largest value. A host f64 run of both maths on the
+checkpoint (`w4a4_gap.py`) gives 0.091 and 0.127: that is the activation-rounding gap, not a kernel error. So decode is
+fed the prefill's rounding: x rounded to NVFP4 at the layer's gate/up `input_scale` for the routed slots (the shared
+slot and gate take x), and each routed slot's SiLU·up downloaded, rounded at its expert's `down` `input_scale` and
+uploaded before `moe_mixed_down`. 1/64 applies to that comparison; the plain W4A16 gap is printed beside it.
+
 This is the only check on real bytes. It needs the full checkpoint loaded with nothing else on the GPU, so it runs only
 with the spark-5 vLLM lane stopped, after the owner's go-ahead.
 

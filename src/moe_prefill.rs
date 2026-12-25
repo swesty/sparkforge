@@ -613,6 +613,25 @@ impl RouteTable {
     }
 }
 
+/// `x` (a multiple of 16 values) rounded as the W4A4 prefill rounds an activation row, then to BF16:
+/// each 16-value block quantized to NVFP4 at `input_scale` ([`crate::fp4::quantize_block`], as
+/// `quant_fp4_rows` and the `gate_up` epilogue do) and dequantized as the GEMM uses it, code x E4M3
+/// block scale x `input_scale`. The real-weight check feeds these rows to the W4A16 decode kernels,
+/// so that both sides compute the same math (gpu-verification "Real-weight MoE prefill matches
+/// decode").
+pub fn nvfp4_round_bf16(x: &[f32], input_scale: f32) -> Vec<u16> {
+    assert!(x.len().is_multiple_of(16), "{} values are not whole 16-value blocks", x.len());
+    let g = crate::fp4::global_scale(input_scale);
+    x.as_chunks::<16>().0.iter().flat_map(|b| {
+        let (e, codes) = crate::fp4::quantize_block(b, g);
+        let ev = crate::fp4::e4m3(e);
+        (0..16).map(move |i| {
+            let c = codes[i / 2] >> (4 * (i % 2)) & 0xf;
+            crate::reference::f2bf((crate::fp4::e2m1(c) * ev * f64::from(input_scale)) as f32)
+        })
+    }).collect()
+}
+
 /// Compares one token's selected `ids` (the device's, from its f32 logits) with a routing of its f64
 /// logits `l64`, where `bound[e]` bounds expert e's f32 logit error (gpu-verification "The prefill
 /// router and top-k are checked against f64"). Returns whether the selections differ, which is

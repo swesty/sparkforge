@@ -2,7 +2,11 @@
 //! gpu-verification "Real-weight MoE prefill matches decode"): after the checkpoint is loaded and
 //! read back, one MoE prefill layer call for layers 0 and 47 on 64 random tokens of unit RMS, each
 //! token compared with the decode chain (`moe_router`, `moe_mixed_gate_up`, `moe_mixed_down`) run on
-//! that token alone, on the same loaded bytes.
+//! that token alone, on the same loaded bytes. Decode's routed experts are W4A16 and the prefill's
+//! W4A4, so decode is fed the prefill's NVFP4-rounded activations ([`mp::nvfp4_round_bf16`]: x at
+//! the layer's gate/up `input_scale`, each routed slot's SiLU·up at its expert's down one) and the
+//! 1/64 bar applies to that; the plain W4A16 gap (about 0.1 of a token's largest value on Flash
+//! Next, probes `SHA-777-moe-prefill-layer/real-check`) is reported beside it.
 use crate::config::ModelSpec;
 use crate::load_plan::LoadPlan;
 use crate::moe_prefill::{self as mp, Combine};
@@ -21,10 +25,11 @@ pub const TOKENS: usize = 64;
 const PLAN_TOKENS: u32 = 16_384;
 
 /// One layer's result over the tokens whose experts agree: each token's largest difference between
-/// the prefill output and decode's, scaled by the token's largest decode value, summarized as the
-/// largest (and its token), the median and the count at or over 1/64; and the tokens whose experts
-/// differ only by a cutoff tie. Decode's routed experts are W4A16 and the prefill's W4A4, so the
-/// difference includes NVFP4 activation rounding, not only summation order.
+/// the prefill output and decode's fed the same NVFP4-rounded activations, scaled by the token's
+/// largest decode value, summarized as the largest (and its token), the median and the count at or
+/// over 1/64; the tokens whose experts differ only by a cutoff tie; and, for information, the median
+/// and largest difference from plain W4A16 decode (the activation-rounding gap, about 0.1 on Flash
+/// Next: probes `SHA-777-moe-prefill-layer/real-check`).
 #[derive(Debug, Clone, Copy)]
 pub struct LayerResult {
     pub layer: u32,
@@ -33,24 +38,39 @@ pub struct LayerResult {
     pub median_diff: f64,
     pub over: usize,
     pub ties: usize,
+    pub w4a16_median: f64,
+    pub w4a16_max: f64,
 }
 
 impl LayerResult {
     /// The line `load-weights` prints for the layer.
     pub fn line(&self) -> String {
-        format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie), largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64",
-            self.layer, TOKENS - self.ties, self.ties, self.max_diff, self.worst_token, self.median_diff, self.over)
+        format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie), against decode on the same NVFP4-rounded activations: largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64; against plain W4A16 decode: median {:.3e}, largest {:.3e}",
+            self.layer, TOKENS - self.ties, self.ties, self.max_diff, self.worst_token, self.median_diff, self.over, self.w4a16_median, self.w4a16_max)
     }
 }
 
-/// Summarizes one layer's per-token differences (`(token, difference)`, tied tokens left out).
-pub fn summarize(layer: u32, diffs: &[(usize, f64)], ties: usize) -> LayerResult {
-    let (worst_token, max_diff) = diffs.iter().copied().fold((0, 0f64), |(wt, m), (t, d)| if d > m || d.is_nan() && !m.is_nan() { (t, d) } else { (wt, m) });
-    let mut sorted: Vec<f64> = diffs.iter().map(|d| d.1).collect();
+/// Largest |got - want| over `want`'s largest magnitude, both BF16 rows; a NaN or infinity anywhere
+/// is infinite.
+pub fn rel_diff(got: &[u16], want: &[u16]) -> f64 {
+    let dmax = want.iter().map(|&v| f64::from(bf2f(v)).abs()).fold(0f64, f64::max).max(1e-30);
+    got.iter().zip(want).map(|(&g, &w)| (f64::from(bf2f(g)) - f64::from(bf2f(w))).abs() / dmax).fold(0f64, |m, d| if d.is_finite() { m.max(d) } else { f64::INFINITY })
+}
+
+fn median(v: &[f64]) -> f64 {
+    let mut sorted = v.to_vec();
     sorted.sort_by(f64::total_cmp);
-    let median_diff = if sorted.is_empty() { 0.0 } else { sorted[sorted.len() / 2] };
+    if sorted.is_empty() { 0.0 } else { sorted[sorted.len() / 2] }
+}
+
+/// Summarizes one layer's per-token differences (`(token, difference)` against decode on the same
+/// rounded activations, and the plain W4A16 gaps; tied tokens left out).
+pub fn summarize(layer: u32, diffs: &[(usize, f64)], w4a16: &[f64], ties: usize) -> LayerResult {
+    let (worst_token, max_diff) = diffs.iter().copied().fold((0, 0f64), |(wt, m), (t, d)| if d > m || d.is_nan() && !m.is_nan() { (t, d) } else { (wt, m) });
+    let median_diff = median(&diffs.iter().map(|d| d.1).collect::<Vec<_>>());
     let over = diffs.iter().filter(|d| d.1.is_nan() || d.1 >= crate::verify::TOL).count();
-    LayerResult { layer, max_diff, worst_token, median_diff, over, ties }
+    let w4a16_max = w4a16.iter().copied().fold(0f64, |m, d| if d.is_nan() { d } else { m.max(d) });
+    LayerResult { layer, max_diff, worst_token, median_diff, over, ties, w4a16_median: median(w4a16), w4a16_max }
 }
 
 /// The index of the load plan's buffer `layers.<layer>.mlp.<suffix>` (or a name ending in
@@ -164,22 +184,53 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
 
         // Logit bounds for the tie check, from the router's bytes: K 2^-23 sum |w x| per logit.
         let wr: Vec<f64> = s.memcpy_dtov(w_router)?.as_chunks::<2>().0.iter().map(|&b| f64::from(bf2f(u16::from_le_bytes(b)))).collect();
-        let (mut diffs, mut ties) = (Vec::with_capacity(TOKENS), 0usize);
+        // The prefill's activation scales: `[E, 3]` (gate, up, down) f32. Gate/up quantize x at
+        // entry 0 (`quant_fp4_rows`); each expert's down quantizes its intermediate at its own.
+        let in_scale: Vec<f32> = s.memcpy_dtov(ex.input_scale)?.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
+        ensure!(in_scale.len() == ne * 3, "{name}: input_scale holds {} values, not {ne} x 3", in_scale.len());
+        let xq: Vec<u16> = x.chunks_exact(h).flat_map(|r| mp::nvfp4_round_bf16(&r.iter().map(|&v| bf2f(v)).collect::<Vec<_>>(), in_scale[0])).collect();
+        let d_xq = s.memcpy_stod(&xq)?;
+        let inter = dec.inter as usize;
+        let (mut diffs, mut gaps, mut ties) = (Vec::with_capacity(TOKENS), Vec::with_capacity(TOKENS), 0usize);
         for t in 0..TOKENS {
-            let xt = d_x.slice(t * h..(t + 1) * h);
-            // SAFETY: the loaded buffers are the decode binding's (router [E][H], routed experts in
-            // the decode layout, shared gate·up stacked as decode packs it, shared down), each sized
-            // by the load plan, and the scratch is sized from the decode plan's F9 geometry; the
-            // argument orders are the kernels' (`MOE_ROUTER`, `MOE_MIXED_*_ARGS`).
+            let (xt, xqt) = (d_x.slice(t * h..(t + 1) * h), d_xq.slice(t * h..(t + 1) * h));
+            // SAFETY (every launch below): the loaded buffers are the decode binding's (router
+            // [E][H], routed experts in the decode layout, shared gate·up stacked as decode packs it,
+            // shared down), each sized by the load plan; x and its NVFP4-rounded copy are [T][H]
+            // BF16; the scratch is sized from the decode plan's F9 geometry; the argument orders are
+            // the kernels' (`MOE_ROUTER`, `MOE_MIXED_*_ARGS`).
             unsafe {
                 s.launch_builder(kr.1).arg(w_router).arg(&xt).arg(&mut logits).arg(&mut counter).arg(&mut ids).arg(&mut weights).launch(cfg(kr.0))?;
+                // gate·up on the NVFP4-rounded x: the routed slots as the prefill's input gives them.
+                s.launch_builder(kg.1).arg(ex.gate_up_weight).arg(ex.gate_up_scale).arg(ex.weight_scale_2).arg(&ids).arg(&xqt).arg(&guw).arg(&gus).arg(w_gate)
+                    .arg(&mut act).arg(&mut sg).arg(&mut part1).arg(&mut cnt1).launch(cfg(kg.0))?;
+            }
+            let act_q = s.memcpy_dtov(&act)?;
+            // SAFETY: as above. gate·up on x itself: the shared slot and the shared gate (W8A16 on both
+            // sides), and every slot of plain W4A16 decode.
+            unsafe {
                 s.launch_builder(kg.1).arg(ex.gate_up_weight).arg(ex.gate_up_scale).arg(ex.weight_scale_2).arg(&ids).arg(&xt).arg(&guw).arg(&gus).arg(w_gate)
                     .arg(&mut act).arg(&mut sg).arg(&mut part1).arg(&mut cnt1).launch(cfg(kg.0))?;
                 s.launch_builder(kd.1).arg(ex.down_weight).arg(ex.down_scale).arg(ex.weight_scale_2).arg(&ids).arg(&weights).arg(&act).arg(dnw).arg(dns).arg(&sg)
                     .arg(&mut out).arg(&mut part2).arg(&mut cnt2).launch(cfg(kd.0))?;
             }
-            let want = s.memcpy_dtov(&out)?;
+            let plain = s.memcpy_dtov(&out)?;
+            let act_x = s.memcpy_dtov(&act)?;
             let dids: Vec<u32> = s.memcpy_dtov(&ids)?.into_iter().map(|v| v as u32).collect();
+            // The routed slots' SiLU·up rounded at each expert's down input_scale, the shared slot
+            // (the last) as decode computed it.
+            let mut act_w4a4 = act_x.clone();
+            for (slot, &e) in dids.iter().enumerate() {
+                let row: Vec<f32> = act_q[slot * inter..][..inter].iter().map(|&v| bf2f(v)).collect();
+                act_w4a4[slot * inter..][..inter].copy_from_slice(&mp::nvfp4_round_bf16(&row, in_scale[e as usize * 3 + 2]));
+            }
+            s.memcpy_htod(&act_w4a4, &mut act)?;
+            // SAFETY: as above.
+            unsafe {
+                s.launch_builder(kd.1).arg(ex.down_weight).arg(ex.down_scale).arg(ex.weight_scale_2).arg(&ids).arg(&weights).arg(&act).arg(dnw).arg(dns).arg(&sg)
+                    .arg(&mut out).arg(&mut part2).arg(&mut cnt2).launch(cfg(kd.0))?;
+            }
+            let want = s.memcpy_dtov(&out)?;
             let pt: Vec<u32> = pids[t * k..][..k].iter().map(|&v| v as u32).collect();
             let (mut a, mut b) = (pt.clone(), dids.clone());
             a.sort_unstable();
@@ -197,11 +248,10 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
                 ties += 1;
                 continue;
             }
-            let dmax = want.iter().map(|&v| f64::from(bf2f(v)).abs()).fold(0f64, f64::max).max(1e-30);
-            let diff = got[t * h..][..h].iter().zip(&want).map(|(&g, &w)| (f64::from(bf2f(g)) - f64::from(bf2f(w))).abs() / dmax).fold(0f64, |m, d| if d.is_finite() { m.max(d) } else { f64::INFINITY });
-            diffs.push((t, diff));
+            diffs.push((t, rel_diff(&got[t * h..][..h], &want)));
+            gaps.push(rel_diff(&got[t * h..][..h], &plain));
         }
-        results.push(summarize(layer, &diffs, ties));
+        results.push(summarize(layer, &diffs, &gaps, ties));
     }
     Ok(results)
 }

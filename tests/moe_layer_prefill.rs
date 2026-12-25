@@ -494,14 +494,54 @@ fn the_moe_prefill_check_summary_counts_every_token_over_the_bar() {
     use sparkforge::moe_prefill_real::{summarize, TOKENS};
     let tol = 1.0 / 64.0;
     let diffs = [(0, 1e-3), (1, tol), (2, 2e-3), (4, 5e-4), (5, f64::NAN), (6, 3e-3)];
-    let r = summarize(47, &diffs, 1);
+    let gaps = [0.09, 0.12, 0.08, 0.2, 0.1, 0.11];
+    let r = summarize(47, &diffs, &gaps, 1);
     // A NaN is the worst token; exactly 1/64 is over the bar, as is the NaN.
     assert_eq!((r.layer, r.worst_token, r.over, r.ties), (47, 5, 2, 1));
     assert!(r.max_diff.is_nan());
     // total_cmp puts the NaN last: sorted 5e-4, 1e-3, 2e-3, 3e-3, 1/64, NaN; the median is the 4th.
     assert_eq!(r.median_diff, 3e-3);
+    // The W4A16 gap is information: sorted 0.08, 0.09, 0.1, 0.11, 0.12, 0.2.
+    assert_eq!((r.w4a16_median, r.w4a16_max), (0.11, 0.2));
     let line = r.line();
-    assert!(line.contains(&format!("{} of {TOKENS} tokens compared (1 with a cutoff tie)", TOKENS - 1)) && line.contains("token 5") && line.contains("2 at or over 1/64"), "{line}");
-    let clean = summarize(0, &[(0, 1e-3), (1, 2e-3)], 0);
+    assert!(line.contains(&format!("{} of {TOKENS} tokens compared (1 with a cutoff tie)", TOKENS - 1)) && line.contains("token 5") && line.contains("2 at or over 1/64")
+        && line.contains("plain W4A16 decode: median 1.100e-1, largest 2.000e-1"), "{line}");
+    let clean = summarize(0, &[(0, 1e-3), (1, 2e-3)], &[0.1, 0.1], 0);
     assert_eq!((clean.worst_token, clean.over, clean.max_diff), (1, 0, 2e-3));
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn the_check_scores_a_token_by_its_largest_value() {
+    use sparkforge::moe_prefill_real::rel_diff;
+    use sparkforge::reference::f2bf;
+    let want: Vec<u16> = [4.0f32, -2.0, 1.0].iter().map(|&v| f2bf(v)).collect();
+    let got: Vec<u16> = [4.0f32, -1.5, 1.0].iter().map(|&v| f2bf(v)).collect();
+    assert_eq!(rel_diff(&got, &want), 0.125);
+    let nan: Vec<u16> = [f32::NAN, -2.0, 1.0].iter().map(|&v| f2bf(v)).collect();
+    assert_eq!(rel_diff(&nan, &want), f64::INFINITY);
+}
+
+#[test]
+fn nvfp4_rounding_matches_the_stored_rows_the_prefill_reads() {
+    // The real-weight check feeds decode x and each slot's SiLU·up rounded as the W4A4 prefill
+    // rounds them: the stored row's codes x E4M3 scale x input_scale, here checked against
+    // `quantize_rows_f32` and `fp4::dequant` (the staged references' reading of a stored row).
+    use sparkforge::fp4;
+    use sparkforge::moe_prefill::nvfp4_round_bf16;
+    use sparkforge::reference::{bf2f, Rng};
+    let mut rng = Rng(0x77);
+    let (k, input_scale) = (64usize, 3.5807e-3f32);
+    let x: Vec<f32> = (0..k).map(|i| rng.unif() * if i < 16 { 0.01 } else { 3.0 }).collect();
+    let got = nvfp4_round_bf16(&x, input_scale);
+    let stored = fp4::quantize_rows_f32(&x, k, fp4::global_scale(input_scale));
+    let (codes, scales) = fp4::unpermute_rows(&stored, k);
+    for (j, &g) in got.iter().enumerate() {
+        let want = fp4::dequant(&codes, &scales, k, 0, j) * f64::from(input_scale);
+        assert!((f64::from(bf2f(g)) - want).abs() <= want.abs() * 2f64.powi(-8), "value {j}: {} against {want}", bf2f(g));
+    }
+    // Rounding twice changes nothing beyond BF16's own step, and a block of zeros stays zero.
+    let again = nvfp4_round_bf16(&got.iter().map(|&v| bf2f(v)).collect::<Vec<_>>(), input_scale);
+    assert!(again.iter().zip(&got).all(|(&a, &b)| (bf2f(a) - bf2f(b)).abs() <= bf2f(b).abs() * 2f32.powi(-7)));
+    assert!(nvfp4_round_bf16(&[0.0; 16], input_scale).iter().all(|&v| v == 0));
 }

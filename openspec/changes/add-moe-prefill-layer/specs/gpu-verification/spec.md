@@ -66,8 +66,13 @@ With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: ro
 
 ### Requirement: Real-weight MoE prefill matches decode
 
-`load-weights --check-moe-prefill` SHALL load the checkpoint, then run one MoE prefill layer call for layers 0 and 47 on 64 random tokens of unit RMS. Each token SHALL be compared with the decode MoE kernels run on that token alone. Where the ids agree, the outputs SHALL agree below 1/64. A token whose ids differ SHALL count only when the differing experts are tied at the cutoff within the logit bound, and it is reported.
+`load-weights --check-moe-prefill` SHALL load the checkpoint, then run one MoE prefill layer call for layers 0 and 47 on 64 random tokens of unit RMS. Each token SHALL be compared with the decode MoE kernels run on that token alone, fed the prefill's NVFP4-rounded activations. Where the ids agree, the outputs SHALL agree below 1/64. A token whose ids differ SHALL count only when the differing experts are tied at the cutoff within the logit bound, and it is reported.
 
 #### Scenario: Flash Next checkpoint
 - **WHEN** the check runs on spark-5 with the reference checkpoint loaded
 - **THEN** both layers pass, and it prints the largest difference and the number of tokens with a cutoff tie
+
+#### Scenario: Decode computes the prefill's W4A4 math
+- **WHEN** a token is compared
+- **THEN** decode's routed slots take x rounded to NVFP4 at the layer's gate/up `input_scale`, and each slot's SiLU·up rounded at its expert's `down` `input_scale`, both dequantized and rounded to BF16, while the shared expert and its gate take x itself
+- **AND** the difference from plain W4A16 decode (about 0.1 of a token's largest value on Flash Next) is printed for information and is not held to 1/64
