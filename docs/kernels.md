@@ -35,7 +35,8 @@ otherwise, and "run-to-run variation" is about 2%.
 |---|---|---|---|---|
 | BF16 GEMM (`mma.sync m16n8k16`, `cp.async`, `ldmatrix`) | 65.6–75.1 TFLOP/s at M = 2048 | cuBLAS 81.3–100.8 | PR #27 (SHA-751) | SHA-830: any K % 8 == 0 |
 | `attn_prefill` (FlashAttention-2 style) | 68.4–68.9 TFLOP/s at 2,048 tokens, 79.6–80.3 at 8,192 | a 192 × 64 tile reaches 85.3 at 8,192 | PR #28 (SHA-828) | SHA-757 (QSA sparse prefill reuses it) |
-| Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 20.87 ms a layer for 16,384 tokens (`gate_up` 116 TFLOP/s, 23% of peak; `down` 47, 10%) | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759 | SHA-777 (route table on the device, wiring into prefill); `down` and the 4.5× gap to the floor |
+| Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 20.87 ms a layer for 16,384 tokens (`gate_up` 116 TFLOP/s, 23% of peak; `down` 47, 10%) | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759 | SHA-1314: `down` and the 4.0–4.7× gap to the floor (every layer, 21.1–22.4 ms at 16K) |
+| MoE layer at prefill (router GEMM, top-k, device route table, shared expert on an exact BF16 copy, grouped routed experts), Flash Next | 1,288 ms per 16K prefill over 48 layers' real routes: routed 1,051, shared 181, router and top-k 50, route table 6 | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777 | a Flash Next `prefill_chunk` to call it; SHA-776 (MXFP8 shared expert) |
 | MXFP8 GEMM, GDN chunked prefill | not built | targets: 60% of the measured FP4 (498) and FP8 (249 TFLOPS) peaks | – | SHA-776, SHA-778 |
 
 ### Loader, reference and harness
@@ -253,7 +254,25 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   its token's BF16 accumulator with `bf16x2` atomics, one N group of 128-column tiles a launch, sized so the
   accumulator slice stays in half the L2. The ordered twin stores f32 rows and `moe_prefill_combine` adds them in slot
   order and rounds once, so `verify` can check bitwise repeats. BM is 128 at 256 or more rows per expert, else 64.
-  Not yet wired into a prefill (SHA-777).
+  The MoE-layer call below runs them on a route table built on the device.
+
+- `gemm_moe_router`, `moe_prefill_topk`, `moe_route_count`, `moe_route_scan`, `moe_route_scatter`, `mx8_to_bf16`,
+  `gemm_moe_shared_gate_up`, `gemm_moe_shared_down`, `moe_prefill_shared_combine` — the rest of Flash Next's MoE layer
+  at prefill (SHA-777), around the grouped routed experts above. `moe_prefill::layer` is one checked call per layer:
+  every buffer, the plan and the compiled source are checked before its first launch, then it runs
+  1. `gemm_moe_router`, the BF16 prefill GEMM with f32 output, for the router logits `[T][512]`;
+  2. `moe_prefill_topk`, one warp per token, ranking with the decode router's key (ties to the lower id, NaN above
+     every number) and weighting as the decode router does;
+  3. `moe_route_count`, `moe_route_scan` and `moe_route_scatter`, a counting sort in blocks of 32 tokens that writes
+     the route table `RouteTable::build` would, bitwise;
+  4. the shared expert: `gemm_moe_shared_gate_up`, `silu_mul` (INTER 640) and `gemm_moe_shared_down` on an exact BF16
+     copy of the MXFP8 weights, then `moe_prefill_shared_combine`, which applies the shared gate's sigmoid and seeds the
+     accumulator with the shared output;
+  5. the grouped routed experts, whose `down` adds into that accumulator.
+  `mx8_to_bf16` makes the BF16 copy once at setup (`SharedBf16::build`, 471,859,200 B for 48 layers) and refuses a
+  scale byte outside 10..=246, where every E4M3 value times the scale is a normal BF16 value. The three GEMMs share
+  the dense GEMM template, now with an output type; dense sources and cache keys are unchanged. Not yet called by a
+  Flash Next prefill: `Runtime::prefill_chunk` runs dense models only.
 
 Not built yet: MXFP8 prefill GEMMs (SHA-776), W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
 

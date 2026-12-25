@@ -14,6 +14,7 @@ pub mod judge;
 pub mod modules;
 pub mod moe;
 pub mod moe_prefill;
+pub mod shared_bf16;
 pub mod repack;
 pub mod fp4;
 pub mod mx8;
@@ -47,3 +48,5 @@ pub mod device_weights;
 pub mod forward;
 #[cfg(feature = "cuda")]
 pub mod prefill;
+#[cfg(feature = "cuda")]
+pub mod moe_prefill_real;
