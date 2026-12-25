@@ -159,6 +159,12 @@ enum Cmd {
         /// Time disk PLE gathering and uploading without loading model weights to the GPU.
         #[arg(long)]
         gather_only: bool,
+        /// After the read-back, check the MoE prefill layer against the decode MoE chain on the
+        /// loaded weights (layers 0 and 47, 64 random tokens).
+        #[arg(long, conflicts_with = "gather_only")]
+        check_moe_prefill: bool,
+        #[arg(long, default_value = "/usr/local/cuda/include")]
+        cuda_include: String,
     },
     /// Run every generated kernel on the GPU against a CPU reference (needs --features cuda on a Spark).
     #[cfg(feature = "cuda")]
@@ -703,6 +709,17 @@ fn print_moe_prefill(p: &plan::Plan) {
         2 * g.inter, g.hidden, g.bm, g.bn, g.bk, g.gate_up_stages, g.warps, g.gate_up_smem, g.max_tiles);
     println!("  {:<22} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6}  M-tiles <= {}  N group G={} ({} of {} N-tiles)", "gemm_moe_down_fp4",
         g.hidden, g.inter, g.bm, g.bn, g.bk, g.down_stages, g.warps, g.down_smem, g.max_tiles, g.down_group, g.down_group, g.hidden / g.bn);
+    let Some(l) = &p.moe_layer_prefill else { return };
+    let s = &l.scratch;
+    println!("\nMoE layer at prefill (router, top-k, device route table, shared expert on its BF16 copy; scratch {} B for {} tokens):", s.total(), l.tokens);
+    for (t, out) in [(&l.router, "f32 logits"), (&l.shared_gate_up, "bf16"), (&l.shared_down, "bf16")] {
+        println!("  {:<24} M={:<5} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6} L2 group {}  {out}", format!("gemm_{}", t.linear),
+            t.m, t.n, t.k, t.bm, t.bn, t.bk, t.stages, t.warps, t.smem_bytes, t.group_n);
+    }
+    println!("  routing: {} blocks of {} tokens, {} per-block expert counts, route table for <= {} M-tiles", l.route_blocks, l.route_block,
+        u64::from(l.route_blocks) * u64::from(l.experts), l.max_tiles);
+    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gate·up {} act {} out {}", s.logits, s.ids, s.weights, s.counts,
+        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gate_up, s.shared_act, s.shared_out);
 }
 
 fn print_plan(p: &plan::Plan) {
@@ -961,7 +978,7 @@ fn main() -> Result<()> {
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
         }
         #[cfg(feature = "cuda")]
-        Cmd::LoadWeights { dir, ple, gather_tokens, gather_queue_depth, gather_only } => {
+        Cmd::LoadWeights { dir, ple, gather_tokens, gather_queue_depth, gather_only, check_moe_prefill, cuda_include } => {
             use sparkforge::{device_weights, load_plan, weights};
             let t0 = std::time::Instant::now();
             let (spec, ck) = open_checkpoint(&dir)?;
@@ -980,6 +997,8 @@ fn main() -> Result<()> {
                     + if gather_queue_depth == 0 { 0 } else { load_plan::PleReader::WORKSPACE_BYTES }
             } else { 0 };
             let overhead = if gather_only { gather_peak } else { load_plan::hybrid_overhead_bytes(&lp, scratch, gather_tokens)?.max(gather_peak) };
+            // The MoE prefill check runs after the load with the weights resident, so its memory adds.
+            let overhead = overhead + if check_moe_prefill { sparkforge::moe_prefill_real::overhead_bytes(&spec, &lp)? } else { 0 };
             let weight_bytes = if gather_only { 0 } else { lp.bytes };
             let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
             let gather = if mode == load_plan::PleMode::Disk {
@@ -1028,6 +1047,18 @@ fn main() -> Result<()> {
                     println!("PLE gather run {run} (seed {seed:#x}): {} tokens x {} rows ({:.2} MB) read into pinned memory in {:.3} ms ({:.1} us/token), copied to the GPU in {:.3} ms",
                         g.tokens, g.rows / g.tokens, g.bytes as f64 / 1e6, g.gather_secs * 1e3, g.gather_secs * 1e6 / g.tokens as f64, g.copy_secs * 1e3);
                 }
+            }
+            if check_moe_prefill {
+                let w = w.as_ref().expect("--check-moe-prefill conflicts with --gather-only");
+                let t = std::time::Instant::now();
+                let results = sparkforge::moe_prefill_real::check(&spec, &lp, &w.buffers, &cuda_include, 0x5eed)?;
+                for r in &results {
+                    println!("{}", r.line());
+                }
+                let failed: Vec<String> = results.iter().filter(|r| !r.passed()).map(|r| r.layer.to_string()).collect();
+                anyhow::ensure!(failed.is_empty(), "MoE prefill check: layer {} fails (no token compared, an intermediate over {} steps or a block scale over its bound or out of reach of its codes, a token's output at or over 1/64, or the atomic output over its bound)",
+                    failed.join(" and "), sparkforge::moe_prefill::INTER_STEPS);
+                println!("MoE prefill check passed in {:.1} s", t.elapsed().as_secs_f64());
             }
             drop(w);
             drop(admission);

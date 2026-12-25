@@ -2023,7 +2023,7 @@ const GEMM: &str = r#"
 namespace @NS@ {
 // C[M][N] = A[M][K] . W[N][K]^T in bf16 with f32 accumulation. N, K and the tile are compile-time;
 // M (the prompt length) is a launch argument, with rows past M zero-filled on load and not stored.
-// A and W must be 16-byte aligned (16-byte cp.async) and C 4-byte aligned; `prefill::gemm` checks
+// A and W must be 16-byte aligned (16-byte cp.async) and C @C_ALIGN@-byte aligned; `prefill::gemm` checks
 // that, and sizes the grid as ceil(M / BM) * N / BN, before launching.
 constexpr int N = @N@, K = @K@, BM = @BM@, BN = @BN@, BK = @BK@, STAGES = @STAGES@, GROUP_N = @GROUP_N@;
 constexpr int WM = 64, WN = @WN@;                     // warp tile: 4 x WN/8 mma.sync m16n8k16
@@ -2035,7 +2035,7 @@ static_assert(N % BN == 0 && K % BK == 0 && BK % 16 == 0 && BM % WM == 0 && BN %
 static_assert(STAGES >= 2 && KT >= 1, "gemm pipeline");
 }
 extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
-@ENTRY@(const bf16* __restrict__ A, const bf16* __restrict__ W, bf16* __restrict__ C, int M) {
+@ENTRY@(const bf16* __restrict__ A, const bf16* __restrict__ W, @C_T@* __restrict__ C, int M) {
   using namespace @NS@;
   extern __shared__ __align__(16) unsigned char smem_raw[];
   bf16* const sA = reinterpret_cast<bf16*>(smem_raw);
@@ -2120,12 +2120,43 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
 #pragma unroll
     for (int j = 0; j < NI; ++j) {
       const int c = n0 + wn * WN + j * 8 + (lane & 3) * 2;
-      if (r < M) *reinterpret_cast<__nv_bfloat162*>(C + (size_t)r * N + c) = __floats2bfloat162_rn(acc[i][j][0], acc[i][j][1]);
-      if (r + 8 < M) *reinterpret_cast<__nv_bfloat162*>(C + (size_t)(r + 8) * N + c) = __floats2bfloat162_rn(acc[i][j][2], acc[i][j][3]);
+      if (r < M) *reinterpret_cast<@C2_T@*>(C + (size_t)r * N + c) = @PACK2@(acc[i][j][0], acc[i][j][1]);
+      if (r + 8 < M) *reinterpret_cast<@C2_T@*>(C + (size_t)(r + 8) * N + c) = @PACK2@(acc[i][j][2], acc[i][j][3]);
     }
   }
 }
 "#;
+
+/// The element type a generated prefill GEMM stores C in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GemmOut {
+    /// BF16, rounded to nearest even: every per-linear prefill GEMM.
+    Bf16,
+    /// F32, the accumulator unrounded: the MoE router at prefill, whose logits the top-k ranks as
+    /// the decode router ranks its f32 logits (kernel-codegen "The prefill router writes f32 logits").
+    F32,
+}
+
+impl GemmOut {
+    /// Bytes of one C element, and the alignment C needs for its two-element stores.
+    pub fn bytes(self) -> usize {
+        match self { GemmOut::Bf16 => 2, GemmOut::F32 => 4 }
+    }
+}
+
+/// The `GEMM` template filled for tile `t` as `gemm_<linear>`, storing C as `out`. The BF16 form is
+/// the per-linear GEMMs' text exactly.
+pub fn gemm_source(t: &crate::plan::GemmTile, out: GemmOut) -> String {
+    let entry = format!("gemm_{}", t.linear);
+    let (c, c2, pack) = match out {
+        GemmOut::Bf16 => ("bf16", "__nv_bfloat162", "__floats2bfloat162_rn"),
+        GemmOut::F32 => ("float", "float2", "make_float2"),
+    };
+    fill(GEMM, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("N", t.n.to_string()), ("K", t.k.to_string()),
+        ("BM", t.bm.to_string()), ("BN", t.bn.to_string()), ("BK", t.bk.to_string()), ("STAGES", t.stages.to_string()),
+        ("GROUP_N", t.group_n.to_string()), ("PAD", crate::plan::GEMM_ROW_PAD.to_string()), ("WN", t.warp_n.to_string()),
+        ("C_T", c.into()), ("C2_T", c2.into()), ("PACK2", pack.into()), ("C_ALIGN", (2 * out.bytes()).to_string())])
+}
 
 const MX8_HELPERS: &str = r#"
 #include <cuda_fp16.h>
@@ -4985,6 +5016,11 @@ pub fn generate(p: &Plan) -> Generated {
             src += &moe_prefill_source(g);
             kernels.extend(moe_prefill_entries(g, p.target.sm_count));
         }
+        if let (Some(l), Some(g)) = (&p.moe_layer_prefill, &p.moe_prefill) {
+            let silu = kernels.iter().any(|k| k.entry == "silu_mul" && k.status == "generated");
+            src += &moe_layer_prefill_source(l, g.bm, silu);
+            kernels.extend(moe_layer_prefill_entries(l, p.target.sm_count, silu));
+        }
         let mut h = Sha256::new();
         // Nothing is generated, so the plan itself (formats, budget) is what distinguishes two
         // variants; key on it so their emitted artifacts never share a directory.
@@ -5083,9 +5119,7 @@ pub fn generate(p: &Plan) -> Generated {
         let generated = bf16 && t.n % t.bn == 0 && t.k % t.bk == 0 && t.bm % 64 == 0 && t.bn % t.warp_n == 0 && t.warps == (t.bm / 64) * (t.bn / t.warp_n);
         let entry = format!("gemm_{}", t.linear);
         if generated {
-            src += &fill(GEMM, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("N", t.n.to_string()), ("K", t.k.to_string()),
-                ("BM", t.bm.to_string()), ("BN", t.bn.to_string()), ("BK", t.bk.to_string()), ("STAGES", t.stages.to_string()),
-                ("GROUP_N", t.group_n.to_string()), ("PAD", crate::plan::GEMM_ROW_PAD.to_string()), ("WN", t.warp_n.to_string())]);
+            src += &gemm_source(t, GemmOut::Bf16);
         }
         kernels.push(KernelEntry {
             entry, file: if generated { "model.cu" } else { "gemm_tiles.cuh" }.into(),
@@ -5480,4 +5514,276 @@ pub fn moe_prefill_entries(g: &crate::plan::MoePrefillPlan, sm_count: u32) -> Ve
         e("gemm_moe_down_fp4_ordered", [g.down_group, g.max_tiles, 1], g.down_smem, MOE_DOWN_FP4_ARGS),
         e("moe_prefill_combine", [4 * sm_count, 1, 1], 0, MOE_PREFILL_COMBINE_ARGS),
     ]
+}
+
+// ---- The whole MoE layer at prefill around the grouped routed experts (OpenSpec change
+// `add-moe-prefill-layer`): the router GEMM with f32 logits, the top-k, the device route table and
+// the shared expert on its BF16 copy. Every shape from the MoE-layer prefill plan. ----
+
+/// Kernel arguments of the MoE-layer prefill kernels, in order.
+pub const MOE_PREFILL_TOPK_ARGS: &[&str] = &["logits", "ids", "weights", "tokens"];
+pub const MOE_ROUTE_COUNT_ARGS: &[&str] = &["ids", "counts", "tokens"];
+pub const MOE_ROUTE_SCAN_ARGS: &[&str] = &["counts", "tiles", "tile_count", "tokens"];
+pub const MOE_ROUTE_SCATTER_ARGS: &[&str] = &["ids", "weights", "counts", "row_token", "row_weight", "slot_row", "tokens"];
+pub const MX8_TO_BF16_ARGS: &[&str] = &["W", "S", "out", "rows", "k"];
+pub const MOE_PREFILL_SHARED_COMBINE_ARGS: &[&str] = &["x", "g", "shared_out", "acc", "tokens"];
+
+/// The generated MoE-layer prefill kernels, in manifest order (the order a layer call launches
+/// them, with the BF16 copy, which runs once at setup, before the shared expert). `silu_mul` is
+/// generated here unless another path of the plan already generates it (at the same width).
+pub const MOE_LAYER_PREFILL_KERNELS: [&str; 10] = ["gemm_moe_router", "moe_prefill_topk", "moe_route_count", "moe_route_scan", "moe_route_scatter",
+    "mx8_to_bf16", "gemm_moe_shared_gate_up", "silu_mul", "gemm_moe_shared_down", "moe_prefill_shared_combine"];
+
+const MOE_LAYER_PREFILL: &str = r#"
+namespace moe_layer_prefill_ns {
+constexpr int E = @E@, TOPK = @TOPK@, H = @H@, BM = @BM@, BLOCK = @BLOCK@;
+constexpr bool RENORM = @RENORM@;
+constexpr int WARPS = 8, THREADS = WARPS * 32;    // top-k, count, combine: one warp per token
+constexpr int ETHREADS = (E + 31) / 32 * 32;      // scan and scatter: one thread per expert
+constexpr int KPL = (E + 31) / 32;                // top-k keys per lane
+static_assert(E >= 2 && ETHREADS <= 1024 && TOPK >= 1 && TOPK <= 32 && TOPK <= E && H % 8 == 0, "moe layer prefill shape");
+// The decode router's ranking key (moe_router_ns::rank_key): the logit's order (every NaN above
+// every number, -0 equal to +0) above the inverted id, so keys are unique, an exact tie goes to the
+// lower id, and every key is above 0.
+__device__ __forceinline__ unsigned long long rank_key(float l, int e) {
+  unsigned u = __float_as_uint(l);
+  if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu)) u = 0xffffffffu;
+  else { if (u == 0x80000000u) u = 0u; u = (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+  return ((unsigned long long)u << 32) | (unsigned long long)(0xffffffffu - (unsigned)e);
+}
+// Exclusive prefix sum of v over the block (at most 1,024 threads, a multiple of 32); total gets the
+// sum. ws holds 32 words of shared memory and is free again on return.
+__device__ __forceinline__ unsigned block_exscan(unsigned v, unsigned* ws, unsigned& total) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+  unsigned x = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) { const unsigned y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+  if (lane == 31) ws[warp] = x;
+  __syncthreads();
+  if (warp == 0) {
+    unsigned w = lane < nw ? ws[lane] : 0u;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const unsigned y = __shfl_up_sync(0xffffffffu, w, o); if (lane >= o) w += y; }
+    if (lane < nw) ws[lane] = w;
+  }
+  __syncthreads();
+  const unsigned before = warp ? ws[warp - 1] : 0u;
+  total = ws[nw - 1];
+  __syncthreads();
+  return before + x - v;
+}
+// One E4M3 weight times 2^(s - 127) as BF16 bits, built from the fields with no float arithmetic,
+// so fast math cannot flush it. Exact for scale bytes 10..=246, which the host checks before any
+// launch: nonzero E4M3 magnitudes are 2^-9..1.75 x 2^8, so the result's biased exponent is 1..254,
+// and E4M3's 3 mantissa bits fit BF16's 7. An E4M3 NaN (magnitude 0x7f) is the BF16 quiet NaN.
+__device__ __forceinline__ unsigned mx8_bf16_bits(unsigned b, unsigned s) {
+  const unsigned sign = (b & 0x80u) << 8, mag = b & 0x7fu;
+  if (mag == 0x7fu) return sign | 0x7fc0u;
+  if (mag == 0u) return sign;
+  const unsigned e = mag >> 3, m = mag & 7u;
+  int ex; unsigned frac;
+  if (e == 0u) {  // subnormal: m x 2^-9 = 2^(p - 9) x (1 + (m - 2^p) / 2^p), p the top bit of m
+    const int p = 31 - __clz(m);
+    ex = p - 9; frac = (m - (1u << p)) << (7 - p);
+  } else {
+    ex = (int)e - 7; frac = m << 4;
+  }
+  return sign | ((unsigned)(ex + (int)s) << 7) | frac;  // biased: ex + (s - 127) + 127
+}
+}
+// Prefill top-k, one warp per token of logits [tokens][E] (f32): the TOPK largest by rank_key in
+// TOPK rounds of a warp-wide maximum, each winner removed. Writes ids [tokens][TOPK] (int) in rank
+// order and weights [tokens][TOPK] (f32) with the decode router's expression: exp(l - max) over the
+// selected sum in rank order (RENORM) or over all E.
+extern "C" __global__ void __launch_bounds__(moe_layer_prefill_ns::THREADS)
+moe_prefill_topk(const float* __restrict__ logits, int* __restrict__ ids, float* __restrict__ weights, int tokens) {
+  using namespace moe_layer_prefill_ns;
+  const int lane = threadIdx.x & 31, t = blockIdx.x * WARPS + (threadIdx.x >> 5);
+  if (t >= tokens) return;  // a whole warp
+  const float* l = logits + (size_t)t * E;
+  unsigned long long kr[KPL];
+#pragma unroll
+  for (int j = 0; j < KPL; ++j) { const int e = lane + 32 * j; kr[j] = e < E ? rank_key(__ldg(l + e), e) : 0ull; }
+  int sel[TOPK];
+#pragma unroll
+  for (int r = 0; r < TOPK; ++r) {
+    unsigned long long m = kr[0];
+#pragma unroll
+    for (int j = 1; j < KPL; ++j) m = kr[j] > m ? kr[j] : m;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { const unsigned long long v = __shfl_xor_sync(0xffffffffu, m, o); m = v > m ? v : m; }
+#pragma unroll
+    for (int j = 0; j < KPL; ++j) if (kr[j] == m) kr[j] = 0ull;  // keys are unique: one lane, one key
+    sel[r] = (int)(0xffffffffu - (unsigned)m);
+  }
+  const float mx = __ldg(l + sel[0]);
+  float denom = 0.f;
+  if (RENORM) {
+#pragma unroll
+    for (int i = 0; i < TOPK; ++i) denom += expf(__ldg(l + sel[i]) - mx);
+  } else {
+    float part = 0.f;
+#pragma unroll
+    for (int j = 0; j < KPL; ++j) { const int e = lane + 32 * j; if (e < E) part += expf(__ldg(l + e) - mx); }
+    denom = warp_sum(part);
+  }
+#pragma unroll
+  for (int i = 0; i < TOPK; ++i)
+    if (lane == i) { ids[(size_t)t * TOPK + i] = sel[i]; weights[(size_t)t * TOPK + i] = expf(__ldg(l + sel[i]) - mx) / denom; }
+}
+// Route table, step 1: counts[b][e] = the slots of block b's BLOCK tokens that name expert e. A
+// count does not depend on the order of the shared-memory adds.
+extern "C" __global__ void __launch_bounds__(moe_layer_prefill_ns::THREADS)
+moe_route_count(const int* __restrict__ ids, unsigned* __restrict__ counts, int tokens) {
+  using namespace moe_layer_prefill_ns;
+  __shared__ unsigned c[E];
+  const int b = blockIdx.x, t0 = b * BLOCK, n = min(BLOCK, tokens - t0) * TOPK;
+  for (int e = threadIdx.x; e < E; e += THREADS) c[e] = 0u;
+  __syncthreads();
+  for (int i = threadIdx.x; i < n; i += THREADS) atomicAdd(&c[ids[(size_t)t0 * TOPK + i]], 1u);
+  __syncthreads();
+  for (int e = threadIdx.x; e < E; e += THREADS) counts[(size_t)b * E + e] = c[e];
+}
+// Route table, step 2, one CTA, thread = expert: each expert's total and first row (a scan of the
+// totals), its first M-tile (a scan of ceil(total / BM)), then counts[b][e] becomes the first row of
+// block b's rows of expert e, and the expert's M-tiles (expert, first row, rows, 0) are written in
+// expert order; tile_count gets the number of M-tiles.
+extern "C" __global__ void __launch_bounds__(moe_layer_prefill_ns::ETHREADS)
+moe_route_scan(unsigned* __restrict__ counts, uint4* __restrict__ tiles, unsigned* __restrict__ tile_count, int tokens) {
+  using namespace moe_layer_prefill_ns;
+  __shared__ unsigned ws[32];
+  const int e = threadIdx.x, blocks = (tokens + BLOCK - 1) / BLOCK;
+  unsigned total = 0u;
+  if (e < E) {
+#pragma unroll 8
+    for (int b = 0; b < blocks; ++b) total += counts[(size_t)b * E + e];
+  }
+  unsigned rows, ntiles;
+  const unsigned first_row = block_exscan(total, ws, rows);
+  const unsigned nt = (total + BM - 1) / BM;
+  const unsigned first_tile = block_exscan(nt, ws, ntiles);
+  if (e < E) {
+    unsigned run = first_row;
+#pragma unroll 8
+    for (int b = 0; b < blocks; ++b) { const size_t i = (size_t)b * E + e; const unsigned c = counts[i]; counts[i] = run; run += c; }
+    for (unsigned i = 0; i < nt; ++i) tiles[first_tile + i] = make_uint4((unsigned)e, first_row + i * BM, min((unsigned)BM, total - i * BM), 0u);
+  }
+  if (threadIdx.x == 0) *tile_count = ntiles;
+}
+// Route table, step 3, one CTA per block, thread = expert: walks the block's tokens in order and, for
+// the slot naming its expert (at most one: top-k ids are distinct), writes the row's token and
+// weight and the slot's row, from the block's first row of the expert on. An expert's rows are in
+// token order whatever the launch's timing: the host table's stable counting sort.
+extern "C" __global__ void __launch_bounds__(moe_layer_prefill_ns::ETHREADS)
+moe_route_scatter(const int* __restrict__ ids, const float* __restrict__ weights, const unsigned* __restrict__ counts,
+                  unsigned* __restrict__ row_token, float* __restrict__ row_weight, unsigned* __restrict__ slot_row, int tokens) {
+  using namespace moe_layer_prefill_ns;
+  __shared__ int sid[BLOCK * TOPK];
+  __shared__ float sw[BLOCK * TOPK];
+  const int b = blockIdx.x, t0 = b * BLOCK, n = min(BLOCK, tokens - t0) * TOPK;
+  for (int i = threadIdx.x; i < n; i += ETHREADS) { sid[i] = ids[(size_t)t0 * TOPK + i]; sw[i] = weights[(size_t)t0 * TOPK + i]; }
+  __syncthreads();
+  const int e = threadIdx.x;
+  if (e >= E) return;
+  unsigned r = counts[(size_t)b * E + e];
+  for (int i = 0; i < n; ++i) {
+    if (sid[i] != e) continue;
+    row_token[r] = (unsigned)(t0 + i / TOPK);
+    row_weight[r] = sw[i];
+    slot_row[(size_t)t0 * TOPK + i] = r;
+    ++r;
+  }
+}
+// The shared expert's exact BF16 copy, once at setup: out[r][c] = W[r][c] x 2^(S[r][c / 32] - 127)
+// for an MXFP8 matrix of rows x k (k a multiple of 32), 8 values per thread, grid-stride.
+extern "C" __global__ void __launch_bounds__(256)
+mx8_to_bf16(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, bf16* __restrict__ out, int rows, int k) {
+  using namespace moe_layer_prefill_ns;
+  const size_t n8 = (size_t)rows * k / 8;
+  for (size_t v = (size_t)blockIdx.x * 256 + threadIdx.x; v < n8; v += (size_t)gridDim.x * 256) {
+    const size_t base = v * 8, row = base / k, col = base % k;
+    const unsigned s = S[row * (k / 32) + col / 32];
+    const uint2 q = reinterpret_cast<const uint2*>(W)[v];
+    uint4 r;
+    r.x = mx8_bf16_bits(q.x & 0xffu, s) | mx8_bf16_bits((q.x >> 8) & 0xffu, s) << 16;
+    r.y = mx8_bf16_bits((q.x >> 16) & 0xffu, s) | mx8_bf16_bits(q.x >> 24, s) << 16;
+    r.z = mx8_bf16_bits(q.y & 0xffu, s) | mx8_bf16_bits((q.y >> 8) & 0xffu, s) << 16;
+    r.w = mx8_bf16_bits((q.y >> 16) & 0xffu, s) | mx8_bf16_bits(q.y >> 24, s) << 16;
+    reinterpret_cast<uint4*>(out)[v] = r;
+  }
+}
+// The shared expert's gated write, one warp per token: dot = x[t] . g (bf16, f32 sum in the decode
+// shared gate's order), then acc[t] = bf16(sigmoid(dot) x shared_out[t]) over whatever acc held, so the
+// routed experts add into the gated shared output and the accumulator is never cleared.
+extern "C" __global__ void __launch_bounds__(moe_layer_prefill_ns::THREADS)
+moe_prefill_shared_combine(const bf16* __restrict__ x, const bf16* __restrict__ g, const bf16* __restrict__ shared_out,
+                           bf16* __restrict__ acc, int tokens) {
+  using namespace moe_layer_prefill_ns;
+  const int lane = threadIdx.x & 31, t = blockIdx.x * WARPS + (threadIdx.x >> 5);
+  if (t >= tokens) return;
+  const uint4* xr = reinterpret_cast<const uint4*>(x + (size_t)t * H);
+  float dot = 0.f;
+  for (int c = lane; c < H / 8; c += 32) {
+    float xf[8], gf[8];
+    unpack8(xr[c], xf);
+    unpack8(reinterpret_cast<const uint4*>(g)[c], gf);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) dot += xf[j] * gf[j];
+  }
+  dot = warp_sum(dot);
+  const float sg = 1.f / (1.f + __expf(-dot));
+  const uint4* sr = reinterpret_cast<const uint4*>(shared_out + (size_t)t * H);
+  uint4* ar = reinterpret_cast<uint4*>(acc + (size_t)t * H);
+  for (int c = lane; c < H / 8; c += 32) {
+    float sf[8];
+    unpack8(sr[c], sf);
+    uint4 r; bf16* o = reinterpret_cast<bf16*>(&r);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = __float2bfloat16(sg * sf[j]);
+    ar[c] = r;
+  }
+}
+"#;
+
+/// The layer plan's three GEMMs (D1, D5), with the type each stores C in.
+fn moe_layer_gemms(l: &crate::plan::MoeLayerPrefillPlan) -> [(&crate::plan::GemmTile, GemmOut); 3] {
+    [(&l.router, GemmOut::F32), (&l.shared_gate_up, GemmOut::Bf16), (&l.shared_down, GemmOut::Bf16)]
+}
+
+/// The MoE-layer prefill kernels' source for `l`, with `silu_mul` at the shared width unless
+/// `silu_generated` (another path already generates it).
+pub fn moe_layer_prefill_source(l: &crate::plan::MoeLayerPrefillPlan, bm: u32, silu_generated: bool) -> String {
+    let mut src: String = moe_layer_gemms(l).iter().map(|(t, out)| gemm_source(t, *out)).collect();
+    src += &fill(MOE_LAYER_PREFILL, &[("E", l.experts.to_string()), ("TOPK", l.topk.to_string()), ("H", l.hidden.to_string()),
+        ("BM", bm.to_string()), ("BLOCK", l.route_block.to_string()), ("RENORM", l.norm_topk_prob.to_string())]);
+    if !silu_generated {
+        src += &fill(SILU_MUL, &[("INTER", l.shared_inter.to_string())]);
+    }
+    src
+}
+
+/// The MoE-layer prefill kernels' manifest entries, in [`MOE_LAYER_PREFILL_KERNELS`] order (less
+/// `silu_mul` when `silu_generated`). Grids are for the planned T; a shorter chunk launches fewer
+/// blocks.
+pub fn moe_layer_prefill_entries(l: &crate::plan::MoeLayerPrefillPlan, sm_count: u32, silu_generated: bool) -> Vec<KernelEntry> {
+    let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
+        entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
+    };
+    let gemm = |t: &crate::plan::GemmTile| e(&format!("gemm_{}", t.linear), [t.m.div_ceil(t.bm) * t.n.div_ceil(t.bn), 1, 1], t.warps * 32, t.smem_bytes, &["A", "W", "C", "M"]);
+    let (warps, ethreads) = (l.tokens.div_ceil(8), l.experts.div_ceil(32) * 32);
+    let mut v = vec![
+        gemm(&l.router),
+        e("moe_prefill_topk", [warps, 1, 1], 256, 0, MOE_PREFILL_TOPK_ARGS),
+        e("moe_route_count", [l.route_blocks, 1, 1], 256, 0, MOE_ROUTE_COUNT_ARGS),
+        e("moe_route_scan", [1, 1, 1], ethreads, 0, MOE_ROUTE_SCAN_ARGS),
+        e("moe_route_scatter", [l.route_blocks, 1, 1], ethreads, 0, MOE_ROUTE_SCATTER_ARGS),
+        e("mx8_to_bf16", [8 * sm_count, 1, 1], 256, 0, MX8_TO_BF16_ARGS),
+        gemm(&l.shared_gate_up),
+    ];
+    if !silu_generated {
+        v.push(e("silu_mul", [(l.shared_inter / 8).div_ceil(256), l.tokens, 1], 256, 0, &["gate_up", "out"]));
+    }
+    v.push(gemm(&l.shared_down));
+    v.push(e("moe_prefill_shared_combine", [warps, 1, 1], 256, 0, MOE_PREFILL_SHARED_COMBINE_ARGS));
+    v
 }

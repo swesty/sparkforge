@@ -509,13 +509,16 @@ pub fn facets(entry: &str) -> Option<Facets> {
         // The grouped NVFP4 prefill experts, and the activation quantizer that reads the checkpoint's
         // per-expert input scale (it exists only because of the quantization).
         "gemm_moe_gate_up_fp4" | "gemm_moe_down_fp4" | "gemm_moe_down_fp4_ordered" | "quant_fp4_rows" => Weights::Matrix,
+        // The MoE layer at prefill: the router and shared-expert GEMMs, the shared expert's BF16
+        // copy (it reads the MXFP8 matrices), and the shared combine (it reads the gate's weight row).
+        "gemm_moe_router" | "gemm_moe_shared_gate_up" | "gemm_moe_shared_down" | "mx8_to_bf16" | "moe_prefill_shared_combine" => Weights::Matrix,
         "embed_gather" | "ple_ngram_gather" => Weights::Table,
         "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "gdn_recurrence" | "gdn_gated_norm" => Weights::Vector,
         "gdn_conv1d" | "ple_conv_norm_apply" => Weights::Filter,
         "rope_kv_append" | "attn_decode_split" | "attn_decode_combine" | "attn_prefill" | "v_nonfinite" | "qsa_index_select"
         | "qsa_sparse_attention" | "residual_add" | "silu_mul" | "argmax_advance"
         | "sample_temperature_partials" | "sample_temperature_advance" | "moe_route_topk" | "moe_combine"
-        | "moe_prefill_combine" => Weights::None,
+        | "moe_prefill_combine" | "moe_prefill_topk" | "moe_route_count" | "moe_route_scan" | "moe_route_scatter" => Weights::None,
         _ => return None,
     };
     Some(Facets {

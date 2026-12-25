@@ -666,14 +666,14 @@ const VECTOR_WEIGHT_ARGS: [&str; 12] =
 const FILTER_WEIGHT_ARGS: [&str; 2] = ["filter", "conv_w"];
 const MATRIX_WEIGHT_ARGS: [&str; 17] = ["W", "SF", "gscale", "S", "W_down", "W_inject", "W_up", "Wd", "Wgu", "Ws", "Ss", "g", "table", "rows", "global_scale",
     "ws2", "input_scale"];
-const NO_WEIGHT_ARGS: [&str; 76] = [
+const NO_WEIGHT_ARGS: [&str; 79] = [
     "A", "C", "M", "v", "partials", "n", "flag", "gate_up", "seed", "rng_offset", "x", "y", "out", "logits", "token",
     "pos", "history", "wide", "part_ml", "part_acc", "q", "k_cache", "v_cache", "pos_p", "scale", "qkv", "start",
     "scale_log2", "v_bad", "experts", "partial", "count", "in", "state_in", "state_out", "conv_in", "conv_out",
     "state", "block_output", "injection", "normalized", "down", "ids", "weights", "act", "sg", "counter", "block",
     "key", "value", "position", "embedding", "idx_qk", "raw_ring", "comp", "q_out", "scores", "selected", "projection",
     "keys", "values", "h", "d", "eps", "temperature", "sample_start", "row_token", "row_weight", "tiles", "tile_count", "inter",
-    "group", "tokens", "slot_row", "acc", "down_rows",
+    "group", "tokens", "slot_row", "acc", "down_rows", "counts", "shared_out", "k",
 ];
 
 #[test]
