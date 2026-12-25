@@ -169,6 +169,8 @@ fn with_indexer(kernels: &[&'static str]) -> Vec<&'static str> {
 /// routed experts and a planned prefill tile gets after everything else.
 fn with_grouped_prefill(mut kernels: Vec<&'static str>) -> Vec<&'static str> {
     kernels.extend(["quant_fp4_rows", "gemm_moe_gate_up_fp4", "gemm_moe_down_fp4", "gemm_moe_down_fp4_ordered", "moe_prefill_combine"]);
+    // The MoE layer at prefill around them (add-moe-prefill-layer).
+    kernels.extend(codegen::MOE_LAYER_PREFILL_KERNELS);
     kernels
 }
 
@@ -194,9 +196,10 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     let g = codegen::generate(&p);
     // One manifest entry per op class, except that `router` and `moe_route_topk` are `moe_router`,
     // `moe_mixed_gate_up` and `moe_mixed_down`, the QSA indexer op is two kernels, three entries implement sampling,
-    // and the grouped NVFP4 prefill adds five.
-    assert_eq!(g.kernels.len(), p.ops.len() + 10);
-    assert_eq!(generated(&g), (with_grouped_prefill(with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true)), 33));
+    // the grouped NVFP4 prefill adds five, and the MoE layer at prefill its own.
+    let layer = codegen::MOE_LAYER_PREFILL_KERNELS.len();
+    assert_eq!(g.kernels.len(), p.ops.len() + 10 + layer);
+    assert_eq!(generated(&g), (with_grouped_prefill(with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true)), 33 + layer));
     let router = g.kernels.iter().find(|k| k.entry == "moe_router").unwrap();
     assert_eq!((router.grid, router.block, router.dyn_smem), ([64, 1, 1], 256, 5120));
     // F9: 10 splits x 10 slots x 10 (gate, up) tile pairs = 125 routed CTAs, then 641 shared warps
@@ -649,7 +652,8 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     // No GDN projections; the 36 former GDN layers' attention projections have no map entry (BF16,
     // the most common format, keeps the plain name), so the 12 MXFP8 ones carry a format suffix.
     assert_eq!(generated(&g), (with_grouped_prefill(with_decode_runtime(with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
-        "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), true, true)), 30));
+        "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), true, true)),
+        30 + codegen::MOE_LAYER_PREFILL_KERNELS.len()));
     let mut v = raw();
     v["text_config"].as_object_mut().unwrap().remove("layer_types");
     assert!(format!("{:#}", spec_of(&v).unwrap_err()).contains("missing layer_types"));

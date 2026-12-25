@@ -222,6 +222,23 @@ pub struct GemmTile {
 /// rows land in 8 distinct 4-bank groups at both 32- and 64-wide K tiles.
 pub const GEMM_ROW_PAD: u32 = 8;
 
+impl GemmTile {
+    /// Threads per CTA as the generated kernel computes them, (BM / 64) x (BN / WN) warps: from the
+    /// fields its source pins, not the stored `warps` a modified plan could change
+    /// (codex-review fp:e920ba112dff).
+    pub fn threads(&self) -> u32 {
+        self.bm / 64 * (self.bn / self.warp_n.max(1)) * 32
+    }
+    /// Dynamic shared memory the generated kernel stages: STAGES x (BM + BN) rows of BK + pad BF16.
+    pub fn smem(&self) -> u32 {
+        self.stages * (self.bm + self.bn) * (self.bk + GEMM_ROW_PAD) * 2
+    }
+    /// CTAs for `rows` activation rows: the M tiles times the N tiles.
+    pub fn grid(&self, rows: u32) -> u32 {
+        rows.div_ceil(self.bm) * (self.n / self.bn.max(1))
+    }
+}
+
 /// Plan notes for the dense attention features `model-config` flags rather than rejects. The gap
 /// report (`crate::gaps`) lists them with the same words.
 pub const QK_NORM_NOTE: &str = "q/k per-head RMSNorm (q_norm/k_norm) is not generated yet: decode output is wrong for this model until it is";
@@ -624,6 +641,143 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
     })
 }
 
+/// Tokens per routing block (kernel-planning "The MoE-layer prefill plan routes in blocks of 32
+/// tokens"): `moe_route_count` and `moe_route_scatter` run one CTA per block, and the scan keeps
+/// one count per block and expert.
+pub const MOE_ROUTE_BLOCK: u32 = 32;
+
+/// The whole MoE layer at prefill around the grouped routed experts (OpenSpec change
+/// `add-moe-prefill-layer`): the router GEMM (f32 logits), the top-k, the route table built on the
+/// device, and the shared expert on its BF16 copy. Its three GEMM tiles come from the BF16 prefill
+/// GEMM's tile search at M = T and live only here, never in `Plan::gemm` (design.md D7).
+#[derive(Debug, Clone, Serialize)]
+pub struct MoeLayerPrefillPlan {
+    /// Most tokens one layer call takes: the grouped plan's T.
+    pub tokens: u32,
+    pub experts: u32,
+    pub topk: u32,
+    pub hidden: u32,
+    /// The shared expert's width: gate·up is 2 x this by hidden, down hidden by this.
+    pub shared_inter: u32,
+    /// The top-k weights are renormalized over the selection (else over all experts).
+    pub norm_topk_prob: bool,
+    /// `gemm_moe_router`: N = experts, K = hidden, f32 output.
+    pub router: GemmTile,
+    /// `gemm_moe_shared_gate_up`: N = 2 x shared width, K = hidden.
+    pub shared_gate_up: GemmTile,
+    /// `gemm_moe_shared_down`: N = hidden, K = shared width.
+    pub shared_down: GemmTile,
+    /// Tokens per routing block ([`MOE_ROUTE_BLOCK`]) and the blocks of T: ceil(T / block).
+    pub route_block: u32,
+    pub route_blocks: u32,
+    /// The grouped plan's M-tile bound, which the route table's tile list is sized for.
+    pub max_tiles: u32,
+    pub scratch: MoeLayerScratch,
+}
+
+/// Bytes of each scratch buffer of a MoE-layer prefill call for the plan's T (kernel-planning
+/// "The MoE-layer prefill plan sizes the layer's scratch"). The grouped stage's own scratch (the
+/// quantized rows, the intermediate and the ordered rows) is `moe_prefill::needs`'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MoeLayerScratch {
+    /// F32 `[T][E]`.
+    pub logits: u64,
+    /// I32 and f32 `[T][k]`: the top-k's output.
+    pub ids: u64,
+    pub weights: u64,
+    /// U32 `[blocks][E]`: the per-block expert counts, turned into block offsets by the scan.
+    pub counts: u64,
+    /// The route table: u32 row tokens, f32 row weights and u32 slot rows (`[T k]` each), four u32
+    /// per M-tile for the bound, and the u32 tile count.
+    pub row_token: u64,
+    pub row_weight: u64,
+    pub slot_row: u64,
+    pub tiles: u64,
+    pub tile_count: u64,
+    /// BF16 `[T][2 x shared width]`, `[T][shared width]` and `[T][H]`.
+    pub shared_gate_up: u64,
+    pub shared_act: u64,
+    pub shared_out: u64,
+}
+
+impl MoeLayerScratch {
+    /// The scratch for `tokens` tokens of `e` experts (k each) at hidden `h`, shared width `si`,
+    /// with `max_tiles` M-tile entries and `blocks` routing blocks.
+    pub fn for_tokens(tokens: u32, experts: u32, k: u32, h: u32, si: u32, max_tiles: u64, blocks: u32) -> Self {
+        let (t, e, k, h, si) = (u64::from(tokens), u64::from(experts), u64::from(k), u64::from(h), u64::from(si));
+        MoeLayerScratch {
+            logits: t * e * 4, ids: t * k * 4, weights: t * k * 4, counts: u64::from(blocks) * e * 4,
+            row_token: t * k * 4, row_weight: t * k * 4, slot_row: t * k * 4, tiles: max_tiles * 16, tile_count: 4,
+            shared_gate_up: t * 2 * si * 2, shared_act: t * si * 2, shared_out: t * h * 2,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.logits + self.ids + self.weights + self.counts + self.row_token + self.row_weight + self.slot_row + self.tiles + self.tile_count
+            + self.shared_gate_up + self.shared_act + self.shared_out
+    }
+}
+
+/// The MoE-layer prefill plan of a model with the grouped plan `g`, or None with a note in `notes`
+/// naming what is missing: a router, shared-expert gate or shared expert in a format the layer
+/// does not run (BF16 router, BF16 one-row gate, MXFP8 shared gate·up and down), or a GEMM shape no
+/// tile fits. A model without a grouped plan gets neither.
+pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefillPlan>, t: &Target, notes: &mut Vec<String>) -> Option<MoeLayerPrefillPlan> {
+    let (e, g) = (m.moe.as_ref()?, g?);
+    // A class with layers in another format is split into `<name>_<format>` linears.
+    let class = |prefix: &str| ls.iter().filter(|l| l.name == prefix || l.name.starts_with(&format!("{prefix}_"))).collect::<Vec<_>>();
+    let want = |what: &str, prefix: &str, f: WeightFormat, n: Option<u32>| -> Option<String> {
+        let c = class(prefix);
+        match c.iter().find(|l| l.format != f) {
+            _ if c.is_empty() => Some(format!("no {what}")),
+            Some(l) => Some(format!("the {what} ({}) is stored as {}, not {}", l.name, format_slug(l.format).to_uppercase(), format_slug(f).to_uppercase())),
+            None => n.filter(|&n| c.iter().any(|l| l.n != n)).map(|n| format!("the {what} is not {n} row(s)")),
+        }
+    };
+    let mut missing: Vec<String> = [
+        want("router", "router", WeightFormat::Bf16, Some(e.num_experts)),
+        want("shared-expert gate", "shared_expert_gate", WeightFormat::Bf16, Some(1)),
+    ].into_iter().flatten().collect();
+    if e.shared_intermediate == 0 {
+        missing.push("no shared expert".into());
+    } else if class("shared_gate_up").is_empty() {
+        missing.push("the shared expert's gate_proj and up_proj differ in format in some layers".into());
+    } else {
+        missing.extend(want("shared gate·up", "shared_gate_up", WeightFormat::Mxfp8, None));
+        missing.extend(want("shared down", "shared_down", WeightFormat::Mxfp8, None));
+    }
+    // The shared expert's silu_mul runs one token per grid row, and the route scan one expert per
+    // thread of one block (codex-review fp:d2f0092d5750).
+    if g.tokens > CUDA_MAX_GRID_Y {
+        missing.push(format!("a {}-token chunk is over CUDA's grid height of {CUDA_MAX_GRID_Y}, one token per row of the shared silu_mul", g.tokens));
+    }
+    if e.num_experts.div_ceil(32) * 32 > 1024 {
+        missing.push(format!("{} experts are over the route scan's one block of 1,024 threads", e.num_experts));
+    }
+    if !missing.is_empty() {
+        notes.push(format!("no MoE-layer prefill plan (router, top-k, device route table, BF16 shared expert): {}", missing.join("; ")));
+        return None;
+    }
+    let (h, si) = (m.hidden, e.shared_intermediate);
+    let shape = |name: &str, n: u32, k: u32| Linear { name: name.into(), n, k, copies: 1, active: 1, format: WeightFormat::Bf16, per_token: m.layers };
+    let mut tile = |l: Linear| {
+        let tile = plan_gemm(&l, g.tokens, t);
+        if tile.is_none() {
+            notes.push(format!("no MoE-layer prefill plan: gemm_{} ({} x {}) has no legal BF16 prefill GEMM tile on {}", l.name, l.n, l.k, t.name));
+        }
+        tile
+    };
+    let router = tile(shape("moe_router", e.num_experts, h))?;
+    let shared_gate_up = tile(shape("moe_shared_gate_up", 2 * si, h))?;
+    let shared_down = tile(shape("moe_shared_down", h, si))?;
+    let route_blocks = g.tokens.div_ceil(MOE_ROUTE_BLOCK);
+    Some(MoeLayerPrefillPlan {
+        tokens: g.tokens, experts: e.num_experts, topk: e.experts_per_tok, hidden: h, shared_inter: si, norm_topk_prob: e.norm_topk_prob,
+        router, shared_gate_up, shared_down, route_block: MOE_ROUTE_BLOCK, route_blocks, max_tiles: g.max_tiles,
+        scratch: MoeLayerScratch::for_tokens(g.tokens, e.num_experts, e.experts_per_tok, h, si, u64::from(g.max_tiles), route_blocks),
+    })
+}
+
 /// Static shared memory of `moe_combine`: one f32 per warp of its 256 threads.
 pub const MOE_COMBINE_SMEM: u32 = 256 / 32 * 4;
 
@@ -838,6 +992,9 @@ pub struct Plan {
     /// Grouped W4A4 prefill of the routed experts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moe_prefill: Option<MoePrefillPlan>,
+    /// The whole MoE layer at prefill around the grouped routed experts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_layer_prefill: Option<MoeLayerPrefillPlan>,
     pub norm: NormPlan,
     pub budget: Budget,
     /// Every distinct decode op of a hybrid plan, with shapes and bytes per token.
@@ -2021,6 +2178,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let moe_mixed_widths: Vec<MoeMixedWidth> = moe_layer.as_ref().filter(|l| l.path == MoePath::MixedFused)
         .map(|l| moe_router_widths.iter().filter_map(|w| plan_moe_mixed_width(l, w, t, &mut notes)).collect()).unwrap_or_default();
     let moe_prefill = plan_moe_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
+    let moe_layer_prefill = plan_moe_prefill_layer(m, &ls, moe_prefill.as_ref(), t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
     if gdn.is_some() {
         // The conv1d runs in the epilogue of the fused input projection, and the gated RMSNorm at
@@ -2102,6 +2260,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         moe_router,
         moe_layer,
         moe_prefill,
+        moe_layer_prefill,
         norm: plan_norm(m.hidden, t),
         budget: Budget {
             weight_gib: weight_bytes / (1u64 << 30) as f64,
