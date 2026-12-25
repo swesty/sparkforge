@@ -56,7 +56,7 @@ fn flash_next_grouped_prefill_kernels_load_through_the_engine_without_spilling()
     use sparkforge::{codegen, config::ModelSpec, plan, runtime::Engine, target::GB10};
     let spec = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
     for (tokens, bm) in [(2048, 64), (16_384, 128)] {
-        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096 });
+        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096, verify_rows: vec![] });
         assert_eq!(p.moe_prefill.as_ref().unwrap().bm, bm);
         let g = codegen::generate(&p);
         let e = Engine::load(&g, "/usr/local/cuda/include").unwrap_or_else(|err| panic!("{tokens} tokens: {err:#}"));

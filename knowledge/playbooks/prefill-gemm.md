@@ -7,10 +7,10 @@ Author: swesty
 # Playbook: prefill GEMMs (NVFP4 W4A4 and MXFP8, M of 1,024 and up)
 
 Last checked: 2026-12-24 (sparkforge `0aec3f1`, the grouped kernels profiled on spark-5 in SHA-1314; the BF16 GEMM at
-M = 16,384 measured in SHA-777, run probes:runs/2026-12-24-SHA-777-moe-prefill-layer; published work
-searched for 2025-01-01 to 2026-12-20 in the SHA-759 planning check and to 2026-12-24 in SHA-1314's; FlashInfer 0.7.7 measured on spark-5 in SHA-1261,
-added in SHA-1267). Labels and source names are
-defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
+M = 16,384 measured in SHA-777, run probes:runs/2026-12-24-SHA-777-moe-prefill-layer; published work searched for
+2025-01-01 to 2026-12-20 in the SHA-759 planning check and to 2026-12-24 in SHA-1314's; FlashInfer 0.7.7 measured on
+spark-5 in SHA-1261, added in SHA-1267; the Narrow Kernels post and the papers it cites, read 2026-12-24 in SHA-1318).
+Labels and source names are defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** the projections of Flash Next at prompt-chunk sizes: `y = x Wᵀ` with M tokens, FP4 (NVFP4, block 16) or
 FP8 (MXFP8, block 32) weights and activations. SHA-759 is the NVFP4 W4A4 GEMM, built as Flash Next's grouped routed-expert kernels; SHA-777 wraps them in a checked
@@ -302,6 +302,8 @@ MoE GEMMs. Every row is published, not yet tried on GB10; numbers are the author
 | Persistent grouped GEMM: one launch schedules all experts' dynamic M (shared N and K, M from `seqlens`), 128 × 128 × 128 tile, 3-stage TMA pipeline, 384-thread producer/consumer warp specialization; split-K dispatch for M = 128 and 256 | xinyang-zhou/sm120_nvfp4_ops, MIT, README dated 2026-09-27 | RTX 5090, dense: 1,208 TFLOPS at 512 × 4,096 × 8,192, 105.5% of cuBLASLt; split-K 2.01× at M = 128. No grouped numbers; the README calls its numbers not yet traceable | The persistent dynamic-M scheduler. The tile was sized for a 5090; re-derive for 48 SMs |
 | Dense NVFP4 GEMM tuned step by step: 128 × 128 × 128 tile, 8 MMA warps + 1 TMA warp with `setmaxnreg`, 4 stages (2 at 192 × 128), threadblock swizzle, static persistent scheduler | Colfax Research, "Optimizing an NVFP4 Blockscaled GEMM on RTX PRO 6000 Blackwell GPU (SM120)", 2026-08-09; no license stated (ideas only) | RTX PRO 6000: 1,666 TFLOPS, 83% of its clock-adjusted peak at 16K³; swizzling was the largest step (+387 TFLOPS at 32K) | Tile and warp layout for the dense shapes, and how much the tile order is worth at 48 SMs |
 | Fused small-row NVFP4 MoE (1–16 routed tokens: quantize, FC1, SiLU·mul with group-16 requantization, grouped FC2, finalize) in one cooperative JIT launch on `mma.sync kind::mxf4nvf4` | SGLang PR #36787 (Qwen3.8 Flash Next on sm120), Apache-2.0, opened 2026-08-28, still open | RTX PRO 6000, Flash Next layer 0: 1 token 72.1 → 45.1 µs, 16 tokens 216.1 → 195.1 µs against FlashInfer CUTLASS. The kernel refuses sm_121 and falls back to CUTLASS; above 16 tokens prefill stays on CUTLASS | Decode and MTP verify, not prefill ([gemv-m2-5.md](gemv-m2-5.md)); listed because it is Flash Next on SM12x |
+| Projection with its followers in the epilogue: one launch does the q, k, v GEMM, RMSNorm and RoPE on q and k, and the FP8 cast, reading three separate weight matrices. At low K, where the epilogue outlasts the multiplies, it prefetches the RoPE table during the K loop | [Narrow Kernels](https://bfl.ai/research/narrow-kernels), Black Forest Labs, 2026-12-23, read 2026-12-24; a blog post, ideas only | B200, 9,272 rows, one call under Nsight Compute: PyTorch eager 41 launches, 18.99 GB of DRAM traffic, tensor pipe active 21%; torch.compile 5 launches, 3.18 GB, 64%; fused 1 launch, 3.27 GB, 91%. So against a compiled baseline the gain there was a busier tensor pipe, not less traffic. RoPE prefetch: up to 25% off the kernel time at low K | Whether `qsa_in_proj` should do q/k norm, RoPE and the FP8 K/V cast itself at prefill; see open questions. The post's reason does not carry over as written: its epilogue hides under asynchronous multiplies, and `mma.sync` has no such overlap within a warp |
+| One GEMM along K₁ + K₂: two products with the same output shape add into one FP32 accumulator and are rounded once. Between the two K ranges only the `mma` instruction and the pointers change, so the formats can differ (FP8 or NVFP4 base, BF16 second term) | [Narrow Kernels](https://bfl.ai/research/narrow-kernels), Black Forest Labs, 2026-12-23, read 2026-12-24; a blog post, ideas only. It credits FlashInfer for the technique | B200: a rank-r LoRA term costs 5.0% over the plain FP8 GEMM where arithmetic predicts 4.2% | Any pair of projections whose outputs are summed row for row. In a prefill MoE layer the routed rows are sorted by expert and the shared expert's are in token order, so those two do not line up (unverified inference from the grouped layout above) |
 | CUTLASS grouped block-scaled FP4 GEMM on SM120 | FlashInfer issue #2723, closed 2026-03-14 by FlashInfer PR #2725 | With CUTLASS 4.2.1 and 4.4.1, every native FP4 MoE backend gave garbage or crashed on SM120 while dense FP4 GEMM worked; the reporter tied it to `compute_120a` versus `compute_120f` | Not a design. A reason to check any CUTLASS-derived grouped FP4 bar for correctness on GB10 before quoting its time |
 | Grouped W4A4 GEMM sized so that two blocks fit on an SM: 256 threads, BM 64 or 128, 2 `cp.async` stages, `__launch_bounds__(256, 2)`. Optionally one block runs several N tiles in a row through one pipeline, so a short-K `down` pays its prologue once | HawkBearPig/dgpp PR #50 (`src/kernels/moe_w4a4.cu`), Apache-2.0, merged 2026-09-25, read 2026-12-24 | GB10, the authors' own: 8,192 tokens × top 10 over 256 experts, gate/up 3.27 ms W4A4 against 5.28 ms W4A16; time to first token 5.4–6.3% lower on two GB10s with Flash Next | v6 above tests the two-block half here. The N-tile chaining is untried: v6's `down` still spends 29% of its samples in the prologue |
 | 128-token blocks for short dense NVFP4 chunks on sm_121 | jesdga95/basalt PR #4117, MIT, opened 2026-12-22, still open | see the PR; no number copied | Tile height for short chunks, not 16K |
@@ -336,10 +338,28 @@ are starting points to re-derive.
   `m16n8k32` instructions the peaks use, the 70% is reachable with `mma.sync` and the design question is the tile.
 - **Is the `down` shape (K = 640) limited by DRAM or by the kernel?** It is at 33–51% of peak, the lowest of the four.
   Decision experiment (SHA-759, SHA-776): under Nsight Compute on spark-5, as root, capture FlashInfer's `down` kernel at
-  M = 4,096 in each format and read `dram__bytes_read.sum`, `dram__bytes_write.sum`, `gpu__time_duration.sum` and the
+  M = 4,096 in each format and read `lts__d_sectors_fill_sysmem.sum` and
+  `lts__t_sectors_aperture_sysmem_op_write.sum` (each × 32 B: DRAM bytes read and written),
+  `gpu__time_duration.sum` and the
   tensor-pipe utilisation for the same launch, and write the numbers on this page. The ticket then decides whether the
   60% target applies to this shape. Until then, report a sparkforge `down` result as two numbers: its ratio to a FlashInfer
   run in the same session and its percent of peak.
+- **Should `qsa_in_proj` run q/k norm, RoPE and the FP8 K/V cast in its epilogue at prefill?** As a separate kernel,
+  that step reads q, k and v in BF16 (7,168 of the 13,952 output columns) and writes q in BF16 and K/V in FP8. At
+  M = 4,096 that is 59 MB read and 55 MB written, about 0.43 ms at 262.6 GB/s if none of it stays in L2, against a
+  1.18 ms MXFP8 compute floor for the GEMM (unverified arithmetic; at decode the same step is
+  `qsa_qk_norm_rope_kv_append`). Fusing it needs a head's 256 columns in one CTA for the norm, and `mma.sync` gives no
+  free time to hide it in, so the saving is the traffic less the epilogue's instructions. The post's own compiled
+  baseline moved no more DRAM bytes than its fused kernel, so the traffic saving may not appear if L2 holds the
+  intermediates; at M = 4,096 they are 59 MB against GB10's 24 MiB. Decision experiment (SHA-776): build the GEMM plain, then with the epilogue, and time plain + separate kernel against fused at
+  M = 1,024 and 4,096 in one session, reading DRAM bytes for each under Nsight Compute. Compare the outputs
+  first: the fused kernel skips the BF16 rounding between the GEMM and the norm, so its q, K and V need not match the
+  separate kernel's bits. Both must be within `verify`'s tolerance of the f64 reference, with the fused error no larger
+  than the separate one's. Then fuse if the separate pair is slower by more than the session's noise.
+- **Does an FP8 `mma.sync` GEMM lose accuracy as K grows?** The post found two FP8 routes on Hopper whose error
+  against an FP64 reference grew with K, and fixed them by promoting the accumulators at a cost of 5% of kernel time
+  (published, 2026-12-23, H200; not yet tried on GB10, where the instruction differs). Decision experiment (SHA-776):
+  compare `verify`'s error at K = 640, 2,560 and 6,144 with every other setting fixed.
 - **Does the bar change with clocks locked or with the activation quantisation counted?** Neither was measured. Decision
   experiment: repeat the FlashInfer `qkvz` and `out` cells at M = 4,096 with clocks locked and with the activation
   quantiser inside the timed region, in one session.

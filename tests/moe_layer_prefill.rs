@@ -13,7 +13,7 @@ fn raw() -> Value {
 }
 
 fn plan_at(v: &Value, tokens: u32, t: &Target) -> plan::Plan {
-    plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), t, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096 })
+    plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), t, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096, verify_rows: vec![] })
 }
 
 fn layer_plan(tokens: u32) -> MoeLayerPrefillPlan {
@@ -140,7 +140,7 @@ fn the_dense_models_source_and_cache_key_are_unchanged() {
     // is pinned here at its value before the GEMM template gained an output type.
     for (config, key) in [("configs/llama-3.1-8b.json", "372eee9e207d8b39"), ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be")] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
-        let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+        let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
         assert!(p.moe_layer_prefill.is_none(), "{config}");
         let g = codegen::generate(&p);
         assert_eq!(g.cache_key, key, "{config}");

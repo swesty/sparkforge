@@ -1,0 +1,586 @@
+//! Verify widths (`PlanOpts::verify_rows`, `--verify-rows`): the option's normalization and range,
+//! a plan without it unchanged, and the BF16 and MXFP8 width variants it plans and generates.
+use sha2::Digest;
+use sparkforge::config::ModelSpec;
+use sparkforge::plan::{self, Plan, PlanOpts};
+use sparkforge::{codegen, target::GB10};
+
+const CONFIGS: [&str; 4] = [
+    "configs/inkling-2-mini.json",
+    "configs/llama-3.1-8b.json",
+    "configs/qwen3-30b-a3b.json",
+    "configs/qwen3.8-flash-next-nvfp4.json",
+];
+
+fn spec(config: &str) -> ModelSpec {
+    ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap()
+}
+
+fn widths(config: &str, rows: &[u32]) -> anyhow::Result<Plan> {
+    plan::build_stored(&spec(config), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: rows.to_vec() }, plan::Bf16Storage::Checkpoint)
+}
+
+/// The width M of a width-variant entry `<kernel>_m<M>`, or `None` for any other entry.
+fn width_of(entry: &str) -> Option<u32> {
+    let (_, m) = entry.rsplit_once("_m")?;
+    m.parse().ok()
+}
+
+const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
+
+#[test]
+fn widths_are_sorted_and_deduplicated() {
+    assert_eq!(plan::verify_widths(&[8, 5, 5, 4]).unwrap(), vec![4, 5, 8]);
+    assert_eq!(widths(FLASH_NEXT, &[8, 5, 5, 4]).unwrap().verify_rows, vec![4, 5, 8]);
+}
+
+#[test]
+fn a_width_outside_2_to_8_is_refused_by_name() {
+    for bad in [0u32, 1, 9] {
+        let e = widths(FLASH_NEXT, &[4, bad]).unwrap_err().to_string();
+        assert!(e.contains(&format!("verify width {bad} ")) && e.contains("2..8"), "{e}");
+    }
+}
+
+/// With no widths, every config's plan.json and generated source are main's from before the option
+/// (`0aec3f1`, `sparkforge plan <config> --json --ctx 4096 --bf16-storage checkpoint` and
+/// `sparkforge emit <config> --ctx 4096 --bf16-storage checkpoint`), plus the MoE-layer prefill plan
+/// merged after it (SHA-777: Flash Next's `moe_layer_prefill` and its layer kernels, Inkling's note
+/// that it gets none; the other two are unchanged): the first 16 hex digits of plan.json's SHA-256
+/// and the cache key.
+#[test]
+fn no_widths_plans_and_generates_what_main_did() {
+    for (config, key, plan_digest) in [
+        ("configs/inkling-2-mini.json", "4fe005256e36f0bc", "7fcc65e32de7cc71"),
+        ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
+        ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "effcc313be0a05c0", "eb36d58ed25e6e9c"),
+    ] {
+        let p = widths(config, &[]).unwrap();
+        let text = serde_json::to_string_pretty(&p).unwrap();
+        assert!(!text.contains("verify_rows") && !text.contains("gemv_widths") && !text.contains("\"rows\""), "{config}: the plan names no width");
+        let digest: String = sha2::Sha256::digest(text.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+        assert_eq!(digest, plan_digest, "{config}: plan.json");
+        let g = codegen::generate(&p);
+        assert_eq!(g.cache_key, key, "{config}: generated source");
+        assert!(!g.kernels.iter().any(|k| width_of(&k.entry).is_some()), "{config}: no width entry");
+    }
+}
+
+#[test]
+fn every_config_plans_and_generates_at_every_width() {
+    for config in CONFIGS {
+        let p = widths(config, &[2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let g = codegen::generate(&p);
+        let mut seen = 0;
+        for k in g.kernels.iter().filter(|k| k.status == "generated") {
+            let Some(m) = width_of(&k.entry) else { continue };
+            seen += 1;
+            let src = codegen::kernel_body(&g.files[0].1, &k.entry);
+            assert!(src.is_some(), "{config}: {} has no source", k.entry);
+            // The two F9 kernels of a width share one namespace.
+            let name = if k.entry.starts_with("moe_mixed_") { format!("moe_mixed_m{m}") } else { k.entry.clone() };
+            let ns = g.files[0].1.split(&format!("namespace {name}_ns {{\n")).nth(1).unwrap_or_else(|| panic!("{config}: {} has no namespace", k.entry));
+            let consts = ns.split('}').next().unwrap();
+            assert!(consts.contains(&format!(", M = {m};")) || consts.contains(&format!(", M = {m},")), "{config}: {}", k.entry);
+            assert!((2..=8).contains(&m), "{}", k.entry);
+        }
+        assert!(seen > 0, "{config}: no width variant generated");
+    }
+}
+
+fn variant<'a>(p: &'a Plan, linear: &str, rows: u32) -> &'a plan::GemvPlan {
+    p.gemv_widths.iter().find(|g| g.linear == linear && g.rows == rows).unwrap_or_else(|| panic!("{linear} at width {rows}"))
+}
+
+fn one<'a>(p: &'a Plan, linear: &str) -> &'a plan::GemvPlan {
+    p.gemv.iter().find(|g| g.linear == linear).unwrap()
+}
+
+#[test]
+fn flash_next_lm_head_at_width_8_takes_2_rows_per_warp() {
+    let p = widths(FLASH_NEXT, &[4, 5, 8]).unwrap();
+    assert_eq!(one(&p, "lm_head").rows_per_warp, 4);
+    // The first of 4, 2, 1 with rows per warp x M <= 16 that keeps 4 blocks per SM.
+    assert_eq!([4, 5, 8].map(|m| variant(&p, "lm_head", m).rows_per_warp), [4, 2, 2]);
+    assert_eq!(variant(&p, "lm_head", 8).grid, 248_320 / (8 * 2));
+    // MXFP8 keeps one row per warp.
+    assert!([4, 5, 8].iter().all(|&m| variant(&p, "gdn_in_proj", m).rows_per_warp == 1));
+}
+
+#[test]
+fn a_width_variant_reads_its_m1_bytes_and_stages_m_rows() {
+    let p = widths(FLASH_NEXT, &[5, 8]).unwrap();
+    for w in &p.gemv_widths {
+        let g = one(&p, &w.linear);
+        assert_eq!((w.n, w.k, w.est_us, w.mxfp8), (g.n, g.k, g.est_us, g.mxfp8), "{} at {}", w.linear, w.rows);
+        // A GEMV stages M activation rows unless it reads them through L1 and L2; a
+        // HyperConnection kernel keeps its M = 1 launch, its per-token scratch static.
+        let smem = match (w.hc.is_some(), w.staging) {
+            (true, _) => g.smem_bytes,
+            (false, plan::Staging::Direct) => 0,
+            (false, _) => w.rows * w.k * 2,
+        };
+        assert_eq!((w.smem_bytes, w.grid, w.warps_per_block), (smem, if w.hc.is_some() { g.grid } else { w.grid }, w.warps_per_block), "{} at {}", w.linear, w.rows);
+    }
+    // gdn_out_proj at width 8 would stage 98,304 B, one CTA per SM; it reads x directly instead.
+    assert_eq!(plan::Staging::Whole.smem_bytes(variant(&p, "gdn_out_proj", 8)), 98_304);
+    assert_eq!((variant(&p, "gdn_out_proj", 8).staging, variant(&p, "gdn_out_proj", 8).smem_bytes), (plan::Staging::Direct, 0));
+    assert!(!p.notes.iter().any(|n| n.contains("_m8 stages")), "no shared-memory note: {:?}", p.notes);
+}
+
+/// The leak control stages x whole even for a variant planned to read it directly, and its module
+/// records that shared memory, which `verify` launches it with.
+#[test]
+fn the_leak_control_of_a_direct_variant_stages_x_with_its_own_shared_memory() {
+    let p = widths(FLASH_NEXT, &[4]).unwrap();
+    let w = variant(&p, "gdn_out_proj", 4);
+    assert_eq!((w.staging, w.smem_bytes), (plan::Staging::Direct, 0));
+    let leaky = codegen::leaky_width_module(&p, w, 3, 2);
+    assert_eq!(leaky.kernels[0].dyn_smem, 4 * 6144 * 2);
+    let body = codegen::kernel_body(&leaky.files[0].1, "gemv_gdn_out_proj_m4").unwrap();
+    assert!(body.contains("extern __shared__ uint4 xs[];") && body.contains("xs[2 * (K / 8)] = xs[3 * (K / 8)]"));
+}
+
+/// Design D4: an MXFP8 variant reads x through L1 and L2 where its staged rows would fit fewer
+/// than 3 CTAs per SM (102,400 B per SM, 1,024 B reserved a block); BF16 variants always stage.
+#[test]
+fn an_mxfp8_width_reads_x_directly_where_staging_fits_fewer_than_3_ctas() {
+    let p = widths(FLASH_NEXT, &[2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let direct = |linear: &str| -> Vec<u32> {
+        (2..=8).filter(|&m| variant(&p, linear, m).staging == plan::Staging::Direct).collect()
+    };
+    // K = 6,144: 2 x 12,288 B fits 4 CTAs, 3 x 12,288 B fits 2.
+    assert_eq!(direct("gdn_out_proj"), [3, 4, 5, 6, 7, 8]);
+    assert_eq!(direct("qsa_o_proj"), [3, 4, 5, 6, 7, 8]);
+    // K = 2,560: 6 x 5,120 B fits 3 CTAs, 7 x 5,120 B fits 2.
+    assert_eq!(direct("gdn_in_proj"), [7, 8]);
+    assert_eq!(direct("qsa_in_proj"), [7, 8]);
+    assert_eq!(direct("shared_gate_up"), [7, 8]);
+    // K = 640 always fits.
+    assert!(direct("shared_down").is_empty());
+    // BF16 variants stage whole at every width.
+    for linear in ["lm_head", "ple_key_proj", "ple_value_proj"] {
+        assert!(direct(linear).is_empty(), "{linear}");
+    }
+    let g = codegen::generate(&p);
+    let src = &g.files.iter().find(|f| f.0 == "model.cu").unwrap().1;
+    for (entry, direct) in [("gemv_gdn_out_proj_m5", true), ("gemv_gdn_in_proj_m8", true), ("gemv_gdn_in_proj_m6", false), ("gemv_lm_head_m8", false)] {
+        let body = codegen::kernel_body(src, entry).unwrap();
+        let k = g.kernels.iter().find(|k| k.entry == entry).unwrap();
+        assert_eq!((k.status, body.contains("__shared__"), k.dyn_smem == 0), ("generated", !direct, direct), "{entry}");
+    }
+    // The plan JSON names the staging only where it is not whole.
+    let text = serde_json::to_string(&p).unwrap();
+    assert_eq!(text.matches("\"staging\":\"direct\"").count(), 6 + 6 + 2 + 2 + 2);
+    assert!(!text.contains("\"staging\":\"whole\""));
+}
+
+#[test]
+fn flash_next_width_5_entries_are_generated_beside_their_m1_kernels() {
+    let p = widths(FLASH_NEXT, &[5]).unwrap();
+    let g = codegen::generate(&p);
+    let entry = |e: &str| g.kernels.iter().find(|k| k.entry == e).unwrap_or_else(|| panic!("{e} missing"));
+    for (m1, m5, args) in [
+        ("gemv_gdn_in_proj", "gemv_gdn_in_proj_m5", vec!["W", "S", "x", "y", "conv_w", "conv_in", "conv_out"]),
+        ("gemv_lm_head", "gemv_lm_head_m5", vec!["W", "x", "y"]),
+    ] {
+        let (a, b) = (entry(m1), entry(m5));
+        assert_eq!((a.status, b.status), ("generated", "generated"));
+        assert_eq!(b.args, args);
+        assert_eq!((b.block, b.dyn_smem), (a.block, 5 * a.dyn_smem), "{m5}");
+    }
+    let src = &g.files[0].1;
+    assert!(src.contains("namespace gemv_lm_head_m5_ns {\nconstexpr int N = 248320, K = 2560, WARPS = 8, RPW = 2, M = 5;"));
+    // The width variant of the fused GDN projection runs the conv token by token on its 10,240
+    // q, k and v channels and writes the state after each token as its own block (D7).
+    assert!(src.contains("namespace gemv_gdn_in_proj_m5_ns {\nconstexpr int QKV = 10240;\nconstexpr int N = 16480, K = 2560, WARPS = 8, M = 5;"));
+    let body = codegen::kernel_body(src, "gemv_gdn_in_proj_m5").unwrap();
+    assert!(body.contains("for (int m = 0; m < M; ++m)") && body.contains("conv_out + ((size_t)m * QKV + row) * 3"), "{body}");
+    assert!(body.contains("c0 = c1; c1 = c2; c2 = yv;"), "{body}");
+    // The spec's width-5 manifest: the three HyperConnection kernels, the router and both F9 kernels.
+    for e in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5", "gemv_hc_up_m5", "moe_router_m5", "moe_mixed_gate_up_m5", "moe_mixed_down_m5"] {
+        assert_eq!(entry(e).status, "generated", "{e}");
+    }
+}
+
+/// Widths add entries and change no M = 1 kernel (design D2a): for every config, every kernel of a
+/// plan without widths is in the plan with widths 4, 5 and 8, with the same status and the same
+/// body, and every added entry is a width variant.
+#[test]
+fn widths_leave_every_m1_kernel_unchanged() {
+    for config in CONFIGS {
+        let plain = codegen::generate(&widths(config, &[]).unwrap());
+        let wide = codegen::generate(&widths(config, &[4, 5, 8]).unwrap());
+        let (a, b) = (&plain.files[0].1, &wide.files[0].1);
+        for k in &plain.kernels {
+            let w = wide.kernels.iter().find(|w| w.entry == k.entry).unwrap_or_else(|| panic!("{config}: {} missing", k.entry));
+            assert_eq!((w.status, &w.args, w.grid, w.block, w.dyn_smem), (k.status, &k.args, k.grid, k.block, k.dyn_smem), "{config}: {}", k.entry);
+            assert_eq!(codegen::kernel_body(b, &k.entry), codegen::kernel_body(a, &k.entry), "{config}: {}", k.entry);
+        }
+        for w in wide.kernels.iter().filter(|w| !plain.kernels.iter().any(|k| k.entry == w.entry)) {
+            assert!(matches!(width_of(&w.entry), Some(4 | 5 | 8)), "{config}: {} is not a width variant", w.entry);
+        }
+    }
+}
+
+#[test]
+fn a_variant_over_the_shared_memory_limit_is_planned_with_a_note() {
+    // Llama 3.1 8B's down projection (K = 14,336) stages 114,688 B at width 4.
+    let p = widths("configs/llama-3.1-8b.json", &[4]).unwrap();
+    let w = variant(&p, "down_proj", 4);
+    assert_eq!(w.smem_bytes, 114_688);
+    assert!(p.notes.iter().any(|n| n.starts_with("gemv_down_proj_m4 stages 114688 B")), "{:?}", p.notes);
+    let g = codegen::generate(&p);
+    let k = g.kernels.iter().find(|k| k.entry == "gemv_down_proj_m4").unwrap();
+    assert_eq!(k.status, "planned");
+    assert!(codegen::kernel_body(&g.files[0].1, "gemv_down_proj_m4").is_none());
+    // Its M = 1 kernel and the narrower variants still fit.
+    assert_eq!(g.kernels.iter().find(|k| k.entry == "gemv_down_proj").unwrap().status, "generated");
+}
+
+/// Under `--bf16-storage bf12`, `lm_head`'s width variants read the 12-bit form (design D8): the
+/// 12-bit arguments, the packed bytes of the M = 1 kernel, rows per warp by D3 and the D8
+/// register fallback, the M = 1 kernel's `decode8`, and a 12-bit M = 1 kernel unchanged by the
+/// widths.
+#[test]
+fn a_12_bit_lm_head_has_12_bit_width_variants() {
+    let stored = |rows: &[u32]| plan::build_stored(&spec(FLASH_NEXT), &GB10,
+        &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: rows.to_vec() }, plan::Bf16Storage::Bf12).unwrap();
+    let p = stored(&[4, 5, 8]);
+    let m1 = one(&p, "lm_head");
+    assert!(m1.bf12);
+    for (m, rpw) in [(4, 2), (5, 2), (8, 2)] {
+        let w = variant(&p, "lm_head", m);
+        assert!(w.bf12, "width {m}");
+        assert_eq!((w.rows_per_warp, w.est_us, w.smem_bytes), (rpw, m1.est_us, m * m1.k * 2), "width {m}");
+    }
+    let g = codegen::generate(&p);
+    let src = &g.files[0].1;
+    for m in [4, 5, 8] {
+        let e = format!("gemv_lm_head_m{m}");
+        let k = g.kernels.iter().find(|k| k.entry == e).unwrap();
+        assert_eq!((k.status, k.args.clone()), ("generated", codegen::BF12_ARGS.to_vec()), "{e}");
+        let ns = src.split(&format!("namespace {e}_ns {{\n")).nth(1).unwrap();
+        assert!(ns.starts_with(&format!("constexpr int N = 248320, K = 2560, WARPS = 8, RPW = {}, M = {m};", variant(&p, "lm_head", m).rows_per_warp)), "{e}");
+        assert!(ns.contains("__device__ __forceinline__ void decode8("), "{e}");
+        assert!(codegen::kernel_body(src, &e).unwrap().contains("acc[r][m] += wf[r][j] * xf[j]"), "{e}");
+    }
+    let plain = codegen::generate(&stored(&[]));
+    assert_eq!(codegen::kernel_body(src, "gemv_lm_head"), codegen::kernel_body(&plain.files[0].1, "gemv_lm_head"));
+}
+
+/// The HyperConnection kernels get width variants with their M = 1 launch (design D2), and every
+/// width kernel uses `hc_down_inject`'s N as the token stride of the down output.
+#[test]
+fn flash_next_hyperconnection_kernels_have_width_variants() {
+    let p = widths(FLASH_NEXT, &[5]).unwrap();
+    let g = codegen::generate(&p);
+    let src = &g.files[0].1;
+    for (m1, kind) in [("hc_down_inject", "down"), ("hc_down_final", "down"), ("hc_up", "up")] {
+        let w = variant(&p, m1, 5);
+        assert_eq!((w.hc.as_ref().unwrap().kind, w.grid), (kind, one(&p, m1).grid), "{m1}");
+        let (a, b) = (g.kernels.iter().find(|k| k.entry == format!("gemv_{m1}")).unwrap(), g.kernels.iter().find(|k| k.entry == format!("gemv_{m1}_m5")).unwrap());
+        assert_eq!((b.status, &b.args, b.grid, b.block, b.dyn_smem), ("generated", &a.args, a.grid, a.block, a.dyn_smem), "{m1}");
+        let ns = src.split(&format!("namespace gemv_{m1}_m5_ns {{\n")).nth(1).unwrap();
+        assert!(ns.split('}').next().unwrap().contains(", M = 5, YS = 324;"), "{m1}");
+    }
+}
+
+/// The width router (design D5): U_max = min(M x top-k, experts), 50 at M = 5 and 80 at M = 8 for
+/// Flash Next (top 10 of 512), with its M = 1 namespace (`rank_key`) under its own name.
+#[test]
+fn flash_next_router_has_width_variants_with_u_max() {
+    let p = widths(FLASH_NEXT, &[5, 8]).unwrap();
+    let r = p.moe_router.as_ref().unwrap();
+    let w: Vec<(u32, u32, u32)> = p.moe_router_widths.iter().map(|w| (w.rows, w.u_max, w.groups_len)).collect();
+    assert_eq!(w, vec![(5, 50, 1 + 50 * 6), (8, 80, 1 + 80 * 9)]);
+    let g = codegen::generate(&p);
+    let src = &g.files[0].1;
+    for w in &p.moe_router_widths {
+        let e = format!("moe_router_m{}", w.rows);
+        let k = g.kernels.iter().find(|k| k.entry == e).unwrap();
+        assert_eq!((k.status, k.grid, k.block, k.dyn_smem), ("generated", [r.ctas, 1, 1], r.warps * 32, 2 * w.rows * r.hidden), "{e}");
+        assert_eq!(k.args, codegen::MOE_ROUTER_ROWS_ARGS.to_vec());
+        let ns = src.split(&format!("namespace {e}_ns {{\n")).nth(1).unwrap();
+        assert!(ns.contains(&format!("THREADS = WARPS * 32, M = {}, UMAX = {};", w.rows, w.u_max)) && ns.contains("rank_key("), "{e}");
+    }
+    // No widths, no width router.
+    assert!(widths(FLASH_NEXT, &[]).unwrap().moe_router_widths.is_empty());
+}
+
+/// The width F9 layer (design D5): a fixed grid for U_max groups (50 at M = 5, 80 at M = 8) with
+/// the M = 1 layer's K splits, every row's x and shared activation staged, the router's `groups`
+/// in place of `ids`, and the M = 1 namespace under its own name.
+#[test]
+fn flash_next_mixed_moe_has_width_variants_on_the_u_max_grid() {
+    let p = widths(FLASH_NEXT, &[5, 8]).unwrap();
+    let l = p.moe_layer.as_ref().unwrap();
+    let f = l.mixed.as_ref().unwrap();
+    let w: Vec<(u32, u32)> = p.moe_mixed_widths.iter().map(|w| (w.rows, w.u_max)).collect();
+    assert_eq!(w, vec![(5, 50), (8, 80)]);
+    let g = codegen::generate(&p);
+    let src = &g.files[0].1;
+    for w in &p.moe_mixed_widths {
+        let (pairs, tiles) = (l.inter / 64, l.hidden / 64);
+        assert_eq!(w.gu_routed_ctas, (f.gu_splits * w.u_max * pairs).div_ceil(8));
+        assert_eq!(w.dn_routed_ctas, (f.dn_splits * w.u_max * tiles).div_ceil(8));
+        // One distinct expert: gate/up and down in NVFP4 (4.5 bits a weight).
+        assert_eq!(w.expert_bytes, 3 * u64::from(l.hidden * l.inter) * 9 / 16);
+        for (kind, grid, smem, args) in [
+            ("gate_up", w.gu_routed_ctas + f.gu_shared_ctas, 2 * w.rows * l.hidden, codegen::MOE_MIXED_ROWS_GATE_UP_ARGS),
+            ("down", w.dn_routed_ctas + f.dn_shared_ctas, 2 * w.rows * l.inter, codegen::MOE_MIXED_ROWS_DOWN_ARGS),
+        ] {
+            let e = format!("moe_mixed_{kind}_m{}", w.rows);
+            let k = g.kernels.iter().find(|k| k.entry == e).unwrap_or_else(|| panic!("{e} missing"));
+            assert_eq!((k.status, k.grid, k.block, k.dyn_smem), ("generated", [grid, 1, 1], 256, smem), "{e}");
+            assert_eq!(k.args, args.to_vec(), "{e}");
+            assert!(src.contains(&format!("\n{e}(const uint4* __restrict__ W")), "{e} has no definition");
+        }
+        let ns = src.split(&format!("namespace moe_mixed_m{}_ns {{\n", w.rows)).nth(1).unwrap();
+        assert!(ns.contains(&format!("THREADS = WARPS * 32, M = {}, UMAX = {};", w.rows, w.u_max)) && ns.contains(&format!("GU_SPLITS = {}", f.gu_splits)));
+    }
+    assert!(widths(FLASH_NEXT, &[]).unwrap().moe_mixed_widths.is_empty());
+}
+
+/// A dense NVFP4 GEMV keeps its M = 1 launch and K splits at every width (design D3), with a split
+/// partial per row; routed experts get no GEMV width variant (the MoE layer has its own).
+#[test]
+fn dense_nvfp4_widths_keep_the_m1_splits() {
+    let p = widths("configs/inkling-2-mini.json", &[4, 5, 8]).unwrap();
+    let g = codegen::generate(&p);
+    let mut seen = 0;
+    for m1 in p.gemv.iter().filter(|g| g.fp4.as_ref().is_some_and(|f| f.experts == 0)) {
+        let f1 = m1.fp4.as_ref().unwrap();
+        for rows in [4u32, 5, 8] {
+            let v = variant(&p, &m1.linear, rows);
+            let f = v.fp4.as_ref().unwrap();
+            assert_eq!((f.splits, f.kt_per_split, f.grid, f.counter_bytes), (f1.splits, f1.kt_per_split, f1.grid, f1.counter_bytes), "{} at {rows}", m1.linear);
+            assert_eq!(f.workspace_bytes, f1.workspace_bytes * u64::from(rows));
+            let e = format!("gemv_{}_m{rows}", m1.linear);
+            let k = g.kernels.iter().find(|k| k.entry == e).unwrap_or_else(|| panic!("{e} missing"));
+            assert_eq!((k.status, k.grid, k.dyn_smem), ("generated", f1.grid, 0), "{e}");
+            assert_eq!(k.args, codegen::FP4_ARGS.to_vec());
+            seen += 1;
+        }
+    }
+    assert!(seen >= 6, "inkling's dense NVFP4 GEMVs (qkv_proj, o_proj) at 3 widths: {seen}");
+    // Flash Next's NVFP4 linears are all routed experts.
+    let fl = widths(FLASH_NEXT, &[5]).unwrap();
+    assert!(fl.gemv_widths.iter().all(|g| g.fp4.is_none()));
+}
+
+/// The per-width step estimate (gpu-verification "Per-step estimate"): Flash Next at widths 5 and
+/// 8, each width variant's time times its launches per token, the width router and F9 layer per
+/// MoE layer at the recorded routes' U (33 at 5 rows, 53 at 8), against M single-token steps of
+/// the same kernels. A variant with no row (not generated) is skipped; a width with an untimed
+/// one has no estimate.
+#[test]
+fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
+    use sparkforge::estimate::{width_step_estimates, width_step_line, Row, WidthStep};
+    let p = widths(FLASH_NEXT, &[5, 8]).unwrap();
+    let row = |k: String, t: f64| Row { kernel: k, case: String::new(), err: 0.0, us: Some(t), gbs: None, covers: vec![], skipped: false };
+    // Every M = 1 GEMV at 1 us and every width variant at 2 us, except lm_head: 100 and 150.
+    let per_token: Vec<(String, f64)> = p.ops.iter().map(|o| (o.name.clone(), o.per_token as f64)).collect();
+    let timed = ["gdn_in_proj", "gdn_out_proj", "qsa_in_proj", "qsa_o_proj", "hc_down_inject", "hc_down_final", "hc_up", "ple_key_proj", "ple_value_proj", "lm_head"];
+    let mut rows = vec![row("moe layer".into(), 40.0)];
+    for l in timed {
+        let (one, w) = if l == "lm_head" { (100.0, 150.0) } else { (1.0, 2.0) };
+        rows.push(row(format!("gemv_{l}"), one));
+        for m in [5, 8] { rows.push(row(format!("gemv_{l}_m{m}"), w)); }
+    }
+    for m in [5, 8] {
+        rows.push(row(format!("moe_router_m{m}"), 5.0));
+        rows.push(row(format!("moe_mixed_gate_up_m{m}"), 60.0));
+    }
+    // The shared expert's standalone GEMVs are timed too, but the F9 layer (and the `moe layer`
+    // row) already computes the shared expert: they are in neither sum.
+    for l in ["shared_gate_up", "shared_down"] {
+        rows.push(row(format!("gemv_{l}"), 7.0));
+        for m in [5, 8] { rows.push(row(format!("gemv_{l}_m{m}"), 9.0)); }
+    }
+    let pt = |l: &str| per_token.iter().find(|(n, _)| n == l).map_or(1.0, |x| x.1);
+    let dense: f64 = timed.iter().filter(|&&l| l != "lm_head").map(|&l| pt(l)).sum();
+    let est = width_step_estimates(&p, &rows);
+    let want = |m: u32, u: u32| WidthStep { rows: m, u: Some(u), width_us: 2.0 * dense + 150.0 + 48.0 * 65.0,
+        m1_us: m as f64 * (dense + 100.0 + 48.0 * 40.0), kernels: timed.len() + 1 };
+    assert_eq!(est, vec![want(5, 33), want(8, 53)]);
+    let mut slower = rows.clone();
+    for r in slower.iter_mut().filter(|r| r.kernel.starts_with("gemv_shared_")) { r.us = r.us.map(|t| 10.0 * t); }
+    assert_eq!(width_step_estimates(&p, &slower), est, "the standalone shared-expert times change neither sum");
+    let line = width_step_line(&est[0]);
+    assert!(line.starts_with("verify step at width 5,") && line.contains("U = 33 (recorded routes)") && line.contains("5 single-token steps"), "{line}");
+    // An untimed variant drops its width.
+    let mut partial = rows.clone();
+    partial.iter_mut().find(|r| r.kernel == "gemv_lm_head_m8").unwrap().us = None;
+    assert_eq!(width_step_estimates(&p, &partial).iter().map(|w| w.rows).collect::<Vec<_>>(), vec![5]);
+}
+
+#[test]
+fn a_width_row_reports_its_gbs_as_a_share_of_its_m1_kernel() {
+    use sparkforge::estimate::width_share;
+    assert_eq!(width_share(206.4, "gemv_hc_up", Some(224.0)), ", 206 GB/s = 92.1% of gemv_hc_up's 224 GB/s in this run");
+    assert_eq!(width_share(150.0, "gemv_o_proj", None), ", 150 GB/s (gemv_o_proj untimed)");
+}
+
+/// gpu-verification "Width variants are checked against f64": a failure names the row. Row 3 over
+/// the tolerance is named even when every row has the M = 1 bits, which is the case the f64
+/// reference is there to catch; a NaN error counts as over and as the worst.
+#[test]
+fn a_width_row_off_the_f64_reference_is_named() {
+    use sparkforge::estimate::{rows_off_reference, rows_off_note};
+    let tol = 1.0 / 64.0;
+    let (worst, off) = rows_off_reference(&[1e-3, 2e-3, 3e-3, 0.5, 4e-3], tol);
+    assert_eq!((worst, off.clone()), (0.5, vec![3]));
+    assert_eq!(rows_off_note("ROWS", &off, 5), Some("ROWS [3] OFF THE f64 REFERENCE AT WIDTH 5".to_string()));
+    let (worst, off) = rows_off_reference(&[1e-3, f64::NAN, tol], tol);
+    assert!(worst.is_infinite(), "{worst}");
+    assert_eq!(off, vec![1]);
+    let (worst, off) = rows_off_reference(&[1e-3, tol], tol);
+    assert_eq!((worst, off.clone()), (tol, vec![]));
+    assert_eq!(rows_off_note("TOKENS", &off, 2), None);
+}
+
+/// D8's register fallback: at 4 rows per warp the 12-bit width kernel takes 108-116 registers at
+/// M = 2..4 (nvcc 13.0), 2 CTAs per SM against the M = 1 kernel's 3, so every width takes 2 rows
+/// per warp, and the plan says so. The BF16 `lm_head` keeps D3's choice.
+#[test]
+fn a_12_bit_lm_head_width_drops_rows_per_warp_where_registers_cost_a_cta() {
+    let all = [2, 3, 4, 5, 6, 7, 8];
+    let p = plan::build_stored(&spec(FLASH_NEXT), &GB10,
+        &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: all.to_vec() }, plan::Bf16Storage::Bf12).unwrap();
+    assert_eq!(all.map(|m| variant(&p, "lm_head", m).rows_per_warp), [2; 7]);
+    for m in [2, 3, 4] {
+        let note = format!("gemv_lm_head_m{m} takes 2 rows per warp in place of 4 (design D8)");
+        assert!(p.notes.iter().any(|n| n.starts_with(&note)), "no note {note:?} in {:?}", p.notes);
+    }
+    assert!(!p.notes.iter().any(|n| n.starts_with("gemv_lm_head_m5 takes")), "width 5 keeps D3's 2 rows per warp");
+    let bf16 = widths(FLASH_NEXT, &all).unwrap();
+    assert_eq!(all.map(|m| variant(&bf16, "lm_head", m).rows_per_warp), [4, 4, 4, 2, 2, 2, 2]);
+}
+
+/// CTAs per SM of a 256-thread block on GB10, from registers (allocated in steps of 8 per thread),
+/// shared memory (with the 1 KB the driver reserves per block) and threads.
+#[test]
+fn ctas_per_sm_counts_registers_shared_memory_and_threads() {
+    // 65,536 / (256 x 80) = 3.2; the M = 1 12-bit lm_head.
+    assert_eq!(plan::ctas_per_sm(256, 80, 5120, &GB10), 3);
+    // 108 registers allocate as 112: 65,536 / (256 x 112) = 2.3.
+    assert_eq!(plan::ctas_per_sm(256, 108, 2 * 5120, &GB10), 2);
+    // 55 allocates as 56: 4.6 by registers, but 5 x 5,120 B + 1 KB = 26,624 B fits 3 times in 102,400 B.
+    assert_eq!(plan::ctas_per_sm(256, 55, 5 * 5120, &GB10), 3);
+    // Width 8 stages 40,960 B: 2 by shared memory whatever the registers.
+    assert_eq!(plan::ctas_per_sm(256, 48, 8 * 5120, &GB10), 2);
+    // 1,536 threads per SM cap a 256-thread block at 6.
+    assert_eq!(plan::ctas_per_sm(256, 16, 0, &GB10), 6);
+}
+
+/// A width row records the kernel's NVRTC registers and CTAs per SM, and for a 12-bit row whether
+/// they match what the plan assumed (design D8).
+#[test]
+fn a_width_row_records_its_registers_and_ctas_per_sm() {
+    use sparkforge::estimate::width_occupancy;
+    assert_eq!(width_occupancy(72, 3, None), "72 registers, 3 CTAs per SM");
+    assert_eq!(width_occupancy(64, 4, Some(4)), "64 registers, 4 CTAs per SM as planned");
+    assert_eq!(width_occupancy(96, 2, Some(4)), "96 registers, 2 CTAs per SM where the plan assumed 4 from nvcc's registers");
+}
+
+/// Task 3.2's stagings: a module per staging holds every generated BF16 and MXFP8 width variant
+/// under the same entry, grid and block, with its own shared memory, and no 12-bit variant.
+#[test]
+fn each_staging_rebuilds_every_bf16_and_mxfp8_width_variant() {
+    use codegen::Staging;
+    let p = widths(FLASH_NEXT, &[2, 5, 8]).unwrap();
+    let g = codegen::generate(&p);
+    let dense: Vec<&codegen::KernelEntry> = g.kernels.iter().filter(|k| k.status == "generated" && width_of(&k.entry).is_some()
+        && p.gemv_widths.iter().any(|w| format!("gemv_{}_m{}", w.linear, w.rows) == k.entry && !w.bf12 && w.hc.is_none() && w.fp4.is_none())).collect();
+    assert!(dense.iter().any(|k| k.entry == "gemv_gdn_in_proj_m8") && dense.iter().any(|k| k.entry == "gemv_lm_head_m5"));
+    for st in [Staging::Whole, Staging::Chunked, Staging::Direct] {
+        let s = codegen::staged_width_module(&p, &g, st);
+        assert_eq!(s.kernels.len(), dense.len(), "{st:?}");
+        let src = &s.files[0].1;
+        for k in &dense {
+            let sk = s.kernels.iter().find(|x| x.entry == k.entry).unwrap();
+            let w = p.gemv_widths.iter().find(|w| format!("gemv_{}_m{}", w.linear, w.rows) == k.entry).unwrap();
+            assert_eq!((sk.grid, sk.block, sk.args.clone()), (k.grid, k.block, k.args.clone()), "{st:?} {}", k.entry);
+            let smem = match st { Staging::Whole => w.rows * w.k * 2, Staging::Chunked => w.rows * codegen::staging_tile(w.k) * 2, Staging::Direct => 0 };
+            assert_eq!(sk.dyn_smem, smem, "{st:?} {}", k.entry);
+            let body = codegen::kernel_body(src, &k.entry).unwrap();
+            match st {
+                Staging::Direct => assert!(!body.contains("__shared__") && !body.contains("__syncthreads") && body.contains("xs = reinterpret_cast<const uint4*>(x)"), "{}", k.entry),
+                Staging::Whole => assert!(body.contains("extern __shared__ uint4 xs[];") && !body.contains("for (int t = 0; t < K"), "{}", k.entry),
+                Staging::Chunked => assert!(body.contains("for (int t = 0; t < K") && !body.contains("return;"), "{}", k.entry),
+            }
+            // The plan's own staging rebuilds the generated kernel byte for byte.
+            if w.staging == st {
+                assert_eq!(body, codegen::kernel_body(&g.files[0].1, &k.entry).unwrap(), "{st:?} {}", k.entry);
+            }
+        }
+    }
+    assert_eq!([640, 2560, 6144, 3072, 1600].map(codegen::staging_tile), [640, 512, 1024, 1024, 1024]);
+    // gdn_out_proj at width 8: 98,304 B whole, 16,384 B in 1,024-column tiles.
+    let s = codegen::staged_width_module(&p, &g, Staging::Chunked);
+    assert_eq!(s.kernels.iter().find(|k| k.entry == "gemv_gdn_out_proj_m8").unwrap().dyn_smem, 16384);
+}
+
+#[test]
+fn a_staging_clause_reports_bits_and_share_of_m1() {
+    use sparkforge::estimate::staging_clause;
+    assert_eq!(staging_clause("K-chunked staging", 16384, Some(150.0), Some(200.0), true), "; K-chunked staging (16384 B): 150 GB/s = 75.0% of M = 1, same bits");
+    assert_eq!(staging_clause("x through L1/L2", 0, None, None, false), "; x through L1/L2 (0 B): ROWS DIFFER FROM M = 1");
+}
+
+/// Under `auto` storage Flash Next's HyperConnection down linears are stored in 12 bits, and there
+/// is no 12-bit HyperConnection down width kernel yet: their width variants are listed as planned
+/// with the 12-bit kernel's arguments and a plan note, not dropped; `hc_up` and the checkpoint
+/// storage's BF16 down variants are generated.
+#[test]
+fn a_12_bit_hyperconnection_down_width_is_listed_as_planned() {
+    let build = |storage| plan::build_stored(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![5] }, storage).unwrap();
+    let auto = build(plan::Bf16Storage::Auto);
+    let g = codegen::generate(&auto);
+    for down in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5"] {
+        let k = g.kernels.iter().find(|k| k.entry == down).unwrap_or_else(|| panic!("{down} is in the manifest"));
+        assert_eq!(k.status, "planned", "{down}");
+        assert_eq!(k.args, codegen::HC_DOWN_BF12_ARGS.to_vec(), "{down}");
+        let base = down.trim_start_matches("gemv_").trim_end_matches("_m5");
+        assert!(auto.notes.iter().any(|n| n.starts_with(&format!("{down} stays planned: {base} is stored in the lossless 12-bit form"))), "{down}: note");
+    }
+    assert!(g.kernels.iter().any(|k| k.entry == "gemv_hc_up_m5" && k.status == "generated"));
+    let checkpoint = build(plan::Bf16Storage::Checkpoint);
+    let g = codegen::generate(&checkpoint);
+    for down in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5"] {
+        assert!(g.kernels.iter().any(|k| k.entry == down && k.status == "generated"), "{down} under checkpoint storage");
+    }
+    assert!(!checkpoint.notes.iter().any(|n| n.contains("stays planned: hc_down")));
+}
+
+/// A variant that reads x directly can be wider than whole staging allows: at width 8 and K =
+/// 8,192, staging takes 131,072 B against a block's 101,376 B. Its whole-staging copy for
+/// `--width-staging` is listed as planned with no source, and it cannot be the row check's leak
+/// control (whose copy stages x whole); at K = 6,144 (98,304 B) both still fit.
+#[test]
+fn a_direct_variant_too_wide_to_stage_whole_gets_no_whole_copy_and_no_leak_control() {
+    let mut p = widths(FLASH_NEXT, &[8]).unwrap();
+    let w = p.gemv_widths.iter().find(|w| w.linear == "gdn_out_proj" && w.rows == 8).unwrap().clone();
+    assert_eq!((w.staging, w.k), (plan::Staging::Direct, 6144));
+    assert!(codegen::leak_control_fits(&p, &w));
+    let wide = p.gemv_widths.iter_mut().find(|w| w.linear == "gdn_out_proj" && w.rows == 8).unwrap();
+    wide.k = 8192;
+    let wide = wide.clone();
+    assert!(!codegen::leak_control_fits(&p, &wide), "131,072 B of whole staging does not fit");
+    let g = codegen::generate(&p);
+    let entry = "gemv_gdn_out_proj_m8";
+    assert!(g.kernels.iter().any(|k| k.entry == entry && k.status == "generated" && k.dyn_smem == 0));
+    let whole = codegen::staged_width_module(&p, &g, codegen::Staging::Whole);
+    let k = whole.kernels.iter().find(|k| k.entry == entry).unwrap();
+    assert_eq!((k.status, k.dyn_smem), ("planned", 131_072));
+    assert!(!whole.files[0].1.contains(&format!("{entry}(")), "no source for a staging that cannot launch");
+    for st in [codegen::Staging::Chunked, codegen::Staging::Direct] {
+        let m = codegen::staged_width_module(&p, &g, st);
+        let k = m.kernels.iter().find(|k| k.entry == entry).unwrap();
+        assert_eq!(k.status, "generated", "{st:?}");
+        assert!(k.dyn_smem <= GB10.smem_per_block_optin, "{st:?}");
+    }
+    assert!(std::panic::catch_unwind(|| codegen::leaky_width_module(&p, &wide, 3, 2)).is_err(), "the leaky copy refuses a staging that does not fit");
+}

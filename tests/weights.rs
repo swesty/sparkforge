@@ -1363,7 +1363,7 @@ fn the_checked_table_rows_price_the_resident_budget() {
         assert_eq!(c.table_rows, rows);
         sparkforge::weights::apply_checked_table(&mut spec, &c);
         assert_eq!(spec.hybrid.as_ref().unwrap().ple.table_rows(), 4 * rows as u64);
-        plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 }).budget.weight_gib * (1u64 << 30) as f64
+        plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] }).budget.weight_gib * (1u64 << 30) as f64
     };
     let (a, b) = (resident("hy-rows15", &[11, 13, 17, 19], 15), resident("hy-rows16", &[11, 13, 17, 23], 16));
     assert!((b - a - 36.0).abs() < 1e-3, "{}", b - a);
@@ -1391,7 +1391,7 @@ fn each_mtp_layer_is_checked_and_priced_at_its_own_formats() {
     let mut resolved = spec.clone();
     resolved.resolve_modules(ck.tensors.keys().map(String::as_str)).unwrap();
     sparkforge::weights::check_hybrid(&ck, &resolved).unwrap();
-    let gib = |s: &ModelSpec| plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 }).budget.weight_gib * (1u64 << 30) as f64;
+    let gib = |s: &ModelSpec| plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] }).budget.weight_gib * (1u64 << 30) as f64;
     assert!((gib(&bf16) - gib(&resolved) - 32.0 * 64.0 * (2.0 - 1.03125)).abs() < 1e-3, "{}", gib(&bf16) - gib(&resolved));
     assert_eq!(gib(&spec), gib(&resolved), "config-only and checkpoint pricing agree");
 }
@@ -1488,7 +1488,7 @@ fn the_shared_mtp_input_projections_are_resident_once() {
         s.hybrid.as_mut().unwrap().mtp_layers = layers;
         // Both draft layers' experts in the same format, so the layers differ in nothing else.
         s.formats.modules.insert("mtp.layers.1.mlp.experts".into(), sparkforge::config::WeightFormat::Nvfp4WeightOnly);
-        plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 }).budget.weight_gib * (1u64 << 30) as f64
+        plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] }).budget.weight_gib * (1u64 << 30) as f64
     };
     let (w0, w1, w2) = (resident(0), resident(1), resident(2));
     // fc: 2 x 64 x 64 BF16; final mixer: down and up (8 x 256 each, BF16) plus a BF16 norm of 256.
@@ -1532,7 +1532,7 @@ fn checked_table_rows_do_not_survive_resolving_another_checkpoint() {
     assert_eq!(rows(&s), Some(60));
     s.resolve_modules(b.tensors.keys().map(String::as_str)).unwrap();
     assert_eq!(rows(&s), None);
-    let gib = |s: &ModelSpec| plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 }).budget.weight_gib;
+    let gib = |s: &ModelSpec| plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] }).budget.weight_gib;
     let mut fresh = tiny_spec();
     fresh.resolve_modules(b.tensors.keys().map(String::as_str)).unwrap();
     assert_eq!(gib(&s), gib(&fresh));
@@ -1625,7 +1625,7 @@ fn the_mtp_shared_expert_gate_is_priced_at_its_own_format() {
     let d = write_hybrid("hy-mtp-gate", &cfg, &ts, &common::TINY_VOCAB_SIZES);
     check_dir(&d).unwrap();
     let dir = sparkforge::weights::resolve_checkpoint_dir(&d).unwrap();
-    let opts = plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 };
+    let opts = plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] };
     let p = plan::build(&sparkforge::weights::spec_from_checkpoint(&dir, None, None).unwrap(), &GB10, &opts);
     let base = plan::build(&tiny_spec(), &GB10, &opts);
     assert!(((base.budget.weight_gib - p.budget.weight_gib) * (1u64 << 30) as f64 - 62.0).abs() < 1e-3);
@@ -1664,7 +1664,7 @@ fn a_failed_switch_keeps_the_previous_checkpoints_resolution_and_rows() {
     s.resolve_modules(a.tensors.keys().map(String::as_str)).unwrap();
     let c = sparkforge::weights::check_hybrid(&a, &s).unwrap();
     sparkforge::weights::apply_checked_table(&mut s, &c);
-    let gib = |s: &ModelSpec| plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 }).budget.weight_gib;
+    let gib = |s: &ModelSpec| plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] }).budget.weight_gib;
     let before = gib(&s);
     let mut names: Vec<String> = a.tensors.keys().cloned().collect();
     names.push("model.language_model.ple_embedding.ngram_embedding.shard_0.weight".into());
@@ -1694,7 +1694,7 @@ fn an_mtp_input_projection_is_checked_and_priced_at_its_declared_format() {
     ts.push((format!("{fc}.weight_scale"), "U8", vec![64, 2]));
     let d = write_hybrid("hy-fc-mxfp8", &cfg, &ts, &common::TINY_VOCAB_SIZES);
     check_dir(&d).unwrap();
-    let opts = plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 };
+    let opts = plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] };
     let dir = sparkforge::weights::resolve_checkpoint_dir(&d).unwrap();
     let p = plan::build(&sparkforge::weights::spec_from_checkpoint(&dir, None, None).unwrap(), &GB10, &opts);
     let base = plan::build(&tiny_spec(), &GB10, &opts);

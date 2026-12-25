@@ -49,7 +49,7 @@ fn rows_like_verify(g: &codegen::Generated) -> Vec<Row> {
 }
 
 fn plan_of(spec: &ModelSpec) -> plan::Plan {
-    plan::build(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 })
+    plan::build(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] })
 }
 
 fn entries(spec: &ModelSpec) -> Vec<String> {
@@ -263,7 +263,7 @@ fn one_gap_left_passes_the_real_verifier_on_gb10() {
     let p = plan_of(&ModelSpec::from_json(&a.config, None).unwrap());
     let g = codegen::generate(&p);
     let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
-    let rows = verify::run(&p, &g, &e, &verify::Opts { bench: false, seed: 0x5eed, cuda_include: "/usr/local/cuda/include".into(), moe_routes: None }).unwrap();
+    let rows = verify::run(&p, &g, &e, &verify::Opts { bench: false, seed: 0x5eed, cuda_include: "/usr/local/cuda/include".into(), width_staging: false, moe_routes: None }).unwrap();
     let failed: Vec<_> = rows.iter().filter(|r| r.err.is_nan() || r.err >= verify::TOL).map(|r| format!("{} {} {}", r.kernel, r.case, r.err)).collect();
     assert!(failed.is_empty(), "{failed:?}");
     assert!(rows.iter().any(|r| r.kernel.starts_with("rope")), "{:?}", rows.iter().map(|r| &r.kernel).collect::<Vec<_>>());
@@ -291,7 +291,7 @@ fn a_yarn_rope_is_a_stand_in_on_gb10() {
     let p = plan_of(&ModelSpec::from_json(&a.config, None).unwrap());
     let g = codegen::generate(&p);
     let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
-    let rows = verify::run(&p, &g, &e, &verify::Opts { bench: false, seed: 0x5eed, cuda_include: "/usr/local/cuda/include".into(), moe_routes: None }).unwrap();
+    let rows = verify::run(&p, &g, &e, &verify::Opts { bench: false, seed: 0x5eed, cuda_include: "/usr/local/cuda/include".into(), width_staging: false, moe_routes: None }).unwrap();
     let stand_ins = a.stand_ins(&g);
     let rope: Vec<&Row> = rows.iter().filter(|r| r.kernel == "rope_kv_append").collect();
     assert!(!rope.is_empty() && rope.iter().all(|r| stand_ins.row(r)));

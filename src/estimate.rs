@@ -108,6 +108,16 @@ impl Rows {
         self.rows.borrow_mut().push(row);
     }
 
+    /// The microseconds of the last timed row pushed for `kernel`, if any.
+    pub fn us(&self, kernel: &str) -> Option<f64> {
+        self.rows.borrow().iter().rev().find_map(|r| (r.kernel == kernel).then_some(r.us).flatten())
+    }
+
+    /// The weight GB/s of the last timed row pushed for `kernel`, if any.
+    pub fn gbs(&self, kernel: &str) -> Option<f64> {
+        self.rows.borrow().iter().rev().find_map(|r| (r.kernel == kernel).then_some(r.gbs).flatten())
+    }
+
     /// The error of the last row pushed for `kernel`, if any.
     pub fn err(&self, kernel: &str) -> Option<f64> {
         self.rows.borrow().iter().rev().find(|r| r.kernel == kernel).map(|r| r.err)
@@ -267,6 +277,125 @@ pub fn token_estimate_us(p: &Plan, rows: &[Row]) -> Option<f64> {
         }
     }
     Some(p.model.layers as f64 * layer + g("rmsnorm")? + g("gemv_lm_head")?)
+}
+
+/// The kernels of a width-M verify step that have width variants, from isolated kernel times
+/// (gpu-verification "Width variants are timed against M = 1 in the same session"): each decode
+/// GEMV width variant `verify` timed, times its launches per token, plus per MoE layer the width
+/// router and the width F9 layer (timed at the recorded routes' U), against the same kernels at
+/// M = 1 run for M single-token steps (the `moe layer` row for the MoE: router and F9 layer,
+/// PDL-chained). Kernels without width variants (attention, the GDN recurrence, norms, gathers)
+/// are in neither sum. The width F9 layer computes the shared expert, as the `moe layer` row does,
+/// so with it the standalone shared-expert GEMVs ([`MIXED_LAYER_SHARED`]) are in neither sum either.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WidthStep {
+    pub rows: u32,
+    /// The distinct experts the MoE time assumed (`moe::recorded_u`), when the model has an F9 width layer.
+    pub u: Option<u32>,
+    pub width_us: f64,
+    pub m1_us: f64,
+    /// Kernels summed on each side.
+    pub kernels: usize,
+}
+
+/// A `WidthStep` per verify width of `p` whose kernels are all timed in `rows`; a width with an
+/// untimed kernel (or none) is left out.
+/// The shared expert's GEMVs, which the mixed MoE layer computes inside its own kernels.
+pub const MIXED_LAYER_SHARED: [&str; 2] = ["shared_gate_up", "shared_down"];
+
+pub fn width_step_estimates(p: &Plan, rows: &[Row]) -> Vec<WidthStep> {
+    let t: HashMap<&str, f64> = rows.iter().filter_map(|r| Some((r.kernel.as_str(), r.us?))).collect();
+    let present = |k: &str| rows.iter().any(|r| r.kernel == k);
+    let linears = crate::plan::linears(&p.model);
+    // Launches per token of a linear: the hybrid plan's op count, else the linear's own, else 1
+    // (the LM head).
+    let per_token = |l: &str| -> f64 {
+        p.ops.iter().find(|o| o.name == l).map(|o| o.per_token as f64)
+            .or_else(|| linears.iter().find(|x| x.name == l).map(|x| x.per_token as f64))
+            .unwrap_or(1.0)
+    };
+    let layers = p.model.layers as f64;
+    let mut out = vec![];
+    'width: for &m in &p.verify_rows {
+        let (mut width_us, mut m1_us, mut kernels) = (0.0, 0.0, 0);
+        let mixed = p.moe_mixed_widths.iter().any(|w| w.rows == m);
+        for g in p.gemv_widths.iter().filter(|g| g.rows == m && !(mixed && MIXED_LAYER_SHARED.contains(&g.linear.as_str()))) {
+            let (base, entry) = (format!("gemv_{}", g.linear), format!("gemv_{}_m{m}", g.linear));
+            // A variant `verify` has no row for was not generated (its class has its own kernel).
+            if !present(&entry) { continue; }
+            let (Some(w), Some(one)) = (t.get(entry.as_str()), t.get(base.as_str())) else { continue 'width };
+            width_us += per_token(&g.linear) * w;
+            m1_us += m as f64 * per_token(&g.linear) * one;
+            kernels += 1;
+        }
+        let mut u = None;
+        if p.moe_mixed_widths.iter().any(|w| w.rows == m) {
+            let (Some(r), Some(f), Some(one)) = (t.get(format!("moe_router_m{m}").as_str()), t.get(format!("moe_mixed_gate_up_m{m}").as_str()), t.get("moe layer"))
+                else { continue };
+            width_us += layers * (r + f);
+            m1_us += m as f64 * layers * one;
+            kernels += 1;
+            u = Some(crate::moe::recorded_u(m as usize) as u32);
+        }
+        if kernels > 0 {
+            out.push(WidthStep { rows: m, u, width_us, m1_us, kernels });
+        }
+    }
+    out
+}
+
+/// The occupancy clause of a width row: the registers a thread and CTAs per SM of the kernel as
+/// NVRTC compiled it, and for a 12-bit row whether that matches the CTAs per SM the plan assumed
+/// from nvcc's register count (design D8).
+pub fn width_occupancy(regs: i32, ctas: u32, planned: Option<u32>) -> String {
+    let mut s = format!("{regs} registers, {ctas} CTAs per SM");
+    match planned {
+        Some(p) if p == ctas => s += " as planned",
+        Some(p) => s += &format!(" where the plan assumed {p} from nvcc's registers"),
+        None => {}
+    }
+    s
+}
+
+/// The clause a width row gains for one other staging of its activations (task 3.2): the staging,
+/// its dynamic shared memory, whether every row kept the M = 1 bits, and with `--bench` its GB/s as
+/// a percentage of the M = 1 kernel's from the same run.
+pub fn staging_clause(label: &str, smem: u32, gbs: Option<f64>, m1_gbs: Option<f64>, same_bits: bool) -> String {
+    let bits = if same_bits { "same bits" } else { "ROWS DIFFER FROM M = 1" };
+    match (gbs, m1_gbs) {
+        (Some(g), Some(one)) => format!("; {label} ({smem} B): {g:.0} GB/s = {:.1}% of M = 1, {bits}", 100.0 * g / one),
+        (Some(g), None) => format!("; {label} ({smem} B): {g:.0} GB/s, {bits}"),
+        (None, _) => format!("; {label} ({smem} B): {bits}"),
+    }
+}
+
+/// The bandwidth clause a width variant's row ends with (task 5.1): its GB/s as a percentage of
+/// `base`'s (the M = 1 kernel) from the same run, or a note that `base` was not timed.
+pub fn width_share(gbs: f64, base: &str, m1_gbs: Option<f64>) -> String {
+    match m1_gbs {
+        Some(one) => format!(", {gbs:.0} GB/s = {:.1}% of {base}'s {one:.0} GB/s in this run", 100.0 * gbs / one),
+        None => format!(", {gbs:.0} GB/s ({base} untimed)"),
+    }
+}
+
+/// A width check's per-row errors against f64 (gpu-verification "Width variants are checked
+/// against f64"): the worst, and every row over `tol`, so a failure can name its row even when
+/// every row has the M = 1 bits. A NaN error is over `tol` and counts as infinite.
+pub fn rows_off_reference(errs: &[f64], tol: f64) -> (f64, Vec<usize>) {
+    let worst = errs.iter().fold(0f64, |a, &e| if e.is_nan() { f64::INFINITY } else { a.max(e) });
+    (worst, errs.iter().enumerate().filter(|(_, e)| e.is_nan() || **e > tol).map(|(i, _)| i).collect())
+}
+
+/// The report note for the rows [`rows_off_reference`] found (`what` is ROWS or TOKENS), or None.
+pub fn rows_off_note(what: &str, off: &[usize], width: usize) -> Option<String> {
+    (!off.is_empty()).then(|| format!("{what} {off:?} OFF THE f64 REFERENCE AT WIDTH {width}"))
+}
+
+/// The report line of `w`.
+pub fn width_step_line(w: &WidthStep) -> String {
+    let u = w.u.map_or(String::new(), |u| format!(", MoE at U = {u} (recorded routes)"));
+    format!("verify step at width {}, sum of isolated times of the {} widened kernel classes{u}: {:.2} ms against {:.2} ms for {} single-token steps of the same kernels ({:.2}x); attention, the GDN recurrence and norms not included",
+        w.rows, w.kernels, w.width_us / 1e3, w.m1_us / 1e3, w.rows, w.m1_us / w.width_us)
 }
 
 /// Prefill time for the planned prompt length from isolated kernel times: per layer the q/k/v,

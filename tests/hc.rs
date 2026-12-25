@@ -49,7 +49,7 @@ fn the_reference_follows_the_gated_residual_math() {
 
 fn flash_next() -> plan::Plan {
     let v: Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap()).unwrap();
-    plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 })
+    plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] })
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn shapes_the_kernels_cannot_compile_stay_planned() {
     let with = |key: &str, val: u32| {
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap()).unwrap();
         v["text_config"][key] = val.into();
-        plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 })
+        plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] })
     };
     let has = |p: &plan::Plan, n: &str| p.gemv.iter().find(|g| g.linear == n).unwrap().hc.is_some();
     let p = with("hc_lowrank", 520);
@@ -111,7 +111,7 @@ fn down_kernels_exist_at_ranks_the_up_kernel_cannot_take_and_fit_one_row_per_cta
     let with = |key: &str, val: u32| {
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap()).unwrap();
         v["text_config"][key] = val.into();
-        plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 })
+        plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] })
     };
     let has = |p: &plan::Plan, n: &str| p.gemv.iter().find(|g| g.linear == n).unwrap().hc.is_some();
     // codex-review fp:129b185e723a: rank 321 has down kernels (and their operands), no up kernel.

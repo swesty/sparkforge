@@ -143,7 +143,7 @@ impl Ctx<'_> {
         }
         let own = self.p.moe_layer_prefill.as_ref().is_some_and(|l| l.tokens == PLAN_TOKENS);
         let op = if own { None } else {
-            Some(crate::plan::build(&self.p.model, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: PLAN_TOKENS, ctx: self.p.budget.ctx }))
+            Some(crate::plan::build(&self.p.model, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: PLAN_TOKENS, ctx: self.p.budget.ctx, verify_rows: vec![] }))
         };
         let p = op.as_ref().unwrap_or(self.p);
         let (Some(l), Some(g)) = (p.moe_layer_prefill.clone(), p.moe_prefill.clone()) else {
