@@ -3111,9 +3111,11 @@ const unsigned char* __restrict__ Pi, const unsigned* __restrict__ Ti, const uns
     const uint4 q = s < 2 ? a : b;
     const unsigned e = s == 0 ? ex.x : s == 1 ? ex.y : s == 2 ? ex.z : ex.w;
     float f[8]; decode8((s & 1) ? q.z : q.x, (s & 1) ? q.w : q.y, e, base, s * H + 8 * t, esc, range, f);
-    unsigned* wp = reinterpret_cast<unsigned*>(&w[s]);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) wp[j] = (__float_as_uint(f[2 * j]) >> 16) | (__float_as_uint(f[2 * j + 1]) & 0xffff0000u);
+    // The four words by name (indexing past .x through an unsigned* would be undefined behaviour).
+    w[s] = make_uint4((__float_as_uint(f[0]) >> 16) | (__float_as_uint(f[1]) & 0xffff0000u),
+                      (__float_as_uint(f[2]) >> 16) | (__float_as_uint(f[3]) & 0xffff0000u),
+                      (__float_as_uint(f[4]) >> 16) | (__float_as_uint(f[5]) & 0xffff0000u),
+                      (__float_as_uint(f[6]) >> 16) | (__float_as_uint(f[7]) & 0xffff0000u));
   }
 "#)];
 
