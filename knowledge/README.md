@@ -93,8 +93,8 @@ which measurements it rests on.
   read 2026-12-24; no license, ideas only). Before sizing a ticket, work out what the step can gain: a
   kernel that takes a share f of the step and gets s times faster saves f × (1 − 1/s) of the step's time, if it runs
   alone and nothing else changes. At f = 10% and s = 3.91 that is 7.4%. Where kernels overlap, as they do in our step
-  traces, this is an upper bound: only the time the next operation spends waiting for this kernel can be saved. A 10 ms
-  kernel that runs entirely beside an independent 20 ms one saves nothing, however fast it gets.
+  traces, this is an upper bound: the step gets shorter only as far as its critical path, through this kernel and the
+  work that depends on it, does.
 - **Session bandwidth varies a few percent from day to day.** The Llama `gemv_lm_head` reference read 235–251 GB/s on
   different days. Compare a change against a measurement from the same session.
 - **Judging a change against a base.** One run of each build is one sample, and timing can drift within a session
