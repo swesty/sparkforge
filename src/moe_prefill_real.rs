@@ -11,7 +11,7 @@
 //! ([`mp::inter_stage`]). down: decode's down runs on those stored rows, dequantized, and the
 //! ordered-mode output is held below 1/64; the production atomic output is held to its bound
 //! against the ordered one ([`mp::atomic_steps`]), as its BF16 adds round at the running sum (about
-//! 0.01 of a token's largest value). The plain W4A16 gap (about 0.1) is printed beside them.
+//! 0.01 of a token's largest value), column by column. The plain W4A16 gap (about 0.1) is printed beside them.
 use crate::config::ModelSpec;
 use crate::load_plan::LoadPlan;
 use crate::moe_prefill::{self as mp, Combine};

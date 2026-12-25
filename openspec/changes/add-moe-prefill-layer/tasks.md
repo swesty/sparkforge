@@ -67,7 +67,7 @@ sparkforge-probes `SHA-777-moe-prefill-layer/` first.
   layer at 4K and 16K and for the router's own ids. Verify: `verify --moe-routes <probes>/SHA-759-moe-prefill-routes/routes`
   on spark-5 passes 97 table rows; with only `l47.bin` present it runs one layer and says so.
 - [x] 5.3 Add the shared-copy row and the layer rows (ordered against the f64 reference, a repeat bitwise, atomic
-  against ordered within k + 1 half-steps). Verify: they pass on spark-5, and a mutation that skips the shared write
+  against ordered within its bound). Verify: they pass on spark-5, and a mutation that skips the shared write
   fails the layer row, naming the first token.
 
 ## 6. Bench

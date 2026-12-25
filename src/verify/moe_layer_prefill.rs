@@ -16,8 +16,8 @@ use cudarc::driver::CudaSlice;
 
 /// The plan the checks compile for: the production chunk, so a 16,384-token table fits it.
 pub const PLAN_TOKENS: u32 = 16_384;
-/// The layer call's chunk (gpu-verification "The MoE prefill layer is checked against a staged f64
-/// reference").
+/// The layer call's chunk, or the plan's tokens if fewer (gpu-verification "The MoE prefill layer
+/// is checked against a staged f64 reference").
 pub const LAYER_TOKENS: u32 = 4096;
 /// The replayed-route chunks whose device tables are checked.
 pub const TABLE_CHUNKS: [u32; 2] = [4096, 16_384];
@@ -133,46 +133,75 @@ struct Outputs {
 /// BF16 NaN, the accumulator's preset: a layer call overwrites every element it owns.
 const NAN_BF16: u16 = 0x7fc0;
 
+/// Fills every scratch buffer a layer call writes after the route table with 0xff bytes: NaN in
+/// f32 and BF16, and in NVFP4 rows a NaN block scale.
+fn poison(s: &std::sync::Arc<cudarc::driver::CudaStream>, sc: &mut mp::MoePrefillScratch) -> Result<()> {
+    fn fill<T>(s: &std::sync::Arc<cudarc::driver::CudaStream>, b: &mut CudaSlice<T>) -> Result<()> {
+        use cudarc::driver::DevicePtrMut;
+        let n = b.num_bytes();
+        let (ptr, _sync) = b.device_ptr_mut(s);
+        // SAFETY: the whole allocation, on its own stream.
+        unsafe { cudarc::driver::result::memset_d8_async(ptr, 0xff, n, s.cu_stream())? };
+        Ok(())
+    }
+    fill(s, &mut sc.q)?;
+    fill(s, &mut sc.inter)?;
+    fill(s, &mut sc.shared_gate_up)?;
+    fill(s, &mut sc.shared_act)?;
+    fill(s, &mut sc.shared_out)?;
+    if let Some(d) = sc.down_rows.as_mut() {
+        fill(s, d)?;
+    }
+    Ok(())
+}
+
 impl Ctx<'_> {
-    /// The MoE-layer prefill checks on kernels generated for [`PLAN_TOKENS`] (this run's own when its
-    /// plan is that size). A kernel missing from the engine is reported by the coverage guard.
+    /// The MoE-layer prefill checks on this run's own engine and plan (codex-review
+    /// fp:589b74101d6e: they are the kernels the run credits), on a chunk of [`LAYER_TOKENS`] or the
+    /// plan's tokens if fewer. When the plan is not [`PLAN_TOKENS`], the same checks run again on
+    /// kernels generated for it, which then replay the route tables and run the bench. A kernel
+    /// missing from the engine is reported by the coverage guard.
     pub(super) fn moe_layer_prefill(&mut self) -> Result<()> {
-        let (Some(_), Some(_)) = (&self.p.moe_layer_prefill, &self.p.moe_prefill) else { return Ok(()) };
+        let (Some(l), Some(g)) = (self.p.moe_layer_prefill.clone(), self.p.moe_prefill.clone()) else { return Ok(()) };
         if MOE_LAYER_PREFILL_KERNELS.iter().any(|k| kernel(self.g, self.e, k).is_none()) {
             return Ok(());
         }
-        let own = self.p.moe_layer_prefill.as_ref().is_some_and(|l| l.tokens == PLAN_TOKENS);
-        let op = if own { None } else {
-            Some(crate::plan::build(&self.p.model, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: PLAN_TOKENS, ctx: self.p.budget.ctx, verify_rows: vec![] }))
-        };
-        let p = op.as_ref().unwrap_or(self.p);
-        let (Some(l), Some(g)) = (p.moe_layer_prefill.clone(), p.moe_prefill.clone()) else {
+        let own = l.tokens == PLAN_TOKENS;
+        let e = self.e;
+        self.layer_suite(e, &l, &g, own).with_context(|| format!("the {}-token plan", l.tokens))?;
+        if own {
+            return Ok(());
+        }
+        let op = crate::plan::build(&self.p.model, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: PLAN_TOKENS, ctx: self.p.budget.ctx, verify_rows: vec![] });
+        let (Some(l), Some(g)) = (op.moe_layer_prefill.clone(), op.moe_prefill.clone()) else {
             for k in MOE_LAYER_PREFILL_KERNELS.iter().filter(|k| **k != "silu_mul") {
                 self.rows.push(Row { kernel: (*k).into(), case: format!("no MoE-layer prefill plan at {PLAN_TOKENS} tokens"), err: f64::INFINITY,
                     us: None, gbs: None, covers: vec![(*k).into()], skipped: false });
             }
             return Ok(());
         };
-        let oe = match &op {
-            None => None,
-            Some(op) => {
-                let oe = Engine::load(&crate::codegen::generate(op), &self.o.cuda_include).context("compiling the MoE-layer kernels for 16,384 tokens")?;
-                // SAFETY: as for the grouped checks' second engine, one stream and no cross-stream use.
-                unsafe { oe.ctx().disable_event_tracking() };
-                Some(oe)
-            }
-        };
-        let e = oe.as_ref().unwrap_or(self.e);
-        self.shared_copy_check(e, &l).context("BF16 shared copy")?;
-        let random = RandomLayer::generate(&mut self.rng, &l, &g, self.o.seed)?;
+        let oe = Engine::load(&crate::codegen::generate(&op), &self.o.cuda_include).context("compiling the MoE-layer kernels for 16,384 tokens")?;
+        // SAFETY: as for the grouped checks' second engine, one stream and no cross-stream use.
+        unsafe { oe.ctx().disable_event_tracking() };
+        self.layer_suite(&oe, &l, &g, true).context("the 16,384-token plan")
+    }
+
+    /// The shared copy and the layer call on `e`'s kernels for `l`; with `routes`, the replayed
+    /// route tables and (with `--bench`) the bench as well.
+    fn layer_suite(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, routes: bool) -> Result<()> {
+        self.shared_copy_check(e, l).context("BF16 shared copy")?;
+        let random = RandomLayer::generate(&mut self.rng, l, g, self.o.seed)?;
         let dev = DeviceLayer::upload(e, &random)?;
-        let mut scratch = mp::MoePrefillScratch::new(e.stream(), &l, &g, true)?;
-        let check_err = self.layer_check(e, &l, &g, &random, &dev, &mut scratch).context("MoE prefill layer")?;
+        let mut scratch = mp::MoePrefillScratch::new(e.stream(), l, g, true)?;
+        let check_err = self.layer_check(e, l, g, &random, &dev, &mut scratch).context("MoE prefill layer")?;
+        if !routes {
+            return Ok(());
+        }
         match self.o.moe_routes.clone() {
             Some(dir) => {
-                self.replayed_tables(e, &l, &g, &dir, &mut scratch).context("replayed route tables")?;
+                self.replayed_tables(e, l, g, &dir, &mut scratch).context("replayed route tables")?;
                 if self.o.bench {
-                    self.layer_bench(e, &l, &g, &random, &dev, &mut scratch, &dir, check_err).context("MoE prefill bench")?;
+                    self.layer_bench(e, l, g, &random, &dev, &mut scratch, &dir, check_err).context("MoE prefill bench")?;
                 }
             }
             None => self.rows.push(Row::skip("moe_route_scatter", format!("replayed tables {}", mp::SKIP_NO_ROUTES))),
@@ -215,11 +244,13 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    /// One layer call in each mode on [`LAYER_TOKENS`] random tokens, every stage checked.
+    /// One layer call in each mode on [`LAYER_TOKENS`] random tokens (the plan's tokens if fewer),
+    /// every stage checked. Every scratch buffer is poisoned before each call, so a stage that did
+    /// not run in one mode leaves NaN or out-of-range bytes for the checks to find.
     fn layer_check(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, r: &RandomLayer, dev: &DeviceLayer,
                    scratch: &mut mp::MoePrefillScratch) -> Result<f64> {
         let s = e.stream().clone();
-        let t = LAYER_TOKENS;
+        let t = LAYER_TOKENS.min(l.tokens);
         let (tu, k, h, si, ne) = (t as usize, l.topk as usize, l.hidden as usize, l.shared_inter as usize, l.experts as usize);
         let x = self.rng.bf16(tu * h);
         let d_x = s.memcpy_stod(&x)?;
@@ -229,6 +260,7 @@ impl Ctx<'_> {
         let mut acc = s.memcpy_stod(&vec![NAN_BF16; tu * h])?;
         let run = |mode: Combine, scratch: &mut mp::MoePrefillScratch, acc: &mut CudaSlice<u16>| -> Result<Vec<u16>> {
             s.memcpy_htod(&vec![NAN_BF16; tu * h], acc)?;
+            poison(&s, scratch)?;
             mp::layer(e, l, g, &w, &d_x, t, scratch, acc, mode)?;
             s.synchronize()?;
             Ok(s.memcpy_dtov(acc)?)
@@ -247,8 +279,13 @@ impl Ctx<'_> {
             shared_out: s.memcpy_dtov(&scratch.shared_out.slice(0..tu * h))?,
             acc: acc_ordered,
         };
+        let qn = tu * crate::fp4::quant_row_bytes(h);
+        let q = s.memcpy_dtov(&scratch.q.slice(0..qn))?;
         let acc_repeat = run(Combine::Ordered, scratch, &mut acc)?;
         let acc_atomic = run(Combine::Atomic, scratch, &mut acc)?;
+        // The atomic call's quantized x and intermediate are the ordered call's, bitwise: the same x
+        // and routes, and each was poisoned before the call.
+        let atomic_same = s.memcpy_dtov(&scratch.q.slice(0..qn))? == q && s.memcpy_dtov(&scratch.inter.slice(0..out.inter.len()))? == out.inter;
         // The seed the routed rows add into, for the atomic bound.
         mp::shared_seed(e, l, g, &w, &d_x, t, scratch, &mut acc)?;
         s.synchronize()?;
@@ -265,6 +302,7 @@ impl Ctx<'_> {
         let errs = [
             self.router_rows(l, r, &x, &out)?,
             self.table_row(g, &out, "router ids")?,
+            self.routed_rows(g, r, &x, &q, &out, atomic_same)?,
             self.shared_rows(l, &x, &gu_bf16, &dn_bf16, &out),
             self.layer_rows(l, g, r, &x, &gu_bf16, &dn_bf16, &out, &acc_repeat, &acc_atomic, &seed)?,
         ];
@@ -342,6 +380,21 @@ impl Ctx<'_> {
         Ok(err)
     }
 
+    /// The routed experts' quantized x and intermediate against the host, from x alone
+    /// ([`mp::routed_check`]), and the atomic call's against the ordered call's.
+    fn routed_rows(&mut self, g: &MoePrefillPlan, r: &RandomLayer, x: &[u16], q: &[u8], out: &Outputs, atomic_same: bool) -> Result<f64> {
+        let tu = out.table.tokens as usize;
+        let tokens = super::moe_prefill::distinct(&mut self.rng, tu, SAMPLED_TOKENS);
+        let cols = super::moe_prefill::distinct(&mut self.rng, g.inter as usize, SAMPLED_COLS);
+        let c = mp::routed_check(&r.syn.bank(), x, r.syn.input_scale[0], &out.table, q, &out.inter, &tokens, &cols)?;
+        let err_q = if c.quant_bad == 0 { 0.0 } else { f64::INFINITY };
+        self.push("quant_fp4_rows", format!("{tu} tok, in the layer call: {} bytes differ from the host quantizer", c.quant_bad), err_q, None, 0.0);
+        let err_gu = if atomic_same { c.gate_up_err } else { f64::INFINITY };
+        self.push("gemm_moe_gate_up_fp4", format!("{tu} tok, in the layer call: {} rows from the host's quantized x ({SAMPLED_TOKENS} tok every column, the rest at {SAMPLED_COLS}), {} saturated; atomic call's q and intermediate {}",
+            c.rows, c.saturated, if atomic_same { "equal the ordered call's" } else { "DIFFER from the ordered call's" }), err_gu, None, 0.0);
+        Ok(err_q.max(err_gu))
+    }
+
     /// The shared GEMMs, each against f64 from the device's own input: gate·up from x and the BF16
     /// copy; down from the device's activation.
     fn shared_rows(&mut self, l: &MoeLayerPrefillPlan, x: &[u16], gu: &[u16], dn: &[u16], out: &Outputs) -> f64 {
@@ -371,7 +424,8 @@ impl Ctx<'_> {
 
     /// The whole layer in ordered mode against f64 (the shared expert from x through the BF16 copy
     /// and the gate's sigmoid, plus the routed experts from the device's ids, weights and
-    /// intermediate); a repeat bitwise; the atomic mode within k + 1 BF16 half-steps per token.
+    /// intermediate, checked from x alone in [`Ctx::routed_rows`]); a repeat bitwise; the atomic mode
+    /// within its bound ([`mp::atomic_steps`]).
     #[allow(clippy::too_many_arguments)]
     fn layer_rows(&mut self, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, r: &RandomLayer, x: &[u16], gu: &[u16], dn: &[u16], out: &Outputs,
                   repeat: &[u16], atomic: &[u16], seed: &[u16]) -> Result<f64> {
@@ -419,7 +473,7 @@ impl Ctx<'_> {
         let differ = out.acc.iter().zip(repeat).filter(|(a, b)| a != b).count();
         self.push_covering("moe_prefill_shared_combine", &covers, format!("{tu} tok: ordered repeat over a NaN accumulator, {differ} differ"),
             if differ == 0 { 0.0 } else { f64::INFINITY }, None, 0.0);
-        // Atomic: within k + 1 BF16 half-steps at the token's largest partial sum (`atomic_steps`).
+        // Atomic: within its bound, column by column (`atomic_steps`).
         let (mut worst, mut at) = (0f64, 0usize);
         for t in 0..tu {
             let rows: Vec<&[f32]> = out.table.slot_row[t * k..][..k].iter().map(|&r| &out.down_rows[r as usize * h..][..h]).collect();
@@ -429,7 +483,7 @@ impl Ctx<'_> {
             }
         }
         let atomic_err = if worst <= 1.0 { 0.0 } else { f64::INFINITY };
-        self.push_covering("moe_prefill_shared_combine", &covers, format!("{tu} tok: atomic at {worst:.2} of k + 1 half-steps (at the token's largest partial sum) from the ordered (worst token {at})"),
+        self.push_covering("moe_prefill_shared_combine", &covers, format!("{tu} tok: atomic at {worst:.2} of its bound from the ordered (worst token {at})"),
             atomic_err, None, 0.0);
         Ok(err.max(if differ == 0 { 0.0 } else { f64::INFINITY }).max(atomic_err))
     }

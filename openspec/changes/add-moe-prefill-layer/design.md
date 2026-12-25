@@ -126,7 +126,8 @@ Order within a layer call:
 
 - **Why:** no extra pass over `[T][H]` and no clearing of the accumulator; the caller's stale contents never matter.
 - **Rounding:** gate·up output, gated product and each routed add round to BF16. Decode rounds the whole sum once.
-  The atomic-versus-ordered bound becomes k + 1 half-steps, counting the seed's rounding (spec: the layer check).
+  The atomic-versus-ordered bound counts the seed's rounding, each row's rounding to BF16 before its add, and the
+  running sums' growth past a power of two (spec: the layer check, "Atomic adds round at the running sum").
 - **Alternative:** add the shared output last, after the routed sum. That needs a cleared accumulator and one more read
   and write of `[T][H]`.
 

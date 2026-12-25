@@ -21,15 +21,7 @@ pub const CHUNKS: [u32; 2] = [4096, 16_384];
 const SAMPLED_TOKENS: usize = 8;
 
 /// `f(0..n)` over the machine's cores, in order.
-pub(super) fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism().map_or(8, |c| c.get()).min(n.max(1));
-    let per = n.div_ceil(threads.max(1)).max(1);
-    let f = &f;
-    std::thread::scope(|sc| {
-        let parts: Vec<_> = (0..n).step_by(per).map(|lo| sc.spawn(move || (lo..(lo + per).min(n)).map(f).collect::<Vec<T>>())).collect();
-        parts.into_iter().flat_map(|p| p.join().expect("a reference thread panicked")).collect()
-    })
-}
+pub(super) use crate::moe_prefill::par_map;
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()

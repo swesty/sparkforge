@@ -222,6 +222,23 @@ pub struct GemmTile {
 /// rows land in 8 distinct 4-bank groups at both 32- and 64-wide K tiles.
 pub const GEMM_ROW_PAD: u32 = 8;
 
+impl GemmTile {
+    /// Threads per CTA as the generated kernel computes them, (BM / 64) x (BN / WN) warps: from the
+    /// fields its source pins, not the stored `warps` a modified plan could change
+    /// (codex-review fp:e920ba112dff).
+    pub fn threads(&self) -> u32 {
+        self.bm / 64 * (self.bn / self.warp_n.max(1)) * 32
+    }
+    /// Dynamic shared memory the generated kernel stages: STAGES x (BM + BN) rows of BK + pad BF16.
+    pub fn smem(&self) -> u32 {
+        self.stages * (self.bm + self.bn) * (self.bk + GEMM_ROW_PAD) * 2
+    }
+    /// CTAs for `rows` activation rows: the M tiles times the N tiles.
+    pub fn grid(&self, rows: u32) -> u32 {
+        rows.div_ceil(self.bm) * (self.n / self.bn.max(1))
+    }
+}
+
 /// Plan notes for the dense attention features `model-config` flags rather than rejects. The gap
 /// report (`crate::gaps`) lists them with the same words.
 pub const QK_NORM_NOTE: &str = "q/k per-head RMSNorm (q_norm/k_norm) is not generated yet: decode output is wrong for this model until it is";
@@ -728,6 +745,14 @@ pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefil
     } else {
         missing.extend(want("shared gate·up", "shared_gate_up", WeightFormat::Mxfp8, None));
         missing.extend(want("shared down", "shared_down", WeightFormat::Mxfp8, None));
+    }
+    // The shared expert's silu_mul runs one token per grid row, and the route scan one expert per
+    // thread of one block (codex-review fp:d2f0092d5750).
+    if g.tokens > CUDA_MAX_GRID_Y {
+        missing.push(format!("a {}-token chunk is over CUDA's grid height of {CUDA_MAX_GRID_Y}, one token per row of the shared silu_mul", g.tokens));
+    }
+    if e.num_experts.div_ceil(32) * 32 > 1024 {
+        missing.push(format!("{} experts are over the route scan's one block of 1,024 threads", e.num_experts));
     }
     if !missing.is_empty() {
         notes.push(format!("no MoE-layer prefill plan (router, top-k, device route table, BF16 shared expert): {}", missing.join("; ")));

@@ -1,6 +1,8 @@
 //! The whole MoE layer at prefill (OpenSpec change `add-moe-prefill-layer`): the MoE-layer prefill
 //! plan (kernel-planning), the generated kernels (kernel-codegen) and the host checks of the layer
 //! call, the device route table and the shared expert's BF16 copy.
+mod common;
+
 use serde_json::{json, Value};
 use sparkforge::config::ModelSpec;
 use sparkforge::plan::{self, MoeLayerPrefillPlan};
@@ -183,7 +185,7 @@ fn flash_next_generates_the_three_layer_gemms_with_the_plans_launch() {
 
 // ---- 3.3: the device route-table build's host check ----
 
-use sparkforge::moe_prefill::{check_layer, check_table_build, layer_needs, needs, Bound, Combine, GroupedLayer, LAYER_ARGS, ROUTE_ARGS};
+use sparkforge::moe_prefill::{check_layer, check_table_build, layer_launches, layer_needs, needs, Bound, Combine, GroupedLayer, LAYER_ARGS, ROUTE_ARGS};
 use sparkforge::plan::MoePrefillPlan;
 
 #[test]
@@ -408,8 +410,8 @@ fn first_difference_names_the_field_and_index() {
 
 #[test]
 fn route_files_lists_only_the_present_layers_in_order() {
-    let d = std::env::temp_dir().join(format!("sf-route-files-{}", std::process::id()));
-    std::fs::create_dir_all(&d).unwrap();
+    // A directory this test creates and alone removes (codex-review fp:11df6fa222ea).
+    let d = common::dir("route-files");
     for l in [47, 0, 7] {
         std::fs::write(d.join(format!("l{l:02}.bin")), b"x").unwrap();
     }
@@ -593,32 +595,112 @@ fn the_intermediate_stage_scores_flips_in_steps_and_a_shuffled_row_fails() {
 }
 
 #[test]
-fn the_atomic_output_is_scored_in_half_steps_at_the_largest_partial_sum() {
+fn the_atomic_output_is_scored_in_half_steps_at_a_bound_on_every_running_sum() {
     use sparkforge::moe_prefill::atomic_steps;
     use sparkforge::reference::f2bf;
-    // Two rows of 3.0 on a seed of 2.0: the ordered output is 8.0 and the largest partial sum
-    // |seed| + sum |row| is 8.0, whose BF16 half step is 2^(3-8) = 1/32; k + 1 = 3 of them is 3/32.
+    // Two rows of 3.0 on a seed of 2.0: the ordered output is 8.0, M = |seed| + sum |row| = 8.0, and
+    // U = (1 + 2^-8)^3 M is in [8, 16), whose BF16 half step is 2^(3-8) = 1/32. Both rows are exact
+    // in BF16, so the bound is 3/32 plus the f32 sum's 2 * 2^-24 * U.
     let rows: [&[f32]; 2] = [&[3.0], &[3.0]];
     let (seed, ordered) = ([f2bf(2.0)], [f2bf(8.0)]);
+    let allow = 3.0 / 32.0 + 2.0 * 2f64.powi(-24) * 8.0 * (1.0 + 2f64.powi(-8)).powi(3);
     assert_eq!(atomic_steps(&seed, &ordered, &ordered, &rows), 0.0);
-    assert_eq!(atomic_steps(&seed, &ordered, &[f2bf(8.0625)], &rows), 0.0625 / (3.0 / 32.0));
+    assert!((atomic_steps(&seed, &ordered, &[f2bf(8.0625)], &rows) - 0.0625 / allow).abs() < 1e-12);
     assert!(atomic_steps(&seed, &ordered, &[f2bf(8.125)], &rows) > 1.0);
     assert_eq!(atomic_steps(&seed, &ordered, &[f2bf(f32::NAN)], &rows), f64::INFINITY);
+    // Two columns: each is held to its own bound, and the result is the worse one.
+    let rows2: [&[f32]; 2] = [&[3.0, 0.5], &[3.0, 0.5]];
+    // Column 1 sums to 1 (H = 2^-8, bound 3/256): 2^-7 passes there, and 2^-6 fails, though both are
+    // under column 0's bound of 3/32.
+    let r = atomic_steps(&[f2bf(2.0), f2bf(0.0)], &[f2bf(8.0), f2bf(1.0)], &[f2bf(8.0), f2bf(1.0078125)], &rows2);
+    assert!(r > 0.6 && r < 0.7, "{r}");
+    let r = atomic_steps(&[f2bf(2.0), f2bf(0.0)], &[f2bf(8.0), f2bf(1.0)], &[f2bf(8.0), f2bf(1.015625)], &rows2);
+    assert!(r > 1.0, "a 2^-6 error at a sum of 1 is over its own bound, {r}");
 }
 
 #[test]
 fn the_atomic_bound_takes_the_real_seed_not_one_inferred_below_a_power_of_two() {
     // codex-review fp:fbf452fceaf6: a zero seed and rows of 1023/1024 then nine zeros, ordered output
-    // 1. Inferring the seed from the rounded output (1/1024) put the largest partial sum at 1 and
-    // allowed 11/256; with the real seed it is 1023/1024, whose half step is 2^-9, so 11/512, and an
-    // atomic output of 1.03125 fails.
+    // 1. M = 1023/1024 and U = (1 + 2^-8)^11 M is in [1, 2): H = 2^-8. One nonzero row, which rounds
+    // to 1 in BF16 (an error of 1/1024): the bound is 2 H + 1/1024 + 10 * 2^-24 * U, about 2.25/256,
+    // and an atomic output of 1.03125 (8/256 away) fails.
     use sparkforge::moe_prefill::atomic_steps;
     use sparkforge::reference::f2bf;
     let mut v: Vec<Vec<f32>> = vec![vec![1023.0 / 1024.0]];
     v.extend((0..9).map(|_| vec![0.0]));
     let rows: Vec<&[f32]> = v.iter().map(|r| r.as_slice()).collect();
+    let u = (1.0 + 2f64.powi(-8)).powi(11) * 1023.0 / 1024.0;
+    let allow = 2.0 / 256.0 + 1.0 / 1024.0 + 10.0 * 2f64.powi(-24) * u;
     let r = atomic_steps(&[f2bf(0.0)], &[f2bf(1.0)], &[f2bf(1.03125)], &rows);
-    assert!((r - (1.0 / 32.0) / (11.0 / 512.0)).abs() < 1e-12 && r > 1.0, "{r}");
+    assert!((r - (1.0 / 32.0) / allow).abs() < 1e-12 && r > 1.0, "{r}");
+}
+
+#[test]
+fn the_atomic_bound_holds_when_running_sums_cross_a_power_of_two_above_the_exact_sum() {
+    // codex-review fp:a9d3a2c36843: a seed of 1.9453125, then seven rows of 33/8192 and three of
+    // 66/8192, added in that order. The exact sum 1.99768... rounds to 2 in ordered mode. Each of the
+    // first seven BF16 adds rounds up to 2, after which the spacing is 2^-6, and the last three round
+    // up to 2.046875: 12/256 away. The old bound took its step at M < 2 (11/256) and failed it; the
+    // step taken at U = (1 + 2^-8)^11 M >= 2 is 2^-7, so the bound is 11 * 2^-7 = 22/256.
+    use sparkforge::moe_prefill::atomic_steps;
+    use sparkforge::reference::{bf2f, f2bf};
+    let mut v: Vec<f32> = vec![33.0 / 8192.0; 7];
+    v.extend([66.0 / 8192.0; 3]);
+    let seed = f2bf(1.9453125);
+    let atomic = v.iter().fold(seed, |s, &r| f2bf(bf2f(s) + bf2f(f2bf(r))));
+    let ordered = f2bf(bf2f(seed) + v.iter().sum::<f32>());
+    assert_eq!((bf2f(ordered), bf2f(atomic)), (2.0, 2.046875), "the device's add order, replayed");
+    let rows: Vec<[f32; 1]> = v.iter().map(|&r| [r]).collect();
+    let rows: Vec<&[f32]> = rows.iter().map(|r| r.as_slice()).collect();
+    let r = atomic_steps(&[seed], &[ordered], &[atomic], &rows);
+    let allow = 22.0 / 256.0 + 10.0 * 2f64.powi(-24) * (1.0 + 2f64.powi(-8)).powi(11) * (1.9453125 + 429.0 / 8192.0);
+    assert!((r - (12.0 / 256.0) / allow).abs() < 1e-12 && r <= 1.0, "{r}");
+}
+
+#[test]
+fn a_tile_launches_the_threads_and_shared_memory_its_pinned_fields_make() {
+    // codex-review fp:e920ba112dff: the launch derives both from BM, BN, BK, stages and the warp
+    // width (which the compiled source pins), so they must equal what the planner stored, on every
+    // tile it plans.
+    for tokens in [2048, 16_384] {
+        let p = plan_at(&raw(), tokens, &GB10);
+        let l = p.moe_layer_prefill.as_ref().unwrap();
+        for t in p.gemm.iter().chain([&l.router, &l.shared_gate_up, &l.shared_down]) {
+            assert_eq!((t.threads(), t.smem()), (t.warps * 32, t.smem_bytes), "{}", t.linear);
+        }
+    }
+    // A plan changed after the engine was built is refused, whichever field changed.
+    let (l0, g) = plans(16_384);
+    let f = fakes(&g);
+    let x = experts(&g, &f);
+    let mut l = l0.clone();
+    l.router.smem_bytes = 0;
+    let e = format!("{:#}", check_layer(&l, &g, &x, 16_384, Combine::Atomic, &bind_layer(&l, &g, 16_384)).unwrap_err());
+    assert!(e.contains(&format!("the router GEMM tile stores {} warps and 0 bytes of shared memory; its BM, BN, BK, stages and warp width make {} and {}",
+        l0.router.warps, l0.router.warps, l0.router.smem_bytes)), "{e}");
+    let mut l = l0.clone();
+    l.shared_down.warps += 1;
+    let e = format!("{:#}", check_layer(&l, &g, &x, 16_384, Combine::Atomic, &bind_layer(&l, &g, 16_384)).unwrap_err());
+    assert!(e.contains("the shared down GEMM tile stores"), "{e}");
+}
+
+#[test]
+fn a_chunk_over_the_grid_height_gets_no_layer_plan_and_a_call_over_it_is_refused() {
+    // codex-review fp:d2f0092d5750: the shared silu_mul runs one token per grid row, so 65,535 tokens
+    // is the largest chunk. The planner refuses 65,536 with a note.
+    let p = plan_at(&raw(), 65_536, &GB10);
+    assert!(p.moe_prefill.is_some() && p.moe_layer_prefill.is_none());
+    assert!(p.notes.iter().any(|n| n.contains("a 65536-token chunk is over CUDA's grid height of 65535, one token per row of the shared silu_mul")), "{:?}", p.notes);
+    let (l, g) = plans(65_535);
+    let f = fakes(&g);
+    let x = experts(&g, &f);
+    check_layer(&l, &g, &x, 65_535, Combine::Atomic, &bind_layer(&l, &g, 65_535)).unwrap();
+    assert_eq!(layer_launches(&l, &g, 65_535).iter().find(|c| c.kernel == "silu_mul").unwrap().grid, [1, 65_535, 1]);
+    // A plan stretched past it is refused before any launch, naming the kernel.
+    let (mut l, mut g) = (l, g);
+    (l.tokens, g.tokens) = (65_536, 65_536);
+    let e = format!("{:#}", check_layer(&l, &g, &x, 65_536, Combine::Atomic, &bind_layer(&l, &g, 65_536)).unwrap_err());
+    assert!(e.contains("a 65536-token call launches silu_mul on a grid of 1 x 65536 x 1 with 256 threads"), "{e}");
 }
 
 #[test]
@@ -667,4 +749,49 @@ fn a_reused_route_table_must_match_the_plans_shape_and_hold_the_chunk() {
     let one = max_tiles(1, 10, 512, g.bm) as usize;
     let e = format!("{:#}", check_route_reuse(shape, 10, one, &l, &g, 4096).unwrap_err());
     assert_eq!(e, format!("the route table's buffers hold 10 rows and {one} M-tiles; 4096 tokens need 40960 and {}", max_tiles(4096, 10, 512, g.bm)));
+}
+
+// ---- codex-review fp:247f27d74360: the routed intermediate, from x alone ----
+
+#[test]
+fn the_routed_check_rebuilds_the_intermediate_from_x_and_catches_one_that_never_ran() {
+    use sparkforge::fp4::{self, quantize_rows, quantize_rows_f32};
+    use sparkforge::moe_prefill::{routed_check, RouteTable, Synthetic};
+    let (e, h, i, k, t) = (8usize, 256usize, 128usize, 2usize, 16usize);
+    let mut rng = sparkforge::reference::Rng(0x777);
+    let sample = rng.bf16(64 * h);
+    let s = Synthetic::generate(e, h, i, &sample, 5).unwrap();
+    let bank = s.bank();
+    let x = rng.bf16(t * h);
+    let ids: Vec<i32> = (0..t).flat_map(|tok| [(tok % e) as i32, ((tok + 3) % e) as i32]).collect();
+    let weights = vec![0.5f32; t * k];
+    let table = RouteTable::build(&ids, &weights, t as u32, k as u32, e as u32, 64).unwrap();
+    let row_expert = table.row_expert().unwrap();
+    let (qh, all) = (fp4::quant_row_bytes(h), (0..i).collect::<Vec<_>>());
+    // What the device stores: x quantized at the layer's gate/up input scale, then each sorted row's
+    // SiLU(gate) x up quantized at its expert's down input scale.
+    let inter_of = |x: &[u16]| -> Vec<u8> {
+        let q = quantize_rows(x, h, fp4::global_scale(s.input_scale[0]));
+        (0..table.rows()).flat_map(|r| {
+            let (tok, ex) = (table.row_token[r] as usize, row_expert[r] as usize);
+            let v: Vec<f32> = bank.gate_up(&q[tok * qh..][..qh], ex, &all).unwrap().iter().map(|&v| v as f32).collect();
+            quantize_rows_f32(&v, i, fp4::global_scale(s.input_scale[ex * 3 + 2]))
+        }).collect()
+    };
+    let q = quantize_rows(&x, h, fp4::global_scale(s.input_scale[0]));
+    let inter = inter_of(&x);
+    let (tokens, cols) = ([1usize, 9], [0usize, 17, 64, 127]);
+    let good = routed_check(&bank, &x, s.input_scale[0], &table, &q, &inter, &tokens, &cols).unwrap();
+    assert_eq!((good.quant_bad, good.gate_up_err, good.rows), (0, 0.0, tokens.len() * k + table.rows()));
+    // A gate_up that never ran: a zeroed intermediate, or the poison bytes left in place.
+    for stale in [vec![0u8; inter.len()], vec![0xffu8; inter.len()]] {
+        let r = routed_check(&bank, &x, s.input_scale[0], &table, &q, &stale, &tokens, &cols).unwrap();
+        assert!(r.gate_up_err > 1.0 / 64.0, "{r:?}");
+    }
+    // An intermediate computed from another x, and a quantized x one byte off.
+    let other = inter_of(&rng.bf16(t * h));
+    assert!(routed_check(&bank, &x, s.input_scale[0], &table, &q, &other, &tokens, &cols).unwrap().gate_up_err > 1.0 / 64.0);
+    let mut q1 = q.clone();
+    q1[5] ^= 0x10;
+    assert_eq!(routed_check(&bank, &x, s.input_scale[0], &table, &q1, &inter, &tokens, &cols).unwrap().quant_bad, 1);
 }

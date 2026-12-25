@@ -35,19 +35,32 @@
 
 ### Requirement: The MoE prefill layer is checked against a staged f64 reference
 
-`verify --moe-routes` SHALL run a whole layer call in ordered mode on a 4,096-token chunk and compare its output with an f64 reference. That reference takes the device's ids and routing weights, the BF16 shared copy and the routed experts, and SHALL agree below 1/64. The atomic mode SHALL agree with the ordered one within k + 1 BF16 half-steps per token.
+`verify --moe-routes` SHALL run a whole layer call in ordered mode on a 4,096-token chunk (the plan's chunk if smaller) and compare its output with an f64 reference. The reference takes the device's ids and routing weights, the BF16 shared copy and the routed experts, and SHALL agree below 1/64. The atomic mode SHALL agree with the ordered one within its bound, column by column.
+
+#### Scenario: A plan of another chunk size
+- **WHEN** the verified plan is not 16,384 tokens
+- **THEN** the layer check runs on that plan's own kernels, at its chunk if under 4,096 tokens, and again on kernels generated for 16,384 tokens, which also replay the route tables and run the bench
 
 #### Scenario: Flash Next layer
 - **WHEN** the layer check runs on random experts, a random shared expert and router, and 4,096 tokens
 - **THEN** the ordered output is below 1/64 of the reference, a repeat is bitwise identical, and the atomic output is within its bound of the ordered one
 
 #### Scenario: Atomic adds round at the running sum
-- **WHEN** a token's routed rows partly cancel its shared output
-- **THEN** each half-step of the atomic bound is taken at the largest magnitude a partial sum of that token can reach (the shared seed's absolute value plus its routed rows'), not at the final output's
+- **WHEN** a token's routed rows partly cancel its shared output, or its running sums round past a power of two above the exact sum
+- **THEN** the atomic bound for a column is (nz + 1) half-steps plus each row's own BF16 rounding plus the ordered f32 sum's error, with the half-step taken at U = (1 + 2^-8)^(k+1) × (|seed| + Σ|row|), which bounds every rounded running sum in any order; nz counts rows that are not zero in BF16
+
 
 #### Scenario: Shared expert left out
 - **WHEN** the layer call skips the shared expert's write
 - **THEN** the layer row fails, naming the first token whose shared part is missing
+
+### Requirement: The layer call's routed intermediate is checked from x alone
+
+The layer check SHALL compare the call's quantized x bitwise with the host quantizer, and sampled intermediate rows with the host's f64 `gate_up` of the host-quantized x. It SHALL poison every scratch buffer before each call, and require the atomic call's quantized x and intermediate to equal the ordered call's bitwise.
+
+#### Scenario: A routed stage that did not run
+- **WHEN** the layer call skips the routed `gate_up` in either mode
+- **THEN** the `gemm_moe_gate_up_fp4` row fails, because the intermediate is checked from x alone and the poisoned scratch is left in place
 
 ### Requirement: The MoE prefill bench covers every replayed layer
 

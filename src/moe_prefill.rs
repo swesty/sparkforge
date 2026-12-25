@@ -452,13 +452,67 @@ pub fn check_layer<B>(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, experts: &Gro
                             (&l.shared_down, l.hidden, l.shared_inter, "shared down")] {
         ensure!((t.n, t.k) == (n, k), "{layer}: the {what} GEMM tile is N = {}, K = {}; the layer's dimensions make it N = {n}, K = {k}", t.n, t.k);
     }
+    // A tile's threads and shared memory launch as its pinned fields make them; the stored values
+    // must agree, or the plan was changed after the engine was built (codex-review fp:e920ba112dff).
+    for (t, what) in [(&l.router, "router"), (&l.shared_gate_up, "shared gate_up"), (&l.shared_down, "shared down")] {
+        ensure!(t.warps * 32 == t.threads() && t.smem_bytes == t.smem(),
+            "{layer}: the {what} GEMM tile stores {} warps and {} bytes of shared memory; its BM, BN, BK, stages and warp width make {} and {}",
+            t.warps, t.smem_bytes, t.threads() / 32, t.smem());
+    }
     let tiles = max_tiles(tokens, g.topk, g.experts, g.bm);
     ensure!(tiles <= u64::from(crate::plan::CUDA_MAX_GRID_Y), "{layer}: {tiles} M-tiles are over CUDA's grid height of {}", crate::plan::CUDA_MAX_GRID_Y);
+    for c in layer_launches(l, g, tokens) {
+        let [x, y, z] = c.grid;
+        ensure!(x >= 1 && y >= 1 && z >= 1 && x <= i32::MAX as u32 && y <= crate::plan::CUDA_MAX_GRID_Y && z <= crate::plan::CUDA_MAX_GRID_Y && (1..=1024).contains(&c.block),
+            "{layer}: a {tokens}-token call launches {} on a grid of {x} x {y} x {z} with {} threads, over CUDA's limits (x 2^31 - 1, y and z {}, 1,024 threads)",
+            c.kernel, c.block, crate::plan::CUDA_MAX_GRID_Y);
+    }
     for need in needs(g, tokens, mode).into_iter().filter(|n| !ROUTE_ARGS.contains(&n.arg)).chain(layer_needs(l, tokens)) {
         let b = experts.bound.iter().chain(bound).find(|b| b.arg == need.arg).ok_or_else(|| anyhow::anyhow!("{layer}: no {} buffer is bound", need.arg))?;
         check_bound(layer, &need, b, tokens)?;
     }
     Ok(())
+}
+
+/// One kernel launch of a layer call: its grid and threads per block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub kernel: &'static str,
+    pub grid: [u32; 3],
+    pub block: u32,
+}
+
+/// Threads per block of `moe_route_scan` and `moe_route_scatter`: one per expert, in whole warps.
+pub fn route_threads(experts: u32) -> u32 {
+    experts.div_ceil(32) * 32
+}
+
+/// The grid of the shared expert's `silu_mul`: 8 columns per thread across, one token per row.
+pub fn silu_grid(shared_inter: u32, tokens: u32) -> [u32; 3] {
+    [(shared_inter / 8).div_ceil(256), tokens, 1]
+}
+
+/// Every launch of a `tokens`-token layer call whose geometry the plan sets, as the launch sites
+/// compute it (they call the same functions). [`check_layer`] holds each to CUDA's limits before
+/// anything launches (codex-review fp:d2f0092d5750). The grouped launches sized by the SM count
+/// (`quant_fp4_rows`, `moe_prefill_combine`) are left out.
+pub fn layer_launches(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, tokens: u32) -> Vec<Launch> {
+    let tiles = u32::try_from(max_tiles(tokens, g.topk, g.experts, g.bm)).unwrap_or(u32::MAX);
+    let (blocks, et) = (tokens.div_ceil(l.route_block.max(1)), route_threads(l.experts));
+    let gemm = |kernel, t: &crate::plan::GemmTile| Launch { kernel, grid: [t.grid(tokens), 1, 1], block: t.threads() };
+    vec![
+        gemm("gemm_moe_router", &l.router),
+        Launch { kernel: "moe_prefill_topk", grid: [tokens.div_ceil(8), 1, 1], block: 256 },
+        Launch { kernel: "moe_route_count", grid: [blocks, 1, 1], block: 256 },
+        Launch { kernel: "moe_route_scan", grid: [1, 1, 1], block: et },
+        Launch { kernel: "moe_route_scatter", grid: [blocks, 1, 1], block: et },
+        Launch { kernel: "gemm_moe_gate_up_fp4", grid: [g.inter / 64, tiles, 1], block: 256 },
+        Launch { kernel: "gemm_moe_down_fp4", grid: [g.down_group, tiles, 1], block: 256 },
+        gemm("gemm_moe_shared_gate_up", &l.shared_gate_up),
+        Launch { kernel: "silu_mul", grid: silu_grid(l.shared_inter, tokens), block: 256 },
+        gemm("gemm_moe_shared_down", &l.shared_down),
+        Launch { kernel: "moe_prefill_shared_combine", grid: [tokens.div_ceil(8), 1, 1], block: 256 },
+    ]
 }
 
 /// Fails unless `src`, the source an engine compiled, holds the MoE-layer prefill kernels generated
@@ -695,24 +749,101 @@ pub fn inter_stage(stored: &[u8], act: &[u16], input_scale: f32) -> Result<Inter
     Ok(InterStage { values, worst_steps, flips })
 }
 
+/// `f(0..n)` in order, split across the machine's threads (the f64 references).
+pub fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(8, |c| c.get()).min(n.max(1));
+    let per = n.div_ceil(threads.max(1)).max(1);
+    let f = &f;
+    std::thread::scope(|sc| {
+        let parts: Vec<_> = (0..n).step_by(per).map(|lo| sc.spawn(move || (lo..(lo + per).min(n)).map(f).collect::<Vec<T>>())).collect();
+        parts.into_iter().flat_map(|p| p.join().expect("a reference thread panicked")).collect()
+    })
+}
+
+/// A layer call's routed intermediate, checked independently of the device's own stages
+/// (codex-review fp:247f27d74360): the staged layer reference starts `down` from the device's
+/// intermediate, so a `gate_up` that never ran would pass it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutedCheck {
+    /// Bytes of the device's quantized x that differ from the host quantizer's.
+    pub quant_bad: usize,
+    /// The largest excess of a stored intermediate value over the values that round to its code,
+    /// from the host's f64 SiLU(gate) x up of the host-quantized x, scaled by the largest |want|.
+    pub gate_up_err: f64,
+    /// Sorted rows checked, and values whose reference saturates the code range.
+    pub rows: usize,
+    pub saturated: usize,
+}
+
+/// [`RoutedCheck`] for one layer call: `q` is the device's quantized x (`quant_fp4_rows`, at the
+/// layer's gate/up input scale `input_scale`), `inter` its intermediate rows in `table`'s sorted
+/// order. Every slot of `tokens` is checked at every column, and every row at `cols`, each from the
+/// host's quantization of `x`, not the device's.
+#[allow(clippy::too_many_arguments)]
+pub fn routed_check(bank: &ExpertBank, x: &[u16], input_scale: f32, table: &RouteTable, q: &[u8], inter: &[u8], tokens: &[usize], cols: &[usize]) -> Result<RoutedCheck> {
+    let (h, i, k) = (bank.hidden, bank.inter, table.k as usize);
+    let (qh, qi) = (crate::fp4::quant_row_bytes(h), crate::fp4::quant_row_bytes(i));
+    let host = crate::fp4::quantize_rows(x, h, crate::fp4::global_scale(input_scale));
+    ensure!(q.len() >= host.len(), "{} quantized bytes for {} tokens of {qh}", q.len(), x.len() / h);
+    ensure!(inter.len() >= table.rows() * qi, "{} intermediate bytes for {} rows of {qi}", inter.len(), table.rows());
+    let quant_bad = q.iter().zip(&host).filter(|(a, b)| a != b).count();
+    let row_expert = table.row_expert()?;
+    let every: Vec<usize> = (0..i).collect();
+    let rows: Vec<(usize, &[usize])> = tokens.iter().flat_map(|&t| (0..k).map(move |sl| (t, sl)))
+        .map(|(t, sl)| (table.slot_row[t * k + sl] as usize, &every[..]))
+        .chain((0..table.rows()).map(|r| (r, cols))).collect();
+    let per = par_map(rows.len(), |n| -> Result<(f64, f64, usize)> {
+        let (row, cols) = rows[n];
+        let (tok, ex) = (table.row_token[row] as usize, row_expert[row] as usize);
+        let want = bank.gate_up(&host[tok * qh..][..qh], ex, cols)?;
+        let amax = want.iter().fold(0f64, |a, &v| a.max(v.abs()));
+        let (excess, saturated) = intermediate_excess_counted(&inter[row * qi..][..qi], i, bank.input_scale[ex * 3 + 2], cols, &want);
+        Ok((excess, amax, saturated))
+    }).into_iter().collect::<Result<Vec<_>>>()?;
+    let (excess, amax, saturated) = per.iter().fold((0f64, 0f64, 0usize), |(a, b, c), &(x, y, z)| {
+        (if x.is_nan() || a.is_nan() { f64::NAN } else { a.max(x) }, b.max(y), c + z)
+    });
+    let gate_up_err = if excess.is_finite() { excess / amax.max(1e-30) } else { f64::INFINITY };
+    Ok(RoutedCheck { quant_bad, gate_up_err, rows: rows.len(), saturated })
+}
+
 /// The bound [`InterStage::worst_steps`] is held to: one E2M1 step (at most 2 block-scale units) plus
 /// the half step of rounding (at most 1).
 pub const INTER_STEPS: f64 = 3.0;
 
 /// One token's atomic-mode output against its ordered-mode output, in units of the bound
-/// (gpu-verification "Atomic adds round at the running sum"): k roundings of the running sum and the
-/// ordered mode's one, each at most half a BF16 step at the largest magnitude a partial sum of the
-/// token can reach, |seed| + sum of |row|. `seed` is the shared expert's gated BF16 output the
-/// routed rows add into (read from the device, not inferred from the rounded ordered output, which
-/// near a power of two doubles the bound: codex-review fp:fbf452fceaf6); `rows` are the token's k
-/// weighted f32 `down` rows. At most 1 passes; a NaN or infinite difference is infinite.
+/// (gpu-verification "Atomic adds round at the running sum"), taken column by column. The atomic
+/// mode adds each of the k weighted f32 `rows` into the shared expert's gated BF16 `seed` (read
+/// from the device, not inferred from the rounded output: codex-review fp:fbf452fceaf6) as
+/// `atomicAdd(bf16, bf16_rn(row))`: the row rounds to BF16, then the running sum does. The ordered
+/// mode sums in f32 and rounds once. With u = 2^-8 and M = |seed| + sum |row|, every running sum
+/// and every pre-rounding sum is at most U = (1 + u)^(k+1) M in any order, since
+/// |bf16(v)| <= (1 + u)|v| even across a power of two (codex-review fp:a9d3a2c36843). So each
+/// rounding of a sum is at most H = half a BF16 step at U, and
+///   |atomic - ordered| <= (nz + 1) H + sum |bf16(row) - row| + k 2^-24 U,
+/// where nz counts rows that are not zero in BF16 (a zero add rounds nothing) and the last term
+/// bounds the ordered mode's f32 sum. The bound is sound, not complete: it can pass a wrong value
+/// that stays within it. At most 1 passes; a NaN or infinite difference is infinite.
 pub fn atomic_steps(seed: &[u16], ordered: &[u16], atomic: &[u16], rows: &[&[f32]]) -> f64 {
     let bf = |v: u16| f64::from(crate::reference::bf2f(v));
-    let m = (0..ordered.len()).map(|c| bf(seed[c]).abs() + rows.iter().map(|r| f64::from(r[c]).abs()).sum::<f64>()).fold(0f64, f64::max);
-    let half = if m > 0.0 && m.is_finite() { 2f64.powi(m.log2().floor() as i32 - 8) } else { 0.0 };
-    ordered.iter().zip(atomic).map(|(&o, &a)| {
+    let k = rows.len() as i32;
+    let u = 2f64.powi(-8);
+    ordered.iter().zip(atomic).enumerate().map(|(c, (&o, &a))| {
         let d = (bf(a) - bf(o)).abs();
-        if d == 0.0 { 0.0 } else if half > 0.0 && d.is_finite() { d / ((rows.len() + 1) as f64 * half) } else { f64::INFINITY }
+        if d == 0.0 {
+            return 0.0;
+        }
+        let (mut m, mut row_err, mut nz) = (bf(seed[c]).abs(), 0f64, 0u32);
+        for r in rows {
+            let (v, b) = (f64::from(r[c]), bf(crate::reference::f2bf(r[c])));
+            m += v.abs();
+            row_err += (b - v).abs();
+            nz += u32::from(b != 0.0);
+        }
+        let top = (1.0 + u).powi(k + 1) * m;
+        let half = if top > 0.0 { 2f64.powi(top.log2().floor().max(-126.0) as i32 - 8) } else { 0.0 };
+        let allow = f64::from(nz + 1) * half + row_err + f64::from(k) * 2f64.powi(-24) * top;
+        if allow > 0.0 && d.is_finite() && allow.is_finite() { d / allow } else { f64::INFINITY }
     }).fold(0f64, f64::max)
 }
 
@@ -1021,7 +1152,7 @@ mod device {
                 e.func(k).with_context(|| format!("{k} is not loaded: the engine was built without a MoE-layer prefill plan"))?;
             }
             let (s, t) = (e.stream(), i32::try_from(tokens)?);
-            let (blocks, ethreads) = (tokens.div_ceil(l.route_block), l.experts.div_ceil(32) * 32);
+            let (blocks, ethreads) = (tokens.div_ceil(l.route_block), super::route_threads(l.experts));
             let c = |grid: u32, block: u32| LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 };
             // The shape changes first: a failure below leaves a table no launch accepts.
             self.shape.tokens = 0;
@@ -1332,7 +1463,7 @@ mod device {
         let name = format!("gemm_{}", t.linear);
         let f = e.func(&name).with_context(|| format!("{name} is not loaded"))?;
         let m = i32::try_from(tokens)?;
-        let cfg = LaunchConfig { grid_dim: (tokens.div_ceil(t.bm) * (t.n / t.bn), 1, 1), block_dim: (t.warps * 32, 1, 1), shared_mem_bytes: t.smem_bytes };
+        let cfg = LaunchConfig { grid_dim: (t.grid(tokens), 1, 1), block_dim: (t.threads(), 1, 1), shared_mem_bytes: t.smem() };
         // SAFETY: the layer call checked A, W and C for `tokens` rows of this tile's N and K; the
         // argument order is the GEMM's.
         unsafe { e.stream().launch_builder(f).arg(a).arg(w).arg(c).arg(&m).launch(cfg)? };
@@ -1413,7 +1544,7 @@ mod device {
         let cfg = |grid: (u32, u32, u32)| LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: `layer` checked the scratch for `tokens` rows of 2 si and si; silu_mul was generated
         // at the shared width (its INTER), one row per grid y.
-        unsafe { s.launch_builder(silu).arg(&scratch.shared_gate_up).arg(&mut scratch.shared_act).launch(cfg(((l.shared_inter / 8).div_ceil(256), tokens, 1)))? };
+        unsafe { s.launch_builder(silu).arg(&scratch.shared_gate_up).arg(&mut scratch.shared_act).launch(cfg(super::silu_grid(l.shared_inter, tokens).into()))? };
         gemm_launch(e, &l.shared_down, &scratch.shared_act, w.shared.down(), &mut scratch.shared_out, tokens)?;
         let comb = e.func("moe_prefill_shared_combine").context("moe_prefill_shared_combine is not loaded")?;
         // SAFETY: x, the gate row, the shared output and acc hold `tokens` rows of H (checked by `layer`).
