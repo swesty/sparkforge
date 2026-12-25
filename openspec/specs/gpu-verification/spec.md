@@ -882,8 +882,9 @@ many classes it sums. A `planned` variant SHALL NOT be timed; it is listed as sk
 
 ### Requirement: A width row records its occupancy
 
-The row of each BF16, MXFP8 or 12-bit width variant SHALL record the kernel's registers per thread and CTAs per SM as
-NVRTC compiled it. A 12-bit row SHALL also say whether its CTAs per SM match what the plan assumed.
+The row of each generated BF16, MXFP8 or 12-bit width variant SHALL record the kernel's registers per thread and CTAs
+per SM as NVRTC compiled it. A 12-bit row SHALL also say whether its CTAs per SM match what the plan assumed. A planned
+variant records no registers or occupancy.
 
 #### Scenario: 12-bit lm_head at width 4
 - **WHEN** `verify --bf16-storage bf12 --verify-rows 4` runs for Flash Next on a GB10
@@ -891,8 +892,8 @@ NVRTC compiled it. A 12-bit row SHALL also say whether its CTAs per SM match wha
 
 ### Requirement: A 12-bit width variant is timed over its packed bytes
 
-With `--bench`, a width variant of a linear stored in the 12-bit form SHALL report GB/s over its packed bytes, beside
-the 12-bit M = 1 kernel's GB/s from the same session.
+With `--bench`, a generated width variant of a linear stored in the 12-bit form SHALL report GB/s over its packed
+bytes, beside the 12-bit M = 1 kernel's GB/s from the same session.
 
 #### Scenario: 12-bit lm_head at width 5
 - **WHEN** `verify --bench --bf16-storage bf12 --verify-rows 5` runs for Flash Next on a GB10
