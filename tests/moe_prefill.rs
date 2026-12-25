@@ -17,7 +17,7 @@ fn spec_of(v: &Value) -> ModelSpec {
 }
 
 fn plan_at(v: &Value, tokens: u32, t: &Target) -> plan::Plan {
-    plan::build(&spec_of(v), t, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096 })
+    plan::build(&spec_of(v), t, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096, verify_rows: vec![] })
 }
 
 fn grouped(tokens: u32) -> MoePrefillPlan {
@@ -435,7 +435,7 @@ fn without_a_grouped_plan_no_grouped_kernel_is_listed() {
         }
     }
     for p in [plan_at(&v, 16_384, &GB10), plan_at(&raw(), 16_384, &Target { arch: "sm_121", ..GB10 }),
-        plan::build(&spec_of(&serde_json::from_str(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap()).unwrap()), &GB10, &plan::PlanOpts { prefill_tokens: 4096, ctx: 4096 })] {
+        plan::build(&spec_of(&serde_json::from_str(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap()).unwrap()), &GB10, &plan::PlanOpts { prefill_tokens: 4096, ctx: 4096, verify_rows: vec![] })] {
         let g = codegen::generate(&p);
         let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
         for k in MOE_PREFILL_KERNELS {

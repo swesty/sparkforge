@@ -722,7 +722,7 @@ fn dense_refuses_an_empty_prefill_without_touching_the_runtime_on_gb10() {
     let mut spec = ModelSpec::from_json(&sparkforge::weights::read_config(&dir).unwrap(), None).unwrap();
     let ck = sparkforge::weights::Checkpoint::open_dir(&dir).unwrap();
     spec.resolve_modules(ck.tensors.keys().map(String::as_str)).unwrap();
-    let p = sparkforge::plan::build(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 2048, ctx: 4096 });
+    let p = sparkforge::plan::build(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
     let m = &p.model;
     let (capacity, chunk) = (64, 64);
     let g = sparkforge::codegen::generate(&p);

@@ -87,7 +87,7 @@ impl Ctx<'_> {
                 continue;
             }
             // Kernels generated for this chunk size, as a plan for it would run them.
-            let op = crate::plan::build(&self.p.model, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: t, ctx: self.p.budget.ctx });
+            let op = crate::plan::build(&self.p.model, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: t, ctx: self.p.budget.ctx, verify_rows: vec![] });
             let Some(og) = op.moe_prefill.clone() else {
                 self.rows.push(Row { kernel: "gemm_moe_gate_up_fp4".into(), case: format!("{t} tok: no grouped plan at this size"), err: f64::INFINITY,
                     us: None, gbs: None, covers: vec!["gemm_moe_gate_up_fp4".into()], skipped: false });

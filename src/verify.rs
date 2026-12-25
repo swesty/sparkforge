@@ -51,6 +51,9 @@ pub struct Opts {
     pub seed: u64,
     /// CUDA headers for NVRTC, for the second engine the binding check compiles.
     pub cuda_include: String,
+    /// Also check each BF16 and MXFP8 width variant with K-chunked staging and with x read
+    /// through L1/L2, and with `bench` time them beside the generated kernel (task 3.2).
+    pub width_staging: bool,
     /// Route files from a real prefill for the grouped NVFP4 prefill checks (`--moe-routes`);
     /// without them those checks are skipped rows.
     pub moe_routes: Option<std::path::PathBuf>,
@@ -893,7 +896,7 @@ impl Ctx<'_> {
         let other = candidates.iter().filter(|&&(h, kv, hd)| h > 0 && kv > 0 && h % kv == 0 && hd % 16 == 0).find_map(|&(h, kv, hd)| {
             let mut o = m.clone();
             (o.heads, o.kv_heads, o.head_dim) = (h, kv, hd);
-            let op = crate::plan::build(&o, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: pa.prompt_tokens, ctx: self.p.budget.ctx });
+            let op = crate::plan::build(&o, &self.p.target, &crate::plan::PlanOpts { prefill_tokens: pa.prompt_tokens, ctx: self.p.budget.ctx, verify_rows: vec![] });
             let og = crate::codegen::generate(&op);
             let complete = op.prefill_attn.is_some() && crate::codegen::missing_prefill_kernels(&op, &og).is_empty()
                 && crate::forward::KERNELS.iter().chain(&crate::forward::PREFILL_KERNELS).all(|n| og.kernels.iter().any(|k| k.entry == *n && k.status == "generated"));
@@ -2584,6 +2587,348 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// The width routers (design D5). Random router weights with exact ties planted (two experts
+    /// copied from others) and M distinct rows, row 1 the negation of row 0. Each row's ids and
+    /// weights must have the bits of `moe_router` run on that row alone, with distinct rows and
+    /// with every row equal to row 0; its logits must match f64; `groups` (filled with a sentinel
+    /// first) must hold U, the distinct experts in ascending id with each row's slot, and -1 past
+    /// U; and the last CTA must reset the counter. With `--bench`, timed over rotated weight
+    /// copies beside `moe_router`'s time in this run.
+    fn router_widths(&mut self) -> Result<()> {
+        let Some(r) = self.p.moe_router.clone() else { return Ok(()) };
+        // With no width requested, draw nothing: every later check keeps the inputs it gets
+        // without --verify-rows.
+        if self.p.moe_router_widths.is_empty() { return Ok(()); }
+        let Some((k1, f1)) = kernel(self.g, self.e, "moe_router") else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let (e, h, topk) = (r.experts as usize, r.hidden as usize, r.topk as usize);
+        let mut w = self.rng.bf16(e * h);
+        // Ties: expert e - 1 copies expert 0 and expert 1 copies expert e - 2, for every row.
+        let row0 = w[..h].to_vec();
+        w[(e - 1) * h..].copy_from_slice(&row0);
+        let row = w[(e - 2) * h..(e - 1) * h].to_vec();
+        w[h..2 * h].copy_from_slice(&row);
+        let dw = s.memcpy_stod(&w)?;
+        for wr in self.p.moe_router_widths.clone() {
+            let entry = format!("moe_router_m{}", wr.rows);
+            let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
+            let (m, umax) = (wr.rows as usize, wr.u_max as usize);
+            let mut x = self.rng.bf16(m * h);
+            if m > 1 {
+                let neg: Vec<u16> = x[..h].iter().map(|&v| v ^ 0x8000).collect();
+                x[h..2 * h].copy_from_slice(&neg);
+            }
+            // The router on rows `xs`: (logits, ids, weights, groups, counter after).
+            let run = |f: &CudaFunction, k: &KernelEntry, rows: usize, xs: &[u16], groups: usize| -> Result<RouterOut> {
+                let dx = s.memcpy_stod(xs)?;
+                let mut logits = s.memcpy_stod(&vec![f32::NAN; rows * e])?;
+                let mut counter = s.alloc_zeros::<u32>(1)?;
+                let mut ids = s.memcpy_stod(&vec![-7i32; rows * topk])?;
+                let mut weights = s.memcpy_stod(&vec![f32::NAN; rows * topk])?;
+                let mut g = s.memcpy_stod(&vec![0x7eadbeefi32; groups.max(1)])?;
+                unsafe {
+                    let mut b = s.launch_builder(f);
+                    b.arg(&dw).arg(&dx).arg(&mut logits).arg(&mut counter).arg(&mut ids).arg(&mut weights);
+                    if groups > 0 { b.arg(&mut g); }
+                    b.launch(cfg(k.grid, k.block, k.dyn_smem))?;
+                }
+                Ok((s.memcpy_dtov(&logits)?, s.memcpy_dtov(&ids)?, s.memcpy_dtov(&weights)?, s.memcpy_dtov(&g)?, s.memcpy_dtov(&counter)?[0]))
+            };
+            let one: Vec<(Vec<i32>, Vec<u32>)> = (0..m).map(|i| run(f1, k1, 1, &x[i * h..(i + 1) * h], 0)
+                .map(|o| (o.1, o.2.iter().map(|v| v.to_bits()).collect()))).collect::<Result<_>>()?;
+            // The expected groups for per-row ids `ids`.
+            let want_groups = |ids: &[&[i32]]| -> Vec<i32> {
+                let mut uniq: Vec<i32> = ids.iter().flat_map(|r| r.iter().copied()).collect();
+                uniq.sort_unstable();
+                uniq.dedup();
+                let mut g = vec![-1i32; 1 + umax * (1 + m)];
+                g[0] = uniq.len() as i32;
+                for (u, &ex) in uniq.iter().enumerate() {
+                    g[1 + u * (1 + m)] = ex;
+                    for (row, r) in ids.iter().enumerate() {
+                        if let Some(slot) = r.iter().position(|&v| v == ex) { g[1 + u * (1 + m) + 1 + row] = slot as i32; }
+                    }
+                }
+                g
+            };
+            let mut bad: Vec<String> = vec![];
+            let mut err = 0f64;
+            let mut us_seen = vec![];
+            for (label, xs, want) in [("distinct", x.clone(), (0..m).collect::<Vec<_>>()), ("equal", x[..h].repeat(m), vec![0; m])] {
+                let (logits, ids, weights, groups, counter) = run(f, k, m, &xs, wr.groups_len as usize)?;
+                let rows: Vec<usize> = (0..m).filter(|&i| ids[i * topk..(i + 1) * topk] != one[want[i]].0[..]
+                    || weights[i * topk..(i + 1) * topk].iter().map(|v| v.to_bits()).collect::<Vec<_>>() != one[want[i]].1).collect();
+                if !rows.is_empty() { bad.push(format!("ROWS {rows:?} DIFFER FROM M = 1 ({label} rows)")); }
+                let per_row: Vec<&[i32]> = (0..m).map(|i| &one[want[i]].0[..]).collect();
+                if groups != want_groups(&per_row) { bad.push(format!("GROUPS WRONG ({label} rows)")); }
+                if counter != 0 { bad.push(format!("COUNTER NOT RESET ({label} rows)")); }
+                us_seen.push(groups[0]);
+                if label == "distinct" {
+                    let errs: Vec<f64> = (0..m).map(|i| {
+                        let xf: Vec<f64> = xs[i * h..(i + 1) * h].iter().map(|&v| bf2f(v) as f64).collect();
+                        let want: Vec<f64> = (0..e).map(|ex| w[ex * h..(ex + 1) * h].iter().zip(&xf).map(|(&a, b)| bf2f(a) as f64 * b).sum()).collect();
+                        max_err_scaled(&logits[i * e..(i + 1) * e], &want)
+                    }).collect();
+                    let (worst, off) = crate::estimate::rows_off_reference(&errs, TOL);
+                    err = worst;
+                    bad.extend(crate::estimate::rows_off_note("ROWS", &off, m));
+                }
+            }
+            let mut case = format!("M {m}, {e} experts x {h}, top {topk}, U {} with distinct rows and {} with rows equal (U_max {umax}), ", us_seen[0], us_seen[1]);
+            case += &if bad.is_empty() { "every row's ids and weights have the M = 1 bits, groups exact over sentinels, counter reset".to_string() } else { bad.join("; ") };
+            let bytes = e * h * 2;
+            let us = if self.o.bench {
+                let copies = crate::mx8::bench_copies(bytes, self.p.target.l2_bytes as usize);
+                let big = s.alloc_zeros::<u16>(copies * e * h)?;
+                let dx = s.memcpy_stod(&x)?;
+                let mut logits = s.alloc_zeros::<f32>(m * e)?;
+                let mut counter = s.alloc_zeros::<u32>(1)?;
+                let mut ids = s.alloc_zeros::<i32>(m * topk)?;
+                let mut weights = s.alloc_zeros::<f32>(m * topk)?;
+                let mut g = s.alloc_zeros::<i32>(wr.groups_len as usize)?;
+                let t = time_us(&s, 30.max(copies as u32), |i| {
+                    let c = i as usize % copies;
+                    let wc = big.slice(c * e * h..(c + 1) * e * h);
+                    unsafe {
+                        s.launch_builder(f).arg(&wc).arg(&dx).arg(&mut logits).arg(&mut counter).arg(&mut ids).arg(&mut weights).arg(&mut g)
+                            .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                    };
+                    Ok(())
+                })?;
+                case += &match self.rows.us("moe_router") {
+                    Some(one) => format!(", {t:.1} us = {:.2} x moe_router's {one:.1} us in this run", t / one),
+                    None => format!(", {t:.1} us (moe_router untimed)"),
+                };
+                Some(t)
+            } else { None };
+            self.push(&entry, case, if bad.is_empty() { err } else { f64::INFINITY }, us, bytes as f64);
+        }
+        Ok(())
+    }
+
+    /// The width F9 layer (`moe_mixed_gate_up_m<M>` then `moe_mixed_down_m<M>`, design D5;
+    /// gpu-verification "The verify MoE layer is checked across its distinct-expert range"). Routes
+    /// are given, not computed (the width router has its own check): `groups` is built on the host
+    /// from each row's ids, as `moe_router_m<M>` writes it. Three routings per width: every row the
+    /// same experts (U = top-k), no expert shared (U = U_max), and M consecutive recorded Flash Next
+    /// decode positions (`moe::RECORDED_ROUTES`). Each row's activations, shared gate and output must
+    /// have the bits of the M = 1 layer run on that row alone, over sentinels; the gate/up counters
+    /// of groups at or past U hold a sentinel that must survive (idle warps touch nothing), and
+    /// every other counter must be back at 0. With `--bench`, the recorded and U_max routings are
+    /// timed against M back-to-back M = 1 layers on the same routes.
+    fn moe_mixed_widths(&mut self) -> Result<()> {
+        use crate::{fp4, mx8};
+        let (Some(r), Some(l)) = (self.p.moe_router.clone(), self.p.moe_layer.clone()) else { return Ok(()) };
+        let Some(f) = l.mixed.clone() else { return Ok(()) };
+        if self.p.moe_mixed_widths.is_empty() { return Ok(()); }
+        let (Some((ka, fa)), Some((kb, fb))) = (kernel(self.g, self.e, "moe_mixed_gate_up"), kernel(self.g, self.e, "moe_mixed_down")) else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let (e, h, topk, inter) = (r.experts as usize, l.hidden as usize, l.topk as usize, l.inter as usize);
+        let slots = topk + 1;
+        const SENTINEL: u32 = 0x7ead_beef;
+        let to_f64 = |v: &[u16]| v.iter().map(|&x| bf2f(x) as f64).collect::<Vec<_>>();
+        // g * u * sigmoid(g) in its stable form, as the M = 1 layer check computes it.
+        let silu = |g: f64, u: f64| { let e = (-g.abs()).exp(); if g >= 0.0 { g * u / (1.0 + e) } else { g * u * e / (1.0 + e) } };
+        // Each routing of each width, as per-row ids.
+        let mut routings: Vec<(u32, &str, Vec<Vec<i32>>)> = vec![];
+        for w in &self.p.moe_mixed_widths {
+            let m = w.rows as usize;
+            // Flash Next's routes (top 10 of 512); another model's experts keep them only while each
+            // row's ids stay distinct.
+            let rec: Vec<Vec<i32>> = crate::moe::RECORDED_ROUTES.iter().take(m).map(|r| r.iter().map(|&v| v % e as i32).take(topk).collect()).collect();
+            let recorded = rec.len() == m && rec.iter().all(|r| r.len() == topk && r.iter().collect::<std::collections::BTreeSet<_>>().len() == topk);
+            // Distinct ids 5k mod E (5 is odd, so k -> 5k is one-to-one mod a power of two, and
+            // distinct for any E above 5 x U_max), each row's in descending order.
+            let disjoint: Vec<Vec<i32>> = (0..m).map(|row| (0..topk).rev().map(|j| ((5 * (row * topk + j)) % e) as i32).collect()).collect();
+            // "identical": every row is row 0 (its activations, ids and router weights), so U is the
+            // experts per token and every group holds M copies of one row. "same": the same ids,
+            // each row with its own activations and weights.
+            let first = if recorded { rec[0].clone() } else { disjoint[0].clone() };
+            routings.push((w.rows, "identical", vec![first.clone(); m]));
+            if recorded {
+                routings.push((w.rows, "same", vec![first; m]));
+            }
+            routings.push((w.rows, "disjoint", disjoint));
+            if recorded { routings.push((w.rows, "recorded", rec)); }
+        }
+        // One distinct random expert for every id any routing uses.
+        let mut used: Vec<i32> = routings.iter().flat_map(|r| r.2.iter().flatten().copied()).collect();
+        used.sort_unstable();
+        used.dedup();
+        let fp = |n: &str| self.p.gemv.iter().find(|g| g.linear == n).and_then(|g| g.fp4.clone()).expect("planned");
+        let (f1, f2) = (fp("expert_gate_up"), fp("expert_down"));
+        let mut frng = fp4::Rng(self.rng.next_u64() | 1);
+        let o1 = fp4::Operands::random(&f1, 2 * inter, h, used.len(), &mut frng);
+        let o2 = fp4::Operands::random(&f2, h, inter, used.len(), &mut frng);
+        let mut mrng = fp4::Rng(self.rng.next_u64() | 1);
+        let m1 = mx8::Operands::random(2 * inter, h, &mut mrng)?;
+        let m2 = mx8::Operands::random(h, inter, &mut mrng)?;
+        let place = |o: &fp4::Operands, g: &crate::plan::Fp4Gemv| -> Result<(CudaSlice<u8>, CudaSlice<u8>, CudaSlice<f32>)> {
+            let (w, sf) = o.packed()?;
+            let (cb, sb, gst) = (o.n * o.k / 2, o.n * o.k / 16, g.gscale_stride as usize);
+            let mut dw = s.alloc_zeros::<u8>(e * cb)?;
+            let mut dsf = s.alloc_zeros::<u8>(e * sb)?;
+            let mut dgs = s.alloc_zeros::<f32>(e * gst.max(1))?;
+            for (j, &ex) in used.iter().enumerate() {
+                let ex = ex as usize;
+                s.memcpy_htod(&w[j * cb..(j + 1) * cb], &mut dw.slice_mut(ex * cb..(ex + 1) * cb))?;
+                s.memcpy_htod(&sf[j * sb..(j + 1) * sb], &mut dsf.slice_mut(ex * sb..(ex + 1) * sb))?;
+                s.memcpy_htod(&o.gscale[j * gst..(j + 1) * gst], &mut dgs.slice_mut(ex * gst..(ex + 1) * gst))?;
+            }
+            Ok((dw, dsf, dgs))
+        };
+        let (w1, sf1, gs1) = place(&o1, &f1)?;
+        let (w2, sf2, gs2) = place(&o2, &f2)?;
+        let (mw1, ms1, mw2, ms2) = (s.memcpy_stod(&m1.w)?, s.memcpy_stod(&m1.s)?, s.memcpy_stod(&m2.w)?, s.memcpy_stod(&m2.s)?);
+        let gate: Vec<u16> = self.rng.bf16(h).iter().map(|&v| f2bf(bf2f(v) / 32.0)).collect();
+        let dgate = s.memcpy_stod(&gate)?;
+        let words = |bytes: u64| (bytes as usize / 4).max(1);
+        // The M = 1 layer's workspaces, shared by every M = 1 run (each run leaves its counters at 0).
+        let (mut p1, mut c1) = (s.alloc_zeros::<u8>((f.gu_workspace_bytes as usize).max(4))?, s.alloc_zeros::<u32>(words(f.gu_counter_bytes))?);
+        let (mut p2, mut c2) = (s.alloc_zeros::<u8>((f.dn_workspace_bytes as usize).max(4))?, s.alloc_zeros::<u32>(words(f.dn_counter_bytes))?);
+        // The M = 1 layer on one row: (act [slots][inter], gate bits, out [h]).
+        let mut m1_layer = |x: &CudaSlice<u16>, ids: &CudaSlice<i32>, wts: &CudaSlice<f32>, act: &mut CudaSlice<u16>, sg: &mut CudaSlice<f32>, out: &mut CudaSlice<u16>| -> Result<()> {
+            unsafe {
+                s.launch_builder(fa).arg(&w1).arg(&sf1).arg(&gs1).arg(ids).arg(x).arg(&mw1).arg(&ms1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
+                    .arg(&mut p1).arg(&mut c1).launch(cfg(ka.grid, ka.block, ka.dyn_smem))?;
+                s.launch_builder(fb).arg(&w2).arg(&sf2).arg(&gs2).arg(ids).arg(wts).arg(&*act).arg(&mw2).arg(&ms2).arg(&*sg)
+                    .arg(&mut *out).arg(&mut p2).arg(&mut c2).launch(cfg(kb.grid, kb.block, kb.dyn_smem))?;
+            }
+            Ok(())
+        };
+        for w in self.p.moe_mixed_widths.clone() {
+            let (gu_e, dn_e) = (format!("moe_mixed_gate_up_m{}", w.rows), format!("moe_mixed_down_m{}", w.rows));
+            let (Some((kwa, bwa)), Some((kwb, bwb))) = (bound(self.g, self.e, &gu_e), bound(self.g, self.e, &dn_e)) else { continue };
+            // One shared row covers both kernels, on the evidence of their recorded launches.
+            let log = self.rows;
+            let row_case = log.case(&[&gu_e, &dn_e], &gu_e, &format!("M {}", w.rows));
+            let (m, umax, pairs) = (w.rows as usize, w.u_max as usize, inter / 64);
+            let x_all = self.rng.bf16(m * h);
+            // Router weights: positive, distinct per row and slot.
+            let wts_all: Vec<f32> = self.rng.bf16(m * topk).iter().map(|&v| bf2f(v).abs() + 0.01).collect();
+            let (mut pw1, mut pw2) = (s.alloc_zeros::<u8>((w.gu_workspace_bytes as usize).max(4))?, s.alloc_zeros::<u8>((w.dn_workspace_bytes as usize).max(4))?);
+            let mut cw1 = s.alloc_zeros::<u32>(words(w.gu_counter_bytes))?;
+            let mut cw2 = s.alloc_zeros::<u32>(words(w.dn_counter_bytes))?;
+            let groups_of = |ids: &[Vec<i32>]| -> Vec<i32> {
+                let mut uniq: Vec<i32> = ids.iter().flatten().copied().collect();
+                uniq.sort_unstable();
+                uniq.dedup();
+                let mut g = vec![-1i32; 1 + umax * (1 + m)];
+                g[0] = uniq.len() as i32;
+                for (u, &ex) in uniq.iter().enumerate() {
+                    g[1 + u * (1 + m)] = ex;
+                    for (row, r) in ids.iter().enumerate() {
+                        if let Some(slot) = r.iter().position(|&v| v == ex) { g[1 + u * (1 + m) + 1 + row] = slot as i32; }
+                    }
+                }
+                g
+            };
+            let mut bad: Vec<String> = vec![];
+            let mut summary: Vec<String> = vec![];
+            let mut timing: Vec<String> = vec![];
+            let mut last_us = None;
+            let mut last_bytes = 0f64;
+            let mut worst = (0f64, String::new());
+            for (_, label, ids) in routings.iter().filter(|r| r.0 == w.rows) {
+                // This routing's rows: row 0 repeated for "identical", else each row its own.
+                let (x, wts): (Vec<u16>, Vec<f32>) = if *label == "identical" {
+                    (x_all[..h].repeat(m), wts_all[..topk].repeat(m))
+                } else { (x_all.clone(), wts_all.clone()) };
+                let dx = s.memcpy_stod(&x)?;
+                let dxs: Vec<CudaSlice<u16>> = (0..m).map(|i| Ok(s.memcpy_stod(&x[i * h..(i + 1) * h])?)).collect::<Result<_>>()?;
+                let dwts = s.memcpy_stod(&wts)?;
+                let dwrows: Vec<CudaSlice<f32>> = (0..m).map(|i| Ok(s.memcpy_stod(&wts[i * topk..(i + 1) * topk])?)).collect::<Result<_>>()?;
+                let groups = groups_of(ids);
+                let u = groups[0] as usize;
+                let dgroups = s.memcpy_stod(&groups)?;
+                // The M = 1 layer, row by row.
+                let mut want: Vec<(Vec<u16>, u32, Vec<u16>)> = vec![];
+                let dids: Vec<CudaSlice<i32>> = ids.iter().map(|r| Ok(s.memcpy_stod(r)?)).collect::<Result<_>>()?;
+                for i in 0..m {
+                    let mut act = s.memcpy_stod(&vec![0xffffu16; slots * inter])?;
+                    let mut sg = s.memcpy_stod(&[f32::from_bits(u32::MAX)])?;
+                    let mut out = s.memcpy_stod(&vec![0xffffu16; h])?;
+                    m1_layer(&dxs[i], &dids[i], &dwrows[i], &mut act, &mut sg, &mut out)?;
+                    want.push((s.memcpy_dtov(&act)?, s.memcpy_dtov(&sg)?[0].to_bits(), s.memcpy_dtov(&out)?));
+                }
+                // The width layer over sentinels, idle groups' gate/up counters set to SENTINEL.
+                let mut cnt1 = vec![0u32; words(w.gu_counter_bytes)];
+                if w.gu_counter_bytes > 0 { for c in cnt1[u * pairs..umax * pairs].iter_mut() { *c = SENTINEL; } }
+                s.memcpy_htod(&cnt1, &mut cw1)?;
+                let mut act = s.memcpy_stod(&vec![0xffffu16; m * slots * inter])?;
+                let mut sg = s.memcpy_stod(&vec![f32::from_bits(u32::MAX); m])?;
+                let mut out = s.memcpy_stod(&vec![0xffffu16; m * h])?;
+                let mut layer = |act: &mut CudaSlice<u16>, sg: &mut CudaSlice<f32>, out: &mut CudaSlice<u16>, cw1: &mut CudaSlice<u32>, cw2: &mut CudaSlice<u32>| -> Result<()> {
+                    unsafe {
+                        launched(log, &bwa, |f| s.launch_builder(f).arg(&w1).arg(&sf1).arg(&gs1).arg(&dgroups).arg(&dx).arg(&mw1).arg(&ms1).arg(&dgate).arg(&mut *act).arg(&mut *sg)
+                            .arg(&mut pw1).arg(&mut *cw1).launch(cfg(kwa.grid, kwa.block, kwa.dyn_smem)))?;
+                        launched(log, &bwb, |f| s.launch_builder(f).arg(&w2).arg(&sf2).arg(&gs2).arg(&dgroups).arg(&dwts).arg(&*act).arg(&mw2).arg(&ms2).arg(&*sg)
+                            .arg(&mut *out).arg(&mut pw2).arg(&mut *cw2).launch(cfg(kwb.grid, kwb.block, kwb.dyn_smem)))?;
+                    }
+                    Ok(())
+                };
+                layer(&mut act, &mut sg, &mut out, &mut cw1, &mut cw2)?;
+                let (gact, gsg, gout) = (s.memcpy_dtov(&act)?, s.memcpy_dtov(&sg)?, s.memcpy_dtov(&out)?);
+                let rows: Vec<usize> = (0..m).filter(|&i| gact[i * slots * inter..(i + 1) * slots * inter] != want[i].0[..]
+                    || gsg[i].to_bits() != want[i].1 || gout[i * h..(i + 1) * h] != want[i].2[..]).collect();
+                if !rows.is_empty() { bad.push(format!("ROWS {rows:?} DIFFER FROM M = 1 ({label}, U {u})")); }
+                // An f64 reference of every row, independent of the M = 1 kernels, staged as the
+                // M = 1 layer check stages it: activations from f64 gate/up sums of the row's x, the
+                // output from f64 down rows of the GPU's activations, and the shared expert's gate.
+                // Routed and shared activations are scored apart (the shared ones are far larger).
+                for i in 0..m {
+                    let xf = to_f64(&x[i * h..(i + 1) * h]);
+                    let local: Vec<u32> = ids[i].iter().map(|v| used.binary_search(v).expect("every routed id has operands") as u32).collect();
+                    let mut gu_ref = o1.reference(&f1, &local, &xf)?;
+                    gu_ref.extend(m1.reference(&xf)?);
+                    let act_ref: Vec<f64> = (0..slots).flat_map(|si| { let g = &gu_ref; (0..inter).map(move |rr| silu(g[si * 2 * inter + rr], g[si * 2 * inter + inter + rr])) }).collect();
+                    let ra = &gact[i * slots * inter..(i + 1) * slots * inter];
+                    let ga = to_f64(ra);
+                    let mut dn_ref = o2.reference(&f2, &local, &ga[..topk * inter])?;
+                    dn_ref.extend(m2.reference(&ga[topk * inter..])?);
+                    let sig = crate::moe::sigmoid(xf.iter().zip(&gate).map(|(a, &b)| a * bf2f(b) as f64).sum());
+                    let rw = &wts[i * topk..(i + 1) * topk];
+                    let out_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| rw[si] as f64 * dn_ref[si * h + hh]).sum::<f64>() + sig * dn_ref[topk * h + hh]).collect();
+                    let (sa, ta) = (to_f32(ra), topk * inter);
+                    let ea = max_err_scaled(&sa[..ta], &act_ref[..ta]).max(max_err_scaled(&sa[ta..], &act_ref[ta..]));
+                    let eo = max_err_scaled(&to_f32(&gout[i * h..(i + 1) * h]), &out_ref);
+                    let es = (gsg[i] as f64 - sig).abs() / sig.abs().max(1e-30);
+                    let ei = ea.max(eo).max(es);
+                    // NaN (a sentinel the kernel never wrote) counts as the worst error.
+                    let ei = if ei.is_nan() { f64::INFINITY } else { ei };
+                    if ei >= TOL { bad.push(format!("ROW {i} OFF THE f64 REFERENCE ({label}, U {u}): act {ea:.1e}, out {eo:.1e}, gate {es:.1e}")); }
+                    if ei > worst.0 || worst.1.is_empty() { worst = (ei, format!("{label} row {i}")); }
+                }
+                let got1 = s.memcpy_dtov(&cw1)?;
+                if got1 != cnt1 { bad.push(format!("GATE/UP COUNTERS WRONG ({label}: idle groups must keep the sentinel, live ones end at 0)")); }
+                if s.memcpy_dtov(&cw2)?.iter().any(|&c| c != 0) { bad.push(format!("DOWN COUNTERS NOT RESET ({label})")); }
+                summary.push(format!("{label} U {u}"));
+                if self.o.bench && *label != "same" && *label != "identical" {
+                    // Every timed launch starts with the idle counters at 0, as a decode graph's do.
+                    s.memcpy_htod(&vec![0u32; words(w.gu_counter_bytes)], &mut cw1)?;
+                    let tw = time_us(&s, 30, |_| layer(&mut act, &mut sg, &mut out, &mut cw1, &mut cw2))?;
+                    let (mut a1, mut sg1, mut o1b) = (s.alloc_zeros::<u16>(slots * inter)?, s.alloc_zeros::<f32>(1)?, s.alloc_zeros::<u16>(h)?);
+                    let t1 = time_us(&s, 30, |_| { for i in 0..m { m1_layer(&dxs[i], &dids[i], &dwrows[i], &mut a1, &mut sg1, &mut o1b)?; } Ok(()) })?;
+                    let bytes = u as f64 * w.expert_bytes as f64 + w.shared_bytes as f64;
+                    timing.push(format!("{label}: {tw:.1} us ({:.0} GB/s over U x {:.2} MB + shared {:.2} MB) vs {t1:.1} us for {m} M = 1 layers ({:.2}x)",
+                        bytes / (tw * 1e3), w.expert_bytes as f64 / 1e6, w.shared_bytes as f64 / 1e6, t1 / tw));
+                    if *label == "recorded" { last_us = Some(tw); last_bytes = bytes; }
+                    // Leave no stale state for a later case.
+                    if s.memcpy_dtov(&cw2)?.iter().any(|&c| c != 0) || s.memcpy_dtov(&cw1)?.iter().any(|&c| c != 0) { bad.push(format!("COUNTERS NOT RESET AFTER TIMING ({label})")); }
+                }
+            }
+            let mut case = format!("M {m}, top {topk} of {e}, U_max {umax}, {}: ", summary.join(", "));
+            case += &if bad.is_empty() {
+                format!("every row's activations, gate and output have the M = 1 bits over sentinels and are within the f64 reference (worst {:.1e}, {}); \
+                         idle groups touched nothing; counters reset", worst.0, worst.1)
+            } else { bad.join("; ") };
+            if !timing.is_empty() { case += &format!("; {}", timing.join("; ")); }
+            let err = if bad.is_empty() { worst.0 } else { f64::INFINITY };
+            self.push_case(row_case, case, err, last_us, last_bytes);
+        }
+        Ok(())
+    }
+
     /// A complete MoE decode layer (gpu-verification): `moe_router` on random router weights picks
     /// the experts, random weights fill only those experts' slots of full-size expert buffers, and
     /// every later stage runs as the layer runs it. Each stage is compared (`max_err_scaled`) with
@@ -3555,6 +3900,601 @@ impl Ctx<'_> {
     }
 }
 
+impl Ctx<'_> {
+    /// The width variants of the HyperConnection kernels (design D2). Each token gets its own
+    /// state, block output and injection logits (down) or down outputs and normalized streams
+    /// (up). Every token's outputs, the combined state and normalized streams included, must have
+    /// the bits of the M = 1 kernel run on that token alone, with distinct tokens and with every
+    /// token equal to token 0, the down kernels with and without a pending combine; and be within
+    /// tolerance of the f64 `GatedResidual` reference. With `--bench`, each is timed over rotated
+    /// weight copies beside the M = 1 kernel's GB/s from this run.
+    fn hc_widths(&mut self) -> Result<()> {
+        use crate::hc::{bf2f as hbf, f2bf, Operands};
+        let s = self.e.stream().clone();
+        let eps = self.p.model.rms_eps;
+        let ys = crate::codegen::hc_down_stride(self.p) as usize;
+        let null = 0u64;
+        for wp in self.p.gemv_widths.clone() {
+            let Some(hc) = wp.hc.clone() else { continue };
+            let base = format!("gemv_{}", wp.linear);
+            let entry = format!("{base}_m{}", wp.rows);
+            let (Some((k1, f1)), Some((k, f))) = (kernel(self.g, self.e, &base), kernel(self.g, self.e, &entry)) else { continue };
+            let (sn, h, l, inj) = (hc.streams as usize, hc.hidden as usize, hc.lowrank as usize, hc.inject as usize);
+            let (r, n, m) = (sn * h, wp.n as usize, wp.rows as usize);
+            let mut rng = crate::fp4::Rng(self.rng.next_u64() | 1);
+            let ops = Operands::random(sn, h, l, inj, &mut rng)?;
+            let mut tokens = vec![ops.clone()];
+            for _ in 1..m {
+                let x = Operands::random(sn, h, l, inj, &mut rng)?;
+                let mut o = ops.clone();
+                (o.state, o.block, o.injection) = (x.state, x.block, x.injection);
+                tokens.push(o);
+            }
+            let to_f64 = |v: &[u16]| v.iter().map(|&x| hbf(x)).collect::<Vec<f64>>();
+            // Lays each token's `part` out at `stride` in one buffer of `m` tokens.
+            let strided = |part: &dyn Fn(&Operands) -> Vec<u16>, toks: &[Operands], stride: usize| -> Vec<u16> {
+                let mut v = vec![0u16; toks.len() * stride];
+                for (t, o) in toks.iter().enumerate() {
+                    let x = part(o);
+                    v[t * stride..t * stride + x.len()].copy_from_slice(&x);
+                }
+                v
+            };
+            // Each token's worst error against f64, over both combine modes and every output.
+            let mut tok_err = vec![0f64; m];
+            let mut bad: Vec<String> = vec![];
+            if hc.kind == "down" {
+                let (dwd, dnw) = (s.memcpy_stod(&ops.w_down)?, s.memcpy_stod(&ops.norm)?);
+                let dwi = s.memcpy_stod(&if inj > 0 { ops.w_inject.clone() } else { vec![0u16; 8] })?;
+                // One launch of `f` on `toks` (one token for the M = 1 kernel): y at `stride` per
+                // token, then the combined state and the normalized streams.
+                let launch = |f: &CudaFunction, k: &KernelEntry, toks: &[Operands], stride: usize, combine: bool| -> Result<[Vec<u16>; 3]> {
+                    let t = toks.len();
+                    let st = s.memcpy_stod(&toks.iter().flat_map(|o| o.state.clone()).collect::<Vec<u16>>())?;
+                    let blk = s.memcpy_stod(&toks.iter().flat_map(|o| o.block.clone()).collect::<Vec<u16>>())?;
+                    let ij = s.memcpy_stod(&strided(&|o: &Operands| o.injection.clone(), toks, stride.max(sn)))?;
+                    let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(t * r)?, s.alloc_zeros::<u16>(t * r)?, s.alloc_zeros::<u16>(t * stride)?);
+                    unsafe {
+                        let mut b = s.launch_builder(f);
+                        b.arg(&dwd).arg(&dwi).arg(&st);
+                        if combine { b.arg(&blk); } else { b.arg(&null); }
+                        b.arg(&ij).arg(&dnw).arg(&mut so).arg(&mut no).arg(&mut y);
+                        b.launch(cfg(k.grid, k.block, k.dyn_smem))?;
+                    }
+                    Ok([s.memcpy_dtov(&y)?, s.memcpy_dtov(&so)?, s.memcpy_dtov(&no)?])
+                };
+                for combine in [true, false] {
+                    let one: Vec<[Vec<u16>; 3]> = tokens.iter().map(|o| launch(f1, k1, std::slice::from_ref(o), n, combine)).collect::<Result<_>>()?;
+                    let same = vec![tokens[0].clone(); m];
+                    for (label, toks, want) in [("distinct", &tokens, (0..m).collect::<Vec<_>>()), ("equal", &same, vec![0; m])] {
+                        let got = launch(f, k, toks, ys, combine)?;
+                        let rows: Vec<usize> = (0..m).filter(|&t| {
+                            let w = &one[want[t]];
+                            got[0][t * ys..t * ys + n] != w[0][..] || got[1][t * r..(t + 1) * r] != w[1][..] || got[2][t * r..(t + 1) * r] != w[2][..]
+                        }).collect();
+                        if !rows.is_empty() {
+                            bad.push(format!("TOKENS {rows:?} DIFFER FROM M = 1 ({label} tokens, combine {combine})"));
+                        }
+                        if label == "distinct" {
+                            for (t, o) in tokens.iter().enumerate() {
+                                let d = o.down(combine, eps);
+                                for e in [max_err(&to_f32(&got[0][t * ys..t * ys + n]), &d.y),
+                                          max_err(&to_f32(&got[1][t * r..(t + 1) * r]), &d.state_out),
+                                          max_err(&to_f32(&got[2][t * r..(t + 1) * r]), &d.normalized)] {
+                                    tok_err[t] = tok_err[t].max(e);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let dwu = s.memcpy_stod(&ops.w_up)?;
+                let inputs = |o: &Operands| -> (Vec<u16>, Vec<u16>) {
+                    let d = o.down(true, eps);
+                    (d.y.iter().map(|&v| f2bf(v)).collect(), d.normalized.iter().map(|&v| f2bf(v)).collect())
+                };
+                let ins: Vec<(Vec<u16>, Vec<u16>)> = tokens.iter().map(inputs).collect();
+                let launch = |f: &CudaFunction, k: &KernelEntry, ins: &[&(Vec<u16>, Vec<u16>)], stride: usize| -> Result<Vec<u16>> {
+                    let mut down = vec![0u16; ins.len() * stride];
+                    for (t, (d, _)) in ins.iter().enumerate() { down[t * stride..t * stride + d.len()].copy_from_slice(d); }
+                    let dd = s.memcpy_stod(&down)?;
+                    let dn = s.memcpy_stod(&ins.iter().flat_map(|(_, nm)| nm.clone()).collect::<Vec<u16>>())?;
+                    let mut out = s.alloc_zeros::<u16>(ins.len() * h)?;
+                    unsafe { s.launch_builder(f).arg(&dwu).arg(&dd).arg(&dn).arg(&mut out).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                    Ok(s.memcpy_dtov(&out)?)
+                };
+                let one: Vec<Vec<u16>> = ins.iter().map(|i| launch(f1, k1, &[i], i.0.len())).collect::<Result<_>>()?;
+                let distinct: Vec<&(Vec<u16>, Vec<u16>)> = ins.iter().collect();
+                let same = vec![&ins[0]; m];
+                for (label, xs, want) in [("distinct", &distinct, (0..m).collect::<Vec<_>>()), ("equal", &same, vec![0; m])] {
+                    let got = launch(f, k, xs, ys)?;
+                    let rows: Vec<usize> = (0..m).filter(|&t| got[t * h..(t + 1) * h] != one[want[t]][..]).collect();
+                    if !rows.is_empty() {
+                        bad.push(format!("TOKENS {rows:?} DIFFER FROM M = 1 ({label} tokens)"));
+                    }
+                    if label == "distinct" {
+                        for (t, (d, nm)) in ins.iter().enumerate() {
+                            tok_err[t] = tok_err[t].max(max_err(&to_f32(&got[t * h..(t + 1) * h]), &ops.up(&to_f64(d), &to_f64(nm))));
+                        }
+                    }
+                }
+            }
+            let (err, off) = crate::estimate::rows_off_reference(&tok_err, TOL);
+            bad.extend(crate::estimate::rows_off_note("TOKENS", &off, m));
+            let mut case = format!("M {m}, {} {n} x {}, {sn} streams, token stride {ys}, ", hc.kind, wp.k);
+            case += &if bad.is_empty() {
+                format!("every token has the M = 1 bits (distinct tokens and all tokens equal{})", if hc.kind == "down" { ", with and without combine" } else { "" })
+            } else { bad.join("; ") };
+            let bytes = n * wp.k as usize * 2;
+            let us = if self.o.bench {
+                // As `hc_time`: zero weights over rotated copies, activations fixed.
+                let t = if hc.kind == "down" {
+                    let wb = n * r;
+                    let copies = self.hc_copies(wb * 2);
+                    let w = s.alloc_zeros::<u16>(copies * wb)?;
+                    let (st, blk, ij) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * h)?, s.alloc_zeros::<u16>(m * ys)?);
+                    let nw = s.alloc_zeros::<f32>(r)?;
+                    let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * ys)?);
+                    time_us(&s, 30.max(copies as u32), |i| {
+                        let c = i as usize % copies;
+                        let wd = w.slice(c * wb..c * wb + l * r);
+                        let wi = if n > l { w.slice(c * wb + l * r..(c + 1) * wb) } else { w.slice(c * wb..c * wb + 8) };
+                        unsafe {
+                            s.launch_builder(f).arg(&wd).arg(&wi).arg(&st).arg(&blk).arg(&ij).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
+                                .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                        };
+                        Ok(())
+                    })?
+                } else {
+                    let wb = r * l;
+                    let copies = self.hc_copies(wb * 2);
+                    let w = s.alloc_zeros::<u16>(copies * wb)?;
+                    let (d, nm) = (s.alloc_zeros::<u16>(m * ys)?, s.alloc_zeros::<u16>(m * r)?);
+                    let mut out = s.alloc_zeros::<u16>(m * h)?;
+                    time_us(&s, 30.max(copies as u32), |i| {
+                        let c = i as usize % copies;
+                        let wu = w.slice(c * wb..(c + 1) * wb);
+                        unsafe { s.launch_builder(f).arg(&wu).arg(&d).arg(&nm).arg(&mut out).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                        Ok(())
+                    })?
+                };
+                let gbs = bytes as f64 / (t * 1e3);
+                case += &crate::estimate::width_share(gbs, &base, self.rows.gbs(&base));
+                Some(t)
+            } else { None };
+            self.push(&entry, case, if bad.is_empty() { err } else { f64::INFINITY }, us, bytes as f64);
+        }
+        Ok(())
+    }
+}
+
+/// One router launch's logits, ids, weights, groups and counter after it.
+type RouterOut = (Vec<f32>, Vec<i32>, Vec<f32>, Vec<i32>, u32);
+
+/// Expected rows of a width check: each row's output and, with the GDN conv, the state it left.
+type RowsAndStates = (Vec<Vec<u16>>, Vec<Vec<u16>>);
+
+/// The weights of one width-variant check: BF16 rows, MXFP8 bytes and scales, or BF16 rows with
+/// planted escapes and their 12-bit packing.
+enum WidthWeights {
+    Bf16(Vec<u16>),
+    Mx8(crate::mx8::Operands),
+    Bf12(Vec<u16>, crate::bf12::Packed),
+}
+
+impl Ctx<'_> {
+    /// Every generated dense NVFP4 width variant (gpu-verification "Width variants are checked
+    /// against f64", "... match M = 1 bitwise per row", "... are timed against M = 1"), on one set
+    /// of random NVFP4 weights and up to 8 activation rows:
+    /// - each row against its f64 reference;
+    /// - each row bit for bit against the M = 1 kernel run on that row alone, with distinct rows and
+    ///   with every row equal to row 0;
+    /// - with more than one split, the replay check of `fp4_gemv` at every width: 63 more launches
+    ///   on the same workspace and counters, then the first input again over a NaN sentinel, which
+    ///   must give the first launch's bits, with every counter back at 0;
+    /// - with `--bench`, its time over dense copies rotated past 3 x L2 (as `fp4_time`), and its
+    ///   GB/s against the M = 1 kernel's in this run.
+    fn fp4_widths(&mut self) -> Result<()> {
+        use crate::fp4::{Operands, Rng as FpRng};
+        let s = self.e.stream().clone();
+        let mut linears: Vec<String> = vec![];
+        for g in self.p.gemv_widths.iter().filter(|g| g.fp4.is_some()) {
+            if !linears.contains(&g.linear) { linears.push(g.linear.clone()); }
+        }
+        for lin in linears {
+            let base = format!("gemv_{lin}");
+            let Some(m1) = self.p.gemv.iter().find(|g| g.linear == lin).cloned() else { continue };
+            let Some(f1p) = m1.fp4.clone() else { continue };
+            let Some((k1, f1)) = kernel(self.g, self.e, &base) else { continue };
+            let widths: Vec<crate::plan::GemvPlan> = self.p.gemv_widths.iter()
+                .filter(|g| g.linear == lin && kernel(self.g, self.e, &format!("{base}_m{}", g.rows)).is_some()).cloned().collect();
+            if widths.is_empty() { continue; }
+            let (n, kk, splits) = (m1.n as usize, m1.k as usize, f1p.splits as usize);
+            let tiles = n / crate::plan::FP4_TILE_N as usize;
+            let rows = widths.iter().map(|g| g.rows as usize).max().unwrap_or(1);
+            let ops = Operands::random(&f1p, n, kk, 1, &mut FpRng(self.rng.next_u64() | 1));
+            let (w, sf) = ops.packed()?;
+            let (dw, dsf, dgs, did) = (s.memcpy_stod(&w)?, s.memcpy_stod(&sf)?, s.memcpy_stod(&ops.gscale)?, s.memcpy_stod(&[0i32])?);
+            let x = self.rng.bf16(rows * kk);
+            // A launch of `f` on `m` rows `xs`, on the given workspace and counters.
+            let launch = |f: &CudaFunction, k: &KernelEntry, m: usize, xs: &CudaSlice<u16>, part: &mut CudaSlice<f32>, cnt: &mut CudaSlice<u32>| -> Result<Vec<u16>> {
+                let mut dy = s.memcpy_stod(&vec![0xffffu16; m * n])?;
+                unsafe {
+                    s.launch_builder(f).arg(&dw).arg(&dsf).arg(&dgs).arg(&did).arg(xs).arg(&mut dy).arg(&mut *part).arg(&mut *cnt)
+                        .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                };
+                Ok(s.memcpy_dtov(&dy)?)
+            };
+            let mut p1 = s.alloc_zeros::<f32>((splits * n).max(1))?;
+            let mut c1 = s.alloc_zeros::<u32>(tiles.max(1))?;
+            let one: Vec<Vec<u16>> = (0..rows).map(|m| launch(f1, k1, 1, &s.memcpy_stod(&x[m * kk..(m + 1) * kk])?, &mut p1, &mut c1)).collect::<Result<_>>()?;
+            let refs: Vec<Vec<f64>> = (0..rows).map(|m| ops.reference(&f1p, &[], &x[m * kk..(m + 1) * kk].iter().map(|&v| bf2f(v) as f64).collect::<Vec<_>>())).collect::<Result<_>>()?;
+            let bytes = n * kk / 2 + n * kk / 16;
+            let list = |v: &[usize]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
+            for wp in &widths {
+                let entry = format!("{base}_m{}", wp.rows);
+                let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
+                let m = wp.rows as usize;
+                let mut part = s.alloc_zeros::<f32>((m * splits * n).max(1))?;
+                let mut cnt = s.alloc_zeros::<u32>(tiles.max(1))?;
+                let dxd = s.memcpy_stod(&x[..m * kk])?;
+                let dxe = s.memcpy_stod(&x[..kk].repeat(m))?;
+                let got = launch(f, k, m, &dxd, &mut part, &mut cnt)?;
+                // Rows of `got` that differ from M = 1 on row `want(r)`.
+                let differ = |got: &[u16], want: fn(usize) -> usize| -> Vec<usize> { (0..m).filter(|&r| got[r * n..(r + 1) * n] != one[want(r)][..]).collect() };
+                let distinct = differ(&got, |r| r);
+                let equal = differ(&launch(f, k, m, &dxe, &mut part, &mut cnt)?, |_| 0);
+                let errs: Vec<f64> = (0..m).map(|r| max_err(&to_f32(&got[r * n..(r + 1) * n]), &refs[r])).collect();
+                let (err, off) = crate::estimate::rows_off_reference(&errs, TOL);
+                let mut ok = distinct.is_empty() && equal.is_empty();
+                let mut case = format!("M {m}, N {n} K {kk}, {splits} split(s) as M = 1, ");
+                case += &if ok { "every row has the M = 1 bits (distinct rows and all rows equal)".to_string() } else {
+                    format!("ROWS [{}] DIFFER FROM M = 1 WITH DISTINCT ROWS, ROWS [{}] WITH ALL ROWS EQUAL", list(&distinct), list(&equal))
+                };
+                if let Some(note) = crate::estimate::rows_off_note("ROWS", &off, m) { case += &format!(", {note}"); }
+                if splits > 1 {
+                    for i in 0..63 { launch(f, k, m, if i % 2 == 0 { &dxe } else { &dxd }, &mut part, &mut cnt)?; }
+                    let same = launch(f, k, m, &dxd, &mut part, &mut cnt)? == got && s.memcpy_dtov(&cnt)?.iter().all(|&c| c == 0);
+                    case += if same { ", replay bitwise identical with counters reset" } else { ", REPLAY DIFFERS OR A COUNTER IS LEFT SET" };
+                    ok &= same;
+                }
+                let us = if self.o.bench {
+                    let l2 = self.p.target.l2_bytes as usize;
+                    let copies = if bytes < 3 * l2 { (3 * l2).div_ceil(bytes) } else { 1 };
+                    let (wb, sb) = (n * kk / 2, n * kk / 16);
+                    let (bw, bs) = (s.alloc_zeros::<u8>(copies * wb)?, s.alloc_zeros::<u8>(copies * sb)?);
+                    let bg = s.alloc_zeros::<f32>(f1p.segments.len().max(1) * 4)?;
+                    let mut dy = s.alloc_zeros::<u16>(m * n)?;
+                    let t = time_us(&s, 30.max(copies as u32), |i| {
+                        let c = i as usize % copies;
+                        let (w, sf) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));
+                        unsafe {
+                            s.launch_builder(f).arg(&w).arg(&sf).arg(&bg).arg(&did).arg(&dxd).arg(&mut dy).arg(&mut part).arg(&mut cnt)
+                                .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                        };
+                        Ok(())
+                    })?;
+                    let gbs = bytes as f64 / (t * 1e3);
+                    case += &crate::estimate::width_share(gbs, &base, self.rows.gbs(&base));
+                    Some(t)
+                } else { None };
+                self.push(&entry, case, if ok { err } else { f64::INFINITY }, us, bytes as f64);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every generated BF16 and MXFP8 width variant `gemv_<linear>_m<M>`, one linear at a time on
+    /// one set of weights and up to 8 seeded activation rows (gpu-verification "Width variants are
+    /// checked against f64", "... match M = 1 bitwise per row", "... are timed against M = 1"):
+    /// - each row of a width-M launch against the f64 reference of that row;
+    /// - each row bit for bit against the M = 1 kernel run on that row alone, once with M distinct
+    ///   rows and once with every row equal to row 0;
+    /// - for the first variant of width 4 or more in each class (BF16, MXFP8), a copy that reads part
+    ///   of row 3 into row 2 (`codegen::leaky_width_module`) must fail the row check on row 2 alone;
+    /// - with `--bench`, its time over the M = 1 kernel's rotation rule, its weight GB/s and that as
+    ///   a percentage of the M = 1 kernel's GB/s in this run.
+    ///
+    /// The M = 1 kernel of `gemv_gdn_in_proj` writes its q, k and v projections into the conv state
+    /// (`mx8_gemv`); those rows are compared from there.
+    fn width_gemvs(&mut self) -> Result<()> {
+        use cudarc::driver::CudaSlice;
+        let s = self.e.stream().clone();
+        let mut linears: Vec<String> = vec![];
+        for g in &self.p.gemv_widths {
+            if !linears.contains(&g.linear) { linears.push(g.linear.clone()); }
+        }
+        // One leak control per width template: BF16, MXFP8, 12-bit.
+        let mut controlled = [false; 3];
+        // With --width-staging, every BF16 and MXFP8 variant again with each staging its plan did not
+        // choose (task 3.2), from a module of its own under the same entry names.
+        let staged: Vec<(crate::codegen::Staging, Generated, Engine)> = if self.o.width_staging {
+            [crate::codegen::Staging::Whole, crate::codegen::Staging::Chunked, crate::codegen::Staging::Direct].into_iter().map(|st| {
+                let sg = crate::codegen::staged_width_module(self.p, self.g, st);
+                let se = Engine::load(&sg, &self.o.cuda_include).with_context(|| format!("compiling the width variants with {}", st.label()))?;
+                Ok((st, sg, se))
+            }).collect::<Result<_>>()?
+        } else { vec![] };
+        for lin in linears {
+            let base = format!("gemv_{lin}");
+            let widths: Vec<crate::plan::GemvPlan> = self.p.gemv_widths.iter()
+                .filter(|g| g.linear == lin && kernel(self.g, self.e, &format!("{base}_m{}", g.rows)).is_some()).cloned().collect();
+            let Some(m1) = self.p.gemv.iter().find(|g| g.linear == lin).cloned() else { continue };
+            // The HyperConnection kernels and dense NVFP4 GEMVs have inputs of their own
+            // (`hc_widths`, `fp4_widths`).
+            if m1.hc.is_some() || m1.fp4.is_some() {
+                continue;
+            }
+            let Some((k1, f1)) = kernel(self.g, self.e, &base) else { continue };
+            if widths.is_empty() {
+                continue;
+            }
+            let (n, kk) = (m1.n as usize, m1.k as usize);
+            let rows = widths.iter().map(|g| g.rows as usize).max().unwrap_or(1);
+            let weights = if m1.mxfp8 {
+                WidthWeights::Mx8(crate::mx8::Operands::random(n, kk, &mut crate::fp4::Rng(self.rng.next_u64() | 1))?)
+            } else if m1.bf12 {
+                // With planted escapes, as `bf12_gemv`, so the escape path runs at every width.
+                let mut w = self.rng.bf16(n * kk);
+                crate::bf12::plant_escapes(&mut w, n, kk);
+                let packed = crate::bf12::pack(&base, &w, n, kk)?;
+                WidthWeights::Bf12(w, packed)
+            } else {
+                WidthWeights::Bf16(self.rng.bf16(n * kk))
+            };
+            // The weight arguments: W (or the 12-bit rows P), then the MXFP8 scales or the 12-bit
+            // row table and escape table.
+            let (dw, ds): (CudaSlice<u8>, Option<CudaSlice<u8>>) = match &weights {
+                WidthWeights::Mx8(o) => (s.memcpy_stod(&o.w)?, Some(s.memcpy_stod(&o.s)?)),
+                WidthWeights::Bf16(w) => (s.memcpy_stod(&w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?, None),
+                WidthWeights::Bf12(_, pk) => (s.memcpy_stod(&pk.rows)?, None),
+            };
+            let dte: Option<(CudaSlice<u32>, CudaSlice<u32>)> = match &weights {
+                WidthWeights::Bf12(_, pk) => Some((s.memcpy_stod(&pk.table)?, s.memcpy_stod(&pk.escapes)?)),
+                _ => None,
+            };
+            let x = self.rng.bf16(rows * kk);
+            // `gemv_gdn_in_proj` runs the conv1d epilogue on its first `qkv_rows` rows (D7): with
+            // random conv weights and a random starting state every conv term is live.
+            let conv = self.p.gdn.as_ref().filter(|_| k1.args == crate::codegen::GDN_IN_PROJ_ARGS).map(|d| d.qkv_rows as usize);
+            let cw = s.memcpy_stod(&conv.map_or(vec![0], |q| self.rng.bf16(4 * q)))?;
+            let state0 = conv.map_or(vec![0], |q| self.rng.bf16(3 * q));
+            // The M = 1 kernel on `count` rows of `xs`: each row alone, or with the conv as
+            // consecutive decode steps from `state0`, each fed the state the one before wrote. Each
+            // row's output, and with the conv the state it left.
+            let m1_run = |xs: &[u16], count: usize| -> Result<RowsAndStates> {
+                let (mut ys, mut states, mut state) = (vec![], vec![], state0.clone());
+                for m in 0..count {
+                    let dx = s.memcpy_stod(&xs[m * kk..(m + 1) * kk])?;
+                    let mut dy = s.alloc_zeros::<u16>(n)?;
+                    let din = s.memcpy_stod(&state)?;
+                    let mut dout = s.alloc_zeros::<u16>(state.len())?;
+                    unsafe {
+                        let mut b = s.launch_builder(f1);
+                        b.arg(&dw);
+                        if let Some(ds) = &ds { b.arg(ds); }
+                        if let Some((t, e)) = &dte { b.arg(t).arg(e); }
+                        b.arg(&dx).arg(&mut dy);
+                        if conv.is_some() { b.arg(&cw).arg(&din).arg(&mut dout); }
+                        b.launch(cfg(k1.grid, k1.block, k1.dyn_smem))?;
+                    }
+                    ys.push(s.memcpy_dtov(&dy)?);
+                    if conv.is_some() {
+                        state = s.memcpy_dtov(&dout)?;
+                        states.push(state.clone());
+                    }
+                }
+                Ok((ys, states))
+            };
+            // Expected rows with distinct rows, and with every row equal to row 0. A chain's
+            // first m rows are the chain of width m, so one chain serves every width.
+            let (one, one_st) = m1_run(&x, rows)?;
+            let (eq, eq_st) = if conv.is_some() { m1_run(&x[..kk].repeat(rows), rows)? } else { (vec![one[0].clone(); rows], vec![]) };
+            let mut refs = vec![];
+            for m in 0..rows {
+                let xr = &x[m * kk..(m + 1) * kk];
+                let xf: Vec<f64> = xr.iter().map(|&v| bf2f(v) as f64).collect();
+                refs.push(match &weights {
+                    WidthWeights::Mx8(o) => o.reference(&xf)?,
+                    WidthWeights::Bf16(w) | WidthWeights::Bf12(w, _) => {
+                        let mut r = vec![0f64; n];
+                        let chunk = n.div_ceil(16);
+                        std::thread::scope(|sc| {
+                            for (ci, out) in r.chunks_mut(chunk).enumerate() {
+                                let xf = &xf;
+                                sc.spawn(move || {
+                                    for (j, o) in out.iter_mut().enumerate() {
+                                        let row = (ci * chunk + j) * kk;
+                                        *o = (0..kk).map(|c| bf2f(w[row + c]) as f64 * xf[c]).sum();
+                                    }
+                                });
+                            }
+                        });
+                        r
+                    }
+                });
+            }
+            // A width-M launch of `f` on `xs` (M rows of K): its M output rows and, with the conv,
+            // its M state blocks (M = 1 layout each, from `state0`).
+            let block = conv.map_or(0, |q| 3 * q);
+            let din0 = s.memcpy_stod(&state0)?;
+            let launch = |f: &CudaFunction, k: &KernelEntry, m: usize, xs: &[u16]| -> Result<(Vec<u16>, Vec<u16>)> {
+                let dx = s.memcpy_stod(xs)?;
+                let mut dy = s.alloc_zeros::<u16>(m * n)?;
+                let mut dout = s.alloc_zeros::<u16>((m * block).max(1))?;
+                unsafe {
+                    let mut b = s.launch_builder(f);
+                    b.arg(&dw);
+                    if let Some(ds) = &ds { b.arg(ds); }
+                    if let Some((t, e)) = &dte { b.arg(t).arg(e); }
+                    b.arg(&dx).arg(&mut dy);
+                    if conv.is_some() { b.arg(&cw).arg(&din0).arg(&mut dout); }
+                    b.launch(cfg(k.grid, k.block, k.dyn_smem))?;
+                }
+                Ok((s.memcpy_dtov(&dy)?, if conv.is_some() { s.memcpy_dtov(&dout)? } else { vec![] }))
+            };
+            // Rows of a launch's outputs `got` (and state blocks) that differ from the expected
+            // rows `want` (and states).
+            let differing = |got: &(Vec<u16>, Vec<u16>), want: &[Vec<u16>], want_st: &[Vec<u16>], m: usize| -> Vec<usize> {
+                (0..m).filter(|&r| got.0[r * n..(r + 1) * n] != want[r][..] || (block > 0 && got.1[r * block..(r + 1) * block] != want_st[r][..])).collect()
+            };
+            // A row's projection: with the conv, its first `qkv_rows` values are the newest
+            // column of the state it left, as `mx8_gemv` reads them.
+            let projection = |got: &(Vec<u16>, Vec<u16>), r: usize| -> Vec<f32> {
+                let mut y = to_f32(&got.0[r * n..(r + 1) * n]);
+                if let Some(q) = conv {
+                    (0..q).for_each(|i| y[i] = bf2f(got.1[r * block + 3 * i + 2]));
+                }
+                y
+            };
+            let list = |v: &[usize]| v.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(", ");
+            // The time of one width-`m` launch of `f` over `bytes` of weights, rotated past L2 by
+            // the M = 1 kernel's rule.
+            let l2 = self.p.target.l2_bytes as usize;
+            let time_width = |f: &CudaFunction, k: &KernelEntry, m: usize, bytes: usize| -> Result<f64> {
+                let dx = s.memcpy_stod(&x[..m * kk])?;
+                let mut dy = s.alloc_zeros::<u16>(m * n)?;
+                let mut dout = s.alloc_zeros::<u16>((m * block).max(1))?;
+                Ok(match &weights {
+                    WidthWeights::Mx8(_) => {
+                        // As `mx8_gemv`: zero weights over `bench_copies` copies, scales on both
+                        // sides of the split at 1.
+                        let (wb, sb) = (n * kk, n * kk / crate::mx8::BLOCK);
+                        let copies = crate::mx8::bench_copies(wb + sb, l2);
+                        let bw = s.alloc_zeros::<u8>(copies * wb)?;
+                        let bs = s.memcpy_stod(&crate::mx8::bench_scales(copies * sb))?;
+                        time_us(&s, 30.max(copies as u32), |i| {
+                            let c = i as usize % copies;
+                            let (w, sc) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));
+                            unsafe {
+                                let mut b = s.launch_builder(f);
+                                b.arg(&w).arg(&sc).arg(&dx).arg(&mut dy);
+                                if conv.is_some() { b.arg(&cw).arg(&din0).arg(&mut dout); }
+                                b.launch(cfg(k.grid, k.block, k.dyn_smem))?
+                            };
+                            Ok(())
+                        })?
+                    }
+                    WidthWeights::Bf16(_) => {
+                        // As `gemvs`: zero weights rotated until 3 x L2 is passed.
+                        let copies = if bytes < 3 * l2 { (3 * l2).div_ceil(bytes) } else { 1 };
+                        let big = s.alloc_zeros::<u16>(copies * n * kk)?;
+                        time_us(&s, 30.max(copies as u32), |i| {
+                            let off = (i as usize % copies) * n * kk;
+                            let v = big.slice(off..off + n * kk);
+                            unsafe { s.launch_builder(f).arg(&v).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                            Ok(())
+                        })?
+                    }
+                    WidthWeights::Bf12(_, pk) => {
+                        // As `bf12_gemv`: copies of the checked rows rotated until 3 x L2 is
+                        // passed, sharing the one row table and escape table.
+                        let (t, e) = dte.as_ref().context("12-bit tables")?;
+                        let copies = if pk.rows.len() < 3 * l2 { (3 * l2).div_ceil(pk.rows.len()) } else { 1 };
+                        let big = s.memcpy_stod(&pk.rows.repeat(copies))?;
+                        time_us(&s, 30.max(copies as u32), |i| {
+                            let off = (i as usize % copies) * pk.rows.len();
+                            let v = big.slice(off..off + pk.rows.len());
+                            unsafe { s.launch_builder(f).arg(&v).arg(t).arg(e).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                            Ok(())
+                        })?
+                    }
+                })
+            };
+            for wp in &widths {
+                let entry = format!("{base}_m{}", wp.rows);
+                let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
+                let m = wp.rows as usize;
+                let got = launch(f, k, m, &x[..m * kk])?;
+                let distinct = differing(&got, &one, &one_st, m);
+                let equal = differing(&launch(f, k, m, &x[..kk].repeat(m))?, &eq, &eq_st, m);
+                let errs: Vec<f64> = (0..m).map(|r| max_err(&projection(&got, r), &refs[r])).collect();
+                let (err, off) = crate::estimate::rows_off_reference(&errs, TOL);
+                let mut ok = distinct.is_empty() && equal.is_empty();
+                let threads = k.block;
+                let planned = wp.bf12.then(|| crate::plan::ctas_per_sm(threads, crate::plan::bf12_width_regs(wp.rows_per_warp, wp.rows), wp.smem_bytes, &crate::target::GB10));
+                let occupancy = crate::estimate::width_occupancy(f.num_regs()?, f.occupancy_max_active_blocks_per_multiprocessor(threads, k.dyn_smem as usize, None)?, planned);
+                let mut case = format!("M {m}, N {n} K {kk}, rpw {} ({occupancy}){}, ", wp.rows_per_warp,
+                    if wp.staging == crate::plan::Staging::Direct { ", x through L1/L2" } else { "" });
+                case += &match (distinct.is_empty(), equal.is_empty()) {
+                    (true, true) if conv.is_some() => "every row's output and conv state have the bits of M = 1 launches chained through the conv state (distinct rows and all rows equal)".to_string(),
+                    (true, true) => "every row has the M = 1 bits (distinct rows and all rows equal)".to_string(),
+                    (d, e) => format!("ROWS {} DIFFER FROM M = 1 WITH DISTINCT ROWS, ROWS {} WITH ALL ROWS EQUAL",
+                        if d { "none".into() } else { list(&distinct) }, if e { "none".into() } else { list(&equal) }),
+                };
+                if let Some(note) = crate::estimate::rows_off_note("ROWS", &off, m) { case += &format!(", {note}"); }
+                // The state check's own control: a state block changed at row 3 must fail row 3
+                // alone.
+                if conv.is_some() && m >= 4 && ok {
+                    let mut bad = got.clone();
+                    bad.1[3 * block] ^= 1;
+                    let caught = differing(&bad, &one, &one_st, m);
+                    let fine = caught == [3];
+                    case += &if fine { ", a state block changed at row 3 fails on row 3 alone".to_string() }
+                        else { format!(", A STATE BLOCK CHANGED AT ROW 3 FAILS ON ROWS [{}], NOT ROW 3 ALONE", list(&caught)) };
+                    ok &= fine;
+                }
+                // The leak control needs rows that do not depend on each other, so a linear with the
+                // conv never provides it.
+                let class = if wp.mxfp8 { 1 } else if wp.bf12 { 2 } else { 0 };
+                if m >= 4 && conv.is_none() && !controlled[class] && crate::codegen::leak_control_fits(self.p, wp) {
+                    controlled[class] = true;
+                    let leaky = crate::codegen::leaky_width_module(self.p, wp, 3, 2);
+                    let le = Engine::load(&leaky, &self.o.cuda_include).with_context(|| format!("compiling the leaky copy of {entry}"))?;
+                    let lf = le.func(&entry).context("the leaky copy is loaded")?;
+                    let ls = le.stream().clone();
+                    let (ldw, lds) = (ls.memcpy_stod(&s.memcpy_dtov(&dw)?)?, match &ds { Some(d) => Some(ls.memcpy_stod(&s.memcpy_dtov(d)?)?), None => None });
+                    let ldte = match &dte { Some((t, e)) => Some((ls.memcpy_stod(&s.memcpy_dtov(t)?)?, ls.memcpy_stod(&s.memcpy_dtov(e)?)?)), None => None };
+                    let ldx = ls.memcpy_stod(&x[..m * kk])?;
+                    let mut ldy = ls.alloc_zeros::<u16>(m * n)?;
+                    unsafe {
+                        let mut b = ls.launch_builder(lf);
+                        b.arg(&ldw);
+                        if let Some(d) = &lds { b.arg(d); }
+                        if let Some((t, e)) = &ldte { b.arg(t).arg(e); }
+                        // The leaky copy stages x even where the plan reads it directly, so it
+                        // launches with its own shared memory, not the planned kernel's.
+                        b.arg(&ldx).arg(&mut ldy).launch(cfg(k.grid, k.block, leaky.kernels[0].dyn_smem))?;
+                    }
+                    let caught = differing(&(ls.memcpy_dtov(&ldy)?, vec![]), &one, &one_st, m);
+                    let fine = caught == [2];
+                    case += &if fine { ", a copy reading part of row 3 into row 2 fails on row 2 alone".to_string() }
+                        else { format!(", A COPY READING PART OF ROW 3 INTO ROW 2 FAILS ON ROWS [{}], NOT ROW 2 ALONE", list(&caught)) };
+                    ok &= fine;
+                }
+                let bytes = match &weights {
+                    WidthWeights::Mx8(_) => n * kk + n * kk / crate::mx8::BLOCK,
+                    WidthWeights::Bf16(_) => n * kk * 2,
+                    WidthWeights::Bf12(..) => crate::bf12::decode_bytes(n, kk) as usize,
+                };
+                let us = if self.o.bench {
+                    let t = time_width(f, k, m, bytes)?;
+                    let gbs = bytes as f64 / (t * 1e3);
+                    case += &crate::estimate::width_share(gbs, &base, self.rows.gbs(&base));
+                    Some(t)
+                } else { None };
+                // Task 3.2: the variant with each other staging, held to the same row check and
+                // timed the same way.
+                for (st, sg, se) in staged.iter().filter(|(st, ..)| *st != wp.staging) {
+                    let Some((sk, sf)) = kernel(sg, se, &entry) else {
+                        if let Some(pk) = sg.kernels.iter().find(|k| k.entry == entry) {
+                            case += &format!("; {} ({} B): above the {} B a block may use, not run", st.label(), pk.dyn_smem, self.p.target.smem_per_block_optin);
+                        }
+                        continue;
+                    };
+                    let same = differing(&launch(sf, sk, m, &x[..m * kk])?, &one, &one_st, m).is_empty()
+                        && differing(&launch(sf, sk, m, &x[..kk].repeat(m))?, &eq, &eq_st, m).is_empty();
+                    ok &= same;
+                    let gbs = if self.o.bench { Some(bytes as f64 / (time_width(sf, sk, m, bytes)? * 1e3)) } else { None };
+                    case += &crate::estimate::staging_clause(st.label(), sk.dyn_smem, gbs, self.rows.gbs(&base), same);
+                }
+                self.push(&entry, case, if ok { err } else { f64::INFINITY }, us, bytes as f64);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The down kernel's weight arguments: the BF16 matrices, or the 12-bit rows, row table and
 /// escape table of the down matrix and, when the mixer has injection rows, of the injection matrix.
 enum DownWeights {
@@ -3916,6 +4856,11 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.token_kernels().context("embed_gather and argmax_advance")?;
     c.temperature_sampler().context("temperature sampler")?;
     c.gemvs().context("gemv")?;
+    c.width_gemvs().context("gemv width variants")?;
+    c.hc_widths().context("HyperConnection width variants")?;
+    c.fp4_widths().context("NVFP4 width variants")?;
+    c.router_widths().context("MoE router width variants")?;
+    c.moe_mixed_widths().context("F9 MoE width variants")?;
     c.gdn_recurrence().context("gdn recurrence")?;
     c.qsa_indexer().context("qsa indexer")?;
     c.qsa_attention().context("qsa sparse attention")?;

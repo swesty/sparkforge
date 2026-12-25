@@ -110,3 +110,25 @@ pub fn low_row(x: &[u16], bound: f64) -> anyhow::Result<Vec<u16>> {
         "low_row: the weight -{big:e} against x[{m}] = {xm:e} is not a finite BF16 weight with a finite f32 logit at most -2 x {bound:e}");
     Ok(row)
 }
+
+/// Flash Next's routes at layer 20 for greedy decode replays 2280..2287 (rank order), from
+/// sparkforge-probes `SHA-979-expert-overlap/expert-ids.tsv.gz` (spark-5, 2026-12-02): U = 33 over
+/// the first 5 rows and 53 over all 8. The width F9 check's recorded routing takes the first M rows.
+pub const RECORDED_ROUTES: [[i32; 10]; 8] = [
+    [105, 137, 502, 483, 349, 114, 160, 230, 123, 39],
+    [349, 327, 459, 488, 123, 474, 478, 170, 138, 34],
+    [445, 349, 160, 218, 339, 412, 125, 478, 105, 154],
+    [225, 256, 39, 142, 90, 213, 246, 349, 105, 170],
+    [170, 478, 349, 474, 401, 157, 488, 385, 459, 138],
+    [56, 78, 507, 335, 413, 215, 423, 170, 55, 290],
+    [56, 346, 75, 138, 109, 78, 214, 55, 18, 296],
+    [55, 78, 485, 248, 16, 296, 15, 109, 56, 348],
+];
+
+/// The distinct experts U of the first `rows` rows of `RECORDED_ROUTES` (33 at 5 rows, 53 at 8).
+pub fn recorded_u(rows: usize) -> usize {
+    let mut ids: Vec<i32> = RECORDED_ROUTES.iter().take(rows).flatten().copied().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.len()
+}

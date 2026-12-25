@@ -21,7 +21,7 @@ fn spec_of(v: &Value) -> anyhow::Result<ModelSpec> {
 }
 
 fn plan_of(s: &ModelSpec) -> plan::Plan {
-    plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 })
+    plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] })
 }
 
 /// The quantized_layers entries a plan reports as unused.
@@ -271,7 +271,7 @@ fn a_mixed_moe_layer_that_is_not_whole_tiles_composes_from_its_gemvs() {
     // is planned. The GEMVs that fit stay generated as standalone kernels.
     let small = sparkforge::target::Target { smem_per_block_optin: 4096, ..GB10 };
     let s = spec_of(&raw()).unwrap();
-    let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] });
     assert!(p.moe_router.is_none() && p.moe_layer.is_none());
     assert_eq!(moe_sequence(&p, &codegen::generate(&p)), ["gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_down"]);
     assert!(p.notes.iter().any(|n| n.starts_with("moe_router needs 9440 B of shared memory per block (5120 B for x, 4320 B static), above the 4096 B")), "{:?}", p.notes);
@@ -308,7 +308,7 @@ fn a_composed_layer_runs_only_when_every_one_of_its_kernels_fits() {
     assert_eq!((dynamic, stat), (5120, 4320));
     let on = |limit: u32| {
         let t = sparkforge::target::Target { smem_per_block_optin: limit, ..GB10 };
-        let p = plan::build(&s, &t, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+        let p = plan::build(&s, &t, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] });
         let seq = moe_sequence(&p, &codegen::generate(&p));
         (p, seq)
     };
@@ -570,7 +570,7 @@ fn dense_plan_json_is_unchanged_from_the_base_revision() {
 }
 
 fn plan_at(s: &ModelSpec, ctx: u32) -> plan::Plan {
-    plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx })
+    plan::build(s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx, verify_rows: vec![] })
 }
 
 fn ql(v: &mut Value) -> &mut serde_json::Map<String, Value> {
@@ -1298,7 +1298,7 @@ fn the_indexer_stays_planned_when_its_select_kernel_does_not_fit_shared_memory()
     // A target with 16 KiB per block keeps the indexer planned, says why, and emits neither kernel.
     let mut small = GB10.clone();
     small.smem_per_block_optin = 16 * 1024;
-    let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768 });
+    let p = plan::build(&s, &small, &plan::PlanOpts { prefill_tokens: 2048, ctx: 32768, verify_rows: vec![] });
     assert!(p.qsa_indexer.is_none());
     assert!(p.notes.iter().any(|n| n.contains("qsa_index_select needs 39956 B of static shared memory, above the 16384 B")), "{:#?}", p.notes);
     let g = codegen::generate(&p);
