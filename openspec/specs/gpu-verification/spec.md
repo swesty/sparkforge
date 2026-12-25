@@ -940,7 +940,7 @@ bytes, beside the 12-bit M = 1 kernel's GB/s from the same session.
 
 #### Scenario: Flash Next layer
 - **WHEN** the layer check runs on random experts, a random shared expert and router, and 4,096 tokens
-- **THEN** the ordered output is below 1/64 of the reference, a repeat is bitwise identical, and the atomic output is within its bound of the ordered one
+- **THEN** the ordered output's largest difference from the reference, over the largest magnitude among the reference values checked, is below 1/64 (so an all-zero reference admits only a zero output, and a NaN or infinite difference fails), a repeat is bitwise identical, and the atomic output is within its bound of the ordered one
 
 #### Scenario: Atomic adds round at the running sum
 - **WHEN** a token's routed rows partly cancel its shared output, or its running sums round past a power of two above the exact sum
@@ -984,6 +984,6 @@ With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: ro
 #### Scenario: The comparison is staged on the prefill's rounding
 - **WHEN** a token is compared
 - **THEN** decode's `gate_up` takes x rounded to NVFP4 at the layer's gate/up `input_scale` (the shared slot and gate take x), and each routed slot's stored intermediate row is within 3 steps of decode's activation, a step being the row block's E4M3 scale times the expert's `down` `input_scale`, and each block's scale is one the prefill's quantizer could pick near decode's block and could pair with the block's largest code
-- **AND** decode's `down` takes those stored rows, dequantized, and the prefill's ordered-mode output is held below 1/64 of the token's largest value
+- **AND** decode's `down` takes those stored rows, dequantized, and each token's largest difference between the prefill's ordered-mode output and decode's, over the largest magnitude of decode's output for that token, is held below 1/64 (zero or NaN as above)
 - **AND** the prefill's atomic-mode output is held to the atomic bound against its ordered output
 - **AND** the difference from plain W4A16 decode (about 0.1 on Flash Next) and the count of intermediate values rounded differently are printed for information

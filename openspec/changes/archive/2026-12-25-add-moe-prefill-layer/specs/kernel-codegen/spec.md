@@ -26,6 +26,10 @@ For each token, the prefill top-k SHALL select the k experts with the largest lo
 - **WHEN** a token's 10th and 11th largest logits are equal, for experts 300 and 7
 - **THEN** expert 7 takes the 10th slot
 
+#### Scenario: A NaN logit
+- **WHEN** one of a token's 512 logits is NaN and the rest are finite
+- **THEN** that expert ranks first and every one of the token's weights is NaN, renormalized or not, as the decode router's are
+
 #### Scenario: Every logit zero
 - **WHEN** a token's 512 logits are all zero
 - **THEN** each of its ten weights is 1/10 when renormalized and 1/512 otherwise
@@ -71,7 +75,7 @@ At prefill the shared expert SHALL run on its exact BF16 copy, with three steps 
 - **THEN** the token's layer output equals its routed sum alone
 
 #### Scenario: Shared output seeds the accumulator
-- **WHEN** a layer call starts on an accumulator holding NaN
+- **WHEN** a layer call whose router logits are all finite starts on an accumulator holding NaN
 - **THEN** no NaN reaches the output, because the gated shared output overwrites the accumulator before any routed add
 
 ### Requirement: The MoE prefill layer launches through one checked call
