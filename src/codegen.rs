@@ -5161,6 +5161,13 @@ __device__ __forceinline__ void mp_mma(float* d, const unsigned* a, const unsign
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sfa), "h"(z), "h"(z), "r"(sfb), "h"(z), "h"(z));
 }
 
+// Adds the BF16 pair (v0, v1) to global memory at o and returns nothing. atomicAdd(__nv_bfloat162*) compiles
+// to ATOM, which returns the old value and brings a shared-memory fallback; this is a plain RED.
+__device__ __forceinline__ void mp_red_bf16x2(__nv_bfloat16* o, float v0, float v1) {
+  const __nv_bfloat162 v = __floats2bfloat162_rn(v0, v1);
+  asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;\n" ::"l"(o), "r"(*reinterpret_cast<const unsigned*>(&v)));
+}
+
 // E2M1 code nearest v, ties to even, saturating; the sign only on a nonzero code (fp4::e2m1_encode).
 __device__ __forceinline__ unsigned mp_e2m1(float v) {
   const float a = fabsf(v);
@@ -5385,6 +5392,15 @@ __device__ __forceinline__ void mp_down(const unsigned char* __restrict__ inter,
                        H / 64, H, 2 * nb, 2 * nb + 1, nb * 128, nb * 128 + 64);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, wm = warp >> 2, wn = warp & 3, q4 = lane >> 2, c = lane & 3;
   const float sd = input_scale[e * 3 + 2] * ws2[e * 3 + 2];
+  // Every token index is read before the first add: the compiler cannot keep a global load across an
+  // atomic, so an index read inside the loop below is read again, and waited for, before each add.
+  unsigned tok[MI][2];
+  if (!ORDERED) {
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+      for (int hf = 0; hf < 2; ++hf) tok[mi][hf] = row_token[first + min(wm * (BM / 2) + mi * 16 + q4 + 8 * hf, rows - 1)];
+  }
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi)
 #pragma unroll
@@ -5399,8 +5415,7 @@ __device__ __forceinline__ void mp_down(const unsigned char* __restrict__ inter,
         if (ORDERED) {
           *reinterpret_cast<float2*>(static_cast<float*>(out) + (size_t)(first + lr) * H + col) = make_float2(v0, v1);
         } else {
-          __nv_bfloat16* o = static_cast<__nv_bfloat16*>(out) + (size_t)row_token[first + lr] * H + col;
-          atomicAdd(reinterpret_cast<__nv_bfloat162*>(o), __floats2bfloat162_rn(v0, v1));
+          mp_red_bf16x2(static_cast<__nv_bfloat16*>(out) + (size_t)tok[mi][hf] * H + col, v0, v1);
         }
       }
 }

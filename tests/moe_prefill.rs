@@ -395,6 +395,22 @@ fn the_staged_references_match_values_worked_by_hand() {
 
 use sparkforge::codegen::{self, MOE_PREFILL_KERNELS};
 
+/// `mp_down`'s adds (SHA-1314: 43% of `down`'s samples waited on a token index read again before each
+/// atomic): every index is read before the first add, and the add is a global reduction that returns
+/// nothing, not `atomicAdd`, which compiles to `ATOM`.
+#[test]
+fn down_reads_its_token_indices_before_the_first_add_and_adds_with_red() {
+    let g = codegen::generate(&plan_at(&raw(), 16_384, &GB10));
+    let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
+    let from = src.find("__forceinline__ void mp_down(").expect("mp_down");
+    let body = &src[from..from + src[from..].find("\nextern \"C\"").expect("the kernel after mp_down")];
+    let add = body.find("mp_red_bf16x2(").expect("mp_down adds with mp_red_bf16x2");
+    assert_eq!(body.matches("row_token[").count(), 1, "one read of the token indices");
+    assert!(body.find("row_token[").unwrap() < add, "the token indices are read before the first add");
+    assert!(!body.contains("atomicAdd"), "mp_down has no returning atomic");
+    assert!(src.contains("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;"));
+}
+
 #[test]
 fn flash_next_generates_the_five_grouped_prefill_kernels_with_planned_shapes() {
     let p = plan_at(&raw(), 16_384, &GB10);
