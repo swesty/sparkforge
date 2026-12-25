@@ -152,19 +152,42 @@ fn time_us_pdl_reset(e: &Engine, iters: u32, mut f: impl for<'a> FnMut(u32, &mut
     Ok(us)
 }
 
-/// Evicts L2 by writing `bytes` of zeros over a scratch buffer on `s` (`alloc_zeros`, a memset on
-/// the stream), freed in stream order. False, with nothing written, when the driver has no memory
-/// for the buffer (out of memory is not a sticky error, so the context stays usable); any other
-/// error is returned.
-fn evict_l2(s: &Arc<CudaStream>, bytes: usize) -> Result<bool> {
-    match s.alloc_zeros::<u8>(bytes) {
-        Ok(scratch) => {
-            drop(scratch);
-            Ok(true)
-        }
-        Err(cudarc::driver::DriverError(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+/// The kernel [`evict_l2`] launches: reads `n` 16-byte words of `p` and writes nothing. No result
+/// is used, so the load itself must be `ld.volatile`: with a plain `ld.global` in `asm volatile`, the
+/// PTX assembler removed the loads and nothing was evicted (SHA-1319).
+const READ_FLUSH: &str = r#"
+extern "C" __global__ void read_flush(const uint4* p, unsigned n) {
+  const unsigned step = gridDim.x * blockDim.x;
+  for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
+    unsigned x, y, z, w;
+    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "l"(p + i));
+  }
+}
+"#;
+
+/// Compiles [`READ_FLUSH`]. The function keeps its module loaded.
+fn read_flush(e: &Engine, cuda_include: &str) -> Result<CudaFunction> {
+    let module = e.ctx().load_module(crate::runtime::compile(READ_FLUSH, cuda_include)?)?;
+    Ok(module.load_function("read_flush")?)
+}
+
+/// Evicts L2 by reading `bytes` of a scratch buffer on `s` with `flush` ([`read_flush`]), freed in
+/// stream order. It never writes the buffer: an eviction that writes leaves L2 full of dirty lines,
+/// and their write-back slowed the first timed launches (SHA-1319: the select read about 2% high at
+/// 2,051 tokens and 3% high at 32K). Setup's own dirty lines are written back during the read. False, with nothing read,
+/// when the driver has no memory for the buffer (out of memory is not a sticky error, so the
+/// context stays usable); any other error is returned.
+fn evict_l2(s: &Arc<CudaStream>, flush: &CudaFunction, bytes: usize) -> Result<bool> {
+    // SAFETY: the buffer is left uninitialised; the kernel only reads it, and any bytes do.
+    let scratch = match unsafe { s.alloc::<u8>(bytes) } {
+        Ok(scratch) => scratch,
+        Err(cudarc::driver::DriverError(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let words = u32::try_from(bytes / 16).context("the L2 eviction buffer is too large")?;
+    // SAFETY: the kernel reads words 0..n of a buffer of that size and writes nothing.
+    unsafe { s.launch_builder(flush).arg(&scratch).arg(&words).launch(cfg([192, 1, 1], 256, 0))? };
+    Ok(true)
 }
 
 fn to_f32(v: &[u16]) -> Vec<f32> {
@@ -2100,6 +2123,7 @@ impl Ctx<'_> {
         let mut dscores = s.alloc_zeros::<f32>(max_groups)?;
         let mut counter = s.alloc_zeros::<u32>(1)?;
         let mut dsel = s.alloc_zeros::<i32>(width)?;
+        let flush = if self.o.bench { Some(read_flush(self.e, &self.o.cuda_include)?) } else { None };
         let mut contexts = vec![1usize, 5, 2051, 32768, max_pos];
         contexts.retain(|&c| c <= max_pos);
         contexts.dedup();
@@ -2204,7 +2228,7 @@ impl Ctx<'_> {
             // so the bytes one launch touches are its keys and its slot, and there are enough key
             // copies that those bytes rotate 3 x L2. When the keys are small against a slot (one
             // group is 256 B, a slot 8,204 B), the copies together fit in L2, and setup has just
-            // written them; so L2 is evicted after setup (3 x L2 of other bytes written), and launch
+            // written them; so L2 is evicted after setup (3 x L2 of other bytes read), and launch
             // n, counting the warm-ups, reads copy n mod copies. Each key read is then either its
             // copy's first since the eviction or follows a full rotation. After timing (outside the
             // timed region) the counter must be 0, and every slot the selection: a launch that
@@ -2228,7 +2252,8 @@ impl Ctx<'_> {
                     Some(big)
                 } else { None };
                 if e > 0 {
-                    evicted = evict_l2(&s, 3 * self.p.target.l2_bytes as usize)?;
+                    let flush = flush.as_ref().context("the select bench has no eviction kernel")?;
+                    evicted = evict_l2(&s, flush, 3 * self.p.target.l2_bytes as usize)?;
                 }
                 // Launch n (the warm-ups counted) reads key copy n mod copies into slot n.
                 let mut n = 0usize;
@@ -2261,7 +2286,7 @@ impl Ctx<'_> {
                 else { "TIMED LAUNCHES LEFT THE COUNTER SET" };
             let launches = match wrong { Some(w) => format!(" (launch {w}, counting the three warm-ups)"), None if self.o.bench => ", every launch's output checked".to_string(), None => String::new() };
             let launches = match (self.o.bench && e > 0, evicted) {
-                (true, true) => format!("{launches}, keys from DRAM (L2 evicted after setup)"),
+                (true, true) => format!("{launches}, keys from DRAM (L2 evicted by reading after setup)"),
                 (true, false) => format!("{launches}, untimed: no memory for the 3 x L2 eviction buffer, so the keys could come from L2"),
                 (false, _) => launches,
             };
