@@ -53,7 +53,8 @@ Each claim carries one of four labels. A table has a "How known" column instead.
 - **measured** — measured on a GB10, with a link to the run: a sparkforge-probes `runs/` directory or probe README,
   or gb10-kernel-lab data.
 - **published** — from a published source, with the source and its date, and the words "not yet tried on GB10" until
-  a probe has tried it here.
+  a probe has tried it here. A claim added from 2026-12-24 on also gives a URL (or `owner/repo` and a pull request
+  number) and the date it was read, because posts and READMEs change after they are cited.
 - **code** — what sparkforge's own source does, with the file. It says how the code works, not how fast it runs.
 - **unverified** — anything else, including inferences drawn from measurements and model memory. A ticket that relies
   on an unverified claim names a decision experiment for it, as the SHA-756 comment does: what to run, and what result
@@ -83,6 +84,17 @@ which measurements it rests on.
 - **"In the graph"** means a node-level Nsight Systems trace of the whole decode step, where kernels overlap their
   neighbours. **"Isolated"** means `sparkforge verify --bench`: back-to-back launches of one kernel, weights rotated so
   they come from DRAM. The two differ, sometimes by 15% or more, and either can be the higher one.
+- **An isolated gain does not predict a step gain.** In a third-party study on a DGX Spark (Qwen3-1.7B, PyTorch), a
+  fused attention-prelude kernel that was 3.91× faster alone made the prefill-heavy workload 1.010× faster. Its author
+  warns that the 3.91× baseline was a Python loop of 8 launches. A SwiGLU candidate in the same study "won" by
+  replacing the sigmoid with a clamped line, which passed a cosine-similarity check of 0.95 and failed a stricter one
+  (published, run on sm_121 by its author, not reproduced here:
+  [kernelbench-agents-vs-compile](https://github.com/ianbarber/kernelbench-agents-vs-compile), last pushed 2026-05-22,
+  read 2026-12-24; no license, ideas only). Before sizing a ticket, work out what the step can gain: a
+  kernel that takes a share f of the step and gets s times faster saves f × (1 − 1/s) of the step's time, if it runs
+  alone and nothing else changes. At f = 10% and s = 3.91 that is 7.4%. Where kernels overlap, as they do in our step
+  traces, this is an upper bound: the step gets shorter only as far as its critical path, through this kernel and the
+  work that depends on it, does.
 - **Session bandwidth varies a few percent from day to day.** The Llama `gemv_lm_head` reference read 235–251 GB/s on
   different days. Compare a change against a measurement from the same session.
 - **Judging a change against a base.** One run of each build is one sample, and timing can drift within a session
@@ -137,6 +149,27 @@ which measurements it rests on.
   speeds the decode step is decided by the step time; an isolated target such as a `verify --bench` bandwidth is a
   separate question. Per-kernel and window times from a trace explain a step result but do not decide it, because
   under overlap a kernel's gain can stay hidden or be credited to a neighbour.
+
+## Parked knobs
+
+Ideas nobody is working on, kept here so they are not lost. Each names the cheap measurement that would justify a
+ticket. When one is measured, record the result here; when it gets a ticket, replace the entry with the issue number.
+
+- **Precompile the kernels instead of compiling at every start.** `Engine::load` compiles all of `model.cu` with NVRTC
+  each time it opens the GPU, and nothing in it caches the result (code: `src/runtime.rs`). How long that takes is not
+  recorded anywhere we found. Black Forest Labs cut a server's warmup from 40.3 s (cold compile cache) and 17.1 s (warm)
+  to 2.2 s by shipping precompiled kernels (published, one B200 run each, against torch.compile, so not our case:
+  [Narrow Kernels](https://bfl.ai/research/narrow-kernels), 2026-12-23, read 2026-12-24). It would shorten start-up and
+  each `verify` run, not a decode step. **Measure first:** time `compile` and `load_module` inside `Engine::load` for
+  the Flash Next config on spark-5. If they are a small part of start-up next to loading weights, drop the idea;
+  otherwise try a cubin cache keyed by the source digest, compiler version and options.
+- **Verify kernels on real activations.** `verify` draws most inputs uniformly from [-1, 1), and `verify-weights` uses
+  real weights for five dense projections but still random activations (code: `src/verify.rs`). Real activations have
+  outliers, which matter most where a kernel quantises them to FP8 or FP4 with a shared scale (unverified inference).
+  **Measure first:** capture activations from an early, a middle and a late layer of a Flash Next run, plus the layer
+  whose shared-scale groups have the largest outliers. Feed them to the grouped NVFP4 prefill kernels, and compare the
+  error against the f64 reference with the error on random inputs. If any layer is clearly worse, add captured inputs
+  to `verify`. If none is, that covers only the layers and prompt sampled: record which ones, and leave this entry here.
 
 ## Updating a page
 
