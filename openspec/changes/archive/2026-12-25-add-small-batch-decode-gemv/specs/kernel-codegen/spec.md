@@ -32,7 +32,8 @@ variant whose plan carries a shared-memory note SHALL be `planned` and have no s
 A dense variant SHALL load each weight element from memory once per launch and apply it to all M activation rows.
 
 A routed-expert variant SHALL work from the distinct experts the M rows selected, and SHALL read each distinct expert's
-weights once for every row that selected it. The shared expert SHALL be read once for all M rows.
+weights once per launch and apply them to every row that selected it. The shared expert SHALL be read once for all M
+rows.
 
 #### Scenario: Shared experts across rows
 - **WHEN** the width-5 MoE layer runs on five rows whose top-k sets have 33 distinct experts in a layer
