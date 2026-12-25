@@ -658,6 +658,30 @@ fn the_atomic_bound_holds_when_running_sums_cross_a_power_of_two_above_the_exact
 }
 
 #[test]
+fn the_atomic_bound_takes_bf16s_subnormal_spacing_below_the_smallest_normal() {
+    // codex-review fp:917970487377: a zero seed, four rows of 2^-134 and six zero rows. The ordered
+    // f32 sum 2^-132 rounds to itself; each atomic add rounds 2^-134, exactly half BF16's subnormal
+    // spacing 2^-133, to 0 (to even), so the atomic output is 0. The half step is floored at 2^-134
+    // (the exponent at -126), not 2^-140: no row is nonzero in BF16, and the rows' own rounding
+    // (4 x 2^-134) is counted, so the bound is 5 x 2^-134 and the difference 4 x 2^-134 passes.
+    use sparkforge::moe_prefill::atomic_steps;
+    use sparkforge::reference::{bf2f, f2bf};
+    // From the bits: `2f32.powi(-134)` is 0 (2^134 overflows f32 before the reciprocal).
+    let r = f32::from_bits(1 << 15);
+    assert_eq!(f64::from(r), 2f64.powi(-134));
+    assert_eq!(f2bf(r), 0, "half the smallest subnormal rounds to even, 0");
+    let mut v: Vec<[f32; 1]> = vec![[r]; 4];
+    v.extend([[0.0]; 6]);
+    let rows: Vec<&[f32]> = v.iter().map(|r| r.as_slice()).collect();
+    let ordered = f2bf(4.0 * r);
+    assert_eq!(f64::from(bf2f(ordered)), 2f64.powi(-132));
+    let ratio = atomic_steps(&[0], &[ordered], &[0], &rows);
+    assert!((ratio - 0.8).abs() < 1e-6, "{ratio}");
+    // Two subnormal steps further off fails.
+    assert!(atomic_steps(&[0], &[f2bf(8.0 * r)], &[0], &rows) > 1.0);
+}
+
+#[test]
 fn a_tile_launches_the_threads_and_shared_memory_its_pinned_fields_make() {
     // codex-review fp:e920ba112dff: the launch derives both from BM, BN, BK, stages and the warp
     // width (which the compiled source pins), so they must equal what the planner stored, on every
