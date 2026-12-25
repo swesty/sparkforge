@@ -421,6 +421,24 @@ fn a_width_row_reports_its_gbs_as_a_share_of_its_m1_kernel() {
     assert_eq!(width_share(150.0, "gemv_o_proj", None), ", 150 GB/s (gemv_o_proj untimed)");
 }
 
+/// gpu-verification "Width variants are checked against f64": a failure names the row. Row 3 over
+/// the tolerance is named even when every row has the M = 1 bits, which is the case the f64
+/// reference is there to catch; a NaN error counts as over and as the worst.
+#[test]
+fn a_width_row_off_the_f64_reference_is_named() {
+    use sparkforge::estimate::{rows_off_reference, rows_off_note};
+    let tol = 1.0 / 64.0;
+    let (worst, off) = rows_off_reference(&[1e-3, 2e-3, 3e-3, 0.5, 4e-3], tol);
+    assert_eq!((worst, off.clone()), (0.5, vec![3]));
+    assert_eq!(rows_off_note("ROWS", &off, 5), Some("ROWS [3] OFF THE f64 REFERENCE AT WIDTH 5".to_string()));
+    let (worst, off) = rows_off_reference(&[1e-3, f64::NAN, tol], tol);
+    assert!(worst.is_infinite(), "{worst}");
+    assert_eq!(off, vec![1]);
+    let (worst, off) = rows_off_reference(&[1e-3, tol], tol);
+    assert_eq!((worst, off.clone()), (tol, vec![]));
+    assert_eq!(rows_off_note("TOKENS", &off, 2), None);
+}
+
 /// D8's register fallback: at 4 rows per warp the 12-bit width kernel takes 108-116 registers at
 /// M = 2..4 (nvcc 13.0), 2 CTAs per SM against the M = 1 kernel's 3, so every width takes 2 rows
 /// per warp, and the plan says so. The BF16 `lm_head` keeps D3's choice.

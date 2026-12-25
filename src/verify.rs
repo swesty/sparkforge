@@ -2664,11 +2664,14 @@ impl Ctx<'_> {
                 if counter != 0 { bad.push(format!("COUNTER NOT RESET ({label} rows)")); }
                 us_seen.push(groups[0]);
                 if label == "distinct" {
-                    for i in 0..m {
+                    let errs: Vec<f64> = (0..m).map(|i| {
                         let xf: Vec<f64> = xs[i * h..(i + 1) * h].iter().map(|&v| bf2f(v) as f64).collect();
                         let want: Vec<f64> = (0..e).map(|ex| w[ex * h..(ex + 1) * h].iter().zip(&xf).map(|(&a, b)| bf2f(a) as f64 * b).sum()).collect();
-                        err = err.max(max_err_scaled(&logits[i * e..(i + 1) * e], &want));
-                    }
+                        max_err_scaled(&logits[i * e..(i + 1) * e], &want)
+                    }).collect();
+                    let (worst, off) = crate::estimate::rows_off_reference(&errs, TOL);
+                    err = worst;
+                    bad.extend(crate::estimate::rows_off_note("ROWS", &off, m));
                 }
             }
             let mut case = format!("M {m}, {e} experts x {h}, top {topk}, U {} with distinct rows and {} with rows equal (U_max {umax}), ", us_seen[0], us_seen[1]);
@@ -3937,7 +3940,8 @@ impl Ctx<'_> {
                 }
                 v
             };
-            let mut err = 0f64;
+            // Each token's worst error against f64, over both combine modes and every output.
+            let mut tok_err = vec![0f64; m];
             let mut bad: Vec<String> = vec![];
             if hc.kind == "down" {
                 let (dwd, dnw) = (s.memcpy_stod(&ops.w_down)?, s.memcpy_stod(&ops.norm)?);
@@ -3974,9 +3978,11 @@ impl Ctx<'_> {
                         if label == "distinct" {
                             for (t, o) in tokens.iter().enumerate() {
                                 let d = o.down(combine, eps);
-                                err = err.max(max_err(&to_f32(&got[0][t * ys..t * ys + n]), &d.y));
-                                err = err.max(max_err(&to_f32(&got[1][t * r..(t + 1) * r]), &d.state_out));
-                                err = err.max(max_err(&to_f32(&got[2][t * r..(t + 1) * r]), &d.normalized));
+                                for e in [max_err(&to_f32(&got[0][t * ys..t * ys + n]), &d.y),
+                                          max_err(&to_f32(&got[1][t * r..(t + 1) * r]), &d.state_out),
+                                          max_err(&to_f32(&got[2][t * r..(t + 1) * r]), &d.normalized)] {
+                                    tok_err[t] = tok_err[t].max(e);
+                                }
                             }
                         }
                     }
@@ -4008,11 +4014,13 @@ impl Ctx<'_> {
                     }
                     if label == "distinct" {
                         for (t, (d, nm)) in ins.iter().enumerate() {
-                            err = err.max(max_err(&to_f32(&got[t * h..(t + 1) * h]), &ops.up(&to_f64(d), &to_f64(nm))));
+                            tok_err[t] = tok_err[t].max(max_err(&to_f32(&got[t * h..(t + 1) * h]), &ops.up(&to_f64(d), &to_f64(nm))));
                         }
                     }
                 }
             }
+            let (err, off) = crate::estimate::rows_off_reference(&tok_err, TOL);
+            bad.extend(crate::estimate::rows_off_note("TOKENS", &off, m));
             let mut case = format!("M {m}, {} {n} x {}, {sn} streams, token stride {ys}, ", hc.kind, wp.k);
             case += &if bad.is_empty() {
                 format!("every token has the M = 1 bits (distinct tokens and all tokens equal{})", if hc.kind == "down" { ", with and without combine" } else { "" })
@@ -4136,12 +4144,14 @@ impl Ctx<'_> {
                 let differ = |got: &[u16], want: fn(usize) -> usize| -> Vec<usize> { (0..m).filter(|&r| got[r * n..(r + 1) * n] != one[want(r)][..]).collect() };
                 let distinct = differ(&got, |r| r);
                 let equal = differ(&launch(f, k, m, &dxe, &mut part, &mut cnt)?, |_| 0);
-                let err = (0..m).map(|r| max_err(&to_f32(&got[r * n..(r + 1) * n]), &refs[r])).fold(0f64, f64::max);
+                let errs: Vec<f64> = (0..m).map(|r| max_err(&to_f32(&got[r * n..(r + 1) * n]), &refs[r])).collect();
+                let (err, off) = crate::estimate::rows_off_reference(&errs, TOL);
                 let mut ok = distinct.is_empty() && equal.is_empty();
                 let mut case = format!("M {m}, N {n} K {kk}, {splits} split(s) as M = 1, ");
                 case += &if ok { "every row has the M = 1 bits (distinct rows and all rows equal)".to_string() } else {
                     format!("ROWS [{}] DIFFER FROM M = 1 WITH DISTINCT ROWS, ROWS [{}] WITH ALL ROWS EQUAL", list(&distinct), list(&equal))
                 };
+                if let Some(note) = crate::estimate::rows_off_note("ROWS", &off, m) { case += &format!(", {note}"); }
                 if splits > 1 {
                     for i in 0..63 { launch(f, k, m, if i % 2 == 0 { &dxe } else { &dxd }, &mut part, &mut cnt)?; }
                     let same = launch(f, k, m, &dxd, &mut part, &mut cnt)? == got && s.memcpy_dtov(&cnt)?.iter().all(|&c| c == 0);
@@ -4398,7 +4408,8 @@ impl Ctx<'_> {
                 let got = launch(f, k, m, &x[..m * kk])?;
                 let distinct = differing(&got, &one, &one_st, m);
                 let equal = differing(&launch(f, k, m, &x[..kk].repeat(m))?, &eq, &eq_st, m);
-                let err = (0..m).map(|r| max_err(&projection(&got, r), &refs[r])).fold(0f64, f64::max);
+                let errs: Vec<f64> = (0..m).map(|r| max_err(&projection(&got, r), &refs[r])).collect();
+                let (err, off) = crate::estimate::rows_off_reference(&errs, TOL);
                 let mut ok = distinct.is_empty() && equal.is_empty();
                 let threads = k.block;
                 let planned = wp.bf12.then(|| crate::plan::ctas_per_sm(threads, crate::plan::bf12_width_regs(wp.rows_per_warp, wp.rows), wp.smem_bytes, &crate::target::GB10));
@@ -4411,6 +4422,7 @@ impl Ctx<'_> {
                     (d, e) => format!("ROWS {} DIFFER FROM M = 1 WITH DISTINCT ROWS, ROWS {} WITH ALL ROWS EQUAL",
                         if d { "none".into() } else { list(&distinct) }, if e { "none".into() } else { list(&equal) }),
                 };
+                if let Some(note) = crate::estimate::rows_off_note("ROWS", &off, m) { case += &format!(", {note}"); }
                 // The state check's own control: a state block changed at row 3 must fail row 3
                 // alone.
                 if conv.is_some() && m >= 4 && ok {

@@ -378,6 +378,19 @@ pub fn width_share(gbs: f64, base: &str, m1_gbs: Option<f64>) -> String {
     }
 }
 
+/// A width check's per-row errors against f64 (gpu-verification "Width variants are checked
+/// against f64"): the worst, and every row over `tol`, so a failure can name its row even when
+/// every row has the M = 1 bits. A NaN error is over `tol` and counts as infinite.
+pub fn rows_off_reference(errs: &[f64], tol: f64) -> (f64, Vec<usize>) {
+    let worst = errs.iter().fold(0f64, |a, &e| if e.is_nan() { f64::INFINITY } else { a.max(e) });
+    (worst, errs.iter().enumerate().filter(|(_, e)| e.is_nan() || **e > tol).map(|(i, _)| i).collect())
+}
+
+/// The report note for the rows [`rows_off_reference`] found (`what` is ROWS or TOKENS), or None.
+pub fn rows_off_note(what: &str, off: &[usize], width: usize) -> Option<String> {
+    (!off.is_empty()).then(|| format!("{what} {off:?} OFF THE f64 REFERENCE AT WIDTH {width}"))
+}
+
 /// The report line of `w`.
 pub fn width_step_line(w: &WidthStep) -> String {
     let u = w.u.map_or(String::new(), |u| format!(", MoE at U = {u} (recorded routes)"));
