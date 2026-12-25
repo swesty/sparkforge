@@ -35,7 +35,7 @@ state the matching launch wrote.
 `verify` SHALL check the width-M MoE layer with at least these routings:
 
 - all rows routed to the same experts (U equal to the experts per token);
-- no expert shared across rows (U = U_max);
+- rows reaching U_max: no expert shared when the layer has at least M x top-k experts, otherwise every expert;
 - one case from recorded Flash Next routes.
 
 For each routing the check SHALL compare every row's output bitwise with the M = 1 layer, and SHALL check that work
@@ -45,19 +45,32 @@ past U wrote nothing, by filling its outputs with sentinels first.
 - **WHEN** the width-5 layer runs on five recorded decode positions whose routes give U = 33 at some layer
 - **THEN** each row's output equals its M = 1 output bitwise, and the sentinel outputs are unchanged
 
+#### Scenario: Capped U_max
+- **WHEN** the width-8 layer has 64 experts and selects 10 per row
+- **THEN** its U_max routing reaches 64 distinct experts over 80 selections
+
 ### Requirement: Width variants are timed against M = 1 in the same session
 
-With `--bench`, each width variant SHALL be timed with the same DRAM-rotation rule as its M = 1 kernel. Its weight
-GB/s SHALL be reported beside the M = 1 GB/s measured in the same session, as a percentage.
+With `--bench`, each generated width variant SHALL be timed with the same DRAM-rotation rule as its M = 1 kernel.
+Its weight GB/s SHALL be reported beside the M = 1 GB/s measured in the same session, as a percentage.
 
-- The width-M MoE layer SHALL report bytes as U × the bytes of one expert, plus the shared expert, for the U of each
-  routing it times.
-- The report SHALL include a per-step estimate for each verify width, summing the width variants the way the M = 1
-  estimate sums its kernels.
+The width-M MoE layer SHALL report bytes as U × the bytes of one expert, plus the shared expert, for the U of each
+routing it times.
 
 #### Scenario: Dense GEMV at width 5
 - **WHEN** `verify --bench --verify-rows 5` runs for Flash Next on a GB10
 - **THEN** `gemv_lm_head_m5` reports its GB/s and its percentage of `gemv_lm_head` from the same run
+
+### Requirement: The verify-step estimate sums only generated kernel classes
+
+With `--bench`, the report SHALL include a per-step estimate for each verify width. Both its width side and its M = 1
+side SHALL sum only the kernel classes that have a generated variant at that width, and the estimate SHALL state how
+many classes it sums. A `planned` variant SHALL NOT be timed; it is listed as skipped.
+
+#### Scenario: Default storage at width 5
+- **WHEN** `verify --bench --verify-rows 5` runs for Flash Next with the default `auto` storage
+- **THEN** `gemv_hc_down_inject_m5` and `gemv_hc_down_final_m5` are listed as skipped and not timed, and the width-5
+  estimate sums 9 kernel classes, not 11
 
 #### Scenario: Per-step estimate
 - **WHEN** `verify --bench --verify-rows 5,8` runs for Flash Next on a GB10
