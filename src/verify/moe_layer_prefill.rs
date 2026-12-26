@@ -213,13 +213,12 @@ impl Ctx<'_> {
         }
         match self.o.moe_routes.clone() {
             Some(dir) => {
-                // One list for both phases (codex-review fp:7a8c23bab7ea): the bench times the layers
-                // the table check replayed, and a file gone in between fails its read.
-                let files = mp::route_files(&dir, self.p.model.layers);
-                ensure!(!files.is_empty(), "{}: no route files l00.bin..l{:02}.bin", dir.display(), self.p.model.layers - 1);
-                self.replayed_tables(e, l, g, &files, &mut scratch).context("replayed route tables")?;
+                // One read for both phases (codex-review fp:7a8c23bab7ea, fp:16557e21750a): the bench
+                // times the routes the table check replayed, not the files as they are by then.
+                let routes = mp::read_route_dir(&dir, self.p.model.layers, g.experts, g.topk)?;
+                self.replayed_tables(e, l, g, &routes, &mut scratch).context("replayed route tables")?;
                 if self.o.bench {
-                    self.layer_bench(e, l, g, &random, &dev, &mut scratch, &files, check_err).context("MoE prefill bench")?;
+                    self.layer_bench(e, l, g, &random, &dev, &mut scratch, &routes, check_err).context("MoE prefill bench")?;
                 }
             }
             None => self.rows.push(Row::skip("moe_route_scatter", format!("replayed tables {}", mp::SKIP_NO_ROUTES))),
@@ -534,13 +533,11 @@ impl Ctx<'_> {
 
     /// The device table on every present layer's replayed routes at each of [`TABLE_CHUNKS`],
     /// bitwise against the host table from the same routes.
-    fn replayed_tables(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, files: &[(u32, std::path::PathBuf)], scratch: &mut mp::MoePrefillScratch) -> Result<()> {
+    fn replayed_tables(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, layers: &[(u32, mp::LayerRoutes)], scratch: &mut mp::MoePrefillScratch) -> Result<()> {
         let s = e.stream().clone();
-        let present = format!("{} of {} layers' route files", files.len(), self.p.model.layers);
+        let present = format!("{} of {} layers' route files", layers.len(), self.p.model.layers);
         let (mut tables, mut first_bad) = (0usize, None::<String>);
-        for (layer, path) in files {
-            let routes = mp::read_routes(path, g.experts)?;
-            ensure!(routes.k == g.topk, "{}: {} experts per token, but the model routes {}", path.display(), routes.k, g.topk);
+        for (layer, routes) in layers {
             for t in TABLE_CHUNKS {
                 let (ids, weights, repeated) = routes.chunk(t);
                 let checked = mp::CheckedIds::upload(&s, l, &ids, &weights, t, &mut scratch.ids, &mut scratch.weights)?;
@@ -587,7 +584,7 @@ impl Ctx<'_> {
     /// vLLM's routed-only bars. Every row carries the checks' error, so a fast but wrong stage fails.
     #[allow(clippy::too_many_arguments)]
     fn layer_bench(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, r: &RandomLayer, dev: &DeviceLayer,
-                   scratch: &mut mp::MoePrefillScratch, files: &[(u32, std::path::PathBuf)], check_err: f64) -> Result<()> {
+                   scratch: &mut mp::MoePrefillScratch, replayed: &[(u32, mp::LayerRoutes)], check_err: f64) -> Result<()> {
         let s = e.stream().clone();
         let t = l.tokens;
         let (tu, h) = (t as usize, l.hidden as usize);
@@ -623,8 +620,7 @@ impl Ctx<'_> {
         // The replayed layers: tables first (the copies the routed stages rotate over depend on the
         // experts the busiest layer touches), then each layer's table and routed stages.
         let mut chunks = vec![];
-        for (layer, path) in files {
-            let routes = mp::read_routes(path, g.experts).with_context(|| format!("{}: listed for the table check, unreadable for the bench", path.display()))?;
+        for (layer, routes) in replayed {
             let (ids, w, _) = routes.chunk(t);
             let host = RouteTable::build(&ids, &w, t, g.topk, g.experts, g.bm)?;
             chunks.push((*layer, ids, w, host));

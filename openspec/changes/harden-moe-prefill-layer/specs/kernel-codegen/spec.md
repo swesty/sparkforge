@@ -39,7 +39,7 @@ A table poisoned for verification SHALL be unusable until a rebuild succeeds: re
 At prefill the shared expert SHALL run on its exact BF16 copy, with three steps for each token: the gate·up GEMM, SiLU of gate times up rounded to BF16, then the down GEMM. Its output SHALL be gated by `sigmoid(x · w_gate)` and written into the layer accumulator before the routed experts add into it.
 
 #### Scenario: Shared gate closed
-- **WHEN** a token's shared gate logit is -200
+- **WHEN** a token's shared gate logit is -200 and its shared output is finite
 - **THEN** the token's layer output equals its routed sum alone
 
 #### Scenario: Shared output seeds the accumulator

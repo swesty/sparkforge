@@ -380,7 +380,7 @@ fn the_48_layer_flash_next_copy_is_471859200_bytes() {
 
 // ---- 5.1 and 5.2: the verify rows' host comparisons ----
 
-use sparkforge::moe_prefill::{ids_match_f64, route_files, RouteTable};
+use sparkforge::moe_prefill::{ids_match_f64, read_route_dir, route_files, RouteTable};
 
 #[test]
 fn ids_equal_to_the_f64_top_k_are_not_a_tie() {
@@ -398,7 +398,8 @@ fn a_swap_at_the_cutoff_within_the_bound_is_a_tie_and_outside_it_fails_naming_th
     let b = vec![1e-6; 16];
     assert!(ids_match_f64(&[15, 14, 12], &l64, &b).unwrap());
     let e = format!("{:#}", ids_match_f64(&[15, 14, 3], &l64, &b).unwrap_err());
-    assert!(e.starts_with("expert 3 is selected over expert 13, which its bound cannot reach"), "{e}");
+    // 12 and 13 reach down to the same f32, 13 - 2^-20, so the lower id is named.
+    assert!(e.starts_with("expert 3 is selected over expert 12, which its bound cannot reach"), "{e}");
     let e = format!("{:#}", ids_match_f64(&[15, 14, 14], &l64, &b).unwrap_err());
     assert!(e.contains("not 3 distinct experts"), "{e}");
 }
@@ -437,11 +438,31 @@ fn touching_interval_ends_follow_the_lower_id_tie_rule() {
     assert!(e.starts_with("expert 3 is selected over expert 1"), "{e}");
     // Selected {0, 1} is the f64 routing itself.
     assert!(!ids_match_f64(&[0, 1], &[1.0; 4], &[0.0; 4]).unwrap());
-    // -0 and +0 are one value: expert 0 at -0 still wins the tie against expert 1 at +0.
-    assert!(ids_match_f64(&[0], &[-0.0, 0.0], &[0.0, 0.0]).unwrap());
+    // fp:65087a3a3e52: -0 and +0 are one value in the f64 routing too, so expert 0 at -0 is the
+    // routing itself and expert 1 at +0 cannot win the tie.
+    assert!(!ids_match_f64(&[0], &[-0.0, 0.0], &[0.0, 0.0]).unwrap());
+    let e = format!("{:#}", ids_match_f64(&[1], &[-0.0, 0.0], &[0.0, 0.0]).unwrap_err());
+    assert!(e.starts_with("expert 1 is selected over expert 0, which its bound cannot reach (an exact tie goes to the lower id)"), "{e}");
     // An infinite end is refused when the selections differ.
     let e = format!("{:#}", ids_match_f64(&[0], &[0.0, 1.0], &[f64::INFINITY, 0.0]).unwrap_err());
     assert!(e.contains("expert 0's interval is not finite"), "{e}");
+}
+
+#[test]
+fn interval_ends_are_compared_at_the_f32_logits_they_hold() {
+    // fp:56f2c6c795f6: [1, 1 + 2^-23] with bounds 2^-24 touch at 1 + 2^-24, halfway between two
+    // f32s. Expert 0's logit is at most 1.0 and expert 1's at least 1 + 2^-23, so 0 cannot win.
+    let (u, h) = (2f64.powi(-23), 2f64.powi(-24));
+    let e = format!("{:#}", ids_match_f64(&[0], &[1.0, 1.0 + u], &[h, h]).unwrap_err());
+    assert!(e.starts_with("expert 0 is selected over expert 1, which its bound cannot reach: "), "{e}");
+    // Widening expert 1's bound to 2^-23 lets it reach 1.0, an f32 tie that expert 0 wins.
+    assert!(ids_match_f64(&[0], &[1.0, 1.0 + u], &[h, u]).unwrap());
+    // An interval that holds no f32 is refused: 1 + 2^-24 with a zero bound.
+    let e = format!("{:#}", ids_match_f64(&[1], &[1.0 + h, 0.0], &[0.0, 2.0]).unwrap_err());
+    assert!(e.contains("no f32 logit lies within expert 0's bound"), "{e}");
+    // Ends beyond f32::MAX clamp to it: both experts can reach f32::MAX, a tie expert 0 wins.
+    let big = f64::from(f32::MAX);
+    assert!(ids_match_f64(&[0], &[big, big * 1.5], &[big, big]).unwrap());
 }
 
 #[test]
@@ -478,6 +499,33 @@ fn route_files_lists_only_the_present_layers_in_order() {
     let got: Vec<u32> = route_files(&d, 48).into_iter().map(|(l, _)| l).collect();
     assert_eq!(got, [0, 7, 47]);
     assert_eq!(route_files(&d, 8).len(), 2);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn the_route_directory_is_read_once_and_later_replacements_do_not_reach_the_routes() {
+    // fp:16557e21750a: the table check and the bench share these routes, so a file replaced after
+    // the read changes nothing they time.
+    let file = |ids: &[i32]| -> Vec<u8> {
+        let mut b = vec![];
+        b.extend(2u32.to_le_bytes()); // 2 tokens
+        b.extend(2u32.to_le_bytes()); // of 2 experts
+        ids.iter().for_each(|i| b.extend(i.to_le_bytes()));
+        [0.5f32; 4].iter().for_each(|w| b.extend(w.to_le_bytes()));
+        b
+    };
+    let d = common::dir("route-dir");
+    let e = format!("{:#}", read_route_dir(&d, 48, 8, 2).unwrap_err());
+    assert!(e.ends_with("no route files l00.bin..l47.bin"), "{e}");
+    std::fs::write(d.join("l00.bin"), file(&[0, 1, 2, 3])).unwrap();
+    std::fs::write(d.join("l05.bin"), file(&[4, 5, 6, 7])).unwrap();
+    let routes = read_route_dir(&d, 48, 8, 2).unwrap();
+    std::fs::write(d.join("l05.bin"), file(&[7, 6, 5, 4])).unwrap();
+    let got: Vec<(u32, Vec<i32>)> = routes.iter().map(|(l, r)| (*l, r.ids.clone())).collect();
+    assert_eq!(got, [(0, vec![0, 1, 2, 3]), (5, vec![4, 5, 6, 7])]);
+    // Every file is checked against the model's experts per token.
+    let e = format!("{:#}", read_route_dir(&d, 48, 8, 10).unwrap_err());
+    assert!(e.ends_with("l00.bin: 2 experts per token, but the model routes 10"), "{e}");
     std::fs::remove_dir_all(&d).unwrap();
 }
 

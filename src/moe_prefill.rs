@@ -724,6 +724,20 @@ pub fn route_files(dir: &std::path::Path, layers: u32) -> Vec<(u32, std::path::P
     (0..layers).map(|l| (l, dir.join(format!("l{l:02}.bin")))).filter(|(_, p)| p.is_file()).collect()
 }
 
+/// Reads every present route file of [`route_files`] once, each checked to route `k` experts per
+/// token. The table check and the bench both take these routes, so the bench times the routes the
+/// table check read, whatever happens to the files afterwards (codex-review fp:7a8c23bab7ea,
+/// fp:16557e21750a). Fails when no file is present.
+pub fn read_route_dir(dir: &std::path::Path, layers: u32, experts: u32, k: u32) -> Result<Vec<(u32, LayerRoutes)>> {
+    let files = route_files(dir, layers);
+    ensure!(!files.is_empty(), "{}: no route files l00.bin..l{:02}.bin", dir.display(), layers.saturating_sub(1));
+    files.into_iter().map(|(layer, path)| {
+        let routes = read_routes(&path, experts)?;
+        ensure!(routes.k == k, "{}: {} experts per token, but the model routes {k}", path.display(), routes.k);
+        Ok((layer, routes))
+    }).collect()
+}
+
 impl RouteTable {
     /// The first field where `self` and `other` differ, with its index: `shape`, then `row_token`,
     /// `row_weight` (bitwise), `slot_row` and `tiles` (a length mismatch is at the shorter length).
@@ -954,39 +968,59 @@ pub fn atomic_steps(seed: &[u16], ordered: &[u16], atomic: &[u16], rows: &[&[f32
 /// Compares one token's selected `ids` (the device's, from its f32 logits) with a routing of its f64
 /// logits `l64`, where `bound[e]` bounds expert e's f32 logit error (gpu-verification "The prefill
 /// router and top-k are checked against f64"). Returns whether the selections differ, which is
-/// allowed only when some logits within each expert's own bound make `ids` the top k: a cutoff tie.
-/// Logits at each selected expert's upper end l64 + bound and each unselected one's lower end
-/// l64 - bound are the most favourable, so that holds exactly when every selected s ranks above
-/// every unselected o there: hi(s) > lo(o), or hi(s) = lo(o) with s < o, since the device gives an
-/// exact tie to the lower id (codex-review fp:e265bbc450aa, fp:16a90adc4436). The pair to check is
-/// the selected expert with the lowest upper end (the highest id among equals) and the unselected
-/// one with the highest lower end (the lowest id among equals). Every end must be finite, -0 equal
-/// to +0. Fails naming that pair.
+/// allowed only when some f32 logits within each expert's own bound make `ids` the top k: a cutoff
+/// tie. The most favourable such logits are each selected expert's largest f32 at or below
+/// l64 + bound and each unselected one's smallest f32 at or above l64 - bound (codex-review
+/// fp:56f2c6c795f6), so that holds exactly when every selected s ranks above every unselected o
+/// there: hi(s) > lo(o), or hi(s) = lo(o) with s < o, since the device gives an exact tie to the
+/// lower id (fp:e265bbc450aa, fp:16a90adc4436). The pair to check is the selected expert with the
+/// lowest upper end (the highest id among equals) and the unselected one with the highest lower end
+/// (the lowest id among equals). When the selections differ, every interval must be finite and hold
+/// an f32. Both the f64 routing and the ends hold -0 equal to +0 (fp:65087a3a3e52). Fails naming
+/// that pair.
 pub fn ids_match_f64(ids: &[u32], l64: &[f64], bound: &[f64]) -> Result<bool> {
     let k = ids.len();
     ensure!(k > 0 && k <= l64.len() && bound.len() == l64.len(), "{k} ids for {} logits and {} bounds", l64.len(), bound.len());
+    // Adding +0 turns -0 into +0, so total_cmp orders them as one value and the lower id wins.
     let mut order: Vec<usize> = (0..l64.len()).collect();
-    order.sort_by(|&a, &b| l64[b].total_cmp(&l64[a]).then(a.cmp(&b)));
+    order.sort_by(|&a, &b| (l64[b] + 0.0).total_cmp(&(l64[a] + 0.0)).then(a.cmp(&b)));
     let want: std::collections::BTreeSet<usize> = order[..k].iter().copied().collect();
     let got: std::collections::BTreeSet<usize> = ids.iter().map(|&e| e as usize).collect();
     ensure!(got.len() == k && got.iter().all(|&e| e < l64.len()), "the ids {ids:?} are not {k} distinct experts below {}", l64.len());
     if got == want {
         return Ok(false);
     }
-    let (hi, lo) = (|e: usize| l64[e] + bound[e], |e: usize| l64[e] - bound[e]);
-    if let Some(e) = (0..l64.len()).find(|&e| !(hi(e).is_finite() && lo(e).is_finite())) {
+    let (hi64, lo64) = (|e: usize| l64[e] + bound[e], |e: usize| l64[e] - bound[e]);
+    if let Some(e) = (0..l64.len()).find(|&e| !(hi64(e).is_finite() && lo64(e).is_finite())) {
         bail!("the ids {ids:?} differ from the f64 routing, and expert {e}'s interval is not finite: f64 logit {:.6e}, bound {:.3e}", l64[e], bound[e]);
     }
+    let (hi, lo) = (|e: usize| f32_at_or_below(hi64(e)), |e: usize| f32_at_or_above(lo64(e)));
+    // A nonempty interval of finite ends has finite f32 ends: hi <= f32::MAX, lo >= -f32::MAX, lo <= hi.
+    if let Some(e) = (0..l64.len()).find(|&e| !(lo(e) <= hi(e))) {
+        bail!("the ids {ids:?} differ from the f64 routing, and no f32 logit lies within expert {e}'s bound: f64 logit {:.9e}, bound {:.3e}", l64[e], bound[e]);
+    }
     // Finite ends compare with partial_cmp, which holds -0 equal to +0.
-    let by = |a: f64, b: f64| a.partial_cmp(&b).expect("finite");
+    let by = |a: f32, b: f32| a.partial_cmp(&b).expect("finite");
     let low = *got.iter().min_by(|&&a, &&b| by(hi(a), hi(b)).then(b.cmp(&a))).expect("k > 0");
     let high = (0..l64.len()).filter(|e| !got.contains(e)).min_by(|&a, &b| by(lo(b), lo(a)).then(a.cmp(&b)));
     if let Some(o) = high {
         ensure!(hi(low) > lo(o) || (hi(low) == lo(o) && low < o),
-            "expert {low} is selected over expert {o}, which its bound cannot reach{}: f64 logits {:.6e} + {:.3e} and {:.6e} - {:.3e}",
-            if hi(low) == lo(o) { " (an exact tie goes to the lower id)" } else { "" }, l64[low], bound[low], l64[o], bound[o]);
+            "expert {low} is selected over expert {o}, which its bound cannot reach{}: f64 logits {:.9e} + {:.3e} and {:.9e} - {:.3e}, f32 ends {:.9e} and {:.9e}",
+            if hi(low) == lo(o) { " (an exact tie goes to the lower id)" } else { "" }, l64[low], bound[low], l64[o], bound[o], hi(low), lo(o));
     }
     Ok(true)
+}
+
+/// The largest f32 at or below `x` (-inf below -f32::MAX).
+fn f32_at_or_below(x: f64) -> f32 {
+    let r = x as f32;
+    if f64::from(r) > x { r.next_down() } else { r }
+}
+
+/// The smallest f32 at or above `x` (+inf above f32::MAX).
+fn f32_at_or_above(x: f64) -> f32 {
+    let r = x as f32;
+    if f64::from(r) < x { r.next_up() } else { r }
 }
 
 /// The grouped grid's M-tile bound for `tokens` tokens (kernel-planning "The grouped grid is

@@ -18,3 +18,11 @@
 
 - [x] 3.1 `cargo test` and `openspec validate --strict` pass, and `cargo clippy` adds no finding to main's.
 - [x] 3.2 GB10: the MoE-layer prefill GPU tests and `verify --moe-routes` pass on spark-5.
+
+## 4. Review cycle 1 (PR #171)
+
+- [x] 4.1 `ids_match_f64` routes the f64 logits with -0 equal to +0 (fp:65087a3a3e52) and compares the f32 ends of each interval, refusing an interval that holds no f32 (fp:56f2c6c795f6).
+- [x] 4.2 `read_route_dir` reads the route files once; the table check and the bench take its routes (fp:16557e21750a).
+- [x] 4.3 The closed-gate scenario holds for a finite shared output (fp:1c0fbcce5392).
+- [x] 4.4 Host: signed zeros in both id orders, ends between two f32 values, an interval with no f32, ends past f32::MAX; a route file replaced after the read.
+- [x] 4.5 `cargo test`, `openspec validate --strict` and the GB10 checks of 3.2 pass again.

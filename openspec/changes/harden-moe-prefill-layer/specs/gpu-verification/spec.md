@@ -5,7 +5,7 @@
 `verify` SHALL check the prefill router on random BF16 inputs and router weights for a 4,096-token chunk:
 - each f32 logit against an f64 reference, within a bound on f32 accumulation error;
 - every token's ids and weights against `moe::route` on the device's own logits;
-- the ids against a routing of the f64 logits, where a mismatch is a cutoff tie only if each expert's own logit bound makes the selection possible, an exact tie going to the lower id as the device's top-k gives it.
+- the ids against a routing of the f64 logits, where a mismatch is a cutoff tie only if f32 logits within each expert's own bound make the selection possible, an exact tie going to the lower id as the device's top-k gives it.
 
 #### Scenario: Flash Next router
 - **WHEN** `verify` runs for Flash Next on a GB10
@@ -17,7 +17,11 @@
 
 #### Scenario: Interval ends that touch
 - **WHEN** a token's f64 logits are 0 and 0 with zero bounds, and the device selects expert 1 of experts 0 and 1
-- **THEN** the selection fails as unreachable, because expert 0 wins that exact tie; with the ids the other way round it passes
+- **THEN** the selection fails as unreachable, because expert 0 wins that exact tie; with the ids the other way round it passes, and the same holds for logits -0 and +0
+
+#### Scenario: Interval ends between two f32 values
+- **WHEN** a token's f64 logits are 1 and 1 + 2^-23 with bounds of 2^-24, and the device selects expert 0 of experts 0 and 1
+- **THEN** the selection fails as unreachable, because expert 0's f32 logit is at most 1 and expert 1's at least 1 + 2^-23
 
 ### Requirement: The MoE prefill bench covers every replayed layer
 
@@ -51,10 +55,10 @@ With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: ro
 
 ## ADDED Requirements
 
-### Requirement: The MoE prefill bench times the layers the table check listed
+### Requirement: The MoE prefill bench times the routes the table check read
 
-The bench SHALL time the layers whose route files the table check listed, from that one list. A bench that times no layer SHALL fail rather than print sums.
+The bench SHALL time the routes the table check read, from that one read, and SHALL NOT read the route files again. A bench that times no layer SHALL fail rather than print sums.
 
-#### Scenario: Route files removed after the table check
-- **WHEN** the route files are removed after the replayed tables are checked and before the bench reads them
-- **THEN** the bench fails naming the missing file, and prints no sums
+#### Scenario: Route files replaced after the table check
+- **WHEN** a route file is replaced with other valid routes after the replayed tables are checked
+- **THEN** the bench times the routes the table check read, not the replacement
