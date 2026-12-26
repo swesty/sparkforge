@@ -242,6 +242,13 @@ impl Mx8GemmPlan {
     pub fn grid(&self, m: u32) -> u32 {
         m.div_ceil(self.bm) * self.n.div_ceil(self.bn)
     }
+    /// `grid` for a caller's row count: `None` for 0 rows, or when the value count or the block count
+    /// passes the i32 the kernel holds it in.
+    pub fn checked_grid(&self, m: usize) -> Option<u32> {
+        let max = i32::MAX as usize;
+        let blocks = m.div_ceil(self.bm as usize).checked_mul(self.n.div_ceil(self.bn) as usize)?;
+        (m > 0 && m <= max / self.k as usize && blocks <= max).then_some(blocks as u32)
+    }
 }
 
 /// Shared-memory row pad of the prefill GEMM, in bf16 elements: 16 bytes, so `ldmatrix` reads of 8

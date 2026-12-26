@@ -198,10 +198,10 @@ impl<'a> Mx8Gemm<'a> {
         self.tile
     }
 
-    fn check_rows(&self, s: &CudaStream, m: usize) -> Result<()> {
+    /// The GEMM's grid for `m` rows, once the stream and `m` are ones it can take.
+    fn check_rows(&self, s: &CudaStream, m: usize) -> Result<u32> {
         ensure!(Arc::ptr_eq(s.context(), self.ctx), "{} was loaded in another CUDA context than the stream's", self.entry.entry);
-        ensure!((1..=i32::MAX as usize / self.tile.k as usize).contains(&m), "a prompt of {m} rows");
-        Ok(())
+        self.tile.checked_grid(m).with_context(|| format!("a prompt of {m} rows"))
     }
 }
 
@@ -231,7 +231,8 @@ pub fn mx8_quantize(s: &Arc<CudaStream>, gm: &Mx8Gemm, x: &CudaView<u16>, values
 /// unless `a` holds `m` rows, `w` exactly N, `c` at least m x N elements, the values and `c` are 16-byte
 /// and the scales 4-byte aligned, and every operand is memory the stream's context can use.
 pub fn mx8_gemm(s: &Arc<CudaStream>, gm: &Mx8Gemm, a: &Mx8View, w: &Mx8View, c: &mut CudaViewMut<u16>, m: usize) -> Result<()> {
-    mx8_gemm_grid(s, gm, a, w, c, m, [gm.tile.grid(u32::try_from(m)?), 1, 1])
+    let grid = gm.check_rows(s, m)?;
+    mx8_gemm_grid(s, gm, a, w, c, m, [grid, 1, 1])
 }
 
 /// `mx8_gemm` with a caller's grid, for `verify`: blocks past the last tile must exit.

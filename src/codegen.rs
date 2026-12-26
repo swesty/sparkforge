@@ -2253,8 +2253,10 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS, @CTAS@)
     }
     asm volatile("cp.async.commit_group;");
   };
-  if (tid == 0)
+  if (tid == 0) {
     for (int i = 0; i < STAGES; ++i) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(bars + i * 8) : "memory");
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");  // TMA completes on these barriers
+  }
   __syncthreads();
   if (tid == 0)
     for (int i = 0; i < min(STAGES, KT); ++i) load_values(i);
@@ -2288,8 +2290,9 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS, @CTAS@)
                    : "=r"(done) : "r"(bar), "r"(parity) : "memory");
     } while (!done);
     const unsigned pa = base + kt % STAGES * STAGE + wm * WM * BK, pb = base + kt % STAGES * STAGE + (BM + wn * WN) * BK;
-    // 16-byte chunk c of row r of a box, under the 64-byte swizzle.
-    auto at = [](unsigned p, int r, int c) { return p + r * BK + ((c ^ (r >> 1 & 3)) << 4); };
+    // 16-byte chunk c of row r of a box. The 64-byte swizzle XORs address bits 4-5 with bits 7-8, so
+    // it depends on where the box sits: smem's base is only 128-byte aligned.
+    auto at = [](unsigned p, int r, int c) { const unsigned v = p + r * BK + (c << 4); return v ^ (v >> 3 & 0x30); };
 #pragma unroll
     for (int kk = 0; kk < BK / 32; ++kk) {
       unsigned af[MI][4], bf[NI][2];

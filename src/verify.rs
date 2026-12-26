@@ -2161,8 +2161,8 @@ impl Ctx<'_> {
                 wrong += same(&q[r * kk..(r + 1) * kk], &sc[r * kb..(r + 1) * kb], &x[r * kk..(r + 1) * kk]);
             }
             let edges = mx8::edge_activations(kk);
-            let (mut eq, mut es) = (s.alloc_zeros::<u8>(kk)?, s.alloc_zeros::<u8>(kb)?);
-            mx8_quantize(&s, &gm, &s.memcpy_stod(&edges)?.slice(..), &mut eq.slice_mut(..), &mut es.slice_mut(..), 1)?;
+            let (mut eq, mut es) = (s.alloc_zeros::<u8>(edges.len())?, s.alloc_zeros::<u8>(edges.len() / mx8::BLOCK)?);
+            mx8_quantize(&s, &gm, &s.memcpy_stod(&edges)?.slice(..), &mut eq.slice_mut(..), &mut es.slice_mut(..), edges.len() / kk)?;
             wrong += same(&s.memcpy_dtov(&eq)?, &s.memcpy_dtov(&es)?, &edges);
             let us = match self.ev {
                 Some(ev) => Some(time_us_cold(&s, ev, 7, || mx8_quantize(&s, &gm, &dx.slice(..), &mut dq.slice_mut(..), &mut ds.slice_mut(..), m))?),

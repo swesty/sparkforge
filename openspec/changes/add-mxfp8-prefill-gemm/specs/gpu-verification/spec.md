@@ -22,7 +22,7 @@ The output SHALL be allocated and filled with sentinels to the end of M's last t
 
 ### Requirement: The MXFP8 quantizer is checked byte for byte
 
-`verify` SHALL compare `quant_mx8_rows`' codes and scales with the host quantizer's on 64 sampled rows and on blocks at the edges of the BF16 and E4M3 ranges, and check that nothing past M is written, in a row of its own for each K.
+`verify` SHALL compare `quant_mx8_rows`' codes and scales with the host quantizer's on 64 sampled rows and, whatever K is, on every one of its blocks at the edges of the BF16 and E4M3 ranges, and check that nothing past M is written, in a row of its own for each K.
 
 #### Scenario: Scale one power of two too large
 - **WHEN** the quantizer doubles every block's scale

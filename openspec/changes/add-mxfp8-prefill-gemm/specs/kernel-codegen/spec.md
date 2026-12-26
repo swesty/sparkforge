@@ -14,7 +14,7 @@ For each MXFP8 prefill plan, codegen SHALL generate `gemm_<linear>` with N, K, t
 
 ### Requirement: The MXFP8 GEMM multiplies block-scaled E4M3 on both sides
 
-`gemm_<linear>` SHALL compute C[M][N] = A[M][K] · W[N][K]ᵀ, where A and W are E4M3 values each multiplied by its row's UE8M0 scale for its block of 32, with f32 accumulation and one rounding to BF16. W SHALL be in the checkpoint's row-major layout, the one the decode GEMV reads. M is an argument.
+`gemm_<linear>` SHALL compute C[M][N] = A[M][K] · W[N][K]ᵀ, where A and W are E4M3 values each multiplied by its row's UE8M0 scale for its block of 32, with f32 accumulation and one rounding to BF16. W SHALL be in the checkpoint's row-major layout, the one the decode GEMV reads. The result SHALL NOT depend on where the shared-memory buffer starts, beyond its declared alignment. M is an argument.
 
 #### Scenario: Ragged M and N
 - **WHEN** `gemm_gdn_in_proj` (N = 16,480) runs with M 37 rows short of the planned length
@@ -38,7 +38,7 @@ For each MXFP8 prefill plan, codegen SHALL generate `gemm_<linear>` with N, K, t
 
 ### Requirement: MXFP8 prefill kernels launch through checked host calls
 
-The host calls for the quantizer and the GEMM SHALL refuse, before launching, a stream of another context, an operand shorter than M and the plan need, an operand misaligned for the kernel's copies, an M of 0 or with M x K past a 32-bit integer, or memory the context cannot use. They SHALL pass their views to the launch, so that event tracking orders other streams behind it.
+The host calls for the quantizer and the GEMM SHALL refuse, before launching, a stream of another context, an operand shorter than M and the plan need, an operand misaligned for the kernel's copies, an M of 0 or with M x K or its block count past a 32-bit integer, or memory the context cannot use. They SHALL pass their views to the launch, so that event tracking orders other streams behind it.
 
 #### Scenario: Misaligned activations
 - **WHEN** A's values start 8 bytes, or its scales 1 byte, past an aligned allocation

@@ -33,6 +33,32 @@ fn an_n_no_tile_divides_gets_one_more_column_of_blocks() {
 }
 
 #[test]
+fn a_row_count_the_kernel_cannot_hold_has_no_grid() {
+    // Each count is refused without the overflow panic a debug build's u32 product would raise.
+    let p = flash_next(16_384);
+    let t = &p.mx8_gemm[0];
+    let most = i32::MAX as usize / 2_560;
+    assert_eq!((t.checked_grid(16_384), t.checked_grid(most)), (Some(t.grid(16_384)), Some(t.grid(most as u32))));
+    for bad in [0, most + 1, u32::MAX as usize, usize::MAX] {
+        assert_eq!(t.checked_grid(bad), None, "{bad}");
+    }
+    // 2^23 rows of 128 values fit, but not the 2^16 x 2^15 blocks.
+    assert_eq!(Mx8GemmPlan { n: 1 << 22, k: 128, ..t.clone() }.checked_grid(1 << 23), None);
+}
+
+#[test]
+fn every_quantizer_edge_block_is_in_whole_rows_at_every_width() {
+    let all = mx8::edge_activations(7 * 32);
+    for k in [128, 640, 2_560, 6_144] {
+        let e = mx8::edge_activations(k);
+        assert!(e.len() % k == 0 && e.len() >= all.len() && e[..all.len()] == all[..], "K = {k}");
+    }
+    assert_eq!(mx8::edge_activations(128).len(), 256);
+    let distinct: std::collections::HashSet<_> = all.chunks(32).collect();
+    assert_eq!(distinct.len(), 7);
+}
+
+#[test]
 fn shapes_and_targets_the_tile_cannot_cover_are_refused() {
     let l = linear(&flash_next(2_048), "gdn_in_proj");
     assert!(plan_gemm_mx8(&l, 2_048, &GB10).is_some());

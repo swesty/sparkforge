@@ -43,8 +43,8 @@ pub fn quantize_block(x: &[u16]) -> (u8, Vec<u8>) {
     (e, v.iter().map(|x| crate::fp4::e4m3_encode((x / ue8m0(e)) as f32)).collect())
 }
 
-/// One row of `k` BF16 activations whose blocks sit at the quantizer's edges, repeating: all zero (one
-/// of them -0), all subnormal, a maximum of exactly 448 (scale 1), just above it (scale 2), the
+/// Rows of `k` BF16 activations, as many as hold all seven blocks at the quantizer's edges, which
+/// repeat to the end of the last row: all zero (one of them -0), all subnormal, a maximum of exactly 448 (scale 1), just above it (scale 2), the
 /// smallest normal, the largest finite BF16, and E4M3 rounding ties.
 pub fn edge_activations(k: usize) -> Vec<u16> {
     use crate::reference::f2bf;
@@ -57,7 +57,7 @@ pub fn edge_activations(k: usize) -> Vec<u16> {
         &[crate::fp4::BF16_MAX, f2bf(1.0), 0x8000 | crate::fp4::BF16_MAX],
         &[f2bf(256.0), f2bf(272.0), f2bf(304.0), f2bf(-17.0), f2bf(-19.0)],
     ];
-    (0..k).map(|i| { let b = blocks[i / BLOCK % blocks.len()]; b[i % BLOCK % b.len()] }).collect()
+    (0..(blocks.len() * BLOCK).next_multiple_of(k)).map(|i| { let b = blocks[i / BLOCK % blocks.len()]; b[i % BLOCK % b.len()] }).collect()
 }
 
 /// `[rows][k]` E4M3 values with their `[rows][k/32]` scales applied: exact in f32 for scale bytes
