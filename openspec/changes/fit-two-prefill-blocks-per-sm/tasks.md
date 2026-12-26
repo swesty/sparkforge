@@ -16,7 +16,7 @@
 
 - [x] 3.1 Time main, step 1 alone, BM = 64 with two blocks, BM = 64 with one, and BM = 128 with two at 4K, 8K, 16K and
       32K on spark-5, at least 3 undisturbed runs each, and record the table in design.md.
-- [ ] 3.2 `sparkforge verify configs/qwen3.8-flash-next-nvfp4.json --bench --moe-routes <routes>` passes at the final
+- [x] 3.2 `sparkforge verify configs/qwen3.8-flash-next-nvfp4.json --bench --moe-routes <routes>` passes at the final
       commit, with the 48-layer total beside main's.
 
 ## 4. Record

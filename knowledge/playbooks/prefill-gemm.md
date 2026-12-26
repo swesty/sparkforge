@@ -81,6 +81,10 @@ spread, launches rotated over expert-table copies so the weights come from DRAM.
   17.29 ms for 16,384 in one chunk, 2.39× less per token.
 - **Over the 48 layers at 16K:** 854.9 ms [850.4–858.8], from 1,050.4 [1,047.7–1,056.4] before SHA-1323 in the same
   session.
+- **With SHA-1341's bench**, which clears L2 before each rotated row (the table above and the 48-layer line predate
+  it): 6.22 ms [6.16–6.23] at 2K, 7.91 [7.72–8.00] at 4K, 17.24 [17.09–17.26] at 16K, and 861.3 [849.2–867.4] over the
+  48 layers (measured: medians of 3 runs, probes:runs/2026-12-26-SHA-1323-merged-r1 to -r3). The kernels before
+  SHA-1323 read 8.99 at 4K and 21.73 at 16K on that bench ([../bench-timing.md](../bench-timing.md)).
 - **Against the floor:** 3.8× at 16K, 1.8× at 4K. Neither GEMM is near its compute or DRAM limit: `gate_up` at 27% of
   peak and `down` at 13%. `down` (K = 640, ten 64-wide K steps a tile) takes longer than `gate_up` with half the FLOPs.
 - **`down`'s worst error is close to `verify`'s limit.** Over 5 random inputs it reaches 1.57e-2 against 1/64 = 1.5625e-2
