@@ -199,10 +199,13 @@ What went wrong, and how it was found:
   `835712a` with the `silu_mul` check made to skip its row, verify exited 0 with 50 rows; with the guard it fails
   naming `silu_mul` (measured: probes:runs/2026-12-01-SHA-857-README.md; code: archived change
   `2026-12-01-verify-every-generated-kernel`).
-- **Benches changed twice, and old rows stopped being comparable.** The MoE layer bench moved to DRAM-rotated sets in
+- **Benches changed four times, and old rows stopped being comparable.** The MoE layer bench moved to DRAM-rotated sets in
   PR #45 and the QSA select bench to L2-evicted keys in PR #53; at #53 the base revision read the same as the new
   build under the new bench (151.7–151.8 against 151.6–151.9 µs), so the jump was the bench, not the kernel
-  (measured: PR #53, probes:runs/progression.md).
+  (measured: PR #53, probes:runs/progression.md). SHA-1319 changed the select's eviction from a write to a read, which
+  lowered its times at 2,051 and 32K tokens by about 2% and 3% (measured: probes:SHA-1319-select-flush/README.md).
+  SHA-1341 made every rotated row evict L2 before its warm-ups, which raised short rows by up to about 13%
+  ([bench-timing.md](bench-timing.md)).
 
 ### 4. The step runtime (SHA-774, PR #68, merged 2026-12-01)
 

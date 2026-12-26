@@ -10,17 +10,29 @@ The router GEMM at prefill SHALL compute each token's logit for every expert wit
 - **WHEN** the router GEMM runs for 16,384 tokens
 - **THEN** it writes 16,384 × 512 f32 logits, and each matches an f64 reference of the same BF16 inputs within the GEMM's f32 accumulation error
 
-#### Scenario: Two logits one BF16 step apart
-- **WHEN** two experts' exact logits differ by less than one BF16 step at their magnitude
+#### Scenario: Two logits less than one BF16 step apart
+- **WHEN** two experts' exact logits differ by less than one BF16 step at their magnitude, but by more than their two f32 accumulation error bounds together
 - **THEN** the stored logits keep their order, as the decode router's f32 logits do
+
+#### Scenario: Two logits within their error bounds
+- **WHEN** experts 7 and 300 have exact logits 1 and 1 + 2^-26, which round to the same f32 value
+- **THEN** the stored logits may be equal, and the top-k then gives the tie to expert 7
 
 ### Requirement: The prefill top-k ranks every token like the decode router
 
-For each token, the prefill top-k SHALL select the k experts with the largest logits using the decode router's key: logit order with every NaN above every number and -0 equal to +0, with an exact tie going to the lower id. It SHALL write the ids in rank order and the weights `exp(l - max)` over the sum of the selected logits (renormalized) or of all logits.
+For each token, the prefill top-k SHALL select the k experts with the largest logits using the decode router's key: logit order with every NaN above every number and -0 equal to +0, with an exact tie going to the lower id. It SHALL write the ids in rank order and the weights `exp(l - max)` over the sum of `exp(l' - max)` for the selected experts (renormalized) or for all experts.
 
 #### Scenario: Tie at the cutoff
 - **WHEN** a token's 10th and 11th largest logits are equal, for experts 300 and 7
 - **THEN** expert 7 takes the 10th slot
+
+#### Scenario: A NaN logit
+- **WHEN** one of a token's 512 logits is NaN and the rest are finite
+- **THEN** that expert ranks first and every one of the token's weights is NaN, renormalized or not, as the decode router's are
+
+#### Scenario: Every logit zero
+- **WHEN** a token's 512 logits are all zero
+- **THEN** each of its ten weights is 1/10 when renormalized and 1/512 otherwise
 
 #### Scenario: Every token the same
 - **WHEN** all 4,096 tokens of a chunk have identical logits
@@ -63,7 +75,7 @@ At prefill the shared expert SHALL run on its exact BF16 copy, with three steps 
 - **THEN** the token's layer output equals its routed sum alone
 
 #### Scenario: Shared output seeds the accumulator
-- **WHEN** a layer call starts on an accumulator holding NaN
+- **WHEN** a layer call whose router logits are all finite starts on an accumulator holding NaN
 - **THEN** no NaN reaches the output, because the gated shared output overwrites the accumulator before any routed add
 
 ### Requirement: The MoE prefill layer launches through one checked call

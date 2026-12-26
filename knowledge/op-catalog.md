@@ -465,7 +465,10 @@ through an OpenSpec change first (`/openspec-propose`, then `openspec archive <c
    coverage rule then fails `verify` if the row is ever lost. Two archived changes also list mutations: changes to the
    kernel (ties to the higher id, a counter not reset) that `verify` must catch (QSA indexer task 1.6, F9 MoE task 3.2).
 7. **Bench.** With `--bench`, time the kernel from DRAM: rotate at least 3 × L2 (24 MiB) of weight, key or state copies,
-   use realistic data, and give the row a bar from the ticket. Two benches gave wrong numbers until they changed:
+   use realistic data, and give the row a bar from the ticket. Time a row that rotates copies with `time_us_rotated`,
+   which evicts L2 first and counts the warm-ups in the numbering, and any other row with `time_us`
+   ([bench-timing.md](bench-timing.md)). Three benches gave wrong numbers until they changed: rotated rows read up to
+   about 13% too fast while setup's copies were still in L2 (SHA-1341),
    MXFP8 timed with all-zero scale bytes read 262–263 GB/s against 246–248 with real scales (PR #31), and the MoE layer
    and QSA select benches read from L2 until they rotated or evicted (PR #45, #53) (`docs/kernels.md` Part 2, quoting
    those PRs). The per-token estimate in `src/estimate.rs` must count the new kernel's launches per token correctly.

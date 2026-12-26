@@ -67,12 +67,55 @@ fn cfg(grid: [u32; 3], block: u32, smem: u32) -> LaunchConfig {
 /// Untimed launches `time_us` runs before its timed ones.
 const WARMUPS: u32 = 3;
 
-fn time_us(s: &Arc<CudaStream>, iters: u32, mut f: impl FnMut(u32) -> Result<()>) -> Result<f64> {
+/// Mean microseconds of `iters` launches of `f`, back to back on `s` behind [`WARMUPS`] untimed
+/// ones, for a row that reads the same data every launch, or gigabytes between two reads of the
+/// same bytes. A `verify --bench` row that indexes copies of its data uses [`time_us_rotated`], even
+/// when its data is large enough that there is one copy.
+fn time_us(s: &Arc<CudaStream>, iters: u32, f: impl FnMut(u32) -> Result<()>) -> Result<f64> {
+    time_us_from(s, 0, iters, f)
+}
+
+/// Reads 3 x L2 of a scratch buffer of its own before a rotated series ([`time_us_rotated`]). The
+/// buffer is allocated once, so a row that fills memory cannot leave its own series without one.
+struct Evictor {
+    flush: CudaFunction,
+    scratch: CudaSlice<u8>,
+}
+
+impl Evictor {
+    fn new(e: &Engine, cuda_include: &str, l2_bytes: u64) -> Result<Self> {
+        // SAFETY: the buffer is left uninitialised; `read_flush` only reads it, and any bytes do.
+        let scratch = unsafe { e.stream().alloc::<u8>(3 * l2_bytes as usize) }.context("the L2 eviction buffer")?;
+        Ok(Self { flush: read_flush(e, cuda_include)?, scratch })
+    }
+
+    /// Evicts L2 on `s` and waits for it: a short row queued right behind the read runs slower
+    /// (`rmsnorm` by 11 to 15%, SHA-1341).
+    fn evict(&self, s: &Arc<CudaStream>) -> Result<()> {
+        launch_read_flush(s, &self.flush, &self.scratch)?;
+        Ok(s.synchronize()?)
+    }
+}
+
+/// [`time_us`] for a row whose launch `i` reads copy `i % copies`, so that it reads DRAM: L2 is
+/// evicted first, and the timed launches are `f(WARMUPS..WARMUPS + iters)`, so each reads a copy
+/// not read since the eviction or read a full rotation before. Without the eviction some of the
+/// copies setup had just written were still in L2 when the timed launches read them, and short rows
+/// read up to 13% low; with the timed launches numbered from 0, `gdn_recurrence` read its warm-ups'
+/// states again (SHA-1341). An untimed rotation in place of the eviction did not clear setup's
+/// writes, and rotating up to 12 x L2 did not replace it.
+fn time_us_rotated(s: &Arc<CudaStream>, ev: &Evictor, iters: u32, f: impl FnMut(u32) -> Result<()>) -> Result<f64> {
+    ev.evict(s)?;
+    time_us_from(s, WARMUPS, iters, f)
+}
+
+/// Runs `f(0..WARMUPS)` untimed, then times `f(first..first + iters)`.
+fn time_us_from(s: &Arc<CudaStream>, first: u32, iters: u32, mut f: impl FnMut(u32) -> Result<()>) -> Result<f64> {
     for i in 0..WARMUPS {
         f(i)?;
     }
     let a = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
-    for i in 0..iters {
+    for i in first..first + iters {
         f(i)?;
     }
     let b = s.record_event(Some(CUevent_flags::CU_EVENT_DEFAULT))?;
@@ -152,19 +195,48 @@ fn time_us_pdl_reset(e: &Engine, iters: u32, mut f: impl for<'a> FnMut(u32, &mut
     Ok(us)
 }
 
-/// Evicts L2 by writing `bytes` of zeros over a scratch buffer on `s` (`alloc_zeros`, a memset on
-/// the stream), freed in stream order. False, with nothing written, when the driver has no memory
-/// for the buffer (out of memory is not a sticky error, so the context stays usable); any other
-/// error is returned.
-fn evict_l2(s: &Arc<CudaStream>, bytes: usize) -> Result<bool> {
-    match s.alloc_zeros::<u8>(bytes) {
-        Ok(scratch) => {
-            drop(scratch);
-            Ok(true)
-        }
-        Err(cudarc::driver::DriverError(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+/// The kernel [`evict_l2`] launches: reads `n` 16-byte words of `p` and writes nothing. No result
+/// is used, so the load itself must be `ld.volatile`: with a plain `ld.global` in `asm volatile`, the
+/// PTX assembler removed the loads and nothing was evicted (SHA-1319).
+const READ_FLUSH: &str = r#"
+extern "C" __global__ void read_flush(const uint4* p, unsigned n) {
+  const unsigned step = gridDim.x * blockDim.x;
+  for (unsigned i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += step) {
+    unsigned x, y, z, w;
+    asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "l"(p + i));
+  }
+}
+"#;
+
+/// Compiles [`READ_FLUSH`]. The function keeps its module loaded.
+fn read_flush(e: &Engine, cuda_include: &str) -> Result<CudaFunction> {
+    let module = e.ctx().load_module(crate::runtime::compile(READ_FLUSH, cuda_include)?)?;
+    Ok(module.load_function("read_flush")?)
+}
+
+/// Evicts L2 by reading `bytes` of a scratch buffer on `s` with `flush` ([`read_flush`]), freed in
+/// stream order. It never writes the buffer: an eviction that writes leaves L2 full of dirty lines,
+/// and their write-back slowed the first timed launches (SHA-1319: the select read about 2% high at
+/// 2,051 tokens and 3% high at 32K). Setup's own dirty lines are written back during the read. False, with nothing read,
+/// when the driver has no memory for the buffer (out of memory is not a sticky error, so the
+/// context stays usable); any other error is returned.
+fn evict_l2(s: &Arc<CudaStream>, flush: &CudaFunction, bytes: usize) -> Result<bool> {
+    // SAFETY: the buffer is left uninitialised; the kernel only reads it, and any bytes do.
+    let scratch = match unsafe { s.alloc::<u8>(bytes) } {
+        Ok(scratch) => scratch,
+        Err(cudarc::driver::DriverError(cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    launch_read_flush(s, flush, &scratch)?;
+    Ok(true)
+}
+
+/// Launches `flush` ([`read_flush`]) over all of `scratch` on `s`.
+fn launch_read_flush(s: &Arc<CudaStream>, flush: &CudaFunction, scratch: &CudaSlice<u8>) -> Result<()> {
+    let words = u32::try_from(scratch.len() / 16).context("the L2 eviction buffer is too large")?;
+    // SAFETY: the kernel reads words 0..n of a buffer of that size and writes nothing.
+    unsafe { s.launch_builder(flush).arg(scratch).arg(&words).launch(cfg([192, 1, 1], 256, 0))? };
+    Ok(())
 }
 
 fn to_f32(v: &[u16]) -> Vec<f32> {
@@ -192,6 +264,8 @@ struct Ctx<'a> {
     /// rows and tables, as `hc_mixer` times it), recorded when its M = 1 row is timed: the basis of
     /// its width rows' share, since the M = 1 row's own time is set by its planted escapes.
     hc_escape_free_gbs: std::collections::HashMap<String, f64>,
+    /// Evicts L2 before a rotated series; made once, for `--bench` only.
+    ev: Option<&'a Evictor>,
 }
 
 /// Looks up a generated kernel and its loaded function. Borrows `g`/`e`, not the `Ctx`, so the
@@ -216,6 +290,17 @@ fn bound<'a>(g: &'a Generated, e: &'a Engine, entry: &str) -> Option<(&'a Kernel
 fn launched<T>(rows: &crate::estimate::Rows, k: &crate::estimate::Bound<'_, CudaFunction>,
                launch: impl FnOnce(&CudaFunction) -> std::result::Result<T, cudarc::driver::DriverError>) -> Result<T> {
     rows.launch(k, launch).with_context(|| format!("launching {}", k.entry()))
+}
+
+impl<'a> Ctx<'a> {
+    /// The evictor of a `--bench` run.
+    fn ev(&self) -> Result<&'a Evictor> {
+        need_ev(self.ev)
+    }
+}
+
+fn need_ev(ev: Option<&Evictor>) -> Result<&Evictor> {
+    ev.context("a rotated series is timed only with --bench")
 }
 
 impl Ctx<'_> {
@@ -1178,7 +1263,7 @@ impl Ctx<'_> {
             if !crate::mx8::bench_dram(wb + sb, self.p.target.l2_bytes as usize) {
                 case += " (L2-resident, launch-bound: not a DRAM figure)";
             }
-            Some(time_us(&s, 30.max(copies as u32), |i| {
+            Some(time_us_rotated(&s, self.ev()?, 30.max(copies as u32), |i| {
                 let c = i as usize % copies;
                 let (w, sc) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));
                 unsafe {
@@ -1401,7 +1486,7 @@ impl Ctx<'_> {
             let x = din.slice(0..rows);
             let mut y = dy.slice_mut(0..vd);
             case += &format!(", {copies} states timed in place; budget {GDN_BUDGET_US} us");
-            Some(time_us(&s, 30.max(copies as u32), |i| {
+            Some(time_us_rotated(&s, self.ev()?, 30.max(copies as u32), |i| {
                 let p = base + ((i as usize % copies) * sl * 4) as u64;
                 unsafe { s.launch_builder(f).arg(&x).arg(&dal).arg(&ddt).arg(&dnw).arg(&p).arg(&p).arg(&mut y).launch(cfg(k.grid, k.block, k.dyn_smem))? };
                 Ok(())
@@ -1630,10 +1715,10 @@ impl Ctx<'_> {
                 // The same kernel on zeroed packed rows and tables (no escape codes), the workload
                 // `hc_mixer` times, so the down row and the mixer row compare like with like.
                 let dims = MixerDims { sn, h, l, n };
-                let (z12, zp12) = mixer_time(self.e, (k, f), None, self.waits(&k.entry), true, &dims, self.hc_copies(dims.down_bytes(true)))?;
+                let (z12, zp12) = mixer_time(self.e, self.ev()?, (k, f), None, self.waits(&k.entry), true, &dims, self.hc_copies(dims.down_bytes(true)))?;
                 self.hc_escape_free_gbs.insert(entry.to_string(), bf12::decode_bytes(n, r) as f64 / (z12 * 1e3));
                 let chained16 = og.pdl.iter().any(|x| x == entry);
-                let (t16, p16, ok16) = hc_time_bf16(&oe, of, ok, chained16, &ops, inj, &oins[0], &onw, &want16[0].0, self.hc_copies(n * r * 2))?;
+                let (t16, p16, ok16) = hc_time_bf16(&oe, self.ev()?, of, ok, chained16, &ops, inj, &oins[0], &onw, &want16[0].0, self.hc_copies(n * r * 2))?;
                 bench_ok = ok12 && ok16;
                 let b16 = (n * r * 2) as f64;
                 timing = format!("; BF16 down kernel of this shape {t16:.1} us, {:.0} GB/s on {:.1} MB, time ratio {:.3}; escape-free (zeroed rows, as hc_mixer) {z12:.1} us, time ratio {:.3}",
@@ -1719,7 +1804,7 @@ impl Ctx<'_> {
             unsafe { b.launch(launch_cfg)? };
             Ok(())
         };
-        let plain = time_us(&s, iters, |i| one(i, s.launch_builder(f)))?;
+        let plain = time_us_rotated(&s, self.ev()?, iters, |i| one(i, s.launch_builder(f)))?;
         let pi_iters = pdl_iters(copies);
         let pdl = if self.waits(&k.entry) { Some(time_us_pdl(self.e, pi_iters, |i, ch| one(i, ch.launch(f)?))?) } else { None };
         drop(one);
@@ -1766,7 +1851,7 @@ impl Ctx<'_> {
                 };
                 Ok(())
             };
-            let plain = time_us(&s, iters, |i| one(i, s.launch_builder(f)))?;
+            let plain = time_us_rotated(&s, self.ev()?, iters, |i| one(i, s.launch_builder(f)))?;
             let pi = pdl_iters(copies);
             let pdl = if chained { Some(time_us_pdl(self.e, pi, |i, ch| one(i, ch.launch(f)?))?) } else { None };
             Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {pi} launches, {copies} copies")))))
@@ -1785,7 +1870,7 @@ impl Ctx<'_> {
                 unsafe { b.arg(&wu).arg(&d).arg(&nm).arg(&mut out).launch(cfg(k.grid, k.block, k.dyn_smem))? };
                 Ok(())
             };
-            let plain = time_us(&s, iters, |i| one(i, s.launch_builder(f)))?;
+            let plain = time_us_rotated(&s, self.ev()?, iters, |i| one(i, s.launch_builder(f)))?;
             let pi = pdl_iters(copies);
             let pdl = if chained { Some(time_us_pdl(self.e, pi, |i, ch| one(i, ch.launch(f)?))?) } else { None };
             Ok((plain, pdl.map(|t| (t, format!("PDL-chained graph of {pi} launches, {copies} copies")))))
@@ -1807,7 +1892,7 @@ impl Ctx<'_> {
         let dims = MixerDims { sn: hc.streams as usize, h: hc.hidden as usize, l: hc.lowrank as usize, n: gd.n as usize };
         let packed = gd.bf12;
         let copies = self.hc_copies(dims.weight_bytes(packed));
-        let (us, pdl) = mixer_time(self.e, (kd, fd), Some((ku, fu)), chained, packed, &dims, copies)?;
+        let (us, pdl) = mixer_time(self.e, self.ev()?, (kd, fd), Some((ku, fu)), chained, packed, &dims, copies)?;
         let (mut base, mut pdl_base) = (String::new(), String::new());
         if packed {
             let mut other = self.p.clone();
@@ -1826,7 +1911,7 @@ impl Ctx<'_> {
             anyhow::ensure!(okd.args == crate::codegen::HC_DOWN_ARGS, "the plan without 12-bit storage generates no BF16 down kernel");
             let ochained = ["gemv_hc_down_inject", "gemv_hc_up"].iter().all(|e| og.pdl.iter().any(|x| x == e));
             let ocopies = self.hc_copies(dims.weight_bytes(false));
-            let (t16, p16) = mixer_time(&oe, (okd, ofd), Some((oku, ofu)), ochained, false, &dims, ocopies)?;
+            let (t16, p16) = mixer_time(&oe, self.ev()?, (okd, ofd), Some((oku, ofu)), ochained, false, &dims, ocopies)?;
             base = format!("; the BF16 mixer of this shape {t16:.1} us, time ratio {:.3}", us / t16);
             pdl_base = match (pdl, p16) {
                 (Some(t), Some(t16)) => format!("; the BF16 mixer PDL-chained {t16:.1} us, time ratio {:.3}", t / t16),
@@ -1856,12 +1941,13 @@ impl Ctx<'_> {
         let (slots, splits) = (fp.slots as usize, fp.splits as usize);
         let tiles = n / crate::plan::FP4_TILE_N as usize;
         let l2 = self.p.target.l2_bytes as usize;
-        let iters = 64usize;
+        let iters = 64u32;
         // Grouped: banks of the whole expert table, each launch's experts disjoint from every launch
-        // in the last 3 x L2 bytes (`fp4::bench_sets`). Dense: enough copies to make 3 x L2.
+        // in the last 3 x L2 bytes (`fp4::bench_sets`), with a set for every launch, the
+        // warm-ups included, so the numbering never wraps. Dense: enough copies to make 3 x L2.
         let experts = fp.experts as usize;
         let (banks, sets) = if experts > 0 {
-            crate::fp4::bench_sets(experts, slots, bytes_one, l2, iters, &mut crate::fp4::Rng(self.rng.next_u64() | 1))
+            crate::fp4::bench_sets(experts, slots, bytes_one, l2, (WARMUPS + iters) as usize, &mut crate::fp4::Rng(self.rng.next_u64() | 1))
         } else {
             (0, vec![])
         };
@@ -1876,8 +1962,8 @@ impl Ctx<'_> {
         if experts > 0 {
             let flat: Vec<i32> = sets.iter().flat_map(|(_, ids)| ids.iter().map(|&i| i as i32)).collect();
             let dsets = s.memcpy_stod(&flat)?;
-            time_us(&s, iters as u32, |i| {
-                let i = i as usize % iters;
+            time_us_rotated(&s, self.ev()?, iters, |i| {
+                let i = i as usize;
                 let b = sets[i].0;
                 let ids = dsets.slice(i * slots..(i + 1) * slots);
                 let (w, sf) = (dw.slice(b * experts * wb..(b + 1) * experts * wb), dsf.slice(b * experts * sb..(b + 1) * experts * sb));
@@ -1889,7 +1975,7 @@ impl Ctx<'_> {
             })
         } else {
             let did = s.alloc_zeros::<i32>(1)?;
-            time_us(&s, 30.max(copies as u32), |i| {
+            time_us_rotated(&s, self.ev()?, 30.max(copies as u32), |i| {
                 let c = i as usize % copies;
                 let (w, sf) = (dw.slice(c * wb..(c + 1) * wb), dsf.slice(c * sb..(c + 1) * sb));
                 unsafe {
@@ -2105,6 +2191,7 @@ impl Ctx<'_> {
         let mut dscores = s.alloc_zeros::<f32>(max_groups)?;
         let mut counter = s.alloc_zeros::<u32>(1)?;
         let mut dsel = s.alloc_zeros::<i32>(width)?;
+        let flush = if self.o.bench { Some(read_flush(self.e, &self.o.cuda_include)?) } else { None };
         let mut contexts = vec![1usize, 5, 2051, 32768, max_pos];
         contexts.retain(|&c| c <= max_pos);
         contexts.dedup();
@@ -2209,7 +2296,7 @@ impl Ctx<'_> {
             // so the bytes one launch touches are its keys and its slot, and there are enough key
             // copies that those bytes rotate 3 x L2. When the keys are small against a slot (one
             // group is 256 B, a slot 8,204 B), the copies together fit in L2, and setup has just
-            // written them; so L2 is evicted after setup (3 x L2 of other bytes written), and launch
+            // written them; so L2 is evicted after setup (3 x L2 of other bytes read), and launch
             // n, counting the warm-ups, reads copy n mod copies. Each key read is then either its
             // copy's first since the eviction or follows a full rotation. After timing (outside the
             // timed region) the counter must be 0, and every slot the selection: a launch that
@@ -2233,7 +2320,8 @@ impl Ctx<'_> {
                     Some(big)
                 } else { None };
                 if e > 0 {
-                    evicted = evict_l2(&s, 3 * self.p.target.l2_bytes as usize)?;
+                    let flush = flush.as_ref().context("the select bench has no eviction kernel")?;
+                    evicted = evict_l2(&s, flush, 3 * self.p.target.l2_bytes as usize)?;
                 }
                 // Launch n (the warm-ups counted) reads key copy n mod copies into slot n.
                 let mut n = 0usize;
@@ -2266,7 +2354,7 @@ impl Ctx<'_> {
                 else { "TIMED LAUNCHES LEFT THE COUNTER SET" };
             let launches = match wrong { Some(w) => format!(" (launch {w}, counting the three warm-ups)"), None if self.o.bench => ", every launch's output checked".to_string(), None => String::new() };
             let launches = match (self.o.bench && e > 0, evicted) {
-                (true, true) => format!("{launches}, keys from DRAM (L2 evicted after setup)"),
+                (true, true) => format!("{launches}, keys from DRAM (L2 evicted by reading after setup)"),
                 (true, false) => format!("{launches}, untimed: no memory for the 3 x L2 eviction buffer, so the keys could come from L2"),
                 (false, _) => launches,
             };
@@ -2574,7 +2662,7 @@ impl Ctx<'_> {
             let mut counter = s.alloc_zeros::<u32>(1)?;
             let mut ids = s.alloc_zeros::<i32>(topk)?;
             let mut weights = s.alloc_zeros::<f32>(topk)?;
-            Some(time_us(&s, 30.max(copies as u32), |i| {
+            Some(time_us_rotated(&s, self.ev()?, 30.max(copies as u32), |i| {
                 let c = i as usize % copies;
                 let wc = big.slice(c * e * h..(c + 1) * e * h);
                 unsafe {
@@ -2692,7 +2780,7 @@ impl Ctx<'_> {
                 let mut ids = s.alloc_zeros::<i32>(m * topk)?;
                 let mut weights = s.alloc_zeros::<f32>(m * topk)?;
                 let mut g = s.alloc_zeros::<i32>(wr.groups_len as usize)?;
-                let t = time_us(&s, 30.max(copies as u32), |i| {
+                let t = time_us_rotated(&s, self.ev()?, 30.max(copies as u32), |i| {
                     let c = i as usize % copies;
                     let wc = big.slice(c * e * h..(c + 1) * e * h);
                     unsafe {
@@ -3036,9 +3124,10 @@ impl Ctx<'_> {
         // The bench note on the timed batch: every output is set to sentinels before timing, and
         // after it (before any rerun seeds a buffer) the final timed launch's outputs must be set
         // 0's bitwise and every counter 0, so a fault in the last launch cannot be written over.
-        // `n` timed launches over `sets` sets end on set (n - 1) mod sets.
+        // `last_timed` is the final timed launch's index, counting the warm-ups.
         let timed_iters = |sets: usize| 30.max(sets as u32);
-        let last_set = |sets: usize| (timed_iters(sets) as usize - 1) % sets;
+        let last_timed = |sets: usize| WARMUPS + timed_iters(sets) - 1;
+        let last_set = |sets: usize| last_timed(sets) as usize % sets;
         let timed = |sets: usize, ok: bool| if ok { format!(", final timed launch (set {}, own buffers) routed and bitwise, counters clear", last_set(sets)) }
             else { format!(", FINAL TIMED LAUNCH (SET {}) LEFT AN OUTPUT OR COUNTER WRONG", last_set(sets)) };
         // The final timed launch writes storage of its own, set to sentinels before timing, which
@@ -3046,8 +3135,7 @@ impl Ctx<'_> {
         // values, which are the bits the check expects (every set's outputs are set 0's). That
         // includes the router's logits, ids and weights: the experts' bytes are the same in every
         // set, so stale ids would read the same weights. Only host-side buffer choices change in
-        // the timed region. `last_timed` is the final timed launch's index (the warm-ups are 0..3).
-        let last_timed = |sets: usize| timed_iters(sets) - 1;
+        // the timed region.
         // Router outputs over sentinels (NaN logits and weights, ids -1).
         let seed_route = |lg: &mut cudarc::driver::CudaSlice<f32>, id: &mut cudarc::driver::CudaSlice<i32>, wt: &mut cudarc::driver::CudaSlice<f32>| -> Result<()> {
             s.memcpy_htod(&vec![f32::from_bits(u32::MAX); e], lg)?;
@@ -3115,7 +3203,7 @@ impl Ctx<'_> {
                     // The final timed launch's own storage (the router's counter is shared state).
                     let (mut fl, mut fi, mut fw) = fresh_route()?;
                     let (mut fa, mut fy) = (s.memcpy_stod(&vec![0xffffu16; topk * inter])?, s.memcpy_stod(&vec![0xffffu16; h])?);
-                    let t = time_us(&s, timed_iters(n), |i| if i == last_timed(n) {
+                    let t = time_us_rotated(&s, self.ev()?, timed_iters(n), |i| if i == last_timed(n) {
                         layer(i as usize % n, &mut fl, &mut counter, &mut fi, &mut fw, &mut fa, &mut fy)
                     } else {
                         layer(i as usize % n, &mut logits, &mut counter, &mut ids, &mut weights, &mut act, &mut y)
@@ -3305,7 +3393,7 @@ impl Ctx<'_> {
                         let (mut fl, mut fi, mut fw) = fresh_route()?;
                         let (mut fa, mut fo) = (s.memcpy_stod(&vec![0xffffu16; slots * inter])?, s.memcpy_stod(&vec![0xffffu16; h])?);
                         let mut fsg = s.memcpy_stod(&[f32::from_bits(u32::MAX)])?;
-                        let t = time_us(&s, timed_iters(n), |i| {
+                        let t = time_us_rotated(&s, self.ev()?, timed_iters(n), |i| {
                             if i == last_timed(n) {
                                 std::mem::swap(&mut b.logits, &mut fl);
                                 std::mem::swap(&mut b.ids, &mut fi);
@@ -3664,7 +3752,7 @@ impl Ctx<'_> {
                     let (mut fl, mut fi, mut fw) = fresh_route()?;
                     let fresh = |len: usize| s.memcpy_stod(&vec![0xffffu16; len]);
                     let (mut fgu, mut fa, mut fdn, mut fo) = (fresh(b.gu.len())?, fresh(b.act.len())?, fresh(b.dn.len())?, fresh(b.out.len())?);
-                    let t = time_us(&s, timed_iters(n), |i| {
+                    let t = time_us_rotated(&s, self.ev()?, timed_iters(n), |i| {
                         if i == last_timed(n) {
                             std::mem::swap(&mut b.logits, &mut fl);
                             std::mem::swap(&mut b.ids, &mut fi);
@@ -3801,7 +3889,7 @@ impl Ctx<'_> {
             let copies = |bytes: usize| if bytes < 3 * l2 { (3 * l2).div_ceil(bytes) } else { 1 };
             let (c16, c12) = (copies(bytes16), copies(packed.rows.len()));
             let big16 = if c16 > 1 { Some(os.memcpy_stod(&w.repeat(c16))?) } else { None };
-            let us16 = time_us(&os, 30.max(c16 as u32), |i| {
+            let us16 = time_us_rotated(&os, self.ev()?, 30.max(c16 as u32), |i| {
                 let off = (i as usize % c16) * n * kk;
                 let v = big16.as_ref().unwrap_or(&ow).slice(off..off + n * kk);
                 unsafe { os.launch_builder(of).arg(&v).arg(&ox).arg(&mut oy).launch(launch_cfg)? };
@@ -3809,7 +3897,7 @@ impl Ctx<'_> {
             })?;
             drop(big16);
             let big12 = if c12 > 1 { Some(s.memcpy_stod(&packed.rows.repeat(c12))?) } else { None };
-            let us12 = time_us(&s, 30.max(c12 as u32), |i| {
+            let us12 = time_us_rotated(&s, self.ev()?, 30.max(c12 as u32), |i| {
                 let off = (i as usize % c12) * packed.rows.len();
                 let v = big12.as_ref().unwrap_or(&dp).slice(off..off + packed.rows.len());
                 unsafe { s.launch_builder(f).arg(&v).arg(&dt).arg(&de).arg(&dx).arg(&mut dy).launch(launch_cfg)? };
@@ -3890,7 +3978,7 @@ impl Ctx<'_> {
                 // Rotate through enough copies that the weights cannot stay resident in the 24 MB L2.
                 let copies = if bytes < 3 * l2 { (3 * l2).div_ceil(bytes) } else { 1 };
                 let big = s.alloc_zeros::<u16>(copies * n * kk)?;
-                Some(time_us(&s, 30.max(copies as u32), |i| {
+                Some(time_us_rotated(&s, self.ev()?, 30.max(copies as u32), |i| {
                     let off = (i as usize % copies) * n * kk;
                     let v = big.slice(off..off + n * kk);
                     unsafe { s.launch_builder(f).arg(&v).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
@@ -4074,7 +4162,7 @@ impl Ctx<'_> {
                     let (st, blk, ij) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * h)?, s.alloc_zeros::<u16>(m * ys)?);
                     let nw = s.alloc_zeros::<f32>(r)?;
                     let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * ys)?);
-                    time_us(&s, 30.max(copies as u32), |i| {
+                    time_us_rotated(&s, self.ev()?, 30.max(copies as u32), |i| {
                         let c = i as usize % copies;
                         let (pa, pb) = (pd.slice(c * rd..(c + 1) * rd), pi.slice(c * ri..(c + 1) * ri));
                         let (ta, tb) = (td.slice(c * tld..(c + 1) * tld), ti.slice(c * tli..(c + 1) * tli));
@@ -4091,7 +4179,7 @@ impl Ctx<'_> {
                     let (st, blk, ij) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * h)?, s.alloc_zeros::<u16>(m * ys)?);
                     let nw = s.alloc_zeros::<f32>(r)?;
                     let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * ys)?);
-                    time_us(&s, 30.max(copies as u32), |i| {
+                    time_us_rotated(&s, self.ev()?, 30.max(copies as u32), |i| {
                         let c = i as usize % copies;
                         let wd = w.slice(c * wb..c * wb + l * r);
                         let wi = if n > l { w.slice(c * wb + l * r..(c + 1) * wb) } else { w.slice(c * wb..c * wb + 8) };
@@ -4107,7 +4195,7 @@ impl Ctx<'_> {
                     let w = s.alloc_zeros::<u16>(copies * wb)?;
                     let (d, nm) = (s.alloc_zeros::<u16>(m * ys)?, s.alloc_zeros::<u16>(m * r)?);
                     let mut out = s.alloc_zeros::<u16>(m * h)?;
-                    time_us(&s, 30.max(copies as u32), |i| {
+                    time_us_rotated(&s, self.ev()?, 30.max(copies as u32), |i| {
                         let c = i as usize % copies;
                         let wu = w.slice(c * wb..(c + 1) * wb);
                         unsafe { s.launch_builder(f).arg(&wu).arg(&d).arg(&nm).arg(&mut out).launch(cfg(k.grid, k.block, k.dyn_smem))? };
@@ -4224,7 +4312,7 @@ impl Ctx<'_> {
                     let (bw, bs) = (s.alloc_zeros::<u8>(copies * wb)?, s.alloc_zeros::<u8>(copies * sb)?);
                     let bg = s.alloc_zeros::<f32>(f1p.segments.len().max(1) * 4)?;
                     let mut dy = s.alloc_zeros::<u16>(m * n)?;
-                    let t = time_us(&s, 30.max(copies as u32), |i| {
+                    let t = time_us_rotated(&s, self.ev()?, 30.max(copies as u32), |i| {
                         let c = i as usize % copies;
                         let (w, sf) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));
                         unsafe {
@@ -4410,6 +4498,7 @@ impl Ctx<'_> {
             // The time of one width-`m` launch of `f` over `bytes` of weights, rotated past L2 by
             // the M = 1 kernel's rule.
             let l2 = self.p.target.l2_bytes as usize;
+            let ev = self.ev;
             let time_width = |f: &CudaFunction, k: &KernelEntry, m: usize, bytes: usize| -> Result<f64> {
                 let dx = s.memcpy_stod(&x[..m * kk])?;
                 let mut dy = s.alloc_zeros::<u16>(m * n)?;
@@ -4422,7 +4511,7 @@ impl Ctx<'_> {
                         let copies = crate::mx8::bench_copies(wb + sb, l2);
                         let bw = s.alloc_zeros::<u8>(copies * wb)?;
                         let bs = s.memcpy_stod(&crate::mx8::bench_scales(copies * sb))?;
-                        time_us(&s, 30.max(copies as u32), |i| {
+                        time_us_rotated(&s, need_ev(ev)?, 30.max(copies as u32), |i| {
                             let c = i as usize % copies;
                             let (w, sc) = (bw.slice(c * wb..(c + 1) * wb), bs.slice(c * sb..(c + 1) * sb));
                             unsafe {
@@ -4438,7 +4527,7 @@ impl Ctx<'_> {
                         // As `gemvs`: zero weights rotated until 3 x L2 is passed.
                         let copies = if bytes < 3 * l2 { (3 * l2).div_ceil(bytes) } else { 1 };
                         let big = s.alloc_zeros::<u16>(copies * n * kk)?;
-                        time_us(&s, 30.max(copies as u32), |i| {
+                        time_us_rotated(&s, need_ev(ev)?, 30.max(copies as u32), |i| {
                             let off = (i as usize % copies) * n * kk;
                             let v = big.slice(off..off + n * kk);
                             unsafe { s.launch_builder(f).arg(&v).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
@@ -4451,7 +4540,7 @@ impl Ctx<'_> {
                         let (t, e) = dte.as_ref().context("12-bit tables")?;
                         let copies = if pk.rows.len() < 3 * l2 { (3 * l2).div_ceil(pk.rows.len()) } else { 1 };
                         let big = s.memcpy_stod(&pk.rows.repeat(copies))?;
-                        time_us(&s, 30.max(copies as u32), |i| {
+                        time_us_rotated(&s, need_ev(ev)?, 30.max(copies as u32), |i| {
                             let off = (i as usize % copies) * pk.rows.len();
                             let v = big.slice(off..off + pk.rows.len());
                             unsafe { s.launch_builder(f).arg(&v).arg(t).arg(e).arg(&dx).arg(&mut dy).launch(cfg(k.grid, k.block, k.dyn_smem))? };
@@ -4733,7 +4822,7 @@ impl MixerDims {
 /// engine `e`, back to back and, when `chained`, PDL-chained in one graph of whole rotations. Weights and activations are zero: a
 /// packed down kernel reads zeroed 12-bit rows with zero tables (no escape codes), so the time is
 /// the bytes'.
-fn mixer_time(e: &Engine, (kd, fd): (&KernelEntry, &CudaFunction), up: Option<(&KernelEntry, &CudaFunction)>, chained: bool, packed: bool,
+fn mixer_time(e: &Engine, ev: &Evictor, (kd, fd): (&KernelEntry, &CudaFunction), up: Option<(&KernelEntry, &CudaFunction)>, chained: bool, packed: bool,
               dims: &MixerDims, copies: usize) -> Result<(f64, Option<f64>)> {
     let s = e.stream().clone();
     let MixerDims { sn, h, l, n } = *dims;
@@ -4759,7 +4848,7 @@ fn mixer_time(e: &Engine, (kd, fd): (&KernelEntry, &CudaFunction), up: Option<(&
     let nw = s.alloc_zeros::<f32>(r)?;
     let (mut so, mut no, mut y) = (s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(r)?, s.alloc_zeros::<u16>(n)?);
     let mut out = s.alloc_zeros::<u16>(h)?;
-    let us = time_us(&s, iters, |i| {
+    let us = time_us_rotated(&s, ev, iters, |i| {
         let c = i as usize % copies;
         let (a, b, pa, pb) = views(c);
         let u = if up.is_some() { wu.slice(c * ub..(c + 1) * ub) } else { wu.slice(0..ub) };
@@ -4798,7 +4887,7 @@ fn mixer_time(e: &Engine, (kd, fd): (&KernelEntry, &CudaFunction), up: Option<(&
 /// as the 12-bit kernel's rows are. Also says whether the last timed launch still gave the checked
 /// down rows `want`.
 #[allow(clippy::too_many_arguments)]
-fn hc_time_bf16(e: &Engine, f: &CudaFunction, k: &KernelEntry, chained: bool, ops: &crate::hc::Operands, inj: usize, din: &DownIn,
+fn hc_time_bf16(e: &Engine, ev: &Evictor, f: &CudaFunction, k: &KernelEntry, chained: bool, ops: &crate::hc::Operands, inj: usize, din: &DownIn,
                 nw: &CudaSlice<f32>, want: &[u16], copies: usize) -> Result<(f64, Option<f64>, bool)> {
     let s = e.stream().clone();
     let r = ops.state.len();
@@ -4820,7 +4909,7 @@ fn hc_time_bf16(e: &Engine, f: &CudaFunction, k: &KernelEntry, chained: bool, op
         unsafe { b.launch(launch_cfg)? };
         Ok(())
     };
-    let plain = time_us(&s, 30.max(copies as u32), |i| one(i, s.launch_builder(f)))?;
+    let plain = time_us_rotated(&s, ev, 30.max(copies as u32), |i| one(i, s.launch_builder(f)))?;
     let pdl = if chained { Some(time_us_pdl(e, pdl_iters(copies), |i, ch| one(i, ch.launch(f)?))?) } else { None };
     drop(one);
     Ok((plain, pdl, s.memcpy_dtov(&out.y)? == want))
@@ -4944,7 +5033,8 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     // One stream, no cross-stream hazards: skip cudarc's per-argument event bookkeeping.
     unsafe { e.ctx().disable_event_tracking() };
     let rows = crate::estimate::Rows::default();
-    let mut c = Ctx { p, g, e, o, rng: Rng(o.seed | 1), rows: &rows, hc_escape_free_gbs: Default::default() };
+    let ev = if o.bench { Some(Evictor::new(e, &o.cuda_include, p.target.l2_bytes)?) } else { None };
+    let mut c = Ctx { p, g, e, o, rng: Rng(o.seed | 1), rows: &rows, hc_escape_free_gbs: Default::default(), ev: ev.as_ref() };
     // A prefill kernel the plan schedules but the manifest lacks would otherwise be skipped silently,
     // while `generate` needs it.
     for name in crate::codegen::missing_prefill_kernels(p, g) {

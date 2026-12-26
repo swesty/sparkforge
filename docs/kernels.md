@@ -20,12 +20,12 @@ otherwise, and "run-to-run variation" is about 2%.
 | Dense decode attention, `attn_decode_split` + `combine` | 603 µs, 223 GB/s at 32K | – | PR #1 | SHA-749 (profile at 8K, 16-byte `cp.async`, in-kernel merge) |
 | NVFP4 GEMV, dense and grouped experts | Flash Next gate/up 220–224 GB/s (10 experts); Qwen3-30B-A3B gate/up 240 GB/s | 225 GB/s | PR #20 (SHA-756) | PDL (SHA-948) overlaps the 2.1 µs launch gap |
 | MXFP8 GEMV with fused input projections | `gdn_in_proj` 244–250 GB/s; `qsa_in_proj` 246–249; `gdn_out_proj` 235 | 225 GB/s above 10 MB | PR #31 (SHA-768) | SHA-943: whole waves for `gdn_out_proj` and `qsa_o_proj` (76–77% of peak in the graph). `gdn_in_proj` is 1.12 ms per step over the 273 GB/s floor (84% of peak) and has no ticket yet |
-| HyperConnection mixer (down, up) | `hc_mixer` 61.5–61.6 µs, 212–217 GB/s | 61.9 µs (1.15 × bytes / 245 GB/s) | PR #33 (SHA-769) | SHA-941: 1.4 ms per step over the 273 GB/s floor at `b5efc54`; main `cd51327` 1.27 ms without PDL, and no HC-only figure with PDL (see `knowledge/playbooks/hyperconnection.md`, "The limit") |
-| Gated DeltaNet recurrence (+ conv1d epilogue) | 27.6–28.4 µs, 222–228 GB/s | 35 µs | PR #38, #43, #49, #55 (SHA-770) | none: its 303 GB/s in the trace is L2-resident state |
+| HyperConnection mixer (down, up) | `hc_mixer` 57.5–59.1 µs with BF16 weights, 55.0–55.2 µs with 12-bit down weights (one-row down, SHA-1341's bench) | 61.9 µs BF16, 54.1 µs 12-bit (1.15 × bytes / 245 GB/s); the 12-bit one misses by about 2% | PR #33 (SHA-769) | SHA-941: 1.4 ms per step over the 273 GB/s floor at `b5efc54`; main `cd51327` 1.27 ms without PDL, and no HC-only figure with PDL (see `knowledge/playbooks/hyperconnection.md`, "The limit") |
+| Gated DeltaNet recurrence (+ conv1d epilogue) | 30.6–31.0 µs, 204 GB/s (27.6–28.4 before SHA-1341's bench change) | 35 µs | PR #38, #43, #49, #55 (SHA-770) | none: its 303 GB/s in the trace is L2-resident state |
 | QSA indexer (`qsa_index_prep`, `qsa_index_select`) | select 152 µs at 262K context (keys from DRAM); 12.7 µs at 2,051 | – | PR #32 and follow-ups (SHA-771) | none open |
 | QSA sparse attention | 32.8 µs per launch (verify); 42 µs in the graph, 0.50 ms per step | at most 1 ms per step | PR #82 (SHA-915) | no ticket: splitting positions across CTAs and sharing K/V across query heads are untried (`knowledge/playbooks/qsa-attention.md`) |
-| MoE router + top-k | 16.3 µs, 161 GB/s (Flash Next) | – | PR #34 (SHA-758) | SHA-942: 64 CTAs at 23% occupancy |
-| MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 144.6–147.2 µs, 3 launches; Qwen3-30B-A3B 322–335 µs | streaming floor about 143 µs | PR #34, #39 (SHA-842) | SHA-804: gate/up at 77%, down at 75% of peak |
+| MoE router + top-k | 20.3–20.4 µs, 129 GB/s (Flash Next, after SHA-942's top-k and SHA-1341's bench change; 16.3 before both) | – | PR #34 (SHA-758) | SHA-942: 64 CTAs at 23% occupancy |
+| MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 145.8–146.4 µs, 3 launches; Qwen3-30B-A3B 323–332 µs (SHA-1341's bench) | streaming floor about 143 µs | PR #34, #39 (SHA-842) | SHA-804: gate/up at 77%, down at 75% of peak |
 | Sampler (greedy and Gumbel-max temperature), `argmax_advance` | 22.6 µs for the pair, vocabulary 248,320 | – | SHA-774 (branch) | SHA-962 |
 | PDL on the decode graph | −0.56 ms per token at 4K | est. 0.24–0.76 ms | branch for SHA-948, not merged | two follow-up tests in the SHA-948 comment |
 
@@ -87,6 +87,7 @@ only the rare tiny-scale path) → 246–248 with real scales → 244 (final). `
 |---|---|---|
 | #33 | 60.9–61.9 µs | first version; down 31.2–31.4 µs, up 28.6 µs |
 | #33 | 61.5–61.6 µs | after rebases onto the MoE and indexer kernels |
+| SHA-1341 | 57.5–59.1 µs (BF16), 55.0–55.2 µs (12-bit down) | today's one-row kernels, **bench changed**: L2 evicted before the warm-ups; the BF16 times above read about 2% low, so #33 was probably above the budget |
 
 That day the Llama `lm_head` read 236–239 GB/s instead of 242–251, so the equivalent budget was about 64 µs.
 Since then (SHA-941, in progress): in isolation a one-row-per-CTA GEMV reaches 247 GB/s against the real kernel's 211, but the
@@ -103,6 +104,7 @@ down launch in isolation, and 10 randomized 4K step pairs detected no gain (medi
 | #39 | 142.1–148.3 µs (249 GB/s) | 3 | F9 fused gate/up and down; the 7-launch layer in the same session was 160.9–162.1 µs |
 | #45 | 146.2–152.9 µs | 3 | **bench changed**: rotated 35.3 MB weight sets read from DRAM |
 | #51, #54 | 144.6–147.2 µs | 3 | follow-ups |
+| SHA-1341 | 145.8–146.4 µs | 3 | **bench changed**: L2 evicted before the warm-ups; earlier times read about 3% low; kernel unchanged |
 
 Streaming floor (PR #39): the layer reads 35.3 MB in total, of which the router's weights are about 2.6 MB (512 × 2,560 BF16) and
 the routed and shared experts about 32.7 MB (gate/up 21.8 MB plus down 10.9 MB per layer). The experts alone at 258 GB/s take about
@@ -119,6 +121,7 @@ would give 136.8 µs and wrongly count the router's bytes twice. Qwen3-30B-A3B's
 | #38 | 27.4–27.5 µs | decay before the reduction, as the reference does |
 | #43 | 27.8 µs (226–227 GB/s) | no FP32 overflow in the q/k norm and gate |
 | #55 | 28.1 µs (224 GB/s) | gate halves keep subnormals (IEEE inline PTX) |
+| SHA-1341 | 30.6–31.0 µs (204 GB/s) | **bench changed**: the timed launches no longer update states the warm-ups just touched; earlier times read 7–8% low; kernel unchanged |
 
 ### QSA indexer select, 262K context
 
@@ -128,6 +131,7 @@ would give 136.8 µs and wrongly count the router's bytes twice. Qwen3-30B-A3B's
 | #32 | 67.9–71.5 µs (L2) / 115.0 µs (DRAM) | final design: a threshold search over 256 sorted samples, then an exact radix select |
 | #36, #37 | 122.0–126.2 µs | hardened verify; ties placed by the GPU's own scores |
 | #53 | 151.6–151.9 µs | **bench changed**: keys read from DRAM with L2 evicted; the base revision reads the same in the new bench |
+| SHA-1319 | 135.0 µs | **bench changed**: L2 evicted by reading, not writing; no measurable difference at 262K, about 2% lower at 2,051 and 3% at 32K; kernel unchanged |
 
 ### QSA sparse attention (SHA-915, PR #82)
 
@@ -276,6 +280,9 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
 Not built yet: MXFP8 prefill GEMMs (SHA-776), W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
 
 ## Part 4. Detailed measurement notes (moved from the README)
+
+**Stale (SHA-1341):** isolated times here of short kernels whose weights rotate read up to about 13% low, because some copies were
+still in L2. `knowledge/bench-timing.md` has each row's error and new time.
 
 One DGX Spark, GB10 (cc 12.1), CUDA 13.0, driver 580.178.04, 2026-11-20, with another vLLM engine resident on
 the same GPU (idle during the run). `verify --bench`; times are isolated kernels, back-to-back launches,

@@ -30,6 +30,11 @@ Graph numbers are the node-level trace at position 4096, sparkforge `b5efc54` (m
 probes:runs/2026-12-01-SHA-915-nsys-node-4096, joined with planned bytes in
 probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Percentages are of 262.6 GB/s.
 
+**Stale since SHA-1341 (2026-12-25):** the isolated column was read with a timer that left some weights in L2. The shared
+rows and the router read 6–12% too fast, the other MXFP8 rows about 1–3%, and Llama's within 2%. With the new timer
+`gemv_shared_gate_up` takes 17.3 µs (196 GB/s, 75%), `gemv_shared_down` 10.2 µs (165 GB/s, 63%) and Qwen3-30B-A3B's
+`gemv_router` 6.1 µs (86 GB/s, 33%). Every row: [../bench-timing.md](../bench-timing.md).
+
 | kernel | format, N × K | MB per launch | isolated GB/s (%) | in graph GB/s (%) | ms per step over the 262.6 floor |
 |---|---|---|---|---|---|
 | Flash Next `gemv_lm_head` | BF16, 248,320 × 2,560 | 1,271 | not timed by `verify` | 238 (91%) | 0.50 |
@@ -67,20 +72,20 @@ and `results/fi-077/results.jsonl` (measured).
 | | | 8 | cute-dsl, 102.5, 233 | b12x, 190.2, 229 |
 | `out` 2,560 × 6,144 | `gemv_gdn_out_proj`, 235 GB/s; `gemv_qsa_o_proj`, 236 | 1 | cute-dsl, 39.6, 224 | b12x, 72.4, 224 |
 | | | 8 | cute-dsl, 39.6, 225 | b12x, 72.4, 225 |
-| `gu` 1,280 × 2,560 | `gemv_shared_gate_up`, 213 GB/s | 1 | cute-dsl, 9.2, 202 | b12x, 16.0, 212 |
+| `gu` 1,280 × 2,560 | `gemv_shared_gate_up`, 196 GB/s (213 before SHA-1341) | 1 | cute-dsl, 9.2, 202 | b12x, 16.0, 212 |
 | | | 8 | cute-dsl, 9.3, 201 | b12x, 17.5, 195 |
-| `down` 2,560 × 640 | `gemv_shared_down`, 181 GB/s | 1 | cute-dsl, 5.2, 178 | b12x, 8.8, 193 |
+| `down` 2,560 × 640 | `gemv_shared_down`, 165 GB/s (181 before SHA-1341) | 1 | cute-dsl, 5.2, 178 | b12x, 8.8, 193 |
 | | | 8 | cute-dsl, 5.1, 188 | b12x, 9.0, 194 |
 | `ba` 96 × 2,560 | (inside `gemv_gdn_in_proj`) | 1 | b12x, 5.9, 24 | none: every backend rejects N = 96 ("requires n >= 128 and k >= 128") |
 | | | 8 | b12x, 5.8, 26 | none |
 
 What to take from it:
 
-- **On three of the four MXFP8 shapes, FlashInfer's best MXFP8 is level with or below sparkforge's isolated GEMV at
-  M = 1** (measured, but with different benches): on `qkvz` FlashInfer reads 230 against sparkforge's 250 GB/s (8%
-  lower), on `out` 224 against 235–236 (5% lower), on `gu` 212 against 213 (level). `down` is the exception: FlashInfer
-  reads 193 against sparkforge's 181 GB/s, 7% higher on the 2,560 × 640 shape. The large MXFP8 GEMVs are not missing a
-  FlashInfer bar; the small shape is the open comparison.
+- **On the two large MXFP8 shapes, FlashInfer's best MXFP8 is below sparkforge's isolated GEMV at M = 1; on the two
+  small ones it is ahead** (measured, but with different benches): on `qkvz` FlashInfer reads 230 against sparkforge's
+  250 GB/s (8% lower) and on `out` 224 against 235–236 (5% lower), but on `gu` 212 against 196 (8% higher) and on
+  `down` 193 against 165 (17% higher). Until SHA-1341 this page called `gu` level, from a sparkforge time that was too
+  low. The large MXFP8 GEMVs are not missing a FlashInfer bar; the small shapes are the open comparison.
 - **NVFP4 W4A4 is faster in time because it reads fewer bytes, not because it streams faster.** The best NVFP4 cell
   reads 232 GB/s at `qkvz` and 224 at `out`, the same band as MXFP8. Unverified arithmetic: the same `qkvz` weights in
   NVFP4 are about 55% of the MXFP8 bytes (23.6 MB against 43.3 MB), which is the 101.7 against 188.3 µs.
@@ -98,7 +103,7 @@ Caveats that apply to every row:
   the bytes barely differ, but FlashInfer's time excludes the quantisation step.
 - **One launch per shape.** FlashInfer's rows are a single GEMM with no fused epilogue; `gemv_gdn_in_proj` also runs the
   conv1d epilogue and covers `ba`.
-- **Different benches.** sparkforge's `verify --bench` rotates at least 8 weight copies; FlashInfer's flush reads a
+- **Different benches.** sparkforge's `verify --bench` rotates at least 8 weight copies, after an L2 eviction since SHA-1341; FlashInfer's flush reads a
   buffer of twice the L2 before each launch. Both keep the weights out of L2, but nobody has timed the two kernels
   with the same method (the decision experiment under "Open questions").
 - **One run per backend, clocks unlocked,** 30 iterations, the fastest of three or four backends per cell, so the
@@ -130,8 +135,8 @@ Caveats that apply to every row:
 6. **Precision guards cost bandwidth on small GEMVs.** Carrying every MXFP8 chunk in f64 cost the small GEMVs about
    20% (`gemv_shared_down` 187 → 150 GB/s); an f32 path with an f64 fallback cost about 5%; merging the cold paths gave
    183–185 GB/s (measured: PR #31). Keep rare-case handling off the hot loop.
-7. **Below a few MB, the GEMV's own fill and drain dominate.** The 0.5 MB router GEMV reads 95 GB/s and the 1.7 MB
-   shared down 181 GB/s (measured, table above), while the probe's 2.62 MB launch reads 237.7 GB/s inside a graph
+7. **Below a few MB, the GEMV's own fill and drain dominate.** The 0.5 MB router GEMV reads 86 GB/s and the 1.7 MB
+   shared down 165 GB/s (measured, new timer, [../bench-timing.md](../bench-timing.md)), while the probe's 2.62 MB launch reads 237.7 GB/s inside a graph
    (measured: probes:SHA-916-decode-byte-budget/README.md §3). Inference (unverified): small GEMVs lose to their
    structure (too few CTAs, a reduction at the end), not to the launch itself. Fusing them into a neighbour, as F9
    did for the shared expert, is the proven fix.
@@ -233,8 +238,8 @@ Looked up 2026-12-18 for smaller storage of BF16 decode weights (SHA-916), read 
   sparkforge is faster), within each method, with a tolerance of ±5% (chosen to span the 244–256 GB/s spread of
   sparkforge's own sessions, not derived). It decides which kernel is faster under a shared method in this session and
   does not say why the earlier numbers differed. When both methods and all three repeats agree: r above 1.05 (for
-  example 1.10) means sparkforge is ahead and the comparison moves to `shared_down` (181 against 193 GB/s), the one shape
-  where FlashInfer is ahead; r between 0.95 and 1.05 (for example 1.00) means the two are level, so b12x has no gap on
+  example 1.10) means sparkforge is ahead and the comparison moves to the two shapes where FlashInfer is ahead,
+  `shared_down` (165 against 193 GB/s) and `shared_gate_up` (196 against 212); r between 0.95 and 1.05 (for example 1.00) means the two are level, so b12x has no gap on
   this shape for sparkforge to close; r below 0.95 (for example 0.90) means b12x is faster under the same method, and the
   next step is to capture b12x's kernel for this shape under Nsight Compute (tile, CTAs per SM, registers, memory
   instructions) before looking at `shared_down`. If the two methods disagree, or a repeat moves r across 0.95 or 1.05,

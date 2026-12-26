@@ -41,6 +41,11 @@ Isolated numbers are `verify --bench` at main `835712a` with weights rotated ove
 4096, sparkforge `b5efc54` (measured: probes:runs/2026-12-01-SHA-915-nsys-node-4096, with
 probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Percentages are of 262.6 GB/s.
 
+**Stale since SHA-1341 (2026-12-25):** the isolated column. The routers read 7–8% too fast, the MoE layers 1–3%, and the grouped
+NVFP4 experts within about 1%. New times: Flash Next `moe_router` 20.4 µs (its kernel also changed, in SHA-942) and MoE
+layer 146.1 µs; Qwen3-30B-A3B `moe_router` 8.2 µs and MoE layer 327.8 µs. PDL rows are unaffected. Every row:
+[../bench-timing.md](../bench-timing.md).
+
 | kernel | what it reads per launch | isolated | in graph, per step (48 layers) | How known |
 |---|---|---|---|---|
 | Flash Next `moe_router` (BF16 512 × 2,560, top 10) | 2.6 MB | 16.3 µs, 161 GB/s (61%) | 0.82 ms, 154 GB/s (59%), 0.34 ms over floor at `b5efc54`, before the router had a PDL wait (stale). With SHA-995 (`3ff6e2c`): 0.937 ms charged, 19.5 µs per launch, about 134 GB/s (51%), 0.46 ms over floor. With SHA-942's E6 top-k (`1b8bb22` plus E6, against `1b8bb22` in the same lane stop): 0.852 ms charged (0.942 ms base), 17.8 µs per launch, about 148 GB/s (56%), 0.37 ms over floor | measured; the second number: probes:SHA-995-moe-down-prefetch/window-rank-base-vs-prefetch.txt; the third: probes:SHA-942-moe-router/window-rank-e6-vs-main.txt |

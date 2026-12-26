@@ -38,6 +38,10 @@ probes:runs/2026-12-01-SHA-915-nsys-node-4096, joined with planned bytes in
 probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). GB/s counts read plus write bytes; percentages are of
 262.6 GB/s.
 
+**Stale since SHA-1341 (2026-12-25):** the `verify --bench` times on this page read 7–8% too fast, because the first timed
+launches updated states the warm-ups had just touched. The kernel takes 30.8 µs with the new timer (204 GB/s, 78%), still
+under the 35 µs bar (measured: [../bench-timing.md](../bench-timing.md)).
+
 | measurement | time | GB/s (%) | How known |
 |---|---|---|---|
 | `verify --bench`, merged kernels PR #43 to #55 | 27.6–28.4 µs | 222–228 (85–87%) | measured: PR #43, #49, #55 (probes:runs/pr-bench-lines.md); baseline run 28.4 µs, 222 GB/s |
@@ -72,7 +76,7 @@ hides under the weight stream (code: `GDN_CONV_PRE` in `src/codegen.rs`).
    arithmetic, so each SM has 64 KB of state loads in flight (code: `GDN_REC` in `src/codegen.rs`; design decision 2).
    The prototype timed 8, 16 and 32 warps per CTA, all within 29.4–30.9 µs; 16 were kept (measured:
    probes:SHA-770-gdn-decode/gdnproto/README.md, PR #38).
-4. **Isolated time is the pessimistic number here.** `verify --bench` (27.7 µs) is slower than a cold Nsight Compute
+4. **Isolated time is the pessimistic number here.** `verify --bench` (27.7 µs, 30.8 with SHA-1341's timer) is slower than a cold Nsight Compute
    launch (23.4 µs) and the graph (20.8 µs). Inference (unverified): back-to-back in-place launches make each launch's
    reads wait behind the previous launch's write drain, which in the graph overlaps the next GEMV instead. This is the
    reverse of the large GEMVs, where `verify --bench` reads faster than the graph ([gemv-m1.md](gemv-m1.md), item 1).
