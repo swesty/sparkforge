@@ -20,7 +20,9 @@ fn flash_next_plans_one_tile_for_all_six_mxfp8_linears() {
     assert_eq!(got, [("gdn_in_proj", 16_480, 2_560, 35), ("gdn_out_proj", 2_560, 6_144, 8), ("qsa_in_proj", 13_952, 2_560, 35),
         ("qsa_o_proj", 2_560, 6_144, 8), ("shared_gate_up", 1_280, 2_560, 10), ("shared_down", 2_560, 640, 20)]);
     for t in &p.mx8_gemm {
-        assert_eq!((t.bm, t.bn, t.bk, t.stages, t.warps, t.smem_bytes, t.ctas_per_sm), (128, 128, 64, 2, 8, 34_832, 2), "{}", t.linear);
+        assert_eq!((t.bm, t.bn, t.bk, t.stages, t.warps, t.ctas_per_sm), (128, 128, 64, 2, 8, 2), "{}", t.linear);
+        // A 640-value row has 20 scale bytes, not whole 16-byte copies.
+        assert_eq!((t.scale_bytes, t.smem_bytes), if t.k == 640 { (4, 34_832) } else { (16, 40_976) }, "{}", t.linear);
     }
 }
 
@@ -67,7 +69,7 @@ fn shapes_and_targets_the_tile_cannot_cover_are_refused() {
         assert!(plan_gemm_mx8(&bad, 2_048, &GB10).is_none(), "{bad:?}");
     }
     let mut small = GB10.clone();
-    small.smem_per_block_optin = 34_831;
+    small.smem_per_block_optin = 40_975;
     assert!(plan_gemm_mx8(&l, 2_048, &small).is_none());
     // Half of L2 holds 38.4 tiles of 128 x 2,560 values. With two CTAs per SM a group of 35 leaves
     // room for its wave's 3 A tiles; with one, a group of 36 for its 2.
@@ -96,9 +98,9 @@ fn the_source_pins_each_shape_and_the_manifest_matches_the_plan() {
     assert_eq!(src.matches("\nquant_mx8_rows(").count(), 1, "the GEMMs share one quantizer");
     for t in &p.mx8_gemm {
         let e = g.kernels.iter().find(|k| k.entry == format!("gemm_{}", t.linear)).unwrap();
-        assert_eq!((e.status, e.grid, e.block, e.dyn_smem), ("generated", [t.grid(4_096), 1, 1], 256, 34_832), "{}", t.linear);
+        assert_eq!((e.status, e.grid, e.block, e.dyn_smem), ("generated", [t.grid(4_096), 1, 1], 256, t.smem_bytes), "{}", t.linear);
         assert_eq!(e.args, codegen::GEMM_MX8_ARGS);
-        assert!(src.contains(&format!("constexpr int N = {}, K = {}, BM = 128, BN = 128, BK = 64, STAGES = 2, GROUP_N = {};", t.n, t.k, t.group_n)), "{}", t.linear);
+        assert!(src.contains(&format!("constexpr int N = {}, K = {}, BM = 128, BN = 128, BK = 64, STAGES = 2, GROUP_N = {}, SCALE_BYTES = {};", t.n, t.k, t.group_n, t.scale_bytes)), "{}", t.linear);
         let body = codegen::kernel_body(src, &e.entry).unwrap();
         assert!(body.contains("mx8_mma<0>") && body.contains("mx8_mma<1>"), "{}", t.linear);
     }
