@@ -382,7 +382,7 @@ fn the_48_layer_flash_next_copy_is_471859200_bytes() {
 
 // ---- 5.1 and 5.2: the verify rows' host comparisons ----
 
-use sparkforge::moe_prefill::{ids_match_f64, route_files, RouteTable};
+use sparkforge::moe_prefill::{ids_match_f64, read_route_dir, route_files, RouteTable};
 
 #[test]
 fn ids_equal_to_the_f64_top_k_are_not_a_tie() {
@@ -400,7 +400,8 @@ fn a_swap_at_the_cutoff_within_the_bound_is_a_tie_and_outside_it_fails_naming_th
     let b = vec![1e-6; 16];
     assert!(ids_match_f64(&[15, 14, 12], &l64, &b).unwrap());
     let e = format!("{:#}", ids_match_f64(&[15, 14, 3], &l64, &b).unwrap_err());
-    assert!(e.starts_with("expert 3 is selected over expert 13, which its bound cannot reach"), "{e}");
+    // 12 and 13 reach down to the same f32, 13 - 2^-20, so the lower id is named.
+    assert!(e.starts_with("expert 3 is selected over expert 12, which its bound cannot reach"), "{e}");
     let e = format!("{:#}", ids_match_f64(&[15, 14, 14], &l64, &b).unwrap_err());
     assert!(e.contains("not 3 distinct experts"), "{e}");
 }
@@ -420,6 +421,61 @@ fn a_selection_the_per_expert_bounds_rule_out_is_not_a_tie() {
     assert!(ids_match_f64(&[0, 3], &l64, &b).is_err());
     // A NaN bound is never a tie.
     assert!(ids_match_f64(&[0, 2], &l64, &[0.0, f64::NAN, 0.03, 0.0]).is_err());
+}
+
+#[test]
+fn touching_interval_ends_follow_the_lower_id_tie_rule() {
+    // fp:16a90adc4436: equal logits with zero bounds are an exact tie, which expert 0 wins.
+    let e = format!("{:#}", ids_match_f64(&[1], &[0.0, 0.0], &[0.0, 0.0]).unwrap_err());
+    assert!(e.starts_with("expert 1 is selected over expert 0, which its bound cannot reach (an exact tie goes to the lower id)"), "{e}");
+    // The f64 routing picks expert 1 for logits [0, 1]; selecting 0 is reachable only through
+    // the touching ends 0 + 0.5 and 1 - 0.5, where expert 0 wins: a tie, not a mismatch.
+    assert!(ids_match_f64(&[0], &[0.0, 1.0], &[0.5, 0.5]).unwrap());
+    // The same touching ends with the ids the other way round: expert 1 cannot win the exact tie.
+    let e = format!("{:#}", ids_match_f64(&[1], &[1.0, 0.0], &[0.5, 0.5]).unwrap_err());
+    assert!(e.contains("(an exact tie goes to the lower id)"), "{e}");
+    // Several experts share each extreme end: the highest selected id and the lowest unselected
+    // id are compared. Selected {0, 3} against unselected {1, 2}, all at exactly 1.0: 3 loses to 1.
+    let e = format!("{:#}", ids_match_f64(&[0, 3], &[1.0; 4], &[0.0; 4]).unwrap_err());
+    assert!(e.starts_with("expert 3 is selected over expert 1"), "{e}");
+    // Selected {0, 1} is the f64 routing itself.
+    assert!(!ids_match_f64(&[0, 1], &[1.0; 4], &[0.0; 4]).unwrap());
+    // fp:65087a3a3e52: -0 and +0 are one value in the f64 routing too, so expert 0 at -0 is the
+    // routing itself and expert 1 at +0 cannot win the tie.
+    assert!(!ids_match_f64(&[0], &[-0.0, 0.0], &[0.0, 0.0]).unwrap());
+    let e = format!("{:#}", ids_match_f64(&[1], &[-0.0, 0.0], &[0.0, 0.0]).unwrap_err());
+    assert!(e.starts_with("expert 1 is selected over expert 0, which its bound cannot reach (an exact tie goes to the lower id)"), "{e}");
+    // An infinite end is refused when the selections differ.
+    let e = format!("{:#}", ids_match_f64(&[0], &[0.0, 1.0], &[f64::INFINITY, 0.0]).unwrap_err());
+    assert!(e.contains("expert 0's interval is not finite"), "{e}");
+}
+
+#[test]
+fn interval_ends_are_compared_at_the_f32_logits_they_hold() {
+    // fp:56f2c6c795f6: [1, 1 + 2^-23] with bounds 2^-24 touch at 1 + 2^-24, halfway between two
+    // f32s. Expert 0's logit is at most 1.0 and expert 1's at least 1 + 2^-23, so 0 cannot win.
+    let (u, h) = (2f64.powi(-23), 2f64.powi(-24));
+    let e = format!("{:#}", ids_match_f64(&[0], &[1.0, 1.0 + u], &[h, h]).unwrap_err());
+    assert!(e.starts_with("expert 0 is selected over expert 1, which its bound cannot reach: "), "{e}");
+    // Widening expert 1's bound to 2^-23 lets it reach 1.0, an f32 tie that expert 0 wins.
+    assert!(ids_match_f64(&[0], &[1.0, 1.0 + u], &[h, u]).unwrap());
+    // An interval that holds no f32 is refused: 1 + 2^-24 with a zero bound.
+    let e = format!("{:#}", ids_match_f64(&[1], &[1.0 + h, 0.0], &[0.0, 2.0]).unwrap_err());
+    assert!(e.contains("no f32 logit lies within expert 0's bound"), "{e}");
+    // fp:1d43ee683c60: 0.75 + (0.25 - 2^-55) rounds to 1.0 in f64, but the exact end is below 1,
+    // so expert 0 reaches only 1 - 2^-24 and cannot tie expert 1 at 1. With a bound of exactly
+    // 0.25 it reaches 1.0, a tie expert 0 wins.
+    let e = format!("{:#}", ids_match_f64(&[0], &[0.75, 1.0], &[0.25f64.next_down(), 0.0]).unwrap_err());
+    assert!(e.starts_with("expert 0 is selected over expert 1, which its bound cannot reach: "), "{e}");
+    assert!(ids_match_f64(&[0], &[0.75, 1.0], &[0.25, 0.0]).unwrap());
+    // The same for a lower end: 1.25 - (0.25 - 2^-55) rounds to 1.0, but the exact end is above 1,
+    // so expert 1 cannot go below 1 + 2^-23 and expert 0 at 1.0 cannot reach it.
+    let e = format!("{:#}", ids_match_f64(&[0], &[1.0, 1.25], &[0.0, 0.25f64.next_down()]).unwrap_err());
+    assert!(e.starts_with("expert 0 is selected over expert 1, which its bound cannot reach: "), "{e}");
+    assert!(ids_match_f64(&[0], &[1.0, 1.25], &[0.0, 0.25]).unwrap());
+    // Ends beyond f32::MAX clamp to it: both experts can reach f32::MAX, a tie expert 0 wins.
+    let big = f64::from(f32::MAX);
+    assert!(ids_match_f64(&[0], &[big, big * 1.5], &[big, big]).unwrap());
 }
 
 #[test]
@@ -453,9 +509,55 @@ fn route_files_lists_only_the_present_layers_in_order() {
         std::fs::write(d.join(format!("l{l:02}.bin")), b"x").unwrap();
     }
     std::fs::create_dir_all(d.join("l03.bin")).unwrap(); // a directory is not a route file
-    let got: Vec<u32> = route_files(&d, 48).into_iter().map(|(l, _)| l).collect();
+    let got: Vec<u32> = route_files(&d, 48).unwrap().into_iter().map(|(l, _)| l).collect();
     assert_eq!(got, [0, 7, 47]);
-    assert_eq!(route_files(&d, 8).len(), 2);
+    assert_eq!(route_files(&d, 8).unwrap().len(), 2);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_route_file_lookup_that_fails_is_not_an_absent_layer() {
+    // fp:e5c8204401aa: l05.bin is a symlink to itself, so looking it up fails (too many links)
+    // rather than finding nothing; it must not leave l00.bin to pass as the whole directory.
+    let d = common::dir("route-lookup");
+    std::fs::write(d.join("l00.bin"), b"x").unwrap();
+    std::os::unix::fs::symlink("l05.bin", d.join("l05.bin")).unwrap();
+    let e = format!("{:#}", route_files(&d, 48).unwrap_err());
+    assert!(e.starts_with(&format!("looking up route file {}", d.join("l05.bin").display())), "{e}");
+    let e = format!("{:#}", read_route_dir(&d, 48, 8, 2).unwrap_err());
+    assert!(e.contains("l05.bin"), "{e}");
+    // A symlink to nothing is an absent layer, as a missing file is.
+    std::fs::remove_file(d.join("l05.bin")).unwrap();
+    std::os::unix::fs::symlink("nowhere.bin", d.join("l05.bin")).unwrap();
+    assert_eq!(route_files(&d, 48).unwrap().len(), 1);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn the_route_directory_is_read_once_and_later_replacements_do_not_reach_the_routes() {
+    // fp:16557e21750a: the table check and the bench share these routes, so a file replaced after
+    // the read changes nothing they time.
+    let file = |ids: &[i32]| -> Vec<u8> {
+        let mut b = vec![];
+        b.extend(2u32.to_le_bytes()); // 2 tokens
+        b.extend(2u32.to_le_bytes()); // of 2 experts
+        ids.iter().for_each(|i| b.extend(i.to_le_bytes()));
+        [0.5f32; 4].iter().for_each(|w| b.extend(w.to_le_bytes()));
+        b
+    };
+    let d = common::dir("route-dir");
+    let e = format!("{:#}", read_route_dir(&d, 48, 8, 2).unwrap_err());
+    assert!(e.ends_with("no route files l00.bin..l47.bin"), "{e}");
+    std::fs::write(d.join("l00.bin"), file(&[0, 1, 2, 3])).unwrap();
+    std::fs::write(d.join("l05.bin"), file(&[4, 5, 6, 7])).unwrap();
+    let routes = read_route_dir(&d, 48, 8, 2).unwrap();
+    std::fs::write(d.join("l05.bin"), file(&[7, 6, 5, 4])).unwrap();
+    let got: Vec<(u32, Vec<i32>)> = routes.iter().map(|(l, r)| (*l, r.ids.clone())).collect();
+    assert_eq!(got, [(0, vec![0, 1, 2, 3]), (5, vec![4, 5, 6, 7])]);
+    // Every file is checked against the model's experts per token.
+    let e = format!("{:#}", read_route_dir(&d, 48, 8, 10).unwrap_err());
+    assert!(e.ends_with("l00.bin: 2 experts per token, but the model routes 10"), "{e}");
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -472,7 +574,7 @@ const ONCE: OnceTimes = OnceTimes { router_us: 600.0, topk_us: 150.0, shared_us:
 #[test]
 fn the_48_layer_sums_charge_router_and_shared_once_per_layer() {
     let layers: Vec<LayerTimes> = (0..48).map(|l| times(l, 20.0 + f64::from(l) / 8.0, 0.25)).collect();
-    let s = BenchSums::new(&layers, &ONCE, 48);
+    let s = BenchSums::new(&layers, &ONCE, 48).unwrap();
     // routed: 48 x 20 + (0 + ... + 47) / 8 = 960 + 141 = 1101 ms.
     assert!((s.routed_ms - 1101.0).abs() < 1e-9, "{}", s.routed_ms);
     assert!((s.router_ms - 48.0 * 0.75).abs() < 1e-9 && (s.shared_ms - 48.0 * 1.25).abs() < 1e-9 && (s.routing_ms - 12.0).abs() < 1e-9);
@@ -483,8 +585,16 @@ routing 12.0 (route table), shared 60.0, total 1209.0"));
 }
 
 #[test]
+fn a_bench_that_timed_no_layer_has_no_sums() {
+    // fp:7a8c23bab7ea: route files gone between the table check and the bench left no layer, and
+    // the sums read 0 ms.
+    let e = format!("{:#}", BenchSums::new(&[], &ONCE, 48).unwrap_err());
+    assert_eq!(e, "the bench timed no layer, so it has no sums");
+}
+
+#[test]
 fn one_layer_says_the_sums_cover_1_of_48() {
-    let s = BenchSums::new(&[times(47, 21.5, 0.3)], &ONCE, 48);
+    let s = BenchSums::new(&[times(47, 21.5, 0.3)], &ONCE, 48).unwrap();
     assert_eq!((s.layers, s.of), (1, 48));
     assert!((s.total_ms - (21.5 + 0.75 + 0.3 + 1.25)).abs() < 1e-9);
     assert!(s.line(16_384).starts_with("MoE ms per 16K prefill (the sums cover 1 of 48 layers): routed 21.5 ["), "{}", s.line(16_384));
@@ -920,6 +1030,29 @@ fn zero_codes_under_a_scale_no_quantizer_pairs_with_them_fail_the_intermediate_s
     assert_eq!((min_top_code(0), min_top_code(0x7f), min_top_code(0x80)), (0, 0, 0));
     // The subnormal scales: 2^-9 is reached from y just over 2^-10 (code 3, magnitude 5).
     assert_eq!(min_top_code(1), 5);
+}
+
+#[test]
+fn nonzero_codes_under_scale_byte_zero_fail_the_intermediate_stage() {
+    // fp:c1a8b5550875: 16 zero activations stored as codes 0x77 (6 in every value) under scale 0.
+    // Every value dequantizes to 0, no steps from decode's; but the quantizer writes scale 0 only
+    // with zero codes.
+    use sparkforge::fp4::quant_row_bytes;
+    use sparkforge::moe_prefill::inter_stage;
+    use sparkforge::reference::f2bf;
+    let n = 16;
+    let act = vec![f2bf(0.0); n];
+    let mut row = vec![0u8; quant_row_bytes(n)];
+    row[..n / 2].fill(0x77);
+    let stage = inter_stage(&row, &act, 1.0).unwrap();
+    assert_eq!((stage.worst_steps, stage.bad_scales), (0.0, 1));
+    // The quantizer's own row for zeros: zero codes under scale 0 pass. Sign bits alone (negative
+    // zero) carry no magnitude, so they pass too.
+    let zero = vec![0u8; quant_row_bytes(n)];
+    assert_eq!(inter_stage(&zero, &act, 1.0).unwrap().bad_scales, 0);
+    let mut signs = zero.clone();
+    signs[..n / 2].fill(0x88);
+    assert_eq!(inter_stage(&signs, &act, 1.0).unwrap().bad_scales, 0);
 }
 
 #[test]
