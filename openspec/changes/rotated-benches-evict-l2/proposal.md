@@ -15,7 +15,7 @@ Expected effect: short rotated rows report up to about 13% more time, and long o
 
 - Changing any generated kernel.
 - Changing the PDL-chained rows, which already replay whole rotations untimed first.
-- The idle GPU clock, which makes long rows read 1.5 to 5% high (SHA-1321).
+- Slower launches after an idle gap, probably from the GPU clock, which make long rows read 1.5 to 5% high (SHA-1321 will record the clock).
 - The select bench's own eviction and its out-of-memory handling (SHA-1319, SHA-1339).
 
 ## Impact

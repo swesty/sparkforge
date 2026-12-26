@@ -29,7 +29,7 @@ failed).
 |---|---|---|---|
 | Copies that setup wrote are still in L2 | short rotated rows | the old timer read low by 10.7% on `gemv_shared_gate_up`, 8.8% on `gemv_shared_down`, 9.5% and 8.5% on `gemv_router` (Qwen3-30B-A3B, Inkling), 10.1% on Qwen3-30B-A3B's `gemv_expert_down`, 2.6% on `gemv_ple_value_proj` (measured, stage 5) | fixed |
 | The first timed launches read the copies the warm-ups just read | `gdn_recurrence` | reads low by 7–8% (measured, stages 1 and 3). No real effect on other rows | fixed |
-| The GPU clock is low at the start of a row | rows of about 1 ms and longer, and the router top-k and route-table rows | reads high: 1.6–2.3% on `gemv_lm_head`, up to 4.6% on grouped prefill stages, 10–20% on the route table (measured, stages 1 and 5) | open, SHA-1321 |
+| Launches are slower at the start of a row that follows an idle gap, probably because the GPU clock has dropped (unverified: the clock was not recorded) | rows of about 1 ms and longer, and the router top-k and route-table rows | reads high: 1.6–2.3% on `gemv_lm_head`, up to 4.6% on grouped prefill stages, 10–20% on the route table (measured, stages 1 and 5) | open; SHA-1321 will record the clock |
 | A single series sometimes reads high | any short row, now and then | up to 20% on one run's mean (measured, stage 5). Cause unknown | open |
 
 A larger rotation or one untimed rotation did not fix the first error (measured, stages 3 and 4).
@@ -141,7 +141,12 @@ now) (measured: probes:SHA-1341-bench-warmup/table.txt, rows `quant_fp4_rows` an
 - **`gemv_shared_down` is further behind:** 10.2 µs is about 165 GB/s, not 181, against b12x's 193.
 - **PR #33's `hc_mixer` pass against its 61.9 µs bar is not supported.** It read 60.9–61.9 µs, and the old timer read
   the BF16 mixer about 2% low, so its true time was probably above the bar (unverified: that kernel was not re-timed).
-  Today's one-row mixer takes 58.3 µs with BF16 weights and 55.1 µs with 12-bit down weights, and passes.
+  Today's one-row mixer takes 58.3 µs with BF16 weights and passes that bar.
+- **The default 12-bit `hc_mixer` misses its own budget, which it seemed to meet.** The budget is 1.15 × weight bytes /
+  245 GB/s, so it shrinks with the 12-bit bytes to 54.1 µs. The old timer reported 51.4–53.9 µs; the new one gives
+  55.0–55.2 µs over repeated series, about 2% over (measured, stage 5; the runs' `hc_mixer` rows print the budget). The
+  kernel stays the default on its measured step gain (SHA-916), and its PDL-chained time, how decode launches it, is
+  45.9 µs (measured: probes:runs/2026-12-26-SHA-1341-final-r1-flash).
 - **These stand, because both sides used the same timer and the gap was larger than the error, or because the step
   time decided:** the one-row HC down (PR #90), F9 (PR #39), the MXFP8 f64 fallback (PR #31), the 12-bit HC down and
   `lm_head` (SHA-916), the router's threshold top-k (SHA-942) and the SHA-995 prefetch, which used PDL rows.
@@ -151,8 +156,14 @@ now) (measured: probes:SHA-1341-bench-warmup/table.txt, rows `quant_fp4_rows` an
   err by similar amounts, so most ratios move by under 2 points, inside the run-to-run spread the
   [gemv-m2-5.md](playbooks/gemv-m2-5.md) table already states.
 - **Prefill variants within about 3% of each other** (the BM tie at 4,096 tokens in
-  [prefill-gemm.md](playbooks/prefill-gemm.md)) stay ties until SHA-1321 fixes the clock. SHA-1314's 17% gain is far
+  [prefill-gemm.md](playbooks/prefill-gemm.md)) stay ties: the clock at the start of a row is not controlled yet. SHA-1314's 17% gain is far
   outside it.
+
+## A plain run of the committed timer
+
+One undisturbed `verify --bench` run per config passes every check (measured: probes:runs/2026-12-26-SHA-1341-final-r1-*,
+in `-flash`, `-llama`, `-qwen30` and `-inkling`). Each row is a single series there, so it can miss the ranges above:
+`gemv_shared_down` read 10.2 µs, but `gemv_shared_gate_up` 18.6 against 17.2–17.4.
 
 ## Open questions
 

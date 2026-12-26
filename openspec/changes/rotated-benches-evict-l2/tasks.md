@@ -7,7 +7,7 @@
 ## 2. Verification
 
 - [x] 2.1 GB10: in paired trials over four configs, setup writes no longer move any rotated row, and the old timer still shows its error.
-- [ ] 2.2 GB10: `verify --bench` at the committed tree passes on the Flash Next, Llama 3.1 8B, Qwen3-30B-A3B and Inkling 2 Mini configs.
+- [x] 2.2 GB10: `verify --bench` at the committed tree passes on the Flash Next, Llama 3.1 8B, Qwen3-30B-A3B and Inkling 2 Mini configs.
 
 ## 3. Knowledge pack
 

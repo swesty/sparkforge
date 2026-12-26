@@ -83,7 +83,8 @@ with probes:SHA-916-decode-byte-budget/budget-sha915-4096.md). Percentages are o
 **Stale since SHA-1341 (2026-12-25):** the plain (not PDL-chained) times on this page read up to 6% too fast. New times: with
 BF16 down weights, `gemv_hc_down_inject` 31.2 µs, `gemv_hc_down_final` 30.6 and `hc_mixer` 58.3; with the default 12-bit
 rows 33.2, 26.6 and 55.1; `gemv_hc_up` 29.5. The stream-split mixer's 60.8–62.3 µs was probably above its 61.9 µs bar
-in most sessions (unverified, not re-timed); today's mixer is under it. PDL-chained times are unaffected. Every row:
+in most sessions (unverified, not re-timed); today's BF16 mixer is under it. The 12-bit mixer has a smaller budget,
+54.1 µs for its fewer bytes, and at 55.1 µs misses it by about 2%. PDL-chained times are unaffected. Every row:
 [../bench-timing.md](../bench-timing.md).
 
 | kernel | isolated | in graph | ms per step over the 262.6 floor | How known |
