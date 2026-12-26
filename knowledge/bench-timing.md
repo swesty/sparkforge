@@ -120,6 +120,9 @@ place of an older isolated time; when comparing two builds, still time both in o
 
 **Flash Next MoE prefill stages**
 
+The routed rows are the kernels before SHA-1323, which made them faster: its layer reads 6.22, 7.91 and 17.24 ms at
+2,048, 4,096 and 16,384 tokens on the same bench (measured: medians of 3 runs, probes:runs/2026-12-26-SHA-1323-merged-r1 to -r3).
+
 Mostly long rows, whose remaining error is the slow start after an idle gap. All routed rows replay recorded routes.
 "Layer 47" is the bench of the grouped kernels alone; its 16,384 tokens are 14,568 recorded ones plus 1,816 repeats.
 "Layer 0" is from the layer bench, which times all 48 layers; only layer 0 was repeated in the paired trials. Old errors

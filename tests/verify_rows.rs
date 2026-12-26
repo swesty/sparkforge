@@ -46,15 +46,15 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 /// (`0aec3f1`, `sparkforge plan <config> --json --ctx 4096 --bf16-storage checkpoint` and
 /// `sparkforge emit <config> --ctx 4096 --bf16-storage checkpoint`), plus the MoE-layer prefill plan
 /// merged after it (SHA-777: Flash Next's `moe_layer_prefill` and its layer kernels, Inkling's note
-/// that it gets none; the other two are unchanged): the first 16 hex digits of plan.json's SHA-256
-/// and the cache key.
+/// that it gets none; the other two are unchanged) and SHA-1323's change to the grouped
+/// prefill GEMMs of both: the first 16 hex digits of plan.json's SHA-256 and the cache key.
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
     for (config, key, plan_digest) in [
-        ("configs/inkling-2-mini.json", "4fe005256e36f0bc", "7fcc65e32de7cc71"),
+        ("configs/inkling-2-mini.json", "70143d967806720d", "264fdc34e976b4a0"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "effcc313be0a05c0", "eb36d58ed25e6e9c"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "686cdc56896d5e6b", "dca64f0a5202336c"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();

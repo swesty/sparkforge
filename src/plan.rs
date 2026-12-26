@@ -569,14 +569,20 @@ pub fn moe_prefill_stage_bytes(bm: u32) -> u32 {
     bm * MOE_PREFILL_A_ROW + bm * (bk / 16) + (bk / 16) * (bn / 64) * MOE_PREFILL_TILE_SMEM + (bk / 16) * bn
 }
 
-/// f32 columns of one row of the `gate_up` epilogue's staging buffer: the tile's 64 gate and 64 up
-/// columns plus 4 of pad, so rows start in different banks.
-pub const MOE_PREFILL_EPI_ROW: u32 = MOE_PREFILL_BN + 4;
+/// Blocks of a grouped prefill GEMM that share an SM: the plan's shared memory and the compiled
+/// kernels' registers (`__launch_bounds__`) are both held to it, so one block's staging and
+/// epilogue overlap the other's tensor-core work.
+pub const MOE_PREFILL_BLOCKS_PER_SM: u32 = 2;
+
+/// f32 columns of one row of the `gate_up` epilogue's staging buffer: the tile's 64 columns, which
+/// the gate warps write and the up warps overwrite with SiLU(gate) x up, plus 4 of pad, so rows
+/// start in different banks.
+pub const MOE_PREFILL_EPI_ROW: u32 = MOE_PREFILL_BN / 2 + 4;
 
 /// Shared memory of a grouped prefill GEMM with `stages` stages at `bm` rows: the stages (for
 /// `gate_up`, at least the epilogue's staging buffer, which reuses them once the K loop is done),
 /// then the tile's row tokens and routing weights (8 bytes per row). The `gate_up` epilogue stages
-/// gate and up in shared memory because a 16-column quantization block of the intermediate spans
+/// its values in shared memory because a 16-column quantization block of the intermediate spans
 /// two warps' fragments (columns 0-7 and 8-15), and gate and up columns sit in different warps.
 pub fn moe_prefill_smem(bm: u32, stages: u32, gate_up: bool) -> u32 {
     let pipe = stages * moe_prefill_stage_bytes(bm);
@@ -587,7 +593,7 @@ pub fn moe_prefill_smem(bm: u32, stages: u32, gate_up: bool) -> u32 {
 /// The grouped W4A4 prefill plan for `tokens`-token chunks, or None with a note in `notes` saying
 /// why: routed experts that are weight-only NVFP4 (no activation scale), a hidden or expert width
 /// that is not whole 128-wide tiles, a target without the `a` architecture (block-scaled `mma`), or
-/// a target whose blocks cannot hold two stages. Models whose routed experts are not NVFP4 get
+/// a target whose blocks cannot hold two stages with two blocks on an SM. Models whose routed experts are not NVFP4 get
 /// neither a plan nor a note.
 pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, notes: &mut Vec<String>) -> Option<MoePrefillPlan> {
     let e = m.moe.as_ref()?;
@@ -614,11 +620,11 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
     // T k / E >= 256 rows per expert on average, compared without dividing.
     let (ex, tk) = (u64::from(e.num_experts), u64::from(tokens) * u64::from(e.experts_per_tok));
     let bm = if tk >= MOE_PREFILL_BM128_ROWS * ex { 128 } else { 64 };
-    let limit = t.smem_per_block_optin;
+    let limit = smem_for_blocks_per_sm(MOE_PREFILL_BLOCKS_PER_SM, t);
     // The most stages of 2, 3 and 4 that fit, and no more than the K loop has blocks.
     let stages = |kdim: u32, gate_up: bool| (2..=4u32).rev().filter(|&s| s <= (kdim / MOE_PREFILL_BK).max(2)).find(|&s| moe_prefill_smem(bm, s, gate_up) <= limit);
     let (Some(gu), Some(dn)) = (stages(m.hidden, true), stages(e.expert_intermediate, false)) else {
-        notes.push(format!("the grouped W4A4 prefill GEMMs need {} B of shared memory per block for 2 stages at BM = {bm} (gemm_moe_gate_up_fp4 with its epilogue), above the {limit} B per-block limit; they are not planned",
+        notes.push(format!("the grouped W4A4 prefill GEMMs need {} B of shared memory per block for 2 stages at BM = {bm} (gemm_moe_gate_up_fp4 with its epilogue), above the {limit} B a block may take with {MOE_PREFILL_BLOCKS_PER_SM} on an SM; they are not planned",
             moe_prefill_smem(bm, 2, true)));
         return None;
     };
@@ -1051,6 +1057,12 @@ pub fn ctas_per_sm(threads: u32, regs: u32, smem: u32, t: &Target) -> u32 {
     let by_regs = t.regs_per_sm / (threads * regs.max(1).div_ceil(8) * 8);
     let by_smem = t.smem_per_sm / (smem + SMEM_RESERVED_PER_BLOCK);
     by_regs.min(by_smem).min(t.max_threads_per_sm / threads)
+}
+
+/// Most dynamic shared memory a block may ask for so that `blocks` of them fit on one SM of `t` at
+/// once: `ctas_per_sm`'s shared-memory rule solved for the block, and never over the block's own limit.
+pub fn smem_for_blocks_per_sm(blocks: u32, t: &Target) -> u32 {
+    (t.smem_per_sm / blocks).saturating_sub(SMEM_RESERVED_PER_BLOCK).min(t.smem_per_block_optin)
 }
 
 /// Registers a thread of the 12-bit M = 1 decode GEMV takes (nvcc 13.0 ptxas, sm_121a).
