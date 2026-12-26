@@ -23,6 +23,10 @@
 - **WHEN** a token's f64 logits are 1 and 1 + 2^-23 with bounds of 2^-24, and the device selects expert 0 of experts 0 and 1
 - **THEN** the selection fails as unreachable, because expert 0's f32 logit is at most 1 and expert 1's at least 1 + 2^-23
 
+#### Scenario: An interval end that rounds onto an f32 value
+- **WHEN** a token's f64 logits are 0.75 and 1 with bounds of 0.25 - 2^-55 and 0, and the device selects expert 0
+- **THEN** the selection fails as unreachable, though 0.75 + (0.25 - 2^-55) rounds to 1 in f64; with a bound of exactly 0.25 it passes
+
 ### Requirement: The MoE prefill bench covers every replayed layer
 
 With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: router GEMM, top-k, route table, shared expert, quantizer, `gate_up` and `down`. Weights are read from DRAM. It SHALL print:
@@ -57,8 +61,12 @@ With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: ro
 
 ### Requirement: The MoE prefill bench times the routes the table check read
 
-The bench SHALL time the routes the table check read, from that one read, and SHALL NOT read the route files again. A bench that times no layer SHALL fail rather than print sums.
+The bench SHALL time the routes the table check read, from that one read, and SHALL NOT read the route files again. Only a route file that does not exist SHALL count as an absent layer; any other failure to look one up SHALL fail the check, naming the file. A bench that times no layer SHALL fail rather than print sums.
 
 #### Scenario: Route files replaced after the table check
 - **WHEN** a route file is replaced with other valid routes after the replayed tables are checked
 - **THEN** the bench times the routes the table check read, not the replacement
+
+#### Scenario: Route file lookup fails
+- **WHEN** looking up one layer's route file fails with an error other than not found, while another layer's file is readable
+- **THEN** the check fails naming that file, instead of running on the readable layer alone

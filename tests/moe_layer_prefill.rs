@@ -462,6 +462,17 @@ fn interval_ends_are_compared_at_the_f32_logits_they_hold() {
     // An interval that holds no f32 is refused: 1 + 2^-24 with a zero bound.
     let e = format!("{:#}", ids_match_f64(&[1], &[1.0 + h, 0.0], &[0.0, 2.0]).unwrap_err());
     assert!(e.contains("no f32 logit lies within expert 0's bound"), "{e}");
+    // fp:1d43ee683c60: 0.75 + (0.25 - 2^-55) rounds to 1.0 in f64, but the exact end is below 1,
+    // so expert 0 reaches only 1 - 2^-24 and cannot tie expert 1 at 1. With a bound of exactly
+    // 0.25 it reaches 1.0, a tie expert 0 wins.
+    let e = format!("{:#}", ids_match_f64(&[0], &[0.75, 1.0], &[0.25f64.next_down(), 0.0]).unwrap_err());
+    assert!(e.starts_with("expert 0 is selected over expert 1, which its bound cannot reach: "), "{e}");
+    assert!(ids_match_f64(&[0], &[0.75, 1.0], &[0.25, 0.0]).unwrap());
+    // The same for a lower end: 1.25 - (0.25 - 2^-55) rounds to 1.0, but the exact end is above 1,
+    // so expert 1 cannot go below 1 + 2^-23 and expert 0 at 1.0 cannot reach it.
+    let e = format!("{:#}", ids_match_f64(&[0], &[1.0, 1.25], &[0.0, 0.25f64.next_down()]).unwrap_err());
+    assert!(e.starts_with("expert 0 is selected over expert 1, which its bound cannot reach: "), "{e}");
+    assert!(ids_match_f64(&[0], &[1.0, 1.25], &[0.0, 0.25]).unwrap());
     // Ends beyond f32::MAX clamp to it: both experts can reach f32::MAX, a tie expert 0 wins.
     let big = f64::from(f32::MAX);
     assert!(ids_match_f64(&[0], &[big, big * 1.5], &[big, big]).unwrap());
@@ -498,9 +509,28 @@ fn route_files_lists_only_the_present_layers_in_order() {
         std::fs::write(d.join(format!("l{l:02}.bin")), b"x").unwrap();
     }
     std::fs::create_dir_all(d.join("l03.bin")).unwrap(); // a directory is not a route file
-    let got: Vec<u32> = route_files(&d, 48).into_iter().map(|(l, _)| l).collect();
+    let got: Vec<u32> = route_files(&d, 48).unwrap().into_iter().map(|(l, _)| l).collect();
     assert_eq!(got, [0, 7, 47]);
-    assert_eq!(route_files(&d, 8).len(), 2);
+    assert_eq!(route_files(&d, 8).unwrap().len(), 2);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_route_file_lookup_that_fails_is_not_an_absent_layer() {
+    // fp:e5c8204401aa: l05.bin is a symlink to itself, so looking it up fails (too many links)
+    // rather than finding nothing; it must not leave l00.bin to pass as the whole directory.
+    let d = common::dir("route-lookup");
+    std::fs::write(d.join("l00.bin"), b"x").unwrap();
+    std::os::unix::fs::symlink("l05.bin", d.join("l05.bin")).unwrap();
+    let e = format!("{:#}", route_files(&d, 48).unwrap_err());
+    assert!(e.starts_with(&format!("looking up route file {}", d.join("l05.bin").display())), "{e}");
+    let e = format!("{:#}", read_route_dir(&d, 48, 8, 2).unwrap_err());
+    assert!(e.contains("l05.bin"), "{e}");
+    // A symlink to nothing is an absent layer, as a missing file is.
+    std::fs::remove_file(d.join("l05.bin")).unwrap();
+    std::os::unix::fs::symlink("nowhere.bin", d.join("l05.bin")).unwrap();
+    assert_eq!(route_files(&d, 48).unwrap().len(), 1);
     std::fs::remove_dir_all(&d).unwrap();
 }
 

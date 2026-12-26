@@ -719,9 +719,21 @@ pub fn shared_rotation(h: u64, si: u64, l2_bytes: u64) -> [usize; 3] {
 }
 
 /// The route files present in `dir` for a model of `layers` layers (`l<LL>.bin`, design.md D8 of
-/// SHA-759), in layer order.
-pub fn route_files(dir: &std::path::Path, layers: u32) -> Vec<(u32, std::path::PathBuf)> {
-    (0..layers).map(|l| (l, dir.join(format!("l{l:02}.bin")))).filter(|(_, p)| p.is_file()).collect()
+/// SHA-759), in layer order. A layer whose path does not exist, or is not a file, is absent; any
+/// other error looking it up fails naming the path, so a lookup that fails cannot pass for an
+/// absent layer (codex-review fp:e5c8204401aa).
+pub fn route_files(dir: &std::path::Path, layers: u32) -> Result<Vec<(u32, std::path::PathBuf)>> {
+    let mut files = vec![];
+    for l in 0..layers {
+        let p = dir.join(format!("l{l:02}.bin"));
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_file() => files.push((l, p)),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("looking up route file {}", p.display()))),
+        }
+    }
+    Ok(files)
 }
 
 /// Reads every present route file of [`route_files`] once, each checked to route `k` experts per
@@ -729,7 +741,7 @@ pub fn route_files(dir: &std::path::Path, layers: u32) -> Vec<(u32, std::path::P
 /// table check read, whatever happens to the files afterwards (codex-review fp:7a8c23bab7ea,
 /// fp:16557e21750a). Fails when no file is present.
 pub fn read_route_dir(dir: &std::path::Path, layers: u32, experts: u32, k: u32) -> Result<Vec<(u32, LayerRoutes)>> {
-    let files = route_files(dir, layers);
+    let files = route_files(dir, layers)?;
     ensure!(!files.is_empty(), "{}: no route files l00.bin..l{:02}.bin", dir.display(), layers.saturating_sub(1));
     files.into_iter().map(|(layer, path)| {
         let routes = read_routes(&path, experts)?;
@@ -994,7 +1006,8 @@ pub fn ids_match_f64(ids: &[u32], l64: &[f64], bound: &[f64]) -> Result<bool> {
     if let Some(e) = (0..l64.len()).find(|&e| !(hi64(e).is_finite() && lo64(e).is_finite())) {
         bail!("the ids {ids:?} differ from the f64 routing, and expert {e}'s interval is not finite: f64 logit {:.6e}, bound {:.3e}", l64[e], bound[e]);
     }
-    let (hi, lo) = (|e: usize| f32_at_or_below(hi64(e)), |e: usize| f32_at_or_above(lo64(e)));
+    // The f64 sums are rounded; the ends come from the exact sums (codex-review fp:1d43ee683c60).
+    let (hi, lo) = (|e: usize| f32_at_or_below(l64[e], bound[e]), |e: usize| f32_at_or_above(l64[e], -bound[e]));
     // A nonempty interval of finite ends has finite f32 ends: hi <= f32::MAX, lo >= -f32::MAX, lo <= hi.
     if let Some(e) = (0..l64.len()).find(|&e| lo(e) > hi(e)) {
         bail!("the ids {ids:?} differ from the f64 routing, and no f32 logit lies within expert {e}'s bound: f64 logit {:.9e}, bound {:.3e}", l64[e], bound[e]);
@@ -1011,16 +1024,30 @@ pub fn ids_match_f64(ids: &[u32], l64: &[f64], bound: &[f64]) -> Result<bool> {
     Ok(true)
 }
 
-/// The largest f32 at or below `x` (-inf below -f32::MAX).
-fn f32_at_or_below(x: f64) -> f32 {
-    let r = x as f32;
-    if f64::from(r) > x { r.next_down() } else { r }
+/// `a + b` rounded to f64, and the rounding error: `s + e` is exactly `a + b` (Knuth's TwoSum, for
+/// a finite `s`).
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let bb = s - a;
+    (s, (a - (s - bb)) + (b - bb))
 }
 
-/// The smallest f32 at or above `x` (+inf above f32::MAX).
-fn f32_at_or_above(x: f64) -> f32 {
-    let r = x as f32;
-    if f64::from(r) < x { r.next_up() } else { r }
+/// The largest f32 at or below the exact `a + b` (-inf below -f32::MAX), for a finite f64 sum. The
+/// error is under half an f64 step of the sum, far under an f32 step, so it matters only when the
+/// rounded sum is itself an f32: an exact sum just below it takes the f32 below.
+fn f32_at_or_below(a: f64, b: f64) -> f32 {
+    let (s, e) = two_sum(a, b);
+    let r = s as f32;
+    let r = if f64::from(r) > s { r.next_down() } else { r };
+    if f64::from(r) == s && e < 0.0 { r.next_down() } else { r }
+}
+
+/// The smallest f32 at or above the exact `a + b` (+inf above f32::MAX), for a finite f64 sum.
+fn f32_at_or_above(a: f64, b: f64) -> f32 {
+    let (s, e) = two_sum(a, b);
+    let r = s as f32;
+    let r = if f64::from(r) < s { r.next_up() } else { r };
+    if f64::from(r) == s && e > 0.0 { r.next_up() } else { r }
 }
 
 /// The grouped grid's M-tile bound for `tokens` tokens (kernel-planning "The grouped grid is

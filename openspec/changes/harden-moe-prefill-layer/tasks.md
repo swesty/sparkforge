@@ -26,3 +26,10 @@
 - [x] 4.3 The closed-gate scenario holds for a finite shared output (fp:1c0fbcce5392).
 - [x] 4.4 Host: signed zeros in both id orders, ends between two f32 values, an interval with no f32, ends past f32::MAX; a route file replaced after the read.
 - [x] 4.5 `cargo test`, `openspec validate --strict` and the GB10 checks of 3.2 pass again.
+
+## 5. Review cycle 2 (PR #171)
+
+- [x] 5.1 The f32 interval ends come from the exact sums l64 ± bound, using TwoSum's rounding error (fp:1d43ee683c60).
+- [x] 5.2 `route_files` fails on a lookup error other than not found, naming the path (fp:e5c8204401aa).
+- [x] 5.3 Host: an upper and a lower end whose f64 sum rounds onto an f32 value, each against the exact bound; a self-referencing symlink beside a readable layer fails, a dangling one is absent.
+- [x] 5.4 `cargo test`, `openspec validate --strict` and the GB10 checks of 3.2 pass again.
