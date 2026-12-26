@@ -287,6 +287,10 @@ pub struct GroupedLayer<'a, B> {
     bufs: [&'a B; 6],
     bound: [Bound; 6],
     input_scale: f32,
+    /// Whether the scales were read from `bufs` themselves ([`GroupedLayer::read_back`]), not from
+    /// a caller's `read` (codex-review fp:bf4562fcc5bc). Device launches take only such a layer.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    own_reads: bool,
 }
 
 impl<'a, B> GroupedLayer<'a, B> {
@@ -320,7 +324,7 @@ impl<'a, B> GroupedLayer<'a, B> {
         }
         let is = f32s(read(bufs[5]).with_context(|| format!("{name}: reading input_scale"))?);
         let input_scale = layer_input_scale(&is).with_context(|| name.to_string())?;
-        Ok(Self { name: name.to_string(), dims: (p.experts, p.hidden, p.inter), bufs, bound, input_scale })
+        Ok(Self { name: name.to_string(), dims: (p.experts, p.hidden, p.inter), bufs, bound, input_scale, own_reads: false })
     }
 
     /// Fails unless `actual`, each buffer's bytes and address read from the buffer itself in
@@ -673,12 +677,14 @@ pub struct BenchSums {
 }
 
 impl BenchSums {
-    pub fn new(layers: &[LayerTimes], once: &OnceTimes, of: u32) -> Self {
+    /// Fails on no layers: a sum over nothing would read 0 ms (codex-review fp:7a8c23bab7ea).
+    pub fn new(layers: &[LayerTimes], once: &OnceTimes, of: u32) -> Result<Self> {
+        ensure!(!layers.is_empty(), "the bench timed no layer, so it has no sums");
         let n = layers.len() as f64;
         let routed_ms = layers.iter().map(|l| l.routed_us).sum::<f64>() / 1e3;
         let routing_ms = layers.iter().map(|l| l.table_us).sum::<f64>() / 1e3;
         let (router_ms, shared_ms) = (n * (once.router_us + once.topk_us) / 1e3, n * once.shared_us / 1e3);
-        Self { layers: layers.len(), of, routed_ms, router_ms, routing_ms, shared_ms, total_ms: routed_ms + router_ms + routing_ms + shared_ms }
+        Ok(Self { layers: layers.len(), of, routed_ms, router_ms, routing_ms, shared_ms, total_ms: routed_ms + router_ms + routing_ms + shared_ms })
     }
 
     /// The summary the bench prints: "MoE ms per 16K prefill" with each sum, how many layers they
@@ -773,7 +779,8 @@ pub struct InterStage {
     /// Blocks whose stored scale is larger than any the prefill's quantizer could have picked
     /// within [`INTER_STEPS`] of decode's activation ([`scale_fits`]), or whose largest code is
     /// smaller than the quantizer gives its block's largest value under that scale
-    /// ([`min_top_code`]); any fails the stage.
+    /// ([`min_top_code`]), or whose scale byte is 0 with a nonzero magnitude code: the quantizer
+    /// writes byte 0 only with zero codes (codex-review fp:c1a8b5550875). Any fails the stage.
     pub bad_scales: usize,
 }
 
@@ -833,7 +840,7 @@ pub fn inter_stage(stored: &[u8], act: &[u16], input_scale: f32) -> Result<Inter
     let bad_scales = d.as_chunks::<16>().0.iter().zip(&scales).zip(codes.as_chunks::<8>().0)
         .filter(|((blk, &b), cb)| {
             let top = cb.iter().map(|&c| (c & 7).max((c >> 4) & 7)).max().unwrap_or(0);
-            !scale_fits(b, blk.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs())), input_scale) || top < min_top_code(b)
+            !scale_fits(b, blk.iter().fold(0f64, |m, &v| m.max(f64::from(v).abs())), input_scale) || top < min_top_code(b) || (b == 0 && top != 0)
         }).count();
     for j in 0..n {
         let p = crate::fp4::dequant(&codes, &scales, n, 0, j) * is;
@@ -948,10 +955,13 @@ pub fn atomic_steps(seed: &[u16], ordered: &[u16], atomic: &[u16], rows: &[&[f32
 /// logits `l64`, where `bound[e]` bounds expert e's f32 logit error (gpu-verification "The prefill
 /// router and top-k are checked against f64"). Returns whether the selections differ, which is
 /// allowed only when some logits within each expert's own bound make `ids` the top k: a cutoff tie.
-/// That holds exactly when no selected expert's upper end l64 + bound lies below an unselected
-/// expert's lower end l64 - bound (codex-review fp:e265bbc450aa: measuring each changed expert from
-/// the cutoff with the cutoff's bound excused selections the intervals rule out). Fails naming the
-/// selected expert with the lowest upper end and the unselected one with the highest lower end.
+/// Logits at each selected expert's upper end l64 + bound and each unselected one's lower end
+/// l64 - bound are the most favourable, so that holds exactly when every selected s ranks above
+/// every unselected o there: hi(s) > lo(o), or hi(s) = lo(o) with s < o, since the device gives an
+/// exact tie to the lower id (codex-review fp:e265bbc450aa, fp:16a90adc4436). The pair to check is
+/// the selected expert with the lowest upper end (the highest id among equals) and the unselected
+/// one with the highest lower end (the lowest id among equals). Every end must be finite, -0 equal
+/// to +0. Fails naming that pair.
 pub fn ids_match_f64(ids: &[u32], l64: &[f64], bound: &[f64]) -> Result<bool> {
     let k = ids.len();
     ensure!(k > 0 && k <= l64.len() && bound.len() == l64.len(), "{k} ids for {} logits and {} bounds", l64.len(), bound.len());
@@ -964,12 +974,17 @@ pub fn ids_match_f64(ids: &[u32], l64: &[f64], bound: &[f64]) -> Result<bool> {
         return Ok(false);
     }
     let (hi, lo) = (|e: usize| l64[e] + bound[e], |e: usize| l64[e] - bound[e]);
-    let low = *got.iter().min_by(|&&a, &&b| hi(a).total_cmp(&hi(b))).expect("k > 0");
-    let high = (0..l64.len()).filter(|e| !got.contains(e)).max_by(|&a, &b| lo(a).total_cmp(&lo(b)));
+    if let Some(e) = (0..l64.len()).find(|&e| !(hi(e).is_finite() && lo(e).is_finite())) {
+        bail!("the ids {ids:?} differ from the f64 routing, and expert {e}'s interval is not finite: f64 logit {:.6e}, bound {:.3e}", l64[e], bound[e]);
+    }
+    // Finite ends compare with partial_cmp, which holds -0 equal to +0.
+    let by = |a: f64, b: f64| a.partial_cmp(&b).expect("finite");
+    let low = *got.iter().min_by(|&&a, &&b| by(hi(a), hi(b)).then(b.cmp(&a))).expect("k > 0");
+    let high = (0..l64.len()).filter(|e| !got.contains(e)).min_by(|&a, &b| by(lo(b), lo(a)).then(a.cmp(&b)));
     if let Some(o) = high {
-        ensure!(hi(low) >= lo(o) && hi(low).is_finite() && lo(o).is_finite(),
-            "expert {low} is selected over expert {o}, which its bound cannot reach: f64 logits {:.6e} + {:.3e} and {:.6e} - {:.3e}",
-            l64[low], bound[low], l64[o], bound[o]);
+        ensure!(hi(low) > lo(o) || (hi(low) == lo(o) && low < o),
+            "expert {low} is selected over expert {o}, which its bound cannot reach{}: f64 logits {:.6e} + {:.3e} and {:.6e} - {:.3e}",
+            if hi(low) == lo(o) { " (an exact tie goes to the lower id)" } else { "" }, l64[low], bound[low], l64[o], bound[o]);
     }
     Ok(true)
 }
@@ -1181,14 +1196,21 @@ mod device {
         /// and `input_scale` to the host once (about 160 MB for a Flash Next layer) and checks them.
         pub fn read_back(stream: &Arc<CudaStream>, p: &MoePrefillPlan, name: &str, w: &LayerExperts<'a>) -> Result<Self> {
             let bufs = [w.gate_up_weight, w.gate_up_scale, w.down_weight, w.down_scale, w.weight_scale_2, w.input_scale];
-            let l = Self::check(p, name, bufs, |b| (b.num_bytes(), b.device_ptr(stream).0), |b| Ok(stream.memcpy_dtov(b)?))?;
+            let mut l = Self::check(p, name, bufs, |b| (b.num_bytes(), b.device_ptr(stream).0), |b| Ok(stream.memcpy_dtov(b)?))?;
             stream.synchronize()?;
+            l.own_reads = true;
             Ok(l)
         }
 
-        /// [`GroupedLayer::check_measured`] against the six device buffers' own sizes and addresses.
+        /// Fails unless [`GroupedLayer::check_measured`] passes against the six device buffers' own
+        /// sizes and addresses, and the layer came from [`GroupedLayer::read_back`], whose scale
+        /// checks read those buffers themselves (codex-review fp:bf4562fcc5bc: [`GroupedLayer::check`]
+        /// takes the caller's reads, so a layer checked with fabricated ones would launch on the
+        /// real scales).
         pub fn check_allocations(&self, s: &CudaStream) -> Result<()> {
-            self.check_measured(self.bufs.map(|b| (b.num_bytes(), b.device_ptr(s).0)))
+            self.check_measured(self.bufs.map(|b| (b.num_bytes(), b.device_ptr(s).0)))?;
+            anyhow::ensure!(self.own_reads, "{}: the layer's scales were not read from its own buffers; a device launch takes only a layer from read_back", self.name);
+            Ok(())
         }
     }
 
@@ -1277,11 +1299,14 @@ mod device {
             Ok(())
         }
 
-        /// Fills the table with values a rebuild always overwrites and no check accepts: every row
-        /// names token 0 with a NaN weight, every slot row 0, and no M-tile. The shape is kept, so a
-        /// layer call that skipped its rebuild runs on these and fails its checks instead of reusing
-        /// an earlier call's table (codex-review fp:5e8f0719fcea). Every index stays in range.
-        pub fn invalidate(&mut self, s: &Arc<CudaStream>) -> Result<()> {
+        /// Poisons the table for verification (codex-review fp:5e8f0719fcea): marks it unbuilt first,
+        /// as a failed [`DeviceRoutes::rebuild`] leaves it, so neither [`DeviceRoutes::download`] nor
+        /// a grouped launch accepts it until a rebuild succeeds (codex-review fp:3134d3edbb6d). Then
+        /// fills it with values a rebuild always overwrites: every row names token 0 with a NaN
+        /// weight, every slot row 0, and no M-tile, so every index stays in range. The k, BM and
+        /// expert count are kept, so the table can still be rebuilt.
+        pub(crate) fn invalidate(&mut self, s: &Arc<CudaStream>) -> Result<()> {
+            self.shape.tokens = 0;
             s.memset_zeros(&mut self.row_token)?;
             s.memset_zeros(&mut self.slot_row)?;
             s.memset_zeros(&mut self.tiles)?;
@@ -1292,8 +1317,10 @@ mod device {
         }
 
         /// The table as the host reads it: its rows, slot rows and the M-tiles up to the tile count.
+        /// Fails on a table that is not built: poisoned, or after a failed rebuild.
         pub fn download(&self, s: &Arc<CudaStream>) -> Result<RouteTable> {
             let RouteShape { tokens, k, bm, experts } = self.shape;
+            anyhow::ensure!(tokens > 0, "the route table is not built: it was poisoned or its last rebuild failed");
             let rows = tokens as usize * k as usize;
             let count = s.memcpy_dtov(&self.tile_count)?[0] as usize;
             let words = s.memcpy_dtov(&self.tiles)?;
@@ -1942,4 +1969,61 @@ pub fn intermediate_excess_counted(stored: &[u8], inter: usize, input_scale: f32
         if v.is_finite() && d.is_finite() { d } else { f64::INFINITY }
     }).fold(0.0, f64::max);
     (worst, saturated)
+}
+
+/// GB10 tests of crate-only device calls (`DeviceRoutes::invalidate` is the verify helper's alone).
+/// Run on spark-5: `cargo test --release --features cuda --lib moe_prefill::gpu_tests`.
+#[cfg(all(test, feature = "cuda"))]
+mod gpu_tests {
+    use super::*;
+    use crate::{codegen, config::ModelSpec, plan, runtime::Engine, target::GB10};
+    use cudarc::driver::CudaSlice;
+
+    // ---- codex-review fp:3134d3edbb6d: a poisoned table is unusable until a rebuild ----
+
+    #[test]
+    fn a_poisoned_route_table_is_refused_until_a_rebuild_succeeds() {
+        let spec = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
+        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 4096, verify_rows: vec![] });
+        let e = Engine::load(&codegen::generate(&p), "/usr/local/cuda/include").expect("Flash Next's kernels compile and load");
+        let (l, g) = (p.moe_layer_prefill.unwrap(), p.moe_prefill.unwrap());
+        let s = e.stream();
+        let (tokens, k, ex, h) = (4096u32, l.topk as usize, l.experts as usize, l.hidden as usize);
+        // Token t routes to experts t k + j (mod E), j < k: distinct within a token.
+        let ids: Vec<i32> = (0..tokens as usize * k).map(|i| (i % ex) as i32).collect();
+        let w = vec![0.1f32; ids.len()];
+        let host = RouteTable::build(&ids, &w, tokens, l.topk, l.experts, g.bm).unwrap();
+        let mut sc = MoePrefillScratch::new(s, &l, &g, false).unwrap();
+        let MoePrefillScratch { ids: d_ids, weights: d_w, counts, q, inter, .. } = &mut sc;
+        let c = CheckedIds::upload(s, &l, &ids, &w, tokens, d_ids, d_w).unwrap();
+        let mut routes = DeviceRoutes::build(&e, &l, &g, &c, counts).unwrap();
+        assert!(routes.download(s).unwrap().first_difference(&host).is_none());
+        // Neutral experts at the plan's sizes, read back so a launch would take them.
+        let n = needs(&g, 1, Combine::Atomic);
+        let bufs: Vec<CudaSlice<u8>> = LAYER_ARGS.iter().map(|arg| {
+            let bytes = n.iter().find(|n| n.arg == *arg).unwrap().bytes;
+            let v = if matches!(*arg, "weight_scale_2" | "input_scale") { 1f32.to_le_bytes().repeat(bytes / 4) } else { vec![0x78; bytes] };
+            s.memcpy_stod(&v).unwrap()
+        }).collect();
+        let lx = LayerExperts { gate_up_weight: &bufs[0], gate_up_scale: &bufs[1], down_weight: &bufs[2], down_scale: &bufs[3],
+                                weight_scale_2: &bufs[4], input_scale: &bufs[5] };
+        let layer = GroupedLayer::read_back(s, &g, "layer", &lx).unwrap();
+        let x = s.alloc_zeros::<u16>(tokens as usize * h).unwrap();
+        let mut acc = s.alloc_zeros::<u16>(tokens as usize * h).unwrap();
+        let mut bind = |r: &DeviceRoutes| -> Result<()> {
+            let mut a = Activations { x: &x, q: &mut *q, inter: &mut *inter, acc: &mut acc, down_rows: None };
+            Grouped::bind(&e, &g, &layer, tokens, r, &mut a, Combine::Atomic).map(|_| ())
+        };
+        bind(&routes).unwrap();
+
+        routes.invalidate(s).unwrap();
+        let err = format!("{:#}", routes.download(s).unwrap_err());
+        assert!(err.contains("the route table is not built"), "{err}");
+        let err = format!("{:#}", bind(&routes).unwrap_err());
+        assert!(err.contains("the route table was built for 0 tokens"), "{err}");
+
+        routes.rebuild(&e, &l, &g, &c, counts).unwrap();
+        assert!(routes.download(s).unwrap().first_difference(&host).is_none());
+        bind(&routes).unwrap();
+    }
 }

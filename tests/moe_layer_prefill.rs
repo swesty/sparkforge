@@ -421,6 +421,30 @@ fn a_selection_the_per_expert_bounds_rule_out_is_not_a_tie() {
 }
 
 #[test]
+fn touching_interval_ends_follow_the_lower_id_tie_rule() {
+    // fp:16a90adc4436: equal logits with zero bounds are an exact tie, which expert 0 wins.
+    let e = format!("{:#}", ids_match_f64(&[1], &[0.0, 0.0], &[0.0, 0.0]).unwrap_err());
+    assert!(e.starts_with("expert 1 is selected over expert 0, which its bound cannot reach (an exact tie goes to the lower id)"), "{e}");
+    // The f64 routing picks expert 1 for logits [0, 1]; selecting 0 is reachable only through
+    // the touching ends 0 + 0.5 and 1 - 0.5, where expert 0 wins: a tie, not a mismatch.
+    assert!(ids_match_f64(&[0], &[0.0, 1.0], &[0.5, 0.5]).unwrap());
+    // The same touching ends with the ids the other way round: expert 1 cannot win the exact tie.
+    let e = format!("{:#}", ids_match_f64(&[1], &[1.0, 0.0], &[0.5, 0.5]).unwrap_err());
+    assert!(e.contains("(an exact tie goes to the lower id)"), "{e}");
+    // Several experts share each extreme end: the highest selected id and the lowest unselected
+    // id are compared. Selected {0, 3} against unselected {1, 2}, all at exactly 1.0: 3 loses to 1.
+    let e = format!("{:#}", ids_match_f64(&[0, 3], &[1.0; 4], &[0.0; 4]).unwrap_err());
+    assert!(e.starts_with("expert 3 is selected over expert 1"), "{e}");
+    // Selected {0, 1} is the f64 routing itself.
+    assert!(!ids_match_f64(&[0, 1], &[1.0; 4], &[0.0; 4]).unwrap());
+    // -0 and +0 are one value: expert 0 at -0 still wins the tie against expert 1 at +0.
+    assert!(ids_match_f64(&[0], &[-0.0, 0.0], &[0.0, 0.0]).unwrap());
+    // An infinite end is refused when the selections differ.
+    let e = format!("{:#}", ids_match_f64(&[0], &[0.0, 1.0], &[f64::INFINITY, 0.0]).unwrap_err());
+    assert!(e.contains("expert 0's interval is not finite"), "{e}");
+}
+
+#[test]
 fn first_difference_names_the_field_and_index() {
     let ids: Vec<i32> = (0..8 * 2).map(|i| i * 7 % 13).collect();
     let w: Vec<f32> = (0..16).map(|i| 0.1 * (1 + i % 3) as f32).collect();
@@ -470,7 +494,7 @@ const ONCE: OnceTimes = OnceTimes { router_us: 600.0, topk_us: 150.0, shared_us:
 #[test]
 fn the_48_layer_sums_charge_router_and_shared_once_per_layer() {
     let layers: Vec<LayerTimes> = (0..48).map(|l| times(l, 20.0 + f64::from(l) / 8.0, 0.25)).collect();
-    let s = BenchSums::new(&layers, &ONCE, 48);
+    let s = BenchSums::new(&layers, &ONCE, 48).unwrap();
     // routed: 48 x 20 + (0 + ... + 47) / 8 = 960 + 141 = 1101 ms.
     assert!((s.routed_ms - 1101.0).abs() < 1e-9, "{}", s.routed_ms);
     assert!((s.router_ms - 48.0 * 0.75).abs() < 1e-9 && (s.shared_ms - 48.0 * 1.25).abs() < 1e-9 && (s.routing_ms - 12.0).abs() < 1e-9);
@@ -481,8 +505,16 @@ routing 12.0 (route table), shared 60.0, total 1209.0"));
 }
 
 #[test]
+fn a_bench_that_timed_no_layer_has_no_sums() {
+    // fp:7a8c23bab7ea: route files gone between the table check and the bench left no layer, and
+    // the sums read 0 ms.
+    let e = format!("{:#}", BenchSums::new(&[], &ONCE, 48).unwrap_err());
+    assert_eq!(e, "the bench timed no layer, so it has no sums");
+}
+
+#[test]
 fn one_layer_says_the_sums_cover_1_of_48() {
-    let s = BenchSums::new(&[times(47, 21.5, 0.3)], &ONCE, 48);
+    let s = BenchSums::new(&[times(47, 21.5, 0.3)], &ONCE, 48).unwrap();
     assert_eq!((s.layers, s.of), (1, 48));
     assert!((s.total_ms - (21.5 + 0.75 + 0.3 + 1.25)).abs() < 1e-9);
     assert!(s.line(16_384).starts_with("MoE ms per 16K prefill (the sums cover 1 of 48 layers): routed 21.5 ["), "{}", s.line(16_384));
@@ -918,6 +950,29 @@ fn zero_codes_under_a_scale_no_quantizer_pairs_with_them_fail_the_intermediate_s
     assert_eq!((min_top_code(0), min_top_code(0x7f), min_top_code(0x80)), (0, 0, 0));
     // The subnormal scales: 2^-9 is reached from y just over 2^-10 (code 3, magnitude 5).
     assert_eq!(min_top_code(1), 5);
+}
+
+#[test]
+fn nonzero_codes_under_scale_byte_zero_fail_the_intermediate_stage() {
+    // fp:c1a8b5550875: 16 zero activations stored as codes 0x77 (6 in every value) under scale 0.
+    // Every value dequantizes to 0, no steps from decode's; but the quantizer writes scale 0 only
+    // with zero codes.
+    use sparkforge::fp4::quant_row_bytes;
+    use sparkforge::moe_prefill::inter_stage;
+    use sparkforge::reference::f2bf;
+    let n = 16;
+    let act = vec![f2bf(0.0); n];
+    let mut row = vec![0u8; quant_row_bytes(n)];
+    row[..n / 2].fill(0x77);
+    let stage = inter_stage(&row, &act, 1.0).unwrap();
+    assert_eq!((stage.worst_steps, stage.bad_scales), (0.0, 1));
+    // The quantizer's own row for zeros: zero codes under scale 0 pass. Sign bits alone (negative
+    // zero) carry no magnitude, so they pass too.
+    let zero = vec![0u8; quant_row_bytes(n)];
+    assert_eq!(inter_stage(&zero, &act, 1.0).unwrap().bad_scales, 0);
+    let mut signs = zero.clone();
+    signs[..n / 2].fill(0x88);
+    assert_eq!(inter_stage(&signs, &act, 1.0).unwrap().bad_scales, 0);
 }
 
 #[test]
