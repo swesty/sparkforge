@@ -36,8 +36,9 @@ otherwise, and "run-to-run variation" is about 2%.
 | BF16 GEMM (`mma.sync m16n8k16`, `cp.async`, `ldmatrix`) | 65.6–75.1 TFLOP/s at M = 2048 | cuBLAS 81.3–100.8 | PR #27 (SHA-751) | SHA-830: any K % 8 == 0 |
 | `attn_prefill` (FlashAttention-2 style) | 68.4–68.9 TFLOP/s at 2,048 tokens, 79.6–80.3 at 8,192 | a 192 × 64 tile reaches 85.3 at 8,192 | PR #28 (SHA-828) | SHA-757 (QSA sparse prefill reuses it) |
 | Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 17.29 ms a layer for 16,384 tokens (`gate_up` 135 TFLOP/s, 27% of peak; `down` 63, 13%), from 21.29 in the same session | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759, SHA-1323 (two blocks per SM) | the 3.3–3.8× gap to the floor (every layer, 17.1–18.1 ms at 16K): `gate_up`'s loads and `down`'s prologue (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
-| MoE layer at prefill (router GEMM, top-k, device route table, shared expert on an exact BF16 copy, grouped routed experts), Flash Next | 1,099 ms per 16K prefill over 48 layers' real routes: routed 855, shared 185, router and top-k 52, route table 7 | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777; routed experts SHA-1323 | a Flash Next `prefill_chunk` to call it; SHA-776 (MXFP8 shared expert) |
-| MXFP8 GEMM, GDN chunked prefill | not built | targets: 60% of the measured FP4 (498) and FP8 (249 TFLOPS) peaks | – | SHA-776, SHA-778 |
+| MoE layer at prefill (router GEMM, top-k, device route table, shared expert on an exact BF16 copy, grouped routed experts), Flash Next | 1,099 ms per 16K prefill over 48 layers' real routes: routed 855, shared 185, router and top-k 52, route table 7 | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777; routed experts SHA-1323 | a Flash Next `prefill_chunk` to call it; the shared expert on SHA-776's MXFP8 GEMMs |
+| MXFP8 GEMM (`mma.sync m16n8k32` with hardware block scales, TMA loads) and `quant_mx8_rows`, Flash Next's six dense MXFP8 linears | at 16,384 tokens 163–179 TFLOP/s (65–72% of the 249 peak), `shared_down` 112 (45%, DRAM caps it at 59%); at 4,096 153–172 (61–69%) and 116 (47%) | FlashInfer 0.7.7 at 4,096: b12x 158 on the GDN input projection, cuDNN 127–176 on the rest | SHA-776 | a Flash Next `prefill_chunk` to call it; the MoE layer's shared expert still runs on its BF16 copy; cuDNN is 4–13% faster on three shapes at 4,096 |
+| GDN chunked prefill | not built | – | – | SHA-778 |
 
 ### Loader, reference and harness
 
@@ -280,7 +281,13 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   the dense GEMM template, now with an output type; dense sources and cache keys are unchanged. Not yet called by a
   Flash Next prefill: `Runtime::prefill_chunk` runs dense models only.
 
-Not built yet: MXFP8 prefill GEMMs (SHA-776), W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
+- `quant_mx8_rows` and `gemm_<linear>` for MXFP8 linears (SHA-776) — dense prefill GEMMs for `gdn_in_proj`, `gdn_out_proj`,
+  `qsa_in_proj`, `qsa_o_proj`, `shared_gate_up` and `shared_down`. The quantizer turns BF16 activation rows into E4M3
+  with a power-of-two (UE8M0) scale per 32 values; the GEMM multiplies them by the checkpoint's own MXFP8 weights, the
+  layout the decode GEMV reads, with the scales applied by `mma.sync`. One 128 × 128 × 64 tile for every shape, two blocks per SM.
+  `prefill::mx8_quantize` and `prefill::mx8_gemm` check every operand before launching. Not yet called by a Flash Next prefill.
+
+Not built yet: W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
 
 ## Part 4. Detailed measurement notes (moved from the README)
 

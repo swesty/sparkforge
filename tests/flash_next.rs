@@ -120,7 +120,7 @@ fn flash_next_plans_one_op_per_distinct_kernel() {
     }
     // Sparse attention splits are sized for the selected positions, not the whole context.
     assert_eq!(p.attn.ref_ctx, 2051);
-    assert!(p.gemm.is_empty(), "prefill tiles for MXFP8/NVFP4 are not planned yet");
+    assert!(p.gemm.is_empty(), "no BF16 prefill tile is planned for this model yet");
 }
 
 /// Entries of a hybrid manifest that are generated, and the number of kernels in its source.
@@ -174,6 +174,18 @@ fn with_grouped_prefill(mut kernels: Vec<&'static str>) -> Vec<&'static str> {
     kernels
 }
 
+/// `kernels` followed by the MXFP8 prefill GEMMs (SHA-776) of `linears` and their quantizer, which
+/// come after the decode kernels and before the grouped NVFP4 prefill ones.
+fn with_mx8_gemms(mut kernels: Vec<&'static str>, linears: &[&'static str]) -> Vec<&'static str> {
+    kernels.push("quant_mx8_rows");
+    kernels.extend(linears);
+    kernels
+}
+
+/// The six MXFP8 linears of the shipped config.
+const MX8_GEMMS: [&str; 6] =
+    ["gemm_gdn_in_proj", "gemm_gdn_out_proj", "gemm_qsa_in_proj", "gemm_qsa_o_proj", "gemm_shared_gate_up", "gemm_shared_down"];
+
 /// The decode runtime kernels and projections in manifest order around the existing kernels.
 fn with_decode_runtime(kernels: Vec<&'static str>, qsa: bool, packed_ple: bool) -> Vec<&'static str> {
     let mut out = vec!["argmax_advance", "sample_temperature_partials", "sample_temperature_advance"];
@@ -196,10 +208,10 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     let g = codegen::generate(&p);
     // One manifest entry per op class, except that `router` and `moe_route_topk` are `moe_router`,
     // `moe_mixed_gate_up` and `moe_mixed_down`, the QSA indexer op is two kernels, three entries implement sampling,
-    // the grouped NVFP4 prefill adds five, and the MoE layer at prefill its own.
+    // the MXFP8 prefill GEMMs and their quantizer add seven, the grouped NVFP4 prefill adds five, and the MoE layer at prefill its own.
     let layer = codegen::MOE_LAYER_PREFILL_KERNELS.len();
-    assert_eq!(g.kernels.len(), p.ops.len() + 10 + layer);
-    assert_eq!(generated(&g), (with_grouped_prefill(with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true)), 33 + layer));
+    assert_eq!(g.kernels.len(), p.ops.len() + 10 + 7 + layer);
+    assert_eq!(generated(&g), (with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true), &MX8_GEMMS)), 33 + 7 + layer));
     let router = g.kernels.iter().find(|k| k.entry == "moe_router").unwrap();
     assert_eq!((router.grid, router.block, router.dyn_smem), ([64, 1, 1], 256, 5120));
     // F9: 10 splits x 10 slots x 10 (gate, up) tile pairs = 125 routed CTAs, then 641 shared warps
@@ -406,12 +418,13 @@ fn op_exists(p: &plan::Plan, n: &str) {
 #[test]
 fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_mixers_and_io() {
     // MXFP8 experts have no grouped GEMV, so only the mixers, the MXFP8 projections, the router and
-    // the indexer are generated (no MoE layer composes without the grouped routed GEMVs).
+    // the indexer are generated (no MoE layer composes without the grouped routed GEMVs), and the
+    // dense linears' MXFP8 prefill GEMMs, which do not depend on the experts' format.
     let p = plan_of(&spec_of(&mxfp8_experts()).unwrap());
     let want: Vec<&str> = FLASH_NEXT_KERNELS.iter().copied().filter(|e| !e.starts_with("gemv_expert") && !MOE_LAYER_KERNELS.contains(e)).collect();
     assert!(p.moe_layer.is_none());
     let g = codegen::generate(&p);
-    assert_eq!(generated(&g), (with_decode_runtime(with_indexer(&want), true, true), 24));
+    assert_eq!(generated(&g), (with_mx8_gemms(with_decode_runtime(with_indexer(&want), true, true), &MX8_GEMMS), 24 + 7));
     // The router is generated but no layer composes, so the top-k op stays in the manifest as planned.
     assert!(g.kernels.iter().any(|k| k.entry == "moe_route_topk" && k.status == "planned"), "moe_route_topk is listed as planned");
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
@@ -651,9 +664,10 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     let g = codegen::generate(&p);
     // No GDN projections; the 36 former GDN layers' attention projections have no map entry (BF16,
     // the most common format, keeps the plain name), so the 12 MXFP8 ones carry a format suffix.
-    assert_eq!(generated(&g), (with_grouped_prefill(with_decode_runtime(with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
-        "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), true, true)),
-        30 + codegen::MOE_LAYER_PREFILL_KERNELS.len()));
+    assert_eq!(generated(&g), (with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
+        "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), true, true),
+        &["gemm_qsa_in_proj_mxfp8", "gemm_qsa_o_proj_mxfp8", "gemm_shared_gate_up", "gemm_shared_down"])),
+        30 + 5 + codegen::MOE_LAYER_PREFILL_KERNELS.len()));
     let mut v = raw();
     v["text_config"].as_object_mut().unwrap().remove("layer_types");
     assert!(format!("{:#}", spec_of(&v).unwrap_err()).contains("missing layer_types"));
@@ -749,7 +763,7 @@ fn the_top_level_model_type_identifies_qwen4_exp() {
     v["text_config"].as_object_mut().unwrap().remove("model_type");
     let p = plan_of(&spec_of(&v).unwrap());
     assert!(p.model.hybrid.is_some());
-    assert_eq!(generated(&codegen::generate(&p)).0, with_grouped_prefill(with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true)));
+    assert_eq!(generated(&codegen::generate(&p)).0, with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true), &MX8_GEMMS)));
 }
 
 #[test]

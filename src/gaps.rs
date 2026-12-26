@@ -506,9 +506,9 @@ pub fn facets(entry: &str) -> Option<Facets> {
     let weights = match entry {
         _ if ATTENTION_LINEARS.contains(&linear) || OTHER_LINEARS.contains(&linear) => Weights::Matrix,
         "moe_router" | "moe_gate_up" | "moe_down" | "moe_mixed_gate_up" | "moe_mixed_down" | "shared_expert_gate" => Weights::Matrix,
-        // The grouped NVFP4 prefill experts, and the activation quantizer that reads the checkpoint's
-        // per-expert input scale (it exists only because of the quantization).
-        "gemm_moe_gate_up_fp4" | "gemm_moe_down_fp4" | "gemm_moe_down_fp4_ordered" | "quant_fp4_rows" => Weights::Matrix,
+        // The grouped NVFP4 prefill experts, and the activation quantizers of the NVFP4 and MXFP8
+        // prefill GEMMs (they exist only because of the quantization).
+        "gemm_moe_gate_up_fp4" | "gemm_moe_down_fp4" | "gemm_moe_down_fp4_ordered" | "quant_fp4_rows" | "quant_mx8_rows" => Weights::Matrix,
         // The MoE layer at prefill: the router and shared-expert GEMMs, the shared expert's BF16
         // copy (it reads the MXFP8 matrices), and the shared combine (it reads the gate's weight row).
         "gemm_moe_router" | "gemm_moe_shared_gate_up" | "gemm_moe_shared_down" | "mx8_to_bf16" | "moe_prefill_shared_combine" => Weights::Matrix,
