@@ -402,18 +402,31 @@ fn the_staged_references_match_values_worked_by_hand() {
 
 use sparkforge::codegen::{self, MOE_PREFILL_KERNELS};
 
+/// Whether `mp_down`'s one read of the token indices sits before the whole loop nest that adds, and
+/// nothing inside that nest reads them again.
+fn indices_read_before_the_add_loop(body: &str) -> bool {
+    let add = body.find("mp_red_bf16x2(").expect("mp_down adds with mp_red_bf16x2");
+    let nest = body[..add].rfind("for (int mi = 0;").expect("the loop nest around the add");
+    body[..nest].matches("row_token[").count() == 1 && !body[nest..].contains("row_token")
+}
+
 /// `mp_down`'s adds (SHA-1314: 43% of `down`'s samples waited on a token index read again before each
-/// atomic): every index is read before the first add, and the add is a global reduction that returns
-/// nothing, not `atomicAdd`, which compiles to `ATOM`.
+/// atomic): every index is read before the loop that adds, and the add is a global reduction that
+/// returns nothing, not `atomicAdd`, which compiles to `ATOM`.
 #[test]
 fn down_reads_its_token_indices_before_the_first_add_and_adds_with_red() {
     let g = codegen::generate(&plan_at(&raw(), 16_384, &GB10));
     let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
     let from = src.find("__forceinline__ void mp_down(").expect("mp_down");
     let body = &src[from..from + src[from..].find("\nextern \"C\"").expect("the kernel after mp_down")];
-    let add = body.find("mp_red_bf16x2(").expect("mp_down adds with mp_red_bf16x2");
-    assert_eq!(body.matches("row_token[").count(), 1, "one read of the token indices");
-    assert!(body.find("row_token[").unwrap() < add, "the token indices are read before the first add");
+    assert!(indices_read_before_the_add_loop(body), "the token indices are read once, before the loop that adds");
+    // The same read moved into that loop, just before each add, is still one read ahead of the add in the text.
+    let read = body.find("tok[mi][hf] = row_token[").expect("the cached read");
+    let end = read + body[read..].find(';').unwrap();
+    let inside = format!("{};{}", &body[..read], &body[end + 1..])
+        .replace("mp_red_bf16x2(", "const unsigned t = row_token[first + lr];\n          mp_red_bf16x2(");
+    assert_eq!(inside.matches("row_token[").count(), 1);
+    assert!(!indices_read_before_the_add_loop(&inside), "a read inside the loop is caught");
     assert!(!body.contains("atomicAdd"), "mp_down has no returning atomic");
     assert!(src.contains("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;"));
 }

@@ -5166,7 +5166,10 @@ __device__ __forceinline__ void mp_mma(float* d, const unsigned* a, const unsign
 // to ATOM, which returns the old value and brings a shared-memory fallback; this is a plain RED.
 __device__ __forceinline__ void mp_red_bf16x2(__nv_bfloat16* o, float v0, float v1) {
   const __nv_bfloat162 v = __floats2bfloat162_rn(v0, v1);
-  asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;\n" ::"l"(o), "r"(*reinterpret_cast<const unsigned*>(&v)));
+  static_assert(sizeof(v) == sizeof(unsigned), "a BF16 pair is one 32-bit operand");
+  unsigned bits;
+  memcpy(&bits, &v, sizeof(bits));
+  asm volatile("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;\n" ::"l"(o), "r"(bits));
 }
 
 // E2M1 code nearest v, ties to even, saturating; the sign only on a nonzero code (fp4::e2m1_encode).
