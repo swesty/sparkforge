@@ -996,7 +996,7 @@ pub fn ids_match_f64(ids: &[u32], l64: &[f64], bound: &[f64]) -> Result<bool> {
     }
     let (hi, lo) = (|e: usize| f32_at_or_below(hi64(e)), |e: usize| f32_at_or_above(lo64(e)));
     // A nonempty interval of finite ends has finite f32 ends: hi <= f32::MAX, lo >= -f32::MAX, lo <= hi.
-    if let Some(e) = (0..l64.len()).find(|&e| !(lo(e) <= hi(e))) {
+    if let Some(e) = (0..l64.len()).find(|&e| lo(e) > hi(e)) {
         bail!("the ids {ids:?} differ from the f64 routing, and no f32 logit lies within expert {e}'s bound: f64 logit {:.9e}, bound {:.3e}", l64[e], bound[e]);
     }
     // Finite ends compare with partial_cmp, which holds -0 equal to +0.
