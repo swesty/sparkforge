@@ -944,6 +944,21 @@ pub fn atomic_steps(seed: &[u16], ordered: &[u16], atomic: &[u16], rows: &[&[f32
     }).fold(0f64, f64::max)
 }
 
+/// A chunk's atomic-mode accumulator against its ordered-mode one, every token and column: the worst
+/// [`atomic_steps`] and its token. `seed`, `ordered` and `atomic` are `[T][hidden]` BF16;
+/// `down_rows` are the ordered run's `[T k][hidden]` f32 rows in sorted order.
+pub fn atomic_worst(table: &RouteTable, hidden: usize, seed: &[u16], ordered: &[u16], atomic: &[u16], down_rows: &[f32]) -> Result<(f64, usize)> {
+    let (tu, k) = (table.tokens as usize, table.k as usize);
+    ensure!([seed.len(), ordered.len(), atomic.len()] == [tu * hidden; 3] && down_rows.len() == table.rows() * hidden,
+        "seed, ordered and atomic hold {}, {} and {} values and the rows {}, for {tu} tokens, {} rows and {hidden} columns",
+        seed.len(), ordered.len(), atomic.len(), down_rows.len(), table.rows());
+    let per = par_map(tu, |t| {
+        let rows: Vec<&[f32]> = table.slot_row[t * k..][..k].iter().map(|&r| &down_rows[r as usize * hidden..][..hidden]).collect();
+        atomic_steps(&seed[t * hidden..][..hidden], &ordered[t * hidden..][..hidden], &atomic[t * hidden..][..hidden], &rows)
+    });
+    Ok(per.into_iter().enumerate().fold((0f64, 0usize), |w, (t, r)| if r > w.0 { (r, t) } else { w }))
+}
+
 /// Compares one token's selected `ids` (the device's, from its f32 logits) with a routing of its f64
 /// logits `l64`, where `bound[e]` bounds expert e's f32 logit error (gpu-verification "The prefill
 /// router and top-k are checked against f64"). Returns whether the selections differ, which is

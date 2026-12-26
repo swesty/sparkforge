@@ -117,10 +117,11 @@ spread, launches rotated over expert-table copies so the weights come from DRAM.
   SHA-1323 read 8.99 at 4K and 21.73 at 16K on that bench ([../bench-timing.md](../bench-timing.md)).
 - **Against the floor:** 3.8× at 16K, 1.8× at 4K. Neither GEMM is near its compute or DRAM limit: `gate_up` at 27% of
   peak and `down` at 13%. `down` (K = 640, ten 64-wide K steps a tile) takes longer than `gate_up` with half the FLOPs.
-- **`down`'s worst error is close to `verify`'s limit.** Over 5 random inputs it reaches 1.57e-2 against 1/64 = 1.5625e-2
-  (`--seed 6`, 4,096 tokens), the same on the kernels before SHA-1323, so that seed fails `verify` on both (measured:
-  probes:SHA-1323-two-blocks/seeds). The path's own bound is its adds' BF16 half-steps, not 1/64; that the failing row is
-  inside it is an inference (unverified).
+- **`down`'s error is its BF16 adds' rounding.** At `a1235d4`, `--seed 6` read 1.5748e-2 at 4,096 tokens, over
+  `verify`'s 1/64 = 1.5625e-2. That value is one of the nine the token's ten adds can leave, depending on their order, and
+  uses 18% of their rounding bound: the running sum can reach about 27, where a BF16 step is 0.125, and ends near 14.7
+  (measured: probes:SHA-1346-atomic-bound). Since SHA-1346 `verify` holds the atomic path to that bound at every token
+  and column. The old limit also passed a `down` that skips one row's add, at 2,048 and 4,096 tokens.
 - Design: 8 warps, BN = BK = 128, two blocks per SM: 2 stages at BM = 128 (43,008 B of shared memory) and 3 at BM = 64
   (46,592 B), at most 128 registers a thread. cp.async, the decode GEMV's packed experts read directly, each token
   quantized once per layer. In `gate_up`'s epilogue the gate warps write their values to shared memory and the up warps
