@@ -115,6 +115,12 @@ fn a_target_that_cannot_hold_two_stages_gets_a_note() {
     assert!(p.moe_prefill.is_none());
     let n = note_with(&p, "grouped W4A4 prefill GEMMs need 31232 B").expect("a note names the shared memory");
     assert!(n.contains("above the 30000 B a block may take with 2 on an SM"), "{n}");
+    // The SM's memory decides on its own: 49,152 / 2 - 1,024 = 23,552 B a block, under GB10's per-block limit.
+    let small_sm = Target { smem_per_sm: 49_152, ..GB10 };
+    let p = plan_at(&raw(), 4_096, &small_sm);
+    assert!(p.moe_prefill.is_none());
+    let n = note_with(&p, "grouped W4A4 prefill GEMMs need 31232 B").expect("a note names the shared memory");
+    assert!(n.contains("above the 23552 B a block may take with 2 on an SM"), "{n}");
 }
 
 #[test]
