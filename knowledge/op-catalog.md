@@ -216,7 +216,8 @@ padded 16 bytes per row, `ldmatrix`, 64 × 64 or 64 × 32 warp tiles. The tile i
 {64, 128}, BN {64, 128, 256}, BK {32, 64} and 2–4 stages, scored on wave efficiency, padding, tile intensity and
 pipeline depth; tiles walk M down each weight tile when the activations fit in L2 (code: `plan.rs`,
 `plan_gemm_where`, `l2_group_n`; `codegen.rs`, `GEMM`).
-- Formats: BF16 only. NVFP4 and MXFP8 tiles stay `planned` structs in `gemm_tiles.cuh` (SHA-759, SHA-776).
+- Formats: BF16, and MXFP8 through its own template (`GEMM_MX8`, K a multiple of 128 and N of 8, SHA-776). NVFP4 linears that
+  are not routed experts stay `planned`.
 - MoE models get `gemm_expert_*` tiles sized for the average tokens per expert, generated as ordinary BF16 GEMMs; a
   routed, grouped MoE prefill GEMM does not exist (code: `plan.rs`, `build`; `docs/kernels.md` Part 3, SHA-777).
 - `lm_head` runs once at prefill, for the last prompt position, as the decode GEMV (spec `kernel-planning`).

@@ -48,8 +48,9 @@ fn block_scaled_fp4_mma_compiles_and_runs_through_the_runtime_options() {
 }
 
 /// The grouped prefill kernels (SHA-759) of Flash Next's generated source compile and load through
-/// the engine at both block heights: BM 64 (2,048 prefill tokens) and BM 128 (16,384, whose gate_up
-/// asks for 84,992 B of dynamic shared memory), with no local memory, so no spill.
+/// the engine at both block heights, BM 64 (2,048 prefill tokens) and BM 128 (16,384), with no local
+/// memory, so no spill, and two blocks of each GEMM fit an SM with the registers the driver's own
+/// compile gave it (SHA-1323).
 #[test]
 fn flash_next_grouped_prefill_kernels_load_through_the_engine_without_spilling() {
     use cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES;
@@ -65,6 +66,12 @@ fn flash_next_grouped_prefill_kernels_load_through_the_engine_without_spilling()
             let local = f.get_attribute(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES).unwrap();
             eprintln!("{tokens} tokens: {k}: {} registers, {local} B local", f.num_regs().unwrap());
             assert_eq!(local, 0, "{tokens} tokens: {k} uses local memory");
+            let entry = g.kernels.iter().find(|e| e.entry == k).unwrap();
+            if entry.dyn_smem > 0 {
+                let regs = u32::try_from(f.num_regs().unwrap()).unwrap();
+                let blocks = plan::ctas_per_sm(entry.block, regs, entry.dyn_smem, &GB10);
+                assert_eq!(blocks, plan::MOE_PREFILL_BLOCKS_PER_SM, "{tokens} tokens: {k}: {regs} registers, {} B", entry.dyn_smem);
+            }
         }
     }
 }

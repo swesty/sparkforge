@@ -218,6 +218,39 @@ pub struct GemmTile {
     pub group_n: u32,
 }
 
+/// One MXFP8 prefill GEMM, `gemm_<linear>` (kernel-planning "MXFP8 prefill GEMMs take one measured
+/// tile"): quantized activations [M][K] by weights in the checkpoint's layout.
+#[derive(Debug, Clone, Serialize)]
+pub struct Mx8GemmPlan {
+    pub linear: String,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub bm: u32,
+    pub bn: u32,
+    pub bk: u32,
+    pub stages: u32,
+    pub warps: u32,
+    pub smem_bytes: u32,
+    pub ctas_per_sm: u32,
+    /// N tiles per L2 group: consecutive CTAs walk these N tiles, then the next M tile.
+    pub group_n: u32,
+}
+
+impl Mx8GemmPlan {
+    /// Blocks for `m` rows: one per BM x BN tile, the last of each side partly past the matrix.
+    pub fn grid(&self, m: u32) -> u32 {
+        m.div_ceil(self.bm) * self.n.div_ceil(self.bn)
+    }
+    /// `grid` for a caller's row count: `None` for 0 rows, or when the value count or the block count
+    /// passes the i32 the kernel holds it in.
+    pub fn checked_grid(&self, m: usize) -> Option<u32> {
+        let max = i32::MAX as usize;
+        let blocks = m.div_ceil(self.bm as usize).checked_mul(self.n.div_ceil(self.bn) as usize)?;
+        (m > 0 && m <= max / self.k as usize && blocks <= max).then_some(blocks as u32)
+    }
+}
+
 /// Shared-memory row pad of the prefill GEMM, in bf16 elements: 16 bytes, so `ldmatrix` reads of 8
 /// rows land in 8 distinct 4-bank groups at both 32- and 64-wide K tiles.
 pub const GEMM_ROW_PAD: u32 = 8;
@@ -569,14 +602,20 @@ pub fn moe_prefill_stage_bytes(bm: u32) -> u32 {
     bm * MOE_PREFILL_A_ROW + bm * (bk / 16) + (bk / 16) * (bn / 64) * MOE_PREFILL_TILE_SMEM + (bk / 16) * bn
 }
 
-/// f32 columns of one row of the `gate_up` epilogue's staging buffer: the tile's 64 gate and 64 up
-/// columns plus 4 of pad, so rows start in different banks.
-pub const MOE_PREFILL_EPI_ROW: u32 = MOE_PREFILL_BN + 4;
+/// Blocks of a grouped prefill GEMM that share an SM: the plan's shared memory and the compiled
+/// kernels' registers (`__launch_bounds__`) are both held to it, so one block's staging and
+/// epilogue overlap the other's tensor-core work.
+pub const MOE_PREFILL_BLOCKS_PER_SM: u32 = 2;
+
+/// f32 columns of one row of the `gate_up` epilogue's staging buffer: the tile's 64 columns, which
+/// the gate warps write and the up warps overwrite with SiLU(gate) x up, plus 4 of pad, so rows
+/// start in different banks.
+pub const MOE_PREFILL_EPI_ROW: u32 = MOE_PREFILL_BN / 2 + 4;
 
 /// Shared memory of a grouped prefill GEMM with `stages` stages at `bm` rows: the stages (for
 /// `gate_up`, at least the epilogue's staging buffer, which reuses them once the K loop is done),
 /// then the tile's row tokens and routing weights (8 bytes per row). The `gate_up` epilogue stages
-/// gate and up in shared memory because a 16-column quantization block of the intermediate spans
+/// its values in shared memory because a 16-column quantization block of the intermediate spans
 /// two warps' fragments (columns 0-7 and 8-15), and gate and up columns sit in different warps.
 pub fn moe_prefill_smem(bm: u32, stages: u32, gate_up: bool) -> u32 {
     let pipe = stages * moe_prefill_stage_bytes(bm);
@@ -587,7 +626,7 @@ pub fn moe_prefill_smem(bm: u32, stages: u32, gate_up: bool) -> u32 {
 /// The grouped W4A4 prefill plan for `tokens`-token chunks, or None with a note in `notes` saying
 /// why: routed experts that are weight-only NVFP4 (no activation scale), a hidden or expert width
 /// that is not whole 128-wide tiles, a target without the `a` architecture (block-scaled `mma`), or
-/// a target whose blocks cannot hold two stages. Models whose routed experts are not NVFP4 get
+/// a target whose blocks cannot hold two stages with two blocks on an SM. Models whose routed experts are not NVFP4 get
 /// neither a plan nor a note.
 pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, notes: &mut Vec<String>) -> Option<MoePrefillPlan> {
     let e = m.moe.as_ref()?;
@@ -614,11 +653,11 @@ pub fn plan_moe_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, n
     // T k / E >= 256 rows per expert on average, compared without dividing.
     let (ex, tk) = (u64::from(e.num_experts), u64::from(tokens) * u64::from(e.experts_per_tok));
     let bm = if tk >= MOE_PREFILL_BM128_ROWS * ex { 128 } else { 64 };
-    let limit = t.smem_per_block_optin;
+    let limit = smem_for_blocks_per_sm(MOE_PREFILL_BLOCKS_PER_SM, t);
     // The most stages of 2, 3 and 4 that fit, and no more than the K loop has blocks.
     let stages = |kdim: u32, gate_up: bool| (2..=4u32).rev().filter(|&s| s <= (kdim / MOE_PREFILL_BK).max(2)).find(|&s| moe_prefill_smem(bm, s, gate_up) <= limit);
     let (Some(gu), Some(dn)) = (stages(m.hidden, true), stages(e.expert_intermediate, false)) else {
-        notes.push(format!("the grouped W4A4 prefill GEMMs need {} B of shared memory per block for 2 stages at BM = {bm} (gemm_moe_gate_up_fp4 with its epilogue), above the {limit} B per-block limit; they are not planned",
+        notes.push(format!("the grouped W4A4 prefill GEMMs need {} B of shared memory per block for 2 stages at BM = {bm} (gemm_moe_gate_up_fp4 with its epilogue), above the {limit} B a block may take with {MOE_PREFILL_BLOCKS_PER_SM} on an SM; they are not planned",
             moe_prefill_smem(bm, 2, true)));
         return None;
     };
@@ -977,6 +1016,9 @@ pub struct Plan {
     pub linears: Vec<Linear>,
     pub gemv: Vec<GemvPlan>,
     pub gemm: Vec<GemmTile>,
+    /// The MXFP8 prefill GEMMs; absent when no linear takes one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mx8_gemm: Vec<Mx8GemmPlan>,
     pub attn: AttnPlan,
     /// Dense causal prefill attention; absent for a hybrid plan (its attention is sparse).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1051,6 +1093,12 @@ pub fn ctas_per_sm(threads: u32, regs: u32, smem: u32, t: &Target) -> u32 {
     let by_regs = t.regs_per_sm / (threads * regs.max(1).div_ceil(8) * 8);
     let by_smem = t.smem_per_sm / (smem + SMEM_RESERVED_PER_BLOCK);
     by_regs.min(by_smem).min(t.max_threads_per_sm / threads)
+}
+
+/// Most dynamic shared memory a block may ask for so that `blocks` of them fit on one SM of `t` at
+/// once: `ctas_per_sm`'s shared-memory rule solved for the block, and never over the block's own limit.
+pub fn smem_for_blocks_per_sm(blocks: u32, t: &Target) -> u32 {
+    (t.smem_per_sm / blocks).saturating_sub(SMEM_RESERVED_PER_BLOCK).min(t.smem_per_block_optin)
 }
 
 /// Registers a thread of the 12-bit M = 1 decode GEMV takes (nvcc 13.0 ptxas, sm_121a).
@@ -1786,6 +1834,37 @@ pub fn plan_gemv_fp4(l: &Linear, m: &ModelSpec, t: &Target) -> GemvPlan {
     }
 }
 
+/// The MXFP8 prefill GEMM's tile and pipeline. 128 x 128 x 64 with 2 stages and 2 CTAs per SM was
+/// the fastest or within noise of it for every Flash Next shape on GB10 (sparkforge-probes
+/// `SHA-776-mxfp8-prefill-gemm`): 3 stages, a 256-wide tile or one CTA per SM were no faster.
+const MX8_GEMM_TILE: (u32, u32, u32, u32) = (128, 128, 64, 2);
+/// Values of K one 4-byte word of block scales covers; K must be a multiple.
+pub const MX8_SCALE_WORD_K: u32 = 128;
+
+/// Whether `l` can take the MXFP8 prefill GEMM: a linear with the MXFP8 GEMV's storage, K in whole
+/// scale words and output rows of whole 16-byte stores.
+pub fn mx8_gemm_shape(l: &Linear) -> bool {
+    mx8_rows(l) && l.k.is_multiple_of(MX8_SCALE_WORD_K) && l.n.is_multiple_of(8)
+}
+
+/// The MXFP8 prefill GEMM of `l` at `m` rows; `None` when the shape or the target's limits rule the
+/// tile out.
+pub fn plan_gemm_mx8(l: &Linear, m: u32, t: &Target) -> Option<Mx8GemmPlan> {
+    let (bm, bn, bk, stages) = MX8_GEMM_TILE;
+    let warps = (bm / 64) * (bn / 32);
+    // Values, two buffers of scale words, one 8-byte barrier per stage.
+    let smem = stages * (bm + bn) * bk + 2 * (bm + bn) * 4 + stages * 8;
+    let threads = warps * t.warp_size;
+    if !mx8_gemm_shape(l) || smem > t.smem_per_block_optin || threads > t.max_threads_per_block { return None; }
+    let ctas = (t.smem_per_sm / smem).min(t.max_threads_per_sm / threads).min(t.regs_per_sm / (threads * 128)).min(2);
+    if ctas == 0 { return None; }
+    // The most N tiles whose weights, plus the A tiles of one wave spread over them, fit half of L2.
+    let set = |g: u32| (g as u64 * bn as u64 + ceil_div(t.sm_count * ctas, g) as u64 * bm as u64) * l.k as u64;
+    let gs = 1..=ceil_div(l.n, bn);
+    let group_n = gs.clone().filter(|&g| set(g) <= t.l2_bytes / 2).max().unwrap_or_else(|| gs.min_by_key(|&g| set(g)).unwrap_or(1));
+    Some(Mx8GemmPlan { linear: l.name.clone(), m, n: l.n, k: l.k, bm, bn, bk, stages, warps, smem_bytes: smem, ctas_per_sm: ctas, group_n })
+}
+
 /// Prefill GEMM tile depths along K; a tile is legal only when its BK divides K.
 const GEMM_BK: [u32; 2] = [32, 64];
 
@@ -2223,11 +2302,16 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
             notes.push(format!("qsa_index_select needs {smem} B of static shared memory, above the {limit} B per-block limit; the QSA indexer stays planned"));
         }
     }
+    let mx8_gemm: Vec<Mx8GemmPlan> = ls.iter().filter_map(|l| plan_gemm_mx8(l, o.prefill_tokens, t)).collect();
+    let has_mx8 = |l: &Linear| mx8_gemm.iter().any(|g| g.linear == l.name);
+    for l in ls.iter().filter(|l| mx8_rows(l) && !has_mx8(l)) {
+        notes.push(format!("MXFP8 prefill GEMM for {} is not planned: it needs K a multiple of {MX8_SCALE_WORD_K} and N of 8 (K={}, N={}), and a tile within {}'s limits", l.name, l.k, l.n, t.name));
+    }
     let mut gemm = vec![];
     if m.hybrid.is_some() {
-        notes.push("prefill GEMM tiles are not planned for this model yet (MXFP8 and NVFP4 prefill arrive with milestone M7)".into());
+        notes.push("prefill for this model is not wired yet: its MXFP8 linears and routed experts have prefill GEMMs, its BF16 linears do not".into());
     } else {
-        gemm = plan_gemms(ls.iter().filter(|l| l.copies == 1), o.prefill_tokens, t, &mut notes);
+        gemm = plan_gemms(ls.iter().filter(|l| l.copies == 1 && !has_mx8(l)), o.prefill_tokens, t, &mut notes);
         // Prefill needs logits for the last prompt position only: that is the decode GEMV, not a
         // prompt-by-vocabulary GEMM.
         notes.push(format!("prefill: lm_head runs once, for the last prompt position, with gemv_lm_head (a {}x{} GEMM is not planned)", o.prefill_tokens, lm.n));
@@ -2248,7 +2332,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let attn_ctx = m.hybrid.as_ref().map_or(o.ctx, |h| o.ctx.min(h.qsa.selected_positions()));
 
     Ok(Plan {
-        target: t.clone(), model: m.clone(), linears: ls, gemv, gemm,
+        target: t.clone(), model: m.clone(), linears: ls, gemv, gemm, mx8_gemm,
         attn: plan_attn(m, t, attn_ctx),
         prefill_attn: if m.hybrid.is_some() { None } else { plan_prefill_attn(m, t, o.prefill_tokens) },
         qsa_indexer: m.hybrid.as_ref().and_then(|h| plan_qsa_indexer(m, h, t)),

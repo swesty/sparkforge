@@ -5,8 +5,8 @@ Author: swesty
 
 # Playbook: MoE decode layer and grouped expert GEMVs
 
-Last checked: 2026-12-24 (decode: sparkforge `de0ae17`; the MoE layer at prefill measured in SHA-777, run
-probes:runs/2026-12-24-SHA-777-moe-prefill-layer; published work looked up 2026-12-02, again for FlashInfer v0.7.7 in
+Last checked: 2026-12-25 (decode: sparkforge `de0ae17`; the MoE layer at prefill measured in SHA-777 and, with faster
+routed experts, in SHA-1323; published work looked up 2026-12-02, again for FlashInfer v0.7.7 in
 SHA-1194, for PDL prefetch and memory visibility in SHA-995's planning check, for router GEMV and top-k kernels on
 sm_120/sm_121 from 2025-01-01 to 2026-12-12 in SHA-942's planning check, and for MoE prefill routing from 2026-12-12 to
 2026-12-24 in SHA-777's; 2026-12-24, SHA-1318: one post, not a new search). Labels and source names are defined in
@@ -62,33 +62,33 @@ layer 146.1 µs; Qwen3-30B-A3B `moe_router` 8.2 µs and MoE layer 327.8 µs. PDL
 The F9 launch geometry in that run: gate/up 125 routed + 81 shared CTAs with 10 K splits; down 150 routed + 320 shared
 CTAs with 3 K splits, 8 warps each (measured: baseline run output; code: `plan_moe_mixed` in `src/plan.rs`).
 
-### MoE layer at prefill, Flash Next (SHA-777)
+### MoE layer at prefill, Flash Next (SHA-777, routed experts SHA-1323)
 
-Measured: `verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-24, vLLM lane
-resident and idle), run probes:runs/2026-12-24-SHA-777-moe-prefill-layer. At 16,384 tokens a layer, each of the 48
+Measured: `verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-25, vLLM lane
+resident and serving nothing), medians of 3 runs, probes:runs/2026-12-25-SHA-1323-r*-two-bm128. At 16,384 tokens a layer, each of the 48
 layers' real routes replayed (the 14,568-token prompt, its first 1,816 tokens repeated); random experts, shared
 expert, router and gate; the router, top-k and shared expert timed once and charged to every layer, their weights
 rotated over copies spanning 3 × L2; the route table and the routed stages timed per layer from DRAM.
 
 | stage | per layer | per 16K prefill (48 layers) |
 |---|---|---|
-| routed experts (quantizer, `gate_up`, `down` with BF16 atomics) | 21.1–22.4 ms (`gate_up` 8.9–9.6, `down` 11.8–12.4, quant 0.47–0.51) | 1,051.3 ms |
-| shared expert on its exact BF16 copy (`gate_up` GEMM, `silu_mul`, `down` GEMM, gated write) | 3.78 ms | 181.3 ms |
-| router GEMM (f32 logits) and top-k | 0.888 + 0.152 ms | 49.9 ms |
-| device route table (count, scan, scatter) | 0.111–0.123 ms | 5.8 ms |
-| total | | 1,288.3 ms |
+| routed experts (quantizer, `gate_up`, `down` with BF16 atomics) | 17.1–18.1 ms (`gate_up` 7.9–8.3, `down` 8.9–9.5, quant 0.48–0.49) | 854.9 ms |
+| shared expert on its exact BF16 copy (`gate_up` GEMM, `silu_mul`, `down` GEMM, gated write) | 3.86 ms | 185.1 ms |
+| router GEMM (f32 logits) and top-k | 0.925 + 0.153 ms | 51.7 ms |
+| device route table (count, scan, scatter) | 0.151–0.159 ms | 7.3 ms |
+| total | | 1,098.7 ms |
 
 - **Against vLLM** (b12x, routed experts only): 1,766 ms on real text (36.8 ms × 48 layers for 14,568 tokens) and
-  1,366 ms on a random-token 16K prompt (measured: lab:REPORT.md §13.8, §13.11). The routed sum is 1,051 ms. Neither
+  1,366 ms on a random-token 16K prompt (measured: lab:REPORT.md §13.8, §13.11). The routed sum is 855 ms. Neither
   bar is for exactly 16,384 real tokens.
 - **The routed time barely depends on the layer.** Touched experts range 436 (layer 47) to 510, and the weight floors
-  4.59–5.37 ms, but the routed time stays at 21.1–22.4 ms, 4.0–4.7× its floor. Layer 47, with the fewest experts, is not
-  the cheapest (21.7 ms; layer 0 is, at 21.1). The kernels are not DRAM-bound at 16K; SHA-1314 profiles why.
-- **SHA-777's planning predictions, graded:** routed ≈ 1.0 s (48 × layer 47; measured 1.05 s); router ≈ 0.6 ms at
+  4.59–5.37 ms, but the routed time stays at 17.1–18.1 ms, 3.3–3.8× its floor. The kernels are not DRAM-bound at 16K;
+  SHA-1314 profiled why, and SHA-1323 removed two of the causes (1,050.4 ms before it, in the same session).
+- **SHA-777's planning predictions, graded against its own run** (probes:runs/2026-12-24-SHA-777-moe-prefill-layer): routed ≈ 1.0 s (48 × layer 47; measured 1.05 s); router ≈ 0.6 ms at
   70 TFLOPS (measured 0.89 ms, 48 TFLOPS); top-k plus route table ≲ 0.3 ms (measured 0.27 ms); shared expert ≈ 2.1–2.5
   ms a layer (measured 3.78 ms: its two GEMMs take 2.45 ms, `silu_mul` and the gated write the other 1.33 ms, by
   difference); MoE total ≈ 1.15 s (measured 1.29 s).
-- Checks in the same run: the router's f32 logits within 0.001 of their accumulation bound, the top-k equal to
+- Checks in SHA-777's run: the router's f32 logits within 0.001 of their accumulation bound, the top-k equal to
   `moe::route` on the device logits, 97 device route tables bitwise equal to the host's, and the ordered layer within
   2.5e-3 of its f64 reference.
 - **Real weights (measured, spark-5, probes `SHA-777-moe-prefill-layer/real-check`, run 4 passes).** On the Flash Next

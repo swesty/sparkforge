@@ -41,13 +41,15 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 /// (a digest of the source and tile header) and the first 16 hex digits of plan.json's SHA-256. A
 /// later change to the planner or the templates changes these on purpose; update them then. Flash
 /// Next's were updated by `add-nvfp4-prefill-gemm` (SHA-759), whose grouped prefill plan joins the
-/// plan and its generated kernels the source, and by `add-moe-prefill-layer` (SHA-777), whose
-/// MoE-layer prefill plan and kernels join them the same way.
+/// plan and its generated kernels the source, by `add-moe-prefill-layer` (SHA-777), whose
+/// MoE-layer prefill plan and kernels join them the same way, by SHA-1323, which changes the
+/// grouped prefill GEMMs, and by `add-mxfp8-prefill-gemm` (SHA-776), whose MXFP8 GEMM tiles and
+/// kernels join both.
 #[test]
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "effcc313be0a05c0", "eb36d58ed25e6e9c"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "41120ba4cfb671bd", "6b1cef18b00dab22"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
