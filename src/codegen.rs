@@ -2178,7 +2178,7 @@ __device__ __forceinline__ void mx8_mma(float* d, const unsigned* a, const unsig
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb), "n"(B));
 }
 __device__ __forceinline__ void mx8_tma_box(unsigned dst, const mx8_tensor_map* d, int k, int row, unsigned bar) {
-  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0, %1, {%2, %3}], [%4];"
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                :: "r"(dst), "l"(d), "r"(k), "r"(row), "r"(bar) : "memory");
 }
 // BF16 [M][K] -> E4M3 [M][K] and UE8M0 [M][K/32], K a multiple of 32: each block of 32 is divided by
@@ -4975,13 +4975,15 @@ pub fn require_generated_for(p: &Plan, g: &Generated) -> anyhow::Result<String> 
 }
 
 /// The prefill kernels `p` schedules that `g` has no entry for: `gemm_<linear>` for each planned
-/// BF16 or MXFP8 GEMM tile, and `attn_prefill` and `v_nonfinite` (generated) when the plan has prefill attention. An entry that is
-/// present but planned (a format whose kernel isn't written yet) is an honest skip, not a gap;
-/// a missing one is a code-generation omission `verify` fails on.
+/// BF16 or MXFP8 GEMM tile, `quant_mx8_rows` (generated) when the plan has an MXFP8 one, and
+/// `attn_prefill` and `v_nonfinite` (generated) when it has prefill attention. An entry that is
+/// present but planned (a format whose kernel isn't written yet) is an honest skip, not a gap; a
+/// missing one is a code-generation omission `verify` fails on.
 pub fn missing_prefill_kernels(p: &Plan, g: &Generated) -> Vec<String> {
     let mut out: Vec<String> = p.gemm.iter().map(|t| &t.linear).chain(p.mx8_gemm.iter().map(|t| &t.linear)).map(|l| format!("gemm_{l}")).filter(|n| !g.kernels.iter().any(|k| &k.entry == n)).collect();
-    for name in ["attn_prefill", "v_nonfinite"] {
-        if p.prefill_attn.is_some() && !g.kernels.iter().any(|k| k.entry == name && k.status == "generated") {
+    let needs = [("quant_mx8_rows", !p.mx8_gemm.is_empty()), ("attn_prefill", p.prefill_attn.is_some()), ("v_nonfinite", p.prefill_attn.is_some())];
+    for (name, needed) in needs {
+        if needed && !g.kernels.iter().any(|k| k.entry == name && k.status == "generated") {
             out.push(name.into());
         }
     }

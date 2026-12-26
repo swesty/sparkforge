@@ -951,6 +951,10 @@ fn a_planned_prefill_kernel_missing_from_the_manifest_is_named() {
     assert!(codegen::missing_prefill_kernels(&h, &gh).is_empty());
     gh.kernels.retain(|k| k.entry != "gemm_gdn_in_proj");
     assert_eq!(codegen::missing_prefill_kernels(&h, &gh), vec!["gemm_gdn_in_proj".to_string()]);
+    // The quantizer every MXFP8 GEMM needs is required too, on its own.
+    let mut gh = codegen::generate(&h);
+    gh.kernels.retain(|k| k.entry != "quant_mx8_rows");
+    assert_eq!(codegen::missing_prefill_kernels(&h, &gh), vec!["quant_mx8_rows".to_string()]);
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 ### Requirement: MXFP8 prefill GEMMs are checked from quantized activations
 
-For each MXFP8 prefill GEMM, `verify` SHALL quantize random BF16 rows on the GPU and check the GEMM of those rows against an f64 reference, on 8 sampled rows across all columns and every row of sampled columns that include the first tile's edge. It SHALL run at the planned M, at 37 rows fewer, and at half of it with the manifest's grid. Neighbouring blocks SHALL have different scales on both sides.
+For each MXFP8 prefill GEMM, `verify` SHALL quantize random BF16 rows on the GPU and check the GEMM of those rows against an f64 reference, on sampled rows across all columns and every row of sampled columns, with both sides of the first tile's edge among them when the output reaches it. It SHALL run at the planned M, at 37 rows fewer, and at half of it with the manifest's grid. Neighbouring blocks SHALL have different scales on both sides.
 
 #### Scenario: Flash Next on GB10
 - **WHEN** `verify --prefill-tokens 16384` runs for Flash Next on a GB10
@@ -14,7 +14,7 @@ For each MXFP8 prefill GEMM, `verify` SHALL quantize random BF16 rows on the GPU
 
 ### Requirement: The MXFP8 GEMM check covers writes, refusals and ordering
 
-An MXFP8 GEMM's row SHALL fail if a row past M is written, if misaligned values or scales are not refused by their alignment check, or if a copy on another stream completes while the largest GEMM is held at a host gate.
+The output SHALL be allocated and filled with sentinels to the end of M's last tile, and at least one row past M. An MXFP8 GEMM's row SHALL fail if a row past M is written, if misaligned values or scales are not refused by their alignment check, or if a copy on another stream completes while the largest GEMM is held at a host gate.
 
 #### Scenario: Rows past M
 - **WHEN** the GEMM stores every row of its last tile
@@ -35,6 +35,14 @@ With `--bench`, `verify` SHALL time the quantizer and each MXFP8 GEMM at the pla
 #### Scenario: Flash Next at 16,384 tokens on GB10
 - **WHEN** `verify --bench --prefill-tokens 16384` runs for Flash Next on spark-5
 - **THEN** every GEMM but `gemm_shared_down` runs at 60% or more of the 249 TFLOP/s peak
+
+### Requirement: A planned MXFP8 GEMM needs its quantizer
+
+`verify` SHALL fail, naming the kernel, when the plan has an MXFP8 prefill GEMM and the manifest lacks that GEMM or a generated `quant_mx8_rows`.
+
+#### Scenario: Quantizer removed
+- **WHEN** only `quant_mx8_rows` is removed from Flash Next's manifest
+- **THEN** it is named as missing
 
 ### Requirement: The silu_mul check launches the rows it has buffers for
 

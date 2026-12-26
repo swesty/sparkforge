@@ -114,3 +114,13 @@ fn decoded_rows_are_the_values_times_their_block_scale() {
     assert_eq!((v[0], v[31]), (2.0, 2.0));
     assert_eq!(v[32] as f64, 2f64.powi(-136), "the smallest product is an f32 subnormal, not zero");
 }
+
+#[test]
+fn verify_samples_stay_inside_narrow_and_ragged_outputs() {
+    for len in [1, 2, 8, 64, 127, 128, 129, 136, 16_480] {
+        let v = mx8::samples(len, 128);
+        assert!(v.windows(2).all(|w| w[0] < w[1]) && *v.last().unwrap() == len - 1 && v[0] == 0, "{len}: {v:?}");
+        assert_eq!(v.contains(&128), len > 128, "{len}: the second tile's first column");
+        assert_eq!(v.contains(&127), len > 127, "{len}: the first tile's last column");
+    }
+}

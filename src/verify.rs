@@ -2133,7 +2133,9 @@ impl Ctx<'_> {
         let largest = self.p.mx8_gemm.iter().max_by_key(|t| t.n as u64 * t.k as u64).map(|t| t.linear.clone());
         for t in self.p.mx8_gemm.clone() {
             let entry = format!("gemm_{}", t.linear);
-            let (Some((k, _)), Some(_)) = (kernel(self.g, self.e, &entry), kernel(self.g, self.e, "quant_mx8_rows")) else { continue };
+            let (Some((k, _)), Some(_)) = (kernel(self.g, self.e, &entry), kernel(self.g, self.e, "quant_mx8_rows")) else {
+                anyhow::bail!("{entry} or quant_mx8_rows is planned but not generated and loaded");
+            };
             let gm = Mx8Gemm::new(self.p, self.g, self.e, &t.linear)?;
             let (m, n, kk) = (t.m as usize, t.n as usize, t.k as usize);
             let kb = kk / mx8::BLOCK;
@@ -2174,9 +2176,12 @@ impl Ctx<'_> {
             let dot = |r: usize, j: usize| -> f64 { va[r * kk..][..kk].iter().zip(&vw[j * kk..][..kk]).map(|(&a, &b)| a as f64 * b as f64).sum() };
             let a = Mx8View { values: dq.slice(..), scales: ds.slice(..) };
             let wv = Mx8View { values: dw.slice(..), scales: dsw.slice(..) };
+            // Rows to the end of the last tile and at least one past M, so a store that ignores M
+            // lands in sentinels and not outside the allocation.
+            let rows_c = (m + 1).next_multiple_of(t.bm as usize);
             let (mut err, mut untouched) = (0f64, true);
             for (mr, manifest_grid) in [(m, false), (m.saturating_sub(37).max(1), false), ((m / 2).max(1), true)] {
-                let mut dc = s.memcpy_stod(&vec![0xffffu16; m * n])?;
+                let mut dc = s.memcpy_stod(&vec![0xffffu16; rows_c * n])?;
                 if manifest_grid {
                     crate::prefill::mx8_gemm_grid(&s, &gm, &a, &wv, &mut dc.slice_mut(..), mr, k.grid)?;
                 } else {
@@ -2184,11 +2189,7 @@ impl Ctx<'_> {
                 }
                 let c = s.memcpy_dtov(&dc)?;
                 untouched &= c[mr * n..].iter().all(|&v| v == 0xffff);
-                let bm = t.bm as usize;
-                let mut rows = vec![0, 1, bm - 1, bm, mr / 2, mr.saturating_sub(bm), mr.saturating_sub(2), mr - 1];
-                rows.retain(|&r| r < mr);
-                let mut cols: Vec<usize> = (0..16).map(|i| i * (n - 1) / 15).chain([t.bn as usize - 1, (t.bn as usize).min(n - 1)]).collect();
-                for v in [&mut rows, &mut cols] { v.sort(); v.dedup(); }
+                let (rows, cols) = (mx8::samples(mr, t.bm as usize), mx8::samples(n, t.bn as usize));
                 for &r in &rows {
                     err = err.max(max_err(&to_f32(&c[r * n..(r + 1) * n]), &par_map(n, |j| dot(r, j))));
                 }
@@ -2200,7 +2201,7 @@ impl Ctx<'_> {
             // One row of A one element past an aligned base is refused by its alignment check, and so
             // are scales one byte past.
             let refused = {
-                let mut dc = s.alloc_zeros::<u16>(n)?;
+                let mut dc = s.alloc_zeros::<u16>(t.bm as usize * n)?;
                 let by = |v: usize, sc: usize, what: &str, dc: &mut CudaSlice<u16>| {
                     let a = Mx8View { values: dq.slice(v..), scales: ds.slice(sc..) };
                     mx8_gemm(&s, &gm, &a, &wv, &mut dc.slice_mut(..), 1).is_err_and(|e| e.to_string().starts_with(what) && e.to_string().contains("aligned"))
@@ -2212,8 +2213,8 @@ impl Ctx<'_> {
                 unsafe { self.e.ctx().enable_event_tracking() };
                 let r = (|| -> Result<bool> {
                     let (s1, s2) = (self.e.ctx().new_stream()?, self.e.ctx().new_stream()?);
-                    let mut tc = s1.memcpy_stod(&vec![0xffffu16; m * n])?;
-                    let mut copy = s2.alloc_zeros::<u16>(m * n)?;
+                    let mut tc = s1.memcpy_stod(&vec![0xffffu16; rows_c * n])?;
+                    let mut copy = s2.alloc_zeros::<u16>(rows_c * n)?;
                     let tq = s1.memcpy_stod(&q)?;
                     let ta = Mx8View { values: tq.slice(..), scales: ds.slice(..) };
                     s1.synchronize()?;
@@ -2238,7 +2239,7 @@ impl Ctx<'_> {
             }
             let us = match self.ev {
                 Some(ev) => {
-                    let mut dc = s.alloc_zeros::<u16>(m * n)?;
+                    let mut dc = s.alloc_zeros::<u16>(rows_c * n)?;
                     Some(time_us_cold(&s, ev, 7, || mx8_gemm(&s, &gm, &a, &wv, &mut dc.slice_mut(..), m))?)
                 }
                 None => None,

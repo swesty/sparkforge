@@ -251,3 +251,15 @@ impl Operands {
             .collect())
     }
 }
+
+/// The rows (or columns) of a GEMM output `len` long that `verify` compares in full, sorted and all
+/// below `len`: 16 spread from end to end, the middle, the last two and both sides of the first
+/// `tile` boundary.
+pub fn samples(len: usize, tile: usize) -> Vec<usize> {
+    let last = len - 1;
+    let mut v: Vec<usize> = (0..16).map(|i| i * last / 15).chain([1, len / 2, tile - 1, tile, len.saturating_sub(tile), len.saturating_sub(2)]).collect();
+    v.retain(|&i| i < len);
+    v.sort();
+    v.dedup();
+    v
+}
