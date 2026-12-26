@@ -273,7 +273,7 @@ impl Ctx<'_> {
         let layers: Vec<mp::GroupedLayer<CudaSlice<u8>>> = ws.iter().map(|w| mp::GroupedLayer::read_back(&s, gp, &name, w)).collect::<Result<_>>()?;
         let mut a = mp::Activations { x, q, inter, acc, down_rows: None };
         let mut time = |stage: fn(&mut mp::Grouped) -> Result<()>| -> Result<f64> {
-            super::time_us(&s, iters, |i| {
+            super::time_us_rotated(&s, self.ev()?, iters, |i| {
                 let mut g = mp::Grouped::bind(e, gp, &layers[i as usize % copies], gp.tokens, routes, &mut a, Combine::Atomic)?;
                 stage(&mut g)
             })

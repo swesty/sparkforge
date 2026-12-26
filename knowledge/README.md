@@ -28,6 +28,7 @@ disagrees with `src/target.rs`.
 | page | what it holds |
 |---|---|
 | [gb10.md](gb10.md) | Hardware facts, bandwidth by access pattern, compute peaks, occupancy by register count, profiling limits, what Triton and TLX can build for GB10 |
+| [bench-timing.md](bench-timing.md) | How `verify --bench` times each row, and which isolated times from before 2026-12-25 are stale and by how much |
 | [op-catalog.md](op-catalog.md) | The op classes the planner supports, their config keys, formats, kernels and verify rows, and how one is added |
 | [architecture-patterns.md](architecture-patterns.md) | Current architecture patterns (sliding-window and global attention, looped layers, softcaps, hybrid linear attention, MoE routing variants and more), their decode cost on GB10, and sparkforge's status for each; `gaps` on Inkling 2 Mini |
 | [model-history.md](model-history.md) | How Llama 3.1 8B, Qwen3-30B-A3B and Flash Next were brought in, what went wrong, and lessons for the next model |
@@ -83,7 +84,8 @@ which measurements it rests on.
   itself plans at 235 GB/s (`target.rs`). Each page says which reference a number uses.
 - **"In the graph"** means a node-level Nsight Systems trace of the whole decode step, where kernels overlap their
   neighbours. **"Isolated"** means `sparkforge verify --bench`: back-to-back launches of one kernel, weights rotated so
-  they come from DRAM. The two differ, sometimes by 15% or more, and either can be the higher one.
+  they come from DRAM. **Isolated times of short rotated rows from before 2026-12-25 (SHA-1341) are up to about 13% too
+  low;** [bench-timing.md](bench-timing.md) has each row's error and new time. The two differ, sometimes by 15% or more, and either can be the higher one.
 - **An isolated gain does not predict a step gain.** In a third-party study on a DGX Spark (Qwen3-1.7B, PyTorch), a
   fused attention-prelude kernel that was 3.91× faster alone made the prefill-heavy workload 1.010× faster. Its author
   warns that the 3.91× baseline was a Python loop of 8 launches. A SwiGLU candidate in the same study "won" by
