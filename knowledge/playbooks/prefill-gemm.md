@@ -6,16 +6,16 @@ Author: swesty
 
 # Playbook: prefill GEMMs (NVFP4 W4A4 and MXFP8, M of 1,024 and up)
 
-Last checked: 2026-12-25 (the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
+Last checked: 2026-12-26 (the MXFP8 GEMM built and timed in SHA-776, at `becdc36`; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
 `0aec3f1`, before that change, in SHA-1314; the BF16 GEMM at M = 16,384 measured in SHA-777 at `ee43c07`, run
 probes:runs/2026-12-25-SHA-777-moe-prefill-layer-cycle5; published work searched for 2025-01-01 to 2026-12-20 in the
-SHA-759 planning check, to 2026-12-24 in SHA-1314's and to 2026-12-25 in SHA-1323's; FlashInfer 0.7.7 measured on
+SHA-759 planning check, to 2026-12-24 in SHA-1314's, to 2026-12-25 in SHA-1323's and, for MXFP8, to 2026-12-26 in SHA-776's; FlashInfer 0.7.7 measured on
 spark-5 in SHA-1261, added in SHA-1267; the Narrow Kernels post and the papers it cites, read 2026-12-24 in SHA-1318).
 Labels and source names are defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** the projections of Flash Next at prompt-chunk sizes: `y = x Wᵀ` with M tokens, FP4 (NVFP4, block 16) or
 FP8 (MXFP8, block 32) weights and activations. SHA-759 is the NVFP4 W4A4 GEMM, built as Flash Next's grouped routed-expert kernels; SHA-777 wraps them in a checked
-MoE-layer call that no Flash Next prefill calls yet; SHA-776 is the MXFP8 GEMM, not built.
+MoE-layer call that no Flash Next prefill calls yet; SHA-776 is the dense MXFP8 GEMM, built and checked but called by no prefill yet.
 Decode GEMVs (M = 1) are in [gemv-m1.md](gemv-m1.md), MTP verify rows in [gemv-m2-5.md](gemv-m2-5.md), grouped MoE
 prefill (SHA-777) in [moe-grouped-gemv.md](moe-grouped-gemv.md).
 
@@ -39,7 +39,7 @@ The grouped kernels' counters are under "Where the 16K layer's time goes".
 
 ## Current best on GB10
 
-sparkforge has no dense NVFP4 or MXFP8 prefill GEMM. Its BF16 GEMM reaches 65.6–75.1 TFLOPS at M = 2,048 against
+sparkforge has no dense NVFP4 prefill GEMM; its MXFP8 one has its own section below. Its BF16 GEMM reaches 65.6–75.1 TFLOPS at M = 2,048 against
 cuBLAS's 81.3–100.8 (measured: PR #27, SHA-751, `docs/kernels.md`).
 
 At M = 16,384 the same BF16 template runs Flash Next's MoE-layer GEMMs (SHA-777), all three on a 128 × 256 × 32 tile
@@ -62,6 +62,35 @@ its 256 CTAs are 5.33 waves on 48 SMs, the last a third full (arithmetic; `gate_
 output is 33.5 MB, twice a BF16 one. SHA-777's planning check had predicted about 0.6 ms at 70 TFLOPS (unverified
 arithmetic then; measured 0.89 to 1.0 ms now). Decision experiment: an Nsight Compute run of `gemm_moe_router` at M = 16,384
 for achieved occupancy, tail-wave time and DRAM write bytes.
+
+### sparkforge MXFP8 (SHA-776)
+
+Measured: `verify --bench` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-26, vLLM lane resident and serving
+nothing) at sparkforge `becdc36`, medians [range] of 3 runs, each run the median of 7 launches timed alone after an L2
+eviction, probes:runs/2026-12-26-SHA-776-mxfp8-gemm-m4096-r1 to -r3 and -m16384-r1 to -r3. The percentage is of 249 TFLOPS.
+The quantizer is not in the GEMM's time, as it is not in FlashInfer's below.
+
+| linear | N × K | M = 4,096 | M = 16,384 |
+|---|---|---|---|
+| `gdn_in_proj` | 16,480 × 2,560 | 2,008 µs [2,004–2,014], 69% | 7,876 µs [7,770–8,106], 71% |
+| `gdn_out_proj` | 2,560 × 6,144 | 843 µs [842–847], 61% | 3,161 µs [3,149–3,163], 65% |
+| `qsa_in_proj` | 13,952 × 2,560 | 1,714 µs [1,706–1,724], 69% | 6,540 µs [6,526–6,671], 72% |
+| `qsa_o_proj` | 2,560 × 6,144 | 842 µs [842–843], 61% | 3,158 µs [3,156–3,166], 66% |
+| `shared_gate_up` | 1,280 × 2,560 | 172 µs [170–172], 63% | 621 µs [620–622], 70% |
+| `shared_down` | 2,560 × 640 | 116 µs [114–117], 47% | 479 µs [472–483], 45% |
+
+- **Design:** hardware block scaling (`mma.sync kind::mxf8f6f4.block_scale` m16n8k32), one 128 × 128 × 64 tile for every
+  shape, 2 stages of TMA box copies, 8 warps, 34,832 B of shared memory, two blocks per SM, N walked in groups whose
+  weights fit half of L2, and the output tile transposed through shared memory. 128 registers a thread and 0 bytes of
+  spill (measured: probes:SHA-776-mxfp8-prefill-gemm/registers-16384.txt).
+- **Against FlashInfer 0.7.7's best MXFP8 backend at M = 4,096** (table below, another session): `gdn_in_proj` takes 8%
+  less time than b12x on a slightly smaller N (16,384). cuDNN is still faster on the other three: 732 µs on
+  2,560 × 6,144 (13% less), 165.5 on 1,280 × 2,560 (4% less) and 105.5 on 2,560 × 640 (9% less).
+- **`shared_down` cannot reach 60%.** At 16,384 rows it reads 10.8 MB of activations and 1.7 MB of weights and writes
+  83.9 MB of BF16, 96 MB in all: at least 367 µs at 262.6 GB/s, so at most 59% of peak (arithmetic).
+- **`quant_mx8_rows`** (BF16 to E4M3 with a UE8M0 scale per 32): 488 µs for 16,384 × 2,560, 1,207 for × 6,144 and 99 for
+  × 640, about its DRAM floor of 3 bytes a value (arithmetic: 479 µs for the first).
+- **Error:** 3.8e-3 at most for every K (640, 2,560, 6,144), which is BF16 output rounding (2⁻⁸ = 3.9e-3).
 
 ### sparkforge grouped NVFP4 W4A4 routed experts (SHA-759, SHA-1323)
 
@@ -266,6 +295,16 @@ faster kernel.
 
 ## Tried, and what happened
 
+For the MXFP8 GEMM, in SHA-776's prototype (measured on spark-5, 2026-12-26, probes:SHA-776-mxfp8-prefill-gemm/proto; one
+configuration repeated within a session differed by up to 24%, so read only the large gaps):
+
+- **Scaling in software caps the kernel near 60% of peak.** Each 32-value block needs its own product before it can be
+  scaled, so the accumulator is written twice as often. Hardware block scaling removes the cost.
+- **16-byte `cp.async` loads cap it at 41–52%** with everything else removed; TMA box copies replaced them. With neither
+  software scaling nor `cp.async` loads the loop runs at 90%, and at 96% without stores.
+- **Many small warp tiles (24–32 warps) spill registers** and ran at 8–35%.
+- **Out-of-bounds TMA rows arrive as zeros,** so a ragged M and an N of 128.75 tiles need no code of their own.
+
 In SHA-1323 (measured on spark-5 as in "Current best"; patches, runner and table in probes:SHA-1323-two-blocks, runs
 probes:runs/2026-12-25-SHA-1323-r*). Whole layer in ms, median [range]. A run counts only if the vLLM lane served no
 token and no other sparkforge ran during it:
@@ -334,8 +373,8 @@ made real-text prefill slower (5.43 → 5.77 s). Its limit at 4,096-token chunks
 
 ## Published, not yet tried on GB10
 
-Searched 2025-01-01 to 2026-12-20 (SHA-759 planning check), then to 2026-12-24 (SHA-1314) and 2026-12-25 (SHA-1323),
-for sm_120 and sm_121 block-scaled FP4 GEMMs and grouped MoE GEMMs. Every row is published, not yet tried on GB10; numbers are the authors', on the GPU named.
+Searched 2025-01-01 to 2026-12-20 (SHA-759 planning check), then to 2026-12-24 (SHA-1314), 2026-12-25 (SHA-1323) and, for
+MXFP8, 2026-12-26 (SHA-776), for sm_120 and sm_121 block-scaled FP4 GEMMs and grouped MoE GEMMs. Every row is published, not yet tried on GB10; numbers are the authors', on the GPU named.
 
 | technique | source, license, date | reported result | what it would test here |
 |---|---|---|---|
@@ -352,6 +391,9 @@ for sm_120 and sm_121 block-scaled FP4 GEMMs and grouped MoE GEMMs. Every row is
 | Grouped W4A4 MoE with one 512-thread block per SM over 64 rows × 256 weight columns | [niko1221/strata](https://github.com/niko1221/strata) `engine/src/prefill/moe_fp4_tc.cu`, MIT, `464a7bde`, 2026-12-25, read the same day; builds for sm_120 and sm_121 | no number copied | One wide block against two narrow ones: whether sharing one expert's token rows over 256 columns lowers `gate_up`'s load cost |
 | 128-token blocks for short dense NVFP4 chunks on sm_121 | jesdga95/basalt PR #4117, MIT, opened 2026-12-22, still open | see the PR; no number copied | Tile height for short chunks, not 16K |
 | Slicing the HyperConnection prefill into 256–320-token pieces that stay in L2, with 64 × 64 TMA tiles for medium widths | jesdga95/basalt PR #4022, MIT, opened 2026-12-22, still open | GB10, the authors' own: 16,384-token prefill 1.37% faster | Keeping an intermediate in L2 instead of DRAM, the idea `down`'s 59 MB intermediate would need |
+| cuDNN in place of b12x for dense MXFP8 above M = 1,024 on SM12x | FlashInfer PR #11292, Apache-2.0, open, read 2026-12-26 | 1.07–1.22× | Agrees with the table above: cuDNN is the bar at M = 4,096 on three of the four shapes |
+| MXFP8 tile groups sized to L2 | FlashInfer PR #11140, Apache-2.0, open, read 2026-12-26 (part of its text only) | not copied | What `group_n` already does here; its group rule against ours (half of L2) |
+| MXFP8 GEMM walking N in windows, with TMA loads | jesdga95/basalt PRs #4610 and #4647, MIT, open, read 2026-12-26 | TMA faster than 16-byte copies | Nothing new: SHA-776 measured the same and ships TMA loads |
 
 Rejected: nothing found needs `wgmma`, `tcgen05` or TMEM; the TMA-based designs (Colfax, sm120_nvfp4_ops) use TMA
 without multicast, which GB10 has. Except where a row names GB10 or sm_121, they were tuned on 170–188-SM parts with
@@ -379,7 +421,7 @@ about 1.8 TB/s, so their tiles and wave counts are starting points to re-derive.
   weight half is worth more than the 1.3% run-to-run spread. `verify --bench --moe-routes`, lane up.
 - **Does chaining N tiles in one block help `down`?** v6's `down` spent 29% of its samples in the prologue. Decision
   experiment: on the shipped kernels, run 2 and 4 consecutive N tiles per block and time `down` at 4K and 16K, lane up.
-- **What does the 70% kernel on `out` look like?** FlashInfer's cuDNN backend reaches 70–71% of peak on `out` at
+- **What does the 70% kernel on `out` look like?** (Still open after SHA-776, whose kernel is at 61% there at M = 4,096.) FlashInfer's cuDNN backend reaches 70–71% of peak on `out` at
   M = 4,096 in both formats, and b12x is 1.9× slower than cuDNN on MXFP8 `out` at that M while it wins at M ≤ 128.
   Decision experiment (SHA-759, SHA-776): under Nsight Compute on spark-5, as root, capture the best backend's kernel
   for `out` at M = 4,096 in each format (tile shape, CTAs per SM, registers, issued `mma` shape, shared-memory stages),
@@ -400,15 +442,15 @@ about 1.8 TB/s, so their tiles and wave counts are starting points to re-derive.
   `qsa_qk_norm_rope_kv_append`). Fusing it needs a head's 256 columns in one CTA for the norm, and `mma.sync` gives no
   free time to hide it in, so the saving is the traffic less the epilogue's instructions. The post's own compiled
   baseline moved no more DRAM bytes than its fused kernel, so the traffic saving may not appear if L2 holds the
-  intermediates; at M = 4,096 they are 59 MB against GB10's 24 MiB. Decision experiment (SHA-776): build the GEMM plain, then with the epilogue, and time plain + separate kernel against fused at
+  intermediates; at M = 4,096 they are 59 MB against GB10's 24 MiB. Decision experiment (the plain GEMM is built, SHA-776): add the epilogue, and time plain + separate kernel against fused at
   M = 1,024 and 4,096 in one session, reading DRAM bytes for each under Nsight Compute. Compare the outputs
   first: the fused kernel skips the BF16 rounding between the GEMM and the norm, so its q, K and V need not match the
   separate kernel's bits. Both must be within `verify`'s tolerance of the f64 reference, with the fused error no larger
   than the separate one's. Then fuse if the separate pair is slower by more than the session's noise.
-- **Does an FP8 `mma.sync` GEMM lose accuracy as K grows?** The post found two FP8 routes on Hopper whose error
+- **Closed (SHA-776) for BF16 output: does an FP8 `mma.sync` GEMM lose accuracy as K grows?** `verify`'s worst error is
+  3.79e-3 at K = 640, 2,560 and 6,144 (M = 16,384), which is BF16 output rounding; growth below that rounding would not show. The post found two FP8 routes on Hopper whose error
   against an FP64 reference grew with K, and fixed them by promoting the accumulators at a cost of 5% of kernel time
-  (published, 2026-12-23, H200; not yet tried on GB10, where the instruction differs). Decision experiment (SHA-776):
-  compare `verify`'s error at K = 640, 2,560 and 6,144 with every other setting fixed.
+  (published, 2026-12-23, H200).
 - **Does the bar change with clocks locked or with the activation quantisation counted?** Neither was measured. Decision
   experiment: repeat the FlashInfer `qkvz` and `out` cells at M = 4,096 with clocks locked and with the activation
   quantiser inside the timed region, in one session.
