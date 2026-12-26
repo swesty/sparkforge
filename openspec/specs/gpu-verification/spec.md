@@ -1018,7 +1018,7 @@ With `--bench`, a back-to-back row whose launch n reads copy n mod copies of its
 
 ### Requirement: MXFP8 prefill GEMMs are checked from quantized activations
 
-For each MXFP8 prefill GEMM, `verify` SHALL quantize random BF16 rows on the GPU and check the GEMM of those rows against an f64 reference, on sampled rows across all columns and every row of sampled columns, with both sides of the first tile's edge among them when the output reaches it. It SHALL run at the planned M, at 37 rows fewer, and at half of it with the manifest's grid. Neighbouring blocks SHALL have different scales on both sides.
+For each MXFP8 prefill GEMM, `verify` SHALL quantize random BF16 rows on the GPU and check the GEMM of those rows against an f64 reference, on sampled rows across all columns and every row of sampled columns, with both sides of the first tile's edge among them when the output reaches it. It SHALL run at the planned M, at 37 rows fewer, and at half of it (rounded down) with the manifest's grid, the last two at no fewer than 1 row. Neighbouring blocks SHALL have different scales on both sides.
 
 #### Scenario: Flash Next on GB10
 - **WHEN** `verify --prefill-tokens 16384` runs for Flash Next on a GB10
@@ -1027,6 +1027,10 @@ For each MXFP8 prefill GEMM, `verify` SHALL quantize random BF16 rows on the GPU
 #### Scenario: Mutations are caught
 - **WHEN** the GEMM reads the first 32-block's scales for the second, or drops the last K step, or scales both rows of a lane's pair by the first row's scale
 - **THEN** every GEMM's row fails
+
+#### Scenario: Short plans
+- **WHEN** the planned M is 1, 37 or 38
+- **THEN** the shorter runs have 1 and 1 rows, 1 and 18 rows, or 1 and 19 rows
 
 ### Requirement: The MXFP8 GEMM check covers writes, refusals and ordering
 

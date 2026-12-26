@@ -1011,7 +1011,7 @@ For each MXFP8 prefill plan, codegen SHALL generate `gemm_<linear>` with N, K, t
 
 #### Scenario: At the top of the range
 - **WHEN** a block's largest magnitude is 448, and another's is 450
-- **THEN** the first gets scale 1 and code 0x7E, and the second scale 2 and code 0x76
+- **THEN** the first gets scale 1 and code 0x7E for 448 or 0xFE for -448, and the second scale 2 and code 0x76 for 450 or 0xF6 for -450
 
 #### Scenario: Zero block
 - **WHEN** a block holds only zeros
