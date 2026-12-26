@@ -73,41 +73,54 @@ fn block_rows_follow_the_average_rows_per_expert() {
 }
 
 #[test]
-fn stages_are_the_most_that_fit_a_gb10_block() {
+fn stages_are_the_most_that_fit_two_blocks_on_a_gb10_sm() {
+    // Half of an SM's 102,400 B, less the 1,024 B the driver reserves for each block.
+    assert_eq!(plan::smem_for_blocks_per_sm(2, &GB10), 50_176);
+    assert_eq!(plan::smem_for_blocks_per_sm(1, &GB10), GB10.smem_per_block_optin);
     // BM = 128: a stage is 128 x 80 (A) + 128 x 8 (A scales) + 16 x 544 (packed tiles) + 8 x 128
-    // (weight scales) = 20,992 B; 4 stages plus 128 x 8 B of row tokens and weights = 84,992 B.
+    // (weight scales) = 20,992 B; 2 stages plus 128 x 8 B of row tokens and weights = 43,008 B, over
+    // gate_up's epilogue floor of 128 x 68 f32 (34,816 B). 3 stages (64,000 B) leave no second block.
     let g = grouped(16_384);
-    assert_eq!((g.gate_up_stages, g.gate_up_smem), (4, 84_992));
-    assert_eq!((g.down_stages, g.down_smem), (4, 84_992));
-    assert!(g.gate_up_smem <= GB10.smem_per_block_optin && g.down_smem <= GB10.smem_per_block_optin);
-    // BM = 64: 5,120 + 512 + 8,704 + 1,024 = 15,360 B a stage; 4 of them plus 512 = 61,952 B.
-    let g = grouped(4_096);
-    assert_eq!((g.gate_up_stages, g.gate_up_smem), (4, 61_952));
+    assert_eq!((g.gate_up_stages, g.gate_up_smem), (2, 43_008));
+    assert_eq!((g.down_stages, g.down_smem), (2, 43_008));
+    // BM = 64: 5,120 + 512 + 8,704 + 1,024 = 15,360 B a stage; 3 of them plus 512 = 46,592 B.
+    let g4 = grouped(4_096);
+    assert_eq!((g4.gate_up_stages, g4.gate_up_smem), (3, 46_592));
+    assert_eq!((g4.down_stages, g4.down_smem), (3, 46_592));
+    // With the 128 registers a thread `__launch_bounds__` holds the kernels to, two blocks fit; with 136 one.
+    for smem in [g.gate_up_smem, g.down_smem, g4.gate_up_smem, g4.down_smem] {
+        assert_eq!(plan::ctas_per_sm(256, 128, smem, &GB10), 2);
+        assert_eq!(plan::ctas_per_sm(256, 136, smem, &GB10), 1);
+    }
 }
 
 #[test]
-fn a_49152_byte_target_gets_no_grouped_plan_and_a_note() {
-    // Two stages are 2 x 20,992 = 41,984 B, but the gate_up epilogue stages 128 rows x 132 f32 =
-    // 67,584 B (plus 1,024 B of row tokens and weights): 68,608 B > 49,152.
-    let small = Target { smem_per_block_optin: 49_152, ..GB10 };
+fn a_40960_byte_target_gets_no_grouped_plan_and_a_note() {
+    // Two stages of 20,992 B plus 1,024 B of row tokens and weights: 43,008 B > 40,960.
+    let small = Target { smem_per_block_optin: 40_960, ..GB10 };
     let p = plan_at(&raw(), 16_384, &small);
     assert!(p.moe_prefill.is_none());
-    let n = note_with(&p, "grouped W4A4 prefill GEMMs need 68608 B").expect("a note names the shared memory");
-    assert!(n.contains("49152 B per-block limit"), "{n}");
-    // At 4,096 tokens (BM = 64) the floor is 64 x 132 x 4 + 512 = 34,304 B: 2 stages of 15,360 fit
-    // under it, 3 (46,080 + 512) too, 4 (61,952) do not.
-    let g = plan_at(&raw(), 4_096, &small).moe_prefill.expect("BM = 64 fits 49,152 B");
-    assert_eq!((g.gate_up_stages, g.gate_up_smem, g.down_stages, g.down_smem), (3, 46_592, 3, 46_592));
+    let n = note_with(&p, "grouped W4A4 prefill GEMMs need 43008 B").expect("a note names the shared memory");
+    assert!(n.contains("above the 40960 B a block may take with 2 on an SM"), "{n}");
+    // At 4,096 tokens (BM = 64) 2 stages of 15,360 B plus 512 fit; 3 (46,592 B) do not.
+    let g = plan_at(&raw(), 4_096, &small).moe_prefill.expect("BM = 64 fits 40,960 B");
+    assert_eq!((g.gate_up_stages, g.gate_up_smem, g.down_stages, g.down_smem), (2, 31_232, 2, 31_232));
 }
 
 #[test]
 fn a_target_that_cannot_hold_two_stages_gets_a_note() {
-    // At 4,096 tokens (BM = 64), 2 stages need max(30,720, 33,792 epilogue) + 512 = 34,304 B.
+    // At 4,096 tokens (BM = 64), 2 stages need max(30,720, 17,408 epilogue) + 512 = 31,232 B.
     let tiny = Target { smem_per_block_optin: 30_000, ..GB10 };
     let p = plan_at(&raw(), 4_096, &tiny);
     assert!(p.moe_prefill.is_none());
-    let n = note_with(&p, "grouped W4A4 prefill GEMMs need 34304 B").expect("a note names the shared memory");
-    assert!(n.contains("30000 B per-block limit"), "{n}");
+    let n = note_with(&p, "grouped W4A4 prefill GEMMs need 31232 B").expect("a note names the shared memory");
+    assert!(n.contains("above the 30000 B a block may take with 2 on an SM"), "{n}");
+    // The SM's memory decides on its own: 49,152 / 2 - 1,024 = 23,552 B a block, under GB10's per-block limit.
+    let small_sm = Target { smem_per_sm: 49_152, ..GB10 };
+    let p = plan_at(&raw(), 4_096, &small_sm);
+    assert!(p.moe_prefill.is_none());
+    let n = note_with(&p, "grouped W4A4 prefill GEMMs need 31232 B").expect("a note names the shared memory");
+    assert!(n.contains("above the 23552 B a block may take with 2 on an SM"), "{n}");
 }
 
 #[test]
@@ -146,9 +159,9 @@ fn sparkforge_plan_prints_both_grouped_kernels() {
     // accumulator = 0.5 MiB per N-tile, so all 20 fit (G = 20, 10 MiB).
     let line = |k: &str| text.lines().find(|l| l.trim_start().starts_with(k)).unwrap_or_else(|| panic!("no {k} line in:\n{text}"));
     let gu = line("gemm_moe_gate_up_fp4");
-    assert!(gu.contains("tile 64x128x128") && gu.contains("stages 4") && gu.contains("smem  61952"), "{gu}");
+    assert!(gu.contains("tile 64x128x128") && gu.contains("stages 3") && gu.contains("smem  46592"), "{gu}");
     let dn = line("gemm_moe_down_fp4");
-    assert!(dn.contains("tile 64x128x128") && dn.contains("stages 4") && dn.contains("smem  61952") && dn.contains("G=20"), "{dn}");
+    assert!(dn.contains("tile 64x128x128") && dn.contains("stages 3") && dn.contains("smem  46592") && dn.contains("G=20"), "{dn}");
 }
 
 // ---- host quantizer (task 4.1) ----
@@ -395,6 +408,35 @@ fn the_staged_references_match_values_worked_by_hand() {
 
 use sparkforge::codegen::{self, MOE_PREFILL_KERNELS};
 
+/// Whether `mp_down`'s one read of the token indices sits before the whole loop nest that adds, and
+/// nothing inside that nest reads them again.
+fn indices_read_before_the_add_loop(body: &str) -> bool {
+    let add = body.find("mp_red_bf16x2(").expect("mp_down adds with mp_red_bf16x2");
+    let nest = body[..add].rfind("for (int mi = 0;").expect("the loop nest around the add");
+    body[..nest].matches("row_token[").count() == 1 && !body[nest..].contains("row_token")
+}
+
+/// `mp_down`'s adds (SHA-1314: 43% of `down`'s samples waited on a token index read again before each
+/// atomic): every index is read before the loop that adds, and the add is a global reduction that
+/// returns nothing, not `atomicAdd`, which compiles to `ATOM`.
+#[test]
+fn down_reads_its_token_indices_before_the_first_add_and_adds_with_red() {
+    let g = codegen::generate(&plan_at(&raw(), 16_384, &GB10));
+    let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
+    let from = src.find("__forceinline__ void mp_down(").expect("mp_down");
+    let body = &src[from..from + src[from..].find("\nextern \"C\"").expect("the kernel after mp_down")];
+    assert!(indices_read_before_the_add_loop(body), "the token indices are read once, before the loop that adds");
+    // The same read moved into that loop, just before each add, is still one read ahead of the add in the text.
+    let read = body.find("tok[mi][hf] = row_token[").expect("the cached read");
+    let end = read + body[read..].find(';').unwrap();
+    let inside = format!("{};{}", &body[..read], &body[end + 1..])
+        .replace("mp_red_bf16x2(", "const unsigned t = row_token[first + lr];\n          mp_red_bf16x2(");
+    assert_eq!(inside.matches("row_token[").count(), 1);
+    assert!(!indices_read_before_the_add_loop(&inside), "a read inside the loop is caught");
+    assert!(!body.contains("atomicAdd"), "mp_down has no returning atomic");
+    assert!(src.contains("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;"));
+}
+
 #[test]
 fn flash_next_generates_the_five_grouped_prefill_kernels_with_planned_shapes() {
     let p = plan_at(&raw(), 16_384, &GB10);
@@ -407,17 +449,22 @@ fn flash_next_generates_the_five_grouped_prefill_kernels_with_planned_shapes() {
     }
     let entry = |k: &str| g.kernels.iter().find(|e| e.entry == k).unwrap();
     // gate_up: I/64 = 10 column blocks by the 1,792 M-tile bound, the plan's shared memory.
-    assert_eq!((entry("gemm_moe_gate_up_fp4").grid, entry("gemm_moe_gate_up_fp4").dyn_smem), ([10, 1792, 1], 84_992));
+    assert_eq!((entry("gemm_moe_gate_up_fp4").grid, entry("gemm_moe_gate_up_fp4").dyn_smem), ([10, 1792, 1], 43_008));
     // down: one N group (G = 2) per launch.
-    assert_eq!((entry("gemm_moe_down_fp4").grid, entry("gemm_moe_down_fp4_ordered").dyn_smem), ([2, 1792, 1], 84_992));
+    assert_eq!((entry("gemm_moe_down_fp4").grid, entry("gemm_moe_down_fp4_ordered").dyn_smem), ([2, 1792, 1], 43_008));
     // Every shape is a constexpr from the plan; QH = 1,280 + 160, QI = 320 + 40 padded to 368.
     for line in ["constexpr int E = 512, TOPK = 10, H = 2560, I = 640, TOKENS = 16384;",
-        "constexpr int BM = 128, BN = 128, BK = 128, THREADS = 256, GROUP = 2;",
-        "constexpr int GU_STAGES = 4, DN_STAGES = 4;", "constexpr int QH = 1440, QI = 368;",
-        "static_assert(GU_MAIN + BM * 8 == 84992", "static_assert(DN_MAIN + BM * 8 == 84992"] {
+        "constexpr int BM = 128, BN = 128, BK = 128, THREADS = 256, GROUP = 2;", "constexpr int BLOCKS_PER_SM = 2;",
+        "constexpr int GU_STAGES = 2, DN_STAGES = 2;", "constexpr int QH = 1440, QI = 368;",
+        "static_assert(GU_MAIN + BM * 8 == 43008", "static_assert(DN_MAIN + BM * 8 == 43008"] {
         assert!(src.contains(line), "model.cu lacks `{line}`");
     }
     assert!(src.contains("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64"));
+    // The three GEMM entries are compiled for two blocks on an SM, so at most 128 registers a thread.
+    for k in ["gemm_moe_gate_up_fp4", "gemm_moe_down_fp4", "gemm_moe_down_fp4_ordered"] {
+        let entry = format!("__global__ void __launch_bounds__(moe_prefill_ns::THREADS, moe_prefill_ns::BLOCKS_PER_SM)\n{k}(");
+        assert!(src.contains(&entry), "{k} has no two-block launch bound");
+    }
     // The per-linear prefill GEMMs of the experts have no source and are never generated.
     for k in ["gemm_expert_gate_up", "gemm_expert_down"] {
         assert!(codegen::kernel_body(src, k).is_none(), "{k} has no source");

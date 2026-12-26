@@ -46,15 +46,16 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 /// (`0aec3f1`, `sparkforge plan <config> --json --ctx 4096 --bf16-storage checkpoint` and
 /// `sparkforge emit <config> --ctx 4096 --bf16-storage checkpoint`), plus the MoE-layer prefill plan
 /// merged after it (SHA-777: Flash Next's `moe_layer_prefill` and its layer kernels, Inkling's note
-/// that it gets none; the other two are unchanged): the first 16 hex digits of plan.json's SHA-256
-/// and the cache key.
+/// that it gets none; the other two are unchanged), SHA-1323's change to the grouped prefill GEMMs
+/// of both, and the MXFP8 prefill GEMMs (SHA-776: Flash Next's `mx8_gemm` and their kernels; the
+/// other three are unchanged): the first 16 hex digits of plan.json's SHA-256 and the cache key.
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
     for (config, key, plan_digest) in [
-        ("configs/inkling-2-mini.json", "4fe005256e36f0bc", "7fcc65e32de7cc71"),
+        ("configs/inkling-2-mini.json", "70143d967806720d", "264fdc34e976b4a0"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "effcc313be0a05c0", "eb36d58ed25e6e9c"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "41120ba4cfb671bd", "6b1cef18b00dab22"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();
@@ -405,6 +406,27 @@ fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
     let want = |m: u32, u: u32| WidthStep { rows: m, u: Some(u), width_us: 2.0 * dense + 150.0 + 48.0 * 65.0,
         m1_us: m as f64 * (dense + 100.0 + 48.0 * 40.0), kernels: timed.len() + 1 };
     assert_eq!(est, vec![want(5, 33), want(8, 53)]);
+    // Under the default `auto` storage the HyperConnection down kernels are 12-bit: their M = 1 rows
+    // are timed with planted escapes and their width variants without, so the M = 1 side takes the
+    // `escape-free` row. The planted-escape time changes neither sum, the escape-free time moves
+    // the M = 1 side alone, and without the escape-free row the width has no estimate.
+    let pa = plan::build_stored(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![5, 8] }, plan::Bf16Storage::Auto).unwrap();
+    assert!(pa.gemv_widths.iter().any(|g| g.linear == "hc_down_inject" && g.bf12), "auto packs the HyperConnection down widths");
+    let mut packed = rows.clone();
+    for l in ["hc_down_inject", "hc_down_final"] {
+        packed.push(row(format!("gemv_{l} escape-free"), 1.0));
+        packed.iter_mut().find(|r| r.kernel == format!("gemv_{l}")).unwrap().us = Some(5.0);
+    }
+    assert_eq!(width_step_estimates(&pa, &packed), est, "the planted-escape M = 1 time changes neither sum");
+    let missing: Vec<Row> = packed.iter().filter(|r| r.kernel != "gemv_hc_down_inject escape-free").cloned().collect();
+    assert_eq!(width_step_estimates(&pa, &missing), vec![], "no escape-free M = 1 time, no estimate");
+    let mut slower_free = packed.clone();
+    slower_free.iter_mut().find(|r| r.kernel == "gemv_hc_down_inject escape-free").unwrap().us = Some(2.0);
+    let moved = width_step_estimates(&pa, &slower_free);
+    assert_eq!(moved.iter().map(|w| w.width_us).collect::<Vec<_>>(), est.iter().map(|w| w.width_us).collect::<Vec<_>>());
+    for (a, b) in moved.iter().zip(&est) {
+        assert!((a.m1_us - b.m1_us - a.rows as f64 * pt("hc_down_inject")).abs() < 1e-9, "{a:?} against {b:?}");
+    }
     let mut slower = rows.clone();
     for r in slower.iter_mut().filter(|r| r.kernel.starts_with("gemv_shared_")) { r.us = r.us.map(|t| 10.0 * t); }
     assert_eq!(width_step_estimates(&p, &slower), est, "the standalone shared-expert times change neither sum");
@@ -530,29 +552,52 @@ fn a_staging_clause_reports_bits_and_share_of_m1() {
     assert_eq!(staging_clause("x through L1/L2", 0, None, None, false), "; x through L1/L2 (0 B): ROWS DIFFER FROM M = 1");
 }
 
-/// Under `auto` storage Flash Next's HyperConnection down linears are stored in 12 bits, and there
-/// is no 12-bit HyperConnection down width kernel yet: their width variants are listed as planned
-/// with the 12-bit kernel's arguments and a plan note, not dropped; `hc_up` and the checkpoint
-/// storage's BF16 down variants are generated.
+/// The weight prologue of HyperConnection down width kernel `down` in `src`: its text from its
+/// entry to its own dependency wait, which must come before its per-token loop. The search stops at
+/// the next kernel, so another kernel's wait cannot stand in; `None` when `down` has no wait there.
+fn hc_width_prologue<'a>(src: &'a str, down: &str) -> Option<&'a str> {
+    let body = &src[src.find(&format!("\n{down}("))?..];
+    let end = ["\nnamespace ", "\nextern \"C\""].iter().filter_map(|m| body[1..].find(m).map(|e| e + 1)).min().unwrap_or(body.len());
+    let kernel = &body[..end];
+    let wait = kernel.find("pdl_entry();")?;
+    (wait < kernel.find("for (int m = 0; m < M; ++m)")?).then(|| &kernel[..wait])
+}
+
+/// Under `auto` storage Flash Next's HyperConnection down linears are stored in 12 bits, and their
+/// width variants are generated with the 12-bit kernel's arguments: the 12-bit fill of the width
+/// template, which decodes the row's weights before the dependency wait. The checkpoint storage's
+/// BF16 down variants are generated with the BF16 arguments and no decode.
 #[test]
-fn a_12_bit_hyperconnection_down_width_is_listed_as_planned() {
+fn a_12_bit_hyperconnection_down_width_is_generated() {
     let build = |storage| plan::build_stored(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![5] }, storage).unwrap();
+    let source = |g: &codegen::Generated| g.files.iter().find(|(n, _)| n == "model.cu").expect("model.cu").1.clone();
+    let prologue = |g: &codegen::Generated, down: &str| -> String {
+        hc_width_prologue(&source(g), down).unwrap_or_else(|| panic!("{down} waits before its token loop")).to_string()
+    };
     let auto = build(plan::Bf16Storage::Auto);
     let g = codegen::generate(&auto);
     for down in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5"] {
         let k = g.kernels.iter().find(|k| k.entry == down).unwrap_or_else(|| panic!("{down} is in the manifest"));
-        assert_eq!(k.status, "planned", "{down}");
+        assert_eq!(k.status, "generated", "{down}");
         assert_eq!(k.args, codegen::HC_DOWN_BF12_ARGS.to_vec(), "{down}");
-        let base = down.trim_start_matches("gemv_").trim_end_matches("_m5");
-        assert!(auto.notes.iter().any(|n| n.starts_with(&format!("{down} stays planned: {base} is stored in the lossless 12-bit form"))), "{down}: note");
+        assert!(prologue(&g, down).contains("decode8("), "{down} decodes before the wait");
     }
+    assert!(!auto.notes.iter().any(|n| n.contains("stays planned: hc_down")), "{:?}", auto.notes);
+    // Without its own wait the kernel fails the check, though the kernels after it still wait.
+    let src = source(&g);
+    let at = src.find("\ngemv_hc_down_inject_m5(").expect("source");
+    let cut = at + src[at..].find("  pdl_entry();\n").expect("waits");
+    let no_wait = format!("{}{}", &src[..cut], &src[cut + "  pdl_entry();\n".len()..]);
+    assert!(hc_width_prologue(&no_wait, "gemv_hc_down_inject_m5").is_none());
+    assert!(no_wait[cut..].contains("pdl_entry();") && hc_width_prologue(&no_wait, "gemv_hc_down_final_m5").is_some());
     assert!(g.kernels.iter().any(|k| k.entry == "gemv_hc_up_m5" && k.status == "generated"));
     let checkpoint = build(plan::Bf16Storage::Checkpoint);
     let g = codegen::generate(&checkpoint);
     for down in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5"] {
-        assert!(g.kernels.iter().any(|k| k.entry == down && k.status == "generated"), "{down} under checkpoint storage");
+        let k = g.kernels.iter().find(|k| k.entry == down).unwrap_or_else(|| panic!("{down} is in the manifest"));
+        assert_eq!((k.status, k.args.clone()), ("generated", codegen::HC_DOWN_ARGS.to_vec()), "{down} under checkpoint storage");
+        assert!(!prologue(&g, down).contains("decode8("), "{down}");
     }
-    assert!(!checkpoint.notes.iter().any(|n| n.contains("stays planned: hc_down")));
 }
 
 /// A variant that reads x directly can be wider than whole staging allows: at width 8 and K =

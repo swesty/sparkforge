@@ -101,11 +101,13 @@ fn the_layer_tiles_stay_out_of_the_dense_gemm_list() {
     let p = plan_at(&raw(), 16_384, &GB10);
     assert!(p.moe_layer_prefill.is_some());
     assert!(p.gemm.is_empty(), "Flash Next plans no per-linear prefill GEMM: {:?}", p.gemm.iter().map(|g| &g.linear).collect::<Vec<_>>());
-    assert!(note_with(&p, "prefill GEMM tiles are not planned for this model yet").is_some());
+    assert!(note_with(&p, "prefill for this model is not wired yet").is_some());
+    // The layer runs the shared expert on its BF16 copy (`gemm_moe_shared_*`); the MXFP8 GEMMs of the
+    // same linears are separate kernels.
     let g = sparkforge::codegen::generate(&p);
-    let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
-    assert!(sparkforge::codegen::kernel_body(src, "gemm_shared_gate_up").is_none(), "gemm_shared_gate_up has no source");
-    assert!(g.kernels.iter().filter(|e| e.entry == "gemm_shared_gate_up").all(|e| e.status != "generated"), "gemm_shared_gate_up is not generated");
+    for e in ["gemm_shared_gate_up", "gemm_moe_shared_gate_up"] {
+        assert!(g.kernels.iter().any(|k| k.entry == e && k.status == "generated"), "{e}");
+    }
 }
 
 // ---- 2.2: `sparkforge plan` ----

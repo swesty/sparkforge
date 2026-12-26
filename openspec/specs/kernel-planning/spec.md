@@ -706,21 +706,25 @@ The grouped prefill plan SHALL use BM = 128 rows when the planned prompt tokens 
 - **WHEN** Flash Next is planned with 16,384 prompt tokens, and again with 4,096
 - **THEN** the first plan has BM = 128 (320 rows per expert on average) and the second BM = 64 (80)
 
-### Requirement: The grouped plan fits its pipeline in one block's shared memory
+### Requirement: The grouped plan fits two blocks on an SM
 
-The grouped prefill plan SHALL use the most stages among 2, 3 and 4 whose padded operand and scale buffers fit the target's shared memory per block, counting `gate_up`'s epilogue staging (BM × 132 f32) as a floor on its bytes, and SHALL record each kernel's bytes. When 2 stages do not fit, no grouped plan SHALL be recorded and a note SHALL say why.
+A grouped prefill GEMM block's shared memory SHALL be at most half the target's shared memory per SM less the 1,024 bytes reserved per block, and at most the per-block limit. The plan SHALL use the most stages among 2, 3 and 4 that fit, with `gate_up`'s epilogue (BM × 68 f32) as a floor on its bytes, and SHALL record each kernel's bytes. When 2 stages do not fit, no grouped plan SHALL be recorded and a note SHALL say why.
 
 #### Scenario: GB10
-- **WHEN** Flash Next is planned for GB10
-- **THEN** each grouped kernel's recorded shared memory is at most 101,376 bytes
+- **WHEN** Flash Next is planned for GB10 with 16,384 prompt tokens, and again with 4,096
+- **THEN** the first plan's grouped kernels get 2 stages, 43,008 bytes, and the second's 3 stages, 46,592 bytes, both within the 50,176 bytes that let two blocks share an SM
 
 #### Scenario: Smaller target
-- **WHEN** the same model is planned for 16,384 tokens on a target with 49,152 bytes per block
-- **THEN** no grouped plan is recorded, and a note names the 68,608 bytes `gate_up` needs with its epilogue and the 49,152-byte limit
+- **WHEN** the same model is planned for 16,384 tokens on a target with 40,960 bytes per block and GB10's 102,400 bytes per SM
+- **THEN** no grouped plan is recorded, and a note names the 43,008 bytes 2 stages need and the 40,960-byte limit
 
 #### Scenario: Smaller target, 4K chunk
-- **WHEN** the same model is planned for 4,096 tokens on a target with 49,152 bytes per block
-- **THEN** the grouped kernels get BM = 64 and 3 stages, 46,592 bytes
+- **WHEN** the same model is planned for 4,096 tokens on a target with 40,960 bytes per block and GB10's 102,400 bytes per SM
+- **THEN** the grouped kernels get BM = 64 and 2 stages, 31,232 bytes
+
+#### Scenario: Smaller SM
+- **WHEN** the same model is planned for 4,096 tokens on a target with 49,152 bytes per SM and GB10's 101,376 bytes per block
+- **THEN** no grouped plan is recorded, and a note names the 31,232 bytes 2 stages need and the 23,552 bytes each of two blocks may take
 
 ### Requirement: The grouped grid is bounded without reading the route table
 
@@ -914,11 +918,11 @@ When a model has a grouped W4A4 prefill plan, a BF16 router, a BF16 shared-exper
 
 ### Requirement: The MoE-layer prefill plan keeps its tiles out of the dense GEMM list
 
-The router and shared-expert tiles SHALL belong only to the MoE-layer prefill plan. The plan's prefill GEMM list, and the `gemm_<linear>` entries for the MXFP8 shared-expert linears, SHALL stay as they are without that plan.
+The router and shared-expert tiles SHALL belong only to the MoE-layer prefill plan. The plan's BF16 prefill GEMM list, and the MXFP8 GEMMs `gemm_<linear>` of the shared-expert linears, SHALL stay as they are without that plan.
 
 #### Scenario: Flash Next's MXFP8 linears
 - **WHEN** Flash Next is planned for 16,384 prefill tokens
-- **THEN** the plan still notes that its prefill GEMM tiles are not planned, and `gemm_shared_gate_up` is not generated
+- **THEN** its BF16 prefill GEMM list is empty, the plan notes that prefill for the model is not wired yet, and `gemm_shared_gate_up` (MXFP8) and `gemm_moe_shared_gate_up` (the layer's, on the BF16 copy) are both generated
 
 ### Requirement: The MoE-layer prefill plan routes in blocks of 32 tokens
 
@@ -940,3 +944,35 @@ The plan SHALL give the bytes of each scratch buffer for T tokens:
 #### Scenario: Flash Next at 16K
 - **WHEN** Flash Next is planned for 16,384 prefill tokens
 - **THEN** the scratch includes 33,554,432 B of logits, 41,943,040 B of shared gate·up rows, 20,971,520 B of shared activations and 83,886,080 B of shared output rows, and route-table space for 1,792 M-tiles
+
+### Requirement: MXFP8 linears get a prefill GEMM plan
+
+For every linear stored in MXFP8 as one matrix (not routed experts) with K a multiple of 128 and N a multiple of 8, the planner SHALL record a prefill GEMM plan of 128 x 128 x 64 tiles, 2 stages and 8 warps, with its shared-memory bytes and its blocks per SM: at most 2, and no more than the target's shared memory, threads and registers allow. N need not be a multiple of the tile.
+
+#### Scenario: Flash Next
+- **WHEN** Flash Next is planned for 16,384 prefill tokens on GB10
+- **THEN** `gdn_in_proj`, `gdn_out_proj`, `qsa_in_proj`, `qsa_o_proj`, `shared_gate_up` and `shared_down` each get the tile with 34,832 bytes and 2 blocks per SM
+
+#### Scenario: N the tile does not divide
+- **WHEN** `gdn_in_proj` (N = 16,480) is planned for 16,384 tokens
+- **THEN** its grid is 128 x 129 blocks
+
+#### Scenario: No MXFP8 linear
+- **WHEN** Llama 3.1 8B is planned
+- **THEN** its plan.json is unchanged and names no MXFP8 GEMM
+
+### Requirement: An MXFP8 linear without a prefill tile is noted
+
+When an MXFP8 linear's shape or the target's limits rule the tile out, the planner SHALL plan no prefill GEMM for it, add a note naming the linear, and still plan everything else.
+
+#### Scenario: Target too small
+- **WHEN** Flash Next is planned for a target with 20,000 bytes of shared memory per block
+- **THEN** no MXFP8 GEMM is planned, and a note names `gdn_in_proj`
+
+### Requirement: MXFP8 prefill tiles walk N inside an L2 group
+
+Each MXFP8 prefill plan SHALL carry `group_n`, the most N tiles whose E4M3 weight tiles plus the A tiles of one wave spread over them fit half of L2, or, when none fits, the group with the smallest such working set.
+
+#### Scenario: Flash Next on GB10
+- **WHEN** Flash Next is planned for GB10
+- **THEN** `group_n` is 35 for `gdn_in_proj` and `qsa_in_proj`, 8 for `gdn_out_proj` and `qsa_o_proj`, 10 for `shared_gate_up` and 20 for `shared_down`

@@ -945,9 +945,16 @@ fn a_planned_prefill_kernel_missing_from_the_manifest_is_named() {
     let gq = codegen::generate(&q);
     assert!(gq.kernels.iter().any(|k| k.entry == "gemm_qkv_proj" && k.status != "generated"));
     assert!(codegen::missing_prefill_kernels(&q, &gq).is_empty());
-    // A hybrid plan schedules no prefill kernels.
+    // A hybrid plan schedules its MXFP8 GEMMs.
     let h = load("configs/qwen3.8-flash-next-nvfp4.json");
-    assert!(codegen::missing_prefill_kernels(&h, &codegen::generate(&h)).is_empty());
+    let mut gh = codegen::generate(&h);
+    assert!(codegen::missing_prefill_kernels(&h, &gh).is_empty());
+    gh.kernels.retain(|k| k.entry != "gemm_gdn_in_proj");
+    assert_eq!(codegen::missing_prefill_kernels(&h, &gh), vec!["gemm_gdn_in_proj".to_string()]);
+    // The quantizer every MXFP8 GEMM needs is required too, on its own.
+    let mut gh = codegen::generate(&h);
+    gh.kernels.retain(|k| k.entry != "quant_mx8_rows");
+    assert_eq!(codegen::missing_prefill_kernels(&h, &gh), vec!["quant_mx8_rows".to_string()]);
 }
 
 #[test]

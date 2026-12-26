@@ -5,7 +5,8 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
-Last checked: 2026-12-24 (sparkforge SHA-979 branch at `850c42e` with main `0aec3f1` merged in, runs on spark-5 that
+Last checked: 2026-12-25 (the 12-bit HC down width kernel, SHA-1322 branch at `1771199`, runs on spark-5 that day;
+before that 2026-12-24: sparkforge SHA-979 branch at `850c42e` with main `0aec3f1` merged in, runs on spark-5 that
 day; before that 2026-12-21 at `66d0bb4`, and 2026-12-18 at
 `07e3122`, Linear SHA-979 and SHA-775; published work looked up 2026-12-02 and
 again for FlashInfer v0.7.7 in SHA-1194, its GB10 numbers added 2026-12-16 in SHA-1267, and once more on 2026-12-18
@@ -38,9 +39,10 @@ gather also need M > 1 work, owned by SHA-775, not here.
 - **`gemv_gdn_in_proj_m<M>`** runs the conv1d epilogue token by token and writes M per-token state blocks (layout
   posted on SHA-775).
 - **Dense NVFP4** keeps its M = 1 launch and K splits; **HyperConnection** keeps one CTA per down row or one warp per
-  up output, M tokens each. The down width kernel is BF16 only: under the default `--bf16-storage auto` (SHA-916)
-  Flash Next's two HC down linears are stored in 12 bits, and their width variants are listed `planned` with a plan
-  note until a 12-bit HC down width kernel exists (SHA-1322). `--bf16-storage checkpoint` generates them.
+  up output, M tokens each. Under the default `--bf16-storage auto` (SHA-916) Flash Next's two HC down linears are
+  stored in 12 bits, and their width variants read that form (SHA-1322): the 12-bit fill of the one `HC_DOWN_ROWS`
+  template decodes each weight once per launch, before the PDL wait, then runs the BF16 width kernel's per-token
+  body. `--bf16-storage checkpoint` generates the BF16 fill, whose source did not change.
 - **MoE**: `moe_router_m<M>` writes ids, weights and the ascending distinct-expert list; `moe_mixed_gate_up_m<M>` and
   `moe_mixed_down_m<M>` run on a fixed grid sized for U_max = min(M × 10, 512) groups, idle groups exiting.
 - **Every row of every width is bitwise the M = 1 kernel's row** on spark-5, for distinct rows and for all rows equal
@@ -159,13 +161,34 @@ kernel rows pass under checkpoint storage; under `auto` 121 pass and the 14 HC d
   for every token, re-reads that token's whole 4 × 2,560 state (20 KB) and recomputes the same combine and grouped
   RMSNorm behind two `__syncthreads`, so only the weight read is shared across tokens: about 6.6 MB of extra L2 reads
   and one barrier round per token. Computing the combine and norm once per token, outside the 324 row CTAs, is the
-  obvious fix; it belongs with the 12-bit HC down width kernel (SHA-1322).
+  obvious fix. SHA-1322 kept it out (the 12-bit width kernel changes only the weight prologue) and measured the slope
+  it leaves: see the 2026-12-25 run below and the open question in [hyperconnection.md](hyperconnection.md).
 - **Verify step estimates** (same method as above, with the shared expert counted once: the MixedFused layer computes
   it, so `shared_gate_up` / `shared_down` leave both sides of the sum at a mixed width). Measured at `ef7faec`
   (probes:runs/2026-12-24-SHA-979-widths-review1-checkpoint): 49.74 ms at width 5 against 149.75 ms for five
   single-token steps (3.01×), 70.95 ms at width 8 against 239.61 ms (3.38×), over 11 kernel classes. The `850c42e`
   run printed 51.29 / 75.40 ms with the shared expert in twice. Under `auto` the estimate also leaves out the
   planned HC down variants (9 classes: 43.18 ms at width 5, 63.68 ms at width 8), so it is not comparable.
+- **The 12-bit HC down width kernel (2026-12-25, spark-5, CUDA 13.0.88, driver 580.178.04, SHA-1322 branch at
+  `1771199`, `verify --bench --verify-rows 2,3,4,5,6,7,8`; probes:runs/2026-12-25-SHA-1322-widths-auto and
+  `-widths-checkpoint`, one lane stop).** All 135 kernel rows pass under both storages: under `auto` the 14 HC down
+  width variants are now generated, and every token has the 12-bit M = 1 kernel's bits. Times in µs, the 12-bit
+  kernel on escape-free packed rows against the BF16 kernel on zeroed rows, same session:
+
+  | kernel | M = 2 | M = 3 | M = 4 | M = 5 | M = 6 | M = 7 | M = 8 |
+  |---|---|---|---|---|---|---|---|
+  | `gemv_hc_down_inject_m<M>`, 12-bit / BF16 | 27.7 / 34.5 | 35.1 / 39.8 | 43.5 / 47.0 | 51.9 / 55.7 | 59.9 / 63.7 | 67.9 / 71.7 | 77.3 / 79.8 |
+  | `gemv_hc_down_final_m<M>`, 12-bit / BF16 | 27.3 / 34.2 | 34.9 / 39.5 | 43.7 / 48.2 | 51.8 / 55.4 | 59.9 / 63.9 | 67.8 / 71.7 | 75.7 / 79.9 |
+
+  The 12-bit width row's GB/s is reported over its packed bytes as a share of the escape-free 12-bit M = 1 kernel's
+  (inject 23.7 µs, 210 GB/s in this run): 85.8% at M = 2, 45.7% at M = 5, 30.7% at M = 8. The verify-step estimates
+  under `auto` now sum 11 classes, as under checkpoint: 47.72 ms at width 5 and 70.81 ms at width 8, against 49.24
+  and 71.36 ms under checkpoint in the same session. This run printed 3.06× and 3.30× less than five and eight
+  single-token steps, but its M = 1 side charged the 12-bit HC down kernels with planted escapes (inject 32.0 µs,
+  final 27.1 µs) while the width side is escape-free (23.7, 24.6 µs). With the escape-free M = 1 times, as `verify`
+  now uses (codex review cycle 3), the same rows give 2.98× and 3.21× (derived from the saved rows: 96 inject and 1
+  final launch per token). The review-cycle-2 run (`2026-12-26-SHA-1322-widths-auto-review2`) gives 2.95× and 3.19×
+  the same way.
 - **The width MoE layer against an f64 reference** (added in review): every row of every routing, the new
   `identical` routing included, sits within 3.7e-3 at widths 2–8 (tolerance 1/64).
 
