@@ -21,6 +21,10 @@
 - [x] 3.3 Update `knowledge/playbooks/hyperconnection.md`: Last checked 2026-12-25; a published row for NyoomFloat12; a "Tried" row with the 12-bit width measurements; an open question on the per-token prologue, decided by the slope from 3.1. Update `knowledge/playbooks/gemv-m2-5.md` to drop "planned until SHA-1322" and add the auto rows. Verify: `cargo test --test knowledge`.
 - [x] 3.4 `openspec validate add-bf12-hc-down-width --strict` passes. Verify: the command's output.
 
+## 4. Review
+
+- [x] 4.1 Codex cycle 3 (P2): the verify-step estimate charged the M = 1 side with the 12-bit HC down row's time with planted escapes, while the width side is escape-free. The M = 1 kernel's escape-free time is now its own timing-only row (`gemv_hc_down_inject escape-free`), the estimate's M = 1 side and the width rows' share read it, and the M = 1 row keeps its planted-escape time. Verify: `flash_next_prints_a_step_estimate_per_verify_width_with_its_u` fails on the old estimator and passes; `cargo test`; `openspec validate add-bf12-hc-down-width --strict`.
+
 ## Workflow follow-up
 
 - PR "Fixes SHA-1322", codex review, merge, then `openspec archive add-bf12-hc-down-width` in its own PR.

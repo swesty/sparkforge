@@ -55,8 +55,24 @@ and without a pending combine, and SHALL name the tokens that differ.
 
 With `--bench`, each 12-bit HyperConnection down width variant SHALL be timed on zeroed packed rows and tables (the
 escape-free workload the 12-bit M = 1 row also times) over rotated copies. It SHALL report GB/s over its packed bytes,
-as a share of the 12-bit M = 1 kernel's escape-free GB/s from the same run.
+as a share of the 12-bit M = 1 kernel's escape-free GB/s from the same run. That M = 1 time SHALL be reported as its own
+timing-only row, `<kernel> escape-free`, which carries the M = 1 row's error; the M = 1 row keeps its time with planted
+escapes.
 
 #### Scenario: 12-bit HyperConnection down at width 5
 - **WHEN** `verify --bench --verify-rows 5` runs for Flash Next with the default storage on a GB10
 - **THEN** `gemv_hc_down_inject_m5` reports its time, GB/s over the packed bytes, and its percentage of the escape-free 12-bit `gemv_hc_down_inject` GB/s from the same run
+
+### Requirement: The verify-step estimate times one workload on both sides
+
+The M = 1 side of a verify-step estimate SHALL time the workload its width side times. For a 12-bit HyperConnection
+down class, whose M = 1 row is timed with planted escapes and whose width variants are timed without, the M = 1 side
+SHALL use the M = 1 kernel's escape-free time.
+
+#### Scenario: The planted escapes do not count toward the M = 1 side
+- **WHEN** the 12-bit `gemv_hc_down_inject` row's time with planted escapes changes and its escape-free time does not
+- **THEN** neither side of any verify-step estimate changes
+
+#### Scenario: The escape-free time moves the M = 1 side alone
+- **WHEN** the 12-bit `gemv_hc_down_inject` escape-free time grows by 1 us
+- **THEN** the width-M estimate's M = 1 side grows by M times its launches per token, and its width side is unchanged

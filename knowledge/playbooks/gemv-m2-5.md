@@ -182,8 +182,13 @@ kernel rows pass under checkpoint storage; under `auto` 121 pass and the 14 HC d
 
   The 12-bit width row's GB/s is reported over its packed bytes as a share of the escape-free 12-bit M = 1 kernel's
   (inject 23.7 µs, 210 GB/s in this run): 85.8% at M = 2, 45.7% at M = 5, 30.7% at M = 8. The verify-step estimates
-  under `auto` now sum 11 classes, as under checkpoint: 47.72 ms at width 5 (3.06× less than five single-token steps)
-  and 70.81 ms at width 8 (3.30×), against 49.24 and 71.36 ms under checkpoint in the same session.
+  under `auto` now sum 11 classes, as under checkpoint: 47.72 ms at width 5 and 70.81 ms at width 8, against 49.24
+  and 71.36 ms under checkpoint in the same session. This run printed 3.06× and 3.30× less than five and eight
+  single-token steps, but its M = 1 side charged the 12-bit HC down kernels with planted escapes (inject 32.0 µs,
+  final 27.1 µs) while the width side is escape-free (23.7, 24.6 µs). With the escape-free M = 1 times, as `verify`
+  now uses (codex review cycle 3), the same rows give 2.98× and 3.21× (derived from the saved rows: 96 inject and 1
+  final launch per token). The review-cycle-2 run (`2026-12-26-SHA-1322-widths-auto-review2`) gives 2.95× and 3.19×
+  the same way.
 - **The width MoE layer against an f64 reference** (added in review): every row of every routing, the new
   `identical` routing included, sits within 3.7e-3 at widths 2–8 (tolerance 1/64).
 

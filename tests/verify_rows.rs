@@ -405,6 +405,22 @@ fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
     let want = |m: u32, u: u32| WidthStep { rows: m, u: Some(u), width_us: 2.0 * dense + 150.0 + 48.0 * 65.0,
         m1_us: m as f64 * (dense + 100.0 + 48.0 * 40.0), kernels: timed.len() + 1 };
     assert_eq!(est, vec![want(5, 33), want(8, 53)]);
+    // A 12-bit HyperConnection down kernel's M = 1 row is timed with planted escapes and its width
+    // variants without: the M = 1 side takes its `escape-free` row, so the planted-escape time
+    // changes neither sum, and the escape-free time moves the M = 1 side alone.
+    let mut packed = rows.clone();
+    for l in ["hc_down_inject", "hc_down_final"] {
+        packed.push(row(format!("gemv_{l} escape-free"), 1.0));
+        packed.iter_mut().find(|r| r.kernel == format!("gemv_{l}")).unwrap().us = Some(5.0);
+    }
+    assert_eq!(width_step_estimates(&p, &packed), est, "the planted-escape M = 1 time changes neither sum");
+    let mut slower_free = packed.clone();
+    slower_free.iter_mut().find(|r| r.kernel == "gemv_hc_down_inject escape-free").unwrap().us = Some(2.0);
+    let moved = width_step_estimates(&p, &slower_free);
+    assert_eq!(moved.iter().map(|w| w.width_us).collect::<Vec<_>>(), est.iter().map(|w| w.width_us).collect::<Vec<_>>());
+    for (a, b) in moved.iter().zip(&est) {
+        assert!((a.m1_us - b.m1_us - a.rows as f64 * pt("hc_down_inject")).abs() < 1e-9, "{a:?} against {b:?}");
+    }
     let mut slower = rows.clone();
     for r in slower.iter_mut().filter(|r| r.kernel.starts_with("gemv_shared_")) { r.us = r.us.map(|t| 10.0 * t); }
     assert_eq!(width_step_estimates(&p, &slower), est, "the standalone shared-expert times change neither sum");

@@ -260,10 +260,6 @@ struct Ctx<'a> {
     /// open shared-row case. A reference, so a check's launch closures copy it without borrowing
     /// the `Ctx`.
     rows: &'a crate::estimate::Rows,
-    /// Each 12-bit HyperConnection down kernel's escape-free GB/s over its packed bytes (zeroed
-    /// rows and tables, as `hc_mixer` times it), recorded when its M = 1 row is timed: the basis of
-    /// its width rows' share, since the M = 1 row's own time is set by its planted escapes.
-    hc_escape_free_gbs: std::collections::HashMap<String, f64>,
     /// Evicts L2 before a rotated series; made once, for `--bench` only.
     ev: Option<&'a Evictor>,
 }
@@ -1645,7 +1641,7 @@ impl Ctx<'_> {
         }
         let mut case = format!("N {n} K {r}, {sn} streams, with and without combine, 4 inputs, replay {}", if same { "bitwise identical" } else { "DIFFERS" });
         let mut bytes = (n * r * 2) as f64;
-        let (mut us, mut pdl) = (None, None);
+        let (mut us, mut pdl, mut escape_free) = (None, None, None);
         if let Some((pd, pi, planted, last, _, bd, bi)) = &packed {
             bytes = bf12::decode_bytes(n, r) as f64;
             // One row's base off by one in the down matrix's row table: that row's output changes, and
@@ -1716,7 +1712,7 @@ impl Ctx<'_> {
                 // `hc_mixer` times, so the down row and the mixer row compare like with like.
                 let dims = MixerDims { sn, h, l, n };
                 let (z12, zp12) = mixer_time(self.e, self.ev()?, (k, f), None, self.waits(&k.entry), true, &dims, self.hc_copies(dims.down_bytes(true)))?;
-                self.hc_escape_free_gbs.insert(entry.to_string(), bf12::decode_bytes(n, r) as f64 / (z12 * 1e3));
+                escape_free = Some(z12);
                 let chained16 = og.pdl.iter().any(|x| x == entry);
                 let (t16, p16, ok16) = hc_time_bf16(&oe, self.ev()?, of, ok, chained16, &ops, inj, &oins[0], &onw, &want16[0].0, self.hc_copies(n * r * 2))?;
                 bench_ok = ok12 && ok16;
@@ -1765,6 +1761,14 @@ impl Ctx<'_> {
         // row's error and fails whenever that check does.
         if let Some((t, c)) = pdl {
             self.push_covering(&format!("{entry} pdl"), &[entry], format!("{c}; timing only, error from the row above"), err, Some(t), bytes);
+        }
+        // The 12-bit kernel's time on the workload its width variants are timed on (zeroed packed
+        // rows and tables, no escape codes): the M = 1 side of the verify-step estimate and the
+        // basis of the width rows' share. The row above keeps the time with planted escapes.
+        if let Some(t) = escape_free {
+            self.push_covering(&format!("{entry} escape-free"), &[entry],
+                "zeroed packed rows and tables (no escape codes), as hc_mixer and the width rows time it; timing only, error from the row above".into(),
+                err, Some(t), bf12::decode_bytes(n, r) as f64);
         }
         Ok(())
     }
@@ -4204,7 +4208,7 @@ impl Ctx<'_> {
                 };
                 let gbs = bytes as f64 / (t * 1e3);
                 case += &match packed {
-                    Some(_) => crate::estimate::width_share(gbs, &format!("the escape-free {base}"), self.hc_escape_free_gbs.get(&base).copied()),
+                    Some(_) => crate::estimate::width_share(gbs, &format!("the escape-free {base}"), self.rows.gbs(&format!("{base} escape-free"))),
                     None => crate::estimate::width_share(gbs, &base, self.rows.gbs(&base)),
                 };
                 Some(t)
@@ -5034,7 +5038,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     unsafe { e.ctx().disable_event_tracking() };
     let rows = crate::estimate::Rows::default();
     let ev = if o.bench { Some(Evictor::new(e, &o.cuda_include, p.target.l2_bytes)?) } else { None };
-    let mut c = Ctx { p, g, e, o, rng: Rng(o.seed | 1), rows: &rows, hc_escape_free_gbs: Default::default(), ev: ev.as_ref() };
+    let mut c = Ctx { p, g, e, o, rng: Rng(o.seed | 1), rows: &rows, ev: ev.as_ref() };
     // A prefill kernel the plan schedules but the manifest lacks would otherwise be skipped silently,
     // while `generate` needs it.
     for name in crate::codegen::missing_prefill_kernels(p, g) {
