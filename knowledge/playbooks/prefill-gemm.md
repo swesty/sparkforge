@@ -6,10 +6,10 @@ Author: swesty
 
 # Playbook: prefill GEMMs (NVFP4 W4A4 and MXFP8, M of 1,024 and up)
 
-Last checked: 2026-12-26 (the MXFP8 GEMM built and timed in SHA-776, at `becdc36`; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
+Last checked: 2026-12-26 (the MXFP8 GEMM built in SHA-776, and changed and timed in SHA-1352, at `d6e46a2`; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
 `0aec3f1`, before that change, in SHA-1314; the BF16 GEMM at M = 16,384 measured in SHA-777 at `ee43c07`, run
 probes:runs/2026-12-25-SHA-777-moe-prefill-layer-cycle5; published work searched for 2025-01-01 to 2026-12-20 in the
-SHA-759 planning check, to 2026-12-24 in SHA-1314's, to 2026-12-25 in SHA-1323's and, for MXFP8, to 2026-12-26 in SHA-776's; FlashInfer 0.7.7 measured on
+SHA-759 planning check, to 2026-12-24 in SHA-1314's, to 2026-12-25 in SHA-1323's and, for MXFP8, to 2026-12-26 in SHA-776's and SHA-1352's; FlashInfer 0.7.7 measured on
 spark-5 in SHA-1261, added in SHA-1267; the Narrow Kernels post and the papers it cites, read 2026-12-24 in SHA-1318).
 Labels and source names are defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
@@ -63,29 +63,30 @@ output is 33.5 MB, twice a BF16 one. SHA-777's planning check had predicted abou
 arithmetic then; measured 0.89 to 1.0 ms now). Decision experiment: an Nsight Compute run of `gemm_moe_router` at M = 16,384
 for achieved occupancy, tail-wave time and DRAM write bytes.
 
-### sparkforge MXFP8 (SHA-776)
+### sparkforge MXFP8 (SHA-776, SHA-1352)
 
 Measured: `verify --bench` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-26, vLLM lane resident and serving
-nothing) at sparkforge `becdc36`, medians [range] of 3 runs, each run the median of 7 launches timed alone after an L2
-eviction, probes:runs/2026-12-26-SHA-776-mxfp8-gemm-m4096-r1 to -r3 and -m16384-r1 to -r3. The percentage is of 249 TFLOPS.
+nothing) at sparkforge `d6e46a2`, medians [range] of 3 runs, each run the median of 7 launches timed alone after an L2
+eviction, probes:runs/2026-12-26-SHA-1352-scale16-m4096-r1 to -r3 and -m16384-r1 to -r3. The percentage is of 249 TFLOPS.
 The quantizer is not in the GEMM's time, as it is not in FlashInfer's below.
 
 | linear | N × K | M = 4,096 | M = 16,384 |
 |---|---|---|---|
-| `gdn_in_proj` | 16,480 × 2,560 | 2,008 µs [2,004–2,014], 69% | 7,876 µs [7,770–8,106], 71% |
-| `gdn_out_proj` | 2,560 × 6,144 | 843 µs [842–847], 61% | 3,161 µs [3,149–3,163], 65% |
-| `qsa_in_proj` | 13,952 × 2,560 | 1,714 µs [1,706–1,724], 69% | 6,540 µs [6,526–6,671], 72% |
-| `qsa_o_proj` | 2,560 × 6,144 | 842 µs [842–843], 61% | 3,158 µs [3,156–3,166], 66% |
-| `shared_gate_up` | 1,280 × 2,560 | 172 µs [170–172], 63% | 621 µs [620–622], 70% |
-| `shared_down` | 2,560 × 640 | 116 µs [114–117], 47% | 479 µs [472–483], 45% |
+| `gdn_in_proj` | 16,480 × 2,560 | 2,000 µs [1,996–2,030], 69% | 7,936 µs [7,772–7,990], 70% |
+| `gdn_out_proj` | 2,560 × 6,144 | 787 µs [787–794], 66% | 2,937 µs [2,932–2,950], 70% |
+| `qsa_in_proj` | 13,952 × 2,560 | 1,691 µs [1,685–1,741], 69% | 6,778 µs [6,403–7,134], 69% |
+| `qsa_o_proj` | 2,560 × 6,144 | 794 µs [789–795], 65% | 2,938 µs [2,937–2,949], 70% |
+| `shared_gate_up` | 1,280 × 2,560 | 170 µs [170–173], 63% | 614 µs [611–614], 70% |
+| `shared_down` | 2,560 × 640 | 117 µs [117–119], 46% | 493 µs [493–499], 44% |
 
 - **Design:** hardware block scaling (`mma.sync kind::mxf8f6f4.block_scale` m16n8k32), one 128 × 128 × 64 tile for every
-  shape, 2 stages of TMA box copies, 8 warps, 34,832 B of shared memory, two blocks per SM, N walked in groups whose
+  shape, 2 stages of TMA box copies, 8 warps, 16-byte scale copies every 512 values of K (4-byte ones every 128 for
+  `shared_down`, whose rows hold 20 scale bytes), 40,976 B of shared memory (34,832 for `shared_down`), two blocks per SM, N walked in groups whose
   weights fit half of L2, and the output tile transposed through shared memory. 128 registers a thread and 0 bytes of
-  spill (measured: probes:SHA-776-mxfp8-prefill-gemm/registers-16384.txt).
+  spill (measured: probes:SHA-1352-mxfp8-scale-copies/registers.txt).
 - **Against FlashInfer 0.7.7's best MXFP8 backend at M = 4,096** (table below, another session): `gdn_in_proj` takes 8%
   less time than b12x on a slightly smaller N (16,384). cuDNN is still faster on the other three: 732 µs on
-  2,560 × 6,144 (13% less), 165.5 on 1,280 × 2,560 (4% less) and 105.5 on 2,560 × 640 (9% less).
+  2,560 × 6,144 (7% less), 165.5 on 1,280 × 2,560 (3% less) and 105.5 on 2,560 × 640 (10% less).
 - **`shared_down` cannot reach 60%.** At 16,384 rows it reads 10.8 MB of activations and 1.7 MB of weights and writes
   83.9 MB of BF16, 96 MB in all: at least 367 µs at 262.6 GB/s, so at most 59% of peak (arithmetic).
 - **`quant_mx8_rows`** (BF16 to E4M3 with a UE8M0 scale per 32): 488 µs for 16,384 × 2,560, 1,207 for × 6,144 and 99 for
@@ -305,6 +306,38 @@ configuration repeated within a session differed by up to 24%, so read only the 
   software scaling nor `cp.async` loads the loop runs at 90%, and at 96% without stores.
 - **Many small warp tiles (24–32 warps) spill registers** and ran at 8–35%.
 - **Out-of-bounds TMA rows arrive as zeros,** so a ragged M and an N of 128.75 tiles need no code of their own.
+- **Where the rest of the peak goes** (same prototype, one cost removed at a time, wrong results, `bounds-hw-1.txt`; % of
+  249 TFLOPS at M = 4,096 / 16,384). It runs a few points below the shipped kernels, so read the differences:
+
+  | variant | `in` | `out` | `gate_up` | `down` |
+  |---|---|---|---|---|
+  | 4-byte scale copies | 65 / 68 | 60 / 64 | 59 / 65 | 45 / 43 |
+  | no stores to global memory | 69 / 69 | 62 / 65 | 61 / 67 | 57 / 64 |
+  | operands always from L2 | 74 / 74 | 64 / 66 | 64 / 72 | 49 / 51 |
+  | no scale loads | 74 / 78 | 72 / 77 | 69 / 74 | 48 / 45 |
+  | no loads at all | 86 / 86 | 84 / 89 | 77 / 84 | 62 / 55 |
+
+**16-byte scale copies in the shipped kernels (SHA-1352,** measured on spark-5, 2026-12-26,
+probes:SHA-1352-mxfp8-scale-copies). Six randomly ordered pairs against the 4-byte kernels, one process a run
+(`paired-3.txt`, with four more pairs at M = 16,384, `paired-3-ext.txt`), then six pairs that time both in one process on
+the same buffers (`same-buffers-1.txt`). Change in the median time; bold where the exact randomization test shows a gain
+(p ≤ 1/64):
+
+| linear | M = 4,096: separate / same process | M = 16,384: separate / same process |
+|---|---|---|
+| `gdn_out_proj` | **−6.3%** / **−6.3%** | **−6.7%** / **−6.9%** |
+| `qsa_o_proj` | **−5.9%** / **−6.3%** | **−6.6%** / **−6.8%** |
+| `gdn_in_proj` | **−1.1%** / −8.1% | −4.4% / −1.8% |
+| `qsa_in_proj` | **−2.2%** / **−2.8%** | +1.4% / −3.3% |
+| `shared_gate_up` | −2.5% / −2.7% | **−1.8%** / −1.7% |
+| `shared_down` (4-byte copies, unchanged) | +0.8% / −0.6% | −0.1% / +0.7% |
+
+- **The gain is not shown for the two `in_proj` kernels at M = 16,384.** Single launches have a tight floor and a tail of
+  slow ones, and long runs shift up by about 4% (`raw-launches.txt`); the same buffers do not remove either. The SM clock
+  was seen between 2,411 and 2,216 MHz during those launches, which would fit the shift (inference).
+- **The prototype's 8–12% overstated it.** Its 4-byte copies multiplied by a run-time K. With N and K compiled in, as the
+  shipped kernels have them, its 4-byte form is about 4% faster at M = 4,096 and its 16-byte form is unchanged (three
+  rounds on `gdn_in_proj`, `compiled-shape.txt`).
 
 In SHA-1323 (measured on spark-5 as in "Current best"; patches, runner and table in probes:SHA-1323-two-blocks, runs
 probes:runs/2026-12-25-SHA-1323-r*). Whole layer in ms, median [range]. A run counts only if the vLLM lane served no
@@ -375,7 +408,7 @@ made real-text prefill slower (5.43 → 5.77 s). Its limit at 4,096-token chunks
 ## Published, not yet tried on GB10
 
 Searched 2025-01-01 to 2026-12-20 (SHA-759 planning check), then to 2026-12-24 (SHA-1314), 2026-12-25 (SHA-1323) and, for
-MXFP8, 2026-12-26 (SHA-776), for sm_120 and sm_121 block-scaled FP4 GEMMs and grouped MoE GEMMs. Every row is published, not yet tried on GB10; numbers are the authors', on the GPU named.
+MXFP8, 2026-12-26 (SHA-776, SHA-1352), for sm_120 and sm_121 block-scaled FP4 GEMMs and grouped MoE GEMMs. Every row is published, not yet tried on GB10; numbers are the authors', on the GPU named.
 
 | technique | source, license, date | reported result | what it would test here |
 |---|---|---|---|
@@ -422,7 +455,7 @@ about 1.8 TB/s, so their tiles and wave counts are starting points to re-derive.
   weight half is worth more than the 1.3% run-to-run spread. `verify --bench --moe-routes`, lane up.
 - **Does chaining N tiles in one block help `down`?** v6's `down` spent 29% of its samples in the prologue. Decision
   experiment: on the shipped kernels, run 2 and 4 consecutive N tiles per block and time `down` at 4K and 16K, lane up.
-- **What does the 70% kernel on `out` look like?** (Still open after SHA-776, whose kernel is at 61% there at M = 4,096.) FlashInfer's cuDNN backend reaches 70–71% of peak on `out` at
+- **What does the 70% kernel on `out` look like?** (Still open after SHA-1352, whose kernel is at 66% there at M = 4,096 and 70% at 16,384.) FlashInfer's cuDNN backend reaches 70–71% of peak on `out` at
   M = 4,096 in both formats, and b12x is 1.9× slower than cuDNN on MXFP8 `out` at that M while it wins at M ≤ 128.
   Decision experiment (SHA-759, SHA-776): under Nsight Compute on spark-5, as root, capture the best backend's kernel
   for `out` at M = 4,096 in each format (tile shape, CTAs per SM, registers, issued `mma` shape, shared-memory stages),

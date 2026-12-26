@@ -2207,15 +2207,18 @@ impl Ctx<'_> {
                     err = err.max(max_err(&got, &par_map(mr, |r| dot(r, j))));
                 }
             }
-            // One row of A one element past an aligned base is refused by its alignment check, and so
-            // are scales one byte past.
+            // One row of A 8 bytes past an aligned base is refused by its alignment check, and so are
+            // either side's scales half a copy past: 8 bytes, which 4-byte copies would take, or 2.
             let refused = {
                 let mut dc = s.alloc_zeros::<u16>(t.bm as usize * n)?;
-                let by = |v: usize, sc: usize, what: &str, dc: &mut CudaSlice<u16>| {
+                let half = t.scale_bytes as usize / 2;
+                let shifted = s.alloc_zeros::<u8>(n * kb + half)?;
+                let by = |v: usize, sc: usize, wsc: usize, what: &str, dc: &mut CudaSlice<u16>| {
                     let a = Mx8View { values: dq.slice(v..), scales: ds.slice(sc..) };
-                    mx8_gemm(&s, &gm, &a, &wv, &mut dc.slice_mut(..), 1).is_err_and(|e| e.to_string().starts_with(what) && e.to_string().contains("aligned"))
+                    let w = Mx8View { values: dw.slice(..), scales: shifted.slice(wsc..wsc + n * kb) };
+                    mx8_gemm(&s, &gm, &a, &w, &mut dc.slice_mut(..), 1).is_err_and(|e| e.to_string().starts_with(what) && e.to_string().contains("aligned"))
                 };
-                by(8, 0, "A at ", &mut dc) && by(0, 1, "A's scales at ", &mut dc)
+                by(8, 0, 0, "A at ", &mut dc) && by(0, half, 0, "A's scales at ", &mut dc) && by(0, 0, half, "W's scales at ", &mut dc)
             };
             // As for the BF16 GEMMs: a copy on a second stream must wait for the held GEMM's output.
             let tracked = if largest.as_deref() == Some(t.linear.as_str()) {
@@ -2255,7 +2258,7 @@ impl Ctx<'_> {
             };
             let tf = us.map_or(String::new(), |u| format!(", {:.1} TFLOP/s", 2.0 * (m * n * kk) as f64 / u / 1e6));
             let case = format!("{m}x{n}x{kk} MXFP8{}{}{}{tf}", if untouched { "" } else { ", ROWS PAST M WRITTEN" },
-                if refused { "" } else { ", MISALIGNED A NOT REFUSED BY ITS CHECK" },
+                if refused { "" } else { ", MISALIGNED OPERAND NOT REFUSED BY ITS CHECK" },
                 match tracked { None => "", Some(true) => ", 2nd stream waits", Some(false) => ", 2ND STREAM READ STALE OUTPUT" });
             self.push(&entry, case, err, us, ((m + n) * (kk + kb) + 2 * m * n) as f64);
         }

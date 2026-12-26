@@ -229,7 +229,8 @@ pub fn mx8_quantize(s: &Arc<CudaStream>, gm: &Mx8Gemm, x: &CudaView<u16>, values
 
 /// C[m][N] = A[m][K] . W[N][K]^T for the `m` rows of the quantized `a`. Fails before launching
 /// unless `a` holds `m` rows, `w` exactly N, `c` at least m x N elements, the values and `c` are 16-byte
-/// and the scales 4-byte aligned, and every operand is memory the stream's context can use.
+/// aligned and the scales aligned to the plan's `scale_bytes`, and every operand is memory the
+/// stream's context can use.
 pub fn mx8_gemm(s: &Arc<CudaStream>, gm: &Mx8Gemm, a: &Mx8View, w: &Mx8View, c: &mut CudaViewMut<u16>, m: usize) -> Result<()> {
     let grid = gm.check_rows(s, m)?;
     mx8_gemm_grid(s, gm, a, w, c, m, [grid, 1, 1])
@@ -245,8 +246,8 @@ pub(crate) fn mx8_gemm_grid(s: &Arc<CudaStream>, gm: &Mx8Gemm, a: &Mx8View, w: &
     let ((pa, _ra), (pw, _rw)) = (a.values.device_ptr(s), w.values.device_ptr(s));
     check_operand(s, "A", pa, a.values.len(), m * k, false, 16)?;
     check_operand(s, "W", pw, w.values.len(), n * k, true, 16)?;
-    check_operand(s, "A's scales", a.scales.device_ptr(s).0, a.scales.len(), m * kb, false, 4)?;
-    check_operand(s, "W's scales", w.scales.device_ptr(s).0, w.scales.len(), n * kb, true, 4)?;
+    check_operand(s, "A's scales", a.scales.device_ptr(s).0, a.scales.len(), m * kb, false, t.scale_bytes as u64)?;
+    check_operand(s, "W's scales", w.scales.device_ptr(s).0, w.scales.len(), n * kb, true, t.scale_bytes as u64)?;
     check_operand(s, "C", c.device_ptr(s).0, c.len(), m * n, false, 16)?;
     let (ma, mw) = (tensor_map(pa, m, k, t.bm, t.bk)?, tensor_map(pw, n, k, t.bn, t.bk)?);
     let cfg = LaunchConfig { grid_dim: grid.into(), block_dim: (gm.entry.block, 1, 1), shared_mem_bytes: gm.entry.dyn_smem };

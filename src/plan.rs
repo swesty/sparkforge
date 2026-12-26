@@ -235,6 +235,8 @@ pub struct Mx8GemmPlan {
     pub ctas_per_sm: u32,
     /// N tiles per L2 group: consecutive CTAs walk these N tiles, then the next M tile.
     pub group_n: u32,
+    /// Bytes of a row's block scales per copy, 16 or 4; both sides' scales must be aligned to it.
+    pub scale_bytes: u32,
 }
 
 impl Mx8GemmPlan {
@@ -1852,8 +1854,11 @@ pub fn mx8_gemm_shape(l: &Linear) -> bool {
 pub fn plan_gemm_mx8(l: &Linear, m: u32, t: &Target) -> Option<Mx8GemmPlan> {
     let (bm, bn, bk, stages) = MX8_GEMM_TILE;
     let warps = (bm / 64) * (bn / 32);
-    // Values, two buffers of scale words, one 8-byte barrier per stage.
-    let smem = stages * (bm + bn) * bk + 2 * (bm + bn) * 4 + stages * 8;
+    // 16-byte scale copies where a row holds whole ones, else 4-byte words, which take four times the
+    // copies and a wait every 128 values of K in place of 512.
+    let scale_bytes = if l.k.is_multiple_of(4 * MX8_SCALE_WORD_K) { 16 } else { 4 };
+    // Values, two buffers of scale copies, one 8-byte barrier per stage.
+    let smem = stages * (bm + bn) * bk + 2 * (bm + bn) * scale_bytes + stages * 8;
     let threads = warps * t.warp_size;
     if !mx8_gemm_shape(l) || smem > t.smem_per_block_optin || threads > t.max_threads_per_block { return None; }
     let ctas = (t.smem_per_sm / smem).min(t.max_threads_per_sm / threads).min(t.regs_per_sm / (threads * 128)).min(2);
@@ -1862,7 +1867,7 @@ pub fn plan_gemm_mx8(l: &Linear, m: u32, t: &Target) -> Option<Mx8GemmPlan> {
     let set = |g: u32| (g as u64 * bn as u64 + ceil_div(t.sm_count * ctas, g) as u64 * bm as u64) * l.k as u64;
     let gs = 1..=ceil_div(l.n, bn);
     let group_n = gs.clone().filter(|&g| set(g) <= t.l2_bytes / 2).max().unwrap_or_else(|| gs.min_by_key(|&g| set(g)).unwrap_or(1));
-    Some(Mx8GemmPlan { linear: l.name.clone(), m, n: l.n, k: l.k, bm, bn, bk, stages, warps, smem_bytes: smem, ctas_per_sm: ctas, group_n })
+    Some(Mx8GemmPlan { linear: l.name.clone(), m, n: l.n, k: l.k, bm, bn, bk, stages, warps, smem_bytes: smem, ctas_per_sm: ctas, group_n, scale_bytes })
 }
 
 /// Prefill GEMM tile depths along K; a tile is legal only when its BK divides K.
