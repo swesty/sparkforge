@@ -2221,6 +2221,7 @@ constexpr int N = @N@, K = @K@, BM = @BM@, BN = @BN@, BK = @BK@, STAGES = @STAGE
 constexpr int WM = 64, WN = 32, WARPS_N = BN / WN, THREADS = (BM / WM) * WARPS_N * 32, MI = WM / 16, NI = WN / 8;
 constexpr int NT_N = (N + BN - 1) / BN, KT = K / BK, ROWS = BM + BN, STEPS_PER_WORD = 128 / BK;
 constexpr int STAGE = ROWS * BK, SCALES = STAGES * STAGE, BARS = SCALES + 2 * ROWS * 4;
+static_assert(STAGE % 512 == 0 && WN * BK % 512 == 0, "at() needs each warp's rows a multiple of 512 bytes past the base");
 static_assert(BK == 64 && K % 128 == 0 && N % 8 == 0 && BM % WM == 0 && BN % WN == 0 && STAGES >= 2, "mxfp8 gemm shape");
 static_assert(BARS + STAGES * 8 == @SMEM@, "shared memory differs from the plan");
 static_assert(BM * BN * 2 <= BARS, "the epilogue's tile overlaps nothing that is still live");
@@ -2290,9 +2291,10 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS, @CTAS@)
                    : "=r"(done) : "r"(bar), "r"(parity) : "memory");
     } while (!done);
     const unsigned pa = base + kt % STAGES * STAGE + wm * WM * BK, pb = base + kt % STAGES * STAGE + (BM + wn * WN) * BK;
-    // 16-byte chunk c of row r of a box. The 64-byte swizzle XORs address bits 4-5 with bits 7-8, so
-    // it depends on where the box sits: smem's base is only 128-byte aligned.
-    auto at = [](unsigned p, int r, int c) { const unsigned v = p + r * BK + (c << 4); return v ^ (v >> 3 & 0x30); };
+    // 16-byte chunk c of row r (below 16) of p's rows. The 64-byte swizzle XORs address bits 4-5 with
+    // bits 7-8, and smem's base is only 128-byte aligned; p is a multiple of 512 bytes past the base, so
+    // the base's own bits 7-8 are the same for every load and are added outside the loops.
+    auto at = [phase = base >> 7](unsigned p, int r, int c) { return p + r * BK + ((c ^ ((r >> 1) + phase & 3)) << 4); };
 #pragma unroll
     for (int kk = 0; kk < BK / 32; ++kk) {
       unsigned af[MI][4], bf[NI][2];
