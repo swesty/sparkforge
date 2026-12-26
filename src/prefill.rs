@@ -142,3 +142,114 @@ pub unsafe fn gemm_raw(s: &Arc<CudaStream>, gm: &Gemm, a: Buf, w: Buf, c: Buf, m
     unsafe { s.launch_builder(gm.func).arg(&a.ptr).arg(&w.ptr).arg(&c.ptr).arg(&m32).launch(cfg)? };
     Ok(())
 }
+
+// ---- MXFP8 prefill GEMMs (kernel-codegen "MXFP8 prefill GEMMs launch through a checked host call"). ----
+
+/// A TMA descriptor, passed to the kernel by value.
+#[repr(transparent)]
+struct TensorMap(cudarc::driver::sys::CUtensorMap);
+// SAFETY: plain bytes, 128 of them, which the kernel takes as its 64-byte-aligned `mx8_tensor_map`.
+unsafe impl cudarc::driver::DeviceRepr for TensorMap {}
+
+/// The descriptor that copies `[box_rows][box_k]` byte boxes of the `[rows][k]` bytes at `p`,
+/// 64-byte swizzled; parts of a box past the matrix arrive as zeros.
+fn tensor_map(p: u64, rows: usize, k: usize, box_rows: u32, box_k: u32) -> Result<TensorMap> {
+    use cudarc::driver::sys::*;
+    let mut map = CUtensorMap { opaque: [0; 16] };
+    let (dims, strides, bx) = ([k as u64, rows as u64], [k as u64], [box_k, box_rows]);
+    // SAFETY: every pointer names a local array of the length rank 2 needs (2 dims, 1 stride, 2 box
+    // sides and element strides); the call writes only `map` and does not read the matrix.
+    let r = unsafe {
+        cuTensorMapEncodeTiled(&mut map, CUtensorMapDataType::CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, p as *mut std::ffi::c_void, dims.as_ptr(), strides.as_ptr(),
+            bx.as_ptr(), [1u32, 1].as_ptr(), CUtensorMapInterleave::CU_TENSOR_MAP_INTERLEAVE_NONE, CUtensorMapSwizzle::CU_TENSOR_MAP_SWIZZLE_64B,
+            CUtensorMapL2promotion::CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CUtensorMapFloatOOBfill::CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE)
+    };
+    ensure!(r == cudaError_enum::CUDA_SUCCESS, "encoding a TMA descriptor for {rows} x {k} bytes at {p:#x}: {r:?}");
+    Ok(TensorMap(map))
+}
+
+/// The MXFP8 prefill GEMM of one linear and the quantizer of its activations, found by name in an
+/// engine and manifest checked to be the plan's own.
+pub struct Mx8Gemm<'a> {
+    tile: &'a crate::plan::Mx8GemmPlan,
+    entry: &'a KernelEntry,
+    func: &'a CudaFunction,
+    quant: &'a CudaFunction,
+    ctx: &'a Arc<CudaContext>,
+}
+
+/// An MXFP8 matrix: `[rows][K]` E4M3 values and `[rows][K/32]` UE8M0 scales, row-major.
+pub struct Mx8View<'a> {
+    pub values: CudaView<'a, u8>,
+    pub scales: CudaView<'a, u8>,
+}
+
+impl<'a> Mx8Gemm<'a> {
+    pub fn new(p: &'a Plan, g: &'a Generated, e: &'a Engine, linear: &str) -> Result<Self> {
+        check_origin(p, g, e)?;
+        let name = format!("gemm_{linear}");
+        let tile = p.mx8_gemm.iter().find(|t| t.linear == linear).with_context(|| format!("the plan has no MXFP8 {name}"))?;
+        let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;
+        let func = e.func(&name).with_context(|| format!("{name} is not loaded"))?;
+        let quant = e.func("quant_mx8_rows").context("quant_mx8_rows is not loaded")?;
+        Ok(Self { tile, entry, func, quant, ctx: e.ctx() })
+    }
+    pub fn tile(&self) -> &crate::plan::Mx8GemmPlan {
+        self.tile
+    }
+
+    fn check_rows(&self, s: &CudaStream, m: usize) -> Result<()> {
+        ensure!(Arc::ptr_eq(s.context(), self.ctx), "{} was loaded in another CUDA context than the stream's", self.entry.entry);
+        ensure!((1..=i32::MAX as usize / self.tile.k as usize).contains(&m), "a prompt of {m} rows");
+        Ok(())
+    }
+}
+
+/// Fails unless `len` is at least `need` (exactly `need` when `exact`), `p` is `align`-byte aligned
+/// and the stream's context can use it.
+fn check_operand(s: &CudaStream, what: &str, p: u64, len: usize, need: usize, exact: bool, align: u64) -> Result<()> {
+    ensure!(len >= need && !(exact && len != need), "{what} has {len} elements, it needs {}{need}", if exact { "exactly " } else { "" });
+    ensure!(p.is_multiple_of(align), "{what} at {p:#x} is not {align}-byte aligned (the kernel's copies need it)");
+    check_accessible(s, p, what)
+}
+
+/// Quantizes the `m` BF16 rows of `x` to MXFP8 for `gm`: `[m][K]` values and `[m][K/32]` scales.
+/// Fails before launching on a short, misaligned or inaccessible buffer.
+pub fn mx8_quantize(s: &Arc<CudaStream>, gm: &Mx8Gemm, x: &CudaView<u16>, values: &mut CudaViewMut<u8>, scales: &mut CudaViewMut<u8>, m: usize) -> Result<()> {
+    gm.check_rows(s, m)?;
+    let k = gm.tile.k as usize;
+    check_operand(s, "x", x.device_ptr(s).0, x.len(), m * k, false, 16)?;
+    check_operand(s, "the values", values.device_ptr(s).0, values.len(), m * k, false, 8)?;
+    check_operand(s, "the scales", scales.device_ptr(s).0, scales.len(), m * k / crate::mx8::BLOCK, false, 1)?;
+    let cfg = LaunchConfig { grid_dim: (crate::codegen::quant_mx8_grid(m, k), 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+    let (m32, k32) = (m as i32, k as i32);
+    unsafe { s.launch_builder(gm.quant).arg(x).arg(values).arg(scales).arg(&m32).arg(&k32).launch(cfg)? };
+    Ok(())
+}
+
+/// C[m][N] = A[m][K] . W[N][K]^T for the `m` rows of the quantized `a`. Fails before launching
+/// unless `a` holds `m` rows, `w` exactly N, `c` at least m x N elements, the values and `c` are 16-byte
+/// and the scales 4-byte aligned, and every operand is memory the stream's context can use.
+pub fn mx8_gemm(s: &Arc<CudaStream>, gm: &Mx8Gemm, a: &Mx8View, w: &Mx8View, c: &mut CudaViewMut<u16>, m: usize) -> Result<()> {
+    mx8_gemm_grid(s, gm, a, w, c, m, [gm.tile.grid(u32::try_from(m)?), 1, 1])
+}
+
+/// `mx8_gemm` with a caller's grid, for `verify`: blocks past the last tile must exit.
+pub(crate) fn mx8_gemm_grid(s: &Arc<CudaStream>, gm: &Mx8Gemm, a: &Mx8View, w: &Mx8View, c: &mut CudaViewMut<u16>, m: usize, grid: [u32; 3]) -> Result<()> {
+    gm.check_rows(s, m)?;
+    let t = gm.tile;
+    let (n, k, kb) = (t.n as usize, t.k as usize, t.k as usize / crate::mx8::BLOCK);
+    // The kernel reads the values through descriptors, which hold addresses: with cudarc's event
+    // tracking on, these guards make the launch wait for the values' writers and record its reads.
+    let ((pa, _ra), (pw, _rw)) = (a.values.device_ptr(s), w.values.device_ptr(s));
+    check_operand(s, "A", pa, a.values.len(), m * k, false, 16)?;
+    check_operand(s, "W", pw, w.values.len(), n * k, true, 16)?;
+    check_operand(s, "A's scales", a.scales.device_ptr(s).0, a.scales.len(), m * kb, false, 4)?;
+    check_operand(s, "W's scales", w.scales.device_ptr(s).0, w.scales.len(), n * kb, true, 4)?;
+    check_operand(s, "C", c.device_ptr(s).0, c.len(), m * n, false, 16)?;
+    let (ma, mw) = (tensor_map(pa, m, k, t.bm, t.bk)?, tensor_map(pw, n, k, t.bn, t.bk)?);
+    let cfg = LaunchConfig { grid_dim: grid.into(), block_dim: (gm.entry.block, 1, 1), shared_mem_bytes: gm.entry.dyn_smem };
+    let m32 = m as i32;
+    unsafe { s.launch_builder(gm.func).arg(&ma).arg(&mw).arg(&a.scales).arg(&w.scales).arg(c).arg(&m32).launch(cfg)? };
+    Ok(())
+}

@@ -1,4 +1,4 @@
-//! Host side of the MXFP8 decode GEMV check (no CUDA): random operands in the checkpoint's format
+//! Host side of the MXFP8 decode GEMV and prefill GEMM checks (no CUDA): random operands in the checkpoint's format
 //! and an f64 reference that decodes the E4M3 weights and UE8M0 scales with decoders of its own.
 //!
 //! The GEMV reads the checkpoint's layout as stored, `weight` `[N, K]` E4M3 and `weight_scale`
@@ -31,6 +31,40 @@ pub fn e4m3(b: u8) -> f64 {
 /// UE8M0 byte `e` to 2^(e - 127); 0xff is NaN.
 pub fn ue8m0(e: u8) -> f64 {
     if e == 0xff { f64::NAN } else { 2f64.powi(e as i32 - 127) }
+}
+
+/// One block of 32 dynamic activations as `quant_mx8_rows` must quantize it: the UE8M0 byte of the
+/// smallest power of two, 2^-126 or more, that brings the block within +-448 (127, scale 1, when every
+/// value is zero), and the nearest E4M3 codes, ties to even. Subnormal BF16 inputs count as zero.
+pub fn quantize_block(x: &[u16]) -> (u8, Vec<u8>) {
+    let v: Vec<f64> = x.iter().map(|&b| if b & 0x7f80 == 0 { 0f64.copysign(f64::from(crate::reference::bf2f(b))) } else { f64::from(crate::reference::bf2f(b)) }).collect();
+    let amax = v.iter().fold(0f64, |a, x| a.max(x.abs()));
+    let e = if amax == 0.0 { 127 } else { (1..=253u8).find(|&e| 448.0 * ue8m0(e) >= amax).unwrap_or(253) };
+    (e, v.iter().map(|x| crate::fp4::e4m3_encode((x / ue8m0(e)) as f32)).collect())
+}
+
+/// One row of `k` BF16 activations whose blocks sit at the quantizer's edges, repeating: all zero (one
+/// of them -0), all subnormal, a maximum of exactly 448 (scale 1), just above it (scale 2), the
+/// smallest normal, the largest finite BF16, and E4M3 rounding ties.
+pub fn edge_activations(k: usize) -> Vec<u16> {
+    use crate::reference::f2bf;
+    let blocks: [&[u16]; 7] = [
+        &[0, 0x8000],
+        &[0x0001, 0x807f],
+        &[f2bf(448.0), f2bf(-1.0)],
+        &[f2bf(450.0), f2bf(-448.0), f2bf(3.0)],
+        &[BF16_MIN_NORMAL, 0x8000 | BF16_MIN_NORMAL],
+        &[crate::fp4::BF16_MAX, f2bf(1.0), 0x8000 | crate::fp4::BF16_MAX],
+        &[f2bf(256.0), f2bf(272.0), f2bf(304.0), f2bf(-17.0), f2bf(-19.0)],
+    ];
+    (0..k).map(|i| { let b = blocks[i / BLOCK % blocks.len()]; b[i % BLOCK % b.len()] }).collect()
+}
+
+/// `[rows][k]` E4M3 values with their `[rows][k/32]` scales applied: exact in f32 for scale bytes
+/// up to 0xf0 (a subnormal E4M3 at scale 2^-127 is still an f32 subnormal).
+pub fn decode_rows(q: &[u8], s: &[u8]) -> Vec<f32> {
+    let lut: Vec<f64> = (0..=255u8).map(e4m3).collect();
+    q.chunks(BLOCK).zip(s).flat_map(|(b, &e)| { let f = ue8m0(e); b.iter().map(|&v| (lut[v as usize] * f) as f32).collect::<Vec<_>>() }).collect()
 }
 
 /// The kernel's split of UE8M0 byte `e` (`ue8m0_split` in the generated source) into a factor

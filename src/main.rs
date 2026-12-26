@@ -702,7 +702,9 @@ fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan
 }
 
 /// The grouped W4A4 prefill plan's lines of `sparkforge plan` (none without one).
+/// The prefill plans every kind of model can have: the MXFP8 GEMMs, then the MoE layer's.
 fn print_moe_prefill(p: &plan::Plan) {
+    for t in &p.mx8_gemm { println!("  {:<16} M={:<5} N={:<6} K={:<6} MXFP8 tile {}x{}x{} stages {} warps {} smem {:>6} ctas/SM {} L2 group {}", t.linear, t.m, t.n, t.k, t.bm, t.bn, t.bk, t.stages, t.warps, t.smem_bytes, t.ctas_per_sm, t.group_n); }
     let Some(g) = &p.moe_prefill else { return };
     println!("\nGrouped W4A4 prefill of the routed experts (mma.sync kind::mxf4nvf4, chunks of up to {} tokens, {} blocks per SM, smem <= {} B):", g.tokens,
         plan::MOE_PREFILL_BLOCKS_PER_SM, plan::smem_for_blocks_per_sm(plan::MOE_PREFILL_BLOCKS_PER_SM, &p.target));
