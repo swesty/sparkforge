@@ -67,7 +67,7 @@ escapes.
 
 The M = 1 side of a verify-step estimate SHALL time the workload its width side times. For a 12-bit HyperConnection
 down class, whose M = 1 row is timed with planted escapes and whose width variants are timed without, the M = 1 side
-SHALL use the M = 1 kernel's escape-free time.
+SHALL use the M = 1 kernel's escape-free time, and with no escape-free time that width SHALL have no estimate.
 
 #### Scenario: The planted escapes do not count toward the M = 1 side
 - **WHEN** the 12-bit `gemv_hc_down_inject` row's time with planted escapes changes and its escape-free time does not
@@ -76,3 +76,7 @@ SHALL use the M = 1 kernel's escape-free time.
 #### Scenario: The escape-free time moves the M = 1 side alone
 - **WHEN** the 12-bit `gemv_hc_down_inject` escape-free time grows by 1 us
 - **THEN** the width-M estimate's M = 1 side grows by M times its launches per token, and its width side is unchanged
+
+#### Scenario: No escape-free time, no estimate
+- **WHEN** the rows have the 12-bit `gemv_hc_down_inject` M = 1 time with planted escapes but no escape-free time
+- **THEN** no verify-step estimate is printed for a width that includes `gemv_hc_down_inject`

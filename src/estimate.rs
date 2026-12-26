@@ -324,8 +324,10 @@ pub fn width_step_estimates(p: &Plan, rows: &[Row]) -> Vec<WidthStep> {
             // A variant `verify` has no row for was not generated (its class has its own kernel).
             if !present(&entry) { continue; }
             // A 12-bit HyperConnection down kernel's M = 1 row is timed with planted escapes; its
-            // width variants are timed without, so the M = 1 side takes the escape-free row.
-            let one = t.get(format!("{base} escape-free").as_str()).or_else(|| t.get(base.as_str()));
+            // width variants are timed without, so the M = 1 side takes the escape-free row, and
+            // without it the width has no estimate (no fallback to the planted-escape time).
+            let packed_down = g.bf12 && g.hc.as_ref().is_some_and(|h| h.kind == "down");
+            let one = if packed_down { t.get(format!("{base} escape-free").as_str()) } else { t.get(base.as_str()) };
             let (Some(w), Some(one)) = (t.get(entry.as_str()), one) else { continue 'width };
             width_us += per_token(&g.linear) * w;
             m1_us += m as f64 * per_token(&g.linear) * one;

@@ -405,18 +405,23 @@ fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
     let want = |m: u32, u: u32| WidthStep { rows: m, u: Some(u), width_us: 2.0 * dense + 150.0 + 48.0 * 65.0,
         m1_us: m as f64 * (dense + 100.0 + 48.0 * 40.0), kernels: timed.len() + 1 };
     assert_eq!(est, vec![want(5, 33), want(8, 53)]);
-    // A 12-bit HyperConnection down kernel's M = 1 row is timed with planted escapes and its width
-    // variants without: the M = 1 side takes its `escape-free` row, so the planted-escape time
-    // changes neither sum, and the escape-free time moves the M = 1 side alone.
+    // Under the default `auto` storage the HyperConnection down kernels are 12-bit: their M = 1 rows
+    // are timed with planted escapes and their width variants without, so the M = 1 side takes the
+    // `escape-free` row. The planted-escape time changes neither sum, the escape-free time moves
+    // the M = 1 side alone, and without the escape-free row the width has no estimate.
+    let pa = plan::build_stored(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![5, 8] }, plan::Bf16Storage::Auto).unwrap();
+    assert!(pa.gemv_widths.iter().any(|g| g.linear == "hc_down_inject" && g.bf12), "auto packs the HyperConnection down widths");
     let mut packed = rows.clone();
     for l in ["hc_down_inject", "hc_down_final"] {
         packed.push(row(format!("gemv_{l} escape-free"), 1.0));
         packed.iter_mut().find(|r| r.kernel == format!("gemv_{l}")).unwrap().us = Some(5.0);
     }
-    assert_eq!(width_step_estimates(&p, &packed), est, "the planted-escape M = 1 time changes neither sum");
+    assert_eq!(width_step_estimates(&pa, &packed), est, "the planted-escape M = 1 time changes neither sum");
+    let missing: Vec<Row> = packed.iter().filter(|r| r.kernel != "gemv_hc_down_inject escape-free").cloned().collect();
+    assert_eq!(width_step_estimates(&pa, &missing), vec![], "no escape-free M = 1 time, no estimate");
     let mut slower_free = packed.clone();
     slower_free.iter_mut().find(|r| r.kernel == "gemv_hc_down_inject escape-free").unwrap().us = Some(2.0);
-    let moved = width_step_estimates(&p, &slower_free);
+    let moved = width_step_estimates(&pa, &slower_free);
     assert_eq!(moved.iter().map(|w| w.width_us).collect::<Vec<_>>(), est.iter().map(|w| w.width_us).collect::<Vec<_>>());
     for (a, b) in moved.iter().zip(&est) {
         assert!((a.m1_us - b.m1_us - a.rows as f64 * pt("hc_down_inject")).abs() < 1e-9, "{a:?} against {b:?}");

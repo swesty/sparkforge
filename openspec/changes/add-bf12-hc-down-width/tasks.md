@@ -24,6 +24,7 @@
 ## 4. Review
 
 - [x] 4.1 Codex cycle 3 (P2): the verify-step estimate charged the M = 1 side with the 12-bit HC down row's time with planted escapes, while the width side is escape-free. The M = 1 kernel's escape-free time is now its own timing-only row (`gemv_hc_down_inject escape-free`), the estimate's M = 1 side and the width rows' share read it, and the M = 1 row keeps its planted-escape time. Verify: `flash_next_prints_a_step_estimate_per_verify_width_with_its_u` fails on the old estimator and passes; `cargo test`; `openspec validate add-bf12-hc-down-width --strict`.
+- [x] 4.2 Codex cycle 4 (P2): with the escape-free row missing, the estimate fell back to the planted-escape time. A width plan that is a 12-bit HyperConnection down kernel (`bf12` and `hc.kind == "down"`) now requires the escape-free row, and without it the width has no estimate. Verify: the step-estimate test under an `auto` plan with the row removed gives no estimate, and fails on the fallback; `cargo test`.
 
 ## Workflow follow-up
 
