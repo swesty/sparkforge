@@ -118,9 +118,35 @@ place of an older isolated time; when comparing two builds, still time both in o
 | `gemv_lm_head` | +1.1% (+0.4 to +1.5) | 3,903 (3,896–3,906) |
 | `moe_router` | −2.8% (−6.3 to +12.7) | 8.3 (8.2–8.4) |
 
-The Flash Next MoE prefill stages (router, shared expert, activation quantiser, `gate_up`, `down` and the routed layer,
-0.1 to 22 ms) moved by −2.3% to +2.5%, except the quantiser at 4,096 tokens, whose old reading was 17% high (110 µs
-now) (measured: probes:SHA-1341-bench-warmup/table.txt, rows `quant_fp4_rows` and `gemm_moe_router`).
+**Flash Next MoE prefill stages**
+
+Mostly long rows, whose remaining error is the slow start after an idle gap. All routed rows replay recorded routes.
+"Layer 47" is the bench of the grouped kernels alone; its 16,384 tokens are 14,568 recorded ones plus 1,816 repeats.
+"Layer 0" is from the layer bench, which times all 48 layers; only layer 0 was repeated in the paired trials. Old errors
+are from 3 runs of stage 1 (measured: probes:SHA-1341-bench-warmup/table.txt).
+
+| tokens | stage | old reading against a clean L2 | new time, µs |
+|---|---|---|---|
+| 2,048, layer 47 | activation quantiser | +1.1% (+1.0 to +1.2) | 138 (135–139) |
+| 2,048, layer 47 | `gate_up` | −0.4% (−4.7 to +3.1) | 3,753 (3,741–3,764) |
+| 2,048, layer 47 | `down` | −0.9% (−2.6 to +1.2) | 2,945 (2,938–2,950) |
+| 2,048, layer 47 | routed layer | +1.8% (+0.4 to +2.9) | 6,761 (6,735–6,798) |
+| 4,096, layer 47 | activation quantiser | +17.0% (+16.6 to +17.5) | 110 (107–111) |
+| 4,096, layer 47 | `gate_up` | +1.3% (+0.5 to +2.3) | 4,694 (4,688–4,704) |
+| 4,096, layer 47 | `down` | +1.1% (−2.5 to +2.9) | 4,160 (4,139–4,172) |
+| 4,096, layer 47 | routed layer | +1.0% (+0.0 to +2.3) | 8,991 (8,988–8,995) |
+| 16,384, layer 47 | activation quantiser | −2.3% (−3.9 to −1.5) | 493 (491–496) |
+| 16,384, layer 47 | `gate_up` | +1.2% (+1.0 to +1.2) | 9,139 (9,080–9,173) |
+| 16,384, layer 47 | `down` | +2.2% (+1.3 to +3.5) | 11,664 (11,641–11,708) |
+| 16,384, layer 47 | routed layer | +0.5% (−0.3 to +1.3) | 21,733 (21,720–21,752) |
+| 16,384 | router | +2.5% (−0.3 to +4.3) | 865 (855–878) |
+| 16,384 | shared `gate_up` | −0.4% (−2.8 to +0.9) | 1,538 (1,535–1,539) |
+| 16,384 | shared `down` | −1.3% (−1.6 to −1.0) | 907 (903–911) |
+| 16,384 | shared expert | +0.8% (−0.0 to +1.4) | 3,822 (3,806–3,836) |
+| 16,384, layer 0 | activation quantiser | −1.4% (−1.8 to −1.2) | 481 (478–484) |
+| 16,384, layer 0 | `gate_up` | +1.0% (+0.8 to +1.2) | 8,680 (8,674–8,686) |
+| 16,384, layer 0 | `down` | +2.1% (+1.8 to +2.8) | 11,754 (11,738–11,775) |
+| 16,384, layer 0 | routed layer | −0.5% (−1.5 to +0.3) | 21,275 (21,252–21,308) |
 
 ## Rows whose timing did not change
 
