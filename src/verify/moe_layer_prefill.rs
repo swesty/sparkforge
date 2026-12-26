@@ -465,11 +465,11 @@ impl Ctx<'_> {
     /// The whole layer in ordered mode against f64 (the shared expert from x through the BF16 copy
     /// and the gate's sigmoid, plus the routed experts from the device's ids, weights and
     /// intermediate, checked from x alone in [`Ctx::routed_rows`]); a repeat bitwise; the atomic mode
-    /// within its bound ([`mp::atomic_steps`]).
+    /// within its bound ([`mp::atomic_worst`]).
     #[allow(clippy::too_many_arguments)]
     fn layer_rows(&mut self, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, r: &RandomLayer, x: &[u16], gu: &[u16], dn: &[u16], out: &Outputs,
                   repeat: &[u16], atomic: &[u16], seed: &[u16]) -> Result<f64> {
-        let (h, si, k) = (l.hidden as usize, l.shared_inter as usize, l.topk as usize);
+        let (h, si) = (l.hidden as usize, l.shared_inter as usize);
         let tu = x.len() / h;
         let tokens = super::moe_prefill::distinct(&mut self.rng, tu, SAMPLED_TOKENS);
         let cols = super::moe_prefill::distinct(&mut self.rng, h, SAMPLED_COLS);
@@ -513,15 +513,8 @@ impl Ctx<'_> {
         let differ = out.acc.iter().zip(repeat).filter(|(a, b)| a != b).count();
         self.push_covering("moe_prefill_shared_combine", &covers, format!("{tu} tok: ordered repeat over a NaN accumulator, {differ} differ"),
             if differ == 0 { 0.0 } else { f64::INFINITY }, None, 0.0);
-        // Atomic: within its bound, column by column (`atomic_steps`).
-        let (mut worst, mut at) = (0f64, 0usize);
-        for t in 0..tu {
-            let rows: Vec<&[f32]> = out.table.slot_row[t * k..][..k].iter().map(|&r| &out.down_rows[r as usize * h..][..h]).collect();
-            let ratio = crate::moe_prefill::atomic_steps(&seed[t * h..][..h], &out.acc[t * h..][..h], &atomic[t * h..][..h], &rows);
-            if ratio > worst {
-                (worst, at) = (ratio, t);
-            }
-        }
+        // Atomic: within its bound, column by column (`atomic_worst`).
+        let (worst, at) = mp::atomic_worst(table, h, seed, &out.acc, atomic, &out.down_rows)?;
         let atomic_err = if worst <= 1.0 { 0.0 } else { f64::INFINITY };
         self.push_covering("moe_prefill_shared_combine", &covers, format!("{tu} tok: atomic at {worst:.2} of its bound from the ordered (worst token {at})"),
             atomic_err, None, 0.0);
