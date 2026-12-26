@@ -5125,6 +5125,7 @@ namespace moe_prefill_ns {
 constexpr int E = @E@, TOPK = @TOPK@, H = @H@, I = @I@, TOKENS = @TOKENS@;
 static_assert(TOPK > 0 && TOPK <= E, "top-k must pick distinct experts");
 constexpr int BM = @BM@, BN = 128, BK = 128, THREADS = 256, GROUP = @GROUP@;
+constexpr int BLOCKS_PER_SM = @BLOCKS_PER_SM@;  // the compiler keeps the registers of this many blocks on an SM
 constexpr int GU_STAGES = @GU_STAGES@, DN_STAGES = @DN_STAGES@;
 // 8 warps: 2 row groups of BM/2 rows (MI m16 fragments) by 4 column groups of 32 (one packed N-tile half).
 constexpr int MI = BM / 32;
@@ -5313,9 +5314,9 @@ quant_fp4_rows(const bf16* __restrict__ x, const float* __restrict__ input_scale
 
 // One block per (64 intermediate columns, M-tile): gate N-tile j and up N-tile I/64 + j of the tile's
 // expert, over the tile's gathered token rows. The epilogue scales gate and up (gate/up input_scale x
-// that projection's weight_scale_2), stages them in shared memory, and quantizes SiLU(gate) x up in
+// that projection's weight_scale_2), forms SiLU(gate) x up in shared memory, and quantizes it in
 // 16-column blocks with the expert's own down input_scale into the tile's sorted rows.
-extern "C" __global__ void __launch_bounds__(256, 1)
+extern "C" __global__ void __launch_bounds__(moe_prefill_ns::THREADS, moe_prefill_ns::BLOCKS_PER_SM)
 gemm_moe_gate_up_fp4(const unsigned char* __restrict__ q, const unsigned* __restrict__ row_token, const uint4* __restrict__ tiles,
                      const unsigned* __restrict__ tile_count, const unsigned char* __restrict__ Wgu, const unsigned char* __restrict__ SF,
                      const float* __restrict__ ws2, const float* __restrict__ input_scale, unsigned char* __restrict__ inter) {
@@ -5334,27 +5335,40 @@ gemm_moe_gate_up_fp4(const unsigned char* __restrict__ q, const unsigned* __rest
   const float gs = input_scale[0];
   const float scale = gs * ws2[e * 3 + (wn >> 1)];  // N-tile 0 is gate, 1 is up
   float* epi = reinterpret_cast<float*>(gu_smem);
+  // The gate warps stage their values, then the up warp holding the same rows and columns replaces
+  // each with SiLU(gate) x up: one 64-column buffer in place of two, so that at BM = 128 the block's
+  // shared memory leaves room for a second block on the SM.
+  const auto at = [&](int mi, int ni, int hf) {
+    return epi + (wm * (BM / 2) + mi * 16 + q4 + 8 * hf) * EPI_ROW + (wn & 1) * 8 + 16 * ni + 2 * c;
+  };
 #pragma unroll
-  for (int mi = 0; mi < MI; ++mi)
+  for (int pass = 0; pass < 2; ++pass) {
+    if ((wn >> 1) == pass) {
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni) {
-      const int row = wm * (BM / 2) + mi * 16 + q4, col = (wn >> 1) * 64 + (wn & 1) * 8 + 16 * ni + 2 * c;
-      epi[row * EPI_ROW + col] = acc[mi][ni][0] * scale;
-      epi[row * EPI_ROW + col + 1] = acc[mi][ni][1] * scale;
-      epi[(row + 8) * EPI_ROW + col] = acc[mi][ni][2] * scale;
-      epi[(row + 8) * EPI_ROW + col + 1] = acc[mi][ni][3] * scale;
+      for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+          for (int hf = 0; hf < 2; ++hf) {
+            float2* o = reinterpret_cast<float2*>(at(mi, ni, hf));
+            float2 v = make_float2(acc[mi][ni][2 * hf] * scale, acc[mi][ni][2 * hf + 1] * scale);
+            if (pass == 1) {
+              const float2 g2 = *o;
+              v.x = g2.x / (1.f + __expf(-g2.x)) * v.x;
+              v.y = g2.y / (1.f + __expf(-g2.y)) * v.y;
+            }
+            *o = v;
+          }
     }
-  __syncthreads();
+    __syncthreads();
+  }
   const float gd = __frcp_rn(input_scale[e * 3 + 2]);
   for (int u = threadIdx.x; u < BM * 4; u += THREADS) {
     const int r = u >> 2, b = u & 3;
     if (r >= rows) continue;
     float h[16];
 #pragma unroll
-    for (int t = 0; t < 16; ++t) {
-      const float gt = epi[r * EPI_ROW + b * 16 + t], up = epi[r * EPI_ROW + 64 + b * 16 + t];
-      h[t] = gt / (1.f + __expf(-gt)) * up;
-    }
+    for (int t = 0; t < 16; ++t) h[t] = epi[r * EPI_ROW + b * 16 + t];
     uint2 codes;
     const unsigned sc = mp_quant16(h, gd, codes);
     unsigned char* dst = inter + (size_t)(first + r) * QI;
@@ -5420,7 +5434,7 @@ __device__ __forceinline__ void mp_down(const unsigned char* __restrict__ inter,
       }
 }
 
-extern "C" __global__ void __launch_bounds__(256, 1)
+extern "C" __global__ void __launch_bounds__(moe_prefill_ns::THREADS, moe_prefill_ns::BLOCKS_PER_SM)
 gemm_moe_down_fp4(const unsigned char* __restrict__ inter, const unsigned* __restrict__ row_token, const float* __restrict__ row_weight,
                   const uint4* __restrict__ tiles, const unsigned* __restrict__ tile_count, const unsigned char* __restrict__ Wd,
                   const unsigned char* __restrict__ SF, const float* __restrict__ ws2, const float* __restrict__ input_scale,
@@ -5428,7 +5442,7 @@ gemm_moe_down_fp4(const unsigned char* __restrict__ inter, const unsigned* __res
   mp_down<false>(inter, row_token, row_weight, tiles, tile_count, Wd, SF, ws2, input_scale, out, group);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 1)
+extern "C" __global__ void __launch_bounds__(moe_prefill_ns::THREADS, moe_prefill_ns::BLOCKS_PER_SM)
 gemm_moe_down_fp4_ordered(const unsigned char* __restrict__ inter, const unsigned* __restrict__ row_token, const float* __restrict__ row_weight,
                           const uint4* __restrict__ tiles, const unsigned* __restrict__ tile_count, const unsigned char* __restrict__ Wd,
                           const unsigned char* __restrict__ SF, const float* __restrict__ ws2, const float* __restrict__ input_scale,
@@ -5466,7 +5480,7 @@ pub fn moe_prefill_source(g: &crate::plan::MoePrefillPlan) -> String {
         ("TOKENS", g.tokens.to_string()), ("BM", g.bm.to_string()), ("GROUP", g.down_group.to_string()),
         ("GU_STAGES", g.gate_up_stages.to_string()), ("DN_STAGES", g.down_stages.to_string()),
         ("QH", crate::fp4::quant_row_bytes(g.hidden as usize).to_string()), ("QI", crate::fp4::quant_row_bytes(g.inter as usize).to_string()),
-        ("EPI_ROW", crate::plan::MOE_PREFILL_EPI_ROW.to_string()), ("INV6", format!("{:e}", crate::fp4::INV6)),
+        ("EPI_ROW", crate::plan::MOE_PREFILL_EPI_ROW.to_string()), ("BLOCKS_PER_SM", crate::plan::MOE_PREFILL_BLOCKS_PER_SM.to_string()), ("INV6", format!("{:e}", crate::fp4::INV6)),
         ("GU_SMEM", g.gate_up_smem.to_string()), ("DN_SMEM", g.down_smem.to_string()),
     ])
 }

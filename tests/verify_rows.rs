@@ -51,10 +51,10 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
     for (config, key, plan_digest) in [
-        ("configs/inkling-2-mini.json", "5426172f02c465f5", "7fcc65e32de7cc71"),
+        ("configs/inkling-2-mini.json", "4d1e0bb695078085", "264fdc34e976b4a0"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "2893756c537e75c4", "eb36d58ed25e6e9c"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "8a67f5e3f47d6ca1", "dca64f0a5202336c"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();
