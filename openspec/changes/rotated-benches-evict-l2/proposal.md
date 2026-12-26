@@ -6,7 +6,7 @@
 
 - A rotated row evicts L2 by reading 3 x L2 of other memory, waits for that read, and only then runs its warm-ups. The timed launches carry on the warm-ups' numbering, so none reads a copy a warm-up just read.
 - The eviction buffer is allocated once per `--bench` run.
-- Rows that read the same data every launch keep their timing: an eviction queued right ahead of `rmsnorm` slowed it by 11 to 15%.
+- Rows that reread one small input every launch, and rows without a rotation rule such as attention, keep their timing: an eviction queued right ahead of `rmsnorm` slowed it by 11 to 15%.
 - Times from before the change are marked stale in `knowledge/` and `docs/`, with each row's error and its new time.
 
 Expected effect: short rotated rows report up to about 13% more time, and long ones about the same. No kernel changes, so decode and prefill do not get faster or slower. Measured with `verify --bench` and the paired trials on spark-5.

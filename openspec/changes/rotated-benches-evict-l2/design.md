@@ -10,6 +10,8 @@ Numbers are from spark-5 (GB10, driver 580.178.04, CUDA 13.0.88), sparkforge `96
 
 **3. Only rotated rows evict.** Rows that read one small input every launch are L2-resident in this bench by design, and `rmsnorm` ran 11 to 15% slower with an eviction queued ahead of it.
 
+A row whose rotation rule gives one copy, such as `gemv_lm_head`, does evict: stage 5 validated the timer on those rows as shipped, and the read removes what setup left of the copy's end. Each launch then reads far more than L2 before it returns to a byte.
+
 **4. One eviction buffer per run, allocated at the start.** A row that fills memory then cannot leave its own series without one. If the allocation fails the run ends with an error, because every rotated row needs it.
 
 ## Tried and dropped

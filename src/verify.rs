@@ -69,7 +69,8 @@ const WARMUPS: u32 = 3;
 
 /// Mean microseconds of `iters` launches of `f`, back to back on `s` behind [`WARMUPS`] untimed
 /// ones, for a row that reads the same data every launch, or gigabytes between two reads of the
-/// same bytes. A `verify --bench` row that rotates through copies uses [`time_us_rotated`].
+/// same bytes. A `verify --bench` row that indexes copies of its data uses [`time_us_rotated`], even
+/// when its data is large enough that there is one copy.
 fn time_us(s: &Arc<CudaStream>, iters: u32, f: impl FnMut(u32) -> Result<()>) -> Result<f64> {
     time_us_from(s, 0, iters, f)
 }

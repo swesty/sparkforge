@@ -17,9 +17,10 @@ failed).
 ## The timer now
 
 - **A row that rotates copies** reads 72 MiB (3 × L2) of a scratch buffer, waits for that read, runs 3 untimed
-  warm-ups on copies 0 to 2, then times launches from copy 3 on (code: `time_us_rotated` in `src/verify.rs`).
-- **A row that reads the same data every launch** runs 3 warm-ups and is timed, as before (code: `time_us`). An eviction
-  queued right ahead of `rmsnorm` made it read 11–15% slower (measured, stage 2).
+  warm-ups on copies 0 to 2, then times launches from copy 3 on (code: `time_us_rotated`
+  in `src/verify.rs`). `gemv_lm_head` is so large that one copy is its whole rotation; it is timed the same way.
+- **A row with no rotation rule** (small fixed inputs, attention, dense prefill) runs 3 warm-ups and is timed, as
+  before (code: `time_us`). An eviction queued right ahead of `rmsnorm` made it read 11–15% slower (measured, stage 2).
 - **A PDL-chained row** replays its whole graph untimed, then times a second replay, as before (code: `time_us_pdl`).
 - **`qsa_index_select`** has its own eviction, changed in SHA-1319 ([qsa-attention.md](playbooks/qsa-attention.md)).
 
