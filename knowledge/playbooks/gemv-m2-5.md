@@ -99,6 +99,10 @@ joined with planned bytes in probes:SHA-916-decode-byte-budget/budget-sha915-409
 | `moe_router` | BF16 | 125.8 | 154 (59%) | none | measured; code |
 | `gemv_ple_key_proj`, `gemv_ple_value_proj` | BF16 | 52.4 + 13.1 | 225 (86%), 222 (85%) | none | measured; code |
 
+**Timer changed in SHA-1341 (2026-12-25):** the times behind the two tables below read up to 12% too fast, but the
+M = 1 and M = 5 kernels of a row err by similar amounts, so most percentages move by under 2 points, less than their
+run-to-run spread. New times at M = 1 and M = 5: [../bench-timing.md](../bench-timing.md).
+
 **Measured at M = 5 and M = 8 (2026-12-21, spark-5, CUDA 13.0, driver 580.178.04, sparkforge `66d0bb4`, `verify
 --bench --verify-rows 2,3,4,5,6,7,8`, probes:runs/2026-12-21-SHA-979-widths-all-fix).** Weight GB/s of each variant as
 a percentage of its M = 1 kernel in the same run; the targets are 95% at M = 5 and 90% at M = 8:

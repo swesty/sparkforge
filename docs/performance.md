@@ -335,7 +335,9 @@ experts are read a quarter as often as with 4K chunks.
 **Things that make rows incomparable.** Session bandwidth varies by a few percent (the Llama `lm_head` read 235–251 GB/s on
 different days). The MoE layer bench moved to DRAM-rotated weight sets in PR #45 and the QSA select bench to L2-evicted keys
 in PR #53, so rows before and after those PRs differ. SHA-1319 made that eviction read instead of write: select times at 2,051
-and 32K tokens from before it are about 2% and 3% high. The vLLM engine shares the GPU and some runs were discarded when it was
+and 32K tokens from before it are about 2% and 3% high. SHA-1341 made every rotated row evict L2 before its warm-ups: isolated
+times of short rows from before it are up to about 13% low, and rows of more than about 40 MB move by 4% or less
+(`knowledge/bench-timing.md` has each row's error and new time). The vLLM engine shares the GPU and some runs were discarded when it was
 busy. Full-model runs stop the vLLM lane on spark-5 and need approval each time.
 
 Per-kernel history, with the PR behind each number, is in [kernels.md](kernels.md).

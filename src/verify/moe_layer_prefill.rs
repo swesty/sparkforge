@@ -604,11 +604,11 @@ impl Ctx<'_> {
         mp::layer(e, l, g, &weights(0), &x, t, scratch, &mut acc, Combine::Atomic)?;
         s.synchronize()?;
         let whole = |c: usize| (10usize.div_ceil(c) * c) as u32;
-        let router_us = super::time_us(&s, whole(rc), |i| mp::bench_gemm(e, &l.router, &x, &routers[i as usize % rc], &mut scratch.logits, t))?;
+        let router_us = super::time_us_rotated(&s, self.ev()?, whole(rc), |i| mp::bench_gemm(e, &l.router, &x, &routers[i as usize % rc], &mut scratch.logits, t))?;
         let topk_us = super::time_us(&s, 10, |_| mp::CheckedIds::topk(e, l, g, &scratch.logits, &mut scratch.ids, &mut scratch.weights, t).map(|_| ()))?;
-        let gu_us = super::time_us(&s, whole(gc), |i| mp::bench_gemm(e, &l.shared_gate_up, &x, shared.layers[i as usize % gc].gate_up(), &mut scratch.shared_gate_up, t))?;
-        let dn_us = super::time_us(&s, whole(dc), |i| mp::bench_gemm(e, &l.shared_down, &scratch.shared_act, shared.layers[i as usize % dc].down(), &mut scratch.shared_out, t))?;
-        let shared_us = super::time_us(&s, whole(sc), |i| mp::bench_shared(e, l, &weights(i as usize), &x, t, scratch, &mut acc))?;
+        let gu_us = super::time_us_rotated(&s, self.ev()?, whole(gc), |i| mp::bench_gemm(e, &l.shared_gate_up, &x, shared.layers[i as usize % gc].gate_up(), &mut scratch.shared_gate_up, t))?;
+        let dn_us = super::time_us_rotated(&s, self.ev()?, whole(dc), |i| mp::bench_gemm(e, &l.shared_down, &scratch.shared_act, shared.layers[i as usize % dc].down(), &mut scratch.shared_out, t))?;
+        let shared_us = super::time_us_rotated(&s, self.ev()?, whole(sc), |i| mp::bench_shared(e, l, &weights(i as usize), &x, t, scratch, &mut acc))?;
         let once = mp::OnceTimes { router_us, topk_us, shared_us };
         let tf = |n: u32, k: u32, us: f64| 2.0 * f64::from(t) * f64::from(n) * f64::from(k) / (us * 1e-6) / 1e12;
         self.push("gemm_moe_router", format!("{t} tok: bench, {:.0} TFLOP/s, {rc} weight copies", tf(l.router.n, l.router.k, router_us)), check_err, Some(router_us), 0.0);
@@ -652,7 +652,7 @@ impl Ctx<'_> {
             let routes = scratch.routes.as_ref().expect("rebuilt above");
             let mut a = mp::Activations { x: &x, q: &mut scratch.q, inter: &mut scratch.inter, acc: &mut acc, down_rows: None };
             let mut time = |stage: fn(&mut mp::Grouped) -> Result<()>| -> Result<f64> {
-                super::time_us(&s, iters, |i| stage(&mut mp::Grouped::bind(e, g, &layers[i as usize % copies], t, routes, &mut a, Combine::Atomic)?))
+                super::time_us_rotated(&s, self.ev()?, iters, |i| stage(&mut mp::Grouped::bind(e, g, &layers[i as usize % copies], t, routes, &mut a, Combine::Atomic)?))
             };
             let lt = mp::LayerTimes { layer: *layer, table_us, quant_us: time(|g| g.quant())?, gate_up_us: time(|g| g.gate_up())?, down_us: time(|g| g.down())?,
                 routed_us: time(|g| g.run())? };
