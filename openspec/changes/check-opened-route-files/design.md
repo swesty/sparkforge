@@ -4,15 +4,17 @@
 
 ## Goals / Non-Goals
 
-**Goals:** no gap between the type check and the read, and no open that can block, for every route-file read.
+**Goals:** for every route-file read, no open of a path that is not a regular file, no open that can block, the bytes read from the file whose type was checked, and one descriptor held at a time.
 
 **Non-Goals:** following or refusing symlinks differently. A symlink to a regular file stays a valid route file, and a dangling symlink stays an absent layer. Guarding against a regular file whose contents change while it is read is also out of scope: the bytes are parsed and checked once, and the bench uses those bytes.
 
 ## Decisions
 
-**1. Open, then check the handle.** A helper opens the path read-only with `O_NONBLOCK` on Unix (as `weights::open_lock` and the shard opens already do) and calls `File::metadata` (fstat) on the handle. `NotFound` from the open means the layer is absent. Any other open error fails with "looking up route file {path}". A handle that is not a regular file fails with "route file {path} exists but is not a regular file ({type:?})". The bytes are read from the same handle. `O_NONBLOCK` makes the open of a pipe with no writer return at once, and has no effect on reads of a regular file.
+**1. Look up, open without blocking, then check the handle is the file looked up.** A helper first calls `std::fs::metadata` on the path (following symlinks). `NotFound` means the layer is absent. Any other error fails with "looking up route file {path}". A path that is not a regular file fails with "route file {path} exists but is not a regular file ({type:?})" and is never opened: opening a device runs its driver's open, which can have effects of its own (codex-review cycle 1 of PR #186, fp:ef4e1203d884, named an idle hardware watchdog, which an open arms). Only then is the path opened read-only with `O_NONBLOCK` on Unix (as `weights::open_lock` and the shard opens already do), and `File::metadata` (fstat) on the handle must show a regular file with the device and inode the lookup found; otherwise the read fails with "route file {path} changed between its lookup and its open". The bytes are read from the same handle. `O_NONBLOCK` makes the open of a pipe swapped in after the lookup return at once, and has no effect on reads of a regular file.
 
-**2. Discovery returns open files.** `route_files` returns `(layer, path, File)` instead of `(layer, path)`, so the files `read_route_dir` reads are the ones the type check saw. Keeping 48 descriptors open for the length of one read is well under any descriptor limit. Alternative considered: keep `route_files` returning paths and re-check in `read_routes`. That leaves discovery's check on a path that later opens differently, so it was rejected.
+  Alternative considered: open first and check the handle (cycle 0 of this change). It leaves no window, but it opens whatever the path names, devices included. Alternative considered: on Linux, an `O_PATH` handle, fstat on it, then reopening it through `/proc/self/fd/N`. That never opens a device even under a race, but it needs procfs, has no macOS equivalent, and adds a second code path. The lookup-first order opens a device only if the path is swapped for one in the moment between the lookup and the open, which needs someone already able to write the route directory; on this single-operator host that is an accepted risk.
+
+**2. Open, read and close one file at a time.** `read_route_dir` walks the layers in order, and for each present one opens it, reads and parses it, and drops the handle before opening the next. So it holds one route descriptor at a time, whatever the process's descriptor limit or the descriptors it already holds (codex-review fp:f803fa072aec). The routes it returns are the bytes it read, so the table check and the bench still share one read. `route_files`, which returned every handle at once, is removed. Alternative considered (cycle 0): discovery returning 48 open handles. It needs a free descriptor per layer at once, so it was rejected.
 
 **3. `read_routes` uses the same open.** The grouped MoE check reads one route file by path. It now goes through the same helper, so a named pipe or a directory there fails with the same message instead of blocking or failing with an OS read error.
 
@@ -21,4 +23,5 @@
 ## Risks / Trade-offs
 
 - **Platform:** the non-blocking open is Unix-only, like the existing opens in `weights.rs` and `gate.rs`. sparkforge runs only on the DGX Spark (Linux) and builds on macOS. Both are Unix.
+- **Lookup-to-open race:** a path swapped for a device between the lookup and the open would see one open before the handle check rejects it. See decision 1.
 - **What still blocks:** none of the route reads. A regular file on a hung network filesystem could still block in `read`, which `O_NONBLOCK` does not change for regular files. The route files live on local disk.

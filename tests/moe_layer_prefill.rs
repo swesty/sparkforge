@@ -382,7 +382,7 @@ fn the_48_layer_flash_next_copy_is_471859200_bytes() {
 
 // ---- 5.1 and 5.2: the verify rows' host comparisons ----
 
-use sparkforge::moe_prefill::{ids_match_f64, read_route_dir, read_routes, route_files, RouteTable};
+use sparkforge::moe_prefill::{ids_match_f64, read_route_dir, read_routes, RouteTable};
 
 #[test]
 fn ids_equal_to_the_f64_top_k_are_not_a_tie() {
@@ -520,16 +520,26 @@ fn an_expert_whose_bound_holds_no_f32_fails_the_check_away_from_the_cutoff() {
     assert!(ids_match_f64(&[0], &l64, &[2.0, 0.25, 2f64.powi(-21)]).unwrap());
 }
 
+/// A valid route file of 2 tokens routing 2 experts each, with expert ids `ids`.
+fn route_bytes(ids: &[i32; 4]) -> Vec<u8> {
+    let mut b = vec![];
+    b.extend(2u32.to_le_bytes()); // 2 tokens
+    b.extend(2u32.to_le_bytes()); // of 2 experts
+    ids.iter().for_each(|i| b.extend(i.to_le_bytes()));
+    [0.5f32; 4].iter().for_each(|w| b.extend(w.to_le_bytes()));
+    b
+}
+
 #[test]
-fn route_files_lists_only_the_present_layers_in_order() {
+fn the_route_directory_reads_only_the_present_layers_in_order() {
     // A directory this test creates and alone removes (codex-review fp:11df6fa222ea).
     let d = common::dir("route-files");
     for l in [47, 0, 7] {
-        std::fs::write(d.join(format!("l{l:02}.bin")), b"x").unwrap();
+        std::fs::write(d.join(format!("l{l:02}.bin")), route_bytes(&[0, 1, 2, 3])).unwrap();
     }
-    let got: Vec<u32> = route_files(&d, 48).unwrap().into_iter().map(|(l, ..)| l).collect();
+    let got: Vec<u32> = read_route_dir(&d, 48, 8, 2).unwrap().into_iter().map(|(l, _)| l).collect();
     assert_eq!(got, [0, 7, 47]);
-    assert_eq!(route_files(&d, 8).unwrap().len(), 2);
+    assert_eq!(read_route_dir(&d, 8, 8, 2).unwrap().len(), 2);
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -539,28 +549,24 @@ fn a_route_file_lookup_that_fails_is_not_an_absent_layer() {
     // fp:e5c8204401aa: l05.bin is a symlink to itself, so looking it up fails (too many links)
     // rather than finding nothing; it must not leave l00.bin to pass as the whole directory.
     let d = common::dir("route-lookup");
-    std::fs::write(d.join("l00.bin"), b"x").unwrap();
+    std::fs::write(d.join("l00.bin"), route_bytes(&[0, 1, 2, 3])).unwrap();
     std::os::unix::fs::symlink("l05.bin", d.join("l05.bin")).unwrap();
-    let e = format!("{:#}", route_files(&d, 48).unwrap_err());
-    assert!(e.starts_with(&format!("looking up route file {}", d.join("l05.bin").display())), "{e}");
     let e = format!("{:#}", read_route_dir(&d, 48, 8, 2).unwrap_err());
-    assert!(e.contains("l05.bin"), "{e}");
+    assert!(e.starts_with(&format!("looking up route file {}", d.join("l05.bin").display())), "{e}");
     // fp:2fe53df1e03d: a path that exists but is not a regular file fails too: a named pipe, a
     // directory.
     std::fs::remove_file(d.join("l05.bin")).unwrap();
-    let fifo = std::ffi::CString::new(d.join("l05.bin").into_os_string().into_encoded_bytes()).unwrap();
-    // SAFETY: a NUL-terminated path this test owns.
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+    mkfifo(&d.join("l05.bin"));
     let e = format!("{:#}", read_route_dir(&d, 48, 8, 2).unwrap_err());
     assert!(e.starts_with(&format!("route file {} exists but is not a regular file", d.join("l05.bin").display())), "{e}");
     std::fs::remove_file(d.join("l05.bin")).unwrap();
     std::fs::create_dir(d.join("l05.bin")).unwrap();
-    let e = format!("{:#}", route_files(&d, 48).unwrap_err());
+    let e = format!("{:#}", read_route_dir(&d, 48, 8, 2).unwrap_err());
     assert!(e.contains("l05.bin exists but is not a regular file"), "{e}");
     std::fs::remove_dir(d.join("l05.bin")).unwrap();
     // A symlink to nothing is an absent layer, as a missing file is.
     std::os::unix::fs::symlink("nowhere.bin", d.join("l05.bin")).unwrap();
-    assert_eq!(route_files(&d, 48).unwrap().len(), 1);
+    assert_eq!(read_route_dir(&d, 48, 8, 2).unwrap().len(), 1);
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -573,29 +579,19 @@ fn mkfifo(p: &std::path::Path) {
 
 #[cfg(unix)]
 #[test]
-fn a_route_file_swapped_for_a_pipe_after_the_scan_is_read_as_scanned() {
-    // fp:5a59f2985120: the scan opens each file and checks the type of what it opened, so a path
-    // replaced by a named pipe afterwards changes nothing the read sees.
-    use std::io::Read;
-    let d = common::dir("route-swap");
-    std::fs::write(d.join("l03.bin"), b"scanned").unwrap();
-    let files = route_files(&d, 48).unwrap();
-    std::fs::remove_file(d.join("l03.bin")).unwrap();
-    mkfifo(&d.join("l03.bin"));
-    let mut got = vec![];
-    let (layer, _, mut file) = files.into_iter().next().unwrap();
-    file.read_to_end(&mut got).unwrap();
-    assert_eq!((layer, got.as_slice()), (3, &b"scanned"[..]));
-    std::fs::remove_dir_all(&d).unwrap();
-}
-
-#[cfg(unix)]
-#[test]
-fn a_named_pipe_route_file_fails_without_blocking() {
-    // A pipe with no writer: a blocking open would wait for one. Both reads run on a thread with
-    // a deadline, so a regression fails here instead of hanging the test binary.
+fn a_named_pipe_route_file_fails_without_being_opened() {
+    // fp:ef4e1203d884: a path that is not a regular file is rejected from its lookup, before any
+    // open, so a device never sees one. A writer blocked opening a named pipe stands in for the
+    // device: its open returns only once a reader opens the pipe. Every read runs on a thread with
+    // a deadline, so a blocking open fails the test instead of hanging the test binary.
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
     let d = common::dir("route-pipe");
-    mkfifo(&d.join("l00.bin"));
+    let pipe = d.join("l00.bin");
+    mkfifo(&pipe);
+    let (opened_tx, opened) = std::sync::mpsc::channel();
+    let p = pipe.clone();
+    std::thread::spawn(move || opened_tx.send(std::fs::OpenOptions::new().write(true).open(&p).map(|_| ()).is_ok()));
     let (tx, rx) = std::sync::mpsc::channel();
     let dir = d.clone();
     std::thread::spawn(move || {
@@ -603,13 +599,53 @@ fn a_named_pipe_route_file_fails_without_blocking() {
         let all = read_route_dir(&dir, 48, 8, 2).map(|_| ()).map_err(|e| format!("{e:#}"));
         tx.send((one, all)).unwrap();
     });
-    let (one, all) = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a route read blocked on a named pipe");
-    let want = format!("route file {} exists but is not a regular file", d.join("l00.bin").display());
+    let (one, all) = rx.recv_timeout(Duration::from_secs(10)).expect("a route read blocked on a named pipe");
+    // Neither read opened the pipe, so the writer is still waiting for a reader.
+    assert_eq!(opened.recv_timeout(Duration::from_millis(500)), Err(RecvTimeoutError::Timeout), "a route read opened the pipe");
+    let want = format!("route file {} exists but is not a regular file", pipe.display());
     assert!(one.as_ref().unwrap_err().starts_with(&want), "{one:?}");
     assert!(all.as_ref().unwrap_err().starts_with(&want), "{all:?}");
+    // Release the writer: this test opens the pipe for reading itself.
+    let _reader = std::fs::File::open(&pipe).unwrap();
+    assert_eq!(opened.recv_timeout(Duration::from_secs(10)), Ok(true));
     // A path that does not exist is not a layer to read.
     let e = format!("{:#}", read_routes(&d.join("l01.bin"), 8).unwrap_err());
     assert!(e.ends_with("l01.bin does not exist"), "{e}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// The environment variable that runs [`a_full_route_directory_reads_under_a_low_descriptor_limit`]'s
+/// child half.
+const ROUTE_FD_CHILD: &str = "SPARKFORGE_ROUTE_FD_CHILD";
+
+#[cfg(unix)]
+#[test]
+fn a_full_route_directory_reads_under_a_low_descriptor_limit() {
+    // fp:f803fa072aec: the read holds one route file open at a time, so 48 layers read with only a
+    // few descriptors free. The limit is lowered in a child process (this test binary, running this
+    // test alone), so it cannot starve the other tests.
+    if let Some(dir) = std::env::var_os(ROUTE_FD_CHILD) {
+        let dir = std::path::PathBuf::from(dir);
+        // The descriptors open now, plus 8: fewer than the 48 files.
+        let open = std::fs::read_dir("/dev/fd").unwrap().count() as libc::rlim_t;
+        let lim = libc::rlimit { rlim_cur: open + 8, rlim_max: open + 8 };
+        // SAFETY: a valid rlimit for this process alone.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0, "setrlimit");
+        let got: Vec<u32> = read_route_dir(&dir, 48, 8, 2).unwrap().into_iter().map(|(l, _)| l).collect();
+        assert_eq!(got, (0..48).collect::<Vec<_>>());
+        return;
+    }
+    let d = common::dir("route-fd");
+    for l in 0..48 {
+        std::fs::write(d.join(format!("l{l:02}.bin")), route_bytes(&[0, 1, 2, 3])).unwrap();
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_full_route_directory_reads_under_a_low_descriptor_limit", "--test-threads=1"])
+        .env(ROUTE_FD_CHILD, &d)
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
     std::fs::remove_dir_all(&d).unwrap();
 }
 
@@ -617,21 +653,13 @@ fn a_named_pipe_route_file_fails_without_blocking() {
 fn the_route_directory_is_read_once_and_later_replacements_do_not_reach_the_routes() {
     // fp:16557e21750a: the table check and the bench share these routes, so a file replaced after
     // the read changes nothing they time.
-    let file = |ids: &[i32]| -> Vec<u8> {
-        let mut b = vec![];
-        b.extend(2u32.to_le_bytes()); // 2 tokens
-        b.extend(2u32.to_le_bytes()); // of 2 experts
-        ids.iter().for_each(|i| b.extend(i.to_le_bytes()));
-        [0.5f32; 4].iter().for_each(|w| b.extend(w.to_le_bytes()));
-        b
-    };
     let d = common::dir("route-dir");
     let e = format!("{:#}", read_route_dir(&d, 48, 8, 2).unwrap_err());
     assert!(e.ends_with("no route files l00.bin..l47.bin"), "{e}");
-    std::fs::write(d.join("l00.bin"), file(&[0, 1, 2, 3])).unwrap();
-    std::fs::write(d.join("l05.bin"), file(&[4, 5, 6, 7])).unwrap();
+    std::fs::write(d.join("l00.bin"), route_bytes(&[0, 1, 2, 3])).unwrap();
+    std::fs::write(d.join("l05.bin"), route_bytes(&[4, 5, 6, 7])).unwrap();
     let routes = read_route_dir(&d, 48, 8, 2).unwrap();
-    std::fs::write(d.join("l05.bin"), file(&[7, 6, 5, 4])).unwrap();
+    std::fs::write(d.join("l05.bin"), route_bytes(&[7, 6, 5, 4])).unwrap();
     let got: Vec<(u32, Vec<i32>)> = routes.iter().map(|(l, r)| (*l, r.ids.clone())).collect();
     assert_eq!(got, [(0, vec![0, 1, 2, 3]), (5, vec![4, 5, 6, 7])]);
     // Every file is checked against the model's experts per token.

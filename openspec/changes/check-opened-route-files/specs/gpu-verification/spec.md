@@ -33,7 +33,7 @@
 
 ### Requirement: The MoE prefill bench times the routes the table check read
 
-The bench SHALL time the routes the table check read, from that one read, and SHALL NOT read the route files again. Each route file SHALL be opened once without blocking, and its type checked on the opened file. Only a route file that does not exist SHALL count as an absent layer; a file that is not a regular file, or any other failure to open one, SHALL fail the check, naming the file. A bench that times no layer SHALL fail rather than print sums.
+The bench SHALL time the routes the table check read, from that one read, never reading the files again. A route path that is not a regular file SHALL fail without being opened; a regular file SHALL be opened without blocking, checked to be the file looked up, and read from that open, one file at a time. Only a route file that does not exist SHALL count as an absent layer; any other failure SHALL fail the check, naming the file. A bench that times no layer SHALL fail rather than print sums.
 
 #### Scenario: Route files replaced after the table check
 - **WHEN** a route file is replaced with other valid routes after the replayed tables are checked
@@ -44,9 +44,13 @@ The bench SHALL time the routes the table check read, from that one read, and SH
 - **THEN** the check fails naming that file, instead of running on the readable layer alone
 
 #### Scenario: Route path that is not a regular file
-- **WHEN** one layer's route path is a named pipe or a directory, while another layer's file is readable
-- **THEN** the check fails naming that path
+- **WHEN** one layer's route path is a named pipe, a device or a directory, while another layer's file is readable
+- **THEN** the check fails naming that path, without opening it
 
-#### Scenario: Route path replaced by a named pipe after it was found
-- **WHEN** a route file is replaced by a named pipe with no writer after the directory was scanned
-- **THEN** the read neither blocks nor reads the pipe: it reads the file that was opened and checked during the scan
+#### Scenario: Route path replaced after its lookup
+- **WHEN** a route path found to be a regular file is replaced, before it is opened, by a named pipe with no writer or by another file
+- **THEN** the read neither blocks nor reads the replacement: it fails naming the path
+
+#### Scenario: Low descriptor limit
+- **WHEN** all 48 layers' route files are present and the process has only a few file descriptors free
+- **THEN** the read succeeds, holding one route file open at a time

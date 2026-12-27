@@ -16,3 +16,12 @@
 - [x] 3.1 `cargo test` and clippy on the host (clippy count no higher than main's)
 - [x] 3.2 `openspec validate check-opened-route-files --strict`
 - [x] 3.3 On spark-5: `verify configs/qwen3.8-flash-next-nvfp4.json --moe-routes <routes>` exits 0 with the same rows as before (185 passing), saved with `save-run.sh`
+
+## 4. Codex review cycle 1 of PR #186
+
+- [x] 4.1 fp:ef4e1203d884: look the path up first and fail a path that is not a regular file without opening it; open a regular file with `O_NONBLOCK` and fail unless the handle is a regular file with the lookup's device and inode
+- [x] 4.2 fp:f803fa072aec: `read_route_dir` opens, reads and closes each layer before the next; remove `route_files`
+- [x] 4.3 fp:3d6c66a35b6a: replace the handle-only swap test with a unit test of the production open on a path replaced after its lookup (by another regular file, and by a named pipe, on a thread with a deadline)
+- [x] 4.4 New tests: a named pipe with a writer waiting is rejected while the writer still waits (no read opened it); 48 layers read in a child process whose descriptor limit is 8 above the descriptors it holds
+- [x] 4.5 Mutation checks: removing the lookup's type check, holding every descriptor, removing the device and inode check, and removing `O_NONBLOCK` each fail the test meant to catch it
+- [ ] 4.6 `cargo test` and clippy on the host; on spark-5, the route tests and `verify --moe-routes` rerun and saved with `save-run.sh`

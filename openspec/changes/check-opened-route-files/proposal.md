@@ -7,7 +7,8 @@ Codex review cycles 4 and 5 of the SHA-1333 PR (swesty/sparkforge#171) left two 
 
 ## What Changes
 
-- Route files are opened once, without blocking (`O_NONBLOCK` on Unix), and the open handle's type is checked and read. Discovery and opening are one step, so there is no window in which a checked path can be swapped. A path that does not exist is still an absent layer, and a path that is not a regular file, or any other open failure, still fails naming the path.
+- Each route path's type is looked up first, and a path that is not a regular file fails without being opened, so a named pipe or a device never sees an open. A regular file is then opened without blocking (`O_NONBLOCK` on Unix), and the handle must be the same regular file the lookup found (same device and inode), so a path swapped after the lookup fails instead of blocking or being read. The bytes are read from that handle. A path that does not exist is still an absent layer, and any other lookup or open failure still fails naming the path.
+- The directory read opens, reads and closes each layer's file before opening the next, so it holds one descriptor at a time.
 - `read_routes` (the grouped MoE check's single-layer read) uses the same open, so a named pipe at that path fails too instead of blocking.
 - The gpu-verification router requirement gains a scenario for an expert whose bound holds no f32 value.
 
@@ -19,10 +20,10 @@ None.
 
 ### Modified Capabilities
 
-- `gpu-verification`: "The prefill router and top-k are checked against f64" (new scenario) and "The MoE prefill bench times the routes the table check read" (the type is checked on the opened file, and opening never blocks).
+- `gpu-verification`: "The prefill router and top-k are checked against f64" (new scenario) and "The MoE prefill bench times the routes the table check read" (a path that is not a regular file is never opened, the opened file is checked to be the file looked up, opening never blocks, and one file is open at a time).
 
 ## Impact
 
-- `src/moe_prefill.rs`: `route_files`, `read_route_dir`, `read_routes`.
+- `src/moe_prefill.rs`: `read_route_dir`, `read_routes`; `route_files` is removed (`read_route_dir` was its only caller outside tests).
 - `tests/moe_layer_prefill.rs`, `tests/moe_prefill.rs`: route-file tests.
 - No kernel, timing or GPU-side change. The route bytes and the rows `verify --moe-routes` produces are unchanged.

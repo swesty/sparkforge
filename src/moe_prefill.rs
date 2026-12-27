@@ -588,8 +588,8 @@ pub struct LayerRoutes {
 /// Fails naming the file and the first bad token when the file is shorter than its header says or
 /// longer, or an id is not in `0..experts`.
 ///
-/// The file is opened as [`route_files`] opens one, so a path that is not a regular file fails
-/// rather than blocking.
+/// The file is opened as [`read_route_dir`] opens one, so a path that is not a regular file fails
+/// without being opened.
 pub fn read_routes(path: &std::path::Path, experts: u32) -> Result<LayerRoutes> {
     let Some(file) = open_route_file(path)? else { bail!("route file {} does not exist", path.display()) };
     read_open_routes(path, file, experts)
@@ -603,26 +603,40 @@ fn read_open_routes(path: &std::path::Path, mut file: std::fs::File, experts: u3
     parse_routes(&b, experts).with_context(|| format!("route file {}", path.display()))
 }
 
-/// Opens a route file for reading and checks the type of the file it opened, so no later swap of
-/// the path reaches the read (codex-review fp:5a59f2985120). On Unix the open passes `O_NONBLOCK`,
-/// so a named pipe with no writer fails the type check at once instead of blocking in the open; it
-/// changes nothing for a regular file. `Ok(None)` when the path does not exist (a dangling symlink
-/// included); any other failure to open fails naming the path.
+/// Opens a route file for reading, checking its type before the open and again on the handle
+/// (codex-review fp:5a59f2985120, fp:ef4e1203d884). The path is looked up first, and a path that is
+/// not a regular file fails without being opened, so a named pipe or a device never sees an open.
+/// The open passes `O_NONBLOCK` on Unix, so a path swapped for a named pipe after the lookup cannot
+/// block it, and [`open_checked`] then checks that the handle is the regular file the lookup found.
+/// `Ok(None)` when the path does not exist (a dangling symlink included); any other failure to look
+/// it up fails naming the path.
 fn open_route_file(path: &std::path::Path) -> Result<Option<std::fs::File>> {
+    let found = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("looking up route file {}", path.display()))),
+    };
+    ensure!(found.is_file(), "route file {} exists but is not a regular file ({:?})", path.display(), found.file_type());
+    open_checked(path, &found).map(Some)
+}
+
+/// Opens `path`, which a lookup found to be the regular file `found`, without blocking, and fails
+/// unless the handle is that same file: a regular file with `found`'s device and inode on Unix.
+fn open_checked(path: &std::path::Path, found: &std::fs::Metadata) -> Result<std::fs::File> {
     #[cfg(unix)]
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NONBLOCK);
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(anyhow::Error::new(e).context(format!("looking up route file {}", path.display()))),
-    };
+    let file = opts.open(path).with_context(|| format!("opening route file {}", path.display()))?;
     let m = file.metadata().with_context(|| format!("looking up route file {}", path.display()))?;
-    ensure!(m.is_file(), "route file {} exists but is not a regular file ({:?})", path.display(), m.file_type());
-    Ok(Some(file))
+    #[cfg(unix)]
+    let same = (m.dev(), m.ino()) == (found.dev(), found.ino());
+    #[cfg(not(unix))]
+    let same = found.is_file();
+    ensure!(m.is_file() && same, "route file {} changed between its lookup and its open ({:?})", path.display(), m.file_type());
+    Ok(file)
 }
 
 /// [`read_routes`] on bytes already read.
@@ -751,34 +765,26 @@ pub fn shared_rotation(h: u64, si: u64, l2_bytes: u64) -> [usize; 3] {
     [copy_bytes(1, h, si), gate_up_bytes(h, si), down_bytes(h, si)].map(|b| rotation_copies(b, l2_bytes))
 }
 
-/// The route files present in `dir` for a model of `layers` layers (`l<LL>.bin`, design.md D8 of
-/// SHA-759), in layer order, each opened once by [`open_route_file`]: the handle returned is the
-/// file whose type was checked. Only a layer whose path does not exist is absent: a file that is
-/// not a regular file, or any other error opening it, fails naming the path, so neither can pass
-/// for an absent layer (codex-review fp:e5c8204401aa, fp:2fe53df1e03d, fp:5a59f2985120).
-pub fn route_files(dir: &std::path::Path, layers: u32) -> Result<Vec<(u32, std::path::PathBuf, std::fs::File)>> {
-    let mut files = vec![];
-    for l in 0..layers {
-        let p = dir.join(format!("l{l:02}.bin"));
-        if let Some(f) = open_route_file(&p)? {
-            files.push((l, p, f));
-        }
-    }
-    Ok(files)
-}
-
-/// Reads every present route file of [`route_files`] once, each checked to route `k` experts per
-/// token. The table check and the bench both take these routes, so the bench times the routes the
-/// table check read, whatever happens to the files afterwards (codex-review fp:7a8c23bab7ea,
-/// fp:16557e21750a). Fails when no file is present.
+/// Reads every present route file in `dir` for a model of `layers` layers (`l<LL>.bin`, design.md
+/// D8 of SHA-759), in layer order, each checked to route `k` experts per token. Each file is opened
+/// by [`open_route_file`] and read before the next is opened, so the read holds one descriptor at a
+/// time (codex-review fp:f803fa072aec). Only a layer whose path does not exist is absent: a path
+/// that is not a regular file, or any other error looking one up, fails naming the path, so neither
+/// can pass for an absent layer (codex-review fp:e5c8204401aa, fp:2fe53df1e03d). The table check and
+/// the bench both take these routes, so the bench times the routes the table check read, whatever
+/// happens to the files afterwards (codex-review fp:7a8c23bab7ea, fp:16557e21750a). Fails when no
+/// file is present.
 pub fn read_route_dir(dir: &std::path::Path, layers: u32, experts: u32, k: u32) -> Result<Vec<(u32, LayerRoutes)>> {
-    let files = route_files(dir, layers)?;
-    ensure!(!files.is_empty(), "{}: no route files l00.bin..l{:02}.bin", dir.display(), layers.saturating_sub(1));
-    files.into_iter().map(|(layer, path, file)| {
+    let mut all = vec![];
+    for layer in 0..layers {
+        let path = dir.join(format!("l{layer:02}.bin"));
+        let Some(file) = open_route_file(&path)? else { continue };
         let routes = read_open_routes(&path, file, experts)?;
         ensure!(routes.k == k, "{}: {} experts per token, but the model routes {k}", path.display(), routes.k);
-        Ok((layer, routes))
-    }).collect()
+        all.push((layer, routes));
+    }
+    ensure!(!all.is_empty(), "{}: no route files l00.bin..l{:02}.bin", dir.display(), layers.saturating_sub(1));
+    Ok(all)
 }
 
 impl RouteTable {
@@ -2132,5 +2138,43 @@ mod gpu_tests {
         routes.rebuild(&e, &l, &g, &c, counts).unwrap();
         assert!(routes.download(s).unwrap().first_difference(&host).is_none());
         bind(&routes).unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::open_checked;
+
+    /// fp:3d6c66a35b6a: a route path replaced between its lookup and its open, the one window left
+    /// after the lookup rejects anything but a regular file. The production open must neither block
+    /// on a named pipe put there nor read another regular file put there.
+    #[test]
+    fn a_route_path_replaced_after_its_lookup_fails_the_open() {
+        // A directory this test creates (`create_dir` fails on one that exists) and alone removes.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let d = std::env::temp_dir().join(format!("sparkforge-route-open-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        let p = d.join("l00.bin");
+        std::fs::write(&p, b"looked up").unwrap();
+        let found = std::fs::metadata(&p).unwrap();
+        assert!(open_checked(&p, &found).is_ok());
+        // Another regular file: the same type, but not the file the lookup found.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::write(d.join("other.bin"), b"other").unwrap();
+        std::fs::rename(d.join("other.bin"), &p).unwrap();
+        let want = format!("route file {} changed between its lookup and its open", p.display());
+        let e = format!("{:#}", open_checked(&p, &found).unwrap_err());
+        assert!(e.starts_with(&want), "{e}");
+        // A named pipe with no writer: the open must return at once, on a thread with a deadline.
+        std::fs::remove_file(&p).unwrap();
+        let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path this test owns.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let q = p.clone();
+        std::thread::spawn(move || tx.send(open_checked(&q, &found).map(|_| ()).map_err(|e| format!("{e:#}"))).unwrap());
+        let got = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the route open blocked on a named pipe");
+        assert!(got.as_ref().unwrap_err().starts_with(&want), "{got:?}");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
