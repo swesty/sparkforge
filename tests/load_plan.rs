@@ -437,7 +437,7 @@ fn a_threaded_ple_gather_matches_the_serial_bytes_and_reports_any_threads_error(
     let rows: Vec<u64> = (0..1000u64).map(|i| (i * 37 + i / 7) % table.rows()).collect();
     let require = |reader: &PleReader, threads: u32| {
         if std::env::var_os("SPARKFORGE_TEST_REQUIRE_IO_URING").is_some() {
-            assert_eq!((reader.backend(), reader.threads()), ("io_uring", threads as usize), "{:?}", reader.fallback_reason());
+            assert_eq!((reader.backend(), reader.rings()), ("io_uring", threads as usize), "{:?}", reader.fallback_reason());
         }
     };
     for (depth, threads) in [(0, 4), (1, 3), (7, 16), (256, 1), (256, 2), (256, 12), (256, 16)] {
@@ -464,9 +464,10 @@ fn a_threaded_ple_gather_matches_the_serial_bytes_and_reports_any_threads_error(
     let reader = PleReader::with_threads(256, 12).unwrap();
     require(&reader, 12);
     for (rows, threads) in [(0, 1), (16, 1), (128, 1), (129, 2), (256, 2), (262_144, 12)] {
-        assert_eq!(reader.threads_for(&table, rows), threads.min(reader.threads()), "{rows} rows");
+        assert_eq!(reader.threads_for(&table, rows), threads.min(reader.rings().max(1)), "{rows} rows");
     }
-    assert_eq!(PleReader::with_threads(0, 12).unwrap().threads_for(&table, 262_144), 1);
+    let serial = PleReader::with_threads(0, 12).unwrap();
+    assert_eq!((serial.rings(), serial.threads_for(&table, 262_144)), (0, 1));
     assert!(PleReader::with_threads(256, 0).is_err());
     assert!(PleReader::with_threads(256, PleReader::MAX_THREADS + 1).is_err());
     assert_eq!(PleReader::workspace_bytes(0, 12), 0);

@@ -269,12 +269,12 @@ impl PleReader {
         1
     }
 
-    /// Threads the reader can use, one per ring: 1 on the serial path.
-    pub fn threads(&self) -> usize {
+    /// io_uring rings the reader set up, the most threads a gather can use: 0 on the serial path.
+    pub fn rings(&self) -> usize {
         #[cfg(target_os = "linux")]
-        return self.rings.len().max(1);
+        return self.rings.len();
         #[cfg(not(target_os = "linux"))]
-        1
+        0
     }
 
     pub fn backend(&self) -> &'static str {
