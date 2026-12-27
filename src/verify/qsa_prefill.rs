@@ -111,8 +111,8 @@ impl Host {
     }
 }
 
-/// The operands and outputs on the device; every output is a token, or a block, longer than the
-/// longest chunk's.
+/// The operands and outputs on the device; every output is a block of tokens longer than the longest
+/// chunk's, so a block that a split starts at any token ends inside the buffer.
 struct Device {
     projection: CudaSlice<u16>,
     norms: [CudaSlice<u16>; 4],
@@ -139,7 +139,7 @@ struct Outputs {
 
 impl Device {
     fn new(s: &Arc<CudaStream>, x: &Host, shape: &Shape, tokens: usize) -> Result<Self> {
-        let (rows, blocks) = (tokens + 1, tokens.div_ceil(QSA_PREFILL_TOKENS as usize) + 1);
+        let (rows, blocks) = (tokens + QSA_PREFILL_TOKENS as usize, tokens.div_ceil(QSA_PREFILL_TOKENS as usize) + 1);
         let positions = LATER + tokens + shape.r;
         let norm = |i: usize| s.memcpy_stod(&x.norms[i]);
         Ok(Self {
