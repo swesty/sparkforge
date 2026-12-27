@@ -17,6 +17,9 @@ use std::sync::Arc;
 const LENGTHS: [usize; 5] = [1, 8, 9, 10, 100];
 /// What every output holds before a call, a BF16 NaN: a value the call skips fails its check.
 const POISON: u16 = 0xffff;
+/// What the row after the ring holds: not [`POISON`], or a commit that also copies the new rows' guard row
+/// into it would leave it unchanged.
+const RING_GUARD: u16 = 0xfefe;
 const ROW: &str = "ple prefill stage";
 
 fn span<T: DeviceRepr>(s: &CudaStream, b: &CudaSlice<T>) -> Span {
@@ -82,9 +85,16 @@ impl Shape {
 
 /// Fills a buffer with [`POISON`] (-1 in an `i32`).
 fn poison<T>(s: &Arc<CudaStream>, b: &mut CudaSlice<T>) -> Result<()> {
+    fill(s, b, POISON)
+}
+
+/// Fills a buffer with `value`, whose two bytes are the same.
+fn fill<T>(s: &Arc<CudaStream>, b: &mut CudaSlice<T>, value: u16) -> Result<()> {
+    let [byte, high] = value.to_le_bytes();
+    ensure!(byte == high, "{value:#x} is not one byte twice");
     let bytes = b.len() * size_of::<T>();
     // SAFETY: fills exactly the allocation's bytes, on the stream that owns it.
-    unsafe { cudarc::driver::result::memset_d8_async(b.device_ptr(s).0, 0xff, bytes, s.cu_stream())? };
+    unsafe { cudarc::driver::result::memset_d8_async(b.device_ptr(s).0, byte, bytes, s.cu_stream())? };
     Ok(())
 }
 
@@ -131,11 +141,11 @@ impl Device {
         Ok(s.memcpy_htod(&rows, &mut self.rows.slice_mut(0..rows.len()))?)
     }
 
-    /// The ring as it was, and poison after it and in every other output.
+    /// The ring as it was, its guard row, and poison in every other output.
     fn reset(&mut self, s: &Arc<CudaStream>, x: &Host) -> Result<()> {
         self.reset_scratch(s)?;
         poison(s, &mut self.out)?;
-        poison(s, &mut self.ring)?;
+        fill(s, &mut self.ring, RING_GUARD)?;
         Ok(s.memcpy_htod(&x.ring, &mut self.ring.slice_mut(0..x.ring.len()))?)
     }
 
@@ -150,13 +160,14 @@ impl Device {
     /// Whether the gather, the two GEMMs, the apply and the commit, in that order, wrote past what the
     /// part just run may write: the `n` tokens from the chunk's token `at`, the first at `position`.
     fn strays(&self, s: &Arc<CudaStream>, shape: &Shape, at: usize, position: usize, n: usize) -> Result<[bool; 5]> {
-        let wrote = |b: &CudaSlice<u16>, from: usize| -> Result<bool> { Ok(s.memcpy_dtov(&b.slice(from..))?.iter().any(|&v| v != POISON)) };
+        let changed = |b: &CudaSlice<u16>, from: usize, held: u16| -> Result<bool> { Ok(s.memcpy_dtov(&b.slice(from..))?.iter().any(|&v| v != held)) };
+        let wrote = |b, from| changed(b, from, POISON);
         let (wide, ring) = (shape.wide(), shape.history());
         // The apply may write the new rows' slots of the part's last tokens only.
         let filled = |slot: usize| (n.saturating_sub(ring)..n).any(|t| (position + t) % ring == slot);
         let tail = s.memcpy_dtov(&self.tail)?.chunks_exact(wide).enumerate().any(|(slot, row)| !filled(slot) && row.iter().any(|&v| v != POISON));
         Ok([wrote(&self.embedding, n * shape.emb)?, wrote(&self.key, n * wide)?, wrote(&self.value, n * shape.h)?,
-            tail || wrote(&self.out, (at + n) * wide)?, wrote(&self.ring, ring * wide)?])
+            tail || wrote(&self.out, (at + n) * wide)?, changed(&self.ring, ring * wide, RING_GUARD)?])
     }
 }
 
