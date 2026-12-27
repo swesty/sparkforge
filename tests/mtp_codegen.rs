@@ -138,3 +138,33 @@ fn flash_next_generates_state_select_for_k_drafts() {
         "three blocks of 512 threads per SM fill GB10's 1,536 threads");
     assert!(source(&g).contains("namespace select_ns {\nconstexpr int K = 4;"));
 }
+
+#[test]
+fn flash_next_generates_the_mtp_f9_with_its_bf16_shared_expert() {
+    use sparkforge::codegen::{MOE_MIXED_BF16_DOWN_ARGS, MOE_MIXED_BF16_GATE_UP_ARGS, MOE_MIXED_BF16_ROWS_DOWN_ARGS, MOE_MIXED_BF16_ROWS_GATE_UP_ARGS};
+    let g = codegen::generate(&build(&[], Some(4), Bf16Storage::Auto));
+    let (main_gu, main_dn) = (entry(&g, "moe_mixed_gate_up"), entry(&g, "moe_mixed_down"));
+    let gu = entry(&g, "mtp_moe_mixed_gate_up");
+    assert_eq!((gu.status, gu.args.as_slice()), ("generated", MOE_MIXED_BF16_GATE_UP_ARGS.as_slice()), "no Ss for a BF16 shared expert");
+    let dn = entry(&g, "mtp_moe_mixed_down");
+    assert_eq!((dn.status, dn.args.as_slice()), ("generated", MOE_MIXED_BF16_DOWN_ARGS.as_slice()));
+    // The same F9 geometry as the main layers: the shapes are the same, only the shared format differs.
+    assert_eq!((gu.grid, gu.block, gu.dyn_smem, dn.grid, dn.dyn_smem), (main_gu.grid, main_gu.block, main_gu.dyn_smem, main_dn.grid, main_dn.dyn_smem));
+    for rows in [5, 8] {
+        let k = entry(&g, &format!("mtp_moe_mixed_gate_up_m{rows}"));
+        assert_eq!((k.status, k.args.as_slice()), ("generated", MOE_MIXED_BF16_ROWS_GATE_UP_ARGS.as_slice()), "width {rows}");
+        let k = entry(&g, &format!("mtp_moe_mixed_down_m{rows}"));
+        assert_eq!((k.status, k.args.as_slice()), ("generated", MOE_MIXED_BF16_ROWS_DOWN_ARGS.as_slice()), "width {rows}");
+    }
+    let src = source(&g);
+    // From the MTP F9 namespace to the end of its last width kernel.
+    let mtp = &src[src.find("namespace mtp_moe_mixed_ns {").expect("the MTP F9 namespace")..];
+    let last = mtp.find("mtp_moe_mixed_down_m8(").unwrap();
+    let mtp = &mtp[..last + mtp[last..].find("\n}\n").unwrap()];
+    assert!(mtp.contains("bf16_dot<2, H>(w, xs, lane, d);") && mtp.contains("bf16_dot<1, I>(w, as, lane, d);"));
+    assert!(mtp.contains("bf16_dot_rows<2, M, H>(w, xs, lane, d);") && mtp.contains("namespace mtp_moe_mixed_m5_ns {"));
+    for bad in ["mx8_dot<", "mx8_dot_rows<", "Ss"] { if let Some(at) = mtp.find(bad) { panic!("{bad} at {}", &mtp[at.saturating_sub(300)..at + 50]); } }
+    assert!(src.find("void bf16_dot_rows(").unwrap() > src.find("void mx8_dot(").unwrap(), "the BF16 dots use MXFP8's f32 helpers");
+    // The main layers' F9 keeps its MXFP8 shared expert.
+    assert!(src[..src.find("namespace mtp_moe_mixed_ns {").unwrap()].contains("mx8_dot<2, H>(w, sr, xs, lane, d);"));
+}

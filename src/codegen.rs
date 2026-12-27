@@ -2482,6 +2482,7 @@ fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
     *src += &fill(STATE_SELECT, &[("K", mt.drafts.to_string()), ("THREADS", STATE_SELECT_THREADS.to_string())]);
     kernels.push(KernelEntry { entry: "state_select".into(), file: "model.cu".into(), grid: [3 * p.target.sm_count, 1, 1],
         block: STATE_SELECT_THREADS, dyn_smem: 0, status: "generated", args: STATE_SELECT_ARGS.to_vec() });
+    mtp_moe_mixed_kernels(mt, src, kernels);
     // The verify rows' PLE rows come from the resident table (design D5): an NVFP4 table, as
     // `ple_ngram_gather` reads, with its EOS, padding multiple and shard count in the config.
     if let Some(ple) = m.hybrid.as_ref().map(|h| &h.ple).filter(|p| p.heads() > 0 && p.head_dim().is_multiple_of(16) && p.conv_kernel > 1) {
@@ -5082,12 +5083,14 @@ fn moe_layer_kernels(l: &crate::plan::MoeLayerPlan, experts: u32, src: &mut Stri
         }
         crate::plan::MoePath::MixedFused => {
             let f = l.mixed.as_ref().expect("a MixedFused layer carries its F9 geometry");
-            *src += &fill(MOE_MIXED, &moe_mixed_fills(l, experts));
+            if l.shared_bf16 && !src.contains("void bf16_dot_rows(") { *src += BF16_DOT_HELPERS; }
+            *src += &fill(&f9_shared_format(MOE_MIXED, &F9_SHARED_BF16_M1, l.shared_bf16), &moe_mixed_fills(l, experts));
             let block = crate::plan::FP4_WARPS * 32;
+            let (gu_args, dn_args, _, _) = f9_args(l);
             kernels.push(KernelEntry { entry: "moe_mixed_gate_up".into(), file: "model.cu".into(), grid: [f.gu_routed_ctas + f.gu_shared_ctas, 1, 1], block,
-                dyn_smem: h * 2, status: "generated", args: MOE_MIXED_GATE_UP_ARGS.to_vec() });
+                dyn_smem: h * 2, status: "generated", args: gu_args });
             kernels.push(KernelEntry { entry: "moe_mixed_down".into(), file: "model.cu".into(), grid: [f.dn_routed_ctas + f.dn_shared_ctas, 1, 1], block,
-                dyn_smem: i * 2, status: "generated", args: MOE_MIXED_DOWN_ARGS.to_vec() });
+                dyn_smem: i * 2, status: "generated", args: dn_args });
         }
     }
 }
@@ -5452,15 +5455,22 @@ fn moe_mixed_fills(l: &crate::plan::MoeLayerPlan, experts: u32) -> Vec<(&'static
 /// and UMAX added, then `MOE_MIXED_ROWS_KERNELS`. The source must already hold the FP4, MXFP8 and
 /// MXFP8-rows helpers.
 fn moe_mixed_width_source(l: &crate::plan::MoeLayerPlan, experts: u32, w: &crate::plan::MoeMixedWidth) -> String {
+    moe_mixed_width_source_named(l, experts, w, "")
+}
+
+/// [`moe_mixed_width_source`] with `prefix` before the namespace and entry names, and the layer's
+/// shared format ([`f9_shared_format`]).
+fn moe_mixed_width_source_named(l: &crate::plan::MoeLayerPlan, experts: u32, w: &crate::plan::MoeMixedWidth, prefix: &str) -> String {
     let split = MOE_MIXED.find("// F9 gate/up, one decode row").expect("MOE_MIXED has its gate/up comment");
     let consts = "WARPS = 8, THREADS = WARPS * 32;";
     assert_eq!(MOE_MIXED[..split].matches(consts).count(), 1, "MOE_MIXED declares THREADS once");
-    let ns = MOE_MIXED[..split].replacen("namespace moe_mixed_ns {", "namespace @NS@ {", 1)
+    let head = f9_shared_format(&MOE_MIXED[..split], &F9_SHARED_BF16_M1[..1], l.shared_bf16);
+    let ns = head.replacen("namespace moe_mixed_ns {", "namespace @NS@ {", 1)
         .replacen(consts, "WARPS = 8, THREADS = WARPS * 32, M = @M@, UMAX = @UMAX@;", 1);
     let mut kv = moe_mixed_fills(l, experts);
-    kv.extend([("NS", format!("moe_mixed_m{}_ns", w.rows)), ("GU", format!("moe_mixed_gate_up_m{}", w.rows)), ("DN", format!("moe_mixed_down_m{}", w.rows)),
-        ("M", w.rows.to_string()), ("UMAX", w.u_max.to_string())]);
-    fill(&(ns + MOE_MIXED_ROWS_KERNELS), &kv)
+    kv.extend([("NS", format!("{prefix}moe_mixed_m{}_ns", w.rows)), ("GU", format!("{prefix}moe_mixed_gate_up_m{}", w.rows)),
+        ("DN", format!("{prefix}moe_mixed_down_m{}", w.rows)), ("M", w.rows.to_string()), ("UMAX", w.u_max.to_string())]);
+    fill(&(ns + &f9_shared_format(MOE_MIXED_ROWS_KERNELS, &F9_SHARED_BF16_ROWS, l.shared_bf16)), &kv)
 }
 
 /// The width F9 kernels of `p` (`Plan::moe_mixed_widths`), appended when the M = 1 F9 kernels were
@@ -5468,15 +5478,229 @@ fn moe_mixed_width_source(l: &crate::plan::MoeLayerPlan, experts: u32, w: &crate
 fn moe_mixed_width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     let Some(l) = p.moe_layer.as_ref().filter(|l| l.path == crate::plan::MoePath::MixedFused) else { return };
     if p.moe_mixed_widths.is_empty() || !kernels.iter().any(|k| k.entry == "moe_mixed_gate_up" && k.status == "generated") { return; }
-    if !src.contains("__device__ __forceinline__ void mx8_dot_rows(") { *src += MX8_ROWS_HELPERS; }
+    if !l.shared_bf16 && !src.contains("__device__ __forceinline__ void mx8_dot_rows(") { *src += MX8_ROWS_HELPERS; }
     let experts = p.moe_router.as_ref().map_or(0, |r| r.experts);
     let block = crate::plan::FP4_WARPS * 32;
+    let (_, _, gu_args, dn_args) = f9_args(l);
     for w in &p.moe_mixed_widths {
         *src += &moe_mixed_width_source(l, experts, w);
         kernels.push(KernelEntry { entry: format!("moe_mixed_gate_up_m{}", w.rows), file: "model.cu".into(), grid: [w.gu_routed_ctas + w.gu_shared_ctas, 1, 1],
-            block, dyn_smem: w.gu_smem_bytes, status: "generated", args: MOE_MIXED_ROWS_GATE_UP_ARGS.to_vec() });
+            block, dyn_smem: w.gu_smem_bytes, status: "generated", args: gu_args.clone() });
         kernels.push(KernelEntry { entry: format!("moe_mixed_down_m{}", w.rows), file: "model.cu".into(), grid: [w.dn_routed_ctas + w.dn_shared_ctas, 1, 1],
-            block, dyn_smem: w.dn_smem_bytes, status: "generated", args: MOE_MIXED_ROWS_DOWN_ARGS.to_vec() });
+            block, dyn_smem: w.dn_smem_bytes, status: "generated", args: dn_args.clone() });
+    }
+}
+
+/// The BF16 shared expert's warp dots for F9 (design D10), appended after `MX8_HELPERS` (whose
+/// subnormal-keeping f32 ops they use) when an F9 layer has a BF16 shared expert: `mx8_dot`'s
+/// contract for rows of K BF16 values (2K bytes, no scales).
+const BF16_DOT_HELPERS: &str = r#"
+// BF16 dot products of R rows with M staged activation rows (xs holds M x K/8 vectors of 8 bf16,
+// row m from m * K/8), by one warp: row i is K BF16 values at W[i] (16-byte aligned). Each lane
+// takes 16-element chunks; a chunk's weights are loaded once for every activation row. Each
+// (row, activation row) pair sums its chunk in f32 (each BF16 product is exact in f32) and adds
+// it to an f32 sum while the chunk stays below 2^100; any other chunk (overflow, NaN) is redone
+// in f64 from the same operands. out[i][m] is the row's sum on every lane: the f32 sum (exact in
+// f64) when every chunk took the f32 path and the sum stayed far inside range, else the f64 sum.
+// Every pair's chain is independent of M, so out[i][m] has the bits bf16_dot gives row i against
+// activation row m alone.
+template <int R, int M, int K>
+__device__ __forceinline__ void bf16_dot_rows(const unsigned char* const (&W)[R], const uint4* xs, int lane, double (&out)[R][M]) {
+  static_assert(K % 16 == 0, "BF16 rows are whole 16-element chunks");
+  float accf[R][M];
+  double accd[R][M];
+#pragma unroll
+  for (int i = 0; i < R; ++i) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) { accf[i][m] = 0.f; accd[i][m] = 0.0; }
+  }
+  for (int c = lane; c < K / 16; c += 32) {
+    uint4 wq[R][2];
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+      wq[i][0] = __ldcs(reinterpret_cast<const uint4*>(W[i]) + 2 * c);
+      wq[i][1] = __ldcs(reinterpret_cast<const uint4*>(W[i]) + 2 * c + 1);
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const uint4 xa = xs[m * (K / 8) + 2 * c], xb = xs[m * (K / 8) + 2 * c + 1];
+      const unsigned xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+      for (int i = 0; i < R; ++i) {
+        const unsigned wv[8] = {wq[i][0].x, wq[i][0].y, wq[i][0].z, wq[i][0].w, wq[i][1].x, wq[i][1].y, wq[i][1].z, wq[i][1].w};
+        float part = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          part = fma_sub(__uint_as_float(wv[j] << 16), __uint_as_float(xv[j] << 16), part);
+          part = fma_sub(__uint_as_float(wv[j] & 0xffff0000u), __uint_as_float(xv[j] & 0xffff0000u), part);
+        }
+        if (fabsf(part) < 0x1p100f) {
+          accf[i][m] = add_sub(accf[i][m], part);
+        } else {
+          double pd = 0.0;
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            pd = fma(f64_sub(__uint_as_float(wv[j] << 16)), f64_sub(__uint_as_float(xv[j] << 16)), pd);
+            pd = fma(f64_sub(__uint_as_float(wv[j] & 0xffff0000u)), f64_sub(__uint_as_float(xv[j] & 0xffff0000u)), pd);
+          }
+          accd[i][m] += pd;
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < R; ++i) {
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+      if (__all_sync(0xffffffffu, accd[i][m] == 0.0 && fabsf(accf[i][m]) < 0x1p100f)) {
+        float r = accf[i][m];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) r = add_sub(r, __shfl_xor_sync(0xffffffffu, r, o));
+        out[i][m] = (double)r;
+      } else {
+        double acc = accd[i][m] + f64_sub(accf[i][m]);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        out[i][m] = acc;
+      }
+    }
+  }
+}
+template <int R, int K>
+__device__ __forceinline__ void bf16_dot(const unsigned char* const (&W)[R], const uint4* xs, int lane, double (&out)[R]) {
+  double o[R][1];
+  bf16_dot_rows<R, 1, K>(W, xs, lane, o);
+#pragma unroll
+  for (int i = 0; i < R; ++i) out[i] = o[i][0];
+}
+"#;
+
+/// The shared expert's sites in F9's M = 1 template (`MOE_MIXED`), as its MXFP8 text and its BF16
+/// form (design D10): the parameter list without `Ss`, the L2 prefetch of `2·H`- and `2·I`-byte
+/// rows with no scales, and the dots through `bf16_dot`. The MXFP8 form is the template unchanged.
+const F9_SHARED_BF16_M1: [(&str, &str); 7] = [
+    ("an MoE layer of NVFP4 routed experts and an MXFP8 shared expert of the same width",
+     "an MoE layer of NVFP4 routed experts and a BF16 shared expert of the same width"),
+    ("const unsigned char* __restrict__ Ws,\n                  const unsigned char* __restrict__ Ss, const bf16* __restrict__ g,",
+     "const unsigned char* __restrict__ Ws,\n                  const bf16* __restrict__ g,"),
+    (F9_MX8_GU_PREFETCH, F9_BF16_GU_PREFETCH),
+    ("      const unsigned char* const w[2] = {Ws + (size_t)v * H, Ws + (size_t)(I + v) * H};
+      const unsigned char* const sr[2] = {Ss + (size_t)v * (H / 32), Ss + (size_t)(I + v) * (H / 32)};
+      double d[2];
+      mx8_dot<2, H>(w, sr, xs, lane, d);",
+     "      const unsigned char* const w[2] = {Ws + (size_t)v * 2 * H, Ws + (size_t)(I + v) * 2 * H};
+      double d[2];
+      bf16_dot<2, H>(w, xs, lane, d);"),
+    ("               const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* __restrict__ sg,",
+     "               const unsigned char* __restrict__ Ws, const float* __restrict__ sg,"),
+    (F9_MX8_DN_PREFETCH, F9_BF16_DN_PREFETCH),
+    ("    const unsigned char* const w[1] = {Ws + (size_t)v * I};
+    const unsigned char* const sr[1] = {Ss + (size_t)v * (I / 32)};
+    double d[1];
+    mx8_dot<1, I>(w, sr, as, lane, d);",
+     "    const unsigned char* const w[1] = {Ws + (size_t)v * 2 * I};
+    double d[1];
+    bf16_dot<1, I>(w, as, lane, d);"),
+];
+
+/// The same sites in the width-M kernels (`MOE_MIXED_ROWS_KERNELS`).
+const F9_SHARED_BF16_ROWS: [(&str, &str); 6] = [
+    ("const unsigned char* __restrict__ Ws,\n     const unsigned char* __restrict__ Ss, const bf16* __restrict__ g,",
+     "const unsigned char* __restrict__ Ws,\n     const bf16* __restrict__ g,"),
+    (F9_MX8_GU_PREFETCH, F9_BF16_GU_PREFETCH),
+    ("      const unsigned char* const w[2] = {Ws + (size_t)v * H, Ws + (size_t)(I + v) * H};
+      const unsigned char* const sr[2] = {Ss + (size_t)v * (H / 32), Ss + (size_t)(I + v) * (H / 32)};
+      double d[2][M];
+      mx8_dot_rows<2, M, H>(w, sr, xs, lane, d);",
+     "      const unsigned char* const w[2] = {Ws + (size_t)v * 2 * H, Ws + (size_t)(I + v) * 2 * H};
+      double d[2][M];
+      bf16_dot_rows<2, M, H>(w, xs, lane, d);"),
+    ("     const unsigned char* __restrict__ Ws, const unsigned char* __restrict__ Ss, const float* __restrict__ sg,",
+     "     const unsigned char* __restrict__ Ws, const float* __restrict__ sg,"),
+    (F9_MX8_DN_PREFETCH, F9_BF16_DN_PREFETCH),
+    ("    const unsigned char* const w[1] = {Ws + (size_t)v * I};
+    const unsigned char* const sr[1] = {Ss + (size_t)v * (I / 32)};
+    double d[1][M];
+    mx8_dot_rows<1, M, I>(w, sr, as, lane, d);",
+     "    const unsigned char* const w[1] = {Ws + (size_t)v * 2 * I};
+    double d[1][M];
+    bf16_dot_rows<1, M, I>(w, as, lane, d);"),
+];
+
+const F9_MX8_GU_PREFETCH: &str = "      prefetch_l2(Ws + (size_t)v0 * H, (unsigned)(rows * H));
+      prefetch_l2(Ws + (size_t)(I + v0) * H, (unsigned)(rows * H));
+      prefetch_l2_if_aligned(Ss + (size_t)v0 * (H / 32), (unsigned)(rows * (H / 32)));
+      prefetch_l2_if_aligned(Ss + (size_t)(I + v0) * (H / 32), (unsigned)(rows * (H / 32)));
+";
+const F9_BF16_GU_PREFETCH: &str = "      prefetch_l2(Ws + (size_t)v0 * 2 * H, (unsigned)(rows * 2 * H));
+      prefetch_l2(Ws + (size_t)(I + v0) * 2 * H, (unsigned)(rows * 2 * H));
+";
+const F9_MX8_DN_PREFETCH: &str = "        prefetch_l2(Ws + (size_t)v0 * I, (unsigned)(WARPS * I));
+        prefetch_l2_if_aligned(Ss + (size_t)v0 * (I / 32), (unsigned)(WARPS * (I / 32)));
+";
+const F9_BF16_DN_PREFETCH: &str = "        prefetch_l2(Ws + (size_t)v0 * 2 * I, (unsigned)(WARPS * 2 * I));
+";
+
+/// `template` with the shared expert in `bf16` format: each of `sites`' MXFP8 texts occurs exactly
+/// once and becomes its BF16 form, and the comments name `bf16_dot` and `bf16_dot_rows`. MXFP8
+/// returns the template unchanged.
+fn f9_shared_format(template: &str, sites: &[(&str, &str)], bf16: bool) -> String {
+    if !bf16 {
+        return template.to_string();
+    }
+    let mut s = template.to_string();
+    for (mx8, bf) in sites {
+        assert_eq!(s.matches(mx8).count(), 1, "F9 shared-expert site occurs once: {mx8}");
+        s = s.replacen(mx8, bf, 1);
+    }
+    s = s.replace("`mx8_dot_rows`", "`bf16_dot_rows`").replace("`mx8_dot`", "`bf16_dot`").replace("(MXFP8, ", "(BF16, ");
+    assert!(!s.contains("mx8_dot") && !s.contains(" Ss") && !s.contains("(Ss"), "every MXFP8 shared-expert site has its BF16 form");
+    s
+}
+
+/// Arguments of the F9 kernels with a BF16 shared expert: the MXFP8 lists without `Ss`.
+pub const MOE_MIXED_BF16_GATE_UP_ARGS: [&str; 11] = ["W", "SF", "gscale", "ids", "x", "Ws", "g", "act", "sg", "partial", "count"];
+pub const MOE_MIXED_BF16_DOWN_ARGS: [&str; 11] = ["W", "SF", "gscale", "ids", "weights", "act", "Ws", "sg", "out", "partial", "count"];
+pub const MOE_MIXED_BF16_ROWS_GATE_UP_ARGS: [&str; 11] = ["W", "SF", "gscale", "groups", "x", "Ws", "g", "act", "sg", "partial", "count"];
+pub const MOE_MIXED_BF16_ROWS_DOWN_ARGS: [&str; 11] = ["W", "SF", "gscale", "groups", "weights", "act", "Ws", "sg", "out", "partial", "count"];
+
+/// The F9 argument lists of `l`'s shared format: M = 1 gate/up and down, then the widths'.
+type F9Args = (Vec<&'static str>, Vec<&'static str>, Vec<&'static str>, Vec<&'static str>);
+fn f9_args(l: &crate::plan::MoeLayerPlan) -> F9Args {
+    if l.shared_bf16 {
+        (MOE_MIXED_BF16_GATE_UP_ARGS.to_vec(), MOE_MIXED_BF16_DOWN_ARGS.to_vec(), MOE_MIXED_BF16_ROWS_GATE_UP_ARGS.to_vec(), MOE_MIXED_BF16_ROWS_DOWN_ARGS.to_vec())
+    } else {
+        (MOE_MIXED_GATE_UP_ARGS.to_vec(), MOE_MIXED_DOWN_ARGS.to_vec(), MOE_MIXED_ROWS_GATE_UP_ARGS.to_vec(), MOE_MIXED_ROWS_DOWN_ARGS.to_vec())
+    }
+}
+
+/// The MTP layer's F9 kernels (design D10): `mtp_moe_mixed_gate_up` and `mtp_moe_mixed_down` at
+/// M = 1 and their widths (`MtpPlan::moe_mixed_widths`), with the layer's shared format, named and
+/// namespaced apart from the main layers' F9. `planned` unless the source already holds the FP4
+/// and MXFP8 helpers the template uses.
+fn mtp_moe_mixed_kernels(mt: &crate::plan::MtpPlan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let Some(l) = mt.moe_layer.as_ref().filter(|l| l.path == crate::plan::MoePath::MixedFused) else { return };
+    let f = l.mixed.as_ref().expect("a MixedFused layer carries its F9 geometry");
+    let experts = mt.moe_router.as_ref().map_or(0, |r| r.experts);
+    let block = crate::plan::FP4_WARPS * 32;
+    let helpers = src.contains("void fp4_tile_fma(") && src.contains("void mx8_dot(");
+    let status = if helpers { "generated" } else { "planned" };
+    let (gu_args, dn_args, rgu_args, rdn_args) = f9_args(l);
+    if helpers {
+        if l.shared_bf16 && !src.contains("void bf16_dot_rows(") { *src += BF16_DOT_HELPERS; }
+        if !l.shared_bf16 && !mt.moe_mixed_widths.is_empty() && !src.contains("void mx8_dot_rows(") { *src += MX8_ROWS_HELPERS; }
+        *src += &fill(&f9_shared_format(MOE_MIXED, &F9_SHARED_BF16_M1, l.shared_bf16).replace("moe_mixed_", "mtp_moe_mixed_"), &moe_mixed_fills(l, experts));
+    }
+    kernels.push(KernelEntry { entry: "mtp_moe_mixed_gate_up".into(), file: "model.cu".into(), grid: [f.gu_routed_ctas + f.gu_shared_ctas, 1, 1], block,
+        dyn_smem: l.hidden * 2, status, args: gu_args });
+    kernels.push(KernelEntry { entry: "mtp_moe_mixed_down".into(), file: "model.cu".into(), grid: [f.dn_routed_ctas + f.dn_shared_ctas, 1, 1], block,
+        dyn_smem: l.inter * 2, status, args: dn_args });
+    for w in &mt.moe_mixed_widths {
+        if helpers { *src += &moe_mixed_width_source_named(l, experts, w, "mtp_"); }
+        kernels.push(KernelEntry { entry: format!("mtp_moe_mixed_gate_up_m{}", w.rows), file: "model.cu".into(), grid: [w.gu_routed_ctas + w.gu_shared_ctas, 1, 1],
+            block, dyn_smem: w.gu_smem_bytes, status, args: rgu_args.clone() });
+        kernels.push(KernelEntry { entry: format!("mtp_moe_mixed_down_m{}", w.rows), file: "model.cu".into(), grid: [w.dn_routed_ctas + w.dn_shared_ctas, 1, 1],
+            block, dyn_smem: w.dn_smem_bytes, status, args: rdn_args.clone() });
     }
 }
 

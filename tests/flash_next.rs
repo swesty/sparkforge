@@ -1875,3 +1875,22 @@ fn kernel_body_spans_the_braces_of_the_named_kernel_only() {
     assert_eq!(codegen::kernel_body(src, "k2"), Some("{\n  pdl_wait();\n}"));
     assert_eq!(codegen::kernel_body(src, "missing"), None);
 }
+
+/// A BF16 shared expert (design D10, the MTP layer's format) binds F9 without `Ss`: the manifest
+/// drops it, and the binding drops it to match, at every MoE layer.
+#[test]
+fn f9_with_a_bf16_shared_expert_binds_without_shared_scales() {
+    use sparkforge::engine::program::{DecodeProgram, Stage};
+    let mut plan = plan_of(&spec_of(&raw()).unwrap());
+    plan.moe_layer.as_mut().unwrap().shared_bf16 = true;
+    let generated = codegen::generate(&plan);
+    let gu = generated.kernels.iter().find(|k| k.entry == "moe_mixed_gate_up").unwrap();
+    assert_eq!(gu.args, codegen::MOE_MIXED_BF16_GATE_UP_ARGS);
+    let bound = DecodeProgram::build(&plan, 1).unwrap().bind(&generated).unwrap();
+    bound.require_complete().unwrap();
+    let moe: Vec<_> = bound.launches.iter().filter(|l| l.stage == Stage::Moe { layer: 0 }).collect();
+    assert_eq!((moe[1].kernel.entry.as_str(), moe[1].args.len(), moe[2].kernel.entry.as_str(), moe[2].args.len()),
+        ("moe_mixed_gate_up", 11, "moe_mixed_down", 11));
+    assert!(moe[1..].iter().flat_map(|l| &l.args).all(|a| !a.checkpoint_name().is_some_and(|n| n.contains("weight_scale") && n.contains("shared"))),
+        "no shared-expert scale is bound");
+}
