@@ -1,0 +1,210 @@
+# Design
+
+## Context
+
+See proposal.md for motivation. The state this design starts from, at main `8f9d730`:
+
+- **Plain decode.** `DecodeProgram::build` (`src/engine/program.rs`) lists the stages; `BoundDecode`
+  (`src/engine/binding.rs`) binds one M = 1 launch list; `DecodeGraph::capture` (`src/engine/graph.rs`) captures it
+  with fixed pointers. Kernels read `Header("position")`, `Header("token")`, `Header("remaining")` and
+  `Header("rng_offset")`, and the step ends in `argmax_advance` or the two `sample_temperature_*` kernels (Gumbel-max
+  over Philox4x32-10, `src/codegen.rs`). `generate` runs the PLE table on disk: per step the host hashes the history
+  (`PleHash`, `src/engine/ple.rs`), gathers the rows and writes `Scratch("ple_rows")` before each replay (code).
+- **State updated in place.** `gdn_recurrence` binds `state_in` and `state_out` to the same `Layer(l, "gdn_state")`,
+  the GDN conv lives inside `gemv_gdn_in_proj` with `conv_in` = `conv_out`, and `ple_conv_norm_apply` updates
+  `Layer(l, "ple_conv")` in place (code). The arena already takes a `state_slots` count (`src/engine/arena.rs`).
+- **Width kernels on main.** SHA-979 and SHA-1322 added `_m<M>` variants for M = 2..8 of every decode GEMV class
+  (dense BF16 and 12-bit, MXFP8, the HyperConnection mixers, the router and the F9 MoE layer), bitwise equal per row
+  to M = 1. `gemv_gdn_in_proj_m<M>` writes the conv state after each token to its own block (archived design D7).
+  Kernels with no width form: `embed_gather`, `ple_ngram_gather`, `ple_conv_norm_apply`, `qsa_index_prep`,
+  `qsa_index_select`, `qsa_qk_norm_rope_kv_append`, `qsa_sparse_attention`, `gdn_recurrence` (code).
+- **The MTP layer** (checkpoint index and `configs/qwen3.8-flash-next-nvfp4.json`; vLLM
+  `0.1.dev21553+gab86b7073.d20261004` `models/qwen4_exp/nvidia/mtp.py`; mlx-vlm 0.7.9 `qwen4_exp_mtp.py`):
+  `fc_embedding`, `fc_hidden`, `pre_fc_norm_embedding`, `pre_fc_norm_hidden` and the final `hyper_connection_mixer`
+  are BF16; the decoder layer has BF16 `q_proj`/`k_proj`/`v_proj`/`o_proj` with norms and an indexer, two
+  HyperConnection mixers, a BF16 router and shared expert, and 512 routed experts in `W4A16_NVFP4` (weight-only, which
+  `config.rs` reads as `Nvfp4WeightOnly`). No PLE. Its draft feeds the target `lm_head`.
+- **What the fleet engine does** (vLLM `config/speculative.py`, `v1/spec_decode/llm_base_proposer.py`, lane command line
+  on spark-5): MTP k = 4, `draft_sample_method` "greedy", `rejection_sample_method` "standard", and
+  `index_share_for_mtp_iteration` taken from the checkpoint config, which does not set it, so off. Its first draft pass
+  each round runs over all k + 1 verified positions with the target's hidden states.
+- **Parent design** `add-inference-engine`: decision 3 (one graph per speculative step, accept on the device, result
+  ring), decision 6 (speculation needs the resident PLE table), decision 8 (committed length, provisional room of
+  k + 1, shape-invariant math, token history on the device, state snapshots).
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- A round's output is a function of the committed state alone: greedy output is identical with and without `--mtp`,
+  and every verify row is bitwise a plain step.
+- No host work inside or between rounds; the host reads results once per batch of rounds.
+- Every new kernel is checked by `verify` before it runs in `generate`.
+- Measure first where the design rests on an unverified number (memory fit, per-row overhead, copy cost, MTP prefill
+  time), and say which result would change the design.
+
+**Non-Goals:**
+
+- Fusing the per-row kernels into width forms. They are follow-ups decided by the per-row measurement (D2).
+- Changing the plain decode program, its plan or its kernels. Without `--mtp`, plans, cache keys and admitted bytes
+  stay byte-identical.
+
+## Decisions
+
+### D1. A round: catch-up, drafts, verify, accept
+
+Notation: the target has processed positions below P; the pending token y at P is known but not yet processed.
+
+1. **Catch-up.** The MTP layer runs at width k + 1 over positions B..B + k, where row i takes the embedding of the
+   token after B + i and the target's final pre-mixer streams at B + i (both from the previous verify), and writes its
+   KV and indexer entries at B + i. Rows past the accepted count j are computed but never read. The row-j output (chosen
+   on the device) goes through `lm_head` at M = 1 and an argmax: draft 1.
+2. **Drafts 2..k.** The MTP layer at M = 1, each taking the embedding of the previous draft and the MTP's own
+   combined streams from the previous MTP row, then `lm_head` and an argmax.
+3. **Verify.** The target at width k + 1 over y, d1..dk at positions P..P + k, through `lm_head` at width k + 1.
+4. **Accept** (D4), then **select** the state of the accepted row (D3).
+
+After the prompt is prefilled, the prefill writes the last prompt position's streams to row 0 of the catch-up input,
+y to the token list, and j = 0, so the first round is the same graph with B = P − 1.
+
+**Why the catch-up pass.** The MTP KV for positions the drafts visited was computed from the MTP's own streams, not
+the target's. vLLM rewrites those entries from the target's hidden states, and its measured acceptance (AL 3.035 at
+k = 4) is the reference this work is compared against.
+
+**Alternatives considered:**
+
+- mlx-vlm's form: keep the drafts' MTP KV and run the MTP layer only on the remainder and the bonus token. One width
+  fewer to build, but the cache holds entries the model was not trained to read, and acceptance would not be
+  comparable with the fleet engine's.
+- Catch-up as k + 1 M = 1 MTP passes. No new width variants for the MTP layer's linears, but about k + 1 times the
+  MTP layer's weight reads; kept as the fallback if a width variant is missing for an MTP linear.
+
+### D2. The verify pass: width GEMVs, per-row kernels for the rest
+
+The verify program is stage-major: each GEMV class runs once at width k + 1 (the merged variants); each kernel with
+no width form runs once per row, in row order, reading row i's slice of the width buffers through a `View` and its
+position from a per-row header that a small kernel fills with P + i at the start of the pass. Within a QSA layer, all
+rows append their K/V and indexer keys before any row attends, and row i attends with its own position, so it sees
+exactly positions below P + i + 1 (spec: "Each verify row computes what plain decode would").
+
+**Cost.** The width-5 GEMV classes sum to 48.76 ms (measured, probes:`runs/2026-12-27-SHA-1322-widths-auto-merged-retime`).
+The per-row kernels are about 2.0 ms per row: `gdn_recurrence` 31.6 µs × 36, `qsa_sparse_attention` 32.9 µs × 12,
+indexer prep and select about 0.2 ms (measured rows; the sum and the untimed norms are unverified). That is about
+10 ms of a 78 ms round.
+
+**Decision experiment.** Task 6.4 traces one verify pass and one draft with nsys. If the per-row kernels take more
+than 15% of the round, a width form of `gdn_recurrence` (one state read for all rows) is the first follow-up filed.
+
+**Alternatives considered:** width forms of the recurrence and attention now. They change M = 1 math that SHA-979
+kept bitwise, and nothing measured yet says they are the largest term.
+
+### D3. Rollback by snapshot slots and a device-side copy
+
+`gdn_recurrence` row i reads slot i and writes slot i + 1 (the M = 1 kernel with separate source and destination, a
+form `verify` already checks). `gemv_gdn_in_proj_m<M>` writes conv block i per row. `ple_conv_norm_apply` runs in place
+per row, and a copy after each row saves its history to block i. After acceptance, `state_select` reads j from device
+memory and copies slot j + 1, conv block j and PLE history block j into slot 0, which the next round reads. KV, raw
+ring and compressed-key entries past the committed length need no rollback: they are invisible to later rows and the
+next round rewrites them, with rings sized for k + 1 provisional positions (parent decision 8).
+
+**Cost.** 113 MB of GDN state read and written per round, about 1.0 ms at the measured 226.1 GB/s copy rate, plus
+about 2.2 MB of conv history (unverified arithmetic, `knowledge/playbooks/gdn-recurrence.md`). Slots: (k + 2) × 113 MB, 0.68 GB at k = 4.
+
+**Decision.** Copy first; if task 6.4 shows the select over 2% of the round, switch to indirection (the next round's
+row 0 reads its slot through a device-side index).
+
+**Alternatives considered:** indirection now (changes the M = 1 kernels' arguments and their checks); one graph per
+outcome or conditional nodes (k + 1 graphs); recomputing from the pre-verify state (stores every row's gates and
+projections, and adds a pass).
+
+### D4. Acceptance: greedy drafts, standard rejection sampling
+
+**Temperature 0.** A per-row argmax (the `argmax_advance` reduction without the advance) feeds the accept kernel,
+which keeps the longest prefix of drafts equal to their row's argmax, then emits the argmax at the first mismatch or
+after the last draft.
+
+**Temperature T > 0.** Drafts stay greedy, as the fleet engine's are. The proposal q is then one-hot, and standard
+rejection sampling reduces to: accept draft d at row i with probability p_i(d); on rejection draw from p_i with d
+removed. A per-row partial kernel (the `sample_temperature_partials` structure) computes the row's max and log-sum-exp
+of z/T, the logit of the row's draft, and two Gumbel-max candidates with the same Philox noise, one over all tokens
+and one excluding the draft. The accept kernel turns p_i(d) into an accept test with one more Philox uniform per row,
+emits the excluding candidate at the first rejection, or row k's full candidate when every draft passes. Gumbel-max
+over z/T with d excluded is an exact draw from p_i with d removed and renormalized, so the output distribution is the
+target's.
+
+The accept kernel also advances the committed position, writes the emitted tokens into the device token history,
+decrements the budget, stops at a stop token, sets the finished flag, advances the RNG offset by a fixed amount per
+round, and writes the round's tokens and count to the result ring.
+
+**Alternatives considered:** probabilistic drafts with stored draft logits (k × 248,320 BF16 per round and a full
+residual max(0, p − q) pass); higher acceptance at high temperature is possible, but it is not what the fleet engine
+measured. Listed as a non-goal.
+
+### D5. PLE rows from a device-side hash and the resident table
+
+`ple_ngram_rows` computes each verify row's table rows from the device token history (the `PleHash` arithmetic:
+i64 multiply-xor, EOS stop and padding, `rem_euclid` per head) and copies the row bytes from the resident shards into
+`Scratch("ple_rows")` in the layout `ple_ngram_gather` reads today, so the gather is unchanged. `--mtp` selects
+resident mode; with the table on disk, speculation is off and `generate` says why (spec).
+
+**Alternatives considered:** a host round trip per round (split the graph after the drafts, gather on the host, run
+verify): today's per-step pattern, amortized over AL tokens, but it breaks the one-graph round; kept as the fallback
+if resident mode does not fit (task 1.1). Flux's disk-backed split verify (SHA-882 section of the parent design) for
+the same reason.
+
+### D6. Index sharing is off unless the checkpoint or a flag turns it on
+
+`--mtp-index-share` (or the config key) captures a variant of the round in which the catch-up saves row j's
+`qsa_index_select` output for the MTP layer and drafts 2..k skip `qsa_index_prep` and `qsa_index_select`, reading the
+saved selection. vLLM's `compact_topk_indices` maps the anchors the same way. The run reports acceptance with and
+without it, since sparkforge runs the model as built by default.
+
+### D7. MTP prefill with the width kernels
+
+After the target prefill, the MTP layer runs over prompt positions 0..P − 2 in groups of 8 with the width-8 variants
+and per-row attention, the same program as the catch-up at another width. The routed experts are W4A16 and have no
+grouped prefill GEMM (`plan.rs` notes this), and quantizing their activations to reuse the W4A4 prefill GEMM would
+change the model's math.
+
+**Cost.** Unknown; at an unverified ~1.5 ms per group of 8, a 4K prompt adds about 0.8 s to time to first token.
+Task 6.3 measures it. If it exceeds 10% of the prompt's prefill time, a W4A16 grouped prefill GEMM is filed.
+
+### D8. One captured graph per (k, index sharing); a result ring read per batch
+
+At load, `generate --mtp k` captures the round graph once. The host replays it in batches of R rounds (R = 8 to
+start), then reads the result ring once: R slots of up to k + 1 tokens and a count, plus the finished flag. Every
+round kernel returns early once the flag is set, so trailing rounds in a batch cost little. The first round starts
+from the state the prefill leaves (D1). Timing reports tokens per second over the whole run and the acceptance
+counters the accept kernel keeps on the device.
+
+### D9. Planning the MTP layer and its widths
+
+The planner adds the MTP layer's linears as decode ops (BF16 GEMVs for the projections and router, the F9 MoE layer
+for W4A16 experts at M = 1 and at the catch-up width) and passes `verify_rows = [k + 1, 8]` for the verify and the MTP
+prefill. Without `--mtp` the options are unchanged, so plain plans stay byte-identical (spec).
+
+## Risks / Trade-offs
+
+- [The resident PLE table plus the MTP layer may not fit beside the arena: 105.4 GB resident weights is an estimate
+  (parent design), no resident load has been measured] → task 1.1 loads resident mode with `--mtp` first, on a lane
+  stop the user approves; if it does not fit, D5's host round trip is the fallback, decided before kernels are built.
+- [The round model predicts about 39 tok/s at k = 4, short of the fleet engine's 51.6] → the done-when is the
+  measurement, not a number; the node trace (task 6.4) names the largest terms for the follow-ups (draft head,
+  per-row kernels).
+- [The MTP layer's numerics differ from vLLM's (BF16 accumulation order, W4A16 dequant)] → `verify` checks it against
+  the CPU reference built from the model's reference implementation, and acceptance is compared with vLLM's 0.778 /
+  0.567 / 0.398 / 0.287 per position.
+- [A chi-squared test can fail by chance] → fixed offsets and the 0.001 level make the check deterministic for a given
+  build.
+- [k + 2 GDN slots and k + 1 provisional positions cost memory: about 0.68 GB of state at k = 4] → admitted up front;
+  refused before any copy when it does not fit.
+
+## Migration Plan
+
+Speculation is behind `--mtp`. Plain decode, its plans, its kernels and its admission do not change, so rollback is
+not passing the flag. Specs merge with `openspec archive add-mtp-speculative-decoding` after the PR.
+
+## Open Questions
+
+- The batch size R of rounds per host read (D8): 8 to start, tuned from the trace without changing the design.
+- Whether index sharing raises tok/s on GB10: answered by the D6 measurement; it changes only the default flag.
