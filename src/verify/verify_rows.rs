@@ -87,11 +87,34 @@ impl Ctx<'_> {
             let rows = k.block as usize;
             let start = 1_048_573i32;
             let dpos = s.memcpy_stod(&[start])?;
-            let mut dout = s.alloc_zeros::<i32>(rows)?;
+            // Each row's position in its own 16-byte slot; the slots' other words stay as they were.
+            let mut dout = s.memcpy_stod(&vec![-7i32; 4 * rows])?;
             unsafe { s.launch_builder(f).arg(&dpos).arg(&mut dout).launch(cfg([1, 1, 1], k.block, 0))? };
-            let got = s.memcpy_dtov(&dout)?;
-            let ok = got.iter().enumerate().all(|(i, &p)| p == start + i as i32);
+            let slots = s.memcpy_dtov(&dout)?;
+            let got: Vec<i32> = slots.iter().step_by(4).copied().collect();
+            let ok = got.iter().enumerate().all(|(i, &p)| p == start + i as i32)
+                && slots.iter().enumerate().all(|(i, &v)| i % 4 == 0 || v == -7);
             self.push("verify_row_positions", format!("{rows} rows from position {start}: {got:?}"), if ok { 0.0 } else { f64::INFINITY }, None, 0.0);
+        }
+
+        // The MTP mixer norm widening (design D11), over the residual's streams x hidden values: BF16
+        // patterns spread over the whole range, with both zeros, both infinities and a NaN, each of
+        // which must arrive with the same bits in F32; the grid's tail past them stays untouched.
+        if let Some((k, f)) = kernel(self.g, self.e, "mtp_norm_widen") {
+            let h = self.p.model.hybrid.as_ref().map_or(1, |h| h.hc.streams) as usize;
+            let n = h * self.p.model.hidden as usize;
+            let total = k.grid[0] as usize * k.block as usize;
+            let mut inp: Vec<u16> = (0..total).map(|i| (i as u16).wrapping_mul(40_503)).collect();
+            inp[..5].copy_from_slice(&[0x0000, 0x8000, 0x7f80, 0xff80, 0x7fc1]);
+            let din = s.memcpy_stod(&inp)?;
+            let sentinel = f32::from_bits(0x7fbf_ffff);
+            let mut dout = s.memcpy_stod(&vec![sentinel; total])?;
+            unsafe { s.launch_builder(f).arg(&din).arg(&mut dout).launch(cfg(k.grid, k.block, 0))? };
+            let got = s.memcpy_dtov(&dout)?;
+            let differ = (0..n).filter(|&i| got[i].to_bits() != u32::from(inp[i]) << 16).count();
+            let touched = (n..total).filter(|&i| got[i].to_bits() != sentinel.to_bits()).count();
+            self.push("mtp_norm_widen", format!("{n} values: {differ} differ from their BF16 bits; {touched} of the {} past them written", total - n),
+                if differ == 0 && touched == 0 { 0.0 } else { f64::INFINITY }, None, 0.0);
         }
 
         if let Some((k, f)) = kernel(self.g, self.e, "argmax_rows") {

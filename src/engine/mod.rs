@@ -4,6 +4,7 @@ pub mod binding;
 #[cfg(feature = "cuda")]
 pub mod graph;
 pub mod memory;
+pub mod mtp;
 pub mod ple;
 pub mod prefill;
 pub mod program;

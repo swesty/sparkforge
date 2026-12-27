@@ -149,5 +149,6 @@ fn missing_kernel(stage: Stage) -> Option<&'static str> {
         Stage::Gdn { .. } => Some("GDN"),
         Stage::Qsa { .. } => Some("QSA"),
         Stage::Moe { .. } | Stage::MixFinal | Stage::Head => None,
+        Stage::Mtp { .. } => Some("MTP layer"),
     }
 }

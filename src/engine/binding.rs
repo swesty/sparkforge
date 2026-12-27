@@ -1,5 +1,5 @@
 //! Flash Next launch templates. Buffer identities are resolved to arena views before capture.
-use super::program::{DecodeProgram, Stage};
+use super::program::{DecodeProgram, MtpPart, Stage};
 use crate::codegen::{Generated, KernelEntry};
 use crate::plan::MoePath;
 use anyhow::{bail, ensure, Result};
@@ -44,6 +44,17 @@ impl Buffer {
             Stage::Moe { layer } => format!("layers.{layer}.mlp"),
             Stage::Ple { layer } => format!("layers.{layer}.ple"),
             Stage::Embed | Stage::Head => return Some(name.into()),
+            // The one MTP layer (`plan::plan_mtp` refuses any other count); its draft feeds the
+            // target's head.
+            Stage::Mtp { part, .. } => match part {
+                MtpPart::Input => "mtp".into(),
+                MtpPart::MixAttention => "mtp.layers.0.attn_hyper_connection".into(),
+                MtpPart::Qsa => "mtp.layers.0.self_attn".into(),
+                MtpPart::MixMoe => "mtp.layers.0.mlp_hyper_connection".into(),
+                MtpPart::Moe => "mtp.layers.0.mlp".into(),
+                MtpPart::MixFinal => "mtp.hyper_connection_mixer".into(),
+                MtpPart::Head => return Some(name.into()),
+            },
         };
         Some(format!("{module}.{name}"))
     }
@@ -55,6 +66,9 @@ pub struct Launch<'a> {
     pub kernel: &'a KernelEntry,
     /// One device pointer per argument, in manifest order.
     pub args: Vec<Buffer>,
+    /// The launch grid: the manifest's, or its rows dimension set for a width (the MTP input's
+    /// `grid.y`, one row of `argmax_rows`).
+    pub grid: [u32; 3],
     /// The kernel waits for its predecessor before touching step data (`Generated::pdl`), so the
     /// graph may capture it behind a programmatic edge.
     pub pdl: bool,
@@ -63,15 +77,22 @@ pub struct Launch<'a> {
 #[derive(Debug, Default)]
 pub struct BoundDecode<'a> {
     pub launches: Vec<Launch<'a>>,
-    pub missing: BTreeSet<&'static str>,
+    pub missing: BTreeSet<String>,
 }
 
-impl BoundDecode<'_> {
+impl<'a> BoundDecode<'a> {
+    /// Append `other`'s launches after this list's, as one program over one arena (the MTP
+    /// layer's lists after the step's).
+    pub fn extend(&mut self, other: BoundDecode<'a>) {
+        self.launches.extend(other.launches);
+        self.missing.extend(other.missing);
+    }
+
     pub fn require_complete(&self) -> Result<()> {
         ensure!(
             self.missing.is_empty(),
             "Flash Next decode needs: {}",
-            self.missing.iter().copied().collect::<Vec<_>>().join(", ")
+            self.missing.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
         );
         Ok(())
     }
@@ -90,41 +111,8 @@ impl DecodeProgram<'_> {
         generated: &'a Generated,
         temperature_sampling: bool,
     ) -> Result<BoundDecode<'a>> {
-        ensure!(
-            generated.arch == self.plan.target.arch,
-            "decode manifest targets {}",
-            generated.arch
-        );
-        let mut entries = BTreeMap::new();
-        for kernel in &generated.kernels {
-            ensure!(
-                entries.insert(kernel.entry.as_str(), kernel).is_none(),
-                "duplicate kernel in decode manifest: {}",
-                kernel.entry
-            );
-        }
-        let mut bound = BoundDecode::default();
-        let mut add = |stage, entry, args: &[(&str, Buffer)]| -> Result<()> {
-            let Some(&kernel) = entries.get(entry).filter(|k| k.status == "generated") else {
-                bound.missing.insert(entry);
-                return Ok(());
-            };
-            ensure!(
-                kernel
-                    .args
-                    .iter()
-                    .copied()
-                    .eq(args.iter().map(|&(name, _)| name)),
-                "{entry} manifest argument order does not match the runtime binding"
-            );
-            bound.launches.push(Launch {
-                stage,
-                kernel,
-                args: args.iter().map(|&(_, buffer)| buffer).collect(),
-                pdl: generated.pdl.iter().any(|name| name == entry),
-            });
-            Ok(())
-        };
+        let mut binder = Binder::new(generated, self.plan.target.arch)?;
+        let mut add = |stage, entry: &str, args: &[(&str, Buffer)]| binder.add(stage, entry, args);
 
         use Buffer::{Header, Layer, Null, Output, Packed, Scratch, View, Weight};
         let mut state = Output(Stage::Embed, "wide");
@@ -543,9 +531,67 @@ impl DecodeProgram<'_> {
                         )?;
                     }
                 }
+                Stage::Mtp { .. } => bail!("the decode step program has no MTP stage; bind_mtp binds them"),
             }
         }
 
-        Ok(bound)
+        Ok(binder.bound)
+    }
+}
+
+/// Kernel lookup and argument checks shared by the decode and MTP bindings.
+pub(super) struct Binder<'g> {
+    generated: &'g Generated,
+    entries: BTreeMap<&'g str, &'g KernelEntry>,
+    pub(super) bound: BoundDecode<'g>,
+}
+
+impl<'g> Binder<'g> {
+    pub(super) fn new(generated: &'g Generated, arch: &str) -> Result<Self> {
+        ensure!(generated.arch == arch, "decode manifest targets {}", generated.arch);
+        let mut entries = BTreeMap::new();
+        for kernel in &generated.kernels {
+            ensure!(
+                entries.insert(kernel.entry.as_str(), kernel).is_none(),
+                "duplicate kernel in decode manifest: {}",
+                kernel.entry
+            );
+        }
+        Ok(Self { generated, entries, bound: BoundDecode::default() })
+    }
+
+    /// Bind `entry` at its manifest grid, or record it as missing when it is not generated.
+    pub(super) fn add(&mut self, stage: Stage, entry: &str, args: &[(&str, Buffer)]) -> Result<()> {
+        self.add_grid(stage, entry, args, |grid| grid)
+    }
+
+    /// `add` with the launch grid derived from the manifest's.
+    pub(super) fn add_grid(
+        &mut self,
+        stage: Stage,
+        entry: &str,
+        args: &[(&str, Buffer)],
+        grid: impl FnOnce([u32; 3]) -> [u32; 3],
+    ) -> Result<()> {
+        let Some(&kernel) = self.entries.get(entry).filter(|k| k.status == "generated") else {
+            self.bound.missing.insert(entry.to_string());
+            return Ok(());
+        };
+        ensure!(
+            kernel
+                .args
+                .iter()
+                .copied()
+                .eq(args.iter().map(|&(name, _)| name)),
+            "{entry} manifest argument order does not match the runtime binding"
+        );
+        self.bound.launches.push(Launch {
+            stage,
+            kernel,
+            args: args.iter().map(|&(_, buffer)| buffer).collect(),
+            grid: grid(kernel.grid),
+            pdl: self.generated.pdl.iter().any(|name| name == entry),
+        });
+        Ok(())
     }
 }

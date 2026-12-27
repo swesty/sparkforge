@@ -4274,7 +4274,8 @@ impl Ctx<'_> {
         let eps = self.p.model.rms_eps;
         let ys = crate::codegen::hc_down_stride(self.p) as usize;
         let null = 0u64;
-        for wp in self.p.gemv_widths.clone() {
+        // The target's widths, then the MTP layer's mixers' (`gemv_mtp_hc_*_m<M>`).
+        for wp in self.p.decode_gemv_widths().cloned().collect::<Vec<_>>() {
             let Some(hc) = wp.hc.clone() else { continue };
             let base = format!("gemv_{}", wp.linear);
             let entry = format!("{base}_m{}", wp.rows);

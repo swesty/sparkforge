@@ -1,0 +1,197 @@
+//! The MTP layer's program (OpenSpec change `add-mtp-speculative-decoding`, task 4.1; designs D1,
+//! D2, D9 to D11): its launch lists for a draft and for the catch-up, their buffers in the decode
+//! arena, and the weights they bind in the decode load, without a GPU.
+use sparkforge::codegen::{self, Generated};
+use sparkforge::config::ModelSpec;
+use sparkforge::engine::binding::{BoundDecode, Buffer};
+use sparkforge::engine::program::{DecodeProgram, MtpPart, Stage};
+use sparkforge::plan::{self, Bf16Storage, Plan, PlanOpts};
+use sparkforge::target::GB10;
+
+mod common;
+
+const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
+
+fn flash_next(mtp: u32, storage: Bf16Storage) -> Plan {
+    let spec = ModelSpec::from_json(&std::fs::read_to_string(FLASH_NEXT).unwrap(), None).unwrap();
+    plan::build_stored(&spec, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: Some(mtp) }, storage).unwrap()
+}
+
+fn entries<'a>(bound: &'a BoundDecode<'_>, part: MtpPart, rows: u32) -> Vec<&'a str> {
+    bound.launches.iter().filter(|l| l.stage == Stage::Mtp { part, rows }).map(|l| l.kernel.entry.as_str()).collect()
+}
+
+fn bind<'g>(program: &DecodeProgram<'_>, g: &'g Generated, rows: u32) -> BoundDecode<'g> {
+    let bound = program.bind_mtp(g, rows).unwrap();
+    bound.require_complete().unwrap();
+    bound
+}
+
+/// A draft runs every MTP kernel at M = 1 and ends in the target's head and one argmax; the
+/// catch-up runs the width variants at drafts + 1 rows, fc_hidden over its 20 stream vectors as
+/// 8 + 8 + 4, and the sparse-attention kernels once per row: indexer prep and select row by row,
+/// then every row's append, then every row's attention. Under both BF16 storages.
+#[test]
+fn flash_next_binds_a_draft_and_the_catch_up() {
+    for storage in [Bf16Storage::Auto, Bf16Storage::Checkpoint] {
+        let plan = flash_next(4, storage);
+        let g = codegen::generate(&plan);
+        let program = DecodeProgram::build(&plan, 1).unwrap();
+        let draft = bind(&program, &g, 1);
+        assert_eq!(entries(&draft, MtpPart::Input, 1), ["mtp_input_norm", "gemv_mtp_fc_embedding", "gemv_mtp_fc_hidden_m4", "mtp_input_add"]);
+        assert_eq!(entries(&draft, MtpPart::MixAttention, 1), ["gemv_mtp_hc_down_inject", "gemv_mtp_hc_up"]);
+        assert_eq!(entries(&draft, MtpPart::Qsa, 1), ["gemv_mtp_qsa_in_proj", "qsa_index_prep", "qsa_index_select",
+            "qsa_qk_norm_rope_kv_append", "qsa_sparse_attention", "gemv_mtp_qsa_o_proj"]);
+        assert_eq!(entries(&draft, MtpPart::Moe, 1), ["moe_router", "mtp_moe_mixed_gate_up", "mtp_moe_mixed_down"]);
+        assert_eq!(entries(&draft, MtpPart::MixFinal, 1), ["gemv_mtp_hc_down_final", "gemv_mtp_hc_up"]);
+        assert_eq!(entries(&draft, MtpPart::Head, 1), ["gemv_lm_head", "argmax_rows"]);
+        let argmax = draft.launches.last().unwrap();
+        assert_eq!((argmax.grid, argmax.kernel.grid), ([1, 1, 1], [5, 1, 1]), "one row of the k + 1-row argmax");
+        assert_eq!(argmax.args[1], Buffer::Output(Stage::Mtp { part: MtpPart::Head, rows: 1 }, "token"));
+
+        let up = bind(&program, &g, 5);
+        assert_eq!(entries(&up, MtpPart::Input, 5), ["mtp_input_norm", "gemv_mtp_fc_embedding_m5", "gemv_mtp_fc_hidden_m8",
+            "gemv_mtp_fc_hidden_m8", "gemv_mtp_fc_hidden_m4", "mtp_input_add"]);
+        let qsa = entries(&up, MtpPart::Qsa, 5);
+        let per_row = ["qsa_index_prep", "qsa_index_select"].repeat(5).into_iter()
+            .chain(["qsa_qk_norm_rope_kv_append"; 5]).chain(["qsa_sparse_attention"; 5]);
+        assert_eq!(qsa, ["gemv_mtp_qsa_in_proj_m5"].into_iter().chain(per_row).chain(["gemv_mtp_qsa_o_proj_m5"]).collect::<Vec<_>>());
+        assert_eq!(entries(&up, MtpPart::Moe, 5), ["moe_router_m5", "mtp_moe_mixed_gate_up_m5", "mtp_moe_mixed_down_m5"]);
+        assert_eq!(entries(&up, MtpPart::MixFinal, 5), ["gemv_mtp_hc_down_final_m5", "gemv_mtp_hc_up_m5"]);
+        assert!(entries(&up, MtpPart::Head, 5).is_empty(), "the catch-up's row j is selected on the device before the head");
+        let norm = &up.launches[0];
+        assert_eq!((norm.grid, norm.kernel.grid), ([2, 5, 1], [2, 1, 1]), "one grid row per MTP row");
+
+        // Row i of the per-row kernels reads its slice of the width buffers and its own position.
+        let st = |part| Stage::Mtp { part, rows: 5 };
+        let prep: Vec<_> = up.launches.iter().filter(|l| l.kernel.entry == "qsa_index_prep").collect();
+        assert_eq!(prep[3].args[0], Buffer::View(st(MtpPart::Qsa), "projection", 3 * 27_904 + 26_624));
+        assert_eq!(prep[3].args[5], Buffer::View(st(MtpPart::Input), "positions", 3 * 16));
+        let attention: Vec<_> = up.launches.iter().filter(|l| l.kernel.entry == "qsa_sparse_attention").collect();
+        // 2,051 selected positions of 4 bytes, padded to 8,208.
+        assert_eq!(attention[2].args[2], Buffer::View(st(MtpPart::Qsa), "selected", 2 * 8_208));
+        assert_eq!(attention[2].args[6], Buffer::View(st(MtpPart::Qsa), "attention", 2 * 12_288));
+
+        // Weights resolve to the MTP layer's checkpoint modules, the head and embedding to the target's.
+        let names: Vec<String> = draft.launches.iter().flat_map(|l| &l.args).filter_map(|a| a.checkpoint_name()).collect();
+        for want in ["mtp.fc_hidden.weight", "mtp.pre_fc_norm_hidden.weight", "embed_tokens.weight", "mtp.layers.0.self_attn.in_proj.weight",
+            "mtp.layers.0.self_attn.o_proj.weight", "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight",
+            "mtp.layers.0.mlp.experts.gate_up.weight", "mtp.layers.0.mlp.shared_gate_up.weight", "mtp.layers.0.mlp.shared_expert.down_proj.weight",
+            "mtp.hyper_connection_mixer.input_mix_weight_up.weight"] {
+            assert!(names.iter().any(|n| n == want), "{want} under {storage:?}");
+        }
+        assert!(names.iter().all(|n| !n.contains("hc_norm")), "the mixers read the widened norms, not the BF16 tensors");
+        let head = if storage == Bf16Storage::Auto { "lm_head.weight.bf12" } else { "lm_head.weight" };
+        assert!(names.iter().any(|n| n == head));
+        let load = program.bind_mtp_load(&g).unwrap();
+        load.require_complete().unwrap();
+        assert_eq!(load.launches.iter().map(|l| (l.args[0].checkpoint_name().unwrap(), l.args[1])).collect::<Vec<_>>(), [
+            ("mtp.layers.0.attn_hyper_connection.hc_norm.weight".to_string(), Buffer::Layer(48, "attn_hc_norm")),
+            ("mtp.layers.0.mlp_hyper_connection.hc_norm.weight".to_string(), Buffer::Layer(48, "mlp_hc_norm")),
+            ("mtp.hyper_connection_mixer.hc_norm.weight".to_string(), Buffer::Layer(48, "final_hc_norm")),
+        ]);
+    }
+}
+
+/// Only 1 row (a draft) and drafts + 1 (the catch-up) bind, and only with the MTP layer planned.
+#[test]
+fn the_mtp_program_needs_the_mtp_plan_and_a_round_width() {
+    let plan = flash_next(4, Bf16Storage::Auto);
+    let g = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    for rows in [0, 2, 8] {
+        let e = program.bind_mtp(&g, rows).unwrap_err().to_string();
+        assert!(e.contains("1 row (a draft) or 5"), "{e}");
+    }
+    let plain = plan::build(&plan.model, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None });
+    let program = DecodeProgram::build(&plain, 1).unwrap();
+    assert!(program.bind_mtp(&codegen::generate(&plain), 1).unwrap_err().to_string().contains("no MTP layer"));
+}
+
+/// The step, the MTP load, a draft and the catch-up share one arena: every buffer they name
+/// resolves, aligned, at its size, and the MTP layer's caches and norms are its own.
+#[test]
+fn flash_next_arena_holds_the_mtp_layers_buffers() {
+    let plan = flash_next(4, Bf16Storage::Auto);
+    let g = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let mut bound = program.bind(&g).unwrap();
+    for part in [program.bind_mtp_load(&g).unwrap(), bind(&program, &g, 1), bind(&program, &g, 5)] {
+        bound.extend(part);
+    }
+    bound.require_complete().unwrap();
+    let arena = program.arena(&bound, 4096, 1).unwrap();
+    let bytes = |arg| {
+        let range = arena.range(arg).unwrap();
+        assert!(range.end <= arena.bytes());
+        assert_eq!(range.start % 16, 0, "{arg:?}");
+        range.end - range.start
+    };
+    for launch in &bound.launches {
+        for &arg in &launch.args {
+            if arg.checkpoint_name().is_none() && arg != Buffer::Null {
+                bytes(arg);
+            }
+        }
+    }
+    let st = |part, rows| Stage::Mtp { part, rows };
+    assert_eq!(bytes(Buffer::Layer(48, "qsa_k")), 4096 * 512);
+    assert_eq!(bytes(Buffer::Layer(48, "qsa_compressed_keys")), 1024 * 128 * 2);
+    assert_eq!(bytes(Buffer::Layer(48, "final_hc_norm")), 4 * 2560 * 4);
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::Input, 5), "positions")), 5 * 16);
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::Input, 5), "hidden")), 5 * 4 * 2560 * 2);
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::Qsa, 5), "selected")), 5 * 8_208);
+    // The width mixers' down rows at the target's down stride (324 values), the M = 1 ones as the step's.
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::MixFinal, 5), "down")), 5 * 324 * 2);
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::MixFinal, 1), "down")), 320 * 2);
+    // Every row's activations of its 10 routed slots and the shared expert's.
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::Moe, 5), "expert_activations")), 5 * 11 * 640 * 2);
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::Head, 1), "logits")), 248_320 * 2);
+    let mtp = plan.mtp.as_ref().unwrap();
+    let w5 = mtp.moe_mixed_widths.iter().find(|w| w.rows == 5).unwrap();
+    assert!(bytes(Buffer::Scratch("moe_down_partials")) >= w5.dn_workspace_bytes.max(16));
+    assert!(bytes(Buffer::Scratch("router_logits")) >= 5 * 512 * 4);
+    let (main, own) = (arena.range(Buffer::Layer(3, "qsa_k")).unwrap(), arena.range(Buffer::Layer(48, "qsa_k")).unwrap());
+    assert!(main.end <= own.start || own.end <= main.start, "the MTP layer's KV cache is its own");
+}
+
+/// The tiny hybrid checkpoint's MTP layer through the decode load: its BF16 attention projections
+/// and shared gate/up stack in checkpoint row order, once for both widths, every bound weight is
+/// allocated, and the bytes loaded equal the plain load's (spec weight-loading).
+#[test]
+fn the_mtp_layers_bf16_stacks_load_once_in_checkpoint_order() {
+    use sparkforge::engine::weights::assemble;
+    use sparkforge::load_plan::{plan as load_plan, PleMode};
+    use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
+    let config = common::tiny_config();
+    let s = ModelSpec::from_json(&config.to_string(), None).unwrap();
+    let ts = common::hybrid_tensors(&s, "layers.1.ple", common::TINY_TABLE_ROWS);
+    let dir = common::write_hybrid("mtp-stacks", &config, &ts, &common::TINY_VOCAB_SIZES);
+    let resolved = resolve_checkpoint_dir(&dir).unwrap();
+    let (spec, ck) = (spec_from_checkpoint(&resolved, None, None).unwrap(), Checkpoint::open_dir(&resolved).unwrap());
+    let initial = load_plan(&ck, &spec, PleMode::Disk).unwrap();
+    let total = initial.bytes;
+    let st = |part, rows| Stage::Mtp { part, rows };
+    let slots = [(MtpPart::Qsa, "in_proj.weight", "mtp.layers.0.self_attn", &["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"][..]),
+        (MtpPart::Moe, "shared_gate_up.weight", "mtp.layers.0.mlp", &["shared_expert.gate_proj", "shared_expert.up_proj"][..])];
+    let bindings = slots.iter().flat_map(|&(part, name, _, _)| [1, 3].map(|rows| Buffer::Packed(st(part, rows), name)));
+    let packed = assemble(&ck, initial, bindings).unwrap();
+    assert_eq!(packed.bytes, total);
+    for (_, name, module, members) in slots {
+        let dest = format!("{module}.{name}");
+        let stacked: Vec<_> = packed.buffers.iter().filter(|b| b.name == dest).collect();
+        assert_eq!(stacked.len(), 1, "{dest} once");
+        let mut want = 0;
+        for member in members {
+            let tensor = &ck.tensors[&format!("{module}.{member}.weight")];
+            assert_eq!(tensor.dtype, "BF16");
+            want += tensor.len();
+            assert!(packed.buffers.iter().all(|b| b.name != format!("{module}.{member}.weight")), "{member} is in the stack");
+        }
+        assert_eq!(stacked[0].bytes, want);
+    }
+    // An MXFP8-only component of a BF16 stack is refused.
+    let refused = assemble(&ck, load_plan(&ck, &spec, PleMode::Disk).unwrap(), [Buffer::Packed(st(MtpPart::Qsa, 1), "in_proj.weight_scale")]);
+    assert!(refused.unwrap_err().to_string().contains("no scales"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

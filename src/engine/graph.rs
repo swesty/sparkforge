@@ -187,7 +187,7 @@ impl<'a> DecodeGraph<'a> {
                 let function = engine
                     .func(&kernel.entry)
                     .with_context(|| format!("missing CUDA function {}", kernel.entry))?;
-                let [x, y, z] = kernel.grid;
+                let [x, y, z] = launch.grid;
                 Ok(Command {
                     name: &kernel.entry,
                     function,

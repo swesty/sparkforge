@@ -2009,6 +2009,17 @@ pub const MTP_INPUT_ADD_ARGS: [&str; 3] = ["y", "e", "out"];
 /// the shared expert and the mixers run inside their own kernel classes.
 pub const MTP_STANDALONE_GEMVS: [&str; 4] = ["mtp_fc_embedding", "mtp_fc_hidden", "mtp_qsa_in_proj", "mtp_qsa_o_proj"];
 
+/// Arguments of `mtp_norm_widen`, in launch order.
+pub const MTP_NORM_WIDEN_ARGS: [&str; 2] = ["in", "out"];
+
+const MTP_NORM_WIDEN: &str = r#"
+// One MTP mixer norm widened from BF16 to F32 (design D11), exact: out[i] = in[i] for its N values.
+extern "C" __global__ void __launch_bounds__(256) mtp_norm_widen(const bf16* __restrict__ in, float* __restrict__ out) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < @N@) out[i] = __bfloat162float(in[i]);
+}
+"#;
+
 const MTP_INPUT: &str = r#"
 namespace mtp_in_ns {
 constexpr int H = @H@, S = @S@, HC = H / 8, NW = HC / 32;
@@ -2144,6 +2155,8 @@ ple_ngram_rows(const int* __restrict__ history, const unsigned* __restrict__ pos
 }
 "#;
 
+/// Bytes between two rows' positions written by `verify_row_positions`: one 16-byte slot each.
+pub const ROW_POSITION_BYTES: u64 = 16;
 /// Arguments of the verify pass's per-row header and result kernels, in launch order.
 pub const VERIFY_ROW_POSITIONS_ARGS: [&str; 2] = ["pos", "row_positions"];
 pub const ARGMAX_ROWS_ARGS: [&str; 2] = ["logits", "out"];
@@ -2168,10 +2181,11 @@ __device__ __forceinline__ double neg_inf() { return __longlong_as_double(0xfff0
 }
 
 // The verify pass's per-row header (design D2): row i's position is *pos + i, for the pass's
-// blockDim.x rows.
+// blockDim.x rows, each in its own 16-byte slot (row_positions[4 i]), so a per-row kernel's
+// position pointer is a 16-byte-aligned view.
 extern "C" __global__ void verify_row_positions(const int* __restrict__ pos, int* __restrict__ row_positions) {
   pdl_entry();
-  row_positions[threadIdx.x] = *pos + (int)threadIdx.x;
+  row_positions[4 * threadIdx.x] = *pos + (int)threadIdx.x;
 }
 
 // The greedy result of verify row r = blockIdx.x: out[r] = argmax of the row's VOCAB logits, in
@@ -2483,6 +2497,19 @@ fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
     kernels.push(KernelEntry { entry: "state_select".into(), file: "model.cu".into(), grid: [3 * p.target.sm_count, 1, 1],
         block: STATE_SELECT_THREADS, dyn_smem: 0, status: "generated", args: STATE_SELECT_ARGS.to_vec() });
     mtp_moe_mixed_kernels(mt, src, kernels);
+    // The MTP layer's three mixers (`gemv_mtp_hc_*`): BF16 as stored, whatever storage the
+    // target's mixers use, so the MTP layer's weights load unchanged (spec weight-loading); their
+    // width variants follow from `width_kernels`. Their norms are BF16 in the checkpoint and the
+    // kernels read F32: `mtp_norm_widen` widens them once at load (design D11).
+    for (g, hc) in mt.gemv.iter().filter_map(|g| g.hc.as_ref().map(|h| (g, h))) {
+        let entry = format!("gemv_{}", g.linear);
+        *src += &hc_source(&entry, g, hc, m.rms_eps);
+        kernels.push(hc_entry(entry, g, hc));
+    }
+    let widen = streams * m.hidden;
+    *src += &fill(MTP_NORM_WIDEN, &[("N", widen.to_string())]);
+    kernels.push(KernelEntry { entry: "mtp_norm_widen".into(), file: "model.cu".into(), grid: [widen.div_ceil(256), 1, 1], block: 256,
+        dyn_smem: 0, status: "generated", args: MTP_NORM_WIDEN_ARGS.to_vec() });
     // The verify rows' PLE rows come from the resident table (design D5): an NVFP4 table, as
     // `ple_ngram_gather` reads, with its EOS, padding multiple and shard count in the config.
     if let Some(ple) = m.hybrid.as_ref().map(|h| &h.ple).filter(|p| p.heads() > 0 && p.head_dim().is_multiple_of(16) && p.conv_kernel > 1) {

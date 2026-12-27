@@ -117,8 +117,14 @@ impl DecodeProgram<'_> {
         }
         for launch in &bound.launches {
             for &arg in &launch.args {
-                if let Some(bytes) = self.arena_bytes_for(launch, arg, cap, state_slots)? {
-                    reserve(arg, bytes)?;
+                // A view's buffer is reserved even when no launch names it whole (the MTP layer's
+                // per-row inputs).
+                let whole = match arg {
+                    Buffer::View(stage, name, _) => Output(stage, name),
+                    arg => arg,
+                };
+                if let Some(bytes) = self.arena_bytes_for(launch, whole, cap, state_slots)? {
+                    reserve(whole, bytes)?;
                 }
             }
         }
@@ -158,6 +164,9 @@ impl DecodeProgram<'_> {
         slots: u32,
     ) -> Result<Option<u128>> {
         use Buffer::{Header, Layer, ModelWeight, Null, Output, Packed, Scratch, View, Weight};
+        if let Some(bytes) = self.mtp_arena_bytes(launch, arg)? {
+            return Ok(Some(bytes));
+        }
         let p = self.plan;
         let m = &p.model;
         let h = m.hybrid.as_ref().expect("checked hybrid model");
