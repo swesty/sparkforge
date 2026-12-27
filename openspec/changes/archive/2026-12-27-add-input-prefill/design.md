@@ -41,9 +41,10 @@ Every BF16 rounding of `ple_conv_norm_apply` is repeated, and the convolution ad
 kernels still add the dot product and the norms over different thread layouts, so when the dot product, score or gate
 falls near a BF16 tie they can take different neighbours, which moves one stream's whole row by a gate step.
 
-Measured over 262,144 token-streams (2 seeds, 2 starts): the chunk kernel differs from the f64 reference by a gate step
-in 97 and the decode kernel in 94. The largest error over 6 seeds was 1.49e-2 of a 1.56e-2 tolerance, the same as
-decode's on that seed. The tolerance is therefore not a bound: a seed could exceed it with a correct kernel.
+Measured over 262,144 token-streams (2 seeds, 2 starts; probes:SHA-1364-ple-prefill/gate_ties.txt): the chunk kernel
+differs from the f64 reference by a gate step in 92 and the decode kernel in 93. The largest error there was 1.28e-2 of
+a 1.56e-2 tolerance; an earlier run on other operands, not saved, reached 1.49e-2 in both kernels. The tolerance is
+therefore not a bound: a seed could exceed it with a correct kernel.
 
 ### D5. Projections reuse the BF16 prefill GEMM
 
