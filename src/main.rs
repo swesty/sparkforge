@@ -752,6 +752,11 @@ fn print_moe_prefill(p: &plan::Plan) {
             println!("  {name:<24} M={:<5} N={n:<6} K={k:<6} {} tokens a block, K {} stages {} smem {:>6} blocks/SM {}", x.tokens, t.tokens, t.k, t.stages, t.smem_bytes, t.blocks_per_sm);
         }
     }
+    if let Some(x) = &p.qsa_prefill {
+        println!("\nQSA at prefill (K/V and index prep, top {} groups a token, gated attention; chunks of up to {} tokens, {} tokens a block):", x.group_budget, x.tokens, plan::QSA_PREFILL_TOKENS);
+        println!("  qsa_prefill_select       threads {} smem {:>6} blocks/SM 1", x.select_threads, x.select_smem_bytes);
+        println!("  qsa_prefill_attention    threads {} smem {:>6} blocks/SM {}, one block per K/V head", x.attention_threads, x.attention_smem_bytes, x.attention_blocks_per_sm);
+    }
     let Some(g) = &p.moe_prefill else { return };
     println!("\nGrouped W4A4 prefill of the routed experts (mma.sync kind::mxf4nvf4, chunks of up to {} tokens, {} blocks per SM, smem <= {} B):", g.tokens,
         plan::MOE_PREFILL_BLOCKS_PER_SM, plan::smem_for_blocks_per_sm(plan::MOE_PREFILL_BLOCKS_PER_SM, &p.target));

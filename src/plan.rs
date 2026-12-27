@@ -1004,6 +1004,138 @@ fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, t: &Target, notes: 
     })
 }
 
+/// QSA over a prompt chunk (OpenSpec change `add-prefill-attention`): the K/V and index prep, the
+/// group selection and the gated attention, between the input and output projections' MXFP8 GEMMs.
+#[derive(Debug, Clone, Serialize)]
+pub struct QsaPrefillPlan {
+    /// Most tokens one call takes.
+    pub tokens: u32,
+    pub hidden: u32,
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub rotary_dim: u32,
+    pub index_heads: u32,
+    pub index_head_dim: u32,
+    pub compress_ratio: u32,
+    pub group_budget: u32,
+    pub max_groups: u32,
+    /// Elements of one token's `qsa_in_proj` output.
+    pub projection_width: u32,
+    /// Blocks of `qsa_prefill_prep`, one token at a time each.
+    pub prep_blocks: u32,
+    pub select_threads: u32,
+    pub select_smem_bytes: u32,
+    pub attention_threads: u32,
+    pub attention_smem_bytes: u32,
+    pub attention_blocks_per_sm: u32,
+}
+
+/// Neighbouring tokens that share a block of the selection and one read of K/V in the attention.
+pub const QSA_PREFILL_TOKENS: u32 = 4;
+/// Candidates `qsa_prefill_select` holds per token before it cuts them to the best budget.
+pub const QSA_PREFILL_CANDIDATES: u32 = 2048;
+/// 32-token K/V tiles in `qsa_prefill_attention`'s ring.
+pub const QSA_PREFILL_RING_TILES: u32 = 3;
+/// Blocks per SM that `qsa_prefill_prep` launches in total.
+const QSA_PREFILL_PREP_BLOCKS_PER_SM: u32 = 6;
+
+impl QsaPrefillPlan {
+    /// Blocks of the selection, and per K/V head of the attention, for `tokens` tokens.
+    pub fn blocks(&self, tokens: u32) -> u32 {
+        tokens.div_ceil(QSA_PREFILL_TOKENS)
+    }
+
+    /// Entries of one block's group list: every token's budget and incomplete group, in whole tiles of 8.
+    pub fn list_width(&self) -> u32 {
+        (QSA_PREFILL_TOKENS * (self.group_budget + 1)).next_multiple_of(8)
+    }
+
+    /// Positions the caches hold.
+    pub fn positions(&self) -> u32 {
+        self.max_groups * self.compress_ratio
+    }
+
+    /// Bytes of each buffer that only the stage's own kernels use, for `tokens` tokens.
+    pub fn scratch(&self, tokens: u32) -> [(&'static str, u64); 4] {
+        let (t, blocks) = (u64::from(tokens), u64::from(self.blocks(tokens)));
+        [
+            ("index_queries", t * u64::from(self.index_heads * self.index_head_dim) * 2),
+            ("rope", t * u64::from(self.rotary_dim / 2) * 4),
+            ("list", blocks * u64::from(self.list_width()) * 4),
+            ("counts", blocks * 4),
+        ]
+    }
+
+    /// Bytes of the projections' outputs and quantized inputs, for `tokens` tokens.
+    pub fn projection_bytes(&self, tokens: u32) -> [(&'static str, u64); 4] {
+        let (t, q) = (u64::from(tokens), u64::from(self.heads * self.head_dim));
+        let quantized = |k: u64| t * (k + k / crate::mx8::BLOCK as u64);
+        [
+            ("quantized_input", quantized(u64::from(self.hidden))),
+            ("projection", t * u64::from(self.projection_width) * 2),
+            ("attention", t * q * 2),
+            ("quantized_attention", quantized(q)),
+        ]
+    }
+}
+
+/// The QSA prefill plan, or None with a note that names what is missing. The shapes are the fastest
+/// measured on spark-5 (probes SHA-757-qsa-prefill), and the kernels hold only Flash Next's geometry.
+fn plan_qsa_prefill(m: &ModelSpec, gemms: &[Mx8GemmPlan], tokens: u32, t: &Target, notes: &mut Vec<String>) -> Option<QsaPrefillPlan> {
+    let h = m.hybrid.as_ref()?;
+    let q = &h.qsa;
+    let rotary_dim = h.mrope.rotary_dim(m.head_dim);
+    let mut missing: Vec<String> = vec![];
+    for name in ["qsa_in_proj", "qsa_o_proj"] {
+        if !gemms.iter().any(|g| g.linear == name) {
+            missing.push(format!("{name} has no MXFP8 prefill GEMM"));
+        }
+    }
+    if plan_qsa_indexer(m, h, t).is_none() {
+        missing.push("the model has no decode indexer plan".into());
+    }
+    if m.heads == 0 || m.heads != m.kv_heads * 12 || m.head_dim != 256 || !q.output_gate {
+        missing.push(format!("the attention takes gated heads of 256, 12 a K/V head, this model has {} over {} of {}", m.heads, m.kv_heads, m.head_dim));
+    }
+    if (q.indexer_heads, q.indexer_head_dim, q.compress_ratio) != (4, 128, 4) {
+        missing.push(format!("the index takes 4 heads of 128 and groups of 4, this model has {} of {} and {}", q.indexer_heads, q.indexer_head_dim, q.compress_ratio));
+    }
+    if !rotary_dim.is_multiple_of(32) || !(32..=128).contains(&rotary_dim) {
+        missing.push(format!("{rotary_dim} rotary dimensions are not a multiple of 32 up to 128"));
+    }
+    let (group_budget, max_groups) = (q.budget / q.compress_ratio.max(1), m.max_pos / q.compress_ratio.max(1));
+    // A group's id takes 16 bits of a list entry.
+    if max_groups > 1 << 16 {
+        missing.push(format!("{} positions make {max_groups} groups, above 65536", m.max_pos));
+    }
+    if group_budget == 0 || group_budget > 512 {
+        missing.push(format!("a selection of {group_budget} groups is not in 1..=512"));
+    }
+    if tokens == 0 {
+        missing.push("no prefill token is planned".into());
+    }
+    let (select_threads, attention_threads) = (512, 192);
+    // The candidates and the winners (key and id), 256 bins and 9 words of state a token, one count a thread.
+    let select_smem_bytes = QSA_PREFILL_TOKENS * ((QSA_PREFILL_CANDIDATES + group_budget.min(512)) * 8 + 256 * 4 + 36) + select_threads * 4;
+    // The K/V tiles, the list entries of 8 tiles, and two barriers a tile.
+    let attention_smem_bytes = QSA_PREFILL_RING_TILES * (2 * 32 * 256 + 16) + 8 * 32;
+    for (name, smem, threads) in [("qsa_prefill_select", select_smem_bytes, select_threads), ("qsa_prefill_attention", attention_smem_bytes, attention_threads)] {
+        if smem > t.smem_per_block_optin || threads > t.max_threads_per_block {
+            missing.push(format!("{name} needs {smem} B of shared memory and {threads} threads, a block has {} B and {}", t.smem_per_block_optin, t.max_threads_per_block));
+        }
+    }
+    if !missing.is_empty() {
+        notes.push(format!("no QSA prefill plan (sparse attention over a prompt chunk): {}", missing.join("; ")));
+        return None;
+    }
+    Some(QsaPrefillPlan {
+        tokens, hidden: m.hidden, heads: m.heads, kv_heads: m.kv_heads, head_dim: m.head_dim, rotary_dim, index_heads: q.indexer_heads, index_head_dim: q.indexer_head_dim,
+        compress_ratio: q.compress_ratio, group_budget, max_groups, projection_width: 2 * m.q_dim() + 2 * m.kv_dim() + q.index_qk_dim(),
+        prep_blocks: QSA_PREFILL_PREP_BLOCKS_PER_SM * t.sm_count, select_threads, select_smem_bytes, attention_threads, attention_smem_bytes, attention_blocks_per_sm: 2,
+    })
+}
+
 /// Static shared memory of `moe_combine`: one f32 per warp of its 256 threads.
 pub const MOE_COMBINE_SMEM: u32 = 256 / 32 * 4;
 
@@ -1230,6 +1362,9 @@ pub struct Plan {
     /// The HyperConnection mixers over a prompt chunk (hybrid models whose shapes fit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hc_prefill: Option<HcPrefillPlan>,
+    /// QSA over a prompt chunk (hybrid models whose shapes fit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qsa_prefill: Option<QsaPrefillPlan>,
     pub norm: NormPlan,
     pub budget: Budget,
     /// Every distinct decode op of a hybrid plan, with shapes and bytes per token.
@@ -2501,6 +2636,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         }
     }
     let mx8_gemm: Vec<Mx8GemmPlan> = ls.iter().filter_map(|l| plan_gemm_mx8(l, o.prefill_tokens, t)).collect();
+    let qsa_prefill = plan_qsa_prefill(m, &mx8_gemm, o.prefill_tokens, t, &mut notes);
     let has_mx8 = |l: &Linear| mx8_gemm.iter().any(|g| g.linear == l.name);
     for l in ls.iter().filter(|l| mx8_rows(l) && !has_mx8(l)) {
         notes.push(format!("MXFP8 prefill GEMM for {} is not planned: it needs K a multiple of {MX8_SCALE_WORD_K} and N of 8 (K={}, N={}), and a tile within {}'s limits", l.name, l.k, l.n, t.name));
@@ -2541,6 +2677,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         moe_layer_prefill,
         input_prefill,
         hc_prefill,
+        qsa_prefill,
         norm: plan_norm(m.hidden, t),
         budget: Budget {
             weight_gib: weight_bytes / (1u64 << 30) as f64,
