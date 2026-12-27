@@ -6737,7 +6737,7 @@ extern "C" __global__ void __launch_bounds__(gdn_prefill_ns::THREADS, 1)
 gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const bf16* __restrict__ conv_in, const bf16* __restrict__ A_log,
     const bf16* __restrict__ dt_bias, const bf16* __restrict__ norm_w, float* __restrict__ state, bf16* __restrict__ conv_out, bf16* __restrict__ y, int tokens) {
   using namespace gdn_prefill_ns;
-  extern __shared__ __align__(128) char smem[];
+  extern __shared__ __align__(128) unsigned char smem[];
   Smem& s = *reinterpret_cast<Smem*>(smem);
   const int hv = blockIdx.x, h = hv / G, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   // Accumulator layout: this lane's rows r and r + 8, and columns c2 and c2 + 1.
