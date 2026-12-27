@@ -194,6 +194,7 @@ pub fn fresh_private_dir(path: &std::path::Path) -> std::io::Result<()> {
 /// A fresh private directory per call, for any test's scratch files. The name is unpredictable
 /// (PID, time and a counter), and a collision with any existing entry picks a new name instead of
 /// reusing it ([`dir_from`]), so a test never writes into or deletes a directory it didn't create.
+/// The directory is removed when the test that created it ends, passed or failed ([`Created`]).
 pub fn dir(name: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -208,15 +209,77 @@ pub fn dir(name: &str) -> PathBuf {
 }
 
 /// Creates the first candidate from `next` that does not exist yet ([`fresh_private_dir`]),
-/// skipping and leaving alone any that do.
+/// skipping and leaving alone any that do. The one it creates is removed when the creating thread
+/// ends ([`Created`]).
 pub fn dir_from(mut next: impl FnMut() -> PathBuf) -> PathBuf {
     loop {
         let d = next();
         match fresh_private_dir(&d) {
-            Ok(()) => return d,
+            Ok(()) => {
+                // After thread-local destruction has begun there is no list to join; the directory
+                // is then left behind, as every directory was before SHA-1373.
+                let _ = CREATED.try_with(|c| c.0.borrow_mut().push(d.clone()));
+                return d;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => panic!("creating {}: {e}", d.display()),
         }
+    }
+}
+
+/// Set to `1` to keep every scratch directory for inspection: each is then printed instead of
+/// removed when its test ends.
+pub const KEEP_TEST_DIRS: &str = "SPARKFORGE_KEEP_TEST_DIRS";
+
+/// The directories [`dir_from`] created on this thread, removed when the thread ends (SHA-1373).
+/// libtest runs every test on a thread of its own and runs that thread's thread-local destructors
+/// when the test ends, whether it passed or panicked, so a scratch directory lives exactly as long
+/// as its test. A list rather than a guard returned by [`dir`]: a guard in a temporary such as
+/// `dir("x").join("lock")` would be dropped, and the directory removed, at the end of that statement.
+pub struct Created(std::cell::RefCell<Vec<PathBuf>>);
+
+thread_local! {
+    static CREATED: Created = const { Created(std::cell::RefCell::new(Vec::new())) };
+}
+
+impl Drop for Created {
+    fn drop(&mut self) {
+        let keep = std::env::var_os(KEEP_TEST_DIRS).is_some_and(|v| v == "1");
+        for d in self.0.get_mut().drain(..) {
+            if keep {
+                eprintln!("{KEEP_TEST_DIRS}=1: kept {}", d.display());
+            } else {
+                remove_scratch(&d);
+            }
+        }
+    }
+}
+
+/// Removes the scratch directory `d` and everything in it, never panicking (it runs in a
+/// destructor). `remove_dir_all` removes a symlink inside `d` without following it. A directory a
+/// test made read-only is made writable again and the removal retried; a directory that is already
+/// gone is fine.
+fn remove_scratch(d: &std::path::Path) {
+    match std::fs::remove_dir_all(d) {
+        Ok(()) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {}
+    }
+    #[cfg(unix)]
+    {
+        fn writable(d: &std::path::Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    writable(&e.path());
+                }
+            }
+        }
+        writable(d);
+    }
+    if let Err(e) = std::fs::remove_dir_all(d) {
+        eprintln!("could not remove test directory {}: {e}", d.display());
     }
 }
 
