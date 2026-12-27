@@ -5250,6 +5250,10 @@ pub fn generate(p: &Plan) -> Generated {
             src += &moe_layer_prefill_source(l, g.bm, silu);
             kernels.extend(moe_layer_prefill_entries(l, p.target.sm_count, silu));
         }
+        if let Some(i) = &p.input_prefill {
+            src += &input_prefill_source(i, m.rms_eps);
+            kernels.extend(input_prefill_entries(i));
+        }
         let mut h = Sha256::new();
         // Nothing is generated, so the plan itself (formats, budget) is what distinguishes two
         // variants; key on it so their emitted artifacts never share a directory.
@@ -6048,4 +6052,208 @@ pub fn moe_layer_prefill_entries(l: &crate::plan::MoeLayerPrefillPlan, sm_count:
     v.push(gemm(&l.shared_down));
     v.push(e("moe_prefill_shared_combine", [warps, 1, 1], 256, 0, MOE_PREFILL_SHARED_COMBINE_ARGS));
     v
+}
+
+// ---- The input stages over a prompt chunk (OpenSpec change `add-input-prefill`): the token
+// embedding, the n-gram row decode, the two PLE projections and the gated convolution. ----
+
+/// Kernel arguments of the input prefill kernels, in order.
+pub const EMBED_PREFILL_ARGS: &[&str] = &["table", "token_ids", "start", "history", "wide", "tokens"];
+pub const PLE_PREFILL_GATHER_ARGS: &[&str] = &["rows", "global_scale", "embedding", "tokens"];
+pub const PLE_PREFILL_APPLY_ARGS: &[&str] = &["state", "block", "injection", "injection_stride", "key", "value", "query_norm", "key_norm", "conv_norm",
+    "filter", "start", "history", "tail", "out", "tokens"];
+pub const PLE_PREFILL_COMMIT_ARGS: &[&str] = &["tail", "start", "history", "tokens"];
+
+/// The generated input prefill kernels, in the order a chunk launches them.
+pub const INPUT_PREFILL_KERNELS: [&str; 6] = ["embed_prefill", "ple_prefill_gather", "gemm_ple_key_proj", "gemm_ple_value_proj", "ple_prefill_apply", "ple_prefill_commit"];
+
+const INPUT_PREFILL: &str = r#"
+namespace input_prefill_ns {
+constexpr int H = @H@, S = @S@, EMB = @EMB@, K = @K@, DIL = @DIL@, HISTORY = (K - 1) * DIL, WIDE = H * S;
+constexpr int V = H / 8, VE = EMB / 8, WARPS = V / 32;  // one thread per 8 elements of a row
+constexpr float EPS = @EPS@f;
+static_assert(H % 256 == 0 && EMB % 256 == 0 && V <= 1024 && VE <= 1024 && K > 1, "input prefill shape");
+__device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16(x)); }
+__device__ __forceinline__ uint4 pack8(const float (&f)[8]) {
+  uint4 r; bf16* o = reinterpret_cast<bf16*>(&r);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) o[i] = __float2bfloat16(f[i]);
+  return r;
+}
+__device__ __forceinline__ uint4 row8(const bf16* p, size_t row, size_t width, int v) { return reinterpret_cast<const uint4*>(p + row * width)[v]; }
+__device__ __forceinline__ void load8f(const float* p, int c, float (&f)[8]) {
+  const float4 a = reinterpret_cast<const float4*>(p + c)[0], b = reinterpret_cast<const float4*>(p + c)[1];
+  f[0] = a.x; f[1] = a.y; f[2] = a.z; f[3] = a.w; f[4] = b.x; f[5] = b.y; f[6] = b.z; f[7] = b.w;
+}
+// Sums `value` over the block through `totals`, which no later sum of the same token may use.
+__device__ __forceinline__ float sum(float value, float* totals) {
+  value = warp_sum(value);
+  if ((threadIdx.x & 31) == 0) totals[threadIdx.x >> 5] = value;
+  __syncthreads();
+  float r = 0.f;
+#pragma unroll
+  for (int i = 0; i < WARPS; ++i) r += totals[i];
+  return r;
+}
+}
+
+// Token t's table row into each of its S streams, and its id into the history at start + t.
+extern "C" __global__ void __launch_bounds__(input_prefill_ns::V)
+embed_prefill(const bf16* __restrict__ table, const int* __restrict__ token_ids, int start,
+              int* __restrict__ history, bf16* __restrict__ wide, int tokens) {
+  using namespace input_prefill_ns;
+  for (int t = blockIdx.x; t < tokens; t += gridDim.x) {
+    const int id = token_ids[t];
+    if (threadIdx.x == 0) history[start + t] = id;
+    const uint4 r = row8(table, id, H, threadIdx.x);
+#pragma unroll
+    for (int s = 0; s < S; ++s) reinterpret_cast<uint4*>(wide + (size_t)t * WIDE)[s * V + threadIdx.x] = r;
+  }
+}
+
+// `ple_ngram_gather` for every token of a chunk. `rows` is laid out as the table reader fills it: the
+// E2M1 values of all tokens, then the E4M3 scales of all tokens.
+extern "C" __global__ void __launch_bounds__(input_prefill_ns::VE)
+ple_prefill_gather(const unsigned char* __restrict__ rows, const float* __restrict__ global_scale, bf16* __restrict__ embedding, int tokens) {
+  using namespace input_prefill_ns;
+  constexpr float magnitude[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  const float global = *global_scale;
+  const unsigned char* scales = rows + (size_t)tokens * (EMB / 2);
+  for (int t = blockIdx.x; t < tokens; t += gridDim.x) {
+    const unsigned w = reinterpret_cast<const unsigned*>(rows + (size_t)t * (EMB / 2))[threadIdx.x];
+    const float scale = __half2float(__half(__nv_cvt_fp8_to_halfraw(scales[(size_t)t * (EMB / 16) + threadIdx.x / 2], __NV_E4M3)));
+    float f[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const unsigned n = (w >> (4 * i)) & 15u;
+      f[i] = (n & 8u ? -magnitude[n & 7u] : magnitude[n]) * scale * global;
+    }
+    reinterpret_cast<uint4*>(embedding + (size_t)t * EMB)[threadIdx.x] = pack8(f);
+  }
+}
+
+// `ple_conv_norm_apply` for every token of a chunk, with the same roundings. A block owns one stream
+// and one residue c of the token index modulo DIL, and walks a run of the tokens c, c + DIL, ... in
+// order. The convolution's taps are DIL apart, so each thread keeps the K - 1 earlier normalized
+// values of its 8 channels in registers. A run first recomputes the K - 1 tokens before it, or reads
+// them from the history ring when they precede the chunk. Every row is read by one block, except
+// those. The last HISTORY tokens' normalized rows go to `tail`, at their ring slots: the ring cannot
+// be written here, because the chunk's first tokens read it.
+// The norm weights and the filter are read again for every token. Holding them in registers took 133
+// registers a thread instead of 95, and 6.85 ms instead of 5.15 ms at 16,384 tokens in the prototype.
+extern "C" __global__ void __launch_bounds__(input_prefill_ns::V)
+ple_prefill_apply(const bf16* state, const bf16* block, const bf16* injection, int injection_stride,
+    const bf16* key, const bf16* value, const float* query_norm, const float* key_norm, const float* conv_norm,
+    const bf16* filter, int start, const bf16* history, bf16* tail, bf16* out, int tokens) {
+  using namespace input_prefill_ns;
+  __shared__ float totals[4][WARPS];
+  const int s = blockIdx.x % S, residue = blockIdx.x / S % DIL, run = blockIdx.x / (S * DIL), runs = gridDim.x / (S * DIL);
+  const int d8 = threadIdx.x, v8 = s * V + d8, c = v8 * 8;
+  const long long mine = tokens > residue ? (tokens - residue + DIL - 1) / DIL : 0;
+  const int first = (int)(run * mine / runs), end = (int)((run + 1) * mine / runs);
+  if (first >= end) return;
+  uint4 h[K];  // h[k]: the normalized values K - 1 - k steps back
+#pragma unroll
+  for (int k = 0; k < K; ++k) h[k] = make_uint4(0, 0, 0, 0);
+  for (int i = first - (K - 1); i < end; ++i) {
+    const int t = residue + DIL * i;
+#pragma unroll
+    for (int k = 0; k + 1 < K; ++k) h[k] = h[k + 1];
+    if (i < 0) {  // before the chunk, and nothing before position 0
+      const int p = start + t;
+      h[K - 1] = p < 0 ? make_uint4(0, 0, 0, 0) : row8(history, p % HISTORY, WIDE, v8);
+      continue;
+    }
+    float q[8], key8[8], v[8], w[8];
+    unpack8(row8(state, t, WIDE, v8), q);
+    unpack8(row8(key, t, WIDE, v8), key8);
+    unpack8(row8(value, t, H, d8), v);
+    if (block) {
+      float b[8];
+      unpack8(row8(block, t, H, d8), b);
+      const float inject = 2.f / (1.f + expf(-__bfloat162float(injection[(size_t)t * injection_stride + s]) / S));
+#pragma unroll
+      for (int j = 0; j < 8; ++j) q[j] = bf(q[j] + inject * b[j]);
+    }
+    float qs = 0.f, ks = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { qs += q[j] * q[j]; ks += key8[j] * key8[j]; }
+    const float qr = rsqrtf(sum(qs, totals[0]) / H + EPS), kr = rsqrtf(sum(ks, totals[1]) / H + EPS);
+    float dot = 0.f, qn[8];
+    load8f(query_norm, c, w);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) qn[j] = bf(q[j] * qr * (1.f + w[j]));
+    load8f(key_norm, c, w);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) dot += bf(qn[j] * bf(key8[j] * kr * (1.f + w[j])));
+    const float score = bf(bf(sum(dot, totals[2])) * rsqrtf((float)H));
+    const float gate = bf(1.f / (1.f + expf(-(score == 0.f ? 0.f : copysignf(sqrtf(fmaxf(fabsf(score), 1e-6f)), score)))));
+    float vs = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { v[j] = bf(gate * v[j]); vs += v[j] * v[j]; }
+    const float vr = rsqrtf(sum(vs, totals[3]) / H + EPS);
+    load8f(conv_norm, c, w);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) w[j] = v[j] * vr * (1.f + w[j]);
+    h[K - 1] = pack8(w);
+    if (i < first) continue;
+    uint4 taps[K];  // 8 channels of K taps each
+#pragma unroll
+    for (int k = 0; k < K; ++k) taps[k] = reinterpret_cast<const uint4*>(filter + (size_t)c * K)[k];
+    float conv[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) conv[j] = 0.f;
+#pragma unroll
+    for (int n = 0; n < K; ++n) {  // the newest tap, then the oldest to the newest: decode's order
+      const int k = n == 0 ? K - 1 : n - 1;
+      float x[8];
+      unpack8(h[k], x);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) conv[j] += x[j] * __bfloat162float(reinterpret_cast<const bf16*>(taps)[j * K + k]);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float a = bf(conv[j]);
+      q[j] += bf(v[j] + bf(a / (1.f + expf(-a))));
+    }
+    reinterpret_cast<uint4*>(out + (size_t)t * WIDE)[v8] = pack8(q);
+    if (t >= tokens - HISTORY) reinterpret_cast<uint4*>(tail + (size_t)((start + t) % HISTORY) * WIDE)[v8] = h[K - 1];
+  }
+}
+
+// Moves the rows a chunk left in `tail` into the ring: one block column per row, newest first. A chunk
+// shorter than the ring leaves the older rows it did not reach.
+extern "C" __global__ void __launch_bounds__(256)
+ple_prefill_commit(const bf16* __restrict__ tail, int start, bf16* __restrict__ history, int tokens) {
+  using namespace input_prefill_ns;
+  const int v = blockIdx.x * 256 + threadIdx.x, back = blockIdx.y;
+  if (v >= WIDE / 8 || back >= min(tokens, HISTORY)) return;
+  const size_t slot = (start + tokens - 1 - back) % HISTORY;
+  reinterpret_cast<uint4*>(history + slot * WIDE)[v] = row8(tail, slot, WIDE, v);
+}
+"#;
+
+/// The input prefill kernels' source for `i`.
+pub fn input_prefill_source(i: &crate::plan::InputPrefillPlan, eps: f64) -> String {
+    gemm_source(&i.key, GemmOut::Bf16) + &gemm_source(&i.value, GemmOut::Bf16) + &fill(INPUT_PREFILL, &[
+        ("H", i.hidden.to_string()), ("S", i.streams.to_string()), ("EMB", i.embed.to_string()),
+        ("K", i.taps.to_string()), ("DIL", i.dilation.to_string()), ("EPS", format!("{:e}", eps as f32)),
+    ])
+}
+
+/// The input prefill kernels' manifest entries, in [`INPUT_PREFILL_KERNELS`] order. The GEMMs' grids
+/// are for the planned tokens; a shorter chunk launches fewer blocks.
+pub fn input_prefill_entries(i: &crate::plan::InputPrefillPlan) -> Vec<KernelEntry> {
+    let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
+        entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
+    };
+    let gemm = |t: &crate::plan::GemmTile| e(&format!("gemm_{}", t.linear), [t.m.div_ceil(t.bm) * t.n.div_ceil(t.bn), 1, 1], t.warps * 32, t.smem_bytes, &["A", "W", "C", "M"]);
+    vec![
+        e("embed_prefill", [i.row_blocks, 1, 1], i.hidden / 8, 0, EMBED_PREFILL_ARGS),
+        e("ple_prefill_gather", [i.row_blocks, 1, 1], i.embed / 8, 0, PLE_PREFILL_GATHER_ARGS),
+        gemm(&i.key),
+        gemm(&i.value),
+        e("ple_prefill_apply", [i.apply_blocks, 1, 1], i.hidden / 8, 0, PLE_PREFILL_APPLY_ARGS),
+        e("ple_prefill_commit", [(i.streams * i.hidden / 8).div_ceil(256), i.history(), 1], 256, 0, PLE_PREFILL_COMMIT_ARGS),
+    ]
 }
