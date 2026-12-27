@@ -41,7 +41,8 @@ A larger rotation or one untimed rotation did not fix the first error (measured,
 ## The 20 ms slow window (SHA-1353, SHA-1358)
 
 **Outcome: the source is not identified. It acts on the GPU's side, on copies into shared memory, and nothing tested turns it
-off without costing more than it saves.** Decode kernels do not lose time to it.
+off without costing more than it saves.** The two decode kernels measured, `gemv_qsa_in_proj` and `gemv_lm_head`, lose no more than
+noise; other decode kernels were not measured.
 
 Measured on spark-5, 2026-12-27, driver 580.178.04 (probes:SHA-1353-prefill-bench-noise):
 
@@ -95,10 +96,28 @@ Suspects tested by changing one thing and putting it back (`gemm_gdn_out_proj`, 
 So it is not `dcgm-exporter` or the desktop, which also drives no display. It is not a Linux interrupt either: no interrupt line has
 a 50-a-second part in step with it (`out/irq-gemm-2.txt`). Locking the clock is no fix: the launch takes 46% longer.
 
-The likeliest source is the GPU's own power or clock control (unverified). The evidence is the data dependence and the locked
-clock; but a locked clock also slows the copies, which alone might hide the window. Decision experiment: at full clock, add waits to
-the kernel until its copies run at the 1,500 MHz rate. If the swing stays near 10%, the lower clock or power is what matters; if it
-falls to about 3%, the copy rate is.
+**The lock does not help by spacing the copies out.** A locked clock also makes the copies less frequent, so waits were added to each
+step of `gemm_gdn_out_proj` at full clock until its usual launch took the locked launch's 1,135 µs. The output bytes stay the same
+(measured, two undisturbed runs, conditions in random order, `out/waits-summary.txt`):
+
+| condition, full clock except the last row | usual launch | swing, random operands | power | swing, zeros |
+|---|---|---|---|---|
+| as is | 803 µs | 8.6–10.2% | 65–66 W | 3.9–4.4% |
+| waits, threads spinning | 1,135–1,146 µs | 9.2–9.4% | 68–70 W | 4.4–4.7% |
+| waits filled with the kernel's own multiplies | 1,137–1,141 µs | 9.0–9.8% | 69–70 W | 4.5–4.6% |
+| waits, threads asleep | 1,137–1,139 µs | 8.7–9.1% | 66–67 W | 3.1–3.5% |
+| waits with no copy in flight, so a late copy cannot hide behind one | 1,135–1,138 µs | 11.2–11.3% | 66–68 W | 3.5–4.1% |
+| clock locked at 1,500 MHz (the earlier test) | 1,135 µs | 3.2% | 26 W | 0.6% (noise) |
+
+So what shrinks the swing is the lower clock itself, or the lower voltage and power that come with it (inference: they are what still
+differs between the last row and the others). The likeliest source is the GPU's own power or clock control (unverified). Two limits:
+
+- The waits did not lower the power, so this test does not separate clock from power.
+- They slow the average pace of the copies, not each copy, which still moves at full-clock speed.
+
+Decision experiment for clock against power (not run; the lock needs root on spark-5): lock the clock at several steps between 1,500 and
+2,400 MHz, and at each run random operands and zeros, with power recorded. Compare runs of about equal power at different clocks. If they
+swing alike, power is what matters; if the swing follows the clock at equal power, the clock or its voltage is.
 
 To compare two builds, interleave their launches and vary the gaps so neither locks to the period, as
 probes:SHA-1353-prefill-bench-noise/compare.cu does.
