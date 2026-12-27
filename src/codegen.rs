@@ -2019,6 +2019,15 @@ silu_mul(const bf16* __restrict__ gate_up, bf16* __restrict__ out) {
 }
 "#;
 
+/// The row width `silu_mul` was generated at in `src`, or `None` unless `src` has exactly one. A
+/// dense or MoE decode path generates it at the expert's width, and the MoE-layer prefill at the
+/// shared expert's, so the kernel's own source is the one place that says which.
+pub fn silu_mul_inter(src: &str) -> Option<u32> {
+    let mut at = src.split("namespace silu_ns { constexpr int INTER = ").skip(1);
+    let (one, None) = (at.next()?, at.next()) else { return None };
+    one.split(';').next()?.parse().ok()
+}
+
 const GEMM: &str = r#"
 namespace @NS@ {
 // C[M][N] = A[M][K] . W[N][K]^T in bf16 with f32 accumulation. N, K and the tile are compile-time;

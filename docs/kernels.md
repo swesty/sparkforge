@@ -180,7 +180,8 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
 - `attn_decode_split` + `attn_decode_combine` — GQA-aware flash-decoding. One CTA per (kv_head, split) serves
   all query heads in the group, so each K/V row is read once per split. Split count is chosen so
   `kv_heads × splits ≥ 2 × 48 SMs`.
-- `silu_mul` — fused SwiGLU on the fused gate/up output.
+- `silu_mul` — fused SwiGLU on the fused gate/up output. `verify` checks every row of the manifest's grid (one per
+  prefill token on Flash Next), each against its own largest value, then one row launched alone, which is what it times.
 - `residual_add` — in place, summed in f32.
 - `embed_gather`, `argmax_advance` — the step's token lookup and greedy choice on the GPU; `argmax_advance` also
   records the token and advances the device-side position, so one captured graph replays every step.

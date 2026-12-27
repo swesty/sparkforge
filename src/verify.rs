@@ -32,20 +32,7 @@ fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
-/// Worst per-element error; NaN or inf on the GPU side counts as infinite error.
-pub fn max_err(gpu: &[f32], r: &[f64]) -> f64 {
-    assert_eq!(gpu.len(), r.len());
-    let amax = r.iter().fold(0f64, |a, &b| a.max(b.abs())).max(1e-30);
-    gpu.iter()
-        .zip(r)
-        .map(|(&g, &r)| {
-            let d = (g as f64 - r).abs() / (r.abs() + 1e-2 * amax);
-            if d.is_finite() { d } else { f64::INFINITY }
-        })
-        .fold(0.0, f64::max)
-}
-
-pub use crate::estimate::{max_err_scaled, token_estimate_us, Row};
+pub use crate::estimate::{max_err, max_err_scaled, token_estimate_us, Row};
 
 pub struct Opts {
     pub bench: bool,
@@ -1122,31 +1109,40 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// `silu_mul` over every row of the manifest's grid (one per token at prefill, one per expert slot
+    /// in a composed layer), each row with its own input, at the width the kernel was generated for;
+    /// then the first row launched alone, which is the launch timed ([`token_estimate_us`] counts it per
+    /// expert).
     fn silu(&mut self) -> Result<()> {
         let Some((k, f)) = kernel(self.g, self.e, "silu_mul") else { return Ok(()) };
         let s = self.e.stream().clone();
-        let inter = self.p.model.moe.as_ref().map_or(self.p.model.intermediate, |e| e.expert_intermediate) as usize;
-        // One row: the manifest's grid has a block row per expert slot, or per token at prefill, which
-        // these one-row buffers don't hold.
-        let row = [k.grid[0], 1, 1];
-        let gu = self.rng.bf16(2 * inter);
+        let inter = self.g.files.iter().find(|(n, _)| *n == k.file).and_then(|(_, src)| crate::codegen::silu_mul_inter(src))
+            .with_context(|| format!("{} does not state one silu_mul width", k.file))? as usize;
+        let rows = k.grid[1] as usize;
+        // Rows past the first come from their own stream, so the inputs of every later check do not
+        // change with `--prefill-tokens`.
+        let mut gu = self.rng.bf16(2 * inter);
+        gu.extend(Rng((self.o.seed ^ 0x9e37_79b9_7f4a_7c15) | 1).bf16((rows - 1) * 2 * inter));
         let dg = s.memcpy_stod(&gu)?;
+        let mut dout = s.alloc_zeros::<u16>(rows * inter)?;
+        unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(k.grid, k.block, 0))? };
+        let (err, worst) = crate::reference::silu_mul_worst(&gu, &s.memcpy_dtov(&dout)?, inter)?;
+        // Its own zeroed output, so a one-row launch that writes nothing fails (codex-review fp:ecbc6a3392a3).
+        let one = [k.grid[0], 1, 1];
         let mut dout = s.alloc_zeros::<u16>(inter)?;
-        unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(row, k.block, 0))? };
-        let got = to_f32(&s.memcpy_dtov(&dout)?);
-        let r: Vec<f64> = (0..inter)
-            .map(|i| {
-                let (g, u) = (bf2f(gu[i]) as f64, bf2f(gu[inter + i]) as f64);
-                g / (1.0 + (-g).exp()) * u
-            })
-            .collect();
+        unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(one, k.block, 0))? };
+        let (alone, _) = crate::reference::silu_mul_worst(&gu[..2 * inter], &s.memcpy_dtov(&dout)?, inter)?;
         let us = if self.o.bench {
             Some(time_us(&s, 200, |_| {
-                unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(row, k.block, 0))? };
+                unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(one, k.block, 0))? };
                 Ok(())
             })?)
         } else { None };
-        self.push("silu_mul", format!("inter {inter}"), max_err(&got, &r), us, (inter * 6) as f64);
+        let of = match (rows, us.is_some()) {
+            (1, _) => String::new(),
+            (_, timed) => format!(", {rows} rows, worst in row {worst}; 1 row alone {alone:.1e}{}", if timed { ", timed" } else { "" }),
+        };
+        self.push("silu_mul", format!("inter {inter}{of}"), err.max(alone), us, (inter * 6) as f64);
         Ok(())
     }
 
