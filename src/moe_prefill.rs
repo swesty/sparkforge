@@ -719,16 +719,16 @@ pub fn shared_rotation(h: u64, si: u64, l2_bytes: u64) -> [usize; 3] {
 }
 
 /// The route files present in `dir` for a model of `layers` layers (`l<LL>.bin`, design.md D8 of
-/// SHA-759), in layer order. A layer whose path does not exist, or is not a file, is absent; any
-/// other error looking it up fails naming the path, so a lookup that fails cannot pass for an
-/// absent layer (codex-review fp:e5c8204401aa).
+/// SHA-759), in layer order. Only a layer whose path does not exist is absent: a path that exists
+/// but is not a regular file, or any other error looking it up, fails naming the path, so neither
+/// can pass for an absent layer (codex-review fp:e5c8204401aa, fp:2fe53df1e03d).
 pub fn route_files(dir: &std::path::Path, layers: u32) -> Result<Vec<(u32, std::path::PathBuf)>> {
     let mut files = vec![];
     for l in 0..layers {
         let p = dir.join(format!("l{l:02}.bin"));
         match std::fs::metadata(&p) {
             Ok(m) if m.is_file() => files.push((l, p)),
-            Ok(_) => {}
+            Ok(m) => bail!("route file {} exists but is not a regular file ({:?})", p.display(), m.file_type()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(anyhow::Error::new(e).context(format!("looking up route file {}", p.display()))),
         }

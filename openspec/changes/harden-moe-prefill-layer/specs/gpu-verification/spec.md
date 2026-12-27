@@ -61,7 +61,7 @@ With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: ro
 
 ### Requirement: The MoE prefill bench times the routes the table check read
 
-The bench SHALL time the routes the table check read, from that one read, and SHALL NOT read the route files again. Only a route file that does not exist SHALL count as an absent layer; any other failure to look one up SHALL fail the check, naming the file. A bench that times no layer SHALL fail rather than print sums.
+The bench SHALL time the routes the table check read, from that one read, and SHALL NOT read the route files again. Only a route file that does not exist SHALL count as an absent layer; a path that is not a regular file, or any other failure to look one up, SHALL fail the check, naming the file. A bench that times no layer SHALL fail rather than print sums.
 
 #### Scenario: Route files replaced after the table check
 - **WHEN** a route file is replaced with other valid routes after the replayed tables are checked
@@ -70,3 +70,7 @@ The bench SHALL time the routes the table check read, from that one read, and SH
 #### Scenario: Route file lookup fails
 - **WHEN** looking up one layer's route file fails with an error other than not found, while another layer's file is readable
 - **THEN** the check fails naming that file, instead of running on the readable layer alone
+
+#### Scenario: Route path that is not a regular file
+- **WHEN** one layer's route path is a named pipe or a directory, while another layer's file is readable
+- **THEN** the check fails naming that path

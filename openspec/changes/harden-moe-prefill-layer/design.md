@@ -1,6 +1,6 @@
 ## Context
 
-These are the follow-ups to SHA-777 tracked in SHA-1333: codex cycle 6 on PR #163 (fp:bf4562fcc5bc, fp:3134d3edbb6d, fp:16a90adc4436, fp:c1a8b5550875, fp:7a8c23bab7ea) and cycles 3 and 4 on PR #165 (fp:c4f8653326f5, fp:95ee29570c53). Cycle 1 on this change's PR #171 added fp:65087a3a3e52, fp:56f2c6c795f6, fp:16557e21750a and fp:1c0fbcce5392, and cycle 2 added fp:1d43ee683c60 and fp:e5c8204401aa.
+These are the follow-ups to SHA-777 tracked in SHA-1333: codex cycle 6 on PR #163 (fp:bf4562fcc5bc, fp:3134d3edbb6d, fp:16a90adc4436, fp:c1a8b5550875, fp:7a8c23bab7ea) and cycles 3 and 4 on PR #165 (fp:c4f8653326f5, fp:95ee29570c53). Cycle 1 on this change's PR #171 added fp:65087a3a3e52, fp:56f2c6c795f6, fp:16557e21750a and fp:1c0fbcce5392, cycle 2 added fp:1d43ee683c60 and fp:e5c8204401aa, and cycle 3 added fp:2fe53df1e03d and fp:bc25bad1b82d.
 
 ## Decisions
 
@@ -12,10 +12,10 @@ These are the follow-ups to SHA-777 tracked in SHA-1333: codex cycle 6 on PR #16
 
 **4. Zero scale means zero codes.** The quantizer writes scale byte 0 only for a block whose largest value is 0, and then every code is 0. `min_top_code` already gives 0 for byte 0; the stage now also requires the block's largest magnitude code to be 0 there.
 
-**5. One route read.** `read_route_dir` reads every present route file once, checking its experts per token, and `layer_suite` passes those routes to the table check and the bench. The bench takes routes, not paths, so a file removed or replaced after the read changes nothing it times. `route_files` counts a layer absent only when its path does not exist or is not a file; any other lookup error fails, naming the path, so a failed lookup cannot shrink the replayed layers. The 48 files are 53 MB, small enough to hold. `BenchSums::new` returns an error for zero layers, so no path prints a sum over nothing.
+**5. One route read.** `read_route_dir` reads every present route file once, checking its experts per token, and `layer_suite` passes those routes to the table check and the bench. The bench takes routes, not paths, so a file removed or replaced after the read changes nothing it times. `route_files` counts a layer absent only when its path does not exist. A path that exists but is not a regular file (a directory, a named pipe), or any other lookup error, fails naming the path, so neither can shrink the replayed layers. The 48 files are 53 MB, small enough to hold. `BenchSums::new` returns an error for zero layers, so no path prints a sum over nothing.
 
 **6. The accumulator scenario is limited to finite contributions.** Weight loading accepts shared weights up to 448 x 2^119, which can overflow f32 and make NaN from the layer's own arithmetic. The scenario now says what the overwrite guarantees: with finite contributions, the accumulator's previous contents do not reach the output. The closed-gate scenario likewise holds for a finite shared output, since sigmoid(-200) times NaN is NaN.
 
 ## Risks
 
-- Decision 3 rejects a selection the old check passed only when interval ends touch exactly. Real logits with nonzero bounds almost never touch, so the real-weight check should report the same tie counts. Rounding the ends to f32 narrows each interval by less than one f32 step, and the device's own logit always lies inside it, so a selection the device made is never refused.
+- Decision 3 rejects selections the old f64 comparison passed in two cases: interval ends that touch exactly, and intervals that overlap in f64 but share no f32 value (logits [1, 1 + 2^-23] with bounds 3 x 2^-25 overlap between 1 + 2^-25 and 1 + 3 x 2^-25, where no f32 lies). Both need ends within one f32 step of each other, so real logits with ordinary bounds rarely meet either, and the real-weight check should report the same tie counts. Rounding the ends to f32 narrows each interval by less than one f32 step, and the device's own logit always lies inside it, so a selection the device made is never refused.

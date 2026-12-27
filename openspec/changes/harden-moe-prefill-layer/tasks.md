@@ -33,3 +33,10 @@
 - [x] 5.2 `route_files` fails on a lookup error other than not found, naming the path (fp:e5c8204401aa).
 - [x] 5.3 Host: an upper and a lower end whose f64 sum rounds onto an f32 value, each against the exact bound; a self-referencing symlink beside a readable layer fails, a dangling one is absent.
 - [x] 5.4 `cargo test`, `openspec validate --strict` and the GB10 checks of 3.2 pass again.
+
+## 6. Review cycle 3 (PR #171)
+
+- [x] 6.1 `route_files` fails on a path that exists but is not a regular file, naming it (fp:2fe53df1e03d).
+- [x] 6.2 design.md's risk names both classes the f32 ends newly reject: touching ends, and f64 overlaps holding no f32 (fp:bc25bad1b82d).
+- [x] 6.3 Host: a named pipe and a directory beside a readable layer fail; an f64 overlap with no f32 in it is refused.
+- [x] 6.4 `cargo test`, `openspec validate --strict` and the GB10 checks of 3.2 pass again.

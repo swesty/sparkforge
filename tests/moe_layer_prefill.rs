@@ -473,6 +473,12 @@ fn interval_ends_are_compared_at_the_f32_logits_they_hold() {
     let e = format!("{:#}", ids_match_f64(&[0], &[1.0, 1.25], &[0.0, 0.25f64.next_down()]).unwrap_err());
     assert!(e.starts_with("expert 0 is selected over expert 1, which its bound cannot reach: "), "{e}");
     assert!(ids_match_f64(&[0], &[1.0, 1.25], &[0.0, 0.25]).unwrap());
+    // fp:bc25bad1b82d: [1, 1 + 2^-23] with bounds 3 x 2^-25 overlap in f64 (up to 1 + 3 x 2^-25
+    // against down from 1 + 2^-25), but no f32 lies in the overlap: expert 0 reaches only 1 and
+    // expert 1 only down to 1 + 2^-23, so expert 0 cannot win.
+    let b = 3.0 * 2f64.powi(-25);
+    let e = format!("{:#}", ids_match_f64(&[0], &[1.0, 1.0 + u], &[b, b]).unwrap_err());
+    assert!(e.starts_with("expert 0 is selected over expert 1, which its bound cannot reach: "), "{e}");
     // Ends beyond f32::MAX clamp to it: both experts can reach f32::MAX, a tie expert 0 wins.
     let big = f64::from(f32::MAX);
     assert!(ids_match_f64(&[0], &[big, big * 1.5], &[big, big]).unwrap());
@@ -508,7 +514,6 @@ fn route_files_lists_only_the_present_layers_in_order() {
     for l in [47, 0, 7] {
         std::fs::write(d.join(format!("l{l:02}.bin")), b"x").unwrap();
     }
-    std::fs::create_dir_all(d.join("l03.bin")).unwrap(); // a directory is not a route file
     let got: Vec<u32> = route_files(&d, 48).unwrap().into_iter().map(|(l, _)| l).collect();
     assert_eq!(got, [0, 7, 47]);
     assert_eq!(route_files(&d, 8).unwrap().len(), 2);
@@ -527,8 +532,20 @@ fn a_route_file_lookup_that_fails_is_not_an_absent_layer() {
     assert!(e.starts_with(&format!("looking up route file {}", d.join("l05.bin").display())), "{e}");
     let e = format!("{:#}", read_route_dir(&d, 48, 8, 2).unwrap_err());
     assert!(e.contains("l05.bin"), "{e}");
-    // A symlink to nothing is an absent layer, as a missing file is.
+    // fp:2fe53df1e03d: a path that exists but is not a regular file fails too: a named pipe, a
+    // directory.
     std::fs::remove_file(d.join("l05.bin")).unwrap();
+    let fifo = std::ffi::CString::new(d.join("l05.bin").into_os_string().into_encoded_bytes()).unwrap();
+    // SAFETY: a NUL-terminated path this test owns.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+    let e = format!("{:#}", read_route_dir(&d, 48, 8, 2).unwrap_err());
+    assert!(e.starts_with(&format!("route file {} exists but is not a regular file", d.join("l05.bin").display())), "{e}");
+    std::fs::remove_file(d.join("l05.bin")).unwrap();
+    std::fs::create_dir(d.join("l05.bin")).unwrap();
+    let e = format!("{:#}", route_files(&d, 48).unwrap_err());
+    assert!(e.contains("l05.bin exists but is not a regular file"), "{e}");
+    std::fs::remove_dir(d.join("l05.bin")).unwrap();
+    // A symlink to nothing is an absent layer, as a missing file is.
     std::os::unix::fs::symlink("nowhere.bin", d.join("l05.bin")).unwrap();
     assert_eq!(route_files(&d, 48).unwrap().len(), 1);
     std::fs::remove_dir_all(&d).unwrap();
