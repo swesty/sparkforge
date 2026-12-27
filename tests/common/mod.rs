@@ -306,9 +306,9 @@ impl Drop for List {
         let keep = keep_test_dirs();
         for s in self.0.get_mut().unwrap_or_else(|p| p.into_inner()).drain(..) {
             if keep {
-                eprintln!("{KEEP_TEST_DIRS}=1: kept {}", s.path.display());
+                note(format_args!("{KEEP_TEST_DIRS}=1: kept {}", s.path.display()));
             } else {
-                remove_scratch(&s);
+                remove_scratch(&s, || {});
             }
         }
     }
@@ -322,31 +322,25 @@ fn still_ours(p: &std::path::Path, id: (u64, u64, Option<std::time::SystemTime>)
 }
 
 /// Removes the scratch directory `s` and everything in it, never panicking (it runs in a
-/// destructor). It touches the path only while it is still the directory `s` created: a path that
-/// is gone is fine, and one that now holds something else is left alone. `remove_dir_all` removes a
-/// symlink inside it without following it. A directory inside it that a test made read-only is made
-/// writable again, without following symlinks, and the removal retried. (Between the check and the
-/// removal another process could still swap the path; nothing in these tests does.)
-fn remove_scratch(s: &Scratch) {
+/// destructor). It touches the path only while it is still the directory `s` created, and checks
+/// again before each step: a path that is gone is fine, and one that now holds something else is
+/// left alone. `remove_dir_all` removes a symlink inside it without following it. A directory
+/// inside it that a test made read-only is made writable again, without following symlinks, and
+/// the removal retried. `after_failed_try` runs after a failed first removal, for tests of the
+/// retry ([`Tracked`]). (Between a check and the step after it another thread could still swap
+/// the path; nothing in these tests does.)
+fn remove_scratch(s: &Scratch, after_failed_try: impl FnOnce()) {
     let d = &s.path;
-    match still_ours(d, s.id) {
-        Ok(true) => {}
-        Ok(false) => {
-            eprintln!("left {}: it is no longer the directory this test created", d.display());
-            return;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        Err(e) => {
-            eprintln!("could not check test directory {}: {e}", d.display());
-            return;
-        }
+    if !ours_now(s) {
+        return;
     }
     match std::fs::remove_dir_all(d) {
         Ok(()) => return,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(_) => {}
     }
-    // Only real directories: the root was checked above, and each entry's type comes from the
+    after_failed_try();
+    // Only real directories: the root is checked first, and each entry's type comes from the
     // directory listing, which does not follow symlinks.
     fn writable(d: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
@@ -357,11 +351,59 @@ fn remove_scratch(s: &Scratch) {
             }
         }
     }
-    if still_ours(d, s.id).unwrap_or(false) {
-        writable(d);
+    if !ours_now(s) {
+        return;
+    }
+    writable(d);
+    if !ours_now(s) {
+        return;
     }
     if let Err(e) = std::fs::remove_dir_all(d) {
-        eprintln!("could not remove test directory {}: {e}", d.display());
+        note(format_args!("could not remove test directory {}: {e}", d.display()));
+    }
+}
+
+/// [`still_ours`], saying why when the answer is no. A path that is gone is not ours, silently.
+fn ours_now(s: &Scratch) -> bool {
+    match still_ours(&s.path, s.id) {
+        Ok(true) => true,
+        Ok(false) => {
+            note(format_args!("left {}: it is no longer the directory this test created", s.path.display()));
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            note(format_args!("could not check test directory {}: {e}", s.path.display()));
+            false
+        }
+    }
+}
+
+/// Writes a cleanup message to stderr, ignoring a failed write: `eprintln!` would panic, and a
+/// panic in a thread-local destructor aborts the whole test binary.
+fn note(m: std::fmt::Arguments) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{m}");
+}
+
+/// For tests of the cleanup itself (`tests/scratch_dirs.rs`): a directory made the way
+/// [`dir_from`] makes one, but registered nowhere and removed only by [`Tracked::remove`].
+pub struct Tracked(Scratch);
+
+/// A [`Tracked`] directory at the first new path from `next`.
+pub fn tracked_dir(next: impl FnMut() -> PathBuf) -> Tracked {
+    Tracked(create(next))
+}
+
+impl Tracked {
+    pub fn path(&self) -> &std::path::Path {
+        &self.0.path
+    }
+
+    /// Removes the directory as the end of its test would, running `after_failed_try` if the
+    /// first removal fails.
+    pub fn remove(self, after_failed_try: impl FnOnce()) {
+        remove_scratch(&self.0, after_failed_try);
     }
 }
 

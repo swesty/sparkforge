@@ -200,3 +200,41 @@ fn a_symlink_that_replaced_a_scratch_directory_is_not_followed() {
     assert!(dirs[0].symlink_metadata().unwrap().file_type().is_symlink());
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_directory_that_replaced_a_scratch_directory_after_a_failed_removal_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = common::dir("scratch-retry-parent");
+    let t = common::tracked_dir(|| parent.join("d"));
+    let d = t.path().to_path_buf();
+    // A read-only subdirectory with a file in it makes the first removal fail.
+    std::fs::create_dir(d.join("sub")).unwrap();
+    std::fs::write(d.join("sub/f"), b"x").unwrap();
+    std::fs::set_permissions(d.join("sub"), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut replaced = false;
+    t.remove(|| {
+        std::fs::rename(&d, parent.join("moved")).unwrap();
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("keep"), b"x").unwrap();
+        replaced = true;
+    });
+    assert!(replaced, "the first removal did not fail, so the retry was not reached");
+    assert!(d.join("keep").exists(), "the retry removed a directory it did not create");
+}
+
+#[test]
+fn a_cleanup_message_to_a_failing_stderr_does_not_abort_the_tests() {
+    // The replacement test's cleanup writes a "left ..." message. Its stderr here is a pipe with
+    // no reader, so every write fails (Rust ignores SIGPIPE).
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "a_directory_that_replaced_a_scratch_directory_is_left_alone", "--nocapture", "--test-threads=1"])
+        .env_remove(common::KEEP_TEST_DIRS)
+        .stderr(writer)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("1 passed"), "{:?}\n{text}", out.status);
+}
