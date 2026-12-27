@@ -90,6 +90,8 @@ pub(crate) unsafe fn captured_nodes(stream: &CudaStream) -> Result<usize> {
 /// All arena traffic goes through one non-default stream.
 pub struct DecodeGraph<'a> {
     graph: CudaGraph,
+    /// Further programs captured over the same arena and weights ([`Self::capture_also`]).
+    others: Vec<CudaGraph>,
     stream: Arc<CudaStream>,
     device: DeviceMemory,
     memory: &'a DecodeMemory,
@@ -143,109 +145,56 @@ impl<'a> DecodeGraph<'a> {
             "decode weights do not match their plan"
         );
 
-        let mut weight_ptrs = BTreeMap::new();
-        for (plan, buffer) in weights.iter().zip(&device.weights.buffers) {
-            ensure!(
-                buffer.len() as u64 == plan.bytes,
-                "wrong device allocation size for {}",
-                plan.name
-            );
-            let (ptr, _) = buffer.device_ptr(&stream);
-            ensure!(
-                weight_ptrs.insert(plan.name.as_str(), ptr).is_none(),
-                "duplicate decode weight {}",
-                plan.name
-            );
-        }
-        let (base, _) = device.arena.device_ptr(&stream);
-        let resolve = |arg: Buffer| -> Result<CUdeviceptr> {
-            if arg == Buffer::Null {
-                return Ok(0);
-            }
-            if let Some(name) = arg.checkpoint_name() {
-                return weight_ptrs
-                    .get(name.as_str())
-                    .copied()
-                    .with_context(|| format!("missing allocated decode weight {name}"));
-            }
-            let range = memory.arena().range(arg)?;
-            base.checked_add(range.start)
-                .context("decode device pointer overflows")
-        };
-
-        // Resolve all potentially fallible metadata before starting stream capture.
-        let commands = bound
-            .launches
-            .iter()
-            .map(|launch| {
-                let kernel = launch.kernel;
-                ensure!(
-                    kernel.status == "generated" && kernel.args.len() == launch.args.len(),
-                    "{} has no complete launch binding",
-                    kernel.entry
-                );
-                let function = engine
-                    .func(&kernel.entry)
-                    .with_context(|| format!("missing CUDA function {}", kernel.entry))?;
-                let [x, y, z] = launch.grid;
-                Ok(Command {
-                    name: &kernel.entry,
-                    function,
-                    config: LaunchConfig {
-                        grid_dim: (x, y, z),
-                        block_dim: (kernel.block, 1, 1),
-                        shared_mem_bytes: kernel.dyn_smem,
-                    },
-                    pointers: launch
-                        .args
-                        .iter()
-                        .copied()
-                        .map(resolve)
-                        .collect::<Result<_>>()?,
-                    programmatic: pdl && launch.pdl,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        stream
-            .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
-            .context("begin Flash Next decode graph capture")?;
-        // The first launch has no predecessor in the graph to overlap.
-        let expected = commands.iter().skip(1).filter(|command| command.programmatic).count();
-        let launched = commands.iter().enumerate().try_for_each(|(i, command)| -> Result<()> {
-            if i > 0 && command.programmatic {
-                unsafe { programmatic_edge(&stream) }
-                    .with_context(|| format!("programmatic edge to {}", command.name))?;
-            }
-            let mut launch = stream.launch_builder(command.function);
-            // Raw pointer values avoid recording cudarc synchronization events inside the graph.
-            // The graph owns the allocations and its stream orders all accesses.
-            for pointer in &command.pointers {
-                launch.arg(pointer);
-            }
-            unsafe { launch.launch(command.config) }
-                .with_context(|| format!("capturing {}", command.name))?;
-            Ok(())
-        });
-        let counted = launched.and_then(|()| unsafe { programmatic_edges(&stream) });
-        let finished = stream
-            .end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
-        let programmatic = counted?;
-        ensure!(
-            programmatic == expected,
-            "decode graph recorded {programmatic} programmatic edges for {expected} programmatic launches"
-        );
-        let graph = finished
-            .context("end Flash Next decode graph capture")?
-            .context("Flash Next decode graph capture recorded no work")?;
+        let (graph, programmatic) = record(engine, &stream, bound, memory, &device, pdl)?;
         Ok(Self {
             graph,
+            others: vec![],
             stream,
             device,
             memory,
             failed: false,
             programmatic,
         })
+    }
+
+    /// Capture another program over this graph's arena and weights, replayed with
+    /// [`Self::replay_also`] by the index returned (0 for the first).
+    ///
+    /// # Safety
+    /// As [`Self::capture`]: `bound` must match the compiled source in `engine` and this graph's
+    /// memory plan, whose arena must already hold every buffer `bound` names.
+    pub unsafe fn capture_also(&mut self, engine: &'a Engine, bound: &BoundDecode<'_>, pdl: bool) -> Result<usize> {
+        ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
+        let (graph, _) = record(engine, &self.stream, bound, self.memory, &self.device, pdl)?;
+        self.others.push(graph);
+        Ok(self.others.len() - 1)
+    }
+
+    /// Enqueue the program [`Self::capture_also`] captured as `index`.
+    ///
+    /// # Safety
+    /// As [`Self::replay`].
+    pub unsafe fn replay_also(&mut self, index: usize) -> Result<()> {
+        ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
+        let graph = self.others.get(index).with_context(|| format!("no captured program {index}"))?;
+        let result = graph.launch();
+        self.failed = result.is_err();
+        result.context("replaying a Flash Next program")
+    }
+
+    /// The arena's device address, for tables of device pointers the host writes into it.
+    pub fn arena_address(&self) -> u64 {
+        let (base, _) = self.device.arena.device_ptr(&self.stream);
+        base
+    }
+
+    /// Zero the whole arena (the state a fresh allocation starts from), ordered before the next
+    /// replay on the same stream.
+    pub fn zero_arena(&mut self) -> Result<()> {
+        ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
+        let result = self.stream.memset_zeros(&mut self.device.arena);
+        self.failed = result.is_err();
+        result.context("zeroing the decode arena")
     }
 
     /// Launches captured behind a programmatic edge.
@@ -317,6 +266,117 @@ impl<'a> DecodeGraph<'a> {
         self.failed = result.is_err();
         result.context("reading Flash Next decode graph buffer")
     }
+}
+
+/// Capture `bound` over `device` on `stream` without executing it: the graph and its count of
+/// programmatic edges. See [`DecodeGraph::capture`] for the contract.
+unsafe fn record(
+    engine: &Engine,
+    stream: &Arc<CudaStream>,
+    bound: &BoundDecode<'_>,
+    memory: &DecodeMemory,
+    device: &DeviceMemory,
+    pdl: bool,
+) -> Result<(CudaGraph, usize)> {
+    bound.require_complete()?;
+    ensure!(!bound.launches.is_empty(), "decode graph has no launches");
+    let weights = &memory.weights().buffers;
+    let mut weight_ptrs = BTreeMap::new();
+    for (plan, buffer) in weights.iter().zip(&device.weights.buffers) {
+        ensure!(
+            buffer.len() as u64 == plan.bytes,
+            "wrong device allocation size for {}",
+            plan.name
+        );
+        let (ptr, _) = buffer.device_ptr(stream);
+        ensure!(
+            weight_ptrs.insert(plan.name.as_str(), ptr).is_none(),
+            "duplicate decode weight {}",
+            plan.name
+        );
+    }
+    let (base, _) = device.arena.device_ptr(stream);
+    let resolve = |arg: Buffer| -> Result<CUdeviceptr> {
+        if arg == Buffer::Null {
+            return Ok(0);
+        }
+        if let Some(name) = arg.checkpoint_name() {
+            return weight_ptrs
+                .get(name.as_str())
+                .copied()
+                .with_context(|| format!("missing allocated decode weight {name}"));
+        }
+        let range = memory.arena().range(arg)?;
+        base.checked_add(range.start)
+            .context("decode device pointer overflows")
+    };
+
+    // Resolve all potentially fallible metadata before starting stream capture.
+    let commands = bound
+        .launches
+        .iter()
+        .map(|launch| {
+            let kernel = launch.kernel;
+            ensure!(
+                kernel.status == "generated" && kernel.args.len() == launch.args.len(),
+                "{} has no complete launch binding",
+                kernel.entry
+            );
+            let function = engine
+                .func(&kernel.entry)
+                .with_context(|| format!("missing CUDA function {}", kernel.entry))?;
+            let [x, y, z] = launch.grid;
+            Ok(Command {
+                name: &kernel.entry,
+                function,
+                config: LaunchConfig {
+                    grid_dim: (x, y, z),
+                    block_dim: (kernel.block, 1, 1),
+                    shared_mem_bytes: kernel.dyn_smem,
+                },
+                pointers: launch
+                    .args
+                    .iter()
+                    .copied()
+                    .map(resolve)
+                    .collect::<Result<_>>()?,
+                programmatic: pdl && launch.pdl,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    stream
+        .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+        .context("begin Flash Next decode graph capture")?;
+    // The first launch has no predecessor in the graph to overlap.
+    let expected = commands.iter().skip(1).filter(|command| command.programmatic).count();
+    let launched = commands.iter().enumerate().try_for_each(|(i, command)| -> Result<()> {
+        if i > 0 && command.programmatic {
+            unsafe { programmatic_edge(stream) }
+                .with_context(|| format!("programmatic edge to {}", command.name))?;
+        }
+        let mut launch = stream.launch_builder(command.function);
+        // Raw pointer values avoid recording cudarc synchronization events inside the graph.
+        // The graph owns the allocations and its stream orders all accesses.
+        for pointer in &command.pointers {
+            launch.arg(pointer);
+        }
+        unsafe { launch.launch(command.config) }
+            .with_context(|| format!("capturing {}", command.name))?;
+        Ok(())
+    });
+    let counted = launched.and_then(|()| unsafe { programmatic_edges(stream) });
+    let finished = stream
+        .end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+    let programmatic = counted?;
+    ensure!(
+        programmatic == expected,
+        "decode graph recorded {programmatic} programmatic edges for {expected} programmatic launches"
+    );
+    let graph = finished
+        .context("end Flash Next decode graph capture")?
+        .context("Flash Next decode graph capture recorded no work")?;
+    Ok((graph, programmatic))
 }
 
 impl Drop for DecodeGraph<'_> {

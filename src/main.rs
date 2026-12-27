@@ -207,6 +207,12 @@ enum Cmd {
         /// it loads the whole model
         #[arg(long, value_delimiter = ',', requires = "checkpoint")]
         mtp_prompt: Vec<u32>,
+        /// Prompt token ids (comma-separated) for the verify pass check on the checkpoint's weights
+        /// (needs `--checkpoint` and `--mtp`): plain steps over the prompt as the reference, then
+        /// for every accepted count a verify pass at a position near its end, `state_select` and
+        /// plain steps after it, all compared bit for bit
+        #[arg(long, value_delimiter = ',', requires = "checkpoint")]
+        verify_prompt: Vec<u32>,
     },
     /// Text generation on a Spark. Dense BF16 uses batched prefill and supports reference
     /// checks. Flash Next NVFP4 uses one CUDA graph replay per prompt and decode token.
@@ -1154,7 +1160,7 @@ fn main() -> Result<()> {
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes, mtp_prompt } => {
+        Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes, mtp_prompt, verify_prompt } => {
             use sparkforge::verify;
             // Before the run, so a report path naming an input fails at once (codex-review fp:9a0be9d4c215).
             let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).chain(moe_routes.as_deref()).collect();
@@ -1183,6 +1189,11 @@ fn main() -> Result<()> {
                 let dir = c.checkpoint.as_deref().ok_or_else(|| anyhow::anyhow!("--mtp-prompt needs --checkpoint"))?;
                 let (_, ck) = open_checkpoint(dir)?;
                 rows.extend(anyhow::Context::context(verify::mtp_layer(&p, &g, &e, &ck, &mtp_prompt), "the MTP layer on real weights")?);
+            }
+            if !verify_prompt.is_empty() {
+                let dir = c.checkpoint.as_deref().ok_or_else(|| anyhow::anyhow!("--verify-prompt needs --checkpoint"))?;
+                let (_, ck) = open_checkpoint(dir)?;
+                rows.extend(anyhow::Context::context(verify::verify_pass(&p, &g, &e, &ck, &verify_prompt), "the verify pass on real weights")?);
             }
             // A stand-in row, or one whose behaviour for the model is unknown, says so in place of yes/NO, and NO
             // beside it when it failed.

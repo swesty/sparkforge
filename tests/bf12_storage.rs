@@ -43,13 +43,15 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 /// Next's were updated by `add-nvfp4-prefill-gemm` (SHA-759), whose grouped prefill plan joins the
 /// plan and its generated kernels the source, by `add-moe-prefill-layer` (SHA-777), whose
 /// MoE-layer prefill plan and kernels join them the same way, by SHA-1323, which changes the
-/// grouped prefill GEMMs, and by `add-mxfp8-prefill-gemm` (SHA-776), whose MXFP8 GEMM tiles and
-/// kernels join both.
+/// grouped prefill GEMMs, by `add-mxfp8-prefill-gemm` (SHA-776), whose MXFP8 GEMM tiles and
+/// kernels join both, and by `add-mtp-speculative-decoding` (SHA-775), whose QSA indexer ring takes
+/// a slot count of its own (`RING`, R in plain decode) and sums a group by position: the source
+/// only, the same sum in the same order, and the plan unchanged.
 #[test]
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "84b6af696950c97c", "2186f1e9a65f45c0"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "460b3cb6d7ad8f58", "2186f1e9a65f45c0"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();

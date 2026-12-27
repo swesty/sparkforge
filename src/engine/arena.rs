@@ -58,16 +58,30 @@ impl Arena {
     /// Resolve step-local buffers, persistent layer state, and aliases into producer outputs.
     /// Weights are resolved through the load plan.
     pub fn range(&self, buffer: Buffer) -> Result<Range<u64>> {
-        if let Buffer::View(stage, name, offset) = buffer {
-            let base = self.range(Buffer::Output(stage, name))?;
+        let view = match buffer {
+            Buffer::View(stage, name, offset) => Some((Buffer::Output(stage, name), offset)),
+            Buffer::RowView(stage, name, rows, offset) => Some((Buffer::Wide(stage, name, rows), offset)),
+            Buffer::LayerView(layer, name, offset) => Some((Buffer::Layer(layer, name), offset)),
+            _ => None,
+        };
+        if let Some((whole, offset)) = view {
+            let base = self.range(whole)?;
             ensure!(
                 offset < base.end - base.start,
                 "view {buffer:?} is outside its buffer"
             );
             let start = base.start + offset;
+            // A verify row's injection logits sit at the mixer's down stride (324 values), and the
+            // one kernel that takes them per row (`ple_conv_norm_apply`) reads them as scalars; a
+            // draft token is one i32 of the drafts the accept kernels read whole.
+            let align = match buffer {
+                Buffer::RowView(_, "down", ..) => 2,
+                Buffer::RowView(_, "drafts", ..) => 4,
+                _ => 16,
+            };
             ensure!(
-                start.is_multiple_of(16),
-                "view {buffer:?} is not 16-byte aligned"
+                start.is_multiple_of(align),
+                "view {buffer:?} is not {align}-byte aligned"
             );
             return Ok(start..base.end);
         }
@@ -121,6 +135,8 @@ impl DecodeProgram<'_> {
                 // per-row inputs).
                 let whole = match arg {
                     Buffer::View(stage, name, _) => Output(stage, name),
+                    Buffer::RowView(stage, name, rows, _) => Buffer::Wide(stage, name, rows),
+                    Buffer::LayerView(layer, name, _) => Layer(layer, name),
                     arg => arg,
                 };
                 if let Some(bytes) = self.arena_bytes_for(launch, whole, cap, state_slots)? {
@@ -146,7 +162,7 @@ impl DecodeProgram<'_> {
         }
         for launch in &bound.launches {
             for &arg in &launch.args {
-                if matches!(arg, Buffer::View(..)) {
+                if matches!(arg, Buffer::View(..) | Buffer::RowView(..) | Buffer::LayerView(..)) {
                     arena
                         .range(arg)
                         .with_context(|| format!("resolving {} argument", launch.kernel.entry))?;
@@ -167,6 +183,9 @@ impl DecodeProgram<'_> {
         if let Some(bytes) = self.mtp_arena_bytes(launch, arg)? {
             return Ok(Some(bytes));
         }
+        if let Some(bytes) = self.verify_arena_bytes(launch, arg, cap, slots)? {
+            return Ok(Some(bytes));
+        }
         let p = self.plan;
         let m = &p.model;
         let h = m.hybrid.as_ref().expect("checked hybrid model");
@@ -184,7 +203,7 @@ impl DecodeProgram<'_> {
         };
         let size = match arg {
             Header("temperature" | "seed" | "sample_start") => 8,
-            Weight(..) | ModelWeight(..) | Packed(..) | Null | View(..) | Header(..) => {
+            Weight(..) | ModelWeight(..) | Packed(..) | Null | View(..) | Header(..) | Buffer::RowView(..) | Buffer::LayerView(..) => {
                 return Ok(None)
             }
             Layer(_, "ple_conv") => {
@@ -192,8 +211,12 @@ impl DecodeProgram<'_> {
             }
             Layer(_, "gdn_conv") => u128::from(h.gdn.conv_state_bytes()) * u(slots),
             Layer(_, "gdn_state") => u128::from(h.gdn.state_bytes()) * u(slots),
+            // One saved ring per verify row past the committed slot (design D3).
+            Layer(_, "ple_history_blocks") => {
+                u128::from(crate::codegen::ple_history_bytes(p).context("a hybrid plan")?) * u(slots.saturating_sub(1).max(1))
+            }
             Layer(_, "qsa_k" | "qsa_v") => cap * u(m.kv_dim()),
-            Layer(_, "qsa_raw_ring") => u(indexer()?.compress_ratio) * u(indexer()?.head_dim) * 2,
+            Layer(_, "qsa_raw_ring") => u(crate::codegen::qsa_ring_slots(p, indexer()?)) * u(indexer()?.head_dim) * 2,
             Layer(_, "qsa_compressed_keys") => {
                 (cap / u(indexer()?.compress_ratio)).max(1) * u(indexer()?.head_dim) * 2
             }

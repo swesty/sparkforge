@@ -617,8 +617,8 @@ extern "C" __global__ void publish(const unsigned *pos, const unsigned char *wei
     let out = Arg::Output(Stage::Head, "logits");
     let bound = BoundDecode {
         launches: vec![
-            Launch { stage, kernel: &generated.kernels[0], args: vec![pos], pdl: false },
-            Launch { stage: Stage::Head, kernel: &generated.kernels[1], args: vec![pos, weight, out], pdl: true },
+            Launch { stage, kernel: &generated.kernels[0], args: vec![pos], grid: [1, 1, 1], pdl: false },
+            Launch { stage: Stage::Head, kernel: &generated.kernels[1], args: vec![pos, weight, out], grid: [1, 1, 1], pdl: true },
         ],
         ..Default::default()
     };
@@ -650,28 +650,10 @@ extern "C" __global__ void publish(const unsigned *pos, const unsigned char *wei
     }
 }
 
-/// The tiny hybrid config at the shapes the fused decode program takes (hidden 256: four streams
-/// of 256 for the HyperConnection down kernel, a 256-wide head).
-fn decodable_tiny_config() -> serde_json::Value {
-    use serde_json::json;
-    let mut config = common::tiny_config();
-    let text = config["text_config"].as_object_mut().unwrap();
-    for (name, value) in [
-        ("hidden_size", 256), ("head_dim", 128), ("moe_intermediate_size", 64),
-        ("shared_expert_intermediate_size", 64), ("linear_key_head_dim", 128),
-        ("linear_value_head_dim", 128), ("indexer_head_dim", 128),
-        ("hc_lowrank", 16), ("eos_token_id", 0),
-    ] {
-        text.insert(name.into(), json!(value));
-    }
-    text.get_mut("rope_parameters").unwrap()["mrope_section"] = json!([8, 4, 4]);
-    config
-}
-
 #[test]
 fn decode_memory_counts_a_prompt_chunk_and_refuses_one_with_missing_kernels() {
     use sparkforge::engine::{memory::{gather_bytes, DecodeMemory}, prefill::ChunkPlan, program::DecodeProgram};
-    let mut config = decodable_tiny_config();
+    let mut config = common::decodable_tiny_config();
     // The grouped prefill GEMMs need expert widths of whole 128s.
     for width in ["moe_intermediate_size", "shared_expert_intermediate_size"] {
         config["text_config"][width] = serde_json::json!(128);
@@ -716,7 +698,7 @@ fn flash_next_generate_replays_complete_graph_on_gb10() {
         return;
     }
 
-    let config = decodable_tiny_config();
+    let config = common::decodable_tiny_config();
     let spec = ModelSpec::from_json(&config.to_string(), None).unwrap();
     let ts = common::hybrid_tensors(&spec, "layers.1.ple", common::TINY_TABLE_ROWS);
     let dir = common::write_hybrid("generate", &config, &ts, &common::TINY_VOCAB_SIZES);
@@ -1187,7 +1169,7 @@ fn under_auto_a_kept_head_loads_as_stored_beside_packed_mixers() {
     use sparkforge::plan::Bf16Storage;
     // Hidden 256: the head (K = 256) has no by-lane layout, so `auto` keeps it; the residual of
     // 1,024 gets the 12-bit down kernel. The mixer matrices are trained-like so they pack.
-    let config = decodable_tiny_config();
+    let config = common::decodable_tiny_config();
     let s = ModelSpec::from_json(&config.to_string(), None).unwrap();
     let ts = common::hybrid_tensors(&s, "layers.1.ple", common::TINY_TABLE_ROWS);
     let d = common::write_hybrid("load-plan-auto", &config, &ts, &common::TINY_VOCAB_SIZES);

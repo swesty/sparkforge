@@ -566,7 +566,7 @@ v_nonfinite(const bf16* __restrict__ v, long long n, unsigned* __restrict__ flag
 
 const QSA_INDEXER: &str = r#"
 namespace qsa_idx_ns {
-constexpr int D = @D@, H = @H@, R = @R@, ROT = @ROT@, GROUP_BUDGET = @GB@, WIDTH = @WIDTH@;
+constexpr int D = @D@, H = @H@, R = @R@, RING = @RING@, ROT = @ROT@, GROUP_BUDGET = @GB@, WIDTH = @WIDTH@;
 constexpr int MAX_GROUPS = @MAXG@, CTAS = @CTAS@, THREADS = @THREADS@, WARPS = THREADS / 32;
 // Keys of the selection live in shared memory, CAND of them: SAMPLES sorted samples used to find a
 // threshold, then up to CAND - SAMPLES candidates at or above it.
@@ -574,7 +574,7 @@ constexpr int CAND = 4096, SAMPLES = 256, CAND_MAX = CAND - SAMPLES;
 constexpr float EPS = @EPS@f, SCALE = @SCALE@f;  // SCALE = 1 / sqrt(D) in f32
 // inv_freq[i] = 1 / theta^(2i/ROT), computed on the host in f32 exactly as HF transformers does.
 __constant__ float INV_FREQ[ROT / 2] = {@INV_FREQ@};
-static_assert(D == 128 && ROT % 2 == 0 && ROT <= D && GROUP_BUDGET >= 1 && 2 * GROUP_BUDGET <= CAND_MAX && THREADS % 32 == 0, "qsa indexer shape");
+static_assert(D == 128 && RING >= R && ROT % 2 == 0 && ROT <= D && GROUP_BUDGET >= 1 && 2 * GROUP_BUDGET <= CAND_MAX && THREADS % 32 == 0, "qsa indexer shape");
 
 // Gemma RMSNorm of one D-vector held one element per thread (blockDim.x == D): x * rsqrt(mean(x^2)
 // + EPS) * (1 + w), rounded to bf16 (the reference stores the normalized value before RoPE).
@@ -652,10 +652,12 @@ __device__ __forceinline__ int pow2_at_least(int n) {
 // QSA indexer, decode step at position *pos_p (one block of D threads). The index projection row
 // idx_qk holds H query heads then one raw key, each D wide. Every query head is Gemma-RMSNormed with
 // the shared weight q_w and rotated at the position (q_out, [H][D]). The raw key goes into slot
-// pos % R of the ring [R][D]; when the position completes a group of R, the group's representative
+// pos % RING of the ring [RING][D]; when the position completes a group of R, the group's representative
 // (the mean of the R raw keys, an f32 sum in position order then a divide by R, both IEEE-rounded
 // with subnormals kept, rounded to bf16, Gemma-RMSNormed with k_w, rotated at the group's first
-// position) is written to comp[pos / R]. Positions must arrive in order, one per step.
+// position) is written to comp[pos / R]. Positions must arrive in order, one per step. RING is R in
+// plain decode; a speculative verify pass of M rows needs R + M - 1, so that the raw keys of rows a
+// round rejects never land on the slots of the open group's committed positions (design D3).
 extern "C" __global__ void __launch_bounds__(qsa_idx_ns::D)
 qsa_index_prep(const bf16* __restrict__ idx_qk, const bf16* __restrict__ q_w, const bf16* __restrict__ k_w,
                bf16* __restrict__ raw_ring, bf16* __restrict__ comp, const int* __restrict__ pos_p, bf16* __restrict__ q_out) {
@@ -670,16 +672,16 @@ qsa_index_prep(const bf16* __restrict__ idx_qk, const bf16* __restrict__ q_w, co
     const float xn = gemma_norm(__bfloat162float(idx_qk[h * D + t]), qw, red);
     q_out[h * D + t] = __float2bfloat16(rope_neox(xn, sc, xs));
   }
-  raw_ring[(pos % R) * D + t] = idx_qk[H * D + t];
+  raw_ring[(pos % RING) * D + t] = idx_qk[H * D + t];
   // The same for the whole block, so its barriers are uniform.
   if ((pos + 1) % R == 0) {
-    // Slots 0..R-1 hold positions pos - R + 1 .. pos in order; this thread wrote its own element of
-    // the last one above. The mean is defined exactly (the CPU reference forms it the same way): an
-    // f32 sum in slot order with every add rounded to nearest and subnormals kept, then an
-    // IEEE-rounded divide by R. --use_fast_math would flush subnormals and approximate the divide.
+    // Positions pos - R + 1 .. pos, each at its slot; this thread wrote its own element of the last
+    // one above. The mean is defined exactly (the CPU reference forms it the same way): an f32 sum
+    // in position order with every add rounded to nearest and subnormals kept, then an IEEE-rounded
+    // divide by R. --use_fast_math would flush subnormals and approximate the divide.
     float sum = 0.f;
-    for (int sl = 0; sl < R; ++sl) {
-      const float v = __bfloat162float(raw_ring[sl * D + t]);
+    for (int q = pos - R + 1; q <= pos; ++q) {
+      const float v = __bfloat162float(raw_ring[(q % RING) * D + t]);
       asm("add.rn.f32 %0, %0, %1;" : "+f"(sum) : "f"(v));
     }
     float mean;
@@ -2155,6 +2157,28 @@ ple_ngram_rows(const int* __restrict__ history, const unsigned* __restrict__ pos
 }
 "#;
 
+/// Arguments of `ple_history_save`: a PLE layer's history ring, then the block it is saved into.
+pub const PLE_HISTORY_SAVE_ARGS: [&str; 2] = ["history", "block"];
+
+/// Bytes of a PLE layer's conv history ring: (kernel - 1) x dilation rows of every stream.
+pub fn ple_history_bytes(p: &Plan) -> Option<u64> {
+    let h = p.model.hybrid.as_ref()?;
+    Some(u64::from(h.ple.conv_kernel - 1) * u64::from(h.ple.ngram_size) * u64::from(h.hc.streams) * u64::from(p.model.hidden) * 2)
+}
+
+const PLE_HISTORY_SAVE: &str = r#"
+// The verify pass's PLE save (design D3): after verify row i's `ple_conv_norm_apply`, the layer's
+// whole history ring (BYTES, a multiple of 16) copied into block i, which `state_select` copies back
+// into the ring when the round keeps i drafts. One 16-byte chunk per thread.
+extern "C" __global__ void __launch_bounds__(256)
+ple_history_save(const uint4* __restrict__ history, uint4* __restrict__ block) {
+  pdl_entry();
+  constexpr size_t N = @BYTES@ / 16;
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < N) block[i] = history[i];
+}
+"#;
+
 /// Bytes between two rows' positions written by `verify_row_positions`: one 16-byte slot each.
 pub const ROW_POSITION_BYTES: u64 = 16;
 /// Arguments of the verify pass's per-row header and result kernels, in launch order.
@@ -2526,6 +2550,13 @@ fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
             _ => ("planned", vec![]),
         };
         kernels.push(KernelEntry { entry: "ple_ngram_rows".into(), file: "model.cu".into(), grid: [1, 1, 1], block: ple.heads() * 8, dyn_smem: 0, status, args });
+        let bytes = ple_history_bytes(p).expect("a hybrid plan");
+        let fits = bytes % 16 == 0;
+        if fits {
+            *src += &fill(PLE_HISTORY_SAVE, &[("BYTES", bytes.to_string())]);
+        }
+        kernels.push(KernelEntry { entry: "ple_history_save".into(), file: "model.cu".into(), grid: [u32::try_from((bytes / 16).div_ceil(256)).unwrap_or(u32::MAX), 1, 1],
+            block: 256, dyn_smem: 0, status: if fits { "generated" } else { "planned" }, args: if fits { PLE_HISTORY_SAVE_ARGS.to_vec() } else { vec![] } });
     }
     for g in mt.gemv.iter().filter(|g| MTP_STANDALONE_GEMVS.contains(&g.linear.as_str())) {
         let entry = format!("gemv_{}", g.linear);
@@ -5735,10 +5766,19 @@ fn mtp_moe_mixed_kernels(mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
 /// the NVFP4 GEMV's 4 independent 16-byte weight loads in flight per lane.
 pub const MOE_MIXED_GU_UNROLL: u32 = 2;
 
+/// Slots of a QSA layer's raw indexer-key ring: the compress ratio, plus one per row past the first
+/// of the widest planned verify pass (the target's GEMV widths), whose rejected rows must not
+/// overwrite the raw keys of the open group's committed positions (design D3). Plain decode (no
+/// width planned) keeps R slots.
+pub fn qsa_ring_slots(p: &Plan, qi: &crate::plan::QsaIndexerPlan) -> u32 {
+    let rows = p.gemv_widths.iter().map(|g| g.rows).max().unwrap_or(1);
+    qi.compress_ratio + rows.saturating_sub(1)
+}
+
 /// The QSA indexer kernels for `qi`, with the model's RMSNorm epsilon and RoPE frequencies.
 fn qsa_indexer_source(p: &Plan, qi: &crate::plan::QsaIndexerPlan) -> String {
     let inv = crate::qsa::inv_freq(p.model.rope_theta, qi.rotary_dim);
-    fill(QSA_INDEXER, &[("D", qi.head_dim.to_string()), ("H", qi.heads.to_string()), ("R", qi.compress_ratio.to_string()), ("ROT", qi.rotary_dim.to_string()),
+    fill(QSA_INDEXER, &[("D", qi.head_dim.to_string()), ("H", qi.heads.to_string()), ("R", qi.compress_ratio.to_string()), ("RING", qsa_ring_slots(p, qi).to_string()), ("ROT", qi.rotary_dim.to_string()),
         ("GB", qi.group_budget.to_string()), ("WIDTH", qi.width.to_string()), ("MAXG", qi.max_groups.to_string()), ("CTAS", qi.score_ctas.to_string()),
         ("THREADS", qi.threads.to_string()), ("EPS", format!("{:e}", p.model.rms_eps as f32)), ("SCALE", format!("{:e}", 1.0f32 / (qi.head_dim as f32).sqrt())),
         ("INV_FREQ", inv.iter().map(|v| format!("{v:e}f")).collect::<Vec<_>>().join(", "))])

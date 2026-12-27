@@ -29,6 +29,7 @@ mod mtp_input;
 mod mtp_layer;
 mod ple_rows;
 mod state_select;
+mod verify_pass;
 mod verify_rows;
 
 /// Layers of random weights the decode-step check runs.
@@ -40,6 +41,7 @@ fn gcd(a: usize, b: usize) -> usize {
 
 pub use crate::estimate::{max_err, max_err_scaled, token_estimate_us, Row};
 pub use mtp_layer::mtp_layer;
+pub use verify_pass::verify_pass;
 
 pub struct Opts {
     pub bench: bool,
@@ -2325,7 +2327,7 @@ impl Ctx<'_> {
         let to_f64 = |v: &[u16]| v.iter().map(|&x| bf2f(x) as f64).collect::<Vec<_>>();
         let (qw, kw) = (self.rng.bf16(d), self.rng.bf16(d));
         let (dqw, dkw) = (s.memcpy_stod(&qw)?, s.memcpy_stod(&kw)?);
-        let mut ring = s.alloc_zeros::<u16>(r * d)?;
+        let mut ring = s.alloc_zeros::<u16>(crate::codegen::qsa_ring_slots(self.p, &qi) as usize * d)?;
         let mut comp = s.alloc_zeros::<u16>(max_groups * d)?;
         let mut q_out = s.alloc_zeros::<u16>(h * d)?;
         let mut dpos = s.alloc_zeros::<i32>(1)?;
@@ -5354,6 +5356,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.verify_rows().context("verify pass header and per-row results")?;
     c.accept().context("speculative round acceptance")?;
     c.state_select().context("speculative round rollback")?;
+    c.ple_history_save().context("verify pass PLE save")?;
     c.gemvs().context("gemv")?;
     c.width_gemvs().context("gemv width variants")?;
     c.mtp_input().context("MTP input fusion")?;

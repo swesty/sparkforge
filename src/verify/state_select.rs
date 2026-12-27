@@ -1,10 +1,11 @@
 //! The round's rollback copy (OpenSpec change `add-mtp-speculative-decoding`, task 3.5; design D3):
 //! `state_select` bit for bit, for every j in 0..k and for out-of-range j, over a table of copies
 //! shaped like the engine's (a GDN state slot, a conv block, a PLE history block, and sizes that
-//! leave a tail after the unrolled loop), with every byte outside the destinations unchanged.
+//! leave a tail after the unrolled loop), with every byte outside the destinations unchanged; and
+//! the verify pass's PLE save (task 4.2), `ple_history_save`, into each of k + 1 history blocks.
 use super::{cfg, kernel, Ctx};
 use crate::codegen::STATE_SELECT_COPY_BYTES;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use cudarc::driver::{DevicePtr, PushKernelArg};
 
 impl Ctx<'_> {
@@ -57,6 +58,40 @@ impl Ctx<'_> {
         let err = if failures.is_empty() { 0.0 } else { f64::INFINITY };
         self.push("state_select", format!("k {drafts}, j in {js:?}, {} copies of 16 B to 3 MiB with tails and padding: {}", shapes.len(),
             if failures.is_empty() { "bit for bit, nothing else written".to_string() } else { failures.join("; ") }), err, None, 0.0);
+        Ok(())
+    }
+
+    /// `ple_history_save` copies the whole ring into block i, bit for bit, for every verify row i,
+    /// and writes nothing else: the blocks around it and the ring keep their bytes.
+    pub(super) fn ple_history_save(&mut self) -> Result<()> {
+        let Some((k, f)) = kernel(self.g, self.e, "ple_history_save") else { return Ok(()) };
+        let s = self.e.stream().clone();
+        let bytes = crate::codegen::ple_history_bytes(self.p).context("ple_history_save without a hybrid plan")? as usize;
+        let rows = self.p.mtp.as_ref().map_or(0, |m| m.drafts as usize + 1);
+        ensure!(rows > 0, "ple_history_save without an MTP plan");
+        let ring: Vec<u8> = (0..bytes).map(|_| self.rng.next_u64() as u8).collect();
+        let blocks: Vec<u8> = (0..rows * bytes).map(|_| self.rng.next_u64() as u8).collect();
+        let dring = s.memcpy_stod(&ring)?;
+        let mut failures = vec![];
+        for i in 0..rows {
+            let mut dblocks = s.memcpy_stod(&blocks)?;
+            {
+                let mut block = dblocks.slice_mut(i * bytes..(i + 1) * bytes);
+                unsafe { s.launch_builder(f).arg(&dring).arg(&mut block).launch(cfg(k.grid, k.block, 0))? };
+            }
+            let got = s.memcpy_dtov(&dblocks)?;
+            let mut want = blocks.clone();
+            want[i * bytes..(i + 1) * bytes].copy_from_slice(&ring);
+            if let Some(at) = got.iter().zip(&want).position(|(a, b)| a != b) {
+                failures.push(format!("block {i}: first differing byte {at}"));
+            }
+            if s.memcpy_dtov(&dring)? != ring {
+                failures.push(format!("block {i}: the ring changed"));
+            }
+        }
+        let err = if failures.is_empty() { 0.0 } else { f64::INFINITY };
+        self.push("ple_history_save", format!("{bytes} B ring into each of {rows} blocks: {}",
+            if failures.is_empty() { "bit for bit, nothing else written".to_string() } else { failures.join("; ") }), err, None, 2.0 * bytes as f64);
         Ok(())
     }
 }

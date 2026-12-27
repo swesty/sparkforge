@@ -19,8 +19,8 @@ fn entry<'a>(g: &'a Generated, name: &str) -> &'a KernelEntry {
 }
 
 /// The kernels besides the MTP layer's that only speculation runs.
-const SPECULATION_ONLY: [&str; 7] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy",
-    "accept_sampled", "state_select"];
+const SPECULATION_ONLY: [&str; 8] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy",
+    "accept_sampled", "state_select", "ple_history_save"];
 
 fn source(g: &Generated) -> &str {
     &g.files[0].1

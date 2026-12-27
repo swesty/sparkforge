@@ -23,6 +23,13 @@ pub enum Buffer {
     Header(&'static str),
     /// Byte view into a producer's output.
     View(Stage, &'static str, u64),
+    /// A stage's output in the target's verify pass over `rows` rows (design D2): row i of each,
+    /// at a fixed stride, is what plain decode's `Output(stage, name)` holds for position P + i.
+    Wide(Stage, &'static str, u32),
+    /// Byte view into a verify-pass output (`Wide`), usually one row of it.
+    RowView(Stage, &'static str, u32, u64),
+    /// Byte view into a layer's state: a state slot or a saved block.
+    LayerView(u32, &'static str, u64),
     Null,
 }
 
