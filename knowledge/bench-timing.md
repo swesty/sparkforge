@@ -34,7 +34,7 @@ failed).
 | The first timed launches read the copies the warm-ups just read | `gdn_recurrence` | reads low by 7–8% (measured, stages 1 and 3). No real effect on other rows | fixed |
 | Launches are slower at the start of a row that follows an idle gap, probably because the GPU clock has dropped (unverified: the clock was not recorded) | rows of about 1 ms and longer, and the router top-k and route-table rows | reads high: 1.6–2.3% on `gemv_lm_head`, up to 4.6% on grouped prefill stages, 10–20% on the route table (measured, stages 1 and 5) | open; SHA-1321 will record the clock |
 | Prefill GEMMs run slower for a few ms in every 20 ms | MXFP8 GEMMs; not checked on other rows | launches that meet the window read 15–19% high on average, and up to twice the usual time (measured, SHA-1353, next section) | the row prints its spread; the source is open |
-| A single series sometimes reads high | any short row, now and then | up to 20% on one run's mean (measured, stage 5). Cause unknown | open |
+| A single series sometimes reads high | any short row, now and then | up to 20% on one run's mean (measured, stage 5). Example: `gemv_hc_down_inject_m7` read 77.0 and 80.8 µs in two of five runs of one binary, 68.5–68.7 µs in the other three (measured, probes:SHA-1322-hc-down-width/README.md, 2026-12-27). Cause unknown | open |
 
 A larger rotation or one untimed rotation did not fix the first error (measured, stages 3 and 4).
 
