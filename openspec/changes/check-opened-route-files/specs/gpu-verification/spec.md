@@ -33,7 +33,7 @@
 
 ### Requirement: The MoE prefill bench times the routes the table check read
 
-The bench SHALL time the routes the table check read, from that one read, never reading the files again. A route path that is not a regular file SHALL fail without being opened; a regular file SHALL be opened without blocking, checked to be the file looked up, and read from that open, one file at a time. Only a route file that does not exist SHALL count as an absent layer; any other failure SHALL fail the check, naming the file. A bench that times no layer SHALL fail rather than print sums.
+The bench SHALL time the routes the table check read, never reading the files again. A route path whose lookup finds anything but a regular file SHALL fail before any open. A regular file SHALL be opened without blocking, one at a time, and read only if the handle is a regular file with the looked-up device and inode. Only a path that does not exist SHALL be an absent layer; any other failure SHALL fail naming the file. A bench that times no layer SHALL fail rather than print sums.
 
 #### Scenario: Route files replaced after the table check
 - **WHEN** a route file is replaced with other valid routes after the replayed tables are checked
@@ -44,12 +44,12 @@ The bench SHALL time the routes the table check read, from that one read, never 
 - **THEN** the check fails naming that file, instead of running on the readable layer alone
 
 #### Scenario: Route path that is not a regular file
-- **WHEN** one layer's route path is a named pipe, a device or a directory, while another layer's file is readable
-- **THEN** the check fails naming that path, without opening it
+- **WHEN** one layer's route path, followed through any symlink, is a named pipe, a device or a directory, while another layer's file is readable
+- **THEN** the check fails naming that path as not a regular file, without opening it
 
 #### Scenario: Route path replaced after its lookup
-- **WHEN** a route path found to be a regular file is replaced, before it is opened, by a named pipe with no writer or by another file
-- **THEN** the read neither blocks nor reads the replacement: it fails naming the path
+- **WHEN** a route path found to be a regular file is replaced, before it is opened, by a named pipe with no writer or by a regular file with a different device or inode
+- **THEN** the open returns without blocking and the check fails naming the path, reading nothing from the replacement
 
 #### Scenario: Low descriptor limit
 - **WHEN** all 48 layers' route files are present and the process has only a few file descriptors free

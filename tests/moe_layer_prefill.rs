@@ -577,39 +577,62 @@ fn mkfifo(p: &std::path::Path) {
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo {}", p.display());
 }
 
+/// Runs `test` alone in a child copy of this test binary, with `var` set to `dir`, and fails unless
+/// it passes. The child changes process-wide limits the other tests must not see.
+#[cfg(unix)]
+fn run_in_child(test: &str, var: &str, dir: &std::path::Path) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--test-threads=1"])
+        .env(var, dir)
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
+/// The environment variable that runs [`a_route_path_that_is_not_a_regular_file_fails_before_any_open`]'s
+/// child half.
+const ROUTE_NO_FD_CHILD: &str = "SPARKFORGE_ROUTE_NO_FD_CHILD";
+
 #[cfg(unix)]
 #[test]
-fn a_named_pipe_route_file_fails_without_being_opened() {
-    // fp:ef4e1203d884: a path that is not a regular file is rejected from its lookup, before any
-    // open, so a device never sees one. A writer blocked opening a named pipe stands in for the
-    // device: its open returns only once a reader opens the pipe. Every read runs on a thread with
-    // a deadline, so a blocking open fails the test instead of hanging the test binary.
-    use std::sync::mpsc::RecvTimeoutError;
-    use std::time::Duration;
-    let d = common::dir("route-pipe");
-    let pipe = d.join("l00.bin");
-    mkfifo(&pipe);
-    let (opened_tx, opened) = std::sync::mpsc::channel();
-    let p = pipe.clone();
-    std::thread::spawn(move || opened_tx.send(std::fs::OpenOptions::new().write(true).open(&p).map(|_| ()).is_ok()));
-    let (tx, rx) = std::sync::mpsc::channel();
-    let dir = d.clone();
-    std::thread::spawn(move || {
-        let one = read_routes(&dir.join("l00.bin"), 8).map(|_| ()).map_err(|e| format!("{e:#}"));
-        let all = read_route_dir(&dir, 48, 8, 2).map(|_| ()).map_err(|e| format!("{e:#}"));
-        tx.send((one, all)).unwrap();
-    });
-    let (one, all) = rx.recv_timeout(Duration::from_secs(10)).expect("a route read blocked on a named pipe");
-    // Neither read opened the pipe, so the writer is still waiting for a reader.
-    assert_eq!(opened.recv_timeout(Duration::from_millis(500)), Err(RecvTimeoutError::Timeout), "a route read opened the pipe");
-    let want = format!("route file {} exists but is not a regular file", pipe.display());
-    assert!(one.as_ref().unwrap_err().starts_with(&want), "{one:?}");
-    assert!(all.as_ref().unwrap_err().starts_with(&want), "{all:?}");
-    // Release the writer: this test opens the pipe for reading itself.
-    let _reader = std::fs::File::open(&pipe).unwrap();
-    assert_eq!(opened.recv_timeout(Duration::from_secs(10)), Ok(true));
+fn a_route_path_that_is_not_a_regular_file_fails_before_any_open() {
+    // fp:ef4e1203d884, fp:6863a24d2bc1: a path whose lookup finds a named pipe, a directory or a
+    // device fails without being opened. The child takes every free descriptor, so any open fails
+    // with "Too many open files"; the lookup needs none, so each path still fails as not a regular
+    // file. A regular file, which must be opened, shows the open is the one starved.
+    let cases = ["fifo", "dir", "dev"];
+    if let Some(d) = std::env::var_os(ROUTE_NO_FD_CHILD) {
+        let d = std::path::PathBuf::from(d);
+        let lim = libc::rlimit { rlim_cur: 64, rlim_max: 64 };
+        // SAFETY: a valid rlimit for this child process alone.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0, "setrlimit");
+        // SAFETY: dup of stderr, which is open; the copies are never closed, so no descriptor is free.
+        while unsafe { libc::dup(2) } >= 0 {}
+        let reg = d.join("reg").join("l00.bin");
+        let e = format!("{:#}", read_routes(&reg, 8).unwrap_err());
+        assert!(e.starts_with(&format!("opening route file {}", reg.display())), "{e}");
+        for case in cases {
+            let p = d.join(case).join("l00.bin");
+            let want = format!("route file {} exists but is not a regular file", p.display());
+            let one = format!("{:#}", read_routes(&p, 8).unwrap_err());
+            assert!(one.starts_with(&want), "{one}");
+            let all = format!("{:#}", read_route_dir(&d.join(case), 48, 8, 2).unwrap_err());
+            assert!(all.starts_with(&want), "{all}");
+        }
+        return;
+    }
+    let d = common::dir("route-no-fd");
+    for sub in ["reg", "fifo", "dir", "dev"] {
+        std::fs::create_dir(d.join(sub)).unwrap();
+    }
+    std::fs::write(d.join("reg/l00.bin"), route_bytes(&[0, 1, 2, 3])).unwrap();
+    mkfifo(&d.join("fifo/l00.bin"));
+    std::fs::create_dir(d.join("dir/l00.bin")).unwrap();
+    std::os::unix::fs::symlink("/dev/null", d.join("dev/l00.bin")).unwrap();
+    run_in_child("a_route_path_that_is_not_a_regular_file_fails_before_any_open", ROUTE_NO_FD_CHILD, &d);
     // A path that does not exist is not a layer to read.
-    let e = format!("{:#}", read_routes(&d.join("l01.bin"), 8).unwrap_err());
+    let e = format!("{:#}", read_routes(&d.join("reg/l01.bin"), 8).unwrap_err());
     assert!(e.ends_with("l01.bin does not exist"), "{e}");
     std::fs::remove_dir_all(&d).unwrap();
 }
@@ -639,13 +662,7 @@ fn a_full_route_directory_reads_under_a_low_descriptor_limit() {
     for l in 0..48 {
         std::fs::write(d.join(format!("l{l:02}.bin")), route_bytes(&[0, 1, 2, 3])).unwrap();
     }
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "a_full_route_directory_reads_under_a_low_descriptor_limit", "--test-threads=1"])
-        .env(ROUTE_FD_CHILD, &d)
-        .output()
-        .unwrap();
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    run_in_child("a_full_route_directory_reads_under_a_low_descriptor_limit", ROUTE_FD_CHILD, &d);
     std::fs::remove_dir_all(&d).unwrap();
 }
 

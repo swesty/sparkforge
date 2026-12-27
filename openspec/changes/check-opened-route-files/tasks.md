@@ -24,4 +24,10 @@
 - [x] 4.3 fp:3d6c66a35b6a: replace the handle-only swap test with a unit test of the production open on a path replaced after its lookup (by another regular file, and by a named pipe, on a thread with a deadline)
 - [x] 4.4 New tests: a named pipe with a writer waiting is rejected while the writer still waits (no read opened it); 48 layers read in a child process whose descriptor limit is 8 above the descriptors it holds
 - [x] 4.5 Mutation checks: removing the lookup's type check, holding every descriptor, removing the device and inode check, and removing `O_NONBLOCK` each fail the test meant to catch it
-- [ ] 4.6 `cargo test` and clippy on the host; on spark-5, the route tests and `verify --moe-routes` rerun and saved with `save-run.sh`
+- [x] 4.6 `cargo test` and clippy on the host; on spark-5, the route tests and `verify --moe-routes` rerun and saved with `save-run.sh`
+
+## 5. Codex review cycle 2 of PR #186
+
+- [x] 5.1 fp:fac39ca0aaf8, fp:69abbc678b0f: word the requirement, its two scenarios, the proposal and the doc comments to claim only what the code does, and record the lookup-to-open race and inode reuse as accepted residual risks in `design.md`
+- [x] 5.2 fp:6863a24d2bc1: replace the writer-thread pipe test with a child-process test that takes every free descriptor, then reads a named pipe, a directory and a symlink to `/dev/null` (each must fail as not a regular file) and a regular file (must fail opening)
+- [x] 5.3 Mutation check: opening before the type check fails the new test; `cargo test` and clippy on the host and the route tests on spark-5
