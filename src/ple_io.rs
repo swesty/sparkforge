@@ -4,6 +4,7 @@ use crate::weights::Checkpoint;
 use anyhow::{bail, ensure, Context, Result};
 use io_uring::{opcode, types, IoUring};
 use std::io;
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 
 pub(crate) struct Reader {
@@ -17,19 +18,14 @@ impl Reader {
         Ok(Self { ring: Some(IoUring::new(depth.next_power_of_two())?), depth: depth as usize, scratch: Vec::new() })
     }
 
-    pub(crate) fn gather(&mut self, table: &PleTable, ck: &Checkpoint, rows: &[u64], out: &mut [u8]) -> Result<()> {
-        let bytes = rows.len().checked_mul(table.bytes_per_row()).context("PLE gather size overflows")?;
-        ensure!(out.len() == bytes, "gathering {} PLE rows needs {bytes} bytes, got {}", rows.len(), out.len());
-        for &row in rows {
-            ensure!(row < table.rows(), "PLE row {row} is outside the table's {} rows", table.rows());
-        }
-        if rows.is_empty() {
-            return Ok(());
-        }
-
+    /// Runs reads `range` of the gather of `rows` into `out`, which holds exactly their bytes. Reads
+    /// are numbered in output order: every row of the first shard tensor, then of the next. The
+    /// caller checked `rows` against the table ([`PleReader::gather`]).
+    pub(crate) fn gather(&mut self, table: &PleTable, ck: &Checkpoint, rows: &[u64], range: Range<usize>, out: &mut [u8]) -> Result<()> {
         // Iterate output regions in planar order. Keep each decode-sized gather in one batch.
-        let reads = table.row_bytes.iter().enumerate().flat_map(|(part, &width)| {
-            rows.iter().map(move |&row| (part, width, row))
+        let reads = range.map(|i| {
+            let part = i / rows.len();
+            (part, table.row_bytes[part], rows[i % rows.len()])
         });
         let mut reads = reads.peekable();
         let mut batch = Vec::with_capacity(self.depth);

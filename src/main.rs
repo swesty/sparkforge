@@ -156,6 +156,10 @@ enum Cmd {
         /// Maximum pending io_uring reads. Zero selects serial pread.
         #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(0..=256))]
         gather_queue_depth: u32,
+        /// Reader threads for a gather of more reads than the queue depth, each with its own ring.
+        #[arg(long, default_value_t = sparkforge::load_plan::PleReader::CHUNK_THREADS,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(sparkforge::load_plan::PleReader::MAX_THREADS)))]
+        gather_threads: u32,
         /// Time disk PLE gathering and uploading without loading model weights to the GPU.
         #[arg(long)]
         gather_only: bool,
@@ -981,7 +985,7 @@ fn main() -> Result<()> {
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
         }
         #[cfg(feature = "cuda")]
-        Cmd::LoadWeights { dir, ple, gather_tokens, gather_queue_depth, gather_only, check_moe_prefill, cuda_include } => {
+        Cmd::LoadWeights { dir, ple, gather_tokens, gather_queue_depth, gather_threads, gather_only, check_moe_prefill, cuda_include } => {
             use sparkforge::{device_weights, load_plan, weights};
             let t0 = std::time::Instant::now();
             let (spec, ck) = open_checkpoint(&dir)?;
@@ -997,7 +1001,7 @@ fn main() -> Result<()> {
             // reserves the largest of them, with the gather's row IDs counted.
             let gather_peak = if mode == load_plan::PleMode::Disk {
                 lp.ple_table.gather_peak_bytes(gather_tokens)?
-                    + if gather_queue_depth == 0 { 0 } else { load_plan::PleReader::WORKSPACE_BYTES }
+                    + load_plan::PleReader::workspace_bytes(gather_queue_depth, gather_threads)
             } else { 0 };
             let overhead = if gather_only { gather_peak } else { load_plan::hybrid_overhead_bytes(&lp, scratch, gather_tokens)?.max(gather_peak) };
             // The MoE prefill check runs after the load with the weights resident, so its memory adds.
@@ -1040,10 +1044,10 @@ fn main() -> Result<()> {
                 }
             }
             if mode == load_plan::PleMode::Disk {
-                let mut reader = load_plan::PleReader::new(gather_queue_depth)?;
-                println!("PLE gather backend: {} (requested depth {gather_queue_depth})", reader.backend());
+                let mut reader = load_plan::PleReader::with_threads(gather_queue_depth, gather_threads)?;
+                println!("PLE gather backend: {} (requested depth {gather_queue_depth}, {} of {gather_threads} threads)", reader.backend(), reader.threads());
                 if let Some(reason) = reader.fallback_reason() {
-                    eprintln!("PLE io_uring unavailable: {reason}");
+                    eprintln!("PLE io_uring setup failed: {reason}");
                 }
                 for (run, seed) in [(1, 0x5eedu64), (2, 0x5eed), (3, 0xfeed)] {
                     let g = device_weights::time_ple_gather(&ctx, &stream, &ck, &lp.ple_table, gather_tokens, seed, &mut reader)?;
