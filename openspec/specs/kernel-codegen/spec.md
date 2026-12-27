@@ -918,6 +918,8 @@ A device route table SHALL be built only:
 
 Its shape (T, k, BM, experts) SHALL come from the plan.
 
+A table poisoned for verification SHALL be unusable until a rebuild succeeds: reading it back or binding it to a launch SHALL fail.
+
 #### Scenario: Replayed route with a bad id
 - **WHEN** a replayed route names expert 512 in a 512-expert model
 - **THEN** it is refused on the host, naming the token, the slot and the id, before anything is uploaded
@@ -926,16 +928,20 @@ Its shape (T, k, BM, experts) SHALL come from the plan.
 - **WHEN** a table build for 16,384 tokens is given an ids buffer of 163,839 entries
 - **THEN** it fails before launching, naming both lengths
 
+#### Scenario: Poisoned table used without a rebuild
+- **WHEN** a table is poisoned and then read back or bound to a grouped launch before any rebuild
+- **THEN** both fail, and the same table read back after a rebuild equals the host table
+
 ### Requirement: The shared expert at prefill runs on its BF16 copy
 
 At prefill the shared expert SHALL run on its exact BF16 copy, with three steps for each token: the gate·up GEMM, SiLU of gate times up rounded to BF16, then the down GEMM. Its output SHALL be gated by `sigmoid(x · w_gate)` and written into the layer accumulator before the routed experts add into it.
 
 #### Scenario: Shared gate closed
-- **WHEN** a token's shared gate logit is -200
+- **WHEN** a token's shared gate logit is -200 and its shared output is finite
 - **THEN** the token's layer output equals its routed sum alone
 
 #### Scenario: Shared output seeds the accumulator
-- **WHEN** a layer call whose router logits are all finite starts on an accumulator holding NaN
+- **WHEN** a layer call whose shared and routed contributions are all finite starts on an accumulator holding NaN
 - **THEN** no NaN reaches the output, because the gated shared output overwrites the accumulator before any routed add
 
 ### Requirement: The MoE prefill layer launches through one checked call
@@ -1047,3 +1053,11 @@ token alone. The BF16 width kernel's source SHALL be unchanged.
 #### Scenario: BF16 width kernel unchanged
 - **WHEN** Flash Next is generated with `--bf16-storage checkpoint --verify-rows 5` before and after this change
 - **THEN** the source of `gemv_hc_down_inject_m5` is byte-identical
+
+### Requirement: A device launch takes only a layer read from its own buffers
+
+A device launch SHALL take only a layer whose scales the check read from that layer's own buffers; a layer checked with scale contents its caller supplied SHALL be refused before the first launch.
+
+#### Scenario: Scales read from somewhere else
+- **WHEN** a device layer is checked with its buffers' true sizes and addresses but with scale contents the caller supplied
+- **THEN** the layer call fails before the router launches, naming the layer
