@@ -79,7 +79,7 @@ Two things in the test operands looked like kernel errors and were not (measured
 
 - **Ties.** The reference convolves in f64 and the kernel in FP32. Near a BF16 tie they can round one element of q or k to
   different neighbours. On one nearly cancelled output in 131,072 that gave 9.2e-2; rounding the element the other way gave
-  1.6e-3. The operands are moved off ties. With that, six seeds of 131,072 outputs stay at or below 1.14e-2.
+  1.6e-3. The operands are moved off ties. With that, five seeds of 131,072 outputs stay at or below 1.14e-2.
 - **Equal rows.** A state whose rows are all alike has 128 equal outputs. In 300 runs of the 2^80 case, each error above 1/64
   was at a cosine below 5e-5 between q and the state. The large value now sits in a different column in each row.
 

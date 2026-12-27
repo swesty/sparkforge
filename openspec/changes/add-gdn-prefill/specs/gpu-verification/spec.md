@@ -47,7 +47,7 @@ neighbours and both be right.
 
 `verify` SHALL compare a 100-token chunk with 100 token-by-token launches of the decode kernels on the same raw projections,
 outputs and state within 1/32 (each side may be 1/64 from f64) and the convolution state bitwise. It SHALL compare the chunk
-split at 48 tokens with the whole one bitwise, and split at 37 tokens within 1/32.
+split at 48 tokens with the whole one bitwise, and split at 37 tokens within 1/32. It SHALL fail if any part writes past its own last row.
 
 #### Scenario: Lost state between chunks
 - **WHEN** a kernel leaves the convolution state one token old
@@ -69,7 +69,7 @@ every state row, all within 1/64 of f64. The 2^80 state SHALL sit in a different
 
 #### Scenario: State rounded to BF16
 - **WHEN** the state values of the orthogonal case need more than BF16's 8 significant bits and fit TF32's 11, and the kernel rounds H0 to BF16 for its products
-- **THEN** the orthogonal case fails, whatever the seed, where the largest error over random operands missed the rounding on one seed of seven
+- **THEN** the orthogonal case fails, whatever the seed, where the largest error over random operands missed the rounding on one seed of six
 
 #### Scenario: Unclamped decay exponents
 - **WHEN** the kernel sums the decay exponents of a block without a floor

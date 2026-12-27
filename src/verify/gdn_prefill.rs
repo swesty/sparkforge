@@ -77,7 +77,7 @@ fn chunk(sh: &Shape, kind: Kind, tokens: usize, seed: u64) -> Chunk {
     c
 }
 
-/// What a chunk leaves behind. `clean` is false if the call wrote past the chunk's last row.
+/// What a chunk leaves behind. `clean` is false if a call wrote past its last row.
 #[derive(PartialEq)]
 struct Out {
     y: Vec<u16>,
@@ -120,16 +120,17 @@ impl Device {
 /// Runs `c` in the parts that end at `ends`.
 fn launch(run: &GdnPrefill, s: &Arc<CudaStream>, c: &Chunk, ends: &[usize]) -> Result<Out> {
     let mut d = Device::new(s, c)?;
-    let mut at = 0;
+    let (mut at, mut clean) = (0, true);
     for &end in ends {
         s.memcpy_htod(&vec![POISON; c.conv.len()], &mut d.tail)?;
         let (w, x) = d.part(s, &c.shape, at);
         // SAFETY: the ranges are `d`'s live allocations, read back below before they are freed.
         unsafe { run.run(&w, &x, (end - at) as u32)? };
+        // Now, because the next part writes these rows.
+        clean &= s.memcpy_dtov(&d.y.slice(end * c.shape.vd()..))?.iter().all(|&v| v == POISON);
         at = end;
     }
     let mut y = s.memcpy_dtov(&d.y)?;
-    let clean = y[c.tokens() * c.shape.vd()..].iter().all(|&v| v == POISON);
     y.truncate(c.tokens() * c.shape.vd());
     Ok(Out { y, conv: s.memcpy_dtov(&d.conv)?, state: s.memcpy_dtov(&d.state)?, clean })
 }
@@ -185,7 +186,7 @@ fn against_f64(c: &Chunk, got: &Out, heads: &[usize], eps: f64) -> Result<Errs> 
 
 /// The errors of one device run against another, as [`head_err`]; infinite if the convolution states differ.
 fn against_device(sh: &Shape, got: &Out, want: &Out) -> Errs {
-    if !got.clean || got.conv != want.conv || got.y.len() != want.y.len() {
+    if !got.clean || !want.clean || got.conv != want.conv || got.y.len() != want.y.len() {
         return Errs::WRONG;
     }
     let (y, n) = (to_f32(&want.y), sh.value_head_dim * sh.key_head_dim);
@@ -342,7 +343,7 @@ impl Ctx<'_> {
         let mut worst = 0f64;
         if tokens > 48 {
             let got = launch(run, &s, &c, &[48, tokens])?;
-            let same = got.y == whole.y && got.conv == whole.conv && same_bits(&got.state, &whole.state) && got.clean;
+            let same = got.y == whole.y && got.conv == whole.conv && same_bits(&got.state, &whole.state) && got.clean && whole.clean;
             worst = if same { 0.0 } else { f64::INFINITY };
             self.push(ROW, format!("{tokens} tok split at 48: {}", if same { "bitwise" } else { "DIFFERS" }), worst, None, 0.0);
         }

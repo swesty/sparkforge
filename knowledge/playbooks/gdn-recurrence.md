@@ -182,7 +182,7 @@ error 30 times larger (measured on the CPU: probes:SHA-778-gdn-prefill/accuracy_
 | The ring moved onto a 128-byte boundary | 3.35–3.45 ms | measured: `align.out` |
 | 4 preparation warps in place of 8 | 3.60 ms | measured: `gdn_prefill-v5.out` |
 | TMA box copies in place of `cp.async` | 3.36–3.45 ms, no gain | measured: `align.out` |
-| Overflow checks computed for every token | @GUARD@ | measured: `verify/guards.out` |
+| Overflow checks computed for every token | 3.59–3.63 ms, against 3.37–3.45 for the shipped kernel and 3.36–3.41 with no checks at all, in the same three rounds | measured: `verify/guards.out` |
 | **Shipped: overflow checks that only detect, exact work in the rare case** | 3.37–3.61 ms | measured: runs above |
 
 Files are in probes:SHA-778-gdn-prefill/.
