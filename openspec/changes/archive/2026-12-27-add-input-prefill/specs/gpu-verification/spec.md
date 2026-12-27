@@ -16,19 +16,27 @@
 
 ### Requirement: Input prefill checks catch writes past the chunk
 
-Every output buffer SHALL hold a poison value before a check and extend past the chunk's last token. A value written past the chunk SHALL fail its kernel's row.
+Every output buffer SHALL hold a poison value before a check and extend past the chunk's last token. After it, a changed value anywhere past the chunk, or in a scratch slot for new ring rows that the chunk does not fill, SHALL fail its kernel's row.
 
 #### Scenario: One extra token written
 - **WHEN** the gather writes one row more than the chunk has tokens
 - **THEN** its row fails
 
+#### Scenario: Write beyond the next row
+- **WHEN** the gather of an 8-token chunk also writes row 9 and leaves row 8 alone
+- **THEN** its row fails
+
 ### Requirement: A split prompt chunk equals the whole chunk
 
-`verify` SHALL run one prompt as one chunk and as two, and require the same output, ring and token history bitwise. It SHALL also run the decode kernels token by token over the same prompt and require both to agree within tolerance.
+`verify` SHALL run one prompt as one chunk and as two, and require the same output, ring and token history bitwise. Both parts SHALL hold at least one token, so a one-token chunk is not split. It SHALL also run the decode kernels token by token over 100 tokens, or the planned tokens if fewer, and require the chunk to agree within tolerance.
 
 #### Scenario: Split inside the ring's reach
 - **WHEN** 100 tokens are split after 5
 - **THEN** the second chunk's output and the final ring equal the whole chunk's
+
+#### Scenario: Plan of one token
+- **WHEN** `verify` runs for a plan of one prefill token
+- **THEN** no split is made, and the chunk is compared with the decode kernels
 
 #### Scenario: Commit ignores a short chunk
 - **WHEN** the commit kernel copies all 9 rows for a chunk of 5 tokens

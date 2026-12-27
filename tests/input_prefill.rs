@@ -125,4 +125,10 @@ fn an_embedding_call_checks_the_history_up_to_the_chunks_last_position() {
     let x = EmbedChunk { table: span(1, 1 << 30), token_ids: span(2, 400), history: span(3, 114 * 4), wide: span(4, 100 * 20_480) };
     check_embed(&i, &x, 14, 100).unwrap();
     assert_eq!(check_embed(&i, &x, 15, 100).unwrap_err().to_string(), "the token history holds 456 bytes; 100 tokens need 460");
+    // An output may not start in any row of the table, not only the first.
+    let inside = |bytes| Span { ptr: x.table.ptr + 5_120, bytes };
+    let wide = EmbedChunk { wide: inside(x.wide.bytes), ..x };
+    assert_eq!(check_embed(&i, &wide, 14, 100).unwrap_err().to_string(), "the embedded rows is written and overlaps the embedding table");
+    let history = EmbedChunk { history: inside(x.history.bytes), ..x };
+    assert_eq!(check_embed(&i, &history, 14, 100).unwrap_err().to_string(), "the token history is written and overlaps the embedding table");
 }

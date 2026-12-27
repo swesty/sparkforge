@@ -1092,11 +1092,15 @@ After a chunk of M tokens the ring SHALL hold the normalized rows of the last 9 
 
 ### Requirement: Input prefill launches go through checked host calls
 
-The host calls SHALL refuse, before any launch and naming the buffer, a chunk outside 1 to T tokens, a position past the last one, a buffer too short or misaligned for the chunk, and a written buffer that overlaps another buffer of the call.
+The host calls SHALL refuse, before any launch and naming the buffer, a chunk outside 1 to T tokens, a position past the last one, a buffer too short or misaligned for the chunk, and a written buffer that overlaps another buffer of the call. The whole embedding table SHALL count as in use, because an id can name any of its rows.
 
 #### Scenario: Output given as the residual
 - **WHEN** the PLE stage's output is the residual buffer
 - **THEN** the call fails stating that the output overlaps the residual, and nothing is launched
+
+#### Scenario: Output inside the embedding table
+- **WHEN** the embedded rows start in the table's second row
+- **THEN** the call fails stating that they overlap the table
 
 #### Scenario: Empty chunk
 - **WHEN** the call is given 0 tokens

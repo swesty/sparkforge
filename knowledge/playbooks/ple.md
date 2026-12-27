@@ -108,6 +108,6 @@ does this stage in one pass.
 1. `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --prefill-tokens 16384 --bench`
    runs beside the lane. It checks each kernel at 1, 8, 9, 10, 100 and 16,384 tokens, a split chunk against a whole
    one, and both against the decode kernels, then times each kernel and the stage.
-2. probes:SHA-1364-ple-prefill/mutate.py breaks the generated kernels in nine ways; each must fail `verify`
+2. probes:SHA-1364-ple-prefill/mutate.py breaks the kernels in 14 ways; each must fail `verify`
    (`mutants.txt`). Rerun it after changing the checks.
 3. Save runs with `tools/save-run.sh <ticket> <label> -- verify <config> --bench` and cite the run directory.

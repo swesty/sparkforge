@@ -16,7 +16,7 @@ GB10 runs go in `~/experiments/sparkforge-sha1364` on spark-5, with the `vllm_qw
 
 - [x] 2.1 `verify` checks and timings. Verify: `verify --bench --prefill-tokens 16384` passes in three runs of one
   clean commit, saved with `save-run.sh`, with matching source hashes.
-- [x] 2.2 Broken kernels fail `verify`. Verify: nine mutations, probes:SHA-1364-ple-prefill/mutants.txt.
+- [x] 2.2 Broken kernels fail `verify`. Verify: 14 mutations, probes:SHA-1364-ple-prefill/mutants.txt.
 - [x] 2.3 Explain the largest errors. Verify: probes:SHA-1364-ple-prefill/gate_ties.txt.
 
 ## 3. Records

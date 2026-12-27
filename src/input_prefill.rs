@@ -88,7 +88,8 @@ fn check(tokens: u32, start: u32, plan: &InputPrefillPlan, uses: &[Use]) -> Resu
 pub fn check_embed(plan: &InputPrefillPlan, x: &EmbedChunk, start: u32, tokens: u32) -> Result<()> {
     let (t, row) = (u64::from(tokens), u64::from(plan.hidden) * 2);
     check(tokens, start, plan, &[
-        Use("the embedding table", x.table, row, 16, false),
+        // An id can name any row, so all of the table is in use.
+        Use("the embedding table", x.table, x.table.bytes.max(row), 16, false),
         Use("the token ids", x.token_ids, t * 4, 4, false),
         Use("the token history", x.history, (u64::from(start) + t) * 4, 4, true),
         Use("the embedded rows", x.wide, t * row * u64::from(plan.streams), 16, true),
