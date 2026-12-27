@@ -146,7 +146,8 @@ impl Ctx<'_> {
         }
         s.memcpy_htod(&preset, &mut d_acc)?;
         run(Combine::Ordered, &mut d_acc, Some(&mut d_rows), &mut d_q, &mut d_inter)?;
-        let acc_repeat = s.memcpy_dtov(&d_acc)?;
+        // The rows the repeat wrote over the sentinel: each token's adds, for the atomic bound.
+        let (acc_repeat, down_rows) = (s.memcpy_dtov(&d_acc)?, s.memcpy_dtov(&d_rows)?);
         drop(d_rows);
         drop(layer);
         let bench = if self.o.bench { Some(self.moe_prefill_bench(e, gp, inp, &table, &w, &d_routes, &d_x, &mut d_q, &mut d_inter, &mut d_acc)?) } else { None };
@@ -218,10 +219,14 @@ impl Ctx<'_> {
         }).into_iter().collect::<Result<Vec<_>>>()?;
         let want: Vec<f64> = want.into_iter().flatten().collect();
         let got = |acc: &[u16]| -> Vec<f32> { picks.iter().flat_map(|&(tok, cols)| cols.iter().map(move |&c| crate::reference::bf2f(acc[tok * h + c]))).collect() };
-        let (atomic, ordered) = (got(&acc_atomic), got(&acc_ordered));
-        let atomic_vs_ordered = max_err_scaled(&atomic, &ordered.iter().map(|&v| f64::from(v)).collect::<Vec<_>>());
-        let err_down = max_err_scaled(&atomic, &want).max(atomic_vs_ordered);
-        self.push("gemm_moe_down_fp4", format!("{label}: atomic, preset acc"), err_down, None, 0.0);
+        let ordered = got(&acc_ordered);
+        // Atomic: every add rounds to BF16, so it is held to its own adds' bound around the ordered
+        // output, every token and column (`atomic_worst`); the ordered output is held to the reference.
+        let (worst, at) = mp::atomic_worst(&table, h, &preset, &acc_ordered, &acc_atomic, &down_rows)?;
+        drop(down_rows);
+        let err_down = if worst <= 1.0 { 0.0 } else { f64::INFINITY };
+        let off = max_err_scaled(&got(&acc_atomic), &want);
+        self.push("gemm_moe_down_fp4", format!("{label}: atomic, preset acc, at {worst:.2} of its bound from the ordered (worst token {at}), {off:.2e} from f64"), err_down, None, 0.0);
         self.push_covering("gemm_moe_down_fp4_ordered", &["gemm_moe_down_fp4_ordered", "moe_prefill_combine"], format!("{label}: ordered, preset acc"),
             max_err_scaled(&ordered, &want), None, 0.0);
         let differ = acc_ordered.iter().zip(&acc_repeat).filter(|(a, b)| a != b).count();

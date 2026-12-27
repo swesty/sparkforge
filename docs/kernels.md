@@ -410,7 +410,8 @@ copies of the touched experts so the weights come from DRAM. The floor is the to
 
 vLLM's b12x kernel takes 36.8 ms a layer for the 14,568 tokens on this GB10 (lab REPORT §13.11); at 16,384 tokens the
 grouped kernels take 17.29 ms, and before SHA-1323 they took 21.29 in the same session. These rows predate SHA-1341's bench, which clears L2 first; on it
-the new kernels take 7.91 ms at 4,096 tokens and 17.24 at 16,384 (probes:runs/2026-12-26-SHA-1323-merged-r*). The worst error is the BF16 accumulator's (tolerance 1/64); the quantizer is bitwise
+the new kernels take 7.91 ms at 4,096 tokens and 17.24 at 16,384 (probes:runs/2026-12-26-SHA-1323-merged-r*). The worst error is the BF16 accumulator's: `verify` holds the atomic
+`down` to its own adds' rounding bound around the ordered output, and the ordered output to 1/64 of the f64 reference. The quantizer is bitwise
 equal to the host's, `gate_up`'s intermediate is exact up to its half code step, and the ordered combine repeats
 bitwise. Every kernel has 0 bytes of spill and local memory at BM 64 and 128.
 

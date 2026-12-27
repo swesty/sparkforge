@@ -2216,13 +2216,16 @@ namespace @NS@ {
 // C[M][N] = A[M][K] . W[N][K]^T in bf16 with f32 accumulation, both sides E4M3 values with a UE8M0
 // scale per 32 of K, row-major (W as the checkpoint stores it). TMA copies one [128][64] box of each
 // side per step, 64-byte swizzled so ldmatrix has no bank conflicts; rows past M or N arrive as
-// zeros. Scale words (128 values of K each) are 4-byte cp.async copies, two buffers deep.
-constexpr int N = @N@, K = @K@, BM = @BM@, BN = @BN@, BK = @BK@, STAGES = @STAGES@, GROUP_N = @GROUP_N@;
+// zeros. Scales are cp.async copies of SCALE_BYTES a row, two buffers deep: 16 bytes (512 values of K)
+// where K allows, which takes a quarter of the copies and waits that 4-byte ones do.
+constexpr int N = @N@, K = @K@, BM = @BM@, BN = @BN@, BK = @BK@, STAGES = @STAGES@, GROUP_N = @GROUP_N@, SCALE_BYTES = @SCALE_BYTES@;
 constexpr int WM = 64, WN = 32, WARPS_N = BN / WN, THREADS = (BM / WM) * WARPS_N * 32, MI = WM / 16, NI = WN / 8;
-constexpr int NT_N = (N + BN - 1) / BN, KT = K / BK, ROWS = BM + BN, STEPS_PER_WORD = 128 / BK;
-constexpr int STAGE = ROWS * BK, SCALES = STAGES * STAGE, BARS = SCALES + 2 * ROWS * 4;
+constexpr int NT_N = (N + BN - 1) / BN, KT = K / BK, ROWS = BM + BN;
+constexpr int STEPS_PER_WORD = 128 / BK, WORDS = SCALE_BYTES / 4, STEPS_PER_COPY = WORDS * STEPS_PER_WORD;
+constexpr int STAGE = ROWS * BK, SCALES = STAGES * STAGE, BARS = SCALES + 2 * ROWS * SCALE_BYTES;
 static_assert(STAGE % 512 == 0 && WN * BK % 512 == 0, "at() needs each warp's rows a multiple of 512 bytes past the base");
-static_assert(BK == 64 && K % 128 == 0 && N % 8 == 0 && BM % WM == 0 && BN % WN == 0 && STAGES >= 2, "mxfp8 gemm shape");
+static_assert((SCALE_BYTES == 4 || SCALE_BYTES == 16) && K % (SCALE_BYTES * 32) == 0, "a row's scales are whole copies");
+static_assert(BK == 64 && N % 8 == 0 && BM % WM == 0 && BN % WN == 0 && STAGES >= 2, "mxfp8 gemm shape");
 static_assert(BARS + STAGES * 8 == @SMEM@, "shared memory differs from the plan");
 static_assert(BM * BN * 2 <= BARS, "the epilogue's tile overlaps nothing that is still live");
 }
@@ -2245,12 +2248,12 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS, @CTAS@)
     mx8_tma_box(d, &mapA, kt * BK, m0, b);
     mx8_tma_box(d + BM * BK, &mapW, kt * BK, n0, b);
   };
-  auto load_scales = [&](int w) {
+  auto load_scales = [&](int copy) {
     for (int r = tid; r < ROWS; r += THREADS) {
       const bool a = r < BM;
       const int g = a ? m0 + r : n0 + r - BM, lim = a ? M : N;
-      const unsigned char* src = (a ? SA : SW) + (size_t)min(g, lim - 1) * (K / 32) + w * 4;
-      asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" :: "r"(base + SCALES + ((w & 1) * ROWS + r) * 4), "l"(src), "r"(g < lim ? 4 : 0));
+      const unsigned char* src = (a ? SA : SW) + (size_t)min(g, lim - 1) * (K / 32) + copy * SCALE_BYTES;
+      asm volatile("cp.async.ca.shared.global [%0], [%1], %3, %2;" :: "r"(base + SCALES + ((copy & 1) * ROWS + r) * SCALE_BYTES), "l"(src), "r"(g < lim ? SCALE_BYTES : 0), "n"(SCALE_BYTES));
     }
     asm volatile("cp.async.commit_group;");
   };
@@ -2273,16 +2276,19 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS, @CTAS@)
   for (int kt = 0; kt < KT; ++kt) {
     __syncthreads();  // every warp is done with step kt - 1, whose stage is refilled here
     if (tid == 0 && kt > 0 && kt - 1 + STAGES < KT) load_values(kt - 1 + STAGES);
-    if (kt % STEPS_PER_WORD == 0) {
-      const int w = kt / STEPS_PER_WORD;
+    const int copy = kt / STEPS_PER_COPY;
+    if (kt % STEPS_PER_COPY == 0) {
       asm volatile("cp.async.wait_group 0;");
       __syncthreads();
-      const unsigned* sc = reinterpret_cast<const unsigned*>(mx8_smem + SCALES) + (w & 1) * ROWS;
+    }
+    if (kt % STEPS_PER_WORD == 0) {
+      const unsigned* sc = reinterpret_cast<const unsigned*>(mx8_smem + SCALES) + (copy & 1) * ROWS * WORDS + kt % STEPS_PER_COPY / STEPS_PER_WORD;
 #pragma unroll
-      for (int i = 0; i < MI; ++i) sa[i] = sc[wm * WM + i * 16 + (lane & 1) * 8 + (lane >> 2)];
+      for (int i = 0; i < MI; ++i) sa[i] = sc[(wm * WM + i * 16 + (lane & 1) * 8 + (lane >> 2)) * WORDS];
 #pragma unroll
-      for (int j = 0; j < NI; ++j) sb[j] = sc[BM + wn * WN + j * 8 + (lane >> 2)];
-      if (w + 1 < K / 128) load_scales(w + 1);
+      for (int j = 0; j < NI; ++j) sb[j] = sc[(BM + wn * WN + j * 8 + (lane >> 2)) * WORDS];
+      // Refills the other buffer, last read before this step's first barrier.
+      if (kt % STEPS_PER_COPY == 0 && copy + 1 < K / (SCALE_BYTES * 32)) load_scales(copy + 1);
     }
     const unsigned bar = bars + kt % STAGES * 8, parity = kt / STAGES & 1;
     int done;
@@ -2344,7 +2350,7 @@ fn mx8_gemm_source(t: &crate::plan::Mx8GemmPlan) -> String {
     let entry = format!("gemm_{}", t.linear);
     fill(GEMM_MX8, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("N", t.n.to_string()), ("K", t.k.to_string()),
         ("BM", t.bm.to_string()), ("BN", t.bn.to_string()), ("BK", t.bk.to_string()), ("STAGES", t.stages.to_string()),
-        ("GROUP_N", t.group_n.to_string()), ("SMEM", t.smem_bytes.to_string()), ("CTAS", t.ctas_per_sm.to_string())])
+        ("GROUP_N", t.group_n.to_string()), ("SMEM", t.smem_bytes.to_string()), ("CTAS", t.ctas_per_sm.to_string()), ("SCALE_BYTES", t.scale_bytes.to_string())])
 }
 
 /// Emits every planned MXFP8 prefill GEMM and the one quantizer they share, whose manifest grid

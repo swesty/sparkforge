@@ -1095,6 +1095,71 @@ fn the_atomic_error_bound_counts_half_steps_at_each_intermediate_sum() {
     assert!(err > 10.0 * 2f64.powi(-8) && err > 10.0 * 2f64.powi(3 - 8));
 }
 
+/// The atomic mode's adds in one order: each row rounds to BF16, then the running sum does.
+fn atomic_adds(seed: u16, rows: impl Iterator<Item = f32>) -> u16 {
+    use sparkforge::reference::{bf2f, f2bf};
+    rows.fold(seed, |a, r| f2bf(bf2f(a) + bf2f(f2bf(r))))
+}
+
+#[test]
+fn the_seed_6_value_over_a_64th_is_an_order_of_the_adds_and_inside_their_bound() {
+    use sparkforge::moe_prefill::atomic_steps;
+    use sparkforge::reference::{bf2f, f2bf};
+    // Token 4055, column 2389 of `verify --seed 6` on spark-5 at a1235d4: the accumulator's preset and
+    // the ten routed rows, in slot order.
+    let rows = [26.989838f32, -8.316544, 0.43382087, -0.24622078, 1.5282162, -0.92957574, -4.0738153, 0.5225305, 0.17623848, -0.69489866];
+    let seed = f2bf(-0.72265625);
+    let ordered = f2bf(bf2f(seed) + rows.iter().sum::<f32>());
+    let atomic = atomic_adds(seed, [0, 2, 1, 3, 4, 5, 7, 8, 9, 6].iter().map(|&i| rows[i]));
+    assert_eq!((bf2f(ordered), bf2f(atomic)), (14.6875, 14.4375), "both as the GPU left them");
+    // Over 1/64 of 15.875, the largest output the check sampled, though every add is right.
+    assert!(0.25 / 15.875 > 1.0 / 64.0);
+    let by_row: Vec<&[f32]> = rows.iter().map(std::slice::from_ref).collect();
+    let share = |a: u16| atomic_steps(&[seed], &[ordered], &[a], &by_row);
+    assert!((share(atomic) - 0.178).abs() < 1e-3, "{}", share(atomic));
+    // A lost add of 1.53 or more is outside the bound even in one column. A smaller one is not, so the
+    // check reads every column (`atomic_worst`).
+    for lost in [0, 1, 4, 6] {
+        let a = atomic_adds(seed, (0..10).filter(|&i| i != lost).map(|i| rows[i]));
+        assert!(share(a) > 1.0, "without row {lost}: {}", share(a));
+    }
+}
+
+#[test]
+fn the_atomic_check_covers_every_token_and_column_and_names_the_worst_token() {
+    use sparkforge::moe_prefill::{atomic_worst, RouteTable};
+    use sparkforge::reference::{bf2f, f2bf, Rng};
+    let (t, k, ne, h) = (6usize, 10usize, 16u32, 64usize);
+    // Token t takes experts t..t + 10, so sorted rows interleave the tokens.
+    let ids: Vec<i32> = (0..t * k).map(|i| (i / k + i % k) as i32).collect();
+    let table = RouteTable::build(&ids, &vec![0.1; t * k], t as u32, k as u32, ne, 64).unwrap();
+    let mut rng = Rng(7);
+    let rows: Vec<f32> = (0..table.rows() * h).map(|_| 4.0 * rng.unif()).collect();
+    let seed: Vec<u16> = (0..t * h).map(|_| f2bf(rng.unif())).collect();
+    let add = |tok: usize, c: usize, s: usize| rows[table.slot_row[tok * k + s] as usize * h + c];
+    let ordered: Vec<u16> = (0..t * h).map(|i| f2bf(bf2f(seed[i]) + (0..k).map(|s| add(i / h, i % h, s)).sum::<f32>())).collect();
+    // The adds land last slot first; `lost` leaves out one (token, slot).
+    let atomic = |lost: Option<(usize, usize)>| -> Vec<u16> {
+        (0..t * h).map(|i| atomic_adds(seed[i], (0..k).rev().filter(|&s| lost != Some((i / h, s))).map(|s| add(i / h, i % h, s)))).collect()
+    };
+    let right = atomic(None);
+    assert_ne!(right, ordered, "the orders round differently somewhere");
+    let (worst, _) = atomic_worst(&table, h, &seed, &ordered, &right, &rows).unwrap();
+    assert!(worst > 0.0 && worst <= 1.0, "{worst}");
+    for tok in 0..t {
+        for s in 0..k {
+            let (worst, at) = atomic_worst(&table, h, &seed, &ordered, &atomic(Some((tok, s))), &rows).unwrap();
+            assert!(worst > 1.0 && at == tok, "token {tok} without slot {s}: {worst} at token {at}");
+        }
+    }
+    // A row the ordered run never wrote (the check's NaN sentinel) bounds nothing.
+    let mut unwritten = rows.clone();
+    unwritten[table.slot_row[3 * k + 2] as usize * h..][..h].fill(f32::NAN);
+    assert_eq!(atomic_worst(&table, h, &seed, &ordered, &right, &unwritten).unwrap(), (f64::INFINITY, 3));
+    assert!(atomic_worst(&table, h, &seed, &ordered[1..], &right, &rows).is_err());
+    assert!(atomic_worst(&table, h, &seed, &ordered, &right, &rows[h..]).is_err());
+}
+
 #[test]
 fn bench_copies_count_the_bytes_between_two_reads_of_one_expert() {
     use sparkforge::moe_prefill::{bench_stage_copies, down_expert_bytes};
