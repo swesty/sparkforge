@@ -84,7 +84,8 @@ impl Packed {
     }
 }
 
-/// The operands on the device, and the outputs, each one row longer than the longest chunk's.
+/// The operands on the device, and the outputs, each a whole token tile longer than the longest chunk's:
+/// a tile that starts at the chunk's last token still ends one row short of the buffer.
 struct Device {
     state: CudaSlice<u16>,
     block: CudaSlice<u16>,
@@ -123,7 +124,7 @@ struct Outputs {
 
 impl Device {
     fn new(s: &Arc<CudaStream>, x: &Host, shape: &Shape, plan: &crate::plan::HcPrefillPlan) -> Result<Self> {
-        let rows = plan.tokens as usize + 1;
+        let rows = (plan.tokens + plan.down.tokens.max(plan.up.tokens)) as usize;
         let packed = if plan.unpack {
             Some(([Packed::new(s, &x.w_down, shape.l)?, Packed::new(s, &x.w_inject, shape.s)?], s.alloc_zeros((shape.l + shape.s + 1) * shape.wide())?))
         } else {
@@ -408,7 +409,9 @@ impl Ctx<'_> {
                 }
                 Ok(last)
             };
-            let same = |a: &Outputs, b: &Outputs| a.state == b.state && a.activated == b.activated && a.injection == b.injection && a.out == b.out;
+            // The factors too, as bits: a part that writes before its own rows changes one the part before it has used.
+            let bits = |o: &Outputs| o.factors.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            let same = |a: &Outputs, b: &Outputs| a.state == b.state && bits(a) == bits(b) && a.activated == b.activated && a.injection == b.injection && a.out == b.out;
             let whole = call(&[0..tokens])?;
             let mut differ = vec![];
             for (name, parts) in [("a second run".to_string(), vec![0..tokens])].into_iter().chain(cuts.iter().map(|&c| (format!("the split at {c}"), vec![0..c, c..tokens]))) {
