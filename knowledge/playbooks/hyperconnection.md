@@ -220,7 +220,7 @@ Designs tried, all prototypes in probes:SHA-1360-hc-prefill/ (whole mixer, media
 | Token tiles of 512 and 1,024 tokens, to keep the streams in L2 between kernels | 10.39 and 8.04 ms, against 7.06 to 7.68 for the whole chunk. `up` still reads 318 MB from DRAM with 512-token tiles, against 356 MB | measured: `round2-5.txt`, `fills-1.txt` |
 | Row prefetch, up to 256 B a row and stream | 5 to 7% faster; longer runs slow `down` | measured: `round2-3.txt` |
 
-`verify` fails on each of 16 deliberately broken versions of these kernels (probes:SHA-1360-hc-prefill/mutants.txt).
+`verify` fails on each of 17 deliberately broken versions of these kernels (probes:SHA-1360-hc-prefill/mutants.txt).
 
 ## Tried, and what happened
 

@@ -949,7 +949,7 @@ impl HcPrefillPlan {
 
     /// Bytes of the f32 partial sums of `tokens` tokens: whole token tiles, every stream.
     pub fn partial_bytes(&self, tokens: u32) -> u64 {
-        u64::from(tokens.next_multiple_of(self.down.tokens)) * u64::from(self.streams) * u64::from(self.partial_width()) * 4
+        u64::from(tokens).next_multiple_of(u64::from(self.down.tokens)) * u64::from(self.streams) * u64::from(self.partial_width()) * 4
     }
 
     /// Bytes of one mixer's BF16 down and injection rows.

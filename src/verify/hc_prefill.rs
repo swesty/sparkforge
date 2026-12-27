@@ -168,8 +168,8 @@ impl Device {
     }
 
     /// The outputs in full, and for the unpack, combine, down and up kernels whether everything outside
-    /// what a call over the tokens `..end` may write still holds the poison.
-    fn read(&self, s: &Arc<CudaStream>, plan: &crate::plan::HcPrefillPlan, shape: &Shape, end: usize, longest_call: usize, kind: Kind) -> Result<(Outputs, [bool; 4])> {
+    /// what calls over the tokens `..end`, the last of them of `call` tokens, may write still holds the poison.
+    fn read(&self, s: &Arc<CudaStream>, plan: &crate::plan::HcPrefillPlan, shape: &Shape, end: usize, call: usize, kind: Kind) -> Result<(Outputs, [bool; 4])> {
         let o = Outputs { state: s.memcpy_dtov(&self.state_out)?, factors: s.memcpy_dtov(&self.factors)?, partials: s.memcpy_dtov(&self.partials)?,
             activated: s.memcpy_dtov(&self.activated)?, injection: s.memcpy_dtov(&self.injection_out)?, out: s.memcpy_dtov(&self.out)? };
         let clean = |v: &[u16], from: usize| v[from..].iter().all(|&x| x == POISON);
@@ -178,7 +178,7 @@ impl Device {
             Some((_, weights)) => clean(&s.memcpy_dtov(weights)?, (shape.l + if kind == Kind::Final { 0 } else { shape.s }) * shape.wide()),
             None => true,
         };
-        let sums = plan.partial_bytes(longest_call as u32) as usize / 4;
+        let sums = plan.partial_bytes(call as u32) as usize / 4;
         let guards = [
             unpacked,
             clean(&o.state, end * shape.wide()) && clean32(&o.factors, end * shape.s),
@@ -394,12 +394,13 @@ impl Ctx<'_> {
             // The outputs of the parts, or None if one wrote outside its rows.
             let mut call = |parts: &[Range<usize>]| -> Result<Option<Outputs>> {
                 dev.reset(&s)?;
-                let (mut last, mut most) = (None, 0);
+                let mut last = None;
                 for part in parts {
+                    // Every part starts its partial sums at the front, so each is held to its own length.
+                    poison(&s, &mut dev.partials)?;
                     // SAFETY: the ranges are `dev`'s live allocations.
                     unsafe { run.mixer(&dev.weights(&s, Kind::Combining), &dev.chunk(&s, shape, part.start, Kind::Combining), part.len() as u32)? };
-                    most = most.max(part.len());
-                    let (o, clean) = dev.read(&s, run.plan, shape, part.end, most, Kind::Combining)?;
+                    let (o, clean) = dev.read(&s, run.plan, shape, part.end, part.len(), Kind::Combining)?;
                     if clean.contains(&false) {
                         return Ok(None);
                     }

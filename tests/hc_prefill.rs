@@ -112,6 +112,7 @@ fn a_mixer_call_with_a_short_misaligned_or_shared_buffer_is_refused() {
     let refused = |w: &MixerWeights, c: &MixerChunk, tokens: u32| check_mixer(&x, w, c, tokens).unwrap_err().to_string();
     assert_eq!(refused(&w, &c, 0), "a chunk of 0 tokens is not in 1..=16384");
     assert_eq!(refused(&w, &c, 16_385), "a chunk of 16385 tokens is not in 1..=16384");
+    assert_eq!(refused(&w, &c, u32::MAX), "a chunk of 4294967295 tokens is not in 1..=16384");
     assert_eq!(refused(&w, &c, 129), "the state holds 2621440 bytes; 129 tokens need 2641920");
     // A chunk that ends inside a tile still needs the whole tile's partial sums.
     let mut y = c;
