@@ -854,6 +854,11 @@ impl InputPrefillPlan {
     pub fn ring_bytes(&self) -> u64 {
         u64::from(self.history()) * u64::from(self.streams) * u64::from(self.hidden) * 2
     }
+
+    /// Bytes `ple_prefill_commit` reads and writes after `tokens` tokens: the ring rows they filled, twice.
+    pub fn commit_bytes(&self, tokens: u32) -> u64 {
+        2 * u64::from(tokens.min(self.history())) * u64::from(self.streams) * u64::from(self.hidden) * 2
+    }
 }
 
 /// Blocks per SM that the row kernels and the PLE apply launch in total. The apply timed the same
