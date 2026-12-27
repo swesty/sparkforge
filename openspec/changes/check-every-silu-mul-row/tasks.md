@@ -15,8 +15,8 @@
 
 - [x] 3.1 `verify configs/qwen3.8-flash-next-nvfp4.json` passes `silu_mul` at `--prefill-tokens` 2048 and 32768.
 - [x] 3.2 A `silu_mul` that gets only the last row wrong fails the new check, and is run through the old one for comparison.
-- [ ] 3.3 A `silu_mul` that writes nothing at one row fails the check.
-- [ ] 3.4 `verify configs/qwen3.8-flash-next-nvfp4.json --bench` passes at the final code.
+- [x] 3.3 A `silu_mul` that writes nothing at one row fails the check.
+- [x] 3.4 `verify configs/qwen3.8-flash-next-nvfp4.json --bench` passes at the final code.
 
 ## 4. Record
 
