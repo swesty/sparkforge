@@ -1,0 +1,240 @@
+//! A prompt chunk through Flash Next's input stages (OpenSpec change `add-input-prefill`): the token
+//! embedding, and the PLE stage (row decode, key and value projections, the gated causal
+//! convolution and its history ring). Buffers are raw device ranges, because a chunk's values live
+//! in one arena; every range is checked before the first launch.
+use crate::plan::InputPrefillPlan;
+use anyhow::{ensure, Result};
+
+/// A device range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub ptr: u64,
+    pub bytes: u64,
+}
+
+/// The embedding's buffers.
+#[derive(Debug, Clone, Copy)]
+pub struct EmbedChunk {
+    /// BF16 `[vocab][H]`, and the chunk's I32 token ids.
+    pub table: Span,
+    pub token_ids: Span,
+    /// I32 token ids by position, written at the chunk's positions.
+    pub history: Span,
+    /// BF16 `[tokens][S][H]`, written.
+    pub wide: Span,
+}
+
+/// The PLE module's weights, as the checkpoint stores them.
+#[derive(Debug, Clone, Copy)]
+pub struct PleWeights {
+    pub global_scale: Span,
+    pub key: Span,
+    pub value: Span,
+    pub query_norm: Span,
+    pub key_norm: Span,
+    pub conv_norm: Span,
+    pub filter: Span,
+}
+
+/// The pending block output that the PLE stage first adds to the residual.
+#[derive(Debug, Clone, Copy)]
+pub struct Pending {
+    /// BF16 `[tokens][H]`.
+    pub block: Span,
+    /// BF16, `S` values at the start of each of `tokens` rows of `stride` elements.
+    pub injection: Span,
+    pub stride: u32,
+}
+
+/// The PLE stage's buffers. `embedding`, `key`, `value` and `tail` are scratch.
+#[derive(Debug, Clone, Copy)]
+pub struct PleChunk {
+    /// The packed table rows in the reader's order: every token's values, then every token's scales.
+    pub rows: Span,
+    /// BF16 `[tokens][S][H]`.
+    pub state: Span,
+    pub pending: Option<Pending>,
+    pub embedding: Span,
+    pub key: Span,
+    pub value: Span,
+    /// The convolution's history ring, read and written, and its replacement rows.
+    pub history: Span,
+    pub tail: Span,
+    /// BF16 `[tokens][S][H]`, written. Not `state`: a block reads rows that another block finishes.
+    pub out: Span,
+}
+
+/// One buffer of a call: its name, range, the bytes the call uses, its alignment and whether it is written.
+struct Use(&'static str, Span, u64, u64, bool);
+
+fn check(tokens: u32, start: u32, plan: &InputPrefillPlan, uses: &[Use]) -> Result<()> {
+    ensure!((1..=plan.tokens).contains(&tokens), "a chunk of {tokens} tokens is not in 1..={}", plan.tokens);
+    ensure!(start.checked_add(tokens).is_some_and(|end| end <= i32::MAX as u32), "{tokens} tokens from position {start} pass the last position");
+    for &Use(name, span, need, align, _) in uses {
+        ensure!(span.bytes >= need, "{name} holds {} bytes; {tokens} tokens need {need}", span.bytes);
+        ensure!(span.ptr != 0 && span.ptr.is_multiple_of(align), "{name} at {:#x} is not {align}-byte aligned", span.ptr);
+        ensure!(span.ptr.checked_add(need).is_some(), "{name} at {:#x} passes the end of memory", span.ptr);
+    }
+    for (i, a) in uses.iter().enumerate().filter(|(_, u)| u.4) {
+        for (_, b) in uses.iter().enumerate().filter(|&(j, _)| j != i) {
+            ensure!(a.1.ptr + a.2 <= b.1.ptr || b.1.ptr + b.2 <= a.1.ptr, "{} is written and overlaps {}", a.0, b.0);
+        }
+    }
+    Ok(())
+}
+
+/// Fails unless every buffer holds `tokens` tokens from position `start`, is aligned for the
+/// kernel, and no written buffer overlaps another.
+pub fn check_embed(plan: &InputPrefillPlan, x: &EmbedChunk, start: u32, tokens: u32) -> Result<()> {
+    let (t, row) = (u64::from(tokens), u64::from(plan.hidden) * 2);
+    check(tokens, start, plan, &[
+        Use("the embedding table", x.table, row, 16, false),
+        Use("the token ids", x.token_ids, t * 4, 4, false),
+        Use("the token history", x.history, (u64::from(start) + t) * 4, 4, true),
+        Use("the embedded rows", x.wide, t * row * u64::from(plan.streams), 16, true),
+    ])
+}
+
+/// [`check_embed`] for the PLE stage.
+pub fn check_ple(plan: &InputPrefillPlan, w: &PleWeights, x: &PleChunk, start: u32, tokens: u32) -> Result<()> {
+    let u = u64::from;
+    let (t, h, s, emb) = (u(tokens), u(plan.hidden), u(plan.streams), u(plan.embed));
+    let wide = s * h;
+    let mut uses = vec![
+        Use("the global scale", w.global_scale, 4, 4, false),
+        Use("the key projection", w.key, wide * emb * 2, 16, false),
+        Use("the value projection", w.value, h * emb * 2, 16, false),
+        Use("the query norm", w.query_norm, wide * 4, 16, false),
+        Use("the key norm", w.key_norm, wide * 4, 16, false),
+        Use("the convolution norm", w.conv_norm, wide * 4, 16, false),
+        Use("the convolution filter", w.filter, wide * u(plan.taps) * 2, 16, false),
+        Use("the packed rows", x.rows, t * (emb / 2 + emb / 16), 4, false),
+        Use("the residual", x.state, t * wide * 2, 16, false),
+        Use("the decoded rows", x.embedding, t * emb * 2, 16, true),
+        Use("the keys", x.key, t * wide * 2, 16, true),
+        Use("the values", x.value, t * h * 2, 16, true),
+        Use("the history ring", x.history, plan.ring_bytes(), 16, true),
+        Use("the ring's new rows", x.tail, plan.ring_bytes(), 16, true),
+        Use("the output", x.out, t * wide * 2, 16, true),
+    ];
+    if let Some(p) = &x.pending {
+        ensure!(p.stride >= plan.streams && p.stride <= i32::MAX as u32, "injection rows of {} values cannot hold {} streams", p.stride, plan.streams);
+        uses.push(Use("the pending block output", p.block, t * h * 2, 16, false));
+        uses.push(Use("the injection", p.injection, (t.saturating_sub(1) * u(p.stride) + s) * 2, 2, false));
+    }
+    check(tokens, start, plan, &uses)
+}
+
+#[cfg(feature = "cuda")]
+pub use device::InputPrefill;
+
+#[cfg(feature = "cuda")]
+mod device {
+    use super::*;
+    use crate::codegen::{Generated, KernelEntry, INPUT_PREFILL_KERNELS};
+    use crate::plan::{GemmTile, Plan};
+    use crate::runtime::Engine;
+    use anyhow::Context;
+    use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
+
+    /// The input prefill kernels of one plan, loaded.
+    pub struct InputPrefill<'a> {
+        pub(crate) plan: &'a InputPrefillPlan,
+        engine: &'a Engine,
+        kernels: [(&'a KernelEntry, &'a CudaFunction); INPUT_PREFILL_KERNELS.len()],
+    }
+
+    impl<'a> InputPrefill<'a> {
+        /// Fails unless `g` is what `p` generates, `e` compiled it, and `p` plans the input stages.
+        pub fn new(p: &'a Plan, g: &'a Generated, e: &'a Engine) -> Result<Self> {
+            crate::prefill::check_origin(p, g, e)?;
+            let plan = p.input_prefill.as_ref().context("the plan has no input prefill")?;
+            let found = INPUT_PREFILL_KERNELS.iter().map(|name| {
+                let entry = g.kernels.iter().find(|k| k.entry == *name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;
+                Ok((entry, e.func(name).with_context(|| format!("{name} is not loaded"))?))
+            }).collect::<Result<Vec<_>>>()?;
+            Ok(Self { plan, engine: e, kernels: found.try_into().ok().expect("one per name") })
+        }
+
+        fn config(&self, kernel: usize, grid: [u32; 3]) -> LaunchConfig {
+            let k = self.kernels[kernel].0;
+            LaunchConfig { grid_dim: grid.into(), block_dim: (k.block, 1, 1), shared_mem_bytes: k.dyn_smem }
+        }
+
+        /// Embeds the chunk's tokens at positions `start..start + tokens` and records their ids.
+        ///
+        /// # Safety
+        ///
+        /// Every range must be live device memory of the engine's context until the launch has
+        /// finished, and every token id must be a row of the table.
+        pub unsafe fn embed(&self, x: &EmbedChunk, start: u32, tokens: u32) -> Result<()> {
+            check_embed(self.plan, x, start, tokens)?;
+            let (k, f) = self.kernels[0];
+            let (start, tokens) = (start as i32, tokens as i32);
+            unsafe {
+                self.engine.stream().launch_builder(f).arg(&x.table.ptr).arg(&x.token_ids.ptr).arg(&start).arg(&x.history.ptr).arg(&x.wide.ptr).arg(&tokens)
+                    .launch(self.config(0, k.grid))?
+            };
+            Ok(())
+        }
+
+        /// The whole PLE stage for the chunk at positions `start..start + tokens`.
+        ///
+        /// # Safety
+        ///
+        /// Every range must be live device memory of the engine's context until the launches have
+        /// finished.
+        pub unsafe fn ple(&self, w: &PleWeights, x: &PleChunk, start: u32, tokens: u32) -> Result<()> {
+            check_ple(self.plan, w, x, start, tokens)?;
+            unsafe {
+                self.gather(w, x, tokens)?;
+                self.project(false, w, x, tokens)?;
+                self.project(true, w, x, tokens)?;
+                self.apply(w, x, start, tokens)?;
+                self.commit(x, start, tokens)
+            }
+        }
+
+        // The stage's launches, for `verify` to time one by one. Each relies on `check_ple`.
+
+        pub(crate) unsafe fn gather(&self, w: &PleWeights, x: &PleChunk, tokens: u32) -> Result<()> {
+            let (k, f) = self.kernels[1];
+            let tokens = tokens as i32;
+            unsafe {
+                self.engine.stream().launch_builder(f).arg(&x.rows.ptr).arg(&w.global_scale.ptr).arg(&x.embedding.ptr).arg(&tokens).launch(self.config(1, k.grid))?
+            };
+            Ok(())
+        }
+
+        /// The key projection, or the value projection.
+        pub(crate) unsafe fn project(&self, value: bool, w: &PleWeights, x: &PleChunk, tokens: u32) -> Result<()> {
+            let (i, tile, weight, out): (_, &GemmTile, _, _) = if value { (3, &self.plan.value, w.value, x.value) } else { (2, &self.plan.key, w.key, x.key) };
+            let grid = crate::prefill::grid(tile, tokens as usize);
+            let tokens = tokens as i32;
+            unsafe {
+                self.engine.stream().launch_builder(self.kernels[i].1).arg(&x.embedding.ptr).arg(&weight.ptr).arg(&out.ptr).arg(&tokens)
+                    .launch(self.config(i, [grid, 1, 1]))?
+            };
+            Ok(())
+        }
+
+        pub(crate) unsafe fn apply(&self, w: &PleWeights, x: &PleChunk, start: u32, tokens: u32) -> Result<()> {
+            let (k, f) = self.kernels[4];
+            let (start, tokens) = (start as i32, tokens as i32);
+            let (block, injection, stride) = x.pending.map_or((0, 0, 0), |p| (p.block.ptr, p.injection.ptr, p.stride as i32));
+            unsafe {
+                self.engine.stream().launch_builder(f).arg(&x.state.ptr).arg(&block).arg(&injection).arg(&stride).arg(&x.key.ptr).arg(&x.value.ptr)
+                    .arg(&w.query_norm.ptr).arg(&w.key_norm.ptr).arg(&w.conv_norm.ptr).arg(&w.filter.ptr).arg(&start).arg(&x.history.ptr).arg(&x.tail.ptr)
+                    .arg(&x.out.ptr).arg(&tokens).launch(self.config(4, k.grid))?
+            };
+            Ok(())
+        }
+
+        pub(crate) unsafe fn commit(&self, x: &PleChunk, start: u32, tokens: u32) -> Result<()> {
+            let (k, f) = self.kernels[5];
+            let (start, tokens) = (start as i32, tokens as i32);
+            unsafe { self.engine.stream().launch_builder(f).arg(&x.tail.ptr).arg(&start).arg(&x.history.ptr).arg(&tokens).launch(self.config(5, k.grid))? };
+            Ok(())
+        }
+    }
+}

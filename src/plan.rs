@@ -819,6 +819,97 @@ pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefil
     })
 }
 
+/// Flash Next's input stages over a prompt chunk: the token embedding and the PLE n-gram injection
+/// (OpenSpec change `add-input-prefill`). The two PLE projections are BF16 prefill GEMMs whose
+/// tiles live only here, like the MoE layer's.
+#[derive(Debug, Clone, Serialize)]
+pub struct InputPrefillPlan {
+    /// Most tokens one call takes.
+    pub tokens: u32,
+    pub hidden: u32,
+    pub streams: u32,
+    /// Elements of one token's decoded n-gram rows, all heads together.
+    pub embed: u32,
+    /// The causal convolution's taps and the tokens between two of them.
+    pub taps: u32,
+    pub dilation: u32,
+    /// `gemm_ple_key_proj`: N = streams x hidden, K = embed.
+    pub key: GemmTile,
+    /// `gemm_ple_value_proj`: N = hidden, K = embed.
+    pub value: GemmTile,
+    /// Blocks of `embed_prefill` and `ple_prefill_gather`, one row at a time each.
+    pub row_blocks: u32,
+    /// Blocks of `ple_prefill_apply`: a whole number of runs for each stream and each residue of the
+    /// position modulo the dilation.
+    pub apply_blocks: u32,
+}
+
+impl InputPrefillPlan {
+    /// Rows of the convolution's history ring.
+    pub fn history(&self) -> u32 {
+        (self.taps - 1) * self.dilation
+    }
+
+    /// Bytes of the ring, and of the scratch rows that replace it after a chunk.
+    pub fn ring_bytes(&self) -> u64 {
+        u64::from(self.history()) * u64::from(self.streams) * u64::from(self.hidden) * 2
+    }
+}
+
+/// Blocks per SM that the row kernels and the PLE apply launch in total. The apply timed the same
+/// from 4 to 12 (5.15 to 5.23 ms at 16,384 tokens on spark-5, probes SHA-1364-ple-prefill), and
+/// each block repeats `taps - 1` tokens, so it takes a middle value.
+const INPUT_PREFILL_BLOCKS_PER_SM: u32 = 6;
+const INPUT_PREFILL_ROW_BLOCKS_PER_SM: u32 = 4;
+
+/// The input stages' prefill plan, or None with a note that names what is missing.
+fn plan_input_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, notes: &mut Vec<String>) -> Option<InputPrefillPlan> {
+    let h = m.hybrid.as_ref()?;
+    let (hidden, streams, embed) = (m.hidden, h.hc.streams, h.ple.embed_dim);
+    let formats = Formats::new(m);
+    let mut missing: Vec<String> = vec![];
+    if formats.embed() != WeightFormat::Bf16 {
+        missing.push(format!("the token embedding is stored as {}, not BF16", format_slug(formats.embed()).to_uppercase()));
+    }
+    if !matches!(formats.ple_table(), WeightFormat::Nvfp4 | WeightFormat::Nvfp4WeightOnly) || !h.ple.head_dim().is_multiple_of(16) {
+        missing.push("the n-gram table is not packed NVFP4 in rows of whole 16-element blocks".into());
+    }
+    for name in ["ple_key_proj", "ple_value_proj"] {
+        if !ls.iter().any(|l| l.name == name && l.format == WeightFormat::Bf16) {
+            missing.push(format!("{name} is not BF16"));
+        }
+    }
+    // A thread owns 8 elements of a row, and a block one row.
+    for (what, width) in [("hidden width", hidden), ("n-gram embedding width", embed)] {
+        if width == 0 || !width.is_multiple_of(256) || width / 8 > t.max_threads_per_block {
+            missing.push(format!("the {what} {width} is not a multiple of 256 up to {}", 8 * t.max_threads_per_block));
+        }
+    }
+    if h.ple.conv_kernel < 2 || h.ple.ngram_size == 0 || streams == 0 || tokens == 0 {
+        missing.push("the convolution has no earlier tap, or there is no stream or token".into());
+    }
+    let mut tile = |name: &str, n: u32| {
+        let l = Linear { name: name.into(), n, k: embed, copies: 1, active: 1, format: WeightFormat::Bf16, per_token: 1 };
+        // Only a tile whose BN divides N is generated.
+        let tile = plan_gemm_where(&l, tokens, t, true);
+        if tile.is_none() {
+            missing.push(format!("gemm_{name} ({n} x {embed}) has no legal BF16 prefill GEMM tile on {}", t.name));
+        }
+        tile
+    };
+    let (key, value) = (tile("ple_key_proj", streams * hidden), tile("ple_value_proj", hidden));
+    if !missing.is_empty() {
+        notes.push(format!("no input prefill plan (token embedding and PLE over a prompt chunk): {}", missing.join("; ")));
+        return None;
+    }
+    let runs = streams * h.ple.ngram_size;
+    Some(InputPrefillPlan {
+        tokens, hidden, streams, embed, taps: h.ple.conv_kernel, dilation: h.ple.ngram_size, key: key?, value: value?,
+        row_blocks: INPUT_PREFILL_ROW_BLOCKS_PER_SM * t.sm_count,
+        apply_blocks: (INPUT_PREFILL_BLOCKS_PER_SM * t.sm_count).div_ceil(runs) * runs,
+    })
+}
+
 /// Static shared memory of `moe_combine`: one f32 per warp of its 256 threads.
 pub const MOE_COMBINE_SMEM: u32 = 256 / 32 * 4;
 
@@ -1039,6 +1130,9 @@ pub struct Plan {
     /// The whole MoE layer at prefill around the grouped routed experts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moe_layer_prefill: Option<MoeLayerPrefillPlan>,
+    /// The token embedding and PLE over a prompt chunk (hybrid models whose formats and widths fit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_prefill: Option<InputPrefillPlan>,
     pub norm: NormPlan,
     pub budget: Budget,
     /// Every distinct decode op of a hybrid plan, with shapes and bytes per token.
@@ -2259,6 +2353,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         .map(|l| moe_router_widths.iter().filter_map(|w| plan_moe_mixed_width(l, w, t, &mut notes)).collect()).unwrap_or_default();
     let moe_prefill = plan_moe_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
     let moe_layer_prefill = plan_moe_prefill_layer(m, &ls, moe_prefill.as_ref(), t, &mut notes);
+    let input_prefill = plan_input_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
     if gdn.is_some() {
         // The conv1d runs in the epilogue of the fused input projection, and the gated RMSNorm at
@@ -2346,6 +2441,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         moe_layer,
         moe_prefill,
         moe_layer_prefill,
+        input_prefill,
         norm: plan_norm(m.hidden, t),
         budget: Budget {
             weight_gib: weight_bytes / (1u64 << 30) as f64,
