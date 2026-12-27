@@ -616,7 +616,9 @@ fn read_open_routes(path: &std::path::Path, mut file: std::fs::File, experts: u3
 /// `O_NONBLOCK` on Unix, so a path swapped for a named pipe after the lookup cannot block it, and
 /// [`open_checked`] then checks that the handle is the regular file the lookup found. A path
 /// swapped for a device in the moment between the lookup and the open is opened once before that
-/// check rejects it: an accepted residual risk (design.md of `check-opened-route-files`).
+/// check rejects it: an accepted residual risk (design.md of `check-opened-route-files`). The lookup
+/// and the open both follow symlinks, so that risk extends to every directory on the resolved path,
+/// not only the route directory (codex-review fp:8e215b9a7344).
 /// `Ok(None)` when the path does not exist (a dangling symlink included); any other failure to look
 /// it up fails naming the path.
 fn open_route_file(path: &std::path::Path) -> Result<Option<std::fs::File>> {
