@@ -153,7 +153,8 @@ enum Cmd {
         /// Tokens of PLE rows to read in the disk-mode timing (1 to 1048576).
         #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u32).range(1..=1 << 20))]
         gather_tokens: u32,
-        /// Maximum pending io_uring reads. Zero selects serial pread.
+        /// Maximum pending io_uring reads of each reader thread, so up to this times
+        /// --gather-threads in all. Zero selects serial pread.
         #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(0..=256))]
         gather_queue_depth: u32,
         /// Reader threads for a gather of more reads than the queue depth, each with its own ring.
@@ -1045,7 +1046,8 @@ fn main() -> Result<()> {
             }
             if mode == load_plan::PleMode::Disk {
                 let mut reader = load_plan::PleReader::with_threads(gather_queue_depth, gather_threads)?;
-                println!("PLE gather backend: {} (requested depth {gather_queue_depth}, {} of {gather_threads} threads)", reader.backend(), reader.threads());
+                println!("PLE gather backend: {} (requested depth {gather_queue_depth}), {} threads for {gather_tokens} tokens ({} of {gather_threads} set up)",
+                    reader.backend(), reader.threads_for(&lp.ple_table, lp.ple_table.gather_size(gather_tokens)?.0), reader.threads());
                 if let Some(reason) = reader.fallback_reason() {
                     eprintln!("PLE io_uring setup failed: {reason}");
                 }

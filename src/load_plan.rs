@@ -249,7 +249,27 @@ impl PleReader {
         if depth == 0 { 0 } else { u64::from(threads) * Self::WORKSPACE_BYTES }
     }
 
-    /// Threads a large gather uses: 1 on the serial path.
+    /// Reads each thread runs of a gather of `reads`: whole batches, so a split gather submits no
+    /// more batches than one thread would. At least `reads` when one thread runs them all.
+    #[cfg(target_os = "linux")]
+    fn reads_per_thread(&self, reads: usize) -> usize {
+        let batches = reads.div_ceil(self.depth).max(1);
+        batches.div_ceil(self.rings.len().min(batches)) * self.depth
+    }
+
+    /// Threads that a gather of `rows` rows of `table` runs on: 1 on the serial path and for a
+    /// gather of one batch.
+    pub fn threads_for(&self, table: &PleTable, rows: usize) -> usize {
+        #[cfg(target_os = "linux")]
+        if !self.rings.is_empty() {
+            let reads = rows * table.row_bytes.len();
+            return reads.div_ceil(self.reads_per_thread(reads)).max(1);
+        }
+        let _ = (table, rows);
+        1
+    }
+
+    /// Threads the reader can use, one per ring: 1 on the serial path.
     pub fn threads(&self) -> usize {
         #[cfg(target_os = "linux")]
         return self.rings.len().max(1);
@@ -290,9 +310,7 @@ impl PleReader {
         if reads == 0 {
             return Ok(());
         }
-        // Whole batches per thread, so a split gather submits no more batches than one thread would.
-        let batches = reads.div_ceil(self.depth);
-        let per = batches.div_ceil(self.rings.len().min(batches)) * self.depth;
+        let per = self.reads_per_thread(reads);
         if per >= reads {
             return self.rings[0].gather(table, ck, rows, 0..reads, out);
         }
