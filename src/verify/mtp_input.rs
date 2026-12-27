@@ -7,7 +7,7 @@
 //! the GPU's previous stage, the norms must round once (vLLM's `(x * r * (1 + w)).to(bf16)`, not
 //! HF's rounding of `x * r` first), and the add must have the bits of an f32 sum rounded to BF16, as
 //! torch's BF16 add has.
-use super::{bf2f, cfg, f2bf, kernel, max_err, time_us, Ctx};
+use super::{bf2f, cfg, f2bf, kernel, max_err, max_err_scaled, time_us, Ctx};
 use anyhow::Result;
 use cudarc::driver::PushKernelArg;
 
@@ -145,7 +145,9 @@ impl Ctx<'_> {
         }
         let (e_ref, y_ref) = (matvec(&w_fe, &emb_ref, h, h), matvec(&w_fh, &hid_ref, h, h));
         let out_ref: Vec<f64> = (0..rows * st * h).map(|i| (rnd(y_ref[i]) + rnd(e_ref[(i / (st * h)) * h + i % h])) as f64).collect();
-        let e2e_err = max_err(&out_gpu.iter().map(|&v| bf2f(v)).collect::<Vec<_>>(), &out_ref);
+        // Against the tensor's scale: a stream where y and e cancel turns a one-ulp difference in
+        // either projection into a large relative error (`max_err_scaled`).
+        let e2e_err = max_err_scaled(&out_gpu.iter().map(|&v| bf2f(v)).collect::<Vec<_>>(), &out_ref);
         let err = if add_diff == 0 { e_err.max(y_err).max(e2e_err) } else { f64::INFINITY };
         let add_us = if self.o.bench {
             Some(time_us(&s, 200, |_| {
