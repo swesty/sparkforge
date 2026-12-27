@@ -59,7 +59,7 @@ See proposal.md (Why). The numbers below come from the research recorded in the 
 
 5. **Prefill in exact-length chunks, one graph per chunk.** A prompt is split into chunks of the planned size (16K by default) and one shorter final chunk. Each chunk's graph is captured at its real token count, after the kernels' fixed-size checks and allocations. A chunk of the same length as an earlier one replays that graph. No launch covers a position past the prompt, so no kernel masks anything and the committed length advances by the chunk's length.
    - *Cost* [obs, spark-5, 2026-12-27, sparkforge-probes `SHA-1361-flash-next-prefill/graph-capture.log`]: for 1,000 kernel nodes with 256 B of arguments, capture 0.30-0.34 ms, instantiate 0.47-0.55 ms, first launch 0.77-0.81 ms; the worst of 30 was 3.1 ms for all three. The kernels did no work, so this is launch overhead only.
-   - *Data-dependent routing* [obs, spark-5]: the MoE prefill layer, captured on one input, replays bitwise equal to direct calls on another input with other routes and tile counts (`tests/prefill_graph_gpu.rs`, 1, 100 and 4,096 tokens).
+   - *Data-dependent routing* [obs, spark-5]: the MoE prefill layer, captured on one input, replays bitwise equal to direct calls on another input with other routes and tile counts (`tests/prefill_graph_gpu.rs`, 1, 100, 4,096 and 16,384 tokens).
    - *Alternative, the earlier decision:* one graph at the planned size, with the real token count in the step header and every kernel masking positions past it. Rejected: the merged prompt kernels take the token count by value and size their grids from it, and a short prompt would pay for a whole 16K pass.
    - *Alternative:* finish the tail with M=1 decode steps. Rejected: up to 16K serial steps.
 

@@ -1046,8 +1046,8 @@ fn main() -> Result<()> {
             }
             if mode == load_plan::PleMode::Disk {
                 let mut reader = load_plan::PleReader::with_threads(gather_queue_depth, gather_threads)?;
-                println!("PLE gather backend: {} (requested depth {gather_queue_depth}), {} threads for {gather_tokens} tokens ({} of {gather_threads} set up)",
-                    reader.backend(), reader.threads_for(&lp.ple_table, lp.ple_table.gather_size(gather_tokens)?.0), reader.threads());
+                println!("PLE gather backend: {} (requested depth {gather_queue_depth}), {} threads for {gather_tokens} tokens ({} of {gather_threads} rings set up)",
+                    reader.backend(), reader.threads_for(&lp.ple_table, lp.ple_table.gather_size(gather_tokens)?.0), reader.rings());
                 if let Some(reason) = reader.fallback_reason() {
                     eprintln!("PLE io_uring setup failed: {reason}");
                 }

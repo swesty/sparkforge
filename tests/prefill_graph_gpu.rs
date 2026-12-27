@@ -17,7 +17,7 @@ use sparkforge::{codegen, config::ModelSpec, runtime::Engine, target::GB10};
 /// equal to a direct call.
 #[test]
 fn a_captured_moe_layer_replays_bitwise_on_tokens_it_was_not_captured_with() {
-    const T: u32 = 4096;
+    const T: u32 = 16_384;
     let spec = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
     let p = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: T, ctx: T, verify_rows: vec![] });
     let (l, g) = (p.moe_layer_prefill.clone().unwrap(), p.moe_prefill.clone().unwrap());
@@ -45,7 +45,7 @@ fn a_captured_moe_layer_replays_bitwise_on_tokens_it_was_not_captured_with() {
     let w = LayerWeights { router: &router, gate: &gate, shared: &shared.layers[0], experts: &grouped };
     let mut scratch = MoePrefillScratch::new(&s, &l, &g, true).unwrap();
 
-    for tokens in [1u32, 100, T] {
+    for tokens in [1u32, 100, 4096, T] {
         let n = tokens as usize * h;
         let inputs = [rng.bf16(n), rng.bf16(n)];
         let mut x = s.memcpy_stod(&inputs[0]).unwrap();
