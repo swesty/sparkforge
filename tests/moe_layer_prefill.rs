@@ -590,6 +590,19 @@ fn run_in_child(test: &str, var: &str, dir: &std::path::Path) {
     assert!(out.status.success() && text.contains("1 passed"), "{text}");
 }
 
+/// Lowers this process's soft open-file limit to `want`, or to its hard limit if that is lower, and
+/// keeps the hard limit it inherited: an unprivileged process cannot raise its hard limit, so a
+/// test that asked for more would fail in setup (codex-review fp:72d6a3a1ebf1).
+#[cfg(unix)]
+fn lower_open_file_limit(want: libc::rlim_t) {
+    let mut lim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: getrlimit writes into the rlimit this passes.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) }, 0, "getrlimit");
+    lim.rlim_cur = want.min(lim.rlim_max);
+    // SAFETY: a valid rlimit for this process alone, with the hard limit unchanged.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0, "setrlimit");
+}
+
 /// The environment variable that runs [`a_route_path_that_is_not_a_regular_file_fails_before_any_open`]'s
 /// child half.
 const ROUTE_NO_FD_CHILD: &str = "SPARKFORGE_ROUTE_NO_FD_CHILD";
@@ -604,9 +617,7 @@ fn a_route_path_that_is_not_a_regular_file_fails_before_any_open() {
     let cases = ["fifo", "dir", "dev"];
     if let Some(d) = std::env::var_os(ROUTE_NO_FD_CHILD) {
         let d = std::path::PathBuf::from(d);
-        let lim = libc::rlimit { rlim_cur: 64, rlim_max: 64 };
-        // SAFETY: a valid rlimit for this child process alone.
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0, "setrlimit");
+        lower_open_file_limit(64);
         // SAFETY: dup of stderr, which is open; the copies are never closed, so no descriptor is free.
         while unsafe { libc::dup(2) } >= 0 {}
         let reg = d.join("reg").join("l00.bin");
@@ -651,9 +662,7 @@ fn a_full_route_directory_reads_under_a_low_descriptor_limit() {
         let dir = std::path::PathBuf::from(dir);
         // The descriptors open now, plus 8: fewer than the 48 files.
         let open = std::fs::read_dir("/dev/fd").unwrap().count() as libc::rlim_t;
-        let lim = libc::rlimit { rlim_cur: open + 8, rlim_max: open + 8 };
-        // SAFETY: a valid rlimit for this process alone.
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) }, 0, "setrlimit");
+        lower_open_file_limit(open + 8);
         let got: Vec<u32> = read_route_dir(&dir, 48, 8, 2).unwrap().into_iter().map(|(l, _)| l).collect();
         assert_eq!(got, (0..48).collect::<Vec<_>>());
         return;
