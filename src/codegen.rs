@@ -2830,6 +2830,16 @@ const GDN_CONV_STORE: &str = r#"
       y[row] = yv;
     }"#;
 
+// u with exp(u) = exp(A_log) softplus(a + dt_bias), from al = A_log and the halves ha and hd of the other
+// two: the text that `gdn_recurrence` (whose comment explains it) and `gdn_prefill` share.
+const GDN_GATE: &str = r#"  const float xs = add_ieee(ha, hd), xb = sub_ieee(xs, ha);
+  const float xt = isfinite(xs) ? add_ieee(sub_ieee(ha, sub_ieee(xs, xb)), sub_ieee(hd, xb)) : 0.f;
+  const bool xt_pos = __float_as_int(xt) > 0, xt_neg = __float_as_uint(xt) > 0x80000000u;
+  const float u = xs > 10.f || (xs == 10.f && xt_pos) ? al + (__logf(xs) + 0.69314718f)
+                : xs < -10.f || (xs == -10.f && xt_neg) ? fmaf(2.f, xs, al) + 2.f * xt
+                : al + __logf(log1pf(__expf(2.f * (xs + xt))));
+"#;
+
 const GDN_REC: &str = r#"
 namespace gdn_ns {
 constexpr int HK = @HK@, HV = @HV@, DK = @DK@, DV = @DV@, WARPS = @WARPS@, ROWS = DV / WARPS, G = HV / HK;
@@ -2910,13 +2920,7 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   // fork's inf x 0 is NaN; this form still gives 1).
   const float al = __bfloat162float(A_log[hv]);
   const float ha = half_ieee(in[QKV + VD + hv]), hd = half_ieee(dt_bias[hv]);
-  const float xs = add_ieee(ha, hd), xb = sub_ieee(xs, ha);
-  const float xt = isfinite(xs) ? add_ieee(sub_ieee(ha, sub_ieee(xs, xb)), sub_ieee(hd, xb)) : 0.f;
-  const bool xt_pos = __float_as_int(xt) > 0, xt_neg = __float_as_uint(xt) > 0x80000000u;
-  const float u = xs > 10.f || (xs == 10.f && xt_pos) ? al + (__logf(xs) + 0.69314718f)
-                : xs < -10.f || (xs == -10.f && xt_neg) ? fmaf(2.f, xs, al) + 2.f * xt
-                : al + __logf(log1pf(__expf(2.f * (xs + xt))));
-  const float e = __expf(-__expf(u));
+@GATE@  const float e = __expf(-__expf(u));
   const float beta = 1.f / (1.f + __expf(-__bfloat162float(in[QKV + VD + HV + hv])));
   // Decay first, as the reference does (the undecayed h k can exceed FP32 when e h does not); then
   // a = (e h) k, d = beta (v - a), h' = e h + d k (stored), and o = h' q from the updated state, as
@@ -4346,7 +4350,7 @@ pub fn staged_width_module(p: &Plan, g: &Generated, staging: Staging) -> Generat
 /// The Gated DeltaNet recurrence kernel for `d`, with the model's RMSNorm epsilon.
 fn gdn_rec_source(d: &crate::plan::GdnPlan, eps: f64) -> String {
     fill(GDN_REC, &[("HK", d.key_heads.to_string()), ("HV", d.value_heads.to_string()), ("DK", d.key_head_dim.to_string()), ("DV", d.value_head_dim.to_string()),
-        ("WARPS", d.warps.to_string()), ("EPS", format!("{:e}f", eps as f32))])
+        ("WARPS", d.warps.to_string()), ("EPS", format!("{:e}f", eps as f32)), ("GATE", GDN_GATE.into())])
 }
 
 /// The kernel of `moe_router_m<M>` (design D5), after the M = 1 router's namespace (renamed, with
@@ -5257,6 +5261,10 @@ pub fn generate(p: &Plan) -> Generated {
         if let Some(x) = &p.hc_prefill {
             src += &hc_prefill_source(x, m.rms_eps);
             kernels.extend(hc_prefill_entries(x));
+        }
+        if let Some(d) = &p.gdn_prefill {
+            src += &gdn_prefill_source(d);
+            kernels.push(gdn_prefill_entry(d));
         }
         let mut h = Sha256::new();
         // Nothing is generated, so the plan itself (formats, budget) is what distinguishes two
@@ -6620,4 +6628,410 @@ pub fn input_prefill_entries(i: &crate::plan::InputPrefillPlan) -> Vec<KernelEnt
         e("ple_prefill_apply", [i.apply_blocks, 1, 1], i.hidden / 8, 0, PLE_PREFILL_APPLY_ARGS),
         e("ple_prefill_commit", [(i.streams * i.hidden / 8).div_ceil(256), i.history(), 1], 256, 0, PLE_PREFILL_COMMIT_ARGS),
     ]
+}
+
+/// The Gated DeltaNet prefill kernel.
+pub const GDN_PREFILL_KERNEL: &str = "gdn_prefill";
+/// Arguments of `gdn_prefill`, in launch order.
+pub const GDN_PREFILL_ARGS: [&str; 10] = ["in", "conv_w", "conv_in", "A_log", "dt_bias", "norm_w", "state", "conv_out", "y", "tokens"];
+
+const GDN_PREFILL: &str = r#"
+namespace gdn_prefill_ns {
+using namespace gdn_ns;  // the shape and the scaling and IEEE helpers of gdn_recurrence
+constexpr int C = @C@, SW = @SW@, PW = @PW@, THREADS = (SW + PW) * 32, IN = @IN@;
+static_assert(C == 16 && SW == 8 && PW == 8 && DV == 128 && IN % 8 == 0, "Gated DeltaNet prefill shape");
+// The floor of a decay exponent: e^-110 is 0 in FP32, and sums of 16 keep about 1e-4.
+constexpr float G_MIN = -110.f;
+__device__ __forceinline__ float hi(unsigned x) { return __uint_as_float(x & 0xffff0000u); }
+__device__ __forceinline__ float lo(unsigned x) { return __uint_as_float(x << 16); }
+__device__ __forceinline__ unsigned pack(float a, float b) {
+  return (unsigned)__bfloat16_as_ushort(__float2bfloat16(a)) | ((unsigned)__bfloat16_as_ushort(__float2bfloat16(b)) << 16);
+}
+// Rounds to TF32, whose low 13 bits the tensor core drops.
+__device__ __forceinline__ float tf(float x) { return __uint_as_float(__float_as_uint(x) + 0x1000u); }
+// c += a b, all in the accumulator's layout: [0] = (r, 2c), [1] = (r, 2c + 1), [2] and [3] = the same of row
+// r + 8. a and b hold TF32 values.
+__device__ __forceinline__ void mma_tf32(float (&c)[4], const float (&a)[4], float b0, float b1) {
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "f"(a[0]), "f"(a[2]), "f"(a[1]), "f"(a[3]), "f"(b0), "f"(b1));
+}
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const bf16* a, const bf16* b) {
+  unsigned x[4], w[2];
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "r"((unsigned)__cvta_generic_to_shared(a)));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(w[0]), "=r"(w[1]) : "r"((unsigned)__cvta_generic_to_shared(b)));
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(x[0]), "r"(x[1]), "r"(x[2]), "r"(x[3]), "r"(w[0]), "r"(w[1]));
+}
+// f += x w over 8 BF16 pairs.
+__device__ __forceinline__ void add8(float (&f)[8], uint4 x, uint4 w) {
+  f[0] += lo(x.x) * lo(w.x); f[1] += hi(x.x) * hi(w.x); f[2] += lo(x.y) * lo(w.y); f[3] += hi(x.y) * hi(w.y);
+  f[4] += lo(x.z) * lo(w.z); f[5] += hi(x.z) * hi(w.z); f[6] += lo(x.w) * lo(w.w); f[7] += hi(x.w) * hi(w.w);
+}
+// A sum over the 8 lanes that hold one column of an accumulator tile.
+__device__ __forceinline__ float column_sum(float v) {
+#pragma unroll
+  for (int d = 4; d < 32; d <<= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+  return v;
+}
+__device__ __forceinline__ float column_max(float v) {
+#pragma unroll
+  for (int d = 4; d < 32; d <<= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, d));
+  return v;
+}
+__device__ __forceinline__ void copy16(void* to, const void* from) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((unsigned)__cvta_generic_to_shared(to)), "l"(from) : "memory");
+}
+__device__ __forceinline__ void copy4(void* to, const void* from) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"((unsigned)__cvta_generic_to_shared(to)), "l"(from) : "memory");
+}
+// Barriers of the preparation warps and of the state warps.
+__device__ __forceinline__ void prep_barrier() { asm volatile("barrier.cta.sync.aligned 1, 256;" ::: "memory"); }
+__device__ __forceinline__ void state_barrier() { asm volatile("barrier.cta.sync.aligned 2, 256;" ::: "memory"); }
+// One block of tokens, prepared. A row's 16-byte group g sits at g ^ (t & 7), so the 8 rows that a warp reads at
+// once hit different banks. inv and m are 8 x 8 tiles [t / 8][s / 8][t % 8][s % 8], a B operand's order.
+struct alignas(128) Block {
+  bf16 k[C][DK], q[C][DK], v[C][DV];  // k and q adjacent: the Gram product reads them as one [2C][DK]
+  float inv[2][2][8][8], m[2][2][8][8];
+  float beta[C], fk[C], fq[C], suf[C], lamc;
+};
+// Input rows arrive two blocks ahead: q, k and v into RB blocks (a block's convolution reads the last 3 tokens of
+// the one before) and z into ZB (the state warps read it one step later).
+constexpr int RB = 3, ZB = 4;
+struct Smem {
+  Block b[2];
+  alignas(128) bf16 raw[RB][3][C][DK];
+  alignas(128) bf16 z[ZB][C][DV];
+  unsigned ab[RB][2][C];
+  bf16 y[C][DV], w[3][4][DK];
+  float g[2 * C][C], l[C][C], qs[C], os[SW][C];
+  int oe[SW][C];
+  float cum[C], rk[C], rq[C], u[2][C];
+};
+static_assert(sizeof(Smem) == @SMEM@, "the plan's shared memory");
+// 32 bytes off a 128-byte boundary, the asynchronous copies cost a fifth of the kernel's time
+// (probes SHA-778-gdn-prefill/align.out).
+static_assert(alignof(Block) == 128 && sizeof(Block) % 128 == 0 && sizeof(Smem::raw) % 128 == 0, "the copy rings start on a 128-byte boundary");
+__device__ __forceinline__ int swizzle(int t, int col) { return col ^ ((t & 7) << 3); }
+}
+// Gated DeltaNet over a prompt chunk of `tokens` tokens, one CTA per value head hv (key head hv / G): what
+// gemv_gdn_in_proj's convolution and gdn_recurrence compute token by token, 16 tokens at a time. `in` is
+// [tokens][IN], the projection's rows before the convolution (q, k, v, z, a, b); conv_in is decode's [QKV][3]
+// conv state and conv_out its successor (another buffer: value heads that share a key head read the same
+// channels); state is decode's [HV][DV][DK] state, updated in place; y is [tokens][VD].
+//
+// With e_t the decays, lam_t their product up to token t of a block, k and q normalized and H0 the state before it:
+//   D = (I + L)^-1 beta (V - lam H0 K),  L[t,s] = beta_t (lam_t / lam_s) k_s.k_t for s < t
+//   O = lam H0 Q + M D,                  M[t,s] = (lam_t / lam_s) k_s.q_t for s <= t
+//   H = lam_C H0 + sum_s (lam_C / lam_s) d_s k_s^T
+// SW state warps hold 16 rows of the state each, in registers, for the whole chunk. PW preparation warps work one
+// block ahead: they load, convolve, and form the norms, gates, (I + L)^-1 and M.
+//
+// Rounding: BF16 where decode rounds (after the SiLU, o and y). The tensor cores take the raw BF16 k and q, which
+// TF32 holds exactly, and their norms are applied in FP32; rounding the normalized k and q instead makes a rare
+// output 30 times worse (probes SHA-778-gdn-prefill/accuracy_split_tail.out). H0, D, (I + L)^-1 and M round to TF32.
+// Errors therefore follow the largest state value a head holds during a block. Two inputs that gdn_recurrence
+// handles are outside this form: a state so large that H0 K passes FP32 before the decay (about 2^120 over the
+// largest scaled |k| or |q|), and updates (not decays) that shrink a head's state more than 32 times within a block.
+extern "C" __global__ void __launch_bounds__(gdn_prefill_ns::THREADS, 1)
+gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const bf16* __restrict__ conv_in, const bf16* __restrict__ A_log,
+    const bf16* __restrict__ dt_bias, const bf16* __restrict__ norm_w, float* __restrict__ state, bf16* __restrict__ conv_out, bf16* __restrict__ y, int tokens) {
+  using namespace gdn_prefill_ns;
+  extern __shared__ __align__(128) char smem[];
+  Smem& s = *reinterpret_cast<Smem*>(smem);
+  const int hv = blockIdx.x, h = hv / G, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  // Accumulator layout: this lane's rows r and r + 8, and columns c2 and c2 + 1.
+  const int r = lane >> 2, c2 = 2 * (lane & 3), tk = lane & 15;
+  const int off[4] = {h * DK, QK + h * DK, 2 * QK + hv * DV, QKV + hv * DV};  // q, k, v and z columns
+  const int blocks = (tokens + C - 1) / C;
+  for (int i = tid; i < 3 * 4 * DK; i += THREADS) {
+    const int j = i / (4 * DK), tap = i / DK % 4, ch = i % DK;
+    s.w[j][tap][ch] = conv_w[(size_t)(off[j] + ch) * 4 + tap];
+  }
+  __syncthreads();
+  if (warp < SW) {
+    const int row0 = warp * 16;
+    float H[DK / 8][4];
+    {
+      const float* const hp = state + ((size_t)hv * DV + row0 + r) * DK + c2;
+#pragma unroll
+      for (int b = 0; b < DK / 8; ++b) {
+        const float2 u = *reinterpret_cast<const float2*>(hp + 8 * b), v = *reinterpret_cast<const float2*>(hp + 8 * b + 8 * DK);
+        H[b][0] = u.x; H[b][1] = u.y; H[b][2] = v.x; H[b][3] = v.y;
+      }
+    }
+    const float nw[2] = {__bfloat162float(norm_w[row0 + r]), __bfloat162float(norm_w[row0 + r + 8])};
+    __syncthreads();  // block 0 is prepared
+    for (int blk = 0; blk < blocks; ++blk) {
+      const Block& B = s.b[blk & 1];
+      // P = H0 [K Q]^T: tiles 0 and 1 over K's tokens, 2 and 3 over Q's. The state's columns are taken as the
+      // accumulator holds them, so K's and Q's are permuted to match.
+      float P[4][4] = {};
+#pragma unroll
+      for (int b = 0; b < DK / 8; ++b) {
+        const float a[4] = {tf(H[b][0]), tf(H[b][1]), tf(H[b][2]), tf(H[b][3])};
+        unsigned u[4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) u[n] = *reinterpret_cast<const unsigned*>(&B.k[8 * n + r][swizzle(r, 8 * b + c2)]);
+#pragma unroll
+        for (int n = 0; n < 4; ++n) mma_tf32(P[n], a, lo(u[n]), hi(u[n]));
+      }
+      float R[2][4], D[2][4], O[2][4];
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int t = 8 * n + c2 + (e & 1), row = row0 + r + (e & 2) * 4;
+          D[n][e] = B.beta[t] * (__bfloat162float(B.v[t][swizzle(t, row)]) - B.fk[t] * P[n][e]);
+          R[n][e] = tf(D[n][e]);
+          O[n][e] = B.fq[t] * P[2 + n][e];
+        }
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int i = 0; i <= n; ++i) { const float2 u = *reinterpret_cast<const float2*>(&B.inv[n][i][r][c2]); mma_tf32(D[n], R[i], u.x, u.y); }
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) R[n][e] = tf(D[n][e]);
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int i = 0; i <= n; ++i) { const float2 u = *reinterpret_cast<const float2*>(&B.m[n][i][r][c2]); mma_tf32(O[n], R[i], u.x, u.y); }
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          D[n][e] = tf(D[n][e] * B.suf[8 * n + c2 + (e & 1)]);
+          O[n][e] = __bfloat162float(__float2bfloat16(O[n][e]));
+        }
+      const float lamc = B.lamc;
+      // Each token's sum of squares over this warp's rows.
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const float v = column_sum(O[n][i] * O[n][i] + O[n][i + 2] * O[n][i + 2]);
+          if (lane < 4) s.os[warp][8 * n + c2 + i] = v;
+        }
+#pragma unroll
+      for (int b = 0; b < DK / 8; ++b) {
+        float k0[2], k1[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          k0[i] = __bfloat162float(B.k[8 * i + c2][swizzle(c2, 8 * b + r)]);
+          k1[i] = __bfloat162float(B.k[8 * i + c2 + 1][swizzle(c2 + 1, 8 * b + r)]);
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) H[b][e] *= lamc;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) mma_tf32(H[b], D[i], k0[i], k1[i]);
+      }
+      state_barrier();  // os is complete
+      float rs[2][2];
+      bool large = false;
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          float sum = 0.f;
+#pragma unroll
+          for (int w = 0; w < SW; ++w) sum += s.os[w][8 * n + c2 + i];
+          large |= !(sum < 0x1p120f);
+          rs[n][i] = rsqrtf(sum / DV + EPS);
+        }
+      if (__any_sync(0xffffffffu, large)) {
+        // A sum near FP32's limit, or past it. A warp's lanes hold all 16 tokens' sums, so every state warp comes
+        // here or none does: each warp's sums again, scaled as gdn_recurrence scales them.
+        state_barrier();  // os is read
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const int ew = big_exp(column_max(fmaxf(fabsf(O[n][i]), fabsf(O[n][i + 2]))));
+            const float a = ldexpf(O[n][i], -ew), b = ldexpf(O[n][i + 2], -ew), v = column_sum(a * a + b * b);
+            if (lane < 4) { s.os[warp][8 * n + c2 + i] = v; s.oe[warp][8 * n + c2 + i] = ew; }
+          }
+        state_barrier();
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const int t = 8 * n + c2 + i;
+            int e2 = 0;
+            float sum = 0.f;
+#pragma unroll
+            for (int w = 0; w < SW; ++w) e2 = max(e2, s.oe[w][t]);
+#pragma unroll
+            for (int w = 0; w < SW; ++w) sum += ldexpf(s.os[w][t], 2 * (s.oe[w][t] - e2));
+            rs[n][i] = ldexpf(rsqrtf(sum / DV + ldexpf(EPS, -2 * e2)), -e2);
+          }
+      }
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int t = 8 * n + c2 + i;
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const int row = row0 + r + 8 * j;
+            s.y[t][row] = __float2bfloat16(O[n][i + 2 * j] * rs[n][i] * nw[j] / (1.f + __expf(-__bfloat162float(s.z[blk % ZB][t][row]))));
+          }
+        }
+      state_barrier();  // y is complete
+      const int t = blk * C + tk, col = 8 * (2 * warp + (lane >> 4));
+      if (t < tokens) *reinterpret_cast<uint4*>(y + (size_t)t * VD + hv * DV + col) = *reinterpret_cast<const uint4*>(&s.y[tk][col]);
+      __syncthreads();  // block blk is done and block blk + 1 prepared
+    }
+    // The address again, from the thread index: held through the loop, it would not fit in the registers.
+    int id;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(id));
+    float* const hp = state + ((size_t)hv * DV + (id >> 5) * 16 + (id >> 2 & 7)) * DK + 2 * (id & 3);
+#pragma unroll
+    for (int b = 0; b < DK / 8; ++b) {
+      *reinterpret_cast<float2*>(hp + 8 * b) = make_float2(H[b][0], H[b][1]);
+      *reinterpret_cast<float2*>(hp + 8 * b + 8 * DK) = make_float2(H[b][2], H[b][3]);
+    }
+  } else {
+    // This thread prepares 16-byte group g of the block's token t.
+    const int p = warp - SW, g = tk, t = 2 * p + (lane >> 4);
+    const float al = __bfloat162float(A_log[hv]), hd = half_ieee(dt_bias[hv]);
+    auto fetch = [&](int blk) {
+      const int row = blk * C + t;
+      if (row < tokens) {
+        const bf16* from = in + (size_t)row * IN + 8 * g;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) copy16(&s.raw[blk % RB][j][t][8 * g], from + off[j]);
+        copy16(&s.z[blk % ZB][t][8 * g], from + off[3]);
+      }
+      if (p == 0 && blk * C + tk < tokens) {  // a and b, in the aligned 4-byte words that hold them
+        const int col = QKV + VD + hv + (lane >> 4) * HV;
+        copy4(&s.ab[blk % RB][lane >> 4][tk], in + (size_t)(blk * C + tk) * IN + (col & ~1));
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    // The 3 tokens before the chunk, as the end of block -1.
+    for (int i = tid - SW * 32; i < 3 * 3 * DK; i += PW * 32) {
+      const int j = i / (3 * DK), u = i / DK % 3, ch = i % DK;
+      s.raw[RB - 1][j][C - 3 + u][ch] = conv_in[(size_t)(off[j] + ch) * 3 + u];
+    }
+    fetch(0);
+    fetch(1);
+    for (int blk = 0; blk <= blocks; ++blk) {
+      if (blk < blocks) {
+        Block& B = s.b[blk & 1];
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        prep_barrier();
+        // The convolution (oldest tap first) and SiLU of gemv_gdn_in_proj. A q or k row whose largest value is
+        // 2^57 or more is scaled by an exact 2^-e, as gdn_recurrence scales it. The vote keeps that and the
+        // overflow path of the output norm free for ordinary tokens; computed always, they cost 0.25 ms in 3.6.
+        const bool live = blk * C + t < tokens;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          float f[8] = {};
+#pragma unroll
+          for (int tap = 0; tap < 4; ++tap) {
+            const int from = t - 3 + tap, slot = (blk + (from < 0 ? RB - 1 : 0)) % RB;
+            add8(f, *reinterpret_cast<const uint4*>(&s.raw[slot][j][from & (C - 1)][8 * g]), *reinterpret_cast<const uint4*>(&s.w[j][tap][8 * g]));
+          }
+          float mx = 0.f;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            f[e] = live ? __bfloat162float(__float2bfloat16(f[e] / (1.f + __expf(-f[e])))) : 0.f;
+            mx = fmaxf(mx, fabsf(f[e]));
+          }
+          if (j < 2) {
+            float u = 1.f;
+            if (__any_sync(0xffffffffu, mx >= 0x1p57f)) {
+              u = ldexpf(1.f, -big_exp(__uint_as_float(__reduce_max_sync(0xffffu << (lane & 16), __float_as_uint(mx)))));
+#pragma unroll
+              for (int e = 0; e < 8; ++e) f[e] *= u;
+            }
+            if (g == 0) s.u[j][t] = u;
+          }
+          const uint4 o = make_uint4(pack(f[0], f[1]), pack(f[2], f[3]), pack(f[4], f[5]), pack(f[6], f[7]));
+          const int col = swizzle(t, 8 * g);
+          *reinterpret_cast<uint4*>(j == 0 ? &B.q[t][col] : j == 1 ? &B.k[t][col] : &B.v[t][col]) = o;
+          if (j == 0) {
+            float qq = f[0] * f[0] + f[1] * f[1] + f[2] * f[2] + f[3] * f[3] + f[4] * f[4] + f[5] * f[5] + f[6] * f[6] + f[7] * f[7];
+#pragma unroll
+            for (int d = 1; d < 16; d <<= 1) qq += __shfl_xor_sync(0xffffffffu, qq, d);
+            if (g == 0) s.qs[t] = qq;
+          }
+        }
+        prep_barrier();
+        fetch(blk + 2);  // into the slots of raw block blk - 1 and z block blk - 2, which nobody reads any more
+        // The Gram matrix [K; Q] K^T, exact in its BF16 operands, one 16 x 8 tile per warp.
+        if (p < 4) {
+          const int mt = C * (p >> 1), nt = 8 * (p & 1);
+          float acc[4] = {};
+#pragma unroll
+          for (int b = 0; b < DK / 16; ++b)
+            mma_bf16(acc, &B.k[mt + tk][swizzle(tk, 16 * b + (lane >> 4) * 8)], &B.k[nt + (lane & 7)][swizzle(lane, 16 * b + (lane >> 3 & 1) * 8)]);
+          s.g[mt + r][nt + c2] = acc[0]; s.g[mt + r][nt + c2 + 1] = acc[1];
+          s.g[mt + r + 8][nt + c2] = acc[2]; s.g[mt + r + 8][nt + c2 + 1] = acc[3];
+        }
+        prep_barrier();
+        if (p == 0) {
+          const bool in_chunk = blk * C + tk < tokens;
+          const unsigned aw = s.ab[blk % RB][0][tk], bw = s.ab[blk % RB][1][tk];  // both columns have hv's parity
+          const float ha = half_ieee(__ushort_as_bfloat16((unsigned short)(hv & 1 ? aw >> 16 : aw & 0xffffu)));
+@GATE@          // Below the floor the decay is 0 either way, and a huge exponent would erase the others from the sums.
+          float cum = -__expf(u);
+          if (cum < G_MIN) cum = G_MIN;
+          if (!in_chunk) cum = 0.f;
+#pragma unroll
+          for (int d = 1; d < C; d <<= 1) { const float o = __shfl_up_sync(0xffffffffu, cum, d); if (tk >= d) cum += o; }
+          const float total = __shfl_sync(0xffffffffu, cum, C - 1), lam = __expf(cum), uq = s.u[0][tk], uk = s.u[1][tk];
+          const float rk = rsqrtf(s.g[tk][tk] + L2_EPS * uk * uk), rq = rsqrtf(s.qs[tk] + L2_EPS * uq * uq) * rsqrtf((float)DK);
+          if (lane < C) {
+            s.cum[tk] = cum; s.rk[tk] = rk; s.rq[tk] = rq;
+            B.beta[tk] = in_chunk ? 1.f / (1.f + __expf(-(hv & 1 ? hi(bw) : lo(bw)))) : 0.f;
+            B.fk[tk] = lam * rk; B.fq[tk] = lam * rq; B.suf[tk] = __expf(total - cum) * rk;
+            if (lane == C - 1) B.lamc = lam;
+          }
+        }
+        prep_barrier();
+        {  // L[tk][t] and M[tk][t]
+          const float e = tk >= t ? __expf(s.cum[tk] - s.cum[t]) * s.rk[t] : 0.f;
+          s.l[tk][t] = tk > t ? B.beta[tk] * s.rk[tk] * e * s.g[tk][t] : 0.f;
+          B.m[tk >> 3][t >> 3][tk & 7][t & 7] = tf(e * s.rq[tk] * s.g[C + tk][t]);
+        }
+        prep_barrier();
+        if (p == 0 && lane < C) {
+          // Column tk of (I + L)^-1 by substitution, stored without its unit diagonal.
+          float X[C];
+#pragma unroll
+          for (int i = 0; i < C; ++i) {
+            float v = i == tk ? 1.f : 0.f;
+#pragma unroll
+            for (int j = 0; j < i; ++j) v -= s.l[i][j] * X[j];
+            X[i] = v;
+          }
+#pragma unroll
+          for (int i = 0; i < C; ++i) B.inv[i >> 3][tk >> 3][i & 7][tk & 7] = i > tk ? tf(X[i]) : 0.f;
+        }
+      }
+      __syncthreads();  // block blk is prepared and block blk - 1 done
+    }
+    // The last 3 raw projections of each channel, from the ring or, before the chunk, from conv_in's copy in it.
+    // The first value head of a key head writes that head's q and k channels.
+    for (int i = tid - SW * 32; i < 3 * 3 * DK; i += PW * 32) {
+      const int j = i / (3 * DK), u = i / DK % 3, ch = i % DK, from = tokens - 3 + u + RB * C;
+      if (j == 2 || hv % G == 0) conv_out[(size_t)(off[j] + ch) * 3 + u] = s.raw[from / C % RB][j][from % C][ch];
+    }
+  }
+}
+"#;
+
+/// The Gated DeltaNet prefill kernel's source for `d`; it uses `gdn_recurrence`'s namespace.
+pub fn gdn_prefill_source(d: &crate::plan::GdnPrefillPlan) -> String {
+    fill(GDN_PREFILL, &[("C", d.block_tokens.to_string()), ("SW", d.state_warps.to_string()), ("PW", d.prep_warps.to_string()), ("IN", d.in_rows.to_string()),
+        ("SMEM", d.smem_bytes.to_string()), ("GATE", GDN_GATE.into())])
+}
+
+/// Its manifest entry.
+pub fn gdn_prefill_entry(d: &crate::plan::GdnPrefillPlan) -> KernelEntry {
+    KernelEntry { entry: GDN_PREFILL_KERNEL.into(), file: "model.cu".into(), grid: [d.ctas, 1, 1], block: (d.state_warps + d.prep_warps) * 32, dyn_smem: d.smem_bytes,
+        status: "generated", args: GDN_PREFILL_ARGS.to_vec() }
 }

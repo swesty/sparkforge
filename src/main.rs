@@ -752,6 +752,11 @@ fn print_moe_prefill(p: &plan::Plan) {
             println!("  {name:<24} M={:<5} N={n:<6} K={k:<6} {} tokens a block, K {} stages {} smem {:>6} blocks/SM {}", x.tokens, t.tokens, t.k, t.stages, t.smem_bytes, t.blocks_per_sm);
         }
     }
+    if let Some(d) = &p.gdn_prefill {
+        println!("\nGated DeltaNet at prefill (conv1d, norms, gates, delta rule and output norm; chunks of up to {} tokens):", d.tokens);
+        println!("  gdn_prefill: {} blocks (one per value head), {} state and {} preparation warps, {} tokens a step, smem {} B, conv tail {} B",
+            d.ctas, d.state_warps, d.prep_warps, d.block_tokens, d.smem_bytes, d.conv_state_bytes);
+    }
     let Some(g) = &p.moe_prefill else { return };
     println!("\nGrouped W4A4 prefill of the routed experts (mma.sync kind::mxf4nvf4, chunks of up to {} tokens, {} blocks per SM, smem <= {} B):", g.tokens,
         plan::MOE_PREFILL_BLOCKS_PER_SM, plan::smem_for_blocks_per_sm(plan::MOE_PREFILL_BLOCKS_PER_SM, &p.target));

@@ -516,7 +516,7 @@ pub fn facets(entry: &str) -> Option<Facets> {
         "hc_prefill_unpack" | "hc_prefill_down" | "hc_prefill_up" => Weights::Matrix,
         "embed_gather" | "ple_ngram_gather" | "embed_prefill" | "ple_prefill_gather" => Weights::Table,
         "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "gdn_recurrence" | "gdn_gated_norm" => Weights::Vector,
-        "gdn_conv1d" | "ple_conv_norm_apply" | "ple_prefill_apply" => Weights::Filter,
+        "gdn_conv1d" | "gdn_prefill" | "ple_conv_norm_apply" | "ple_prefill_apply" => Weights::Filter,
         "rope_kv_append" | "attn_decode_split" | "attn_decode_combine" | "attn_prefill" | "v_nonfinite" | "qsa_index_select"
         | "qsa_sparse_attention" | "residual_add" | "silu_mul" | "argmax_advance"
         | "sample_temperature_partials" | "sample_temperature_advance" | "moe_route_topk" | "moe_combine"

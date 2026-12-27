@@ -106,6 +106,12 @@ impl ChunkPlan {
                 lifetimes.extend(scratch.iter().map(|&(name, bytes)| (Buffer::Output(item.stage, name), Lifetime { bytes, first: at, last: at })));
             }
         }
+        if let Some(gdn) = &plan.gdn_prefill {
+            for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::Gdn { .. })) {
+                let at = order[&item.stage];
+                lifetimes.insert(Buffer::Output(item.stage, "conv_tail"), Lifetime { bytes: gdn.conv_state_bytes, first: at, last: at });
+            }
+        }
         let hybrid = plan.model.hybrid.as_ref().context("a prompt chunk needs a hybrid model")?;
         Ok(Self {
             tokens,
@@ -123,8 +129,8 @@ impl ChunkPlan {
     }
 
     /// The values that stages hand to each other and those inside the PLE stage, `tokens` rows each,
-    /// the PLE stage's `tail`, and each mixer's `factors`, `partials` and, with 12-bit down weights,
-    /// `weights`. Two values share bytes only when no stage needs both.
+    /// the PLE stage's `tail`, each GDN stage's `conv_tail`, and each mixer's `factors`, `partials` and,
+    /// with 12-bit down weights, `weights`. Two values share bytes only when no stage needs both.
     pub fn values(&self) -> &Arena {
         &self.values
     }
@@ -173,8 +179,8 @@ impl ChunkPlan {
 }
 
 /// The name of `stage`'s kind if no kernel runs it over a chunk. The MoE layer has one
-/// (`moe_prefill::layer`), and the embedding and PLE (`input_prefill::InputPrefill`) and the mixers
-/// (`hc_prefill::HcPrefill`) do when the plan has them; the final mixer and the head run on the last position with their decode
+/// (`moe_prefill::layer`), and the embedding and PLE (`input_prefill::InputPrefill`), the mixers
+/// (`hc_prefill::HcPrefill`) and GDN (`gdn_prefill::GdnPrefill`) do when the plan has them; the final mixer and the head run on the last position with their decode
 /// kernels.
 fn missing_kernel(plan: &Plan, stage: Stage) -> Option<&'static str> {
     match stage {
@@ -183,6 +189,7 @@ fn missing_kernel(plan: &Plan, stage: Stage) -> Option<&'static str> {
         Stage::Ple { .. } => Some("PLE"),
         Stage::MixAttention { .. } | Stage::MixMoe { .. } if plan.hc_prefill.is_some() => None,
         Stage::MixAttention { .. } | Stage::MixMoe { .. } => Some("HyperConnection mixer"),
+        Stage::Gdn { .. } if plan.gdn_prefill.is_some() => None,
         Stage::Gdn { .. } => Some("GDN"),
         Stage::Qsa { .. } => Some("QSA"),
         Stage::Moe { .. } | Stage::MixFinal | Stage::Head => None,
