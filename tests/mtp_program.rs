@@ -195,3 +195,27 @@ fn the_mtp_layers_bf16_stacks_load_once_in_checkpoint_order() {
     assert!(refused.unwrap_err().to_string().contains("no scales"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A draft fed straight from the decode step (`verify --mtp-prompt`): its input norm reads the
+/// step's token header and the target's final-mixer streams in place of its own input buffers,
+/// which the program then never binds, and the draft in front of the step lays out in one arena.
+#[test]
+fn a_draft_reads_the_steps_token_and_final_streams() {
+    use sparkforge::engine::mtp::MtpInputs;
+    let plan = flash_next(4, Bf16Storage::Auto);
+    let g = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let inputs = MtpInputs { tokens: Buffer::Header("token"), hidden: Buffer::Output(Stage::MixFinal, "wide") };
+    let mut bound = program.bind_mtp_load(&g).unwrap();
+    bound.extend(program.bind_mtp_from(&g, 1, Some(inputs)).unwrap());
+    let norm = bound.launches.iter().find(|l| l.kernel.entry == "mtp_input_norm").unwrap();
+    let arg = |name: &str| norm.args[norm.kernel.args.iter().position(|&a| a == name).unwrap()];
+    assert_eq!((arg("tokens"), arg("hidden")), (Buffer::Header("token"), Buffer::Output(Stage::MixFinal, "wide")));
+    let own = |name| Buffer::Output(Stage::Mtp { part: MtpPart::Input, rows: 1 }, name);
+    assert!(bound.launches.iter().all(|l| !l.args.contains(&own("tokens")) && !l.args.contains(&own("hidden"))));
+    bound.extend(program.bind(&g).unwrap());
+    bound.require_complete().unwrap();
+    let arena = program.arena(&bound, 64, 1).unwrap();
+    assert_eq!(arena.range(Buffer::Output(Stage::MixFinal, "wide")).unwrap().end - arena.range(Buffer::Output(Stage::MixFinal, "wide")).unwrap().start, 4 * 2560 * 2);
+    assert_eq!(arena.range(own("positions")).unwrap().end - arena.range(own("positions")).unwrap().start, 16);
+}

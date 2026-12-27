@@ -20,7 +20,7 @@ const ROW_SCALES: [f32; 5] = [1.0, 300.0, 0.01, 1.0, 8.0];
 /// The f64 Gemma RMSNorm of `x` with zero-centred weights `w` (`x * rsqrt(mean(x^2) + eps) * (1 + w)`),
 /// and whether rounding `x * r` to BF16 before the weight would give another BF16 value than
 /// rounding once (`Some(once)` where the two differ).
-fn gemma_ref(x: &[u16], w: &[u16], eps: f64) -> (Vec<f64>, Vec<Option<u16>>) {
+pub(super) fn gemma_ref(x: &[u16], w: &[u16], eps: f64) -> (Vec<f64>, Vec<Option<u16>>) {
     let ss: f64 = x.iter().map(|&v| (bf2f(v) as f64).powi(2)).sum();
     let inv = 1.0 / (ss / x.len() as f64 + eps).sqrt();
     x.iter().zip(w).map(|(&xv, &wv)| {
@@ -32,7 +32,7 @@ fn gemma_ref(x: &[u16], w: &[u16], eps: f64) -> (Vec<f64>, Vec<Option<u16>>) {
 }
 
 /// `W x` in f64 for the BF16 `[n, k]` matrix `w` and each of the `x.len() / k` vectors of `x`.
-fn matvec(w: &[u16], x: &[u16], n: usize, k: usize) -> Vec<f64> {
+pub(super) fn matvec(w: &[u16], x: &[u16], n: usize, k: usize) -> Vec<f64> {
     let rows = x.len() / k;
     super::par_map(rows * n, |i| {
         let (v, o) = (i / n, i % n);

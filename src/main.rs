@@ -201,6 +201,12 @@ enum Cmd {
         /// Without it those checks are reported as skipped.
         #[arg(long)]
         moe_routes: Option<PathBuf>,
+        /// Also run the MTP layer's draft program on the checkpoint's real weights in front of the
+        /// decode step over this prompt (comma-separated token ids, fewer than the indexer's
+        /// budget), holding each of its stages to an f64 reference. Needs --checkpoint and --mtp;
+        /// it loads the whole model
+        #[arg(long, value_delimiter = ',', requires = "checkpoint")]
+        mtp_prompt: Vec<u32>,
     },
     /// Text generation on a Spark. Dense BF16 uses batched prefill and supports reference
     /// checks. Flash Next NVFP4 uses one CUDA graph replay per prompt and decode token.
@@ -1148,7 +1154,7 @@ fn main() -> Result<()> {
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes } => {
+        Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes, mtp_prompt } => {
             use sparkforge::verify;
             // Before the run, so a report path naming an input fails at once (codex-review fp:9a0be9d4c215).
             let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).chain(moe_routes.as_deref()).collect();
@@ -1172,7 +1178,12 @@ fn main() -> Result<()> {
             // Before any CUDA call, so a planned-only model says so even without a GPU.
             codegen::require_generated(&g, &p.model.arch)?;
             let e = sparkforge::runtime::Engine::load(&g, &cuda_include)?;
-            let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone(), width_staging, moe_routes: moe_routes.clone() })?;
+            let mut rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone(), width_staging, moe_routes: moe_routes.clone() })?;
+            if !mtp_prompt.is_empty() {
+                let dir = c.checkpoint.as_deref().ok_or_else(|| anyhow::anyhow!("--mtp-prompt needs --checkpoint"))?;
+                let (_, ck) = open_checkpoint(dir)?;
+                rows.extend(anyhow::Context::context(verify::mtp_layer(&p, &g, &e, &ck, &mtp_prompt), "the MTP layer on real weights")?);
+            }
             // A stand-in row, or one whose behaviour for the model is unknown, says so in place of yes/NO, and NO
             // beside it when it failed.
             let ok_width = if rows.iter().any(|r| stand_ins.row(r) || stand_ins.unknown(r)) { 13 } else if rows.iter().any(|r| r.skipped) { 7 } else { 5 };

@@ -37,6 +37,15 @@ pub struct MtpRowBytes {
     pub queries: u64,
 }
 
+/// Where the MTP layer reads its token and target streams from, in place of its input stage's own
+/// `tokens` and `hidden` buffers: a draft fed straight from the decode step reads the step's
+/// `Header("token")` and the final mixer's input streams (`Output(MixFinal, "wide")`).
+#[derive(Clone, Copy, Debug)]
+pub struct MtpInputs {
+    pub tokens: Buffer,
+    pub hidden: Buffer,
+}
+
 impl DecodeProgram<'_> {
     /// The MTP layer's index in `Buffer::Layer` (its KV and indexer caches and widened norms): one
     /// past the target's layers.
@@ -80,6 +89,11 @@ impl DecodeProgram<'_> {
     /// The MTP layer over `rows` rows: 1 (a draft) or drafts + 1 (the catch-up). See the module
     /// comment for its inputs and outputs.
     pub fn bind_mtp<'a>(&self, generated: &'a Generated, rows: u32) -> Result<BoundDecode<'a>> {
+        self.bind_mtp_from(generated, rows, None)
+    }
+
+    /// [`Self::bind_mtp`], its token and streams read from `inputs` when given.
+    pub fn bind_mtp_from<'a>(&self, generated: &'a Generated, rows: u32, inputs: Option<MtpInputs>) -> Result<BoundDecode<'a>> {
         use Buffer::{Layer, ModelWeight, Null, Output, Packed, Scratch, View, Weight};
         use MtpPart::{Head, Input, MixAttention, MixFinal, MixMoe, Moe, Qsa};
         let plan = self.plan;
@@ -100,13 +114,14 @@ impl DecodeProgram<'_> {
         let row_view = |part, name, bytes: u64, i: u32| View(st(part), name, u64::from(i) * bytes);
         let position = |i: u32| row_view(Input, "positions", ROW_POSITION_BYTES, i);
         let mut b = Binder::new(generated, plan.target.arch)?;
+        let inputs = inputs.unwrap_or(MtpInputs { tokens: out(Input, "tokens"), hidden: out(Input, "hidden") });
 
         // The input fusion: both norms, fc_embedding on the embedding, fc_hidden on every stream, and
         // the embedding projection added to every stream.
         b.add_grid(st(Input), "mtp_input_norm", &[
             ("table", ModelWeight("embed_tokens.weight")),
-            ("tokens", out(Input, "tokens")),
-            ("hidden", out(Input, "hidden")),
+            ("tokens", inputs.tokens),
+            ("hidden", inputs.hidden),
             ("w_embedding", w(Input, "pre_fc_norm_embedding.weight")),
             ("w_hidden", w(Input, "pre_fc_norm_hidden.weight")),
             ("embedding_out", out(Input, "embedding")),

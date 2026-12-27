@@ -255,7 +255,7 @@ impl<'a> DecodeGraph<'a> {
 
     /// Initialize one header field, ordered before the next replay on the same stream.
     pub fn write_header(&mut self, name: &'static str, bytes: &[u8]) -> Result<()> {
-        self.write_arena(Buffer::Header(name), bytes)
+        self.write(Buffer::Header(name), bytes)
     }
 
     /// Stage the packed rows for the next disk-backed PLE replay.
@@ -265,10 +265,12 @@ impl<'a> DecodeGraph<'a> {
             bytes.len() as u64 == expected,
             "PLE rows need {expected} bytes"
         );
-        self.write_arena(Buffer::Scratch("ple_rows"), bytes)
+        self.write(Buffer::Scratch("ple_rows"), bytes)
     }
 
-    fn write_arena(&mut self, buffer: Buffer, bytes: &[u8]) -> Result<()> {
+    /// Write the start of an arena buffer, ordered before the next replay on the same stream: a
+    /// header field, the PLE rows, or an input the host owns (the MTP layer's row positions).
+    pub fn write(&mut self, buffer: Buffer, bytes: &[u8]) -> Result<()> {
         ensure!(
             !self.failed,
             "decode graph is unusable after a CUDA failure"

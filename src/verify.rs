@@ -26,6 +26,7 @@ mod moe_layer_prefill;
 mod moe_prefill;
 mod accept;
 mod mtp_input;
+mod mtp_layer;
 mod ple_rows;
 mod state_select;
 mod verify_rows;
@@ -38,6 +39,7 @@ fn gcd(a: usize, b: usize) -> usize {
 }
 
 pub use crate::estimate::{max_err, max_err_scaled, token_estimate_us, Row};
+pub use mtp_layer::mtp_layer;
 
 pub struct Opts {
     pub bench: bool,
