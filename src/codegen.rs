@@ -2404,6 +2404,50 @@ accept_sampled(const int* __restrict__ drafts, const verify_rows_ns::RowPartial*
 }
 "#;
 
+/// Arguments of `state_select`: the accept kernel's j, then the copy table and its length, both in
+/// device memory (`select_ns::Copy`, [`STATE_SELECT_COPY_BYTES`] each).
+pub const STATE_SELECT_ARGS: [&str; 3] = ["accepted", "copies", "copy_count"];
+/// Bytes of one `select_ns::Copy`: destination, source, source stride and length, 8 bytes each.
+pub const STATE_SELECT_COPY_BYTES: usize = 32;
+/// Threads of a `state_select` block.
+pub const STATE_SELECT_THREADS: u32 = 512;
+
+const STATE_SELECT: &str = r#"
+namespace select_ns {
+constexpr int K = @K@;
+// One rolled-back buffer: bytes from src + j x stride to dst. Addresses and sizes are multiples
+// of 16.
+struct Copy { unsigned long long dst, src, stride, bytes; };
+static_assert(sizeof(Copy) == 32, "state_select table layout");
+}
+
+// The round's rollback (design D3): with j = *accepted (the drafts kept, so the state after verify
+// row j), copy every table entry's block j into its committed slot: GDN state slot j + 1, conv
+// block j and PLE history block j into slot 0, as the table's addresses say. Every block strides
+// every copy's 16-byte chunks, so large and small copies spread over the whole grid. A j outside
+// 0..K copies nothing.
+extern "C" __global__ void __launch_bounds__(@THREADS@)
+state_select(const int* __restrict__ accepted, const select_ns::Copy* __restrict__ copies, const int* __restrict__ copy_count) {
+  pdl_entry();
+  const int j = *accepted, count = *copy_count;
+  if (j < 0 || j > select_ns::K) return;
+  const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x, threads = (size_t)gridDim.x * blockDim.x;
+  for (int c = 0; c < count; ++c) {
+    const select_ns::Copy e = copies[c];
+    const uint4* src = reinterpret_cast<const uint4*>(e.src + (unsigned long long)j * e.stride);
+    uint4* dst = reinterpret_cast<uint4*>(e.dst);
+    const size_t n = e.bytes / 16;
+    size_t i = tid;
+    // Four independent 16-byte loads in flight per thread before their stores.
+    for (; i + 3 * threads < n; i += 4 * threads) {
+      const uint4 a = src[i], b = src[i + threads], d = src[i + 2 * threads], f = src[i + 3 * threads];
+      dst[i] = a; dst[i + threads] = b; dst[i + 2 * threads] = d; dst[i + 3 * threads] = f;
+    }
+    for (; i < n; i += threads) dst[i] = src[i];
+  }
+}
+"#;
+
 /// The MTP layer's input kernels and standalone GEMVs (`MTP_STANDALONE_GEMVS`), each `generated`
 /// when its shape and format have a kernel and `planned` otherwise. Their width variants come from
 /// [`width_kernels`] over `MtpPlan::gemv_widths`.
@@ -2435,6 +2479,9 @@ fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
         status: "generated", args: ACCEPT_GREEDY_ARGS.to_vec() });
     kernels.push(KernelEntry { entry: "accept_sampled".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32 * rows, dyn_smem: 0,
         status: "generated", args: ACCEPT_SAMPLED_ARGS.to_vec() });
+    *src += &fill(STATE_SELECT, &[("K", mt.drafts.to_string()), ("THREADS", STATE_SELECT_THREADS.to_string())]);
+    kernels.push(KernelEntry { entry: "state_select".into(), file: "model.cu".into(), grid: [3 * p.target.sm_count, 1, 1],
+        block: STATE_SELECT_THREADS, dyn_smem: 0, status: "generated", args: STATE_SELECT_ARGS.to_vec() });
     // The verify rows' PLE rows come from the resident table (design D5): an NVFP4 table, as
     // `ple_ngram_gather` reads, with its EOS, padding multiple and shard count in the config.
     if let Some(ple) = m.hybrid.as_ref().map(|h| &h.ple).filter(|p| p.heads() > 0 && p.head_dim().is_multiple_of(16) && p.conv_kernel > 1) {

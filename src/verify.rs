@@ -27,6 +27,7 @@ mod moe_prefill;
 mod accept;
 mod mtp_input;
 mod ple_rows;
+mod state_select;
 mod verify_rows;
 
 /// Layers of random weights the decode-step check runs.
@@ -5278,6 +5279,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.temperature_sampler().context("temperature sampler")?;
     c.verify_rows().context("verify pass header and per-row results")?;
     c.accept().context("speculative round acceptance")?;
+    c.state_select().context("speculative round rollback")?;
     c.gemvs().context("gemv")?;
     c.width_gemvs().context("gemv width variants")?;
     c.mtp_input().context("MTP input fusion")?;

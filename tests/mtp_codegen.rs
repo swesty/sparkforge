@@ -19,8 +19,8 @@ fn entry<'a>(g: &'a Generated, name: &str) -> &'a KernelEntry {
 }
 
 /// The kernels besides the MTP layer's that only speculation runs.
-const SPECULATION_ONLY: [&str; 6] =
-    ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy", "accept_sampled"];
+const SPECULATION_ONLY: [&str; 7] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy",
+    "accept_sampled", "state_select"];
 
 fn source(g: &Generated) -> &str {
     &g.files[0].1
@@ -34,7 +34,8 @@ fn without_mtp_no_mtp_kernel_is_generated() {
     for name in SPECULATION_ONLY {
         assert!(g.kernels.iter().all(|k| k.entry != name), "{name} without --mtp");
     }
-    assert!(!source(&g).contains("ple_rows_ns") && !source(&g).contains("verify_rows_ns") && !source(&g).contains("accept_ns"));
+    assert!(!source(&g).contains("ple_rows_ns") && !source(&g).contains("verify_rows_ns") && !source(&g).contains("accept_ns")
+        && !source(&g).contains("select_ns"));
 }
 
 /// The device PLE hash (design D5) is generated with the config's PLE shape: 16 heads of 8 per
@@ -126,4 +127,14 @@ fn flash_next_generates_the_accept_kernels_for_k_drafts() {
     let two = codegen::generate(&build(&[], Some(2), Bf16Storage::Auto));
     assert_eq!(entry(&two, "accept_sampled").block, 96, "k + 1 warps at k = 2");
     assert!(source(&two).contains("constexpr int K = 2,"));
+}
+
+#[test]
+fn flash_next_generates_state_select_for_k_drafts() {
+    use sparkforge::codegen::{STATE_SELECT_ARGS, STATE_SELECT_THREADS};
+    let g = codegen::generate(&build(&[], Some(4), Bf16Storage::Auto));
+    let k = entry(&g, "state_select");
+    assert_eq!((k.status, k.grid, k.block, k.args.as_slice()), ("generated", [144, 1, 1], STATE_SELECT_THREADS, STATE_SELECT_ARGS.as_slice()),
+        "three blocks of 512 threads per SM fill GB10's 1,536 threads");
+    assert!(source(&g).contains("namespace select_ns {\nconstexpr int K = 4;"));
 }
