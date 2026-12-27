@@ -158,8 +158,9 @@ which measurements it rests on.
     which build's module loads first and which launch of a pair goes first: 40 launches each, 12 processes, a new seed;
   - take the 25th percentile of each build's launches, not the median. These kernels run slower for a few ms in every 20
     on spark-5 ([bench-timing.md](bench-timing.md)), and more than half of the longest ones' launches can meet that;
-  - `judge` gives an exact interval for the difference, 1/64 on each side, and one of four verdicts: faster or slower (the
-    interval is beyond 0.25%), the same (it stays within 2%, and its far end is the largest difference left), or open.
+  - `judge` gives an exact interval for the difference, 1/64 on each side, and the first of these verdicts that fits:
+    faster or slower if the whole interval is beyond 0.25% on that side; the same if it stays within 2% either way, its far
+    end being the largest difference left; otherwise open. An interval of 0.5% to 1.5% less time is faster, not the same.
     Don't extend a series, and report every series that ran.
 
   On same-build data (24 processes) a simulated series called a false gain at most 0.5% of the time for any of the six

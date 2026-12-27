@@ -126,7 +126,7 @@ impl Spread {
     /// Of a non-empty sample, by nearest rank.
     fn of(mut us: Vec<f64>) -> Self {
         us.sort_by(f64::total_cmp);
-        let at = |q: usize| us[(us.len() - 1) * q / 100];
+        let at = |q: usize| us[(us.len() * q).div_ceil(100) - 1];
         Self { median: at(50), p10: at(10), p90: at(90) }
     }
 }
@@ -5238,6 +5238,9 @@ fn a_spread_is_nearest_rank_and_ignores_launch_order() {
     let t = Spread::of((0..COLD_LAUNCHES).map(|i| if i % 4 == 0 { 200.0 } else { 100.0 }).collect());
     assert_eq!(t, Spread { median: 100.0, p10: 100.0, p90: 200.0 });
     assert_eq!(Spread::of(vec![7.0]), Spread { median: 7.0, p10: 7.0, p90: 7.0 });
+    // Of seven, the 90th percentile is the seventh.
+    let t = Spread::of(vec![100.0, 100.0, 200.0, 100.0, 100.0, 100.0, 100.0]);
+    assert_eq!(t, Spread { median: 100.0, p10: 100.0, p90: 200.0 });
 }
 
 #[cfg(test)]
