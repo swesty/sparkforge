@@ -810,6 +810,23 @@ fn the_compiled_silu_mul_must_have_the_shared_width() {
 }
 
 #[test]
+fn the_silu_mul_width_is_read_from_the_generated_kernel() {
+    // SHA-1343: the prefill layer generates `silu_mul` at the shared expert's width, which need not be
+    // the routed one that `verify` used to assume. Its grid has one row per token.
+    use sparkforge::codegen::{generate, silu_mul_inter};
+    let mut v = raw();
+    v["text_config"]["shared_expert_intermediate_size"] = json!(1280);
+    let p = plan_at(&v, 2048, &GB10);
+    assert_eq!((p.moe_layer_prefill.as_ref().unwrap().shared_inter, p.model.moe.as_ref().unwrap().expert_intermediate), (1280, 640));
+    let g = generate(&p);
+    assert_eq!(silu_mul_inter(&g.files[0].1), Some(1280));
+    assert_eq!(g.kernels.iter().find(|k| k.entry == "silu_mul").unwrap().grid, [1, 2048, 1]);
+    // No kernel, or two of them, state no one width.
+    assert_eq!(silu_mul_inter("void other() {}"), None);
+    assert_eq!(silu_mul_inter(&g.files[0].1.repeat(2)), None);
+}
+
+#[test]
 fn a_reused_route_table_must_match_the_plans_shape_and_hold_the_chunk() {
     // codex-review fp:481d3ccd71ca and fp:a0783ac4b4bf.
     use sparkforge::moe_prefill::{check_route_reuse, max_tiles, RouteShape};

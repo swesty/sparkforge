@@ -441,15 +441,37 @@ pub fn attention(m: &ModelSpec, q: &[u16], k_cache: &[u16], v_cache: &[u16], len
     out
 }
 
-/// `[gate | up]` -> `silu(gate) * up`.
-pub fn silu_mul(gate_up: &[u16]) -> Vec<u16> {
+/// `[gate | up]` -> `silu(gate) * up` in f64.
+fn silu_mul_f64(gate_up: &[u16]) -> Vec<f64> {
     let inter = gate_up.len() / 2;
     (0..inter)
         .map(|i| {
             let (g, u) = (bf2f(gate_up[i]) as f64, bf2f(gate_up[inter + i]) as f64);
-            f64_to_bf16(g / (1.0 + (-g).exp()) * u)
+            g / (1.0 + (-g).exp()) * u
         })
         .collect()
+}
+
+/// `[gate | up]` -> `silu(gate) * up`.
+pub fn silu_mul(gate_up: &[u16]) -> Vec<u16> {
+    silu_mul_f64(gate_up).into_iter().map(f64_to_bf16).collect()
+}
+
+/// The worst error of `out` (rows of `inter`) against `silu(gate) * up` of the same rows of
+/// `gate_up` (`[gate | up]`, 2 x `inter` each), and its row. Each row is judged against its own
+/// largest value, so more rows do not loosen the check.
+pub fn silu_mul_worst(gate_up: &[u16], out: &[u16], inter: usize) -> Result<(f64, usize)> {
+    ensure!(inter > 0 && !out.is_empty() && out.len().is_multiple_of(inter) && gate_up.len() == 2 * out.len(),
+        "{} outputs and {} inputs are not whole silu_mul rows of width {inter}", out.len(), gate_up.len());
+    let mut worst = (0f64, 0);
+    for (row, (o, gu)) in out.chunks(inter).zip(gate_up.chunks(2 * inter)).enumerate() {
+        let got: Vec<f32> = o.iter().map(|&v| bf2f(v)).collect();
+        let err = crate::estimate::max_err(&got, &silu_mul_f64(gu));
+        if err > worst.0 {
+            worst = (err, row);
+        }
+    }
+    Ok(worst)
 }
 
 /// Residual add, `h + d` summed in f32 and rounded to bf16.
