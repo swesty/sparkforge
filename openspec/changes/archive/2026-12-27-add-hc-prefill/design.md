@@ -42,7 +42,7 @@ whole 512-byte run of each row. Smaller token tiles, meant to keep the streams i
 
 With `--bf16-storage bf12` the down weights exist only in 12 bits. `hc_prefill_unpack` rebuilds one mixer's 6.6 MB of
 BF16 weights into a buffer that all mixers share. Keeping BF16 copies of all mixers would cost 0.64 GB (arithmetic).
-The unpack takes 26 µs per mixer, 2.5 ms over 96 mixers (measured, `verify --bench`).
+The unpack takes 28 µs per mixer, 2.7 ms over 96 mixers (measured, `verify --bench`).
 
 ### D5. The chunk stores the low-rank rows and the injection apart
 

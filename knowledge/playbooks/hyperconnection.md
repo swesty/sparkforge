@@ -5,7 +5,8 @@ Author: swesty
 
 # Playbook: HyperConnection mixer (HC down and up GEMVs)
 
-Last checked: 2026-12-25 (the 12-bit down width kernel, M = 2..8, measured on the SHA-1322 branch at sparkforge `1771199`;
+Last checked: 2026-12-27 (the prefill mixer, measured at sparkforge `2906e72`, SHA-1360; published prefill work searched
+2026-12-04 to 2026-12-27; before that 2026-12-25: the 12-bit down width kernel, M = 2..8, measured on the SHA-1322 branch at sparkforge `1771199`;
 published work looked up 2026-12-21 to 2026-12-25 in SHA-1322's planning check; before that 2026-12-21: the 12-bit
 down kernel under `--bf16-storage bf12` measured at sparkforge `8ebe170`, SHA-916; before that 2026-12-04: sparkforge `a1d00b9` plus SHA-941's PDL-chained `verify --bench` rows, whole-rotation graphs at
 `b5731e4`; the up kernel's launch-shape causes tested; published work looked up 2026-12-02 to 2026-12-04). Labels and source names are
@@ -24,6 +25,8 @@ two kernels (code: `HC_DOWN`, `HC_UP` in `src/codegen.rs`; `plan_gemv_hc` in `sr
 - `gemv_hc_up` (97 per token): scaled SiLU of the 320 down outputs, the up GEMV (10,240 × 320 BF16, 6.6 MB), sigmoid
   and the gated mean over the 4 streams, with the gate logits kept in registers.
 - `hc_mixer` is `verify`'s row for one down and one up launch back to back, not a separate kernel.
+- `hc_prefill_combine`, `hc_prefill_down`, `hc_prefill_up` and `hc_prefill_unpack` run the same mixer over a prompt chunk of up
+  to 16,384 tokens. They have their own section, "Prefill"; every other section is about decode.
 
 General GEMV lessons live in [gemv-m1.md](gemv-m1.md); this page holds what is specific to the mixer.
 
@@ -180,6 +183,45 @@ predict a change's step gain, which still comes from paired 4K runs.
    can absorb a small term in another that the old per-stream partials kept; no fixed order is exact, and real weights
    are not known to hit it (code: `HC_DOWN`; tracked as SHA-1004).
 
+## Prefill: one mixer over a 16,384-token chunk
+
+**One mixer takes 8.38 ms, so 96 mixers take 0.805 s, against 0.73 to 1.0 s for the same work in vLLM on a GB10** (measured:
+probes:runs/2026-12-27-SHA-1360-hc-prefill-16k-checkpoint; vLLM from lab:REPORT.md §13.8, a range because its down projection shares a trace row with the MTP
+projections). `verify --bench`, cold L2, beside the idle vLLM lane; the 96-mixer figure is one mixer's time times 96, not a
+trace of a prefill. An unsaved run of the same source the same day gave 8.57 and 8.59 ms, so the two columns differ by no more
+than two sessions do.
+
+| kernel | BF16 down weights | 12-bit down weights |
+|---|---:|---:|
+| `hc_prefill_unpack` (6.6 MB of BF16 weights rebuilt per mixer) | – | 27.9 µs |
+| `hc_prefill_combine` | 3.37 ms | 3.38 ms |
+| `hc_prefill_down` | 2.75 ms | 2.79 ms |
+| `hc_prefill_up` | 2.18 ms | 2.22 ms |
+| one mixer | 8.38 ms | 8.69 ms |
+
+The 12-bit column is probes:runs/2026-12-27-SHA-1360-hc-prefill-16k-bf12.
+
+- **Floor.** This three-pass design moves about 93 KB a token, 5.80 ms a mixer and 0.56 s over 96 at 262.6 GB/s
+  (arithmetic). SHA-1360's 0.31 s floor assumed `up` finds the streams in L2; it does not.
+- **The kernels wait for DRAM.** In the prototype, skipping the matrix products saves nothing, and serving the streams from
+  L2 takes `down` from 5.18 to 3.08 ms and `up` from 2.47 to 1.72 ms (measured, one-pass variant:
+  probes:SHA-1360-hc-prefill/round2-2.txt). One chunk's streams are 336 MB, 14 times L2.
+- **What is left.** The gap to the floor is about 2.6 ms a mixer (0.25 s over 96). Removing the third pass needs the norm factor applied after
+  the BF16 rounding, which decode does not do.
+
+Designs tried, all prototypes in probes:SHA-1360-hc-prefill/ (whole mixer, median of 7 cold launches):
+
+| design | whole mixer | how known |
+|---|---:|---|
+| Combine and norm, down, up, first version | 12.7 ms | measured: `run-1.txt` |
+| **Combine and norm factor, one-stream down blocks, up (shipped)** | 8.67 ms | measured: `chain-1.txt` |
+| One pass: combine inside down, each stream's sum scaled by its factor at the end | 7.06 ms. Not used: the factor lands after the BF16 rounding. Would save about 0.13 to 0.16 s over 96 mixers | measured: `round2-4.txt` |
+| One pass that reads its rows twice to keep decode's rounding | 9.57 ms; L2 loses the rows between the walks | measured: `twice-1.txt` |
+| Token tiles of 512 and 1,024 tokens, to keep the streams in L2 between kernels | 10.39 and 8.04 ms, against 7.06 to 7.68 for the whole chunk. `up` still reads 318 MB from DRAM with 512-token tiles, against 356 MB | measured: `round2-5.txt`, `fills-1.txt` |
+| Row prefetch, up to 256 B a row and stream | 5 to 7% faster; longer runs slow `down` | measured: `round2-3.txt` |
+
+`verify` fails on each of 16 deliberately broken versions of these kernels (probes:SHA-1360-hc-prefill/mutants.txt).
+
 ## Tried, and what happened
 
 | change | result | How known |
@@ -215,8 +257,15 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
 | Fused BF16 read-out for prompt passes: the down projection forms the normed rows in shared memory, the up projection recomputes them in its epilogue and mixes the streams there; 3 launches instead of 5 | TensorFold `202e7e26a`, `flashnext_hcn.cu`, commits `12233bee5` and `542deb953` (2026-11-20); receipt `docs/receipts/flashnext-readout-fused/README.md` (2026-11-24) | On GB10 by its authors, prefill: time to first token −3.5% / −2.8% / −3.1% at 8K / 32K / 64K (−3.6% at 2,571 tokens), every output byte equal to the 5-launch chain | A prefill design (HC prefill kernels are milestone M7 in the add-hyperconnection proposal). At decode, recomputing the norm in `gemv_hc_up` instead of reading `normalized` saves little: the normalized streams are 20 KB |
 | Mix as one low-latency split-K CuTe GEMM (FlashInfer PR #4266) with SiLU, sigmoid, gating and the stream reduction in its epilogues; the combine as a separate split-K kernel for small M | LMSYS blog "Qwen3.8 Flash Next" (2026-08-26), no license stated | measured by its authors on **B300** at M = 4: mix 12.36 → 6.03 µs, combine 4.17 → 2.13 µs; no GB10 numbers | Ideas only: a CuTe sm100 mainloop is tuned for datacenter Blackwell and likely needs `tcgen05`/TMA, which GB10 lacks. The epilogue fusion is already `gemv_hc_up`'s (F2); split-K for small M belongs to SHA-979 (M = 2..5) |
 | Decode HC down and up on `mma.sync` tiles over 4-bit affine weights (32-element groups with scale and bias), split K with a separate reduce | TensorFold `202e7e26a`, `flashnext_hc.cu` (`fn_hc_down`, `fn_hc_reduce_act`, `fn_hc_upmix`) | No isolated number published; the receipt above notes the FP4-Local checkpoint's HC weights are BF16, so this path serves requantized checkpoints | The byte lever again, at 4 bits: an accuracy question first (logit agreement), then a kernel |
+| GB10 kernel for the mixer's gate projection over a prompt, tile 64 × 32 × 32 | FlashInfer PR #313, Apache-2.0, merged 2026-12-11; read 2026-12-27 | its author's cold GB10 numbers: about 2.8 ms per 16,384 tokens, gate only | Nothing to port: `hc_prefill_up` takes about 2.2 ms and also averages the streams |
+| HC weights quantized to FP8 for prefill and decode | vLLM PR #72110, Apache-2.0, open on 2026-12-27 | not compared here | Changes the model's stored weights, so it belongs to SHA-976 |
 
 ## Open questions
+
+- **May prefill apply the norm factor after the BF16 rounding?** The owner's choice, open since 2026-12-27. It would save about
+  0.13 to 0.16 s of a 16K prompt (measured in the prototype, scaled to 96 mixers). Against f64 the down output's rms error
+  is 2.85e-3 instead of 1.66e-3 (measured: probes:SHA-1360-hc-prefill/run-1.txt). Decision experiment: once a 16K prefill
+  runs end to end, compare its logits and greedy tokens with decode's under each rounding.
 
 - **Answered 2026-12-07: should the pre-pass be adopted? No: the paired 4K runs detected no step gain.** Built and
   timed against main (see the pre-pass row in "Tried"): 0.4–0.5 µs faster per `gemv_hc_down_inject` launch in

@@ -12,11 +12,11 @@ GB10 runs go in `~/experiments/sparkforge-sha1360` on spark-5, with the `vllm_qw
 
 ## 2. GB10
 
-- [ ] 2.1 `verify` checks and timings. Verify: `verify --bench --prefill-tokens 16384` passes with BF16 and with 12-bit
+- [x] 2.1 `verify` checks and timings. Verify: `verify --bench --prefill-tokens 16384` passes with BF16 and with 12-bit
   down weights, saved with `save-run.sh`, with matching source hashes.
 - [x] 2.2 Broken kernels fail `verify`. Verify: probes:SHA-1360-hc-prefill/mutants.txt.
 
 ## 3. Records
 
-- [ ] 3.1 `knowledge/playbooks/hyperconnection.md`, the planning skill's table and `docs/kernels.md`. Verify:
+- [x] 3.1 `knowledge/playbooks/hyperconnection.md`, the planning skill's table and `docs/kernels.md`. Verify:
   `cargo test --test knowledge --test kernel_planning_skill`.
