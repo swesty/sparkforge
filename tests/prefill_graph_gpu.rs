@@ -45,6 +45,7 @@ fn a_captured_moe_layer_replays_bitwise_on_tokens_it_was_not_captured_with() {
     let w = LayerWeights { router: &router, gate: &gate, shared: &shared.layers[0], experts: &grouped };
     let mut scratch = MoePrefillScratch::new(&s, &l, &g, true).unwrap();
 
+    let mut resized = 0;
     for tokens in [1u32, 100, 4096, T] {
         let n = tokens as usize * h;
         let inputs = [rng.bf16(n), rng.bf16(n)];
@@ -62,6 +63,11 @@ fn a_captured_moe_layer_replays_bitwise_on_tokens_it_was_not_captured_with() {
             layer(&e, &l, &g, &w, &x, tokens, &mut scratch, &mut acc, Combine::Ordered).unwrap();
             read(&scratch, &acc)
         });
+        // The graph is compared with these, so they must not hold a position no launch wrote.
+        for (i, (out, ..)) in want.iter().enumerate() {
+            assert_eq!(out.iter().position(|&v| v & 0x7f80 == 0x7f80), None, "{tokens} tokens, input {i}: the first output a direct call left unwritten or not finite");
+        }
+        resized += usize::from(want[0].2.len() != want[1].2.len());
         assert!(want[0].1 != want[1].1, "{tokens} tokens: both inputs route alike, so a replay could not show a baked-in route");
 
         s.memcpy_htod(&inputs[0], &mut x).unwrap();
@@ -81,4 +87,5 @@ fn a_captured_moe_layer_replays_bitwise_on_tokens_it_was_not_captured_with() {
         }
         println!("{tokens} tokens: {} and {} M-tiles, replays bitwise equal", want[0].2.len(), want[1].2.len());
     }
+    assert!(resized > 0, "no length had inputs with different M-tile counts, so a tile count fixed at capture would pass");
 }
