@@ -32,6 +32,7 @@ Identify the kernel (from the ticket, a kernel name, or the user's question) and
 | `gdn_recurrence`, `gdn_conv1d`, `gdn_norm_and_gates`, `gdn_gated_norm`, MTP rollback of GDN state | `knowledge/playbooks/gdn-recurrence.md` |
 | `qsa_*` (indexer, score/top-k, select, attention), `attn_decode_split`, `attn_decode_combine` | `knowledge/playbooks/qsa-attention.md` |
 | `gemv_hc_up`, `gemv_hc_down_inject`, `gemv_hc_down_final`, `hc_*` mixer kernels | `knowledge/playbooks/hyperconnection.md` |
+| `embed_gather`, `embed_prefill`, `ple_*`, `gemv_ple_*`, `gemm_ple_*` | `knowledge/playbooks/ple.md` |
 | `argmax_advance`, temperature sampling, MTP verify's accept/reject | `knowledge/playbooks/sampler.md` |
 
 Also read, when they apply:
@@ -41,7 +42,7 @@ Also read, when they apply:
 - `knowledge/op-catalog.md` when the plan adds an op class or changes a kernel's shape preconditions.
 - `knowledge/architecture-patterns.md` when the plan is driven by a model feature sparkforge does not support yet.
 
-If no playbook covers the kernel (for example `embed_gather` or an RMSNorm), say so in the output, work from
+If no playbook covers the kernel (for example an RMSNorm), say so in the output, work from
 `knowledge/gb10.md` and `docs/kernels.md`, and propose a new playbook with the same sections as the others in the
 write-back step.
 

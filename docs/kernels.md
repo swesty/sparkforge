@@ -288,6 +288,14 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   layout the decode GEMV reads, with the scales applied by `mma.sync`. One 128 × 128 × 64 tile for every shape, two blocks per SM.
   `prefill::mx8_quantize` and `prefill::mx8_gemm` check every operand before launching. Not yet called by a Flash Next prefill.
 
+- `embed_prefill`, `ple_prefill_gather`, `gemm_ple_key_proj`, `gemm_ple_value_proj`, `ple_prefill_apply`,
+  `ple_prefill_commit` — Flash Next's token embedding and PLE stage over a prompt chunk (SHA-1364), with decode's BF16
+  rounding points. `ple_prefill_apply` gates, normalizes, convolves and adds in one kernel: a block walks every third
+  token of one stream, so the convolution's earlier taps stay in registers. It writes the chunk's last 9 normalized rows
+  to a scratch buffer, and `ple_prefill_commit` moves them into the history ring once the chunk has read it.
+  `input_prefill::InputPrefill` checks every buffer before launching. 16,384 tokens: embedding 1.90 ms, PLE stage 19.89 ms
+  (`knowledge/playbooks/ple.md`). Not yet called by a Flash Next prefill.
+
 Not built yet: W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
 
 ## Part 4. Detailed measurement notes (moved from the README)
