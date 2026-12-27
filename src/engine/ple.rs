@@ -36,7 +36,10 @@ impl<'a> PleHash<'a> {
         )
     }
 
-    fn from_parts(
+    /// The hash of `table`'s heads with the checkpoint's `layer_multipliers` (one per n-gram
+    /// position, the current token's first) given directly; `verify` builds one over a synthetic
+    /// table to check the device hash.
+    pub fn from_parts(
         ple: &crate::config::Ple,
         vocab: u32,
         table: &'a PleTable,

@@ -2,7 +2,7 @@
 //! the input fusion's two kernels and the layer's standalone BF16 GEMVs with their widths, only when
 //! the MTP layer is planned, leaving every other kernel as it was. `verify_rows.rs` pins the source
 //! and cache key without MTP.
-use sparkforge::codegen::{self, Generated, KernelEntry, MTP_INPUT_ADD_ARGS, MTP_INPUT_NORM_ARGS};
+use sparkforge::codegen::{self, Generated, KernelEntry, MTP_INPUT_ADD_ARGS, MTP_INPUT_NORM_ARGS, PLE_NGRAM_ROWS_ARGS};
 use sparkforge::config::ModelSpec;
 use sparkforge::plan::{self, Bf16Storage, Plan, PlanOpts};
 use sparkforge::target::GB10;
@@ -27,6 +27,20 @@ fn without_mtp_no_mtp_kernel_is_generated() {
     let g = codegen::generate(&build(&[5], None, Bf16Storage::Auto));
     assert!(g.kernels.iter().all(|k| !k.entry.contains("mtp")), "an MTP kernel without --mtp");
     assert!(!source(&g).contains("mtp_in_ns"));
+    assert!(g.kernels.iter().all(|k| k.entry != "ple_ngram_rows") && !source(&g).contains("ple_rows_ns"), "the device PLE hash without --mtp");
+}
+
+/// The device PLE hash (design D5) is generated with the config's PLE shape: 16 heads of 8 per
+/// n-gram order, NVFP4 rows of 80 weight and 10 scale bytes, EOS 248044, and the table padded to a
+/// multiple of 128 over 128 shards.
+#[test]
+fn flash_next_generates_the_device_ple_hash_with_mtp() {
+    let g = codegen::generate(&build(&[], Some(4), Bf16Storage::Auto));
+    let k = entry(&g, "ple_ngram_rows");
+    assert_eq!((k.status, k.grid, k.block, k.args.as_slice()), ("generated", [1, 1, 1], 128, PLE_NGRAM_ROWS_ARGS.as_slice()));
+    assert!(source(&g).contains("constexpr int HEADS = 16, PER = 8, ORDERS = 2, RBW = 80, RBS = 10, LANES = 8, BLOCK = HEADS * (RBW + RBS);\n\
+        constexpr long long EOS = 248044;\nconstexpr unsigned long long MULT = 128, PARTS = 128;"));
+    assert!(g.pdl.iter().any(|n| n == "ple_ngram_rows"));
 }
 
 #[test]
@@ -64,5 +78,7 @@ fn mtp_changes_no_other_kernel_entry() {
     let on = codegen::generate(&build(&[], Some(4), Bf16Storage::Auto));
     let off = codegen::generate(&build(&[5], None, Bf16Storage::Auto));
     let json = |k: Vec<&KernelEntry>| serde_json::to_string(&k).unwrap();
-    assert_eq!(json(on.kernels.iter().filter(|k| !k.entry.contains("mtp")).collect()), json(off.kernels.iter().collect()));
+    // The kernels only speculation runs: the MTP layer's and the device PLE hash.
+    let mtp_only = |k: &&KernelEntry| k.entry.contains("mtp") || k.entry == "ple_ngram_rows";
+    assert_eq!(json(on.kernels.iter().filter(|k| !mtp_only(k)).collect()), json(off.kernels.iter().collect()));
 }

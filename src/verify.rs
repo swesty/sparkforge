@@ -25,6 +25,7 @@ use crate::reference::Rng;
 mod moe_layer_prefill;
 mod moe_prefill;
 mod mtp_input;
+mod ple_rows;
 
 /// Layers of random weights the decode-step check runs.
 pub const STEP_LAYERS: usize = 2;
@@ -5279,6 +5280,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.qsa_attention().context("qsa sparse attention")?;
     c.qsa_append().context("qsa q/k norm, rope and kv append")?;
     c.ple_gather().context("ple ngram gather")?;
+    c.ple_rows().context("ple ngram rows")?;
     c.ple_conv().context("ple conv, norm and apply")?;
     c.moe_router().context("moe router")?;
     c.moe_layer().context("moe layer")?;

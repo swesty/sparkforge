@@ -2086,6 +2086,64 @@ mtp_input_add(const bf16* __restrict__ y, const bf16* __restrict__ e, bf16* __re
 }
 "#;
 
+/// Arguments of `ple_ngram_rows`, in launch order: the device token history and the step's position,
+/// the checkpoint's layer multipliers, per-head table sizes and first rows (I64), the two tables of
+/// per-shard device pointers (weights, scales), and the gather's input.
+pub const PLE_NGRAM_ROWS_ARGS: [&str; 8] = ["history", "position", "multipliers", "sizes", "offsets", "shard_weights", "shard_scales", "rows"];
+
+const PLE_NGRAM_ROWS: &str = r#"
+namespace ple_rows_ns {
+constexpr int HEADS = @HEADS@, PER = @PER@, ORDERS = @ORDERS@, RBW = @RBW@, RBS = @RBS@, LANES = 8, BLOCK = HEADS * (RBW + RBS);
+constexpr long long EOS = @EOS@;
+constexpr unsigned long long MULT = @MULT@, PARTS = @PARTS@;
+static_assert(HEADS == PER * ORDERS && RBW % 16 == 0 && RBW / 16 <= LANES && RBS % 2 == 0 && RBS / 2 <= LANES && BLOCK % 16 == 0, "PLE row shape");
+}
+// The PLE table rows of verify row j = blockIdx.y, at position p = *position + j, copied from the
+// resident shards into block j of `rows` in the layout `ple_ngram_gather` reads (the host
+// `PleTable::gather` of one token: HEADS x RBW weight bytes, then HEADS x RBS scale bytes). The row
+// of head h is the host `PleHash`'s: hash = tok(p) * m[0], then for each n-gram order o the token o + 1
+// back xor-ed in times m[o + 1], past tokens stopping at the previous EOS (or the history's start)
+// and EOS after that, wrapping at 64 bits; the head's first row plus the hash's non-negative remainder
+// by its size. Global row g is row g % R of shard g / R, R the padded table's rows per shard (the
+// per-head sizes summed, rounded up to MULT, over PARTS). Thread (h, lane) copies one 16-byte weight
+// chunk and one 2-byte scale chunk of head h's row.
+extern "C" __global__ void __launch_bounds__(ple_rows_ns::HEADS * ple_rows_ns::LANES)
+ple_ngram_rows(const int* __restrict__ history, const unsigned* __restrict__ position, const long long* __restrict__ multipliers,
+               const long long* __restrict__ sizes, const long long* __restrict__ offsets,
+               const unsigned char* const* __restrict__ shard_weights, const unsigned char* const* __restrict__ shard_scales,
+               unsigned char* __restrict__ rows) {
+  using namespace ple_rows_ns;
+  pdl_entry();
+  const int j = blockIdx.y, h = threadIdx.x / LANES, lane = threadIdx.x % LANES;
+  const long long p = (long long)*position + j;
+  unsigned long long total = 0;
+#pragma unroll
+  for (int i = 0; i < HEADS; ++i) total += (unsigned long long)sizes[i];
+  const unsigned long long per_shard = (total + MULT - 1) / MULT * MULT / PARTS;
+  // Unsigned arithmetic has the bits of the host's wrapping i64 multiply and xor.
+  unsigned long long hash = (unsigned long long)(long long)history[p] * (unsigned long long)multipliers[0];
+  bool stopped = false;
+  const int order = h / PER;
+  for (int o = 0; o <= order; ++o) {
+    const long long q = p - 1 - o;
+    long long tok = EOS;
+    if (!stopped && q >= 0 && history[q] != EOS) tok = history[q];
+    else stopped = true;
+    hash ^= (unsigned long long)tok * (unsigned long long)multipliers[o + 1];
+  }
+  const long long size = sizes[h];
+  long long r = (long long)hash % size;
+  if (r < 0) r += size;
+  const unsigned long long g = (unsigned long long)offsets[h] + (unsigned long long)r;
+  const unsigned long long shard = g / per_shard, row = g % per_shard;
+  unsigned char* block = rows + (size_t)j * BLOCK;
+  if (lane < RBW / 16)
+    reinterpret_cast<uint4*>(block + h * RBW)[lane] = reinterpret_cast<const uint4*>(shard_weights[shard] + row * RBW)[lane];
+  if (lane < RBS / 2)
+    reinterpret_cast<unsigned short*>(block + HEADS * RBW + h * RBS)[lane] = reinterpret_cast<const unsigned short*>(shard_scales[shard] + row * RBS)[lane];
+}
+"#;
+
 /// The MTP layer's input kernels and standalone GEMVs (`MTP_STANDALONE_GEMVS`), each `generated`
 /// when its shape and format have a kernel and `planned` otherwise. Their width variants come from
 /// [`width_kernels`] over `MtpPlan::gemv_widths`.
@@ -2101,6 +2159,23 @@ fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
         args: MTP_INPUT_NORM_ARGS.to_vec() });
     kernels.push(KernelEntry { entry: "mtp_input_add".into(), file: "model.cu".into(), grid: [(streams * hc).div_ceil(256), 1, 1], block: 256,
         dyn_smem: 0, status, args: MTP_INPUT_ADD_ARGS.to_vec() });
+    // The verify rows' PLE rows come from the resident table (design D5): an NVFP4 table, as
+    // `ple_ngram_gather` reads, with its EOS, padding multiple and shard count in the config.
+    if let Some(ple) = m.hybrid.as_ref().map(|h| &h.ple).filter(|p| p.heads() > 0 && p.head_dim().is_multiple_of(16) && p.conv_kernel > 1) {
+        let nvfp4 = matches!(crate::plan::Formats::new(m).ple_table(), crate::config::WeightFormat::Nvfp4 | crate::config::WeightFormat::Nvfp4WeightOnly);
+        let (rbw, rbs) = (ple.head_dim() / 2, ple.head_dim() / 16);
+        let fits = nvfp4 && ple.ngram_size >= 2 && rbw % 16 == 0 && rbw / 16 <= 8 && rbs % 2 == 0 && rbs / 2 <= 8;
+        let (status, args) = match (ple.eos_token, ple.split_parts) {
+            (Some(eos), Some(parts)) if fits => {
+                *src += &fill(PLE_NGRAM_ROWS, &[("HEADS", ple.heads().to_string()), ("PER", ple.heads_per_ngram.to_string()),
+                    ("ORDERS", (ple.ngram_size - 1).to_string()), ("RBW", rbw.to_string()), ("RBS", rbs.to_string()), ("EOS", eos.to_string()),
+                    ("MULT", ple.vocab_multiple.unwrap_or(1).to_string()), ("PARTS", parts.to_string())]);
+                ("generated", PLE_NGRAM_ROWS_ARGS.to_vec())
+            }
+            _ => ("planned", vec![]),
+        };
+        kernels.push(KernelEntry { entry: "ple_ngram_rows".into(), file: "model.cu".into(), grid: [1, 1, 1], block: ple.heads() * 8, dyn_smem: 0, status, args });
+    }
     for g in mt.gemv.iter().filter(|g| MTP_STANDALONE_GEMVS.contains(&g.linear.as_str())) {
         let entry = format!("gemv_{}", g.linear);
         let bf16 = mt.linears.iter().any(|l| l.name == g.linear && l.format == crate::config::WeightFormat::Bf16);
