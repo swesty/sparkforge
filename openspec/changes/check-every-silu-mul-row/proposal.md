@@ -17,6 +17,7 @@ kernel at the shared expert's width. Both are 640 for Flash Next.
 - The check makes buffers for every row of the manifest's grid, gives each row its own input, launches the grid and
   compares every row, each against its own largest value.
 - The width comes from the generated kernel's source.
+- It then launches the first row alone into its own output and checks it, the launch decode makes.
 - `--bench` still times one row, because the token estimate counts that time once per expert. Its GB/s counts one row.
 - The row's text says how many rows were checked and which was worst.
 

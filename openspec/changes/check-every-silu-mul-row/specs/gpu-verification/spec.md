@@ -9,7 +9,8 @@
 
 `verify` SHALL launch `silu_mul` on the manifest's grid, with input and output buffers of exactly that many rows, at the
 width the kernel was generated for. Each row SHALL have its own input and SHALL be compared with the f64 reference
-against its own largest value. With `--bench` it SHALL time one row and count one row's bytes.
+against its own largest value. It SHALL check the first row launched alone the same way, into its own zeroed output.
+With `--bench` it SHALL time that one-row launch and count one row's bytes.
 
 #### Scenario: Flash Next at 16,384 prefill tokens
 - **WHEN** `verify --prefill-tokens 16384` runs for Flash Next, whose `silu_mul` grid has one block row per token
@@ -22,6 +23,10 @@ against its own largest value. With `--bench` it SHALL time one row and count on
 #### Scenario: Only the last row is wrong
 - **WHEN** a `silu_mul` that gets only the last row of the grid wrong is checked
 - **THEN** the check fails and names that row
+
+#### Scenario: Only the one-row launch is wrong
+- **WHEN** a `silu_mul` that writes nothing when its grid has one row is checked for a plan whose grid has 2,048 rows
+- **THEN** the check fails
 
 #### Scenario: Shared expert of another width
 - **WHEN** the prefill layer generates `silu_mul` at a shared expert's width of 1,280 and the routed experts' is 640

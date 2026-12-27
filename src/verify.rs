@@ -1083,8 +1083,9 @@ impl Ctx<'_> {
     }
 
     /// `silu_mul` over every row of the manifest's grid (one per token at prefill, one per expert slot
-    /// in a composed layer), each row with its own input, at the width the kernel was generated for.
-    /// Timed at one row, which is what [`token_estimate_us`] counts per expert.
+    /// in a composed layer), each row with its own input, at the width the kernel was generated for;
+    /// then the first row launched alone, which is the launch timed ([`token_estimate_us`] counts it per
+    /// expert).
     fn silu(&mut self) -> Result<()> {
         let Some((k, f)) = kernel(self.g, self.e, "silu_mul") else { return Ok(()) };
         let s = self.e.stream().clone();
@@ -1099,17 +1100,22 @@ impl Ctx<'_> {
         let mut dout = s.alloc_zeros::<u16>(rows * inter)?;
         unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(k.grid, k.block, 0))? };
         let (err, worst) = crate::reference::silu_mul_worst(&gu, &s.memcpy_dtov(&dout)?, inter)?;
+        // Its own zeroed output, so a one-row launch that writes nothing fails (codex-review fp:ecbc6a3392a3).
+        let one = [k.grid[0], 1, 1];
+        let mut dout = s.alloc_zeros::<u16>(inter)?;
+        unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(one, k.block, 0))? };
+        let (alone, _) = crate::reference::silu_mul_worst(&gu[..2 * inter], &s.memcpy_dtov(&dout)?, inter)?;
         let us = if self.o.bench {
             Some(time_us(&s, 200, |_| {
-                unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg([k.grid[0], 1, 1], k.block, 0))? };
+                unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(one, k.block, 0))? };
                 Ok(())
             })?)
         } else { None };
         let of = match (rows, us.is_some()) {
             (1, _) => String::new(),
-            (_, timed) => format!(", {rows} rows, worst in row {worst}{}", if timed { ", timed at 1 row" } else { "" }),
+            (_, timed) => format!(", {rows} rows, worst in row {worst}; 1 row alone {alone:.1e}{}", if timed { ", timed" } else { "" }),
         };
-        self.push("silu_mul", format!("inter {inter}{of}"), err, us, (inter * 6) as f64);
+        self.push("silu_mul", format!("inter {inter}{of}"), err.max(alone), us, (inter * 6) as f64);
         Ok(())
     }
 

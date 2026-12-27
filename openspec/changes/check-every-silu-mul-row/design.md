@@ -18,4 +18,5 @@ for the others, more so with more tokens. Per row, the check on row 0 is the one
 ## D4. Time one row
 
 `token_estimate_us` multiplies the `silu_mul` time by the experts per token, so it must be one row's time. The prefill
-layer's shared-expert row already times the kernel over a whole chunk.
+layer's shared-expert row already times the kernel over a whole chunk. The one-row launch is checked too, into its own
+zeroed output: it is the shape decode uses, and a time for a launch nobody checked could belong to one that did no work.
