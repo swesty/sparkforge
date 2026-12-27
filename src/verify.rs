@@ -3126,6 +3126,8 @@ impl Ctx<'_> {
             }
             Ok(())
         };
+        // The M = 1 kernels' worst row against the f64 reference, over every width's rows.
+        let (mut m1_worst, mut m1_rows) = (0f64, 0usize);
         for w in widths.clone() {
             let (gu_e, dn_e) = (format!("{prefix}moe_mixed_gate_up_m{}", w.rows), format!("{prefix}moe_mixed_down_m{}", w.rows));
             let (Some((kwa, bwa)), Some((kwb, bwb))) = (bound(self.g, self.e, &gu_e), bound(self.g, self.e, &dn_e)) else { continue };
@@ -3220,18 +3222,26 @@ impl Ctx<'_> {
                     let mut gu_ref = o1.reference(&f1, &local, &xf)?;
                     gu_ref.extend(shared_ref(0, &xf)?);
                     let act_ref: Vec<f64> = (0..slots).flat_map(|si| { let g = &gu_ref; (0..inter).map(move |rr| silu(g[si * 2 * inter + rr], g[si * 2 * inter + inter + rr])) }).collect();
-                    let ra = &gact[i * slots * inter..(i + 1) * slots * inter];
-                    let ga = to_f64(ra);
-                    let mut dn_ref = o2.reference(&f2, &local, &ga[..topk * inter])?;
-                    dn_ref.extend(shared_ref(1, &ga[topk * inter..])?);
                     let sig = crate::moe::sigmoid(xf.iter().zip(&gate).map(|(a, &b)| a * bf2f(b) as f64).sum());
                     let rw = &wts[i * topk..(i + 1) * topk];
-                    let out_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| rw[si] as f64 * dn_ref[si * h + hh]).sum::<f64>() + sig * dn_ref[topk * h + hh]).collect();
-                    let (sa, ta) = (to_f32(ra), topk * inter);
-                    let ea = max_err_scaled(&sa[..ta], &act_ref[..ta]).max(max_err_scaled(&sa[ta..], &act_ref[ta..]));
-                    let eo = max_err_scaled(&to_f32(&gout[i * h..(i + 1) * h]), &out_ref);
-                    let es = (gsg[i] as f64 - sig).abs() / sig.abs().max(1e-30);
+                    // One row's errors (activations, output, gate): the output's reference is built
+                    // from that row's own activations.
+                    let score = |ra: &[u16], sgv: f32, orow: &[u16]| -> Result<(f64, f64, f64)> {
+                        let ga = to_f64(ra);
+                        let mut dn_ref = o2.reference(&f2, &local, &ga[..topk * inter])?;
+                        dn_ref.extend(shared_ref(1, &ga[topk * inter..])?);
+                        let out_ref: Vec<f64> = (0..h).map(|hh| (0..topk).map(|si| rw[si] as f64 * dn_ref[si * h + hh]).sum::<f64>() + sig * dn_ref[topk * h + hh]).collect();
+                        let (sa, ta) = (to_f32(ra), topk * inter);
+                        let ea = max_err_scaled(&sa[..ta], &act_ref[..ta]).max(max_err_scaled(&sa[ta..], &act_ref[ta..]));
+                        Ok((ea, max_err_scaled(&to_f32(orow), &out_ref), (sgv as f64 - sig).abs() / sig.abs().max(1e-30)))
+                    };
+                    let (ea, eo, es) = score(&gact[i * slots * inter..(i + 1) * slots * inter], gsg[i], &gout[i * h..(i + 1) * h])?;
                     let ei = ea.max(eo).max(es);
+                    // The M = 1 layer's own output for the row, against the same reference.
+                    let (ma, mo, ms) = score(&want[i].0, f32::from_bits(want[i].1), &want[i].2)?;
+                    let mi = ma.max(mo).max(ms);
+                    m1_worst = m1_worst.max(if mi.is_nan() { f64::INFINITY } else { mi });
+                    m1_rows += 1;
                     // NaN (a sentinel the kernel never wrote) counts as the worst error.
                     let ei = if ei.is_nan() { f64::INFINITY } else { ei };
                     if ei >= TOL { bad.push(format!("ROW {i} OFF THE f64 REFERENCE ({label}, U {u}): act {ea:.1e}, out {eo:.1e}, gate {es:.1e}")); }
@@ -3263,6 +3273,15 @@ impl Ctx<'_> {
             if !timing.is_empty() { case += &format!("; {}", timing.join("; ")); }
             let err = if bad.is_empty() { worst.0 } else { f64::INFINITY };
             self.push_case(row_case, case, err, last_us, last_bytes);
+        }
+        // The main layers' M = 1 F9 has its own layer check (`moe_layer`); another F9 layer's M = 1
+        // kernels are checked here, on the rows above.
+        if !prefix.is_empty() && m1_rows > 0 {
+            let (gu, dn) = (format!("{prefix}moe_mixed_gate_up"), format!("{prefix}moe_mixed_down"));
+            let err = if m1_worst < TOL { m1_worst } else { f64::INFINITY };
+            self.push_covering(&gu, &[&gu, &dn], format!("{} shared expert, top {} of {}, {m1_rows} rows of every width's routings, one row at a time: \
+                activations, gate and output within the f64 reference (worst {m1_worst:.1e})", if l.shared_bf16 { "BF16" } else { "MXFP8" }, l.topk, r.experts),
+                err, None, 0.0);
         }
         Ok(())
     }
