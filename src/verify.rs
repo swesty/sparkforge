@@ -3127,7 +3127,8 @@ impl Ctx<'_> {
             Ok(())
         };
         // The M = 1 kernels' worst row against the f64 reference, over every width's rows.
-        let (mut m1_worst, mut m1_rows) = (0f64, 0usize);
+        // (gate/up: activations and gate; down: output).
+        let (mut m1_worst, mut m1_rows) = ((0f64, 0f64), 0usize);
         for w in widths.clone() {
             let (gu_e, dn_e) = (format!("{prefix}moe_mixed_gate_up_m{}", w.rows), format!("{prefix}moe_mixed_down_m{}", w.rows));
             let (Some((kwa, bwa)), Some((kwb, bwb))) = (bound(self.g, self.e, &gu_e), bound(self.g, self.e, &dn_e)) else { continue };
@@ -3239,8 +3240,8 @@ impl Ctx<'_> {
                     let ei = ea.max(eo).max(es);
                     // The M = 1 layer's own output for the row, against the same reference.
                     let (ma, mo, ms) = score(&want[i].0, f32::from_bits(want[i].1), &want[i].2)?;
-                    let mi = ma.max(mo).max(ms);
-                    m1_worst = m1_worst.max(if mi.is_nan() { f64::INFINITY } else { mi });
+                    let nan_inf = |e: f64| if e.is_nan() { f64::INFINITY } else { e };
+                    m1_worst = (m1_worst.0.max(nan_inf(ma.max(ms))), m1_worst.1.max(nan_inf(mo)));
                     m1_rows += 1;
                     // NaN (a sentinel the kernel never wrote) counts as the worst error.
                     let ei = if ei.is_nan() { f64::INFINITY } else { ei };
@@ -3277,11 +3278,13 @@ impl Ctx<'_> {
         // The main layers' M = 1 F9 has its own layer check (`moe_layer`); another F9 layer's M = 1
         // kernels are checked here, on the rows above.
         if !prefix.is_empty() && m1_rows > 0 {
-            let (gu, dn) = (format!("{prefix}moe_mixed_gate_up"), format!("{prefix}moe_mixed_down"));
-            let err = if m1_worst < TOL { m1_worst } else { f64::INFINITY };
-            self.push_covering(&gu, &[&gu, &dn], format!("{} shared expert, top {} of {}, {m1_rows} rows of every width's routings, one row at a time: \
-                activations, gate and output within the f64 reference (worst {m1_worst:.1e})", if l.shared_bf16 { "BF16" } else { "MXFP8" }, l.topk, r.experts),
-                err, None, 0.0);
+            let what = format!("{} shared expert, top {} of {}, {m1_rows} rows of every width's routings, one row at a time", if l.shared_bf16 { "BF16" } else { "MXFP8" },
+                l.topk, r.experts);
+            let err = |e: f64| if e < TOL { e } else { f64::INFINITY };
+            self.push(&format!("{prefix}moe_mixed_gate_up"), format!("{what}: activations and gate within the f64 reference (worst {:.1e})", m1_worst.0),
+                err(m1_worst.0), None, 0.0);
+            self.push(&format!("{prefix}moe_mixed_down"), format!("{what}: output from the row's activations within the f64 reference (worst {:.1e})", m1_worst.1),
+                err(m1_worst.1), None, 0.0);
         }
         Ok(())
     }
