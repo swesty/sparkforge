@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
-Last checked: 2026-12-27 (the 12-bit HC down width kernel re-timed after its merge, sparkforge `2bb62e4`, runs on
+Last checked: 2026-12-27 (SHA-775's planning check at sparkforge `8f9d730` added "Which k?" below; the 12-bit HC down width kernel re-timed after its merge, sparkforge `2bb62e4`, runs on
 spark-5 that day; before that 2026-12-25: the SHA-1322 branch at `1771199`, runs on spark-5 that day; before that
 2026-12-24: sparkforge SHA-979 branch at `850c42e` with main `0aec3f1` merged in, runs on spark-5 that day; before that 2026-12-21 at `66d0bb4`, and 2026-12-18 at
 `07e3122`, Linear SHA-979 and SHA-775; published work looked up 2026-12-02 and
@@ -390,6 +390,28 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
 - **Does a verify step cost close to its byte floor?** Its floor at U = 33 is about 39.6 ms at 262.6 GB/s against
   27.9 ms for a plain step (unverified arithmetic). Answered only once the variants exist; measure the M = 5 step in a
   node-level trace and rank by overlap windows as at M = 1.
+- **Which k on GB10? (SHA-775, 2026-12-27.)** A speculative round costs k drafts plus one verify at width k + 1, and
+  emits the acceptance length AL(k) tokens. The terms, each with how it is known:
+  - **Verify widened GEMV classes**, isolated sums under `auto`: 34.57 / 38.55 / 44.50 / 48.76 ms at width 2 / 3 / 4 / 5
+    (measured: probes:runs/2026-12-27-SHA-1322-widths-auto-merged-retime). The same run puts one token's sum at 28.55 ms.
+  - **The rest of a row** (attention, indexer, GDN recurrence, norms) has no width kernel; looping the M = 1 kernels
+    costs about 2.0 ms per row: `gdn_recurrence` 31.6 µs × 36, `qsa_sparse_attention` 32.9 µs × 12, indexer prep and
+    select about 0.2 ms at short context; norms, RoPE and residual adds are untimed (measured rows from the same run; the
+    sum is unverified). Check: 28.55 + 2.0 ms is within 1 ms of the measured 31.47–31.78 ms plain 4K step (PR #157).
+  - **A draft** is about 4.9 ms: the 12-bit `lm_head` at M = 1, 3.8–4.2 ms (measured, PR #157 and the run above), plus
+    the MTP layer, about 0.7 ms as the sum of one QSA layer's and one MoE layer's rows, 3 HC mixers and the two
+    2,560 × 2,560 input projections (unverified sum), plus `argmax_advance`.
+  - **AL(k)** = 1.78 / 2.35 / 2.74 / 3.03 for k = 1..4, from vLLM's per-position acceptance on the fleet suite
+    ([sampler.md](sampler.md#how-mtp-changes-the-sampler); unverified for sparkforge's own drafts).
+
+  Model (unverified inference from those terms): tok/s ≈ AL(k) / (4.9 k + G(k + 1) + 2.0 (k + 1)) gives 40.9 / 43.1 /
+  40.8 / 38.7 tok/s at k = 1 / 2 / 3 / 4 (rounds of 43.5 / 54.3 / 67.2 / 78.4 ms), against 31.6 for plain decode and vLLM's measured 51.60 at k = 4. On these
+  numbers k = 2 wins, and k = 4, the ticket's choice, is the slowest of the four. The draft `lm_head` is 15–20% of a
+  round; cut to about 0.5 ms (a truncated draft head, SHA-781) the model gives 48–50 tok/s at k = 2–3. What would change
+  it: an in-graph verify that overlaps better or worse than the isolated sum, a cheaper per-row rest once attention or
+  the recurrence is widened, and sparkforge's real AL(k). Decision experiment (SHA-775, stops the `:8112` lane): a
+  node-level trace of the greedy verify step at widths 3 and 5 and of one draft, then recompute the model; then measure
+  AL(k) and tok/s at k = 1..4 on the fleet A/B prompts and pick k by tok/s.
 
 ## Measuring a verify GEMV on GB10
 
