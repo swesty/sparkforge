@@ -109,17 +109,44 @@ fn time_us_rotated(s: &Arc<CudaStream>, ev: &Evictor, iters: u32, f: impl FnMut(
     time_us_from(s, WARMUPS, iters, f)
 }
 
-/// The median time in us of `reps` launches of `f`, each alone on an idle stream after an L2
+/// Launches a prefill kernel is timed over ([`time_us_cold`]). On spark-5 these kernels run slower for a
+/// few ms in every 20, and a launch that meets that window can take twice its usual time, so a median
+/// of 7 launches could be one of those (SHA-1353).
+const COLD_LAUNCHES: usize = 41;
+
+/// The median and the 10th and 90th percentiles of a kernel's launch times, in us.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Spread {
+    median: f64,
+    p10: f64,
+    p90: f64,
+}
+
+impl Spread {
+    /// Of a non-empty sample, by nearest rank.
+    fn of(mut us: Vec<f64>) -> Self {
+        us.sort_by(f64::total_cmp);
+        let at = |q: usize| us[(us.len() - 1) * q / 100];
+        Self { median: at(50), p10: at(10), p90: at(90) }
+    }
+}
+
+impl std::fmt::Display for Spread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "p10-p90 {:.1}-{:.1} us", self.p10, self.p90)
+    }
+}
+
+/// The spread over [`COLD_LAUNCHES`] launches of `f`, each alone on an idle stream after an L2
 /// eviction: a prefill kernel's operands are too large to rotate copies of.
-fn time_us_cold(s: &Arc<CudaStream>, ev: &Evictor, reps: u32, mut f: impl FnMut() -> Result<()>) -> Result<f64> {
+fn time_us_cold(s: &Arc<CudaStream>, ev: &Evictor, mut f: impl FnMut() -> Result<()>) -> Result<Spread> {
     f()?;
     let mut us = vec![];
-    for _ in 0..reps {
+    for _ in 0..COLD_LAUNCHES {
         ev.evict(s)?;
         us.push(time_us_once(s, &mut f)?);
     }
-    us.sort_by(f64::total_cmp);
-    Ok(us[us.len() / 2])
+    Ok(Spread::of(us))
 }
 
 /// One launch of `f` between two events.
@@ -2174,10 +2201,11 @@ impl Ctx<'_> {
             mx8_quantize(&s, &gm, &s.memcpy_stod(&edges)?.slice(..), &mut eq.slice_mut(..), &mut es.slice_mut(..), edges.len() / kk)?;
             wrong += same(&s.memcpy_dtov(&eq)?, &s.memcpy_dtov(&es)?, &edges);
             let us = match self.ev {
-                Some(ev) => Some(time_us_cold(&s, ev, 7, || mx8_quantize(&s, &gm, &dx.slice(..), &mut dq.slice_mut(..), &mut ds.slice_mut(..), m))?),
+                Some(ev) => Some(time_us_cold(&s, ev, || mx8_quantize(&s, &gm, &dx.slice(..), &mut dq.slice_mut(..), &mut ds.slice_mut(..), m))?),
                 None => None,
             };
-            self.push("quant_mx8_rows", format!("{m}x{kk}: {wrong} blocks differ from the host"), if wrong == 0 { 0.0 } else { f64::INFINITY }, us, (m * (3 * kk + kb)) as f64);
+            let spread = us.map_or(String::new(), |t| format!(", {t}"));
+            self.push("quant_mx8_rows", format!("{m}x{kk}: {wrong} blocks differ from the host{spread}"), if wrong == 0 { 0.0 } else { f64::INFINITY }, us.map(|t| t.median), (m * (3 * kk + kb)) as f64);
 
             let w = mx8::Operands::random(n, kk, &mut crate::fp4::Rng(self.rng.next_u64() | 1))?;
             let (dw, dsw) = (s.memcpy_stod(&w.w)?, s.memcpy_stod(&w.s)?);
@@ -2252,15 +2280,15 @@ impl Ctx<'_> {
             let us = match self.ev {
                 Some(ev) => {
                     let mut dc = s.alloc_zeros::<u16>(rows_c * n)?;
-                    Some(time_us_cold(&s, ev, 7, || mx8_gemm(&s, &gm, &a, &wv, &mut dc.slice_mut(..), m))?)
+                    Some(time_us_cold(&s, ev, || mx8_gemm(&s, &gm, &a, &wv, &mut dc.slice_mut(..), m))?)
                 }
                 None => None,
             };
-            let tf = us.map_or(String::new(), |u| format!(", {:.1} TFLOP/s", 2.0 * (m * n * kk) as f64 / u / 1e6));
+            let tf = us.map_or(String::new(), |t| format!(", {:.1} TFLOP/s, {t}", 2.0 * (m * n * kk) as f64 / t.median / 1e6));
             let case = format!("{m}x{n}x{kk} MXFP8{}{}{}{tf}", if untouched { "" } else { ", ROWS PAST M WRITTEN" },
                 if refused { "" } else { ", MISALIGNED OPERAND NOT REFUSED BY ITS CHECK" },
                 match tracked { None => "", Some(true) => ", 2nd stream waits", Some(false) => ", 2ND STREAM READ STALE OUTPUT" });
-            self.push(&entry, case, err, us, ((m + n) * (kk + kb) + 2 * m * n) as f64);
+            self.push(&entry, case, err, us.map(|t| t.median), ((m + n) * (kk + kb) + 2 * m * n) as f64);
         }
         Ok(())
     }
@@ -5197,6 +5225,19 @@ fn pdl_iters_are_whole_rotations() {
     assert_eq!(pdl_iters(30), 30);
     assert_eq!(pdl_iters(40), 40);
     assert_eq!((pdl_iters(14) - 1) % 14, 13);
+}
+
+#[cfg(test)]
+#[test]
+fn a_spread_is_nearest_rank_and_ignores_launch_order() {
+    let slow_first: Vec<f64> = (0..COLD_LAUNCHES).rev().map(|i| i as f64).collect();
+    let t = Spread::of(slow_first);
+    assert_eq!(t, Spread { median: 20.0, p10: 4.0, p90: 36.0 });
+    assert_eq!(t.to_string(), "p10-p90 4.0-36.0 us");
+    // A quarter of the launches at twice the time move the 90th percentile and not the median.
+    let t = Spread::of((0..COLD_LAUNCHES).map(|i| if i % 4 == 0 { 200.0 } else { 100.0 }).collect());
+    assert_eq!(t, Spread { median: 100.0, p10: 100.0, p90: 200.0 });
+    assert_eq!(Spread::of(vec![7.0]), Spread { median: 7.0, p10: 7.0, p90: 7.0 });
 }
 
 #[cfg(test)]
