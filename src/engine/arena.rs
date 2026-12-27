@@ -15,7 +15,42 @@ pub struct Arena {
     bytes: u64,
 }
 
+/// A value's size and the first and last steps, both included, during which it must stay intact.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Lifetime {
+    pub bytes: u64,
+    pub first: usize,
+    pub last: usize,
+}
+
 impl Arena {
+    /// Places each value at the lowest free offset, so that two values share bytes only when their
+    /// lifetimes do not overlap. The largest go first: small ones placed early would split the
+    /// space that later large ones could reuse.
+    pub(super) fn overlay(values: &BTreeMap<Buffer, Lifetime>) -> Result<Self> {
+        let mut order: Vec<_> = values.iter().map(|(&buffer, &life)| (buffer, life)).collect();
+        order.sort_by_key(|&(buffer, life)| (std::cmp::Reverse(life.bytes), life.first, buffer));
+        let mut arena = Arena { ranges: BTreeMap::new(), bytes: 0 };
+        for (buffer, life) in order {
+            ensure!(life.bytes > 0 && life.first <= life.last, "invalid lifetime for {buffer:?}: {life:?}");
+            let mut live: Vec<_> = arena.ranges.iter()
+                .filter(|(other, _)| values[other].last >= life.first && values[other].first <= life.last)
+                .map(|(_, range)| range.clone()).collect();
+            live.sort_by_key(|range| range.start);
+            let mut start = 0u64;
+            for range in live {
+                if start.checked_add(life.bytes).is_some_and(|end| end <= range.start) {
+                    break;
+                }
+                start = start.max(range.end.checked_next_multiple_of(ALIGNMENT).context("arena alignment overflows")?);
+            }
+            let end = start.checked_add(life.bytes).context("arena size overflows")?;
+            arena.ranges.insert(buffer, start..end);
+            arena.bytes = arena.bytes.max(end);
+        }
+        Ok(arena)
+    }
+
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -115,7 +150,7 @@ impl DecodeProgram<'_> {
         Ok(arena)
     }
 
-    fn arena_bytes_for(
+    pub(super) fn arena_bytes_for(
         &self,
         launch: &Launch<'_>,
         arg: Buffer,

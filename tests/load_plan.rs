@@ -554,7 +554,7 @@ fn decode_memory_allocates_and_zeroes_on_gb10() {
     let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
         &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] });
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
-    let memory = DecodeMemory::prepare(&program, &BoundDecode::default(), &ck, PleMode::Disk, 128, 1).unwrap();
+    let memory = DecodeMemory::prepare(&program, &BoundDecode::default(), &ck, PleMode::Disk, 128, 1, None).unwrap();
     let admission = memory.admit().unwrap();
     let ctx = cudarc::driver::CudaContext::new(0).unwrap();
     assert_eq!(ctx.compute_capability().unwrap(), (12, 1));
@@ -622,7 +622,7 @@ extern "C" __global__ void publish(const unsigned *pos, const unsigned char *wei
         ],
         ..Default::default()
     };
-    let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, 128, 1).unwrap();
+    let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, 128, 1, None).unwrap();
     let engine = Engine::load(&generated, "/usr/local/cuda/include").unwrap();
     let weight_byte = tensor(&ck, "model.language_model.layers.0.linear_attn.A_log")[0];
     // Plain edges, then publish behind a programmatic edge from advance: the same results.
@@ -666,6 +666,47 @@ fn decodable_tiny_config() -> serde_json::Value {
     }
     text.get_mut("rope_parameters").unwrap()["mrope_section"] = json!([8, 4, 4]);
     config
+}
+
+#[test]
+fn decode_memory_counts_a_prompt_chunk_and_refuses_one_with_missing_kernels() {
+    use sparkforge::engine::{memory::{gather_bytes, DecodeMemory}, prefill::ChunkPlan, program::DecodeProgram};
+    let mut config = decodable_tiny_config();
+    // The grouped prefill GEMMs need expert widths of whole 128s.
+    for width in ["moe_intermediate_size", "shared_expert_intermediate_size"] {
+        config["text_config"][width] = serde_json::json!(128);
+    }
+    let spec = ModelSpec::from_json(&config.to_string(), None).unwrap();
+    let ts = common::hybrid_tensors(&spec, "layers.1.ple", common::TINY_TABLE_ROWS);
+    let dir = common::write_hybrid("chunk_memory", &config, &ts, &common::TINY_VOCAB_SIZES);
+    let resolved = resolve_checkpoint_dir(&dir).unwrap();
+    let (spec, ck) = (spec_from_checkpoint(&resolved, None, None).unwrap(), Checkpoint::open_dir(&resolved).unwrap());
+    let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
+        &sparkforge::plan::PlanOpts { prefill_tokens: 4096, ctx: 128, verify_rows: vec![] });
+    let generated = sparkforge::codegen::generate(&plan);
+    let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
+    let bound = program.bind(&generated).unwrap();
+    let chunk = || ChunkPlan::new(&program, &bound, 4096).unwrap();
+    let prepare = |mode, chunk| DecodeMemory::prepare(&program, &bound, &ck, mode, 128, 1, chunk).unwrap();
+
+    // Resident rows need no gather, so only the chunk's own buffers are added.
+    let resident = prepare(PleMode::Resident, Some(chunk())).total_bytes() - prepare(PleMode::Resident, None).total_bytes();
+    assert_eq!(resident, chunk().bytes().unwrap());
+    // On disk the gather runs after the load, so the total takes the larger of the two. This
+    // table's rows are small: the load's staging buffer is the larger.
+    let disk = prepare(PleMode::Disk, Some(chunk()));
+    let (weights, table) = (disk.weights(), &disk.weights().ple_table);
+    let scratch = host_scratch_bytes(weights, &ck, weights.staging_bytes(&ck, sparkforge::weights::STAGING_BYTES), &samples(weights, &ck));
+    let gather = gather_bytes(table, Some(&chunk())).unwrap();
+    assert!(gather < scratch);
+    assert_eq!(disk.total_bytes(), weights.bytes + disk.arena().bytes() + chunk().bytes().unwrap() + scratch);
+    // Four rows a token, held twice, and their eight-byte IDs; 128 KiB a ring.
+    assert_eq!(gather, 4096 * 4 * (2 * table.bytes_per_row() as u64 + 8) + 12 * (128 << 10));
+    assert_eq!(gather_bytes(table, None).unwrap(), 4 * (2 * table.bytes_per_row() as u64 + 8) + (128 << 10));
+
+    let error = disk.admit().map(drop).unwrap_err().to_string();
+    assert!(error.contains("no chunk kernels for: GDN"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(feature = "cuda")]

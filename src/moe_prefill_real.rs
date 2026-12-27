@@ -134,16 +134,13 @@ pub fn overhead_bytes(spec: &ModelSpec, lp: &LoadPlan) -> Result<u64> {
     let (Some(l), Some(g)) = (p.moe_layer_prefill.as_ref(), p.moe_prefill.as_ref()) else {
         anyhow::bail!("{}: no MoE-layer prefill plan at {PLAN_TOKENS} tokens", spec.arch);
     };
-    let (t, k, h, si) = (u64::from(l.tokens), u64::from(l.topk), u64::from(l.hidden), u64::from(l.shared_inter));
-    let sc = &l.scratch;
-    let scratch = sc.logits + 8 * t * k + sc.counts + sc.shared_gate_up + sc.shared_act + sc.shared_out
-        + t * crate::fp4::quant_row_bytes(h as usize) as u64 + t * k * crate::fp4::quant_row_bytes(g.inter as usize) as u64;
+    let (h, si) = (u64::from(l.hidden), u64::from(l.shared_inter));
+    // The ordered call's f32 rows (T k H) are 1.68 GB of it at 16K.
+    let scratch = mp::scratch_bytes(l, g, Combine::Ordered);
     let shared = 2 * si * h * (1 + 1) + 3 * si * h * 2;
     let host = ["experts.gate_up.scale", "experts.down.scale", "experts.weight_scale_2", "experts.input_scale", "gate.weight"].iter()
         .map(|x| Ok(lp.buffers[index(lp, LAYERS[0], x)?].bytes)).sum::<Result<u64>>()?;
-    // The ordered call's f32 rows (T k H, 1.68 GB at 16K) and the decode-side copies of 64 tokens.
-    let ordered = t * k * h * 4;
-    Ok(scratch + ordered + shared + host + (256 << 20))
+    Ok(scratch + shared + host + (256 << 20))
 }
 
 /// Runs the check on the loaded checkpoint (`lp`'s buffers, in its order) and returns one result per

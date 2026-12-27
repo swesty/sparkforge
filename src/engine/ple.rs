@@ -70,12 +70,29 @@ impl<'a> PleHash<'a> {
     /// Input includes the current token. History before BOS or after the previous EOS is padded
     /// with EOS. The signed hash wraps at 64 bits and uses a nonnegative remainder.
     pub fn rows(&self, history: &[u32], out: &mut Vec<u64>) -> Result<()> {
+        out.clear();
+        self.push_rows(history, out)
+    }
+
+    /// The rows of the prompt tokens in `chunk`, token-major: what [`Self::rows`] gives for each
+    /// token with all of the prompt before it, including tokens of earlier chunks.
+    pub fn chunk_rows(&self, prompt: &[u32], chunk: std::ops::Range<usize>, out: &mut Vec<u64>) -> Result<()> {
+        ensure!(
+            chunk.start < chunk.end && chunk.end <= prompt.len(),
+            "chunk {chunk:?} is outside a prompt of {} tokens",
+            prompt.len()
+        );
+        out.clear();
+        out.reserve(chunk.len() * self.table.heads.len());
+        chunk.into_iter().try_for_each(|i| self.push_rows(&prompt[..=i], out))
+    }
+
+    fn push_rows(&self, history: &[u32], out: &mut Vec<u64>) -> Result<()> {
         let (&token, prefix) = history
             .split_last()
             .context("PLE needs the current token")?;
         let mut past = prefix.iter().rev().take_while(|&&id| id != self.eos);
         let mut hash = i64::from(token).wrapping_mul(self.multipliers[0]);
-        out.clear();
         for (scale, heads) in self.multipliers[1..]
             .iter()
             .zip(self.table.heads.chunks_exact(self.per_order))
@@ -117,6 +134,21 @@ mod tests {
         ] {
             hash.rows(history, &mut rows).unwrap();
             assert_eq!(rows, expected, "{history:?}");
+        }
+
+        // Chunks see the history before them, across a chunk edge and an EOS.
+        let prompt = [4, 3, 2, 7, 5, 6, 1, 2];
+        let single: Vec<Vec<u64>> = (0..prompt.len()).map(|i| {
+            hash.rows(&prompt[..=i], &mut rows).unwrap();
+            rows.clone()
+        }).collect();
+        for chunk in [0..8, 0..1, 0..5, 5..8, 7..8] {
+            hash.chunk_rows(&prompt, chunk.clone(), &mut rows).unwrap();
+            assert_eq!(rows, single[chunk.clone()].concat(), "{chunk:?}");
+        }
+        assert_ne!(single[7], { hash.rows(&prompt[7..], &mut rows).unwrap(); rows.clone() });
+        for chunk in [3..3, 7..9] {
+            assert!(hash.chunk_rows(&prompt, chunk, &mut rows).is_err());
         }
     }
 }

@@ -314,7 +314,7 @@ fn generate_flash_next(
     let sample = sampling.temperature > 0.0;
     let bound = program.bind_with_sampling(&manifest, sample)?;
     bound.require_complete()?;
-    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, PleMode::Disk, capacity, 1)?;
+    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, PleMode::Disk, capacity, 1, None)?;
     let table = &memory.weights().ple_table;
     let hash = PleHash::new(spec, checkpoint, table)?;
     let mut reader = PleReader::new(PleReader::MAX_DEPTH)?;
@@ -404,6 +404,30 @@ fn generate_flash_next(
     Ok(())
 }
 
+/// `generate --bench-prefill` on Flash Next: plans batched ingestion of a `longest`-token prompt,
+/// prints the memory it needs and fails naming the stages that have no chunk kernel. Nothing is
+/// allocated.
+#[cfg(feature = "cuda")]
+fn bench_prefill_flash_next(spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, longest: usize, storage: plan::Bf16Storage) -> Result<()> {
+    use sparkforge::engine::{memory::DecodeMemory, prefill::{chunks, ChunkPlan, CHUNK_TOKENS}, program::DecodeProgram};
+    let prompt = u32::try_from(longest)?;
+    anyhow::ensure!(prompt <= spec.max_pos, "{prompt} positions exceed max_position_embeddings {}", spec.max_pos);
+    let split = chunks(longest, CHUNK_TOKENS as usize)?;
+    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: prompt, verify_rows: vec![] }, storage)?;
+    let manifest = codegen::generate(&plan);
+    let program = DecodeProgram::from_resolved_plan(&plan)?;
+    let bound = program.bind(&manifest)?;
+    let chunk = ChunkPlan::new(&program, &bound, prompt)?;
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    println!("prefill plan: {prompt} tokens in {} chunk(s) of at most {}: {:.1} MiB of values between stages, {:.1} MiB of MoE scratch, {:.1} MiB of BF16 shared experts",
+        split.len(), chunk.tokens(), mib(chunk.values().bytes()), mib(chunk.moe_scratch()), mib(chunk.shared_copies()));
+    let decode = DecodeMemory::prepare(&program, &bound, checkpoint, sparkforge::load_plan::PleMode::Disk, prompt, 1, None)?.total_bytes();
+    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, sparkforge::load_plan::PleMode::Disk, prompt, 1, Some(chunk))?;
+    println!("prefill plan: {:.2} GiB in all, {:.2} GiB without batched prefill, before the scratch of the missing kernels", gib(memory.total_bytes()), gib(decode));
+    memory.chunk().expect("prepared with a chunk").require_complete()?;
+    anyhow::bail!("Flash Next batched prefill is planned but `generate` does not run it yet")
+}
+
 /// `generate --serve-steps`: loads a dense BF16 checkpoint as `generate` does, with a KV cache of
 /// `capacity` positions (`serve::capacity`), captures the step graph, then answers step requests on stdin until it
 /// closes (`sparkforge::serve`). Only answers go to stdout.
@@ -452,8 +476,11 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     let opened = std::time::Instant::now();
     let (spec, ck) = open_checkpoint(dir)?;
     if spec.hybrid.is_some() {
-        anyhow::ensure!(check == 0 && bench_ctx.is_empty() && bench_prefill.is_empty(),
-            "Flash Next generation currently supports text decode without reference checks or benchmark sweeps");
+        anyhow::ensure!(check == 0 && bench_ctx.is_empty(),
+            "Flash Next generation currently supports text decode without reference checks or context sweeps");
+        if let Some(&longest) = bench_prefill.iter().max() {
+            return bench_prefill_flash_next(&spec, &ck, longest, storage);
+        }
         let open_secs = opened.elapsed().as_secs_f64();
         return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, cuda_include, sampling, pdl, storage);
     }
