@@ -12,7 +12,7 @@
 
 ## 3. New kernels and their checks
 
-- [ ] 3.1 Generate the MTP input fusion (Gemma RMSNorm of the embedding and over all streams, `fc_embedding`, per-stream `fc_hidden`, the add) and check it in `verify` against an f64 reference from the mlx-vlm / vLLM formula; `verify` passes on the tiny config.
+- [x] 3.1 Generate the MTP input fusion (Gemma RMSNorm of the embedding and over all streams, `fc_embedding`, per-stream `fc_hidden`, the add) and check it in `verify` against an f64 reference from the mlx-vlm / vLLM formula; `verify` passes on the tiny config.
 - [ ] 3.2 Generate `ple_ngram_rows` (device `PleHash` and copy from the resident shards into the gather's input) and its `verify` check against host `PleHash` over EOS, short histories and vocabulary-edge ids (spec: gpu-verification); `verify` passes on the tiny config.
 - [ ] 3.3 Generate the per-row header kernel (positions P + i) and the per-row result kernels: the argmax reduction without advance, and the sampling partials (max, log-sum-exp of z/T, the draft's logit, Gumbel-max candidates with and without the draft); check them against host models in `verify`.
 - [ ] 3.4 Generate the accept kernel (greedy prefix; one-hot rejection sampling with Philox uniforms; position, history, budget, stop token, finished flag, RNG offset, result ring, per-position acceptance counters) and its `verify` checks: exact at temperature 0 over accepted counts 0..k, ties, stop token and budget inside a round; chi-squared at the 0.001 level over 10^6 offsets above temperature 0.
