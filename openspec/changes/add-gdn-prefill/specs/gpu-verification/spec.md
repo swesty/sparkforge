@@ -67,6 +67,10 @@ every state row, all within 1/64 of f64. The 2^80 state SHALL sit in a different
 - **WHEN** q's terms cancel exactly as BF16 values to a cosine near 5e-5 with every state row, and the kernel rounds normalized instead of raw queries
 - **THEN** the orthogonal case fails, where 131,072 random outputs did not show the difference
 
+#### Scenario: State rounded to BF16
+- **WHEN** the state values of the orthogonal case need more than BF16's 8 significant bits and fit TF32's 11, and the kernel rounds H0 to BF16 for its products
+- **THEN** the orthogonal case fails, whatever the seed, where the largest error over random operands missed the rounding on one seed of seven
+
 #### Scenario: Unclamped decay exponents
 - **WHEN** the kernel sums the decay exponents of a block without a floor
 - **THEN** the full-decay case fails

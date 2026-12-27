@@ -256,14 +256,15 @@ fn craft(sh: &Shape, e: &Edge, at: usize, tokens: usize, seed: u64) -> Chunk {
     c
 }
 
-/// One token whose q is nearly orthogonal to every state row, by terms that cancel exactly as BF16
-/// values: 3 x_c - 3 x_c for 64 pairs of columns, except a remainder of 3 (cos of about 5e-5). q must reach
-/// the tensor core as it is: normalized and rounded to TF32, its terms no longer cancel.
+/// One token whose q is nearly orthogonal to every state row: 3 x_c - 3 x_c for 64 pairs of columns, except a
+/// remainder of 3 (cos of about 5e-5), every state value times 257/256. The BF16 q must reach the tensor core as it is:
+/// normalized and rounded to TF32, its terms no longer cancel. So must the state, whose 9 and 10 significant bits fit
+/// TF32's 11 but not BF16's 8.
 fn orthogonal(sh: &Shape, seed: u64) -> Chunk {
     let mut c = craft(sh, &Edge { a: -64.0, state: &[], q: &[], ..PLAIN }, 0, 1, seed);
     let (dk, half, rng) = (sh.key_head_dim, sh.key_head_dim / 2, &mut Rng(seed | 1));
     for (i, v) in c.state.iter_mut().enumerate() {
-        *v = [1.0, -2.0, 1.5, 0.5][i / dk % 4] * if i % dk < half { 3.0 } else { -1.0 };
+        *v = [1.0, -2.0, 4.0, 0.5][i / dk % 4] * (257.0 / 256.0) * if i % dk < half { 3.0 } else { -1.0 };
     }
     for h in 0..sh.key_heads {
         for j in 0..half {

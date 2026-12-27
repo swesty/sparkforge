@@ -305,6 +305,17 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   `hc_prefill::HcPrefill` checks every buffer before launching. 16,384 tokens: 8.4–8.9 ms a mixer, 0.80–0.85 s over 96
   (`knowledge/playbooks/hyperconnection.md`). Not yet called by a Flash Next prefill.
 
+- `gdn_prefill` — Flash Next's Gated DeltaNet layer over a prompt chunk (SHA-778), from the raw rows of `gemm_gdn_in_proj` to the
+  input of `gemm_gdn_out_proj`: convolution, SiLU, norms, gates, recurrence and gated norm in one launch, one block per value
+  head. It solves 16 tokens at a time with TF32 tensor-core products and keeps the FP32 state in registers. Decode's BF16
+  rounding points are kept (q, k and v after SiLU, the core output `o`, the output `y`). H0 (the state before a block) and the
+  block's updates, inverse and output matrix round to TF32 on their way into those products, so results match decode's within
+  rounding, not bit for bit. A chunk split at a multiple of 16 tokens gives the same bits as the whole one.
+  Two extremes that `gdn_recurrence` handles are not supported: a state above about 2^120 over the largest scaled key or query
+  value, and updates that shrink a head's state more than 32 times within 16 tokens. `gdn_prefill::GdnPrefill` checks every
+  buffer before launching. 16,384 tokens: 3.37 to 3.61 ms a layer, 121 to 130 ms over 36 (`knowledge/playbooks/gdn-recurrence.md`).
+  Not yet called by a Flash Next prefill.
+
 Not built yet: W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
 
 ## Part 4. Detailed measurement notes (moved from the README)

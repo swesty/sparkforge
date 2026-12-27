@@ -73,9 +73,9 @@ block form's errors follow the head's large terms, so a small output beside a la
 The chosen measure has room for a correct kernel: when `o` falls near a BF16 tie the two sides may take neighbours, 2^-7 of
 the value, and rounding `y` adds 2^-8, together 1.17e-2 (arithmetic). With D2's 1.06e-3 that is 1.28e-2, against a limit of
 1.56e-2. The measure is weaker than decode's for small outputs. Two kernels compared with each other get 1/32.
-The state's worst error is 4.3e-4 of its head's largest value (measured).
+The state's worst error on random operands is 8.1e-4 of its head's largest value (measured, saved runs).
 
-Two things in the test operands looked like kernel errors and were not (measured, probes `diag/`):
+Two things in the test operands looked like kernel errors and were not (measured, `verify/diag-ties.out` and `verify/diag-equal-rows.out`):
 
 - **Ties.** The reference convolves in f64 and the kernel in FP32. Near a BF16 tie they can round one element of q or k to
   different neighbours. On one nearly cancelled output in 131,072 that gave 9.2e-2; rounding the element the other way gave
@@ -90,12 +90,12 @@ against 2.3e-3 and up, or 2.9e-4 against 6.9e-4 and up for the state (measured).
 ### D7. Extremes: the same gate and norms, a floor on decays, and a stated limit
 
 - **q and k.** The preparation warps scale a token's row by an exact 2^-e when an element reaches 2^57, as decode does. A
-  warp vote finds such rows; computing the scale for every row cost 0.13 ms a layer (measured, `guards.out`).
+  warp vote finds such rows; computing the scale for every row cost 0.13 ms a layer (measured, `verify/guards.out`).
 - **Gate.** Decode's exact form of `a + dt_bias` is shared, not copied. Each exponent is floored at -110 before the block's
   running sum: `e^-110` is 0 in FP32 either way, while an unbounded one would erase its neighbours' exponents.
 - **Output norm.** The state warps add plain squares, and rescale only when a token's sum reaches 2^120. Every warp adds
   the same partial sums, so all of them reach the same decision without telling each other. Deciding with a reduction across
-  the warps cost 0.12 ms a layer (measured, `guards.out`).
+  the warps cost 0.12 ms a layer (measured, `verify/guards.out`).
 - **Limit.** Two of decode's nine crafted cases are outside the block form: a 2^126 state, whose product with K overflows
   before the decay, and an update that cancels a 2^24 term beside a 2^-4 one. A state is a gated mix of SiLU outputs along unit
   keys, so neither is expected from a real prompt (unverified; SHA-1361's comparison of whole prompts would show it).

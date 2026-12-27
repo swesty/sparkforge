@@ -3,9 +3,9 @@ SPDX-License-Identifier: Apache-2.0
 Author: swesty
 -->
 
-# Playbook: Gated DeltaNet decode (conv1d epilogue and `gdn_recurrence`)
+# Playbook: Gated DeltaNet at decode (conv1d epilogue and `gdn_recurrence`) and at prefill (`gdn_prefill`)
 
-Last checked: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
+Last checked: 2026-12-27 for the prefill section (SHA-778; no new search of published work). The rest: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
 SHA-1194; 2026-12-24, SHA-1318: FlashInfer's two Cake KDA PRs only). Labels and source names are defined in
 [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md).
@@ -14,7 +14,8 @@ SHA-1194; 2026-12-24, SHA-1318: FlashInfer's two Cake KDA PRs only). Labels and 
 depthwise causal conv1d and SiLU fused into the epilogue of `gemv_gdn_in_proj`, and `gdn_recurrence` (q and k L2 norms,
 the decay and beta gates, the gated delta rule on the FP32 state, the gated RMSNorm). The input projection's GEMV and
 `gemv_gdn_out_proj` are in [gemv-m1.md](gemv-m1.md); this page covers them only where they change the recurrence's
-cost. 36 of Flash Next's 48 layers are GDN layers (code: `layer_types` in `configs/qwen3.8-flash-next-nvfp4.json`).
+cost. The same layer over a prompt chunk is `gdn_prefill`, in
+[its own section](#prefill-one-layer-over-a-16384-token-chunk). 36 of Flash Next's 48 layers are GDN layers (code: `layer_types` in `configs/qwen3.8-flash-next-nvfp4.json`).
 
 ## The limit
 
@@ -156,6 +157,48 @@ written) and time it against five single-step launches that each write a snapsho
 the graph. Choose snapshots if the difference is under 0.5 ms per verify step; the slot design is simpler and already
 supported.
 
+## Prefill: one layer over a 16,384-token chunk
+
+**`gdn_prefill` takes 3.37 to 3.61 ms a layer at 16,384 tokens, so 36 layers take 121 to 130 ms: 79 to 84% of the speed that the DRAM peak
+allows** (measured: three runs of `9325578` with different seeds, probes:runs/2026-12-27-SHA-778-gdn-prefill-m16384-r1 to `-r3`; `verify --bench`, cold L2, beside the idle vLLM lane; the
+36-layer figure is one layer's time times 36, not a trace of a prefill). vLLM's GDN core takes 308 ms for the 36 layers on GB10
+(measured: lab:REPORT.md §13.8); whether that row covers the same steps was not checked.
+
+**Floor.** A layer reads 540 MB of input rows, writes 201 MB of output, and moves its 3.15 MB state once each way: 748 MB, 2.85 ms at
+262.6 GB/s (arithmetic).
+
+**How it works** (code: `GDN_PREFILL` in `src/codegen.rs`). The input is the raw output of `gemm_gdn_in_proj`. One CTA per value head walks
+the chunk 16 tokens at a time and keeps the state in registers. Eight warps prepare a block (convolution, SiLU, norms, gates,
+and two small triangular matrices); eight warps apply it to the state with three TF32 tensor-core products. This is the
+token-by-token rule solved for 16 tokens at once, so only rounding differs. Matrix operands are the raw BF16 keys and queries,
+which TF32 holds exactly; their norms are applied later in FP32. Rounding normalized keys and queries instead gave a worst
+error 30 times larger (measured on the CPU: probes:SHA-778-gdn-prefill/accuracy_split_tail.out).
+
+| design | 16,384 tokens, one layer | How known |
+|---|---:|---|
+| First prototype: 8 state warps, 1 warp that solves, inputs loaded into registers | 8.39 ms | measured: `gdn_prefill.out` |
+| 4 warps preparing one block ahead, key rows spread over shared-memory banks | 6.33 ms | measured: `gdn_prefill-v2.out` |
+| `cp.async` ring two blocks ahead | 4.06–4.13 ms | measured: `gdn_prefill-v3.out` |
+| The ring moved onto a 128-byte boundary | 3.35–3.45 ms | measured: `align.out` |
+| 4 preparation warps in place of 8 | 3.60 ms | measured: `gdn_prefill-v5.out` |
+| TMA box copies in place of `cp.async` | 3.36–3.45 ms, no gain | measured: `align.out` |
+| Overflow checks computed for every token | @GUARD@ | measured: `verify/guards.out` |
+| **Shipped: overflow checks that only detect, exact work in the rare case** | 3.37–3.61 ms | measured: runs above |
+
+Files are in probes:SHA-778-gdn-prefill/.
+
+- **What limits it.** Persistent loops reach 234–240 GB/s here ([../gb10.md](../gb10.md)), which would be 3.1–3.2 ms. With the input in L2 the
+  prototype still took about 3.2 ms, so the state warps' own work would have to shrink as well (measured:
+  probes:SHA-778-gdn-prefill/ncu).
+- **How close it is to f64.** Worst output error 1.10e-2 of the head's largest output at that token (limit 1.56e-2); root mean
+  square 2.0e-3 for the output and 2.9e-4 for the state (limits 2.2e-3 and 4.5e-4). An error near 1.1e-2 is one BF16 output landing on the neighbouring value, so the largest error cannot tell a
+  TF32 operand from a BF16 one; the root mean square can, and `verify` checks both. `verify` fails on each of @MUT@ deliberately broken versions (measured:
+  probes:SHA-778-gdn-prefill/verify/mutations.out).
+- **Limits.** Two crafted inputs that `gdn_recurrence` handles are outside the block form: a state so large that its product
+  with a block's keys passes FP32 (about 2^120 over the largest scaled key or query), and updates, not decays, that shrink a
+  head's state more than 32 times within one block. Neither is expected from a real prompt (unverified). Decision experiment:
+  SHA-1361's comparison of whole prompts with decode.
+
 ## Published, not yet tried on GB10
 
 Looked up 2026-12-02 and 2026-12-10 (FlashInfer v0.7.7, SHA-1194); each entry's numbers were read from the source
@@ -173,7 +216,7 @@ patch, reports a GB10 measurement, on a much smaller model.
 | SpecLA: store compact factors during verification and recover the accepted state from them | arXiv 2607.16673, 2026-07-18 | H100: up to 1.70× end to end over autoregressive decoding | Another factor-buffer variant; read before designing the SHA-775 log format |
 | Multi-token verify (MTP) for the batch-invariant KDA recurrence: one slot per request, a span-form step over all `1 + S` rows in one launch, and a settle kernel that records what the span overwrites and rolls the slot back to the kept position, so settling with `a` rows kept leaves the slot bit for bit in the state `a` single decode steps leave; two launches, no host read, CUDA-graph capturable. Same release train: cake_gdp state pools with write slots and BF16/FP16 state with stochastic rounding | FlashInfer PR #9782, Apache-2.0, merged 2026-12-03; cake_gdp PRs #9917 and #9991 (merged 2026-11-24) and follow-ups in v0.7.7 | SM100/SM103/SM107 parts only (B200, GB200, B300, GB300, Vera Rubin); the Cake prefill is SM90/SM100a/SM103a — cc 12.1 is in no gate list. Setup: one layer, 16 heads (GLM-5.3-Flash at TP 4), 6 tokens per request, 3.6–5 rows kept on average; CUPTI kernel time of one round, cold L2 | Not portable — the gate lists exclude cc 12.1. A published point in the MTP verify design space SHA-775 is sizing: the frost row above (per-token slots, resume from `accepted − 1`) versus one slot per request plus settle. The bit-for-bit settle property is the acceptance criterion to copy |
 | Cake's generated KDA decode kernels: 23 modules across window lengths T = 1 to 6, most lengths built with 1, 2, 4 and 8 splits. At T = 1, 5 and 6 a rule picks the split from (value heads × batch) against the SM count. T = 5 and 6 use a different formulation (`coefficient-Gram`) from T = 1 to 4 | FlashInfer [PR #4279](https://github.com/flashinfer-ai/flashinfer/pull/4279), Apache-2.0, merged 2026-08-03, read 2026-12-24. Method: CAKE, [arXiv 2608.12629](https://arxiv.org/abs/2608.12629), 2026-08-12 | B200, batch 8 to 128, cold L2, geomean over FlashInfer main: 1.09× at T = 1, 1.07× at T = 2, 1.19× at T = 5, 1.24× at T = 6. No batch-1 number | Not portable: gated to cc 10.0, with BF16 state where Flash Next keeps FP32. Two ideas for the MTP verify recurrence (SHA-775): choose the split for 48 SMs at each T instead of keeping the T = 1 one, and look at what the T = 5 formulation saves before writing a loop over rows |
-| Cake's generated KDA prefill: one CTA per (sequence, head), or two with disjoint 64-row halves of the state; each CTA loads all the state rows it owns before it stores any, so the update is in place | FlashInfer [PR #4262](https://github.com/flashinfer-ai/flashinfer/pull/4262), Apache-2.0, merged 2026-08-03, read 2026-12-24 | B200, 8,192 tokens in 1 to 8 sequences, 64 and 96 heads: geomean 2.05× over MoonshotAI's FlashKDA (`_fwd_raw`), the PR's baseline | GDN prefill (SHA-778): the one-CTA-per-head layout is what our decode kernel uses. The PR's kernel keeps BF16 state; Flash Next's is FP32. Gated to cc 10.0; re-derive for 48 SMs |
+| Cake's generated KDA prefill: one CTA per (sequence, head), or two with disjoint 64-row halves of the state; each CTA loads all the state rows it owns before it stores any, so the update is in place | FlashInfer [PR #4262](https://github.com/flashinfer-ai/flashinfer/pull/4262), Apache-2.0, merged 2026-08-03, read 2026-12-24 | B200, 8,192 tokens in 1 to 8 sequences, 64 and 96 heads: geomean 2.05× over MoonshotAI's FlashKDA (`_fwd_raw`), the PR's baseline | GDN prefill (SHA-778): the one-CTA-per-head layout is what our decode kernel uses. The PR's kernel keeps BF16 state; Flash Next's is FP32. Gated to cc 10.0; re-derive for 48 SMs. `gdn_prefill` was built from the block algebra, not from this kernel |
 | GDN identity fast path in vLLM prefill: skip the gather and scatter around the conv and recurrence when a batch has no MTP verification rows | lab:REPORT.md §13.6 (gb10-kernel-lab, live vLLM on GB10) | measured on GB10: prefill 5.95–5.97 → 5.71–5.73 s (−4.0%); a later cleanup also dropped a zero fill (§13.7) | A prefill lesson: a verify-shaped code path should cost nothing when no verify rows are present. Relevant when sparkforge adds MTP and GDN prefill (SHA-778) |
 
 ## Open questions
@@ -191,6 +234,9 @@ patch, reports a GB10 measurement, on a much smaller model.
   only if the window falls by more than run-to-run variation (about 2%).
 
 ## Measuring on GB10
+
+For `gdn_prefill`, add `--prefill-tokens 16384`: its rows compare chunks of 1 to 16,384 tokens with f64 and with decode's kernels, and
+`--bench` times one layer. The steps below are for decode.
 
 1. `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --bench` on spark-5 times the
    recurrence over 24 rotated states updated in place, runs the 1,000-step drift check, the second-slot check and the

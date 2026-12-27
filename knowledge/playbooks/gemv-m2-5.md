@@ -67,10 +67,10 @@ about 39.6 ms against 27.9 ms for a plain step (unverified arithmetic). GDN stat
 0.45 GB of writes per step (unverified estimate in SHA-775).
 
 **Compute is far from the ridge on paper.** The ridge points against 262.6 GB/s are about 474 FLOP per byte for BF16
-`mma.sync`, 948 for FP8, 1,896 for NVFP4 and about 118 for FP32 FMA on CUDA cores (unverified arithmetic in
-[../gb10.md](../gb10.md#compute-peaks); the CUDA-core peak itself is not measured on GB10). A GEMV with M rows does 2M
+`mma.sync`, 948 for FP8, 1,896 for NVFP4 and about 107 for FP32 FMA on CUDA cores (unverified arithmetic from the
+measured peaks in [../gb10.md](../gb10.md#compute-peaks)). A GEMV with M rows does 2M
 FLOP per weight element, so per weight byte: BF16 (2 B per element) M, MXFP8 (1 + 1/32 B) about 1.94 M, NVFP4
-(0.5 + 1/16 B) about 3.56 M. At M = 5 that is 5, 9.7 and 17.8 FLOP per byte, at least 6.6 times below even the
+(0.5 + 1/16 B) about 3.56 M. At M = 5 that is 5, 9.7 and 17.8 FLOP per byte, at least 6.0 times below even the
 CUDA-core ridge (unverified arithmetic).
 
 The FLOP ratio is not what decides it; instruction issue, registers and shared memory are. An estimate of the issue

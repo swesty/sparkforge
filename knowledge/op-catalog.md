@@ -332,15 +332,19 @@ state. The recurrence runs one CTA of 16 warps per value head: q and k L2 norms,
 `g = -exp(A_log) softplus(a + dt_bias)` and `beta = sigmoid(b)`, the gated delta rule on the FP32 state, and the gated
 RMSNorm with `sigmoid(z)`. Both take separate input and output state pointers, so a step can write a second slot
 (code: `plan.rs`, `plan_gdn`, `GdnPlan`; `codegen.rs`, `GDN_CONV_*`, `GDN_REC`; CPU reference `src/gdn.rs`). The
-planner folds `gdn_conv1d` into `gdn_in_proj` and `gdn_gated_norm` into `gdn_recurrence`.
+planner folds `gdn_conv1d` into `gdn_in_proj` and `gdn_gated_norm` into `gdn_recurrence`. Over a prompt chunk, one kernel,
+`gdn_prefill`, does all of it from the projection's raw rows, 16 tokens at a time in block form (code: `plan_gdn_prefill`,
+`GDN_PREFILL`, `src/gdn_prefill.rs`; reference `gdn::Chunk`).
 - Keys: `linear_num_key_heads`, `linear_num_value_heads`, `linear_key_head_dim`, `linear_value_head_dim`,
   `linear_conv_kernel_dim`, `output_gate_type` (`sigmoid` only), `rms_norm_eps`.
 - Verify rows: `gemv_gdn_in_proj` (the MXFP8 checks plus a three-step conv check) and `gdn_recurrence` (1,000
   recurrent steps against f64 with drift checked at 1, 10, 100 and 1,000, crafted extreme states and gates, a
-  second-slot step; `--bench` against 35 µs) (code: `verify.rs`, `gdn_conv`, `gdn_recurrence`, `GDN_STEPS`).
+  second-slot step; `--bench` against 35 µs) (code: `verify.rs`, `gdn_conv`, `gdn_recurrence`, `GDN_STEPS`). `gdn_prefill`:
+  chunks of 1 to `--prefill-tokens` tokens against f64, split against whole, crafted tokens, and against decode's kernels
+  (code: `src/verify/gdn_prefill.rs`).
 - Preconditions: key head dim 128, value head dim a multiple of 16 up to 256, conv kernel 4, value heads a multiple of
   key heads, and the four input projections fused into one generated MXFP8 `gdn_in_proj`. If any fails, both GDN
-  kernels stay `planned`.
+  kernels stay `planned`. `gdn_prefill` also needs value heads of exactly 128; without a plan, a note gives the reason.
 
 **QSA indexer.** `qsa_index_prep` (one block: index-query Gemma RMSNorm and partial NeoX RoPE, the raw key ring, and
 each completed group's compressed bf16 key) and `qsa_index_select` (2 CTAs per SM score every completed group as
