@@ -1,0 +1,68 @@
+//! The MTP layer's generated kernels (OpenSpec change `add-mtp-speculative-decoding`, task 3.1):
+//! the input fusion's two kernels and the layer's standalone BF16 GEMVs with their widths, only when
+//! the MTP layer is planned, leaving every other kernel as it was. `verify_rows.rs` pins the source
+//! and cache key without MTP.
+use sparkforge::codegen::{self, Generated, KernelEntry, MTP_INPUT_ADD_ARGS, MTP_INPUT_NORM_ARGS};
+use sparkforge::config::ModelSpec;
+use sparkforge::plan::{self, Bf16Storage, Plan, PlanOpts};
+use sparkforge::target::GB10;
+
+const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
+
+fn build(rows: &[u32], mtp: Option<u32>, storage: Bf16Storage) -> Plan {
+    let spec = ModelSpec::from_json(&std::fs::read_to_string(FLASH_NEXT).unwrap(), None).unwrap();
+    plan::build_stored(&spec, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: rows.to_vec(), mtp }, storage).unwrap()
+}
+
+fn entry<'a>(g: &'a Generated, name: &str) -> &'a KernelEntry {
+    g.kernels.iter().find(|k| k.entry == name).unwrap_or_else(|| panic!("{name} is not in the manifest"))
+}
+
+fn source(g: &Generated) -> &str {
+    &g.files[0].1
+}
+
+#[test]
+fn without_mtp_no_mtp_kernel_is_generated() {
+    let g = codegen::generate(&build(&[5], None, Bf16Storage::Auto));
+    assert!(g.kernels.iter().all(|k| !k.entry.contains("mtp")), "an MTP kernel without --mtp");
+    assert!(!source(&g).contains("mtp_in_ns"));
+}
+
+#[test]
+fn flash_next_generates_the_mtp_input_and_its_gemvs() {
+    for storage in [Bf16Storage::Auto, Bf16Storage::Checkpoint] {
+        let g = codegen::generate(&build(&[], Some(4), storage));
+        let norm = entry(&g, "mtp_input_norm");
+        assert_eq!((norm.status, norm.grid, norm.block, norm.args.as_slice()), ("generated", [2, 1, 1], 320, MTP_INPUT_NORM_ARGS.as_slice()));
+        let add = entry(&g, "mtp_input_add");
+        assert_eq!((add.status, add.grid, add.block, add.args.as_slice()), ("generated", [5, 1, 1], 256, MTP_INPUT_ADD_ARGS.as_slice()));
+        // One norm over 4 x 2,560 values, rms_norm_eps 1e-6.
+        assert!(source(&g).contains("constexpr int H = 2560, S = 4, HC = H / 8, NW = HC / 32;\nconstexpr float EPS = 1e-6;"));
+        // The standalone BF16 GEMVs at M = 1, and their widths: fc_hidden at one token's 4 streams
+        // and 8, the others at the catch-up's 5 rows and 8.
+        let generated = |name: &str| {
+            let k = entry(&g, name);
+            assert_eq!((k.status, k.args.as_slice()), ("generated", ["W", "x", "y"].as_slice()), "{name} under {storage:?}");
+        };
+        for name in ["mtp_fc_embedding", "mtp_fc_hidden", "mtp_qsa_in_proj", "mtp_qsa_o_proj"] {
+            generated(&format!("gemv_{name}"));
+        }
+        for name in ["gemv_mtp_fc_hidden_m4", "gemv_mtp_fc_hidden_m8", "gemv_mtp_fc_embedding_m5", "gemv_mtp_fc_embedding_m8",
+            "gemv_mtp_qsa_in_proj_m5", "gemv_mtp_qsa_in_proj_m8", "gemv_mtp_qsa_o_proj_m5", "gemv_mtp_qsa_o_proj_m8"] {
+            generated(name);
+        }
+        assert!(g.kernels.iter().all(|k| !k.entry.starts_with("gemv_mtp_fc_hidden_m5")), "fc_hidden has no catch-up width of its own");
+        assert!(g.pdl.iter().any(|n| n == "mtp_input_norm") && g.pdl.iter().any(|n| n == "mtp_input_add"), "both wait on their predecessor");
+    }
+}
+
+/// MTP adds kernels and changes no other entry: the manifest without the MTP entries equals the
+/// manifest of the plan with the same verify width and no MTP.
+#[test]
+fn mtp_changes_no_other_kernel_entry() {
+    let on = codegen::generate(&build(&[], Some(4), Bf16Storage::Auto));
+    let off = codegen::generate(&build(&[5], None, Bf16Storage::Auto));
+    let json = |k: Vec<&KernelEntry>| serde_json::to_string(&k).unwrap();
+    assert_eq!(json(on.kernels.iter().filter(|k| !k.entry.contains("mtp")).collect()), json(off.kernels.iter().collect()));
+}

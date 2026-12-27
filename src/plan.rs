@@ -2434,6 +2434,18 @@ pub struct MtpPlan {
     pub ops: Vec<OpClass>,
 }
 
+impl Plan {
+    /// The decode GEMVs at M = 1: the main model's, then the MTP layer's when it is planned.
+    pub fn decode_gemvs(&self) -> impl Iterator<Item = &GemvPlan> {
+        self.gemv.iter().chain(self.mtp.iter().flat_map(|m| &m.gemv))
+    }
+
+    /// The decode GEMVs' width variants: the main model's, then the MTP layer's when it is planned.
+    pub fn decode_gemv_widths(&self) -> impl Iterator<Item = &GemvPlan> {
+        self.gemv_widths.iter().chain(self.mtp.iter().flat_map(|m| &m.gemv_widths))
+    }
+}
+
 /// The MTP plan of `h`'s one MTP layer at `drafts` drafts per round. Refuses an MTP layer whose
 /// formats the decode kernels don't cover: BF16 or MXFP8 dense projections (one format for the
 /// stacked attention input), NVFP4 routed experts (W4A4 or weight-only) and a BF16 router.

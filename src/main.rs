@@ -728,6 +728,10 @@ struct Common {
     /// counts M in 2..8, the rows one speculative verify launch computes (k drafts + 1)
     #[arg(long, value_delimiter = ',')]
     verify_rows: Vec<u32>,
+    /// Plan the model's MTP layer for K drafts per speculative round (1..4): its decode ops, its
+    /// widths, and the verify width K + 1, so `emit` and `verify` generate and check its kernels
+    #[arg(long, value_name = "K")]
+    mtp: Option<u32>,
 }
 
 fn build(c: &Common) -> Result<plan::Plan> {
@@ -755,7 +759,7 @@ fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan
         }
         (None, false) => (ModelSpec::from_json(text, fmt)?, None),
     };
-    Ok((plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx, verify_rows: c.verify_rows.clone(), mtp: None }, c.bf16_storage.into())?, allowed))
+    Ok((plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx, verify_rows: c.verify_rows.clone(), mtp: c.mtp }, c.bf16_storage.into())?, allowed))
 }
 
 /// The grouped W4A4 prefill plan's lines of `sparkforge plan` (none without one).

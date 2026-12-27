@@ -2000,6 +2000,121 @@ embed_gather(const bf16* __restrict__ table, const int* token, const int* pos,
 }
 "#;
 
+/// Arguments of `mtp_input_norm`, in launch order.
+pub const MTP_INPUT_NORM_ARGS: [&str; 7] = ["table", "tokens", "hidden", "w_embedding", "w_hidden", "embedding_out", "hidden_out"];
+/// Arguments of `mtp_input_add`, in launch order.
+pub const MTP_INPUT_ADD_ARGS: [&str; 3] = ["y", "e", "out"];
+/// The MTP layer's projections that run as standalone decode GEMVs: the input fusion's two, and
+/// the attention input (q, k, v and the index query stacked) and output projections. The router,
+/// the shared expert and the mixers run inside their own kernel classes.
+pub const MTP_STANDALONE_GEMVS: [&str; 4] = ["mtp_fc_embedding", "mtp_fc_hidden", "mtp_qsa_in_proj", "mtp_qsa_o_proj"];
+
+const MTP_INPUT: &str = r#"
+namespace mtp_in_ns {
+constexpr int H = @H@, S = @S@, HC = H / 8, NW = HC / 32;
+constexpr float EPS = @EPS@;
+static_assert(H % 256 == 0 && HC <= 1024, "MTP input shape");
+}
+// The MTP input norms (vLLM GroupedGemmaRMSNorm with group_size None), row r = blockIdx.y. CTA x = 0
+// gathers token tokens[r]'s embedding row and normalizes its H values with w_embedding; CTA x = 1
+// normalizes all S x H values of the target's streams for row r as one vector with w_hidden (S x H
+// weights). Each sums the squares of the BF16 inputs in f32, u = x * rsqrt(sum / count + EPS), and
+// rounds once: bf16(u * (1 + w)), the BF16 weight widened to f32. Thread t owns 16-byte chunk t of
+// each H-wide stream. All pointers 16-byte aligned.
+extern "C" __global__ void __launch_bounds__(mtp_in_ns::HC)
+mtp_input_norm(const bf16* __restrict__ table, const int* __restrict__ tokens, const bf16* __restrict__ hidden,
+               const bf16* __restrict__ w_embedding, const bf16* __restrict__ w_hidden,
+               bf16* __restrict__ embedding_out, bf16* __restrict__ hidden_out) {
+  using namespace mtp_in_ns;
+  __shared__ float red[NW];
+  const int r = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  pdl_entry();
+  const bool emb = blockIdx.x == 0;
+  const int n = emb ? 1 : S;
+  const uint4* in = reinterpret_cast<const uint4*>(emb ? table + (size_t)tokens[r] * H : hidden + (size_t)r * S * H);
+  const uint4* wv = reinterpret_cast<const uint4*>(emb ? w_embedding : w_hidden);
+  uint4* out = reinterpret_cast<uint4*>(emb ? embedding_out + (size_t)r * H : hidden_out + (size_t)r * S * H);
+  uint4 v[S];
+  float ss = 0.f;
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    if (s >= n) break;
+    v[s] = in[s * HC + t];
+    float f[8];
+    unpack8(v[s], f);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) ss += f[j] * f[j];
+  }
+  ss = warp_sum(ss);
+  if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  float tot = 0.f;
+#pragma unroll
+  for (int q = 0; q < NW; ++q) tot += red[q];
+  const float rr = rsqrtf(tot / (n * H) + EPS);
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    if (s >= n) break;
+    float f[8], w[8];
+    unpack8(v[s], f);
+    unpack8(wv[s * HC + t], w);
+    uint4 o;
+    bf16* oe = reinterpret_cast<bf16*>(&o);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) oe[j] = __float2bfloat16(f[j] * rr * (1.f + w[j]));
+    out[s * HC + t] = o;
+  }
+}
+
+// The fused MTP input, row r = blockIdx.y: out[r][s] = bf16(y[r][s] + e[r]) for each of the S
+// streams (vLLM `fc_hidden(streams) + embedding.unsqueeze(1)`), y the per-stream fc_hidden output
+// and e the fc_embedding output. One thread per 8 elements of one stream.
+extern "C" __global__ void __launch_bounds__(256)
+mtp_input_add(const bf16* __restrict__ y, const bf16* __restrict__ e, bf16* __restrict__ out) {
+  using namespace mtp_in_ns;
+  pdl_entry();
+  const int i = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
+  if (i >= S * HC) return;
+  float a[8], b[8];
+  unpack8(reinterpret_cast<const uint4*>(y + (size_t)r * S * H)[i], a);
+  unpack8(reinterpret_cast<const uint4*>(e + (size_t)r * H)[i % HC], b);
+  uint4 o;
+  bf16* oe = reinterpret_cast<bf16*>(&o);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) oe[j] = __float2bfloat16(a[j] + b[j]);
+  reinterpret_cast<uint4*>(out + (size_t)r * S * H)[i] = o;
+}
+"#;
+
+/// The MTP layer's input kernels and standalone GEMVs (`MTP_STANDALONE_GEMVS`), each `generated`
+/// when its shape and format have a kernel and `planned` otherwise. Their width variants come from
+/// [`width_kernels`] over `MtpPlan::gemv_widths`.
+fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let (m, streams) = (&p.model, p.model.hybrid.as_ref().map_or(1, |h| h.hc.streams));
+    let hc = m.hidden / 8;
+    let fits = m.hidden % 256 == 0 && hc <= 1024;
+    if fits {
+        *src += &fill(MTP_INPUT, &[("H", m.hidden.to_string()), ("S", streams.to_string()), ("EPS", format!("{:e}", m.rms_eps as f32))]);
+    }
+    let status = if fits { "generated" } else { "planned" };
+    kernels.push(KernelEntry { entry: "mtp_input_norm".into(), file: "model.cu".into(), grid: [2, 1, 1], block: hc, dyn_smem: 0, status,
+        args: MTP_INPUT_NORM_ARGS.to_vec() });
+    kernels.push(KernelEntry { entry: "mtp_input_add".into(), file: "model.cu".into(), grid: [(streams * hc).div_ceil(256), 1, 1], block: 256,
+        dyn_smem: 0, status, args: MTP_INPUT_ADD_ARGS.to_vec() });
+    for g in mt.gemv.iter().filter(|g| MTP_STANDALONE_GEMVS.contains(&g.linear.as_str())) {
+        let entry = format!("gemv_{}", g.linear);
+        let bf16 = mt.linears.iter().any(|l| l.name == g.linear && l.format == crate::config::WeightFormat::Bf16);
+        let plain = bf16 && !g.bf12 && !g.mxfp8 && g.hc.is_none() && g.fp4.is_none();
+        let generated = plain && g.k % 8 == 0 && g.smem_bytes <= p.target.smem_per_block_optin;
+        if generated {
+            *src += &fill(GEMV, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("N", g.n.to_string()),
+                ("K", g.k.to_string()), ("WARPS", g.warps_per_block.to_string()), ("RPW", g.rows_per_warp.to_string())]);
+        }
+        kernels.push(KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: g.smem_bytes,
+            status: if generated { "generated" } else { "planned" }, args: if generated { vec!["W", "x", "y"] } else { vec![] } });
+    }
+}
+
 const SILU_MUL: &str = r#"
 namespace silu_ns { constexpr int INTER = @INTER@; static_assert(INTER % 8 == 0, ""); }
 // gate_up = [gate(INTER) | up(INTER)] -> out = silu(gate) * up. One thread per 8 elements; row
@@ -4200,9 +4315,9 @@ fn whole_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crat
 /// generated, `planned` with no source when its staged rows exceed the per-block shared memory.
 /// A variant of a linear with no standalone M = 1 GEMV (the router, the shared expert inside the
 /// MoE layer) is skipped here: its kernel class has its own width variants.
-fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
-    let mut rows_helpers = false;
-    for g in &p.gemv_widths {
+fn width_kernels(p: &Plan, widths: &[crate::plan::GemvPlan], src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    let mut rows_helpers = src.contains(MX8_ROWS_HELPERS);
+    for g in widths {
         let base = format!("gemv_{}", g.linear);
         let Some(m1k) = kernels.iter().find(|k| k.entry == base) else { continue };
         if m1k.status != "generated" {
@@ -4329,7 +4444,7 @@ pub fn staged_width_module(p: &Plan, g: &Generated, staging: Staging) -> Generat
     src += MX8_HELPERS;
     src += MX8_ROWS_HELPERS;
     let mut kernels = vec![];
-    for w in p.gemv_widths.iter().filter(|w| !w.bf12 && w.hc.is_none() && w.fp4.is_none()) {
+    for w in p.decode_gemv_widths().filter(|w| !w.bf12 && w.hc.is_none() && w.fp4.is_none()) {
         let entry = format!("gemv_{}_m{}", w.linear, w.rows);
         let Some(k) = g.kernels.iter().find(|k| k.entry == entry && k.status == "generated") else { continue };
         let conv = p.gdn.as_ref().filter(|_| w.mxfp8 && k.args == GDN_IN_PROJ_ARGS);
@@ -5238,7 +5353,11 @@ pub fn generate(p: &Plan) -> Generated {
             kernels.push(KernelEntry { entry: o.name.clone(), file: "model.cu".into(), grid: [grid, 1, 1], block, dyn_smem: 0, status: "planned", args: vec![] });
         }
         mx8_gemm_kernels(p, &mut src, &mut kernels);
-        width_kernels(p, &mut src, &mut kernels);
+        width_kernels(p, &p.gemv_widths, &mut src, &mut kernels);
+        if let Some(mt) = &p.mtp {
+            mtp_kernels(p, mt, &mut src, &mut kernels);
+            width_kernels(p, &mt.gemv_widths, &mut src, &mut kernels);
+        }
         router_width_kernels(p, &mut src, &mut kernels);
         moe_mixed_width_kernels(p, &mut src, &mut kernels);
         if let Some(g) = &p.moe_prefill {
@@ -5357,7 +5476,7 @@ pub fn generate(p: &Plan) -> Generated {
         });
     }
     mx8_gemm_kernels(p, &mut src, &mut kernels);
-    width_kernels(p, &mut src, &mut kernels);
+    width_kernels(p, &p.gemv_widths, &mut src, &mut kernels);
     router_width_kernels(p, &mut src, &mut kernels);
 
     if let Some(g) = &p.moe_prefill {

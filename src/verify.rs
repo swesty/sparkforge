@@ -24,6 +24,7 @@ use crate::reference::Rng;
 
 mod moe_layer_prefill;
 mod moe_prefill;
+mod mtp_input;
 
 /// Layers of random weights the decode-step check runs.
 pub const STEP_LAYERS: usize = 2;
@@ -4117,7 +4118,7 @@ impl Ctx<'_> {
     fn gemvs(&mut self) -> Result<()> {
         let s = self.e.stream().clone();
         let l2 = self.p.target.l2_bytes as usize;
-        for gp in self.p.gemv.clone() {
+        for gp in self.p.decode_gemvs().cloned().collect::<Vec<_>>() {
             let entry = format!("gemv_{}", gp.linear);
             let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
             if let Some(fp) = &gp.fp4 {
@@ -4538,7 +4539,7 @@ impl Ctx<'_> {
         use cudarc::driver::CudaSlice;
         let s = self.e.stream().clone();
         let mut linears: Vec<String> = vec![];
-        for g in &self.p.gemv_widths {
+        for g in self.p.decode_gemv_widths() {
             if !linears.contains(&g.linear) { linears.push(g.linear.clone()); }
         }
         // One leak control per width template: BF16, MXFP8, 12-bit.
@@ -4554,9 +4555,9 @@ impl Ctx<'_> {
         } else { vec![] };
         for lin in linears {
             let base = format!("gemv_{lin}");
-            let widths: Vec<crate::plan::GemvPlan> = self.p.gemv_widths.iter()
+            let widths: Vec<crate::plan::GemvPlan> = self.p.decode_gemv_widths()
                 .filter(|g| g.linear == lin && kernel(self.g, self.e, &format!("{base}_m{}", g.rows)).is_some()).cloned().collect();
-            let Some(m1) = self.p.gemv.iter().find(|g| g.linear == lin).cloned() else { continue };
+            let Some(m1) = self.p.decode_gemvs().find(|g| g.linear == lin).cloned() else { continue };
             // The HyperConnection kernels and dense NVFP4 GEMVs have inputs of their own
             // (`hc_widths`, `fp4_widths`).
             if m1.hc.is_some() || m1.fp4.is_some() {
@@ -5268,6 +5269,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.temperature_sampler().context("temperature sampler")?;
     c.gemvs().context("gemv")?;
     c.width_gemvs().context("gemv width variants")?;
+    c.mtp_input().context("MTP input fusion")?;
     c.hc_widths().context("HyperConnection width variants")?;
     c.fp4_widths().context("NVFP4 width variants")?;
     c.router_widths().context("MoE router width variants")?;
