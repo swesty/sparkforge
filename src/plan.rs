@@ -119,6 +119,7 @@ impl Staging {
 pub const DIRECT_X_BELOW_CTAS: u32 = 3;
 
 fn is_one(v: &u32) -> bool { *v == 1 }
+fn is_false(v: &bool) -> bool { !*v }
 
 /// How BF16 decode matrices are stored in GPU memory: a run option, since the checkpoint's format
 /// is BF16 either way.
@@ -496,6 +497,10 @@ pub struct MoeLayerPlan {
     pub hidden: u32,
     pub inter: u32,
     pub shared: bool,
+    /// The shared expert is BF16 rather than MXFP8 (the MTP layer, design D10); absent when false,
+    /// so a plan with an MXFP8 shared expert serializes as before.
+    #[serde(skip_serializing_if = "is_false", default)]
+    pub shared_bf16: bool,
     pub warps: u32,
     /// The F9 geometry, for a `MixedFused` layer only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -515,7 +520,7 @@ pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: O
     let g = |n: &str| gemv.iter().find(|g| g.linear == n);
     let (gu, dn) = (lin("expert_gate_up")?, lin("expert_down")?);
     let base = |path, shared| MoeLayerPlan { path, topk: e.experts_per_tok, slots: e.experts_per_tok + u32::from(shared), hidden: m.hidden,
-        inter: e.expert_intermediate, shared, warps: 8, mixed: None };
+        inter: e.expert_intermediate, shared, shared_bf16: false, warps: 8, mixed: None };
     let limit = u64::from(t.smem_per_block_optin);
     // The largest shared memory any one kernel of the layer needs per block, and that kernel. In u64:
     // 2 x top-k x width passes u32 for a wide enough expert (top-k 32, width 2^26 is exactly 2^32).
@@ -534,15 +539,23 @@ pub fn plan_moe_layer(m: &ModelSpec, ls: &[Linear], gemv: &[GemvPlan], router: O
     }
     let grouped = |n: &str| g(n).and_then(|g| g.fp4.as_ref()).is_some_and(|f| f.experts > 0 && f.slots == e.experts_per_tok);
     let mx8 = |n: &str| g(n).is_some_and(|g| g.mxfp8);
+    // A BF16 shared expert as the checkpoint stores it, not packed in the 12-bit form (design D10).
+    let bf16 = |n: &str| lin(n).is_some_and(|l| l.format == WeightFormat::Bf16) && g(n).is_some_and(|g| !g.mxfp8 && !g.bf12 && g.fp4.is_none());
     let gate = lin("shared_expert_gate").is_some_and(|l| l.format == WeightFormat::Bf16 && l.n == 1);
-    if !(grouped("expert_gate_up") && grouped("expert_down") && mx8("shared_gate_up") && mx8("shared_down") && gate
+    let shared_bf16 = bf16("shared_gate_up") && bf16("shared_down");
+    if !(grouped("expert_gate_up") && grouped("expert_down") && ((mx8("shared_gate_up") && mx8("shared_down")) || shared_bf16) && gate
         && e.shared_intermediate == e.expert_intermediate && h.is_multiple_of(8) && i.is_multiple_of(8)) {
         return None;
     }
     // F9's gate/up launch stages x (2 x hidden bytes) and its down launch the shared activation
     // (2 x inter bytes) in dynamic shared memory; neither has static shared memory.
     if h.is_multiple_of(u64::from(FP4_TILE_N)) && i.is_multiple_of(u64::from(FP4_TILE_N)) && 2 * h.max(i) <= limit {
-        return Some(MoeLayerPlan { mixed: Some(plan_moe_mixed(e.experts_per_tok, m.hidden, e.expert_intermediate, t)), ..base(MoePath::MixedFused, true) });
+        return Some(MoeLayerPlan { mixed: Some(plan_moe_mixed(e.experts_per_tok, m.hidden, e.expert_intermediate, t)), shared_bf16, ..base(MoePath::MixedFused, true) });
+    }
+    // The composed path's shared GEMVs and `moe_combine` are MXFP8-only.
+    if shared_bf16 {
+        notes.push("the MoE layer with a BF16 shared expert needs F9 (whole 64-row tiles, staged rows within a block's shared memory); it is planned, not generated".into());
+        return None;
     }
     // Composed: the four GEMVs stage their activation as planned; `silu_mul` has no shared memory
     // and `moe_combine` only its static reduction.
@@ -892,7 +905,7 @@ pub struct MoeMixedWidth {
     pub dn_workspace_bytes: u64,
     pub dn_counter_bytes: u64,
     /// Weight and scale bytes one distinct routed expert adds (gate/up and down, NVFP4), and the
-    /// shared expert's (MXFP8, read once for every row).
+    /// shared expert's (MXFP8, or BF16 for `shared_bf16`, read once for every row).
     pub expert_bytes: u64,
     pub shared_bytes: u64,
 }
@@ -928,7 +941,7 @@ pub fn plan_moe_mixed_width(l: &MoeLayerPlan, rw: &MoeRouterWidth, t: &Target, n
         dn_workspace_bytes: r * k64 * u64::from(f.dn_splits) * h64 * 4 + r * h64 * 8,
         dn_counter_bytes: u64::from(h_tiles) * 4,
         expert_bytes: w / 2 + w / 16,
-        shared_bytes: w + w / 32,
+        shared_bytes: if l.shared_bf16 { 2 * w } else { w + w / 32 },
     })
 }
 
@@ -1058,6 +1071,9 @@ pub struct Plan {
     /// there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moe_mixed_widths: Vec<MoeMixedWidth>,
+    /// The MTP layer for speculative decoding (`PlanOpts::mtp`); absent without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp: Option<MtpPlan>,
     pub notes: Vec<String>,
 }
 
@@ -1067,7 +1083,14 @@ pub struct PlanOpts {
     /// Verify widths: the activation-row counts M (2..=8) that speculative verification launches
     /// at, normalized by [`verify_widths`]. Empty plans exactly what a plan without the option did.
     pub verify_rows: Vec<u32>,
+    /// MTP speculative decoding with this many drafts per round (1..=[`MAX_MTP_DRAFTS`], design
+    /// D9): plans the MTP layer ([`Plan::mtp`]) and adds the verify width drafts + 1. `None` plans
+    /// exactly what a plan without the option did.
+    pub mtp: Option<u32>,
 }
+
+/// The most drafts per speculative round.
+pub const MAX_MTP_DRAFTS: u32 = 4;
 
 /// The widest verify launch: 8 activation rows (k = 7 drafts and the bonus token).
 pub const MAX_VERIFY_ROWS: u32 = 8;
@@ -2239,7 +2262,14 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         g.bf12 = true;
         g.est_us = crate::bf12::decode_bytes(g.n as usize, g.k as usize) as f64 / (t.dram_bw_effective_gbs * 1e3);
     }
-    let verify_rows = verify_widths(&o.verify_rows)?;
+    // Speculation verifies drafts + 1 rows (design D9).
+    let mtp_drafts = match o.mtp {
+        None => None,
+        Some(k) if !(1..=MAX_MTP_DRAFTS).contains(&k) => anyhow::bail!("--mtp {k} is outside 1..{MAX_MTP_DRAFTS}: the drafts per speculative round"),
+        Some(_) if m.hybrid.as_ref().is_none_or(|h| h.mtp_layers == 0) => anyhow::bail!("{} has no MTP layer, so it cannot draft with --mtp", m.arch),
+        Some(k) => Some(k),
+    };
+    let verify_rows = verify_widths(&o.verify_rows.iter().copied().chain(mtp_drafts.map(|k| k + 1)).collect::<Vec<_>>())?;
     let mut gemv_widths = vec![];
     for &rows in &verify_rows {
         for g in &gemv {
@@ -2333,6 +2363,10 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
             gemm.extend(tiles);
         }
     }
+    let mtp = match (mtp_drafts, &m.hybrid) {
+        (Some(k), Some(h)) => Some(plan_mtp(m, h, &formats, k, t, &mut notes)?),
+        _ => None,
+    };
     // Sparse attention reads at most the selected positions, so its splits are sized for those.
     let attn_ctx = m.hybrid.as_ref().map_or(o.ctx, |h| o.ctx.min(h.qsa.selected_positions()));
 
@@ -2360,6 +2394,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         gemv_widths,
         moe_router_widths,
         moe_mixed_widths,
+        mtp,
         notes,
     })
 }
@@ -2369,8 +2404,120 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
 /// time of those steps measures. Panics on an empty span.
 pub fn decode_ceiling_over(m: &ModelSpec, t: &Target, prefill_tokens: u32, from: usize, to: usize) -> f64 {
     assert!(from < to, "an empty span of positions {from}..{to}");
-    let secs: f64 = (from..to).map(|p| 1.0 / build(m, t, &PlanOpts { prefill_tokens, ctx: (p + 1) as u32, verify_rows: vec![] }).budget.decode_tok_s_ceiling).sum();
+    let secs: f64 = (from..to).map(|p| 1.0 / build(m, t, &PlanOpts { prefill_tokens, ctx: (p + 1) as u32, verify_rows: vec![], mtp: None }).budget.decode_tok_s_ceiling).sum();
     (to - from) as f64 / secs
+}
+
+/// Rows of one MTP prefill launch (design D7): the prompt's MTP positions run in groups of 8 on
+/// the width-8 variants.
+pub const MTP_PREFILL_ROWS: u32 = 8;
+
+/// The MTP layer of a speculative plan (design D9, D10): its linears and GEMVs, the widths the
+/// catch-up (drafts + 1 rows) and the MTP prefill ([`MTP_PREFILL_ROWS`]) launch at, and its MoE
+/// layer. Every name carries the `mtp_` prefix; the GEMV kernels themselves are those of the same
+/// class, shape and format, so an MTP class that matches a main-model one reuses its kernel.
+#[derive(Debug, Clone, Serialize)]
+pub struct MtpPlan {
+    pub drafts: u32,
+    pub linears: Vec<Linear>,
+    pub gemv: Vec<GemvPlan>,
+    /// `mtp_fc_hidden` at the residual streams (one token's streams) and 8; every other GEMV at
+    /// drafts + 1 and 8. Routed experts have the MoE layer's own widths.
+    pub gemv_widths: Vec<GemvPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_router: Option<MoeRouterPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moe_layer: Option<MoeLayerPlan>,
+    pub moe_router_widths: Vec<MoeRouterWidth>,
+    pub moe_mixed_widths: Vec<MoeMixedWidth>,
+    /// The MTP layer's decode ops for one draft, with their bytes per draft.
+    pub ops: Vec<OpClass>,
+}
+
+/// The MTP plan of `h`'s one MTP layer at `drafts` drafts per round. Refuses an MTP layer whose
+/// formats the decode kernels don't cover: BF16 or MXFP8 dense projections (one format for the
+/// stacked attention input), NVFP4 routed experts (W4A4 or weight-only) and a BF16 router.
+fn plan_mtp(m: &ModelSpec, h: &Hybrid, f: &Formats, drafts: u32, t: &Target, notes: &mut Vec<String>) -> anyhow::Result<MtpPlan> {
+    use anyhow::Context;
+    anyhow::ensure!(h.mtp_layers == 1, "{} has {} MTP layers; speculation drafts with exactly one", m.arch, h.mtp_layers);
+    let e = m.moe.as_ref().context("the MTP layer is an MoE layer, but the model has no MoE block")?;
+    let (q, hd) = (&h.qsa, m.hidden);
+    let res = h.hc.streams * hd;
+    let at = |rel: &str| f.mtp(0, rel);
+    let dense = |name: &str, fmt: WeightFormat| -> anyhow::Result<()> {
+        anyhow::ensure!(matches!(fmt, WeightFormat::Bf16 | WeightFormat::Mxfp8), "MTP {name} is {fmt:?}; the MTP plan covers BF16 and MXFP8 dense projections");
+        Ok(())
+    };
+    // The attention input projections stack into one GEMV, as the main QSA layers' do.
+    let parts = [("q_proj", m.q_dim() * (1 + u32::from(q.output_gate)), "self_attn.q_proj"), ("k_proj", m.kv_dim(), "self_attn.k_proj"),
+        ("v_proj", m.kv_dim(), "self_attn.v_proj"), ("index_qk_proj", q.index_qk_dim(), "self_attn.indexer.index_qk_proj")];
+    let in_fmt = at(parts[0].2);
+    anyhow::ensure!(parts.iter().all(|p| at(p.2) == in_fmt), "the MTP attention projections differ in format; the MTP plan stacks them into one GEMV");
+    dense("attention input", in_fmt)?;
+    let (gate_fmt, up_fmt) = (at("mlp.shared_expert.gate_proj"), at("mlp.shared_expert.up_proj"));
+    anyhow::ensure!(gate_fmt == up_fmt, "the MTP shared expert's gate_proj and up_proj differ in format; F9 reads them as one stacked matrix");
+    let experts = f.mtp_group(0, "mlp.experts");
+    anyhow::ensure!(matches!(experts, WeightFormat::Nvfp4 | WeightFormat::Nvfp4WeightOnly), "MTP routed experts are {experts:?}; the MTP plan covers NVFP4 experts");
+    let mixers = 3;  // the attention and MLP mixers (with injection rows) and the final mixer
+    // Bare class names, so the shape planners (HyperConnection kernels by name, the router and the
+    // MoE layer by class) apply unchanged; the prefix is added to everything returned.
+    let bare = vec![
+        lin("fc_embedding", hd, hd, f.mtp_shared("fc_embedding"), 1),
+        lin("fc_hidden", hd, hd, f.mtp_shared("fc_hidden"), h.hc.streams),
+        lin("qsa_in_proj", parts.iter().map(|p| p.1).sum(), hd, in_fmt, 1),
+        lin("qsa_o_proj", hd, m.q_dim(), at("self_attn.o_proj"), 1),
+        lin("hc_down_inject", h.hc.lowrank + h.hc.streams, res, WeightFormat::Bf16, mixers - 1),
+        lin("hc_down_final", h.hc.lowrank, res, WeightFormat::Bf16, 1),
+        lin("hc_up", res, h.hc.lowrank, WeightFormat::Bf16, mixers),
+        lin("router", e.num_experts, hd, at("mlp.gate"), 1),
+        Linear { name: "expert_gate_up".into(), n: 2 * e.expert_intermediate, k: hd, copies: e.num_experts, active: e.experts_per_tok, format: experts, per_token: 1 },
+        Linear { name: "expert_down".into(), n: hd, k: e.expert_intermediate, copies: e.num_experts, active: e.experts_per_tok, format: experts, per_token: 1 },
+        lin("shared_gate_up", 2 * e.shared_intermediate, hd, gate_fmt, 1),
+        lin("shared_down", hd, e.shared_intermediate, at("mlp.shared_expert.down_proj"), 1),
+        lin("shared_expert_gate", 1, hd, at("mlp.shared_expert_gate"), 1),
+    ];
+    for l in bare.iter().filter(|l| !l.name.starts_with("expert_") && !l.name.starts_with("hc_")) {
+        dense(&l.name, l.format)?;
+    }
+    let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else if mx8_rows(l) { plan_gemv_mx8(l, t) } else { plan_gemv_hc(l, m, t).unwrap_or_else(|| plan_gemv(l, t)) };
+    let bare_gemv: Vec<GemvPlan> = bare.iter().map(gemv_of).collect();
+    let mut own = vec![];
+    let moe_router = plan_moe_router(m, &bare, t, &mut own);
+    anyhow::ensure!(moe_router.is_some(), "the MTP router has no plan: {}", own.join("; "));
+    let moe_layer = plan_moe_layer(m, &bare, &bare_gemv, moe_router.as_ref(), t, &mut own);
+    anyhow::ensure!(moe_layer.as_ref().is_some_and(|l| l.path == MoePath::MixedFused), "the MTP MoE layer has no F9 plan: {}", own.join("; "));
+    let widths = |name: &str| -> Vec<u32> {
+        let mut w = if name == "fc_hidden" { vec![h.hc.streams, MTP_PREFILL_ROWS] } else { vec![drafts + 1, MTP_PREFILL_ROWS] };
+        w.sort_unstable();
+        w.dedup();
+        w
+    };
+    let mut bare_widths = vec![];
+    for g in &bare_gemv {
+        for rows in widths(&g.linear) {
+            if let Some(w) = plan_gemv_width(g, rows, t, &mut own) {
+                bare_widths.push(w);
+            }
+        }
+    }
+    let router = moe_router.as_ref().expect("checked above");
+    let moe_router_widths: Vec<MoeRouterWidth> = widths("router").into_iter().filter_map(|rows| plan_moe_router_width(router, rows, t, &mut own)).collect();
+    let layer = moe_layer.as_ref().expect("checked above");
+    let moe_mixed_widths: Vec<MoeMixedWidth> = moe_router_widths.iter().filter_map(|w| plan_moe_mixed_width(layer, w, t, &mut own)).collect();
+    anyhow::ensure!(moe_mixed_widths.len() == widths("router").len(), "the MTP MoE layer lacks a width variant: {}", own.join("; "));
+    notes.extend(own.into_iter().map(|n| format!("MTP layer: {n}")));
+    let prefixed = |name: &str| format!("mtp_{name}");
+    let linears: Vec<Linear> = bare.iter().map(|l| Linear { name: prefixed(&l.name), ..l.clone() }).collect();
+    let rename = |g: &GemvPlan| GemvPlan { linear: prefixed(&g.linear), ..g.clone() };
+    let ops = linears.iter().map(|l| linear_op(l, "mtp")).collect();
+    notes.push(format!("MTP layer: {drafts} drafts per round; catch-up and verify at {} rows, MTP prefill at {MTP_PREFILL_ROWS}; F9 with a {} shared expert",
+        drafts + 1, if layer.shared_bf16 { "BF16" } else { "MXFP8" }));
+    Ok(MtpPlan {
+        drafts, linears,
+        gemv: bare_gemv.iter().map(rename).collect(),
+        gemv_widths: bare_widths.iter().map(rename).collect(),
+        moe_router, moe_layer, moe_router_widths, moe_mixed_widths, ops,
+    })
 }
 
 /// The QSA indexer plan of a hybrid model, or None when its shapes are outside what the generated

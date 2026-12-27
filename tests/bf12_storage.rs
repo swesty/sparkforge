@@ -7,7 +7,7 @@ use sparkforge::{codegen, target::GB10};
 
 mod common;
 
-const OPTS: PlanOpts = PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] };
+const OPTS: PlanOpts = PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None };
 
 fn flash_next() -> ModelSpec {
     ModelSpec::from_json(&common::raw().to_string(), None).unwrap()

@@ -500,7 +500,7 @@ fn decode_program_resolves_ple_from_the_checkpoint_module() {
     use sparkforge::engine::program::{DecodeProgram, Stage};
     let (spec, _) = tiny();
     let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
-        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] });
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None });
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
     assert_eq!(program.stages.iter().filter(|stage| matches!(stage.stage, Stage::Ple { .. }))
         .map(|stage| stage.stage).collect::<Vec<_>>(), [Stage::Ple { layer: 1 }]);
@@ -552,7 +552,7 @@ fn decode_memory_allocates_and_zeroes_on_gb10() {
     use sparkforge::engine::{binding::BoundDecode, memory::DecodeMemory, program::DecodeProgram};
     let (spec, ck) = tiny();
     let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
-        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] });
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None });
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
     let memory = DecodeMemory::prepare(&program, &BoundDecode::default(), &ck, PleMode::Disk, 128, 1, None).unwrap();
     let admission = memory.admit().unwrap();
@@ -586,7 +586,7 @@ fn decode_graph_replays_with_live_header_and_weight_addresses_on_gb10() {
     let plan = sparkforge::plan::build(
         &spec,
         &sparkforge::target::GB10,
-        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] },
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None },
     );
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
     let entry = |name: &str, args| KernelEntry {
@@ -682,7 +682,7 @@ fn decode_memory_counts_a_prompt_chunk_and_refuses_one_with_missing_kernels() {
     let resolved = resolve_checkpoint_dir(&dir).unwrap();
     let (spec, ck) = (spec_from_checkpoint(&resolved, None, None).unwrap(), Checkpoint::open_dir(&resolved).unwrap());
     let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
-        &sparkforge::plan::PlanOpts { prefill_tokens: 4096, ctx: 128, verify_rows: vec![] });
+        &sparkforge::plan::PlanOpts { prefill_tokens: 4096, ctx: 128, verify_rows: vec![], mtp: None });
     let generated = sparkforge::codegen::generate(&plan);
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
     let bound = program.bind(&generated).unwrap();
@@ -1174,7 +1174,7 @@ fn the_normal_test_matches_every_e4m3_byte() {
 /// them to `assemble`.
 fn decode_bindings(spec: &ModelSpec, storage: sparkforge::plan::Bf16Storage) -> Vec<sparkforge::engine::binding::Buffer> {
     use sparkforge::engine::program::DecodeProgram;
-    let p = sparkforge::plan::build_stored(spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] }, storage).unwrap();
+    let p = sparkforge::plan::build_stored(spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None }, storage).unwrap();
     let g = sparkforge::codegen::generate(&p);
     let program = DecodeProgram::build(&p, 1).unwrap();
     let bound = program.bind(&g).unwrap();
@@ -1197,7 +1197,7 @@ fn under_auto_a_kept_head_loads_as_stored_beside_packed_mixers() {
     let dir = resolve_checkpoint_dir(&d).unwrap();
     let (spec, ck) = (spec_from_checkpoint(&dir, None, None).unwrap(), Checkpoint::open_dir(&dir).unwrap());
     // The production path: plan, source, decode program, binding (`DecodeMemory::prepare`).
-    let p = sparkforge::plan::build_stored(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] }, Bf16Storage::Auto).unwrap();
+    let p = sparkforge::plan::build_stored(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None }, Bf16Storage::Auto).unwrap();
     let g = sparkforge::codegen::generate(&p);
     let program = DecodeProgram::build(&p, 1).unwrap();
     let bound = program.bind(&g).unwrap();
@@ -1231,7 +1231,7 @@ fn under_auto_a_kept_head_loads_as_stored_beside_packed_mixers() {
     verify(&mut Host, &ck, &packed, &bufs).unwrap();
     assert!(bufs[packed.buffers.iter().position(|b| b.name == HEAD).unwrap()] == tensor(&ck, HEAD));
     // `bf12` refuses the same checkpoint at planning, before any weight is read.
-    assert!(sparkforge::plan::build_stored(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] }, Bf16Storage::Bf12).is_err());
+    assert!(sparkforge::plan::build_stored(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None }, Bf16Storage::Bf12).is_err());
 }
 
 #[test]

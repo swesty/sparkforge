@@ -2067,7 +2067,7 @@ mod gpu_tests {
     #[test]
     fn a_poisoned_route_table_is_refused_until_a_rebuild_succeeds() {
         let spec = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
-        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 4096, verify_rows: vec![] });
+        let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 4096, verify_rows: vec![], mtp: None });
         let e = Engine::load(&codegen::generate(&p), "/usr/local/cuda/include").expect("Flash Next's kernels compile and load");
         let (l, g) = (p.moe_layer_prefill.unwrap(), p.moe_prefill.unwrap());
         let s = e.stream();

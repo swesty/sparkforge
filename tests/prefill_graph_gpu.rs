@@ -19,7 +19,7 @@ use sparkforge::{codegen, config::ModelSpec, runtime::Engine, target::GB10};
 fn a_captured_moe_layer_replays_bitwise_on_tokens_it_was_not_captured_with() {
     const T: u32 = 16_384;
     let spec = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
-    let p = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: T, ctx: T, verify_rows: vec![] });
+    let p = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: T, ctx: T, verify_rows: vec![], mtp: None });
     let (l, g) = (p.moe_layer_prefill.clone().unwrap(), p.moe_prefill.clone().unwrap());
     let e = Engine::load(&codegen::generate(&p), "/usr/local/cuda/include").unwrap();
     // SAFETY: every launch and copy below is on the engine's one stream.

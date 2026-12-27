@@ -123,7 +123,7 @@ fn find<'a>(lp: &LoadPlan, bufs: &'a [CudaSlice<u8>], layer: u32, suffix: &str) 
 
 /// The plans the check runs on: the model's at a 16K prefill chunk.
 fn plans(spec: &ModelSpec) -> Result<plan::Plan> {
-    Ok(plan::build(spec, &crate::target::GB10, &plan::PlanOpts { prefill_tokens: PLAN_TOKENS, ctx: 4096, verify_rows: vec![] }))
+    Ok(plan::build(spec, &crate::target::GB10, &plan::PlanOpts { prefill_tokens: PLAN_TOKENS, ctx: 4096, verify_rows: vec![], mtp: None }))
 }
 
 /// Memory the check adds to a `load-weights` run, for admission: the layer call's scratch at the

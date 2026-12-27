@@ -6,7 +6,7 @@
 
 ## 2. Plan and load the MTP layer
 
-- [ ] 2.1 Plan the MTP layer's linears as decode ops (BF16 `fc_embedding`, `fc_hidden`, q/k/v/o projections, router, shared expert; F9 MoE with a BF16 shared expert for the `Nvfp4WeightOnly` experts, D10) and the widths `[k + 1, 8]` behind a plan option that is off by default (D9); `cargo test` proves plain Flash Next plans, plan JSON and cache keys are byte-identical with the option off, and a test lists the planned MTP ops with it on.
+- [x] 2.1 Plan the MTP layer's linears as decode ops (BF16 `fc_embedding`, `fc_hidden`, q/k/v/o projections, router, shared expert; F9 MoE with a BF16 shared expert for the `Nvfp4WeightOnly` experts, D10) and the widths `[k + 1, 8]` behind a plan option that is off by default (D9); `cargo test` proves plain Flash Next plans, plan JSON and cache keys are byte-identical with the option off, and a test lists the planned MTP ops with it on.
 - [ ] 2.2 Check that the decode load already holds every `mtp.*` tensor the MTP programs bind (shape, dtype, experts packed), and with `--mtp` admit the MTP KV and indexer caches, the MTP mixer norms widened to F32 (D11), (k + 1) state slots beyond today's one, k + 1 provisional positions and the resident PLE table before CUDA starts; tests on the tiny checkpoint cover equal weight bytes with and without `--mtp`, the extra state admitted only with it, and the refusal message when admission fails (spec: weight-loading).
 - [ ] 2.3 Add `generate --mtp <k>` and `--mtp-index-share` argument parsing with the refusals for a model without MTP, k outside 1..4 and disk PLE mode (plain decode with the "PLE table is on disk" message); `cargo test` covers each refusal message.
 

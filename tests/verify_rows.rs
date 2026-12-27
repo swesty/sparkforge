@@ -17,7 +17,7 @@ fn spec(config: &str) -> ModelSpec {
 }
 
 fn widths(config: &str, rows: &[u32]) -> anyhow::Result<Plan> {
-    plan::build_stored(&spec(config), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: rows.to_vec() }, plan::Bf16Storage::Checkpoint)
+    plan::build_stored(&spec(config), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: rows.to_vec(), mtp: None }, plan::Bf16Storage::Checkpoint)
 }
 
 /// The width M of a width-variant entry `<kernel>_m<M>`, or `None` for any other entry.
@@ -247,7 +247,7 @@ fn a_variant_over_the_shared_memory_limit_is_planned_with_a_note() {
 #[test]
 fn a_12_bit_lm_head_has_12_bit_width_variants() {
     let stored = |rows: &[u32]| plan::build_stored(&spec(FLASH_NEXT), &GB10,
-        &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: rows.to_vec() }, plan::Bf16Storage::Bf12).unwrap();
+        &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: rows.to_vec(), mtp: None }, plan::Bf16Storage::Bf12).unwrap();
     let p = stored(&[4, 5, 8]);
     let m1 = one(&p, "lm_head");
     assert!(m1.bf12);
@@ -410,7 +410,7 @@ fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
     // are timed with planted escapes and their width variants without, so the M = 1 side takes the
     // `escape-free` row. The planted-escape time changes neither sum, the escape-free time moves
     // the M = 1 side alone, and without the escape-free row the width has no estimate.
-    let pa = plan::build_stored(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![5, 8] }, plan::Bf16Storage::Auto).unwrap();
+    let pa = plan::build_stored(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![5, 8], mtp: None }, plan::Bf16Storage::Auto).unwrap();
     assert!(pa.gemv_widths.iter().any(|g| g.linear == "hc_down_inject" && g.bf12), "auto packs the HyperConnection down widths");
     let mut packed = rows.clone();
     for l in ["hc_down_inject", "hc_down_final"] {
@@ -470,7 +470,7 @@ fn a_width_row_off_the_f64_reference_is_named() {
 fn a_12_bit_lm_head_width_drops_rows_per_warp_where_registers_cost_a_cta() {
     let all = [2, 3, 4, 5, 6, 7, 8];
     let p = plan::build_stored(&spec(FLASH_NEXT), &GB10,
-        &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: all.to_vec() }, plan::Bf16Storage::Bf12).unwrap();
+        &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: all.to_vec(), mtp: None }, plan::Bf16Storage::Bf12).unwrap();
     assert_eq!(all.map(|m| variant(&p, "lm_head", m).rows_per_warp), [2; 7]);
     for m in [2, 3, 4] {
         let note = format!("gemv_lm_head_m{m} takes 2 rows per warp in place of 4 (design D8)");
@@ -569,7 +569,7 @@ fn hc_width_prologue<'a>(src: &'a str, down: &str) -> Option<&'a str> {
 /// BF16 down variants are generated with the BF16 arguments and no decode.
 #[test]
 fn a_12_bit_hyperconnection_down_width_is_generated() {
-    let build = |storage| plan::build_stored(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![5] }, storage).unwrap();
+    let build = |storage| plan::build_stored(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![5], mtp: None }, storage).unwrap();
     let source = |g: &codegen::Generated| g.files.iter().find(|(n, _)| n == "model.cu").expect("model.cu").1.clone();
     let prologue = |g: &codegen::Generated, down: &str| -> String {
         hc_width_prologue(&source(g), down).unwrap_or_else(|| panic!("{down} waits before its token loop")).to_string()
