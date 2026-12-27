@@ -4,6 +4,8 @@
 //! and oracle bundles that are refused. Engines are the CPU reference decode step behind the step
 //! pipe (`serve::Session`), driven exactly as a candidate is; the oracle bundles are written here in
 //! the onboarding oracle's format.
+mod common;
+
 use anyhow::Result;
 use sha2::Digest;
 use sparkforge::config::ModelSpec;
@@ -201,11 +203,10 @@ fn dump_bytes(w: &Written) -> Vec<u8> {
     safetensors(&t.iter().map(|(a, b, c, d)| (a.as_str(), *b, c.clone(), d.clone())).collect::<Vec<_>>())
 }
 
+/// A fresh private directory for one test's files, never one that already existed
+/// ([`common::dir`]; SHA-1334).
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("sparkforge-gate-test-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+    common::dir(&format!("gate-{name}"))
 }
 
 fn put(dir: &Path, rel: &str, bytes: &[u8]) {
