@@ -425,6 +425,75 @@ fn ple_reader_preserves_layout_and_rejects_modified_shards() {
     assert!(reader.gather(&table, &ck, &[0], &mut out).is_err());
 }
 
+/// A gather of more reads than the queue depth is split over the reader's threads: its bytes are the
+/// serial gather's at every depth and thread count, and an error on any thread fails it.
+#[test]
+fn a_threaded_ple_gather_matches_the_serial_bytes_and_reports_any_threads_error() {
+    use sparkforge::load_plan::PleReader;
+
+    let (spec, ck) = tiny();
+    let table = plan(&ck, &spec, PleMode::Disk).unwrap().ple_table;
+    // Out of order, repeated, and across every shard; 1,000 rows are 2,000 reads.
+    let rows: Vec<u64> = (0..1000u64).map(|i| (i * 37 + i / 7) % table.rows()).collect();
+    let require = |reader: &PleReader, threads: u32| {
+        if std::env::var_os("SPARKFORGE_TEST_REQUIRE_IO_URING").is_some() {
+            assert_eq!((reader.backend(), reader.rings()), ("io_uring", threads as usize), "{:?}", reader.fallback_reason());
+        }
+    };
+    for (depth, threads) in [(0, 4), (1, 3), (7, 16), (256, 1), (256, 2), (256, 12), (256, 16)] {
+        let mut reader = PleReader::with_threads(depth, threads).unwrap();
+        if depth != 0 {
+            require(&reader, threads);
+        }
+        // Around one batch, around one batch per thread, and past both.
+        for n in [0, 1, 3, 4, 127, 128, 129, 500, 1000] {
+            let mut expected = vec![0; n * table.bytes_per_row()];
+            table.gather(&ck, &rows[..n], &mut expected).unwrap();
+            let mut out = vec![0xff; expected.len()];
+            reader.gather(&table, &ck, &rows[..n], &mut out).unwrap();
+            assert!(out == expected, "{n} rows at depth {depth} with {threads} threads");
+        }
+        let mut out = vec![0; rows.len() * table.bytes_per_row()];
+        assert!(reader.gather(&table, &ck, &rows, &mut out[1..]).is_err(), "a short output");
+        let mut bad = rows.clone();
+        bad[999] = table.rows();
+        assert!(reader.gather(&table, &ck, &bad, &mut out).is_err(), "a row past the table");
+    }
+    // The threads a gather runs on, two reads a row: one batch stays on one thread, two batches take
+    // two, and a 16,384-token chunk of 16 rows a token takes every ring.
+    let reader = PleReader::with_threads(256, 12).unwrap();
+    require(&reader, 12);
+    for (rows, threads) in [(0, 1), (16, 1), (128, 1), (129, 2), (256, 2), (262_144, 12)] {
+        assert_eq!(reader.threads_for(&table, rows), threads.min(reader.rings().max(1)), "{rows} rows");
+    }
+    let serial = PleReader::with_threads(0, 12).unwrap();
+    assert_eq!((serial.rings(), serial.threads_for(&table, 262_144)), (0, 1));
+    assert!(PleReader::with_threads(256, 0).is_err());
+    assert!(PleReader::with_threads(256, PleReader::MAX_THREADS + 1).is_err());
+    assert_eq!(PleReader::workspace_bytes(0, 12), 0);
+    assert_eq!(PleReader::workspace_bytes(256, 12), 12 * PleReader::WORKSPACE_BYTES);
+
+    // Only the last row reads the last shard, whose scales now name a tensor too short for it: the
+    // very last read, on the last thread, is the only invalid one.
+    let mut short = plan(&ck, &spec, PleMode::Disk).unwrap().ple_table;
+    let smallest = ck.tensors.values().min_by_key(|t| t.len()).unwrap().name.clone();
+    *short.shards.last_mut().unwrap().last_mut().unwrap() = smallest;
+    let mut rows: Vec<u64> = (0..1000u64).map(|i| i % table.rows_per_shard as u64).collect();
+    let mut out = vec![0; rows.len() * table.bytes_per_row()];
+    let mut reader = PleReader::with_threads(256, 4).unwrap();
+    require(&reader, 4);
+    reader.gather(&short, &ck, &rows, &mut out).unwrap();
+    rows[999] = table.rows() - 1;
+    let err = format!("{:#}", reader.gather(&short, &ck, &rows, &mut out).unwrap_err());
+    assert!(err.contains("outside tensor"), "{err}");
+    // The reader is still usable: the failed batch was never submitted.
+    reader.gather(&table, &ck, &rows, &mut out).unwrap();
+
+    // A file changed after it was opened fails the gather, as on one thread.
+    let shard = &ck.shards[ck.tensors[&table.shards[0][0]].shard];
+    std::fs::OpenOptions::new().write(true).open(&shard.path).unwrap().set_len(shard.len - 1).unwrap();
+    assert!(reader.gather(&table, &ck, &rows, &mut out).is_err());
+}
 
 #[test]
 fn decode_program_resolves_ple_from_the_checkpoint_module() {
@@ -485,7 +554,7 @@ fn decode_memory_allocates_and_zeroes_on_gb10() {
     let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
         &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] });
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
-    let memory = DecodeMemory::prepare(&program, &BoundDecode::default(), &ck, PleMode::Disk, 128, 1).unwrap();
+    let memory = DecodeMemory::prepare(&program, &BoundDecode::default(), &ck, PleMode::Disk, 128, 1, None).unwrap();
     let admission = memory.admit().unwrap();
     let ctx = cudarc::driver::CudaContext::new(0).unwrap();
     assert_eq!(ctx.compute_capability().unwrap(), (12, 1));
@@ -553,7 +622,7 @@ extern "C" __global__ void publish(const unsigned *pos, const unsigned char *wei
         ],
         ..Default::default()
     };
-    let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, 128, 1).unwrap();
+    let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, 128, 1, None).unwrap();
     let engine = Engine::load(&generated, "/usr/local/cuda/include").unwrap();
     let weight_byte = tensor(&ck, "model.language_model.layers.0.linear_attn.A_log")[0];
     // Plain edges, then publish behind a programmatic edge from advance: the same results.
@@ -597,6 +666,47 @@ fn decodable_tiny_config() -> serde_json::Value {
     }
     text.get_mut("rope_parameters").unwrap()["mrope_section"] = json!([8, 4, 4]);
     config
+}
+
+#[test]
+fn decode_memory_counts_a_prompt_chunk_and_refuses_one_with_missing_kernels() {
+    use sparkforge::engine::{memory::{gather_bytes, DecodeMemory}, prefill::ChunkPlan, program::DecodeProgram};
+    let mut config = decodable_tiny_config();
+    // The grouped prefill GEMMs need expert widths of whole 128s.
+    for width in ["moe_intermediate_size", "shared_expert_intermediate_size"] {
+        config["text_config"][width] = serde_json::json!(128);
+    }
+    let spec = ModelSpec::from_json(&config.to_string(), None).unwrap();
+    let ts = common::hybrid_tensors(&spec, "layers.1.ple", common::TINY_TABLE_ROWS);
+    let dir = common::write_hybrid("chunk_memory", &config, &ts, &common::TINY_VOCAB_SIZES);
+    let resolved = resolve_checkpoint_dir(&dir).unwrap();
+    let (spec, ck) = (spec_from_checkpoint(&resolved, None, None).unwrap(), Checkpoint::open_dir(&resolved).unwrap());
+    let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
+        &sparkforge::plan::PlanOpts { prefill_tokens: 4096, ctx: 128, verify_rows: vec![] });
+    let generated = sparkforge::codegen::generate(&plan);
+    let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
+    let bound = program.bind(&generated).unwrap();
+    let chunk = || ChunkPlan::new(&program, &bound, 4096).unwrap();
+    let prepare = |mode, chunk| DecodeMemory::prepare(&program, &bound, &ck, mode, 128, 1, chunk).unwrap();
+
+    // Resident rows need no gather, so only the chunk's own buffers are added.
+    let resident = prepare(PleMode::Resident, Some(chunk())).total_bytes() - prepare(PleMode::Resident, None).total_bytes();
+    assert_eq!(resident, chunk().bytes().unwrap());
+    // On disk the gather runs after the load, so the total takes the larger of the two. This
+    // table's rows are small: the load's staging buffer is the larger.
+    let disk = prepare(PleMode::Disk, Some(chunk()));
+    let (weights, table) = (disk.weights(), &disk.weights().ple_table);
+    let scratch = host_scratch_bytes(weights, &ck, weights.staging_bytes(&ck, sparkforge::weights::STAGING_BYTES), &samples(weights, &ck));
+    let gather = gather_bytes(table, Some(&chunk())).unwrap();
+    assert!(gather < scratch);
+    assert_eq!(disk.total_bytes(), weights.bytes + disk.arena().bytes() + chunk().bytes().unwrap() + scratch);
+    // Four rows a token, held twice, and their eight-byte IDs; 128 KiB a ring.
+    assert_eq!(gather, 4096 * 4 * (2 * table.bytes_per_row() as u64 + 8) + 12 * (128 << 10));
+    assert_eq!(gather_bytes(table, None).unwrap(), 4 * (2 * table.bytes_per_row() as u64 + 8) + (128 << 10));
+
+    let error = disk.admit().map(drop).unwrap_err().to_string();
+    assert!(error.contains("no chunk kernels for: GDN"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(feature = "cuda")]

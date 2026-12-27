@@ -1,0 +1,153 @@
+//! Host-side plan for ingesting a Flash Next prompt in chunks of many tokens.
+//!
+//! A chunk runs the decode stages in decode order, each over all of the chunk's tokens. A value that
+//! one stage hands to another holds one decode buffer per token, token-major, so the last token's
+//! row is exactly what the one-token final mixer and head read.
+use super::{
+    arena::{Arena, Lifetime},
+    binding::{BoundDecode, Buffer},
+    program::{DecodeProgram, Stage},
+};
+use crate::moe_prefill::{self, Combine};
+use anyhow::{ensure, Context, Result};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+/// Tokens in a full prompt chunk (inference-engine design decision 5).
+pub const CHUNK_TOKENS: u32 = 16_384;
+
+/// Splits a prompt into chunks of `chunk` tokens and one shorter final chunk. No chunk covers a
+/// position past the prompt.
+pub fn chunks(prompt: usize, chunk: usize) -> Result<Vec<Range<usize>>> {
+    ensure!(prompt > 0 && chunk > 0, "cannot split {prompt} prompt tokens into chunks of {chunk}");
+    Ok((0..prompt).step_by(chunk).map(|start| start..prompt.min(start + chunk)).collect())
+}
+
+/// Memory for the longest chunk of a prompt, and the stages that have no chunk kernel yet.
+#[derive(Debug)]
+pub struct ChunkPlan {
+    tokens: u32,
+    values: Arena,
+    moe_scratch: u64,
+    shared_copies: u64,
+    missing: BTreeMap<&'static str, BTreeSet<&'static str>>,
+}
+
+impl ChunkPlan {
+    /// Plans chunks of the size `program`'s plan was built for, or of `prompt` tokens if that is
+    /// shorter.
+    pub fn new(program: &DecodeProgram<'_>, bound: &BoundDecode<'_>, prompt: u32) -> Result<Self> {
+        bound.require_complete()?;
+        let plan = program.plan;
+        let layer = plan.moe_layer_prefill.as_ref().context("a prompt chunk needs a MoE-layer prefill plan")?;
+        let grouped = plan.moe_prefill.as_ref().context("a prompt chunk needs a grouped MoE prefill plan")?;
+        ensure!(prompt > 0, "a prompt chunk needs at least one token");
+        let tokens = layer.tokens.min(prompt);
+
+        let order: BTreeMap<Stage, usize> = program.stages.iter().enumerate().map(|(i, s)| (s.stage, i)).collect();
+        // The producing stage's index and the last stage that reads the value.
+        let mut lifetimes: BTreeMap<Buffer, Lifetime> = BTreeMap::new();
+        let mut missing: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        let mut moe_layers = 0;
+        for item in &program.stages {
+            if let Some(kind) = missing_kernel(item.stage) {
+                missing.entry(kind).or_default();
+            }
+            moe_layers += u64::from(matches!(item.stage, Stage::Moe { .. }));
+        }
+        for launch in &bound.launches {
+            let reader = order[&launch.stage];
+            for &arg in &launch.args {
+                match arg {
+                    // The final mixer writes one token's row, into the decode arena.
+                    Buffer::Output(stage, name) | Buffer::View(stage, name, _) if stage != launch.stage && stage != Stage::MixFinal => {
+                        let last = lifetimes.entry(Buffer::Output(stage, name))
+                            .or_insert(Lifetime { bytes: 0, first: order[&stage], last: reader });
+                        last.last = last.last.max(reader);
+                    }
+                    Buffer::Layer(_, name) | Buffer::Scratch(name @ "token_history") => {
+                        if let Some(state) = missing_kernel(launch.stage).and_then(|kind| missing.get_mut(kind)) {
+                            state.insert(name);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for launch in &bound.launches {
+            for &arg in &launch.args {
+                if let Some(value) = lifetimes.get_mut(&arg).filter(|_| matches!(arg, Buffer::Output(..))) {
+                    let row = program.arena_bytes_for(launch, arg, 1, 1)?.context("a stage output has no size")?;
+                    value.bytes = u64::try_from(row * u128::from(tokens)).context("a chunk value's size overflows")?;
+                }
+            }
+        }
+        Ok(Self {
+            tokens,
+            values: Arena::overlay(&lifetimes)?,
+            moe_scratch: moe_prefill::scratch_bytes(layer, grouped, Combine::Atomic),
+            shared_copies: crate::shared_bf16::copy_bytes(moe_layers, u64::from(layer.hidden), u64::from(layer.shared_inter)),
+            missing,
+        })
+    }
+
+    /// Tokens in the longest chunk.
+    pub fn tokens(&self) -> u32 {
+        self.tokens
+    }
+
+    /// The values that stages hand to each other, `tokens` rows each. Two values share bytes only
+    /// when no stage needs both.
+    pub fn values(&self) -> &Arena {
+        &self.values
+    }
+
+    /// Bytes of the MoE layer's scratch, one set for all layers.
+    pub fn moe_scratch(&self) -> u64 {
+        self.moe_scratch
+    }
+
+    /// Bytes of the BF16 copies of every layer's shared expert.
+    pub fn shared_copies(&self) -> u64 {
+        self.shared_copies
+    }
+
+    /// GPU bytes a chunk needs beyond the decode arena: the values, the MoE layer's scratch and the
+    /// BF16 copies of the shared experts. Scratch of the missing kernels is not in it.
+    pub fn bytes(&self) -> Result<u64> {
+        self.values.bytes().checked_add(self.moe_scratch).and_then(|b| b.checked_add(self.shared_copies))
+            .context("prompt chunk memory overflows")
+    }
+
+    /// Stages with no chunk kernel, each with the decode state its kernel must leave as
+    /// token-by-token ingestion would.
+    pub fn missing(&self) -> &BTreeMap<&'static str, BTreeSet<&'static str>> {
+        &self.missing
+    }
+
+    pub fn require_complete(&self) -> Result<()> {
+        let list: Vec<_> = self.missing.iter().map(|(kind, state)| {
+            if state.is_empty() {
+                kind.to_string()
+            } else {
+                format!("{kind} (writes {})", state.iter().copied().collect::<Vec<_>>().join(", "))
+            }
+        }).collect();
+        ensure!(list.is_empty(), "Flash Next batched prefill has no chunk kernels for: {}", list.join("; "));
+        Ok(())
+    }
+}
+
+/// The name of `stage`'s kind if no kernel runs it over a chunk. The MoE layer has one
+/// (`moe_prefill::layer`); the final mixer and the head run on the last position with their decode
+/// kernels.
+fn missing_kernel(stage: Stage) -> Option<&'static str> {
+    match stage {
+        Stage::Embed => Some("embedding"),
+        Stage::Ple { .. } => Some("PLE"),
+        Stage::MixAttention { .. } | Stage::MixMoe { .. } => Some("HyperConnection mixer"),
+        Stage::Gdn { .. } => Some("GDN"),
+        Stage::Qsa { .. } => Some("QSA"),
+        Stage::Moe { .. } | Stage::MixFinal | Stage::Head => None,
+    }
+}

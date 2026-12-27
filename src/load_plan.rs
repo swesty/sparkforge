@@ -196,35 +196,90 @@ impl PleTable {
 
 /// A reusable disk PLE reader. Depth zero selects serial reads explicitly.
 pub struct PleReader {
+    /// One per reader thread, each used by one thread at a time; empty on the serial path.
     #[cfg(target_os = "linux")]
-    ring: Option<crate::ple_io::Reader>,
+    rings: Vec<crate::ple_io::Reader>,
+    /// Reads per batch: a gather of at most this many runs on the caller's thread.
+    #[cfg(target_os = "linux")]
+    depth: usize,
     fallback_reason: Option<String>,
 }
 
 impl PleReader {
     pub const MAX_DEPTH: u32 = 256;
-    // Bounds the ring, per-read metadata and owned staging used by the parallel path.
+    /// Bounds one ring, its per-read metadata and the owned staging of the parallel path. A reader
+    /// of N threads holds N of them ([`PleReader::workspace_bytes`]).
     pub const WORKSPACE_BYTES: u64 = 128 << 10;
+    /// Reader threads for a prefill chunk. Cold, 16,384 tokens (524,288 reads) on spark-5 took
+    /// 1.33 to 1.37 s with 1 thread, 0.55 s with 4, 0.38 s with 8, 0.35 to 0.36 s with 12 and
+    /// 0.35 s with 16 (sparkforge-probes `SHA-1361-flash-next-prefill/ple-threads.log`).
+    pub const CHUNK_THREADS: u32 = 12;
+    pub const MAX_THREADS: u32 = 16;
 
+    /// A reader for decode-sized gathers: one ring, on the caller's thread.
     pub fn new(depth: u32) -> Result<Self> {
+        Self::with_threads(depth, 1)
+    }
+
+    /// A reader that splits a gather of more than `depth` reads over up to `threads` threads, each
+    /// with its own ring of `depth`. It keeps the rings it could set up when a later one fails.
+    pub fn with_threads(depth: u32, threads: u32) -> Result<Self> {
         ensure!(depth <= Self::MAX_DEPTH, "PLE gather queue depth exceeds {}", Self::MAX_DEPTH);
+        ensure!((1..=Self::MAX_THREADS).contains(&threads), "{threads} PLE reader threads is not 1..={}", Self::MAX_THREADS);
         #[cfg(target_os = "linux")]
         {
-            if depth != 0 {
+            let (mut rings, mut fallback_reason) = (vec![], None);
+            for _ in 0..if depth == 0 { 0 } else { threads } {
                 match crate::ple_io::Reader::new(depth) {
-                    Ok(ring) => return Ok(Self { ring: Some(ring), fallback_reason: None }),
-                    Err(err) => return Ok(Self { ring: None, fallback_reason: Some(err.to_string()) }),
+                    Ok(ring) => rings.push(ring),
+                    Err(err) => {
+                        fallback_reason = Some(format!("ring {} of {threads}: {err}", rings.len() + 1));
+                        break;
+                    }
                 }
             }
-            Ok(Self { ring: None, fallback_reason: None })
+            Ok(Self { rings, depth: depth as usize, fallback_reason })
         }
         #[cfg(not(target_os = "linux"))]
         Ok(Self { fallback_reason: (depth != 0).then(|| "io_uring requires Linux".into()) })
     }
 
+    /// Host bytes a reader made with these arguments holds at most: none on the serial path.
+    pub fn workspace_bytes(depth: u32, threads: u32) -> u64 {
+        if depth == 0 { 0 } else { u64::from(threads) * Self::WORKSPACE_BYTES }
+    }
+
+    /// Reads each thread runs of a gather of `reads`: whole batches, so a split gather submits no
+    /// more batches than one thread would. At least `reads` when one thread runs them all.
+    #[cfg(target_os = "linux")]
+    fn reads_per_thread(&self, reads: usize) -> usize {
+        let batches = reads.div_ceil(self.depth).max(1);
+        batches.div_ceil(self.rings.len().min(batches)) * self.depth
+    }
+
+    /// Threads that a gather of `rows` rows of `table` runs on: 1 on the serial path and for a
+    /// gather of one batch.
+    pub fn threads_for(&self, table: &PleTable, rows: usize) -> usize {
+        #[cfg(target_os = "linux")]
+        if !self.rings.is_empty() {
+            let reads = rows * table.row_bytes.len();
+            return reads.div_ceil(self.reads_per_thread(reads)).max(1);
+        }
+        let _ = (table, rows);
+        1
+    }
+
+    /// io_uring rings the reader set up, the most threads a gather can use: 0 on the serial path.
+    pub fn rings(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        return self.rings.len();
+        #[cfg(not(target_os = "linux"))]
+        0
+    }
+
     pub fn backend(&self) -> &'static str {
         #[cfg(target_os = "linux")]
-        if self.ring.is_some() {
+        if !self.rings.is_empty() {
             return "io_uring";
         }
         "pread"
@@ -234,12 +289,47 @@ impl PleReader {
         self.fallback_reason.as_deref()
     }
 
+    /// Reads table rows `rows` into `out`, laid out as [`PleTable::gather`] does. The bytes do not
+    /// depend on the number of threads.
     pub fn gather(&mut self, table: &PleTable, ck: &Checkpoint, rows: &[u64], out: &mut [u8]) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if let Some(ring) = &mut self.ring {
-            return ring.gather(table, ck, rows, out);
+        if !self.rings.is_empty() {
+            return self.gather_rings(table, ck, rows, out);
         }
         table.gather(ck, rows, out)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gather_rings(&mut self, table: &PleTable, ck: &Checkpoint, rows: &[u64], out: &mut [u8]) -> Result<()> {
+        let bytes = rows.len().checked_mul(table.bytes_per_row()).context("PLE gather size overflows")?;
+        ensure!(out.len() == bytes, "gathering {} PLE rows needs {bytes} bytes, got {}", rows.len(), out.len());
+        for &row in rows {
+            ensure!(row < table.rows(), "PLE row {row} is outside the table's {} rows", table.rows());
+        }
+        let reads = rows.len() * table.row_bytes.len();
+        if reads == 0 {
+            return Ok(());
+        }
+        let per = self.reads_per_thread(reads);
+        if per >= reads {
+            return self.rings[0].gather(table, ck, rows, 0..reads, out);
+        }
+        std::thread::scope(|scope| {
+            let mut rest = out;
+            let mut threads = vec![];
+            for (ring, start) in self.rings.iter_mut().zip((0..reads).step_by(per)) {
+                let range = start..(start + per).min(reads);
+                // Reads are in output order, so a run of them owns one contiguous piece of `out`.
+                let len = range.clone().map(|i| table.row_bytes[i / rows.len()]).sum();
+                let (piece, tail) = std::mem::take(&mut rest).split_at_mut(len);
+                rest = tail;
+                threads.push(std::thread::Builder::new().name("sparkforge-ple-read".into())
+                    .spawn_scoped(scope, move || ring.gather(table, ck, rows, range, piece)).context("starting a PLE reader thread")?);
+            }
+            // Every thread is joined before the first error is returned.
+            let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(anyhow::anyhow!("a PLE reader thread panicked")))).collect();
+            results.into_iter().collect()
+        })
     }
 }
 

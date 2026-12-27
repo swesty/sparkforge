@@ -5,9 +5,9 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
-Last checked: 2026-12-25 (the 12-bit HC down width kernel, SHA-1322 branch at `1771199`, runs on spark-5 that day;
-before that 2026-12-24: sparkforge SHA-979 branch at `850c42e` with main `0aec3f1` merged in, runs on spark-5 that
-day; before that 2026-12-21 at `66d0bb4`, and 2026-12-18 at
+Last checked: 2026-12-27 (the 12-bit HC down width kernel re-timed after its merge, sparkforge `2bb62e4`, runs on
+spark-5 that day; before that 2026-12-25: the SHA-1322 branch at `1771199`, runs on spark-5 that day; before that
+2026-12-24: sparkforge SHA-979 branch at `850c42e` with main `0aec3f1` merged in, runs on spark-5 that day; before that 2026-12-21 at `66d0bb4`, and 2026-12-18 at
 `07e3122`, Linear SHA-979 and SHA-775; published work looked up 2026-12-02 and
 again for FlashInfer v0.7.7 in SHA-1194, its GB10 numbers added 2026-12-16 in SHA-1267, and once more on 2026-12-18
 for 2026-12-10 to 2026-12-18 in SHA-979's planning check, which found nothing new for this kernel class). Labels and source names are defined in [../README.md](../README.md);
@@ -188,7 +188,35 @@ kernel rows pass under checkpoint storage; under `auto` 121 pass and the 14 HC d
   final 27.1 µs) while the width side is escape-free (23.7, 24.6 µs). With the escape-free M = 1 times, as `verify`
   now uses (codex review cycle 3), the same rows give 2.98× and 3.21× (derived from the saved rows: 96 inject and 1
   final launch per token). The review-cycle-2 run (`2026-12-26-SHA-1322-widths-auto-review2`) gives 2.95× and 3.19×
-  the same way.
+  the same way. These derived ratios are replaced by the printed ones after the merge, in the next item.
+- **The 12-bit HC down width kernel after the merge (2026-12-27, spark-5, CUDA 13.0.88, driver 580.178.04, sparkforge
+  `2bb62e4`, two lane stops).** The first `--bench` runs with SHA-1341's L2-evicting warm-ups (`time_us_rotated`) and
+  the timing-only `<kernel> escape-free` M = 1 rows, from which `verify` now prints the verify-step ratios itself.
+  One run of `--verify-rows 2,3,4,5,6,7,8` (probes:runs/2026-12-27-SHA-1322-widths-auto-merged-retime: 178 rows pass,
+  0 fail), then three of `--verify-rows 2,7` on the same binary (probes:runs/2026-12-27-SHA-1322-widths-27-repeat1 to
+  `-repeat3`, all exit 0). 12-bit times in µs; M = 2 and M = 7 are the range over the four runs:
+
+  | kernel | M = 2 | M = 3 | M = 4 | M = 5 | M = 6 | M = 7 | M = 8 |
+  |---|---|---|---|---|---|---|---|
+  | `gemv_hc_down_inject_m<M>` | 28.8–29.0 (one run 32.7) | 34.7 | 44.1 | 52.3 | 60.5 | 68.5–68.7 (the other two runs 77.0, 80.8) | 76.4 |
+  | `gemv_hc_down_final_m<M>` | 27.9–28.4 | 34.9 | 43.9 | 52.1 | 60.2 | 68.4–69.4 | 76.4 |
+
+  - **The widths did not move with the new warm-ups** (measured): 12 of the 14 width rows of the first run sit within
+    2.1% of `widths-auto-review2`, and the repeats put M = 2 back within 0.8 µs of it.
+  - **The M = 1 rows did** (measured): escape-free M = 1 reads 25.7–26.5 µs for inject and 25.3–26.1 µs for final in
+    all four runs, against 24.4 µs for both before, as [../bench-timing.md](../bench-timing.md) found for short
+    rotated rows that the old timer read low.
+  - **`inject_m7` reads in two ranges on one binary** (measured: across the four runs above, 68.5 and 68.7 µs in two
+    and 77.0 and 80.8 µs in the other two, while `final_m7`, the same kernel at N 320, read 68.4–69.4 µs in all four;
+    the pre-merge `widths-auto-review2`, a different binary, read 68.5 µs). The cause is not known. The kernel code
+    did not change between the four runs, but an unchanged kernel can still run slower under different conditions in
+    the machine, so these runs do not tell interference in the bench from a real change in the kernel's run time.
+    Read a single `inject_m7` time with both ranges in mind. One hypothesis (unverified): its timed series meets the
+    20 ms slow window of [../bench-timing.md](../bench-timing.md) more often. Decision experiment: per-launch times of
+    `gemv_hc_down_inject_m7` folded at 20 ms, as in probes:SHA-1353-prefill-bench-noise.
+  - **Verify-step estimates under `auto`** (11 classes, first run): 48.76 ms at width 5 and 70.85 ms at width 8,
+    printed as 1.65×, 2.93× and 3.22× less than two, five and eight single-token steps; the width-2 and width-7 ratios
+    read 1.65–1.70× and 3.09–3.18× over the four runs. These replace the derived 2.95× / 3.19× above.
 - **The width MoE layer against an f64 reference** (added in review): every row of every routing, the new
   `identical` routing included, sits within 3.7e-3 at widths 2–8 (tolerance 1/64).
 

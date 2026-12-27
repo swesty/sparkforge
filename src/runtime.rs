@@ -83,11 +83,19 @@ impl Engine {
         Ok(Self { digest: crate::codegen::source_digest(src), src: src.clone(), ctx, stream, module, funcs })
     }
 
+    /// The engine with its launches on a new stream. The default stream cannot be captured into a
+    /// graph, so an engine whose launches are captured needs one of its own.
+    pub fn on_new_stream(mut self) -> Result<Self> {
+        self.stream = self.ctx.new_stream().context("creating the engine's stream")?;
+        Ok(self)
+    }
+
     /// The CUDA context the functions were loaded in.
     pub fn ctx(&self) -> &Arc<CudaContext> {
         &self.ctx
     }
-    /// The context's default stream.
+    /// The stream the engine launches on: the context's default stream unless
+    /// [`Engine::on_new_stream`] replaced it.
     pub fn stream(&self) -> &Arc<CudaStream> {
         &self.stream
     }

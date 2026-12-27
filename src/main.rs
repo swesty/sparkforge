@@ -153,9 +153,14 @@ enum Cmd {
         /// Tokens of PLE rows to read in the disk-mode timing (1 to 1048576).
         #[arg(long, default_value_t = 4096, value_parser = clap::value_parser!(u32).range(1..=1 << 20))]
         gather_tokens: u32,
-        /// Maximum pending io_uring reads. Zero selects serial pread.
+        /// Maximum pending io_uring reads of each reader thread, so up to this times
+        /// --gather-threads in all. Zero selects serial pread.
         #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(0..=256))]
         gather_queue_depth: u32,
+        /// Reader threads for a gather of more reads than the queue depth, each with its own ring.
+        #[arg(long, default_value_t = sparkforge::load_plan::PleReader::CHUNK_THREADS,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(sparkforge::load_plan::PleReader::MAX_THREADS)))]
+        gather_threads: u32,
         /// Time disk PLE gathering and uploading without loading model weights to the GPU.
         #[arg(long)]
         gather_only: bool,
@@ -309,7 +314,7 @@ fn generate_flash_next(
     let sample = sampling.temperature > 0.0;
     let bound = program.bind_with_sampling(&manifest, sample)?;
     bound.require_complete()?;
-    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, PleMode::Disk, capacity, 1)?;
+    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, PleMode::Disk, capacity, 1, None)?;
     let table = &memory.weights().ple_table;
     let hash = PleHash::new(spec, checkpoint, table)?;
     let mut reader = PleReader::new(PleReader::MAX_DEPTH)?;
@@ -399,6 +404,30 @@ fn generate_flash_next(
     Ok(())
 }
 
+/// `generate --bench-prefill` on Flash Next: plans batched ingestion of a `longest`-token prompt,
+/// prints the memory it needs and fails naming the stages that have no chunk kernel. Nothing is
+/// allocated.
+#[cfg(feature = "cuda")]
+fn bench_prefill_flash_next(spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, longest: usize, storage: plan::Bf16Storage) -> Result<()> {
+    use sparkforge::engine::{memory::DecodeMemory, prefill::{chunks, ChunkPlan, CHUNK_TOKENS}, program::DecodeProgram};
+    let prompt = u32::try_from(longest)?;
+    anyhow::ensure!(prompt <= spec.max_pos, "{prompt} positions exceed max_position_embeddings {}", spec.max_pos);
+    let split = chunks(longest, CHUNK_TOKENS as usize)?;
+    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: prompt, verify_rows: vec![] }, storage)?;
+    let manifest = codegen::generate(&plan);
+    let program = DecodeProgram::from_resolved_plan(&plan)?;
+    let bound = program.bind(&manifest)?;
+    let chunk = ChunkPlan::new(&program, &bound, prompt)?;
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    println!("prefill plan: {prompt} tokens in {} chunk(s) of at most {}: {:.1} MiB of values between stages, {:.1} MiB of MoE scratch, {:.1} MiB of BF16 shared experts",
+        split.len(), chunk.tokens(), mib(chunk.values().bytes()), mib(chunk.moe_scratch()), mib(chunk.shared_copies()));
+    let decode = DecodeMemory::prepare(&program, &bound, checkpoint, sparkforge::load_plan::PleMode::Disk, prompt, 1, None)?.total_bytes();
+    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, sparkforge::load_plan::PleMode::Disk, prompt, 1, Some(chunk))?;
+    println!("prefill plan: {:.2} GiB in all, {:.2} GiB without batched prefill, before the scratch of the missing kernels", gib(memory.total_bytes()), gib(decode));
+    memory.chunk().expect("prepared with a chunk").require_complete()?;
+    anyhow::bail!("Flash Next batched prefill is planned but `generate` does not run it yet")
+}
+
 /// `generate --serve-steps`: loads a dense BF16 checkpoint as `generate` does, with a KV cache of
 /// `capacity` positions (`serve::capacity`), captures the step graph, then answers step requests on stdin until it
 /// closes (`sparkforge::serve`). Only answers go to stdout.
@@ -447,8 +476,11 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     let opened = std::time::Instant::now();
     let (spec, ck) = open_checkpoint(dir)?;
     if spec.hybrid.is_some() {
-        anyhow::ensure!(check == 0 && bench_ctx.is_empty() && bench_prefill.is_empty(),
-            "Flash Next generation currently supports text decode without reference checks or benchmark sweeps");
+        anyhow::ensure!(check == 0 && bench_ctx.is_empty(),
+            "Flash Next generation currently supports text decode without reference checks or context sweeps");
+        if let Some(&longest) = bench_prefill.iter().max() {
+            return bench_prefill_flash_next(&spec, &ck, longest, storage);
+        }
         let open_secs = opened.elapsed().as_secs_f64();
         return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, cuda_include, sampling, pdl, storage);
     }
@@ -981,7 +1013,7 @@ fn main() -> Result<()> {
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
         }
         #[cfg(feature = "cuda")]
-        Cmd::LoadWeights { dir, ple, gather_tokens, gather_queue_depth, gather_only, check_moe_prefill, cuda_include } => {
+        Cmd::LoadWeights { dir, ple, gather_tokens, gather_queue_depth, gather_threads, gather_only, check_moe_prefill, cuda_include } => {
             use sparkforge::{device_weights, load_plan, weights};
             let t0 = std::time::Instant::now();
             let (spec, ck) = open_checkpoint(&dir)?;
@@ -997,7 +1029,7 @@ fn main() -> Result<()> {
             // reserves the largest of them, with the gather's row IDs counted.
             let gather_peak = if mode == load_plan::PleMode::Disk {
                 lp.ple_table.gather_peak_bytes(gather_tokens)?
-                    + if gather_queue_depth == 0 { 0 } else { load_plan::PleReader::WORKSPACE_BYTES }
+                    + load_plan::PleReader::workspace_bytes(gather_queue_depth, gather_threads)
             } else { 0 };
             let overhead = if gather_only { gather_peak } else { load_plan::hybrid_overhead_bytes(&lp, scratch, gather_tokens)?.max(gather_peak) };
             // The MoE prefill check runs after the load with the weights resident, so its memory adds.
@@ -1040,10 +1072,11 @@ fn main() -> Result<()> {
                 }
             }
             if mode == load_plan::PleMode::Disk {
-                let mut reader = load_plan::PleReader::new(gather_queue_depth)?;
-                println!("PLE gather backend: {} (requested depth {gather_queue_depth})", reader.backend());
+                let mut reader = load_plan::PleReader::with_threads(gather_queue_depth, gather_threads)?;
+                println!("PLE gather backend: {} (requested depth {gather_queue_depth}), {} threads for {gather_tokens} tokens ({} of {gather_threads} rings set up)",
+                    reader.backend(), reader.threads_for(&lp.ple_table, lp.ple_table.gather_size(gather_tokens)?.0), reader.rings());
                 if let Some(reason) = reader.fallback_reason() {
-                    eprintln!("PLE io_uring unavailable: {reason}");
+                    eprintln!("PLE io_uring setup failed: {reason}");
                 }
                 for (run, seed) in [(1, 0x5eedu64), (2, 0x5eed), (3, 0xfeed)] {
                     let g = device_weights::time_ple_gather(&ctx, &stream, &ck, &lp.ple_table, gather_tokens, seed, &mut reader)?;
