@@ -15,4 +15,4 @@
 
 - [x] 3.1 `cargo test` and clippy on the host (clippy count no higher than main's)
 - [x] 3.2 `openspec validate check-opened-route-files --strict`
-- [ ] 3.3 On spark-5: `verify configs/qwen3.8-flash-next-nvfp4.json --moe-routes <routes>` exits 0 with the same rows as before (185 passing), saved with `save-run.sh`
+- [x] 3.3 On spark-5: `verify configs/qwen3.8-flash-next-nvfp4.json --moe-routes <routes>` exits 0 with the same rows as before (185 passing), saved with `save-run.sh`
