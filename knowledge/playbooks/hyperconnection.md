@@ -188,8 +188,8 @@ predict a change's step gain, which still comes from paired 4K runs.
 **One mixer takes 8.38 ms, so 96 mixers take 0.805 s, against 0.73 to 1.0 s for the same work in vLLM on a GB10** (measured:
 probes:runs/2026-12-27-SHA-1360-hc-prefill-16k-checkpoint; vLLM from lab:REPORT.md §13.8, a range because its down projection shares a trace row with the MTP
 projections). `verify --bench`, cold L2, beside the idle vLLM lane; the 96-mixer figure is one mixer's time times 96, not a
-trace of a prefill. An unsaved run of the same source the same day gave 8.57 and 8.59 ms, so the two columns differ by no more
-than two sessions do.
+trace of a prefill. The columns differ by 0.31 ms here, but by 0.02 ms (8.57 and 8.59) in an earlier run the same
+day whose output was not saved, so only the 28 µs unpack is a known cost of the 12-bit weights.
 
 | kernel | BF16 down weights | 12-bit down weights |
 |---|---:|---:|
