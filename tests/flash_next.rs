@@ -1462,6 +1462,119 @@ fn flash_next_arena_covers_launch_views_context_and_recurrent_snapshots() {
     assert!(program.arena(&bound, 4096, 0).is_err());
 }
 
+#[test]
+fn a_prompt_splits_into_full_chunks_and_an_exact_final_one() {
+    use sparkforge::engine::prefill::chunks;
+    assert_eq!(chunks(1, 16_384).unwrap(), [0..1]);
+    assert_eq!(chunks(16_384, 16_384).unwrap(), [0..16_384]);
+    assert_eq!(chunks(16_385, 16_384).unwrap(), [0..16_384, 16_384..16_385]);
+    assert_eq!(chunks(40_000, 16_384).unwrap(), [0..16_384, 16_384..32_768, 32_768..40_000]);
+    assert!(chunks(0, 16_384).is_err());
+    assert!(chunks(5, 0).is_err());
+}
+
+#[test]
+fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
+    use sparkforge::engine::{binding::Buffer, prefill::ChunkPlan, program::{DecodeProgram, Stage}};
+    use std::collections::BTreeMap;
+
+    let plan = plan::build(&spec_of(&raw()).unwrap(), &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 32768, verify_rows: vec![] });
+    let generated = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let bound = program.bind(&generated).unwrap();
+    let chunk = ChunkPlan::new(&program, &bound, 20_000).unwrap();
+    assert_eq!(chunk.tokens(), 16_384);
+    let range = |buffer| chunk.values().range(buffer).unwrap();
+    let bytes = |buffer| { let r = range(buffer); r.end - r.start };
+    let (wide, narrow, down) = (16_384 * 2560 * 4 * 2, 16_384 * 2560 * 2, 16_384 * (320 + 4) * 2);
+    let (attention, gdn) = (Stage::MixAttention { layer: 0 }, Stage::Gdn { layer: 0 });
+    assert_eq!(bytes(Buffer::Output(Stage::Embed, "wide")), wide);
+    assert_eq!(bytes(Buffer::Output(attention, "mixed")), narrow);
+    assert_eq!(bytes(Buffer::Output(gdn, "block")), narrow);
+    assert_eq!(bytes(Buffer::Output(attention, "down")), down);
+    // The injection a mixer reads starts after the 320 low-rank values of its row.
+    assert_eq!(range(Buffer::View(attention, "down", 640)).start, range(Buffer::Output(attention, "down")).start + 640);
+    // Values used inside one stage belong to that stage's kernel.
+    assert!(chunk.values().range(Buffer::Output(gdn, "projection")).is_err());
+    assert!(chunk.values().range(Buffer::Output(Stage::MixFinal, "mixed")).is_err());
+
+    // Replay the stages in order. A stage's outputs may not touch a value that a later or the same
+    // stage still reads, so writing owners into the ranges and reading them back finds any clash.
+    let mut last_read = BTreeMap::new();
+    for (i, launch) in bound.launches.iter().enumerate() {
+        for &arg in &launch.args {
+            if let Buffer::Output(stage, name) | Buffer::View(stage, name, _) = arg {
+                if stage != launch.stage && stage != Stage::MixFinal {
+                    last_read.insert(Buffer::Output(stage, name), i);
+                }
+            }
+        }
+    }
+    let mut live: Vec<Buffer> = vec![];
+    let mut peak = 0;
+    for stage in &program.stages {
+        let first = bound.launches.iter().position(|l| l.stage == stage.stage).unwrap();
+        live.retain(|value| last_read[value] >= first);
+        live.extend(last_read.keys().filter(|v| matches!(v, Buffer::Output(s, _) if *s == stage.stage)));
+        for (i, &a) in live.iter().enumerate() {
+            assert!(range(a).end <= chunk.values().bytes());
+            for &b in &live[i + 1..] {
+                assert!(range(a).end <= range(b).start || range(b).end <= range(a).start, "{a:?} and {b:?} at {:?}", stage.stage);
+            }
+        }
+        peak = peak.max(live.iter().map(|&v| bytes(v)).sum::<u64>());
+    }
+    // A mixer holds the state, block and injection it reads and the three it writes.
+    assert_eq!(peak, 2 * (wide + narrow + down));
+    assert_eq!(chunk.values().bytes(), peak);
+
+    // The MoE scratch: the layer's planned buffers, 16,384 quantized rows of 2,560 and 163,840 of 640.
+    let quant = |n: u64| sparkforge::fp4::quant_row_bytes(n as usize) as u64;
+    let scratch = plan.moe_layer_prefill.as_ref().unwrap().scratch.total() + 16_384 * quant(2560) + 163_840 * quant(640);
+    assert_eq!(chunk.moe_scratch(), scratch);
+    // 48 layers of BF16 gate, up and down, 640 x 2,560 each.
+    assert_eq!(chunk.shared_copies(), 48 * 3 * 640 * 2560 * 2);
+    assert_eq!(chunk.bytes().unwrap(), peak + scratch + 48 * 3 * 640 * 2560 * 2);
+
+    // A shorter prompt sizes the values for its own length.
+    let short = ChunkPlan::new(&program, &bound, 100).unwrap();
+    assert_eq!((short.tokens(), short.values().range(Buffer::Output(Stage::Embed, "wide")).unwrap()), (100, 0..100 * 2560 * 4 * 2));
+    assert!(ChunkPlan::new(&program, &bound, 0).is_err());
+}
+
+#[test]
+fn a_chunk_plan_names_the_missing_kernels_and_the_state_they_owe_decode() {
+    use sparkforge::engine::{binding::Buffer, prefill::ChunkPlan, program::DecodeProgram};
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let bound = program.bind(&generated).unwrap();
+    let chunk = ChunkPlan::new(&program, &bound, 2048).unwrap();
+    let missing: Vec<(&str, Vec<&str>)> = chunk.missing().iter().map(|(&kind, state)| (kind, state.iter().copied().collect())).collect();
+    assert_eq!(missing, [
+        ("GDN", vec!["gdn_conv", "gdn_state"]),
+        ("HyperConnection mixer", vec![]),
+        ("PLE", vec!["ple_conv"]),
+        ("QSA", vec!["qsa_compressed_keys", "qsa_k", "qsa_raw_ring", "qsa_v"]),
+        ("embedding", vec!["token_history"]),
+    ]);
+    // Every per-layer state that decode keeps has a stage that owes it.
+    for launch in &bound.launches {
+        for arg in &launch.args {
+            if let Buffer::Layer(_, name) = arg {
+                assert!(missing.iter().any(|(_, state)| state.contains(name)), "{name}");
+            }
+        }
+    }
+    let error = chunk.require_complete().unwrap_err().to_string();
+    assert!(error.contains("GDN (writes gdn_conv, gdn_state); HyperConnection mixer; PLE (writes ple_conv)"), "{error}");
+
+    let mut incomplete = generated.clone();
+    incomplete.kernels.retain(|k| k.entry != "gdn_recurrence");
+    let bound = program.bind(&incomplete).unwrap();
+    assert!(ChunkPlan::new(&program, &bound, 2048).unwrap_err().to_string().contains("gdn_recurrence"));
+}
+
 /// A head_dim that is a multiple of 32 but not a power of two (96, half of it rotary) keeps the
 /// gated QSA attention kernels: `qsa_sparse_attention` takes its byte path there (codex-review
 /// fp:c030322eb08d).

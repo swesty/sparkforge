@@ -252,6 +252,13 @@ pub fn needs(p: &MoePrefillPlan, tokens: u32, mode: Combine) -> Vec<Need> {
     v
 }
 
+/// Device bytes a MoE layer call's scratch (`MoePrefillScratch`) and route table hold at the plan's T.
+pub fn scratch_bytes(l: &crate::plan::MoeLayerPrefillPlan, g: &MoePrefillPlan, mode: Combine) -> u64 {
+    let (t, r, h) = (u64::from(l.tokens), u64::from(l.tokens) * u64::from(l.topk), u64::from(l.hidden));
+    let rows = t * crate::fp4::quant_row_bytes(l.hidden as usize) as u64 + r * crate::fp4::quant_row_bytes(g.inter as usize) as u64;
+    l.scratch.total() + rows + if mode == Combine::Ordered { r * h * 4 } else { 0 }
+}
+
 /// The one gate/up activation scale of a layer's `[E, 3]` (gate, up, down) `input_scale` table:
 /// the grouped kernels quantize each token once, at `input_scale[0]`, for every expert (design.md
 /// D2), which is right only when every gate and up scale is that value. Fails naming the first

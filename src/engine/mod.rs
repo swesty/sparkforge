@@ -5,5 +5,6 @@ pub mod binding;
 pub mod graph;
 pub mod memory;
 pub mod ple;
+pub mod prefill;
 pub mod program;
 pub mod weights;
