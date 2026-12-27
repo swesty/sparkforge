@@ -587,9 +587,42 @@ pub struct LayerRoutes {
 /// D8): little-endian u32 tokens, u32 k, then i32 ids `[tokens][k]` and f32 weights `[tokens][k]`.
 /// Fails naming the file and the first bad token when the file is shorter than its header says or
 /// longer, or an id is not in `0..experts`.
+///
+/// The file is opened as [`route_files`] opens one, so a path that is not a regular file fails
+/// rather than blocking.
 pub fn read_routes(path: &std::path::Path, experts: u32) -> Result<LayerRoutes> {
-    let b = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let Some(file) = open_route_file(path)? else { bail!("route file {} does not exist", path.display()) };
+    read_open_routes(path, file, experts)
+}
+
+/// Reads and parses the routes from a file [`open_route_file`] opened at `path`.
+fn read_open_routes(path: &std::path::Path, mut file: std::fs::File, experts: u32) -> Result<LayerRoutes> {
+    use std::io::Read;
+    let mut b = vec![];
+    file.read_to_end(&mut b).with_context(|| format!("reading {}", path.display()))?;
     parse_routes(&b, experts).with_context(|| format!("route file {}", path.display()))
+}
+
+/// Opens a route file for reading and checks the type of the file it opened, so no later swap of
+/// the path reaches the read (codex-review fp:5a59f2985120). On Unix the open passes `O_NONBLOCK`,
+/// so a named pipe with no writer fails the type check at once instead of blocking in the open; it
+/// changes nothing for a regular file. `Ok(None)` when the path does not exist (a dangling symlink
+/// included); any other failure to open fails naming the path.
+fn open_route_file(path: &std::path::Path) -> Result<Option<std::fs::File>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK);
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("looking up route file {}", path.display()))),
+    };
+    let m = file.metadata().with_context(|| format!("looking up route file {}", path.display()))?;
+    ensure!(m.is_file(), "route file {} exists but is not a regular file ({:?})", path.display(), m.file_type());
+    Ok(Some(file))
 }
 
 /// [`read_routes`] on bytes already read.
@@ -719,18 +752,16 @@ pub fn shared_rotation(h: u64, si: u64, l2_bytes: u64) -> [usize; 3] {
 }
 
 /// The route files present in `dir` for a model of `layers` layers (`l<LL>.bin`, design.md D8 of
-/// SHA-759), in layer order. Only a layer whose path does not exist is absent: a path that exists
-/// but is not a regular file, or any other error looking it up, fails naming the path, so neither
-/// can pass for an absent layer (codex-review fp:e5c8204401aa, fp:2fe53df1e03d).
-pub fn route_files(dir: &std::path::Path, layers: u32) -> Result<Vec<(u32, std::path::PathBuf)>> {
+/// SHA-759), in layer order, each opened once by [`open_route_file`]: the handle returned is the
+/// file whose type was checked. Only a layer whose path does not exist is absent: a file that is
+/// not a regular file, or any other error opening it, fails naming the path, so neither can pass
+/// for an absent layer (codex-review fp:e5c8204401aa, fp:2fe53df1e03d, fp:5a59f2985120).
+pub fn route_files(dir: &std::path::Path, layers: u32) -> Result<Vec<(u32, std::path::PathBuf, std::fs::File)>> {
     let mut files = vec![];
     for l in 0..layers {
         let p = dir.join(format!("l{l:02}.bin"));
-        match std::fs::metadata(&p) {
-            Ok(m) if m.is_file() => files.push((l, p)),
-            Ok(m) => bail!("route file {} exists but is not a regular file ({:?})", p.display(), m.file_type()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(anyhow::Error::new(e).context(format!("looking up route file {}", p.display()))),
+        if let Some(f) = open_route_file(&p)? {
+            files.push((l, p, f));
         }
     }
     Ok(files)
@@ -743,8 +774,8 @@ pub fn route_files(dir: &std::path::Path, layers: u32) -> Result<Vec<(u32, std::
 pub fn read_route_dir(dir: &std::path::Path, layers: u32, experts: u32, k: u32) -> Result<Vec<(u32, LayerRoutes)>> {
     let files = route_files(dir, layers)?;
     ensure!(!files.is_empty(), "{}: no route files l00.bin..l{:02}.bin", dir.display(), layers.saturating_sub(1));
-    files.into_iter().map(|(layer, path)| {
-        let routes = read_routes(&path, experts)?;
+    files.into_iter().map(|(layer, path, file)| {
+        let routes = read_open_routes(&path, file, experts)?;
         ensure!(routes.k == k, "{}: {} experts per token, but the model routes {k}", path.display(), routes.k);
         Ok((layer, routes))
     }).collect()

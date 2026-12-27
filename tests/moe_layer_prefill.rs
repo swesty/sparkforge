@@ -382,7 +382,7 @@ fn the_48_layer_flash_next_copy_is_471859200_bytes() {
 
 // ---- 5.1 and 5.2: the verify rows' host comparisons ----
 
-use sparkforge::moe_prefill::{ids_match_f64, read_route_dir, route_files, RouteTable};
+use sparkforge::moe_prefill::{ids_match_f64, read_route_dir, read_routes, route_files, RouteTable};
 
 #[test]
 fn ids_equal_to_the_f64_top_k_are_not_a_tie() {
@@ -508,13 +508,26 @@ fn first_difference_names_the_field_and_index() {
 }
 
 #[test]
+fn an_expert_whose_bound_holds_no_f32_fails_the_check_away_from_the_cutoff() {
+    // fp:ae19d18adb8d: the f64 routing picks expert 1 and the device picked 0, which expert 0's
+    // bound of 2 allows. Expert 2 is far below the cutoff, but f32s near 4 are 2^-21 apart, so
+    // -4 - 2^-22 lies halfway between two and a zero bound holds neither: no device logit could
+    // meet that bound, so the check refuses it.
+    let l64 = [0.0, 1.0, -4.0 - 2f64.powi(-22)];
+    let e = format!("{:#}", ids_match_f64(&[0], &l64, &[2.0, 0.25, 0.0]).unwrap_err());
+    assert!(e.contains("no f32 logit lies within expert 2's bound"), "{e}");
+    // A bound of one f32 step there holds -4 - 2^-21, and the selection passes as a cutoff tie.
+    assert!(ids_match_f64(&[0], &l64, &[2.0, 0.25, 2f64.powi(-21)]).unwrap());
+}
+
+#[test]
 fn route_files_lists_only_the_present_layers_in_order() {
     // A directory this test creates and alone removes (codex-review fp:11df6fa222ea).
     let d = common::dir("route-files");
     for l in [47, 0, 7] {
         std::fs::write(d.join(format!("l{l:02}.bin")), b"x").unwrap();
     }
-    let got: Vec<u32> = route_files(&d, 48).unwrap().into_iter().map(|(l, _)| l).collect();
+    let got: Vec<u32> = route_files(&d, 48).unwrap().into_iter().map(|(l, ..)| l).collect();
     assert_eq!(got, [0, 7, 47]);
     assert_eq!(route_files(&d, 8).unwrap().len(), 2);
     std::fs::remove_dir_all(&d).unwrap();
@@ -548,6 +561,55 @@ fn a_route_file_lookup_that_fails_is_not_an_absent_layer() {
     // A symlink to nothing is an absent layer, as a missing file is.
     std::os::unix::fs::symlink("nowhere.bin", d.join("l05.bin")).unwrap();
     assert_eq!(route_files(&d, 48).unwrap().len(), 1);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Makes a named pipe at `p` (SAFETY: a NUL-terminated path the calling test owns).
+#[cfg(unix)]
+fn mkfifo(p: &std::path::Path) {
+    let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo {}", p.display());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_route_file_swapped_for_a_pipe_after_the_scan_is_read_as_scanned() {
+    // fp:5a59f2985120: the scan opens each file and checks the type of what it opened, so a path
+    // replaced by a named pipe afterwards changes nothing the read sees.
+    use std::io::Read;
+    let d = common::dir("route-swap");
+    std::fs::write(d.join("l03.bin"), b"scanned").unwrap();
+    let files = route_files(&d, 48).unwrap();
+    std::fs::remove_file(d.join("l03.bin")).unwrap();
+    mkfifo(&d.join("l03.bin"));
+    let mut got = vec![];
+    let (layer, _, mut file) = files.into_iter().next().unwrap();
+    file.read_to_end(&mut got).unwrap();
+    assert_eq!((layer, got.as_slice()), (3, &b"scanned"[..]));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_route_file_fails_without_blocking() {
+    // A pipe with no writer: a blocking open would wait for one. Both reads run on a thread with
+    // a deadline, so a regression fails here instead of hanging the test binary.
+    let d = common::dir("route-pipe");
+    mkfifo(&d.join("l00.bin"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = d.clone();
+    std::thread::spawn(move || {
+        let one = read_routes(&dir.join("l00.bin"), 8).map(|_| ()).map_err(|e| format!("{e:#}"));
+        let all = read_route_dir(&dir, 48, 8, 2).map(|_| ()).map_err(|e| format!("{e:#}"));
+        tx.send((one, all)).unwrap();
+    });
+    let (one, all) = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a route read blocked on a named pipe");
+    let want = format!("route file {} exists but is not a regular file", d.join("l00.bin").display());
+    assert!(one.as_ref().unwrap_err().starts_with(&want), "{one:?}");
+    assert!(all.as_ref().unwrap_err().starts_with(&want), "{all:?}");
+    // A path that does not exist is not a layer to read.
+    let e = format!("{:#}", read_routes(&d.join("l01.bin"), 8).unwrap_err());
+    assert!(e.ends_with("l01.bin does not exist"), "{e}");
     std::fs::remove_dir_all(&d).unwrap();
 }
 
