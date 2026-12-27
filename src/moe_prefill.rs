@@ -628,7 +628,9 @@ fn open_route_file(path: &std::path::Path) -> Result<Option<std::fs::File>> {
 }
 
 /// Opens `path`, which a lookup found to be the regular file `found`, without blocking, and fails
-/// unless the handle is that same file: a regular file with `found`'s device and inode on Unix.
+/// unless the handle is that same file: a regular file with `found`'s device and inode on Unix. A
+/// file deleted after the lookup can have its inode number reused by a new regular file there,
+/// which then passes; the handle is still a regular file, never a pipe or a device.
 fn open_checked(path: &std::path::Path, found: &std::fs::Metadata) -> Result<std::fs::File> {
     #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -2165,8 +2167,10 @@ mod tests {
         std::fs::write(&p, b"looked up").unwrap();
         let found = std::fs::metadata(&p).unwrap();
         assert!(open_checked(&p, &found).is_ok());
-        // Another regular file: the same type, but not the file the lookup found.
-        std::fs::remove_file(&p).unwrap();
+        // Another regular file: the same type, but not the file the lookup found. The original is
+        // moved aside rather than deleted, so its inode stays in use and cannot be handed to the
+        // replacement (Linux reuses a freed inode number at once).
+        std::fs::rename(&p, d.join("kept.bin")).unwrap();
         std::fs::write(d.join("other.bin"), b"other").unwrap();
         std::fs::rename(d.join("other.bin"), &p).unwrap();
         let want = format!("route file {} changed between its lookup and its open", p.display());

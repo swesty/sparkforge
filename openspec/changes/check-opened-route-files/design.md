@@ -24,4 +24,5 @@
 
 - **Platform:** the non-blocking open is Unix-only, like the existing opens in `weights.rs` and `gate.rs`. sparkforge runs only on the DGX Spark (Linux) and builds on macOS. Both are Unix.
 - **Lookup-to-open race:** a path swapped for a device between the lookup and the open would see one open before the handle check rejects it. See decision 1.
+- **Inode reuse:** the same-file check compares device and inode. If the file found is deleted after the lookup and a new regular file created at the path, the new file can get the freed inode number (Linux reuses one at once) and pass. What is read is then still a regular file, never a pipe or a device; the type guarantee holds. The unit test moves the original aside instead of deleting it, so its inode stays in use.
 - **What still blocks:** none of the route reads. A regular file on a hung network filesystem could still block in `read`, which `O_NONBLOCK` does not change for regular files. The route files live on local disk.
