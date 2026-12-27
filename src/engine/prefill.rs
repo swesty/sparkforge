@@ -9,6 +9,7 @@ use super::{
     program::{DecodeProgram, Stage},
 };
 use crate::moe_prefill::{self, Combine};
+use crate::plan::Plan;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -50,7 +51,7 @@ impl ChunkPlan {
         let mut missing: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         let mut moe_layers = 0;
         for item in &program.stages {
-            if let Some(kind) = missing_kernel(item.stage) {
+            if let Some(kind) = missing_kernel(plan, item.stage) {
                 missing.entry(kind).or_default();
             }
             moe_layers += u64::from(matches!(item.stage, Stage::Moe { .. }));
@@ -60,13 +61,16 @@ impl ChunkPlan {
             for &arg in &launch.args {
                 match arg {
                     // The final mixer writes one token's row, into the decode arena.
-                    Buffer::Output(stage, name) | Buffer::View(stage, name, _) if stage != launch.stage && stage != Stage::MixFinal => {
+                    // PLE's own values are in the arena too: its chunk kernels take them from the caller.
+                    Buffer::Output(stage, name) | Buffer::View(stage, name, _)
+                        if stage != Stage::MixFinal && (stage != launch.stage || matches!(stage, Stage::Ple { .. }) && plan.input_prefill.is_some()) =>
+                    {
                         let last = lifetimes.entry(Buffer::Output(stage, name))
                             .or_insert(Lifetime { bytes: 0, first: order[&stage], last: reader });
                         last.last = last.last.max(reader);
                     }
                     Buffer::Layer(_, name) | Buffer::Scratch(name @ "token_history") => {
-                        if let Some(state) = missing_kernel(launch.stage).and_then(|kind| missing.get_mut(kind)) {
+                        if let Some(state) = missing_kernel(plan, launch.stage).and_then(|kind| missing.get_mut(kind)) {
                             state.insert(name);
                         }
                     }
@@ -80,6 +84,12 @@ impl ChunkPlan {
                     let row = program.arena_bytes_for(launch, arg, 1, 1)?.context("a stage output has no size")?;
                     value.bytes = u64::try_from(row * u128::from(tokens)).context("a chunk value's size overflows")?;
                 }
+            }
+        }
+        if let Some(input) = &plan.input_prefill {
+            for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::Ple { .. })) {
+                let at = order[&item.stage];
+                lifetimes.insert(Buffer::Output(item.stage, "tail"), Lifetime { bytes: input.ring_bytes(), first: at, last: at });
             }
         }
         Ok(Self {
@@ -96,8 +106,8 @@ impl ChunkPlan {
         self.tokens
     }
 
-    /// The values that stages hand to each other, `tokens` rows each. Two values share bytes only
-    /// when no stage needs both.
+    /// The values that stages hand to each other and those inside the PLE stage, `tokens` rows each,
+    /// and the PLE stage's `tail`. Two values share bytes only when no stage needs both.
     pub fn values(&self) -> &Arena {
         &self.values
     }
@@ -139,10 +149,12 @@ impl ChunkPlan {
 }
 
 /// The name of `stage`'s kind if no kernel runs it over a chunk. The MoE layer has one
-/// (`moe_prefill::layer`); the final mixer and the head run on the last position with their decode
+/// (`moe_prefill::layer`), and the embedding and PLE do when the plan has them
+/// (`input_prefill::InputPrefill`); the final mixer and the head run on the last position with their decode
 /// kernels.
-fn missing_kernel(stage: Stage) -> Option<&'static str> {
+fn missing_kernel(plan: &Plan, stage: Stage) -> Option<&'static str> {
     match stage {
+        Stage::Embed | Stage::Ple { .. } if plan.input_prefill.is_some() => None,
         Stage::Embed => Some("embedding"),
         Stage::Ple { .. } => Some("PLE"),
         Stage::MixAttention { .. } | Stage::MixMoe { .. } => Some("HyperConnection mixer"),

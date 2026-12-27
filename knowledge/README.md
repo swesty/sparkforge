@@ -40,6 +40,7 @@ disagrees with `src/target.rs`.
 | [playbooks/gdn-recurrence.md](playbooks/gdn-recurrence.md) | Gated DeltaNet decode, and what MTP rollback needs |
 | [playbooks/qsa-attention.md](playbooks/qsa-attention.md) | QSA indexer and sparse attention, dense decode attention, decode by context |
 | [playbooks/hyperconnection.md](playbooks/hyperconnection.md) | The HyperConnection mixer GEMVs |
+| [playbooks/ple.md](playbooks/ple.md) | Token embedding and the PLE n-gram stage, at one token and over a prompt chunk |
 | [playbooks/sampler.md](playbooks/sampler.md) | Greedy and temperature sampling, and what MTP verify needs from it |
 
 Each playbook has the same sections: the limit, current best on GB10 (isolated and in the decode graph), what the
