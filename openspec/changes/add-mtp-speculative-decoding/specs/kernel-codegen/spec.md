@@ -52,3 +52,12 @@ plus the row index, written on the device before the pass, so the captured graph
 #### Scenario: Row positions after an accept
 - **WHEN** a round leaves the committed position at 140
 - **THEN** the next verify pass's rows read positions 140 to 144
+
+### Requirement: The fused MoE layer takes the shared expert's format
+
+Codegen SHALL generate the fused MoE layer (F9, at M = 1 and at each verify width) for a BF16 shared expert as well as
+an MXFP8 one, the routed experts unchanged. The MXFP8 source SHALL stay byte-identical to the source before this change.
+
+#### Scenario: Flash Next MTP layer
+- **WHEN** codegen runs for `configs/qwen3.8-flash-next-nvfp4.json` with the MTP layer planned
+- **THEN** it generates F9 kernels whose shared expert reads 640 x 2,560 BF16 rows, beside the main layers' unchanged MXFP8 F9 kernels

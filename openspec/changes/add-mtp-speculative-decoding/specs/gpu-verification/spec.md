@@ -60,3 +60,12 @@ command, host, CUDA version, commit, tok/s and acceptance.
 #### Scenario: The done-when run
 - **WHEN** the benchmark runs at k = 4
 - **THEN** its record holds tok/s with and without MTP, mean emitted per round and per-position acceptance, beside the fleet engine's 51.6 tok/s
+
+### Requirement: The fused MoE layer with a BF16 shared expert is checked
+
+`verify` SHALL check the F9 layer with a BF16 shared expert against the host reference at M = 1 and, at each verify
+width, every row bitwise against the M = 1 layer on the same row, as it checks the MXFP8 form.
+
+#### Scenario: Width 5 against M = 1
+- **WHEN** `verify` runs the BF16-shared F9 layer at width 5 on random experts and five rows
+- **THEN** each row's output and activations equal the M = 1 layer's on that row bit for bit

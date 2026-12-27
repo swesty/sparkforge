@@ -186,8 +186,33 @@ counters the accept kernel keeps on the device.
 ### D9. Planning the MTP layer and its widths
 
 The planner adds the MTP layer's linears as decode ops (BF16 GEMVs for the projections and router, the F9 MoE layer
-for W4A16 experts at M = 1 and at the catch-up width) and passes `verify_rows = [k + 1, 8]` for the verify and the MTP
-prefill. Without `--mtp` the options are unchanged, so plain plans stay byte-identical (spec).
+for its W4A16 experts and BF16 shared expert at M = 1 and at the catch-up width) and passes `verify_rows = [k + 1, 8]`
+for the verify and the MTP prefill. Without `--mtp` the options are unchanged, so plain plans stay byte-identical (spec).
+
+The MTP layer's formats differ from the main layers' (config `quantization_config`): its attention projections, router
+and shared expert are BF16 (the `ignore` list), where the main QSA layers' projections and shared experts are MXFP8.
+The attention projections stack into one BF16 `qsa_in_proj` GEMV, which the fused class already supports; `fc_hidden`
+is one matrix applied to each of the four streams, the BF16 GEMV at width 4.
+
+### D10. F9 takes the shared expert's format as a parameter
+
+F9 (`moe_mixed_gate_up`, `moe_mixed_down` and their `_m<M>` forms) fuses NVFP4 routed experts with an MXFP8 shared
+expert, the main layers' formats, and `plan_moe_layer` requires MXFP8. The MTP shared expert is BF16. F9's shared CTAs
+are a separate `blockIdx` range from the routed ones, so the format touches only their prefetch, row pointers and dot
+(`mx8_dot`, `mx8_dot_rows`; code). The shared format becomes a fill of the template: MXFP8 emits today's source byte for
+byte; BF16 reads `2·H`-byte rows with no scales through a new warp dot (`bf16_dot`, `bf16_dot_rows`) that returns f64
+sums like `mx8_dot`, so the f64 gated combine is unchanged. `MoeLayerPlan` records the shared format; `verify` checks the
+BF16 form bitwise per row against M = 1 as it does the MXFP8 one.
+
+**Alternatives considered (user decision, 2026-12-27):** an MTP-only MoE kernel pair (duplicates the routed half); the
+composed path with BF16 shared GEMVs at M = 1 only (no widths: the catch-up becomes k + 1 MTP passes and MTP prefill
+runs a token at a time). Converting the shared expert to MXFP8 at load would change the model's math and is excluded.
+
+### D11. The MTP mixers' BF16 norms widen to F32 on the device
+
+The MTP mixers' `hc_norm` weights are BF16 in the checkpoint, F32 in the main model, and the mixer kernels read F32
+(`src/hc.rs`). With `--mtp`, a one-time device copy at load widens the three norms (3 × 10,240 values, exact) into the
+arena; the plain load is unchanged.
 
 ## Risks / Trade-offs
 
