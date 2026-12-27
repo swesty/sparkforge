@@ -48,15 +48,16 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 /// merged after it (SHA-777: Flash Next's `moe_layer_prefill` and its layer kernels, Inkling's note
 /// that it gets none; the other two are unchanged), SHA-1323's change to the grouped prefill GEMMs
 /// of both, the MXFP8 prefill GEMMs (SHA-776: Flash Next's `mx8_gemm` and their kernels; the
-/// other three are unchanged), and the token embedding and PLE prefill stages (SHA-1364: Flash
-/// Next's `input_prefill` and its kernels; the other three are unchanged): the first 16 hex digits of plan.json's SHA-256 and the cache key.
+/// other three are unchanged), the token embedding and PLE prefill stages (SHA-1364: Flash Next's
+/// `input_prefill` and its kernels; the other three are unchanged), and the mixers at prefill
+/// (SHA-1360: Flash Next's `hc_prefill` and its kernels; the other three are unchanged): the first 16 hex digits of plan.json's SHA-256 and the cache key.
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
     for (config, key, plan_digest) in [
         ("configs/inkling-2-mini.json", "70143d967806720d", "264fdc34e976b4a0"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "1b9d9ab4b3dc457e", "5af0b49f86c6d7da"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "35d184eaac880626", "aff7c9d3ca03379f"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();

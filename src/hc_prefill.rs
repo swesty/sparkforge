@@ -1,0 +1,227 @@
+//! A prompt chunk through one of Flash Next's HyperConnection mixers (OpenSpec change
+//! `add-hc-prefill`): the pending block output joins the streams, the down product gives the
+//! low-rank rows and the next mixer's injection, and the up product gates and averages the streams.
+//! Every buffer is checked before the first launch.
+use crate::bf12;
+use crate::input_prefill::{check, Span, Use};
+use crate::plan::HcPrefillPlan;
+use anyhow::{ensure, Result};
+
+/// A mixer matrix stored in 12 bits by thread (`crate::bf12`), as the loader leaves it.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedRows {
+    pub rows: Span,
+    pub table: Span,
+    pub escapes: Span,
+}
+
+/// The down matrix and, in every mixer but the final one, the injection matrix.
+#[derive(Debug, Clone, Copy)]
+pub enum DownWeights {
+    /// BF16 `[lowrank][S x H]` and `[S][S x H]`.
+    Bf16 { down: Span, inject: Option<Span> },
+    /// 12-bit rows, rebuilt into `weights` before the mixer runs: scratch that mixers may share.
+    Packed { down: PackedRows, inject: Option<PackedRows>, weights: Span },
+}
+
+/// One mixer's weights.
+#[derive(Debug, Clone, Copy)]
+pub struct MixerWeights {
+    /// F32 `[S x H]`.
+    pub norm: Span,
+    pub down: DownWeights,
+    /// BF16 `[S x H][lowrank]`.
+    pub up: Span,
+}
+
+/// The previous stage's output, which the mixer first adds to the streams.
+#[derive(Debug, Clone, Copy)]
+pub struct Pending {
+    /// BF16 `[tokens][H]`.
+    pub block: Span,
+    /// BF16 `[tokens][S]`, as the previous mixer wrote it.
+    pub injection: Span,
+}
+
+/// One mixer's buffers for a chunk. `factors` and `partials` are scratch.
+#[derive(Debug, Clone, Copy)]
+pub struct MixerChunk {
+    /// BF16 `[tokens][S][H]`.
+    pub state: Span,
+    pub pending: Option<Pending>,
+    /// BF16 `[tokens][S][H]`, written: the streams after the pending output is added.
+    pub state_out: Span,
+    /// F32 `[tokens][S]`, written: each stream's norm factor.
+    pub factors: Span,
+    /// F32, [`HcPrefillPlan::partial_bytes`].
+    pub partials: Span,
+    /// BF16 `[tokens][lowrank]`, written: the activated down rows.
+    pub activated: Span,
+    /// BF16 `[tokens][S]`, written: the next mixer's injection. None for the final mixer.
+    pub injection_out: Option<Span>,
+    /// BF16 `[tokens][H]`, written.
+    pub out: Span,
+}
+
+/// Fails unless every buffer holds `tokens` tokens and is aligned for the kernels, no written buffer
+/// overlaps another, and the injection matrix and its output are both given or both absent.
+pub fn check_mixer(plan: &HcPrefillPlan, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
+    let u = u64::from;
+    let (t, s, h, l) = (u(tokens), u(plan.streams), u(plan.hidden), u(plan.lowrank));
+    let wide = s * h;
+    let mut uses = vec![
+        Use("the norm weights", w.norm, wide * 4, 16, false),
+        Use("the up matrix", w.up, wide * l * 2, 16, false),
+        Use("the state", x.state, t * wide * 2, 16, false),
+        Use("the combined state", x.state_out, t * wide * 2, 16, true),
+        Use("the norm factors", x.factors, t * s * 4, 4, true),
+        Use("the partial sums", x.partials, plan.partial_bytes(tokens), 16, true),
+        Use("the activated rows", x.activated, t * l * 2, 16, true),
+        Use("the output", x.out, t * h * 2, 16, true),
+    ];
+    let inject = match &w.down {
+        DownWeights::Bf16 { down, inject } => {
+            uses.push(Use("the down matrix", *down, l * wide * 2, 16, false));
+            uses.extend(inject.map(|i| Use("the injection matrix", i, s * wide * 2, 16, false)));
+            inject.is_some()
+        }
+        DownWeights::Packed { down, inject, weights } => {
+            ensure!(plan.unpack, "the plan has no kernel that unpacks 12-bit down weights");
+            let mut packed = |names: [&'static str; 3], p: &PackedRows, rows: u32| {
+                let (n, k) = (rows as usize, wide as usize);
+                uses.push(Use(names[0], p.rows, bf12::rows_bytes(n, k), 16, false));
+                uses.push(Use(names[1], p.table, bf12::table_bytes(n), 4, false));
+                uses.push(Use(names[2], p.escapes, bf12::escape_bytes(n, k), 4, false));
+            };
+            packed(["the packed down rows", "the down row table", "the down escapes"], down, plan.lowrank);
+            if let Some(i) = inject {
+                packed(["the packed injection rows", "the injection row table", "the injection escapes"], i, plan.streams);
+            }
+            uses.push(Use("the unpacked weights", *weights, (l + if inject.is_some() { s } else { 0 }) * wide * 2, 16, true));
+            inject.is_some()
+        }
+    };
+    ensure!(inject == x.injection_out.is_some(), "a mixer needs both an injection matrix and an injection output, or neither");
+    uses.extend(x.injection_out.map(|i| Use("the injection output", i, t * s * 2, 8, true)));
+    if let Some(p) = &x.pending {
+        uses.push(Use("the pending block output", p.block, t * h * 2, 16, false));
+        uses.push(Use("the pending injection", p.injection, t * s * 2, 2, false));
+    }
+    check(tokens, 0, plan.tokens, &uses)
+}
+
+#[cfg(feature = "cuda")]
+pub use device::HcPrefill;
+
+#[cfg(feature = "cuda")]
+mod device {
+    use super::*;
+    use crate::codegen::{Generated, KernelEntry, HC_PREFILL_KERNELS, HC_PREFILL_UNPACK_KERNEL};
+    use crate::plan::{Plan, HC_PREFILL_UP_COLUMNS};
+    use crate::runtime::Engine;
+    use anyhow::Context;
+    use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
+
+    type Kernel<'a> = (&'a KernelEntry, &'a CudaFunction);
+
+    /// The mixer prefill kernels of one plan, loaded. Every launch goes to the engine's stream: two
+    /// mixers at once would share the down kernel's arrival counters.
+    pub struct HcPrefill<'a> {
+        pub(crate) plan: &'a HcPrefillPlan,
+        engine: &'a Engine,
+        kernels: [Kernel<'a>; HC_PREFILL_KERNELS.len()],
+        unpack: Option<Kernel<'a>>,
+    }
+
+    impl<'a> HcPrefill<'a> {
+        /// Fails unless `g` is what `p` generates, `e` compiled it, and `p` plans the mixers.
+        pub fn new(p: &'a Plan, g: &'a Generated, e: &'a Engine) -> Result<Self> {
+            crate::prefill::check_origin(p, g, e)?;
+            let plan = p.hc_prefill.as_ref().context("the plan has no mixer prefill")?;
+            let find = |name: &str| {
+                let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;
+                anyhow::Ok((entry, e.func(name).with_context(|| format!("{name} is not loaded"))?))
+            };
+            let found = HC_PREFILL_KERNELS.iter().map(|name| find(name)).collect::<Result<Vec<_>>>()?;
+            Ok(Self { plan, engine: e, kernels: found.try_into().ok().expect("one per name"), unpack: plan.unpack.then(|| find(HC_PREFILL_UNPACK_KERNEL)).transpose()? })
+        }
+
+        /// One mixer over a chunk's first `tokens` tokens.
+        ///
+        /// # Safety
+        ///
+        /// Every range must be live device memory of the engine's context until the launches have
+        /// finished, and packed weights must be what `crate::bf12` packs by thread.
+        pub unsafe fn mixer(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
+            check_mixer(self.plan, w, x, tokens)?;
+            unsafe {
+                self.unpack(w)?;
+                self.combine(x, tokens)?;
+                self.down(w, x, tokens)?;
+                self.up(w, x, tokens)
+            }
+        }
+
+        // The mixer's launches, for `verify` to time one by one. Each relies on `check_mixer`.
+
+        fn config(k: &KernelEntry, grid: [u32; 3]) -> LaunchConfig {
+            LaunchConfig { grid_dim: grid.into(), block_dim: (k.block, 1, 1), shared_mem_bytes: k.dyn_smem }
+        }
+
+        /// Rebuilds the down weights if they are packed.
+        pub(crate) unsafe fn unpack(&self, w: &MixerWeights) -> Result<()> {
+            let DownWeights::Packed { down, inject, weights } = &w.down else { return Ok(()) };
+            let (k, f) = self.unpack.context("the plan has no kernel that unpacks 12-bit down weights")?;
+            let (rows, i) = match inject {
+                Some(i) => (k.grid[0], [i.rows.ptr, i.table.ptr, i.escapes.ptr]),
+                None => (self.plan.lowrank, [0; 3]),
+            };
+            unsafe {
+                self.engine.stream().launch_builder(f).arg(&down.rows.ptr).arg(&down.table.ptr).arg(&down.escapes.ptr).arg(&i[0]).arg(&i[1]).arg(&i[2])
+                    .arg(&weights.ptr).launch(Self::config(k, [rows, 1, 1]))?
+            };
+            Ok(())
+        }
+
+        pub(crate) unsafe fn combine(&self, x: &MixerChunk, tokens: u32) -> Result<()> {
+            let (k, f) = self.kernels[0];
+            let (block, injection) = x.pending.map_or((0, 0), |p| (p.block.ptr, p.injection.ptr));
+            let count = tokens as i32;
+            unsafe {
+                self.engine.stream().launch_builder(f).arg(&x.state.ptr).arg(&block).arg(&injection).arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&count)
+                    .launch(Self::config(k, [k.grid[0].min(tokens), 1, 1]))?
+            };
+            Ok(())
+        }
+
+        pub(crate) unsafe fn down(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
+            let (k, f) = self.kernels[1];
+            let (down, inject) = match &w.down {
+                DownWeights::Bf16 { down, inject } => (down.ptr, inject.map_or(0, |i| i.ptr)),
+                DownWeights::Packed { inject, weights, .. } => {
+                    let rows = u64::from(self.plan.lowrank) * u64::from(self.plan.streams * self.plan.hidden) * 2;
+                    (weights.ptr, if inject.is_some() { weights.ptr + rows } else { 0 })
+                }
+            };
+            let injection = x.injection_out.map_or(0, |i| i.ptr);
+            let grid = [tokens.div_ceil(self.plan.down.tokens) * self.plan.streams, 1, 1];
+            let count = tokens as i32;
+            unsafe {
+                self.engine.stream().launch_builder(f).arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&w.norm.ptr).arg(&down).arg(&inject).arg(&x.partials.ptr)
+                    .arg(&x.activated.ptr).arg(&injection).arg(&count).launch(Self::config(k, grid))?
+            };
+            Ok(())
+        }
+
+        pub(crate) unsafe fn up(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
+            let (k, f) = self.kernels[2];
+            let grid = [self.plan.hidden / HC_PREFILL_UP_COLUMNS, tokens.div_ceil(self.plan.up.tokens), 1];
+            let count = tokens as i32;
+            unsafe {
+                self.engine.stream().launch_builder(f).arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&w.norm.ptr).arg(&w.up.ptr).arg(&x.activated.ptr)
+                    .arg(&x.out.ptr).arg(&count).launch(Self::config(k, grid))?
+            };
+            Ok(())
+        }
+    }
+}

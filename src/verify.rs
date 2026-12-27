@@ -22,6 +22,7 @@ pub const GDN_BUDGET_US: f64 = 35.0;
 pub use crate::reference::{bf2f, f2bf};
 use crate::reference::Rng;
 
+mod hc_prefill;
 mod input_prefill;
 mod moe_layer_prefill;
 mod moe_prefill;
@@ -5286,6 +5287,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.moe_prefill().context("grouped nvfp4 prefill")?;
     c.moe_layer_prefill().context("moe prefill layer")?;
     c.input_prefill().context("embedding and PLE prefill")?;
+    c.hc_prefill().context("HyperConnection mixer prefill")?;
     c.decode_step().context("decode step")?;
     c.prefill_attention().context("prefill attention")?;
     c.prefill_step().context("prefill step")?;

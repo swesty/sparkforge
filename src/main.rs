@@ -745,6 +745,13 @@ fn print_moe_prefill(p: &plan::Plan) {
         }
         println!("  ple_prefill_apply: {} blocks, {} per stream and position residue", i.apply_blocks, i.apply_blocks / (i.streams * i.dilation));
     }
+    if let Some(x) = &p.hc_prefill {
+        println!("\nHyperConnection mixers at prefill (combine and norm factors, down, up with the gated mean; chunks of up to {} tokens{}):", x.tokens,
+            if x.unpack { "; 12-bit down weights unpacked once per mixer" } else { "" });
+        for (name, t, n, k) in [("hc_prefill_down", &x.down, x.lowrank + x.streams, x.streams * x.hidden), ("hc_prefill_up", &x.up, x.streams * x.hidden, x.lowrank)] {
+            println!("  {name:<24} M={:<5} N={n:<6} K={k:<6} {} tokens a block, K {} stages {} smem {:>6} blocks/SM {}", x.tokens, t.tokens, t.k, t.stages, t.smem_bytes, t.blocks_per_sm);
+        }
+    }
     let Some(g) = &p.moe_prefill else { return };
     println!("\nGrouped W4A4 prefill of the routed experts (mma.sync kind::mxf4nvf4, chunks of up to {} tokens, {} blocks per SM, smem <= {} B):", g.tokens,
         plan::MOE_PREFILL_BLOCKS_PER_SM, plan::smem_for_blocks_per_sm(plan::MOE_PREFILL_BLOCKS_PER_SM, &p.target));
