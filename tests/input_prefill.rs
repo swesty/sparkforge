@@ -31,6 +31,8 @@ fn flash_nexts_input_stages_are_planned_from_its_shapes() {
     }
     // Nine rows of 10,240 BF16 values.
     assert_eq!((i.history(), i.ring_bytes()), (9, 184_320));
+    // A chunk shorter than the ring moves only the rows it filled, read once and written once.
+    assert_eq!([1, 8, 9, 10, 16_384].map(|t| i.commit_bytes(t)), [40_960, 327_680, 368_640, 368_640, 368_640]);
     // Whole runs for each of 4 streams x 3 residues, six blocks per SM.
     assert_eq!((i.apply_blocks, i.row_blocks), (288, 192));
     let mut small = GB10;

@@ -5,6 +5,7 @@ use super::moe_prefill::par_map;
 use super::{cfg, kernel, max_err_scaled, time_us_cold, to_f32, Ctx};
 use crate::codegen::INPUT_PREFILL_KERNELS;
 use crate::input_prefill::{EmbedChunk, InputPrefill, Pending, PleChunk, PleWeights, Span};
+use crate::plan::{GemmTile, InputPrefillPlan};
 use crate::ple::{conv_norm_apply, ngram_gather, ConvInputs};
 use crate::reference::bf2f;
 use anyhow::{ensure, Result};
@@ -37,7 +38,8 @@ struct Host {
     filter: Vec<u16>,
 }
 
-/// The same operands on the device. The outputs have one row more than the longest chunk.
+/// The same operands on the device. Every output has at least one guard row past what a call may write:
+/// a GEMM's to the end of its last tile, the ring's and its new rows' after their fixed length.
 struct Device {
     rows: CudaSlice<u8>,
     state: CudaSlice<u16>,
@@ -87,13 +89,16 @@ fn poison<T>(s: &Arc<CudaStream>, b: &mut CudaSlice<T>) -> Result<()> {
 }
 
 impl Device {
-    fn new(s: &Arc<CudaStream>, x: &Host, shape: &Shape, tokens: usize) -> Result<Self> {
-        let out = |width: usize| s.alloc_zeros::<u16>((tokens + 1) * width);
+    fn new(s: &Arc<CudaStream>, x: &Host, shape: &Shape, plan: &InputPrefillPlan) -> Result<Self> {
+        let tokens = plan.tokens as usize;
+        // Every part of a chunk writes these from their first row, so a tile's padded rows end at a multiple of BM.
+        let gemm = |t: &GemmTile, width: usize| s.alloc_zeros::<u16>((tokens + 1).next_multiple_of(t.bm as usize) * width);
+        let ring = || s.alloc_zeros::<u16>((shape.history() + 1) * shape.wide());
         Ok(Self {
             rows: s.alloc_zeros(tokens * (shape.emb / 2 + shape.emb / 16))?,
             state: s.memcpy_stod(&x.state)?, block: s.memcpy_stod(&x.block)?, down: s.memcpy_stod(&x.down)?,
-            embedding: out(shape.emb)?, key: out(shape.wide())?, value: out(shape.h)?,
-            ring: s.memcpy_stod(&x.ring)?, tail: s.alloc_zeros(x.ring.len())?, out: out(shape.wide())?,
+            embedding: s.alloc_zeros((tokens + 1) * shape.emb)?, key: gemm(&plan.key, shape.wide())?, value: gemm(&plan.value, shape.h)?,
+            ring: ring()?, tail: ring()?, out: s.alloc_zeros((tokens + 1) * shape.wide())?,
             global: s.memcpy_stod(&[x.global])?, key_w: s.memcpy_stod(&x.key_w)?, value_w: s.memcpy_stod(&x.value_w)?,
             norms: [s.memcpy_stod(&x.norms[0])?, s.memcpy_stod(&x.norms[1])?, s.memcpy_stod(&x.norms[2])?], filter: s.memcpy_stod(&x.filter)?,
         })
@@ -126,12 +131,32 @@ impl Device {
         Ok(s.memcpy_htod(&rows, &mut self.rows.slice_mut(0..rows.len()))?)
     }
 
-    /// The ring as it was, and poison in every other output.
+    /// The ring as it was, and poison after it and in every other output.
     fn reset(&mut self, s: &Arc<CudaStream>, x: &Host) -> Result<()> {
-        for b in [&mut self.embedding, &mut self.key, &mut self.value, &mut self.tail, &mut self.out] {
+        self.reset_scratch(s)?;
+        poison(s, &mut self.out)?;
+        poison(s, &mut self.ring)?;
+        Ok(s.memcpy_htod(&x.ring, &mut self.ring.slice_mut(0..x.ring.len()))?)
+    }
+
+    /// Poison in what each part of a chunk writes from the first row again.
+    fn reset_scratch(&mut self, s: &Arc<CudaStream>) -> Result<()> {
+        for b in [&mut self.embedding, &mut self.key, &mut self.value, &mut self.tail] {
             poison(s, b)?;
         }
-        Ok(s.memcpy_htod(&x.ring, &mut self.ring)?)
+        Ok(())
+    }
+
+    /// Whether the gather, the two GEMMs, the apply and the commit, in that order, wrote past what the
+    /// part just run may write: the `n` tokens from the chunk's token `at`, the first at `position`.
+    fn strays(&self, s: &Arc<CudaStream>, shape: &Shape, at: usize, position: usize, n: usize) -> Result<[bool; 5]> {
+        let wrote = |b: &CudaSlice<u16>, from: usize| -> Result<bool> { Ok(s.memcpy_dtov(&b.slice(from..))?.iter().any(|&v| v != POISON)) };
+        let (wide, ring) = (shape.wide(), shape.history());
+        // The apply may write the new rows' slots of the part's last tokens only.
+        let filled = |slot: usize| (n.saturating_sub(ring)..n).any(|t| (position + t) % ring == slot);
+        let tail = s.memcpy_dtov(&self.tail)?.chunks_exact(wide).enumerate().any(|(slot, row)| !filled(slot) && row.iter().any(|&v| v != POISON));
+        Ok([wrote(&self.embedding, n * shape.emb)?, wrote(&self.key, n * wide)?, wrote(&self.value, n * shape.h)?,
+            tail || wrote(&self.out, (at + n) * wide)?, wrote(&self.ring, ring * wide)?])
     }
 }
 
@@ -165,7 +190,7 @@ impl Ctx<'_> {
             key_w: rng.bf16_scaled(wide * emb, 0.05), value_w: rng.bf16_scaled(h * emb, 0.05),
             norms: [norm(rng), norm(rng), norm(rng)], filter: rng.bf16_scaled(wide * shape.taps, 0.5),
         };
-        let mut dev = Device::new(&s, &host, &shape, longest)?;
+        let mut dev = Device::new(&s, &host, &shape, plan)?;
 
         // Position 0 (no earlier tap) and one past a full ring; with and without a pending block.
         let later = ring + 5;
@@ -195,8 +220,8 @@ impl Ctx<'_> {
     }
 
     /// The embedding at each length, from position 0 and a later one: bitwise the table's rows in every
-    /// stream and the ids in the history, with nothing written past the chunk; a split chunk gives the
-    /// same.
+    /// stream and the ids in the history, with nothing written past them; and the same after each part of
+    /// a split chunk.
     fn embed_prefill(&mut self, run: &InputPrefill) -> Result<()> {
         let s = self.e.stream().clone();
         let plan = run.plan;
@@ -211,31 +236,32 @@ impl Ctx<'_> {
         let mut history = s.alloc_zeros::<i32>(later + longest + 1)?;
         let (mut bad, mut checked) = (vec![], vec![]);
         for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
-            for (start, cuts) in [0, later].into_iter().flat_map(|p| [(p, vec![tokens]), (p, vec![tokens / 3, tokens])]) {
+            let split = (tokens > 1).then(|| vec![(tokens / 3).max(1), tokens]); // both parts hold a token
+            for (start, cuts) in [0, later].into_iter().flat_map(|p| [Some(vec![tokens]), split.clone()].into_iter().flatten().map(move |c| (p, c))) {
                 poison(&s, &mut wide)?;
                 poison(&s, &mut history)?;
-                let mut at = 0;
-                for &end in cuts.iter().filter(|&&end| end > 0) {
+                let (mut at, mut good) = (0, true);
+                for &end in &cuts {
                     let part = |x: Span, skip: usize| Span { ptr: x.ptr + skip as u64, bytes: x.bytes - skip as u64 };
                     let x = EmbedChunk { table: span(&s, &dt), token_ids: part(span(&s, &di), at * 4), history: span(&s, &history), wide: part(span(&s, &wide), at * streams * h * 2) };
                     // SAFETY: the ranges are the live allocations above, and the ids are below `vocab`.
                     unsafe { run.embed(&x, (start + at) as u32, (end - at) as u32)? };
                     at = end;
+                    let (got, hist) = (s.memcpy_dtov(&wide)?, s.memcpy_dtov(&history)?);
+                    good &= got.chunks_exact(h).enumerate().all(|(i, row)| match i / streams {
+                        t if t < end => row == &table[ids[t] as usize * h..][..h],
+                        _ => row.iter().all(|&v| v == POISON),
+                    });
+                    good &= hist.iter().enumerate().all(|(i, &v)| v == if (start..start + end).contains(&i) { ids[i - start] } else { -1 });
                 }
-                let (got, hist) = (s.memcpy_dtov(&wide)?, s.memcpy_dtov(&history)?);
-                let rows = got.chunks_exact(h).enumerate().all(|(i, row)| match i / streams {
-                    t if t < tokens => row == &table[ids[t] as usize * h..][..h],
-                    _ => row.iter().all(|&v| v == POISON),
-                });
-                let recorded = hist.iter().enumerate().all(|(i, &v)| v == if (start..start + tokens).contains(&i) { ids[i - start] } else { -1 });
-                if !(rows && recorded) {
+                if !good {
                     bad.push(format!("{tokens} tok from {start} in {} parts", cuts.len()));
                 }
             }
             checked.push(tokens);
         }
         let err = if bad.is_empty() { 0.0 } else { f64::INFINITY };
-        self.push("embed_prefill", format!("{checked:?} tok, 2 starts, whole and split: {}", if bad.is_empty() { "bitwise".into() } else { format!("WRONG at {}", bad.join(", ")) }), err, None, 0.0);
+        self.push("embed_prefill", format!("{checked:?} tok, 2 starts, whole, and split if over 1 tok: {}", if bad.is_empty() { "bitwise".into() } else { format!("WRONG at {}", bad.join(", ")) }), err, None, 0.0);
         if self.o.bench {
             let x = EmbedChunk { table: span(&s, &dt), token_ids: span(&s, &di), history: span(&s, &history), wide: span(&s, &wide) };
             // SAFETY: as above.
@@ -255,13 +281,9 @@ impl Ctx<'_> {
         dev.upload_rows(&s, x, shape, 0, tokens)?;
         // SAFETY: the ranges are `dev`'s live allocations.
         unsafe { run.ple(&dev.weights(&s), &dev.chunk(&s, shape, 0, pending), start as u32, tokens as u32)? };
-        let read = |b: &CudaSlice<u16>, width: usize| -> Result<(Vec<u16>, bool)> {
-            let mut v = s.memcpy_dtov(b)?;
-            let clean = v[tokens * width..].iter().all(|&v| v == POISON);
-            v.truncate(tokens * width);
-            Ok((v, clean))
-        };
-        let ((e, e_ok), (k, k_ok), (v, v_ok), (o, o_ok)) = (read(&dev.embedding, emb)?, read(&dev.key, wide)?, read(&dev.value, h)?, read(&dev.out, wide)?);
+        let strays = dev.strays(&s, shape, 0, start, tokens)?;
+        let read = |b: &CudaSlice<u16>, width: usize| s.memcpy_dtov(&b.slice(0..tokens * width));
+        let (e, k, v, o) = (read(&dev.embedding, emb)?, read(&dev.key, wide)?, read(&dev.value, h)?, read(&dev.out, wide)?);
         let max = |errs: Vec<f64>| errs.into_iter().fold(0f64, f64::max);
 
         let gather = max(par_map(tokens, |t| {
@@ -303,21 +325,22 @@ impl Ctx<'_> {
             r
         };
         let apply = max(par_map(tokens, |t| max_err_scaled(&to_f32(&o[t * wide..][..wide]), &token(t, &ring_at(t)).0)));
-        let (got, want) = (s.memcpy_dtov(&dev.ring)?, ring_at(tokens));
+        let (got, want) = (s.memcpy_dtov(&dev.ring.slice(0..ring * wide))?, ring_at(tokens));
         let kept: f64 = if (0..ring).filter(|r| !(tokens.saturating_sub(ring)..tokens).any(|u| (start + u) % ring == *r))
             .all(|r| got[r * wide..][..wide] == x.ring[r * wide..][..wide]) { 0.0 } else { f64::INFINITY };
         let commit = max_err_scaled(&to_f32(&got), &want.iter().map(|&v| f64::from(bf2f(v))).collect::<Vec<_>>()).max(kept);
-        // The apply kernel may write the slots of the chunk's last tokens only.
-        let written = |r: usize| (tokens.saturating_sub(ring)..tokens).any(|u| (start + u) % ring == r);
-        let tail = s.memcpy_dtov(&dev.tail)?;
-        let o_ok = o_ok && (0..ring).filter(|&r| !written(r)).all(|r| tail[r * wide..][..wide].iter().all(|&v| v == POISON));
-        let past = |err: f64, clean: bool| if clean { err } else { f64::INFINITY };
-        Ok([past(gather, e_ok), past(key, k_ok), past(value, v_ok), past(apply, o_ok), commit])
+        let mut errs = [gather, key, value, apply, commit];
+        for (err, stray) in errs.iter_mut().zip(strays) {
+            if stray {
+                *err = f64::INFINITY;
+            }
+        }
+        Ok(errs)
     }
 
     /// A chunk in two parts gives the whole chunk's output and ring bitwise, at 100 tokens and at the
-    /// plan's; and at 100 tokens, or the plan's if fewer, the whole chunk agrees with the decode
-    /// kernels run token by token.
+    /// plan's, with nothing written past a part before the next one runs; and at 100 tokens, or the
+    /// plan's if fewer, the whole chunk agrees with the decode kernels run token by token.
     fn ple_split(&mut self, run: &InputPrefill, x: &Host, dev: &mut Device, shape: &Shape, start: usize) -> Result<f64> {
         let s = self.e.stream().clone();
         let wide = shape.wide();
@@ -331,22 +354,25 @@ impl Ctx<'_> {
         }
         for (tokens, mut cuts) in lengths {
             cuts.retain(|&c| c < tokens); // both parts hold a token
-            let mut call = |parts: &[usize]| -> Result<(Vec<u16>, Vec<u16>)> {
+            // The output, the ring, and whether a part wrote past its own rows.
+            let mut call = |parts: &[usize]| -> Result<(Vec<u16>, Vec<u16>, bool)> {
                 dev.reset(&s, x)?;
-                let mut at = 0;
+                let (mut at, mut stray) = (0, false);
                 for &end in parts {
+                    dev.reset_scratch(&s)?;
                     dev.upload_rows(&s, x, shape, at, end - at)?;
                     // SAFETY: the ranges are `dev`'s live allocations.
                     unsafe { run.ple(&dev.weights(&s), &dev.chunk(&s, shape, at, true), (start + at) as u32, (end - at) as u32)? };
+                    stray |= dev.strays(&s, shape, at, start + at, end - at)?.contains(&true);
                     at = end;
                 }
-                Ok((s.memcpy_dtov(&dev.out.slice(0..tokens * wide))?, s.memcpy_dtov(&dev.ring)?))
+                Ok((s.memcpy_dtov(&dev.out.slice(0..tokens * wide))?, s.memcpy_dtov(&dev.ring.slice(0..x.ring.len()))?, stray))
             };
             let whole = call(&[tokens])?;
-            let differ = cuts.iter().map(|&c| call(&[c, tokens])).collect::<Result<Vec<_>>>()?.iter().zip(&cuts).filter(|(r, _)| **r != whole).map(|(_, &c)| c).collect::<Vec<_>>();
+            let differ = cuts.iter().map(|&c| call(&[c, tokens])).collect::<Result<Vec<_>>>()?.iter().zip(&cuts).filter(|((out, ring, stray), _)| *stray || (out, ring) != (&whole.0, &whole.1)).map(|(_, &c)| c).collect::<Vec<_>>();
             let err = if differ.is_empty() { 0.0 } else { f64::INFINITY };
             if !cuts.is_empty() {
-                self.push_covering(ROW, covers, format!("{tokens} tok split at {cuts:?}: {}", if differ.is_empty() { "output and ring bitwise".into() } else { format!("DIFFERS at {differ:?}") }), err, None, 0.0);
+                self.push_covering(ROW, covers, format!("{tokens} tok split at {cuts:?}: {}", if differ.is_empty() { "output and ring bitwise".into() } else { format!("DIFFERS or writes past a part at {differ:?}") }), err, None, 0.0);
             }
             worst = worst.max(err);
             if tokens != short {
@@ -374,7 +400,7 @@ impl Ctx<'_> {
                 s.synchronize()?;
             }
             let f64s = |v: &[u16]| v.iter().map(|&v| f64::from(bf2f(v))).collect::<Vec<_>>();
-            let (out, ring) = (s.memcpy_dtov(&dev.out.slice(0..tokens * wide))?, s.memcpy_dtov(&dev.ring)?);
+            let (out, ring) = (s.memcpy_dtov(&dev.out.slice(0..tokens * wide))?, s.memcpy_dtov(&dev.ring.slice(0..x.ring.len()))?);
             let (eo, er) = (max_err_scaled(&to_f32(&whole.0), &f64s(&out)), max_err_scaled(&to_f32(&whole.1), &f64s(&ring)));
             self.push_covering(ROW, covers, format!("{tokens} tok against decode token by token: output {eo:.1e}, ring {er:.1e}"), eo.max(er), None, 0.0);
             worst = worst.max(eo).max(er);
@@ -404,7 +430,7 @@ impl Ctx<'_> {
         let gather_bytes = t * (emb / 2 + emb / 16 + emb * 2);
         let gemm_bytes = |n: usize| (t * emb + n * emb + t * n) * 2;
         let apply_bytes = (3 * t * wide + 2 * t * h) * 2;
-        let commit_bytes = 2 * run.plan.ring_bytes() as usize;
+        let commit_bytes = run.plan.commit_bytes(tokens) as usize;
         self.push("ple_prefill_gather", format!("{t} tok: bench, {gather}"), err, Some(gather.median), gather_bytes as f64);
         self.push("gemm_ple_key_proj", format!("{t} tok: bench, {:.1} TFLOP/s, {key}", tflops(wide, key.median)), err, Some(key.median), gemm_bytes(wide) as f64);
         self.push("gemm_ple_value_proj", format!("{t} tok: bench, {:.1} TFLOP/s, {value}", tflops(h, value.median)), err, Some(value.median), gemm_bytes(h) as f64);
