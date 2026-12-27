@@ -24,6 +24,7 @@ use crate::reference::Rng;
 
 mod moe_layer_prefill;
 mod moe_prefill;
+mod accept;
 mod mtp_input;
 mod ple_rows;
 mod verify_rows;
@@ -5276,6 +5277,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.token_kernels().context("embed_gather and argmax_advance")?;
     c.temperature_sampler().context("temperature sampler")?;
     c.verify_rows().context("verify pass header and per-row results")?;
+    c.accept().context("speculative round acceptance")?;
     c.gemvs().context("gemv")?;
     c.width_gemvs().context("gemv width variants")?;
     c.mtp_input().context("MTP input fusion")?;

@@ -2276,6 +2276,134 @@ sample_rows_partials(const bf16* logits, const double* temperature, const unsign
 }
 "#;
 
+/// Stop-token slots the accept kernels read (unused slots hold -1).
+pub const STOP_TOKEN_SLOTS: u32 = 8;
+/// Arguments of the accept kernels, in launch order: the drafts and the rows' results, then the
+/// round's device state. `accept_sampled` takes the rows' sampling partials and the sampler's
+/// temperature, seed and RNG offset in place of `argmax`.
+pub const ACCEPT_GREEDY_ARGS: [&str; 13] = ["drafts", "argmax", "stop_tokens", "token", "pos", "remaining", "finished", "history",
+    "accepted", "ring_slot", "ring", "counters", "rounds"];
+pub const ACCEPT_SAMPLED_ARGS: [&str; 16] = ["drafts", "partials", "temperature", "seed", "rng_offset", "stop_tokens", "token", "pos",
+    "remaining", "finished", "history", "accepted", "ring_slot", "ring", "counters", "rounds"];
+
+const ACCEPT: &str = r#"
+namespace accept_ns {
+constexpr int K = @K@, STOPS = @STOPS@, VOCAB = token_ns::VOCAB, ACCEPT_GROUP = (VOCAB + 3) / 4;
+
+// A round's end (design D4), on thread 0: of the e[0..count) tokens the round produced (the j
+// accepted drafts, then the row j token), emit those that fit the remaining budget, up to and
+// including the first stop token; write them after the committed position into the history, the
+// result ring slot *ring_slot ([count, tokens], K + 2 ints a slot) and the step header (position,
+// token), decrement the budget, set *finished when the budget is spent or a stop token was emitted,
+// record j for state_select, and count the accepted drafts by position and the round.
+__device__ void finish(const int* e, int count, int j, const int* stop_tokens, int* token, int* pos, int* remaining,
+                       int* finished, int* history, int* accepted, int* ring_slot, int* ring,
+                       unsigned long long* counters, unsigned long long* rounds) {
+  const int p = *pos, budget = *remaining;
+  int n = 0;
+  bool stop = false;
+  for (int i = 0; i < count && n < budget && !stop; ++i) {
+    const int t = e[i];
+    for (int s = 0; s < STOPS; ++s) stop |= stop_tokens[s] == t;
+    history[p + 1 + n] = t;
+    ring[*ring_slot * (K + 2) + 1 + n] = t;
+    ++n;
+  }
+  ring[*ring_slot * (K + 2)] = n;
+  *ring_slot += 1;
+  if (n > 0) { *pos = p + n; *token = e[n - 1]; }
+  *remaining = budget - n;
+  *finished = stop || budget - n <= 0;
+  *accepted = j;
+  for (int i = 0; i < j; ++i) counters[i] += 1;
+  *rounds += 1;
+}
+}
+
+// The greedy round's acceptance (design D4, temperature 0): j = the longest prefix of drafts equal
+// to their row's argmax, then the row j argmax; nothing once *finished is set.
+extern "C" __global__ void __launch_bounds__(32)
+accept_greedy(const int* __restrict__ drafts, const int* __restrict__ argmax, const int* __restrict__ stop_tokens, int* token,
+    int* pos, int* remaining, int* finished, int* history, int* accepted, int* ring_slot, int* ring,
+    unsigned long long* counters, unsigned long long* rounds) {
+  pdl_entry();
+  using namespace accept_ns;
+  if (threadIdx.x != 0 || *finished) return;
+  int e[K + 1], j = 0;
+  while (j < K && drafts[j] == argmax[j]) { e[j] = drafts[j]; ++j; }
+  e[j] = argmax[j];
+  finish(e, j + 1, j, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds);
+}
+
+// The sampled round's acceptance (design D4, temperature T > 0, greedy drafts): warp r reduces
+// row r's sample_rows_partials records; then row i < K keeps its draft d with probability p_i(d)
+// (exp(z_d/T - max) / sum over the finite logits, or 1 / count over the +inf logits when there are
+// any), tested with a 53-bit uniform from Philox group ACCEPT_GROUP (past every vocabulary group)
+// at step *rng_offset + i. The first rejected row emits its candidate without the draft; if every
+// draft is kept, row K's candidate over every token follows them. The offset then advances by
+// K + 1, the steps the round's rows used.
+extern "C" __global__ void __launch_bounds__(32 * (accept_ns::K + 1))
+accept_sampled(const int* __restrict__ drafts, const verify_rows_ns::RowPartial* __restrict__ partials, const double* temperature,
+    const unsigned long long* seed, unsigned long long* rng_offset, const int* __restrict__ stop_tokens, int* token, int* pos,
+    int* remaining, int* finished, int* history, int* accepted, int* ring_slot, int* ring,
+    unsigned long long* counters, unsigned long long* rounds) {
+  pdl_entry();
+  using namespace accept_ns;
+  using sampler_ns::Candidate;
+  __shared__ int done;
+  if (threadIdx.x == 0) done = *finished;
+  __syncthreads();
+  if (done) return;
+  const double temp = *temperature;
+  const int r = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  Candidate all = sampler_ns::empty(), other = sampler_ns::empty();
+  double m = verify_rows_ns::neg_inf(), s = 0.0;
+  int inf = 0;
+  for (int b = lane; b < sampler_ns::BLOCKS; b += 32) {
+    const verify_rows_ns::RowPartial q = partials[r * sampler_ns::BLOCKS + b];
+    all = sampler_ns::better(all, q.all, temp);
+    other = sampler_ns::better(other, q.other, temp);
+    const double nm = fmax(m, q.max);
+    s = (s == 0.0 ? 0.0 : s * exp(m - nm)) + (q.sum == 0.0 ? 0.0 : q.sum * exp(q.max - nm));
+    m = nm;
+    inf += q.inf;
+  }
+  all = sampler_ns::warp_best(all, temp);
+  other = sampler_ns::warp_best(other, temp);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const double om = __shfl_xor_sync(0xffffffffu, m, o), os = __shfl_xor_sync(0xffffffffu, s, o);
+    const double nm = fmax(m, om);
+    s = (s == 0.0 ? 0.0 : s * exp(m - nm)) + (os == 0.0 ? 0.0 : os * exp(om - nm));
+    m = nm;
+    inf += __shfl_xor_sync(0xffffffffu, inf, o);
+  }
+  __shared__ Candidate sh_all[K + 1], sh_other[K + 1];
+  __shared__ double sh_m[K + 1], sh_s[K + 1];
+  __shared__ int sh_inf[K + 1];
+  if (lane == 0) { sh_all[r] = all; sh_other[r] = other; sh_m[r] = m; sh_s[r] = s; sh_inf[r] = inf; }
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  const unsigned long long step = *rng_offset, key = *seed;
+  const auto id = [](Candidate c) { return c.id == VOCAB ? 0 : c.id; };
+  int e[K + 1], j = 0;
+  for (; j < K; ++j) {
+    const float zd = partials[j * sampler_ns::BLOCKS].draft;
+    double pd;
+    if (sh_inf[j] > 0) pd = zd == __int_as_float(0x7f800000) ? 1.0 / sh_inf[j] : 0.0;
+    // z/T as sample_rows_partials forms it, times the reciprocal.
+    else pd = isfinite(zd) && sh_s[j] > 0.0 ? exp((double)zd * (1.0 / temp) - sh_m[j]) / sh_s[j] : 0.0;
+    const uint4 bits = sampler_ns::philox(ACCEPT_GROUP, step + j, key);
+    const double u = ((double)(((unsigned long long)bits.x << 21) ^ (bits.y >> 11)) + 0.5) * 0x1p-53;
+    if (!(u < pd)) break;
+    e[j] = drafts[j];
+  }
+  e[j] = j < K ? id(sh_other[j]) : id(sh_all[K]);
+  *rng_offset = step + K + 1;
+  finish(e, j + 1, j, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds);
+}
+"#;
+
 /// The MTP layer's input kernels and standalone GEMVs (`MTP_STANDALONE_GEMVS`), each `generated`
 /// when its shape and format have a kernel and `planned` otherwise. Their width variants come from
 /// [`width_kernels`] over `MtpPlan::gemv_widths`.
@@ -2302,6 +2430,11 @@ fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
         status: "generated", args: ARGMAX_ROWS_ARGS.to_vec() });
     kernels.push(KernelEntry { entry: "sample_rows_partials".into(), file: "model.cu".into(), grid: [sampler_blocks, rows, 1], block: 256, dyn_smem: 0,
         status: "generated", args: SAMPLE_ROWS_PARTIALS_ARGS.to_vec() });
+    *src += &fill(ACCEPT, &[("K", mt.drafts.to_string()), ("STOPS", STOP_TOKEN_SLOTS.to_string())]);
+    kernels.push(KernelEntry { entry: "accept_greedy".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32, dyn_smem: 0,
+        status: "generated", args: ACCEPT_GREEDY_ARGS.to_vec() });
+    kernels.push(KernelEntry { entry: "accept_sampled".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 32 * rows, dyn_smem: 0,
+        status: "generated", args: ACCEPT_SAMPLED_ARGS.to_vec() });
     // The verify rows' PLE rows come from the resident table (design D5): an NVFP4 table, as
     // `ple_ngram_gather` reads, with its EOS, padding multiple and shard count in the config.
     if let Some(ple) = m.hybrid.as_ref().map(|h| &h.ple).filter(|p| p.heads() > 0 && p.head_dim().is_multiple_of(16) && p.conv_kernel > 1) {

@@ -19,7 +19,8 @@ fn entry<'a>(g: &'a Generated, name: &str) -> &'a KernelEntry {
 }
 
 /// The kernels besides the MTP layer's that only speculation runs.
-const SPECULATION_ONLY: [&str; 4] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials"];
+const SPECULATION_ONLY: [&str; 6] =
+    ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy", "accept_sampled"];
 
 fn source(g: &Generated) -> &str {
     &g.files[0].1
@@ -33,7 +34,7 @@ fn without_mtp_no_mtp_kernel_is_generated() {
     for name in SPECULATION_ONLY {
         assert!(g.kernels.iter().all(|k| k.entry != name), "{name} without --mtp");
     }
-    assert!(!source(&g).contains("ple_rows_ns") && !source(&g).contains("verify_rows_ns"));
+    assert!(!source(&g).contains("ple_rows_ns") && !source(&g).contains("verify_rows_ns") && !source(&g).contains("accept_ns"));
 }
 
 /// The device PLE hash (design D5) is generated with the config's PLE shape: 16 heads of 8 per
@@ -108,4 +109,21 @@ fn flash_next_generates_the_verify_row_kernels_at_k_plus_one_rows() {
     assert!(src.find("namespace sampler_ns").unwrap() < src.find("namespace verify_rows_ns").unwrap());
     let rows = codegen::generate(&build(&[], Some(2), Bf16Storage::Auto));
     assert_eq!(entry(&rows, "argmax_rows").grid, [3, 1, 1], "k + 1 rows at k = 2");
+}
+
+#[test]
+fn flash_next_generates_the_accept_kernels_for_k_drafts() {
+    use sparkforge::codegen::{ACCEPT_GREEDY_ARGS, ACCEPT_SAMPLED_ARGS, STOP_TOKEN_SLOTS};
+    let g = codegen::generate(&build(&[], Some(4), Bf16Storage::Auto));
+    let k = entry(&g, "accept_greedy");
+    assert_eq!((k.status, k.grid, k.block, k.args.as_slice()), ("generated", [1, 1, 1], 32, ACCEPT_GREEDY_ARGS.as_slice()));
+    let k = entry(&g, "accept_sampled");
+    assert_eq!((k.status, k.grid, k.block, k.args.as_slice()), ("generated", [1, 1, 1], 160, ACCEPT_SAMPLED_ARGS.as_slice()), "a warp per row");
+    let src = source(&g);
+    assert!(src.contains(&format!("constexpr int K = 4, STOPS = {STOP_TOKEN_SLOTS},")));
+    // The accept kernels read the verify rows' partial records.
+    assert!(src.find("namespace verify_rows_ns").unwrap() < src.find("namespace accept_ns").unwrap());
+    let two = codegen::generate(&build(&[], Some(2), Bf16Storage::Auto));
+    assert_eq!(entry(&two, "accept_sampled").block, 96, "k + 1 warps at k = 2");
+    assert!(source(&two).contains("constexpr int K = 2,"));
 }
