@@ -425,6 +425,74 @@ fn ple_reader_preserves_layout_and_rejects_modified_shards() {
     assert!(reader.gather(&table, &ck, &[0], &mut out).is_err());
 }
 
+/// A gather of more reads than the queue depth is split over the reader's threads: its bytes are the
+/// serial gather's at every depth and thread count, and an error on any thread fails it.
+#[test]
+fn a_threaded_ple_gather_matches_the_serial_bytes_and_reports_any_threads_error() {
+    use sparkforge::load_plan::PleReader;
+
+    let (spec, ck) = tiny();
+    let table = plan(&ck, &spec, PleMode::Disk).unwrap().ple_table;
+    // Out of order, repeated, and across every shard; 1,000 rows are 2,000 reads.
+    let rows: Vec<u64> = (0..1000u64).map(|i| (i * 37 + i / 7) % table.rows()).collect();
+    let require = |reader: &PleReader, threads: u32| {
+        if std::env::var_os("SPARKFORGE_TEST_REQUIRE_IO_URING").is_some() {
+            assert_eq!((reader.backend(), reader.threads()), ("io_uring", threads as usize), "{:?}", reader.fallback_reason());
+        }
+    };
+    for (depth, threads) in [(0, 4), (1, 3), (7, 16), (256, 1), (256, 2), (256, 12), (256, 16)] {
+        let mut reader = PleReader::with_threads(depth, threads).unwrap();
+        if depth != 0 {
+            require(&reader, threads);
+        }
+        // Around one batch, around one batch per thread, and past both.
+        for n in [0, 1, 3, 4, 127, 128, 129, 500, 1000] {
+            let mut expected = vec![0; n * table.bytes_per_row()];
+            table.gather(&ck, &rows[..n], &mut expected).unwrap();
+            let mut out = vec![0xff; expected.len()];
+            reader.gather(&table, &ck, &rows[..n], &mut out).unwrap();
+            assert!(out == expected, "{n} rows at depth {depth} with {threads} threads");
+        }
+        let mut out = vec![0; rows.len() * table.bytes_per_row()];
+        assert!(reader.gather(&table, &ck, &rows, &mut out[1..]).is_err(), "a short output");
+        let mut bad = rows.clone();
+        bad[999] = table.rows();
+        assert!(reader.gather(&table, &ck, &bad, &mut out).is_err(), "a row past the table");
+    }
+    // The threads a gather runs on, two reads a row: one batch stays on one thread, two batches take
+    // two, and a 16,384-token chunk of 16 rows a token takes every ring.
+    let reader = PleReader::with_threads(256, 12).unwrap();
+    require(&reader, 12);
+    for (rows, threads) in [(0, 1), (16, 1), (128, 1), (129, 2), (256, 2), (262_144, 12)] {
+        assert_eq!(reader.threads_for(&table, rows), threads.min(reader.threads()), "{rows} rows");
+    }
+    assert_eq!(PleReader::with_threads(0, 12).unwrap().threads_for(&table, 262_144), 1);
+    assert!(PleReader::with_threads(256, 0).is_err());
+    assert!(PleReader::with_threads(256, PleReader::MAX_THREADS + 1).is_err());
+    assert_eq!(PleReader::workspace_bytes(0, 12), 0);
+    assert_eq!(PleReader::workspace_bytes(256, 12), 12 * PleReader::WORKSPACE_BYTES);
+
+    // Only the last row reads the last shard, whose scales now name a tensor too short for it: the
+    // very last read, on the last thread, is the only invalid one.
+    let mut short = plan(&ck, &spec, PleMode::Disk).unwrap().ple_table;
+    let smallest = ck.tensors.values().min_by_key(|t| t.len()).unwrap().name.clone();
+    *short.shards.last_mut().unwrap().last_mut().unwrap() = smallest;
+    let mut rows: Vec<u64> = (0..1000u64).map(|i| i % table.rows_per_shard as u64).collect();
+    let mut out = vec![0; rows.len() * table.bytes_per_row()];
+    let mut reader = PleReader::with_threads(256, 4).unwrap();
+    require(&reader, 4);
+    reader.gather(&short, &ck, &rows, &mut out).unwrap();
+    rows[999] = table.rows() - 1;
+    let err = format!("{:#}", reader.gather(&short, &ck, &rows, &mut out).unwrap_err());
+    assert!(err.contains("outside tensor"), "{err}");
+    // The reader is still usable: the failed batch was never submitted.
+    reader.gather(&table, &ck, &rows, &mut out).unwrap();
+
+    // A file changed after it was opened fails the gather, as on one thread.
+    let shard = &ck.shards[ck.tensors[&table.shards[0][0]].shard];
+    std::fs::OpenOptions::new().write(true).open(&shard.path).unwrap().set_len(shard.len - 1).unwrap();
+    assert!(reader.gather(&table, &ck, &rows, &mut out).is_err());
+}
 
 #[test]
 fn decode_program_resolves_ple_from_the_checkpoint_module() {
