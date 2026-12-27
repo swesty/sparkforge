@@ -951,6 +951,10 @@ bytes, beside the 12-bit M = 1 kernel's GB/s from the same session.
 - **WHEN** a token's f64 logits are 0.75 and 1 with bounds of 0.25 - 2^-55 and 0, and the device selects expert 0
 - **THEN** the selection fails as unreachable, though 0.75 + (0.25 - 2^-55) rounds to 1 in f64; with a bound of exactly 0.25 it passes
 
+#### Scenario: An expert whose bound holds no f32 value
+- **WHEN** a token's f64 logits are 0, 1 and -4 - 2^-22 with bounds of 2, 0.25 and 0, and the device selects expert 0 where the f64 routing selects expert 1
+- **THEN** the check fails naming expert 2, because no f32 logit lies within its bound, though expert 2 is far from the cutoff
+
 ### Requirement: The device route table is checked bitwise against the host table
 
 `verify --moe-routes` SHALL build the device route table for each present layer's replayed routes at 4,096 and 16,384 tokens, and for the router's own ids. It SHALL compare every field bitwise with the host table built from the same ids and weights. A mismatch fails the row, naming the layer, the field and the first differing index.
@@ -1179,7 +1183,7 @@ SHALL use the M = 1 kernel's escape-free time, and with no escape-free time that
 
 ### Requirement: The MoE prefill bench times the routes the table check read
 
-The bench SHALL time the routes the table check read, from that one read, and SHALL NOT read the route files again. Only a route file that does not exist SHALL count as an absent layer; a path that is not a regular file, or any other failure to look one up, SHALL fail the check, naming the file. A bench that times no layer SHALL fail rather than print sums.
+The bench SHALL time the routes the table check read, never reading the files again. A route path whose lookup finds anything but a regular file SHALL fail before any open. A regular file SHALL be opened without blocking, one at a time, and read only if the handle is a regular file with the looked-up device and inode. Only a path that does not exist SHALL be an absent layer; any other failure SHALL fail naming the file. A bench that times no layer SHALL fail rather than print sums.
 
 #### Scenario: Route files replaced after the table check
 - **WHEN** a route file is replaced with other valid routes after the replayed tables are checked
@@ -1190,8 +1194,16 @@ The bench SHALL time the routes the table check read, from that one read, and SH
 - **THEN** the check fails naming that file, instead of running on the readable layer alone
 
 #### Scenario: Route path that is not a regular file
-- **WHEN** one layer's route path is a named pipe or a directory, while another layer's file is readable
-- **THEN** the check fails naming that path
+- **WHEN** one layer's route path, followed through any symlink, is a named pipe, a device or a directory, while another layer's file is readable
+- **THEN** the check fails naming that path as not a regular file, without opening it
+
+#### Scenario: Route path replaced after its lookup
+- **WHEN** a route path found to be a regular file is replaced, before it is opened, by a named pipe with no writer or by a regular file with a different device or inode
+- **THEN** the open returns without blocking and the check fails naming the path, reading nothing from the replacement
+
+#### Scenario: Low descriptor limit
+- **WHEN** all 48 layers' route files are present and the process has only a few file descriptors free
+- **THEN** the read succeeds, holding one route file open at a time
 
 ### Requirement: Input prefill kernels are checked against f64
 
