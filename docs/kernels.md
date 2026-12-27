@@ -38,7 +38,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 17.29 ms a layer for 16,384 tokens (`gate_up` 135 TFLOP/s, 27% of peak; `down` 63, 13%), from 21.29 in the same session | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759, SHA-1323 (two blocks per SM) | the 3.3–3.8× gap to the floor (every layer, 17.1–18.1 ms at 16K): `gate_up`'s loads and `down`'s prologue (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
 | MoE layer at prefill (router GEMM, top-k, device route table, shared expert on an exact BF16 copy, grouped routed experts), Flash Next | 1,099 ms per 16K prefill over 48 layers' real routes: routed 855, shared 185, router and top-k 52, route table 7 | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777; routed experts SHA-1323 | a Flash Next `prefill_chunk` to call it; the shared expert on SHA-776's MXFP8 GEMMs |
 | MXFP8 GEMM (`mma.sync m16n8k32` with hardware block scales, TMA loads) and `quant_mx8_rows`, Flash Next's six dense MXFP8 linears | at 16,384 tokens 163–179 TFLOP/s (65–72% of the 249 peak), `shared_down` 112 (45%, DRAM caps it at 59%); at 4,096 153–172 (61–69%) and 116 (47%) | FlashInfer 0.7.7 at 4,096: b12x 158 on the GDN input projection, cuDNN 127–176 on the rest | SHA-776 | a Flash Next `prefill_chunk` to call it; the MoE layer's shared expert still runs on its BF16 copy; cuDNN is 4–13% faster on three shapes at 4,096 |
-| HyperConnection mixer at prefill (combine and norm factor, down, up), Flash Next | 16,384 tokens: 8.38 ms a mixer, 0.805 s over 96 | memory floor 5.80 ms a mixer, 0.56 s; vLLM 0.73–1.0 s | SHA-1360 | a one-pass down would save about 0.15 s but moves a BF16 rounding |
+| HyperConnection mixer at prefill (combine and norm factor, down, up), Flash Next | 16,384 tokens: 8.4–8.9 ms a mixer, 0.80–0.85 s over 96 | memory floor 5.80 ms a mixer, 0.56 s; vLLM 0.73–1.0 s | SHA-1360 | a one-pass down would save about 0.15 s but moves a BF16 rounding |
 | GDN chunked prefill | not built | – | – | SHA-778 |
 
 ### Loader, reference and harness
@@ -302,7 +302,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   factor per stream; `down` and `up` rebuild the normalized values from those, so the normalized streams are never written.
   A `down` block owns 128 tokens of one stream, and the last of a tile's four blocks adds their partial sums in stream
   order. With 12-bit down weights, `unpack` first rebuilds one mixer's BF16 weights in a buffer all mixers share.
-  `hc_prefill::HcPrefill` checks every buffer before launching. 16,384 tokens: 8.38 ms a mixer, 0.805 s over 96 mixers
+  `hc_prefill::HcPrefill` checks every buffer before launching. 16,384 tokens: 8.4–8.9 ms a mixer, 0.80–0.85 s over 96
   (`knowledge/playbooks/hyperconnection.md`). Not yet called by a Flash Next prefill.
 
 Not built yet: W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).

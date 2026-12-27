@@ -185,11 +185,14 @@ predict a change's step gain, which still comes from paired 4K runs.
 
 ## Prefill: one mixer over a 16,384-token chunk
 
-**One mixer takes 8.38 ms, so 96 mixers take 0.805 s, against 0.73 to 1.0 s for the same work in vLLM on a GB10** (measured:
-probes:runs/2026-12-27-SHA-1360-hc-prefill-16k-checkpoint; vLLM from lab:REPORT.md §13.8, a range because its down projection shares a trace row with the MTP
+**One mixer takes 8.4 to 8.9 ms, so 96 mixers take 0.80 to 0.85 s, against 0.73 to 1.0 s for the same work in vLLM on a
+GB10** (measured; vLLM from lab:REPORT.md §13.8, a range because its down projection shares a trace row with the MTP
 projections). `verify --bench`, cold L2, beside the idle vLLM lane; the 96-mixer figure is one mixer's time times 96, not a
-trace of a prefill. The columns differ by 0.31 ms here, but by 0.02 ms (8.57 and 8.59) in an earlier run the same
-day whose output was not saved, so only the 28 µs unpack is a known cost of the 12-bit weights.
+trace of a prefill.
+
+The table is one session, probes:runs/2026-12-27-SHA-1360-hc-prefill-16k-checkpoint and `-bf12`. The same kernels gave 8.88 ms
+with BF16 weights and 8.74 with 12-bit ones in a later session (the `-final` runs), so the order of the columns is noise: only
+the 28 µs unpack is a known cost of the 12-bit weights.
 
 | kernel | BF16 down weights | 12-bit down weights |
 |---|---:|---:|
@@ -199,14 +202,12 @@ day whose output was not saved, so only the 28 µs unpack is a known cost of the
 | `hc_prefill_up` | 2.18 ms | 2.22 ms |
 | one mixer | 8.38 ms | 8.69 ms |
 
-The 12-bit column is probes:runs/2026-12-27-SHA-1360-hc-prefill-16k-bf12.
-
 - **Floor.** This three-pass design moves about 93 KB a token, 5.80 ms a mixer and 0.56 s over 96 at 262.6 GB/s
   (arithmetic). SHA-1360's 0.31 s floor assumed `up` finds the streams in L2; it does not.
 - **The kernels wait for DRAM.** In the prototype, skipping the matrix products saves nothing, and serving the streams from
   L2 takes `down` from 5.18 to 3.08 ms and `up` from 2.47 to 1.72 ms (measured, one-pass variant:
   probes:SHA-1360-hc-prefill/round2-2.txt). One chunk's streams are 336 MB, 14 times L2.
-- **What is left.** The gap to the floor is about 2.6 ms a mixer (0.25 s over 96). Removing the third pass needs the norm factor applied after
+- **What is left.** The gap to the floor is 2.6 to 3.1 ms a mixer (0.25 to 0.30 s over 96). Removing the third pass needs the norm factor applied after
   the BF16 rounding, which decode does not do.
 
 Designs tried, all prototypes in probes:SHA-1360-hc-prefill/ (whole mixer, median of 7 cold launches):
