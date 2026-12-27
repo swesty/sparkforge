@@ -1,0 +1,504 @@
+//! The HyperConnection mixers over a prompt chunk (OpenSpec change `add-hc-prefill`,
+//! gpu-verification): every kernel against f64, each from the device's output of the kernel before
+//! it; a split chunk against a whole one; and both against the one-token decode kernels.
+use super::moe_prefill::par_map;
+use super::{cfg, gemm_row, kernel, max_err_scaled, time_us_cold, to_f32, Ctx};
+use crate::bf12::{self, Layout};
+use crate::codegen::{HC_PREFILL_KERNELS, HC_PREFILL_UNPACK_KERNEL};
+use crate::hc::{bf16_round, bf2f, f2bf};
+use crate::hc_prefill::{DownWeights, HcPrefill, MixerChunk, MixerWeights, PackedRows, Pending};
+use crate::input_prefill::Span;
+use anyhow::{ensure, Result};
+use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DeviceRepr, PushKernelArg};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Prompt lengths around the kernels' 128-token tile; the plan's own length is checked too.
+const LENGTHS: [usize; 5] = [1, 100, 127, 128, 129];
+/// Both halves of every output word before a call: a NaN, so a value the call skips fails its check.
+const POISON: u16 = 0xffff;
+const ROW: &str = "hc prefill mixer";
+/// Tokens the decode kernels run one by one.
+const DECODED: usize = 100;
+
+fn span<T: DeviceRepr>(s: &CudaStream, b: &CudaSlice<T>) -> Span {
+    Span { ptr: b.device_ptr(s).0, bytes: (b.len() * size_of::<T>()) as u64 }
+}
+
+/// `x` from byte `skip` on.
+fn from(x: Span, skip: usize) -> Span {
+    Span { ptr: x.ptr + skip as u64, bytes: x.bytes - skip as u64 }
+}
+
+/// Which of the model's mixers a chunk goes through.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// No pending block output.
+    First,
+    Combining,
+    /// No injection matrix.
+    Final,
+}
+
+#[derive(Clone, Copy)]
+struct Shape {
+    h: usize,
+    s: usize,
+    l: usize,
+    /// Elements of a row of partial sums.
+    np: usize,
+}
+
+impl Shape {
+    fn wide(&self) -> usize {
+        self.h * self.s
+    }
+}
+
+/// Random operands for the longest chunk, on the host.
+struct Host {
+    state: Vec<u16>,
+    block: Vec<u16>,
+    injection: Vec<u16>,
+    norm: Vec<f32>,
+    w_down: Vec<u16>,
+    w_inject: Vec<u16>,
+    w_up: Vec<u16>,
+}
+
+/// A matrix in 12 bits on the device.
+struct Packed {
+    rows: CudaSlice<u8>,
+    table: CudaSlice<u32>,
+    escapes: CudaSlice<u32>,
+}
+
+impl Packed {
+    fn new(s: &Arc<CudaStream>, w: &[u16], n: usize) -> Result<Self> {
+        let p = bf12::pack_in(Layout::ByThread, "mixer prefill weights", w, n, w.len() / n)?;
+        Ok(Self { rows: s.memcpy_stod(&p.rows)?, table: s.memcpy_stod(&p.table)?, escapes: s.memcpy_stod(&p.escapes)? })
+    }
+
+    fn rows(&self, s: &CudaStream) -> PackedRows {
+        PackedRows { rows: span(s, &self.rows), table: span(s, &self.table), escapes: span(s, &self.escapes) }
+    }
+}
+
+/// The operands on the device, and the outputs, each one row longer than the longest chunk's.
+struct Device {
+    state: CudaSlice<u16>,
+    block: CudaSlice<u16>,
+    injection: CudaSlice<u16>,
+    norm: CudaSlice<f32>,
+    w_down: CudaSlice<u16>,
+    w_inject: CudaSlice<u16>,
+    w_up: CudaSlice<u16>,
+    /// The down and injection matrices in 12 bits, and the rows rebuilt from them.
+    packed: Option<([Packed; 2], CudaSlice<u16>)>,
+    state_out: CudaSlice<u16>,
+    factors: CudaSlice<f32>,
+    partials: CudaSlice<f32>,
+    activated: CudaSlice<u16>,
+    injection_out: CudaSlice<u16>,
+    out: CudaSlice<u16>,
+}
+
+/// Fills a buffer with [`POISON`].
+fn poison<T>(s: &Arc<CudaStream>, b: &mut CudaSlice<T>) -> Result<()> {
+    let bytes = b.len() * size_of::<T>();
+    // SAFETY: fills exactly the allocation's bytes, on the stream that owns it.
+    unsafe { cudarc::driver::result::memset_d8_async(b.device_ptr(s).0, 0xff, bytes, s.cu_stream())? };
+    Ok(())
+}
+
+/// What a call left in the outputs.
+struct Outputs {
+    state: Vec<u16>,
+    factors: Vec<f32>,
+    partials: Vec<f32>,
+    activated: Vec<u16>,
+    injection: Vec<u16>,
+    out: Vec<u16>,
+}
+
+impl Device {
+    fn new(s: &Arc<CudaStream>, x: &Host, shape: &Shape, plan: &crate::plan::HcPrefillPlan) -> Result<Self> {
+        let rows = plan.tokens as usize + 1;
+        let packed = if plan.unpack {
+            Some(([Packed::new(s, &x.w_down, shape.l)?, Packed::new(s, &x.w_inject, shape.s)?], s.alloc_zeros((shape.l + shape.s + 1) * shape.wide())?))
+        } else {
+            None
+        };
+        Ok(Self {
+            state: s.memcpy_stod(&x.state)?, block: s.memcpy_stod(&x.block)?, injection: s.memcpy_stod(&x.injection)?, norm: s.memcpy_stod(&x.norm)?,
+            w_down: s.memcpy_stod(&x.w_down)?, w_inject: s.memcpy_stod(&x.w_inject)?, w_up: s.memcpy_stod(&x.w_up)?, packed,
+            state_out: s.alloc_zeros(rows * shape.wide())?, factors: s.alloc_zeros(rows * shape.s)?,
+            partials: s.alloc_zeros(plan.partial_bytes(plan.tokens) as usize / 4 + shape.np)?,
+            activated: s.alloc_zeros(rows * shape.l)?, injection_out: s.alloc_zeros(rows * shape.s)?, out: s.alloc_zeros(rows * shape.h)?,
+        })
+    }
+
+    fn weights(&self, s: &CudaStream, kind: Kind) -> MixerWeights {
+        let inject = kind != Kind::Final;
+        let down = match &self.packed {
+            Some(([down, i], weights)) => DownWeights::Packed { down: down.rows(s), inject: inject.then(|| i.rows(s)), weights: span(s, weights) },
+            None => DownWeights::Bf16 { down: span(s, &self.w_down), inject: inject.then(|| span(s, &self.w_inject)) },
+        };
+        MixerWeights { norm: span(s, &self.norm), down, up: span(s, &self.w_up) }
+    }
+
+    /// The buffers of the part of a chunk that starts at its token `at`.
+    fn chunk(&self, s: &CudaStream, shape: &Shape, at: usize, kind: Kind) -> MixerChunk {
+        let row = |b: &CudaSlice<u16>, width: usize| from(span(s, b), at * width * 2);
+        MixerChunk {
+            state: row(&self.state, shape.wide()),
+            pending: (kind != Kind::First).then(|| Pending { block: row(&self.block, shape.h), injection: row(&self.injection, shape.s) }),
+            state_out: row(&self.state_out, shape.wide()), factors: from(span(s, &self.factors), at * shape.s * 4), partials: span(s, &self.partials),
+            activated: row(&self.activated, shape.l), injection_out: (kind != Kind::Final).then(|| row(&self.injection_out, shape.s)), out: row(&self.out, shape.h),
+        }
+    }
+
+    fn reset(&mut self, s: &Arc<CudaStream>) -> Result<()> {
+        for b in [&mut self.state_out, &mut self.activated, &mut self.injection_out, &mut self.out] {
+            poison(s, b)?;
+        }
+        poison(s, &mut self.factors)?;
+        poison(s, &mut self.partials)?;
+        self.packed.as_mut().map_or(Ok(()), |(_, weights)| poison(s, weights))
+    }
+
+    /// The outputs in full, and for the unpack, combine, down and up kernels whether everything outside
+    /// what a call over the tokens `..end` may write still holds the poison.
+    fn read(&self, s: &Arc<CudaStream>, plan: &crate::plan::HcPrefillPlan, shape: &Shape, end: usize, longest_call: usize, kind: Kind) -> Result<(Outputs, [bool; 4])> {
+        let o = Outputs { state: s.memcpy_dtov(&self.state_out)?, factors: s.memcpy_dtov(&self.factors)?, partials: s.memcpy_dtov(&self.partials)?,
+            activated: s.memcpy_dtov(&self.activated)?, injection: s.memcpy_dtov(&self.injection_out)?, out: s.memcpy_dtov(&self.out)? };
+        let clean = |v: &[u16], from: usize| v[from..].iter().all(|&x| x == POISON);
+        let clean32 = |v: &[f32], from: usize| v[from..].iter().all(|x| x.to_bits() == u32::MAX);
+        let unpacked = match &self.packed {
+            Some((_, weights)) => clean(&s.memcpy_dtov(weights)?, (shape.l + if kind == Kind::Final { 0 } else { shape.s }) * shape.wide()),
+            None => true,
+        };
+        let sums = plan.partial_bytes(longest_call as u32) as usize / 4;
+        let guards = [
+            unpacked,
+            clean(&o.state, end * shape.wide()) && clean32(&o.factors, end * shape.s),
+            clean(&o.activated, end * shape.l) && clean(&o.injection, if kind == Kind::Final { 0 } else { end * shape.s }) && clean32(&o.partials, sums),
+            clean(&o.out, end * shape.h),
+        ];
+        Ok((o, guards))
+    }
+}
+
+/// Infinite if a guard failed.
+fn past(err: f64, clean: bool) -> f64 {
+    if clean { err } else { f64::INFINITY }
+}
+
+fn worst(errs: Vec<f64>) -> f64 {
+    errs.into_iter().fold(0f64, f64::max)
+}
+
+fn f64s(v: &[u16]) -> Vec<f64> {
+    v.iter().map(|&v| bf2f(v)).collect()
+}
+
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+impl Ctx<'_> {
+    pub(super) fn hc_prefill(&mut self) -> Result<()> {
+        let (p, g, e) = (self.p, self.g, self.e);
+        let Some(plan) = p.hc_prefill.as_ref() else { return Ok(()) };
+        // A kernel missing from the manifest or the module gets no row, which `verify` fails.
+        if HC_PREFILL_KERNELS.iter().chain(plan.unpack.then_some(&HC_PREFILL_UNPACK_KERNEL)).any(|k| kernel(g, e, k).is_none()) {
+            return Ok(());
+        }
+        let run = HcPrefill::new(p, g, e)?;
+        let s = e.stream().clone();
+        let shape = Shape { h: plan.hidden as usize, s: plan.streams as usize, l: plan.lowrank as usize, np: plan.partial_width() as usize };
+        let (longest, wide) = (plan.tokens as usize, shape.wide());
+        if plan.unpack {
+            self.hc_unpack(&run, &shape)?;
+        }
+        // Magnitudes like `hc::Operands::random`'s, so every stage's output stays near 1.
+        let rng = &mut self.rng;
+        let mut host = Host {
+            state: rng.bf16_scaled(longest * wide, 1.0), block: rng.bf16_scaled(longest * shape.h, 1.0), injection: rng.bf16_scaled(longest * shape.s, 2.0),
+            norm: (0..wide).map(|_| rng.unif() * 0.2).collect(),
+            w_down: rng.bf16_scaled(shape.l * wide, 0.02), w_inject: rng.bf16_scaled(shape.s * wide, 0.02), w_up: rng.bf16_scaled(wide * shape.l, 0.06),
+        };
+        // A state that passes through keeps its zeros' signs.
+        (host.state[0], host.state[1]) = (0x8000, 0x0000);
+        let mut dev = Device::new(&s, &host, &shape, plan)?;
+
+        let mut all = 0f64;
+        for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
+            let mut errs = [0f64; 4];
+            for kind in [Kind::First, Kind::Combining, Kind::Final] {
+                for (a, b) in errs.iter_mut().zip(self.mixer_against_f64(&run, &host, &mut dev, &shape, tokens, kind)?) {
+                    *a = a.max(b);
+                }
+            }
+            let case = |what: &str| format!("{tokens} tok, first, combining and final mixer: {what}");
+            if plan.unpack {
+                self.push(HC_PREFILL_UNPACK_KERNEL, case("every weight bitwise"), errs[0], None, 0.0);
+            }
+            self.push("hc_prefill_combine", case("every value and factor"), errs[1], None, 0.0);
+            self.push("hc_prefill_down", case("sampled rows and columns"), errs[2], None, 0.0);
+            self.push("hc_prefill_up", case("sampled rows and columns"), errs[3], None, 0.0);
+            all = errs.iter().fold(all, |a, &b| a.max(b));
+        }
+        all = all.max(self.mixer_split(&run, &host, &mut dev, &shape)?);
+        if self.o.bench {
+            self.mixer_bench(&run, &dev, &shape, all)?;
+        }
+        Ok(())
+    }
+
+    /// The unpack kernel on matrices planted with escapes at every stream's first and last column and
+    /// a row at the escape limit: bitwise the originals, with and without an injection matrix.
+    fn hc_unpack(&mut self, run: &HcPrefill, shape: &Shape) -> Result<()> {
+        let s = self.e.stream().clone();
+        let wide = shape.wide();
+        let mut planted = |n: usize| {
+            let mut w = self.rng.bf16_scaled(n * wide, 0.02);
+            bf12::plant_stream_escapes(&mut w, n, wide, shape.s);
+            w
+        };
+        let (down, inject) = (planted(shape.l), planted(shape.s));
+        let (pd, pi) = (Packed::new(&s, &down, shape.l)?, Packed::new(&s, &inject, shape.s)?);
+        let mut weights = s.alloc_zeros::<u16>((shape.l + shape.s + 1) * wide)?;
+        let none = Span { ptr: 0, bytes: 0 };
+        let mut wrong = 0;
+        for with in [true, false] {
+            poison(&s, &mut weights)?;
+            let w = MixerWeights { norm: none, up: none, down: DownWeights::Packed { down: pd.rows(&s), inject: with.then(|| pi.rows(&s)), weights: span(&s, &weights) } };
+            // SAFETY: the ranges are the live allocations above, sized for this plan's matrices.
+            unsafe { run.unpack(&w)? };
+            let got = s.memcpy_dtov(&weights)?;
+            let want = down.iter().chain(with.then_some(&inject).into_iter().flatten()).copied().chain(std::iter::repeat(POISON));
+            wrong += got.iter().zip(want).filter(|&(&a, b)| a != b).count();
+        }
+        let case = format!("{} and {} rows of {wide} with planted escapes, and without the injection rows: {}", shape.l, shape.s,
+            if wrong == 0 { "bitwise".into() } else { format!("{wrong} weights DIFFER") });
+        self.push(HC_PREFILL_UNPACK_KERNEL, case, if wrong == 0 { 0.0 } else { f64::INFINITY }, None, 0.0);
+        Ok(())
+    }
+
+    /// The errors of the unpack, combine, down and up kernels over one chunk. A value written outside
+    /// the chunk's rows makes its kernel's error infinite.
+    fn mixer_against_f64(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape, tokens: usize, kind: Kind) -> Result<[f64; 4]> {
+        let s = self.e.stream().clone();
+        let (h, sn, l, wide, eps) = (shape.h, shape.s, shape.l, shape.wide(), self.p.model.rms_eps);
+        dev.reset(&s)?;
+        // SAFETY: the ranges are `dev`'s live allocations.
+        unsafe { run.mixer(&dev.weights(&s, kind), &dev.chunk(&s, shape, 0, kind), tokens as u32)? };
+        let (o, clean) = dev.read(&s, run.plan, shape, tokens, tokens, kind)?;
+        let row = |v: &[u16], t: usize, width: usize| v[t * width..][..width].to_vec();
+
+        let unpack = match &dev.packed {
+            Some((_, weights)) => {
+                let got = s.memcpy_dtov(weights)?;
+                let same = got[..l * wide] == x.w_down && (kind == Kind::Final || got[l * wide..][..sn * wide] == x.w_inject);
+                if same { 0.0 } else { f64::INFINITY }
+            }
+            None => 0.0,
+        };
+
+        let combine = worst(par_map(tokens, |t| {
+            let got = &o.state[t * wide..][..wide];
+            let state = &x.state[t * wide..][..wide];
+            let state_err = if kind == Kind::First {
+                if got == state { 0.0 } else { f64::INFINITY }
+            } else {
+                let want: Vec<f64> = (0..wide).map(|i| {
+                    let g = 2.0 * sigmoid(bf2f(x.injection[t * sn + i / h]) / sn as f64);
+                    bf16_round(bf2f(state[i]) + g * bf2f(x.block[t * h + i % h]))
+                }).collect();
+                max_err_scaled(&to_f32(got), &want)
+            };
+            let factors: Vec<f64> = got.chunks_exact(h).map(|c| 1.0 / (c.iter().map(|&v| bf2f(v).powi(2)).sum::<f64>() / h as f64 + eps).sqrt()).collect();
+            state_err.max(max_err_scaled(&o.factors[t * sn..][..sn], &factors))
+        }));
+
+        // Token t's normalized streams, from the device's combined state and factors.
+        let normalized = |t: usize| -> Vec<u16> {
+            (0..wide).map(|i| {
+                let u = bf2f(o.state[t * wide + i]) * f64::from(o.factors[t * sn + i / h]);
+                f2bf(u + u * f64::from(x.norm[i]))
+            }).collect()
+        };
+        let activate = |y: f64| { let v = bf16_round(y) / sn as f64; v * sigmoid(v) };
+        let mut rows = vec![0, 1, 127, 128, tokens / 2, tokens.saturating_sub(2), tokens - 1];
+        rows.retain(|&r| r < tokens);
+        rows.sort();
+        rows.dedup();
+        let mut down = 0f64;
+        let mut up = 0f64;
+        for &t in &rows {
+            let n = normalized(t);
+            let want: Vec<f64> = gemm_row(&n, &x.w_down, l).into_iter().map(activate).collect();
+            down = down.max(max_err_scaled(&to_f32(&row(&o.activated, t, l)), &want));
+            if kind != Kind::Final {
+                down = down.max(max_err_scaled(&to_f32(&row(&o.injection, t, sn)), &gemm_row(&n, &x.w_inject, sn)));
+            }
+            let logits = gemm_row(&row(&o.activated, t, l), &x.w_up, wide);
+            let want: Vec<f64> = (0..h).map(|c| (0..sn).map(|q| sigmoid(bf16_round(logits[q * h + c])) * bf2f(n[q * h + c])).sum::<f64>() / sn as f64).collect();
+            up = up.max(max_err_scaled(&to_f32(&row(&o.out, t, h)), &want));
+        }
+        // Sixteen columns of each output for every token, the first and the last among them.
+        let columns = |n: usize| (0..16).map(move |i| i * (n - 1) / 15);
+        let dot = |a: &[u16], b: &[u16]| a.iter().zip(b).map(|(&a, &b)| bf2f(a) * bf2f(b)).sum::<f64>();
+        let every = par_map(tokens, |t| {
+            let n = normalized(t);
+            let (act, inj) = (&o.activated[t * l..][..l], &o.injection[t * sn..][..sn]);
+            let got: Vec<u16> = columns(l).map(|c| act[c]).collect();
+            let want: Vec<f64> = columns(l).map(|c| activate(dot(&n, &x.w_down[c * wide..][..wide]))).collect();
+            let err = max_err_scaled(&to_f32(&got), &want);
+            if kind == Kind::Final {
+                return err;
+            }
+            let want: Vec<f64> = (0..sn).map(|c| dot(&n, &x.w_inject[c * wide..][..wide])).collect();
+            err.max(max_err_scaled(&to_f32(inj), &want))
+        });
+        down = down.max(worst(every));
+        let every = par_map(tokens, |t| {
+            let (n, act) = (normalized(t), &o.activated[t * l..][..l]);
+            let got: Vec<u16> = columns(h).map(|c| o.out[t * h + c]).collect();
+            let want: Vec<f64> = columns(h).map(|c| (0..sn).map(|q| {
+                let r = q * h + c;
+                sigmoid(bf16_round(dot(act, &x.w_up[r * l..][..l]))) * bf2f(n[r])
+            }).sum::<f64>() / sn as f64).collect();
+            max_err_scaled(&to_f32(&got), &want)
+        });
+        up = up.max(worst(every));
+        Ok([past(unpack, clean[0]), past(combine, clean[1]), past(down, clean[2]), past(up, clean[3])])
+    }
+
+    /// A chunk in two parts, and a second whole run, give the first whole run's outputs bitwise, at 100
+    /// tokens and at the plan's; and at 100 tokens, or the plan's if fewer, the chunk agrees with the
+    /// decode kernels run token by token.
+    fn mixer_split(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape) -> Result<f64> {
+        let s = self.e.stream().clone();
+        let covers: Vec<&str> = HC_PREFILL_KERNELS.into_iter().chain(run.plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).collect();
+        let longest = run.plan.tokens as usize;
+        let short = longest.min(DECODED);
+        let mut lengths = vec![(short, vec![1, 37, 99])];
+        if longest > short {
+            lengths.push((longest, vec![longest / 2 + 1]));
+        }
+        let mut all = 0f64;
+        for (tokens, mut cuts) in lengths {
+            cuts.retain(|&c| c < tokens); // both parts hold a token
+            // The outputs of the parts, or None if one wrote outside its rows.
+            let mut call = |parts: &[Range<usize>]| -> Result<Option<Outputs>> {
+                dev.reset(&s)?;
+                let (mut last, mut most) = (None, 0);
+                for part in parts {
+                    // SAFETY: the ranges are `dev`'s live allocations.
+                    unsafe { run.mixer(&dev.weights(&s, Kind::Combining), &dev.chunk(&s, shape, part.start, Kind::Combining), part.len() as u32)? };
+                    most = most.max(part.len());
+                    let (o, clean) = dev.read(&s, run.plan, shape, part.end, most, Kind::Combining)?;
+                    if clean.contains(&false) {
+                        return Ok(None);
+                    }
+                    last = Some(o);
+                }
+                Ok(last)
+            };
+            let same = |a: &Outputs, b: &Outputs| a.state == b.state && a.activated == b.activated && a.injection == b.injection && a.out == b.out;
+            let whole = call(&[0..tokens])?;
+            let mut differ = vec![];
+            for (name, parts) in [("a second run".to_string(), vec![0..tokens])].into_iter().chain(cuts.iter().map(|&c| (format!("the split at {c}"), vec![0..c, c..tokens]))) {
+                let again = call(&parts)?;
+                if !matches!((&whole, &again), (Some(a), Some(b)) if same(a, b)) {
+                    differ.push(name);
+                }
+            }
+            let err = if differ.is_empty() { 0.0 } else { f64::INFINITY };
+            self.push_covering(ROW, &covers, format!("{tokens} tok run twice and split at {cuts:?}: {}",
+                if differ.is_empty() { "every output bitwise".into() } else { format!("{} DIFFERS or writes past its rows", differ.join(", ")) }), err, None, 0.0);
+            all = all.max(err);
+            let (true, Some(whole)) = (tokens == short, whole) else { continue };
+            let [Some(down), Some(up)] = ["gemv_hc_down_inject", "gemv_hc_up"].map(|k| kernel(self.g, self.e, k)) else { continue };
+            dev.reset(&s)?;
+            let mut y = s.alloc_zeros::<u16>(tokens * (shape.l + shape.s).next_multiple_of(8))?;
+            let normed = s.alloc_zeros::<u16>(shape.wide())?;
+            let stride = y.len() / tokens;
+            poison(&s, &mut y)?;
+            for t in 0..tokens {
+                let c = dev.chunk(&s, shape, t, Kind::Combining);
+                let w = dev.weights(&s, Kind::Combining);
+                let pending = c.pending.expect("a combining mixer");
+                let (row, normed) = (from(span(&s, &y), t * stride * 2), span(&s, &normed));
+                let down_weights: Vec<u64> = match &w.down {
+                    DownWeights::Bf16 { down, inject } => vec![down.ptr, inject.expect("not the final mixer").ptr],
+                    DownWeights::Packed { down, inject, .. } => [*down, inject.expect("not the final mixer")].iter().flat_map(|p| [p.rows.ptr, p.table.ptr, p.escapes.ptr]).collect(),
+                };
+                // SAFETY: one token's launches over live allocations.
+                unsafe {
+                    let mut b = s.launch_builder(down.1);
+                    for p in &down_weights {
+                        b.arg(p);
+                    }
+                    b.arg(&c.state.ptr).arg(&pending.block.ptr).arg(&pending.injection.ptr).arg(&w.norm.ptr).arg(&c.state_out.ptr).arg(&normed.ptr).arg(&row.ptr)
+                        .launch(cfg(down.0.grid, down.0.block, down.0.dyn_smem))?;
+                    s.launch_builder(up.1).arg(&w.up.ptr).arg(&row.ptr).arg(&normed.ptr).arg(&c.out.ptr).launch(cfg(up.0.grid, up.0.block, up.0.dyn_smem))?;
+                }
+                s.synchronize()?;
+            }
+            let (state, out, y) = (s.memcpy_dtov(&dev.state_out)?, s.memcpy_dtov(&dev.out)?, s.memcpy_dtov(&y)?);
+            let injection: Vec<u16> = (0..tokens).flat_map(|t| y[t * stride + shape.l..][..shape.s].to_vec()).collect();
+            let compare = |a: &[u16], b: &[u16], width: usize| {
+                let n = tokens * width;
+                (max_err_scaled(&to_f32(&a[..n]), &f64s(&b[..n])), a[..n].iter().zip(&b[..n]).filter(|(a, b)| a != b).count())
+            };
+            let (es, ds) = compare(&whole.state, &state, shape.wide());
+            let (ei, di) = compare(&whole.injection, &injection, shape.s);
+            let (eo, dout) = compare(&whole.out, &out, shape.h);
+            let err = es.max(ei).max(eo);
+            self.push_covering(ROW, &covers, format!("{tokens} tok against decode token by token: state {es:.1e} ({ds} values differ), injection {ei:.1e} ({di}), output {eo:.1e} ({dout})"), err, None, 0.0);
+            all = all.max(err);
+        }
+        ensure!(x.state.len() == longest * shape.wide(), "the operands are for the plan's tokens");
+        Ok(all)
+    }
+
+    /// Cold-L2 medians of each kernel and of the whole combining mixer at the plan's tokens, every row
+    /// with the checks' error.
+    fn mixer_bench(&mut self, run: &HcPrefill, dev: &Device, shape: &Shape, err: f64) -> Result<()> {
+        let s = self.e.stream().clone();
+        let tokens = run.plan.tokens;
+        let (t, h, wide) = (tokens as usize, shape.h, shape.wide());
+        let (w, c) = (dev.weights(&s, Kind::Combining), dev.chunk(&s, shape, 0, Kind::Combining));
+        crate::hc_prefill::check_mixer(run.plan, &w, &c, tokens)?;
+        let ev = self.ev()?;
+        let tflops = |n: usize, k: usize, us: f64| 2.0 * (t * n * k) as f64 / us / 1e6;
+        // SAFETY: the ranges are `dev`'s live allocations, checked above.
+        let mixer = time_us_cold(&s, ev, || unsafe { run.mixer(&w, &c, tokens) })?;
+        let combine = time_us_cold(&s, ev, || unsafe { run.combine(&c, tokens) })?;
+        let down = time_us_cold(&s, ev, || unsafe { run.down(&w, &c, tokens) })?;
+        let up = time_us_cold(&s, ev, || unsafe { run.up(&w, &c, tokens) })?;
+        let (n, matrix) = (shape.l + shape.s, |rows: usize| rows * wide * 2);
+        let mut bytes = 0;
+        if dev.packed.is_some() {
+            let unpack = time_us_cold(&s, ev, || unsafe { run.unpack(&w) })?;
+            let read = (bf12::rows_bytes(shape.l, wide) + bf12::rows_bytes(shape.s, wide)) as usize;
+            self.push(HC_PREFILL_UNPACK_KERNEL, format!("one mixer's {n} rows: bench, {unpack}"), err, Some(unpack.median), (read + matrix(n)) as f64);
+            bytes += read;
+        }
+        // DRAM traffic: the streams, the block output and the weights. The low-rank rows and the factors
+        // are under 11 MB, and the partial sums are read back from L2.
+        let rows = [matrix(t) * 2 + t * h * 2, matrix(t) + matrix(n), matrix(t) + matrix(shape.l) + t * h * 2];
+        self.push("hc_prefill_combine", format!("{t} tok: bench, {combine}"), err, Some(combine.median), rows[0] as f64);
+        self.push("hc_prefill_down", format!("{t} tok: bench, {:.1} TFLOP/s, {down}", tflops(n, wide, down.median)), err, Some(down.median), rows[1] as f64);
+        self.push("hc_prefill_up", format!("{t} tok: bench, {:.1} TFLOP/s, {up}", tflops(shape.l, wide, up.median)), err, Some(up.median), rows[2] as f64);
+        bytes += rows.iter().sum::<usize>();
+        let mixers = self.p.model.hybrid.as_ref().expect("a mixer prefill plan has a hybrid model").hc_mixers() - 1;
+        let covers: Vec<&str> = HC_PREFILL_KERNELS.into_iter().chain(run.plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).collect();
+        self.push_covering(ROW, &covers, format!("{t} tok: bench, one mixer {:.2} ms, {mixers} mixers {:.3} s, {mixer}", mixer.median / 1e3, mixer.median * f64::from(mixers) / 1e6),
+            err, Some(mixer.median), bytes as f64);
+        Ok(())
+    }
+}

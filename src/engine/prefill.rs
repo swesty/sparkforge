@@ -2,7 +2,9 @@
 //!
 //! A chunk runs the decode stages in decode order, each over all of the chunk's tokens. A value that
 //! one stage hands to another holds one decode buffer per token, token-major, so the last token's
-//! row is exactly what the one-token final mixer and head read.
+//! row is exactly what the one-token final mixer and head read. The mixers' `down` value is the one
+//! exception: all tokens' activated low-rank rows come first, then all tokens' injections
+//! ([`ChunkPlan::injection`]).
 use super::{
     arena::{Arena, Lifetime},
     binding::{BoundDecode, Buffer},
@@ -28,6 +30,8 @@ pub fn chunks(prompt: usize, chunk: usize) -> Result<Vec<Range<usize>>> {
 #[derive(Debug)]
 pub struct ChunkPlan {
     tokens: u32,
+    /// Bytes of the low-rank rows before the injections of a mixer's `down` value.
+    lowrank_bytes: u64,
     values: Arena,
     moe_scratch: u64,
     shared_copies: u64,
@@ -92,8 +96,20 @@ impl ChunkPlan {
                 lifetimes.insert(Buffer::Output(item.stage, "tail"), Lifetime { bytes: input.ring_bytes(), first: at, last: at });
             }
         }
+        if let Some(mixer) = &plan.hc_prefill {
+            let mut scratch = vec![("factors", u64::from(tokens) * u64::from(mixer.streams) * 4), ("partials", mixer.partial_bytes(tokens))];
+            if mixer.unpack {
+                scratch.push(("weights", mixer.down_weight_bytes()));
+            }
+            for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::MixAttention { .. } | Stage::MixMoe { .. })) {
+                let at = order[&item.stage];
+                lifetimes.extend(scratch.iter().map(|&(name, bytes)| (Buffer::Output(item.stage, name), Lifetime { bytes, first: at, last: at })));
+            }
+        }
+        let hybrid = plan.model.hybrid.as_ref().context("a prompt chunk needs a hybrid model")?;
         Ok(Self {
             tokens,
+            lowrank_bytes: u64::from(tokens) * u64::from(hybrid.hc.lowrank) * 2,
             values: Arena::overlay(&lifetimes)?,
             moe_scratch: moe_prefill::scratch_bytes(layer, grouped, Combine::Atomic),
             shared_copies: crate::shared_bf16::copy_bytes(moe_layers, u64::from(layer.hidden), u64::from(layer.shared_inter)),
@@ -107,9 +123,17 @@ impl ChunkPlan {
     }
 
     /// The values that stages hand to each other and those inside the PLE stage, `tokens` rows each,
-    /// and the PLE stage's `tail`. Two values share bytes only when no stage needs both.
+    /// the PLE stage's `tail`, and each mixer's `factors`, `partials` and, with 12-bit down weights,
+    /// `weights`. Two values share bytes only when no stage needs both.
     pub fn values(&self) -> &Arena {
         &self.values
+    }
+
+    /// The injections that the mixer `stage` writes for the next one: `[tokens][streams]` at the end of
+    /// its `down` value.
+    pub fn injection(&self, stage: Stage) -> Result<Range<u64>> {
+        let down = self.values.range(Buffer::Output(stage, "down"))?;
+        Ok(down.start + self.lowrank_bytes..down.end)
     }
 
     /// Bytes of the MoE layer's scratch, one set for all layers.
@@ -149,14 +173,15 @@ impl ChunkPlan {
 }
 
 /// The name of `stage`'s kind if no kernel runs it over a chunk. The MoE layer has one
-/// (`moe_prefill::layer`), and the embedding and PLE do when the plan has them
-/// (`input_prefill::InputPrefill`); the final mixer and the head run on the last position with their decode
+/// (`moe_prefill::layer`), and the embedding and PLE (`input_prefill::InputPrefill`) and the mixers
+/// (`hc_prefill::HcPrefill`) do when the plan has them; the final mixer and the head run on the last position with their decode
 /// kernels.
 fn missing_kernel(plan: &Plan, stage: Stage) -> Option<&'static str> {
     match stage {
         Stage::Embed | Stage::Ple { .. } if plan.input_prefill.is_some() => None,
         Stage::Embed => Some("embedding"),
         Stage::Ple { .. } => Some("PLE"),
+        Stage::MixAttention { .. } | Stage::MixMoe { .. } if plan.hc_prefill.is_some() => None,
         Stage::MixAttention { .. } | Stage::MixMoe { .. } => Some("HyperConnection mixer"),
         Stage::Gdn { .. } => Some("GDN"),
         Stage::Qsa { .. } => Some("QSA"),

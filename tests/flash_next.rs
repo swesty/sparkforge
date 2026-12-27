@@ -180,6 +180,12 @@ fn with_input_prefill(mut kernels: Vec<&'static str>) -> Vec<&'static str> {
     kernels
 }
 
+/// `kernels` followed by the mixers' prefill kernels, which come last of all.
+fn with_hc_prefill(mut kernels: Vec<&'static str>) -> Vec<&'static str> {
+    kernels.extend(codegen::HC_PREFILL_KERNELS);
+    kernels
+}
+
 /// `kernels` followed by the MXFP8 prefill GEMMs (SHA-776) of `linears` and their quantizer, which
 /// come after the decode kernels and before the grouped NVFP4 prefill ones.
 fn with_mx8_gemms(mut kernels: Vec<&'static str>, linears: &[&'static str]) -> Vec<&'static str> {
@@ -214,10 +220,10 @@ fn flash_next_generates_its_nvfp4_and_mxfp8_gemvs() {
     let g = codegen::generate(&p);
     // One manifest entry per op class, except that `router` and `moe_route_topk` are `moe_router`,
     // `moe_mixed_gate_up` and `moe_mixed_down`, the QSA indexer op is two kernels, three entries implement sampling,
-    // the MXFP8 prefill GEMMs and their quantizer add seven, the grouped NVFP4 prefill adds five, and the MoE layer and the input stages at prefill their own.
-    let layer = codegen::MOE_LAYER_PREFILL_KERNELS.len() + codegen::INPUT_PREFILL_KERNELS.len();
+    // the MXFP8 prefill GEMMs and their quantizer add seven, the grouped NVFP4 prefill adds five, and the MoE layer, the input stages and the mixers at prefill their own.
+    let layer = codegen::MOE_LAYER_PREFILL_KERNELS.len() + codegen::INPUT_PREFILL_KERNELS.len() + codegen::HC_PREFILL_KERNELS.len();
     assert_eq!(g.kernels.len(), p.ops.len() + 10 + 7 + layer);
-    assert_eq!(generated(&g), (with_input_prefill(with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true), &MX8_GEMMS))), 33 + 7 + layer));
+    assert_eq!(generated(&g), (with_hc_prefill(with_input_prefill(with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true), &MX8_GEMMS)))), 33 + 7 + layer));
     let router = g.kernels.iter().find(|k| k.entry == "moe_router").unwrap();
     assert_eq!((router.grid, router.block, router.dyn_smem), ([64, 1, 1], 256, 5120));
     // F9: 10 splits x 10 slots x 10 (gate, up) tile pairs = 125 routed CTAs, then 641 shared warps
@@ -430,12 +436,12 @@ fn mxfp8_routed_experts_stay_planned_and_an_all_bf16_hybrid_generates_mixers_and
     let want: Vec<&str> = FLASH_NEXT_KERNELS.iter().copied().filter(|e| !e.starts_with("gemv_expert") && !MOE_LAYER_KERNELS.contains(e)).collect();
     assert!(p.moe_layer.is_none());
     let g = codegen::generate(&p);
-    assert_eq!(generated(&g), (with_input_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&want), true, true), &MX8_GEMMS)), 24 + 7 + codegen::INPUT_PREFILL_KERNELS.len()));
+    assert_eq!(generated(&g), (with_hc_prefill(with_input_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&want), true, true), &MX8_GEMMS))), 24 + 7 + codegen::INPUT_PREFILL_KERNELS.len() + codegen::HC_PREFILL_KERNELS.len()));
     // The router is generated but no layer composes, so the top-k op stays in the manifest as planned.
     assert!(g.kernels.iter().any(|k| k.entry == "moe_route_topk" && k.status == "planned"), "moe_route_topk is listed as planned");
     assert!(p.gemv.iter().filter(|g| g.linear.starts_with("expert_")).all(|g| !g.mxfp8 && g.fp4.is_none()));
     let p = plan_of(&spec_of(&nothing_generated()).unwrap());
-    assert_eq!(generated(&codegen::generate(&p)), (with_decode_runtime(HC_KERNELS.to_vec(), false, false), 10));
+    assert_eq!(generated(&codegen::generate(&p)), (with_hc_prefill(with_decode_runtime(HC_KERNELS.to_vec(), false, false)), 10 + codegen::HC_PREFILL_KERNELS.len()));
     let note = p.notes.iter().find(|n| n.contains("planned, not generated")).unwrap();
     assert!(note.contains("the HyperConnection kernels gemv_hc_down_inject, gemv_hc_down_final, gemv_hc_up are generated"), "{note}");
 }
@@ -670,10 +676,10 @@ fn a_qwen4_exp_variant_without_linear_attention_generates_no_gdn_gemvs() {
     let g = codegen::generate(&p);
     // No GDN projections; the 36 former GDN layers' attention projections have no map entry (BF16,
     // the most common format, keeps the plain name), so the 12 MXFP8 ones carry a format suffix.
-    assert_eq!(generated(&g), (with_input_prefill(with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
+    assert_eq!(generated(&g), (with_hc_prefill(with_input_prefill(with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&["gemv_hc_down_inject", "gemv_hc_down_final", "gemv_hc_up", "gemv_qsa_in_proj_mxfp8", "gemv_qsa_o_proj_mxfp8",
         "moe_router", "gemv_expert_gate_up", "gemv_expert_down", "gemv_shared_gate_up", "gemv_shared_down", "moe_mixed_gate_up", "moe_mixed_down"]), true, true),
-        &["gemm_qsa_in_proj_mxfp8", "gemm_qsa_o_proj_mxfp8", "gemm_shared_gate_up", "gemm_shared_down"]))),
-        30 + 5 + codegen::MOE_LAYER_PREFILL_KERNELS.len() + codegen::INPUT_PREFILL_KERNELS.len()));
+        &["gemm_qsa_in_proj_mxfp8", "gemm_qsa_o_proj_mxfp8", "gemm_shared_gate_up", "gemm_shared_down"])))),
+        30 + 5 + codegen::MOE_LAYER_PREFILL_KERNELS.len() + codegen::INPUT_PREFILL_KERNELS.len() + codegen::HC_PREFILL_KERNELS.len()));
     let mut v = raw();
     v["text_config"].as_object_mut().unwrap().remove("layer_types");
     assert!(format!("{:#}", spec_of(&v).unwrap_err()).contains("missing layer_types"));
@@ -769,7 +775,7 @@ fn the_top_level_model_type_identifies_qwen4_exp() {
     v["text_config"].as_object_mut().unwrap().remove("model_type");
     let p = plan_of(&spec_of(&v).unwrap());
     assert!(p.model.hybrid.is_some());
-    assert_eq!(generated(&codegen::generate(&p)).0, with_input_prefill(with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true), &MX8_GEMMS))));
+    assert_eq!(generated(&codegen::generate(&p)).0, with_hc_prefill(with_input_prefill(with_grouped_prefill(with_mx8_gemms(with_decode_runtime(with_indexer(&FLASH_NEXT_KERNELS), true, true), &MX8_GEMMS)))));
 }
 
 #[test]
@@ -1498,8 +1504,10 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
     assert_eq!(bytes(Buffer::Output(attention, "mixed")), narrow);
     assert_eq!(bytes(Buffer::Output(gdn, "block")), narrow);
     assert_eq!(bytes(Buffer::Output(attention, "down")), down);
-    // The injection a mixer reads starts after the 320 low-rank values of its row.
-    assert_eq!(range(Buffer::View(attention, "down", 640)).start, range(Buffer::Output(attention, "down")).start + 640);
+    // Every token's injection comes after every token's 320 low-rank values.
+    let injection = chunk.injection(attention).unwrap();
+    assert_eq!((injection.start, injection.end), (range(Buffer::Output(attention, "down")).start + 16_384 * 640, range(Buffer::Output(attention, "down")).end));
+    assert!(chunk.injection(gdn).is_err());
     // Values used inside one stage belong to that stage's kernel.
     assert!(chunk.values().range(Buffer::Output(gdn, "projection")).is_err());
     assert!(chunk.values().range(Buffer::Output(Stage::MixFinal, "mixed")).is_err());
@@ -1532,6 +1540,19 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
     }
     // A mixer holds the state, block and injection it reads and the three it writes.
     assert_eq!(peak, 2 * (wide + narrow + down));
+    // Its own scratch: a factor per stream, and 328 f32 partial sums per stream of each token.
+    let mixer = Stage::MixMoe { layer: 7 };
+    let own = [("factors", 16_384 * 4 * 4), ("partials", 16_384 * 4 * 328 * 4)];
+    for (name, size) in own {
+        assert_eq!(bytes(Buffer::Output(mixer, name)), size, "{name}");
+    }
+    assert!(chunk.values().range(Buffer::Output(mixer, "weights")).is_err(), "BF16 down weights are read in place");
+    assert!(chunk.values().range(Buffer::Output(Stage::MixFinal, "partials")).is_err());
+    let during: Vec<_> = [Buffer::Output(attention, "wide"), Buffer::Output(attention, "down"), Buffer::Output(gdn, "block")].into_iter()
+        .chain(["wide", "down", "mixed", "factors", "partials"].map(|name| Buffer::Output(Stage::MixMoe { layer: 0 }, name))).map(range).collect();
+    for (i, a) in during.iter().enumerate() {
+        assert!(during[i + 1..].iter().all(|b| a.end <= b.start || b.end <= a.start), "{during:?}");
+    }
     // The PLE stage needs more: its four inputs and its output, the decoded rows, keys and values, and
     // the nine rows that replace its history ring.
     let ple = Stage::Ple { layer: 1 };
@@ -1573,14 +1594,14 @@ fn a_chunk_plan_names_the_missing_kernels_and_the_state_they_owe_decode() {
     let missing: Vec<(&str, Vec<&str>)> = chunk.missing().iter().map(|(&kind, state)| (kind, state.iter().copied().collect())).collect();
     assert_eq!(missing, [
         ("GDN", vec!["gdn_conv", "gdn_state"]),
-        ("HyperConnection mixer", vec![]),
         ("QSA", vec!["qsa_compressed_keys", "qsa_k", "qsa_raw_ring", "qsa_v"]),
     ]);
-    // Without their plan, the input stages are missing too, with the state they owe.
+    // Without their plans, the input stages and the mixers are missing too, with the state they owe.
     let mut bare = plan.clone();
-    bare.input_prefill = None;
+    (bare.input_prefill, bare.hc_prefill) = (None, None);
     let (g, program) = (codegen::generate(&bare), DecodeProgram::build(&bare, 1).unwrap());
     let without = ChunkPlan::new(&program, &program.bind(&g).unwrap(), 2048).unwrap();
+    assert!(without.missing()["HyperConnection mixer"].is_empty());
     assert_eq!((&without.missing()["PLE"], &without.missing()["embedding"]), (&["ple_conv"].into(), &["token_history"].into()));
     let program = DecodeProgram::build(&plan, 1).unwrap();
     // Every per-layer state that decode keeps, but the one PLE's chunk kernels write, has a stage that owes it.
@@ -1592,7 +1613,7 @@ fn a_chunk_plan_names_the_missing_kernels_and_the_state_they_owe_decode() {
         }
     }
     let error = chunk.require_complete().unwrap_err().to_string();
-    assert!(error.contains("GDN (writes gdn_conv, gdn_state); HyperConnection mixer; QSA (writes "), "{error}");
+    assert!(error.contains("GDN (writes gdn_conv, gdn_state); QSA (writes "), "{error}");
 
     let mut incomplete = generated.clone();
     incomplete.kernels.retain(|k| k.entry != "gdn_recurrence");
