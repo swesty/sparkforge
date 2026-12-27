@@ -18,6 +18,9 @@ fn entry<'a>(g: &'a Generated, name: &str) -> &'a KernelEntry {
     g.kernels.iter().find(|k| k.entry == name).unwrap_or_else(|| panic!("{name} is not in the manifest"))
 }
 
+/// The kernels besides the MTP layer's that only speculation runs.
+const SPECULATION_ONLY: [&str; 4] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials"];
+
 fn source(g: &Generated) -> &str {
     &g.files[0].1
 }
@@ -27,7 +30,10 @@ fn without_mtp_no_mtp_kernel_is_generated() {
     let g = codegen::generate(&build(&[5], None, Bf16Storage::Auto));
     assert!(g.kernels.iter().all(|k| !k.entry.contains("mtp")), "an MTP kernel without --mtp");
     assert!(!source(&g).contains("mtp_in_ns"));
-    assert!(g.kernels.iter().all(|k| k.entry != "ple_ngram_rows") && !source(&g).contains("ple_rows_ns"), "the device PLE hash without --mtp");
+    for name in SPECULATION_ONLY {
+        assert!(g.kernels.iter().all(|k| k.entry != name), "{name} without --mtp");
+    }
+    assert!(!source(&g).contains("ple_rows_ns") && !source(&g).contains("verify_rows_ns"));
 }
 
 /// The device PLE hash (design D5) is generated with the config's PLE shape: 16 heads of 8 per
@@ -79,6 +85,27 @@ fn mtp_changes_no_other_kernel_entry() {
     let off = codegen::generate(&build(&[5], None, Bf16Storage::Auto));
     let json = |k: Vec<&KernelEntry>| serde_json::to_string(&k).unwrap();
     // The kernels only speculation runs: the MTP layer's and the device PLE hash.
-    let mtp_only = |k: &&KernelEntry| k.entry.contains("mtp") || k.entry == "ple_ngram_rows";
+    let mtp_only = |k: &&KernelEntry| k.entry.contains("mtp") || SPECULATION_ONLY.contains(&k.entry.as_str());
     assert_eq!(json(on.kernels.iter().filter(|k| !mtp_only(k)).collect()), json(off.kernels.iter().collect()));
+}
+
+/// The verify pass's header and per-row results (designs D2 and D4) at k + 1 = 5 rows: the header
+/// one thread per row, the argmax one block per row, the sampling partials the step sampler's 48
+/// blocks per row.
+#[test]
+fn flash_next_generates_the_verify_row_kernels_at_k_plus_one_rows() {
+    use sparkforge::codegen::{ARGMAX_ROWS_ARGS, SAMPLE_ROWS_PARTIALS_ARGS, VERIFY_ROW_POSITIONS_ARGS};
+    let g = codegen::generate(&build(&[], Some(4), Bf16Storage::Auto));
+    let k = entry(&g, "verify_row_positions");
+    assert_eq!((k.status, k.grid, k.block, k.args.as_slice()), ("generated", [1, 1, 1], 5, VERIFY_ROW_POSITIONS_ARGS.as_slice()));
+    let k = entry(&g, "argmax_rows");
+    assert_eq!((k.status, k.grid, k.block, k.args.as_slice()), ("generated", [5, 1, 1], 1024, ARGMAX_ROWS_ARGS.as_slice()));
+    let k = entry(&g, "sample_rows_partials");
+    assert_eq!((k.status, k.grid, k.block, k.args.as_slice()), ("generated", [48, 5, 1], 256, SAMPLE_ROWS_PARTIALS_ARGS.as_slice()));
+    assert_eq!(entry(&g, "sample_temperature_partials").grid[0], 48, "the same block count as the step sampler");
+    // The verify rows come after the step's sampler, whose helpers they use.
+    let src = source(&g);
+    assert!(src.find("namespace sampler_ns").unwrap() < src.find("namespace verify_rows_ns").unwrap());
+    let rows = codegen::generate(&build(&[], Some(2), Bf16Storage::Auto));
+    assert_eq!(entry(&rows, "argmax_rows").grid, [3, 1, 1], "k + 1 rows at k = 2");
 }

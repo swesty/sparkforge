@@ -2144,6 +2144,138 @@ ple_ngram_rows(const int* __restrict__ history, const unsigned* __restrict__ pos
 }
 "#;
 
+/// Arguments of the verify pass's per-row header and result kernels, in launch order.
+pub const VERIFY_ROW_POSITIONS_ARGS: [&str; 2] = ["pos", "row_positions"];
+pub const ARGMAX_ROWS_ARGS: [&str; 2] = ["logits", "out"];
+pub const SAMPLE_ROWS_PARTIALS_ARGS: [&str; 6] = ["logits", "temperature", "seed", "rng_offset", "drafts", "partials"];
+/// Bytes of one `sample_rows_partials` record (`verify_rows_ns::RowPartial`).
+pub const ROW_PARTIAL_BYTES: usize = 48;
+
+const VERIFY_ROWS: &str = r#"
+namespace verify_rows_ns {
+// One block's share of a verify row's sampling inputs (design D4): the Gumbel-max candidate over
+// every token and over every token but the row's draft, with the same noise; the max of z/T and
+// the sum of exp(z/T - max) over the finite logits; the count of +inf logits; and, in block 0's
+// record, the draft's logit (NaN with no draft).
+struct RowPartial {
+  sampler_ns::Candidate all, other;
+  double max, sum;
+  int inf;
+  float draft;
+};
+static_assert(sizeof(RowPartial) == 48, "verify sampler workspace layout");
+__device__ __forceinline__ double neg_inf() { return __longlong_as_double(0xfff0000000000000ll); }
+}
+
+// The verify pass's per-row header (design D2): row i's position is *pos + i, for the pass's
+// blockDim.x rows.
+extern "C" __global__ void verify_row_positions(const int* __restrict__ pos, int* __restrict__ row_positions) {
+  pdl_entry();
+  row_positions[threadIdx.x] = *pos + (int)threadIdx.x;
+}
+
+// The greedy result of verify row r = blockIdx.x: out[r] = argmax of the row's VOCAB logits, in
+// argmax_advance's order (lowest index on ties; NaN never wins, so -inf can; all NaN gives 0),
+// with no advance.
+extern "C" __global__ void __launch_bounds__(token_ns::THREADS)
+argmax_rows(const bf16* __restrict__ logits, int* __restrict__ out) {
+  pdl_entry();
+  using namespace token_ns;
+  logits += (size_t)blockIdx.x * VOCAB;
+  float best = NEG_INF; int idx = VOCAB;
+  for (int i = threadIdx.x; i < VOCAB; i += THREADS) {
+    const float v = __bfloat162float(logits[i]);
+    if (!isnan(v) && token_better(v, i, best, idx)) { best = v; idx = i; }
+  }
+  __shared__ float sv[THREADS / 32]; __shared__ int si[THREADS / 32];
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, best, o); const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+    if (token_better(ov, oi, best, idx)) { best = ov; idx = oi; }
+  }
+  if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = best; si[threadIdx.x >> 5] = idx; }
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    best = sv[threadIdx.x]; idx = si[threadIdx.x];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, best, o); const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+      if (token_better(ov, oi, best, idx)) { best = ov; idx = oi; }
+    }
+    if (threadIdx.x == 0) out[blockIdx.x] = idx < VOCAB ? idx : 0;
+  }
+}
+
+// The sampling partials of verify row r = blockIdx.y at temperature T (design D4), one record per
+// block: sample_temperature_partials' Gumbel-max over the row's logits with the Philox noise of step
+// *rng_offset + r, once over every token and once without the row's draft drafts[r] (none when it is
+// outside the vocabulary); and the row's softmax terms over its finite logits, as an online max and
+// sum of exp(z/T - max), with the +inf logits counted. Records are row-major: partials[r * BLOCKS + b].
+extern "C" __global__ void __launch_bounds__(sampler_ns::THREADS)
+sample_rows_partials(const bf16* logits, const double* temperature, const unsigned long long* seed,
+    const unsigned long long* rng_offset, const int* drafts, verify_rows_ns::RowPartial* partials) {
+  pdl_entry();
+  using namespace sampler_ns;
+  const int r = blockIdx.y;
+  logits += (size_t)r * VOCAB;
+  const double temp = *temperature, scale = 1.0 / temp;
+  const unsigned long long step = *rng_offset + r, key = *seed;
+  const int draft = drafts[r];
+  Candidate all = empty(), other = empty();
+  // The per-element exponent is f32 (GB10's FP64 rate is low) of a difference at most zero; the sum
+  // and the cross-thread rescaling are f64.
+  double mx = verify_rows_ns::neg_inf(), sum = 0.0;
+  int inf = 0;
+  for (unsigned group = blockIdx.x * THREADS + threadIdx.x; group < (VOCAB + 3u) / 4;
+       group += BLOCKS * THREADS) {
+    const uint4 bits = philox(group, step, key);
+    const unsigned words[] = {bits.x, bits.y, bits.z, bits.w};
+#pragma unroll
+    for (int lane = 0; lane < 4; ++lane) {
+      const unsigned id = group * 4 + lane;
+      if (id >= VOCAB) break;
+      const float logit = __bfloat162float(logits[id]);
+      if (isnan(logit)) continue;
+      const Candidate c{logit, gumbel(words[lane]), (int)id};
+      all = better(all, c, temp);
+      if ((int)id != draft) other = better(other, c, temp);
+      if (isinf(logit)) { inf += logit > 0.f; continue; }
+      const double x = (double)logit * scale;
+      if (x > mx) { sum = sum * expf((float)(mx - x)) + 1.0; mx = x; }
+      else sum += expf((float)(x - mx));
+    }
+  }
+  __shared__ Candidate warps_all[THREADS / 32], warps_other[THREADS / 32];
+  __shared__ double wmax[THREADS / 32], wsum[THREADS / 32];
+  __shared__ int winf[THREADS / 32];
+  all = block_best(all, temp, warps_all);
+  other = block_best(other, temp, warps_other);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const double om = __shfl_xor_sync(0xffffffffu, mx, o), os = __shfl_xor_sync(0xffffffffu, sum, o);
+    const double m = fmax(mx, om);
+    sum = (sum == 0.0 ? 0.0 : sum * exp(mx - m)) + (os == 0.0 ? 0.0 : os * exp(om - m));
+    mx = m;
+    inf += __shfl_xor_sync(0xffffffffu, inf, o);
+  }
+  if ((threadIdx.x & 31) == 0) { wmax[threadIdx.x >> 5] = mx; wsum[threadIdx.x >> 5] = sum; winf[threadIdx.x >> 5] = inf; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    double m = verify_rows_ns::neg_inf(), s = 0.0;
+    int n = 0;
+    for (int w = 0; w < THREADS / 32; ++w) {
+      const double nm = fmax(m, wmax[w]);
+      s = (s == 0.0 ? 0.0 : s * exp(m - nm)) + (wsum[w] == 0.0 ? 0.0 : wsum[w] * exp(wmax[w] - nm));
+      m = nm;
+      n += winf[w];
+    }
+    const bool has_draft = draft >= 0 && draft < VOCAB;
+    partials[(size_t)r * BLOCKS + blockIdx.x] = {all, other, m, s, n,
+        blockIdx.x == 0 && has_draft ? __bfloat162float(logits[draft]) : __int_as_float(0x7fc00000)};
+  }
+}
+"#;
+
 /// The MTP layer's input kernels and standalone GEMVs (`MTP_STANDALONE_GEMVS`), each `generated`
 /// when its shape and format have a kernel and `planned` otherwise. Their width variants come from
 /// [`width_kernels`] over `MtpPlan::gemv_widths`.
@@ -2159,6 +2291,17 @@ fn mtp_kernels(p: &Plan, mt: &crate::plan::MtpPlan, src: &mut String, kernels: &
         args: MTP_INPUT_NORM_ARGS.to_vec() });
     kernels.push(KernelEntry { entry: "mtp_input_add".into(), file: "model.cu".into(), grid: [(streams * hc).div_ceil(256), 1, 1], block: 256,
         dyn_smem: 0, status, args: MTP_INPUT_ADD_ARGS.to_vec() });
+    // The verify pass's per-row header and results (designs D2 and D4), after the step's own
+    // sampler, whose helpers they share.
+    let rows = mt.drafts + 1;
+    let sampler_blocks = m.vocab.div_ceil(4 * 256).min(p.target.sm_count).max(1);
+    *src += VERIFY_ROWS;
+    kernels.push(KernelEntry { entry: "verify_row_positions".into(), file: "model.cu".into(), grid: [1, 1, 1], block: rows, dyn_smem: 0,
+        status: "generated", args: VERIFY_ROW_POSITIONS_ARGS.to_vec() });
+    kernels.push(KernelEntry { entry: "argmax_rows".into(), file: "model.cu".into(), grid: [rows, 1, 1], block: 1024, dyn_smem: 0,
+        status: "generated", args: ARGMAX_ROWS_ARGS.to_vec() });
+    kernels.push(KernelEntry { entry: "sample_rows_partials".into(), file: "model.cu".into(), grid: [sampler_blocks, rows, 1], block: 256, dyn_smem: 0,
+        status: "generated", args: SAMPLE_ROWS_PARTIALS_ARGS.to_vec() });
     // The verify rows' PLE rows come from the resident table (design D5): an NVFP4 table, as
     // `ple_ngram_gather` reads, with its EOS, padding multiple and shard count in the config.
     if let Some(ple) = m.hybrid.as_ref().map(|h| &h.ple).filter(|p| p.heads() > 0 && p.head_dim().is_multiple_of(16) && p.conv_kernel > 1) {

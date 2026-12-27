@@ -26,6 +26,7 @@ mod moe_layer_prefill;
 mod moe_prefill;
 mod mtp_input;
 mod ple_rows;
+mod verify_rows;
 
 /// Layers of random weights the decode-step check runs.
 pub const STEP_LAYERS: usize = 2;
@@ -5175,12 +5176,18 @@ fn philox_words(group: u32, step: u64, seed: u64) -> [u32; 4] {
 }
 
 fn temperature_reference(logits: &[u16], temp: f64, seed: u64, step: u64) -> usize {
-    let top = logits.iter().map(|&x| f64::from(bf2f(x))).fold(f64::NEG_INFINITY, f64::max);
+    temperature_reference_excluding(logits, temp, seed, step, None)
+}
+
+/// [`temperature_reference`] over every token but `exclude`, with the same noise: the verify
+/// pass's draw from a row's distribution with its rejected draft removed (design D4).
+fn temperature_reference_excluding(logits: &[u16], temp: f64, seed: u64, step: u64, exclude: Option<usize>) -> usize {
+    let top = logits.iter().enumerate().filter(|&(i, _)| Some(i) != exclude).map(|(_, &x)| f64::from(bf2f(x))).fold(f64::NEG_INFINITY, f64::max);
     let mut best = None;
     for (group, chunk) in logits.chunks(4).enumerate() {
         for (lane, (&raw, bits)) in chunk.iter().zip(philox_words(group as u32, step, seed)).enumerate() {
             let logit = f64::from(bf2f(raw));
-            if logit.is_nan() || (top == f64::INFINITY && logit != top) {
+            if Some(group * 4 + lane) == exclude || logit.is_nan() || (top == f64::INFINITY && logit != top) {
                 continue;
             }
             let uniform = (f64::from(bits >> 9) + 0.5) / 8_388_608.0;
@@ -5268,6 +5275,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.residual().context("residual_add")?;
     c.token_kernels().context("embed_gather and argmax_advance")?;
     c.temperature_sampler().context("temperature sampler")?;
+    c.verify_rows().context("verify pass header and per-row results")?;
     c.gemvs().context("gemv")?;
     c.width_gemvs().context("gemv width variants")?;
     c.mtp_input().context("MTP input fusion")?;
