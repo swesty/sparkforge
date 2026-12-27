@@ -194,29 +194,216 @@ pub fn fresh_private_dir(path: &std::path::Path) -> std::io::Result<()> {
 /// A fresh private directory per call, for any test's scratch files. The name is unpredictable
 /// (PID, time and a counter), and a collision with any existing entry picks a new name instead of
 /// reusing it ([`dir_from`]), so a test never writes into or deletes a directory it didn't create.
+/// The directory is removed when the thread that created it ends, which for a test's own thread is
+/// when the test ends, passed or failed ([`Owner`]). A worker thread that makes a directory the test
+/// still needs after the worker ends makes it with [`Owner::dir`] on the test thread's [`owner`].
 pub fn dir(name: &str) -> PathBuf {
+    dir_from(names(name))
+}
+
+/// Unpredictable candidate paths for [`dir`].
+fn names(name: &str) -> impl FnMut() -> PathBuf + '_ {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    dir_from(|| {
+    move || {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         std::env::temp_dir().join(format!(
             "sparkforge-test-{}-{nanos}-{}-{name}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ))
-    })
+    }
 }
 
 /// Creates the first candidate from `next` that does not exist yet ([`fresh_private_dir`]),
-/// skipping and leaving alone any that do.
-pub fn dir_from(mut next: impl FnMut() -> PathBuf) -> PathBuf {
+/// skipping and leaving alone any that do. The one it creates is removed when the creating thread
+/// ends ([`Owner`]).
+pub fn dir_from(next: impl FnMut() -> PathBuf) -> PathBuf {
+    let s = create(next);
+    let d = s.path.clone();
+    // After thread-local destruction has begun there is no list to join; the directory is then
+    // left behind, as every directory was before SHA-1373.
+    let _ = CREATED.try_with(|o| o.push(s));
+    d
+}
+
+fn create(mut next: impl FnMut() -> PathBuf) -> Scratch {
     loop {
         let d = next();
         match fresh_private_dir(&d) {
-            Ok(()) => return d,
+            Ok(()) => {
+                let id = identity(&std::fs::symlink_metadata(&d).unwrap_or_else(|e| panic!("reading {}: {e}", d.display())));
+                return Scratch { path: d, id };
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => panic!("creating {}: {e}", d.display()),
         }
+    }
+}
+
+/// Set to `1` to keep every scratch directory for inspection: each is then printed instead of
+/// removed when its test ends.
+pub const KEEP_TEST_DIRS: &str = "SPARKFORGE_KEEP_TEST_DIRS";
+
+/// Whether [`KEEP_TEST_DIRS`] is set to `1` in this process.
+pub fn keep_test_dirs() -> bool {
+    std::env::var_os(KEEP_TEST_DIRS).is_some_and(|v| v == "1")
+}
+
+/// A directory [`dir_from`] created, with what identifies it: device, inode and creation time,
+/// where the file system records one (the time tells a new directory from an old one whose freed
+/// inode number it reuses).
+struct Scratch {
+    path: PathBuf,
+    id: (u64, u64, Option<std::time::SystemTime>),
+}
+
+fn identity(m: &std::fs::Metadata) -> (u64, u64, Option<std::time::SystemTime>) {
+    use std::os::unix::fs::MetadataExt;
+    (m.dev(), m.ino(), m.created().ok())
+}
+
+/// The scratch directories one or more threads made for a test, removed when the last handle is
+/// dropped (SHA-1373). Every thread holds one in a thread-local, and libtest runs every test on a
+/// thread of its own and runs that thread's thread-local destructors when the test ends, whether
+/// it passed or panicked, so a scratch directory lives as long as its test. A list rather than a
+/// guard returned by [`dir`]: a guard in a temporary such as `dir("x").join("lock")` would be
+/// dropped, and the directory removed, at the end of that statement.
+///
+/// [`owner`] hands the current thread's list to a worker thread: [`Owner::dir`] there adds to it,
+/// so the directory outlives the worker and goes when the test does.
+#[derive(Clone)]
+pub struct Owner(std::sync::Arc<List>);
+
+struct List(std::sync::Mutex<Vec<Scratch>>);
+
+thread_local! {
+    static CREATED: Owner = Owner(std::sync::Arc::new(List(std::sync::Mutex::new(Vec::new()))));
+}
+
+/// The current thread's scratch list, for a worker thread to add to ([`Owner`]).
+pub fn owner() -> Owner {
+    CREATED.with(Owner::clone)
+}
+
+impl Owner {
+    /// [`dir`], removed with this owner's other directories rather than when the calling thread
+    /// ends.
+    pub fn dir(&self, name: &str) -> PathBuf {
+        let s = create(names(name));
+        let d = s.path.clone();
+        self.push(s);
+        d
+    }
+
+    fn push(&self, s: Scratch) {
+        self.0 .0.lock().unwrap_or_else(|p| p.into_inner()).push(s);
+    }
+}
+
+impl Drop for List {
+    fn drop(&mut self) {
+        let keep = keep_test_dirs();
+        for s in self.0.get_mut().unwrap_or_else(|p| p.into_inner()).drain(..) {
+            if keep {
+                note(format_args!("{KEEP_TEST_DIRS}=1: kept {}", s.path.display()));
+            } else {
+                remove_scratch(&s, || {});
+            }
+        }
+    }
+}
+
+/// Whether `p` is still the directory `s` records: a directory, not a symlink, with the same
+/// identity. Anything else at that path, such as a replacement, is not this test's to remove.
+fn still_ours(p: &std::path::Path, id: (u64, u64, Option<std::time::SystemTime>)) -> std::io::Result<bool> {
+    let m = std::fs::symlink_metadata(p)?;
+    Ok(m.file_type().is_dir() && identity(&m) == id)
+}
+
+/// Removes the scratch directory `s` and everything in it, never panicking (it runs in a
+/// destructor). It touches the path only while it is still the directory `s` created, and checks
+/// again before each step: a path that is gone is fine, and one that now holds something else is
+/// left alone. `remove_dir_all` removes a symlink inside it without following it. A directory
+/// inside it that a test made read-only is made writable again, without following symlinks, and
+/// the removal retried. `after_failed_try` runs after a failed first removal, for tests of the
+/// retry ([`Tracked`]). (Between a check and the step after it another thread could still swap
+/// the path; nothing in these tests does.)
+fn remove_scratch(s: &Scratch, after_failed_try: impl FnOnce()) {
+    let d = &s.path;
+    if !ours_now(s) {
+        return;
+    }
+    match std::fs::remove_dir_all(d) {
+        Ok(()) => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {}
+    }
+    after_failed_try();
+    // Only real directories: the root is checked first, and each entry's type comes from the
+    // directory listing, which does not follow symlinks.
+    fn writable(d: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                writable(&e.path());
+            }
+        }
+    }
+    if !ours_now(s) {
+        return;
+    }
+    writable(d);
+    if !ours_now(s) {
+        return;
+    }
+    if let Err(e) = std::fs::remove_dir_all(d) {
+        note(format_args!("could not remove test directory {}: {e}", d.display()));
+    }
+}
+
+/// [`still_ours`], saying why when the answer is no. A path that is gone is not ours, silently.
+fn ours_now(s: &Scratch) -> bool {
+    match still_ours(&s.path, s.id) {
+        Ok(true) => true,
+        Ok(false) => {
+            note(format_args!("left {}: it is no longer the directory this test created", s.path.display()));
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            note(format_args!("could not check test directory {}: {e}", s.path.display()));
+            false
+        }
+    }
+}
+
+/// Writes a cleanup message to stderr, ignoring a failed write: `eprintln!` would panic, and a
+/// panic in a thread-local destructor aborts the whole test binary.
+fn note(m: std::fmt::Arguments) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{m}");
+}
+
+/// For tests of the cleanup itself (`tests/scratch_dirs.rs`): a directory made the way
+/// [`dir_from`] makes one, but registered nowhere and removed only by [`Tracked::remove`].
+pub struct Tracked(Scratch);
+
+/// A [`Tracked`] directory at the first new path from `next`.
+pub fn tracked_dir(next: impl FnMut() -> PathBuf) -> Tracked {
+    Tracked(create(next))
+}
+
+impl Tracked {
+    pub fn path(&self) -> &std::path::Path {
+        &self.0.path
+    }
+
+    /// Removes the directory as the end of its test would, running `after_failed_try` if the
+    /// first removal fails.
+    pub fn remove(self, after_failed_try: impl FnOnce()) {
+        remove_scratch(&self.0, after_failed_try);
     }
 }
 
