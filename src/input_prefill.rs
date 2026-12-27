@@ -65,10 +65,11 @@ pub struct PleChunk {
 }
 
 /// One buffer of a call: its name, range, the bytes the call uses, its alignment and whether it is written.
-struct Use(&'static str, Span, u64, u64, bool);
+pub(crate) struct Use(pub &'static str, pub Span, pub u64, pub u64, pub bool);
 
-fn check(tokens: u32, start: u32, plan: &InputPrefillPlan, uses: &[Use]) -> Result<()> {
-    ensure!((1..=plan.tokens).contains(&tokens), "a chunk of {tokens} tokens is not in 1..={}", plan.tokens);
+/// Fails unless a chunk of `tokens` tokens (at most `most`) from position `start` can use `uses`.
+pub(crate) fn check(tokens: u32, start: u32, most: u32, uses: &[Use]) -> Result<()> {
+    ensure!((1..=most).contains(&tokens), "a chunk of {tokens} tokens is not in 1..={most}");
     ensure!(start.checked_add(tokens).is_some_and(|end| end <= i32::MAX as u32), "{tokens} tokens from position {start} pass the last position");
     for &Use(name, span, need, align, _) in uses {
         ensure!(span.bytes >= need, "{name} holds {} bytes; {tokens} tokens need {need}", span.bytes);
@@ -87,7 +88,7 @@ fn check(tokens: u32, start: u32, plan: &InputPrefillPlan, uses: &[Use]) -> Resu
 /// kernel, and no written buffer overlaps another.
 pub fn check_embed(plan: &InputPrefillPlan, x: &EmbedChunk, start: u32, tokens: u32) -> Result<()> {
     let (t, row) = (u64::from(tokens), u64::from(plan.hidden) * 2);
-    check(tokens, start, plan, &[
+    check(tokens, start, plan.tokens, &[
         // An id can name any row, so all of the table is in use.
         Use("the embedding table", x.table, x.table.bytes.max(row), 16, false),
         Use("the token ids", x.token_ids, t * 4, 4, false),
@@ -123,7 +124,7 @@ pub fn check_ple(plan: &InputPrefillPlan, w: &PleWeights, x: &PleChunk, start: u
         uses.push(Use("the pending block output", p.block, t * h * 2, 16, false));
         uses.push(Use("the injection", p.injection, (t.saturating_sub(1) * u(p.stride) + s) * 2, 2, false));
     }
-    check(tokens, start, plan, &uses)
+    check(tokens, start, plan.tokens, &uses)
 }
 
 #[cfg(feature = "cuda")]

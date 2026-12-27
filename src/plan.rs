@@ -910,6 +910,100 @@ fn plan_input_prefill(m: &ModelSpec, ls: &[Linear], tokens: u32, t: &Target, not
     })
 }
 
+/// Flash Next's HyperConnection mixer over a prompt chunk (OpenSpec change `add-hc-prefill`): the
+/// combine and norm factors, then the down and up products on `mma.sync`. Mixer weights are BF16.
+#[derive(Debug, Clone, Serialize)]
+pub struct HcPrefillPlan {
+    /// Most tokens one call takes.
+    pub tokens: u32,
+    pub hidden: u32,
+    pub streams: u32,
+    pub lowrank: u32,
+    /// Blocks of `hc_prefill_combine`, one token at a time each.
+    pub combine_blocks: u32,
+    /// `hc_prefill_down`: a block takes one stream of its tokens and every output row.
+    pub down: HcPrefillTile,
+    /// `hc_prefill_up`: a block takes [`HC_PREFILL_UP_COLUMNS`] hidden columns of every stream.
+    pub up: HcPrefillTile,
+    /// The plan stores down weights in 12 bits, so `hc_prefill_unpack` rebuilds a mixer's first.
+    pub unpack: bool,
+}
+
+/// One block of a mixer prefill product: `tokens` rows, `k` elements of K per step.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HcPrefillTile {
+    pub tokens: u32,
+    pub k: u32,
+    pub stages: u32,
+    pub threads: u32,
+    pub smem_bytes: u32,
+    pub blocks_per_sm: u32,
+}
+
+impl HcPrefillPlan {
+    /// Down output rows with the injection rows, rounded up to the 8 of an `mma.sync` tile: the
+    /// width of a row of partial sums.
+    pub fn partial_width(&self) -> u32 {
+        (self.lowrank + self.streams).next_multiple_of(8)
+    }
+
+    /// Bytes of the f32 partial sums of `tokens` tokens: whole token tiles, every stream.
+    pub fn partial_bytes(&self, tokens: u32) -> u64 {
+        u64::from(tokens).next_multiple_of(u64::from(self.down.tokens)) * u64::from(self.streams) * u64::from(self.partial_width()) * 4
+    }
+
+    /// Bytes of one mixer's BF16 down and injection rows.
+    pub fn down_weight_bytes(&self) -> u64 {
+        u64::from(self.lowrank + self.streams) * u64::from(self.streams * self.hidden) * 2
+    }
+}
+
+/// Hidden columns of one `hc_prefill_up` block.
+pub const HC_PREFILL_UP_COLUMNS: u32 = 32;
+/// Blocks per SM that `hc_prefill_combine` launches in total.
+const HC_PREFILL_ROW_BLOCKS_PER_SM: u32 = 4;
+
+/// The mixers' prefill plan, or None with a note that names what is missing. The tiles are the
+/// fastest measured at 16,384 tokens on spark-5 (probes SHA-1360-hc-prefill).
+fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, t: &Target, notes: &mut Vec<String>) -> Option<HcPrefillPlan> {
+    let h = m.hybrid.as_ref()?;
+    let (hidden, streams, lowrank) = (m.hidden, h.hc.streams, h.hc.lowrank);
+    let mut missing: Vec<String> = vec![];
+    if streams != 4 {
+        missing.push(format!("the kernels hold 4 residual streams, this model has {streams}"));
+    }
+    // A thread of the combine owns 8 elements of every stream.
+    if hidden == 0 || !hidden.is_multiple_of(256) || hidden / 8 > t.max_threads_per_block {
+        missing.push(format!("the hidden width {hidden} is not a multiple of 256 up to {}", 8 * t.max_threads_per_block));
+    }
+    let (tile, k, stages) = (128, 32, 3);
+    if lowrank == 0 || !lowrank.is_multiple_of(k) {
+        missing.push(format!("the low rank {lowrank} is not a multiple of {k}"));
+    }
+    if tokens == 0 {
+        missing.push("no prefill token is planned".into());
+    }
+    // Per stage: the tile's activations and the weights of every row a block multiplies them by,
+    // `k` BF16 elements each. The down kernel ends with one flag, in 16 bytes.
+    let staged = |rows: u32| u64::from(stages) * (u64::from(tile) + u64::from(rows)) * u64::from(k) * 2;
+    let (down_smem, up_smem) = (staged(lowrank.saturating_add(streams).div_ceil(8).saturating_mul(8)) + 16, staged(streams.saturating_mul(HC_PREFILL_UP_COLUMNS)));
+    let (down_threads, up_threads) = (512, 256);
+    for (name, smem, threads) in [("hc_prefill_down", down_smem, down_threads), ("hc_prefill_up", up_smem, up_threads)] {
+        if smem > u64::from(t.smem_per_block_optin) || threads > t.max_threads_per_block {
+            missing.push(format!("{name} needs {smem} B of shared memory and {threads} threads, a block has {} B and {}", t.smem_per_block_optin, t.max_threads_per_block));
+        }
+    }
+    if !missing.is_empty() {
+        notes.push(format!("no mixer prefill plan (HyperConnection over a prompt chunk): {}", missing.join("; ")));
+        return None;
+    }
+    let tile = |threads: u32, smem: u64, blocks_per_sm: u32| HcPrefillTile { tokens: tile, k, stages, threads, smem_bytes: smem as u32, blocks_per_sm };
+    Some(HcPrefillPlan {
+        tokens, hidden, streams, lowrank, combine_blocks: HC_PREFILL_ROW_BLOCKS_PER_SM * t.sm_count,
+        down: tile(down_threads, down_smem, 1), up: tile(up_threads, up_smem, 2), unpack,
+    })
+}
+
 /// Static shared memory of `moe_combine`: one f32 per warp of its 256 threads.
 pub const MOE_COMBINE_SMEM: u32 = 256 / 32 * 4;
 
@@ -1133,6 +1227,9 @@ pub struct Plan {
     /// The token embedding and PLE over a prompt chunk (hybrid models whose formats and widths fit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_prefill: Option<InputPrefillPlan>,
+    /// The HyperConnection mixers over a prompt chunk (hybrid models whose shapes fit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hc_prefill: Option<HcPrefillPlan>,
     pub norm: NormPlan,
     pub budget: Budget,
     /// Every distinct decode op of a hybrid plan, with shapes and bytes per token.
@@ -2354,6 +2451,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let moe_prefill = plan_moe_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
     let moe_layer_prefill = plan_moe_prefill_layer(m, &ls, moe_prefill.as_ref(), t, &mut notes);
     let input_prefill = plan_input_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
+    let hc_prefill = plan_hc_prefill(m, o.prefill_tokens, gemv.iter().any(|g| g.bf12 && is_down(&g.linear)), t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
     if gdn.is_some() {
         // The conv1d runs in the epilogue of the fused input projection, and the gated RMSNorm at
@@ -2442,6 +2540,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         moe_prefill,
         moe_layer_prefill,
         input_prefill,
+        hc_prefill,
         norm: plan_norm(m.hidden, t),
         budget: Budget {
             weight_gib: weight_bytes / (1u64 << 30) as f64,

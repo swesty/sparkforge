@@ -666,7 +666,7 @@ const VECTOR_WEIGHT_ARGS: [&str; 12] =
 const FILTER_WEIGHT_ARGS: [&str; 2] = ["filter", "conv_w"];
 const MATRIX_WEIGHT_ARGS: [&str; 19] = ["W", "SF", "gscale", "S", "W_down", "W_inject", "W_up", "Wd", "Wgu", "Ws", "Ss", "g", "table", "rows", "global_scale",
     "ws2", "input_scale", "SW", "mapW"];
-const NO_WEIGHT_ARGS: [&str; 86] = [
+const NO_WEIGHT_ARGS: [&str; 88] = [
     "A", "C", "M", "v", "partials", "n", "flag", "gate_up", "seed", "rng_offset", "x", "y", "out", "logits", "token",
     "pos", "history", "wide", "part_ml", "part_acc", "q", "k_cache", "v_cache", "pos_p", "scale", "qkv", "start",
     "scale_log2", "v_bad", "experts", "partial", "count", "in", "state_in", "state_out", "conv_in", "conv_out",
@@ -674,7 +674,7 @@ const NO_WEIGHT_ARGS: [&str; 86] = [
     "key", "value", "position", "embedding", "idx_qk", "raw_ring", "comp", "q_out", "scores", "selected", "projection",
     "keys", "values", "h", "d", "eps", "temperature", "sample_start", "row_token", "row_weight", "tiles", "tile_count", "inter",
     "group", "tokens", "slot_row", "acc", "down_rows", "counts", "shared_out", "k",
-    "K", "s", "SA", "mapA", "token_ids", "tail", "injection_stride",
+    "K", "s", "SA", "mapA", "token_ids", "tail", "injection_stride", "factors", "activated",
 ];
 
 #[test]
@@ -708,7 +708,7 @@ fn every_kernel_with_a_vector_weight_argument_is_a_stand_in_when_vectors_may_be_
     assert!(unsorted.is_empty(), "arguments this test doesn't sort into a vector weight, a filter, a matrix weight or no weight: {unsorted:?}");
     // The generated kernels that read a vector weight or a filter today, so the checks above are
     // not vacuous.
-    for k in ["rmsnorm", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "ple_conv_norm_apply", "ple_prefill_apply", "gdn_recurrence", "gemv_hc_down_inject"] {
+    for k in ["rmsnorm", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "ple_conv_norm_apply", "ple_prefill_apply", "gdn_recurrence", "gemv_hc_down_inject", "hc_prefill_down", "hc_prefill_up"] {
         assert!(with_vectors.contains(k), "{k}: {with_vectors:?}");
     }
     for k in ["ple_conv_norm_apply", "ple_prefill_apply", "gemv_gdn_in_proj"] {
