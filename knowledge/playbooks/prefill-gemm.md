@@ -6,7 +6,7 @@ Author: swesty
 
 # Playbook: prefill GEMMs (NVFP4 W4A4 and MXFP8, M of 1,024 and up)
 
-Last checked: 2026-12-26 (the MXFP8 GEMM built in SHA-776, and changed and timed in SHA-1352, at `d6e46a2`; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
+Last checked: 2026-12-26 (the MXFP8 GEMM built in SHA-776, changed and timed in SHA-1352, at `d6e46a2`, and that change re-timed in SHA-1353 on 2026-12-27; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
 `0aec3f1`, before that change, in SHA-1314; the BF16 GEMM at M = 16,384 measured in SHA-777 at `ee43c07`, run
 probes:runs/2026-12-25-SHA-777-moe-prefill-layer-cycle5; published work searched for 2025-01-01 to 2026-12-20 in the
 SHA-759 planning check, to 2026-12-24 in SHA-1314's, to 2026-12-25 in SHA-1323's and, for MXFP8, to 2026-12-26 in SHA-776's and SHA-1352's; FlashInfer 0.7.7 measured on
@@ -317,24 +317,23 @@ configuration repeated within a session differed by up to 24%, so read only the 
   | no scale loads | 74 / 78 | 72 / 77 | 69 / 74 | 48 / 45 |
   | no loads at all | 86 / 86 | 84 / 89 | 77 / 84 | 62 / 55 |
 
-**16-byte scale copies in the shipped kernels (SHA-1352,** measured on spark-5, 2026-12-26,
-probes:SHA-1352-mxfp8-scale-copies). Six randomly ordered pairs against the 4-byte kernels, one process a run
-(`paired-3.txt`, with four more pairs at M = 16,384, `paired-3-ext.txt`), then six pairs that time both in one process on
-the same buffers (`same-buffers-1.txt`). Change in the median time; bold where the exact randomization test shows a gain
-(p ≤ 1/64):
+**16-byte scale copies in the shipped kernels (SHA-1352,** measured again in SHA-1353 on spark-5, 2026-12-27,
+probes:SHA-1353-prefill-bench-noise, `ab-1.txt`). The kernels before and after PR #178 in one process on the same
+buffers, 12 processes of 40 launches each, judged by the rule in [../README.md](../README.md), "Comparing two builds of
+one prefill kernel". Less time, with the 1/64-a-side interval:
 
-| linear | M = 4,096: separate / same process | M = 16,384: separate / same process |
+| linear | M = 4,096 | M = 16,384 |
 |---|---|---|
-| `gdn_out_proj` | **−6.3%** / **−6.3%** | **−6.7%** / **−6.9%** |
-| `qsa_o_proj` | **−5.9%** / **−6.3%** | **−6.6%** / **−6.8%** |
-| `gdn_in_proj` | **−1.1%** / −8.1% | −4.4% / −1.8% |
-| `qsa_in_proj` | **−2.2%** / **−2.8%** | +1.4% / −3.3% |
-| `shared_gate_up` | −2.5% / −2.7% | **−1.8%** / −1.7% |
-| `shared_down` (4-byte copies, unchanged) | +0.8% / −0.6% | −0.1% / +0.7% |
+| `gdn_out_proj` | 6.8% [6.5, 7.0] | 6.9% [6.5, 7.3] |
+| `qsa_o_proj` | 7.0% [6.8, 7.3] | 7.0% [6.9, 7.3] |
+| `gdn_in_proj` | 2.0% [1.9, 2.1] | 2.6% [1.9, 3.3] |
+| `qsa_in_proj` | 2.4% [2.2, 2.5] | 2.9% [2.4, 3.4] |
+| `shared_gate_up` | 3.2% [2.9, 3.5] | 2.3% [2.1, 2.5] |
+| `shared_down` (4-byte copies, unchanged) | same: at most 0.3% either way | same: at most 0.2% either way |
 
-- **The gain is not shown for the two `in_proj` kernels at M = 16,384.** Single launches have a tight floor and a tail of
-  slow ones, and long runs shift up by about 4% (`raw-launches.txt`); the same buffers do not remove either. The SM clock
-  was seen between 2,411 and 2,216 MHz during those launches, which would fit the shift (inference).
+- **SHA-1352's own series could not show three of these** (`gdn_in_proj` and `qsa_in_proj` at 16,384, `shared_gate_up` at
+  4,096; probes:SHA-1352-mxfp8-scale-copies). They took medians of 7 launches, and these kernels slow down for a few ms in
+  every 20 on spark-5 ([../bench-timing.md](../bench-timing.md)).
 - **The prototype's 8–12% overstated it.** Its 4-byte copies multiplied by a run-time K. With N and K compiled in, as the
   shipped kernels have them, its 4-byte form is about 4% faster at M = 4,096 and its 16-byte form is unchanged (three
   rounds on `gdn_in_proj`, `compiled-shape.txt`).

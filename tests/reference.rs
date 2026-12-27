@@ -270,3 +270,38 @@ fn every_page_a_buffer_touches_is_touched() {
         assert_eq!(pages, (addr / 4096..=(addr + bytes - 1) / 4096).collect::<Vec<_>>(), "{addr} {bytes}");
     }
 }
+
+#[test]
+fn every_silu_mul_row_is_judged_and_the_worst_one_is_named() {
+    // SHA-1343: the check compared one row, so a kernel that got a later row wrong passed.
+    const TOL: f64 = 1.0 / 64.0;
+    let (inter, rows) = (64, 5);
+    let mut gu = Rng(7).bf16(rows * 2 * inter);
+    // Row 3 is 1/256 the size of the others.
+    for v in &mut gu[3 * 2 * inter + inter..4 * 2 * inter] {
+        *v = f2bf(bf2f(*v) / 256.0);
+    }
+    let good: Vec<u16> = gu.chunks(2 * inter).flat_map(reference::silu_mul).collect();
+    assert!(reference::silu_mul_worst(&gu, &good, inter).unwrap().0 < TOL);
+    // The last row alone wrong: not written, written with its neighbour's values, or one NaN.
+    let last = (rows - 1) * inter;
+    let mut unwritten = good.clone();
+    unwritten[last..].fill(0);
+    let mut moved = good.clone();
+    moved.copy_within(0..inter, last);
+    let mut nan = good.clone();
+    nan[last + 5] = 0x7fc0;
+    for bad in [&unwritten, &moved, &nan] {
+        let (err, row) = reference::silu_mul_worst(&gu, bad, inter).unwrap();
+        assert!(err >= TOL && row == rows - 1, "{err} in row {row}");
+    }
+    // The small row lost: against the whole chunk's largest value its error would be under 1/2.
+    let mut quiet = good.clone();
+    quiet[3 * inter..4 * inter].fill(0);
+    let (err, row) = reference::silu_mul_worst(&gu, &quiet, inter).unwrap();
+    assert!(err > 0.9 && row == 3, "{err} in row {row}");
+    // Buffers that are not whole rows are refused.
+    for (g, o) in [(&gu[..], &good[..last]), (&gu[..], &good[1..]), (&gu[..0], &good[..0])] {
+        assert!(reference::silu_mul_worst(g, o, inter).is_err());
+    }
+}

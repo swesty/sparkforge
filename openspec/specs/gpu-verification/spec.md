@@ -1075,11 +1075,15 @@ The output SHALL be allocated and filled with sentinels to the end of M's last t
 
 ### Requirement: MXFP8 prefill kernels are timed one launch at a time from DRAM
 
-With `--bench`, `verify` SHALL time the quantizer and each MXFP8 GEMM at the planned M as the median of 7 launches, each alone on an idle stream after an L2 eviction, and report the GEMM's TFLOP/s. The quantizer's time SHALL NOT be part of the GEMM's.
+With `--bench`, `verify` SHALL time the quantizer and each MXFP8 GEMM at the planned M over 41 launches, each alone on an idle stream after an L2 eviction. It SHALL report their median as the kernel's time, print their 10th and 90th percentiles in the row, and report the GEMM's TFLOP/s from the median. The quantizer's time SHALL NOT be part of the GEMM's.
 
 #### Scenario: Flash Next at 16,384 tokens on GB10
 - **WHEN** `verify --bench --prefill-tokens 16384` runs for Flash Next on spark-5
 - **THEN** every GEMM but `gemm_shared_down` runs at 60% or more of the 249 TFLOP/s peak
+
+#### Scenario: Some launches are slow
+- **WHEN** a quarter of a kernel's launches take twice as long as the rest
+- **THEN** the reported time is that of the rest, and the row's 90th percentile is the slow time
 
 ### Requirement: A planned MXFP8 GEMM needs its quantizer
 
@@ -1089,13 +1093,32 @@ With `--bench`, `verify` SHALL time the quantizer and each MXFP8 GEMM at the pla
 - **WHEN** only `quant_mx8_rows` is removed from Flash Next's manifest
 - **THEN** it is named as missing
 
-### Requirement: The silu_mul check launches the rows it has buffers for
+### Requirement: The silu_mul check covers every row of its grid
 
-`verify` SHALL launch `silu_mul` on one row, whatever number of rows the manifest's grid covers.
+`verify` SHALL launch `silu_mul` on the manifest's grid, with input and output buffers of exactly that many rows, at the
+width the kernel was generated for. Each row SHALL have its own input and SHALL be compared with the f64 reference
+against its own largest value. It SHALL check the first row launched alone the same way, into its own zeroed output.
+With `--bench` it SHALL time that one-row launch and count one row's bytes.
 
 #### Scenario: Flash Next at 16,384 prefill tokens
 - **WHEN** `verify --prefill-tokens 16384` runs for Flash Next, whose `silu_mul` grid has one block row per token
-- **THEN** the check reads and writes only its one-row buffers and passes
+- **THEN** the check reads and writes only its 16,384-row buffers, compares every row and passes
+
+#### Scenario: Flash Next at 32,768 prefill tokens
+- **WHEN** `verify --prefill-tokens 32768` runs for Flash Next, whose `silu_mul` grid has one block row per token
+- **THEN** all 32,768 rows are compared and the check passes
+
+#### Scenario: Only the last row is wrong
+- **WHEN** a `silu_mul` that gets only the last row of the grid wrong is checked
+- **THEN** the check fails and names that row
+
+#### Scenario: Only the one-row launch is wrong
+- **WHEN** a `silu_mul` that writes nothing when its grid has one row is checked for a plan whose grid has 2,048 rows
+- **THEN** the check fails
+
+#### Scenario: Shared expert of another width
+- **WHEN** the prefill layer generates `silu_mul` at a shared expert's width of 1,280 and the routed experts' is 640
+- **THEN** the check uses rows of 1,280
 
 ### Requirement: The 12-bit HyperConnection down width variant is checked against the 12-bit M = 1 kernel
 

@@ -32,20 +32,7 @@ fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
-/// Worst per-element error; NaN or inf on the GPU side counts as infinite error.
-pub fn max_err(gpu: &[f32], r: &[f64]) -> f64 {
-    assert_eq!(gpu.len(), r.len());
-    let amax = r.iter().fold(0f64, |a, &b| a.max(b.abs())).max(1e-30);
-    gpu.iter()
-        .zip(r)
-        .map(|(&g, &r)| {
-            let d = (g as f64 - r).abs() / (r.abs() + 1e-2 * amax);
-            if d.is_finite() { d } else { f64::INFINITY }
-        })
-        .fold(0.0, f64::max)
-}
-
-pub use crate::estimate::{max_err_scaled, token_estimate_us, Row};
+pub use crate::estimate::{max_err, max_err_scaled, token_estimate_us, Row};
 
 pub struct Opts {
     pub bench: bool,
@@ -109,17 +96,44 @@ fn time_us_rotated(s: &Arc<CudaStream>, ev: &Evictor, iters: u32, f: impl FnMut(
     time_us_from(s, WARMUPS, iters, f)
 }
 
-/// The median time in us of `reps` launches of `f`, each alone on an idle stream after an L2
+/// Launches a prefill kernel is timed over ([`time_us_cold`]). On spark-5 these kernels run slower for a
+/// few ms in every 20, and a launch that meets that window can take twice its usual time, so a median
+/// of 7 launches could be one of those (SHA-1353).
+const COLD_LAUNCHES: usize = 41;
+
+/// The median and the 10th and 90th percentiles of a kernel's launch times, in us.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Spread {
+    median: f64,
+    p10: f64,
+    p90: f64,
+}
+
+impl Spread {
+    /// Of a non-empty sample, by nearest rank.
+    fn of(mut us: Vec<f64>) -> Self {
+        us.sort_by(f64::total_cmp);
+        let at = |q: usize| us[(us.len() * q).div_ceil(100) - 1];
+        Self { median: at(50), p10: at(10), p90: at(90) }
+    }
+}
+
+impl std::fmt::Display for Spread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "p10-p90 {:.1}-{:.1} us", self.p10, self.p90)
+    }
+}
+
+/// The spread over [`COLD_LAUNCHES`] launches of `f`, each alone on an idle stream after an L2
 /// eviction: a prefill kernel's operands are too large to rotate copies of.
-fn time_us_cold(s: &Arc<CudaStream>, ev: &Evictor, reps: u32, mut f: impl FnMut() -> Result<()>) -> Result<f64> {
+fn time_us_cold(s: &Arc<CudaStream>, ev: &Evictor, mut f: impl FnMut() -> Result<()>) -> Result<Spread> {
     f()?;
     let mut us = vec![];
-    for _ in 0..reps {
+    for _ in 0..COLD_LAUNCHES {
         ev.evict(s)?;
         us.push(time_us_once(s, &mut f)?);
     }
-    us.sort_by(f64::total_cmp);
-    Ok(us[us.len() / 2])
+    Ok(Spread::of(us))
 }
 
 /// One launch of `f` between two events.
@@ -1095,31 +1109,40 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    /// `silu_mul` over every row of the manifest's grid (one per token at prefill, one per expert slot
+    /// in a composed layer), each row with its own input, at the width the kernel was generated for;
+    /// then the first row launched alone, which is the launch timed ([`token_estimate_us`] counts it per
+    /// expert).
     fn silu(&mut self) -> Result<()> {
         let Some((k, f)) = kernel(self.g, self.e, "silu_mul") else { return Ok(()) };
         let s = self.e.stream().clone();
-        let inter = self.p.model.moe.as_ref().map_or(self.p.model.intermediate, |e| e.expert_intermediate) as usize;
-        // One row: the manifest's grid has a block row per expert slot, or per token at prefill, which
-        // these one-row buffers don't hold.
-        let row = [k.grid[0], 1, 1];
-        let gu = self.rng.bf16(2 * inter);
+        let inter = self.g.files.iter().find(|(n, _)| *n == k.file).and_then(|(_, src)| crate::codegen::silu_mul_inter(src))
+            .with_context(|| format!("{} does not state one silu_mul width", k.file))? as usize;
+        let rows = k.grid[1] as usize;
+        // Rows past the first come from their own stream, so the inputs of every later check do not
+        // change with `--prefill-tokens`.
+        let mut gu = self.rng.bf16(2 * inter);
+        gu.extend(Rng((self.o.seed ^ 0x9e37_79b9_7f4a_7c15) | 1).bf16((rows - 1) * 2 * inter));
         let dg = s.memcpy_stod(&gu)?;
+        let mut dout = s.alloc_zeros::<u16>(rows * inter)?;
+        unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(k.grid, k.block, 0))? };
+        let (err, worst) = crate::reference::silu_mul_worst(&gu, &s.memcpy_dtov(&dout)?, inter)?;
+        // Its own zeroed output, so a one-row launch that writes nothing fails (codex-review fp:ecbc6a3392a3).
+        let one = [k.grid[0], 1, 1];
         let mut dout = s.alloc_zeros::<u16>(inter)?;
-        unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(row, k.block, 0))? };
-        let got = to_f32(&s.memcpy_dtov(&dout)?);
-        let r: Vec<f64> = (0..inter)
-            .map(|i| {
-                let (g, u) = (bf2f(gu[i]) as f64, bf2f(gu[inter + i]) as f64);
-                g / (1.0 + (-g).exp()) * u
-            })
-            .collect();
+        unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(one, k.block, 0))? };
+        let (alone, _) = crate::reference::silu_mul_worst(&gu[..2 * inter], &s.memcpy_dtov(&dout)?, inter)?;
         let us = if self.o.bench {
             Some(time_us(&s, 200, |_| {
-                unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(row, k.block, 0))? };
+                unsafe { s.launch_builder(f).arg(&dg).arg(&mut dout).launch(cfg(one, k.block, 0))? };
                 Ok(())
             })?)
         } else { None };
-        self.push("silu_mul", format!("inter {inter}"), max_err(&got, &r), us, (inter * 6) as f64);
+        let of = match (rows, us.is_some()) {
+            (1, _) => String::new(),
+            (_, timed) => format!(", {rows} rows, worst in row {worst}; 1 row alone {alone:.1e}{}", if timed { ", timed" } else { "" }),
+        };
+        self.push("silu_mul", format!("inter {inter}{of}"), err.max(alone), us, (inter * 6) as f64);
         Ok(())
     }
 
@@ -2174,10 +2197,11 @@ impl Ctx<'_> {
             mx8_quantize(&s, &gm, &s.memcpy_stod(&edges)?.slice(..), &mut eq.slice_mut(..), &mut es.slice_mut(..), edges.len() / kk)?;
             wrong += same(&s.memcpy_dtov(&eq)?, &s.memcpy_dtov(&es)?, &edges);
             let us = match self.ev {
-                Some(ev) => Some(time_us_cold(&s, ev, 7, || mx8_quantize(&s, &gm, &dx.slice(..), &mut dq.slice_mut(..), &mut ds.slice_mut(..), m))?),
+                Some(ev) => Some(time_us_cold(&s, ev, || mx8_quantize(&s, &gm, &dx.slice(..), &mut dq.slice_mut(..), &mut ds.slice_mut(..), m))?),
                 None => None,
             };
-            self.push("quant_mx8_rows", format!("{m}x{kk}: {wrong} blocks differ from the host"), if wrong == 0 { 0.0 } else { f64::INFINITY }, us, (m * (3 * kk + kb)) as f64);
+            let spread = us.map_or(String::new(), |t| format!(", {t}"));
+            self.push("quant_mx8_rows", format!("{m}x{kk}: {wrong} blocks differ from the host{spread}"), if wrong == 0 { 0.0 } else { f64::INFINITY }, us.map(|t| t.median), (m * (3 * kk + kb)) as f64);
 
             let w = mx8::Operands::random(n, kk, &mut crate::fp4::Rng(self.rng.next_u64() | 1))?;
             let (dw, dsw) = (s.memcpy_stod(&w.w)?, s.memcpy_stod(&w.s)?);
@@ -2252,15 +2276,15 @@ impl Ctx<'_> {
             let us = match self.ev {
                 Some(ev) => {
                     let mut dc = s.alloc_zeros::<u16>(rows_c * n)?;
-                    Some(time_us_cold(&s, ev, 7, || mx8_gemm(&s, &gm, &a, &wv, &mut dc.slice_mut(..), m))?)
+                    Some(time_us_cold(&s, ev, || mx8_gemm(&s, &gm, &a, &wv, &mut dc.slice_mut(..), m))?)
                 }
                 None => None,
             };
-            let tf = us.map_or(String::new(), |u| format!(", {:.1} TFLOP/s", 2.0 * (m * n * kk) as f64 / u / 1e6));
+            let tf = us.map_or(String::new(), |t| format!(", {:.1} TFLOP/s, {t}", 2.0 * (m * n * kk) as f64 / t.median / 1e6));
             let case = format!("{m}x{n}x{kk} MXFP8{}{}{}{tf}", if untouched { "" } else { ", ROWS PAST M WRITTEN" },
                 if refused { "" } else { ", MISALIGNED OPERAND NOT REFUSED BY ITS CHECK" },
                 match tracked { None => "", Some(true) => ", 2nd stream waits", Some(false) => ", 2ND STREAM READ STALE OUTPUT" });
-            self.push(&entry, case, err, us, ((m + n) * (kk + kb) + 2 * m * n) as f64);
+            self.push(&entry, case, err, us.map(|t| t.median), ((m + n) * (kk + kb) + 2 * m * n) as f64);
         }
         Ok(())
     }
@@ -5197,6 +5221,22 @@ fn pdl_iters_are_whole_rotations() {
     assert_eq!(pdl_iters(30), 30);
     assert_eq!(pdl_iters(40), 40);
     assert_eq!((pdl_iters(14) - 1) % 14, 13);
+}
+
+#[cfg(test)]
+#[test]
+fn a_spread_is_nearest_rank_and_ignores_launch_order() {
+    let slow_first: Vec<f64> = (0..COLD_LAUNCHES).rev().map(|i| i as f64).collect();
+    let t = Spread::of(slow_first);
+    assert_eq!(t, Spread { median: 20.0, p10: 4.0, p90: 36.0 });
+    assert_eq!(t.to_string(), "p10-p90 4.0-36.0 us");
+    // A quarter of the launches at twice the time move the 90th percentile and not the median.
+    let t = Spread::of((0..COLD_LAUNCHES).map(|i| if i % 4 == 0 { 200.0 } else { 100.0 }).collect());
+    assert_eq!(t, Spread { median: 100.0, p10: 100.0, p90: 200.0 });
+    assert_eq!(Spread::of(vec![7.0]), Spread { median: 7.0, p10: 7.0, p90: 7.0 });
+    // Of seven, the 90th percentile is the seventh.
+    let t = Spread::of(vec![100.0, 100.0, 200.0, 100.0, 100.0, 100.0, 100.0]);
+    assert_eq!(t, Spread { median: 100.0, p10: 100.0, p90: 200.0 });
 }
 
 #[cfg(test)]

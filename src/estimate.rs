@@ -432,6 +432,19 @@ pub fn prefill_estimate_us(p: &Plan, rows: &[Row]) -> Result<(f64, u32), String>
     Ok((p.model.layers as f64 * layer + g("gemv_lm_head")?, tokens))
 }
 
+/// Worst per-element error; NaN or inf on the GPU side counts as infinite error.
+pub fn max_err(gpu: &[f32], r: &[f64]) -> f64 {
+    assert_eq!(gpu.len(), r.len());
+    let amax = r.iter().fold(0f64, |a, &b| a.max(b.abs())).max(1e-30);
+    gpu.iter()
+        .zip(r)
+        .map(|(&g, &r)| {
+            let d = (g as f64 - r).abs() / (r.abs() + 1e-2 * amax);
+            if d.is_finite() { d } else { f64::INFINITY }
+        })
+        .fold(0.0, f64::max)
+}
+
 /// Worst |gpu - ref| over the tensor's largest |ref|. A difference that is not finite (NaN or inf
 /// on either side) counts as infinite error, so the result is never NaN and folding it with
 /// `f64::max` never drops a failure. Used where both sides round every op to bf16 (the
