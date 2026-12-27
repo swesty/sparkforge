@@ -152,6 +152,20 @@ which measurements it rests on.
   separate question. Per-kernel and window times from a trace explain a step result but do not decide it, because
   under overlap a kernel's gain can stay hidden or be credited to a neighbour.
 
+- **Comparing two builds of one prefill kernel** (SHA-1353). The pairs above compare whole runs. For a single MXFP8 prefill
+  GEMM use `compare.py` in probes:SHA-1353-prefill-bench-noise, and don't compare two `verify --bench` readings:
+  - time both builds' kernels in one process on the same buffers, each launch after an L2 eviction, with coin flips for
+    which build's module loads first and which launch of a pair goes first: 40 launches each, 12 processes, a new seed;
+  - take the 25th percentile of each build's launches, not the median. These kernels run slower for a few ms in every 20
+    on spark-5 ([bench-timing.md](bench-timing.md)), and more than half of the longest ones' launches can meet that;
+  - `judge` gives an exact interval for the difference, 1/64 on each side, and one of four verdicts: faster or slower (the
+    interval is beyond 0.25%), the same (it stays within 2%, and its far end is the largest difference left), or open.
+    Don't extend a series, and report every series that ran.
+
+  On same-build data (24 processes) a simulated series called a false gain at most 0.5% of the time for any of the six
+  GEMMs at 4,096 and 16,384 tokens, and found a 2% gain about 94% of the time or more (measured data, resampled:
+  `aa-power.txt`). A series makes 12 comparisons, so one false verdict among them is likelier than that.
+
 ## Parked knobs
 
 Ideas nobody is working on, kept here so they are not lost. Each names the cheap measurement that would justify a

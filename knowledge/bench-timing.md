@@ -21,6 +21,8 @@ failed).
   in `src/verify.rs`). `gemv_lm_head` is so large that one copy is its whole rotation; it is timed the same way.
 - **A row with no rotation rule** (small fixed inputs, attention, dense prefill) runs 3 warm-ups and is timed, as
   before (code: `time_us`). An eviction queued right ahead of `rmsnorm` made it read 11–15% slower (measured, stage 2).
+- **An MXFP8 prefill row** (`quant_mx8_rows` and its GEMMs) is the median of 41 launches, each alone after an eviction, and
+  prints their 10th and 90th percentiles; before SHA-1353 it was the median of 7 (code: `time_us_cold`).
 - **A PDL-chained row** replays its whole graph untimed, then times a second replay, as before (code: `time_us_pdl`).
 - **`qsa_index_select`** has its own eviction, changed in SHA-1319 ([qsa-attention.md](playbooks/qsa-attention.md)).
 
@@ -31,9 +33,28 @@ failed).
 | Copies that setup wrote are still in L2 | short rotated rows | the old timer read low by 10.7% on `gemv_shared_gate_up`, 8.8% on `gemv_shared_down`, 9.5% and 8.5% on `gemv_router` (Qwen3-30B-A3B, Inkling), 10.1% on Qwen3-30B-A3B's `gemv_expert_down`, 2.6% on `gemv_ple_value_proj` (measured, stage 5) | fixed |
 | The first timed launches read the copies the warm-ups just read | `gdn_recurrence` | reads low by 7–8% (measured, stages 1 and 3). No real effect on other rows | fixed |
 | Launches are slower at the start of a row that follows an idle gap, probably because the GPU clock has dropped (unverified: the clock was not recorded) | rows of about 1 ms and longer, and the router top-k and route-table rows | reads high: 1.6–2.3% on `gemv_lm_head`, up to 4.6% on grouped prefill stages, 10–20% on the route table (measured, stages 1 and 5) | open; SHA-1321 will record the clock |
+| Prefill GEMMs run slower for a few ms in every 20 ms | MXFP8 GEMMs; not checked on other rows | launches that meet the window read 15–19% high on average, and up to twice the usual time (measured, SHA-1353, next section) | the row prints its spread; the source is open |
 | A single series sometimes reads high | any short row, now and then | up to 20% on one run's mean (measured, stage 5). Cause unknown | open |
 
 A larger rotation or one untimed rotation did not fix the first error (measured, stages 3 and 4).
+
+## The 20 ms slow window (SHA-1353)
+
+Measured on spark-5, 2026-12-27, driver 580.178.04 (probes:SHA-1353-prefill-bench-noise):
+
+- **The slow launches repeat every 20.0 ms.** Folding the launch times at 20.001 to 20.008 ms puts them in about three
+  tenths of the period, in three separate runs (`fold-1.txt`, `fold-2.txt`).
+- **Every SM slows together.** In a slow launch the slowest tenth of the blocks take about twice as long, on all 48 SMs
+  alike; no SM straggles (`blocks-1-summary.txt`).
+- **It is not the resident vLLM lane.** The block trace shows the same period and ran with the lane stopped.
+- **It is not the SM clock, the L2 eviction, or an idle gap.** The clock read just after each launch is flat across the
+  period, and launches are slow about as often queued behind the eviction, behind another launch with no eviction, or after
+  a 1 ms or 10 ms gap (`launches-new-1.txt`). A 10 ms gap adds its own cost, up to about 13% on the shortest kernel.
+- **It looks like memory.** Inside the window arithmetic alone loses about 0.3% and plain DRAM reads about 4%, against 15 to
+  19% for the GEMMs (`fold-2.txt`). Why the GEMMs lose so much more than plain reads is not known.
+
+What on the machine runs every 20 ms is not identified. Decision experiment: look for the same period in a CPU-only memory
+read with the GPU idle. If it is there, the cause sits in the shared memory system and not in the GPU.
 
 ## Each rotated row: old error and new time
 
