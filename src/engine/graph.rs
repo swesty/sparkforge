@@ -71,6 +71,10 @@ pub(crate) unsafe fn programmatic_edges(stream: &CudaStream) -> Result<usize> {
     let (graph, _) = capture_frontier(stream)?;
     let mut n = 0usize;
     sys::cuGraphGetEdges_v2(graph, ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), &mut n).result()?;
+    // A graph of one launch has no edges; the driver refuses a second query with empty arrays.
+    if n == 0 {
+        return Ok(0);
+    }
     let (mut from, mut to) = (vec![ptr::null_mut(); n], vec![ptr::null_mut(); n]);
     let mut data = vec![CUgraphEdgeData { from_port: 0, to_port: 0, type_: 0, reserved: [0; 5] }; n];
     sys::cuGraphGetEdges_v2(graph, from.as_mut_ptr(), to.as_mut_ptr(), data.as_mut_ptr(), &mut n).result()?;

@@ -107,7 +107,10 @@ form `verify` already checks). `gemv_gdn_in_proj_m<M>` writes conv block i per r
 per row, and a copy after each row saves its history to block i. After acceptance, `state_select` reads j from device
 memory and copies slot j + 1, conv block j and PLE history block j into slot 0, which the next round reads. KV, raw
 ring and compressed-key entries past the committed length need no rollback: they are invisible to later rows and the
-next round rewrites them, with rings sized for k + 1 provisional positions (parent decision 8).
+next round rewrites them, with rings sized for k + 1 provisional positions (parent decision 8). The indexer's raw-key
+ring is indexed by position modulo its slot count, so it holds R + k slots (R in plain decode): with only R, the last
+row of a round that keeps no draft lands on the slot of the open group's first committed key, which the group's
+compression reads after the rollback (found while building task 4.2).
 
 **Cost.** 113 MB of GDN state read and written per round, about 1.0 ms at the measured 226.1 GB/s copy rate, plus
 about 2.2 MB of conv history (unverified arithmetic, `knowledge/playbooks/gdn-recurrence.md`). Slots: (k + 2) × 113 MB, 0.68 GB at k = 4, of which k + 1 slots (0.57 GB) are new.

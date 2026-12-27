@@ -169,12 +169,12 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     let memory = DecodeMemory::prepare(&program, &all, ck, PleMode::Disk, capacity, rows + 1, None)?;
     let admission = memory.admit()?;
     let stream = e.ctx().new_stream()?;
-    let device = memory.allocate(&stream, ck, &admission)?;
+    let device = memory.allocate(&stream, ck, &admission).context("loading the weights and the arena")?;
     drop(admission);
     // The binders and the arena use the same manifest, checkpoint and address layout.
-    let mut graph = unsafe { DecodeGraph::capture(e, stream, &step, &memory, device, true)? };
-    let verify_index = unsafe { graph.capture_also(e, &verify, true)? };
-    let select_index = unsafe { graph.capture_also(e, &select, true)? };
+    let mut graph = unsafe { DecodeGraph::capture(e, stream, &step, &memory, device, true) }.context("capturing the decode step")?;
+    let verify_index = unsafe { graph.capture_also(e, &verify, true) }.context("capturing the verify pass")?;
+    let select_index = unsafe { graph.capture_also(e, &select, true) }.context("capturing state_select")?;
     let table = program.select_copies(memory.arena(), graph.arena_address())?;
     let (_, ple_row) = memory.weights().ple_table.gather_size(1)?;
     ensure!(ple_row == program.verify_row_bytes(Stage::Embed, "ple_rows")?,
@@ -197,7 +197,7 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     r.reset()?;
     let mut reference = vec![];
     for pos in 0..=end(at) {
-        let logits = r.step(prompt, pos)?;
+        let logits = r.step(prompt, pos).with_context(|| format!("reference step at {pos}"))?;
         if pos >= at {
             reference.push(logits);
         }
@@ -214,7 +214,7 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
             r.step(prompt, pos)?;
         }
         let tokens: Vec<u32> = (0..rows as usize).map(|i| if i <= j { prompt[at + i] } else { wrong(at + i) }).collect();
-        let Pass { logits, picks, header } = r.verify(&prompt[..at], at, &tokens)?;
+        let Pass { logits, picks, header } = r.verify(&prompt[..at], at, &tokens).with_context(|| format!("verify pass for j {j}"))?;
         if header != [at as u32, prompt[at]] {
             row_fails.push(format!("j {j}: the pass moved the header to position {} token {}", header[0], header[1]));
         }
@@ -231,7 +231,7 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
                 rejected_same += 1;
             }
         }
-        r.select(j as u32)?;
+        r.select(j as u32).with_context(|| format!("state_select for j {j}"))?;
         for pos in at + j + 1..=end(at) {
             let off = differing(&r.step(prompt, pos)?, want(pos));
             if off > 0 {

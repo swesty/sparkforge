@@ -194,11 +194,14 @@ fn the_verify_pass_needs_its_width() {
 
 /// The tiny decodable config with rows the verify pass can view at 16-byte strides: a PLE of four
 /// heads of 64 (144 bytes a row: `ple_ngram_rows` needs whole 16-byte blocks) and four GDN value
-/// heads (a projection row of 1,544 values, where two give 1,028).
+/// heads (a projection row of 1,544 values, where two give 1,028). Its indexer selects 4 groups of
+/// 4 (a budget of 16 positions), so a 40-token prompt selects among up to 9 groups and a wrong
+/// compressed key can change which positions a query attends to.
 fn tiny_verify_config() -> serde_json::Value {
     let mut config = common::decodable_tiny_config();
     config["text_config"]["ple_embed_dim"] = serde_json::json!(256);
     config["text_config"]["linear_num_value_heads"] = serde_json::json!(4);
+    config["text_config"]["indexer_budget"] = serde_json::json!(16);
     config
 }
 
