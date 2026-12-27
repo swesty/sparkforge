@@ -34,6 +34,7 @@ pub mod qsa;
 pub mod reference;
 pub mod results;
 pub mod serve;
+pub mod speculation;
 pub mod target;
 pub mod tokenizer;
 pub mod weights;

@@ -254,12 +254,23 @@ enum Cmd {
         /// position's top-1 token, the logprob of the token a decode consumed or a score names and,
         /// on request, the residual stream at every layer boundary. Protocol: `sparkforge::serve`.
         /// Diagnostics go to stderr.
-        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "json", "no_pdl"])]
+        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "json", "no_pdl", "mtp", "mtp_index_share", "ple"])]
         serve_steps: bool,
         /// With --serve-steps: positions the KV cache holds, the longest prefill plus its decode
         /// steps [default: 8192, or max_position_embeddings if smaller]
         #[arg(long)]
         capacity: Option<usize>,
+        /// Flash Next: speculative decoding with K drafts per round (1 to 4) from the checkpoint's
+        /// MTP layer, verified in one K + 1 row pass. Needs the PLE table resident.
+        #[arg(long, value_name = "K")]
+        mtp: Option<u32>,
+        /// With --mtp: drafts after the first in a round reuse the first draft's indexer selection,
+        /// as the checkpoint's `index_share_for_mtp_iteration` asks when it is set
+        #[arg(long)]
+        mtp_index_share: bool,
+        /// Flash Next: where the PLE n-gram table lives [default: resident with --mtp, else disk]
+        #[arg(long, value_enum)]
+        ple: Option<PleArg>,
     },
     /// The onboarding judge's null responder: answer each step-pipe request on stdin at once,
     /// computing nothing, so the judge can time the pipe itself (`sparkforge::judge::timing`).
@@ -462,9 +473,17 @@ fn serve_steps(dir: &std::path::Path, capacity: Option<usize>, cuda_include: &st
     sparkforge::serve::serve(sparkforge::serve::Dense::new(&mut rt, m), std::io::stdin().lock(), std::io::stdout().lock())
 }
 
+/// `generate`'s speculation options, decided against the checkpoint by `speculation::choose`.
+#[cfg(feature = "cuda")]
+struct Speculate {
+    mtp: Option<u32>,
+    index_share: bool,
+    ple: sparkforge::load_plan::PleMode,
+}
+
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage) -> Result<()> {
+fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage, speculate: Speculate) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
@@ -475,6 +494,12 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     }
     let opened = std::time::Instant::now();
     let (spec, ck) = open_checkpoint(dir)?;
+    // Before any weight is read, so a refusal costs nothing (spec speculative-decoding).
+    match sparkforge::speculation::choose(&spec, speculate.mtp, speculate.index_share, speculate.ple)? {
+        sparkforge::speculation::Decode::Plain { reason: Some(reason) } => eprintln!("{reason}"),
+        sparkforge::speculation::Decode::Plain { reason: None } => {}
+        sparkforge::speculation::Decode::Mtp { drafts, .. } => anyhow::bail!("--mtp {drafts}: speculative rounds are not wired into generate yet (SHA-775 tasks 5.1 to 5.3)"),
+    }
     if spec.hybrid.is_some() {
         anyhow::ensure!(check == 0 && bench_ctx.is_empty(),
             "Flash Next generation currently supports text decode without reference checks or context sweeps");
@@ -1108,10 +1133,15 @@ fn main() -> Result<()> {
             serve_steps(&dir, capacity, &cuda_include)?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json, no_pdl, capacity, bf16_storage, .. } => {
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json, no_pdl, capacity, bf16_storage, mtp, mtp_index_share, ple, .. } => {
             // clap's `requires` counts a flag's default `false` as present, so this is checked here.
             anyhow::ensure!(capacity.is_none(), "--capacity applies only to --serve-steps");
-            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into())?;
+            let ple = sparkforge::speculation::ple_mode(mtp, ple.map(|p| match p {
+                PleArg::Disk => sparkforge::load_plan::PleMode::Disk,
+                PleArg::Resident => sparkforge::load_plan::PleMode::Resident,
+            }))?;
+            let spec = Speculate { mtp, index_share: mtp_index_share, ple };
+            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes } => {
