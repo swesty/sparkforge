@@ -369,10 +369,19 @@ impl Ctx<'_> {
                 Ok((s.memcpy_dtov(&dev.out.slice(0..tokens * wide))?, s.memcpy_dtov(&dev.ring.slice(0..x.ring.len()))?, stray))
             };
             let whole = call(&[tokens])?;
-            let differ = cuts.iter().map(|&c| call(&[c, tokens])).collect::<Result<Vec<_>>>()?.iter().zip(&cuts).filter(|((out, ring, stray), _)| *stray || (out, ring) != (&whole.0, &whole.1)).map(|(_, &c)| c).collect::<Vec<_>>();
-            let err = if differ.is_empty() { 0.0 } else { f64::INFINITY };
-            if !cuts.is_empty() {
-                self.push_covering(ROW, covers, format!("{tokens} tok split at {cuts:?}: {}", if differ.is_empty() { "output and ring bitwise".into() } else { format!("DIFFERS or writes past a part at {differ:?}") }), err, None, 0.0);
+            let mut bad = vec![];
+            if whole.2 {
+                bad.push("the whole chunk writes past its rows".to_string());
+            }
+            for &cut in &cuts {
+                let (out, ring, stray) = call(&[cut, tokens])?;
+                if stray || (&out, &ring) != (&whole.0, &whole.1) {
+                    bad.push(format!("the split at {cut} DIFFERS or writes past a part"));
+                }
+            }
+            let err = if bad.is_empty() { 0.0 } else { f64::INFINITY };
+            if !cuts.is_empty() || !bad.is_empty() {
+                self.push_covering(ROW, covers, format!("{tokens} tok split at {cuts:?}: {}", if bad.is_empty() { "output and ring bitwise".into() } else { bad.join(", ") }), err, None, 0.0);
             }
             worst = worst.max(err);
             if tokens != short {
