@@ -2,19 +2,19 @@
 
 ## ADDED Requirements
 
-### Requirement: The MTP layer loads only when speculation is on
+### Requirement: The decode load carries the MTP layer with or without speculation
 
-With `--mtp`, every `mtp.*` tensor the MTP layer needs SHALL be checked for shape and dtype, loaded, and admitted
-with the decode weights before CUDA starts; its routed experts SHALL be repacked for the decode GEMV as the target's
-are. Without `--mtp`, no `mtp.*` tensor SHALL be copied.
+For a checkpoint with an MTP layer, the decode weight load SHALL check, copy and admit every `mtp.*` tensor whether or
+not `--mtp` is given, its routed experts repacked for the decode GEMV as the target's are, so `--mtp` adds no weight
+bytes and plain decode's plans and admitted bytes are unchanged by this change.
 
 #### Scenario: Flash Next with MTP
 - **WHEN** `generate --mtp 4` loads Flash Next
-- **THEN** the MTP layer's tensors, about 1.60 GB including 512 W4A16 NVFP4 experts, are admitted and copied with the decode weights
+- **THEN** the MTP layer's tensors, about 1.60 GB including 512 W4A16 NVFP4 experts, are among the copied decode weights, and the admitted weight bytes equal those of the same load without `--mtp`
 
 #### Scenario: Flash Next without MTP
 - **WHEN** `generate` loads Flash Next without `--mtp`
-- **THEN** the admitted bytes are the same as before this change and no `mtp.*` tensor is read
+- **THEN** the admitted bytes are the same as before this change
 
 ### Requirement: Speculative decode admits its extra state
 

@@ -78,7 +78,7 @@ tok/s, mean accepted length and per-position acceptance beside the same prompts 
 - `gpu-verification`: checks for the MTP layer against the CPU reference, the accept kernel (exact at temperature 0,
   distribution at temperature above 0), the device PLE hash against `PleHash`, slot-indexed GDN kernels against the
   in-place ones, and a verify row against M = 1 decode bit for bit.
-- `weight-loading`: the MTP layer's tensors are loaded and admitted with the decode weights when speculation is on.
+- `weight-loading`: the decode load keeps the MTP layer's tensors, as it does today; speculation admits its extra state.
 
 ## Impact
 
@@ -86,8 +86,9 @@ tok/s, mean accepted length and per-position acceptance beside the same prompts 
   slot-indexed state), `src/engine/arena.rs` (state slots, MTP KV, provisional room of k + 1), `src/engine/graph.rs`
   (round capture), `src/engine/ple.rs` (hash parameters to the device), `src/codegen.rs` (new kernels), `src/plan.rs`
   (MTP layer plan, verify widths), `src/main.rs` (`generate --mtp`), `src/verify.rs` (new checks).
-- **Memory:** the MTP layer adds about 1.60 GB of weights; GDN state slots add about 0.45 GB; the resident PLE table is
-  required. Whether resident mode fits beside the rest on GB10 has not been measured, and the first full-model run
-  checks it.
+- **Memory:** the MTP layer's 1.60 GB of weights are already part of the decode load (code: `load_plan::plan` copies
+  every checked tensor); GDN state slots take (k + 2) × 113 MB, 0.68 GB at k = 4, of which 0.57 GB is new; the resident
+  PLE table is required. Resident mode fits (measured, task 1.1): 105.40 GB copied with the MTP layer, MemAvailable
+  117.7 GiB before and 17.7 GiB after (probes:`runs/2026-12-27-SHA-775-ple-resident-fit`).
 - **spark-5:** full-model runs stop the Flash Next lane `vllm_qwen38_next` (:8112); the user is asked before every stop.
 - **Specs:** a new `speculative-decoding` spec; deltas to `kernel-codegen`, `gpu-verification` and `weight-loading`.

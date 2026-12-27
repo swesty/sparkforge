@@ -2,12 +2,12 @@
 
 ## 1. Decision experiment: does resident mode fit with MTP
 
-- [ ] 1.1 Ask the user for a stop of the spark-5 lane `vllm_qwen38_next`, then run the existing `load-weights --ple resident` for Flash Next with `tools/save-run.sh`, recording admission, MemAvailable before and after, and the resident bytes; add the MTP layer (about 1.60 GB) and (k + 2) GDN slots (0.68 GB) to the result, and post on SHA-775 whether D5 (resident) holds or the host-round-trip fallback is taken. Verified by the saved run directory and the Linear comment.
+- [x] 1.1 Ask the user for a stop of the spark-5 lane `vllm_qwen38_next`, then run the existing `load-weights --ple resident` for Flash Next with `tools/save-run.sh`, recording admission, MemAvailable before and after, and the resident bytes; add the MTP layer (about 1.60 GB) and (k + 2) GDN slots (0.68 GB) to the result, and post on SHA-775 whether D5 (resident) holds or the host-round-trip fallback is taken. Verified by the saved run directory and the Linear comment.
 
 ## 2. Plan and load the MTP layer
 
 - [ ] 2.1 Plan the MTP layer's linears as decode ops (BF16 `fc_embedding`, `fc_hidden`, q/k/v/o projections, router, shared expert; F9 MoE for the `Nvfp4WeightOnly` experts) and the widths `[k + 1, 8]` behind a plan option that is off by default (D9); `cargo test` proves plain Flash Next plans, plan JSON and cache keys are byte-identical with the option off, and a test lists the planned MTP ops with it on.
-- [ ] 2.2 Load and repack the `mtp.*` tensors only with `--mtp`, checking shape and dtype against the plan, and admit them with the MTP KV and indexer caches, (k + 2) state slots, k + 1 provisional positions and the resident PLE table before CUDA starts; tests on the tiny checkpoint cover loaded-with-MTP, nothing-read-without-MTP and the refusal message when admission fails (spec: weight-loading).
+- [ ] 2.2 Check that the decode load already holds every `mtp.*` tensor the MTP programs bind (shape, dtype, experts packed), and with `--mtp` admit the MTP KV and indexer caches, (k + 1) state slots beyond today's one, k + 1 provisional positions and the resident PLE table before CUDA starts; tests on the tiny checkpoint cover equal weight bytes with and without `--mtp`, the extra state admitted only with it, and the refusal message when admission fails (spec: weight-loading).
 - [ ] 2.3 Add `generate --mtp <k>` and `--mtp-index-share` argument parsing with the refusals for a model without MTP, k outside 1..4 and disk PLE mode (plain decode with the "PLE table is on disk" message); `cargo test` covers each refusal message.
 
 ## 3. New kernels and their checks

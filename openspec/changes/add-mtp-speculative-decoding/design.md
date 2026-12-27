@@ -23,7 +23,9 @@ See proposal.md for motivation. The state this design starts from, at main `8f9d
   `fc_embedding`, `fc_hidden`, `pre_fc_norm_embedding`, `pre_fc_norm_hidden` and the final `hyper_connection_mixer`
   are BF16; the decoder layer has BF16 `q_proj`/`k_proj`/`v_proj`/`o_proj` with norms and an indexer, two
   HyperConnection mixers, a BF16 router and shared expert, and 512 routed experts in `W4A16_NVFP4` (weight-only, which
-  `config.rs` reads as `Nvfp4WeightOnly`). No PLE. Its draft feeds the target `lm_head`.
+  `config.rs` reads as `Nvfp4WeightOnly`). No PLE. Its draft feeds the target `lm_head`. The decode load already
+  copies and admits these tensors, experts packed, with or without speculation (`load_plan::plan` covers every checked
+  tensor; code).
 - **What the fleet engine does** (vLLM `config/speculative.py`, `v1/spec_decode/llm_base_proposer.py`, lane command line
   on spark-5): MTP k = 4, `draft_sample_method` "greedy", `rejection_sample_method` "standard", and
   `index_share_for_mtp_iteration` taken from the checkpoint config, which does not set it, so off. Its first draft pass
@@ -108,7 +110,7 @@ ring and compressed-key entries past the committed length need no rollback: they
 next round rewrites them, with rings sized for k + 1 provisional positions (parent decision 8).
 
 **Cost.** 113 MB of GDN state read and written per round, about 1.0 ms at the measured 226.1 GB/s copy rate, plus
-about 2.2 MB of conv history (unverified arithmetic, `knowledge/playbooks/gdn-recurrence.md`). Slots: (k + 2) × 113 MB, 0.68 GB at k = 4.
+about 2.2 MB of conv history (unverified arithmetic, `knowledge/playbooks/gdn-recurrence.md`). Slots: (k + 2) × 113 MB, 0.68 GB at k = 4, of which k + 1 slots (0.57 GB) are new.
 
 **Decision.** Copy first; if task 6.4 shows the select over 2% of the round, switch to indirection (the next round's
 row 0 reads its slot through a device-side index).
@@ -152,6 +154,10 @@ verify): today's per-step pattern, amortized over AL tokens, but it breaks the o
 if resident mode does not fit (task 1.1). Flux's disk-backed split verify (SHA-882 section of the parent design) for
 the same reason.
 
+**Result.** Task 1.1 measured that resident mode fits: `load-weights --ple resident` copied 105.40 GB (98.16 GiB, MTP
+layer included) and left MemAvailable at 17.7 GiB of 117.7 GiB (probes:`runs/2026-12-27-SHA-775-ple-resident-fit`).
+D5 is taken; the host round trip is not built.
+
 ### D6. Index sharing is off unless the checkpoint or a flag turns it on
 
 `--mtp-index-share` (or the config key) captures a variant of the round in which the catch-up saves row j's
@@ -185,9 +191,10 @@ prefill. Without `--mtp` the options are unchanged, so plain plans stay byte-ide
 
 ## Risks / Trade-offs
 
-- [The resident PLE table plus the MTP layer may not fit beside the arena: 105.4 GB resident weights is an estimate
-  (parent design), no resident load has been measured] → task 1.1 loads resident mode with `--mtp` first, on a lane
-  stop the user approves; if it does not fit, D5's host round trip is the fallback, decided before kernels are built.
+- [The resident PLE table plus the MTP layer might not fit beside the arena] → resolved by task 1.1 (measured): 105.40 GB
+  resident with the MTP layer, 17.7 GiB of MemAvailable left. What remains for admission to check at load: 0.57 GB of
+  new GDN slots, the MTP KV and indexer caches, k + 1 provisional positions, the decode arena and the 4 GiB
+  `HEADROOM_BYTES`; it refuses before any copy when they do not fit.
 - [The round model predicts about 39 tok/s at k = 4, short of the fleet engine's 51.6] → the done-when is the
   measurement, not a number; the node trace (task 6.4) names the largest terms for the follow-ups (draft head,
   per-row kernels).
