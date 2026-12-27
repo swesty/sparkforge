@@ -198,7 +198,7 @@ kernel rows pass under checkpoint storage; under `auto` 121 pass and the 14 HC d
 
   | kernel | M = 2 | M = 3 | M = 4 | M = 5 | M = 6 | M = 7 | M = 8 |
   |---|---|---|---|---|---|---|---|
-  | `gemv_hc_down_inject_m<M>` | 28.8–29.0 (one run 32.7) | 34.7 | 44.1 | 52.3 | 60.5 | 68.5–68.7 (two runs 77.0, 80.8) | 76.4 |
+  | `gemv_hc_down_inject_m<M>` | 28.8–29.0 (one run 32.7) | 34.7 | 44.1 | 52.3 | 60.5 | 68.5–68.7 (the other two runs 77.0, 80.8) | 76.4 |
   | `gemv_hc_down_final_m<M>` | 27.9–28.4 | 34.9 | 43.9 | 52.1 | 60.2 | 68.4–69.4 | 76.4 |
 
   - **The widths did not move with the new warm-ups** (measured): 12 of the 14 width rows of the first run sit within
@@ -206,12 +206,14 @@ kernel rows pass under checkpoint storage; under `auto` 121 pass and the 14 HC d
   - **The M = 1 rows did** (measured): escape-free M = 1 reads 25.7–26.5 µs for inject and 25.3–26.1 µs for final in
     all four runs, against 24.4 µs for both before, as [../bench-timing.md](../bench-timing.md) found for short
     rotated rows that the old timer read low.
-  - **`inject_m7` reads in two modes on one binary** (measured: 68.5–68.7 µs in three runs, 77.0–80.8 µs in two,
-    while `final_m7`, the same kernel at N 320, held 68.4–69.4 µs). The binary did not change, so the high mode is the
-    bench, not the kernel; read a single `inject_m7` time with that in mind. Why only this row is unknown
-    (unverified guess: its timed series meets the 20 ms slow window of [../bench-timing.md](../bench-timing.md) more
-    often). Decision experiment: per-launch times of `gemv_hc_down_inject_m7` folded at 20 ms, as in
-    probes:SHA-1353-prefill-bench-noise.
+  - **`inject_m7` reads in two ranges on one binary** (measured: across the four runs above, 68.5 and 68.7 µs in two
+    and 77.0 and 80.8 µs in the other two, while `final_m7`, the same kernel at N 320, read 68.4–69.4 µs in all four;
+    the pre-merge `widths-auto-review2`, a different binary, read 68.5 µs). The cause is not known. The kernel code
+    did not change between the four runs, but an unchanged kernel can still run slower under different conditions in
+    the machine, so these runs do not tell interference in the bench from a real change in the kernel's run time.
+    Read a single `inject_m7` time with both ranges in mind. One hypothesis (unverified): its timed series meets the
+    20 ms slow window of [../bench-timing.md](../bench-timing.md) more often. Decision experiment: per-launch times of
+    `gemv_hc_down_inject_m7` folded at 20 ms, as in probes:SHA-1353-prefill-bench-noise.
   - **Verify-step estimates under `auto`** (11 classes, first run): 48.76 ms at width 5 and 70.85 ms at width 8,
     printed as 1.65×, 2.93× and 3.22× less than two, five and eight single-token steps; the width-2 and width-7 ratios
     read 1.65–1.70× and 3.09–3.18× over the four runs. These replace the derived 2.95× / 3.19× above.
