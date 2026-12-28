@@ -4202,8 +4202,9 @@ impl Ctx<'_> {
         let eps = self.p.model.rms_eps;
         let ys = crate::codegen::hc_down_stride(self.p) as usize;
         let null = 0u64;
-        // Widths whose `hc_down_pre_m<M>` has its row: both downs launch it, the first one reports it.
-        let mut pre_rows: Vec<u32> = vec![];
+        // `hc_down_pre_m<M>`'s row, by width: both downs launch it, each on its own inputs, so its row
+        // is reported after both, with the failures and the worst error of either.
+        let mut pre_rows = std::collections::BTreeMap::<u32, HcPreRow>::new();
         for wp in self.p.gemv_widths.clone() {
             let Some(hc) = wp.hc.clone() else { continue };
             let base = format!("gemv_{}", wp.linear);
@@ -4334,13 +4335,13 @@ impl Ctx<'_> {
                                 bad.push(format!("TOKENS {rows:?} DIFFER FROM M = 1 ({label} tokens, combine {combine})"));
                             }
                         }
-                        if chain && label == "distinct" {
+                        if chain {
                             let pairs: Vec<[Vec<usize>; 2]> = launch_width(toks, combine, HC_CHAINED_PAIRS, true)?.iter().map(|got| differ(got, &one, &want)).collect();
                             for (o, bad) in [&mut pre_bad, &mut bad].into_iter().enumerate() {
                                 let off = pairs.iter().filter(|p| !p[o].is_empty()).count();
                                 let rows: Vec<usize> = (0..m).filter(|t| pairs.iter().any(|p| p[o].contains(t))).collect();
                                 if off > 0 {
-                                    bad.push(format!("TOKENS {rows:?} DIFFER FROM M = 1 PDL-CHAINED (in {off} of {HC_CHAINED_PAIRS} pairs, combine {combine})"));
+                                    bad.push(format!("TOKENS {rows:?} DIFFER FROM M = 1 PDL-CHAINED (in {off} of {HC_CHAINED_PAIRS} pairs, {label} tokens, combine {combine})"));
                                 }
                             }
                         }
@@ -4478,31 +4479,53 @@ impl Ctx<'_> {
                 };
                 Some(t)
             } else { None };
-            if let Some((kp, fp)) = pre.filter(|_| !pre_rows.contains(&wp.rows)) {
-                pre_rows.push(wp.rows);
-                // Its time alone. The down's row, next, has the pair's, which is what a step pays.
-                let us = if self.o.bench {
-                    let (st, blk, ij, nw) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * h)?, s.alloc_zeros::<u16>(m * ys)?, s.alloc_zeros::<f32>(r)?);
-                    let (mut so, mut no) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * r)?);
-                    Some(time_us_rotated(&s, self.ev()?, 30, |_| {
-                        unsafe { s.launch_builder(fp).arg(&st).arg(&blk).arg(&ij).arg(&nw).arg(&mut so).arg(&mut no).launch(cfg(kp.grid, kp.block, kp.dyn_smem))? };
-                        Ok(())
-                    })?)
-                } else { None };
-                let chained = if self.waits(&kp.entry) && self.waits(&k.entry) { ", plain and PDL-chained" } else { "" };
-                let case = format!("M {m}, combine and norm of {sn} x {h} for both downs, {}", if pre_bad.is_empty() {
-                    format!("every token has the M = 1 down's state and normalized streams (distinct tokens and all tokens equal, with and without combine{chained})")
-                } else { pre_bad.join("; ") });
-                // State, block output and norm weights read; they stay in L2.
-                self.push(&kp.entry, case, if pre_bad.is_empty() { pre_err } else { f64::INFINITY }, us, (m * (r + h) * 2 + r * 4) as f64);
+            if let Some((kp, fp)) = pre {
+                if !pre_rows.contains_key(&wp.rows) {
+                    // Its time alone. The down's row has the pair's, which is what a step pays.
+                    let us = if self.o.bench {
+                        let (st, blk, ij, nw) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * h)?, s.alloc_zeros::<u16>(m * ys)?, s.alloc_zeros::<f32>(r)?);
+                        let (mut so, mut no) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * r)?);
+                        Some(time_us_rotated(&s, self.ev()?, 30, |_| {
+                            unsafe { s.launch_builder(fp).arg(&st).arg(&blk).arg(&ij).arg(&nw).arg(&mut so).arg(&mut no).launch(cfg(kp.grid, kp.block, kp.dyn_smem))? };
+                            Ok(())
+                        })?)
+                    } else { None };
+                    let chained = if self.waits(&kp.entry) && self.waits(&k.entry) { ", plain and PDL-chained" } else { "" };
+                    // State, block output and norm weights read; they stay in L2.
+                    pre_rows.insert(wp.rows, HcPreRow { entry: kp.entry.clone(), shape: format!("{sn} x {h}"), chained, downs: vec![], err: 0.0, bad: vec![],
+                        us, bytes: (m * (r + h) * 2 + r * 4) as f64 });
+                }
+                if let Some(row) = pre_rows.get_mut(&wp.rows) {
+                    row.downs.push(base.clone());
+                    row.err = row.err.max(pre_err);
+                    row.bad.extend(pre_bad.iter().map(|b| format!("behind {base}: {b}")));
+                }
             }
             // The down's row launches both kernels, so it depends on both.
             let mut covers = vec![entry.as_str()];
             covers.extend(pre.map(|(kp, _)| kp.entry.as_str()));
             self.push_covering(&entry, &covers, case, if bad.is_empty() { err } else { f64::INFINITY }, us, bytes as f64);
         }
+        for (m, row) in pre_rows {
+            let case = format!("M {m}, combine and norm of {} for {}, {}", row.shape, row.downs.join(" and "), if row.bad.is_empty() {
+                format!("every token has the M = 1 down's state and normalized streams (distinct tokens and all tokens equal, with and without combine{})", row.chained)
+            } else { row.bad.join("; ") });
+            self.push(&row.entry, case, if row.bad.is_empty() { row.err } else { f64::INFINITY }, row.us, row.bytes);
+        }
         Ok(())
     }
+}
+
+/// What `hc_widths` reports for one `hc_down_pre_m<M>`, gathered over the downs that launch it.
+struct HcPreRow {
+    entry: String,
+    shape: String,
+    chained: &'static str,
+    downs: Vec<String>,
+    err: f64,
+    bad: Vec<String>,
+    us: Option<f64>,
+    bytes: f64,
 }
 
 /// PDL-chained launch pairs the width-M HyperConnection down's check reads. A read before the wait
