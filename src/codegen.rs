@@ -3218,89 +3218,113 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 }
 "#;
 
-/// The width-M HyperConnection down (design D2): `HC_DOWN`'s per-token work for M tokens in order,
-/// the row's weights loaded once. Token m reads `state + m R`, `block + m H` and `inj + m YS`, and
-/// writes `y[m YS + row]`; CTA 0 writes token m's combined state and normalized streams at `m R`.
-/// YS, the token stride of every width down's output, is `hc_down_inject`'s N, so the inject and
-/// final downs, the next mixer's injection read and `HC_UP_ROWS` agree on one layout. Three
-/// placeholders take the weights' storage: `@BF12NS@` (namespace additions), `@WPARAMS@` (weight
-/// parameters) and `@WLOAD@` (the prologue that leaves the row's BF16 bits in `uint4 w[S]`), filled
-/// from `HC_DOWN_ROWS_BF16` or `HC_DOWN_ROWS_BF12`, so both storages run one per-token body.
+/// The width-M HyperConnection down runs as two kernels, `HC_DOWN_PRE` then `HC_DOWN_ROWS`, so each
+/// token's combine and grouped RMSNorm run once per launch pair instead of once in every row's CTA.
+/// This one is `hc_down_pre_m<M>`, shared by the inject and final downs: CTA (m, s) combines and
+/// normalizes stream s of token m. Token m reads `state + m R`, `block + m H` and `inj + m YS`, and its
+/// combined state and normalized streams go to `m R`. Each thread holds the same 8 elements, and every
+/// sum runs in the same order, as in `HC_DOWN`, so both outputs have its bits.
+///
+/// The buffers an earlier kernel of the step writes are not `__restrict__`, here and in
+/// `HC_DOWN_ROWS`: for a `const T* __restrict__` parameter nvcc emits `ld.global.nc`, and `ptxas`
+/// 13.0.88 moved such loads above `griddepcontrol.wait` (hyperconnection.md, "Tried").
+const HC_DOWN_PRE: &str = r#"
+namespace @NS@ {
+constexpr int H = @H@, S = @S@, R = S * H, HC = H / 8, NW = HC / 32, M = @M@, YS = @YS@;
+constexpr float EPS = @EPS@;
+static_assert(H % 256 == 0 && HC <= 1024 && S <= YS, "HyperConnection down shape");
+}
+// Width-M HyperConnection down, first of two kernels: HC_DOWN's combine and grouped RMSNorm, one CTA per
+// token and stream. state, block and inj are not __restrict__: they are written by the previous kernel, and
+// ptxas may move a load it is told is constant above pdl_entry().
+extern "C" __global__ void __launch_bounds__(@NS@::HC)
+@ENTRY@(const bf16* state, const bf16* block, const bf16* inj, const float* __restrict__ nw,
+    bf16* __restrict__ state_out, bf16* __restrict__ norm_out) {
+  using namespace @NS@;
+  __shared__ float red[NW];
+  const int m = blockIdx.x / S, s = blockIdx.x % S, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  const size_t c = (size_t)m * (R / 8) + s * HC + t;
+  const float4 w0 = reinterpret_cast<const float4*>(nw + s * H)[2 * t], w1 = reinterpret_cast<const float4*>(nw + s * H)[2 * t + 1];
+  pdl_entry();
+  const uint4 sv = reinterpret_cast<const uint4*>(state)[c];
+  const uint4 bv = block ? reinterpret_cast<const uint4*>(block)[(size_t)m * HC + t] : make_uint4(0, 0, 0, 0);
+  const bf16* se = reinterpret_cast<const bf16*>(&sv);
+  const bf16* be = reinterpret_cast<const bf16*>(&bv);
+  const float g = block ? 2.f / (1.f + __expf(-__bfloat162float(inj[(size_t)m * YS + s]) / S)) : 0.f;
+  uint4 cb;
+  bf16* ce = reinterpret_cast<bf16*>(&cb);
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    ce[j] = block ? __float2bfloat16(__bfloat162float(se[j]) + g * __bfloat162float(be[j])) : se[j];
+    const float v = __bfloat162float(ce[j]);
+    ss += v * v;
+  }
+  ss = warp_sum(ss);
+  if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  float tot = 0.f;
+#pragma unroll
+  for (int q = 0; q < NW; ++q) tot += red[q];
+  const float rr = rsqrtf(tot / H + EPS);
+  const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+  uint4 xn = cb;
+  bf16* xe = reinterpret_cast<bf16*>(&xn);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) { const float u = __bfloat162float(xe[j]) * rr; xe[j] = __float2bfloat16(u + u * wv[j]); }
+  reinterpret_cast<uint4*>(state_out)[c] = cb;
+  reinterpret_cast<uint4*>(norm_out)[c] = xn;
+}
+"#;
+
+/// The second kernel of the width-M HyperConnection down: one CTA per output row, the row's weights
+/// loaded once, then `HC_DOWN`'s dot product with each of the M tokens' normalized streams
+/// (`HC_DOWN_PRE`'s output). Token m reads `normalized + m R` and writes `y[m YS + row]`. YS, the token
+/// stride of every width down's output, is `hc_down_inject`'s N, so the inject and final downs, the
+/// next mixer's injection read and `HC_UP_ROWS` agree on one layout. Three placeholders take the
+/// weights' storage: `@BF12NS@` (namespace additions), `@WPARAMS@` (weight parameters) and `@WLOAD@`
+/// (the prologue that leaves the row's BF16 bits in `uint4 w[S]`), filled from `HC_DOWN_ROWS_BF16` or
+/// `HC_DOWN_ROWS_BF12`, so both storages run one per-token body.
 const HC_DOWN_ROWS: &str = r#"
 namespace @NS@ {
 constexpr int N = @N@, H = @H@, S = @S@, L = @L@, R = S * H, HC = H / 8, NW = HC / 32, M = @M@, YS = @YS@;
-constexpr float EPS = @EPS@;
-static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S && N <= YS, "HyperConnection down shape");
+static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S && N <= YS && M <= HC, "HyperConnection down shape");
 @BF12NS@}
-// Width-M HyperConnection down: HC_DOWN's combine, grouped RMSNorm and row dot product for each of
-// M tokens in order, one CTA per output row, the row's weights read once for all M tokens.
+// Width-M HyperConnection down, second of two kernels: HC_DOWN's row dot product with each of M tokens'
+// normalized streams, one CTA per output row, the row's weights read once for all M tokens. normed is not
+// __restrict__: the previous kernel writes it, and ptxas may move a load it is told is constant above
+// pdl_entry().
 extern "C" __global__ void __launch_bounds__(@NS@::HC)
-@ENTRY@(@WPARAMS@const bf16* __restrict__ state, const bf16* __restrict__ block,
-    const bf16* __restrict__ inj, const float* __restrict__ nw, bf16* __restrict__ state_out, bf16* __restrict__ norm_out,
-    bf16* __restrict__ y) {
+@ENTRY@(@WPARAMS@const bf16* normed, bf16* __restrict__ y) {
   using namespace @NS@;
-  __shared__ float red[S][NW];
-  __shared__ float rsum[NW];
+  __shared__ float rsum[M][NW];
   const int row = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
 @WLOAD@  pdl_entry();
 #pragma unroll 1
   for (int m = 0; m < M; ++m) {
-    const bf16* const st = state + (size_t)m * R;
-    const bf16* const bl = block ? block + (size_t)m * H : nullptr;
-    const bf16* const ij = inj + (size_t)m * YS;
-    uint4 cb[S];
-    float ss[S];
-    const uint4 bv = bl ? reinterpret_cast<const uint4*>(bl)[t] : make_uint4(0, 0, 0, 0);
-    const bf16* be = reinterpret_cast<const bf16*>(&bv);
+    const uint4* x = reinterpret_cast<const uint4*>(normed + (size_t)m * R);
+    uint4 xn[S];
 #pragma unroll
-    for (int s = 0; s < S; ++s) {
-      const uint4 sv = reinterpret_cast<const uint4*>(st)[s * HC + t];
-      const bf16* se = reinterpret_cast<const bf16*>(&sv);
-      const float g = bl ? 2.f / (1.f + __expf(-__bfloat162float(ij[s]) / S)) : 0.f;
-      bf16* c = reinterpret_cast<bf16*>(&cb[s]);
-      ss[s] = 0.f;
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        c[j] = bl ? __float2bfloat16(__bfloat162float(se[j]) + g * __bfloat162float(be[j])) : se[j];
-        const float v = __bfloat162float(c[j]);
-        ss[s] += v * v;
-      }
-    }
-#pragma unroll
-    for (int s = 0; s < S; ++s) { const float v = warp_sum(ss[s]); if (lane == 0) red[s][warp] = v; }
-    __syncthreads();
+    for (int s = 0; s < S; ++s) xn[s] = x[s * HC + t];
     float acc = 0.f;
 #pragma unroll
     for (int s = 0; s < S; ++s) {
-      float tot = 0.f;
-#pragma unroll
-      for (int q = 0; q < NW; ++q) tot += red[s][q];
-      const float rr = rsqrtf(tot / H + EPS);
-      const float4 w0 = reinterpret_cast<const float4*>(nw + s * H)[2 * t], w1 = reinterpret_cast<const float4*>(nw + s * H)[2 * t + 1];
-      const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-      uint4 xn = cb[s];
-      bf16* v = reinterpret_cast<bf16*>(&xn);
-#pragma unroll
-      for (int j = 0; j < 8; ++j) { const float u = __bfloat162float(v[j]) * rr; v[j] = __float2bfloat16(u + u * wv[j]); }
-      if (row == 0) {
-        reinterpret_cast<uint4*>(state_out + (size_t)m * R)[s * HC + t] = cb[s];
-        reinterpret_cast<uint4*>(norm_out + (size_t)m * R)[s * HC + t] = xn;
-      }
       const bf16* we = reinterpret_cast<const bf16*>(&w[s]);
+      const bf16* v = reinterpret_cast<const bf16*>(&xn[s]);
       float p = 0.f;
 #pragma unroll
       for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we[j]), __bfloat162float(v[j]), p);
       acc += p;
     }
     acc = warp_sum(acc);
-    if (lane == 0) rsum[warp] = acc;
-    __syncthreads();
-    if (t == 0) {
-      float sum = 0.f;
+    if (lane == 0) rsum[m][warp] = acc;
+  }
+  __syncthreads();
+  if (t < M) {  // thread m finishes token m
+    float sum = 0.f;
 #pragma unroll
-      for (int q = 0; q < NW; ++q) sum += rsum[q];
-      y[(size_t)m * YS + row] = __float2bfloat16(sum);
-    }
+    for (int q = 0; q < NW; ++q) sum += rsum[t][q];
+    y[(size_t)t * YS + row] = __float2bfloat16(sum);
   }
 }
 "#;
@@ -3313,7 +3337,7 @@ const HC_DOWN_ROWS_BF16: [(&str, &str); 3] = [("BF12NS", ""), ("WPARAMS", "const
   for (int s = 0; s < S; ++s) w[s] = __ldcs(wr + s * HC + t);
 "#)];
 
-/// The 12-bit fill of `HC_DOWN_ROWS` (`HC_DOWN_BF12_ARGS`): `HC_DOWN_BF12`'s by-thread loads, then
+/// The 12-bit fill of `HC_DOWN_ROWS` (`HC_DOWN_ROWS_BF12_ARGS`): `HC_DOWN_BF12`'s by-thread loads, then
 /// each stream's 8 weights decoded once per launch, before the dependency wait, and packed into
 /// the BF16 bits the BF16 fill loads (`decode8` leaves the low 16 bits of each float zero, so the
 /// shift is exact). Every token then runs the BF16 width kernel's arithmetic on the same bits, and
@@ -4081,6 +4105,11 @@ fn fp4_entry(entry: String, f: &crate::plan::Fp4Gemv) -> KernelEntry {
 /// Arguments of the HyperConnection down and up kernels, in launch order.
 pub const HC_DOWN_ARGS: [&str; 9] = ["W_down", "W_inject", "state", "block_output", "injection", "norm_weight", "state_out", "normalized", "y"];
 pub const HC_UP_ARGS: [&str; 4] = ["W_up", "down", "normalized", "out"];
+/// Arguments of the width-M HyperConnection down's two kernels, in launch order: `hc_down_pre_m<M>`,
+/// then `gemv_hc_down_*_m<M>` with its weights in BF16 or in the 12-bit form.
+pub const HC_DOWN_PRE_ARGS: [&str; 6] = ["state", "block_output", "injection", "norm_weight", "state_out", "normalized"];
+pub const HC_DOWN_ROWS_ARGS: [&str; 4] = ["W_down", "W_inject", "normalized", "y"];
+pub const HC_DOWN_ROWS_BF12_ARGS: [&str; 8] = ["P_down", "table_down", "escapes_down", "P_inject", "table_inject", "escapes_inject", "normalized", "y"];
 
 /// Whether a packed HyperConnection linear has the 12-bit down kernel: a down linear of 4 streams
 /// whose width has the by-thread layout. Any other packed HyperConnection linear gets no kernel,
@@ -4110,9 +4139,27 @@ pub fn hc_down_stride(p: &Plan) -> u32 {
         .unwrap_or_else(|| p.gemv.iter().filter(|g| g.hc.as_ref().is_some_and(|h| h.kind == "down")).map(|g| g.n).max().unwrap_or(0))
 }
 
+/// The entry of the kernel a width-M HyperConnection down runs behind (`HC_DOWN_PRE`).
+pub fn hc_down_pre_entry(rows: u32) -> String { format!("hc_down_pre_m{rows}") }
+
+/// Arguments of a width-M HyperConnection down's row kernel in the storage of `g`.
+fn hc_down_rows_args(g: &crate::plan::GemvPlan) -> Vec<&'static str> {
+    if g.bf12 { HC_DOWN_ROWS_BF12_ARGS.to_vec() } else { HC_DOWN_ROWS_ARGS.to_vec() }
+}
+
+/// `hc_down_pre_m<M>`'s source and manifest entry, for the mixers of down linear `g`.
+fn hc_down_pre(g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, eps: f64, ys: u32) -> (String, KernelEntry) {
+    let entry = hc_down_pre_entry(g.rows);
+    let src = fill(HC_DOWN_PRE, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("H", hc.hidden.to_string()), ("S", hc.streams.to_string()),
+        ("M", g.rows.to_string()), ("YS", ys.to_string()), ("EPS", format!("{eps:e}f"))]);
+    let k = KernelEntry { entry, file: "model.cu".into(), grid: [hc.streams * g.rows, 1, 1], block: hc.hidden / 8, dyn_smem: 0,
+        status: "generated", args: HC_DOWN_PRE_ARGS.to_vec() };
+    (src, k)
+}
+
 /// The source of the width-M HyperConnection kernel `g` (`gemv_hc_*_m<M>`): for a down linear
 /// stored in 12 bits (`GemvPlan::bf12`), the 12-bit fill of `HC_DOWN_ROWS`.
-fn hc_width_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, eps: f64, ys: u32) -> String {
+fn hc_width_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, ys: u32) -> String {
     let common = [("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("H", hc.hidden.to_string()), ("S", hc.streams.to_string()),
         ("L", hc.lowrank.to_string()), ("WARPS", g.warps_per_block.to_string()), ("M", g.rows.to_string()), ("YS", ys.to_string())];
     match hc.kind {
@@ -4121,7 +4168,7 @@ fn hc_width_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcG
             let storage = if g.bf12 { HC_DOWN_ROWS_BF12 } else { HC_DOWN_ROWS_BF16 };
             let kv: Vec<(&str, String)> = storage.iter().map(|&(k, v)| (k, v.to_string()))
                 .chain([("DECODE8", BF12_DECODE8.to_string())]).collect();
-            fill(HC_DOWN_ROWS, &[kv.as_slice(), common.as_slice(), &[("N", g.n.to_string()), ("EPS", format!("{eps:e}f"))]].concat())
+            fill(HC_DOWN_ROWS, &[kv.as_slice(), common.as_slice(), &[("N", g.n.to_string())]].concat())
         }
         _ => fill(HC_UP_ROWS, &common),
     }
@@ -4202,6 +4249,7 @@ fn whole_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crat
 /// The width variants of the BF16 and MXFP8 decode GEMVs (`Plan::gemv_widths`), appended after
 /// the M = 1 kernels: `gemv_<linear>_m<M>` for each variant whose M = 1 kernel `gemv_<linear>` was
 /// generated, `planned` with no source when its staged rows exceed the per-block shared memory.
+/// `hc_down_pre_m<M>` comes before the first HyperConnection down of each width.
 /// A variant of a linear with no standalone M = 1 GEMV (the router, the shared expert inside the
 /// MoE layer) is skipped here: its kernel class has its own width variants.
 fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
@@ -4211,9 +4259,12 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
         let Some(m1k) = kernels.iter().find(|k| k.entry == base) else { continue };
         if m1k.status != "generated" {
             // The M = 1 kernel is planned (its staged activation exceeds a block's shared memory, or
-            // its storage has no kernel yet): its width variants are listed as planned with its
-            // arguments, so the manifest still names every planned variant and verify skips them.
-            let (args, grid) = (m1k.args.clone(), g.hc.as_ref().map_or([g.grid, 1, 1], |h| h.grid));
+            // its storage has no kernel yet): its width variants are listed as planned with the
+            // arguments they would take, so the manifest still names every planned variant and verify
+            // skips them.
+            let down = g.hc.as_ref().is_some_and(|h| h.kind == "down");
+            let args = if down { hc_down_rows_args(g) } else { m1k.args.clone() };
+            let grid = g.hc.as_ref().map_or([g.grid, 1, 1], |h| h.grid);
             kernels.push(KernelEntry { entry: format!("{base}_m{}", g.rows), file: "model.cu".into(), grid, block: g.warps_per_block * 32,
                 dyn_smem: g.smem_bytes, status: "planned", args });
             continue;
@@ -4229,7 +4280,16 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
             _ => HC_UP_ARGS.to_vec(),
         });
         let fp4 = g.fp4.as_ref().filter(|_| m1 == FP4_ARGS);
-        let args = if g.mxfp8 && (m1 == MX8_ARGS || m1 == GDN_IN_PROJ_ARGS) || g.bf12 && m1 == BF12_ARGS || hc.is_some() || fp4.is_some() {
+        // The first width-M down pushes the kernel both downs run behind.
+        let down = hc.filter(|h| h.kind == "down");
+        if let Some(h) = down.filter(|_| !kernels.iter().any(|k| k.entry == hc_down_pre_entry(g.rows))) {
+            let (text, k) = hc_down_pre(g, h, p.model.rms_eps, hc_down_stride(p));
+            *src += &text;
+            kernels.push(k);
+        }
+        let args = if down.is_some() {
+            hc_down_rows_args(g)
+        } else if g.mxfp8 && (m1 == MX8_ARGS || m1 == GDN_IN_PROJ_ARGS) || g.bf12 && m1 == BF12_ARGS || hc.is_some() || fp4.is_some() {
             m1.clone()
         } else if !g.mxfp8 && !g.bf12 && g.hc.is_none() && g.fp4.is_none() && m1 == ["W", "x", "y"] {
             vec!["W", "x", "y"]
@@ -4241,7 +4301,7 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
         if fits {
             if g.mxfp8 && !std::mem::replace(&mut rows_helpers, true) { *src += MX8_ROWS_HELPERS; }
             *src += &match (hc, fp4) {
-                (Some(h), _) => hc_width_source(&entry, g, h, p.model.rms_eps, hc_down_stride(p)),
+                (Some(h), _) => hc_width_source(&entry, g, h, hc_down_stride(p)),
                 (None, Some(f)) => fp4_width_source(&entry, g, f),
                 (None, None) => width_source(&entry, g, conv),
             };

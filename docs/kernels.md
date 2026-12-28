@@ -205,6 +205,13 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   the grouped Gemma RMSNorm of each 2560-wide stream and the merged 324-row down GEMV, split by stream with a
   deterministic last-CTA merge. Up: scaled SiLU (`x/4`), the up GEMV, sigmoid and the gated mean over the 4 streams, with
   the gate logits kept in registers.
+- `hc_down_pre_m<M>`, then `gemv_hc_down_inject_m<M>` or `gemv_hc_down_final_m<M>` (M = 2..8, only with `--verify-rows`) —
+  the HyperConnection down for the M tokens of a speculative verify pass, as two kernels. The first combines and
+  normalizes each token's 4 streams once, one CTA per token and stream. The second runs one CTA per output row, which
+  loads its weights once and takes their dot product with every token's normalized streams. Each token gets the M = 1
+  kernel's bits. Buffers the previous kernel writes are not declared `__restrict__`: `ptxas` 13.0.88 moved loads of such
+  a parameter above the PDL wait. Both launches together, inject, 12-bit weights: 31.5 µs at M = 5 and 36.7 µs at M = 8,
+  where the single kernel before took 52.6 and 77.0 (spark-5, CUDA 13.0.88, isolated plain launches, SHA-1336).
 - `gemv_gdn_in_proj` (conv1d epilogue) and `gdn_recurrence` — Flash Next's Gated DeltaNet decode as two kernels per layer,
   following the fork's decode path and its BF16 rounding points. The fused MXFP8 input projection runs its 10,240 q, k
   and v rows through the depthwise causal conv1d (kernel 4) and SiLU and shifts the BF16 conv state. The recurrence runs
