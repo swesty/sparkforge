@@ -153,10 +153,11 @@ which measurements it rests on.
   separate question. Per-kernel and window times from a trace explain a step result but do not decide it, because
   under overlap a kernel's gain can stay hidden or be credited to a neighbour.
 
-  **Two kernels with identical output bits can be compared inside one run.** Capture the decode graph once per kernel over
-  the same memory, replay the graphs in a random order within each block of tokens, and time each replay with CUDA events.
-  Capture each kernel twice, so the same kernel against itself shows the noise. On SHA-974 one four-minute run gave the
-  step difference to about ±0.018 ms (95%), where separate runs scatter by about 0.085 ms (one standard deviation)
+  **Two kernels with identical output bits can be compared inside one run.** Capture four decode graphs over the same memory,
+  two with the base kernel (A1, A2) and two with the change (B1, B2). In each block of four tokens, replay each graph once, in a
+  random order, and time each replay with CUDA events. A block's difference is mean(A1, A2) minus mean(B1, B2); A1 minus A2
+  and B1 minus B2 are the same-kernel controls that show the noise. On SHA-974 one four-minute run (703 blocks) gave the step
+  difference to about ±0.018 ms (95%), where separate runs scatter by about 0.085 ms (one standard deviation)
   (measured: probes:SHA-974-gdn-in-proj-shape/README.md, `step/interleave.patch`, `step/judge.py`). It cannot see an effect
   that needs many steps in a row of one kernel, and it does not apply when the outputs differ.
 
