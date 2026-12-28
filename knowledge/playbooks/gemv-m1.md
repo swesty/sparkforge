@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: batch-1 decode GEMV (M = 1)
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). FlashInfer 0.7.7 GB10 numbers added 2026-12-16 (SHA-1267). Smaller storage for BF16 weights looked up 2026-12-18 and the 12-bit `lm_head` measured 2026-12-19 and 2026-12-20, the 12-bit HyperConnection down 2026-12-21, both the default since 2026-12-22 (SHA-916). Labels and source names are
+Last checked: 2026-12-02 (sparkforge `bcc88bb`; published work looked up the same day). FlashInfer 0.7.7 GB10 numbers added 2026-12-16 (SHA-1267). Smaller storage for BF16 weights looked up 2026-12-18 and the 12-bit `lm_head` measured 2026-12-19 and 2026-12-20, the 12-bit HyperConnection down 2026-12-21, both the default since 2026-12-22 (SHA-916). An MXFP8 GEMV on the BF16 tensor cores measured 2026-12-27 (SHA-1313). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** one token's `y = W x` for a dense weight matrix: BF16 (`GEMV`), MXFP8 (`GEMV_MX8`) and dense NVFP4
@@ -153,6 +153,7 @@ Caveats that apply to every row:
 | Each warp owns 4, 2 or 1 output rows (the most that still gives at least 4 CTAs per SM of work), activation staged once per CTA in shared memory, `__ldcs` weight loads | BF16 `GEMV` | 235–251 GB/s across days; the dense model decodes at the planner ceiling | measured: PR #1, PR #26; code: `src/codegen.rs` `GEMV`, `src/plan.rs` `plan_gemv` |
 | 1 row per warp against 2, 4 and 8 | MXFP8, 16,480 × 2,560 | 1 row per warp at least as fast, fewest registers | code: comment on `plan_gemv_mx8` in `src/plan.rs`, citing the PR #31 measurement |
 | Timing with all-zero scale bytes | MXFP8 `gemv_gdn_in_proj` | 262–263 GB/s, **invalid**: zero scales took a rare fast path. 246–248 GB/s with real scales | measured: PR #31 |
+| Weights expanded to BF16 and multiplied on `mma.sync m16n8k16` instead of CUDA cores, one kernel for 1 to 8 rows | MXFP8, the five Flash Next linears | M = 1 about level with the CUDA-core kernels in isolation (0.4–2.2% faster by median of three runs); not built, because its gain is at M = 8 (table in [gemv-m2-5.md](gemv-m2-5.md), "Tried") | measured: probes:SHA-1313-mxfp8-tc-gemv/README.md |
 | f64 chunk sums → f32 with f64 fallback → cold paths merged | MXFP8 small GEMVs | 187 → 150 → 170–171 → 183–185 GB/s (`gemv_shared_down`) | measured: PR #31 |
 | All loads of a 4-tile group issued before the math; scales as one word per lane plus shuffles | NVFP4 | 211–212 → 221–222 GB/s | measured: PR #20 |
 | One global scale per tile instead of 4 per lane | NVFP4 | 68 → 55 registers, 198 → 220–221 GB/s | measured: PR #20 |
