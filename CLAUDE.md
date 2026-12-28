@@ -27,7 +27,7 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
   (mirror), cloned at `~/Developer/experiments/sparkforge-probes` on m5. Each ticket gets a
   `SHA-<n>-<slug>/` directory, and each experiment has a README naming the command, the host and
   the PR.
-- **Scripts:** `save-run.sh`, `spark-sync.sh` and `spark-reap.sh` are in that repo's `tools/`
+- **Scripts:** `save-run.sh`, `spark-sync.sh`, `spark-reap.sh` and `spark-gpu.sh` are in that repo's `tools/`
   directory, not in sparkforge: `tools/spark-reap.sh` alone does not exist here. Run them as
   `~/Developer/experiments/sparkforge-probes/tools/<name>` from inside a sparkforge checkout; the
   `tools/<name>` forms below mean that path.
@@ -42,6 +42,15 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
   commit, environment and a source hash for each side under `runs/`. If the hashes differ, the
   spark-5 build was not this tree. Cite the run directory in the PR, and add the headline numbers to
   `runs/progression.md` after the merge.
+- **Take a turn on spark-5's GPU:** sessions share it, and a benchmark that overlaps other GPU work can read
+  more than twice its real time. `save-run.sh` and `spark-sync.sh --build` queue by themselves. Start anything
+  else that uses the GPU or builds there through `tools/spark-gpu.sh`: `timing SHA-<n> -- <cmd>` for
+  benchmarks and profiles (alone), `shared SHA-<n> -- <cmd>` for correctness checks and builds, and
+  `here timing SHA-<n> -- <script>` for a series run from m5 or a vLLM lane stop (still ask before every
+  stop). `status` shows who holds the GPU and who waits. Don't write another idle check. The sparkforge-probes
+  README has the details.
+- **Cite a timing only from a run whose `env.txt` says `gpu_shared: no`.** vLLM takes no turns, so a run can
+  still be disturbed; rerun it if it says `yes` or `unknown`.
 - **spark-5 directories:** each ticket builds and runs in its own `~/experiments/sparkforge-sha<n>`,
   created and refreshed only by `tools/spark-sync.sh <ticket>` from sparkforge-probes. The script
   mirrors the checkout (rsync `--delete`, so nothing hand-written survives there) and writes a
