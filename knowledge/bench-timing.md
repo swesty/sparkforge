@@ -53,7 +53,9 @@ Measured on spark-5, 2026-12-27, driver 580.178.04 (probes:SHA-1353-prefill-benc
 - **It is not the resident vLLM lane.** The block trace shows the same period and ran with the lane stopped.
 - **It is not the SM clock, the L2 eviction, or an idle gap.** The clock read just after each launch is flat across the
   period, and launches are slow about as often queued behind the eviction, behind another launch with no eviction, or after
-  a 1 ms or 10 ms gap (`launches-new-1.txt`). A 10 ms gap adds its own cost, up to about 13% on the shortest kernel.
+  a 1 ms or 10 ms gap (`launches-new-1.txt`). The clock the SMs count across a whole launch is flat too: on zeros, launches in the
+  window take 10–16% longer at a clock within 0.3% (measured: probes:SHA-1405-cpu-load/README.md). So it is not the clock drop that
+  CPU work causes ([gb10.md](gb10.md)). A 10 ms gap adds its own cost, up to about 13% on the shortest kernel.
 
 What it costs and where it acts (measured on spark-5, 2026-12-27, same driver, probes:SHA-1358-20ms-slowdown):
 
