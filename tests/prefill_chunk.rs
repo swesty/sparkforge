@@ -331,6 +331,8 @@ mod device {
     enum Ingest<'a> {
         /// In chunks of these lengths.
         Chunks(&'a [usize]),
+        /// The same, but with a bug: every chunk gets the PLE rows of the prompt's first tokens.
+        FirstRows(&'a [usize]),
         /// Token by token, as decode runs.
         Decode,
         /// Token by token with the inputs of GDN's and QSA's projections rounded to FP8, which a chunk's
@@ -369,6 +371,7 @@ mod device {
     }
 
     struct Setup<'a> {
+        dir: &'a std::path::Path,
         spec: &'a ModelSpec,
         ck: &'a Checkpoint,
         plan: &'a Plan,
@@ -466,28 +469,43 @@ mod device {
 
         /// Ingests `prompt`, then [`NEXT`] with decode.
         fn run(&self, prompt: &[u32], ingest: Ingest<'_>) -> After {
+            self.run_then(prompt, ingest, &NEXT)
+        }
+
+        /// Ingests `prompt`, then `next` with decode.
+        fn run_then(&self, prompt: &[u32], ingest: Ingest<'_>, next: &[u32]) -> After {
             let gather = |history: &[u32], range| self.gather(history, range);
             let stream = self.engine.stream().clone();
             let admission = self.memory.admit().unwrap();
             let device = self.memory.allocate(&stream, self.ck, &admission).unwrap();
             drop(admission);
+            // Before the prompt, as `generate` does it.
+            // SAFETY: the engine compiled this program, whose memory `device` is.
+            let mut graph = unsafe { DecodeGraph::capture(self.engine, stream.clone(), self.bound, self.memory, device, true) }.unwrap();
             if let Ingest::Rounded { w4a4 } = ingest {
-                (0..prompt.len()).for_each(|i| self.rounded_step(&stream, &device, prompt[i], &gather(&prompt[..=i], i..i + 1), w4a4));
+                (0..prompt.len()).for_each(|i| self.rounded_step(&stream, graph.device(), prompt[i], &gather(&prompt[..=i], i..i + 1), w4a4));
             }
-            if let Ingest::Chunks(chunks) = ingest {
+            // The tokens whose PLE rows a chunk at `range` gets.
+            let first = |range: &std::ops::Range<usize>| if let Ingest::FirstRows(_) = ingest { 0..range.len() } else { range.clone() };
+            if let Ingest::Chunks(chunks) | Ingest::FirstRows(chunks) = ingest {
                 assert_eq!(chunks.iter().sum::<usize>(), prompt.len());
-                let mut runner = ChunkRunner::new(self.engine, self.generated, self.program, self.bound, self.memory, &device, self.chunk).unwrap();
-                let ranges = ranges(chunks);
-                let rows: Vec<_> = ranges.iter().map(|range| gather(prompt, range.clone())).collect();
-                for (range, rows) in ranges.iter().zip(&rows) {
-                    // SAFETY: the memory is this run's own and holds the state of the positions before
-                    // `range`, and the prompt and its rows live until the stream is done.
-                    unsafe { runner.run(&prompt[range.clone()], range.start as u32, rows, range.end == prompt.len()) }.unwrap();
+                let mut runner = ChunkRunner::new(self.engine, self.generated, self.program, self.bound, self.memory, graph.device(), self.chunk).unwrap();
+                // SAFETY: the memory is this run's own and holds the state of the positions before each chunk.
+                unsafe {
+                    // Something for `clear` to clear.
+                    runner.run(&prompt[..1], 0, &gather(prompt, 0..1), true).unwrap();
+                    runner.clear().unwrap();
+                    let ranges = ranges(chunks);
+                    if ranges == sparkforge::engine::prefill::chunks(prompt.len(), self.chunk.tokens() as usize).unwrap() {
+                        runner.ingest(prompt, |range, out| { out.copy_from_slice(&gather(prompt, first(&range))); Ok(()) }).unwrap();
+                    } else {
+                        for range in ranges {
+                            runner.run(&prompt[range.clone()], range.start as u32, &gather(prompt, range.clone()), range.end == prompt.len()).unwrap();
+                        }
+                    }
                 }
                 stream.synchronize().unwrap();
             }
-            // SAFETY: the engine compiled this program, whose memory `device` is.
-            let mut graph = unsafe { DecodeGraph::capture(self.engine, stream, self.bound, self.memory, device, true) }.unwrap();
             let step = |graph: &mut DecodeGraph<'_>, history: &[u32]| {
                 graph.write_header("token", &history.last().unwrap().to_le_bytes()).unwrap();
                 graph.write_ple_rows(&gather(history, history.len() - 1..history.len())).unwrap();
@@ -505,7 +523,7 @@ mod device {
             };
             let mut history = prompt.to_vec();
             let mut logits = vec![floats(LOGITS, &graph.read(LOGITS).unwrap())];
-            for next in NEXT {
+            for &next in next {
                 sampled(&mut graph, logits.last().unwrap());
                 history.push(next);
                 step(&mut graph, &history);
@@ -516,20 +534,29 @@ mod device {
         }
     }
 
-    /// Loads the checkpoint `name` and hands `test` what a run needs.
+    /// Loads the checkpoint `name` and hands `test` what a run needs, and a prompt of 300 tokens.
     fn with_setup<T>(name: &str, storage: Bf16Storage, experts: &[u32], test: impl FnOnce(&Setup<'_>, &[u32]) -> T) -> T {
+        with_sizes(name, storage, experts, [CHUNK, CAPACITY], 300, test)
+    }
+
+    /// [`with_setup`] for chunks and a capacity of `sizes` tokens and a prompt of `length`.
+    fn with_sizes<T>(name: &str, storage: Bf16Storage, experts: &[u32], sizes: [u32; 2], length: usize, test: impl FnOnce(&Setup<'_>, &[u32]) -> T) -> T {
+        let [longest, capacity] = sizes;
         let (dir, spec, ck) = checkpoint(name, experts);
-        let plan = plan_of(&spec, storage);
+        let plan = plan::build_stored(&spec, &GB10, &PlanOpts { prefill_tokens: longest, ctx: capacity, verify_rows: vec![] }, storage).unwrap();
         let generated = codegen::generate(&plan);
         let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
         let bound = program.bind(&generated).unwrap();
-        let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, CAPACITY, 1, None).unwrap();
-        let chunk = ChunkPlan::new(&program, &bound, CAPACITY).unwrap();
-        let engine = Engine::load(&generated, "/usr/local/cuda/include").unwrap().on_new_stream().unwrap();
+        let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, capacity, 1, None).unwrap();
+        let chunk = ChunkPlan::new(&program, &bound, capacity).unwrap();
+        let engine = Engine::load(&generated, "/usr/local/cuda/include").unwrap();
+        // SAFETY: everything runs on the engine's one new stream.
+        unsafe { engine.ctx().disable_event_tracking() };
+        let engine = engine.on_new_stream().unwrap();
         let mut rng = Rng(7);
         // Token 0 ends a sequence for the n-gram hash, and some land on both sides of a chunk edge.
-        let prompt: Vec<u32> = (0..300).map(|i| if i % 50 == 49 || i == 255 { 0 } else { 1 + (rng.next_u64() % 1023) as u32 }).collect();
-        let out = test(&Setup { spec: &spec, ck: &ck, plan: &plan, engine: &engine, generated: &generated, program: &program, bound: &bound, memory: &memory, chunk: &chunk }, &prompt);
+        let prompt: Vec<u32> = (0..length).map(|i| if i % 50 == 49 || i == 255 { 0 } else { 1 + (rng.next_u64() % 1023) as u32 }).collect();
+        let out = test(&Setup { dir: &dir, spec: &spec, ck: &ck, plan: &plan, engine: &engine, generated: &generated, program: &program, bound: &bound, memory: &memory, chunk: &chunk }, &prompt);
         std::fs::remove_dir_all(dir).unwrap();
         out
     }
@@ -581,6 +608,9 @@ mod device {
     /// The most that a chunk's experts may differ from decode's kernels on inputs rounded to FP4: 0.024 was
     /// measured, and 0.10 to 0.21 without that rounding. The checks also need the latter to be over twice this.
     const MAX_W4A4: f64 = 0.04;
+    /// The same for the logits with one later layer's experts on, whose input already differs a little: 0.12 to
+    /// 0.15 was measured.
+    const MAX_LATER_W4A4: f64 = 0.2;
 
     /// Decode's MoE kernels, on the very rows that a chunk's MoE stages read, give what the chunk wrote if
     /// they round the routed experts' inputs to FP4 as the checkpoint was quantized, and not if they keep
@@ -593,14 +623,14 @@ mod device {
             let device = setup.memory.allocate(&stream, setup.ck, &setup.memory.admit().unwrap()).unwrap();
             let hidden = setup.spec.hidden as usize;
             let chunks = ranges(&[CHUNK as usize, 44]);
-            let rows: Vec<_> = chunks.iter().map(|range| setup.gather(prompt, range.clone())).collect();
             let mut stages = vec![];
             let mut runner = ChunkRunner::new(setup.engine, setup.generated, setup.program, setup.bound, setup.memory, &device, setup.chunk).unwrap();
-            for (range, rows) in chunks.iter().zip(&rows) {
+            for range in &chunks {
+                let rows = setup.gather(prompt, range.clone());
                 // SAFETY: the memory is this test's own and holds the state of the positions before `range`,
-                // each read waits for the stage, and the prompt and its rows live until the stream is done.
+                // and each read waits for the stage.
                 unsafe {
-                    runner.run_watched(&prompt[range.clone()], range.start as u32, rows, range.end == 300, |stage, buffers| {
+                    runner.run_watched(&prompt[range.clone()], range.start as u32, &rows, range.end == 300, |stage, buffers| {
                         if let Stage::Moe { .. } = stage {
                             let (x, out) = buffers.moe(stage)?;
                             stages.push((stage, range, [x, out].map(|span| read::<u16>(&stream, span.ptr, range.len() * hidden))));
@@ -656,12 +686,83 @@ mod device {
             assert!(whole < bound && split < bound, "experts in {experts:?}: the logits differ by {whole:.4} and {split:.4}");
             assert!(experts.len() > 1 || w4a16 > 2.0 * bound, "W4A16 experts differ by only {w4a16:.4}, so this could not tell them from W4A4");
         }
-        // Splitting the prompt, for each later layer's experts alone, so that no other layer's hide an error.
+        // Each later layer's experts alone, so that no other layer's hide an error.
         for layer in 1..4 {
-            let [whole, split] = logits(&[layer], &[Ingest::Chunks(&[100]), Ingest::Chunks(&[41, 59])]).try_into().unwrap();
-            let splitting = rms(&split, &whole) / rms(&whole, silent);
-            println!("experts in [{layer}]: splitting the chunk changes {splitting:.4} of what they add to the logits");
+            let [want, whole, split] = logits(&[layer], &[w4a4, Ingest::Chunks(&[100]), Ingest::Chunks(&[41, 59])]).try_into().unwrap();
+            let effect = rms(&want, silent);
+            let [near, near_split, splitting] = [(&whole, &want), (&split, &want), (&split, &whole)].map(|(a, b)| rms(a, b) / effect);
+            println!("experts in [{layer}]: from W4A4 a chunk's logits differ by {near:.4} of what they add, two chunks' by {near_split:.4}; splitting changes {splitting:.4}");
+            assert!(near.max(near_split) < MAX_LATER_W4A4, "experts in [{layer}]: the logits differ by {near:.4} and {near_split:.4}");
             assert!(splitting < 0.3, "experts in [{layer}]: splitting the chunk changes {splitting:.4} of what they add");
         }
+    }
+
+    /// The four output ids of `generate` on `prompt`, and all that it printed.
+    fn generate(setup: &Setup<'_>, prompt: &[u32], extra: &[&str]) -> (Vec<u32>, String) {
+        let tokens = prompt.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).arg("generate").arg(setup.dir)
+            .args(["--tokens", &tokens, "--steps", "4"]).args(extra).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+        let ids: Vec<u32> = serde_json::from_str(text.lines().find_map(|l| l.strip_prefix("output ids: ")).unwrap()).unwrap();
+        (ids, text)
+    }
+
+    /// The runner's greedy tokens after `prompt`, if decode is fed `ids`, equal them.
+    fn assert_runner_gives(ids: &[u32], setup: &Setup<'_>, prompt: &[u32], chunks: &[usize]) {
+        let top: Vec<_> = setup.run_then(prompt, Ingest::Chunks(chunks), &ids[..3]).logits.iter().map(|l| greedy(l)).collect();
+        assert_eq!(ids, top, "the command's tokens and the runner's");
+    }
+
+    /// The sampler's choice: the lowest id of equal logits, which are common in BF16.
+    fn greedy(logits: &[f32]) -> u32 {
+        (0..logits.len()).rev().max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap() as u32
+    }
+
+    /// The command plans chunks of 16,384 tokens, so only a longer prompt takes it two.
+    #[test]
+    fn generate_runs_a_long_prompt_in_two_chunks() {
+        let longest = sparkforge::engine::prefill::CHUNK_TOKENS;
+        let length = longest as usize + 44;
+        with_sizes("chunk_generate_long", Bf16Storage::Checkpoint, &[], [longest, longest + 64], length, |setup, prompt| {
+            let chunks = [longest as usize, 44];
+            // Another token's PLE rows change the first output token about once in 20 times, so look for a last token where they do.
+            let told_apart = |&last: &u32| {
+                let prompt = [&prompt[..length - 1], &[last]].concat();
+                let [right, wrong] = [Ingest::Chunks(&chunks), Ingest::FirstRows(&chunks)].map(|ingest| setup.run_then(&prompt, ingest, &[]).logits.remove(0));
+                println!("last token {last}: the first tokens' PLE rows change the logits by {:.3} of their rms, the output token from {} to {}",
+                    rms(&wrong, &right) / rms(&right, &vec![0.0; right.len()]), greedy(&right), greedy(&wrong));
+                greedy(&right) != greedy(&wrong)
+            };
+            let last = (1..=90).find(told_apart).expect("no last token whose output shows which PLE rows a chunk got");
+            let prompt = [&prompt[..length - 1], &[last]].concat();
+            let (ids, text) = generate(setup, &prompt, &[]);
+            assert!(text.contains("(16428 prompt tokens in chunks of up to 16384"), "{text}");
+            assert_runner_gives(&ids, setup, &prompt, &chunks);
+        });
+    }
+
+    /// The command ingests a prompt as the runner does, whatever it times beside it, and decodes on from there.
+    #[test]
+    fn generate_decodes_on_from_its_prompt_chunks() {
+        with_setup("chunk_generate", Bf16Storage::Checkpoint, &[], |setup, prompt| {
+            let generate = |extra: &[&str]| generate(setup, prompt, extra);
+            let (ids, text) = generate(&[]);
+            assert!(text.contains("(300 prompt tokens in chunks of up to 300"), "{text}");
+            assert_runner_gives(&ids, setup, prompt, &[256, 44]);
+
+            // The timed prompts are another length, and one is longer than the prompt.
+            let (timed, text) = generate(&["--bench-prefill", "100,400"]);
+            assert_eq!(timed, ids, "after --bench-prefill");
+            for line in ["prefill 100 tokens: ", "prefill 400 tokens: "] {
+                assert!(text.contains(line), "{text}");
+            }
+            let seeded = ["--temperature", "8", "--seed", "4294967297"];
+            let (sampled, _) = generate(&seeded);
+            assert_ne!(sampled, ids);
+            assert_eq!(sampled, generate(&[&seeded[..], &["--bench-prefill", "100"]].concat()).0);
+            let (_, text) = generate(&["--token-by-token"]);
+            assert!(text.contains("(300 prompt tokens, token-by-token)"), "{text}");
+        });
     }
 }
