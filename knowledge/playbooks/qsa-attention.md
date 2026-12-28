@@ -5,7 +5,8 @@ Author: swesty
 
 # Playbook: QSA sparse attention and the indexer (decode and prefill)
 
-Last checked: 2026-12-27 (the prefill kernels, SHA-757; published QSA prefill work searched 2026-12-02 to 2026-12-27; before that
+Last checked: 2026-12-28 (SHA-1407: the prefill attention's score scale and `verify`'s checks, no new search);
+2026-12-27 (the prefill kernels, SHA-757; published QSA prefill work searched 2026-12-02 to 2026-12-27; before that
 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 (`bcc88bb`, PR #82 then open,
 since merged as `71ae378`) and again for FlashInfer v0.7.7 in SHA-1194; status lines corrected 2026-12-05; 2026-12-24,
 SHA-1318: one post and the papers it cites, not a new search;
@@ -222,6 +223,15 @@ probes:runs/2026-12-28-SHA-757-qsa-prefill-16k-nan).
 | `qsa_prefill_attention` | 13.1 ms | query norm and rotation, attention, output gate |
 | one layer | 15.6 ms | the three together |
 
+SHA-1407 moved the attention's `log2(e) / 16` from the query to the FP32 score, as in decode. That costs nothing measurable:
+old and new alternated three times took 13.58, 13.52, 13.50 and 13.78, 13.45, 13.46 ms (measured:
+probes:SHA-1407-qsa-prefill-checks/time-pair.txt). Alone it took 13.2 ms, and the layer 15.8 (measured:
+probes:runs/2026-12-28-SHA-1407-qsa-prefill-16k).
+
+**Do not scale the query before the dot product.** The scaled components are rounded to FP16 again, so products that should
+cancel do not, and two keys with equal scores get different weights. On two such keys the old kernel's output was off by 1.04 of
+the reference's largest value (measured: probes:SHA-1407-qsa-prefill-checks, bug 9). Random keys have no such ties and did not show it.
+
 - **Four neighbouring tokens share one read of K/V.** One token a block takes 31.4 ms, 2.4 times as long: it reads each K/V
   row for one token, and 12 heads leave 4 of the 16 rows of an MMA tile empty (measured, prototype).
 - **The attention is not waiting for memory.** Reading every tile from a few rows in L2 changes nothing. The matrix work alone
@@ -247,8 +257,13 @@ times NaN is NaN. When an output is NaN the block walks its list again with thos
 read one. Initializing the first walk's `mbarrier`s again hung on lists longer than one tile; separate barriers do not (measured:
 probes:SHA-757-qsa-prefill/mutants.txt). The cause is probably the missing `mbarrier.inval` or a late arrival (unverified).
 
-`verify` fails on eight of nine deliberately broken versions of these kernels (same file). The ninth reads unwritten positions
-after the chunk; the second walk keeps their NaN out of the outputs, so it costs time but gives no wrong value.
+`verify` fails on 12 of 13 deliberately broken versions of these kernels (measured: probes:SHA-1407-qsa-prefill-checks/bugs.txt).
+The other one reads unwritten positions after the chunk; the second walk keeps their NaN out of the outputs, so it costs time but gives no wrong value.
+
+**A key code two steps from the f64 reference can be correct.** The device forms norms in FP32. A norm next to a BF16 rounding
+tie can round the other way than in f64, and where the rotation's two products nearly cancel that moves the E4M3 code by more
+than one step. `verify` accepts such a code only if a tie gives exactly that value. On 23 seeds of 16,384 tokens, 13 had one
+or two in some row (measured: probes:SHA-1407-qsa-prefill-checks/seeds.txt).
 
 ## Published, not yet tried on GB10
 
