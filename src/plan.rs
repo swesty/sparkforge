@@ -1038,6 +1038,10 @@ pub struct HcPrefillPlan {
     pub up: HcPrefillTile,
     /// The plan stores down weights in 12 bits, so `hc_prefill_unpack` rebuilds a mixer's first.
     pub unpack: bool,
+    /// `hc_prefill_combine_down` replaces the combine and the down kernel ([`Plan::with_hc_one_pass`]).
+    /// Faster, but it applies the norm factor after a BF16 rounding that decode does after the factor.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub one_pass: bool,
 }
 
 /// One block of a mixer prefill product: `tokens` rows, `k` elements of K per step.
@@ -1111,7 +1115,7 @@ fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, t: &Target, notes: 
     let tile = |threads: u32, smem: u64, blocks_per_sm: u32| HcPrefillTile { tokens: tile, k, stages, threads, smem_bytes: smem as u32, blocks_per_sm };
     Some(HcPrefillPlan {
         tokens, hidden, streams, lowrank, combine_blocks: HC_PREFILL_ROW_BLOCKS_PER_SM * t.sm_count,
-        down: tile(down_threads, down_smem, 1), up: tile(up_threads, up_smem, 2), unpack,
+        down: tile(down_threads, down_smem, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass: false,
     })
 }
 
@@ -2536,6 +2540,24 @@ fn packs_down(m: &ModelSpec, ls: &[Linear], t: &Target, storage: Bf16Storage) ->
         }
     }
     Ok((packed, kept))
+}
+
+impl Plan {
+    /// This plan with the mixers' combine and down product in one pass over the streams
+    /// (`hc_prefill_combine_down`). Off by default: its rounding differs from decode's.
+    pub fn with_hc_one_pass(mut self) -> anyhow::Result<Plan> {
+        let Some(x) = &mut self.hc_prefill else {
+            let why = self.notes.iter().find(|n| n.starts_with("no mixer prefill plan"));
+            anyhow::bail!("the one-pass mixer needs a mixer prefill plan: {}", why.map_or("this model has no HyperConnection mixers", |n| n));
+        };
+        if !x.one_pass {
+            // A factor per token and a sum of squares per token and 8 elements of a step follow the stages.
+            let smem = x.down.smem_bytes + x.down.tokens * (1 + x.down.k / 8) * 4;
+            anyhow::ensure!(smem <= self.target.smem_per_block_optin, "hc_prefill_combine_down needs {smem} B of shared memory, a block has {} B", self.target.smem_per_block_optin);
+            (x.down.smem_bytes, x.one_pass) = (smem, true);
+        }
+        Ok(self)
+    }
 }
 
 /// `build` with BF16 storage chosen (`Bf16Storage`). `Checkpoint` gives `build`'s plan and never

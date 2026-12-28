@@ -165,6 +165,10 @@ same under `auto` as under `checkpoint`, which keeps every matrix as the checkpo
 64 such weights in a row, or more than one per 512 overall, fails the load with a message naming it under either;
 nothing falls back on its own (rerun with `--bf16-storage checkpoint`).
 
+`--hc-one-pass` (on `plan`, `emit`, `verify` and `generate`; off by default) runs the prompt's HyperConnection combine and
+down product in one kernel. It makes a 16,384-token prefill about 0.14 s faster, but it rounds at a different point than
+decode does. It stays off until a full accuracy benchmark passes (SHA-1430).
+
 "Done" for a kernel means `verify <config> --bench` passes on a GB10, with the host, CUDA version and
 numbers recorded in the PR. CI runs only `cargo test` and `cargo check --features cuda` because it has no GPU.
 
