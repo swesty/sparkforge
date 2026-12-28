@@ -551,17 +551,25 @@ mod device {
             ensure!(out.streams.bytes >= u64::from(start + count) * row && out.injections.bytes >= u64::from(count) * ys
                 && out.normalized.bytes >= u64::from(STREAM_ROWS) * row, "the final streams' buffers are too small for {} positions", start + count);
             let s = self.engine.stream();
+            // Every field is named: `CUmemorytype` has no zero variant, so an all-zero descriptor
+            // (`..std::mem::zeroed()`) is invalid and Rust aborts on building it.
             let copy = sys::CUDA_MEMCPY2D {
+                srcXInBytes: 0,
+                srcY: 0,
                 srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                srcHost: std::ptr::null(),
                 srcDevice: first[at("injection")?],
+                srcArray: std::ptr::null_mut(),
                 srcPitch: usize::try_from(streams * 2)?,
+                dstXInBytes: 0,
+                dstY: 0,
                 dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                dstHost: std::ptr::null_mut(),
                 dstDevice: out.injections.ptr,
+                dstArray: std::ptr::null_mut(),
                 dstPitch: usize::try_from(ys)?,
                 WidthInBytes: usize::try_from(streams * 2)?,
                 Height: count as usize,
-                // SAFETY: every other field is a plain integer or pointer, unused for device copies.
-                ..unsafe { std::mem::zeroed() }
             };
             // SAFETY: both ranges are live and hold `count` rows (checked above and in `decode_args`).
             unsafe { sys::cuMemcpy2DAsync_v2(&copy, s.cu_stream()) }.result().context("restriding the chunk's injections")?;
