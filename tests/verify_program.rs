@@ -316,3 +316,33 @@ fn the_verify_pass_matches_plain_decode_on_gb10() {
     assert!(rows.iter().all(|r| r.err == 0.0), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// On a GB10, index sharing across drafts (design D6) on the tiny checkpoint with random weights
+/// (`verify::shared_drafts`): the catch-up over the prompt, then drafts 2..k for every accepted
+/// count with `qsa_draft_selection` in place of the indexer. Each list equals the host model, no
+/// indexer state changes, attention matches the f64 reference, and the plain draft's own selection
+/// differs (the tiny indexer keeps 4 of the prompt's groups).
+#[cfg(feature = "cuda")]
+#[test]
+fn shared_drafts_reuse_the_catch_ups_selection_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_SHARED_DRAFTS").is_none() {
+        return;
+    }
+    use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
+    let dir = random_checkpoint("shared_drafts");
+    let resolved = resolve_checkpoint_dir(&dir).unwrap();
+    let spec = spec_from_checkpoint(&resolved, None, None).unwrap();
+    let ck = Checkpoint::open_dir(&resolved).unwrap();
+    let plan = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![], mtp: Some(4) });
+    let g = codegen::generate(&plan);
+    let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
+    let prompt: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
+    let rows = sparkforge::verify::shared_drafts(&plan, &g, &e, &ck, &prompt).unwrap();
+    for r in &rows {
+        println!("{:<18} {} {}", r.kernel, r.case, r.err);
+    }
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r.err < sparkforge::verify::TOL), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
+    assert!(rows[2].case.contains("differs"), "the control could not tell sharing from not sharing: {}", rows[2].case);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

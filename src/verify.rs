@@ -26,6 +26,8 @@ mod moe_layer_prefill;
 mod moe_prefill;
 mod accept;
 mod mtp_input;
+mod draft_selection;
+mod shared_drafts;
 mod mtp_layer;
 mod ple_rows;
 mod state_select;
@@ -41,6 +43,7 @@ fn gcd(a: usize, b: usize) -> usize {
 
 pub use crate::estimate::{max_err, max_err_scaled, token_estimate_us, Row};
 pub use mtp_layer::mtp_layer;
+pub use shared_drafts::shared_drafts;
 pub use verify_pass::verify_pass;
 
 pub struct Opts {
@@ -5367,6 +5370,8 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.gdn_recurrence().context("gdn recurrence")?;
     c.qsa_indexer().context("qsa indexer")?;
     c.qsa_attention().context("qsa sparse attention")?;
+    c.qsa_draft_selection().context("MTP draft selection reuse")?;
+    c.qsa_attention_shared().context("qsa sparse attention over a shared draft's list")?;
     c.qsa_append().context("qsa q/k norm, rope and kv append")?;
     c.ple_gather().context("ple ngram gather")?;
     c.ple_rows().context("ple ngram rows")?;

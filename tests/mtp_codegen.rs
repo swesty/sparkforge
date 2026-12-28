@@ -19,8 +19,8 @@ fn entry<'a>(g: &'a Generated, name: &str) -> &'a KernelEntry {
 }
 
 /// The kernels besides the MTP layer's that only speculation runs.
-const SPECULATION_ONLY: [&str; 8] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy",
-    "accept_sampled", "state_select", "ple_history_save"];
+const SPECULATION_ONLY: [&str; 10] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy",
+    "accept_sampled", "state_select", "ple_history_save", "qsa_sparse_attention_shared", "qsa_draft_selection"];
 
 fn source(g: &Generated) -> &str {
     &g.files[0].1
@@ -35,7 +35,7 @@ fn without_mtp_no_mtp_kernel_is_generated() {
         assert!(g.kernels.iter().all(|k| k.entry != name), "{name} without --mtp");
     }
     assert!(!source(&g).contains("ple_rows_ns") && !source(&g).contains("verify_rows_ns") && !source(&g).contains("accept_ns")
-        && !source(&g).contains("select_ns"));
+        && !source(&g).contains("select_ns") && !source(&g).contains("SHARED_WIDTH"));
 }
 
 /// The device PLE hash (design D5) is generated with the config's PLE shape: 16 heads of 8 per

@@ -155,6 +155,66 @@ fn flash_next_arena_holds_the_mtp_layers_buffers() {
     assert!(main.end <= own.start || own.end <= main.start, "the MTP layer's KV cache is its own");
 }
 
+/// A draft after the first with index sharing (design D6, task 4.3) launches no indexer kernel:
+/// `qsa_draft_selection` reads the catch-up's selections and positions and the accepted count, and
+/// the wide attention reads its list. Everything else is the plain draft's. It shares an arena with
+/// the step and the catch-up, its list sized for the reused selection and its tail.
+#[test]
+fn a_shared_draft_reads_the_catch_ups_selection_and_runs_no_indexer() {
+    let plan = flash_next(4, Bf16Storage::Auto);
+    let g = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let shared = program.bind_mtp_shared_from(&g, None).unwrap();
+    shared.require_complete().unwrap();
+    let all: Vec<&str> = shared.launches.iter().map(|l| l.kernel.entry.as_str()).collect();
+    assert!(all.iter().all(|e| !e.starts_with("qsa_index")), "{all:?}");
+    assert_eq!(entries(&shared, MtpPart::Qsa, 1), ["gemv_mtp_qsa_in_proj", "qsa_draft_selection",
+        "qsa_qk_norm_rope_kv_append", "qsa_sparse_attention_shared", "gemv_mtp_qsa_o_proj"]);
+    let plain = bind(&program, &g, 1);
+    let others = |b: &BoundDecode<'_>| -> Vec<String> {
+        b.launches.iter().filter(|l| l.stage != Stage::Mtp { part: MtpPart::Qsa, rows: 1 }).map(|l| format!("{} {:?}", l.kernel.entry, l.args)).collect()
+    };
+    assert_eq!(others(&shared), others(&plain), "only the sparse attention differs");
+
+    let st = |part, rows| Stage::Mtp { part, rows };
+    let find = |entry: &str| shared.launches.iter().find(|l| l.kernel.entry == entry).unwrap();
+    assert_eq!(find("qsa_draft_selection").args, [
+        Buffer::Output(st(MtpPart::Qsa, 5), "selected"),
+        Buffer::Output(st(MtpPart::Input, 5), "positions"),
+        Buffer::Scratch("accepted"),
+        Buffer::View(st(MtpPart::Input, 1), "positions", 0),
+        Buffer::Output(st(MtpPart::Qsa, 1), "shared_selected"),
+    ]);
+    assert_eq!(find("qsa_sparse_attention_shared").args[2], Buffer::Output(st(MtpPart::Qsa, 1), "shared_selected"));
+
+    let mut bound = program.bind(&g).unwrap();
+    for part in [program.bind_mtp_load(&g).unwrap(), bind(&program, &g, 5), shared] {
+        bound.extend(part);
+    }
+    let arena = program.arena(&bound, 4096, 1).unwrap();
+    let bytes = |arg| { let r = arena.range(arg).unwrap(); assert_eq!(r.start % 16, 0, "{arg:?}"); r.end - r.start };
+    // 2,051 selected positions and a tail of up to 4, padded to 16 bytes.
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::Qsa, 1), "shared_selected")), 8_224);
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::Qsa, 5), "selected")), 5 * 8_208);
+    assert_eq!(bytes(Buffer::Scratch("accepted")), 16);
+}
+
+/// A shared draft binds only with the MTP layer planned, and its arena sizes the catch-up's buffers
+/// it reads even when the catch-up is bound elsewhere.
+#[test]
+fn index_sharing_is_for_a_draft() {
+    let plan = flash_next(4, Bf16Storage::Auto);
+    let g = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let mut bound = program.bind(&g).unwrap();
+    bound.extend(program.bind_mtp_shared_from(&g, None).unwrap());
+    // Without the catch-up the arena still sizes its buffers (it is the caller's to run it first).
+    program.arena(&bound, 4096, 1).unwrap();
+    let plain = plan::build(&plan.model, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None });
+    let program = DecodeProgram::build(&plain, 1).unwrap();
+    assert!(program.bind_mtp_shared_from(&codegen::generate(&plain), None).unwrap_err().to_string().contains("no MTP layer"));
+}
+
 /// The tiny hybrid checkpoint's MTP layer through the decode load: its BF16 attention projections
 /// and shared gate/up stack in checkpoint row order, once for both widths, every bound weight is
 /// allocated, and the bytes loaded equal the plain load's (spec weight-loading).

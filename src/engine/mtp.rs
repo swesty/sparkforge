@@ -94,6 +94,21 @@ impl DecodeProgram<'_> {
 
     /// [`Self::bind_mtp`], its token and streams read from `inputs` when given.
     pub fn bind_mtp_from<'a>(&self, generated: &'a Generated, rows: u32, inputs: Option<MtpInputs>) -> Result<BoundDecode<'a>> {
+        self.bind_mtp_rows(generated, rows, inputs, false)
+    }
+
+    /// A draft after the first with index sharing (design D6): [`Self::bind_mtp_from`] at one row,
+    /// but in place of the indexer (`qsa_index_prep`, `qsa_index_select`) `qsa_draft_selection`
+    /// takes the selection the catch-up recorded for row j = `Scratch("accepted")`
+    /// (`Output(Mtp { Qsa, drafts + 1 }, "selected")`, anchored at that row's position) and appends
+    /// the draft's causal tail, and `qsa_sparse_attention_shared` attends over it. The catch-up must
+    /// run before it in the same arena. No raw index key or compressed key is written for the draft,
+    /// as in b12x's reuse.
+    pub fn bind_mtp_shared_from<'a>(&self, generated: &'a Generated, inputs: Option<MtpInputs>) -> Result<BoundDecode<'a>> {
+        self.bind_mtp_rows(generated, 1, inputs, true)
+    }
+
+    fn bind_mtp_rows<'a>(&self, generated: &'a Generated, rows: u32, inputs: Option<MtpInputs>, share: bool) -> Result<BoundDecode<'a>> {
         use Buffer::{Layer, ModelWeight, Null, Output, Packed, Scratch, View, Weight};
         use MtpPart::{Head, Input, MixAttention, MixFinal, MixMoe, Moe, Qsa};
         let plan = self.plan;
@@ -103,6 +118,7 @@ impl DecodeProgram<'_> {
             "the MTP layer runs at 1 row (a draft) or {} (the catch-up), not {rows}",
             mt.drafts + 1
         );
+        ensure!(!share || rows == 1, "index sharing applies to a draft (1 row), not {rows} rows");
         let h = plan.model.hybrid.as_ref().context("the MTP layer needs a hybrid plan")?;
         let (hidden, lowrank) = (u64::from(plan.model.hidden), u64::from(h.hc.lowrank));
         let rb = self.mtp_row_bytes()?;
@@ -185,7 +201,17 @@ impl DecodeProgram<'_> {
         ])?;
         let projection = |i| row_view(Qsa, "projection", rb.projection, i);
         let (ring, comp) = (Layer(layer, "qsa_raw_ring"), Layer(layer, "qsa_compressed_keys"));
-        for i in 0..rows {
+        let catch_up = |part| Stage::Mtp { part, rows: mt.drafts + 1 };
+        if share {
+            b.add(st(Qsa), "qsa_draft_selection", &[
+                ("rows", Output(catch_up(Qsa), "selected")),
+                ("anchors", Output(catch_up(Input), "positions")),
+                ("accepted", Scratch("accepted")),
+                ("pos_p", position(0)),
+                ("selected", out(Qsa, "shared_selected")),
+            ])?;
+        }
+        for i in (0..rows).filter(|_| !share) {
             b.add(st(Qsa), "qsa_index_prep", &[
                 ("idx_qk", View(st(Qsa), "projection", u64::from(i) * rb.projection + rb.index_offset)),
                 ("q_w", w(Qsa, "indexer.q_layernorm.weight")),
@@ -216,11 +242,13 @@ impl DecodeProgram<'_> {
                 ("values", values),
             ])?;
         }
+        let attention = if share { "qsa_sparse_attention_shared" } else { "qsa_sparse_attention" };
+        let selected = |i| if share { out(Qsa, "shared_selected") } else { row_view(Qsa, "selected", rb.selected, i) };
         for i in 0..rows {
-            b.add(st(Qsa), "qsa_sparse_attention", &[
+            b.add(st(Qsa), attention, &[
                 ("q", row_view(Qsa, "queries", rb.queries, i)),
                 ("projection", projection(i)),
-                ("selected", row_view(Qsa, "selected", rb.selected, i)),
+                ("selected", selected(i)),
                 ("position", position(i)),
                 ("keys", keys),
                 ("values", values),
@@ -343,7 +371,11 @@ impl DecodeProgram<'_> {
         let size = match arg {
             Layer(_, name) if MTP_NORMS.iter().any(|&(_, n)| n == name) => self.mtp_norm_bytes(),
             Output(Stage::Mtp { part, rows: of }, name) => {
-                ensure!(of == rows, "an MTP launch at {rows} rows reads {arg:?}");
+                // A shared draft reads the catch-up's selections and positions (design D6).
+                let catch_up = launch.kernel.entry == "qsa_draft_selection" && of == mt.drafts + 1
+                    && matches!((part, name), (MtpPart::Qsa, "selected") | (MtpPart::Input, "positions"));
+                ensure!(of == rows || catch_up, "an MTP launch at {rows} rows reads {arg:?}");
+                let r = u(of);
                 match (part, name) {
                     (MtpPart::Input, "tokens") => r * 4,
                     (MtpPart::Input, "positions") => r * u128::from(ROW_POSITION_BYTES),
@@ -357,6 +389,7 @@ impl DecodeProgram<'_> {
                     (MtpPart::Qsa, "projection") => r * u128::from(rb.projection),
                     (MtpPart::Qsa, "index_queries") => r * u128::from(rb.index_queries),
                     (MtpPart::Qsa, "selected") => r * u128::from(rb.selected),
+                    (MtpPart::Qsa, "shared_selected") => (u(h.qsa.selected_positions() + mt.drafts) * 4).next_multiple_of(16),
                     (MtpPart::Qsa, "queries" | "attention") => r * u128::from(rb.queries),
                     (MtpPart::Qsa | MtpPart::Moe, "block") => r * hd * 2,
                     (MtpPart::Moe, "expert_ids" | "expert_weights") => r * u(router.topk) * 4,

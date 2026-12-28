@@ -1793,12 +1793,18 @@ __device__ void attend(const float* x, uint4 k0, uint4 k1, uint4 v0, uint4 v1, u
 }
 }
 
-// Each block handles one query head; its 32 lane groups walk the selected list in parallel, one
+"#;
+
+/// The sparse attention kernel, after [`HYBRID_ATTENTION`] (whose `qsa_attn_ns` it uses): `@NAME@`
+/// is its entry and `@LIST@` the `qsa_attn_ns` constant giving its selected list's length. Plain
+/// decode fills `qsa_sparse_attention` and `WIDTH`; the MTP layer's shared drafts (design D6) add
+/// `qsa_sparse_attention_shared` over `SHARED_WIDTH`, room for the reused list and its tail.
+const QSA_SPARSE_ATTENTION: &str = r#"// Each block handles one query head; its 32 lane groups walk the selected list in parallel, one
 // key per group at a time, each with its own online FP32 softmax over the selected causal
 // positions. The selected list ends at its first -1 (the indexer pads with -1). Groups merge by an
 // XOR butterfly within the warp, then warps in fixed order: the result does not depend on timing.
 extern "C" __global__ void __launch_bounds__(qsa_attn_ns::D)
-qsa_sparse_attention(const bf16* q, const bf16* projection, const int* selected,
+@NAME@(const bf16* q, const bf16* projection, const int* selected,
     const int* position, const unsigned char* keys, const unsigned char* values, bf16* out) {
   pdl_entry();
   using namespace qsa_attn_ns;
@@ -1813,7 +1819,7 @@ qsa_sparse_attention(const bf16* q, const bf16* projection, const int* selected,
     __shared__ float totals[WARPS];
     const float x = __bfloat162float(q[head * D + t]);
     float maximum = NEG_INF, denom = 0.f, accum = 0.f;
-    for (int slot = 0; slot < WIDTH; ++slot) {
+    for (int slot = 0; slot < @LIST@; ++slot) {
       const int key = selected[slot];
       if (key < 0) break; // The indexer pads the selected prefix with -1.
       if (key > pos) continue;
@@ -1833,14 +1839,14 @@ qsa_sparse_attention(const bf16* q, const bf16* projection, const int* selected,
   }
   const int warp = t >> 5, lane = t & 31, sub = lane % G, group = warp * GROUPS + lane / G;
   const unsigned group_mask = G == 32 ? 0xffffffffu : ((1u << G) - 1u) << (lane - sub);
-  __shared__ int live, causal[WIDTH];
+  __shared__ int live, causal[@LIST@];
   __shared__ float warp_top[WARPS], warp_denom[WARPS], merged[D];
-  if (t == 0) live = WIDTH;
+  if (t == 0) live = @LIST@;
   merged[t] = 0.f;
   __syncthreads();
   // Stage the selection in shared memory (-1 for a position past pos), so the walk below has no
   // dependent global load before each row.
-  for (int slot = t; slot < WIDTH; slot += D) {
+  for (int slot = t; slot < @LIST@; slot += D) {
     const int key = selected[slot];
     if (key < 0) atomicMin(&live, slot);
     causal[slot] = key > pos ? -1 : key;
@@ -1903,6 +1909,44 @@ qsa_sparse_attention(const bf16* q, const bf16* projection, const int* selected,
   const float sigmoid = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-gate))));
   const float attn = total == 0.f ? 0.f : __bfloat162float(__float2bfloat16(merged[t] / total));
   out[head * D + t] = __float2bfloat16(attn * sigmoid);
+}
+"#;
+
+/// Arguments of the MTP layer's shared-draft selection (design D6), in launch order.
+pub const QSA_DRAFT_SELECTION_ARGS: [&str; 5] = ["rows", "anchors", "accepted", "pos_p", "selected"];
+
+const QSA_DRAFT_SELECTION: &str = r#"
+// Index sharing across drafts (design D6), as b12x 1.5.0's `qsa_prepare_draft_selection`
+// (Apache-2.0) maps a draft's query to its anchor: a draft after the first reads the selection the
+// catch-up recorded for row j = *accepted (the row whose output was the first draft) and appends the
+// causal tail anchor + 1 .. pos, where anchor is row j's position. A position outside
+// anchor + 1 .. anchor + TAIL, or a row j outside the catch-up's SOURCES rows, selects nothing.
+// The lists here end at their first -1 (the indexer pads with -1), so the tail follows row j's live
+// prefix rather than starting at column WIDTH as in b12x; the set of positions is the same.
+// rows: SOURCES rows of ROW ints, WIDTH of them live; anchors: one 16-byte slot per row, the
+// position in its first int; selected: WIDTH + TAIL ints.
+extern "C" __global__ void __launch_bounds__(256)
+qsa_draft_selection(const int* __restrict__ rows, const int* __restrict__ anchors, const int* __restrict__ accepted,
+                    const int* __restrict__ pos_p, int* __restrict__ selected) {
+  pdl_entry();
+  constexpr int WIDTH = @WIDTH@, ROW = @ROW@, SOURCES = @SOURCES@, TAIL = @TAIL@;
+  const int j = *accepted, pos = *pos_p;
+  const bool in_rows = j >= 0 && j < SOURCES;
+  const int anchor = in_rows ? anchors[4 * j] : -1;
+  const bool valid = in_rows && anchor >= 0 && pos >= anchor + 1 && pos < anchor + 1 + TAIL;
+  const int* src = rows + (size_t)(in_rows ? j : 0) * ROW;
+  __shared__ int live;
+  if (threadIdx.x == 0) live = WIDTH;
+  __syncthreads();
+  if (valid)
+    for (int c = threadIdx.x; c < WIDTH; c += blockDim.x)
+      if (src[c] < 0) atomicMin(&live, c);
+  __syncthreads();
+  const int n = valid ? live : 0;
+  for (int c = threadIdx.x; c < WIDTH + TAIL; c += blockDim.x) {
+    const int t = anchor + 1 + (c - n);
+    selected[c] = c < n ? src[c] : valid && c < n + TAIL && t <= pos ? t : -1;
+  }
 }
 "#;
 
@@ -5922,12 +5966,28 @@ pub fn generate(p: &Plan) -> Generated {
                 ("EPS", format!("{:e}", m.rms_eps as f32)), ("SCALE", format!("{:e}", 1.0f32 / (m.head_dim as f32).sqrt())),
                 ("INV", frequencies.iter().map(|v| format!("{v:e}f")).collect::<Vec<_>>().join(", ")),
             ]);
+            src += &fill(QSA_SPARSE_ATTENTION, &[("NAME", "qsa_sparse_attention".into()), ("LIST", "WIDTH".into())]);
             for (entry, heads, args) in [
                 ("qsa_qk_norm_rope_kv_append", m.heads + m.kv_heads, vec!["projection", "qw", "kw", "position", "q", "keys", "values"]),
                 ("qsa_sparse_attention", m.heads, vec!["q", "projection", "selected", "position", "keys", "values", "out"]),
             ] {
                 kernels.push(KernelEntry { entry: entry.into(), file: "model.cu".into(), grid: [heads, 1, 1],
                     block: m.head_dim, dyn_smem: 0, status: "generated", args });
+            }
+            // The MTP layer's drafts after the first with index sharing (design D6): the reused
+            // selection with its causal tail, and attention over a list that long.
+            if let (Some(mt), Some(qi)) = (&p.mtp, &p.qsa_indexer) {
+                let width = hybrid.qsa.selected_positions();
+                src += &format!("namespace qsa_attn_ns {{ constexpr int SHARED_WIDTH = {}; }}\n", width + mt.drafts);
+                src += &fill(QSA_SPARSE_ATTENTION, &[("NAME", "qsa_sparse_attention_shared".into()), ("LIST", "SHARED_WIDTH".into())]);
+                kernels.push(KernelEntry { entry: "qsa_sparse_attention_shared".into(), file: "model.cu".into(), grid: [m.heads, 1, 1],
+                    block: m.head_dim, dyn_smem: 0, status: "generated", args: vec!["q", "projection", "selected", "position", "keys", "values", "out"] });
+                src += &fill(QSA_DRAFT_SELECTION, &[
+                    ("WIDTH", qi.width.to_string()), ("ROW", (qi.width.next_multiple_of(4)).to_string()),
+                    ("SOURCES", (mt.drafts + 1).to_string()), ("TAIL", mt.drafts.to_string()),
+                ]);
+                kernels.push(KernelEntry { entry: "qsa_draft_selection".into(), file: "model.cu".into(), grid: [1, 1, 1], block: 256,
+                    dyn_smem: 0, status: "generated", args: QSA_DRAFT_SELECTION_ARGS.to_vec() });
             }
         }
         let ple = &hybrid.ple;
