@@ -860,7 +860,8 @@ impl MoeLayerScratch {
 /// The MoE-layer prefill plan of a model with the grouped plan `g`, or None with a note in `notes`
 /// naming what is missing: a router, shared-expert gate or shared expert in a format the layer
 /// does not run (BF16 router, BF16 one-row gate, MXFP8 shared gate·up and down), a shared projection
-/// with no GEMM in `mx8`, the plan's MXFP8 prefill GEMMs, or a router no tile fits. A model without a
+/// with no GEMM in `mx8`, the plan's MXFP8 prefill GEMMs, or one for another shape or token count, or a
+/// router no tile fits. A model without a
 /// grouped plan gets neither.
 pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefillPlan>, mx8: &[Mx8GemmPlan], t: &Target, notes: &mut Vec<String>) -> Option<MoeLayerPrefillPlan> {
     let (e, g) = (m.moe.as_ref()?, g?);
@@ -888,7 +889,14 @@ pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefil
     }
     let shared = |name: &str| mx8.iter().find(|p| p.linear == name).cloned();
     if missing.is_empty() {
-        missing.extend(["shared_gate_up", "shared_down"].into_iter().filter(|name| shared(name).is_none()).map(|name| format!("{name} has no MXFP8 prefill GEMM")));
+        for (name, n, k) in [("shared_gate_up", 2 * e.shared_intermediate, m.hidden), ("shared_down", m.hidden, e.shared_intermediate)] {
+            match shared(name) {
+                None => missing.push(format!("{name} has no MXFP8 prefill GEMM")),
+                Some(p) if (p.m, p.n, p.k) != (g.tokens, n, k) => missing.push(format!(
+                    "{name}'s MXFP8 prefill GEMM is {} x {} at {} tokens, not {n} x {k} at {}", p.n, p.k, p.m, g.tokens)),
+                Some(_) => {}
+            }
+        }
     }
     // The shared expert's silu_mul runs one token per grid row, and the route scan one expert per
     // thread of one block (codex-review fp:d2f0092d5750).

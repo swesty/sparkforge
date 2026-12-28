@@ -106,7 +106,6 @@ read 0.153 ms and 7.3).
   0.019) on its own. Staged, the intermediate is within 1.04 block steps of decode's and the ordered output within
   7.9e-3; the atomic output is at 0.73 of its bound. The gate/up `input_scale` is one value over the 512 experts in
   both layers; `down`'s varies per expert (249 and 286 distinct values).
-<<<<<<< HEAD
 - **Real weights with the shared expert on MXFP8 (measured, spark-5, 2026-12-28,
   probes:runs/2026-12-28-SHA-1349-real-check-main and -mxfp8, one session).** Rounding the shared expert's two inputs to
   E4M3 moves the prefill's difference from plain W4A16 decode from a median 0.093 to 0.104 of a token's largest value in
@@ -114,14 +113,12 @@ read 0.153 ms and 7.3).
   says nothing about end-to-end quality. Staged against decode on the same rounded inputs, the ordered output is within
   7.9e-3 in both layers. The shared expert's scale bytes are 111 to 119 in all 48 layers and none of its 235.9M weight
   codes is NaN (probes:SHA-1349-shared-expert-mxfp8/scale_scan.out).
-=======
 - **Compare W4A4 experts on one shared input, not at the end of a prompt.** Measured on spark-5, 2026-12-28, with a random
   4-layer model whose layers all have experts (probes `SHA-1361-flash-next-prefill/w4a4-reference.log` and `w4a4-inputs.log`).
   On the same input rows, a chunk's MoE output was 0.019 to 0.021 of its rms from decode's kernels fed FP4-rounded inputs, W4A16
   0.10 to 0.11, and both sides picked the same experts for all 256 tokens in all 4 layers. When each side computed its own inputs,
   those differed by a median 17% by layer 3, 181 of the 256 tokens picked at least one other expert there, and the outputs differed
   by a median 0.36. Trained experts and routers may be less sensitive: not measured.
->>>>>>> origin/main
 
 ## What the measurements say
 

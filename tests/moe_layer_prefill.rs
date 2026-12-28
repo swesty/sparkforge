@@ -58,6 +58,24 @@ fn a_shared_projection_without_an_mxfp8_gemm_gets_no_layer_plan_and_a_note() {
 }
 
 #[test]
+fn shared_projections_planned_for_another_token_count_or_shape_get_no_layer_plan_and_a_note() {
+    let (p, m) = (plan_at(&raw(), 16_384, &GB10), ModelSpec::from_json(&raw().to_string(), None).unwrap());
+    let note = |mx8: &[plan::Mx8GemmPlan]| {
+        let mut notes = vec![];
+        assert!(plan::plan_moe_prefill_layer(&m, &p.linears, p.moe_prefill.as_ref(), mx8, &GB10, &mut notes).is_none());
+        notes.concat()
+    };
+    let short = note(&plan_at(&raw(), 4096, &GB10).mx8_gemm);
+    assert!(short.ends_with("shared_gate_up's MXFP8 prefill GEMM is 1280 x 2560 at 4096 tokens, not 1280 x 2560 at 16384; \
+                             shared_down's MXFP8 prefill GEMM is 2560 x 640 at 4096 tokens, not 2560 x 640 at 16384"), "{short}");
+    let mut other = p.mx8_gemm.clone();
+    let down = other.iter_mut().find(|g| g.linear == "shared_down").unwrap();
+    (down.n, down.k) = (1280, 1280);
+    let shape = note(&other);
+    assert!(shape.ends_with("shared_down's MXFP8 prefill GEMM is 1280 x 1280 at 16384 tokens, not 2560 x 640 at 16384"), "{shape}");
+}
+
+#[test]
 fn flash_next_at_16k_routes_in_512_blocks_of_32_tokens() {
     let p = layer_plan(16_384);
     assert_eq!((p.route_block, p.route_blocks), (32, 512));
@@ -209,7 +227,7 @@ fn flash_next_generates_the_layers_gemms_with_the_plans_launch() {
 
 // ---- 3.3: the device route-table build's host check ----
 
-use sparkforge::moe_prefill::{check_layer, check_shared_plan, check_table_build, layer_launches, layer_needs, needs, shared_needs, Bound, Combine, GroupedLayer, LAYER_ARGS, ROUTE_ARGS};
+use sparkforge::moe_prefill::{check_layer, check_shared_plan, check_shared_shape, check_table_build, layer_launches, layer_needs, needs, shared_needs, Bound, Combine, GroupedLayer, LAYER_ARGS, ROUTE_ARGS};
 use sparkforge::plan::MoePrefillPlan;
 
 #[test]
@@ -384,6 +402,17 @@ fn shared_kernels_built_for_another_plan_are_refused() {
     let e = format!("{:#}", check_shared_plan(&l, &l.shared_gate_up, &other.shared_down).unwrap_err());
     assert_eq!(e, "gemm_shared_down was built for another plan (2560 x 640 at 4096 tokens) than the layer's gemm_shared_down (2560 x 640 at 16384 tokens)");
     assert!(check_shared_plan(&l, &l.shared_down, &l.shared_gate_up).is_err(), "gate·up and down swapped");
+}
+
+#[test]
+fn a_shared_expert_of_another_shape_with_buffers_of_the_same_sizes_is_refused() {
+    let (l, _) = plans(16_384);
+    check_shared_shape(&l, 2560, 640).unwrap();
+    let mut square = l.clone();
+    (square.hidden, square.shared_inter) = (1280, 1280);
+    assert_eq!(shared_needs(&l).map(|n| n.bytes), shared_needs(&square).map(|n| n.bytes));
+    let e = check_shared_shape(&l, 1280, 1280).unwrap_err().to_string();
+    assert_eq!(e, "the shared expert's down is 1280 x 1280; the layer's is 2560 x 640");
 }
 
 #[test]

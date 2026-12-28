@@ -78,6 +78,8 @@ impl RandomLayer {
 pub(super) struct DeviceLayer {
     experts: [CudaSlice<u8>; 6],
     shared: [CudaSlice<u8>; 4],
+    /// The shared expert's hidden width and its own.
+    widths: [u32; 2],
     router: CudaSlice<u8>,
     gate: CudaSlice<u8>,
 }
@@ -90,7 +92,8 @@ impl DeviceLayer {
             s.memcpy_stod(&f32_bytes(&r.syn.ws2))?, s.memcpy_stod(&f32_bytes(&r.syn.input_scale))?];
         let [a, b, c, d] = &r.shared;
         let shared = [s.memcpy_stod(a)?, s.memcpy_stod(b)?, s.memcpy_stod(c)?, s.memcpy_stod(d)?];
-        Ok(Self { experts, shared, router: s.memcpy_stod(&bytes_of_u16(&r.router))?, gate: s.memcpy_stod(&bytes_of_u16(&r.gate))? })
+        let widths = [r.syn.hidden, r.shared[2].len() / r.syn.hidden].map(|n| n as u32);
+        Ok(Self { experts, shared, widths, router: s.memcpy_stod(&bytes_of_u16(&r.router))?, gate: s.memcpy_stod(&bytes_of_u16(&r.gate))? })
     }
 
     pub fn experts(&self) -> mp::LayerExperts<'_> {
@@ -100,7 +103,8 @@ impl DeviceLayer {
 
     pub fn shared(&self) -> mp::SharedWeights<'_> {
         let [a, b, c, d] = &self.shared;
-        mp::SharedWeights { gate_up_weight: a, gate_up_scale: b, down_weight: c, down_scale: d }
+        let [hidden, inter] = self.widths;
+        mp::SharedWeights { hidden, inter, gate_up_weight: a, gate_up_scale: b, down_weight: c, down_scale: d }
     }
 
     pub fn router(&self) -> &CudaSlice<u8> {
@@ -578,7 +582,7 @@ impl Ctx<'_> {
         let shared: Vec<[CudaSlice<u8>; 4]> = (0..sc).map(|_| Ok([s.memcpy_stod(guw)?, s.memcpy_stod(gus)?, s.memcpy_stod(dnw)?, s.memcpy_stod(dns)?])).collect::<Result<_>>()?;
         let weights = |i: usize| {
             let [a, b, c, d] = &shared[i % sc];
-            let shared = mp::SharedWeights { gate_up_weight: a, gate_up_scale: b, down_weight: c, down_scale: d };
+            let shared = mp::SharedWeights { hidden: l.hidden, inter: l.shared_inter, gate_up_weight: a, gate_up_scale: b, down_weight: c, down_scale: d };
             mp::LayerWeights { router: &routers[i % rc], gate: dev.gate(), shared, experts: &experts }
         };
         // One checked call at the plan's tokens before anything is timed.

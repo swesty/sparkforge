@@ -520,6 +520,13 @@ pub fn check_shared_plan(l: &MoeLayerPrefillPlan, gate_up: &crate::plan::Mx8Gemm
     Ok(())
 }
 
+/// Fails unless a shared expert of `inter` columns at `hidden` is the layer's. Buffer sizes cannot tell
+/// two shapes with as many values apart: 1,280 x 1,280 and 2,560 x 640.
+pub fn check_shared_shape(l: &MoeLayerPrefillPlan, hidden: u32, inter: u32) -> Result<()> {
+    ensure!((hidden, inter) == (l.hidden, l.shared_inter), "the shared expert's down is {hidden} x {inter}; the layer's is {} x {}", l.hidden, l.shared_inter);
+    Ok(())
+}
+
 /// The largest difference between one token's device top-k weights `got` and the host's `want`, or
 /// the first slot whose weight or difference is NaN or infinite (codex-review fp:74fe8ee1835c:
 /// `f64::max` drops a NaN, so such a weight passed).
@@ -1758,6 +1765,9 @@ mod device {
     /// then up rows) and down, E4M3 `[N][K]` and UE8M0 `[N][K / 32]`.
     #[derive(Clone, Copy)]
     pub struct SharedWeights<'a> {
+        /// The widths these buffers were loaded or made with, which [`layer`] compares with its plan's.
+        pub hidden: u32,
+        pub inter: u32,
         pub gate_up_weight: &'a CudaSlice<u8>,
         pub gate_up_scale: &'a CudaSlice<u8>,
         pub down_weight: &'a CudaSlice<u8>,
@@ -1849,6 +1859,7 @@ mod device {
         let sw = w.shared;
         b.extend([bound(s, "shared gate_up.weight", sw.gate_up_weight), bound(s, "shared gate_up.weight_scale", sw.gate_up_scale),
                   bound(s, "shared down.weight", sw.down_weight), bound(s, "shared down.weight_scale", sw.down_scale)]);
+        super::check_shared_shape(l, sw.hidden, sw.inter).with_context(|| name.clone())?;
         check_layer(l, g, w.experts, tokens, mode, &b)?;
         check_shared_plan(l, sk.gate_up.tile(), sk.down.tile()).with_context(|| name.clone())?;
         check_compiled(e.source(), g).with_context(|| name.clone())?;

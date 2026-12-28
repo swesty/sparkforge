@@ -218,7 +218,7 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         s.memcpy_dtod(upw, &mut guw.slice_mut(si * h..2 * si * h))?;
         s.memcpy_dtod(gps, &mut gus.slice_mut(0..si * h / 32))?;
         s.memcpy_dtod(ups, &mut gus.slice_mut(si * h / 32..2 * si * h / 32))?;
-        let shared = mp::SharedWeights { gate_up_weight: &guw, gate_up_scale: &gus, down_weight: dnw, down_scale: dns };
+        let shared = mp::SharedWeights { hidden: dec.hidden, inter: dec.inter, gate_up_weight: &guw, gate_up_scale: &gus, down_weight: dnw, down_scale: dns };
         let ex = mp::LayerExperts {
             gate_up_weight: find(lp, bufs, layer, "experts.gate_up.weight")?, gate_up_scale: find(lp, bufs, layer, "experts.gate_up.scale")?,
             down_weight: find(lp, bufs, layer, "experts.down.weight")?, down_scale: find(lp, bufs, layer, "experts.down.scale")?,

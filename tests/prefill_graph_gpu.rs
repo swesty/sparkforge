@@ -40,7 +40,7 @@ fn a_captured_moe_layer_replays_bitwise_on_tokens_it_was_not_captured_with() {
     // Every finite E4M3 code in turn, under scale 2^-7.
     let codes: Vec<u8> = (0..=255u8).filter(|c| c & 0x7f != 0x7f).cycle().take(2 * si * h).collect();
     let sh = [up(&codes), up(&codes[..si * h]), up(&vec![120; 2 * si * h / 32]), up(&vec![120; si * h / 32])];
-    let shared = SharedWeights { gate_up_weight: &sh[0], gate_up_scale: &sh[2], down_weight: &sh[1], down_scale: &sh[3] };
+    let shared = SharedWeights { hidden: l.hidden, inter: l.shared_inter, gate_up_weight: &sh[0], gate_up_scale: &sh[2], down_weight: &sh[1], down_scale: &sh[3] };
     let kernels = SharedKernels::new(&p, &generated, &e).unwrap();
     let (router, gate) = (up(&bf16s(rng.bf16_scaled(ex * h, 0.035))), up(&bf16s(rng.bf16_scaled(h, 0.035))));
     let w = LayerWeights { router: &router, gate: &gate, shared, experts: &grouped };

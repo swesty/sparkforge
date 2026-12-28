@@ -308,6 +308,8 @@ mod device {
             let projections = [[gemm("gdn_in_proj")?, gemm("gdn_out_proj")?], [gemm("qsa_in_proj")?, gemm("qsa_o_proj")?]];
             let shared = SharedKernels::new(plan, generated, engine)?;
             let layer = plan.moe_layer_prefill.as_ref().context("a prompt chunk needs a MoE-layer prefill plan")?;
+            // Decode's plan, by which the shared expert's buffers were loaded.
+            let loaded = plan.moe_layer.as_ref().context("a prompt chunk needs decode's MoE layer plan")?;
             let grouped = plan.moe_prefill.as_ref().context("a prompt chunk needs a grouped MoE prefill plan")?;
 
             let values = s.alloc_zeros::<u8>(usize::try_from(chunk.values().bytes())?)?;
@@ -333,6 +335,7 @@ mod device {
                     weight_scale_2: weight("experts.weight_scale_2")?, input_scale: weight("experts.input_scale")?,
                 };
                 let expert = SharedWeights {
+                    hidden: loaded.hidden, inter: loaded.inter,
                     gate_up_weight: packed("shared_gate_up.weight")?, gate_up_scale: packed("shared_gate_up.weight_scale")?,
                     down_weight: weight("shared_expert.down_proj.weight")?, down_scale: weight("shared_expert.down_proj.weight_scale")?,
                 };

@@ -209,7 +209,7 @@ fn shared_buffers() -> [CudaSlice<u8>; 4] {
 }
 
 fn shared_weights(b: &[CudaSlice<u8>; 4]) -> SharedWeights<'_> {
-    SharedWeights { gate_up_weight: &b[0], gate_up_scale: &b[1], down_weight: &b[2], down_scale: &b[3] }
+    SharedWeights { hidden: 2560, inter: 640, gate_up_weight: &b[0], gate_up_scale: &b[1], down_weight: &b[2], down_scale: &b[3] }
 }
 
 /// Runs `moe_prefill_shared_combine` on `tokens` tokens and returns acc.
@@ -347,7 +347,7 @@ fn true_sizes_with_fabricated_scale_reads_are_refused_before_the_router_launches
 // ---- codex-review fp:a0783ac4b4bf: a reused route table is checked before the first launch ----
 
 #[test]
-fn a_short_reused_route_table_is_refused_before_the_router_launches() {
+fn a_shared_expert_of_another_shape_and_a_short_reused_route_table_are_refused_before_the_router_launches() {
     use sparkforge::moe_prefill::{layer, needs, Combine, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch, LAYER_ARGS};
     let f = fx();
     let s = f.e.stream();
@@ -374,6 +374,10 @@ fn a_short_reused_route_table_is_refused_before_the_router_launches() {
     let (logits0, ids0) = (vec![7.0f32; scratch.logits.len()], vec![-5i32; scratch.ids.len()]);
     s.memcpy_htod(&logits0, &mut scratch.logits).unwrap();
     s.memcpy_htod(&ids0, &mut scratch.ids).unwrap();
+    // A shared expert whose four buffers have the very sizes of this layer's (codex-review fp:92330affe105).
+    let square = LayerWeights { shared: SharedWeights { hidden: 1280, inter: 1280, ..w.shared }, ..w };
+    let e = format!("{:#}", layer(&f.e, &f.l, &f.g, &sk, &square, &x, tokens, &mut scratch, &mut acc, Combine::Atomic).unwrap_err());
+    assert_eq!(e, "neutral layer: the shared expert's down is 1280 x 1280; the layer's is 2560 x 640");
     // A table uploaded for one token: buffers of 10 rows.
     let (ids, wt) = routes(1, 0x51);
     let one = RouteTable::build(&ids, &wt, 1, f.l.topk, f.l.experts, f.g.bm).unwrap();
