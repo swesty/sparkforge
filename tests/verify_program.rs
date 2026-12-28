@@ -232,6 +232,24 @@ fn flash_next_binds_the_whole_round() {
         let bound = program.bind_round(&g, sample, share).unwrap();
         assert_eq!(bound.launches.iter().any(|l| l.kernel.entry == "qsa_draft_selection"), share);
         assert_eq!(bound.launches.iter().any(|l| l.kernel.entry == "qsa_sparse_attention_shared"), share);
+        // The order of design D1: catch-up, row j select, draft 1's head, drafts 2..k, verify,
+        // accept, state select.
+        let entries: Vec<&str> = bound.launches.iter().map(|l| l.kernel.entry.as_str()).collect();
+        let count = |name: &str| entries.iter().filter(|&&e| e == name).count();
+        let at = |name: &str| entries.iter().position(|&e| e == name).unwrap_or_else(|| panic!("no {name} in {entries:?}"));
+        assert_eq!(entries[0], "mtp_input_norm", "{entries:?}");
+        assert_eq!(count("mtp_input_norm"), 4, "the catch-up and drafts 2..4: {entries:?}");
+        assert_eq!(count("qsa_draft_selection"), if share { 3 } else { 0 });
+        assert_eq!(count("state_select"), 2, "{entries:?}");
+        assert!(at("state_select") < at("gemv_lm_head") && at("gemv_lm_head") < at("argmax_rows"), "{entries:?}");
+        assert!(at("argmax_rows") < at("verify_row_positions"), "draft 1 before the draft positions: {entries:?}");
+        let accept = if sample { "accept_sampled" } else { "accept_greedy" };
+        assert_eq!(count(accept), 1);
+        assert_eq!(count(if sample { "accept_greedy" } else { "accept_sampled" }), 0);
+        assert_eq!(count("sample_rows_partials"), usize::from(sample));
+        assert_eq!(count("ple_ngram_rows"), 1, "the verify's device PLE rows: {entries:?}");
+        assert!(at(accept) < entries.len() - 1 && entries[entries.len() - 1] == "state_select", "{entries:?}");
+        assert!(at("ple_ngram_rows") < at(accept));
         if let Err(e) = program.arena(&bound, 4096 + 5, 6) { panic!("{e:#}"); }
     }
 }
@@ -286,7 +304,7 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
         let gr = codegen::generate(&round_plan);
         let pr = DecodeProgram::from_resolved_plan(&round_plan).unwrap();
         assert_eq!(pr.mtp_layer(), mtp_layer);
-        let bound = pr.bind_round(&gr, false, share).unwrap();
+        let bound = pr.bind_speculation(&gr, false, share).unwrap();
         let shared = bound.launches.iter().any(|l| l.kernel.entry == "qsa_draft_selection");
         assert_eq!(shared, share && drafts > 1, "drafts {drafts}, sharing {share}");
         let round = DecodeMemory::prepare_round(&pr, &bound, &ck, capacity).unwrap();
@@ -324,7 +342,7 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
     let round_plan = plan::build(&spec, &GB10, &opts(Some(4)));
     let gr = codegen::generate(&round_plan);
     let pr = DecodeProgram::from_resolved_plan(&round_plan).unwrap();
-    let round = DecodeMemory::prepare_round(&pr, &pr.bind_round(&gr, false, true).unwrap(), &ck, capacity).unwrap();
+    let round = DecodeMemory::prepare_round(&pr, &pr.bind_speculation(&gr, false, true).unwrap(), &ck, capacity).unwrap();
     let lock = common::dir("round_admission").join("admission.lock");
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     let short = round.total_bytes();
@@ -332,7 +350,7 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
     assert!(e.starts_with(&format!("refusing to copy {:.2} GiB: MemAvailable is {:.2} GiB and 4 GiB must stay free", gib(round.total_bytes()), gib(short))), "{e}");
     drop(round.admit_in(&lock, || Some(round.total_bytes() + (4 << 30))).unwrap());
     // Provisional room past max_position_embeddings is refused.
-    let e = DecodeMemory::prepare_round(&pr, &pr.bind_round(&gr, false, true).unwrap(), &ck, spec.max_pos - 4).map(drop).unwrap_err().to_string();
+    let e = DecodeMemory::prepare_round(&pr, &pr.bind_speculation(&gr, false, true).unwrap(), &ck, spec.max_pos - 4).map(drop).unwrap_err().to_string();
     assert!(e.ends_with(&format!("and 5 provisional ones exceed max_position_embeddings {}", spec.max_pos)), "{e}");
     std::fs::remove_dir_all(lock.parent().unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
@@ -461,5 +479,35 @@ fn shared_drafts_reuse_the_catch_ups_selection_on_gb10() {
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|r| r.err < sparkforge::verify::TOL), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
     assert!(rows[2].case.contains("differs"), "the control could not tell sharing from not sharing: {}", rows[2].case);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Task 5.1 on a GB10, the tiny checkpoint with random weights (`verify::round_graph`): the speculative
+/// round captured as one graph and the same launches run plainly from the same arena leave the whole
+/// arena bit for bit equal (result ring, header, j, committed state), greedy with index sharing and
+/// sampled without it, and again from the same state with j forced to k - 1.
+#[cfg(feature = "cuda")]
+#[test]
+fn the_captured_round_matches_plain_launches_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_ROUND_GRAPH").is_none() {
+        return;
+    }
+    use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
+    let dir = random_checkpoint("round_graph");
+    let resolved = resolve_checkpoint_dir(&dir).unwrap();
+    let spec = spec_from_checkpoint(&resolved, None, None).unwrap();
+    let ck = Checkpoint::open_dir(&resolved).unwrap();
+    let plan = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![], mtp: Some(4) });
+    let g = codegen::generate(&plan);
+    let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
+    let prompt: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
+    let mut rows = vec![];
+    for (sample, share) in [(false, true), (true, false)] {
+        rows.extend(sparkforge::verify::round_graph(&plan, &g, &e, &ck, &prompt, sample, share).unwrap());
+    }
+    for r in &rows {
+        println!("{:<16} {} {}", r.kernel, r.case, r.err);
+    }
+    assert!(rows.iter().all(|r| r.err == 0.0), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
     std::fs::remove_dir_all(&dir).unwrap();
 }

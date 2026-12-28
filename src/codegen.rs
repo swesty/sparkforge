@@ -2361,12 +2361,12 @@ sample_rows_partials(const bf16* logits, const double* temperature, const unsign
 /// Stop-token slots the accept kernels read (unused slots hold -1).
 pub const STOP_TOKEN_SLOTS: u32 = 8;
 /// Arguments of the accept kernels, in launch order: the drafts and the rows' results, then the
-/// round's device state. `accept_sampled` takes the rows' sampling partials and the sampler's
-/// temperature, seed and RNG offset in place of `argmax`.
-pub const ACCEPT_GREEDY_ARGS: [&str; 13] = ["drafts", "argmax", "stop_tokens", "token", "pos", "remaining", "finished", "history",
-    "accepted", "ring_slot", "ring", "counters", "rounds"];
-pub const ACCEPT_SAMPLED_ARGS: [&str; 16] = ["drafts", "partials", "temperature", "seed", "rng_offset", "stop_tokens", "token", "pos",
-    "remaining", "finished", "history", "accepted", "ring_slot", "ring", "counters", "rounds"];
+/// round's device state, then `next`, the next round's catch-up tokens. `accept_sampled` takes the
+/// rows' sampling partials and the sampler's temperature, seed and RNG offset in place of `argmax`.
+pub const ACCEPT_GREEDY_ARGS: [&str; 14] = ["drafts", "argmax", "stop_tokens", "token", "pos", "remaining", "finished", "history",
+    "accepted", "ring_slot", "ring", "counters", "rounds", "next"];
+pub const ACCEPT_SAMPLED_ARGS: [&str; 17] = ["drafts", "partials", "temperature", "seed", "rng_offset", "stop_tokens", "token", "pos",
+    "remaining", "finished", "history", "accepted", "ring_slot", "ring", "counters", "rounds", "next"];
 
 const ACCEPT: &str = r#"
 namespace accept_ns {
@@ -2377,10 +2377,13 @@ constexpr int K = @K@, STOPS = @STOPS@, VOCAB = token_ns::VOCAB, ACCEPT_GROUP = 
 // including the first stop token; write them after the committed position into the history, the
 // result ring slot *ring_slot ([count, tokens], K + 2 ints a slot) and the step header (position,
 // token), decrement the budget, set *finished when the budget is spent or a stop token was emitted,
-// record j for state_select, and count the accepted drafts by position and the round.
+// record j for state_select, and count the accepted drafts by position and the round. All count
+// tokens, whatever the budget, go to next[0..count): the tokens after the round's positions P..P + j,
+// which the next round's catch-up embeds (design D1).
 __device__ void finish(const int* e, int count, int j, const int* stop_tokens, int* token, int* pos, int* remaining,
                        int* finished, int* history, int* accepted, int* ring_slot, int* ring,
-                       unsigned long long* counters, unsigned long long* rounds) {
+                       unsigned long long* counters, unsigned long long* rounds, int* next) {
+  for (int i = 0; i < count; ++i) next[i] = e[i];
   const int p = *pos, budget = *remaining;
   int n = 0;
   bool stop = false;
@@ -2407,14 +2410,14 @@ __device__ void finish(const int* e, int count, int j, const int* stop_tokens, i
 extern "C" __global__ void __launch_bounds__(32)
 accept_greedy(const int* __restrict__ drafts, const int* __restrict__ argmax, const int* __restrict__ stop_tokens, int* token,
     int* pos, int* remaining, int* finished, int* history, int* accepted, int* ring_slot, int* ring,
-    unsigned long long* counters, unsigned long long* rounds) {
+    unsigned long long* counters, unsigned long long* rounds, int* next) {
   pdl_entry();
   using namespace accept_ns;
   if (threadIdx.x != 0 || *finished) return;
   int e[K + 1], j = 0;
   while (j < K && drafts[j] == argmax[j]) { e[j] = drafts[j]; ++j; }
   e[j] = argmax[j];
-  finish(e, j + 1, j, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds);
+  finish(e, j + 1, j, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
 }
 
 // The sampled round's acceptance (design D4, temperature T > 0, greedy drafts): warp r reduces
@@ -2428,7 +2431,7 @@ extern "C" __global__ void __launch_bounds__(32 * (accept_ns::K + 1))
 accept_sampled(const int* __restrict__ drafts, const verify_rows_ns::RowPartial* __restrict__ partials, const double* temperature,
     const unsigned long long* seed, unsigned long long* rng_offset, const int* __restrict__ stop_tokens, int* token, int* pos,
     int* remaining, int* finished, int* history, int* accepted, int* ring_slot, int* ring,
-    unsigned long long* counters, unsigned long long* rounds) {
+    unsigned long long* counters, unsigned long long* rounds, int* next) {
   pdl_entry();
   using namespace accept_ns;
   using sampler_ns::Candidate;
@@ -2482,7 +2485,7 @@ accept_sampled(const int* __restrict__ drafts, const verify_rows_ns::RowPartial*
   }
   e[j] = j < K ? id(sh_other[j]) : id(sh_all[K]);
   *rng_offset = step + K + 1;
-  finish(e, j + 1, j, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds);
+  finish(e, j + 1, j, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
 }
 "#;
 

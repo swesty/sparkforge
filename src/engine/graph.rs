@@ -186,6 +186,57 @@ impl<'a> DecodeGraph<'a> {
         result.context("replaying a Flash Next program")
     }
 
+    /// Launch `bound` once as plain kernel launches on the graph's stream, in order and without
+    /// programmatic edges: the reference a captured program is compared against.
+    ///
+    /// # Safety
+    /// As [`Self::capture_also`].
+    pub unsafe fn launch(&mut self, engine: &'a Engine, bound: &BoundDecode<'_>) -> Result<()> {
+        ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
+        let commands = commands(engine, &self.stream, bound, self.memory, &self.device, false)?;
+        let launched = commands.iter().try_for_each(|command| -> Result<()> {
+            let mut launch = self.stream.launch_builder(command.function);
+            for pointer in &command.pointers {
+                launch.arg(pointer);
+            }
+            unsafe { launch.launch(command.config) }.with_context(|| format!("launching {}", command.name))?;
+            Ok(())
+        });
+        self.failed = launched.is_err();
+        launched
+    }
+
+    /// The whole arena, after all earlier work on the stream.
+    pub fn read_arena(&mut self) -> Result<Vec<u8>> {
+        ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
+        let result = self.stream.memcpy_dtov(&self.device.arena);
+        self.failed = result.is_err();
+        result.context("reading the decode arena")
+    }
+
+    /// Overwrite the whole arena with `bytes` (a [`Self::read_arena`] snapshot), ordered before
+    /// the next replay on the same stream.
+    pub fn write_arena(&mut self, bytes: &[u8]) -> Result<()> {
+        ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
+        ensure!(bytes.len() == self.device.arena.len(), "an arena snapshot of {} bytes for an arena of {}", bytes.len(), self.device.arena.len());
+        let result = self.stream.memcpy_htod(bytes, &mut self.device.arena);
+        self.failed = result.is_err();
+        result.context("writing the decode arena")
+    }
+
+    /// The device address of checkpoint tensor `name` as the load placed it (a piece of one of
+    /// the load plan's buffers), for tables the host writes (the resident PLE shards).
+    pub fn tensor_address(&self, name: &str) -> Result<u64> {
+        let plan = &self.memory.weights().buffers;
+        for (buffer, device) in plan.iter().zip(&self.device.weights.buffers) {
+            if let Some(i) = buffer.pieces.iter().position(|p| matches!(p, crate::load_plan::Piece::Tensor(t) if t == name)) {
+                let (base, _) = device.device_ptr(&self.stream);
+                return Ok(base + buffer.offsets[i]);
+            }
+        }
+        anyhow::bail!("{name} is not a loaded tensor")
+    }
+
     /// The arena's device address, for tables of device pointers the host writes into it.
     pub fn arena_address(&self) -> u64 {
         let (base, _) = self.device.arena.device_ptr(&self.stream);
@@ -282,6 +333,20 @@ unsafe fn record(
     device: &DeviceMemory,
     pdl: bool,
 ) -> Result<(CudaGraph, usize)> {
+    // Resolve all potentially fallible metadata before starting stream capture.
+    let commands = commands(engine, stream, bound, memory, device, pdl)?;
+    record_commands(stream, &commands)
+}
+
+/// `bound`'s launches with every argument resolved to a device address.
+fn commands<'e>(
+    engine: &'e Engine,
+    stream: &Arc<CudaStream>,
+    bound: &'e BoundDecode<'_>,
+    memory: &DecodeMemory,
+    device: &DeviceMemory,
+    pdl: bool,
+) -> Result<Vec<Command<'e>>> {
     bound.require_complete()?;
     ensure!(!bound.launches.is_empty(), "decode graph has no launches");
     let weights = &memory.weights().buffers;
@@ -315,8 +380,7 @@ unsafe fn record(
             .context("decode device pointer overflows")
     };
 
-    // Resolve all potentially fallible metadata before starting stream capture.
-    let commands = bound
+    bound
         .launches
         .iter()
         .map(|launch| {
@@ -347,8 +411,10 @@ unsafe fn record(
                 programmatic: pdl && launch.pdl,
             })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()
+}
 
+unsafe fn record_commands(stream: &Arc<CudaStream>, commands: &[Command<'_>]) -> Result<(CudaGraph, usize)> {
     stream
         .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
         .context("begin Flash Next decode graph capture")?;

@@ -265,7 +265,7 @@ fn a_draft_reads_the_steps_token_and_final_streams() {
     let plan = flash_next(4, Bf16Storage::Auto);
     let g = codegen::generate(&plan);
     let program = DecodeProgram::build(&plan, 1).unwrap();
-    let inputs = MtpInputs { tokens: Buffer::Header("token"), hidden: Buffer::Output(Stage::MixFinal, "wide") };
+    let inputs = MtpInputs::new(Buffer::Header("token"), Buffer::Output(Stage::MixFinal, "wide"));
     let mut bound = program.bind_mtp_load(&g).unwrap();
     bound.extend(program.bind_mtp_from(&g, 1, Some(inputs)).unwrap());
     let norm = bound.launches.iter().find(|l| l.kernel.entry == "mtp_input_norm").unwrap();

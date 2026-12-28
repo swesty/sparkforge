@@ -4,7 +4,7 @@ use crate::{
     load_plan::{self, LoadPlan, PleMode, PleReader, PleTable},
     weights::{self, Admission, Checkpoint},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
 
 /// Peak bytes of the engine's largest disk PLE gather with its reader's rings: a whole chunk on
 /// `PleReader::CHUNK_THREADS` rings, or one token on one ring without batched ingestion.
@@ -90,7 +90,7 @@ impl DecodeMemory {
     }
 
     /// Memory for speculative decode with `drafts` drafts a round (task 2.2; spec weight-loading):
-    /// `bound` is [`DecodeProgram::bind_round`], so the arena holds the MTP layer's KV and indexer
+    /// `bound` is [`DecodeProgram::bind_speculation`], so the arena holds the MTP layer's KV and indexer
     /// caches and its widened norms (D11). The PLE table is resident (D5); the arena has
     /// `drafts + 2` recurrent state slots (slot 0 and one per verify row, D3) and every cache and
     /// ring `drafts + 1` provisional positions past `capacity` (parent design decision 8). The
@@ -166,30 +166,4 @@ impl DecodeMemory {
 pub struct DeviceMemory {
     pub weights: crate::device_weights::HybridWeights,
     pub arena: cudarc::driver::CudaSlice<u8>,
-}
-
-impl DecodeProgram<'_> {
-    /// Every program a speculative round runs, bound together so one arena holds them all: the
-    /// decode step (with sampling when `sample`), the MTP load (the widened norms, D11), the
-    /// catch-up at drafts + 1 rows, a draft after the first (sharing the catch-up's selection when
-    /// `index_share`, D6, else running its own indexer), the verify pass at drafts + 1 rows (D2)
-    /// and the state select (D3). The round's accept and result kernels are bound with its graph
-    /// (task 5.1); their buffers are a few bytes a row.
-    pub fn bind_round<'a>(&self, generated: &'a crate::codegen::Generated, sample: bool, index_share: bool) -> Result<BoundDecode<'a>> {
-        let drafts = self.plan.mtp.as_ref().context("a speculative round needs the MTP layer planned (--mtp)")?.drafts;
-        let mut all = self.bind_with_sampling(generated, sample)?;
-        all.extend(self.bind_mtp_load(generated)?);
-        all.extend(self.bind_mtp(generated, drafts + 1)?);
-        if drafts > 1 {
-            all.extend(if index_share { self.bind_mtp_shared_from(generated, None)? } else { self.bind_mtp(generated, 1)? });
-        }
-        all.extend(self.bind_verify(generated, drafts + 1)?);
-        all.extend(self.bind_state_select(generated)?);
-        ensure!(
-            !index_share || drafts == 1 || all.launches.iter().any(|l| l.kernel.entry == "qsa_draft_selection"),
-            "the shared drafts' selection kernel is not generated"
-        );
-        all.require_complete()?;
-        Ok(all)
-    }
 }

@@ -8,5 +8,6 @@ pub mod mtp;
 pub mod ple;
 pub mod prefill;
 pub mod program;
+pub mod round;
 pub mod verify_pass;
 pub mod weights;

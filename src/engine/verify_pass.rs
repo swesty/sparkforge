@@ -65,7 +65,7 @@ impl DecodeProgram<'_> {
         let (hidden, streams) = (u64::from(m.hidden), u64::from(h.hc.streams));
         let rb = || self.mtp_row_bytes();
         Ok(match (stage, name) {
-            (Stage::Embed, "positions") => ROW_POSITION_BYTES,
+            (Stage::Embed, "positions" | "draft_positions") => ROW_POSITION_BYTES,
             (Stage::Embed, "drafts") | (Stage::Head, "argmax") => 4,
             (Stage::Embed, "ple_rows") => {
                 let bytes = u64::from(h.ple.embed_dim) * 9 / 16;
@@ -102,6 +102,15 @@ impl DecodeProgram<'_> {
     /// The verify pass over `rows` rows (module comment). Needs the plan's width-`rows` kernels
     /// (`--verify-rows` or `--mtp rows - 1`) and an arena with at least `rows + 1` state slots.
     pub fn bind_verify<'a>(&self, generated: &'a Generated, rows: u32) -> Result<BoundDecode<'a>> {
+        self.bind_verify_with(generated, rows, false)
+    }
+
+    /// [`Self::bind_verify`]; with `device_ple`, the rows' PLE table rows come from the resident
+    /// table on the device (`ple_ngram_rows`, design D5) once every row's token is in the history,
+    /// in place of rows the host writes to `Wide(Embed, "ple_rows")`. Its tables (the checkpoint's
+    /// multipliers, the heads' sizes and first rows, the shards' addresses) are in `Scratch` buffers
+    /// the host writes once (`round::write_round_tables`).
+    pub fn bind_verify_with<'a>(&self, generated: &'a Generated, rows: u32, device_ple: bool) -> Result<BoundDecode<'a>> {
         use Buffer::{Header, Layer, LayerView, ModelWeight, Null, Packed, RowView, Scratch, Weight, Wide};
         ensure!((2..=8).contains(&rows), "a verify pass has 2..8 rows, not {rows}");
         let plan = self.plan;
@@ -141,6 +150,18 @@ impl DecodeProgram<'_> {
                 ("history", Scratch("token_history")),
                 ("wide", row_view(Stage::Embed, "wide", i)?),
             ])?;
+        }
+        if device_ple && self.stages.iter().any(|s| matches!(s.stage, Stage::Ple { .. })) {
+            b.add_grid(Stage::Embed, "ple_ngram_rows", &[
+                ("history", Scratch("token_history")),
+                ("position", Header("position")),
+                ("multipliers", Scratch("ple_multipliers")),
+                ("sizes", Scratch("ple_sizes")),
+                ("offsets", Scratch("ple_offsets")),
+                ("shard_weights", Scratch("ple_shard_weights")),
+                ("shard_scales", Scratch("ple_shard_scales")),
+                ("rows", wide(Stage::Embed, "ple_rows")),
+            ], |_| [1, rows, 1])?;
         }
 
         let (mut state, mut block, mut injection, mut mixed) =
@@ -452,6 +473,8 @@ impl DecodeProgram<'_> {
         };
         let mixed = |rows: u32| p.moe_mixed_widths.iter().find(|w| w.rows == rows)
             .with_context(|| format!("the MoE layer has no width-{rows} plan"));
+        let drafts = || p.mtp.as_ref().map(|m| m.drafts).context("the round needs the MTP layer planned (--mtp)");
+        let ple = || p.model.hybrid.as_ref().map(|h| &h.ple).context("the PLE tables need a hybrid plan");
         Ok(Some(match arg {
             Wide(Stage::Moe { .. }, "groups", rows) => {
                 let w = p.moe_router_widths.iter().find(|w| w.rows == rows)
@@ -474,7 +497,17 @@ impl DecodeProgram<'_> {
                 }).sum::<u128>();
                 copies * STATE_SELECT_COPY_BYTES as u128
             }
-            Scratch("accepted" | "select_copy_count") => 4,
+            Scratch("accepted" | "select_copy_count" | "row_copy_count" | "finished" | "ring_slot") => 4,
+            // The round's tables and results (`round`).
+            Scratch("row_copies") => 2 * STATE_SELECT_COPY_BYTES as u128,
+            Scratch("stop_tokens") => u(crate::codegen::STOP_TOKEN_SLOTS) * 4,
+            Scratch("result_ring") => u(super::round::ROUND_BATCH) * (u(drafts()?) + 2) * 4,
+            Scratch("accept_counters") => u(drafts()?) * 8,
+            Scratch("rounds") => 8,
+            Scratch("row_partials") => u(launch.grid[0]) * u(launch.grid[1]) * crate::codegen::ROW_PARTIAL_BYTES as u128,
+            Scratch("ple_multipliers") => u(ple()?.ngram_size) * 8,
+            Scratch("ple_sizes" | "ple_offsets") => u(ple()?.heads()) * 8,
+            Scratch("ple_shard_weights" | "ple_shard_scales") => u(ple()?.split_parts.context("the PLE table's shard count is not in the config")?) * 8,
             _ => return Ok(None),
         }))
     }

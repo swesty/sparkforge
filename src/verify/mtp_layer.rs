@@ -188,7 +188,7 @@ pub fn mtp_layer(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &
     let program = DecodeProgram::from_resolved_plan(p)?;
     let layer = program.mtp_layer();
     let mut bound = program.bind_mtp_load(g)?;
-    let inputs = MtpInputs { tokens: Buffer::Header("token"), hidden: Buffer::Output(Stage::MixFinal, "wide") };
+    let inputs = MtpInputs::new(Buffer::Header("token"), Buffer::Output(Stage::MixFinal, "wide"));
     bound.extend(program.bind_mtp_from(g, 1, Some(inputs))?);
     let covers = |part: MtpPart| -> Vec<String> {
         let mut v: Vec<String> = bound.launches.iter().filter(|l| l.stage == Stage::Mtp { part, rows: 1 }).map(|l| l.kernel.entry.clone()).collect();

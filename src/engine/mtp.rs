@@ -39,11 +39,38 @@ pub struct MtpRowBytes {
 
 /// Where the MTP layer reads its token and target streams from, in place of its input stage's own
 /// `tokens` and `hidden` buffers: a draft fed straight from the decode step reads the step's
-/// `Header("token")` and the final mixer's input streams (`Output(MixFinal, "wide")`).
+/// `Header("token")` and the final mixer's input streams (`Output(MixFinal, "wide")`). In the
+/// speculative round (`DecodeProgram::bind_round`) the positions, the shared draft's anchors and the
+/// draft's token come from the round's buffers too.
 #[derive(Clone, Copy, Debug)]
 pub struct MtpInputs {
     pub tokens: Buffer,
     pub hidden: Buffer,
+    /// A view of row 0's 16-byte position slot, row i's at 16 i bytes past it; the input stage's own
+    /// `positions` when `None`.
+    pub positions: Option<Buffer>,
+    /// A shared draft's anchors: the catch-up's position slots; the catch-up's own `positions`
+    /// when `None`.
+    pub anchors: Option<Buffer>,
+    /// Where a draft writes its token; `Output(Mtp { Head, 1 }, "token")` when `None`.
+    pub token_out: Option<Buffer>,
+}
+
+impl MtpInputs {
+    /// The token and streams from `tokens` and `hidden`, everything else the layer's own.
+    pub fn new(tokens: Buffer, hidden: Buffer) -> Self {
+        MtpInputs { tokens, hidden, positions: None, anchors: None, token_out: None }
+    }
+}
+
+/// `view` moved `bytes` further into its buffer.
+pub(super) fn offset(view: Buffer, bytes: u64) -> Result<Buffer> {
+    Ok(match view {
+        Buffer::View(stage, name, at) => Buffer::View(stage, name, at + bytes),
+        Buffer::RowView(stage, name, rows, at) => Buffer::RowView(stage, name, rows, at + bytes),
+        Buffer::LayerView(layer, name, at) => Buffer::LayerView(layer, name, at + bytes),
+        _ => bail!("{view:?} is not a view"),
+    })
 }
 
 impl DecodeProgram<'_> {
@@ -128,9 +155,10 @@ impl DecodeProgram<'_> {
         let w = |part, name| Weight(st(part), name);
         let width = |base: &str| if rows == 1 { base.to_string() } else { format!("{base}_m{rows}") };
         let row_view = |part, name, bytes: u64, i: u32| View(st(part), name, u64::from(i) * bytes);
-        let position = |i: u32| row_view(Input, "positions", ROW_POSITION_BYTES, i);
         let mut b = Binder::new(generated, plan.target.arch)?;
-        let inputs = inputs.unwrap_or(MtpInputs { tokens: out(Input, "tokens"), hidden: out(Input, "hidden") });
+        let inputs = inputs.unwrap_or(MtpInputs::new(out(Input, "tokens"), out(Input, "hidden")));
+        let positions = inputs.positions.unwrap_or(View(st(Input), "positions", 0));
+        let position = |i: u32| offset(positions, u64::from(i) * ROW_POSITION_BYTES).expect("positions is a view");
 
         // The input fusion: both norms, fc_embedding on the embedding, fc_hidden on every stream, and
         // the embedding projection added to every stream.
@@ -205,7 +233,7 @@ impl DecodeProgram<'_> {
         if share {
             b.add(st(Qsa), "qsa_draft_selection", &[
                 ("rows", Output(catch_up(Qsa), "selected")),
-                ("anchors", Output(catch_up(Input), "positions")),
+                ("anchors", inputs.anchors.unwrap_or(Output(catch_up(Input), "positions"))),
                 ("accepted", Scratch("accepted")),
                 ("pos_p", position(0)),
                 ("selected", out(Qsa, "shared_selected")),
@@ -325,23 +353,40 @@ impl DecodeProgram<'_> {
 
         // A draft: the target's head and the greedy draft token.
         if rows == 1 {
-            let packed_head = plan.gemv.iter().any(|g| g.linear == "lm_head" && g.bf12);
-            let x = out(MixFinal, "mixed");
-            if packed_head {
-                b.add(st(Head), "gemv_lm_head", &[
-                    ("P", Packed(st(Head), "lm_head.weight.bf12")),
-                    ("table", Packed(st(Head), "lm_head.weight.bf12_table")),
-                    ("escapes", Packed(st(Head), "lm_head.weight.bf12_escapes")),
-                    ("x", x),
-                    ("y", out(Head, "logits")),
-                ])?;
-            } else {
-                let head = if plan.model.tie_embeddings { "embed_tokens.weight" } else { "lm_head.weight" };
-                b.add(st(Head), "gemv_lm_head", &[("W", w(Head, head)), ("x", x), ("y", out(Head, "logits"))])?;
-            }
-            b.add_grid(st(Head), "argmax_rows", &[("logits", out(Head, "logits")), ("out", out(Head, "token"))], |_| [1, 1, 1])?;
+            self.add_mtp_head(&mut b, inputs.token_out.unwrap_or(out(Head, "token")))?;
         }
         Ok(b.bound)
+    }
+
+    /// The draft's head alone: the target's `lm_head` over the one-row MTP output
+    /// (`Output(Mtp { MixFinal, 1 }, "mixed")`) and its argmax into `token_out`. The round runs it
+    /// for draft 1 on the catch-up's row j, which `state_select` copies there (design D1).
+    pub fn bind_mtp_head<'a>(&self, generated: &'a Generated, token_out: Buffer) -> Result<BoundDecode<'a>> {
+        self.plan.mtp.as_ref().context("the plan has no MTP layer (--mtp)")?;
+        let mut b = Binder::new(generated, self.plan.target.arch)?;
+        self.add_mtp_head(&mut b, token_out)?;
+        Ok(b.bound)
+    }
+
+    fn add_mtp_head(&self, b: &mut Binder<'_>, token_out: Buffer) -> Result<()> {
+        use Buffer::{Output, Packed, Weight};
+        let plan = self.plan;
+        let st = |part| Stage::Mtp { part, rows: 1 };
+        let x = Output(st(MtpPart::MixFinal), "mixed");
+        let logits = Output(st(MtpPart::Head), "logits");
+        if plan.gemv.iter().any(|g| g.linear == "lm_head" && g.bf12) {
+            b.add(st(MtpPart::Head), "gemv_lm_head", &[
+                ("P", Packed(st(MtpPart::Head), "lm_head.weight.bf12")),
+                ("table", Packed(st(MtpPart::Head), "lm_head.weight.bf12_table")),
+                ("escapes", Packed(st(MtpPart::Head), "lm_head.weight.bf12_escapes")),
+                ("x", x),
+                ("y", logits),
+            ])?;
+        } else {
+            let head = if plan.model.tie_embeddings { "embed_tokens.weight" } else { "lm_head.weight" };
+            b.add(st(MtpPart::Head), "gemv_lm_head", &[("W", Weight(st(MtpPart::Head), head)), ("x", x), ("y", logits)])?;
+        }
+        b.add_grid(st(MtpPart::Head), "argmax_rows", &[("logits", logits), ("out", token_out)], |_| [1, 1, 1])
     }
 
     /// Bytes of an MTP stage's own buffer, or of a scratch buffer an MTP launch uses; `None` when
@@ -351,6 +396,8 @@ impl DecodeProgram<'_> {
         let Stage::Mtp { rows, .. } = launch.stage else {
             return Ok(match arg {
                 Layer(_, name) if MTP_NORMS.iter().any(|&(_, n)| n == name) => Some(self.mtp_norm_bytes()),
+                // The accept kernels write the next round's catch-up tokens (design D1).
+                Output(Stage::Mtp { part: MtpPart::Input, rows }, "tokens") => Some(u128::from(rows) * 4),
                 _ => None,
             });
         };

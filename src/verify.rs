@@ -27,6 +27,7 @@ mod moe_prefill;
 mod accept;
 mod mtp_input;
 mod draft_selection;
+mod round_graph;
 mod shared_drafts;
 mod mtp_layer;
 mod ple_rows;
@@ -43,6 +44,7 @@ fn gcd(a: usize, b: usize) -> usize {
 
 pub use crate::estimate::{max_err, max_err_scaled, token_estimate_us, Row};
 pub use mtp_layer::mtp_layer;
+pub use round_graph::round_graph;
 pub use shared_drafts::shared_drafts;
 pub use verify_pass::verify_pass;
 

@@ -33,17 +33,20 @@ struct State {
     ring: Vec<i32>,
     counters: Vec<u64>,
     rounds: u64,
+    /// The next round's catch-up tokens: every token the round produced, whatever the budget.
+    next: Vec<i32>,
 }
 
 impl State {
     fn new(k: usize, history: usize, slots: usize) -> Self {
         State { token: 11, pos: 40, remaining: 1000, finished: 0, accepted: -1, ring_slot: 0, history: vec![-7; history],
-            ring: vec![-7; slots * (k + 2)], counters: vec![0; k], rounds: 0 }
+            ring: vec![-7; slots * (k + 2)], counters: vec![0; k], rounds: 0, next: vec![-7; k + 1] }
     }
 
     /// `accept_ns::finish`: emit e's tokens up to the budget and the first stop token (inclusive).
     fn finish(&mut self, e: &[i32], j: usize, stops: &[i32]) {
         let k = self.counters.len();
+        self.next[..e.len()].copy_from_slice(e);
         let (p, budget) = (self.pos as usize, self.remaining);
         let (mut n, mut stop) = (0usize, false);
         for &t in e {
@@ -85,6 +88,7 @@ struct Dev {
     ring: CudaSlice<i32>,
     counters: CudaSlice<u64>,
     rounds: CudaSlice<u64>,
+    next: CudaSlice<i32>,
 }
 
 impl Dev {
@@ -100,6 +104,7 @@ impl Dev {
             ring: s.memcpy_stod(&st.ring)?,
             counters: s.memcpy_stod(&st.counters)?,
             rounds: s.memcpy_stod(&[st.rounds])?,
+            next: s.memcpy_stod(&st.next)?,
         })
     }
 
@@ -116,6 +121,7 @@ impl Dev {
             ring: s.memcpy_dtov(&self.ring)?,
             counters: s.memcpy_dtov(&self.counters)?,
             rounds: s.memcpy_dtov(&self.rounds)?[0],
+            next: s.memcpy_dtov(&self.next)?,
         })
     }
 }
@@ -208,7 +214,7 @@ impl Ctx<'_> {
             unsafe {
                 s.launch_builder(fg).arg(drafts).arg(argmax).arg(stops).arg(&mut dev.token).arg(&mut dev.pos).arg(&mut dev.remaining)
                     .arg(&mut dev.finished).arg(&mut dev.history).arg(&mut dev.accepted).arg(&mut dev.ring_slot).arg(&mut dev.ring)
-                    .arg(&mut dev.counters).arg(&mut dev.rounds).launch(cfg(kg.grid, kg.block, 0))?
+                    .arg(&mut dev.counters).arg(&mut dev.rounds).arg(&mut dev.next).launch(cfg(kg.grid, kg.block, 0))?
             };
             Ok(())
         };
@@ -341,7 +347,7 @@ impl Ctx<'_> {
                 s.launch_builder(fp).arg(&dl).arg(&dt).arg(&dseed).arg(&*doff).arg(&dd).arg(&mut *dp).launch(cfg(kp.grid, kp.block, 0))?;
                 s.launch_builder(fs).arg(&dd).arg(&*dp).arg(&dt).arg(&dseed).arg(&mut *doff).arg(&ds).arg(&mut dev.token).arg(&mut dev.pos)
                     .arg(&mut dev.remaining).arg(&mut dev.finished).arg(&mut dev.history).arg(&mut dev.accepted).arg(&mut dev.ring_slot)
-                    .arg(&mut dev.ring).arg(&mut dev.counters).arg(&mut dev.rounds).launch(cfg(ks.grid, ks.block, 0))?;
+                    .arg(&mut dev.ring).arg(&mut dev.counters).arg(&mut dev.rounds).arg(&mut dev.next).launch(cfg(ks.grid, ks.block, 0))?;
             }
             Ok(())
         };
@@ -454,7 +460,7 @@ impl Ctx<'_> {
                 unsafe {
                     s.launch_builder(fs).arg(&dd).arg(&dp).arg(&dt).arg(&dseed).arg(&mut toff).arg(&ds).arg(&mut tdev.token).arg(&mut tdev.pos)
                         .arg(&mut tdev.remaining).arg(&mut tdev.finished).arg(&mut tdev.history).arg(&mut tdev.accepted).arg(&mut tdev.ring_slot)
-                        .arg(&mut tdev.ring).arg(&mut tdev.counters).arg(&mut tdev.rounds).launch(cfg(ks.grid, ks.block, 0))?;
+                        .arg(&mut tdev.ring).arg(&mut tdev.counters).arg(&mut tdev.rounds).arg(&mut tdev.next).launch(cfg(ks.grid, ks.block, 0))?;
                 }
                 Ok(())
             })?)
@@ -491,6 +497,8 @@ mod tests {
         assert_eq!((st.pos, st.token, st.remaining, st.finished, st.accepted), (42, 6, 0, 1, 2));
         assert_eq!(&st.ring[..6], &[2, 5, 6, -7, -7, -7]);
         assert_eq!((&st.history[41..44], st.counters.as_slice(), st.rounds), (&[5, 6, -7][..], &[1, 1, 0, 0][..], 1));
+        // The next round's catch-up tokens are every token the round produced, past the budget too.
+        assert_eq!(st.next, [5, 6, 7, -7, -7]);
         st.remaining = 10;
         st.finished = 0;
         st.finish(&[8, 9, 10], 2, &[-1, 9]);

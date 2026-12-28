@@ -346,7 +346,7 @@ fn speculate_flash_next(
     let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: room, verify_rows: vec![], mtp: Some(drafts) }, storage)?;
     let manifest = codegen::generate(&plan);
     let program = DecodeProgram::from_resolved_plan(&plan)?;
-    let bound = program.bind_round(&manifest, sampling.temperature > 0.0, index_share)?;
+    let bound = program.bind_speculation(&manifest, sampling.temperature > 0.0, index_share)?;
     let memory = DecodeMemory::prepare_round(&program, &bound, checkpoint, capacity)?;
     let admission = memory.admit()?;
     println!("--mtp {drafts} (index sharing {}): admitted {:.2} GiB of weights (PLE table resident) and {:.2} GiB of arena ({} positions, {} state slots)",
