@@ -36,13 +36,14 @@ def decode_chart():
         ("vLLM + b12x, MTP k=4 (production)", "#8b949e", [43.0, 42.9]),
         ("vLLM + b12x, MTP off", "#6e7781", [28.33, 28.15]),
         ("sparkforge at SHA-774 (d73117e)", "#d4a72c", [17.42, 17.24]),
-        ("sparkforge + SHA-915 (14be126)", "#c026d3", [28.81, 28.65]),
+        ("sparkforge + SHA-915 (14be126)", "#e2a3ec", [28.81, 28.65]),
+        ("sparkforge, 12-bit storage (bde21be)", "#c026d3", [31.64, None]),  # mean of six runs; 32K not run
     ]
     groups = ["4K context", "32K context"]
-    w, h = 760, 420
+    w, h = 760, 442
     x0, y0, plot_w, plot_h, ymax = 70, 70, 660, 250, 50.0
     b = text(24, 32, "Flash Next decode speed, batch 1, greedy (tok/s, higher is better)", 16, weight="600")
-    b += text(24, 52, "spark-5 (GB10), same pre-tokenized prompts for every engine. the SHA-915 row is unmerged (PR #82).", 12, MUTED)
+    b += text(24, 52, "spark-5 (GB10), same pre-tokenized prompts for every engine. bde21be was not run at 32K.", 12, MUTED)
     for t in range(0, 51, 10):
         y = y0 + plot_h - plot_h * t / ymax
         b += f'<line x1="{x0}" y1="{y:.1f}" x2="{x0+plot_w}" y2="{y:.1f}" stroke="{GRID}"/>\n'
@@ -53,6 +54,8 @@ def decode_chart():
         gx = x0 + gi * gw + (gw - (bw + 8) * len(series)) / 2
         for si, (_, col, vals) in enumerate(series):
             v = vals[gi]
+            if v is None:
+                continue
             bh = plot_h * v / ymax
             x = gx + si * (bw + 8)
             y = y0 + plot_h - bh

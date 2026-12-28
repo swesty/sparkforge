@@ -29,20 +29,24 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 |---|---|---|
 | vLLM + b12x, production recipe (MTP k=4) | 43.0 / 42.9 tok/s | 1.38 s / 4.98 s / 10.1 s |
 | vLLM + b12x, MTP off | 28.3 / 28.2 tok/s | 1.22 s / 4.70 s / 9.6 s |
-| sparkforge, QSA attention rewritten (SHA-915, open PR #82) | **28.8 / 28.7 tok/s** | 140 s / – / 1,129 s |
+| sparkforge, QSA attention rewritten (SHA-915) | 28.8 / 28.7 tok/s | 140 s / – / 1,129 s |
+| sparkforge with PDL and 12-bit weight storage, the default on `main` (SHA-948, SHA-916) | **31.5–31.8** / not measured tok/s | not re-measured |
 
-- **Decode** is level with vLLM without speculation (1.7% ahead at 4K and 32K) and 33% behind its
-  production recipe. The step is 34.2 ms. Measured against the 273 GB/s spec (a 26.9 ms floor), the bandwidth
-  kernels are 6.52 ms over it; latency-bound kernels add 0.87 ms and gaps between kernels 0.06 ms. Measured
-  against the 262.6 GB/s streaming-read peak (a 27.9 ms floor), the whole step is about 6.3 ms over.
-  The byte budget lists the ten kernels behind the 6.52 ms. Nine have a ticket; `gemv_gdn_in_proj` (1.12 ms
-  over, the second largest) has none yet.
-- **Time to first token** is far behind, because Flash Next prefill is not built: prompts run through
-  the decode graph one token at a time. The dense BF16 prefill path (Llama 3.1 8B) exists and reaches
-  4,176 tok/s at 2,048 tokens.
-- **Merged and not merged:** the Flash Next runtime (SHA-774, PR #68) is on `main`, and its first measurement
-  was 17.4 tok/s. The 28.8 tok/s row needs the QSA attention rewrite (SHA-915), which is in open PR #82 and not on
-  `main`. PDL (SHA-948) is a branch with no PR yet.
+- **Decode** runs at 31.5–31.8 tok/s at 4K (31.5–31.8 ms a step), 11–12% faster than vLLM without speculation and 26–27%
+  behind its production recipe, which uses speculative decoding. The last gain came from storing `lm_head` and the
+  HyperConnection down matrices in a lossless 12-bit form: same output tokens, and 6,861 MB read per token in place
+  of 7,338. At the measured 262.6 GB/s streaming-read peak, those bytes take 26.1 ms. Timed at `bde21be`, before PR #157
+  merged as `c5b9214`; `main` has not been timed since.
+- **Time to first token** is still far behind, because `generate` feeds a Flash Next prompt through the decode graph one
+  token at a time. Every stage of a 16K prompt now has its own kernel on `main`, each timed alone: the MoE layers 1,099 ms
+  over 48 layers (their routed experts 855 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
+  token), the HyperConnection mixers 0.80–0.85 s, QSA attention 187 ms, Gated DeltaNet 126–129 ms, the embedding and PLE
+  stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s.
+- **Next for prefill** (SHA-1361): the chunk runner is on `main` (PR #203), but it still runs QSA and Gated DeltaNet with
+  their decode kernels, and `generate` does not call it. The 16K time to first token can be measured once both are done.
+- **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
+  (SHA-916), GEMVs for 2 to 8 rows at once (SHA-979) and the prompt kernels above. **In progress:** the chunk runner in
+  `generate` (SHA-1361) and MTP speculative decoding (SHA-775).
 
 What each kernel is, how fast it is, and what changed it: **[docs/kernels.md](docs/kernels.md)**.
 
@@ -230,13 +234,12 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
 Tracked in the Linear project "sparkforge"; the umbrella issue is SHA-914 (beat vLLM, SGLang and DGPP on Flash Next
 decode and time to first token). In order of tokens/s at stake:
 
-1. **Land the QSA attention rewrite** (SHA-915, PR #82) and PDL (SHA-948) on top of the Flash Next runtime (SHA-774, merged in PR #68).
-2. **Close the decode byte budget** (SHA-916): HyperConnection GEMVs (SHA-941), MoE gate/up and down (SHA-804), router (SHA-942),
-   MXFP8 wave tails (SHA-943), then fewer bytes (FP8 or lossless 12-bit storage for the BF16 tensors, gated on the logprob
-   harness SHA-773).
+1. **Done:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915) and PDL (SHA-948).
+2. **Close the decode byte budget:** 12-bit storage is in (SHA-916), and so are the HyperConnection and router work (SHA-941,
+   SHA-942). Open: MoE gate/up and down (SHA-804), MXFP8 wave tails (SHA-943) and `gemv_gdn_in_proj` (SHA-974).
 3. **Speculative decoding** (SHA-775) to compete with vLLM's MTP k=4 numbers.
-4. **Flash Next prefill:** NVFP4 W4A4 and MXFP8 GEMMs (SHA-759, SHA-776), grouped MoE prefill at 16K chunks (SHA-777), GDN chunked
-   prefill (SHA-778), QSA sparse prefill attention (SHA-757). Target: cold 16K prefill under 1.5 s (vLLM: 4.70 s).
+4. **Flash Next prefill:** the prompt kernels are merged (SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, SHA-1360, SHA-1364). Left:
+   run them all from `generate` and measure (SHA-1361). Target: cold 16K prefill under 1.5 s (vLLM: 4.70 s).
 5. **Serving:** tokenizer, chat template and parsers (SHA-779), an OpenAI-compatible server (SHA-780).
 6. **Autotune** (SHA-752), **paged KV and small batches** (SHA-753), **multi-Spark tensor parallel** over ConnectX-7 (SHA-754).
 7. **Model onboarding harness** (SHA-921 and its children): point sparkforge at a new model and let agents bring it in against a fixed judge.
