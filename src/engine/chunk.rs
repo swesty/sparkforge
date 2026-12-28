@@ -235,11 +235,10 @@ mod device {
     use crate::gdn_prefill::GdnPrefill;
     use crate::hc_prefill::HcPrefill;
     use crate::input_prefill::InputPrefill;
-    use crate::moe_prefill::{self, Combine, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch};
+    use crate::moe_prefill::{self, Combine, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch, SharedKernels, SharedWeights};
     use crate::prefill::{mx8_gemm, mx8_quantize, Mx8Gemm, Mx8View};
     use crate::qsa_prefill::QsaPrefill;
     use crate::runtime::Engine;
-    use crate::shared_bf16::{SharedBf16, SharedMx8};
     use cudarc::driver::{result, sys, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
     use std::sync::Arc;
 
@@ -282,9 +281,9 @@ mod device {
         qsa: QsaPrefill<'a>,
         /// The input and output projections of GDN, then of QSA.
         projections: [[Mx8Gemm<'a>; 2]; 2],
-        /// By layer: the routed experts, and the router and shared gate.
-        experts: Vec<(GroupedLayer<'a, CudaSlice<u8>>, [&'a CudaSlice<u8>; 2])>,
-        shared: SharedBf16,
+        shared: SharedKernels<'a>,
+        /// By layer: the routed experts, the router and shared gate, and the shared expert.
+        experts: Vec<(GroupedLayer<'a, CudaSlice<u8>>, [&'a CudaSlice<u8>; 2], SharedWeights<'a>)>,
         scratch: MoePrefillScratch,
         rows: CudaSlice<u8>,
         /// The memory `buffers` points into.
@@ -292,8 +291,7 @@ mod device {
     }
 
     impl<'a> ChunkRunner<'a> {
-        /// Allocates the chunk's memory, makes the BF16 copies of the shared experts and checks every
-        /// layer's experts. `generated` must be what `engine` compiled for `program`'s plan, and `device`
+        /// Allocates the chunk's memory and checks every layer's routed experts. `generated` must be what `engine` compiled for `program`'s plan, and `device`
         /// what `memory` allocated on the engine's stream.
         pub fn new(
             engine: &'a Engine, generated: &'a Generated, program: &'a DecodeProgram<'a>, bound: &'a BoundDecode<'a>,
@@ -308,6 +306,7 @@ mod device {
             let (gdn, qsa) = (GdnPrefill::new(plan, generated, engine)?, QsaPrefill::new(plan, generated, engine)?);
             let gemm = |linear| Mx8Gemm::new(plan, generated, engine, linear);
             let projections = [[gemm("gdn_in_proj")?, gemm("gdn_out_proj")?], [gemm("qsa_in_proj")?, gemm("qsa_o_proj")?]];
+            let shared = SharedKernels::new(plan, generated, engine)?;
             let layer = plan.moe_layer_prefill.as_ref().context("a prompt chunk needs a MoE-layer prefill plan")?;
             let grouped = plan.moe_prefill.as_ref().context("a prompt chunk needs a grouped MoE prefill plan")?;
 
@@ -317,7 +316,7 @@ mod device {
             let buffers = ChunkBuffers::new(program, bound, memory, chunk, device.arena.device_ptr(s).0, values.device_ptr(s).0, &weights)?;
 
             let by_name: BTreeMap<_, _> = memory.weights().buffers.iter().map(|b| b.name.as_str()).zip(&device.weights.buffers).collect();
-            let (mut experts, mut shared) = (vec![], vec![]);
+            let mut experts = vec![];
             for stage in program.stages.iter().map(|item| item.stage) {
                 let Stage::Moe { layer } = stage else { continue };
                 ensure!(layer as usize == experts.len(), "MoE layer {layer} is out of order");
@@ -333,15 +332,14 @@ mod device {
                     down_weight: weight("experts.down.weight")?, down_scale: weight("experts.down.scale")?,
                     weight_scale_2: weight("experts.weight_scale_2")?, input_scale: weight("experts.input_scale")?,
                 };
-                experts.push((GroupedLayer::read_back(s, grouped, &name, &w)?, [weight("gate.weight")?, weight("shared_expert_gate.weight")?]));
-                shared.push((name, SharedMx8 {
+                let expert = SharedWeights {
                     gate_up_weight: packed("shared_gate_up.weight")?, gate_up_scale: packed("shared_gate_up.weight_scale")?,
                     down_weight: weight("shared_expert.down_proj.weight")?, down_scale: weight("shared_expert.down_proj.weight_scale")?,
-                }));
+                };
+                experts.push((GroupedLayer::read_back(s, grouped, &name, &w)?, [weight("gate.weight")?, weight("shared_expert_gate.weight")?], expert));
             }
-            let shared = SharedBf16::build(engine, layer, &shared)?;
             let scratch = MoePrefillScratch::new(s, layer, grouped, false)?;
-            Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, experts, shared, scratch, rows, _values: values })
+            Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, shared, experts, scratch, rows, _values: values })
         }
 
         /// Ingests `tokens` at positions `start..`, whose packed PLE rows are `rows` (every token's
@@ -442,9 +440,9 @@ mod device {
             let s = self.engine.stream();
             // SAFETY: both ranges are in the runner's own memory, and hold different live values.
             let (x, mut out) = unsafe { (Borrowed::new(s, x), Borrowed::new(s, out)) };
-            let (experts, [router, gate]) = &self.experts[layer];
-            let w = LayerWeights { router, gate, shared: &self.shared.layers[layer], experts };
-            moe_prefill::layer(self.engine, l, g, &w, x.get(), tokens, &mut self.scratch, out.get_mut(), Combine::Atomic)
+            let (experts, [router, gate], shared) = &self.experts[layer];
+            let w = LayerWeights { router, gate, shared: *shared, experts };
+            moe_prefill::layer(self.engine, l, g, &self.shared, &w, x.get(), tokens, &mut self.scratch, out.get_mut(), Combine::Atomic)
         }
 
         /// `stage`'s decode launches on token `row` of the chunk.

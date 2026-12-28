@@ -419,8 +419,8 @@ fn bench_prefill_flash_next(spec: &ModelSpec, checkpoint: &sparkforge::weights::
     let bound = program.bind(&manifest)?;
     let chunk = ChunkPlan::new(&program, &bound, prompt)?;
     let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
-    println!("prefill plan: {prompt} tokens in {} chunk(s) of at most {}: {:.1} MiB of values between stages, {:.1} MiB of MoE scratch, {:.1} MiB of BF16 shared experts",
-        split.len(), chunk.tokens(), mib(chunk.values().bytes()), mib(chunk.moe_scratch()), mib(chunk.shared_copies()));
+    println!("prefill plan: {prompt} tokens in {} chunk(s) of at most {}: {:.1} MiB of values between stages, {:.1} MiB of MoE scratch",
+        split.len(), chunk.tokens(), mib(chunk.values().bytes()), mib(chunk.moe_scratch()));
     let decode = DecodeMemory::prepare(&program, &bound, checkpoint, sparkforge::load_plan::PleMode::Disk, prompt, 1, None)?.total_bytes();
     let memory = DecodeMemory::prepare(&program, &bound, checkpoint, sparkforge::load_plan::PleMode::Disk, prompt, 1, Some(chunk))?;
     println!("prefill plan: {:.2} GiB in all, {:.2} GiB without batched prefill, before the scratch of the missing kernels", gib(memory.total_bytes()), gib(decode));
@@ -771,15 +771,20 @@ fn print_moe_prefill(p: &plan::Plan) {
         g.hidden, g.inter, g.bm, g.bn, g.bk, g.down_stages, g.warps, g.down_smem, g.max_tiles, g.down_group, g.down_group, g.hidden / g.bn);
     let Some(l) = &p.moe_layer_prefill else { return };
     let s = &l.scratch;
-    println!("\nMoE layer at prefill (router, top-k, device route table, shared expert on its BF16 copy; scratch {} B for {} tokens):", s.total(), l.tokens);
-    for (t, out) in [(&l.router, "f32 logits"), (&l.shared_gate_up, "bf16"), (&l.shared_down, "bf16")] {
-        println!("  {:<24} M={:<5} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6} L2 group {}  {out}", format!("gemm_{}", t.linear),
-            t.m, t.n, t.k, t.bm, t.bn, t.bk, t.stages, t.warps, t.smem_bytes, t.group_n);
+    println!("\nMoE layer at prefill (router, top-k, device route table, MXFP8 shared expert; scratch {} B for {} tokens):", s.total(), l.tokens);
+    let (r, gu, dn) = (&l.router, &l.shared_gate_up, &l.shared_down);
+    for (name, [m, n, k, bm, bn, bk, stages, warps, smem, group], types) in [
+        (&r.linear, [r.m, r.n, r.k, r.bm, r.bn, r.bk, r.stages, r.warps, r.smem_bytes, r.group_n], "bf16, f32 logits"),
+        (&gu.linear, [gu.m, gu.n, gu.k, gu.bm, gu.bn, gu.bk, gu.stages, gu.warps, gu.smem_bytes, gu.group_n], "mxfp8"),
+        (&dn.linear, [dn.m, dn.n, dn.k, dn.bm, dn.bn, dn.bk, dn.stages, dn.warps, dn.smem_bytes, dn.group_n], "mxfp8"),
+    ] {
+        println!("  {:<24} M={m:<5} N={n:<6} K={k:<6} tile {bm}x{bn}x{bk} stages {stages} warps {warps} smem {smem:>6} L2 group {group}  {types}", format!("gemm_{name}"));
     }
     println!("  routing: {} blocks of {} tokens, {} per-block expert counts, route table for <= {} M-tiles", l.route_blocks, l.route_block,
         u64::from(l.route_blocks) * u64::from(l.experts), l.max_tiles);
-    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gate·up {} act {} out {}", s.logits, s.ids, s.weights, s.counts,
-        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gate_up, s.shared_act, s.shared_out);
+    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gate·up {} act {} out {} quantized {}", s.logits, s.ids, s.weights, s.counts,
+        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gate_up, s.shared_act, s.shared_out,
+        s.shared_x_values + s.shared_x_scales + s.shared_act_values + s.shared_act_scales);
 }
 
 fn print_plan(p: &plan::Plan) {

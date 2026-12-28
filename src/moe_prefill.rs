@@ -433,7 +433,18 @@ pub fn layer_needs(l: &MoeLayerPrefillPlan, tokens: u32) -> Vec<Need> {
     vec![
         n("logits", s.logits, 8), n("ids", s.ids, 4), n("weights", s.weights, 4), n("counts", s.counts, 4),
         n("shared_gate_up", s.shared_gate_up, 16), n("shared_act", s.shared_act, 16), n("shared_out", s.shared_out, 16),
+        n("shared_x_values", s.shared_x_values, 16), n("shared_x_scales", s.shared_x_scales, l.shared_gate_up.scale_bytes.into()),
+        n("shared_act_values", s.shared_act_values, 16), n("shared_act_scales", s.shared_act_scales, l.shared_down.scale_bytes.into()),
     ]
+}
+
+/// The shared expert's weight buffers that a layer call binds, each exactly one layer's: MXFP8 gate·up
+/// `[2 si][H]` (the gate rows, then the up rows) and down `[H][si]`, a scale byte per 32 values.
+pub fn shared_needs(l: &MoeLayerPrefillPlan) -> [Need; 4] {
+    let values = 2 * l.shared_inter as usize * l.hidden as usize;
+    let n = |arg, bytes, align| Need { arg, bytes, exact: true, align };
+    [n("shared gate_up.weight", values, 16), n("shared gate_up.weight_scale", values / crate::mx8::BLOCK, l.shared_gate_up.scale_bytes.into()),
+     n("shared down.weight", values / 2, 16), n("shared down.weight_scale", values / 2 / crate::mx8::BLOCK, l.shared_down.scale_bytes.into())]
 }
 
 /// Fails unless a route table built as `shape`, with buffers of `rows` rows and `tiles` M-tiles, can
@@ -458,9 +469,9 @@ pub const ROUTE_ARGS: [&str; 5] = ["row_token", "row_weight", "slot_row", "tiles
 /// - `tokens` is zero or over the layer plan's T, or the grouped plan is not the layer plan's;
 /// - `experts` was checked for another expert count or width than the grouped plan's, a GEMM tile's
 ///   N or K is not the layer's, or the chunk's M-tiles are over CUDA's grid height;
-/// - a buffer the grouped stage binds ([`needs`], less the route table the call builds) or a
-///   scratch buffer of [`layer_needs`] is missing, short for `tokens`, or misaligned. The six expert
-///   buffers are `experts`' own; `bound` gives the rest.
+/// - a buffer the grouped stage binds ([`needs`], less the route table the call builds), a scratch
+///   buffer of [`layer_needs`] or a shared weight of [`shared_needs`] is missing, of the wrong size
+///   for `tokens`, or misaligned. The six expert buffers are `experts`' own; `bound` gives the rest.
 pub fn check_layer<B>(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, experts: &GroupedLayer<B>, tokens: u32, mode: Combine, bound: &[Bound]) -> Result<()> {
     let layer = experts.name();
     check_route_block(l).with_context(|| layer.to_string())?;
@@ -473,17 +484,17 @@ pub fn check_layer<B>(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, experts: &Gro
         experts.dims.0, experts.dims.1, experts.dims.2, g.experts, g.hidden, g.inter);
     // The three GEMMs launch from their tiles' N and K, the buffers are checked from the layer's
     // dimensions: they must agree (codex-review fp:5dded52454a4).
-    for (t, n, k, what) in [(&l.router, l.experts, l.hidden, "router"), (&l.shared_gate_up, 2 * l.shared_inter, l.hidden, "shared gate_up"),
-                            (&l.shared_down, l.hidden, l.shared_inter, "shared down")] {
-        ensure!((t.n, t.k) == (n, k), "{layer}: the {what} GEMM tile is N = {}, K = {}; the layer's dimensions make it N = {n}, K = {k}", t.n, t.k);
+    let (r, gu, dn) = (&l.router, &l.shared_gate_up, &l.shared_down);
+    for (tile, want, what) in [((r.n, r.k), (l.experts, l.hidden), "router"), ((gu.n, gu.k), (2 * l.shared_inter, l.hidden), "shared gate_up"),
+                               ((dn.n, dn.k), (l.hidden, l.shared_inter), "shared down")] {
+        ensure!(tile == want, "{layer}: the {what} GEMM tile is N = {}, K = {}; the layer's dimensions make it N = {}, K = {}", tile.0, tile.1, want.0, want.1);
     }
-    // A tile's threads and shared memory launch as its pinned fields make them; the stored values
-    // must agree, or the plan was changed after the engine was built (codex-review fp:e920ba112dff).
-    for (t, what) in [(&l.router, "router"), (&l.shared_gate_up, "shared gate_up"), (&l.shared_down, "shared down")] {
-        ensure!(t.warps * 32 == t.threads() && t.smem_bytes == t.smem(),
-            "{layer}: the {what} GEMM tile stores {} warps and {} bytes of shared memory; its BM, BN, BK, stages and warp width make {} and {}",
-            t.warps, t.smem_bytes, t.threads() / 32, t.smem());
-    }
+    // The router's threads and shared memory launch as its tile's pinned fields make them; the stored
+    // values must agree, or the plan was changed after the engine was built (codex-review
+    // fp:e920ba112dff). The shared GEMMs launch from the manifest ([`check_shared_plan`]).
+    ensure!(r.warps * 32 == r.threads() && r.smem_bytes == r.smem(),
+        "{layer}: the router GEMM tile stores {} warps and {} bytes of shared memory; its BM, BN, BK, stages and warp width make {} and {}",
+        r.warps, r.smem_bytes, r.threads() / 32, r.smem());
     let tiles = max_tiles(tokens, g.topk, g.experts, g.bm);
     ensure!(tiles <= u64::from(crate::plan::CUDA_MAX_GRID_Y), "{layer}: {tiles} M-tiles are over CUDA's grid height of {}", crate::plan::CUDA_MAX_GRID_Y);
     for c in layer_launches(l, g, tokens) {
@@ -492,9 +503,19 @@ pub fn check_layer<B>(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, experts: &Gro
             "{layer}: a {tokens}-token call launches {} on a grid of {x} x {y} x {z} with {} threads, over CUDA's limits (x 2^31 - 1, y and z {}, 1,024 threads)",
             c.kernel, c.block, crate::plan::CUDA_MAX_GRID_Y);
     }
-    for need in needs(g, tokens, mode).into_iter().filter(|n| !ROUTE_ARGS.contains(&n.arg)).chain(layer_needs(l, tokens)) {
+    for need in needs(g, tokens, mode).into_iter().filter(|n| !ROUTE_ARGS.contains(&n.arg)).chain(layer_needs(l, tokens)).chain(shared_needs(l)) {
         let b = experts.bound.iter().chain(bound).find(|b| b.arg == need.arg).ok_or_else(|| anyhow::anyhow!("{layer}: no {} buffer is bound", need.arg))?;
         check_bound(layer, &need, b, tokens)?;
+    }
+    Ok(())
+}
+
+/// Fails unless `gate_up` and `down`, the plans that the shared expert's compiled GEMMs launch with,
+/// are the layer plan's.
+pub fn check_shared_plan(l: &MoeLayerPrefillPlan, gate_up: &crate::plan::Mx8GemmPlan, down: &crate::plan::Mx8GemmPlan) -> Result<()> {
+    for (kernel, plan) in [(gate_up, &l.shared_gate_up), (down, &l.shared_down)] {
+        ensure!(kernel == plan, "gemm_{} was built for another plan ({} x {} at {} tokens) than the layer's gemm_{} ({} x {} at {} tokens)",
+            kernel.linear, kernel.n, kernel.k, kernel.m, plan.linear, plan.n, plan.k, plan.m);
     }
     Ok(())
 }
@@ -542,22 +563,22 @@ pub fn silu_grid(shared_inter: u32, tokens: u32) -> [u32; 3] {
 /// Every launch of a `tokens`-token layer call whose geometry the plan sets, as the launch sites
 /// compute it (they call the same functions). [`check_layer`] holds each to CUDA's limits before
 /// anything launches (codex-review fp:d2f0092d5750). The grouped launches sized by the SM count
-/// (`quant_fp4_rows`, `moe_prefill_combine`) are left out.
+/// (`quant_fp4_rows`, `moe_prefill_combine`) and the MXFP8 quantizer's are left out.
 pub fn layer_launches(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, tokens: u32) -> Vec<Launch> {
     let tiles = u32::try_from(max_tiles(tokens, g.topk, g.experts, g.bm)).unwrap_or(u32::MAX);
     let (blocks, et) = (tokens.div_ceil(l.route_block.max(1)), route_threads(l.experts));
-    let gemm = |kernel, t: &crate::plan::GemmTile| Launch { kernel, grid: [t.grid(tokens), 1, 1], block: t.threads() };
+    let shared = |kernel, t: &crate::plan::Mx8GemmPlan| Launch { kernel, grid: [t.grid(tokens), 1, 1], block: t.warps * 32 };
     vec![
-        gemm("gemm_moe_router", &l.router),
+        Launch { kernel: "gemm_moe_router", grid: [l.router.grid(tokens), 1, 1], block: l.router.threads() },
         Launch { kernel: "moe_prefill_topk", grid: [tokens.div_ceil(8), 1, 1], block: 256 },
         Launch { kernel: "moe_route_count", grid: [blocks, 1, 1], block: 256 },
         Launch { kernel: "moe_route_scan", grid: [1, 1, 1], block: et },
         Launch { kernel: "moe_route_scatter", grid: [blocks, 1, 1], block: et },
         Launch { kernel: "gemm_moe_gate_up_fp4", grid: [g.inter / 64, tiles, 1], block: 256 },
         Launch { kernel: "gemm_moe_down_fp4", grid: [g.down_group, tiles, 1], block: 256 },
-        gemm("gemm_moe_shared_gate_up", &l.shared_gate_up),
+        shared("gemm_shared_gate_up", &l.shared_gate_up),
         Launch { kernel: "silu_mul", grid: silu_grid(l.shared_inter, tokens), block: 256 },
-        gemm("gemm_moe_shared_down", &l.shared_down),
+        shared("gemm_shared_down", &l.shared_down),
         Launch { kernel: "moe_prefill_shared_combine", grid: [tokens.div_ceil(8), 1, 1], block: 256 },
     ]
 }
@@ -770,12 +791,9 @@ pub fn rotation_copies(bytes: u64, l2_bytes: u64) -> usize {
     usize::try_from((3 * l2_bytes).div_ceil(bytes.max(1))).unwrap_or(usize::MAX).max(1)
 }
 
-/// Copies of the shared expert's BF16 weights its three timed loops rotate over, each from the bytes
-/// that loop reads (codex-review fp:70ec30323459): `[whole expert, gate·up alone, down alone]`. The
-/// bench builds the largest and each loop rotates over its own count.
-pub fn shared_rotation(h: u64, si: u64, l2_bytes: u64) -> [usize; 3] {
-    use crate::shared_bf16::{copy_bytes, down_bytes, gate_up_bytes};
-    [copy_bytes(1, h, si), gate_up_bytes(h, si), down_bytes(h, si)].map(|b| rotation_copies(b, l2_bytes))
+/// Copies of the shared expert's MXFP8 weights that its timed loop rotates over.
+pub fn shared_rotation(l: &MoeLayerPrefillPlan, l2_bytes: u64) -> usize {
+    rotation_copies(shared_needs(l).iter().map(|n| n.bytes as u64).sum(), l2_bytes)
 }
 
 /// Reads every present route file in `dir` for a model of `layers` layers (`l<LL>.bin`, design.md
@@ -1287,7 +1305,7 @@ impl RouteTable {
 }
 
 #[cfg(feature = "cuda")]
-pub use device::{launch, layer, shared_seed, Activations, CheckedIds, DeviceRoutes, Grouped, LayerExperts, LayerWeights, MoePrefillScratch};
+pub use device::{launch, layer, shared_seed, Activations, CheckedIds, DeviceRoutes, Grouped, LayerExperts, LayerWeights, MoePrefillScratch, SharedKernels, SharedWeights};
 /// The bench's single stages of [`layer`], unchecked: for `verify --bench`, after a layer call passed
 /// on the same buffers.
 #[cfg(feature = "cuda")]
@@ -1295,8 +1313,9 @@ pub(crate) use device::{gemm_launch as bench_gemm, shared as bench_shared};
 
 #[cfg(feature = "cuda")]
 mod device {
-    use super::{check_compiled, check_launch, check_layer, check_layer_compiled, check_route_reuse, check_table_build, max_tiles, Bound, Combine, GroupedLayer, RouteShape, RouteTable};
+    use super::{check_compiled, check_launch, check_layer, check_layer_compiled, check_route_reuse, check_shared_plan, check_table_build, max_tiles, Bound, Combine, GroupedLayer, RouteShape, RouteTable};
     use crate::plan::{MoeLayerPrefillPlan, MoePrefillPlan};
+    use crate::prefill::{mx8_gemm, mx8_quantize, Mx8Gemm, Mx8View};
     use crate::runtime::Engine;
     use anyhow::{Context, Result};
     use cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT;
@@ -1679,6 +1698,12 @@ mod device {
         pub shared_gate_up: CudaSlice<u16>,
         pub shared_act: CudaSlice<u16>,
         pub shared_out: CudaSlice<u16>,
+        /// The shared expert's quantized inputs, x and then its activation: E4M3 `[T][H]` and `[T][si]`,
+        /// with a UE8M0 scale per 32 values.
+        pub shared_x_values: CudaSlice<u8>,
+        pub shared_x_scales: CudaSlice<u8>,
+        pub shared_act_values: CudaSlice<u8>,
+        pub shared_act_scales: CudaSlice<u8>,
         /// The grouped stage's quantized rows and sorted intermediate, and in ordered mode its f32
         /// sorted `down` rows.
         pub q: CudaSlice<u8>,
@@ -1702,6 +1727,10 @@ mod device {
                 shared_gate_up: s.alloc_zeros(usize::try_from(sc.shared_gate_up / 2)?)?,
                 shared_act: s.alloc_zeros(usize::try_from(sc.shared_act / 2)?)?,
                 shared_out: s.alloc_zeros(usize::try_from(sc.shared_out / 2)?)?,
+                shared_x_values: s.alloc_zeros(usize::try_from(sc.shared_x_values)?)?,
+                shared_x_scales: s.alloc_zeros(usize::try_from(sc.shared_x_scales)?)?,
+                shared_act_values: s.alloc_zeros(usize::try_from(sc.shared_act_values)?)?,
+                shared_act_scales: s.alloc_zeros(usize::try_from(sc.shared_act_scales)?)?,
                 q: s.alloc_zeros(t * crate::fp4::quant_row_bytes(h))?,
                 inter: s.alloc_zeros(t * k * crate::fp4::quant_row_bytes(g.inter as usize))?,
                 down_rows: if ordered { Some(s.alloc_zeros(t * k * h)?) } else { None },
@@ -1714,6 +1743,8 @@ mod device {
             let mut b = vec![
                 bound(s, "logits", &self.logits), bound(s, "ids", &self.ids), bound(s, "weights", &self.weights), bound(s, "counts", &self.counts),
                 bound(s, "shared_gate_up", &self.shared_gate_up), bound(s, "shared_act", &self.shared_act), bound(s, "shared_out", &self.shared_out),
+                bound(s, "shared_x_values", &self.shared_x_values), bound(s, "shared_x_scales", &self.shared_x_scales),
+                bound(s, "shared_act_values", &self.shared_act_values), bound(s, "shared_act_scales", &self.shared_act_scales),
                 bound(s, "q", &self.q), bound(s, "inter", &self.inter),
             ];
             if let Some(d) = &self.down_rows {
@@ -1723,13 +1754,36 @@ mod device {
         }
     }
 
-    /// One layer's weights for a MoE prefill call: the BF16 router `[E][H]` and shared gate `[H]`
-    /// (the loader's bytes), the shared expert's BF16 copy, and the checked routed experts.
+    /// One layer's MXFP8 shared expert, the buffers that decode reads: the packed gate·up (gate rows,
+    /// then up rows) and down, E4M3 `[N][K]` and UE8M0 `[N][K / 32]`.
+    #[derive(Clone, Copy)]
+    pub struct SharedWeights<'a> {
+        pub gate_up_weight: &'a CudaSlice<u8>,
+        pub gate_up_scale: &'a CudaSlice<u8>,
+        pub down_weight: &'a CudaSlice<u8>,
+        pub down_scale: &'a CudaSlice<u8>,
+    }
+
+    /// The shared expert's two MXFP8 GEMMs with their quantizer, found once for every layer's call.
+    pub struct SharedKernels<'a> {
+        gate_up: Mx8Gemm<'a>,
+        down: Mx8Gemm<'a>,
+    }
+
+    impl<'a> SharedKernels<'a> {
+        /// Fails unless `g` was generated for `p` and `e` loaded from `g`.
+        pub fn new(p: &'a crate::plan::Plan, g: &'a crate::codegen::Generated, e: &'a Engine) -> Result<Self> {
+            Ok(Self { gate_up: Mx8Gemm::new(p, g, e, "shared_gate_up")?, down: Mx8Gemm::new(p, g, e, "shared_down")? })
+        }
+    }
+
+    /// One layer's weights for a MoE prefill call, all as loaded: the BF16 router `[E][H]` and shared
+    /// gate `[H]`, the MXFP8 shared expert, and the checked routed experts.
     #[derive(Clone, Copy)]
     pub struct LayerWeights<'a> {
         pub router: &'a CudaSlice<u8>,
         pub gate: &'a CudaSlice<u8>,
-        pub shared: &'a crate::shared_bf16::SharedLayer,
+        pub shared: SharedWeights<'a>,
         pub experts: &'a GroupedLayer<'a, CudaSlice<u8>>,
     }
 
@@ -1753,9 +1807,9 @@ mod device {
     /// combine). Every check runs before the first launch (kernel-codegen "The MoE prefill layer
     /// launches through one checked call").
     #[allow(clippy::too_many_arguments)]
-    pub fn layer(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
+    pub fn layer(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, sk: &SharedKernels, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
                  scratch: &mut MoePrefillScratch, acc: &mut CudaSlice<u16>, mode: Combine) -> Result<()> {
-        preflight(e, l, g, w, x, tokens, scratch, acc, mode)?;
+        preflight(e, l, g, sk, w, x, tokens, scratch, acc, mode)?;
         // The router's f32 logits, the top-k and the route table.
         gemm_launch(e, &l.router, x, w.router, &mut scratch.logits, tokens)?;
         {
@@ -1765,8 +1819,8 @@ mod device {
                 None => scratch.routes = Some(DeviceRoutes::build(e, l, g, &ids, &mut scratch.counts)?),
             }
         }
-        // The shared expert on its BF16 copy, its gated output written over the accumulator.
-        shared(e, l, w, x, tokens, scratch, acc)?;
+        // The shared expert, its gated output written over the accumulator.
+        shared(e, l, sk, w, x, tokens, scratch, acc)?;
         // The routed experts add into it.
         let routes = scratch.routes.as_ref().expect("built above");
         let mut a = Activations { x, q: &mut scratch.q, inter: &mut scratch.inter, acc, down_rows: scratch.down_rows.as_mut() };
@@ -1777,29 +1831,31 @@ mod device {
     /// `tokens` tokens of `x`, written over `acc` by the same kernels [`layer`] runs, after the
     /// same checks. The atomic bound takes it ([`super::atomic_steps`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn shared_seed(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
+    pub fn shared_seed(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, sk: &SharedKernels, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
                        scratch: &mut MoePrefillScratch, acc: &mut CudaSlice<u16>) -> Result<()> {
-        preflight(e, l, g, w, x, tokens, scratch, acc, Combine::Atomic)?;
-        shared(e, l, w, x, tokens, scratch, acc)
+        preflight(e, l, g, sk, w, x, tokens, scratch, acc, Combine::Atomic)?;
+        shared(e, l, sk, w, x, tokens, scratch, acc)
     }
 
     /// Every check [`layer`] makes before its first launch.
     #[allow(clippy::too_many_arguments)]
-    fn preflight(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
+    fn preflight(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, sk: &SharedKernels, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
                  scratch: &MoePrefillScratch, acc: &CudaSlice<u16>, mode: Combine) -> Result<()> {
         let s = e.stream();
         let name = w.experts.name().to_string();
         w.experts.check_allocations(s)?;
         let mut b = scratch.bound(s);
         b.extend([bound(s, "x", x), bound(s, "acc", acc)]);
+        let sw = w.shared;
+        b.extend([bound(s, "shared gate_up.weight", sw.gate_up_weight), bound(s, "shared gate_up.weight_scale", sw.gate_up_scale),
+                  bound(s, "shared down.weight", sw.down_weight), bound(s, "shared down.weight_scale", sw.down_scale)]);
         check_layer(l, g, w.experts, tokens, mode, &b)?;
+        check_shared_plan(l, sk.gate_up.tile(), sk.down.tile()).with_context(|| name.clone())?;
         check_compiled(e.source(), g).with_context(|| name.clone())?;
         check_layer_compiled(e.source(), l, g.bm).with_context(|| name.clone())?;
-        let (h, si, ex) = (l.hidden as usize, l.shared_inter as usize, l.experts as usize);
+        let (h, ex) = (l.hidden as usize, l.experts as usize);
         anyhow::ensure!(w.router.len() == ex * h * 2, "{name}: the router holds {} B; {ex} x {h} BF16 is {} B", w.router.len(), ex * h * 2);
         anyhow::ensure!(w.gate.len() == h * 2, "{name}: the shared gate holds {} B; {h} BF16 is {} B", w.gate.len(), h * 2);
-        anyhow::ensure!(w.shared.dims() == (l.hidden, l.shared_inter) && w.shared.gate_up().len() == 2 * si * h && w.shared.down().len() == h * si,
-            "{name}: the shared copy {} was made for hidden {} and width {}, not the plan's {h} and {si}", w.shared.name(), w.shared.dims().0, w.shared.dims().1);
         for k in crate::codegen::MOE_LAYER_PREFILL_KERNELS.iter().chain(&crate::codegen::MOE_PREFILL_KERNELS) {
             e.func(k).with_context(|| format!("{name}: {k} is not loaded"))?;
         }
@@ -1810,20 +1866,27 @@ mod device {
         Ok(())
     }
 
-    /// The shared expert of a layer call on its BF16 copy: `gemm_moe_shared_gate_up`, `silu_mul`,
-    /// `gemm_moe_shared_down`, then `moe_prefill_shared_combine` writes bf16(sigmoid(x . gate) x
-    /// shared) over `acc`. Called by [`layer`] after its checks; the bench times it on its own.
-    pub(crate) fn shared(e: &Engine, l: &MoeLayerPrefillPlan, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32, scratch: &mut MoePrefillScratch,
-                  acc: &mut CudaSlice<u16>) -> Result<()> {
+    /// The shared expert of a layer call: `quant_mx8_rows` on x, `gemm_shared_gate_up`, `silu_mul`,
+    /// `quant_mx8_rows` on the activation, `gemm_shared_down`, then `moe_prefill_shared_combine` writes
+    /// bf16(sigmoid(x . gate) x shared) over `acc`, from x itself. Called by [`layer`] after its checks;
+    /// the bench times it on its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shared(e: &Engine, l: &MoeLayerPrefillPlan, sk: &SharedKernels, w: &LayerWeights, x: &CudaSlice<u16>, tokens: u32,
+                         scratch: &mut MoePrefillScratch, acc: &mut CudaSlice<u16>) -> Result<()> {
         let s = e.stream();
-        let t = i32::try_from(tokens)?;
-        gemm_launch(e, &l.shared_gate_up, x, w.shared.gate_up(), &mut scratch.shared_gate_up, tokens)?;
+        let (t, m) = (i32::try_from(tokens)?, tokens as usize);
+        let gemm = |values: &CudaSlice<u8>, scales: &CudaSlice<u8>, out: &mut CudaSlice<u16>, k: &Mx8Gemm, (w, ws): (&CudaSlice<u8>, &CudaSlice<u8>)| {
+            mx8_gemm(s, k, &Mx8View { values: values.as_view(), scales: scales.as_view() }, &Mx8View { values: w.as_view(), scales: ws.as_view() }, &mut out.as_view_mut(), m)
+        };
+        mx8_quantize(s, &sk.gate_up, &x.as_view(), &mut scratch.shared_x_values.as_view_mut(), &mut scratch.shared_x_scales.as_view_mut(), m)?;
+        gemm(&scratch.shared_x_values, &scratch.shared_x_scales, &mut scratch.shared_gate_up, &sk.gate_up, (w.shared.gate_up_weight, w.shared.gate_up_scale))?;
         let silu = e.func("silu_mul").context("silu_mul is not loaded")?;
         let cfg = |grid: (u32, u32, u32)| LaunchConfig { grid_dim: grid, block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         // SAFETY: `layer` checked the scratch for `tokens` rows of 2 si and si; silu_mul was generated
         // at the shared width (its INTER), one row per grid y.
         unsafe { s.launch_builder(silu).arg(&scratch.shared_gate_up).arg(&mut scratch.shared_act).launch(cfg(super::silu_grid(l.shared_inter, tokens).into()))? };
-        gemm_launch(e, &l.shared_down, &scratch.shared_act, w.shared.down(), &mut scratch.shared_out, tokens)?;
+        mx8_quantize(s, &sk.down, &scratch.shared_act.as_view(), &mut scratch.shared_act_values.as_view_mut(), &mut scratch.shared_act_scales.as_view_mut(), m)?;
+        gemm(&scratch.shared_act_values, &scratch.shared_act_scales, &mut scratch.shared_out, &sk.down, (w.shared.down_weight, w.shared.down_scale))?;
         let comb = e.func("moe_prefill_shared_combine").context("moe_prefill_shared_combine is not loaded")?;
         // SAFETY: x, the gate row, the shared output and acc hold `tokens` rows of H (checked by `layer`).
         unsafe { s.launch_builder(comb).arg(x).arg(w.gate).arg(&scratch.shared_out).arg(acc).arg(&t).launch(cfg((tokens.div_ceil(8), 1, 1)))? };

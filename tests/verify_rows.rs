@@ -51,15 +51,17 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 /// other three are unchanged), the token embedding and PLE prefill stages (SHA-1364: Flash Next's
 /// `input_prefill` and its kernels; the other three are unchanged), the mixers at prefill
 /// (SHA-1360: Flash Next's `hc_prefill` and its kernels; the other three are unchanged), QSA at
-/// prefill (SHA-757: Flash Next's `qsa_prefill` and its kernels; the other three are unchanged), and Gated DeltaNet
-/// at prefill (SHA-778: Flash Next's `gdn_prefill` and its kernel; the other three are unchanged): the first 16 hex digits of plan.json's SHA-256 and the cache key.
+/// prefill (SHA-757: Flash Next's `qsa_prefill` and its kernels; the other three are unchanged), Gated DeltaNet
+/// at prefill (SHA-778: Flash Next's `gdn_prefill` and its kernel; the other three are unchanged), and the MXFP8 shared expert in
+/// the MoE-layer prefill plan (SHA-1349: Flash Next loses three BF16 kernels, and Inkling's note that it has no such plan is
+/// reworded; the other two are unchanged): the first 16 hex digits of plan.json's SHA-256 and the cache key.
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
     for (config, key, plan_digest) in [
-        ("configs/inkling-2-mini.json", "70143d967806720d", "264fdc34e976b4a0"),
+        ("configs/inkling-2-mini.json", "70143d967806720d", "0a7819f2a6c209ff"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "39e25f942fa4ff8f", "a79aa4b2c8f95208"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "9afe18c68349f87c", "29e43cd1a8cb5371"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();

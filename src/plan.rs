@@ -220,7 +220,7 @@ pub struct GemmTile {
 
 /// One MXFP8 prefill GEMM, `gemm_<linear>` (kernel-planning "MXFP8 prefill GEMMs take one measured
 /// tile"): quantized activations [M][K] by weights in the checkpoint's layout.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Mx8GemmPlan {
     pub linear: String,
     pub m: u32,
@@ -779,8 +779,9 @@ pub const MOE_ROUTE_BLOCK: u32 = 32;
 
 /// The whole MoE layer at prefill around the grouped routed experts (OpenSpec change
 /// `add-moe-prefill-layer`): the router GEMM (f32 logits), the top-k, the route table built on the
-/// device, and the shared expert on its BF16 copy. Its three GEMM tiles come from the BF16 prefill
-/// GEMM's tile search at M = T and live only here, never in `Plan::gemm` (design.md D7).
+/// device, and the shared expert on its MXFP8 weights. The router's tile comes from the BF16 prefill
+/// GEMM's tile search at M = T and lives only here, never in `Plan::gemm` (design.md D7); the shared
+/// expert runs the plan's own MXFP8 GEMMs.
 #[derive(Debug, Clone, Serialize)]
 pub struct MoeLayerPrefillPlan {
     /// Most tokens one layer call takes: the grouped plan's T.
@@ -794,10 +795,10 @@ pub struct MoeLayerPrefillPlan {
     pub norm_topk_prob: bool,
     /// `gemm_moe_router`: N = experts, K = hidden, f32 output.
     pub router: GemmTile,
-    /// `gemm_moe_shared_gate_up`: N = 2 x shared width, K = hidden.
-    pub shared_gate_up: GemmTile,
-    /// `gemm_moe_shared_down`: N = hidden, K = shared width.
-    pub shared_down: GemmTile,
+    /// The entry of `Plan::mx8_gemm` for `gemm_shared_gate_up`: N = 2 x shared width, K = hidden.
+    pub shared_gate_up: Mx8GemmPlan,
+    /// The one for `gemm_shared_down`: N = hidden, K = shared width.
+    pub shared_down: Mx8GemmPlan,
     /// Tokens per routing block ([`MOE_ROUTE_BLOCK`]) and the blocks of T: ceil(T / block).
     pub route_block: u32,
     pub route_blocks: u32,
@@ -829,6 +830,11 @@ pub struct MoeLayerScratch {
     pub shared_gate_up: u64,
     pub shared_act: u64,
     pub shared_out: u64,
+    /// The quantized x and the quantized activation: an E4M3 byte per value, a UE8M0 byte per 32.
+    pub shared_x_values: u64,
+    pub shared_x_scales: u64,
+    pub shared_act_values: u64,
+    pub shared_act_scales: u64,
 }
 
 impl MoeLayerScratch {
@@ -840,20 +846,23 @@ impl MoeLayerScratch {
             logits: t * e * 4, ids: t * k * 4, weights: t * k * 4, counts: u64::from(blocks) * e * 4,
             row_token: t * k * 4, row_weight: t * k * 4, slot_row: t * k * 4, tiles: max_tiles * 16, tile_count: 4,
             shared_gate_up: t * 2 * si * 2, shared_act: t * si * 2, shared_out: t * h * 2,
+            shared_x_values: t * h, shared_x_scales: t * h / 32, shared_act_values: t * si, shared_act_scales: t * si / 32,
         }
     }
 
     pub fn total(&self) -> u64 {
         self.logits + self.ids + self.weights + self.counts + self.row_token + self.row_weight + self.slot_row + self.tiles + self.tile_count
             + self.shared_gate_up + self.shared_act + self.shared_out
+            + self.shared_x_values + self.shared_x_scales + self.shared_act_values + self.shared_act_scales
     }
 }
 
 /// The MoE-layer prefill plan of a model with the grouped plan `g`, or None with a note in `notes`
 /// naming what is missing: a router, shared-expert gate or shared expert in a format the layer
-/// does not run (BF16 router, BF16 one-row gate, MXFP8 shared gate·up and down), or a GEMM shape no
-/// tile fits. A model without a grouped plan gets neither.
-pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefillPlan>, t: &Target, notes: &mut Vec<String>) -> Option<MoeLayerPrefillPlan> {
+/// does not run (BF16 router, BF16 one-row gate, MXFP8 shared gate·up and down), a shared projection
+/// with no GEMM in `mx8`, the plan's MXFP8 prefill GEMMs, or a router no tile fits. A model without a
+/// grouped plan gets neither.
+pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefillPlan>, mx8: &[Mx8GemmPlan], t: &Target, notes: &mut Vec<String>) -> Option<MoeLayerPrefillPlan> {
     let (e, g) = (m.moe.as_ref()?, g?);
     // A class with layers in another format is split into `<name>_<format>` linears.
     let class = |prefix: &str| ls.iter().filter(|l| l.name == prefix || l.name.starts_with(&format!("{prefix}_"))).collect::<Vec<_>>();
@@ -877,6 +886,10 @@ pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefil
         missing.extend(want("shared gate·up", "shared_gate_up", WeightFormat::Mxfp8, None));
         missing.extend(want("shared down", "shared_down", WeightFormat::Mxfp8, None));
     }
+    let shared = |name: &str| mx8.iter().find(|p| p.linear == name).cloned();
+    if missing.is_empty() {
+        missing.extend(["shared_gate_up", "shared_down"].into_iter().filter(|name| shared(name).is_none()).map(|name| format!("{name} has no MXFP8 prefill GEMM")));
+    }
     // The shared expert's silu_mul runs one token per grid row, and the route scan one expert per
     // thread of one block (codex-review fp:d2f0092d5750).
     if g.tokens > CUDA_MAX_GRID_Y {
@@ -886,21 +899,16 @@ pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefil
         missing.push(format!("{} experts are over the route scan's one block of 1,024 threads", e.num_experts));
     }
     if !missing.is_empty() {
-        notes.push(format!("no MoE-layer prefill plan (router, top-k, device route table, BF16 shared expert): {}", missing.join("; ")));
+        notes.push(format!("no MoE-layer prefill plan (router, top-k, device route table, MXFP8 shared expert): {}", missing.join("; ")));
         return None;
     }
     let (h, si) = (m.hidden, e.shared_intermediate);
-    let shape = |name: &str, n: u32, k: u32| Linear { name: name.into(), n, k, copies: 1, active: 1, format: WeightFormat::Bf16, per_token: m.layers };
-    let mut tile = |l: Linear| {
-        let tile = plan_gemm(&l, g.tokens, t);
-        if tile.is_none() {
-            notes.push(format!("no MoE-layer prefill plan: gemm_{} ({} x {}) has no legal BF16 prefill GEMM tile on {}", l.name, l.n, l.k, t.name));
-        }
-        tile
+    let l = Linear { name: "moe_router".into(), n: e.num_experts, k: h, copies: 1, active: 1, format: WeightFormat::Bf16, per_token: m.layers };
+    let Some(router) = plan_gemm(&l, g.tokens, t) else {
+        notes.push(format!("no MoE-layer prefill plan: gemm_{} ({} x {}) has no legal BF16 prefill GEMM tile on {}", l.name, l.n, l.k, t.name));
+        return None;
     };
-    let router = tile(shape("moe_router", e.num_experts, h))?;
-    let shared_gate_up = tile(shape("moe_shared_gate_up", 2 * si, h))?;
-    let shared_down = tile(shape("moe_shared_down", h, si))?;
+    let (shared_gate_up, shared_down) = (shared("shared_gate_up")?, shared("shared_down")?);
     let route_blocks = g.tokens.div_ceil(MOE_ROUTE_BLOCK);
     Some(MoeLayerPrefillPlan {
         tokens: g.tokens, experts: e.num_experts, topk: e.experts_per_tok, hidden: h, shared_inter: si, norm_topk_prob: e.norm_topk_prob,
@@ -2682,7 +2690,8 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let moe_mixed_widths: Vec<MoeMixedWidth> = moe_layer.as_ref().filter(|l| l.path == MoePath::MixedFused)
         .map(|l| moe_router_widths.iter().filter_map(|w| plan_moe_mixed_width(l, w, t, &mut notes)).collect()).unwrap_or_default();
     let moe_prefill = plan_moe_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
-    let moe_layer_prefill = plan_moe_prefill_layer(m, &ls, moe_prefill.as_ref(), t, &mut notes);
+    let mx8_gemm: Vec<Mx8GemmPlan> = ls.iter().filter_map(|l| plan_gemm_mx8(l, o.prefill_tokens, t)).collect();
+    let moe_layer_prefill = plan_moe_prefill_layer(m, &ls, moe_prefill.as_ref(), &mx8_gemm, t, &mut notes);
     let input_prefill = plan_input_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
     let hc_prefill = plan_hc_prefill(m, o.prefill_tokens, gemv.iter().any(|g| g.bf12 && is_down(&g.linear)), t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
@@ -2733,7 +2742,6 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
             notes.push(format!("qsa_index_select needs {smem} B of static shared memory, above the {limit} B per-block limit; the QSA indexer stays planned"));
         }
     }
-    let mx8_gemm: Vec<Mx8GemmPlan> = ls.iter().filter_map(|l| plan_gemm_mx8(l, o.prefill_tokens, t)).collect();
     let qsa_prefill = plan_qsa_prefill(m, &mx8_gemm, o.prefill_tokens, t, &mut notes);
     let has_mx8 = |l: &Linear| mx8_gemm.iter().any(|g| g.linear == l.name);
     for l in ls.iter().filter(|l| mx8_rows(l) && !has_mx8(l)) {

@@ -46,13 +46,14 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 /// grouped prefill GEMMs, by `add-mxfp8-prefill-gemm` (SHA-776), whose MXFP8 GEMM tiles and
 /// kernels join both, by `add-input-prefill` (SHA-1364), whose token embedding and PLE prefill
 /// plan and kernels join both, by `add-hc-prefill` (SHA-1360), whose mixer prefill plan and
-/// kernels join both, and by `add-gdn-prefill` (SHA-778), whose Gated DeltaNet prefill plan and
-/// kernel join both.
+/// kernels join both, by `add-gdn-prefill` (SHA-778), whose Gated DeltaNet prefill plan and
+/// kernel join both, and by `run-shared-expert-mxfp8` (SHA-1349), which puts the MXFP8 GEMMs in the
+/// MoE-layer prefill plan and takes that layer's BF16 shared-expert kernels out of the source.
 #[test]
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "39e25f942fa4ff8f", "a79aa4b2c8f95208"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "9afe18c68349f87c", "29e43cd1a8cb5371"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();

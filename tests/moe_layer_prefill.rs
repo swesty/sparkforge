@@ -29,15 +29,31 @@ fn note_with<'a>(p: &'a plan::Plan, needle: &str) -> Option<&'a String> {
 // ---- 2.1: the plan ----
 
 #[test]
-fn flash_next_at_16k_gets_three_bf16_tiles_at_m_16384() {
-    let p = layer_plan(16_384);
+fn flash_next_at_16k_gets_a_bf16_router_tile_and_the_plans_mxfp8_gemms() {
+    let plan = plan_at(&raw(), 16_384, &GB10);
+    let p = plan.moe_layer_prefill.as_ref().unwrap();
     assert_eq!((p.tokens, p.experts, p.topk, p.hidden, p.shared_inter), (16_384, 512, 10, 2560, 640));
     assert!(p.norm_topk_prob);
-    for (tile, name, n, k) in [(&p.router, "moe_router", 512, 2560), (&p.shared_gate_up, "moe_shared_gate_up", 1280, 2560), (&p.shared_down, "moe_shared_down", 2560, 640)] {
-        assert_eq!((tile.linear.as_str(), tile.m, tile.n, tile.k), (name, 16_384, n, k));
-        assert!(tile.smem_bytes <= GB10.smem_per_block_optin, "{name}: {} B", tile.smem_bytes);
-        // The BF16 GEMM is generated only for a BN that divides N and a BK that divides K.
-        assert!(n % tile.bn == 0 && k % tile.bk == 0, "{name}: {}x{}x{}", tile.bm, tile.bn, tile.bk);
+    let r = &p.router;
+    assert_eq!((r.linear.as_str(), r.m, r.n, r.k), ("moe_router", 16_384, 512, 2560));
+    assert!(r.smem_bytes <= GB10.smem_per_block_optin, "{} B", r.smem_bytes);
+    // The BF16 GEMM is generated only for a BN that divides N and a BK that divides K.
+    assert!(512 % r.bn == 0 && 2560 % r.bk == 0, "{}x{}x{}", r.bm, r.bn, r.bk);
+    for (gemm, name, n, k) in [(&p.shared_gate_up, "shared_gate_up", 1280, 2560), (&p.shared_down, "shared_down", 2560, 640)] {
+        assert_eq!((gemm.linear.as_str(), gemm.m, gemm.n, gemm.k), (name, 16_384, n, k));
+        assert!(gemm.smem_bytes <= GB10.smem_per_block_optin, "{name}: {} B", gemm.smem_bytes);
+        assert_eq!(plan.mx8_gemm.iter().find(|g| g.linear == name), Some(gemm));
+    }
+}
+
+#[test]
+fn a_shared_projection_without_an_mxfp8_gemm_gets_no_layer_plan_and_a_note() {
+    let (p, m) = (plan_at(&raw(), 16_384, &GB10), ModelSpec::from_json(&raw().to_string(), None).unwrap());
+    for name in ["shared_gate_up", "shared_down"] {
+        let others: Vec<_> = p.mx8_gemm.iter().filter(|g| g.linear != name).cloned().collect();
+        let mut notes = vec![];
+        assert!(plan::plan_moe_prefill_layer(&m, &p.linears, p.moe_prefill.as_ref(), &others, &GB10, &mut notes).is_none());
+        assert_eq!(notes, [format!("no MoE-layer prefill plan (router, top-k, device route table, MXFP8 shared expert): {name} has no MXFP8 prefill GEMM")]);
     }
 }
 
@@ -58,6 +74,9 @@ fn flash_next_at_16k_sizes_the_layer_scratch() {
     assert_eq!(s.shared_gate_up, 41_943_040);
     assert_eq!(s.shared_act, 20_971_520);
     assert_eq!(s.shared_out, 83_886_080);
+    // An E4M3 byte per value and a scale byte per 32, of x and of the activation.
+    let quantized = [s.shared_x_values, s.shared_x_scales, s.shared_act_values, s.shared_act_scales];
+    assert_eq!(quantized, [41_943_040, 1_310_720, 10_485_760, 327_680]);
     // 16,384 x 10 routed rows, 4 bytes each, for ids, weights and the table's three row lists.
     for b in [s.ids, s.weights, s.row_token, s.row_weight, s.slot_row] {
         assert_eq!(b, 655_360);
@@ -65,7 +84,7 @@ fn flash_next_at_16k_sizes_the_layer_scratch() {
     // Route-table space for the grouped plan's 1,792 M-tiles, four u32 each, and the tile count.
     assert_eq!(layer_plan(16_384).max_tiles, 1_792);
     assert_eq!((s.tiles, s.tile_count), (1_792 * 16, 4));
-    assert_eq!(s.total(), 33_554_432 + 5 * 655_360 + 1_048_576 + 28_672 + 4 + 41_943_040 + 20_971_520 + 83_886_080);
+    assert_eq!(s.total(), 33_554_432 + 5 * 655_360 + 1_048_576 + 28_672 + 4 + 41_943_040 + 20_971_520 + 83_886_080 + quantized.iter().sum::<u64>());
 }
 
 #[test]
@@ -102,12 +121,15 @@ fn the_layer_tiles_stay_out_of_the_dense_gemm_list() {
     assert!(p.moe_layer_prefill.is_some());
     assert!(p.gemm.is_empty(), "Flash Next plans no per-linear prefill GEMM: {:?}", p.gemm.iter().map(|g| &g.linear).collect::<Vec<_>>());
     assert!(note_with(&p, "prefill for this model is not wired yet").is_some());
-    // The layer runs the shared expert on its BF16 copy (`gemm_moe_shared_*`); the MXFP8 GEMMs of the
-    // same linears are separate kernels.
+    // The shared expert has one GEMM for each of its two linears, the MXFP8 one that the layer runs, and
+    // no kernel copies its weights.
     let g = sparkforge::codegen::generate(&p);
-    for e in ["gemm_shared_gate_up", "gemm_moe_shared_gate_up"] {
-        assert!(g.kernels.iter().any(|k| k.entry == e && k.status == "generated"), "{e}");
+    for e in codegen::MOE_LAYER_SHARED_KERNELS {
+        assert_eq!(g.kernels.iter().filter(|k| k.entry == e && k.status == "generated").count(), 1, "{e}");
     }
+    let gemms: Vec<_> = g.kernels.iter().map(|k| k.entry.as_str()).filter(|e| e.starts_with("gemm_") && e.contains("shared")).collect();
+    assert_eq!(gemms, ["gemm_shared_gate_up", "gemm_shared_down"]);
+    assert!(!model_cu(&g).contains("mx8_to_bf16"));
 }
 
 // ---- 2.2: `sparkforge plan` ----
@@ -119,12 +141,16 @@ fn sparkforge_plan_prints_the_layer_tiles_and_scratch_at_16k() {
     let text = String::from_utf8(out.stdout).unwrap();
     let line = |k: &str| text.lines().find(|l| l.trim_start().starts_with(k)).unwrap_or_else(|| panic!("no {k} line in:\n{text}"));
     let p = layer_plan(16_384);
-    for (k, t, n, kk) in [("gemm_moe_router ", &p.router, 512, 2560), ("gemm_moe_shared_gate_up", &p.shared_gate_up, 1280, 2560), ("gemm_moe_shared_down", &p.shared_down, 2560, 640)] {
-        let l = line(k);
-        let tile = format!("tile {}x{}x{} stages {}", t.bm, t.bn, t.bk, t.stages);
+    // The MXFP8 GEMMs are also in the plan's own list, so look below the layer's heading.
+    let layer = &text[text.find("MoE layer at prefill").unwrap()..];
+    let (r, gu, dn) = (&p.router, &p.shared_gate_up, &p.shared_down);
+    for (k, tile, n, kk) in [("gemm_moe_router ", (r.bm, r.bn, r.bk, r.stages), 512, 2560), ("gemm_shared_gate_up", (gu.bm, gu.bn, gu.bk, gu.stages), 1280, 2560),
+                             ("gemm_shared_down", (dn.bm, dn.bn, dn.bk, dn.stages), 2560, 640)] {
+        let l = layer.lines().find(|l| l.trim_start().starts_with(k)).unwrap_or_else(|| panic!("no {k} line in:\n{layer}"));
+        let tile = format!("tile {}x{}x{} stages {}", tile.0, tile.1, tile.2, tile.3);
         assert!(l.contains("M=16384") && l.contains(&format!("N={n} ")) && l.contains(&format!("K={kk} ")) && l.contains(&tile), "{l}");
     }
-    assert!(line("gemm_moe_router ").ends_with("f32 logits"));
+    assert!(line("gemm_moe_router ").ends_with("bf16, f32 logits"));
     let head = line("MoE layer at prefill");
     assert!(head.contains(&format!("scratch {} B for 16384 tokens", p.scratch.total())), "{head}");
     assert!(line("routing:").contains("512 blocks of 32 tokens, 262144 per-block expert counts, route table for <= 1792 M-tiles"));
@@ -157,37 +183,33 @@ fn the_dense_models_source_and_cache_key_are_unchanged() {
 }
 
 #[test]
-fn flash_next_generates_the_three_layer_gemms_with_the_plans_launch() {
+fn flash_next_generates_the_layers_gemms_with_the_plans_launch() {
     let p = plan_at(&raw(), 16_384, &GB10);
     let l = p.moe_layer_prefill.as_ref().unwrap();
     let g = codegen::generate(&p);
     let src = model_cu(&g);
-    for k in MOE_LAYER_PREFILL_KERNELS {
+    for k in MOE_LAYER_PREFILL_KERNELS.into_iter().chain(codegen::MOE_LAYER_SHARED_KERNELS) {
         let e = g.kernels.iter().find(|e| e.entry == k).unwrap_or_else(|| panic!("{k} not in the manifest"));
         assert_eq!(e.status, "generated", "{k}");
         assert!(codegen::kernel_body(src, k).is_some(), "{k} has a body in model.cu");
     }
-    for t in [&l.router, &l.shared_gate_up, &l.shared_down] {
-        let name = format!("gemm_{}", t.linear);
+    // One block per BM x BN tile of the planned T, the tile's warps and shared memory.
+    let (r, gu, dn) = (&l.router, &l.shared_gate_up, &l.shared_down);
+    for (name, grid, warps, smem) in [("gemm_moe_router", r.grid(16_384), r.warps, r.smem_bytes), ("gemm_shared_gate_up", gu.grid(16_384), gu.warps, gu.smem_bytes),
+                                      ("gemm_shared_down", dn.grid(16_384), dn.warps, dn.smem_bytes)] {
         let e = g.kernels.iter().find(|e| e.entry == name).unwrap();
-        // One block per BM x BN tile of the planned T, the tile's warps and shared memory.
-        assert_eq!((e.grid, e.block, e.dyn_smem), ([16_384u32.div_ceil(t.bm) * t.n / t.bn, 1, 1], t.warps * 32, t.smem_bytes), "{name}");
-        assert_eq!(e.args, ["A", "W", "C", "M"], "{name}");
+        assert_eq!((e.grid, e.block, e.dyn_smem), ([grid, 1, 1], warps * 32, smem), "{name}");
     }
-    // The router stores f32 pairs; the shared GEMMs BF16 pairs.
+    // The router stores f32 pairs.
     let body = |k: &str| codegen::kernel_body(src, k).unwrap();
     assert!(src.contains("gemm_moe_router(const bf16* __restrict__ A, const bf16* __restrict__ W, float* __restrict__ C, int M)"));
     assert!(body("gemm_moe_router").contains("*reinterpret_cast<float2*>(C + (size_t)r * N + c) = make_float2(acc[i][j][0], acc[i][j][1]);"));
-    for k in ["gemm_moe_shared_gate_up", "gemm_moe_shared_down"] {
-        assert!(src.contains(&format!("{k}(const bf16* __restrict__ A, const bf16* __restrict__ W, bf16* __restrict__ C, int M)")), "{k}");
-        assert!(body(k).contains("__floats2bfloat162_rn(acc[i][j][0], acc[i][j][1])"), "{k}");
-    }
     assert!(src.contains("constexpr int N = 512, K = 2560, BM = 128, BN = 256, BK = 32, STAGES = 3"), "the router's shapes are the plan's");
 }
 
 // ---- 3.3: the device route-table build's host check ----
 
-use sparkforge::moe_prefill::{check_layer, check_table_build, layer_launches, layer_needs, needs, Bound, Combine, GroupedLayer, LAYER_ARGS, ROUTE_ARGS};
+use sparkforge::moe_prefill::{check_layer, check_shared_plan, check_table_build, layer_launches, layer_needs, needs, shared_needs, Bound, Combine, GroupedLayer, LAYER_ARGS, ROUTE_ARGS};
 use sparkforge::plan::MoePrefillPlan;
 
 #[test]
@@ -245,7 +267,7 @@ fn experts<'a>(g: &MoePrefillPlan, f: &'a [Fake]) -> GroupedLayer<'a, Fake> {
 fn bind_layer(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, tokens: u32) -> Vec<Bound> {
     let grouped = needs(g, tokens, Combine::Atomic).into_iter().filter(|n| !LAYER_ARGS.contains(&n.arg) && !ROUTE_ARGS.contains(&n.arg));
     let mut out: Vec<Bound> = vec![];
-    for (i, n) in grouped.chain(layer_needs(l, tokens)).enumerate() {
+    for (i, n) in grouped.chain(layer_needs(l, tokens)).chain(shared_needs(l)).enumerate() {
         if !out.iter().any(|b| b.arg == n.arg) {
             out.push(Bound { arg: n.arg, bytes: n.bytes, addr: 0x7f00_0000_0000 + (i as u64) * (1 << 36) });
         }
@@ -326,58 +348,55 @@ fn a_layer_call_refuses_experts_checked_for_another_shape() {
     assert_eq!(e, format!("{EXPERTS}: the experts were checked for 512 experts of 2560 x 512, but the plan is 512 experts of 2560 x 640"));
 }
 
-// ---- 3.4: the shared expert's BF16 copy, on the host ----
-
-use sparkforge::shared_bf16::{self, bf16_bits, check_scales, dequant, edge_matrix, finite_codes};
+// ---- The shared expert's buffers and kernels (OpenSpec change `run-shared-expert-mxfp8`) ----
 
 #[test]
-fn scale_bytes_10_through_246_are_accepted_and_9_and_247_refused() {
-    for ok in [10u8, 11, 127, 245, 246] {
-        check_scales("layer 0: shared down", &[ok; 40], 640).unwrap();
-    }
-    for bad in [0u8, 9, 247, 255] {
-        let mut s = vec![127u8; 2 * 20];
-        s[20 + 3] = bad; // row 1, block 3 of a K = 640 matrix
-        assert_eq!(format!("{:#}", check_scales("layer 5: shared down", &s, 640).unwrap_err()),
-            format!("layer 5: shared down: the scale byte of row 1, block 3 is {bad}, outside 10..=246, where the BF16 copy of every E4M3 value is exact"));
-    }
-}
-
-#[test]
-fn every_finite_code_at_the_edge_scales_is_a_bf16_value_equal_to_the_f64_product() {
-    assert_eq!(finite_codes().len(), 254);
-    for s in [10u8, 127, 246] {
-        for c in finite_codes() {
-            let b = bf16_bits(c, s);
-            let v = f32::from_bits(u32::from(b) << 16) as f64;
-            let want = sparkforge::mx8::e4m3(c) * sparkforge::mx8::ue8m0(s);
-            assert_eq!(v.to_bits(), want.to_bits(), "code {c:#04x} at scale {s}");
-            assert!(v == 0.0 || v.abs() >= f32::MIN_POSITIVE as f64, "code {c:#04x} at scale {s} is subnormal");
+fn a_layer_call_refuses_shared_buffers_of_another_size_or_alignment() {
+    let (l, g) = plans(16_384);
+    let f = fakes(&g);
+    let x = experts(&g, &f);
+    let check = |arg: &str, change: &dyn Fn(&mut Bound)| {
+        let mut b = bind_layer(&l, &g, 16_384);
+        change(b.iter_mut().find(|b| b.arg == arg).unwrap_or_else(|| panic!("no {arg}")));
+        format!("{:#}", check_layer(&l, &g, &x, 16_384, Combine::Atomic, &b).unwrap_err())
+    };
+    // The weights are exactly one layer's: 20 bytes is one row of down's scales.
+    for (arg, bytes, align) in [("shared gate_up.weight", 1280 * 2560, 16), ("shared gate_up.weight_scale", 1280 * 80, 16),
+                                ("shared down.weight", 2560 * 640, 16), ("shared down.weight_scale", 2560 * 20, 4)] {
+        for wrong in [bytes - 20, bytes + 20] {
+            assert_eq!(check(arg, &|b| b.bytes = wrong), format!("{EXPERTS}: {arg} holds {wrong} B; one layer's is {bytes} B"));
         }
+        assert!(check(arg, &|b| b.addr += align / 2).contains(&format!("is not {align}-byte aligned")), "{arg}");
     }
-    // The largest: 448 x 2^119 = 1.75 x 2^127, BF16 exponent 254, mantissa 0b1100000.
-    assert_eq!(bf16_bits(0x7e, 246), (254 << 7) | 0x60);
-    assert_eq!(f32::from_bits(u32::from(bf16_bits(0x7e, 246)) << 16), 448.0 * 2f32.powi(119));
-    // The smallest: 2^-9 x 2^-117 = 2^-126, BF16's smallest normal; -0 keeps its sign.
-    assert_eq!(bf16_bits(0x01, 10), 1 << 7);
-    assert_eq!(bf16_bits(0x80, 127), 0x8000);
-    // An E4M3 NaN stays a NaN with its sign.
-    assert_eq!((bf16_bits(0x7f, 127), bf16_bits(0xff, 127)), (0x7fc0, 0xffc0));
-}
-
-#[test]
-fn the_edge_matrix_dequantizes_block_by_block() {
-    let (w, s) = edge_matrix(3, 64, &[10, 127, 246]);
-    assert_eq!(s, [10, 127, 246, 10, 127, 246]);
-    let d = dequant(&w, &s, 64);
-    for (i, (&c, &b)) in w.iter().zip(&d).enumerate() {
-        assert_eq!(b, bf16_bits(c, s[i / 32]), "value {i}");
+    // The scratch may be longer, but not shorter.
+    for (arg, bytes, align) in [("shared_x_values", 16_384 * 2560, 16), ("shared_x_scales", 16_384 * 80, 16),
+                                ("shared_act_values", 16_384 * 640, 16), ("shared_act_scales", 16_384 * 20, 4)] {
+        assert_eq!(check(arg, &|b| b.bytes -= 1), format!("{EXPERTS}: {arg} holds {} B, short of the {bytes} B 16384 tokens need", bytes - 1));
+        assert!(check(arg, &|b| b.addr += align / 2).contains(&format!("is not {align}-byte aligned")), "{arg}");
     }
 }
 
 #[test]
-fn the_48_layer_flash_next_copy_is_471859200_bytes() {
-    assert_eq!(shared_bf16::copy_bytes(48, 2560, 640), 471_859_200);
+fn shared_kernels_built_for_another_plan_are_refused() {
+    let (l, _) = plans(16_384);
+    let (other, _) = plans(4096);
+    check_shared_plan(&l, &l.shared_gate_up, &l.shared_down).unwrap();
+    let e = format!("{:#}", check_shared_plan(&l, &l.shared_gate_up, &other.shared_down).unwrap_err());
+    assert_eq!(e, "gemm_shared_down was built for another plan (2560 x 640 at 4096 tokens) than the layer's gemm_shared_down (2560 x 640 at 16384 tokens)");
+    assert!(check_shared_plan(&l, &l.shared_down, &l.shared_gate_up).is_err(), "gate·up and down swapped");
+}
+
+#[test]
+fn rows_quantize_block_by_block() {
+    use sparkforge::mx8::{decode_rows, edge_activations, quantize_block, quantize_rows};
+    let x = edge_activations(640);
+    let (values, scales) = quantize_rows(&x);
+    assert_eq!((values.len(), scales.len()), (640, 20));
+    for (i, block) in x.chunks(32).enumerate() {
+        assert_eq!((scales[i], &values[i * 32..][..32]), (quantize_block(block).0, &quantize_block(block).1[..]), "block {i}");
+    }
+    // Block 2 holds 448 and -1, which E4M3 holds exactly.
+    assert_eq!(decode_rows(&values, &scales)[64..66], [448.0, -1.0]);
 }
 
 // ---- 5.1 and 5.2: the verify rows' host comparisons ----
@@ -737,25 +756,12 @@ fn one_layer_says_the_sums_cover_1_of_48() {
 #[test]
 fn rotated_weights_span_three_l2s() {
     let l2 = 24 << 20;
-    // The router, 512 x 2560 BF16 (2.6 MB): 29 copies; the shared copy (9.8 MB): 8; 1 GB: 1.
+    // The router, 512 x 2560 BF16 (2.6 MB): 29 copies; the shared expert, 5.1 MB of MXFP8: 15; 1 GB: 1.
     assert_eq!(rotation_copies(512 * 2560 * 2, l2), 29);
-    assert_eq!(rotation_copies(3 * 640 * 2560 * 2, l2), 8);
+    let l = layer_plan(16_384);
+    let bytes: usize = shared_needs(&l).iter().map(|n| n.bytes).sum();
+    assert_eq!((bytes, sparkforge::moe_prefill::shared_rotation(&l, l2)), (5_068_800, 15));
     assert_eq!(rotation_copies(1 << 30, l2), 1);
-}
-
-#[test]
-fn each_shared_expert_loop_rotates_three_l2s_of_what_it_reads() {
-    // fp:70ec30323459: the gate·up (6.6 MB) and down (3.3 MB) loops time one matrix each, so the
-    // whole copy's 8 left them 50 and 25 MiB of rotation; they need 12 and 24.
-    use sparkforge::moe_prefill::shared_rotation;
-    use sparkforge::shared_bf16::{copy_bytes, down_bytes, gate_up_bytes};
-    let l2 = 24u64 << 20;
-    let (h, si) = (2560, 640);
-    assert_eq!(shared_rotation(h, si, l2), [8, 12, 24]);
-    assert_eq!(gate_up_bytes(h, si) + down_bytes(h, si), copy_bytes(1, h, si));
-    for (bytes, copies) in [copy_bytes(1, h, si), gate_up_bytes(h, si), down_bytes(h, si)].into_iter().zip(shared_rotation(h, si, l2)) {
-        assert!(bytes * copies as u64 >= 3 * l2 && bytes * (copies as u64 - 1) < 3 * l2, "{bytes} x {copies}");
-    }
 }
 
 // ---- Task 7.1: `load-weights --check-moe-prefill` (design D10) ----
@@ -984,7 +990,7 @@ fn a_tile_launches_the_threads_and_shared_memory_its_pinned_fields_make() {
     for tokens in [2048, 16_384] {
         let p = plan_at(&raw(), tokens, &GB10);
         let l = p.moe_layer_prefill.as_ref().unwrap();
-        for t in p.gemm.iter().chain([&l.router, &l.shared_gate_up, &l.shared_down]) {
+        for t in p.gemm.iter().chain([&l.router]) {
             assert_eq!((t.threads(), t.smem()), (t.warps * 32, t.smem_bytes), "{}", t.linear);
         }
     }
@@ -999,8 +1005,7 @@ fn a_tile_launches_the_threads_and_shared_memory_its_pinned_fields_make() {
         l0.router.warps, l0.router.warps, l0.router.smem_bytes)), "{e}");
     let mut l = l0.clone();
     l.shared_down.warps += 1;
-    let e = format!("{:#}", check_layer(&l, &g, &x, 16_384, Combine::Atomic, &bind_layer(&l, &g, 16_384)).unwrap_err());
-    assert!(e.contains("the shared down GEMM tile stores"), "{e}");
+    assert!(check_shared_plan(&l, &l0.shared_gate_up, &l0.shared_down).is_err());
 }
 
 #[test]
