@@ -745,12 +745,17 @@ fn flash_next_generate_replays_complete_graph_on_gb10() {
         }
     }
     std::fs::write(&file, checkpoint).unwrap();
+    let run = |extra: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge"))
+        .arg("generate").arg(&dir)
+        .args(["--tokens", "1,2,3,0,5,6,7,8,9,10,11,12", "--steps", "3"])
+        .args(extra)
+        .output().unwrap();
+    // This model has no prompt kernels, which is an error rather than a slow run.
+    let refused = run(&[]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && stderr.contains("--token-by-token") && stderr.contains("a prompt chunk needs a"), "{stderr}");
     let generate = |extra: &[&str]| {
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge"))
-            .arg("generate").arg(&dir)
-            .args(["--tokens", "1,2,3,0,5,6,7,8,9,10,11,12", "--steps", "3"])
-            .args(extra)
-            .output().unwrap();
+        let result = run(&[extra, &["--token-by-token"]].concat());
         let stdout = String::from_utf8_lossy(&result.stdout);
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(result.status.success(), "{stdout}\n{stderr}");

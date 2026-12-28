@@ -78,10 +78,11 @@ impl<'a> Gemm<'a> {
 /// Fails unless device address `p` is memory the stream's context can read and write: an
 /// allocation made in that context, or one from a memory pool that grants the stream's device
 /// read-write access. cudarc allocates from the device's default pool, whose memory names no
-/// context, so the pool's access flags decide; any other address is refused before a launch could
-/// fault on it.
+/// context, so the access flags of the address decide; any other address is refused before a launch
+/// could fault on it. Every query here is one CUDA allows while the thread captures a graph
+/// (`cuMemPoolGetAccess` is not).
 pub(crate) fn check_accessible(s: &CudaStream, p: u64, what: &str) -> Result<()> {
-    use cudarc::driver::sys::{cuMemPoolGetAccess, cuPointerGetAttribute, cudaError_enum::CUDA_SUCCESS, CUmemAccess_flags, CUmemLocation, CUmemLocationType, CUpointer_attribute};
+    use cudarc::driver::sys::{cuPointerGetAttribute, cudaError_enum::CUDA_SUCCESS, CUpointer_attribute, CUDA_POINTER_ATTRIBUTE_ACCESS_FLAGS as Access};
     use std::ffi::c_void;
     let ctx = s.context();
     ctx.bind_to_thread()?;
@@ -96,11 +97,11 @@ pub(crate) fn check_accessible(s: &CudaStream, p: u64, what: &str) -> Result<()>
     let mut pool: cudarc::driver::sys::CUmemoryPool = std::ptr::null_mut();
     let r = unsafe { cuPointerGetAttribute(&mut pool as *mut _ as *mut c_void, CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE, p) };
     ensure!(r == CUDA_SUCCESS && !pool.is_null(), "{what} at {p:#x} names neither a CUDA context nor a memory pool");
-    let mut loc = CUmemLocation { type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE, id: ctx.ordinal() as i32 };
-    let mut flags = CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_NONE;
-    let r = unsafe { cuMemPoolGetAccess(&mut flags, pool, &mut loc) };
-    ensure!(r == CUDA_SUCCESS && flags == CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
-        "{what} at {p:#x} is in a memory pool the stream's device can't read and write ({r:?}, {flags:?})");
+    // The device of the context bound above.
+    let mut flags = 0u32;
+    let r = unsafe { cuPointerGetAttribute(&mut flags as *mut _ as *mut c_void, CUpointer_attribute::CU_POINTER_ATTRIBUTE_ACCESS_FLAGS, p) };
+    ensure!(r == CUDA_SUCCESS && flags == Access::CU_POINTER_ATTRIBUTE_ACCESS_FLAG_READWRITE as u32,
+        "{what} at {p:#x} is in a memory pool the stream's device can't read and write ({r:?}, access flags {flags})");
     Ok(())
 }
 

@@ -3449,6 +3449,16 @@ const GDN_CONV_STORE: &str = r#"
       y[row] = yv;
     }"#;
 
+// u with exp(u) = exp(A_log) softplus(a + dt_bias), from al = A_log and the halves ha and hd of the other
+// two: the text that `gdn_recurrence` (whose comment explains it) and `gdn_prefill` share.
+const GDN_GATE: &str = r#"  const float xs = add_ieee(ha, hd), xb = sub_ieee(xs, ha);
+  const float xt = isfinite(xs) ? add_ieee(sub_ieee(ha, sub_ieee(xs, xb)), sub_ieee(hd, xb)) : 0.f;
+  const bool xt_pos = __float_as_int(xt) > 0, xt_neg = __float_as_uint(xt) > 0x80000000u;
+  const float u = xs > 10.f || (xs == 10.f && xt_pos) ? al + (__logf(xs) + 0.69314718f)
+                : xs < -10.f || (xs == -10.f && xt_neg) ? fmaf(2.f, xs, al) + 2.f * xt
+                : al + __logf(log1pf(__expf(2.f * (xs + xt))));
+"#;
+
 const GDN_REC: &str = r#"
 namespace gdn_ns {
 constexpr int HK = @HK@, HV = @HV@, DK = @DK@, DV = @DV@, WARPS = @WARPS@, ROWS = DV / WARPS, G = HV / HK;
@@ -3529,13 +3539,7 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   // fork's inf x 0 is NaN; this form still gives 1).
   const float al = __bfloat162float(A_log[hv]);
   const float ha = half_ieee(in[QKV + VD + hv]), hd = half_ieee(dt_bias[hv]);
-  const float xs = add_ieee(ha, hd), xb = sub_ieee(xs, ha);
-  const float xt = isfinite(xs) ? add_ieee(sub_ieee(ha, sub_ieee(xs, xb)), sub_ieee(hd, xb)) : 0.f;
-  const bool xt_pos = __float_as_int(xt) > 0, xt_neg = __float_as_uint(xt) > 0x80000000u;
-  const float u = xs > 10.f || (xs == 10.f && xt_pos) ? al + (__logf(xs) + 0.69314718f)
-                : xs < -10.f || (xs == -10.f && xt_neg) ? fmaf(2.f, xs, al) + 2.f * xt
-                : al + __logf(log1pf(__expf(2.f * (xs + xt))));
-  const float e = __expf(-__expf(u));
+@GATE@  const float e = __expf(-__expf(u));
   const float beta = 1.f / (1.f + __expf(-__bfloat162float(in[QKV + VD + HV + hv])));
   // Decay first, as the reference does (the undecayed h k can exceed FP32 when e h does not); then
   // a = (e h) k, d = beta (v - a), h' = e h + d k (stored), and o = h' q from the updated state, as
@@ -3833,89 +3837,113 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 }
 "#;
 
-/// The width-M HyperConnection down (design D2): `HC_DOWN`'s per-token work for M tokens in order,
-/// the row's weights loaded once. Token m reads `state + m R`, `block + m H` and `inj + m YS`, and
-/// writes `y[m YS + row]`; CTA 0 writes token m's combined state and normalized streams at `m R`.
-/// YS, the token stride of every width down's output, is `hc_down_inject`'s N, so the inject and
-/// final downs, the next mixer's injection read and `HC_UP_ROWS` agree on one layout. Three
-/// placeholders take the weights' storage: `@BF12NS@` (namespace additions), `@WPARAMS@` (weight
-/// parameters) and `@WLOAD@` (the prologue that leaves the row's BF16 bits in `uint4 w[S]`), filled
-/// from `HC_DOWN_ROWS_BF16` or `HC_DOWN_ROWS_BF12`, so both storages run one per-token body.
+/// The width-M HyperConnection down runs as two kernels, `HC_DOWN_PRE` then `HC_DOWN_ROWS`, so each
+/// token's combine and grouped RMSNorm run once per launch pair instead of once in every row's CTA.
+/// This one is `hc_down_pre_m<M>`, shared by the inject and final downs: CTA (m, s) combines and
+/// normalizes stream s of token m. Token m reads `state + m R`, `block + m H` and `inj + m YS`, and its
+/// combined state and normalized streams go to `m R`. Each thread holds the same 8 elements, and every
+/// sum runs in the same order, as in `HC_DOWN`, so both outputs have its bits.
+///
+/// The buffers an earlier kernel of the step writes are not `__restrict__`, here and in
+/// `HC_DOWN_ROWS`: for a `const T* __restrict__` parameter nvcc emits `ld.global.nc`, and `ptxas`
+/// 13.0.88 moved such loads above `griddepcontrol.wait` (hyperconnection.md, "Tried").
+const HC_DOWN_PRE: &str = r#"
+namespace @NS@ {
+constexpr int H = @H@, S = @S@, R = S * H, HC = H / 8, NW = HC / 32, M = @M@, YS = @YS@;
+constexpr float EPS = @EPS@;
+static_assert(H % 256 == 0 && HC <= 1024 && S <= YS, "HyperConnection down shape");
+}
+// Width-M HyperConnection down, first of two kernels: HC_DOWN's combine and grouped RMSNorm, one CTA per
+// token and stream. state, block and inj are not __restrict__: they are written by the previous kernel, and
+// ptxas may move a load it is told is constant above pdl_entry().
+extern "C" __global__ void __launch_bounds__(@NS@::HC)
+@ENTRY@(const bf16* state, const bf16* block, const bf16* inj, const float* __restrict__ nw,
+    bf16* __restrict__ state_out, bf16* __restrict__ norm_out) {
+  using namespace @NS@;
+  __shared__ float red[NW];
+  const int m = blockIdx.x / S, s = blockIdx.x % S, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  const size_t c = (size_t)m * (R / 8) + s * HC + t;
+  const float4 w0 = reinterpret_cast<const float4*>(nw + s * H)[2 * t], w1 = reinterpret_cast<const float4*>(nw + s * H)[2 * t + 1];
+  pdl_entry();
+  const uint4 sv = reinterpret_cast<const uint4*>(state)[c];
+  const uint4 bv = block ? reinterpret_cast<const uint4*>(block)[(size_t)m * HC + t] : make_uint4(0, 0, 0, 0);
+  const bf16* se = reinterpret_cast<const bf16*>(&sv);
+  const bf16* be = reinterpret_cast<const bf16*>(&bv);
+  const float g = block ? 2.f / (1.f + __expf(-__bfloat162float(inj[(size_t)m * YS + s]) / S)) : 0.f;
+  uint4 cb;
+  bf16* ce = reinterpret_cast<bf16*>(&cb);
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    ce[j] = block ? __float2bfloat16(__bfloat162float(se[j]) + g * __bfloat162float(be[j])) : se[j];
+    const float v = __bfloat162float(ce[j]);
+    ss += v * v;
+  }
+  ss = warp_sum(ss);
+  if (lane == 0) red[warp] = ss;
+  __syncthreads();
+  float tot = 0.f;
+#pragma unroll
+  for (int q = 0; q < NW; ++q) tot += red[q];
+  const float rr = rsqrtf(tot / H + EPS);
+  const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+  uint4 xn = cb;
+  bf16* xe = reinterpret_cast<bf16*>(&xn);
+#pragma unroll
+  for (int j = 0; j < 8; ++j) { const float u = __bfloat162float(xe[j]) * rr; xe[j] = __float2bfloat16(u + u * wv[j]); }
+  reinterpret_cast<uint4*>(state_out)[c] = cb;
+  reinterpret_cast<uint4*>(norm_out)[c] = xn;
+}
+"#;
+
+/// The second kernel of the width-M HyperConnection down: one CTA per output row, the row's weights
+/// loaded once, then `HC_DOWN`'s dot product with each of the M tokens' normalized streams
+/// (`HC_DOWN_PRE`'s output). Token m reads `normalized + m R` and writes `y[m YS + row]`. YS, the token
+/// stride of every width down's output, is `hc_down_inject`'s N, so the inject and final downs, the
+/// next mixer's injection read and `HC_UP_ROWS` agree on one layout. Three placeholders take the
+/// weights' storage: `@BF12NS@` (namespace additions), `@WPARAMS@` (weight parameters) and `@WLOAD@`
+/// (the prologue that leaves the row's BF16 bits in `uint4 w[S]`), filled from `HC_DOWN_ROWS_BF16` or
+/// `HC_DOWN_ROWS_BF12`, so both storages run one per-token body.
 const HC_DOWN_ROWS: &str = r#"
 namespace @NS@ {
 constexpr int N = @N@, H = @H@, S = @S@, L = @L@, R = S * H, HC = H / 8, NW = HC / 32, M = @M@, YS = @YS@;
-constexpr float EPS = @EPS@;
-static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S && N <= YS, "HyperConnection down shape");
+static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S && N <= YS && M <= HC, "HyperConnection down shape");
 @BF12NS@}
-// Width-M HyperConnection down: HC_DOWN's combine, grouped RMSNorm and row dot product for each of
-// M tokens in order, one CTA per output row, the row's weights read once for all M tokens.
+// Width-M HyperConnection down, second of two kernels: HC_DOWN's row dot product with each of M tokens'
+// normalized streams, one CTA per output row, the row's weights read once for all M tokens. normed is not
+// __restrict__: the previous kernel writes it, and ptxas may move a load it is told is constant above
+// pdl_entry().
 extern "C" __global__ void __launch_bounds__(@NS@::HC)
-@ENTRY@(@WPARAMS@const bf16* __restrict__ state, const bf16* __restrict__ block,
-    const bf16* __restrict__ inj, const float* __restrict__ nw, bf16* __restrict__ state_out, bf16* __restrict__ norm_out,
-    bf16* __restrict__ y) {
+@ENTRY@(@WPARAMS@const bf16* normed, bf16* __restrict__ y) {
   using namespace @NS@;
-  __shared__ float red[S][NW];
-  __shared__ float rsum[NW];
+  __shared__ float rsum[M][NW];
   const int row = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
 @WLOAD@  pdl_entry();
 #pragma unroll 1
   for (int m = 0; m < M; ++m) {
-    const bf16* const st = state + (size_t)m * R;
-    const bf16* const bl = block ? block + (size_t)m * H : nullptr;
-    const bf16* const ij = inj + (size_t)m * YS;
-    uint4 cb[S];
-    float ss[S];
-    const uint4 bv = bl ? reinterpret_cast<const uint4*>(bl)[t] : make_uint4(0, 0, 0, 0);
-    const bf16* be = reinterpret_cast<const bf16*>(&bv);
+    const uint4* x = reinterpret_cast<const uint4*>(normed + (size_t)m * R);
+    uint4 xn[S];
 #pragma unroll
-    for (int s = 0; s < S; ++s) {
-      const uint4 sv = reinterpret_cast<const uint4*>(st)[s * HC + t];
-      const bf16* se = reinterpret_cast<const bf16*>(&sv);
-      const float g = bl ? 2.f / (1.f + __expf(-__bfloat162float(ij[s]) / S)) : 0.f;
-      bf16* c = reinterpret_cast<bf16*>(&cb[s]);
-      ss[s] = 0.f;
-#pragma unroll
-      for (int j = 0; j < 8; ++j) {
-        c[j] = bl ? __float2bfloat16(__bfloat162float(se[j]) + g * __bfloat162float(be[j])) : se[j];
-        const float v = __bfloat162float(c[j]);
-        ss[s] += v * v;
-      }
-    }
-#pragma unroll
-    for (int s = 0; s < S; ++s) { const float v = warp_sum(ss[s]); if (lane == 0) red[s][warp] = v; }
-    __syncthreads();
+    for (int s = 0; s < S; ++s) xn[s] = x[s * HC + t];
     float acc = 0.f;
 #pragma unroll
     for (int s = 0; s < S; ++s) {
-      float tot = 0.f;
-#pragma unroll
-      for (int q = 0; q < NW; ++q) tot += red[s][q];
-      const float rr = rsqrtf(tot / H + EPS);
-      const float4 w0 = reinterpret_cast<const float4*>(nw + s * H)[2 * t], w1 = reinterpret_cast<const float4*>(nw + s * H)[2 * t + 1];
-      const float wv[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
-      uint4 xn = cb[s];
-      bf16* v = reinterpret_cast<bf16*>(&xn);
-#pragma unroll
-      for (int j = 0; j < 8; ++j) { const float u = __bfloat162float(v[j]) * rr; v[j] = __float2bfloat16(u + u * wv[j]); }
-      if (row == 0) {
-        reinterpret_cast<uint4*>(state_out + (size_t)m * R)[s * HC + t] = cb[s];
-        reinterpret_cast<uint4*>(norm_out + (size_t)m * R)[s * HC + t] = xn;
-      }
       const bf16* we = reinterpret_cast<const bf16*>(&w[s]);
+      const bf16* v = reinterpret_cast<const bf16*>(&xn[s]);
       float p = 0.f;
 #pragma unroll
       for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we[j]), __bfloat162float(v[j]), p);
       acc += p;
     }
     acc = warp_sum(acc);
-    if (lane == 0) rsum[warp] = acc;
-    __syncthreads();
-    if (t == 0) {
-      float sum = 0.f;
+    if (lane == 0) rsum[m][warp] = acc;
+  }
+  __syncthreads();
+  if (t < M) {  // thread m finishes token m
+    float sum = 0.f;
 #pragma unroll
-      for (int q = 0; q < NW; ++q) sum += rsum[q];
-      y[(size_t)m * YS + row] = __float2bfloat16(sum);
-    }
+    for (int q = 0; q < NW; ++q) sum += rsum[t][q];
+    y[(size_t)t * YS + row] = __float2bfloat16(sum);
   }
 }
 "#;
@@ -3928,7 +3956,7 @@ const HC_DOWN_ROWS_BF16: [(&str, &str); 3] = [("BF12NS", ""), ("WPARAMS", "const
   for (int s = 0; s < S; ++s) w[s] = __ldcs(wr + s * HC + t);
 "#)];
 
-/// The 12-bit fill of `HC_DOWN_ROWS` (`HC_DOWN_BF12_ARGS`): `HC_DOWN_BF12`'s by-thread loads, then
+/// The 12-bit fill of `HC_DOWN_ROWS` (`HC_DOWN_ROWS_BF12_ARGS`): `HC_DOWN_BF12`'s by-thread loads, then
 /// each stream's 8 weights decoded once per launch, before the dependency wait, and packed into
 /// the BF16 bits the BF16 fill loads (`decode8` leaves the low 16 bits of each float zero, so the
 /// shift is exact). Every token then runs the BF16 width kernel's arithmetic on the same bits, and
@@ -4696,6 +4724,11 @@ fn fp4_entry(entry: String, f: &crate::plan::Fp4Gemv) -> KernelEntry {
 /// Arguments of the HyperConnection down and up kernels, in launch order.
 pub const HC_DOWN_ARGS: [&str; 9] = ["W_down", "W_inject", "state", "block_output", "injection", "norm_weight", "state_out", "normalized", "y"];
 pub const HC_UP_ARGS: [&str; 4] = ["W_up", "down", "normalized", "out"];
+/// Arguments of the width-M HyperConnection down's two kernels, in launch order: `hc_down_pre_m<M>`,
+/// then `gemv_hc_down_*_m<M>` with its weights in BF16 or in the 12-bit form.
+pub const HC_DOWN_PRE_ARGS: [&str; 6] = ["state", "block_output", "injection", "norm_weight", "state_out", "normalized"];
+pub const HC_DOWN_ROWS_ARGS: [&str; 4] = ["W_down", "W_inject", "normalized", "y"];
+pub const HC_DOWN_ROWS_BF12_ARGS: [&str; 8] = ["P_down", "table_down", "escapes_down", "P_inject", "table_inject", "escapes_inject", "normalized", "y"];
 
 /// Whether a packed HyperConnection linear has the 12-bit down kernel: a down linear of 4 streams
 /// whose width has the by-thread layout. Any other packed HyperConnection linear gets no kernel,
@@ -4725,9 +4758,27 @@ pub fn hc_down_stride(p: &Plan) -> u32 {
         .unwrap_or_else(|| p.gemv.iter().filter(|g| g.hc.as_ref().is_some_and(|h| h.kind == "down")).map(|g| g.n).max().unwrap_or(0))
 }
 
+/// The entry of the kernel a width-M HyperConnection down runs behind (`HC_DOWN_PRE`).
+pub fn hc_down_pre_entry(rows: u32) -> String { format!("hc_down_pre_m{rows}") }
+
+/// Arguments of a width-M HyperConnection down's row kernel in the storage of `g`.
+fn hc_down_rows_args(g: &crate::plan::GemvPlan) -> Vec<&'static str> {
+    if g.bf12 { HC_DOWN_ROWS_BF12_ARGS.to_vec() } else { HC_DOWN_ROWS_ARGS.to_vec() }
+}
+
+/// `hc_down_pre_m<M>`'s source and manifest entry, for the mixers of down linear `g`.
+fn hc_down_pre(g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, eps: f64, ys: u32) -> (String, KernelEntry) {
+    let entry = hc_down_pre_entry(g.rows);
+    let src = fill(HC_DOWN_PRE, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("H", hc.hidden.to_string()), ("S", hc.streams.to_string()),
+        ("M", g.rows.to_string()), ("YS", ys.to_string()), ("EPS", format!("{eps:e}f"))]);
+    let k = KernelEntry { entry, file: "model.cu".into(), grid: [hc.streams * g.rows, 1, 1], block: hc.hidden / 8, dyn_smem: 0,
+        status: "generated", args: HC_DOWN_PRE_ARGS.to_vec() };
+    (src, k)
+}
+
 /// The source of the width-M HyperConnection kernel `g` (`gemv_hc_*_m<M>`): for a down linear
 /// stored in 12 bits (`GemvPlan::bf12`), the 12-bit fill of `HC_DOWN_ROWS`.
-fn hc_width_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, eps: f64, ys: u32) -> String {
+fn hc_width_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcGemv, ys: u32) -> String {
     let common = [("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("H", hc.hidden.to_string()), ("S", hc.streams.to_string()),
         ("L", hc.lowrank.to_string()), ("WARPS", g.warps_per_block.to_string()), ("M", g.rows.to_string()), ("YS", ys.to_string())];
     match hc.kind {
@@ -4736,7 +4787,7 @@ fn hc_width_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcG
             let storage = if g.bf12 { HC_DOWN_ROWS_BF12 } else { HC_DOWN_ROWS_BF16 };
             let kv: Vec<(&str, String)> = storage.iter().map(|&(k, v)| (k, v.to_string()))
                 .chain([("DECODE8", BF12_DECODE8.to_string())]).collect();
-            fill(HC_DOWN_ROWS, &[kv.as_slice(), common.as_slice(), &[("N", g.n.to_string()), ("EPS", format!("{eps:e}f"))]].concat())
+            fill(HC_DOWN_ROWS, &[kv.as_slice(), common.as_slice(), &[("N", g.n.to_string())]].concat())
         }
         _ => fill(HC_UP_ROWS, &common),
     }
@@ -4817,6 +4868,7 @@ fn whole_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crat
 /// The width variants of the BF16 and MXFP8 decode GEMVs (`Plan::gemv_widths`), appended after
 /// the M = 1 kernels: `gemv_<linear>_m<M>` for each variant whose M = 1 kernel `gemv_<linear>` was
 /// generated, `planned` with no source when its staged rows exceed the per-block shared memory.
+/// `hc_down_pre_m<M>` comes before the first HyperConnection down of each width.
 /// A variant of a linear with no standalone M = 1 GEMV (the router, the shared expert inside the
 /// MoE layer) is skipped here: its kernel class has its own width variants.
 fn width_kernels(p: &Plan, widths: &[crate::plan::GemvPlan], src: &mut String, kernels: &mut Vec<KernelEntry>) {
@@ -4826,9 +4878,12 @@ fn width_kernels(p: &Plan, widths: &[crate::plan::GemvPlan], src: &mut String, k
         let Some(m1k) = kernels.iter().find(|k| k.entry == base) else { continue };
         if m1k.status != "generated" {
             // The M = 1 kernel is planned (its staged activation exceeds a block's shared memory, or
-            // its storage has no kernel yet): its width variants are listed as planned with its
-            // arguments, so the manifest still names every planned variant and verify skips them.
-            let (args, grid) = (m1k.args.clone(), g.hc.as_ref().map_or([g.grid, 1, 1], |h| h.grid));
+            // its storage has no kernel yet): its width variants are listed as planned with the
+            // arguments they would take, so the manifest still names every planned variant and verify
+            // skips them.
+            let down = g.hc.as_ref().is_some_and(|h| h.kind == "down");
+            let args = if down { hc_down_rows_args(g) } else { m1k.args.clone() };
+            let grid = g.hc.as_ref().map_or([g.grid, 1, 1], |h| h.grid);
             kernels.push(KernelEntry { entry: format!("{base}_m{}", g.rows), file: "model.cu".into(), grid, block: g.warps_per_block * 32,
                 dyn_smem: g.smem_bytes, status: "planned", args });
             continue;
@@ -4844,7 +4899,16 @@ fn width_kernels(p: &Plan, widths: &[crate::plan::GemvPlan], src: &mut String, k
             _ => HC_UP_ARGS.to_vec(),
         });
         let fp4 = g.fp4.as_ref().filter(|_| m1 == FP4_ARGS);
-        let args = if g.mxfp8 && (m1 == MX8_ARGS || m1 == GDN_IN_PROJ_ARGS) || g.bf12 && m1 == BF12_ARGS || hc.is_some() || fp4.is_some() {
+        // The first width-M down pushes the kernel both downs run behind.
+        let down = hc.filter(|h| h.kind == "down");
+        if let Some(h) = down.filter(|_| !kernels.iter().any(|k| k.entry == hc_down_pre_entry(g.rows))) {
+            let (text, k) = hc_down_pre(g, h, p.model.rms_eps, hc_down_stride(p));
+            *src += &text;
+            kernels.push(k);
+        }
+        let args = if down.is_some() {
+            hc_down_rows_args(g)
+        } else if g.mxfp8 && (m1 == MX8_ARGS || m1 == GDN_IN_PROJ_ARGS) || g.bf12 && m1 == BF12_ARGS || hc.is_some() || fp4.is_some() {
             m1.clone()
         } else if !g.mxfp8 && !g.bf12 && g.hc.is_none() && g.fp4.is_none() && m1 == ["W", "x", "y"] {
             vec!["W", "x", "y"]
@@ -4856,7 +4920,7 @@ fn width_kernels(p: &Plan, widths: &[crate::plan::GemvPlan], src: &mut String, k
         if fits {
             if g.mxfp8 && !std::mem::replace(&mut rows_helpers, true) { *src += MX8_ROWS_HELPERS; }
             *src += &match (hc, fp4) {
-                (Some(h), _) => hc_width_source(&entry, g, h, p.model.rms_eps, hc_down_stride(p)),
+                (Some(h), _) => hc_width_source(&entry, g, h, hc_down_stride(p)),
                 (None, Some(f)) => fp4_width_source(&entry, g, f),
                 (None, None) => width_source(&entry, g, conv),
             };
@@ -4965,7 +5029,7 @@ pub fn staged_width_module(p: &Plan, g: &Generated, staging: Staging) -> Generat
 /// The Gated DeltaNet recurrence kernel for `d`, with the model's RMSNorm epsilon.
 fn gdn_rec_source(d: &crate::plan::GdnPlan, eps: f64) -> String {
     fill(GDN_REC, &[("HK", d.key_heads.to_string()), ("HV", d.value_heads.to_string()), ("DK", d.key_head_dim.to_string()), ("DV", d.value_head_dim.to_string()),
-        ("WARPS", d.warps.to_string()), ("EPS", format!("{:e}f", eps as f32))])
+        ("WARPS", d.warps.to_string()), ("EPS", format!("{:e}f", eps as f32)), ("GATE", GDN_GATE.into())])
 }
 
 /// The kernel of `moe_router_m<M>` (design D5), after the M = 1 router's namespace (renamed, with
@@ -6119,7 +6183,23 @@ pub fn generate(p: &Plan) -> Generated {
         if let (Some(l), Some(g)) = (&p.moe_layer_prefill, &p.moe_prefill) {
             let silu = kernels.iter().any(|k| k.entry == "silu_mul" && k.status == "generated");
             src += &moe_layer_prefill_source(l, g.bm, silu);
-            kernels.extend(moe_layer_prefill_entries(l, p.target.sm_count, silu));
+            kernels.extend(moe_layer_prefill_entries(l, silu));
+        }
+        if let Some(i) = &p.input_prefill {
+            src += &input_prefill_source(i, m.rms_eps);
+            kernels.extend(input_prefill_entries(i));
+        }
+        if let Some(x) = &p.hc_prefill {
+            src += &hc_prefill_source(x, m.rms_eps);
+            kernels.extend(hc_prefill_entries(x));
+        }
+        if let Some(x) = &p.qsa_prefill {
+            src += &qsa_prefill_source(x, m.rms_eps, m.rope_theta);
+            kernels.extend(qsa_prefill_entries(x));
+        }
+        if let Some(d) = &p.gdn_prefill {
+            src += &gdn_prefill_source(d);
+            kernels.push(gdn_prefill_entry(d));
         }
         let mut h = Sha256::new();
         // Nothing is generated, so the plan itself (formats, budget) is what distinguishes two
@@ -6651,21 +6731,23 @@ pub fn moe_prefill_entries(g: &crate::plan::MoePrefillPlan, sm_count: u32) -> Ve
 
 // ---- The whole MoE layer at prefill around the grouped routed experts (OpenSpec change
 // `add-moe-prefill-layer`): the router GEMM with f32 logits, the top-k, the device route table and
-// the shared expert on its BF16 copy. Every shape from the MoE-layer prefill plan. ----
+// the shared expert, whose GEMMs and quantizer are the plan's MXFP8 ones. Every shape from the
+// MoE-layer prefill plan. ----
 
 /// Kernel arguments of the MoE-layer prefill kernels, in order.
 pub const MOE_PREFILL_TOPK_ARGS: &[&str] = &["logits", "ids", "weights", "tokens"];
 pub const MOE_ROUTE_COUNT_ARGS: &[&str] = &["ids", "counts", "tokens"];
 pub const MOE_ROUTE_SCAN_ARGS: &[&str] = &["counts", "tiles", "tile_count", "tokens"];
 pub const MOE_ROUTE_SCATTER_ARGS: &[&str] = &["ids", "weights", "counts", "row_token", "row_weight", "slot_row", "tokens"];
-pub const MX8_TO_BF16_ARGS: &[&str] = &["W", "S", "out", "rows", "k"];
 pub const MOE_PREFILL_SHARED_COMBINE_ARGS: &[&str] = &["x", "g", "shared_out", "acc", "tokens"];
 
-/// The generated MoE-layer prefill kernels, in manifest order (the order a layer call launches
-/// them, with the BF16 copy, which runs once at setup, before the shared expert). `silu_mul` is
-/// generated here unless another path of the plan already generates it (at the same width).
-pub const MOE_LAYER_PREFILL_KERNELS: [&str; 10] = ["gemm_moe_router", "moe_prefill_topk", "moe_route_count", "moe_route_scan", "moe_route_scatter",
-    "mx8_to_bf16", "gemm_moe_shared_gate_up", "silu_mul", "gemm_moe_shared_down", "moe_prefill_shared_combine"];
+/// The kernels generated for the MoE-layer prefill plan, in manifest order, which is the order a
+/// layer call launches them. `silu_mul` is generated here unless another path of the plan already
+/// generates it (at the same width).
+pub const MOE_LAYER_PREFILL_KERNELS: [&str; 7] = ["gemm_moe_router", "moe_prefill_topk", "moe_route_count", "moe_route_scan", "moe_route_scatter",
+    "silu_mul", "moe_prefill_shared_combine"];
+/// The plan's MXFP8 prefill kernels that a layer call runs for the shared expert.
+pub const MOE_LAYER_SHARED_KERNELS: [&str; 3] = ["quant_mx8_rows", "gemm_shared_gate_up", "gemm_shared_down"];
 
 const MOE_LAYER_PREFILL: &str = r#"
 namespace moe_layer_prefill_ns {
@@ -6704,24 +6786,6 @@ __device__ __forceinline__ unsigned block_exscan(unsigned v, unsigned* ws, unsig
   total = ws[nw - 1];
   __syncthreads();
   return before + x - v;
-}
-// One E4M3 weight times 2^(s - 127) as BF16 bits, built from the fields with no float arithmetic,
-// so fast math cannot flush it. Exact for scale bytes 10..=246, which the host checks before any
-// launch: nonzero E4M3 magnitudes are 2^-9..1.75 x 2^8, so the result's biased exponent is 1..254,
-// and E4M3's 3 mantissa bits fit BF16's 7. An E4M3 NaN (magnitude 0x7f) is the BF16 quiet NaN.
-__device__ __forceinline__ unsigned mx8_bf16_bits(unsigned b, unsigned s) {
-  const unsigned sign = (b & 0x80u) << 8, mag = b & 0x7fu;
-  if (mag == 0x7fu) return sign | 0x7fc0u;
-  if (mag == 0u) return sign;
-  const unsigned e = mag >> 3, m = mag & 7u;
-  int ex; unsigned frac;
-  if (e == 0u) {  // subnormal: m x 2^-9 = 2^(p - 9) x (1 + (m - 2^p) / 2^p), p the top bit of m
-    const int p = 31 - __clz(m);
-    ex = p - 9; frac = (m - (1u << p)) << (7 - p);
-  } else {
-    ex = (int)e - 7; frac = m << 4;
-  }
-  return sign | ((unsigned)(ex + (int)s) << 7) | frac;  // biased: ex + (s - 127) + 127
 }
 }
 // Prefill top-k, one warp per token of logits [tokens][E] (f32): the TOPK largest by rank_key in
@@ -6827,24 +6891,6 @@ moe_route_scatter(const int* __restrict__ ids, const float* __restrict__ weights
     ++r;
   }
 }
-// The shared expert's exact BF16 copy, once at setup: out[r][c] = W[r][c] x 2^(S[r][c / 32] - 127)
-// for an MXFP8 matrix of rows x k (k a multiple of 32), 8 values per thread, grid-stride.
-extern "C" __global__ void __launch_bounds__(256)
-mx8_to_bf16(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, bf16* __restrict__ out, int rows, int k) {
-  using namespace moe_layer_prefill_ns;
-  const size_t n8 = (size_t)rows * k / 8;
-  for (size_t v = (size_t)blockIdx.x * 256 + threadIdx.x; v < n8; v += (size_t)gridDim.x * 256) {
-    const size_t base = v * 8, row = base / k, col = base % k;
-    const unsigned s = S[row * (k / 32) + col / 32];
-    const uint2 q = reinterpret_cast<const uint2*>(W)[v];
-    uint4 r;
-    r.x = mx8_bf16_bits(q.x & 0xffu, s) | mx8_bf16_bits((q.x >> 8) & 0xffu, s) << 16;
-    r.y = mx8_bf16_bits((q.x >> 16) & 0xffu, s) | mx8_bf16_bits(q.x >> 24, s) << 16;
-    r.z = mx8_bf16_bits(q.y & 0xffu, s) | mx8_bf16_bits((q.y >> 8) & 0xffu, s) << 16;
-    r.w = mx8_bf16_bits((q.y >> 16) & 0xffu, s) | mx8_bf16_bits(q.y >> 24, s) << 16;
-    reinterpret_cast<uint4*>(out)[v] = r;
-  }
-}
 // The shared expert's gated write, one warp per token: dot = x[t] . g (bf16, f32 sum in the decode
 // shared gate's order), then acc[t] = bf16(sigmoid(dot) x shared_out[t]) over whatever acc held, so the
 // routed experts add into the gated shared output and the accumulator is never cleared.
@@ -6878,15 +6924,10 @@ moe_prefill_shared_combine(const bf16* __restrict__ x, const bf16* __restrict__ 
 }
 "#;
 
-/// The layer plan's three GEMMs (D1, D5), with the type each stores C in.
-fn moe_layer_gemms(l: &crate::plan::MoeLayerPrefillPlan) -> [(&crate::plan::GemmTile, GemmOut); 3] {
-    [(&l.router, GemmOut::F32), (&l.shared_gate_up, GemmOut::Bf16), (&l.shared_down, GemmOut::Bf16)]
-}
-
 /// The MoE-layer prefill kernels' source for `l`, with `silu_mul` at the shared width unless
 /// `silu_generated` (another path already generates it).
 pub fn moe_layer_prefill_source(l: &crate::plan::MoeLayerPrefillPlan, bm: u32, silu_generated: bool) -> String {
-    let mut src: String = moe_layer_gemms(l).iter().map(|(t, out)| gemm_source(t, *out)).collect();
+    let mut src = gemm_source(&l.router, GemmOut::F32);
     src += &fill(MOE_LAYER_PREFILL, &[("E", l.experts.to_string()), ("TOPK", l.topk.to_string()), ("H", l.hidden.to_string()),
         ("BM", bm.to_string()), ("BLOCK", l.route_block.to_string()), ("RENORM", l.norm_topk_prob.to_string())]);
     if !silu_generated {
@@ -6898,25 +6939,1599 @@ pub fn moe_layer_prefill_source(l: &crate::plan::MoeLayerPrefillPlan, bm: u32, s
 /// The MoE-layer prefill kernels' manifest entries, in [`MOE_LAYER_PREFILL_KERNELS`] order (less
 /// `silu_mul` when `silu_generated`). Grids are for the planned T; a shorter chunk launches fewer
 /// blocks.
-pub fn moe_layer_prefill_entries(l: &crate::plan::MoeLayerPrefillPlan, sm_count: u32, silu_generated: bool) -> Vec<KernelEntry> {
+pub fn moe_layer_prefill_entries(l: &crate::plan::MoeLayerPrefillPlan, silu_generated: bool) -> Vec<KernelEntry> {
     let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
         entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
     };
-    let gemm = |t: &crate::plan::GemmTile| e(&format!("gemm_{}", t.linear), [t.m.div_ceil(t.bm) * t.n.div_ceil(t.bn), 1, 1], t.warps * 32, t.smem_bytes, &["A", "W", "C", "M"]);
-    let (warps, ethreads) = (l.tokens.div_ceil(8), l.experts.div_ceil(32) * 32);
+    let (t, warps, ethreads) = (&l.router, l.tokens.div_ceil(8), l.experts.div_ceil(32) * 32);
     let mut v = vec![
-        gemm(&l.router),
+        e(&format!("gemm_{}", t.linear), [t.m.div_ceil(t.bm) * t.n.div_ceil(t.bn), 1, 1], t.warps * 32, t.smem_bytes, &["A", "W", "C", "M"]),
         e("moe_prefill_topk", [warps, 1, 1], 256, 0, MOE_PREFILL_TOPK_ARGS),
         e("moe_route_count", [l.route_blocks, 1, 1], 256, 0, MOE_ROUTE_COUNT_ARGS),
         e("moe_route_scan", [1, 1, 1], ethreads, 0, MOE_ROUTE_SCAN_ARGS),
         e("moe_route_scatter", [l.route_blocks, 1, 1], ethreads, 0, MOE_ROUTE_SCATTER_ARGS),
-        e("mx8_to_bf16", [8 * sm_count, 1, 1], 256, 0, MX8_TO_BF16_ARGS),
-        gemm(&l.shared_gate_up),
     ];
     if !silu_generated {
         v.push(e("silu_mul", [(l.shared_inter / 8).div_ceil(256), l.tokens, 1], 256, 0, &["gate_up", "out"]));
     }
-    v.push(gemm(&l.shared_down));
     v.push(e("moe_prefill_shared_combine", [warps, 1, 1], 256, 0, MOE_PREFILL_SHARED_COMBINE_ARGS));
     v
+}
+
+// ---- The input stages over a prompt chunk (OpenSpec change `add-input-prefill`): the token
+// embedding, the n-gram row decode, the two PLE projections and the gated convolution. ----
+
+/// Kernel arguments of the mixer prefill kernels, in order.
+pub const HC_PREFILL_UNPACK_ARGS: &[&str] = &["P_down", "table_down", "escapes_down", "P_inject", "table_inject", "escapes_inject", "weights"];
+pub const HC_PREFILL_COMBINE_ARGS: &[&str] = &["state", "block", "injection", "state_out", "factors", "tokens"];
+pub const HC_PREFILL_DOWN_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_down", "W_inject", "partials", "activated", "injection", "tokens"];
+pub const HC_PREFILL_UP_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_up", "activated", "out", "tokens"];
+
+/// The generated mixer prefill kernels, in the order a mixer launches them, and the one that runs
+/// first when the plan stores down weights in 12 bits.
+pub const HC_PREFILL_KERNELS: [&str; 3] = ["hc_prefill_combine", "hc_prefill_down", "hc_prefill_up"];
+pub const HC_PREFILL_UNPACK_KERNEL: &str = "hc_prefill_unpack";
+
+const HC_PREFILL: &str = r#"
+namespace hc_prefill_ns {
+constexpr int H = @H@, S = @S@, L = @L@, R = S * H, NP = @NP@;  // NP: output rows of a partial sum, padded to 8
+constexpr int K = @K@, CH = K / 8;                              // one step of K, in 16-byte chunks
+constexpr int DM = @DM@, D_STAGES = @D_STAGES@, D_THREADS = @D_THREADS@;
+constexpr int UM = @UM@, U_STAGES = @U_STAGES@, U_THREADS = @U_THREADS@, UH = @UH@;
+constexpr int V = H / 8, WARPS = V / 32;  // the combine: one thread per 8 elements of a stream
+constexpr float EPS = @EPS@f;
+static_assert(S == 4 && H % 256 == 0 && V <= 1024 && L % K == 0 && CH == 4, "mixer prefill shape");
+static_assert(D_THREADS == DM * CH && U_THREADS % (2 * UM) == 0 && H % (8 * UH) == 0, "mixer prefill tiles");
+__device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16(x)); }
+__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + __expf(-x)); }
+__device__ __forceinline__ uint4 pack8(const float (&f)[8]) {
+  uint4 r; bf16* o = reinterpret_cast<bf16*>(&r);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) o[i] = __float2bfloat16(f[i]);
+  return r;
+}
+__device__ __forceinline__ void load8f(const float* p, float (&f)[8]) {
+  const float4 a = reinterpret_cast<const float4*>(p)[0], b = reinterpret_cast<const float4*>(p)[1];
+  f[0] = a.x; f[1] = a.y; f[2] = a.z; f[3] = a.w; f[4] = b.x; f[5] = b.y; f[6] = b.z; f[7] = b.w;
+}
+__device__ __forceinline__ void copy16(void* dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((unsigned)__cvta_generic_to_shared(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+// Every group but the newest has arrived.
+__device__ __forceinline__ void wait_all_but_one() { asm volatile("cp.async.wait_group 1;" ::: "memory"); }
+__device__ __forceinline__ void ask_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];" :: "l"(p)); }
+__device__ __forceinline__ void load_a(unsigned (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"((unsigned)__cvta_generic_to_shared(p)));
+}
+__device__ __forceinline__ void load_b(unsigned (&r)[2], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"((unsigned)__cvta_generic_to_shared(p)));
+}
+// c holds rows r and r + 8 (r = lane / 4), columns 2 (lane % 4) and the next.
+__device__ __forceinline__ void mma(float (&c)[4], const unsigned (&a)[4], const unsigned (&b)[2]) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+// 16-byte chunk c of row r of a staged tile, swizzled so that ldmatrix's 8 rows fall in 8 banks.
+__device__ __forceinline__ int slot(int r, int c) { return r * CH + (c ^ ((r / (8 / CH)) & (CH - 1))); }
+// Per token tile: how many of its S down blocks have written their partial sums. Wraps back to 0.
+__device__ unsigned arrived[@TILES@];
+}
+
+// Adds the pending block output to every stream and finds each stream's norm factor, one token at a
+// time: decode's `bf16(state + 2 sigmoid(injection / S) block)`, or the state bit for bit when there is
+// no block output, and rsqrt(mean square + eps). The normalized values are not stored: `hc_prefill_down`
+// and `hc_prefill_up` rebuild them from these two outputs.
+extern "C" __global__ void __launch_bounds__(hc_prefill_ns::V)
+hc_prefill_combine(const bf16* __restrict__ state, const bf16* __restrict__ block, const bf16* __restrict__ injection,
+    bf16* __restrict__ state_out, float* __restrict__ factors, int tokens) {
+  using namespace hc_prefill_ns;
+  __shared__ float red[S][WARPS];
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  for (int m = blockIdx.x; m < tokens; m += gridDim.x) {
+    uint4 st[S], bl = make_uint4(0, 0, 0, 0);
+#pragma unroll
+    for (int s = 0; s < S; ++s) st[s] = reinterpret_cast<const uint4*>(state + (size_t)m * R)[s * V + t];
+    if (block) bl = reinterpret_cast<const uint4*>(block + (size_t)m * H)[t];
+    float b[8];
+    unpack8(bl, b);
+#pragma unroll
+    for (int s = 0; s < S; ++s) {
+      float c[8];
+      unpack8(st[s], c);
+      const float g = block ? 2.f * sigmoid(__bfloat162float(injection[(size_t)m * S + s]) / S) : 0.f;
+      float ss = 0.f;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        if (block) c[i] = bf(c[i] + g * b[i]);
+        ss += c[i] * c[i];
+      }
+      reinterpret_cast<uint4*>(state_out + (size_t)m * R)[s * V + t] = block ? pack8(c) : st[s];
+      ss = warp_sum(ss);
+      if (lane == 0) red[s][warp] = ss;
+    }
+    __syncthreads();
+    if (t < S) {
+      float a = 0.f;
+#pragma unroll
+      for (int i = 0; i < WARPS; ++i) a += red[t][i];
+      factors[(size_t)m * S + t] = rsqrtf(a / H + EPS);
+    }
+    __syncthreads();
+  }
+}
+
+// The down product over finished streams. A block owns DM tokens of ONE stream and every output row, so
+// a stream row is read once and the four blocks of a token tile share the wait for DRAM. Each writes
+// its f32 partial sums, and the last of the four to finish adds them in stream order, whichever block
+// that is. Rows below L are written as bf16((y / S) sigmoid(y / S)) of y = bf16(sum), ready for
+// `hc_prefill_up`; the rest are the next mixer's injection, bf16(sum). The final mixer has no
+// injection matrix and no injection output: both are null.
+extern "C" __global__ void __launch_bounds__(hc_prefill_ns::D_THREADS, @D_BLOCKS@)
+hc_prefill_down(const bf16* state, const float* factors, const float* norm_weight, const bf16* W_down, const bf16* W_inject,
+    float* partials, bf16* activated, bf16* injection, int tokens) {
+  using namespace hc_prefill_ns;
+  constexpr int A_BYTES = DM * K * 2, B_BYTES = NP * K * 2, STEPS = H / K, WARPS_M = DM / 16, WARPS_N = D_THREADS / 32 / WARPS_M;
+  constexpr int Q = (NP / 8 + WARPS_N - 1) / WARPS_N;  // most 8-row tiles of a warp
+  // K steps from a prefetch to its use, the best of 2 to 12 at 16,384 tokens.
+  constexpr int AHEAD = 6;
+  extern __shared__ __align__(128) unsigned char smem[];
+  auto A = [&](int i) { return reinterpret_cast<uint4*>(smem + (i % D_STAGES) * (A_BYTES + B_BYTES)); };
+  auto B = [&](int i) { return reinterpret_cast<uint4*>(smem + (i % D_STAGES) * (A_BYTES + B_BYTES) + A_BYTES); };
+  int* const last = reinterpret_cast<int*>(smem + D_STAGES * (A_BYTES + B_BYTES));
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, s = blockIdx.x % S, tile = blockIdx.x / S, m0 = tile * DM;
+  if (m0 >= tokens) return;  // a grid sized for a longer chunk
+  const int rows = min(tokens - m0, DM);
+  const int mt = warp % WARPS_M, n0 = warp / WARPS_M * Q, nt = min(Q, NP / 8 - n0);
+  // Thread t normalizes chunk ac of token row ar in every step. Rows past the chunk are zero.
+  const int ar = t / CH, ac = t % CH;
+  const bool live = ar < rows;
+  const bf16* const row = state + (size_t)(m0 + ar) * R + s * H + ac * 8;
+  const float f = live ? factors[(size_t)(m0 + ar) * S + s] : 0.f;
+  uint4 next = make_uint4(0, 0, 0, 0);
+  auto fetch = [&](int i) { if (live && i < STEPS) next = reinterpret_cast<const uint4*>(row + i * K)[0]; };
+  auto ahead = [&](int i) { if (live && i < STEPS && ac % 2 == 0) ask_l2(row + i * K); };
+  auto weight_row = [&](int n) {  // the padding rows repeat a real one; their sums are not used
+    return n < L ? W_down + (size_t)n * R : W_inject ? W_inject + (size_t)min(n - L, S - 1) * R : W_down + (size_t)(L - 1) * R;
+  };
+  auto weights = [&](int i) {
+    if (i < STEPS) for (int j = t; j < NP * CH; j += D_THREADS) copy16(B(i) + slot(j / CH, j % CH), weight_row(j / CH) + s * H + i * K + j % CH * 8);
+    commit();
+  };
+  auto normalize = [&](int i) {
+    if (i >= STEPS) return;
+    uint4 x = make_uint4(0, 0, 0, 0);
+    if (live) {
+      float c[8], w[8];
+      unpack8(next, c);
+      load8f(norm_weight + s * H + i * K + ac * 8, w);
+#pragma unroll
+      for (int q = 0; q < 8; ++q) { const float u = c[q] * f; c[q] = u + u * w[q]; }
+      x = pack8(c);
+    }
+    A(i)[slot(ar, ac)] = x;
+    fetch(i + 1);
+    ahead(i + 1 + AHEAD);
+  };
+  float acc[Q][4];
+#pragma unroll
+  for (int q = 0; q < Q; ++q)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) acc[q][e] = 0.f;
+  for (int i = 0; i <= AHEAD; ++i) ahead(i);
+  fetch(0); weights(0); weights(1); normalize(0);
+  wait_all_but_one(); __syncthreads();
+  for (int i = 0; i < STEPS; ++i) {
+    // Step i is complete here, and the stage of step i - 1 is free for step i + 2.
+    weights(i + 2);
+    normalize(i + 1);
+#pragma unroll
+    for (int k = 0; k < K / 16; ++k) {
+      unsigned a[4];
+      load_a(a, A(i) + slot(mt * 16 + (lane & 15), 2 * k + (lane >> 4)));
+#pragma unroll
+      for (int q = 0; q < Q; ++q) if (q < nt) {
+        unsigned b[2];
+        load_b(b, B(i) + slot((n0 + q) * 8 + (lane & 7), 2 * k + ((lane >> 3) & 1)));
+        mma(acc[q], a, b);
+      }
+    }
+    wait_all_but_one(); __syncthreads();
+  }
+  float* const part = partials + (size_t)tile * S * DM * NP;
+#pragma unroll
+  for (int q = 0; q < Q; ++q) if (q < nt)
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      const int r = mt * 16 + (lane >> 2) + e * 8, n = (n0 + q) * 8 + 2 * (lane & 3);
+      reinterpret_cast<float2*>(part + (size_t)(s * DM + r) * NP + n)[0] = make_float2(acc[q][2 * e], acc[q][2 * e + 1]);
+    }
+  // Every thread's sums are visible to the device before the block counts itself in.
+  __threadfence(); __syncthreads();
+  if (t == 0) { *last = atomicInc(arrived + tile, S - 1) == S - 1; __threadfence(); }
+  __syncthreads();
+  if (!*last) return;
+  for (int j = t; j < rows * (NP / 4); j += D_THREADS) {
+    const int r = j / (NP / 4), n = j % (NP / 4) * 4;
+    if (n > L || (n == L && !injection)) continue;
+    float y[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int z = 0; z < S; ++z) {
+      const float4 v = reinterpret_cast<const float4*>(part + (size_t)(z * DM + r) * NP + n)[0];
+      y[0] += v.x; y[1] += v.y; y[2] += v.z; y[3] += v.w;
+    }
+    uint2 packed;
+    bf16* o = reinterpret_cast<bf16*>(&packed);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float v = bf(y[q]), x = v / S;
+      o[q] = __float2bfloat16(n < L ? x * sigmoid(x) : v);
+    }
+    reinterpret_cast<uint2*>(n < L ? activated + (size_t)(m0 + r) * L + n : injection + (size_t)(m0 + r) * S)[0] = packed;
+  }
+}
+
+// The up product and the gated mean: a block owns UM tokens and UH hidden columns of all S streams.
+// out[h] = bf16(sum_s sigmoid(bf16(W_up[s H + h] . activated)) normalized[s H + h] / S), the normalized
+// value rebuilt with decode's rounding. The gates stay in registers.
+extern "C" __global__ void __launch_bounds__(hc_prefill_ns::U_THREADS, @U_BLOCKS@)
+hc_prefill_up(const bf16* state, const float* factors, const float* norm_weight, const bf16* W_up, const bf16* activated, bf16* out, int tokens) {
+  using namespace hc_prefill_ns;
+  constexpr int A_BYTES = UM * K * 2, B_BYTES = S * UH * K * 2, STEPS = L / K, WARPS_N = U_THREADS / 32 / (UM / 16), Q = UH / 8 / WARPS_N;
+  static_assert(WARPS_N * Q * 8 == UH, "up tile");
+  constexpr int RUN = 8;  // blocks whose state columns one block asks for: 512 bytes of each row
+  extern __shared__ __align__(128) unsigned char smem[];
+  auto A = [&](int i) { return reinterpret_cast<uint4*>(smem + (i % U_STAGES) * (A_BYTES + B_BYTES)); };
+  auto B = [&](int i) { return reinterpret_cast<uint4*>(smem + (i % U_STAGES) * (A_BYTES + B_BYTES) + A_BYTES); };
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, h0 = blockIdx.x * UH, m0 = blockIdx.y * UM;
+  if (m0 >= tokens) return;  // a grid sized for a longer chunk
+  const int rows = min(tokens - m0, UM), mt = warp / WARPS_N, n0 = warp % WARPS_N * Q;
+  // The state is read only in the epilogue. Asked for now, in runs that DRAM serves well.
+  if (blockIdx.x % RUN == 0) {
+    constexpr int LINES = RUN * UH / 16;  // 32-byte sectors of one stream's run
+    for (int j = t; j < UM * S * LINES; j += U_THREADS) {
+      const int r = j / (S * LINES), k = j % (S * LINES);
+      if (r < rows) ask_l2(state + (size_t)(m0 + r) * R + k / LINES * H + h0 + k % LINES * 16);
+    }
+  }
+  auto load = [&](int i) {
+    if (i < STEPS) {
+      for (int j = t; j < UM * CH; j += U_THREADS) copy16(A(i) + slot(j / CH, j % CH), activated + (size_t)(m0 + min(j / CH, rows - 1)) * L + i * K + j % CH * 8);
+      for (int j = t; j < S * UH * CH; j += U_THREADS) { const int r = j / CH; copy16(B(i) + slot(r, j % CH), W_up + (size_t)(r / UH * H + h0 + r % UH) * L + i * K + j % CH * 8); }
+    }
+    commit();
+  };
+  float acc[S][Q][4];
+#pragma unroll
+  for (int s = 0; s < S; ++s)
+#pragma unroll
+    for (int q = 0; q < Q; ++q)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[s][q][e] = 0.f;
+  load(0); load(1);
+  wait_all_but_one(); __syncthreads();
+  for (int i = 0; i < STEPS; ++i) {
+    load(i + 2);
+#pragma unroll
+    for (int k = 0; k < K / 16; ++k) {
+      unsigned a[4];
+      load_a(a, A(i) + slot(mt * 16 + (lane & 15), 2 * k + (lane >> 4)));
+#pragma unroll
+      for (int s = 0; s < S; ++s)
+#pragma unroll
+        for (int q = 0; q < Q; ++q) {
+          unsigned b[2];
+          load_b(b, B(i) + slot(s * UH + (n0 + q) * 8 + (lane & 7), 2 * k + ((lane >> 3) & 1)));
+          mma(acc[s][q], a, b);
+        }
+    }
+    wait_all_but_one(); __syncthreads();
+  }
+#pragma unroll
+  for (int q = 0; q < Q; ++q)
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      const int r = mt * 16 + (lane >> 2) + e * 8, h = h0 + (n0 + q) * 8 + 2 * (lane & 3);
+      if (r >= rows) continue;
+      float o0 = 0.f, o1 = 0.f;
+#pragma unroll
+      for (int s = 0; s < S; ++s) {
+        const unsigned c = reinterpret_cast<const unsigned*>(state + (size_t)(m0 + r) * R + s * H + h)[0];
+        const float2 w = reinterpret_cast<const float2*>(norm_weight + s * H + h)[0];
+        const float f = factors[(size_t)(m0 + r) * S + s];
+        const float u0 = __uint_as_float(c << 16) * f, u1 = __uint_as_float(c & 0xffff0000u) * f;
+        o0 += bf(u0 + u0 * w.x) * sigmoid(bf(acc[s][q][2 * e]));
+        o1 += bf(u1 + u1 * w.y) * sigmoid(bf(acc[s][q][2 * e + 1]));
+      }
+      unsigned packed;
+      reinterpret_cast<bf16*>(&packed)[0] = __float2bfloat16(o0 / S);
+      reinterpret_cast<bf16*>(&packed)[1] = __float2bfloat16(o1 / S);
+      reinterpret_cast<unsigned*>(out + (size_t)(m0 + r) * H + h)[0] = packed;
+    }
+}
+"#;
+
+const HC_PREFILL_UNPACK: &str = r#"
+namespace hc_prefill_unpack_ns {
+constexpr int H = @H@, S = @S@, L = @L@, R = S * H, ROW = R + R / 2;
+static_assert(S == 4 && R <= 65536 && H % 256 == 0 && H / 8 <= 1024, "12-bit rows by thread");
+@DECODE8@}
+// Rebuilds one mixer's BF16 down rows, then its injection rows, from the lossless 12-bit form
+// (`crate::bf12`, by thread): one block per row, with the byte layout HC_DOWN_BF12 describes. The
+// injection matrix's three buffers are null for the final mixer, which has none.
+extern "C" __global__ void __launch_bounds__(hc_prefill_unpack_ns::H / 8)
+hc_prefill_unpack(const unsigned char* __restrict__ P_down, const unsigned* __restrict__ table_down, const unsigned* __restrict__ escapes_down,
+    const unsigned char* __restrict__ P_inject, const unsigned* __restrict__ table_inject, const unsigned* __restrict__ escapes_inject,
+    bf16* __restrict__ weights) {
+  using namespace hc_prefill_unpack_ns;
+  const int row = blockIdx.x, t = threadIdx.x;
+  const bool down = row < L;
+  if (!down && !P_inject) return;
+  const int r = down ? row : row - L;
+  const unsigned char* p = (down ? P_down : P_inject) + (size_t)r * ROW;
+  const unsigned* range = (down ? table_down : table_inject) + 2 * r;
+  const unsigned* escapes = down ? escapes_down : escapes_inject;
+  const uint4 m[2] = {reinterpret_cast<const uint4*>(p)[2 * t], reinterpret_cast<const uint4*>(p)[2 * t + 1]};
+  const uint4 e = reinterpret_cast<const uint4*>(p + R)[t];
+  const unsigned base = range[1];
+#pragma unroll
+  for (int s = 0; s < S; ++s) {
+    const uint4 v = m[s / 2];
+    float f[8];
+    decode8(s % 2 ? v.z : v.x, s % 2 ? v.w : v.y, s == 0 ? e.x : s == 1 ? e.y : s == 2 ? e.z : e.w, base, s * H + 8 * t, escapes, range, f);
+    unsigned w[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) w[j] = (__float_as_uint(f[2 * j]) >> 16) | (__float_as_uint(f[2 * j + 1]) & 0xffff0000u);
+    reinterpret_cast<uint4*>(weights + (size_t)row * R + s * H)[t] = make_uint4(w[0], w[1], w[2], w[3]);
+  }
+}
+"#;
+
+/// The mixer prefill kernels' source for `x`.
+pub fn hc_prefill_source(x: &crate::plan::HcPrefillPlan, eps: f64) -> String {
+    let shape = [("H", x.hidden.to_string()), ("S", x.streams.to_string()), ("L", x.lowrank.to_string())];
+    let (d, u) = (&x.down, &x.up);
+    let mut src = fill(HC_PREFILL, &[shape.as_slice(), &[
+        ("NP", x.partial_width().to_string()), ("K", d.k.to_string()), ("EPS", format!("{:e}", eps as f32)),
+        ("DM", d.tokens.to_string()), ("D_STAGES", d.stages.to_string()), ("D_THREADS", d.threads.to_string()), ("D_BLOCKS", d.blocks_per_sm.to_string()),
+        ("UM", u.tokens.to_string()), ("U_STAGES", u.stages.to_string()), ("U_THREADS", u.threads.to_string()), ("U_BLOCKS", u.blocks_per_sm.to_string()),
+        ("UH", crate::plan::HC_PREFILL_UP_COLUMNS.to_string()), ("TILES", x.tokens.div_ceil(d.tokens).to_string()),
+    ]].concat());
+    if x.unpack {
+        src += &fill(HC_PREFILL_UNPACK, &[&[("DECODE8", BF12_DECODE8.to_string())], shape.as_slice()].concat());
+    }
+    src
+}
+
+/// The mixer prefill kernels' manifest entries: [`HC_PREFILL_KERNELS`], then the unpack kernel when
+/// the plan has one. The products' grids are for the planned tokens; a shorter chunk launches fewer.
+pub fn hc_prefill_entries(x: &crate::plan::HcPrefillPlan) -> Vec<KernelEntry> {
+    let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
+        entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
+    };
+    let mut entries = vec![
+        e(HC_PREFILL_KERNELS[0], [x.combine_blocks, 1, 1], x.hidden / 8, 0, HC_PREFILL_COMBINE_ARGS),
+        e(HC_PREFILL_KERNELS[1], [x.tokens.div_ceil(x.down.tokens) * x.streams, 1, 1], x.down.threads, x.down.smem_bytes, HC_PREFILL_DOWN_ARGS),
+        e(HC_PREFILL_KERNELS[2], [x.hidden / crate::plan::HC_PREFILL_UP_COLUMNS, x.tokens.div_ceil(x.up.tokens), 1], x.up.threads, x.up.smem_bytes, HC_PREFILL_UP_ARGS),
+    ];
+    if x.unpack {
+        entries.push(e(HC_PREFILL_UNPACK_KERNEL, [x.lowrank + x.streams, 1, 1], x.hidden / 8, 0, HC_PREFILL_UNPACK_ARGS));
+    }
+    entries
+}
+
+// ---- QSA over a prompt chunk (OpenSpec change `add-prefill-attention`): K/V and index prep, group
+// selection, and the gated attention. ----
+
+/// Kernel arguments of the QSA prefill kernels, in order.
+pub const QSA_PREFILL_PREP_ARGS: &[&str] = &["projection", "k_norm", "index_q_norm", "index_k_norm", "start", "raw_ring", "compressed", "keys", "values",
+    "index_queries", "rope", "tokens"];
+pub const QSA_PREFILL_SELECT_ARGS: &[&str] = &["index_queries", "compressed", "start", "list", "counts", "tokens"];
+pub const QSA_PREFILL_ATTENTION_ARGS: &[&str] = &["projection", "q_norm", "rope", "keys", "values", "list", "counts", "start", "out", "tokens"];
+
+/// The generated QSA prefill kernels, in the order a chunk launches them.
+pub const QSA_PREFILL_KERNELS: [&str; 3] = ["qsa_prefill_prep", "qsa_prefill_select", "qsa_prefill_attention"];
+
+const QSA_PREFILL: &str = r#"
+namespace qsa_prefill_ns {
+constexpr int D = @D@, Q = @Q@, KV = @KV@, G = Q / KV, ROT = @ROT@, ROW = @ROW@;  // ROW: elements of a token's projection
+constexpr int ID = 128, IH = 4, R = 4, K = @K@, MAXG = @MAXG@;  // the index: heads, tokens a group, groups a token selects
+constexpr int KR = 4, CAP = @CAP@;                              // tokens that share a block, and the most groups they select
+constexpr int CB = @CB@, WARPS = @SWARPS@, T = 32 * WARPS;           // select: candidates a token's buffer holds
+constexpr int TK = 32, TG = TK / 4, NB = @NB@, W = KR * G / 8, AT = 32 * W;  // attention: tokens a tile, tiles in the ring
+constexpr float EPS = @EPS@f, ISCALE = @ISCALE@f, SC = 1.4426950408889634f / 16.f;  // log2(e) / sqrt(D), for ex2
+__constant__ float INV[ROT / 2] = {@INV@};
+// Order of the 15 row masks in a block's list: by how many of the six attention warps (8 query heads
+// each, 12 heads a token) need the group, most first.
+__constant__ unsigned char ORDER[16] = {15, 7, 11, 13, 14, 5, 6, 9, 10, 3, 12, 2, 4, 1, 8, 0};
+__device__ const uint4 ZERO = {};
+static_assert(D == 256 && G == 12 && ROT % 32 == 0 && ROT >= 32 && ROT <= ID && MAXG <= 65536 && KR * (K + 1) <= CAP && CAP % TG == 0, "qsa prefill shape");
+static_assert(CB >= K + 4 * 16 * WARPS && MAXG / 2 <= KR * CB * 8, "qsa prefill select buffers");
+
+__device__ __forceinline__ float as_bf16(float x) { return __bfloat162float(__float2bfloat16(x)); }
+__device__ __forceinline__ float lo_bf16(unsigned two) { return __uint_as_float(two << 16); }
+__device__ __forceinline__ float hi_bf16(unsigned two) { return __uint_as_float(two & 0xffff0000u); }
+__device__ __forceinline__ unsigned pack_bf16(float lo, float hi) { unsigned r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+__device__ __forceinline__ unsigned pack_f16(float lo, float hi) { unsigned r; asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+__device__ __forceinline__ float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+// 1 in every byte that is an E4M3 NaN (0x7f or 0xff).
+__device__ __forceinline__ unsigned nan_bytes(unsigned w) { return ((w & 0x7f7f7f7fu) + 0x01010101u >> 7) & 0x01010101u; }
+// Four E4M3 values to FP16, exactly.
+__device__ __forceinline__ void fp8x4(unsigned w, unsigned& lo, unsigned& hi) {
+  asm("{\n .reg .b16 l, h;\n mov.b32 {l, h}, %2;\n cvt.rn.f16x2.e4m3x2 %0, l;\n cvt.rn.f16x2.e4m3x2 %1, h;\n}" : "=r"(lo), "=r"(hi) : "r"(w));
+}
+__device__ __forceinline__ void mma_bf16(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void mma_f16(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ldm(unsigned* r, unsigned p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(p) : "memory");
+}
+__device__ __forceinline__ void ldmt(unsigned* r, unsigned p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(p) : "memory");
+}
+__device__ __forceinline__ void cp16(unsigned dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0],[%1],16;" :: "r"(dst), "l"(src) : "memory");
+}
+// mbarriers: FULL[slot] completes when every thread's copies have landed, EMPTY[slot] when every thread is done reading.
+__device__ __forceinline__ void bar_init(unsigned b, int n) { asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(b), "r"(n) : "memory"); }
+__device__ __forceinline__ void bar_copied(unsigned b) { asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(b) : "memory"); }
+__device__ __forceinline__ void bar_arrive(unsigned b) { asm volatile("{\n .reg .b64 s;\n mbarrier.arrive.shared.b64 s, [%0];\n}" :: "r"(b) : "memory"); }
+__device__ __forceinline__ void bar_wait(unsigned b, unsigned parity) {
+  asm volatile("{\n .reg .pred p;\nW_%=:\n mbarrier.try_wait.parity.shared.b64 p, [%0], %1;\n @!p bra W_%=;\n}" :: "r"(b), "r"(parity) : "memory");
+}
+// The order decode selects by: every NaN above every number, -0 equal to +0, otherwise the f32 order.
+__device__ __forceinline__ unsigned rank_of(float s) {
+  unsigned u = __float_as_uint(s);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return 0xffffffffu;
+  if (u == 0x80000000u) u = 0u;
+  return u & 0x80000000u ? ~u : u | 0x80000000u;
+}
+__device__ __forceinline__ float positive(float d) { return (__float_as_uint(d) & 0x7fffffffu) > 0x7f800000u ? d : fmaxf(d, 0.f); }
+// select's state of one token. `floor`: only larger keys are still candidates.
+struct Row { unsigned n, floor, lo, hi, need, phase, done, bin, count; };
+
+// Gemma RMSNorm of one N-vector a group of N / 32 warps holds one element a thread, rounded to bf16.
+template <int N> __device__ __forceinline__ float chunk_norm(float x, float w, float* totals) {
+  const int warp = threadIdx.x >> 5, first = warp / (N / 32) * (N / 32);
+  const float s = warp_sum(x * x);
+  __syncthreads();  // an earlier call may still read `totals`
+  if ((threadIdx.x & 31) == 0) totals[warp] = s;
+  __syncthreads();
+  float total = 0.f;
+#pragma unroll
+  for (int i = 0; i < N / 32; ++i) total += totals[first + i];
+  return as_bf16(x * rsqrtf(total / N + EPS) * (1.f + w));
+}
+// sin and cos of the ROT / 2 angles at a position, each from one thread: the angle is formed in f32, as HF does.
+__device__ __forceinline__ void angles(int pos, float2* sc) {
+  __syncthreads();  // an earlier token may still read `sc`
+  if (threadIdx.x < ROT / 2) {
+    double s, c;
+    sincos((double)((float)pos * INV[threadIdx.x]), &s, &c);
+    sc[threadIdx.x] = make_float2((float)s, (float)c);
+  }
+  __syncthreads();
+}
+// NeoX half-split RoPE of a vector held one element a thread, this thread's being dimension d.
+// ROUND: sin, cos and both products are rounded to bf16, as decode's attention does; its index does not.
+template <bool ROUND> __device__ __forceinline__ float rotate(float x, int d, const float2* sc, float* xs) {
+  __syncthreads();
+  xs[threadIdx.x] = x;
+  __syncthreads();
+  if (d >= ROT) return x;
+  const bool low = d < ROT / 2;
+  const float y = low ? xs[threadIdx.x + ROT / 2] : xs[threadIdx.x - ROT / 2];
+  const float2 a = sc[d % (ROT / 2)];
+  if (ROUND) return as_bf16(x * as_bf16(a.y)) + as_bf16((low ? -y : y) * as_bf16(a.x));
+  return low ? x * a.y - y * a.x : x * a.y + y * a.x;
+}
+}
+
+// Everything of a token that the next two kernels and later tokens read, one token a block at a time:
+// the K and V rows in FP8 at the token's position, the index queries, the rotary table (bf16 cos and
+// sin), and, for a token that completes a group of R, the group's compressed key. Every rounding is
+// that of decode's `qsa_index_prep` and `qsa_qk_norm_rope_kv_append`. A group's raw keys come from the
+// chunk or, for positions before it, from the ring; one block reads the ring and then writes the
+// chunk's last raw keys to it, so no other block can see it half written.
+extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::D)
+qsa_prefill_prep(const bf16* projection, const bf16* k_norm, const bf16* index_q_norm, const bf16* index_k_norm, int start, bf16* raw_ring,
+    bf16* compressed, unsigned char* keys, unsigned char* values, bf16* index_queries, unsigned* rope, int tokens) {
+  using namespace qsa_prefill_ns;
+  __shared__ float totals[D / 32], xs[D];
+  __shared__ float2 sc[ROT / 2];
+  const int tid = threadIdx.x, half = tid / ID, d = tid % ID;
+  const float kw = __bfloat162float(k_norm[tid]), iqw = __bfloat162float(index_q_norm[d]), ikw = __bfloat162float(index_k_norm[d]);
+  const int closes_first = R - 1 - start % R, ring_token = closes_first < tokens ? closes_first : 0;
+  const bf16* kv_row = projection + Q * 2 * D;
+  const bf16* index_row = kv_row + 2 * KV * D;
+  for (int t = blockIdx.x; t < tokens; t += gridDim.x) {
+    const int pos = start + t;
+    const size_t at = (size_t)t * ROW;
+    angles(pos, sc);
+    if (tid < ROT / 2) rope[(size_t)t * (ROT / 2) + tid] = pack_bf16(sc[tid].y, sc[tid].x);
+#pragma unroll
+    for (int kv = 0; kv < KV; ++kv) {
+      const size_t to = ((size_t)pos * KV + kv) * D + tid;
+      const float x = chunk_norm<D>(__bfloat162float(kv_row[at + kv * D + tid]), kw, totals);
+      keys[to] = __nv_cvt_float_to_fp8(as_bf16(rotate<true>(x, tid, sc, xs)), __NV_SATFINITE, __NV_E4M3);
+      values[to] = __nv_cvt_float_to_fp8(__bfloat162float(kv_row[at + (KV + kv) * D + tid]), __NV_SATFINITE, __NV_E4M3);
+    }
+#pragma unroll
+    for (int i = 0; i < IH / 2; ++i) {   // each half of the block takes every other head
+      const int h = 2 * i + half;
+      const float x = chunk_norm<ID>(__bfloat162float(index_row[at + h * ID + d]), iqw, totals);
+      index_queries[((size_t)t * IH + h) * ID + d] = __float2bfloat16(rotate<false>(x, d, sc, xs));
+    }
+    const bf16* raw = index_row + IH * ID + d;
+    if ((pos + 1) % R == 0) {
+      // Decode's mean: an f32 sum in position order that keeps subnormals, then an IEEE divide.
+      float sum = 0.f, mean;
+      for (int p = pos - (R - 1); p <= pos; ++p) {
+        const float v = __bfloat162float(p < start ? raw_ring[p % R * ID + d] : raw[(size_t)(p - start) * ROW]);
+        asm("add.rn.f32 %0, %0, %1;" : "+f"(sum) : "f"(v));
+      }
+      asm("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sum), "f"((float)R));
+      const float x = chunk_norm<ID>(as_bf16(mean), ikw, totals);
+      angles(pos - (R - 1), sc);
+      const float y = rotate<false>(x, d, sc, xs);
+      if (half == 0) compressed[(size_t)(pos / R) * ID + d] = __float2bfloat16(y);
+    }
+    if (t == ring_token && half == 0)
+      for (int u = max(tokens - R, 0); u < tokens; ++u) raw_ring[(start + u) % R * ID + d] = raw[(size_t)u * ROW];
+  }
+}
+
+// The groups each token attends to: `qsa_index_select` for KR neighbouring tokens a block, written as
+// the union of their selections. An entry is group << 16 | a bit per token that selected it. The best K
+// complete groups win by larger score (NaN first), then lower id; the incomplete group at a token's own
+// position always joins. One m16 tile holds the block's 4 tokens x 4 heads, and every token keeps its
+// candidates in a bounded buffer that is cut to the best K when full, so no score matrix is stored.
+extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::T, 1)
+qsa_prefill_select(const bf16* __restrict__ index_queries, const bf16* __restrict__ compressed, int start, unsigned* __restrict__ list, int* __restrict__ counts, int tokens) {
+  using namespace qsa_prefill_ns;
+  extern __shared__ __align__(16) unsigned char smem[];
+  uint2* buf = (uint2*)smem;                       // [KR][CB] {key, id}
+  unsigned* win = (unsigned*)(buf + KR * CB);      // [KR][K] {key, id} while cutting
+  unsigned* hist = win + 2 * KR * K;               // [KR][256]
+  Row* row = (Row*)(hist + KR * 256);
+  unsigned* cls = (unsigned*)(row + KR);           // [T] per-thread counts, then the total
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, j = lane & 3;
+  const int p0 = start + blockIdx.x * KR, live = min(KR, tokens - (int)blockIdx.x * KR), pl = p0 + live - 1;
+  const int E = (pl + 1) / R, groups = pl / R + 1;   // groups the last row can score, and groups any row can see
+  if (tid < KR) { row[tid].n = 0; row[tid].floor = 0; }
+  const bool scored = E > K;
+  if (scored) {
+    // Query fragment: rows g8 and g8 + 8 of the tile (query row m / 4, head m % 4); dims in the order the 16-byte key loads give.
+    unsigned qa[ID / 16][4];
+#pragma unroll
+    for (int s = 0; s < ID / 32; ++s)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int m = g8 + 8 * h;
+        const uint4 v = m / IH < live ? *(const uint4*)(index_queries + ((size_t)(blockIdx.x * KR) * IH + m) * ID + 32 * s + 8 * j) : make_uint4(0, 0, 0, 0);
+        qa[2 * s][h] = v.x; qa[2 * s][2 + h] = v.y; qa[2 * s + 1][h] = v.z; qa[2 * s + 1][2 + h] = v.w;
+      }
+    __syncthreads();
+    // Cuts every row with more than K candidates to its best K: range-narrowing histograms find the K-th key, then its id.
+    auto cut = [&]() {
+      if (tid < KR) { Row& r = row[tid]; r.done = r.n <= K; r.need = K; r.phase = 0; r.lo = 0xffffffffu; r.hi = 0; }
+      __syncthreads();
+#pragma unroll 1
+      for (int r = 0; r < KR; ++r) if (!row[r].done) {
+        unsigned lo = 0xffffffffu, hi = 0;
+        for (int i = tid; i < (int)row[r].n; i += T) { const unsigned k = buf[r * CB + i].x; lo = min(lo, k); hi = max(hi, k); }
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { lo = min(lo, __shfl_xor_sync(~0u, lo, o)); hi = max(hi, __shfl_xor_sync(~0u, hi, o)); }
+        if (lane == 0) { atomicMin(&row[r].lo, lo); atomicMax(&row[r].hi, hi); }
+      }
+      __syncthreads();
+#pragma unroll 1
+      for (int pass = 0; pass < 8; ++pass) {
+        if (row[0].done && row[1].done && row[2].done && row[3].done) break;
+        for (int i = tid; i < KR * 256; i += T) hist[i] = 0;
+        __syncthreads();
+#pragma unroll 1
+        for (int r = 0; r < KR; ++r) if (!row[r].done) {
+          const unsigned lo = row[r].lo, span = row[r].hi - lo, shift = max(0, 24 - __clz(span | 1)), phase = row[r].phase, at = row[r].floor;
+          for (int i = tid; i < (int)row[r].n; i += T) {
+            const uint2 k = buf[r * CB + i];
+            const unsigned v = phase ? ~k.y : k.x;
+            if ((!phase || k.x == at) && v - lo <= span) atomicAdd(&hist[r * 256 + (v - lo >> shift)], 1u);
+          }
+        }
+        __syncthreads();
+        if (warp < KR && !row[warp].done) {   // warp r finds row r's bin, from the top
+          Row& r = row[warp];
+          unsigned c[8], sum = 0;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) { c[i] = hist[warp * 256 + 255 - 8 * lane - i]; sum += c[i]; }
+          unsigned incl = sum;
+#pragma unroll
+          for (int o = 1; o < 32; o <<= 1) { const unsigned v = __shfl_up_sync(~0u, incl, o); if (lane >= o) incl += v; }
+          unsigned acc = incl - sum;
+          const unsigned need = r.need, lo = r.lo, shift = max(0, 24 - __clz(r.hi - lo | 1));
+          __syncwarp();
+          if (acc < need && need <= incl)
+            for (int i = 0; i < 8; ++i) {
+              if (acc + c[i] >= need) {
+                const unsigned b = lo + (255 - 8 * lane - i << shift), top = b + ((1u << shift) - 1);
+                r.need = need - acc; r.lo = b; r.hi = top < b ? 0xffffffffu : top;
+                if (c[i] == need - acc) { r.done = 1; r.bin = b; if (!r.phase) r.floor = b; }          // everything from b up
+                else if (shift == 0 && !r.phase) { r.phase = 1; r.floor = b; r.lo = ~(unsigned)(MAXG - 1); r.hi = ~0u; }   // a tie: by id
+                break;
+              }
+              acc += c[i];
+            }
+        }
+        __syncthreads();
+      }
+      // Keep: key above the floor, or at it when the ids decided and this id is in. bin is the lowest kept key or ~id.
+#pragma unroll 1
+      for (int r = 0; r < KR; ++r) if (row[r].n > K) {
+        const unsigned floor = row[r].floor, bin = row[r].bin, phase = row[r].phase;
+        const int n = row[r].n;
+        uint2* w = (uint2*)win + r * K;
+        for (int i = tid; i < n; i += T) {
+          const uint2 k = buf[r * CB + i];
+          if (phase ? k.x > floor || k.x == floor && ~k.y >= bin : k.x >= bin) w[atomicAdd(&row[r].count, 1u)] = k;
+        }
+      }
+      __syncthreads();
+#pragma unroll 1
+      for (int r = 0; r < KR; ++r) if (row[r].n > K) for (int i = tid; i < K; i += T) buf[r * CB + i] = ((uint2*)win)[r * K + i];
+      __syncthreads();
+      if (tid < KR) { row[tid].n = min(row[tid].n, (unsigned)K); row[tid].count = 0; }
+      __syncthreads();
+    };
+    if (tid < KR) row[tid].count = 0;
+    __syncthreads();
+    constexpr int STEP = 16 * WARPS;
+    for (int g0 = 0; g0 < E;) {
+      const int most = max(max(row[0].n, row[1].n), max(row[2].n, row[3].n));
+      int room = (CB - most) / STEP * STEP;
+      if (room < min(4 * STEP, E - g0)) { cut(); continue; }
+      const unsigned fl0 = row[g8 >> 2].floor, fl1 = row[2 + (g8 >> 2)].floor;
+      const int stop = min(E, g0 + room);
+      __syncthreads();
+      for (int b = g0 + warp * 16; b < stop; b += STEP) {
+        uint4 v[2][ID / 32];   // groups b + g8 and b + 8 + g8: this lane's 8 dims of every 32
+#pragma unroll
+        for (int x = 0; x < 2; ++x)
+#pragma unroll
+          for (int s = 0; s < ID / 32; ++s) v[x][s] = b + 8 * x + g8 < E ? __ldg((const uint4*)(compressed + (size_t)(b + 8 * x + g8) * ID + 32 * s + 8 * j)) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int x = 0; x < 2; ++x) {
+          float c[4] = {};
+#pragma unroll
+          for (int s = 0; s < ID / 32; ++s) { mma_bf16(c, qa[2 * s], v[x][s].x, v[x][s].y); mma_bf16(c, qa[2 * s + 1], v[x][s].z, v[x][s].w); }
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {   // the four heads of a row are lanes g8 % 4
+            c[i] = positive(c[i]);
+            c[i] += __shfl_xor_sync(~0u, c[i], 4); c[i] += __shfl_xor_sync(~0u, c[i], 8);
+          }
+          if (g8 % 4 == 0) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+              const int r = 2 * h + (g8 >> 2), id = b + 8 * x + 2 * j, Er = r < live ? (p0 + r + 1) / R : 0;
+              const unsigned fl = h ? fl1 : fl0, k0 = rank_of(c[2 * h] * ISCALE), k1 = rank_of(c[2 * h + 1] * ISCALE);
+              const bool t0 = id < Er && k0 > fl, t1 = id + 1 < Er && k1 > fl;
+              if (t0 || t1) {
+                unsigned at = atomicAdd(&row[r].n, (unsigned)t0 + t1);
+                if (t0) buf[r * CB + at++] = make_uint2(k0, id);
+                if (t1) buf[r * CB + at] = make_uint2(k1, id + 1);
+              }
+            }
+          }
+        }
+      }
+      g0 = stop;
+      __syncthreads();
+    }
+    cut();
+  }
+  // Row masks, 4 bits a group. The winners move out of the way first: they sit in the buffer the masks reuse.
+  unsigned* mask = (unsigned*)smem;   // [groups / 8]
+  if (scored) {
+#pragma unroll 1
+    for (int r = 0; r < KR; ++r) for (int i = tid; i < (int)row[r].n; i += T) win[r * K + i] = buf[r * CB + i].y;
+    __syncthreads();
+  }
+  const int words = (groups + 7) / 8;
+  for (int i = tid; i < words; i += T) {
+    unsigned w = 0;
+#pragma unroll 1
+    for (int r = 0; r < live; ++r) {
+      const int Er = (p0 + r + 1) / R, seen = scored ? 0 : Er;   // short rows see every complete group
+#pragma unroll 1
+      for (int x = 0; x < 8; ++x) { const int g = i * 8 + x; if (g < seen || (g == Er && (p0 + r + 1) % R)) w |= 1u << (4 * x + r); }
+    }
+    mask[i] = w;
+  }
+  __syncthreads();
+  if (scored) {
+#pragma unroll 1
+    for (int r = 0; r < KR; ++r) for (int i = tid; i < (int)row[r].n; i += T) { const unsigned g = win[r * K + i]; atomicOr(&mask[g >> 3], 1u << ((g & 7) * 4 + r)); }
+    __syncthreads();
+  }
+  // T / 16 threads a class, each over a contiguous part of the words: count, prefix, write. The order is deterministic.
+  constexpr int PER = T / 16;
+  const int c = tid / PER, part = tid % PER, w0 = (long)words * part / PER, w1 = (long)words * (part + 1) / PER;
+  const unsigned want = ORDER[c] * 0x11111111u;
+  unsigned mine = 0;
+  auto hits = [&](int i) { unsigned x = mask[i] ^ want; x |= x >> 2; x |= x >> 1; return ORDER[c] ? ~x & 0x11111111u : 0u; };
+  for (int i = w0; i < w1; ++i) mine += __popc(hits(i));
+  cls[tid] = mine;
+  __syncthreads();
+  unsigned at = 0;
+  for (int i = 0; i < tid; ++i) at += cls[i];
+  if (tid == T - 1) counts[blockIdx.x] = at + mine;
+  unsigned* out = list + (size_t)blockIdx.x * CAP;
+  for (int i = w0; i < w1; ++i) for (unsigned x = hits(i); x; x &= x - 1) out[at++] = (unsigned)(i * 8 + (__ffs(x) - 1) / 4) << 16 | ORDER[c];
+}
+
+// Attention of KR neighbouring tokens and one K/V head's 12 query heads over the union of the groups
+// they selected, and the output gate. Layout after SGLang's sparse_gqa_prefill_sm120.cuh (Apache-2.0):
+// a warp owns 8 query heads on the columns of its tiles, with K and V^T as the A operand. The rest was
+// chosen on GB10 (sparkforge-probes SHA-757-qsa-prefill): K and V stay FP8 in shared memory and become
+// FP16, exactly, after `ldmatrix`; a ring of NB tiles lets warps drift apart; and the list's order lets
+// a warp skip the 16-token slices that none of its tokens selected.
+// Queries are normalized and rotated here, from the projection, with decode's roundings. FP16 holds their BF16 values, and
+// the FP32 dot product is scaled, as in decode: scaling the query first rounds it again, and equal scores then differ.
+// Tokens of a tile share its V, and a zero weight times a NaN byte is NaN, so a NaN would reach tokens that
+// did not select its position. If an output is NaN the block walks its list again with those bytes as
+// zeros, and marks only the outputs of tokens that selected one, as decode does.
+extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::AT, @ABLOCKS@)
+qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned* rope, const unsigned char* keys, const unsigned char* values,
+    const unsigned* list, const int* counts, int start, bf16* out, int tokens) {
+  using namespace qsa_prefill_ns;
+  extern __shared__ __align__(128) unsigned char smem[];
+  const int block = blockIdx.x, kv = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, j = lane & 3;
+  const int last = start + min(block * KR + KR, tokens) - 1;  // no row of the block reads past it
+  const int n = counts[block], tiles = (n + TG - 1) / TG;
+  const unsigned* entries = list + (size_t)block * CAP;
+  const unsigned base = (unsigned)__cvta_generic_to_shared(smem), ids = base + NB * 2 * TK * D, bars = ids + 8 * TG * 4;
+  if (tid < 4 * NB) bar_init(bars + tid * 8, AT);
+  unsigned wmask = 0;
+#pragma unroll
+  for (int r = warp * 8 / G; r <= (warp * 8 + 7) / G; ++r) if (r < KR) wmask |= 1u << r;
+  auto ids_tile = [&](int t) { if (tid < TG / 4 && t < tiles) cp16(ids + (t & 7) * TG * 4 + tid * 16, entries + t * TG + tid * 4); };
+  auto kv_tile = [&](int t) {
+    if (t >= tiles) return;
+    const unsigned slot = base + (t % NB) * 2 * TK * D;
+#pragma unroll 1
+    for (int i = tid; i < TK * D / 16; i += AT) {
+      const int tok = i >> 4, c = i & 15, e = t * TG + (tok >> 2);
+      const unsigned entry = *(const unsigned*)(smem + NB * 2 * TK * D + (t & 7) * TG * 4 + (tok >> 2) * 4);
+      const int pos = (int)(entry >> 16) * 4 + (tok & 3);
+      const bool read = e < n && pos <= last;
+      const size_t at = ((size_t)pos * KV + kv) * D + c * 16;
+      const unsigned to = tok * D + ((c ^ (tok & 7)) << 4);
+      cp16(slot + to, read ? keys + at : reinterpret_cast<const unsigned char*>(&ZERO)); cp16(slot + TK * D + to, read ? values + at : reinterpret_cast<const unsigned char*>(&ZERO));
+    }
+  };
+  ids_tile(0); ids_tile(1);
+  asm volatile("cp.async.wait_all;" ::: "memory");
+  // This lane's head is column g: dimensions 4j .. 4j + 3 of each 16. RoPE pairs dimension d with
+  // d + ROT / 2, a whole number of 16s away, so both are here.
+  unsigned qb[16][2];
+  {
+    const int m = warp * 8 + g, r = m / G;
+    const bool ok = r < KR && block * KR + r < tokens;
+    const int t = block * KR + (ok ? r : 0);
+    const bf16* p = projection + (size_t)t * ROW + (m % G + kv * G) * 2 * D + 4 * j;
+    float x[16][4], squares = 0.f;
+#pragma unroll
+    for (int s = 0; s < 16; ++s) {
+      const uint2 v = ok ? *reinterpret_cast<const uint2*>(p + 16 * s) : make_uint2(0, 0);
+      x[s][0] = lo_bf16(v.x); x[s][1] = hi_bf16(v.x); x[s][2] = lo_bf16(v.y); x[s][3] = hi_bf16(v.y);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) squares += x[s][i] * x[s][i];
+    }
+    squares += __shfl_xor_sync(~0u, squares, 1); squares += __shfl_xor_sync(~0u, squares, 2);
+    const float norm = rsqrtf(squares / D + EPS);
+#pragma unroll
+    for (int s = 0; s < 16; ++s) {
+      const uint2 w = *reinterpret_cast<const uint2*>(q_norm + 16 * s + 4 * j);
+      const float f[4] = {lo_bf16(w.x), hi_bf16(w.x), lo_bf16(w.y), hi_bf16(w.y)};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) x[s][i] = as_bf16(x[s][i] * norm * (1.f + f[i]));
+    }
+#pragma unroll
+    for (int s = 0; s < ROT / 32; ++s) {
+      const uint4 v = *reinterpret_cast<const uint4*>(rope + (size_t)t * (ROT / 2) + 16 * s + 4 * j);
+      const unsigned angle[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float c = lo_bf16(angle[i]), sn = hi_bf16(angle[i]), u = x[s][i], w = x[s + ROT / 32][i];
+        x[s][i] = as_bf16(as_bf16(u * c) + as_bf16(-w * sn));
+        x[s + ROT / 32][i] = as_bf16(as_bf16(w * c) + as_bf16(u * sn));
+      }
+    }
+#pragma unroll
+    for (int s = 0; s < 16; ++s) { qb[s][0] = pack_f16(x[s][0], x[s][1]); qb[s][1] = pack_f16(x[s][2], x[s][3]); }
+  }
+  // Scores and outputs of this lane belong to heads 2j and 2j + 1 of the warp, which are in one query row (12 is even).
+  const int m = warp * 8 + 2 * j, r = m / G, p0 = start + block * KR + r;
+  const bool live = r < KR && block * KR + r < tokens;
+  const size_t o = ((size_t)(block * KR + r) * Q + m % G + kv * G) * D;
+  __syncthreads();
+  constexpr float NONE = -1e30f, MASKED = -3e30f;
+  float acc[16][4], top[2], sum[2];
+  const int mr = lane & 7, mx = lane >> 3;
+  // NVRTC takes no generic lambda; inlined, each call's constant argument still gives it its own copy.
+  auto walk = [&](bool careful) __attribute__((always_inline)) {
+  // Each walk has its own barriers: with the first walk's, initialized again, the second one hung.
+  const unsigned full = bars + (careful ? 2 * NB * 8 : 0), empty = full + NB * 8;
+  kv_tile(0); bar_copied(full);
+#pragma unroll
+  for (int i = 0; i < 16; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+  top[0] = top[1] = NONE; sum[0] = sum[1] = 0.f;
+#pragma unroll 1
+  for (int t = 0; t < tiles; ++t) {
+    bar_wait(full + t % NB * 8, t / NB & 1);
+    if (const int u = t + 1; u < tiles) {
+      if (u >= NB) bar_wait(empty + u % NB * 8, u / NB - 1 & 1);
+      kv_tile(u); ids_tile(u + 1);   // tile u's own ids came with the data of tile u - 1, which has landed
+      bar_copied(full + u % NB * 8);
+    }
+    const unsigned slot = base + (t % NB) * 2 * TK * D;
+    const unsigned* e = (const unsigned*)(smem + NB * 2 * TK * D + (t & 7) * TG * 4);
+#pragma unroll
+    for (int s = 0; s < TK / 16; s += 2) {   // 32 tokens in two slices
+      unsigned any[2] = {0, 0}, me[2][2];   // the groups of tokens g and g + 8 of each slice
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        unsigned x[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { const int at = (s + h) * 4 + i; x[i] = t * TG + at < n ? e[at] : 0; any[h] |= x[i]; }
+        me[h][0] = g < 4 ? x[0] : x[1]; me[h][1] = g < 4 ? x[2] : x[3];
+      }
+      const bool need[2] = {(any[0] & wmask) != 0, (any[1] & wmask) != 0};
+      if (need[0] || need[1]) {
+      float sc[2][4] = {};
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        unsigned k[4];   // tokens 0-7, 8-15 of slice 0, then of slice 1
+        const int row = s * 16 + mx * 8 + mr;
+        ldm(k, slot + row * D + ((c ^ mr) << 4));
+#pragma unroll
+        for (int h = 0; h < 2; ++h) { unsigned a[4]; fp8x4(k[2 * h], a[0], a[2]); fp8x4(k[2 * h + 1], a[1], a[3]); mma_f16(sc[h], a, qb[c][0], qb[c][1]); }
+      }
+      float tm[2] = {NONE, NONE};
+      bool on[2][2];
+#pragma unroll
+      for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {   // token g + 8 i
+          on[h][i] = live && (me[h][i] >> r & 1) && (int)(me[h][i] >> 16) * 4 + (g & 3) <= p0;
+          sc[h][2 * i] = on[h][i] ? sc[h][2 * i] * SC : MASKED; sc[h][2 * i + 1] = on[h][i] ? sc[h][2 * i + 1] * SC : MASKED;
+          tm[0] = fmaxf(tm[0], sc[h][2 * i]); tm[1] = fmaxf(tm[1], sc[h][2 * i + 1]);
+        }
+      bool moved = false; float al[2], w[2] = {0.f, 0.f};
+#pragma unroll
+      for (int x = 0; x < 2; ++x) {
+#pragma unroll
+        for (int d = 4; d < 32; d <<= 1) tm[x] = fmaxf(tm[x], __shfl_xor_sync(~0u, tm[x], d));
+        const float nt = fmaxf(top[x], tm[x]);
+        moved |= nt != top[x]; al[x] = ex2(top[x] - nt); top[x] = nt;
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+          for (int i = 0; i < 2; ++i) { sc[h][2 * i + x] = ex2(sc[h][2 * i + x] - nt); w[x] += sc[h][2 * i + x]; }
+#pragma unroll
+        for (int d = 4; d < 32; d <<= 1) w[x] += __shfl_xor_sync(~0u, w[x], d);
+        sum[x] = sum[x] * al[x] + w[x];
+      }
+      if (__any_sync(~0u, moved))
+#pragma unroll
+        for (int i = 0; i < 16; ++i) { acc[i][0] *= al[0]; acc[i][1] *= al[1]; acc[i][2] *= al[0]; acc[i][3] *= al[1]; }
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        if (!need[h]) continue;
+        // P as the B operand: head g, tokens 2j, 2j + 1 and 8 more. Lane 4 t + h / 2 holds tokens t, t + 8 of heads h.
+        const unsigned pa = pack_f16(sc[h][0], sc[h][2]), pb = pack_f16(sc[h][1], sc[h][3]);
+        const int from = 8 * j + (g >> 1);
+        const unsigned xa = __shfl_sync(~0u, pa, from), xb = __shfl_sync(~0u, pb, from), ya = __shfl_sync(~0u, pa, from + 4), yb = __shfl_sync(~0u, pb, from + 4);
+        const unsigned x = g & 1 ? xb : xa, y = g & 1 ? yb : ya, p0_ = __byte_perm(x, y, 0x5410), p1_ = __byte_perm(x, y, 0x7632);
+        unsigned o0 = 0, o1 = 0;   // the same with 1 for a selected token
+        if (careful) {
+          const unsigned po = pack_f16(on[h][0], on[h][1]), ox = __shfl_sync(~0u, po, from), oy = __shfl_sync(~0u, po, from + 4);
+          o0 = __byte_perm(ox, oy, 0x5410); o1 = __byte_perm(ox, oy, 0x7632);
+        }
+#pragma unroll
+        for (int c = 0; c < 16; c += 2) {
+          unsigned v[4];
+          const int row = s * 16 + h * 16 + (mx & 1) * 8 + mr;
+          ldmt(v, slot + TK * D + row * D + (((c + (mx >> 1)) ^ mr) << 4));
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {   // rows 0-7: even byte columns 2g, rows 8-15: odd ones
+            unsigned a[4], v0 = __byte_perm(v[2 * i], 0, 0x3120), v1 = __byte_perm(v[2 * i + 1], 0, 0x3120);
+            if (careful) {
+              const unsigned n0 = nan_bytes(v0), n1 = nan_bytes(v1);
+              float hit[4] = {};
+              fp8x4(n0 * 0x38, a[0], a[1]); fp8x4(n1 * 0x38, a[2], a[3]);   // 0x38 is 1.0
+              mma_f16(hit, a, o0, o1);
+#pragma unroll
+              for (int x = 0; x < 4; ++x) if (hit[x] > 0.f) acc[c + i][x] = __uint_as_float(0x7fc00000u);
+              v0 &= ~(n0 * 0xff); v1 &= ~(n1 * 0xff);
+            }
+            fp8x4(v0, a[0], a[1]); fp8x4(v1, a[2], a[3]);
+            mma_f16(acc[c + i], a, p0_, p1_);
+          }
+        }
+      }
+      }
+    }
+    bar_arrive(empty + t % NB * 8);
+  }
+  };
+  walk(false);
+  bool nan = false;
+#pragma unroll
+  for (int i = 0; i < 16; ++i)
+#pragma unroll
+    for (int x = 0; x < 4; ++x) nan |= acc[i][x] != acc[i][x];
+  if (__syncthreads_or(live && nan)) {
+    ids_tile(0); ids_tile(1);
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+    walk(true);
+  }
+  if (!live) return;
+  const bf16* gate = projection + (size_t)(block * KR + r) * ROW + (m % G + kv * G) * 2 * D + D;
+  unsigned gt[2][16];
+#pragma unroll
+  for (int c = 0; c < 16; ++c) { gt[0][c] = *reinterpret_cast<const unsigned*>(gate + c * 16 + 2 * g); gt[1][c] = *reinterpret_cast<const unsigned*>(gate + 2 * D + c * 16 + 2 * g); }
+#pragma unroll
+  for (int x = 0; x < 2; ++x) {
+    const float inv = sum[x] > 0.f ? 1.f / sum[x] : 0.f;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      const unsigned mean = pack_bf16(acc[c][x] * inv, acc[c][2 + x] * inv);
+      const unsigned sg = pack_bf16(1.f / (1.f + ex2(-1.4426950408889634f * lo_bf16(gt[x][c]))), 1.f / (1.f + ex2(-1.4426950408889634f * hi_bf16(gt[x][c]))));
+      *(unsigned*)(out + o + x * D + c * 16 + 2 * g) = pack_bf16(lo_bf16(mean) * lo_bf16(sg), hi_bf16(mean) * hi_bf16(sg));
+    }
+  }
+}
+"#;
+
+/// The QSA prefill kernels' source for `x`.
+pub fn qsa_prefill_source(x: &crate::plan::QsaPrefillPlan, eps: f64, theta: f64) -> String {
+    let inv = crate::qsa::inv_freq(theta, x.rotary_dim);
+    fill(QSA_PREFILL, &[
+        ("D", x.head_dim.to_string()), ("Q", x.heads.to_string()), ("KV", x.kv_heads.to_string()), ("ROT", x.rotary_dim.to_string()), ("ROW", x.projection_width.to_string()),
+        ("K", x.group_budget.to_string()), ("MAXG", x.max_groups.to_string()), ("CAP", x.list_width().to_string()), ("CB", crate::plan::QSA_PREFILL_CANDIDATES.to_string()),
+        ("SWARPS", (x.select_threads / 32).to_string()), ("NB", crate::plan::QSA_PREFILL_RING_TILES.to_string()), ("ABLOCKS", x.attention_blocks_per_sm.to_string()),
+        ("EPS", format!("{:e}", eps as f32)), ("ISCALE", format!("{:e}", 1.0f32 / (x.index_head_dim as f32).sqrt())),
+        ("INV", inv.iter().map(|v| format!("{v:e}f")).collect::<Vec<_>>().join(", ")),
+    ])
+}
+
+/// The QSA prefill kernels' manifest entries, in [`QSA_PREFILL_KERNELS`] order, for the planned tokens.
+pub fn qsa_prefill_entries(x: &crate::plan::QsaPrefillPlan) -> Vec<KernelEntry> {
+    let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
+        entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
+    };
+    vec![
+        e(QSA_PREFILL_KERNELS[0], [x.prep_blocks, 1, 1], x.head_dim, 0, QSA_PREFILL_PREP_ARGS),
+        e(QSA_PREFILL_KERNELS[1], [x.blocks(x.tokens), 1, 1], x.select_threads, x.select_smem_bytes, QSA_PREFILL_SELECT_ARGS),
+        e(QSA_PREFILL_KERNELS[2], [x.blocks(x.tokens), x.kv_heads, 1], x.attention_threads, x.attention_smem_bytes, QSA_PREFILL_ATTENTION_ARGS),
+    ]
+}
+
+/// Kernel arguments of the input prefill kernels, in order.
+pub const EMBED_PREFILL_ARGS: &[&str] = &["table", "token_ids", "start", "history", "wide", "tokens"];
+pub const PLE_PREFILL_GATHER_ARGS: &[&str] = &["rows", "global_scale", "embedding", "tokens"];
+pub const PLE_PREFILL_APPLY_ARGS: &[&str] = &["state", "block", "injection", "injection_stride", "key", "value", "query_norm", "key_norm", "conv_norm",
+    "filter", "start", "history", "tail", "out", "tokens"];
+pub const PLE_PREFILL_COMMIT_ARGS: &[&str] = &["tail", "start", "history", "tokens"];
+
+/// The generated input prefill kernels, in the order a chunk launches them.
+pub const INPUT_PREFILL_KERNELS: [&str; 6] = ["embed_prefill", "ple_prefill_gather", "gemm_ple_key_proj", "gemm_ple_value_proj", "ple_prefill_apply", "ple_prefill_commit"];
+
+const INPUT_PREFILL: &str = r#"
+namespace input_prefill_ns {
+constexpr int H = @H@, S = @S@, EMB = @EMB@, K = @K@, DIL = @DIL@, HISTORY = (K - 1) * DIL, WIDE = H * S;
+constexpr int V = H / 8, VE = EMB / 8, WARPS = V / 32;  // one thread per 8 elements of a row
+constexpr float EPS = @EPS@f;
+static_assert(H % 256 == 0 && EMB % 256 == 0 && V <= 1024 && VE <= 1024 && K > 1, "input prefill shape");
+__device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16(x)); }
+__device__ __forceinline__ uint4 pack8(const float (&f)[8]) {
+  uint4 r; bf16* o = reinterpret_cast<bf16*>(&r);
+#pragma unroll
+  for (int i = 0; i < 8; ++i) o[i] = __float2bfloat16(f[i]);
+  return r;
+}
+__device__ __forceinline__ uint4 row8(const bf16* p, size_t row, size_t width, int v) { return reinterpret_cast<const uint4*>(p + row * width)[v]; }
+__device__ __forceinline__ void load8f(const float* p, int c, float (&f)[8]) {
+  const float4 a = reinterpret_cast<const float4*>(p + c)[0], b = reinterpret_cast<const float4*>(p + c)[1];
+  f[0] = a.x; f[1] = a.y; f[2] = a.z; f[3] = a.w; f[4] = b.x; f[5] = b.y; f[6] = b.z; f[7] = b.w;
+}
+// Sums `value` over the block through `totals`, which no later sum of the same token may use.
+__device__ __forceinline__ float sum(float value, float* totals) {
+  value = warp_sum(value);
+  if ((threadIdx.x & 31) == 0) totals[threadIdx.x >> 5] = value;
+  __syncthreads();
+  float r = 0.f;
+#pragma unroll
+  for (int i = 0; i < WARPS; ++i) r += totals[i];
+  return r;
+}
+}
+
+// Token t's table row into each of its S streams, and its id into the history at start + t.
+extern "C" __global__ void __launch_bounds__(input_prefill_ns::V)
+embed_prefill(const bf16* __restrict__ table, const int* __restrict__ token_ids, int start,
+              int* __restrict__ history, bf16* __restrict__ wide, int tokens) {
+  using namespace input_prefill_ns;
+  for (int t = blockIdx.x; t < tokens; t += gridDim.x) {
+    const int id = token_ids[t];
+    if (threadIdx.x == 0) history[start + t] = id;
+    const uint4 r = row8(table, id, H, threadIdx.x);
+#pragma unroll
+    for (int s = 0; s < S; ++s) reinterpret_cast<uint4*>(wide + (size_t)t * WIDE)[s * V + threadIdx.x] = r;
+  }
+}
+
+// `ple_ngram_gather` for every token of a chunk. `rows` is laid out as the table reader fills it: the
+// E2M1 values of all tokens, then the E4M3 scales of all tokens.
+extern "C" __global__ void __launch_bounds__(input_prefill_ns::VE)
+ple_prefill_gather(const unsigned char* __restrict__ rows, const float* __restrict__ global_scale, bf16* __restrict__ embedding, int tokens) {
+  using namespace input_prefill_ns;
+  constexpr float magnitude[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+  const float global = *global_scale;
+  const unsigned char* scales = rows + (size_t)tokens * (EMB / 2);
+  for (int t = blockIdx.x; t < tokens; t += gridDim.x) {
+    const unsigned w = reinterpret_cast<const unsigned*>(rows + (size_t)t * (EMB / 2))[threadIdx.x];
+    const float scale = __half2float(__half(__nv_cvt_fp8_to_halfraw(scales[(size_t)t * (EMB / 16) + threadIdx.x / 2], __NV_E4M3)));
+    float f[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const unsigned n = (w >> (4 * i)) & 15u;
+      f[i] = (n & 8u ? -magnitude[n & 7u] : magnitude[n]) * scale * global;
+    }
+    reinterpret_cast<uint4*>(embedding + (size_t)t * EMB)[threadIdx.x] = pack8(f);
+  }
+}
+
+// `ple_conv_norm_apply` for every token of a chunk, with the same roundings. A block owns one stream
+// and one residue c of the token index modulo DIL, and walks a run of the tokens c, c + DIL, ... in
+// order. The convolution's taps are DIL apart, so each thread keeps the K - 1 earlier normalized
+// values of its 8 channels in registers. A run first recomputes the K - 1 tokens before it, or reads
+// them from the history ring when they precede the chunk. Every row is read by one block, except
+// those. The last HISTORY tokens' normalized rows go to `tail`, at their ring slots: the ring cannot
+// be written here, because the chunk's first tokens read it.
+// The norm weights and the filter are read again for every token. Holding them in registers took 133
+// registers a thread instead of 95, and 6.85 ms instead of 5.15 ms at 16,384 tokens in the prototype.
+extern "C" __global__ void __launch_bounds__(input_prefill_ns::V)
+ple_prefill_apply(const bf16* state, const bf16* block, const bf16* injection, int injection_stride,
+    const bf16* key, const bf16* value, const float* query_norm, const float* key_norm, const float* conv_norm,
+    const bf16* filter, int start, const bf16* history, bf16* tail, bf16* out, int tokens) {
+  using namespace input_prefill_ns;
+  __shared__ float totals[4][WARPS];
+  const int s = blockIdx.x % S, residue = blockIdx.x / S % DIL, run = blockIdx.x / (S * DIL), runs = gridDim.x / (S * DIL);
+  const int d8 = threadIdx.x, v8 = s * V + d8, c = v8 * 8;
+  const long long mine = tokens > residue ? (tokens - residue + DIL - 1) / DIL : 0;
+  const int first = (int)(run * mine / runs), end = (int)((run + 1) * mine / runs);
+  if (first >= end) return;
+  uint4 h[K];  // h[k]: the normalized values K - 1 - k steps back
+#pragma unroll
+  for (int k = 0; k < K; ++k) h[k] = make_uint4(0, 0, 0, 0);
+  for (int i = first - (K - 1); i < end; ++i) {
+    const int t = residue + DIL * i;
+#pragma unroll
+    for (int k = 0; k + 1 < K; ++k) h[k] = h[k + 1];
+    if (i < 0) {  // before the chunk, and nothing before position 0
+      const int p = start + t;
+      h[K - 1] = p < 0 ? make_uint4(0, 0, 0, 0) : row8(history, p % HISTORY, WIDE, v8);
+      continue;
+    }
+    float q[8], key8[8], v[8], w[8];
+    unpack8(row8(state, t, WIDE, v8), q);
+    unpack8(row8(key, t, WIDE, v8), key8);
+    unpack8(row8(value, t, H, d8), v);
+    if (block) {
+      float b[8];
+      unpack8(row8(block, t, H, d8), b);
+      const float inject = 2.f / (1.f + expf(-__bfloat162float(injection[(size_t)t * injection_stride + s]) / S));
+#pragma unroll
+      for (int j = 0; j < 8; ++j) q[j] = bf(q[j] + inject * b[j]);
+    }
+    float qs = 0.f, ks = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { qs += q[j] * q[j]; ks += key8[j] * key8[j]; }
+    const float qr = rsqrtf(sum(qs, totals[0]) / H + EPS), kr = rsqrtf(sum(ks, totals[1]) / H + EPS);
+    float dot = 0.f, qn[8];
+    load8f(query_norm, c, w);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) qn[j] = bf(q[j] * qr * (1.f + w[j]));
+    load8f(key_norm, c, w);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) dot += bf(qn[j] * bf(key8[j] * kr * (1.f + w[j])));
+    const float score = bf(bf(sum(dot, totals[2])) * rsqrtf((float)H));
+    const float gate = bf(1.f / (1.f + expf(-(score == 0.f ? 0.f : copysignf(sqrtf(fmaxf(fabsf(score), 1e-6f)), score)))));
+    float vs = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { v[j] = bf(gate * v[j]); vs += v[j] * v[j]; }
+    const float vr = rsqrtf(sum(vs, totals[3]) / H + EPS);
+    load8f(conv_norm, c, w);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) w[j] = v[j] * vr * (1.f + w[j]);
+    h[K - 1] = pack8(w);
+    if (i < first) continue;
+    uint4 taps[K];  // 8 channels of K taps each
+#pragma unroll
+    for (int k = 0; k < K; ++k) taps[k] = reinterpret_cast<const uint4*>(filter + (size_t)c * K)[k];
+    float conv[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) conv[j] = 0.f;
+#pragma unroll
+    for (int n = 0; n < K; ++n) {  // the newest tap, then the oldest to the newest: decode's order
+      const int k = n == 0 ? K - 1 : n - 1;
+      float x[8];
+      unpack8(h[k], x);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) conv[j] += x[j] * __bfloat162float(reinterpret_cast<const bf16*>(taps)[j * K + k]);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float a = bf(conv[j]);
+      q[j] += bf(v[j] + bf(a / (1.f + expf(-a))));
+    }
+    reinterpret_cast<uint4*>(out + (size_t)t * WIDE)[v8] = pack8(q);
+    if (t >= tokens - HISTORY) reinterpret_cast<uint4*>(tail + (size_t)((start + t) % HISTORY) * WIDE)[v8] = h[K - 1];
+  }
+}
+
+// Moves the rows a chunk left in `tail` into the ring: one block column per row, newest first. A chunk
+// shorter than the ring leaves the older rows it did not reach.
+extern "C" __global__ void __launch_bounds__(256)
+ple_prefill_commit(const bf16* __restrict__ tail, int start, bf16* __restrict__ history, int tokens) {
+  using namespace input_prefill_ns;
+  const int v = blockIdx.x * 256 + threadIdx.x, back = blockIdx.y;
+  if (v >= WIDE / 8 || back >= min(tokens, HISTORY)) return;
+  const size_t slot = (start + tokens - 1 - back) % HISTORY;
+  reinterpret_cast<uint4*>(history + slot * WIDE)[v] = row8(tail, slot, WIDE, v);
+}
+"#;
+
+/// The input prefill kernels' source for `i`.
+pub fn input_prefill_source(i: &crate::plan::InputPrefillPlan, eps: f64) -> String {
+    gemm_source(&i.key, GemmOut::Bf16) + &gemm_source(&i.value, GemmOut::Bf16) + &fill(INPUT_PREFILL, &[
+        ("H", i.hidden.to_string()), ("S", i.streams.to_string()), ("EMB", i.embed.to_string()),
+        ("K", i.taps.to_string()), ("DIL", i.dilation.to_string()), ("EPS", format!("{:e}", eps as f32)),
+    ])
+}
+
+/// The input prefill kernels' manifest entries, in [`INPUT_PREFILL_KERNELS`] order. The GEMMs' grids
+/// are for the planned tokens; a shorter chunk launches fewer blocks.
+pub fn input_prefill_entries(i: &crate::plan::InputPrefillPlan) -> Vec<KernelEntry> {
+    let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
+        entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
+    };
+    let gemm = |t: &crate::plan::GemmTile| e(&format!("gemm_{}", t.linear), [t.m.div_ceil(t.bm) * t.n.div_ceil(t.bn), 1, 1], t.warps * 32, t.smem_bytes, &["A", "W", "C", "M"]);
+    vec![
+        e("embed_prefill", [i.row_blocks, 1, 1], i.hidden / 8, 0, EMBED_PREFILL_ARGS),
+        e("ple_prefill_gather", [i.row_blocks, 1, 1], i.embed / 8, 0, PLE_PREFILL_GATHER_ARGS),
+        gemm(&i.key),
+        gemm(&i.value),
+        e("ple_prefill_apply", [i.apply_blocks, 1, 1], i.hidden / 8, 0, PLE_PREFILL_APPLY_ARGS),
+        e("ple_prefill_commit", [(i.streams * i.hidden / 8).div_ceil(256), i.history(), 1], 256, 0, PLE_PREFILL_COMMIT_ARGS),
+    ]
+}
+
+/// The Gated DeltaNet prefill kernel.
+pub const GDN_PREFILL_KERNEL: &str = "gdn_prefill";
+/// Arguments of `gdn_prefill`, in launch order.
+pub const GDN_PREFILL_ARGS: [&str; 10] = ["in", "conv_w", "conv_in", "A_log", "dt_bias", "norm_w", "state", "conv_out", "y", "tokens"];
+
+const GDN_PREFILL: &str = r#"
+namespace gdn_prefill_ns {
+using namespace gdn_ns;  // the shape and the scaling and IEEE helpers of gdn_recurrence
+constexpr int C = @C@, SW = @SW@, PW = @PW@, THREADS = (SW + PW) * 32, IN = @IN@;
+static_assert(C == 16 && SW == 8 && PW == 8 && DV == 128 && IN % 8 == 0, "Gated DeltaNet prefill shape");
+// The floor of a decay exponent: e^-110 is 0 in FP32, and sums of 16 keep about 1e-4.
+constexpr float G_MIN = -110.f;
+__device__ __forceinline__ float hi(unsigned x) { return __uint_as_float(x & 0xffff0000u); }
+__device__ __forceinline__ float lo(unsigned x) { return __uint_as_float(x << 16); }
+__device__ __forceinline__ unsigned pack(float a, float b) {
+  return (unsigned)__bfloat16_as_ushort(__float2bfloat16(a)) | ((unsigned)__bfloat16_as_ushort(__float2bfloat16(b)) << 16);
+}
+// Rounds to TF32, whose low 13 bits the tensor core drops.
+__device__ __forceinline__ float tf(float x) { return __uint_as_float(__float_as_uint(x) + 0x1000u); }
+// c += a b, all in the accumulator's layout: [0] = (r, 2c), [1] = (r, 2c + 1), [2] and [3] = the same of row
+// r + 8. a and b hold TF32 values.
+__device__ __forceinline__ void mma_tf32(float (&c)[4], const float (&a)[4], float b0, float b1) {
+  asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "f"(a[0]), "f"(a[2]), "f"(a[1]), "f"(a[3]), "f"(b0), "f"(b1));
+}
+__device__ __forceinline__ void mma_raw_bf16(float (&c)[4], const bf16* a, const bf16* b) {
+  unsigned x[4], w[2];
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "r"((unsigned)__cvta_generic_to_shared(a)));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(w[0]), "=r"(w[1]) : "r"((unsigned)__cvta_generic_to_shared(b)));
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(x[0]), "r"(x[1]), "r"(x[2]), "r"(x[3]), "r"(w[0]), "r"(w[1]));
+}
+// f += x w over 8 BF16 pairs.
+__device__ __forceinline__ void add8(float (&f)[8], uint4 x, uint4 w) {
+  f[0] += lo(x.x) * lo(w.x); f[1] += hi(x.x) * hi(w.x); f[2] += lo(x.y) * lo(w.y); f[3] += hi(x.y) * hi(w.y);
+  f[4] += lo(x.z) * lo(w.z); f[5] += hi(x.z) * hi(w.z); f[6] += lo(x.w) * lo(w.w); f[7] += hi(x.w) * hi(w.w);
+}
+// A sum over the 8 lanes that hold one column of an accumulator tile.
+__device__ __forceinline__ float column_sum(float v) {
+#pragma unroll
+  for (int d = 4; d < 32; d <<= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
+  return v;
+}
+__device__ __forceinline__ float column_max(float v) {
+#pragma unroll
+  for (int d = 4; d < 32; d <<= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, d));
+  return v;
+}
+__device__ __forceinline__ void copy16(void* to, const void* from) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((unsigned)__cvta_generic_to_shared(to)), "l"(from) : "memory");
+}
+__device__ __forceinline__ void copy4(void* to, const void* from) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"((unsigned)__cvta_generic_to_shared(to)), "l"(from) : "memory");
+}
+// Barriers of the preparation warps, of the state warps, and of both. None is `.aligned`, as __syncthreads() is:
+// that form needs every thread of the block at the same barrier instruction, and the two groups run different code.
+__device__ __forceinline__ void prep_barrier() { asm volatile("barrier.cta.sync 1, 256;" ::: "memory"); }
+__device__ __forceinline__ void state_barrier() { asm volatile("barrier.cta.sync 2, 256;" ::: "memory"); }
+__device__ __forceinline__ void both_barrier() { asm volatile("barrier.cta.sync 0;" ::: "memory"); }
+// One block of tokens, prepared. A row's 16-byte group g sits at g ^ (t & 7), so the 8 rows that a warp reads at
+// once hit different banks. inv and m are 8 x 8 tiles [t / 8][s / 8][t % 8][s % 8], a B operand's order.
+struct alignas(128) Block {
+  bf16 kq[2 * C][DK], v[C][DV];  // k's rows, then q's
+  float inv[2][2][8][8], m[2][2][8][8];
+  float beta[C], fk[C], fq[C], suf[C], lamc;
+};
+// Input rows arrive two blocks ahead: q, k and v into RB blocks (a block's convolution reads the last 3 tokens of
+// the one before) and z into ZB (the state warps read it one step later).
+constexpr int RB = 3, ZB = 4;
+struct Smem {
+  Block b[2];
+  alignas(128) bf16 raw[RB][3][C][DK];
+  alignas(128) bf16 z[ZB][C][DV];
+  unsigned ab[RB][2][C];
+  bf16 y[C][DV], w[3][4][DK];
+  float g[2 * C][C], l[C][C], qs[C], os[SW][C];
+  int oe[SW][C];
+  float cum[C], rk[C], rq[C], u[2][C];
+};
+static_assert(sizeof(Smem) == @SMEM@, "the plan's shared memory");
+// 32 bytes off a 128-byte boundary, the asynchronous copies cost a fifth of the kernel's time
+// (probes SHA-778-gdn-prefill/align.out).
+static_assert(alignof(Block) == 128 && sizeof(Block) % 128 == 0 && sizeof(Smem::raw) % 128 == 0, "the copy rings start on a 128-byte boundary");
+__device__ __forceinline__ int swizzle(int t, int col) { return col ^ ((t & 7) << 3); }
+}
+// Gated DeltaNet over a prompt chunk of `tokens` tokens, one CTA per value head hv (key head hv / G): what
+// gemv_gdn_in_proj's convolution and gdn_recurrence compute token by token, 16 tokens at a time. `in` is
+// [tokens][IN], the projection's rows before the convolution (q, k, v, z, a, b); conv_in is decode's [QKV][3]
+// conv state and conv_out its successor (another buffer: value heads that share a key head read the same
+// channels); state is decode's [HV][DV][DK] state, updated in place; y is [tokens][VD].
+//
+// With e_t the decays, lam_t their product up to token t of a block, k and q normalized and H0 the state before it:
+//   D = (I + L)^-1 beta (V - lam H0 K),  L[t,s] = beta_t (lam_t / lam_s) k_s.k_t for s < t
+//   O = lam H0 Q + M D,                  M[t,s] = (lam_t / lam_s) k_s.q_t for s <= t
+//   H = lam_C H0 + sum_s (lam_C / lam_s) d_s k_s^T
+// SW state warps hold 16 rows of the state each, in registers, for the whole chunk. PW preparation warps work one
+// block ahead: they load, convolve, and form the norms, gates, (I + L)^-1 and M.
+//
+// Rounding: BF16 where decode rounds (after the SiLU, o and y). The tensor cores take the raw BF16 k and q, which
+// TF32 holds exactly, and their norms are applied in FP32; rounding the normalized k and q instead makes a rare
+// output 30 times worse (probes SHA-778-gdn-prefill/accuracy_split_tail.out). H0, D, (I + L)^-1 and M round to TF32.
+// Errors therefore follow the largest state value a head holds during a block. Two inputs that gdn_recurrence
+// handles are outside this form: a state so large that H0 K passes FP32 before the decay (about 2^120 over the
+// largest scaled |k| or |q|), and updates (not decays) that shrink a head's state more than 32 times within a block.
+// And where every output of a head cancels to less than about 2^-11 of its terms h_i q_i, TF32's rounding of H0 can be
+// as large as the output, which the output norm then scales up; gdn_recurrence keeps FP32 there.
+extern "C" __global__ void __launch_bounds__(gdn_prefill_ns::THREADS, 1)
+gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const bf16* __restrict__ conv_in, const bf16* __restrict__ A_log,
+    const bf16* __restrict__ dt_bias, const bf16* __restrict__ norm_w, float* __restrict__ state, bf16* __restrict__ conv_out, bf16* __restrict__ y, int tokens) {
+  using namespace gdn_prefill_ns;
+  extern __shared__ __align__(128) unsigned char smem[];
+  Smem& s = *reinterpret_cast<Smem*>(smem);
+  const int hv = blockIdx.x, h = hv / G, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  // Accumulator layout: this lane's rows r and r + 8, and columns c2 and c2 + 1.
+  const int r = lane >> 2, c2 = 2 * (lane & 3), tk = lane & 15;
+  const int off[4] = {h * DK, QK + h * DK, 2 * QK + hv * DV, QKV + hv * DV};  // q, k, v and z columns
+  const int blocks = (tokens + C - 1) / C;
+  for (int i = tid; i < 3 * 4 * DK; i += THREADS) {
+    const int j = i / (4 * DK), tap = i / DK % 4, ch = i % DK;
+    s.w[j][tap][ch] = conv_w[(size_t)(off[j] + ch) * 4 + tap];
+  }
+  __syncthreads();
+  if (warp < SW) {
+    const int row0 = warp * 16;
+    float H[DK / 8][4];
+    {
+      const float* const hp = state + ((size_t)hv * DV + row0 + r) * DK + c2;
+#pragma unroll
+      for (int b = 0; b < DK / 8; ++b) {
+        const float2 u = *reinterpret_cast<const float2*>(hp + 8 * b), v = *reinterpret_cast<const float2*>(hp + 8 * b + 8 * DK);
+        H[b][0] = u.x; H[b][1] = u.y; H[b][2] = v.x; H[b][3] = v.y;
+      }
+    }
+    const float nw[2] = {__bfloat162float(norm_w[row0 + r]), __bfloat162float(norm_w[row0 + r + 8])};
+    both_barrier();  // block 0 is prepared
+    for (int blk = 0; blk < blocks; ++blk) {
+      const Block& B = s.b[blk & 1];
+      // P = H0 [K Q]^T: tiles 0 and 1 over K's tokens, 2 and 3 over Q's. The state's columns are taken as the
+      // accumulator holds them, so K's and Q's are permuted to match.
+      float P[4][4] = {};
+#pragma unroll
+      for (int b = 0; b < DK / 8; ++b) {
+        const float a[4] = {tf(H[b][0]), tf(H[b][1]), tf(H[b][2]), tf(H[b][3])};
+        unsigned u[4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) u[n] = *reinterpret_cast<const unsigned*>(&B.kq[8 * n + r][swizzle(r, 8 * b + c2)]);
+#pragma unroll
+        for (int n = 0; n < 4; ++n) mma_tf32(P[n], a, lo(u[n]), hi(u[n]));
+      }
+      float R[2][4], D[2][4], O[2][4];
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int t = 8 * n + c2 + (e & 1), row = row0 + r + (e & 2) * 4;
+          D[n][e] = B.beta[t] * (__bfloat162float(B.v[t][swizzle(t, row)]) - B.fk[t] * P[n][e]);
+          R[n][e] = tf(D[n][e]);
+          O[n][e] = B.fq[t] * P[2 + n][e];
+        }
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int i = 0; i <= n; ++i) { const float2 u = *reinterpret_cast<const float2*>(&B.inv[n][i][r][c2]); mma_tf32(D[n], R[i], u.x, u.y); }
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) R[n][e] = tf(D[n][e]);
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int i = 0; i <= n; ++i) { const float2 u = *reinterpret_cast<const float2*>(&B.m[n][i][r][c2]); mma_tf32(O[n], R[i], u.x, u.y); }
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          D[n][e] = tf(D[n][e] * B.suf[8 * n + c2 + (e & 1)]);
+          O[n][e] = __bfloat162float(__float2bfloat16(O[n][e]));
+        }
+      const float lamc = B.lamc;
+      // Each token's sum of squares over this warp's rows.
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const float v = column_sum(O[n][i] * O[n][i] + O[n][i + 2] * O[n][i + 2]);
+          if (lane < 4) s.os[warp][8 * n + c2 + i] = v;
+        }
+#pragma unroll
+      for (int b = 0; b < DK / 8; ++b) {
+        float k0[2], k1[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          k0[i] = __bfloat162float(B.kq[8 * i + c2][swizzle(c2, 8 * b + r)]);
+          k1[i] = __bfloat162float(B.kq[8 * i + c2 + 1][swizzle(c2 + 1, 8 * b + r)]);
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) H[b][e] *= lamc;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) mma_tf32(H[b], D[i], k0[i], k1[i]);
+      }
+      state_barrier();  // os is complete
+      float rs[2][2];
+      bool large = false;
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          float sum = 0.f;
+#pragma unroll
+          for (int w = 0; w < SW; ++w) sum += s.os[w][8 * n + c2 + i];
+          large |= !(sum < 0x1p120f);
+          rs[n][i] = rsqrtf(sum / DV + EPS);
+        }
+      if (__any_sync(0xffffffffu, large)) {
+        // A sum near FP32's limit, or past it. A warp's lanes hold all 16 tokens' sums, so every state warp comes
+        // here or none does: each warp's sums again, scaled as gdn_recurrence scales them.
+        state_barrier();  // os is read
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const int ew = big_exp(column_max(fmaxf(fabsf(O[n][i]), fabsf(O[n][i + 2]))));
+            const float a = ldexpf(O[n][i], -ew), b = ldexpf(O[n][i + 2], -ew), v = column_sum(a * a + b * b);
+            if (lane < 4) { s.os[warp][8 * n + c2 + i] = v; s.oe[warp][8 * n + c2 + i] = ew; }
+          }
+        state_barrier();
+#pragma unroll
+        for (int n = 0; n < 2; ++n)
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            const int t = 8 * n + c2 + i;
+            int e2 = 0;
+            float sum = 0.f;
+#pragma unroll
+            for (int w = 0; w < SW; ++w) e2 = max(e2, s.oe[w][t]);
+#pragma unroll
+            for (int w = 0; w < SW; ++w) sum += ldexpf(s.os[w][t], 2 * (s.oe[w][t] - e2));
+            rs[n][i] = ldexpf(rsqrtf(sum / DV + ldexpf(EPS, -2 * e2)), -e2);
+          }
+      }
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int t = 8 * n + c2 + i;
+#pragma unroll
+          for (int j = 0; j < 2; ++j) {
+            const int row = row0 + r + 8 * j;
+            s.y[t][row] = __float2bfloat16(O[n][i + 2 * j] * rs[n][i] * nw[j] / (1.f + __expf(-__bfloat162float(s.z[blk % ZB][t][row]))));
+          }
+        }
+      state_barrier();  // y is complete
+      const int t = blk * C + tk, col = 8 * (2 * warp + (lane >> 4));
+      if (t < tokens) *reinterpret_cast<uint4*>(y + (size_t)t * VD + hv * DV + col) = *reinterpret_cast<const uint4*>(&s.y[tk][col]);
+      both_barrier();  // block blk is done and block blk + 1 prepared
+    }
+    // The address again, from the thread index: held through the loop, it would not fit in the registers.
+    int id;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(id));
+    float* const hp = state + ((size_t)hv * DV + (id >> 5) * 16 + (id >> 2 & 7)) * DK + 2 * (id & 3);
+#pragma unroll
+    for (int b = 0; b < DK / 8; ++b) {
+      *reinterpret_cast<float2*>(hp + 8 * b) = make_float2(H[b][0], H[b][1]);
+      *reinterpret_cast<float2*>(hp + 8 * b + 8 * DK) = make_float2(H[b][2], H[b][3]);
+    }
+  } else {
+    // This thread prepares 16-byte group g of the block's token t.
+    const int p = warp - SW, g = tk, t = 2 * p + (lane >> 4);
+    const float al = __bfloat162float(A_log[hv]), hd = half_ieee(dt_bias[hv]);
+    auto fetch = [&](int blk) {
+      const int row = blk * C + t;
+      if (row < tokens) {
+        const bf16* from = in + (size_t)row * IN + 8 * g;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) copy16(&s.raw[blk % RB][j][t][8 * g], from + off[j]);
+        copy16(&s.z[blk % ZB][t][8 * g], from + off[3]);
+      }
+      if (p == 0 && blk * C + tk < tokens) {  // a and b, in the aligned 4-byte words that hold them
+        const int col = QKV + VD + hv + (lane >> 4) * HV;
+        copy4(&s.ab[blk % RB][lane >> 4][tk], in + (size_t)(blk * C + tk) * IN + (col & ~1));
+      }
+      asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    // The 3 tokens before the chunk, as the end of block -1.
+    for (int i = tid - SW * 32; i < 3 * 3 * DK; i += PW * 32) {
+      const int j = i / (3 * DK), u = i / DK % 3, ch = i % DK;
+      s.raw[RB - 1][j][C - 3 + u][ch] = conv_in[(size_t)(off[j] + ch) * 3 + u];
+    }
+    fetch(0);
+    fetch(1);
+    for (int blk = 0; blk <= blocks; ++blk) {
+      if (blk < blocks) {
+        Block& B = s.b[blk & 1];
+        asm volatile("cp.async.wait_group 1;" ::: "memory");
+        prep_barrier();
+        // The convolution (oldest tap first) and SiLU of gemv_gdn_in_proj. A q or k row whose largest value is
+        // 2^57 or more is scaled by an exact 2^-e, as gdn_recurrence scales it. The vote keeps that and the
+        // overflow path of the output norm free for ordinary tokens; computed always, they cost 0.25 ms in 3.6.
+        const bool live = blk * C + t < tokens;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+          float f[8] = {};
+#pragma unroll
+          for (int tap = 0; tap < 4; ++tap) {
+            const int from = t - 3 + tap, slot = (blk + (from < 0 ? RB - 1 : 0)) % RB;
+            add8(f, *reinterpret_cast<const uint4*>(&s.raw[slot][j][from & (C - 1)][8 * g]), *reinterpret_cast<const uint4*>(&s.w[j][tap][8 * g]));
+          }
+          float mx = 0.f;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            f[e] = live ? __bfloat162float(__float2bfloat16(f[e] / (1.f + __expf(-f[e])))) : 0.f;
+            mx = fmaxf(mx, fabsf(f[e]));
+          }
+          if (j < 2) {
+            float u = 1.f;
+            if (__any_sync(0xffffffffu, mx >= 0x1p57f)) {
+              u = ldexpf(1.f, -big_exp(__uint_as_float(__reduce_max_sync(0xffffu << (lane & 16), __float_as_uint(mx)))));
+#pragma unroll
+              for (int e = 0; e < 8; ++e) f[e] *= u;
+            }
+            if (g == 0) s.u[j][t] = u;
+          }
+          const uint4 o = make_uint4(pack(f[0], f[1]), pack(f[2], f[3]), pack(f[4], f[5]), pack(f[6], f[7]));
+          const int col = swizzle(t, 8 * g);
+          *reinterpret_cast<uint4*>(j == 0 ? &B.kq[C + t][col] : j == 1 ? &B.kq[t][col] : &B.v[t][col]) = o;
+          if (j == 0) {
+            float qq = f[0] * f[0] + f[1] * f[1] + f[2] * f[2] + f[3] * f[3] + f[4] * f[4] + f[5] * f[5] + f[6] * f[6] + f[7] * f[7];
+#pragma unroll
+            for (int d = 1; d < 16; d <<= 1) qq += __shfl_xor_sync(0xffffffffu, qq, d);
+            if (g == 0) s.qs[t] = qq;
+          }
+        }
+        prep_barrier();
+        fetch(blk + 2);  // into the slots of raw block blk - 1 and z block blk - 2, which nobody reads any more
+        // The Gram matrix [K; Q] K^T, exact in its BF16 operands, one 16 x 8 tile per warp.
+        if (p < 4) {
+          const int mt = C * (p >> 1), nt = 8 * (p & 1);
+          float acc[4] = {};
+#pragma unroll
+          for (int b = 0; b < DK / 16; ++b)
+            mma_raw_bf16(acc, &B.kq[mt + tk][swizzle(tk, 16 * b + (lane >> 4) * 8)], &B.kq[nt + (lane & 7)][swizzle(lane, 16 * b + (lane >> 3 & 1) * 8)]);
+          s.g[mt + r][nt + c2] = acc[0]; s.g[mt + r][nt + c2 + 1] = acc[1];
+          s.g[mt + r + 8][nt + c2] = acc[2]; s.g[mt + r + 8][nt + c2 + 1] = acc[3];
+        }
+        prep_barrier();
+        if (p == 0) {
+          const bool in_chunk = blk * C + tk < tokens;
+          const unsigned aw = s.ab[blk % RB][0][tk], bw = s.ab[blk % RB][1][tk];  // both columns have hv's parity
+          const float ha = half_ieee(__ushort_as_bfloat16((unsigned short)(hv & 1 ? aw >> 16 : aw & 0xffffu)));
+@GATE@          // Below the floor the decay is 0 either way, and a huge exponent would erase the others from the sums.
+          float cum = -__expf(u);
+          if (cum < G_MIN) cum = G_MIN;
+          if (!in_chunk) cum = 0.f;
+#pragma unroll
+          for (int d = 1; d < C; d <<= 1) { const float o = __shfl_up_sync(0xffffffffu, cum, d); if (tk >= d) cum += o; }
+          const float total = __shfl_sync(0xffffffffu, cum, C - 1), lam = __expf(cum), uq = s.u[0][tk], uk = s.u[1][tk];
+          const float rk = rsqrtf(s.g[tk][tk] + L2_EPS * uk * uk), rq = rsqrtf(s.qs[tk] + L2_EPS * uq * uq) * rsqrtf((float)DK);
+          if (lane < C) {
+            s.cum[tk] = cum; s.rk[tk] = rk; s.rq[tk] = rq;
+            B.beta[tk] = in_chunk ? 1.f / (1.f + __expf(-(hv & 1 ? hi(bw) : lo(bw)))) : 0.f;
+            B.fk[tk] = lam * rk; B.fq[tk] = lam * rq; B.suf[tk] = __expf(total - cum) * rk;
+            if (lane == C - 1) B.lamc = lam;
+          }
+        }
+        prep_barrier();
+        {  // L[tk][t] and M[tk][t]
+          const float e = tk >= t ? __expf(s.cum[tk] - s.cum[t]) * s.rk[t] : 0.f;
+          s.l[tk][t] = tk > t ? B.beta[tk] * s.rk[tk] * e * s.g[tk][t] : 0.f;
+          B.m[tk >> 3][t >> 3][tk & 7][t & 7] = tf(e * s.rq[tk] * s.g[C + tk][t]);
+        }
+        prep_barrier();
+        if (p == 0 && lane < C) {
+          // Column tk of (I + L)^-1 by substitution, stored without its unit diagonal.
+          float X[C];
+#pragma unroll
+          for (int i = 0; i < C; ++i) {
+            float v = i == tk ? 1.f : 0.f;
+#pragma unroll
+            for (int j = 0; j < i; ++j) v -= s.l[i][j] * X[j];
+            X[i] = v;
+          }
+#pragma unroll
+          for (int i = 0; i < C; ++i) B.inv[i >> 3][tk >> 3][i & 7][tk & 7] = i > tk ? tf(X[i]) : 0.f;
+        }
+      }
+      both_barrier();  // block blk is prepared and block blk - 1 done
+    }
+    // The last 3 raw projections of each channel, from the ring or, before the chunk, from conv_in's copy in it.
+    // The first value head of a key head writes that head's q and k channels.
+    for (int i = tid - SW * 32; i < 3 * 3 * DK; i += PW * 32) {
+      const int j = i / (3 * DK), u = i / DK % 3, ch = i % DK, from = tokens - 3 + u + RB * C;
+      if (j == 2 || hv % G == 0) conv_out[(size_t)(off[j] + ch) * 3 + u] = s.raw[from / C % RB][j][from % C][ch];
+    }
+  }
+}
+"#;
+
+/// The Gated DeltaNet prefill kernel's source for `d`; it uses `gdn_recurrence`'s namespace.
+pub fn gdn_prefill_source(d: &crate::plan::GdnPrefillPlan) -> String {
+    fill(GDN_PREFILL, &[("C", d.block_tokens.to_string()), ("SW", d.state_warps.to_string()), ("PW", d.prep_warps.to_string()), ("IN", d.in_rows.to_string()),
+        ("SMEM", d.smem_bytes.to_string()), ("GATE", GDN_GATE.into())])
+}
+
+/// Its manifest entry.
+pub fn gdn_prefill_entry(d: &crate::plan::GdnPrefillPlan) -> KernelEntry {
+    KernelEntry { entry: GDN_PREFILL_KERNEL.into(), file: "model.cu".into(), grid: [d.ctas, 1, 1], block: (d.state_warps + d.prep_warps) * 32, dyn_smem: d.smem_bytes,
+        status: "generated", args: GDN_PREFILL_ARGS.to_vec() }
 }

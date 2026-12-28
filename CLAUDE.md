@@ -20,6 +20,25 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
   experiment for each unverified one, looks up newer sm_120/sm_121 work, and writes the findings back
   to the kernel's playbook.
 
+## Keeping local docs & capstone report current
+
+When a PR merges a kernel change, changes a headline decode/prefill number, or adds a new GB10
+hardware measurement, update the affected local documentation before closing the ticket (either in
+the same PR or an immediate doc follow-up):
+
+- **`README.md` ("Where it stands")** and **`docs/performance.md` (§1 headline tables & §5 merge status)**:
+  keep decode/prefill tables, byte budget, and merged vs. open status in sync with `main`.
+- **`docs/kernels.md`**: record new or changed per-kernel numbers with commit/PR and host provenance.
+- **`knowledge/gb10.md` and `knowledge/playbooks/*.md`**: record new hardware measurements or
+  kernel-class lessons with explicit provenance labels (`measured`, `published`, `code`, `unverified`).
+  Run `cargo test --test knowledge` after editing `knowledge/`.
+- **Capstone report & interactive visualizer (`~/Developer/Kernel-Engg/capstone/`):** when milestone
+  numbers change (e.g., E2E 16K prefill `SHA-1361`/`SHA-757`/`SHA-778`, MTP `SHA-775`, context
+  sweeps, or new hardware ceilings) or an open empirical tracker item changes, even with no new
+  number or kernel merge, follow `~/Developer/Kernel-Engg/capstone/AGENTS.md` to update
+  `scripts/generate_figures.py`, regenerate PDF/SVG figures, update the LaTeX sections and tracker,
+  and refresh `https://pages.swesty.net/kernels/qwen3.8-flash-next/`.
+
 ## Experiment inputs and GB10 runs (sparkforge-probes)
 
 - **Where they live:** a separate private repo, `sparkforge-probes`: Gitea
@@ -27,7 +46,7 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
   (mirror), cloned at `~/Developer/experiments/sparkforge-probes` on m5. Each ticket gets a
   `SHA-<n>-<slug>/` directory, and each experiment has a README naming the command, the host and
   the PR.
-- **Scripts:** `save-run.sh`, `spark-sync.sh` and `spark-reap.sh` are in that repo's `tools/`
+- **Scripts:** `save-run.sh`, `spark-sync.sh`, `spark-reap.sh` and `spark-gpu.sh` are in that repo's `tools/`
   directory, not in sparkforge: `tools/spark-reap.sh` alone does not exist here. Run them as
   `~/Developer/experiments/sparkforge-probes/tools/<name>` from inside a sparkforge checkout; the
   `tools/<name>` forms below mean that path.
@@ -42,6 +61,16 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
   commit, environment and a source hash for each side under `runs/`. If the hashes differ, the
   spark-5 build was not this tree. Cite the run directory in the PR, and add the headline numbers to
   `runs/progression.md` after the merge.
+- **Take a turn on spark-5's GPU:** sessions share it, and a benchmark that overlaps other GPU work can read
+  more than twice its real time. `save-run.sh` and `spark-sync.sh --build` queue by themselves. Start anything
+  else that uses the GPU or builds there through `tools/spark-gpu.sh`: `timing SHA-<n> -- <cmd>` for
+  benchmarks and profiles (alone), `shared SHA-<n> -- <cmd>` for correctness checks and builds, and
+  `here timing SHA-<n> -- <script>` for a series run from m5 or a vLLM lane stop (still ask before every
+  stop). `status` shows who holds the GPU and who waits. Don't write another idle check. The sparkforge-probes
+  README has the details.
+- **Cite a timing only from a run whose `env.txt` says `gpu_shared: no` and `cpu_shared: no`.** CPU work such as a build
+  slows the prefill GEMMs, and CPU programs that read a lot of memory slow every memory-bound kernel, decode included.
+  vLLM takes no turns, so a run can still be disturbed; rerun it if either line says `yes` or `unknown`.
 - **spark-5 directories:** each ticket builds and runs in its own `~/experiments/sparkforge-sha<n>`,
   created and refreshed only by `tools/spark-sync.sh <ticket>` from sparkforge-probes. The script
   mirrors the checkout (rsync `--delete`, so nothing hand-written survives there) and writes a

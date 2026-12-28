@@ -34,11 +34,13 @@ otherwise, and "run-to-run variation" is about 2%.
 | kernel | latest measurement | reference | built in | open work |
 |---|---|---|---|---|
 | BF16 GEMM (`mma.sync m16n8k16`, `cp.async`, `ldmatrix`) | 65.6–75.1 TFLOP/s at M = 2048 | cuBLAS 81.3–100.8 | PR #27 (SHA-751) | SHA-830: any K % 8 == 0 |
-| `attn_prefill` (FlashAttention-2 style) | 68.4–68.9 TFLOP/s at 2,048 tokens, 79.6–80.3 at 8,192 | a 192 × 64 tile reaches 85.3 at 8,192 | PR #28 (SHA-828) | SHA-757 (QSA sparse prefill reuses it) |
+| `attn_prefill` (FlashAttention-2 style) | 68.4–68.9 TFLOP/s at 2,048 tokens, 79.6–80.3 at 8,192 | a 192 × 64 tile reaches 85.3 at 8,192 | PR #28 (SHA-828) | none open |
 | Grouped NVFP4 W4A4 routed experts (`quant_fp4_rows`, `gemm_moe_gate_up_fp4`, `gemm_moe_down_fp4`), Flash Next | 17.29 ms a layer for 16,384 tokens (`gate_up` 135 TFLOP/s, 27% of peak; `down` 63, 13%), from 21.29 in the same session | vLLM b12x 36.8 ms for 14,568 tokens; weight floor 4.59 ms | SHA-759, SHA-1323 (two blocks per SM) | the 3.3–3.8× gap to the floor (every layer, 17.1–18.1 ms at 16K): `gate_up`'s loads and `down`'s prologue (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
-| MoE layer at prefill (router GEMM, top-k, device route table, shared expert on an exact BF16 copy, grouped routed experts), Flash Next | 1,099 ms per 16K prefill over 48 layers' real routes: routed 855, shared 185, router and top-k 52, route table 7 | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777; routed experts SHA-1323 | a Flash Next `prefill_chunk` to call it; the shared expert on SHA-776's MXFP8 GEMMs |
-| MXFP8 GEMM (`mma.sync m16n8k32` with hardware block scales, TMA loads) and `quant_mx8_rows`, Flash Next's six dense MXFP8 linears | at 16,384 tokens 163–179 TFLOP/s (65–72% of the 249 peak), `shared_down` 112 (45%, DRAM caps it at 59%); at 4,096 153–172 (61–69%) and 116 (47%) | FlashInfer 0.7.7 at 4,096: b12x 158 on the GDN input projection, cuDNN 127–176 on the rest | SHA-776 | a Flash Next `prefill_chunk` to call it; the MoE layer's shared expert still runs on its BF16 copy; cuDNN is 4–13% faster on three shapes at 4,096 |
-| GDN chunked prefill | not built | – | – | SHA-778 |
+| MoE layer at prefill (router GEMM, top-k, device route table, MXFP8 shared expert, grouped routed experts), Flash Next | 1,077 ms per 16K prefill over 48 layers' real routes: routed 866, shared 157, router and top-k 48, route table 6 (SHA-1349, median of 3; its base read 1,108 in the same session, shared 184) | vLLM b12x routed only: 1,766 ms real text (14,568 tokens), 1,366 ms random tokens (16K) | SHA-777; routed experts SHA-1323; shared expert SHA-1349 | `generate` on the chunk runner (SHA-1361); over half of the shared expert's time is outside its two GEMMs (`knowledge/playbooks/prefill-gemm.md`, "Open questions") |
+| MXFP8 GEMM (`mma.sync m16n8k32` with hardware block scales, TMA loads) and `quant_mx8_rows`, Flash Next's six dense MXFP8 linears | at 16,384 tokens 163–179 TFLOP/s (65–72% of the 249 peak), `shared_down` 112 (45%, DRAM caps it at 59%); at 4,096 153–172 (61–69%) and 116 (47%) | FlashInfer 0.7.7 at 4,096: b12x 158 on the GDN input projection, cuDNN 127–176 on the rest | SHA-776 | `generate` on the chunk runner (SHA-1361), which calls it for GDN, QSA and the shared expert; cuDNN is 4–13% faster on three shapes at 4,096 |
+| HyperConnection mixer at prefill (combine and norm factor, down, up), Flash Next | 16,384 tokens: 8.4–8.9 ms a mixer, 0.80–0.85 s over 96 | memory floor 5.80 ms a mixer, 0.56 s; vLLM 0.73–1.0 s | SHA-1360 | a one-pass down would save about 0.15 s but moves a BF16 rounding |
+| QSA at prefill (K/V and index prep, top-512 selection, gated attention), Flash Next | 16,384 tokens: 15.6 ms a layer, 0.187 s over 12 (prep 0.496, selection 2.15, attention 13.1) | attention's matrix work 5.5 ms a layer; vLLM's attention alone about 62 ms, 29.4 with the lab's fixes | SHA-757 | dependent instructions in the attention (`knowledge/playbooks/qsa-attention.md`, "Open questions") |
+| GDN at prefill (`gdn_prefill`: convolution, norms, gates, recurrence and gated norm), Flash Next | 16,384 tokens: 3.49–3.58 ms a layer, 126–129 ms over 36 | memory floor 2.85 ms a layer, 103 ms; vLLM's GDN core 308 ms over 36 | SHA-778 | a Flash Next `prefill_chunk` to call it |
 
 ### Loader, reference and harness
 
@@ -203,6 +205,13 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   the grouped Gemma RMSNorm of each 2560-wide stream and the merged 324-row down GEMV, split by stream with a
   deterministic last-CTA merge. Up: scaled SiLU (`x/4`), the up GEMV, sigmoid and the gated mean over the 4 streams, with
   the gate logits kept in registers.
+- `hc_down_pre_m<M>`, then `gemv_hc_down_inject_m<M>` or `gemv_hc_down_final_m<M>` (M = 2..8, only with `--verify-rows`) —
+  the HyperConnection down for the M tokens of a speculative verify pass, as two kernels. The first combines and
+  normalizes each token's 4 streams once, one CTA per token and stream. The second runs one CTA per output row, which
+  loads its weights once and takes their dot product with every token's normalized streams. Each token gets the M = 1
+  kernel's bits. Buffers the previous kernel writes are not declared `__restrict__`: `ptxas` 13.0.88 moved loads of such
+  a parameter above the PDL wait. Both launches together, inject, 12-bit weights: 31.5 µs at M = 5 and 36.7 µs at M = 8,
+  where the single kernel before took 52.6 and 77.0 (spark-5, CUDA 13.0.88, isolated plain launches, SHA-1336).
 - `gemv_gdn_in_proj` (conv1d epilogue) and `gdn_recurrence` — Flash Next's Gated DeltaNet decode as two kernels per layer,
   following the fork's decode path and its BF16 rounding points. The fused MXFP8 input projection runs its 10,240 q, k
   and v rows through the depthwise causal conv1d (kernel 4) and SiLU and shifts the BF16 conv state. The recurrence runs
@@ -264,29 +273,85 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   each GEMM block takes at most 50,176 B of shared memory and 128 registers a thread, so two share an SM.
   The MoE-layer call below runs them on a route table built on the device.
 
-- `gemm_moe_router`, `moe_prefill_topk`, `moe_route_count`, `moe_route_scan`, `moe_route_scatter`, `mx8_to_bf16`,
-  `gemm_moe_shared_gate_up`, `gemm_moe_shared_down`, `moe_prefill_shared_combine` — the rest of Flash Next's MoE layer
-  at prefill (SHA-777), around the grouped routed experts above. `moe_prefill::layer` is one checked call per layer:
+- `gemm_moe_router`, `moe_prefill_topk`, `moe_route_count`, `moe_route_scan`, `moe_route_scatter`,
+  `moe_prefill_shared_combine` — the rest of Flash Next's MoE layer at prefill (SHA-777; the shared expert on its own
+  MXFP8 weights since SHA-1349), around the grouped routed experts above. `moe_prefill::layer` is one checked call per layer:
   every buffer, the plan and the compiled source are checked before its first launch, then it runs
   1. `gemm_moe_router`, the BF16 prefill GEMM with f32 output, for the router logits `[T][512]`;
   2. `moe_prefill_topk`, one warp per token, ranking with the decode router's key (ties to the lower id, NaN above
      every number) and weighting as the decode router does;
   3. `moe_route_count`, `moe_route_scan` and `moe_route_scatter`, a counting sort in blocks of 32 tokens that writes
      the route table `RouteTable::build` would, bitwise;
-  4. the shared expert: `gemm_moe_shared_gate_up`, `silu_mul` (INTER 640) and `gemm_moe_shared_down` on an exact BF16
-     copy of the MXFP8 weights, then `moe_prefill_shared_combine`, which applies the shared gate's sigmoid and seeds the
-     accumulator with the shared output;
+  4. the shared expert on the MXFP8 buffers decode reads: `quant_mx8_rows` on x, `gemm_shared_gate_up`, `silu_mul`
+     (INTER 640), `quant_mx8_rows` on the activation and `gemm_shared_down`, then `moe_prefill_shared_combine`, which
+     applies the shared gate's sigmoid (from the BF16 x) and seeds the accumulator with the shared output;
   5. the grouped routed experts, whose `down` adds into that accumulator.
-  `mx8_to_bf16` makes the BF16 copy once at setup (`SharedBf16::build`, 471,859,200 B for 48 layers) and refuses a
-  scale byte outside 10..=246, where every E4M3 value times the scale is a normal BF16 value. The three GEMMs share
-  the dense GEMM template, now with an output type; dense sources and cache keys are unchanged. Not yet called by a
-  Flash Next prefill: `Runtime::prefill_chunk` runs dense models only.
+  Rounding both inputs of the shared GEMMs to E4M3 matches vLLM's prefill; decode keeps BF16 activations. Until SHA-1349
+  these GEMMs ran on a BF16 copy of the weights (471,859,200 B for 48 layers). The router GEMM shares the dense BF16
+  GEMM template, with an f32 output type.
+  `engine::chunk::ChunkRunner` calls it.
 
 - `quant_mx8_rows` and `gemm_<linear>` for MXFP8 linears (SHA-776) — dense prefill GEMMs for `gdn_in_proj`, `gdn_out_proj`,
   `qsa_in_proj`, `qsa_o_proj`, `shared_gate_up` and `shared_down`. The quantizer turns BF16 activation rows into E4M3
   with a power-of-two (UE8M0) scale per 32 values; the GEMM multiplies them by the checkpoint's own MXFP8 weights, the
   layout the decode GEMV reads, with the scales applied by `mma.sync`. One 128 × 128 × 64 tile for every shape, two blocks per SM.
-  `prefill::mx8_quantize` and `prefill::mx8_gemm` check every operand before launching. Not yet called by a Flash Next prefill.
+  `prefill::mx8_quantize` and `prefill::mx8_gemm` check every operand before launching.
+  `engine::chunk::ChunkRunner` calls them for GDN and QSA, and `moe_prefill::layer` for the shared expert.
+
+- `embed_prefill`, `ple_prefill_gather`, `gemm_ple_key_proj`, `gemm_ple_value_proj`, `ple_prefill_apply`,
+  `ple_prefill_commit` — Flash Next's token embedding and PLE stage over a prompt chunk (SHA-1364), with decode's BF16
+  rounding points. `ple_prefill_apply` gates, normalizes, convolves and adds in one kernel: a block walks every third
+  token of one stream, so the convolution's earlier taps stay in registers. It writes the chunk's last 9 normalized rows
+  to a scratch buffer, and `ple_prefill_commit` moves them into the history ring once the chunk has read it.
+  `input_prefill::InputPrefill` checks every buffer before launching. 16,384 tokens: embedding 1.90 ms, PLE stage 19.89 ms
+  (`knowledge/playbooks/ple.md`).
+  `engine::chunk::ChunkRunner` calls it.
+
+- `hc_prefill_combine`, `hc_prefill_down`, `hc_prefill_up`, `hc_prefill_unpack` — Flash Next's HyperConnection mixer over a
+  prompt chunk (SHA-1360), with decode's BF16 rounding points. `combine` adds the pending block output and writes one norm
+  factor per stream; `down` and `up` rebuild the normalized values from those, so the normalized streams are never written.
+  A `down` block owns 128 tokens of one stream, and the last of a tile's four blocks adds their partial sums in stream
+  order. With 12-bit down weights, `unpack` first rebuilds one mixer's BF16 weights in a buffer all mixers share.
+  `hc_prefill::HcPrefill` checks every buffer before launching. 16,384 tokens: 8.4–8.9 ms a mixer, 0.80–0.85 s over 96
+  (`knowledge/playbooks/hyperconnection.md`).
+  `engine::chunk::ChunkRunner` calls it.
+
+- `engine::chunk::ChunkRunner` — not a kernel: it runs a Flash Next prompt chunk through every stage in decode order
+  (SHA-1361), writing decode's own caches, recurrent states and histories, so decode continues from them. After the
+  prompt's last chunk the final mixer and the head run on its last row with decode's kernels; every other stage has a chunk
+  kernel. `generate` runs its prompt this way, in chunks of up to 16,384 tokens. Each chunk is captured as one CUDA graph at
+  its own token count and launched once, while the host reads the next chunk's PLE rows. `--token-by-token` runs the prompt
+  through the decode graph instead, as before; it is the reference for decode's own arithmetic. **Two stages do not compute decode's function**, because a chunk's GEMMs round activations as the checkpoint was
+  quantized and decode's GEMVs keep them in BF16: GDN's and QSA's projections (FP8 against BF16) and the routed experts (FP4
+  against BF16). `tests/prefill_chunk.rs` therefore compares the runner, on a small random model with the routed experts zeroed,
+  with decode's kernels run token by token on projection inputs that host code rounded to FP8. On spark-5 layer 0's state agrees
+  within 0.0005 of its rms, and the logits at the last token and after 7 more within 0.021. Against decode as it runs, the
+  logits differ by up to 0.22, and rounding decode's own inputs gives the same 0.22. The routed experts are compared with a
+  **W4A4 reference**: decode's own MoE kernels with the experts' inputs rounded to FP4 by host code. Given the rows that a chunk's
+  MoE stages read, the reference is 0.019 to 0.021 of the output's rms from what the chunk wrote, in every layer, and decode's
+  W4A16 is 0.10 to 0.11 from it. Whole prompts agree less, because a difference of under 1% in an expert layer's input can move FP4
+  codes or pick another expert at a near tie: with random experts in all four layers, the logits differ by 0.14 to 0.20 of what the
+  experts add, against 0.32 for W4A16, and with experts in one later layer by 0.12 to 0.15. `ChunkRunner::run_watched` hands a check each stage's buffers while they hold its values.
+
+- `qsa_prefill_prep`, `qsa_prefill_select`, `qsa_prefill_attention` — Flash Next's sparse attention over a prompt chunk
+  (SHA-757), between the MXFP8 GEMMs of its projections. `prep` appends K and V in FP8 and writes the index queries and the
+  compressed keys. `select` picks each token's best 512 groups and writes one list per 4 neighbouring tokens, each entry with a
+  bit per token that wants the group. `attention` reads that union once per K/V head and masks each token to its own groups. The
+  caches are bitwise what decode leaves. The tile layout follows SGLang's `sparse_gqa_prefill_sm120.cuh` (Apache-2.0).
+  `qsa_prefill::QsaPrefill` checks every buffer before launching. 16,384 tokens: 15.6 ms a layer, 0.187 s over 12
+  (`knowledge/playbooks/qsa-attention.md`). The attention scales the FP32 scores, not the query, as decode does (SHA-1407); the
+  time did not change. `engine::chunk::ChunkRunner` calls them.
+- `gdn_prefill` — Flash Next's Gated DeltaNet layer over a prompt chunk (SHA-778), from the raw rows of `gemm_gdn_in_proj` to the
+  input of `gemm_gdn_out_proj`: convolution, SiLU, norms, gates, recurrence and gated norm in one launch, one block per value
+  head. It solves 16 tokens at a time with TF32 tensor-core products and keeps the FP32 state in registers. Decode's BF16
+  rounding points are kept (q, k and v after SiLU, the core output `o`, the output `y`). H0 (the state before a block) and the
+  block's updates, inverse and output matrix round to TF32 on their way into those products, so results match decode's within
+  rounding, not bit for bit. A chunk split at a multiple of 16 tokens gives the same bits as the whole one.
+  Three extremes that `gdn_recurrence` handles are not supported: a state above about 2^120 over the largest scaled key or query
+  value, updates that shrink a head's state more than 32 times within 16 tokens, and a query so nearly orthogonal to a head's
+  state that every output cancels to less than about 2^-11 of its terms. `gdn_prefill::GdnPrefill` checks every
+  buffer before launching. 16,384 tokens: 3.49 to 3.58 ms a layer, 126 to 129 ms over 36 (`knowledge/playbooks/gdn-recurrence.md`).
+  `engine::chunk::ChunkRunner` calls it.
 
 Not built yet: W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
 

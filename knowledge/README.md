@@ -37,9 +37,10 @@ disagrees with `src/target.rs`.
 | [playbooks/gemv-m2-5.md](playbooks/gemv-m2-5.md) | GEMVs for 2 to 5 rows (MTP verify) |
 | [playbooks/prefill-gemm.md](playbooks/prefill-gemm.md) | NVFP4 W4A4 and MXFP8 prefill GEMMs (M of 1,024 and up), with FlashInfer 0.7.7's measured bars |
 | [playbooks/moe-grouped-gemv.md](playbooks/moe-grouped-gemv.md) | Router and grouped routed-expert GEMVs, the fused MoE layer |
-| [playbooks/gdn-recurrence.md](playbooks/gdn-recurrence.md) | Gated DeltaNet decode, and what MTP rollback needs |
+| [playbooks/gdn-recurrence.md](playbooks/gdn-recurrence.md) | Gated DeltaNet at decode and over a prompt chunk, and what MTP rollback needs |
 | [playbooks/qsa-attention.md](playbooks/qsa-attention.md) | QSA indexer and sparse attention, dense decode attention, decode by context |
 | [playbooks/hyperconnection.md](playbooks/hyperconnection.md) | The HyperConnection mixer GEMVs |
+| [playbooks/ple.md](playbooks/ple.md) | Token embedding and the PLE n-gram stage, at one token and over a prompt chunk |
 | [playbooks/sampler.md](playbooks/sampler.md) | Greedy and temperature sampling, and what MTP verify needs from it |
 
 Each playbook has the same sections: the limit, current best on GB10 (isolated and in the decode graph), what the
@@ -139,7 +140,8 @@ which measurements it rests on.
   Carryover is an assumption the order cannot remove. If a run's time depends on which build ran just before it,
   the second run of every pair carries the same shift, and identical builds can pass every time. Each timed window
   follows a token-by-token 4096-token prefill of the same build lasting over two minutes (`src/main.rs` times only
-  the decode replays after it), which should wash out short-lived state such as clocks and temperature, but not
+  the decode replays after it; since SHA-1361 that prefill needs `--token-by-token`, because `generate` runs
+  prompts in chunks by default), which should wash out short-lived state such as clocks and temperature, but not
   state a build sets up when it allocates. For a headline claim, or a change that alters allocations, repeat the
   series with each measured run right after its own build's smoke run (`POINTS="smoke 4096"` in the A/B wrapper,
   about 62 minutes for six pairs instead of 45); if the mean d collapses toward zero, make that the default. `judge`
@@ -151,6 +153,14 @@ which measurements it rests on.
   speeds the decode step is decided by the step time; an isolated target such as a `verify --bench` bandwidth is a
   separate question. Per-kernel and window times from a trace explain a step result but do not decide it, because
   under overlap a kernel's gain can stay hidden or be credited to a neighbour.
+
+  **Two kernels with identical output bits can be compared inside one run.** Capture four decode graphs over the same memory,
+  two with the base kernel (A1, A2) and two with the change (B1, B2). In each block of four tokens, replay each graph once, in a
+  random order, and time each replay with CUDA events. A block's difference is mean(A1, A2) minus mean(B1, B2); A1 minus A2
+  and B1 minus B2 are the same-kernel controls that show the noise. On SHA-974 one four-minute run (703 blocks) gave the step
+  difference to about ±0.018 ms (95%), where separate runs scatter by about 0.085 ms (one standard deviation)
+  (measured: probes:SHA-974-gdn-in-proj-shape/README.md, `step/interleave.patch`, `step/judge.py`). It cannot see an effect
+  that needs many steps in a row of one kernel, and it does not apply when the outputs differ.
 
 - **Comparing two builds of one prefill kernel** (SHA-1353). The pairs above compare whole runs. For a single MXFP8 prefill
   GEMM use `compare.py` in probes:SHA-1353-prefill-bench-noise, and don't compare two `verify --bench` readings:

@@ -1,6 +1,8 @@
 //! Grouped NVFP4 W4A4 prefill of the routed experts (OpenSpec change `add-nvfp4-prefill-gemm`):
 //! the plan (kernel-planning), the host numerics and route table (kernel-codegen), and the checked
 //! launch's refusals.
+mod common;
+
 use serde_json::{json, Value};
 use sparkforge::config::ModelSpec;
 use sparkforge::plan::{self, MoePrefillPlan};
@@ -680,8 +682,8 @@ fn a_short_long_or_out_of_range_route_file_names_the_file_and_first_bad_token() 
     let e = format!("{:#}", parse_routes(&good, 7).unwrap_err());
     assert!(e.contains("token 3, slot 1: expert id 7 is not in 0..7"), "{e}");
     // The file name is in the error.
-    let dir = std::env::temp_dir().join(format!("sha759-routes-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    // A fresh private directory this test alone created and removes (SHA-1334).
+    let dir = common::dir("sha759-routes");
     let path = dir.join("l00.bin");
     std::fs::write(&path, &good[..good.len() - 4]).unwrap();
     let e = format!("{:#}", read_routes(&path, 8).unwrap_err());

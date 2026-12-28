@@ -185,3 +185,96 @@ pub fn step(s: &Shape, p: &Params, state: &mut [f64], input: &[u16], eps: f64) -
     }
     Ok(Step { o, y })
 }
+
+/// Whether FP32 rounding could move `conv_step`'s output across a BF16 tie: it lies within 2e-6 (17
+/// FP32 half steps) of the sum of its terms' magnitudes from one.
+fn near_tie(c: [u16; 3], w: [u16; 4], p: u16) -> bool {
+    let terms = [bf2f(c[0]) * bf2f(w[0]), bf2f(c[1]) * bf2f(w[1]), bf2f(c[2]) * bf2f(w[2]), bf2f(p) * bf2f(w[3])];
+    let out = conv_step(c, w, p).0.abs();
+    let below = f2bf(out) - u16::from(bf16_round(out) > out);
+    let tie = (bf2f(below) + bf2f(below + 1)) / 2.0;
+    (out - tie).abs() < 2e-6 * terms.iter().map(|t| t.abs()).sum::<f64>()
+}
+
+/// A prompt chunk's operands as `gdn_prefill` takes them: the raw projections before the convolution
+/// and both decode states.
+#[derive(Clone)]
+pub struct Chunk {
+    pub shape: Shape,
+    pub params: Params,
+    /// BF16 `[qkv][4]`, oldest tap first.
+    pub filter: Vec<u16>,
+    /// BF16 `[qkv][3]`, oldest first.
+    pub conv: Vec<u16>,
+    pub state: Vec<f32>,
+    /// BF16 `[tokens][in_rows]`.
+    pub rows: Vec<u16>,
+}
+
+impl Chunk {
+    pub fn tokens(&self) -> usize { self.rows.len() / self.shape.in_rows() }
+
+    /// Moves each projection whose convolved value lies too near a BF16 tie for FP32 to decide by one
+    /// BF16 step at a time until it does not. There an FP32 kernel and the f64 reference may round q, k or v
+    /// differently, both correctly, and one such step in one element of k has moved a nearly cancelled
+    /// output by 9% (SHA-778 at 16,384 tokens).
+    pub fn avoid_ties(&mut self) {
+        let (qkv, width) = (self.shape.qkv(), self.shape.in_rows());
+        let part = qkv.div_ceil(std::thread::available_parallelism().map_or(4, |t| t.get())).max(1);
+        let (filter, conv, rows) = (&self.filter, &self.conv, &self.rows);
+        let moved: Vec<(usize, u16)> = std::thread::scope(|sc| {
+            let parts: Vec<_> = (0..qkv).step_by(part).map(|first| sc.spawn(move || {
+                let last = (first + part).min(qkv);
+                let mut history: Vec<[u16; 3]> = (first..last).map(|c| [conv[3 * c], conv[3 * c + 1], conv[3 * c + 2]]).collect();
+                let mut moved = vec![];
+                for (t, row) in rows.chunks_exact(width).enumerate() {
+                    for (c, h) in (first..last).zip(&mut history) {
+                        let w = [0, 1, 2, 3].map(|d| filter[4 * c + d]);
+                        let mut p = row[c];
+                        while near_tie(*h, w, p) { p += 1; }
+                        if p != row[c] { moved.push((t * width + c, p)); }
+                        *h = [h[1], h[2], p];
+                    }
+                }
+                moved
+            })).collect();
+            parts.into_iter().flat_map(|h| h.join().expect("a tie search panicked")).collect()
+        });
+        moved.into_iter().for_each(|(i, p)| self.rows[i] = p);
+    }
+
+    /// The convolution state after the chunk: each channel's last three projections.
+    pub fn conv_after(&self) -> Vec<u16> {
+        let (rows, n) = (self.shape.in_rows(), self.tokens());
+        let at = |ch: usize, i: usize| if i < 3 { self.conv[3 * ch + i] } else { self.rows[(i - 3) * rows + ch] };
+        (0..self.shape.qkv()).flat_map(|ch| (n..n + 3).map(move |i| at(ch, i))).collect()
+    }
+
+    /// Value head `hv` token by token in f64, as decode runs it ([`conv_step`], [`step`]): its
+    /// unrounded outputs `[tokens][DV]` and its state `[DV][DK]` after the chunk.
+    pub fn head(&self, hv: usize, eps: f64) -> Result<(Vec<f64>, Vec<f64>)> {
+        let s = &self.shape;
+        ensure!(hv < s.value_heads && self.state.len() == s.state_len() && self.filter.len() == 4 * s.qkv() && self.conv.len() == 3 * s.qkv(),
+            "Gated DeltaNet chunk operands do not match the shape");
+        let (dk, dv, h) = (s.key_head_dim, s.value_head_dim, hv / (s.value_heads / s.key_heads));
+        let one = Shape { key_heads: 1, value_heads: 1, ..*s };
+        let params = Params { a_log: vec![self.params.a_log[hv]], dt_bias: vec![self.params.dt_bias[hv]], norm: self.params.norm.clone() };
+        let channels: Vec<usize> = (h * dk..(h + 1) * dk).chain(s.qk() + h * dk..s.qk() + (h + 1) * dk).chain(2 * s.qk() + hv * dv..2 * s.qk() + (hv + 1) * dv).collect();
+        let mut conv: Vec<[u16; 3]> = channels.iter().map(|&c| [self.conv[3 * c], self.conv[3 * c + 1], self.conv[3 * c + 2]]).collect();
+        let mut state: Vec<f64> = self.state[hv * dv * dk..(hv + 1) * dv * dk].iter().map(|&v| f64::from(v)).collect();
+        let mut y = Vec::with_capacity(self.tokens() * dv);
+        for row in self.rows.chunks_exact(s.in_rows()) {
+            let mut input = Vec::with_capacity(one.in_rows());
+            for (&c, st) in channels.iter().zip(&mut conv) {
+                let w = &self.filter[4 * c..4 * c + 4];
+                let (o, next) = conv_step(*st, [w[0], w[1], w[2], w[3]], row[c]);
+                *st = next;
+                input.push(f2bf(o));
+            }
+            input.extend_from_slice(&row[s.qkv() + hv * dv..][..dv]);
+            input.extend([row[s.qkv() + s.vd() + hv], row[s.qkv() + s.vd() + s.value_heads + hv]]);
+            y.extend(step(&one, &params, &mut state, &input, eps)?.y);
+        }
+        Ok((y, state))
+    }
+}

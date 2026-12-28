@@ -40,6 +40,8 @@ fn flash_next_binds_a_draft_and_the_catch_up() {
         let draft = bind(&program, &g, 1);
         assert_eq!(entries(&draft, MtpPart::Input, 1), ["mtp_input_norm", "gemv_mtp_fc_embedding", "gemv_mtp_fc_hidden_m4", "mtp_input_add"]);
         assert_eq!(entries(&draft, MtpPart::MixAttention, 1), ["gemv_mtp_hc_down_inject", "gemv_mtp_hc_up"]);
+        assert_eq!(entries(&bind(&program, &g, 5), MtpPart::MixAttention, 5), ["hc_down_pre_m5", "gemv_mtp_hc_down_inject_m5", "gemv_mtp_hc_up_m5"],
+            "a width down is the shared pre-pass, then its rows");
         assert_eq!(entries(&draft, MtpPart::Qsa, 1), ["gemv_mtp_qsa_in_proj", "qsa_index_prep", "qsa_index_select",
             "qsa_qk_norm_rope_kv_append", "qsa_sparse_attention", "gemv_mtp_qsa_o_proj"]);
         assert_eq!(entries(&draft, MtpPart::Moe, 1), ["moe_router", "mtp_moe_mixed_gate_up", "mtp_moe_mixed_down"]);
@@ -57,7 +59,7 @@ fn flash_next_binds_a_draft_and_the_catch_up() {
             .chain(["qsa_qk_norm_rope_kv_append"; 5]).chain(["qsa_sparse_attention"; 5]);
         assert_eq!(qsa, ["gemv_mtp_qsa_in_proj_m5"].into_iter().chain(per_row).chain(["gemv_mtp_qsa_o_proj_m5"]).collect::<Vec<_>>());
         assert_eq!(entries(&up, MtpPart::Moe, 5), ["moe_router_m5", "mtp_moe_mixed_gate_up_m5", "mtp_moe_mixed_down_m5"]);
-        assert_eq!(entries(&up, MtpPart::MixFinal, 5), ["gemv_mtp_hc_down_final_m5", "gemv_mtp_hc_up_m5"]);
+        assert_eq!(entries(&up, MtpPart::MixFinal, 5), ["hc_down_pre_m5", "gemv_mtp_hc_down_final_m5", "gemv_mtp_hc_up_m5"]);
         assert!(entries(&up, MtpPart::Head, 5).is_empty(), "the catch-up's row j is selected on the device before the head");
         let norm = &up.launches[0];
         assert_eq!((norm.grid, norm.kernel.grid), ([2, 5, 1], [2, 1, 1]), "one grid row per MTP row");
@@ -125,7 +127,7 @@ fn flash_next_binds_the_mtp_prefill_at_8_rows() {
     assert_eq!(entries(&pre, MtpPart::Qsa, 8),
         ["gemv_mtp_qsa_in_proj_m8"].into_iter().chain(per_row).chain(["gemv_mtp_qsa_o_proj_m8"]).collect::<Vec<_>>());
     assert_eq!(entries(&pre, MtpPart::Moe, 8), ["moe_router_m8", "mtp_moe_mixed_gate_up_m8", "mtp_moe_mixed_down_m8"]);
-    assert_eq!(entries(&pre, MtpPart::MixFinal, 8), ["gemv_mtp_hc_down_final_m8", "gemv_mtp_hc_up_m8"]);
+    assert_eq!(entries(&pre, MtpPart::MixFinal, 8), ["hc_down_pre_m8", "gemv_mtp_hc_down_final_m8", "gemv_mtp_hc_up_m8"]);
     assert!(entries(&pre, MtpPart::Head, 8).is_empty());
     let mut bound = program.bind(&g).unwrap();
     for part in [program.bind_mtp_load(&g).unwrap(), bind(&program, &g, 1), bind(&program, &g, 5), pre] {

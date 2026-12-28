@@ -44,14 +44,19 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 /// plan and its generated kernels the source, by `add-moe-prefill-layer` (SHA-777), whose
 /// MoE-layer prefill plan and kernels join them the same way, by SHA-1323, which changes the
 /// grouped prefill GEMMs, by `add-mxfp8-prefill-gemm` (SHA-776), whose MXFP8 GEMM tiles and
-/// kernels join both, and by `add-mtp-speculative-decoding` (SHA-775), whose QSA indexer ring takes
-/// a slot count of its own (`RING`, R in plain decode) and sums a group by position: the source
-/// only, the same sum in the same order, and the plan unchanged.
+/// kernels join both, by `add-input-prefill` (SHA-1364), whose token embedding and PLE prefill
+/// plan and kernels join both, by `add-hc-prefill` (SHA-1360), whose mixer prefill plan and
+/// kernels join both, by `add-gdn-prefill` (SHA-778), whose Gated DeltaNet prefill plan and
+/// kernel join both, by SHA-1407, which changes the source of `qsa_prefill_attention`, and by
+/// `run-shared-expert-mxfp8` (SHA-1349), which puts the MXFP8 GEMMs in the MoE-layer prefill plan and
+/// takes that layer's BF16 shared-expert kernels out of the source, and by `add-mtp-speculative-decoding` (SHA-775), whose QSA
+/// indexer ring takes a slot count of its own (`RING`, R in plain decode) and sums a group by position: the source only, the
+/// same sum in the same order, and the plan unchanged.
 #[test]
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "460b3cb6d7ad8f58", "2186f1e9a65f45c0"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "d3feb9a491999655", "29e43cd1a8cb5371"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
@@ -261,8 +266,11 @@ fn a_packed_head_gets_the_12_bit_gemv_and_no_bf16_gemv() {
     assert!(src12.contains("constexpr int N = 248320, K = 2560, WARPS = 8, RPW = 4;\n// A row is STEPS steps"));
     // It waits for its predecessor like the kernel it replaces, so the graph keeps its PDL edge.
     assert_eq!(g12.pdl, g16.pdl);
-    // Every manifest entry but the packed linears' is the same.
-    let others = |g: &codegen::Generated| serde_json::to_value(g.kernels.iter().filter(|k| !PACKED.iter().any(|p| k.entry == format!("gemv_{p}"))).collect::<Vec<_>>()).unwrap();
+    // Every manifest entry but the packed linears' is the same; the mixers at prefill add the kernel
+    // that unpacks their down weights.
+    let unpacks = |g: &codegen::Generated| g.kernels.iter().any(|k| k.entry == codegen::HC_PREFILL_UNPACK_KERNEL);
+    assert!(unpacks(&g12) && !unpacks(&g16));
+    let others = |g: &codegen::Generated| serde_json::to_value(g.kernels.iter().filter(|k| k.entry != codegen::HC_PREFILL_UNPACK_KERNEL && !PACKED.iter().any(|p| k.entry == format!("gemv_{p}"))).collect::<Vec<_>>()).unwrap();
     assert_eq!(others(&g12), others(&g16));
     codegen::require_generated_for(&bf12, &g12).unwrap();
     assert!(codegen::require_generated_for(&bf16, &g12).is_err(), "a packed manifest is not the BF16 plan's");

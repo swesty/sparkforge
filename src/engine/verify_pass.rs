@@ -216,12 +216,17 @@ impl DecodeProgram<'_> {
                 Stage::MixAttention { .. } | Stage::MixMoe { .. } | Stage::MixFinal => {
                     let final_mix = stage == Stage::MixFinal;
                     let down = if final_mix { "gemv_hc_down_final" } else { "gemv_hc_down_inject" };
-                    let rest = [
+                    // A width down is two launches (SHA-1336): `hc_down_pre_m<M>` combines and
+                    // normalizes each row once, then the down's kernel takes only the dot products.
+                    b.add(stage, &crate::codegen::hc_down_pre_entry(rows), &[
                         ("state", whole(state)),
                         ("block_output", whole(block)),
                         ("injection", whole(injection)),
                         ("norm_weight", weight("hc_norm.weight")),
                         ("state_out", wide(stage, "wide")),
+                        ("normalized", wide(stage, "normalized")),
+                    ])?;
+                    let rest = [
                         ("normalized", wide(stage, "normalized")),
                         ("y", wide(stage, "down")),
                     ];

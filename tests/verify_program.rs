@@ -51,7 +51,7 @@ fn flash_next_binds_the_verify_pass_row_by_row() {
         assert_eq!(entries(&bound, Stage::Ple { layer: 1 }), [&["ple_ngram_gather"; 5][..], &["gemv_ple_key_proj_m5", "gemv_ple_value_proj_m5"],
             &["ple_conv_norm_apply", "ple_history_save"].repeat(5)].concat());
         assert_eq!(entries(&bound, Stage::Moe { layer: 0 }), ["moe_router_m5", "moe_mixed_gate_up_m5", "moe_mixed_down_m5"]);
-        assert_eq!(entries(&bound, Stage::MixFinal), ["gemv_hc_down_final_m5", "gemv_hc_up_m5"]);
+        assert_eq!(entries(&bound, Stage::MixFinal), ["hc_down_pre_m5", "gemv_hc_down_final_m5", "gemv_hc_up_m5"]);
         assert_eq!(entries(&bound, Stage::Head), ["gemv_lm_head_m5", "argmax_rows"]);
         let argmax = bound.launches.last().unwrap();
         assert_eq!(argmax.grid, [5, 1, 1]);

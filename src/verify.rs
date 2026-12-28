@@ -22,8 +22,12 @@ pub const GDN_BUDGET_US: f64 = 35.0;
 pub use crate::reference::{bf2f, f2bf};
 use crate::reference::Rng;
 
+mod gdn_prefill;
+mod hc_prefill;
+mod input_prefill;
 mod moe_layer_prefill;
 mod moe_prefill;
+mod qsa_prefill;
 mod accept;
 mod mtp_input;
 mod draft_selection;
@@ -4300,12 +4304,20 @@ impl Ctx<'_> {
         let eps = self.p.model.rms_eps;
         let ys = crate::codegen::hc_down_stride(self.p) as usize;
         let null = 0u64;
+        // `hc_down_pre_m<M>`'s row, by width: both downs launch it, each on its own inputs, so its row
+        // is reported after both, with the failures and the worst error of either.
+        let mut pre_rows = std::collections::BTreeMap::<u32, HcPreRow>::new();
         // The target's widths, then the MTP layer's mixers' (`gemv_mtp_hc_*_m<M>`).
         for wp in self.p.decode_gemv_widths().cloned().collect::<Vec<_>>() {
             let Some(hc) = wp.hc.clone() else { continue };
             let base = format!("gemv_{}", wp.linear);
             let entry = format!("{base}_m{}", wp.rows);
             let (Some((k1, f1)), Some((k, f))) = (kernel(self.g, self.e, &base), kernel(self.g, self.e, &entry)) else { continue };
+            // A width down is two launches: the kernel that combines and normalizes, then the rows.
+            let pre = if hc.kind == "down" {
+                let name = crate::codegen::hc_down_pre_entry(wp.rows);
+                Some(kernel(self.g, self.e, &name).with_context(|| format!("{entry} needs {name}, which was not generated"))?)
+            } else { None };
             let (sn, h, l, inj) = (hc.streams as usize, hc.hidden as usize, hc.lowrank as usize, hc.inject as usize);
             let (r, n, m) = (sn * h, wp.n as usize, wp.rows as usize);
             let mut rng = crate::fp4::Rng(self.rng.next_u64() | 1);
@@ -4339,7 +4351,10 @@ impl Ctx<'_> {
             // Each token's worst error against f64, over both combine modes and every output.
             let mut tok_err = vec![0f64; m];
             let mut bad: Vec<String> = vec![];
-            if hc.kind == "down" {
+            // The same for the two outputs `hc_down_pre_m<M>` writes.
+            let (mut pre_err, mut pre_bad) = (0f64, Vec::<String>::new());
+            if let Some((kp, fp)) = pre {
+                use cudarc::driver::DevicePtr;
                 // The packed rows for a 12-bit linear: the M = 1 reference is then the 12-bit M = 1 kernel.
                 let weights = match &packed {
                     Some(p) => DownWeights::bf12(&s, &p.pd, p.pi.as_ref(), &p.pd.table, &p.pd.escapes)?,
@@ -4365,17 +4380,73 @@ impl Ctx<'_> {
                     }
                     Ok([s.memcpy_dtov(&y)?, s.memcpy_dtov(&so)?, s.memcpy_dtov(&no)?])
                 };
+                // `pairs` width launch pairs on `toks`, each into its own zeroed outputs: plain, or
+                // PDL-chained in one graph as the decode graph runs them, with the outputs zeroed again
+                // before the replay that is read. A kernel that reads its input before its wait then
+                // reads zeros the kernel before it has yet to overwrite.
+                let launch_width = |toks: &[Operands], combine: bool, pairs: usize, chained: bool| -> Result<Vec<[Vec<u16>; 3]>> {
+                    let st = s.memcpy_stod(&toks.iter().flat_map(|o| o.state.clone()).collect::<Vec<u16>>())?;
+                    let blk = s.memcpy_stod(&toks.iter().flat_map(|o| o.block.clone()).collect::<Vec<u16>>())?;
+                    let ij = s.memcpy_stod(&strided(&|o: &Operands| o.injection.clone(), toks, ys))?;
+                    let zeroed = |len: usize| -> Result<Vec<CudaSlice<u16>>> { (0..pairs).map(|_| Ok(s.alloc_zeros::<u16>(len)?)).collect() };
+                    let (so, no, y) = (zeroed(m * r)?, zeroed(m * r)?, zeroed(m * ys)?);
+                    let first = |i: usize, b: cudarc::driver::LaunchArgs<'_>| -> Result<()> {
+                        // Shortened to this call, so the builder can take the slices made here.
+                        let mut b: cudarc::driver::LaunchArgs<'_> = b;
+                        b.arg(&st);
+                        if combine { b.arg(&blk); } else { b.arg(&null); }
+                        // SAFETY: each pair writes only its own outputs, and nothing reads them until the stream drains.
+                        unsafe { b.arg(&ij).arg(&dnw).arg(&so[i]).arg(&no[i]).launch(cfg(kp.grid, kp.block, kp.dyn_smem))? };
+                        Ok(())
+                    };
+                    let second = |i: usize, b: cudarc::driver::LaunchArgs<'_>| -> Result<()> {
+                        let mut b: cudarc::driver::LaunchArgs<'_> = b;
+                        weights.push(&mut b, &null);
+                        unsafe { b.arg(&no[i]).arg(&y[i]).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                        Ok(())
+                    };
+                    if chained {
+                        time_us_pdl_reset(self.e, pairs as u32, |i, ch| { first(i as usize, ch.launch(fp)?)?; second(i as usize, ch.launch(f)?) }, || {
+                            for b in so.iter().chain(&no).chain(&y) {
+                                // SAFETY: the untimed replay has finished, so nothing else uses the buffer.
+                                unsafe { cudarc::driver::result::memset_d8_sync(b.device_ptr(&s).0, 0, b.len() * 2)? };
+                            }
+                            Ok(s.synchronize()?)
+                        })?;
+                    } else {
+                        for i in 0..pairs {
+                            first(i, s.launch_builder(fp))?;
+                            second(i, s.launch_builder(f))?;
+                        }
+                    }
+                    (0..pairs).map(|i| Ok([s.memcpy_dtov(&y[i])?, s.memcpy_dtov(&so[i])?, s.memcpy_dtov(&no[i])?])).collect()
+                };
+                // The tokens of one width result that differ from their M = 1 results: in what the first
+                // kernel writes, and in any of the three outputs.
+                let differ = |got: &[Vec<u16>; 3], one: &[[Vec<u16>; 3]], want: &[usize]| -> [Vec<usize>; 2] {
+                    let first = |t: usize| (1..3).any(|o| got[o][t * r..(t + 1) * r] != one[want[t]][o][..]);
+                    [(0..m).filter(|&t| first(t)).collect(), (0..m).filter(|&t| first(t) || got[0][t * ys..t * ys + n] != one[want[t]][0][..]).collect()]
+                };
+                let chain = self.waits(&kp.entry) && self.waits(&k.entry);
                 for combine in [true, false] {
                     let one: Vec<[Vec<u16>; 3]> = tokens.iter().map(|o| launch(f1, k1, std::slice::from_ref(o), n, combine)).collect::<Result<_>>()?;
                     let same = vec![tokens[0].clone(); m];
                     for (label, toks, want) in [("distinct", &tokens, (0..m).collect::<Vec<_>>()), ("equal", &same, vec![0; m])] {
-                        let got = launch(f, k, toks, ys, combine)?;
-                        let rows: Vec<usize> = (0..m).filter(|&t| {
-                            let w = &one[want[t]];
-                            got[0][t * ys..t * ys + n] != w[0][..] || got[1][t * r..(t + 1) * r] != w[1][..] || got[2][t * r..(t + 1) * r] != w[2][..]
-                        }).collect();
-                        if !rows.is_empty() {
-                            bad.push(format!("TOKENS {rows:?} DIFFER FROM M = 1 ({label} tokens, combine {combine})"));
+                        let got = launch_width(toks, combine, 1, false)?.remove(0);
+                        for (rows, bad) in differ(&got, &one, &want).into_iter().zip([&mut pre_bad, &mut bad]) {
+                            if !rows.is_empty() {
+                                bad.push(format!("TOKENS {rows:?} DIFFER FROM M = 1 ({label} tokens, combine {combine})"));
+                            }
+                        }
+                        if chain {
+                            let pairs: Vec<[Vec<usize>; 2]> = launch_width(toks, combine, HC_CHAINED_PAIRS, true)?.iter().map(|got| differ(got, &one, &want)).collect();
+                            for (o, bad) in [&mut pre_bad, &mut bad].into_iter().enumerate() {
+                                let off = pairs.iter().filter(|p| !p[o].is_empty()).count();
+                                let rows: Vec<usize> = (0..m).filter(|t| pairs.iter().any(|p| p[o].contains(t))).collect();
+                                if off > 0 {
+                                    bad.push(format!("TOKENS {rows:?} DIFFER FROM M = 1 PDL-CHAINED (in {off} of {HC_CHAINED_PAIRS} pairs, {label} tokens, combine {combine})"));
+                                }
+                            }
                         }
                         if label == "distinct" {
                             for (t, o) in tokens.iter().enumerate() {
@@ -4385,6 +4456,9 @@ impl Ctx<'_> {
                                           max_err(&to_f32(&got[1][t * r..(t + 1) * r]), &d.state_out),
                                           max_err(&to_f32(&got[2][t * r..(t + 1) * r]), &d.normalized)] {
                                     tok_err[t] = tok_err[t].max(e);
+                                }
+                                for (o, want) in [(1, &d.state_out), (2, &d.normalized)] {
+                                    pre_err = pre_err.max(max_err(&to_f32(&got[o][t * r..(t + 1) * r]), want));
                                 }
                             }
                         }
@@ -4424,10 +4498,10 @@ impl Ctx<'_> {
             }
             let (err, off) = crate::estimate::rows_off_reference(&tok_err, TOL);
             bad.extend(crate::estimate::rows_off_note("TOKENS", &off, m));
-            // A down row's registers and CTAs per SM as NVRTC compiled it (no plan comparison: the
-            // HyperConnection plan assumes no residency).
-            let occupancy = if hc.kind == "down" {
-                format!(" ({})", crate::estimate::width_occupancy(f.num_regs()?, f.occupancy_max_active_blocks_per_multiprocessor(k.block, k.dyn_smem as usize, None)?, None))
+            // A down row's registers and CTAs per SM as NVRTC compiled its row kernel (no plan
+            // comparison: the HyperConnection plan assumes no residency), and the launch before it.
+            let occupancy = if let Some((kp, _)) = pre {
+                format!(" ({}), behind {}", crate::estimate::width_occupancy(f.num_regs()?, f.occupancy_max_active_blocks_per_multiprocessor(k.block, k.dyn_smem as usize, None)?, None), kp.entry)
             } else { String::new() };
             let mut case = format!("M {m}, {} {n} x {}, {sn} streams, token stride {ys}{occupancy}, ", hc.kind, wp.k);
             if let Some(p) = &packed {
@@ -4436,13 +4510,18 @@ impl Ctx<'_> {
             }
             case += &if bad.is_empty() {
                 format!("every token has the {}M = 1 bits (distinct tokens and all tokens equal{})", if packed.is_some() { "12-bit " } else { "" },
-                    if hc.kind == "down" { ", with and without combine" } else { "" })
+                    match pre {
+                        Some((kp, _)) if self.waits(&kp.entry) && self.waits(&k.entry) => ", with and without combine, plain and PDL-chained",
+                        Some(_) => ", with and without combine",
+                        None => "",
+                    })
             } else { bad.join("; ") };
             let bytes = if packed.is_some() { crate::bf12::decode_bytes(n, r) as usize } else { n * wp.k as usize * 2 };
             let us = if self.o.bench {
                 // As `hc_time`: zero weights over rotated copies, activations fixed; packed rows as
-                // `hc_mixer` times the 12-bit M = 1 kernel: zeroed rows and tables, no escape codes.
-                let t = if packed.is_some() {
+                // `hc_mixer` times the 12-bit M = 1 kernel: zeroed rows and tables, no escape codes. A
+                // down's time is of both its kernels, back to back.
+                let t = if let (Some(_), Some((kp, fp))) = (&packed, pre) {
                     use crate::bf12::{escape_slots, rows_bytes, table_bytes};
                     let copies = self.hc_copies(MixerDims { sn, h, l, n }.down_bytes(true));
                     let (rd, ri) = (rows_bytes(l, r) as usize, (rows_bytes(n - l, r) as usize).max(16));
@@ -4459,13 +4538,14 @@ impl Ctx<'_> {
                         let c = i as usize % copies;
                         let (pa, pb) = (pd.slice(c * rd..(c + 1) * rd), pi.slice(c * ri..(c + 1) * ri));
                         let (ta, tb) = (td.slice(c * tld..(c + 1) * tld), ti.slice(c * tli..(c + 1) * tli));
+                        unsafe { s.launch_builder(fp).arg(&st).arg(&blk).arg(&ij).arg(&nw).arg(&mut so).arg(&mut no).launch(cfg(kp.grid, kp.block, kp.dyn_smem))? };
                         let mut b = s.launch_builder(f);
                         b.arg(&pa).arg(&ta).arg(&ed);
                         if n > l { b.arg(&pb).arg(&tb).arg(&ei); } else { b.arg(&null).arg(&null).arg(&null); }
-                        unsafe { b.arg(&st).arg(&blk).arg(&ij).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y).launch(cfg(k.grid, k.block, k.dyn_smem))? };
+                        unsafe { b.arg(&no).arg(&mut y).launch(cfg(k.grid, k.block, k.dyn_smem))? };
                         Ok(())
                     })?
-                } else if hc.kind == "down" {
+                } else if let Some((kp, fp)) = pre {
                     let wb = n * r;
                     let copies = self.hc_copies(wb * 2);
                     let w = s.alloc_zeros::<u16>(copies * wb)?;
@@ -4477,8 +4557,8 @@ impl Ctx<'_> {
                         let wd = w.slice(c * wb..c * wb + l * r);
                         let wi = if n > l { w.slice(c * wb + l * r..(c + 1) * wb) } else { w.slice(c * wb..c * wb + 8) };
                         unsafe {
-                            s.launch_builder(f).arg(&wd).arg(&wi).arg(&st).arg(&blk).arg(&ij).arg(&nw).arg(&mut so).arg(&mut no).arg(&mut y)
-                                .launch(cfg(k.grid, k.block, k.dyn_smem))?
+                            s.launch_builder(fp).arg(&st).arg(&blk).arg(&ij).arg(&nw).arg(&mut so).arg(&mut no).launch(cfg(kp.grid, kp.block, kp.dyn_smem))?;
+                            s.launch_builder(f).arg(&wd).arg(&wi).arg(&no).arg(&mut y).launch(cfg(k.grid, k.block, k.dyn_smem))?
                         };
                         Ok(())
                     })?
@@ -4502,11 +4582,58 @@ impl Ctx<'_> {
                 };
                 Some(t)
             } else { None };
-            self.push(&entry, case, if bad.is_empty() { err } else { f64::INFINITY }, us, bytes as f64);
+            if let Some((kp, fp)) = pre {
+                if !pre_rows.contains_key(&wp.rows) {
+                    // Its time alone. The down's row has the pair's, which is what a step pays.
+                    let us = if self.o.bench {
+                        let (st, blk, ij, nw) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * h)?, s.alloc_zeros::<u16>(m * ys)?, s.alloc_zeros::<f32>(r)?);
+                        let (mut so, mut no) = (s.alloc_zeros::<u16>(m * r)?, s.alloc_zeros::<u16>(m * r)?);
+                        Some(time_us_rotated(&s, self.ev()?, 30, |_| {
+                            unsafe { s.launch_builder(fp).arg(&st).arg(&blk).arg(&ij).arg(&nw).arg(&mut so).arg(&mut no).launch(cfg(kp.grid, kp.block, kp.dyn_smem))? };
+                            Ok(())
+                        })?)
+                    } else { None };
+                    let chained = if self.waits(&kp.entry) && self.waits(&k.entry) { ", plain and PDL-chained" } else { "" };
+                    // State, block output and norm weights read; they stay in L2.
+                    pre_rows.insert(wp.rows, HcPreRow { entry: kp.entry.clone(), shape: format!("{sn} x {h}"), chained, downs: vec![], err: 0.0, bad: vec![],
+                        us, bytes: (m * (r + h) * 2 + r * 4) as f64 });
+                }
+                if let Some(row) = pre_rows.get_mut(&wp.rows) {
+                    row.downs.push(base.clone());
+                    row.err = row.err.max(pre_err);
+                    row.bad.extend(pre_bad.iter().map(|b| format!("behind {base}: {b}")));
+                }
+            }
+            // The down's row launches both kernels, so it depends on both.
+            let mut covers = vec![entry.as_str()];
+            covers.extend(pre.map(|(kp, _)| kp.entry.as_str()));
+            self.push_covering(&entry, &covers, case, if bad.is_empty() { err } else { f64::INFINITY }, us, bytes as f64);
+        }
+        for (m, row) in pre_rows {
+            let case = format!("M {m}, combine and norm of {} for {}, {}", row.shape, row.downs.join(" and "), if row.bad.is_empty() {
+                format!("every token has the M = 1 down's state and normalized streams (distinct tokens and all tokens equal, with and without combine{})", row.chained)
+            } else { row.bad.join("; ") });
+            self.push(&row.entry, case, if row.bad.is_empty() { row.err } else { f64::INFINITY }, row.us, row.bytes);
         }
         Ok(())
     }
 }
+
+/// What `hc_widths` reports for one `hc_down_pre_m<M>`, gathered over the downs that launch it.
+struct HcPreRow {
+    entry: String,
+    shape: String,
+    chained: &'static str,
+    downs: Vec<String>,
+    err: f64,
+    bad: Vec<String>,
+    us: Option<f64>,
+    bytes: f64,
+}
+
+/// PDL-chained launch pairs the width-M HyperConnection down's check reads. A read before the wait
+/// depends on timing, so one pair could pass by luck.
+const HC_CHAINED_PAIRS: usize = 8;
 
 /// One router launch's logits, ids, weights, groups and counter after it.
 type RouterOut = (Vec<f32>, Vec<i32>, Vec<f32>, Vec<i32>, u32);
@@ -5401,6 +5528,10 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.mx8_gemms().context("mxfp8 prefill gemm")?;
     c.moe_prefill().context("grouped nvfp4 prefill")?;
     c.moe_layer_prefill().context("moe prefill layer")?;
+    c.input_prefill().context("embedding and PLE prefill")?;
+    c.hc_prefill().context("HyperConnection mixer prefill")?;
+    c.qsa_prefill().context("QSA prefill")?;
+    c.gdn_prefill().context("Gated DeltaNet prefill")?;
     c.decode_step().context("decode step")?;
     c.prefill_attention().context("prefill attention")?;
     c.prefill_step().context("prefill step")?;

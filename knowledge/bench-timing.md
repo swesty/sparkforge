@@ -32,13 +32,17 @@ failed).
 |---|---|---|---|
 | Copies that setup wrote are still in L2 | short rotated rows | the old timer read low by 10.7% on `gemv_shared_gate_up`, 8.8% on `gemv_shared_down`, 9.5% and 8.5% on `gemv_router` (Qwen3-30B-A3B, Inkling), 10.1% on Qwen3-30B-A3B's `gemv_expert_down`, 2.6% on `gemv_ple_value_proj` (measured, stage 5) | fixed |
 | The first timed launches read the copies the warm-ups just read | `gdn_recurrence` | reads low by 7–8% (measured, stages 1 and 3). No real effect on other rows | fixed |
-| Launches are slower at the start of a row that follows an idle gap, probably because the GPU clock has dropped (unverified: the clock was not recorded) | rows of about 1 ms and longer, and the router top-k and route-table rows | reads high: 1.6–2.3% on `gemv_lm_head`, up to 4.6% on grouped prefill stages, 10–20% on the route table (measured, stages 1 and 5) | open; SHA-1321 will record the clock |
-| Prefill GEMMs run slower for a few ms in every 20 ms | MXFP8 GEMMs; not checked on other rows | launches that meet the window read 15–19% high on average, and up to twice the usual time (measured, SHA-1353, next section) | the row prints its spread; the source is open |
+| Launches are slower at the start of a row that follows an idle gap, cause unknown. On the one row checked it is not a lower SM clock: after 0.7 s idle the Llama `gemv_lm_head` reads 1.8% slow while the SMs count a clock 0.3% higher (measured: probes:SHA-1321-run-clock/README.md, 4 series each way) | rows of about 1 ms and longer, and the router top-k and route-table rows | reads high: 1.6–2.3% on `gemv_lm_head`, up to 4.6% on grouped prefill stages, 10–20% on the route table (measured, stages 1 and 5) | open |
+| Prefill GEMMs run slower for a few ms in every 20 ms | MXFP8 GEMMs. Not two decode rows: `gemv_qsa_in_proj` and `gemv_lm_head` | launches that meet the window read 15–19% high on average, and up to twice the usual time; 0 to 7% of a GEMM's time over all launches (measured, next section) | the row prints its spread; the source is open and nothing tested removes it at full clock |
 | A single series sometimes reads high | any short row, now and then | up to 20% on one run's mean (measured, stage 5). Possible example: `gemv_hc_down_inject_m7` read 77.0 and 80.8 µs in two of four runs of one binary and 68.5 and 68.7 µs in the other two, while its twin `gemv_hc_down_final_m7` held 68.4–69.4 µs (measured, probes:SHA-1322-hc-down-width/README.md, 2026-12-27); those runs do not show whether the bench or the kernel's own run time varied. Cause unknown | open |
 
 A larger rotation or one untimed rotation did not fix the first error (measured, stages 3 and 4).
 
-## The 20 ms slow window (SHA-1353)
+## The 20 ms slow window (SHA-1353, SHA-1358)
+
+**Outcome: the source is not identified. It acts on the GPU's side, on copies into shared memory, and nothing tested turns it
+off without costing more than it saves.** The two decode kernels measured, `gemv_qsa_in_proj` and `gemv_lm_head`, lose no more than
+noise; other decode kernels were not measured.
 
 Measured on spark-5, 2026-12-27, driver 580.178.04 (probes:SHA-1353-prefill-bench-noise):
 
@@ -49,12 +53,76 @@ Measured on spark-5, 2026-12-27, driver 580.178.04 (probes:SHA-1353-prefill-benc
 - **It is not the resident vLLM lane.** The block trace shows the same period and ran with the lane stopped.
 - **It is not the SM clock, the L2 eviction, or an idle gap.** The clock read just after each launch is flat across the
   period, and launches are slow about as often queued behind the eviction, behind another launch with no eviction, or after
-  a 1 ms or 10 ms gap (`launches-new-1.txt`). A 10 ms gap adds its own cost, up to about 13% on the shortest kernel.
-- **It looks like memory.** Inside the window arithmetic alone loses about 0.3% and plain DRAM reads about 4%, against 15 to
-  19% for the GEMMs (`fold-2.txt`). Why the GEMMs lose so much more than plain reads is not known.
+  a 1 ms or 10 ms gap (`launches-new-1.txt`). The clock the SMs count across a whole launch is flat too: on zeros, launches in the
+  window take 10–16% longer at a clock within 0.3% (measured: probes:SHA-1405-cpu-load/README.md). So it is not the clock drop that
+  CPU work causes ([gb10.md](gb10.md)). A 10 ms gap adds its own cost, up to about 13% on the shortest kernel.
 
-What on the machine runs every 20 ms is not identified. Decision experiment: look for the same period in a CPU-only memory
-read with the GPU idle. If it is there, the cause sits in the shared memory system and not in the GPU.
+What it costs and where it acts (measured on spark-5, 2026-12-27, same driver, probes:SHA-1358-20ms-slowdown):
+
+| kernel | time lost at 4,096 rows | at 16,384 rows |
+|---|---|---|
+| `gemm_gdn_in_proj` | 4.5–5.3% | at least 1.3–2.0% |
+| `gemm_gdn_out_proj` | 5.9–7.0% | 3.6–5.0% |
+| `gemm_qsa_in_proj` | 5.1–5.9% | at least 1.9–2.5% |
+| `gemm_qsa_o_proj` | 6.4–7.4% | 4.6–5.1% |
+| `gemm_shared_gate_up` | 2.9–3.6% | 5.9–6.8% |
+| `gemm_shared_down` | 0.1–1.1% (noise) | 3.4–4.5% |
+| `gemv_qsa_in_proj`, `gemv_lm_head` (decode, one row) | −0.2 to +0.6% (noise) | |
+
+Time lost is the mean launch over the whole period against launches in its fastest three tenths, in three undisturbed runs
+on random operands. The same sum at other periods reaches 0.4 to 1.7% (`out/loss-summary.txt`). The two "at least" rows run for
+7 to 8 ms, so even their fastest launches may touch the window.
+
+- **CPU reads do not slow.** With the GPU idle, CPU-only DRAM reads show no 20 ms period; a 1% slowdown would have shown. Beside
+  the GEMMs, CPU reads get faster while the GEMMs are slow. So DRAM does not stall for everyone (`out/cpu-summary.txt`,
+  `out/both-summary.txt`).
+- **It hits the copies from L2 and DRAM into shared memory.** `gemm_gdn_out_proj` with its copies removed nearly loses the pattern
+  (swing 1.2% against 10.5%); with its multiplies removed it keeps about half (`out/ablate-summary.txt`). In the window L2
+  latency rises 12% and DRAM latency 9% (`out/monitor-summary.txt`).
+- **It depends on the data.** The same kernel and traffic swings about 9% on random operands and 4% on zeros, at 51 W and 40 W
+  (`out/power-summary.txt`).
+- **No clock we can read drops**: the GPC, SYS and SM clocks hold, and the driver's power-capping counter does not move
+  (`out/counters-summary.txt`). An L2 or interconnect clock is not among the readable metrics.
+- **Kernels that run without a break barely show it**: nothing above noise in tensor cores, FMA or DRAM reads, and 1–2% at most in
+  L2 reads.
+
+Suspects tested by changing one thing and putting it back (`gemm_gdn_out_proj`, random operands, `out/pause-summary.txt`):
+
+| condition | swing at 20 ms | usual launch |
+|---|---|---|
+| as is, four runs between the others | 9.5–10.4% | 777–784 µs |
+| `dcgm-exporter` paused | 10.8% | 780 µs |
+| `gdm` (desktop login) stopped | 10.9% | 777 µs |
+| GPU clock locked at 1,500 MHz | 3.2% (0.6% on zeros, noise) | 1,135 µs |
+
+So it is not `dcgm-exporter` or the desktop, which also drives no display. It is not a Linux interrupt either: no interrupt line has
+a 50-a-second part in step with it (`out/irq-gemm-2.txt`). Locking the clock is no fix: the launch takes 46% longer.
+
+**The lock does not help by spacing the copies out.** A locked clock also makes the copies less frequent, so waits were added to each
+step of `gemm_gdn_out_proj` at full clock until its usual launch took the locked launch's 1,135 µs. The output bytes stay the same
+(measured, two undisturbed runs, conditions in random order, `out/waits-summary.txt`):
+
+| condition, full clock except the last row | usual launch | swing, random operands | power | swing, zeros |
+|---|---|---|---|---|
+| as is | 803 µs | 8.6–10.2% | 65–66 W | 3.9–4.4% |
+| waits, threads spinning | 1,135–1,146 µs | 9.2–9.4% | 68–70 W | 4.4–4.7% |
+| waits filled with the kernel's own multiplies | 1,137–1,141 µs | 9.0–9.8% | 69–70 W | 4.5–4.6% |
+| waits, threads asleep | 1,137–1,139 µs | 8.7–9.1% | 66–67 W | 3.1–3.5% |
+| waits with no copy in flight, so a late copy cannot hide behind one | 1,135–1,138 µs | 11.2–11.3% | 66–68 W | 3.5–4.1% |
+| clock locked at 1,500 MHz (the earlier test) | 1,135 µs | 3.2% | 26 W | 0.6% (noise) |
+
+So what shrinks the swing is the lower clock itself, or the lower voltage and power that come with it (inference: they are what still
+differs between the last row and the others). The likeliest source is the GPU's own power or clock control (unverified). Two limits:
+
+- The waits did not lower the power, so this test does not separate clock from power.
+- They slow the average pace of the copies, not each copy, which still moves at full-clock speed.
+
+Decision experiment for clock against power (not run; the lock needs root on spark-5): lock the clock at several steps between 1,500 and
+2,400 MHz, and at each run random operands and zeros, with power recorded. Compare runs of about equal power at different clocks. If they
+swing alike, power is what matters; if the swing follows the clock at equal power, the clock or its voltage is.
+
+To compare two builds, interleave their launches and vary the gaps so neither locks to the period, as
+probes:SHA-1353-prefill-bench-noise/compare.cu does.
 
 ## Each rotated row: old error and new time
 

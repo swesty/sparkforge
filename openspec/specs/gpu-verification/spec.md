@@ -951,6 +951,10 @@ bytes, beside the 12-bit M = 1 kernel's GB/s from the same session.
 - **WHEN** a token's f64 logits are 0.75 and 1 with bounds of 0.25 - 2^-55 and 0, and the device selects expert 0
 - **THEN** the selection fails as unreachable, though 0.75 + (0.25 - 2^-55) rounds to 1 in f64; with a bound of exactly 0.25 it passes
 
+#### Scenario: An expert whose bound holds no f32 value
+- **WHEN** a token's f64 logits are 0, 1 and -4 - 2^-22 with bounds of 2, 0.25 and 0, and the device selects expert 0 where the f64 routing selects expert 1
+- **THEN** the check fails naming expert 2, because no f32 logit lies within its bound, though expert 2 is far from the cutoff
+
 ### Requirement: The device route table is checked bitwise against the host table
 
 `verify --moe-routes` SHALL build the device route table for each present layer's replayed routes at 4,096 and 16,384 tokens, and for the router's own ids. It SHALL compare every field bitwise with the host table built from the same ids and weights. A mismatch fails the row, naming the layer, the field and the first differing index.
@@ -959,17 +963,9 @@ bytes, beside the 12-bit M = 1 kernel's GB/s from the same session.
 - **WHEN** `verify --moe-routes <probes>/SHA-759-moe-prefill-routes/routes` runs for Flash Next
 - **THEN** 96 replayed-route tables and the router-produced table equal the host tables
 
-### Requirement: The BF16 shared copy is checked bitwise
-
-`verify` SHALL copy synthetic MXFP8 matrices that hold every finite E4M3 code under scale bytes 10, 127 and 246, and compare the copy bitwise with a host dequantization. It SHALL also check that scale bytes 9 and 247 are refused.
-
-#### Scenario: Every code at the range edges
-- **WHEN** the copy kernel runs on the synthetic matrices
-- **THEN** every BF16 value equals the host's, and bytes 9 and 247 each fail the setup with the byte named
-
 ### Requirement: The MoE prefill layer is checked against a staged f64 reference
 
-`verify --moe-routes` SHALL run a whole layer call in ordered mode on a 4,096-token chunk (the plan's chunk if smaller) and compare its output with an f64 reference. The reference takes the device's ids and routing weights, the BF16 shared copy and the routed experts, and SHALL agree below 1/64. The atomic mode SHALL agree with the ordered one within its bound, column by column.
+`verify --moe-routes` SHALL run a whole layer call in ordered mode on a 4,096-token chunk (the plan's chunk if smaller) and compare its output with an f64 reference. The reference takes the device's ids and routing weights, its quantized shared activations, the shared expert's MXFP8 weights and the routed experts, and SHALL agree below 1/64. The atomic mode SHALL agree with the ordered one within its bound, column by column.
 
 #### Scenario: A plan of another chunk size
 - **WHEN** the verified plan is not 16,384 tokens
@@ -1020,8 +1016,9 @@ With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: ro
 
 #### Scenario: The comparison is staged on the prefill's rounding
 - **WHEN** a token is compared
-- **THEN** decode's `gate_up` takes x rounded to NVFP4 at the layer's gate/up `input_scale` (the shared slot and gate take x), and each routed slot's stored intermediate row is within 3 steps of decode's activation, a step being the row block's E4M3 scale times the expert's `down` `input_scale`, and each block's scale is one the prefill's quantizer could pick near decode's block and could pair with the block's largest code, so a block of scale byte 0 holds only zero codes
-- **AND** decode's `down` takes those stored rows, dequantized, and each token's largest difference between the prefill's ordered-mode output and decode's, over the largest magnitude of decode's output for that token, is held below 1/64 (zero or NaN as above)
+- **THEN** decode's `gate_up` takes x rounded to NVFP4 at the layer's gate/up `input_scale` (the shared slot takes x rounded to MXFP8, and the shared gate takes x), and each routed slot's stored intermediate row is within 3 steps of decode's activation, a step being the row block's E4M3 scale times the expert's `down` `input_scale`, and each block's scale is one the prefill's quantizer could pick near decode's block and could pair with the block's largest code, so a block of scale byte 0 holds only zero codes
+- **AND** the prefill's BF16 shared activation differs from decode's by less than 1/64 of decode's largest value for that token, and the stored quantized one equals the host quantizer's of it, byte for byte
+- **AND** decode's `down` takes the stored routed rows and the stored shared activation, dequantized, and each token's largest difference between the prefill's ordered-mode output and decode's, over the largest magnitude of decode's output for that token, is held below 1/64 (zero or NaN as above)
 - **AND** the prefill's atomic-mode output is held to the atomic bound against its ordered output
 - **AND** the difference from plain W4A16 decode (about 0.1 on Flash Next) and the count of intermediate values rounded differently are printed for information
 
@@ -1179,7 +1176,7 @@ SHALL use the M = 1 kernel's escape-free time, and with no escape-free time that
 
 ### Requirement: The MoE prefill bench times the routes the table check read
 
-The bench SHALL time the routes the table check read, from that one read, and SHALL NOT read the route files again. Only a route file that does not exist SHALL count as an absent layer; a path that is not a regular file, or any other failure to look one up, SHALL fail the check, naming the file. A bench that times no layer SHALL fail rather than print sums.
+The bench SHALL time the routes the table check read, never reading the files again. A route path whose lookup finds anything but a regular file SHALL fail before any open. A regular file SHALL be opened without blocking, one at a time, and read only if the handle is a regular file with the looked-up device and inode. Only a path that does not exist SHALL be an absent layer; any other failure SHALL fail naming the file. A bench that times no layer SHALL fail rather than print sums.
 
 #### Scenario: Route files replaced after the table check
 - **WHEN** a route file is replaced with other valid routes after the replayed tables are checked
@@ -1190,5 +1187,354 @@ The bench SHALL time the routes the table check read, from that one read, and SH
 - **THEN** the check fails naming that file, instead of running on the readable layer alone
 
 #### Scenario: Route path that is not a regular file
-- **WHEN** one layer's route path is a named pipe or a directory, while another layer's file is readable
-- **THEN** the check fails naming that path
+- **WHEN** one layer's route path, followed through any symlink, is a named pipe, a device or a directory, while another layer's file is readable
+- **THEN** the check fails naming that path as not a regular file, without opening it
+
+#### Scenario: Route path replaced after its lookup
+- **WHEN** a route path found to be a regular file is replaced, before it is opened, by a named pipe with no writer or by a regular file with a different device or inode
+- **THEN** the open returns without blocking and the check fails naming the path, reading nothing from the replacement
+
+#### Scenario: Low descriptor limit
+- **WHEN** all 48 layers' route files are present and the process has only a few file descriptors free
+- **THEN** the read succeeds, holding one route file open at a time
+
+### Requirement: Input prefill kernels are checked against f64
+
+`verify` SHALL check each input prefill kernel at 1, 8, 9, 10, 100 and the planned number of tokens, from position 0 and from a later position with a full ring, and the PLE with and without a pending block output. The embedded rows SHALL match bitwise, the projections on sampled rows and columns, and every other output in full, against the f64 reference within `verify`'s tolerance.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** `verify --prefill-tokens 16384` runs for Flash Next on a GB10
+- **THEN** all six kernels pass at every length
+
+#### Scenario: A tap read from the wrong token
+- **WHEN** the apply kernel reads a run's earlier taps as zero instead of recomputing them
+- **THEN** its row fails
+
+### Requirement: Input prefill checks catch writes past the chunk
+
+Every output buffer SHALL hold a poison value before a check and extend past the chunk's last token. After it, a changed value anywhere past the chunk, or in a scratch slot for new ring rows that the chunk does not fill, SHALL fail its kernel's row.
+
+#### Scenario: One extra token written
+- **WHEN** the gather writes one row more than the chunk has tokens
+- **THEN** its row fails
+
+#### Scenario: Write beyond the next row
+- **WHEN** the gather of an 8-token chunk also writes row 9 and leaves row 8 alone
+- **THEN** its row fails
+
+### Requirement: A split prompt chunk equals the whole chunk
+
+`verify` SHALL run one prompt as one chunk and as two, and require the same output, ring and token history bitwise. Both parts SHALL hold at least one token, so a one-token chunk is not split. It SHALL also run the decode kernels token by token over 100 tokens, or the planned tokens if fewer, and require the chunk to agree within tolerance.
+
+#### Scenario: Split inside the ring's reach
+- **WHEN** 100 tokens are split after 5
+- **THEN** the second chunk's output and the final ring equal the whole chunk's
+
+#### Scenario: Plan of one token
+- **WHEN** `verify` runs for a plan of one prefill token
+- **THEN** no split is made, and the chunk is compared with the decode kernels
+
+#### Scenario: Commit ignores a short chunk
+- **WHEN** the commit kernel copies all 9 rows for a chunk of 5 tokens
+- **THEN** the ring's row fails
+
+### Requirement: Input prefill kernels are timed alone and as a stage
+
+With `--bench`, `verify` SHALL time each input prefill kernel and the whole PLE stage at the planned tokens, each launch or stage on an idle stream after an L2 eviction, and report the median, the spread and the GEMMs' TFLOP/s.
+
+#### Scenario: Flash Next at 16,384 tokens
+- **WHEN** `verify --bench --prefill-tokens 16384` runs for Flash Next
+- **THEN** it prints a time for each of the six kernels and for the PLE stage's five launches together
+
+### Requirement: Mixer prefill kernels are checked against f64
+
+`verify` SHALL check each mixer prefill kernel at 1, 100, 127, 128, 129 and the planned number of tokens, for a first mixer (no pending block output), a combining mixer and a final mixer (no injection matrix), each kernel from the device's output of the kernel before it. The combined state and the factors SHALL be checked in full. The two products SHALL be checked on sampled tokens in full and on sampled columns for every token.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** `verify --prefill-tokens 16384` runs for Flash Next on a GB10
+- **THEN** every mixer prefill kernel passes at every length
+
+#### Scenario: One stream's partial sum dropped
+- **WHEN** the down kernel adds three of the four streams' partial sums
+- **THEN** its row fails
+
+#### Scenario: 12-bit down weights
+- **WHEN** the plan stores the down weights in 12 bits
+- **THEN** the unpacked weights are compared bitwise with the originals, and the mixer checks read the unpacked weights
+
+### Requirement: Mixer prefill checks catch writes past the chunk
+
+Every output and scratch buffer SHALL hold a poison value before a check and extend past what the call may use. After each call, including the first part of a split chunk, a changed value outside the call's own rows SHALL fail its kernel's row.
+
+#### Scenario: Padded rows written
+- **WHEN** a kernel also writes the rows that pad a 100-token chunk to a whole tile
+- **THEN** its row fails
+
+### Requirement: A split mixer chunk equals the whole chunk
+
+`verify` SHALL run one chunk whole and in two parts, and require the same state, activated rows, injection and output bitwise. Both parts SHALL hold at least one token. It SHALL also run the decode kernels token by token over 100 tokens, or the planned tokens if fewer, and require the chunk to agree within tolerance.
+
+#### Scenario: Split inside a tile
+- **WHEN** 100 tokens are split after 37
+- **THEN** the two parts' outputs equal the whole chunk's
+
+#### Scenario: Plan of two tokens
+- **WHEN** `verify` runs for a plan of two prefill tokens
+- **THEN** the chunk is split after the first token
+
+### Requirement: Mixer prefill kernels are timed alone and as a mixer
+
+With `--bench`, `verify` SHALL time each mixer prefill kernel and the whole mixer at the planned tokens, each on an idle stream after an L2 eviction, and report the median, the spread, the products' TFLOP/s and the time of all the model's per-layer mixers together.
+
+#### Scenario: Flash Next at 16,384 tokens
+- **WHEN** `verify --bench --prefill-tokens 16384` runs for Flash Next
+- **THEN** it prints a time for each kernel, for one mixer and for 96 mixers
+
+### Requirement: QSA prefill kernels are checked against f64
+
+`verify` SHALL check each QSA prefill kernel at 1, 3, 4, 5, 100 and the planned number of tokens, from position 0 and from a position inside a group with more groups before it than a token selects (or as late as the model's positions leave room for the chunk), each kernel from the device's output of the kernel before it.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** `verify --prefill-tokens 16384` runs for Flash Next on a GB10
+- **THEN** every QSA prefill kernel passes at every length
+
+#### Scenario: Chunk as long as the model's positions
+- **WHEN** the planned tokens equal the model's positions
+- **THEN** the checks run from position 0 and none is refused for passing the positions
+
+#### Scenario: Future token read
+- **WHEN** the attention lets a token read the position after its own
+- **THEN** its row fails
+
+### Requirement: QSA prefill checks cover every cache value and sampled tokens
+
+The caches, index queries and rotary table SHALL be checked for every token. The selection and the attention SHALL be checked on sampled tokens that include whole blocks at both ends. A selected group MAY differ from the f64 choice only when its score is within f32 rounding of the last kept score.
+
+#### Scenario: Near tie
+- **WHEN** two groups' scores at the last place differ by less than f32 rounding and the device keeps the other one
+- **THEN** the row passes and reports the token as a near tie
+
+### Requirement: QSA prefill selection is checked on exact ties
+
+`verify` SHALL also run the selection on small integer keys and queries, whose scores collide exactly, with one NaN key, from position 0 and at the last positions the caches hold, and SHALL accept only the reference's groups.
+
+#### Scenario: Tie resolved one id off
+- **WHEN** the selection drops the last group kept at a tied score
+- **THEN** the exact-tie row fails
+
+### Requirement: QSA prefill attention is checked with NaN values
+
+`verify` SHALL put NaN bytes in V at positions that only some of a block's tokens selected and at the last token's own position, and SHALL require NaN exactly in the outputs that read them and the unchanged run's bits everywhere else. The output buffer SHALL be filled again before that run, and an output that still holds the fill SHALL fail.
+
+#### Scenario: NaN reaches a neighbour
+- **WHEN** the attention lets a NaN reach a token of the block that did not select its position
+- **THEN** its row fails
+
+#### Scenario: Output left unwritten
+- **WHEN** the attention's second pass writes only the outputs that turned NaN
+- **THEN** its row fails
+
+### Requirement: QSA prefill checks catch writes past the chunk
+
+Every cache, scratch and output buffer, the raw key ring included, SHALL hold NaN bytes before a check, except the cache contents before the chunk, and SHALL extend past what the call may use. A changed value outside the call's own SHALL fail its kernel's row.
+
+#### Scenario: Raw key ring not written
+- **WHEN** the prep leaves the ring as it was
+- **THEN** its row fails
+
+#### Scenario: Write past the raw key ring
+- **WHEN** the prep writes a slot after the ring's last
+- **THEN** its row fails
+
+### Requirement: A split QSA chunk equals the whole chunk
+
+`verify` SHALL run one chunk twice and in two parts and require bitwise equal caches. The output SHALL be bitwise equal too, except that after a cut inside a block of 4 tokens it SHALL agree within tolerance. `verify` SHALL also run the decode kernels token by token over 100 tokens, or the planned tokens if fewer, and require bitwise equal caches and an output within tolerance.
+
+#### Scenario: Split inside a group
+- **WHEN** 100 tokens are split after the first, the sixth and the 99th
+- **THEN** the caches equal the whole chunk's bitwise
+
+### Requirement: QSA prefill kernels are timed alone and as a stage
+
+With `--bench`, `verify` SHALL time each QSA prefill kernel and the whole stage at the planned tokens from position 0, each on an idle stream after an L2 eviction, and report the median, the spread, the groups read per token and the time of all the model's QSA layers together.
+
+#### Scenario: Flash Next at 16,384 tokens
+- **WHEN** `verify --bench --prefill-tokens 16384` runs for Flash Next
+- **THEN** it prints a time for each kernel, for one layer and for 12 layers
+
+### Requirement: The GDN prefill kernel is checked against f64
+
+`verify` SHALL run `gdn_prefill` for 1, 2, 3, 15, 16, 17 and 100 tokens on every value head, and for the planned length on at
+least 8 heads (every head if it is 100 tokens or fewer), against the f64 reference. An output's error SHALL be taken over its head's largest output at that token, and
+a state's over its head's largest state value; each SHALL be below 1/64. The
+convolution state SHALL match bitwise. A missing kernel SHALL fail `verify`.
+
+#### Scenario: Flash Next chunk
+- **WHEN** `verify --prefill-tokens 16384` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
+- **THEN** the `gdn_prefill` row passes and reports the largest output and state error and the length each occurred at
+
+#### Scenario: Decorrelated keys under fast decay
+- **WHEN** every length runs on q, k and v from the SiLU of a normal distribution with decays near 0.17, as well as on decode's uniform operands
+- **THEN** both pass, each with its own row
+
+#### Scenario: Values the kernel does not write
+- **WHEN** the kernel skips an output row, a state element or a convolution channel, or writes the row after the chunk
+- **THEN** the check fails, because every output starts as a NaN pattern that no arithmetic produces
+
+#### Scenario: A short planned length
+- **WHEN** `verify --prefill-tokens 100` or `--prefill-tokens 16` runs
+- **THEN** the row reports the lengths that ran, each on every head
+
+#### Scenario: A missing chunk kernel
+- **WHEN** the plan holds a `gdn_prefill` plan but the kernel is not generated and loaded
+- **THEN** `verify` fails with an error naming `gdn_prefill`
+
+### Requirement: A long GDN prefill chunk is checked on every head
+
+A planned length above 100 tokens SHALL also run split before its last block of 16, and every head's outputs, state and
+convolution state SHALL be the whole chunk's, bit for bit.
+
+#### Scenario: A state element skipped in long chunks only
+- **WHEN** the kernel leaves one head's state unwritten in chunks of more than 100 tokens, on a head that f64 does not check
+- **THEN** the row fails, although every state value is finite
+
+### Requirement: The GDN prefill kernel's average error is checked
+
+From 1,024 planned tokens on, the root mean square error of each head compared at the planned length SHALL be below 2.2e-3 of
+its outputs and 4.5e-4 of its state.
+
+#### Scenario: BF16 where the kernel keeps TF32
+- **WHEN** the kernel rounds D, the inverse or M to BF16, or leaves `o` unrounded
+- **THEN** the root mean square row fails, although the largest error stays below 1/64
+
+### Requirement: Random GDN prefill operands stay off rounding ties
+
+The random operands SHALL keep every convolved value away from a BF16 tie, where FP32 and f64 may round to different
+neighbours and both be right.
+
+#### Scenario: A projection on a tie
+- **WHEN** a random projection convolves to a value half way between two BF16 values
+- **THEN** the projection is moved by one BF16 step before the kernel or the reference reads it
+
+### Requirement: The GDN prefill kernel is checked against decode and against itself
+
+`verify` SHALL compare a 100-token chunk with 100 token-by-token launches of the decode kernels on the same raw projections,
+outputs and state within 1/32 (each side may be 1/64 from f64) and the convolution state bitwise. It SHALL compare the chunk
+split at 48 tokens with the whole one bitwise, and split at 37 tokens within 1/32. It SHALL fail if any part writes past its own last row.
+
+#### Scenario: Lost state between chunks
+- **WHEN** a kernel leaves the convolution state one token old
+- **THEN** both the comparison with decode and the split comparison fail
+
+### Requirement: The GDN prefill kernel is checked on crafted tokens
+
+`verify` SHALL run decode's crafted 2^80 state, 2^64 q, 2^64 k and four gate cases through `gdn_prefill`, each as a one-token
+chunk and as token 5 of a 16-token block, plus a full decay followed by ordinary tokens and a query nearly orthogonal to
+every state row, all within 1/64 of f64. The 2^80 state SHALL sit in a different column in each row.
+
+#### Scenario: Plain norms or gates
+- **WHEN** the kernel squares q or k unscaled, sums an overflowing output norm plainly, or adds a + dt_bias in FP32
+- **THEN** at least one crafted case fails
+
+#### Scenario: Normalized keys and queries rounded to TF32
+- **WHEN** q's terms cancel exactly as BF16 values to a cosine near 5e-5 with every state row, and the kernel rounds normalized instead of raw queries
+- **THEN** the orthogonal case fails, where 131,072 random outputs did not show the difference
+
+#### Scenario: State rounded to BF16
+- **WHEN** the state values of the orthogonal case need more than BF16's 8 significant bits and fit TF32's 11, and the kernel rounds H0 to BF16 for its products
+- **THEN** the orthogonal case fails, whatever the seed, where the largest error over random operands missed the rounding on one seed of six
+
+#### Scenario: Unclamped decay exponents
+- **WHEN** the kernel sums the decay exponents of a block without a floor
+- **THEN** the full-decay case fails
+
+### Requirement: The GDN prefill kernel's largest cancelling update is checked
+
+`verify` SHALL run decode's cancelling update through `gdn_prefill` and require a finite state within 1/64 of the largest
+value before the update.
+
+#### Scenario: 2^24 beside 2^-4
+- **WHEN** one token's update cancels a state value of 2^24, alone and inside a 16-token block
+- **THEN** every state value is finite and off by less than 2^18
+
+### Requirement: The GDN prefill kernel is timed against its memory floor
+
+With `--bench`, `verify` SHALL time `gdn_prefill` at the planned length and report milliseconds a layer, the milliseconds of
+the model's GDN layers together, and the share of the 262.6 GB/s floor reached for the bytes it reads and writes.
+
+#### Scenario: Flash Next bench
+- **WHEN** `verify --bench --prefill-tokens 16384` runs for `configs/qwen3.8-flash-next-nvfp4.json` on a GB10
+- **THEN** the `gdn_prefill` row reports its time beside a 2.85 ms floor and the total for 36 layers
+
+### Requirement: A width-M HyperConnection down is checked and timed as its two launches
+
+A width down row SHALL run `hc_down_pre_m<M>` and then the row kernel, and compare every token's three outputs bit for
+bit with the M = 1 kernel, for distinct tokens and for all tokens equal. When the decode graph would chain both kernels by PDL, it SHALL also run several pairs chained
+that way for both token sets, with outputs zeroed first, and compare each pair. With `--bench`, the row's time SHALL be of both launches, so
+the verify-step estimate charges both.
+
+#### Scenario: Width 5 down
+- **WHEN** `verify --bench --verify-rows 5` runs for Flash Next on a GB10
+- **THEN** the `gemv_hc_down_inject_m5` row names `hc_down_pre_m5`, says every token has the M = 1 bits plain and PDL-chained, and reports the time of the two launches together
+
+#### Scenario: A read before the wait
+- **WHEN** the row kernel reads the normalized streams before the kernel that writes them has finished
+- **THEN** the PDL-chained check reads zeroed values, and the row names the tokens that differ and fails
+
+### Requirement: The shared kernel of a width-M HyperConnection down has its own row
+
+`hc_down_pre_m<M>` SHALL have one row per width, with the bitwise result for the combined state and the normalized
+streams it writes, gathered over every down that launches it, and, with `--bench`, its time alone. The verify-step estimate SHALL NOT add that time, which the down
+rows already include.
+
+#### Scenario: Width 5 pre-pass
+- **WHEN** `verify --bench --verify-rows 5` runs for Flash Next on a GB10
+- **THEN** there is one `hc_down_pre_m5` row, which says every token has the M = 1 down's state and normalized streams, and the width-5 estimate sums as many kernel classes as before
+
+#### Scenario: A failure seen behind one down only
+- **WHEN** the combined state or a normalized stream differs from M = 1 only in the final down's check
+- **THEN** the `hc_down_pre_m<M>` row fails and names that down and its tokens
+
+### Requirement: QSA prefill attention is checked on exactly equal scores
+
+`verify` SHALL run the attention on two positions whose keys each cancel exactly against the query and whose values differ in sign in one dimension, and SHALL compare it with f64.
+
+#### Scenario: Query rounded after scaling
+- **WHEN** the attention scales and rounds the query before the dot product
+- **THEN** its row fails
+
+### Requirement: QSA prefill key codes differ from f64 only by rounding
+
+Every key code SHALL be checked for every token. It MAY be one step from the f64 reference's. It MAY be further only when a norm, sine or cosine within f32 rounding of a BF16 tie gives exactly that code, and the row SHALL report how many are.
+
+#### Scenario: Norm next to a rounding tie
+- **WHEN** a norm rounds to the other BF16 neighbour than in f64 and the rotation's two products nearly cancel, so the key code is two steps off
+- **THEN** the row passes and counts the code
+
+#### Scenario: Key code two steps off
+- **WHEN** the prep writes a key code two steps from the reference's and no factor is next to a tie
+- **THEN** its row fails
+
+### Requirement: QSA prefill lists are well formed
+
+Every block's list SHALL be checked to name each group once, with a mask of tokens the block has.
+
+#### Scenario: Group listed twice
+- **WHEN** a block's list names one group for its first token and again for its second
+- **THEN** the selection's row fails
+
+### Requirement: The layer call's shared activations are checked stage by stage
+
+The layer check SHALL compare the call's MXFP8 x and MXFP8 shared activation byte for byte with the host quantizer's, the first from x and the second from the call's own BF16 activation. It SHALL compare the call's gate·up rows, its BF16 activation and its down output with f64 references, the first two from the host-quantized x and the third from the call's quantized activation, each below 1/64. Every scratch buffer SHALL be poisoned before each call.
+
+#### Scenario: Flash Next layer
+- **WHEN** the layer check runs on a random shared expert and 4,096 tokens
+- **THEN** both quantized buffers equal the host's, and the three products are below 1/64
+
+#### Scenario: Activation not quantized again
+- **WHEN** the layer call skips the second quantizer
+- **THEN** the shared activation's row fails, because the poisoned buffer is left in place
+
+#### Scenario: x not quantized
+- **WHEN** the layer call skips the first quantizer
+- **THEN** the quantized x's row fails, because the poisoned buffer is left in place

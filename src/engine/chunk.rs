@@ -1,0 +1,615 @@
+//! Runs one prompt chunk on the device: every stage in decode order over all of the chunk's tokens,
+//! then, after the prompt's last chunk, the final mixer and the head on its last row.
+//!
+//! A chunk writes the state that decode keeps (caches, recurrent states, histories, the header) in
+//! decode's own arena, so decode continues from it as if it had ingested the tokens itself. The values
+//! that stages hand to each other are in the chunk's own memory ([`ChunkPlan::values`]), where row t is
+//! the buffer that decode uses for token t. That lets the final mixer and the head run on the chunk's
+//! last row with their decode kernels ([`ChunkBuffers::decode_args`]).
+//!
+//! Each chunk is captured as one CUDA graph at its own token count and launched once (inference-engine
+//! design decision 5).
+use super::{
+    arena::Arena,
+    binding::{BoundDecode, Buffer, Launch},
+    memory::DecodeMemory,
+    prefill::ChunkPlan,
+    program::{DecodeProgram, Stage},
+};
+use crate::gdn_prefill::{GdnChunk, GdnWeights};
+use crate::hc_prefill::{self, DownWeights, MixerChunk, MixerWeights, PackedRows};
+use crate::input_prefill::{EmbedChunk, Pending, PleChunk, PleWeights, Span};
+use crate::qsa_prefill::{QsaCaches, QsaChunk, QsaWeights};
+use anyhow::{ensure, Context, Result};
+use std::collections::BTreeMap;
+
+/// One of the two MXFP8 projections around a GDN or QSA stage's own kernel: `out` = `input` · Wᵀ, with
+/// the input quantized first.
+#[derive(Debug, Clone, Copy)]
+pub struct Projection {
+    /// BF16 `[tokens][K]`.
+    pub input: Span,
+    /// The input's E4M3 values `[tokens][K]` and scales `[tokens][K / 32]`, written.
+    pub quantized: [Span; 2],
+    /// The weight's values `[N][K]` and scales `[N][K / 32]`.
+    pub weight: [Span; 2],
+    /// BF16 `[tokens][N]`, written.
+    pub out: Span,
+}
+
+/// Device addresses of everything a chunk's launches name.
+pub struct ChunkBuffers<'a> {
+    program: &'a DecodeProgram<'a>,
+    bound: &'a BoundDecode<'a>,
+    chunk: &'a ChunkPlan,
+    arena: &'a Arena,
+    arena_base: u64,
+    values_base: u64,
+    weights: BTreeMap<&'a str, Span>,
+}
+
+impl<'a> ChunkBuffers<'a> {
+    /// `weights` are the loaded buffers in the load plan's order, `arena_base` and `values_base` the
+    /// addresses of the decode arena and of the chunk's values.
+    pub fn new(
+        program: &'a DecodeProgram<'a>, bound: &'a BoundDecode<'a>, memory: &'a DecodeMemory, chunk: &'a ChunkPlan,
+        arena_base: u64, values_base: u64, weights: &[Span],
+    ) -> Result<Self> {
+        bound.require_complete()?;
+        for item in &program.stages {
+            ensure!(bound.launches.iter().any(|l| l.stage == item.stage), "the bindings have no launch for {:?}: they are another program's", item.stage);
+        }
+        let plans = &memory.weights().buffers;
+        ensure!(plans.len() == weights.len(), "{} weights are loaded, the plan has {}", weights.len(), plans.len());
+        let mut named = BTreeMap::new();
+        for (plan, &span) in plans.iter().zip(weights) {
+            ensure!(plan.bytes == span.bytes, "{} holds {} bytes, the plan has {}", plan.name, span.bytes, plan.bytes);
+            ensure!(named.insert(plan.name.as_str(), span).is_none(), "duplicate weight {}", plan.name);
+        }
+        Ok(Self { program, bound, chunk, arena: memory.arena(), arena_base, values_base, weights: named })
+    }
+
+    /// The buffer that decode's `entry` launch in `stage` binds as `name`.
+    fn bound_as(&self, stage: Stage, entry: &str, name: &str) -> Result<Buffer> {
+        let launch = self.bound.launches.iter().find(|l| l.stage == stage && l.kernel.entry == entry)
+            .with_context(|| format!("{stage:?} has no {entry} launch"))?;
+        let i = launch.kernel.args.iter().position(|&a| a == name).with_context(|| format!("{entry} has no argument {name}"))?;
+        Ok(launch.args[i])
+    }
+
+    fn weight(&self, name: &str) -> Result<Span> {
+        self.weights.get(name).copied().with_context(|| format!("missing weight {name}"))
+    }
+
+    /// A whole buffer: a weight, all rows of a chunk value, or a buffer of the decode arena.
+    pub fn span(&self, buffer: Buffer) -> Result<Span> {
+        if let Some(name) = buffer.checkpoint_name() {
+            return self.weight(&name);
+        }
+        let (base, range) = match buffer {
+            Buffer::View(stage, "down", _) => (self.values_base, self.chunk.injection(stage)?),
+            Buffer::Output(..) => (self.values_base, self.chunk.values().range(buffer)?),
+            _ => (self.arena_base, self.arena.range(buffer)?),
+        };
+        Ok(Span { ptr: base.checked_add(range.start).context("a device address overflows")?, bytes: range.end - range.start })
+    }
+
+    /// The pointers of a launch of the final mixer or the head that works on token `row` of the chunk:
+    /// that row of the values that chunk stages hand on, and decode's own buffer for everything else.
+    pub fn decode_args(&self, launch: &Launch<'_>, row: u32) -> Result<Vec<u64>> {
+        ensure!(matches!(launch.stage, Stage::MixFinal | Stage::Head), "{:?} does not run with decode's kernels in a chunk", launch.stage);
+        ensure!(row < self.chunk.tokens(), "row {row} is outside a chunk of {} tokens", self.chunk.tokens());
+        let streams = self.program.plan.model.hybrid.as_ref().context("a prompt chunk needs a hybrid model")?.hc.streams;
+        launch.args.iter().map(|&arg| {
+            let row_bytes = match arg {
+                Buffer::Null => return Ok(0),
+                Buffer::View(stage, "down", _) if self.chunk.injection(stage).is_ok() => u64::from(streams) * 2,
+                Buffer::Output(..) if self.chunk.values().range(arg).is_ok() => {
+                    u64::try_from(self.program.arena_bytes_for(launch, arg, 1, 1)?.context("a stage output has no size")?)?
+                }
+                _ if arg.checkpoint_name().is_some() => return Ok(self.span(arg)?.ptr),
+                _ => return Ok(self.arena_base + self.arena.range(arg)?.start),
+            };
+            let (span, at) = (self.span(arg)?, u64::from(row) * row_bytes);
+            ensure!(at + row_bytes <= span.bytes, "row {row} of {arg:?} passes its {} bytes: the chunk was planned for another model", span.bytes);
+            Ok(span.ptr + at)
+        }).collect()
+    }
+
+    /// Where the host writes the chunk's I32 token ids.
+    pub fn token_ids(&self) -> Result<Span> {
+        self.span(Buffer::Output(Stage::Embed, "token_ids"))
+    }
+
+    pub fn embed(&self) -> Result<EmbedChunk> {
+        let arg = |name| self.span(self.bound_as(Stage::Embed, "embed_gather", name)?);
+        Ok(EmbedChunk { table: arg("table")?, token_ids: self.token_ids()?, history: arg("history")?, wide: arg("wide")? })
+    }
+
+    /// The PLE stage, with the chunk's packed table rows at `rows`.
+    pub fn ple(&self, stage: Stage, rows: Span) -> Result<(PleWeights, PleChunk)> {
+        let apply = |name| self.bound_as(stage, "ple_conv_norm_apply", name);
+        let arg = |name| self.span(apply(name)?);
+        let own = |name| self.span(Buffer::Output(stage, name));
+        let weights = PleWeights {
+            global_scale: self.span(self.bound_as(stage, "ple_ngram_gather", "global_scale")?)?,
+            key: self.span(self.bound_as(stage, "gemv_ple_key_proj", "W")?)?,
+            value: self.span(self.bound_as(stage, "gemv_ple_value_proj", "W")?)?,
+            query_norm: arg("query_norm")?, key_norm: arg("key_norm")?, conv_norm: arg("conv_norm")?, filter: arg("filter")?,
+        };
+        let pending = match apply("block")? {
+            Buffer::Null => None,
+            block => {
+                let stride = self.program.plan.model.hybrid.as_ref().context("PLE needs a hybrid model")?.hc.streams;
+                Some(Pending { block: self.span(block)?, injection: arg("injection")?, stride })
+            }
+        };
+        Ok((weights, PleChunk {
+            rows, state: arg("state")?, pending, embedding: own("embedding")?, key: own("key")?, value: own("value")?,
+            history: arg("history")?, tail: own("tail")?, out: arg("out")?,
+        }))
+    }
+
+    /// One of the two mixers of a layer.
+    pub fn mixer(&self, stage: Stage) -> Result<(MixerWeights, MixerChunk)> {
+        const DOWN: &str = "gemv_hc_down_inject";
+        let arg = |name: &'static str| self.span(self.bound_as(stage, DOWN, name)?);
+        let own = |name| self.span(Buffer::Output(stage, name));
+        let down = if self.bound_as(stage, DOWN, "W_down").is_ok() {
+            DownWeights::Bf16 { down: arg("W_down")?, inject: Some(arg("W_inject")?) }
+        } else {
+            let packed = |[rows, table, escapes]: [&'static str; 3]| anyhow::Ok(PackedRows { rows: arg(rows)?, table: arg(table)?, escapes: arg(escapes)? });
+            DownWeights::Packed {
+                down: packed(["P_down", "table_down", "escapes_down"])?,
+                inject: Some(packed(["P_inject", "table_inject", "escapes_inject"])?),
+                weights: own("weights")?,
+            }
+        };
+        let weights = MixerWeights { norm: arg("norm_weight")?, down, up: self.span(self.bound_as(stage, "gemv_hc_up", "W_up")?)? };
+        let pending = match self.bound_as(stage, DOWN, "block_output")? {
+            Buffer::Null => None,
+            block => Some(hc_prefill::Pending { block: self.span(block)?, injection: arg("injection")? }),
+        };
+        let (rows, injection) = (own("down")?, self.span(Buffer::View(stage, "down", 0))?);
+        Ok((weights, MixerChunk {
+            state: arg("state")?, pending, state_out: arg("state_out")?, factors: own("factors")?, partials: own("partials")?,
+            activated: Span { ptr: rows.ptr, bytes: injection.ptr - rows.ptr }, injection_out: Some(injection),
+            out: self.span(self.bound_as(stage, "gemv_hc_up", "out")?)?,
+        }))
+    }
+
+    /// The projection that decode's `gemv` computes, with its quantized input in the chunk value `quantized`.
+    fn projection(&self, stage: Stage, gemv: &str, quantized: &'static str) -> Result<Projection> {
+        let arg = |name| self.span(self.bound_as(stage, gemv, name)?);
+        let both = self.span(Buffer::Output(stage, quantized))?;
+        // One scale byte per block of values, after all the values.
+        let block = crate::mx8::BLOCK as u64;
+        let values = both.bytes / (block + 1) * block;
+        Ok(Projection {
+            input: arg("x")?,
+            quantized: [Span { ptr: both.ptr, bytes: values }, Span { ptr: both.ptr + values, bytes: both.bytes - values }],
+            weight: [arg("W")?, arg("S")?],
+            out: arg("y")?,
+        })
+    }
+
+    /// A GDN stage: its input projection, its own kernel and its output projection.
+    pub fn gdn(&self, stage: Stage) -> Result<([Projection; 2], GdnWeights, GdnChunk)> {
+        let conv = |name| self.span(self.bound_as(stage, "gemv_gdn_in_proj", name)?);
+        let arg = |name| self.span(self.bound_as(stage, "gdn_recurrence", name)?);
+        let around = [self.projection(stage, "gemv_gdn_in_proj", "quantized_input")?, self.projection(stage, "gemv_gdn_out_proj", "quantized_attention")?];
+        Ok((around, GdnWeights { conv: conv("conv_w")?, a_log: arg("A_log")?, dt_bias: arg("dt_bias")?, norm: arg("norm_w")? }, GdnChunk {
+            projection: arg("in")?, conv_state: conv("conv_in")?, conv_tail: self.span(Buffer::Output(stage, "conv_tail"))?,
+            state: arg("state_in")?, y: arg("y")?,
+        }))
+    }
+
+    /// A QSA stage: its input projection, its own kernels and its output projection.
+    pub fn qsa(&self, stage: Stage) -> Result<([Projection; 2], QsaWeights, QsaCaches, QsaChunk)> {
+        let index = |name| self.span(self.bound_as(stage, "qsa_index_prep", name)?);
+        let append = |name| self.span(self.bound_as(stage, "qsa_qk_norm_rope_kv_append", name)?);
+        let own = |name| self.span(Buffer::Output(stage, name));
+        let around = [self.projection(stage, "gemv_qsa_in_proj", "quantized_input")?, self.projection(stage, "gemv_qsa_o_proj", "quantized_attention")?];
+        Ok((
+            around,
+            QsaWeights { q_norm: append("qw")?, k_norm: append("kw")?, index_q_norm: index("q_w")?, index_k_norm: index("k_w")? },
+            QsaCaches { raw_ring: index("raw_ring")?, compressed: index("comp")?, keys: append("keys")?, values: append("values")? },
+            QsaChunk {
+                projection: append("projection")?, index_queries: own("index_queries")?, rope: own("rope")?, list: own("list")?, counts: own("counts")?,
+                out: self.span(self.bound_as(stage, "qsa_sparse_attention", "out")?)?,
+            },
+        ))
+    }
+
+    /// The MoE layer's input and output rows.
+    pub fn moe(&self, stage: Stage) -> Result<(Span, Span)> {
+        Ok((self.span(self.bound_as(stage, "moe_router", "x")?)?, self.span(self.bound_as(stage, "moe_mixed_down", "out")?)?))
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub use device::ChunkRunner;
+
+#[cfg(feature = "cuda")]
+mod device {
+    use super::*;
+    use crate::codegen::Generated;
+    use crate::engine::{memory::DeviceMemory, prefill::chunks};
+    use crate::gdn_prefill::GdnPrefill;
+    use crate::hc_prefill::HcPrefill;
+    use crate::input_prefill::InputPrefill;
+    use crate::moe_prefill::{self, Combine, DeviceRoutes, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch, SharedKernels, SharedWeights};
+    use crate::prefill::{mx8_gemm, mx8_quantize, Mx8Gemm, Mx8View};
+    use crate::qsa_prefill::QsaPrefill;
+    use crate::runtime::Engine;
+    use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
+    use cudarc::driver::{result, sys, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+    use std::ops::Range;
+    use std::sync::Arc;
+
+    /// Part of an allocation as a typed slice, for launchers that take one. It never frees the memory.
+    struct Borrowed<T>(Option<CudaSlice<T>>);
+
+    impl<T> Borrowed<T> {
+        /// # Safety
+        ///
+        /// `span` must stay live device memory of `stream`'s context while the slice is in use.
+        unsafe fn new(stream: &Arc<CudaStream>, span: Span) -> Self {
+            Self(Some(unsafe { stream.upgrade_device_ptr(span.ptr, span.bytes as usize / size_of::<T>()) }))
+        }
+
+        fn get(&self) -> &CudaSlice<T> {
+            self.0.as_ref().expect("held until dropped")
+        }
+
+        fn get_mut(&mut self) -> &mut CudaSlice<T> {
+            self.0.as_mut().expect("held until dropped")
+        }
+    }
+
+    impl<T> Drop for Borrowed<T> {
+        fn drop(&mut self) {
+            if let Some(slice) = self.0.take() {
+                slice.leak();
+            }
+        }
+    }
+
+    /// Runs prompt chunks over a loaded model's decode memory. It holds the chunk's own memory, so
+    /// dropping it after the prompt gives that back.
+    pub struct ChunkRunner<'a> {
+        engine: &'a Engine,
+        buffers: ChunkBuffers<'a>,
+        input: InputPrefill<'a>,
+        mixers: HcPrefill<'a>,
+        gdn: GdnPrefill<'a>,
+        qsa: QsaPrefill<'a>,
+        /// The input and output projections of GDN, then of QSA.
+        projections: [[Mx8Gemm<'a>; 2]; 2],
+        shared: SharedKernels<'a>,
+        /// By layer: the routed experts, the router and shared gate, and the shared expert.
+        experts: Vec<(GroupedLayer<'a, CudaSlice<u8>>, [&'a CudaSlice<u8>; 2], SharedWeights<'a>)>,
+        scratch: MoePrefillScratch,
+        rows: CudaSlice<u8>,
+        /// The memory `buffers` points into.
+        _values: CudaSlice<u8>,
+    }
+
+    impl<'a> ChunkRunner<'a> {
+        /// Allocates the chunk's memory and checks every layer's routed experts. `generated` must be what
+        /// `engine` compiled for `program`'s plan, and `device` what `memory` allocated on the engine's stream,
+        /// which cannot be the context's default one.
+        pub fn new(
+            engine: &'a Engine, generated: &'a Generated, program: &'a DecodeProgram<'a>, bound: &'a BoundDecode<'a>,
+            memory: &'a DecodeMemory, device: &'a DeviceMemory, chunk: &'a ChunkPlan,
+        ) -> Result<Self> {
+            let (plan, s) = (program.plan, engine.stream());
+            ensure!(device.arena.len() as u64 == memory.arena().bytes(), "the decode arena does not match its plan");
+            ensure!(Arc::ptr_eq(device.arena.stream(), s) && device.weights.buffers.iter().all(|b| Arc::ptr_eq(b.stream(), s)),
+                "the decode memory was allocated on another stream than the chunk kernels launch on");
+            chunk.require_complete()?;
+            let (input, mixers) = (InputPrefill::new(plan, generated, engine)?, HcPrefill::new(plan, generated, engine)?);
+            let (gdn, qsa) = (GdnPrefill::new(plan, generated, engine)?, QsaPrefill::new(plan, generated, engine)?);
+            let gemm = |linear| Mx8Gemm::new(plan, generated, engine, linear);
+            let projections = [[gemm("gdn_in_proj")?, gemm("gdn_out_proj")?], [gemm("qsa_in_proj")?, gemm("qsa_o_proj")?]];
+            let shared = SharedKernels::new(plan, generated, engine)?;
+            let layer = plan.moe_layer_prefill.as_ref().context("a prompt chunk needs a MoE-layer prefill plan")?;
+            // Decode's plan, by which the shared expert's buffers were loaded.
+            let loaded = plan.moe_layer.as_ref().context("a prompt chunk needs decode's MoE layer plan")?;
+            let grouped = plan.moe_prefill.as_ref().context("a prompt chunk needs a grouped MoE prefill plan")?;
+
+            let values = s.alloc_zeros::<u8>(usize::try_from(chunk.values().bytes())?)?;
+            let rows = s.alloc_zeros::<u8>(chunk.tokens() as usize * packed_row_bytes(program)?)?;
+            let weights: Vec<_> = device.weights.buffers.iter().map(|b| Span { ptr: b.device_ptr(s).0, bytes: b.len() as u64 }).collect();
+            let buffers = ChunkBuffers::new(program, bound, memory, chunk, device.arena.device_ptr(s).0, values.device_ptr(s).0, &weights)?;
+
+            let by_name: BTreeMap<_, _> = memory.weights().buffers.iter().map(|b| b.name.as_str()).zip(&device.weights.buffers).collect();
+            let mut experts = vec![];
+            for stage in program.stages.iter().map(|item| item.stage) {
+                let Stage::Moe { layer } = stage else { continue };
+                ensure!(layer as usize == experts.len(), "MoE layer {layer} is out of order");
+                let find = |buffer: Buffer| -> Result<&'a CudaSlice<u8>> {
+                    let name = buffer.checkpoint_name().context("a MoE weight has no name")?;
+                    by_name.get(name.as_str()).copied().with_context(|| format!("missing weight {name}"))
+                };
+                let weight = |name| find(Buffer::Weight(stage, name));
+                let packed = |name| find(Buffer::Packed(stage, name));
+                let name = format!("layers.{layer}.mlp");
+                let w = LayerExperts {
+                    gate_up_weight: weight("experts.gate_up.weight")?, gate_up_scale: weight("experts.gate_up.scale")?,
+                    down_weight: weight("experts.down.weight")?, down_scale: weight("experts.down.scale")?,
+                    weight_scale_2: weight("experts.weight_scale_2")?, input_scale: weight("experts.input_scale")?,
+                };
+                let expert = SharedWeights {
+                    hidden: loaded.hidden, inter: loaded.inter,
+                    gate_up_weight: packed("shared_gate_up.weight")?, gate_up_scale: packed("shared_gate_up.weight_scale")?,
+                    down_weight: weight("shared_expert.down_proj.weight")?, down_scale: weight("shared_expert.down_proj.weight_scale")?,
+                };
+                experts.push((GroupedLayer::read_back(s, grouped, &name, &w)?, [weight("gate.weight")?, weight("shared_expert_gate.weight")?], expert));
+            }
+            let mut scratch = MoePrefillScratch::new(s, layer, grouped, false)?;
+            // The first layer call would allocate it, inside a capture.
+            scratch.routes = Some(DeviceRoutes::empty(s, layer, grouped)?);
+            Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, shared, experts, scratch, rows, _values: values })
+        }
+
+        /// Zeroes the decode memory's state: no position is ingested, and every header field is zero.
+        ///
+        /// # Safety
+        ///
+        /// Nothing else may use the decode memory until the work queued here has finished.
+        pub unsafe fn clear(&mut self) -> Result<()> {
+            let (ptr, bytes) = (self.buffers.arena_base, usize::try_from(self.buffers.arena.bytes())?);
+            // SAFETY: the arena is `bytes` long (checked in `new`) and nothing else uses it.
+            unsafe { sys::cuMemsetD8Async(ptr, 0, bytes, self.engine.stream().cu_stream()) }.result().context("clearing the decode state")
+        }
+
+        /// Writes the start of a header field, such as the sampler's seed.
+        pub fn write_header(&mut self, name: &'static str, bytes: &[u8]) -> Result<()> {
+            let field = self.buffers.span(Buffer::Header(name))?;
+            ensure!(bytes.len() as u64 <= field.bytes, "{} bytes do not fit the header field {name} of {}", bytes.len(), field.bytes);
+            // SAFETY: the field is live and holds the bytes.
+            unsafe { self.upload(field.ptr, bytes) }?;
+            Ok(self.engine.stream().synchronize()?)
+        }
+
+        /// The header's token once the queued work is done: after a prompt's last chunk, the first
+        /// output token.
+        pub fn token(&self) -> Result<u32> {
+            let field = self.buffers.span(Buffer::Header("token"))?;
+            let mut token = [0u32];
+            self.engine.stream().synchronize()?;
+            // SAFETY: the field is live and holds a U32, and nothing queued writes it any more.
+            unsafe { result::memcpy_dtoh_sync(&mut token, field.ptr) }.context("reading the first output token")?;
+            Ok(token[0])
+        }
+
+        /// Ingests a whole prompt from position 0, a planned chunk at a time. `gather` fills the packed
+        /// PLE rows of the tokens in a range ([`ChunkRunner::run`]). A chunk's launch returns before the
+        /// GPU is done, so `gather` for the next chunk runs beside it.
+        ///
+        /// # Safety
+        ///
+        /// As for [`ChunkRunner::run`] with a `start` of 0.
+        pub unsafe fn ingest(&mut self, prompt: &[u32], mut gather: impl FnMut(Range<usize>, &mut [u8]) -> Result<()>) -> Result<()> {
+            let chunks = chunks(prompt.len(), self.buffers.chunk.tokens() as usize)?;
+            let row = packed_row_bytes(self.buffers.program)?;
+            let mut rows = vec![0; chunks[0].len() * row];
+            for chunk in chunks {
+                let rows = &mut rows[..chunk.len() * row];
+                gather(chunk.clone(), rows)?;
+                // SAFETY: the caller's, and the chunks before this one left the state of `chunk.start` positions.
+                unsafe { self.run(&prompt[chunk.clone()], u32::try_from(chunk.start)?, rows, chunk.end == prompt.len())? };
+            }
+            Ok(())
+        }
+
+        /// Ingests `tokens` at positions `start..`, whose packed PLE rows are `rows` (every token's
+        /// values, then every token's scales). If they end the prompt (`last`), it also computes the
+        /// logits of the last position and the first output token. The header's position is then the
+        /// number of positions ingested, as after as many decode steps.
+        ///
+        /// It captures the chunk as one graph and launches it. It waits for the work queued before it and
+        /// for its own uploads, so both slices are free again when it returns, but not for the graph.
+        ///
+        /// # Safety
+        ///
+        /// The decode memory must hold the state of exactly `start` ingested positions, nothing else may
+        /// use it until the work queued here has finished, and it must be what this runner was made with.
+        /// After an error the decode memory may hold part of the chunk's state, so it must be cleared
+        /// ([`ChunkRunner::clear`]) before another chunk or decode step.
+        pub unsafe fn run(&mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool) -> Result<()> {
+            let count = self.check(tokens, rows)?;
+            let s = self.engine.stream().clone();
+            // The capture comes before the wait for the uploads, beside the chunk that still runs.
+            // Relaxed is more than the launchers' address checks need now: `check_accessible` makes only queries that a
+            // thread-local capture allows, as `tests/prefill_graph_gpu.rs` shows for the MoE layer.
+            s.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).context("begin prompt chunk graph capture")?;
+            // SAFETY: the caller's; the launches are recorded, not run.
+            let queued = unsafe { self.stages(start, count, last, |_, _| Ok(())) };
+            let graph = s.end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+            queued?;
+            let graph = graph.context("end prompt chunk graph capture")?.context("the prompt chunk recorded no work")?;
+            // SAFETY: `check` compared both lengths with the ranges.
+            unsafe { self.upload_chunk(tokens, rows) }?;
+            // Dropping a graph that still runs frees it once it is done.
+            graph.launch().context("launching the prompt chunk graph")
+        }
+
+        /// [`ChunkRunner::run`] without a graph, calling `after` once each stage's kernels are queued. A
+        /// check can then read the stage's buffers, which later stages reuse, after synchronizing the stream.
+        ///
+        /// # Safety
+        ///
+        /// As for [`ChunkRunner::run`], and `after` must not write memory that the chunk uses.
+        pub unsafe fn run_watched(
+            &mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool, after: impl FnMut(Stage, &ChunkBuffers<'_>) -> Result<()>,
+        ) -> Result<()> {
+            let count = self.check(tokens, rows)?;
+            // SAFETY: `check` compared both lengths with the ranges, and the rest is the caller's.
+            unsafe {
+                self.upload_chunk(tokens, rows)?;
+                self.stages(start, count, last, after)
+            }
+        }
+
+        /// The number of `tokens`, if they and their packed PLE `rows` can be a chunk.
+        fn check(&self, tokens: &[u32], rows: &[u8]) -> Result<u32> {
+            let (program, chunk) = (self.buffers.program, self.buffers.chunk);
+            let count = u32::try_from(tokens.len())?;
+            ensure!((1..=chunk.tokens()).contains(&count), "a chunk of {count} tokens is not in 1..={}", chunk.tokens());
+            ensure!(tokens.iter().all(|&t| t < program.plan.model.vocab), "a token is past the vocabulary of {}", program.plan.model.vocab);
+            let need = tokens.len() * packed_row_bytes(program)?;
+            ensure!(rows.len() == need, "{count} tokens need {need} bytes of packed PLE rows, got {}", rows.len());
+            Ok(count)
+        }
+
+        /// The device's copy of the chunk's packed PLE rows.
+        fn packed(&self) -> Span {
+            Span { ptr: self.rows.device_ptr(self.engine.stream()).0, bytes: self.rows.len() as u64 }
+        }
+
+        /// Queues a copy of `values` to `ptr`. The caller waits for the stream before `values` changes.
+        ///
+        /// # Safety
+        ///
+        /// `ptr` must be live device memory of at least as many values.
+        unsafe fn upload<T>(&self, ptr: u64, values: &[T]) -> Result<()> {
+            let s = self.engine.stream();
+            let queued = unsafe { result::memcpy_htod_async(ptr, values, s.cu_stream()) };
+            if queued.is_err() {
+                // An earlier copy may still be reading another source.
+                s.synchronize()?;
+            }
+            Ok(queued?)
+        }
+
+        /// Copies a chunk's tokens and packed PLE rows to the device and waits until they are there.
+        ///
+        /// # Safety
+        ///
+        /// [`ChunkRunner::check`] must have passed on them.
+        unsafe fn upload_chunk(&self, tokens: &[u32], rows: &[u8]) -> Result<()> {
+            let ids = self.buffers.token_ids()?;
+            // SAFETY: both ranges hold the longest chunk's.
+            unsafe {
+                self.upload(ids.ptr, tokens)?;
+                self.upload(self.packed().ptr, rows)?;
+            }
+            self.engine.stream().synchronize().context("copying a prompt chunk to the device")
+        }
+
+        /// Queues the stages of a chunk of `count` tokens whose ids and rows are on the device.
+        ///
+        /// # Safety
+        ///
+        /// As for [`ChunkRunner::run_watched`].
+        unsafe fn stages(&mut self, start: u32, count: u32, last: bool, mut after: impl FnMut(Stage, &ChunkBuffers<'_>) -> Result<()>) -> Result<()> {
+            let (program, packed) = (self.buffers.program, self.packed());
+            for stage in program.stages.iter().map(|item| item.stage) {
+                match stage {
+                    Stage::MixFinal | Stage::Head => {}
+                    Stage::Embed => unsafe { self.input.embed(&self.buffers.embed()?, start, count)? },
+                    Stage::Ple { .. } => {
+                        let (w, x) = self.buffers.ple(stage, packed)?;
+                        unsafe { self.input.ple(&w, &x, start, count)? }
+                    }
+                    Stage::MixAttention { .. } | Stage::MixMoe { .. } => {
+                        let (w, x) = self.buffers.mixer(stage)?;
+                        unsafe { self.mixers.mixer(&w, &x, count)? }
+                    }
+                    Stage::Gdn { .. } => {
+                        let ([before, after], w, x) = self.buffers.gdn(stage)?;
+                        let [first, second] = &self.projections[0];
+                        unsafe {
+                            self.project(first, &before, count)?;
+                            self.gdn.run(&w, &x, count)?;
+                            self.project(second, &after, count)?
+                        }
+                    }
+                    Stage::Qsa { .. } => {
+                        let ([before, after], w, caches, x) = self.buffers.qsa(stage)?;
+                        let [first, second] = &self.projections[1];
+                        unsafe {
+                            self.project(first, &before, count)?;
+                            self.qsa.attention(&w, &caches, &x, start, count)?;
+                            self.project(second, &after, count)?
+                        }
+                    }
+                    Stage::Moe { layer } => unsafe { self.moe(stage, layer as usize, count)? },
+                    // The MTP layer's stages are bound by `bind_mtp`, never listed in the target's program.
+                    Stage::Mtp { .. } => anyhow::bail!("a prompt chunk has no MTP stage to run: {stage:?}"),
+                }
+                after(stage, &self.buffers)?;
+            }
+            if last {
+                // The sampler moves the position past the last one.
+                self.set_position(start + count - 1)?;
+                for stage in [Stage::MixFinal, Stage::Head] {
+                    unsafe { self.decode_stage(stage, count - 1)? };
+                }
+            } else {
+                self.set_position(start + count)?;
+            }
+            Ok(())
+        }
+
+        /// Quantizes `p`'s input rows and multiplies them by its weight.
+        ///
+        /// # Safety
+        ///
+        /// `p`'s ranges must be live device memory with nothing else using the written ones.
+        unsafe fn project(&self, gemm: &Mx8Gemm<'_>, p: &Projection, tokens: u32) -> Result<()> {
+            let (s, tokens) = (self.engine.stream(), tokens as usize);
+            // SAFETY: the caller's; the chunk plan gives the input, the quantized input and the output,
+            // which this stage needs together, different bytes.
+            let (x, mut out) = unsafe { (Borrowed::<u16>::new(s, p.input), Borrowed::<u16>::new(s, p.out)) };
+            let [mut values, mut scales] = p.quantized.map(|span| unsafe { Borrowed::<u8>::new(s, span) });
+            let weight = p.weight.map(|span| unsafe { Borrowed::<u8>::new(s, span) });
+            mx8_quantize(s, gemm, &x.get().as_view(), &mut values.get_mut().as_view_mut(), &mut scales.get_mut().as_view_mut(), tokens)?;
+            let input = Mx8View { values: values.get().as_view(), scales: scales.get().as_view() };
+            let weight = Mx8View { values: weight[0].get().as_view(), scales: weight[1].get().as_view() };
+            mx8_gemm(s, gemm, &input, &weight, &mut out.get_mut().as_view_mut(), tokens)
+        }
+
+        unsafe fn moe(&mut self, stage: Stage, layer: usize, tokens: u32) -> Result<()> {
+            let plan = self.buffers.program.plan;
+            let (l, g) = plan.moe_layer_prefill.as_ref().zip(plan.moe_prefill.as_ref()).context("a prompt chunk needs the MoE prefill plans")?;
+            let (x, out) = self.buffers.moe(stage)?;
+            let s = self.engine.stream();
+            // SAFETY: both ranges are in the runner's own memory, and hold different live values.
+            let (x, mut out) = unsafe { (Borrowed::new(s, x), Borrowed::new(s, out)) };
+            let (experts, [router, gate], shared) = &self.experts[layer];
+            let w = LayerWeights { router, gate, shared: *shared, experts };
+            moe_prefill::layer(self.engine, l, g, &self.shared, &w, x.get(), tokens, &mut self.scratch, out.get_mut(), Combine::Atomic)
+        }
+
+        /// `stage`'s decode launches on token `row` of the chunk.
+        unsafe fn decode_stage(&self, stage: Stage, row: u32) -> Result<()> {
+            for launch in self.buffers.bound.launches.iter().filter(|l| l.stage == stage) {
+                let kernel = launch.kernel;
+                let function = self.engine.func(&kernel.entry).with_context(|| format!("{} is not loaded", kernel.entry))?;
+                let args = self.buffers.decode_args(launch, row)?;
+                let config = LaunchConfig { grid_dim: kernel.grid.into(), block_dim: (kernel.block, 1, 1), shared_mem_bytes: kernel.dyn_smem };
+                let mut builder = self.engine.stream().launch_builder(function);
+                for arg in &args {
+                    builder.arg(arg);
+                }
+                unsafe { builder.launch(config) }.with_context(|| format!("launching {} on row {row}", kernel.entry))?;
+            }
+            Ok(())
+        }
+
+        fn set_position(&self, position: u32) -> Result<()> {
+            let header = self.buffers.span(Buffer::Header("position"))?;
+            // SAFETY: the header field holds 8 bytes of the live decode arena.
+            unsafe { sys::cuMemsetD32Async(header.ptr, position, 1, self.engine.stream().cu_stream()) }.result().context("setting the position")
+        }
+    }
+
+    /// Bytes of one token's packed PLE rows.
+    fn packed_row_bytes(program: &DecodeProgram<'_>) -> Result<usize> {
+        let ple = &program.plan.model.hybrid.as_ref().context("PLE needs a hybrid model")?.ple;
+        Ok(ple.embed_dim as usize * 9 / 16)
+    }
+}

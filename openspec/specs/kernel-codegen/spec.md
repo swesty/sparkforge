@@ -833,7 +833,7 @@ anything.
 ### Requirement: A linear stored in 12 bits has a 12-bit width variant
 
 When the plan stores a BF16 linear in the lossless 12-bit form, its width variants SHALL read that form and take the
-12-bit kernel's arguments. Each row SHALL have the bits of the 12-bit M = 1 kernel, which are the BF16 kernel's bits.
+12-bit kernel's weight arguments. Each row SHALL have the bits of the 12-bit M = 1 kernel, which are the BF16 kernel's bits.
 A HyperConnection down linear's width variants SHALL be generated whenever its 12-bit M = 1 kernel is. A packed linear
 with no 12-bit M = 1 kernel SHALL list its width variants as `planned`.
 
@@ -843,8 +843,8 @@ with no 12-bit M = 1 kernel SHALL list its width variants as `planned`.
 
 #### Scenario: HyperConnection down at width 5 in 12 bits
 - **WHEN** Flash Next is generated with the default storage (`auto`) and `--verify-rows 5`
-- **THEN** the manifest lists `gemv_hc_down_inject_m5` and `gemv_hc_down_final_m5` as `generated` with the 12-bit HyperConnection down kernel's arguments, and the plan has no note that they stay planned
-- **AND** with `--bf16-storage checkpoint` both are `generated` with the BF16 HyperConnection down kernel's arguments
+- **THEN** the manifest lists `gemv_hc_down_inject_m5` and `gemv_hc_down_final_m5` as `generated` with the 12-bit HyperConnection down kernel's six weight arguments, then `normalized` and `y`, and the plan has no note that they stay planned
+- **AND** with `--bf16-storage checkpoint` both are `generated` with `W_down`, `W_inject`, `normalized` and `y`
 
 ### Requirement: The verify MoE layer runs a fixed grid for any distinct-expert count
 
@@ -932,18 +932,6 @@ A table poisoned for verification SHALL be unusable until a rebuild succeeds: re
 - **WHEN** a table is poisoned and then read back or bound to a grouped launch before any rebuild
 - **THEN** both fail, and the same table read back after a rebuild equals the host table
 
-### Requirement: The shared expert at prefill runs on its BF16 copy
-
-At prefill the shared expert SHALL run on its exact BF16 copy, with three steps for each token: the gate·up GEMM, SiLU of gate times up rounded to BF16, then the down GEMM. Its output SHALL be gated by `sigmoid(x · w_gate)` and written into the layer accumulator before the routed experts add into it.
-
-#### Scenario: Shared gate closed
-- **WHEN** a token's shared gate logit is -200 and its shared output is finite
-- **THEN** the token's layer output equals its routed sum alone
-
-#### Scenario: Shared output seeds the accumulator
-- **WHEN** a layer call whose shared and routed contributions are all finite starts on an accumulator holding NaN
-- **THEN** no NaN reaches the output, because the gated shared output overwrites the accumulator before any routed add
-
 ### Requirement: The MoE prefill layer launches through one checked call
 
 One host call SHALL run a layer's MoE for T tokens in this order:
@@ -957,7 +945,7 @@ It SHALL fail before the first launch when:
 - T exceeds the planned tokens;
 - a scratch buffer is shorter than the plan's size for T;
 - the engine did not compile this plan's kernels;
-- the shared copy or the expert buffers belong to another layer shape.
+- the shared expert's weights, its GEMM kernels or the expert buffers belong to another layer shape.
 
 #### Scenario: Chunk larger than planned
 - **WHEN** 16,385 tokens are passed to a layer call planned for 16,384
@@ -970,6 +958,10 @@ It SHALL fail before the first launch when:
 #### Scenario: Logits buffer one element short
 - **WHEN** the logits scratch holds 16,384 × 512 - 1 floats
 - **THEN** the call fails before any launch, naming the buffer and both sizes
+
+#### Scenario: Shared weights of another shape
+- **WHEN** the shared down projection's scales hold one row fewer than the plan's 2,560
+- **THEN** the call fails before any launch, naming the layer, the buffer and both sizes
 
 ### Requirement: Two blocks of a grouped prefill GEMM share an SM
 
@@ -1035,25 +1027,6 @@ The host calls for the quantizer and the GEMM SHALL refuse, before launching, a 
 - **WHEN** either side's scales start 8 bytes past a 16-byte aligned allocation and the plan's `scale_bytes` is 16
 - **THEN** the call fails naming that operand's alignment, before launching
 
-### Requirement: The 12-bit HyperConnection down width kernel decodes each weight once per launch
-
-The width-M down kernel for a down linear stored in 12 bits SHALL rebuild each weight's exact BF16 bits once per
-launch, before it waits on the previous kernel, and use them for all M tokens. Each token SHALL get the BF16 width
-kernel's combine, norm and projection in its order, so its outputs have the bits of the 12-bit M = 1 kernel run on that
-token alone. The BF16 width kernel's source SHALL be unchanged.
-
-#### Scenario: Same bits as M = 1 per token
-- **WHEN** the 12-bit width-8 down kernel runs on 8 tokens
-- **THEN** each token's three outputs equal the 12-bit M = 1 kernel's on that token, bit for bit
-
-#### Scenario: Escapes decoded once
-- **WHEN** a packed row has escaped weights, including in the first and last columns of a stream
-- **THEN** every token of the width kernel gets the escaped weight's bits, read once per launch
-
-#### Scenario: BF16 width kernel unchanged
-- **WHEN** Flash Next is generated with `--bf16-storage checkpoint --verify-rows 5` before and after this change
-- **THEN** the source of `gemv_hc_down_inject_m5` is byte-identical
-
 ### Requirement: A device launch takes only a layer read from its own buffers
 
 A device launch SHALL take only a layer whose scales the check read from that layer's own buffers; a layer checked with scale contents its caller supplied SHALL be refused before the first launch.
@@ -1061,3 +1034,294 @@ A device launch SHALL take only a layer whose scales the check read from that la
 #### Scenario: Scales read from somewhere else
 - **WHEN** a device layer is checked with its buffers' true sizes and addresses but with scale contents the caller supplied
 - **THEN** the layer call fails before the router launches, naming the layer
+
+### Requirement: The embedding prefill kernel fills every stream and the token history
+
+`embed_prefill` SHALL copy each token's embedding row bitwise into every residual stream of that token's row, and write the token's id at its own position in the token history. It MUST NOT write a row or a position past the chunk.
+
+#### Scenario: Nine tokens from position 14
+- **WHEN** it runs for 9 tokens from position 14
+- **THEN** positions 14 to 22 of the history hold the ids, and no other position or row is written
+
+### Requirement: The PLE prefill kernels compute what decode computes
+
+For 1 to T tokens from any position, the PLE prefill kernels SHALL decode the packed rows, project them to keys and values, and gate, normalize, convolve and add them to the residual with the BF16 rounding points of the decode kernels. A tap before position 0 SHALL count as zero, and a tap before the chunk SHALL be read from the history ring. The optional pending block output SHALL be added to the residual first, as decode does.
+
+#### Scenario: Chunk that starts mid-prompt
+- **WHEN** a chunk starts at position 14 with a full ring
+- **THEN** its first 9 tokens read their earlier taps from the ring
+
+#### Scenario: Chunk of one token
+- **WHEN** the chunk holds one token
+- **THEN** its output and ring match the decode kernels' for that token within tolerance
+
+### Requirement: The PLE history ring advances by the chunk's tokens
+
+After a chunk of M tokens the ring SHALL hold the normalized rows of the last 9 positions at their `position % 9` slots. A chunk shorter than 9 tokens MUST leave the older rows it does not replace, and no ring slot MAY change before the chunk's tokens have read it.
+
+#### Scenario: Chunk shorter than the ring
+- **WHEN** a chunk of 8 tokens follows a full ring
+- **THEN** 8 slots hold new rows and the ninth is unchanged
+
+### Requirement: Input prefill launches go through checked host calls
+
+The host calls SHALL refuse, before any launch and naming the buffer, a chunk outside 1 to T tokens, a position past the last one, a buffer too short or misaligned for the chunk, and a written buffer that overlaps another buffer of the call. The whole embedding table SHALL count as in use, because an id can name any of its rows.
+
+#### Scenario: Output given as the residual
+- **WHEN** the PLE stage's output is the residual buffer
+- **THEN** the call fails stating that the output overlaps the residual, and nothing is launched
+
+#### Scenario: Output inside the embedding table
+- **WHEN** the embedded rows start in the table's second row
+- **THEN** the call fails stating that they overlap the table
+
+#### Scenario: Empty chunk
+- **WHEN** the call is given 0 tokens
+- **THEN** it fails stating the allowed range
+
+### Requirement: The mixer prefill kernels compute what decode computes
+
+For 1 to T tokens, the mixer prefill kernels SHALL combine the pending block output into the streams, normalize each stream, project down, activate, project up, gate and average with the BF16 rounding points of the decode kernels. Without a pending block output the state SHALL pass through bit for bit. The final mixer has no injection matrix: it SHALL write no injection values. Nothing past the chunk's last token MAY be written in any output.
+
+#### Scenario: First mixer
+- **WHEN** a mixer has no pending block output and its state holds -0
+- **THEN** the combined state has the input's bits
+
+#### Scenario: Chunk of 100 tokens
+- **WHEN** the chunk ends inside a 128-token tile
+- **THEN** rows 100 and up of the state, factors, activated rows, injection and output keep their values
+
+### Requirement: The down partial sums do not depend on block order
+
+The last of a token tile's stream blocks to finish SHALL add the partial sums in stream order, so that repeated runs give the same bits. The arrival counters SHALL return to zero by themselves.
+
+#### Scenario: Two runs
+- **WHEN** the same chunk runs twice
+- **THEN** the outputs are bitwise equal
+
+### Requirement: 12-bit down weights are rebuilt before the mixer reads them
+
+When the plan stores the down weights in 12 bits, `hc_prefill_unpack` SHALL rebuild one mixer's BF16 down and injection rows bitwise, escapes included. It SHALL be generated only for such a plan.
+
+#### Scenario: Escapes at stream boundaries
+- **WHEN** the packed rows hold escapes at every stream's first and last column and one row at the escape limit
+- **THEN** the rebuilt weights equal the originals bitwise
+
+#### Scenario: BF16 storage
+- **WHEN** the plan keeps the checkpoint's BF16 down weights
+- **THEN** no unpack kernel is generated and the down kernel reads those weights directly
+
+### Requirement: Mixer prefill launches go through checked host calls
+
+The host calls SHALL refuse, before any launch and naming the buffer, a chunk outside 1 to T tokens, a buffer too short or misaligned for the chunk, and a written buffer that overlaps another buffer of the call. A mixer SHALL be refused when only one of its injection matrix and its injection output is given.
+
+#### Scenario: Output given as the state
+- **WHEN** the combined state is written to the input state's buffer
+- **THEN** the call fails stating that the two overlap, and nothing is launched
+
+#### Scenario: Injection output without its matrix
+- **WHEN** the final mixer is given an injection output
+- **THEN** the call fails stating that both or neither are needed
+
+### Requirement: QSA prefill kernels leave decode's caches
+
+For 1 to T tokens from any position, `qsa_prefill_prep` SHALL append K and V in FP8, write the compressed key of every group the chunk completes and update the raw key ring with the bits that the decode kernels leave when they run the same tokens one by one. It SHALL write nothing before the chunk's first position or after its last.
+
+#### Scenario: Chunk that starts inside a group
+- **WHEN** a chunk starts at position 5,002
+- **THEN** the group's compressed key uses the ring's keys for positions 5,000 and 5,001
+
+#### Scenario: Decode continues
+- **WHEN** 100 tokens run as one chunk and again token by token
+- **THEN** the ring, the compressed keys, K and V are bitwise equal
+
+### Requirement: The prefill selection is the decode selection
+
+`qsa_prefill_select` SHALL give each token the 512 complete groups that end at or before it with the largest scores, NaN first and ties to the lower group id, or all of them when there are no more than 512. It SHALL always add the incomplete group at the token's own position. Its output SHALL be one list per 4 tokens, each entry naming a group once with the tokens that selected it, in an order that does not vary between runs.
+
+#### Scenario: Ties at the last place
+- **WHEN** several groups share the score of the 512th place
+- **THEN** the lower ids are selected
+
+#### Scenario: Short context
+- **WHEN** no token of a block has more than 512 complete groups before it
+- **THEN** all of them are selected and the block computes no score
+
+### Requirement: Prefill attention reads only what a token selected
+
+`qsa_prefill_attention` SHALL compute, for each token, decode's gated attention over that token's selected positions up to its own, with K and V read in FP8. It SHALL scale the FP32 dot product, as decode does, and not the query before it. Bytes past the token count or the end of a list SHALL NOT be read as K or V.
+
+#### Scenario: Unwritten cache after the chunk
+- **WHEN** the cache holds NaN bytes after the chunk's last position
+- **THEN** every output value is finite
+
+#### Scenario: NaN value that one token of a block selected
+- **WHEN** V holds a NaN byte at a position that only some of a block's tokens selected
+- **THEN** that dimension is NaN in the outputs of those tokens and heads, and every other output keeps its bits
+
+#### Scenario: Exactly equal scores
+- **WHEN** the dot products of a query with two selected keys both cancel to zero
+- **THEN** both positions get the same weight
+
+### Requirement: QSA prefill launches go through checked host calls
+
+The host call SHALL refuse, before any launch and naming the buffer, a chunk outside 1 to T tokens or past the model's positions, a buffer too short or misaligned for the chunk, and a written buffer that overlaps another buffer of the call.
+
+#### Scenario: Chunk past the last position
+- **WHEN** 2 tokens start at position 262,143 of 262,144
+- **THEN** the call fails naming the model's positions, and nothing is launched
+
+#### Scenario: One buffer for K and V
+- **WHEN** the value cache is the key cache's buffer
+- **THEN** the call fails stating that the two overlap
+
+### Requirement: The GDN prefill kernel computes what decode computes
+
+For 1 to T tokens, `gdn_prefill` SHALL give the outputs and FP32 state that `gemv_gdn_in_proj`'s convolution and
+`gdn_recurrence` give token by token, within tolerance. Its input SHALL be the projection's rows before the convolution. It
+SHALL round to BF16 where decode does: after the SiLU, the core output `o`, and `y`. It MAY round state-update operands to
+TF32. It SHALL NOT write past the chunk's last row.
+
+#### Scenario: Chunk whose length is not a multiple of 16
+- **WHEN** a chunk holds 17 tokens
+- **THEN** 17 output rows are written, the state is the one after token 17, and the row after them is untouched
+
+#### Scenario: Chunk that starts mid-prompt
+- **WHEN** a chunk starts from the state an earlier chunk left
+- **THEN** its first three tokens convolve with that chunk's last raw projection rows
+
+#### Scenario: Chunk split at a block boundary
+- **WHEN** 100 tokens run as one chunk, and as a chunk of 48 followed by one of 52
+- **THEN** the outputs, the state and the convolution state are bitwise equal
+
+### Requirement: The GDN prefill call leaves decode's state
+
+After a chunk, the layer's recurrent state SHALL hold the FP32 `[HV][DV][DK]` state in place, and its convolution state the
+last three raw BF16 projections of each q, k and v channel in decode's `[channel][3]` layout, oldest first. Blocks SHALL
+write the new convolution state to a separate tail, which the call then copies, because value heads that share a key head
+read the same q and k channels.
+
+#### Scenario: Chunk shorter than the convolution's reach
+- **WHEN** a chunk holds one token
+- **THEN** each channel's convolution state is its two newest earlier values followed by the token's projection, bitwise as decode leaves it
+
+#### Scenario: Decode continues after a chunk
+- **WHEN** a decode step runs after a chunk of 100 tokens
+- **THEN** its output matches the one after 100 decode steps within tolerance
+
+### Requirement: The GDN prefill call refuses unusable buffers
+
+Before launching, the call SHALL refuse a chunk of 0 tokens or more than planned, a buffer that is too small, null,
+misaligned or wraps past the end of memory, and a written buffer that overlaps any other. The error SHALL name the buffer.
+
+#### Scenario: Tail over the convolution state
+- **WHEN** the convolution tail overlaps the layer's convolution state
+- **THEN** the call fails before any launch and names both buffers
+
+#### Scenario: Short output
+- **WHEN** the output buffer holds one row less than the chunk
+- **THEN** the call fails before any launch, and names the output, its bytes and the bytes needed
+
+### Requirement: The GDN prefill kernel's norms and gates stay finite
+
+`gdn_prefill` SHALL match decode's results for q or k elements of 2^57 or more, for outputs whose squares pass FP32, and for
+every gate input `gdn_recurrence` covers, at any place in a 16-token block. A decay that underflows FP32 SHALL count as 0
+and SHALL NOT change the decays of the tokens after it.
+
+#### Scenario: Extreme token inside a block
+- **WHEN** token 5 of a block has q[0] = 2^64, or k[0] = 2^64, or A_log = 128 with a = -128, and the other tokens are ordinary
+- **THEN** every output of the block and the state are finite and match the f64 reference
+
+#### Scenario: Full decay followed by ordinary tokens
+- **WHEN** token 3 has a = 2^100, so its decay is 0, and tokens 4 to 15 have ordinary gates
+- **THEN** the outputs of tokens 4 to 15 match the f64 reference, where a plain running sum of the exponents loses their decays
+
+### Requirement: The GDN prefill kernel states where its block form ends
+
+`gdn_prefill` SHALL be exact to tolerance while the largest state value times the largest scaled q or k value stays below
+2^120. Errors SHALL scale with the largest state value a head held during a block, so where updates (not the decay) shrink a
+head's state by more than 32 times within a block, `gdn_prefill` MAY differ from decode by more than the tolerance relative
+to the new state. The kernel's documentation SHALL say so.
+
+#### Scenario: An update that cancels a large state value
+- **WHEN** a state row holds 2^24 and 2^-4 and one token's update cancels the 2^24
+- **THEN** the new state is finite and within 1/64 of 2^24, and the decode kernel remains the one that keeps the 2^-4 exactly
+
+### Requirement: The GDN prefill kernel states what TF32 costs a cancelling query
+
+`gdn_prefill` rounds the state to TF32 for its products. Where every output of a head cancels to less than about 2^-11 of its
+terms `h_i q_i`, that rounding can be as large as the output, and `gdn_prefill` MAY differ from decode by up to the whole
+output. The kernel's documentation SHALL say so.
+
+#### Scenario: A state that differs from its cancelling value by 2^-12
+- **WHEN** a head's state rows are all [1 + 2^-12, -1, 0, ...] and one token's q has equal values in those two columns
+- **THEN** decode gives a small output that the output norm scales up, `gdn_prefill` may give 0, and the documentation names the case
+
+### Requirement: The GDN prefill kernel's two warp groups meet at unaligned barriers
+
+Barriers that the state warps and the preparation warps reach in different code SHALL NOT use PTX's `.aligned` form, which
+requires every thread of the block to execute the same barrier instruction.
+
+#### Scenario: Emitted source
+- **WHEN** the Flash Next source is generated
+- **THEN** no barrier inside `gdn_prefill`'s two branches is `.aligned` or `__syncthreads()`
+
+### Requirement: The width-M HyperConnection down combines and normalizes each token once
+
+The width-M HyperConnection down SHALL run as two kernels. `hc_down_pre_m<M>` SHALL compute each token's combined state
+and normalized streams once, for both down linears. The row kernels `gemv_hc_down_*_m<M>` SHALL then project the
+normalized streams, loading each weight once for all M tokens. Each token's outputs SHALL have the bits of the M = 1 down
+kernel run on that token alone.
+
+#### Scenario: Width 5 kernels
+- **WHEN** Flash Next is generated with `--verify-rows 5`
+- **THEN** the manifest lists one `hc_down_pre_m5`, `generated`, with a grid of 20 blocks of 320 threads and the arguments `state`, `block_output`, `injection`, `norm_weight`, `state_out` and `normalized`
+- **AND** `gemv_hc_down_inject_m5` and `gemv_hc_down_final_m5` take their weights, `normalized` and `y`
+
+#### Scenario: Same bits as M = 1 per token
+- **WHEN** the two width-8 kernels run on 8 tokens, with or without a pending combine
+- **THEN** each token's three outputs equal the M = 1 down kernel's on that token, bit for bit
+
+#### Scenario: No verify width
+- **WHEN** Flash Next is generated without `--verify-rows`
+- **THEN** the manifest lists no `hc_down_pre_m<M>`
+
+### Requirement: The width-M HyperConnection down does not declare step inputs constant
+
+Neither kernel of the width-M HyperConnection down SHALL declare a buffer that an earlier kernel of the step writes as
+`const T* __restrict__`. The assembler may move a load of such a parameter above the wait on the previous kernel. The
+kernels' weights MAY be declared so.
+
+#### Scenario: Step inputs are plain pointers
+- **WHEN** the source of the width down kernels is read for any width from 2 to 8, in either storage
+- **THEN** `state`, `block`, `inj` and `normed` are declared `const bf16*` without `__restrict__`, and none is named before `pdl_entry()`
+
+### Requirement: The 12-bit HyperConnection down row kernel decodes each weight once per launch
+
+The width-M row kernel for a down linear stored in 12 bits SHALL rebuild each weight's exact BF16 bits once per launch,
+before it waits on the previous kernel, and use them for all M tokens. Each token SHALL get the BF16 row kernel's
+projection in its order.
+
+#### Scenario: Same bits as the 12-bit M = 1 kernel
+- **WHEN** the 12-bit width-8 down kernels run on 8 tokens
+- **THEN** each token's three outputs equal the 12-bit M = 1 kernel's on that token, bit for bit
+
+#### Scenario: Escapes decoded once
+- **WHEN** a packed row has escaped weights, including in the first and last columns of a stream
+- **THEN** every token of the row kernel gets the escaped weight's bits, read once per launch
+
+### Requirement: The shared expert at prefill runs on the checkpoint's MXFP8 weights
+
+At prefill the shared expert SHALL read the MXFP8 weight bytes that decode reads, with no other copy of them. For each token it SHALL quantize x to MXFP8, run the gate·up GEMM, take SiLU of gate times up rounded to BF16, quantize that, and run the down GEMM. Its output SHALL be gated by `sigmoid(x · w_gate)`, with x in BF16, and written into the layer accumulator before the routed experts add into it.
+
+#### Scenario: Shared gate closed
+- **WHEN** a token's shared gate logit is -200 and its shared output is finite
+- **THEN** the token's layer output equals its routed sum alone
+
+#### Scenario: Shared output seeds the accumulator
+- **WHEN** a layer call whose shared and routed contributions are all finite starts on an accumulator holding NaN
+- **THEN** no NaN reaches the output, because the gated shared output overwrites the accumulator before any routed add
+
+#### Scenario: Flash Next's kernels
+- **WHEN** Flash Next is generated with a MoE-layer prefill plan
+- **THEN** the manifest lists `gemm_shared_gate_up`, `gemm_shared_down` and `quant_mx8_rows` once each, and no BF16 GEMM of the shared expert and no kernel that copies its weights

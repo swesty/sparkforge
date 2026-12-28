@@ -227,7 +227,7 @@ enum Cmd {
         shared_draft_prompt: Vec<u32>,
     },
     /// Text generation on a Spark. Dense BF16 uses batched prefill and supports reference
-    /// checks. Flash Next NVFP4 uses one CUDA graph replay per prompt and decode token.
+    /// checks. Flash Next NVFP4 uses one CUDA graph per prompt chunk and one replay per decode token.
     #[cfg(feature = "cuda")]
     Generate {
         /// Checkpoint directory containing config.json and the safetensors
@@ -257,6 +257,10 @@ enum Cmd {
         /// Also time the prefill of prompts of these lengths (the prompt repeated), from an empty cache
         #[arg(long, value_delimiter = ',')]
         bench_prefill: Vec<usize>,
+        /// Flash Next: ingest the prompt with one decode step per token instead of prompt chunks. Slow,
+        /// and not the same arithmetic: decode keeps activations in BF16 that chunks round to FP8 and FP4
+        #[arg(long)]
+        token_by_token: bool,
         #[arg(long, default_value = "/usr/local/cuda/include")]
         cuda_include: String,
         /// Also write the --bench-ctx timings (every step, median, tok/s, ceiling) and the
@@ -279,7 +283,7 @@ enum Cmd {
         /// position's top-1 token, the logprob of the token a decode consumed or a score names and,
         /// on request, the residual stream at every layer boundary. Protocol: `sparkforge::serve`.
         /// Diagnostics go to stderr.
-        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "json", "no_pdl", "mtp", "mtp_index_share", "ple"])]
+        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "token_by_token", "json", "no_pdl", "mtp", "mtp_index_share", "ple"])]
         serve_steps: bool,
         /// With --serve-steps: positions the KV cache holds, the longest prefill plus its decode
         /// steps [default: 8192, or max_position_embeddings if smaller]
@@ -411,17 +415,20 @@ fn speculate_flash_next(
 #[allow(clippy::too_many_arguments)]
 fn generate_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
-    tokenizer: Option<&std::path::Path>, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
+    tokenizer: Option<&std::path::Path>, bench_prefill: &[usize], token_by_token: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
 ) -> Result<()> {
-    use sparkforge::engine::{binding::Buffer, graph::DecodeGraph, memory::DecodeMemory,
-        ple::PleHash, program::DecodeProgram};
+    use sparkforge::engine::{binding::Buffer, chunk::ChunkRunner, graph::DecodeGraph, memory::DecodeMemory,
+        ple::PleHash, prefill::{ChunkPlan, CHUNK_TOKENS}, program::DecodeProgram};
+    use anyhow::Context;
     use sparkforge::load_plan::{PleMode, PleReader};
     anyhow::ensure!(!prompt.is_empty() && steps > 0, "need a prompt and at least one step");
     anyhow::ensure!(prompt.iter().all(|&t| t < spec.vocab), "a prompt token is past the vocabulary of {}", spec.vocab);
-    let capacity = u32::try_from(prompt.len().checked_add(steps - 1)
-        .ok_or_else(|| anyhow::anyhow!("Flash Next decode capacity overflows"))?)?;
+    anyhow::ensure!(bench_prefill.iter().all(|&l| l >= 1), "a prefill length of 0");
+    anyhow::ensure!(!token_by_token || bench_prefill.is_empty(), "--bench-prefill times prompt chunks, which --token-by-token turns off");
+    let positions = prompt.len().checked_add(steps - 1).ok_or_else(|| anyhow::anyhow!("Flash Next decode capacity overflows"))?;
+    let capacity = u32::try_from(bench_prefill.iter().copied().fold(positions, usize::max))?;
     anyhow::ensure!(capacity <= spec.max_pos, "{capacity} positions exceed max_position_embeddings {}", spec.max_pos);
-    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: capacity, verify_rows: vec![], mtp: None }, storage)?;
+    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: capacity, verify_rows: vec![], mtp: None }, storage)?;
     for note in plan.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
     }
@@ -430,10 +437,23 @@ fn generate_flash_next(
     let sample = sampling.temperature > 0.0;
     let bound = program.bind_with_sampling(&manifest, sample)?;
     bound.require_complete()?;
-    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, PleMode::Disk, capacity, 1, None)?;
+    let chunk = if token_by_token {
+        None
+    } else {
+        let longest = bench_prefill.iter().copied().fold(prompt.len(), usize::max);
+        let longest = u32::try_from(longest)?;
+        let chunk = ChunkPlan::new(&program, &bound, longest).and_then(|chunk| chunk.require_complete().map(|()| chunk))
+            .context("this model's prompt cannot run in chunks; --token-by-token ingests it with decode's kernels")?;
+        let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+        println!("prefill plan: chunks of up to {} tokens: {:.1} MiB of values between stages, {:.1} MiB of MoE scratch",
+            chunk.tokens(), mib(chunk.values().bytes()), mib(chunk.moe_scratch()));
+        Some(chunk)
+    };
+    let threads = if chunk.is_some() { PleReader::CHUNK_THREADS } else { 1 };
+    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, PleMode::Disk, capacity, 1, chunk)?;
     let table = &memory.weights().ple_table;
     let hash = PleHash::new(spec, checkpoint, table)?;
-    let mut reader = PleReader::new(PleReader::MAX_DEPTH)?;
+    let mut reader = PleReader::with_threads(PleReader::MAX_DEPTH, threads)?;
     let (row_count, row_bytes) = table.gather_size(1)?;
     let mut rows = Vec::with_capacity(row_count);
     let mut packed = vec![0; usize::try_from(row_bytes)?];
@@ -452,63 +472,121 @@ fn generate_flash_next(
     } else {
         None
     };
+    // What the header holds before a prompt of `len` tokens, besides zeros. The arena initializes the
+    // RNG offset to zero, and forced prompt replays leave it there.
+    let header = |len: usize| -> Result<Vec<(&'static str, Vec<u8>)>> {
+        let Some(seed) = seed else { return Ok(vec![]) };
+        Ok(vec![("temperature", f64::from(sampling.temperature).to_le_bytes().to_vec()), ("seed", seed.to_le_bytes().to_vec()),
+            ("sample_start", u32::try_from(len - 1)?.to_le_bytes().to_vec())])
+    };
     let admission = memory.admit()?;
     let engine = sparkforge::runtime::Engine::load(&manifest, cuda_include)?;
-    let stream = engine.ctx().new_stream()?;
+    // SAFETY: everything below runs on the engine's one new stream. cudarc's events would be recorded
+    // inside the prompt chunks' graphs.
+    unsafe { engine.ctx().disable_event_tracking() };
+    let engine = engine.on_new_stream()?;
+    let stream = engine.stream().clone();
     let device = memory.allocate(&stream, checkpoint, &admission)?;
-    drop(admission);
     // Startup cost, which SHA-1269's page-cache advice trades against the driver's allocations.
     println!("load: checkpoint opened in {open_secs:.1} s, weights copied in {:.1} s and read back in {:.1} s",
         device.weights.load_secs, device.weights.verify_secs);
     // The binder and arena use the same manifest, exact checkpoint, and address layout.
     let mut graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device, pdl)? };
     println!("PDL: {} of {} launches behind programmatic edges", graph.programmatic_edges(), bound.launches.len());
-    graph.write_header("position", &0u32.to_le_bytes())?;
     if let Some(seed) = seed {
-        // The arena initializes the RNG offset to zero. Forced prompt replays leave it there.
-        graph.write_header("temperature", &f64::from(sampling.temperature).to_le_bytes())?;
-        graph.write_header("seed", &seed.to_le_bytes())?;
-        graph.write_header("sample_start", &u32::try_from(prompt.len() - 1)?.to_le_bytes())?;
         println!("temperature: {}, seed: {seed}", sampling.temperature);
     }
-    let mut step = |graph: &mut DecodeGraph<'_>, history: &[u32], forced: Option<u32>| -> Result<()> {
-        if let Some(token) = forced {
-            graph.write_header("token", &token.to_le_bytes())?;
-        }
-        hash.rows(history, &mut rows)?;
-        reader.gather(table, checkpoint, &rows, &mut packed)?;
-        graph.write_ple_rows(&packed)?;
-        // Position starts at zero and exactly one replay runs for each checked input position.
-        // The token is either validated above or produced by the vocabulary-bounded sampler.
-        unsafe { graph.replay() }?;
-        Ok(())
-    };
     if let Some(decoder) = &decoder {
         println!("prompt ({} tokens): {:?}", prompt.len(), decoder.decode(prompt));
     }
-    let t0 = std::time::Instant::now();
-    for (i, &token) in prompt.iter().enumerate() {
-        step(&mut graph, &prompt[..=i], Some(token))?;
-    }
-    // Disk-backed PLE needs the next token on the host.
     let read_token = |graph: &mut DecodeGraph<'_>| -> Result<u32> {
         let bytes = graph.read(Buffer::Header("token"))?;
         Ok(u32::from_le_bytes(bytes[..4].try_into()?))
     };
-    let first = read_token(&mut graph)?;
-    let ttft = t0.elapsed().as_secs_f64();
+    // One replay on the last token of `history`, which the header already holds.
+    let mut step = |reader: &mut PleReader, graph: &mut DecodeGraph<'_>, history: &[u32]| -> Result<()> {
+        hash.rows(history, &mut rows)?;
+        reader.gather(table, checkpoint, &rows, &mut packed)?;
+        graph.write_ple_rows(&packed)?;
+        // Position starts at zero and exactly one replay runs for each checked input position after the
+        // chunks'. The token is either validated above or produced by the vocabulary-bounded sampler.
+        unsafe { graph.replay() }
+    };
+    // Ends with the first output token on the host, which a disk-backed PLE table needs there anyway.
+    let first = if let Some(chunk) = memory.chunk() {
+        let t = std::time::Instant::now();
+        let mut runner = ChunkRunner::new(&engine, &manifest, &program, &bound, &memory, graph.device(), chunk)?;
+        engine.stream().synchronize()?;
+        drop(admission);
+        println!("load: prompt chunk memory and shared-expert copies in {:.1} s", t.elapsed().as_secs_f64());
+        let mut ids = Vec::new();
+        // One prompt from an empty state: its first output token, the time to it and the part of that
+        // spent reading PLE rows. The reads of chunks after the first run beside the GPU.
+        let mut ingest = |tokens: &[u32]| -> Result<(u32, f64, f64)> {
+            // SAFETY: the decode graph is lent to the runner, so nothing else uses its memory.
+            unsafe { runner.clear() }?;
+            for (name, bytes) in header(tokens.len())? {
+                runner.write_header(name, &bytes)?;
+            }
+            engine.stream().synchronize()?;
+            let (t, mut read) = (std::time::Instant::now(), 0.0);
+            // SAFETY: as above, and the state was just cleared.
+            unsafe {
+                runner.ingest(tokens, |range, out| {
+                    let t = std::time::Instant::now();
+                    hash.chunk_rows(tokens, range, &mut ids)?;
+                    reader.gather(table, checkpoint, &ids, out)?;
+                    read += t.elapsed().as_secs_f64();
+                    Ok(())
+                })
+            }?;
+            Ok((runner.token()?, t.elapsed().as_secs_f64(), read))
+        };
+        let tokens = chunk.tokens();
+        // Before the benchmark, so that this read of its PLE rows is as cold as the page cache is.
+        let mut result = ingest(prompt)?;
+        println!("Flash Next: {:.1} ms to first token ({} prompt tokens in chunks of up to {tokens}, {:.0} tok/s; {:.1} ms reading PLE rows)",
+            result.1 * 1e3, prompt.len(), prompt.len() as f64 / result.1, result.2 * 1e3);
+        for &l in bench_prefill {
+            let repeated: Vec<u32> = prompt.iter().copied().cycle().take(l).collect();
+            ingest(&repeated)?;
+            let (mut secs, mut read) = (0.0, 0.0);
+            for _ in 0..BENCH_PREFILLS {
+                let (_, s, r) = ingest(&repeated)?;
+                (secs, read) = (secs + s / BENCH_PREFILLS as f64, read + r / BENCH_PREFILLS as f64);
+            }
+            println!("prefill {l} tokens: {:.1} ms to the first token, {:.0} tok/s ({:.1} ms reading PLE rows from the page cache; chunks of up to {tokens}, mean of {BENCH_PREFILLS} after a warm-up)",
+                secs * 1e3, l as f64 / secs, read * 1e3);
+        }
+        if !bench_prefill.is_empty() {
+            // Decode continues from the prompt's own state.
+            result = ingest(prompt)?;
+        }
+        result.0
+    } else {
+        drop(admission);
+        for (name, bytes) in header(prompt.len())? {
+            graph.write_header(name, &bytes)?;
+        }
+        let t = std::time::Instant::now();
+        for (i, token) in prompt.iter().enumerate() {
+            graph.write_header("token", &token.to_le_bytes())?;
+            step(&mut reader, &mut graph, &prompt[..=i])?;
+        }
+        let first = read_token(&mut graph)?;
+        println!("Flash Next: {:.1} ms to first token ({} prompt tokens, token-by-token)", t.elapsed().as_secs_f64() * 1e3, prompt.len());
+        first
+    };
     let decode_start = std::time::Instant::now();
     let mut history = prompt.to_vec();
     let mut output = vec![first];
     for _ in 1..steps {
         let current = *output.last().expect("there is a first token");
         history.push(current);
-        step(&mut graph, &history, None)?;
+        step(&mut reader, &mut graph, &history)?;
         output.push(read_token(&mut graph)?);
     }
     let duration = decode_start.elapsed().as_secs_f64();
-    println!("Flash Next: {:.1} ms to first token ({} prompt tokens, token-by-token)",
-        ttft * 1e3, prompt.len());
     if steps > 1 {
         println!("decode: {:.2} tok/s ({} replays, {:.2} tok/s planner ceiling)",
             (steps - 1) as f64 / duration, steps - 1, plan.budget.decode_tok_s_ceiling);
@@ -518,30 +596,6 @@ fn generate_flash_next(
         println!("output: {:?}", decoder.decode(&output));
     }
     Ok(())
-}
-
-/// `generate --bench-prefill` on Flash Next: plans batched ingestion of a `longest`-token prompt,
-/// prints the memory it needs and fails naming the stages that have no chunk kernel. Nothing is
-/// allocated.
-#[cfg(feature = "cuda")]
-fn bench_prefill_flash_next(spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, longest: usize, storage: plan::Bf16Storage) -> Result<()> {
-    use sparkforge::engine::{memory::DecodeMemory, prefill::{chunks, ChunkPlan, CHUNK_TOKENS}, program::DecodeProgram};
-    let prompt = u32::try_from(longest)?;
-    anyhow::ensure!(prompt <= spec.max_pos, "{prompt} positions exceed max_position_embeddings {}", spec.max_pos);
-    let split = chunks(longest, CHUNK_TOKENS as usize)?;
-    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: prompt, verify_rows: vec![], mtp: None }, storage)?;
-    let manifest = codegen::generate(&plan);
-    let program = DecodeProgram::from_resolved_plan(&plan)?;
-    let bound = program.bind(&manifest)?;
-    let chunk = ChunkPlan::new(&program, &bound, prompt)?;
-    let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
-    println!("prefill plan: {prompt} tokens in {} chunk(s) of at most {}: {:.1} MiB of values between stages, {:.1} MiB of MoE scratch, {:.1} MiB of BF16 shared experts",
-        split.len(), chunk.tokens(), mib(chunk.values().bytes()), mib(chunk.moe_scratch()), mib(chunk.shared_copies()));
-    let decode = DecodeMemory::prepare(&program, &bound, checkpoint, sparkforge::load_plan::PleMode::Disk, prompt, 1, None)?.total_bytes();
-    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, sparkforge::load_plan::PleMode::Disk, prompt, 1, Some(chunk))?;
-    println!("prefill plan: {:.2} GiB in all, {:.2} GiB without batched prefill, before the scratch of the missing kernels", gib(memory.total_bytes()), gib(decode));
-    memory.chunk().expect("prepared with a chunk").require_complete()?;
-    anyhow::bail!("Flash Next batched prefill is planned but `generate` does not run it yet")
 }
 
 /// `generate --serve-steps`: loads a dense BF16 checkpoint as `generate` does, with a KV cache of
@@ -588,7 +642,7 @@ struct Speculate {
 
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage, speculate: Speculate) -> Result<()> {
+fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], token_by_token: bool, cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage, speculate: Speculate) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
@@ -613,13 +667,11 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     if spec.hybrid.is_some() {
         anyhow::ensure!(check == 0 && bench_ctx.is_empty(),
             "Flash Next generation currently supports text decode without reference checks or context sweeps");
-        if let Some(&longest) = bench_prefill.iter().max() {
-            return bench_prefill_flash_next(&spec, &ck, longest, storage);
-        }
         let open_secs = opened.elapsed().as_secs_f64();
-        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, cuda_include, sampling, pdl, storage);
+        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, bench_prefill, token_by_token, cuda_include, sampling, pdl, storage);
     }
     anyhow::ensure!(pdl, "--no-pdl applies to Flash Next decode graphs");
+    anyhow::ensure!(!token_by_token, "--token-by-token applies to Flash Next prompts");
     // The dense runtime has no eligible linear: say so, as the plan does, and run as stored.
     for note in plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None }, storage)?.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
@@ -876,6 +928,31 @@ fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan
 /// The prefill plans every kind of model can have: the MXFP8 GEMMs, then the MoE layer's.
 fn print_moe_prefill(p: &plan::Plan) {
     for t in &p.mx8_gemm { println!("  {:<16} M={:<5} N={:<6} K={:<6} MXFP8 tile {}x{}x{} stages {} warps {} smem {:>6} ctas/SM {} L2 group {}", t.linear, t.m, t.n, t.k, t.bm, t.bn, t.bk, t.stages, t.warps, t.smem_bytes, t.ctas_per_sm, t.group_n); }
+    if let Some(i) = &p.input_prefill {
+        println!("\nInput stages at prefill (token embedding, PLE rows, projections and gated convolution; chunks of up to {} tokens):", i.tokens);
+        for t in [&i.key, &i.value] {
+            println!("  {:<24} M={:<5} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6} L2 group {}", format!("gemm_{}", t.linear),
+                t.m, t.n, t.k, t.bm, t.bn, t.bk, t.stages, t.warps, t.smem_bytes, t.group_n);
+        }
+        println!("  ple_prefill_apply: {} blocks, {} per stream and position residue", i.apply_blocks, i.apply_blocks / (i.streams * i.dilation));
+    }
+    if let Some(x) = &p.hc_prefill {
+        println!("\nHyperConnection mixers at prefill (combine and norm factors, down, up with the gated mean; chunks of up to {} tokens{}):", x.tokens,
+            if x.unpack { "; 12-bit down weights unpacked once per mixer" } else { "" });
+        for (name, t, n, k) in [("hc_prefill_down", &x.down, x.lowrank + x.streams, x.streams * x.hidden), ("hc_prefill_up", &x.up, x.streams * x.hidden, x.lowrank)] {
+            println!("  {name:<24} M={:<5} N={n:<6} K={k:<6} {} tokens a block, K {} stages {} smem {:>6} blocks/SM {}", x.tokens, t.tokens, t.k, t.stages, t.smem_bytes, t.blocks_per_sm);
+        }
+    }
+    if let Some(x) = &p.qsa_prefill {
+        println!("\nQSA at prefill (K/V and index prep, top {} groups a token, gated attention; chunks of up to {} tokens, {} tokens a block):", x.group_budget, x.tokens, plan::QSA_PREFILL_TOKENS);
+        println!("  qsa_prefill_select       threads {} smem {:>6} blocks/SM 1", x.select_threads, x.select_smem_bytes);
+        println!("  qsa_prefill_attention    threads {} smem {:>6} blocks/SM {}, one block per K/V head", x.attention_threads, x.attention_smem_bytes, x.attention_blocks_per_sm);
+    }
+    if let Some(d) = &p.gdn_prefill {
+        println!("\nGated DeltaNet at prefill (conv1d, norms, gates, delta rule and output norm; chunks of up to {} tokens):", d.tokens);
+        println!("  gdn_prefill: {} blocks (one per value head), {} state and {} preparation warps, {} tokens a step, smem {} B, conv tail {} B",
+            d.ctas, d.state_warps, d.prep_warps, d.block_tokens, d.smem_bytes, d.conv_state_bytes);
+    }
     let Some(g) = &p.moe_prefill else { return };
     println!("\nGrouped W4A4 prefill of the routed experts (mma.sync kind::mxf4nvf4, chunks of up to {} tokens, {} blocks per SM, smem <= {} B):", g.tokens,
         plan::MOE_PREFILL_BLOCKS_PER_SM, plan::smem_for_blocks_per_sm(plan::MOE_PREFILL_BLOCKS_PER_SM, &p.target));
@@ -885,15 +962,20 @@ fn print_moe_prefill(p: &plan::Plan) {
         g.hidden, g.inter, g.bm, g.bn, g.bk, g.down_stages, g.warps, g.down_smem, g.max_tiles, g.down_group, g.down_group, g.hidden / g.bn);
     let Some(l) = &p.moe_layer_prefill else { return };
     let s = &l.scratch;
-    println!("\nMoE layer at prefill (router, top-k, device route table, shared expert on its BF16 copy; scratch {} B for {} tokens):", s.total(), l.tokens);
-    for (t, out) in [(&l.router, "f32 logits"), (&l.shared_gate_up, "bf16"), (&l.shared_down, "bf16")] {
-        println!("  {:<24} M={:<5} N={:<6} K={:<6} tile {}x{}x{} stages {} warps {} smem {:>6} L2 group {}  {out}", format!("gemm_{}", t.linear),
-            t.m, t.n, t.k, t.bm, t.bn, t.bk, t.stages, t.warps, t.smem_bytes, t.group_n);
+    println!("\nMoE layer at prefill (router, top-k, device route table, MXFP8 shared expert; scratch {} B for {} tokens):", s.total(), l.tokens);
+    let (r, gu, dn) = (&l.router, &l.shared_gate_up, &l.shared_down);
+    for (name, [m, n, k, bm, bn, bk, stages, warps, smem, group], types) in [
+        (&r.linear, [r.m, r.n, r.k, r.bm, r.bn, r.bk, r.stages, r.warps, r.smem_bytes, r.group_n], "bf16, f32 logits"),
+        (&gu.linear, [gu.m, gu.n, gu.k, gu.bm, gu.bn, gu.bk, gu.stages, gu.warps, gu.smem_bytes, gu.group_n], "mxfp8"),
+        (&dn.linear, [dn.m, dn.n, dn.k, dn.bm, dn.bn, dn.bk, dn.stages, dn.warps, dn.smem_bytes, dn.group_n], "mxfp8"),
+    ] {
+        println!("  {:<24} M={m:<5} N={n:<6} K={k:<6} tile {bm}x{bn}x{bk} stages {stages} warps {warps} smem {smem:>6} L2 group {group}  {types}", format!("gemm_{name}"));
     }
     println!("  routing: {} blocks of {} tokens, {} per-block expert counts, route table for <= {} M-tiles", l.route_blocks, l.route_block,
         u64::from(l.route_blocks) * u64::from(l.experts), l.max_tiles);
-    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gate·up {} act {} out {}", s.logits, s.ids, s.weights, s.counts,
-        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gate_up, s.shared_act, s.shared_out);
+    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gate·up {} act {} out {} quantized {}", s.logits, s.ids, s.weights, s.counts,
+        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gate_up, s.shared_act, s.shared_out,
+        s.shared_x_values + s.shared_x_scales + s.shared_act_values + s.shared_act_scales);
 }
 
 fn print_plan(p: &plan::Plan) {
@@ -1247,7 +1329,7 @@ fn main() -> Result<()> {
             serve_steps(&dir, capacity, &cuda_include)?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, cuda_include, json, no_pdl, capacity, bf16_storage, mtp, mtp_index_share, ple, .. } => {
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, cuda_include, json, no_pdl, capacity, bf16_storage, mtp, mtp_index_share, ple, .. } => {
             // clap's `requires` counts a flag's default `false` as present, so this is checked here.
             anyhow::ensure!(capacity.is_none(), "--capacity applies only to --serve-steps");
             let ple = sparkforge::speculation::ple_mode(mtp, ple.map(|p| match p {
@@ -1255,7 +1337,7 @@ fn main() -> Result<()> {
                 PleArg::Resident => sparkforge::load_plan::PleMode::Resident,
             }))?;
             let spec = Speculate { mtp, index_share: mtp_index_share.map(|s| matches!(s, Switch::On)), ple };
-            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
+            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes, mtp_prompt, verify_prompt, shared_draft_prompt } => {

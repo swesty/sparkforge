@@ -20,9 +20,10 @@ fn entry<'a>(g: &'a Generated, name: &str) -> &'a KernelEntry {
 
 /// The kernels besides the MTP layer's that only speculation runs.
 /// `moe_router_m8` is the target's router kernel at the MTP prefill's 8 rows (design D7), which the
-/// target's own widths lack.
-const SPECULATION_ONLY: [&str; 11] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy",
-    "accept_sampled", "state_select", "ple_history_save", "qsa_sparse_attention_shared", "qsa_draft_selection", "moe_router_m8"];
+/// target's own widths lack, and `hc_down_pre_m8` the pre-pass its mixers' 8-row downs run behind (SHA-1336).
+const SPECULATION_ONLY: [&str; 12] = ["ple_ngram_rows", "verify_row_positions", "argmax_rows", "sample_rows_partials", "accept_greedy",
+    "accept_sampled", "state_select", "ple_history_save", "qsa_sparse_attention_shared", "qsa_draft_selection", "moe_router_m8",
+    "hc_down_pre_m8"];
 
 fn source(g: &Generated) -> &str {
     &g.files[0].1

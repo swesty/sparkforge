@@ -48,16 +48,22 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 /// merged after it (SHA-777: Flash Next's `moe_layer_prefill` and its layer kernels, Inkling's note
 /// that it gets none; the other two are unchanged), SHA-1323's change to the grouped prefill GEMMs
 /// of both, the MXFP8 prefill GEMMs (SHA-776: Flash Next's `mx8_gemm` and their kernels; the
-/// other three are unchanged), and SHA-775's QSA indexer ring with a slot count of its own (Flash
-/// Next's source only: R slots and the same sum without a width): the first 16 hex digits of
-/// plan.json's SHA-256 and the cache key.
+/// other three are unchanged), the token embedding and PLE prefill stages (SHA-1364: Flash Next's
+/// `input_prefill` and its kernels; the other three are unchanged), the mixers at prefill
+/// (SHA-1360: Flash Next's `hc_prefill` and its kernels; the other three are unchanged), QSA at
+/// prefill (SHA-757: Flash Next's `qsa_prefill` and its kernels; the other three are unchanged), Gated DeltaNet
+/// at prefill (SHA-778: Flash Next's `gdn_prefill` and its kernel; the other three are unchanged), and the MXFP8 shared expert in
+/// the MoE-layer prefill plan (SHA-1349: Flash Next loses three BF16 kernels, and Inkling's note that it has no such plan is
+/// reworded; the other two are unchanged). SHA-1407 changes only the source of `qsa_prefill_attention`, and SHA-775 only Flash Next's source (its QSA indexer ring with a
+/// slot count of its own: R slots and the same sum without a width). The digests are the
+/// first 16 hex digits of plan.json's SHA-256 and the cache key.
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
     for (config, key, plan_digest) in [
-        ("configs/inkling-2-mini.json", "70143d967806720d", "264fdc34e976b4a0"),
+        ("configs/inkling-2-mini.json", "70143d967806720d", "0a7819f2a6c209ff"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "460b3cb6d7ad8f58", "2186f1e9a65f45c0"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "d3feb9a491999655", "29e43cd1a8cb5371"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();
@@ -273,8 +279,10 @@ fn a_12_bit_lm_head_has_12_bit_width_variants() {
     assert_eq!(codegen::kernel_body(src, "gemv_lm_head"), codegen::kernel_body(&plain.files[0].1, "gemv_lm_head"));
 }
 
-/// The HyperConnection kernels get width variants with their M = 1 launch (design D2), and every
-/// width kernel uses `hc_down_inject`'s N as the token stride of the down output.
+/// The HyperConnection kernels get width variants with their M = 1 grid and block (design D2), and
+/// every width kernel uses `hc_down_inject`'s N as the token stride of the down output. The up keeps
+/// the M = 1 arguments; a down takes only its weights, the normalized streams and its output, behind
+/// the one `hc_down_pre_m<M>` both downs share.
 #[test]
 fn flash_next_hyperconnection_kernels_have_width_variants() {
     let p = widths(FLASH_NEXT, &[5]).unwrap();
@@ -284,9 +292,58 @@ fn flash_next_hyperconnection_kernels_have_width_variants() {
         let w = variant(&p, m1, 5);
         assert_eq!((w.hc.as_ref().unwrap().kind, w.grid), (kind, one(&p, m1).grid), "{m1}");
         let (a, b) = (g.kernels.iter().find(|k| k.entry == format!("gemv_{m1}")).unwrap(), g.kernels.iter().find(|k| k.entry == format!("gemv_{m1}_m5")).unwrap());
-        assert_eq!((b.status, &b.args, b.grid, b.block, b.dyn_smem), ("generated", &a.args, a.grid, a.block, a.dyn_smem), "{m1}");
+        let args = if kind == "down" { codegen::HC_DOWN_ROWS_ARGS.to_vec() } else { a.args.clone() };
+        assert_eq!((b.status, &b.args, b.grid, b.block, b.dyn_smem), ("generated", &args, a.grid, a.block, a.dyn_smem), "{m1}");
         let ns = src.split(&format!("namespace gemv_{m1}_m5_ns {{\n")).nth(1).unwrap();
         assert!(ns.split('}').next().unwrap().contains(", M = 5, YS = 324;"), "{m1}");
+    }
+    let pre: Vec<_> = g.kernels.iter().filter(|k| k.entry.starts_with("hc_down_pre")).collect();
+    assert_eq!(pre.len(), 1, "both downs run behind one kernel");
+    // One CTA per token and stream, 8 elements of the stream a thread.
+    assert_eq!((pre[0].entry.as_str(), pre[0].status, pre[0].grid, pre[0].block, pre[0].dyn_smem), ("hc_down_pre_m5", "generated", [5 * 4, 1, 1], 2560 / 8, 0));
+    assert_eq!(pre[0].args, codegen::HC_DOWN_PRE_ARGS.to_vec());
+    assert!(src.contains("namespace hc_down_pre_m5_ns {\nconstexpr int H = 2560, S = 4, R = S * H, HC = H / 8, NW = HC / 32, M = 5, YS = 324;"));
+    // No widths, no pre-pass: M = 1 keeps its one kernel.
+    assert!(!codegen::generate(&widths(FLASH_NEXT, &[]).unwrap()).kernels.iter().any(|k| k.entry.starts_with("hc_down_pre")));
+}
+
+/// The parameters of kernel `entry` in `src`, one string each.
+fn params(src: &str, entry: &str) -> Vec<String> {
+    let at = src.find(&format!("\n{entry}(")).unwrap_or_else(|| panic!("{entry} has source")) + entry.len() + 2;
+    let end = at + src[at..].find(") {").expect("a parameter list");
+    src[at..end].split(',').map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
+}
+
+/// Each of the width down's kernels reads only constants before its wait, and declares no buffer an
+/// earlier kernel writes `__restrict__`: `ptxas` may move a load of such a parameter above the wait,
+/// which the source order cannot show. Its weights stay `__restrict__`. Every width, both storages.
+#[test]
+fn a_width_down_reads_step_inputs_only_after_its_wait() {
+    for storage in [plan::Bf16Storage::Auto, plan::Bf16Storage::Checkpoint] {
+        let p = plan::build_stored(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: (2..=8).collect(), mtp: None }, storage).unwrap();
+        let g = codegen::generate(&p);
+        let src = &g.files[0].1;
+        for m in 2..=8 {
+            for (entry, inputs, constants) in [
+                (format!("hc_down_pre_m{m}"), vec!["state", "block", "inj"], 1),
+                (format!("gemv_hc_down_inject_m{m}"), vec!["normed"], if storage == plan::Bf16Storage::Auto { 6 } else { 2 }),
+                (format!("gemv_hc_down_final_m{m}"), vec!["normed"], if storage == plan::Bf16Storage::Auto { 6 } else { 2 }),
+            ] {
+                assert!(g.pdl.contains(&entry), "{entry} waits");
+                let ps = params(src, &entry);
+                for name in &inputs {
+                    assert!(ps.contains(&format!("const bf16* {name}")), "{entry}: {name} is a plain pointer in {ps:?}");
+                }
+                assert_eq!(ps.iter().filter(|p| p.starts_with("const ") && p.contains("__restrict__")).count(), constants, "{entry}: {ps:?}");
+                let body = codegen::kernel_body(src, &entry).unwrap();
+                let before = &body[..codegen::first_wait(body).unwrap()];
+                // Names, a vector's `.y` component left out.
+                let names: Vec<&str> = before.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).collect();
+                for name in inputs.iter().chain(&["y", "state_out", "norm_out"]) {
+                    assert!(!names.contains(name), "{entry} names {name} before its wait");
+                }
+            }
+        }
     }
 }
 
@@ -566,7 +623,7 @@ fn hc_width_prologue<'a>(src: &'a str, down: &str) -> Option<&'a str> {
 }
 
 /// Under `auto` storage Flash Next's HyperConnection down linears are stored in 12 bits, and their
-/// width variants are generated with the 12-bit kernel's arguments: the 12-bit fill of the width
+/// width variants are generated with the 12-bit form's weight arguments: the 12-bit fill of the width
 /// template, which decodes the row's weights before the dependency wait. The checkpoint storage's
 /// BF16 down variants are generated with the BF16 arguments and no decode.
 #[test]
@@ -581,7 +638,7 @@ fn a_12_bit_hyperconnection_down_width_is_generated() {
     for down in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5"] {
         let k = g.kernels.iter().find(|k| k.entry == down).unwrap_or_else(|| panic!("{down} is in the manifest"));
         assert_eq!(k.status, "generated", "{down}");
-        assert_eq!(k.args, codegen::HC_DOWN_BF12_ARGS.to_vec(), "{down}");
+        assert_eq!(k.args, codegen::HC_DOWN_ROWS_BF12_ARGS.to_vec(), "{down}");
         assert!(prologue(&g, down).contains("decode8("), "{down} decodes before the wait");
     }
     assert!(!auto.notes.iter().any(|n| n.contains("stays planned: hc_down")), "{:?}", auto.notes);
@@ -597,7 +654,7 @@ fn a_12_bit_hyperconnection_down_width_is_generated() {
     let g = codegen::generate(&checkpoint);
     for down in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5"] {
         let k = g.kernels.iter().find(|k| k.entry == down).unwrap_or_else(|| panic!("{down} is in the manifest"));
-        assert_eq!((k.status, k.args.clone()), ("generated", codegen::HC_DOWN_ARGS.to_vec()), "{down} under checkpoint storage");
+        assert_eq!((k.status, k.args.clone()), ("generated", codegen::HC_DOWN_ROWS_ARGS.to_vec()), "{down} under checkpoint storage");
         assert!(!prologue(&g, down).contains("decode8("), "{down}");
     }
 }

@@ -2,6 +2,8 @@
 //! on the host. Engines are stand-ins behind the real step pipe (`serve::serve`) on a socket pair:
 //! a toy model whose logits depend on the last token and its position, with faults. The timed
 //! sequences and their references are written here in the oracle's format.
+mod common;
+
 use sha2::Digest;
 use sparkforge::gate::{Bundle, Limits, MIN_TOP1, ORACLE_FORMAT};
 use sparkforge::judge::accept::{self, Correctness, Standing};
@@ -38,11 +40,10 @@ fn argmax(l: &[f32]) -> u32 {
 
 // ---- the oracle's files ----
 
+/// A fresh private directory for one test's files, never one that already existed
+/// ([`common::dir`]; SHA-1334).
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("sparkforge-judge-timing-test-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+    common::dir(&format!("judge-timing-{name}"))
 }
 
 fn put(dir: &Path, rel: &str, bytes: &[u8]) {

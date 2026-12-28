@@ -906,23 +906,27 @@ note naming the variant, both rows-per-warp values and their CTAs per SM.
 
 ### Requirement: A grouped prefill plan carries a MoE-layer prefill plan
 
-When a model has a grouped W4A4 prefill plan, a BF16 router, a BF16 shared-expert gate of one row and an MXFP8 shared expert, its plan SHALL also hold a MoE-layer prefill plan for the same T. That plan holds three BF16 GEMM tiles from the legal-configuration search at M = T: the router (N = experts, K = hidden), shared gate·up (N = 2 × shared width, K = hidden) and shared down (N = hidden, K = shared width). Otherwise the plan SHALL carry a note naming what is missing.
+When a model has a grouped W4A4 prefill plan, a BF16 router, a BF16 shared-expert gate of one row and an MXFP8 shared expert, its plan SHALL also hold a MoE-layer prefill plan for the same T. That plan holds a BF16 GEMM tile for the router (N = experts, K = hidden) from the legal-configuration search at M = T, and the MXFP8 prefill GEMM plans of shared gate·up and down. Otherwise the plan SHALL carry a note naming what is missing.
 
 #### Scenario: Flash Next at 16K
 - **WHEN** Flash Next is planned for 16,384 prefill tokens
-- **THEN** its MoE-layer prefill plan holds tiles for 512 × 2,560, 1,280 × 2,560 and 2,560 × 640 at M = 16,384, each fitting 101,376 B of shared memory
+- **THEN** its MoE-layer prefill plan holds a BF16 tile for 512 × 2,560 and the MXFP8 plans for 1,280 × 2,560 and 2,560 × 640 at M = 16,384, each fitting 101,376 B of shared memory
 
 #### Scenario: Router stored in another format
 - **WHEN** a model with a grouped prefill plan stores its router in MXFP8
 - **THEN** it gets no MoE-layer prefill plan, and a note names the router and its format
 
+#### Scenario: Shared expert without an MXFP8 prefill GEMM
+- **WHEN** a model with a grouped prefill plan has a shared down projection that gets no MXFP8 prefill GEMM plan
+- **THEN** it gets no MoE-layer prefill plan, and a note names that projection
+
 ### Requirement: The MoE-layer prefill plan keeps its tiles out of the dense GEMM list
 
-The router and shared-expert tiles SHALL belong only to the MoE-layer prefill plan. The plan's BF16 prefill GEMM list, and the MXFP8 GEMMs `gemm_<linear>` of the shared-expert linears, SHALL stay as they are without that plan.
+The router's tile SHALL belong only to the MoE-layer prefill plan. The plan's BF16 prefill GEMM list, and the MXFP8 GEMMs `gemm_<linear>` of the shared-expert linears, SHALL stay as they are without that plan.
 
 #### Scenario: Flash Next's MXFP8 linears
 - **WHEN** Flash Next is planned for 16,384 prefill tokens
-- **THEN** its BF16 prefill GEMM list is empty, the plan notes that prefill for the model is not wired yet, and `gemm_shared_gate_up` (MXFP8) and `gemm_moe_shared_gate_up` (the layer's, on the BF16 copy) are both generated
+- **THEN** its BF16 prefill GEMM list is empty, the plan notes that prefill for the model is not wired yet, and the shared expert has one prefill GEMM for each of gate·up and down, the MXFP8 `gemm_shared_gate_up` and `gemm_shared_down`
 
 ### Requirement: The MoE-layer prefill plan routes in blocks of 32 tokens
 
@@ -939,11 +943,12 @@ The plan SHALL give the bytes of each scratch buffer for T tokens:
 - top-k ids and weights, T × k each;
 - the per-block counts;
 - the route table (rows, slot rows, M-tile entries for the plan's M-tile bound, and the tile count);
-- BF16 shared gate·up, activation and output rows.
+- BF16 shared gate·up, activation and output rows;
+- the E4M3 values and scale bytes of the quantized x and of the quantized shared activation.
 
 #### Scenario: Flash Next at 16K
 - **WHEN** Flash Next is planned for 16,384 prefill tokens
-- **THEN** the scratch includes 33,554,432 B of logits, 41,943,040 B of shared gate·up rows, 20,971,520 B of shared activations and 83,886,080 B of shared output rows, and route-table space for 1,792 M-tiles
+- **THEN** the scratch includes 33,554,432 B of logits, 41,943,040 B of shared gate·up rows, 20,971,520 B of shared activations, 83,886,080 B of shared output rows, 41,943,040 + 1,310,720 B of quantized x and 10,485,760 + 327,680 B of quantized activations, and route-table space for 1,792 M-tiles
 
 ### Requirement: MXFP8 linears get a prefill GEMM plan
 
@@ -976,3 +981,123 @@ Each MXFP8 prefill plan SHALL carry `group_n`, the most N tiles whose E4M3 weigh
 #### Scenario: Flash Next on GB10
 - **WHEN** Flash Next is planned for GB10
 - **THEN** `group_n` is 35 for `gdn_in_proj` and `qsa_in_proj`, 8 for `gdn_out_proj` and `qsa_o_proj`, 10 for `shared_gate_up` and 20 for `shared_down`
+
+### Requirement: The token embedding and PLE get a prefill plan
+
+For a hybrid model whose token embedding and PLE key and value projections are BF16 and whose n-gram table is packed NVFP4, the plan SHALL hold an input prefill plan for the planned T: a BF16 GEMM tile for each projection whose BN divides N, the block counts of the row and apply kernels, and the convolution's taps and dilation. When a format, a width or a tile rules any part out, the plan SHALL hold none of it and SHALL carry a note naming each reason.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** Flash Next is planned for 16,384 prefill tokens on GB10
+- **THEN** its input prefill plan holds tiles for 10,240 × 2,560 and 2,560 × 2,560, 288 apply blocks and 4 taps 3 tokens apart
+
+#### Scenario: BF16 embedding replaced
+- **WHEN** a hybrid model's token embedding is stored in another format
+- **THEN** it gets no input prefill plan, no input prefill kernel is generated, and a note names the embedding's format
+
+#### Scenario: Dense model
+- **WHEN** Llama 3.1 8B is planned
+- **THEN** its plan.json is unchanged and names no input prefill plan
+
+### Requirement: A prompt chunk counts the input stages as built
+
+When the plan holds an input prefill plan, the chunk plan SHALL NOT list the token embedding or the PLE as missing a kernel, and SHALL count the PLE's decoded rows, keys, values and new ring rows as scratch that lives for that stage only.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** the chunk plan is made for Flash Next at 16,384 tokens
+- **THEN** its missing kernels name neither the token embedding nor the PLE
+
+### Requirement: HyperConnection mixers get a prefill plan
+
+For a hybrid model with 4 residual streams, the plan SHALL hold a mixer prefill plan for the planned T: the token, K and stage counts of the down and up tiles, their shared memory, and whether decode stores the down weights in 12 bits. When the stream count, a width or the target's block limits rule it out, the plan SHALL hold no mixer prefill plan and SHALL carry a note naming each reason.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** Flash Next is planned for 16,384 prefill tokens on GB10
+- **THEN** its mixer prefill plan has down tiles of 128 tokens with one block per SM and up tiles of 128 tokens by 32 columns with two
+
+#### Scenario: Two streams
+- **WHEN** a hybrid model has 2 residual streams
+- **THEN** it gets no mixer prefill plan, no mixer prefill kernel is generated, and a note names the stream count
+
+#### Scenario: Dense model
+- **WHEN** Llama 3.1 8B is planned
+- **THEN** its plan.json is unchanged and names no mixer prefill plan
+
+### Requirement: A prompt chunk counts the mixers as built
+
+When the plan holds a mixer prefill plan, the chunk plan SHALL NOT list the HyperConnection mixer as missing a kernel. It SHALL count the norm factors, the partial sums and, with 12-bit down weights, one mixer's unpacked weights as scratch that lives for one mixer only.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** the chunk plan is made for Flash Next at 16,384 tokens
+- **THEN** its missing kernels do not name the HyperConnection mixer, and the mixer's scratch does not set the peak of the chunk's values
+
+### Requirement: Sparse attention gets a prefill plan
+
+For a hybrid model with gated heads of 256, 12 per K/V head, an index of 4 heads of 128 over groups of 4 positions, and MXFP8 prefill GEMMs for both QSA projections, the plan SHALL hold a QSA prefill plan for the planned T: the attention, index and projection widths, and the threads and shared memory of the selection and the attention. When a shape, the number of positions or the target's block limits rule it out, the plan SHALL hold no QSA prefill plan and SHALL carry a note naming each reason.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** Flash Next is planned for 16,384 prefill tokens on GB10
+- **THEN** its QSA prefill plan has 4 tokens a block, a group budget of 512 and two attention blocks per SM
+
+#### Scenario: Four K/V heads
+- **WHEN** a hybrid model has 24 query heads over 4 K/V heads
+- **THEN** it gets no QSA prefill plan, no QSA prefill kernel is generated, and a note names the heads
+
+#### Scenario: Dense model
+- **WHEN** Llama 3.1 8B is planned
+- **THEN** its plan.json is unchanged and names no QSA prefill plan
+
+### Requirement: A prompt chunk counts sparse attention as built
+
+When the plan holds a QSA prefill plan, the chunk plan SHALL NOT list QSA as missing a kernel. It SHALL count the projections' values, the index queries, the rotary table and the group lists as values that live for one QSA stage only.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** the chunk plan is made for Flash Next at 16,384 tokens
+- **THEN** its missing kernels do not name QSA, and the QSA stage's values overlap no value live at that stage
+
+#### Scenario: No QSA prefill plan
+- **WHEN** the plan holds no QSA prefill plan
+- **THEN** QSA is listed as missing, with the compressed keys, the raw key ring, K and V as the state it owes decode
+
+### Requirement: Gated DeltaNet layers have a prompt-chunk plan
+
+A plan with a GDN decode plan, a value head of 128 and a planned prefill GEMM for `gdn_in_proj` SHALL hold a `gdn_prefill`
+plan: one CTA per value head, 8 state warps, 8 preparation warps, blocks of 16 tokens, and its shared-memory and
+convolution-tail bytes. It SHALL exist only when an input row is a whole number of 16-byte words and the shared memory fits
+the target. A GDN model without it SHALL get a note naming the condition that fails.
+
+#### Scenario: Flash Next chunk plan
+- **WHEN** `configs/qwen3.8-flash-next-nvfp4.json` is planned
+- **THEN** `gdn_prefill` has 48 CTAs of 16 warps, blocks of 16 tokens, at most 101,376 bytes of shared memory and a 61,440-byte convolution tail
+
+#### Scenario: A value head the chunk kernel does not cover
+- **WHEN** the Flash Next config sets a value head of 64
+- **THEN** the GDN decode plan stays, there is no `gdn_prefill` plan, and a note says the chunk kernel needs value heads of 128
+
+#### Scenario: Models without GDN layers
+- **WHEN** any other shipped config is planned and emitted
+- **THEN** its plan.json and generated source are byte-identical to those before this change
+
+### Requirement: A prompt chunk counts Gated DeltaNet as built
+
+When the plan holds a `gdn_prefill` plan, the chunk plan SHALL NOT list GDN as missing a kernel. It SHALL count the
+projections' values, their quantized inputs and one convolution tail per GDN stage as values that live for that stage only.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** the chunk plan is made for Flash Next at 16,384 tokens
+- **THEN** no stage is missing a kernel, each GDN stage has a 61,440-byte tail that overlaps no value live at that stage, and the GDN stage sets the peak of the chunk's values
+
+#### Scenario: No chunk kernel
+- **WHEN** the plan has no `gdn_prefill` plan
+- **THEN** the chunk plan lists GDN as missing, with `gdn_conv` and `gdn_state` as the state it owes decode
+
+### Requirement: A chunk longer than the positions gets no QSA prefill plan
+
+When the planned prefill tokens exceed the positions the caches hold, the plan SHALL hold no QSA prefill plan and SHALL carry a note naming both numbers.
+
+#### Scenario: Chunk longer than the model's positions
+- **WHEN** a hybrid model with 8,192 positions is planned for 16,384 prefill tokens
+- **THEN** it gets no QSA prefill plan, and the note names 16,384 tokens and 8,192 positions
+
+#### Scenario: Chunk as long as the positions
+- **WHEN** a hybrid model with 16,384 positions is planned for 16,384 prefill tokens
+- **THEN** it gets a QSA prefill plan

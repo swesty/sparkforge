@@ -252,6 +252,12 @@ impl<'a> DecodeGraph<'a> {
         result.context("zeroing the decode arena")
     }
 
+    /// The captured step's memory, for prompt chunks to fill before the first replay. A replay needs
+    /// the graph mutably, so it cannot run while this is borrowed.
+    pub fn device(&self) -> &DeviceMemory {
+        &self.device
+    }
+
     /// Launches captured behind a programmatic edge.
     pub fn programmatic_edges(&self) -> usize {
         self.programmatic

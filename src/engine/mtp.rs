@@ -201,19 +201,26 @@ impl DecodeProgram<'_> {
             ("out", out(Input, "wide")),
         ], |g| [g[0], rows, 1])?;
 
-        // A mixer: the down (combine, grouped norm and down rows) and the up.
+        // A mixer: the down (combine, grouped norm and down rows) and the up. At a width the down
+        // is two launches (SHA-1336): `hc_down_pre_m<M>` combines and normalizes each row once,
+        // then the down's kernel takes only the dot products.
         let mixer = |b: &mut Binder<'a>, part, down: &str, inject: Buffer, state: Buffer, block: Buffer, injection: Buffer, norm: &'static str| -> Result<()> {
-            b.add(st(part), &width(down), &[
-                ("W_down", w(part, "input_mix_weight_down.weight")),
-                ("W_inject", inject),
+            let pre = [
                 ("state", state),
                 ("block_output", block),
                 ("injection", injection),
                 ("norm_weight", Layer(layer, norm)),
                 ("state_out", out(part, "wide")),
                 ("normalized", out(part, "normalized")),
-                ("y", out(part, "down")),
-            ])?;
+            ];
+            let weights = [("W_down", w(part, "input_mix_weight_down.weight")), ("W_inject", inject)];
+            let rows_args = [("normalized", out(part, "normalized")), ("y", out(part, "down"))];
+            if rows == 1 {
+                b.add(st(part), down, &[weights.as_slice(), &pre, &rows_args[1..]].concat())?;
+            } else {
+                b.add(st(part), &crate::codegen::hc_down_pre_entry(rows), &pre)?;
+                b.add(st(part), &width(down), &[weights.as_slice(), &rows_args].concat())?;
+            }
             b.add(st(part), &width("gemv_mtp_hc_up"), &[
                 ("W_up", w(part, "input_mix_weight_up.weight")),
                 ("down", out(part, "down")),

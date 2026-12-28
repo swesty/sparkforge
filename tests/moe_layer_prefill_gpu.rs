@@ -1,6 +1,6 @@
 //! The MoE-layer prefill kernels on a GB10 (OpenSpec change `add-moe-prefill-layer`, tasks 3.2-3.4,
 //! 4.1 and 4.2): the top-k against `moe::route`, the device route table against `RouteTable::build`
-//! bitwise, the BF16 shared copy against its host dequantization bitwise, and the shared combine.
+//! bitwise, the shared combine, and layer calls refused before their first launch.
 //! Run on spark-5: `cargo test --release --features cuda --test moe_layer_prefill_gpu`.
 #![cfg(feature = "cuda")]
 
@@ -8,16 +8,17 @@ use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 use sparkforge::codegen;
 use sparkforge::config::ModelSpec;
 use sparkforge::fp4::Rng;
-use sparkforge::moe_prefill::{CheckedIds, DeviceRoutes, RouteTable};
+use sparkforge::moe_prefill::{CheckedIds, DeviceRoutes, RouteTable, SharedKernels, SharedWeights};
 use sparkforge::plan::{self, MoeLayerPrefillPlan, MoePrefillPlan};
 use sparkforge::runtime::Engine;
-use sparkforge::shared_bf16::{self, SharedBf16, SharedMx8};
 use sparkforge::target::GB10;
 use std::sync::OnceLock;
 
 const CUDA_INCLUDE: &str = "/usr/local/cuda/include";
 
 struct Fixture {
+    p: plan::Plan,
+    generated: codegen::Generated,
     e: Engine,
     l: MoeLayerPrefillPlan,
     g: MoePrefillPlan,
@@ -29,8 +30,10 @@ fn fx() -> &'static Fixture {
     F.get_or_init(|| {
         let s = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
         let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 4096, verify_rows: vec![], mtp: None });
-        let e = Engine::load(&codegen::generate(&p), CUDA_INCLUDE).expect("Flash Next's kernels compile and load");
-        Fixture { e, l: p.moe_layer_prefill.unwrap(), g: p.moe_prefill.unwrap() }
+        let generated = codegen::generate(&p);
+        let e = Engine::load(&generated, CUDA_INCLUDE).expect("Flash Next's kernels compile and load");
+        let (l, g) = (p.moe_layer_prefill.clone().unwrap(), p.moe_prefill.clone().unwrap());
+        Fixture { p, generated, e, l, g }
     })
 }
 
@@ -197,62 +200,16 @@ fn ten_experts_taking_every_token_make_1280_full_m_tiles() {
     assert_tables_equal(&dev, &RouteTable::build(&ids, &w, tokens, k as u32, e, bm).unwrap(), "ten experts");
 }
 
-// ---- 3.4 and 4.2: the BF16 shared copy and the shared combine ----
+// ---- 4.2: the shared combine ----
 
-/// A layer's synthetic shared expert with every finite E4M3 code under `scales`, on the device.
-fn shared_mx8(scales: &[u8]) -> [CudaSlice<u8>; 4] {
-    let (h, si) = (fx().l.hidden as usize, fx().l.shared_inter as usize);
+/// A layer's shared expert of zeros under scale 1, on the device, for calls that must launch nothing.
+fn shared_buffers() -> [CudaSlice<u8>; 4] {
     let s = fx().e.stream();
-    let (gw, gs) = shared_bf16::edge_matrix(2 * si, h, scales);
-    let (dw, ds) = shared_bf16::edge_matrix(h, si, scales);
-    [&gw, &gs, &dw, &ds].map(|v| s.memcpy_stod(v).unwrap())
+    sparkforge::moe_prefill::shared_needs(&fx().l).map(|n| s.memcpy_stod(&vec![if n.arg.ends_with("scale") { 127u8 } else { 0 }; n.bytes]).unwrap())
 }
 
-fn mx8(b: &[CudaSlice<u8>; 4]) -> SharedMx8<'_> {
-    SharedMx8 { gate_up_weight: &b[0], gate_up_scale: &b[1], down_weight: &b[2], down_scale: &b[3] }
-}
-
-#[test]
-fn every_finite_code_copies_exactly_at_scale_bytes_10_127_and_246() {
-    let f = fx();
-    let (h, si) = (f.l.hidden as usize, f.l.shared_inter as usize);
-    let scales = [10u8, 127, 246];
-    let bufs = shared_mx8(&scales);
-    let copy = SharedBf16::build(&f.e, &f.l, &[("layer 0".into(), mx8(&bufs))]).unwrap();
-    let s = f.e.stream();
-    let (gw, gs) = shared_bf16::edge_matrix(2 * si, h, &scales);
-    let (dw, ds) = shared_bf16::edge_matrix(h, si, &scales);
-    for (what, dev, host) in [("gate_up", copy.layers[0].gate_up(), shared_bf16::dequant(&gw, &gs, h)), ("down", copy.layers[0].down(), shared_bf16::dequant(&dw, &ds, si))] {
-        let got = s.memcpy_dtov(dev).unwrap();
-        assert_eq!(got.iter().zip(&host).position(|(a, b)| a != b), None, "{what}: the first value that differs");
-    }
-    // 448 x 2^119 at scale byte 246: E4M3 0x7e.
-    assert_eq!(shared_bf16::bf16_bits(0x7e, 246), (((119 + 8 + 127) as u16) << 7) | 0x60);
-}
-
-#[test]
-fn scale_bytes_9_and_247_are_refused_naming_the_layer_matrix_and_byte() {
-    let f = fx();
-    for (bad, matrix) in [(9u8, "down"), (247, "gate_up")] {
-        let mut bufs = shared_mx8(&[127]);
-        let s = f.e.stream();
-        let (rows, k) = if matrix == "down" { (f.l.hidden as usize, f.l.shared_inter as usize) } else { (2 * f.l.shared_inter as usize, f.l.hidden as usize) };
-        let mut sc = vec![127u8; rows * k / 32];
-        sc[3 * (k / 32) + 1] = bad; // row 3, block 1
-        s.memcpy_htod(&sc, &mut bufs[if matrix == "down" { 3 } else { 1 }]).unwrap();
-        let err = format!("{:#}", SharedBf16::build(&f.e, &f.l, &[("layer 0".into(), mx8(&bufs))]).err().expect("refused"));
-        assert!(err.contains("layer 0") && err.contains(&format!("shared {matrix}")) && err.contains("row 3, block 1") && err.contains(&format!("is {bad}")), "{err}");
-    }
-}
-
-#[test]
-fn the_48_layer_copy_is_471859200_bytes() {
-    let f = fx();
-    let bufs = shared_mx8(&[120]);
-    let layers: Vec<(String, SharedMx8)> = (0..48).map(|i| (format!("layer {i}"), mx8(&bufs))).collect();
-    let copy = SharedBf16::build(&f.e, &f.l, &layers).unwrap();
-    assert_eq!(copy.bytes(), 471_859_200);
-    assert_eq!(shared_bf16::copy_bytes(48, 2560, 640), 471_859_200);
+fn shared_weights(b: &[CudaSlice<u8>; 4]) -> SharedWeights<'_> {
+    SharedWeights { hidden: 2560, inter: 640, gate_up_weight: &b[0], gate_up_scale: &b[1], down_weight: &b[2], down_scale: &b[3] }
 }
 
 /// Runs `moe_prefill_shared_combine` on `tokens` tokens and returns acc.
@@ -320,10 +277,10 @@ fn an_undersized_expert_buffer_checked_with_false_sizes_is_refused_before_the_ro
         (want[i], b.device_ptr(s).0)
     };
     let experts = GroupedLayer::check(&f.g, "false layer", std::array::from_fn(|i| &bufs[i]), view, |b| Ok(s.memcpy_dtov(b)?)).unwrap();
-    let sh = shared_mx8(&[127]);
-    let copy = SharedBf16::build(&f.e, &f.l, &[("false layer".into(), mx8(&sh))]).unwrap();
+    let sh = shared_buffers();
+    let sk = SharedKernels::new(&f.p, &f.generated, &f.e).unwrap();
     let (router, gate) = (s.alloc_zeros::<u8>(ex * h * 2).unwrap(), s.alloc_zeros::<u8>(h * 2).unwrap());
-    let w = LayerWeights { router: &router, gate: &gate, shared: &copy.layers[0], experts: &experts };
+    let w = LayerWeights { router: &router, gate: &gate, shared: shared_weights(&sh), experts: &experts };
     let tokens = 4096u32;
     let x = s.alloc_zeros::<u16>(tokens as usize * h).unwrap();
     let acc0 = vec![0x7fc1u16; tokens as usize * h];
@@ -331,7 +288,7 @@ fn an_undersized_expert_buffer_checked_with_false_sizes_is_refused_before_the_ro
     let mut scratch = MoePrefillScratch::new(s, &f.l, &f.g, false).unwrap();
     let logits0 = vec![7.0f32; scratch.logits.len()];
     s.memcpy_htod(&logits0, &mut scratch.logits).unwrap();
-    let e = format!("{:#}", layer(&f.e, &f.l, &f.g, &w, &x, tokens, &mut scratch, &mut acc, Combine::Atomic).unwrap_err());
+    let e = format!("{:#}", layer(&f.e, &f.l, &f.g, &sk, &w, &x, tokens, &mut scratch, &mut acc, Combine::Atomic).unwrap_err());
     assert!(e.contains("false layer: the down.weight buffer is 4096 B at") && e.contains(&format!("checked as {} B", want[2])), "{e}");
     s.synchronize().unwrap();
     assert!(s.memcpy_dtov(&scratch.logits).unwrap() == logits0, "the router launched before the refusal");
@@ -364,10 +321,10 @@ fn true_sizes_with_fabricated_scale_reads_are_refused_before_the_router_launches
         Ok(v)
     };
     let experts = GroupedLayer::check(&f.g, "fake layer", std::array::from_fn(|i| &bufs[i]), view, read).unwrap();
-    let sh = shared_mx8(&[127]);
-    let copy = SharedBf16::build(&f.e, &f.l, &[("fake layer".into(), mx8(&sh))]).unwrap();
+    let sh = shared_buffers();
+    let sk = SharedKernels::new(&f.p, &f.generated, &f.e).unwrap();
     let (router, gate) = (s.alloc_zeros::<u8>(ex * h * 2).unwrap(), s.alloc_zeros::<u8>(h * 2).unwrap());
-    let w = LayerWeights { router: &router, gate: &gate, shared: &copy.layers[0], experts: &experts };
+    let w = LayerWeights { router: &router, gate: &gate, shared: shared_weights(&sh), experts: &experts };
     let tokens = 4096u32;
     let x = s.alloc_zeros::<u16>(tokens as usize * h).unwrap();
     let acc0 = vec![0x7fc1u16; tokens as usize * h];
@@ -375,7 +332,7 @@ fn true_sizes_with_fabricated_scale_reads_are_refused_before_the_router_launches
     let mut scratch = MoePrefillScratch::new(s, &f.l, &f.g, false).unwrap();
     let logits0 = vec![7.0f32; scratch.logits.len()];
     s.memcpy_htod(&logits0, &mut scratch.logits).unwrap();
-    let e = format!("{:#}", layer(&f.e, &f.l, &f.g, &w, &x, tokens, &mut scratch, &mut acc, Combine::Atomic).unwrap_err());
+    let e = format!("{:#}", layer(&f.e, &f.l, &f.g, &sk, &w, &x, tokens, &mut scratch, &mut acc, Combine::Atomic).unwrap_err());
     assert!(e.contains("fake layer: the layer's scales were not read from its own buffers"), "{e}");
     s.synchronize().unwrap();
     assert!(s.memcpy_dtov(&scratch.logits).unwrap() == logits0, "the router launched before the refusal");
@@ -390,7 +347,7 @@ fn true_sizes_with_fabricated_scale_reads_are_refused_before_the_router_launches
 // ---- codex-review fp:a0783ac4b4bf: a reused route table is checked before the first launch ----
 
 #[test]
-fn a_short_reused_route_table_is_refused_before_the_router_launches() {
+fn a_shared_expert_of_another_shape_and_a_short_reused_route_table_are_refused_before_the_router_launches() {
     use sparkforge::moe_prefill::{layer, needs, Combine, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch, LAYER_ARGS};
     let f = fx();
     let s = f.e.stream();
@@ -406,10 +363,10 @@ fn a_short_reused_route_table_is_refused_before_the_router_launches() {
     let ex_bufs = LayerExperts { gate_up_weight: &bufs[0], gate_up_scale: &bufs[1], down_weight: &bufs[2], down_scale: &bufs[3],
                                  weight_scale_2: &bufs[4], input_scale: &bufs[5] };
     let experts = GroupedLayer::read_back(s, &f.g, "neutral layer", &ex_bufs).unwrap();
-    let sh = shared_mx8(&[127]);
-    let copy = SharedBf16::build(&f.e, &f.l, &[("neutral layer".into(), mx8(&sh))]).unwrap();
+    let sh = shared_buffers();
+    let sk = SharedKernels::new(&f.p, &f.generated, &f.e).unwrap();
     let (router, gate) = (s.alloc_zeros::<u8>(ex * h * 2).unwrap(), s.alloc_zeros::<u8>(h * 2).unwrap());
-    let w = LayerWeights { router: &router, gate: &gate, shared: &copy.layers[0], experts: &experts };
+    let w = LayerWeights { router: &router, gate: &gate, shared: shared_weights(&sh), experts: &experts };
     let tokens = 4096u32;
     let (x, mut acc) = (s.alloc_zeros::<u16>(tokens as usize * h).unwrap(), s.alloc_zeros::<u16>(tokens as usize * h).unwrap());
     let mut scratch = MoePrefillScratch::new(s, &f.l, &f.g, false).unwrap();
@@ -417,11 +374,15 @@ fn a_short_reused_route_table_is_refused_before_the_router_launches() {
     let (logits0, ids0) = (vec![7.0f32; scratch.logits.len()], vec![-5i32; scratch.ids.len()]);
     s.memcpy_htod(&logits0, &mut scratch.logits).unwrap();
     s.memcpy_htod(&ids0, &mut scratch.ids).unwrap();
+    // A shared expert whose four buffers have the very sizes of this layer's (codex-review fp:92330affe105).
+    let square = LayerWeights { shared: SharedWeights { hidden: 1280, inter: 1280, ..w.shared }, ..w };
+    let e = format!("{:#}", layer(&f.e, &f.l, &f.g, &sk, &square, &x, tokens, &mut scratch, &mut acc, Combine::Atomic).unwrap_err());
+    assert_eq!(e, "neutral layer: the shared expert's down is 1280 x 1280; the layer's is 2560 x 640");
     // A table uploaded for one token: buffers of 10 rows.
     let (ids, wt) = routes(1, 0x51);
     let one = RouteTable::build(&ids, &wt, 1, f.l.topk, f.l.experts, f.g.bm).unwrap();
     scratch.routes = Some(DeviceRoutes::upload(s, &one).unwrap());
-    let e = format!("{:#}", layer(&f.e, &f.l, &f.g, &w, &x, tokens, &mut scratch, &mut acc, Combine::Atomic).unwrap_err());
+    let e = format!("{:#}", layer(&f.e, &f.l, &f.g, &sk, &w, &x, tokens, &mut scratch, &mut acc, Combine::Atomic).unwrap_err());
     assert!(e.contains(&format!("the route table's buffers hold {k} rows")), "{e}");
     s.synchronize().unwrap();
     assert!(s.memcpy_dtov(&scratch.logits).unwrap() == logits0, "the router launched before the refusal");

@@ -2,13 +2,16 @@
 //!
 //! A chunk runs the decode stages in decode order, each over all of the chunk's tokens. A value that
 //! one stage hands to another holds one decode buffer per token, token-major, so the last token's
-//! row is exactly what the one-token final mixer and head read.
+//! row is exactly what the one-token final mixer and head read. The mixers' `down` value is the one
+//! exception: all tokens' activated low-rank rows come first, then all tokens' injections
+//! ([`ChunkPlan::injection`]).
 use super::{
     arena::{Arena, Lifetime},
     binding::{BoundDecode, Buffer},
     program::{DecodeProgram, Stage},
 };
 use crate::moe_prefill::{self, Combine};
+use crate::plan::Plan;
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -27,9 +30,10 @@ pub fn chunks(prompt: usize, chunk: usize) -> Result<Vec<Range<usize>>> {
 #[derive(Debug)]
 pub struct ChunkPlan {
     tokens: u32,
+    /// Bytes of the low-rank rows before the injections of a mixer's `down` value.
+    lowrank_bytes: u64,
     values: Arena,
     moe_scratch: u64,
-    shared_copies: u64,
     missing: BTreeMap<&'static str, BTreeSet<&'static str>>,
 }
 
@@ -48,25 +52,26 @@ impl ChunkPlan {
         // The producing stage's index and the last stage that reads the value.
         let mut lifetimes: BTreeMap<Buffer, Lifetime> = BTreeMap::new();
         let mut missing: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-        let mut moe_layers = 0;
         for item in &program.stages {
-            if let Some(kind) = missing_kernel(item.stage) {
+            if let Some(kind) = missing_kernel(plan, item.stage) {
                 missing.entry(kind).or_default();
             }
-            moe_layers += u64::from(matches!(item.stage, Stage::Moe { .. }));
         }
         for launch in &bound.launches {
             let reader = order[&launch.stage];
             for &arg in &launch.args {
                 match arg {
                     // The final mixer writes one token's row, into the decode arena.
-                    Buffer::Output(stage, name) | Buffer::View(stage, name, _) if stage != launch.stage && stage != Stage::MixFinal => {
+                    // PLE's own values are in the arena too: its chunk kernels take them from the caller.
+                    Buffer::Output(stage, name) | Buffer::View(stage, name, _)
+                        if stage != Stage::MixFinal && (stage != launch.stage || matches!(stage, Stage::Ple { .. }) && plan.input_prefill.is_some()) =>
+                    {
                         let last = lifetimes.entry(Buffer::Output(stage, name))
                             .or_insert(Lifetime { bytes: 0, first: order[&stage], last: reader });
                         last.last = last.last.max(reader);
                     }
                     Buffer::Layer(_, name) | Buffer::Scratch(name @ "token_history") => {
-                        if let Some(state) = missing_kernel(launch.stage).and_then(|kind| missing.get_mut(kind)) {
+                        if let Some(state) = missing_kernel(plan, launch.stage).and_then(|kind| missing.get_mut(kind)) {
                             state.insert(name);
                         }
                     }
@@ -82,11 +87,44 @@ impl ChunkPlan {
                 }
             }
         }
+        if let Some(input) = &plan.input_prefill {
+            // The host writes the ids before the first stage reads them.
+            lifetimes.insert(Buffer::Output(Stage::Embed, "token_ids"), Lifetime { bytes: u64::from(tokens) * 4, first: 0, last: 0 });
+            for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::Ple { .. })) {
+                let at = order[&item.stage];
+                lifetimes.insert(Buffer::Output(item.stage, "tail"), Lifetime { bytes: input.ring_bytes(), first: at, last: at });
+            }
+        }
+        if let Some(mixer) = &plan.hc_prefill {
+            let mut scratch = vec![("factors", u64::from(tokens) * u64::from(mixer.streams) * 4), ("partials", mixer.partial_bytes(tokens))];
+            if mixer.unpack {
+                scratch.push(("weights", mixer.down_weight_bytes()));
+            }
+            for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::MixAttention { .. } | Stage::MixMoe { .. })) {
+                let at = order[&item.stage];
+                lifetimes.extend(scratch.iter().map(|&(name, bytes)| (Buffer::Output(item.stage, name), Lifetime { bytes, first: at, last: at })));
+            }
+        }
+        if let Some(qsa) = &plan.qsa_prefill {
+            for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::Qsa { .. })) {
+                let at = order[&item.stage];
+                lifetimes.extend(qsa.projection_bytes(tokens).into_iter().chain(qsa.scratch(tokens))
+                    .map(|(name, bytes)| (Buffer::Output(item.stage, name), Lifetime { bytes, first: at, last: at })));
+            }
+        }
+        if let Some(gdn) = &plan.gdn_prefill {
+            for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::Gdn { .. })) {
+                let at = order[&item.stage];
+                lifetimes.extend(gdn.stage_bytes(plan.model.hidden, tokens)
+                    .map(|(name, bytes)| (Buffer::Output(item.stage, name), Lifetime { bytes, first: at, last: at })));
+            }
+        }
+        let hybrid = plan.model.hybrid.as_ref().context("a prompt chunk needs a hybrid model")?;
         Ok(Self {
             tokens,
+            lowrank_bytes: u64::from(tokens) * u64::from(hybrid.hc.lowrank) * 2,
             values: Arena::overlay(&lifetimes)?,
             moe_scratch: moe_prefill::scratch_bytes(layer, grouped, Combine::Atomic),
-            shared_copies: crate::shared_bf16::copy_bytes(moe_layers, u64::from(layer.hidden), u64::from(layer.shared_inter)),
             missing,
         })
     }
@@ -96,10 +134,19 @@ impl ChunkPlan {
         self.tokens
     }
 
-    /// The values that stages hand to each other, `tokens` rows each. Two values share bytes only
-    /// when no stage needs both.
+    /// The values that stages hand to each other and those inside the PLE stage, `tokens` rows each,
+    /// the embedding's I32 `token_ids`, the PLE stage's `tail`, each mixer's `factors`, `partials` and,
+    /// with 12-bit down weights, `weights`, and each GDN and QSA stage's own buffers. Two values share
+    /// bytes only when no stage needs both.
     pub fn values(&self) -> &Arena {
         &self.values
+    }
+
+    /// The injections that the mixer `stage` writes for the next one: `[tokens][streams]` at the end of
+    /// its `down` value.
+    pub fn injection(&self, stage: Stage) -> Result<Range<u64>> {
+        let down = self.values.range(Buffer::Output(stage, "down"))?;
+        Ok(down.start + self.lowrank_bytes..down.end)
     }
 
     /// Bytes of the MoE layer's scratch, one set for all layers.
@@ -107,16 +154,10 @@ impl ChunkPlan {
         self.moe_scratch
     }
 
-    /// Bytes of the BF16 copies of every layer's shared expert.
-    pub fn shared_copies(&self) -> u64 {
-        self.shared_copies
-    }
-
-    /// GPU bytes a chunk needs beyond the decode arena: the values, the MoE layer's scratch and the
-    /// BF16 copies of the shared experts. Scratch of the missing kernels is not in it.
+    /// GPU bytes a chunk needs beyond the decode arena: the values and the MoE layer's scratch. Scratch
+    /// of the missing kernels is not in it.
     pub fn bytes(&self) -> Result<u64> {
-        self.values.bytes().checked_add(self.moe_scratch).and_then(|b| b.checked_add(self.shared_copies))
-            .context("prompt chunk memory overflows")
+        self.values.bytes().checked_add(self.moe_scratch).context("prompt chunk memory overflows")
     }
 
     /// Stages with no chunk kernel, each with the decode state its kernel must leave as
@@ -139,14 +180,19 @@ impl ChunkPlan {
 }
 
 /// The name of `stage`'s kind if no kernel runs it over a chunk. The MoE layer has one
-/// (`moe_prefill::layer`); the final mixer and the head run on the last position with their decode
-/// kernels.
-fn missing_kernel(stage: Stage) -> Option<&'static str> {
+/// (`moe_prefill::layer`), and the embedding and PLE (`input_prefill::InputPrefill`), the mixers
+/// (`hc_prefill::HcPrefill`), GDN (`gdn_prefill::GdnPrefill`) and QSA (`qsa_prefill::QsaPrefill`) do when the
+/// plan has them; the final mixer and the head run on the last position with their decode kernels.
+fn missing_kernel(plan: &Plan, stage: Stage) -> Option<&'static str> {
     match stage {
+        Stage::Embed | Stage::Ple { .. } if plan.input_prefill.is_some() => None,
         Stage::Embed => Some("embedding"),
         Stage::Ple { .. } => Some("PLE"),
+        Stage::MixAttention { .. } | Stage::MixMoe { .. } if plan.hc_prefill.is_some() => None,
         Stage::MixAttention { .. } | Stage::MixMoe { .. } => Some("HyperConnection mixer"),
+        Stage::Gdn { .. } if plan.gdn_prefill.is_some() => None,
         Stage::Gdn { .. } => Some("GDN"),
+        Stage::Qsa { .. } if plan.qsa_prefill.is_some() => None,
         Stage::Qsa { .. } => Some("QSA"),
         Stage::Moe { .. } | Stage::MixFinal | Stage::Head => None,
         Stage::Mtp { .. } => Some("MTP layer"),
