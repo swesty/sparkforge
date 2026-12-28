@@ -301,7 +301,9 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
   accounts for the step gain. Time a 12-bit kernel on escape-free rows too, rotated over three L2s of the bytes it
   reads: a test row at the escape limit sets a one-row-per-CTA kernel's time, and an under-rotated timing read 265
   GB/s, above the floor (measured: the `-3632696` and `-6bbc4ce` runs). **The up
-  linear (636 MB per token) is not worth it in the two forms tried 2026-12-28:** the mixer is 3.4–4.9 µs slower (see "Tried").
+  linear (636 MB per token) is not worth it in the two forms tried 2026-12-28:** at M = 1,
+  PDL-chained, the mixer is 3.4–4.9 µs slower with `spread` and 8.3–9.0 µs slower with `grouped` (paired medians of three
+  runs; see "Tried").
   The rest of this item is from before those runs.
   The bytes are a larger lever than the excess over the floor. That excess is 1.08 ms on main
   without overlap (measured); under PDL no HC-only excess is measured, and the 0.29 ms charge is an attribution
@@ -311,8 +313,9 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
   reach the same bandwidth, and ignores the overlap with neighbouring kernels). Decision experiment: quantize the HC weights offline, compare logits against BF16 on the fleet prompts, and accept
   only if top-1 agreement and p99 difference stay inside the BF16 run-to-run range (the lab's test, lab:REPORT.md
   §13.13); only then plan the kernel.
-- **Why does the 12-bit up kernel lose, and could another form win?** Partly known (SHA-1426). With the weights in L2,
-  `grouped` takes 26.9 µs, more than the BF16 kernel's 25.2 µs from DRAM, so its instructions alone lose. `spread` takes 17.8
+- **Why does the 12-bit up kernel lose, and could another form win?** Not known (SHA-1426). With the weights in L2,
+  `grouped` takes 26.9 µs, more than the BF16 kernel's 25.2 µs from DRAM, so it would lose even without DRAM reads; that time
+  includes L2 reads, so how much of it is decoding is not known. `spread` takes 17.8
   µs warm and its DRAM floor is 19.0 µs (5.00 MB at 262.6 GB/s, arithmetic), yet it takes 28.0–28.5 µs from DRAM, about
   178 GB/s (measured: probes:SHA-1426-hc-up-bf12/README.md; the warm rows are noisy). Two unverified candidates: fewer
   bytes in flight per CTA (15.4 KB loaded before the wait against 20.5 KB), or loading and decoding that do not overlap.
