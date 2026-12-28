@@ -19,24 +19,25 @@ Nothing here needs the lane stopped.
   the planned shared memory; Flash Next's decode kernel bodies and all other configs' plans and source stay byte-identical
   (`tests/verify_rows.rs`, `tests/bf12_storage.rs`).
 - [x] 2.2 Add the extremes of design D7 and the 128-byte `static_assert`. Verify: source tests, and the crafted cases of 3.2.
-- [ ] 2.3 Describe the kernel, its limit and its rounding points in its header comment and `docs/kernels.md`, and give it a
+- [x] 2.3 Describe the kernel, its limit and its rounding points in its header comment and `docs/kernels.md`, and give it a
   weight class in `src/gaps.rs`. Verify: `cargo test`.
 
 ## 3. GB10 checks
 
-- [ ] 3.1 `verify` against f64 at every length, against decode, and split against whole. Verify: the `gdn_prefill` row passes
+- [x] 3.1 `verify` against f64 at every length, against decode, and split against whole. Verify: the `gdn_prefill` row passes
   on spark-5 with three seeds, on both input distributions.
-- [ ] 3.2 The crafted tokens, alone and inside a block. Verify: all pass, with each error printed.
-- [ ] 3.3 Broken kernels fail `verify`. Verify: mutations of the convolution order, tail, state write, masks, each rounding
+- [x] 3.2 The crafted tokens, alone and inside a block. Verify: all pass, with each error printed.
+- [x] 3.3 Broken kernels fail `verify`. Verify: mutations of the convolution order, tail, state write, masks, each rounding
   point, L, M, the inverse, the norms, the gate and the decay floor all fail; results saved in sparkforge-probes. (Five BF16 roundings passed the
-  largest-error limit, so `verify` gained the root mean square limit, which fails them.)
-- [ ] 3.4 Time it. Verify: `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --bench
+  largest-error limit, so `verify` gained the root mean square limit, which fails them. A sixth, of the state, passed on one
+  seed of six until the orthogonal query got state values that BF16 cannot hold.)
+- [x] 3.4 Time it. Verify: `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --bench
   --prefill-tokens 16384` passes in three runs of one clean commit, saved with `save-run.sh` with matching source hashes. If
   a layer takes more than 3.6 ms, find out which addition costs it before the PR.
 
 ## 4. Records
 
-- [ ] 4.1 Update `knowledge/playbooks/gdn-recurrence.md` (prefill section, what was tried) and `knowledge/gb10.md` (FP32 28.0
+- [x] 4.1 Update `knowledge/playbooks/gdn-recurrence.md` (prefill section, what was tried) and `knowledge/gb10.md` (FP32 28.0
   and TF32 57.2 TFLOPS peaks, the 128-byte ring boundary). Verify: `cargo test --test knowledge --test kernel_planning_skill`.
 
 ## Workflow follow-up
