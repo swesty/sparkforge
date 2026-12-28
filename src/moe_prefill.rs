@@ -1403,16 +1403,21 @@ mod device {
         /// [`DeviceRoutes::rebuild`] can reuse them for any chunk up to T. `counts` is the per-block
         /// count scratch (`[blocks][E]` u32). Nothing is launched unless every check passes.
         pub fn build(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, ids: &CheckedIds, counts: &mut CudaSlice<u32>) -> Result<Self> {
-            let s = e.stream();
+            let mut r = Self::empty(e.stream(), l, g)?;
+            r.rebuild(e, l, g, ids, counts)?;
+            Ok(r)
+        }
+
+        /// A table for no tokens, with buffers for the plan's T. A layer call that finds it in its
+        /// scratch allocates nothing, which a graph capture needs.
+        pub fn empty(s: &Arc<CudaStream>, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan) -> Result<Self> {
             let rows = l.tokens as usize * l.topk as usize;
             let cap = usize::try_from(max_tiles(l.tokens, l.topk, l.experts, g.bm))?;
-            let mut r = Self {
+            Ok(Self {
                 shape: RouteShape { tokens: 0, k: l.topk, bm: g.bm, experts: l.experts },
                 row_token: s.alloc_zeros(rows)?, row_weight: s.alloc_zeros(rows)?, slot_row: s.alloc_zeros(rows)?,
                 tiles: s.alloc_zeros(cap * 4)?, tile_count: s.alloc_zeros(1)?,
-            };
-            r.rebuild(e, l, g, ids, counts)?;
-            Ok(r)
+            })
         }
 
         /// [`check_route_reuse`] on this table's shape and buffers.

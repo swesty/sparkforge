@@ -1,6 +1,6 @@
 //! The whole MoE layer at prefill (OpenSpec change `add-moe-prefill-layer`): the MoE-layer prefill
 //! plan (kernel-planning), the generated kernels (kernel-codegen) and the host checks of the layer
-//! call, the device route table and the shared expert's BF16 copy.
+//! call, the device route table and the shared expert's MXFP8 buffers.
 mod common;
 
 use serde_json::{json, Value};

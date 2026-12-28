@@ -289,15 +289,14 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   Rounding both inputs of the shared GEMMs to E4M3 matches vLLM's prefill; decode keeps BF16 activations. Until SHA-1349
   these GEMMs ran on a BF16 copy of the weights (471,859,200 B for 48 layers). The router GEMM shares the dense BF16
   GEMM template, with an f32 output type.
-  `engine::chunk::ChunkRunner` calls it; `generate` does not use the runner yet.
+  `engine::chunk::ChunkRunner` calls it.
 
 - `quant_mx8_rows` and `gemm_<linear>` for MXFP8 linears (SHA-776) — dense prefill GEMMs for `gdn_in_proj`, `gdn_out_proj`,
   `qsa_in_proj`, `qsa_o_proj`, `shared_gate_up` and `shared_down`. The quantizer turns BF16 activation rows into E4M3
   with a power-of-two (UE8M0) scale per 32 values; the GEMM multiplies them by the checkpoint's own MXFP8 weights, the
   layout the decode GEMV reads, with the scales applied by `mma.sync`. One 128 × 128 × 64 tile for every shape, two blocks per SM.
   `prefill::mx8_quantize` and `prefill::mx8_gemm` check every operand before launching.
-  `engine::chunk::ChunkRunner` calls them for GDN and QSA, and `moe_prefill::layer` for the shared expert; `generate`
-  does not use the runner yet.
+  `engine::chunk::ChunkRunner` calls them for GDN and QSA, and `moe_prefill::layer` for the shared expert.
 
 - `embed_prefill`, `ple_prefill_gather`, `gemm_ple_key_proj`, `gemm_ple_value_proj`, `ple_prefill_apply`,
   `ple_prefill_commit` — Flash Next's token embedding and PLE stage over a prompt chunk (SHA-1364), with decode's BF16
@@ -306,7 +305,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   to a scratch buffer, and `ple_prefill_commit` moves them into the history ring once the chunk has read it.
   `input_prefill::InputPrefill` checks every buffer before launching. 16,384 tokens: embedding 1.90 ms, PLE stage 19.89 ms
   (`knowledge/playbooks/ple.md`).
-  `engine::chunk::ChunkRunner` calls it; `generate` does not use the runner yet.
+  `engine::chunk::ChunkRunner` calls it.
 
 - `hc_prefill_combine`, `hc_prefill_down`, `hc_prefill_up`, `hc_prefill_unpack` — Flash Next's HyperConnection mixer over a
   prompt chunk (SHA-1360), with decode's BF16 rounding points. `combine` adds the pending block output and writes one norm
@@ -315,12 +314,14 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   order. With 12-bit down weights, `unpack` first rebuilds one mixer's BF16 weights in a buffer all mixers share.
   `hc_prefill::HcPrefill` checks every buffer before launching. 16,384 tokens: 8.4–8.9 ms a mixer, 0.80–0.85 s over 96
   (`knowledge/playbooks/hyperconnection.md`).
-  `engine::chunk::ChunkRunner` calls it; `generate` does not use the runner yet.
+  `engine::chunk::ChunkRunner` calls it.
 
 - `engine::chunk::ChunkRunner` — not a kernel: it runs a Flash Next prompt chunk through every stage in decode order
   (SHA-1361), writing decode's own caches, recurrent states and histories, so decode continues from them. After the
   prompt's last chunk the final mixer and the head run on its last row with decode's kernels; every other stage has a chunk
-  kernel. **Two stages do not compute decode's function**, because a chunk's GEMMs round activations as the checkpoint was
+  kernel. `generate` runs its prompt this way, in chunks of up to 16,384 tokens. Each chunk is captured as one CUDA graph at
+  its own token count and launched once, while the host reads the next chunk's PLE rows. `--token-by-token` runs the prompt
+  through the decode graph instead, as before; it is the reference for decode's own arithmetic. **Two stages do not compute decode's function**, because a chunk's GEMMs round activations as the checkpoint was
   quantized and decode's GEMVs keep them in BF16: GDN's and QSA's projections (FP8 against BF16) and the routed experts (FP4
   against BF16). `tests/prefill_chunk.rs` therefore compares the runner, on a small random model with the routed experts zeroed,
   with decode's kernels run token by token on projection inputs that host code rounded to FP8. On spark-5 layer 0's state agrees
@@ -330,7 +331,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   MoE stages read, the reference is 0.019 to 0.021 of the output's rms from what the chunk wrote, in every layer, and decode's
   W4A16 is 0.10 to 0.11 from it. Whole prompts agree less, because a difference of under 1% in an expert layer's input can move FP4
   codes or pick another expert at a near tie: with random experts in all four layers, the logits differ by 0.14 to 0.20 of what the
-  experts add, against 0.32 for W4A16. `ChunkRunner::run_watched` hands a check each stage's buffers while they hold its values.
+  experts add, against 0.32 for W4A16, and with experts in one later layer by 0.12 to 0.15. `ChunkRunner::run_watched` hands a check each stage's buffers while they hold its values.
 
 - `qsa_prefill_prep`, `qsa_prefill_select`, `qsa_prefill_attention` — Flash Next's sparse attention over a prompt chunk
   (SHA-757), between the MXFP8 GEMMs of its projections. `prep` appends K and V in FP8 and writes the index queries and the
@@ -339,7 +340,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   caches are bitwise what decode leaves. The tile layout follows SGLang's `sparse_gqa_prefill_sm120.cuh` (Apache-2.0).
   `qsa_prefill::QsaPrefill` checks every buffer before launching. 16,384 tokens: 15.6 ms a layer, 0.187 s over 12
   (`knowledge/playbooks/qsa-attention.md`). The attention scales the FP32 scores, not the query, as decode does (SHA-1407); the
-  time did not change. `engine::chunk::ChunkRunner` calls them; `generate` does not use the runner yet.
+  time did not change. `engine::chunk::ChunkRunner` calls them.
 - `gdn_prefill` — Flash Next's Gated DeltaNet layer over a prompt chunk (SHA-778), from the raw rows of `gemm_gdn_in_proj` to the
   input of `gemm_gdn_out_proj`: convolution, SiLU, norms, gates, recurrence and gated norm in one launch, one block per value
   head. It solves 16 tokens at a time with TF32 tensor-core products and keeps the FP32 state in registers. Decode's BF16
@@ -350,7 +351,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   value, updates that shrink a head's state more than 32 times within 16 tokens, and a query so nearly orthogonal to a head's
   state that every output cancels to less than about 2^-11 of its terms. `gdn_prefill::GdnPrefill` checks every
   buffer before launching. 16,384 tokens: 3.49 to 3.58 ms a layer, 126 to 129 ms over 36 (`knowledge/playbooks/gdn-recurrence.md`).
-  `engine::chunk::ChunkRunner` calls it; `generate` does not use the runner yet.
+  `engine::chunk::ChunkRunner` calls it.
 
 Not built yet: W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
 

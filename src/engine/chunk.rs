@@ -6,6 +6,9 @@
 //! that stages hand to each other are in the chunk's own memory ([`ChunkPlan::values`]), where row t is
 //! the buffer that decode uses for token t. That lets the final mixer and the head run on the chunk's
 //! last row with their decode kernels ([`ChunkBuffers::decode_args`]).
+//!
+//! Each chunk is captured as one CUDA graph at its own token count and launched once (inference-engine
+//! design decision 5).
 use super::{
     arena::Arena,
     binding::{BoundDecode, Buffer, Launch},
@@ -231,15 +234,17 @@ pub use device::ChunkRunner;
 mod device {
     use super::*;
     use crate::codegen::Generated;
-    use crate::engine::memory::DeviceMemory;
+    use crate::engine::{memory::DeviceMemory, prefill::chunks};
     use crate::gdn_prefill::GdnPrefill;
     use crate::hc_prefill::HcPrefill;
     use crate::input_prefill::InputPrefill;
-    use crate::moe_prefill::{self, Combine, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch, SharedKernels, SharedWeights};
+    use crate::moe_prefill::{self, Combine, DeviceRoutes, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch, SharedKernels, SharedWeights};
     use crate::prefill::{mx8_gemm, mx8_quantize, Mx8Gemm, Mx8View};
     use crate::qsa_prefill::QsaPrefill;
     use crate::runtime::Engine;
+    use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
     use cudarc::driver::{result, sys, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+    use std::ops::Range;
     use std::sync::Arc;
 
     /// Part of an allocation as a typed slice, for launchers that take one. It never frees the memory.
@@ -291,8 +296,9 @@ mod device {
     }
 
     impl<'a> ChunkRunner<'a> {
-        /// Allocates the chunk's memory and checks every layer's routed experts. `generated` must be what `engine` compiled for `program`'s plan, and `device`
-        /// what `memory` allocated on the engine's stream.
+        /// Allocates the chunk's memory and checks every layer's routed experts. `generated` must be what
+        /// `engine` compiled for `program`'s plan, and `device` what `memory` allocated on the engine's stream,
+        /// which cannot be the context's default one.
         pub fn new(
             engine: &'a Engine, generated: &'a Generated, program: &'a DecodeProgram<'a>, bound: &'a BoundDecode<'a>,
             memory: &'a DecodeMemory, device: &'a DeviceMemory, chunk: &'a ChunkPlan,
@@ -341,8 +347,61 @@ mod device {
                 };
                 experts.push((GroupedLayer::read_back(s, grouped, &name, &w)?, [weight("gate.weight")?, weight("shared_expert_gate.weight")?], expert));
             }
-            let scratch = MoePrefillScratch::new(s, layer, grouped, false)?;
+            let mut scratch = MoePrefillScratch::new(s, layer, grouped, false)?;
+            // The first layer call would allocate it, inside a capture.
+            scratch.routes = Some(DeviceRoutes::empty(s, layer, grouped)?);
             Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, shared, experts, scratch, rows, _values: values })
+        }
+
+        /// Zeroes the decode memory's state: no position is ingested, and every header field is zero.
+        ///
+        /// # Safety
+        ///
+        /// Nothing else may use the decode memory until the work queued here has finished.
+        pub unsafe fn clear(&mut self) -> Result<()> {
+            let (ptr, bytes) = (self.buffers.arena_base, usize::try_from(self.buffers.arena.bytes())?);
+            // SAFETY: the arena is `bytes` long (checked in `new`) and nothing else uses it.
+            unsafe { sys::cuMemsetD8Async(ptr, 0, bytes, self.engine.stream().cu_stream()) }.result().context("clearing the decode state")
+        }
+
+        /// Writes the start of a header field, such as the sampler's seed.
+        pub fn write_header(&mut self, name: &'static str, bytes: &[u8]) -> Result<()> {
+            let field = self.buffers.span(Buffer::Header(name))?;
+            ensure!(bytes.len() as u64 <= field.bytes, "{} bytes do not fit the header field {name} of {}", bytes.len(), field.bytes);
+            // SAFETY: the field is live and holds the bytes.
+            unsafe { self.upload(field.ptr, bytes) }?;
+            Ok(self.engine.stream().synchronize()?)
+        }
+
+        /// The header's token once the queued work is done: after a prompt's last chunk, the first
+        /// output token.
+        pub fn token(&self) -> Result<u32> {
+            let field = self.buffers.span(Buffer::Header("token"))?;
+            let mut token = [0u32];
+            self.engine.stream().synchronize()?;
+            // SAFETY: the field is live and holds a U32, and nothing queued writes it any more.
+            unsafe { result::memcpy_dtoh_sync(&mut token, field.ptr) }.context("reading the first output token")?;
+            Ok(token[0])
+        }
+
+        /// Ingests a whole prompt from position 0, a planned chunk at a time. `gather` fills the packed
+        /// PLE rows of the tokens in a range ([`ChunkRunner::run`]). A chunk's launch returns before the
+        /// GPU is done, so `gather` for the next chunk runs beside it.
+        ///
+        /// # Safety
+        ///
+        /// As for [`ChunkRunner::run`] with a `start` of 0.
+        pub unsafe fn ingest(&mut self, prompt: &[u32], mut gather: impl FnMut(Range<usize>, &mut [u8]) -> Result<()>) -> Result<()> {
+            let chunks = chunks(prompt.len(), self.buffers.chunk.tokens() as usize)?;
+            let row = packed_row_bytes(self.buffers.program)?;
+            let mut rows = vec![0; chunks[0].len() * row];
+            for chunk in chunks {
+                let rows = &mut rows[..chunk.len() * row];
+                gather(chunk.clone(), rows)?;
+                // SAFETY: the caller's, and the chunks before this one left the state of `chunk.start` positions.
+                unsafe { self.run(&prompt[chunk.clone()], u32::try_from(chunk.start)?, rows, chunk.end == prompt.len())? };
+            }
+            Ok(())
         }
 
         /// Ingests `tokens` at positions `start..`, whose packed PLE rows are `rows` (every token's
@@ -350,42 +409,103 @@ mod device {
         /// logits of the last position and the first output token. The header's position is then the
         /// number of positions ingested, as after as many decode steps.
         ///
+        /// It captures the chunk as one graph and launches it. It waits for the work queued before it and
+        /// for its own uploads, so both slices are free again when it returns, but not for the graph.
+        ///
         /// # Safety
         ///
         /// The decode memory must hold the state of exactly `start` ingested positions, nothing else may
         /// use it until the work queued here has finished, and it must be what this runner was made with.
-        /// `tokens` and `rows` must stay allocated and unchanged until then too, also after an error: the
-        /// copies to the device may still be reading them. After an error the decode memory may
-        /// hold part of the chunk's state, so it must be allocated again before another chunk or decode step.
+        /// After an error the decode memory may hold part of the chunk's state, so it must be cleared
+        /// ([`ChunkRunner::clear`]) before another chunk or decode step.
         pub unsafe fn run(&mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool) -> Result<()> {
-            // SAFETY: the caller's.
-            unsafe { self.run_watched(tokens, start, rows, last, |_, _| Ok(())) }
+            let count = self.check(tokens, rows)?;
+            let s = self.engine.stream().clone();
+            // The capture comes before the wait for the uploads, beside the chunk that still runs.
+            // Relaxed is more than the launchers' address checks need now: `check_accessible` makes only queries that a
+            // thread-local capture allows, as `tests/prefill_graph_gpu.rs` shows for the MoE layer.
+            s.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).context("begin prompt chunk graph capture")?;
+            // SAFETY: the caller's; the launches are recorded, not run.
+            let queued = unsafe { self.stages(start, count, last, |_, _| Ok(())) };
+            let graph = s.end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+            queued?;
+            let graph = graph.context("end prompt chunk graph capture")?.context("the prompt chunk recorded no work")?;
+            // SAFETY: `check` compared both lengths with the ranges.
+            unsafe { self.upload_chunk(tokens, rows) }?;
+            // Dropping a graph that still runs frees it once it is done.
+            graph.launch().context("launching the prompt chunk graph")
         }
 
-        /// [`ChunkRunner::run`], calling `after` once each stage's kernels are queued. A check can then
-        /// read the stage's buffers, which later stages reuse, after synchronizing the stream.
+        /// [`ChunkRunner::run`] without a graph, calling `after` once each stage's kernels are queued. A
+        /// check can then read the stage's buffers, which later stages reuse, after synchronizing the stream.
         ///
         /// # Safety
         ///
         /// As for [`ChunkRunner::run`], and `after` must not write memory that the chunk uses.
         pub unsafe fn run_watched(
-            &mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool, mut after: impl FnMut(Stage, &ChunkBuffers<'_>) -> Result<()>,
+            &mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool, after: impl FnMut(Stage, &ChunkBuffers<'_>) -> Result<()>,
         ) -> Result<()> {
+            let count = self.check(tokens, rows)?;
+            // SAFETY: `check` compared both lengths with the ranges, and the rest is the caller's.
+            unsafe {
+                self.upload_chunk(tokens, rows)?;
+                self.stages(start, count, last, after)
+            }
+        }
+
+        /// The number of `tokens`, if they and their packed PLE `rows` can be a chunk.
+        fn check(&self, tokens: &[u32], rows: &[u8]) -> Result<u32> {
             let (program, chunk) = (self.buffers.program, self.buffers.chunk);
             let count = u32::try_from(tokens.len())?;
             ensure!((1..=chunk.tokens()).contains(&count), "a chunk of {count} tokens is not in 1..={}", chunk.tokens());
             ensure!(tokens.iter().all(|&t| t < program.plan.model.vocab), "a token is past the vocabulary of {}", program.plan.model.vocab);
             let need = tokens.len() * packed_row_bytes(program)?;
             ensure!(rows.len() == need, "{count} tokens need {need} bytes of packed PLE rows, got {}", rows.len());
+            Ok(count)
+        }
 
+        /// The device's copy of the chunk's packed PLE rows.
+        fn packed(&self) -> Span {
+            Span { ptr: self.rows.device_ptr(self.engine.stream()).0, bytes: self.rows.len() as u64 }
+        }
+
+        /// Queues a copy of `values` to `ptr`. The caller waits for the stream before `values` changes.
+        ///
+        /// # Safety
+        ///
+        /// `ptr` must be live device memory of at least as many values.
+        unsafe fn upload<T>(&self, ptr: u64, values: &[T]) -> Result<()> {
             let s = self.engine.stream();
-            let packed = Span { ptr: self.rows.device_ptr(s).0, bytes: self.rows.len() as u64 };
-            // SAFETY: both ranges hold the tokens (checked above and by the chunk plan), and the
-            // caller keeps the sources until the copies are done.
-            unsafe {
-                result::memcpy_htod_async(self.buffers.token_ids()?.ptr, tokens, s.cu_stream())?;
-                result::memcpy_htod_async(packed.ptr, rows, s.cu_stream())?;
+            let queued = unsafe { result::memcpy_htod_async(ptr, values, s.cu_stream()) };
+            if queued.is_err() {
+                // An earlier copy may still be reading another source.
+                s.synchronize()?;
             }
+            Ok(queued?)
+        }
+
+        /// Copies a chunk's tokens and packed PLE rows to the device and waits until they are there.
+        ///
+        /// # Safety
+        ///
+        /// [`ChunkRunner::check`] must have passed on them.
+        unsafe fn upload_chunk(&self, tokens: &[u32], rows: &[u8]) -> Result<()> {
+            let ids = self.buffers.token_ids()?;
+            // SAFETY: both ranges hold the longest chunk's.
+            unsafe {
+                self.upload(ids.ptr, tokens)?;
+                self.upload(self.packed().ptr, rows)?;
+            }
+            self.engine.stream().synchronize().context("copying a prompt chunk to the device")
+        }
+
+        /// Queues the stages of a chunk of `count` tokens whose ids and rows are on the device.
+        ///
+        /// # Safety
+        ///
+        /// As for [`ChunkRunner::run_watched`].
+        unsafe fn stages(&mut self, start: u32, count: u32, last: bool, mut after: impl FnMut(Stage, &ChunkBuffers<'_>) -> Result<()>) -> Result<()> {
+            let (program, packed) = (self.buffers.program, self.packed());
             for stage in program.stages.iter().map(|item| item.stage) {
                 match stage {
                     Stage::MixFinal | Stage::Head => {}
