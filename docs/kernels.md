@@ -332,8 +332,8 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   bit per token that wants the group. `attention` reads that union once per K/V head and masks each token to its own groups. The
   caches are bitwise what decode leaves. The tile layout follows SGLang's `sparse_gqa_prefill_sm120.cuh` (Apache-2.0).
   `qsa_prefill::QsaPrefill` checks every buffer before launching. 16,384 tokens: 15.6 ms a layer, 0.187 s over 12
-  (`knowledge/playbooks/qsa-attention.md`).
-  `engine::chunk::ChunkRunner` calls them; `generate` does not use the runner yet.
+  (`knowledge/playbooks/qsa-attention.md`). The attention scales the FP32 scores, not the query, as decode does (SHA-1407); the
+  time did not change. `engine::chunk::ChunkRunner` calls them; `generate` does not use the runner yet.
 - `gdn_prefill` — Flash Next's Gated DeltaNet layer over a prompt chunk (SHA-778), from the raw rows of `gemm_gdn_in_proj` to the
   input of `gemm_gdn_out_proj`: convolution, SiLU, norms, gates, recurrence and gated norm in one launch, one block per value
   head. It solves 16 tokens at a time with TF32 tensor-core products and keeps the FP32 state in registers. Decode's BF16
