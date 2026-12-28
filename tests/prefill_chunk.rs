@@ -19,24 +19,31 @@ use std::path::PathBuf;
 const CHUNK: u32 = 256;
 const CAPACITY: u32 = 512;
 
-/// A 4-layer Flash Next checkpoint of random weights, wide enough for every prompt kernel and for the
-/// 12-bit down weights. The values keep activations near 1. The routed experts' `down` matrices are zero
-/// outside the layers in `experts`: decode runs them on BF16 activations and a prompt chunk on FP4 ones,
-/// so only without them do both compute the same function.
-fn checkpoint(name: &str, experts: &[u32]) -> (PathBuf, ModelSpec, Checkpoint) {
+/// A 4-layer Flash Next, wide enough for every prompt kernel and for the 12-bit down weights.
+fn config(hidden: u32) -> (serde_json::Value, ModelSpec) {
     let mut config = common::tiny_config();
     let text = config["text_config"].as_object_mut().unwrap();
     for (key, value) in [
-        ("hidden_size", 512), ("head_dim", 128), ("moe_intermediate_size", 128), ("shared_expert_intermediate_size", 128),
+        ("hidden_size", hidden), ("moe_intermediate_size", 128), ("shared_expert_intermediate_size", 128),
         ("linear_key_head_dim", 128), ("linear_value_head_dim", 128), ("indexer_head_dim", 128), ("hc_lowrank", 32), ("ple_embed_dim", 256),
         ("vocab_size", 1024), ("eos_token_id", 0),
+        // The attention shape that QSA's prompt kernels take.
+        ("num_attention_heads", 12), ("num_key_value_heads", 1), ("head_dim", 256), ("indexer_n_heads", 4),
         // The router GEMM needs whole 64s of experts.
         ("num_experts", 64), ("num_experts_per_tok", 8),
     ] {
         text.insert(key.into(), json!(value));
     }
-    text.get_mut("rope_parameters").unwrap()["mrope_section"] = json!([8, 4, 4]);
+    text.get_mut("rope_parameters").unwrap()["mrope_section"] = json!([16, 8, 8]);
     let spec = ModelSpec::from_json(&config.to_string(), None).unwrap();
+    (config, spec)
+}
+
+/// A checkpoint of [`config`] with random weights. The values keep activations near 1. The routed experts' `down` matrices are zero
+/// outside the layers in `experts`: decode runs them on BF16 activations and a prompt chunk on FP4 ones,
+/// so only without them do both compute the same function.
+fn checkpoint(name: &str, experts: &[u32]) -> (PathBuf, ModelSpec, Checkpoint) {
+    let (config, spec) = config(512);
     let tensors = common::hybrid_tensors(&spec, "layers.1.ple", common::TINY_TABLE_ROWS);
     let dir = common::write_hybrid(name, &config, &tensors, &common::TINY_VOCAB_SIZES);
     let file = dir.join("model.safetensors");
@@ -119,6 +126,7 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
         let chunk = ChunkPlan::new(&program, &bound, CAPACITY).unwrap();
         let spans = weight_spans(&memory);
         let x = ChunkBuffers::new(&program, &bound, &memory, &chunk, ARENA, VALUES, &spans).unwrap();
+        assert!(plan.qsa_prefill.is_some(), "{:?}", plan.notes);
         let (input, mixers) = (plan.input_prefill.as_ref().unwrap(), plan.hc_prefill.as_ref().unwrap());
         assert_eq!(mixers.unpack, storage == Bf16Storage::Bf12);
         let named = |name: &str| spans[memory.weights().buffers.iter().position(|b| b.name == name).unwrap()];
@@ -207,6 +215,15 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
                 },
             }
         }
+        // So is a chunk planned for a narrower model, before a row's address passes its buffer.
+        let narrow = plan_of(&config(256).1, Bf16Storage::Checkpoint);
+        let (g, p) = (codegen::generate(&narrow), DecodeProgram::build(&narrow, 1).unwrap());
+        let other = ChunkPlan::new(&p, &p.bind(&g).unwrap(), CAPACITY).unwrap();
+        let x = ChunkBuffers::new(&program, &bound, &memory, &other, ARENA, VALUES, &spans).unwrap();
+        let launch = bound.launches.iter().find(|l| l.kernel.entry == "gemv_gdn_in_proj").unwrap();
+        assert!(x.decode_args(launch, CHUNK / 2 - 1).is_ok());
+        assert!(x.decode_args(launch, CHUNK / 2).unwrap_err().to_string().contains("planned for another model"));
+
         // A load that is not the plan's is refused.
         assert!(ChunkBuffers::new(&program, &bound, &memory, &chunk, ARENA, VALUES, &spans[1..]).is_err());
         let mut short = spans.clone();
@@ -395,7 +412,8 @@ mod device {
                 let effect = rms(d, s);
                 let [fp4, splitting] = [rms(w, d), rms(p, w)].map(|v| v / effect);
                 println!("experts of layer {layer}: change decode's logits by {effect:.3e} rms; of that, a chunk differs from decode by {fp4:.3} and a split chunk from a whole one by {splitting:.4}");
-                assert!(fp4 < 0.5, "layer {layer}'s experts: {fp4:.3} of their effect differs from decode's");
+                // Decode's own BF16 activations would give no more than rounding does.
+                assert!((0.1..0.5).contains(&fp4), "layer {layer}'s experts: {fp4:.3} of their effect differs from decode's");
                 // Rounding alone gives 0.03 to 0.04.
                 assert!(splitting < 0.1, "layer {layer}'s experts: splitting the chunk changes {splitting:.4} of their effect");
             });

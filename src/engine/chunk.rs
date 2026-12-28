@@ -5,9 +5,8 @@
 //! decode's own arena, so decode continues from it as if it had ingested the tokens itself. The values
 //! that stages hand to each other are in the chunk's own memory ([`ChunkPlan::values`]), where row t is
 //! the buffer that decode uses for token t. That lets a decode kernel run on one row of a chunk
-//! ([`ChunkBuffers::decode_args`]): the final mixer and the head do, and so does a stage that has no
-//! chunk kernel yet, one token at a time. Such a stage computes what decode computes, at decode's speed;
-//! `DecodeMemory::admit` still refuses a chunk plan with one.
+//! ([`ChunkBuffers::decode_args`]): the final mixer and the head do, and so do the GDN and QSA stages for
+//! now, one token at a time. They compute what decode computes, at decode's speed.
 use super::{
     arena::Arena,
     binding::{BoundDecode, Buffer, Launch},
@@ -79,19 +78,25 @@ impl<'a> ChunkBuffers<'a> {
     pub fn decode_args(&self, launch: &Launch<'_>, row: u32) -> Result<Vec<u64>> {
         ensure!(row < self.chunk.tokens(), "row {row} is outside a chunk of {} tokens", self.chunk.tokens());
         let streams = self.program.plan.model.hybrid.as_ref().context("a prompt chunk needs a hybrid model")?.hc.streams;
+        // The chunk plan also names what chunk kernels keep within a stage; decode's kernels have their own.
+        let handed_on = |arg: Buffer, from: Stage| from != launch.stage || self.bound.launches.iter().any(|l| l.stage != from && l.args.contains(&arg));
         launch.args.iter().map(|&arg| {
             let in_chunk = match arg {
                 Buffer::View(stage, "down", _) => self.chunk.injection(stage).is_ok().then_some(u64::from(streams) * 2),
                 // Its rows are not decode's: all low-rank rows come before all injections.
                 Buffer::Output(_, "down") if self.chunk.values().range(arg).is_ok() => anyhow::bail!("{} reads {arg:?}, which a chunk lays out differently", launch.kernel.entry),
-                Buffer::Output(..) if self.chunk.values().range(arg).is_ok() => {
+                Buffer::Output(from, _) if self.chunk.values().range(arg).is_ok() && handed_on(arg, from) => {
                     Some(u64::try_from(self.program.arena_bytes_for(launch, arg, 1, 1)?.context("a stage output has no size")?)?)
                 }
                 _ => None,
             };
             Ok(match (arg, in_chunk) {
                 (Buffer::Null, _) => 0,
-                (_, Some(bytes)) => self.span(arg)?.ptr + u64::from(row) * bytes,
+                (_, Some(bytes)) => {
+                    let (span, at) = (self.span(arg)?, u64::from(row) * bytes);
+                    ensure!(at + bytes <= span.bytes, "row {row} of {arg:?} passes its {} bytes: the chunk was planned for another model", span.bytes);
+                    span.ptr + at
+                }
                 _ if arg.checkpoint_name().is_some() => self.span(arg)?.ptr,
                 _ => self.arena_base + self.arena.range(arg)?.start,
             })
@@ -174,7 +179,6 @@ mod device {
     use super::*;
     use crate::codegen::Generated;
     use crate::engine::memory::DeviceMemory;
-    use crate::engine::prefill::missing_kernel;
     use crate::hc_prefill::HcPrefill;
     use crate::input_prefill::InputPrefill;
     use crate::moe_prefill::{self, Combine, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch};
@@ -277,6 +281,8 @@ mod device {
         ///
         /// The decode memory must hold the state of exactly `start` ingested positions, nothing else may
         /// use it until the work queued here has finished, and it must be what this runner was made with.
+        /// If `tokens` or `rows` are page-locked memory, they must stay unchanged until then too, also after
+        /// an error: the copy to the device may still be reading them.
         pub unsafe fn run(&mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool) -> Result<()> {
             let (program, chunk) = (self.buffers.program, self.buffers.chunk);
             let count = u32::try_from(tokens.len())?;
@@ -288,7 +294,7 @@ mod device {
             let s = self.engine.stream();
             let packed = Span { ptr: self.rows.device_ptr(s).0, bytes: self.rows.len() as u64 };
             // SAFETY: both ranges hold the tokens (checked above and by the chunk plan). A copy from
-            // pageable memory returns once its source has been staged.
+            // pageable memory returns once its source has been staged; the caller keeps page-locked memory.
             unsafe {
                 result::memcpy_htod_async(self.buffers.token_ids()?.ptr, tokens, s.cu_stream())?;
                 result::memcpy_htod_async(packed.ptr, rows, s.cu_stream())?;
@@ -296,7 +302,8 @@ mod device {
             for stage in program.stages.iter().map(|item| item.stage) {
                 match stage {
                     Stage::MixFinal | Stage::Head => {}
-                    _ if missing_kernel(program.plan, stage).is_some() => {
+                    // TODO(SHA-1361): QSA has chunk kernels (`qsa_prefill`), between two MXFP8 GEMMs.
+                    Stage::Gdn { .. } | Stage::Qsa { .. } => {
                         for row in 0..count {
                             unsafe { self.decode_stage(stage, row, start + row)? };
                         }
@@ -311,7 +318,6 @@ mod device {
                         unsafe { self.mixers.mixer(&w, &x, count)? }
                     }
                     Stage::Moe { layer } => unsafe { self.moe(stage, layer as usize, count)? },
-                    Stage::Gdn { .. } | Stage::Qsa { .. } => anyhow::bail!("{stage:?} has a chunk kernel that the runner does not launch"),
                 }
             }
             if last {

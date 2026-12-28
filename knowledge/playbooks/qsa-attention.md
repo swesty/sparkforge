@@ -3,12 +3,13 @@ SPDX-License-Identifier: Apache-2.0
 Author: swesty
 -->
 
-# Playbook: QSA sparse attention and the indexer (decode)
+# Playbook: QSA sparse attention and the indexer (decode and prefill)
 
-Last checked: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 (`bcc88bb`, PR #82 then open,
+Last checked: 2026-12-27 (the prefill kernels, SHA-757; published QSA prefill work searched 2026-12-02 to 2026-12-27; before that
+2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 (`bcc88bb`, PR #82 then open,
 since merged as `71ae378`) and again for FlashInfer v0.7.7 in SHA-1194; status lines corrected 2026-12-05; 2026-12-24,
 SHA-1318: one post and the papers it cites, not a new search;
-2026-12-25, SHA-1319: the select bench's flush only). Labels and source names are
+2026-12-25, SHA-1319: the select bench's flush only)). Labels and source names are
 defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** one decode token through a QSA (query-selected sparse attention) layer of Qwen3.8 Flash Next: 12 of its 48
@@ -18,7 +19,8 @@ compressed 4-token group, keep the best 512), `qsa_qk_norm_rope_kv_append` (q/k 
 `qsa_sparse_attention` (attention over the selected positions, with the sigmoid output gate). The input and output
 projections (`gemv_qsa_in_proj`, `gemv_qsa_o_proj`) are GEMVs and live in [gemv-m1.md](gemv-m1.md). The dense decode
 attention of the Llama and Qwen3-30B-A3B paths (`attn_decode_split` + `attn_decode_combine`) has a short section at
-the end. QSA prefill (SHA-757) is not built; prompts still run token by token through the decode graph.
+the end. The three `qsa_prefill_*` kernels run the same layer over a prompt chunk. They have their own section, "Prefill"; every
+other section is about decode. Nothing calls them yet: prompts still run token by token through the decode graph (SHA-1361).
 
 Shapes (code: the config and `src/plan.rs`): 24 query heads, 2 KV heads (GQA group 12), head_dim 256, partial RoPE on
 64 dimensions. Indexer: 4 query heads of 128 against 1 key head, groups of 4 positions, budget 2,048 positions, so the
@@ -199,8 +201,54 @@ selected-position attention kernel and what does not (measured, lab).
 | Same fixes on the decode split path | 1 row 48.5 → 49.6 µs, 5 rows 48.4 → 48.0 µs: no gain at 1–5 rows; 20 rows 96.2 → 77.8 µs, 40 rows 191.2 → 147.7 µs | lab:REPORT.md §9.8 |
 | TMA (`cp.async.bulk` + mbarrier) per selected row | 0.33× (K and V) and 0.70× (K only) of the pipelined kernel: bulk copies take uniform-register operands, so 32 lanes copying different rows serialise into a loop over lanes. **Rejected** | lab:REPORT.md §9.5 |
 | Row-fastest gather mapping (to remove conflicts) | conflicts gone, 28% slower from worse coalescing. **Rejected** | lab:REPORT.md §9.7 |
-| Multi-row attention over the union of adjacent rows' selections | adjacent-row Jaccard 0.89–0.91 below position 4,096, 0.44–0.69 above; 1.01× / 0.92× / 0.87× at 4–8K / 8–12K / 12–14.5K. **Rejected** for this model | lab:REPORT.md §10 |
+| Multi-row attention over the union of adjacent rows' selections | adjacent-row Jaccard 0.89–0.91 below position 4,096, 0.44–0.69 above; 1.01× / 0.92× / 0.87× at 4–8K / 8–12K / 12–14.5K. **Rejected** for vLLM's kernel, whose two rows of 12 heads still left a quarter of each MMA tile empty. sparkforge's four-row union without that padding is 2.4× its one-row form ("Prefill") | lab:REPORT.md §10 |
 | Shared-memory budget | 42.6 KB per CTA fits 2 per SM; every design had to stay under about 49 KB to keep 2 | lab:REPORT.md §2.3 |
+
+## Prefill: one layer over a 16,384-token chunk
+
+**One layer's attention takes 15.6 ms, so 12 layers take 0.187 s. vLLM's attention kernel alone takes about 62 ms a layer
+on a GB10, or 29.4 ms with the lab's fixes** (measured; vLLM from lab:REPORT.md §9, 743 and 353 ms over 12 layers, which leave
+out its index and K/V append). The two are not the same input: vLLM's is a real 14,536-token prompt in chunks of 4,096, ours is
+`verify`'s random chunk of 16,384 tokens from position 0, whose blocks read 154 groups a token. On the real prompt's
+recorded selections the prototype of our attention took 12.9 ms (measured: probes:SHA-757-qsa-prefill/attn-ring.txt).
+
+Cold L2, beside the idle vLLM lane; the 12-layer figure is one layer's time times 12, not a trace of a prefill (measured:
+probes:runs/2026-12-28-SHA-757-qsa-prefill-16k-nan).
+
+| kernel | time | what it does |
+|---|---:|---|
+| `qsa_prefill_prep` | 0.496 ms | K/V append, index queries, compressed keys, rotary table |
+| `qsa_prefill_select` | 2.15 ms | the best 512 groups of each token, as one list per 4 tokens |
+| `qsa_prefill_attention` | 13.1 ms | query norm and rotation, attention, output gate |
+| one layer | 15.6 ms | the three together |
+
+- **Four neighbouring tokens share one read of K/V.** One token a block takes 31.4 ms, 2.4 times as long: it reads each K/V
+  row for one token, and 12 heads leave 4 of the 16 rows of an MMA tile empty (measured, prototype).
+- **The attention is not waiting for memory.** Reading every tile from a few rows in L2 changes nothing. The matrix work alone
+  would take 5.5 ms at 124.5 TFLOPS (arithmetic), and the tensor pipe is busy 52% of the time (measured:
+  probes:SHA-757-qsa-prefill/ncu/col4.ncu-rep).
+- **What is left.** Ignoring every wait between warps gives 11.3 ms against 12.9 (measured, wrong results on purpose). The rest
+  of the gap to 5.5 ms is probably dependent instructions inside a warp (unverified).
+- **The selection grows with the position.** 16,384 tokens take 2.15 ms from position 0 and 5.2 ms from 16,384 (measured,
+  prototype: `index-first.txt`, `index-edges.txt`).
+
+Designs tried, prototypes in probes:SHA-757-qsa-prefill/, 14,536 tokens of the real model's selections, medians of 20:
+
+| attention design | time | how known |
+|---|---:|---|
+| One token a block | 31.4 ms | measured: `attn-round2.txt` |
+| 8 tokens, heads on the MMA rows, 6 warps an SM | 18.5 ms | measured: `attn-round2.txt` |
+| 5 tokens, heads on the MMA rows, 3-tile ring | 13.6 ms | measured: `attn-round4.txt` |
+| **4 tokens, tokens on the MMA rows, 12 warps an SM (shipped)** | 12.9 ms | measured: `attn-ring.txt` |
+| The same with an unsorted union, so warps skip fewer slices | 14.5 ms | measured: `attn-round7.txt` |
+
+**A NaN in V needs a second walk, with its own barriers.** Tokens that share a matrix product share its V, and a zero weight
+times NaN is NaN. When an output is NaN the block walks its list again with those bytes as zeros and marks only the outputs that
+read one. Initializing the first walk's `mbarrier`s again hung on lists longer than one tile; separate barriers do not (measured:
+probes:SHA-757-qsa-prefill/mutants.txt). The cause is probably the missing `mbarrier.inval` or a late arrival (unverified).
+
+`verify` fails on eight of nine deliberately broken versions of these kernels (same file). The ninth reads unwritten positions
+after the chunk; the second walk keeps their NaN out of the outputs, so it costs time but gives no wrong value.
 
 ## Published, not yet tried on GB10
 
@@ -224,6 +272,10 @@ SM107-only (#9589, row below); still no sm_121 QSA decode kernel.
 | ExpCast: skip the exponential when the probabilities go to FP8 anyway. With `z = (s − row max) × log2(e)` for a score `s`, the E4M3 code of `2^(z+8)` is about `round(clip(8(z + 15) + β, 0, 120))` with β = −0.35, one multiply-add. The factor 2^8 cancels when each row is divided by its sum. Worked by hand: scores 0 and −1 give codes 120 and 108, values 256 and 96, so 0.727 and 0.273 where softmax gives 0.731 and 0.269. Each row is normalised by the sum of its quantised probabilities | VC-Attention, [arXiv 2609.15810](https://arxiv.org/abs/2609.15810), 2026-09-14, revised 2026-11-30, read 2026-12-24; license not checked, idea only | Same byte as exponential plus cast on 79.6% of scores, one code away on the rest. The paper states this for `z` ≥ −14, where E4M3 stays normal (its Figure 10). Below that the gap can be larger: at `z` = −15 the formula gives code 0 and the exact cast gives code 4 (worked by hand). RTX PRO 6000, 4-bit form with the paper's value smoothing: 3.67× over BF16 FlashAttention-4 | Prefill QSA attention (SHA-757), and only if P is FP8 on the tensor cores and the exponential is what limits the kernel. Neither is known. It changes outputs, so it needs an accuracy check on the model, with long rows that hold many scores below `z` = −14. The paper's V-Smooth reorders tokens for non-causal video attention and does not carry over as is |
 | Polynomial `2^x` on FMA units for 10–25% of the softmax entries, the hardware exponential for the rest | FlashAttention-4, [arXiv 2603.05451](https://arxiv.org/abs/2603.05451), 2026-03-05, read in part 2026-12-24; the paper says the code is permissively licensed | B200, where the exponential unit does 16 operations per clock per SM. Degree 3 matches the hardware to 1 BF16 ULP on 99% of inputs. It costs registers | Same place and same condition as ExpCast, with a much smaller change to the outputs. Our decode attention calls `expf` twice per score and the dense prefill attention `exp2f` once (code: `src/codegen.rs`); decode attention is latency-bound, so nothing suggests it would gain there |
 | Fused QSA top-k block indexer: one kernel produces, per packed query token, the compressed key blocks its sparse attention reads (top 512 blocks, deterministic tie-break on the lower block index, ascending token ids with `-1` padding); no runtime allocations, CUDA-graph safe after one eager warm-up | FlashInfer PR #9589, Apache-2.0, merged 2026-12-02 | SM107 (Rubin) only; no fallback implementation exists — other devices raise. Replaces a vendored multi-kernel Triton + CUDA sequence; validated on Rubin silicon, bitwise deterministic run-to-run | The producer side of QSA on a different generation. Flash Next's indexer is already its own kernel; the row records that FlashInfer's only published QSA producer kernel is SM107-gated, which keeps the sm_121 claim above true |
+| Prefill over the union of 16 neighbouring rows, 4-token blocks with a row mask, slices skipped when a warp's rows need none | FlashInfer PR #11323, Apache-2.0, open on 2026-12-26; read 2026-12-27 | RTX PRO 6000: 2.95× its default and 2.52× b12x; 0.71–0.88× when rows share nothing | The same idea as `qsa_prefill_attention`, which uses 4 rows. On GB10, 8 rows were slower in the prototype |
+| Prefill with one warp per (row, KV head): 16 tokens on the MMA rows, 8 heads on the columns | SGLang `sparse_gqa_prefill_sm120.cuh`, Apache-2.0; read 2026-12-27 | none quoted | Its tile layout is used in `qsa_prefill_attention`, with attribution |
+| The union over an NVFP4 cache | SGLang PR #55960, open on 2026-12-17; read 2026-12-27 | RTX 5090: 3.4–3.9× | Changes the stored cache, so ideas only |
+| Skip scoring rows with at most 512 visible groups; scale scores in the scoring kernel | SGLang PR #57017, open on 2026-12-11; read 2026-12-27 | not recorded here | Both are in `qsa_prefill_select` |
 
 ## Open questions
 
@@ -241,7 +293,10 @@ SM107-only (#9589, row below); still no sm_121 QSA decode kernel.
   27.5–27.7 tok/s at 262K, around vLLM's MTP-off 27.42 at 128K. Decision experiment: `run-sweep.sh` at 131,072 and
   262,144 with a node trace at each, reading `qsa_index_select`'s per-launch time against position. It stops the
   spark-5 lane (ask the user first), and token-by-token prefill took 1,129 s at 32K, so a 262K point takes hours until
-  SHA-757 lands.
+  `generate` runs prompts in chunks (SHA-1361).
+- **Can the prefill attention get closer to its 5.5 ms of matrix work?** Waits between warps are at most 1.6 ms of the 12.9
+  (measured, prototype). Decision experiment: rebuild `attn.cu` with the MMA accumulators of two tiles interleaved, so that no
+  matrix product waits for the previous one, and time it on the recorded selections.
 - **Is the indexer select's time in the scan or in the last CTA?** Decision experiment: at 2,051, 32K and 262K, time a
   variant that scores only (no selection) against the full kernel in one session. If the tail dominates up to 32K,
   parallelise the select across CTAs; if the scan dominates at 262K, reshape it toward the streaming probe's best shape

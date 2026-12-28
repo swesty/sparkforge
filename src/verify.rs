@@ -26,6 +26,7 @@ mod hc_prefill;
 mod input_prefill;
 mod moe_layer_prefill;
 mod moe_prefill;
+mod qsa_prefill;
 
 /// Layers of random weights the decode-step check runs.
 pub const STEP_LAYERS: usize = 2;
@@ -5288,6 +5289,7 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     c.moe_layer_prefill().context("moe prefill layer")?;
     c.input_prefill().context("embedding and PLE prefill")?;
     c.hc_prefill().context("HyperConnection mixer prefill")?;
+    c.qsa_prefill().context("QSA prefill")?;
     c.decode_step().context("decode step")?;
     c.prefill_attention().context("prefill attention")?;
     c.prefill_step().context("prefill step")?;
