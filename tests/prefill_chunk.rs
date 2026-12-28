@@ -351,15 +351,21 @@ mod device {
         out
     }
 
-    /// Copies `values` to `ptr` in `stream`'s order: after the kernels launched before it, and before those
-    /// after it. `memcpy_htod_sync` promises only that `values` has been read, so a kernel launched next can
-    /// start before they arrive: 12 of 40,000 did on spark-5.
+    /// Copies `values` to `ptr` after the kernels launched before it, and waits until they are there.
+    /// `memcpy_htod_sync` promises only that `values` has been read, so a kernel launched next can start
+    /// before they arrive (12 of 40,000 did on spark-5), and `memcpy_htod_async` may still be reading `values`.
     ///
     /// # Safety
     ///
     /// `ptr` must be live device memory of at least as many values.
     unsafe fn upload<T: Copy>(stream: &CudaStream, ptr: u64, values: &[T]) {
         unsafe { result::memcpy_htod_async(ptr, values, stream.cu_stream()) }.unwrap();
+        stream.synchronize().unwrap();
+    }
+
+    /// The positions of chunks of these lengths.
+    fn ranges(lengths: &[usize]) -> Vec<std::ops::Range<usize>> {
+        lengths.iter().scan(0, |end, n| { *end += n; Some(*end - n..*end) }).collect()
     }
 
     struct Setup<'a> {
@@ -471,12 +477,12 @@ mod device {
             if let Ingest::Chunks(chunks) = ingest {
                 assert_eq!(chunks.iter().sum::<usize>(), prompt.len());
                 let mut runner = ChunkRunner::new(self.engine, self.generated, self.program, self.bound, self.memory, &device, self.chunk).unwrap();
-                let mut start = 0;
-                for &n in chunks {
-                    let range = start..start + n;
-                    // SAFETY: the memory is this run's own, and holds the state of `start` positions.
-                    unsafe { runner.run(&prompt[range.clone()], start as u32, &gather(prompt, range), start + n == prompt.len()) }.unwrap();
-                    start += n;
+                let ranges = ranges(chunks);
+                let rows: Vec<_> = ranges.iter().map(|range| gather(prompt, range.clone())).collect();
+                for (range, rows) in ranges.iter().zip(&rows) {
+                    // SAFETY: the memory is this run's own and holds the state of the positions before
+                    // `range`, and the prompt and its rows live until the stream is done.
+                    unsafe { runner.run(&prompt[range.clone()], range.start as u32, rows, range.end == prompt.len()) }.unwrap();
                 }
                 stream.synchronize().unwrap();
             }
@@ -578,30 +584,35 @@ mod device {
 
     /// Decode's MoE kernels, on the very rows that a chunk's MoE stages read, give what the chunk wrote if
     /// they round the routed experts' inputs to FP4 as the checkpoint was quantized, and not if they keep
-    /// them in BF16. Compared layer by layer, a difference does not grow through the layers after it.
+    /// them in BF16. Compared layer by layer, a difference does not grow through the layers after it, and
+    /// an error in one layer of only the second chunk is not lost among the other layers.
     #[test]
     fn a_chunk_runs_each_layer_s_own_routed_experts_as_w4a4() {
         with_setup("chunk_w4a4", Bf16Storage::Checkpoint, &[0, 1, 2, 3], |setup, prompt| {
             let stream = setup.engine.stream().clone();
             let device = setup.memory.allocate(&stream, setup.ck, &setup.memory.admit().unwrap()).unwrap();
-            let rows = setup.gather(prompt, 0..CHUNK as usize);
+            let hidden = setup.spec.hidden as usize;
+            let chunks = ranges(&[CHUNK as usize, 44]);
+            let rows: Vec<_> = chunks.iter().map(|range| setup.gather(prompt, range.clone())).collect();
             let mut stages = vec![];
             let mut runner = ChunkRunner::new(setup.engine, setup.generated, setup.program, setup.bound, setup.memory, &device, setup.chunk).unwrap();
-            // SAFETY: the memory is this test's own and empty, and each read waits for the stage.
-            unsafe {
-                runner.run_watched(&prompt[..CHUNK as usize], 0, &rows, true, |stage, buffers| {
-                    if let Stage::Moe { .. } = stage {
-                        let (x, out) = buffers.moe(stage)?;
-                        stages.push((stage, [x, out].map(|span| read::<u16>(&stream, span.ptr, span.bytes as usize / 2))));
-                    }
-                    Ok(())
-                }).unwrap();
+            for (range, rows) in chunks.iter().zip(&rows) {
+                // SAFETY: the memory is this test's own and holds the state of the positions before `range`,
+                // each read waits for the stage, and the prompt and its rows live until the stream is done.
+                unsafe {
+                    runner.run_watched(&prompt[range.clone()], range.start as u32, rows, range.end == 300, |stage, buffers| {
+                        if let Stage::Moe { .. } = stage {
+                            let (x, out) = buffers.moe(stage)?;
+                            stages.push((stage, range, [x, out].map(|span| read::<u16>(&stream, span.ptr, range.len() * hidden))));
+                        }
+                        Ok(())
+                    }).unwrap();
+                }
             }
             stream.synchronize().unwrap();
-            assert_eq!(stages.len(), 4);
-            let hidden = setup.spec.hidden as usize;
+            assert_eq!(stages.len(), 8);
             let at = setup.addresses(&stream, &device);
-            for (stage, [x, chunk]) in stages {
+            for (stage, range, [x, chunk]) in stages {
                 let launches: Vec<_> = setup.bound.launches.iter().filter(|l| l.stage == stage).collect();
                 let arg = |entry: &str, name: &str| {
                     let launch = launches.iter().find(|l| l.kernel.entry == entry).unwrap();
@@ -619,9 +630,9 @@ mod device {
                 let chunk: Vec<f32> = chunk.into_iter().map(bf2f).collect();
                 let whole = rms(&w4a4, &vec![0.0; w4a4.len()]);
                 let [near, far] = [&chunk, &w4a16].map(|v| rms(v, &w4a4) / whole);
-                println!("{stage:?}: from W4A4 experts a chunk's output differs by {near:.4} of its rms, W4A16 experts' by {far:.4}");
-                assert!(near < MAX_W4A4, "{stage:?}: the chunk's output differs from W4A4 experts' by {near:.4}");
-                assert!(far > 2.0 * MAX_W4A4, "{stage:?}: W4A16 experts differ by only {far:.4}, so this could not tell them from W4A4");
+                println!("{stage:?}, tokens {range:?}: from W4A4 experts a chunk's output differs by {near:.4} of its rms, W4A16 experts' by {far:.4}");
+                assert!(near < MAX_W4A4, "{stage:?}, tokens {range:?}: the chunk's output differs from W4A4 experts' by {near:.4}");
+                assert!(far > 2.0 * MAX_W4A4, "{stage:?}, tokens {range:?}: W4A16 experts differ by only {far:.4}, so this could not tell them from W4A4");
             }
         });
     }
@@ -644,6 +655,13 @@ mod device {
             println!("experts in {experts:?}: from W4A4 a chunk's logits differ by {whole:.4} of what the experts add, two chunks' by {split:.4}, W4A16 by {w4a16:.4}");
             assert!(whole < bound && split < bound, "experts in {experts:?}: the logits differ by {whole:.4} and {split:.4}");
             assert!(experts.len() > 1 || w4a16 > 2.0 * bound, "W4A16 experts differ by only {w4a16:.4}, so this could not tell them from W4A4");
+        }
+        // Splitting the prompt, for each later layer's experts alone, so that no other layer's hide an error.
+        for layer in 1..4 {
+            let [whole, split] = logits(&[layer], &[Ingest::Chunks(&[100]), Ingest::Chunks(&[41, 59])]).try_into().unwrap();
+            let splitting = rms(&split, &whole) / rms(&whole, silent);
+            println!("experts in [{layer}]: splitting the chunk changes {splitting:.4} of what they add to the logits");
+            assert!(splitting < 0.3, "experts in [{layer}]: splitting the chunk changes {splitting:.4} of what they add");
         }
     }
 }

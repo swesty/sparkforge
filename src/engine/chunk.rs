@@ -353,8 +353,8 @@ mod device {
         ///
         /// The decode memory must hold the state of exactly `start` ingested positions, nothing else may
         /// use it until the work queued here has finished, and it must be what this runner was made with.
-        /// If `tokens` or `rows` are page-locked memory, they must stay unchanged until then too, also after
-        /// an error: the copy to the device may still be reading them. After an error the decode memory may
+        /// `tokens` and `rows` must stay allocated and unchanged until then too, also after an error: the
+        /// copies to the device may still be reading them. After an error the decode memory may
         /// hold part of the chunk's state, so it must be allocated again before another chunk or decode step.
         pub unsafe fn run(&mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool) -> Result<()> {
             // SAFETY: the caller's.
@@ -379,8 +379,8 @@ mod device {
 
             let s = self.engine.stream();
             let packed = Span { ptr: self.rows.device_ptr(s).0, bytes: self.rows.len() as u64 };
-            // SAFETY: both ranges hold the tokens (checked above and by the chunk plan). A copy from
-            // pageable memory returns once its source has been staged; the caller keeps page-locked memory.
+            // SAFETY: both ranges hold the tokens (checked above and by the chunk plan), and the
+            // caller keeps the sources until the copies are done.
             unsafe {
                 result::memcpy_htod_async(self.buffers.token_ids()?.ptr, tokens, s.cu_stream())?;
                 result::memcpy_htod_async(packed.ptr, rows, s.cu_stream())?;
