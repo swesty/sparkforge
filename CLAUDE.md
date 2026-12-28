@@ -34,7 +34,8 @@ the same PR or an immediate doc follow-up):
   Run `cargo test --test knowledge` after editing `knowledge/`.
 - **Capstone report & interactive visualizer (`~/Developer/Kernel-Engg/capstone/`):** when milestone
   numbers change (e.g., E2E 16K prefill `SHA-1361`/`SHA-757`/`SHA-778`, MTP `SHA-775`, context
-  sweeps, or new hardware ceilings), follow `~/Developer/Kernel-Engg/capstone/AGENTS.md` to update
+  sweeps, or new hardware ceilings) or an open empirical tracker item changes, even with no new
+  number or kernel merge, follow `~/Developer/Kernel-Engg/capstone/AGENTS.md` to update
   `scripts/generate_figures.py`, regenerate PDF/SVG figures, update the LaTeX sections and tracker,
   and refresh `https://pages.swesty.net/kernels/qwen3.8-flash-next/`.
 
