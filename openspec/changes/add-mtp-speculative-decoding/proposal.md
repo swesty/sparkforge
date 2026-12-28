@@ -35,9 +35,11 @@ target 3, ordered 2026-12-18.
 - **PLE rows on the device.** The verify rows' n-gram PLE rows come from a device-side hash of the device token
   history (the same hash as `PleHash`), from the resident PLE table, as the parent design's decision 6 requires.
   In disk mode speculation is refused with a message naming the reason, and decode runs without it.
-- **QSA index sharing, optional.** Drafts 2..k may reuse the first draft's indexer selection, as vLLM's
-  `index_share_for_mtp_iteration` does. The checkpoint's config does not set the flag and the fleet lane does not
-  override it, so the default is off; a flag turns it on and its effect on acceptance and draft time is measured.
+- **QSA index sharing, on by default.** Drafts 2..k reuse the first draft's indexer selection, as vLLM's
+  `index_share_for_mtp_iteration` does. The checkpoint's config does not set the key, and vLLM's config class for this
+  model (`Qwen4ExpTextConfig`, `model_type` `qwen4_exp_text`) defaults it to true, so vLLM's MTP drafting shares;
+  sparkforge does the same. `--mtp-index-share off` turns it off, as the vLLM speculative-config key of the same name
+  does, and its effect on acceptance and draft time is measured.
 - **Graph capture.** One captured graph per speculative round (catch-up MTP pass, k − 1 further drafts, verify, accept),
   replayed with no host work between rounds.
 - **CLI and reporting.** `generate --mtp <k>` (k = 1..4, 4 the target) turns speculation on. Runs print tok/s,

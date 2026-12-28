@@ -107,19 +107,24 @@ after it.
 - **WHEN** a round accepts drafts whose second token is a stop token
 - **THEN** the run emits tokens up to and including the stop token and finishes
 
-### Requirement: Index sharing across drafts follows the checkpoint
+### Requirement: Index sharing across drafts follows the checkpoint, on by default
 
-The MTP layer's drafts after the first in a round SHALL reuse the first draft's indexer selection only when the
-checkpoint's config sets `index_share_for_mtp_iteration` or `--mtp-index-share` is given; otherwise each draft runs the
-indexer.
+The MTP layer's drafts after the first in a round SHALL reuse the first draft's indexer selection, plus their own new
+positions, unless sharing is turned off. `--mtp-index-share on|off` SHALL decide when given; otherwise the checkpoint's
+`index_share_for_mtp_iteration` SHALL decide when set; otherwise sharing SHALL be on, the default vLLM's config for the
+model gives. A checkpoint that does not set the key SHALL plan and write plan.json as before.
 
 #### Scenario: Flash Next by default
 - **WHEN** `generate --mtp 4` runs Flash Next, whose config does not set `index_share_for_mtp_iteration`
+- **THEN** drafts 2 to 4 reuse draft 1's selected positions and run no indexer
+
+#### Scenario: Turned off by flag
+- **WHEN** `generate --mtp 4 --mtp-index-share off` runs Flash Next
 - **THEN** every draft runs its own indexer selection
 
-#### Scenario: Turned on by flag
-- **WHEN** `generate --mtp 4 --mtp-index-share` runs Flash Next
-- **THEN** drafts 2 to 4 reuse draft 1's selected positions and run no indexer
+#### Scenario: A checkpoint that turns it off
+- **WHEN** the checkpoint's config sets `index_share_for_mtp_iteration` to false and `generate --mtp 4` runs without the flag
+- **THEN** every draft runs its own indexer selection, and `--mtp-index-share on` turns sharing back on
 
 ### Requirement: A speculative run reports throughput and acceptance
 

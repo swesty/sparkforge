@@ -27,9 +27,16 @@ See proposal.md for motivation. The state this design starts from, at main `8f9d
   copies and admits these tensors, experts packed, with or without speculation (`load_plan::plan` covers every checked
   tensor; code).
 - **What the fleet engine does** (vLLM `config/speculative.py`, `v1/spec_decode/llm_base_proposer.py`, lane command line
-  on spark-5): MTP k = 4, `draft_sample_method` "greedy", `rejection_sample_method` "standard", and
-  `index_share_for_mtp_iteration` taken from the checkpoint config, which does not set it, so off. Its first draft pass
-  each round runs over all k + 1 verified positions with the target's hidden states.
+  on spark-5): MTP k = 4, `draft_sample_method` "greedy", `rejection_sample_method` "standard". Its first draft pass
+  each round runs over all k + 1 verified positions with the target's hidden states. `index_share_for_mtp_iteration`
+  comes from the checkpoint's text config object (`config/speculative.py:868`, `getattr(text_config, ..., False)`).
+  The served snapshot's `config.json` (6c01ac37, `model_type` `qwen4_exp` / `qwen4_exp_text`) does not set the key,
+  so the config class's default applies: `Qwen4ExpTextConfig.__init__` defaults it to `True`
+  (`models/qwen4_exp/config.py:77`), and vLLM's MTP drafting shares indices for this checkpoint (code). The
+  speculative config's own `index_share_for_mtp_iteration` overrides it either way (`config/speculative.py:1694`).
+  The spark-5 lane itself no longer runs MTP: its launcher replaces `{"method":"mtp","num_speculative_tokens":4}`
+  with DFlash2 (`incoai/Qwen3.8-Flash-Next-DFlash2`, 7 draft tokens; lane log 2026-12-28), so the lane cannot show
+  the sharing path.
 - **Parent design** `add-inference-engine`: decision 3 (one graph per speculative step, accept on the device, result
   ring), decision 6 (speculation needs the resident PLE table), decision 8 (committed length, provisional room of
   k + 1, shape-invariant math, token history on the device, state snapshots).
@@ -161,12 +168,19 @@ the same reason.
 layer included) and left MemAvailable at 17.7 GiB of 117.7 GiB (probes:`runs/2026-12-27-SHA-775-ple-resident-fit`).
 D5 is taken; the host round trip is not built.
 
-### D6. Index sharing is off unless the checkpoint or a flag turns it on
+### D6. Index sharing follows the checkpoint, and is on when the checkpoint is silent
 
-`--mtp-index-share` (or the config key) captures a variant of the round in which the catch-up saves row j's
-`qsa_index_select` output for the MTP layer and drafts 2..k skip `qsa_index_prep` and `qsa_index_select`, reading the
-saved selection. vLLM's `compact_topk_indices` maps the anchors the same way. The run reports acceptance with and
-without it, since sparkforge runs the model as built by default.
+Whether drafts 2..k share is decided, first match wins, by `--mtp-index-share on|off`, then the checkpoint's
+`index_share_for_mtp_iteration`, then on: the value vLLM's `Qwen4ExpTextConfig` gives a config that does not set the
+key, so sparkforge drafts the way the model's serving code does (code; see Context). With sharing the round captures
+the variant in which the catch-up saves row j's `qsa_index_select` output for the MTP layer and drafts 2..k skip
+`qsa_index_prep` and `qsa_index_select`, reading the saved selection plus their own new positions (task 4.3, after
+b12x 1.5.0 `qsa_prepare_draft_selection`). vLLM's `compact_topk_indices` maps the anchors the same way.
+`--mtp-index-share off` captures the variant in which every draft runs the indexer, and the run reports acceptance and
+draft time both ways (task 6.2).
+
+The model spec keeps the checkpoint's value as written (absent, true or false), and `speculation::choose` applies the
+default, so a checkpoint that does not set the key plans and writes plan.json exactly as before.
 
 ### D7. MTP prefill with the width kernels
 
@@ -242,4 +256,5 @@ not passing the flag. Specs merge with `openspec archive add-mtp-speculative-dec
 ## Open Questions
 
 - The batch size R of rounds per host read (D8): 8 to start, tuned from the trace without changing the design.
-- Whether index sharing raises tok/s on GB10: answered by the D6 measurement; it changes only the default flag.
+- What index sharing costs in acceptance and saves in draft time on GB10: task 6.2 measures both ways. The default
+  stays on, as the model is served, unless that result gives the user a reason to change it.
