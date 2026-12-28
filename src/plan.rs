@@ -826,10 +826,8 @@ pub struct MoeLayerScratch {
     pub slot_row: u64,
     pub tiles: u64,
     pub tile_count: u64,
-    /// BF16 `[T][2 x shared width]`, `[T][shared width]` and `[T][H]`.
-    pub shared_gate_up: u64,
-    pub shared_act: u64,
-    pub shared_out: u64,
+    /// F32 `[T]`: each token's shared-expert gate.
+    pub shared_gates: u64,
     /// The quantized x and the quantized activation: an E4M3 byte per value, a UE8M0 byte per 32.
     pub shared_x_values: u64,
     pub shared_x_scales: u64,
@@ -845,14 +843,14 @@ impl MoeLayerScratch {
         MoeLayerScratch {
             logits: t * e * 4, ids: t * k * 4, weights: t * k * 4, counts: u64::from(blocks) * e * 4,
             row_token: t * k * 4, row_weight: t * k * 4, slot_row: t * k * 4, tiles: max_tiles * 16, tile_count: 4,
-            shared_gate_up: t * 2 * si * 2, shared_act: t * si * 2, shared_out: t * h * 2,
+            shared_gates: t * 4,
             shared_x_values: t * h, shared_x_scales: t * h / 32, shared_act_values: t * si, shared_act_scales: t * si / 32,
         }
     }
 
     pub fn total(&self) -> u64 {
         self.logits + self.ids + self.weights + self.counts + self.row_token + self.row_weight + self.slot_row + self.tiles + self.tile_count
-            + self.shared_gate_up + self.shared_act + self.shared_out
+            + self.shared_gates
             + self.shared_x_values + self.shared_x_scales + self.shared_act_values + self.shared_act_scales
     }
 }
@@ -902,6 +900,11 @@ pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefil
     // thread of one block (codex-review fp:d2f0092d5750).
     if g.tokens > CUDA_MAX_GRID_Y {
         missing.push(format!("a {}-token chunk is over CUDA's grid height of {CUDA_MAX_GRID_Y}, one token per row of the shared silu_mul", g.tokens));
+    }
+    // A block of the folded gate·up GEMM holds as many up columns as gate columns, half a tile of each.
+    let half = MX8_GEMM_TILE.1 / 2;
+    if !e.shared_intermediate.is_multiple_of(half) {
+        missing.push(format!("the shared expert is {} wide, not a multiple of {half} (whole gate and up tiles)", e.shared_intermediate));
     }
     if e.num_experts.div_ceil(32) * 32 > 1024 {
         missing.push(format!("{} experts are over the route scan's one block of 1,024 threads", e.num_experts));
