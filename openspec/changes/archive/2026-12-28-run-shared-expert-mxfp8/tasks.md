@@ -14,7 +14,7 @@ lane is checked first; if it does not, ask before stopping the lane.
 
 ## 2. Layer call
 
-- [ ] 2.1 Run the shared stage through `mx8_quantize` and `mx8_gemm` on the loaded bytes (design D1 to D3), and check the
+- [x] 2.1 Run the shared stage through `mx8_quantize` and `mx8_gemm` on the loaded bytes (design D1 to D3), and check the
   weights, kernels and scratch before the first launch. Verify: host tests refuse each short, misaligned or wrong-shape
   buffer by name; the closed-gate and NaN-accumulator GPU tests still pass.
 - [x] 2.2 Bind decode's buffers in the chunk runner, remove `src/shared_bf16.rs` and the copies from the chunk's memory
@@ -23,7 +23,7 @@ lane is checked first; if it does not, ask before stopping the lane.
 
 ## 3. Checks
 
-- [ ] 3.1 Stage the layer reference (design D4). Verify: `verify --moe-routes` passes on spark-5 at 4,096 and 16,384
+- [x] 3.1 Stage the layer reference (design D4). Verify: `verify --moe-routes` passes on spark-5 at 4,096 and 16,384
   tokens with three seeds.
 - [x] 3.2 Broken layers fail. Verify: skipping either quantizer, swapping gate and up, reading a neighbouring block's
   scale, and skipping the gated write each fail a row; results saved in sparkforge-probes.
