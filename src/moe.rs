@@ -46,6 +46,17 @@ pub fn cutoff_ties(logits: &[f32], ids: &[u32]) -> Vec<usize> {
     (0..logits.len()).filter(|&e| !ids.contains(&(e as u32)) && rank_order(logits[e]) >= cut).collect()
 }
 
+/// Fewest expert sets the MoE layer bench rotates over when the model has the experts for them. 3 x L2 of other
+/// weights between two reads of a set does not empty GB10's L2: over 3 sets of Flash Next's experts (98 MB), gate/up and
+/// down take 124.1 us, over 16 136.7 us and over 48 138.2 us.
+pub const BENCH_MIN_SETS: usize = 16;
+
+/// Expert sets the MoE layer bench asks `bench_sets` for, when a layer launch reads `bytes`: at least `BENCH_MIN_SETS`,
+/// and enough to make 3 x L2.
+pub fn bench_set_count(bytes: usize, l2: usize) -> usize {
+    (3 * l2).div_ceil(bytes.max(1)).max(BENCH_MIN_SETS)
+}
+
 /// Disjoint expert sets for a rotating bench: set 0 is `ids`, and each further set takes the next
 /// `ids.len()` experts outside `ids` in ascending order, up to `copies` sets in all (fewer when the
 /// experts run out).
