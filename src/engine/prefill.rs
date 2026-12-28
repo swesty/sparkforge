@@ -91,6 +91,8 @@ impl ChunkPlan {
             }
         }
         if let Some(input) = &plan.input_prefill {
+            // The host writes the ids before the first stage reads them.
+            lifetimes.insert(Buffer::Output(Stage::Embed, "token_ids"), Lifetime { bytes: u64::from(tokens) * 4, first: 0, last: 0 });
             for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::Ple { .. })) {
                 let at = order[&item.stage];
                 lifetimes.insert(Buffer::Output(item.stage, "tail"), Lifetime { bytes: input.ring_bytes(), first: at, last: at });
@@ -123,8 +125,8 @@ impl ChunkPlan {
     }
 
     /// The values that stages hand to each other and those inside the PLE stage, `tokens` rows each,
-    /// the PLE stage's `tail`, and each mixer's `factors`, `partials` and, with 12-bit down weights,
-    /// `weights`. Two values share bytes only when no stage needs both.
+    /// the embedding's I32 `token_ids`, the PLE stage's `tail`, and each mixer's `factors`, `partials` and,
+    /// with 12-bit down weights, `weights`. Two values share bytes only when no stage needs both.
     pub fn values(&self) -> &Arena {
         &self.values
     }
@@ -176,7 +178,7 @@ impl ChunkPlan {
 /// (`moe_prefill::layer`), and the embedding and PLE (`input_prefill::InputPrefill`) and the mixers
 /// (`hc_prefill::HcPrefill`) do when the plan has them; the final mixer and the head run on the last position with their decode
 /// kernels.
-fn missing_kernel(plan: &Plan, stage: Stage) -> Option<&'static str> {
+pub(super) fn missing_kernel(plan: &Plan, stage: Stage) -> Option<&'static str> {
     match stage {
         Stage::Embed | Stage::Ple { .. } if plan.input_prefill.is_some() => None,
         Stage::Embed => Some("embedding"),
