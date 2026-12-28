@@ -22,6 +22,7 @@ pub mod fp4;
 pub mod mx8;
 pub mod hc;
 pub mod gdn;
+pub mod gdn_prefill;
 pub mod estimate;
 pub mod engine;
 pub mod gaps;

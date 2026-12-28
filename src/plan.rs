@@ -392,6 +392,96 @@ pub fn plan_gdn(m: &ModelSpec, h: &Hybrid, gemv: &[GemvPlan], t: &Target) -> Opt
     })
 }
 
+/// Flash Next's Gated DeltaNet layer over a prompt chunk (OpenSpec change `add-gdn-prefill`):
+/// `gdn_prefill`, one CTA per value head, which takes the raw rows of `gemm_gdn_in_proj` 16 tokens
+/// at a time and keeps the head's state in registers for the whole chunk.
+#[derive(Debug, Clone, Serialize)]
+pub struct GdnPrefillPlan {
+    /// Most tokens one call takes.
+    pub tokens: u32,
+    pub key_heads: u32,
+    pub value_heads: u32,
+    /// Key and value heads are this wide.
+    pub head_dim: u32,
+    pub qkv_rows: u32,
+    /// BF16 values of one token's input row, and of its output row.
+    pub in_rows: u32,
+    pub out_rows: u32,
+    pub block_tokens: u32,
+    pub ctas: u32,
+    /// Warps that hold the state, and warps that prepare the next block.
+    pub state_warps: u32,
+    pub prep_warps: u32,
+    pub smem_bytes: u32,
+    pub state_bytes: u64,
+    /// The BF16 conv state, and the tail that the kernel writes its successor to.
+    pub conv_state_bytes: u64,
+}
+
+impl GdnPrefillPlan {
+    /// Bytes of each buffer that only one GDN stage uses, for `tokens` tokens of a model `hidden` wide: the
+    /// projections' outputs and quantized inputs, and the convolution tail.
+    pub fn stage_bytes(&self, hidden: u32, tokens: u32) -> [(&'static str, u64); 5] {
+        let t = u64::from(tokens);
+        let quantized = |k: u32| t * (u64::from(k) + u64::from(k) / crate::mx8::BLOCK as u64);
+        [
+            ("quantized_input", quantized(hidden)),
+            ("projection", t * u64::from(self.in_rows) * 2),
+            ("attention", t * u64::from(self.out_rows) * 2),
+            ("quantized_attention", quantized(self.out_rows)),
+            ("conv_tail", self.conv_state_bytes),
+        ]
+    }
+}
+
+/// Value-head rows that one `gdn_prefill` state warp holds.
+const GDN_PREFILL_WARP_ROWS: u32 = 16;
+/// Shared memory of `gdn_prefill` for heads of `d` (kernel `Smem`): two prepared blocks, each on a
+/// 128-byte boundary; the rings of raw q, k and v (3 blocks), z (4) and gates (3); then an output
+/// block, the conv filters and the preparation's scratch.
+fn gdn_prefill_smem(c: u32, d: u32, state_warps: u32) -> u32 {
+    let rows = c * d * 2;
+    let block = (3 * rows + 2 * c * c * 4 + 4 * c * 4 + 16).next_multiple_of(128);
+    let scratch = 2 * c * c * 4 + c * c * 4 + (1 + 2 * state_warps + 5) * c * 4;
+    (2 * block + 3 * 3 * rows + 4 * rows + 3 * 2 * c * 4 + rows + 3 * 4 * d * 2 + scratch).next_multiple_of(128)
+}
+
+/// The Gated DeltaNet prefill plan, or None with a note that names what is missing.
+fn plan_gdn_prefill(m: &ModelSpec, gdn: Option<&GdnPlan>, mx8_gemm: &[Mx8GemmPlan], tokens: u32, t: &Target, notes: &mut Vec<String>) -> Option<GdnPrefillPlan> {
+    let g = &m.hybrid.as_ref()?.gdn;
+    let (d, block_tokens, prep_warps) = (g.value_head_dim, 16, 8);
+    let (in_rows, state_warps) = (g.qkv_dim() + g.value_dim() + 2 * g.value_heads, d / GDN_PREFILL_WARP_ROWS);
+    let mut missing: Vec<String> = vec![];
+    if gdn.is_none() {
+        missing.push("the plan has no Gated DeltaNet decode kernels".into());
+    }
+    if tokens == 0 {
+        missing.push("no prefill token is planned".into());
+    }
+    // The decode plan already requires key heads of 128.
+    if d != 128 {
+        missing.push(format!("the kernel needs value heads of 128, this model's are {d}"));
+    }
+    if !mx8_gemm.iter().any(|g| g.linear == "gdn_in_proj") {
+        missing.push("gemm_gdn_in_proj, which computes its input, is not planned".into());
+    }
+    if !in_rows.is_multiple_of(8) {
+        missing.push(format!("an input row of {in_rows} BF16 values is not a whole number of 16-byte words"));
+    }
+    let (smem_bytes, threads) = (gdn_prefill_smem(block_tokens, 128, 8), (state_warps + prep_warps) * 32);
+    if smem_bytes > t.smem_per_block_optin || threads > t.max_threads_per_block {
+        missing.push(format!("it needs {smem_bytes} B of shared memory and {threads} threads, a block has {} B and {}", t.smem_per_block_optin, t.max_threads_per_block));
+    }
+    if !missing.is_empty() {
+        notes.push(format!("no Gated DeltaNet prefill plan (GDN over a prompt chunk): {}", missing.join("; ")));
+        return None;
+    }
+    Some(GdnPrefillPlan {
+        tokens, key_heads: g.key_heads, value_heads: g.value_heads, head_dim: d, qkv_rows: g.qkv_dim(), in_rows, out_rows: g.value_dim(),
+        block_tokens, ctas: g.value_heads, state_warps, prep_warps, smem_bytes, state_bytes: g.state_bytes(), conv_state_bytes: g.conv_state_bytes(),
+    })
+}
+
 /// The MoE router of one decode row (kernel-codegen `moe_router`): the BF16 router GEMV, one warp
 /// per expert, then the last CTA's top-k with softmax weights.
 #[derive(Debug, Clone, Serialize)]
@@ -1370,6 +1460,9 @@ pub struct Plan {
     /// QSA over a prompt chunk (hybrid models whose shapes fit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qsa_prefill: Option<QsaPrefillPlan>,
+    /// A Gated DeltaNet layer over a prompt chunk (hybrid models whose shapes fit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gdn_prefill: Option<GdnPrefillPlan>,
     pub norm: NormPlan,
     pub budget: Budget,
     /// Every distinct decode op of a hybrid plan, with shapes and bytes per token.
@@ -2646,6 +2739,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     for l in ls.iter().filter(|l| mx8_rows(l) && !has_mx8(l)) {
         notes.push(format!("MXFP8 prefill GEMM for {} is not planned: it needs K a multiple of {MX8_SCALE_WORD_K} and N of 8 (K={}, N={}), and a tile within {}'s limits", l.name, l.k, l.n, t.name));
     }
+    let gdn_prefill = plan_gdn_prefill(m, gdn.as_ref(), &mx8_gemm, o.prefill_tokens, t, &mut notes);
     let mut gemm = vec![];
     if m.hybrid.is_some() {
         notes.push("prefill for this model is not wired yet: its MXFP8 linears and routed experts have prefill GEMMs, its BF16 linears do not".into());
@@ -2683,6 +2777,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         input_prefill,
         hc_prefill,
         qsa_prefill,
+        gdn_prefill,
         norm: plan_norm(m.hidden, t),
         budget: Budget {
             weight_gib: weight_bytes / (1u64 << 30) as f64,
