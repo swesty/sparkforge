@@ -15,11 +15,17 @@
 //! round ([`super::round`]) then runs with B = P - 1 and j = 0 (D1): the catch-up's row 0 takes
 //! y, the target's streams at P - 1 and position P - 1, and its other rows positions P..P + k
 //! (computed and never read).
-use super::binding::{BoundDecode, Buffer};
-use super::program::{DecodeProgram, MtpPart, Stage};
+use super::binding::BoundDecode;
+#[cfg(feature = "cuda")]
+use super::binding::Buffer;
+use super::program::DecodeProgram;
+#[cfg(feature = "cuda")]
+use super::program::{MtpPart, Stage};
 use crate::codegen::Generated;
 use crate::plan::MTP_PREFILL_ROWS;
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(feature = "cuda")]
+use anyhow::Context;
 
 /// MTP positions of a `prompt`-token prompt (0..prompt - 2) that run in whole groups of 8: the
 /// first `grouped_positions(prompt)` of them; the rest run at one row each.

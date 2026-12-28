@@ -51,3 +51,135 @@ pub fn choose(m: &ModelSpec, mtp: Option<u32>, index_share: Option<bool>, ple: P
     }
     Ok(Decode::Mtp { drafts: k, index_share: index_share.or(h.mtp_index_share).unwrap_or(true) })
 }
+
+/// What one batch of rounds left on the device (design D8): the result ring's slots in order
+/// (`[count, tokens..]`, drafts + 2 ints each), how many the batch filled (a round after the run
+/// finished fills none) and the finished flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Batch {
+    pub ring: Vec<i32>,
+    pub slots: usize,
+    pub finished: bool,
+}
+
+/// The device side of a speculative run as the host loop sees it.
+pub trait Rounds {
+    /// Point the ring at its first slot, replay `rounds` rounds back to back with no host work
+    /// between them, then read the ring, its filled slots and the finished flag.
+    fn batch(&mut self, rounds: u32) -> Result<Batch>;
+    /// The accept kernel's counters: rounds that accepted each draft position, and rounds run.
+    fn counters(&mut self) -> Result<(Vec<u64>, u64)>;
+}
+
+/// Rounds in the next batch with `remaining` tokens of budget left: at most
+/// [`crate::engine::round::ROUND_BATCH`], and no more than the budget could need if every round
+/// emitted all `drafts + 1` tokens, so a run that ends on its budget replays no round past its end.
+pub fn batch_rounds(remaining: usize, drafts: u32) -> u32 {
+    let most = remaining.div_ceil(drafts as usize + 1).max(1);
+    u32::try_from(most).map_or(crate::engine::round::ROUND_BATCH, |m| m.min(crate::engine::round::ROUND_BATCH))
+}
+
+/// The rounds of a speculative run: tokens emitted after the first, rounds that emitted them,
+/// rounds replayed (past the end when a stop token finished a batch early), and rounds that
+/// accepted each draft position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub tokens: Vec<u32>,
+    pub rounds: u64,
+    pub replays: u64,
+    pub accepted: Vec<u64>,
+}
+
+/// Runs rounds in batches ([`batch_rounds`]) until the device says the run finished, reading the
+/// ring once per batch. `budget` is the token budget the header was given. Refuses a ring that
+/// does not add up: a count outside 0..=drafts + 1, a token past the vocabulary, more tokens than
+/// the budget, a batch that fills no slot and does not finish, or counters that disagree with
+/// the slots read.
+pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32) -> Result<Outcome> {
+    let stride = drafts as usize + 2;
+    let mut out = Outcome { tokens: vec![], rounds: 0, replays: 0, accepted: vec![] };
+    let mut finished = budget == 0;
+    while !finished {
+        let n = batch_rounds(budget - out.tokens.len(), drafts);
+        let b = dev.batch(n)?;
+        out.replays += u64::from(n);
+        anyhow::ensure!(b.slots <= n as usize && b.ring.len() >= b.slots * stride, "a batch of {n} rounds filled {} ring slots", b.slots);
+        for slot in b.ring.chunks(stride).take(b.slots) {
+            let count = usize::try_from(slot[0]).ok().filter(|&c| c <= drafts as usize + 1)
+                .ok_or_else(|| anyhow::anyhow!("a round emitted {} tokens, outside 0..={}", slot[0], drafts + 1))?;
+            for &t in &slot[1..1 + count] {
+                out.tokens.push(u32::try_from(t).ok().filter(|&t| t < vocab).ok_or_else(|| anyhow::anyhow!("a round emitted token {t}, past the vocabulary of {vocab}"))?);
+            }
+            out.rounds += 1;
+        }
+        anyhow::ensure!(out.tokens.len() <= budget, "the rounds emitted {} tokens, past the budget of {budget}", out.tokens.len());
+        anyhow::ensure!(b.finished || b.slots > 0, "a batch of {n} rounds emitted nothing and did not finish");
+        finished = b.finished;
+    }
+    if budget > 0 {
+        let (accepted, rounds) = dev.counters()?;
+        anyhow::ensure!(rounds == out.rounds && accepted.len() == drafts as usize,
+            "the device counted {rounds} rounds and {} draft positions; the ring held {} rounds of {drafts}", accepted.len(), out.rounds);
+        out.accepted = accepted;
+    }
+    Ok(out)
+}
+
+/// What a speculative run reports (spec speculative-decoding): printed, and written by `--json`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SpecReport {
+    pub drafts: u32,
+    pub index_share: bool,
+    pub temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    pub prompt_tokens: usize,
+    pub ttft_ms: f64,
+    /// Tokens emitted by the rounds (the first token, from the prefill, is not counted).
+    pub decode_tokens: usize,
+    pub decode_secs: f64,
+    pub decode_tok_s: f64,
+    pub rounds: u64,
+    /// Rounds replayed, rounds included that ran after a stop token finished the run.
+    pub replays: u64,
+    pub mean_emitted_per_round: f64,
+    /// For each draft position, the fraction of rounds that accepted it.
+    pub acceptance: Vec<f64>,
+    pub output: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<crate::results::Env>,
+}
+
+impl SpecReport {
+    /// The report of a run whose prefill gave `first` after `ttft_ms` and whose rounds gave
+    /// `outcome` in `decode_secs`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(drafts: u32, index_share: bool, temperature: f32, seed: Option<u64>, prompt_tokens: usize, ttft_ms: f64,
+               first: u32, outcome: &Outcome, decode_secs: f64) -> Self {
+        let rounds = outcome.rounds.max(1) as f64;
+        Self {
+            drafts, index_share, temperature, seed, prompt_tokens, ttft_ms,
+            decode_tokens: outcome.tokens.len(),
+            decode_secs,
+            decode_tok_s: if decode_secs > 0.0 { outcome.tokens.len() as f64 / decode_secs } else { 0.0 },
+            rounds: outcome.rounds,
+            replays: outcome.replays,
+            mean_emitted_per_round: if outcome.rounds == 0 { 0.0 } else { outcome.tokens.len() as f64 / rounds },
+            acceptance: outcome.accepted.iter().map(|&a| if outcome.rounds == 0 { 0.0 } else { a as f64 / rounds }).collect(),
+            output: std::iter::once(first).chain(outcome.tokens.iter().copied()).collect(),
+            env: None,
+        }
+    }
+
+    /// The report's lines as `generate --mtp` prints them.
+    pub fn lines(&self) -> Vec<String> {
+        let acceptance: Vec<String> = self.acceptance.iter().map(|a| format!("{a:.3}")).collect();
+        vec![
+            format!("Flash Next --mtp {}: {:.1} ms to first token ({} prompt tokens)", self.drafts, self.ttft_ms, self.prompt_tokens),
+            format!("decode: {:.2} tok/s ({} tokens in {:.3} s), {} rounds ({} replayed), {:.3} emitted per round",
+                self.decode_tok_s, self.decode_tokens, self.decode_secs, self.rounds, self.replays, self.mean_emitted_per_round),
+            format!("acceptance by draft position: {}", acceptance.join(" / ")),
+            format!("output ids: {:?}", self.output),
+        ]
+    }
+}
