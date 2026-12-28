@@ -494,9 +494,9 @@ const OTHER_LINEARS: [&str; 19] = ["gate_up_proj", "down_proj", "lm_head", "rout
     "gdn_in_proj_b", "gdn_out_proj", "ple_key_proj", "ple_value_proj"];
 /// The attention-block kernels that aren't linear layers: dense RoPE-and-cache-append, decode and
 /// prefill attention (`v_nonfinite` scans V for prefill), and Flash Next's QSA attention and indexer.
-const ATTENTION_KERNELS: [&str; 9] = ["rope_kv_append", "attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite",
-    "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_index_select", "qsa_sparse_attention"];
-const APPLIES_ROPE: [&str; 3] = ["rope_kv_append", "qsa_qk_norm_rope_kv_append", "qsa_index_prep"];
+const ATTENTION_KERNELS: [&str; 12] = ["rope_kv_append", "attn_decode_split", "attn_decode_combine", "attn_prefill", "v_nonfinite",
+    "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_index_select", "qsa_sparse_attention", "qsa_prefill_prep", "qsa_prefill_select", "qsa_prefill_attention"];
+const APPLIES_ROPE: [&str; 5] = ["rope_kv_append", "qsa_qk_norm_rope_kv_append", "qsa_index_prep", "qsa_prefill_prep", "qsa_prefill_attention"];
 
 /// Every kernel entry the generator can name, classified, or None for one this table doesn't know.
 /// A removal rule replaces an unclassified kernel ([`PlainForm::replaces`]), so a kernel added to
@@ -515,9 +515,9 @@ pub fn facets(entry: &str) -> Option<Facets> {
         // The mixers at prefill: the down (and its 12-bit unpack) and up products.
         "hc_prefill_unpack" | "hc_prefill_down" | "hc_prefill_up" => Weights::Matrix,
         "embed_gather" | "ple_ngram_gather" | "embed_prefill" | "ple_prefill_gather" => Weights::Table,
-        "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "gdn_recurrence" | "gdn_gated_norm" => Weights::Vector,
+        "rmsnorm" | "qsa_qk_norm_rope_kv_append" | "qsa_index_prep" | "qsa_prefill_prep" | "qsa_prefill_attention" | "gdn_recurrence" | "gdn_gated_norm" => Weights::Vector,
         "gdn_conv1d" | "ple_conv_norm_apply" | "ple_prefill_apply" => Weights::Filter,
-        "rope_kv_append" | "attn_decode_split" | "attn_decode_combine" | "attn_prefill" | "v_nonfinite" | "qsa_index_select"
+        "rope_kv_append" | "attn_decode_split" | "attn_decode_combine" | "attn_prefill" | "v_nonfinite" | "qsa_index_select" | "qsa_prefill_select"
         | "qsa_sparse_attention" | "residual_add" | "silu_mul" | "argmax_advance"
         | "sample_temperature_partials" | "sample_temperature_advance" | "moe_route_topk" | "moe_combine"
         | "ple_prefill_commit" | "hc_prefill_combine" | "moe_prefill_combine" | "moe_prefill_topk" | "moe_route_count" | "moe_route_scan" | "moe_route_scatter" => Weights::None,
