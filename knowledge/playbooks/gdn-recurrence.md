@@ -159,8 +159,8 @@ supported.
 
 ## Prefill: one layer over a 16,384-token chunk
 
-**`gdn_prefill` takes 3.37 to 3.61 ms a layer at 16,384 tokens, so 36 layers take 121 to 130 ms: 79 to 84% of the speed that the DRAM peak
-allows** (measured: three runs of `9325578` with different seeds, probes:runs/2026-12-27-SHA-778-gdn-prefill-m16384-r1 to `-r3`; `verify --bench`, cold L2, beside the idle vLLM lane; the
+**`gdn_prefill` takes 3.36 to 3.43 ms a layer at 16,384 tokens, so 36 layers take 121 to 124 ms: 83 to 85% of the speed that the DRAM peak
+allows** (measured: three runs of `046fdbb` with different seeds, probes:runs/2026-12-28-SHA-778-gdn-prefill-merged-r1 to `-r3`; `verify --bench`, cold L2, `gpu_shared: no`; the
 36-layer figure is one layer's time times 36, not a trace of a prefill). vLLM's GDN core takes 308 ms for the 36 layers on GB10
 (measured: lab:REPORT.md §13.8); whether that row covers the same steps was not checked.
 
@@ -183,14 +183,14 @@ error 30 times larger (measured on the CPU: probes:SHA-778-gdn-prefill/accuracy_
 | 4 preparation warps in place of 8 | 3.60 ms | measured: `gdn_prefill-v5.out` |
 | TMA box copies in place of `cp.async` | 3.36–3.45 ms, no gain | measured: `align.out` |
 | Overflow checks computed for every token | 3.59–3.63 ms, against 3.37–3.45 for the shipped kernel and 3.36–3.41 with no checks at all, in the same three rounds | measured: `verify/guards.out` |
-| **Shipped: overflow checks that only detect, exact work in the rare case** | 3.37–3.61 ms | measured: runs above |
+| **Shipped: overflow checks that only detect, exact work in the rare case** | 3.36–3.43 ms | measured: runs above |
 
 Files are in probes:SHA-778-gdn-prefill/.
 
 - **What limits it.** Persistent loops reach 234–240 GB/s here ([../gb10.md](../gb10.md)), which would be 3.1–3.2 ms. With the input in L2 the
   prototype still took about 3.2 ms, so the state warps' own work would have to shrink as well (measured:
   probes:SHA-778-gdn-prefill/ncu).
-- **How close it is to f64.** Worst output error 1.10e-2 of the head's largest output at that token (limit 1.56e-2); root mean
+- **How close it is to f64.** Worst output error 1.12e-2 of the head's largest output at that token (limit 1.56e-2); root mean
   square 2.0e-3 for the output and 2.9e-4 for the state (limits 2.2e-3 and 4.5e-4). An error near 1.1e-2 is one BF16 output landing on the neighbouring value, so the largest error cannot tell a
   TF32 operand from a BF16 one; the root mean square can, and `verify` checks both. `verify` fails on each of 43 deliberately broken versions, on two seeds (measured:
   probes:SHA-778-gdn-prefill/verify/mutations.out).
