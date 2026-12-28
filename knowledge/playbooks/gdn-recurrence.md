@@ -194,9 +194,10 @@ Files are in probes:SHA-778-gdn-prefill/.
   square 2.0e-3 for the output and 2.9e-4 for the state (limits 2.2e-3 and 4.5e-4). An error near 1.1e-2 is one BF16 output landing on the neighbouring value, so the largest error cannot tell a
   TF32 operand from a BF16 one; the root mean square can, and `verify` checks both. `verify` fails on each of 43 deliberately broken versions, on two seeds (measured:
   probes:SHA-778-gdn-prefill/verify/mutations.out).
-- **Limits.** Two crafted inputs that `gdn_recurrence` handles are outside the block form: a state so large that its product
-  with a block's keys passes FP32 (about 2^120 over the largest scaled key or query), and updates, not decays, that shrink a
-  head's state more than 32 times within one block. Neither is expected from a real prompt (unverified). Decision experiment:
+- **Limits.** Three crafted inputs that `gdn_recurrence` handles are outside the block form: a state so large that its product
+  with a block's keys passes FP32 (about 2^120 over the largest scaled key or query); updates, not decays, that shrink a
+  head's state more than 32 times within one block; and a query so nearly orthogonal to a head's state that every output cancels
+  to less than about 2^-11 of its terms, where rounding the state to TF32 costs as much as the output (codex-review, by arithmetic). None is expected from a real prompt (unverified). Decision experiment:
   SHA-1361's comparison of whole prompts with decode.
 
 ## Published, not yet tried on GB10

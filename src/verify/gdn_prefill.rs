@@ -18,7 +18,9 @@ use std::sync::Arc;
 const ROW: &str = "gdn_prefill";
 /// Prompt lengths around the convolution's reach and a block, on every head.
 const LENGTHS: [usize; 7] = [1, 2, 3, 15, 16, 17, 100];
-/// Heads compared with f64 at the plan's length.
+/// The longest chunk compared with f64 on every head.
+const SHORT: usize = 100;
+/// Heads compared with f64 at a longer planned length.
 const LONG_HEADS: usize = 8;
 /// Limits on the root mean square error of a head's outputs and state over the plan's tokens, from this many
 /// tokens on. The largest error allows for one rare output and cannot tell the kernel's TF32 operands
@@ -291,19 +293,32 @@ impl Ctx<'_> {
         // From the first head to the last.
         let some: Vec<usize> = (0..LONG_HEADS.min(sh.value_heads)).map(|i| i * (sh.value_heads - 1) / (LONG_HEADS.min(sh.value_heads) - 1).max(1)).collect();
         let (mut worst, mut long) = (0f64, Errs::default());
+        let lengths: Vec<usize> = LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]).collect();
+        let sampled = longest > SHORT;
+        let ran = format!("{:?} tok on {} heads{}", &lengths[..lengths.len() - usize::from(sampled)], all.len(),
+            if sampled { format!(" and {longest} on {}, split on all", some.len()) } else { String::new() });
 
         for kind in [Kind::Uniform, Kind::Normal] {
             let (mut out, mut state) = ((0f64, 0), (0f64, 0));
-            for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
+            for &tokens in &lengths {
                 let c = chunk(&sh, kind, tokens, self.rng.next_u64());
                 let got = launch(&run, &s, &c, &[tokens])?;
-                let e = against_f64(&c, &got, if tokens == longest { &some } else { &all }, eps)?;
+                let mut e = against_f64(&c, &got, if tokens <= SHORT { &all } else { &some }, eps)?;
+                if tokens > SHORT {
+                    // Every head, which f64 is too slow for. The state is updated in place, so a value the kernel leaves
+                    // alone still looks like one. A second call for the last tokens starts from the first one's state and
+                    // gives the whole chunk's bits only if both wrote all of it.
+                    let split = launch(&run, &s, &c, &[(tokens - 1) / 16 * 16, tokens])?;
+                    if !(split.clean && split.y == got.y && split.conv == got.conv && same_bits(&split.state, &got.state)) {
+                        e = Errs::WRONG;
+                    }
+                }
                 if e.out > out.0 { out = (e.out, tokens); }
                 if e.state > state.0 { state = (e.state, tokens); }
                 if tokens == longest { long = long.max(e); }
             }
             let err = out.0.max(state.0);
-            self.push(ROW, format!("{kind:?} operands, {LENGTHS:?} tok on {} heads and {longest} on {}: output {:.2e} at {} tok, state {:.1e} at {}; conv state {}", all.len(), some.len(),
+            self.push(ROW, format!("{kind:?} operands, {ran}: output {:.2e} at {} tok, state {:.1e} at {}; conv state {}",
                 out.0, out.1, state.0, state.1, if err.is_finite() { "bitwise" } else { "or a write WRONG" }), err, None, 0.0);
             worst = worst.max(err);
         }

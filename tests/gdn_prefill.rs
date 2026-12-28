@@ -84,6 +84,10 @@ fn the_kernel_is_generated_with_the_plans_launch_and_decodes_gate() {
     let gate = &decode[decode.find("const float xs = ").unwrap()..];
     let gate = &gate[..gate.find("const float u = ").unwrap() + "const float u = ".len()];
     assert!(gate.lines().count() == 4 && prefill.contains(gate), "{gate}");
+    // The two warp groups run different code, where an aligned barrier (as __syncthreads() is) would be undefined.
+    let branches = &prefill[prefill.find("if (warp < SW) {").unwrap()..];
+    assert!(!branches.contains("__syncthreads") && branches.matches("both_barrier();").count() == 3);
+    assert!(src.contains(r#""barrier.cta.sync 0;""#) && src.contains(r#""barrier.cta.sync 1, 256;""#) && src.contains(r#""barrier.cta.sync 2, 256;""#));
     // The copy rings' alignment and the plan's shared memory are compile errors, not slowdowns.
     for assertion in ["static_assert(sizeof(Smem) == 94720", "static_assert(alignof(Block) == 128 && sizeof(Block) % 128 == 0 && sizeof(Smem::raw) % 128 == 0"] {
         assert!(src.contains(assertion), "{assertion}");

@@ -73,3 +73,22 @@ to the new state. The kernel's documentation SHALL say so.
 #### Scenario: An update that cancels a large state value
 - **WHEN** a state row holds 2^24 and 2^-4 and one token's update cancels the 2^24
 - **THEN** the new state is finite and within 1/64 of 2^24, and the decode kernel remains the one that keeps the 2^-4 exactly
+
+### Requirement: The GDN prefill kernel states what TF32 costs a cancelling query
+
+`gdn_prefill` rounds the state to TF32 for its products. Where every output of a head cancels to less than about 2^-11 of its
+terms `h_i q_i`, that rounding can be as large as the output, and `gdn_prefill` MAY differ from decode by up to the whole
+output. The kernel's documentation SHALL say so.
+
+#### Scenario: A state that differs from its cancelling value by 2^-12
+- **WHEN** a head's state rows are all [1 + 2^-12, -1, 0, ...] and one token's q has equal values in those two columns
+- **THEN** decode gives a small output that the output norm scales up, `gdn_prefill` may give 0, and the documentation names the case
+
+### Requirement: The GDN prefill kernel's two warp groups meet at unaligned barriers
+
+Barriers that the state warps and the preparation warps reach in different code SHALL NOT use PTX's `.aligned` form, which
+requires every thread of the block to execute the same barrier instruction.
+
+#### Scenario: Emitted source
+- **WHEN** the Flash Next source is generated
+- **THEN** no barrier inside `gdn_prefill`'s two branches is `.aligned` or `__syncthreads()`

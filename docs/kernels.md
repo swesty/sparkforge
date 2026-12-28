@@ -319,8 +319,9 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   rounding points are kept (q, k and v after SiLU, the core output `o`, the output `y`). H0 (the state before a block) and the
   block's updates, inverse and output matrix round to TF32 on their way into those products, so results match decode's within
   rounding, not bit for bit. A chunk split at a multiple of 16 tokens gives the same bits as the whole one.
-  Two extremes that `gdn_recurrence` handles are not supported: a state above about 2^120 over the largest scaled key or query
-  value, and updates that shrink a head's state more than 32 times within 16 tokens. `gdn_prefill::GdnPrefill` checks every
+  Three extremes that `gdn_recurrence` handles are not supported: a state above about 2^120 over the largest scaled key or query
+  value, updates that shrink a head's state more than 32 times within 16 tokens, and a query so nearly orthogonal to a head's
+  state that every output cancels to less than about 2^-11 of its terms. `gdn_prefill::GdnPrefill` checks every
   buffer before launching. 16,384 tokens: 3.36 to 3.43 ms a layer, 121 to 124 ms over 36 (`knowledge/playbooks/gdn-recurrence.md`).
   Not yet called by a Flash Next prefill.
 

@@ -5,7 +5,7 @@
 ### Requirement: The GDN prefill kernel is checked against f64
 
 `verify` SHALL run `gdn_prefill` for 1, 2, 3, 15, 16, 17 and 100 tokens on every value head, and for the planned length on at
-least 8 heads, against the f64 reference. An output's error SHALL be taken over its head's largest output at that token, and
+least 8 heads (every head if it is 100 tokens or fewer), against the f64 reference. An output's error SHALL be taken over its head's largest output at that token, and
 a state's over its head's largest state value; each SHALL be below 1/64. The
 convolution state SHALL match bitwise. A missing kernel SHALL fail `verify`.
 
@@ -21,9 +21,22 @@ convolution state SHALL match bitwise. A missing kernel SHALL fail `verify`.
 - **WHEN** the kernel skips an output row, a state element or a convolution channel, or writes the row after the chunk
 - **THEN** the check fails, because every output starts as a NaN pattern that no arithmetic produces
 
+#### Scenario: A short planned length
+- **WHEN** `verify --prefill-tokens 100` or `--prefill-tokens 16` runs
+- **THEN** the row reports the lengths that ran, each on every head
+
 #### Scenario: A missing chunk kernel
 - **WHEN** the plan holds a `gdn_prefill` plan but the kernel is not generated and loaded
 - **THEN** `verify` fails with an error naming `gdn_prefill`
+
+### Requirement: A long GDN prefill chunk is checked on every head
+
+A planned length above 100 tokens SHALL also run split before its last block of 16, and every head's outputs, state and
+convolution state SHALL be the whole chunk's, bit for bit.
+
+#### Scenario: A state element skipped in long chunks only
+- **WHEN** the kernel leaves one head's state unwritten in chunks of more than 100 tokens, on a head that f64 does not check
+- **THEN** the row fails, although every state value is finite
 
 ### Requirement: The GDN prefill kernel's average error is checked
 

@@ -107,6 +107,9 @@ note names the reason otherwise; no slower fallback is generated.
 
 ## Risks / Trade-offs
 
+- **TF32 holds 11 significant bits of the state.** A query nearly orthogonal to every row of a head's state can cancel to less
+  than the rounding. Decode keeps FP32 there. → Stated as a limit, not fixed: keeping FP32 would take the state product off the
+  tensor cores. SHA-1361's comparison of whole prompts with decode shows whether real prompts reach it.
 - **The built kernel may be slower than the prototype.** The convolution tail and D7 add work. → Time each addition with
   `--bench`. State warps are the slower side (measured, `ncu-timeline.out`), so new work goes to the preparation warps first.
 - **Register pressure.** The prototype is at 128 registers a thread, and 512 threads at 128 fill an SM. → Check the count after

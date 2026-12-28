@@ -7292,13 +7292,15 @@ __device__ __forceinline__ void copy16(void* to, const void* from) {
 __device__ __forceinline__ void copy4(void* to, const void* from) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"((unsigned)__cvta_generic_to_shared(to)), "l"(from) : "memory");
 }
-// Barriers of the preparation warps and of the state warps.
-__device__ __forceinline__ void prep_barrier() { asm volatile("barrier.cta.sync.aligned 1, 256;" ::: "memory"); }
-__device__ __forceinline__ void state_barrier() { asm volatile("barrier.cta.sync.aligned 2, 256;" ::: "memory"); }
+// Barriers of the preparation warps, of the state warps, and of both. None is `.aligned`, as __syncthreads() is:
+// that form needs every thread of the block at the same barrier instruction, and the two groups run different code.
+__device__ __forceinline__ void prep_barrier() { asm volatile("barrier.cta.sync 1, 256;" ::: "memory"); }
+__device__ __forceinline__ void state_barrier() { asm volatile("barrier.cta.sync 2, 256;" ::: "memory"); }
+__device__ __forceinline__ void both_barrier() { asm volatile("barrier.cta.sync 0;" ::: "memory"); }
 // One block of tokens, prepared. A row's 16-byte group g sits at g ^ (t & 7), so the 8 rows that a warp reads at
 // once hit different banks. inv and m are 8 x 8 tiles [t / 8][s / 8][t % 8][s % 8], a B operand's order.
 struct alignas(128) Block {
-  bf16 k[C][DK], q[C][DK], v[C][DV];  // k and q adjacent: the Gram product reads them as one [2C][DK]
+  bf16 kq[2 * C][DK], v[C][DV];  // k's rows, then q's
   float inv[2][2][8][8], m[2][2][8][8];
   float beta[C], fk[C], fq[C], suf[C], lamc;
 };
@@ -7340,6 +7342,8 @@ __device__ __forceinline__ int swizzle(int t, int col) { return col ^ ((t & 7) <
 // Errors therefore follow the largest state value a head holds during a block. Two inputs that gdn_recurrence
 // handles are outside this form: a state so large that H0 K passes FP32 before the decay (about 2^120 over the
 // largest scaled |k| or |q|), and updates (not decays) that shrink a head's state more than 32 times within a block.
+// And where every output of a head cancels to less than about 2^-11 of its terms h_i q_i, TF32's rounding of H0 can be
+// as large as the output, which the output norm then scales up; gdn_recurrence keeps FP32 there.
 extern "C" __global__ void __launch_bounds__(gdn_prefill_ns::THREADS, 1)
 gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const bf16* __restrict__ conv_in, const bf16* __restrict__ A_log,
     const bf16* __restrict__ dt_bias, const bf16* __restrict__ norm_w, float* __restrict__ state, bf16* __restrict__ conv_out, bf16* __restrict__ y, int tokens) {
@@ -7368,7 +7372,7 @@ gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const 
       }
     }
     const float nw[2] = {__bfloat162float(norm_w[row0 + r]), __bfloat162float(norm_w[row0 + r + 8])};
-    __syncthreads();  // block 0 is prepared
+    both_barrier();  // block 0 is prepared
     for (int blk = 0; blk < blocks; ++blk) {
       const Block& B = s.b[blk & 1];
       // P = H0 [K Q]^T: tiles 0 and 1 over K's tokens, 2 and 3 over Q's. The state's columns are taken as the
@@ -7379,7 +7383,7 @@ gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const 
         const float a[4] = {tf(H[b][0]), tf(H[b][1]), tf(H[b][2]), tf(H[b][3])};
         unsigned u[4];
 #pragma unroll
-        for (int n = 0; n < 4; ++n) u[n] = *reinterpret_cast<const unsigned*>(&B.k[8 * n + r][swizzle(r, 8 * b + c2)]);
+        for (int n = 0; n < 4; ++n) u[n] = *reinterpret_cast<const unsigned*>(&B.kq[8 * n + r][swizzle(r, 8 * b + c2)]);
 #pragma unroll
         for (int n = 0; n < 4; ++n) mma_tf32(P[n], a, lo(u[n]), hi(u[n]));
       }
@@ -7426,8 +7430,8 @@ gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const 
         float k0[2], k1[2];
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-          k0[i] = __bfloat162float(B.k[8 * i + c2][swizzle(c2, 8 * b + r)]);
-          k1[i] = __bfloat162float(B.k[8 * i + c2 + 1][swizzle(c2 + 1, 8 * b + r)]);
+          k0[i] = __bfloat162float(B.kq[8 * i + c2][swizzle(c2, 8 * b + r)]);
+          k1[i] = __bfloat162float(B.kq[8 * i + c2 + 1][swizzle(c2 + 1, 8 * b + r)]);
         }
 #pragma unroll
         for (int e = 0; e < 4; ++e) H[b][e] *= lamc;
@@ -7488,7 +7492,7 @@ gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const 
       state_barrier();  // y is complete
       const int t = blk * C + tk, col = 8 * (2 * warp + (lane >> 4));
       if (t < tokens) *reinterpret_cast<uint4*>(y + (size_t)t * VD + hv * DV + col) = *reinterpret_cast<const uint4*>(&s.y[tk][col]);
-      __syncthreads();  // block blk is done and block blk + 1 prepared
+      both_barrier();  // block blk is done and block blk + 1 prepared
     }
     // The address again, from the thread index: held through the loop, it would not fit in the registers.
     int id;
@@ -7558,7 +7562,7 @@ gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const 
           }
           const uint4 o = make_uint4(pack(f[0], f[1]), pack(f[2], f[3]), pack(f[4], f[5]), pack(f[6], f[7]));
           const int col = swizzle(t, 8 * g);
-          *reinterpret_cast<uint4*>(j == 0 ? &B.q[t][col] : j == 1 ? &B.k[t][col] : &B.v[t][col]) = o;
+          *reinterpret_cast<uint4*>(j == 0 ? &B.kq[C + t][col] : j == 1 ? &B.kq[t][col] : &B.v[t][col]) = o;
           if (j == 0) {
             float qq = f[0] * f[0] + f[1] * f[1] + f[2] * f[2] + f[3] * f[3] + f[4] * f[4] + f[5] * f[5] + f[6] * f[6] + f[7] * f[7];
 #pragma unroll
@@ -7574,7 +7578,7 @@ gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const 
           float acc[4] = {};
 #pragma unroll
           for (int b = 0; b < DK / 16; ++b)
-            mma_raw_bf16(acc, &B.k[mt + tk][swizzle(tk, 16 * b + (lane >> 4) * 8)], &B.k[nt + (lane & 7)][swizzle(lane, 16 * b + (lane >> 3 & 1) * 8)]);
+            mma_raw_bf16(acc, &B.kq[mt + tk][swizzle(tk, 16 * b + (lane >> 4) * 8)], &B.kq[nt + (lane & 7)][swizzle(lane, 16 * b + (lane >> 3 & 1) * 8)]);
           s.g[mt + r][nt + c2] = acc[0]; s.g[mt + r][nt + c2 + 1] = acc[1];
           s.g[mt + r + 8][nt + c2] = acc[2]; s.g[mt + r + 8][nt + c2 + 1] = acc[3];
         }
@@ -7619,7 +7623,7 @@ gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const 
           for (int i = 0; i < C; ++i) B.inv[i >> 3][tk >> 3][i & 7][tk & 7] = i > tk ? tf(X[i]) : 0.f;
         }
       }
-      __syncthreads();  // block blk is prepared and block blk - 1 done
+      both_barrier();  // block blk is prepared and block blk - 1 done
     }
     // The last 3 raw projections of each channel, from the ring or, before the chunk, from conv_in's copy in it.
     // The first value head of a key head writes that head's q and k channels.
