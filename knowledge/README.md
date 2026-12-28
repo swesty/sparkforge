@@ -140,7 +140,8 @@ which measurements it rests on.
   Carryover is an assumption the order cannot remove. If a run's time depends on which build ran just before it,
   the second run of every pair carries the same shift, and identical builds can pass every time. Each timed window
   follows a token-by-token 4096-token prefill of the same build lasting over two minutes (`src/main.rs` times only
-  the decode replays after it), which should wash out short-lived state such as clocks and temperature, but not
+  the decode replays after it; since SHA-1361 that prefill needs `--token-by-token`, because `generate` runs
+  prompts in chunks by default), which should wash out short-lived state such as clocks and temperature, but not
   state a build sets up when it allocates. For a headline claim, or a change that alters allocations, repeat the
   series with each measured run right after its own build's smoke run (`POINTS="smoke 4096"` in the A/B wrapper,
   about 62 minutes for six pairs instead of 45); if the mean d collapses toward zero, make that the default. `judge`

@@ -37,16 +37,17 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   HyperConnection down matrices in a lossless 12-bit form: same output tokens, and 6,861 MB read per token in place
   of 7,338. At the measured 262.6 GB/s streaming-read peak, those bytes take 26.1 ms. Timed at `bde21be`, before PR #157
   merged as `c5b9214`; `main` has not been timed since.
-- **Time to first token** is still far behind, because `generate` feeds a Flash Next prompt through the decode graph one
-  token at a time. Every stage of a 16K prompt now has its own kernel on `main`, each timed alone: the MoE layers 1,099 ms
+- **Time to first token** in the table was measured when `generate` fed a Flash Next prompt through the decode graph one
+  token at a time. It now runs the prompt in chunks of up to 16,384 tokens with prompt kernels, not yet timed on the
+  checkpoint. Each kernel was timed alone at 16K: the MoE layers 1,099 ms
   over 48 layers (their routed experts 855 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
   token), the HyperConnection mixers 0.80–0.85 s, QSA attention 187 ms, Gated DeltaNet 126–129 ms, the embedding and PLE
   stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s, except the shared expert's down projection at 112.
-- **Next for prefill** (SHA-1361): a runner on `main` chains these kernels over a whole prompt chunk (PRs #203, #208), but
-  `generate` does not call it yet. The 16K time to first token can be measured once it does.
+- **Next for prefill** (SHA-1361): check the chunks on the real checkpoint and measure the 16K time to first token. So far
+  they have only run on small random models.
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
-  (SHA-916), GEMVs for 2 to 8 rows at once (SHA-979) and the prompt kernels above. **In progress:** the chunk runner in
-  `generate` (SHA-1361) and MTP speculative decoding (SHA-775).
+  (SHA-916), GEMVs for 2 to 8 rows at once (SHA-979), the prompt kernels above and prompt chunks in `generate`. **In
+  progress:** measuring them on the checkpoint (SHA-1361) and MTP speculative decoding (SHA-775).
 
 What each kernel is, how fast it is, and what changed it: **[docs/kernels.md](docs/kernels.md)**.
 
@@ -113,7 +114,9 @@ cargo run --release --features cuda -- verify-weights /path/to/checkpoint   # GE
 cargo run --release --features cuda -- generate /path/to/llama-3.1-8b --tokens 128000,791,... \
     --steps 48 --check 3 --tokenizer tokenizer.json --bench-ctx 1024,4096,32768 \
     --bench-prefill 2048,8192   # prompt in one prefill pass, then greedy decode, one graph per step
-    # add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
+cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
+    --steps 48 --bench-prefill 4096,16384   # Flash Next: prompt in chunks of up to 16,384 tokens; --token-by-token feeds it through the decode graph
+    # Llama: add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
 ( set -euo pipefail   # any failure (mktemp, request writer, engine) stops before grading
   t=$(mktemp -d)   # a new private directory, so the transcript can't be an existing file or link
   ./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --requests \
@@ -239,8 +242,8 @@ decode and time to first token). In order of tokens/s at stake:
    SHA-942). Open: MoE gate/up and down (SHA-804) and MXFP8 wave tails (SHA-943). A
    `gemv_gdn_in_proj` with 960-thread, 15 KB blocks was faster alone but slowed the step, so it was not built (SHA-974).
 3. **Speculative decoding** (SHA-775) to compete with vLLM's MTP k=4 numbers.
-4. **Flash Next prefill:** the prompt kernels are merged (SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, SHA-1360, SHA-1364). Left:
-   run them all from `generate` and measure (SHA-1361). Target: cold 16K prefill under 1.5 s (vLLM: 4.70 s).
+4. **Flash Next prefill:** the prompt kernels are merged (SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, SHA-1360, SHA-1364) and
+   `generate` runs them. Left: check and measure them on the checkpoint (SHA-1361). Target: cold 16K prefill under 1.5 s (vLLM: 4.70 s).
 5. **Serving:** tokenizer, chat template and parsers (SHA-779), an OpenAI-compatible server (SHA-780).
 6. **Autotune** (SHA-752), **paged KV and small batches** (SHA-753), **multi-Spark tensor parallel** over ConnectX-7 (SHA-754).
 7. **Model onboarding harness** (SHA-921 and its children): point sparkforge at a new model and let agents bring it in against a fixed judge.

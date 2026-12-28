@@ -43,7 +43,7 @@ normalized rows of t-3, t-6 and t-9, so a kernel that writes them out and reads 
 
 Source: probes:runs/2026-12-27-SHA-1364-input-prefill-wide-filter-r1 to -r3 (spark-5, driver 580.178.04, CUDA 13.0,
 beside the idle vLLM lane; each time is a median after an L2 eviction, and the range covers the three runs). Operands
-are random, not captured from the model. The chunk runner calls these kernels; `generate` does not use it yet (SHA-1361).
+are random, not captured from the model. The chunk runner calls these kernels for every `generate` prompt (SHA-1361).
 
 **Against vLLM:** its PLE stage took 31.9 ms for 15,360 tokens, and the stream combine before it, which
 `ple_prefill_apply` does itself, 3.4 ms: 37.7 ms scaled to 16,384 tokens (measured in the lab's trace
