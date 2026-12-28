@@ -38,7 +38,7 @@
 
 ## 6. Integration measurements on GB10
 
-- [ ] 6.1 With a lane stop the user approves, run the fleet A/B prompts (4 prompts, 256 tokens, temperature 0, thinking off) with `--mtp 4` and without, and confirm identical token ids for every prompt; saved with `tools/save-run.sh`.
+- [ ] 6.1 With a lane stop the user approves, run the fleet A/B prompts (SHA-884 `bench.py`: 8 prompts, two each of code, math, prose and chat; 384 tokens, its baseline's max; temperature 0, thinking off) with `--mtp 4` and without, and confirm identical token ids for every prompt; saved with `tools/save-run.sh`.
 - [ ] 6.2 In the same or another approved stop, record tok/s, mean emitted per round and per-position acceptance at k = 4, with index sharing on (the default) and with `--mtp-index-share off`, beside the plain step and the fleet engine's 51.6 tok/s and 0.778 / 0.567 / 0.398 / 0.287; run `--temperature 0.7 --seed 7` twice and confirm identical output.
 - [ ] 6.3 Measure the time MTP prefill adds to time to first token on 4K and 16K prompts; if it exceeds 10% of the prefill, file the W4A16 grouped prefill GEMM follow-up (D7).
 - [ ] 6.4 Trace one round with nsys (`PROFILE=nsys`): verify GEMVs, per-row kernels, catch-up, drafts, accept and `state_select`; apply the D2 (15%) and D3 (2%) thresholds and file the follow-ups they call for.
