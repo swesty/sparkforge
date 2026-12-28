@@ -22,8 +22,8 @@
 
 ## 4. The MTP and verify programs
 
-- [ ] 4.1 Build the MTP program (input fusion, QSA decoder layer with its own caches, MoE, the two mixers, final mixer, `lm_head`) at M = 1 and at a width, with per-row attention; `verify` checks the MTP layer on real weights against the CPU reference at its boundaries and the draft against the reference argmax (spec: gpu-verification).
-- [ ] 4.2 Build the verify program (D2): width GEMVs once, per-row kernels in row order through `View`s and per-row headers, all K/V appends before attention in each QSA layer, GDN slots chained per row, PLE history saved per row; `verify` runs a five-row pass from a prefilled state and checks every row's logits bitwise against plain steps and the selected state for accepted counts 0..4 against plain decode.
+- [x] 4.1 Build the MTP program (input fusion, QSA decoder layer with its own caches, MoE, the two mixers, final mixer, `lm_head`) at M = 1 and at a width, with per-row attention; `verify` checks the MTP layer on real weights against the CPU reference at its boundaries and the draft against the reference argmax (spec: gpu-verification).
+- [x] 4.2 Build the verify program (D2): width GEMVs once, per-row kernels in row order through `View`s and per-row headers, all K/V appends before attention in each QSA layer, GDN slots chained per row, PLE history saved per row; `verify` runs a five-row pass from a prefilled state and checks every row's logits bitwise against plain steps and the selected state for accepted counts 0..4 against plain decode.
 - [ ] 4.3 Build the index-sharing variant of the MTP draft program (D6) and check that drafts 2..k read row j's saved selection and launch no indexer kernels.
 - [ ] 4.4 Run `verify --bench` on spark-5 for 4.1 to 4.3 (lane stop approved by the user), saved with `tools/save-run.sh`.
 
