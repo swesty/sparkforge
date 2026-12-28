@@ -91,9 +91,9 @@ fn the_kernel_is_generated_with_the_plans_launch_and_decodes_gate() {
     assert!(!src.contains("@GATE@") && !src.contains("@SMEM@"));
 }
 
-/// Buffers of exactly the size a call of `t` tokens needs, 4 GiB apart.
 /// Every kernel is compiled in one module, where a block's shared memory declared twice under one name must have one
-/// type: nvcc refuses `char smem[]` after `unsigned char smem[]`, and no other host test would see it.
+/// type: nvcc refuses `char smem[]` after `unsigned char smem[]`, and no other host test would see it. It does accept
+/// another alignment.
 #[test]
 fn shared_memory_of_one_name_is_declared_alike_in_every_kernel() {
     let generated = codegen::generate(&plan_on(&raw(), &GB10));
@@ -102,11 +102,13 @@ fn shared_memory_of_one_name_is_declared_alike_in_every_kernel() {
     for line in source.lines().map(str::trim).filter(|l| l.starts_with("extern __shared__")) {
         let declaration = line.split(';').next().unwrap();
         let name = declaration.split('[').next().unwrap().rsplit(' ').next().unwrap();
-        assert_eq!(*seen.entry(name).or_insert(declaration), declaration, "{name} is declared twice, differently");
+        let kind: Vec<_> = declaration.split_whitespace().filter(|word| !word.starts_with("__align__")).collect();
+        assert_eq!(*seen.entry(name).or_insert(kind.clone()), kind, "{name} is declared twice, differently");
     }
     assert!(seen.contains_key("smem"));
 }
 
+/// Buffers of exactly the size a call of `t` tokens needs, 4 GiB apart.
 fn operands(t: u64) -> (GdnWeights, GdnChunk) {
     let mut at = 0u64;
     let mut span = |bytes: u64| { at += 1 << 32; Span { ptr: at, bytes } };

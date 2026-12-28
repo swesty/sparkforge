@@ -15,7 +15,7 @@ an option: it reads and writes a 3.15 MB state per token, at least 24 µs a laye
   gates, the gated delta rule and the gated output norm. It takes 16 tokens at a time and keeps the state in registers.
 - **Host call.** `gdn_prefill::GdnPrefill` checks every buffer's size, alignment and overlap, launches the kernel and
   leaves the recurrent and convolution state where decode reads them.
-- **Chunk plan.** `GDN` leaves the missing list, and the layer's 61,440-byte convolution tail joins the chunk arena.
+- **Chunk plan.** `GDN` leaves the missing list, and the layer's 61,440-byte convolution tail and its projections' buffers join the chunk arena.
 - **Verification.** The kernel against f64, a split chunk against a whole one, and both against the decode kernels.
 
 **Expected effect on GB10:** about 3.3 to 3.5 ms a layer at 16,384 tokens, 118 to 126 ms for the 36 layers (measured on the

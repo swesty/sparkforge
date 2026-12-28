@@ -5,8 +5,9 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
-Last checked: 2026-12-27 (the 12-bit HC down width kernel re-timed after its merge, sparkforge `2bb62e4`, runs on
-spark-5 that day; before that 2026-12-25: the SHA-1322 branch at `1771199`, runs on spark-5 that day; before that
+Last checked: 2026-12-27 (a BF16 tensor-core MXFP8 GEMV measured against sparkforge `04ed560` in SHA-1313, published
+work looked up for 2026-12-18 to 2026-12-27; the 12-bit HC down width kernel re-timed after its merge, sparkforge
+`2bb62e4`; runs on spark-5 that day; before that 2026-12-25: the SHA-1322 branch at `1771199`, runs on spark-5 that day; before that
 2026-12-24: sparkforge SHA-979 branch at `850c42e` with main `0aec3f1` merged in, runs on spark-5 that day; before that 2026-12-21 at `66d0bb4`, and 2026-12-18 at
 `07e3122`, Linear SHA-979 and SHA-775; published work looked up 2026-12-02 and
 again for FlashInfer v0.7.7 in SHA-1194, its GB10 numbers added 2026-12-16 in SHA-1267, and once more on 2026-12-18
@@ -279,7 +280,8 @@ drafts plus one 5-token verify) took 63.5–65.1 ms at 4K–128K context, agains
 - **CUDA cores or `mma.sync` is one choice for both shapes.** Inference (unverified): `mma.sync` does not promise the
   same summation order as a chain of FMAs, so a verify GEMV on tensor cores would force the M = 1 GEMV onto the same
   tensor-core path to keep bits identical, and that M = 1 path would then have to match today's 89–96% isolated
-  (87–91% in the graph) for the large projections. TensorFold's expert kernel takes this route: one `mma.sync` kernel
+  (87–91% in the graph) for the large projections. One tensor-core kernel does match it in isolation for MXFP8
+  (SHA-1313, "Tried" below). TensorFold's expert kernel takes this route: one `mma.sync` kernel
   for 1 to 16 rows (published, below).
 - **Derive tiles, rings and grids from GB10**, not from the datacenter reference: 101,376 B of shared memory per
   block, 48 SMs (a two-wave grid is about 96 CTAs, not about 300), 24 MiB of L2 (SHA-979, SHA-756 comment; design.md
@@ -328,6 +330,37 @@ the M = 1 kernel in the same run:
   `gdn_out_proj` and `qsa_o_proj` (K = 6,144, one CTA per SM from M = 5) 72.3–72.5%, `shared_gate_up` 74.7%,
   `shared_down` 62.8%. At M = 8 the MXFP8 GEMVs are at 42–69%.
 
+**MXFP8 weights on the BF16 tensor cores (SHA-1313, 2026-12-27, spark-5, CUDA 13.0.88, driver 580.178.04, against the
+emitted kernels of sparkforge `04ed560`).** One swap-AB `mma.sync m16n8k16` kernel for every width: activations stay
+BF16, and each E4M3 byte is expanded to BF16 with its block scale folded in. The design is b12x's
+`MXFP8MultiRowTCGemvKernel` (FlashInfer fork local-inference-lab/flashinfer, Apache-2.0, read at `5a63b90`), rewritten
+for row-major scales with partial sums added in a fixed order. µs per launch, CUDA-core → tensor-core, medians of
+three runs with the GPU to themselves (measured: probes:SHA-1313-mxfp8-tc-gemv/README.md, `out2/`; synthetic weights):
+
+| linear | M = 1 | M = 5 | M = 8 |
+|---|---|---|---|
+| `gdn_out_proj` (`qsa_o_proj` has the same shape) | 67.4 → 67.1 | 73.1 → 67.5 | 101.2 → 67.6 |
+| `gdn_in_proj` (not equal work: only the CUDA-core side runs the conv1d) | 175.2 → 173.6 | 177.0 → 180.9 | 218.8 → 175.4 |
+| `qsa_in_proj` | 149.2 → 148.3 | 150.9 → 148.5 | 170.1 → 151.7 |
+| `shared_gate_up` | 16.4 → 16.2 | 20.7 → 16.0 | 29.9 → 16.1 |
+| `shared_down` | 9.3 → 9.1 | 13.1 → 9.1 | 18.5 → 9.1 |
+
+- **Every row at M = 1, 2, 5 and 8 has that row's M = 1 bits**, all 254 non-NaN E4M3 bytes decode exactly at 115 block
+  scales (2^-107 to 2^7), and the error against f64 is no larger than the CUDA-core kernel's (measured).
+- **Not built: at MTP's M = 5 it saves too little.** 0.16 ms per verify step over the four projections, or 0.27 ms for
+  the K = 6,144 pair alone, against 3.4 ms at M = 8 (unverified arithmetic: isolated times × 36, 48 and 12 launches).
+  The 0.16 and 3.4 ms include `gdn_in_proj`, whose tensor-core side leaves out the conv1d, so they are too high by that
+  unmeasured cost.
+  The decode step launches neither shared-expert GEMV (the fused MoE kernels compute them), so their gains do not
+  count. Adopting it would change the M = 1 bits and the spec's f32 sum over K. Take it up again for an M = 8 verify.
+- **Shape that won: many warps, short streams, no split-K** (measured). 20 warps × 128 columns, every load in flight at
+  once, for `gdn_in_proj` and `qsa_in_proj`; 10 × 256 for `shared_gate_up` and 16 × 384 for K = 6,144, each with two
+  128-column steps in flight. At K = 2,560, 4 or 5 warps were 4–6% slower at M = 1.
+- **Not measured:** real weights, scales above 2^7 (the BF16 factor overflows there), PDL, M = 3, 4, 6 and 7, and
+  `gdn_in_proj`'s conv1d epilogue on tensor cores (the CUDA-core times above include it).
+- **CUDA 13.0.88's `ptxas` rejects `cvt.rn.bf16x2.e4m3x2`** for `sm_121a`, so the probe places the bits and folds the
+  exponent bias into the scale multiply (measured: compile).
+
 The nearest earlier probes were functional: on spark-5 a 1-D bulk async copy (`cp.async.bulk` with
 `mbarrier` completion) of 4 KB matched byte for byte, and `cvt.rn.f16x2.e2m1x2` decoded all 256 FP4 byte values,
 so a loader-warp `mma.sync` GEMV is buildable on GB10; its speed was not measured (measured, functional only:
@@ -342,7 +375,10 @@ SGLang, TensorFold, DGPP and the NVIDIA GB10 forum, results not read past their 
 or kernel for few-row GEMVs on sm_120/sm_121. The nearest hits were not kernels to try: an open DS4 fork PR from
 2026-05-24 that runs a two-token MTP verify as one batched forward (TrevorS/ds4 #14, about +2 tok/s), a DSpark
 write-up whose verifier reads K+1 rows per step (forum, no kernel), and a forum plan for a DP4A small-M GEMV (no
-result). Numbers are the authors', not re-run here. "On GB10 by its authors" means the authors report a DGX Spark measurement;
+result). A fifth lookup on 2026-12-27 (window 2026-12-18 to 2026-12-27, MXFP8 few-row GEMVs) found b12x's
+`MXFP8MultiRowTCGemvKernel` (local-inference-lab/flashinfer PR #547, merged 2026-12-18; 1,792 × 5,120 at 38.55 µs for
+M = 1 and 38.21 µs for M = 8 on GB10 by its authors) and its SM121 split-K and warp tuning (PRs #614 and #596). Its
+design was then tried here ("Tried", SHA-1313). Numbers are the authors', not re-run here. "On GB10 by its authors" means the authors report a DGX Spark measurement;
 it is still "not yet tried on GB10" in sparkforge until a probe here reproduces it.
 
 | technique | source, license, date | reported result | what it would test here |
@@ -374,7 +410,10 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
 - **Can the verify kernel also be the M = 1 kernel without losing bandwidth?** Shape invariance means one path for
   both. Decision experiment: in the same session, time the M = k + 1 kernel launched at M = 1 against today's M = 1
   kernel, and check that its row outputs are bitwise equal at M = 1 and M = 5 for the same input row. A loss of more
-  than 2% at M = 1 makes the choice a trade between plain decode and MTP.
+  than 2% at M = 1 makes the choice a trade between plain decode and MTP. **Answered for MXFP8 in isolation,
+  2026-12-27: yes for the linears whose two kernels do equal work**, `gdn_out_proj`, `qsa_in_proj` and the two
+  shared-expert ones (SHA-1313, "Tried"). Still open for `gdn_in_proj` with its conv1d (without it, the tensor-core
+  kernel is 5.1 µs under the 2% limit), in the graph, and for BF16 and NVFP4.
 - **Loader-warp `mma.sync` or CUDA-core dequant for the NVFP4 expert shapes?** Decision experiment (SHA-756 comment):
   benchmark the 2,560 × 640 and 640 × 2,560 expert GEMVs both ways with `verify --bench`, L2 rotated. If the CUDA-core
   version already reaches about 225 GB/s, the loader-warp design matters mainly for small GEMVs and the verify shapes.

@@ -112,4 +112,5 @@ note names the reason otherwise; no slower fallback is generated.
 - **Register pressure.** The prototype is at 128 registers a thread, and 512 threads at 128 fill an SM. → Check the count after
   each step; a spill or a higher count is a failure to fix, not to accept.
 - **Verify operands are random, not captured from the model.** → SHA-1361 compares whole prompts with decode.
-- **SHA-1360 edits the same chunk plan.** → It merged first; this change's branch holds it, and only QSA is left missing.
+- **SHA-1360 and SHA-757 edit the same chunk plan.** → Both merged first and this change's branch holds them. No kernel is left
+  missing, so the plan's total is now the one a prefill is admitted with: GDN's projection buffers count in it, as QSA's do.

@@ -34,6 +34,7 @@ pub mod ple_worker;
 pub mod plan;
 pub mod ple;
 pub mod qsa;
+pub mod qsa_prefill;
 pub mod reference;
 pub mod results;
 pub mod serve;

@@ -9,7 +9,7 @@ Nothing here needs the lane stopped.
   numbers, the value-head-64 note and the missing-GEMM note.
 - [x] 1.2 Add the checked host call in `src/gdn_prefill.rs`. Verify: tests refuse a zero or oversized chunk and, for each
   buffer, one that is short, null, misaligned, wrapping or overlapping, and name it.
-- [x] 1.3 Drop GDN from the chunk plan's missing list and add the convolution tail to its arena. Verify:
+- [x] 1.3 Drop GDN from the chunk plan's missing list and add its convolution tail and projection buffers to the arena. Verify:
   `tests/flash_next.rs`, with and without the plan.
 
 ## 2. Kernel

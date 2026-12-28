@@ -23,12 +23,12 @@ the target. A GDN model without it SHALL get a note naming the condition that fa
 
 ### Requirement: A prompt chunk counts Gated DeltaNet as built
 
-When the plan holds a `gdn_prefill` plan, the chunk plan SHALL NOT list GDN as missing a kernel, and SHALL count one
-convolution tail per GDN stage as scratch that lives for that stage only.
+When the plan holds a `gdn_prefill` plan, the chunk plan SHALL NOT list GDN as missing a kernel. It SHALL count the
+projections' values, their quantized inputs and one convolution tail per GDN stage as values that live for that stage only.
 
-#### Scenario: Tail in the chunk arena
+#### Scenario: Flash Next at 16K
 - **WHEN** the chunk plan is made for Flash Next at 16,384 tokens
-- **THEN** each GDN stage has a 61,440-byte tail that overlaps no value live at that stage, and QSA is the only kernel still missing
+- **THEN** no stage is missing a kernel, each GDN stage has a 61,440-byte tail that overlaps no value live at that stage, and the GDN stage sets the peak of the chunk's values
 
 #### Scenario: No chunk kernel
 - **WHEN** the plan has no `gdn_prefill` plan
@@ -36,10 +36,14 @@ convolution tail per GDN stage as scratch that lives for that stage only.
 
 ## MODIFIED Requirements
 
-### Requirement: A prompt chunk counts the mixers as built
+### Requirement: A prompt chunk counts sparse attention as built
 
-When the plan holds a mixer prefill plan, the chunk plan SHALL NOT list the HyperConnection mixer as missing a kernel. It SHALL count the norm factors, the partial sums and, with 12-bit down weights, one mixer's unpacked weights as scratch that lives for one mixer only.
+When the plan holds a QSA prefill plan, the chunk plan SHALL NOT list QSA as missing a kernel. It SHALL count the projections' values, the index queries, the rotary table and the group lists as values that live for one QSA stage only.
 
 #### Scenario: Flash Next at 16K
 - **WHEN** the chunk plan is made for Flash Next at 16,384 tokens
-- **THEN** its missing kernels do not name the mixer, and the mixer's scratch does not raise the peak set by the PLE stage
+- **THEN** its missing kernels do not name QSA, and the QSA stage's values overlap no value live at that stage
+
+#### Scenario: No QSA prefill plan
+- **WHEN** the plan holds no QSA prefill plan
+- **THEN** QSA is listed as missing, with the compressed keys, the raw key ring, K and V as the state it owes decode

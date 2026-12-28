@@ -5262,6 +5262,10 @@ pub fn generate(p: &Plan) -> Generated {
             src += &hc_prefill_source(x, m.rms_eps);
             kernels.extend(hc_prefill_entries(x));
         }
+        if let Some(x) = &p.qsa_prefill {
+            src += &qsa_prefill_source(x, m.rms_eps, m.rope_theta);
+            kernels.extend(qsa_prefill_entries(x));
+        }
         if let Some(d) = &p.gdn_prefill {
             src += &gdn_prefill_source(d);
             kernels.push(gdn_prefill_entry(d));
@@ -6429,6 +6433,609 @@ pub fn hc_prefill_entries(x: &crate::plan::HcPrefillPlan) -> Vec<KernelEntry> {
     entries
 }
 
+// ---- QSA over a prompt chunk (OpenSpec change `add-prefill-attention`): K/V and index prep, group
+// selection, and the gated attention. ----
+
+/// Kernel arguments of the QSA prefill kernels, in order.
+pub const QSA_PREFILL_PREP_ARGS: &[&str] = &["projection", "k_norm", "index_q_norm", "index_k_norm", "start", "raw_ring", "compressed", "keys", "values",
+    "index_queries", "rope", "tokens"];
+pub const QSA_PREFILL_SELECT_ARGS: &[&str] = &["index_queries", "compressed", "start", "list", "counts", "tokens"];
+pub const QSA_PREFILL_ATTENTION_ARGS: &[&str] = &["projection", "q_norm", "rope", "keys", "values", "list", "counts", "start", "out", "tokens"];
+
+/// The generated QSA prefill kernels, in the order a chunk launches them.
+pub const QSA_PREFILL_KERNELS: [&str; 3] = ["qsa_prefill_prep", "qsa_prefill_select", "qsa_prefill_attention"];
+
+const QSA_PREFILL: &str = r#"
+namespace qsa_prefill_ns {
+constexpr int D = @D@, Q = @Q@, KV = @KV@, G = Q / KV, ROT = @ROT@, ROW = @ROW@;  // ROW: elements of a token's projection
+constexpr int ID = 128, IH = 4, R = 4, K = @K@, MAXG = @MAXG@;  // the index: heads, tokens a group, groups a token selects
+constexpr int KR = 4, CAP = @CAP@;                              // tokens that share a block, and the most groups they select
+constexpr int CB = @CB@, WARPS = @SWARPS@, T = 32 * WARPS;           // select: candidates a token's buffer holds
+constexpr int TK = 32, TG = TK / 4, NB = @NB@, W = KR * G / 8, AT = 32 * W;  // attention: tokens a tile, tiles in the ring
+constexpr float EPS = @EPS@f, ISCALE = @ISCALE@f, SC = 1.4426950408889634f / 16.f;  // log2(e) / sqrt(D)
+__constant__ float INV[ROT / 2] = {@INV@};
+// Order of the 15 row masks in a block's list: by how many of the six attention warps (8 query heads
+// each, 12 heads a token) need the group, most first.
+__constant__ unsigned char ORDER[16] = {15, 7, 11, 13, 14, 5, 6, 9, 10, 3, 12, 2, 4, 1, 8, 0};
+__device__ const uint4 ZERO = {};
+static_assert(D == 256 && G == 12 && ROT % 32 == 0 && ROT >= 32 && ROT <= ID && MAXG <= 65536 && KR * (K + 1) <= CAP && CAP % TG == 0, "qsa prefill shape");
+static_assert(CB >= K + 4 * 16 * WARPS && MAXG / 2 <= KR * CB * 8, "qsa prefill select buffers");
+
+__device__ __forceinline__ float as_bf16(float x) { return __bfloat162float(__float2bfloat16(x)); }
+__device__ __forceinline__ float lo_bf16(unsigned two) { return __uint_as_float(two << 16); }
+__device__ __forceinline__ float hi_bf16(unsigned two) { return __uint_as_float(two & 0xffff0000u); }
+__device__ __forceinline__ unsigned pack_bf16(float lo, float hi) { unsigned r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+__device__ __forceinline__ unsigned pack_f16(float lo, float hi) { unsigned r; asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
+__device__ __forceinline__ float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+// 1 in every byte that is an E4M3 NaN (0x7f or 0xff).
+__device__ __forceinline__ unsigned nan_bytes(unsigned w) { return ((w & 0x7f7f7f7fu) + 0x01010101u >> 7) & 0x01010101u; }
+// Four E4M3 values to FP16, exactly.
+__device__ __forceinline__ void fp8x4(unsigned w, unsigned& lo, unsigned& hi) {
+  asm("{\n .reg .b16 l, h;\n mov.b32 {l, h}, %2;\n cvt.rn.f16x2.e4m3x2 %0, l;\n cvt.rn.f16x2.e4m3x2 %1, h;\n}" : "=r"(lo), "=r"(hi) : "r"(w));
+}
+__device__ __forceinline__ void mma_bf16(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void mma_f16(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void ldm(unsigned* r, unsigned p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(p) : "memory");
+}
+__device__ __forceinline__ void ldmt(unsigned* r, unsigned p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(p) : "memory");
+}
+__device__ __forceinline__ void cp16(unsigned dst, const void* src) {
+  asm volatile("cp.async.cg.shared.global [%0],[%1],16;" :: "r"(dst), "l"(src) : "memory");
+}
+// mbarriers: FULL[slot] completes when every thread's copies have landed, EMPTY[slot] when every thread is done reading.
+__device__ __forceinline__ void bar_init(unsigned b, int n) { asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(b), "r"(n) : "memory"); }
+__device__ __forceinline__ void bar_copied(unsigned b) { asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(b) : "memory"); }
+__device__ __forceinline__ void bar_arrive(unsigned b) { asm volatile("{\n .reg .b64 s;\n mbarrier.arrive.shared.b64 s, [%0];\n}" :: "r"(b) : "memory"); }
+__device__ __forceinline__ void bar_wait(unsigned b, unsigned parity) {
+  asm volatile("{\n .reg .pred p;\nW_%=:\n mbarrier.try_wait.parity.shared.b64 p, [%0], %1;\n @!p bra W_%=;\n}" :: "r"(b), "r"(parity) : "memory");
+}
+// The order decode selects by: every NaN above every number, -0 equal to +0, otherwise the f32 order.
+__device__ __forceinline__ unsigned rank_of(float s) {
+  unsigned u = __float_as_uint(s);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return 0xffffffffu;
+  if (u == 0x80000000u) u = 0u;
+  return u & 0x80000000u ? ~u : u | 0x80000000u;
+}
+__device__ __forceinline__ float positive(float d) { return (__float_as_uint(d) & 0x7fffffffu) > 0x7f800000u ? d : fmaxf(d, 0.f); }
+// select's state of one token. `floor`: only larger keys are still candidates.
+struct Row { unsigned n, floor, lo, hi, need, phase, done, bin, count; };
+
+// Gemma RMSNorm of one N-vector a group of N / 32 warps holds one element a thread, rounded to bf16.
+template <int N> __device__ __forceinline__ float chunk_norm(float x, float w, float* totals) {
+  const int warp = threadIdx.x >> 5, first = warp / (N / 32) * (N / 32);
+  const float s = warp_sum(x * x);
+  __syncthreads();  // an earlier call may still read `totals`
+  if ((threadIdx.x & 31) == 0) totals[warp] = s;
+  __syncthreads();
+  float total = 0.f;
+#pragma unroll
+  for (int i = 0; i < N / 32; ++i) total += totals[first + i];
+  return as_bf16(x * rsqrtf(total / N + EPS) * (1.f + w));
+}
+// sin and cos of the ROT / 2 angles at a position, each from one thread: the angle is formed in f32, as HF does.
+__device__ __forceinline__ void angles(int pos, float2* sc) {
+  __syncthreads();  // an earlier token may still read `sc`
+  if (threadIdx.x < ROT / 2) {
+    double s, c;
+    sincos((double)((float)pos * INV[threadIdx.x]), &s, &c);
+    sc[threadIdx.x] = make_float2((float)s, (float)c);
+  }
+  __syncthreads();
+}
+// NeoX half-split RoPE of a vector held one element a thread, this thread's being dimension d.
+// ROUND: sin, cos and both products are rounded to bf16, as decode's attention does; its index does not.
+template <bool ROUND> __device__ __forceinline__ float rotate(float x, int d, const float2* sc, float* xs) {
+  __syncthreads();
+  xs[threadIdx.x] = x;
+  __syncthreads();
+  if (d >= ROT) return x;
+  const bool low = d < ROT / 2;
+  const float y = low ? xs[threadIdx.x + ROT / 2] : xs[threadIdx.x - ROT / 2];
+  const float2 a = sc[d % (ROT / 2)];
+  if (ROUND) return as_bf16(x * as_bf16(a.y)) + as_bf16((low ? -y : y) * as_bf16(a.x));
+  return low ? x * a.y - y * a.x : x * a.y + y * a.x;
+}
+}
+
+// Everything of a token that the next two kernels and later tokens read, one token a block at a time:
+// the K and V rows in FP8 at the token's position, the index queries, the rotary table (bf16 cos and
+// sin), and, for a token that completes a group of R, the group's compressed key. Every rounding is
+// that of decode's `qsa_index_prep` and `qsa_qk_norm_rope_kv_append`. A group's raw keys come from the
+// chunk or, for positions before it, from the ring; one block reads the ring and then writes the
+// chunk's last raw keys to it, so no other block can see it half written.
+extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::D)
+qsa_prefill_prep(const bf16* projection, const bf16* k_norm, const bf16* index_q_norm, const bf16* index_k_norm, int start, bf16* raw_ring,
+    bf16* compressed, unsigned char* keys, unsigned char* values, bf16* index_queries, unsigned* rope, int tokens) {
+  using namespace qsa_prefill_ns;
+  __shared__ float totals[D / 32], xs[D];
+  __shared__ float2 sc[ROT / 2];
+  const int tid = threadIdx.x, half = tid / ID, d = tid % ID;
+  const float kw = __bfloat162float(k_norm[tid]), iqw = __bfloat162float(index_q_norm[d]), ikw = __bfloat162float(index_k_norm[d]);
+  const int closes_first = R - 1 - start % R, ring_token = closes_first < tokens ? closes_first : 0;
+  const bf16* kv_row = projection + Q * 2 * D;
+  const bf16* index_row = kv_row + 2 * KV * D;
+  for (int t = blockIdx.x; t < tokens; t += gridDim.x) {
+    const int pos = start + t;
+    const size_t at = (size_t)t * ROW;
+    angles(pos, sc);
+    if (tid < ROT / 2) rope[(size_t)t * (ROT / 2) + tid] = pack_bf16(sc[tid].y, sc[tid].x);
+#pragma unroll
+    for (int kv = 0; kv < KV; ++kv) {
+      const size_t to = ((size_t)pos * KV + kv) * D + tid;
+      const float x = chunk_norm<D>(__bfloat162float(kv_row[at + kv * D + tid]), kw, totals);
+      keys[to] = __nv_cvt_float_to_fp8(as_bf16(rotate<true>(x, tid, sc, xs)), __NV_SATFINITE, __NV_E4M3);
+      values[to] = __nv_cvt_float_to_fp8(__bfloat162float(kv_row[at + (KV + kv) * D + tid]), __NV_SATFINITE, __NV_E4M3);
+    }
+#pragma unroll
+    for (int i = 0; i < IH / 2; ++i) {   // each half of the block takes every other head
+      const int h = 2 * i + half;
+      const float x = chunk_norm<ID>(__bfloat162float(index_row[at + h * ID + d]), iqw, totals);
+      index_queries[((size_t)t * IH + h) * ID + d] = __float2bfloat16(rotate<false>(x, d, sc, xs));
+    }
+    const bf16* raw = index_row + IH * ID + d;
+    if ((pos + 1) % R == 0) {
+      // Decode's mean: an f32 sum in position order that keeps subnormals, then an IEEE divide.
+      float sum = 0.f, mean;
+      for (int p = pos - (R - 1); p <= pos; ++p) {
+        const float v = __bfloat162float(p < start ? raw_ring[p % R * ID + d] : raw[(size_t)(p - start) * ROW]);
+        asm("add.rn.f32 %0, %0, %1;" : "+f"(sum) : "f"(v));
+      }
+      asm("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sum), "f"((float)R));
+      const float x = chunk_norm<ID>(as_bf16(mean), ikw, totals);
+      angles(pos - (R - 1), sc);
+      const float y = rotate<false>(x, d, sc, xs);
+      if (half == 0) compressed[(size_t)(pos / R) * ID + d] = __float2bfloat16(y);
+    }
+    if (t == ring_token && half == 0)
+      for (int u = max(tokens - R, 0); u < tokens; ++u) raw_ring[(start + u) % R * ID + d] = raw[(size_t)u * ROW];
+  }
+}
+
+// The groups each token attends to: `qsa_index_select` for KR neighbouring tokens a block, written as
+// the union of their selections. An entry is group << 16 | a bit per token that selected it. The best K
+// complete groups win by larger score (NaN first), then lower id; the incomplete group at a token's own
+// position always joins. One m16 tile holds the block's 4 tokens x 4 heads, and every token keeps its
+// candidates in a bounded buffer that is cut to the best K when full, so no score matrix is stored.
+extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::T, 1)
+qsa_prefill_select(const bf16* __restrict__ index_queries, const bf16* __restrict__ compressed, int start, unsigned* __restrict__ list, int* __restrict__ counts, int tokens) {
+  using namespace qsa_prefill_ns;
+  extern __shared__ __align__(16) unsigned char smem[];
+  uint2* buf = (uint2*)smem;                       // [KR][CB] {key, id}
+  unsigned* win = (unsigned*)(buf + KR * CB);      // [KR][K] {key, id} while cutting
+  unsigned* hist = win + 2 * KR * K;               // [KR][256]
+  Row* row = (Row*)(hist + KR * 256);
+  unsigned* cls = (unsigned*)(row + KR);           // [T] per-thread counts, then the total
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, j = lane & 3;
+  const int p0 = start + blockIdx.x * KR, live = min(KR, tokens - (int)blockIdx.x * KR), pl = p0 + live - 1;
+  const int E = (pl + 1) / R, groups = pl / R + 1;   // groups the last row can score, and groups any row can see
+  if (tid < KR) { row[tid].n = 0; row[tid].floor = 0; }
+  const bool scored = E > K;
+  if (scored) {
+    // Query fragment: rows g8 and g8 + 8 of the tile (query row m / 4, head m % 4); dims in the order the 16-byte key loads give.
+    unsigned qa[ID / 16][4];
+#pragma unroll
+    for (int s = 0; s < ID / 32; ++s)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int m = g8 + 8 * h;
+        const uint4 v = m / IH < live ? *(const uint4*)(index_queries + ((size_t)(blockIdx.x * KR) * IH + m) * ID + 32 * s + 8 * j) : make_uint4(0, 0, 0, 0);
+        qa[2 * s][h] = v.x; qa[2 * s][2 + h] = v.y; qa[2 * s + 1][h] = v.z; qa[2 * s + 1][2 + h] = v.w;
+      }
+    __syncthreads();
+    // Cuts every row with more than K candidates to its best K: range-narrowing histograms find the K-th key, then its id.
+    auto cut = [&]() {
+      if (tid < KR) { Row& r = row[tid]; r.done = r.n <= K; r.need = K; r.phase = 0; r.lo = 0xffffffffu; r.hi = 0; }
+      __syncthreads();
+#pragma unroll 1
+      for (int r = 0; r < KR; ++r) if (!row[r].done) {
+        unsigned lo = 0xffffffffu, hi = 0;
+        for (int i = tid; i < (int)row[r].n; i += T) { const unsigned k = buf[r * CB + i].x; lo = min(lo, k); hi = max(hi, k); }
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { lo = min(lo, __shfl_xor_sync(~0u, lo, o)); hi = max(hi, __shfl_xor_sync(~0u, hi, o)); }
+        if (lane == 0) { atomicMin(&row[r].lo, lo); atomicMax(&row[r].hi, hi); }
+      }
+      __syncthreads();
+#pragma unroll 1
+      for (int pass = 0; pass < 8; ++pass) {
+        if (row[0].done && row[1].done && row[2].done && row[3].done) break;
+        for (int i = tid; i < KR * 256; i += T) hist[i] = 0;
+        __syncthreads();
+#pragma unroll 1
+        for (int r = 0; r < KR; ++r) if (!row[r].done) {
+          const unsigned lo = row[r].lo, span = row[r].hi - lo, shift = max(0, 24 - __clz(span | 1)), phase = row[r].phase, at = row[r].floor;
+          for (int i = tid; i < (int)row[r].n; i += T) {
+            const uint2 k = buf[r * CB + i];
+            const unsigned v = phase ? ~k.y : k.x;
+            if ((!phase || k.x == at) && v - lo <= span) atomicAdd(&hist[r * 256 + (v - lo >> shift)], 1u);
+          }
+        }
+        __syncthreads();
+        if (warp < KR && !row[warp].done) {   // warp r finds row r's bin, from the top
+          Row& r = row[warp];
+          unsigned c[8], sum = 0;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) { c[i] = hist[warp * 256 + 255 - 8 * lane - i]; sum += c[i]; }
+          unsigned incl = sum;
+#pragma unroll
+          for (int o = 1; o < 32; o <<= 1) { const unsigned v = __shfl_up_sync(~0u, incl, o); if (lane >= o) incl += v; }
+          unsigned acc = incl - sum;
+          const unsigned need = r.need, lo = r.lo, shift = max(0, 24 - __clz(r.hi - lo | 1));
+          __syncwarp();
+          if (acc < need && need <= incl)
+            for (int i = 0; i < 8; ++i) {
+              if (acc + c[i] >= need) {
+                const unsigned b = lo + (255 - 8 * lane - i << shift), top = b + ((1u << shift) - 1);
+                r.need = need - acc; r.lo = b; r.hi = top < b ? 0xffffffffu : top;
+                if (c[i] == need - acc) { r.done = 1; r.bin = b; if (!r.phase) r.floor = b; }          // everything from b up
+                else if (shift == 0 && !r.phase) { r.phase = 1; r.floor = b; r.lo = ~(unsigned)(MAXG - 1); r.hi = ~0u; }   // a tie: by id
+                break;
+              }
+              acc += c[i];
+            }
+        }
+        __syncthreads();
+      }
+      // Keep: key above the floor, or at it when the ids decided and this id is in. bin is the lowest kept key or ~id.
+#pragma unroll 1
+      for (int r = 0; r < KR; ++r) if (row[r].n > K) {
+        const unsigned floor = row[r].floor, bin = row[r].bin, phase = row[r].phase;
+        const int n = row[r].n;
+        uint2* w = (uint2*)win + r * K;
+        for (int i = tid; i < n; i += T) {
+          const uint2 k = buf[r * CB + i];
+          if (phase ? k.x > floor || k.x == floor && ~k.y >= bin : k.x >= bin) w[atomicAdd(&row[r].count, 1u)] = k;
+        }
+      }
+      __syncthreads();
+#pragma unroll 1
+      for (int r = 0; r < KR; ++r) if (row[r].n > K) for (int i = tid; i < K; i += T) buf[r * CB + i] = ((uint2*)win)[r * K + i];
+      __syncthreads();
+      if (tid < KR) { row[tid].n = min(row[tid].n, (unsigned)K); row[tid].count = 0; }
+      __syncthreads();
+    };
+    if (tid < KR) row[tid].count = 0;
+    __syncthreads();
+    constexpr int STEP = 16 * WARPS;
+    for (int g0 = 0; g0 < E;) {
+      const int most = max(max(row[0].n, row[1].n), max(row[2].n, row[3].n));
+      int room = (CB - most) / STEP * STEP;
+      if (room < min(4 * STEP, E - g0)) { cut(); continue; }
+      const unsigned fl0 = row[g8 >> 2].floor, fl1 = row[2 + (g8 >> 2)].floor;
+      const int stop = min(E, g0 + room);
+      __syncthreads();
+      for (int b = g0 + warp * 16; b < stop; b += STEP) {
+        uint4 v[2][ID / 32];   // groups b + g8 and b + 8 + g8: this lane's 8 dims of every 32
+#pragma unroll
+        for (int x = 0; x < 2; ++x)
+#pragma unroll
+          for (int s = 0; s < ID / 32; ++s) v[x][s] = b + 8 * x + g8 < E ? __ldg((const uint4*)(compressed + (size_t)(b + 8 * x + g8) * ID + 32 * s + 8 * j)) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int x = 0; x < 2; ++x) {
+          float c[4] = {};
+#pragma unroll
+          for (int s = 0; s < ID / 32; ++s) { mma_bf16(c, qa[2 * s], v[x][s].x, v[x][s].y); mma_bf16(c, qa[2 * s + 1], v[x][s].z, v[x][s].w); }
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {   // the four heads of a row are lanes g8 % 4
+            c[i] = positive(c[i]);
+            c[i] += __shfl_xor_sync(~0u, c[i], 4); c[i] += __shfl_xor_sync(~0u, c[i], 8);
+          }
+          if (g8 % 4 == 0) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+              const int r = 2 * h + (g8 >> 2), id = b + 8 * x + 2 * j, Er = r < live ? (p0 + r + 1) / R : 0;
+              const unsigned fl = h ? fl1 : fl0, k0 = rank_of(c[2 * h] * ISCALE), k1 = rank_of(c[2 * h + 1] * ISCALE);
+              const bool t0 = id < Er && k0 > fl, t1 = id + 1 < Er && k1 > fl;
+              if (t0 || t1) {
+                unsigned at = atomicAdd(&row[r].n, (unsigned)t0 + t1);
+                if (t0) buf[r * CB + at++] = make_uint2(k0, id);
+                if (t1) buf[r * CB + at] = make_uint2(k1, id + 1);
+              }
+            }
+          }
+        }
+      }
+      g0 = stop;
+      __syncthreads();
+    }
+    cut();
+  }
+  // Row masks, 4 bits a group. The winners move out of the way first: they sit in the buffer the masks reuse.
+  unsigned* mask = (unsigned*)smem;   // [groups / 8]
+  if (scored) {
+#pragma unroll 1
+    for (int r = 0; r < KR; ++r) for (int i = tid; i < (int)row[r].n; i += T) win[r * K + i] = buf[r * CB + i].y;
+    __syncthreads();
+  }
+  const int words = (groups + 7) / 8;
+  for (int i = tid; i < words; i += T) {
+    unsigned w = 0;
+#pragma unroll 1
+    for (int r = 0; r < live; ++r) {
+      const int Er = (p0 + r + 1) / R, seen = scored ? 0 : Er;   // short rows see every complete group
+#pragma unroll 1
+      for (int x = 0; x < 8; ++x) { const int g = i * 8 + x; if (g < seen || (g == Er && (p0 + r + 1) % R)) w |= 1u << (4 * x + r); }
+    }
+    mask[i] = w;
+  }
+  __syncthreads();
+  if (scored) {
+#pragma unroll 1
+    for (int r = 0; r < KR; ++r) for (int i = tid; i < (int)row[r].n; i += T) { const unsigned g = win[r * K + i]; atomicOr(&mask[g >> 3], 1u << ((g & 7) * 4 + r)); }
+    __syncthreads();
+  }
+  // T / 16 threads a class, each over a contiguous part of the words: count, prefix, write. The order is deterministic.
+  constexpr int PER = T / 16;
+  const int c = tid / PER, part = tid % PER, w0 = (long)words * part / PER, w1 = (long)words * (part + 1) / PER;
+  const unsigned want = ORDER[c] * 0x11111111u;
+  unsigned mine = 0;
+  auto hits = [&](int i) { unsigned x = mask[i] ^ want; x |= x >> 2; x |= x >> 1; return ORDER[c] ? ~x & 0x11111111u : 0u; };
+  for (int i = w0; i < w1; ++i) mine += __popc(hits(i));
+  cls[tid] = mine;
+  __syncthreads();
+  unsigned at = 0;
+  for (int i = 0; i < tid; ++i) at += cls[i];
+  if (tid == T - 1) counts[blockIdx.x] = at + mine;
+  unsigned* out = list + (size_t)blockIdx.x * CAP;
+  for (int i = w0; i < w1; ++i) for (unsigned x = hits(i); x; x &= x - 1) out[at++] = (unsigned)(i * 8 + (__ffs(x) - 1) / 4) << 16 | ORDER[c];
+}
+
+// Attention of KR neighbouring tokens and one K/V head's 12 query heads over the union of the groups
+// they selected, and the output gate. Layout after SGLang's sparse_gqa_prefill_sm120.cuh (Apache-2.0):
+// a warp owns 8 query heads on the columns of its tiles, with K and V^T as the A operand. The rest was
+// chosen on GB10 (sparkforge-probes SHA-757-qsa-prefill): K and V stay FP8 in shared memory and become
+// FP16, exactly, after `ldmatrix`; a ring of NB tiles lets warps drift apart; and the list's order lets
+// a warp skip the 16-token slices that none of its tokens selected.
+// Queries are normalized and rotated here, from the projection, with decode's roundings.
+// Tokens of a tile share its V, and a zero weight times a NaN byte is NaN, so a NaN would reach tokens that
+// did not select its position. If an output is NaN the block walks its list again with those bytes as
+// zeros, and marks only the outputs of tokens that selected one, as decode does.
+extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::AT, @ABLOCKS@)
+qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned* rope, const unsigned char* keys, const unsigned char* values,
+    const unsigned* list, const int* counts, int start, bf16* out, int tokens) {
+  using namespace qsa_prefill_ns;
+  extern __shared__ __align__(128) unsigned char smem[];
+  const int block = blockIdx.x, kv = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, j = lane & 3;
+  const int last = start + min(block * KR + KR, tokens) - 1;  // no row of the block reads past it
+  const int n = counts[block], tiles = (n + TG - 1) / TG;
+  const unsigned* entries = list + (size_t)block * CAP;
+  const unsigned base = (unsigned)__cvta_generic_to_shared(smem), ids = base + NB * 2 * TK * D, bars = ids + 8 * TG * 4;
+  if (tid < 4 * NB) bar_init(bars + tid * 8, AT);
+  unsigned wmask = 0;
+#pragma unroll
+  for (int r = warp * 8 / G; r <= (warp * 8 + 7) / G; ++r) if (r < KR) wmask |= 1u << r;
+  auto ids_tile = [&](int t) { if (tid < TG / 4 && t < tiles) cp16(ids + (t & 7) * TG * 4 + tid * 16, entries + t * TG + tid * 4); };
+  auto kv_tile = [&](int t) {
+    if (t >= tiles) return;
+    const unsigned slot = base + (t % NB) * 2 * TK * D;
+#pragma unroll 1
+    for (int i = tid; i < TK * D / 16; i += AT) {
+      const int tok = i >> 4, c = i & 15, e = t * TG + (tok >> 2);
+      const unsigned entry = *(const unsigned*)(smem + NB * 2 * TK * D + (t & 7) * TG * 4 + (tok >> 2) * 4);
+      const int pos = (int)(entry >> 16) * 4 + (tok & 3);
+      const bool read = e < n && pos <= last;
+      const size_t at = ((size_t)pos * KV + kv) * D + c * 16;
+      const unsigned to = tok * D + ((c ^ (tok & 7)) << 4);
+      cp16(slot + to, read ? keys + at : reinterpret_cast<const unsigned char*>(&ZERO)); cp16(slot + TK * D + to, read ? values + at : reinterpret_cast<const unsigned char*>(&ZERO));
+    }
+  };
+  ids_tile(0); ids_tile(1);
+  asm volatile("cp.async.wait_all;" ::: "memory");
+  // This lane's head is column g: dimensions 4j .. 4j + 3 of each 16. RoPE pairs dimension d with
+  // d + ROT / 2, a whole number of 16s away, so both are here.
+  unsigned qb[16][2];
+  {
+    const int m = warp * 8 + g, r = m / G;
+    const bool ok = r < KR && block * KR + r < tokens;
+    const int t = block * KR + (ok ? r : 0);
+    const bf16* p = projection + (size_t)t * ROW + (m % G + kv * G) * 2 * D + 4 * j;
+    float x[16][4], squares = 0.f;
+#pragma unroll
+    for (int s = 0; s < 16; ++s) {
+      const uint2 v = ok ? *reinterpret_cast<const uint2*>(p + 16 * s) : make_uint2(0, 0);
+      x[s][0] = lo_bf16(v.x); x[s][1] = hi_bf16(v.x); x[s][2] = lo_bf16(v.y); x[s][3] = hi_bf16(v.y);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) squares += x[s][i] * x[s][i];
+    }
+    squares += __shfl_xor_sync(~0u, squares, 1); squares += __shfl_xor_sync(~0u, squares, 2);
+    const float norm = rsqrtf(squares / D + EPS);
+#pragma unroll
+    for (int s = 0; s < 16; ++s) {
+      const uint2 w = *reinterpret_cast<const uint2*>(q_norm + 16 * s + 4 * j);
+      const float f[4] = {lo_bf16(w.x), hi_bf16(w.x), lo_bf16(w.y), hi_bf16(w.y)};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) x[s][i] = as_bf16(x[s][i] * norm * (1.f + f[i]));
+    }
+#pragma unroll
+    for (int s = 0; s < ROT / 32; ++s) {
+      const uint4 v = *reinterpret_cast<const uint4*>(rope + (size_t)t * (ROT / 2) + 16 * s + 4 * j);
+      const unsigned angle[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float c = lo_bf16(angle[i]), sn = hi_bf16(angle[i]), u = x[s][i], w = x[s + ROT / 32][i];
+        x[s][i] = as_bf16(as_bf16(u * c) + as_bf16(-w * sn));
+        x[s + ROT / 32][i] = as_bf16(as_bf16(w * c) + as_bf16(u * sn));
+      }
+    }
+#pragma unroll
+    for (int s = 0; s < 16; ++s) { qb[s][0] = pack_f16(x[s][0] * SC, x[s][1] * SC); qb[s][1] = pack_f16(x[s][2] * SC, x[s][3] * SC); }
+  }
+  // Scores and outputs of this lane belong to heads 2j and 2j + 1 of the warp, which are in one query row (12 is even).
+  const int m = warp * 8 + 2 * j, r = m / G, p0 = start + block * KR + r;
+  const bool live = r < KR && block * KR + r < tokens;
+  const size_t o = ((size_t)(block * KR + r) * Q + m % G + kv * G) * D;
+  __syncthreads();
+  constexpr float NONE = -1e30f, MASKED = -3e30f;
+  float acc[16][4], top[2], sum[2];
+  const int mr = lane & 7, mx = lane >> 3;
+  // NVRTC takes no generic lambda; inlined, each call's constant argument still gives it its own copy.
+  auto walk = [&](bool careful) __attribute__((always_inline)) {
+  // Each walk has its own barriers: with the first walk's, initialized again, the second one hung.
+  const unsigned full = bars + (careful ? 2 * NB * 8 : 0), empty = full + NB * 8;
+  kv_tile(0); bar_copied(full);
+#pragma unroll
+  for (int i = 0; i < 16; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+  top[0] = top[1] = NONE; sum[0] = sum[1] = 0.f;
+#pragma unroll 1
+  for (int t = 0; t < tiles; ++t) {
+    bar_wait(full + t % NB * 8, t / NB & 1);
+    if (const int u = t + 1; u < tiles) {
+      if (u >= NB) bar_wait(empty + u % NB * 8, u / NB - 1 & 1);
+      kv_tile(u); ids_tile(u + 1);   // tile u's own ids came with the data of tile u - 1, which has landed
+      bar_copied(full + u % NB * 8);
+    }
+    const unsigned slot = base + (t % NB) * 2 * TK * D;
+    const unsigned* e = (const unsigned*)(smem + NB * 2 * TK * D + (t & 7) * TG * 4);
+#pragma unroll
+    for (int s = 0; s < TK / 16; s += 2) {   // 32 tokens in two slices
+      unsigned any[2] = {0, 0}, me[2][2];   // the groups of tokens g and g + 8 of each slice
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        unsigned x[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { const int at = (s + h) * 4 + i; x[i] = t * TG + at < n ? e[at] : 0; any[h] |= x[i]; }
+        me[h][0] = g < 4 ? x[0] : x[1]; me[h][1] = g < 4 ? x[2] : x[3];
+      }
+      const bool need[2] = {(any[0] & wmask) != 0, (any[1] & wmask) != 0};
+      if (need[0] || need[1]) {
+      float sc[2][4] = {};
+#pragma unroll
+      for (int c = 0; c < 16; ++c) {
+        unsigned k[4];   // tokens 0-7, 8-15 of slice 0, then of slice 1
+        const int row = s * 16 + mx * 8 + mr;
+        ldm(k, slot + row * D + ((c ^ mr) << 4));
+#pragma unroll
+        for (int h = 0; h < 2; ++h) { unsigned a[4]; fp8x4(k[2 * h], a[0], a[2]); fp8x4(k[2 * h + 1], a[1], a[3]); mma_f16(sc[h], a, qb[c][0], qb[c][1]); }
+      }
+      float tm[2] = {NONE, NONE};
+      bool on[2][2];
+#pragma unroll
+      for (int h = 0; h < 2; ++h)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {   // token g + 8 i
+          on[h][i] = live && (me[h][i] >> r & 1) && (int)(me[h][i] >> 16) * 4 + (g & 3) <= p0;
+          if (!on[h][i]) sc[h][2 * i] = sc[h][2 * i + 1] = MASKED;
+          tm[0] = fmaxf(tm[0], sc[h][2 * i]); tm[1] = fmaxf(tm[1], sc[h][2 * i + 1]);
+        }
+      bool moved = false; float al[2], w[2] = {0.f, 0.f};
+#pragma unroll
+      for (int x = 0; x < 2; ++x) {
+#pragma unroll
+        for (int d = 4; d < 32; d <<= 1) tm[x] = fmaxf(tm[x], __shfl_xor_sync(~0u, tm[x], d));
+        const float nt = fmaxf(top[x], tm[x]);
+        moved |= nt != top[x]; al[x] = ex2(top[x] - nt); top[x] = nt;
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+          for (int i = 0; i < 2; ++i) { sc[h][2 * i + x] = ex2(sc[h][2 * i + x] - nt); w[x] += sc[h][2 * i + x]; }
+#pragma unroll
+        for (int d = 4; d < 32; d <<= 1) w[x] += __shfl_xor_sync(~0u, w[x], d);
+        sum[x] = sum[x] * al[x] + w[x];
+      }
+      if (__any_sync(~0u, moved))
+#pragma unroll
+        for (int i = 0; i < 16; ++i) { acc[i][0] *= al[0]; acc[i][1] *= al[1]; acc[i][2] *= al[0]; acc[i][3] *= al[1]; }
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        if (!need[h]) continue;
+        // P as the B operand: head g, tokens 2j, 2j + 1 and 8 more. Lane 4 t + h / 2 holds tokens t, t + 8 of heads h.
+        const unsigned pa = pack_f16(sc[h][0], sc[h][2]), pb = pack_f16(sc[h][1], sc[h][3]);
+        const int from = 8 * j + (g >> 1);
+        const unsigned xa = __shfl_sync(~0u, pa, from), xb = __shfl_sync(~0u, pb, from), ya = __shfl_sync(~0u, pa, from + 4), yb = __shfl_sync(~0u, pb, from + 4);
+        const unsigned x = g & 1 ? xb : xa, y = g & 1 ? yb : ya, p0_ = __byte_perm(x, y, 0x5410), p1_ = __byte_perm(x, y, 0x7632);
+        unsigned o0 = 0, o1 = 0;   // the same with 1 for a selected token
+        if (careful) {
+          const unsigned po = pack_f16(on[h][0], on[h][1]), ox = __shfl_sync(~0u, po, from), oy = __shfl_sync(~0u, po, from + 4);
+          o0 = __byte_perm(ox, oy, 0x5410); o1 = __byte_perm(ox, oy, 0x7632);
+        }
+#pragma unroll
+        for (int c = 0; c < 16; c += 2) {
+          unsigned v[4];
+          const int row = s * 16 + h * 16 + (mx & 1) * 8 + mr;
+          ldmt(v, slot + TK * D + row * D + (((c + (mx >> 1)) ^ mr) << 4));
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {   // rows 0-7: even byte columns 2g, rows 8-15: odd ones
+            unsigned a[4], v0 = __byte_perm(v[2 * i], 0, 0x3120), v1 = __byte_perm(v[2 * i + 1], 0, 0x3120);
+            if (careful) {
+              const unsigned n0 = nan_bytes(v0), n1 = nan_bytes(v1);
+              float hit[4] = {};
+              fp8x4(n0 * 0x38, a[0], a[1]); fp8x4(n1 * 0x38, a[2], a[3]);   // 0x38 is 1.0
+              mma_f16(hit, a, o0, o1);
+#pragma unroll
+              for (int x = 0; x < 4; ++x) if (hit[x] > 0.f) acc[c + i][x] = __uint_as_float(0x7fc00000u);
+              v0 &= ~(n0 * 0xff); v1 &= ~(n1 * 0xff);
+            }
+            fp8x4(v0, a[0], a[1]); fp8x4(v1, a[2], a[3]);
+            mma_f16(acc[c + i], a, p0_, p1_);
+          }
+        }
+      }
+      }
+    }
+    bar_arrive(empty + t % NB * 8);
+  }
+  };
+  walk(false);
+  bool nan = false;
+#pragma unroll
+  for (int i = 0; i < 16; ++i)
+#pragma unroll
+    for (int x = 0; x < 4; ++x) nan |= acc[i][x] != acc[i][x];
+  if (__syncthreads_or(live && nan)) {
+    ids_tile(0); ids_tile(1);
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+    walk(true);
+  }
+  if (!live) return;
+  const bf16* gate = projection + (size_t)(block * KR + r) * ROW + (m % G + kv * G) * 2 * D + D;
+  unsigned gt[2][16];
+#pragma unroll
+  for (int c = 0; c < 16; ++c) { gt[0][c] = *reinterpret_cast<const unsigned*>(gate + c * 16 + 2 * g); gt[1][c] = *reinterpret_cast<const unsigned*>(gate + 2 * D + c * 16 + 2 * g); }
+#pragma unroll
+  for (int x = 0; x < 2; ++x) {
+    const float inv = sum[x] > 0.f ? 1.f / sum[x] : 0.f;
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+      const unsigned mean = pack_bf16(acc[c][x] * inv, acc[c][2 + x] * inv);
+      const unsigned sg = pack_bf16(1.f / (1.f + ex2(-1.4426950408889634f * lo_bf16(gt[x][c]))), 1.f / (1.f + ex2(-1.4426950408889634f * hi_bf16(gt[x][c]))));
+      *(unsigned*)(out + o + x * D + c * 16 + 2 * g) = pack_bf16(lo_bf16(mean) * lo_bf16(sg), hi_bf16(mean) * hi_bf16(sg));
+    }
+  }
+}
+"#;
+
+/// The QSA prefill kernels' source for `x`.
+pub fn qsa_prefill_source(x: &crate::plan::QsaPrefillPlan, eps: f64, theta: f64) -> String {
+    let inv = crate::qsa::inv_freq(theta, x.rotary_dim);
+    fill(QSA_PREFILL, &[
+        ("D", x.head_dim.to_string()), ("Q", x.heads.to_string()), ("KV", x.kv_heads.to_string()), ("ROT", x.rotary_dim.to_string()), ("ROW", x.projection_width.to_string()),
+        ("K", x.group_budget.to_string()), ("MAXG", x.max_groups.to_string()), ("CAP", x.list_width().to_string()), ("CB", crate::plan::QSA_PREFILL_CANDIDATES.to_string()),
+        ("SWARPS", (x.select_threads / 32).to_string()), ("NB", crate::plan::QSA_PREFILL_RING_TILES.to_string()), ("ABLOCKS", x.attention_blocks_per_sm.to_string()),
+        ("EPS", format!("{:e}", eps as f32)), ("ISCALE", format!("{:e}", 1.0f32 / (x.index_head_dim as f32).sqrt())),
+        ("INV", inv.iter().map(|v| format!("{v:e}f")).collect::<Vec<_>>().join(", ")),
+    ])
+}
+
+/// The QSA prefill kernels' manifest entries, in [`QSA_PREFILL_KERNELS`] order, for the planned tokens.
+pub fn qsa_prefill_entries(x: &crate::plan::QsaPrefillPlan) -> Vec<KernelEntry> {
+    let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
+        entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
+    };
+    vec![
+        e(QSA_PREFILL_KERNELS[0], [x.prep_blocks, 1, 1], x.head_dim, 0, QSA_PREFILL_PREP_ARGS),
+        e(QSA_PREFILL_KERNELS[1], [x.blocks(x.tokens), 1, 1], x.select_threads, x.select_smem_bytes, QSA_PREFILL_SELECT_ARGS),
+        e(QSA_PREFILL_KERNELS[2], [x.blocks(x.tokens), x.kv_heads, 1], x.attention_threads, x.attention_smem_bytes, QSA_PREFILL_ATTENTION_ARGS),
+    ]
+}
+
 /// Kernel arguments of the input prefill kernels, in order.
 pub const EMBED_PREFILL_ARGS: &[&str] = &["table", "token_ids", "start", "history", "wide", "tokens"];
 pub const PLE_PREFILL_GATHER_ARGS: &[&str] = &["rows", "global_scale", "embedding", "tokens"];
@@ -6655,7 +7262,7 @@ __device__ __forceinline__ void mma_tf32(float (&c)[4], const float (&a)[4], flo
   asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "f"(a[0]), "f"(a[2]), "f"(a[1]), "f"(a[3]), "f"(b0), "f"(b1));
 }
-__device__ __forceinline__ void mma_bf16(float (&c)[4], const bf16* a, const bf16* b) {
+__device__ __forceinline__ void mma_raw_bf16(float (&c)[4], const bf16* a, const bf16* b) {
   unsigned x[4], w[2];
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3]) : "r"((unsigned)__cvta_generic_to_shared(a)));
@@ -6967,7 +7574,7 @@ gdn_prefill(const bf16* __restrict__ in, const bf16* __restrict__ conv_w, const 
           float acc[4] = {};
 #pragma unroll
           for (int b = 0; b < DK / 16; ++b)
-            mma_bf16(acc, &B.k[mt + tk][swizzle(tk, 16 * b + (lane >> 4) * 8)], &B.k[nt + (lane & 7)][swizzle(lane, 16 * b + (lane >> 3 & 1) * 8)]);
+            mma_raw_bf16(acc, &B.k[mt + tk][swizzle(tk, 16 * b + (lane >> 4) * 8)], &B.k[nt + (lane & 7)][swizzle(lane, 16 * b + (lane >> 3 & 1) * 8)]);
           s.g[mt + r][nt + c2] = acc[0]; s.g[mt + r][nt + c2 + 1] = acc[1];
           s.g[mt + r + 8][nt + c2] = acc[2]; s.g[mt + r + 8][nt + c2 + 1] = acc[3];
         }
