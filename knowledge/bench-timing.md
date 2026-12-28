@@ -31,6 +31,7 @@ failed).
 | error | rows it moves | size | status |
 |---|---|---|---|
 | Copies that setup wrote are still in L2 | short rotated rows | the old timer read low by 10.7% on `gemv_shared_gate_up`, 8.8% on `gemv_shared_down`, 9.5% and 8.5% on `gemv_router` (Qwen3-30B-A3B, Inkling), 10.1% on Qwen3-30B-A3B's `gemv_expert_down`, 2.6% on `gemv_ple_value_proj` (measured, stage 5) | fixed |
+| Three expert sets, which make 3 × L2, still leave weights in L2 | Flash Next's `moe layer` and `moe layer pdl` | read low by 12% and 15%: 145.0–148.0 µs over 3 sets against 167.0–167.3 over 16, and 136.3–142.6 against 162.1–165.6 a layer (measured, three runs before and two after on one day: probes:runs/2026-12-28-SHA-804-*; the cause: probes:SHA-804-moe-decode/README.md) | fixed in SHA-804: at least 16 sets when the model has the experts |
 | The first timed launches read the copies the warm-ups just read | `gdn_recurrence` | reads low by 7–8% (measured, stages 1 and 3). No real effect on other rows | fixed |
 | Launches are slower at the start of a row that follows an idle gap, cause unknown. On the one row checked it is not a lower SM clock: after 0.7 s idle the Llama `gemv_lm_head` reads 1.8% slow while the SMs count a clock 0.3% higher (measured: probes:SHA-1321-run-clock/README.md, 4 series each way) | rows of about 1 ms and longer, and the router top-k and route-table rows | reads high: 1.6–2.3% on `gemv_lm_head`, up to 4.6% on grouped prefill stages, 10–20% on the route table (measured, stages 1 and 5) | open |
 | Prefill GEMMs run slower for a few ms in every 20 ms | MXFP8 GEMMs. Not two decode rows: `gemv_qsa_in_proj` and `gemv_lm_head` | launches that meet the window read 15–19% high on average, and up to twice the usual time; 0 to 7% of a GEMM's time over all launches (measured, next section) | the row prints its spread; the source is open and nothing tested removes it at full clock |
@@ -170,7 +171,7 @@ place of an older isolated time; when comparing two builds, still time both in o
 | `moe_router_m5` | +1.3% (−3.1 to +8.1) | 45.5 (45.2–45.6) |
 | `gdn_recurrence` | −4.0% (−6.3 to −1.0) | 30.8 (30.6–31.0) |
 | `moe_router` | −6.5% (−10.8 to +4.5) | 20.4 (20.3–20.4) |
-| MoE layer | −2.7% (−5.6 to −1.3) | 146.1 (145.8–146.4) |
+| MoE layer | −2.7% (−5.6 to −1.3) | 146.1 (145.8–146.4); 167.0–167.3 over 16 sets since SHA-804 |
 
 **Llama 3.1 8B (BF16)**
 
@@ -248,7 +249,7 @@ are from 3 runs of stage 1 (measured: probes:SHA-1341-bench-warmup/table.txt).
 | `attn_decode`, `attn_prefill`, dense `gemm_*` | Each launch reads far more than L2 holds. Moved by −2.6% to +2.0% |
 | `qsa_sparse_attention` | One fixed input, −3.3% (−7.5 to −1.2) |
 | the router top-k and MoE route table | No rotation; the idle clock is their error |
-| `<kernel> pdl` rows | A whole untimed graph replay comes first. Moved by −2.4% to +0.7%, apart from one `gemv_hc_down_final` series that read 27% high |
+| `<kernel> pdl` rows | A whole untimed graph replay comes first. SHA-804 later moved Flash Next's `moe layer pdl`, for a different reason (first table). Moved by −2.4% to +0.7%, apart from one `gemv_hc_down_final` series that read 27% high |
 | the MoE layer at M > 1 against M = 1 (`moe_mixed_widths`) | Both sides reread one expert set, so its times are not DRAM times; the row compares them with each other |
 | `qsa_index_select` | Its own eviction, measured in SHA-1319 |
 
@@ -268,7 +269,8 @@ are from 3 runs of stage 1 (measured: probes:SHA-1341-bench-warmup/table.txt).
   45.9 µs (measured: probes:runs/2026-12-26-SHA-1341-final-r1-flash).
 - **These stand, because both sides used the same timer and the gap was larger than the error, or because the step
   time decided:** the one-row HC down (PR #90), F9 (PR #39), the MXFP8 f64 fallback (PR #31), the 12-bit HC down and
-  `lm_head` (SHA-916), the router's threshold top-k (SHA-942) and the SHA-995 prefetch, which used PDL rows.
+  `lm_head` (SHA-916), the router's threshold top-k (SHA-942) and the SHA-995 prefetch, which used PDL rows. SHA-804 later found those
+  `moe layer pdl` rows about 15% low, on both sides of each comparison; SHA-942 and SHA-995 were decided by the step time.
 - **`gdn_recurrence` still meets its 35 µs bar** at 30.8 µs. The 1–2% differences between its PR #38 to #55 versions
   are smaller than the error and rank nothing; those changes were made for correctness.
 - **The width targets of SHA-979 keep their verdicts, except near the line.** The M = 1 and M = 5 kernels of a row
