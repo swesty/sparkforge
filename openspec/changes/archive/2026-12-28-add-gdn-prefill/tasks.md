@@ -34,7 +34,7 @@ Nothing here needs the lane stopped.
 - [x] 3.4 Time it. Verify: `cargo run --release --features cuda -- verify configs/qwen3.8-flash-next-nvfp4.json --bench
   --prefill-tokens 16384` passes in three runs of one clean commit, saved with `save-run.sh` with matching source hashes. If
   a layer takes more than 3.6 ms, find out which addition costs it before the PR. (All `gdn_prefill` rows pass in the three
-  runs. Two of them exit 1 on `qsa_prefill_prep`, a check that also fails on unchanged `main` for some seeds.)
+  runs. Two of them exit 1 on `qsa_prefill_prep`, a check that also fails on unchanged `main` for some seeds. After the review: 3.49 to 3.58 ms on `6c99537`, with barriers that PTX defines for two groups of warps.)
 
 ## 4. Records
 

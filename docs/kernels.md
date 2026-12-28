@@ -40,7 +40,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | MXFP8 GEMM (`mma.sync m16n8k32` with hardware block scales, TMA loads) and `quant_mx8_rows`, Flash Next's six dense MXFP8 linears | at 16,384 tokens 163–179 TFLOP/s (65–72% of the 249 peak), `shared_down` 112 (45%, DRAM caps it at 59%); at 4,096 153–172 (61–69%) and 116 (47%) | FlashInfer 0.7.7 at 4,096: b12x 158 on the GDN input projection, cuDNN 127–176 on the rest | SHA-776 | a Flash Next `prefill_chunk` to call it; the MoE layer's shared expert still runs on its BF16 copy; cuDNN is 4–13% faster on three shapes at 4,096 |
 | HyperConnection mixer at prefill (combine and norm factor, down, up), Flash Next | 16,384 tokens: 8.4–8.9 ms a mixer, 0.80–0.85 s over 96 | memory floor 5.80 ms a mixer, 0.56 s; vLLM 0.73–1.0 s | SHA-1360 | a one-pass down would save about 0.15 s but moves a BF16 rounding |
 | QSA at prefill (K/V and index prep, top-512 selection, gated attention), Flash Next | 16,384 tokens: 15.6 ms a layer, 0.187 s over 12 (prep 0.496, selection 2.15, attention 13.1) | attention's matrix work 5.5 ms a layer; vLLM's attention alone about 62 ms, 29.4 with the lab's fixes | SHA-757 | dependent instructions in the attention (`knowledge/playbooks/qsa-attention.md`, "Open questions") |
-| GDN at prefill (`gdn_prefill`: convolution, norms, gates, recurrence and gated norm), Flash Next | 16,384 tokens: 3.36–3.43 ms a layer, 121–124 ms over 36 | memory floor 2.85 ms a layer, 103 ms; vLLM's GDN core 308 ms over 36 | SHA-778 | a Flash Next `prefill_chunk` to call it |
+| GDN at prefill (`gdn_prefill`: convolution, norms, gates, recurrence and gated norm), Flash Next | 16,384 tokens: 3.49–3.58 ms a layer, 126–129 ms over 36 | memory floor 2.85 ms a layer, 103 ms; vLLM's GDN core 308 ms over 36 | SHA-778 | a Flash Next `prefill_chunk` to call it |
 
 ### Loader, reference and harness
 
@@ -322,7 +322,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   Three extremes that `gdn_recurrence` handles are not supported: a state above about 2^120 over the largest scaled key or query
   value, updates that shrink a head's state more than 32 times within 16 tokens, and a query so nearly orthogonal to a head's
   state that every output cancels to less than about 2^-11 of its terms. `gdn_prefill::GdnPrefill` checks every
-  buffer before launching. 16,384 tokens: 3.36 to 3.43 ms a layer, 121 to 124 ms over 36 (`knowledge/playbooks/gdn-recurrence.md`).
+  buffer before launching. 16,384 tokens: 3.49 to 3.58 ms a layer, 126 to 129 ms over 36 (`knowledge/playbooks/gdn-recurrence.md`).
   Not yet called by a Flash Next prefill.
 
 Not built yet: W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
