@@ -116,7 +116,7 @@ pub use device::HcPrefill;
 #[cfg(feature = "cuda")]
 mod device {
     use super::*;
-    use crate::codegen::{Generated, KernelEntry, HC_PREFILL_KERNELS, HC_PREFILL_UNPACK_KERNEL};
+    use crate::codegen::{hc_prefill_launches, Generated, KernelEntry, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL};
     use crate::plan::{Plan, HC_PREFILL_UP_COLUMNS};
     use crate::runtime::Engine;
     use anyhow::Context;
@@ -129,8 +129,8 @@ mod device {
     pub struct HcPrefill<'a> {
         pub(crate) plan: &'a HcPrefillPlan,
         engine: &'a Engine,
-        kernels: [Kernel<'a>; HC_PREFILL_KERNELS.len()],
-        unpack: Option<Kernel<'a>>,
+        /// The plan's: the exact combine and down, or the one pass, then the up and any unpack.
+        kernels: Vec<Kernel<'a>>,
     }
 
     impl<'a> HcPrefill<'a> {
@@ -142,8 +142,12 @@ mod device {
                 let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;
                 anyhow::Ok((entry, e.func(name).with_context(|| format!("{name} is not loaded"))?))
             };
-            let found = HC_PREFILL_KERNELS.iter().map(|name| find(name)).collect::<Result<Vec<_>>>()?;
-            Ok(Self { plan, engine: e, kernels: found.try_into().ok().expect("one per name"), unpack: plan.unpack.then(|| find(HC_PREFILL_UNPACK_KERNEL)).transpose()? })
+            let kernels = hc_prefill_launches(plan).into_iter().chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).map(find).collect::<Result<_>>()?;
+            Ok(Self { plan, engine: e, kernels })
+        }
+
+        fn kernel(&self, name: &str) -> Result<Kernel<'a>> {
+            self.kernels.iter().find(|(k, _)| k.entry == name).copied().with_context(|| format!("the plan has no {name}"))
         }
 
         /// One mixer over a chunk's first `tokens` tokens.
@@ -156,8 +160,12 @@ mod device {
             check_mixer(self.plan, w, x, tokens)?;
             unsafe {
                 self.unpack(w)?;
-                self.combine(x, tokens)?;
-                self.down(w, x, tokens)?;
+                if self.plan.one_pass {
+                    self.combine_down(w, x, tokens)?;
+                } else {
+                    self.combine(x, tokens)?;
+                    self.down(w, x, tokens)?;
+                }
                 self.up(w, x, tokens)
             }
         }
@@ -171,7 +179,7 @@ mod device {
         /// Rebuilds the down weights if they are packed.
         pub(crate) unsafe fn unpack(&self, w: &MixerWeights) -> Result<()> {
             let DownWeights::Packed { down, inject, weights } = &w.down else { return Ok(()) };
-            let (k, f) = self.unpack.context("the plan has no kernel that unpacks 12-bit down weights")?;
+            let (k, f) = self.kernel(HC_PREFILL_UNPACK_KERNEL)?;
             let (rows, i) = match inject {
                 Some(i) => (k.grid[0], [i.rows.ptr, i.table.ptr, i.escapes.ptr]),
                 None => (self.plan.lowrank, [0; 3]),
@@ -184,7 +192,7 @@ mod device {
         }
 
         pub(crate) unsafe fn combine(&self, x: &MixerChunk, tokens: u32) -> Result<()> {
-            let (k, f) = self.kernels[0];
+            let (k, f) = self.kernel(HC_PREFILL_KERNELS[0])?;
             let (block, injection) = x.pending.map_or((0, 0), |p| (p.block.ptr, p.injection.ptr));
             let count = tokens as i32;
             unsafe {
@@ -194,15 +202,34 @@ mod device {
             Ok(())
         }
 
-        pub(crate) unsafe fn down(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
-            let (k, f) = self.kernels[1];
-            let (down, inject) = match &w.down {
+        /// The BF16 down and injection rows, the latter null in the final mixer.
+        fn down_rows(&self, w: &MixerWeights) -> (u64, u64) {
+            match &w.down {
                 DownWeights::Bf16 { down, inject } => (down.ptr, inject.map_or(0, |i| i.ptr)),
                 DownWeights::Packed { inject, weights, .. } => {
                     let rows = u64::from(self.plan.lowrank) * u64::from(self.plan.streams * self.plan.hidden) * 2;
                     (weights.ptr, if inject.is_some() { weights.ptr + rows } else { 0 })
                 }
+            }
+        }
+
+        pub(crate) unsafe fn combine_down(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
+            let (k, f) = self.kernel(HC_PREFILL_ONE_PASS_KERNEL)?;
+            let (down, inject) = self.down_rows(w);
+            let (block, pending) = x.pending.map_or((0, 0), |p| (p.block.ptr, p.injection.ptr));
+            let injection = x.injection_out.map_or(0, |i| i.ptr);
+            let grid = [tokens.div_ceil(self.plan.down.tokens) * self.plan.streams, 1, 1];
+            let count = tokens as i32;
+            unsafe {
+                self.engine.stream().launch_builder(f).arg(&x.state.ptr).arg(&block).arg(&pending).arg(&w.norm.ptr).arg(&down).arg(&inject)
+                    .arg(&x.state_out.ptr).arg(&x.factors.ptr).arg(&x.partials.ptr).arg(&x.activated.ptr).arg(&injection).arg(&count).launch(Self::config(k, grid))?
             };
+            Ok(())
+        }
+
+        pub(crate) unsafe fn down(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
+            let (k, f) = self.kernel(HC_PREFILL_KERNELS[1])?;
+            let (down, inject) = self.down_rows(w);
             let injection = x.injection_out.map_or(0, |i| i.ptr);
             let grid = [tokens.div_ceil(self.plan.down.tokens) * self.plan.streams, 1, 1];
             let count = tokens as i32;
@@ -214,7 +241,7 @@ mod device {
         }
 
         pub(crate) unsafe fn up(&self, w: &MixerWeights, x: &MixerChunk, tokens: u32) -> Result<()> {
-            let (k, f) = self.kernels[2];
+            let (k, f) = self.kernel(HC_PREFILL_KERNELS[2])?;
             let grid = [self.plan.hidden / HC_PREFILL_UP_COLUMNS, tokens.div_ceil(self.plan.up.tokens), 1];
             let count = tokens as i32;
             unsafe {

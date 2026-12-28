@@ -1,7 +1,7 @@
 //! The HyperConnection mixers at prefill (OpenSpec change `add-hc-prefill`), host side: the plan, the
 //! generated kernels and the checks before a launch.
 use serde_json::{json, Value};
-use sparkforge::codegen::{self, HC_PREFILL_KERNELS, HC_PREFILL_UNPACK_KERNEL};
+use sparkforge::codegen::{self, HC_PREFILL_KERNELS, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL};
 use sparkforge::config::ModelSpec;
 use sparkforge::engine::{binding::Buffer, prefill::ChunkPlan, program::{DecodeProgram, Stage}};
 use sparkforge::hc_prefill::{check_mixer, DownWeights, MixerChunk, MixerWeights, PackedRows, Pending};
@@ -42,12 +42,20 @@ fn flash_nexts_mixers_are_planned_from_its_shapes() {
 
 #[test]
 fn the_kernels_are_generated_with_the_plans_launches() {
-    for (storage, names) in [(Bf16Storage::Checkpoint, HC_PREFILL_KERNELS.to_vec()), (Bf16Storage::Bf12, [HC_PREFILL_KERNELS.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat())] {
+    let one_pass = [HC_PREFILL_ONE_PASS_KERNEL, "hc_prefill_up"];
+    for (storage, one, names) in [
+        (Bf16Storage::Checkpoint, false, HC_PREFILL_KERNELS.to_vec()), (Bf16Storage::Bf12, false, [HC_PREFILL_KERNELS.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat()),
+        (Bf16Storage::Checkpoint, true, one_pass.to_vec()), (Bf16Storage::Bf12, true, [one_pass.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat()),
+    ] {
         let p = plan_on(&raw(), &GB10, storage);
+        let p = if one { p.with_hc_one_pass().unwrap() } else { p };
         let g = codegen::generate(&p);
         let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
         let made: Vec<&str> = g.kernels.iter().map(|k| k.entry.as_str()).filter(|k| k.starts_with("hc_prefill")).collect();
         assert_eq!(made, names);
+        for name in HC_PREFILL_KERNELS.into_iter().chain([HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL]).filter(|n| !names.contains(n)) {
+            assert!(codegen::kernel_body(src, name).is_none(), "{name} is not launched, so it has no source");
+        }
         for name in names {
             let k = g.kernels.iter().find(|k| k.entry == name).unwrap();
             assert_eq!(k.status, "generated", "{name}");
@@ -59,9 +67,44 @@ fn the_kernels_are_generated_with_the_plans_launches() {
             assert_eq!(args, k.args, "{name}");
         }
         let grid = |name: &str| g.kernels.iter().find(|k| k.entry == name).unwrap().grid;
-        assert_eq!((grid("hc_prefill_down"), grid("hc_prefill_up")), ([512, 1, 1], [80, 128, 1]));
+        assert_eq!((grid(if one { HC_PREFILL_ONE_PASS_KERNEL } else { "hc_prefill_down" }), grid("hc_prefill_up")), ([512, 1, 1], [80, 128, 1]));
         assert!(src.contains("__device__ unsigned arrived[128];"), "one arrival counter per token tile");
     }
+}
+
+#[test]
+fn the_one_pass_is_an_option_and_off_by_default() {
+    let p = plan_on(&raw(), &GB10, Bf16Storage::Auto);
+    let (shipped, before) = (p.hc_prefill.clone().unwrap(), serde_json::to_value(&p).unwrap());
+    assert!(!shipped.one_pass && before["hc_prefill"].get("one_pass").is_none());
+    let p = p.with_hc_one_pass().unwrap();
+    let x = p.hc_prefill.clone().unwrap();
+    // A factor for each of 128 tokens and 4 sums of squares, one per 8 elements of a 32-element step.
+    assert_eq!(x.down.smem_bytes, shipped.down.smem_bytes + 128 * 5 * 4);
+    assert!(x.down.smem_bytes <= GB10.smem_per_block_optin);
+    // Nothing else in the plan moves, and the option taken twice is the option.
+    let mut after = serde_json::to_value(&p).unwrap();
+    assert_eq!(after["hc_prefill"].as_object_mut().unwrap().remove("one_pass"), Some(json!(true)));
+    after["hc_prefill"]["down"]["smem_bytes"] = before["hc_prefill"]["down"]["smem_bytes"].clone();
+    assert_eq!(after, before);
+    assert_eq!(p.with_hc_one_pass().unwrap().hc_prefill.unwrap().down.smem_bytes, x.down.smem_bytes);
+}
+
+#[test]
+fn the_one_pass_is_refused_where_it_cannot_run() {
+    let refused = |p: Plan| p.with_hc_one_pass().unwrap_err().to_string();
+    let mut two = raw();
+    two["text_config"]["hc_count"] = json!(2);
+    assert!(refused(plan_on(&two, &GB10, Bf16Storage::Checkpoint)).contains("this model has 2"));
+    let dense = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
+    let dense = plan::build(&dense, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
+    assert_eq!(refused(dense), "the one-pass mixer needs a mixer prefill plan: this model has no HyperConnection mixers");
+    // Room for the exact kernels but not for the factors and squares after the stages.
+    let mut small = GB10;
+    small.smem_per_block_optin = mixer(Bf16Storage::Checkpoint).down.smem_bytes;
+    let p = plan_on(&raw(), &small, Bf16Storage::Checkpoint);
+    assert!(p.hc_prefill.is_some());
+    assert_eq!(refused(p), "hc_prefill_combine_down needs 90128 B of shared memory, a block has 87568 B");
 }
 
 #[test]
