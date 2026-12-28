@@ -221,7 +221,8 @@ Looked up 2026-12-18 for smaller storage of BF16 decode weights (SHA-916), read 
   **Answered for the HyperConnection down linears, 2026-12-21: yes.** `HC_DOWN_BF12` (sparkforge `8ebe170`) is
   bitwise equal to the BF16 down kernel and took the 4K step from 32.00–32.13 to 31.44–31.67 ms, every one of six
   randomized pairs faster (mean 0.499 ms, p = 1/64) (measured: probes:SHA-916-decode-byte-budget/bf12-hcdown/README.md;
-  details in [hyperconnection.md](hyperconnection.md), "Tried"). Still open for the up linear, routers and PLE.
+  details in [hyperconnection.md](hyperconnection.md), "Tried"). The up linear is slower in 12 bits in the two
+  forms tried (SHA-1426, same page). Still open for the routers and PLE.
 
 - **Does the probe's best shape carry over to a GEMV?** **Answered 2026-12-28 for the nearest shape that holds whole rows, not for the
   exact one: alone yes, in the step no** (SHA-974, "Tried"). At K = 2,560 a row is five 16-byte loads for each of 32 lanes, so
