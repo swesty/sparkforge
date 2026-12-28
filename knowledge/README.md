@@ -153,6 +153,13 @@ which measurements it rests on.
   separate question. Per-kernel and window times from a trace explain a step result but do not decide it, because
   under overlap a kernel's gain can stay hidden or be credited to a neighbour.
 
+  **Two kernels with identical output bits can be compared inside one run.** Capture the decode graph once per kernel over
+  the same memory, replay the graphs in a random order within each block of tokens, and time each replay with CUDA events.
+  Capture each kernel twice, so the same kernel against itself shows the noise. On SHA-974 one four-minute run gave the
+  step difference to about ±0.018 ms (95%), where separate runs scatter by about 0.085 ms (one standard deviation)
+  (measured: probes:SHA-974-gdn-in-proj-shape/README.md, `step/interleave.patch`, `step/judge.py`). It cannot see an effect
+  that needs many steps in a row of one kernel, and it does not apply when the outputs differ.
+
 - **Comparing two builds of one prefill kernel** (SHA-1353). The pairs above compare whole runs. For a single MXFP8 prefill
   GEMM use `compare.py` in probes:SHA-1353-prefill-bench-noise, and don't compare two `verify --bench` readings:
   - time both builds' kernels in one process on the same buffers, each launch after an L2 eviction, with coin flips for
