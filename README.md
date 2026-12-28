@@ -41,9 +41,9 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   token at a time. Every stage of a 16K prompt now has its own kernel on `main`, each timed alone: the MoE layers 1,099 ms
   over 48 layers (their routed experts 855 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
   token), the HyperConnection mixers 0.80–0.85 s, QSA attention 187 ms, Gated DeltaNet 126–129 ms, the embedding and PLE
-  stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s.
-- **Next for prefill** (SHA-1361): the chunk runner is on `main` (PR #203), but it still runs QSA and Gated DeltaNet with
-  their decode kernels, and `generate` does not call it. The 16K time to first token can be measured once both are done.
+  stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s, except the shared expert's down projection at 112.
+- **Next for prefill** (SHA-1361): a runner on `main` chains these kernels over a whole prompt chunk (PRs #203, #208), but
+  `generate` does not call it yet. The 16K time to first token can be measured once it does.
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
   (SHA-916), GEMVs for 2 to 8 rows at once (SHA-979) and the prompt kernels above. **In progress:** the chunk runner in
   `generate` (SHA-1361) and MTP speculative decoding (SHA-775).

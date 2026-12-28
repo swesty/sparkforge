@@ -65,9 +65,8 @@ cold figure is still to be measured. Every other vLLM value in this table is a f
 
 sparkforge's numbers were measured before the 12-bit storage. They are high because the Flash Next runtime feeds each
 prompt token through the decode graph one at a time. The kernels that take a whole prompt chunk are on `main` (section 5),
-and so is a runner that chains them (PR #203), but the runner still uses the decode kernels for QSA and Gated DeltaNet,
-and `generate` does not call it (SHA-1361). The bar for the project is a 16K cold prefill under 1.5 s against vLLM's
-4.70 s; the compute floor is about 0.74 s (SHA-914).
+and so is a runner that chains them (PRs #203, #208), but `generate` does not call the runner yet (SHA-1361). The bar for
+the project is a 16K cold prefill under 1.5 s against vLLM's 4.70 s; the compute floor is about 0.74 s (SHA-914).
 
 ### Other engines (self-reported, not reproduced here)
 
@@ -295,7 +294,7 @@ against a planner ceiling of 25.3; NVFP4 39.4 tok/s against 43.5.
 
 ## 5. What is merged and what is not
 
-As of `4751c9e` (2026-12-28), `main` has the Flash Next decode runtime, a kernel for every stage of a 16K prompt, and a runner
+As of `6a6e832` (2026-12-28), `main` has the Flash Next decode runtime, a kernel for every stage of a 16K prompt, and a runner
 that chains them. The largest piece missing is `generate` calling that runner. The times at 16K are kernels timed alone in
 `verify --bench` and added up over the layers that use them; none of them is a measured prompt.
 
@@ -307,7 +306,7 @@ that chains them. The largest piece missing is `generate` calling that runner. T
 | HyperConnection down, one row per CTA | SHA-941 | merged; no gain in the step | PR #90 (`1338fe6`) |
 | `moe_mixed_down` prefetch under PDL; faster `moe_router` top-k | SHA-995, SHA-942 | merged | PRs #126, #147 |
 | Lossless 12-bit storage, on by default (step below the 32 ms target) | SHA-916 | merged | PRs #151, #153, #157 |
-| Decode GEMVs for 2 to 8 rows, for speculative decoding | SHA-979 | merged; not used by the engine yet | PR #160 |
+| Decode GEMVs for 2 to 8 rows, for speculative decoding | SHA-979, SHA-1336 | merged; not used by the engine yet | PRs #160, #205 |
 | MTP speculative decoding | SHA-775 | in progress | |
 | MoE gate/up and down, MXFP8 waves, `gemv_gdn_in_proj` | SHA-804, SHA-943, SHA-974 | open | |
 | Prompt: MoE layer, 1,099 ms at 16K (routed experts 855) | SHA-759, SHA-777, SHA-1323 | merged | PRs #155, #163, #170 |
@@ -316,7 +315,7 @@ that chains them. The largest piece missing is `generate` calling that runner. T
 | Prompt: embedding and PLE, about 22 ms at 16K | SHA-1364 | merged | PR #191 |
 | Prompt: QSA sparse attention, 187 ms at 16K | SHA-757 | merged | PR #200 (`14d9722`) |
 | Prompt: Gated DeltaNet, 126–129 ms at 16K | SHA-778 | merged | PR #204 (`ddcbba7`) |
-| Prompt: chunk runner | SHA-1361 | runner merged, checked on a small random model; QSA and Gated DeltaNet still on decode kernels; not in `generate` | PR #203 (`4751c9e`) |
+| Prompt: chunk runner | SHA-1361 | runner merged, checked on a small random model; not in `generate` | PRs #203 (`4751c9e`), #208 (`6a6e832`) |
 | Correctness gate and logprob harness against the fleet stack | SHA-773 | `sparkforge gate` merged; ticket still open | PR #133 |
 
 SHA-774's open items against its own done-when: the 28 tok/s gate at 128K (met at 4K and 32K since SHA-915, not re-measured at 128K) and
