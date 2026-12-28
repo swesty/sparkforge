@@ -5,7 +5,8 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
-Last checked: 2026-12-27 (a BF16 tensor-core MXFP8 GEMV measured against sparkforge `04ed560` in SHA-1313, published
+Last checked: 2026-12-28 (the HC down width kernels split in two, SHA-1336, on its branch over sparkforge `ddcbba7`; no new search
+of published work; before that 2026-12-27: a BF16 tensor-core MXFP8 GEMV measured against sparkforge `04ed560` in SHA-1313, published
 work looked up for 2026-12-18 to 2026-12-27; the 12-bit HC down width kernel re-timed after its merge, sparkforge
 `2bb62e4`; runs on spark-5 that day; before that 2026-12-25: the SHA-1322 branch at `1771199`, runs on spark-5 that day; before that
 2026-12-24: sparkforge SHA-979 branch at `850c42e` with main `0aec3f1` merged in, runs on spark-5 that day; before that 2026-12-21 at `66d0bb4`, and 2026-12-18 at
@@ -43,7 +44,8 @@ gather also need M > 1 work, owned by SHA-775, not here.
   up output, M tokens each. Under the default `--bf16-storage auto` (SHA-916) Flash Next's two HC down linears are
   stored in 12 bits, and their width variants read that form (SHA-1322): the 12-bit fill of the one `HC_DOWN_ROWS`
   template decodes each weight once per launch, before the PDL wait, then runs the BF16 width kernel's per-token
-  body. `--bf16-storage checkpoint` generates the BF16 fill, whose source did not change.
+  body. `--bf16-storage checkpoint` generates the BF16 fill. Since SHA-1336 both run behind `hc_down_pre_m<M>`, which
+  combines and normalizes each token once for all rows; an engine must launch it before either width down.
 - **MoE**: `moe_router_m<M>` writes ids, weights and the ascending distinct-expert list; `moe_mixed_gate_up_m<M>` and
   `moe_mixed_down_m<M>` run on a fixed grid sized for U_max = min(M × 10, 512) groups, idle groups exiting.
 - **Every row of every width is bitwise the M = 1 kernel's row** on spark-5, for distinct rows and for all rows equal
@@ -156,7 +158,7 @@ kernel rows pass under checkpoint storage; under `auto` 121 pass and the 14 HC d
   in all four (by 2.0–5.6 points for `gdn_in_proj`, 0.0–7.8 for `qsa_in_proj`), followed up in SHA-1317.
 - **Run-to-run spread is several points.** `qsa_o_proj` at M = 8 read 60.8% in one run and 68.6% in the other with
   the same kernel; single-run differences under about 8 points between variants are not evidence.
-- **The HC down width kernel grows about 7.7 µs per token**: `gemv_hc_down_inject` 29.9 µs at M = 1 (222 GB/s), 34.0
+- **Until SHA-1336 split it, the HC down width kernel grew about 7.7 µs per token** (now 1.3–1.6, see the 2026-12-28 run below): `gemv_hc_down_inject` 29.9 µs at M = 1 (222 GB/s), 34.0
   at M = 2, 55.9 at M = 5 and 80.1 at M = 8 (measured, checkpoint run), still 3.0× less than eight M = 1 launches. Cause (code, with the size
   an unverified estimate): each of its 324 CTAs walks the M tokens in order (`#pragma unroll 1` in `HC_DOWN_ROWS`) and,
   for every token, re-reads that token's whole 4 × 2,560 state (20 KB) and recomputes the same combine and grouped
@@ -218,6 +220,27 @@ kernel rows pass under checkpoint storage; under `auto` 121 pass and the 14 HC d
   - **Verify-step estimates under `auto`** (11 classes, first run): 48.76 ms at width 5 and 70.85 ms at width 8,
     printed as 1.65×, 2.93× and 3.22× less than two, five and eight single-token steps; the width-2 and width-7 ratios
     read 1.65–1.70× and 3.09–3.18× over the four runs. These replace the derived 2.95× / 3.19× above.
+- **The HC down width kernels split in two (2026-12-28, spark-5, CUDA 13.0.88, driver 580.178.04, SHA-1336 branch over
+  `ddcbba7`, `verify --bench --verify-rows 2,3,4,5,6,7,8`, no lane stop).** Main and the branch in turn, one run each per
+  storage, all `gpu_shared: no`, exit 0 (probes:runs/2026-12-28-SHA-1336-bench-base-auto, `-bench-split-auto`,
+  `-bench-base-checkpoint`, `-bench-split-checkpoint`). `gemv_hc_down_inject_m<M>` in µs; the split's time covers both launches,
+  back to back and plain:
+
+  | storage, kernel | M = 2 | M = 3 | M = 4 | M = 5 | M = 6 | M = 7 | M = 8 | slope, µs per token |
+  |---|---|---|---|---|---|---|---|---|
+  | 12-bit, one kernel (main) | 28.9 | 35.0 | 44.0 | 52.6 | 62.6 | 68.5 | 77.0 | 8.0 |
+  | 12-bit, split | 27.4 | 28.6 | 29.6 | 31.5 | 33.7 | 35.2 | 36.7 | 1.6 |
+  | BF16, one kernel (main) | 35.5 | 39.3 | 48.6 | 55.7 | 64.5 | 71.8 | 80.2 | 7.4 |
+  | BF16, split | 32.9 | 34.0 | 34.9 | 35.7 | 36.5 | 38.7 | 40.7 | 1.3 |
+
+  - `gemv_hc_down_final_m<M>` is within 1.6 µs of the inject row of the same run at every width except main's 12-bit
+    M = 6 (60.4 against 62.6).
+  - `hc_down_pre_m<M>` alone reads 4.0–4.1 µs at every width. The prototype's bench read 1.3 µs for the same work; the
+    difference is not explained (unverified guess: the fixed cost of timing one short launch).
+  - The verify-step estimate moves from 47.18 to 45.35 ms at width 5 and from 70.26 to 66.84 ms at width 8 (12-bit), and
+    from 48.89 to 47.08 and 72.44 to 67.61 ms (BF16). It sums every widened kernel, so it also carries the other kernels'
+    run-to-run change: at width 4 in BF16 it rose by 0.32 ms although both HC downs got faster. The HC down rows alone give
+    2.0 ms at width 5 and 3.9 ms at width 8 (12-bit). No verify step has been measured with the split.
 - **The width MoE layer against an f64 reference** (added in review): every row of every routing, the new
   `identical` routing included, sits within 3.7e-3 at widths 2–8 (tolerance 1/64).
 

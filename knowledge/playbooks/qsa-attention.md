@@ -20,7 +20,7 @@ compressed 4-token group, keep the best 512), `qsa_qk_norm_rope_kv_append` (q/k 
 projections (`gemv_qsa_in_proj`, `gemv_qsa_o_proj`) are GEMVs and live in [gemv-m1.md](gemv-m1.md). The dense decode
 attention of the Llama and Qwen3-30B-A3B paths (`attn_decode_split` + `attn_decode_combine`) has a short section at
 the end. The three `qsa_prefill_*` kernels run the same layer over a prompt chunk. They have their own section, "Prefill"; every
-other section is about decode. Nothing calls them yet: prompts still run token by token through the decode graph (SHA-1361).
+other section is about decode. The chunk runner calls them, but `generate` does not use it yet: prompts still run token by token through the decode graph (SHA-1361).
 
 Shapes (code: the config and `src/plan.rs`): 24 query heads, 2 KV heads (GQA group 12), head_dim 256, partial RoPE on
 64 dimensions. Indexer: 4 query heads of 128 against 1 key head, groups of 4 positions, budget 2,048 positions, so the
