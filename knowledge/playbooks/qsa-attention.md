@@ -21,7 +21,7 @@ compressed 4-token group, keep the best 512), `qsa_qk_norm_rope_kv_append` (q/k 
 projections (`gemv_qsa_in_proj`, `gemv_qsa_o_proj`) are GEMVs and live in [gemv-m1.md](gemv-m1.md). The dense decode
 attention of the Llama and Qwen3-30B-A3B paths (`attn_decode_split` + `attn_decode_combine`) has a short section at
 the end. The three `qsa_prefill_*` kernels run the same layer over a prompt chunk. They have their own section, "Prefill"; every
-other section is about decode. The chunk runner calls them, but `generate` does not use it yet: prompts still run token by token through the decode graph (SHA-1361).
+other section is about decode. The chunk runner calls them for every `generate` prompt (SHA-1361).
 
 Shapes (code: the config and `src/plan.rs`): 24 query heads, 2 KV heads (GQA group 12), head_dim 256, partial RoPE on
 64 dimensions. Indexer: 4 query heads of 128 against 1 key head, groups of 4 positions, budget 2,048 positions, so the
@@ -93,7 +93,7 @@ are met (measured, below).
 ### Decode by context
 
 Full checkpoint, `generate`, greedy, 256 tokens, the same pre-tokenized prompts for both engines (one repeated passage;
-a speed test, not a quality test). Prefill is token by token, so every prompt token replays the decode graph.
+a speed test, not a quality test). Prefill was token by token, so every prompt token replayed the decode graph (now `--token-by-token`).
 
 | context (tokens) | sparkforge before SHA-915 (`d73117e`) | sparkforge with PR #82's kernel (`14be126`) | vLLM + b12x, MTP off, same host |
 |---|---|---|---|
@@ -307,8 +307,8 @@ SM107-only (#9589, row below); still no sm_121 QSA decode kernel.
   130.9–152.6 µs at 262K × 12 layers is 1.6–1.8 ms per step, against 0.22 ms at 4K, so decode would fall to about
   27.5–27.7 tok/s at 262K, around vLLM's MTP-off 27.42 at 128K. Decision experiment: `run-sweep.sh` at 131,072 and
   262,144 with a node trace at each, reading `qsa_index_select`'s per-launch time against position. It stops the
-  spark-5 lane (ask the user first), and token-by-token prefill took 1,129 s at 32K, so a 262K point takes hours until
-  `generate` runs prompts in chunks (SHA-1361).
+  spark-5 lane (ask the user first), and token-by-token prefill took 1,129 s at 32K, so a 262K point took hours. `generate`
+  now runs prompts in chunks (SHA-1361), not yet timed on the checkpoint.
 - **Can the prefill attention get closer to its 5.5 ms of matrix work?** Waits between warps are at most 1.6 ms of the 12.9
   (measured, prototype). Decision experiment: rebuild `attn.cu` with the MMA accumulators of two tiles interleaved, so that no
   matrix product waits for the previous one, and time it on the recorded selections.

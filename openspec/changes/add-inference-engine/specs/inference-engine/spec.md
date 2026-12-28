@@ -38,7 +38,8 @@ serialization rule.
 Each step shape (decode, speculative step of drafts plus verify plus accept, prefill chunk) SHALL
 execute as one captured CUDA Graph. Per-step values such as position, sequence length and token
 ids MUST be updated without re-instantiating the graph, and a steady-state step MUST NOT launch
-kernels individually. Each prefill chunk length is its own step shape, captured at that length.
+kernels individually. Each prefill chunk is its own step shape, captured
+once at its real token count and start position.
 
 #### Scenario: Decode step launch count
 - **WHEN** the engine decodes 256 tokens after warm-up

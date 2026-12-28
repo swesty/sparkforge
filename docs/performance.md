@@ -10,8 +10,9 @@ to each table. Nothing here was re-measured when this page was written.
 
 **Conclusion.** On Qwen3.8 Flash Next at batch 1 and a 4K context, sparkforge decodes 11–12% faster than vLLM without
 speculation (31.5–31.8 tok/s against 28.33), and 26–27% slower than vLLM's production recipe, which uses speculative
-decoding (43.0). Its time to first token is still two orders of magnitude behind: every stage of a prompt now has its
-own kernel on `main`, but `generate` does not use them yet (SHA-1361).
+decoding (43.0). Its last measured time to first token is two orders of magnitude behind, from when `generate` fed a
+prompt through the decode graph token by token. It now runs prompts in chunks with prompt kernels, not yet timed on
+the checkpoint (SHA-1361).
 
 The comparison is on one DGX Spark (spark-5, GB10, driver 580.178.04, CUDA 13.0), the model
 `Qwen3.8-Flash-Next-NVFP4`, greedy decoding, 256 output tokens, and the same pre-tokenized prompts for
@@ -63,10 +64,9 @@ not comparable with the zero-hit rows above: 37.1 s with MTP off and 39.2 s with
 cold figure is still to be measured. Every other vLLM value in this table is a first run that reported 0 prefix-cache hits
 (0 / 4,096, 0 / 16,384 and 0 / 32,768 prompt tokens, with MTP off and on; `summary.md` in each probes run directory).
 
-sparkforge's numbers were measured before the 12-bit storage. They are high because the Flash Next runtime feeds each
-prompt token through the decode graph one at a time. The kernels that take a whole prompt chunk are on `main` (section 5),
-and so is a runner that chains them (PRs #203, #208), but `generate` does not call the runner yet (SHA-1361). The bar for
-the project is a 16K cold prefill under 1.5 s against vLLM's 4.70 s; the compute floor is about 0.74 s (SHA-914).
+sparkforge's numbers were measured before the 12-bit storage. They are high because `generate` then fed each prompt token
+through the decode graph one at a time, which is now `--token-by-token`. By default it runs a prompt in chunks of up to
+16,384 tokens with the kernels in section 5. That is not timed on the checkpoint yet (SHA-1361). The bar for the project is a 16K cold prefill under 1.5 s against vLLM's 4.70 s; the compute floor is about 0.74 s (SHA-914).
 
 ### Other engines (self-reported, not reproduced here)
 
@@ -316,7 +316,7 @@ that chains them. The largest piece missing is `generate` calling that runner. T
 | Prompt: embedding and PLE, about 22 ms at 16K | SHA-1364 | merged | PR #191 |
 | Prompt: QSA sparse attention, 187 ms at 16K | SHA-757 | merged | PR #200 (`14d9722`) |
 | Prompt: Gated DeltaNet, 126–129 ms at 16K | SHA-778 | merged | PR #204 (`ddcbba7`) |
-| Prompt: chunk runner | SHA-1361 | runner merged, checked on a small random model; not in `generate` | PRs #203 (`4751c9e`), #208 (`6a6e832`) |
+| Prompt: chunk runner | SHA-1361 | runs in `generate`, checked on small random models; not yet run on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`) |
 | Correctness gate and logprob harness against the fleet stack | SHA-773 | `sparkforge gate` merged; ticket still open | PR #133 |
 
 SHA-774's open items against its own done-when: the 28 tok/s gate at 128K (met at 4K and 32K since SHA-915, not re-measured at 128K) and
