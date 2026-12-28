@@ -15,7 +15,7 @@ Labels and source names are defined in [../README.md](../README.md); hardware nu
 
 **Scope:** the projections of Flash Next at prompt-chunk sizes: `y = x Wᵀ` with M tokens, FP4 (NVFP4, block 16) or
 FP8 (MXFP8, block 32) weights and activations. SHA-759 is the NVFP4 W4A4 GEMM, built as Flash Next's grouped routed-expert kernels; SHA-777 wraps them in a checked
-MoE-layer call that the chunk runner makes (SHA-1361); SHA-776 is the dense MXFP8 GEMM, built and checked but called by no prefill yet.
+MoE-layer call that the chunk runner makes (SHA-1361); SHA-776 is the dense MXFP8 GEMM, which the chunk runner calls for GDN's and QSA's projections.
 Decode GEMVs (M = 1) are in [gemv-m1.md](gemv-m1.md), MTP verify rows in [gemv-m2-5.md](gemv-m2-5.md), grouped MoE
 prefill (SHA-777) in [moe-grouped-gemv.md](moe-grouped-gemv.md).
 
