@@ -309,7 +309,7 @@ that chains them. The largest piece missing is `generate` calling that runner. T
 | Decode GEMVs for 2 to 8 rows, for speculative decoding | SHA-979, SHA-1336 | merged; not used by the engine yet | PRs #160, #205 |
 | MTP speculative decoding | SHA-775 | in progress | |
 | MoE gate/up and down, MXFP8 waves, `gemv_gdn_in_proj` | SHA-804, SHA-943, SHA-974 | open | |
-| Prompt: MoE layer, 1,099 ms at 16K (routed experts 855) | SHA-759, SHA-777, SHA-1323 | merged | PRs #155, #163, #170 |
+| Prompt: MoE layer, 1,077 ms at 16K (routed experts 866) | SHA-759, SHA-777, SHA-1323, SHA-1349 | merged | PRs #155, #163, #170; shared expert on MXFP8, SHA-1349 |
 | Prompt: MXFP8 projections, 163–179 TFLOP/s at 16K (`shared_down` 112) | SHA-776, SHA-1352 | merged | PRs #173, #178 |
 | Prompt: HyperConnection mixers, 0.80–0.85 s at 16K | SHA-1360 | merged | PR #194 |
 | Prompt: embedding and PLE, about 22 ms at 16K | SHA-1364 | merged | PR #191 |

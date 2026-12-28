@@ -25,28 +25,27 @@ lane is checked first; if it does not, ask before stopping the lane.
 
 - [ ] 3.1 Stage the layer reference (design D4). Verify: `verify --moe-routes` passes on spark-5 at 4,096 and 16,384
   tokens with three seeds.
-- [ ] 3.2 Broken layers fail. Verify: skipping either quantizer, swapping gate and up, reading a neighbouring block's
+- [x] 3.2 Broken layers fail. Verify: skipping either quantizer, swapping gate and up, reading a neighbouring block's
   scale, and skipping the gated write each fail a row; results saved in sparkforge-probes.
-- [ ] 3.3 Stage the real-weight check (design D5). Verify: `load-weights --check-moe-prefill` passes on spark-5 for layers
+- [x] 3.3 Stage the real-weight check (design D5). Verify: `load-weights --check-moe-prefill` passes on spark-5 for layers
   0 and 47, and the difference from plain decode is recorded before and after.
-- [ ] 3.4 Scan the shared expert's scale bytes in the checkpoint's 48 layers, read-only. Verify: the range is recorded in
+- [x] 3.4 Scan the shared expert's scale bytes in the checkpoint's 48 layers, read-only. Verify: the range is recorded in
   sparkforge-probes.
 
 ## 4. Timing
 
-- [ ] 4.1 Time the shared stage whole (design D6). Verify: `cargo run --release --features cuda -- verify
+- [x] 4.1 Time the shared stage whole (design D6). Verify: `cargo run --release --features cuda -- verify
   configs/qwen3.8-flash-next-nvfp4.json --bench --moe-routes <routes> --prefill-tokens 16384` passes on spark-5.
-- [ ] 4.2 Compare with `main` in one session (design D7). Verify: three alternating runs of each, saved with
+- [x] 4.2 Compare with `main` in one session (design D7). Verify: three alternating runs of each, saved with
   `save-run.sh`, all `gpu_shared: no`, with the 48-layer shared and total times of both in the PR.
 
 ## 5. Records
 
-- [ ] 5.1 Update both playbooks, `docs/kernels.md`, `docs/performance.md` and `README.md` with the measured numbers.
+- [x] 5.1 Update both playbooks, `docs/kernels.md`, `docs/performance.md` and `README.md` with the measured numbers.
   Verify: `cargo test --test knowledge`.
-- [ ] 5.2 Update the capstone report and tracker by its `AGENTS.md`. Verify: the report builds and its page shows the new
-  numbers.
 
 ## Workflow follow-up
 
 - Archive the change with `openspec archive run-shared-expert-mxfp8` in the PR, then add the headline numbers to the
   probes repository's `runs/progression.md` after the merge.
+- After the merge, update the capstone report, tracker and page by its `AGENTS.md`: they describe `main`.

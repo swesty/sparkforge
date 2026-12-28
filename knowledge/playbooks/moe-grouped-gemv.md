@@ -5,8 +5,8 @@ Author: swesty
 
 # Playbook: MoE decode layer and grouped expert GEMVs
 
-Last checked: 2026-12-25 (decode: sparkforge `de0ae17`; the MoE layer at prefill measured in SHA-777 and, with faster
-routed experts, in SHA-1323; published work looked up 2026-12-02, again for FlashInfer v0.7.7 in
+Last checked: 2026-12-28 (decode: sparkforge `de0ae17`; the MoE layer at prefill measured in SHA-777, with faster
+routed experts in SHA-1323, and with the shared expert on MXFP8 in SHA-1349; published work looked up 2026-12-02, again for FlashInfer v0.7.7 in
 SHA-1194, for PDL prefetch and memory visibility in SHA-995's planning check, for router GEMV and top-k kernels on
 sm_120/sm_121 from 2025-01-01 to 2026-12-12 in SHA-942's planning check, and for MoE prefill routing from 2026-12-12 to
 2026-12-24 in SHA-777's; 2026-12-24, SHA-1318: one post, not a new search). Labels and source names are defined in
@@ -62,24 +62,29 @@ layer 146.1 µs; Qwen3-30B-A3B `moe_router` 8.2 µs and MoE layer 327.8 µs. PDL
 The F9 launch geometry in that run: gate/up 125 routed + 81 shared CTAs with 10 K splits; down 150 routed + 320 shared
 CTAs with 3 K splits, 8 warps each (measured: baseline run output; code: `plan_moe_mixed` in `src/plan.rs`).
 
-### MoE layer at prefill, Flash Next (SHA-777, routed experts SHA-1323)
+### MoE layer at prefill, Flash Next (SHA-777, routed experts SHA-1323, shared expert SHA-1349)
 
-Measured: `verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-25, vLLM lane
-resident and serving nothing), medians of 3 runs, probes:runs/2026-12-25-SHA-1323-r*-two-bm128. At 16,384 tokens a layer, each of the 48
+Measured: `verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-28, vLLM lane
+resident and serving nothing), medians of 3 runs alternating with 3 of `main` at `341e695`,
+probes:runs/2026-12-28-SHA-1349-r*-mxfp8 and `-main`. At 16,384 tokens a layer, each of the 48
 layers' real routes replayed (the 14,568-token prompt, its first 1,816 tokens repeated); random experts, shared
 expert, router and gate; the router, top-k and shared expert timed once and charged to every layer, their weights
 rotated over copies spanning 3 × L2; the route table and the routed stages timed per layer from DRAM.
 
 | stage | per layer | per 16K prefill (48 layers) |
 |---|---|---|
-| routed experts (quantizer, `gate_up`, `down` with BF16 atomics) | 17.1–18.1 ms (`gate_up` 7.9–8.3, `down` 8.9–9.5, quant 0.48–0.49) | 854.9 ms |
-| shared expert on its exact BF16 copy (`gate_up` GEMM, `silu_mul`, `down` GEMM, gated write) | 3.86 ms | 185.1 ms |
-| router GEMM (f32 logits) and top-k | 0.925 + 0.153 ms | 51.7 ms |
-| device route table (count, scan, scatter) | 0.151–0.159 ms | 7.3 ms |
-| total | | 1,098.7 ms |
+| routed experts (quantizer, `gate_up`, `down` with BF16 atomics) | 17.1–18.1 ms in SHA-1323's runs (`gate_up` 7.9–8.3, `down` 8.9–9.5, quant 0.48–0.49) | 866.2 ms (`main` 861.1) |
+| shared expert on its MXFP8 weights (quantize x, `gate_up` GEMM, `silu_mul`, quantize, `down` GEMM, gated write) | 3.15–3.30 ms (`main`, on a BF16 copy: 3.81–3.84) | 156.9 ms (`main` 183.5) |
+| router GEMM (f32 logits) and top-k | 0.86 + 0.15 ms | 48.5 ms (`main` 53.3) |
+| device route table (count, scan, scatter) | 0.13 ms | 6.3 ms (`main` 10.6) |
+| total | | 1,077.4 ms (`main` 1,107.7) |
+
+Only the shared expert's code changed, so only its 26.6 ms is SHA-1349's gain; the router, route-table and routed rows
+differ by the run (why the top-k and the route table read 1.4–1.7× slower in all three `main` runs is not known; SHA-1323
+read 0.153 ms and 7.3).
 
 - **Against vLLM** (b12x, routed experts only): 1,766 ms on real text (36.8 ms × 48 layers for 14,568 tokens) and
-  1,366 ms on a random-token 16K prompt (measured: lab:REPORT.md §13.8, §13.11). The routed sum is 855 ms. Neither
+  1,366 ms on a random-token 16K prompt (measured: lab:REPORT.md §13.8, §13.11). The routed sum is 855–866 ms. Neither
   bar is for exactly 16,384 real tokens.
 - **The routed time barely depends on the layer.** Touched experts range 436 (layer 47) to 510, and the weight floors
   4.59–5.37 ms, but the routed time stays at 17.1–18.1 ms, 3.3–3.8× its floor. The kernels are not DRAM-bound at 16K;
@@ -101,6 +106,13 @@ rotated over copies spanning 3 × L2; the route table and the routed stages time
   0.019) on its own. Staged, the intermediate is within 1.04 block steps of decode's and the ordered output within
   7.9e-3; the atomic output is at 0.73 of its bound. The gate/up `input_scale` is one value over the 512 experts in
   both layers; `down`'s varies per expert (249 and 286 distinct values).
+- **Real weights with the shared expert on MXFP8 (measured, spark-5, 2026-12-28,
+  probes:runs/2026-12-28-SHA-1349-real-check-main and -mxfp8, one session).** Rounding the shared expert's two inputs to
+  E4M3 moves the prefill's difference from plain W4A16 decode from a median 0.093 to 0.104 of a token's largest value in
+  layer 0 (largest 0.242 to 0.248) and from 0.128 to 0.131 in layer 47 (0.213 to 0.222): 64 random tokens a layer, so this
+  says nothing about end-to-end quality. Staged against decode on the same rounded inputs, the ordered output is within
+  7.9e-3 in both layers. The shared expert's scale bytes are 111 to 119 in all 48 layers and none of its 235.9M weight
+  codes is NaN (probes:SHA-1349-shared-expert-mxfp8/scale_scan.out).
 
 ## What the measurements say
 

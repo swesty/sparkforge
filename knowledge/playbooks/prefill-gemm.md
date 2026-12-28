@@ -6,16 +6,16 @@ Author: swesty
 
 # Playbook: prefill GEMMs (NVFP4 W4A4 and MXFP8, M of 1,024 and up)
 
-Last checked: 2026-12-26 (the MXFP8 GEMM built in SHA-776, changed and timed in SHA-1352, at `d6e46a2`, and that change re-timed in SHA-1353 on 2026-12-27; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
+Last checked: 2026-12-28 (the MoE layer's shared expert on the MXFP8 GEMMs, SHA-1349; the MXFP8 GEMM built in SHA-776, changed and timed in SHA-1352, at `d6e46a2`, and that change re-timed in SHA-1353 on 2026-12-27; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
 `0aec3f1`, before that change, in SHA-1314; the BF16 GEMM at M = 16,384 measured in SHA-777 at `ee43c07`, run
 probes:runs/2026-12-25-SHA-777-moe-prefill-layer-cycle5; published work searched for 2025-01-01 to 2026-12-20 in the
-SHA-759 planning check, to 2026-12-24 in SHA-1314's, to 2026-12-25 in SHA-1323's and, for MXFP8, to 2026-12-26 in SHA-776's and SHA-1352's; FlashInfer 0.7.7 measured on
+SHA-759 planning check, to 2026-12-24 in SHA-1314's, to 2026-12-25 in SHA-1323's and, for MXFP8, to 2026-12-26 in SHA-776's and SHA-1352's and to 2026-12-28 in SHA-1349's (nothing newer than FlashInfer PR 11292); FlashInfer 0.7.7 measured on
 spark-5 in SHA-1261, added in SHA-1267; the Narrow Kernels post and the papers it cites, read 2026-12-24 in SHA-1318).
 Labels and source names are defined in [../README.md](../README.md); hardware numbers are in [../gb10.md](../gb10.md).
 
 **Scope:** the projections of Flash Next at prompt-chunk sizes: `y = x Wᵀ` with M tokens, FP4 (NVFP4, block 16) or
 FP8 (MXFP8, block 32) weights and activations. SHA-759 is the NVFP4 W4A4 GEMM, built as Flash Next's grouped routed-expert kernels; SHA-777 wraps them in a checked
-MoE-layer call that the chunk runner makes (SHA-1361); SHA-776 is the dense MXFP8 GEMM, which the chunk runner calls for GDN's and QSA's projections.
+MoE-layer call that the chunk runner makes (SHA-1361); SHA-776 is the dense MXFP8 GEMM, which the chunk runner calls for GDN's and QSA's projections and the MoE layer for its shared expert (SHA-1349).
 Decode GEMVs (M = 1) are in [gemv-m1.md](gemv-m1.md), MTP verify rows in [gemv-m2-5.md](gemv-m2-5.md), grouped MoE
 prefill (SHA-777) in [moe-grouped-gemv.md](moe-grouped-gemv.md).
 
@@ -42,7 +42,8 @@ The grouped kernels' counters are under "Where the 16K layer's time goes".
 sparkforge has no dense NVFP4 prefill GEMM; its MXFP8 one has its own section below. Its BF16 GEMM reaches 65.6–75.1 TFLOPS at M = 2,048 against
 cuBLAS's 81.3–100.8 (measured: PR #27, SHA-751, `docs/kernels.md`).
 
-At M = 16,384 the same BF16 template runs Flash Next's MoE-layer GEMMs (SHA-777), all three on a 128 × 256 × 32 tile
+At M = 16,384 the same BF16 template runs Flash Next's MoE-layer router (SHA-777). Until SHA-1349 it also ran the shared
+expert's two GEMMs, on a BF16 copy of their weights; those now run on the MXFP8 GEMMs below. All three were on a 128 × 256 × 32 tile
 with 3 stages, 92,160 B of shared memory and 8 warps (code: `plan_moe_prefill_layer` in `src/plan.rs`). Measured:
 `verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-25, vLLM lane resident and
 idle) at sparkforge `ee43c07`, run probes:runs/2026-12-25-SHA-777-moe-prefill-layer-cycle5. Each GEMM timed alone
@@ -52,8 +53,8 @@ earlier 2026-12-24 run rotated 8 copies of both together for each, 50 and 25 MiB
 | GEMM | N × K | output | time | TFLOPS | weight copies |
 |---|---|---|---|---|---|
 | `gemm_moe_router` | 512 × 2,560 | f32 | 995 µs | 43 | 29 |
-| `gemm_moe_shared_gate_up` | 1,280 × 2,560 | BF16 | 1,505 µs | 71 | 12 |
-| `gemm_moe_shared_down` | 2,560 × 640 | BF16 | 879 µs | 61 | 24 |
+| `gemm_moe_shared_gate_up` (removed) | 1,280 × 2,560 | BF16 | 1,505 µs | 71 | 12 |
+| `gemm_moe_shared_down` (removed) | 2,560 × 640 | BF16 | 879 µs | 61 | 24 |
 
 The router has read 888 to 995 µs across SHA-777's runs with its code unchanged; 995 is the high end.
 
@@ -91,6 +92,10 @@ The quantizer is not in the GEMM's time, as it is not in FlashInfer's below.
   83.9 MB of BF16, 96 MB in all: at least 367 µs at 262.6 GB/s, so at most 59% of peak (arithmetic).
 - **`quant_mx8_rows`** (BF16 to E4M3 with a UE8M0 scale per 32): 488 µs for 16,384 × 2,560, 1,207 for × 6,144 and 99 for
   × 640, about its DRAM floor of 3 bytes a value (arithmetic: 479 µs for the first).
+- **In the MoE layer (SHA-1349):** the shared expert's whole stage at 16,384 tokens (quantize x, `gate_up`, `silu_mul`,
+  quantize, `down`, gated write) takes 3.15–3.30 ms a layer, against 3.81–3.84 on the BF16 copy, 3 alternating runs each
+  (measured: probes:runs/2026-12-28-SHA-1349-r*). 48 layers: 156.9 ms against 183.5, 14% less, and 471.9 MB of copies
+  gone. The plan had predicted 0.70 ms a layer; the median gain is 0.55.
 - **Error:** 3.8e-3 at most for every K (640, 2,560, 6,144), which is BF16 output rounding (2⁻⁸ = 3.9e-3).
 
 ### sparkforge grouped NVFP4 W4A4 routed experts (SHA-759, SHA-1323)
@@ -468,6 +473,14 @@ about 1.8 TB/s, so their tiles and wave counts are starting points to re-derive.
   tensor-pipe utilisation for the same launch, and write the numbers on this page. The ticket then decides whether the
   60% target applies to this shape. Until then, report a sparkforge `down` result as two numbers: its ratio to a FlashInfer
   run in the same session and its percent of peak.
+- **How much of the shared expert's stage can fusing save?** Of its 3.27 ms a layer (median, 16,384 tokens) the two GEMMs
+  take 1.13 ms and the two quantizers 0.63 when timed alone, which leaves about 1.5 ms for `silu_mul` and the gated write
+  (measured: probes:runs/2026-12-28-SHA-1349-r*-mxfp8; the 1.5 is by difference). The GEMMs' compute floor is 0.65 ms, so
+  the stage runs at about 20% of it (arithmetic). `silu_mul` and the gated write move 63 and 252 MB between DRAM and the
+  GPU, at least 0.24 and 0.96 ms at 262.6 GB/s if nothing stays in L2 (arithmetic). An epilogue in `gate_up` that
+  applies SiLU(gate) × up and quantizes, as the grouped `gate_up` does, and a gated write in `down`'s, would remove those
+  trips (unverified). Decision experiment: time `silu_mul` and `moe_prefill_shared_combine` alone at 16,384 tokens in
+  `verify --bench --moe-routes`, lane up; if together they are under 1 ms, the rest is launch overhead and fusing gains less.
 - **Should `qsa_in_proj` run q/k norm, RoPE and the FP8 K/V cast in its epilogue at prefill?** As a separate kernel,
   that step reads q, k and v in BF16 (7,168 of the 13,952 output columns) and writes q in BF16 and K/V in FP8. At
   M = 4,096 that is 59 MB read and 55 MB written, about 0.43 ms at 262.6 GB/s if none of it stays in L2, against a

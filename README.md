@@ -38,8 +38,8 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   of 7,338. At the measured 262.6 GB/s streaming-read peak, those bytes take 26.1 ms. Timed at `bde21be`, before PR #157
   merged as `c5b9214`; `main` has not been timed since.
 - **Time to first token** is still far behind, because `generate` feeds a Flash Next prompt through the decode graph one
-  token at a time. Every stage of a 16K prompt now has its own kernel on `main`, each timed alone: the MoE layers 1,099 ms
-  over 48 layers (their routed experts 855 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
+  token at a time. Every stage of a 16K prompt now has its own kernel on `main`, each timed alone: the MoE layers 1,077 ms
+  over 48 layers (their routed experts 866 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
   token), the HyperConnection mixers 0.80–0.85 s, QSA attention 187 ms, Gated DeltaNet 126–129 ms, the embedding and PLE
   stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s, except the shared expert's down projection at 112.
 - **Next for prefill** (SHA-1361): a runner on `main` chains these kernels over a whole prompt chunk (PRs #203, #208), but
