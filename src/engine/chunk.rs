@@ -357,6 +357,19 @@ mod device {
         /// an error: the copy to the device may still be reading them. After an error the decode memory may
         /// hold part of the chunk's state, so it must be allocated again before another chunk or decode step.
         pub unsafe fn run(&mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool) -> Result<()> {
+            // SAFETY: the caller's.
+            unsafe { self.run_watched(tokens, start, rows, last, |_, _| Ok(())) }
+        }
+
+        /// [`ChunkRunner::run`], calling `after` once each stage's kernels are queued. A check can then
+        /// read the stage's buffers, which later stages reuse, after synchronizing the stream.
+        ///
+        /// # Safety
+        ///
+        /// As for [`ChunkRunner::run`], and `after` must not write memory that the chunk uses.
+        pub unsafe fn run_watched(
+            &mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool, mut after: impl FnMut(Stage, &ChunkBuffers<'_>) -> Result<()>,
+        ) -> Result<()> {
             let (program, chunk) = (self.buffers.program, self.buffers.chunk);
             let count = u32::try_from(tokens.len())?;
             ensure!((1..=chunk.tokens()).contains(&count), "a chunk of {count} tokens is not in 1..={}", chunk.tokens());
@@ -404,6 +417,7 @@ mod device {
                     }
                     Stage::Moe { layer } => unsafe { self.moe(stage, layer as usize, count)? },
                 }
+                after(stage, &self.buffers)?;
             }
             if last {
                 // The sampler moves the position past the last one.
