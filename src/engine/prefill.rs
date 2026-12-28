@@ -91,6 +91,8 @@ impl ChunkPlan {
             }
         }
         if let Some(input) = &plan.input_prefill {
+            // The host writes the ids before the first stage reads them.
+            lifetimes.insert(Buffer::Output(Stage::Embed, "token_ids"), Lifetime { bytes: u64::from(tokens) * 4, first: 0, last: 0 });
             for item in program.stages.iter().filter(|item| matches!(item.stage, Stage::Ple { .. })) {
                 let at = order[&item.stage];
                 lifetimes.insert(Buffer::Output(item.stage, "tail"), Lifetime { bytes: input.ring_bytes(), first: at, last: at });
@@ -137,9 +139,9 @@ impl ChunkPlan {
     }
 
     /// The values that stages hand to each other and those inside the PLE stage, `tokens` rows each,
-    /// the PLE stage's `tail`, each mixer's `factors`, `partials` and, with 12-bit down weights,
-    /// `weights`, and each GDN and QSA stage's own buffers. Two values share bytes only when no stage
-    /// needs both.
+    /// the embedding's I32 `token_ids`, the PLE stage's `tail`, each mixer's `factors`, `partials` and,
+    /// with 12-bit down weights, `weights`, and each GDN and QSA stage's own buffers. Two values share
+    /// bytes only when no stage needs both.
     pub fn values(&self) -> &Arena {
         &self.values
     }
