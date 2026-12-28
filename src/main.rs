@@ -757,6 +757,11 @@ fn print_moe_prefill(p: &plan::Plan) {
         println!("  qsa_prefill_select       threads {} smem {:>6} blocks/SM 1", x.select_threads, x.select_smem_bytes);
         println!("  qsa_prefill_attention    threads {} smem {:>6} blocks/SM {}, one block per K/V head", x.attention_threads, x.attention_smem_bytes, x.attention_blocks_per_sm);
     }
+    if let Some(d) = &p.gdn_prefill {
+        println!("\nGated DeltaNet at prefill (conv1d, norms, gates, delta rule and output norm; chunks of up to {} tokens):", d.tokens);
+        println!("  gdn_prefill: {} blocks (one per value head), {} state and {} preparation warps, {} tokens a step, smem {} B, conv tail {} B",
+            d.ctas, d.state_warps, d.prep_warps, d.block_tokens, d.smem_bytes, d.conv_state_bytes);
+    }
     let Some(g) = &p.moe_prefill else { return };
     println!("\nGrouped W4A4 prefill of the routed experts (mma.sync kind::mxf4nvf4, chunks of up to {} tokens, {} blocks per SM, smem <= {} B):", g.tokens,
         plan::MOE_PREFILL_BLOCKS_PER_SM, plan::smem_for_blocks_per_sm(plan::MOE_PREFILL_BLOCKS_PER_SM, &p.target));

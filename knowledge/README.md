@@ -37,7 +37,7 @@ disagrees with `src/target.rs`.
 | [playbooks/gemv-m2-5.md](playbooks/gemv-m2-5.md) | GEMVs for 2 to 5 rows (MTP verify) |
 | [playbooks/prefill-gemm.md](playbooks/prefill-gemm.md) | NVFP4 W4A4 and MXFP8 prefill GEMMs (M of 1,024 and up), with FlashInfer 0.7.7's measured bars |
 | [playbooks/moe-grouped-gemv.md](playbooks/moe-grouped-gemv.md) | Router and grouped routed-expert GEMVs, the fused MoE layer |
-| [playbooks/gdn-recurrence.md](playbooks/gdn-recurrence.md) | Gated DeltaNet decode, and what MTP rollback needs |
+| [playbooks/gdn-recurrence.md](playbooks/gdn-recurrence.md) | Gated DeltaNet at decode and over a prompt chunk, and what MTP rollback needs |
 | [playbooks/qsa-attention.md](playbooks/qsa-attention.md) | QSA indexer and sparse attention, dense decode attention, decode by context |
 | [playbooks/hyperconnection.md](playbooks/hyperconnection.md) | The HyperConnection mixer GEMVs |
 | [playbooks/ple.md](playbooks/ple.md) | Token embedding and the PLE n-gram stage, at one token and over a prompt chunk |

@@ -282,7 +282,8 @@ mod device {
         /// The decode memory must hold the state of exactly `start` ingested positions, nothing else may
         /// use it until the work queued here has finished, and it must be what this runner was made with.
         /// If `tokens` or `rows` are page-locked memory, they must stay unchanged until then too, also after
-        /// an error: the copy to the device may still be reading them.
+        /// an error: the copy to the device may still be reading them. After an error the decode memory may
+        /// hold part of the chunk's state, so it must be allocated again before another chunk or decode step.
         pub unsafe fn run(&mut self, tokens: &[u32], start: u32, rows: &[u8], last: bool) -> Result<()> {
             let (program, chunk) = (self.buffers.program, self.buffers.chunk);
             let count = u32::try_from(tokens.len())?;
@@ -302,7 +303,7 @@ mod device {
             for stage in program.stages.iter().map(|item| item.stage) {
                 match stage {
                     Stage::MixFinal | Stage::Head => {}
-                    // TODO(SHA-1361): QSA has chunk kernels (`qsa_prefill`), between two MXFP8 GEMMs.
+                    // TODO(SHA-1361): launch the chunk kernels (`gdn_prefill`, `qsa_prefill`), each between two MXFP8 GEMMs.
                     Stage::Gdn { .. } | Stage::Qsa { .. } => {
                         for row in 0..count {
                             unsafe { self.decode_stage(stage, row, start + row)? };

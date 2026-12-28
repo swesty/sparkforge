@@ -27,8 +27,8 @@ fn config(hidden: u32) -> (serde_json::Value, ModelSpec) {
         ("hidden_size", hidden), ("moe_intermediate_size", 128), ("shared_expert_intermediate_size", 128),
         ("linear_key_head_dim", 128), ("linear_value_head_dim", 128), ("indexer_head_dim", 128), ("hc_lowrank", 32), ("ple_embed_dim", 256),
         ("vocab_size", 1024), ("eos_token_id", 0),
-        // The attention shape that QSA's prompt kernels take.
-        ("num_attention_heads", 12), ("num_key_value_heads", 1), ("head_dim", 256), ("indexer_n_heads", 4),
+        // The shapes that GDN's and QSA's prompt kernels take.
+        ("linear_num_value_heads", 4), ("num_attention_heads", 12), ("num_key_value_heads", 1), ("head_dim", 256), ("indexer_n_heads", 4),
         // The router GEMM needs whole 64s of experts.
         ("num_experts", 64), ("num_experts_per_tok", 8),
     ] {
@@ -126,7 +126,7 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
         let chunk = ChunkPlan::new(&program, &bound, CAPACITY).unwrap();
         let spans = weight_spans(&memory);
         let x = ChunkBuffers::new(&program, &bound, &memory, &chunk, ARENA, VALUES, &spans).unwrap();
-        assert!(plan.qsa_prefill.is_some(), "{:?}", plan.notes);
+        assert!(plan.qsa_prefill.is_some() && plan.gdn_prefill.is_some(), "{:?}", plan.notes);
         let (input, mixers) = (plan.input_prefill.as_ref().unwrap(), plan.hc_prefill.as_ref().unwrap());
         assert_eq!(mixers.unpack, storage == Bf16Storage::Bf12);
         let named = |name: &str| spans[memory.weights().buffers.iter().position(|b| b.name == name).unwrap()];
