@@ -206,18 +206,18 @@ selected-position attention kernel and what does not (measured, lab).
 
 ## Prefill: one layer over a 16,384-token chunk
 
-**One layer's attention takes 15.6 ms, so 12 layers take 0.188 s. vLLM's attention kernel alone takes about 62 ms a layer
+**One layer's attention takes 15.6 ms, so 12 layers take 0.187 s. vLLM's attention kernel alone takes about 62 ms a layer
 on a GB10, or 29.4 ms with the lab's fixes** (measured; vLLM from lab:REPORT.md §9, 743 and 353 ms over 12 layers, which leave
 out its index and K/V append). The two are not the same input: vLLM's is a real 14,536-token prompt in chunks of 4,096, ours is
 `verify`'s random chunk of 16,384 tokens from position 0, whose blocks read 154 groups a token. On the real prompt's
 recorded selections the prototype of our attention took 12.9 ms (measured: probes:SHA-757-qsa-prefill/attn-ring.txt).
 
 Cold L2, beside the idle vLLM lane; the 12-layer figure is one layer's time times 12, not a trace of a prefill (measured:
-probes:runs/2026-12-27-SHA-757-qsa-prefill-16k-idle-try2).
+probes:runs/2026-12-28-SHA-757-qsa-prefill-16k-nan).
 
 | kernel | time | what it does |
 |---|---:|---|
-| `qsa_prefill_prep` | 0.491 ms | K/V append, index queries, compressed keys, rotary table |
+| `qsa_prefill_prep` | 0.496 ms | K/V append, index queries, compressed keys, rotary table |
 | `qsa_prefill_select` | 2.15 ms | the best 512 groups of each token, as one list per 4 tokens |
 | `qsa_prefill_attention` | 13.1 ms | query norm and rotation, attention, output gate |
 | one layer | 15.6 ms | the three together |
@@ -242,7 +242,13 @@ Designs tried, prototypes in probes:SHA-757-qsa-prefill/, 14,536 tokens of the r
 | **4 tokens, tokens on the MMA rows, 12 warps an SM (shipped)** | 12.9 ms | measured: `attn-ring.txt` |
 | The same with an unsorted union, so warps skip fewer slices | 14.5 ms | measured: `attn-round7.txt` |
 
-`verify` fails on each of six deliberately broken versions of these kernels (probes:SHA-757-qsa-prefill/mutants.txt).
+**A NaN in V needs a second walk, with its own barriers.** Tokens that share a matrix product share its V, and a zero weight
+times NaN is NaN. When an output is NaN the block walks its list again with those bytes as zeros and marks only the outputs that
+read one. Initializing the first walk's `mbarrier`s again hung on lists longer than one tile; separate barriers do not (measured:
+probes:SHA-757-qsa-prefill/mutants.txt). The cause is probably the missing `mbarrier.inval` or a late arrival (unverified).
+
+`verify` fails on eight of nine deliberately broken versions of these kernels (same file). The ninth reads unwritten positions
+after the chunk; the second walk keeps their NaN out of the outputs, so it costs time but gives no wrong value.
 
 ## Published, not yet tried on GB10
 
