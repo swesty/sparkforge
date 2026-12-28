@@ -6420,8 +6420,9 @@ hc_prefill_combine_down(const bf16* state, const bf16* block, const bf16* pendin
   const int ar = t / CH, ac = t % CH;
   const bool live = ar < rows;
   const size_t at = (size_t)(m0 + ar) * R + s * H;
-  const bf16* const row = state + at;
-  const bf16* const pending = block + (size_t)(m0 + ar) * H;
+  // Null for a row past the chunk, and without a pending block output: there is nothing to point at.
+  const bf16* const row = live ? state + at : nullptr;
+  const bf16* const pending = live && block ? block + (size_t)(m0 + ar) * H : nullptr;
   const float g = live && block ? 2.f * sigmoid(__bfloat162float(pending_injection[(size_t)(m0 + ar) * S + s]) / S) : 0.f;
   uint4 next = make_uint4(0, 0, 0, 0), add = next;
   auto fetch = [&](int i) {
@@ -6455,8 +6456,11 @@ hc_prefill_combine_down(const bf16* state, const bf16* block, const bf16* pendin
         for (int q = 0; q < 8; ++q) c[q] = bf(c[q] + g * b[q]);
       }
       reinterpret_cast<uint4*>(state_out + at + i * K + ac * 8)[0] = block ? pack8(c) : next;
+      // A step's squares first: added one by one to the running sum, small ones could all round away.
+      float sq = 0.f;
 #pragma unroll
-      for (int q = 0; q < 8; ++q) { ss += c[q] * c[q]; c[q] = c[q] + c[q] * w[q]; }
+      for (int q = 0; q < 8; ++q) { sq += c[q] * c[q]; c[q] = c[q] + c[q] * w[q]; }
+      ss += sq;
       x = pack8(c);
     }
     A(i)[slot(ar, ac)] = x;
