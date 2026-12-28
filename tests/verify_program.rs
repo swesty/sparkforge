@@ -221,6 +221,123 @@ fn the_tiny_checkpoint_binds_the_verify_pass() {
     if let Err(e) = program.arena(&bound, 256, 6) { panic!("{e:#}"); }
 }
 
+/// Flash Next's round binds complete with and without index sharing, at sampling and greedy, and
+/// its arena resolves with the round's six state slots (task 2.2; what `generate --mtp 4` admits).
+#[test]
+fn flash_next_binds_the_whole_round() {
+    let plan = flash_next(Some(4), Bf16Storage::Auto);
+    let g = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    for (sample, share) in [(false, true), (false, false), (true, true)] {
+        let bound = program.bind_round(&g, sample, share).unwrap();
+        assert_eq!(bound.launches.iter().any(|l| l.kernel.entry == "qsa_draft_selection"), share);
+        assert_eq!(bound.launches.iter().any(|l| l.kernel.entry == "qsa_sparse_attention_shared"), share);
+        if let Err(e) = program.arena(&bound, 4096 + 5, 6) { panic!("{e:#}"); }
+    }
+}
+
+/// Task 2.2 (spec weight-loading), on the tiny checkpoint without a GPU: speculative decode copies
+/// the plain decode load's weights, every `mtp.*` tensor among them and its experts packed as the
+/// target's are; only with `--mtp` does the arena hold the MTP layer's caches and widened norms,
+/// `drafts + 2` recurrent state slots and `drafts + 1` provisional positions; and admission refuses
+/// before any copy, naming the bytes asked for and available.
+#[test]
+fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
+    use sparkforge::engine::memory::DecodeMemory;
+    use sparkforge::load_plan::{Piece, PleMode};
+    use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
+    use std::collections::BTreeSet;
+    let config = tiny_verify_config();
+    let written = ModelSpec::from_json(&config.to_string(), None).unwrap();
+    let ts = common::hybrid_tensors(&written, "layers.1.ple", common::TINY_TABLE_ROWS);
+    let dir = common::write_hybrid("round_memory", &config, &ts, &common::TINY_VOCAB_SIZES);
+    let resolved = resolve_checkpoint_dir(&dir).unwrap();
+    let (spec, ck) = (spec_from_checkpoint(&resolved, None, None).unwrap(), Checkpoint::open_dir(&resolved).unwrap());
+    let capacity = 128u32;
+    let opts = |mtp: Option<u32>| PlanOpts { prefill_tokens: 64, ctx: capacity + mtp.map_or(0, |k| k + 1), verify_rows: vec![], mtp };
+    let placed = |m: &DecodeMemory| -> BTreeSet<String> {
+        m.weights().buffers.iter().flat_map(|b| &b.pieces).flat_map(|p| match p {
+            Piece::Tensor(t) => vec![t.clone()],
+            Piece::PackedFp4 { parts, .. } | Piece::Scales { parts, .. } => parts.clone(),
+            Piece::Bf12Rows { tensor, .. } | Piece::Bf12Table { tensor, .. } | Piece::Bf12Escapes { tensor, .. } => vec![tensor.clone()],
+        }).collect()
+    };
+    let kinds = |m: &DecodeMemory, name: &str| -> Vec<std::mem::Discriminant<Piece>> {
+        let b = m.weights().buffers.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no buffer {name}"));
+        b.pieces.iter().map(std::mem::discriminant).collect()
+    };
+
+    // Plain decode, as `generate` without `--mtp` prepares it, with the table resident as `--mtp`
+    // holds it so the weight bytes compare like for like.
+    let plain_plan = plan::build(&spec, &GB10, &opts(None));
+    let gp = codegen::generate(&plain_plan);
+    let pp = DecodeProgram::from_resolved_plan(&plain_plan).unwrap();
+    let plain = DecodeMemory::prepare(&pp, &pp.bind(&gp).unwrap(), &ck, PleMode::Resident, capacity, 1, None).unwrap();
+    let mtp_tensors: BTreeSet<String> = ck.tensors.keys().filter(|t| t.starts_with("mtp.")).cloned().collect();
+    assert!(mtp_tensors.len() > 20, "{mtp_tensors:?}");
+    assert!(mtp_tensors.is_subset(&placed(&plain)), "plain decode leaves out {:?}", mtp_tensors.difference(&placed(&plain)).collect::<Vec<_>>());
+    let gdn = pp.stages.iter().find_map(|s| match s.stage { Stage::Gdn { layer } => Some(layer), _ => None }).unwrap();
+    let qsa = pp.stages.iter().find_map(|s| match s.stage { Stage::Qsa { layer } => Some(layer), _ => None }).unwrap();
+    let len = |m: &DecodeMemory, b: Buffer| m.arena().range(b).map(|r| r.end - r.start);
+    let mtp_layer = pp.mtp_layer();
+
+    for (drafts, share) in [(4, true), (4, false), (1, true)] {
+        let round_plan = plan::build(&spec, &GB10, &opts(Some(drafts)));
+        let gr = codegen::generate(&round_plan);
+        let pr = DecodeProgram::from_resolved_plan(&round_plan).unwrap();
+        assert_eq!(pr.mtp_layer(), mtp_layer);
+        let bound = pr.bind_round(&gr, false, share).unwrap();
+        let shared = bound.launches.iter().any(|l| l.kernel.entry == "qsa_draft_selection");
+        assert_eq!(shared, share && drafts > 1, "drafts {drafts}, sharing {share}");
+        let round = DecodeMemory::prepare_round(&pr, &bound, &ck, capacity).unwrap();
+        let case = format!("--mtp {drafts}, sharing {share}");
+
+        // The same weights: equal bytes, the same tensors, the MTP experts packed as the target's.
+        assert_eq!(round.weights().bytes, plain.weights().bytes, "{case}");
+        assert_eq!(placed(&round), placed(&plain), "{case}");
+        assert_eq!((round.weights().mode, round.weights().on_disk_bytes), (PleMode::Resident, 0), "{case}");
+        for buffer in ["gate_up.weight", "gate_up.scale", "down.weight", "down.scale"] {
+            assert_eq!(kinds(&round, &format!("mtp.layers.0.mlp.experts.{buffer}")), kinds(&round, &format!("layers.0.mlp.experts.{buffer}")), "{case} {buffer}");
+        }
+
+        // The extra state, only with --mtp.
+        let room = u64::from(capacity + drafts + 1);
+        let per_position = len(&plain, Buffer::Layer(qsa, "qsa_k")).unwrap() / u64::from(capacity);
+        for name in ["qsa_k", "qsa_v"] {
+            assert_eq!(len(&round, Buffer::Layer(qsa, name)).unwrap(), room * per_position, "{case} {name}");
+            assert_eq!(len(&round, Buffer::Layer(mtp_layer, name)).unwrap(), room * per_position, "{case} MTP {name}");
+        }
+        for name in ["qsa_raw_ring", "qsa_compressed_keys", "attn_hc_norm", "mlp_hc_norm", "final_hc_norm"] {
+            assert!(len(&round, Buffer::Layer(mtp_layer, name)).is_ok(), "{case}: no MTP {name}");
+        }
+        for name in ["gdn_state", "gdn_conv"] {
+            assert_eq!(len(&round, Buffer::Layer(gdn, name)).unwrap(), u64::from(drafts + 2) * len(&plain, Buffer::Layer(gdn, name)).unwrap(), "{case} {name}");
+        }
+        assert_eq!(len(&round, Buffer::Scratch("token_history")).unwrap(), room * 4, "{case}");
+        assert!(round.total_bytes() > plain.total_bytes(), "{case}");
+    }
+    for name in ["qsa_k", "attn_hc_norm", "qsa_compressed_keys"] {
+        assert!(len(&plain, Buffer::Layer(mtp_layer, name)).is_err(), "plain decode holds MTP {name}");
+    }
+
+    // Admission refuses before any copy and names the bytes asked for and available.
+    let round_plan = plan::build(&spec, &GB10, &opts(Some(4)));
+    let gr = codegen::generate(&round_plan);
+    let pr = DecodeProgram::from_resolved_plan(&round_plan).unwrap();
+    let round = DecodeMemory::prepare_round(&pr, &pr.bind_round(&gr, false, true).unwrap(), &ck, capacity).unwrap();
+    let lock = common::dir("round_admission").join("admission.lock");
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let short = round.total_bytes();
+    let e = round.admit_in(&lock, || Some(short)).map(drop).unwrap_err().to_string();
+    assert!(e.starts_with(&format!("refusing to copy {:.2} GiB: MemAvailable is {:.2} GiB and 4 GiB must stay free", gib(round.total_bytes()), gib(short))), "{e}");
+    drop(round.admit_in(&lock, || Some(round.total_bytes() + (4 << 30))).unwrap());
+    // Provisional room past max_position_embeddings is refused.
+    let e = DecodeMemory::prepare_round(&pr, &pr.bind_round(&gr, false, true).unwrap(), &ck, spec.max_pos - 4).map(drop).unwrap_err().to_string();
+    assert!(e.ends_with(&format!("and 5 provisional ones exceed max_position_embeddings {}", spec.max_pos)), "{e}");
+    std::fs::remove_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A small xorshift generator for the fixture's weights.
 #[cfg(feature = "cuda")]
 struct Rng(u64);

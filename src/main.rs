@@ -327,6 +327,34 @@ struct Sampling {
     seed: Option<u64>,
 }
 
+/// `generate --mtp`: plans, binds and admits speculative decode before CUDA starts (task 2.2; spec
+/// weight-loading), so a load that does not fit is refused before any weight is copied. The rounds
+/// themselves are tasks 5.1 to 5.3.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn speculate_flash_next(
+    spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, prompt: &[u32], steps: usize, sampling: Sampling,
+    storage: plan::Bf16Storage, drafts: u32, index_share: bool,
+) -> Result<()> {
+    use sparkforge::engine::{memory::DecodeMemory, program::DecodeProgram};
+    anyhow::ensure!(!prompt.is_empty() && steps > 0, "need a prompt and at least one step");
+    anyhow::ensure!(prompt.iter().all(|&t| t < spec.vocab), "a prompt token is past the vocabulary of {}", spec.vocab);
+    let capacity = u32::try_from(prompt.len().checked_add(steps - 1)
+        .ok_or_else(|| anyhow::anyhow!("Flash Next decode capacity overflows"))?)?;
+    let room = capacity.checked_add(drafts + 1).filter(|&r| r <= spec.max_pos).ok_or_else(|| anyhow::anyhow!(
+        "{capacity} positions and {} provisional ones exceed max_position_embeddings {}", drafts + 1, spec.max_pos))?;
+    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: room, verify_rows: vec![], mtp: Some(drafts) }, storage)?;
+    let manifest = codegen::generate(&plan);
+    let program = DecodeProgram::from_resolved_plan(&plan)?;
+    let bound = program.bind_round(&manifest, sampling.temperature > 0.0, index_share)?;
+    let memory = DecodeMemory::prepare_round(&program, &bound, checkpoint, capacity)?;
+    let admission = memory.admit()?;
+    println!("--mtp {drafts} (index sharing {}): admitted {:.2} GiB of weights (PLE table resident) and {:.2} GiB of arena ({} positions, {} state slots)",
+        if index_share { "on" } else { "off" }, gib(memory.weights().bytes), gib(memory.arena().bytes()), room, drafts + 2);
+    drop(admission);
+    anyhow::bail!("--mtp {drafts}: speculative rounds are not wired into generate yet (SHA-775 tasks 5.1 to 5.3)")
+}
+
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn generate_flash_next(
@@ -523,7 +551,11 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     match sparkforge::speculation::choose(&spec, speculate.mtp, speculate.index_share, speculate.ple)? {
         sparkforge::speculation::Decode::Plain { reason: Some(reason) } => eprintln!("{reason}"),
         sparkforge::speculation::Decode::Plain { reason: None } => {}
-        sparkforge::speculation::Decode::Mtp { drafts, .. } => anyhow::bail!("--mtp {drafts}: speculative rounds are not wired into generate yet (SHA-775 tasks 5.1 to 5.3)"),
+        sparkforge::speculation::Decode::Mtp { drafts, index_share } => {
+            anyhow::ensure!(check == 0 && bench_ctx.is_empty() && bench_prefill.is_empty(),
+                "--mtp decodes text without reference checks or benchmarks");
+            return speculate_flash_next(&spec, &ck, prompt, steps, sampling, storage, drafts, index_share);
+        }
     }
     if spec.hybrid.is_some() {
         anyhow::ensure!(check == 0 && bench_ctx.is_empty(),
