@@ -19,6 +19,7 @@
 //!
 //! Scores are compared by `score_order`, which puts every NaN above every number (as torch's sort
 //! does) and treats -0 and +0 as equal, so the selection depends only on score values.
+use crate::fp4::e4m3_encode;
 use crate::reference::{bf2f, f64_to_bf16};
 
 /// `inv_freq[i] = 1 / theta^(2i / rotary_dim)`, as HF transformers forms it in f32:
@@ -37,9 +38,14 @@ pub fn inv_freq(theta: f64, rotary_dim: u32) -> Vec<f32> {
 /// Gemma RMSNorm of `x` (f64 values) with weight `w`: `x * rsqrt(mean(x^2) + eps) * (1 + w)`,
 /// rounded to bf16.
 pub fn gemma_rmsnorm(x: &[f64], w: &[u16], eps: f64) -> Vec<u16> {
+    normed(x, w, eps).into_iter().map(f64_to_bf16).collect()
+}
+
+/// [`gemma_rmsnorm`] before its rounding.
+fn normed(x: &[f64], w: &[u16], eps: f64) -> Vec<f64> {
     let var = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
     let inv = 1.0 / (var + eps).sqrt();
-    x.iter().zip(w).map(|(&v, &wv)| f64_to_bf16(v * inv * (1.0 + bf2f(wv) as f64))).collect()
+    x.iter().zip(w).map(|(&v, &wv)| v * inv * (1.0 + bf2f(wv) as f64)).collect()
 }
 
 /// NeoX half-split RoPE of one head on its leading `inv.len() * 2` dimensions at `pos`; the rest
@@ -73,6 +79,51 @@ pub fn qk_norm_rope(x: &[u16], w: &[u16], eps: f64, pos: usize, inv: &[f32]) -> 
         out[d] = f64_to_bf16(bf(normed[d] * bf(c)) + bf(opposite * bf(s)));
     }
     out
+}
+
+/// Relative error allowed to the GPU's f32 norm before it is rounded to bf16: 8 steps of 2^-23. A sum of 256
+/// squares over 5 shuffles and 8 warps, halved by the root, is within 3.5 steps, `rsqrtf` within 2, and the
+/// additions and products within 2.
+const NORM_ERROR: f64 = 8.0 / (1 << 23) as f64;
+/// The same for a sine or cosine, which is formed in f64 and rounded to f32 once.
+const ANGLE_ERROR: f64 = 1.0 / (1 << 23) as f64;
+
+/// The bf16 values that `v` rounds to when a device forms it within `error` of the exact value: two of
+/// them if a rounding tie is that close, else the same one twice.
+fn roundings(v: f64, error: f64) -> [f64; 2] {
+    [v * (1.0 - error), v * (1.0 + error)].map(|v| f64::from(bf2f(f64_to_bf16(v))))
+}
+
+/// The E4M3 codes that one rotated key dimension `x * cos + opposite * sin` can get on a device that holds
+/// the norms, sine and cosine in f32 before it rounds them to bf16. `x` and `opposite` are the norms before
+/// that rounding. Unless one of the four is next to a rounding tie, all are the code of [`qk_norm_rope`].
+/// When the two products nearly cancel, one bf16 step in a factor moves the code by several.
+pub fn rotated_key_codes(x: f64, opposite: f64, sin: f64, cos: f64) -> Vec<u8> {
+    let bf = |v: f64| f64::from(bf2f(f64_to_bf16(v)));
+    let mut codes = vec![];
+    for x in roundings(x, NORM_ERROR) {
+        for c in roundings(cos, ANGLE_ERROR) {
+            for y in roundings(opposite, NORM_ERROR) {
+                for s in roundings(sin, ANGLE_ERROR) {
+                    codes.push(e4m3_encode(bf2f(f64_to_bf16(bf(x * c) + bf(y * s)))));
+                }
+            }
+        }
+    }
+    codes.sort_unstable();
+    codes.dedup();
+    codes
+}
+
+/// [`rotated_key_codes`] of dimension `d` of the key that [`qk_norm_rope`] gives for the same arguments.
+pub fn key_codes(x: &[u16], w: &[u16], eps: f64, pos: usize, inv: &[f32], d: usize) -> Vec<u8> {
+    let xs: Vec<f64> = x.iter().map(|&v| bf2f(v) as f64).collect();
+    let (n, half) = (normed(&xs, w, eps), inv.len());
+    if d >= 2 * half {
+        return roundings(n[d], NORM_ERROR).map(|v| e4m3_encode(v as f32)).to_vec();
+    }
+    let (s, c) = ((pos as f32 * inv[d % half]) as f64).sin_cos();
+    rotated_key_codes(n[d], if d < half { -n[d + half] } else { n[d - half] }, s, c)
 }
 
 /// The rotated index query of one row: `heads` heads of `head_dim` from `idx_q`, each normalized
