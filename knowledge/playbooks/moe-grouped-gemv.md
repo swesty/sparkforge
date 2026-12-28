@@ -101,6 +101,12 @@ rotated over copies spanning 3 × L2; the route table and the routed stages time
   0.019) on its own. Staged, the intermediate is within 1.04 block steps of decode's and the ordered output within
   7.9e-3; the atomic output is at 0.73 of its bound. The gate/up `input_scale` is one value over the 512 experts in
   both layers; `down`'s varies per expert (249 and 286 distinct values).
+- **Compare W4A4 experts on one shared input, not at the end of a prompt.** Measured on spark-5, 2026-12-28, with a random
+  4-layer model whose layers all have experts (probes `SHA-1361-flash-next-prefill/w4a4-reference.log` and `w4a4-inputs.log`).
+  On the same input rows, a chunk's MoE output was 0.019 to 0.021 of its rms from decode's kernels fed FP4-rounded inputs, W4A16
+  0.10 to 0.11, and both sides picked the same experts for all 256 tokens in all 4 layers. When each side computed its own inputs,
+  those differed by a median 17% by layer 3, 181 of the 256 tokens picked at least one other expert there, and the outputs differed
+  by a median 0.36. Trained experts and routers may be less sensitive: not measured.
 
 ## What the measurements say
 
