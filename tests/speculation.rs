@@ -210,7 +210,7 @@ mod rounds {
     fn the_report_carries_throughput_and_acceptance() {
         let script = vec![(3, vec![1, 2, 3, 4]), (3, vec![5, 6, 7, 8]), (4, vec![9, 10, 11, 12, 13])];
         let out = run_rounds(&mut Device::new(10, &[], script), K, 10, VOCAB).unwrap();
-        let r = SpecReport::new(K, true, 0.0, None, 40, 812.5, 777, &out, 0.25);
+        let r = SpecReport::new(K, true, 0.0, None, 40, 812.5, None, 777, &out, 0.25);
         assert_eq!(r.output.len(), 11);
         assert_eq!(r.output[0], 777);
         assert_eq!((r.decode_tok_s, r.rounds), (40.0, 3));
@@ -222,6 +222,12 @@ mod rounds {
         for key in ["decode_tok_s", "rounds", "mean_emitted_per_round", "acceptance", "ttft_ms", "output"] {
             assert!(json.get(key).is_some(), "{key} missing from {json}");
         }
-        assert!(json.get("seed").is_none() && json.get("env").is_none());
+        assert!(json.get("seed").is_none() && json.get("env").is_none() && json.get("mtp_prefill_ms").is_none());
+        assert!(lines.contains("812.5 ms to first token (40 prompt tokens, token by token)"), "{lines}");
+
+        // After prompt chunks, the MTP prefill's part of the time to first token.
+        let r = SpecReport::new(K, true, 0.0, None, 40, 812.5, Some(31.25), 777, &out, 0.25);
+        assert!(r.lines()[0].contains("40 prompt tokens in chunks; 31.2 ms of it the MTP prefill"), "{}", r.lines()[0]);
+        assert_eq!(serde_json::to_value(&r).unwrap()["mtp_prefill_ms"], 31.25);
     }
 }

@@ -205,6 +205,25 @@ fn tiny_verify_config() -> serde_json::Value {
     config
 }
 
+/// [`tiny_verify_config`] at the shapes the prompt-chunk kernels take (`tests/prefill_chunk.rs`'s
+/// model), so the speculative run can also take its prompt in chunks (task 5.5).
+fn tiny_chunk_config() -> serde_json::Value {
+    let mut config = tiny_verify_config();
+    let text = config["text_config"].as_object_mut().unwrap();
+    for (key, value) in [
+        ("hidden_size", 512), ("moe_intermediate_size", 128), ("shared_expert_intermediate_size", 128),
+        ("linear_key_head_dim", 128), ("linear_value_head_dim", 128), ("indexer_head_dim", 128), ("hc_lowrank", 32),
+        ("vocab_size", 1024), ("eos_token_id", 0),
+        ("num_attention_heads", 12), ("num_key_value_heads", 1), ("head_dim", 256), ("indexer_n_heads", 4),
+        // The router GEMM needs whole 64s of experts.
+        ("num_experts", 64), ("num_experts_per_tok", 8),
+    ] {
+        text.insert(key.into(), serde_json::json!(value));
+    }
+    text.get_mut("rope_parameters").unwrap()["mrope_section"] = serde_json::json!([16, 8, 8]);
+    config
+}
+
 /// The tiny decodable checkpoint's plan with an MTP layer binds a complete verify pass, the plan
 /// the GPU check (`verify::verify_pass`) runs.
 #[test]
@@ -349,6 +368,33 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
     let e = round.admit_in(&lock, || Some(short)).map(drop).unwrap_err().to_string();
     assert!(e.starts_with(&format!("refusing to copy {:.2} GiB: MemAvailable is {:.2} GiB and 4 GiB must stay free", gib(round.total_bytes()), gib(short))), "{e}");
     drop(round.admit_in(&lock, || Some(round.total_bytes() + (4 << 30))).unwrap());
+    // With the prompt in chunks (task 5.5), the total adds the chunk's buffers, its PLE gather on the
+    // host and the MTP prefill's final streams: the prompt's rows, the chunk's injections at YS and
+    // eight normalized rows.
+    {
+        use sparkforge::engine::{chunk::StreamsOut, memory::gather_bytes, prefill::ChunkPlan};
+        let config = tiny_chunk_config();
+        let written = ModelSpec::from_json(&config.to_string(), None).unwrap();
+        let ts = common::hybrid_tensors(&written, "layers.1.ple", common::TINY_TABLE_ROWS);
+        let dir = common::write_hybrid("round_memory_chunks", &config, &ts, &common::TINY_VOCAB_SIZES);
+        let resolved = resolve_checkpoint_dir(&dir).unwrap();
+        let (spec, ck) = (spec_from_checkpoint(&resolved, None, None).unwrap(), Checkpoint::open_dir(&resolved).unwrap());
+        let round_plan = plan::build(&spec, &GB10, &opts(Some(4)));
+        let gr = codegen::generate(&round_plan);
+        let pr = DecodeProgram::from_resolved_plan(&round_plan).unwrap();
+        let round = DecodeMemory::prepare_round(&pr, &pr.bind_speculation(&gr, false, true).unwrap(), &ck, capacity).unwrap();
+        let step = pr.bind_with_sampling(&gr, false).unwrap();
+        let prompt = 100u32;
+        let chunk = ChunkPlan::new(&pr, &step, prompt).unwrap();
+        let row = u64::from(round_plan.model.hybrid.as_ref().unwrap().hc.streams) * u64::from(round_plan.model.hidden) * 2;
+        let ys = u64::from(codegen::hc_down_stride(&round_plan)) * 2;
+        assert_eq!(StreamsOut::sizes(&pr, &chunk, prompt).unwrap(), [100 * row, u64::from(chunk.tokens()) * ys, 8 * row]);
+        let extra = chunk.bytes().unwrap() + gather_bytes(&round.weights().ple_table, Some(&chunk)).unwrap() + StreamsOut::bytes(&pr, &chunk, prompt).unwrap();
+        let chunked = DecodeMemory::prepare_round_chunked(&pr, &pr.bind_speculation(&gr, false, true).unwrap(), &ck, capacity, chunk, prompt).unwrap();
+        assert_eq!(chunked.total_bytes(), round.total_bytes() + extra);
+        assert_eq!((chunked.weights().bytes, chunked.arena().bytes()), (round.weights().bytes, round.arena().bytes()));
+        assert_eq!(chunked.chunk().map(|c| c.tokens()), Some(64));
+    }
     // Provisional room past max_position_embeddings is refused.
     let e = DecodeMemory::prepare_round(&pr, &pr.bind_speculation(&gr, false, true).unwrap(), &ck, spec.max_pos - 4).map(drop).unwrap_err().to_string();
     assert!(e.ends_with(&format!("and 5 provisional ones exceed max_position_embeddings {}", spec.max_pos)), "{e}");
@@ -388,7 +434,12 @@ impl Rng {
 /// of 1/64, F32 norms below 1/4, and the PLE table's integer metadata as written.
 #[cfg(feature = "cuda")]
 fn random_checkpoint(name: &str) -> std::path::PathBuf {
-    let config = tiny_verify_config();
+    random_checkpoint_of(name, tiny_verify_config())
+}
+
+/// [`random_checkpoint`] of `config`.
+#[cfg(feature = "cuda")]
+fn random_checkpoint_of(name: &str, config: serde_json::Value) -> std::path::PathBuf {
     let spec = ModelSpec::from_json(&config.to_string(), None).unwrap();
     let ts = common::hybrid_tensors(&spec, "layers.1.ple", common::TINY_TABLE_ROWS);
     let dir = common::write_hybrid(name, &config, &ts, &common::TINY_VOCAB_SIZES);
@@ -550,19 +601,24 @@ fn a_speculative_run_matches_plain_decode_on_gb10() {
         return;
     }
     use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
-    let dir = random_checkpoint("speculate");
+    let dir = random_checkpoint_of("speculate", tiny_chunk_config());
     let resolved = resolve_checkpoint_dir(&dir).unwrap();
     let spec = spec_from_checkpoint(&resolved, None, None).unwrap();
     let ck = Checkpoint::open_dir(&resolved).unwrap();
     let plan = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![], mtp: Some(4) });
     let g = codegen::generate(&plan);
     let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
+    // Prompt chunks are captured graphs: the engine's own stream, and no cudarc events inside them.
+    unsafe { e.ctx().disable_event_tracking() };
+    let e = e.on_new_stream().unwrap();
     let prompt: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
     let rows = sparkforge::verify::speculate(&plan, &g, &e, &ck, &prompt).unwrap();
     for r in &rows {
-        println!("{:<14} {} {}", r.kernel, r.case, r.err);
+        println!("{:<14} {} {} {}", r.kernel, r.case, r.err, if r.skipped { "(skipped)" } else { "" });
     }
-    assert_eq!(rows.len(), 4);
+    // Four token-by-token runs, then the prompt chunks' final streams and greedy run.
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|r| !r.skipped), "the tiny checkpoint's prompt runs in chunks");
     assert!(rows.iter().all(|r| r.err == 0.0), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
     std::fs::remove_dir_all(&dir).unwrap();
 }

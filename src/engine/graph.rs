@@ -315,6 +315,22 @@ impl<'a> DecodeGraph<'a> {
         result.with_context(|| format!("copying {src:?} to {dst:?}"))
     }
 
+    /// Copy `bytes` from device address `src` into the arena buffer `dst`, ordered after earlier work
+    /// on the stream: memory outside the arena, such as the prompt's final streams (task 5.5).
+    ///
+    /// # Safety
+    /// `src` must be `bytes` of live device memory of this graph's context that no queued work writes
+    /// and that stays allocated until the copy has run.
+    pub unsafe fn copy_in(&mut self, src: u64, dst: Buffer, bytes: u64) -> Result<()> {
+        ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
+        let to = self.memory.arena().range(dst)?;
+        ensure!(bytes <= to.end - to.start, "copying {bytes} bytes to {dst:?} exceeds its slot");
+        let base = self.arena_address();
+        let result = unsafe { sys::cuMemcpyDtoDAsync_v2(base + to.start, src, usize::try_from(bytes)?, self.stream.cu_stream()).result() };
+        self.failed = result.is_err();
+        result.with_context(|| format!("copying into {dst:?}"))
+    }
+
     /// Enqueue the captured step once, with no individual kernel launches from the host.
     ///
     /// # Safety

@@ -1,11 +1,14 @@
-//! A whole speculative run over one arena (OpenSpec change `add-mtp-speculative-decoding`, task
-//! 5.3; designs D1, D7 and D8): the prompt one target step per position with the MTP prefill
-//! beside it ([`super::mtp_prefill`]), the first round's inputs, then rounds in batches with the
-//! result ring read once per batch ([`crate::speculation::run_rounds`]).
+//! A whole speculative run over one arena (OpenSpec change `add-mtp-speculative-decoding`, tasks
+//! 5.3 and 5.5; designs D1, D7 and D8): the prompt, the MTP prefill over it
+//! ([`super::mtp_prefill`]), the first round's inputs, then rounds in batches with the result ring
+//! read once per batch ([`crate::speculation::run_rounds`]). The prompt goes in as chunks with every
+//! position's final streams kept for the MTP prefill ([`ChunkRunner::ingest_streams`]) when the
+//! memory has a chunk plan, else one target step per position with the MTP prefill beside it.
 //!
 //! One graph holds every program: the decode step (the main capture), the MTP load, the MTP
 //! prefill at 8 rows and at one, and the round.
-use super::binding::Buffer;
+use super::binding::{BoundDecode, Buffer};
+use super::chunk::{ChunkRunner, StreamsOut};
 use super::graph::DecodeGraph;
 use super::memory::{DecodeMemory, DeviceMemory};
 use super::mtp_prefill::MtpPrefill;
@@ -16,9 +19,10 @@ use crate::codegen::Generated;
 use crate::load_plan::PleReader;
 use crate::runtime::Engine;
 use crate::speculation::{run_rounds, Batch, Outcome, Rounds};
-use crate::weights::Checkpoint;
+use crate::input_prefill::Span;
+use crate::weights::{Admission, Checkpoint};
 use anyhow::{ensure, Context, Result};
-use cudarc::driver::CudaStream;
+use cudarc::driver::{CudaSlice, CudaStream, DevicePtr};
 use std::sync::Arc;
 
 /// `capture_also` indices of the programs beside the decode step.
@@ -89,7 +93,11 @@ impl Rounds for DeviceRounds<'_, '_> {
 #[derive(Debug, Clone)]
 pub struct Run {
     pub first: u32,
+    /// From the prompt's first token to the first round's inputs: the target's prompt and the MTP
+    /// prefill, which with chunks runs after it (`mtp_secs`) and token by token beside it.
     pub ttft_secs: f64,
+    /// With chunks, the part of `ttft_secs` the MTP prefill took after the target's prompt.
+    pub mtp_secs: Option<f64>,
     pub outcome: Outcome,
     pub decode_secs: f64,
 }
@@ -101,18 +109,61 @@ pub struct Sampled {
     pub seed: u64,
 }
 
-/// Runs `prompt` and `steps` output tokens in all (the first from the prefill, the rest from
-/// rounds) from a zeroed arena, stopping early at any of `stop_tokens`.
+/// What prompt chunks need beside the decode graph (task 5.5): the engine and source the graph was
+/// captured from, the decode step's bindings ([`DecodeProgram::bind_with_sampling`], the graph's
+/// main capture), and the admission the memory was allocated under, which is let go once the
+/// chunk's own memory is allocated.
+pub struct Chunked<'c> {
+    pub engine: &'c Engine,
+    pub generated: &'c Generated,
+    pub step: &'c BoundDecode<'c>,
+    pub admission: Option<Admission>,
+}
+
+/// The buffers [`ChunkRunner::ingest_streams`] writes a prompt's final streams into.
+struct Streams {
+    _buffers: [CudaSlice<u8>; 3],
+    out: StreamsOut,
+}
+
+impl Streams {
+    fn new(stream: &Arc<CudaStream>, program: &DecodeProgram<'_>, memory: &DecodeMemory, prompt: usize) -> Result<Self> {
+        let chunk = memory.chunk().context("the prompt's final streams need a chunk plan")?;
+        let sizes = StreamsOut::sizes(program, chunk, u32::try_from(prompt)?)?;
+        let buffers = sizes.map(|b| stream.alloc_zeros::<u8>(b as usize));
+        let [a, b, c] = buffers;
+        let buffers = [a?, b?, c?];
+        let span = |b: &CudaSlice<u8>| Span { ptr: b.device_ptr(stream).0, bytes: b.len() as u64 };
+        let out = StreamsOut { streams: span(&buffers[0]), injections: span(&buffers[1]), normalized: span(&buffers[2]) };
+        Ok(Self { _buffers: buffers, out })
+    }
+}
+
+/// A prompt the target has taken in ([`prompt`]): its first output token, and what the rest of the
+/// run needs.
+pub struct Prompted {
+    pub first: u32,
+    /// The target's prompt: with chunks the target alone, token by token with the MTP prefill beside it.
+    pub target_secs: f64,
+    started: std::time::Instant,
+    prefill: MtpPrefill,
+    /// With chunks, every position's final streams, which the MTP prefill reads in [`finish`].
+    streams: Option<Streams>,
+}
+
+/// The first part of [`run`]: sets up the arena (zeroed, the MTP norms widened, the round's tables
+/// for `stop_tokens`, the header) and takes `prompt` in. With `chunked` and a chunk plan in `memory`
+/// ([`DecodeMemory::prepare_round_chunked`]) the prompt goes in as chunks and the MTP layer has not
+/// run yet; otherwise one target step per position with the MTP prefill beside it.
 ///
 /// # Safety
-/// `graph` and `programs` come from [`capture`] over a memory prepared for `program` with room
-/// for `prompt.len() + steps - 1` committed positions; every prompt token is below the vocabulary.
+/// As [`run`].
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn run(
+pub unsafe fn prompt(
     graph: &mut DecodeGraph<'_>, programs: Programs, program: &DecodeProgram<'_>, memory: &DecodeMemory, checkpoint: &Checkpoint,
-    prompt: &[u32], steps: usize, sampled: Option<Sampled>, stop_tokens: &[u32],
-) -> Result<Run> {
-    ensure!(!prompt.is_empty() && steps > 0, "need a prompt and at least one step");
+    prompt: &[u32], sampled: Option<Sampled>, stop_tokens: &[u32], chunked: Option<&mut Chunked<'_>>,
+) -> Result<Prompted> {
+    ensure!(!prompt.is_empty(), "need a prompt");
     ensure!(sampled.is_some() == programs.sample, "the round was captured {} sampling", if programs.sample { "with" } else { "without" });
     let m = &program.plan.model;
     graph.zero_arena()?;
@@ -127,29 +178,103 @@ pub unsafe fn run(
     }
     let table = &memory.weights().ple_table;
     let hash = PleHash::new(m, checkpoint, table)?;
-    let mut reader = PleReader::new(PleReader::MAX_DEPTH)?;
-    let (count, bytes) = table.gather_size(1)?;
-    let (mut ids, mut packed) = (Vec::with_capacity(count), vec![0u8; usize::try_from(bytes)?]);
     let prefill = MtpPrefill::new(program, programs.group, programs.single, prompt, true)?;
-    let t0 = std::time::Instant::now();
-    for (pos, &token) in prompt.iter().enumerate() {
-        graph.write_header("token", &token.to_le_bytes())?;
-        hash.rows(&prompt[..=pos], &mut ids)?;
-        reader.gather(table, checkpoint, &ids, &mut packed)?;
-        graph.write_ple_rows(&packed)?;
-        unsafe {
-            graph.replay().with_context(|| format!("the target's step at {pos}"))?;
-            prefill.after_step(graph, pos)?;
+    let mut ids = Vec::new();
+    match (chunked, memory.chunk()) {
+        (Some(c), Some(chunk)) => {
+            let mut reader = PleReader::with_threads(PleReader::MAX_DEPTH, PleReader::CHUNK_THREADS)?;
+            let streams = Streams::new(c.engine.stream(), program, memory, prompt.len())?;
+            let mut runner = ChunkRunner::new(c.engine, c.generated, program, c.step, memory, graph.device(), chunk)?;
+            c.engine.stream().synchronize()?;
+            drop(c.admission.take());
+            let started = std::time::Instant::now();
+            // SAFETY: the decode graph is lent to the runner, so nothing else uses its memory, which
+            // holds no ingested position; `streams` holds the whole prompt's rows.
+            unsafe {
+                runner.ingest_streams(prompt, |range, out| {
+                    hash.chunk_rows(prompt, range, &mut ids)?;
+                    reader.gather(table, checkpoint, &ids, out)
+                }, &streams.out)
+            }?;
+            let first = runner.token()?;
+            Ok(Prompted { first, target_secs: started.elapsed().as_secs_f64(), started, prefill, streams: Some(streams) })
+        }
+        (chunked, _) => {
+            drop(chunked.and_then(|c| c.admission.take()));
+            let mut reader = PleReader::new(PleReader::MAX_DEPTH)?;
+            let (_, bytes) = table.gather_size(1)?;
+            let mut packed = vec![0u8; usize::try_from(bytes)?];
+            let started = std::time::Instant::now();
+            for (pos, &token) in prompt.iter().enumerate() {
+                graph.write_header("token", &token.to_le_bytes())?;
+                hash.rows(&prompt[..=pos], &mut ids)?;
+                reader.gather(table, checkpoint, &ids, &mut packed)?;
+                graph.write_ple_rows(&packed)?;
+                unsafe {
+                    graph.replay().with_context(|| format!("the target's step at {pos}"))?;
+                    prefill.after_step(graph, pos)?;
+                }
+            }
+            let first = graph.read(Buffer::Header("token"))?;
+            let first = u32::from_le_bytes(first[..4].try_into()?);
+            Ok(Prompted { first, target_secs: started.elapsed().as_secs_f64(), started, prefill, streams: None })
         }
     }
-    let first = graph.read(Buffer::Header("token"))?;
-    let first = u32::from_le_bytes(first[..4].try_into()?);
-    let ttft_secs = t0.elapsed().as_secs_f64();
+}
+
+/// The rest of [`run`] after [`prompt`]: with chunks the MTP prefill from the prompt's final
+/// streams, then the first round's inputs and rounds until `steps` output tokens in all or a stop
+/// token. The arena must hold what [`prompt`] left (or a copy of it, [`DecodeGraph::write_arena`]).
+///
+/// # Safety
+/// As [`run`], with `prompted` from [`prompt`] on the same graph, programs and memory.
+pub unsafe fn finish(
+    graph: &mut DecodeGraph<'_>, programs: Programs, program: &DecodeProgram<'_>, prompted: Prompted, steps: usize, stop_tokens: &[u32],
+) -> Result<Run> {
+    ensure!(steps > 0, "need at least one step");
+    let Prompted { first, target_secs, started, prefill, streams } = prompted;
+    let streams_at = streams.as_ref().map(|s| s.out.streams.ptr);
+    let mtp_secs = match streams_at {
+        Some(at) => {
+            // SAFETY: the queued chunks wrote every row of `streams`, which lives to the end.
+            unsafe { prefill.from_streams(graph, at) }?;
+            graph.read(Buffer::Header("token"))?;
+            Some(started.elapsed().as_secs_f64() - target_secs)
+        }
+        None => None,
+    };
+    let ttft_secs = started.elapsed().as_secs_f64();
     // A first token that is a stop token ends the run before any round.
     let budget = if stop_tokens.contains(&first) { 0 } else { steps - 1 };
-    prefill.first_round(graph)?;
+    // SAFETY: `streams` holds the prompt's rows and lives to the end of the run.
+    unsafe { prefill.first_round_from(graph, streams_at) }?;
     graph.write_header("remaining", &i32::try_from(budget)?.to_le_bytes())?;
     let t1 = std::time::Instant::now();
-    let outcome = run_rounds(&mut DeviceRounds { graph, round: programs.round, drafts: programs.drafts }, programs.drafts, budget, m.vocab)?;
-    Ok(Run { first, ttft_secs, outcome, decode_secs: t1.elapsed().as_secs_f64() })
+    let outcome = run_rounds(&mut DeviceRounds { graph, round: programs.round, drafts: programs.drafts }, programs.drafts, budget, program.plan.model.vocab)?;
+    let decode_secs = t1.elapsed().as_secs_f64();
+    drop(streams);
+    Ok(Run { first, ttft_secs, mtp_secs, outcome, decode_secs })
+}
+
+/// Runs `prompt` and `steps` output tokens in all (the first from the prefill, the rest from
+/// rounds) from a zeroed arena, stopping early at any of `stop_tokens`: [`prompt`], then [`finish`].
+/// With `chunked` and a chunk plan in `memory` ([`DecodeMemory::prepare_round_chunked`]), the
+/// prompt goes in as chunks.
+///
+/// # Safety
+/// `graph` and `programs` come from [`capture`] over a memory prepared for `program` with room
+/// for `prompt.len() + steps - 1` committed positions; every prompt token is below the vocabulary;
+/// `chunked` names what the graph was captured from, on the engine's own stream with cudarc's
+/// event tracking off (prompt chunks are captured graphs).
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn run(
+    graph: &mut DecodeGraph<'_>, programs: Programs, program: &DecodeProgram<'_>, memory: &DecodeMemory, checkpoint: &Checkpoint,
+    prompt: &[u32], steps: usize, sampled: Option<Sampled>, stop_tokens: &[u32], chunked: Option<&mut Chunked<'_>>,
+) -> Result<Run> {
+    ensure!(steps > 0, "need at least one step");
+    // SAFETY: the caller's.
+    unsafe {
+        let prompted = self::prompt(graph, programs, program, memory, checkpoint, prompt, sampled, stop_tokens, chunked)?;
+        finish(graph, programs, program, prompted, steps, stop_tokens)
+    }
 }

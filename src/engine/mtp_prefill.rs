@@ -91,11 +91,40 @@ impl MtpPrefill {
     /// As [`super::graph::DecodeGraph::replay_also`]: the step at `p` has been enqueued on the
     /// graph's stream and every prompt token is below the vocabulary.
     pub unsafe fn after_step(&self, graph: &mut super::graph::DecodeGraph<'_>, p: usize) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.feed(graph, p, None) }
+    }
+
+    /// The whole MTP prefill from the prompt's final streams at `streams`, one position's after
+    /// another (task 5.5): what [`Self::after_step`] does at every position, after the prompt went in
+    /// as chunks ([`super::chunk::ChunkRunner::ingest_streams`]).
+    ///
+    /// # Safety
+    /// As [`Self::after_step`] after the prompt's last step, and `streams` must hold the final streams
+    /// of every prompt position, `[positions][streams][hidden]` BF16, as live device memory of the
+    /// graph's context that stays allocated until the queued work has run.
+    pub unsafe fn from_streams(&self, graph: &mut super::graph::DecodeGraph<'_>, streams: u64) -> Result<()> {
+        for p in 0..self.prompt.len() {
+            // SAFETY: the caller's; position p's streams are row p.
+            unsafe { self.feed(graph, p, Some(streams + p as u64 * self.stream_bytes)) }?;
+        }
+        Ok(())
+    }
+
+    /// Position `p`'s part of the MTP prefill, its final streams read from `source` (a device
+    /// address) or, without one, from the step's `Output(MixFinal, "wide")`.
+    unsafe fn feed(&self, graph: &mut super::graph::DecodeGraph<'_>, p: usize, source: Option<u64>) -> Result<()> {
         use Buffer::{Output, View};
         if p + 1 >= self.prompt.len() {
             return Ok(());
         }
-        let streams = Output(Stage::MixFinal, "wide");
+        let copy = |graph: &mut super::graph::DecodeGraph<'_>, dst: Buffer| -> Result<()> {
+            match source {
+                // SAFETY: the caller's.
+                Some(src) => unsafe { graph.copy_in(src, dst, self.stream_bytes) },
+                None => graph.copy(Output(Stage::MixFinal, "wide"), dst, self.stream_bytes),
+            }
+        };
         let tokens = |from: usize, n: usize| -> Vec<u8> { self.prompt[from + 1..from + 1 + n].iter().flat_map(|&t| (t as i32).to_le_bytes()).collect() };
         if p < self.grouped {
             let rows = MTP_PREFILL_ROWS as usize;
@@ -105,7 +134,7 @@ impl MtpPrefill {
                 graph.write(Output(st, "tokens"), &tokens(p, rows))?;
                 graph.write(View(st, "positions", 0), &position_slots(p, rows)?)?;
             }
-            graph.copy(streams, View(st, "hidden", row as u64 * self.stream_bytes), self.stream_bytes)?;
+            copy(graph, View(st, "hidden", row as u64 * self.stream_bytes))?;
             if row + 1 == rows {
                 unsafe { graph.replay_also(self.group) }.with_context(|| format!("the MTP prefill's group at {}", p + 1 - rows))?;
             }
@@ -113,7 +142,7 @@ impl MtpPrefill {
             let st = Stage::Mtp { part: MtpPart::Input, rows: 1 };
             graph.write(Output(st, "tokens"), &tokens(p, 1))?;
             graph.write(View(st, "positions", 0), &position_slots(p, 1)?)?;
-            graph.copy(streams, Output(st, "hidden"), self.stream_bytes)?;
+            copy(graph, Output(st, "hidden"))?;
             unsafe { graph.replay_also(self.single) }.with_context(|| format!("the MTP prefill at {p}"))?;
         }
         Ok(())
@@ -123,9 +152,24 @@ impl MtpPrefill {
     /// streams at P - 1 and the pending token y into the catch-up's row 0, the catch-up's
     /// positions P - 1..P - 1 + k, and j = 0.
     pub fn first_round(&self, graph: &mut super::graph::DecodeGraph<'_>) -> Result<()> {
+        // SAFETY: no address is read.
+        unsafe { self.first_round_from(graph, None) }
+    }
+
+    /// [`Self::first_round`] with the target's streams at P - 1 read from row P - 1 of the final
+    /// streams at `streams` ([`Self::from_streams`]) when given.
+    ///
+    /// # Safety
+    /// As [`Self::from_streams`] for `streams`.
+    pub unsafe fn first_round_from(&self, graph: &mut super::graph::DecodeGraph<'_>, streams: Option<u64>) -> Result<()> {
         use Buffer::{Header, Output, Scratch, Wide};
         let rows = self.drafts + 1;
-        graph.copy(Output(Stage::MixFinal, "wide"), Wide(Stage::MixFinal, "wide", rows), self.stream_bytes)?;
+        let row0 = Wide(Stage::MixFinal, "wide", rows);
+        match streams {
+            // SAFETY: the caller's; row P - 1 is the prompt's last position.
+            Some(base) => unsafe { graph.copy_in(base + (self.prompt.len() as u64 - 1) * self.stream_bytes, row0, self.stream_bytes) }?,
+            None => graph.copy(Output(Stage::MixFinal, "wide"), row0, self.stream_bytes)?,
+        }
         graph.copy(Header("token"), Output(Stage::Mtp { part: MtpPart::Input, rows }, "tokens"), 4)?;
         graph.write(Wide(Stage::Embed, "positions", rows), &position_slots(self.prompt.len() - 1, rows as usize)?)?;
         graph.write(Scratch("accepted"), &0i32.to_le_bytes())

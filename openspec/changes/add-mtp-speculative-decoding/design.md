@@ -194,6 +194,15 @@ and per-row attention, the same program as the catch-up at another width. The ro
 grouped prefill GEMM (`plan.rs` notes this), and quantizing their activations to reuse the W4A4 prefill GEMM would
 change the model's math.
 
+**With prompt chunks (task 5.5).** Since SHA-1361, `generate` ingests a Flash Next prompt in chunks of up to 16,384
+tokens and runs decode's final mixer for the last token only, so the target's final streams of the other positions
+exist only inside a chunk, which the next chunk overwrites. The chunk runner borrows the decode memory, so the MTP lists
+(captured on the decode graph) cannot replay between chunks. After each chunk, `hc_down_pre_m8` (the combine of the
+width down, SHA-1336, bitwise the M = 1 kernel's `state_out` per token) therefore writes every row's final streams into
+one buffer of P × 20,480 bytes; the chunk stores injections as `[tokens][streams]` and the kernel reads them at stride
+YS, so one 2D copy restrides them first, and a chunk of fewer than 8 rows runs decode's final mixer row by row. Once the
+prompt is in, the MTP lists run from that buffer as above. `--token-by-token` keeps the per-step MTP prefill.
+
 **Cost.** Unknown; at an unverified ~1.5 ms per group of 8, a 4K prompt adds about 0.8 s to time to first token.
 Task 6.3 measures it. If it exceeds 10% of the prompt's prefill time, a W4A16 grouped prefill GEMM is filed.
 

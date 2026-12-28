@@ -134,7 +134,12 @@ pub struct SpecReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
     pub prompt_tokens: usize,
+    /// From the prompt to the first round: the target's prompt and the MTP prefill.
     pub ttft_ms: f64,
+    /// With the prompt in chunks, the part of `ttft_ms` the MTP prefill took after them; without
+    /// (`--token-by-token`) it runs beside the target's steps and has no time of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp_prefill_ms: Option<f64>,
     /// Tokens emitted by the rounds (the first token, from the prefill, is not counted).
     pub decode_tokens: usize,
     pub decode_secs: f64,
@@ -151,14 +156,14 @@ pub struct SpecReport {
 }
 
 impl SpecReport {
-    /// The report of a run whose prefill gave `first` after `ttft_ms` and whose rounds gave
-    /// `outcome` in `decode_secs`.
+    /// The report of a run whose prefill gave `first` after `ttft_ms` (`mtp_prefill_ms` of it the
+    /// MTP prefill's after prompt chunks) and whose rounds gave `outcome` in `decode_secs`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(drafts: u32, index_share: bool, temperature: f32, seed: Option<u64>, prompt_tokens: usize, ttft_ms: f64,
-               first: u32, outcome: &Outcome, decode_secs: f64) -> Self {
+               mtp_prefill_ms: Option<f64>, first: u32, outcome: &Outcome, decode_secs: f64) -> Self {
         let rounds = outcome.rounds.max(1) as f64;
         Self {
-            drafts, index_share, temperature, seed, prompt_tokens, ttft_ms,
+            drafts, index_share, temperature, seed, prompt_tokens, ttft_ms, mtp_prefill_ms,
             decode_tokens: outcome.tokens.len(),
             decode_secs,
             decode_tok_s: if decode_secs > 0.0 { outcome.tokens.len() as f64 / decode_secs } else { 0.0 },
@@ -175,7 +180,11 @@ impl SpecReport {
     pub fn lines(&self) -> Vec<String> {
         let acceptance: Vec<String> = self.acceptance.iter().map(|a| format!("{a:.3}")).collect();
         vec![
-            format!("Flash Next --mtp {}: {:.1} ms to first token ({} prompt tokens)", self.drafts, self.ttft_ms, self.prompt_tokens),
+            match self.mtp_prefill_ms {
+                Some(mtp) => format!("Flash Next --mtp {}: {:.1} ms to first token ({} prompt tokens in chunks; {mtp:.1} ms of it the MTP prefill)",
+                    self.drafts, self.ttft_ms, self.prompt_tokens),
+                None => format!("Flash Next --mtp {}: {:.1} ms to first token ({} prompt tokens, token by token)", self.drafts, self.ttft_ms, self.prompt_tokens),
+            },
             format!("decode: {:.2} tok/s ({} tokens in {:.3} s), {} rounds ({} replayed), {:.3} emitted per round",
                 self.decode_tok_s, self.decode_tokens, self.decode_secs, self.rounds, self.replays, self.mean_emitted_per_round),
             format!("acceptance by draft position: {}", acceptance.join(" / ")),

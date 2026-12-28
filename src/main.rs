@@ -334,25 +334,27 @@ struct Sampling {
 
 /// `generate --mtp`: plans, binds and admits speculative decode before CUDA starts (task 2.2; spec
 /// weight-loading), so a load that does not fit is refused before any weight is copied; then loads
-/// the model, captures the step and every speculative program, takes the prompt one target step
-/// per position with the MTP prefill beside it (task 5.2, design D7) and runs rounds in batches,
-/// reading the result ring once per batch (task 5.3, D8). Prints, and with `--json` writes, the
-/// throughput and acceptance (spec speculative-decoding).
+/// the model, captures the step and every speculative program, takes the prompt in chunks with
+/// the MTP prefill after it (task 5.5, design D7; with `token_by_token`, one target step per
+/// position with the MTP prefill beside it, task 5.2) and runs rounds in batches, reading the result
+/// ring once per batch (task 5.3, D8). Prints, and with `--json` writes, the throughput and
+/// acceptance (spec speculative-decoding).
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn speculate_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
-    tokenizer: Option<&std::path::Path>, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
+    tokenizer: Option<&std::path::Path>, token_by_token: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
     drafts: u32, index_share: bool, json: Option<(&std::path::Path, &[&std::path::Path])>,
 ) -> Result<()> {
-    use sparkforge::engine::{memory::DecodeMemory, program::DecodeProgram, speculate};
+    use anyhow::Context;
+    use sparkforge::engine::{memory::DecodeMemory, prefill::{ChunkPlan, CHUNK_TOKENS}, program::DecodeProgram, speculate};
     anyhow::ensure!(!prompt.is_empty() && steps > 0, "need a prompt and at least one step");
     anyhow::ensure!(prompt.iter().all(|&t| t < spec.vocab), "a prompt token is past the vocabulary of {}", spec.vocab);
     let capacity = u32::try_from(prompt.len().checked_add(steps - 1)
         .ok_or_else(|| anyhow::anyhow!("Flash Next decode capacity overflows"))?)?;
     let room = capacity.checked_add(drafts + 1).filter(|&r| r <= spec.max_pos).ok_or_else(|| anyhow::anyhow!(
         "{capacity} positions and {} provisional ones exceed max_position_embeddings {}", drafts + 1, spec.max_pos))?;
-    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: room, verify_rows: vec![], mtp: Some(drafts) }, storage)?;
+    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: room, verify_rows: vec![], mtp: Some(drafts) }, storage)?;
     for note in plan.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
     }
@@ -360,7 +362,16 @@ fn speculate_flash_next(
     let program = DecodeProgram::from_resolved_plan(&plan)?;
     let sample = sampling.temperature > 0.0;
     let bound = program.bind_speculation(&manifest, sample, index_share)?;
-    let memory = DecodeMemory::prepare_round(&program, &bound, checkpoint, capacity)?;
+    // The step's own launches, which prompt chunks read (the graph's main capture).
+    let step = program.bind_with_sampling(&manifest, sample)?;
+    let memory = if token_by_token {
+        DecodeMemory::prepare_round(&program, &bound, checkpoint, capacity)?
+    } else {
+        let chunk = ChunkPlan::new(&program, &step, u32::try_from(prompt.len())?).and_then(|chunk| chunk.require_complete().map(|()| chunk))
+            .context("this model's prompt cannot run in chunks; --token-by-token ingests it with decode's kernels")?;
+        println!("prefill plan: chunks of up to {} tokens, the MTP prefill after them", chunk.tokens());
+        DecodeMemory::prepare_round_chunked(&program, &bound, checkpoint, capacity, chunk, u32::try_from(prompt.len())?)?
+    };
     let seed = if sample {
         use std::io::Read;
         Some(match sampling.seed {
@@ -379,13 +390,18 @@ fn speculate_flash_next(
     println!("--mtp {drafts} (index sharing {}): admitted {:.2} GiB of weights (PLE table resident) and {:.2} GiB of arena ({} positions, {} state slots)",
         if index_share { "on" } else { "off" }, gib(memory.weights().bytes), gib(memory.arena().bytes()), room, drafts + 2);
     let engine = sparkforge::runtime::Engine::load(&manifest, cuda_include)?;
-    let stream = engine.ctx().new_stream()?;
+    // SAFETY: everything below runs on the engine's one new stream. cudarc's events would be recorded
+    // inside the prompt chunks' graphs.
+    unsafe { engine.ctx().disable_event_tracking() };
+    let engine = engine.on_new_stream()?;
+    let stream = engine.stream().clone();
     let device = memory.allocate(&stream, checkpoint, &admission)?;
-    drop(admission);
     println!("load: checkpoint opened in {open_secs:.1} s, weights copied in {:.1} s and read back in {:.1} s",
         device.weights.load_secs, device.weights.verify_secs);
     // The binders and the arena use the same manifest, exact checkpoint, and address layout.
     let (mut graph, programs) = unsafe { speculate::capture(&engine, stream, &program, &manifest, &memory, device, sample, index_share, pdl)? };
+    // The chunks' own memory is allocated under the same admission, which the run lets go after it.
+    let mut chunked = speculate::Chunked { engine: &engine, generated: &manifest, step: &step, admission: Some(admission) };
     if let Some(seed) = seed {
         println!("temperature: {}, seed: {seed}", sampling.temperature);
     }
@@ -395,9 +411,9 @@ fn speculate_flash_next(
     let sampled = seed.map(|seed| speculate::Sampled { temperature: f64::from(sampling.temperature), seed });
     // The capacity holds the prompt and every output token, and the plan's room the round's
     // provisional positions past them.
-    let run = unsafe { speculate::run(&mut graph, programs, &program, &memory, checkpoint, prompt, steps, sampled, &[])? };
+    let run = unsafe { speculate::run(&mut graph, programs, &program, &memory, checkpoint, prompt, steps, sampled, &[], Some(&mut chunked))? };
     let mut report = sparkforge::speculation::SpecReport::new(drafts, index_share, sampling.temperature, seed, prompt.len(),
-        run.ttft_secs * 1e3, run.first, &run.outcome, run.decode_secs);
+        run.ttft_secs * 1e3, run.mtp_secs.map(|s| s * 1e3), run.first, &run.outcome, run.decode_secs);
     for line in report.lines() {
         println!("{line}");
     }
@@ -660,7 +676,7 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
         sparkforge::speculation::Decode::Mtp { drafts, index_share } => {
             anyhow::ensure!(check == 0 && bench_ctx.is_empty() && bench_prefill.is_empty(),
                 "--mtp decodes text without reference checks or benchmarks");
-            return speculate_flash_next(&spec, &ck, opened.elapsed().as_secs_f64(), prompt, steps, tokenizer, cuda_include, sampling, pdl, storage,
+            return speculate_flash_next(&spec, &ck, opened.elapsed().as_secs_f64(), prompt, steps, tokenizer, token_by_token, cuda_include, sampling, pdl, storage,
                 drafts, index_share, json.map(|p| (p, inputs.as_slice())));
         }
     }
