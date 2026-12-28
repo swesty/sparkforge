@@ -20,6 +20,24 @@ framework (`~/.claude/CLAUDE.md`) by **scope**. Read this before multi-step work
   experiment for each unverified one, looks up newer sm_120/sm_121 work, and writes the findings back
   to the kernel's playbook.
 
+## Keeping local docs & capstone report current
+
+When a PR merges a kernel change, changes a headline decode/prefill number, or adds a new GB10
+hardware measurement, update the affected local documentation before closing the ticket (either in
+the same PR or an immediate doc follow-up):
+
+- **`README.md` ("Where it stands")** and **`docs/performance.md` (§1 headline tables & §5 merge status)**:
+  keep decode/prefill tables, byte budget, and merged vs. open status in sync with `main`.
+- **`docs/kernels.md`**: record new or changed per-kernel numbers with commit/PR and host provenance.
+- **`knowledge/gb10.md` and `knowledge/playbooks/*.md`**: record new hardware measurements or
+  kernel-class lessons with explicit provenance labels (`measured`, `published`, `code`, `unverified`).
+  Run `cargo test --test knowledge` after editing `knowledge/`.
+- **Capstone report & interactive visualizer (`~/Developer/Kernel-Engg/capstone/`):** when milestone
+  numbers change (e.g., E2E 16K prefill `SHA-1361`/`SHA-757`/`SHA-778`, MTP `SHA-775`, context
+  sweeps, or new hardware ceilings), follow `~/Developer/Kernel-Engg/capstone/AGENTS.md` to update
+  `scripts/generate_figures.py`, regenerate PDF/SVG figures, update the LaTeX sections and tracker,
+  and refresh `https://pages.swesty.net/kernels/qwen3.8-flash-next/`.
+
 ## Experiment inputs and GB10 runs (sparkforge-probes)
 
 - **Where they live:** a separate private repo, `sparkforge-probes`: Gitea
