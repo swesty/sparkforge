@@ -236,7 +236,8 @@ decode and time to first token). In order of tokens/s at stake:
 
 1. **Done:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915) and PDL (SHA-948).
 2. **Close the decode byte budget:** 12-bit storage is in (SHA-916), and so are the HyperConnection and router work (SHA-941,
-   SHA-942). Open: MoE gate/up and down (SHA-804), MXFP8 wave tails (SHA-943) and `gemv_gdn_in_proj` (SHA-974).
+   SHA-942). Open: MoE gate/up and down (SHA-804) and MXFP8 wave tails (SHA-943). A
+   `gemv_gdn_in_proj` with 960-thread, 15 KB blocks was faster alone but slowed the step, so it was not built (SHA-974).
 3. **Speculative decoding** (SHA-775) to compete with vLLM's MTP k=4 numbers.
 4. **Flash Next prefill:** the prompt kernels are merged (SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, SHA-1360, SHA-1364). Left:
    run them all from `generate` and measure (SHA-1361). Target: cold 16K prefill under 1.5 s (vLLM: 4.70 s).
