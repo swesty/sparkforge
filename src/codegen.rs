@@ -5138,12 +5138,12 @@ fn moe_router_width_source(r: &crate::plan::MoeRouterPlan, w: &crate::plan::MoeR
         ("M", w.rows.to_string()), ("UMAX", w.u_max.to_string())])
 }
 
-/// The width routers of `p` (`Plan::moe_router_widths`), appended when the M = 1 router was
-/// generated.
+/// The width routers of `p` (`Plan::router_widths`: the target's and the MTP layer's), appended
+/// when the M = 1 router was generated.
 fn router_width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     let Some(r) = &p.moe_router else { return };
     if !kernels.iter().any(|k| k.entry == "moe_router" && k.status == "generated") { return; }
-    for w in &p.moe_router_widths {
+    for w in &p.router_widths() {
         *src += &moe_router_width_source(r, w);
         kernels.push(KernelEntry { entry: format!("moe_router_m{}", w.rows), file: "model.cu".into(), grid: [w.ctas, 1, 1], block: r.warps * 32,
             dyn_smem: w.smem_bytes, status: "generated", args: MOE_ROUTER_ROWS_ARGS.to_vec() });

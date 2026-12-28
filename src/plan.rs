@@ -2440,6 +2440,19 @@ impl Plan {
         self.gemv.iter().chain(self.mtp.iter().flat_map(|m| &m.gemv))
     }
 
+    /// The width routers codegen emits: the target's (`moe_router_widths`), then the MTP layer's
+    /// at widths the target lacks (the MTP prefill's 8 rows). The MTP layer runs the target's router
+    /// kernel at each width, so one kernel serves both.
+    pub fn router_widths(&self) -> Vec<MoeRouterWidth> {
+        let mut all = self.moe_router_widths.clone();
+        for w in self.mtp.iter().flat_map(|m| &m.moe_router_widths) {
+            if !all.iter().any(|a| a.rows == w.rows) {
+                all.push(w.clone());
+            }
+        }
+        all
+    }
+
     /// The decode GEMVs' width variants: the main model's, then the MTP layer's when it is planned.
     pub fn decode_gemv_widths(&self) -> impl Iterator<Item = &GemvPlan> {
         self.gemv_widths.iter().chain(self.mtp.iter().flat_map(|m| &m.gemv_widths))

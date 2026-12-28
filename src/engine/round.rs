@@ -26,7 +26,7 @@
 //! 7. **Select** (D3): `state_select` copies the state of verify row j into the committed slots.
 //!
 //! The host writes the round's tables once ([`write_round_tables`]); the first round's inputs (the
-//! prefill's last streams and position, y, j = 0) are task 5.2's.
+//! prefill's last streams and position, y, j = 0) are [`super::mtp_prefill::MtpPrefill::first_round`]'s.
 use super::arena::Arena;
 use super::binding::{Binder, BoundDecode, Buffer};
 use super::mtp::MtpInputs;
@@ -140,10 +140,14 @@ impl DecodeProgram<'_> {
 
     /// Everything speculative decode runs over one arena, for its memory
     /// ([`super::memory::DecodeMemory::prepare_round`]): the decode step (the prompt's last
-    /// position and plain steps), the MTP load (the widened norms, D11) and the round.
+    /// position and plain steps), the MTP load (the widened norms, D11), the MTP prefill at 8 rows
+    /// and one (D7, [`super::mtp_prefill`]) and the round.
     pub fn bind_speculation<'a>(&self, generated: &'a Generated, sample: bool, index_share: bool) -> Result<BoundDecode<'a>> {
         let mut all = self.bind_with_sampling(generated, sample)?;
         all.extend(self.bind_mtp_load(generated)?);
+        for part in self.bind_mtp_prefill(generated)? {
+            all.extend(part);
+        }
         all.extend(self.bind_round(generated, sample, index_share)?);
         all.require_complete()?;
         Ok(all)

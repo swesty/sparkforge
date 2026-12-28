@@ -36,7 +36,12 @@ See proposal.md for motivation. The state this design starts from, at main `8f9d
   speculative config's own `index_share_for_mtp_iteration` overrides it either way (`config/speculative.py:1694`).
   The spark-5 lane itself no longer runs MTP: its launcher replaces `{"method":"mtp","num_speculative_tokens":4}`
   with DFlash2 (`incoai/Qwen3.8-Flash-Next-DFlash2`, 7 draft tokens; lane log 2026-12-28), so the lane cannot show
-  the sharing path.
+  the sharing path. The baseline this change is compared with (51.60 tok/s; acceptance 0.778 / 0.567 / 0.398 / 0.287)
+  was measured on the lane while it still served MTP k = 4: probes `SHA-884-dflash2-acceptance`, run 1
+  (`mtp4-live`, 2026-12-18), whose `results/run1/live-spec.txt` records `{"method":"mtp","num_speculative_tokens":4}`,
+  over `bench.py`'s four prompts (code, math, prose, chat; thinking off; temperature 0; at most 384 tokens). The lane
+  moved to DFlash2 on 2026-12-19 (run 9), and the MTP container is kept, stopped, as `vllm_qwen38_next-mtp`
+  (measured).
 - **Parent design** `add-inference-engine`: decision 3 (one graph per speculative step, accept on the device, result
   ring), decision 6 (speculation needs the resident PLE table), decision 8 (committed length, provisional room of
   k + 1, shape-invariant math, token history on the device, state snapshots).

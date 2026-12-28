@@ -291,6 +291,24 @@ impl<'a> DecodeGraph<'a> {
         result.with_context(|| format!("writing decode graph buffer {buffer:?}"))
     }
 
+    /// Copy the first `bytes` bytes of arena buffer `src` to the start of `dst` on the device,
+    /// ordered after earlier work and before the next replay on the same stream (the target's
+    /// streams into an MTP input row, the pending token into the catch-up's token list).
+    pub fn copy(&mut self, src: Buffer, dst: Buffer, bytes: u64) -> Result<()> {
+        ensure!(!self.failed, "decode graph is unusable after a CUDA failure");
+        let arena = self.memory.arena();
+        let (from, to) = (arena.range(src)?, arena.range(dst)?);
+        ensure!(bytes <= from.end - from.start && bytes <= to.end - to.start, "copying {bytes} bytes from {src:?} to {dst:?} exceeds a slot");
+        ensure!(from.start + bytes <= to.start || to.start + bytes <= from.start, "{src:?} and {dst:?} overlap");
+        let base = self.arena_address();
+        // Both ranges lie in the arena, which outlives the stream's queued work.
+        let result = unsafe {
+            sys::cuMemcpyDtoDAsync_v2(base + to.start, base + from.start, usize::try_from(bytes)?, self.stream.cu_stream()).result()
+        };
+        self.failed = result.is_err();
+        result.with_context(|| format!("copying {src:?} to {dst:?}"))
+    }
+
     /// Enqueue the captured step once, with no individual kernel launches from the host.
     ///
     /// # Safety

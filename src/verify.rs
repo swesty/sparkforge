@@ -27,6 +27,7 @@ mod moe_prefill;
 mod accept;
 mod mtp_input;
 mod draft_selection;
+mod mtp_prefill;
 mod round_graph;
 mod shared_drafts;
 mod mtp_layer;
@@ -44,6 +45,7 @@ fn gcd(a: usize, b: usize) -> usize {
 
 pub use crate::estimate::{max_err, max_err_scaled, token_estimate_us, Row};
 pub use mtp_layer::mtp_layer;
+pub use mtp_prefill::mtp_prefill;
 pub use round_graph::round_graph;
 pub use shared_drafts::shared_drafts;
 pub use verify_pass::verify_pass;
@@ -2896,7 +2898,7 @@ impl Ctx<'_> {
         let Some(r) = self.p.moe_router.clone() else { return Ok(()) };
         // With no width requested, draw nothing: every later check keeps the inputs it gets
         // without --verify-rows.
-        if self.p.moe_router_widths.is_empty() { return Ok(()); }
+        if self.p.router_widths().is_empty() { return Ok(()); }
         let Some((k1, f1)) = kernel(self.g, self.e, "moe_router") else { return Ok(()) };
         let s = self.e.stream().clone();
         let (e, h, topk) = (r.experts as usize, r.hidden as usize, r.topk as usize);
@@ -2907,7 +2909,7 @@ impl Ctx<'_> {
         let row = w[(e - 2) * h..(e - 1) * h].to_vec();
         w[h..2 * h].copy_from_slice(&row);
         let dw = s.memcpy_stod(&w)?;
-        for wr in self.p.moe_router_widths.clone() {
+        for wr in self.p.router_widths() {
             let entry = format!("moe_router_m{}", wr.rows);
             let Some((k, f)) = kernel(self.g, self.e, &entry) else { continue };
             let (m, umax) = (wr.rows as usize, wr.u_max as usize);

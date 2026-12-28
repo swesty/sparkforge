@@ -31,7 +31,7 @@
 ## 5. The round in the runtime
 
 - [x] 5.1 Capture the round graph (catch-up at width k + 1, row-j select, drafts 2..k, verify, accept, `state_select`) once per (k, index sharing); a test replays one round captured and as plain launches from the same state and compares the result ring and state bitwise.
-- [ ] 5.2 Wire MTP prefill (D7: positions 0..P − 2 in groups of 8 after the target prefill) and the first-round setup (B = P − 1, j = 0); a test on the tiny checkpoint checks the MTP cache against per-token MTP passes.
+- [x] 5.2 Wire MTP prefill (D7: positions 0..P − 2 in groups of 8 after the target prefill) and the first-round setup (B = P − 1, j = 0); a test on the tiny checkpoint checks the MTP cache against per-token MTP passes.
 - [ ] 5.3 Run rounds in batches of R and read the result ring once per batch; print tok/s, rounds, mean emitted per round and per-position acceptance, and carry them in `--json` (spec: speculative-decoding); `cargo test` covers the budget ending inside a round and a stop token inside the accepted tokens.
 - [ ] 5.4 Document `generate --mtp`, `--mtp-index-share on|off` (on by default), the resident-PLE requirement and the reported fields in `docs/` and the CLI help; the documented command runs as written on spark-5.
 

@@ -93,19 +93,50 @@ fn flash_next_binds_a_draft_and_the_catch_up() {
     }
 }
 
-/// Only 1 row (a draft) and drafts + 1 (the catch-up) bind, and only with the MTP layer planned.
+/// Only 1 row (a draft), drafts + 1 (the catch-up) and 8 (the MTP prefill) bind, and only with the
+/// MTP layer planned.
 #[test]
 fn the_mtp_program_needs_the_mtp_plan_and_a_round_width() {
     let plan = flash_next(4, Bf16Storage::Auto);
     let g = codegen::generate(&plan);
     let program = DecodeProgram::build(&plan, 1).unwrap();
-    for rows in [0, 2, 8] {
+    for rows in [0, 2, 6, 9] {
         let e = program.bind_mtp(&g, rows).unwrap_err().to_string();
-        assert!(e.contains("1 row (a draft) or 5"), "{e}");
+        assert!(e.contains("1 row (a draft), 5 (the catch-up) or 8"), "{e}");
     }
     let plain = plan::build(&plan.model, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None });
     let program = DecodeProgram::build(&plain, 1).unwrap();
     assert!(program.bind_mtp(&codegen::generate(&plain), 1).unwrap_err().to_string().contains("no MTP layer"));
+}
+
+/// The MTP prefill (design D7) is the catch-up's program at 8 rows: every width class at its `_m8`
+/// variant (fc_hidden over 32 stream vectors as four launches of 8), the sparse-attention kernels
+/// once per row, no head; and its buffers share the arena with the step, a draft and the catch-up.
+#[test]
+fn flash_next_binds_the_mtp_prefill_at_8_rows() {
+    let plan = flash_next(4, Bf16Storage::Auto);
+    let g = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let pre = bind(&program, &g, 8);
+    assert_eq!(entries(&pre, MtpPart::Input, 8), ["mtp_input_norm", "gemv_mtp_fc_embedding_m8", "gemv_mtp_fc_hidden_m8",
+        "gemv_mtp_fc_hidden_m8", "gemv_mtp_fc_hidden_m8", "gemv_mtp_fc_hidden_m8", "mtp_input_add"]);
+    let per_row = ["qsa_index_prep", "qsa_index_select"].repeat(8).into_iter()
+        .chain(["qsa_qk_norm_rope_kv_append"; 8]).chain(["qsa_sparse_attention"; 8]);
+    assert_eq!(entries(&pre, MtpPart::Qsa, 8),
+        ["gemv_mtp_qsa_in_proj_m8"].into_iter().chain(per_row).chain(["gemv_mtp_qsa_o_proj_m8"]).collect::<Vec<_>>());
+    assert_eq!(entries(&pre, MtpPart::Moe, 8), ["moe_router_m8", "mtp_moe_mixed_gate_up_m8", "mtp_moe_mixed_down_m8"]);
+    assert_eq!(entries(&pre, MtpPart::MixFinal, 8), ["gemv_mtp_hc_down_final_m8", "gemv_mtp_hc_up_m8"]);
+    assert!(entries(&pre, MtpPart::Head, 8).is_empty());
+    let mut bound = program.bind(&g).unwrap();
+    for part in [program.bind_mtp_load(&g).unwrap(), bind(&program, &g, 1), bind(&program, &g, 5), pre] {
+        bound.extend(part);
+    }
+    let arena = program.arena(&bound, 4096, 1).unwrap();
+    let st = |part| Stage::Mtp { part, rows: 8 };
+    let bytes = |arg| { let r = arena.range(arg).unwrap(); r.end - r.start };
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::Input), "hidden")), 8 * 4 * 2560 * 2);
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::Input), "tokens")), 8 * 4);
+    assert_eq!(bytes(Buffer::Output(st(MtpPart::Input), "positions")), 8 * 16);
 }
 
 /// The step, the MTP load, a draft and the catch-up share one arena: every buffer they name

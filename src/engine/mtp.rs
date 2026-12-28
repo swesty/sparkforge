@@ -1,7 +1,8 @@
 //! The MTP layer's launch lists (OpenSpec change `add-mtp-speculative-decoding`, task 4.1; designs
 //! D1, D2, D9, D10 and D11).
 //!
-//! One list runs the MTP layer over `rows` rows: one for a draft, drafts + 1 for the catch-up. Its
+//! One list runs the MTP layer over `rows` rows: one for a draft, drafts + 1 for the catch-up, 8
+//! for the MTP prefill (design D7, the catch-up's program at another width). Its
 //! inputs are three buffers of its input stage, row-major: `tokens` (the token whose embedding row
 //! i takes), `hidden` (the streams row i continues: the target's final pre-mixer streams in the
 //! catch-up, the MTP layer's own in a draft) and `positions` (row i's position, one 16-byte slot
@@ -14,6 +15,7 @@
 use super::binding::{Binder, BoundDecode, Buffer, Launch};
 use super::program::{DecodeProgram, MtpPart, Stage};
 use crate::codegen::{Generated, ROW_POSITION_BYTES};
+use crate::plan::MTP_PREFILL_ROWS;
 use anyhow::{bail, ensure, Context, Result};
 
 /// The three MTP mixer norms widened to F32 at load (design D11): the `Buffer::Layer` name of each,
@@ -113,7 +115,8 @@ impl DecodeProgram<'_> {
         Ok(b.bound)
     }
 
-    /// The MTP layer over `rows` rows: 1 (a draft) or drafts + 1 (the catch-up). See the module
+    /// The MTP layer over `rows` rows: 1 (a draft), drafts + 1 (the catch-up) or 8 (the MTP
+    /// prefill). See the module
     /// comment for its inputs and outputs.
     pub fn bind_mtp<'a>(&self, generated: &'a Generated, rows: u32) -> Result<BoundDecode<'a>> {
         self.bind_mtp_from(generated, rows, None)
@@ -141,8 +144,8 @@ impl DecodeProgram<'_> {
         let plan = self.plan;
         let mt = plan.mtp.as_ref().context("the plan has no MTP layer (--mtp)")?;
         ensure!(
-            rows == 1 || rows == mt.drafts + 1,
-            "the MTP layer runs at 1 row (a draft) or {} (the catch-up), not {rows}",
+            rows == 1 || rows == mt.drafts + 1 || rows == MTP_PREFILL_ROWS,
+            "the MTP layer runs at 1 row (a draft), {} (the catch-up) or {MTP_PREFILL_ROWS} (the MTP prefill), not {rows}",
             mt.drafts + 1
         );
         ensure!(!share || rows == 1, "index sharing applies to a draft (1 row), not {rows} rows");
@@ -308,8 +311,8 @@ impl DecodeProgram<'_> {
         ];
         if rows > 1 {
             let mine = mt.moe_router_widths.iter().find(|r| r.rows == rows);
-            let target = plan.moe_router_widths.iter().find(|r| r.rows == rows);
-            ensure!(mine.is_some() && format!("{mine:?}") == format!("{target:?}"),
+            let target = plan.router_widths().into_iter().find(|r| r.rows == rows);
+            ensure!(mine.is_some() && format!("{mine:?}") == format!("{:?}", target.as_ref()),
                 "the MTP router at {rows} rows differs from the target's moe_router_m{rows}, whose kernel it runs");
             route.push(("groups", out(Moe, "groups")));
         }
