@@ -4,9 +4,8 @@
 //! A chunk writes the state that decode keeps (caches, recurrent states, histories, the header) in
 //! decode's own arena, so decode continues from it as if it had ingested the tokens itself. The values
 //! that stages hand to each other are in the chunk's own memory ([`ChunkPlan::values`]), where row t is
-//! the buffer that decode uses for token t. That lets a decode kernel run on one row of a chunk
-//! ([`ChunkBuffers::decode_args`]): the final mixer and the head do, and so do the GDN and QSA stages for
-//! now, one token at a time. They compute what decode computes, at decode's speed.
+//! the buffer that decode uses for token t. That lets the final mixer and the head run on the chunk's
+//! last row with their decode kernels ([`ChunkBuffers::decode_args`]).
 use super::{
     arena::Arena,
     binding::{BoundDecode, Buffer, Launch},
@@ -14,10 +13,26 @@ use super::{
     prefill::ChunkPlan,
     program::{DecodeProgram, Stage},
 };
+use crate::gdn_prefill::{GdnChunk, GdnWeights};
 use crate::hc_prefill::{self, DownWeights, MixerChunk, MixerWeights, PackedRows};
 use crate::input_prefill::{EmbedChunk, Pending, PleChunk, PleWeights, Span};
+use crate::qsa_prefill::{QsaCaches, QsaChunk, QsaWeights};
 use anyhow::{ensure, Context, Result};
 use std::collections::BTreeMap;
+
+/// One of the two MXFP8 projections around a GDN or QSA stage's own kernel: `out` = `input` · Wᵀ, with
+/// the input quantized first.
+#[derive(Debug, Clone, Copy)]
+pub struct Projection {
+    /// BF16 `[tokens][K]`.
+    pub input: Span,
+    /// The input's E4M3 values `[tokens][K]` and scales `[tokens][K / 32]`, written.
+    pub quantized: [Span; 2],
+    /// The weight's values `[N][K]` and scales `[N][K / 32]`.
+    pub weight: [Span; 2],
+    /// BF16 `[tokens][N]`, written.
+    pub out: Span,
+}
 
 /// Device addresses of everything a chunk's launches name.
 pub struct ChunkBuffers<'a> {
@@ -38,6 +53,9 @@ impl<'a> ChunkBuffers<'a> {
         arena_base: u64, values_base: u64, weights: &[Span],
     ) -> Result<Self> {
         bound.require_complete()?;
+        for item in &program.stages {
+            ensure!(bound.launches.iter().any(|l| l.stage == item.stage), "the bindings have no launch for {:?}: they are another program's", item.stage);
+        }
         let plans = &memory.weights().buffers;
         ensure!(plans.len() == weights.len(), "{} weights are loaded, the plan has {}", weights.len(), plans.len());
         let mut named = BTreeMap::new();
@@ -73,33 +91,25 @@ impl<'a> ChunkBuffers<'a> {
         Ok(Span { ptr: base.checked_add(range.start).context("a device address overflows")?, bytes: range.end - range.start })
     }
 
-    /// The pointers of a decode launch that works on token `row` of the chunk: that row of the values
-    /// that chunk stages hand to each other, and decode's own buffer for everything else.
+    /// The pointers of a launch of the final mixer or the head that works on token `row` of the chunk:
+    /// that row of the values that chunk stages hand on, and decode's own buffer for everything else.
     pub fn decode_args(&self, launch: &Launch<'_>, row: u32) -> Result<Vec<u64>> {
+        ensure!(matches!(launch.stage, Stage::MixFinal | Stage::Head), "{:?} does not run with decode's kernels in a chunk", launch.stage);
         ensure!(row < self.chunk.tokens(), "row {row} is outside a chunk of {} tokens", self.chunk.tokens());
         let streams = self.program.plan.model.hybrid.as_ref().context("a prompt chunk needs a hybrid model")?.hc.streams;
-        // The chunk plan also names what chunk kernels keep within a stage; decode's kernels have their own.
-        let handed_on = |arg: Buffer, from: Stage| from != launch.stage || self.bound.launches.iter().any(|l| l.stage != from && l.args.contains(&arg));
         launch.args.iter().map(|&arg| {
-            let in_chunk = match arg {
-                Buffer::View(stage, "down", _) => self.chunk.injection(stage).is_ok().then_some(u64::from(streams) * 2),
-                // Its rows are not decode's: all low-rank rows come before all injections.
-                Buffer::Output(_, "down") if self.chunk.values().range(arg).is_ok() => anyhow::bail!("{} reads {arg:?}, which a chunk lays out differently", launch.kernel.entry),
-                Buffer::Output(from, _) if self.chunk.values().range(arg).is_ok() && handed_on(arg, from) => {
-                    Some(u64::try_from(self.program.arena_bytes_for(launch, arg, 1, 1)?.context("a stage output has no size")?)?)
+            let row_bytes = match arg {
+                Buffer::Null => return Ok(0),
+                Buffer::View(stage, "down", _) if self.chunk.injection(stage).is_ok() => u64::from(streams) * 2,
+                Buffer::Output(..) if self.chunk.values().range(arg).is_ok() => {
+                    u64::try_from(self.program.arena_bytes_for(launch, arg, 1, 1)?.context("a stage output has no size")?)?
                 }
-                _ => None,
+                _ if arg.checkpoint_name().is_some() => return Ok(self.span(arg)?.ptr),
+                _ => return Ok(self.arena_base + self.arena.range(arg)?.start),
             };
-            Ok(match (arg, in_chunk) {
-                (Buffer::Null, _) => 0,
-                (_, Some(bytes)) => {
-                    let (span, at) = (self.span(arg)?, u64::from(row) * bytes);
-                    ensure!(at + bytes <= span.bytes, "row {row} of {arg:?} passes its {} bytes: the chunk was planned for another model", span.bytes);
-                    span.ptr + at
-                }
-                _ if arg.checkpoint_name().is_some() => self.span(arg)?.ptr,
-                _ => self.arena_base + self.arena.range(arg)?.start,
-            })
+            let (span, at) = (self.span(arg)?, u64::from(row) * row_bytes);
+            ensure!(at + row_bytes <= span.bytes, "row {row} of {arg:?} passes its {} bytes: the chunk was planned for another model", span.bytes);
+            Ok(span.ptr + at)
         }).collect()
     }
 
@@ -165,6 +175,49 @@ impl<'a> ChunkBuffers<'a> {
         }))
     }
 
+    /// The projection that decode's `gemv` computes, with its quantized input in the chunk value `quantized`.
+    fn projection(&self, stage: Stage, gemv: &str, quantized: &'static str) -> Result<Projection> {
+        let arg = |name| self.span(self.bound_as(stage, gemv, name)?);
+        let both = self.span(Buffer::Output(stage, quantized))?;
+        // One scale byte per block of values, after all the values.
+        let block = crate::mx8::BLOCK as u64;
+        let values = both.bytes / (block + 1) * block;
+        Ok(Projection {
+            input: arg("x")?,
+            quantized: [Span { ptr: both.ptr, bytes: values }, Span { ptr: both.ptr + values, bytes: both.bytes - values }],
+            weight: [arg("W")?, arg("S")?],
+            out: arg("y")?,
+        })
+    }
+
+    /// A GDN stage: its input projection, its own kernel and its output projection.
+    pub fn gdn(&self, stage: Stage) -> Result<([Projection; 2], GdnWeights, GdnChunk)> {
+        let conv = |name| self.span(self.bound_as(stage, "gemv_gdn_in_proj", name)?);
+        let arg = |name| self.span(self.bound_as(stage, "gdn_recurrence", name)?);
+        let around = [self.projection(stage, "gemv_gdn_in_proj", "quantized_input")?, self.projection(stage, "gemv_gdn_out_proj", "quantized_attention")?];
+        Ok((around, GdnWeights { conv: conv("conv_w")?, a_log: arg("A_log")?, dt_bias: arg("dt_bias")?, norm: arg("norm_w")? }, GdnChunk {
+            projection: arg("in")?, conv_state: conv("conv_in")?, conv_tail: self.span(Buffer::Output(stage, "conv_tail"))?,
+            state: arg("state_in")?, y: arg("y")?,
+        }))
+    }
+
+    /// A QSA stage: its input projection, its own kernels and its output projection.
+    pub fn qsa(&self, stage: Stage) -> Result<([Projection; 2], QsaWeights, QsaCaches, QsaChunk)> {
+        let index = |name| self.span(self.bound_as(stage, "qsa_index_prep", name)?);
+        let append = |name| self.span(self.bound_as(stage, "qsa_qk_norm_rope_kv_append", name)?);
+        let own = |name| self.span(Buffer::Output(stage, name));
+        let around = [self.projection(stage, "gemv_qsa_in_proj", "quantized_input")?, self.projection(stage, "gemv_qsa_o_proj", "quantized_attention")?];
+        Ok((
+            around,
+            QsaWeights { q_norm: append("qw")?, k_norm: append("kw")?, index_q_norm: index("q_w")?, index_k_norm: index("k_w")? },
+            QsaCaches { raw_ring: index("raw_ring")?, compressed: index("comp")?, keys: append("keys")?, values: append("values")? },
+            QsaChunk {
+                projection: append("projection")?, index_queries: own("index_queries")?, rope: own("rope")?, list: own("list")?, counts: own("counts")?,
+                out: self.span(self.bound_as(stage, "qsa_sparse_attention", "out")?)?,
+            },
+        ))
+    }
+
     /// The MoE layer's input and output rows.
     pub fn moe(&self, stage: Stage) -> Result<(Span, Span)> {
         Ok((self.span(self.bound_as(stage, "moe_router", "x")?)?, self.span(self.bound_as(stage, "moe_mixed_down", "out")?)?))
@@ -179,9 +232,12 @@ mod device {
     use super::*;
     use crate::codegen::Generated;
     use crate::engine::memory::DeviceMemory;
+    use crate::gdn_prefill::GdnPrefill;
     use crate::hc_prefill::HcPrefill;
     use crate::input_prefill::InputPrefill;
     use crate::moe_prefill::{self, Combine, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch};
+    use crate::prefill::{mx8_gemm, mx8_quantize, Mx8Gemm, Mx8View};
+    use crate::qsa_prefill::QsaPrefill;
     use crate::runtime::Engine;
     use crate::shared_bf16::{SharedBf16, SharedMx8};
     use cudarc::driver::{result, sys, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
@@ -190,12 +246,20 @@ mod device {
     /// Part of an allocation as a typed slice, for launchers that take one. It never frees the memory.
     struct Borrowed<T>(Option<CudaSlice<T>>);
 
-    impl Borrowed<u16> {
+    impl<T> Borrowed<T> {
         /// # Safety
         ///
         /// `span` must stay live device memory of `stream`'s context while the slice is in use.
         unsafe fn new(stream: &Arc<CudaStream>, span: Span) -> Self {
-            Self(Some(unsafe { stream.upgrade_device_ptr(span.ptr, span.bytes as usize / 2) }))
+            Self(Some(unsafe { stream.upgrade_device_ptr(span.ptr, span.bytes as usize / size_of::<T>()) }))
+        }
+
+        fn get(&self) -> &CudaSlice<T> {
+            self.0.as_ref().expect("held until dropped")
+        }
+
+        fn get_mut(&mut self) -> &mut CudaSlice<T> {
+            self.0.as_mut().expect("held until dropped")
         }
     }
 
@@ -214,6 +278,10 @@ mod device {
         buffers: ChunkBuffers<'a>,
         input: InputPrefill<'a>,
         mixers: HcPrefill<'a>,
+        gdn: GdnPrefill<'a>,
+        qsa: QsaPrefill<'a>,
+        /// The input and output projections of GDN, then of QSA.
+        projections: [[Mx8Gemm<'a>; 2]; 2],
         /// By layer: the routed experts, and the router and shared gate.
         experts: Vec<(GroupedLayer<'a, CudaSlice<u8>>, [&'a CudaSlice<u8>; 2])>,
         shared: SharedBf16,
@@ -235,7 +303,11 @@ mod device {
             ensure!(device.arena.len() as u64 == memory.arena().bytes(), "the decode arena does not match its plan");
             ensure!(Arc::ptr_eq(device.arena.stream(), s) && device.weights.buffers.iter().all(|b| Arc::ptr_eq(b.stream(), s)),
                 "the decode memory was allocated on another stream than the chunk kernels launch on");
+            chunk.require_complete()?;
             let (input, mixers) = (InputPrefill::new(plan, generated, engine)?, HcPrefill::new(plan, generated, engine)?);
+            let (gdn, qsa) = (GdnPrefill::new(plan, generated, engine)?, QsaPrefill::new(plan, generated, engine)?);
+            let gemm = |linear| Mx8Gemm::new(plan, generated, engine, linear);
+            let projections = [[gemm("gdn_in_proj")?, gemm("gdn_out_proj")?], [gemm("qsa_in_proj")?, gemm("qsa_o_proj")?]];
             let layer = plan.moe_layer_prefill.as_ref().context("a prompt chunk needs a MoE-layer prefill plan")?;
             let grouped = plan.moe_prefill.as_ref().context("a prompt chunk needs a grouped MoE prefill plan")?;
 
@@ -269,7 +341,7 @@ mod device {
             }
             let shared = SharedBf16::build(engine, layer, &shared)?;
             let scratch = MoePrefillScratch::new(s, layer, grouped, false)?;
-            Ok(Self { engine, buffers, input, mixers, experts, shared, scratch, rows, _values: values })
+            Ok(Self { engine, buffers, input, mixers, gdn, qsa, projections, experts, shared, scratch, rows, _values: values })
         }
 
         /// Ingests `tokens` at positions `start..`, whose packed PLE rows are `rows` (every token's
@@ -303,12 +375,6 @@ mod device {
             for stage in program.stages.iter().map(|item| item.stage) {
                 match stage {
                     Stage::MixFinal | Stage::Head => {}
-                    // TODO(SHA-1361): launch the chunk kernels (`gdn_prefill`, `qsa_prefill`), each between two MXFP8 GEMMs.
-                    Stage::Gdn { .. } | Stage::Qsa { .. } => {
-                        for row in 0..count {
-                            unsafe { self.decode_stage(stage, row, start + row)? };
-                        }
-                    }
                     Stage::Embed => unsafe { self.input.embed(&self.buffers.embed()?, start, count)? },
                     Stage::Ple { .. } => {
                         let (w, x) = self.buffers.ple(stage, packed)?;
@@ -318,18 +384,55 @@ mod device {
                         let (w, x) = self.buffers.mixer(stage)?;
                         unsafe { self.mixers.mixer(&w, &x, count)? }
                     }
+                    Stage::Gdn { .. } => {
+                        let ([before, after], w, x) = self.buffers.gdn(stage)?;
+                        let [first, second] = &self.projections[0];
+                        unsafe {
+                            self.project(first, &before, count)?;
+                            self.gdn.run(&w, &x, count)?;
+                            self.project(second, &after, count)?
+                        }
+                    }
+                    Stage::Qsa { .. } => {
+                        let ([before, after], w, caches, x) = self.buffers.qsa(stage)?;
+                        let [first, second] = &self.projections[1];
+                        unsafe {
+                            self.project(first, &before, count)?;
+                            self.qsa.attention(&w, &caches, &x, start, count)?;
+                            self.project(second, &after, count)?
+                        }
+                    }
                     Stage::Moe { layer } => unsafe { self.moe(stage, layer as usize, count)? },
                 }
             }
             if last {
                 // The sampler moves the position past the last one.
+                self.set_position(start + count - 1)?;
                 for stage in [Stage::MixFinal, Stage::Head] {
-                    unsafe { self.decode_stage(stage, count - 1, start + count - 1)? };
+                    unsafe { self.decode_stage(stage, count - 1)? };
                 }
             } else {
                 self.set_position(start + count)?;
             }
             Ok(())
+        }
+
+        /// Quantizes `p`'s input rows and multiplies them by its weight.
+        ///
+        /// # Safety
+        ///
+        /// `p`'s ranges must be live device memory with nothing else using the written ones.
+        unsafe fn project(&self, gemm: &Mx8Gemm<'_>, p: &Projection, tokens: u32) -> Result<()> {
+            let (s, tokens) = (self.engine.stream(), tokens as usize);
+            // SAFETY: the caller's; the chunk plan gives the input, the quantized input and the output,
+            // which this stage needs together, different bytes.
+            let (x, mut out) = unsafe { (Borrowed::<u16>::new(s, p.input), Borrowed::<u16>::new(s, p.out)) };
+            let [mut values, mut scales] = p.quantized.map(|span| unsafe { Borrowed::<u8>::new(s, span) });
+            let weight = p.weight.map(|span| unsafe { Borrowed::<u8>::new(s, span) });
+            mx8_quantize(s, gemm, &x.get().as_view(), &mut values.get_mut().as_view_mut(), &mut scales.get_mut().as_view_mut(), tokens)?;
+            let input = Mx8View { values: values.get().as_view(), scales: scales.get().as_view() };
+            let weight = Mx8View { values: weight[0].get().as_view(), scales: weight[1].get().as_view() };
+            mx8_gemm(s, gemm, &input, &weight, &mut out.get_mut().as_view_mut(), tokens)
         }
 
         unsafe fn moe(&mut self, stage: Stage, layer: usize, tokens: u32) -> Result<()> {
@@ -341,13 +444,11 @@ mod device {
             let (x, mut out) = unsafe { (Borrowed::new(s, x), Borrowed::new(s, out)) };
             let (experts, [router, gate]) = &self.experts[layer];
             let w = LayerWeights { router, gate, shared: &self.shared.layers[layer], experts };
-            moe_prefill::layer(self.engine, l, g, &w, x.0.as_ref().expect("held until dropped"), tokens, &mut self.scratch,
-                out.0.as_mut().expect("held until dropped"), Combine::Atomic)
+            moe_prefill::layer(self.engine, l, g, &w, x.get(), tokens, &mut self.scratch, out.get_mut(), Combine::Atomic)
         }
 
-        /// `stage`'s decode launches on token `row` of the chunk, at `position`.
-        unsafe fn decode_stage(&self, stage: Stage, row: u32, position: u32) -> Result<()> {
-            self.set_position(position)?;
+        /// `stage`'s decode launches on token `row` of the chunk.
+        unsafe fn decode_stage(&self, stage: Stage, row: u32) -> Result<()> {
             for launch in self.buffers.bound.launches.iter().filter(|l| l.stage == stage) {
                 let kernel = launch.kernel;
                 let function = self.engine.func(&kernel.entry).with_context(|| format!("{} is not loaded", kernel.entry))?;
