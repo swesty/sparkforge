@@ -308,7 +308,7 @@ that chains them. The largest piece missing is `generate` calling that runner. T
 | Lossless 12-bit storage, on by default (step below the 32 ms target) | SHA-916 | merged | PRs #151, #153, #157 |
 | Decode GEMVs for 2 to 8 rows, for speculative decoding | SHA-979, SHA-1336 | merged; not used by the engine yet | PRs #160, #205 |
 | MTP speculative decoding | SHA-775 | in progress | |
-| `gemv_gdn_in_proj` in the bandwidth probe's best block shape | SHA-974 | tried, not built: 7 µs a launch faster alone, 0.13 ms a step slower | [`gemv-m1.md`](../knowledge/playbooks/gemv-m1.md), "Tried" |
+| `gemv_gdn_in_proj` in 960-thread, 15 KB blocks (close to the bandwidth probe's best, 1,024 threads and 16 KB) | SHA-974 | tried, not built: 7 µs a launch faster alone, 0.13 ms a step slower | [`gemv-m1.md`](../knowledge/playbooks/gemv-m1.md), "Tried" |
 | MoE gate/up and down, MXFP8 waves | SHA-804, SHA-943 | open | |
 | Prompt: MoE layer, 1,099 ms at 16K (routed experts 855) | SHA-759, SHA-777, SHA-1323 | merged | PRs #155, #163, #170 |
 | Prompt: MXFP8 projections, 163–179 TFLOP/s at 16K (`shared_down` 112) | SHA-776, SHA-1352 | merged | PRs #173, #178 |
