@@ -208,8 +208,8 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
                 Stage::Qsa { layer } => {
                     let ([before, after], w, caches, q) = x.qsa(stage).unwrap();
                     let qsa = plan.qsa_prefill.as_ref().unwrap();
-                    check_qsa(qsa, &w, &caches, &q, CHUNK, CHUNK).unwrap();
-                    assert!(check_qsa(qsa, &w, &caches, &q, CHUNK + 1, CHUNK).is_err(), "the caches hold {CAPACITY} positions");
+                    check_qsa(qsa, sparkforge::codegen::qsa_prefill_ring(&plan), &w, &caches, &q, CHUNK, CHUNK).unwrap();
+                    assert!(check_qsa(qsa, sparkforge::codegen::qsa_prefill_ring(&plan), &w, &caches, &q, CHUNK + 1, CHUNK).is_err(), "the caches hold {CAPACITY} positions");
                     let module = format!("layers.{layer}.self_attn");
                     assert_eq!([w.q_norm, w.k_norm, w.index_q_norm, w.index_k_norm],
                         ["q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm"].map(|n| named(&format!("{module}.{n}.weight"))));

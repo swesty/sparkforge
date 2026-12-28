@@ -5886,6 +5886,16 @@ pub fn qsa_ring_slots(p: &Plan, qi: &crate::plan::QsaIndexerPlan) -> u32 {
     qi.compress_ratio + rows.saturating_sub(1)
 }
 
+/// Slots of the raw key ring that QSA prefill shares with decode: decode's [`qsa_ring_slots`], or
+/// the compress ratio for a plan with no decode indexer.
+pub fn qsa_prefill_ring(p: &Plan) -> u32 {
+    match (&p.qsa_indexer, &p.qsa_prefill) {
+        (Some(qi), _) => qsa_ring_slots(p, qi),
+        (None, Some(x)) => x.compress_ratio,
+        (None, None) => 0,
+    }
+}
+
 /// The QSA indexer kernels for `qi`, with the model's RMSNorm epsilon and RoPE frequencies.
 fn qsa_indexer_source(p: &Plan, qi: &crate::plan::QsaIndexerPlan) -> String {
     let inv = crate::qsa::inv_freq(p.model.rope_theta, qi.rotary_dim);
@@ -6194,7 +6204,7 @@ pub fn generate(p: &Plan) -> Generated {
             kernels.extend(hc_prefill_entries(x));
         }
         if let Some(x) = &p.qsa_prefill {
-            src += &qsa_prefill_source(x, m.rms_eps, m.rope_theta);
+            src += &qsa_prefill_source(x, qsa_prefill_ring(p), m.rms_eps, m.rope_theta);
             kernels.extend(qsa_prefill_entries(x));
         }
         if let Some(d) = &p.gdn_prefill {
@@ -7337,6 +7347,8 @@ const QSA_PREFILL: &str = r#"
 namespace qsa_prefill_ns {
 constexpr int D = @D@, Q = @Q@, KV = @KV@, G = Q / KV, ROT = @ROT@, ROW = @ROW@;  // ROW: elements of a token's projection
 constexpr int ID = 128, IH = 4, R = 4, K = @K@, MAXG = @MAXG@;  // the index: heads, tokens a group, groups a token selects
+constexpr int RING = @RING@;  // slots of decode's raw key ring (`qsa_ring_slots`): R, plus a verify pass's extra rows
+static_assert(RING >= R, "the ring holds at least a group");
 constexpr int KR = 4, CAP = @CAP@;                              // tokens that share a block, and the most groups they select
 constexpr int CB = @CB@, WARPS = @SWARPS@, T = 32 * WARPS;           // select: candidates a token's buffer holds
 constexpr int TK = 32, TG = TK / 4, NB = @NB@, W = KR * G / 8, AT = 32 * W;  // attention: tokens a tile, tiles in the ring
@@ -7437,8 +7449,8 @@ template <bool ROUND> __device__ __forceinline__ float rotate(float x, int d, co
 // the K and V rows in FP8 at the token's position, the index queries, the rotary table (bf16 cos and
 // sin), and, for a token that completes a group of R, the group's compressed key. Every rounding is
 // that of decode's `qsa_index_prep` and `qsa_qk_norm_rope_kv_append`. A group's raw keys come from the
-// chunk or, for positions before it, from the ring; one block reads the ring and then writes the
-// chunk's last raw keys to it, so no other block can see it half written.
+// chunk or, for positions before it, from the ring, at decode's slots (position % RING); one block reads
+// the ring and then writes the chunk's last raw keys to it, so no other block can see it half written.
 extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::D)
 qsa_prefill_prep(const bf16* projection, const bf16* k_norm, const bf16* index_q_norm, const bf16* index_k_norm, int start, bf16* raw_ring,
     bf16* compressed, unsigned char* keys, unsigned char* values, bf16* index_queries, unsigned* rope, int tokens) {
@@ -7473,7 +7485,7 @@ qsa_prefill_prep(const bf16* projection, const bf16* k_norm, const bf16* index_q
       // Decode's mean: an f32 sum in position order that keeps subnormals, then an IEEE divide.
       float sum = 0.f, mean;
       for (int p = pos - (R - 1); p <= pos; ++p) {
-        const float v = __bfloat162float(p < start ? raw_ring[p % R * ID + d] : raw[(size_t)(p - start) * ROW]);
+        const float v = __bfloat162float(p < start ? raw_ring[p % RING * ID + d] : raw[(size_t)(p - start) * ROW]);
         asm("add.rn.f32 %0, %0, %1;" : "+f"(sum) : "f"(v));
       }
       asm("div.rn.f32 %0, %1, %2;" : "=f"(mean) : "f"(sum), "f"((float)R));
@@ -7483,7 +7495,7 @@ qsa_prefill_prep(const bf16* projection, const bf16* k_norm, const bf16* index_q
       if (half == 0) compressed[(size_t)(pos / R) * ID + d] = __float2bfloat16(y);
     }
     if (t == ring_token && half == 0)
-      for (int u = max(tokens - R, 0); u < tokens; ++u) raw_ring[(start + u) % R * ID + d] = raw[(size_t)u * ROW];
+      for (int u = max(tokens - R, 0); u < tokens; ++u) raw_ring[(start + u) % RING * ID + d] = raw[(size_t)u * ROW];
   }
 }
 
@@ -7901,11 +7913,11 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
 }
 "#;
 
-/// The QSA prefill kernels' source for `x`.
-pub fn qsa_prefill_source(x: &crate::plan::QsaPrefillPlan, eps: f64, theta: f64) -> String {
+/// The QSA prefill kernels' source for `x`, over a raw key ring of `ring` slots ([`qsa_prefill_ring`]).
+pub fn qsa_prefill_source(x: &crate::plan::QsaPrefillPlan, ring: u32, eps: f64, theta: f64) -> String {
     let inv = crate::qsa::inv_freq(theta, x.rotary_dim);
     fill(QSA_PREFILL, &[
-        ("D", x.head_dim.to_string()), ("Q", x.heads.to_string()), ("KV", x.kv_heads.to_string()), ("ROT", x.rotary_dim.to_string()), ("ROW", x.projection_width.to_string()),
+        ("RING", ring.to_string()), ("D", x.head_dim.to_string()), ("Q", x.heads.to_string()), ("KV", x.kv_heads.to_string()), ("ROT", x.rotary_dim.to_string()), ("ROW", x.projection_width.to_string()),
         ("K", x.group_budget.to_string()), ("MAXG", x.max_groups.to_string()), ("CAP", x.list_width().to_string()), ("CB", crate::plan::QSA_PREFILL_CANDIDATES.to_string()),
         ("SWARPS", (x.select_threads / 32).to_string()), ("NB", crate::plan::QSA_PREFILL_RING_TILES.to_string()), ("ABLOCKS", x.attention_blocks_per_sm.to_string()),
         ("EPS", format!("{:e}", eps as f32)), ("ISCALE", format!("{:e}", 1.0f32 / (x.index_head_dim as f32).sqrt())),

@@ -119,10 +119,10 @@ fn a_call_with_a_short_misaligned_or_shared_buffer_is_refused() {
     let x = qsa();
     for (start, t) in [(0, 1), (3, 1), (5002, 100), (0, 16_384), (262_144 - 16_384, 16_384)] {
         let (w, caches, c) = operands(&x, start, t);
-        check_qsa(&x, &w, &caches, &c, start as u32, t as u32).unwrap();
+        check_qsa(&x, 4, &w, &caches, &c, start as u32, t as u32).unwrap();
     }
     let (w, caches, c) = operands(&x, 8, 100);
-    let refused = |caches: &QsaCaches, c: &QsaChunk, start: u32, tokens: u32| check_qsa(&x, &w, caches, c, start, tokens).unwrap_err().to_string();
+    let refused = |caches: &QsaCaches, c: &QsaChunk, start: u32, tokens: u32| check_qsa(&x, 4, &w, caches, c, start, tokens).unwrap_err().to_string();
     assert_eq!(refused(&caches, &c, 8, 0), "a chunk of 0 tokens is not in 1..=16384");
     assert_eq!(refused(&caches, &c, 8, 16_385), "a chunk of 16385 tokens is not in 1..=16384");
     assert_eq!(refused(&caches, &c, 262_143, 2), "2 tokens from position 262143 pass the model's 262144 positions");
@@ -141,4 +141,9 @@ fn a_call_with_a_short_misaligned_or_shared_buffer_is_refused() {
     assert_eq!(refused(&caches, &y, 8, 100), "the output is written and overlaps the projection");
     let shared = QsaCaches { values: caches.keys, ..caches };
     assert_eq!(refused(&shared, &c, 8, 100), "the key cache is written and overlaps the value cache");
+    // A verify pass's wider ring (SHA-775: 4 + 8 - 1 slots) needs that many slots, and no ring is
+    // shorter than a group.
+    let ring = |slots: u32| check_qsa(&x, slots, &w, &caches, &c, 8, 100).unwrap_err().to_string();
+    assert_eq!(ring(11), "the raw key ring holds 1024 bytes; 100 tokens need 2816");
+    assert_eq!(ring(3), "a raw key ring of 3 slots holds less than a group of 4");
 }

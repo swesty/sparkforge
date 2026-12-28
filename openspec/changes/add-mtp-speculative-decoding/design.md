@@ -122,7 +122,11 @@ ring and compressed-key entries past the committed length need no rollback: they
 next round rewrites them, with rings sized for k + 1 provisional positions (parent decision 8). The indexer's raw-key
 ring is indexed by position modulo its slot count, so it holds R + k slots (R in plain decode): with only R, the last
 row of a round that keeps no draft lands on the slot of the open group's first committed key, which the group's
-compression reads after the rollback (found while building task 4.2).
+compression reads after the rollback (found while building task 4.2). Every kernel that touches the ring indexes it by the
+same slot count: decode's indexer, the verify pass's, and QSA prefill's `qsa_prefill_prep` (`RING`, from
+`qsa_ring_slots`). Main's prefill, merged into this change after SHA-757, still used R; with widths planned, a prompt
+chunk then left the open group's raw keys where decode does not read them, and `verify --mtp 4`'s check of the stage
+against decode token by token failed (`runs/2026-12-28-SHA-775-mtp-real-checks`).
 
 **Cost.** 113 MB of GDN state read and written per round, about 1.0 ms at the measured 226.1 GB/s copy rate, plus
 about 2.2 MB of conv history (unverified arithmetic, `knowledge/playbooks/gdn-recurrence.md`). Slots: (k + 2) × 113 MB, 0.68 GB at k = 4, of which k + 1 slots (0.57 GB) are new.

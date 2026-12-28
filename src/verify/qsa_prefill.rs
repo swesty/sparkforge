@@ -69,6 +69,8 @@ struct Shape {
     ih: usize,
     id: usize,
     r: usize,
+    /// Slots of the raw key ring, decode's (`codegen::qsa_prefill_ring`): R, plus a verify pass's rows.
+    ring: usize,
     row: usize,
     /// First element of the K rows and of the index row in a token's projection.
     k_at: usize,
@@ -79,10 +81,10 @@ struct Shape {
 }
 
 impl Shape {
-    fn of(p: &QsaPrefillPlan) -> Self {
+    fn of(p: &QsaPrefillPlan, ring: u32) -> Self {
         let u = |v: u32| v as usize;
         let (q, kv, d) = (u(p.heads), u(p.kv_heads), u(p.head_dim));
-        Self { q, kv, d, ih: u(p.index_heads), id: u(p.index_head_dim), r: u(p.compress_ratio), row: u(p.projection_width), k_at: 2 * q * d,
+        Self { q, kv, d, ih: u(p.index_heads), id: u(p.index_head_dim), r: u(p.compress_ratio), ring: u(ring), row: u(p.projection_width), k_at: 2 * q * d,
             index_at: 2 * (q + kv) * d, half_rot: u(p.rotary_dim) / 2, width: u(p.list_width()), budget: u(p.group_budget) }
     }
     fn cache_row(&self) -> usize {
@@ -112,7 +114,7 @@ impl Host {
         }
         let mut fp8 = |n: usize| (0..n).map(|_| { let b = rng.next_u64() as u8; if e4m3(b).abs() <= 2.0 { b } else { b & 0xbf } }).collect::<Vec<_>>();
         let (keys, values) = (fp8(LATER * x.cache_row()), fp8(LATER * x.cache_row()));
-        Self { projection, keys, values, norms: [x.d, x.d, x.id, x.id].map(|n| rng.bf16_scaled(n, 0.5)), ring: rng.bf16(x.r * x.id), compressed: rng.bf16(LATER / x.r * x.id) }
+        Self { projection, keys, values, norms: [x.d, x.d, x.id, x.id].map(|n| rng.bf16_scaled(n, 0.5)), ring: rng.bf16(x.ring * x.id), compressed: rng.bf16(LATER / x.r * x.id) }
     }
 }
 
@@ -148,7 +150,7 @@ impl Device {
         let positions = LATER + tokens + shape.r;
         let norm = |i: usize| s.memcpy_stod(&x.norms[i]);
         Ok(Self {
-            projection: s.memcpy_stod(&x.projection)?, norms: [norm(0)?, norm(1)?, norm(2)?, norm(3)?], ring: s.alloc_zeros((shape.r + 1) * shape.id)?,
+            projection: s.memcpy_stod(&x.projection)?, norms: [norm(0)?, norm(1)?, norm(2)?, norm(3)?], ring: s.alloc_zeros((shape.ring + 1) * shape.id)?,
             compressed: s.alloc_zeros(positions / shape.r * shape.id)?, keys: s.alloc_zeros(positions * shape.cache_row())?, values: s.alloc_zeros(positions * shape.cache_row())?,
             index_queries: s.alloc_zeros(rows * shape.ih * shape.id)?, rope: s.alloc_zeros(rows * shape.half_rot)?, list: s.alloc_zeros(blocks * shape.width)?,
             counts: s.alloc_zeros(blocks)?, out: s.alloc_zeros(rows * shape.q * shape.d)?,
@@ -171,7 +173,7 @@ impl Device {
             s.memcpy_htod(&x.compressed[..groups], &mut self.compressed.slice_mut(..groups))?;
             s.memcpy_htod(&x.keys[..rows], &mut self.keys.slice_mut(..rows))?;
             s.memcpy_htod(&x.values[..rows], &mut self.values.slice_mut(..rows))?;
-            let ring = start.min(shape.r) * shape.id;
+            let ring = start.min(shape.ring) * shape.id;
             s.memcpy_htod(&x.ring[..ring], &mut self.ring.slice_mut(..ring))?;
         }
         Ok(())
@@ -233,7 +235,7 @@ impl Ctx<'_> {
         }
         let run = QsaPrefill::new(p, g, e)?;
         let s = e.stream().clone();
-        let (shape, longest) = (Shape::of(plan), plan.tokens as usize);
+        let (shape, longest) = (Shape::of(plan, run.ring), plan.tokens as usize);
         ensure!(longest <= plan.positions() as usize, "{longest} tokens pass the model's {} positions", plan.positions());
         let host = Host::new(&mut self.rng, &shape, longest);
         let mut dev = Device::new(&s, &host, &shape, longest)?;
@@ -277,7 +279,7 @@ impl Ctx<'_> {
         let (list, counts) = (s.memcpy_dtov(&dev.list)?, s.memcpy_dtov(&dev.counts)?);
         let (end, cr) = (start + tokens, z.cache_row());
         let row = |t: usize| &x.projection[t * z.row..][..z.row];
-        let raw = |pos: usize| if pos < start { &x.ring[pos % z.r * z.id..][..z.id] } else { &row(pos - start)[z.index_at + z.ih * z.id..] };
+        let raw = |pos: usize| if pos < start { &x.ring[pos % z.ring * z.id..][..z.id] } else { &row(pos - start)[z.index_at + z.ih * z.id..] };
 
         // Prep: every token. A key code may be one off, where the f32 norm falls the other side of a rounding, or
         // further if a norm, sine or cosine next to a BF16 tie gives exactly that code.
@@ -323,13 +325,14 @@ impl Ctx<'_> {
         let (near, ties) = per_token.iter().fold((0, 0), |n, t| (n.0 + t.1, n.1 + t.2));
         let poisoned = |v: &[u16]| v.iter().all(|&v| v == 0xffff);
         let blank = |v: &[u8]| v.iter().all(|&v| v == 0xff);
-        let ring_ok = (0..z.r).all(|slot| {
-            let last = (0..end).rev().take(z.r).find(|p| p % z.r == slot);
+        // A slot of the last R positions holds its raw key; any other keeps what the reset put there.
+        let ring_ok = (0..z.ring).all(|slot| {
+            let last = (0..end).rev().take(z.r).find(|p| p % z.ring == slot);
             let got = &o.ring[slot * z.id..][..z.id];
-            last.map_or(poisoned(got), |p| got == raw(p))
+            last.map_or_else(|| if slot < start.min(z.ring) { got == &x.ring[slot * z.id..][..z.id] } else { poisoned(got) }, |p| got == raw(p))
         });
         let (g0, g1) = (start / z.r * z.id, end / z.r * z.id);
-        let clean = ring_ok && poisoned(&o.ring[z.r * z.id..]) && poisoned(&index_queries[tokens * z.ih * z.id..]) && rope[tokens * z.half_rot..].iter().all(|&v| v == u32::MAX)
+        let clean = ring_ok && poisoned(&o.ring[z.ring * z.id..]) && poisoned(&index_queries[tokens * z.ih * z.id..]) && rope[tokens * z.half_rot..].iter().all(|&v| v == u32::MAX)
             && o.compressed[..g0] == x.compressed[..g0] && poisoned(&o.compressed[g1..])
             && o.keys[..start * cr] == x.keys[..start * cr] && o.values[..start * cr] == x.values[..start * cr] && blank(&o.keys[end * cr..]) && blank(&o.values[end * cr..]);
         let prep = past(worst(per_token.into_iter().map(|t| t.0).collect()), clean);
@@ -628,7 +631,7 @@ impl Ctx<'_> {
         let tokens = run.plan.tokens;
         dev.reset(&s, x, z, 0)?;
         let (w, k, c) = (dev.weights(&s), dev.caches(&s), dev.chunk(&s, z, 0));
-        check_qsa(run.plan, &w, &k, &c, 0, tokens)?;
+        check_qsa(run.plan, run.ring, &w, &k, &c, 0, tokens)?;
         let ev = self.ev()?;
         // SAFETY: the ranges are `dev`'s live allocations, checked above.
         let stage = time_us_cold(&s, ev, || unsafe { run.attention(&w, &k, &c, 0, tokens) })?;
