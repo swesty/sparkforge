@@ -5,7 +5,7 @@
 //! history, result ring, counters) compared after each case. `accept_sampled` must match an exact
 //! host replay of its Philox draws for a few rounds, and over 10^6 rounds (10^6 RNG offsets) the
 //! sequences it emits must follow the target distribution (a chi-squared test at the 0.001 level).
-use super::{bf2f, cfg, f2bf, kernel, philox_words, temperature_reference_excluding, Ctx};
+use super::{bf2f, cfg, f2bf, kernel, philox_words, temperature_reference_excluding, time_us, Ctx, WARMUPS};
 use crate::codegen::{ROW_PARTIAL_BYTES, STOP_TOKEN_SLOTS};
 use anyhow::{ensure, Result};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaStream, PushKernelArg};
@@ -17,6 +17,8 @@ const STOPS: usize = STOP_TOKEN_SLOTS as usize;
 const ROUNDS: usize = 1_000_000;
 /// Rounds replayed exactly on the host before it.
 const REPLAYED: usize = 24;
+/// Rounds timed with `--bench`, each on a fresh state sized for them and the warm-up rounds.
+const BENCH_ROUNDS: u32 = 200;
 
 /// The round's device state, as the host model keeps it.
 #[derive(Clone, Debug, PartialEq)]
@@ -277,9 +279,19 @@ impl Ctx<'_> {
                 host = got;
             }
         }
-        self.push("accept_greedy", format!("k {k}, {ran} rounds: 0..{k} accepted, a tie, stop tokens, budgets, finished; {}",
-            if failures.is_empty() { "state matches the host model".to_string() } else { failures.join("; ") }),
-            if failures.is_empty() { 0.0 } else { f64::INFINITY }, None, 0.0);
+        // Timed: rounds that keep all k drafts (the longest path), on a state with room for them.
+        let us = if self.o.bench {
+            let n = (WARMUPS + BENCH_ROUNDS) as usize;
+            let mut t = State::new(k, 40 + 2 + n * (k + 1), n);
+            t.remaining = i32::MAX;
+            let mut tdev = Dev::upload(&s, &t)?;
+            let (dd, da, ds) = (s.memcpy_stod(&argmax[..k])?, s.memcpy_stod(&argmax)?, s.memcpy_stod(&none)?);
+            Some(time_us(&s, BENCH_ROUNDS, |_| launch(&mut tdev, &dd, &da, &ds))?)
+        } else { None };
+        self.push("accept_greedy", format!("k {k}, {ran} rounds: 0..{k} accepted, a tie, stop tokens, budgets, finished; {}{}",
+            if failures.is_empty() { "state matches the host model".to_string() } else { failures.join("; ") },
+            if us.is_some() { "; timed keeping all drafts" } else { "" }),
+            if failures.is_empty() { 0.0 } else { f64::INFINITY }, us, 0.0);
         Ok(())
     }
 
@@ -430,10 +442,27 @@ impl Ctx<'_> {
             failures.push(format!("chi-squared p-value {p_value:.2e} below 0.001"));
         }
         let accept_rate: Vec<String> = accepted.iter().map(|&a| format!("{:.3}", a as f64 / n)).collect();
+        // Timed: `accept_sampled` alone (`sample_rows_partials` has its own row) over the last
+        // round's partials, on a state with room for the rounds.
+        let us = if self.o.bench {
+            let n = (WARMUPS + BENCH_ROUNDS) as usize;
+            let mut t = State::new(k, 40 + 2 + n * (k + 1), n);
+            t.remaining = i32::MAX;
+            let mut tdev = Dev::upload(&s, &t)?;
+            let mut toff = s.memcpy_stod(&[offset0])?;
+            Some(time_us(&s, BENCH_ROUNDS, |_| {
+                unsafe {
+                    s.launch_builder(fs).arg(&dd).arg(&dp).arg(&dt).arg(&dseed).arg(&mut toff).arg(&ds).arg(&mut tdev.token).arg(&mut tdev.pos)
+                        .arg(&mut tdev.remaining).arg(&mut tdev.finished).arg(&mut tdev.history).arg(&mut tdev.accepted).arg(&mut tdev.ring_slot)
+                        .arg(&mut tdev.ring).arg(&mut tdev.counters).arg(&mut tdev.rounds).launch(cfg(ks.grid, ks.block, 0))?;
+                }
+                Ok(())
+            })?)
+        } else { None };
         self.push("accept_sampled", format!("k {k}, T {temp}: {REPLAYED} rounds replayed exactly; {ROUNDS} rounds from offset {offset0}, \
             chi-squared {stat:.1} over {bins} bins (p {p_value:.3}, pass at 0.001 or above), drafts kept by position {}; {}",
             accept_rate.join("/"), if failures.is_empty() { "ok".to_string() } else { failures.join("; ") }),
-            if failures.is_empty() { 0.0 } else { f64::INFINITY }, None, 0.0);
+            if failures.is_empty() { 0.0 } else { f64::INFINITY }, us, 0.0);
         Ok(())
     }
 }

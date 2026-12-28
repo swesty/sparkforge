@@ -3136,6 +3136,10 @@ impl Ctx<'_> {
         // The M = 1 kernels' worst row against the f64 reference, over every width's rows.
         // (gate/up: activations and gate; down: output).
         let (mut m1_worst, mut m1_rows) = ((0f64, 0f64), 0usize);
+        // One M = 1 layer's time (gate/up then down) and bytes, from the width rows' M = 1 series:
+        // recorded routes when a width has them, else the first timed routing.
+        let mut m1_recorded: Option<(f64, f64)> = None;
+        let mut m1_first: Option<(f64, f64)> = None;
         for w in widths.clone() {
             let (gu_e, dn_e) = (format!("{prefix}moe_mixed_gate_up_m{}", w.rows), format!("{prefix}moe_mixed_down_m{}", w.rows));
             let (Some((kwa, bwa)), Some((kwb, bwb))) = (bound(self.g, self.e, &gu_e), bound(self.g, self.e, &dn_e)) else { continue };
@@ -3269,6 +3273,9 @@ impl Ctx<'_> {
                     timing.push(format!("{label}: {tw:.1} us ({:.0} GB/s over U x {:.2} MB + shared {:.2} MB) vs {t1:.1} us for {m} M = 1 layers ({:.2}x)",
                         bytes / (tw * 1e3), w.expert_bytes as f64 / 1e6, w.shared_bytes as f64 / 1e6, t1 / tw));
                     if *label == "recorded" { last_us = Some(tw); last_bytes = bytes; }
+                    let m1 = (t1 / m as f64, l.topk as f64 * w.expert_bytes as f64 + w.shared_bytes as f64);
+                    if *label == "recorded" && m1_recorded.is_none() { m1_recorded = Some(m1); }
+                    if m1_first.is_none() { m1_first = Some(m1); }
                     // Leave no stale state for a later case.
                     if s.memcpy_dtov(&cw2)?.iter().any(|&c| c != 0) || s.memcpy_dtov(&cw1)?.iter().any(|&c| c != 0) { bad.push(format!("COUNTERS NOT RESET AFTER TIMING ({label})")); }
                 }
@@ -3288,10 +3295,16 @@ impl Ctx<'_> {
             let what = format!("{} shared expert, top {} of {}, {m1_rows} rows of every width's routings, one row at a time", if l.shared_bf16 { "BF16" } else { "MXFP8" },
                 l.topk, r.experts);
             let err = |e: f64| if e < TOL { e } else { f64::INFINITY };
-            self.push(&format!("{prefix}moe_mixed_gate_up"), format!("{what}: activations and gate within the f64 reference (worst {:.1e})", m1_worst.0),
-                err(m1_worst.0), None, 0.0);
-            self.push(&format!("{prefix}moe_mixed_down"), format!("{what}: output from the row's activations within the f64 reference (worst {:.1e})", m1_worst.1),
-                err(m1_worst.1), None, 0.0);
+            let timed = m1_recorded.or(m1_first);
+            let note = match (timed, m1_recorded) {
+                (None, _) => "",
+                (Some(_), Some(_)) => "; timed: one M = 1 layer (gate/up then down) over recorded routes",
+                (Some(_), None) => "; timed: one M = 1 layer (gate/up then down) over disjoint routes",
+            };
+            self.push(&format!("{prefix}moe_mixed_gate_up"), format!("{what}: activations and gate within the f64 reference (worst {:.1e}){note}", m1_worst.0),
+                err(m1_worst.0), timed.map(|t| t.0), timed.map_or(0.0, |t| t.1));
+            self.push(&format!("{prefix}moe_mixed_down"), format!("{what}: output from the row's activations within the f64 reference (worst {:.1e}){}", m1_worst.1,
+                if timed.is_some() { "; timed with gate/up on its row" } else { "" }), err(m1_worst.1), None, 0.0);
         }
         Ok(())
     }

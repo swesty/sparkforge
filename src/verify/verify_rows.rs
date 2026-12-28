@@ -94,7 +94,13 @@ impl Ctx<'_> {
             let got: Vec<i32> = slots.iter().step_by(4).copied().collect();
             let ok = got.iter().enumerate().all(|(i, &p)| p == start + i as i32)
                 && slots.iter().enumerate().all(|(i, &v)| i % 4 == 0 || v == -7);
-            self.push("verify_row_positions", format!("{rows} rows from position {start}: {got:?}"), if ok { 0.0 } else { f64::INFINITY }, None, 0.0);
+            let us = if self.o.bench {
+                Some(time_us(&s, 200, |_| {
+                    unsafe { s.launch_builder(f).arg(&dpos).arg(&mut dout).launch(cfg([1, 1, 1], k.block, 0))? };
+                    Ok(())
+                })?)
+            } else { None };
+            self.push("verify_row_positions", format!("{rows} rows from position {start}: {got:?}"), if ok { 0.0 } else { f64::INFINITY }, us, 0.0);
         }
 
         // The MTP mixer norm widening (design D11), over the residual's streams x hidden values: BF16
@@ -113,8 +119,15 @@ impl Ctx<'_> {
             let got = s.memcpy_dtov(&dout)?;
             let differ = (0..n).filter(|&i| got[i].to_bits() != u32::from(inp[i]) << 16).count();
             let touched = (n..total).filter(|&i| got[i].to_bits() != sentinel.to_bits()).count();
-            self.push("mtp_norm_widen", format!("{n} values: {differ} differ from their BF16 bits; {touched} of the {} past them written", total - n),
-                if differ == 0 && touched == 0 { 0.0 } else { f64::INFINITY }, None, 0.0);
+            // Timed although it runs once, after the weights load, not per token.
+            let us = if self.o.bench {
+                Some(time_us(&s, 200, |_| {
+                    unsafe { s.launch_builder(f).arg(&din).arg(&mut dout).launch(cfg(k.grid, k.block, 0))? };
+                    Ok(())
+                })?)
+            } else { None };
+            self.push("mtp_norm_widen", format!("{n} values: {differ} differ from their BF16 bits; {touched} of the {} past them written (runs once at load)", total - n),
+                if differ == 0 && touched == 0 { 0.0 } else { f64::INFINITY }, us, (n * 6) as f64);
         }
 
         if let Some((k, f)) = kernel(self.g, self.e, "argmax_rows") {

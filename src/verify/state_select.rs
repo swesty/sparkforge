@@ -3,7 +3,7 @@
 //! shaped like the engine's (a GDN state slot, a conv block, a PLE history block, and sizes that
 //! leave a tail after the unrolled loop), with every byte outside the destinations unchanged; and
 //! the verify pass's PLE save (task 4.2), `ple_history_save`, into each of k + 1 history blocks.
-use super::{cfg, kernel, Ctx};
+use super::{cfg, kernel, time_us, Ctx};
 use crate::codegen::STATE_SELECT_COPY_BYTES;
 use anyhow::{ensure, Context, Result};
 use cudarc::driver::{DevicePtr, PushKernelArg};
@@ -55,9 +55,33 @@ impl Ctx<'_> {
                 }
             }
         }
+        drop(bufs);
+        // Timed at j = k over the engine's table: one GDN state and one conv block per GDN layer and
+        // the PLE history block, each with its k + 1 rows after it (DRAM-sized: no L2 reuse).
+        let (us, bytes, what) = if self.o.bench {
+            let h = self.p.model.hybrid.as_ref().context("state_select without a hybrid plan")?;
+            let gdn = h.schedule.iter().filter(|kind| matches!(kind, crate::config::LayerKind::LinearAttention)).count();
+            let ple = crate::codegen::ple_history_bytes(self.p).context("a hybrid plan")? as usize;
+            let sizes: Vec<usize> = (0..gdn).flat_map(|_| [h.gdn.state_bytes() as usize, h.gdn.conv_state_bytes() as usize]).chain([ple]).collect();
+            let mut timed = vec![];
+            for &b in &sizes {
+                timed.push(s.alloc_zeros::<u8>((drafts + 2) * b)?);
+            }
+            let table: Vec<u8> = timed.iter().zip(&sizes).flat_map(|(buf, &b)| {
+                let base = buf.device_ptr(&s).0;
+                [base, base + b as u64, b as u64, b as u64].into_iter().flat_map(u64::to_le_bytes)
+            }).collect();
+            let (dtable, dcount, dj) = (s.memcpy_stod(&table)?, s.memcpy_stod(&[sizes.len() as i32])?, s.memcpy_stod(&[drafts as i32])?);
+            let us = time_us(&s, 50, |_| {
+                unsafe { s.launch_builder(f).arg(&dj).arg(&dtable).arg(&dcount).launch(cfg(k.grid, k.block, 0))? };
+                Ok(())
+            })?;
+            let total: usize = sizes.iter().sum();
+            (Some(us), 2.0 * total as f64, format!("; timed at j {drafts} over {gdn} GDN layers' state and conv blocks and the PLE block ({:.1} MB copied)", total as f64 / 1e6))
+        } else { (None, 0.0, String::new()) };
         let err = if failures.is_empty() { 0.0 } else { f64::INFINITY };
-        self.push("state_select", format!("k {drafts}, j in {js:?}, {} copies of 16 B to 3 MiB with tails and padding: {}", shapes.len(),
-            if failures.is_empty() { "bit for bit, nothing else written".to_string() } else { failures.join("; ") }), err, None, 0.0);
+        self.push("state_select", format!("k {drafts}, j in {js:?}, {} copies of 16 B to 3 MiB with tails and padding: {}{what}", shapes.len(),
+            if failures.is_empty() { "bit for bit, nothing else written".to_string() } else { failures.join("; ") }), err, us, bytes);
         Ok(())
     }
 
@@ -89,9 +113,17 @@ impl Ctx<'_> {
                 failures.push(format!("block {i}: the ring changed"));
             }
         }
+        let us = if self.o.bench {
+            let mut dblocks = s.memcpy_stod(&blocks)?;
+            Some(time_us(&s, 200, |_| {
+                let mut block = dblocks.slice_mut(0..bytes);
+                unsafe { s.launch_builder(f).arg(&dring).arg(&mut block).launch(cfg(k.grid, k.block, 0))? };
+                Ok(())
+            })?)
+        } else { None };
         let err = if failures.is_empty() { 0.0 } else { f64::INFINITY };
         self.push("ple_history_save", format!("{bytes} B ring into each of {rows} blocks: {}",
-            if failures.is_empty() { "bit for bit, nothing else written".to_string() } else { failures.join("; ") }), err, None, 2.0 * bytes as f64);
+            if failures.is_empty() { "bit for bit, nothing else written".to_string() } else { failures.join("; ") }), err, us, 2.0 * bytes as f64);
         Ok(())
     }
 }
