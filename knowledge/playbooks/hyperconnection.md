@@ -5,8 +5,10 @@ Author: swesty
 
 # Playbook: HyperConnection mixer (HC down and up GEMVs)
 
-Last checked: 2026-12-28 (a 12-bit up kernel, timed as a prototype against `HC_UP` as of sparkforge `3145b6c`, SHA-1426; published work
-searched 2026-12-25 to 2026-12-28; before that, the same day: the split down width kernels, M = 2..8, SHA-1336, measured on its branch over sparkforge `ddcbba7`; no new
+Last checked: 2026-12-28 (the one-pass prefill mixer, SHA-1380, measured on its branch over sparkforge `aa1f0c4` and `2fe09fd`; published
+prefill work searched again; the same day: a 12-bit up kernel, timed as a prototype against `HC_UP` as of sparkforge `3145b6c`, SHA-1426;
+published work searched 2026-12-25 to 2026-12-28; before that, the same day: the split down width kernels, M = 2..8, SHA-1336, measured on
+its branch over sparkforge `ddcbba7`; no new
 search of published work; before that 2026-12-27: the prefill mixer, measured at sparkforge `2906e72`, SHA-1360; published prefill work searched
 2026-12-04 to 2026-12-27; before that 2026-12-25: the 12-bit down width kernel, M = 2..8, measured on the SHA-1322 branch at sparkforge `1771199`;
 published work looked up 2026-12-21 to 2026-12-25 in SHA-1322's planning check; before that 2026-12-21: the 12-bit
@@ -31,7 +33,8 @@ two kernels (code: `HC_DOWN`, `HC_UP` in `src/codegen.rs`; `plan_gemv_hc` in `sr
   and the gated mean over the 4 streams, with the gate logits kept in registers.
 - `hc_mixer` is `verify`'s row for one down and one up launch back to back, not a separate kernel.
 - `hc_prefill_combine`, `hc_prefill_down`, `hc_prefill_up` and `hc_prefill_unpack` run the same mixer over a prompt chunk of up
-  to 16,384 tokens. They have their own section, "Prefill"; every other section is about decode.
+  to 16,384 tokens. With `--hc-one-pass`, `hc_prefill_combine_down` replaces the first two. They have their own section,
+  "Prefill"; every other section is about decode.
 
 General GEMV lessons live in [gemv-m1.md](gemv-m1.md); this page holds what is specific to the mixer.
 
@@ -213,7 +216,35 @@ the 28 µs unpack is a known cost of the 12-bit weights.
   L2 takes `down` from 5.18 to 3.08 ms and `up` from 2.47 to 1.72 ms (measured, one-pass variant:
   probes:SHA-1360-hc-prefill/round2-2.txt). One chunk's streams are 336 MB, 14 times L2.
 - **What is left.** The gap to the floor is 2.6 to 3.1 ms a mixer (0.25 to 0.30 s over 96). Removing the third pass needs the norm factor applied after
-  the BF16 rounding, which decode does not do.
+  the BF16 rounding, which decode does not do. `--hc-one-pass` does that; the next section has its numbers.
+
+### The one pass (`--hc-one-pass`, off by default)
+
+**The one pass is faster, but its accuracy is not settled, so it is an option until a full benchmark decides (SHA-1430).**
+`hc_prefill_combine_down` reads the streams once, multiplies `bf16(c + c w)` by the down rows, and scales each stream's sum by
+its norm factor at the end. Decode rounds `bf16(c f + c f w)` instead (code: `HC_PREFILL_ONE_PASS`). All numbers are from
+spark-5, 16,384 tokens, driver 580.178.04, CUDA 13.0.88.
+
+| | shipped | one pass | how known |
+|---|---:|---:|---|
+| one mixer, 4 alternating pairs | 8.61–8.66 ms | 7.01–7.32 ms | measured: probes:runs/2026-12-28-SHA-1380-hc-one-pass-pairs |
+| combine and down | 3.41 + 2.82 ms | 4.70 ms | measured: the same run |
+| one mixer, the option as built at `07edfd9`, one run each | 8.90 ms | 7.12 ms | measured: probes:runs/2026-12-28-SHA-1380-option-off-16k and `-option-on-16k-rerun` |
+| memory floor of a mixer at 262.6 GB/s | 5.80 ms | 4.52 ms | arithmetic |
+| whole prefill, 10 alternating pairs | about 3.03 s | 136.2 ms less (median), faster in all 10 | measured: probes:SHA-1380-hc-one-pass/judge.txt |
+| KL divergence from decode, median over 256 prompt positions | 2.33e-3 | 1.80e-3 | measured: `judge.txt` |
+| top-1 token equal to decode's | 235 of 256 | 240 of 256 | measured: `judge.txt` |
+
+- **It failed one of four rules fixed before the run.** The rule asked that the two prefills differ from each other by no more
+  than the shipped one differs from decode, as median rms logit difference: 0.2470 against 0.2136. The other three rules passed:
+  distance from decode, top-1 agreement and time.
+- **That rule was a poor one** (an inference). Two versions can round differently and be equally close to decode, and the rule
+  fails them for it. A benchmark should score each version against right answers instead.
+- **256 positions and 8 short texts do not show that accuracy holds.** Greedy text was identical on 5 of the 8 questions.
+- **The norm factors need their own limit.** `verify` held them to the BF16 limit of 1/64, and two planted bugs passed: squares
+  taken after the norm weights, and a sum taken before the BF16 rounding. They are f32 arithmetic, so the limit is now 1e-5,
+  and both fail; the other 15 planted bugs failed before (measured: probes:SHA-1380-hc-one-pass/mutants.txt and
+  `mutants-factor-tolerance.txt`).
 
 Designs tried, all prototypes in probes:SHA-1360-hc-prefill/ (whole mixer, median of 7 cold launches):
 
@@ -221,7 +252,7 @@ Designs tried, all prototypes in probes:SHA-1360-hc-prefill/ (whole mixer, media
 |---|---:|---|
 | Combine and norm, down, up, first version | 12.7 ms | measured: `run-1.txt` |
 | **Combine and norm factor, one-stream down blocks, up (shipped)** | 8.67 ms | measured: `chain-1.txt` |
-| One pass: combine inside down, each stream's sum scaled by its factor at the end | 7.06 ms. Not used: the factor lands after the BF16 rounding. Would save about 0.13 to 0.16 s over 96 mixers | measured: `round2-4.txt` |
+| One pass: combine inside down, each stream's sum scaled by its factor at the end | 7.06 ms. An option, off by default (`--hc-one-pass`): the factor lands after the BF16 rounding | measured: `round2-4.txt` |
 | One pass that reads its rows twice to keep decode's rounding | 9.57 ms; L2 loses the rows between the walks | measured: `twice-1.txt` |
 | Token tiles of 512 and 1,024 tokens, to keep the streams in L2 between kernels | 10.39 and 8.04 ms, against 7.06 to 7.68 for the whole chunk. `up` still reads 318 MB from DRAM with 512-token tiles, against 356 MB | measured: `round2-5.txt`, `fills-1.txt` |
 | Row prefetch, up to 256 B a row and stream | 5 to 7% faster; longer runs slow `down` | measured: `round2-3.txt` |
@@ -268,14 +299,17 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
 | Mix as one low-latency split-K CuTe GEMM (FlashInfer PR #4266) with SiLU, sigmoid, gating and the stream reduction in its epilogues; the combine as a separate split-K kernel for small M | LMSYS blog "Qwen3.8 Flash Next" (2026-08-26), no license stated | measured by its authors on **B300** at M = 4: mix 12.36 → 6.03 µs, combine 4.17 → 2.13 µs; no GB10 numbers | Ideas only: a CuTe sm100 mainloop is tuned for datacenter Blackwell and likely needs `tcgen05`/TMA, which GB10 lacks. The epilogue fusion is already `gemv_hc_up`'s (F2); split-K for small M belongs to SHA-979 (M = 2..5) |
 | Decode HC down and up on `mma.sync` tiles over 4-bit affine weights (32-element groups with scale and bias), split K with a separate reduce | TensorFold `202e7e26a`, `flashnext_hc.cu` (`fn_hc_down`, `fn_hc_reduce_act`, `fn_hc_upmix`) | No isolated number published; the receipt above notes the FP4-Local checkpoint's HC weights are BF16, so this path serves requantized checkpoints | The byte lever again, at 4 bits: an accuracy question first (logit agreement), then a kernel |
 | GB10 kernel for the mixer's gate projection over a prompt, tile 64 × 32 × 32 | FlashInfer PR #313, Apache-2.0, merged 2026-12-11; read 2026-12-27 | its author's cold GB10 numbers: about 2.8 ms per 16,384 tokens, gate only | Nothing to port: `hc_prefill_up` takes about 2.2 ms and also averages the streams |
+| HC prefill in one pass: the inverse RMS applied to FP32 partial sums after the down product, square sums carried over from the previous apply, `1 + norm_weight` folded into the down weights | FlashInfer PR #8944, Apache-2.0, merged 2026-11-06, marked experimental; read 2026-12-28 | for sm100 and sm103; its README leaves model-level accuracy to whoever integrates it | The same order of operations as `--hc-one-pass`. Not tried here: carrying the square sums over, and folding the norm weight into the weights, which moves another rounding |
+| FP8 variant of the same kernel | FlashInfer PR #10298; read 2026-12-28 | not compared here | Quantized HC weights belong to SHA-976 |
+| The same kernels in SGLang | SGLang PR #40552, closed unmerged; read 2026-12-28 | GSM8K 1,283 of 1,319 before and 1,282 after, one run each | The only published accuracy number found. One run cannot rule out a small loss; SHA-1430 sets its sample size and rule first |
 | HC weights quantized to FP8 for prefill and decode | vLLM PR #72110, Apache-2.0, open on 2026-12-27 | not compared here | Changes the model's stored weights, so it belongs to SHA-976 |
 
 ## Open questions
 
-- **May prefill apply the norm factor after the BF16 rounding?** The owner's choice, open since 2026-12-27. It would save about
-  0.13 to 0.16 s of a 16K prompt (measured in the prototype, scaled to 96 mixers). Against f64 the down output's rms error
-  is 2.85e-3 instead of 1.66e-3 (measured: probes:SHA-1360-hc-prefill/run-1.txt). Decision experiment: once a 16K prefill
-  runs end to end, compare its logits and greedy tokens with decode's under each rounding.
+- **May prefill apply the norm factor after the BF16 rounding?** Partly answered 2026-12-28: it saves 136 ms of a 16K prefill,
+  and on 256 positions it was as close to decode as the shipped kernels, but it failed one of its four rules (see "The one
+  pass"). Decision experiment (SHA-1430): all of GSM8K and a set of long prompts with both versions, scored against the right
+  answers, with the pass rule and sample size fixed first. The one pass becomes the default if it passes, and is removed if not.
 
 - **Answered 2026-12-07: should the pre-pass be adopted? No: the paired 4K runs detected no step gain.** Built and
   timed against main (see the pre-pass row in "Tried"): 0.4–0.5 µs faster per `gemv_hc_down_inject` launch in

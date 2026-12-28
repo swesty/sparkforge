@@ -6100,8 +6100,12 @@ pub const HC_PREFILL_UP_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_
 /// first when the plan stores down weights in 12 bits.
 pub const HC_PREFILL_KERNELS: [&str; 3] = ["hc_prefill_combine", "hc_prefill_down", "hc_prefill_up"];
 pub const HC_PREFILL_UNPACK_KERNEL: &str = "hc_prefill_unpack";
+/// Replaces the first two of [`HC_PREFILL_KERNELS`] in a plan with `one_pass`.
+pub const HC_PREFILL_ONE_PASS_KERNEL: &str = "hc_prefill_combine_down";
+pub const HC_PREFILL_ONE_PASS_ARGS: &[&str] = &["state", "block", "pending_injection", "norm_weight", "W_down", "W_inject", "state_out", "factors", "partials", "activated", "injection", "tokens"];
 
-const HC_PREFILL: &str = r#"
+/// What the mixer prefill kernels share.
+const HC_PREFILL_SHARED: &str = r#"
 namespace hc_prefill_ns {
 constexpr int H = @H@, S = @S@, L = @L@, R = S * H, NP = @NP@;  // NP: output rows of a partial sum, padded to 8
 constexpr int K = @K@, CH = K / 8;                              // one step of K, in 16-byte chunks
@@ -6147,7 +6151,10 @@ __device__ __forceinline__ int slot(int r, int c) { return r * CH + (c ^ ((r / (
 // Per token tile: how many of its S down blocks have written their partial sums. Wraps back to 0.
 __device__ unsigned arrived[@TILES@];
 }
+"#;
 
+/// The combine and the down product, with decode's rounding points.
+const HC_PREFILL_EXACT: &str = r#"
 // Adds the pending block output to every stream and finds each stream's norm factor, one token at a
 // time: decode's `bf16(state + 2 sigmoid(injection / S) block)`, or the state bit for bit when there is
 // no block output, and rsqrt(mean square + eps). The normalized values are not stored: `hc_prefill_down`
@@ -6300,7 +6307,9 @@ hc_prefill_down(const bf16* state, const float* factors, const float* norm_weigh
     reinterpret_cast<uint2*>(n < L ? activated + (size_t)(m0 + r) * L + n : injection + (size_t)(m0 + r) * S)[0] = packed;
   }
 }
+"#;
 
+const HC_PREFILL_UP: &str = r#"
 // The up product and the gated mean: a block owns UM tokens and UH hidden columns of all S streams.
 // out[h] = bf16(sum_s sigmoid(bf16(W_up[s H + h] . activated)) normalized[s H + h] / S), the normalized
 // value rebuilt with decode's rounding. The gates stay in registers.
@@ -6381,6 +6390,148 @@ hc_prefill_up(const bf16* state, const float* factors, const float* norm_weight,
 }
 "#;
 
+/// `hc_prefill_combine` and `hc_prefill_down` in one pass over the streams (`HcPrefillPlan::one_pass`).
+const HC_PREFILL_ONE_PASS: &str = r#"
+// The combine and the down product in one pass, so the streams come from DRAM once. A block owns DM tokens
+// of ONE stream and every output row. The stream's norm factor is known only after its last element, and
+// the product is linear, so the block multiplies bf16(c + c w) by the down rows and scales its sums by the
+// factor at the end. Decode rounds bf16(c f + c f w) instead: the one place where the two differ. The last
+// of a tile's four blocks adds the partial sums in stream order and writes the activated rows and the next
+// mixer's injection as `hc_prefill_down` does. state_out and factors are `hc_prefill_combine`'s.
+extern "C" __global__ void __launch_bounds__(hc_prefill_ns::D_THREADS, @D_BLOCKS@)
+hc_prefill_combine_down(const bf16* state, const bf16* block, const bf16* pending_injection, const float* norm_weight, const bf16* W_down,
+    const bf16* W_inject, bf16* state_out, float* factors, float* partials, bf16* activated, bf16* injection, int tokens) {
+  using namespace hc_prefill_ns;
+  constexpr int A_BYTES = DM * K * 2, B_BYTES = NP * K * 2, STEPS = H / K, WARPS_M = DM / 16, WARPS_N = D_THREADS / 32 / WARPS_M;
+  constexpr int Q = (NP / 8 + WARPS_N - 1) / WARPS_N;  // most 8-row tiles of a warp
+  constexpr int RUN = 4;  // steps of a row asked for at once, one run ahead: 256 bytes, the longest that helps
+  static_assert(STEPS % RUN == 0, "prefetch runs");
+  extern __shared__ __align__(128) unsigned char smem[];
+  auto A = [&](int i) { return reinterpret_cast<uint4*>(smem + (i % D_STAGES) * (A_BYTES + B_BYTES)); };
+  auto B = [&](int i) { return reinterpret_cast<uint4*>(smem + (i % D_STAGES) * (A_BYTES + B_BYTES) + A_BYTES); };
+  float* const scale = reinterpret_cast<float*>(smem + D_STAGES * (A_BYTES + B_BYTES));  // a factor per token
+  float* const squares = scale + DM;                                                    // CH partial sums per token
+  int* const last = reinterpret_cast<int*>(squares + DM * CH);
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5, s = blockIdx.x % S, tile = blockIdx.x / S, m0 = tile * DM;
+  if (m0 >= tokens) return;  // a grid sized for a longer chunk
+  const int rows = min(tokens - m0, DM);
+  const int mt = warp % WARPS_M, n0 = warp / WARPS_M * Q, nt = min(Q, NP / 8 - n0);
+  // Thread t combines and normalizes chunk ac of token row ar in every step. Rows past the chunk are zero.
+  const int ar = t / CH, ac = t % CH;
+  const bool live = ar < rows;
+  const size_t at = (size_t)(m0 + ar) * R + s * H;
+  const bf16* const row = state + at;
+  const bf16* const pending = block + (size_t)(m0 + ar) * H;
+  const float g = live && block ? 2.f * sigmoid(__bfloat162float(pending_injection[(size_t)(m0 + ar) * S + s]) / S) : 0.f;
+  uint4 next = make_uint4(0, 0, 0, 0), add = next;
+  auto fetch = [&](int i) {
+    if (!live || i >= STEPS) return;
+    next = reinterpret_cast<const uint4*>(row + i * K + ac * 8)[0];
+    if (block) add = reinterpret_cast<const uint4*>(pending + i * K + ac * 8)[0];
+  };
+  // The four blocks of a tile read the same block output, so they take turns to ask for its runs.
+  auto ahead = [&](int r) {
+    if (!live || r * RUN >= STEPS) return;
+    for (int k = r * RUN * K + ac * 16; k < (r + 1) * RUN * K; k += CH * 16) { ask_l2(row + k); if (block && s == r % S) ask_l2(pending + k); }
+  };
+  auto weight_row = [&](int n) {  // the padding rows repeat a real one; their sums are not used
+    return n < L ? W_down + (size_t)n * R : W_inject ? W_inject + (size_t)min(n - L, S - 1) * R : W_down + (size_t)(L - 1) * R;
+  };
+  auto weights = [&](int i) {
+    if (i < STEPS) for (int j = t; j < NP * CH; j += D_THREADS) copy16(B(i) + slot(j / CH, j % CH), weight_row(j / CH) + s * H + i * K + j % CH * 8);
+    commit();
+  };
+  float ss = 0.f;
+  auto normalize = [&](int i) {
+    if (i >= STEPS) return;
+    uint4 x = make_uint4(0, 0, 0, 0);
+    if (live) {
+      float c[8], b[8], w[8];
+      unpack8(next, c);
+      unpack8(add, b);
+      load8f(norm_weight + s * H + i * K + ac * 8, w);
+      if (block) {
+#pragma unroll
+        for (int q = 0; q < 8; ++q) c[q] = bf(c[q] + g * b[q]);
+      }
+      reinterpret_cast<uint4*>(state_out + at + i * K + ac * 8)[0] = block ? pack8(c) : next;
+#pragma unroll
+      for (int q = 0; q < 8; ++q) { ss += c[q] * c[q]; c[q] = c[q] + c[q] * w[q]; }
+      x = pack8(c);
+    }
+    A(i)[slot(ar, ac)] = x;
+    fetch(i + 1);
+  };
+  float acc[Q][4];
+#pragma unroll
+  for (int q = 0; q < Q; ++q)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) acc[q][e] = 0.f;
+  ahead(0); ahead(1);
+  fetch(0); weights(0); weights(1); normalize(0);
+  wait_all_but_one(); __syncthreads();
+  for (int i = 0; i < STEPS; ++i) {
+    // Step i is complete here, and the stage of step i - 1 is free for step i + 2.
+    weights(i + 2);
+    normalize(i + 1);
+    if (i && i % RUN == 0) ahead(i / RUN + 1);
+#pragma unroll
+    for (int k = 0; k < K / 16; ++k) {
+      unsigned a[4];
+      load_a(a, A(i) + slot(mt * 16 + (lane & 15), 2 * k + (lane >> 4)));
+#pragma unroll
+      for (int q = 0; q < Q; ++q) if (q < nt) {
+        unsigned b[2];
+        load_b(b, B(i) + slot((n0 + q) * 8 + (lane & 7), 2 * k + ((lane >> 3) & 1)));
+        mma(acc[q], a, b);
+      }
+    }
+    wait_all_but_one(); __syncthreads();
+  }
+  squares[ar * CH + ac] = ss;
+  __syncthreads();
+  if (t < DM) {
+    float a = 0.f;
+#pragma unroll
+    for (int i = 0; i < CH; ++i) a += squares[t * CH + i];
+    scale[t] = rsqrtf(a / H + EPS);
+    if (t < rows) factors[(size_t)(m0 + t) * S + s] = scale[t];
+  }
+  __syncthreads();
+  float* const part = partials + (size_t)tile * S * DM * NP;
+#pragma unroll
+  for (int q = 0; q < Q; ++q) if (q < nt)
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      const int r = mt * 16 + (lane >> 2) + e * 8, n = (n0 + q) * 8 + 2 * (lane & 3);
+      reinterpret_cast<float2*>(part + (size_t)(s * DM + r) * NP + n)[0] = make_float2(acc[q][2 * e] * scale[r], acc[q][2 * e + 1] * scale[r]);
+    }
+  // Every thread's sums are visible to the device before the block counts itself in.
+  __threadfence(); __syncthreads();
+  if (t == 0) { *last = atomicInc(arrived + tile, S - 1) == S - 1; __threadfence(); }
+  __syncthreads();
+  if (!*last) return;
+  for (int j = t; j < rows * (NP / 4); j += D_THREADS) {
+    const int r = j / (NP / 4), n = j % (NP / 4) * 4;
+    if (n > L || (n == L && !injection)) continue;
+    float y[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int z = 0; z < S; ++z) {
+      const float4 v = reinterpret_cast<const float4*>(part + (size_t)(z * DM + r) * NP + n)[0];
+      y[0] += v.x; y[1] += v.y; y[2] += v.z; y[3] += v.w;
+    }
+    uint2 packed;
+    bf16* o = reinterpret_cast<bf16*>(&packed);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const float v = bf(y[q]), x = v / S;
+      o[q] = __float2bfloat16(n < L ? x * sigmoid(x) : v);
+    }
+    reinterpret_cast<uint2*>(n < L ? activated + (size_t)(m0 + r) * L + n : injection + (size_t)(m0 + r) * S)[0] = packed;
+  }
+}
+"#;
+
 const HC_PREFILL_UNPACK: &str = r#"
 namespace hc_prefill_unpack_ns {
 constexpr int H = @H@, S = @S@, L = @L@, R = S * H, ROW = R + R / 2;
@@ -6417,11 +6568,16 @@ hc_prefill_unpack(const unsigned char* __restrict__ P_down, const unsigned* __re
 }
 "#;
 
+/// The kernels one mixer of `x` launches, in order, after any unpack.
+pub fn hc_prefill_launches(x: &crate::plan::HcPrefillPlan) -> Vec<&'static str> {
+    if x.one_pass { vec![HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_KERNELS[2]] } else { HC_PREFILL_KERNELS.to_vec() }
+}
+
 /// The mixer prefill kernels' source for `x`.
 pub fn hc_prefill_source(x: &crate::plan::HcPrefillPlan, eps: f64) -> String {
     let shape = [("H", x.hidden.to_string()), ("S", x.streams.to_string()), ("L", x.lowrank.to_string())];
     let (d, u) = (&x.down, &x.up);
-    let mut src = fill(HC_PREFILL, &[shape.as_slice(), &[
+    let mut src = fill(&[HC_PREFILL_SHARED, if x.one_pass { HC_PREFILL_ONE_PASS } else { HC_PREFILL_EXACT }, HC_PREFILL_UP].concat(), &[shape.as_slice(), &[
         ("NP", x.partial_width().to_string()), ("K", d.k.to_string()), ("EPS", format!("{:e}", eps as f32)),
         ("DM", d.tokens.to_string()), ("D_STAGES", d.stages.to_string()), ("D_THREADS", d.threads.to_string()), ("D_BLOCKS", d.blocks_per_sm.to_string()),
         ("UM", u.tokens.to_string()), ("U_STAGES", u.stages.to_string()), ("U_THREADS", u.threads.to_string()), ("U_BLOCKS", u.blocks_per_sm.to_string()),
@@ -6433,17 +6589,19 @@ pub fn hc_prefill_source(x: &crate::plan::HcPrefillPlan, eps: f64) -> String {
     src
 }
 
-/// The mixer prefill kernels' manifest entries: [`HC_PREFILL_KERNELS`], then the unpack kernel when
+/// The mixer prefill kernels' manifest entries: [`hc_prefill_launches`], then the unpack kernel when
 /// the plan has one. The products' grids are for the planned tokens; a shorter chunk launches fewer.
 pub fn hc_prefill_entries(x: &crate::plan::HcPrefillPlan) -> Vec<KernelEntry> {
     let e = |entry: &str, grid: [u32; 3], block: u32, dyn_smem: u32, args: &[&'static str]| KernelEntry {
         entry: entry.into(), file: "model.cu".into(), grid, block, dyn_smem, status: "generated", args: args.to_vec(),
     };
-    let mut entries = vec![
-        e(HC_PREFILL_KERNELS[0], [x.combine_blocks, 1, 1], x.hidden / 8, 0, HC_PREFILL_COMBINE_ARGS),
-        e(HC_PREFILL_KERNELS[1], [x.tokens.div_ceil(x.down.tokens) * x.streams, 1, 1], x.down.threads, x.down.smem_bytes, HC_PREFILL_DOWN_ARGS),
-        e(HC_PREFILL_KERNELS[2], [x.hidden / crate::plan::HC_PREFILL_UP_COLUMNS, x.tokens.div_ceil(x.up.tokens), 1], x.up.threads, x.up.smem_bytes, HC_PREFILL_UP_ARGS),
-    ];
+    let down = |entry, args| e(entry, [x.tokens.div_ceil(x.down.tokens) * x.streams, 1, 1], x.down.threads, x.down.smem_bytes, args);
+    let mut entries = if x.one_pass {
+        vec![down(HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_ARGS)]
+    } else {
+        vec![e(HC_PREFILL_KERNELS[0], [x.combine_blocks, 1, 1], x.hidden / 8, 0, HC_PREFILL_COMBINE_ARGS), down(HC_PREFILL_KERNELS[1], HC_PREFILL_DOWN_ARGS)]
+    };
+    entries.push(e(HC_PREFILL_KERNELS[2], [x.hidden / crate::plan::HC_PREFILL_UP_COLUMNS, x.tokens.div_ceil(x.up.tokens), 1], x.up.threads, x.up.smem_bytes, HC_PREFILL_UP_ARGS));
     if x.unpack {
         entries.push(e(HC_PREFILL_UNPACK_KERNEL, [x.lowrank + x.streams, 1, 1], x.hidden / 8, 0, HC_PREFILL_UNPACK_ARGS));
     }
