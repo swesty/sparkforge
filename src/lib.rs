@@ -16,7 +16,6 @@ pub mod judge;
 pub mod modules;
 pub mod moe;
 pub mod moe_prefill;
-pub mod shared_bf16;
 pub mod repack;
 pub mod fp4;
 pub mod mx8;

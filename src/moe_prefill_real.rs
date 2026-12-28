@@ -8,7 +8,10 @@
 //! staged, as design D8 stages the synthetic checks. gate·up: decode runs on x rounded to NVFP4 at
 //! the layer's gate/up `input_scale` ([`mp::nvfp4_round_bf16`]), and each routed slot's stored
 //! intermediate row is held within [`mp::INTER_STEPS`] block steps of decode's activation
-//! ([`mp::inter_stage`]). down: decode's down runs on those stored rows, dequantized, and the
+//! ([`mp::inter_stage`]). The shared expert is W8A16 in decode and W8A8 here, so its slot takes a
+//! decode run on x rounded to MXFP8, which the prefill's BF16 activation is held to below 1/64, and the
+//! stored quantized activation is compared with the host quantizer's byte for byte. down: decode's down
+//! runs on the stored routed and shared rows, dequantized, and the
 //! ordered-mode output is held below 1/64; the production atomic output is held to its bound
 //! against the ordered one ([`mp::atomic_steps`]), as its BF16 adds round at the running sum (about
 //! 0.01 of a token's largest value), column by column. The plain W4A16 gap (about 0.1) is printed beside them.
@@ -18,7 +21,6 @@ use crate::moe_prefill::{self as mp, Combine};
 use crate::plan::{self, MoePath};
 use crate::reference::{bf2f, f2bf};
 use crate::runtime::Engine;
-use crate::shared_bf16::{SharedBf16, SharedMx8};
 use anyhow::{ensure, Context, Result};
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 
@@ -55,6 +57,12 @@ pub struct LayerResult {
     pub gu_values: usize,
     /// Blocks whose stored scale no quantizer within the bar could pick ([`mp::scale_fits`]).
     pub gu_bad_scales: usize,
+    /// The shared expert's BF16 activation against decode's on x rounded to MXFP8, scaled by the token's
+    /// largest decode value: the largest and its token; and the tokens whose stored quantized
+    /// activation is not the host quantizer's.
+    pub shared_max: f64,
+    pub shared_worst_token: usize,
+    pub shared_unquantized: usize,
     /// The production (atomic) output against the ordered one, in units of its bound
     /// ([`mp::atomic_steps`]: at most 1 passes), and its worst token.
     pub atomic_steps: f64,
@@ -68,15 +76,16 @@ impl LayerResult {
     /// tie compared nothing: codex-review fp:91d9791f254e), the intermediate within
     /// [`mp::INTER_STEPS`], no token's output at or over 1/64, and the atomic output within its bound.
     pub fn passed(&self) -> bool {
-        self.compared > 0 && self.over == 0 && self.gu_worst_steps <= mp::INTER_STEPS && self.gu_bad_scales == 0 && self.atomic_steps <= 1.0
+        self.compared > 0 && self.over == 0 && self.gu_worst_steps <= mp::INTER_STEPS && self.gu_bad_scales == 0
+            && self.shared_max < crate::verify::TOL && self.shared_unquantized == 0 && self.atomic_steps <= 1.0
     }
 }
 
 impl LayerResult {
     /// The line `load-weights` prints for the layer.
     pub fn line(&self) -> String {
-        format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie); gate·up: intermediate within {:.2} steps of decode's (token {}, expert {}; bar {}), {} of {} values rounded differently, {} blocks with a scale over its bound or out of reach of its codes; down on the prefill's rows: ordered output's largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64; atomic output at {:.2} of its bound from the ordered (token {}); against plain W4A16 decode: median {:.3e}, largest {:.3e}",
-            self.layer, self.compared, self.ties, self.gu_worst_steps, self.gu_worst_token, self.gu_worst_expert, mp::INTER_STEPS, self.gu_flips, self.gu_values, self.gu_bad_scales,
+        format!("MoE prefill check, layer {}: {} of {TOKENS} tokens compared ({} with a cutoff tie); gate·up: intermediate within {:.2} steps of decode's (token {}, expert {}; bar {}), {} of {} values rounded differently, {} blocks with a scale over its bound or out of reach of its codes; shared activation: largest difference {:.3e} (token {}), {} tokens not as the host quantizes them; down on the prefill's rows: ordered output's largest difference {:.3e} (token {}), median {:.3e}, {} at or over 1/64; atomic output at {:.2} of its bound from the ordered (token {}); against plain W4A16 decode: median {:.3e}, largest {:.3e}",
+            self.layer, self.compared, self.ties, self.gu_worst_steps, self.gu_worst_token, self.gu_worst_expert, mp::INTER_STEPS, self.gu_flips, self.gu_values, self.gu_bad_scales, self.shared_max, self.shared_worst_token, self.shared_unquantized,
             self.max_diff, self.worst_token, self.median_diff, self.over, self.atomic_steps, self.atomic_worst_token, self.w4a16_median, self.w4a16_max)
     }
 }
@@ -102,7 +111,7 @@ pub fn summarize(layer: u32, diffs: &[(usize, f64)], w4a16: &[f64], ties: usize)
     let over = diffs.iter().filter(|d| d.1.is_nan() || d.1 >= crate::verify::TOL).count();
     let w4a16_max = w4a16.iter().copied().fold(0f64, |m, d| if d.is_nan() { d } else { m.max(d) });
     LayerResult { layer, max_diff, worst_token, median_diff, over, ties, w4a16_median: median(w4a16), w4a16_max,
-                  gu_worst_steps: 0.0, gu_worst_token: 0, gu_worst_expert: 0, gu_flips: 0, gu_values: 0, gu_bad_scales: 0, atomic_steps: 0.0, atomic_worst_token: 0, compared: diffs.len() }
+                  gu_worst_steps: 0.0, gu_worst_token: 0, gu_worst_expert: 0, gu_flips: 0, gu_values: 0, gu_bad_scales: 0, shared_max: 0.0, shared_worst_token: 0, shared_unquantized: 0, atomic_steps: 0.0, atomic_worst_token: 0, compared: diffs.len() }
 }
 
 /// The index of the load plan's buffer `layers.<layer>.mlp.<suffix>` (or a name ending in
@@ -127,7 +136,7 @@ fn plans(spec: &ModelSpec) -> Result<plan::Plan> {
 }
 
 /// Memory the check adds to a `load-weights` run, for admission: the layer call's scratch at the
-/// 16K plan with its ordered rows, one layer's stacked MXFP8 gate·up and BF16 shared copy, the host read-back of one
+/// 16K plan with its ordered rows, one layer's stacked MXFP8 gate·up, the host read-back of one
 /// layer's routed scales and the router, and 256 MiB for the compiled module and small buffers.
 pub fn overhead_bytes(spec: &ModelSpec, lp: &LoadPlan) -> Result<u64> {
     let p = plans(spec)?;
@@ -137,7 +146,7 @@ pub fn overhead_bytes(spec: &ModelSpec, lp: &LoadPlan) -> Result<u64> {
     let (h, si) = (u64::from(l.hidden), u64::from(l.shared_inter));
     // The ordered call's f32 rows (T k H) are 1.68 GB of it at 16K.
     let scratch = mp::scratch_bytes(l, g, Combine::Ordered);
-    let shared = 2 * si * h * (1 + 1) + 3 * si * h * 2;
+    let shared = 2 * si * h + 2 * si * h / 32;
     let host = ["experts.gate_up.scale", "experts.down.scale", "experts.weight_scale_2", "experts.input_scale", "gate.weight"].iter()
         .map(|x| Ok(lp.buffers[index(lp, LAYERS[0], x)?].bytes)).sum::<Result<u64>>()?;
     Ok(scratch + shared + host + (256 << 20))
@@ -167,6 +176,10 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
     let (h, si, ne, k) = (l.hidden as usize, l.shared_inter as usize, l.experts as usize, l.topk as usize);
     ensure!(router.experts as usize == ne && dec.topk as usize == k && dec.hidden as usize == h, "the decode and prefill plans disagree on the layer's shape");
 
+    // The shared expert's activation is decode's last slot, at the routed experts' width.
+    ensure!(dec.slots as usize == k + 1 && dec.inter as usize == si, "decode holds {} activation rows of {}, not {} of {si}", dec.slots, dec.inter, k + 1);
+    let kernels = mp::SharedKernels::new(&p, &generated, &e)?;
+
     // 64 random tokens, each scaled to unit RMS, then rounded to BF16.
     let mut rng = crate::reference::Rng(seed.max(1));
     let x: Vec<u16> = (0..TOKENS).flat_map(|_| {
@@ -175,6 +188,9 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         row.into_iter().map(move |v| f2bf(v / rms)).collect::<Vec<_>>()
     }).collect();
     let d_x = s.memcpy_stod(&x)?;
+    // The rows as the prefill's shared expert reads them, for its slot of decode's gate·up.
+    let round = |(values, scales): (Vec<u8>, Vec<u8>)| -> Vec<u16> { crate::mx8::decode_rows(&values, &scales).into_iter().map(f2bf).collect() };
+    let d_xm = s.memcpy_stod(&round(crate::mx8::quantize_rows(&x)))?;
     // Ordered rows too: the decode comparison is on the ordered output (one rounding), and the
     // atomic output is held to its own bound against it.
     let mut scratch = mp::MoePrefillScratch::new(&s, &l, &g, true)?;
@@ -202,22 +218,26 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         s.memcpy_dtod(upw, &mut guw.slice_mut(si * h..2 * si * h))?;
         s.memcpy_dtod(gps, &mut gus.slice_mut(0..si * h / 32))?;
         s.memcpy_dtod(ups, &mut gus.slice_mut(si * h / 32..2 * si * h / 32))?;
-        let copy = SharedBf16::build(&e, &l, &[(name.clone(), SharedMx8 { gate_up_weight: &guw, gate_up_scale: &gus, down_weight: dnw, down_scale: dns })])?;
+        let shared = mp::SharedWeights { hidden: dec.hidden, inter: dec.inter, gate_up_weight: &guw, gate_up_scale: &gus, down_weight: dnw, down_scale: dns };
         let ex = mp::LayerExperts {
             gate_up_weight: find(lp, bufs, layer, "experts.gate_up.weight")?, gate_up_scale: find(lp, bufs, layer, "experts.gate_up.scale")?,
             down_weight: find(lp, bufs, layer, "experts.down.weight")?, down_scale: find(lp, bufs, layer, "experts.down.scale")?,
             weight_scale_2: find(lp, bufs, layer, "experts.weight_scale_2")?, input_scale: find(lp, bufs, layer, "experts.input_scale")?,
         };
         let experts = mp::GroupedLayer::read_back(&s, &g, &format!("{name} experts"), &ex)?;
-        let w = mp::LayerWeights { router: w_router, gate: w_gate, shared: &copy.layers[0], experts: &experts };
+        let w = mp::LayerWeights { router: w_router, gate: w_gate, shared, experts: &experts };
         // Atomic (production) first, then ordered, so the scratch holds the ordered call's rows.
-        mp::layer(&e, &l, &g, &w, &d_x, TOKENS as u32, &mut scratch, &mut acc_atomic, Combine::Atomic).with_context(|| format!("{name}: the atomic prefill layer call"))?;
-        mp::layer(&e, &l, &g, &w, &d_x, TOKENS as u32, &mut scratch, &mut acc, Combine::Ordered).with_context(|| format!("{name}: the ordered prefill layer call"))?;
+        mp::layer(&e, &l, &g, &kernels, &w, &d_x, TOKENS as u32, &mut scratch, &mut acc_atomic, Combine::Atomic).with_context(|| format!("{name}: the atomic prefill layer call"))?;
+        mp::layer(&e, &l, &g, &kernels, &w, &d_x, TOKENS as u32, &mut scratch, &mut acc, Combine::Ordered).with_context(|| format!("{name}: the ordered prefill layer call"))?;
         s.synchronize()?;
         let got = s.memcpy_dtov(&acc)?;
         let got_atomic = s.memcpy_dtov(&acc_atomic)?;
+        let shared_act = s.memcpy_dtov(&scratch.shared_act.slice(0..TOKENS * si))?;
+        let act_values = s.memcpy_dtov(&scratch.shared_act_values.slice(0..TOKENS * si))?;
+        let act_scales = s.memcpy_dtov(&scratch.shared_act_scales.slice(0..TOKENS * si / 32))?;
+        let shared_rows = round((act_values.clone(), act_scales.clone()));
         // The seed the routed rows add into, for the atomic bound.
-        mp::shared_seed(&e, &l, &g, &w, &d_x, TOKENS as u32, &mut scratch, &mut acc_atomic).with_context(|| format!("{name}: the shared seed"))?;
+        mp::shared_seed(&e, &l, &g, &kernels, &w, &d_x, TOKENS as u32, &mut scratch, &mut acc_atomic).with_context(|| format!("{name}: the shared seed"))?;
         s.synchronize()?;
         let seed = s.memcpy_dtov(&acc_atomic)?;
         let pids = s.memcpy_dtov(&scratch.ids.slice(0..TOKENS * k))?;
@@ -247,11 +267,12 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         }
         let (mut diffs, mut gaps, mut ties) = (Vec::with_capacity(TOKENS), Vec::with_capacity(TOKENS), 0usize);
         let (mut gu_worst, mut gu_flips, mut gu_bad_scales) = ((0usize, 0f64, 0u32), 0usize, 0usize);
+        let (mut shared_worst, mut shared_unquantized) = ((0usize, 0f64), 0usize);
         for t in 0..TOKENS {
-            let (xt, xqt) = (d_x.slice(t * h..(t + 1) * h), d_xq.slice(t * h..(t + 1) * h));
+            let [xt, xqt, xmt] = [&d_x, &d_xq, &d_xm].map(|d| d.slice(t * h..(t + 1) * h));
             // SAFETY (every launch below): the loaded buffers are the decode binding's (router
             // [E][H], routed experts in the decode layout, shared gate·up stacked as decode packs it,
-            // shared down), each sized by the load plan; x and its NVFP4-rounded copy are [T][H]
+            // shared down), each sized by the load plan; x and its two rounded copies are [T][H]
             // BF16; the scratch is sized from the decode plan's F9 geometry; the argument orders are
             // the kernels' (`MOE_ROUTER`, `MOE_MIXED_*_ARGS`).
             unsafe {
@@ -261,8 +282,14 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
                     .arg(&mut act).arg(&mut sg).arg(&mut part1).arg(&mut cnt1).launch(cfg(kg.0))?;
             }
             let act_q = s.memcpy_dtov(&act)?;
-            // SAFETY: as above. gate·up on x itself: the shared slot and the shared gate (W8A16 on both
-            // sides), and every slot of plain W4A16 decode.
+            // SAFETY: as above. gate·up on the MXFP8-rounded x: the shared slot.
+            unsafe {
+                s.launch_builder(kg.1).arg(ex.gate_up_weight).arg(ex.gate_up_scale).arg(ex.weight_scale_2).arg(&ids).arg(&xmt).arg(&guw).arg(&gus).arg(w_gate)
+                    .arg(&mut act).arg(&mut sg).arg(&mut part1).arg(&mut cnt1).launch(cfg(kg.0))?;
+            }
+            let act_m = s.memcpy_dtov(&act)?;
+            // SAFETY: as above. gate·up on x itself: the shared gate, and every slot of plain decode
+            // (W4A16, the shared expert W8A16).
             unsafe {
                 s.launch_builder(kg.1).arg(ex.gate_up_weight).arg(ex.gate_up_scale).arg(ex.weight_scale_2).arg(&ids).arg(&xt).arg(&guw).arg(&gus).arg(w_gate)
                     .arg(&mut act).arg(&mut sg).arg(&mut part1).arg(&mut cnt1).launch(cfg(kg.0))?;
@@ -291,8 +318,8 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
             }
             // Stage 1, gate·up: each routed slot's stored intermediate row (found through the
             // prefill's route table by expert) against decode's activation on the same rounded x.
-            // Stage 2, down: decode's down on those rows, dequantized, with the shared slot (the
-            // last) as decode computed it, against the prefill's output.
+            // Stage 2, down: decode's down on those rows and the stored shared activation, dequantized,
+            // against the prefill's output.
             let mut staged = act_x.clone();
             for (slot, &e) in dids.iter().enumerate() {
                 let j = pt.iter().position(|&p| p == e).context("the id sets are equal")?;
@@ -309,6 +336,14 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
                     *dst = f2bf(v as f32);
                 }
             }
+            let mine = t * si..(t + 1) * si;
+            let d = rel_diff(&shared_act[mine.clone()], &act_m[k * inter..][..si]);
+            if d > shared_worst.1 {
+                shared_worst = (t, d);
+            }
+            let (values, scales) = crate::mx8::quantize_rows(&shared_act[mine.clone()]);
+            shared_unquantized += usize::from(values != act_values[mine.clone()] || scales != act_scales[mine.start / 32..mine.end / 32]);
+            staged[k * inter..][..si].copy_from_slice(&shared_rows[mine]);
             s.memcpy_htod(&staged, &mut act)?;
             // SAFETY: as above.
             unsafe {
@@ -321,6 +356,8 @@ pub fn check(spec: &ModelSpec, lp: &LoadPlan, bufs: &[CudaSlice<u8>], cuda_inclu
         }
         let mut r = summarize(layer, &diffs, &gaps, ties);
         (r.gu_worst_token, r.gu_worst_steps, r.gu_worst_expert, r.gu_flips, r.gu_values, r.gu_bad_scales) = (gu_worst.0, gu_worst.1, gu_worst.2, gu_flips, (TOKENS - ties) * k * inter, gu_bad_scales);
+        (r.shared_worst_token, r.shared_max) = shared_worst;
+        r.shared_unquantized = shared_unquantized;
         (r.atomic_worst_token, r.atomic_steps) = atomic_worst;
         results.push(r);
     }

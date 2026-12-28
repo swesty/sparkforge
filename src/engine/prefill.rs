@@ -34,7 +34,6 @@ pub struct ChunkPlan {
     lowrank_bytes: u64,
     values: Arena,
     moe_scratch: u64,
-    shared_copies: u64,
     missing: BTreeMap<&'static str, BTreeSet<&'static str>>,
 }
 
@@ -53,12 +52,10 @@ impl ChunkPlan {
         // The producing stage's index and the last stage that reads the value.
         let mut lifetimes: BTreeMap<Buffer, Lifetime> = BTreeMap::new();
         let mut missing: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-        let mut moe_layers = 0;
         for item in &program.stages {
             if let Some(kind) = missing_kernel(plan, item.stage) {
                 missing.entry(kind).or_default();
             }
-            moe_layers += u64::from(matches!(item.stage, Stage::Moe { .. }));
         }
         for launch in &bound.launches {
             let reader = order[&launch.stage];
@@ -128,7 +125,6 @@ impl ChunkPlan {
             lowrank_bytes: u64::from(tokens) * u64::from(hybrid.hc.lowrank) * 2,
             values: Arena::overlay(&lifetimes)?,
             moe_scratch: moe_prefill::scratch_bytes(layer, grouped, Combine::Atomic),
-            shared_copies: crate::shared_bf16::copy_bytes(moe_layers, u64::from(layer.hidden), u64::from(layer.shared_inter)),
             missing,
         })
     }
@@ -158,16 +154,10 @@ impl ChunkPlan {
         self.moe_scratch
     }
 
-    /// Bytes of the BF16 copies of every layer's shared expert.
-    pub fn shared_copies(&self) -> u64 {
-        self.shared_copies
-    }
-
-    /// GPU bytes a chunk needs beyond the decode arena: the values, the MoE layer's scratch and the
-    /// BF16 copies of the shared experts. Scratch of the missing kernels is not in it.
+    /// GPU bytes a chunk needs beyond the decode arena: the values and the MoE layer's scratch. Scratch
+    /// of the missing kernels is not in it.
     pub fn bytes(&self) -> Result<u64> {
-        self.values.bytes().checked_add(self.moe_scratch).and_then(|b| b.checked_add(self.shared_copies))
-            .context("prompt chunk memory overflows")
+        self.values.bytes().checked_add(self.moe_scratch).context("prompt chunk memory overflows")
     }
 
     /// Stages with no chunk kernel, each with the decode state its kernel must leave as
