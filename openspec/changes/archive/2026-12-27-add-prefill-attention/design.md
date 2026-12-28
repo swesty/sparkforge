@@ -42,13 +42,22 @@ first, then the lower group id. The cost grows with the position: 2.15 ms for 16
 
 ### D4. K and V stay FP8 until the matrix product
 
-The attention copies FP8 tiles to shared memory and widens them to FP16 as it loads them. Two blocks then fit an SM (49,456 B
+The attention copies FP8 tiles to shared memory and widens them to FP16 as it loads them. Two blocks then fit an SM (49,504 B
 each). Query normalization and rotation happen in the attention's prologue, so rotated queries are never stored.
 
 ### D5. Bytes that no token may read are zeros, not masked out
 
 The padding of a list and positions past the chunk are copied from a constant zero. A zero weight is not enough: 0 times a NaN
 byte is NaN.
+
+A NaN byte of V at a position that only some of the block's tokens selected needs more, because the tokens share the matrix
+product. After the last tile the block checks its outputs. Only if one is NaN, it walks the list again with the NaN bytes of V
+as zeros, and a second product, of NaN flags and "this token selected it", marks the outputs that are NaN in decode. Finite
+caches cost one vote per block. A block with a NaN output costs about twice as much.
+
+The second walk has its own six barriers. With the first walk's barriers, initialized again, it hung on every list longer than
+one tile (measured). The likely cause is that PTX wants `mbarrier.inval` before a second `mbarrier.init`, or that a late
+arrival of the first walk reached the new barrier (unverified).
 
 ### D6. Shapes are Flash Next's only
 
@@ -57,9 +66,8 @@ Another shape gets a note, not a slower fallback.
 
 ## Risks
 
-- **A NaN in V can reach a neighbour.** If a stored value is NaN at a position that one token of a block selected, the other
-  tokens of the block that did not select it can also become NaN, because their weight there is 0. In decode only the
-  selecting token would. Finite caches are not affected.
+- **`verify` no longer sees a read of unwritten positions after the chunk.** The second walk removes their NaN from the
+  outputs, so such a bug costs time and a read of up to 3 positions, not a wrong value.
 - **The output is not bitwise decode's.** Positions are summed in another order. The caches are bitwise equal, so
   decode continues from the same state.
 - **A cut inside a block changes output bits** for the tokens after it, within tolerance. The caches stay bitwise equal.

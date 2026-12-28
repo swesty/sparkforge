@@ -6459,6 +6459,8 @@ __device__ __forceinline__ float hi_bf16(unsigned two) { return __uint_as_float(
 __device__ __forceinline__ unsigned pack_bf16(float lo, float hi) { unsigned r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 __device__ __forceinline__ unsigned pack_f16(float lo, float hi) { unsigned r; asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r; }
 __device__ __forceinline__ float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+// 1 in every byte that is an E4M3 NaN (0x7f or 0xff).
+__device__ __forceinline__ unsigned nan_bytes(unsigned w) { return ((w & 0x7f7f7f7fu) + 0x01010101u >> 7) & 0x01010101u; }
 // Four E4M3 values to FP16, exactly.
 __device__ __forceinline__ void fp8x4(unsigned w, unsigned& lo, unsigned& hi) {
   asm("{\n .reg .b16 l, h;\n mov.b32 {l, h}, %2;\n cvt.rn.f16x2.e4m3x2 %0, l;\n cvt.rn.f16x2.e4m3x2 %1, h;\n}" : "=r"(lo), "=r"(hi) : "r"(w));
@@ -6784,6 +6786,9 @@ qsa_prefill_select(const bf16* __restrict__ index_queries, const bf16* __restric
 // FP16, exactly, after `ldmatrix`; a ring of NB tiles lets warps drift apart; and the list's order lets
 // a warp skip the 16-token slices that none of its tokens selected.
 // Queries are normalized and rotated here, from the projection, with decode's roundings.
+// Tokens of a tile share its V, and a zero weight times a NaN byte is NaN, so a NaN would reach tokens that
+// did not select its position. If an output is NaN the block walks its list again with those bytes as
+// zeros, and marks only the outputs of tokens that selected one, as decode does.
 extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::AT, @ABLOCKS@)
 qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned* rope, const unsigned char* keys, const unsigned char* values,
     const unsigned* list, const int* counts, int start, bf16* out, int tokens) {
@@ -6793,8 +6798,8 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
   const int last = start + min(block * KR + KR, tokens) - 1;  // no row of the block reads past it
   const int n = counts[block], tiles = (n + TG - 1) / TG;
   const unsigned* entries = list + (size_t)block * CAP;
-  const unsigned base = (unsigned)__cvta_generic_to_shared(smem), ids = base + NB * 2 * TK * D, full = ids + 8 * TG * 4, empty = full + NB * 8;
-  if (tid < 2 * NB) bar_init(full + tid * 8, AT);
+  const unsigned base = (unsigned)__cvta_generic_to_shared(smem), ids = base + NB * 2 * TK * D, bars = ids + 8 * TG * 4;
+  if (tid < 4 * NB) bar_init(bars + tid * 8, AT);
   unsigned wmask = 0;
 #pragma unroll
   for (int r = warp * 8 / G; r <= (warp * 8 + 7) / G; ++r) if (r < KR) wmask |= 1u << r;
@@ -6859,13 +6864,17 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
   const bool live = r < KR && block * KR + r < tokens;
   const size_t o = ((size_t)(block * KR + r) * Q + m % G + kv * G) * D;
   __syncthreads();
+  constexpr float NONE = -1e30f, MASKED = -3e30f;
+  float acc[16][4], top[2], sum[2];
+  const int mr = lane & 7, mx = lane >> 3;
+  // NVRTC takes no generic lambda; inlined, each call's constant argument still gives it its own copy.
+  auto walk = [&](bool careful) __attribute__((always_inline)) {
+  // Each walk has its own barriers: with the first walk's, initialized again, the second one hung.
+  const unsigned full = bars + (careful ? 2 * NB * 8 : 0), empty = full + NB * 8;
   kv_tile(0); bar_copied(full);
-  float acc[16][4];
 #pragma unroll
   for (int i = 0; i < 16; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
-  constexpr float NONE = -1e30f, MASKED = -3e30f;
-  float top[2] = {NONE, NONE}, sum[2] = {0.f, 0.f};
-  const int mr = lane & 7, mx = lane >> 3;
+  top[0] = top[1] = NONE; sum[0] = sum[1] = 0.f;
 #pragma unroll 1
   for (int t = 0; t < tiles; ++t) {
     bar_wait(full + t % NB * 8, t / NB & 1);
@@ -6898,12 +6907,13 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
         for (int h = 0; h < 2; ++h) { unsigned a[4]; fp8x4(k[2 * h], a[0], a[2]); fp8x4(k[2 * h + 1], a[1], a[3]); mma_f16(sc[h], a, qb[c][0], qb[c][1]); }
       }
       float tm[2] = {NONE, NONE};
+      bool on[2][2];
 #pragma unroll
       for (int h = 0; h < 2; ++h)
 #pragma unroll
         for (int i = 0; i < 2; ++i) {   // token g + 8 i
-          const bool on = live && (me[h][i] >> r & 1) && (int)(me[h][i] >> 16) * 4 + (g & 3) <= p0;
-          if (!on) sc[h][2 * i] = sc[h][2 * i + 1] = MASKED;
+          on[h][i] = live && (me[h][i] >> r & 1) && (int)(me[h][i] >> 16) * 4 + (g & 3) <= p0;
+          if (!on[h][i]) sc[h][2 * i] = sc[h][2 * i + 1] = MASKED;
           tm[0] = fmaxf(tm[0], sc[h][2 * i]); tm[1] = fmaxf(tm[1], sc[h][2 * i + 1]);
         }
       bool moved = false; float al[2], w[2] = {0.f, 0.f};
@@ -6932,6 +6942,11 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
         const int from = 8 * j + (g >> 1);
         const unsigned xa = __shfl_sync(~0u, pa, from), xb = __shfl_sync(~0u, pb, from), ya = __shfl_sync(~0u, pa, from + 4), yb = __shfl_sync(~0u, pb, from + 4);
         const unsigned x = g & 1 ? xb : xa, y = g & 1 ? yb : ya, p0_ = __byte_perm(x, y, 0x5410), p1_ = __byte_perm(x, y, 0x7632);
+        unsigned o0 = 0, o1 = 0;   // the same with 1 for a selected token
+        if (careful) {
+          const unsigned po = pack_f16(on[h][0], on[h][1]), ox = __shfl_sync(~0u, po, from), oy = __shfl_sync(~0u, po, from + 4);
+          o0 = __byte_perm(ox, oy, 0x5410); o1 = __byte_perm(ox, oy, 0x7632);
+        }
 #pragma unroll
         for (int c = 0; c < 16; c += 2) {
           unsigned v[4];
@@ -6939,8 +6954,17 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
           ldmt(v, slot + TK * D + row * D + (((c + (mx >> 1)) ^ mr) << 4));
 #pragma unroll
           for (int i = 0; i < 2; ++i) {   // rows 0-7: even byte columns 2g, rows 8-15: odd ones
-            unsigned a[4];
-            fp8x4(__byte_perm(v[2 * i], 0, 0x3120), a[0], a[1]); fp8x4(__byte_perm(v[2 * i + 1], 0, 0x3120), a[2], a[3]);
+            unsigned a[4], v0 = __byte_perm(v[2 * i], 0, 0x3120), v1 = __byte_perm(v[2 * i + 1], 0, 0x3120);
+            if (careful) {
+              const unsigned n0 = nan_bytes(v0), n1 = nan_bytes(v1);
+              float hit[4] = {};
+              fp8x4(n0 * 0x38, a[0], a[1]); fp8x4(n1 * 0x38, a[2], a[3]);   // 0x38 is 1.0
+              mma_f16(hit, a, o0, o1);
+#pragma unroll
+              for (int x = 0; x < 4; ++x) if (hit[x] > 0.f) acc[c + i][x] = __uint_as_float(0x7fc00000u);
+              v0 &= ~(n0 * 0xff); v1 &= ~(n1 * 0xff);
+            }
+            fp8x4(v0, a[0], a[1]); fp8x4(v1, a[2], a[3]);
             mma_f16(acc[c + i], a, p0_, p1_);
           }
         }
@@ -6948,6 +6972,19 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
       }
     }
     bar_arrive(empty + t % NB * 8);
+  }
+  };
+  walk(false);
+  bool nan = false;
+#pragma unroll
+  for (int i = 0; i < 16; ++i)
+#pragma unroll
+    for (int x = 0; x < 4; ++x) nan |= acc[i][x] != acc[i][x];
+  if (__syncthreads_or(live && nan)) {
+    ids_tile(0); ids_tile(1);
+    asm volatile("cp.async.wait_all;" ::: "memory");
+    __syncthreads();
+    walk(true);
   }
   if (!live) return;
   const bf16* gate = projection + (size_t)(block * KR + r) * ROW + (m % G + kv * G) * 2 * D + D;

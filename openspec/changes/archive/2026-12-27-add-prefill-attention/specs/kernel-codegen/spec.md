@@ -34,6 +34,10 @@ For 1 to T tokens from any position, `qsa_prefill_prep` SHALL append K and V in 
 - **WHEN** the cache holds NaN bytes after the chunk's last position
 - **THEN** every output value is finite
 
+#### Scenario: NaN value that one token of a block selected
+- **WHEN** V holds a NaN byte at a position that only some of a block's tokens selected
+- **THEN** that dimension is NaN in the outputs of those tokens and heads, and every other output keeps its bits
+
 ### Requirement: QSA prefill launches go through checked host calls
 
 The host call SHALL refuse, before any launch and naming the buffer, a chunk outside 1 to T tokens or past the model's positions, a buffer too short or misaligned for the chunk, and a written buffer that overlaps another buffer of the call.

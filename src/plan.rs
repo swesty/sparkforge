@@ -1123,8 +1123,8 @@ fn plan_qsa_prefill(m: &ModelSpec, gemms: &[Mx8GemmPlan], tokens: u32, t: &Targe
     let (select_threads, attention_threads) = (512, 192);
     // The candidates and the winners (key and id), 256 bins and 9 words of state a token, one count a thread.
     let select_smem_bytes = QSA_PREFILL_TOKENS * ((QSA_PREFILL_CANDIDATES + group_budget.min(512)) * 8 + 256 * 4 + 36) + select_threads * 4;
-    // The K/V tiles, the list entries of 8 tiles, and two barriers a tile.
-    let attention_smem_bytes = QSA_PREFILL_RING_TILES * (2 * 32 * 256 + 16) + 8 * 32;
+    // The K/V tiles, the list entries of 8 tiles, and two barriers a tile for each of the two walks.
+    let attention_smem_bytes = QSA_PREFILL_RING_TILES * (2 * 32 * 256 + 32) + 8 * 32;
     for (name, smem, threads) in [("qsa_prefill_select", select_smem_bytes, select_threads), ("qsa_prefill_attention", attention_smem_bytes, attention_threads)] {
         if smem > t.smem_per_block_optin || threads > t.max_threads_per_block {
             missing.push(format!("{name} needs {smem} B of shared memory and {threads} threads, a block has {} B and {}", t.smem_per_block_optin, t.max_threads_per_block));

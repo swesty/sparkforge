@@ -4,11 +4,15 @@
 
 ### Requirement: QSA prefill kernels are checked against f64
 
-`verify` SHALL check each QSA prefill kernel at 1, 3, 4, 5, 100 and the planned number of tokens, from position 0 and from a position inside a group with more groups before it than a token selects, each kernel from the device's output of the kernel before it.
+`verify` SHALL check each QSA prefill kernel at 1, 3, 4, 5, 100 and the planned number of tokens, from position 0 and from a position inside a group with more groups before it than a token selects (or as late as the model's positions leave room for the chunk), each kernel from the device's output of the kernel before it.
 
 #### Scenario: Flash Next at 16K
 - **WHEN** `verify --prefill-tokens 16384` runs for Flash Next on a GB10
 - **THEN** every QSA prefill kernel passes at every length
+
+#### Scenario: Chunk as long as the model's positions
+- **WHEN** the planned tokens equal the model's positions
+- **THEN** the checks run from position 0 and none is refused for passing the positions
 
 #### Scenario: Future token read
 - **WHEN** the attention lets a token read the position after its own
@@ -30,12 +34,24 @@ The caches, index queries and rotary table SHALL be checked for every token. The
 - **WHEN** the selection drops the last group kept at a tied score
 - **THEN** the exact-tie row fails
 
+### Requirement: QSA prefill attention is checked with NaN values
+
+`verify` SHALL put NaN bytes in V at positions that only some of a block's tokens selected and at the last token's own position, and SHALL require NaN exactly in the outputs that read them and the unchanged run's bits everywhere else.
+
+#### Scenario: NaN reaches a neighbour
+- **WHEN** the attention lets a NaN reach a token of the block that did not select its position
+- **THEN** its row fails
+
 ### Requirement: QSA prefill checks catch writes past the chunk
 
-Every cache, scratch and output buffer SHALL hold NaN bytes before a check, except the cache contents before the chunk, and SHALL extend past what the call may use. A changed value outside the call's own SHALL fail its kernel's row.
+Every cache, scratch and output buffer, the raw key ring included, SHALL hold NaN bytes before a check, except the cache contents before the chunk, and SHALL extend past what the call may use. A changed value outside the call's own SHALL fail its kernel's row.
 
 #### Scenario: Raw key ring not written
 - **WHEN** the prep leaves the ring as it was
+- **THEN** its row fails
+
+#### Scenario: Write past the raw key ring
+- **WHEN** the prep writes a slot after the ring's last
 - **THEN** its row fails
 
 ### Requirement: A split QSA chunk equals the whole chunk

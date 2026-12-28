@@ -32,7 +32,7 @@ fn flash_nexts_sparse_attention_is_planned_from_its_shapes() {
     // 2,048 candidates and 512 winners of 8 bytes, 256 bins and 9 words, per token of 4; a count a thread.
     assert_eq!((x.select_threads, x.select_smem_bytes), (512, 4 * (2560 * 8 + 1024 + 36) + 2048));
     // 3 tiles of 32 keys and values and their entries; 2 blocks share an SM.
-    assert_eq!((x.attention_threads, x.attention_smem_bytes, x.attention_blocks_per_sm), (192, 49_456, 2));
+    assert_eq!((x.attention_threads, x.attention_smem_bytes, x.attention_blocks_per_sm), (192, 49_504, 2));
     assert!(x.select_smem_bytes <= GB10.smem_per_block_optin && x.attention_smem_bytes * 2 <= GB10.smem_per_sm);
     // A list holds every token's 512 groups and its incomplete one, in whole tiles of 8.
     assert_eq!((x.list_width(), x.positions()), (2056, 262_144));

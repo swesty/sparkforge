@@ -18,11 +18,16 @@ use std::sync::Arc;
 
 /// Prompt lengths around the four tokens of a block; the plan's own length is checked too.
 const LENGTHS: [usize; 5] = [1, 3, 4, 5, 100];
-/// A start inside a group, with more groups before it than a token selects.
+/// A start inside a group, with more groups before it than a token selects; [`later`] moves it for long chunks.
 const LATER: usize = 5002;
 const ROW: &str = "qsa prefill stage";
 /// Tokens the decode kernels run one by one.
 const DECODED: usize = 100;
+
+/// The later start for a chunk of `tokens`: [`LATER`], or as late as the model's positions allow.
+fn later(run: &QsaPrefill, tokens: usize) -> usize {
+    LATER.min(run.plan.positions() as usize - tokens)
+}
 
 fn span<T: DeviceRepr>(s: &CudaStream, b: &CudaSlice<T>) -> Span {
     Span { ptr: b.device_ptr(s).0, bytes: (b.len() * size_of::<T>()) as u64 }
@@ -143,7 +148,7 @@ impl Device {
         let positions = LATER + tokens + shape.r;
         let norm = |i: usize| s.memcpy_stod(&x.norms[i]);
         Ok(Self {
-            projection: s.memcpy_stod(&x.projection)?, norms: [norm(0)?, norm(1)?, norm(2)?, norm(3)?], ring: s.memcpy_stod(&x.ring)?,
+            projection: s.memcpy_stod(&x.projection)?, norms: [norm(0)?, norm(1)?, norm(2)?, norm(3)?], ring: s.alloc_zeros((shape.r + 1) * shape.id)?,
             compressed: s.alloc_zeros(positions / shape.r * shape.id)?, keys: s.alloc_zeros(positions * shape.cache_row())?, values: s.alloc_zeros(positions * shape.cache_row())?,
             index_queries: s.alloc_zeros(rows * shape.ih * shape.id)?, rope: s.alloc_zeros(rows * shape.half_rot)?, list: s.alloc_zeros(blocks * shape.width)?,
             counts: s.alloc_zeros(blocks)?, out: s.alloc_zeros(rows * shape.q * shape.d)?,
@@ -166,7 +171,8 @@ impl Device {
             s.memcpy_htod(&x.compressed[..groups], &mut self.compressed.slice_mut(..groups))?;
             s.memcpy_htod(&x.keys[..rows], &mut self.keys.slice_mut(..rows))?;
             s.memcpy_htod(&x.values[..rows], &mut self.values.slice_mut(..rows))?;
-            s.memcpy_htod(&x.ring, &mut self.ring)?;
+            let ring = start.min(shape.r) * shape.id;
+            s.memcpy_htod(&x.ring[..ring], &mut self.ring.slice_mut(..ring))?;
         }
         Ok(())
     }
@@ -219,14 +225,14 @@ impl Ctx<'_> {
         let run = QsaPrefill::new(p, g, e)?;
         let s = e.stream().clone();
         let (shape, longest) = (Shape::of(plan), plan.tokens as usize);
-        ensure!(LATER + longest <= plan.positions() as usize, "{longest} tokens from position {LATER} pass the model's positions");
+        ensure!(longest <= plan.positions() as usize, "{longest} tokens pass the model's {} positions", plan.positions());
         let host = Host::new(&mut self.rng, &shape, longest);
         let mut dev = Device::new(&s, &host, &shape, longest)?;
         let mut all = 0f64;
         for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
             let mut errs = [0f64; 3];
             let mut what = [String::new(), String::new(), String::new()];
-            for start in [0, LATER] {
+            for start in BTreeSet::from([0, later(&run, tokens)]) {
                 let (e, w) = self.qsa_against_f64(&run, &host, &mut dev, &shape, start, tokens)?;
                 for i in 0..3 {
                     errs[i] = errs[i].max(e[i]);
@@ -239,6 +245,7 @@ impl Ctx<'_> {
             all = errs.iter().fold(all, |a, &b| a.max(b));
         }
         all = all.max(self.qsa_exact_selection(&run, &dev, &shape)?);
+        all = all.max(self.qsa_nan_values(&run, &host, &mut dev, &shape)?);
         all = all.max(self.qsa_split(&run, &host, &mut dev, &shape)?);
         if self.o.bench {
             self.qsa_bench(&run, &host, &mut dev, &shape, all)?;
@@ -307,7 +314,7 @@ impl Ctx<'_> {
             last.map_or(poisoned(got), |p| got == raw(p))
         });
         let (g0, g1) = (start / z.r * z.id, end / z.r * z.id);
-        let clean = ring_ok && poisoned(&index_queries[tokens * z.ih * z.id..]) && rope[tokens * z.half_rot..].iter().all(|&v| v == u32::MAX)
+        let clean = ring_ok && poisoned(&o.ring[z.r * z.id..]) && poisoned(&index_queries[tokens * z.ih * z.id..]) && rope[tokens * z.half_rot..].iter().all(|&v| v == u32::MAX)
             && o.compressed[..g0] == x.compressed[..g0] && poisoned(&o.compressed[g1..])
             && o.keys[..start * cr] == x.keys[..start * cr] && o.values[..start * cr] == x.values[..start * cr] && blank(&o.keys[end * cr..]) && blank(&o.values[end * cr..]);
         let prep = past(worst(per_token.into_iter().map(|t| t.0).collect()), clean);
@@ -373,7 +380,7 @@ impl Ctx<'_> {
         for (start, tokens) in [(0, longest), (positions - longest.min(99), longest.min(99))] {
             let end = start + tokens;
             let mut digits = |n: usize| (0..n).map(|_| f2bf((self.rng.next_u64() % 3) as f32 - 1.0)).collect::<Vec<u16>>();
-            let (queries, mut keys) = (digits(tokens * z.ih * z.id), digits((end / z.r).max(1) * z.id));
+            let (queries, mut keys) = (digits(tokens * z.ih * z.id), digits((end / z.r).max(2) * z.id));
             keys[z.id..][..z.id].fill(0x7fc0);
             let (dq, dk) = (s.memcpy_stod(&queries)?, s.memcpy_stod(&keys)?);
             let caches = QsaCaches { compressed: span(&s, &dk), ..dev.caches(&s) };
@@ -396,6 +403,53 @@ impl Ctx<'_> {
         Ok(all)
     }
 
+    /// NaN bytes in V: a token's output is NaN exactly in the dimensions where a position it selected holds
+    /// one, and every other output has the bits it has without them. The positions are the last token's own,
+    /// which the tokens before it may not see, and some that only part of a block selected.
+    fn qsa_nan_values(&mut self, run: &QsaPrefill, x: &Host, dev: &mut Device, z: &Shape) -> Result<f64> {
+        const NAN: u8 = 0x7f;
+        let s = self.e.stream().clone();
+        let longest = run.plan.tokens as usize;
+        let mut all = 0f64;
+        for (tokens, from_zero) in [(longest.min(2), true), (longest.min(8), false)] {
+            let start = if from_zero { 0 } else { later(run, tokens) };
+            dev.reset(&s, x, z, start)?;
+            // SAFETY: the ranges are `dev`'s live allocations.
+            unsafe { run.attention(&dev.weights(&s), &dev.caches(&s), &dev.chunk(&s, z, 0), start as u32, tokens as u32)? };
+            let clean = dev.read(&s)?;
+            let (list, counts) = (s.memcpy_dtov(&dev.list)?, s.memcpy_dtov(&dev.counts)?);
+            let groups: Vec<BTreeSet<usize>> = (0..tokens).map(|t| selected(&list, &counts, z.width, t).unwrap_or_default()).collect();
+            let block = &groups[..tokens.min(QSA_PREFILL_TOKENS as usize)];
+            let some: BTreeSet<usize> = block.iter().flatten().copied().filter(|g| !block.iter().all(|b| b.contains(g)) && (g + 1) * z.r <= start).collect();
+            // (position, K/V head, dimension), of either sign.
+            let bad: Vec<(usize, usize, usize)> = [(start + tokens - 1, 0, 3)].into_iter()
+                .chain(some.iter().step_by((some.len() / 6).max(1)).enumerate().map(|(i, g)| (g * z.r + i % z.r, (i + 1) % z.kv, (37 * i + 21) % z.d))).collect();
+            let mut values = clean.values.clone();
+            for (i, &(pos, kv, c)) in bad.iter().enumerate() {
+                values[(pos * z.kv + kv) * z.d + c] = NAN | ((i as u8 & 1) << 7);
+            }
+            s.memcpy_htod(&values, &mut dev.values)?;
+            // SAFETY: as above; the buffers were checked by the call above.
+            unsafe { run.attend(&dev.weights(&s), &dev.caches(&s), &dev.chunk(&s, z, 0), start as u32, tokens as u32)? };
+            let out = s.memcpy_dtov(&dev.out)?;
+            let (mut nans, mut wrong) = (0usize, 0usize);
+            for t in 0..tokens {
+                for h in 0..z.q {
+                    for c in 0..z.d {
+                        let i = (t * z.q + h) * z.d + c;
+                        let hit = bad.iter().any(|&(pos, kv, d)| d == c && kv == h / (z.q / z.kv) && pos <= start + t && groups[t].contains(&(pos / z.r)));
+                        nans += usize::from(hit);
+                        wrong += usize::from(if hit { !bf2f(out[i]).is_nan() } else { out[i] != clean.out[i] });
+                    }
+                }
+            }
+            let err = if wrong == 0 && nans > 0 { 0.0 } else { f64::INFINITY };
+            self.push(QSA_PREFILL_KERNELS[2], format!("{tokens} tok from {start}, {} NaN bytes in V: {nans} outputs are NaN, {wrong} wrong", bad.len()), err, None, 0.0);
+            all = all.max(err);
+        }
+        Ok(all)
+    }
+
     /// A second whole run, and a chunk in two parts, give the first run's caches bitwise. The output is
     /// bitwise too when the cut keeps the blocks' four tokens together; any other cut sums a token's
     /// positions in another order, so its output is compared with a tolerance. At 100 tokens, or the
@@ -412,11 +466,12 @@ impl Ctx<'_> {
         let wide = z.q * z.d;
         for (tokens, mut cuts) in lengths {
             cuts.retain(|&c| c < tokens);
+            let first = later(run, tokens);
             let mut call = |parts: &[Range<usize>]| -> Result<Outputs> {
-                dev.reset(&s, x, z, LATER)?;
+                dev.reset(&s, x, z, first)?;
                 for part in parts {
                     // SAFETY: the ranges are `dev`'s live allocations.
-                    unsafe { run.attention(&dev.weights(&s), &dev.caches(&s), &dev.chunk(&s, z, part.start), (LATER + part.start) as u32, part.len() as u32)? };
+                    unsafe { run.attention(&dev.weights(&s), &dev.caches(&s), &dev.chunk(&s, z, part.start), (first + part.start) as u32, part.len() as u32)? };
                 }
                 dev.read(&s)
             };
@@ -443,26 +498,27 @@ impl Ctx<'_> {
                 if differ.is_empty() { "caches bitwise, output bitwise or, at a cut inside a block, in tolerance".into() } else { format!("{} DIFFERS", differ.join(", ")) }), err, None, 0.0);
             all = all.max(err);
             if tokens == short {
-                all = all.max(self.qsa_against_decode(x, dev, z, &whole, tokens)?);
+                all = all.max(self.qsa_against_decode(run, x, dev, z, &whole, tokens)?);
             }
         }
         Ok(all)
     }
 
-    fn qsa_against_decode(&mut self, x: &Host, dev: &mut Device, z: &Shape, whole: &Outputs, tokens: usize) -> Result<f64> {
+    fn qsa_against_decode(&mut self, run: &QsaPrefill, x: &Host, dev: &mut Device, z: &Shape, whole: &Outputs, tokens: usize) -> Result<f64> {
         let names = ["qsa_index_prep", "qsa_index_select", "qsa_qk_norm_rope_kv_append", "qsa_sparse_attention"];
         let [Some(prep), Some(select), Some(append), Some(attend)] = names.map(|k| kernel(self.g, self.e, k)) else { return Ok(0.0) };
         let s = self.e.stream().clone();
         let positions = self.p.qsa_indexer.as_ref().map_or(0, |q| q.width as usize);
-        dev.reset(&s, x, z, LATER)?;
+        let first = later(run, tokens);
+        dev.reset(&s, x, z, first)?;
         let mut pos = s.alloc_zeros::<i32>(1)?;
         let (index_q, q) = (s.alloc_zeros::<u16>(z.ih * z.id)?, s.alloc_zeros::<u16>(z.q * z.d)?);
-        let (scores, counter, chosen) = (s.alloc_zeros::<f32>((LATER + tokens) / z.r)?, s.alloc_zeros::<u32>(1)?, s.alloc_zeros::<i32>(positions)?);
+        let (scores, counter, chosen) = (s.alloc_zeros::<f32>(((first + tokens) / z.r).max(1))?, s.alloc_zeros::<u32>(1)?, s.alloc_zeros::<i32>(positions)?);
         for t in 0..tokens {
-            s.memcpy_htod(&[(LATER + t) as i32], &mut pos)?;
+            s.memcpy_htod(&[(first + t) as i32], &mut pos)?;
             let (w, k, c) = (dev.weights(&s), dev.caches(&s), dev.chunk(&s, z, t));
             let index = from(c.projection, z.index_at * 2);
-            let run = |(k, f): (&crate::codegen::KernelEntry, &cudarc::driver::CudaFunction), args: &[u64]| -> Result<()> {
+            let launch = |(k, f): (&crate::codegen::KernelEntry, &cudarc::driver::CudaFunction), args: &[u64]| -> Result<()> {
                 let mut b = s.launch_builder(f);
                 for a in args {
                     b.arg(a);
@@ -473,10 +529,10 @@ impl Ctx<'_> {
             };
             let at = |b: Span| b.ptr;
             let (pos, index_q, q, chosen) = (span(&s, &pos).ptr, span(&s, &index_q).ptr, span(&s, &q).ptr, span(&s, &chosen).ptr);
-            run(prep, &[at(index), at(w.index_q_norm), at(w.index_k_norm), at(k.raw_ring), at(k.compressed), pos, index_q])?;
-            run(select, &[index_q, at(k.compressed), pos, span(&s, &scores).ptr, span(&s, &counter).ptr, chosen])?;
-            run(append, &[at(c.projection), at(w.q_norm), at(w.k_norm), pos, q, at(k.keys), at(k.values)])?;
-            run(attend, &[q, at(c.projection), chosen, pos, at(k.keys), at(k.values), at(c.out)])?;
+            launch(prep, &[at(index), at(w.index_q_norm), at(w.index_k_norm), at(k.raw_ring), at(k.compressed), pos, index_q])?;
+            launch(select, &[index_q, at(k.compressed), pos, span(&s, &scores).ptr, span(&s, &counter).ptr, chosen])?;
+            launch(append, &[at(c.projection), at(w.q_norm), at(w.k_norm), pos, q, at(k.keys), at(k.values)])?;
+            launch(attend, &[q, at(c.projection), chosen, pos, at(k.keys), at(k.values), at(c.out)])?;
             s.synchronize()?;
         }
         let one = dev.read(&s)?;
@@ -485,7 +541,7 @@ impl Ctx<'_> {
         let output = max_err_scaled(&to_f32(&whole.out[..n]), &f64s(&one.out[..n]));
         let differ = whole.out[..n].iter().zip(&one.out[..n]).filter(|(a, b)| a != b).count();
         let err = past(output, same);
-        self.push_covering(ROW, &QSA_PREFILL_KERNELS, format!("{tokens} tok from {LATER} against decode token by token: caches {}, output {output:.1e} ({differ} of {n} values differ)",
+        self.push_covering(ROW, &QSA_PREFILL_KERNELS, format!("{tokens} tok from {first} against decode token by token: caches {}, output {output:.1e} ({differ} of {n} values differ)",
             if same { "bitwise" } else { "DIFFER" }), err, None, 0.0);
         Ok(err)
     }
