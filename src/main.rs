@@ -17,6 +17,11 @@ enum Fmt { Auto, Bf16, W4a16, Nvfp4 }
 #[derive(Clone, Copy, ValueEnum)]
 enum PleArg { Disk, Resident }
 
+/// An option that is turned on or off.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, ValueEnum)]
+enum Switch { On, Off }
+
 /// `--bf16-storage`: how BF16 decode matrices are held in GPU memory.
 #[derive(Clone, Copy, ValueEnum)]
 enum Storage {
@@ -283,10 +288,11 @@ enum Cmd {
         /// MTP layer, verified in one K + 1 row pass. Needs the PLE table resident.
         #[arg(long, value_name = "K")]
         mtp: Option<u32>,
-        /// With --mtp: drafts after the first in a round reuse the first draft's indexer selection,
-        /// as the checkpoint's `index_share_for_mtp_iteration` asks when it is set
-        #[arg(long)]
-        mtp_index_share: bool,
+        /// With --mtp: whether drafts after the first in a round reuse the first draft's indexer
+        /// selection [default: the checkpoint's `index_share_for_mtp_iteration`, on when it is not
+        /// set, as vLLM serves Flash Next]
+        #[arg(long, value_enum, value_name = "on|off")]
+        mtp_index_share: Option<Switch>,
         /// Flash Next: where the PLE n-gram table lives [default: resident with --mtp, else disk]
         #[arg(long, value_enum)]
         ple: Option<PleArg>,
@@ -496,7 +502,7 @@ fn serve_steps(dir: &std::path::Path, capacity: Option<usize>, cuda_include: &st
 #[cfg(feature = "cuda")]
 struct Speculate {
     mtp: Option<u32>,
-    index_share: bool,
+    index_share: Option<bool>,
     ple: sparkforge::load_plan::PleMode,
 }
 
@@ -1163,7 +1169,7 @@ fn main() -> Result<()> {
                 PleArg::Disk => sparkforge::load_plan::PleMode::Disk,
                 PleArg::Resident => sparkforge::load_plan::PleMode::Resident,
             }))?;
-            let spec = Speculate { mtp, index_share: mtp_index_share, ple };
+            let spec = Speculate { mtp, index_share: mtp_index_share.map(|s| matches!(s, Switch::On)), ple };
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
         }
         #[cfg(feature = "cuda")]

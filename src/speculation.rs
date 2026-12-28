@@ -27,13 +27,15 @@ pub fn ple_mode(mtp: Option<u32>, ple: Option<PleMode>) -> Result<PleMode> {
     })
 }
 
-/// The decode `generate` runs for model `m` given `--mtp`, `--mtp-index-share` and the PLE mode.
-/// Refuses `--mtp` outside 1..=[`MAX_MTP_DRAFTS`] and on a model with no MTP layer, and
-/// `--mtp-index-share` without `--mtp`. With the PLE table on disk, speculation is off and
-/// `reason` names it.
-pub fn choose(m: &ModelSpec, mtp: Option<u32>, index_share: bool, ple: PleMode) -> Result<Decode> {
+/// The decode `generate` runs for model `m` given `--mtp`, `--mtp-index-share on|off` and the PLE
+/// mode. Index sharing is the flag when given, else the checkpoint's
+/// `index_share_for_mtp_iteration`, else on: the default vLLM's `Qwen4ExpTextConfig` gives a
+/// config that does not set it (design D6). Refuses `--mtp` outside 1..=[`MAX_MTP_DRAFTS`] and on
+/// a model with no MTP layer, and `--mtp-index-share` without `--mtp`. With the PLE table on disk,
+/// speculation is off and `reason` names it.
+pub fn choose(m: &ModelSpec, mtp: Option<u32>, index_share: Option<bool>, ple: PleMode) -> Result<Decode> {
     let Some(k) = mtp else {
-        if index_share {
+        if index_share.is_some() {
             bail!("--mtp-index-share applies with --mtp");
         }
         return Ok(Decode::Plain { reason: None });
@@ -47,5 +49,5 @@ pub fn choose(m: &ModelSpec, mtp: Option<u32>, index_share: bool, ple: PleMode) 
     if ple == PleMode::Disk {
         return Ok(Decode::Plain { reason: Some("speculation is off because the PLE table is on disk (--ple disk): the verify rows' PLE rows are found on the GPU only when it is resident; decoding one token per step".into()) });
     }
-    Ok(Decode::Mtp { drafts: k, index_share: index_share || h.mtp_index_share })
+    Ok(Decode::Mtp { drafts: k, index_share: index_share.or(h.mtp_index_share).unwrap_or(true) })
 }

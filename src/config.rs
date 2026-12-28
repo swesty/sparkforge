@@ -100,7 +100,8 @@ struct RawHybrid {
     mtp_num_hidden_layers: Option<u32>,
     mtp: Option<RawMtp>,
     // Whether MTP drafts after the first in a round reuse the first draft's indexer selection
-    // (vLLM's `index_share_for_mtp_iteration`; false when absent, as vLLM reads it).
+    // (vLLM's `index_share_for_mtp_iteration`). When absent, vLLM's `Qwen4ExpTextConfig` defaults
+    // it to true; `speculation::choose` applies that default (design D6).
     index_share_for_mtp_iteration: Option<bool>,
 }
 
@@ -298,10 +299,11 @@ pub struct Hybrid {
     pub ple: Ple,
     pub mrope: Mrope,
     pub mtp_layers: u32,
-    /// The checkpoint asks MTP drafts after the first in a round to reuse the first draft's
-    /// indexer selection (`index_share_for_mtp_iteration`); absent from plan.json when false.
-    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
-    pub mtp_index_share: bool,
+    /// The checkpoint's `index_share_for_mtp_iteration` as written: whether MTP drafts after the
+    /// first in a round reuse the first draft's indexer selection. `None` when the config does not
+    /// set it (then absent from plan.json); `speculation::choose` then shares, as vLLM does.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub mtp_index_share: Option<bool>,
 }
 
 impl Hybrid {
@@ -889,7 +891,7 @@ fn parse_hybrid(r: &RawConfig, body: &serde_json::Value, head_dim: u32, partial_
             interleaved: rp.and_then(|p| p.get("mrope_interleaved")).and_then(|b| b.as_bool()).unwrap_or(false),
         },
         mtp_layers,
-        mtp_index_share: h.index_share_for_mtp_iteration.unwrap_or(false),
+        mtp_index_share: h.index_share_for_mtp_iteration,
     }))
 }
 
