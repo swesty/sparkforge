@@ -69,8 +69,8 @@ the same PR or an immediate doc follow-up):
   stop). `status` shows who holds the GPU and who waits. Don't write another idle check. The sparkforge-probes
   README has the details.
 - **Cite a timing only from a run whose `env.txt` says `gpu_shared: no` and `cpu_shared: no`.** CPU work such as a build
-  slows the prefill GEMMs, and CPU programs that read a lot of memory slow every memory-bound kernel, decode included. vLLM takes no turns, so a run can
-  still be disturbed; rerun it if it says `yes` or `unknown`.
+  slows the prefill GEMMs, and CPU programs that read a lot of memory slow every memory-bound kernel, decode included.
+  vLLM takes no turns, so a run can still be disturbed; rerun it if either line says `yes` or `unknown`.
 - **spark-5 directories:** each ticket builds and runs in its own `~/experiments/sparkforge-sha<n>`,
   created and refreshed only by `tools/spark-sync.sh <ticket>` from sparkforge-probes. The script
   mirrors the checkout (rsync `--delete`, so nothing hand-written survives there) and writes a
