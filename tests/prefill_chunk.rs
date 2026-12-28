@@ -331,6 +331,8 @@ mod device {
     enum Ingest<'a> {
         /// In chunks of these lengths.
         Chunks(&'a [usize]),
+        /// The same, but with a bug: every chunk gets the PLE rows of the prompt's first tokens.
+        FirstRows(&'a [usize]),
         /// Token by token, as decode runs.
         Decode,
         /// Token by token with the inputs of GDN's and QSA's projections rounded to FP8, which a chunk's
@@ -483,7 +485,9 @@ mod device {
             if let Ingest::Rounded { w4a4 } = ingest {
                 (0..prompt.len()).for_each(|i| self.rounded_step(&stream, graph.device(), prompt[i], &gather(&prompt[..=i], i..i + 1), w4a4));
             }
-            if let Ingest::Chunks(chunks) = ingest {
+            // The tokens whose PLE rows a chunk at `range` gets.
+            let first = |range: &std::ops::Range<usize>| if let Ingest::FirstRows(_) = ingest { 0..range.len() } else { range.clone() };
+            if let Ingest::Chunks(chunks) | Ingest::FirstRows(chunks) = ingest {
                 assert_eq!(chunks.iter().sum::<usize>(), prompt.len());
                 let mut runner = ChunkRunner::new(self.engine, self.generated, self.program, self.bound, self.memory, graph.device(), self.chunk).unwrap();
                 // SAFETY: the memory is this run's own and holds the state of the positions before each chunk.
@@ -492,8 +496,8 @@ mod device {
                     runner.run(&prompt[..1], 0, &gather(prompt, 0..1), true).unwrap();
                     runner.clear().unwrap();
                     let ranges = ranges(chunks);
-                    if ranges == sparkforge::engine::prefill::chunks(prompt.len(), CHUNK as usize).unwrap() {
-                        runner.ingest(prompt, |range, out| { out.copy_from_slice(&gather(prompt, range)); Ok(()) }).unwrap();
+                    if ranges == sparkforge::engine::prefill::chunks(prompt.len(), self.chunk.tokens() as usize).unwrap() {
+                        runner.ingest(prompt, |range, out| { out.copy_from_slice(&gather(prompt, first(&range))); Ok(()) }).unwrap();
                     } else {
                         for range in ranges {
                             runner.run(&prompt[range.clone()], range.start as u32, &gather(prompt, range.clone()), range.end == prompt.len()).unwrap();
@@ -530,22 +534,28 @@ mod device {
         }
     }
 
-    /// Loads the checkpoint `name` and hands `test` what a run needs.
+    /// Loads the checkpoint `name` and hands `test` what a run needs, and a prompt of 300 tokens.
     fn with_setup<T>(name: &str, storage: Bf16Storage, experts: &[u32], test: impl FnOnce(&Setup<'_>, &[u32]) -> T) -> T {
+        with_sizes(name, storage, experts, [CHUNK, CAPACITY], 300, test)
+    }
+
+    /// [`with_setup`] for chunks and a capacity of `sizes` tokens and a prompt of `length`.
+    fn with_sizes<T>(name: &str, storage: Bf16Storage, experts: &[u32], sizes: [u32; 2], length: usize, test: impl FnOnce(&Setup<'_>, &[u32]) -> T) -> T {
+        let [longest, capacity] = sizes;
         let (dir, spec, ck) = checkpoint(name, experts);
-        let plan = plan_of(&spec, storage);
+        let plan = plan::build_stored(&spec, &GB10, &PlanOpts { prefill_tokens: longest, ctx: capacity, verify_rows: vec![] }, storage).unwrap();
         let generated = codegen::generate(&plan);
         let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
         let bound = program.bind(&generated).unwrap();
-        let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, CAPACITY, 1, None).unwrap();
-        let chunk = ChunkPlan::new(&program, &bound, CAPACITY).unwrap();
+        let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, capacity, 1, None).unwrap();
+        let chunk = ChunkPlan::new(&program, &bound, capacity).unwrap();
         let engine = Engine::load(&generated, "/usr/local/cuda/include").unwrap();
         // SAFETY: everything runs on the engine's one new stream.
         unsafe { engine.ctx().disable_event_tracking() };
         let engine = engine.on_new_stream().unwrap();
         let mut rng = Rng(7);
         // Token 0 ends a sequence for the n-gram hash, and some land on both sides of a chunk edge.
-        let prompt: Vec<u32> = (0..300).map(|i| if i % 50 == 49 || i == 255 { 0 } else { 1 + (rng.next_u64() % 1023) as u32 }).collect();
+        let prompt: Vec<u32> = (0..length).map(|i| if i % 50 == 49 || i == 255 { 0 } else { 1 + (rng.next_u64() % 1023) as u32 }).collect();
         let out = test(&Setup { dir: &dir, spec: &spec, ck: &ck, plan: &plan, engine: &engine, generated: &generated, program: &program, bound: &bound, memory: &memory, chunk: &chunk }, &prompt);
         std::fs::remove_dir_all(dir).unwrap();
         out
@@ -687,24 +697,59 @@ mod device {
         }
     }
 
+    /// The four output ids of `generate` on `prompt`, and all that it printed.
+    fn generate(setup: &Setup<'_>, prompt: &[u32], extra: &[&str]) -> (Vec<u32>, String) {
+        let tokens = prompt.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).arg("generate").arg(setup.dir)
+            .args(["--tokens", &tokens, "--steps", "4"]).args(extra).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+        let ids: Vec<u32> = serde_json::from_str(text.lines().find_map(|l| l.strip_prefix("output ids: ")).unwrap()).unwrap();
+        (ids, text)
+    }
+
+    /// The runner's greedy tokens after `prompt`, if decode is fed `ids`, equal them.
+    fn assert_runner_gives(ids: &[u32], setup: &Setup<'_>, prompt: &[u32], chunks: &[usize]) {
+        let top: Vec<_> = setup.run_then(prompt, Ingest::Chunks(chunks), &ids[..3]).logits.iter().map(|l| greedy(l)).collect();
+        assert_eq!(ids, top, "the command's tokens and the runner's");
+    }
+
+    /// The sampler's choice: the lowest id of equal logits, which are common in BF16.
+    fn greedy(logits: &[f32]) -> u32 {
+        (0..logits.len()).rev().max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap() as u32
+    }
+
+    /// The command plans chunks of 16,384 tokens, so only a longer prompt takes it two.
+    #[test]
+    fn generate_runs_a_long_prompt_in_two_chunks() {
+        let longest = sparkforge::engine::prefill::CHUNK_TOKENS;
+        let length = longest as usize + 44;
+        with_sizes("chunk_generate_long", Bf16Storage::Checkpoint, &[], [longest, longest + 64], length, |setup, prompt| {
+            let chunks = [longest as usize, 44];
+            // Another token's PLE rows change the first output token about once in 20 times, so look for a last token where they do.
+            let told_apart = |&last: &u32| {
+                let prompt = [&prompt[..length - 1], &[last]].concat();
+                let [right, wrong] = [Ingest::Chunks(&chunks), Ingest::FirstRows(&chunks)].map(|ingest| setup.run_then(&prompt, ingest, &[]).logits.remove(0));
+                println!("last token {last}: the first tokens' PLE rows change the logits by {:.3} of their rms, the output token from {} to {}",
+                    rms(&wrong, &right) / rms(&right, &vec![0.0; right.len()]), greedy(&right), greedy(&wrong));
+                greedy(&right) != greedy(&wrong)
+            };
+            let last = (1..=90).find(told_apart).expect("no last token whose output shows which PLE rows a chunk got");
+            let prompt = [&prompt[..length - 1], &[last]].concat();
+            let (ids, text) = generate(setup, &prompt, &[]);
+            assert!(text.contains("(16428 prompt tokens in chunks of up to 16384"), "{text}");
+            assert_runner_gives(&ids, setup, &prompt, &chunks);
+        });
+    }
+
     /// The command ingests a prompt as the runner does, whatever it times beside it, and decodes on from there.
     #[test]
     fn generate_decodes_on_from_its_prompt_chunks() {
         with_setup("chunk_generate", Bf16Storage::Checkpoint, &[], |setup, prompt| {
-            let generate = |extra: &[&str]| {
-                let tokens = prompt.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-                let out = std::process::Command::new(env!("CARGO_BIN_EXE_sparkforge")).arg("generate").arg(setup.dir)
-                    .args(["--tokens", &tokens, "--steps", "4"]).args(extra).output().unwrap();
-                let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
-                let ids: Vec<u32> = serde_json::from_str(text.lines().find_map(|l| l.strip_prefix("output ids: ")).unwrap()).unwrap();
-                (ids, text)
-            };
+            let generate = |extra: &[&str]| generate(setup, prompt, extra);
             let (ids, text) = generate(&[]);
             assert!(text.contains("(300 prompt tokens in chunks of up to 300"), "{text}");
-            let logits = setup.run_then(prompt, Ingest::Chunks(&[256, 44]), &ids[..3]).logits;
-            let top: Vec<_> = logits.iter().map(|l| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32).collect();
-            assert_eq!(ids, top, "the command's tokens and the runner's");
+            assert_runner_gives(&ids, setup, prompt, &[256, 44]);
 
             // The timed prompts are another length, and one is longer than the prompt.
             let (timed, text) = generate(&["--bench-prefill", "100,400"]);
