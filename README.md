@@ -39,8 +39,8 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   merged as `c5b9214`; `main` has not been timed since.
 - **Time to first token** in the table was measured when `generate` fed a Flash Next prompt through the decode graph one
   token at a time. It now runs the prompt in chunks of up to 16,384 tokens with prompt kernels, not yet timed on the
-  checkpoint. Each kernel was timed alone at 16K: the MoE layers 1,099 ms
-  over 48 layers (their routed experts 855 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
+  checkpoint. Each kernel was timed alone at 16K: the MoE layers 1,077 ms
+  over 48 layers (their routed experts 866 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
   token), the HyperConnection mixers 0.80–0.85 s, QSA attention 187 ms, Gated DeltaNet 126–129 ms, the embedding and PLE
   stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s, except the shared expert's down projection at 112.
 - **Next for prefill** (SHA-1361): check the chunks on the real checkpoint and measure the 16K time to first token. So far
@@ -239,7 +239,7 @@ decode and time to first token). In order of tokens/s at stake:
 
 1. **Done:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915) and PDL (SHA-948).
 2. **Close the decode byte budget:** 12-bit storage is in (SHA-916), and so are the HyperConnection and router work (SHA-941,
-   SHA-942). Open: MoE gate/up and down (SHA-804) and MXFP8 wave tails (SHA-943). A
+   SHA-942). Open: MXFP8 wave tails (SHA-943). No version of MoE gate/up and down tried in SHA-804 was faster. A
    `gemv_gdn_in_proj` with 960-thread, 15 KB blocks was faster alone but slowed the step, so it was not built (SHA-974).
 3. **Speculative decoding** (SHA-775) to compete with vLLM's MTP k=4 numbers.
 4. **Flash Next prefill:** the prompt kernels are merged (SHA-757, SHA-759, SHA-776, SHA-777, SHA-778, SHA-1360, SHA-1364) and

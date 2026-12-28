@@ -417,11 +417,15 @@ Before each router launch `verify` SHALL set the logits, ids and weights to sent
 
 ### Requirement: The MoE layer bench reads its weights from DRAM
 
-With `--bench` the MoE layer SHALL be timed over rotating, disjoint expert sets: each set routed by its own router copy to the same slots and weights, with its own copy of the experts' bytes and of the shared expert. There SHALL be enough sets to rotate 3 × L2 when the experts allow it; otherwise the row SHALL say the timing is L2-resident, and the decode estimate SHALL not use it.
+With `--bench` the MoE layer SHALL be timed over rotating, disjoint expert sets: each set routed by its own router copy to the same slots and weights, with its own copy of the experts' bytes and of the shared expert. There SHALL be at least 16 sets, and enough to rotate 3 × L2, when the experts allow it. A rotation under 3 × L2 SHALL be marked L2-resident, and the decode estimate SHALL not use it. A rotation of 3 × L2 or more over fewer than 16 sets SHALL say that some weights may stay in L2.
 
 #### Scenario: Top-1 routing
 - **WHEN** `verify --bench` runs for Qwen3-30B-A3B with top-1 routing
-- **THEN** the layer is timed over 8 expert sets of 10.0 MB
+- **THEN** the layer is timed over 16 expert sets of 10.0 MB
+
+#### Scenario: Flash Next
+- **WHEN** `verify --bench` runs for Flash Next, whose layer reads 35.3 MB, so 3 sets already make 3 × L2
+- **THEN** the `moe layer` and `moe layer pdl` rows are timed over 16 expert sets
 
 #### Scenario: Too few experts to rotate
 - **WHEN** `verify --bench` runs for a 4-expert top-1 variant
@@ -963,17 +967,9 @@ bytes, beside the 12-bit M = 1 kernel's GB/s from the same session.
 - **WHEN** `verify --moe-routes <probes>/SHA-759-moe-prefill-routes/routes` runs for Flash Next
 - **THEN** 96 replayed-route tables and the router-produced table equal the host tables
 
-### Requirement: The BF16 shared copy is checked bitwise
-
-`verify` SHALL copy synthetic MXFP8 matrices that hold every finite E4M3 code under scale bytes 10, 127 and 246, and compare the copy bitwise with a host dequantization. It SHALL also check that scale bytes 9 and 247 are refused.
-
-#### Scenario: Every code at the range edges
-- **WHEN** the copy kernel runs on the synthetic matrices
-- **THEN** every BF16 value equals the host's, and bytes 9 and 247 each fail the setup with the byte named
-
 ### Requirement: The MoE prefill layer is checked against a staged f64 reference
 
-`verify --moe-routes` SHALL run a whole layer call in ordered mode on a 4,096-token chunk (the plan's chunk if smaller) and compare its output with an f64 reference. The reference takes the device's ids and routing weights, the BF16 shared copy and the routed experts, and SHALL agree below 1/64. The atomic mode SHALL agree with the ordered one within its bound, column by column.
+`verify --moe-routes` SHALL run a whole layer call in ordered mode on a 4,096-token chunk (the plan's chunk if smaller) and compare its output with an f64 reference. The reference takes the device's ids and routing weights, its quantized shared activations, the shared expert's MXFP8 weights and the routed experts, and SHALL agree below 1/64. The atomic mode SHALL agree with the ordered one within its bound, column by column.
 
 #### Scenario: A plan of another chunk size
 - **WHEN** the verified plan is not 16,384 tokens
@@ -1024,8 +1020,9 @@ With `--bench --moe-routes`, `verify` SHALL time each stage at 16,384 tokens: ro
 
 #### Scenario: The comparison is staged on the prefill's rounding
 - **WHEN** a token is compared
-- **THEN** decode's `gate_up` takes x rounded to NVFP4 at the layer's gate/up `input_scale` (the shared slot and gate take x), and each routed slot's stored intermediate row is within 3 steps of decode's activation, a step being the row block's E4M3 scale times the expert's `down` `input_scale`, and each block's scale is one the prefill's quantizer could pick near decode's block and could pair with the block's largest code, so a block of scale byte 0 holds only zero codes
-- **AND** decode's `down` takes those stored rows, dequantized, and each token's largest difference between the prefill's ordered-mode output and decode's, over the largest magnitude of decode's output for that token, is held below 1/64 (zero or NaN as above)
+- **THEN** decode's `gate_up` takes x rounded to NVFP4 at the layer's gate/up `input_scale` (the shared slot takes x rounded to MXFP8, and the shared gate takes x), and each routed slot's stored intermediate row is within 3 steps of decode's activation, a step being the row block's E4M3 scale times the expert's `down` `input_scale`, and each block's scale is one the prefill's quantizer could pick near decode's block and could pair with the block's largest code, so a block of scale byte 0 holds only zero codes
+- **AND** the prefill's BF16 shared activation differs from decode's by less than 1/64 of decode's largest value for that token, and the stored quantized one equals the host quantizer's of it, byte for byte
+- **AND** decode's `down` takes the stored routed rows and the stored shared activation, dequantized, and each token's largest difference between the prefill's ordered-mode output and decode's, over the largest magnitude of decode's output for that token, is held below 1/64 (zero or NaN as above)
 - **AND** the prefill's atomic-mode output is held to the atomic bound against its ordered output
 - **AND** the difference from plain W4A16 decode (about 0.1 on Flash Next) and the count of intermediate values rounded differently are printed for information
 
@@ -1529,3 +1526,19 @@ Every block's list SHALL be checked to name each group once, with a mask of toke
 #### Scenario: Group listed twice
 - **WHEN** a block's list names one group for its first token and again for its second
 - **THEN** the selection's row fails
+
+### Requirement: The layer call's shared activations are checked stage by stage
+
+The layer check SHALL compare the call's MXFP8 x and MXFP8 shared activation byte for byte with the host quantizer's, the first from x and the second from the call's own BF16 activation. It SHALL compare the call's gate·up rows, its BF16 activation and its down output with f64 references, the first two from the host-quantized x and the third from the call's quantized activation, each below 1/64. Every scratch buffer SHALL be poisoned before each call.
+
+#### Scenario: Flash Next layer
+- **WHEN** the layer check runs on a random shared expert and 4,096 tokens
+- **THEN** both quantized buffers equal the host's, and the three products are below 1/64
+
+#### Scenario: Activation not quantized again
+- **WHEN** the layer call skips the second quantizer
+- **THEN** the shared activation's row fails, because the poisoned buffer is left in place
+
+#### Scenario: x not quantized
+- **WHEN** the layer call skips the first quantizer
+- **THEN** the quantized x's row fails, because the poisoned buffer is left in place

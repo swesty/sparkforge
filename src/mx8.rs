@@ -67,6 +67,14 @@ pub fn decode_rows(q: &[u8], s: &[u8]) -> Vec<f32> {
     q.chunks(BLOCK).zip(s).flat_map(|(b, &e)| { let f = ue8m0(e); b.iter().map(|&v| (lut[v as usize] * f) as f32).collect::<Vec<_>>() }).collect()
 }
 
+/// BF16 activations of whole blocks as `quant_mx8_rows` must quantize them ([`quantize_block`]): the
+/// E4M3 values, and a scale byte per block.
+pub fn quantize_rows(x: &[u16]) -> (Vec<u8>, Vec<u8>) {
+    assert!(x.len().is_multiple_of(BLOCK), "{} values are not whole blocks of {BLOCK}", x.len());
+    let (scales, values): (Vec<u8>, Vec<Vec<u8>>) = x.chunks_exact(BLOCK).map(quantize_block).unzip();
+    (values.concat(), scales)
+}
+
 /// The kernel's split of UE8M0 byte `e` (`ue8m0_split` in the generated source) into a factor
 /// for each weight and one for each 16-element sum; their product is 2^(e - 127). The module is
 /// compiled with fast math, which flushes subnormals to zero, so every E4M3 weight times `pre`

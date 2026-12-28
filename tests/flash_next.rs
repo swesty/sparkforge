@@ -1616,9 +1616,8 @@ fn a_16k_chunk_reuses_stage_values_without_overlapping_live_ones() {
     let quant = |n: u64| sparkforge::fp4::quant_row_bytes(n as usize) as u64;
     let scratch = plan.moe_layer_prefill.as_ref().unwrap().scratch.total() + 16_384 * quant(2560) + 163_840 * quant(640);
     assert_eq!(chunk.moe_scratch(), scratch);
-    // 48 layers of BF16 gate, up and down, 640 x 2,560 each.
-    assert_eq!(chunk.shared_copies(), 48 * 3 * 640 * 2560 * 2);
-    assert_eq!(chunk.bytes().unwrap(), peak + scratch + 48 * 3 * 640 * 2560 * 2);
+    // No second copy of any weight.
+    assert_eq!(chunk.bytes().unwrap(), peak + scratch);
 
     // A shorter prompt sizes the values for its own length.
     let short = ChunkPlan::new(&program, &bound, 100).unwrap();

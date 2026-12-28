@@ -309,8 +309,9 @@ that chains them. The largest piece missing is `generate` calling that runner. T
 | Decode GEMVs for 2 to 8 rows, for speculative decoding | SHA-979, SHA-1336 | merged; not used by the engine yet | PRs #160, #205 |
 | MTP speculative decoding | SHA-775 | in progress | |
 | `gemv_gdn_in_proj` in 960-thread, 15 KB blocks (close to the bandwidth probe's best, 1,024 threads and 16 KB) | SHA-974 | tried, not built: 7 µs a launch faster alone, 0.13 ms a step slower | [`gemv-m1.md`](../knowledge/playbooks/gemv-m1.md), "Tried" |
-| MoE gate/up and down, MXFP8 waves | SHA-804, SHA-943 | open | |
-| Prompt: MoE layer, 1,099 ms at 16K (routed experts 855) | SHA-759, SHA-777, SHA-1323 | merged | PRs #155, #163, #170 |
+| MoE gate/up and down | SHA-804 | tried, kernels unchanged: no version made the layer or the step faster | [`moe-grouped-gemv.md`](../knowledge/playbooks/moe-grouped-gemv.md), "Tried" |
+| MXFP8 waves | SHA-943 | open | |
+| Prompt: MoE layer, 1,077 ms at 16K (routed experts 866) | SHA-759, SHA-777, SHA-1323, SHA-1349 | merged | PRs #155, #163, #170; shared expert on MXFP8, SHA-1349 |
 | Prompt: MXFP8 projections, 163–179 TFLOP/s at 16K (`shared_down` 112) | SHA-776, SHA-1352 | merged | PRs #173, #178 |
 | Prompt: HyperConnection mixers, 0.80–0.85 s at 16K | SHA-1360 | merged | PR #194 |
 | Prompt: embedding and PLE, about 22 ms at 16K | SHA-1364 | merged | PR #191 |
@@ -353,7 +354,8 @@ different days). The MoE layer bench moved to DRAM-rotated weight sets in PR #45
 in PR #53, so rows before and after those PRs differ. SHA-1319 made that eviction read instead of write: select times at 2,051
 and 32K tokens from before it are about 2% and 3% high. SHA-1341 made every rotated row evict L2 before its warm-ups: isolated
 times of short rows from before it are up to about 13% low, and rows of more than about 40 MB move by 4% or less
-(`knowledge/bench-timing.md` has each row's error and new time). The vLLM engine shares the GPU and some runs were discarded when it was
+(`knowledge/bench-timing.md` has each row's error and new time). SHA-804 made the MoE layer bench rotate over at least 16 expert
+sets: Flash Next's isolated and PDL-chained MoE layer times from before it are about 12% and 15% low. The vLLM engine shares the GPU and some runs were discarded when it was
 busy. Full-model runs stop the vLLM lane on spark-5 and need approval each time.
 
 Per-kernel history, with the PR behind each number, is in [kernels.md](kernels.md).
