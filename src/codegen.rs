@@ -6469,7 +6469,7 @@ constexpr int ID = 128, IH = 4, R = 4, K = @K@, MAXG = @MAXG@;  // the index: he
 constexpr int KR = 4, CAP = @CAP@;                              // tokens that share a block, and the most groups they select
 constexpr int CB = @CB@, WARPS = @SWARPS@, T = 32 * WARPS;           // select: candidates a token's buffer holds
 constexpr int TK = 32, TG = TK / 4, NB = @NB@, W = KR * G / 8, AT = 32 * W;  // attention: tokens a tile, tiles in the ring
-constexpr float EPS = @EPS@f, ISCALE = @ISCALE@f, SC = 1.4426950408889634f / 16.f;  // log2(e) / sqrt(D)
+constexpr float EPS = @EPS@f, ISCALE = @ISCALE@f, SC = 1.4426950408889634f / 16.f;  // log2(e) / sqrt(D), for ex2
 __constant__ float INV[ROT / 2] = {@INV@};
 // Order of the 15 row masks in a block's list: by how many of the six attention warps (8 query heads
 // each, 12 heads a token) need the group, most first.
@@ -6810,7 +6810,8 @@ qsa_prefill_select(const bf16* __restrict__ index_queries, const bf16* __restric
 // chosen on GB10 (sparkforge-probes SHA-757-qsa-prefill): K and V stay FP8 in shared memory and become
 // FP16, exactly, after `ldmatrix`; a ring of NB tiles lets warps drift apart; and the list's order lets
 // a warp skip the 16-token slices that none of its tokens selected.
-// Queries are normalized and rotated here, from the projection, with decode's roundings.
+// Queries are normalized and rotated here, from the projection, with decode's roundings. FP16 holds their BF16 values, and
+// the FP32 dot product is scaled, as in decode: scaling the query first rounds it again, and equal scores then differ.
 // Tokens of a tile share its V, and a zero weight times a NaN byte is NaN, so a NaN would reach tokens that
 // did not select its position. If an output is NaN the block walks its list again with those bytes as
 // zeros, and marks only the outputs of tokens that selected one, as decode does.
@@ -6882,7 +6883,7 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
       }
     }
 #pragma unroll
-    for (int s = 0; s < 16; ++s) { qb[s][0] = pack_f16(x[s][0] * SC, x[s][1] * SC); qb[s][1] = pack_f16(x[s][2] * SC, x[s][3] * SC); }
+    for (int s = 0; s < 16; ++s) { qb[s][0] = pack_f16(x[s][0], x[s][1]); qb[s][1] = pack_f16(x[s][2], x[s][3]); }
   }
   // Scores and outputs of this lane belong to heads 2j and 2j + 1 of the warp, which are in one query row (12 is even).
   const int m = warp * 8 + 2 * j, r = m / G, p0 = start + block * KR + r;
@@ -6938,7 +6939,7 @@ qsa_prefill_attention(const bf16* projection, const bf16* q_norm, const unsigned
 #pragma unroll
         for (int i = 0; i < 2; ++i) {   // token g + 8 i
           on[h][i] = live && (me[h][i] >> r & 1) && (int)(me[h][i] >> 16) * 4 + (g & 3) <= p0;
-          if (!on[h][i]) sc[h][2 * i] = sc[h][2 * i + 1] = MASKED;
+          sc[h][2 * i] = on[h][i] ? sc[h][2 * i] * SC : MASKED; sc[h][2 * i + 1] = on[h][i] ? sc[h][2 * i + 1] * SC : MASKED;
           tm[0] = fmaxf(tm[0], sc[h][2 * i]); tm[1] = fmaxf(tm[1], sc[h][2 * i + 1]);
         }
       bool moved = false; float al[2], w[2] = {0.f, 0.f};

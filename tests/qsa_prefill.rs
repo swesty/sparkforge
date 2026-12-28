@@ -5,7 +5,7 @@ use sparkforge::codegen::{self, QSA_PREFILL_KERNELS};
 use sparkforge::config::ModelSpec;
 use sparkforge::input_prefill::Span;
 use sparkforge::plan::{self, Plan, PlanOpts, QsaPrefillPlan};
-use sparkforge::qsa_prefill::{check_qsa, QsaCaches, QsaChunk, QsaWeights};
+use sparkforge::qsa_prefill::{check_list, check_qsa, QsaCaches, QsaChunk, QsaWeights};
 use sparkforge::target::{Target, GB10};
 
 const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
@@ -72,6 +72,7 @@ fn a_model_whose_attention_does_not_fit_gets_a_note_and_no_kernels() {
     let with = |key: &str, value: Value| { let mut v = raw(); v["text_config"][key] = value; v };
     refused(&with("num_key_value_heads", json!(4)), &GB10, "the attention takes gated heads of 256, 12 a K/V head, this model has 24 over 4 of 256");
     refused(&with("max_position_embeddings", json!(524_288)), &GB10, "524288 positions make 131072 groups, above 65536");
+    refused(&with("max_position_embeddings", json!(8192)), &GB10, "a chunk of 16384 tokens passes the model's 8192 positions");
     let mut narrow = GB10;
     narrow.max_threads_per_block = 256;
     refused(&raw(), &narrow, "qsa_prefill_select needs 88208 B of shared memory and 512 threads");
@@ -79,6 +80,26 @@ fn a_model_whose_attention_does_not_fit_gets_a_note_and_no_kernels() {
     let dense = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
     let p = plan::build(&dense, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
     assert!(p.qsa_prefill.is_none() && !p.notes.iter().any(|n| n.contains("QSA prefill")));
+}
+
+#[test]
+fn a_chunk_as_long_as_the_models_positions_is_planned() {
+    let mut v = raw();
+    v["text_config"]["max_position_embeddings"] = json!(16_384);
+    assert_eq!(plan_on(&v, &GB10).qsa_prefill.expect("16,384 tokens fit").positions(), 16_384);
+}
+
+#[test]
+fn a_list_names_each_group_once_for_tokens_the_block_has() {
+    let entry = |group: u32, mask: u32| group << 16 | mask;
+    check_list(&[], 4).unwrap();
+    check_list(&[entry(0, 3), entry(65_535, 2)], 2).unwrap();
+    let refused = |entries: &[u32], live: u32| check_list(entries, live).unwrap_err().to_string();
+    // Each token sees group 0 once, but the block reads it twice.
+    assert_eq!(refused(&[entry(0, 1), entry(0, 2)], 2), "group 0 is listed twice");
+    assert_eq!(refused(&[entry(7, 0)], 4), "group 7 is listed for no token");
+    assert_eq!(refused(&[entry(7, 4)], 2), "group 7 has mask 0x4, the block has 2 tokens");
+    assert_eq!(refused(&[entry(7, 0x11)], 4), "group 7 has mask 0x11, the block has 4 tokens");
 }
 
 /// The buffers of a chunk of `t` tokens from `start`, each of exactly the size it needs, 4 GiB apart.

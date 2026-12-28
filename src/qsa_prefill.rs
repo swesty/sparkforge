@@ -5,6 +5,7 @@
 use crate::input_prefill::{check, Span, Use};
 use crate::plan::QsaPrefillPlan;
 use anyhow::{ensure, Result};
+use std::collections::BTreeSet;
 
 /// One layer's norm weights, BF16.
 #[derive(Debug, Clone, Copy)]
@@ -70,6 +71,19 @@ pub fn check_qsa(plan: &QsaPrefillPlan, w: &QsaWeights, caches: &QsaCaches, x: &
         Use("the group counts", x.counts, counts, 4, true),
         Use("the output", x.out, t * u(plan.heads) * d * 2, 16, true),
     ])
+}
+
+/// Fails unless `entries`, the list of one block with `live` tokens, names each group once and gives each a
+/// mask of tokens the block has.
+pub fn check_list(entries: &[u32], live: u32) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for e in entries {
+        let (group, mask) = (e >> 16, e & 0xffff);
+        ensure!(seen.insert(group), "group {group} is listed twice");
+        ensure!(mask != 0, "group {group} is listed for no token");
+        ensure!(mask >> live == 0, "group {group} has mask {mask:#x}, the block has {live} tokens");
+    }
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]

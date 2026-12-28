@@ -1218,6 +1218,11 @@ fn plan_qsa_prefill(m: &ModelSpec, gemms: &[Mx8GemmPlan], tokens: u32, t: &Targe
     if tokens == 0 {
         missing.push("no prefill token is planned".into());
     }
+    // The positions the caches hold, as `QsaPrefillPlan::positions` counts them.
+    let positions = max_groups * q.compress_ratio;
+    if tokens > positions {
+        missing.push(format!("a chunk of {tokens} tokens passes the model's {positions} positions"));
+    }
     let (select_threads, attention_threads) = (512, 192);
     // The candidates and the winners (key and id), 256 bins and 9 words of state a token, one count a thread.
     let select_smem_bytes = QSA_PREFILL_TOKENS * ((QSA_PREFILL_CANDIDATES + group_budget.min(512)) * 8 + 256 * 4 + 36) + select_threads * 4;

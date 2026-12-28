@@ -8,7 +8,7 @@ use crate::fp4::{e4m3, e4m3_encode};
 use crate::input_prefill::Span;
 use crate::plan::{QsaPrefillPlan, QSA_PREFILL_TOKENS};
 use crate::qsa;
-use crate::qsa_prefill::{check_qsa, QsaCaches, QsaChunk, QsaPrefill, QsaWeights};
+use crate::qsa_prefill::{check_list, check_qsa, QsaCaches, QsaChunk, QsaPrefill, QsaWeights};
 use crate::reference::{bf2f, f2bf, Rng};
 use anyhow::{ensure, Result};
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DeviceRepr, PushKernelArg};
@@ -208,6 +208,15 @@ fn selected(list: &[u32], counts: &[u32], width: usize, t: usize) -> Option<BTre
     entries.iter().filter(|&&e| e >> (t % QSA_PREFILL_TOKENS as usize) & 1 == 1).all(|&e| groups.insert((e >> 16) as usize)).then_some(groups)
 }
 
+/// Blocks of a chunk of `tokens` whose list is malformed: too long, or refused by [`check_list`].
+fn malformed(list: &[u32], counts: &[u32], width: usize, tokens: usize) -> usize {
+    let per = QSA_PREFILL_TOKENS as usize;
+    (0..tokens.div_ceil(per)).filter(|&b| {
+        let entries = list[b * width..][..width].get(..counts[b] as usize);
+        !entries.is_some_and(|e| check_list(e, (tokens - b * per).min(per) as u32).is_ok())
+    }).count()
+}
+
 /// About `n` of `0..len`, with whole blocks at both ends.
 fn sample(len: usize, n: usize) -> Vec<usize> {
     let step = len.div_ceil(n).max(1) | 1; // odd, so every place in a block is sampled
@@ -246,6 +255,7 @@ impl Ctx<'_> {
         }
         all = all.max(self.qsa_exact_selection(&run, &dev, &shape)?);
         all = all.max(self.qsa_nan_values(&run, &host, &mut dev, &shape)?);
+        all = all.max(self.qsa_equal_scores(&run, &mut dev, &shape)?);
         all = all.max(self.qsa_split(&run, &host, &mut dev, &shape)?);
         if self.o.bench {
             self.qsa_bench(&run, &host, &mut dev, &shape, all)?;
@@ -269,7 +279,8 @@ impl Ctx<'_> {
         let row = |t: usize| &x.projection[t * z.row..][..z.row];
         let raw = |pos: usize| if pos < start { &x.ring[pos % z.r * z.id..][..z.id] } else { &row(pos - start)[z.index_at + z.ih * z.id..] };
 
-        // Prep: every token. A key code may be one off, where the f32 norm falls the other side of a rounding.
+        // Prep: every token. A key code may be one off, where the f32 norm falls the other side of a rounding, or
+        // further if a norm, sine or cosine next to a BF16 tie gives exactly that code.
         let per_token = par_map(tokens, |t| {
             let (pos, p) = (start + t, row(t));
             let want = qsa::prepare_query(&p[z.index_at..][..z.ih * z.id], z.id, &x.norms[2], m.rms_eps, pos, &inv);
@@ -280,15 +291,19 @@ impl Ctx<'_> {
                     err = f64::INFINITY;
                 }
             }
-            let mut near = 0usize;
+            let (mut near, mut ties) = (0usize, 0usize);
             for kv in 0..z.kv {
-                let want = qsa::qk_norm_rope(&p[z.k_at + kv * z.d..][..z.d], &x.norms[1], m.rms_eps, pos, &inv);
+                let key = &p[z.k_at + kv * z.d..][..z.d];
+                let want = qsa::qk_norm_rope(key, &x.norms[1], m.rms_eps, pos, &inv);
                 for c in 0..z.d {
                     let i = (pos * z.kv + kv) * z.d + c;
                     let (got, want) = (o.keys[i], e4m3_encode(bf2f(want[c])));
                     if got != want {
-                        near += 1;
-                        if !((got ^ want) & 0x80 == 0 && got.abs_diff(want) == 1 || e4m3(got) == 0.0 && e4m3(want) == 0.0) {
+                        if (got ^ want) & 0x80 == 0 && got.abs_diff(want) == 1 || e4m3(got) == 0.0 && e4m3(want) == 0.0 {
+                            near += 1;
+                        } else if qsa::key_codes(key, &x.norms[1], m.rms_eps, pos, &inv, c).contains(&got) {
+                            ties += 1;
+                        } else {
                             err = f64::INFINITY;
                         }
                     }
@@ -303,9 +318,9 @@ impl Ctx<'_> {
                 let want = qsa::compress(&keys, &x.norms[3], m.rms_eps, first, &inv);
                 err = err.max(max_err_scaled(&to_f32(&o.compressed[pos / z.r * z.id..][..z.id]), &f64s(&want)));
             }
-            (err, near)
+            (err, near, ties)
         });
-        let near: usize = per_token.iter().map(|t| t.1).sum();
+        let (near, ties) = per_token.iter().fold((0, 0), |n, t| (n.0 + t.1, n.1 + t.2));
         let poisoned = |v: &[u16]| v.iter().all(|&v| v == 0xffff);
         let blank = |v: &[u8]| v.iter().all(|&v| v == 0xff);
         let ring_ok = (0..z.r).all(|slot| {
@@ -320,7 +335,8 @@ impl Ctx<'_> {
         let prep = past(worst(per_token.into_iter().map(|t| t.0).collect()), clean);
 
         // Selection: sampled tokens against the f64 scores of the device's queries and keys. A group
-        // may be swapped only for one whose score is within f32 rounding of the last kept score.
+        // may be swapped only for one whose score is within f32 rounding of the last kept score. Every block's
+        // list is well formed.
         let blocks = tokens.div_ceil(QSA_PREFILL_TOKENS as usize);
         let rows = sample(tokens, 300);
         let scored = rows.len();
@@ -344,7 +360,7 @@ impl Ctx<'_> {
             (if off <= 3e-6 { off } else { f64::INFINITY }, usize::from(!swapped.is_empty()))
         });
         let swapped: usize = picks.iter().map(|p| p.1).sum();
-        let clean = list[blocks * z.width..].iter().chain(&counts[blocks..]).all(|&v| v == u32::MAX);
+        let clean = malformed(&list, &counts, z.width, tokens) == 0 && list[blocks * z.width..].iter().chain(&counts[blocks..]).all(|&v| v == u32::MAX);
         let select = past(worst(picks.into_iter().map(|p| p.0).collect()), clean);
 
         // Attention: sampled tokens over the groups the device selected, from the device's K and V.
@@ -364,7 +380,7 @@ impl Ctx<'_> {
         let finite = par_map(tokens, |t| o.out[t * z.q * z.d..][..z.q * z.d].iter().all(|&v| bf2f(v).is_finite())).into_iter().all(|f| f);
         let union: u64 = counts[..blocks].iter().map(|&c| u64::from(c)).sum();
         Ok(([prep, select, past(attention, finite && poisoned(&o.out[tokens * z.q * z.d..]))], [
-            format!("every value, {near} key codes one off"),
+            format!("every value, {near} key codes one off, {ties} further at a rounding tie"),
             format!("{scored} tokens, {swapped} with a near tie, {:.0} groups read per token", union as f64 / tokens as f64),
             format!("{} tokens", rows.len()),
         ]))
@@ -395,7 +411,7 @@ impl Ctx<'_> {
                 let scores: Vec<f32> = qsa::scores(&queries[t * z.ih * z.id..][..z.ih * z.id], &keys[..e * z.id], z.id).into_iter().map(|v| v as f32).collect();
                 let want: BTreeSet<usize> = qsa::select(&scores, pos, z.r, z.budget, (z.budget + 1) * z.r).into_iter().filter(|&p| p >= 0).map(|p| p as usize / z.r).collect();
                 selected(&list, &counts, z.width, t) != Some(want)
-            }).into_iter().filter(|&w| w).count();
+            }).into_iter().filter(|&w| w).count() + malformed(&list, &counts, z.width, tokens);
             let err = if wrong == 0 { 0.0 } else { f64::INFINITY };
             self.push(QSA_PREFILL_KERNELS[1], format!("{tokens} tok from {start}, exact ties and a NaN key: {} tokens, {wrong} wrong", rows.len()), err, None, 0.0);
             all = all.max(err);
@@ -429,6 +445,8 @@ impl Ctx<'_> {
                 values[(pos * z.kv + kv) * z.d + c] = NAN | ((i as u8 & 1) << 7);
             }
             s.memcpy_htod(&values, &mut dev.values)?;
+            // Without the first run's outputs, one that the second run skips shows.
+            poison(&s, &mut dev.out)?;
             // SAFETY: as above; the buffers were checked by the call above.
             unsafe { run.attend(&dev.weights(&s), &dev.caches(&s), &dev.chunk(&s, z, 0), start as u32, tokens as u32)? };
             let out = s.memcpy_dtov(&dev.out)?;
@@ -439,7 +457,7 @@ impl Ctx<'_> {
                         let i = (t * z.q + h) * z.d + c;
                         let hit = bad.iter().any(|&(pos, kv, d)| d == c && kv == h / (z.q / z.kv) && pos <= start + t && groups[t].contains(&(pos / z.r)));
                         nans += usize::from(hit);
-                        wrong += usize::from(if hit { !bf2f(out[i]).is_nan() } else { out[i] != clean.out[i] });
+                        wrong += usize::from(if hit { !bf2f(out[i]).is_nan() || out[i] == 0xffff } else { out[i] != clean.out[i] });
                     }
                 }
             }
@@ -448,6 +466,63 @@ impl Ctx<'_> {
             all = all.max(err);
         }
         Ok(all)
+    }
+
+    /// Two positions whose scores are exactly equal, because every product cancels against its neighbour's: the
+    /// output is the mean of their values. The queries' components, 4 and 6, are not multiples of a power of two
+    /// apart, so a query rounded after scaling no longer cancels.
+    fn qsa_equal_scores(&mut self, run: &QsaPrefill, dev: &mut Device, z: &Shape) -> Result<f64> {
+        const TOKENS: usize = 2;
+        if (run.plan.tokens as usize) < TOKENS {
+            return Ok(0.0);
+        }
+        let s = self.e.stream().clone();
+        let eps = self.p.model.rms_eps;
+        let rot = 2 * z.half_rot;
+        // The rotated dimensions are zero, so the rotary table does not matter.
+        let pattern = |a: f32, b: f32| (0..z.d).map(|c| if c < rot { 0.0 } else if c % 2 == 0 { a } else { b }).collect::<Vec<f32>>();
+        let query: Vec<u16> = pattern(4.0, 6.0).into_iter().map(f2bf).collect();
+        // The weight that undoes the norm.
+        let rms = (query.iter().map(|&v| f64::from(bf2f(v)).powi(2)).sum::<f64>() / z.d as f64 + eps).sqrt();
+        let norm = vec![f2bf((rms - 1.0) as f32); z.d];
+        let inv = qsa::inv_freq(self.p.model.rope_theta, rot as u32);
+        ensure!(qsa::qk_norm_rope(&query, &norm, eps, 1, &inv) == query, "the crafted query does not survive its norm");
+        // Gates of zero; one value dimension differs in sign between the positions, the others are 1.
+        let mut projection = vec![0u16; TOKENS * z.row];
+        for t in 0..TOKENS {
+            for h in 0..z.q {
+                projection[t * z.row + 2 * h * z.d..][..z.d].copy_from_slice(&query);
+            }
+        }
+        let (mut keys, mut values) = (vec![], vec![]);
+        for sign in [1.0, -1.0] {
+            for _ in 0..z.kv {
+                keys.extend(pattern(6.0 * sign, -4.0 * sign).into_iter().map(e4m3_encode));
+                values.extend((0..z.d).map(|c| e4m3_encode(if c == 5 { 32.0 * sign } else { 1.0 })));
+            }
+        }
+        poison(&s, &mut dev.out)?;
+        let rows = z.half_rot * TOKENS;
+        s.memcpy_htod(&vec![u32::from(f2bf(1.0)); rows], &mut dev.rope.slice_mut(..rows))?;
+        // Group 0 for both tokens; each sees the positions up to its own.
+        s.memcpy_htod(&[3u32], &mut dev.list.slice_mut(..1))?;
+        s.memcpy_htod(&[1u32], &mut dev.counts.slice_mut(..1))?;
+        let (dp, dn, dk, dv) = (s.memcpy_stod(&projection)?, s.memcpy_stod(&norm)?, s.memcpy_stod(&keys)?, s.memcpy_stod(&values)?);
+        let w = QsaWeights { q_norm: span(&s, &dn), ..dev.weights(&s) };
+        let caches = QsaCaches { keys: span(&s, &dk), values: span(&s, &dv), ..dev.caches(&s) };
+        let chunk = QsaChunk { projection: span(&s, &dp), ..dev.chunk(&s, z, 0) };
+        // SAFETY: the ranges are live allocations that hold two tokens, their list, and the K/V of positions 0 and 1,
+        // past which the kernel reads nothing.
+        unsafe { run.attend(&w, &caches, &chunk, 0, TOKENS as u32)? };
+        let out = s.memcpy_dtov(&dev.out)?;
+        let n = z.q * z.d;
+        let err = worst((0..TOKENS).map(|t| {
+            let q: Vec<u16> = query.repeat(z.q);
+            let want = qsa::sparse_attention(&q, &projection[t * z.row..], &[0, 1], t, &keys, &values, z.q, z.kv, z.d);
+            max_err_scaled(&to_f32(&out[t * n..][..n]), &want)
+        }).collect());
+        self.push(QSA_PREFILL_KERNELS[2], "2 tok, exactly equal scores of opposite values".into(), err, None, 0.0);
+        Ok(err)
     }
 
     /// A second whole run, and a chunk in two parts, give the first run's caches bitwise. The output is

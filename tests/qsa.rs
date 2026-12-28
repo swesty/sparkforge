@@ -1,6 +1,6 @@
 //! `qsa`: the CPU reference of the QSA indexer, against the semantics of b12x's
 //! `score_select_reference` and `stream_compress_reference`.
-use sparkforge::qsa::{compress, eligible, gemma_rmsnorm, inv_freq, pool, prepare_query, rope, score_order, scores, select, sparse_attention};
+use sparkforge::qsa::{self, compress, eligible, gemma_rmsnorm, inv_freq, pool, prepare_query, rope, score_order, scores, select, sparse_attention};
 use sparkforge::reference::{bf2f, f2bf};
 
 #[test]
@@ -141,4 +141,49 @@ fn a_nan_key_component_scores_nan_and_wins_the_selection() {
     let s32: Vec<f32> = s.iter().map(|&v| v as f32).collect();
     // pos 7: both groups complete; a budget of 1 keeps the NaN group.
     assert_eq!(select(&s32, 7, 4, 1, 7)[..4], [4, 5, 6, 7]);
+}
+
+/// Three key codes that `verify` once refused on spark-5 (sparkforge-probes
+/// SHA-778-gdn-prefill/verify/qsa-prep-on-main.out): the norms before rounding, cosine and sine, the GPU's
+/// code and the reference's. One factor of each is within half an f32 step of a BF16 tie.
+#[test]
+fn a_key_code_from_either_side_of_a_rounding_tie_is_accepted() {
+    let cases = [
+        (1.2971013400067395, 1.7304687242812102, 0.7975459190498583, -0.6032582423862246, 0x88u8, 0x84u8),
+        (-0.6817832745177363, -1.5351562993335606, 0.9184122345888591, -0.3956247810204746, 0x8c, 0x8a),
+        (-1.0044663869400028, -0.5246543181784836, 0.4805758820095532, -0.876953146770533, 0x8e, 0x8c),
+    ];
+    for (x, opposite, cos, sin, got, want) in cases {
+        let codes = qsa::rotated_key_codes(x, opposite, sin, cos);
+        assert!(codes.contains(&got) && codes.contains(&want), "{got:#x} and {want:#x} in {codes:x?}");
+        // Nothing else within reach of the check's one step is let through by the tie.
+        assert!(!codes.contains(&(got + 2)), "{codes:x?}");
+    }
+    // Away from every tie only the reference's own code is left.
+    assert_eq!(qsa::rotated_key_codes(1.2968, 1.7345, -0.6031, 0.7970).len(), 1);
+}
+
+/// `key_codes` always has the reference's code, and is wider than it for few dimensions only.
+#[test]
+fn key_codes_hold_the_references_code_and_rarely_another() {
+    let (d, inv) = (256, qsa::inv_freq(1e6, 64));
+    let mut state = 1407u32;
+    let mut uniform = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) as f32 / (1 << 23) as f32 - 1.0
+    };
+    let (mut wide, mut all) = (0, 0);
+    for pos in 0..200 {
+        let x: Vec<u16> = (0..d).map(|_| f2bf(uniform() * 4.0)).collect();
+        let w: Vec<u16> = (0..d).map(|_| f2bf(uniform() * 0.5)).collect();
+        let want = qsa::qk_norm_rope(&x, &w, 1e-6, pos, &inv);
+        for c in 0..d {
+            let mut codes = qsa::key_codes(&x, &w, 1e-6, pos, &inv, c);
+            codes.dedup();
+            assert!(codes.contains(&sparkforge::fp4::e4m3_encode(bf2f(want[c]))), "pos {pos} dim {c}");
+            wide += usize::from(codes.len() > 1);
+            all += 1;
+        }
+    }
+    assert!(wide * 500 < all, "{wide} of {all} dimensions have more than one code");
 }

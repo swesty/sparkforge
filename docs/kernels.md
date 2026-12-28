@@ -325,7 +325,12 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   against BF16). `tests/prefill_chunk.rs` therefore compares the runner, on a small random model with the routed experts zeroed,
   with decode's kernels run token by token on projection inputs that host code rounded to FP8. On spark-5 layer 0's state agrees
   within 0.0005 of its rms, and the logits at the last token and after 7 more within 0.021. Against decode as it runs, the
-  logits differ by up to 0.22, and rounding decode's own inputs gives the same 0.22. The routed experts' effect is checked separately.
+  logits differ by up to 0.22, and rounding decode's own inputs gives the same 0.22. The routed experts are compared with a
+  **W4A4 reference**: decode's own MoE kernels with the experts' inputs rounded to FP4 by host code. Given the rows that a chunk's
+  MoE stages read, the reference is 0.019 to 0.021 of the output's rms from what the chunk wrote, in every layer, and decode's
+  W4A16 is 0.10 to 0.11 from it. Whole prompts agree less, because a difference of under 1% in an expert layer's input can move FP4
+  codes or pick another expert at a near tie: with random experts in all four layers, the logits differ by 0.14 to 0.20 of what the
+  experts add, against 0.32 for W4A16. `ChunkRunner::run_watched` hands a check each stage's buffers while they hold its values.
 
 - `qsa_prefill_prep`, `qsa_prefill_select`, `qsa_prefill_attention` — Flash Next's sparse attention over a prompt chunk
   (SHA-757), between the MXFP8 GEMMs of its projections. `prep` appends K and V in FP8 and writes the index queries and the
@@ -333,8 +338,8 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   bit per token that wants the group. `attention` reads that union once per K/V head and masks each token to its own groups. The
   caches are bitwise what decode leaves. The tile layout follows SGLang's `sparse_gqa_prefill_sm120.cuh` (Apache-2.0).
   `qsa_prefill::QsaPrefill` checks every buffer before launching. 16,384 tokens: 15.6 ms a layer, 0.187 s over 12
-  (`knowledge/playbooks/qsa-attention.md`).
-  `engine::chunk::ChunkRunner` calls them; `generate` does not use the runner yet.
+  (`knowledge/playbooks/qsa-attention.md`). The attention scales the FP32 scores, not the query, as decode does (SHA-1407); the
+  time did not change. `engine::chunk::ChunkRunner` calls them; `generate` does not use the runner yet.
 - `gdn_prefill` — Flash Next's Gated DeltaNet layer over a prompt chunk (SHA-778), from the raw rows of `gemm_gdn_in_proj` to the
   input of `gemm_gdn_out_proj`: convolution, SiLU, norms, gates, recurrence and gated norm in one launch, one block per value
   head. It solves 16 tokens at a time with TF32 tensor-core products and keeps the FP32 state in registers. Decode's BF16
