@@ -258,7 +258,8 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         bench_prefill: Vec<usize>,
         /// Flash Next: ingest the prompt with one decode step per token instead of prompt chunks. Slow,
-        /// and not the same arithmetic: decode keeps activations in BF16 that chunks round to FP8 and FP4
+        /// and not the same arithmetic: decode keeps activations in BF16 that chunks round to FP8 and FP4.
+        /// With --mtp, the MTP prefill then runs beside each step instead of after the chunks
         #[arg(long)]
         token_by_token: bool,
         #[arg(long, default_value = "/usr/local/cuda/include")]
@@ -290,7 +291,8 @@ enum Cmd {
         #[arg(long)]
         capacity: Option<usize>,
         /// Flash Next: speculative decoding with K drafts per round (1 to 4) from the checkpoint's
-        /// MTP layer, verified in one K + 1 row pass. Needs the PLE table resident.
+        /// MTP layer, verified in one K + 1 row pass. Needs the PLE table resident. Prints, and with
+        /// --json writes, time to first token, tok/s, rounds and acceptance by draft position
         #[arg(long, value_name = "K")]
         mtp: Option<u32>,
         /// With --mtp: whether drafts after the first in a round reuse the first draft's indexer

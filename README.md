@@ -116,6 +116,8 @@ cargo run --release --features cuda -- generate /path/to/llama-3.1-8b --tokens 1
     --bench-prefill 2048,8192   # prompt in one prefill pass, then greedy decode, one graph per step
 cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
     --steps 48 --bench-prefill 4096,16384   # Flash Next: prompt in chunks of up to 16,384 tokens; --token-by-token feeds it through the decode graph
+cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
+    --steps 256 --mtp 4 --json spec.json   # Flash Next speculative decode: 4 MTP drafts a round, checked in one 5-row pass; tok/s and acceptance by draft position
     # Llama: add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
 ( set -euo pipefail   # any failure (mktemp, request writer, engine) stops before grading
   t=$(mktemp -d)   # a new private directory, so the transcript can't be an existing file or link
@@ -180,6 +182,28 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   The default temperature of 0 selects greedy decoding. Full-checkpoint
   parity and throughput are pending. `weights` checks the checkpoint tensor by tensor, and
   `load-weights` copies its weights into GPU memory.
+- `generate --mtp K` (K from 1 to 4) decodes Flash Next speculatively with the checkpoint's MTP layer (SHA-775). Each
+  round drafts K tokens, checks them in one K + 1-row pass of the target, and keeps the drafts up to the first one the
+  target disagrees with, plus the target's own next token; the round runs as captured CUDA graphs, and the host reads
+  the emitted tokens once per batch of up to 8 rounds.
+  - Greedy output is plain decode's, token for token, from the same prompt state (`verify` checks this on a small
+    random checkpoint). Above temperature 0 the drafts are accepted by rejection sampling, and `--seed` makes a run
+    repeatable.
+  - `--mtp-index-share on|off`: whether drafts after the first reuse the first draft's indexer selection. The default
+    is the checkpoint's `index_share_for_mtp_iteration`, and on when the checkpoint does not set it, as vLLM serves the
+    model.
+  - Speculation needs the PLE table resident in GPU memory (`--ple resident`, the default with `--mtp`). With
+    `--ple disk` it is turned off with a message, and decode runs one token a step. Resident, the load copies about
+    105 GB and left 17.7 GiB of MemAvailable on spark-5 (probes `runs/2026-12-27-SHA-775-ple-resident-fit`), so
+    nothing else large fits beside it.
+  - The prompt goes in as chunks, then the MTP layer runs over it in groups of 8 positions; `--token-by-token` runs
+    both one position at a time. `--check`, `--bench-ctx` and `--bench-prefill` are refused with `--mtp`.
+  - It prints the time to first token and the MTP prefill's part of it, decode tok/s over the tokens after the first,
+    rounds and replays, mean tokens emitted per round, the acceptance rate at each draft position, and the output ids.
+    `--json` writes the same fields: `ttft_ms`, `mtp_prefill_ms`, `decode_tokens`, `decode_secs`, `decode_tok_s`,
+    `rounds`, `replays`, `mean_emitted_per_round`, `acceptance` and `output`, beside `drafts`, `index_share`,
+    `temperature`, `seed`, `prompt_tokens` and the host environment (`env`).
+  - Its speed and acceptance on the full checkpoint are not measured yet.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`, SHA-747),
   q/k/v projection bias (Qwen2, `attention_bias: true`).
 - Ignored today: sliding-window attention (Mistral v0.1) and DeepSeek-style dense-first layers.

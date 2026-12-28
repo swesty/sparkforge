@@ -347,6 +347,10 @@ experts are read a quarter as often as with 4K chunks.
 - **Decode against vLLM:** `SHA-774-flash-next-runtime/` in `sparkforge-probes` holds the shared prompt builder, the vLLM harness
   (`vllm-baseline/vllm_baseline.py`), the MTP-off launcher and the context sweep (`context-sweep/run-sweep.sh`).
 - **Budget:** `SHA-916-decode-byte-budget/byte_budget.py` joins `sparkforge plan` output with a node-level trace.
+- **Speculative decode (SHA-775):** `generate <checkpoint> --tokens <ids> --steps 256 --mtp 4 --json spec.json`, and the
+  same with `--mtp-index-share off`. The report holds tok/s, rounds, mean tokens emitted per round and the acceptance
+  at each draft position; README's Flash Next notes list every field. The resident PLE table it needs takes about
+  105 GB, so it runs with the vLLM lane stopped.
 
 **Things that make rows incomparable.** Session bandwidth varies by a few percent (the Llama `lm_head` read 235–251 GB/s on
 different days). The MoE layer bench moved to DRAM-rotated weight sets in PR #45 and the QSA select bench to L2-evicted keys
