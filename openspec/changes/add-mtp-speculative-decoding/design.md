@@ -213,8 +213,10 @@ Task 6.3 measures it. If it exceeds 10% of the prompt's prefill time, a W4A16 gr
 ### D8. One captured graph per (k, index sharing); a result ring read per batch
 
 At load, `generate --mtp k` captures the round graph once. The host replays it in batches of R rounds (R = 8 to
-start), then reads the result ring once: R slots of up to k + 1 tokens and a count, plus the finished flag. Every
-round kernel returns early once the flag is set, so trailing rounds in a batch cost little. The first round starts
+start), then reads the result ring once: R slots of up to k + 1 tokens and a count, plus the finished flag. The accept
+kernels do nothing once the flag is set, so rounds after the run finishes emit nothing; the other round kernels still
+run, so a stop token early in a batch costs up to R − 1 wasted rounds (a known limit: the batch is sized to the
+remaining budget, `min(R, ceil(remaining / (k + 1)))`, so a run that ends on its budget wastes none). The first round starts
 from the state the prefill leaves (D1). Timing reports tokens per second over the whole run and the acceptance
 counters the accept kernel keeps on the device.
 
