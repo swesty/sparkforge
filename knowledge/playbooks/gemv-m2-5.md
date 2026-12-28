@@ -340,7 +340,7 @@ three runs with the GPU to themselves (measured: probes:SHA-1313-mxfp8-tc-gemv/R
 | linear | M = 1 | M = 5 | M = 8 |
 |---|---|---|---|
 | `gdn_out_proj` (`qsa_o_proj` has the same shape) | 67.4 → 67.1 | 73.1 → 67.5 | 101.2 → 67.6 |
-| `gdn_in_proj` | 175.2 → 173.6 | 177.0 → 180.9 | 218.8 → 175.4 |
+| `gdn_in_proj` (not equal work: only the CUDA-core side runs the conv1d) | 175.2 → 173.6 | 177.0 → 180.9 | 218.8 → 175.4 |
 | `qsa_in_proj` | 149.2 → 148.3 | 150.9 → 148.5 | 170.1 → 151.7 |
 | `shared_gate_up` | 16.4 → 16.2 | 20.7 → 16.0 | 29.9 → 16.1 |
 | `shared_down` | 9.3 → 9.1 | 13.1 → 9.1 | 18.5 → 9.1 |
@@ -349,6 +349,8 @@ three runs with the GPU to themselves (measured: probes:SHA-1313-mxfp8-tc-gemv/R
   scales (2^-107 to 2^7), and the error against f64 is no larger than the CUDA-core kernel's (measured).
 - **Not built: at MTP's M = 5 it saves too little.** 0.16 ms per verify step over the four projections, or 0.27 ms for
   the K = 6,144 pair alone, against 3.4 ms at M = 8 (unverified arithmetic: isolated times × 36, 48 and 12 launches).
+  The 0.16 and 3.4 ms include `gdn_in_proj`, whose tensor-core side leaves out the conv1d, so they are too high by that
+  unmeasured cost.
   The decode step launches neither shared-expert GEMV (the fused MoE kernels compute them), so their gains do not
   count. Adopting it would change the M = 1 bits and the spec's f32 sum over K. Take it up again for an M = 8 verify.
 - **Shape that won: many warps, short streams, no split-K** (measured). 20 warps × 128 columns, every load in flight at
@@ -409,7 +411,9 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   both. Decision experiment: in the same session, time the M = k + 1 kernel launched at M = 1 against today's M = 1
   kernel, and check that its row outputs are bitwise equal at M = 1 and M = 5 for the same input row. A loss of more
   than 2% at M = 1 makes the choice a trade between plain decode and MTP. **Answered for MXFP8 in isolation,
-  2026-12-27: yes** (SHA-1313, "Tried"). Still open in the graph, and for BF16 and NVFP4.
+  2026-12-27: yes for the linears whose two kernels do equal work**, `gdn_out_proj`, `qsa_in_proj` and the two
+  shared-expert ones (SHA-1313, "Tried"). Still open for `gdn_in_proj` with its conv1d (without it, the tensor-core
+  kernel is 5.1 µs under the 2% limit), in the graph, and for BF16 and NVFP4.
 - **Loader-warp `mma.sync` or CUDA-core dequant for the NVFP4 expert shapes?** Decision experiment (SHA-756 comment):
   benchmark the 2,560 × 640 and 640 × 2,560 expert GEMVs both ways with `verify --bench`, L2 rotated. If the CUDA-core
   version already reaches about 225 GB/s, the loader-warp design matters mainly for small GEMVs and the verify shapes.
