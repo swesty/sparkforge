@@ -766,7 +766,8 @@ impl Bench<'_> {
                     for l in &mut alone { l.smem = k.dyn_smem; }
                     // SAFETY: as `run`; the other module's kernel takes the same arguments.
                     let us = time_us_rotated(&self.s, ev, iters, |i| unsafe { launch(&self.s, f, &alone[i as usize % alone.len()]) })?;
-                    out.push(row(entry.into(), format!("{rows} rows, staged {}", if k.dyn_smem > of[0].smem { "whole" } else { "in tiles" }), us, bytes));
+                    let whole = self.plan.gemvs.iter().any(|g| dgen::gemv_entry(&g.linear, g.rows) == entry && Staging::Whole.smem_bytes(g) == k.dyn_smem);
+                    out.push(row(entry.into(), format!("{rows} rows, staged {}", if whole { "whole" } else { "in tiles" }), us, bytes));
                 }
             }
             ensure!(pass.iter().all(|l| g.pdl.contains(&l.entry) || tg.pdl.contains(&l.entry)), "a kernel of the draft pass does not wait for the one before it");
@@ -791,11 +792,13 @@ impl Bench<'_> {
     }
 }
 
-/// The multi-row GEMVs with their activations staged the way the plan did not choose, where that fits.
+/// The multi-row GEMVs with their activations staged the way the plan did not choose, where that fits: in tiles where the
+/// plan stages whole rows, and otherwise whole rows, or tiles where whole rows pass the limit.
 fn other_staging(plan: &DrafterPlan) -> Generated {
     let mut p = plan.clone();
     for g in &mut p.gemvs {
-        g.staging = if g.staging == Staging::Chunked { Staging::Whole } else { Staging::Chunked };
+        let whole_fits = Staging::Whole.smem_bytes(g) <= crate::target::GB10.smem_per_block_optin;
+        g.staging = if g.staging != Staging::Whole && whole_fits { Staging::Whole } else { Staging::Chunked };
         g.smem_bytes = g.staging.smem_bytes(g);
     }
     p.gemvs.retain(|g| g.rows > 1 && g.smem_bytes <= crate::target::GB10.smem_per_block_optin

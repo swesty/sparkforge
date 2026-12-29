@@ -17,21 +17,32 @@ pub const ATTN_REGS: u32 = 168;
 pub const TOPK_THREADS: u32 = 256;
 pub const TOPK_PER_THREAD: u32 = 16;
 
-/// Fewest blocks per SM a GEMV with two weight rows a warp must still give for [`two_row_warps`] to use it.
+/// Fewest blocks per SM a GEMV with two weight rows a warp must still give for [`block_shape`] to use it.
 const TWO_ROW_BLOCKS_PER_SM: u32 = 2;
 
-/// `g` with two weight rows a warp and its activations read through L1 and L2, if its plan has one row
-/// a warp and enough rows. `plan_gemv` asks for 4 blocks per SM, which a matrix of `hidden` = 2,560
-/// rows only meets at one row a warp; each lane then has half the weight bytes in flight, and the grid
-/// ends in a part-empty wave. At 5 rows on spark-5, two rows a warp take `down` from 195 to 165 us,
-/// `o_proj` from 104 to 85 and `fc` from 329 to 284 (sparkforge-probes
-/// `runs/2026-12-29-SHA-884-gemv-shapes`). `conv_deltas` (640 rows) would leave SMs idle and keeps its plan.
-fn two_row_warps(g: GemvPlan, t: &Target) -> GemvPlan {
+/// Multi-row GEMVs that keep `plan_gemv`'s grid but read their activations through L1 and L2, chosen by
+/// timing: direct reads are 4 to 11% faster on `ctx_kv` and 8 to 22% on `conv_deltas` at every block size,
+/// and not reliably faster on `qkv` or `gate_up` (spark-5, sparkforge-probes
+/// `runs/2026-12-29-SHA-884-gemv-shapes-2`).
+const DIRECT_READS: [&str; 2] = ["ctx_kv", "conv_deltas"];
+
+/// `g` in the block shape that measured fastest on GB10. A plan with one row a warp and enough rows gets
+/// two, and reads its activations through L1 and L2. `plan_gemv` asks for 4 blocks per SM, which a matrix
+/// of `hidden` = 2,560 rows only meets at one row a warp; each lane then has half the weight bytes in
+/// flight, and the grid ends in a part-empty wave. At 5 rows on spark-5, two rows a warp take `down` from
+/// 195 to 165 us, `o_proj` from 104 to 85 and `fc` from 329 to 284 (sparkforge-probes
+/// `runs/2026-12-29-SHA-884-gemv-shapes`). `conv_deltas` (640 rows) would leave SMs idle and keeps its grid.
+fn block_shape(g: GemvPlan, t: &Target) -> GemvPlan {
     let grid = g.n.div_ceil(2 * g.warps_per_block);
-    if g.rows == 1 || g.rows_per_warp != 1 || !g.n.is_multiple_of(2) || grid < TWO_ROW_BLOCKS_PER_SM * t.sm_count {
-        return g;
+    if g.rows == 1 {
+        g
+    } else if g.rows_per_warp == 1 && g.n.is_multiple_of(2) && grid >= TWO_ROW_BLOCKS_PER_SM * t.sm_count {
+        GemvPlan { rows_per_warp: 2, grid, staging: Staging::Direct, smem_bytes: 0, ..g }
+    } else if DIRECT_READS.contains(&g.linear.as_str()) {
+        GemvPlan { staging: Staging::Direct, smem_bytes: 0, ..g }
+    } else {
+        g
     }
-    GemvPlan { rows_per_warp: 2, grid, staging: Staging::Direct, smem_bytes: 0, ..g }
 }
 
 /// The block attention: one CUDA block per (KV head, split of the window) serves every query row
@@ -172,7 +183,7 @@ impl DrafterPlan {
                 let g = if rows == 1 { one.clone() } else {
                     plan_gemv_width(&one, rows, t, &mut notes).with_context(|| format!("no {rows}-row GEMV for the drafter's {}", l.name))?
                 };
-                let g = two_row_warps(g, t);
+                let g = block_shape(g, t);
                 ensure!(g.smem_bytes <= t.smem_per_block_optin, "the drafter's {} at {rows} rows needs {} B of shared memory a block, over the {} B of {}", l.name, g.smem_bytes, t.smem_per_block_optin, t.name);
                 gemvs.push(g);
             }

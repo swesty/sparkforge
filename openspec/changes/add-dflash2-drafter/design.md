@@ -56,7 +56,10 @@ have 2,560 output rows. `plan_gemv` asks for 4 blocks per SM, which they reach o
 reading the input directly (`Staging::Direct`) frees shared memory; `fc`'s rows are 25,600 B, and four of them staged whole
 would pass the 101,376 B a block may use. At 5 rows `fc` falls from 329 to 284 us, `o_proj` from 105 to 85 and `down` from
 195 to 165 (sparkforge-probes `runs/2026-12-29-SHA-884-gemv-shapes`). The sums keep their order, so the output bits do not
-change. The rule lives in the drafter's plan (`two_row_warps`), so the target's kernels stay as they are. Splitting `fc`
+change. `ctx_kv` and `conv_deltas`
+keep their grids but also read directly, which was 4 to 11% and 8 to 22% faster at every block size; `qkv` and `gate_up`
+did not gain reliably (`runs/2026-12-29-SHA-884-gemv-shapes-2`). The rule lives in the drafter's plan (`block_shape`), so
+the target's kernels stay as they are. Splitting `fc`
 into one GEMV per tap would add BF16 roundings the reference does not have.
 
 **D5. Prompt context goes through GEMMs.** The last 2,048 prompt positions go through `fc` and the packed K/V matrix as
@@ -72,7 +75,7 @@ registers, so it takes 33 KB and three fit per SM: 8 heads x 18 splits, all 144 
 built and timed against this one, and the faster ships: attention reads 8.4 MB a layer, 32 µs at 262.6 GB/s.
 
 **D6a. Drafts are scored with the target's 4-bit head.** The 12-bit `lm_head` is 955.5 of the pass's 1,960 MB. The 4-bit copy is
-357.6 MB and takes about 1.6 ms at 4 to 7 rows against 3.8. On 88 recorded drafts it keeps 73, from random target states, so a lower bound
+357.6 MB and takes about 1.5 to 1.6 ms at 4 to 7 rows against 3.8. On 88 recorded drafts it keeps 73, from random target states, so a lower bound
 (sparkforge-probes `SHA-781-draft-head`). It is the target's option, and the recorded-output check keeps the full head, because
 the recording did. The copy's kernels gain the PDL wait every kernel of the pass needs. Their activations lose `__restrict__` and
 `__ldg`, since ptxas may move such a load above the wait.

@@ -208,6 +208,12 @@ fn every_kernel_fits_a_block_at_every_row_count() {
     // `fc` staged whole would need 204,800 B at 8 rows, so it reads its input through L1 and L2.
     let fc = p.gemv("fc", 8).unwrap();
     assert_eq!((fc.staging, fc.smem_bytes, fc.rows_per_warp, fc.grid), (Staging::Direct, 0, 2, 160));
+    // Timed on GB10: these two keep their grid and read directly, the wider two stage their rows.
+    for m in 2..=8 {
+        let of = |l: &str| p.gemv(l, m).unwrap();
+        for l in ["ctx_kv", "conv_deltas"] { assert_eq!((of(l).staging, of(l).smem_bytes), (Staging::Direct, 0), "{l} at {m} rows"); }
+        for l in ["qkv", "gate_up"] { assert_ne!(of(l).staging, Staging::Direct, "{l} at {m} rows"); }
+    }
     for g in &p.context_gemms {
         assert!(g.smem_bytes <= limit && g.m == 2048 && g.k.is_multiple_of(g.bk) && g.n.is_multiple_of(g.bn), "{g:?}");
     }
