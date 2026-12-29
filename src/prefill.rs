@@ -2,11 +2,11 @@
 //! make itself: buffer lengths for the run-time prompt length, the operand alignment its 16-byte
 //! `cp.async` copies need, and a grid sized from that prompt length rather than the manifest's
 //! (which is for the planned M).
-use crate::codegen::{Generated, KernelEntry};
+use crate::codegen::{Generated, KernelEntry, Mx8Epilogue};
 use crate::plan::{GemmTile, Plan};
 use crate::runtime::Engine;
 use anyhow::{ensure, Context, Result};
-use cudarc::driver::{CudaContext, CudaFunction, CudaStream, CudaView, CudaViewMut, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaContext, CudaFunction, CudaStream, CudaView, CudaViewMut, DevicePtr, LaunchConfig, PushKernelArg, SyncOnDrop};
 use std::sync::Arc;
 
 /// Grid of a prefill GEMM for `m` prompt rows: one block per BM x BN tile.
@@ -169,9 +169,10 @@ fn tensor_map(p: u64, rows: usize, k: usize, box_rows: u32, box_k: u32) -> Resul
     Ok(TensorMap(map))
 }
 
-/// The MXFP8 prefill GEMM of one linear and the quantizer of its activations, found by name in an
-/// engine and manifest checked to be the plan's own.
+/// The MXFP8 prefill GEMM of one linear, in one epilogue's form, and the quantizer of its activations,
+/// found by name in an engine and manifest checked to be the plan's own.
 pub struct Mx8Gemm<'a> {
+    epilogue: Mx8Epilogue,
     tile: &'a crate::plan::Mx8GemmPlan,
     entry: &'a KernelEntry,
     func: &'a CudaFunction,
@@ -187,13 +188,18 @@ pub struct Mx8View<'a> {
 
 impl<'a> Mx8Gemm<'a> {
     pub fn new(p: &'a Plan, g: &'a Generated, e: &'a Engine, linear: &str) -> Result<Self> {
+        Self::with_epilogue(p, g, e, linear, Mx8Epilogue::Plain)
+    }
+
+    /// The form of `linear`'s GEMM with `epilogue`. Each launch function takes one form only.
+    pub fn with_epilogue(p: &'a Plan, g: &'a Generated, e: &'a Engine, linear: &str, epilogue: Mx8Epilogue) -> Result<Self> {
         check_origin(p, g, e)?;
-        let name = format!("gemm_{linear}");
+        let name = epilogue.entry(linear);
         let tile = p.mx8_gemm.iter().find(|t| t.linear == linear).with_context(|| format!("the plan has no MXFP8 {name}"))?;
         let entry = g.kernels.iter().find(|k| k.entry == name && k.status == "generated").with_context(|| format!("{name} was not generated"))?;
         let func = e.func(&name).with_context(|| format!("{name} is not loaded"))?;
         let quant = e.func("quant_mx8_rows").context("quant_mx8_rows is not loaded")?;
-        Ok(Self { tile, entry, func, quant, ctx: e.ctx() })
+        Ok(Self { epilogue, tile, entry, func, quant, ctx: e.ctx() })
     }
     pub fn tile(&self) -> &crate::plan::Mx8GemmPlan {
         self.tile
@@ -237,22 +243,64 @@ pub fn mx8_gemm(s: &Arc<CudaStream>, gm: &Mx8Gemm, a: &Mx8View, w: &Mx8View, c: 
     mx8_gemm_grid(s, gm, a, w, c, m, [grid, 1, 1])
 }
 
-/// `mx8_gemm` with a caller's grid, for `verify`: blocks past the last tile must exit.
-pub(crate) fn mx8_gemm_grid(s: &Arc<CudaStream>, gm: &Mx8Gemm, a: &Mx8View, w: &Mx8View, c: &mut CudaViewMut<u16>, m: usize, grid: [u32; 3]) -> Result<()> {
+/// An MXFP8 GEMM launch's descriptors and configuration, once its two inputs are checked.
+struct Mx8Launch<'a> {
+    a: TensorMap,
+    w: TensorMap,
+    cfg: LaunchConfig,
+    /// The kernel reads the values through descriptors, which hold addresses: with cudarc's event
+    /// tracking on, these guards make the launch wait for the values' writers and record its reads.
+    _reads: [SyncOnDrop<'a>; 2],
+}
+
+fn mx8_inputs<'a>(s: &'a CudaStream, gm: &Mx8Gemm, epilogue: Mx8Epilogue, a: &'a Mx8View, w: &'a Mx8View, m: usize, grid: [u32; 3]) -> Result<Mx8Launch<'a>> {
+    ensure!(gm.epilogue == epilogue, "{} is the {:?} form of its GEMM, not the {epilogue:?} one", gm.entry.entry, gm.epilogue);
     gm.check_rows(s, m)?;
     let t = gm.tile;
     let (n, k, kb) = (t.n as usize, t.k as usize, t.k as usize / crate::mx8::BLOCK);
-    // The kernel reads the values through descriptors, which hold addresses: with cudarc's event
-    // tracking on, these guards make the launch wait for the values' writers and record its reads.
-    let ((pa, _ra), (pw, _rw)) = (a.values.device_ptr(s), w.values.device_ptr(s));
+    let ((pa, ra), (pw, rw)) = (a.values.device_ptr(s), w.values.device_ptr(s));
     check_operand(s, "A", pa, a.values.len(), m * k, false, 16)?;
     check_operand(s, "W", pw, w.values.len(), n * k, true, 16)?;
     check_operand(s, "A's scales", a.scales.device_ptr(s).0, a.scales.len(), m * kb, false, t.scale_bytes as u64)?;
     check_operand(s, "W's scales", w.scales.device_ptr(s).0, w.scales.len(), n * kb, true, t.scale_bytes as u64)?;
-    check_operand(s, "C", c.device_ptr(s).0, c.len(), m * n, false, 16)?;
-    let (ma, mw) = (tensor_map(pa, m, k, t.bm, t.bk)?, tensor_map(pw, n, k, t.bn, t.bk)?);
-    let cfg = LaunchConfig { grid_dim: grid.into(), block_dim: (gm.entry.block, 1, 1), shared_mem_bytes: gm.entry.dyn_smem };
+    Ok(Mx8Launch {
+        a: tensor_map(pa, m, k, t.bm, t.bk)?, w: tensor_map(pw, n, k, epilogue.w_box(t.bn), t.bk)?,
+        cfg: LaunchConfig { grid_dim: grid.into(), block_dim: (gm.entry.block, 1, 1), shared_mem_bytes: gm.entry.dyn_smem },
+        _reads: [ra, rw],
+    })
+}
+
+/// The folded gate·up GEMM: SiLU(gate) x up of the `m` rows of the quantized `a`, rounded to BF16 and then
+/// to MXFP8 as `mx8_quantize` does: `[m][N/2]` values and `[m][N/64]` scales. `w` holds the gate rows,
+/// then the up rows. Fails before launching as [`mx8_gemm`] does.
+#[allow(clippy::too_many_arguments)]
+pub fn mx8_gemm_act(s: &Arc<CudaStream>, gm: &Mx8Gemm, a: &Mx8View, w: &Mx8View, values: &mut CudaViewMut<u8>, scales: &mut CudaViewMut<u8>, m: usize) -> Result<()> {
+    let l = mx8_inputs(s, gm, Mx8Epilogue::Activation, a, w, m, [gm.check_rows(s, m)?, 1, 1])?;
+    let inter = gm.tile.n as usize / 2;
+    check_operand(s, "the activation's values", values.device_ptr(s).0, values.len(), m * inter, false, 8)?;
+    check_operand(s, "the activation's scales", scales.device_ptr(s).0, scales.len(), m * inter / crate::mx8::BLOCK, false, 1)?;
     let m32 = m as i32;
-    unsafe { s.launch_builder(gm.func).arg(&ma).arg(&mw).arg(&a.scales).arg(&w.scales).arg(c).arg(&m32).launch(cfg)? };
+    unsafe { s.launch_builder(gm.func).arg(&l.a).arg(&l.w).arg(&a.scales).arg(&w.scales).arg(values).arg(scales).arg(&m32).launch(l.cfg)? };
+    Ok(())
+}
+
+/// The gated GEMM: [`mx8_gemm`]'s `c`, rounded to BF16, each row then multiplied by its one of the `m`
+/// f32 `gates` and rounded again. Fails before launching as [`mx8_gemm`] does.
+#[allow(clippy::too_many_arguments)]
+pub fn mx8_gemm_gated(s: &Arc<CudaStream>, gm: &Mx8Gemm, a: &Mx8View, w: &Mx8View, gates: &CudaView<f32>, c: &mut CudaViewMut<u16>, m: usize) -> Result<()> {
+    let l = mx8_inputs(s, gm, Mx8Epilogue::Gated, a, w, m, [gm.check_rows(s, m)?, 1, 1])?;
+    check_operand(s, "the gates", gates.device_ptr(s).0, gates.len(), m, false, 4)?;
+    check_operand(s, "C", c.device_ptr(s).0, c.len(), m * gm.tile.n as usize, false, 16)?;
+    let m32 = m as i32;
+    unsafe { s.launch_builder(gm.func).arg(&l.a).arg(&l.w).arg(&a.scales).arg(&w.scales).arg(gates).arg(c).arg(&m32).launch(l.cfg)? };
+    Ok(())
+}
+
+/// `mx8_gemm` with a caller's grid, for `verify`: blocks past the last tile must exit.
+pub(crate) fn mx8_gemm_grid(s: &Arc<CudaStream>, gm: &Mx8Gemm, a: &Mx8View, w: &Mx8View, c: &mut CudaViewMut<u16>, m: usize, grid: [u32; 3]) -> Result<()> {
+    let l = mx8_inputs(s, gm, Mx8Epilogue::Plain, a, w, m, grid)?;
+    check_operand(s, "C", c.device_ptr(s).0, c.len(), m * gm.tile.n as usize, false, 16)?;
+    let m32 = m as i32;
+    unsafe { s.launch_builder(gm.func).arg(&l.a).arg(&l.w).arg(&a.scales).arg(&w.scales).arg(c).arg(&m32).launch(l.cfg)? };
     Ok(())
 }

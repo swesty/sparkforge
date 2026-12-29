@@ -2170,6 +2170,8 @@ pub fn gemm_source(t: &crate::plan::GemmTile, out: GemmOut) -> String {
 /// Arguments of an MXFP8 prefill GEMM and of its activation quantizer, in order. `mapA` and `mapW`
 /// are the TMA descriptors `prefill::mx8_gemm` encodes.
 pub const GEMM_MX8_ARGS: &[&str] = &["mapA", "mapW", "SA", "SW", "C", "M"];
+pub const GEMM_MX8_ACT_ARGS: &[&str] = &["mapA", "mapW", "SA", "SW", "q", "s", "M"];
+pub const GEMM_MX8_GATED_ARGS: &[&str] = &["mapA", "mapW", "SA", "SW", "gates", "C", "M"];
 pub const QUANT_MX8_ARGS: &[&str] = &["x", "q", "s", "M", "K"];
 
 const GEMM_MX8_HELPERS: &str = r#"
@@ -2186,19 +2188,10 @@ __device__ __forceinline__ void mx8_mma(float* d, const unsigned* a, const unsig
                : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sa), "r"(sb), "n"(B));
 }
-__device__ __forceinline__ void mx8_tma_box(unsigned dst, const mx8_tensor_map* d, int k, int row, unsigned bar) {
-  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
-               :: "r"(dst), "l"(d), "r"(k), "r"(row), "r"(bar) : "memory");
-}
-// BF16 [M][K] -> E4M3 [M][K] and UE8M0 [M][K/32], K a multiple of 32: each block of 32 is divided by
-// the smallest power of two that brings it within +-448 (1 for an all-zero block) and rounded to
-// E4M3, as vLLM quantizes dynamic MXFP8 activations. Subnormal inputs count as 0. One thread per 8
-// values, 4 lanes a block; blocks of a larger grid's tail exit.
-extern "C" __global__ void __launch_bounds__(256)
-quant_mx8_rows(const uint4* __restrict__ x, uint2* __restrict__ q, unsigned char* __restrict__ s, int M, int K) {
-  const size_t v = (size_t)blockIdx.x * 256 + threadIdx.x;
-  if (M <= 0 || v >= (size_t)M * (K / 8)) return;
-  float f[8]; unpack8(x[v], f);
+// Rounds 8 of a block's 32 values to E4M3 and returns the block's UE8M0 scale: the smallest power of two
+// that brings its largest magnitude within +-448 (1 for an all-zero block). The block's four lanes are
+// the calling one's group of 4, and every lane of the warp must call it.
+__device__ __forceinline__ int mx8_quant8(const float* f, uint2& q) {
   float a = 0.f;
 #pragma unroll
   for (int i = 0; i < 8; ++i) a = fmaxf(a, fabsf(f[i]));
@@ -2215,7 +2208,24 @@ quant_mx8_rows(const uint4* __restrict__ x, uint2* __restrict__ q, unsigned char
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(o) : "f"(f[2 * i + 1] * inv), "f"(f[2 * i] * inv));
     h[i] = o;
   }
-  q[v] = make_uint2(h[0] | h[1] << 16, h[2] | h[3] << 16);
+  q = make_uint2(h[0] | h[1] << 16, h[2] | h[3] << 16);
+  return e;
+}
+__device__ __forceinline__ void mx8_tma_box(unsigned dst, const mx8_tensor_map* d, int k, int row, unsigned bar) {
+  asm volatile("cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+               :: "r"(dst), "l"(d), "r"(k), "r"(row), "r"(bar) : "memory");
+}
+// BF16 [M][K] -> E4M3 [M][K] and UE8M0 [M][K/32], K a multiple of 32: each block of 32 is divided by
+// the smallest power of two that brings it within +-448 (1 for an all-zero block) and rounded to
+// E4M3, as vLLM quantizes dynamic MXFP8 activations. Subnormal inputs count as 0. One thread per 8
+// values, 4 lanes a block; blocks of a larger grid's tail exit.
+extern "C" __global__ void __launch_bounds__(256)
+quant_mx8_rows(const uint4* __restrict__ x, uint2* __restrict__ q, unsigned char* __restrict__ s, int M, int K) {
+  const size_t v = (size_t)blockIdx.x * 256 + threadIdx.x;
+  if (M <= 0 || v >= (size_t)M * (K / 8)) return;
+  float f[8]; unpack8(x[v], f);
+  uint2 o; const int e = mx8_quant8(f, o);
+  q[v] = o;
   if ((v & 3) == 0) s[v >> 2] = (unsigned char)e;
 }
 "#;
@@ -2232,7 +2242,7 @@ constexpr int WM = 64, WN = 32, WARPS_N = BN / WN, THREADS = (BM / WM) * WARPS_N
 constexpr int NT_N = (N + BN - 1) / BN, KT = K / BK, ROWS = BM + BN;
 constexpr int STEPS_PER_WORD = 128 / BK, WORDS = SCALE_BYTES / 4, STEPS_PER_COPY = WORDS * STEPS_PER_WORD;
 constexpr int STAGE = ROWS * BK, SCALES = STAGES * STAGE, BARS = SCALES + 2 * ROWS * SCALE_BYTES;
-static_assert(STAGE % 512 == 0 && WN * BK % 512 == 0, "at() needs each warp's rows a multiple of 512 bytes past the base");
+@CONSTS@static_assert(STAGE % 512 == 0 && WN * BK % 512 == 0, "at() needs each warp's rows a multiple of 512 bytes past the base");
 static_assert((SCALE_BYTES == 4 || SCALE_BYTES == 16) && K % (SCALE_BYTES * 32) == 0, "a row's scales are whole copies");
 static_assert(BK == 64 && N % 8 == 0 && BM % WM == 0 && BN % WN == 0 && STAGES >= 2, "mxfp8 gemm shape");
 static_assert(BARS + STAGES * 8 == @SMEM@, "shared memory differs from the plan");
@@ -2240,7 +2250,7 @@ static_assert(BM * BN * 2 <= BARS, "the epilogue's tile overlaps nothing that is
 }
 extern "C" __global__ void __launch_bounds__(@NS@::THREADS, @CTAS@)
 @ENTRY@(const __grid_constant__ mx8_tensor_map mapA, const __grid_constant__ mx8_tensor_map mapW,
-        const unsigned char* __restrict__ SA, const unsigned char* __restrict__ SW, bf16* __restrict__ C, int M) {
+        const unsigned char* __restrict__ SA, const unsigned char* __restrict__ SW, @OUT@, int M) {
   using namespace @NS@;
   extern __shared__ __align__(128) unsigned char mx8_smem[];
   const int nt_m = (M + BM - 1) / BM;
@@ -2248,7 +2258,7 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS, @CTAS@)
   // Tile order: groups of GROUP_N N tiles, N fastest inside a group, so the group's W stays in L2.
   const int per_group = GROUP_N * nt_m, group = blockIdx.x / per_group, first_n = group * GROUP_N;
   const int gsize = min(NT_N - first_n, GROUP_N), in_group = blockIdx.x - group * per_group;
-  const int n0 = (first_n + in_group % gsize) * BN, m0 = in_group / gsize * BM;
+  const int n0 = (first_n + in_group % gsize) * @N_STEP@, m0 = in_group / gsize * BM;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp / WARPS_N, wn = warp % WARPS_N;
   const unsigned base = (unsigned)__cvta_generic_to_shared(mx8_smem), bars = base + BARS;
   auto load_values = [&](int kt) {
@@ -2256,11 +2266,11 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS, @CTAS@)
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(b), "r"(STAGE) : "memory");
     mx8_tma_box(d, &mapA, kt * BK, m0, b);
     mx8_tma_box(d + BM * BK, &mapW, kt * BK, n0, b);
-  };
+@UP_BOX@  };
   auto load_scales = [&](int copy) {
     for (int r = tid; r < ROWS; r += THREADS) {
       const bool a = r < BM;
-      const int g = a ? m0 + r : n0 + r - BM, lim = a ? M : N;
+      const int g = a ? m0 + r : @W_ROW@, lim = a ? M : N;
       const unsigned char* src = (a ? SA : SW) + (size_t)min(g, lim - 1) * (K / 32) + copy * SCALE_BYTES;
       asm volatile("cp.async.ca.shared.global [%0], [%1], %3, %2;" :: "r"(base + SCALES + ((copy & 1) * ROWS + r) * SCALE_BYTES), "l"(src), "r"(g < lim ? SCALE_BYTES : 0), "n"(SCALE_BYTES));
     }
@@ -2348,16 +2358,93 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS, @CTAS@)
         t[((wm * WM + i * 16 + h * 8 + (lane >> 2)) * BN + wn * WN + j * 8 + (lane & 3) * 2) / 2] = __floats2bfloat162_rn(acc[i][j][2 * h], acc[i][j][2 * h + 1]);
   __syncthreads();
   const uint4* tile = reinterpret_cast<const uint4*>(mx8_smem);
-  for (int v = tid; v < BM * BN / 8; v += THREADS) {
+@EPILOGUE@}
+"#;
+
+const MX8_EPILOGUE_PLAIN: &str = "  for (int v = tid; v < BM * BN / 8; v += THREADS) {
     const int r = m0 + v / (BN / 8), c = n0 + v % (BN / 8) * 8;
     if (r < M && c < N) *reinterpret_cast<uint4*>(C + (size_t)r * N + c) = tile[v];
   }
-}
-"#;
+";
+/// The tile's left half is gate columns [n0, n0 + HN) and its right half the same up columns. 8 values a
+/// thread, 4 lanes a block of 32, rounded to BF16 where `silu_mul` rounds and to MXFP8 as `quant_mx8_rows` does.
+const MX8_EPILOGUE_ACTIVATION: &str = "  for (int v = tid; v < BM * HN / 8; v += THREADS) {
+    const int i = v / (HN / 8), j = v % (HN / 8), r = m0 + i;
+    float g[8], u[8], f[8];
+    unpack8(tile[i * (BN / 8) + j], g); unpack8(tile[i * (BN / 8) + HN / 8 + j], u);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) f[e] = __bfloat162float(__float2bfloat16(g[e] / (1.f + __expf(-g[e])) * u[e]));
+    uint2 o; const int e = mx8_quant8(f, o);
+    if (r >= M) continue;
+    const size_t at = ((size_t)r * INTER + n0) / 8 + j;
+    q[at] = o;
+    if ((j & 3) == 0) s[at >> 2] = (unsigned char)e;
+  }
+";
+/// Each row of the BF16 tile times its token's gate, rounded as `moe_prefill_shared_combine` rounds it.
+const MX8_EPILOGUE_GATED: &str = "  for (int v = tid; v < BM * BN / 8; v += THREADS) {
+    const int r = m0 + v / (BN / 8), c = n0 + v % (BN / 8) * 8;
+    if (r >= M || c >= N) continue;
+    const float sg = gates[r];
+    float f[8]; unpack8(tile[v], f);
+    uint4 b; bf16* o = reinterpret_cast<bf16*>(&b);
+#pragma unroll
+    for (int e = 0; e < 8; ++e) o[e] = __float2bfloat16(sg * f[e]);
+    *reinterpret_cast<uint4*>(C + (size_t)r * N + c) = b;
+  }
+";
 
-fn mx8_gemm_source(t: &crate::plan::Mx8GemmPlan) -> String {
-    let entry = format!("gemm_{}", t.linear);
-    fill(GEMM_MX8, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("N", t.n.to_string()), ("K", t.k.to_string()),
+/// What an MXFP8 prefill GEMM does with its BF16 tile. The tile, its loads and the K loop are the same
+/// text in every form (OpenSpec change `fold-shared-expert-steps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mx8Epilogue {
+    /// Stores it: C = A . W^T in BF16.
+    Plain,
+    /// A gate·up GEMM (W holds the gate rows, then as many up rows): stores SiLU(gate) x up in MXFP8.
+    Activation,
+    /// Stores it times one f32 gate per row, in BF16.
+    Gated,
+}
+
+impl Mx8Epilogue {
+    /// The kernel's name for `linear`.
+    pub fn entry(self, linear: &str) -> String {
+        match self {
+            Mx8Epilogue::Plain => format!("gemm_{linear}"),
+            Mx8Epilogue::Activation => format!("gemm_{}_act", linear.strip_suffix("_gate_up").unwrap_or(linear)),
+            Mx8Epilogue::Gated => format!("gemm_{linear}_gated"),
+        }
+    }
+    pub fn args(self) -> &'static [&'static str] {
+        match self {
+            Mx8Epilogue::Plain => GEMM_MX8_ARGS,
+            Mx8Epilogue::Activation => GEMM_MX8_ACT_ARGS,
+            Mx8Epilogue::Gated => GEMM_MX8_GATED_ARGS,
+        }
+    }
+    /// Rows of W in one TMA box: an activation tile takes one box of gate rows and one of up rows.
+    pub fn w_box(self, bn: u32) -> u32 {
+        if self == Mx8Epilogue::Activation { bn / 2 } else { bn }
+    }
+}
+
+/// The `GEMM_MX8` template filled for `t` with the epilogue `ep`.
+pub fn mx8_gemm_source(t: &crate::plan::Mx8GemmPlan, ep: Mx8Epilogue) -> String {
+    let entry = ep.entry(&t.linear);
+    let bf16_out = "bf16* __restrict__ C";
+    let (consts, out, n_step, up_box, w_row, epilogue) = match ep {
+        Mx8Epilogue::Plain => ("", bf16_out, "BN", "", "n0 + r - BM", MX8_EPILOGUE_PLAIN),
+        Mx8Epilogue::Gated => ("", "const float* __restrict__ gates, bf16* __restrict__ C", "BN", "", "n0 + r - BM", MX8_EPILOGUE_GATED),
+        Mx8Epilogue::Activation => (
+            "// W is INTER gate rows, then INTER up rows; a tile is HN columns of each, from n0 and INTER + n0.\n\
+             constexpr int HN = BN / 2, INTER = N / 2;\n\
+             static_assert(N % 2 == 0 && INTER % HN == 0 && HN % 32 == 0, \"whole gate and up tiles of whole scale blocks\");\n",
+            "uint2* __restrict__ q, unsigned char* __restrict__ s", "HN",
+            "    mx8_tma_box(d + (BM + HN) * BK, &mapW, kt * BK, INTER + n0, b);\n",
+            "n0 + (r - BM) % HN + (r - BM) / HN * INTER", MX8_EPILOGUE_ACTIVATION),
+    };
+    fill(GEMM_MX8, &[("CONSTS", consts.into()), ("OUT", out.into()), ("N_STEP", n_step.into()), ("UP_BOX", up_box.into()), ("W_ROW", w_row.into()),
+        ("EPILOGUE", epilogue.into()), ("NS", format!("{entry}_ns")), ("ENTRY", entry.clone()), ("N", t.n.to_string()), ("K", t.k.to_string()),
         ("BM", t.bm.to_string()), ("BN", t.bn.to_string()), ("BK", t.bk.to_string()), ("STAGES", t.stages.to_string()),
         ("GROUP_N", t.group_n.to_string()), ("SMEM", t.smem_bytes.to_string()), ("CTAS", t.ctas_per_sm.to_string()), ("SCALE_BYTES", t.scale_bytes.to_string())])
 }
@@ -2372,7 +2459,7 @@ fn mx8_gemm_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) 
     *src += GEMM_MX8_HELPERS;
     kernels.push(e("quant_mx8_rows".into(), blocks, 256, 0, QUANT_MX8_ARGS));
     for t in &p.mx8_gemm {
-        *src += &mx8_gemm_source(t);
+        *src += &mx8_gemm_source(t, Mx8Epilogue::Plain);
         kernels.push(e(format!("gemm_{}", t.linear), t.grid(t.m), t.warps * p.target.warp_size, t.smem_bytes, GEMM_MX8_ARGS));
     }
 }
@@ -5897,24 +5984,29 @@ pub const MOE_PREFILL_TOPK_ARGS: &[&str] = &["logits", "ids", "weights", "tokens
 pub const MOE_ROUTE_COUNT_ARGS: &[&str] = &["ids", "counts", "tokens"];
 pub const MOE_ROUTE_SCAN_ARGS: &[&str] = &["counts", "tiles", "tile_count", "tokens"];
 pub const MOE_ROUTE_SCATTER_ARGS: &[&str] = &["ids", "weights", "counts", "row_token", "row_weight", "slot_row", "tokens"];
+pub const QUANT_MX8_GATE_ARGS: &[&str] = &["x", "g", "q", "s", "gates", "tokens"];
 pub const MOE_PREFILL_SHARED_COMBINE_ARGS: &[&str] = &["x", "g", "shared_out", "acc", "tokens"];
 
-/// The kernels generated for the MoE-layer prefill plan, in manifest order, which is the order a
-/// layer call launches them. `silu_mul` is generated here unless another path of the plan already
-/// generates it (at the same width).
-pub const MOE_LAYER_PREFILL_KERNELS: [&str; 7] = ["gemm_moe_router", "moe_prefill_topk", "moe_route_count", "moe_route_scan", "moe_route_scatter",
-    "silu_mul", "moe_prefill_shared_combine"];
-/// The plan's MXFP8 prefill kernels that a layer call runs for the shared expert.
-pub const MOE_LAYER_SHARED_KERNELS: [&str; 3] = ["quant_mx8_rows", "gemm_shared_gate_up", "gemm_shared_down"];
+/// The kernels generated for the MoE-layer prefill plan, in manifest order: those of
+/// [`MOE_LAYER_CALL_KERNELS`], then two of [`MOE_SHARED_STEP_KERNELS`]. `silu_mul` is generated here
+/// unless another path of the plan already generates it (at the same width).
+pub const MOE_LAYER_PREFILL_KERNELS: [&str; 10] = ["gemm_moe_router", "moe_prefill_topk", "moe_route_count", "moe_route_scan", "moe_route_scatter",
+    "quant_mx8_rows_gate", "gemm_shared_act", "gemm_shared_down_gated", "silu_mul", "moe_prefill_shared_combine"];
+/// The ones a layer call launches, in its order. The last three are the shared expert.
+pub const MOE_LAYER_CALL_KERNELS: [&str; 8] = ["gemm_moe_router", "moe_prefill_topk", "moe_route_count", "moe_route_scan", "moe_route_scatter",
+    "quant_mx8_rows_gate", "gemm_shared_act", "gemm_shared_down_gated"];
+/// The shared expert's separate steps, which no layer call launches: the checks run them as the
+/// folded kernels' bitwise reference ([`crate::moe_prefill::SharedSteps`]).
+pub const MOE_SHARED_STEP_KERNELS: [&str; 5] = ["quant_mx8_rows", "gemm_shared_gate_up", "silu_mul", "gemm_shared_down", "moe_prefill_shared_combine"];
 
 const MOE_LAYER_PREFILL: &str = r#"
 namespace moe_layer_prefill_ns {
 constexpr int E = @E@, TOPK = @TOPK@, H = @H@, BM = @BM@, BLOCK = @BLOCK@;
 constexpr bool RENORM = @RENORM@;
-constexpr int WARPS = 8, THREADS = WARPS * 32;    // top-k, count, combine: one warp per token
+constexpr int WARPS = 8, THREADS = WARPS * 32;    // top-k, count, x's quantizer, combine: one warp per token
 constexpr int ETHREADS = (E + 31) / 32 * 32;      // scan and scatter: one thread per expert
 constexpr int KPL = (E + 31) / 32;                // top-k keys per lane
-static_assert(E >= 2 && ETHREADS <= 1024 && TOPK >= 1 && TOPK <= 32 && TOPK <= E && H % 8 == 0, "moe layer prefill shape");
+static_assert(E >= 2 && ETHREADS <= 1024 && TOPK >= 1 && TOPK <= 32 && TOPK <= E && H % 32 == 0, "moe layer prefill shape");
 // The decode router's ranking key (moe_router_ns::rank_key): the logit's order (every NaN above
 // every number, -0 equal to +0) above the inverted id, so keys are unique, an exact tie goes to the
 // lower id, and every key is above 0.
@@ -6049,7 +6141,35 @@ moe_route_scatter(const int* __restrict__ ids, const float* __restrict__ weights
     ++r;
   }
 }
-// The shared expert's gated write, one warp per token: dot = x[t] . g (bf16, f32 sum in the decode
+// x to MXFP8 as quant_mx8_rows writes it, and each token's shared gate gates[t] = sigmoid(x[t] . g), one warp
+// per token, so x is read once for both. Each lane adds its products in moe_prefill_shared_combine's
+// order, which gives the gate that kernel's bits.
+extern "C" __global__ void __launch_bounds__(moe_layer_prefill_ns::THREADS)
+quant_mx8_rows_gate(const bf16* __restrict__ x, const bf16* __restrict__ g, uint2* __restrict__ q, unsigned char* __restrict__ s,
+                    float* __restrict__ gates, int tokens) {
+  using namespace moe_layer_prefill_ns;
+  constexpr int CH = H / 8;
+  const int lane = threadIdx.x & 31, t = blockIdx.x * WARPS + (threadIdx.x >> 5);
+  if (t >= tokens) return;
+  const uint4 *xr = reinterpret_cast<const uint4*>(x + (size_t)t * H), *gr = reinterpret_cast<const uint4*>(g);
+  float dot = 0.f;
+#pragma unroll 1
+  for (int c = lane; c < (CH + 31) / 32 * 32; c += 32) {
+    const bool in = c < CH;  // a row may end inside a warp, but mx8_quant8 needs all of its lanes
+    float xf[8] = {}, gf[8] = {};
+    if (in) { unpack8(xr[c], xf); unpack8(gr[c], gf); }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) dot += xf[j] * gf[j];
+    uint2 o; const int e = mx8_quant8(xf, o);
+    if (!in) continue;
+    const size_t v = (size_t)t * CH + c;
+    q[v] = o;
+    if ((c & 3) == 0) s[v >> 2] = (unsigned char)e;
+  }
+  dot = warp_sum(dot);
+  if (lane == 0) gates[t] = 1.f / (1.f + __expf(-dot));
+}
+// The shared expert's gated write as a step of its own, for the checks. One warp per token: dot = x[t] . g (bf16, f32 sum in the decode
 // shared gate's order), then acc[t] = bf16(sigmoid(dot) x shared_out[t]) over whatever acc held, so the
 // routed experts add into the gated shared output and the accumulator is never cleared.
 extern "C" __global__ void __launch_bounds__(moe_layer_prefill_ns::THREADS)
@@ -6082,12 +6202,14 @@ moe_prefill_shared_combine(const bf16* __restrict__ x, const bf16* __restrict__ 
 }
 "#;
 
-/// The MoE-layer prefill kernels' source for `l`, with `silu_mul` at the shared width unless
+/// The MoE-layer prefill kernels' source for `l` (it uses the plain MXFP8 GEMMs' helpers), with `silu_mul` at the shared width unless
 /// `silu_generated` (another path already generates it).
 pub fn moe_layer_prefill_source(l: &crate::plan::MoeLayerPrefillPlan, bm: u32, silu_generated: bool) -> String {
     let mut src = gemm_source(&l.router, GemmOut::F32);
     src += &fill(MOE_LAYER_PREFILL, &[("E", l.experts.to_string()), ("TOPK", l.topk.to_string()), ("H", l.hidden.to_string()),
         ("BM", bm.to_string()), ("BLOCK", l.route_block.to_string()), ("RENORM", l.norm_topk_prob.to_string())]);
+    src += &mx8_gemm_source(&l.shared_gate_up, Mx8Epilogue::Activation);
+    src += &mx8_gemm_source(&l.shared_down, Mx8Epilogue::Gated);
     if !silu_generated {
         src += &fill(SILU_MUL, &[("INTER", l.shared_inter.to_string())]);
     }
@@ -6108,7 +6230,11 @@ pub fn moe_layer_prefill_entries(l: &crate::plan::MoeLayerPrefillPlan, silu_gene
         e("moe_route_count", [l.route_blocks, 1, 1], 256, 0, MOE_ROUTE_COUNT_ARGS),
         e("moe_route_scan", [1, 1, 1], ethreads, 0, MOE_ROUTE_SCAN_ARGS),
         e("moe_route_scatter", [l.route_blocks, 1, 1], ethreads, 0, MOE_ROUTE_SCATTER_ARGS),
+        e("quant_mx8_rows_gate", [warps, 1, 1], 256, 0, QUANT_MX8_GATE_ARGS),
     ];
+    for (t, ep) in [(&l.shared_gate_up, Mx8Epilogue::Activation), (&l.shared_down, Mx8Epilogue::Gated)] {
+        v.push(e(&ep.entry(&t.linear), [t.grid(l.tokens), 1, 1], t.warps * 32, t.smem_bytes, ep.args()));
+    }
     if !silu_generated {
         v.push(e("silu_mul", [(l.shared_inter / 8).div_ceil(256), l.tokens, 1], 256, 0, &["gate_up", "out"]));
     }

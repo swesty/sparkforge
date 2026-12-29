@@ -39,17 +39,17 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   merged as `c5b9214`; `main` has not been timed since.
 - **Time to first token:** a cold 16K prompt takes 3.03 s, 1.55× faster than vLLM without speculation and twice the 1.5 s
   target. Text that repeats less takes 3.21 s, because more of the PLE table is read from the SSD. Timed at `f0842da`, before
-  the shared expert moved to MXFP8 (SHA-1349). `generate` runs the prompt in chunks of up to 16,384 tokens; the older rows
+  the shared expert moved to MXFP8 (SHA-1349) and into three kernels (SHA-1429). `generate` runs the prompt in chunks of up to 16,384 tokens; the older rows
   are from when it fed the decode graph one token at a time. The GPU is never idle in a chunk, so only faster kernels can
   close the gap: the HyperConnection mixers take a third of it and the routed experts 28%
   ([docs/performance.md](docs/performance.md), section 1).
-- **Prompt kernels timed alone** at 16K: the MoE layers 1,077 ms
-  over 48 layers (their routed experts 866 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
+- **Prompt kernels timed alone** at 16K: the MoE layers 991 ms
+  over 48 layers (their routed experts 853 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
   token), the HyperConnection mixers 0.80–0.85 s, QSA attention 187 ms, Gated DeltaNet 126–129 ms, the embedding and PLE
   stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s, except the shared expert's down projection at 112.
 - **Checked on the checkpoint** (SHA-1361, `f0842da`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk
-  matches decode's kernels with the same rounding. A prompt's output can differ from run to run at temperature 0, because
-  the routed experts' rows are added in the order they finish in.
+  matches decode's kernels with the same rounding. A prompt's output can differ from run to run at temperature 0, most
+  likely because the routed experts' rows are added in the order they finish in (not confirmed).
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
   (SHA-916), GEMVs for 2 to 8 rows at once (SHA-979), the prompt kernels above and prompt chunks in `generate`. **In
   progress:** MTP speculative decoding (SHA-775).

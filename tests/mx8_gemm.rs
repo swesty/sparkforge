@@ -108,6 +108,33 @@ fn the_source_pins_each_shape_and_the_manifest_matches_the_plan() {
     assert_eq!((q.grid, q.block), ([4_096 * 6_144 / 2_048, 1, 1], 256), "the widest K sizes the manifest grid");
 }
 
+/// The source of `gemm_<linear>` in `src`: its namespace and its kernel.
+fn gemm_text<'a>(src: &'a str, linear: &str) -> &'a str {
+    let at = src.find(&format!("namespace gemm_{linear}_ns {{")).unwrap_or_else(|| panic!("no gemm_{linear}"));
+    // Both blocks end with the first brace in column 0.
+    let end = src[at..].match_indices("\n}\n").nth(1).unwrap().0;
+    &src[at..at + end + 3]
+}
+
+#[test]
+fn the_plain_gemms_do_not_depend_on_the_folded_ones() {
+    // The folded shared-expert kernels are epilogues of the same template (SHA-1429). The digest is of
+    // the six plain GEMMs' source before the template took an epilogue (`7e08b07`).
+    use sha2::Digest;
+    let with = flash_next(16_384);
+    assert!(with.moe_layer_prefill.is_some());
+    let mut without = with.clone();
+    without.moe_layer_prefill = None;
+    let [a, b] = [&with, &without].map(|p| codegen::generate(p).files.into_iter().find(|(n, _)| n == "model.cu").unwrap().1);
+    let mut all = String::new();
+    for t in &with.mx8_gemm {
+        assert_eq!(gemm_text(&a, &t.linear), gemm_text(&b, &t.linear), "{}", t.linear);
+        all += gemm_text(&a, &t.linear);
+    }
+    let digest: String = sha2::Sha256::digest(all.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+    assert_eq!(digest, "46f6b41be6919220");
+}
+
 #[test]
 fn a_model_without_mxfp8_linears_generates_neither_kernel() {
     let s = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
