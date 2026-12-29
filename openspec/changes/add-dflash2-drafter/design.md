@@ -50,16 +50,14 @@ block overwrites them before attention reads them. This keeps the launch list fi
 holds 2,064 positions: the window plus two blocks. The K/V weights of all five layers are also packed as one 10,240 x
 2,560 matrix, so the context takes one GEMV instead of five, at the cost of 52 MB (vLLM does the same).
 
-**D4. The 2,560-row matrices give each warp two rows and read their input through L1 and L2.** `fc`, `o_proj` and `down`
+**D4. The 2,560-row matrices give each warp two rows, and shapes are chosen on the whole pass.** `fc`, `o_proj` and `down`
 have 2,560 output rows. `plan_gemv` asks for 4 blocks per SM, which they reach only at one row a warp: 320 blocks, at most
-192 of them resident, and half the weight bytes in flight per lane. With two rows a warp all 160 blocks are resident, and
-reading the input directly (`Staging::Direct`) frees shared memory; `fc`'s rows are 25,600 B, and four of them staged whole
-would pass the 101,376 B a block may use. At 5 rows `fc` falls from 329 to 284 us, `o_proj` from 105 to 85 and `down` from
-195 to 165 (sparkforge-probes `runs/2026-12-29-SHA-884-gemv-shapes`). The sums keep their order, so the output bits do not
-change. `ctx_kv` and `conv_deltas`
-are also faster alone with direct reads, but slow the whole pass by up to 0.24 ms at 7 and 8 rows, so they stage their rows
-(`runs/2026-12-29-SHA-884-pass-pairs`). The rule lives in the drafter's plan (`block_shape`), so
-the target's kernels stay as they are. Splitting `fc`
+192 of them resident, and half the weight bytes in flight per lane. With two rows a warp all 160 blocks are resident, and a
+pass is 0.16 to 0.55 ms faster at 4 to 8 rows. Activations are staged whole to 6 rows where they fit, and in tiles after.
+Reading them through L1 and L2 is faster for most of the drafter's GEMVs alone, but slower for the overlapped pass, by 0.24 ms at 5 rows
+for these three. So a shape is chosen by alternating whole passes in one process (sparkforge-probes `SHA-884-pass-pairs`). The
+sums keep their order, so the output bits do not change. The rule lives in the drafter's plan (`block_shape`), so the
+target's kernels stay as they are. Splitting `fc`
 into one GEMV per tap would add BF16 roundings the reference does not have.
 
 **D5. Prompt context goes through GEMMs.** The last 2,048 prompt positions go through `fc` and the packed K/V matrix as
@@ -71,9 +69,9 @@ and values once for all 4 x R query rows; a second kernel merges the splits. Thi
 with more rows and a per-row lower bound on position, and it is also vLLM's (`dflash_attn.cu`, Apache-2.0, credited in
 the source). The split count is re-derived for 48 SMs rather than copied: vLLM's 56 KB block fits once per SM and its
 128 blocks need three waves. Here a block streams its keys and values in tiles of 64 and keeps its output sums in
-registers, so it takes 33 KB and three fit per SM: 8 heads x 18 splits, all 144 blocks resident at once. An `mma.sync` form
-was built and timed against this one in 15 alternating pairs: 64.6 µs a layer against 53.8 at 5 rows, and faster only at 8
-(75.7 against 86.4), so the CUDA-core form ships (sparkforge-probes `runs/2026-12-29-SHA-884-drafter-attn-pair`). Attention
+registers, so it takes 33 KB and three fit per SM: 8 heads x 18 splits, all 144 blocks resident at once. From 7 rows
+the same block runs on the tensor cores (`mma.sync m16n8k16`): a pass is 0.07 ms faster at 7 rows and 0.14 at 8, and not
+below, because that form starts about 10 µs a layer higher and grows less with rows. Attention
 reads 8.4 MB a layer, 32 µs at 262.6 GB/s.
 
 **D6a. Drafts are scored with the target's 4-bit head.** The 12-bit `lm_head` is 955.5 of the pass's 1,960 MB. The 4-bit copy is

@@ -82,12 +82,12 @@ probes:SHA-884-dflash2-reference/README.md).
 | change | result | How known |
 |---|---|---|
 | A third attention block per SM (33,024 B each, 8 heads × 18 splits instead of 12), to raise the 19% occupancy | no gain. At 5 rows attention went from 57.2 + 9.7 to 60.8 + 4.1 µs, at 8 rows from 95.7 to 86.6; the whole pass stayed within +0.5% and −1.3%. Kept: it needs less shared memory and no shared weight table | measured: probes:runs/2026-12-28-SHA-884-drafter-bench against `…-drafter-bench-3ctas` |
-| Two weight rows a warp and the input read through L1 and L2, for the three matrices with 2,560 output rows. `plan_gemv` gives them one row a warp (320 blocks, not all resident) | adopted. At 2 / 5 / 8 rows, µs: `fc` 275 / 329 / 386 → 271 / 284 / 279, `o_proj` 89 / 105 / 142 → 88 / 85 / 95, `down` 164 / 195 / 253 → 161 / 165 / 166. Same output bits. Over a pass that is about 0.28 ms at 5 rows and 0.7 ms at 8 (inference: the sum of kernels timed alone) | measured: probes:runs/2026-12-29-SHA-884-gemv-shapes |
-| The same matrices with the input staged whole or in tiles, 16 warps a block, or one row a warp read directly | from 4 rows, two rows a warp read directly is the fastest or within 3% of it. At 2 and 3 rows it is up to 6% behind (`fc` 281 against 265 µs with 16 warps, `o_proj` 95 against 91 with whole rows), under 40 µs a pass, so the plan keeps one form | measured: same run |
+| Two weight rows a warp (160 blocks, all resident) for the three matrices with 2,560 output rows, `fc`, `o_proj` and `down`. `plan_gemv` gives them one (320 blocks, not all resident) | adopted. Against one row a warp, both staged, the whole pass is 156 ± 11 µs faster at 4 rows, 286 ± 11 at 5 and 550 ± 15 at 8. At 2 rows it is 50 ± 8 µs slower, kept because a 2-row block gives one draft | measured: probes:runs/2026-12-29-SHA-884-pass-pairs-2 |
+| Those three with the input read through L1 and L2 instead of staged | not adopted. Alone it was the fastest form from 4 rows (`fc` 329 → 284 µs at 5 rows, `down` 195 → 165, against one row a warp), but staging makes the whole pass 235 ± 10 µs faster at 5 rows and 369 ± 28 at 8. The plan stages whole rows to 6 rows and tiles from 7 (tiles against whole: +46 ± 6 µs at 5, −71 ± 10 at 7, −50 ± 9 at 8); `fc` only fits whole to 3 | measured: probes:runs/2026-12-29-SHA-884-gemv-shapes, probes:runs/2026-12-29-SHA-884-pass-pairs-2 |
 | The input read directly for the other matrices, grid unchanged | not adopted. Alone, `ctx_kv` is 4 to 11% faster and `conv_deltas` 8 to 22% at every block size, but the whole pass is slower: +48 ± 5 µs at 5 rows, +241 ± 23 at 7, +229 ± 25 at 8 (16 alternating pairs). The cause is not known. `qkv` and `gate_up` gain nothing reliable even alone | measured: probes:runs/2026-12-29-SHA-884-gemv-shapes-2, probes:runs/2026-12-29-SHA-884-pass-pairs |
 | 4 or 16 warps a block, or one row a warp, for those four | no shape beats the plan at every block size on `qkv` or `gate_up`; 16 warps are up to 29% slower at 8 rows | measured: same run |
 | Staging the input in tiles for the other matrices | at 7 and 8 rows whole rows are faster: `conv_deltas` 27.9 against 40.3 µs at 8, `ctx_kv` 222.5 against 236.4, `qkv` 140.3 against 148.3, `gate_up` 319.2 against 331.8. The plan stages whole rows, or none | measured: probes:runs/2026-12-29-SHA-884-gemv-shapes |
-| Attention's scores and weighted sums on the tensor cores (`mma.sync m16n8k16`), same tiles, masks and splits, 133 registers and still three blocks per SM | not adopted. µs a layer at 2 / 5 / 7 / 8 rows: 59.4 / 64.6 / 69.9 / 75.7 against 49.5 / 53.8 / 69.4 / 86.4 on CUDA cores (15 alternating pairs; at 5 rows +10.8 ± 0.6). It grows less with rows but starts about 10 µs higher | measured: probes:runs/2026-12-29-SHA-884-drafter-attn-pair |
+| Attention's scores and weighted sums on the tensor cores (`mma.sync m16n8k16`), same tiles, masks and splits, 133 registers and still three blocks per SM | adopted from 7 rows, where the whole pass is 72 ± 23 µs faster, and 137 ± 25 at 8. No gain below (+14 ± 12 at 5). Alone, µs a layer at 2 / 5 / 7 / 8 rows: 59.4 / 64.6 / 69.9 / 75.7 against 49.5 / 53.8 / 69.4 / 86.4 on CUDA cores: it starts about 10 µs higher and grows less with rows | measured: probes:runs/2026-12-29-SHA-884-pass-pairs-2, probes:runs/2026-12-29-SHA-884-drafter-attn-pair |
 | One packed K/V matrix for the five layers' context instead of five GEMVs | adopted from vLLM, 226 µs at 5 rows; five separate GEMVs were not timed | measured, same run; code |
 
 ## Published, not yet tried on GB10
@@ -102,20 +102,19 @@ probes:SHA-884-dflash2-reference/README.md).
 
 - **Does an 8-row block accept more than a 5-row one at 4 drafts?** Later rows change earlier ones. Three more drafter
   rows cost 0.8 ms. Decision experiment: both on the same prompts once `generate --drafter` exists (stops the lane).
-- **Would `mma.sync` attention pay at 8 rows?** It is 10.7 µs a layer faster there and slower at 2 to 6 (see "Tried"), so it
-  matters only if 8-row blocks turn out best in the engine. The source is in probes:SHA-884-attn-mma/attn-mma.patch.
+- **Why do direct reads slow an overlapped pass?** Every drafter GEMV tried is slower with them in the graph, though most are
+  faster alone. Decision experiment: Nsight Systems node traces of the two passes at 7 rows, to see which nodes lengthen.
 - **Does the target's verify pass gain from the same shape?** Its 2,560-row projections (`gemv_gdn_out_proj`,
   `gemv_qsa_o_proj`) lose bandwidth with rows too, but they are MXFP8 with another kernel, so the gain does not carry over
-  by itself. Decision experiment: two rows a warp and direct reads on both at 5 to 8 rows with `verify --bench` (SHA-1432).
+  by itself. Decision experiment: two rows a warp on both at 5 to 8 rows, compared on whole passes (SHA-1432).
 
 ## How to measure
 
 - **Choose a kernel's shape on the whole pass, both versions alternating in one process.** Timed alone, a shape can win and
   still slow the overlapped graph (see "Tried"; method in probes:SHA-884-pass-pairs/README.md).
-
 - Kernels and pass: `verify configs/qwen3.8-flash-next-nvfp4.json --drafter configs/qwen3.8-flash-next-dflash2.json
   --bench`, beside the vLLM lane, through `spark-gpu.sh timing`.
 - Real checkpoint: `verify-weights <target> --drafter <dir> --recording <dir>`, with the recording from
   probes:SHA-884-dflash2-reference.
-- A pass run back to back reads each weight once in about 2 GB of traffic, so nothing stays in L2. Kernels timed alone
+- A pass run back to back reads each weight once in about 1.4 GB of traffic, so nothing stays in L2. Kernels timed alone
   rotate copies of their weights (code: `times` in `src/verify/drafter.rs`).
