@@ -16,6 +16,10 @@ the checkpoint's `config.json`. A feature the kernels do not compute SHALL be re
 - **WHEN** `incoai/Qwen3.8-Flash-Next-DFlash2`'s config is read
 - **THEN** the plan has 5 layers, a 2,048-position window, a trained block of 8, top-16 candidates and taps after target layers 5, 15, 25, 35 and 45
 
+#### Scenario: An unsupported head grouping
+- **WHEN** a drafter config has other than 4 query heads per key/value head
+- **THEN** planning fails and names both head counts
+
 #### Scenario: An unsupported feature
 - **WHEN** a drafter config sets `is_causal: true`, a final logit softcap, or a full-attention layer
 - **THEN** planning fails and names that setting and its value

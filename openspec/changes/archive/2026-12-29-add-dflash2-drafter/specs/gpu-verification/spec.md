@@ -16,6 +16,16 @@ for SHALL be checked to be unwritten.
 - **WHEN** a drafter kernel is generated and no check covers it
 - **THEN** `verify` fails and names the kernel
 
+### Requirement: The overlapped draft pass matches its kernels run one at a time
+
+`verify --drafter` SHALL also launch each round, its context and its block, as one graph in which every kernel may start
+before the one ahead of it has finished. At every planned block size every buffer SHALL then hold the same bits as after
+the same launches one at a time. Every buffer the pass writes SHALL hold NaN before the graph runs.
+
+#### Scenario: A kernel that reads too early
+- **WHEN** a drafter kernel reads its input before it waits for the kernel that writes it
+- **THEN** the check fails and names the buffers that differ
+
 ### Requirement: Drafter attention is checked at its edges
 
 The drafter's attention check SHALL cover an empty context, a context shorter than the window, one that wraps the cache,
@@ -43,6 +53,10 @@ recorded one, and a row's 16 candidates SHALL differ from the recorded ones only
 #### Scenario: Wrong rotary layout
 - **WHEN** the rotary embedding pairs elements in the interleaved layout instead of the reference's
 - **THEN** the first layer's comparison fails
+
+#### Scenario: A recording the drafter cannot run
+- **WHEN** a recorded block has too many rows, positions outside the model's range, or a token outside the vocabulary
+- **THEN** the command fails and names that block before the drafter reads the value
 
 ### Requirement: Recorded drafts are reproduced
 

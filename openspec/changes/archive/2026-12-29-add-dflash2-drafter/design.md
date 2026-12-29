@@ -52,8 +52,9 @@ holds 2,064 positions: the window plus two blocks. The K/V weights of all five l
 
 **D4. The 2,560-row matrices give each warp two rows, and shapes are chosen on the whole pass.** `fc`, `o_proj` and `down`
 have 2,560 output rows. `plan_gemv` asks for 4 blocks per SM, which they reach only at one row a warp: 320 blocks, at most
-192 of them resident, and half the weight bytes in flight per lane. With two rows a warp all 160 blocks are resident, and a
-pass is 0.16 to 0.55 ms faster at 4 to 8 rows. Activations are staged whole to 6 rows where they fit, and in tiles after.
+192 of them resident, and half the weight bytes in flight per lane. With two rows a warp the grid is 160 blocks, and a
+pass is 0.16 to 0.55 ms faster at 4 to 8 rows. Staged input limits how many are resident (one block an SM for `down` at 5 rows,
+76,800 B, and two for `o_proj`), so the gain does not come from residency; the likely cause is the bytes in flight (inference). Activations are staged whole to 6 rows where they fit, and in tiles after.
 Reading them through L1 and L2 is faster for most of the drafter's GEMVs alone, but slower for the overlapped pass, by 0.24 ms at 5 rows
 for these three. So a shape is chosen by alternating whole passes in one process (sparkforge-probes `SHA-884-pass-pairs`). The
 sums keep their order, so the output bits do not change. The rule lives in the drafter's plan (`block_shape`), so the
@@ -83,7 +84,8 @@ the recording did. The copy's kernels gain the PDL wait every kernel of the pass
 **D7. Small kernels are fused where the data already meets.** A layer runs: kernel projection, side-0 convolution, q/k/v
 GEMV, norm + rotate + append, attention (two), output GEMV, side-1 convolution + residual + next norm, then the same
 pattern for the MLP. That is 14 launches a layer and 77 a pass, with one that writes the block's cosines and sines for
-every layer. All are chained with PDL in one graph. The
+every layer. All are chained with PDL in one graph, so only weights are `const T* __restrict__`: the compiler may move a load
+through such a parameter above the wait. The
 convolutions keep the reference's BF16 rounding of each coefficient, product and sum.
 
 **D8. Top-16, then the selector.** One kernel finds each row's 16 best logits per vocabulary slice, a second merges them.
