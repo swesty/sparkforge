@@ -142,7 +142,9 @@ SHA-1429's gain on the GPU is the shared expert's 70.5 ms. SHA-1349, which put i
   layers was 0.006 to 0.030 of its rms from the W4A4 reference, and W4A16 at least 2.7 times farther from that same reference (chunk
   against W4A16 was not measured directly). At the end of a prompt of
   100 to 4,096 tokens the logits were 0.16 to 0.23 of their rms from the W4A4 reference and 0.15 to 0.21 from W4A16. Cutting the
-  same prompt in two moved them by 0.17 to 0.31.
+  same prompt in two moved them by 0.17 to 0.31. Measured again on 2026-12-29 at `3a4e7de`, with the shared expert in MXFP8 (probes
+  `checkpoint/layers-main.log`): 0.009 to 0.028 at 100, 1,024 and 16,384 tokens, 0.006 to 0.045 for the one token after 16,384, and W4A16 at
+  least 2.4 times farther from the reference.
 
 ## What the measurements say
 
