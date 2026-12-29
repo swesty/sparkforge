@@ -987,42 +987,58 @@ mod device {
         }) }
     }
 
-    /// The same through to the logits at a prompt's last token, as a part of what the experts add to them:
-    /// 0.006 to 0.087 was measured by layer, and 0.04 to 0.16 for decode's experts on BF16 inputs. Later layers'
-    /// are larger, so no one limit tells the two apart. Within a layer the first was at most 0.61 of the second.
+    /// The same through to the logits at a prompt's last token, as a part of what the experts add to them: medians over
+    /// [`expert_prompts`]. At one position a single FP4 code or expert that a last-bit difference changes moves the logits as
+    /// much as rounding does: of 24 prompts, decode's own mixer took 5 over these limits and the one-pass mixer 5 (SHA-1430).
     const MAX_W4A4_LOGITS: f64 = 0.15;
     const MAX_W4A4_PART: f64 = 0.8;
 
-    /// Each layer's experts alone, in one chunk and in two, reach the logits as decode's kernels on inputs rounded to
+    /// Chunk lengths of prompts of 30 to 151 tokens, every other one in two chunks.
+    fn expert_prompts() -> Vec<Vec<usize>> {
+        (0..12).map(|i| (i, 30 + 11 * i)).map(|(i, n)| if i % 2 == 0 { vec![n] } else { vec![2 * n / 5, n - 2 * n / 5] }).collect()
+    }
+
+    fn median(mut values: Vec<f64>) -> f64 {
+        values.sort_by(f64::total_cmp);
+        (values[(values.len() - 1) / 2] + values[values.len() / 2]) / 2.0
+    }
+
+    /// Each layer's experts alone reach the logits as decode's kernels on inputs rounded to
     /// FP4 make them. The reference takes the other layers' MoE outputs from the chunk, because their
     /// rounding would hide what this layer's experts do. With all four layers' experts and nothing from the
     /// chunk, inputs differ by enough to move FP4 codes and to pick another expert at a near tie, so there only the
     /// bulk of what they add must agree.
     #[test]
     fn logits_with_routed_experts_match_a_w4a4_reference() {
-        let with = |experts: &[u32], test: &dyn Fn(&dyn Fn(Ingest<'_>) -> After)| with_setup(&format!("chunk_logits_{experts:?}"), Bf16Storage::Checkpoint, experts, |setup, prompt| test(&|ingest| setup.run(&prompt[..100], ingest)));
+        let with = |experts: &[u32], test: &dyn Fn(&dyn Fn(&[usize], Ingest<'_>) -> After)| with_setup(&format!("chunk_logits_{experts:?}"), Bf16Storage::Checkpoint, experts, |setup, prompt| test(&|lengths, ingest| setup.run_then(&prompt[..lengths.iter().sum()], ingest, &[])));
+        let prompts = expert_prompts();
         let silent = std::cell::OnceCell::new();
-        with(&[], &|run| silent.set(run(Ingest::Rounded { w4a4: false, moe: None }).logits.swap_remove(0)).unwrap());
-        // `a` and `b` apart, as a part of what the experts add to `b`. Another layer's experts gave 0.97.
-        let apart = |a: &After, b: &After| rms(&a.logits[0], &b.logits[0]) / rms(&b.logits[0], silent.get().unwrap());
+        with(&[], &|run| silent.set(prompts.iter().map(|lengths| run(lengths, Ingest::Rounded { w4a4: false, moe: None }).logits.swap_remove(0)).collect::<Vec<_>>()).unwrap());
+        // `a` and `b` apart on prompt `i`, as a part of what the experts add to `b`. Another layer's experts gave 0.97.
+        let apart = |i: usize, a: &After, b: &After| rms(&a.logits[0], &b.logits[0]) / rms(&b.logits[0], &silent.get().unwrap()[i]);
         for layer in 0..4 {
-            with(&[layer], &|run| for lengths in [&[100][..], &[41, 59]] {
-                let mut chunk = run(Ingest::Watched(lengths));
-                chunk.moe.remove(&Stage::Moe { layer }).unwrap();
-                let [w4a4, w4a16] = [true, false].map(|w4a4| run(Ingest::Rounded { w4a4, moe: Some(&chunk.moe) }));
-                let [near, far] = [&chunk, &w4a16].map(|run| apart(run, &w4a4));
-                println!("experts in [{layer}], chunks of {lengths:?}: from W4A4 a chunk's logits differ by {near:.4} of what the experts add, W4A16 by {far:.4}");
-                assert!(near < MAX_W4A4_LOGITS, "experts in [{layer}], chunks of {lengths:?}: the logits differ by {near:.4}");
-                assert!(near < MAX_W4A4_PART * far, "experts in [{layer}], chunks of {lengths:?}: the logits differ by {near:.4} from W4A4 experts' and those by {far:.4} from W4A16's");
+            with(&[layer], &|run| {
+                let (near, part): (Vec<f64>, Vec<f64>) = prompts.iter().enumerate().map(|(i, lengths)| {
+                    let mut chunk = run(lengths, Ingest::Watched(lengths));
+                    chunk.moe.remove(&Stage::Moe { layer }).unwrap();
+                    let [w4a4, w4a16] = [true, false].map(|w4a4| run(lengths, Ingest::Rounded { w4a4, moe: Some(&chunk.moe) }));
+                    let [near, far] = [&chunk, &w4a16].map(|run| apart(i, run, &w4a4));
+                    println!("experts in [{layer}], chunks of {lengths:?}: from W4A4 a chunk's logits differ by {near:.4} of what the experts add, W4A16 by {far:.4}");
+                    (near, near / far)
+                }).unzip();
+                let [near, part] = [near, part].map(median);
+                println!("experts in [{layer}], medians: from W4A4 a chunk's logits differ by {near:.4}, {part:.4} of what W4A16's do");
+                assert!(near < MAX_W4A4_LOGITS && part < MAX_W4A4_PART, "experts in [{layer}]: from W4A4 the logits differ by {near:.4}, {part:.4} of what W4A16's do");
             });
         }
         with(&[0, 1, 2, 3], &|run| {
-            let w4a4 = run(Ingest::Rounded { w4a4: true, moe: None });
-            for lengths in [&[100][..], &[41, 59]] {
-                let near = apart(&run(Ingest::Chunks(lengths)), &w4a4);
+            let near = median(prompts.iter().enumerate().map(|(i, lengths)| {
+                let near = apart(i, &run(lengths, Ingest::Chunks(lengths)), &run(lengths, Ingest::Rounded { w4a4: true, moe: None }));
                 println!("experts in every layer, chunks of {lengths:?}: from W4A4 a chunk's logits differ by {near:.4} of what the experts add");
-                assert!(near < 0.3, "experts in every layer, chunks of {lengths:?}: the logits differ by {near:.4}");
-            }
+                near
+            }).collect());
+            println!("experts in every layer, median: from W4A4 a chunk's logits differ by {near:.4}");
+            assert!(near < 0.3, "experts in every layer: the logits differ by {near:.4}");
         });
     }
 
