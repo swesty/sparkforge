@@ -5,7 +5,8 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
-Last checked: 2026-12-28 (the HC down width kernels split in two, SHA-1336, on its branch over sparkforge `ddcbba7`; no new search
+Last checked: 2026-12-29 (a 4-bit `lm_head` for drafts, SHA-781, on its branch over sparkforge `b68af51`; pull requests from
+2026-12-27 looked up, no newer few-row NVFP4 GEMV found for sm_121); before that 2026-12-28 (the HC down width kernels split in two, SHA-1336, on its branch over sparkforge `ddcbba7`; no new search
 of published work; before that 2026-12-27: a BF16 tensor-core MXFP8 GEMV measured against sparkforge `04ed560` in SHA-1313, published
 work looked up for 2026-12-18 to 2026-12-27; the 12-bit HC down width kernel re-timed after its merge, sparkforge
 `2bb62e4`; runs on spark-5 that day; before that 2026-12-25: the SHA-1322 branch at `1771199`, runs on spark-5 that day; before that
@@ -21,7 +22,8 @@ drafted tokens plus one, so M = k + 1 = 5 (SHA-775). It covers every GEMV class 
 (`lm_head`, `moe_router`, the PLE projections), MXFP8 (the GDN and QSA input and output projections, the shared
 expert), dense NVFP4, the grouped NVFP4 routed experts inside the fused MoE layer, and the HyperConnection mixer GEMVs.
 The M = 1 kernels and their numbers are in [gemv-m1.md](gemv-m1.md) and [moe-grouped-gemv.md](moe-grouped-gemv.md).
-The drafts themselves run at M = 1 (SHA-775) and belong to those pages. GDN recurrence, QSA attention and the PLE
+MTP's drafts run at M = 1 (SHA-775) and belong to those pages; DFlash2 projects all its drafts at once, so its head runs at
+M = 2 to 8 (SHA-884). GDN recurrence, QSA attention and the PLE
 gather also need M > 1 work, owned by SHA-775, not here.
 
 ## What is built today
@@ -103,6 +105,20 @@ joined with planned bytes in probes:SHA-916-decode-byte-budget/budget-sha915-409
 | `gemv_gdn_out_proj`, `gemv_qsa_in_proj`, `gemv_qsa_o_proj` | MXFP8 | 583.9 + 442.0 + 194.6 | 208 (79%), 230 (88%), 211 (80%) | none | measured; code |
 | `moe_router` | BF16 | 125.8 | 154 (59%) | none | measured; code |
 | `gemv_ple_key_proj`, `gemv_ple_value_proj` | BF16 | 52.4 + 13.1 | 225 (86%), 222 (85%) | none | measured; code |
+
+**The 4-bit `lm_head` for drafts at 2 to 8 rows (2026-12-29, spark-5, CUDA 13.0.88, SHA-781 over sparkforge `b68af51`;
+measured: probes:runs/2026-12-29-SHA-781-draft-head-bench).** `gemv_lm_head_draft_m<M>`, 357.6 MB, against 1,485 µs at one row.
+Every row has the one-row kernel's bits:
+
+| M | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|
+| µs | 1,523 | 1,436 | 1,560 | 1,579 | 1,558 | 1,626 | 1,698 |
+| GB/s | 235 | 249 | 229 | 227 | 229 | 220 | 211 |
+
+At 2 to 4 rows it loads one K tile per group, at 5 to 8 four. Four-tile kernels took 1,478, 1,468 and 1,569 µs at 2 to 4 rows
+in another run (probes:runs/2026-12-29-SHA-781-head4-existing-kernels-bench), and kernels that did not change moved up to 3%
+between the two runs, so whether one tile helps at 2 to 4 rows is open. Decision experiment: both forms in one process
+(probes:SHA-781-draft-head/head_pair.cu).
 
 **Timer changed in SHA-1341 (2026-12-25):** the times behind the two tables below read up to 12% too fast, but the
 M = 1 and M = 5 kernels of a row err by similar amounts, so most percentages move by under 2 points, less than their
@@ -414,6 +430,7 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
 | Gathered-row W4A16 GEMV for a sparse draft `lm_head`: a half-warp per picked row, tokens the fastest grid axis so shared rows hit L2 | FlashInfer PR #9780, Apache-2.0, merged 2026-11-20 | On GB10 by its authors: 217 GB/s at M = 1. Bench method as in [gemv-m1.md](gemv-m1.md)'s row for this PR: the run behind 217 GB/s is not stated (rotated inputs, or the benchmark script's per-iteration L2 flush at 209 GB/s), so no write-flush flag, no confirmation either | The drafts' `lm_head`: drafts use the main 1.27 GB `lm_head` (SHA-775), so four drafts would read about 5.1 GB per step at M = 1 (unverified arithmetic); a sparse or truncated draft head (SHA-781) cuts that |
 | A loader warp streams pre-packed weights into a shared-memory ring with `cp.async.bulk` and an `mbarrier`; the other warps run `mma.sync` with the weights as the 16-row operand, for 1–16 token rows | basetenlabs/deepseek-ultrafast `76766a9`, Elastic License 2.0 (ideas only, copy no code), studied 2026-11-20 (SHA-756 comment) | Datacenter Blackwell; tuned for about 228 KB of shared memory per SM and about 300 CTAs; its K-split grows with M | The bulk copy and the FP4 conversion work on GB10 (see "Tried"). Ring depth and grid must be re-derived, and the K-split fixed per linear |
 | Opt-in split-K for the dense Trellis W4A16 GEMM, scoped to SM120/SM121: a stripe schedule with lock-ordered cross-CTA finalize; the plan picks the slice count by heuristics — at most 8 slices, an even split, at least 512 of K per slice for every two live 16-row blocks, every slice co-resident within one SM wave | FlashInfer PR #9731, Apache-2.0, merged 2026-11-24 | RTX PRO 6000 (188 SMs), cold L2: 6144×1024 at M = 1..16, 111.5–116.4 → 32.2–33.2 µs (3.37–3.62× at 8 slices); 4096×6144 at M = 1, 73.8 → 28.5 µs (2.59× at 4 slices). Split-K differs from whole-tile by ≤ 1.1e-4 relative; at a fixed slice count a row's bits are equal across M and positions and neighbours do not matter; every split row was bit-identical across runs and under CUDA-graph replay; the default slice count is within 9% of the fastest swept case (geomean 1.008 over 24) | A published answer to how many splits at M = 2..5 on a small grid: the heuristics are a cross-check for SHA-979's split counts and the 20-warp knee before that ticket is sized, and the bit-stability property is what a graph-replayed verify needs. Trellis/EXL3 is not Flash Next's format, so this is a design reference, not a kernel to port; every count must be re-derived for 48 SMs |
+| Marlin W4A16 at the shape of a draft `lm_head`, NVFP4 weights quantized at load | SGLang PR #56441, Apache-2.0, open since 2026-12-08 | On GB10 by its authors, CUDA graph, 248,320 × 2,048: 1.275 / 1.298 / 1.301 / 1.316 ms at M = 1 / 7 / 8 / 14 | The bar for `gemv_lm_head_draft_m<M>`; more in [gemv-m1.md](gemv-m1.md) (looked up 2026-12-29, SHA-781) |
 
 ## Open questions
 
