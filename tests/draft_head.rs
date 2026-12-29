@@ -311,6 +311,32 @@ fn a_block_far_below_the_largest_weight_keeps_its_values_where_a_scale_can_hold_
     assert!(error(1, 3) < error(0, 0) / 6.0);
 }
 
+/// Two scales with equal squared error: the largest value's own wins, in either order of the weights.
+#[test]
+fn the_first_scale_wins_an_exact_tie() {
+    let g = fp4::weight_global_scale(1.3125);
+    assert_eq!(g, 2048.0);
+    let mut x = [0f32; 16];
+    for (x, v) in x.iter_mut().zip([6.0, 2f32.powi(-14), 2f32.powi(-14), 2f32.powi(-14), 5.625]) { *x = v / 2048.0; }
+    for _ in 0..2 {
+        assert_eq!(fp4::e4m3(fp4::quantize_weight_block(&x, g).0), 1.0);
+        x.reverse();
+    }
+}
+
+/// A global scale so large that dividing it by a block's scale overflows still gives each weight its nearest code.
+#[test]
+fn a_tiny_matrix_keeps_its_codes() {
+    let g = fp4::weight_global_scale(1.3125 * 2f32.powi(-113));
+    assert_eq!(g, 2f32.powi(124));
+    let small = 2f32.powi(-126);
+    let mut x = [1.3125 * small; 16];
+    (x[14], x[15]) = (1.125 * small, small);
+    let (scale, codes) = fp4::quantize_weight_block(&x, g);
+    assert_eq!(fp4::e4m3(scale), 7.0 / 128.0);
+    assert_eq!((fp4::e2m1(codes[7] & 15), fp4::e2m1(codes[7] >> 4)), (6.0, 4.0));
+}
+
 /// The check of the real copy counts its phases' largest, not their sum, and stays under the 2 GB its help gives.
 #[test]
 fn the_check_of_flash_next_s_copy_needs_under_2_gb() {
