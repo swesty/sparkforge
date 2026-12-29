@@ -388,3 +388,103 @@ fn a_shared_expert_of_another_shape_and_a_short_reused_route_table_are_refused_b
     assert!(s.memcpy_dtov(&scratch.logits).unwrap() == logits0, "the router launched before the refusal");
     assert!(s.memcpy_dtov(&scratch.ids).unwrap() == ids0, "the top-k launched before the refusal");
 }
+
+#[test]
+fn a_plan_the_engine_was_not_generated_for_is_refused_after_one_that_passed() {
+    // The engine remembers the plan that passed, all of it, and only that one.
+    let f = fx();
+    f.e.check_moe_layer(&f.l, f.g.bm).unwrap();
+    for _ in 0..2 {
+        let mut wider = f.l.clone();
+        wider.shared_down.stages += 1;
+        assert!(format!("{:#}", f.e.check_moe_layer(&wider, f.g.bm).unwrap_err()).contains("were not generated for this plan"));
+        assert!(format!("{:#}", f.e.check_moe_layer(&f.l, f.g.bm / 2).unwrap_err()).contains("were not generated for this plan"));
+        f.e.check_moe_layer(&f.l, f.g.bm).unwrap();
+    }
+}
+
+// ---- The folded shared expert (OpenSpec change `fold-shared-expert-steps`) against its separate steps ----
+
+#[test]
+fn the_folded_shared_expert_equals_its_separate_steps_at_ragged_token_counts() {
+    use sparkforge::moe_prefill::{needs, shared_seed, Combine, GroupedLayer, LayerExperts, LayerWeights, MoePrefillScratch, SharedSteps, LAYER_ARGS};
+    let f = fx();
+    let s = f.e.stream();
+    let (h, si, ex) = (f.l.hidden as usize, f.l.shared_inter as usize, f.l.experts as usize);
+    // Routed experts only pass the call's checks: the shared expert alone launches.
+    let n = needs(&f.g, 1, Combine::Atomic);
+    let bufs: Vec<CudaSlice<u8>> = LAYER_ARGS.iter().map(|arg| {
+        let bytes = n.iter().find(|n| n.arg == *arg).unwrap().bytes;
+        s.memcpy_stod(&if matches!(*arg, "weight_scale_2" | "input_scale") { 1f32.to_le_bytes().repeat(bytes / 4) } else { vec![0x78; bytes] }).unwrap()
+    }).collect();
+    let ex_bufs = LayerExperts { gate_up_weight: &bufs[0], gate_up_scale: &bufs[1], down_weight: &bufs[2], down_scale: &bufs[3],
+                                 weight_scale_2: &bufs[4], input_scale: &bufs[5] };
+    let experts = GroupedLayer::read_back(s, &f.g, "neutral layer", &ex_bufs).unwrap();
+    let mut rng = Rng(0x1429);
+    // Weights of magnitude 1 to 15 under scales 2^-9 to 2^-7, so gate, up and down are of order 1.
+    let mut mx8 = |bytes: usize, scale: bool| {
+        let v: Vec<u8> = (0..bytes).map(|_| { let r = rng.next() >> 32; if scale { 118 + (r % 3) as u8 } else { ((r & 0x9f) + 0x38) as u8 } }).collect();
+        s.memcpy_stod(&v).unwrap()
+    };
+    let sh = [mx8(2 * si * h, false), mx8(2 * si * h / 32, true), mx8(h * si, false), mx8(h * si / 32, true)];
+    let gate_v: Vec<f32> = (0..h).map(|_| uniform(&mut rng) * 0.1 - 0.05).collect();
+    let gate = s.memcpy_stod(&gate_v.iter().flat_map(|&v| bf16(v).to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let router = s.alloc_zeros::<u8>(ex * h * 2).unwrap();
+    let sk = SharedKernels::new(&f.p, &f.generated, &f.e).unwrap();
+    let w = LayerWeights { router: &router, gate: &gate, shared: shared_weights(&sh), experts: &experts };
+    let mut scratch = MoePrefillScratch::new(s, &f.l, &f.g, false).unwrap();
+    const SPARE: usize = 9;
+    for tokens in [1usize, 1816, 4096, 4097] {
+        let mut x: Vec<f32> = (0..tokens * h).map(|_| uniform(&mut rng) * 4.0 - 2.0).collect();
+        // Zeros, tiny, huge, and gates pushed shut and open, the last also in the chunk's last row.
+        let open = |j: usize| if gate_v[j] < 0.0 { -20.0 } else { 20.0 };
+        if tokens > 1 {
+            for j in 0..h {
+                x[h + j] = 0.0;
+                x[2 * h + j] *= 1e-30;
+                x[3 * h + j] *= 1e30;
+                x[4 * h + j] = -open(j);
+                x[5 * h + j] = open(j);
+                x[(tokens - 1) * h + j] = open(j);
+            }
+        }
+        let d_x = s.memcpy_stod(&x.iter().map(|&v| bf16(v)).collect::<Vec<_>>()).unwrap();
+        // A pattern no kernel writes over a whole row, to show the rows past the chunk untouched.
+        for b in [&mut scratch.shared_x_values, &mut scratch.shared_x_scales, &mut scratch.shared_act_values, &mut scratch.shared_act_scales] {
+            let fill = vec![0xa5u8; b.len()];
+            s.memcpy_htod(&fill, b).unwrap();
+        }
+        let gates0 = vec![7.0f32; scratch.shared_gates.len()];
+        s.memcpy_htod(&gates0, &mut scratch.shared_gates).unwrap();
+        let mut acc = s.memcpy_stod(&vec![0x7fc1u16; (tokens + SPARE) * h]).unwrap();
+        shared_seed(&f.e, &f.l, &f.g, &sk, &w, &d_x, tokens as u32, &mut scratch, &mut acc, Combine::Atomic).unwrap();
+        let steps = SharedSteps::run(&f.e, &f.l, f.g.bm, &sk, &w, &d_x, tokens as u32).unwrap();
+        s.synchronize().unwrap();
+        for (what, got, want) in [("quantized x's values", &scratch.shared_x_values, &steps.x_mx8[0]), ("quantized x's scales", &scratch.shared_x_scales, &steps.x_mx8[1]),
+                                  ("activation's values", &scratch.shared_act_values, &steps.act_mx8[0]), ("activation's scales", &scratch.shared_act_scales, &steps.act_mx8[1])] {
+            let (got, want) = (s.memcpy_dtov(got).unwrap(), s.memcpy_dtov(want).unwrap());
+            assert_eq!(got.iter().zip(&want).filter(|(a, b)| a != b).count(), 0, "{tokens} tokens: bytes of the {what} that differ");
+            assert!(got[want.len()..].iter().all(|&b| b == 0xa5), "{tokens} tokens: the {what} past the chunk were written");
+        }
+        let (got, want) = (s.memcpy_dtov(&acc).unwrap(), s.memcpy_dtov(&steps.gated).unwrap());
+        assert_eq!(got.iter().zip(&want).filter(|(a, b)| a != b).count(), 0, "{tokens} tokens: accumulator values that differ");
+        assert!(got[want.len()..].iter().all(|&v| v == 0x7fc1), "{tokens} tokens: the accumulator past the chunk was written");
+        assert!(want.iter().filter(|&&v| v & 0x7fff != 0).count() > want.len() / 2, "{tokens} tokens: the outputs are mostly zero, so equality shows little");
+        let gates = s.memcpy_dtov(&scratch.shared_gates).unwrap();
+        assert!(gates[tokens..].iter().all(|&v| v == 7.0), "{tokens} tokens: a gate past the chunk was written");
+        if tokens > 1 {
+            assert_eq!((gates[1], gates[4], gates[5], gates[tokens - 1]), (0.5, 0.0, 1.0, 1.0), "{tokens} tokens: the gates of the zero, shut and open rows");
+        }
+    }
+}
+
+#[test]
+fn two_blocks_of_each_folded_gemm_fit_one_sm() {
+    let f = fx();
+    for (name, t) in [("gemm_shared_act", &f.l.shared_gate_up), ("gemm_shared_down_gated", &f.l.shared_down)] {
+        let k = f.e.func(name).unwrap();
+        let regs = k.num_regs().unwrap();
+        let blocks = k.occupancy_max_active_blocks_per_multiprocessor(t.warps * 32, t.smem_bytes as usize, None).unwrap();
+        assert!(regs <= 128 && blocks >= 2, "{name}: {regs} registers, {blocks} blocks per SM");
+    }
+}

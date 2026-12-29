@@ -5,7 +5,10 @@ Author: swesty
 
 # Playbook: HyperConnection mixer (HC down and up GEMVs)
 
-Last checked: 2026-12-28 (the split down width kernels, M = 2..8, SHA-1336, measured on its branch over sparkforge `ddcbba7`; no new
+Last checked: 2026-12-28 (the one-pass prefill mixer, SHA-1380, measured on its branch over sparkforge `aa1f0c4` and `2fe09fd`; published
+prefill work searched again; the same day: a 12-bit up kernel, timed as a prototype against `HC_UP` as of sparkforge `3145b6c`, SHA-1426;
+published work searched 2026-12-25 to 2026-12-28; before that, the same day: the split down width kernels, M = 2..8, SHA-1336, measured on
+its branch over sparkforge `ddcbba7`; no new
 search of published work; before that 2026-12-27: the prefill mixer, measured at sparkforge `2906e72`, SHA-1360; published prefill work searched
 2026-12-04 to 2026-12-27; before that 2026-12-25: the 12-bit down width kernel, M = 2..8, measured on the SHA-1322 branch at sparkforge `1771199`;
 published work looked up 2026-12-21 to 2026-12-25 in SHA-1322's planning check; before that 2026-12-21: the 12-bit
@@ -30,7 +33,8 @@ two kernels (code: `HC_DOWN`, `HC_UP` in `src/codegen.rs`; `plan_gemv_hc` in `sr
   and the gated mean over the 4 streams, with the gate logits kept in registers.
 - `hc_mixer` is `verify`'s row for one down and one up launch back to back, not a separate kernel.
 - `hc_prefill_combine`, `hc_prefill_down`, `hc_prefill_up` and `hc_prefill_unpack` run the same mixer over a prompt chunk of up
-  to 16,384 tokens. They have their own section, "Prefill"; every other section is about decode.
+  to 16,384 tokens. With `--hc-one-pass`, `hc_prefill_combine_down` replaces the first two. They have their own section,
+  "Prefill"; every other section is about decode.
 
 General GEMV lessons live in [gemv-m1.md](gemv-m1.md); this page holds what is specific to the mixer.
 
@@ -212,7 +216,41 @@ the 28 µs unpack is a known cost of the 12-bit weights.
   L2 takes `down` from 5.18 to 3.08 ms and `up` from 2.47 to 1.72 ms (measured, one-pass variant:
   probes:SHA-1360-hc-prefill/round2-2.txt). One chunk's streams are 336 MB, 14 times L2.
 - **What is left.** The gap to the floor is 2.6 to 3.1 ms a mixer (0.25 to 0.30 s over 96). Removing the third pass needs the norm factor applied after
-  the BF16 rounding, which decode does not do.
+  the BF16 rounding, which decode does not do. `--hc-one-pass` does that; the next section has its numbers.
+
+### The one pass (`--hc-one-pass`, off by default)
+
+**The one pass is faster, but its accuracy is not settled, so it is an option until a full benchmark decides (SHA-1430).**
+`hc_prefill_combine_down` reads the streams once, multiplies `bf16(c + c w)` by the down rows, and scales each stream's sum by
+its norm factor at the end. Decode rounds `bf16(c f + c f w)` instead (code: `HC_PREFILL_ONE_PASS`). All numbers are from
+spark-5, 16,384 tokens, driver 580.178.04, CUDA 13.0.88.
+
+| | shipped | one pass | how known |
+|---|---:|---:|---|
+| one mixer, 4 alternating pairs | 8.61–8.66 ms | 7.01–7.32 ms | measured: probes:runs/2026-12-28-SHA-1380-hc-one-pass-pairs |
+| combine and down | 3.41 + 2.82 ms | 4.70 ms | measured: the same run |
+| one mixer, the option as built at `07edfd9`, one run each | 8.90 ms | 7.12 ms | measured: probes:runs/2026-12-28-SHA-1380-option-off-16k and `-option-on-16k-rerun` |
+| memory floor of a mixer at 262.6 GB/s | 5.80 ms | 4.52 ms | arithmetic |
+| whole prefill, 10 alternating pairs | about 3.03 s | 136.2 ms less (median), faster in all 10 | measured: probes:SHA-1380-hc-one-pass/judge.txt |
+| KL divergence from decode, median over 256 prompt positions | 2.33e-3 | 1.80e-3 | measured: `judge.txt` |
+| top-1 token equal to decode's | 235 of 256 | 240 of 256 | measured: `judge.txt` |
+
+- **It failed one of four rules fixed before the run.** The rule asked that the two prefills differ from each other by no more
+  than the shipped one differs from decode, as median rms logit difference: 0.2470 against 0.2136. The other three rules passed:
+  distance from decode, top-1 agreement and time.
+- **That rule was a poor one** (an inference). Two versions can round differently and be equally close to decode, and the rule
+  fails them for it. A benchmark should score each version against right answers instead.
+- **256 positions and 8 short texts do not show that accuracy holds.** Greedy text was identical on 5 of the 8 questions.
+- **Sum the squares in groups.** Until 2026-12-28 a thread added a stream's 640 squares one by one. With 16 at elements 0, 8, 16
+  and 24 of a stream and 1/256 elsewhere, every small square rounded away. Arithmetic puts the factor's error at 1.90e-5, above
+  the 1e-5 limit, and `verify` fails that kernel on this state. The kernel now adds each step's 8 squares first, which bounds
+  the error at about 2.7e-6 for any input (arithmetic), and passes. It costs no
+  time that three alternating pairs can show: one mixer 6.96, 7.04 and 7.03 ms before, 6.97, 7.09 and 7.07 ms after
+  (measured: probes:runs/2026-12-28-SHA-1431-old-1 to `2026-12-29-SHA-1431-new-3`; `old-1` had other CPU work beside it).
+- **The norm factors need their own limit.** `verify` held them to the BF16 limit of 1/64, and two planted bugs passed: squares
+  taken after the norm weights, and a sum taken before the BF16 rounding. They are f32 arithmetic, so the limit is now 1e-5,
+  and both fail; the other 15 planted bugs failed before (measured: probes:SHA-1380-hc-one-pass/mutants.txt and
+  `mutants-factor-tolerance.txt`).
 
 Designs tried, all prototypes in probes:SHA-1360-hc-prefill/ (whole mixer, median of 7 cold launches):
 
@@ -220,7 +258,7 @@ Designs tried, all prototypes in probes:SHA-1360-hc-prefill/ (whole mixer, media
 |---|---:|---|
 | Combine and norm, down, up, first version | 12.7 ms | measured: `run-1.txt` |
 | **Combine and norm factor, one-stream down blocks, up (shipped)** | 8.67 ms | measured: `chain-1.txt` |
-| One pass: combine inside down, each stream's sum scaled by its factor at the end | 7.06 ms. Not used: the factor lands after the BF16 rounding. Would save about 0.13 to 0.16 s over 96 mixers | measured: `round2-4.txt` |
+| One pass: combine inside down, each stream's sum scaled by its factor at the end | 7.06 ms. An option, off by default (`--hc-one-pass`): the factor lands after the BF16 rounding | measured: `round2-4.txt` |
 | One pass that reads its rows twice to keep decode's rounding | 9.57 ms; L2 loses the rows between the walks | measured: `twice-1.txt` |
 | Token tiles of 512 and 1,024 tokens, to keep the streams in L2 between kernels | 10.39 and 8.04 ms, against 7.06 to 7.68 for the whole chunk. `up` still reads 318 MB from DRAM with 512-token tiles, against 356 MB | measured: `round2-5.txt`, `fills-1.txt` |
 | Row prefetch, up to 256 B a row and stream | 5 to 7% faster; longer runs slow `down` | measured: `round2-3.txt` |
@@ -245,6 +283,7 @@ Designs tried, all prototypes in probes:SHA-1360-hc-prefill/ (whole mixer, media
 | 12-bit down width kernel, M = 2..8 (SHA-1322): `HC_DOWN_ROWS`' 12-bit fill decodes each thread's 32 weights once per launch, before the PDL wait, into the same `uint4 w[4]` of BF16 bits the BF16 width kernel loads; the per-token body is the BF16 one, character for character (the BF16 fill's source is byte-identical to main's) | Every token of all 14 variants has the 12-bit M = 1 kernel's bits (distinct and equal tokens, with and without combine, 211–234 + 74 escapes planted, 64 in one row); a mutation reading each escape one column late fails all four checked variants, naming every token. NVRTC: 85 registers at M = 2, 96 at M = 3..8, 2 CTAs per SM, the same as the BF16 width kernel. Same session, escape-free packed rows against the BF16 width kernel on zeroed rows: inject 27.7 / 34.5 µs at M = 2, 51.9 / 55.7 at M = 5, 77.3 / 79.8 at M = 8; final 27.3 / 34.2, 51.8 / 55.4, 75.7 / 79.9. The intercept falls, the per-token slope does not: 8.3 µs per token (12-bit) against 7.6 (BF16) over M = 2..8. Verify-step estimates under `auto` now sum 11 classes: 47.72 ms at width 5 and 70.81 ms at width 8, against 49.24 / 71.36 ms under checkpoint in the same session | measured: probes:runs/2026-12-25-SHA-1322-widths-auto, `-widths-checkpoint`, `-widths-auto-check`; probes:SHA-1322-hc-down-width (ptxas, mutations); code: `HC_DOWN_ROWS`, `HC_DOWN_ROWS_BF12` |
 | Down width kernel split in two, M = 2..8 (SHA-1336): `hc_down_pre_m<M>` (4M CTAs × 320 threads) combines and normalizes each token's streams once, then the row kernel (324 or 320 CTAs × 320 threads) only takes dot products; one barrier in place of two per token, thread m finishes token m. Shared by both downs and both storages | **Adopted.** Every token keeps the M = 1 bits (state, normalized streams, y), launched plainly and PDL-chained; three planted bugs are caught, and a missing wait shows only in the chained check. Both launches together, plain, inject, one run a side: 12-bit 28.9 → 27.4 µs at M = 2, 52.6 → 31.5 at M = 5, 77.0 → 36.7 at M = 8; BF16 35.5 → 32.9, 55.7 → 35.7, 80.2 → 40.7. Slope over M = 2..8: 8.0 → 1.6 µs a token (12-bit), 7.4 → 1.3 (BF16). The row kernel takes 48 registers and 4 CTAs per SM in 12 bits at M = 5, against 96 and 2 before. Prototype, PDL-chained whole mixer, three runs of 15 rounds: M = 5 saves 34.3–35.5 µs, faster in all 45 rounds. SHA-941's M = 1 pre-pass showed no gain in the step, so the verify step must still be measured | measured: probes:runs/2026-12-28-SHA-1336-bench-base-auto, `-bench-split-auto`, `-bench-base-checkpoint`, `-bench-split-checkpoint` (all `gpu_shared: no`), `-mutant-blk`, `-mutant-tok`, `-mutant-wait`; probes:SHA-1336-hc-width-prepass/ |
 | Reading a step input through `const T* __restrict__` in a kernel that waits (SHA-1336's prototype) | **Wrong output, rarely.** nvcc emits `ld.global.nc` for such a parameter, and `ptxas` 13.0.88 moved three of those loads above `griddepcontrol.wait` in one variant (M = 2, reading a token ahead), so it read the previous kernel's output before it was written. Leave `__restrict__` off anything an earlier kernel of the step writes; weights may keep it. In the split kernels as built, every step-input load comes after the wait (all widths, both storages, nvcc and NVRTC with driver 580.178.04). No kernel shipped at `662868b` had a load between the signal and the wait; `moe_mixed_gate_up*` signals after its wait, and the scan does not cover it | measured (compiled code): probes:SHA-1336-hc-width-prepass/ (`pdl_order.py`, `loads.py`, `scan-built.sh`) |
+| 12-bit up weights (SHA-1426 prototype, not built): the 4 rows of an output packed together, 1,920 B, same chunk per lane and `fmaf` chain as `HC_UP`. `grouped`: lanes 0–7 decode the 8 tail chunks of each row, as `HC_UP` does. `spread`: each of the 32 lanes decodes one of the 32 tail chunks, partial sums moved by shuffles | **Slower, so not built.** Bits equal to `HC_UP`'s on 96 real matrices and one with planted escapes. PDL-chained behind the 12-bit down kernel, three runs of 15 paired rounds: M = 1 mixer 46.2–48.1 µs with BF16, 50.7–51.5 with `spread`, 54.4–55.4 with `grouped`; none of 45 rounds faster. Up alone 25.1–25.2, 28.0–28.5 and 32.2–33.1 µs. At M = 5 the `spread` mixer loses 7.6–11.1 µs. Cause: see "Open questions" | measured: probes:SHA-1426-hc-up-bf12/README.md (`out2/`) |
 | PDL phase 1 (every kernel waits first) | within 0.3 ms of no PDL, opposite signs; no gain claimed | measured: probes:SHA-948-pdl/README.md |
 | PDL phase 2 (HC kernels load weight rows into registers before the wait) | HC up −1.33 ms, HC down −0.53 ms critical path; step −0.56 ms | measured: probes:SHA-948-pdl/README.md |
 
@@ -258,6 +297,7 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
 |---|---|---|---|
 | cuBLAS BF16 HC projections at M = 5 (the MTP verify width), weights cycled through 8 copies | lab:REPORT.md §13.4 (gb10-kernel-lab, live vLLM fork) | measured on GB10: down 36.8 µs (187 GB/s), up 28.6 µs (230 GB/s); FP8 weights and activations 15.0 and 9.9 µs plus 4.3 µs of activation quantisation | sparkforge's M = 1 kernels already beat cuBLAS's M = 5 down; the M = 5 HC GEMVs for verify belong to SHA-979 |
 | NyoomFloat12: a fixed-length 12-bit lossless BF16 format with escapes for the values its short exponent cannot hold, decoded inside the GEMV | NeurIPS 2026 poster (neurips.cc/virtual/2026/poster/153072) and ICLR 2026 workshop paper (iclr.cc/virtual/2026/10013421); license of any code not checked; looked up 2026-12-25 | its authors report up to 1.21–1.35× on bandwidth-bound decode GEMVs; not on GB10, and no speculative-verify (M > 1) variant | The same family as sparkforge's 12-bit form (`crate::bf12`), which already runs here (SHA-916, SHA-1322). Nothing to port; a reference point for the byte saving |
+| 12-bit BF16 storage kept off the HC gate matrices ("GR sites"): "they are read warm behind the prefetcher, where the packed chain's integer work loses" | DGPP (github.com/HawkBearPig/dgpp, Apache-2.0), commit `27c661e20`, 2026-09-19; read 2026-12-28 | its authors' microbenchmark on the real weights; no numbers or GPU in the commit message | Tested here on weights read from DRAM instead of a warm L2: the up kernel loses too (SHA-1426), the down kernel wins (SHA-916) |
 | HC weights stored as weight-only MXFP8 (b12x's kernel) | lab:REPORT.md §13.4 | measured on GB10: decode 49.7 → 52.7 tok/s at one stream, about half from higher MTP acceptance in that run, so about 2–3% per step (the lab's estimate); prefill +7%, so not adopted. Logits within noise | Fewer bytes: MXFP8 would cut 1,283 MB to about 660 MB per token (arithmetic, unverified), about 2.4 ms at 262.6 GB/s. sparkforge's planner refuses quantized HC weights today (archive proposal `2026-11-28-add-hyperconnection`) |
 | Fused up projection and gated mean, gate logits never written (Triton) | lab:REPORT.md §13.4 | measured on GB10: bit-identical, 1.10–1.14× faster at decode sizes, prefill −3.2% | Already sparkforge's `gemv_hc_up` design (fusion F2) |
 | HC normalize split over 256-column slices: 40 blocks per decode row instead of 4, the same partial sums in the same order | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `flashnext_hc.cu` (`fn_hc_normalize_cols`), commit `7ce7737ee`, 2026-10-25 | served one stream 23.83 tok/s against main's 23.58 / 23.66 (host not named in the commit message; TensorFold targets DGX Spark) | The same lesson as item 2: a 4-CTA normalize is too narrow for 48 SMs. Fits the pre-pass design if its 1.27 µs matters |
@@ -265,14 +305,17 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
 | Mix as one low-latency split-K CuTe GEMM (FlashInfer PR #4266) with SiLU, sigmoid, gating and the stream reduction in its epilogues; the combine as a separate split-K kernel for small M | LMSYS blog "Qwen3.8 Flash Next" (2026-08-26), no license stated | measured by its authors on **B300** at M = 4: mix 12.36 → 6.03 µs, combine 4.17 → 2.13 µs; no GB10 numbers | Ideas only: a CuTe sm100 mainloop is tuned for datacenter Blackwell and likely needs `tcgen05`/TMA, which GB10 lacks. The epilogue fusion is already `gemv_hc_up`'s (F2); split-K for small M belongs to SHA-979 (M = 2..5) |
 | Decode HC down and up on `mma.sync` tiles over 4-bit affine weights (32-element groups with scale and bias), split K with a separate reduce | TensorFold `202e7e26a`, `flashnext_hc.cu` (`fn_hc_down`, `fn_hc_reduce_act`, `fn_hc_upmix`) | No isolated number published; the receipt above notes the FP4-Local checkpoint's HC weights are BF16, so this path serves requantized checkpoints | The byte lever again, at 4 bits: an accuracy question first (logit agreement), then a kernel |
 | GB10 kernel for the mixer's gate projection over a prompt, tile 64 × 32 × 32 | FlashInfer PR #313, Apache-2.0, merged 2026-12-11; read 2026-12-27 | its author's cold GB10 numbers: about 2.8 ms per 16,384 tokens, gate only | Nothing to port: `hc_prefill_up` takes about 2.2 ms and also averages the streams |
+| HC prefill in one pass: the inverse RMS applied to FP32 partial sums after the down product, square sums carried over from the previous apply, `1 + norm_weight` folded into the down weights | FlashInfer PR #8944, Apache-2.0, merged 2026-11-06, marked experimental; read 2026-12-28 | for sm100 and sm103; its README leaves model-level accuracy to whoever integrates it | The same order of operations as `--hc-one-pass`. Not tried here: carrying the square sums over, and folding the norm weight into the weights, which moves another rounding |
+| FP8 variant of the same kernel | FlashInfer PR #10298; read 2026-12-28 | not compared here | Quantized HC weights belong to SHA-976 |
+| The same kernels in SGLang | SGLang PR #40552, closed unmerged; read 2026-12-28 | GSM8K 1,283 of 1,319 before and 1,282 after, one run each | The only published accuracy number found. One run cannot rule out a small loss; SHA-1430 sets its sample size and rule first |
 | HC weights quantized to FP8 for prefill and decode | vLLM PR #72110, Apache-2.0, open on 2026-12-27 | not compared here | Changes the model's stored weights, so it belongs to SHA-976 |
 
 ## Open questions
 
-- **May prefill apply the norm factor after the BF16 rounding?** The owner's choice, open since 2026-12-27. It would save about
-  0.13 to 0.16 s of a 16K prompt (measured in the prototype, scaled to 96 mixers). Against f64 the down output's rms error
-  is 2.85e-3 instead of 1.66e-3 (measured: probes:SHA-1360-hc-prefill/run-1.txt). Decision experiment: once a 16K prefill
-  runs end to end, compare its logits and greedy tokens with decode's under each rounding.
+- **May prefill apply the norm factor after the BF16 rounding?** Partly answered 2026-12-28: it saves 136 ms of a 16K prefill,
+  and on 256 positions it was as close to decode as the shipped kernels, but it failed one of its four rules (see "The one
+  pass"). Decision experiment (SHA-1430): all of GSM8K and a set of long prompts with both versions, scored against the right
+  answers, with the pass rule and sample size fixed first. The one pass becomes the default if it passes, and is removed if not.
 
 - **Answered 2026-12-07: should the pre-pass be adopted? No: the paired 4K runs detected no step gain.** Built and
   timed against main (see the pre-pass row in "Tried"): 0.4–0.5 µs faster per `gemv_hc_down_inject` launch in
@@ -297,8 +340,11 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
   escape-free rows the down kernel takes 0.76–0.81 of the BF16 kernel's time; the whole mixer saves 5–9 µs, which
   accounts for the step gain. Time a 12-bit kernel on escape-free rows too, rotated over three L2s of the bytes it
   reads: a test row at the escape limit sets a one-row-per-CTA kernel's time, and an under-rotated timing read 265
-  GB/s, above the floor (measured: the `-3632696` and `-6bbc4ce` runs). Open: the up linear (640 MB per token) in the same
-  format, which needs its own layout for `HC_UP`'s row ownership. The rest of this item is from before that run.
+  GB/s, above the floor (measured: the `-3632696` and `-6bbc4ce` runs). **The up
+  linear (636 MB per token) is not worth it in the two forms tried 2026-12-28:** at M = 1,
+  PDL-chained, the mixer is 3.4–4.9 µs slower with `spread` and 8.3–9.0 µs slower with `grouped` (paired medians of three
+  runs; see "Tried").
+  The rest of this item is from before those runs.
   The bytes are a larger lever than the excess over the floor. That excess is 1.08 ms on main
   without overlap (measured); under PDL no HC-only excess is measured, and the 0.29 ms charge is an attribution
   (see "The limit"). 4-bit weights with scales (4.5 bits per
@@ -307,6 +353,16 @@ different mixer (Sinkhorn-constrained), so its kernels are not a direct match.
   reach the same bandwidth, and ignores the overlap with neighbouring kernels). Decision experiment: quantize the HC weights offline, compare logits against BF16 on the fleet prompts, and accept
   only if top-1 agreement and p99 difference stay inside the BF16 run-to-run range (the lab's test, lab:REPORT.md
   §13.13); only then plan the kernel.
+- **Why does the 12-bit up kernel lose, and could another form win?** Not known (SHA-1426). With the weights in L2,
+  `grouped` takes 26.9 µs, more than the BF16 kernel's 25.2 µs from DRAM, so it would lose even without DRAM reads; that time
+  includes L2 reads, so how much of it is decoding is not known. `spread` takes 17.8
+  µs warm and its DRAM floor is 19.0 µs (5.00 MB at 262.6 GB/s, arithmetic), yet it takes 28.0–28.5 µs from DRAM, about
+  178 GB/s (measured: probes:SHA-1426-hc-up-bf12/README.md; the warm rows are noisy). Two unverified candidates: fewer
+  bytes in flight per CTA (15.4 KB loaded before the wait against 20.5 KB), or loading and decoding that do not overlap.
+  Decision experiment: time `spread` cold with the decode removed (the packed bytes only folded together). Near 19 µs says
+  overlap; near 28 µs says the load pattern, and then a form with more bytes in flight is worth one more probe. It
+  runs beside the vLLM lane. At M = 5 `spread` takes 37.8 µs even warm, against 31.4 µs for BF16 from DRAM, so the width kernels
+  would still need BF16 weights or a cheaper decode.
 - **Does the split down width kernel shorten a verify step?** Computing each token's combine and norm once, outside the
   row CTAs, is built and saves 21 µs a mixer in isolation at M = 5 with plain launches (SHA-1336; see "Tried"). Over
   97 mixers that is 2.0 ms at M = 5 and 3.9 ms at M = 8 (unverified arithmetic: isolated plain launches × launches per

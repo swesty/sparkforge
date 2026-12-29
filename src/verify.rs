@@ -3389,14 +3389,15 @@ impl Ctx<'_> {
         // router is copy 0's with rows gids[s] and sets[c][s] swapped, so it picks the same slots in
         // the same order with the same weights, and the experts' bytes are placed at sets[c] as well
         // (each path also copies the shared expert per set). Given the bytes one layer launch reads,
-        // there are enough copies to rotate 3 x L2 when the experts allow it (copies x top-k <=
-        // experts); with fewer, the timing is reported as L2-resident and not used in the estimate.
+        // there are at least 16 copies, and enough to rotate 3 x L2, when the experts allow it (copies x
+        // top-k <= experts). Under 3 x L2 the timing is reported as L2-resident and not used in the
+        // estimate; from there up to 16 copies the row says that part of the weights may stay in L2.
         // No expert ties the cutoff (above), so each copy's selection is its own set.
         // Returns the sets, a router per set, and whether the rotation reaches 3 x L2.
         let l2 = self.p.target.l2_bytes as usize;
         let bench = self.o.bench;
         let rotation = |ws: usize| -> Result<(Vec<Vec<usize>>, Vec<cudarc::driver::CudaSlice<u16>>, bool)> {
-            let copies = if bench { (3 * l2).div_ceil(ws.max(1)) } else { 1 };
+            let copies = if bench { moe::bench_set_count(ws, l2) } else { 1 };
             let sets = moe::bench_sets(&gsel, e, copies);
             let routers = sets.iter().map(|set| Ok(s.memcpy_stod(&moe::swap_rows(&wr, h, &gids, set))?)).collect::<Result<Vec<_>>>()?;
             let (mut lg, mut cn, mut id, mut wt) = (s.alloc_zeros::<f32>(e)?, s.alloc_zeros::<u32>(1)?, s.alloc_zeros::<i32>(topk)?, s.alloc_zeros::<f32>(topk)?);
@@ -3410,7 +3411,8 @@ impl Ctx<'_> {
         };
         // The bench note for a layer row.
         let rotated = |copies: usize, ws: usize, dram: bool| format!(", timed over {copies} expert sets of {:.1} MB{}", ws as f64 / 1e6,
-            if dram { "" } else { " (L2-resident: not a DRAM figure, not used in the estimate)" });
+            if !dram { " (L2-resident: not a DRAM figure, not used in the estimate)" }
+            else if copies < moe::BENCH_MIN_SETS { " (too few experts for 16 sets: some weights may stay in L2)" } else { "" });
         // The bench note on rerunning each set over sentinels (outside the timed region): the first
         // set whose outputs or counters were wrong, if any.
         let rerun = |bad: Option<usize>| match bad {

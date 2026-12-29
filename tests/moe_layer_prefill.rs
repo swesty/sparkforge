@@ -89,9 +89,8 @@ fn flash_next_at_16k_routes_in_512_blocks_of_32_tokens() {
 fn flash_next_at_16k_sizes_the_layer_scratch() {
     let s = layer_plan(16_384).scratch;
     assert_eq!(s.logits, 33_554_432);
-    assert_eq!(s.shared_gate_up, 41_943_040);
-    assert_eq!(s.shared_act, 20_971_520);
-    assert_eq!(s.shared_out, 83_886_080);
+    // One f32 gate per token, and no BF16 rows of the shared expert.
+    assert_eq!(s.shared_gates, 65_536);
     // An E4M3 byte per value and a scale byte per 32, of x and of the activation.
     let quantized = [s.shared_x_values, s.shared_x_scales, s.shared_act_values, s.shared_act_scales];
     assert_eq!(quantized, [41_943_040, 1_310_720, 10_485_760, 327_680]);
@@ -102,7 +101,17 @@ fn flash_next_at_16k_sizes_the_layer_scratch() {
     // Route-table space for the grouped plan's 1,792 M-tiles, four u32 each, and the tile count.
     assert_eq!(layer_plan(16_384).max_tiles, 1_792);
     assert_eq!((s.tiles, s.tile_count), (1_792 * 16, 4));
-    assert_eq!(s.total(), 33_554_432 + 5 * 655_360 + 1_048_576 + 28_672 + 4 + 41_943_040 + 20_971_520 + 83_886_080 + quantized.iter().sum::<u64>());
+    assert_eq!(s.total(), 33_554_432 + 5 * 655_360 + 1_048_576 + 28_672 + 4 + 65_536 + quantized.iter().sum::<u64>());
+}
+
+#[test]
+fn a_shared_width_that_splits_a_gate_and_up_tile_gets_no_layer_plan_and_a_note() {
+    let mut v = raw();
+    v["text_config"]["shared_expert_intermediate_size"] = json!(672);
+    let p = plan_at(&v, 16_384, &GB10);
+    assert!(p.moe_prefill.is_some() && p.moe_layer_prefill.is_none());
+    let n = note_with(&p, "no MoE-layer prefill plan").expect("a note says why");
+    assert!(n.contains("the shared expert is 672 wide, not a multiple of 64 (whole gate and up tiles)"), "{n}");
 }
 
 #[test]
@@ -139,14 +148,14 @@ fn the_layer_tiles_stay_out_of_the_dense_gemm_list() {
     assert!(p.moe_layer_prefill.is_some());
     assert!(p.gemm.is_empty(), "Flash Next plans no per-linear prefill GEMM: {:?}", p.gemm.iter().map(|g| &g.linear).collect::<Vec<_>>());
     assert!(note_with(&p, "prefill for this model is not wired yet").is_some());
-    // The shared expert has one GEMM for each of its two linears, the MXFP8 one that the layer runs, and
-    // no kernel copies its weights.
+    // The shared expert has two MXFP8 GEMMs for each of its two linears, the plain one and the one with the
+    // layer's folded epilogue, and no kernel copies its weights.
     let g = sparkforge::codegen::generate(&p);
-    for e in codegen::MOE_LAYER_SHARED_KERNELS {
+    for e in codegen::MOE_LAYER_CALL_KERNELS.into_iter().chain(codegen::MOE_SHARED_STEP_KERNELS) {
         assert_eq!(g.kernels.iter().filter(|k| k.entry == e && k.status == "generated").count(), 1, "{e}");
     }
     let gemms: Vec<_> = g.kernels.iter().map(|k| k.entry.as_str()).filter(|e| e.starts_with("gemm_") && e.contains("shared")).collect();
-    assert_eq!(gemms, ["gemm_shared_gate_up", "gemm_shared_down"]);
+    assert_eq!(gemms, ["gemm_shared_gate_up", "gemm_shared_down", "gemm_shared_act", "gemm_shared_down_gated"]);
     assert!(!model_cu(&g).contains("mx8_to_bf16"));
 }
 
@@ -206,7 +215,7 @@ fn flash_next_generates_the_layers_gemms_with_the_plans_launch() {
     let l = p.moe_layer_prefill.as_ref().unwrap();
     let g = codegen::generate(&p);
     let src = model_cu(&g);
-    for k in MOE_LAYER_PREFILL_KERNELS.into_iter().chain(codegen::MOE_LAYER_SHARED_KERNELS) {
+    for k in MOE_LAYER_PREFILL_KERNELS.into_iter().chain(codegen::MOE_LAYER_CALL_KERNELS).chain(codegen::MOE_SHARED_STEP_KERNELS) {
         let e = g.kernels.iter().find(|e| e.entry == k).unwrap_or_else(|| panic!("{k} not in the manifest"));
         assert_eq!(e.status, "generated", "{k}");
         assert!(codegen::kernel_body(src, k).is_some(), "{k} has a body in model.cu");
@@ -214,10 +223,23 @@ fn flash_next_generates_the_layers_gemms_with_the_plans_launch() {
     // One block per BM x BN tile of the planned T, the tile's warps and shared memory.
     let (r, gu, dn) = (&l.router, &l.shared_gate_up, &l.shared_down);
     for (name, grid, warps, smem) in [("gemm_moe_router", r.grid(16_384), r.warps, r.smem_bytes), ("gemm_shared_gate_up", gu.grid(16_384), gu.warps, gu.smem_bytes),
-                                      ("gemm_shared_down", dn.grid(16_384), dn.warps, dn.smem_bytes)] {
+                                      ("gemm_shared_down", dn.grid(16_384), dn.warps, dn.smem_bytes), ("quant_mx8_rows_gate", 16_384 / 8, 8, 0),
+                                      ("gemm_shared_act", gu.grid(16_384), gu.warps, gu.smem_bytes), ("gemm_shared_down_gated", dn.grid(16_384), dn.warps, dn.smem_bytes)] {
         let e = g.kernels.iter().find(|e| e.entry == name).unwrap();
         assert_eq!((e.grid, e.block, e.dyn_smem), ([grid, 1, 1], warps * 32, smem), "{name}");
     }
+    // A layer call launches each kernel of its list as the manifest gives it.
+    let launches = layer_launches(l, p.moe_prefill.as_ref().unwrap(), 16_384);
+    for k in codegen::MOE_LAYER_CALL_KERNELS {
+        let (c, e) = (launches.iter().find(|c| c.kernel == k).unwrap(), g.kernels.iter().find(|e| e.entry == k).unwrap());
+        assert_eq!((c.grid, c.block), (e.grid, e.block), "{k}");
+    }
+    assert!(!launches.iter().any(|c| codegen::MOE_SHARED_STEP_KERNELS.contains(&c.kernel)), "a layer call launches no separate step");
+    // Each folded GEMM's source is the plain one's but for its epilogue, and the activation's W boxes.
+    let args = |k: &str| g.kernels.iter().find(|e| e.entry == k).unwrap().args.clone();
+    assert_eq!(args("gemm_shared_act"), codegen::GEMM_MX8_ACT_ARGS);
+    assert_eq!(args("gemm_shared_down_gated"), codegen::GEMM_MX8_GATED_ARGS);
+    assert_eq!(codegen::kernel_body(src, "gemm_shared_act").unwrap().matches("mx8_tma_box(").count(), 3);
     // The router stores f32 pairs.
     let body = |k: &str| codegen::kernel_body(src, k).unwrap();
     assert!(src.contains("gemm_moe_router(const bf16* __restrict__ A, const bf16* __restrict__ W, float* __restrict__ C, int M)"));
@@ -227,7 +249,7 @@ fn flash_next_generates_the_layers_gemms_with_the_plans_launch() {
 
 // ---- 3.3: the device route-table build's host check ----
 
-use sparkforge::moe_prefill::{check_layer, check_shared_plan, check_shared_shape, check_table_build, layer_launches, layer_needs, needs, shared_needs, Bound, Combine, GroupedLayer, LAYER_ARGS, ROUTE_ARGS};
+use sparkforge::moe_prefill::{check_layer, check_shared_plan, check_shared_shape, check_shared_steps, check_table_build, layer_launches, layer_needs, needs, shared_needs, Bound, Combine, GroupedLayer, LAYER_ARGS, ROUTE_ARGS};
 use sparkforge::plan::MoePrefillPlan;
 
 #[test]
@@ -387,7 +409,7 @@ fn a_layer_call_refuses_shared_buffers_of_another_size_or_alignment() {
         assert!(check(arg, &|b| b.addr += align / 2).contains(&format!("is not {align}-byte aligned")), "{arg}");
     }
     // The scratch may be longer, but not shorter.
-    for (arg, bytes, align) in [("shared_x_values", 16_384 * 2560, 16), ("shared_x_scales", 16_384 * 80, 16),
+    for (arg, bytes, align) in [("shared_gates", 16_384 * 4, 4), ("shared_x_values", 16_384 * 2560, 16), ("shared_x_scales", 16_384 * 80, 16),
                                 ("shared_act_values", 16_384 * 640, 16), ("shared_act_scales", 16_384 * 20, 4)] {
         assert_eq!(check(arg, &|b| b.bytes -= 1), format!("{EXPERTS}: {arg} holds {} B, short of the {bytes} B 16384 tokens need", bytes - 1));
         assert!(check(arg, &|b| b.addr += align / 2).contains(&format!("is not {align}-byte aligned")), "{arg}");
@@ -1048,12 +1070,24 @@ fn a_chunk_over_the_grid_height_gets_no_layer_plan_and_a_call_over_it_is_refused
     let f = fakes(&g);
     let x = experts(&g, &f);
     check_layer(&l, &g, &x, 65_535, Combine::Atomic, &bind_layer(&l, &g, 65_535)).unwrap();
-    assert_eq!(layer_launches(&l, &g, 65_535).iter().find(|c| c.kernel == "silu_mul").unwrap().grid, [1, 65_535, 1]);
-    // A plan stretched past it is refused before any launch, naming the kernel.
-    let (mut l, mut g) = (l, g);
-    (l.tokens, g.tokens) = (65_536, 65_536);
-    let e = format!("{:#}", check_layer(&l, &g, &x, 65_536, Combine::Atomic, &bind_layer(&l, &g, 65_536)).unwrap_err());
-    assert!(e.contains("a 65536-token call launches silu_mul on a grid of 1 x 65536 x 1 with 256 threads"), "{e}");
+    // Only the shared expert's separate steps launch silu_mul. A plan stretched past the limit is refused
+    // before they launch, naming the kernel.
+    check_shared_steps(&l, 65_535, 65_535 * 2560, 5120).unwrap();
+    let mut l = l;
+    l.tokens = 65_536;
+    let e = format!("{:#}", check_shared_steps(&l, 65_536, 65_536 * 2560, 5120).unwrap_err());
+    assert_eq!(e, "65536 tokens launch silu_mul over CUDA's grid height of 65535");
+}
+
+#[test]
+fn the_separate_steps_refuse_a_chunk_x_or_gate_that_is_not_the_plans() {
+    let (l, _) = plans(4096);
+    let e = |t, x, gate| format!("{:#}", check_shared_steps(&l, t, x, gate).unwrap_err());
+    check_shared_steps(&l, 4096, 4096 * 2560, 5120).unwrap();
+    assert_eq!(e(0, 2560, 5120), "the shared expert's steps take 1 to 4096 tokens, not 0");
+    assert_eq!(e(4097, 4097 * 2560, 5120), "the shared expert's steps take 1 to 4096 tokens, not 4097");
+    assert_eq!(e(2, 5119, 5120), "x holds 5119 values; 2 rows of 2560 need 5120");
+    assert_eq!(e(2, 5120, 5118), "the shared gate holds 5118 B; 2560 BF16 is 5120 B");
 }
 
 #[test]

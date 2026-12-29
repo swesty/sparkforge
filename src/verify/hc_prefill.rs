@@ -4,10 +4,11 @@
 use super::moe_prefill::par_map;
 use super::{cfg, gemm_row, kernel, max_err_scaled, time_us_cold, to_f32, Ctx};
 use crate::bf12::{self, Layout};
-use crate::codegen::{HC_PREFILL_KERNELS, HC_PREFILL_UNPACK_KERNEL};
+use crate::codegen::{hc_prefill_launches, HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_UNPACK_KERNEL};
 use crate::hc::{bf16_round, bf2f, f2bf};
 use crate::hc_prefill::{DownWeights, HcPrefill, MixerChunk, MixerWeights, PackedRows, Pending};
 use crate::input_prefill::Span;
+use crate::plan::HcPrefillPlan;
 use anyhow::{ensure, Result};
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DeviceRepr, PushKernelArg};
 use std::ops::Range;
@@ -17,6 +18,8 @@ use std::sync::Arc;
 const LENGTHS: [usize; 5] = [1, 100, 127, 128, 129];
 /// Both halves of every output word before a call: a NaN, so a value the call skips fails its check.
 const POISON: u16 = 0xffff;
+/// Largest error of a norm factor, relative to its token's largest. Summing 2,560 squares in f32 errs by about 1e-7.
+const FACTOR_TOLERANCE: f64 = 1e-5;
 const ROW: &str = "hc prefill mixer";
 /// Tokens the decode kernels run one by one.
 const DECODED: usize = 100;
@@ -84,8 +87,8 @@ impl Packed {
     }
 }
 
-/// The operands on the device, and the outputs, each a whole token tile longer than the longest chunk's:
-/// a tile that starts at the chunk's last token still ends one row short of the buffer.
+/// The operands on the device, and the outputs. Those of the length checks are a whole token tile longer than
+/// the longest chunk's: a tile that starts at the chunk's last token still ends one row short of the buffer.
 struct Device {
     state: CudaSlice<u16>,
     block: CudaSlice<u16>,
@@ -123,8 +126,8 @@ struct Outputs {
 }
 
 impl Device {
-    fn new(s: &Arc<CudaStream>, x: &Host, shape: &Shape, plan: &crate::plan::HcPrefillPlan) -> Result<Self> {
-        let rows = (plan.tokens + plan.down.tokens.max(plan.up.tokens)) as usize;
+    /// Outputs of `rows` tokens, and partial sums for a call of `call` tokens plus `spare` elements.
+    fn new(s: &Arc<CudaStream>, x: &Host, shape: &Shape, plan: &HcPrefillPlan, rows: usize, call: u32, spare: usize) -> Result<Self> {
         let packed = if plan.unpack {
             Some(([Packed::new(s, &x.w_down, shape.l)?, Packed::new(s, &x.w_inject, shape.s)?], s.alloc_zeros((shape.l + shape.s + 1) * shape.wide())?))
         } else {
@@ -134,7 +137,7 @@ impl Device {
             state: s.memcpy_stod(&x.state)?, block: s.memcpy_stod(&x.block)?, injection: s.memcpy_stod(&x.injection)?, norm: s.memcpy_stod(&x.norm)?,
             w_down: s.memcpy_stod(&x.w_down)?, w_inject: s.memcpy_stod(&x.w_inject)?, w_up: s.memcpy_stod(&x.w_up)?, packed,
             state_out: s.alloc_zeros(rows * shape.wide())?, factors: s.alloc_zeros(rows * shape.s)?,
-            partials: s.alloc_zeros(plan.partial_bytes(plan.tokens) as usize / 4 + shape.np)?,
+            partials: s.alloc_zeros(plan.partial_bytes(call) as usize / 4 + spare)?,
             activated: s.alloc_zeros(rows * shape.l)?, injection_out: s.alloc_zeros(rows * shape.s)?, out: s.alloc_zeros(rows * shape.h)?,
         })
     }
@@ -207,12 +210,17 @@ fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// The kernels a mixer launches.
+fn covers(plan: &HcPrefillPlan) -> Vec<&'static str> {
+    hc_prefill_launches(plan).into_iter().chain(plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).collect()
+}
+
 impl Ctx<'_> {
     pub(super) fn hc_prefill(&mut self) -> Result<()> {
         let (p, g, e) = (self.p, self.g, self.e);
         let Some(plan) = p.hc_prefill.as_ref() else { return Ok(()) };
         // A kernel missing from the manifest or the module gets no row, which `verify` fails.
-        if HC_PREFILL_KERNELS.iter().chain(plan.unpack.then_some(&HC_PREFILL_UNPACK_KERNEL)).any(|k| kernel(g, e, k).is_none()) {
+        if covers(plan).iter().any(|k| kernel(g, e, k).is_none()) {
             return Ok(());
         }
         let run = HcPrefill::new(p, g, e)?;
@@ -231,9 +239,11 @@ impl Ctx<'_> {
         };
         // A state that passes through keeps its zeros' signs.
         (host.state[0], host.state[1]) = (0x8000, 0x0000);
-        let mut dev = Device::new(&s, &host, &shape, plan)?;
+        let rows = longest + plan.down.tokens.max(plan.up.tokens) as usize;
+        let mut dev = Device::new(&s, &host, &shape, plan, rows, plan.tokens, shape.np)?;
 
         let mut all = 0f64;
+        let (combine, down) = if plan.one_pass { (HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_KERNEL) } else { ("hc_prefill_combine", "hc_prefill_down") };
         for tokens in LENGTHS.into_iter().filter(|&t| t < longest).chain([longest]) {
             let mut errs = [0f64; 4];
             for kind in [Kind::First, Kind::Combining, Kind::Final] {
@@ -245,11 +255,12 @@ impl Ctx<'_> {
             if plan.unpack {
                 self.push(HC_PREFILL_UNPACK_KERNEL, case("every weight bitwise"), errs[0], None, 0.0);
             }
-            self.push("hc_prefill_combine", case("every value and factor"), errs[1], None, 0.0);
-            self.push("hc_prefill_down", case("sampled rows and columns"), errs[2], None, 0.0);
+            self.push(combine, case("every value and factor"), errs[1], None, 0.0);
+            self.push(down, case("sampled rows and columns"), errs[2], None, 0.0);
             self.push("hc_prefill_up", case("sampled rows and columns"), errs[3], None, 0.0);
             all = errs.iter().fold(all, |a, &b| a.max(b));
         }
+        all = all.max(self.mixer_exact_buffers(&run, &host, &shape)?);
         all = all.max(self.mixer_split(&run, &host, &mut dev, &shape)?);
         if self.o.bench {
             self.mixer_bench(&run, &dev, &shape, all)?;
@@ -320,7 +331,9 @@ impl Ctx<'_> {
                 max_err_scaled(&to_f32(got), &want)
             };
             let factors: Vec<f64> = got.chunks_exact(h).map(|c| 1.0 / (c.iter().map(|&v| bf2f(v).powi(2)).sum::<f64>() / h as f64 + eps).sqrt()).collect();
-            state_err.max(max_err_scaled(&o.factors[t * sn..][..sn], &factors))
+            // The factors are f32 arithmetic on the rounded state, so the tolerance for BF16 outputs would hide a wrong sum.
+            let factor_err = max_err_scaled(&o.factors[t * sn..][..sn], &factors);
+            if factor_err > FACTOR_TOLERANCE { f64::INFINITY } else { state_err.max(factor_err) }
         }));
 
         // Token t's normalized streams, from the device's combined state and factors.
@@ -329,6 +342,17 @@ impl Ctx<'_> {
                 let u = bf2f(o.state[t * wide + i]) * f64::from(o.factors[t * sn + i / h]);
                 f2bf(u + u * f64::from(x.norm[i]))
             }).collect()
+        };
+        // Token t's products with rows of `w`. The one pass rounds bf16(c + c norm) and applies each stream's factor to its
+        // sum; otherwise the factor is inside the rounding, as in decode.
+        let one_pass = run.plan.one_pass;
+        let products = |t: usize, w: &[u16], rows: &[usize]| -> Vec<f64> {
+            let (n, f): (Vec<f64>, Vec<f64>) = if one_pass {
+                ((0..wide).map(|i| { let c = bf2f(o.state[t * wide + i]); bf16_round(c + c * f64::from(x.norm[i])) }).collect(), (0..sn).map(|q| f64::from(o.factors[t * sn + q])).collect())
+            } else {
+                (f64s(&normalized(t)), vec![1.0; sn])
+            };
+            rows.iter().map(|&r| (0..sn).map(|q| f[q] * n[q * h..][..h].iter().zip(&w[r * wide + q * h..][..h]).map(|(a, &b)| a * bf2f(b)).sum::<f64>()).sum()).collect()
         };
         let activate = |y: f64| { let v = bf16_round(y) / sn as f64; v * sigmoid(v) };
         let mut rows = vec![0, 1, 127, 128, tokens / 2, tokens.saturating_sub(2), tokens - 1];
@@ -339,10 +363,10 @@ impl Ctx<'_> {
         let mut up = 0f64;
         for &t in &rows {
             let n = normalized(t);
-            let want: Vec<f64> = gemm_row(&n, &x.w_down, l).into_iter().map(activate).collect();
+            let want: Vec<f64> = products(t, &x.w_down, &(0..l).collect::<Vec<_>>()).into_iter().map(activate).collect();
             down = down.max(max_err_scaled(&to_f32(&row(&o.activated, t, l)), &want));
             if kind != Kind::Final {
-                down = down.max(max_err_scaled(&to_f32(&row(&o.injection, t, sn)), &gemm_row(&n, &x.w_inject, sn)));
+                down = down.max(max_err_scaled(&to_f32(&row(&o.injection, t, sn)), &products(t, &x.w_inject, &(0..sn).collect::<Vec<_>>())));
             }
             let logits = gemm_row(&row(&o.activated, t, l), &x.w_up, wide);
             let want: Vec<f64> = (0..h).map(|c| (0..sn).map(|q| sigmoid(bf16_round(logits[q * h + c])) * bf2f(n[q * h + c])).sum::<f64>() / sn as f64).collect();
@@ -352,15 +376,14 @@ impl Ctx<'_> {
         let columns = |n: usize| (0..16).map(move |i| i * (n - 1) / 15);
         let dot = |a: &[u16], b: &[u16]| a.iter().zip(b).map(|(&a, &b)| bf2f(a) * bf2f(b)).sum::<f64>();
         let every = par_map(tokens, |t| {
-            let n = normalized(t);
             let (act, inj) = (&o.activated[t * l..][..l], &o.injection[t * sn..][..sn]);
             let got: Vec<u16> = columns(l).map(|c| act[c]).collect();
-            let want: Vec<f64> = columns(l).map(|c| activate(dot(&n, &x.w_down[c * wide..][..wide]))).collect();
+            let want: Vec<f64> = products(t, &x.w_down, &columns(l).collect::<Vec<_>>()).into_iter().map(activate).collect();
             let err = max_err_scaled(&to_f32(&got), &want);
             if kind == Kind::Final {
                 return err;
             }
-            let want: Vec<f64> = (0..sn).map(|c| dot(&n, &x.w_inject[c * wide..][..wide])).collect();
+            let want = products(t, &x.w_inject, &(0..sn).collect::<Vec<_>>());
             err.max(max_err_scaled(&to_f32(inj), &want))
         });
         down = down.max(worst(every));
@@ -377,12 +400,36 @@ impl Ctx<'_> {
         Ok([past(unpack, clean[0]), past(combine, clean[1]), past(down, clean[2]), past(up, clean[3])])
     }
 
+    /// One token and two token tiles, the second of one row, in buffers of exactly those rows, on states
+    /// whose small squares are lost if a kernel adds them one by one to a large sum: in every stream 16
+    /// at elements 0, 8, 16 and 24, and 1/256 elsewhere.
+    fn mixer_exact_buffers(&mut self, run: &HcPrefill, x: &Host, shape: &Shape) -> Result<f64> {
+        let s = self.e.stream().clone();
+        let covers = covers(run.plan);
+        let mut all = 0f64;
+        for tokens in [1, run.plan.down.tokens as usize + 1].into_iter().filter(|&t| t <= run.plan.tokens as usize) {
+            let host = Host {
+                state: (0..tokens * shape.wide()).map(|i| f2bf(if i % shape.h < 32 && i % 8 == 0 { 16.0 } else { 1.0 / 256.0 })).collect(),
+                block: x.block[..tokens * shape.h].to_vec(), injection: x.injection[..tokens * shape.s].to_vec(), norm: x.norm.clone(),
+                w_down: x.w_down.clone(), w_inject: x.w_inject.clone(), w_up: x.w_up.clone(),
+            };
+            let mut dev = Device::new(&s, &host, shape, run.plan, tokens, tokens as u32, 0)?;
+            let mut err = 0f64;
+            for kind in [Kind::First, Kind::Combining, Kind::Final] {
+                err = worst(self.mixer_against_f64(run, &host, &mut dev, shape, tokens, kind)?.to_vec()).max(err);
+            }
+            self.push_covering(ROW, &covers, format!("{tokens} tok in buffers of exactly that size, large and tiny squares: every stage"), err, None, 0.0);
+            all = all.max(err);
+        }
+        Ok(all)
+    }
+
     /// A chunk in two parts, and a second whole run, give the first whole run's outputs bitwise, at 100
     /// tokens and at the plan's; and at 100 tokens, or the plan's if fewer, the chunk agrees with the
     /// decode kernels run token by token.
     fn mixer_split(&mut self, run: &HcPrefill, x: &Host, dev: &mut Device, shape: &Shape) -> Result<f64> {
         let s = self.e.stream().clone();
-        let covers: Vec<&str> = HC_PREFILL_KERNELS.into_iter().chain(run.plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).collect();
+        let covers = covers(run.plan);
         let longest = run.plan.tokens as usize;
         let short = longest.min(DECODED);
         let mut lengths = vec![(short, vec![1, 37, 99])];
@@ -481,8 +528,6 @@ impl Ctx<'_> {
         let tflops = |n: usize, k: usize, us: f64| 2.0 * (t * n * k) as f64 / us / 1e6;
         // SAFETY: the ranges are `dev`'s live allocations, checked above.
         let mixer = time_us_cold(&s, ev, || unsafe { run.mixer(&w, &c, tokens) })?;
-        let combine = time_us_cold(&s, ev, || unsafe { run.combine(&c, tokens) })?;
-        let down = time_us_cold(&s, ev, || unsafe { run.down(&w, &c, tokens) })?;
         let up = time_us_cold(&s, ev, || unsafe { run.up(&w, &c, tokens) })?;
         let (n, matrix) = (shape.l + shape.s, |rows: usize| rows * wide * 2);
         let mut bytes = 0;
@@ -494,13 +539,24 @@ impl Ctx<'_> {
         }
         // DRAM traffic: the streams, the block output and the weights. The low-rank rows and the factors
         // are under 11 MB, and the partial sums are read back from L2.
-        let rows = [matrix(t) * 2 + t * h * 2, matrix(t) + matrix(n), matrix(t) + matrix(shape.l) + t * h * 2];
-        self.push("hc_prefill_combine", format!("{t} tok: bench, {combine}"), err, Some(combine.median), rows[0] as f64);
-        self.push("hc_prefill_down", format!("{t} tok: bench, {:.1} TFLOP/s, {down}", tflops(n, wide, down.median)), err, Some(down.median), rows[1] as f64);
-        self.push("hc_prefill_up", format!("{t} tok: bench, {:.1} TFLOP/s, {up}", tflops(shape.l, wide, up.median)), err, Some(up.median), rows[2] as f64);
-        bytes += rows.iter().sum::<usize>();
+        let (combined, up_bytes) = (matrix(t) * 2 + t * h * 2, matrix(t) + matrix(shape.l) + t * h * 2);
+        if run.plan.one_pass {
+            let both = time_us_cold(&s, ev, || unsafe { run.combine_down(&w, &c, tokens) })?;
+            let read = combined + matrix(n);
+            self.push(HC_PREFILL_ONE_PASS_KERNEL, format!("{t} tok: bench, {:.1} TFLOP/s, {both}", tflops(n, wide, both.median)), err, Some(both.median), read as f64);
+            bytes += read;
+        } else {
+            let combine = time_us_cold(&s, ev, || unsafe { run.combine(&c, tokens) })?;
+            let down = time_us_cold(&s, ev, || unsafe { run.down(&w, &c, tokens) })?;
+            let read = matrix(t) + matrix(n);
+            self.push("hc_prefill_combine", format!("{t} tok: bench, {combine}"), err, Some(combine.median), combined as f64);
+            self.push("hc_prefill_down", format!("{t} tok: bench, {:.1} TFLOP/s, {down}", tflops(n, wide, down.median)), err, Some(down.median), read as f64);
+            bytes += combined + read;
+        }
+        self.push("hc_prefill_up", format!("{t} tok: bench, {:.1} TFLOP/s, {up}", tflops(shape.l, wide, up.median)), err, Some(up.median), up_bytes as f64);
+        bytes += up_bytes;
         let mixers = self.p.model.hybrid.as_ref().expect("a mixer prefill plan has a hybrid model").hc_mixers() - 1;
-        let covers: Vec<&str> = HC_PREFILL_KERNELS.into_iter().chain(run.plan.unpack.then_some(HC_PREFILL_UNPACK_KERNEL)).collect();
+        let covers = covers(run.plan);
         self.push_covering(ROW, &covers, format!("{t} tok: bench, one mixer {:.2} ms, {mixers} mixers {:.3} s, {mixer}", mixer.median / 1e3, mixer.median * f64::from(mixers) / 1e6),
             err, Some(mixer.median), bytes as f64);
         Ok(())

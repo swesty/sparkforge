@@ -10,9 +10,8 @@ to each table. Nothing here was re-measured when this page was written.
 
 **Conclusion.** On Qwen3.8 Flash Next at batch 1 and a 4K context, sparkforge decodes 11–12% faster than vLLM without
 speculation (31.5–31.8 tok/s against 28.33), and 26–27% slower than vLLM's production recipe, which uses speculative
-decoding (43.0). Its last measured time to first token is two orders of magnitude behind, from when `generate` fed a
-prompt through the decode graph token by token. It now runs prompts in chunks with prompt kernels, not yet timed on
-the checkpoint (SHA-1361).
+decoding (43.0). A cold 16K prompt reaches its first token in 3.03 s against vLLM's 4.70 s, 1.55× faster and twice the
+project's 1.5 s target.
 
 The comparison is on one DGX Spark (spark-5, GB10, driver 580.178.04, CUDA 13.0), the model
 `Qwen3.8-Flash-Next-NVFP4`, greedy decoding, 256 output tokens, and the same pre-tokenized prompts for
@@ -55,7 +54,7 @@ How to read the table:
 | prompt | vLLM, MTP off | vLLM, MTP on | sparkforge | source |
 |---|---|---|---|---|
 | 4K | 1.22 s | 1.38 s | 140 s | probes §2, §3, §5 |
-| 16K | 4.70 s | 4.98 s | not measured | probes §6 (SHA-914) |
+| 16K | 4.70 s | 4.98 s | **3.03 s** at `f0842da` | probes §6 (SHA-914), `runs/2026-12-28-SHA-1361-ckpt-16k-harness-1`, `-2` |
 | 32K | 9.62 s | 10.1 s | 1,129 s | probes §2, §3, §5 |
 | 128K | not measured cold | not measured cold | about 2 h (7,585 s at `d73117e`) | probes §2, §3 |
 
@@ -64,9 +63,37 @@ not comparable with the zero-hit rows above: 37.1 s with MTP off and 39.2 s with
 cold figure is still to be measured. Every other vLLM value in this table is a first run that reported 0 prefix-cache hits
 (0 / 4,096, 0 / 16,384 and 0 / 32,768 prompt tokens, with MTP off and on; `summary.md` in each probes run directory).
 
-sparkforge's numbers were measured before the 12-bit storage. They are high because `generate` then fed each prompt token
-through the decode graph one at a time, which is now `--token-by-token`. By default it runs a prompt in chunks of up to
-16,384 tokens with the kernels in section 5. That is not timed on the checkpoint yet (SHA-1361). The bar for the project is a 16K cold prefill under 1.5 s against vLLM's 4.70 s; the compute floor is about 0.74 s (SHA-914).
+sparkforge's 4K, 32K and 128K numbers were measured before the 12-bit storage, when `generate` fed each prompt token through
+the decode graph one at a time, which is now `--token-by-token`. By default it runs a prompt in chunks of up to 16,384 tokens
+with the kernels in section 5. The bar for the project is a 16K cold prefill under 1.5 s; the compute floor is about 0.74 s (SHA-914).
+
+**The 16K prompt in chunks** (SHA-1361; spark-5, 2026-12-28, sparkforge `f0842da`, checkpoint `6909a5be`, the page cache dropped
+before each process, nothing else on the GPU; sparkforge-probes `SHA-1361-flash-next-prefill`, `checkpoint/`):
+
+| prompt | to the first token | of it reading PLE rows from the SSD | runs |
+|---|---|---|---|
+| the harness's, one repeated passage: vLLM's 4.70 s | 3,027 and 3,029 ms | 43 and 48 ms | `ckpt-16k-harness-1`, `-2` |
+| prose, sparkforge's own docs (1,693 distinct tokens) | 3,209 to 3,216 ms | 216 to 222 ms | `ckpt-16k-prose-4`, `-5`, `-6` |
+
+The harness prompt warm takes 2,992 ms, and 2,048 tokens take 624 ms (means of 3). vLLM's figure is one run, from another session.
+`main` has since moved the shared expert to MXFP8 (SHA-1349) and folded its six kernels into three (SHA-1429). Timed alone, those made
+it 27 and 70 ms faster over the 48 layers; the prompt has not been timed again.
+
+A node-level trace of the prose prompt (`ckpt-16k-prose-nsys`; one brief CPU reading above the limit, so read the shares, not the last digit):
+
+| part of the chunk | ms | share |
+|---|---|---|
+| HyperConnection mixers (96) | 949 | 33% |
+| routed experts' GEMMs (48 layers) | 826 | 28% |
+| GDN with its projections (36 layers) | 529 | 18% |
+| QSA with its projections (12 layers) | 332 | 11% |
+| shared expert, router, routing, quantizing inputs, PLE, embedding, head | 273 | 9% |
+| no kernel running | 0.1 | 0% |
+
+- **Conclusion:** the 1.5 s target needs kernels about twice as fast. Better scheduling cannot help, because some kernel runs for
+  all but 0.1 ms of the 2,909 ms.
+- **PLE rows stay on the SSD.** The read costs at most 0.22 s of 3.21 s. The resident table would save that, but takes 28.8 GB
+  more memory. A prompt of one chunk waits for the whole read before its first kernel, though only layer 1 needs the rows.
 
 ### Other engines (self-reported, not reproduced here)
 
@@ -294,9 +321,9 @@ against a planner ceiling of 25.3; NVFP4 39.4 tok/s against 43.5.
 
 ## 5. What is merged and what is not
 
-As of `6a6e832` (2026-12-28), `main` has the Flash Next decode runtime, a kernel for every stage of a 16K prompt, and a runner
-that chains them. The largest piece missing is `generate` calling that runner. The times at 16K are kernels timed alone in
-`verify --bench` and added up over the layers that use them; none of them is a measured prompt.
+As of `699cf2b` (2026-12-28), `main` has the Flash Next decode runtime, a kernel for every stage of a 16K prompt, and a runner
+that chains them, which `generate` calls. The times at 16K in this table are kernels timed alone in `verify --bench` and added up
+over the layers that use them; section 1 has the measured prompt.
 
 | work | ticket | state | where |
 |---|---|---|---|
@@ -309,14 +336,15 @@ that chains them. The largest piece missing is `generate` calling that runner. T
 | Decode GEMVs for 2 to 8 rows, for speculative decoding | SHA-979, SHA-1336 | merged; not used by the engine yet | PRs #160, #205 |
 | MTP speculative decoding | SHA-775 | in progress | |
 | `gemv_gdn_in_proj` in 960-thread, 15 KB blocks (close to the bandwidth probe's best, 1,024 threads and 16 KB) | SHA-974 | tried, not built: 7 µs a launch faster alone, 0.13 ms a step slower | [`gemv-m1.md`](../knowledge/playbooks/gemv-m1.md), "Tried" |
-| MoE gate/up and down, MXFP8 waves | SHA-804, SHA-943 | open | |
-| Prompt: MoE layer, 1,077 ms at 16K (routed experts 866) | SHA-759, SHA-777, SHA-1323, SHA-1349 | merged | PRs #155, #163, #170; shared expert on MXFP8, SHA-1349 |
+| MoE gate/up and down | SHA-804 | tried, kernels unchanged: no version made the layer or the step faster | [`moe-grouped-gemv.md`](../knowledge/playbooks/moe-grouped-gemv.md), "Tried" |
+| MXFP8 waves | SHA-943 | open | |
+| Prompt: MoE layer, 991 ms at 16K (routed experts 853, shared expert 84) | SHA-759, SHA-777, SHA-1323, SHA-1349, SHA-1429 | merged | PRs #155, #163, #170, #214; shared expert in three kernels, SHA-1429 |
 | Prompt: MXFP8 projections, 163–179 TFLOP/s at 16K (`shared_down` 112) | SHA-776, SHA-1352 | merged | PRs #173, #178 |
 | Prompt: HyperConnection mixers, 0.80–0.85 s at 16K | SHA-1360 | merged | PR #194 |
 | Prompt: embedding and PLE, about 22 ms at 16K | SHA-1364 | merged | PR #191 |
 | Prompt: QSA sparse attention, 187 ms at 16K | SHA-757 | merged | PR #200 (`14d9722`) |
 | Prompt: Gated DeltaNet, 126–129 ms at 16K | SHA-778 | merged | PR #204 (`ddcbba7`) |
-| Prompt: chunk runner | SHA-1361 | runs in `generate`, checked on small random models; not yet run on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`) |
+| Prompt: chunk runner, 3.03 s to the first token at 16K | SHA-1361 | merged, runs in `generate`; checked layer by layer on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`), #215 (`f0842da`) |
 | Correctness gate and logprob harness against the fleet stack | SHA-773 | `sparkforge gate` merged; ticket still open | PR #133 |
 
 SHA-774's open items against its own done-when: the 28 tok/s gate at 128K (met at 4K and 32K since SHA-915, not re-measured at 128K) and
@@ -357,7 +385,8 @@ different days). The MoE layer bench moved to DRAM-rotated weight sets in PR #45
 in PR #53, so rows before and after those PRs differ. SHA-1319 made that eviction read instead of write: select times at 2,051
 and 32K tokens from before it are about 2% and 3% high. SHA-1341 made every rotated row evict L2 before its warm-ups: isolated
 times of short rows from before it are up to about 13% low, and rows of more than about 40 MB move by 4% or less
-(`knowledge/bench-timing.md` has each row's error and new time). The vLLM engine shares the GPU and some runs were discarded when it was
+(`knowledge/bench-timing.md` has each row's error and new time). SHA-804 made the MoE layer bench rotate over at least 16 expert
+sets: Flash Next's isolated and PDL-chained MoE layer times from before it are about 12% and 15% low. The vLLM engine shares the GPU and some runs were discarded when it was
 busy. Full-model runs stop the vLLM lane on spark-5 and need approval each time.
 
 Per-kernel history, with the PR behind each number, is in [kernels.md](kernels.md).

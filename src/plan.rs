@@ -195,7 +195,7 @@ pub struct Fp4Gemv {
 }
 
 /// Prefill GEMM tile choice for mma.sync on SM121.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GemmTile {
     pub linear: String,
     pub m: u32,
@@ -795,7 +795,7 @@ pub const MOE_ROUTE_BLOCK: u32 = 32;
 /// device, and the shared expert on its MXFP8 weights. The router's tile comes from the BF16 prefill
 /// GEMM's tile search at M = T and lives only here, never in `Plan::gemm` (design.md D7); the shared
 /// expert runs the plan's own MXFP8 GEMMs.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MoeLayerPrefillPlan {
     /// Most tokens one layer call takes: the grouped plan's T.
     pub tokens: u32,
@@ -839,10 +839,8 @@ pub struct MoeLayerScratch {
     pub slot_row: u64,
     pub tiles: u64,
     pub tile_count: u64,
-    /// BF16 `[T][2 x shared width]`, `[T][shared width]` and `[T][H]`.
-    pub shared_gate_up: u64,
-    pub shared_act: u64,
-    pub shared_out: u64,
+    /// F32 `[T]`: each token's shared-expert gate.
+    pub shared_gates: u64,
     /// The quantized x and the quantized activation: an E4M3 byte per value, a UE8M0 byte per 32.
     pub shared_x_values: u64,
     pub shared_x_scales: u64,
@@ -858,14 +856,14 @@ impl MoeLayerScratch {
         MoeLayerScratch {
             logits: t * e * 4, ids: t * k * 4, weights: t * k * 4, counts: u64::from(blocks) * e * 4,
             row_token: t * k * 4, row_weight: t * k * 4, slot_row: t * k * 4, tiles: max_tiles * 16, tile_count: 4,
-            shared_gate_up: t * 2 * si * 2, shared_act: t * si * 2, shared_out: t * h * 2,
+            shared_gates: t * 4,
             shared_x_values: t * h, shared_x_scales: t * h / 32, shared_act_values: t * si, shared_act_scales: t * si / 32,
         }
     }
 
     pub fn total(&self) -> u64 {
         self.logits + self.ids + self.weights + self.counts + self.row_token + self.row_weight + self.slot_row + self.tiles + self.tile_count
-            + self.shared_gate_up + self.shared_act + self.shared_out
+            + self.shared_gates
             + self.shared_x_values + self.shared_x_scales + self.shared_act_values + self.shared_act_scales
     }
 }
@@ -915,6 +913,11 @@ pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefil
     // thread of one block (codex-review fp:d2f0092d5750).
     if g.tokens > CUDA_MAX_GRID_Y {
         missing.push(format!("a {}-token chunk is over CUDA's grid height of {CUDA_MAX_GRID_Y}, one token per row of the shared silu_mul", g.tokens));
+    }
+    // A block of the folded gate·up GEMM holds as many up columns as gate columns, half a tile of each.
+    let half = MX8_GEMM_TILE.1 / 2;
+    if !e.shared_intermediate.is_multiple_of(half) {
+        missing.push(format!("the shared expert is {} wide, not a multiple of {half} (whole gate and up tiles)", e.shared_intermediate));
     }
     if e.num_experts.div_ceil(32) * 32 > 1024 {
         missing.push(format!("{} experts are over the route scan's one block of 1,024 threads", e.num_experts));
@@ -1051,6 +1054,10 @@ pub struct HcPrefillPlan {
     pub up: HcPrefillTile,
     /// The plan stores down weights in 12 bits, so `hc_prefill_unpack` rebuilds a mixer's first.
     pub unpack: bool,
+    /// `hc_prefill_combine_down` replaces the combine and the down kernel ([`Plan::with_hc_one_pass`]).
+    /// Faster, but it applies the norm factor after a BF16 rounding that decode does after the factor.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub one_pass: bool,
 }
 
 /// One block of a mixer prefill product: `tokens` rows, `k` elements of K per step.
@@ -1124,7 +1131,7 @@ fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, t: &Target, notes: 
     let tile = |threads: u32, smem: u64, blocks_per_sm: u32| HcPrefillTile { tokens: tile, k, stages, threads, smem_bytes: smem as u32, blocks_per_sm };
     Some(HcPrefillPlan {
         tokens, hidden, streams, lowrank, combine_blocks: HC_PREFILL_ROW_BLOCKS_PER_SM * t.sm_count,
-        down: tile(down_threads, down_smem, 1), up: tile(up_threads, up_smem, 2), unpack,
+        down: tile(down_threads, down_smem, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass: false,
     })
 }
 
@@ -2559,6 +2566,24 @@ fn packs_down(m: &ModelSpec, ls: &[Linear], t: &Target, storage: Bf16Storage) ->
         }
     }
     Ok((packed, kept))
+}
+
+impl Plan {
+    /// This plan with the mixers' combine and down product in one pass over the streams
+    /// (`hc_prefill_combine_down`). Off by default: its rounding differs from decode's.
+    pub fn with_hc_one_pass(mut self) -> anyhow::Result<Plan> {
+        let Some(x) = &mut self.hc_prefill else {
+            let why = self.notes.iter().find(|n| n.starts_with("no mixer prefill plan"));
+            anyhow::bail!("the one-pass mixer needs a mixer prefill plan: {}", why.map_or("this model has no HyperConnection mixers", |n| n));
+        };
+        if !x.one_pass {
+            // A factor per token and a sum of squares per token and 8 elements of a step follow the stages.
+            let smem = x.down.smem_bytes + x.down.tokens * (1 + x.down.k / 8) * 4;
+            anyhow::ensure!(smem <= self.target.smem_per_block_optin, "hc_prefill_combine_down needs {smem} B of shared memory, a block has {} B", self.target.smem_per_block_optin);
+            (x.down.smem_bytes, x.one_pass) = (smem, true);
+        }
+        Ok(self)
+    }
 }
 
 /// `build` with BF16 storage chosen (`Bf16Storage`). `Checkpoint` gives `build`'s plan and never

@@ -262,6 +262,12 @@ enum Cmd {
         /// With --mtp, the MTP prefill then runs beside each step instead of after the chunks
         #[arg(long)]
         token_by_token: bool,
+        /// Flash Next: run the prompt's HyperConnection combine and down product in one pass over the
+        /// streams. Faster, but it applies the norm factor after a BF16 rounding, where decode applies
+        /// it before. Not the default: its effect on the model's answers is not proven yet. Not with
+        /// --mtp, whose prompt pass has not been checked with it
+        #[arg(long, conflicts_with_all = ["token_by_token", "mtp"])]
+        hc_one_pass: bool,
         #[arg(long, default_value = "/usr/local/cuda/include")]
         cuda_include: String,
         /// Also write the --bench-ctx timings (every step, median, tok/s, ceiling) and the
@@ -284,7 +290,7 @@ enum Cmd {
         /// position's top-1 token, the logprob of the token a decode consumed or a score names and,
         /// on request, the residual stream at every layer boundary. Protocol: `sparkforge::serve`.
         /// Diagnostics go to stderr.
-        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "token_by_token", "json", "no_pdl", "mtp", "mtp_index_share", "ple"])]
+        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "token_by_token", "hc_one_pass", "json", "no_pdl", "mtp", "mtp_index_share", "ple"])]
         serve_steps: bool,
         /// With --serve-steps: positions the KV cache holds, the longest prefill plus its decode
         /// steps [default: 8192, or max_position_embeddings if smaller]
@@ -433,7 +439,7 @@ fn speculate_flash_next(
 #[allow(clippy::too_many_arguments)]
 fn generate_flash_next(
     spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
-    tokenizer: Option<&std::path::Path>, bench_prefill: &[usize], token_by_token: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
+    tokenizer: Option<&std::path::Path>, bench_prefill: &[usize], token_by_token: bool, hc_one_pass: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
 ) -> Result<()> {
     use sparkforge::engine::{binding::Buffer, chunk::ChunkRunner, graph::DecodeGraph, memory::DecodeMemory,
         ple::PleHash, prefill::{ChunkPlan, CHUNK_TOKENS}, program::DecodeProgram};
@@ -447,6 +453,7 @@ fn generate_flash_next(
     let capacity = u32::try_from(bench_prefill.iter().copied().fold(positions, usize::max))?;
     anyhow::ensure!(capacity <= spec.max_pos, "{capacity} positions exceed max_position_embeddings {}", spec.max_pos);
     let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: capacity, verify_rows: vec![], mtp: None }, storage)?;
+    let plan = if hc_one_pass { plan.with_hc_one_pass()? } else { plan };
     for note in plan.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
     }
@@ -660,7 +667,7 @@ struct Speculate {
 
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], token_by_token: bool, cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage, speculate: Speculate) -> Result<()> {
+fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], token_by_token: bool, hc_one_pass: bool, cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage, speculate: Speculate) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
@@ -686,10 +693,11 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
         anyhow::ensure!(check == 0 && bench_ctx.is_empty(),
             "Flash Next generation currently supports text decode without reference checks or context sweeps");
         let open_secs = opened.elapsed().as_secs_f64();
-        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, bench_prefill, token_by_token, cuda_include, sampling, pdl, storage);
+        return generate_flash_next(&spec, &ck, open_secs, prompt, steps, tokenizer, bench_prefill, token_by_token, hc_one_pass, cuda_include, sampling, pdl, storage);
     }
     anyhow::ensure!(pdl, "--no-pdl applies to Flash Next decode graphs");
     anyhow::ensure!(!token_by_token, "--token-by-token applies to Flash Next prompts");
+    anyhow::ensure!(!hc_one_pass, "--hc-one-pass applies to Flash Next prompts");
     // The dense runtime has no eligible linear: say so, as the plan does, and run as stored.
     for note in plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None }, storage)?.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
         println!("{note}");
@@ -904,6 +912,11 @@ struct Common {
     /// kernel takes them (the same output bits, three quarters of the bytes read per token)
     #[arg(long, value_enum, default_value = "auto")]
     bf16_storage: Storage,
+    /// Flash Next: run the prompt's HyperConnection combine and down product in one pass over the
+    /// streams. Faster, but it applies the norm factor after a BF16 rounding, where decode applies it
+    /// before. Not the default: its effect on the model's answers is not proven yet
+    #[arg(long)]
+    hc_one_pass: bool,
     /// Verify widths to plan, generate and check width variants for: comma-separated activation-row
     /// counts M in 2..8, the rows one speculative verify launch computes (k drafts + 1)
     #[arg(long, value_delimiter = ',')]
@@ -939,7 +952,8 @@ fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan
         }
         (None, false) => (ModelSpec::from_json(text, fmt)?, None),
     };
-    Ok((plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx, verify_rows: c.verify_rows.clone(), mtp: c.mtp }, c.bf16_storage.into())?, allowed))
+    let p = plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx, verify_rows: c.verify_rows.clone(), mtp: c.mtp }, c.bf16_storage.into())?;
+    Ok((if c.hc_one_pass { p.with_hc_one_pass()? } else { p }, allowed))
 }
 
 /// The grouped W4A4 prefill plan's lines of `sparkforge plan` (none without one).
@@ -957,7 +971,7 @@ fn print_moe_prefill(p: &plan::Plan) {
     if let Some(x) = &p.hc_prefill {
         println!("\nHyperConnection mixers at prefill (combine and norm factors, down, up with the gated mean; chunks of up to {} tokens{}):", x.tokens,
             if x.unpack { "; 12-bit down weights unpacked once per mixer" } else { "" });
-        for (name, t, n, k) in [("hc_prefill_down", &x.down, x.lowrank + x.streams, x.streams * x.hidden), ("hc_prefill_up", &x.up, x.streams * x.hidden, x.lowrank)] {
+        for (name, t, n, k) in [(if x.one_pass { codegen::HC_PREFILL_ONE_PASS_KERNEL } else { "hc_prefill_down" }, &x.down, x.lowrank + x.streams, x.streams * x.hidden), ("hc_prefill_up", &x.up, x.streams * x.hidden, x.lowrank)] {
             println!("  {name:<24} M={:<5} N={n:<6} K={k:<6} {} tokens a block, K {} stages {} smem {:>6} blocks/SM {}", x.tokens, t.tokens, t.k, t.stages, t.smem_bytes, t.blocks_per_sm);
         }
     }
@@ -991,8 +1005,8 @@ fn print_moe_prefill(p: &plan::Plan) {
     }
     println!("  routing: {} blocks of {} tokens, {} per-block expert counts, route table for <= {} M-tiles", l.route_blocks, l.route_block,
         u64::from(l.route_blocks) * u64::from(l.experts), l.max_tiles);
-    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gate·up {} act {} out {} quantized {}", s.logits, s.ids, s.weights, s.counts,
-        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gate_up, s.shared_act, s.shared_out,
+    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gates {} quantized {}", s.logits, s.ids, s.weights, s.counts,
+        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gates,
         s.shared_x_values + s.shared_x_scales + s.shared_act_values + s.shared_act_scales);
 }
 
@@ -1347,7 +1361,7 @@ fn main() -> Result<()> {
             serve_steps(&dir, capacity, &cuda_include)?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, cuda_include, json, no_pdl, capacity, bf16_storage, mtp, mtp_index_share, ple, .. } => {
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, hc_one_pass, cuda_include, json, no_pdl, capacity, bf16_storage, mtp, mtp_index_share, ple, .. } => {
             // clap's `requires` counts a flag's default `false` as present, so this is checked here.
             anyhow::ensure!(capacity.is_none(), "--capacity applies only to --serve-steps");
             let ple = sparkforge::speculation::ple_mode(mtp, ple.map(|p| match p {
@@ -1355,7 +1369,7 @@ fn main() -> Result<()> {
                 PleArg::Resident => sparkforge::load_plan::PleMode::Resident,
             }))?;
             let spec = Speculate { mtp, index_share: mtp_index_share.map(|s| matches!(s, Switch::On)), ple };
-            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
+            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, hc_one_pass, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes, mtp_prompt, verify_prompt, shared_draft_prompt } => {
