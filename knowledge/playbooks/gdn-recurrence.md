@@ -5,6 +5,7 @@ Author: swesty
 
 # Playbook: Gated DeltaNet at decode (conv1d epilogue and `gdn_recurrence`) and at prefill (`gdn_prefill`)
 
+MTP rows added 2026-12-29 from SHA-775's round trace (sparkforge `410a89b`; no new search of published work).
 Last checked: 2026-12-27 for the prefill section (SHA-778; no new search of published work) and by SHA-775's planning check at sparkforge `8f9d730`
 (no GDN kernel changed since `7514697`; published work looked up for MTP rollback, HybridSpec added). The rest: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
 SHA-1194; 2026-12-24, SHA-1318: FlashInfer's two Cake KDA PRs only). Labels and source names are defined in
@@ -158,6 +159,23 @@ written) and time it against five single-step launches that each write a snapsho
 the graph. Choose snapshots if the difference is under 0.5 ms per verify step; the slot design is simpler and already
 supported.
 
+**What SHA-775 built and measured (2026-12-29).** Snapshot slots (design D3 of `add-mtp-speculative-decoding`):
+`gdn_recurrence` row i reads slot i and writes slot i + 1, the M = 1 kernel per row; `gemv_gdn_in_proj_m5` writes conv
+block i per row; after acceptance `state_select` copies slot j + 1, conv block j and the PLE history block j into slot
+0 (code). The log-and-fold prototype was not built. The round trace, with PDL overlap removed, gives (measured shares,
+probes:SHA-775-mtp/round-shares.txt from runs/2026-12-28-SHA-775-round-nsys, sparkforge `410a89b`; `cpu_shared: yes`
+from nsys itself, so for planning):
+
+| term | per round | share of a 73.3 ms round |
+|---|---|---|
+| `gdn_recurrence`, 180 launches (36 layers × 5 rows) | 4.20 ms, 23.3 µs a launch | 5.7% |
+| all per-row verify kernels (recurrence, QSA attention and indexer per row, PLE per row) | 5.96 ms | 8.1% |
+| `state_select`, 2 launches | 1.02 ms | 1.4% |
+
+Both decisions stand: the per-row kernels are under D2's 15%, so no width recurrence is filed by that rule (SHA-1432
+already tracks a faster verify pass, the recurrence among its terms), and the copy is under D3's 2%, so indirection is
+not needed. The copy's time matches the arithmetic above (about 1.0 ms at 226.1 GB/s).
+
 ## Prefill: one layer over a 16,384-token chunk
 
 **`gdn_prefill` takes 3.49 to 3.58 ms a layer at 16,384 tokens, so 36 layers take 126 to 129 ms: 80 to 82% of the speed that the DRAM peak
@@ -229,7 +247,9 @@ patch, reports a GB10 measurement, on a much smaller model.
 
 ## Open questions
 
-- **Snapshots or log and fold for MTP?** Decision experiment in "What MTP needs" above (SHA-775).
+- **Snapshots or log and fold for MTP?** SHA-775 built snapshots; the recurrence's rows take 5.7% of a round
+  (measured, "What MTP needs" above). Log and fold stays untried; it is worth timing only as part of a faster verify
+  pass (SHA-1432).
 - **How does a captured graph resume from the accepted slot? (SHA-775, 2026-12-27.)** The decode graph binds each GDN
   layer's `state_in` and `state_out` to the same `gdn_state` buffer, and `conv_in` and `conv_out` to the same
   `gdn_conv` buffer, so the step updates in place (code: `src/engine/binding.rs`), and a replay always uses the pointers
@@ -246,7 +266,8 @@ patch, reports a GB10 measurement, on a much smaller model.
     change, k + 1 times the capture and graph memory.
 
   Decision experiment: build the copy first (simplest), time it in the round's node trace, and switch to indirection
-  only if the copy is more than about 2% of the round.
+  only if the copy is more than about 2% of the round. **Answered (SHA-775, 2026-12-29): the copy, `state_select`,
+  takes 1.02 ms, 1.4% of a 73.3 ms round (measured share, "What MTP needs" above), so the copy stays.**
 - **What does the recurrence read from DRAM in the graph?** Decision experiment in item 2. If the reads come from DRAM
   and only the writes are absorbed, the graph's 20.8 µs means the kernel's reads already run at about 151 GB/s with
   48 CTAs, and a multi-row verify kernel will pay its state read in full.

@@ -5,6 +5,7 @@ Author: swesty
 
 # Playbook: decode sampler (greedy argmax and Gumbel-max temperature)
 
+MTP rows added 2026-12-29 from SHA-775's runs (sparkforge `410a89b` and `510ed78`; no new search of published work).
 Last checked: 2026-12-27 (sparkforge `8f9d730`, the SHA-775 planning check; no sampler kernel changed since `bcc88bb`;
 published work looked up for 2026-12-02 to 2026-12-27, with older Flash Next MTP reports on GB10 not recorded before).
 Before that 2026-12-02 (sparkforge `bcc88bb`, Linear SHA-774, SHA-962 and SHA-775; published work looked up the same
@@ -154,8 +155,25 @@ M = 5 pass. Per speculative step the sampler then runs:
   acceptance length (tokens per verify step) of 3.03 and 51.60 tok/s; k = 3 gave 2.74–2.76 and 50.99–51.08 tok/s
   (measured in vLLM: probes:SHA-884-dflash2-acceptance/README.md, runs 1 and 3, 2026-12-18). Summing the positions gives
   1.78, 2.35, 2.74 and 3.03 for k = 1..4 (unverified: it assumes a shorter chain accepts its first positions at the same
-  rates; the k = 3 sum matches the k = 3 measurement). sparkforge's own drafts use different kernels and formats, so
-  their acceptance is unmeasured until SHA-775 runs them.
+  rates; the k = 3 sum matches the k = 3 measurement).
+- **sparkforge's own acceptance at k = 4, same 8 prompts, 384 tokens, temperature 0.** 0.761, 0.562, 0.409 and 0.281
+  by draft position, 3.004 tokens emitted per round over 1,020 rounds, with token-by-token prompt ingest (measured:
+  probes:runs/2026-12-29-SHA-775-tbt-mtp4-p0 to -p7, sparkforge `510ed78`, spark-5). With the default chunked ingest:
+  0.793, 0.584, 0.401, 0.290 and 3.061 per round (measured: probes:runs/2026-12-28-SHA-775-mtp4-p0 to -p7, `410a89b`).
+  Both are within 0.02 per position of vLLM's numbers above, so the drafts' kernels and formats cost no measurable
+  acceptance on this suite.
+- **Greedy parity holds, given an ingest that repeats.** With `--token-by-token`, plain decode, `--mtp 4` and
+  `--mtp 4 --mtp-index-share off` emit identical ids on all 8 prompts (measured: the tbt runs above, plus
+  `tbt-plain-p*` and `tbt-mtp4-noshare-p*`), and `--temperature 0.7 --seed 7` twice gives identical ids
+  (`tbt-t07-seed7-a`/`-b`). Chunked ingest does not repeat bit for bit: its MoE down adds expert outputs with bf16x2
+  atomics (code: `Combine::Atomic`, `src/engine/chunk.rs`), so at a near-tie the first token flips between runs with
+  or without MTP (measured: plain prompt 4 gave 36, 760, 36, 760 over four runs, `p4-first-plain-1..4`; `--mtp 4`
+  gave 760, 760, 36, 760). A parity check must therefore use token-by-token ingest.
+- **The sampler's share of a round.** In the round trace, `argmax_rows` (5 launches a round) and `accept_greedy` took
+  0.31 and 0.04 ms of a 73.3 ms round, 0.5% together (measured share, PDL overlap removed: probes:SHA-775-mtp/
+  round-shares.txt from runs/2026-12-28-SHA-775-round-nsys; that run says `cpu_shared: yes` from nsys itself, so the
+  shares are for planning). The sampler is not where an MTP round's time goes; the four draft `lm_head` reads are, 22%
+  of the round (SHA-781).
 
 Decision experiment for the MTP sampler (SHA-775): a 5-row kernel returning max, lowest id and log-sum-exp per row,
 timed in `verify --bench` against `argmax_advance` at M = 1 in the same session; done when it costs no more than one
