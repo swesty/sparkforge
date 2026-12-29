@@ -76,8 +76,8 @@ before each process, nothing else on the GPU; sparkforge-probes `SHA-1361-flash-
 | prose, sparkforge's own docs (1,693 distinct tokens) | 3,209 to 3,216 ms | 216 to 222 ms | `ckpt-16k-prose-4`, `-5`, `-6` |
 
 The harness prompt warm takes 2,992 ms, and 2,048 tokens take 624 ms (means of 3). vLLM's figure is one run, from another session.
-`main` has since moved the shared expert to MXFP8 (SHA-1349), which made the MoE layers 31 ms faster when timed alone; the
-prompt has not been timed again.
+`main` has since moved the shared expert to MXFP8 (SHA-1349) and folded its six kernels into three (SHA-1429). Timed alone, those made
+it 27 and 70 ms faster over the 48 layers; the prompt has not been timed again.
 
 A node-level trace of the prose prompt (`ckpt-16k-prose-nsys`; one brief CPU reading above the limit, so read the shares, not the last digit):
 
@@ -338,7 +338,7 @@ over the layers that use them; section 1 has the measured prompt.
 | `gemv_gdn_in_proj` in 960-thread, 15 KB blocks (close to the bandwidth probe's best, 1,024 threads and 16 KB) | SHA-974 | tried, not built: 7 µs a launch faster alone, 0.13 ms a step slower | [`gemv-m1.md`](../knowledge/playbooks/gemv-m1.md), "Tried" |
 | MoE gate/up and down | SHA-804 | tried, kernels unchanged: no version made the layer or the step faster | [`moe-grouped-gemv.md`](../knowledge/playbooks/moe-grouped-gemv.md), "Tried" |
 | MXFP8 waves | SHA-943 | open | |
-| Prompt: MoE layer, 1,077 ms at 16K (routed experts 866) | SHA-759, SHA-777, SHA-1323, SHA-1349 | merged | PRs #155, #163, #170; shared expert on MXFP8, SHA-1349 |
+| Prompt: MoE layer, 991 ms at 16K (routed experts 853, shared expert 84) | SHA-759, SHA-777, SHA-1323, SHA-1349, SHA-1429 | merged | PRs #155, #163, #170, #214; shared expert in three kernels, SHA-1429 |
 | Prompt: MXFP8 projections, 163–179 TFLOP/s at 16K (`shared_down` 112) | SHA-776, SHA-1352 | merged | PRs #173, #178 |
 | Prompt: HyperConnection mixers, 0.80–0.85 s at 16K | SHA-1360 | merged | PR #194 |
 | Prompt: embedding and PLE, about 22 ms at 16K | SHA-1364 | merged | PR #191 |
