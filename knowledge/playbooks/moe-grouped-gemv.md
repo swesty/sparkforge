@@ -142,7 +142,12 @@ SHA-1429's gain on the GPU is the shared expert's 70.5 ms. SHA-1349, which put i
   layers was 0.006 to 0.030 of its rms from the W4A4 reference, and W4A16 at least 2.7 times farther from that same reference (chunk
   against W4A16 was not measured directly). At the end of a prompt of
   100 to 4,096 tokens the logits were 0.16 to 0.23 of their rms from the W4A4 reference and 0.15 to 0.21 from W4A16. Cutting the
-  same prompt in two moved them by 0.17 to 0.31.
+  same prompt in two moved them by 0.17 to 0.31. Measured again on 2026-12-29 at `3a4e7de` and `68e7b0e`, with the shared expert in
+  MXFP8 (probes `checkpoint/layers-main.log`, `layers-full.log`): 0.009 to 0.028 at 100, 1,024 and 16,384 tokens, 0.010 to 0.029 over 64
+  one-token chunks, and W4A16 at least 2.3 times farther from the reference.
+- **Never judge an MoE layer on one row.** Single rows of right layers reach 0.077 of their rms from the W4A4 reference, against a median of
+  0.017, and 3 of 1,024 were over half as far from it as from W4A16, all with the same experts picked (measured: probes
+  `SHA-1361-flash-next-prefill/w4a4-inputs.log`). Use at least 64 rows.
 
 ## What the measurements say
 

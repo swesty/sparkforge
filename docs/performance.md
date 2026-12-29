@@ -10,8 +10,8 @@ to each table. Nothing here was re-measured when this page was written.
 
 **Conclusion.** On Qwen3.8 Flash Next at batch 1 and a 4K context, sparkforge decodes 11–12% faster than vLLM without
 speculation (31.5–31.8 tok/s against 28.33), and 26–27% slower than vLLM's production recipe, which uses speculative
-decoding (43.0). A cold 16K prompt reaches its first token in 3.03 s against vLLM's 4.70 s, 1.55× faster and twice the
-project's 1.5 s target.
+decoding (43.0). A cold 16K prompt reaches its first token in 2.90 s against vLLM's 4.70 s, 1.62× faster and 1.9 times
+the project's 1.5 s target.
 
 The comparison is on one DGX Spark (spark-5, GB10, driver 580.178.04, CUDA 13.0), the model
 `Qwen3.8-Flash-Next-NVFP4`, greedy decoding, 256 output tokens, and the same pre-tokenized prompts for
@@ -54,7 +54,7 @@ How to read the table:
 | prompt | vLLM, MTP off | vLLM, MTP on | sparkforge | source |
 |---|---|---|---|---|
 | 4K | 1.22 s | 1.38 s | 140 s | probes §2, §3, §5 |
-| 16K | 4.70 s | 4.98 s | **3.03 s** at `f0842da` | probes §6 (SHA-914), `runs/2026-12-28-SHA-1361-ckpt-16k-harness-1`, `-2` |
+| 16K | 4.70 s | 4.98 s | **2.90 s** at `86e892a` | probes §6 (SHA-914), `runs/2026-12-29-SHA-1429-ttft-folds-2`, `-3` |
 | 32K | 9.62 s | 10.1 s | 1,129 s | probes §2, §3, §5 |
 | 128K | not measured cold | not measured cold | about 2 h (7,585 s at `d73117e`) | probes §2, §3 |
 
@@ -67,20 +67,23 @@ sparkforge's 4K, 32K and 128K numbers were measured before the 12-bit storage, w
 the decode graph one at a time, which is now `--token-by-token`. By default it runs a prompt in chunks of up to 16,384 tokens
 with the kernels in section 5. The bar for the project is a 16K cold prefill under 1.5 s; the compute floor is about 0.74 s (SHA-914).
 
-**The 16K prompt in chunks** (SHA-1361; spark-5, 2026-12-28, sparkforge `f0842da`, checkpoint `6909a5be`, the page cache dropped
-before each process, nothing else on the GPU; sparkforge-probes `SHA-1361-flash-next-prefill`, `checkpoint/`):
+**The 16K prompt in chunks** (SHA-1361; spark-5, checkpoint `6909a5be`, the page cache dropped before each process, nothing else on
+the GPU or CPU; sparkforge-probes `runs/`, names after the date and ticket):
 
-| prompt | to the first token | of it reading PLE rows from the SSD | runs |
-|---|---|---|---|
-| the harness's, one repeated passage: vLLM's 4.70 s | 3,027 and 3,029 ms | 43 and 48 ms | `ckpt-16k-harness-1`, `-2` |
-| prose, sparkforge's own docs (1,693 distinct tokens) | 3,209 to 3,216 ms | 216 to 222 ms | `ckpt-16k-prose-4`, `-5`, `-6` |
+| prompt | sparkforge | to the first token | of it reading PLE rows from the SSD | runs |
+|---|---|---|---|---|
+| the harness's, one repeated passage: vLLM's 4.70 s | `86e892a`, shared expert in three MXFP8 kernels (SHA-1429) | **2,899 and 2,901 ms** | 54 and 50 ms | 2026-12-29, SHA-1429, `ttft-folds-2`, `-3` |
+| the same | `b68af51`, in six (SHA-1349) | 2,990, 2,995 and 3,010 ms | 42 to 53 ms | 2026-12-29, SHA-1429, `ttft-main-1`, `-2`, `-3` |
+| the same | `f0842da`, before both | 3,027 and 3,029 ms | 43 and 48 ms | 2026-12-28, SHA-1361, `ckpt-16k-harness-1`, `-2` |
+| prose, sparkforge's own docs (1,693 distinct tokens) | `f0842da` | 3,209 to 3,216 ms | 216 to 222 ms | 2026-12-28, SHA-1361, `ckpt-16k-prose-4`, `-5`, `-6` |
 
-The harness prompt warm takes 2,992 ms, and 2,048 tokens take 624 ms (means of 3). vLLM's figure is one run, from another session.
-`main` has since moved the shared expert to MXFP8 (SHA-1349) and folded its six kernels into three (SHA-1429). Timed alone, those made
-it 27 and 70 ms faster over the 48 layers. The one-pass mixer became the default (SHA-1430); it made the whole prefill 136 ms faster
-(median of 10 pairs, SHA-1380). The prompt has not been timed again with all three.
+vLLM's figure is one run, from another session. The harness prompt warm takes 2,854 and 2,859 ms at `86e892a` (means of 3); 2,048 tokens
+took 624 ms at `f0842da`. The prose has no undisturbed timing since `f0842da`: one run at `3a4e7de` took 3,070 ms, but another program
+used up to 2.0 CPU cores during it (`ckpt-16k-main-prose-1`). PR #223 emits the same prompt kernels, byte for byte.
+The one-pass mixer has become the default since (SHA-1430). It made the whole prefill 136 ms faster (median of 10 pairs, SHA-1380); the
+prompt has not been timed again with it.
 
-A node-level trace of the prose prompt (`ckpt-16k-prose-nsys`; one brief CPU reading above the limit, so read the shares, not the last digit):
+A node-level trace of the prose prompt at `f0842da` (`ckpt-16k-prose-nsys`; one brief CPU reading above the limit, so read the shares, not the last digit):
 
 | part of the chunk | ms | share |
 |---|---|---|
@@ -92,7 +95,7 @@ A node-level trace of the prose prompt (`ckpt-16k-prose-nsys`; one brief CPU rea
 | no kernel running | 0.1 | 0% |
 
 - **Conclusion:** the 1.5 s target needs kernels about twice as fast. Better scheduling cannot help, because some kernel runs for
-  all but 0.1 ms of the 2,909 ms.
+  all but 0.1 ms of the 2,909 ms in that trace.
 - **PLE rows stay on the SSD.** The read costs at most 0.22 s of 3.21 s. The resident table would save that, but takes 28.8 GB
   more memory. A prompt of one chunk waits for the whole read before its first kernel, though only layer 1 needs the rows.
 
@@ -345,7 +348,7 @@ over the layers that use them; section 1 has the measured prompt.
 | Prompt: embedding and PLE, about 22 ms at 16K | SHA-1364 | merged | PR #191 |
 | Prompt: QSA sparse attention, 187 ms at 16K | SHA-757 | merged | PR #200 (`14d9722`) |
 | Prompt: Gated DeltaNet, 126–129 ms at 16K | SHA-778 | merged | PR #204 (`ddcbba7`) |
-| Prompt: chunk runner, 3.03 s to the first token at 16K | SHA-1361 | merged, runs in `generate`; checked layer by layer on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`), #215 (`f0842da`) |
+| Prompt: chunk runner, 2.90 s to the first token at 16K | SHA-1361 | merged, runs in `generate`; checked layer by layer on the checkpoint | PRs #203 (`4751c9e`), #208 (`6a6e832`), #215 (`f0842da`); checks: #219 (`d15b600`), #222 (`1b7307a`) |
 | Correctness gate and logprob harness against the fleet stack | SHA-773 | `sparkforge gate` merged; ticket still open | PR #133 |
 
 SHA-774's open items against its own done-when: the 28 tok/s gate at 128K (met at 4K and 32K since SHA-915, not re-measured at 128K) and
