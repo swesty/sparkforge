@@ -241,6 +241,12 @@ spark-5, 16,384 tokens, driver 580.178.04, CUDA 13.0.88.
 - **That rule was a poor one** (an inference). Two versions can round differently and be equally close to decode, and the rule
   fails them for it. A benchmark should score each version against right answers instead.
 - **256 positions and 8 short texts do not show that accuracy holds.** Greedy text was identical on 5 of the 8 questions.
+- **Sum the squares in groups.** Until 2026-12-28 a thread added a stream's 640 squares one by one. With 16 at elements 0, 8, 16
+  and 24 of a stream and 1/256 elsewhere, every small square rounded away. Arithmetic puts the factor's error at 1.90e-5, above
+  the 1e-5 limit, and `verify` fails that kernel on this state. The kernel now adds each step's 8 squares first, which bounds
+  the error at about 2.7e-6 for any input (arithmetic), and passes. It costs no
+  time that three alternating pairs can show: one mixer 6.96, 7.04 and 7.03 ms before, 6.97, 7.09 and 7.07 ms after
+  (measured: probes:runs/2026-12-28-SHA-1431-old-1 to `2026-12-29-SHA-1431-new-3`; `old-1` had other CPU work beside it).
 - **The norm factors need their own limit.** `verify` held them to the BF16 limit of 1/64, and two planted bugs passed: squares
   taken after the norm weights, and a sum taken before the BF16 rounding. They are f32 arithmetic, so the limit is now 1e-5,
   and both fail; the other 15 planted bugs failed before (measured: probes:SHA-1380-hc-one-pass/mutants.txt and
