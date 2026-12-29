@@ -1,6 +1,7 @@
 //! The drafter's kernel plan: its GEMVs at every block size, the prompt context's GEMMs, the block
 //! attention's launch and every buffer, each checked against the target GPU's limits.
 use super::{BlockShape, DrafterSpec, MAX_BLOCK_ROWS, MAX_DRAFTS};
+use crate::bf12;
 use crate::config::WeightFormat;
 use crate::plan::{ctas_per_sm, plan_gemms, plan_gemv, plan_gemv_width, GemmTile, GemvPlan, Linear, Plan, Staging, DRAFT_HEAD};
 use crate::target::Target;
@@ -88,6 +89,11 @@ pub struct DrafterPlan {
     pub head: &'static str,
     /// Bytes one launch of `head` reads.
     pub head_bytes: f64,
+    /// Bytes of each argument of `head`'s kernels before `x` and `y`: its matrix, in the parts its form
+    /// stores. An argument the kernel does not read has 0.
+    pub head_args: Vec<u64>,
+    /// The same for the arguments after them.
+    pub head_scratch: Vec<u64>,
 }
 
 fn linear(name: &str, n: u32, k: u32, per_token: u32) -> Linear {
@@ -195,21 +201,32 @@ impl DrafterPlan {
         let ring = spec.window + 2 * MAX_BLOCK_ROWS;
         let attn = plan_attn(spec, t)?;
         let buffers = buffers(spec, ring, &attn);
-        let (head, head_bytes) = match target.draft_head() {
+        let elems = spec.vocab as u64 * spec.hidden as u64;
+        let (head, head_bytes, head_args, head_scratch) = match target.draft_head() {
             Some(g) => {
                 for rows in 2..=MAX_DRAFTS {
                     ensure!(target.gemv_widths.iter().any(|w| w.linear == DRAFT_HEAD && w.rows == rows), "the target's 4-bit draft head has no {rows}-row kernel");
                 }
-                (DRAFT_HEAD, g.n as f64 * g.k as f64 * WeightFormat::Nvfp4WeightOnly.bytes_per_elem())
+                let splits = g.fp4.as_ref().map_or(0, |f| f.splits);
+                ensure!(splits == 1, "the drafter takes a 4-bit draft head of one split, not {splits}");
+                // Codes, block scales and the global scale. One matrix in one split has no expert ids, split sums or counters.
+                (DRAFT_HEAD, elems as f64 * WeightFormat::Nvfp4WeightOnly.bytes_per_elem(), vec![elems / 2, elems / 16, 4, 0], vec![0, 0])
             }
-            None => ("lm_head", target.ops.iter().find(|o| o.name == "lm_head").map(|o| o.bytes_per_token).context("the target's plan has no lm_head")?),
+            None => {
+                let bytes = target.ops.iter().find(|o| o.name == "lm_head").map(|o| o.bytes_per_token).context("the target's plan has no lm_head")?;
+                let packed = target.gemv.iter().any(|g| g.linear == "lm_head" && g.bf12);
+                let (n, k) = (spec.vocab as usize, spec.hidden as usize);
+                // The 12-bit form's rows, row table and escape table (`crate::bf12`), or the BF16 matrix.
+                let args = if packed { vec![(n * bf12::row_bytes(k)) as u64, 8 * (n as u64 + 1), 4 * bf12::escape_slots(n, k)] } else { vec![elems * 2] };
+                ("lm_head", bytes, args, vec![])
+            }
         };
         let streams = target.model.hybrid.as_ref().context("the target has no residual streams")?.hc.streams;
         ensure!(spec.vocab.is_multiple_of(TOPK_THREADS * TOPK_PER_THREAD) || spec.vocab % (TOPK_THREADS * TOPK_PER_THREAD) >= spec.top_k,
             "the last slice of the drafter's {}-token vocabulary holds fewer than its {} candidates", spec.vocab, spec.top_k);
         ensure!(spec.hidden.is_multiple_of(256) && spec.hidden <= 8192, "the drafter's row kernels run a thread per 8 channels in whole warps, and hidden_size is {}", spec.hidden);
         ensure!(spec.heads.is_multiple_of(8) && spec.kv_heads.is_multiple_of(8), "the drafter's append kernels take 8 heads a block, not {} query and {} KV heads", spec.heads, spec.kv_heads);
-        Ok(DrafterPlan { spec: spec.clone(), streams, max_pos: spec.max_pos.min(target.model.max_pos), ring, gemvs, context_gemms, attn, buffers, head, head_bytes })
+        Ok(DrafterPlan { spec: spec.clone(), streams, max_pos: spec.max_pos.min(target.model.max_pos), ring, gemvs, context_gemms, attn, buffers, head, head_bytes, head_args, head_scratch })
     }
 
     /// The target's kernel that scores `drafts` rows.

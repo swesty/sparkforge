@@ -2,7 +2,7 @@
 //! block size against f64. The checks walk the launch lists a pass is made of (`drafter::pass`), read each
 //! kernel's inputs from the device, and compare its output with the reference computed from them. What a
 //! launch leaves outside the rows asked for must not change.
-use super::{time_us_pdl, time_us_rotated, Evictor, Opts};
+use super::{time_us_pdl_reset, time_us_rotated, Evictor, Opts};
 use crate::codegen::Generated;
 use crate::drafter::pass::{arm, launch, Half, Launch, Memory, Pass, Step};
 use crate::drafter::plan::DrafterPlan;
@@ -29,6 +29,8 @@ const NAN: u16 = 0x7fc0;
 const SCORE_ROUNDING: f64 = 1e-4;
 /// A block well past the first wrap of the ring, with its whole window filled.
 const POSITION: u32 = 5000;
+/// Overlapped passes compared at each block size: a kernel that reads too early does so only on some runs.
+const OVERLAPPED_RUNS: u32 = 3;
 
 /// What a launch must leave in a range of a buffer.
 enum Want {
@@ -112,7 +114,6 @@ impl Head {
         if plan.head != DRAFT_HEAD { return Ok(Head::Bf16(head)); }
         let (n, k) = (plan.spec.vocab as usize, plan.spec.hidden as usize);
         let f = p.draft_head().and_then(|g| g.fp4.clone()).context("the target has no 4-bit draft head")?;
-        ensure!(f.splits == 1, "the drafter's checks take a 4-bit head of one split, not {}", f.splits);
         let g = weight_global_scale(head.iter().fold(0f32, |m, &v| m.max(bf2f(v).abs())));
         let (mut codes, mut scales) = (vec![0u8; n * k / 2], vec![0u8; n * k / 16]);
         let per = n.div_ceil(16);
@@ -326,8 +327,11 @@ impl<'a> Bench<'a> {
                 }
                 out
             }
-            // Checked through the merge that follows.
-            Step::AttnSplits(_) => vec![],
+            // The values are checked through the merge that follows, and here that each split writes only its query rows.
+            Step::AttnSplits(_) => (0..u(self.plan.attn.kv_heads * self.plan.attn.splits)).flat_map(|split| {
+                let (at, q) = (split * u(s.group() * MAX_BLOCK_ROWS), u(s.group()) * rows);
+                [("attn_stats", 8), ("attn_parts", 4 * hd)].map(|(buffer, each)| Out { buffer, at: at * each, len: q * each, want: Want::Unchecked })
+            }).collect(),
             Step::AttnMerge(layer) => {
                 let q: Vec<u16> = self.bf16("qkv", rows * (qd + 2 * kv))?.chunks(qd + 2 * kv).flat_map(|r| r[..qd].to_vec()).collect();
                 let want = dref::attention(s, &q, &self.cache("k_cache", layer)?, &self.cache("v_cache", layer)?, self.plan.ring, start);
@@ -352,7 +356,7 @@ impl<'a> Bench<'a> {
                 vec![normed(&residual, norm), Out::bits("residual", 0, &residual)]
             }
             Step::Head => vec![Out::near("logits", 0, self.head.project(u(s.vocab), h, &self.bf16("normed", (1 + d) * h)?[h..])?, u(s.vocab))],
-            Step::TopK => vec![],
+            Step::TopK => vec![Out { buffer: "topk_parts", at: 0, len: 8 * d * u(self.plan.topk_slices() * s.top_k), want: Want::Unchecked }],
             Step::TopKMerge => {
                 let logits = self.bf16("logits", d * u(s.vocab))?;
                 let best: Vec<(u32, f32)> = logits.chunks(u(s.vocab)).flat_map(|r| dref::top_k(r, u(s.top_k))).collect();
@@ -416,16 +420,17 @@ impl<'a> Bench<'a> {
 
     /// Runs `launches` one by one and notes each kernel's worst error under `case`.
     fn walk(&mut self, launches: &[Launch], shape: BlockShape, start: u32, from: usize, case: &str) -> Result<()> {
-        let mut unseen: Option<String> = None;
+        let mut unseen: Option<(String, f64)> = None;
         for l in launches {
             let err = self.step(l, shape, start, from).with_context(|| format!("checking {} ({case})", l.entry))?;
             match l.step {
                 Step::Head => ensure!(err < super::TOL, "the target's {} is off by {err:.2e} on the drafter's rows", l.entry),
                 // A kernel whose output only the next one can be checked by.
-                Step::AttnSplits(_) | Step::TopK => unseen = Some(l.entry.clone()),
+                Step::AttnSplits(_) | Step::TopK => unseen = Some((l.entry.clone(), err)),
                 _ => {
-                    let covers: Vec<String> = unseen.take().into_iter().chain([l.entry.clone()]).collect();
-                    self.note(&covers[0].clone(), case, &covers, err);
+                    let (before, stray) = unseen.take().unzip();
+                    let covers: Vec<String> = before.into_iter().chain([l.entry.clone()]).collect();
+                    self.note(&covers[0].clone(), case, &covers, stray.unwrap_or(0.0).max(err));
                 }
             }
         }
@@ -581,6 +586,57 @@ impl<'a> Bench<'a> {
         self.walk(&launches[2..], shape, 0, 0, "tied scores")
     }
 
+    /// The state a round starts from: these caches, and NaN in every buffer the pass writes, so that a kernel
+    /// that reads its input before the one ahead has written it cannot find the right values there.
+    fn round_state(&mut self, caches: &[Vec<u8>; 2]) -> Result<()> {
+        let written: Vec<&str> = self.buffers.keys().copied().filter(|n| !matches!(*n, "taps" | "anchor" | "position" | "context_position" | "k_cache" | "v_cache")).collect();
+        for n in written { self.poison(n)?; }
+        for (n, c) in ["k_cache", "v_cache"].into_iter().zip(caches) { self.write(n, 0, c)?; }
+        Ok(self.s.synchronize()?)
+    }
+
+    /// A round's context and block launched overlapped, as one graph, must leave in every buffer the bits the
+    /// same launches leave one at a time.
+    fn overlapped(&mut self, rng: &mut Rng, g: &Generated, tg: &Generated, rows: u32) -> Result<()> {
+        let s = self.spec();
+        let taps = rng.bf16((rows * s.tap_width()) as usize);
+        self.set("taps", &taps)?;
+        self.fill_cache(rng, 0..s.layers, 0..POSITION, POSITION)?;
+        self.at("context_position", POSITION - rows)?;
+        self.at("position", POSITION)?;
+        let caches = [self.read("k_cache")?, self.read("v_cache")?];
+        let pass: Vec<Launch> = self.pass.context(rows, POSITION - rows)?.into_iter().chain(self.pass.draft(BlockShape::new(rows - 1, None)?, POSITION)?).collect();
+        self.round_state(&caches)?;
+        for l in &pass { self.run(l)?; }
+        let names: Vec<&'static str> = self.buffers.keys().copied().collect();
+        let want = names.iter().map(|n| self.read(n)).collect::<Result<Vec<_>>>()?;
+        let mut differ = vec![];
+        for _ in 0..OVERLAPPED_RUNS {
+            self.round_state(&caches)?;
+            self.chain(&pass, g, tg, 1, Some(&caches))?;
+            for (n, w) in names.iter().zip(&want) {
+                if self.read(n)? != *w && !differ.contains(n) { differ.push(n); }
+            }
+        }
+        let case = if differ.is_empty() { format!("{rows} rows, overlapped against one by one") } else { format!("{rows} rows, overlapped: {} differ", differ.join(", ")) };
+        self.note("draft pass", &case, &[], if differ.is_empty() { 0.0 } else { f64::INFINITY });
+        Ok(())
+    }
+
+    /// Runs `pass` as one graph of `iters` overlapped copies, twice, and returns the second run's time a copy
+    /// in us. With `caches` the second run starts from [`Self::round_state`].
+    fn chain(&mut self, pass: &[Launch], g: &Generated, tg: &Generated, iters: u32, caches: Option<&[Vec<u8>; 2]>) -> Result<f64> {
+        ensure!(pass.iter().all(|l| g.pdl.contains(&l.entry) || tg.pdl.contains(&l.entry)), "a kernel of the draft pass does not wait for the one before it");
+        let functions = pass.iter().map(|l| self.func(l)).collect::<Result<Vec<_>>>()?;
+        time_us_pdl_reset(self.engine, iters, |_, chain| {
+            for (l, f) in pass.iter().zip(&functions) {
+                // SAFETY: as `run`; the caller drained the stream, and the graph's launches are in order.
+                unsafe { arm(&mut chain.launch(f)?, l)? };
+            }
+            Ok(())
+        }, || caches.map_or(Ok(()), |c| self.round_state(c)))
+    }
+
     /// A call past the last position is refused with the cache and the drafts as they were.
     fn refusal(&mut self) -> Result<()> {
         let before = [self.read("k_cache")?, self.read("drafts")?];
@@ -611,6 +667,7 @@ pub fn run(plan: &DrafterPlan, g: &Generated, engine: &Engine, p: &Plan, tg: &Ge
         for start in [0, 1, 100, plan.spec.window - 1, plan.spec.window, wrap] { b.attention_edge(rng, rows, start, 0)?; }
         for from in 1..rows { b.attention_edge(rng, rows, POSITION, from)?; }
     }
+    for rows in 2..=MAX_BLOCK_ROWS { b.overlapped(rng, g, tg, rows)?; }
     b.ties(rng)?;
     b.refusal()?;
     let rows = Rows::default();
@@ -741,7 +798,15 @@ impl Bench<'_> {
         self.at("context_position", POSITION)?;
         let taps = rng.bf16((s.window * s.tap_width()) as usize);
         self.set("taps", &taps)?;
-        let row = |kernel: String, case: String, us: f64, bytes: f64| Row { covers: vec![kernel.clone()], kernel, case, err: 0.0, us: Some(us), gbs: Some(bytes / us / 1e3), skipped: false };
+        let row = |kernel: String, case: String, us: f64, bytes: f64| Row { covers: vec![kernel.clone()], kernel, case: format!("{case}, {:.2} MB", bytes / 1e6), err: 0.0, us: Some(us), gbs: Some(bytes / us / 1e3), skipped: false };
+        let state = self.s.memcpy_stod(&bytes(&rng.bf16((s.window * self.plan.streams * s.hidden) as usize)))?;
+        let tap = |b: &Self, rows: u32| -> Result<Row> {
+            let taps = (0..s.taps.len() as u32).map(|t| b.pass.tap(span(&b.s, &state), t, rows)).collect::<Result<Vec<_>>>()?;
+            let f = b.func(&taps[0])?;
+            // SAFETY: as `run`; `state` outlives the launches, which the timing waits for.
+            let us = time_us_rotated(&b.s, ev, 30, |i| unsafe { launch(&b.s, f, &taps[i as usize % taps.len()]) })?;
+            Ok(row("dflash_tap".into(), format!("{rows} positions, time of 1 of {}", taps.len()), us, b.bytes_read(&taps[0], BlockShape { rows, drafts: 0 })))
+        };
         let other = other_staging(self.plan);
         let staged = Engine::load(&other, cuda_include).context("compiling the drafter's GEMVs with the other staging")?;
         for rows in 2..=MAX_BLOCK_ROWS {
@@ -749,6 +814,7 @@ impl Bench<'_> {
             let pass: Vec<Launch> = self.pass.context(rows, POSITION)?.into_iter().chain(self.pass.draft(shape, POSITION)?).collect();
             // Leaves every buffer as a pass does.
             for l in &pass { self.run(l)?; }
+            out.push(tap(self, rows)?);
             let mut entries: Vec<&str> = vec![];
             for l in &pass { if !entries.contains(&l.entry.as_str()) { entries.push(&l.entry); } }
             for entry in entries {
@@ -770,19 +836,12 @@ impl Bench<'_> {
                     out.push(row(entry.into(), format!("{rows} rows, staged {}", if whole { "whole" } else { "in tiles" }), us, bytes));
                 }
             }
-            ensure!(pass.iter().all(|l| g.pdl.contains(&l.entry) || tg.pdl.contains(&l.entry)), "a kernel of the draft pass does not wait for the one before it");
-            let functions = pass.iter().map(|l| self.func(l)).collect::<Result<Vec<_>>>()?;
-            let us = time_us_pdl(self.engine, 10, |_, chain| {
-                for (l, f) in pass.iter().zip(&functions) {
-                    // SAFETY: as `run`; the caller drained the stream, and the graph's launches are in order.
-                    unsafe { arm(&mut chain.launch(f)?, l)? };
-                }
-                Ok(())
-            })?;
+            let us = self.chain(&pass, g, tg, 10, None)?;
             let bytes = self.plan.weight_bytes() + self.plan.window_bytes(shape);
-            let label = format!("{rows} rows, {} launches, {:.1} ms at 262.6 GB/s", pass.len(), bytes / 262.6e6);
+            let label = format!("{rows} rows, {} launches, {:.0} MB, {:.1} ms at 262.6 GB/s", pass.len(), bytes / 1e6, bytes / 262.6e6);
             out.push(Row { kernel: "draft pass".into(), case: label, err: 0.0, us: Some(us), gbs: Some(bytes / us / 1e3), covers: vec![], skipped: false });
         }
+        out.push(tap(self, s.window)?);
         let prompt = self.pass.context(s.window, POSITION)?;
         for l in &prompt {
             let us = time_us_rotated(&self.s, ev, 5, |_| unsafe { launch(&self.s, self.func(l)?, l) })?;

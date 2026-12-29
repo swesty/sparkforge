@@ -171,8 +171,7 @@ impl DrafterSpec {
 
     /// The shapes the drafter's kernels take.
     fn check_shape(&self) -> Result<()> {
-        ensure!(self.kv_heads <= self.heads && self.heads.is_multiple_of(self.kv_heads) && self.heads / self.kv_heads <= 4,
-            "the drafter's attention kernel serves 1 to 4 query heads per KV head, not {} heads over {}", self.heads, self.kv_heads);
+        ensure!(self.kv_heads.checked_mul(4) == Some(self.heads), "the drafter's attention kernel serves 4 query heads per KV head, not {} heads over {}", self.heads, self.kv_heads);
         ensure!(self.head_dim == 128, "the drafter's attention kernel computes heads of 128, not head_dim {}", self.head_dim);
         for (key, v) in [("hidden_size", self.hidden), ("intermediate_size", self.intermediate), ("selector_rank", self.selector_rank), ("conv_group_size", self.conv_group)] {
             ensure!(v.is_multiple_of(8), "the drafter's kernels read 8 values at a time, and {key} {v} is not a multiple of 8");
@@ -181,6 +180,22 @@ impl DrafterSpec {
         ensure!(self.top_k <= 32 && self.top_k <= self.vocab, "selector_top_k {} is above the 32 candidates the selector kernels keep", self.top_k);
         ensure!(self.mask_token < self.vocab, "mask_token_id {} is outside the vocabulary of {}", self.mask_token, self.vocab);
         ensure!(!self.taps.is_empty() && self.taps.windows(2).all(|w| w[0] < w[1]), "dflash_config.target_layer_ids {:?} is not an increasing list", self.taps);
+        // Element counts are 32-bit in the plan and in the kernels.
+        let (rows, window) = (MAX_BLOCK_ROWS, ("sliding_window", self.window.max(2 * MAX_BLOCK_ROWS)));
+        let (heads, taps) = (2 * self.head_dim, self.taps.len() as u32);
+        for (per, settings) in [
+            (taps, vec![window, ("hidden_size", self.hidden)]),
+            (heads, vec![window, ("num_hidden_layers", self.layers), ("num_key_value_heads", self.kv_heads)]),
+            (rows * heads, vec![("num_attention_heads", self.heads)]),
+            (rows * 2, vec![("intermediate_size", self.intermediate)]),
+            (rows * 4, vec![("hidden_size", self.hidden)]),
+            (rows, vec![("vocab_size", self.vocab)]),
+        ] {
+            // Twice the product: the ring holds two blocks past its window, no more than another window.
+            let values = settings.iter().try_fold(2 * per, |n, s| n.checked_mul(s.1));
+            let named = settings.iter().map(|(k, v)| format!("{k} {v}")).collect::<Vec<_>>().join(" x ");
+            ensure!(values.is_some_and(|n| n <= i32::MAX as u32), "the drafter config's {named} is more than a 32-bit count of values holds");
+        }
         Ok(())
     }
 

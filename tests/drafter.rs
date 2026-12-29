@@ -33,7 +33,7 @@ fn refusal(path: &str, v: Value) -> String {
 /// A drafter small enough to write to disk: one layer, one head, a 32-token vocabulary.
 fn small_config() -> Value {
     let mut c = config();
-    for (k, v) in [("hidden_size", 64), ("intermediate_size", 32), ("num_hidden_layers", 2), ("num_attention_heads", 2), ("num_key_value_heads", 1), ("vocab_size", 32)] {
+    for (k, v) in [("hidden_size", 64), ("intermediate_size", 32), ("num_hidden_layers", 2), ("num_attention_heads", 4), ("num_key_value_heads", 1), ("vocab_size", 32)] {
         c[k] = json!(v);
     }
     c["layer_types"] = json!(["sliding_attention", "sliding_attention"]);
@@ -86,6 +86,10 @@ fn a_setting_without_a_kernel_is_refused_by_name_and_value() {
         ("dflash_config/something_new", json!("x")),
         ("head_dim", json!(64)),
         ("num_key_value_heads", json!(4)),
+        ("num_key_value_heads", json!(16)),
+        ("num_key_value_heads", json!(32)),
+        ("sliding_window", json!(4_000_000)),
+        ("intermediate_size", json!(2_000_000_000)),
         ("dflash_config/mask_token_id", json!(248_320)),
     ] {
         let e = refusal(path, v.clone());
@@ -171,9 +175,7 @@ fn a_pass_scores_drafts_with_the_4_bit_head_when_the_target_has_one() {
     let t = target(TARGET, Bf16Storage::Auto).with_draft_head(&(2..=7).collect::<Vec<_>>()).unwrap();
     let p = DrafterPlan::new(&spec(), &t).unwrap();
     let (g, tg) = (dgen::generate(&p, &GB10), sparkforge::codegen::generate(&t));
-    let mut m = memory(&p, 4);
-    m.head_scratch = m.head[..2].to_vec();
-    let pass = Pass::new(&p, &g, &tg, m).unwrap();
+    let pass = Pass::new(&p, &g, &tg, memory(&p)).unwrap();
     for drafts in 1..=7 {
         let v = pass.draft(BlockShape::new(drafts, None).unwrap(), 5000).unwrap();
         let head: Vec<&Launch> = v.iter().filter(|l| l.step == Step::Head).collect();
@@ -246,9 +248,9 @@ fn a_drafter_checkpoint_is_matched_and_packed() {
     let qkv = ck.read(find("layers.1.qkv")).unwrap();
     let ctx = ck.read(find("ctx_kv")).unwrap();
     let kv_bytes = 128 * 64 * 2;
-    assert_eq!(qkv.len(), 4 * kv_bytes);
+    assert_eq!(qkv.len(), 6 * kv_bytes);
     assert_eq!(ctx.len(), 4 * kv_bytes);
-    assert_eq!(qkv[2 * kv_bytes..], ctx[2 * kv_bytes..], "layer 1's K and V rows, in both matrices");
+    assert_eq!(qkv[4 * kv_bytes..], ctx[2 * kv_bytes..], "layer 1's K and V rows, in both matrices");
     assert_ne!(ctx[..kv_bytes], ctx[2 * kv_bytes..3 * kv_bytes], "the fixture's layers differ");
 }
 
@@ -479,7 +481,7 @@ fn the_rotary_table_rounds_through_f32_as_the_reference_makes_it() {
     assert_eq!(sin, -0.9296875);
 }
 
-use sparkforge::drafter::recorded::{compare, swapped, taps, Compared, Comparison, Expected, Recording, SCORE_TOL};
+use sparkforge::drafter::recorded::{compare, swapped, taps, Compared, Comparison, Expected, Recording, Run, SCORE_TOL};
 
 /// The first values are the ones `record.py` draws, so both sides feed the drafter the same taps.
 #[test]
@@ -525,7 +527,28 @@ fn candidates_may_differ_only_at_the_cutoff() {
     assert_eq!(swapped(&want, &[(314, 11.5625), (25, 11.0), (440, 9.625), (256, 9.5625)]), Some(1));
     assert_eq!(swapped(&want, &[(314, 11.5625), (25, 11.0), (440, 9.625), (256, 9.75)]), None);
     assert_eq!(swapped(&want, &[(314, 11.5625), (440, 9.625), (313, 9.5625), (256, 9.5625)]), None, "a high candidate went missing");
+    assert_eq!(swapped(&want, &[(314, 11.5625), (25, 11.0), (440, 9.625), (256, 9.5)]), None, "one BF16 step under the cutoff");
     assert_eq!(swapped(&want, &want[..3]), None);
+}
+
+#[test]
+fn a_recorded_block_the_drafter_cannot_run_is_refused() {
+    let s = spec();
+    let good = Run { rows: 8, start: 5000, context: 2048, seed: 1, anchor: 248_319 };
+    assert!(good.check(&s).is_ok());
+    for (bad, names) in [
+        (Run { rows: 0, ..good }, "2 to 8 rows"),
+        (Run { rows: 9, ..good }, "2 to 8 rows"),
+        (Run { context: 0, ..good }, "1 to 2048 positions"),
+        (Run { context: 2049, ..good }, "1 to 2048 positions"),
+        (Run { start: 100, ..good }, "none before 0"),
+        (Run { start: u32::MAX - 3, ..good }, "last position"),
+        (Run { start: s.max_pos - 7, ..good }, "last position"),
+        (Run { anchor: 248_320, ..good }, "248320 tokens"),
+    ] {
+        let e = bad.check(&s).expect_err(names).to_string();
+        assert!(e.contains(names), "{bad:?}: {e}");
+    }
 }
 
 /// The f64 reference against vLLM's functions on the real checkpoint. Reads about 4 GB of weights
@@ -544,7 +567,7 @@ fn the_reference_agrees_with_the_recorded_blocks() {
         b.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<u16>>()
     };
     let (embed, head) = (read("model.language_model.embed_tokens.weight"), read("lm_head.weight"));
-    let rec = Recording::open(&dir("RECORDING")).unwrap();
+    let rec = Recording::open(&dir("RECORDING"), s).unwrap();
     let ring = DrafterPlan::new(s, &target(TARGET, Bf16Storage::default())).unwrap().ring;
     let h = s.hidden as usize;
     let mut failed = vec![];
@@ -593,15 +616,15 @@ fn generated() -> (DrafterPlan, sparkforge::codegen::Generated, sparkforge::code
 }
 
 /// Addresses that a pass can be built on, one after another.
-fn memory(p: &DrafterPlan, head_args: usize) -> Memory {
+fn memory(p: &DrafterPlan) -> Memory {
     let mut at = 1u64 << 32;
     let mut span = |bytes: u64| { let s = Span { ptr: at, bytes }; at += bytes.next_multiple_of(256); s };
     Memory {
         weights: layout(&p.spec).iter().map(|l| (l.name.clone(), span(l.bytes()))).collect(),
         buffers: p.buffers.iter().map(|b| (b.name, span(b.bytes))).collect(),
         embedding: span(p.spec.vocab as u64 * p.spec.hidden as u64 * 2),
-        head: (0..head_args).map(|_| span(1 << 20)).collect(),
-        head_scratch: vec![],
+        head: p.head_args.iter().map(|&b| span(b.max(1))).collect(),
+        head_scratch: p.head_scratch.iter().map(|&b| span(b.max(1))).collect(),
     }
 }
 
@@ -625,11 +648,28 @@ fn every_drafter_kernel_is_generated_whole_and_waits_for_the_one_before() {
     assert_eq!(p.topk_slices(), 61);
 }
 
+/// ptxas may move a load through a `const T* __restrict__` parameter above the wait, so only weights are declared so.
+#[test]
+fn no_drafter_kernel_may_load_a_buffer_of_the_pass_before_it_waits() {
+    const WEIGHTS: [&str; 9] = ["W", "w", "k_norms", "embedding", "norm_w", "base", "q_norm", "k_norm", "predecessors"];
+    let (_, g, _) = generated();
+    let src = &g.files[0].1;
+    for k in g.kernels.iter().filter(|k| g.pdl.contains(&k.entry)) {
+        let at = src.find(&format!("\n{}(", k.entry)).unwrap() + k.entry.len() + 2;
+        let params = &src[at..at + src[at..].find(')').unwrap()];
+        for p in params.split(',').map(str::trim).filter(|p| p.starts_with("const ") && p.contains("__restrict__")) {
+            let name = p.rsplit(' ').next().unwrap();
+            assert!(WEIGHTS.contains(&name) || name == "successors", "{}: {p}", k.entry);
+        }
+    }
+    // Buffers a kernel reads and then writes in place.
+    assert!(src.contains("\ndflash_block_append(bf16* qkv,") && src.contains(" bf16* residual, bf16* __restrict__ normed) {"));
+}
+
 #[test]
 fn a_pass_launches_only_generated_kernels_with_their_arguments() {
     let (p, g, t) = generated();
-    let head = t.kernels.iter().find(|k| k.entry == p.head_entry(4)).unwrap();
-    let pass = Pass::new(&p, &g, &t, memory(&p, head.args.len() - 2)).unwrap();
+    let pass = Pass::new(&p, &g, &t, memory(&p)).unwrap();
     for rows in 2..=8 {
         for drafts in 1..rows {
             let v = pass.draft(BlockShape::new(drafts, Some(rows)).unwrap(), 5000).unwrap();
@@ -657,17 +697,26 @@ fn a_pass_launches_only_generated_kernels_with_their_arguments() {
 #[test]
 fn unusable_drafter_calls_are_refused_before_any_launch() {
     let (p, g, t) = generated();
-    let args = t.kernels.iter().find(|k| k.entry == p.head_entry(4)).unwrap().args.len() - 2;
     let build = |m: Memory| Pass::new(&p, &g, &t, m).map(|_| ()).unwrap_err().to_string();
-    let with = |f: &dyn Fn(&mut Memory)| { let mut m = memory(&p, args); f(&mut m); build(m) };
+    let with = |f: &dyn Fn(&mut Memory)| { let mut m = memory(&p); f(&mut m); build(m) };
     assert!(with(&|m| m.buffers.get_mut("k_cache").unwrap().bytes -= 2).contains("k_cache holds"));
     assert!(with(&|m| m.buffers.get_mut("normed").unwrap().ptr += 8).contains("normed at"));
     assert!(with(&|m| { m.buffers.remove("drafts"); }).contains("drafts"));
     assert!(with(&|m| { m.weights.remove("layers.3.down"); }).contains("layers.3.down"));
     assert!(with(&|m| m.embedding.bytes = 16).contains("embedding"));
     assert!(with(&|m| { let k = m.buffers["k_cache"]; m.buffers.insert("v_cache", k); }).contains("overlap"));
+    // Each part of the head, and in every form it is stored in.
+    for i in 0..3 { assert!(with(&|m| m.head[i].bytes -= 4).contains(&format!("head argument {i}"))); }
+    assert!(with(&|m| m.head[1].ptr += 4).contains("head argument 1"));
+    assert!(with(&|m| { m.head.pop(); }).contains("takes 3 head arguments, not 2"));
+    assert!(with(&|m| m.head[0].ptr = m.buffers["logits"].ptr).contains("overlap"));
+    let n = 2560 * 248_320u64;
+    assert_eq!(p.head_args, [n * 3 / 2, 8 * 248_321, 4 * sparkforge::bf12::escape_slots(248_320, 2560)]);
+    assert_eq!(DrafterPlan::new(&spec(), &target(TARGET, Bf16Storage::Checkpoint)).unwrap().head_args, [2 * n]);
+    let copy = DrafterPlan::new(&spec(), &target(TARGET, Bf16Storage::Auto).with_draft_head(&(2..=7).collect::<Vec<_>>()).unwrap()).unwrap();
+    assert_eq!((copy.head_args, copy.head_scratch), (vec![n / 2, n / 16, 4, 0], vec![0, 0]));
 
-    let pass = Pass::new(&p, &g, &t, memory(&p, args)).unwrap();
+    let pass = Pass::new(&p, &g, &t, memory(&p)).unwrap();
     let four = BlockShape::new(4, None).unwrap();
     assert!(pass.draft(four, p.max_pos - 5).is_ok());
     let past = pass.draft(four, p.max_pos - 4).unwrap_err().to_string();

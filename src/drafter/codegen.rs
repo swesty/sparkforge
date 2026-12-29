@@ -4,6 +4,10 @@
 //! Rows are `[rows][width]` everywhere. The K/V cache is `[layers][ring][KV heads][head_dim]` with
 //! position t in slot t mod ring. Kernels read positions from device memory, so one captured graph
 //! serves every pass. BF16 rounding follows vLLM's served kernels (design D11).
+//!
+//! Only weights are `const T* __restrict__`: ptxas may move a load through such a parameter above
+//! `pdl_entry()`, where the kernel before may still be writing it (seen in the target's own kernels,
+//! `knowledge/playbooks/hyperconnection.md`).
 use super::plan::{DrafterPlan, ATTN_KEY_TILE, ATTN_THREADS, TOPK_PER_THREAD, TOPK_THREADS};
 use super::{MAX_BLOCK_ROWS, MAX_DRAFTS};
 use crate::codegen::{fill, gemm_source, pdl_kernels, source_digest, staged_width_source, Generated, GemmOut, KernelEntry, PRELUDE, SILU_MUL};
@@ -34,6 +38,14 @@ pub fn gemv_entry(linear: &str, rows: u32) -> String { format!("dflash_gemv_{lin
 pub fn gemm_entry(linear: &str) -> String { format!("gemm_dflash_{linear}") }
 
 pub fn attn_entry(rows: u32) -> String { format!("dflash_attn_m{rows}") }
+
+/// `src`, a kernel from a template the target's kernels share, with its input `param` an ordinary pointer:
+/// the kernel before it in the pass writes that input (see the module's comment).
+fn written_input(src: String, param: &str) -> String {
+    let shared = format!("const bf16* __restrict__ {param},");
+    assert_eq!(src.matches(&shared).count(), 1, "one input {param}");
+    src.replace(&shared, &format!("const bf16* {param},"))
+}
 
 const HELPERS: &str = r#"
 namespace dflash_ns {
@@ -112,7 +124,7 @@ const CONTEXT: &str = r#"
 // Mean over the target's @STREAMS@ residual streams [rows][streams][H], into tap `tap` of [rows][taps][H]:
 // row blockIdx.x of the grid.
 extern "C" __global__ void __launch_bounds__(dflash_ns::HV)
-dflash_tap(const bf16* __restrict__ state, bf16* __restrict__ taps, int tap) {
+dflash_tap(const bf16* state, bf16* __restrict__ taps, int tap) {
   using namespace dflash_ns;
   pdl_entry();
   float sum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -128,7 +140,7 @@ dflash_tap(const bf16* __restrict__ state, bf16* __restrict__ taps, int tap) {
 }
 // RMSNorm of the projected taps, row blockIdx.x.
 extern "C" __global__ void __launch_bounds__(dflash_ns::HV)
-dflash_context_norm(const bf16* __restrict__ x, const bf16* __restrict__ w, bf16* __restrict__ y) {
+dflash_context_norm(const bf16* x, const bf16* __restrict__ w, bf16* __restrict__ y) {
   using namespace dflash_ns;
   pdl_entry();
   __shared__ float red[32];
@@ -147,7 +159,7 @@ __constant__ float INV_FREQ[64] = {@INV_FREQ@};
 // The 64 cosines then the 64 sines of position *start + blockIdx.x, in BF16. The angle is formed in f32;
 // the FP64 sincos is exact under fast math, and runs once a pass rather than once a layer.
 extern "C" __global__ void __launch_bounds__(64)
-dflash_rotary(const int* __restrict__ start, bf16* __restrict__ table) {
+dflash_rotary(const int* start, bf16* __restrict__ table) {
   pdl_entry();
   double s, c; sincos((double)((float)(*start + (int)blockIdx.x) * dflash_rotary_ns::INV_FREQ[threadIdx.x]), &s, &c);
   bf16* row = table + (size_t)blockIdx.x * 128;
@@ -155,8 +167,8 @@ dflash_rotary(const int* __restrict__ start, bf16* __restrict__ table) {
 }
 // Context K and V [rows][layers][K heads, V heads][128] into the ring: grid (KVH / 8 * layers, rows).
 extern "C" __global__ void __launch_bounds__(64)
-dflash_context_append(const bf16* __restrict__ kv, const bf16* __restrict__ k_norms, const bf16* __restrict__ table,
-                      const int* __restrict__ start, bf16* __restrict__ k_cache, bf16* __restrict__ v_cache) {
+dflash_context_append(const bf16* kv, const bf16* __restrict__ k_norms, const bf16* table,
+                      const int* start, bf16* __restrict__ k_cache, bf16* __restrict__ v_cache) {
   using namespace dflash_ns;
   pdl_entry();
   const int row = blockIdx.y, layer = blockIdx.x / (KVH / 8), head = blockIdx.x % (KVH / 8) * 8 + (threadIdx.x >> 3), j = threadIdx.x & 7;
@@ -173,7 +185,7 @@ dflash_context_append(const bf16* __restrict__ kv, const bf16* __restrict__ k_no
 const BLOCK: &str = r#"
 // The block's embeddings and their first norm: row 0 is the anchor token, the others the mask token.
 extern "C" __global__ void __launch_bounds__(dflash_ns::HV)
-dflash_embed(const bf16* __restrict__ embedding, const int* __restrict__ anchor, const bf16* __restrict__ norm_w,
+dflash_embed(const bf16* __restrict__ embedding, const int* anchor, const bf16* __restrict__ norm_w,
              bf16* __restrict__ residual, bf16* __restrict__ normed) {
   using namespace dflash_ns;
   pdl_entry();
@@ -191,15 +203,15 @@ dflash_embed(const bf16* __restrict__ embedding, const int* __restrict__ anchor,
 }
 // The convolution before attention or the MLP, row blockIdx.x.
 extern "C" __global__ void __launch_bounds__(dflash_ns::HV)
-dflash_conv_in(const bf16* __restrict__ x, const bf16* __restrict__ deltas, const bf16* __restrict__ base, bf16* __restrict__ y) {
+dflash_conv_in(const bf16* x, const bf16* deltas, const bf16* __restrict__ base, bf16* __restrict__ y) {
   pdl_entry();
   float f[8]; convolve8(x, deltas, base, 0, blockIdx.x, f);
   reinterpret_cast<uint4*>(y)[(size_t)blockIdx.x * dflash_ns::HV + threadIdx.x] = pack8(f);
 }
 // The convolution after attention or the MLP, added to the residual in place, and the next norm of the sum.
 extern "C" __global__ void __launch_bounds__(dflash_ns::HV)
-dflash_conv_out(const bf16* __restrict__ x, const bf16* __restrict__ deltas, const bf16* __restrict__ base,
-                const bf16* __restrict__ norm_w, bf16* __restrict__ residual, bf16* __restrict__ normed) {
+dflash_conv_out(const bf16* x, const bf16* deltas, const bf16* __restrict__ base,
+                const bf16* __restrict__ norm_w, bf16* residual, bf16* __restrict__ normed) {
   using namespace dflash_ns;
   pdl_entry();
   __shared__ float red[32];
@@ -218,8 +230,8 @@ dflash_conv_out(const bf16* __restrict__ x, const bf16* __restrict__ deltas, con
 // Normalizes and rotates a layer's query heads in place, and its key heads into the ring with their values:
 // grid ((HEADS + KVH) / 8, rows), row y at position *start + y.
 extern "C" __global__ void __launch_bounds__(64)
-dflash_block_append(bf16* __restrict__ qkv, const bf16* __restrict__ q_norm, const bf16* __restrict__ k_norm, const bf16* __restrict__ table,
-                    const int* __restrict__ start, bf16* __restrict__ k_cache, bf16* __restrict__ v_cache) {
+dflash_block_append(bf16* qkv, const bf16* __restrict__ q_norm, const bf16* __restrict__ k_norm, const bf16* table,
+                    const int* start, bf16* __restrict__ k_cache, bf16* __restrict__ v_cache) {
   using namespace dflash_ns;
   pdl_entry();
   const int row = blockIdx.y, head = blockIdx.x * 8 + (threadIdx.x >> 3), j = threadIdx.x & 7;
@@ -254,8 +266,8 @@ const ATTN: &str = r#"
 // Block attention over [max(0, P + 1 - WINDOW), P + @ROWS@): block (KV head, split). Row r of the block sees
 // the keys at positions >= P + r + 1 - WINDOW, later rows of the block included.
 extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
-@ENTRY@(const bf16* __restrict__ qkv, const bf16* __restrict__ k_cache, const bf16* __restrict__ v_cache,
-        float* __restrict__ stats, float* __restrict__ parts, const int* __restrict__ start) {
+@ENTRY@(const bf16* qkv, const bf16* k_cache, const bf16* v_cache,
+        float* __restrict__ stats, float* __restrict__ parts, const int* start) {
   using namespace dflash_ns;
   using namespace dflash_attn_ns;
   constexpr int ROWS = @ROWS@, Q = GROUP * ROWS;
@@ -371,8 +383,8 @@ const ATTN_MMA: &str = r#"
 // Block attention over [max(0, P + 1 - WINDOW), P + @ROWS@): block (KV head, split). Row r of the block sees
 // the keys at positions >= P + r + 1 - WINDOW, later rows of the block included.
 extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
-@ENTRY@(const bf16* __restrict__ qkv, const bf16* __restrict__ k_cache, const bf16* __restrict__ v_cache,
-        float* __restrict__ stats, float* __restrict__ parts, const int* __restrict__ start) {
+@ENTRY@(const bf16* qkv, const bf16* k_cache, const bf16* v_cache,
+        float* __restrict__ stats, float* __restrict__ parts, const int* start) {
   using namespace dflash_ns;
   using namespace dflash_attn_ns;
   constexpr int ROWS = @ROWS@, Q = GROUP * ROWS, NB = (Q + 7) / 8, MB = (Q + 15) / 16;
@@ -505,7 +517,7 @@ extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
 const ATTN_MERGE: &str = r#"
 // Merges the splits: grid (HEADS, rows), a thread per channel.
 extern "C" __global__ void __launch_bounds__(dflash_ns::HD)
-dflash_attn_merge(const float* __restrict__ stats, const float* __restrict__ parts, bf16* __restrict__ out) {
+dflash_attn_merge(const float* stats, const float* parts, bf16* __restrict__ out) {
   using namespace dflash_ns;
   using namespace dflash_attn_ns;
   pdl_entry();
@@ -573,7 +585,7 @@ template <typename Key, int N> __device__ __forceinline__ void largest(const Key
 // The K best logits of a vocabulary slice: grid (slices, rows). A key is the logit's order above the token's
 // distance from the slice's end, so equal logits rank by lowest token.
 extern "C" __global__ void __launch_bounds__(dflash_topk_ns::THREADS)
-dflash_topk(const bf16* __restrict__ logits, unsigned long long* __restrict__ parts) {
+dflash_topk(const bf16* logits, unsigned long long* __restrict__ parts) {
   using namespace dflash_topk_ns;
   pdl_entry();
   __shared__ unsigned red[THREADS / 32], best[K];
@@ -593,7 +605,7 @@ dflash_topk(const bf16* __restrict__ logits, unsigned long long* __restrict__ pa
 }
 // The K best of the slices' candidates, highest first: grid (rows).
 extern "C" __global__ void __launch_bounds__(dflash_topk_ns::THREADS)
-dflash_topk_merge(const unsigned long long* __restrict__ parts, int* __restrict__ ids, float* __restrict__ values) {
+dflash_topk_merge(const unsigned long long* parts, int* __restrict__ ids, float* __restrict__ values) {
   using namespace dflash_topk_ns;
   pdl_entry();
   __shared__ unsigned long long red[THREADS / 32], best[K];
@@ -620,8 +632,8 @@ constexpr int K = @K@, RANK = @RANK@, LANES = 32, ITERS = (RANK / 8 + LANES - 1)
 // The greedy path of `count` drafts, one block with a warp per candidate. Candidate b after token a scores its
 // logit plus the sum over the rank of predecessors[a] hidden successors[b]; equal scores go to the lowest token.
 extern "C" __global__ void __launch_bounds__(dflash_select_ns::K * 32)
-dflash_select(const int* __restrict__ ids, const float* __restrict__ values, const bf16* __restrict__ hidden,
-              const bf16* __restrict__ predecessors, const bf16* __restrict__ successors, const int* __restrict__ anchor,
+dflash_select(const int* ids, const float* values, const bf16* hidden,
+              const bf16* __restrict__ predecessors, const bf16* __restrict__ successors, const int* anchor,
               int* __restrict__ drafts, int count) {
   using namespace dflash_select_ns;
   pdl_entry();
@@ -671,7 +683,7 @@ pub fn generate(p: &DrafterPlan, t: &Target) -> Generated {
     };
     for g in &p.gemvs {
         let entry = gemv_entry(&g.linear, g.rows);
-        src += &staged_width_source(&entry, g, None, g.staging);
+        src += &written_input(staged_width_source(&entry, g, None, g.staging), "x");
         add(entry, [g.grid, 1, 1], g.warps_per_block * 32, g.smem_bytes, GEMV_ARGS);
     }
     for g in &p.context_gemms {
@@ -699,7 +711,7 @@ pub fn generate(p: &DrafterPlan, t: &Target) -> Generated {
     }
     src += ATTN_MERGE;
     add("dflash_attn_merge".into(), [s.heads, rows, 1], s.head_dim, 0, ATTN_MERGE_ARGS);
-    src += &fill(SILU_MUL, &[("INTER", s.intermediate.to_string())]).replace("\nsilu_mul(", "\ndflash_silu_mul(").replace("  using namespace silu_ns;\n", "  using namespace silu_ns;\n  pdl_entry();\n");
+    src += &written_input(fill(SILU_MUL, &[("INTER", s.intermediate.to_string())]), "gate_up").replace("\nsilu_mul(", "\ndflash_silu_mul(").replace("  using namespace silu_ns;\n", "  using namespace silu_ns;\n  pdl_entry();\n");
     add("dflash_silu_mul".into(), [(s.intermediate / 8).div_ceil(256), rows, 1], 256, 0, SILU_ARGS);
     src += &fill(TOPK, &[("PER_THREAD", TOPK_PER_THREAD.to_string()), ("THREADS", TOPK_THREADS.to_string()), ("VOCAB", s.vocab.to_string()), ("K", s.top_k.to_string())]);
     add("dflash_topk".into(), [p.topk_slices(), MAX_DRAFTS, 1], TOPK_THREADS, 0, TOPK_ARGS);

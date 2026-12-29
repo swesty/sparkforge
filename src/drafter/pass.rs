@@ -116,9 +116,14 @@ impl<'a> Pass<'a> {
             check(b.name, *memory.buffers.get(b.name).with_context(|| format!("no device buffer for the drafter's {}", b.name))?, b.bytes)?;
         }
         check("embedding (the target's)", memory.embedding, plan.spec.vocab as u64 * plan.spec.hidden as u64 * 2)?;
+        for (what, spans, sizes) in [("head", &memory.head, &plan.head_args), ("head scratch", &memory.head_scratch, &plan.head_scratch)] {
+            ensure!(spans.len() == sizes.len(), "the drafter's {} takes {} {what} arguments, not {}", plan.head, sizes.len(), spans.len());
+            for (i, (s, &bytes)) in spans.iter().zip(sizes).enumerate() { check(&format!("{what} argument {i} (the target's {})", plan.head), *s, bytes)?; }
+        }
         let written: Vec<(&str, Span)> = memory.buffers.iter().map(|(n, s)| (*n, *s)).collect();
         for (i, (name, a)) in written.iter().enumerate() {
-            let others = written[i + 1..].iter().map(|(n, s)| (*n, s)).chain(memory.weights.iter().map(|(n, s)| (n.as_str(), s))).chain([("embedding", &memory.embedding)]);
+            let others = written[i + 1..].iter().map(|(n, s)| (*n, s)).chain(memory.weights.iter().map(|(n, s)| (n.as_str(), s))).chain([("embedding", &memory.embedding)])
+                .chain(memory.head.iter().chain(&memory.head_scratch).map(|s| ("head", s)));
             for (other, b) in others {
                 ensure!(a.ptr + a.bytes <= b.ptr || b.ptr + b.bytes <= a.ptr, "the drafter's {name} and {other} overlap in device memory");
             }

@@ -2,11 +2,11 @@
 //! `SHA-884-dflash2-reference/record.py` with vLLM's own functions, and the comparison against them.
 //! The inputs are seeded, so the recording holds the seeds and only the outputs.
 use super::reference::Choice;
-use super::DrafterSpec;
+use super::{DrafterSpec, MAX_BLOCK_ROWS};
 use crate::estimate::max_err_scaled;
 use crate::reference::{bf2f, f2bf};
 use crate::weights::Checkpoint;
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::path::Path;
 
 /// The largest error allowed in a row of a layer's output, over that row's largest value, when the layer
@@ -28,6 +28,17 @@ pub struct Run {
     pub context: u32,
     pub seed: u64,
     pub anchor: u32,
+}
+
+impl Run {
+    /// Whether the drafter `s` can draft it: its rows, positions and anchor are ones the kernels take.
+    pub fn check(&self, s: &DrafterSpec) -> Result<()> {
+        ensure!((2..=MAX_BLOCK_ROWS).contains(&self.rows), "a block has 2 to {MAX_BLOCK_ROWS} rows");
+        ensure!((1..=s.window).contains(&self.context) && self.context <= self.start, "the context is 1 to {} positions, none before 0", s.window);
+        ensure!(self.start.checked_add(self.rows).is_some_and(|end| end <= s.max_pos), "the last position is {}", s.max_pos - 1);
+        ensure!(self.anchor < s.vocab, "the vocabulary has {} tokens", s.vocab);
+        Ok(())
+    }
 }
 
 /// What the reference computed for one block.
@@ -69,14 +80,13 @@ impl std::fmt::Display for Comparison {
     }
 }
 
-/// Candidates in only one of the two lists, if each is at the cutoff: its logit within one BF16 step of the
-/// lowest kept. Which of two tied tokens stays is undefined in the reference (`torch.topk`) and the lowest id
+/// Candidates in only one of the two lists, if each ties with the lowest logit kept. Which of two tied tokens stays is undefined in the reference (`torch.topk`) and the lowest id
 /// here. None if another candidate differs.
 pub fn swapped(want: &[(u32, f32)], got: &[(u32, f32)]) -> Option<usize> {
     let cutoff = want.last()?.1;
     let only = |a: &[(u32, f32)], b: &[(u32, f32)]| a.iter().filter(|x| b.iter().all(|y| y.0 != x.0)).map(|x| x.1).collect::<Vec<f32>>();
     let (dropped, added) = (only(want, got), only(got, want));
-    (want.len() == got.len() && dropped.iter().chain(&added).all(|v| (v - cutoff).abs() <= cutoff.abs() / 128.0)).then_some(added.len())
+    (want.len() == got.len() && dropped.iter().chain(&added).all(|v| *v == cutoff)).then_some(added.len())
 }
 
 /// A block compared twice.
@@ -113,14 +123,16 @@ pub struct Recording {
 }
 
 impl Recording {
-    /// Opens the directory `record.py` wrote.
-    pub fn open(dir: &Path) -> Result<Self> {
+    /// Opens the directory `record.py` wrote for the drafter `s`. A run that `s` cannot draft is an error.
+    pub fn open(dir: &Path, s: &DrafterSpec) -> Result<Self> {
         let file = Checkpoint::open_dir(&crate::weights::resolve_checkpoint_dir(dir)?)?;
         let table: Vec<i64> = bytes(&file, "runs", "I64")?.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect();
         ensure!(!table.is_empty() && table.len().is_multiple_of(5), "the recording's table of runs has {} values", table.len());
         let runs = table.chunks(5).map(|r| {
             let at = |i: usize| u32::try_from(r[i]).with_context(|| format!("the recording's table of runs holds {}", r[i]));
-            Ok(Run { rows: at(0)?, start: at(1)?, context: at(2)?, seed: r[3] as u64, anchor: at(4)? })
+            let run = Run { rows: at(0)?, start: at(1)?, context: at(2)?, seed: r[3] as u64, anchor: at(4)? };
+            run.check(s).with_context(|| format!("the recording holds {run:?}"))?;
+            Ok(run)
         }).collect::<Result<_>>()?;
         Ok(Recording { runs, file })
     }
@@ -143,10 +155,11 @@ impl Recording {
         ensure!(layers.len() == s.layers as usize * rows * h && hidden.len() == rows * h && tokens.len() == rows - 1
             && [scores.len(), ids.len(), logits.len()] == [(rows - 1) * k; 3],
             "run {i} was recorded from another drafter");
+        if let Some(id) = ids.iter().find(|&&id| id >= s.vocab) { bail!("run {i} holds candidate {id}, outside the vocabulary of {}", s.vocab); }
         let drafts = tokens.iter().zip(scores.chunks(k)).map(|(&token, row)| {
             let mut row: Vec<f32> = row.iter().map(|&b| f32::from_bits(b)).collect();
             row.sort_by(|a, b| b.total_cmp(a));
-            Choice { token, margin: (row[0] - row[1]) as f64 }
+            Choice { token, margin: row.get(1).map_or(f64::INFINITY, |second| (row[0] - second) as f64) }
         }).collect();
         let candidates = ids.chunks(k).zip(logits.chunks(k)).map(|(i, l)| i.iter().copied().zip(l.iter().map(|&v| bf2f(v))).collect()).collect();
         Ok(Expected { layers: layers.chunks(rows * h).map(<[u16]>::to_vec).collect(), hidden, candidates, drafts })

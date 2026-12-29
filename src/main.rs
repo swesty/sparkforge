@@ -1369,7 +1369,7 @@ fn verify_drafter_weights(dir: &Path, drafter: &Path, recording: &Path, cuda_inc
     use sparkforge::{drafter as d, verify::drafter::recorded};
     let (spec, big) = open_checkpoint(dir)?;
     let ck = d::weights::DrafterCheckpoint::open(drafter)?;
-    let rec = d::recorded::Recording::open(recording)?;
+    let rec = d::recorded::Recording::open(recording, &ck.spec)?;
     let opts = plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: (2..=d::MAX_DRAFTS).collect() };
     let target = plan::build_stored(&spec, &GB10, &opts, plan::Bf16Storage::Auto)?;
     let plan = d::plan::DrafterPlan::new(&ck.spec, &target)?;
@@ -1389,7 +1389,7 @@ fn verify_drafter_weights(dir: &Path, drafter: &Path, recording: &Path, cuda_inc
         println!("{at}: run through      {}", c.through);
     }
     println!("{equal} of {all} drafts equal the recorded ones from the recorded candidates; {excepted} not compared, from a choice the reference made by {} or less", d::recorded::SCORE_TOL);
-    println!("{swapped} candidates from the recorded hidden states differ, each tied or within a BF16 step at the cutoff");
+    println!("{swapped} candidates from the recorded hidden states differ, each tied at the cutoff");
     println!("{through} of {all} equal with the block run through, counted up to each block's first difference");
     anyhow::ensure!(fails == 0, "{fails} of {} recorded blocks differ", runs.len());
     Ok(())
