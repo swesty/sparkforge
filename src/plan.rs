@@ -1578,8 +1578,9 @@ pub const WIDTH_ACCUMULATORS: u32 = 16;
 
 /// K from which an MXFP8 width variant runs `MXFP8_TILED_WARPS` warps of `MXFP8_TILED_RPW` output
 /// rows over activations staged in tiles, so a block reads x once for 64 rows. Screened on a
-/// shared GB10 (sparkforge-probes `SHA-1432-verify-width/proj`): the fastest shape at K = 6,144
-/// for every width from 3 to 8 and even at 2, and more rows per warp lose at K = 2,560. No K between was run.
+/// shared GB10 (sparkforge-probes `SHA-1432-verify-width/proj` and `chain`): the fastest shape at K = 6,144
+/// for every width from 3 to 8. At 2, where x fits in shared memory whole (`DIRECT_X_BELOW_CTAS`), one row per
+/// warp is faster in the pass, and more rows per warp lose at K = 2,560. No K between was run.
 pub const MXFP8_TILED_FROM_K: u32 = 4096;
 pub const MXFP8_TILED_WARPS: u32 = 16;
 pub const MXFP8_TILED_RPW: u32 = 4;
@@ -1639,8 +1640,8 @@ pub fn bf12_width_regs(rpw: u32, rows: u32) -> u32 {
 /// bytes, rows per warp the first of 4, 2, 1 that satisfies the M = 1 grid rule with at most
 /// `WIDTH_ACCUMULATORS` accumulators (MXFP8 takes one), and all `rows` activation
 /// rows staged in shared memory, except an MXFP8 variant whose staged rows would fit fewer than
-/// `DIRECT_X_BELOW_CTAS` CTAs per SM, which reads them through L1 and L2. An MXFP8 variant with
-/// K >= `MXFP8_TILED_FROM_K` has its own block shape and stages x in tiles. A 12-bit GEMV then takes the next smaller rows per warp while its
+/// `DIRECT_X_BELOW_CTAS` CTAs per SM, which reads them through L1 and L2. In place of
+/// that, an MXFP8 variant with K >= `MXFP8_TILED_FROM_K` takes its own block shape and stages x in tiles. A 12-bit GEMV then takes the next smaller rows per warp while its
 /// registers keep it under the M = 1 kernel's CTAs per SM and a smaller choice would not (design
 /// D8), with a note in `notes`. A dense NVFP4 GEMV and a HyperConnection kernel keep their M = 1
 /// launch, except a down kernel from `HC_DOWN_TWO_ROWS_FROM`, which takes two rows per block. `None` for any other GEMV class (routed experts, an M > 1 plan).
@@ -1674,10 +1675,14 @@ pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target, notes: &mut Vec<Stri
         let grid = ceil_div(g.n, rpb);
         return Some(GemvPlan { rows, rows_per_warp: rpb, grid, hc: Some(HcGemv { grid: [grid, 1, 1], ..h.clone() }), ..g.clone() });
     }
-    // An MXFP8 projection with long rows: 64 output rows a block over tiles of x. The fused GDN input
-    // projection stays out at any K: its epilogue holds one channel's convolution state per warp.
+    // An MXFP8 variant whose staged rows would leave fewer than `DIRECT_X_BELOW_CTAS` CTAs on an
+    // SM does not stage them whole (design D4).
+    let whole = rows * g.k * 2;
+    let crowded = g.mxfp8 && t.smem_per_sm / (whole + SMEM_RESERVED_PER_BLOCK) < DIRECT_X_BELOW_CTAS;
+    // With long rows it computes 64 output rows a block over tiles of x. The fused GDN input projection
+    // stays out at any K: its epilogue holds one channel's convolution state per warp.
     let tiled = ceil_div(g.n, MXFP8_TILED_WARPS * MXFP8_TILED_RPW);
-    if g.mxfp8 && g.linear != "gdn_in_proj" && g.k >= MXFP8_TILED_FROM_K && g.k.is_multiple_of(staging_tile(g.k, true))
+    if crowded && g.linear != "gdn_in_proj" && g.k >= MXFP8_TILED_FROM_K && g.k.is_multiple_of(staging_tile(g.k, true))
         && g.n.is_multiple_of(MXFP8_TILED_RPW) && tiled >= MXFP8_TILED_MIN_BLOCKS {
         let mut w = GemvPlan { rows, rows_per_warp: MXFP8_TILED_RPW, warps_per_block: MXFP8_TILED_WARPS, grid: tiled, staging: Staging::Chunked, ..g.clone() };
         w.smem_bytes = w.staging.smem_bytes(&w);
@@ -1702,10 +1707,8 @@ pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target, notes: &mut Vec<Stri
         }
         r
     } else { d3 };
-    // An MXFP8 variant whose staged rows would leave fewer than `DIRECT_X_BELOW_CTAS` CTAs on an
-    // SM reads x through L1 and L2 instead (design D4).
-    let whole = rows * g.k * 2;
-    let staging = if g.mxfp8 && t.smem_per_sm / (whole + SMEM_RESERVED_PER_BLOCK) < DIRECT_X_BELOW_CTAS { Staging::Direct } else { Staging::Whole };
+    // Otherwise it reads x through L1 and L2.
+    let staging = if crowded { Staging::Direct } else { Staging::Whole };
     Some(GemvPlan {
         rows_per_warp,
         grid: ceil_div(g.n, g.warps_per_block * rows_per_warp),

@@ -46,13 +46,14 @@ The GDN recurrence's width variant SHALL record the bytes that one token's log e
 
 ### Requirement: An MXFP8 width variant with long rows computes 64 output rows a block
 
-An MXFP8 width variant SHALL run 16 warps of 4 output rows, its activation rows staged 512 columns at a time, when K is at least 4,096 and a
-multiple of 512, N is a multiple of 4, and the grid keeps at least 40 blocks. Any other MXFP8 width variant, and the fused GDN input
-projection at any K, SHALL take one row per warp and the M = 1 kernel's warps.
+An MXFP8 width variant SHALL run 16 warps of 4 output rows, its activation rows staged 512 columns at a time, when whole staging would fit
+fewer than 3 CTAs per SM, K is at least 4,096 and a multiple of 512, N is a multiple of 4, and the grid keeps at least 40 blocks. Any other
+MXFP8 width variant, and the fused GDN input projection at any K, SHALL take one row per warp and the M = 1 kernel's warps.
 
-#### Scenario: gdn_out_proj at widths 2 and 8
-- **WHEN** Flash Next is planned with `--verify-rows 2,8`
-- **THEN** both variants of `gdn_out_proj` (K 6,144) have 16 warps, 4 rows per warp and a grid of 40, with 2,048 B of dynamic shared memory at width 2 and 8,192 B at width 8
+#### Scenario: gdn_out_proj at widths 2, 3 and 8
+- **WHEN** Flash Next is planned with `--verify-rows 2,3,8`
+- **THEN** `gdn_out_proj` (K 6,144) has 16 warps, 4 rows per warp and a grid of 40 at widths 3 and 8, with 3,072 B and 8,192 B of dynamic shared memory
+- **AND** at width 2 it has 8 warps, 1 row per warp and stages 24,576 B whole
 
 #### Scenario: gdn_in_proj at width 8
 - **WHEN** Flash Next is planned with `--verify-rows 8`

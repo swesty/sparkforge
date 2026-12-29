@@ -2621,6 +2621,10 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 /// each (row, activation row) pair runs `mx8_dot`'s f32 chain on them. A warp that meets a chunk or
 /// a sum `mx8_dot` would take in f64 redoes its rows with `mx8_dot`, so out[i][m] has the bits
 /// `mx8_dot` gives row i against activation row m alone either way.
+///
+/// `mx8_rows_helpers` puts `mx8_dot_rolled` before it: `mx8_dot` with its chunk loop not unrolled, for that
+/// second pass. Real checkpoints never run it, but unrolled it set `gdn_in_proj`'s registers (98 in place
+/// of 64 at width 2) and with them the blocks an SM holds.
 const MX8_ROWS_HELPERS: &str = r#"
 // mx8_dot for M activation rows (xs holds M x K/8 vectors, row m from m * K/8), in f32 only: the
 // chunk's weights are loaded and scaled once, and every (i, m) pair runs mx8_dot's f32 chain. `ok`
@@ -2631,7 +2635,7 @@ const MX8_ROWS_HELPERS: &str = r#"
 template <int R, int M, int XS>
 __device__ __forceinline__ void mx8_rows_acc(const unsigned char* const (&W)[R], const unsigned char* const (&S)[R], const uint4* xs, int xoff, int c0, int c1, int lane,
                                              float (&acc)[R][M], bool& ok) {
-  constexpr int UNROLL = R >= 4 ? 1 : 4 / R;
+  constexpr int UNROLL = R >= 4 ? 1 : 2;
 #pragma unroll UNROLL
   for (int c = c0 + lane; c < c1; c += 32) {
     uint4 wq[R];
@@ -2702,7 +2706,7 @@ __device__ __forceinline__ void mx8_rows_sum(const unsigned char* const (&W)[R],
 #pragma unroll 1
     for (int m = 0; m < M; ++m) {
       double d[R];
-      mx8_dot<R, K>(W, S, x + m * (K / 8), lane, d);
+      mx8_dot_rolled<R, K>(W, S, x + m * (K / 8), lane, d);
       // A select per element: an index only known at run time would move `out` to stack memory.
 #pragma unroll
       for (int i = 0; i < R; ++i)
@@ -2722,6 +2726,19 @@ __device__ __forceinline__ void mx8_dot_rows(const unsigned char* const (&W)[R],
   mx8_rows_sum<R, M, K>(W, S, xs, lane, acc, ok, out);
 }
 "#;
+
+/// `MX8_ROWS_HELPERS` behind `mx8_dot_rolled`, a copy of `MX8_HELPERS`'s `mx8_dot`: a lane adds its chunks
+/// in the same order at any unroll, so the copy has `mx8_dot`'s bits.
+fn mx8_rows_helpers() -> String {
+    const NAME: &str = "__device__ __forceinline__ void mx8_dot(";
+    const UNROLL: &str = "constexpr int UNROLL = R >= 4 ? 1 : 4 / R;";
+    let at = MX8_HELPERS.find(NAME).expect("mx8_dot");
+    let start = MX8_HELPERS[..at].rfind("template <").expect("mx8_dot is a template");
+    let dot = &MX8_HELPERS[start..at + MX8_HELPERS[at..].find("\n}\n").expect("mx8_dot ends") + 3];
+    assert_eq!(dot.matches(UNROLL).count(), 1, "mx8_dot has one chunk loop");
+    let rolled = dot.replacen("void mx8_dot(", "void mx8_dot_rolled(", 1).replacen(UNROLL, "constexpr int UNROLL = 1;", 1);
+    format!("\n// mx8_dot with its chunk loop not unrolled, for the rare rows mx8_rows_sum redoes: fewer registers, the same bits.\n{rolled}{MX8_ROWS_HELPERS}")
+}
 
 /// The width-M MXFP8 decode GEMV: `GEMV_MX8` with M activation rows through `mx8_dot_rows`, RPW
 /// output rows per warp (N is a multiple of RPW), stored to y[m][N] by `@STORE@` (`MX8_ROWS_STORE`, or `GDN_CONV_ROWS_STORE`
@@ -4557,7 +4574,7 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
         let entry = format!("{base}_m{}", g.rows);
         let fits = g.smem_bytes <= p.target.smem_per_block_optin;
         if fits {
-            if g.mxfp8 && !std::mem::replace(&mut rows_helpers, true) { *src += MX8_ROWS_HELPERS; }
+            if g.mxfp8 && !std::mem::replace(&mut rows_helpers, true) { *src += &mx8_rows_helpers(); }
             if hc.is_some() && !std::mem::replace(&mut sum_many, true) { *src += WARP_SUM_MANY; }
             *src += &match (hc, fp4) {
                 (Some(h), _) => hc_width_source(&entry, g, h, hc_down_stride(p)),
@@ -4594,7 +4611,7 @@ pub fn leaky_width_module(p: &Plan, g: &crate::plan::GemvPlan, from: u32, into: 
     assert!(leak_control_fits(p, g), "the leaky copy of gemv_{}_m{} stages more than a block may use", g.linear, g.rows);
     let entry = format!("gemv_{}_m{}", g.linear, g.rows);
     let mut src = fill(PRELUDE, &[("MODEL", p.model.arch.clone()), ("ARCH", p.target.arch.into())]);
-    if g.mxfp8 { src += MX8_HELPERS; src += MX8_ROWS_HELPERS; }
+    if g.mxfp8 { src += MX8_HELPERS; src += &mx8_rows_helpers(); }
     let staged = "  __syncthreads();\n  const int warp";
     let kernel = if g.bf12 { width_source(&entry, g, None) } else { whole_width_source(&entry, g, None) };
     assert_eq!(kernel.matches(staged).count(), 1, "the width templates stage x once");
@@ -4663,7 +4680,7 @@ pub fn staged_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<
 pub fn staged_width_module(p: &Plan, g: &Generated, staging: Staging) -> Generated {
     let mut src = fill(PRELUDE, &[("MODEL", p.model.arch.clone()), ("ARCH", p.target.arch.into())]);
     src += MX8_HELPERS;
-    src += MX8_ROWS_HELPERS;
+    src += &mx8_rows_helpers();
     let mut kernels = vec![];
     for w in p.gemv_widths.iter().filter(|w| !w.bf12 && w.hc.is_none() && w.fp4.is_none()) {
         let entry = format!("gemv_{}_m{}", w.linear, w.rows);
@@ -5401,7 +5418,7 @@ __host__ __device__ constexpr int warp_span(int unit) { return unit % WARPS == 0
 fn moe_mixed_width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
     let Some(l) = p.moe_layer.as_ref().filter(|l| l.path == crate::plan::MoePath::MixedFused) else { return };
     if p.moe_mixed_widths.is_empty() || !kernels.iter().any(|k| k.entry == "moe_mixed_gate_up" && k.status == "generated") { return; }
-    if !src.contains("__device__ __forceinline__ void mx8_dot_rows(") { *src += MX8_ROWS_HELPERS; }
+    if !src.contains("__device__ __forceinline__ void mx8_dot_rows(") { *src += &mx8_rows_helpers(); }
     *src += FP4_ROWS_HELPERS;
     let experts = p.moe_router.as_ref().map_or(0, |r| r.experts);
     let block = crate::plan::FP4_WARPS * 32;

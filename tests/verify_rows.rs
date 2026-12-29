@@ -120,17 +120,19 @@ fn flash_next_lm_head_at_width_8_takes_2_rows_per_warp() {
 }
 
 /// kernel-planning "An MXFP8 width variant with long rows computes 64 output rows a block": the two
-/// projections with 6,144-long rows at every width, no other, every output row covered once.
+/// projections with 6,144-long rows from width 3 (at 2 their rows fit whole), no other, every output row
+/// covered once.
 #[test]
 fn flash_next_mxfp8_widths_over_long_rows_take_64_rows_a_block() {
     let all = [2, 3, 4, 5, 6, 7, 8];
     let p = widths(FLASH_NEXT, &all).unwrap();
     for w in p.gemv_widths.iter().filter(|w| w.mxfp8) {
-        let long = ["gdn_out_proj", "qsa_o_proj"].contains(&w.linear.as_str());
+        let long = ["gdn_out_proj", "qsa_o_proj"].contains(&w.linear.as_str()) && w.rows > 2;
         let want = if long { (16, 4, 40, plan::Staging::Chunked, w.rows * 1024) } else { (8, 1, w.n.div_ceil(8), w.staging, w.smem_bytes) };
         assert_eq!((w.warps_per_block, w.rows_per_warp, w.grid, w.staging, w.smem_bytes), want, "{} at {}", w.linear, w.rows);
         assert!(long || w.staging != plan::Staging::Chunked, "{} at {}", w.linear, w.rows);
     }
+    assert_eq!((variant(&p, "gdn_out_proj", 2).staging, variant(&p, "gdn_out_proj", 2).smem_bytes), (plan::Staging::Whole, 24_576));
     let g = codegen::generate(&p);
     let k = g.kernels.iter().find(|k| k.entry == "gemv_gdn_out_proj_m8").unwrap();
     assert_eq!((k.status, k.grid, k.block, k.dyn_smem), ("generated", [40, 1, 1], 512, 8192));
@@ -293,7 +295,7 @@ fn an_mxfp8_width_reads_x_directly_where_staging_fits_fewer_than_3_ctas() {
     let direct = |linear: &str| -> Vec<u32> {
         (2..=8).filter(|&m| variant(&p, linear, m).staging == plan::Staging::Direct).collect()
     };
-    // K = 6,144 is staged in tiles at every width.
+    // K = 6,144: 2 x 12,288 B fits 4 CTAs, and from 3 rows it is staged in tiles.
     assert!(direct("gdn_out_proj").is_empty() && direct("qsa_o_proj").is_empty());
     // K = 2,560: 6 x 5,120 B fits 3 CTAs, 7 x 5,120 B fits 2.
     assert_eq!(direct("gdn_in_proj"), [7, 8]);
@@ -315,7 +317,7 @@ fn an_mxfp8_width_reads_x_directly_where_staging_fits_fewer_than_3_ctas() {
     // The plan JSON names the staging only where it is not whole.
     let text = serde_json::to_string(&p).unwrap();
     assert_eq!(text.matches("\"staging\":\"direct\"").count(), 2 + 2 + 2);
-    assert_eq!(text.matches("\"staging\":\"chunked\"").count(), 7 + 7);
+    assert_eq!(text.matches("\"staging\":\"chunked\"").count(), 6 + 6);
     assert!(!text.contains("\"staging\":\"whole\""));
 }
 

@@ -53,6 +53,9 @@ blocks for 48 SMs, and still wins because the kernel is limited by memory, not b
 warp: more rows cost registers there and x is short. `gdn_in_proj` keeps it at any K, because its epilogue holds one channel's
 convolution state per warp. The planner takes the shape from K 4,096; no K between 2,560 and 6,144 was run.
 
+Timed alone the shape ties with `main` at width 2. In a chained pass (see D8) it is 1.3 to 2.8 us a layer slower there, and one row per warp with x staged
+whole is as fast as `main`. So the shape applies only where whole staging fits fewer than 3 blocks on an SM, which is from width 3.
+
 ### D4. Recurrence: log each token's update and fold later
 
 A verify pass runs before it is known how many tokens will be accepted, so today's flow stores a full state after each token.
@@ -103,6 +106,14 @@ tokens, 28.4 against 28.6 at 7, and 27.1 against 26.4 at 6. Width 8 takes it.
 
 If the spark-5 run shows a new shape slower than today's at some width, the plan keeps today's shape there, and the playbook records
 the numbers.
+
+### D8. Shapes are judged in the chained pass
+
+Kernels of a pass overlap, so one that is faster alone can slow the pass (measured for the drafter, probes:SHA-884-pass-pairs). `chain` in
+probes:SHA-1432-verify-width runs 48 layers' width kernels as one graph, `main`'s against the change's in one process, and puts one kernel back at a
+time. A kernel that slows the pass falls under D7. The probe also showed that the f64-capable second pass over a row (D2), unrolled as in the
+one-token kernel, held `gdn_in_proj` at 98 registers where `main`'s takes 64. Its loop is no longer unrolled, and the main loop unrolls 2 chunks for one row per
+warp in place of 4. A lane adds its chunks in the same order at any unroll, so the bits do not change.
 
 ## Risks / Trade-offs
 
