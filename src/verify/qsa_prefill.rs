@@ -325,9 +325,10 @@ impl Ctx<'_> {
         let (near, ties) = per_token.iter().fold((0, 0), |n, t| (n.0 + t.1, n.1 + t.2));
         let poisoned = |v: &[u16]| v.iter().all(|&v| v == 0xffff);
         let blank = |v: &[u8]| v.iter().all(|&v| v == 0xff);
-        // A slot of the last R positions holds its raw key; any other keeps what the reset put there.
+        // A slot of the last RING positions holds its raw key, as decode leaves it; a slot no position reached keeps
+        // what the reset put there.
         let ring_ok = (0..z.ring).all(|slot| {
-            let last = (0..end).rev().take(z.r).find(|p| p % z.ring == slot);
+            let last = (0..end).rev().take(z.ring).find(|p| p % z.ring == slot);
             let got = &o.ring[slot * z.id..][..z.id];
             last.map_or_else(|| if slot < start.min(z.ring) { got == &x.ring[slot * z.id..][..z.id] } else { poisoned(got) }, |p| got == raw(p))
         });

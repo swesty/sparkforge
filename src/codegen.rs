@@ -7450,7 +7450,8 @@ template <bool ROUND> __device__ __forceinline__ float rotate(float x, int d, co
 // sin), and, for a token that completes a group of R, the group's compressed key. Every rounding is
 // that of decode's `qsa_index_prep` and `qsa_qk_norm_rope_kv_append`. A group's raw keys come from the
 // chunk or, for positions before it, from the ring, at decode's slots (position % RING); one block reads
-// the ring and then writes the chunk's last raw keys to it, so no other block can see it half written.
+// the ring and then writes the chunk's last RING raw keys to it (every slot, as decode leaves the ring after
+// the same positions), so no other block can see it half written.
 extern "C" __global__ void __launch_bounds__(qsa_prefill_ns::D)
 qsa_prefill_prep(const bf16* projection, const bf16* k_norm, const bf16* index_q_norm, const bf16* index_k_norm, int start, bf16* raw_ring,
     bf16* compressed, unsigned char* keys, unsigned char* values, bf16* index_queries, unsigned* rope, int tokens) {
@@ -7495,7 +7496,7 @@ qsa_prefill_prep(const bf16* projection, const bf16* k_norm, const bf16* index_q
       if (half == 0) compressed[(size_t)(pos / R) * ID + d] = __float2bfloat16(y);
     }
     if (t == ring_token && half == 0)
-      for (int u = max(tokens - R, 0); u < tokens; ++u) raw_ring[(start + u) % RING * ID + d] = raw[(size_t)u * ROW];
+      for (int u = max(tokens - RING, 0); u < tokens; ++u) raw_ring[(start + u) % RING * ID + d] = raw[(size_t)u * ROW];
   }
 }
 
