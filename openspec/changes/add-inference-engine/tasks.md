@@ -53,7 +53,7 @@ Plain-text tokenization lives in this change (task 1.4), because `generate` need
 ## 5. Prefill chunk graph (M7)
 
 - [ ] 5.1 Prefill chunk step graphs (chunk size from the plan, 16K by default) built from the M7 prefill kernels, each captured at its chunk's real token count (decision 5), and the KV, indexer, recurrent and token-history state handed to decode. Verify on a GB10 for prompts of 1, 16,384 and 16,385 tokens: committed length equals the prompt length, logits at the last prompt position equal token-by-token ingestion within kernel tolerance, and the first generated tokens match.
-- [ ] 5.2 Measure prefill. Verify: `generate` on a 16K-token plain-text prompt reports time to first token below 4.89 s and prefill tok/s against the fleet's 3,060, on a GB10.
+- [x] 5.2 Measure prefill. Verify: `generate` on a 16K-token plain-text prompt reports time to first token below 4.89 s and prefill tok/s against the fleet's 3,060, on a GB10.
 
 ## 6. Opt-in byte reductions (M9: SHA-781)
 

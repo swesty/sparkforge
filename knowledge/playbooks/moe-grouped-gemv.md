@@ -127,10 +127,17 @@ read 0.153 ms and 7.3).
   codes is NaN (probes:SHA-1349-shared-expert-mxfp8/scale_scan.out).
 - **Compare W4A4 experts on one shared input, not at the end of a prompt.** Measured on spark-5, 2026-12-28, with a random
   4-layer model whose layers all have experts (probes `SHA-1361-flash-next-prefill/w4a4-reference.log` and `w4a4-inputs.log`).
-  On the same input rows, a chunk's MoE output was 0.019 to 0.021 of its rms from decode's kernels fed FP4-rounded inputs, W4A16
-  0.10 to 0.11, and both sides picked the same experts for all 256 tokens in all 4 layers. When each side computed its own inputs,
+  On the same input rows, a chunk's MoE output was 0.019 to 0.021 of its rms from decode's kernels fed FP4-rounded inputs (the W4A4
+  reference), W4A16 0.10 to 0.11 from that same reference, and both sides picked the same experts for all 256 tokens in all 4 layers. When each side computed its own inputs,
   those differed by a median 17% by layer 3, 181 of the 256 tokens picked at least one other expert there, and the outputs differed
-  by a median 0.36. Trained experts and routers may be less sensitive: not measured.
+  by a median 0.36.
+- **Trained layers agree as well on shared inputs, and whole prompts still cannot tell W4A4 from W4A16.** Measured on spark-5,
+  2026-12-28, on the Flash Next checkpoint at sparkforge `f0842da`, before the shared expert moved to MXFP8 (probes
+  `SHA-1361-flash-next-prefill/checkpoint/layers.log` and `comparison.log`, prompts of real text). On the same rows each of the 48
+  layers was 0.006 to 0.030 of its rms from the W4A4 reference, and W4A16 at least 2.7 times farther from that same reference (chunk
+  against W4A16 was not measured directly). At the end of a prompt of
+  100 to 4,096 tokens the logits were 0.16 to 0.23 of their rms from the W4A4 reference and 0.15 to 0.21 from W4A16. Cutting the
+  same prompt in two moved them by 0.17 to 0.31.
 
 ## What the measurements say
 
