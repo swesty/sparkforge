@@ -312,3 +312,25 @@ fn a_draft_reads_the_steps_token_and_final_streams() {
     assert_eq!(arena.range(Buffer::Output(Stage::MixFinal, "wide")).unwrap().end - arena.range(Buffer::Output(Stage::MixFinal, "wide")).unwrap().start, 4 * 2560 * 2);
     assert_eq!(arena.range(own("positions")).unwrap().end - arena.range(own("positions")).unwrap().start, 16);
 }
+
+/// An input buffer a caller supplies must hold every row the MTP layer reads: a five-row program
+/// on the step's one-row token and streams is refused when the arena is laid out, and the same
+/// program on five-row buffers is accepted.
+#[test]
+fn a_wider_mtp_program_on_one_row_inputs_is_refused() {
+    use sparkforge::engine::mtp::MtpInputs;
+    let plan = flash_next(4, Bf16Storage::Auto);
+    let g = codegen::generate(&plan);
+    let program = DecodeProgram::build(&plan, 1).unwrap();
+    let layout = |inputs: MtpInputs| {
+        let mut bound = program.bind_mtp_load(&g).unwrap();
+        bound.extend(program.bind_mtp_from(&g, 5, Some(inputs)).unwrap());
+        bound.extend(program.bind(&g).unwrap());
+        bound.extend(program.bind_verify_with(&g, 5, true).unwrap());
+        program.arena(&bound, 64, 6).map(|_| ())
+    };
+    let err = layout(MtpInputs::new(Buffer::Header("token"), Buffer::Output(Stage::MixFinal, "wide"))).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("mtp_input_norm reads 20 bytes of tokens"), "{msg}");
+    layout(MtpInputs::new(Buffer::Output(Stage::Mtp { part: MtpPart::Input, rows: 5 }, "tokens"), Buffer::Wide(Stage::MixFinal, "wide", 5))).unwrap();
+}
