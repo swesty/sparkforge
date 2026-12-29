@@ -582,7 +582,7 @@ pub fn layer_launches(l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, tokens: u32) 
         Launch { kernel: "moe_route_scan", grid: [1, 1, 1], block: et },
         Launch { kernel: "moe_route_scatter", grid: [blocks, 1, 1], block: et },
         Launch { kernel: "gemm_moe_gate_up_fp4", grid: [g.inter / 64, tiles, 1], block: 256 },
-        Launch { kernel: "gemm_moe_down_fp4", grid: [g.down_group, tiles, 1], block: 256 },
+        Launch { kernel: "gemm_moe_down_fp4", grid: g.down_grid(tiles), block: 256 },
         Launch { kernel: "quant_mx8_rows_gate", grid: [tokens.div_ceil(8), 1, 1], block: 256 },
         shared("gemm_shared_act", &l.shared_gate_up),
         shared("gemm_shared_down_gated", &l.shared_down),
@@ -1681,7 +1681,7 @@ mod device {
                     _ => b.arg(&mut *a.acc),
                 };
                 // SAFETY: as in `quant`.
-                unsafe { b.arg(&g).launch(cfg([p.down_group, self.tiles, 1], p.down_smem))? };
+                unsafe { b.arg(&g).launch(cfg(p.down_grid(self.tiles), p.down_smem))? };
             }
             Ok(())
         }

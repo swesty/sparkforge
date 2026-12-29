@@ -47,30 +47,37 @@ fn block_scaled_fp4_mma_compiles_and_runs_through_the_runtime_options() {
     assert!(out.iter().all(|&v| v == -96.0), "outputs {:?}", &out[..8]);
 }
 
-/// The grouped prefill kernels (SHA-759) of Flash Next's generated source compile and load through
+/// The grouped prefill kernels (SHA-759) of Flash Next's generated source, whose `down` keeps its activations in
+/// shared memory, and of Inkling 2 mini's, whose `down` streams them (SHA-1455), compile and load through
 /// the engine at both block heights, BM 64 (2,048 prefill tokens) and BM 128 (16,384), with no local
 /// memory, so no spill, and two blocks of each GEMM fit an SM with the registers the driver's own
 /// compile gave it (SHA-1323).
 #[test]
-fn flash_next_grouped_prefill_kernels_load_through_the_engine_without_spilling() {
+fn grouped_prefill_kernels_load_through_the_engine_without_spilling() {
     use cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES;
     use sparkforge::{codegen, config::ModelSpec, plan, runtime::Engine, target::GB10};
-    let spec = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
-    for (tokens, bm) in [(2048, 64), (16_384, 128)] {
+    for (config, stationary, tokens, bm) in [
+        ("configs/qwen3.8-flash-next-nvfp4.json", true, 2048, 64),
+        ("configs/qwen3.8-flash-next-nvfp4.json", true, 16_384, 128),
+        ("configs/inkling-2-mini.json", false, 2048, 64),
+        ("configs/inkling-2-mini.json", false, 16_384, 128),
+    ] {
+        let spec = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
         let p = plan::build(&spec, &GB10, &plan::PlanOpts { prefill_tokens: tokens, ctx: 4096, verify_rows: vec![] });
-        assert_eq!(p.moe_prefill.as_ref().unwrap().bm, bm);
+        let plan = p.moe_prefill.as_ref().unwrap();
+        assert_eq!((plan.bm, plan.down_stationary), (bm, stationary), "{config}");
         let g = codegen::generate(&p);
-        let e = Engine::load(&g, "/usr/local/cuda/include").unwrap_or_else(|err| panic!("{tokens} tokens: {err:#}"));
+        let e = Engine::load(&g, "/usr/local/cuda/include").unwrap_or_else(|err| panic!("{config}, {tokens} tokens: {err:#}"));
         for k in codegen::MOE_PREFILL_KERNELS {
-            let f = e.func(k).unwrap_or_else(|| panic!("{tokens} tokens: {k} not loaded"));
+            let f = e.func(k).unwrap_or_else(|| panic!("{config}, {tokens} tokens: {k} not loaded"));
             let local = f.get_attribute(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES).unwrap();
-            eprintln!("{tokens} tokens: {k}: {} registers, {local} B local", f.num_regs().unwrap());
-            assert_eq!(local, 0, "{tokens} tokens: {k} uses local memory");
+            eprintln!("{config}, {tokens} tokens: {k}: {} registers, {local} B local", f.num_regs().unwrap());
+            assert_eq!(local, 0, "{config}, {tokens} tokens: {k} uses local memory");
             let entry = g.kernels.iter().find(|e| e.entry == k).unwrap();
             if entry.dyn_smem > 0 {
                 let regs = u32::try_from(f.num_regs().unwrap()).unwrap();
                 let blocks = plan::ctas_per_sm(entry.block, regs, entry.dyn_smem, &GB10);
-                assert_eq!(blocks, plan::MOE_PREFILL_BLOCKS_PER_SM, "{tokens} tokens: {k}: {regs} registers, {} B", entry.dyn_smem);
+                assert_eq!(blocks, plan::MOE_PREFILL_BLOCKS_PER_SM, "{config}, {tokens} tokens: {k}: {regs} registers, {} B", entry.dyn_smem);
             }
         }
     }

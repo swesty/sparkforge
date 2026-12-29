@@ -5606,10 +5606,8 @@ constexpr int A_BYTES = BM * ROW, SFA_BYTES = BM * 8, B_BYTES = 16 * TILE_SMEM, 
 constexpr int STAGE = A_BYTES + SFA_BYTES + B_BYTES + SFB_BYTES;
 constexpr int EPI_ROW = @EPI_ROW@;  // f32 per row of the gate_up epilogue's staging buffer
 constexpr int GU_MAIN = (GU_STAGES * STAGE > BM * EPI_ROW * 4) ? GU_STAGES * STAGE : BM * EPI_ROW * 4;
-constexpr int DN_MAIN = DN_STAGES * STAGE;
 constexpr float INV6 = @INV6@f;
 static_assert(GU_MAIN + BM * 8 == @GU_SMEM@, "gate_up shared memory differs from the plan");
-static_assert(DN_MAIN + BM * 8 == @DN_SMEM@, "down shared memory differs from the plan");
 static_assert(H % 128 == 0 && I % 128 == 0 && (BM == 64 || BM == 128), "grouped prefill shapes");
 }
 
@@ -5671,20 +5669,12 @@ __device__ __forceinline__ unsigned mp_quant16(const float* x, float g, uint2& o
   return e;
 }
 
-// One pipeline stage: BM gathered A rows (k-block kb of K: 64 code bytes and 8 scale bytes each, from
-// row src[r] of `a`, rows of QB bytes with KH code bytes), and 8 K-tiles of the packed N-tiles t0 and t1
-// (NT tiles per K-tile row) with their scales (columns c0.. and c1.., 64 each, of NSF per scale row).
-__device__ __forceinline__ void mp_load_stage(unsigned s, const unsigned char* a, int QB, int KH, const unsigned* src,
-                                              const unsigned char* w, const unsigned char* sf, int NT, int NSF,
-                                              int t0, int t1, int c0, int c1, int kb) {
+// The weights of one stage: 8 K-tiles (k-block kb) of the packed N-tiles t0 and t1 (NT tiles per K-tile row)
+// at sB, and their scales (columns c0.. and c1.., 64 each, of NSF per scale row) at sSFB.
+__device__ __forceinline__ void mp_load_weights(unsigned sB, unsigned sSFB, const unsigned char* w, const unsigned char* sf, int NT, int NSF,
+                                                int t0, int t1, int c0, int c1, int kb) {
   using namespace moe_prefill_ns;
   const int tid = threadIdx.x;
-  const unsigned sA = s, sSFA = sA + A_BYTES, sB = sSFA + SFA_BYTES, sSFB = sB + B_BYTES;
-  for (int i = tid; i < BM * 4; i += THREADS) {
-    const int r = i >> 2, ch = i & 3;
-    mp_cp16(sA + r * ROW + ch * 16, a + (size_t)src[r] * QB + kb * 64 + ch * 16);
-  }
-  if (tid < BM) mp_cp8(sSFA + tid * 8, a + (size_t)src[tid] * QB + KH + kb * 8);
   for (int i = tid; i < 16 * 32; i += THREADS) {  // 8 K-tiles x 2 N-tiles, 32 chunks of 16 bytes each
     const int t = i >> 5, ch = i & 31, ktl = t >> 1, ntl = t & 1;
     mp_cp16(sB + t * TILE_SMEM + ch * 16, w + ((size_t)(kb * 8 + ktl) * NT + (ntl ? t1 : t0)) * 512 + ch * 16);
@@ -5695,23 +5685,40 @@ __device__ __forceinline__ void mp_load_stage(unsigned s, const unsigned char* a
   }
 }
 
-// The mma work of one stage (the probe's packed path): warp (wm, wn) covers rows wm * BM/2 .. and the
-// 32 columns ntl * 64 + nw * 8 + 16 s + 0..7 (s = 0..3) of the stage's two packed N-tiles.
-__device__ __forceinline__ void mp_compute_stage(const unsigned char* p, unsigned s, float (&acc)[moe_prefill_ns::MI][4][4],
-                                                 int warp, int lane) {
+// One pipeline stage: BM gathered A rows (k-block kb of K: 64 code bytes and 8 scale bytes each, from
+// row src[r] of `a`, rows of QB bytes with KH code bytes), and the k-block's weights.
+__device__ __forceinline__ void mp_load_stage(unsigned s, const unsigned char* a, int QB, int KH, const unsigned* src,
+                                              const unsigned char* w, const unsigned char* sf, int NT, int NSF,
+                                              int t0, int t1, int c0, int c1, int kb) {
+  using namespace moe_prefill_ns;
+  const int tid = threadIdx.x;
+  const unsigned sA = s, sSFA = sA + A_BYTES, sB = sSFA + SFA_BYTES;
+  for (int i = tid; i < BM * 4; i += THREADS) {
+    const int r = i >> 2, ch = i & 3;
+    mp_cp16(sA + r * ROW + ch * 16, a + (size_t)src[r] * QB + kb * 64 + ch * 16);
+  }
+  if (tid < BM) mp_cp8(sSFA + tid * 8, a + (size_t)src[tid] * QB + KH + kb * 8);
+  mp_load_weights(sB, sB + B_BYTES, w, sf, NT, NSF, t0, t1, c0, c1, kb);
+}
+
+// The mma work of one k-block (the probe's packed path) over MF m16 fragments of rows a warp: warp (wm, wn)
+// covers rows wm * MF * 16 .. and the 32 columns ntl * 64 + nw * 8 + 16 s + 0..7 (s = 0..3) of the stage's two
+// packed N-tiles. The rows' codes for the k-block are at sA, `arow` bytes apart, their scales at pSFA, `srow`
+// apart, and the stage's weights and weight scales at pB.
+template <int MF>
+__device__ __forceinline__ void mp_compute(unsigned sA, int arow, const unsigned char* pSFA, int srow, const unsigned char* pB,
+                                           float (&acc)[MF][4][4], int warp, int lane) {
   using namespace moe_prefill_ns;
   const int wm = warp >> 2, wn = warp & 3, q = lane >> 2, c = lane & 3, ntl = wn >> 1, nw = wn & 1;
-  const unsigned char* pSFA = p + A_BYTES;
-  const unsigned char* pB = pSFA + SFA_BYTES;
   const unsigned char* pSFB = pB + B_BYTES;
 #pragma unroll
   for (int ks = 0; ks < BK / 64; ++ks) {
-    unsigned a[MI][4], sfa[MI], b[4][2], sfb[4];
+    unsigned a[MF][4], sfa[MF], b[4][2], sfb[4];
 #pragma unroll
-    for (int mi = 0; mi < MI; ++mi) {
-      const int mat = lane >> 3, r = lane & 7, row = wm * (BM / 2) + mi * 16;
-      mp_ldsm_x4(a[mi], s + (row + r + 8 * (mat & 1)) * ROW + ks * 32 + 16 * (mat >> 1));
-      sfa[mi] = *(const unsigned*)(pSFA + (row + q + 8 * (c & 1)) * 8 + ks * 4);
+    for (int mi = 0; mi < MF; ++mi) {
+      const int mat = lane >> 3, r = lane & 7, row = (wm * MF + mi) * 16;
+      mp_ldsm_x4(a[mi], sA + (row + r + 8 * (mat & 1)) * arow + ks * 32 + 16 * (mat >> 1));
+      sfa[mi] = *(const unsigned*)(pSFA + (row + q + 8 * (c & 1)) * srow + ks * 4);
     }
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
@@ -5729,7 +5736,7 @@ __device__ __forceinline__ void mp_compute_stage(const unsigned char* p, unsigne
       sfb[sl] = v - 0x40404040u;  // S0E5M3 -> UE4M3, exact for normal scales
     }
 #pragma unroll
-    for (int mi = 0; mi < MI; ++mi)
+    for (int mi = 0; mi < MF; ++mi)
 #pragma unroll
       for (int ni = 0; ni < 4; ++ni) mp_mma(acc[mi][ni], a[mi], b[ni], sfa[mi], sfb[ni]);
   }
@@ -5756,7 +5763,8 @@ __device__ __forceinline__ void mp_k_loop(unsigned char* smem, float (&acc)[moe_
     if (nk < KT) mp_load_stage(sbase + (nk % STAGES) * STAGE, a, QB, KH, src, w, sf, NT, NSF, t0, t1, c0, c1, nk);
     asm volatile("cp.async.commit_group;\n");
     const int st = kb % STAGES;
-    mp_compute_stage(smem + st * STAGE, sbase + st * STAGE, acc, warp, lane);
+    const unsigned char* p = smem + st * STAGE;
+    mp_compute<MI>(sbase + st * STAGE, ROW, p + A_BYTES, 8, p + A_BYTES + SFA_BYTES, acc, warp, lane);
   }
   asm volatile("cp.async.wait_group 0;\n");
   __syncthreads();
@@ -5850,51 +5858,20 @@ gemm_moe_gate_up_fp4(const unsigned char* __restrict__ q, const unsigned* __rest
   }
 }
 
-// One block per (128 hidden columns of N group `group`, M-tile): the tile's sorted intermediate rows
-// times the expert's down N-tiles, scaled by its down input_scale, weight_scale_2 and each row's
-// routing weight. ORDERED stores row r's f32 output at out[r][:]; otherwise it is added into its token's
-// row of the BF16 accumulator out[token][:], one bf16x2 reduction per column pair, and never cleared
-// here. BF16 halves the f32 accumulator's bytes, so an N group of twice the columns stays in L2 and
-// the intermediate is read half as often (SHA-759 task 7.3: 11.4 against 14.2 ms at 16K on GB10).
-template <bool ORDERED>
-__device__ __forceinline__ void mp_down(const unsigned char* __restrict__ inter, const unsigned* __restrict__ row_token,
-                                        const float* __restrict__ row_weight, const uint4* __restrict__ tiles,
-                                        const unsigned* __restrict__ tile_count, const unsigned char* __restrict__ Wd,
-                                        const unsigned char* __restrict__ SF, const float* __restrict__ ws2,
-                                        const float* __restrict__ input_scale, void* __restrict__ out, int group) {
+// The weighted outputs of one 128-column N tile, MF m16 fragments of rows a warp: row r's into out[first + r]
+// (ORDERED, f32), or added into its token's row of the BF16 accumulator, one bf16x2 reduction per column pair.
+template <bool ORDERED, int MF>
+__device__ __forceinline__ void mp_down_out(const float (&acc)[MF][4][4], const unsigned (&tok)[MF][2], const float* wt, void* out,
+                                            float sd, int first, int rows, int nb) {
   using namespace moe_prefill_ns;
-  if (blockIdx.y >= *tile_count) return;
-  const uint4 tl = tiles[blockIdx.y];
-  const int e = (int)tl.x, first = (int)tl.y, rows = (int)tl.z, nb = group * GROUP + blockIdx.x;
-  extern __shared__ __align__(128) unsigned char dn_smem[];
-  unsigned* src = reinterpret_cast<unsigned*>(dn_smem + DN_MAIN);
-  float* wt = reinterpret_cast<float*>(dn_smem + DN_MAIN + BM * 4);
-  for (int i = threadIdx.x; i < BM; i += THREADS) {
-    src[i] = first + min(i, rows - 1);
-    wt[i] = row_weight[first + min(i, rows - 1)];
-  }
-  __syncthreads();
-  float acc[MI][4][4] = {};
-  mp_k_loop<DN_STAGES>(dn_smem, acc, I / BK, inter, QI, I / 2, src, Wd + (size_t)e * H * (I / 2), SF + (size_t)e * (I / 16) * H,
-                       H / 64, H, 2 * nb, 2 * nb + 1, nb * 128, nb * 128 + 64);
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, wm = warp >> 2, wn = warp & 3, q4 = lane >> 2, c = lane & 3;
-  const float sd = input_scale[e * 3 + 2] * ws2[e * 3 + 2];
-  // Every token index is read before the first add: the compiler cannot keep a global load across an
-  // atomic, so an index read inside the loop below is read again, and waited for, before each add.
-  unsigned tok[MI][2];
-  if (!ORDERED) {
 #pragma unroll
-    for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-      for (int hf = 0; hf < 2; ++hf) tok[mi][hf] = row_token[first + min(wm * (BM / 2) + mi * 16 + q4 + 8 * hf, rows - 1)];
-  }
-#pragma unroll
-  for (int mi = 0; mi < MI; ++mi)
+  for (int mi = 0; mi < MF; ++mi)
 #pragma unroll
     for (int ni = 0; ni < 4; ++ni)
 #pragma unroll
       for (int hf = 0; hf < 2; ++hf) {
-        const int lr = wm * (BM / 2) + mi * 16 + q4 + 8 * hf;
+        const int lr = (wm * MF + mi) * 16 + q4 + 8 * hf;
         if (lr >= rows) continue;
         const int col = nb * 128 + (wn >> 1) * 64 + (wn & 1) * 8 + 16 * ni + 2 * c;
         const float s = sd * wt[lr];
@@ -5907,6 +5884,7 @@ __device__ __forceinline__ void mp_down(const unsigned char* __restrict__ inter,
       }
 }
 
+@DOWN@
 extern "C" __global__ void __launch_bounds__(moe_prefill_ns::THREADS, moe_prefill_ns::BLOCKS_PER_SM)
 gemm_moe_down_fp4(const unsigned char* __restrict__ inter, const unsigned* __restrict__ row_token, const float* __restrict__ row_weight,
                   const uint4* __restrict__ tiles, const unsigned* __restrict__ tile_count, const unsigned char* __restrict__ Wd,
@@ -5946,12 +5924,147 @@ moe_prefill_combine(const float* __restrict__ down_rows, const unsigned* __restr
 }
 "#;
 
+/// `gemm_moe_down_fp4*`'s body where a block's rows do not all fit in shared memory: a block per N tile and
+/// M-tile, gathering its rows again for each k-block.
+const MOE_PREFILL_DOWN_STREAMED: &str = r#"namespace moe_prefill_ns {
+constexpr int DN_MAIN = DN_STAGES * STAGE;
+static_assert(DN_MAIN + BM * 8 == @DN_SMEM@, "down shared memory differs from the plan");
+}
+
+// One block per (128 hidden columns of N group `group`, M-tile): the tile's sorted intermediate rows
+// times the expert's down N-tiles, scaled by its down input_scale, weight_scale_2 and each row's
+// routing weight. ORDERED stores row r's f32 output at out[r][:]; otherwise it is added into its token's
+// row of the BF16 accumulator out[token][:], one bf16x2 reduction per column pair, and never cleared
+// here. BF16 halves the f32 accumulator's bytes, so an N group of twice the columns stays in L2 and
+// the intermediate is read half as often (SHA-759 task 7.3: 11.4 against 14.2 ms at 16K on GB10).
+template <bool ORDERED>
+__device__ __forceinline__ void mp_down(const unsigned char* __restrict__ inter, const unsigned* __restrict__ row_token,
+                                        const float* __restrict__ row_weight, const uint4* __restrict__ tiles,
+                                        const unsigned* __restrict__ tile_count, const unsigned char* __restrict__ Wd,
+                                        const unsigned char* __restrict__ SF, const float* __restrict__ ws2,
+                                        const float* __restrict__ input_scale, void* __restrict__ out, int group) {
+  using namespace moe_prefill_ns;
+  if (blockIdx.y >= *tile_count) return;
+  const uint4 tl = tiles[blockIdx.y];
+  const int e = (int)tl.x, first = (int)tl.y, rows = (int)tl.z, nb = group * GROUP + blockIdx.x;
+  extern __shared__ __align__(128) unsigned char dn_smem[];
+  unsigned* src = reinterpret_cast<unsigned*>(dn_smem + DN_MAIN);
+  float* wt = reinterpret_cast<float*>(dn_smem + DN_MAIN + BM * 4);
+  for (int i = threadIdx.x; i < BM; i += THREADS) {
+    src[i] = first + min(i, rows - 1);
+    wt[i] = row_weight[first + min(i, rows - 1)];
+  }
+  __syncthreads();
+  float acc[MI][4][4] = {};
+  mp_k_loop<DN_STAGES>(dn_smem, acc, I / BK, inter, QI, I / 2, src, Wd + (size_t)e * H * (I / 2), SF + (size_t)e * (I / 16) * H,
+                       H / 64, H, 2 * nb, 2 * nb + 1, nb * 128, nb * 128 + 64);
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, wm = warp >> 2, q4 = lane >> 2;
+  const float sd = input_scale[e * 3 + 2] * ws2[e * 3 + 2];
+  // Every token index is read before the first add: the compiler cannot keep a global load across an
+  // atomic, so an index read beside the adds is read again, and waited for, before each add.
+  unsigned tok[MI][2];
+  if (!ORDERED) {
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+      for (int hf = 0; hf < 2; ++hf) tok[mi][hf] = row_token[first + min(wm * (BM / 2) + mi * 16 + q4 + 8 * hf, rows - 1)];
+  }
+  mp_down_out<ORDERED, MI>(acc, tok, wt, out, sd, first, rows, nb);
+}
+"#;
+
+/// `gemm_moe_down_fp4*`'s body with stationary activations (`MoePrefillPlan::down_stationary`).
+const MOE_PREFILL_DOWN_STATIONARY: &str = r#"namespace moe_prefill_ns {
+// `down` keeps its DBM rows' whole activations in shared memory (DROW code bytes and I/16 scale bytes a row)
+// and streams only weights through its stages; an M-tile of BM rows is DN_SUB blocks.
+constexpr int DBM = @DN_ROWS@, DN_SUB = BM / DBM, DMI = DBM / 32, DROW = I / 2 + 16;
+constexpr int DA_BYTES = DBM * DROW, DSFA_BYTES = DBM * (I / 16), WSTAGE = B_BYTES + SFB_BYTES;
+constexpr int DN_MAIN = DA_BYTES + DSFA_BYTES + DN_STAGES * WSTAGE;
+static_assert(DN_MAIN + DBM * 4 == @DN_SMEM@, "down shared memory differs from the plan");
+static_assert(DROW % 32 == 16 && BM % DBM == 0, "a down block's rows do not start in distinct banks");
+}
+
+// One block per DBM rows of an M-tile (blockIdx.x of DN_SUB), for all GROUP 128-column N tiles of N group
+// `group`: the sorted intermediate rows times the expert's down N-tiles, scaled by its down input_scale,
+// weight_scale_2 and each row's routing weight. The rows' activations are copied once and stay in shared
+// memory while the block walks the N tiles, streaming only weights: gathered again for each N tile, they were
+// what `down` waited on (SHA-1455). ORDERED stores row r's f32 output at out[r][:]; otherwise it is added into
+// its token's row of the BF16 accumulator out[token][:], one bf16x2 reduction per column pair, and never
+// cleared here. BF16 halves the f32 accumulator's bytes, so an N group of twice the columns stays in L2 and the
+// intermediate is read half as often (SHA-759 task 7.3).
+template <bool ORDERED>
+__device__ __forceinline__ void mp_down(const unsigned char* __restrict__ inter, const unsigned* __restrict__ row_token,
+                                        const float* __restrict__ row_weight, const uint4* __restrict__ tiles,
+                                        const unsigned* __restrict__ tile_count, const unsigned char* __restrict__ Wd,
+                                        const unsigned char* __restrict__ SF, const float* __restrict__ ws2,
+                                        const float* __restrict__ input_scale, void* __restrict__ out, int group) {
+  using namespace moe_prefill_ns;
+  if (blockIdx.y >= *tile_count) return;
+  const uint4 tl = tiles[blockIdx.y];
+  const int e = (int)tl.x, first = (int)tl.y + blockIdx.x * DBM, rows = min((int)tl.z - (int)blockIdx.x * DBM, DBM);
+  if (rows <= 0) return;  // the tile's rows end in an earlier block
+  constexpr int KT = I / BK, STEPS = KT * GROUP;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp >> 2, q4 = lane >> 2;
+  extern __shared__ __align__(128) unsigned char dn_smem[];
+  const unsigned sbase = (unsigned)__cvta_generic_to_shared(dn_smem);
+  float* wt = reinterpret_cast<float*>(dn_smem + DN_MAIN);
+  if (tid < DBM) wt[tid] = row_weight[first + min(tid, rows - 1)];
+  for (int i = tid; i < DBM * (I / 32); i += THREADS) {
+    const int r = i / (I / 32), ch = i % (I / 32);
+    mp_cp16(sbase + r * DROW + ch * 16, inter + (size_t)(first + min(r, rows - 1)) * QI + ch * 16);
+  }
+  for (int i = tid; i < DBM * (I / 128); i += THREADS) {
+    const int r = i / (I / 128), ch = i % (I / 128);
+    mp_cp8(sbase + DA_BYTES + r * (I / 16) + ch * 8, inter + (size_t)(first + min(r, rows - 1)) * QI + I / 2 + ch * 8);
+  }
+  asm volatile("cp.async.commit_group;\n");
+  const float sd = input_scale[e * 3 + 2] * ws2[e * 3 + 2];
+  // Every token index is read before the first add: the compiler cannot keep a global load across an
+  // atomic, so an index read beside the adds is read again, and waited for, before each add.
+  unsigned tok[DMI][2];
+  if (!ORDERED) {
+#pragma unroll
+    for (int mi = 0; mi < DMI; ++mi)
+#pragma unroll
+      for (int hf = 0; hf < 2; ++hf) tok[mi][hf] = row_token[first + min((wm * DMI + mi) * 16 + q4 + 8 * hf, rows - 1)];
+  }
+  const unsigned char* w = Wd + (size_t)e * H * (I / 2);
+  const unsigned char* sf = SF + (size_t)e * (I / 16) * H;
+  // Step f is k-block f % KT of the group's N tile f / KT, in stage f % DN_STAGES.
+  const auto load = [&](int f) {
+    const int nb = group * GROUP + f / KT;
+    const unsigned sB = sbase + DA_BYTES + DSFA_BYTES + (f % DN_STAGES) * WSTAGE;
+    mp_load_weights(sB, sB + B_BYTES, w, sf, H / 64, H, 2 * nb, 2 * nb + 1, nb * 128, nb * 128 + 64, f % KT);
+  };
+#pragma unroll
+  for (int f = 0; f < DN_STAGES - 1; ++f) {
+    if (f < STEPS) load(f);
+    asm volatile("cp.async.commit_group;\n");
+  }
+  float acc[DMI][4][4] = {};
+  for (int f = 0; f < STEPS; ++f) {
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(DN_STAGES - 2));
+    __syncthreads();
+    if (f + DN_STAGES - 1 < STEPS) load(f + DN_STAGES - 1);
+    asm volatile("cp.async.commit_group;\n");
+    const int kb = f % KT;
+    mp_compute<DMI>(sbase + kb * 64, DROW, dn_smem + DA_BYTES + kb * 8, I / 16,
+                    dn_smem + DA_BYTES + DSFA_BYTES + (f % DN_STAGES) * WSTAGE, acc, warp, lane);
+    if (kb < KT - 1) continue;
+    mp_down_out<ORDERED, DMI>(acc, tok, wt, out, sd, first, rows, group * GROUP + f / KT);
+#pragma unroll
+    for (int i = 0; i < DMI * 16; ++i) acc[i >> 4][(i >> 2) & 3][i & 3] = 0.f;  // the next N tile starts from zero
+  }
+}
+"#;
+
 /// The grouped prefill kernels' source for `g` (every shape from the plan).
 pub fn moe_prefill_source(g: &crate::plan::MoePrefillPlan) -> String {
-    fill(MOE_PREFILL, &[
+    let down = if g.down_stationary { MOE_PREFILL_DOWN_STATIONARY } else { MOE_PREFILL_DOWN_STREAMED };
+    fill(&MOE_PREFILL.replace("@DOWN@", down), &[
         ("E", g.experts.to_string()), ("TOPK", g.topk.to_string()), ("H", g.hidden.to_string()), ("I", g.inter.to_string()),
         ("TOKENS", g.tokens.to_string()), ("BM", g.bm.to_string()), ("GROUP", g.down_group.to_string()),
-        ("GU_STAGES", g.gate_up_stages.to_string()), ("DN_STAGES", g.down_stages.to_string()),
+        ("DN_ROWS", crate::plan::MOE_PREFILL_DOWN_ROWS.to_string()), ("GU_STAGES", g.gate_up_stages.to_string()), ("DN_STAGES", g.down_stages.to_string()),
         ("QH", crate::fp4::quant_row_bytes(g.hidden as usize).to_string()), ("QI", crate::fp4::quant_row_bytes(g.inter as usize).to_string()),
         ("EPI_ROW", crate::plan::MOE_PREFILL_EPI_ROW.to_string()), ("BLOCKS_PER_SM", crate::plan::MOE_PREFILL_BLOCKS_PER_SM.to_string()), ("INV6", format!("{:e}", crate::fp4::INV6)),
         ("GU_SMEM", g.gate_up_smem.to_string()), ("DN_SMEM", g.down_smem.to_string()),
@@ -5959,8 +6072,8 @@ pub fn moe_prefill_source(g: &crate::plan::MoePrefillPlan) -> String {
 }
 
 /// The grouped prefill kernels' manifest entries. Grids are for the planned chunk: the GEMMs' y is
-/// the M-tile bound (blocks past the route table's tile count exit), `gemm_moe_down_fp4*`'s x one N
-/// group (a launch per group); the quantizer and the combine stride over the rows.
+/// the M-tile bound (blocks past the route table's tile count exit), `gemm_moe_down_fp4*`'s
+/// is `MoePrefillPlan::down_grid` (a launch per N group); the quantizer and the combine stride over the rows.
 pub fn moe_prefill_entries(g: &crate::plan::MoePrefillPlan, sm_count: u32) -> Vec<KernelEntry> {
     let e = |entry: &str, grid: [u32; 3], dyn_smem: u32, args: &[&'static str]| KernelEntry {
         entry: entry.into(), file: "model.cu".into(), grid, block: 256, dyn_smem, status: "generated", args: args.to_vec(),
@@ -5968,8 +6081,8 @@ pub fn moe_prefill_entries(g: &crate::plan::MoePrefillPlan, sm_count: u32) -> Ve
     vec![
         e("quant_fp4_rows", [8 * sm_count, 1, 1], 0, QUANT_FP4_ROWS_ARGS),
         e("gemm_moe_gate_up_fp4", [g.inter / 64, g.max_tiles, 1], g.gate_up_smem, MOE_GATE_UP_FP4_ARGS),
-        e("gemm_moe_down_fp4", [g.down_group, g.max_tiles, 1], g.down_smem, MOE_DOWN_FP4_ARGS),
-        e("gemm_moe_down_fp4_ordered", [g.down_group, g.max_tiles, 1], g.down_smem, MOE_DOWN_FP4_ARGS),
+        e("gemm_moe_down_fp4", g.down_grid(g.max_tiles), g.down_smem, MOE_DOWN_FP4_ARGS),
+        e("gemm_moe_down_fp4_ordered", g.down_grid(g.max_tiles), g.down_smem, MOE_DOWN_FP4_ARGS),
         e("moe_prefill_combine", [4 * sm_count, 1, 1], 0, MOE_PREFILL_COMBINE_ARGS),
     ]
 }
