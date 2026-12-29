@@ -601,13 +601,17 @@ __device__ __forceinline__ float2 rope_sincos(int p) {
 }
 
 // NeoX half-split RoPE of one D-vector held one element per thread, with this thread's `rope_sincos`.
+// The rounding is spelled out, because --use_fast_math lets nvcc fuse either product of
+// `x * cos + y * sin` into an FMA, and QSA prefill's `rotate<false>` must give the same bits:
+// x * cos - y * sin rounds both products, x * cos + y * sin is fma(x, cos, rounded y * sin).
 __device__ __forceinline__ float rope_neox(float xn, float2 sc, float* xs) {
   const int t = threadIdx.x;
   __syncthreads();
   xs[t] = xn;
   __syncthreads();
   if (t >= ROT) return xn;
-  return t < ROT / 2 ? xs[t] * sc.y - xs[t + ROT / 2] * sc.x : xs[t] * sc.y + xs[t - ROT / 2] * sc.x;
+  return t < ROT / 2 ? __fsub_rn(__fmul_rn(xs[t], sc.y), __fmul_rn(xs[t + ROT / 2], sc.x))
+                     : __fmaf_rn(xs[t], sc.y, __fmul_rn(xs[t - ROT / 2], sc.x));
 }
 
 // An unsigned key in the order the selection ranks scores: every NaN above every number, -0 equal
@@ -7719,7 +7723,8 @@ __device__ __forceinline__ void angles(int pos, float2* sc) {
   __syncthreads();
 }
 // NeoX half-split RoPE of a vector held one element a thread, this thread's being dimension d.
-// ROUND: sin, cos and both products are rounded to bf16, as decode's attention does; its index does not.
+// ROUND: sin, cos and both products are rounded to bf16, as decode's attention does; its index does not,
+// and rounds as decode's `rope_neox` does, spelled out so nvcc cannot fuse the other product.
 template <bool ROUND> __device__ __forceinline__ float rotate(float x, int d, const float2* sc, float* xs) {
   __syncthreads();
   xs[threadIdx.x] = x;
@@ -7729,7 +7734,7 @@ template <bool ROUND> __device__ __forceinline__ float rotate(float x, int d, co
   const float y = low ? xs[threadIdx.x + ROT / 2] : xs[threadIdx.x - ROT / 2];
   const float2 a = sc[d % (ROT / 2)];
   if (ROUND) return as_bf16(x * as_bf16(a.y)) + as_bf16((low ? -y : y) * as_bf16(a.x));
-  return low ? x * a.y - y * a.x : x * a.y + y * a.x;
+  return low ? __fsub_rn(__fmul_rn(x, a.y), __fmul_rn(y, a.x)) : __fmaf_rn(x, a.y, __fmul_rn(y, a.x));
 }
 }
 

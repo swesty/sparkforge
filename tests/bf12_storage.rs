@@ -53,12 +53,12 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 /// (SHA-1429), which adds the folded shared-expert kernels and takes its BF16 rows out of the plan's scratch, and by `add-mtp-speculative-decoding`
 /// (SHA-775), whose QSA indexer ring takes a slot count of its own (`RING`, R in plain decode) and sums a group by position,
 /// and whose QSA prefill reads and writes that ring at decode's slots (`RING` again): the source only, the same sums in the
-/// same order, and the plan unchanged.
+/// same order, the index RoPE's rounding written out so that prefill's `rotate` matches decode's bits, and the plan unchanged.
 #[test]
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "b2093da4312d385d", "176396f38e5ecb34"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "591fd067a580a1f9", "176396f38e5ecb34"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
