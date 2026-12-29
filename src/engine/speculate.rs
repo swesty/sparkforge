@@ -148,6 +148,9 @@ pub struct Prompted {
     prefill: MtpPrefill,
     /// With chunks, every position's final streams, which the MTP prefill reads in [`finish`].
     streams: Option<Streams>,
+    /// The stop tokens [`prompt`] wrote to the round's tables, which [`finish`] also checks the
+    /// rounds against: one list for the device and the host.
+    stop_tokens: Vec<u32>,
 }
 
 /// The first part of [`run`]: sets up the arena (zeroed, the MTP norms widened, the round's tables
@@ -196,7 +199,7 @@ pub unsafe fn prompt(
                 }, &streams.out)
             }?;
             let first = runner.token()?;
-            Ok(Prompted { first, target_secs: started.elapsed().as_secs_f64(), prefill, streams: Some(streams) })
+            Ok(Prompted { first, target_secs: started.elapsed().as_secs_f64(), prefill, streams: Some(streams), stop_tokens: stop_tokens.to_vec() })
         }
         (chunked, _) => {
             drop(chunked.and_then(|c| c.admission.take()));
@@ -216,7 +219,7 @@ pub unsafe fn prompt(
             }
             let first = graph.read(Buffer::Header("token"))?;
             let first = u32::from_le_bytes(first[..4].try_into()?);
-            Ok(Prompted { first, target_secs: started.elapsed().as_secs_f64(), prefill, streams: None })
+            Ok(Prompted { first, target_secs: started.elapsed().as_secs_f64(), prefill, streams: None, stop_tokens: stop_tokens.to_vec() })
         }
     }
 }
@@ -228,10 +231,11 @@ pub unsafe fn prompt(
 /// # Safety
 /// As [`run`], with `prompted` from [`prompt`] on the same graph, programs and memory.
 pub unsafe fn finish(
-    graph: &mut DecodeGraph<'_>, programs: Programs, program: &DecodeProgram<'_>, prompted: Prompted, steps: usize, stop_tokens: &[u32],
+    graph: &mut DecodeGraph<'_>, programs: Programs, program: &DecodeProgram<'_>, prompted: Prompted, steps: usize,
 ) -> Result<Run> {
     ensure!(steps > 0, "need at least one step");
-    let Prompted { first, target_secs, prefill, streams } = prompted;
+    let Prompted { first, target_secs, prefill, streams, stop_tokens } = prompted;
+    let stop_tokens = &stop_tokens[..];
     crate::speculation::check_first_token(first, program.plan.model.vocab)?;
     let streams_at = streams.as_ref().map(|s| s.out.streams.ptr);
     // Timed from its own start: a caller may do other work between `prompt` and `finish` (the
@@ -279,6 +283,6 @@ pub unsafe fn run(
     // SAFETY: the caller's.
     unsafe {
         let prompted = self::prompt(graph, programs, program, memory, checkpoint, prompt, sampled, stop_tokens, chunked)?;
-        finish(graph, programs, program, prompted, steps, stop_tokens)
+        finish(graph, programs, program, prompted, steps)
     }
 }

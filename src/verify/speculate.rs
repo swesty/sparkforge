@@ -164,6 +164,9 @@ fn chunked(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &[u32],
         stream.synchronize()?;
     }
     let (a, b) = (stream.memcpy_dtov(&fast[0])?, stream.memcpy_dtov(&slow[0])?);
+    // Both sets of prompt buffers are read back: free them before the generation below takes a
+    // third set, so the check needs no more memory than the comparison or the run alone.
+    drop((fast, slow));
     let stride = a.len() / long.len();
     let equal = (0..long.len()).filter(|&i| a[i * stride..(i + 1) * stride] == b[i * stride..(i + 1) * stride]).count();
     let last = long.len() - 2 * per_chunk;
@@ -178,7 +181,7 @@ fn chunked(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &[u32],
     let history: Vec<u32> = long.iter().copied().chain([prompted.first]).collect();
     let want = plain_on(&mut graph, &memory, ck, m, history, STEPS)?;
     graph.write_arena(&snapshot)?;
-    let run = unsafe { speculate::finish(&mut graph, programs, &program, prompted, STEPS, &[]) }?;
+    let run = unsafe { speculate::finish(&mut graph, programs, &program, prompted, STEPS) }?;
     let got: Vec<u32> = std::iter::once(run.first).chain(run.outcome.tokens.iter().copied()).collect();
     let o = &run.outcome;
     let ok = got == want && o.replays == o.rounds && run.mtp_secs.is_some();
