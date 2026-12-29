@@ -5038,19 +5038,18 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
     return;
   }
   const int u = blockIdx.x * WARPS + warp;
-  // Every row's x over the K splits this block's warps read: one split, or the end of one and the
-  // start of the next.
-  static_assert(PAIRS * UMAX >= WARPS, "a block's warps span at most two splits");
-  constexpr int XT = 2 * GU_KTPS, NSP = GU_SPLITS > 1 ? 2 : 1;  // 16-byte vectors of one row in one split
-  extern __shared__ uint4 xt[];  // M x NSP x XT vectors
+  // Every row's x over the K splits this block's warps read, a region each: one split unless a
+  // split's warps do not fill whole blocks.
+  constexpr int XT = 2 * GU_KTPS, REACH = warp_span(PAIRS * UMAX), NSP = REACH < GU_SPLITS ? REACH : GU_SPLITS;
+  extern __shared__ uint4 xt[];  // M x NSP x XT 16-byte vectors
   const int uf = blockIdx.x * WARPS, ul = min(uf + WARPS, GU_WUNITS) - 1;
   const int sp0 = uf / (PAIRS * UMAX), sp1 = ul / (PAIRS * UMAX), U = __ldg(groups);
-  // Groups ascend within a split and a second split starts at group 0, which is live: a block is all
+  // Groups ascend within a split and the next split starts at group 0, which is live: a block is all
   // past U when it holds one split and its first group is.
   if (sp0 == sp1 && uf / PAIRS % UMAX >= U) return;
   for (int c = threadIdx.x; c < M * NSP * XT; c += THREADS) {
-    const int m = c / (NSP * XT), h = c / XT % NSP, k = (h ? sp1 : sp0) * XT + c % XT;
-    if ((h == 0 || sp1 != sp0) && k < H / 8) xt[c] = __ldg(reinterpret_cast<const uint4*>(x) + (size_t)m * (H / 8) + k);
+    const int m = c / (NSP * XT), sp = sp0 + c / XT % NSP, k = sp * XT + c % XT;
+    if (sp <= sp1 && k < H / 8) xt[c] = __ldg(reinterpret_cast<const uint4*>(x) + (size_t)m * (H / 8) + k);
   }
   __syncthreads();
   if (u >= GU_WUNITS) return;
@@ -5067,7 +5066,7 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
   const unsigned* sfg = reinterpret_cast<const unsigned*>(SF + (size_t)e * GU_SF + pair * 64) + (lane & 15);
   const unsigned* sfu = sfg + PAIRS * 16;
   const int sbase = (lane >> 4) * 8 + ((lane & 15) >> 1);
-  const uint2* xr = reinterpret_cast<const uint2*>(xt + (split != sp0 ? XT : 0)) + (lane & 1);  // row m from m * 2 NSP XT
+  const uint2* xr = reinterpret_cast<const uint2*>(xt + (split - sp0) * XT) + (lane & 1);  // row m from m * 2 NSP XT
   const float gsg = __ldg(gscale + (size_t)e * 3), gsu = __ldg(gscale + (size_t)e * 3 + 1);
   const float gpg[4] = {gsg, gsg, gsg, gsg}, gpu[4] = {gsu, gsu, gsu, gsu};
   float ag[M][4], au[M][4];
@@ -5176,7 +5175,7 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
 // F9 down with the combine, M decode rows (weights [M][TOPK], act as the gate/up variant writes
 // it, sg [M], out [M][H]): out[m][h] is M = 1's out[h] for row m. Routed warp u < DN_WUNITS: tile
 // nt = u % H_TILES, group g = u / H_TILES % UMAX, split q = u / (H_TILES * UMAX); a warp past U exits
-// without arriving. A block's warps share one group and split, whose activations it stages once. A
+// without arriving. A block stages the activations of each (group, split) its warps read, once. A
 // live warp streams g's tile once and each row with a slot s in g runs M = 1's
 // chain against act[m][s], publishing partial[m][s][split][H]. Shared CTA c computes rows 8c ..
 // 8c + 7 for every row (`mx8_dot_rows`, every row's shared activation staged), then each row's f64
@@ -5235,23 +5234,27 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
     if (warp != 0) return;
     nt = (blockIdx.x - DN_WRCTAS) * WARPS / 64;
   } else {
-    const int u = blockIdx.x * WARPS + warp;
-    if (u >= DN_WUNITS) return;
+    // A cell is a (group, split): cell = split * UMAX + group has H_TILES warps.
+    constexpr int CELLS = UMAX * DN_SPLITS, NC = warp_span(H_TILES), AT = 2 * DN_KTPS;
+    const int u = blockIdx.x * WARPS + warp, c0 = blockIdx.x * WARPS / H_TILES, U = __ldg(groups);
     nt = u % H_TILES;
     const int grp = u / H_TILES % UMAX, split = u / (H_TILES * UMAX);
-    if (grp >= __ldg(groups)) return;  // past U: no weights read, no arrival
+    if (NC == 1 && grp >= U) return;  // past U: no weights read, no arrival
+    extern __shared__ uint4 at[];  // M x NC x AT vectors: row m's activation in each cell's group over its split
+    for (int c = threadIdx.x; c < M * NC * AT; c += THREADS) {
+      const int m = c / (NC * AT), cell = c0 + c / AT % NC, g = cell % UMAX, k = cell / UMAX * AT + c % AT;
+      if (cell >= CELLS || g >= U || k >= I / 8) continue;
+      const int s = __ldg(groups + 1 + g * (1 + M) + 1 + m);
+      if (s >= 0) at[c] = __ldg(reinterpret_cast<const uint4*>(act + ((size_t)m * (TOPK + 1) + s) * I) + k);
+    }
+    __syncthreads();
+    if (NC > 1 && (u >= DN_WUNITS || grp >= U)) return;
     const int* const gr = groups + 1 + grp * (1 + M);
     int slot[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) slot[m] = __ldg(gr + 1 + m);
-    static_assert(H_TILES % WARPS == 0, "a block's warps share one group and split");
-    const int kt0 = split * DN_KTPS, nv = 2 * (min(kt0 + DN_KTPS, DN_KT) - kt0);
-    extern __shared__ uint4 at[];  // M x 2 DN_KTPS vectors: row m's activation in this group over the split
-    for (int c = threadIdx.x; c < M * nv; c += THREADS) {
-      const int m = c / nv, s = __ldg(gr + 1 + m);
-      if (s >= 0) at[m * (2 * DN_KTPS) + c % nv] = __ldg(reinterpret_cast<const uint4*>(act + ((size_t)m * (TOPK + 1) + s) * I) + 2 * kt0 + c % nv);
-    }
-    __syncthreads();
+    const int kt0 = split * DN_KTPS;
+    const uint2* ar = reinterpret_cast<const uint2*>(at + (u / H_TILES - c0) * AT) + (lane & 1);  // row m from m * 2 NC AT
     const int e = __ldg(gr);
     const uint4* w = W + (size_t)e * DN_W + (size_t)nt * 32 + lane;
     const unsigned* sf = reinterpret_cast<const unsigned*>(SF + (size_t)e * DN_SF + nt * 64) + (lane & 15);
@@ -5287,7 +5290,7 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
 #pragma unroll
         for (int m = 0; m < M; ++m) {
           if (slot[m] < 0) continue;  // uniform across the warp
-          const uint2* xm = reinterpret_cast<const uint2*>(at + m * (2 * DN_KTPS)) + (lane & 1) + (i0 + i) * 4;
+          const uint2* xm = ar + m * (2 * NC * AT) + (i0 + i) * 4;
           fp4_tile_row(ws, in[i] ? xm[0] : make_uint2(0u, 0u), in[i] ? xm[2] : make_uint2(0u, 0u), acc[m]);
         }
       }
@@ -5371,7 +5374,9 @@ fn moe_mixed_width_source(l: &crate::plan::MoeLayerPlan, experts: u32, w: &crate
     let consts = "WARPS = 8, THREADS = WARPS * 32;";
     assert_eq!(MOE_MIXED[..split].matches(consts).count(), 1, "MOE_MIXED declares THREADS once");
     let ns = MOE_MIXED[..split].replacen("namespace moe_mixed_ns {", "namespace @NS@ {", 1)
-        .replacen(consts, "WARPS = 8, THREADS = WARPS * 32, M = @M@, UMAX = @UMAX@;", 1);
+        .replacen(consts, "WARPS = 8, THREADS = WARPS * 32, M = @M@, UMAX = @UMAX@;\n\
+// Most runs of `unit` consecutive warps that one block's warps reach into.\n\
+__host__ __device__ constexpr int warp_span(int unit) { return unit % WARPS == 0 ? 1 : (WARPS - 2 + unit) / unit + 1; }", 1);
     let mut kv = moe_mixed_fills(l, experts);
     kv.extend([("NS", format!("moe_mixed_m{}_ns", w.rows)), ("GU", format!("moe_mixed_gate_up_m{}", w.rows)), ("DN", format!("moe_mixed_down_m{}", w.rows)),
         ("M", w.rows.to_string()), ("UMAX", w.u_max.to_string())]);

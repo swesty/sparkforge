@@ -48,7 +48,13 @@ each of its warps carries one channel's convolution state. Its grid SHALL cover 
 
 The mixed MoE layer's width-M gate/up plan SHALL request enough dynamic shared memory that only one of its blocks fits on an SM, within
 the per-block limit and never less than the activation rows it stages. The width-M down plan SHALL request only what it stages.
+A block SHALL stage the rows of every K split, and in down every (group, split), that its warps read.
 
 #### Scenario: Flash Next at width 5
 - **WHEN** Flash Next is planned with `--verify-rows 5`
 - **THEN** two width-5 gate/up blocks do not fit in one SM's shared memory, and two width-5 down blocks do
+
+#### Scenario: Tiles that do not fill whole blocks
+- **WHEN** a mixed MoE layer with hidden 256, expert width 64 and 128 experts is planned with `--verify-rows 2`
+- **THEN** both width-2 kernels are planned, and down requests room for 3 (group, split) pairs, the most any 8 consecutive
+  warps reach into

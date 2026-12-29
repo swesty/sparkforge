@@ -108,6 +108,12 @@ impl Rows {
         self.rows.borrow_mut().push(row);
     }
 
+    /// The rows alone, for a caller that ran some checks and not the whole of `verify`: nothing says
+    /// which kernels no row covered.
+    pub fn take(self) -> Vec<Row> {
+        self.rows.into_inner()
+    }
+
     /// The microseconds of the last timed row pushed for `kernel`, if any.
     pub fn us(&self, kernel: &str) -> Option<f64> {
         self.rows.borrow().iter().rev().find_map(|r| (r.kernel == kernel).then_some(r.us).flatten())

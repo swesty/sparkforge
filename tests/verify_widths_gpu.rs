@@ -1,8 +1,12 @@
 //! The verify-width kernels on a GB10 on rows `sparkforge verify` does not build (OpenSpec change
-//! `speed-up-wide-verify-kernels`, tasks 2.3, 3.1 and 4.2): MXFP8 rows that need the f64 fallback,
+//! `speed-up-wide-verify-kernels`, tasks 2.2, 2.3, 3.1 and 4.2): MoE layers whose tiles do not fill whole blocks, MXFP8 rows that need the f64 fallback,
 //! router rows that tie or hold NaN and infinity, and recurrence kernels broken on purpose.
 //! Run on spark-5: `cargo test --release --features cuda --test verify_widths_gpu`.
 #![cfg(feature = "cuda")]
+
+#[path = "common/mod.rs"]
+#[allow(dead_code)]
+mod common;
 
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 use sparkforge::codegen::{self, Generated, KernelEntry};
@@ -12,7 +16,7 @@ use sparkforge::hc::f2bf;
 use sparkforge::plan::{self, Plan};
 use sparkforge::runtime::Engine;
 use sparkforge::target::GB10;
-use sparkforge::verify::gdn_widths;
+use sparkforge::verify::{gdn_widths, Opts};
 use std::sync::OnceLock;
 
 const CUDA_INCLUDE: &str = "/usr/local/cuda/include";
@@ -165,6 +169,34 @@ fn the_shared_expert_keeps_the_one_token_bits_beside_a_row_that_needs_f64() {
     for width in WIDTHS {
         assert!(shared_rows_off(&fx().g, &fx().e, width).is_empty(), "width {width}");
         assert_eq!(shared_rows_off(&g, &e, width), [width as usize / 2], "a helper that ignores the vote, width {width}");
+    }
+}
+
+// ---- 2.2: MoE shapes unlike Flash Next's ----
+
+/// A block of 8 warps stages the activations of every split and group its warps reach. Flash Next's
+/// blocks reach one; these models' reach two to five, checked as `verify` checks the layer: every row
+/// bitwise against the one-token kernels.
+#[test]
+fn a_moe_layer_whose_tiles_do_not_fill_whole_blocks_keeps_the_one_token_bits() {
+    for (hidden, inter) in [(256, 64), (768, 192)] {
+        let mut config = common::tiny_config();
+        let text = config["text_config"].as_object_mut().unwrap();
+        for (key, value) in [("hidden_size", hidden), ("moe_intermediate_size", inter), ("shared_expert_intermediate_size", inter), ("num_experts", 128)] {
+            text.insert(key.into(), serde_json::json!(value));
+        }
+        let s = ModelSpec::from_json(&config.to_string(), None).unwrap();
+        let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![2, 3, 5, 8] });
+        let f = p.moe_layer.as_ref().and_then(|l| l.mixed.as_ref()).expect("the mixed MoE layer is planned");
+        assert!(f.gu_splits > 1 && p.moe_mixed_widths.iter().any(|w| (inter / 64 * w.u_max) % 8 != 0) && (hidden / 64) % 8 != 0, "blocks span splits and groups");
+        let g = codegen::generate(&p);
+        let e = Engine::load(&g, CUDA_INCLUDE).expect("the small model's kernels compile and load");
+        let o = Opts { bench: false, seed: 7, cuda_include: CUDA_INCLUDE.into(), width_staging: false, moe_routes: None };
+        let rows = sparkforge::verify::moe_width_rows(&p, &g, &e, &o).unwrap();
+        for m in [2, 3, 5, 8] {
+            let r = rows.iter().find(|r| r.kernel == format!("moe_mixed_gate_up_m{m}")).unwrap_or_else(|| panic!("hidden {hidden}: no row at width {m}"));
+            assert!(r.err <= 1.0 / 64.0 && r.case.contains("have the M = 1 bits"), "hidden {hidden}, width {m}: {} ({})", r.case, r.err);
+        }
     }
 }
 

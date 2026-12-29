@@ -5390,6 +5390,15 @@ pub fn run(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
     Ok(rows.finish(g, |name| e.func(name).is_some()))
 }
 
+/// The width F9 layer's rows alone, for a test that checks a model of another shape.
+pub fn moe_width_rows(p: &Plan, g: &Generated, e: &Engine, o: &Opts) -> Result<Vec<Row>> {
+    let rows = crate::estimate::Rows::default();
+    let mut c = Ctx { p, g, e, o, rng: Rng(o.seed | 1), rows: &rows, ev: None };
+    c.moe_mixed_widths()?;
+    drop(c);
+    Ok(rows.take())
+}
+
 /// One `verify-weights` result row.
 pub struct WeightRow {
     pub linear: String,

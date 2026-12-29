@@ -176,6 +176,22 @@ fn flash_next_width_gate_up_runs_one_block_per_sm_and_down_two() {
     }
 }
 
+/// kernel-planning "Tiles that do not fill whole blocks": 4 tiles of 64 outputs per group, so 8
+/// consecutive warps reach into at most 3 groups.
+#[test]
+fn a_width_down_reserves_every_group_and_split_its_block_reaches() {
+    let mut c: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(FLASH_NEXT).unwrap()).unwrap();
+    let t = c["text_config"].as_object_mut().unwrap();
+    for (key, value) in [("hidden_size", 256), ("moe_intermediate_size", 64), ("shared_expert_intermediate_size", 64), ("num_experts", 128)] {
+        t.insert(key.into(), value.into());
+    }
+    let s = ModelSpec::from_json(&c.to_string(), None).unwrap();
+    let p = plan::build(&s, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![2] });
+    let (f, w) = (p.moe_layer.as_ref().unwrap().mixed.as_ref().unwrap(), &p.moe_mixed_widths[0]);
+    assert_eq!(w.dn_smem_bytes, 3 * 32 * w.rows * f.dn_kt_per_split);
+    assert!(w.dn_smem_bytes > 2 * w.rows * 64);
+}
+
 /// A row's region of the width router holds its activations, or its most possible candidates when
 /// those take more (design D5).
 #[test]

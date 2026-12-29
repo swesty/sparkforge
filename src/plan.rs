@@ -1347,8 +1347,8 @@ pub struct MoeMixedWidth {
     pub dn_routed_ctas: u32,
     pub dn_shared_ctas: u32,
     /// Gate/up: more than half an SM's shared memory, so one block runs per SM, and at least the
-    /// rows it stages. Down: every row's shared activation (2 x rows x inter), which also holds the
-    /// one K split of expert activations a routed block stages.
+    /// rows it stages. Down: every row's shared activation (2 x rows x inter), or the expert
+    /// activations a routed block stages when those take more.
     pub gu_smem_bytes: u32,
     pub dn_smem_bytes: u32,
     /// f32 gate/up partials per (row, slot) (`rows x topk x splits x 2 inter`, 0 with one split)
@@ -1370,16 +1370,13 @@ pub struct MoeMixedWidth {
 pub fn plan_moe_mixed_width(l: &MoeLayerPlan, rw: &MoeRouterWidth, t: &Target, notes: &mut Vec<String>) -> Option<MoeMixedWidth> {
     let f = l.mixed.as_ref()?;
     let (rows, u_max, h, i, k) = (rw.rows, rw.u_max, l.hidden, l.inter, l.topk);
-    if i / FP4_TILE_N * u_max < FP4_WARPS || !(h / FP4_TILE_N).is_multiple_of(FP4_WARPS) {
-        notes.push(format!("moe_mixed_gate_up_m{rows} and moe_mixed_down_m{rows} stage activations per block, which needs a block's {FP4_WARPS} warps to share \
-their K splits; hidden {h} and expert width {i} do not allow it, so they are not planned"));
-        return None;
-    }
-    // Gate/up stages every row's x whole (shared blocks) or over up to two K splits (routed blocks), and asks for
-    // more than half an SM so its blocks run one per SM (design D1). Down stages each row's shared
-    // activation whole, or one split of its expert activations.
-    let gu_staged = (2 * rows * h).max(32 * rows * f.gu_kt_per_split * f.gu_splits.min(2));
-    let (gu_smem_bytes, dn_smem_bytes) = (gu_staged.max(t.smem_per_sm / 2 + 16), 2 * rows * i);
+    // Gate/up stages every row's x whole (shared blocks) or over the K splits its warps read (routed blocks), and asks
+    // for more than half an SM so its blocks run one per SM (design D1). Down stages each row's shared activation whole,
+    // or its activations in each (group, split) its warps read: one for Flash Next, whose tiles fill whole blocks.
+    let span = |unit: u32| if unit.is_multiple_of(FP4_WARPS) { 1 } else { (FP4_WARPS - 1).div_ceil(unit) + 1 };
+    let gu_staged = (2 * rows * h).max(32 * rows * f.gu_kt_per_split * f.gu_splits.min(span(i / FP4_TILE_N * u_max)));
+    let gu_smem_bytes = gu_staged.max(t.smem_per_sm / 2 + 16);
+    let dn_smem_bytes = (2 * rows * i).max(32 * rows * f.dn_kt_per_split * span(h / FP4_TILE_N));
     if gu_smem_bytes.max(dn_smem_bytes) > t.smem_per_block_optin {
         notes.push(format!("moe_mixed_gate_up_m{rows} and moe_mixed_down_m{rows} stage {} B of rows, above the {} B per-block limit; they are not planned",
             gu_smem_bytes.max(dn_smem_bytes), t.smem_per_block_optin));

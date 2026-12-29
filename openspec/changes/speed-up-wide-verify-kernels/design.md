@@ -21,6 +21,7 @@ slower, and a copy that only loads the weights takes as long as the real kernel 
 alone reach 236 GB/s, so the time goes to work done once per row:
 
 - Each row's activations were loaded again in every pass over a weight tile. A routed block now stages its K split's rows once.
+  A model whose tiles do not fill whole blocks gets a region for each split (and, in down, each group) its block's warps reach.
 - Each row decoded and scaled the NVFP4 weights again. They are now decoded once per tile and applied to every row.
 - The shared expert ran `exp` and two divisions in f64 per row, and kept an f64 sum per row. Both now run in f32 first.
 - Down reads all partial sums of a half tile together before it adds them, in today's order.
