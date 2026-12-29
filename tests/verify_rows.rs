@@ -57,7 +57,7 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 /// reworded; the other two are unchanged). SHA-1407 changes only the source of `qsa_prefill_attention`. SHA-1429 adds
 /// Flash Next's folded shared-expert kernels and changes its layer plan's scratch, and SHA-775
 /// only Flash Next's source (its QSA indexer ring with a slot count of its own, which QSA prefill indexes too: R slots and
-/// the same sums without a width, and its index RoPE with both products' rounding written out, as QSA prefill's). The digests are the
+/// the same sums without a width, its index RoPE with both products' rounding written out, as QSA prefill's, and the HyperConnection up's step inputs as plain pointers). The digests are the
 /// first 16 hex digits of plan.json's SHA-256 and the cache key.
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
@@ -65,7 +65,7 @@ fn no_widths_plans_and_generates_what_main_did() {
         ("configs/inkling-2-mini.json", "70143d967806720d", "0a7819f2a6c209ff"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "591fd067a580a1f9", "176396f38e5ecb34"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "ed3f477d77d93d10", "176396f38e5ecb34"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();
@@ -346,6 +346,24 @@ fn a_width_down_reads_step_inputs_only_after_its_wait() {
                 }
             }
         }
+    }
+}
+
+/// The HyperConnection up kernels, the target's and the MTP layer's at every width, declare neither
+/// input the step's down kernel writes `__restrict__` (`down`, `normed`), for the reason above;
+/// only `W` is.
+#[test]
+fn an_up_reads_its_step_inputs_through_plain_pointers() {
+    let p = plan::build(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: (2..=8).collect(), mtp: Some(4) });
+    let g = codegen::generate(&p);
+    let src = &g.files[0].1;
+    let entries: Vec<String> = g.kernels.iter().map(|k| k.entry.clone())
+        .filter(|e| e.starts_with("gemv_hc_up") || e.starts_with("gemv_mtp_hc_up")).collect();
+    assert_eq!(entries.len(), 1 + 7 + 3, "{entries:?}");
+    for entry in &entries {
+        assert!(g.pdl.contains(entry), "{entry} waits");
+        let ps = params(src, entry);
+        assert_eq!(ps, ["const bf16* __restrict__ W", "const bf16* down", "const bf16* normed", "bf16* __restrict__ out"], "{entry}");
     }
 }
 

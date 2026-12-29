@@ -3885,8 +3885,9 @@ static_assert(L % 8 == 0 && L / 8 <= 64 && H % WARPS == 0, "HyperConnection up s
 // HyperConnection up (fused scaled SiLU + up GEMV + sigmoid + gated mean). b = bf16((d/S) sigmoid(d/S))
 // for the first L down outputs d; output h (one per warp) is
 // bf16(sum_s sigmoid(bf16(W[s*H + h] . b)) * normed[s*H + h] / S). The gate logits stay in registers.
+// down and normed are not __restrict__: the step's down kernel writes them, as in HC_DOWN_PRE.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ down, const bf16* __restrict__ normed, bf16* __restrict__ out) {
+@ENTRY@(const bf16* __restrict__ W, const bf16* down, const bf16* normed, bf16* __restrict__ out) {
   using namespace @NS@;
   __shared__ __align__(16) bf16 xs[L];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -4090,9 +4091,9 @@ constexpr int H = @H@, S = @S@, L = @L@, WARPS = @WARPS@, M = @M@, YS = @YS@;
 static_assert(L % 8 == 0 && L / 8 <= 64 && H % WARPS == 0 && L <= YS, "HyperConnection up shape");
 }
 // Width-M HyperConnection up: HC_UP's scaled SiLU, up GEMV, sigmoid and gated mean for each of M
-// tokens, the weights read once for all M.
+// tokens, the weights read once for all M. down and normed are not __restrict__, as in HC_UP.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
-@ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ down, const bf16* __restrict__ normed, bf16* __restrict__ out) {
+@ENTRY@(const bf16* __restrict__ W, const bf16* down, const bf16* normed, bf16* __restrict__ out) {
   using namespace @NS@;
   __shared__ __align__(16) bf16 xs[M][L];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
