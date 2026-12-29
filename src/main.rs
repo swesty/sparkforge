@@ -847,8 +847,8 @@ fn print_moe_prefill(p: &plan::Plan) {
     }
     println!("  routing: {} blocks of {} tokens, {} per-block expert counts, route table for <= {} M-tiles", l.route_blocks, l.route_block,
         u64::from(l.route_blocks) * u64::from(l.experts), l.max_tiles);
-    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gate·up {} act {} out {} quantized {}", s.logits, s.ids, s.weights, s.counts,
-        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gate_up, s.shared_act, s.shared_out,
+    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gates {} quantized {}", s.logits, s.ids, s.weights, s.counts,
+        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gates,
         s.shared_x_values + s.shared_x_scales + s.shared_act_values + s.shared_act_scales);
 }
 
