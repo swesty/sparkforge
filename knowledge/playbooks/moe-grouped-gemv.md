@@ -321,9 +321,11 @@ tuned for the RTX PRO 6000's 188 SMs. Re-derive any of them for 48 SMs before tr
     the original handoff: a prerequisite ready 1 µs after it also hides the gap at a spin of 0 and exposes it at 4.
     Saying when the shared rows become usable needs completion timing, such as a stamp taken in gate/up after its
     first read of a prefetched shared row returns, on both sides of the handoff.
-  - **`verify`'s `moe_router` row times an all-tie input.** It streams zero weights (`s.alloc_zeros` for `big` in
-    `moe_router()` in `src/verify.rs`), so every logit is 0 and the keys order by id alone (code). A data-dependent
-    top-k pays its worst case there: E6 (main's router since SHA-942) and its variants read 18–23 µs against the old router's 16 µs, while the layer rows,
+  - **`verify`'s `moe_router` row timed an all-tie input until SHA-1432 (2026-12-29). Every router time from it before then is
+    wrong**, the width routers' most of all: 45.0 µs at M = 5 and 65.7 at M = 8, against 23.9 and 32.8 for the same kernels on
+    random weights (measured: probes:SHA-1432-verify-width/README.md, `router/`; probes:runs/2026-12-29-SHA-1432-r{1,2,5}-main).
+    It streamed zero weights, so every logit was 0 and the keys ordered by id alone (code). A data-dependent
+    top-k paid its worst case there: E6 (main's router since SHA-942) and its variants read 18–23 µs against the old router's 16 µs, while the layer rows,
     whose logits are distinct, got faster. Judge a router change on the layer rows and the step, not on that row.
 - **Why does Qwen3-30B-A3B's grouped gate/up read 240 GB/s and Flash Next's 223?** Shapes differ (8 experts of
   1,536 × 2,048 against 10 of 1,280 × 2,560), and so do splits per tile. Not explained. Decision experiment: time the

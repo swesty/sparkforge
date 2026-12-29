@@ -10,29 +10,29 @@ GB10 runs go through `spark-sync.sh`, `save-run.sh` and `spark-gpu.sh` from spar
 
 ## 2. MXFP8 rows and the MoE layer
 
-- [ ] 2.1 Add the f32-first row helper and use it in every MXFP8 `_m<M>` projection (D2), with the plan's
+- [x] 2.1 Add the f32-first row helper and use it in every MXFP8 `_m<M>` projection (D2), with the plan's
   block shape for long rows (D3). Verify: host tests pin the rule at Flash Next's shapes, one-token sources are byte-identical to `main`'s, and `verify
   --verify-rows 2,3,4,5,6,7,8` passes on spark-5.
-- [ ] 2.2 Rework `moe_mixed_gate_up_m<M>` and `moe_mixed_down_m<M>` (D1). Verify: the bitwise layer check passes on spark-5 for its
+- [x] 2.2 Rework `moe_mixed_gate_up_m<M>` and `moe_mixed_down_m<M>` (D1). Verify: the bitwise layer check passes on spark-5 for its
   three routings at every width.
-- [ ] 2.3 Check the f64 fallback. Verify: a GPU test runs rows that need it beside rows that do not, at widths 2, 5 and 8, against the
+- [x] 2.3 Check the f64 fallback. Verify: a GPU test runs rows that need it beside rows that do not, at widths 2, 5 and 8, against the
   one-token kernel; a helper that ignores the vote fails it.
 
 ## 3. Router and HyperConnection
 
-- [ ] 3.1 Rank each row on its own warp (D5). Verify: the router check passes on spark-5 at every width, and a GPU test covers all-equal,
+- [x] 3.1 Rank each row on its own warp (D5). Verify: the router check passes on spark-5 at every width, and a GPU test covers all-equal,
   repeated, NaN and infinite rows.
-- [ ] 3.2 Sum tokens together in `gemv_hc_up_m<M>` and the down width kernels (D6). Verify: their bitwise checks pass on spark-5 at every width.
-- [ ] 3.3 Time the routers on random weights. Verify: `verify --bench` on spark-5 reports the width routers near the prototype's times, and the
+- [x] 3.2 Sum tokens together in `gemv_hc_up_m<M>` and the down width kernels (D6). Verify: their bitwise checks pass on spark-5 at every width.
+- [x] 3.3 Time the routers on random weights. Verify: `verify --bench` on spark-5 reports the width routers near the prototype's times, and the
   old zero-weight times are named in the playbook as wrong.
 
 ## 4. Recurrence
 
-- [ ] 4.1 Plan and generate `gdn_recurrence_m<M>` and `gdn_state_fold` (D4). Verify: host tests check both manifest entries, the log bytes and
+- [x] 4.1 Plan and generate `gdn_recurrence_m<M>` and `gdn_state_fold` (D4). Verify: host tests check both manifest entries, the log bytes and
   that a plan without verify widths is unchanged.
-- [ ] 4.2 Check them against chained one-token launches. Verify: `verify` passes on spark-5 at every width for every accepted count, on the crafted
+- [x] 4.2 Check them against chained one-token launches. Verify: `verify` passes on spark-5 at every width for every accepted count, on the crafted
   states of the one-token check too; a kernel that drops a log entry or folds one too many fails.
-- [ ] 4.3 Time them and add them to the verify-step estimate. Verify: `verify --bench` prints a row per width and the estimate counts the class.
+- [x] 4.3 Time them and add them to the verify-step estimate. Verify: `verify --bench` prints a row per width and the estimate counts the class.
 
 ## 5. Results
 

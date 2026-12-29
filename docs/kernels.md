@@ -222,7 +222,14 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   loads its weights once and takes their dot product with every token's normalized streams. Each token gets the M = 1
   kernel's bits. Buffers the previous kernel writes are not declared `__restrict__`: `ptxas` 13.0.88 moved loads of such
   a parameter above the PDL wait. Both launches together, inject, 12-bit weights: 31.5 µs at M = 5 and 36.7 µs at M = 8,
-  where the single kernel before took 52.6 and 77.0 (spark-5, CUDA 13.0.88, isolated plain launches, SHA-1336).
+  where the single kernel before took 52.6 and 77.0 (spark-5, CUDA 13.0.88, isolated plain launches, SHA-1336). SHA-1432 sums all
+  tokens and streams together, here and in `gemv_hc_up_m<M>`: 28.7 and 32.4 µs for the down pair, 30.4 and 31.8 for the up.
+- `gdn_recurrence_m<M>` and `gdn_state_fold` (M = 2..8, only with `--verify-rows`) — the Gated DeltaNet recurrence for a verify
+  pass's M tokens in one launch. How many of the tokens will be accepted is not known yet, so the launch leaves the stored state alone
+  and logs each token's update (one decay a head, k and d; 49,344 B a token and layer). The next launch first applies the accepted
+  updates, stores that state and runs its own tokens; `gdn_state_fold` applies them when no pass follows, and whatever reads the state
+  outside a pass must run it first. Same bits as one-token launches. 46.7 µs at M = 5 and 56.9 at M = 8, against 31.0 for each
+  one-token launch (spark-5, CUDA 13.0, SHA-1432). The engine does not launch it yet.
 - `gemv_gdn_in_proj` (conv1d epilogue) and `gdn_recurrence` — Flash Next's Gated DeltaNet decode as two kernels per layer,
   following the fork's decode path and its BF16 rounding points. The fused MXFP8 input projection runs its 10,240 q, k
   and v rows through the depthwise causal conv1d (kernel 4) and SiLU and shifts the BF16 conv state. The recurrence runs

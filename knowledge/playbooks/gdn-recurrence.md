@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: Gated DeltaNet at decode (conv1d epilogue and `gdn_recurrence`) and at prefill (`gdn_prefill`)
 
-Last checked: 2026-12-27 for the prefill section (SHA-778; no new search of published work). The rest: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
+Last checked: 2026-12-29 for the verify pass (SHA-1432, at sparkforge `48e8646`; no new search of published work). 2026-12-27 for the prefill section (SHA-778; no new search of published work). The rest: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
 SHA-1194; 2026-12-24, SHA-1318: FlashInfer's two Cake KDA PRs only). Labels and source names are defined in
 [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md).
@@ -113,6 +113,8 @@ hides under the weight stream (code: `GDN_CONV_PRE` in `src/codegen.rs`).
 | `verify` hardening: second-slot destinations pre-filled with a NaN sentinel, nine crafted single steps each run into a second slot and then in place | catches a kernel that skips stores; no kernel change | code: `src/verify.rs`; `openspec/changes/archive/2026-11-30-tighten-gdn-recurrence-checks` |
 | Separate `state_in` / `state_out` (and `conv_in` / `conv_out`) pointers, so a step can write a second slot and keep the previous state for MTP rollback | built and verified both ways; not yet used by any runtime path | code: `src/codegen.rs` `GDN_REC_ARGS`, `GDN_IN_PROJ_ARGS` |
 | PDL phase 2 on the decode graph (`gemv_gdn_out_proj` prefetches before its wait) | recurrence +0.60 ms critical path, step −0.56 ms overall | measured: probes:SHA-948-pdl/README.md |
+| One launch for a verify pass's M tokens, log and fold (`gdn_recurrence_m<M>`, SHA-1432) | **Built.** One launch, µs: 37.0, 39.9, 43.1, 46.7, 49.8, 53.2 and 56.9 at M = 2 to 8, against 31.0 for each of the M one-token launches it replaces (medians of three runs, spark-5, CUDA 13.0). Rows, and the state after every accepted count from 0 to M, have the bits of one-token launches, on random tokens and 9 crafted ones; a kernel that drops a log entry or folds one too many fails. Timed alone, not yet in a round | measured: probes:runs/2026-12-29-SHA-1432-r{1,2,5}-{main,wide}; code: `src/codegen.rs`, `plan_gdn_width` in `src/plan.rs` |
+| One launch, a full state written per token | slower than log and fold at every width: 3.38 against 1.63 ms a pass at M = 5 over 36 layers, and 4.01 for five launches. Screened on spark-1 with other models loaded, so for the choice only | measured: probes:SHA-1432-verify-width/README.md, `gdn/` |
 
 The overflow cases are unreachable in real decode, where q and k are SiLU outputs and `A_log` is a learned decay of a
 few units; the hardening exists so that the kernel and its f64 verifier cannot agree on a wrong answer, and it cost no
@@ -122,7 +124,12 @@ handling goes off the hot loop.
 ## What MTP needs (SHA-775)
 
 A verify step runs M = k + 1 = 5 token rows through every GDN layer, and when drafts are rejected the state must
-resume from the last accepted row. Two designs:
+resume from the last accepted row. **Decided in SHA-1432: log and fold.** `gdn_recurrence_m<M>` first applies the accepted
+tokens of the previous pass from a log, stores that state, then runs its M tokens and logs them, so a pass reads and writes the state
+once. The log is 49,344 B a token and layer (each value head keeps its own copy of k, so one buffer can be updated in place), and
+`gdn_state_fold` applies it when no pass follows. The decision bar below was 0.5 ms a pass; the one launch saves about 3.9 ms at M = 5
+against five one-token launches (inference: isolated times over 36 layers). SHA-775's engine still copies snapshot slots; moving it over is
+its own change. The two designs as they were compared:
 
 - **Snapshot slots.** Write the state after each row into its own slot and resume from the accepted slot. This is
   what vLLM does (one state per draft position, `num_spec + 1` slots, per the 2026-11-18 study cited below) and what
