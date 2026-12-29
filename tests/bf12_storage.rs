@@ -50,12 +50,14 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 /// kernel join both, by SHA-1407, which changes the source of `qsa_prefill_attention`, and by
 /// `run-shared-expert-mxfp8` (SHA-1349), which puts the MXFP8 GEMMs in the MoE-layer prefill plan and
 /// takes that layer's BF16 shared-expert kernels out of the source, and by `fold-shared-expert-steps`
-/// (SHA-1429), which adds the folded shared-expert kernels and takes its BF16 rows out of the plan's scratch.
+/// (SHA-1429), which adds the folded shared-expert kernels and takes its BF16 rows out of the plan's scratch,
+/// and by `default-hc-one-pass` (SHA-1430), which plans and generates the one-pass mixer. With its option for
+/// the exact mixer, Flash Next's source is still the one from before it.
 #[test]
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "10d7f09cc7537f1c", "176396f38e5ecb34"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "05a6746db3044159", "1b61c9ddbe3872cb"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
@@ -65,6 +67,8 @@ fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
         let digest: String = sha2::Sha256::digest(text.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
         assert_eq!(digest, plan_digest, "{config}: plan.json");
     }
+    let exact = plan::build(&flash_next(), &GB10, &OPTS).with_hc_exact().unwrap();
+    assert_eq!(codegen::generate(&exact).cache_key, "10d7f09cc7537f1c", "the exact mixer's source");
 }
 
 #[test]
