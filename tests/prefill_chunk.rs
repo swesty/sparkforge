@@ -708,25 +708,35 @@ mod device {
     /// Runs `prompt` in chunks of `lengths` on cleared memory and gives, for each chunk and MoE layer, how far
     /// the chunk's output is from what decode's MoE kernels make of the rows that the layer read, if they round
     /// the routed experts' inputs to FP4, and how far the latter is from decode's that keep
-    /// them in BF16: both as parts of the output's rms, over every `every`th row.
-    fn moe_layers(setup: &Setup<'_>, device: &DeviceMemory, runner: &mut ChunkRunner<'_>, prompt: &[u32], lengths: &[usize], every: usize) -> Vec<(Stage, std::ops::Range<usize>, [f64; 2])> {
+    /// them in BF16: both as parts of the output's rms, over at most 256 rows of a chunk. The chunks from number
+    /// `joined` on count as one.
+    fn moe_layers(setup: &Setup<'_>, device: &DeviceMemory, runner: &mut ChunkRunner<'_>, prompt: &[u32], lengths: &[usize], joined: usize) -> Vec<(Stage, std::ops::Range<usize>, [f64; 2])> {
         let stream = setup.engine.stream().clone();
         let hidden = setup.spec.hidden as usize;
-        let mut stages = vec![];
+        let mut stages: Vec<(Stage, std::ops::Range<usize>, [Vec<u16>; 2])> = vec![];
         // SAFETY: nothing else uses the memory, and each read waits for the stage.
         unsafe {
             runner.clear().unwrap();
-            for range in ranges(lengths) {
-                let (rows, seen) = (setup.gather(prompt, range.clone()), stages.len());
+            for (i, range) in ranges(lengths).into_iter().enumerate() {
+                let (rows, mut ran) = (setup.gather(prompt, range.clone()), vec![]);
                 runner.run_watched(&prompt[range.clone()], range.start as u32, &rows, range.end == prompt.len(), |stage, buffers| {
                     if let Stage::Moe { .. } = stage {
                         let (x, out) = buffers.moe(stage)?;
-                        let sampled = [x, out].map(|span| read::<u16>(&stream, span.ptr, range.len() * hidden).chunks_exact(hidden).step_by(every).flatten().copied().collect::<Vec<_>>());
-                        stages.push((stage, range.clone(), sampled));
+                        let sampled = [x, out].map(|span| read::<u16>(&stream, span.ptr, range.len() * hidden).chunks_exact(hidden).step_by(range.len().div_ceil(256)).flatten().copied().collect::<Vec<_>>());
+                        ran.push((stage, range.clone(), sampled));
                     }
                     Ok(())
                 }).unwrap();
-                assert!(stages[seen..].iter().map(|s| s.0).eq(layers_of(setup, |s| matches!(s, Stage::Moe { .. }))), "tokens {range:?}: an MoE layer did not run");
+                assert!(ran.iter().map(|s| s.0).eq(layers_of(setup, |s| matches!(s, Stage::Moe { .. }))), "tokens {range:?}: an MoE layer did not run");
+                if i <= joined {
+                    stages.extend(ran);
+                    continue;
+                }
+                let last = stages.len() - ran.len();
+                for ((_, tokens, all), (_, more, rows)) in stages[last..].iter_mut().zip(ran) {
+                    tokens.end = more.end;
+                    all.iter_mut().zip(rows).for_each(|(all, rows)| all.extend(rows));
+                }
             }
         }
         stream.synchronize().unwrap();
@@ -1072,9 +1082,13 @@ mod device {
                 wrong.push(format!("{n} tokens, {:?}, tokens {:?}", rounded.stage, rounded.range));
             }
         }
-        let every = lengths[0].div_ceil(256);
-        for (stage, range, [near, far]) in moe_layers(setup, device, runner, prompt, &lengths, every) {
-            say(format!("{n} tokens, {stage:?}, tokens {range:?}: from W4A4 experts a chunk's output differs by {near:.4} of its rms, W4A16 experts' by {far:.4}"));
+        // One row says little about an MoE layer: of 1,024 rows of layers that are right, 3 were over half as far from the
+        // W4A4 reference as from W4A16. So a short last chunk is run again on the tokens that follow, the prompt's own first ones.
+        let (last, count) = (*lengths.last().unwrap(), lengths.len());
+        let lengths: Vec<usize> = lengths.into_iter().chain(std::iter::repeat_n(last, MOE_ROWS.div_ceil(last) - 1)).collect();
+        let more: Vec<u32> = prompt.iter().chain(prompt.iter().cycle().take(MOE_ROWS)).copied().take(lengths.iter().sum()).collect();
+        for (stage, range, [near, far]) in moe_layers(setup, device, runner, &more, &lengths, count - 1) {
+            say(format!("{n} tokens, {stage:?}, tokens {range:?} in chunks of {}: from W4A4 experts a chunk's output differs by {near:.4} of its rms, W4A16 experts' by {far:.4}", if range.start < n - last { lengths[0] } else { last }));
             // `far` is between the two references, not from the chunk.
             if !(2.0 * near < far) {
                 wrong.push(format!("{n} tokens, {stage:?}, tokens {range:?}"));
@@ -1083,13 +1097,17 @@ mod device {
         wrong
     }
 
+    /// The fewest rows that an MoE layer is judged on. The decode memory has room for 63 tokens after the longest prompt.
+    const MOE_ROWS: usize = 64;
+
     /// The most that 128 values in a row of a layer's state may differ from decode's with the same rounding, as [`apart`]
     /// gives it: 0.015 was measured on the checkpoint. Another token's values differ by about 1.
     const MAX_CHECKPOINT_STATE: f64 = 0.05;
 
     /// Each layer of the real checkpoint against decode's kernels on the rows that a chunk's layer read, a few minutes with
-    /// the default lengths. Whole prompts cannot show a wrong layer there: rounding grows through 48 layers, and cutting a
-    /// prompt in two moves its logits by up to 0.3 of their rms.
+    /// the default lengths. GDN and QSA are replayed in a prompt's last chunk only, so of a full chunk only at a length of
+    /// 16,384, which takes about half an hour. Whole prompts cannot show a wrong layer there: rounding grows through 48
+    /// layers, and cutting a prompt in two moves its logits by up to 0.3 of their rms.
     #[test]
     fn the_checkpoint_s_layers_match_decode_s_on_the_same_rows() {
         with_real_checkpoint("100,1024,16385", |setup, prompt, points, say| {
