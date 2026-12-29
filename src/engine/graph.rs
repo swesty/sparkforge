@@ -259,6 +259,17 @@ impl<'a> DecodeGraph<'a> {
         self.programmatic
     }
 
+    /// Zeroes the arena, as allocated: no position is consumed. Weights are held elsewhere.
+    pub fn clear(&mut self) -> Result<()> {
+        ensure!(
+            !self.failed,
+            "decode graph is unusable after a CUDA failure"
+        );
+        let result = self.stream.memset_zeros(&mut self.device.arena);
+        self.failed = result.is_err();
+        result.context("clearing the decode state")
+    }
+
     /// Initialize one header field, ordered before the next replay on the same stream.
     pub fn write_header(&mut self, name: &'static str, bytes: &[u8]) -> Result<()> {
         self.write_arena(Buffer::Header(name), bytes)

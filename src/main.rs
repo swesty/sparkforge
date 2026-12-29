@@ -262,7 +262,8 @@ enum Cmd {
         /// (the same output bits, three quarters of the bytes read per token) [default: auto]
         #[arg(long, value_enum)]
         bf16_storage: Option<Storage>,
-        /// Serve the step pipe instead (dense BF16): read one JSON request per line on stdin
+        /// Serve the step pipe instead (dense BF16, or Flash Next's decode graph, which then also runs
+        /// prefills, token by token): read one JSON request per line on stdin
         /// (`{"prefill": [ids], "id": "hex"}`, `{"decode": id, "activations": true, "id": "hex"}` or
         /// `{"score": id, "id": "hex"}`) and answer each on stdout with its id, the predicted
         /// position's top-1 token, the logprob of the token a decode consumed or a score names and,
@@ -495,12 +496,19 @@ fn generate_flash_next(
 
 /// `generate --serve-steps`: loads a dense BF16 checkpoint as `generate` does, with a KV cache of
 /// `capacity` positions (`serve::capacity`), captures the step graph, then answers step requests on stdin until it
-/// closes (`sparkforge::serve`). Only answers go to stdout.
+/// closes (`sparkforge::serve`). Only answers go to stdout. A Flash Next checkpoint is served by
+/// `serve_flash_next_steps`.
 #[cfg(feature = "cuda")]
-fn serve_steps(dir: &std::path::Path, capacity: Option<usize>, cuda_include: &str) -> Result<()> {
+fn serve_steps(dir: &std::path::Path, capacity: Option<usize>, cuda_include: &str, storage: Option<Storage>) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     let (spec, ck) = open_checkpoint(dir)?;
-    anyhow::ensure!(spec.hybrid.is_none(), "--serve-steps drives the dense BF16 runtime; Flash Next decode is not wired to the step pipe yet");
+    if spec.hybrid.is_some() {
+        return serve_flash_next_steps(&spec, &ck, capacity, cuda_include, storage.unwrap_or(Storage::Auto).into());
+    }
+    // Dense BF16 runs as the checkpoint stores it: no option or an explicit `checkpoint` (accepted
+    // before `auto` existed) runs it, a packing storage does not.
+    anyhow::ensure!(matches!(storage, None | Some(Storage::Checkpoint)),
+        "--bf16-storage bf12 and auto apply to Flash Next decode; omit the option or pass checkpoint for a dense model");
     sparkforge::reference::require_dense(&spec)?;
     let p = checkpoint_plan(&spec);
     let m = &p.model;
@@ -525,6 +533,43 @@ fn serve_steps(dir: &std::path::Path, capacity: Option<usize>, cuda_include: &st
     eprintln!("serve-steps: {}, {} layers, loaded {:.2} GiB in {:.1} s; KV cache {capacity} positions, prefill chunks of {chunk}; reading requests on stdin",
         m.arch, m.layers, gib(dd.bytes_copied), dd.load_secs);
     sparkforge::serve::serve(sparkforge::serve::Dense::new(&mut rt, m), std::io::stdin().lock(), std::io::stdout().lock())
+}
+
+/// `generate --serve-steps` for Flash Next: the decode graph `generate` runs, one forced token per
+/// replay (`engine::steps`). A prefill goes through the same graph, token by token.
+#[cfg(feature = "cuda")]
+fn serve_flash_next_steps(
+    spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, capacity: Option<usize>, cuda_include: &str, storage: plan::Bf16Storage,
+) -> Result<()> {
+    use sparkforge::engine::{graph::DecodeGraph, memory::DecodeMemory, prefill::CHUNK_TOKENS, program::DecodeProgram, steps::FlashNextSteps};
+    use sparkforge::load_plan::{PleMode, PleReader};
+    let capacity = sparkforge::serve::capacity(capacity, spec.max_pos as usize)?;
+    let ctx = u32::try_from(capacity)?;
+    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx, verify_rows: vec![] }, storage)?;
+    for note in plan.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
+        eprintln!("{note}");
+    }
+    let manifest = codegen::generate(&plan);
+    let program = DecodeProgram::from_resolved_plan(&plan)?;
+    let bound = program.bind(&manifest)?;
+    bound.require_complete()?;
+    let memory = DecodeMemory::prepare(&program, &bound, checkpoint, PleMode::Disk, ctx, 1, None)?;
+    let reader = PleReader::with_threads(PleReader::MAX_DEPTH, 1)?;
+    let admission = memory.admit()?;
+    let engine = sparkforge::runtime::Engine::load(&manifest, cuda_include)?;
+    // SAFETY: everything below runs on the engine's one new stream.
+    unsafe { engine.ctx().disable_event_tracking() };
+    let engine = engine.on_new_stream()?;
+    let stream = engine.stream().clone();
+    let device = memory.allocate(&stream, checkpoint, &admission)?;
+    drop(admission);
+    let load_secs = device.weights.load_secs;
+    // SAFETY: the binder and arena use the same manifest, exact checkpoint and address layout.
+    let graph = unsafe { DecodeGraph::capture(&engine, stream, &bound, &memory, device, true)? };
+    eprintln!("serve-steps: {}, {} layers, weights copied in {load_secs:.1} s; {capacity} positions, PDL on {} of {} launches; reading requests on stdin",
+        spec.arch, spec.layers, graph.programmatic_edges(), bound.launches.len());
+    let steps = FlashNextSteps::new(graph, &bound, spec, checkpoint, &memory.weights().ple_table, reader, capacity)?;
+    sparkforge::serve::serve(steps, std::io::stdin().lock(), std::io::stdout().lock())
 }
 
 #[cfg(feature = "cuda")]
@@ -1209,13 +1254,7 @@ fn main() -> Result<()> {
             drop(admission);
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { serve_steps: true, dir, capacity, cuda_include, bf16_storage, .. } => {
-            // The step pipe serves dense BF16 as the checkpoint stores it: no option or an explicit
-            // `checkpoint` (accepted before `auto` existed) runs it, a packing storage does not.
-            anyhow::ensure!(matches!(bf16_storage, None | Some(Storage::Checkpoint)),
-                "--bf16-storage bf12 and auto apply to Flash Next decode, which --serve-steps does not run; omit the option or pass checkpoint");
-            serve_steps(&dir, capacity, &cuda_include)?;
-        }
+        Cmd::Generate { serve_steps: true, dir, capacity, cuda_include, bf16_storage, .. } => serve_steps(&dir, capacity, &cuda_include, bf16_storage)?,
         #[cfg(feature = "cuda")]
         Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, hc_one_pass, cuda_include, json, no_pdl, capacity, bf16_storage, .. } => {
             // clap's `requires` counts a flag's default `false` as present, so this is checked here.

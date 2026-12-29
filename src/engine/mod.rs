@@ -8,4 +8,5 @@ pub mod memory;
 pub mod ple;
 pub mod prefill;
 pub mod program;
+pub mod steps;
 pub mod weights;

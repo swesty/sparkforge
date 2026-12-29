@@ -1366,6 +1366,59 @@ fn the_indexer_stays_planned_when_its_select_kernel_does_not_fit_shared_memory()
     assert!(p.notes.iter().any(|n| n.contains("qsa_index_select needs 4295005204 B")), "{:#?}", p.notes);
 }
 
+/// The step pipe reads layer i's output where the next kernel wrote it. Only the layer before the PLE
+/// layer has no such place, wherever the checkpoint puts the PLE module.
+#[test]
+fn every_layer_boundary_of_a_decode_step_is_found_in_its_launches() {
+    use sparkforge::engine::{binding::Buffer, program::{DecodeProgram, Stage}, steps::{boundaries, Boundary}};
+    let plan = plan_of(&spec_of(&raw()).unwrap());
+    let generated = codegen::generate(&plan);
+    for ple in [1, 2] {
+        let program = DecodeProgram::build(&plan, ple).unwrap();
+        let mut bound = program.bind(&generated).unwrap();
+        let got = boundaries(&bound, 48).unwrap();
+        assert_eq!(got.len(), 49);
+        assert_eq!(got[0], Boundary::Stored(Buffer::Output(Stage::Embed, "wide")));
+        assert_eq!(got[48], Boundary::Stored(Buffer::Output(Stage::MixFinal, "wide")));
+        for layer in 1..48 {
+            let want = if layer == ple {
+                Boundary::Combined {
+                    state: Buffer::Output(Stage::MixMoe { layer: layer - 1 }, "wide"),
+                    block: Buffer::Output(Stage::Moe { layer: layer - 1 }, "block"),
+                    injection: Buffer::View(Stage::MixMoe { layer: layer - 1 }, "down", 640),
+                }
+            } else {
+                Boundary::Stored(Buffer::Output(Stage::MixAttention { layer }, "wide"))
+            };
+            assert_eq!(got[layer as usize], want, "PLE at layer {ple}, boundary {layer}");
+        }
+        // A step that never adds a layer's block has no boundary to give.
+        bound.launches.retain(|l| l.stage != Stage::MixAttention { layer: 9 });
+        assert!(boundaries(&bound, 48).unwrap_err().to_string().contains("layer 8's MoE block"));
+    }
+}
+
+/// The host's repeat of the hyper-connection update, against the scalar reference that the mixer
+/// kernels are verified with.
+#[test]
+fn the_combined_boundary_is_the_mixers_update() {
+    use sparkforge::{engine::steps::combine, reference::{bf2f, f2bf, Rng}};
+    let mut rng = Rng(1225);
+    let mut row = |n: usize, scale: f32| (0..n).map(|_| f2bf(scale * rng.unif())).collect::<Vec<u16>>();
+    let (state, block, injection) = (row(4 * 512, 3.0), row(512, 2.0), row(4, 9.0));
+    let got = combine(&state, &block, &injection).unwrap();
+    let mut off = 0;
+    for (i, &v) in got.iter().enumerate() {
+        let gate = 2.0 / (1.0 + (-f64::from(bf2f(injection[i / 512])) / 4.0).exp());
+        let want = sparkforge::hc::f2bf(f64::from(bf2f(state[i])) + gate * f64::from(bf2f(block[i % 512])));
+        // f32 and f64 can fall on two sides of a BF16 tie, one step apart.
+        off += usize::from(v != want);
+        assert!(v.abs_diff(want) <= 1, "value {i}: {v:#x}, {want:#x}");
+    }
+    assert!(off <= 2, "{off} of {} values differ", got.len());
+    assert!(combine(&state[1..], &block, &injection).is_err() && combine(&state, &block, &[]).is_err());
+}
+
 #[test]
 fn flash_next_decode_program_orders_the_ple_boundary_and_accounts_for_each_stage() {
     use sparkforge::engine::program::{DecodeProgram, Stage};
