@@ -1,5 +1,5 @@
 //! `moe`: the CPU reference of MoE routing.
-use sparkforge::moe::{bench_sets, cutoff_ties, low_row, rank_order, route, sigmoid, swap_rows};
+use sparkforge::moe::{bench_set_count, bench_sets, cutoff_ties, low_row, rank_order, route, sigmoid, swap_rows};
 use sparkforge::reference::{bf2f, f2bf};
 
 #[test]
@@ -151,4 +151,17 @@ fn the_low_row_weight_is_the_smallest_power_of_two_that_meets_the_bound() {
             assert!(w >= 1.0 && w >= 2.0 * b && (w == 1.0 || w / 2.0 < 2.0 * b), "bound {b:e}: weight {w:e}");
         }
     }
+}
+
+#[test]
+fn the_layer_bench_rotates_at_least_sixteen_sets_and_three_l2() {
+    const L2: usize = 24 << 20;
+    // Flash Next: 35.3 MB a layer launch. 3 x L2 alone would be 3 sets, which L2 partly holds.
+    assert_eq!(bench_set_count(35_340_288, L2), 16);
+    // Qwen3-30B-A3B, top 8 of 128: the experts allow exactly 16 disjoint sets.
+    let ids: Vec<u32> = (0..8).collect();
+    assert_eq!(bench_sets(&ids, 128, bench_set_count(76_000_000, L2)).len(), 16);
+    // Small layers still need 3 x L2 bytes, and too few experts give fewer sets.
+    assert_eq!(bench_set_count(1 << 20, L2), 72);
+    assert_eq!(bench_sets(&[0], 4, bench_set_count(10_000_000, L2)).len(), 4);
 }

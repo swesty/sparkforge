@@ -25,7 +25,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | QSA indexer (`qsa_index_prep`, `qsa_index_select`) | select 152 µs at 262K context (keys from DRAM); 12.7 µs at 2,051 | – | PR #32 and follow-ups (SHA-771) | none open |
 | QSA sparse attention | 32.8 µs per launch (verify); 42 µs in the graph, 0.50 ms per step | at most 1 ms per step | PR #82 (SHA-915) | no ticket: splitting positions across CTAs and sharing K/V across query heads are untried (`knowledge/playbooks/qsa-attention.md`) |
 | MoE router + top-k | 20.3–20.4 µs, 129 GB/s (Flash Next, after SHA-942's top-k and SHA-1341's bench change; 16.3 before both) | – | PR #34 (SHA-758) | SHA-942: 64 CTAs at 23% occupancy |
-| MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 145.8–146.4 µs, 3 launches; Qwen3-30B-A3B 323–332 µs (SHA-1341's bench) | streaming floor about 143 µs | PR #34, #39 (SHA-842) | SHA-804: gate/up at 77%, down at 75% of peak |
+| MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 167.0–167.3 µs, 3 launches, and 162.1–165.6 µs a layer PDL-chained (145.0–148.0 and 136.3–142.6 before SHA-804's bench change); Qwen3-30B-A3B 323–332 µs | loads alone 147–151 µs | PR #34, #39 (SHA-842) | none planned: SHA-804 found no faster version of the two kernels; one merged persistent kernel is untried and worth at most 0.4–0.6 ms a step (inference) |
 | Sampler (greedy and Gumbel-max temperature), `argmax_advance` | 22.6 µs for the pair, vocabulary 248,320 | – | SHA-774 (branch) | SHA-962 |
 | PDL on the decode graph | −0.56 ms per token at 4K | est. 0.24–0.76 ms | branch for SHA-948, not merged | two follow-up tests in the SHA-948 comment |
 
@@ -108,6 +108,12 @@ down launch in isolation, and 10 randomized 4K step pairs detected no gain (medi
 | #45 | 146.2–152.9 µs | 3 | **bench changed**: rotated 35.3 MB weight sets read from DRAM |
 | #51, #54 | 144.6–147.2 µs | 3 | follow-ups |
 | SHA-1341 | 145.8–146.4 µs | 3 | **bench changed**: L2 evicted before the warm-ups; earlier times read about 3% low; kernel unchanged |
+| SHA-804 | 167.0–167.3 µs (145.0–148.0 with the old bench the same day) | 3 | **bench changed**: 16 expert sets, not 3, which partly stayed in L2; times from #45 on read about 12% low against it; kernel unchanged |
+
+With 16 sets the PDL-chained row reads 162.1–165.6 µs a layer, against 136.3–142.6 over 3 sets (probes `runs/2026-12-28-SHA-804-*`,
+spark-5, two runs after and three before). Loads alone over the layer's bytes take 147–151 µs in the best orders tried, so the
+floor below is too low: its 258 GB/s is one contiguous pass, which ten scattered experts do not reach (probes
+`SHA-804-moe-decode/README.md`).
 
 Streaming floor (PR #39): the layer reads 35.3 MB in total, of which the router's weights are about 2.6 MB (512 × 2,560 BF16) and
 the routed and shared experts about 32.7 MB (gate/up 21.8 MB plus down 10.9 MB per layer). The experts alone at 258 GB/s take about
@@ -336,6 +342,24 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   codes or pick another expert at a near tie: with random experts in all four layers, the logits differ by 0.14 to 0.20 of what the
   experts add, against 0.32 for W4A16, and with experts in one later layer by 0.12 to 0.15. `ChunkRunner::run_watched` hands a check each stage's buffers while they hold its values.
 
+  **On the checkpoint** (spark-5, 2026-12-28, `f0842da`, before SHA-1349; sparkforge-probes `SHA-1361-flash-next-prefill`,
+  `checkpoint/layers.log`): given the rows that a chunk's layers read, up to 1,024 tokens, decode's kernels with rounded inputs come
+  within 0.004 to 0.009 of the output's rms in the 36 GDN layers, 0.002 to 0.010 in the 12 QSA layers and 0.007 to 0.028 in the 48
+  MoE layers. Decode as it runs is at least 5.4 (GDN) and 15.5 (QSA) times farther from the chunk. For the MoE layers the test measures
+  from the W4A4 reference instead: decode as it runs is at least 3.0 times farther from that reference than the chunk is, so it is at
+  least 2.0 times farther from the chunk (triangle inequality; not measured directly). Whole prompts of up to 16,385 tokens
+  (`comparison.log`) leave the same position and token history as token by token and pick the same next token as the W4A4
+  reference at all six lengths, but their logits differ from it by 0.02 to 0.24 of their rms. That comparison cannot tell W4A4 from W4A16:
+  only cutting a prompt in two moves the logits by 0.17 to 0.31. The HyperConnection mixers were not compared this way.
+  `the_checkpoint_s_layers_match_decode_s_on_the_same_rows` repeats the check in about 4 minutes, if
+  `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and `SPARKFORGE_FLASH_NEXT_PROMPT` are both set; it needs the whole GPU memory.
+  `the_checkpoint_s_prompts_match_token_by_token_references` fails if a prompt's logits are farther from the rounded reference than about
+  twice what was measured, or if the reference finds the chunk's token much less likely than its own.
+
+  **Repeated runs differ.** The same prompt can give other tokens at temperature 0. On the small random model a second run gives
+  the same bits with the routed experts zeroed, in 9 of 9 cases, and never with them on. The likely cause is `gemm_moe_down_fp4`,
+  which adds the experts' rows to a BF16 accumulator in the order they finish in (`Combine::Atomic`; not confirmed with `Combine::Ordered`).
+
 - `qsa_prefill_prep`, `qsa_prefill_select`, `qsa_prefill_attention` — Flash Next's sparse attention over a prompt chunk
   (SHA-757), between the MXFP8 GEMMs of its projections. `prep` appends K and V in FP8 and writes the index queries and the
   compressed keys. `select` picks each token's best 512 groups and writes one list per 4 neighbouring tokens, each entry with a
@@ -361,7 +385,8 @@ Not built yet: W4A16 (AWQ/GPTQ) decode GEMVs (SHA-748).
 ## Part 4. Detailed measurement notes (moved from the README)
 
 **Stale (SHA-1341):** isolated times here of short kernels whose weights rotate read up to about 13% low, because some copies were
-still in L2. `knowledge/bench-timing.md` has each row's error and new time.
+still in L2. `knowledge/bench-timing.md` has each row's error and new time. Flash Next's MoE layer times here were also taken over 3 expert sets,
+which partly stay in L2 (SHA-804): today's bench reads 167 µs.
 
 One DGX Spark, GB10 (cc 12.1), CUDA 13.0, driver 580.178.04, 2026-11-20, with another vLLM engine resident on
 the same GPU (idle during the run). `verify --bench`; times are isolated kernels, back-to-back launches,

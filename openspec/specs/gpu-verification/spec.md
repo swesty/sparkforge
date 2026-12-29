@@ -417,11 +417,15 @@ Before each router launch `verify` SHALL set the logits, ids and weights to sent
 
 ### Requirement: The MoE layer bench reads its weights from DRAM
 
-With `--bench` the MoE layer SHALL be timed over rotating, disjoint expert sets: each set routed by its own router copy to the same slots and weights, with its own copy of the experts' bytes and of the shared expert. There SHALL be enough sets to rotate 3 × L2 when the experts allow it; otherwise the row SHALL say the timing is L2-resident, and the decode estimate SHALL not use it.
+With `--bench` the MoE layer SHALL be timed over rotating, disjoint expert sets: each set routed by its own router copy to the same slots and weights, with its own copy of the experts' bytes and of the shared expert. There SHALL be at least 16 sets, and enough to rotate 3 × L2, when the experts allow it. A rotation under 3 × L2 SHALL be marked L2-resident, and the decode estimate SHALL not use it. A rotation of 3 × L2 or more over fewer than 16 sets SHALL say that some weights may stay in L2.
 
 #### Scenario: Top-1 routing
 - **WHEN** `verify --bench` runs for Qwen3-30B-A3B with top-1 routing
-- **THEN** the layer is timed over 8 expert sets of 10.0 MB
+- **THEN** the layer is timed over 16 expert sets of 10.0 MB
+
+#### Scenario: Flash Next
+- **WHEN** `verify --bench` runs for Flash Next, whose layer reads 35.3 MB, so 3 sets already make 3 × L2
+- **THEN** the `moe layer` and `moe layer pdl` rows are timed over 16 expert sets
 
 #### Scenario: Too few experts to rotate
 - **WHEN** `verify --bench` runs for a 4-expert top-1 variant
@@ -1554,3 +1558,15 @@ With the one-pass option, `verify` SHALL run the mixer's length, padding, split 
 #### Scenario: Flash Next at 16K with the option
 - **WHEN** `verify --bench --prefill-tokens 16384 --hc-one-pass` runs for Flash Next on a GB10
 - **THEN** every mixer row passes, and a time is printed for the one-pass kernel, the up kernel, one mixer and 96 mixers
+
+### Requirement: Mixer prefill checks cover lost small squares and exact buffers
+
+`verify` SHALL run the plan's mixer version, as a first, a combining and a final mixer, on states that hold 16 at elements 0, 8, 16 and 24 of every stream and 1/256 elsewhere. It SHALL do so for one token and for one token more than a down block owns, with input and output buffers of exactly those rows, and hold every stage to the limits of the other mixer checks.
+
+#### Scenario: Squares added one by one
+- **WHEN** a kernel adds a thread's 640 squares to one running f32 sum
+- **THEN** its norm factor is off by about 1.9e-5 on the first mixer's state, and its row fails
+
+#### Scenario: Both versions
+- **WHEN** `verify` runs for Flash Next with and without `--hc-one-pass`
+- **THEN** the rows for 1 and 129 tokens pass
