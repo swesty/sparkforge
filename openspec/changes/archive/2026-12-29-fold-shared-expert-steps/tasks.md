@@ -29,7 +29,7 @@ lane is checked first; if it does not, ask before stopping the lane.
   tokens.
 - [x] 3.3 Broken folds fail. Verify: gate and up swapped, one gate off by 2^-7, a neighbouring block's scale, a skipped
   activation write and a skipped gated write each fail a row; results saved in sparkforge-probes.
-- [ ] 3.4 Run the real-weight check with the byte comparison. Verify: `load-weights --check-moe-prefill` passes on spark-5 for
+- [x] 3.4 Run the real-weight check with the byte comparison. Verify: `load-weights --check-moe-prefill` passes on spark-5 for
   layers 0 and 47.
 
 ## 4. Timing
