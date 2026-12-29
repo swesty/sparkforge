@@ -169,7 +169,41 @@ impl DecodeProgram<'_> {
                 }
             }
         }
+        self.check_row_inputs(&arena, bound)?;
         Ok(arena)
+    }
+
+    /// The MTP layer's inputs a caller may supply ([`super::mtp::MtpInputs`]) must hold every row
+    /// the launch reads: `mtp_input_norm`'s token and streams per row of its grid, and
+    /// `qsa_draft_selection`'s anchors, a 16-byte position slot per catch-up row. A buffer sized for
+    /// one row in a wider program would otherwise be read past its end.
+    fn check_row_inputs(&self, arena: &Arena, bound: &BoundDecode<'_>) -> Result<()> {
+        let Some(h) = self.plan.model.hybrid.as_ref() else { return Ok(()) };
+        let stream_bytes = u64::from(h.hc.streams) * u64::from(self.plan.model.hidden) * 2;
+        let catch_up = self.plan.mtp.as_ref().map(|m| u64::from(m.drafts) + 1);
+        for launch in &bound.launches {
+            let needs: Vec<(&str, u64)> = match launch.kernel.entry.as_str() {
+                "mtp_input_norm" => {
+                    let rows = u64::from(launch.grid[1]);
+                    vec![("tokens", rows * 4), ("hidden", rows * stream_bytes)]
+                }
+                "qsa_draft_selection" => vec![("anchors", catch_up.context("qsa_draft_selection without an MTP plan")? * crate::codegen::ROW_POSITION_BYTES)],
+                _ => continue,
+            };
+            for (name, bytes) in needs {
+                let at = launch.kernel.args.iter().position(|&a| a == name)
+                    .with_context(|| format!("{} has no {name} argument", launch.kernel.entry))?;
+                let arg = launch.args[at];
+                let range = arena.range(arg).with_context(|| format!("resolving {} argument {name}", launch.kernel.entry))?;
+                ensure!(
+                    range.end - range.start >= bytes,
+                    "{} reads {bytes} bytes of {name} ({arg:?}), which holds {}",
+                    launch.kernel.entry,
+                    range.end - range.start
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn arena_bytes_for(

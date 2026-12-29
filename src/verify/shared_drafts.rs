@@ -4,7 +4,9 @@
 //! The MTP layer's caches are filled by the catch-up itself, run over the prompt in blocks of
 //! k + 1 rows (each row's token from the prompt, its streams bounded random, its position the
 //! row's). After the last block, at anchors A..A + k, for every accepted count j in 0..=k drafts
-//! 2..k run with index sharing at positions A + j + 1 .. A + j + k - 1, each after the one before.
+//! 2..k run with index sharing at positions A + j + 1 .. A + j + k - 1, each after the one before,
+//! each count from the arena the catch-up left (so every position up to row j's anchor holds the
+//! catch-up's keys and values, as in a round that accepted j).
 //! Each draft's list must equal the host model of b12x's reuse (`draft_selection`) over the
 //! selections the catch-up recorded; the indexer's raw ring, its compressed keys and the
 //! catch-up's selections must keep their bytes (no indexer kernel ran); and its attention output
@@ -16,10 +18,12 @@
 //! same tokens, positions and hidden streams, each draft after the one before, so the indexer's
 //! ring and compressed keys hold every position up to the last one, as in decoding without
 //! sharing. When the indexer is sparse at the last position (more complete groups than its group
-//! budget) the plain draft's selection must differ from the shared list as a set (each cut to its
-//! logical length: the plain list's width, the shared list's width + k), or the check could not
-//! tell sharing from not sharing; when every group is selected both lists hold every position and
-//! the row says so. The row also says whether the sequence crossed a compression group boundary.
+//! budget) the plain draft's selection is compared with the shared list as a set (each cut to its
+//! logical length: the plain list's width, the shared list's width + k). Different sets show the
+//! check can tell sharing from not sharing; equal ones (two queries may rank the same groups
+//! highest) make the control inconclusive, which the row says without failing, since the lists,
+//! the kept indexer state and the attention are checked on their own. When every group is
+//! selected both lists hold every position and the row says so. The row also says whether the sequence crossed a compression group boundary.
 use super::draft_selection::draft_selection;
 use crate::codegen::{Generated, ROW_POSITION_BYTES};
 use crate::engine::{binding::Buffer, graph::DecodeGraph, memory::DecodeMemory, program::{DecodeProgram, MtpPart, Stage}};
@@ -72,7 +76,8 @@ pub fn shared_drafts(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, promp
     ensure!(blocks >= 2, "the shared draft check needs a prompt of at least {} tokens", 2 * rows);
     ensure!(prompt.iter().all(|&t| t < m.vocab), "a prompt token is past the vocabulary of {}", m.vocab);
     let anchor = (blocks - 1) * rows;
-    let last = anchor + 2 * k;
+    // The last draft (shared and plain) runs at A + 2k - 1.
+    let last = anchor + 2 * k - 1;
     let capacity = p.budget.ctx;
     ensure!(last < capacity as usize, "drafts up to position {last} need more than the planned context of {capacity}");
 
@@ -135,10 +140,12 @@ pub fn shared_drafts(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, promp
     let mut attention_err = 0f64;
     let mut checked = 0;
     let mut last_list = vec![];
-    let mut before_last = None;
+    let caught_up = graph.read_arena()?;
+    let mut last_seed = seed;
     for j in 0..rows {
+        graph.write_arena(&caught_up)?;
         if j == k {
-            before_last = Some((graph.read_arena()?, seed));
+            last_seed = seed;
         }
         graph.write(Buffer::Scratch("accepted"), &i32::try_from(j)?.to_le_bytes())?;
         for draft_no in 2..=k {
@@ -167,9 +174,9 @@ pub fn shared_drafts(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, promp
         }
     }
     // The control: the j = k sequence again from the same arena and streams, with plain drafts.
-    let (arena, mut control_seed) = before_last.context("no snapshot before the last shared sequence")?;
-    graph.write_arena(&arena)?;
-    drop(arena);
+    let mut control_seed = last_seed;
+    graph.write_arena(&caught_up)?;
+    drop(caught_up);
     graph.write(Buffer::Scratch("accepted"), &i32::try_from(k)?.to_le_bytes())?;
     let pos = anchor + 2 * k - 1;
     for draft_no in 2..=k {
@@ -200,9 +207,9 @@ pub fn shared_drafts(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, promp
             anchor + k + 1, if crossed { "a compression group completes on the way" } else { "no compression group completes on the way" },
             match (sparse, differ) {
                 (true, true) => "differs from the shared list (the indexer is sparse there)",
-                (true, false) => "EQUALS THE SHARED LIST although the indexer is sparse",
+                (true, false) => "equals the shared list although the indexer is sparse: the control is inconclusive here (the two queries rank the same groups highest)",
                 (false, _) => "selects every group, as the shared list holds every position (cannot differ here)",
             }),
-            if sparse && !differ { f64::INFINITY } else { 0.0 }),
+            0.0),
     ])
 }

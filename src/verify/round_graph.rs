@@ -8,9 +8,11 @@
 //! row 0 token, bounded random target streams, positions B + i). One captured round runs from there
 //! so the compared rounds start from a state every part of the round has written; then two rounds
 //! back to back, captured, against two as plain launches from a snapshot of that state. Random
-//! weights accept no drafts, so one more round each way starts from that state with j forced to
-//! k (k - 1 if the warm-up left k), so the row j select reads a row past the warm-up's; every j in
-//! 0..=k is a valid input, so k = 1 is checked the same way.
+//! weights accept no drafts, so one more round each way starts from the warm-up's end rewritten
+//! as if it had accepted fj = k drafts (k - 1 if it did accept k): the history, the catch-up's
+//! tokens, the header and the committed state (`state_select` at fj) as the accept kernel and the
+//! select leave them, so the row j select reads a row past the warm-up's and draft 2 must run
+//! right after row fj's anchor. Every j in 0..=k is valid, so k = 1 is checked the same way.
 use crate::codegen::{Generated, ROW_POSITION_BYTES};
 use crate::engine::{binding::Buffer, graph::DecodeGraph, memory::DecodeMemory, program::{DecodeProgram, MtpPart, Stage}, round};
 use crate::estimate::Row;
@@ -46,6 +48,7 @@ pub fn round_graph(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     let program = DecodeProgram::from_resolved_plan(p)?;
     let load = program.bind_mtp_load(g)?;
     let round_launches = program.bind_round(g, sample, share)?;
+    let select = program.bind_state_select(g)?;
     let all = program.bind_speculation(g, sample, share)?;
     let memory = DecodeMemory::prepare_round(&program, &all, ck, capacity)?;
     let admission = memory.admit()?;
@@ -110,15 +113,41 @@ pub fn round_graph(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
         unsafe { graph.launch(e, &round_launches) }.with_context(|| format!("plain round {r}"))?;
     }
     let plain = graph.read_arena()?;
-    // Random weights accept no drafts, so j stays 0 above. Once more from the warm-up state with j
-    // forced to another value (k, or k - 1 when the warm-up left k; not a state a real round
-    // leaves, but the same one for both paths), so the row j select copies from a row past 0.
+    // Random weights accept no drafts, so j stays 0 above. Once more from the warm-up as if it had
+    // accepted fj drafts instead (k, or k - 1 when it did accept k), so the row j select copies
+    // from a row past the warm-up's. The state is the one the accept kernel and state_select leave
+    // after accepting fj (only the result ring and acceptance counters keep the warm-up's record):
+    // the drafts and a bonus token (row fj's argmax; sampled, the warm-up's token) after the
+    // warm-up's position P0 in the history and the catch-up's tokens, the header at P0 + fj + 1
+    // with that token pending, and verify row fj's state committed.
     let fj = if j0 == k as i32 { k as i32 - 1 } else { k as i32 };
+    let stride = ROW_POSITION_BYTES as usize / 4;
     graph.write_arena(&start)?;
+    let row_positions = read(&mut graph, Buffer::Wide(Stage::Embed, "positions", rows))?;
+    let p0 = row_positions[0];
+    ensure!((0..rows as usize).all(|i| row_positions[i * stride] == p0 + i as i32), "the warm-up's verify rows are not at consecutive positions: {row_positions:?}");
+    let anchor = row_positions[fj as usize * stride];
+    let warm_drafts = read(&mut graph, Buffer::Wide(Stage::Embed, "drafts", rows))?;
+    let bonus = if sample { read(&mut graph, Buffer::Header("token"))?[0] } else { read(&mut graph, Buffer::Wide(Stage::Head, "argmax", rows))?[fj as usize] };
+    ensure!((0..m.vocab as i32).contains(&bonus), "the bonus token {bonus} is past the vocabulary");
+    let emitted: Vec<i32> = warm_drafts[..fj as usize].iter().copied().chain([bonus]).collect();
+    let le = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let mut history = read(&mut graph, Buffer::Scratch("token_history"))?;
+    let from = usize::try_from(p0 + 1)?;
+    ensure!(from + emitted.len() <= history.len(), "the token history ends before position {}", from + emitted.len());
+    history[from..from + emitted.len()].copy_from_slice(&emitted);
+    graph.write(Buffer::Scratch("token_history"), &le(&history))?;
+    graph.write(Buffer::Output(Stage::Mtp { part: MtpPart::Input, rows }, "tokens"), &le(&emitted))?;
+    graph.write_header("position", &(p0 + fj + 1).to_le_bytes())?;
+    graph.write_header("token", &bonus.to_le_bytes())?;
+    graph.write_header("remaining", &(1_000_000 - fj - 1).to_le_bytes())?;
     graph.write(Buffer::Scratch("accepted"), &fj.to_le_bytes())?;
+    unsafe { graph.launch(e, &select) }.with_context(|| format!("committing verify row {fj}'s state"))?;
     let forced = graph.read_arena()?;
     unsafe { graph.replay_also(ri) }.with_context(|| format!("captured round from j = {fj}"))?;
     let forced_captured = graph.read_arena()?;
+    // Draft 2 runs right after row fj's anchor, as after a real round that accepted fj.
+    let draft2 = if k > 1 { Some(read(&mut graph, Buffer::Wide(Stage::Embed, "draft_positions", rows))?[0]) } else { None };
     graph.write_arena(&forced)?;
     unsafe { graph.launch(e, &round_launches) }.with_context(|| format!("plain round from j = {fj}"))?;
     let forced_plain = graph.read_arena()?;
@@ -143,6 +172,9 @@ pub fn round_graph(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     }
     if forced_differ != 0 {
         sane.push(format!("from j = {fj}: captured vs plain, {forced_differ} arena bytes differ"));
+    }
+    if draft2.is_some_and(|d| d != anchor + 1) {
+        sane.push(format!("from j = {fj}: draft 2 ran at {draft2:?}, not after row {fj}'s anchor {anchor}"));
     }
     if forced_moved == 0 {
         sane.push(format!("forcing j = {fj} changed nothing, so the check cannot see row j"));
