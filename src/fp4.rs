@@ -31,16 +31,21 @@ pub fn e4m3_encode(x: f32) -> u8 {
     if x == 0.0 {
         return if x.is_sign_negative() { 0x80 } else { 0 };
     }
+    // The 127 values in code order, which is increasing; quantizing a whole matrix encodes tens of
+    // millions of scales, so the nearest is found by bisection.
+    static VALUES: std::sync::LazyLock<[f64; 0x7f]> = std::sync::LazyLock::new(|| std::array::from_fn(|c| e4m3(c as u8)));
     let (x, sign) = ((x as f64).abs(), if x < 0.0 { 0x80 } else { 0 });
-    let mut best = (f64::INFINITY, 0u8);
-    for code in 0u8..0x7f {
-        let d = (e4m3(code) - x).abs();
-        // Equally near codes are adjacent, so exactly one of them is even.
-        if d < best.0 || (d == best.0 && code & 1 == 0) {
-            best = (d, code);
+    let above = VALUES.partition_point(|&v| v < x);
+    let code = match above {
+        0 => 0,
+        0x7f => 0x7e,
+        _ => {
+            // Midpoints are exact in f64. Equally near codes are adjacent, so exactly one is even.
+            let mid = (VALUES[above - 1] + VALUES[above]) / 2.0;
+            if x < mid || (x == mid && above & 1 == 1) { above - 1 } else { above }
         }
-    }
-    best.1 | sign
+    };
+    code as u8 | sign
 }
 
 /// What the kernel computes from an S0E5M3 byte: the FP16 number with bits `byte << 7`.
@@ -282,9 +287,14 @@ pub fn quantize_block(x: &[f32], g: f32) -> (u8, [u8; 8]) {
     assert_eq!(x.len(), 16, "an NVFP4 block holds 16 values");
     let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
     let e = e4m3_encode(amax * g * INV6);
+    (e, codes_at(x, g, e))
+}
+
+/// The 8 code bytes of a 16-value block at E4M3 scale byte `e`; zero codes at scale 0.
+fn codes_at(x: &[f32], g: f32, e: u8) -> [u8; 8] {
     let mut codes = [0u8; 8];
     if e == 0 {
-        return (0, codes);
+        return codes;
     }
     // One f32 division (correctly rounded, as `__frcp_rn`): every E4M3 value is exact in f32, and an
     // f64 reciprocal rounded to f32 could round twice.
@@ -292,7 +302,66 @@ pub fn quantize_block(x: &[f32], g: f32) -> (u8, [u8; 8]) {
     for (i, c) in codes.iter_mut().enumerate() {
         *c = e2m1_encode(x[2 * i] * factor) | (e2m1_encode(x[2 * i + 1] * factor) << 4);
     }
-    (e, codes)
+    codes
+}
+
+/// E4M3 steps [`quantize_weight_block`] tries above and below the scale of the block's largest value.
+const SCALE_STEPS: std::ops::RangeInclusive<i32> = -6..=1;
+
+/// A block of weights as [`quantize_block`], but at the scale with the least squared error among the
+/// largest value's own and its E4M3 neighbours in `SCALE_STEPS`; the largest value's wins a tie. A
+/// smaller scale clips the block's largest weight to place the other 15 more finely.
+pub fn quantize_weight_block(x: &[f32; 16], g: f32) -> (u8, [u8; 8]) {
+    let first = e4m3_encode(x.iter().fold(0f32, |m, v| m.max(v.abs())) * g * INV6);
+    if first == 0 {
+        return (0, [0; 8]);
+    }
+    let v = x.map(|v| v.abs() * g);
+    let error = |e: u8| {
+        let s = e4m3(e) as f32;
+        // Each value's distance to the nearest magnitude, over whole arrays so that it vectorizes.
+        let mut near = v;
+        for m in [0.5f32, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0] {
+            for (n, &v) in near.iter_mut().zip(&v) {
+                *n = n.min((v - m * s).abs());
+            }
+        }
+        near.iter().map(|d| d * d).sum::<f32>()
+    };
+    let (mut best, mut least) = (first, error(first));
+    // 1 is the smallest nonzero scale and 0x7e the largest finite one.
+    for e in SCALE_STEPS.map(|d| i32::from(first) + d).filter(|&e| e != i32::from(first) && (1..=0x7e).contains(&e)) {
+        let err = error(e as u8);
+        if err < least {
+            (best, least) = (e as u8, err);
+        }
+    }
+    (best, codes_at(x, g, best))
+}
+
+/// The global scale g a weight matrix with largest magnitude `amax` is quantized at: 6 x 448 / amax,
+/// so a scale taken from the largest value is at most 448, the largest E4M3 value (vLLM's online NVFP4 quantizer,
+/// `layers/quantization/online/nvfp4.py`). The GEMV's global scale is 1 / g. Any g serves an
+/// all-zero matrix; it takes 1.
+pub fn weight_global_scale(amax: f32) -> f32 {
+    if amax == 0.0 { 1.0 } else { 6.0 * 448.0 / amax }
+}
+
+/// Quantizes rows of BF16 weights (`u16` bits, `k` wide) at global scale `g` into the checkpoint's
+/// NVFP4 format: `k / 2` code bytes a row, lower K in the low nibble, and `k / 16` E4M3 scales a row.
+/// Each block takes the scale [`quantize_weight_block`] finds.
+pub fn quantize_weight_rows(w: &[u16], k: usize, g: f32, codes: &mut [u8], scales: &mut [u8]) {
+    assert!(k.is_multiple_of(16) && w.len().is_multiple_of(k), "{} values are not rows of {k}, or {k} is not whole blocks", w.len());
+    assert!(codes.len() == w.len() / 2 && scales.len() == w.len() / 16, "{} code and {} scale bytes for {} values", codes.len(), scales.len(), w.len());
+    let mut x = [0f32; 16];
+    for ((blk, c), s) in w.chunks_exact(16).zip(codes.chunks_exact_mut(8)).zip(scales.iter_mut()) {
+        for (v, &b) in x.iter_mut().zip(blk) {
+            *v = f32::from_bits(u32::from(b) << 16);
+        }
+        let (e, block) = quantize_weight_block(&x, g);
+        c.copy_from_slice(&block);
+        *s = e;
+    }
 }
 
 /// Byte order of each stored 8-byte block: stored byte i is natural byte `K_ORDER[i]`. It puts K

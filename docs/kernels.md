@@ -211,6 +211,11 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   the grouped Gemma RMSNorm of each 2560-wide stream and the merged 324-row down GEMV, split by stream with a
   deterministic last-CTA merge. Up: scaled SiLU (`x/4`), the up GEMV, sigmoid and the gated mean over the 4 streams, with
   the gate logits kept in registers.
+- `gemv_lm_head_draft` and, with `--verify-rows`, `gemv_lm_head_draft_m<M>` (only with `--draft-head`) — the dense NVFP4
+  GEMV over a 4-bit copy of a BF16 `lm_head`, for a drafter. The loader makes the copy (`load_plan::quantize_nvfp4`): vLLM's
+  global scale, and per 16 weights the E4M3 scale with the least squared error among the 8 around the block's largest value.
+  The decode program never binds it. On spark-5 it takes 1.485 ms at one row (241 GB/s) and 1.44 to 1.70 ms at 2 to 8
+  (sparkforge-probes `runs/2026-12-29-SHA-781-draft-head-bench`), against 3.8 ms for the 12-bit head.
 - `hc_down_pre_m<M>`, then `gemv_hc_down_inject_m<M>` or `gemv_hc_down_final_m<M>` (M = 2..8, only with `--verify-rows`) —
   the HyperConnection down for the M tokens of a speculative verify pass, as two kernels. The first combines and
   normalizes each token's 4 streams once, one CTA per token and stream. The second runs one CTA per output row, which
