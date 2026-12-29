@@ -146,6 +146,9 @@ fn chunked(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &[u32],
     let hash = PleHash::new(m, ck, table)?;
     let mut reader = PleReader::with_threads(PleReader::MAX_DEPTH, PleReader::CHUNK_THREADS)?;
     let mut ids = vec![];
+    // How often the chunk callback saw each position: every one exactly once, or rows neither
+    // path wrote would compare equal (both buffers start zeroed).
+    let mut visits = vec![0u32; long.len()];
     {
         let mut runner = ChunkRunner::new(e, g, &program, &step, &memory, graph.device(), chunk)?;
         drop(admission);
@@ -156,6 +159,9 @@ fn chunked(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &[u32],
                 hash.chunk_rows(&long, range, &mut ids)?;
                 reader.gather(table, ck, &ids, packed)
             }, |runner, c| {
+                for v in &mut visits[c.clone()] {
+                    *v += 1;
+                }
                 let (start, count) = (u32::try_from(c.start)?, u32::try_from(c.len())?);
                 runner.final_streams(start, count, &fast_out)?;
                 runner.final_streams_by_row(start, count, &slow_out)
@@ -168,10 +174,15 @@ fn chunked(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &[u32],
     // third set, so the check needs no more memory than the comparison or the run alone.
     drop((fast, slow));
     let stride = a.len() / long.len();
-    let equal = (0..long.len()).filter(|&i| a[i * stride..(i + 1) * stride] == b[i * stride..(i + 1) * stride]).count();
+    let at = |x: &[u8], i: usize| x[i * stride..(i + 1) * stride].to_vec();
+    let equal = (0..long.len()).filter(|&i| at(&a, i) == at(&b, i)).count();
+    // Streams are never all zero, so a zero row is one its path did not write.
+    let written = (0..long.len()).filter(|&i| at(&a, i).iter().any(|&x| x != 0) && at(&b, i).iter().any(|&x| x != 0)).count();
+    let once = visits.iter().filter(|&&v| v == 1).count();
     let last = long.len() - 2 * per_chunk;
-    row(format!("k {k}, final streams of a {}-token prompt in chunks of {per_chunk}: hc_down_pre_m8 (the last chunk of {last} by row) equal to decode's final mixer at {equal} of {} positions",
-        long.len(), long.len()), equal == long.len() && a.iter().any(|&x| x != 0));
+    row(format!("k {k}, final streams of a {}-token prompt in chunks of {per_chunk}: hc_down_pre_m8 (the last chunk of {last} by row) equal to decode's final mixer at {equal} of {n} positions; \
+        both written at {written}, each chunked over exactly once at {once}", long.len(), n = long.len()),
+        equal == long.len() && written == long.len() && once == long.len());
 
     // Greedy after the chunked prompt, against plain decode from a copy of the same arena.
     let mut c = speculate::Chunked { engine: e, generated: g, step: &step, admission: None };
