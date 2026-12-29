@@ -1101,12 +1101,12 @@ mod device {
     const MOE_ROWS: usize = 64;
 
     /// The most that 128 values in a row of a layer's state may differ from decode's with the same rounding, as [`apart`]
-    /// gives it: 0.015 was measured on the checkpoint. Another token's values differ by about 1.
+    /// gives it: 0.031 was measured on the checkpoint. Another token's values differ by about 1.
     const MAX_CHECKPOINT_STATE: f64 = 0.05;
 
     /// Each layer of the real checkpoint against decode's kernels on the rows that a chunk's layer read, a few minutes with
     /// the default lengths. GDN and QSA are replayed in a prompt's last chunk only, so of a full chunk only at a length of
-    /// 16,384, which takes about half an hour. Whole prompts cannot show a wrong layer there: rounding grows through 48
+    /// 16,384, which takes about a quarter of an hour. Whole prompts cannot show a wrong layer there: rounding grows through 48
     /// layers, and cutting a prompt in two moves its logits by up to 0.3 of their rms.
     #[test]
     fn the_checkpoint_s_layers_match_decode_s_on_the_same_rows() {

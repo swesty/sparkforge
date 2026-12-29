@@ -352,25 +352,29 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   codes or pick another expert at a near tie: with random experts in all four layers, the logits differ by 0.14 to 0.20 of what the
   experts add, against 0.32 for W4A16, and with experts in one later layer by 0.12 to 0.15. `ChunkRunner::run_watched` hands a check each stage's buffers while they hold its values.
 
-  **On the checkpoint** (spark-5, 2026-12-29, `3a4e7de`, whose Flash Next kernels are byte for byte those of `f029732`; sparkforge-probes
-  `SHA-1361-flash-next-prefill`, `checkpoint/layers-main.log`): distances of a chunk's layers from decode's kernels with rounded inputs, on
-  the rows that the chunk read, as parts of the output's rms.
+  **On the checkpoint** (spark-5, 2026-12-29, `68e7b0e`; 100 and 1,024 tokens at `3a4e7de`, whose Flash Next kernels are the same byte for
+  byte; sparkforge-probes `SHA-1361-flash-next-prefill`, `checkpoint/layers-full.log` and `layers-main.log`): distances of a chunk's layers
+  from decode's kernels with rounded inputs, on the rows that the chunk read, as parts of the output's rms. In brackets, how many times
+  farther decode as it runs is, at the closest layer.
 
-  | layers | first chunk, 100 and 1,024 tokens | the token after a 16,384-token chunk | decode as it runs is farther by at least |
-  |---|---|---|---|
-  | 36 GDN | 0.004 to 0.010 | 0.001 to 0.011 | 5.1 times, 3.3 for the one token |
-  | 12 QSA | 0.003 to 0.009 | 0.000 to 0.011 | 14.0 times, 9.8 |
-  | 48 MoE | 0.009 to 0.028 (also at 16,384) | 0.006 to 0.045 | 2.5 times, 2.4, both from the W4A4 reference |
+  | layers | prompt of 1 token | 100 and 1,024 | one chunk of 16,384 | the token after it |
+  |---|---|---|---|---|
+  | 36 GDN | 0.001 to 0.012 (2.9) | 0.004 to 0.010 (5.1) | 0.004 to 0.008 (5.5) | 0.001 to 0.013 (3.2) |
+  | 12 QSA | 0.000 (458) | 0.003 to 0.009 (14.0) | 0.003 to 0.009 (17.6) | 0.000 to 0.010 (5.8) |
+  | 48 MoE, from the W4A4 reference | 0.011 to 0.029 (2.5) | 0.010 to 0.028 (2.5) | 0.009 to 0.027 (2.5) | 0.010 to 0.027 (2.3) |
 
-  The state of GDN and QSA agrees within 0.0003 of its rms, and within 0.017 over the worst 128 values in a row. For the MoE layers the test
-  measures from the reference, so decode as it runs is at least 1.4 times as far from the chunk as the chunk is from the reference
-  (triangle inequality; not measured directly). GDN and QSA inside a full 16,384-token chunk are not replayed, only the token after it.
+  The state of GDN and QSA agrees within 0.0005 of its rms, and within 0.031 over the worst 128 values in a row. GDN and QSA are replayed on
+  every row, MoE on up to 256 rows of a chunk. For one-token chunks the MoE rows are 64 such chunks', because one row says little: on
+  the small model one of them was only 1.9 times closer to the reference than W4A16 was, by chance, and 64 of that layer 5.1 times. For
+  the MoE layers the test measures from the reference, so decode as it runs is at least 1.2 times as far from the chunk as the chunk is
+  from the reference (triangle inequality; not measured directly).
   Whole prompts of up to 16,385 tokens (2026-12-28, `f0842da`, `comparison.log`) leave the same position and token history as token by token and pick the same next token as the W4A4
   reference at all six lengths, but their logits differ from it by 0.02 to 0.24 of their rms. That comparison cannot tell W4A4 from W4A16:
   only cutting a prompt in two moves the logits by 0.17 to 0.31. The HyperConnection mixers were not compared this way.
   `the_checkpoint_s_layers_match_decode_s_on_the_same_rows` repeats the check, if `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and
   `SPARKFORGE_FLASH_NEXT_PROMPT` are set (it fails if only one is); it needs the whole GPU memory. It also takes a prompt of 16,385
-  tokens and replays GDN and QSA in the one-token chunk after the first 16,384, from the state that those left. Where decode leaves
+  tokens and replays GDN and QSA in the one-token chunk after the first 16,384, from the state that those left; with
+  `SPARKFORGE_FLASH_NEXT_LENGTHS=1,16384,16385` it replays the full chunk too (17 minutes). Where decode leaves
   values of earlier tokens alone, the chunk must too, to the bit: rounding alone moves some rows of whole prompts' QSA keys by as much as
   their rms, so comparing whole prompts' state would not show a wrong row.
   `the_checkpoint_s_prompts_match_token_by_token_references` makes the same checks of its longest prompt, and fails if a prompt's

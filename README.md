@@ -47,9 +47,9 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   over 48 layers (their routed experts 853 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
   token), the HyperConnection mixers 0.80–0.85 s, QSA attention 187 ms, Gated DeltaNet 126–129 ms, the embedding and PLE
   stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s, except the shared expert's down projection at 112.
-- **Checked on the checkpoint** (SHA-1361, `3a4e7de`, the same kernels as `f029732`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk
-  matches decode's kernels with the same rounding, also in the chunk after the first 16,384 tokens. A prompt's output can differ from run to run at temperature 0, most
-  likely because the routed experts' rows are added in the order they finish in (not confirmed).
+- **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
+  kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
+  chunk. A prompt's output can differ from run to run at temperature 0, most likely because the routed experts' rows are added in the order they finish in (not confirmed).
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
   (SHA-916), GEMVs for 2 to 8 rows at once (SHA-979), the prompt kernels above and prompt chunks in `generate`. **In
   progress:** MTP speculative decoding (SHA-775).
