@@ -1,0 +1,137 @@
+# Spec Delta
+
+## Purpose
+
+Decodes several tokens per target pass on the batch-1 engine by drafting with the checkpoint's own MTP layer,
+verifying the drafts in one pass, and keeping the target model's output exactly (greedy) or in distribution (sampled).
+
+## ADDED Requirements
+
+### Requirement: Speculation is opt-in and drafts with the checkpoint's MTP layer
+
+`generate --mtp <k>` SHALL turn on speculative decoding with k drafts per round, for k from 1 to 4. It SHALL refuse a
+model whose config has no MTP layer and any k outside 1..4, naming the reason. Without `--mtp`, decode SHALL run the
+plain one-token step unchanged.
+
+#### Scenario: Flash Next with four drafts
+- **WHEN** `generate configs/qwen3.8-flash-next-nvfp4.json --mtp 4` runs on a prompt
+- **THEN** each round drafts four tokens with the checkpoint's MTP layer and verifies them in one five-row target pass
+
+#### Scenario: A model with no MTP layer
+- **WHEN** `generate --mtp 4` runs a dense checkpoint whose config sets no MTP layers
+- **THEN** it refuses before loading weights and says the model has no MTP layer
+
+#### Scenario: Too many drafts
+- **WHEN** `generate --mtp 5` runs Flash Next
+- **THEN** it refuses and names the supported range 1..4
+
+### Requirement: Speculation needs the resident PLE table
+
+A model with n-gram PLE SHALL speculate only with its PLE table resident, so the verify rows' PLE rows are found on
+the device. When the table would be read from disk, `generate --mtp` SHALL decode without speculation and print that
+speculation is off because the PLE table is on disk.
+
+#### Scenario: PLE table on disk
+- **WHEN** `generate --mtp 4` runs Flash Next with the PLE table in disk mode
+- **THEN** it prints that speculation is off because the PLE table is on disk, and decodes with the plain step
+
+### Requirement: The MTP layer pairs each position with the next token
+
+MTP position t SHALL take the embedding of token t + 1 and the target's final pre-mixer residual streams at t, and
+predict token t + 2. After prefill, the MTP layer SHALL have processed every prompt position, so the first draft
+follows from the last prompt position and the first sampled token.
+
+#### Scenario: First draft after prefill
+- **WHEN** a 100-token prompt is prefilled and token y is sampled at position 100
+- **THEN** the MTP cache holds positions 0..99, and the first draft is the MTP prediction at position 99 from y and the target's streams at 99
+
+### Requirement: Each verify row computes what plain decode would
+
+Row i of a verify pass SHALL compute the target model at position P + i from the token at that position, seeing
+exactly positions below P + i + 1. Its logits SHALL be bitwise equal to the plain step's logits at that position
+from the same state.
+
+#### Scenario: Verify row against plain decode
+- **WHEN** a five-row verify pass runs from position P, and five plain steps run from the same state on the same five tokens
+- **THEN** each row's logits equal the matching plain step's logits bit for bit
+
+### Requirement: Greedy acceptance keeps the target's tokens exactly
+
+At temperature 0 a round SHALL accept the longest prefix of drafts equal to the target's argmax at the row before each
+draft, then emit the target's argmax at the first mismatch, or after the last draft when all match. Ties SHALL go to
+the lowest token id, as in plain decode. Equality with plain decode is required for a prompt ingest that gives the same
+bits on every run (`--token-by-token`); chunked ingest adds MoE outputs with atomics and is not held to it.
+
+#### Scenario: Output with and without MTP
+- **WHEN** `generate --token-by-token` runs the fleet A/B prompts at temperature 0 for 384 tokens, once with `--mtp 4` and once without
+- **THEN** the two runs emit identical token ids for every prompt
+
+#### Scenario: Second draft rejected
+- **WHEN** draft 1 equals the target's argmax at row 0 and draft 2 does not equal its argmax at row 1
+- **THEN** the round emits draft 1 and the target's argmax at row 1, two tokens
+
+### Requirement: Sampled acceptance keeps the target distribution
+
+At temperature T above 0 drafts SHALL be greedy, and draft d at row i SHALL be accepted with probability p_i(d), where
+p_i is the target's softmax at temperature T. At the first rejection the token SHALL be drawn from p_i with d removed
+and renormalized; when every draft is accepted, a bonus token SHALL be drawn from the last row.
+
+#### Scenario: Distribution of the first emitted token
+- **WHEN** the accept step runs a million rounds on fixed target and draft logits with different random offsets
+- **THEN** the frequencies of the first emitted token match the target's p_0 by a chi-squared test at the 0.001 level
+
+#### Scenario: Reproducible with a seed
+- **WHEN** `generate --mtp 4 --token-by-token --temperature 0.7 --seed 7` runs twice on the same prompt
+- **THEN** the two runs emit identical token ids
+
+### Requirement: Rejected rows leave no trace in the model state
+
+After a round accepts j drafts, the recurrent state (GDN state and conv history, PLE conv history) SHALL be the state
+after verify row j, and KV and indexer entries past the committed length SHALL not be read by any later row before
+they are rewritten.
+
+#### Scenario: State after a partial accept
+- **WHEN** a round accepts 1 of 4 drafts and the next round continues
+- **THEN** every GDN state, conv history and PLE conv history equals bitwise the one plain decode reaches after the same committed tokens
+
+### Requirement: A round runs from one captured graph
+
+A speculative round (MTP catch-up, the remaining drafts, the verify pass and acceptance) SHALL replay one captured CUDA
+graph with no host work between rounds. The round SHALL stop at a stop token or the token budget, emitting nothing
+after it.
+
+#### Scenario: Budget ends inside a round
+- **WHEN** a run with a budget of 10 tokens has emitted 8 and the next round would accept 4 drafts
+- **THEN** it emits 2 tokens and finishes with exactly 10
+
+#### Scenario: Stop token inside a round
+- **WHEN** a round accepts drafts whose second token is a stop token
+- **THEN** the run emits tokens up to and including the stop token and finishes
+
+### Requirement: Index sharing across drafts follows the checkpoint, on by default
+
+The MTP layer's drafts after the first in a round SHALL reuse the first draft's indexer selection, plus their own new
+positions, unless sharing is turned off. `--mtp-index-share on|off` SHALL decide when given; otherwise the checkpoint's
+`index_share_for_mtp_iteration` SHALL decide when set; otherwise sharing SHALL be on, the default vLLM's config for the
+model gives. A checkpoint that does not set the key SHALL plan and write plan.json as before.
+
+#### Scenario: Flash Next by default
+- **WHEN** `generate --mtp 4` runs Flash Next, whose config does not set `index_share_for_mtp_iteration`
+- **THEN** drafts 2 to 4 reuse draft 1's selected positions and run no indexer
+
+#### Scenario: Turned off by flag
+- **WHEN** `generate --mtp 4 --mtp-index-share off` runs Flash Next
+- **THEN** every draft runs its own indexer selection
+
+#### Scenario: A checkpoint that turns it off
+- **WHEN** the checkpoint's config sets `index_share_for_mtp_iteration` to false and `generate --mtp 4` runs without the flag
+- **THEN** every draft runs its own indexer selection, and `--mtp-index-share on` turns sharing back on
+
+### Requirement: A speculative run reports throughput and acceptance
+
+A speculative run SHALL print tokens per second, the number of rounds, the mean tokens emitted per round, and for each
+draft position the fraction of rounds that accepted it. `--json` SHALL carry the same fields.
+
+#### Scenario: Fleet A/B prompts
+- **WHEN** `generate --mtp 4 --json` runs one of the fleet A/B prompts for 256 tokens
+- **THEN** the output records tok/s, rounds, mean emitted per round, and four per-position acceptance rates

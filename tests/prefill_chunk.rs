@@ -99,7 +99,7 @@ fn checkpoint(name: &str, experts: &[u32]) -> (PathBuf, ModelSpec, Checkpoint) {
 }
 
 fn plan_of(spec: &ModelSpec, storage: Bf16Storage) -> Plan {
-    plan::build_stored(spec, &GB10, &PlanOpts { prefill_tokens: CHUNK, ctx: CAPACITY, verify_rows: vec![] }, storage).unwrap()
+    plan::build_stored(spec, &GB10, &PlanOpts { prefill_tokens: CHUNK, ctx: CAPACITY, verify_rows: vec![], mtp: None }, storage).unwrap()
 }
 
 /// Made-up addresses, far apart: the decode arena, the chunk's values and the packed PLE rows, then
@@ -208,8 +208,8 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
                 Stage::Qsa { layer } => {
                     let ([before, after], w, caches, q) = x.qsa(stage).unwrap();
                     let qsa = plan.qsa_prefill.as_ref().unwrap();
-                    check_qsa(qsa, &w, &caches, &q, CHUNK, CHUNK).unwrap();
-                    assert!(check_qsa(qsa, &w, &caches, &q, CHUNK + 1, CHUNK).is_err(), "the caches hold {CAPACITY} positions");
+                    check_qsa(qsa, sparkforge::codegen::qsa_prefill_ring(&plan), &w, &caches, &q, CHUNK, CHUNK).unwrap();
+                    assert!(check_qsa(qsa, sparkforge::codegen::qsa_prefill_ring(&plan), &w, &caches, &q, CHUNK + 1, CHUNK).is_err(), "the caches hold {CAPACITY} positions");
                     let module = format!("layers.{layer}.self_attn");
                     assert_eq!([w.q_norm, w.k_norm, w.index_q_norm, w.index_k_norm],
                         ["q_norm", "k_norm", "indexer.q_layernorm", "indexer.k_layernorm"].map(|n| named(&format!("{module}.{n}.weight"))));
@@ -619,7 +619,7 @@ mod device {
     /// What a run of the checkpoint `ck` in `dir` needs, for chunks and a capacity of `sizes` tokens.
     fn with_checkpoint<T>(dir: &std::path::Path, spec: &ModelSpec, ck: &Checkpoint, storage: Bf16Storage, sizes: [u32; 2], test: impl FnOnce(&Setup<'_>) -> T) -> T {
         let [longest, capacity] = sizes;
-        let plan = plan::build_stored(spec, &GB10, &PlanOpts { prefill_tokens: longest, ctx: capacity, verify_rows: vec![] }, storage).unwrap();
+        let plan = plan::build_stored(spec, &GB10, &PlanOpts { prefill_tokens: longest, ctx: capacity, verify_rows: vec![], mtp: None }, storage).unwrap();
         let generated = codegen::generate(&plan);
         let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
         let bound = program.bind(&generated).unwrap();

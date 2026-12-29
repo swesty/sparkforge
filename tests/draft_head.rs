@@ -18,7 +18,7 @@ fn flash_next() -> ModelSpec {
 }
 
 fn planned(s: &ModelSpec, rows: &[u32]) -> Plan {
-    plan::build_stored(s, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: rows.to_vec() }, Bf16Storage::Auto).unwrap()
+    plan::build_stored(s, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: rows.to_vec(), mtp: None }, Bf16Storage::Auto).unwrap()
 }
 
 #[test]
@@ -58,7 +58,7 @@ fn the_copy_counts_as_memory_and_not_as_decode_bytes() {
     assert_eq!((b.budget.decode_bytes_per_token_gb, b.budget.decode_tok_s_ceiling), (a.budget.decode_bytes_per_token_gb, a.budget.decode_tok_s_ceiling));
     // The free memory it takes is worth that many positions of KV cache, give or take a rounding.
     assert_eq!(b.budget.fits, a.budget.fits);
-    let kv = |ctx| plan::build(&s, &GB10, &PlanOpts { prefill_tokens: 2048, ctx, verify_rows: vec![] }).budget.kv_gib_at_ctx * gib;
+    let kv = |ctx| plan::build(&s, &GB10, &PlanOpts { prefill_tokens: 2048, ctx, verify_rows: vec![], mtp: None }).budget.kv_gib_at_ctx * gib;
     let per_position = (kv(8192) - kv(4096)) / 4096.0;
     let lost = (a.budget.max_ctx_that_fits - b.budget.max_ctx_that_fits) as f64;
     assert!((lost - COPY_BYTES / per_position).abs() <= 1.5, "{lost} positions at {per_position} B each");

@@ -5,7 +5,10 @@ Author: swesty
 
 # Playbook: decode sampler (greedy argmax and Gumbel-max temperature)
 
-Last checked: 2026-12-02 (sparkforge `bcc88bb`, Linear SHA-774, SHA-962 and SHA-775; published work looked up the same
+MTP rows added 2026-12-29 from SHA-775's runs (sparkforge `410a89b` and `510ed78`; no new search of published work).
+Last checked: 2026-12-27 (sparkforge `8f9d730`, the SHA-775 planning check; no sampler kernel changed since `bcc88bb`;
+published work looked up for 2026-12-02 to 2026-12-27, with older Flash Next MTP reports on GB10 not recorded before).
+Before that 2026-12-02 (sparkforge `bcc88bb`, Linear SHA-774, SHA-962 and SHA-775; published work looked up the same
 day). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md).
 
@@ -94,6 +97,10 @@ GB10 was found in that lookup.
 | Per-row best value, its lowest id and the row's log-sum-exp in one kernel (`fn_row_best`, one 1,024-thread CTA per row, two passes over the row); a split form over 32 one-warp CTAs per row with an atomic last-arrival fold that keeps the same bits (`fn_row_best_max`, `fn_row_best_sum`); a per-row top-K by two 8-bit histogram passes over a BF16 order key, then a column-ordered scatter (`fn_row_topk`) | TensorFold `202e7e26a` (github.com/ashhart/TensorFold, Apache-2.0), `zig/kernels/cuda/flashnext_mtp.cu`; split added in commit `b75d16653`, 2026-11-21 | No timing published. The commit says one 1,024-thread CTA per row "fills one SM" on a one-row draft step, which is why the split exists | The MTP shape: max, id and log-sum-exp for M = 5 verify rows in one launch; and the same single-CTA limit as our `argmax_advance` |
 | Block verification: verify the draft block jointly rather than token by token; accepts more drafts at temperature > 0 and leaves greedy output unchanged | Sun et al., via the basetenlabs/deepseek-ultrafast study (Elastic License 2.0, ideas only), SHA-775 comment, 2026-11-20 | – | An option for MTP at temperature > 0 |
 | Sampler tests against an f64 host reference that replays the same Philox numbers, plus chi-square distribution tests | same SHA-775 comment | – | sparkforge does the first; it has no distribution test, so a flaw shared by kernel and reference (SHA-962) passes |
+| Draft `lm_head` over a 16,000-token shortlist of the 248,320 vocabulary, Flash Next MTP on one GB10 | [Kris Bailey, "Shortlist MTP Mostly Worked Around a Bad Kernel Choice"](https://huggingface.co/blog/krisbailey/shortlist-mtp-mostly-worked-around-a-bad-kernel-ch), 2026-09-05, read 2026-12-27; no code or license | One GB10, temperature 0, 256 tokens, engine not named: full vocabulary 26.6 (MTP2) and 25.2 (MTP3) tok/s, shortlist 27.6 and 27.7, after a low-M GEMM fix for SM121 that alone gave about 6.9%. The author's verdict: most of the shortlist's earlier gain came from the slow full-vocabulary kernel, not the shortlist | A draft-head cut (SHA-781) is worth what the full-vocabulary draft `lm_head` costs against the rest of the round. Ours is the 12-bit M = 1 GEMV at 3.8–4.2 ms (gemv-m1.md), already near its byte floor, 15–20% of a modelled round here (see gemv-m2-5.md, "Which k?") |
+| Adaptive MTP with 4 draft slots and a 47,149-token draft vocabulary, Flash Next on two Sparks | [ai-muninn, DGX Spark part 49](https://ai-muninn.com/en/blog/qwen38-flash-next-two-sparks-checkpoint), 2026-09-28, read 2026-12-27; no license stated | TP = 2 with expert parallel, not one GB10: 51.9 → 72.0 tok/s median; accepted tokens per step 3.154 on code, 1.226 on English and 0.114 on Chinese with the list (0.978 after adding 5,606 ids); "one MTP step takes 51 ms" | A truncated draft vocabulary fails on text outside the list; a shortlist needs a per-language check before it counts |
+| Built-in MTP k = 2 on one Spark, vLLM with a PLE mmap patch | [classmethod, "DGX Spark single node: Flash Next vs GLM 3-bit vs 27B"](https://dev.classmethod.jp/en/articles/dgx-spark-single-node-flash-next-vs-glm-3bit-vs-27b/), 2026-09-06, read 2026-12-27 | One GB10, RadixArk NVFP4, C = 1, greedy, 256 tokens: 28.01 tok/s with MTP k = 2 against 17.51 without; no acceptance reported | Another engine on one GB10 chose k = 2; its plain decode is far below ours (31.6), so only the ratio carries over |
+| Throughput-aware verification length: the GPU picks how many drafts to verify from draft-side acceptance estimates and the measured target latency; block-parallel GDN verify kernels that store no state per token and rebuild every GDN layer's accepted state in one launch | [HybridSpec, arXiv 2611.04055](https://arxiv.org/abs/2611.04055) (Wang, Zhang, Liu, Li), 2026-11-02, CC BY 4.0, read 2026-12-27 (abstract only); no code link | GPU not stated in the abstract: 1.75–1.88× over autoregressive decoding at one request, greedy; GDN kernels 1.54–4.04× over default at lengths 4–16 | Choosing k from measured verify cost and acceptance, which is the question gemv-m2-5.md "Which k?" asks; the GDN half is the log-and-fold family in [gdn-recurrence.md](gdn-recurrence.md) |
 
 ## Open questions
 
@@ -120,7 +127,7 @@ GB10 was found in that lookup.
 
 ## How MTP changes the sampler
 
-MTP speculative decoding (SHA-775, status Later) drafts k = 4 tokens with the MTP layer and verifies them in one
+MTP speculative decoding (SHA-775, in progress since 2026-12-27) drafts k = 4 tokens with the MTP layer and verifies them in one
 M = 5 pass. Per speculative step the sampler then runs:
 
 - **once per draft, at M = 1**, on the main `lm_head`'s logits, since the MTP layer has none (SHA-775). Four drafts
@@ -143,10 +150,47 @@ M = 5 pass. Per speculative step the sampler then runs:
   a single row filled only one SM (published, above).
 - **Acceptance sets the payoff.** gb10-kernel-lab measured 82% acceptance on live traffic (92%, 86%, 79%, 72% by draft
   position, about 4.3 tokens per step) and 47–58% on the A/B prompt (measured in vLLM: lab:REPORT.md §5).
+- **Acceptance length by k on the fleet suite.** vLLM's MTP k = 4 on spark-5 accepted 0.778, 0.567, 0.398 and 0.287 of
+  drafts at positions 0–3 (accepted over drafted, so each already includes the earlier positions' rejections), for an
+  acceptance length (tokens per verify step) of 3.03 and 51.60 tok/s; k = 3 gave 2.74–2.76 and 50.99–51.08 tok/s
+  (measured in vLLM: probes:SHA-884-dflash2-acceptance/README.md, runs 1 and 3, 2026-12-18). Summing the positions gives
+  1.78, 2.35, 2.74 and 3.03 for k = 1..4 (unverified: it assumes a shorter chain accepts its first positions at the same
+  rates; the k = 3 sum matches the k = 3 measurement).
+- **sparkforge's own acceptance at k = 4, same 8 prompts, 384 tokens, temperature 0.** 0.761, 0.562, 0.409 and 0.281
+  by draft position, 3.004 tokens emitted per round over 1,020 rounds, with token-by-token prompt ingest (measured:
+  probes:runs/2026-12-29-SHA-775-tbt-mtp4-p0 to -p7, sparkforge `510ed78`, spark-5). With the default chunked ingest:
+  0.793, 0.584, 0.401, 0.290 and 3.061 per round (measured: probes:runs/2026-12-28-SHA-775-mtp4-p0 to -p7, `410a89b`).
+  Both are within 0.02 per position of vLLM's numbers above, so the drafts' kernels and formats cost no measurable
+  acceptance on this suite.
+- **Greedy parity holds, given an ingest that repeats.** With `--token-by-token`, plain decode, `--mtp 4` and
+  `--mtp 4 --mtp-index-share off` emit identical ids on all 8 prompts (measured: the tbt runs above, plus
+  `tbt-plain-p*` and `tbt-mtp4-noshare-p*`), and `--temperature 0.7 --seed 7` twice gives identical ids
+  (`tbt-t07-seed7-a`/`-b`). Chunked ingest does not repeat bit for bit: its MoE down adds expert outputs with bf16x2
+  atomics (code: `Combine::Atomic`, `src/engine/chunk.rs`), so at a near-tie the first token flips between runs with
+  or without MTP (measured: plain prompt 4 gave 36, 760, 36, 760 over four runs, `p4-first-plain-1..4`; `--mtp 4`
+  gave 760, 760, 36, 760). A parity check must therefore use token-by-token ingest.
+- **The sampler's share of a round.** In the round trace, `argmax_rows` (5 launches a round) and `accept_greedy` took
+  0.31 and 0.04 ms of a 73.3 ms round, 0.5% together (measured share, PDL overlap removed: probes:SHA-775-mtp/
+  round-shares.txt from runs/2026-12-28-SHA-775-round-nsys; that run says `cpu_shared: yes` from nsys itself, so the
+  shares are for planning). The sampler is not where an MTP round's time goes; the four draft `lm_head` reads are, 22%
+  of the round (SHA-781).
 
 Decision experiment for the MTP sampler (SHA-775): a 5-row kernel returning max, lowest id and log-sum-exp per row,
 timed in `verify --bench` against `argmax_advance` at M = 1 in the same session; done when it costs no more than one
 `argmax_advance` and its greedy ids match `argmax_advance` on each row bitwise.
+
+**Built and timed (SHA-775, 2026-12-29)**, cold-L2 medians in isolation (measured: probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows)):
+
+| kernel | what it does | µs |
+|---|---|---|
+| `argmax_rows` | best value and lowest id of each of 5 rows, ties, NaN and infinities as `argmax_advance` | 20.6 |
+| `sample_rows_partials` | Gumbel-max partials of 5 rows at temperature, with each row's softmax sum for acceptance | 332.6 |
+| `accept_greedy` | longest matching prefix plus the target's token, writes the round's tokens and count | 4.1 |
+| `accept_sampled` | rejection sampling per position, then the residual or bonus draw | 17.7 |
+
+`argmax_rows` costs what one `argmax_advance` row did (20.6 µs, above), so the decision experiment's bar is met.
+The sampled path is about 0.35 ms a round, under 0.5% of a 73 ms round; at temperature 0 the sampler is 0.5% of
+the round in the graph (above).
 
 ## Measuring the sampler on GB10
 

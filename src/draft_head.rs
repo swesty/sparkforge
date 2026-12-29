@@ -61,7 +61,7 @@ pub fn relative_error(a: &[f64], b: &[f64]) -> f64 {
 /// Loads the copy of `ck`'s `lm_head` and checks it. Fails when a byte or a score is wrong.
 #[cfg(feature = "cuda")]
 pub fn check(spec: &ModelSpec, ck: &Checkpoint, cuda_include: &str, seed: u64) -> Result<Report> {
-    let p = plan::build(spec, &crate::target::GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] }).with_draft_head(&[])?;
+    let p = plan::build(spec, &crate::target::GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None }).with_draft_head(&[])?;
     let g = crate::codegen::draft_head_module(&p).context("the plan has a draft head")?;
     let gemv = p.draft_head().context("the plan has a draft head")?;
     let fp4 = gemv.fp4.as_ref().context("the draft head is an NVFP4 GEMV")?;

@@ -7,7 +7,7 @@ use sparkforge::{codegen, target::GB10};
 
 mod common;
 
-const OPTS: PlanOpts = PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] };
+const OPTS: PlanOpts = PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None };
 
 fn flash_next() -> ModelSpec {
     ModelSpec::from_json(&common::raw().to_string(), None).unwrap()
@@ -50,12 +50,15 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 /// kernel join both, by SHA-1407, which changes the source of `qsa_prefill_attention`, and by
 /// `run-shared-expert-mxfp8` (SHA-1349), which puts the MXFP8 GEMMs in the MoE-layer prefill plan and
 /// takes that layer's BF16 shared-expert kernels out of the source, and by `fold-shared-expert-steps`
-/// (SHA-1429), which adds the folded shared-expert kernels and takes its BF16 rows out of the plan's scratch.
+/// (SHA-1429), which adds the folded shared-expert kernels and takes its BF16 rows out of the plan's scratch, and by `add-mtp-speculative-decoding`
+/// (SHA-775), whose QSA indexer ring takes a slot count of its own (`RING`, R in plain decode) and sums a group by position,
+/// and whose QSA prefill reads and writes that ring at decode's slots (`RING` again): the source only, the same sums in the
+/// same order, the index RoPE's rounding written out so that prefill's `rotate` matches decode's bits, the HyperConnection up's `down` and `normed` without `__restrict__`, and the plan unchanged.
 #[test]
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "10d7f09cc7537f1c", "176396f38e5ecb34"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "ed3f477d77d93d10", "176396f38e5ecb34"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
