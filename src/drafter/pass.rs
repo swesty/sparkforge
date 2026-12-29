@@ -74,21 +74,18 @@ pub struct Memory {
     pub buffers: BTreeMap<&'static str, Span>,
     /// The target's embedding, BF16 `[vocab][H]`, read in place.
     pub embedding: Span,
-    /// The target's `lm_head` in the form it is stored: the arguments of its GEMV before `x` and `y`.
+    /// The target's head in the form the plan names (`DrafterPlan::head`): the arguments of its GEMV
+    /// before `x` and `y`, then those after them (the split sums of an NVFP4 GEMV).
     pub head: Vec<Span>,
+    pub head_scratch: Vec<Span>,
 }
 
 /// A drafter's kernels bound to its memory.
 pub struct Pass<'a> {
     plan: &'a DrafterPlan,
-    /// Block, shared memory and argument count of each entry; the target's `lm_head` ones included.
+    /// Block, shared memory and argument count of each entry; the target's head included.
     entries: BTreeMap<&'a str, (u32, u32, usize, [u32; 3])>,
     memory: Memory,
-}
-
-/// The target's `lm_head` GEMV over `drafts` rows.
-pub fn head_entry(drafts: u32) -> String {
-    if drafts == 1 { "gemv_lm_head".into() } else { format!("gemv_lm_head_m{drafts}") }
 }
 
 fn check(what: &str, s: Span, bytes: u64) -> Result<()> {
@@ -109,7 +106,7 @@ impl Step {
 }
 
 impl<'a> Pass<'a> {
-    /// Binds `plan`'s kernels (`g`) and the `lm_head` GEMVs of the target's module (`target`) to
+    /// Binds `plan`'s kernels (`g`) and the head's GEMVs of the target's module (`target`) to
     /// `memory`. Fails, naming the buffer, unless each is there, large enough and aligned.
     pub fn new(plan: &'a DrafterPlan, g: &'a Generated, target: &'a Generated, memory: Memory) -> Result<Self> {
         for p in layout(&plan.spec) {
@@ -126,7 +123,8 @@ impl<'a> Pass<'a> {
                 ensure!(a.ptr + a.bytes <= b.ptr || b.ptr + b.bytes <= a.ptr, "the drafter's {name} and {other} overlap in device memory");
             }
         }
-        let heads = target.kernels.iter().filter(|k| k.entry == "gemv_lm_head" || k.entry.starts_with("gemv_lm_head_m"));
+        let names: Vec<String> = (1..=MAX_DRAFTS).map(|d| plan.head_entry(d)).collect();
+        let heads = target.kernels.iter().filter(|k| names.contains(&k.entry));
         let entries = g.kernels.iter().chain(heads).filter(|k| k.status == "generated").map(|k| (k.entry.as_str(), (k.block, k.dyn_smem, k.args.len(), k.grid))).collect();
         Ok(Pass { plan, entries, memory })
     }
@@ -228,9 +226,9 @@ impl<'a> Pass<'a> {
         }
         // Row 0 is the anchor; the masks after it draft.
         let hidden = offset(b("normed"), s.hidden as u64 * 2);
-        let head = self.memory.head.iter().map(|h| Arg::Ptr(h.ptr)).chain([hidden, b("logits")]).collect();
+        let head = self.memory.head.iter().map(|h| Arg::Ptr(h.ptr)).chain([hidden, b("logits")]).chain(self.memory.head_scratch.iter().map(|h| Arg::Ptr(h.ptr))).collect();
         v.extend([
-            self.launch(Step::Head, &head_entry(drafts), None, head)?,
+            self.launch(Step::Head, &self.plan.head_entry(drafts), None, head)?,
             self.launch(Step::TopK, "dflash_topk", Some([self.plan.topk_slices(), drafts, 1]), vec![b("logits"), b("topk_parts")])?,
             self.launch(Step::TopKMerge, "dflash_topk_merge", Some([drafts, 1, 1]), vec![b("topk_parts"), b("candidate_ids"), b("candidate_logits")])?,
             self.gemv(Step::SelectorHidden, "selector_hidden", drafts, self.weight("selector_hidden"), hidden, "selector_hidden")?,

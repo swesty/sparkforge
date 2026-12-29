@@ -157,6 +157,39 @@ fn a_draft_pass_reads_the_planned_bytes() {
     let plain = DrafterPlan::new(&spec(), &target(TARGET, Bf16Storage::Checkpoint)).unwrap();
     assert_eq!(plain.head_bytes, 2560.0 * 248_320.0 * 2.0);
     assert_eq!(plain.weight_bytes() - plain.head_bytes, p.weight_bytes() - p.head_bytes);
+    // Beside a target with a 4-bit copy of its head, it reads the copy: 4 bits a weight and 8 per 16.
+    let copy = DrafterPlan::new(&spec(), &target(TARGET, Bf16Storage::Auto).with_draft_head(&(2..=7).collect::<Vec<_>>()).unwrap()).unwrap();
+    assert_eq!((copy.head, copy.head_bytes), ("lm_head_draft", 2560.0 * 248_320.0 * 0.5625));
+    assert!((copy.weight_bytes() / 1e6 - 1362.0).abs() < 2.0, "{} MB", copy.weight_bytes() / 1e6);
+    let e = DrafterPlan::new(&spec(), &target(TARGET, Bf16Storage::Auto).with_draft_head(&[2, 3]).unwrap()).unwrap_err().to_string();
+    assert!(e.contains("4-row"), "{e}");
+}
+
+/// With a 4-bit head the pass launches the copy's kernels with all their arguments, and only the head changes.
+#[test]
+fn a_pass_scores_drafts_with_the_4_bit_head_when_the_target_has_one() {
+    let t = target(TARGET, Bf16Storage::Auto).with_draft_head(&(2..=7).collect::<Vec<_>>()).unwrap();
+    let p = DrafterPlan::new(&spec(), &t).unwrap();
+    let (g, tg) = (dgen::generate(&p, &GB10), sparkforge::codegen::generate(&t));
+    let mut m = memory(&p, 4);
+    m.head_scratch = m.head[..2].to_vec();
+    let pass = Pass::new(&p, &g, &tg, m).unwrap();
+    for drafts in 1..=7 {
+        let v = pass.draft(BlockShape::new(drafts, None).unwrap(), 5000).unwrap();
+        let head: Vec<&Launch> = v.iter().filter(|l| l.step == Step::Head).collect();
+        let suffix = if drafts == 1 { String::new() } else { format!("_m{drafts}") };
+        assert_eq!(head.len(), 1);
+        assert_eq!(head[0].entry, format!("gemv_lm_head_draft{suffix}"));
+        assert_eq!(head[0].args.len(), 8);
+        assert_eq!(head[0].args[4..6], [Arg::Ptr(pass.memory().buffers["normed"].ptr + 2560 * 2), Arg::Ptr(pass.memory().buffers["logits"].ptr)]);
+        assert!(tg.pdl.contains(&head[0].entry), "{} does not wait for the kernel before it", head[0].entry);
+    }
+    // ptxas may move a constant load above the wait, and the kernel before writes the activations.
+    let bodies: Vec<&str> = tg.files[0].1.split("extern \"C\"").filter(|b| b.contains("\ngemv_lm_head_draft")).collect();
+    assert_eq!(bodies.len(), 7);
+    for body in bodies { assert!(body.contains("const bf16* x,") && !body.contains("__ldg(xr"), "{}", &body[..200]); }
+    let (_, plain, _) = generated();
+    assert_eq!(g.files, plain.files, "the drafter's own kernels do not depend on the head");
 }
 
 #[test]
@@ -541,7 +574,7 @@ fn the_reference_agrees_with_the_recorded_blocks() {
 }
 
 use sparkforge::drafter::codegen as dgen;
-use sparkforge::drafter::pass::{head_entry, Arg, Half, Launch, Memory, Pass, Step};
+use sparkforge::drafter::pass::{Arg, Half, Launch, Memory, Pass, Step};
 use sparkforge::input_prefill::Span;
 
 /// The Flash Next target planned for `lm_head` at every draft count, its kernels, and the drafter's.
@@ -561,6 +594,7 @@ fn memory(p: &DrafterPlan, head_args: usize) -> Memory {
         buffers: p.buffers.iter().map(|b| (b.name, span(b.bytes))).collect(),
         embedding: span(p.spec.vocab as u64 * p.spec.hidden as u64 * 2),
         head: (0..head_args).map(|_| span(1 << 20)).collect(),
+        head_scratch: vec![],
     }
 }
 
@@ -587,13 +621,13 @@ fn every_drafter_kernel_is_generated_whole_and_waits_for_the_one_before() {
 #[test]
 fn a_pass_launches_only_generated_kernels_with_their_arguments() {
     let (p, g, t) = generated();
-    let head = t.kernels.iter().find(|k| k.entry == head_entry(4)).unwrap();
+    let head = t.kernels.iter().find(|k| k.entry == p.head_entry(4)).unwrap();
     let pass = Pass::new(&p, &g, &t, memory(&p, head.args.len() - 2)).unwrap();
     for rows in 2..=8 {
         for drafts in 1..rows {
             let v = pass.draft(BlockShape::new(drafts, Some(rows)).unwrap(), 5000).unwrap();
             assert_eq!(v.len(), 2 + 14 * 5 + 5);
-            assert_eq!(v.iter().filter(|l| l.step == Step::Head).map(|l| l.entry.clone()).collect::<Vec<_>>(), [head_entry(drafts)]);
+            assert_eq!(v.iter().filter(|l| l.step == Step::Head).map(|l| l.entry.clone()).collect::<Vec<_>>(), [p.head_entry(drafts)]);
         }
         assert_eq!(pass.context(rows, 5000).unwrap().len(), 5);
     }
@@ -616,7 +650,7 @@ fn a_pass_launches_only_generated_kernels_with_their_arguments() {
 #[test]
 fn unusable_drafter_calls_are_refused_before_any_launch() {
     let (p, g, t) = generated();
-    let args = t.kernels.iter().find(|k| k.entry == head_entry(4)).unwrap().args.len() - 2;
+    let args = t.kernels.iter().find(|k| k.entry == p.head_entry(4)).unwrap().args.len() - 2;
     let build = |m: Memory| Pass::new(&p, &g, &t, m).map(|_| ()).unwrap_err().to_string();
     let with = |f: &dyn Fn(&mut Memory)| { let mut m = memory(&p, args); f(&mut m); build(m) };
     assert!(with(&|m| m.buffers.get_mut("k_cache").unwrap().bytes -= 2).contains("k_cache holds"));

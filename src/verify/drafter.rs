@@ -9,10 +9,11 @@ use crate::drafter::plan::DrafterPlan;
 use crate::drafter::recorded::{compare, swapped, Compared, Recording, Run};
 use crate::drafter::reference::{self as dref, Weights};
 use crate::drafter::weights::{layout, DrafterCheckpoint};
+use crate::fp4::{quantize_weight_rows, weight_global_scale, Operands};
 use crate::drafter::{codegen as dgen, BlockShape, DrafterSpec, MAX_BLOCK_ROWS, MAX_DRAFTS};
 use crate::estimate::{max_err, max_err_scaled, Row, Rows};
 use crate::input_prefill::Span;
-use crate::plan::{Plan, Staging};
+use crate::plan::{Fp4Gemv, Plan, Staging, DRAFT_HEAD};
 use crate::reference::{bf2f, f2bf, silu_mul, Rng};
 use crate::runtime::Engine;
 use crate::weights::{self, Checkpoint};
@@ -87,7 +88,7 @@ struct Bench<'a> {
     target: &'a Engine,
     pass: Pass<'a>,
     weights: Weights,
-    head: Vec<u16>,
+    head: Head,
     anchor: u32,
     /// Embeddings of the anchor and mask tokens.
     embedded: [Vec<u16>; 2],
@@ -96,6 +97,40 @@ struct Bench<'a> {
     _held: Vec<CudaSlice<u8>>,
     /// The worst error of each kernel in each case, in the order they first ran.
     worst: Vec<(String, String, Vec<String>, f64)>,
+}
+
+/// The host's copy of the head the drafts are scored with.
+enum Head {
+    Bf16(Vec<u16>),
+    /// The 4-bit copy a loader would make of the BF16 head, and its plan.
+    Nvfp4(Operands, Fp4Gemv),
+}
+
+impl Head {
+    /// `head` in the form `plan` reads.
+    fn new(plan: &DrafterPlan, p: &Plan, head: Vec<u16>) -> Result<Self> {
+        if plan.head != DRAFT_HEAD { return Ok(Head::Bf16(head)); }
+        let (n, k) = (plan.spec.vocab as usize, plan.spec.hidden as usize);
+        let f = p.draft_head().and_then(|g| g.fp4.clone()).context("the target has no 4-bit draft head")?;
+        ensure!(f.splits == 1, "the drafter's checks take a 4-bit head of one split, not {}", f.splits);
+        let g = weight_global_scale(head.iter().fold(0f32, |m, &v| m.max(bf2f(v).abs())));
+        let (mut codes, mut scales) = (vec![0u8; n * k / 2], vec![0u8; n * k / 16]);
+        let per = n.div_ceil(16);
+        std::thread::scope(|sc| {
+            for ((w, c), s) in head.chunks(per * k).zip(codes.chunks_mut(per * k / 2)).zip(scales.chunks_mut(per * k / 16)) {
+                sc.spawn(move || quantize_weight_rows(w, k, g, c, s));
+            }
+        });
+        Ok(Head::Nvfp4(Operands { n, k, experts: 1, codes, scales, gscale: vec![1.0 / g] }, f))
+    }
+
+    /// The f64 scores of the rows of `x`.
+    fn project(&self, vocab: usize, h: usize, x: &[u16]) -> Result<Vec<f64>> {
+        match self {
+            Head::Bf16(w) => Ok(dref::project(w, vocab, x)),
+            Head::Nvfp4(o, f) => Ok(x.chunks(h).map(|r| o.reference(f, &[], &r.iter().map(|&v| f64::from(bf2f(v))).collect::<Vec<_>>())).collect::<Result<Vec<_>>>()?.concat()),
+        }
+    }
 }
 
 fn span(s: &CudaStream, b: &CudaSlice<u8>) -> Span { Span { ptr: b.device_ptr(s).0, bytes: b.len() as u64 } }
@@ -135,14 +170,14 @@ impl<'a> Bench<'a> {
             let at = token as usize * h * 2;
             s.memcpy_htod(&bytes(row), &mut table.slice_mut(at..at + h * 2))?;
         }
-        let mut b = Self::new(plan, g, engine, packed_head(p), tg, target, weights, head, table)?;
+        let mut b = Self::new(plan, g, engine, p, tg, target, weights, head, table)?;
         b.embedded = embedded;
         b.set_anchor(anchor)?;
         Ok(b)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new(plan: &'a DrafterPlan, g: &'a Generated, engine: &'a Engine, packed: bool, tg: &'a Generated, target: &'a Engine,
+    fn new(plan: &'a DrafterPlan, g: &'a Generated, engine: &'a Engine, p: &Plan, tg: &'a Generated, target: &'a Engine,
            weights: Weights, head: Vec<u16>, table: CudaSlice<u8>) -> Result<Self> {
         let s = engine.stream().clone();
         let (h, vocab) = (plan.spec.hidden as usize, plan.spec.vocab as usize);
@@ -152,18 +187,27 @@ impl<'a> Bench<'a> {
         for (name, v) in &weights.0 {
             spans.insert(name.clone(), keep(s.memcpy_stod(&bytes(v))?));
         }
-        let head_spans = if packed {
-            let b = crate::bf12::pack("lm_head", &head, vocab, h)?;
-            let words = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-            vec![keep(s.memcpy_stod(&b.rows)?), keep(s.memcpy_stod(&words(&b.table))?), keep(s.memcpy_stod(&words(&b.escapes))?)]
-        } else {
-            vec![keep(s.memcpy_stod(&bytes(&head))?)]
+        let head = Head::new(plan, p, head)?;
+        let mut head_scratch = vec![];
+        let head_spans = match &head {
+            Head::Nvfp4(o, _) => {
+                let (w, sf) = o.packed()?;
+                // One split and one matrix: the kernel reads none of the ids, the split sums and the counter.
+                for _ in 0..2 { head_scratch.push(keep(s.alloc_zeros::<u8>(16)?)); }
+                vec![keep(s.memcpy_stod(&w)?), keep(s.memcpy_stod(&sf)?), keep(s.memcpy_stod(&o.gscale[0].to_le_bytes())?), keep(s.alloc_zeros::<u8>(16)?)]
+            }
+            Head::Bf16(head) if packed_head(p) => {
+                let b = crate::bf12::pack("lm_head", head, vocab, h)?;
+                let words = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+                vec![keep(s.memcpy_stod(&b.rows)?), keep(s.memcpy_stod(&words(&b.table))?), keep(s.memcpy_stod(&words(&b.escapes))?)]
+            }
+            Head::Bf16(head) => vec![keep(s.memcpy_stod(&bytes(head))?)],
         };
         let mut buffers = BTreeMap::new();
         for b in &plan.buffers {
             buffers.insert(b.name, s.alloc_zeros::<u8>(b.bytes as usize)?);
         }
-        let memory = Memory { weights: spans, buffers: buffers.iter().map(|(n, b)| (*n, span(&s, b))).collect(), embedding: keep(table), head: head_spans };
+        let memory = Memory { weights: spans, buffers: buffers.iter().map(|(n, b)| (*n, span(&s, b))).collect(), embedding: keep(table), head: head_spans, head_scratch };
         let pass = Pass::new(plan, g, tg, memory)?;
         Ok(Self { plan, s, engine, target, pass, weights, head, anchor: 0, embedded: [vec![], vec![]], buffers, _held: held, worst: vec![] })
     }
@@ -307,7 +351,7 @@ impl<'a> Bench<'a> {
                 };
                 vec![normed(&residual, norm), Out::bits("residual", 0, &residual)]
             }
-            Step::Head => gemv(&self.head, u(s.vocab), &self.bf16("normed", (1 + d) * h)?[h..], "logits"),
+            Step::Head => vec![Out::near("logits", 0, self.head.project(u(s.vocab), h, &self.bf16("normed", (1 + d) * h)?[h..])?, u(s.vocab))],
             Step::TopK => vec![],
             Step::TopKMerge => {
                 let logits = self.bf16("logits", d * u(s.vocab))?;
@@ -613,7 +657,7 @@ pub fn recorded(plan: &DrafterPlan, g: &Generated, p: &Plan, tg: &Generated, ck:
     unsafe { engine.ctx().disable_event_tracking() };
     let read = |t| -> Result<Vec<u8>> { let mut v = vec![]; big.read_into(t, &mut v)?; Ok(v) };
     let table = engine.stream().memcpy_stod(&read(table)?)?;
-    let mut b = Bench::new(plan, g, &engine, packed_head(p), tg, &target, Weights::read(ck)?, halves(&read(head)?), table)?;
+    let mut b = Bench::new(plan, g, &engine, p, tg, &target, Weights::read(ck)?, halves(&read(head)?), table)?;
     rec.runs.iter().enumerate().map(|(i, &run)| {
         for c in ["k_cache", "v_cache"] { b.poison(c)?; }
         b.set("taps", &rec.taps(s, i)?)?;

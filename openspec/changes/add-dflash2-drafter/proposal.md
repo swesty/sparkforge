@@ -28,7 +28,8 @@ because sparkforge's verify pass grows from 45 to 67 ms between 5 and 8 rows.
 
 ### Modified Capabilities
 - `gpu-verification`: checks and timings of the drafter's kernels, and of the whole drafter against reference outputs.
-- `weight-loading`: opening, checking and admitting a drafter checkpoint beside its target.
+- `weight-loading`: opening, checking and admitting a drafter checkpoint beside its target, and which head it scores with.
+- `kernel-codegen`: the 4-bit draft head's kernels wait for the kernel before them.
 
 ## Non-goals
 

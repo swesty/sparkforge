@@ -2,7 +2,7 @@
 //! attention's launch and every buffer, each checked against the target GPU's limits.
 use super::{BlockShape, DrafterSpec, MAX_BLOCK_ROWS, MAX_DRAFTS};
 use crate::config::WeightFormat;
-use crate::plan::{ctas_per_sm, plan_gemms, plan_gemv, plan_gemv_width, GemmTile, GemvPlan, Linear, Plan, Staging};
+use crate::plan::{ctas_per_sm, plan_gemms, plan_gemv, plan_gemv_width, GemmTile, GemvPlan, Linear, Plan, Staging, DRAFT_HEAD};
 use crate::target::Target;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
@@ -70,7 +70,10 @@ pub struct DrafterPlan {
     pub context_gemms: Vec<GemmTile>,
     pub attn: DrafterAttnPlan,
     pub buffers: Vec<Buffer>,
-    /// Bytes the target's `lm_head` reads in one launch, in the form the target stores it.
+    /// The target's linear that scores the drafts: its 4-bit copy of `lm_head` if it has one
+    /// ([`Plan::with_draft_head`]), else `lm_head` in the form the target stores it.
+    pub head: &'static str,
+    /// Bytes one launch of `head` reads.
     pub head_bytes: f64,
 }
 
@@ -179,13 +182,26 @@ impl DrafterPlan {
         let ring = spec.window + 2 * MAX_BLOCK_ROWS;
         let attn = plan_attn(spec, t)?;
         let buffers = buffers(spec, ring, &attn);
-        let head_bytes = target.ops.iter().find(|o| o.name == "lm_head").map(|o| o.bytes_per_token).context("the target's plan has no lm_head")?;
+        let (head, head_bytes) = match target.draft_head() {
+            Some(g) => {
+                for rows in 2..=MAX_DRAFTS {
+                    ensure!(target.gemv_widths.iter().any(|w| w.linear == DRAFT_HEAD && w.rows == rows), "the target's 4-bit draft head has no {rows}-row kernel");
+                }
+                (DRAFT_HEAD, g.n as f64 * g.k as f64 * WeightFormat::Nvfp4WeightOnly.bytes_per_elem())
+            }
+            None => ("lm_head", target.ops.iter().find(|o| o.name == "lm_head").map(|o| o.bytes_per_token).context("the target's plan has no lm_head")?),
+        };
         let streams = target.model.hybrid.as_ref().context("the target has no residual streams")?.hc.streams;
         ensure!(spec.vocab.is_multiple_of(TOPK_THREADS * TOPK_PER_THREAD) || spec.vocab % (TOPK_THREADS * TOPK_PER_THREAD) >= spec.top_k,
             "the last slice of the drafter's {}-token vocabulary holds fewer than its {} candidates", spec.vocab, spec.top_k);
         ensure!(spec.hidden.is_multiple_of(256) && spec.hidden <= 8192, "the drafter's row kernels run a thread per 8 channels in whole warps, and hidden_size is {}", spec.hidden);
         ensure!(spec.heads.is_multiple_of(8) && spec.kv_heads.is_multiple_of(8), "the drafter's append kernels take 8 heads a block, not {} query and {} KV heads", spec.heads, spec.kv_heads);
-        Ok(DrafterPlan { spec: spec.clone(), streams, max_pos: spec.max_pos.min(target.model.max_pos), ring, gemvs, context_gemms, attn, buffers, head_bytes })
+        Ok(DrafterPlan { spec: spec.clone(), streams, max_pos: spec.max_pos.min(target.model.max_pos), ring, gemvs, context_gemms, attn, buffers, head, head_bytes })
+    }
+
+    /// The target's kernel that scores `drafts` rows.
+    pub fn head_entry(&self, drafts: u32) -> String {
+        if drafts == 1 { format!("gemv_{}", self.head) } else { format!("gemv_{}_m{drafts}", self.head) }
     }
 
     pub fn topk_slices(&self) -> u32 { topk_slices(&self.spec) }
@@ -195,7 +211,7 @@ impl DrafterPlan {
         self.gemvs.iter().find(|g| g.linear == linear && g.rows == rows)
     }
 
-    /// Weight bytes one draft pass reads, the target's `lm_head` included. They do not depend on the
+    /// Weight bytes one draft pass reads, the target's head included. They do not depend on the
     /// row count: every row of a launch shares one read of its matrix.
     pub fn weight_bytes(&self) -> f64 {
         linears(&self.spec).iter().map(|l| l.bytes_one() * l.per_token as f64).sum::<f64>() + self.head_bytes

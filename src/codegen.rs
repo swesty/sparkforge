@@ -3949,12 +3949,12 @@ __device__ __forceinline__ int seg_col(int @ROW@) { return @SEG@; }
 // and of each row the 8 K values its xor-1 partner does not hold (`repack::lane_elem`).
 extern "C" __global__ void __launch_bounds__(256)
 @ENTRY@(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
-        const int* __restrict__ experts, const bf16* __restrict__ x, bf16* __restrict__ y,
+        const int* __restrict__ experts, const bf16* @XQ@x, bf16* __restrict__ y,
         float* __restrict__ partial, unsigned* __restrict__ count) {
   using namespace @NS@;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int nt = blockIdx.x * 8 + warp, split = blockIdx.y, slot = blockIdx.z;
-  if (nt >= N_TILES) return;  // no shared memory or block-wide sync, so a warp without a tile may leave
+@WAIT@  if (nt >= N_TILES) return;  // no shared memory or block-wide sync, so a warp without a tile may leave
   const int e = GROUPED ? __ldg(experts + slot) : 0;
   const uint4* w = W + (size_t)e * W_EXPERT + (size_t)nt * 32 + lane;
   // Scales: lane L loads bytes 4(L%16) .. +3 of each tile's 64 (one 4-byte load), and lane L's row
@@ -3987,8 +3987,8 @@ extern "C" __global__ void __launch_bounds__(256)
       const int kt = kt0 + i0 + u;
       if ((KT_PER_SPLIT % U == 0 || i0 + u < KT_PER_SPLIT) && (!TAIL || kt < K_TILES)) {
         wv[u] = __ldcs(w + (size_t)kt * N_TILES * 32);
-        xa[u][0] = __ldg(xr + kt * 4);
-        xa[u][1] = __ldg(xr + kt * 4 + 2);
+        xa[u][0] = @XLOAD@(xr + kt * 4);
+        xa[u][1] = @XLOAD@(xr + kt * 4 + 2);
         sc[u] = __ldg(sf + (size_t)kt * (N / 4));
       } else {  // past this split's tiles: zero codes, activations and scales add exactly 0
         wv[u] = make_uint4(0u, 0u, 0u, 0u);
@@ -4054,13 +4054,13 @@ const GEMV_FP4_ROWS_KERNEL: &str = r#"// NVFP4 x BF16 decode GEMV at width M (de
 // Partials are per row (partial[m][SPLITS][N]); one counter per tile covers every row.
 extern "C" __global__ void __launch_bounds__(256)
 @ENTRY@(const uint4* __restrict__ W, const unsigned char* __restrict__ SF, const float* __restrict__ gscale,
-        const int* __restrict__ experts, const bf16* __restrict__ x, bf16* __restrict__ y,
+        const int* __restrict__ experts, const bf16* @XQ@x, bf16* __restrict__ y,
         float* __restrict__ partial, unsigned* __restrict__ count) {
   using namespace @NS@;
   static_assert(!GROUPED && X_STRIDE == 0, "width variants are dense");
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int nt = blockIdx.x * 8 + warp, split = blockIdx.y;
-  if (nt >= N_TILES) return;
+@WAIT@  if (nt >= N_TILES) return;
   const uint4* w = W + (size_t)nt * 32 + lane;
   const unsigned* sf = reinterpret_cast<const unsigned*>(SF + nt * 64) + (lane & 15);
   const int sbase = (lane >> 4) * 8 + ((lane & 15) >> 1);
@@ -4097,8 +4097,8 @@ extern "C" __global__ void __launch_bounds__(256)
       const int kt = kt0 + i0 + u;
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        const uint2 x0 = in[u] ? __ldg(xr + (size_t)m * (K / 4) + kt * 4) : make_uint2(0u, 0u);
-        const uint2 x1 = in[u] ? __ldg(xr + (size_t)m * (K / 4) + kt * 4 + 2) : make_uint2(0u, 0u);
+        const uint2 x0 = in[u] ? @XLOAD@(xr + (size_t)m * (K / 4) + kt * 4) : make_uint2(0u, 0u);
+        const uint2 x1 = in[u] ? @XLOAD@(xr + (size_t)m * (K / 4) + kt * 4 + 2) : make_uint2(0u, 0u);
         fp4_tile_fma(wv[u], x0, x1, sc[u], sbase, gp, acc[m]);
       }
     }
@@ -4159,7 +4159,8 @@ fn fp4_width_source(entry: &str, g: &crate::plan::GemvPlan, f: &crate::plan::Fp4
     assert_eq!(GEMV_FP4.matches(consts).count(), 1, "GEMV_FP4 declares its splits once");
     let ns = one[..split].replacen(&format!("SPLITS = {}, KT_PER_SPLIT = {};", f.splits, f.kt_per_split),
         &format!("SPLITS = {}, KT_PER_SPLIT = {}, M = {};", f.splits, f.kt_per_split, g.rows), 1);
-    ns + &fill(GEMV_FP4_ROWS_KERNEL, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.into()), ("UNROLL", fp4_unroll(g, f).to_string())])
+    let [wait, xq, xload] = fp4_wait(g);
+    ns + &fill(GEMV_FP4_ROWS_KERNEL, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.into()), ("UNROLL", fp4_unroll(g, f).to_string()), wait, xq, xload])
 }
 
 /// Argument names of every NVFP4 GEMV, dense or grouped (a dense one ignores `experts`; with one
@@ -4177,6 +4178,14 @@ fn fp4_unroll(g: &crate::plan::GemvPlan, f: &crate::plan::Fp4Gemv) -> u32 {
     if g.linear == crate::plan::DRAFT_HEAD && g.rows <= 4 { 1 } else { FP4_UNROLL.min(f.kt_per_split) }
 }
 
+/// The draft head waits for the kernel before it, so a draft pass can launch the two overlapped. Its activations are
+/// then neither `__restrict__` nor read with `__ldg`: ptxas may move a load it is told is constant above `pdl_entry()`.
+/// Every other NVFP4 GEMV keeps its source.
+fn fp4_wait(g: &crate::plan::GemvPlan) -> [(&'static str, String); 3] {
+    let [wait, xq, xload] = if g.linear == crate::plan::DRAFT_HEAD { ["  pdl_entry();\n", "", "*"] } else { ["", "__restrict__ ", "__ldg"] };
+    [("WAIT", wait.into()), ("XQ", xq.into()), ("XLOAD", xload.into())]
+}
+
 fn fp4_source(entry: &str, g: &crate::plan::GemvPlan, f: &crate::plan::Fp4Gemv) -> String {
     let seg = match f.segments.as_slice() {
         [only] => only.col.to_string(),
@@ -4186,7 +4195,8 @@ fn fp4_source(entry: &str, g: &crate::plan::GemvPlan, f: &crate::plan::Fp4Gemv) 
         }
     };
     let row = if f.segments.len() > 1 { "row" } else { "/*row*/" };
-    fill(GEMV_FP4, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.into()), ("N", g.n.to_string()), ("K", g.k.to_string()),
+    let [wait, xq, xload] = fp4_wait(g);
+    fill(GEMV_FP4, &[wait, xq, xload, ("NS", format!("{entry}_ns")), ("ENTRY", entry.into()), ("N", g.n.to_string()), ("K", g.k.to_string()),
         ("SPLITS", f.splits.to_string()), ("KTPS", f.kt_per_split.to_string()), ("GROUPED", (f.experts > 0).to_string()),
         ("GS_STRIDE", f.gscale_stride.to_string()), ("X_STRIDE", f.x_stride.to_string()), ("ROW", row.into()), ("SEG", seg),
         ("UNROLL", fp4_unroll(g, f).to_string()),

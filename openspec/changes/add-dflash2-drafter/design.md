@@ -22,7 +22,8 @@ See proposal.md for motivation. What this design starts from, at main `699cf2b`:
 **Goals:**
 
 - Drafts that match the reference on the real checkpoint, so vLLM's measured acceptance carries over.
-- A draft pass near its bytes: 1,960 MB plus 42 MB of window K/V, 7.6 ms at 262.6 GB/s.
+- A draft pass near its bytes: with the 4-bit head 1,362 MB plus 42 MB of window K/V, 5.3 ms at 262.6 GB/s (7.6 with the
+  12-bit head).
 - An interface the engine can bind later without changing a kernel: fixed pointers, positions read from device memory,
   no host work between launches.
 
@@ -69,6 +70,12 @@ the source). The split count is re-derived for 48 SMs rather than copied: vLLM's
 128 blocks need three waves. Here a block streams its keys and values in tiles of 64 and keeps its output sums in
 registers, so it takes 33 KB and three fit per SM: 8 heads x 18 splits, all 144 blocks resident at once. An `mma.sync` form is
 built and timed against this one, and the faster ships: attention reads 8.4 MB a layer, 32 µs at 262.6 GB/s.
+
+**D6a. Drafts are scored with the target's 4-bit head.** The 12-bit `lm_head` is 955.5 of the pass's 1,960 MB. The 4-bit copy is
+357.6 MB and takes about 1.6 ms at 4 to 7 rows against 3.8. On 88 recorded drafts it keeps 73, from random target states, so a lower bound
+(sparkforge-probes `SHA-781-draft-head`). It is the target's option, and the recorded-output check keeps the full head, because
+the recording did. The copy's kernels gain the PDL wait every kernel of the pass needs. Their activations lose `__restrict__` and
+`__ldg`, since ptxas may move such a load above the wait.
 
 **D7. Small kernels are fused where the data already meets.** A layer runs: kernel projection, side-0 convolution, q/k/v
 GEMV, norm + rotate + append, attention (two), output GEMV, side-1 convolution + residual + next norm, then the same
