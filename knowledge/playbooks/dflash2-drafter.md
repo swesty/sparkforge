@@ -1,0 +1,117 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+Author: swesty
+-->
+
+# Playbook: DFlash2 block drafter (Flash Next)
+
+Last checked: 2026-12-28 (sparkforge `699cf2b` plus SHA-884's drafter; published work looked up the same day, from
+2025-01-01). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
+[../gb10.md](../gb10.md).
+
+**Scope:** the kernels that turn the target's hidden states and one token into a block of drafts, for
+`incoai/Qwen3.8-Flash-Next-DFlash2` (`dflash_*` and `gemm_dflash_*`). The drafter has five layers and reads the target
+after layers 5, 15, 25, 35 and 45. A block of 1 + k rows (2 to 8) runs once per round and gives k drafts. The block's
+rows see each other in both directions, so this is not a causal decode step. Nothing in the engine calls the drafter
+yet. The verify pass that follows it is in [gemv-m2-5.md](gemv-m2-5.md).
+
+## The limit
+
+A draft pass reads 1,960 MB of weights plus 42 MB of window keys and values: 7.6 ms at 262.6 GB/s (code: the plan's
+byte count, printed by `verify --drafter`). Nearly half is the target's 12-bit `lm_head`, 955.5 MB, so that
+floor is a storage choice, not a hardware limit: with a 4-bit copy of the head for drafts (357.6 MB) the pass reads
+1,404 MB, 5.3 ms at the same rate (arithmetic, not measured). The other big readers are `gate_up` (5 × 78.6 MB), `qkv`, `down`, `fc` and the packed context K/V matrix. Attention's window is 2% of
+the bytes.
+
+## Current best on GB10
+
+Whole pass as one PDL-chained graph of 82 launches: context for the round's rows, the block, `lm_head` and the selector
+(measured: probes:runs/2026-12-29-SHA-884-drafter-bench-3ctas, spark-5, CUDA 13.0, 2,048-position window).
+
+| block rows | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|
+| ms | 8.33 | 8.36 | 8.36 | 8.54 | 8.78 | 9.02 | 9.36 |
+| GB/s | 240 | 239 | 240 | 234 | 228 | 222 | 214 |
+
+Kernels alone, same run, µs a launch:
+
+| kernel | launches a pass | 5 rows | GB/s | 8 rows | GB/s |
+|---|---|---|---|---|---|
+| `gemv_lm_head_m4` / `_m7` | 1 | 3,817.6 | 250 | 3,829.4 | 250 |
+| `dflash_gemv_gate_up` | 5 | 327.2 | 240 | 339.7 | 232 |
+| `dflash_gemv_fc` (input staged in tiles from 4 rows) | 1 | 320.4 | 205 | 391.8 | 167 |
+| `dflash_gemv_ctx_kv` | 1 | 225.9 | 232 | 236.6 | 222 |
+| `dflash_gemv_down` | 5 | 196.3 | 200 | 255.4 | 154 |
+| `dflash_gemv_qkv` | 5 | 135.7 | 232 | 148.5 | 212 |
+| `dflash_gemv_o_proj` | 5 | 108.5 | 193 | 133.3 | 157 |
+| `dflash_attn` + `dflash_attn_merge` | 5 + 5 | 60.8 + 4.1 | 138 | 86.6 + 4.1 | 97 |
+| `dflash_gemv_conv_deltas` | 10 | 20.6 | 159 | 28.7 | 114 |
+| `dflash_topk` + `_merge` + `dflash_select` | 1 each | 13.4 + 6.1 + 8.2 | – | 18.4 + 6.1 + 16.6 | – |
+
+The prompt's last 2,048 positions go through `gemm_dflash_fc` (2.15 ms), `gemm_dflash_ctx_kv` (1.67 ms) and the norm,
+rotary and append kernels (0.45 ms), 4.3 ms summed over kernels timed alone (measured, same run).
+
+## What the measurements say
+
+- **The pass is `lm_head` and dense GEMVs.** At 5 rows it is 0.9 ms above its byte floor (measured). Attention accounts
+  for about 0.16 ms of that: (64.9 − 32) µs × 5 (inference from the two times).
+- **Attention waits on memory, not on tensor-core work.** With two blocks per SM, 17–19% of warp slots were occupied and
+  the largest stall was the long scoreboard, 32% (measured: probes:runs/2026-12-29-SHA-884-drafter-attn-ncu; that run
+  has `cpu_shared: yes`, so use its shares, not its times).
+- **Choosing the draft count is a question about the verify pass.** With the times above and vLLM's acceptance, the
+  estimate for four prompt categories is 39.6, 47.7, 50.8, 52.8, 50.4, 48.2 and 44.8 tok/s at 1 to 7 drafts (unverified:
+  probes:SHA-884-dflash2-acceptance/category_model.py, isolated verify kernels plus 2 ms a row).
+
+## Rounding, and what "matches vLLM" can mean
+
+Compared with vLLM's own functions on the real checkpoint, 16 recorded blocks and 88 drafts (measured:
+probes:SHA-884-dflash2-reference/README.md).
+
+- **The last layer amplifies rounding.** Changing only the precision of vLLM's sums from FP32 to FP64 moves a layer's
+  output by up to 0.044 of the row's largest value from the same input, and by 0.129 when the block runs through. It
+  also changes a draft in 5 of the 16 blocks.
+- **sparkforge is as close as that.** Each layer alone is within 0.054 and the run-through block within 0.122. From the
+  recorded inputs all 88 drafts are equal. Run through, 4 of the 16 blocks change a draft (measured:
+  probes:runs/2026-12-29-SHA-884-drafter-recorded).
+- **`torch.topk` has no tie rule.** Two tokens with equal logits at the 16th place can swap, and the selector can then
+  choose the other one. sparkforge keeps the lower id.
+- **Rounding points that matter to copy** (code: `src/drafter/codegen.rs`, design D11 of `add-dflash2-drafter`): cosine
+  and sine go to FP32 and then BF16 before the rotation; the convolution rounds each coefficient, product and sum.
+
+## Tried, and what happened
+
+| change | result | How known |
+|---|---|---|
+| A third attention block per SM (33,024 B each, 8 heads × 18 splits instead of 12), to raise the 19% occupancy | no gain. At 5 rows attention went from 57.2 + 9.7 to 60.8 + 4.1 µs, at 8 rows from 95.7 to 86.6; the whole pass stayed within +0.5% and −1.3%. Kept: it needs less shared memory and no shared weight table | measured: probes:runs/2026-12-28-SHA-884-drafter-bench against `…-drafter-bench-3ctas` |
+| Two weight rows a warp and the input read through L1 and L2, for the three matrices with 2,560 output rows. `plan_gemv` gives them one row a warp (320 blocks, not all resident) | adopted. At 2 / 5 / 8 rows, µs: `fc` 275 / 329 / 386 → 271 / 284 / 279, `o_proj` 89 / 105 / 142 → 88 / 85 / 95, `down` 164 / 195 / 253 → 161 / 165 / 166. Same output bits. Over a pass that is about 0.28 ms at 5 rows and 0.7 ms at 8 (inference: the sum of kernels timed alone) | measured: probes:runs/2026-12-29-SHA-884-gemv-shapes |
+| The same matrices with the input staged whole or in tiles, 16 warps a block, or one row a warp read directly | from 4 rows, two rows a warp read directly is the fastest or within 3% of it. At 2 and 3 rows it is up to 6% behind (`fc` 281 against 265 µs with 16 warps, `o_proj` 95 against 91 with whole rows), under 40 µs a pass, so the plan keeps one form | measured: same run |
+| Staging the input in tiles for the other matrices | at 7 and 8 rows whole rows are faster: `conv_deltas` 27.9 against 40.3 µs at 8, `ctx_kv` 222.5 against 236.4, `qkv` 140.3 against 148.3, `gate_up` 319.2 against 331.8. The plan stages whole rows | measured: same run |
+| One packed K/V matrix for the five layers' context instead of five GEMVs | adopted from vLLM, 226 µs at 5 rows; five separate GEMVs were not timed | measured, same run; code |
+
+## Published, not yet tried on GB10
+
+| technique | source, license, date | reported result | what it would test here |
+|---|---|---|---|
+| `dflash_attn.cu`: 128 blocks of 56 KB, keys and values staged once for all query rows, flash-decoding merge. `dflash_attn` takes its structure from it | vLLM `0.1.dev21553+gab86b7073`, Apache-2.0, read 2026-12-28 in the lane's container | 13 µs a layer in its docstring, which names SM120 and no device, so not a GB10 number | 56 KB fits once per SM here, so its grid needs three waves on 48 SMs |
+| DFlash2 block, convolution and selector | inco.ai/blog/dflash2 (2026-08-18); github.com/z-lab/dflash (MIT); vLLM PR #52816; all read 2026-12-28 | not quoted: no GB10 numbers | neither says whether a block shorter than the trained 8 rows is supported |
+| Flash Next with DFlash2 on one DGX Spark | NVIDIA developer forum thread 387384, read 2026-12-28 | about 57 tok/s, whole engine | our vLLM runs give 60.11 (measured: probes:SHA-884-dflash2-acceptance/README.md, run 7) |
+
+## Open questions
+
+- **Does an 8-row block accept more than a 5-row one at 4 drafts?** Later rows change earlier ones. Three more drafter
+  rows cost 0.8 ms. Decision experiment: both on the same prompts once `generate --drafter` exists (stops the lane).
+- **Does `mma.sync` speed up attention?** Not tried yet. Attention can save at most 0.16 ms at 5 rows and
+  0.29 ms at 8, 2–3% of the pass, and the profile points at memory waits, which `mma.sync` alone does not shorten.
+  Decision experiment: build it and time both forms with `verify --drafter --bench`; the faster ships.
+- **Does the target's verify pass gain from the same shape?** Its 2,560-row projections (`gemv_gdn_out_proj`,
+  `gemv_qsa_o_proj`) lose bandwidth with rows too, but they are MXFP8 with another kernel, so the gain does not carry over
+  by itself. Decision experiment: two rows a warp and direct reads on both at 5 to 8 rows with `verify --bench` (SHA-1432).
+
+## How to measure
+
+- Kernels and pass: `verify configs/qwen3.8-flash-next-nvfp4.json --drafter configs/qwen3.8-flash-next-dflash2.json
+  --bench`, beside the vLLM lane, through `spark-gpu.sh timing`.
+- Real checkpoint: `verify-weights <target> --drafter <dir> --recording <dir>`, with the recording from
+  probes:SHA-884-dflash2-reference.
+- A pass run back to back reads each weight once in about 2 GB of traffic, so nothing stays in L2. Kernels timed alone
+  rotate copies of their weights (code: `times` in `src/verify/drafter.rs`).

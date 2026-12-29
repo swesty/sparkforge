@@ -27,6 +27,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | MoE router + top-k | 20.3–20.4 µs, 129 GB/s (Flash Next, after SHA-942's top-k and SHA-1341's bench change; 16.3 before both) | – | PR #34 (SHA-758) | SHA-942: 64 CTAs at 23% occupancy |
 | MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 167.0–167.3 µs, 3 launches, and 162.1–165.6 µs a layer PDL-chained (145.0–148.0 and 136.3–142.6 before SHA-804's bench change); Qwen3-30B-A3B 323–332 µs | loads alone 147–151 µs | PR #34, #39 (SHA-842) | none planned: SHA-804 found no faster version of the two kernels; one merged persistent kernel is untried and worth at most 0.4–0.6 ms a step (inference) |
 | Sampler (greedy and Gumbel-max temperature), `argmax_advance` | 22.6 µs for the pair, vocabulary 248,320 | – | SHA-774 (branch) | SHA-962 |
+| DFlash2 drafter (`dflash_*`, not yet called by the engine) | whole pass 8.54 ms at 5 block rows (234 GB/s), 8.33 at 2 and 9.36 at 8 | 7.6 ms at 262.6 GB/s | SHA-884 | the engine side of SHA-884: taps, `generate --drafter`, draft count (`knowledge/playbooks/dflash2-drafter.md`) |
 | PDL on the decode graph | −0.56 ms per token at 4K | est. 0.24–0.76 ms | branch for SHA-948, not merged | two follow-up tests in the SHA-948 comment |
 
 ### Prefill kernels
@@ -164,6 +165,18 @@ N-group order with twice the columns a group 21.08 (chosen). BM = 128 against 64
 SHA-1323, in one session: 21.29 before; `down` reading its token indices once and adding with `red` 18.50; and two
 blocks per SM 17.29 (chosen, BM = 128), or 17.67 at BM = 64. Part 4 has the per-kernel rows.
 
+### DFlash2 drafter (SHA-884)
+
+82 launches a pass, one PDL-chained graph, 2,048-position window (probes `runs/2026-12-29-SHA-884-drafter-bench-3ctas`,
+spark-5). Attention with 12 splits per KV head (two blocks per SM) against 18 (three), µs a layer with its merge:
+
+| block rows | 12 splits | 18 splits (chosen) | whole pass, 12 / 18 splits |
+|---|---|---|---|
+| 5 | 57.2 + 9.7 | 60.8 + 4.1 | 8.50 / 8.54 ms |
+| 8 | 95.7 + 4.1 | 86.6 + 4.1 | 9.35 / 9.36 ms |
+
+The third block fills more of the SM but does not shorten the pass: attention is about 4% of it and waits on memory.
+
 ### Decode step, whole model
 
 | ticket | change | decode at 4K |
@@ -193,6 +206,12 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
 - `residual_add` — in place, summed in f32.
 - `embed_gather`, `argmax_advance` — the step's token lookup and greedy choice on the GPU; `argmax_advance` also
   records the token and advances the device-side position, so one captured graph replays every step.
+- `dflash_attn_m<rows>` + `dflash_attn_merge` — the drafter's windowed attention: every block row attends to the last
+  2,048 positions and to the whole block. One block per (KV head, split) serves all 4 × rows query rows. After vLLM's
+  `dflash_attn.cu`.
+- `dflash_conv_in`, `dflash_conv_out`, `dflash_block_append`, `dflash_context_append`, `dflash_rotary`, `dflash_topk`,
+  `dflash_topk_merge`, `dflash_select` — the drafter's convolutions with their norms, its ring cache and its candidate
+  selector, with vLLM's BF16 rounding points.
 - `gemv_<linear>` — one kernel per projection with its own N, K, rows-per-warp, and grid; weights streamed with evict-first loads.
 - `gemv_<linear>` for NVFP4 weights — BF16 activations against 4-bit weights (W4A16), reading the weight loader's
   tile layout (FlashInfer's `GemvBf16Fp4Sm12x` design, re-derived for GB10): one `cvt.rn.f16x2.e2m1x2` per weight

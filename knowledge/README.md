@@ -42,6 +42,7 @@ disagrees with `src/target.rs`.
 | [playbooks/hyperconnection.md](playbooks/hyperconnection.md) | The HyperConnection mixer GEMVs |
 | [playbooks/ple.md](playbooks/ple.md) | Token embedding and the PLE n-gram stage, at one token and over a prompt chunk |
 | [playbooks/sampler.md](playbooks/sampler.md) | Greedy and temperature sampling, and what MTP verify needs from it |
+| [playbooks/dflash2-drafter.md](playbooks/dflash2-drafter.md) | The DFlash2 block drafter: draft pass by rows, rounding against vLLM, windowed attention |
 
 Each playbook has the same sections: the limit, current best on GB10 (isolated and in the decode graph), what the
 measurements say, what was tried (failures included), published work not yet tried on GB10, open questions with

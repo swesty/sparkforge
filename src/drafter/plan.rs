@@ -1,0 +1,214 @@
+//! The drafter's kernel plan: its GEMVs at every block size, the prompt context's GEMMs, the block
+//! attention's launch and every buffer, each checked against the target GPU's limits.
+use super::{BlockShape, DrafterSpec, MAX_BLOCK_ROWS, MAX_DRAFTS};
+use crate::config::WeightFormat;
+use crate::plan::{ctas_per_sm, plan_gemms, plan_gemv, plan_gemv_width, GemmTile, GemvPlan, Linear, Plan, Staging};
+use crate::target::Target;
+use anyhow::{ensure, Context, Result};
+use serde::Serialize;
+
+/// Keys a block of the attention kernel holds in shared memory at once.
+pub const ATTN_KEY_TILE: u32 = 64;
+/// Threads of an attention block: two per key of a tile, and one per head dimension.
+pub const ATTN_THREADS: u32 = 128;
+/// Registers a thread of the attention kernel may take for the planned blocks to share an SM.
+pub const ATTN_REGS: u32 = 168;
+/// The top-k kernels' threads, and the logits each holds in registers: a slice of 4,096 tokens.
+pub const TOPK_THREADS: u32 = 256;
+pub const TOPK_PER_THREAD: u32 = 16;
+
+/// Fewest blocks per SM a GEMV with two weight rows a warp must still give for [`two_row_warps`] to use it.
+const TWO_ROW_BLOCKS_PER_SM: u32 = 2;
+
+/// `g` with two weight rows a warp and its activations read through L1 and L2, if its plan has one row
+/// a warp and enough rows. `plan_gemv` asks for 4 blocks per SM, which a matrix of `hidden` = 2,560
+/// rows only meets at one row a warp; each lane then has half the weight bytes in flight, and the grid
+/// ends in a part-empty wave. At 5 rows on spark-5, two rows a warp take `down` from 195 to 165 us,
+/// `o_proj` from 104 to 85 and `fc` from 329 to 284 (sparkforge-probes
+/// `runs/2026-12-29-SHA-884-gemv-shapes`). `conv_deltas` (640 rows) would leave SMs idle and keeps its plan.
+fn two_row_warps(g: GemvPlan, t: &Target) -> GemvPlan {
+    let grid = g.n.div_ceil(2 * g.warps_per_block);
+    if g.rows == 1 || g.rows_per_warp != 1 || !g.n.is_multiple_of(2) || grid < TWO_ROW_BLOCKS_PER_SM * t.sm_count {
+        return g;
+    }
+    GemvPlan { rows_per_warp: 2, grid, staging: Staging::Direct, smem_bytes: 0, ..g }
+}
+
+/// The block attention: one CUDA block per (KV head, split of the window) serves every query row
+/// of that KV head, and a second kernel merges the splits.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DrafterAttnPlan {
+    pub kv_heads: u32,
+    pub group: u32,
+    /// Splits of the positions a block can see.
+    pub splits: u32,
+    /// The most keys one split holds: `span / splits`, rounded up.
+    pub keys_per_split: u32,
+    pub smem_bytes: u32,
+    pub ctas_per_sm: u32,
+}
+
+/// One device buffer that is not a weight.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Buffer {
+    pub name: &'static str,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DrafterPlan {
+    pub spec: DrafterSpec,
+    /// The target's residual streams, which a tap averages.
+    pub streams: u32,
+    /// Positions both models can address.
+    pub max_pos: u32,
+    /// Positions the K/V cache holds, reused in a ring: the window and two blocks (design D3).
+    pub ring: u32,
+    /// Every GEMV at every row count it is launched with.
+    pub gemvs: Vec<GemvPlan>,
+    /// `fc` and the packed context K/V matrix over the last `window` prompt positions.
+    pub context_gemms: Vec<GemmTile>,
+    pub attn: DrafterAttnPlan,
+    pub buffers: Vec<Buffer>,
+    /// Bytes the target's `lm_head` reads in one launch, in the form the target stores it.
+    pub head_bytes: f64,
+}
+
+fn linear(name: &str, n: u32, k: u32, per_token: u32) -> Linear {
+    Linear { name: name.into(), n, k, copies: 1, active: 1, format: WeightFormat::Bf16, per_token }
+}
+
+/// The drafter's own matrices, each with the launches a pass makes of it. The context path's `fc`
+/// and `ctx_kv` (every layer's K then V rows) run once a pass, on the round's verified positions.
+pub fn linears(s: &DrafterSpec) -> Vec<Linear> {
+    vec![
+        linear("fc", s.hidden, s.tap_width(), 1),
+        linear("ctx_kv", 2 * s.kv_dim() * s.layers, s.hidden, 1),
+        linear("conv_deltas", s.conv_deltas(), s.hidden, 2 * s.layers),
+        linear("qkv", s.q_dim() + 2 * s.kv_dim(), s.hidden, s.layers),
+        linear("o_proj", s.hidden, s.q_dim(), s.layers),
+        linear("gate_up", 2 * s.intermediate, s.hidden, s.layers),
+        linear("down", s.hidden, s.intermediate, s.layers),
+        linear("selector_hidden", s.selector_rank, s.hidden, 1),
+    ]
+}
+
+/// The row counts `name` is launched with: one per draft for the selector's projection, else one per
+/// block row (or per verified position, of which a round has as many).
+fn row_counts(name: &str) -> std::ops::RangeInclusive<u32> {
+    if name == "selector_hidden" { 1..=MAX_DRAFTS } else { 2..=MAX_BLOCK_ROWS }
+}
+
+fn plan_attn(s: &DrafterSpec, t: &Target) -> Result<DrafterAttnPlan> {
+    let rows = s.group() * MAX_BLOCK_ROWS;
+    // The query rows, one tile's scores (f32) and values, and each row's running maximum and rescale.
+    let smem_bytes = rows * s.head_dim * 2 + rows * ATTN_KEY_TILE * 4 + ATTN_KEY_TILE * s.head_dim * 2 + rows * 8;
+    let ctas = ctas_per_sm(ATTN_THREADS, ATTN_REGS, smem_bytes, t);
+    ensure!(ctas > 0 && smem_bytes <= t.smem_per_block_optin, "the drafter's attention needs {smem_bytes} B of shared memory a block, over the {} B of {}", t.smem_per_block_optin, t.name);
+    // As many splits as fill the GPU once.
+    let splits = (ctas * t.sm_count / s.kv_heads).max(1);
+    Ok(DrafterAttnPlan { kv_heads: s.kv_heads, group: s.group(), splits, keys_per_split: span(s).div_ceil(splits), smem_bytes, ctas_per_sm: ctas })
+}
+
+/// Slices of the vocabulary the first top-k kernel takes one a block.
+fn topk_slices(s: &DrafterSpec) -> u32 { s.vocab.div_ceil(TOPK_THREADS * TOPK_PER_THREAD) }
+
+/// Positions a full block can see: the first row's window and the rows after it.
+fn span(s: &DrafterSpec) -> u32 { s.window + MAX_BLOCK_ROWS - 1 }
+
+fn buffers(s: &DrafterSpec, ring: u32, attn: &DrafterAttnPlan) -> Vec<Buffer> {
+    let bf16 = |name, rows: u32, width: u32| Buffer { name, bytes: rows as u64 * width as u64 * 2 };
+    let word = |name, count: u32| Buffer { name, bytes: count as u64 * 4 };
+    let (r, d, w) = (MAX_BLOCK_ROWS, MAX_DRAFTS, s.window);
+    let parts = attn.kv_heads * attn.splits * attn.group * r;
+    vec![
+        bf16("k_cache", ring * s.layers, s.kv_dim()),
+        bf16("v_cache", ring * s.layers, s.kv_dim()),
+        // The prompt's last `window` positions; a round's few positions use the start of each.
+        bf16("taps", w, s.tap_width()),
+        bf16("context", w, s.hidden),
+        bf16("context_normed", w, s.hidden),
+        bf16("context_kv", w, 2 * s.kv_dim() * s.layers),
+        // Cosines and sines of the rows being appended.
+        bf16("rotary", w, s.head_dim),
+        bf16("residual", r, s.hidden),
+        bf16("normed", r, s.hidden),
+        bf16("deltas", r, s.conv_deltas()),
+        bf16("conv", r, s.hidden),
+        bf16("qkv", r, s.q_dim() + 2 * s.kv_dim()),
+        word("attn_stats", 2 * parts),
+        word("attn_parts", parts * s.head_dim),
+        bf16("attn", r, s.q_dim()),
+        bf16("gate_up", r, 2 * s.intermediate),
+        bf16("mlp", r, s.intermediate),
+        bf16("block_out", r, s.hidden),
+        bf16("logits", d, s.vocab),
+        bf16("selector_hidden", d, s.selector_rank),
+        Buffer { name: "topk_parts", bytes: (d * topk_slices(s) * s.top_k) as u64 * 8 },
+        word("candidate_ids", d * s.top_k),
+        word("candidate_logits", d * s.top_k),
+        word("drafts", d),
+        // The anchor token, its position, and the first position of the context rows.
+        word("anchor", 1),
+        word("position", 1),
+        word("context_position", 1),
+    ]
+}
+
+impl DrafterPlan {
+    /// Plans `spec` for the target model planned in `target`, on the same GPU.
+    pub fn new(spec: &DrafterSpec, target: &Plan) -> Result<Self> {
+        spec.check_target(&target.model)?;
+        let t = &target.target;
+        let mut notes = vec![];
+        let mut gemvs = vec![];
+        let ls = linears(spec);
+        for l in &ls {
+            let one = plan_gemv(l, t);
+            for rows in row_counts(&l.name) {
+                let g = if rows == 1 { one.clone() } else {
+                    plan_gemv_width(&one, rows, t, &mut notes).with_context(|| format!("no {rows}-row GEMV for the drafter's {}", l.name))?
+                };
+                let g = two_row_warps(g, t);
+                ensure!(g.smem_bytes <= t.smem_per_block_optin, "the drafter's {} at {rows} rows needs {} B of shared memory a block, over the {} B of {}", l.name, g.smem_bytes, t.smem_per_block_optin, t.name);
+                gemvs.push(g);
+            }
+        }
+        let context_gemms = plan_gemms(ls.iter().filter(|l| matches!(l.name.as_str(), "fc" | "ctx_kv")), spec.window, t, &mut notes);
+        ensure!(context_gemms.len() == 2 && context_gemms.iter().all(|g| g.n.is_multiple_of(g.bn)), "the drafter's prompt context has no GEMM: {}", notes.join("; "));
+        let ring = spec.window + 2 * MAX_BLOCK_ROWS;
+        let attn = plan_attn(spec, t)?;
+        let buffers = buffers(spec, ring, &attn);
+        let head_bytes = target.ops.iter().find(|o| o.name == "lm_head").map(|o| o.bytes_per_token).context("the target's plan has no lm_head")?;
+        let streams = target.model.hybrid.as_ref().context("the target has no residual streams")?.hc.streams;
+        ensure!(spec.vocab.is_multiple_of(TOPK_THREADS * TOPK_PER_THREAD) || spec.vocab % (TOPK_THREADS * TOPK_PER_THREAD) >= spec.top_k,
+            "the last slice of the drafter's {}-token vocabulary holds fewer than its {} candidates", spec.vocab, spec.top_k);
+        ensure!(spec.hidden.is_multiple_of(256) && spec.hidden <= 8192, "the drafter's row kernels run a thread per 8 channels in whole warps, and hidden_size is {}", spec.hidden);
+        ensure!(spec.heads.is_multiple_of(8) && spec.kv_heads.is_multiple_of(8), "the drafter's append kernels take 8 heads a block, not {} query and {} KV heads", spec.heads, spec.kv_heads);
+        Ok(DrafterPlan { spec: spec.clone(), streams, max_pos: spec.max_pos.min(target.model.max_pos), ring, gemvs, context_gemms, attn, buffers, head_bytes })
+    }
+
+    pub fn topk_slices(&self) -> u32 { topk_slices(&self.spec) }
+
+    /// The GEMV of `linear` at `rows` rows.
+    pub fn gemv(&self, linear: &str, rows: u32) -> Option<&GemvPlan> {
+        self.gemvs.iter().find(|g| g.linear == linear && g.rows == rows)
+    }
+
+    /// Weight bytes one draft pass reads, the target's `lm_head` included. They do not depend on the
+    /// row count: every row of a launch shares one read of its matrix.
+    pub fn weight_bytes(&self) -> f64 {
+        linears(&self.spec).iter().map(|l| l.bytes_one() * l.per_token as f64).sum::<f64>() + self.head_bytes
+    }
+
+    /// K/V bytes the attention of a block of `shape` reads once the window is full.
+    pub fn window_bytes(&self, shape: BlockShape) -> f64 {
+        let s = &self.spec;
+        (s.window + shape.rows - 1) as f64 * s.layers as f64 * 2.0 * s.kv_dim() as f64 * 2.0
+    }
+
+    /// Bytes of every buffer that is not a weight.
+    pub fn buffer_bytes(&self) -> u64 { self.buffers.iter().map(|b| b.bytes).sum() }
+
+    pub fn buffer(&self, name: &str) -> Option<u64> { self.buffers.iter().find(|b| b.name == name).map(|b| b.bytes) }
+}
