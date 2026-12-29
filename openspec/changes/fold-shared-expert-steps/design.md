@@ -59,6 +59,13 @@ first launch.
 **D7. Before and after come from one session.** Two spark-5 directories, `main` at the branch point and this change, run
 alternately, three runs each, through `save-run.sh`. Only runs with `gpu_shared: no` and `cpu_shared: no` count.
 
+**D8. The engine remembers the MoE-layer plan its source passed.** The top-k and the route table first check that the
+engine's source holds the plan's kernels, by generating that source again. With the folded kernels in it, one check takes
+223 µs of a spark-5 CPU, longer than either launch takes the GPU, so their bench rows showed the CPU's time: 155 µs on `main`
+became 270 µs for a top-k whose machine code had not changed. The source never changes after loading, so a plan that passed is
+now compared field by field, and any other plan is still checked in full. Leaving the folded kernels out of the check was the
+alternative; it would let a launch take kernels generated for another plan.
+
 ## What this leaves on the table
 
 At 1,624 µs the stage is at 2.5 times its GEMMs' compute floor of 0.65 ms (arithmetic at the measured 249 TFLOPS peak).

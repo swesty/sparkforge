@@ -1332,7 +1332,7 @@ pub(crate) use device::{gemm_launch as bench_gemm, shared as bench_shared, share
 
 #[cfg(feature = "cuda")]
 mod device {
-    use super::{check_compiled, check_launch, check_layer, check_layer_compiled, check_route_reuse, check_shared_plan, check_shared_steps, check_table_build, max_tiles, Bound, Combine, GroupedLayer, RouteShape, RouteTable};
+    use super::{check_compiled, check_launch, check_layer, check_route_reuse, check_shared_plan, check_shared_steps, check_table_build, max_tiles, Bound, Combine, GroupedLayer, RouteShape, RouteTable};
     use crate::plan::{MoeLayerPrefillPlan, MoePrefillPlan};
     use crate::codegen::Mx8Epilogue;
     use crate::prefill::{mx8_gemm, mx8_gemm_act, mx8_gemm_gated, mx8_quantize, Mx8Gemm, Mx8View};
@@ -1443,7 +1443,7 @@ mod device {
         /// then `moe_route_scatter`. The table is for `ids`' tokens afterwards; a table made for
         /// another k, BM or expert count is refused ([`check_route_reuse`]).
         pub fn rebuild(&mut self, e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, ids: &CheckedIds, counts: &mut CudaSlice<u32>) -> Result<()> {
-            check_layer_compiled(e.source(), l, g.bm)?;
+            e.check_moe_layer(l, g.bm)?;
             anyhow::ensure!((ids.k, ids.experts) == (l.topk, l.experts), "the ids are for k = {} of {} experts; the layer plan is k = {} of {}", ids.k, ids.experts, l.topk, l.experts);
             anyhow::ensure!((g.tokens, g.topk, g.experts) == (l.tokens, l.topk, l.experts), "the grouped plan is not the layer plan's");
             let tokens = ids.tokens;
@@ -1527,7 +1527,7 @@ mod device {
         /// `weights`. Fails before launching unless the buffers hold `tokens` tokens' worth.
         pub fn topk(e: &Engine, l: &MoeLayerPrefillPlan, g: &MoePrefillPlan, logits: &CudaSlice<f32>, ids: &'a mut CudaSlice<i32>,
                     weights: &'a mut CudaSlice<f32>, tokens: u32) -> Result<Self> {
-            check_layer_compiled(e.source(), l, g.bm)?;
+            e.check_moe_layer(l, g.bm)?;
             anyhow::ensure!(tokens > 0 && tokens <= l.tokens, "a {tokens}-token top-k is not 1..={} tokens", l.tokens);
             let (n, ne) = (tokens as usize * l.topk as usize, tokens as usize * l.experts as usize);
             anyhow::ensure!(logits.len() >= ne, "the logits buffer holds {} floats; {tokens} tokens of {} experts need {ne}", logits.len(), l.experts);
@@ -1887,7 +1887,7 @@ mod device {
         check_layer(l, g, w.experts, tokens, mode, &b)?;
         check_shared_plan(l, sk.act.tile(), sk.gated.tile()).with_context(|| name.clone())?;
         check_compiled(e.source(), g).with_context(|| name.clone())?;
-        check_layer_compiled(e.source(), l, g.bm).with_context(|| name.clone())?;
+        e.check_moe_layer(l, g.bm).with_context(|| name.clone())?;
         let (h, ex) = (l.hidden as usize, l.experts as usize);
         anyhow::ensure!(w.router.len() == ex * h * 2, "{name}: the router holds {} B; {ex} x {h} BF16 is {} B", w.router.len(), ex * h * 2);
         anyhow::ensure!(w.gate.len() == h * 2, "{name}: the shared gate holds {} B; {h} BF16 is {} B", w.gate.len(), h * 2);
@@ -1959,7 +1959,7 @@ mod device {
             check_shared_steps(l, tokens, x.len(), w.gate.len())?;
             super::check_shared_shape(l, w.shared.hidden, w.shared.inter)?;
             check_shared_plan(l, sk.gate_up.tile(), sk.down.tile())?;
-            check_layer_compiled(e.source(), l, bm)?;
+            e.check_moe_layer(l, bm)?;
             let (silu, comb) = (e.func("silu_mul").context("silu_mul is not loaded")?, e.func("moe_prefill_shared_combine").context("moe_prefill_shared_combine is not loaded")?);
             let s = e.stream();
             let (m, h, si, block) = (tokens as usize, l.hidden as usize, l.shared_inter as usize, crate::mx8::BLOCK);

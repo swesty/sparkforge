@@ -389,6 +389,20 @@ fn a_shared_expert_of_another_shape_and_a_short_reused_route_table_are_refused_b
     assert!(s.memcpy_dtov(&scratch.ids).unwrap() == ids0, "the top-k launched before the refusal");
 }
 
+#[test]
+fn a_plan_the_engine_was_not_generated_for_is_refused_after_one_that_passed() {
+    // The engine remembers the plan that passed, all of it, and only that one.
+    let f = fx();
+    f.e.check_moe_layer(&f.l, f.g.bm).unwrap();
+    for _ in 0..2 {
+        let mut wider = f.l.clone();
+        wider.shared_down.stages += 1;
+        assert!(format!("{:#}", f.e.check_moe_layer(&wider, f.g.bm).unwrap_err()).contains("were not generated for this plan"));
+        assert!(format!("{:#}", f.e.check_moe_layer(&f.l, f.g.bm / 2).unwrap_err()).contains("were not generated for this plan"));
+        f.e.check_moe_layer(&f.l, f.g.bm).unwrap();
+    }
+}
+
 // ---- The folded shared expert (OpenSpec change `fold-shared-expert-steps`) against its separate steps ----
 
 #[test]

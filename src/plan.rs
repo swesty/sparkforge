@@ -194,7 +194,7 @@ pub struct Fp4Gemv {
 }
 
 /// Prefill GEMM tile choice for mma.sync on SM121.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GemmTile {
     pub linear: String,
     pub m: u32,
@@ -782,7 +782,7 @@ pub const MOE_ROUTE_BLOCK: u32 = 32;
 /// device, and the shared expert on its MXFP8 weights. The router's tile comes from the BF16 prefill
 /// GEMM's tile search at M = T and lives only here, never in `Plan::gemm` (design.md D7); the shared
 /// expert runs the plan's own MXFP8 GEMMs.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MoeLayerPrefillPlan {
     /// Most tokens one layer call takes: the grouped plan's T.
     pub tokens: u32,
