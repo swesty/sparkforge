@@ -34,14 +34,14 @@
 - [x] 5.2 Wire MTP prefill (D7: positions 0..P − 2 in groups of 8 after the target prefill) and the first-round setup (B = P − 1, j = 0); a test on the tiny checkpoint checks the MTP cache against per-token MTP passes.
 - [x] 5.3 Run rounds in batches of R and read the result ring once per batch; print tok/s, rounds, mean emitted per round and per-position acceptance, and carry them in `--json` (spec: speculative-decoding); `cargo test` covers the budget ending inside a round and a stop token inside the accepted tokens.
 - [x] 5.5 Feed the MTP prefill from prompt chunks (D7, after main's SHA-1361 put Flash Next prompts in chunks): after each chunk, `hc_down_pre_m8` writes every row's final streams into one prompt-long buffer (the chunk's injections restrided to YS by one 2D copy; rows of a chunk shorter than 8 through decode's final mixer), then the 8-row and one-row MTP lists run from that buffer; `--token-by-token` keeps the per-step prefill. A GB10 test checks the buffer bitwise against decode's final mixer per row, and greedy output after the chunked prompt against plain decode from the same arena snapshot.
-- [ ] 5.4 Document `generate --mtp`, `--mtp-index-share on|off` (on by default), the resident-PLE requirement and the reported fields in `docs/` and the CLI help; the documented command runs as written on spark-5.
+- [x] 5.4 Document `generate --mtp`, `--mtp-index-share on|off` (on by default), the resident-PLE requirement and the reported fields in `docs/` and the CLI help; the documented command runs as written on spark-5.
 
 ## 6. Integration measurements on GB10
 
 - [ ] 6.1 With a lane stop the user approves, run the fleet A/B prompts (SHA-884 `bench.py`: 8 prompts, two each of code, math, prose and chat; 384 tokens, its baseline's max; temperature 0, thinking off) with `--mtp 4` and without, and confirm identical token ids for every prompt; saved with `tools/save-run.sh`.
 - [ ] 6.2 In the same or another approved stop, record tok/s, mean emitted per round and per-position acceptance at k = 4, with index sharing on (the default) and with `--mtp-index-share off`, beside the plain step and the fleet engine's 51.6 tok/s and 0.778 / 0.567 / 0.398 / 0.287; run `--temperature 0.7 --seed 7` twice and confirm identical output.
-- [ ] 6.3 Measure the time MTP prefill adds to time to first token on 4K and 16K prompts; if it exceeds 10% of the prefill, file the W4A16 grouped prefill GEMM follow-up (D7).
-- [ ] 6.4 Trace one round with nsys (`PROFILE=nsys`): verify GEMVs, per-row kernels, catch-up, drafts, accept and `state_select`; apply the D2 (15%) and D3 (2%) thresholds and file the follow-ups they call for.
+- [x] 6.3 Measure the time MTP prefill adds to time to first token on 4K and 16K prompts; if it exceeds 10% of the prefill, file the W4A16 grouped prefill GEMM follow-up (D7).
+- [x] 6.4 Trace one round with nsys (`PROFILE=nsys`): verify GEMVs, per-row kernels, catch-up, drafts, accept and `state_select`; apply the D2 (15%) and D3 (2%) thresholds and file the follow-ups they call for.
 - [ ] 6.5 Update `knowledge/playbooks/sampler.md`, `gdn-recurrence.md` and `gemv-m2-5.md` with the measured rows from 6.1 to 6.4 (relabel the round model's terms as measured), post the results on SHA-775, and add the headline numbers to `runs/progression.md` after merge; `cargo test --test knowledge` passes.
 
 ## Workflow follow-up
