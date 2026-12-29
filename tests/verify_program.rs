@@ -591,3 +591,35 @@ fn the_mtp_prefill_matches_per_token_passes_on_gb10() {
     assert!(rows.iter().all(|r| r.err == 0.0), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Task 5.3 on a GB10, the tiny checkpoint with random weights (`verify::speculate`): a whole
+/// speculative run as `generate --mtp` runs it gives plain decode's greedy output with index
+/// sharing on and off, stops through a stop token, and repeats its sampled output for a seed.
+#[cfg(feature = "cuda")]
+#[test]
+fn a_speculative_run_matches_plain_decode_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_SPECULATE").is_none() {
+        return;
+    }
+    use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
+    let dir = random_checkpoint_of("speculate", tiny_chunk_config());
+    let resolved = resolve_checkpoint_dir(&dir).unwrap();
+    let spec = spec_from_checkpoint(&resolved, None, None).unwrap();
+    let ck = Checkpoint::open_dir(&resolved).unwrap();
+    let plan = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![], mtp: Some(4) });
+    let g = codegen::generate(&plan);
+    let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
+    // Prompt chunks are captured graphs: the engine's own stream, and no cudarc events inside them.
+    unsafe { e.ctx().disable_event_tracking() };
+    let e = e.on_new_stream().unwrap();
+    let prompt: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
+    let rows = sparkforge::verify::speculate(&plan, &g, &e, &ck, &prompt).unwrap();
+    for r in &rows {
+        println!("{:<14} {} {} {}", r.kernel, r.case, r.err, if r.skipped { "(skipped)" } else { "" });
+    }
+    // Four token-by-token runs, then the prompt chunks' final streams and greedy run.
+    assert_eq!(rows.len(), 6);
+    assert!(rows.iter().all(|r| !r.skipped), "the tiny checkpoint's prompt runs in chunks");
+    assert!(rows.iter().all(|r| r.err == 0.0), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -1,0 +1,233 @@
+//! `generate --mtp`'s decision before any weight is read (spec speculative-decoding): each refusal
+//! names its reason, disk PLE turns speculation off with a message, and index sharing follows the
+//! flag, then the checkpoint, then on (design D6).
+use sparkforge::config::ModelSpec;
+use sparkforge::load_plan::PleMode::{Disk, Resident};
+use sparkforge::speculation::{choose, ple_mode, Decode};
+
+const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
+
+fn spec_of(text: &str) -> ModelSpec {
+    ModelSpec::from_json(text, None).unwrap()
+}
+
+fn spec(config: &str) -> ModelSpec {
+    spec_of(&std::fs::read_to_string(config).unwrap())
+}
+
+fn with_share(value: bool) -> ModelSpec {
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(FLASH_NEXT).unwrap()).unwrap();
+    v["text_config"]["index_share_for_mtp_iteration"] = value.into();
+    spec_of(&v.to_string())
+}
+
+#[test]
+fn flash_next_shares_indices_by_default_as_vllm_does() {
+    // Its config does not set `index_share_for_mtp_iteration`; vLLM's `Qwen4ExpTextConfig`
+    // defaults it to true (design D6).
+    let m = spec(FLASH_NEXT);
+    assert_eq!(m.hybrid.as_ref().unwrap().mtp_index_share, None);
+    assert_eq!(choose(&m, Some(4), None, Resident).unwrap(), Decode::Mtp { drafts: 4, index_share: true });
+    // The checkpoint's silence is kept as written, so plan.json does not name the key.
+    assert!(!serde_json::to_string(&m).unwrap().contains("mtp_index_share"));
+}
+
+#[test]
+fn the_flag_turns_index_sharing_off_and_on() {
+    assert_eq!(choose(&spec(FLASH_NEXT), Some(4), Some(false), Resident).unwrap(), Decode::Mtp { drafts: 4, index_share: false });
+    assert_eq!(choose(&spec(FLASH_NEXT), Some(4), Some(true), Resident).unwrap(), Decode::Mtp { drafts: 4, index_share: true });
+}
+
+#[test]
+fn a_checkpoint_that_sets_index_sharing_decides_unless_the_flag_is_given() {
+    let off = with_share(false);
+    assert_eq!(off.hybrid.as_ref().unwrap().mtp_index_share, Some(false));
+    assert_eq!(choose(&off, Some(2), None, Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: false });
+    assert_eq!(choose(&off, Some(2), Some(true), Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: true });
+    let on = with_share(true);
+    assert_eq!(on.hybrid.as_ref().unwrap().mtp_index_share, Some(true));
+    assert_eq!(choose(&on, Some(2), None, Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: true });
+    assert_eq!(choose(&on, Some(2), Some(false), Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: false });
+}
+
+#[test]
+fn drafts_outside_1_to_4_are_refused_naming_the_range() {
+    for k in [0, 5] {
+        let e = choose(&spec(FLASH_NEXT), Some(k), None, Resident).unwrap_err().to_string();
+        assert_eq!(e, format!("--mtp {k} is outside 1..4: the drafts per speculative round"));
+    }
+}
+
+#[test]
+fn a_model_without_an_mtp_layer_is_refused() {
+    let e = choose(&spec("configs/llama-3.1-8b.json"), Some(4), None, Resident).unwrap_err().to_string();
+    assert!(e.ends_with("has no MTP layer, so it cannot draft with --mtp"), "{e}");
+}
+
+#[test]
+fn disk_ple_turns_speculation_off_and_says_why() {
+    let Decode::Plain { reason: Some(r) } = choose(&spec(FLASH_NEXT), Some(4), None, Disk).unwrap() else { panic!("expected plain decode") };
+    assert!(r.starts_with("speculation is off because the PLE table is on disk"), "{r}");
+}
+
+#[test]
+fn without_mtp_decode_is_plain_and_index_sharing_is_refused() {
+    assert_eq!(choose(&spec(FLASH_NEXT), None, None, Disk).unwrap(), Decode::Plain { reason: None });
+    assert_eq!(choose(&spec(FLASH_NEXT), None, Some(false), Disk).unwrap_err().to_string(), "--mtp-index-share applies with --mtp");
+}
+
+#[test]
+fn the_ple_mode_defaults_to_resident_with_mtp_and_disk_without() {
+    assert_eq!(ple_mode(Some(4), None).unwrap(), Resident);
+    assert_eq!(ple_mode(None, None).unwrap(), Disk);
+    assert_eq!(ple_mode(Some(4), Some(Disk)).unwrap(), Disk);
+    assert_eq!(ple_mode(None, Some(Resident)).unwrap_err().to_string(), "--ple resident applies with --mtp: plain decode reads the PLE table from disk");
+}
+
+// Task 5.3: the host loop over rounds (design D8; spec speculative-decoding, "A round runs from
+// one captured graph" and "A speculative run reports throughput and acceptance"), on a host model
+// of the accept kernel's `finish` in place of the device.
+mod rounds {
+    use sparkforge::engine::round::ROUND_BATCH;
+    use sparkforge::speculation::{batch_rounds, run_rounds, Batch, Rounds, SpecReport};
+
+    const K: u32 = 4;
+    const VOCAB: u32 = 1000;
+
+    /// The device as `accept_ns::finish` leaves it: each round takes the next scripted (j, tokens
+    /// the round produced), emits up to the budget and through the first stop token, and does
+    /// nothing once finished.
+    struct Device {
+        script: std::vec::IntoIter<(usize, Vec<i32>)>,
+        stops: Vec<i32>,
+        remaining: i32,
+        finished: bool,
+        counters: Vec<u64>,
+        rounds: u64,
+        batches: Vec<u32>,
+    }
+
+    impl Device {
+        fn new(budget: i32, stops: &[i32], script: Vec<(usize, Vec<i32>)>) -> Self {
+            Self { script: script.into_iter(), stops: stops.to_vec(), remaining: budget, finished: budget <= 0,
+                counters: vec![0; K as usize], rounds: 0, batches: vec![] }
+        }
+    }
+
+    impl Rounds for Device {
+        fn batch(&mut self, n: u32) -> anyhow::Result<Batch> {
+            self.batches.push(n);
+            let stride = K as usize + 2;
+            let mut ring = vec![0i32; ROUND_BATCH as usize * stride];
+            let mut slot = 0;
+            for _ in 0..n {
+                if self.finished {
+                    continue;
+                }
+                let (j, e) = self.script.next().expect("the script ran out");
+                assert_eq!(e.len(), j + 1);
+                let (mut emitted, mut stop) = (0, false);
+                for &t in &e {
+                    if emitted >= self.remaining || stop {
+                        break;
+                    }
+                    stop |= self.stops.contains(&t);
+                    ring[slot * stride + 1 + emitted as usize] = t;
+                    emitted += 1;
+                }
+                ring[slot * stride] = emitted;
+                slot += 1;
+                self.remaining -= emitted;
+                self.finished = stop || self.remaining <= 0;
+                for c in &mut self.counters[..j] {
+                    *c += 1;
+                }
+                self.rounds += 1;
+            }
+            Ok(Batch { ring, slots: slot, finished: self.finished })
+        }
+
+        fn counters(&mut self) -> anyhow::Result<(Vec<u64>, u64)> {
+            Ok((self.counters.clone(), self.rounds))
+        }
+    }
+
+    #[test]
+    fn a_batch_never_replays_past_what_the_budget_could_need() {
+        assert_eq!(batch_rounds(100, K), ROUND_BATCH);
+        assert_eq!(batch_rounds(40, K), 8);
+        assert_eq!(batch_rounds(10, K), 2);
+        assert_eq!(batch_rounds(2, K), 1);
+        assert_eq!(batch_rounds(0, K), 1);
+        assert_eq!(batch_rounds(7, 1), 4);
+    }
+
+    /// Spec scenario "Budget ends inside a round": a budget of 10, 8 emitted by two rounds of 3
+    /// accepted drafts, and a third round that would accept all 4 emits 2 and finishes at 10.
+    #[test]
+    fn the_budget_ends_inside_a_round() {
+        let script = vec![(3, vec![1, 2, 3, 4]), (3, vec![5, 6, 7, 8]), (4, vec![9, 10, 11, 12, 13])];
+        let mut dev = Device::new(10, &[], script);
+        let out = run_rounds(&mut dev, K, 10, VOCAB).unwrap();
+        assert_eq!(out.tokens, (1..=10).collect::<Vec<u32>>());
+        assert_eq!((out.rounds, out.replays), (3, 3), "no round replayed past the budget");
+        assert_eq!(dev.batches, [2, 1]);
+        assert_eq!(out.accepted, [3, 3, 3, 1]);
+    }
+
+    /// Spec scenario "Stop token inside a round": the round's second token is a stop token, so
+    /// the run emits through it and finishes; the batch's later rounds replay and emit nothing.
+    #[test]
+    fn a_stop_token_inside_the_accepted_tokens_ends_the_run() {
+        let script = vec![(4, vec![1, 2, 3, 4, 5]), (3, vec![6, 99, 7, 8])];
+        let mut dev = Device::new(100, &[99], script);
+        let out = run_rounds(&mut dev, K, 100, VOCAB).unwrap();
+        assert_eq!(out.tokens, [1, 2, 3, 4, 5, 6, 99]);
+        assert_eq!((out.rounds, out.replays), (2, 8));
+        assert_eq!(out.accepted, [2, 2, 2, 1], "the accept kernel counts the round's j whatever it emits");
+    }
+
+    #[test]
+    fn a_ring_that_does_not_add_up_is_refused() {
+        struct Bad(Batch);
+        impl Rounds for Bad {
+            fn batch(&mut self, _: u32) -> anyhow::Result<Batch> { Ok(self.0.clone()) }
+            fn counters(&mut self) -> anyhow::Result<(Vec<u64>, u64)> { Ok((vec![0; 4], 1)) }
+        }
+        let ring = |count: i32, token: i32| { let mut r = vec![0; 6 * 8]; r[0] = count; r[1] = token; r };
+        for (batch, want) in [
+            (Batch { ring: ring(6, 1), slots: 1, finished: true }, "outside 0..=5"),
+            (Batch { ring: ring(1, 5000), slots: 1, finished: true }, "past the vocabulary"),
+            (Batch { ring: ring(1, 1), slots: 0, finished: false }, "emitted nothing"),
+            (Batch { ring: ring(1, 1), slots: 2, finished: true }, "counted 1 rounds"),
+        ] {
+            let e = run_rounds(&mut Bad(batch), K, 100, VOCAB).unwrap_err().to_string();
+            assert!(e.contains(want), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_report_carries_throughput_and_acceptance() {
+        let script = vec![(3, vec![1, 2, 3, 4]), (3, vec![5, 6, 7, 8]), (4, vec![9, 10, 11, 12, 13])];
+        let out = run_rounds(&mut Device::new(10, &[], script), K, 10, VOCAB).unwrap();
+        let r = SpecReport::new(K, true, 0.0, None, 40, 812.5, None, 777, &out, 0.25);
+        assert_eq!(r.output.len(), 11);
+        assert_eq!(r.output[0], 777);
+        assert_eq!((r.decode_tok_s, r.rounds), (40.0, 3));
+        assert!((r.mean_emitted_per_round - 10.0 / 3.0).abs() < 1e-12);
+        assert_eq!(r.acceptance, [1.0, 1.0, 1.0, 1.0 / 3.0]);
+        let lines = r.lines().join("\n");
+        assert!(lines.contains("40.00 tok/s") && lines.contains("3 rounds") && lines.contains("1.000 / 1.000 / 1.000 / 0.333"), "{lines}");
+        let json: serde_json::Value = serde_json::to_value(&r).unwrap();
+        for key in ["decode_tok_s", "rounds", "mean_emitted_per_round", "acceptance", "ttft_ms", "output"] {
+            assert!(json.get(key).is_some(), "{key} missing from {json}");
+        }
+        assert!(json.get("seed").is_none() && json.get("env").is_none() && json.get("mtp_prefill_ms").is_none());
+        assert!(lines.contains("812.5 ms to first token (40 prompt tokens, token by token)"), "{lines}");
+
+        // After prompt chunks, the MTP prefill's part of the time to first token.
+        let r = SpecReport::new(K, true, 0.0, None, 40, 812.5, Some(31.25), 777, &out, 0.25);
+        assert!(r.lines()[0].contains("40 prompt tokens in chunks; 31.2 ms of it the MTP prefill"), "{}", r.lines()[0]);
+        assert_eq!(serde_json::to_value(&r).unwrap()["mtp_prefill_ms"], 31.25);
+    }
+}

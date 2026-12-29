@@ -50,9 +50,14 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
   kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
   chunk. A prompt's output can differ from run to run at temperature 0, most likely because the routed experts' rows are added in the order they finish in (not confirmed).
+- **Speculative decoding** (SHA-775): `generate --mtp 4` decodes the fleet's 8 A/B prompts at 42.7 tok/s (29.8 to
+  57.1 by prompt) against vLLM's native MTP k=4 at 51.6, with the same acceptance by draft position (0.761 / 0.562 /
+  0.409 / 0.281 against 0.778 / 0.567 / 0.398 / 0.287) and, with `--token-by-token`, the same output ids as plain
+  decode. A round's 5-row verify pass is 63% of it and the drafts' `lm_head` reads 22% (SHA-781's 4-bit copy reads it in 1.49 ms instead of 3.75–3.86).
+  Timed at `aa5fe9b` ([docs/performance.md](docs/performance.md), section 1).
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
-  (SHA-916), GEMVs for 2 to 8 rows at once (SHA-979), the prompt kernels above and prompt chunks in `generate`. **In
-  progress:** MTP speculative decoding (SHA-775).
+  (SHA-916), GEMVs for 2 to 8 rows at once (SHA-979), the prompt kernels above, prompt chunks in `generate`, and MTP
+  speculative decoding (SHA-775).
 
 What each kernel is, how fast it is, and what changed it: **[docs/kernels.md](docs/kernels.md)**.
 
@@ -121,6 +126,8 @@ cargo run --release --features cuda -- generate /path/to/llama-3.1-8b --tokens 1
     --bench-prefill 2048,8192   # prompt in one prefill pass, then greedy decode, one graph per step
 cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
     --steps 48 --bench-prefill 4096,16384   # Flash Next: prompt in chunks of up to 16,384 tokens; --token-by-token feeds it through the decode graph
+cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp4 --tokens 128000,791,... \
+    --steps 256 --mtp 4 --json spec.json   # Flash Next speculative decode: 4 MTP drafts a round, checked in one 5-row pass; tok/s and acceptance by draft position
     # Llama: add --json bench.json for every timed step's ms (CUDA events), the median, tok/s and ceiling per context
 ( set -euo pipefail   # any failure (mktemp, request writer, engine) stops before grading
   t=$(mktemp -d)   # a new private directory, so the transcript can't be an existing file or link
@@ -194,6 +201,28 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   The default temperature of 0 selects greedy decoding. Full-checkpoint
   parity and throughput are pending. `weights` checks the checkpoint tensor by tensor, and
   `load-weights` copies its weights into GPU memory.
+- `generate --mtp K` (K from 1 to 4) decodes Flash Next speculatively with the checkpoint's MTP layer (SHA-775). Each
+  round drafts K tokens, checks them in one K + 1-row pass of the target, and keeps the drafts up to the first one the
+  target disagrees with, plus the target's own next token; the round runs as captured CUDA graphs, and the host reads
+  the emitted tokens once per batch of up to 8 rounds.
+  - Greedy output is plain decode's, token for token, from the same prompt state (`verify` checks this on a small
+    random checkpoint). Above temperature 0 the drafts are accepted by rejection sampling, and `--seed` makes a run
+    repeatable.
+  - `--mtp-index-share on|off`: whether drafts after the first reuse the first draft's indexer selection. The default
+    is the checkpoint's `index_share_for_mtp_iteration`, and on when the checkpoint does not set it, as vLLM serves the
+    model.
+  - Speculation needs the PLE table resident in GPU memory (`--ple resident`, the default with `--mtp`). With
+    `--ple disk` it is turned off with a message, and decode runs one token a step. Resident, the load copies about
+    105 GB and left 17.7 GiB of MemAvailable on spark-5 (probes `runs/2026-12-27-SHA-775-ple-resident-fit`), so
+    nothing else large fits beside it.
+  - The prompt goes in as chunks, then the MTP layer runs over it in groups of 8 positions; `--token-by-token` runs
+    both one position at a time. `--check`, `--bench-ctx` and `--bench-prefill` are refused with `--mtp`.
+  - It prints the time to first token and the MTP prefill's part of it, decode tok/s over the tokens after the first,
+    rounds and replays, mean tokens emitted per round, the acceptance rate at each draft position, and the output ids.
+    `--json` writes the same fields: `ttft_ms`, `mtp_prefill_ms`, `decode_tokens`, `decode_secs`, `decode_tok_s`,
+    `rounds`, `replays`, `mean_emitted_per_round`, `acceptance` and `output`, beside `drafts`, `index_share`,
+    `temperature`, `seed`, `prompt_tokens` and the host environment (`env`).
+  - Its speed and acceptance on the full checkpoint are not measured yet.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`, SHA-747),
   q/k/v projection bias (Qwen2, `attention_bias: true`).
 - Ignored today: sliding-window attention (Mistral v0.1) and DeepSeek-style dense-first layers.
