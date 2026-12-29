@@ -70,8 +70,8 @@ with more rows and a per-row lower bound on position, and it is also vLLM's (`df
 the source). The split count is re-derived for 48 SMs rather than copied: vLLM's 56 KB block fits once per SM and its
 128 blocks need three waves. Here a block streams its keys and values in tiles of 64 and keeps its output sums in
 registers, so it takes 33 KB and three fit per SM: 8 heads x 18 splits, all 144 blocks resident at once. From 7 rows
-the same block runs on the tensor cores (`mma.sync m16n8k16`): a pass is 0.07 ms faster at 7 rows and 0.14 at 8, and not
-below, because that form starts about 10 µs a layer higher and grows less with rows. Attention
+the same block runs on the tensor cores (`mma.sync m16n8k16`): a pass is 0.14 ms faster at 8 rows, 0.01 to 0.07 at 7, and
+no faster below, because that form starts about 10 µs a layer higher and grows less with rows. Attention
 reads 8.4 MB a layer, 32 µs at 262.6 GB/s.
 
 **D6a. Drafts are scored with the target's 4-bit head.** The 12-bit `lm_head` is 955.5 of the pass's 1,960 MB. The 4-bit copy is

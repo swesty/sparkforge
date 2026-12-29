@@ -14,8 +14,8 @@ pub const ATTN_THREADS: u32 = 128;
 /// Registers a thread of the attention kernel may take for the planned blocks to share an SM.
 pub const ATTN_REGS: u32 = 168;
 /// Fewest block rows whose attention runs on the tensor cores: they take about 10 us a layer more to start
-/// and grow less with rows. A pass gains 0.07 ms at 7 rows and 0.14 at 8, and nothing below (spark-5,
-/// sparkforge-probes `runs/2026-12-29-SHA-884-pass-pairs-2`).
+/// and grow less with rows. A pass gains 0.14 ms at 8 rows, 0.01 to 0.07 at 7 and nothing below (spark-5,
+/// sparkforge-probes `runs/2026-12-29-SHA-884-pass-pairs-2` and `-3`).
 pub const ATTN_TENSOR_ROWS: u32 = 7;
 /// The top-k kernels' threads, and the logits each holds in registers: a slice of 4,096 tokens.
 pub const TOPK_THREADS: u32 = 256;

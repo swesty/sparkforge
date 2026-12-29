@@ -16,7 +16,7 @@ which about 20 ms is drafting (75 measured, 20 estimated). DFlash2 drafts a whol
 - Check every kernel with `verify --drafter`, and the whole drafter against the reference implementation's outputs on
   the real checkpoint. Time the draft pass with `--bench`.
 
-**Expected effect on GB10.** None on `generate` yet. A draft pass takes about 6.3 ms at 5 rows with the target's 4-bit head
+**Expected effect on GB10.** None on `generate` yet. A draft pass takes 5.84 ms at 5 rows with the target's 4-bit head
 (measured on spark-5, against 5.3 ms at the peak read rate). Once wired in, the estimate is about 55 tok/s at 4 drafts over
 the same prompts (unverified, probes `category_model.py`), against 31 for plain decode. That is still below vLLM's 60,
 because sparkforge's verify pass grows from 45 to 67 ms between 5 and 8 rows; SHA-1432 works on that pass.

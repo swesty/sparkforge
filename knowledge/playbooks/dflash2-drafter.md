@@ -5,7 +5,7 @@ Author: swesty
 
 # Playbook: DFlash2 block drafter (Flash Next)
 
-Last checked: 2026-12-28 (sparkforge `699cf2b` plus SHA-884's drafter; published work looked up the same day, from
+Last checked: 2026-12-29 (sparkforge `353645b` plus SHA-884's drafter; published work looked up 2026-12-28, from
 2025-01-01). Labels and source names are defined in [../README.md](../README.md); hardware numbers are in
 [../gb10.md](../gb10.md).
 
@@ -24,42 +24,46 @@ the bytes.
 
 ## Current best on GB10
 
-Whole pass as one PDL-chained graph of 82 launches: context for the round's rows, the block, `lm_head` and the selector
-(measured: probes:runs/2026-12-29-SHA-884-drafter-bench-3ctas, spark-5, CUDA 13.0, 2,048-position window).
+Whole pass as one PDL-chained graph of 82 launches: context for the round's rows, the block, the 4-bit `lm_head` and the
+selector. Means of 12 rounds (measured: probes:runs/2026-12-29-SHA-884-pass-pairs-3, spark-5, CUDA 13.0, 2,048-position window).
 
 | block rows | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---|---|---|---|---|---|---|
-| ms | 8.33 | 8.36 | 8.36 | 8.54 | 8.78 | 9.02 | 9.36 |
-| GB/s | 240 | 239 | 240 | 234 | 228 | 222 | 214 |
+| ms | 5.74 | 5.72 | 5.79 | 5.84 | 6.04 | 6.22 | 6.26 |
+| GB/s | 245 | 246 | 242 | 240 | 233 | 226 | 224 |
 
-Kernels alone, same run, µs a launch:
+With the 12-bit head and the first shapes it took 8.33 to 9.36 ms (measured: probes:runs/2026-12-29-SHA-884-drafter-bench-3ctas).
+
+Kernels alone, µs a launch (measured: probes:runs/2026-12-29-SHA-884-drafter-pr-bench). Use them to see where the bytes go,
+not to choose shapes (see "How to measure"):
 
 | kernel | launches a pass | 5 rows | GB/s | 8 rows | GB/s |
 |---|---|---|---|---|---|
-| `gemv_lm_head_m4` / `_m7` | 1 | 3,817.6 | 250 | 3,829.4 | 250 |
-| `dflash_gemv_gate_up` | 5 | 327.2 | 240 | 339.7 | 232 |
-| `dflash_gemv_fc` (input staged in tiles from 4 rows) | 1 | 320.4 | 205 | 391.8 | 167 |
-| `dflash_gemv_ctx_kv` | 1 | 225.9 | 232 | 236.6 | 222 |
-| `dflash_gemv_down` | 5 | 196.3 | 200 | 255.4 | 154 |
-| `dflash_gemv_qkv` | 5 | 135.7 | 232 | 148.5 | 212 |
-| `dflash_gemv_o_proj` | 5 | 108.5 | 193 | 133.3 | 157 |
-| `dflash_attn` + `dflash_attn_merge` | 5 + 5 | 60.8 + 4.1 | 138 | 86.6 + 4.1 | 97 |
-| `dflash_gemv_conv_deltas` | 10 | 20.6 | 159 | 28.7 | 114 |
-| `dflash_topk` + `_merge` + `dflash_select` | 1 each | 13.4 + 6.1 + 8.2 | – | 18.4 + 6.1 + 16.6 | – |
+| `gemv_lm_head_draft_m4` / `_m7` | 1 | 1,449.3 | 247 | 1,540.1 | 232 |
+| `dflash_gemv_gate_up` | 5 | 318.3 | 247 | 323.5 | 243 |
+| `dflash_gemv_fc` (input in tiles from 4 rows) | 1 | 265.0 | 247 | 293.4 | 223 |
+| `dflash_gemv_ctx_kv` | 1 | 210.8 | 249 | 218.1 | 240 |
+| `dflash_gemv_down` (input in tiles from 7 rows) | 5 | 163.1 | 241 | 172.4 | 228 |
+| `dflash_gemv_qkv` | 5 | 132.2 | 238 | 139.1 | 226 |
+| `dflash_gemv_o_proj` (input in tiles from 7 rows) | 5 | 88.7 | 237 | 99.7 | 210 |
+| `dflash_attn` (tensor cores from 7 rows) + `dflash_attn_merge` | 5 + 5 | 51.2 + 4.1 | 164 | 71.7 + 4.1 | 117 |
+| `dflash_gemv_conv_deltas` | 10 | 20.1 | 163 | 27.6 | 119 |
+| `dflash_topk` + `_merge` + `dflash_select` | 1 each | 12.3 + 6.1 + 8.2 | – | 22.2 + 6.1 + 12.5 | – |
 
-The prompt's last 2,048 positions go through `gemm_dflash_fc` (2.15 ms), `gemm_dflash_ctx_kv` (1.67 ms) and the norm,
-rotary and append kernels (0.45 ms), 4.3 ms summed over kernels timed alone (measured, same run).
+The prompt's last 2,048 positions go through `gemm_dflash_fc` (2.24 ms), `gemm_dflash_ctx_kv` (1.67 ms) and the norm,
+rotary and append kernels (0.43 ms), 4.3 ms summed over kernels timed alone (measured, same run).
 
 ## What the measurements say
 
-- **The pass is `lm_head` and dense GEMVs.** At 5 rows it is 0.9 ms above its byte floor (measured). Attention accounts
-  for about 0.16 ms of that: (64.9 − 32) µs × 5 (inference from the two times).
+- **The pass is `lm_head` and dense GEMVs.** At 5 rows it is 0.5 ms above its byte floor (measured). Attention accounts
+  for about 0.12 ms of that: (55.3 − 32) µs × 5 (inference from the two times).
 - **Attention waits on memory, not on tensor-core work.** With two blocks per SM, 17–19% of warp slots were occupied and
   the largest stall was the long scoreboard, 32% (measured: probes:runs/2026-12-29-SHA-884-drafter-attn-ncu; that run
   has `cpu_shared: yes`, so use its shares, not its times).
 - **Choosing the draft count is a question about the verify pass.** With the times above and vLLM's acceptance, the
-  estimate for four prompt categories is 39.6, 47.7, 50.8, 52.8, 50.4, 48.2 and 44.8 tok/s at 1 to 7 drafts (unverified:
-  probes:SHA-884-dflash2-acceptance/category_model.py, isolated verify kernels plus 2 ms a row).
+  estimate for four prompt categories is 42.0, 50.3, 53.2, 55.1, 52.3, 49.9 and 46.4 tok/s at 1 to 7 drafts (unverified:
+  probes:SHA-884-dflash2-acceptance/category_model.py, isolated verify kernels plus 2 ms a row, and the 4-bit head assumed
+  to lose no acceptance).
 
 ## Rounding, and what "matches vLLM" can mean
 
@@ -70,8 +74,8 @@ probes:SHA-884-dflash2-reference/README.md).
   output by up to 0.044 of the row's largest value from the same input, and by 0.129 when the block runs through. It
   also changes a draft in 5 of the 16 blocks.
 - **sparkforge is as close as that.** Each layer alone is within 0.054 and the run-through block within 0.122. From the
-  recorded inputs all 88 drafts are equal. Run through, 4 of the 16 blocks change a draft (measured:
-  probes:runs/2026-12-29-SHA-884-drafter-recorded).
+  recorded inputs all 88 drafts are equal. Run through, 5 of the 16 blocks change a draft (measured:
+  probes:runs/2026-12-29-SHA-884-drafter-pr-recorded).
 - **`torch.topk` has no tie rule.** Two tokens with equal logits at the 16th place can swap, and the selector can then
   choose the other one. sparkforge keeps the lower id.
 - **Rounding points that matter to copy** (code: `src/drafter/codegen.rs`, design D11 of `add-dflash2-drafter`): cosine
@@ -87,7 +91,7 @@ probes:SHA-884-dflash2-reference/README.md).
 | The input read directly for the other matrices, grid unchanged | not adopted. Alone, `ctx_kv` is 4 to 11% faster and `conv_deltas` 8 to 22% at every block size, but the whole pass is slower: +48 ± 5 µs at 5 rows, +241 ± 23 at 7, +229 ± 25 at 8 (16 alternating pairs). The cause is not known. `qkv` and `gate_up` gain nothing reliable even alone | measured: probes:runs/2026-12-29-SHA-884-gemv-shapes-2, probes:runs/2026-12-29-SHA-884-pass-pairs |
 | 4 or 16 warps a block, or one row a warp, for those four | no shape beats the plan at every block size on `qkv` or `gate_up`; 16 warps are up to 29% slower at 8 rows | measured: same run |
 | Staging the input in tiles for the other matrices | at 7 and 8 rows whole rows are faster: `conv_deltas` 27.9 against 40.3 µs at 8, `ctx_kv` 222.5 against 236.4, `qkv` 140.3 against 148.3, `gate_up` 319.2 against 331.8. The plan stages whole rows, or none | measured: probes:runs/2026-12-29-SHA-884-gemv-shapes |
-| Attention's scores and weighted sums on the tensor cores (`mma.sync m16n8k16`), same tiles, masks and splits, 133 registers and still three blocks per SM | adopted from 7 rows, where the whole pass is 72 ± 23 µs faster, and 137 ± 25 at 8. No gain below (+14 ± 12 at 5). Alone, µs a layer at 2 / 5 / 7 / 8 rows: 59.4 / 64.6 / 69.9 / 75.7 against 49.5 / 53.8 / 69.4 / 86.4 on CUDA cores: it starts about 10 µs higher and grows less with rows | measured: probes:runs/2026-12-29-SHA-884-pass-pairs-2, probes:runs/2026-12-29-SHA-884-drafter-attn-pair |
+| Attention's scores and weighted sums on the tensor cores (`mma.sync m16n8k16`), same tiles, masks and splits, 133 registers and still three blocks per SM | adopted from 7 rows. At 8 the whole pass is 137 ± 25 and 142 ± 21 µs faster in two runs; at 7, 72 ± 23 in one and 13 ± 10 in the other. No gain below (+14 ± 12 and +3 ± 9 at 5). Alone, µs a layer at 2 / 5 / 7 / 8 rows: 59.4 / 64.6 / 69.9 / 75.7 against 49.5 / 53.8 / 69.4 / 86.4 on CUDA cores: it starts about 10 µs higher and grows less with rows | measured: probes:runs/2026-12-29-SHA-884-pass-pairs-2, `…-pass-pairs-3`, `…-drafter-attn-pair` |
 | One packed K/V matrix for the five layers' context instead of five GEMVs | adopted from vLLM, 226 µs at 5 rows; five separate GEMVs were not timed | measured, same run; code |
 
 ## Published, not yet tried on GB10
@@ -101,7 +105,7 @@ probes:SHA-884-dflash2-reference/README.md).
 ## Open questions
 
 - **Does an 8-row block accept more than a 5-row one at 4 drafts?** Later rows change earlier ones. Three more drafter
-  rows cost 0.8 ms. Decision experiment: both on the same prompts once `generate --drafter` exists (stops the lane).
+  rows cost 0.4 ms. Decision experiment: both on the same prompts once `generate --drafter` exists (stops the lane).
 - **Why do direct reads slow an overlapped pass?** Every drafter GEMV tried is slower with them in the graph, though most are
   faster alone. Decision experiment: Nsight Systems node traces of the two passes at 7 rows, to see which nodes lengthen.
 - **Does the target's verify pass gain from the same shape?** Its 2,560-row projections (`gemv_gdn_out_proj`,

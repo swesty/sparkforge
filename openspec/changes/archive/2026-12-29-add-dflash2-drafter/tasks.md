@@ -27,15 +27,15 @@
 
 ## 5. Timing
 
-- [ ] 5.1 Time each kernel and the whole pass as one captured graph at every block size with `--bench`
-- [ ] 5.2 Run `verify configs/qwen3.8-flash-next-nvfp4.json --drafter configs/qwen3.8-flash-next-dflash2.json --bench` on spark-5 with `tools/save-run.sh` (needs `gpu_shared: no` and `cpu_shared: no`); record host, CUDA version and the pass time in the PR, rerun the draft-count estimate with it, and stop for a decision if the 5-row pass takes more than 20 ms
+- [x] 5.1 Time each kernel and the whole pass as one captured graph at every block size with `--bench`
+- [x] 5.2 Run `verify configs/qwen3.8-flash-next-nvfp4.json --drafter configs/qwen3.8-flash-next-dflash2.json --bench` on spark-5 with `tools/save-run.sh` (needs `gpu_shared: no` and `cpu_shared: no`); record host, CUDA version and the pass time in the PR, rerun the draft-count estimate with it, and stop for a decision if the 5-row pass takes more than 20 ms
 - [x] 5.3 Build the `mma.sync` form of attention and time it against the CUDA-core one; done when the faster one ships at each block size and the playbook records both numbers
 - [x] 5.4 Raise the bandwidth of `down`, `o_proj` and `fc` (193-205 GB/s against the head's 250), by timing other block shapes, with Nsight Compute if none helps; done when each change is kept or rejected on a measured time
-- [ ] 5.5 Score drafts with the target's 4-bit head where it has one: the pass binds its kernels, they wait for the kernel before them, and `verify --drafter --draft-head --bench` passes with the new pass times recorded
+- [x] 5.5 Score drafts with the target's 4-bit head where it has one: the pass binds its kernels, they wait for the kernel before them, and `verify --drafter --draft-head --bench` passes with the new pass times recorded
 
 ## 6. Documentation
 
-- [ ] 6.1 Add `knowledge/playbooks/dflash2-drafter.md` (bytes, measured times, vLLM's kernel as published work, open questions), its row in `knowledge/README.md` and in the planning skill's table, and the kernels in `docs/kernels.md`; `cargo test --test knowledge` and `cargo test --test kernel_planning_skill` pass
+- [x] 6.1 Add `knowledge/playbooks/dflash2-drafter.md` (bytes, measured times, vLLM's kernel as published work, open questions), its row in `knowledge/README.md` and in the planning skill's table, and the kernels in `docs/kernels.md`; `cargo test --test knowledge` and `cargo test --test kernel_planning_skill` pass
 
 ## Workflow follow-up
 

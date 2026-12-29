@@ -118,7 +118,8 @@ Every row has the one-row kernel's bits:
 Those kernels loaded one K tile per group at 2 to 4 rows and four at 5 to 8. SHA-884 changed them to two, except at
 4 rows, where one stays, after alternating launches of all three forms in one process (mean µs; measured:
 probes:SHA-781-draft-head/pair-2026-12-29.txt, repeated in two more processes). At 4 rows the whole DFlash2 pass agrees:
-68 ± 9 µs faster with one tile (measured: probes:runs/2026-12-29-SHA-884-pass-pairs).
+68 ± 9 µs faster with one tile (measured: probes:runs/2026-12-29-SHA-884-pass-pairs). `verify` then gives 1,438, 1,460, 1,476,
+1,527, 1,546, 1,561 and 1,599 µs at 2 to 8 rows (measured: probes:runs/2026-12-29-SHA-884-head4-pr-bench).
 
 | M | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
 |---|---|---|---|---|---|---|---|---|

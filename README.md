@@ -173,7 +173,13 @@ nothing falls back on its own (rerun with `--bf16-storage checkpoint`).
 `--draft-head` (on `plan`, `emit`, `verify` and `load-weights`; off by default) adds a 4-bit (NVFP4) copy of a BF16
 `lm_head` for a speculative drafter to read, quantized while the checkpoint loads. The model's own head is unchanged and
 still picks every emitted token, so a worse draft costs an accepted token and never changes the output. On Flash Next the
-copy is 357.6 MB, against 955.5 MB for the 12-bit head. `generate` has no option yet: no drafter reads the copy.
+copy is 357.6 MB, against 955.5 MB for the 12-bit head. `generate` has no option yet: only
+`verify --drafter` reads the copy.
+
+`verify <target config> --drafter configs/qwen3.8-flash-next-dflash2.json` checks the kernels of the DFlash2 block drafter
+against the target, and with `--bench` times its draft pass: 5.84 ms for 4 drafts with `--draft-head`.
+`verify-weights <target> --drafter <dir> --recording <dir>` compares the drafter with vLLM's recorded outputs. `generate`
+does not use the drafter yet.
 
 `--hc-one-pass` (on `plan`, `emit`, `verify` and `generate`; off by default) runs the prompt's HyperConnection combine and
 down product in one kernel. It makes a 16,384-token prefill about 0.14 s faster, but it rounds at a different point than

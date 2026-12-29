@@ -27,7 +27,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | MoE router + top-k | 20.3–20.4 µs, 129 GB/s (Flash Next, after SHA-942's top-k and SHA-1341's bench change; 16.3 before both) | – | PR #34 (SHA-758) | SHA-942: 64 CTAs at 23% occupancy |
 | MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 167.0–167.3 µs, 3 launches, and 162.1–165.6 µs a layer PDL-chained (145.0–148.0 and 136.3–142.6 before SHA-804's bench change); Qwen3-30B-A3B 323–332 µs | loads alone 147–151 µs | PR #34, #39 (SHA-842) | none planned: SHA-804 found no faster version of the two kernels; one merged persistent kernel is untried and worth at most 0.4–0.6 ms a step (inference) |
 | Sampler (greedy and Gumbel-max temperature), `argmax_advance` | 22.6 µs for the pair, vocabulary 248,320 | – | SHA-774 (branch) | SHA-962 |
-| DFlash2 drafter (`dflash_*`, not yet called by the engine) | whole pass 8.54 ms at 5 block rows (234 GB/s), 8.33 at 2 and 9.36 at 8 | 7.6 ms at 262.6 GB/s | SHA-884 | the engine side of SHA-884: taps, `generate --drafter`, draft count (`knowledge/playbooks/dflash2-drafter.md`) |
+| DFlash2 drafter (`dflash_*`, not yet called by the engine) | with the 4-bit draft head, whole pass 5.84 ms at 5 block rows (240 GB/s), 5.74 at 2 and 6.26 at 8 | 5.3 ms at 262.6 GB/s | SHA-884 | the engine side of SHA-884: taps, `generate --drafter`, draft count (`knowledge/playbooks/dflash2-drafter.md`) |
 | PDL on the decode graph | −0.56 ms per token at 4K | est. 0.24–0.76 ms | branch for SHA-948, not merged | two follow-up tests in the SHA-948 comment |
 
 ### Prefill kernels
@@ -177,6 +177,19 @@ spark-5). Attention with 12 splits per KV head (two blocks per SM) against 18 (t
 
 The third block fills more of the SM but does not shorten the pass: attention is about 4% of it and waits on memory.
 
+Those passes used the 12-bit `lm_head`. The shapes below were then chosen by alternating whole passes in one process, µs a pass
+against the form not chosen (probes `SHA-884-pass-pairs/`, nothing else on the GPU or CPU):
+
+| choice | 5 rows | 8 rows |
+|---|---|---|
+| two weight rows a warp for `fc`, `o_proj`, `down`, not one | −286 ± 11 | −550 ± 15 |
+| their input staged in shared memory, not read through L1 and L2 | −235 ± 10 | −319 ± 31 |
+| the same for `ctx_kv` and `conv_deltas` | −48 ± 5 | −229 ± 25 |
+| attention on the tensor cores from 7 rows | – | −142 ± 21 |
+
+The 4-bit head takes 1.45 ms where the 12-bit one took 3.8. A pass now takes 5.84 ms at 5 rows and 6.26 at 8
+(`runs/2026-12-29-SHA-884-pass-pairs-3`).
+
 ### Decode step, whole model
 
 | ticket | change | decode at 4K |
@@ -207,7 +220,8 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
 - `embed_gather`, `argmax_advance` — the step's token lookup and greedy choice on the GPU; `argmax_advance` also
   records the token and advances the device-side position, so one captured graph replays every step.
 - `dflash_attn_m<rows>` + `dflash_attn_merge` — the drafter's windowed attention: every block row attends to the last
-  2,048 positions and to the whole block. One block per (KV head, split) serves all 4 × rows query rows. After vLLM's
+  2,048 positions and to the whole block. One block per (KV head, split) serves all 4 × rows query rows. From 7 rows it
+  runs on the tensor cores (`mma.sync`). After vLLM's
   `dflash_attn.cu`.
 - `dflash_conv_in`, `dflash_conv_out`, `dflash_block_append`, `dflash_context_append`, `dflash_rotary`, `dflash_topk`,
   `dflash_topk_merge`, `dflash_select` — the drafter's convolutions with their norms, its ring cache and its candidate
@@ -233,8 +247,8 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
 - `gemv_lm_head_draft` and, with `--verify-rows`, `gemv_lm_head_draft_m<M>` (only with `--draft-head`) — the dense NVFP4
   GEMV over a 4-bit copy of a BF16 `lm_head`, for a drafter. The loader makes the copy (`load_plan::quantize_nvfp4`): vLLM's
   global scale, and per 16 weights the E4M3 scale with the least squared error among the 8 around the block's largest value.
-  The decode program never binds it. On spark-5 it takes 1.485 ms at one row (241 GB/s) and 1.44 to 1.70 ms at 2 to 8
-  (sparkforge-probes `runs/2026-12-29-SHA-781-draft-head-bench`), against 3.8 ms for the 12-bit head.
+  The decode program never binds it; the DFlash2 drafter does. On spark-5 it takes 1.491 ms at one row (240 GB/s) and 1.44 to
+  1.60 ms at 2 to 8 (sparkforge-probes `runs/2026-12-29-SHA-884-head4-pr-bench`), against 3.8 ms for the 12-bit head.
 - `hc_down_pre_m<M>`, then `gemv_hc_down_inject_m<M>` or `gemv_hc_down_final_m<M>` (M = 2..8, only with `--verify-rows`) —
   the HyperConnection down for the M tokens of a speculative verify pass, as two kernels. The first combines and
   normalizes each token's 4 streams once, one CTA per token and stream. The second runs one CTA per output row, which
