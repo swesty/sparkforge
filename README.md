@@ -170,6 +170,11 @@ same under `auto` as under `checkpoint`, which keeps every matrix as the checkpo
 64 such weights in a row, or more than one per 512 overall, fails the load with a message naming it under either;
 nothing falls back on its own (rerun with `--bf16-storage checkpoint`).
 
+`--draft-head` (on `plan`, `emit`, `verify` and `load-weights`; off by default) adds a 4-bit (NVFP4) copy of a BF16
+`lm_head` for a speculative drafter to read, quantized while the checkpoint loads. The model's own head is unchanged and
+still picks every emitted token, so a worse draft costs an accepted token and never changes the output. On Flash Next the
+copy is 357.6 MB, against 955.5 MB for the 12-bit head. `generate` has no option yet: no drafter reads the copy.
+
 `--hc-one-pass` (on `plan`, `emit`, `verify` and `generate`; off by default) runs the prompt's HyperConnection combine and
 down product in one kernel. It makes a 16,384-token prefill about 0.14 s faster, but it rounds at a different point than
 decode does. It stays off until a full accuracy benchmark passes (SHA-1430).

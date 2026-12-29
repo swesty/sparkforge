@@ -64,14 +64,22 @@ pub fn check_fp4_shape(n: usize, k: usize) -> Result<()> {
 /// Repacks an `n` x `k` NVFP4 weight stored as `[n, k/2]` bytes into the GEMV tile layout, writing
 /// the same number of bytes to `out`.
 pub fn pack_fp4(w: &[u8], n: usize, k: usize, out: &mut [u8]) -> Result<()> {
+    ensure!(out.len() == w.len(), "NVFP4 weight of {n} x {k} needs {} bytes in and out, got {} and {}", n * k / 2, w.len(), out.len());
+    pack_fp4_tiles(w, n, k, 0..k / TILE_K, out)
+}
+
+/// `pack_fp4` of the K tiles `kts` alone: `out` is that contiguous part of the packed matrix.
+pub fn pack_fp4_tiles(w: &[u8], n: usize, k: usize, kts: std::ops::Range<usize>, out: &mut [u8]) -> Result<()> {
     check_fp4_shape(n, k)?;
     let kh = k / 2;
-    ensure!(w.len() == n * kh && out.len() == w.len(), "NVFP4 weight of {n} x {k} needs {} bytes in and out, got {} and {}", n * kh, w.len(), out.len());
-    let order: Vec<usize> = (0..TILE_BYTES).map(tile_byte).collect();
     let n_tiles = n / TILE_N;
-    for kt in 0..k / TILE_K {
+    ensure!(kts.end <= k / TILE_K, "K tiles {kts:?} of a {n} x {k} NVFP4 weight, which has {}", k / TILE_K);
+    ensure!(w.len() == n * kh && out.len() == kts.len() * n_tiles * TILE_BYTES,
+        "K tiles {kts:?} of a {n} x {k} NVFP4 weight need {} bytes in and {} out, got {} and {}", n * kh, kts.len() * n_tiles * TILE_BYTES, w.len(), out.len());
+    let order: Vec<usize> = (0..TILE_BYTES).map(tile_byte).collect();
+    for (i, kt) in kts.enumerate() {
         for nt in 0..n_tiles {
-            let dst = &mut out[(kt * n_tiles + nt) * TILE_BYTES..][..TILE_BYTES];
+            let dst = &mut out[(i * n_tiles + nt) * TILE_BYTES..][..TILE_BYTES];
             for (d, &src) in dst.iter_mut().zip(&order) {
                 // Source (packed K row, N) within the tile -> checkpoint byte [n][k/2].
                 let (kr, nc) = (src / TILE_N, src % TILE_N);
@@ -82,7 +90,8 @@ pub fn pack_fp4(w: &[u8], n: usize, k: usize, out: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// The inverse of `pack_fp4`: the checkpoint's `[n, k/2]` bytes from the tile layout.
+/// The inverse of `pack_fp4`: the checkpoint's `[n, k/2]` bytes from the tile layout. A run of whole K
+/// tiles (`pack_fp4_tiles`) is itself a packed matrix of its K values, so this unpacks one too.
 pub fn unpack_fp4(packed: &[u8], n: usize, k: usize, out: &mut [u8]) -> Result<()> {
     check_fp4_shape(n, k)?;
     let kh = k / 2;
@@ -129,12 +138,19 @@ pub fn s0e5m3_is_normal(b: u8) -> bool {
 
 /// Rewrites `[n, k/16]` E4M3 scales as `(k/16, n)` S0E5M3 bytes.
 pub fn scales_s0e5m3(sf: &[u8], n: usize, k: usize, out: &mut [u8]) -> Result<()> {
+    ensure!(out.len() == sf.len(), "NVFP4 scales of {n} x {k} need {} bytes in and out", n * (k / TILE_K));
+    scales_s0e5m3_tiles(sf, n, k, 0..k / TILE_K, out)
+}
+
+/// `scales_s0e5m3` of the K tiles `kts` alone: `out` is that contiguous part of the rewritten scales.
+pub fn scales_s0e5m3_tiles(sf: &[u8], n: usize, k: usize, kts: std::ops::Range<usize>, out: &mut [u8]) -> Result<()> {
     ensure!(k % TILE_K == 0, "{k} inputs aren't whole 16-element scale blocks");
     let ks = k / TILE_K;
-    ensure!(sf.len() == n * ks && out.len() == sf.len(), "NVFP4 scales of {n} x {k} need {} bytes in and out", n * ks);
+    ensure!(kts.end <= ks && sf.len() == n * ks && out.len() == kts.len() * n,
+        "K tiles {kts:?} of the NVFP4 scales of {n} x {k} need {} bytes in and {} out", n * ks, kts.len() * n);
     for r in 0..n {
-        for c in 0..ks {
-            out[c * n + r] = match e4m3_to_s0e5m3(sf[r * ks + c]) {
+        for c in kts.clone() {
+            out[(c - kts.start) * n + r] = match e4m3_to_s0e5m3(sf[r * ks + c]) {
                 Ok(v) => v,
                 Err(e) => bail!("row {r}, scale block {c}: {e}"),
             };

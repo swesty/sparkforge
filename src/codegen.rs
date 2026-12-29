@@ -4159,7 +4159,7 @@ fn fp4_width_source(entry: &str, g: &crate::plan::GemvPlan, f: &crate::plan::Fp4
     assert_eq!(GEMV_FP4.matches(consts).count(), 1, "GEMV_FP4 declares its splits once");
     let ns = one[..split].replacen(&format!("SPLITS = {}, KT_PER_SPLIT = {};", f.splits, f.kt_per_split),
         &format!("SPLITS = {}, KT_PER_SPLIT = {}, M = {};", f.splits, f.kt_per_split, g.rows), 1);
-    ns + &fill(GEMV_FP4_ROWS_KERNEL, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.into()), ("UNROLL", FP4_UNROLL.min(f.kt_per_split).to_string())])
+    ns + &fill(GEMV_FP4_ROWS_KERNEL, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.into()), ("UNROLL", fp4_unroll(g, f).to_string())])
 }
 
 /// Argument names of every NVFP4 GEMV, dense or grouped (a dense one ignores `experts`; with one
@@ -4168,6 +4168,14 @@ pub const FP4_ARGS: [&str; 8] = ["W", "SF", "gscale", "experts", "x", "y", "part
 
 /// Deepest K-tile unroll of the NVFP4 GEMV: 4 independent 16-byte loads in flight per lane.
 pub const FP4_UNROLL: u32 = 4;
+
+/// K tiles `g`'s kernel loads per group: [`FP4_UNROLL`], but 1 for the draft head at up to 4 rows. Its warps each stream
+/// 160 tiles, so enough loads are in flight without groups, and the registers saved let one more block fit on an SM of
+/// GB10 (40 registers for 48 at one row, 80 for 104 at four): 1,427 us for 1,479 at one row and 1,457 for 1,495 at four
+/// (spark-5, sparkforge-probes `SHA-781-draft-head/shapes-2026-12-29.txt`). From 5 rows no more blocks fit.
+fn fp4_unroll(g: &crate::plan::GemvPlan, f: &crate::plan::Fp4Gemv) -> u32 {
+    if g.linear == crate::plan::DRAFT_HEAD && g.rows <= 4 { 1 } else { FP4_UNROLL.min(f.kt_per_split) }
+}
 
 fn fp4_source(entry: &str, g: &crate::plan::GemvPlan, f: &crate::plan::Fp4Gemv) -> String {
     let seg = match f.segments.as_slice() {
@@ -4181,7 +4189,7 @@ fn fp4_source(entry: &str, g: &crate::plan::GemvPlan, f: &crate::plan::Fp4Gemv) 
     fill(GEMV_FP4, &[("NS", format!("{entry}_ns")), ("ENTRY", entry.into()), ("N", g.n.to_string()), ("K", g.k.to_string()),
         ("SPLITS", f.splits.to_string()), ("KTPS", f.kt_per_split.to_string()), ("GROUPED", (f.experts > 0).to_string()),
         ("GS_STRIDE", f.gscale_stride.to_string()), ("X_STRIDE", f.x_stride.to_string()), ("ROW", row.into()), ("SEG", seg),
-        ("UNROLL", FP4_UNROLL.min(f.kt_per_split).to_string()),
+        ("UNROLL", fp4_unroll(g, f).to_string()),
         ("TILE_SEGMENTS", f.segments.iter().all(|s| s.end % crate::plan::FP4_TILE_N == 0).to_string())])
 }
 
@@ -4433,6 +4441,20 @@ pub fn leaky_width_module(p: &Plan, g: &crate::plan::GemvPlan, from: u32, into: 
     let smem = if g.bf12 { g.smem_bytes } else { Staging::Whole.smem_bytes(g) };
     let kernels = vec![KernelEntry { entry, file: "model.cu".into(), grid: [g.grid, 1, 1], block: g.warps_per_block * 32, dyn_smem: smem, status: "generated", args }];
     Generated { arch: p.target.arch.into(), cache_key: format!("leaky-{}-m{}", g.linear, g.rows), files: vec![("model.cu".into(), src)], kernels, pdl: vec![] }
+}
+
+/// A standalone module holding only the kernels of `p`'s 4-bit draft head
+/// ([`Plan::with_draft_head`]): one row, then its widths. None without one.
+pub fn draft_head_module(p: &Plan) -> Option<Generated> {
+    let f = p.draft_head()?.fp4.as_ref()?;
+    let mut src = fill(PRELUDE, &[("MODEL", p.model.arch.clone()), ("ARCH", p.target.arch.into())]) + FP4_HELPERS;
+    let mut kernels = vec![];
+    for g in p.gemv.iter().chain(&p.gemv_widths).filter(|g| g.linear == crate::plan::DRAFT_HEAD) {
+        let entry = if g.rows == 1 { format!("gemv_{}", g.linear) } else { format!("gemv_{}_m{}", g.linear, g.rows) };
+        src += &if g.rows == 1 { fp4_source(&entry, g, f) } else { fp4_width_source(&entry, g, f) };
+        kernels.push(fp4_entry(entry, f));
+    }
+    Some(Generated { arch: p.target.arch.into(), cache_key: "draft-head".into(), files: vec![("model.cu".into(), src)], kernels, pdl: vec![] })
 }
 
 pub use crate::plan::{staging_tile, Staging, STAGING_TILE};
@@ -5389,6 +5411,13 @@ pub fn generate(p: &Plan) -> Generated {
             kernels.push(KernelEntry { entry: o.name.clone(), file: "model.cu".into(), grid: [grid, 1, 1], block, dyn_smem: 0, status: "planned", args: vec![] });
         }
         mx8_gemm_kernels(p, &mut src, &mut kernels);
+        // The 4-bit copy of lm_head is no decode op, so no op above emitted it.
+        if let Some((g, f)) = p.draft_head().and_then(|g| g.fp4.as_ref().map(|f| (g, f))) {
+            let entry = format!("gemv_{}", g.linear);
+            if !std::mem::replace(&mut helpers, true) { src += FP4_HELPERS; }
+            src += &fp4_source(&entry, g, f);
+            kernels.push(fp4_entry(entry, f));
+        }
         width_kernels(p, &mut src, &mut kernels);
         router_width_kernels(p, &mut src, &mut kernels);
         moe_mixed_width_kernels(p, &mut src, &mut kernels);
