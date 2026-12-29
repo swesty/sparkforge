@@ -3,16 +3,20 @@
 //! its generated GEMV on it at one row. The scores are held to an f64 product of codes and scales
 //! quantized on the host; the distance to the BF16 matrix's own product is the copy's quantization
 //! error, reported and not judged. The whole model is not loaded, so it runs beside other GPU users.
-use crate::config::ModelSpec;
-use crate::load_plan::{self, Bf12Pass, PleMode};
-use crate::plan;
-use crate::reference::{bf2f, f2bf};
-use crate::runtime::Engine;
-use crate::weights::{self, Checkpoint};
-use anyhow::{ensure, Context, Result};
-use cudarc::driver::{LaunchConfig, PushKernelArg};
+#[cfg(feature = "cuda")]
+use {
+    crate::config::ModelSpec,
+    crate::load_plan::{self, Bf12Pass, PleMode},
+    crate::plan,
+    crate::reference::{bf2f, f2bf},
+    crate::runtime::Engine,
+    crate::weights::{self, Checkpoint},
+    anyhow::{ensure, Context, Result},
+    cudarc::driver::{LaunchConfig, PushKernelArg},
+};
 
 /// What the check found.
+#[cfg(feature = "cuda")]
 pub struct Report {
     pub bytes: u64,
     pub load_secs: f64,
@@ -25,6 +29,7 @@ pub struct Report {
     pub quant_rms: f64,
 }
 
+#[cfg(feature = "cuda")]
 impl Report {
     pub fn line(&self) -> String {
         format!("draft head: {:.1} MB quantized to NVFP4 and copied in {:.2} s; read back {} pieces of {} buffers ({:.1} MB), all as the host quantizer gives them\n\
@@ -35,7 +40,26 @@ impl Report {
     }
 }
 
+/// Host bytes [`check`] holds at its peak besides the loaded copy: the largest of the phases it runs one
+/// after another, each freed before the next. They are the load with its read-back (`load`), the host's own
+/// `copy` of an `n` x `k` matrix for the reference, and the BF16 matrix. The scores and activations of
+/// the last two stay to the end.
+pub fn scratch_bytes(load: u64, copy: u64, n: u64, k: u64) -> u64 {
+    // Three f64 vectors and one BF16 vector of scores, and the activations in both forms.
+    let vectors = n * (3 * 8 + 2) + k * (8 + 2);
+    load.max(copy.max(2 * n * k) + vectors)
+}
+
+/// The largest |a - b| over the largest |b|. A difference that is not finite, and any difference from a
+/// `b` of only zeros, is infinite.
+pub fn relative_error(a: &[f64], b: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let worst = a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f64, |m, d| if d.is_finite() { m.max(d) } else { f64::INFINITY });
+    if worst == 0.0 { 0.0 } else { worst / b.iter().fold(0f64, |m, x| m.max(x.abs())) }
+}
+
 /// Loads the copy of `ck`'s `lm_head` and checks it. Fails when a byte or a score is wrong.
+#[cfg(feature = "cuda")]
 pub fn check(spec: &ModelSpec, ck: &Checkpoint, cuda_include: &str, seed: u64) -> Result<Report> {
     let p = plan::build(spec, &crate::target::GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] }).with_draft_head(&[])?;
     let g = crate::codegen::draft_head_module(&p).context("the plan has a draft head")?;
@@ -48,8 +72,7 @@ pub fn check(spec: &ModelSpec, ck: &Checkpoint, cuda_include: &str, seed: u64) -
     let lp = full.draft_head_only(ck)?;
     let samples = load_plan::samples_with(&lp, ck, u64::MAX, load_plan::VERIFY_EDGE_BYTES);
     let staging = lp.staging_bytes(ck, weights::STAGING_BYTES);
-    // The kernel check holds the host's own copy, the BF16 matrix and the packed scratch of the GEMV.
-    let scratch = load_plan::host_scratch_bytes(&lp, ck, staging, &samples) + lp.bytes + 2 * (n * k) as u64 + fp4.workspace_bytes + fp4.counter_bytes;
+    let scratch = scratch_bytes(load_plan::host_scratch_bytes(&lp, ck, staging, &samples), lp.bytes, n as u64, k as u64) + fp4.workspace_bytes + fp4.counter_bytes;
     let admission = weights::admit(&weights::admission_lock()?, lp.bytes, scratch, weights::mem_available, weights::ADMISSION_WAIT)?;
 
     let e = Engine::load(&g, cuda_include)?;
@@ -83,19 +106,18 @@ pub fn check(spec: &ModelSpec, ck: &Checkpoint, cuda_include: &str, seed: u64) -
         s.launch_builder(f).arg(&bufs[0]).arg(&bufs[1]).arg(&bufs[2]).arg(&ids).arg(&dx).arg(&mut dy).arg(&mut part).arg(&mut cnt).launch(launch)?
     };
     let got: Vec<f64> = s.memcpy_dtov(&dy)?.iter().map(|&v| f64::from(bf2f(v))).collect();
-    let largest = |v: &[f64]| v.iter().fold(0f64, |m, x| m.max(x.abs())).max(1e-30);
-    let off = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f64, |m, d| if d.is_finite() { m.max(d) } else { f64::INFINITY }) / largest(b);
-    let err = off(&got, &want);
+    let err = relative_error(&got, &want);
     ensure!(err <= crate::verify::TOL, "gemv_lm_head_draft on the loaded copy is off its f64 product by {err:.2e}, above {:.2e}", crate::verify::TOL);
 
     let exact = bf16_product(ck, &tensor, n, k, &xd)?;
     let rms = |v: &mut dyn Iterator<Item = f64>| (v.map(|d| d * d).sum::<f64>() / n as f64).sqrt();
-    let quant_rms = rms(&mut want.iter().zip(&exact).map(|(a, b)| a - b)) / rms(&mut exact.iter().copied()).max(1e-30);
+    let quant_rms = rms(&mut want.iter().zip(&exact).map(|(a, b)| a - b)) / rms(&mut exact.iter().copied()).max(f64::MIN_POSITIVE);
     drop(admission);
-    Ok(Report { bytes: lp.bytes, load_secs, read_back, err, quant_max: off(&want, &exact), quant_rms })
+    Ok(Report { bytes: lp.bytes, load_secs, read_back, err, quant_max: relative_error(&want, &exact), quant_rms })
 }
 
 /// The f64 product of BF16 tensor `tensor` (`n` x `k`) and `x`.
+#[cfg(feature = "cuda")]
 fn bf16_product(ck: &Checkpoint, tensor: &str, n: usize, k: usize, x: &[f64]) -> Result<Vec<f64>> {
     let mut w = vec![0u8; 2 * n * k];
     ck.read_range(&ck.tensors[tensor], 0, &mut w)?;
