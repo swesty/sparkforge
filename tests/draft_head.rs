@@ -6,7 +6,7 @@ use sparkforge::engine::program::DecodeProgram;
 use sparkforge::load_plan::{self, load, plan as load_plan_of, samples_with, verify_samples, Buffer, Device, LoadPlan, Piece, PleMode};
 use sparkforge::plan::{self, Bf16Storage, Plan, PlanOpts, DRAFT_HEAD};
 use sparkforge::weights::{resolve_checkpoint_dir, spec_from_checkpoint, Checkpoint};
-use sparkforge::{codegen, fp4, repack, target::GB10};
+use sparkforge::{codegen, draft_head, fp4, repack, target::GB10};
 
 mod common;
 
@@ -296,6 +296,40 @@ fn a_blocks_scale_has_the_least_error_of_the_eight_tried() {
     let g = fp4::weight_global_scale(0.42);
     assert_eq!(fp4::quantize_weight_block(&flat, g), fp4::quantize_block(&flat, g));
     assert_eq!(fp4::quantize_weight_block(&[0.0; 16], g), (0, [0; 8]));
+}
+
+/// A block whose own scale rounds to 0 takes the smallest one when that loses less than zeros do.
+#[test]
+fn a_block_far_below_the_largest_weight_keeps_its_values_where_a_scale_can_hold_them() {
+    let g = fp4::weight_global_scale(1.0);
+    for (v, scale, code) in [(2f32.powi(-20), 1, 0x33), (2f32.powi(-23), 0, 0)] {
+        let x = [v; 16];
+        assert_eq!(fp4::quantize_block(&x, g).0, 0, "{v:e} is too small for its own scale");
+        assert_eq!(fp4::quantize_weight_block(&x, g), (scale, [code; 8]), "{v:e}");
+    }
+    let error = |e: u8, c: u8| (fp4::e2m1(c) * fp4::e4m3(e) / f64::from(g) - 2f64.powi(-20)).abs();
+    assert!(error(1, 3) < error(0, 0) / 6.0);
+}
+
+/// The check of the real copy counts its phases' largest, not their sum, and stays under the 2 GB its help gives.
+#[test]
+fn the_check_of_flash_next_s_copy_needs_under_2_gb() {
+    let (n, k) = (248_320u64, 2_560u64);
+    let copy = n * k * 9 / 16 + 4;
+    let load = copy + (64 << 20) + 8 * (4 << 20);
+    let scratch = draft_head::scratch_bytes(load, copy, n, k);
+    assert!(scratch > 2 * n * k && copy + scratch < 1_700_000_000, "{copy} + {scratch}");
+    assert_eq!(draft_head::scratch_bytes(5_000_000_000, copy, n, k), 5_000_000_000);
+}
+
+/// The scores' error is relative to the largest score, however small, and nothing is close to all zeros.
+#[test]
+fn a_tiny_score_has_no_slack() {
+    let tiny = 2.9e-34;
+    assert_eq!(draft_head::relative_error(&[0.0, 0.0], &[tiny, 0.0]), 1.0);
+    assert_eq!(draft_head::relative_error(&[0.0, 0.0], &[0.0, 0.0]), 0.0);
+    assert_eq!(draft_head::relative_error(&[tiny, 0.0], &[0.0, 0.0]), f64::INFINITY);
+    assert_eq!(draft_head::relative_error(&[f64::NAN], &[1.0]), f64::INFINITY);
 }
 
 /// Quantizing speed on one core, for the load-time estimate: `cargo test --release --test draft_head -- --ignored --nocapture`.

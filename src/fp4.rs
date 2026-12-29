@@ -310,12 +310,10 @@ const SCALE_STEPS: std::ops::RangeInclusive<i32> = -6..=1;
 
 /// A block of weights as [`quantize_block`], but at the scale with the least squared error among the
 /// largest value's own and its E4M3 neighbours in `SCALE_STEPS`; the largest value's wins a tie. A
-/// smaller scale clips the block's largest weight to place the other 15 more finely.
+/// smaller scale clips the block's largest weight to place the other 15 more finely. A largest value whose
+/// scale rounds to 0 still tries the smallest scale above it, which may hold the block better than zeros.
 pub fn quantize_weight_block(x: &[f32; 16], g: f32) -> (u8, [u8; 8]) {
     let first = e4m3_encode(x.iter().fold(0f32, |m, v| m.max(v.abs())) * g * INV6);
-    if first == 0 {
-        return (0, [0; 8]);
-    }
     let v = x.map(|v| v.abs() * g);
     let error = |e: u8| {
         let s = e4m3(e) as f32;
