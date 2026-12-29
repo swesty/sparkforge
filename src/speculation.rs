@@ -101,43 +101,46 @@ pub struct Outcome {
 
 /// Runs rounds in batches ([`batch_rounds`]) until the device says the run finished, reading the
 /// ring once per batch. `budget` is the token budget the header was given and `stops` the stop
-/// tokens it was given. Refuses a ring that does not add up: a filled slot whose count is outside
-/// 1..=drafts + 1 (a round that runs emits at least one token; one after the run finished fills no
-/// slot), a token past the vocabulary, more tokens than the budget, a batch that fills no slot and
-/// does not finish, a run with a budget that finishes with no token, a run that finishes short of
-/// the budget without ending on a stop token or emits past a stop token, or counters that disagree
-/// with the slots read. A round's count is its accepted drafts plus one, and only the run's last
-/// round can be cut short (by the budget or a stop token, which end the run), so each earlier
-/// round accepted exactly count - 1 drafts and the last at least that many. `accepted` has one
-/// entry per draft position, zeros when no round ran.
+/// tokens it was given.
+///
+/// The ring is held to the accept kernel's own bookkeeping (`finish`), replayed slot by slot: a
+/// round that runs emits 1..=drafts + 1 tokens, no more than the budget left, and stops after a
+/// stop token; the run ends with the round that spends the budget or emits a stop token, no slot
+/// follows it, and the device's finished flag says the same thing after every batch. A batch that
+/// fills no slot must finish. The counters must agree too: a round's count is its accepted drafts
+/// plus one, and only the run's last round can be cut short, so each earlier round accepted
+/// exactly count - 1 drafts and the last at least that many. `accepted` has one entry per draft
+/// position, zeros when no round ran.
 pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32, stops: &[u32]) -> Result<Outcome> {
     let stride = drafts as usize + 2;
     let mut out = Outcome { tokens: vec![], rounds: 0, replays: 0, accepted: vec![0; drafts as usize] };
     let mut counts = vec![];
-    let mut finished = budget == 0;
-    while !finished {
+    // The run's end as the device's bookkeeping reaches it: the budget spent or a stop token emitted.
+    let mut ended = budget == 0;
+    while !ended {
         let n = batch_rounds(budget - out.tokens.len(), drafts);
         let b = dev.batch(n)?;
         out.replays += u64::from(n);
         anyhow::ensure!(b.slots <= n as usize && b.ring.len() >= b.slots * stride, "a batch of {n} rounds filled {} ring slots", b.slots);
+        anyhow::ensure!(b.finished || b.slots > 0, "a batch of {n} rounds emitted nothing and did not finish");
         for slot in b.ring.chunks(stride).take(b.slots) {
+            anyhow::ensure!(!ended, "a round filled a ring slot after the run's end (budget spent or a stop token emitted)");
+            let left = budget - out.tokens.len();
             let count = usize::try_from(slot[0]).ok().filter(|&c| (1..=drafts as usize + 1).contains(&c))
                 .ok_or_else(|| anyhow::anyhow!("a round emitted {} tokens, outside 1..={}", slot[0], drafts + 1))?;
-            for &t in &slot[1..1 + count] {
-                out.tokens.push(u32::try_from(t).ok().filter(|&t| t < vocab).ok_or_else(|| anyhow::anyhow!("a round emitted token {t}, past the vocabulary of {vocab}"))?);
+            anyhow::ensure!(count <= left, "a round emitted {count} tokens with {left} of the budget of {budget} left");
+            for (i, &t) in slot[1..1 + count].iter().enumerate() {
+                let t = u32::try_from(t).ok().filter(|&t| t < vocab).ok_or_else(|| anyhow::anyhow!("a round emitted token {t}, past the vocabulary of {vocab}"))?;
+                anyhow::ensure!(i + 1 == count || !stops.contains(&t), "a round emitted tokens past stop token {t}");
+                out.tokens.push(t);
             }
+            ended = count == left || out.tokens.last().is_some_and(|t| stops.contains(t));
             out.rounds += 1;
             counts.push(count);
         }
-        anyhow::ensure!(out.tokens.len() <= budget, "the rounds emitted {} tokens, past the budget of {budget}", out.tokens.len());
-        anyhow::ensure!(b.finished || b.slots > 0, "a batch of {n} rounds emitted nothing and did not finish");
-        finished = b.finished;
-    }
-    anyhow::ensure!(budget == 0 || !out.tokens.is_empty(), "the run finished with none of its {budget} tokens");
-    if let Some((last, before)) = out.tokens.split_last() {
-        anyhow::ensure!(!before.iter().any(|t| stops.contains(t)), "the rounds emitted tokens past a stop token");
-        anyhow::ensure!(out.tokens.len() == budget || stops.contains(last),
-            "the run finished after {} of {budget} tokens without a stop token", out.tokens.len());
+        anyhow::ensure!(b.finished == ended, "after {} of {budget} tokens the device {} the run, but {}", out.tokens.len(),
+            if b.finished { "finished" } else { "did not finish" },
+            if ended { "the budget is spent or a stop token was emitted" } else { "the budget is not spent and no stop token was emitted" });
     }
     if budget > 0 {
         let (accepted, rounds) = dev.counters()?;

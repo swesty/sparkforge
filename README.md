@@ -222,7 +222,9 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
     rounds and replays, mean tokens emitted per round, the acceptance rate at each draft position, and the output ids.
     `--json` writes the same fields: `ttft_ms`, `mtp_prefill_ms`, `decode_tokens`, `decode_secs`, `decode_tok_s`,
     `rounds`, `replays`, `mean_emitted_per_round`, `acceptance` and `output`, beside `drafts`, `index_share`,
-    `temperature`, `seed`, `prompt_tokens` and the host environment (`env`).
+    `temperature`, `seed`, `prompt_tokens` and the host environment (`env`). `seed` is there only when sampling
+    (temperature above 0), and `mtp_prefill_ms` only with the prompt in chunks (with `--token-by-token` the MTP
+    prefill runs beside the target's steps and has no time of its own).
   - Its speed and acceptance on the fleet's 8 A/B prompts are in `docs/performance.md` section 1.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`, SHA-747),
   q/k/v projection bias (Qwen2, `attention_bias: true`).

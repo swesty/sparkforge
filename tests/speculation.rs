@@ -212,7 +212,7 @@ mod rounds {
             // An occupied slot with no tokens would never use up the budget.
             (Batch { ring: ring(0, 1), slots: 1, finished: false }, "outside 1..=5"),
             // Finished after 1 of 100 tokens, and token 1 is no stop token.
-            (Batch { ring: ring(1, 1), slots: 1, finished: true }, "finished after 1 of 100 tokens"),
+            (Batch { ring: ring(1, 1), slots: 1, finished: true }, "after 1 of 100 tokens the device finished the run, but the budget is not spent"),
             (Batch { ring: ring(1, 5000), slots: 1, finished: true }, "past the vocabulary"),
             (Batch { ring: ring(1, 1), slots: 0, finished: false }, "emitted nothing"),
         ] {
@@ -226,7 +226,7 @@ mod rounds {
         let mut r = vec![0; 6 * 8];
         r[..3].copy_from_slice(&[2, 7, 8]);
         let e = run_rounds(&mut Bad(Batch { ring: r, slots: 1, finished: true }), K, 100, VOCAB, &[7]).unwrap_err().to_string();
-        assert!(e.contains("past a stop token"), "{e}");
+        assert!(e.contains("past stop token 7"), "{e}");
         // Two rounds in the ring (tokens 1, then stop token 7) against the device's count of 1.
         let mut r = vec![0; 6 * 8];
         r[..2].copy_from_slice(&[1, 1]);
@@ -256,7 +256,33 @@ mod rounds {
     fn a_run_with_a_budget_that_finishes_with_no_token_is_refused() {
         let e = run_rounds(&mut Fixed(Batch { ring: ring_of(&[]), slots: 0, finished: true }, vec![0; 4], 0), K, 100, VOCAB, &[])
             .unwrap_err().to_string();
-        assert!(e.contains("none of its 100 tokens"), "{e}");
+        assert!(e.contains("after 0 of 100 tokens the device finished the run"), "{e}");
+    }
+
+    /// The device's finished flag must agree with the ring: a batch whose round spent the budget
+    /// (or emitted a stop token) and does not finish is refused before another batch is asked for,
+    /// and no slot may follow the run's end.
+    #[test]
+    fn the_finished_flag_must_match_the_runs_end() {
+        struct Once(Vec<Batch>);
+        impl Rounds for Once {
+            fn batch(&mut self, _: u32) -> anyhow::Result<Batch> { Ok(self.0.remove(0)) }
+            fn counters(&mut self) -> anyhow::Result<(Vec<u64>, u64)> { Ok((vec![0; 4], 1)) }
+        }
+        let unfinished = |slots: &[&[i32]]| Batch { ring: ring_of(slots), slots: slots.len(), finished: false };
+        // Budget 1, spent by the first round; a second batch would panic (`remove` on an empty list).
+        let e = run_rounds(&mut Once(vec![unfinished(&[&[7]])]), K, 1, VOCAB, &[]).unwrap_err().to_string();
+        assert!(e.contains("after 1 of 1 tokens the device did not finish the run"), "{e}");
+        // A stop token ends the run in the same way.
+        let e = run_rounds(&mut Once(vec![unfinished(&[&[3, 7]])]), K, 100, VOCAB, &[7]).unwrap_err().to_string();
+        assert!(e.contains("after 2 of 100 tokens the device did not finish the run"), "{e}");
+        // A slot after the stop token's round.
+        let after = Batch { ring: ring_of(&[&[7], &[8]]), slots: 2, finished: true };
+        let e = run_rounds(&mut Once(vec![after]), K, 100, VOCAB, &[7]).unwrap_err().to_string();
+        assert!(e.contains("after the run's end"), "{e}");
+        // More tokens than the budget left.
+        let e = run_rounds(&mut Once(vec![unfinished(&[&[1, 2, 3]])]), K, 2, VOCAB, &[]).unwrap_err().to_string();
+        assert!(e.contains("emitted 3 tokens with 2 of the budget of 2 left"), "{e}");
     }
 
     /// The accept kernel counts, for each draft position, the rounds that accepted it. A round's

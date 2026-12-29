@@ -145,7 +145,6 @@ pub struct Prompted {
     pub first: u32,
     /// The target's prompt: with chunks the target alone, token by token with the MTP prefill beside it.
     pub target_secs: f64,
-    started: std::time::Instant,
     prefill: MtpPrefill,
     /// With chunks, every position's final streams, which the MTP prefill reads in [`finish`].
     streams: Option<Streams>,
@@ -197,7 +196,7 @@ pub unsafe fn prompt(
                 }, &streams.out)
             }?;
             let first = runner.token()?;
-            Ok(Prompted { first, target_secs: started.elapsed().as_secs_f64(), started, prefill, streams: Some(streams) })
+            Ok(Prompted { first, target_secs: started.elapsed().as_secs_f64(), prefill, streams: Some(streams) })
         }
         (chunked, _) => {
             drop(chunked.and_then(|c| c.admission.take()));
@@ -217,7 +216,7 @@ pub unsafe fn prompt(
             }
             let first = graph.read(Buffer::Header("token"))?;
             let first = u32::from_le_bytes(first[..4].try_into()?);
-            Ok(Prompted { first, target_secs: started.elapsed().as_secs_f64(), started, prefill, streams: None })
+            Ok(Prompted { first, target_secs: started.elapsed().as_secs_f64(), prefill, streams: None })
         }
     }
 }
@@ -232,18 +231,22 @@ pub unsafe fn finish(
     graph: &mut DecodeGraph<'_>, programs: Programs, program: &DecodeProgram<'_>, prompted: Prompted, steps: usize, stop_tokens: &[u32],
 ) -> Result<Run> {
     ensure!(steps > 0, "need at least one step");
-    let Prompted { first, target_secs, started, prefill, streams } = prompted;
+    let Prompted { first, target_secs, prefill, streams } = prompted;
     let streams_at = streams.as_ref().map(|s| s.out.streams.ptr);
+    // Timed from its own start: a caller may do other work between `prompt` and `finish` (the
+    // verify check decodes a reference from a copy of the arena there).
     let mtp_secs = match streams_at {
         Some(at) => {
+            let started = std::time::Instant::now();
             // SAFETY: the queued chunks wrote every row of `streams`, which lives to the end.
             unsafe { prefill.from_streams(graph, at) }?;
             graph.read(Buffer::Header("token"))?;
-            Some(started.elapsed().as_secs_f64() - target_secs)
+            Some(started.elapsed().as_secs_f64())
         }
         None => None,
     };
-    let ttft_secs = started.elapsed().as_secs_f64();
+    // The target's prompt and the MTP prefill after it, without what ran between them.
+    let ttft_secs = target_secs + mtp_secs.unwrap_or(0.0);
     // A first token that is a stop token ends the run before any round.
     let budget = if stop_tokens.contains(&first) { 0 } else { steps - 1 };
     // SAFETY: `streams` holds the prompt's rows and lives to the end of the run.
