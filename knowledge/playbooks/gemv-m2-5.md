@@ -489,6 +489,14 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   AL(4) on our drafts is 3.00, within 1% of vLLM's 3.03 (sampler.md). The draft `lm_head` is the largest single cut
   (SHA-781); the model's k = 2 question stays open until widths 3 and 4 are traced in the graph.
 
+  **The MTP layer's own GEMVs**, cold-L2 isolated medians in µs (GB/s) at M = 1 / the catch-up width / 8 (measured:
+  probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows)): `gemv_mtp_fc_embedding` 57.0 (230) / 67.4 (194, M = 5) / 81.2 (161); `gemv_mtp_fc_hidden` 55.5 (236) /
+  63.4 (207, M = 4) / 91.3 (144); `gemv_mtp_qsa_in_proj` 289.8 (246) / 300.4 (238) / 323.3 (221); `gemv_mtp_qsa_o_proj`
+  131.8 (239) / 154.2 (204) / 216.4 (145); `gemv_mtp_hc_up` 29.9 / 32.4 / 36.3; `gemv_mtp_hc_down_inject` 31.3 / 35.5 /
+  40.2; `gemv_mtp_hc_down_final` 30.9 / 34.9 / 40.3 (the three mixers 26.6–26.9 µs PDL-chained at M = 1). The MTP
+  layer's MoE with the BF16 shared expert: 162.2 µs at M = 1 over recorded routes; 440.2 µs at M = 5, 1.84× faster
+  than 5 single rows (811.0), and 759.9 µs at M = 8 (1.74×). `gemv_lm_head_m5` 4,092.3 µs (233 GB/s).
+
 ## Measuring a verify GEMV on GB10
 
 1. `verify <config> --bench` gets M = 2..5 rows per kernel (SHA-979 done-when: each variant passes against the M = 1

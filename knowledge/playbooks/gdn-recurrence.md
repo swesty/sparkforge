@@ -174,7 +174,9 @@ from nsys itself, so for planning):
 
 Both decisions stand: the per-row kernels are under D2's 15%, so no width recurrence is filed by that rule (SHA-1432
 already tracks a faster verify pass, the recurrence among its terms), and the copy is under D3's 2%, so indirection is
-not needed. The copy's time matches the arithmetic above (about 1.0 ms at 226.1 GB/s).
+not needed. The copy's time matches the arithmetic above (about 1.0 ms at 226.1 GB/s): in isolation `state_select`
+copies 115.6 MB in 1,066.2 µs, 217 GB/s counting read and write, and `ple_history_save` takes 2.1 µs (measured:
+probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows)).
 
 ## Prefill: one layer over a 16,384-token chunk
 

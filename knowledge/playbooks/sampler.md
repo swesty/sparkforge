@@ -179,6 +179,19 @@ Decision experiment for the MTP sampler (SHA-775): a 5-row kernel returning max,
 timed in `verify --bench` against `argmax_advance` at M = 1 in the same session; done when it costs no more than one
 `argmax_advance` and its greedy ids match `argmax_advance` on each row bitwise.
 
+**Built and timed (SHA-775, 2026-12-29)**, cold-L2 medians in isolation (measured: probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows)):
+
+| kernel | what it does | µs |
+|---|---|---|
+| `argmax_rows` | best value and lowest id of each of 5 rows, ties, NaN and infinities as `argmax_advance` | 20.6 |
+| `sample_rows_partials` | Gumbel-max partials of 5 rows at temperature, with each row's softmax sum for acceptance | 332.6 |
+| `accept_greedy` | longest matching prefix plus the target's token, writes the round's tokens and count | 4.1 |
+| `accept_sampled` | rejection sampling per position, then the residual or bonus draw | 17.7 |
+
+`argmax_rows` costs what one `argmax_advance` row did (20.6 µs, above), so the decision experiment's bar is met.
+The sampled path is about 0.35 ms a round, under 0.5% of a 73 ms round; at temperature 0 the sampler is 0.5% of
+the round in the graph (above).
+
 ## Measuring the sampler on GB10
 
 1. `verify <config> --bench` times the temperature pair as one row (`sample_temperature`) and checks greedy without
