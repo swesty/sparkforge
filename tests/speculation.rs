@@ -168,7 +168,7 @@ mod rounds {
     fn the_budget_ends_inside_a_round() {
         let script = vec![(3, vec![1, 2, 3, 4]), (3, vec![5, 6, 7, 8]), (4, vec![9, 10, 11, 12, 13])];
         let mut dev = Device::new(10, &[], script);
-        let out = run_rounds(&mut dev, K, 10, VOCAB).unwrap();
+        let out = run_rounds(&mut dev, K, 10, VOCAB, &[]).unwrap();
         assert_eq!(out.tokens, (1..=10).collect::<Vec<u32>>());
         assert_eq!((out.rounds, out.replays), (3, 3), "no round replayed past the budget");
         assert_eq!(dev.batches, [2, 1]);
@@ -181,7 +181,7 @@ mod rounds {
     fn a_stop_token_inside_the_accepted_tokens_ends_the_run() {
         let script = vec![(4, vec![1, 2, 3, 4, 5]), (3, vec![6, 99, 7, 8])];
         let mut dev = Device::new(100, &[99], script);
-        let out = run_rounds(&mut dev, K, 100, VOCAB).unwrap();
+        let out = run_rounds(&mut dev, K, 100, VOCAB, &[99]).unwrap();
         assert_eq!(out.tokens, [1, 2, 3, 4, 5, 6, 99]);
         assert_eq!((out.rounds, out.replays), (2, 8));
         assert_eq!(out.accepted, [2, 2, 2, 1], "the accept kernel counts the round's j whatever it emits");
@@ -196,20 +196,37 @@ mod rounds {
         }
         let ring = |count: i32, token: i32| { let mut r = vec![0; 6 * 8]; r[0] = count; r[1] = token; r };
         for (batch, want) in [
-            (Batch { ring: ring(6, 1), slots: 1, finished: true }, "outside 0..=5"),
+            (Batch { ring: ring(6, 1), slots: 1, finished: true }, "outside 1..=5"),
+            // An occupied slot with no tokens would never use up the budget.
+            (Batch { ring: ring(0, 1), slots: 1, finished: false }, "outside 1..=5"),
+            // Finished after 1 of 100 tokens, and token 1 is no stop token.
+            (Batch { ring: ring(1, 1), slots: 1, finished: true }, "finished after 1 of 100 tokens"),
             (Batch { ring: ring(1, 5000), slots: 1, finished: true }, "past the vocabulary"),
             (Batch { ring: ring(1, 1), slots: 0, finished: false }, "emitted nothing"),
-            (Batch { ring: ring(1, 1), slots: 2, finished: true }, "counted 1 rounds"),
         ] {
-            let e = run_rounds(&mut Bad(batch), K, 100, VOCAB).unwrap_err().to_string();
+            let e = run_rounds(&mut Bad(batch), K, 100, VOCAB, &[]).unwrap_err().to_string();
             assert!(e.contains(want), "{e}");
         }
+        // The same early finish through a stop token is the run's end.
+        let out = run_rounds(&mut Bad(Batch { ring: ring(1, 7), slots: 1, finished: true }), K, 100, VOCAB, &[7]).unwrap();
+        assert_eq!(out.tokens, [7]);
+        // A stop token before the last emitted token means the device emitted past it.
+        let mut r = vec![0; 6 * 8];
+        r[..3].copy_from_slice(&[2, 7, 8]);
+        let e = run_rounds(&mut Bad(Batch { ring: r, slots: 1, finished: true }), K, 100, VOCAB, &[7]).unwrap_err().to_string();
+        assert!(e.contains("past a stop token"), "{e}");
+        // Two rounds in the ring (tokens 1, then stop token 7) against the device's count of 1.
+        let mut r = vec![0; 6 * 8];
+        r[..2].copy_from_slice(&[1, 1]);
+        r[6..8].copy_from_slice(&[1, 7]);
+        let e = run_rounds(&mut Bad(Batch { ring: r, slots: 2, finished: true }), K, 100, VOCAB, &[7]).unwrap_err().to_string();
+        assert!(e.contains("counted 1 rounds"), "{e}");
     }
 
     #[test]
     fn the_report_carries_throughput_and_acceptance() {
         let script = vec![(3, vec![1, 2, 3, 4]), (3, vec![5, 6, 7, 8]), (4, vec![9, 10, 11, 12, 13])];
-        let out = run_rounds(&mut Device::new(10, &[], script), K, 10, VOCAB).unwrap();
+        let out = run_rounds(&mut Device::new(10, &[], script), K, 10, VOCAB, &[]).unwrap();
         let r = SpecReport::new(K, true, 0.0, None, 40, 812.5, None, 777, &out, 0.25);
         assert_eq!(r.output.len(), 11);
         assert_eq!(r.output[0], 777);

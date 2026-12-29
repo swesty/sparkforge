@@ -612,6 +612,8 @@ fn a_speculative_run_matches_plain_decode_on_gb10() {
     // Prompt chunks are captured graphs: the engine's own stream, and no cudarc events inside them.
     unsafe { e.ctx().disable_event_tracking() };
     let e = e.on_new_stream().unwrap();
+    let empty = sparkforge::verify::speculate(&plan, &g, &e, &ck, &[]).unwrap_err().to_string();
+    assert!(empty.contains("needs a prompt"), "{empty}");
     let prompt: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
     let rows = sparkforge::verify::speculate(&plan, &g, &e, &ck, &prompt).unwrap();
     for r in &rows {

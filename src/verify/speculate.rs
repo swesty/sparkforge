@@ -187,6 +187,7 @@ fn chunked(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &[u32],
 /// Runs the check in the module comment over `prompt` on `ck`'s weights. Loads the whole model
 /// once per (sampling, index sharing), and once more for the prompt chunks.
 pub fn speculate(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &[u32]) -> Result<Vec<Row>> {
+    ensure!(!prompt.is_empty(), "the speculative run check needs a prompt of at least one token");
     let m = &p.model;
     let k = p.mtp.as_ref().context("the speculative run check needs the MTP layer planned (--mtp)")?.drafts;
     ensure!(prompt.iter().all(|&t| t < m.vocab), "a prompt token is past the vocabulary of {}", m.vocab);

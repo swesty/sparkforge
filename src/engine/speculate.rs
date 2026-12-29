@@ -250,7 +250,7 @@ pub unsafe fn finish(
     unsafe { prefill.first_round_from(graph, streams_at) }?;
     graph.write_header("remaining", &i32::try_from(budget)?.to_le_bytes())?;
     let t1 = std::time::Instant::now();
-    let outcome = run_rounds(&mut DeviceRounds { graph, round: programs.round, drafts: programs.drafts }, programs.drafts, budget, program.plan.model.vocab)?;
+    let outcome = run_rounds(&mut DeviceRounds { graph, round: programs.round, drafts: programs.drafts }, programs.drafts, budget, program.plan.model.vocab, stop_tokens)?;
     let decode_secs = t1.elapsed().as_secs_f64();
     drop(streams);
     Ok(Run { first, ttft_secs, mtp_secs, outcome, decode_secs })

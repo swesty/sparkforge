@@ -207,7 +207,8 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   the emitted tokens once per batch of up to 8 rounds.
   - Greedy output is plain decode's, token for token, from the same prompt state (`verify` checks this on a small
     random checkpoint). Above temperature 0 the drafts are accepted by rejection sampling, and `--seed` makes a run
-    repeatable.
+    repeatable with `--token-by-token`. Prompt chunks are not bit-repeatable (the MoE down adds rows with atomics),
+    so a chunked run with the same seed can differ at a near tie.
   - `--mtp-index-share on|off`: whether drafts after the first reuse the first draft's indexer selection. The default
     is the checkpoint's `index_share_for_mtp_iteration`, and on when the checkpoint does not set it, as vLLM serves the
     model.
@@ -222,7 +223,7 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
     `--json` writes the same fields: `ttft_ms`, `mtp_prefill_ms`, `decode_tokens`, `decode_secs`, `decode_tok_s`,
     `rounds`, `replays`, `mean_emitted_per_round`, `acceptance` and `output`, beside `drafts`, `index_share`,
     `temperature`, `seed`, `prompt_tokens` and the host environment (`env`).
-  - Its speed and acceptance on the full checkpoint are not measured yet.
+  - Its speed and acceptance on the fleet's 8 A/B prompts are in `docs/performance.md` section 1.
 - Flagged in `plan` notes, output wrong until implemented: Qwen3 per-head q/k RMSNorm (`q_norm`/`k_norm`, SHA-747),
   q/k/v projection bias (Qwen2, `attention_bias: true`).
 - Ignored today: sliding-window attention (Mistral v0.1) and DeepSeek-style dense-first layers.
