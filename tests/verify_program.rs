@@ -507,8 +507,9 @@ fn the_verify_pass_matches_plain_decode_on_gb10() {
 /// On a GB10, index sharing across drafts (design D6) on the tiny checkpoint with random weights
 /// (`verify::shared_drafts`): the catch-up over the prompt, then drafts 2..k for every accepted
 /// count with `qsa_draft_selection` in place of the indexer. Each list equals the host model, no
-/// indexer state changes, attention matches the f64 reference, and the plain draft's own selection
-/// differs (the tiny indexer keeps 4 of the prompt's groups).
+/// indexer state changes, attention matches the f64 reference, and the plain drafts replayed over the
+/// last sequence from the same state select differently (the tiny indexer keeps 4 of the prompt's
+/// groups), completing a compression group on the way.
 #[cfg(feature = "cuda")]
 #[test]
 fn shared_drafts_reuse_the_catch_ups_selection_on_gb10() {
@@ -523,7 +524,9 @@ fn shared_drafts_reuse_the_catch_ups_selection_on_gb10() {
     let plan = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![], mtp: Some(4) });
     let g = codegen::generate(&plan);
     let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
-    let prompt: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
+    // 45 tokens: the catch-up anchors 40..44, the last sequence at 45..47, where the plain control
+    // completes compression group 44..47 from ring entries only its own drafts wrote.
+    let prompt: Vec<u32> = (0..45u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
     let rows = sparkforge::verify::shared_drafts(&plan, &g, &e, &ck, &prompt).unwrap();
     for r in &rows {
         println!("{:<18} {} {}", r.kernel, r.case, r.err);
@@ -531,13 +534,15 @@ fn shared_drafts_reuse_the_catch_ups_selection_on_gb10() {
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|r| r.err < sparkforge::verify::TOL), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
     assert!(rows[2].case.contains("differs"), "the control could not tell sharing from not sharing: {}", rows[2].case);
+    assert!(rows[2].case.contains("a compression group completes"), "{}", rows[2].case);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Task 5.1 on a GB10, the tiny checkpoint with random weights (`verify::round_graph`): the speculative
 /// round captured as one graph and the same launches run plainly from the same arena leave the whole
 /// arena bit for bit equal (result ring, header, j, committed state), greedy with index sharing and
-/// sampled without it, and again from the same state with j forced to k - 1.
+/// sampled without it, and again from the same state with j forced to another value; once more at
+/// k = 1.
 #[cfg(feature = "cuda")]
 #[test]
 fn the_captured_round_matches_plain_launches_on_gb10() {
@@ -557,6 +562,13 @@ fn the_captured_round_matches_plain_launches_on_gb10() {
     for (sample, share) in [(false, true), (true, false)] {
         rows.extend(sparkforge::verify::round_graph(&plan, &g, &e, &ck, &prompt, sample, share).unwrap());
     }
+    drop(e);
+    // One draft (k = 1): the forced j must still differ from the warm-up's, so it is k, not k - 1.
+    let plan1 = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![], mtp: Some(1) });
+    let g1 = codegen::generate(&plan1);
+    let e1 = sparkforge::runtime::Engine::load(&g1, "/usr/local/cuda/include").unwrap();
+    rows.extend(sparkforge::verify::round_graph(&plan1, &g1, &e1, &ck, &prompt, false, true).unwrap());
+    assert!(rows.last().unwrap().case.starts_with("k 1,"), "{}", rows.last().unwrap().case);
     for r in &rows {
         println!("{:<16} {} {}", r.kernel, r.case, r.err);
     }

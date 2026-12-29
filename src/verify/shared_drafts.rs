@@ -11,10 +11,15 @@
 //! must match `qsa::sparse_attention` in f64 over that list, the layer's own K/V and the draft's
 //! query and gate.
 //!
-//! The control runs the plain draft (its own indexer) at the shared draft's last position. When
-//! the indexer is sparse there (more complete groups than its group budget) its selection must
-//! differ from the shared list as a set, or the check could not tell sharing from not sharing;
-//! when every group is selected both lists hold every position and the row says so.
+//! The control replays the last shared sequence (j = k, drafts 2..k) with the plain draft, which
+//! runs its own indexer: from a snapshot of the arena taken just before that sequence, with the
+//! same tokens, positions and hidden streams, each draft after the one before, so the indexer's
+//! ring and compressed keys hold every position up to the last one, as in decoding without
+//! sharing. When the indexer is sparse at the last position (more complete groups than its group
+//! budget) the plain draft's selection must differ from the shared list as a set (each cut to its
+//! logical length: the plain list's width, the shared list's width + k), or the check could not
+//! tell sharing from not sharing; when every group is selected both lists hold every position and
+//! the row says so. The row also says whether the sequence crossed a compression group boundary.
 use super::draft_selection::draft_selection;
 use crate::codegen::{Generated, ROW_POSITION_BYTES};
 use crate::engine::{binding::Buffer, graph::DecodeGraph, memory::DecodeMemory, program::{DecodeProgram, MtpPart, Stage}};
@@ -130,7 +135,11 @@ pub fn shared_drafts(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, promp
     let mut attention_err = 0f64;
     let mut checked = 0;
     let mut last_list = vec![];
+    let mut before_last = None;
     for j in 0..rows {
+        if j == k {
+            before_last = Some((graph.read_arena()?, seed));
+        }
         graph.write(Buffer::Scratch("accepted"), &i32::try_from(j)?.to_le_bytes())?;
         for draft_no in 2..=k {
             let pos = anchor + j + draft_no - 1;
@@ -154,16 +163,25 @@ pub fn shared_drafts(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, promp
             let out = u16s(&graph.read(Buffer::Output(st(MtpPart::Qsa, 1), "attention"))?);
             let reference = crate::qsa::sparse_attention(&q[..h * d], &projection, &got, pos, &keys, &values, h, kv, d);
             attention_err = attention_err.max(super::max_err_scaled(&super::to_f32(&out[..h * d]), &reference));
-            last_list = got;
+            last_list = got[..want.len()].to_vec();
         }
     }
-    // The control: the plain draft at the last shared draft's position (it runs the indexer).
-    let pos = anchor + k + k - 1;
-    draft(&mut graph, pi, pos, &mut seed).context("plain draft (control)")?;
+    // The control: the j = k sequence again from the same arena and streams, with plain drafts.
+    let (arena, mut control_seed) = before_last.context("no snapshot before the last shared sequence")?;
+    graph.write_arena(&arena)?;
+    drop(arena);
+    graph.write(Buffer::Scratch("accepted"), &i32::try_from(k)?.to_le_bytes())?;
+    let pos = anchor + 2 * k - 1;
+    for draft_no in 2..=k {
+        draft(&mut graph, pi, anchor + k + draft_no - 1, &mut control_seed).with_context(|| format!("plain draft {draft_no} (control)"))?;
+    }
     let own = i32s(&graph.read(Buffer::Output(st(MtpPart::Qsa, 1), "selected"))?);
+    ensure!(own.len() >= width && last_list.len() == width + k, "a selection is shorter than its logical length");
     let set = |l: &[i32]| { let mut v: Vec<i32> = l.iter().copied().take_while(|&x| x >= 0).collect(); v.sort_unstable(); v };
-    let differ = set(&own) != set(&last_list);
-    let sparse = (pos + 1) / qi.compress_ratio as usize > qi.group_budget as usize;
+    let differ = set(&own[..width]) != set(&last_list);
+    let ratio = qi.compress_ratio as usize;
+    let sparse = (pos + 1) / ratio > qi.group_budget as usize;
+    let crossed = (anchor + k + 1) / ratio != (pos + 1) / ratio;
     drop(graph);
     drop(memory);
 
@@ -178,7 +196,8 @@ pub fn shared_drafts(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, promp
             if list_fails.is_empty() && kept_fails.is_empty() { 0.0 } else { f64::INFINITY }),
         row("mtp_shared_drafts", format!("{what}: attention over each list vs the f64 reference, worst {attention_err:.1e}"),
             if attention_err < super::TOL { attention_err } else { f64::INFINITY }),
-        row("mtp_shared_drafts", format!("control at {pos}: the plain draft's own selection {}",
+        row("mtp_shared_drafts", format!("control, plain drafts at {}..={pos} from the same state ({}): the plain draft's own selection {}",
+            anchor + k + 1, if crossed { "a compression group completes on the way" } else { "no compression group completes on the way" },
             match (sparse, differ) {
                 (true, true) => "differs from the shared list (the indexer is sparse there)",
                 (true, false) => "EQUALS THE SHARED LIST although the indexer is sparse",
