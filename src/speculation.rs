@@ -80,6 +80,14 @@ pub trait Rounds {
     fn counters(&mut self) -> Result<(Vec<u64>, u64)>;
 }
 
+/// Refuses a first output token (the target's, from the prompt) past the vocabulary, as
+/// [`run_rounds`] refuses one from a round: it is reported and seeds the first round, even when the
+/// budget leaves no round to run.
+pub fn check_first_token(first: u32, vocab: u32) -> Result<()> {
+    anyhow::ensure!(first < vocab, "the prompt's first output token {first} is past the vocabulary of {vocab}");
+    Ok(())
+}
+
 /// Rounds in the next batch with `remaining` tokens of budget left: at most
 /// [`crate::engine::round::ROUND_BATCH`], and no more than the budget could need if every round
 /// emitted all `drafts + 1` tokens, so a run that ends on its budget replays no round past its end.

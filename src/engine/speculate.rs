@@ -232,6 +232,7 @@ pub unsafe fn finish(
 ) -> Result<Run> {
     ensure!(steps > 0, "need at least one step");
     let Prompted { first, target_secs, prefill, streams } = prompted;
+    crate::speculation::check_first_token(first, program.plan.model.vocab)?;
     let streams_at = streams.as_ref().map(|s| s.out.streams.ptr);
     // Timed from its own start: a caller may do other work between `prompt` and `finish` (the
     // verify check decodes a reference from a copy of the arena there).

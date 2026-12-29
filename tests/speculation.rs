@@ -3,7 +3,7 @@
 //! flag, then the checkpoint, then on (design D6).
 use sparkforge::config::ModelSpec;
 use sparkforge::load_plan::PleMode::{Disk, Resident};
-use sparkforge::speculation::{choose, ple_mode, refuse_with_mtp, Decode};
+use sparkforge::speculation::{check_first_token, choose, ple_mode, refuse_with_mtp, Decode};
 
 const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
 
@@ -345,4 +345,12 @@ mod rounds {
         assert!(r.lines()[0].contains("40 prompt tokens in chunks; 31.2 ms of it the MTP prefill"), "{}", r.lines()[0]);
         assert_eq!(serde_json::to_value(&r).unwrap()["mtp_prefill_ms"], 31.25);
     }
+}
+
+#[test]
+fn a_first_token_past_the_vocabulary_is_refused() {
+    // The run's one token comes from the prompt; with --steps 1 no round would check it.
+    check_first_token(9, 10).unwrap();
+    let err = check_first_token(10, 10).unwrap_err().to_string();
+    assert!(err.contains("first output token 10 is past the vocabulary of 10"), "{err}");
 }

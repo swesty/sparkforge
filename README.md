@@ -205,8 +205,9 @@ numbers recorded in the PR. CI runs only `cargo test` and `cargo check --feature
   round drafts K tokens, checks them in one K + 1-row pass of the target, and keeps the drafts up to the first one the
   target disagrees with, plus the target's own next token; the round runs as captured CUDA graphs, and the host reads
   the emitted tokens once per batch of up to 8 rounds.
-  - Greedy output is plain decode's, token for token, from the same prompt state (`verify` checks this on a small
-    random checkpoint). Above temperature 0 the drafts are accepted by rejection sampling, and `--seed` makes a run
+  - Greedy output is plain decode's, token for token, from the same prompt state. A GPU test checks this on a small
+    random checkpoint; it is opt-in, as the other GPU tests are:
+    `SPARKFORGE_TEST_SPECULATE=1 cargo test --release --features cuda --test verify_program a_speculative_run_matches_plain_decode_on_gb10`. Above temperature 0 the drafts are accepted by rejection sampling, and `--seed` makes a run
     repeatable with `--token-by-token`. Prompt chunks are not bit-repeatable (the MoE down adds rows with atomics),
     so a chunked run with the same seed can differ at a near tie.
   - `--mtp-index-share on|off`: whether drafts after the first reuse the first draft's indexer selection. The default
