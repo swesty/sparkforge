@@ -296,7 +296,8 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
         m.weights().buffers.iter().flat_map(|b| &b.pieces).flat_map(|p| match p {
             Piece::Tensor(t) => vec![t.clone()],
             Piece::PackedFp4 { parts, .. } | Piece::Scales { parts, .. } => parts.clone(),
-            Piece::Bf12Rows { tensor, .. } | Piece::Bf12Table { tensor, .. } | Piece::Bf12Escapes { tensor, .. } => vec![tensor.clone()],
+            Piece::Bf12Rows { tensor, .. } | Piece::Bf12Table { tensor, .. } | Piece::Bf12Escapes { tensor, .. }
+            | Piece::Nvfp4Tiles { tensor, .. } | Piece::Nvfp4Scales { tensor, .. } | Piece::Nvfp4GlobalScale { tensor, .. } => vec![tensor.clone()],
         }).collect()
     };
     let kinds = |m: &DecodeMemory, name: &str| -> Vec<std::mem::Discriminant<Piece>> {

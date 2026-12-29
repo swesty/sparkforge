@@ -2584,7 +2584,49 @@ impl Plan {
         }
         Ok(self)
     }
+
+    /// This plan with a 4-bit copy of `lm_head` for draft kernels ([`DRAFT_HEAD`]): its GEMV at one
+    /// row and at each of `widths` (2..=8). The drafts it scores are checked by the full `lm_head`,
+    /// whose plan stays as it is, so the copy's quantization error never reaches an emitted token.
+    /// The copy is resident memory, not bytes a plain decode step reads.
+    pub fn with_draft_head(mut self, widths: &[u32]) -> anyhow::Result<Plan> {
+        let (m, t) = (&self.model, &self.target);
+        anyhow::ensure!(self.draft_head().is_none(), "this plan already has a 4-bit draft head");
+        let Some(h) = &m.hybrid else { anyhow::bail!("the 4-bit draft head is planned for hybrid models only; {} is not one", m.arch) };
+        anyhow::ensure!(!m.tie_embeddings, "the 4-bit draft head copies an untied lm_head; {} ties it to the embedding", m.arch);
+        let stored = Formats::new(m).head();
+        anyhow::ensure!(stored == WeightFormat::Bf16, "the 4-bit draft head is quantized from a BF16 lm_head; the checkpoint stores {stored:?}");
+        let l = Linear { name: DRAFT_HEAD.into(), n: m.vocab, k: m.hidden, copies: 1, active: 1, format: WeightFormat::Nvfp4WeightOnly, per_token: 1 };
+        anyhow::ensure!(fp4_tiles(&l), "the 4-bit draft head needs N a multiple of {FP4_TILE_N} and K of {FP4_TILE_K}; lm_head is {} x {}", l.n, l.k);
+        let one = plan_gemv_fp4(&l, m, t);
+        for rows in verify_widths(widths)? {
+            self.gemv_widths.extend(plan_gemv_width(&one, rows, t, &mut self.notes));
+        }
+        // In width order, the copy after the other linears of its width.
+        self.gemv_widths.sort_by_key(|g| g.rows);
+        self.gemv.push(one);
+
+        let (bytes, gib) = (l.bytes_one(), (1u64 << 30) as f64);
+        let b = &mut self.budget;
+        let usable = t.usable_mem_gib * gib;
+        // The state that does not grow with the context, as `build_stored` counted it.
+        let per_position = hybrid_kv_bytes_per_token(m, h);
+        let fixed = b.kv_gib_at_ctx * gib - per_position * b.ctx as f64;
+        b.weight_gib += bytes / gib;
+        b.fits = (b.weight_gib + b.kv_gib_at_ctx) * gib <= usable;
+        b.max_ctx_that_fits = ((usable - b.weight_gib * gib - fixed).max(0.0) / per_position) as u64;
+        self.notes.push(format!("draft head: a 4-bit copy of lm_head for draft kernels, {:.1} MB resident; no plain decode step reads it", bytes / 1e6));
+        Ok(self)
+    }
+
+    /// The 4-bit copy of `lm_head` at one row ([`Plan::with_draft_head`]).
+    pub fn draft_head(&self) -> Option<&GemvPlan> {
+        self.gemv.iter().find(|g| g.linear == DRAFT_HEAD)
+    }
 }
+
+/// The linear name of the 4-bit copy of `lm_head` that only draft kernels read.
+pub const DRAFT_HEAD: &str = "lm_head_draft";
 
 /// `build` with BF16 storage chosen (`Bf16Storage`). `Checkpoint` gives `build`'s plan and never
 /// fails.

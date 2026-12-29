@@ -211,6 +211,11 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   the grouped Gemma RMSNorm of each 2560-wide stream and the merged 324-row down GEMV, split by stream with a
   deterministic last-CTA merge. Up: scaled SiLU (`x/4`), the up GEMV, sigmoid and the gated mean over the 4 streams, with
   the gate logits kept in registers.
+- `gemv_lm_head_draft` and, with `--verify-rows`, `gemv_lm_head_draft_m<M>` (only with `--draft-head`) — the dense NVFP4
+  GEMV over a 4-bit copy of a BF16 `lm_head`, for a drafter. The loader makes the copy (`load_plan::quantize_nvfp4`): vLLM's
+  global scale, and per 16 weights the E4M3 scale with the least squared error among the 8 around the block's largest value.
+  The decode program never binds it. On spark-5 it takes 1.485 ms at one row (241 GB/s) and 1.44 to 1.70 ms at 2 to 8
+  (sparkforge-probes `runs/2026-12-29-SHA-781-draft-head-bench`), against 3.8 ms for the 12-bit head.
 - `hc_down_pre_m<M>`, then `gemv_hc_down_inject_m<M>` or `gemv_hc_down_final_m<M>` (M = 2..8, only with `--verify-rows`) —
   the HyperConnection down for the M tokens of a speculative verify pass, as two kernels. The first combines and
   normalizes each token's 4 streams once, one CTA per token and stream. The second runs one CTA per output row, which
@@ -347,19 +352,36 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   codes or pick another expert at a near tie: with random experts in all four layers, the logits differ by 0.14 to 0.20 of what the
   experts add, against 0.32 for W4A16, and with experts in one later layer by 0.12 to 0.15. `ChunkRunner::run_watched` hands a check each stage's buffers while they hold its values.
 
-  **On the checkpoint** (spark-5, 2026-12-28, `f0842da`, before SHA-1349; sparkforge-probes `SHA-1361-flash-next-prefill`,
-  `checkpoint/layers.log`): given the rows that a chunk's layers read, up to 1,024 tokens, decode's kernels with rounded inputs come
-  within 0.004 to 0.009 of the output's rms in the 36 GDN layers, 0.002 to 0.010 in the 12 QSA layers and 0.007 to 0.028 in the 48
-  MoE layers. Decode as it runs is at least 5.4 (GDN) and 15.5 (QSA) times farther from the chunk. For the MoE layers the test measures
-  from the W4A4 reference instead: decode as it runs is at least 3.0 times farther from that reference than the chunk is, so it is at
-  least 2.0 times farther from the chunk (triangle inequality; not measured directly). Whole prompts of up to 16,385 tokens
-  (`comparison.log`) leave the same position and token history as token by token and pick the same next token as the W4A4
+  **On the checkpoint** (spark-5, 2026-12-29, `68e7b0e`; 100 and 1,024 tokens at `3a4e7de`, whose Flash Next kernels are the same byte for
+  byte; sparkforge-probes `SHA-1361-flash-next-prefill`, `checkpoint/layers-full.log` and `layers-main.log`): distances of a chunk's layers
+  from decode's kernels with rounded inputs, on the rows that the chunk read, as parts of the output's rms. In brackets, how many times
+  farther decode as it runs is, at the closest layer.
+
+  | layers | prompt of 1 token | 100 and 1,024 | one chunk of 16,384 | the token after it |
+  |---|---|---|---|---|
+  | 36 GDN | 0.001 to 0.012 (2.9) | 0.004 to 0.010 (5.1) | 0.004 to 0.008 (5.5) | 0.001 to 0.013 (3.2) |
+  | 12 QSA | 0.000 (458) | 0.003 to 0.009 (14.0) | 0.003 to 0.009 (17.6) | 0.000 to 0.010 (5.8) |
+  | 48 MoE, from the W4A4 reference | 0.011 to 0.029 (2.5) | 0.010 to 0.028 (2.5) | 0.009 to 0.027 (2.5) | 0.010 to 0.027 (2.3) |
+
+  The state of GDN and QSA agrees within 0.0005 of its rms, and within 0.031 over the worst 128 values in a row. GDN and QSA are replayed on
+  every row, MoE on up to 256 rows of a chunk. For one-token chunks the MoE rows are 64 such chunks', because one row says little: on
+  the small model one of them was only 1.9 times closer to the reference than W4A16 was, by chance, and 64 of that layer 5.1 times. For
+  the MoE layers the test measures from the reference, so decode as it runs is at least 1.2 times as far from the chunk as the chunk is
+  from the reference (triangle inequality; not measured directly).
+  Whole prompts of up to 16,385 tokens (2026-12-28, `f0842da`, `comparison.log`) leave the same position and token history as token by token and pick the same next token as the W4A4
   reference at all six lengths, but their logits differ from it by 0.02 to 0.24 of their rms. That comparison cannot tell W4A4 from W4A16:
   only cutting a prompt in two moves the logits by 0.17 to 0.31. The HyperConnection mixers were not compared this way.
-  `the_checkpoint_s_layers_match_decode_s_on_the_same_rows` repeats the check in about 4 minutes, if
-  `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and `SPARKFORGE_FLASH_NEXT_PROMPT` are both set; it needs the whole GPU memory.
-  `the_checkpoint_s_prompts_match_token_by_token_references` fails if a prompt's logits are farther from the rounded reference than about
-  twice what was measured, or if the reference finds the chunk's token much less likely than its own.
+  `the_checkpoint_s_layers_match_decode_s_on_the_same_rows` repeats the check, if `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and
+  `SPARKFORGE_FLASH_NEXT_PROMPT` are set (it fails if only one is); it needs the whole GPU memory. It also takes a prompt of 16,385
+  tokens and replays GDN and QSA in the one-token chunk after the first 16,384, from the state that those left; with
+  `SPARKFORGE_FLASH_NEXT_LENGTHS=1,16384,16385` it replays the full chunk too (17 minutes). Where decode leaves
+  values of earlier tokens alone, the chunk must too, to the bit: rounding alone moves some rows of whole prompts' QSA keys by as much as
+  their rms, so comparing whole prompts' state would not show a wrong row.
+  `the_checkpoint_s_prompts_match_token_by_token_references` makes the same checks of its longest prompt, and fails if a prompt's
+  logits, or those after 7 more tokens (decoded with rounded inputs, and as decode runs), are farther from the rounded reference than about twice what was measured at the prompts'
+  ends, or if the reference finds the chunk's token much less likely than its own. On the checkpoint, prompts of 1 and 100 tokens
+  pass it (`prompts-main.log`): with the experts on, the logits are 0.030 and 0.195 of their rms from the W4A4 reference, and at most 0.283 after
+  up to 7 more tokens. The 7 more tokens after a longer prompt have only run on the small random model.
 
   **Repeated runs differ.** The same prompt can give other tokens at temperature 0. On the small random model a second run gives
   the same bits with the routed experts zeroed, in 9 of 9 cases, and never with them on. The likely cause is `gemm_moe_down_fp4`,

@@ -20,12 +20,15 @@
 //!   lane) or `<tensor>.bf12_by_thread` in the HyperConnection down kernel's (by thread),
 //!   `<tensor>.bf12_table` (the row table) and `<tensor>.bf12_escapes` (the escape table). Their
 //!   sizes come from the tensor's shape alone; the tables are the same in both layouts.
+//! - **The 4-bit copy of a BF16 matrix** (`nvfp4_buffers`, for draft kernels) is three buffers
+//!   beside its own: `<tensor>.nvfp4` (codes, tile-packed like the experts'), `<tensor>.nvfp4_scale`
+//!   (S0E5M3) and `<tensor>.nvfp4_gscale` (one F32), quantized here from the checkpoint's values.
 //! - **Everything else** is copied as stored, one buffer per tensor, named by its canonical name.
 //! - **The PLE n-gram table** (28.8 GB in the reference) is either resident (its shards copied as
 //!   stored) or left on disk, where `PleTable::gather` reads the rows a token needs. The table's
 //!   global scale and the small PLE tensors are resident in both modes.
 use crate::config::{ModelSpec, WeightFormat};
-use crate::repack::{check_fp4_shape, pack_fp4, scales_s0e5m3, unpack_fp4};
+use crate::repack::{check_fp4_shape, pack_fp4, pack_fp4_tiles, scales_s0e5m3, scales_s0e5m3_tiles, unpack_fp4, TILE_K};
 use crate::weights::{check_hybrid, text_tensors, Checkpoint, HybridCheck, TensorInfo};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
@@ -56,6 +59,13 @@ pub enum Piece {
     Bf12Table { tensor: String, n: usize, k: usize },
     /// Its escape table, at the size the shape fixes.
     Bf12Escapes { tensor: String, n: usize, k: usize },
+    /// K tiles `first .. first + tiles` of the `n` x `k` BF16 tensor `tensor` quantized to NVFP4,
+    /// packed with `repack::pack_fp4_tiles`.
+    Nvfp4Tiles { tensor: String, n: usize, k: usize, first: usize, tiles: usize },
+    /// The block scales of the same K tiles, as `(tiles, n)` S0E5M3 bytes.
+    Nvfp4Scales { tensor: String, n: usize, k: usize, first: usize, tiles: usize },
+    /// Its global scale, the F32 the GEMV multiplies by (1 / g).
+    Nvfp4GlobalScale { tensor: String, n: usize, k: usize },
 }
 
 impl Piece {
@@ -67,6 +77,9 @@ impl Piece {
             Piece::Bf12Rows { k, rows, .. } => crate::bf12::rows_bytes(*rows, *k),
             Piece::Bf12Table { n, .. } => crate::bf12::table_bytes(*n),
             Piece::Bf12Escapes { n, k, .. } => crate::bf12::escape_bytes(*n, *k),
+            Piece::Nvfp4Tiles { n, tiles, .. } => (tiles * n * TILE_K / 2) as u64,
+            Piece::Nvfp4Scales { n, tiles, .. } => (n * tiles) as u64,
+            Piece::Nvfp4GlobalScale { .. } => 4,
         }
     }
 }
@@ -100,6 +113,32 @@ pub fn bf12_buffers(ck: &Checkpoint, name: &str, tensor: &str, group: &'static s
         buffer(ck, format!("{name}.bf12_escapes"), group, vec![Piece::Bf12Escapes { tensor: tensor.into(), n, k }]),
     ])
 }
+
+/// The three buffers of a 4-bit NVFP4 copy of BF16 matrix `tensor` (a checkpoint name), named
+/// `<name>.nvfp4`, `<name>.nvfp4_scale` and `<name>.nvfp4_gscale`: the `W`, `SF` and `gscale` of a
+/// dense NVFP4 GEMV. The copy is lossy, so it stands beside the matrix's own buffer, never in its
+/// place. Fails unless the tensor is a 2-D BF16 matrix that tiles.
+pub fn nvfp4_buffers(ck: &Checkpoint, name: &str, tensor: &str, group: &'static str) -> Result<[Buffer; 3]> {
+    let t = ck.tensors.get(tensor).with_context(|| format!("{tensor} is not in the checkpoint"))?;
+    ensure!(t.dtype == "BF16" && t.shape.len() == 2, "{tensor} is {} {:?}; a 4-bit copy is quantized from a 2-D BF16 matrix", t.dtype, t.shape);
+    let (n, k) = (t.shape[0], t.shape[1]);
+    check_fp4_shape(n, k).with_context(|| format!("{tensor} cannot be copied to NVFP4"))?;
+    // Runs of K tiles that take about a piece's bytes, `each` bytes a K tile over every row.
+    let runs = |each: usize| {
+        let (all, per) = (k / TILE_K, (NVFP4_PIECE_BYTES / each).max(1));
+        (0..all).step_by(per).map(move |first| (first, per.min(all - first)))
+    };
+    let tiles = runs(n * TILE_K / 2).map(|(first, tiles)| Piece::Nvfp4Tiles { tensor: tensor.into(), n, k, first, tiles }).collect();
+    let scales = runs(n).map(|(first, tiles)| Piece::Nvfp4Scales { tensor: tensor.into(), n, k, first, tiles }).collect();
+    Ok([
+        buffer(ck, format!("{name}.nvfp4"), group, tiles),
+        buffer(ck, format!("{name}.nvfp4_scale"), group, scales),
+        buffer(ck, format!("{name}.nvfp4_gscale"), group, vec![Piece::Nvfp4GlobalScale { tensor: tensor.into(), n, k }]),
+    ])
+}
+
+/// Bytes one `Nvfp4Tiles` or `Nvfp4Scales` piece aims for (at least one K tile over every row).
+pub const NVFP4_PIECE_BYTES: usize = 4 << 20;
 
 /// One GPU allocation.
 #[derive(Debug, Clone)]
@@ -353,6 +392,23 @@ impl LoadPlan {
     pub fn staging_bytes(&self, ck: &Checkpoint, base: u64) -> u64 {
         self.buffers.iter().flat_map(|b| &b.pieces).filter(|p| !matches!(p, Piece::Tensor(_))).map(|p| p.len(ck)).fold(base, u64::max)
     }
+
+    /// The checkpoint name of the tensor `lm_head.weight` is stored as, when the plan copies it.
+    pub fn head_tensor(&self) -> Option<&str> {
+        let b = self.buffers.iter().find(|b| b.name == "lm_head.weight")?;
+        match b.pieces.as_slice() {
+            [Piece::Tensor(t)] => Some(t),
+            _ => None,
+        }
+    }
+
+    /// This plan with only the 4-bit copy of `lm_head` (`nvfp4_buffers`, named after
+    /// `lm_head.weight`) to load.
+    pub fn draft_head_only(self, ck: &Checkpoint) -> Result<LoadPlan> {
+        let tensor = self.head_tensor().context("the checkpoint has no untied lm_head.weight to copy")?;
+        let buffers = nvfp4_buffers(ck, "lm_head.weight", tensor, "lm_head")?.to_vec();
+        Ok(LoadPlan { bytes: buffers.iter().map(|b| b.bytes).sum(), buffers, ..self })
+    }
 }
 
 /// Builds the load plan for a hybrid checkpoint. `m` must be resolved onto `ck`
@@ -485,6 +541,18 @@ pub struct Bf12Pass {
     /// bytes whose E4M3 value is zero or subnormal (weight-loading "The loader counts routed-expert
     /// scales that are not normal E4M3"). Every group whose scales were loaded has an entry.
     nonnormal_scales: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    /// Per BF16 tensor with a 4-bit copy, that copy in the checkpoint's NVFP4 format: quantized by
+    /// the first of its pieces, since every packed piece holds K tiles of all rows.
+    nvfp4: std::sync::Mutex<HashMap<String, std::sync::Arc<Nvfp4Copy>>>,
+}
+
+/// A BF16 matrix quantized to NVFP4 in the checkpoint's format.
+pub struct Nvfp4Copy {
+    /// `[n, k/2]` E2M1 code bytes and `[n, k/16]` E4M3 scales.
+    pub codes: Vec<u8>,
+    pub scales: Vec<u8>,
+    /// What the GEMV multiplies by: 1 / g.
+    pub gscale: f32,
 }
 
 impl Bf12Pass {
@@ -511,6 +579,17 @@ impl Bf12Pass {
     /// Escape entries the pass holds for rows it has recorded.
     pub fn retained_escapes(&self) -> u64 {
         self.rows.lock().map_or(0, |r| r.values().flat_map(|p| p.values()).flatten().map(|(_, e)| e.len() as u64).sum())
+    }
+
+    /// The 4-bit copy of `tensor`, quantized on the first call. Other callers wait for it.
+    fn nvfp4(&self, ck: &Checkpoint, tensor: &str, n: usize, k: usize) -> Result<std::sync::Arc<Nvfp4Copy>> {
+        let mut copies = self.nvfp4.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?;
+        if let Some(c) = copies.get(tensor) {
+            return Ok(c.clone());
+        }
+        let c = std::sync::Arc::new(quantize_in(ck, tensor, n, k, self)?);
+        copies.insert(tensor.to_string(), c.clone());
+        Ok(c)
     }
 
     /// Counts `found` more escapes of the `n` x `k` matrix `tensor`, and fails by name once the
@@ -567,12 +646,13 @@ impl Bf12Pass {
     }
 }
 
-/// Host bytes a [`Bf12Pass`] holds for `plan`'s 12-bit matrices at its peak: 32 per row, the escape
-/// entries (at most the table's size, in vectors that may have grown to twice it) and the two
-/// tables while they are built.
+/// Host bytes a [`Bf12Pass`] holds for `plan` at its peak. For a 12-bit matrix: 32 per row, the
+/// escape entries (at most the table's size, in vectors that may have grown to twice it) and the two
+/// tables while they are built. For a 4-bit copy: its codes and scales.
 fn bf12_pass_bytes(plan: &LoadPlan) -> u64 {
     plan.buffers.iter().flat_map(|b| &b.pieces).map(|p| match p {
         Piece::Bf12Table { n, k, .. } => 32 * *n as u64 + 3 * crate::bf12::escape_bytes(*n, *k) + crate::bf12::table_bytes(*n),
+        Piece::Nvfp4GlobalScale { n, k, .. } => (n * k / 2 + n * k / 16) as u64,
         _ => 0,
     }).sum()
 }
@@ -623,7 +703,57 @@ fn fill_in(ck: &Checkpoint, piece: &Piece, off: u64, out: &mut [u8], pass: &Bf12
             ensure!(off == 0, "an escape table is produced whole");
             write_u32s(&pass.tables(ck, tensor, *n, *k)?.1, out)
         }
+        Piece::Nvfp4Tiles { tensor, n, k, first, tiles } => {
+            ensure!(off == 0, "a packed piece is produced whole");
+            pack_fp4_tiles(&pass.nvfp4(ck, tensor, *n, *k)?.codes, *n, *k, *first..first + tiles, out)
+        }
+        Piece::Nvfp4Scales { tensor, n, k, first, tiles } => {
+            ensure!(off == 0, "a scale piece is produced whole");
+            scales_s0e5m3_tiles(&pass.nvfp4(ck, tensor, *n, *k)?.scales, *n, *k, *first..first + tiles, out)
+        }
+        Piece::Nvfp4GlobalScale { tensor, n, k } => write_u32s(&[pass.nvfp4(ck, tensor, *n, *k)?.gscale.to_bits()], out),
     }
+}
+
+/// The `n` x `k` BF16 tensor `tensor` quantized to NVFP4 on the host, as `nvfp4_buffers` loads it.
+pub fn quantize_nvfp4(ck: &Checkpoint, tensor: &str, n: usize, k: usize) -> Result<Nvfp4Copy> {
+    quantize_in(ck, tensor, n, k, &Bf12Pass::default())
+}
+
+/// `quantize_nvfp4` on the fill threads within `pass`. The matrix is read twice: the global scale
+/// comes from the largest magnitude of the whole matrix, before any code can be written.
+fn quantize_in(ck: &Checkpoint, tensor: &str, n: usize, k: usize, pass: &Bf12Pass) -> Result<Nvfp4Copy> {
+    let per = n.div_ceil(4 * FILL_THREADS).max(1);
+    let largest = std::sync::Mutex::new(0f32);
+    run_parallel((0..n).step_by(per).collect(), FILL_THREADS, |first: usize| {
+        // BF16 magnitudes order as their bits do.
+        let mut most = 0u16;
+        bf12_rows(ck, tensor, k, first..(first + per).min(n), pass, |row, w| {
+            let m = w.iter().fold(0, |m, &v| m.max(v & 0x7fff));
+            ensure!(m < 0x7f80, "{tensor}: row {row} holds a value that is not finite, so it has no 4-bit copy");
+            most = most.max(m);
+            Ok(())
+        })?;
+        let mut l = largest.lock().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?;
+        *l = l.max(f32::from_bits(u32::from(most) << 16));
+        Ok(())
+    }, |_| true)?;
+    let amax = largest.into_inner().map_err(|_| anyhow::anyhow!("a fill thread panicked"))?;
+    let g = crate::fp4::weight_global_scale(amax);
+    ensure!(g.is_finite() && (1.0 / g).is_normal(), "{tensor}: its largest magnitude {amax:e} gives no usable NVFP4 global scale");
+    let (mut codes, mut scales) = (vec![0u8; n * k / 2], vec![0u8; n * k / 16]);
+    let shares: Vec<_> = codes.chunks_mut(per * k / 2).zip(scales.chunks_mut(per * k / 16)).enumerate().collect();
+    run_parallel(shares, FILL_THREADS, |(share, (codes, scales)): (usize, (&mut [u8], &mut [u8]))| {
+        let first = share * per;
+        bf12_rows(ck, tensor, k, first..(first + per).min(n), pass, |row, w| {
+            // The two reads must see one matrix: a value above the first read's largest would saturate.
+            ensure!(w.iter().all(|&v| f32::from_bits(u32::from(v & 0x7fff) << 16) <= amax), "{tensor}: row {row} changed during the load");
+            let r = row - first;
+            crate::fp4::quantize_weight_rows(w, k, g, &mut codes[r * k / 2..(r + 1) * k / 2], &mut scales[r * k / 16..(r + 1) * k / 16]);
+            Ok(())
+        })
+    }, |_| true)?;
+    Ok(Nvfp4Copy { codes, scales, gscale: 1.0 / g })
 }
 
 fn write_u32s(words: &[u32], out: &mut [u8]) -> Result<()> {
@@ -827,6 +957,9 @@ fn sources<'a>(ck: &'a Checkpoint, piece: &'a Piece, scanning: bool) -> Vec<(&'a
     match piece {
         Piece::Tensor(t) => vec![whole(t)],
         Piece::Bf12Table { tensor, .. } if scanning => vec![whole(tensor)],
+        // The first packed piece of a 4-bit copy stands for the read that quantizes it.
+        Piece::Nvfp4Tiles { tensor, first: 0, .. } => vec![whole(tensor)],
+        Piece::Nvfp4Tiles { .. } | Piece::Nvfp4Scales { .. } | Piece::Nvfp4GlobalScale { .. } => vec![],
         Piece::Bf12Table { .. } | Piece::Bf12Escapes { .. } => vec![],
         Piece::PackedFp4 { parts, .. } | Piece::Scales { parts, .. } => parts.iter().map(whole).collect(),
         Piece::Bf12Rows { tensor, k, first, rows, .. } => vec![(&ck.tensors[tensor], (first * 2 * k) as u64, (rows * 2 * k) as u64)],
@@ -961,7 +1094,7 @@ pub fn host_scratch_bytes(plan: &LoadPlan, ck: &Checkpoint, staging: u64, sample
     let largest_built = plan.staging_bytes(ck, 0);
     let copy = staging + FILL_THREADS as u64 * largest_built + bf12_pass_bytes(plan);
     let read_back = samples.iter().map(|&(bi, pi, _, len)| match plan.buffers[bi].pieces[pi] {
-        Piece::PackedFp4 { .. } => 3 * len,
+        Piece::PackedFp4 { .. } | Piece::Nvfp4Tiles { .. } => 3 * len,
         // The packed rows read back, the rows unpacked from them and the checkpoint's rows (each
         // 4/3 of the packed bytes), and the rows' share of both tables.
         Piece::Bf12Rows { .. } => 4 * len,
@@ -1070,7 +1203,8 @@ fn compare_samples<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, buf
         dev.read(&bufs[bi], (b.offsets[pi] + off) as usize, &mut got)?;
         let want;
         match p {
-            Piece::Tensor(_) | Piece::Scales { .. } | Piece::Bf12Table { .. } | Piece::Bf12Escapes { .. } => {
+            Piece::Tensor(_) | Piece::Scales { .. } | Piece::Bf12Table { .. } | Piece::Bf12Escapes { .. }
+            | Piece::Nvfp4Scales { .. } | Piece::Nvfp4GlobalScale { .. } => {
                 let mut w = vec![0u8; got.len()];
                 fill_in(ck, p, off, &mut w, &pass)?;
                 want = w;
@@ -1082,6 +1216,15 @@ fn compare_samples<D: Device>(dev: &mut D, ck: &Checkpoint, plan: &LoadPlan, buf
                 ck.read_range(&ck.tensors[tensor], (first * 2 * k) as u64, &mut w)?;
                 want = w;
                 got = bf12_read_back(dev, plan, bufs, tensor, *layout, *k, *first, *rows, &got)?;
+            }
+            Piece::Nvfp4Tiles { tensor, n, k, first, tiles } => {
+                // Compared as codes quantized again from the checkpoint, so a packing error shows too.
+                let copy = pass.nvfp4(ck, tensor, *n, *k)?;
+                let (row, at, len) = (k / 2, first * TILE_K / 2, tiles * TILE_K / 2);
+                want = copy.codes.chunks_exact(row).flat_map(|r| &r[at..at + len]).copied().collect();
+                let mut unpacked = vec![0u8; got.len()];
+                unpack_fp4(&got, *n, tiles * TILE_K, &mut unpacked)?;
+                got = unpacked;
             }
             Piece::PackedFp4 { parts, n, k } => {
                 // Compared in the checkpoint's own layout, so a repack error shows here too.
