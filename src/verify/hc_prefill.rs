@@ -87,8 +87,8 @@ impl Packed {
     }
 }
 
-/// The operands on the device, and the outputs, each a whole token tile longer than the longest chunk's:
-/// a tile that starts at the chunk's last token still ends one row short of the buffer.
+/// The operands on the device, and the outputs. Those of the length checks are a whole token tile longer than
+/// the longest chunk's: a tile that starts at the chunk's last token still ends one row short of the buffer.
 struct Device {
     state: CudaSlice<u16>,
     block: CudaSlice<u16>,
@@ -126,8 +126,8 @@ struct Outputs {
 }
 
 impl Device {
-    fn new(s: &Arc<CudaStream>, x: &Host, shape: &Shape, plan: &crate::plan::HcPrefillPlan) -> Result<Self> {
-        let rows = (plan.tokens + plan.down.tokens.max(plan.up.tokens)) as usize;
+    /// Outputs of `rows` tokens, and partial sums for a call of `call` tokens plus `spare` elements.
+    fn new(s: &Arc<CudaStream>, x: &Host, shape: &Shape, plan: &HcPrefillPlan, rows: usize, call: u32, spare: usize) -> Result<Self> {
         let packed = if plan.unpack {
             Some(([Packed::new(s, &x.w_down, shape.l)?, Packed::new(s, &x.w_inject, shape.s)?], s.alloc_zeros((shape.l + shape.s + 1) * shape.wide())?))
         } else {
@@ -137,7 +137,7 @@ impl Device {
             state: s.memcpy_stod(&x.state)?, block: s.memcpy_stod(&x.block)?, injection: s.memcpy_stod(&x.injection)?, norm: s.memcpy_stod(&x.norm)?,
             w_down: s.memcpy_stod(&x.w_down)?, w_inject: s.memcpy_stod(&x.w_inject)?, w_up: s.memcpy_stod(&x.w_up)?, packed,
             state_out: s.alloc_zeros(rows * shape.wide())?, factors: s.alloc_zeros(rows * shape.s)?,
-            partials: s.alloc_zeros(plan.partial_bytes(plan.tokens) as usize / 4 + shape.np)?,
+            partials: s.alloc_zeros(plan.partial_bytes(call) as usize / 4 + spare)?,
             activated: s.alloc_zeros(rows * shape.l)?, injection_out: s.alloc_zeros(rows * shape.s)?, out: s.alloc_zeros(rows * shape.h)?,
         })
     }
@@ -239,7 +239,8 @@ impl Ctx<'_> {
         };
         // A state that passes through keeps its zeros' signs.
         (host.state[0], host.state[1]) = (0x8000, 0x0000);
-        let mut dev = Device::new(&s, &host, &shape, plan)?;
+        let rows = longest + plan.down.tokens.max(plan.up.tokens) as usize;
+        let mut dev = Device::new(&s, &host, &shape, plan, rows, plan.tokens, shape.np)?;
 
         let mut all = 0f64;
         let (combine, down) = if plan.one_pass { (HC_PREFILL_ONE_PASS_KERNEL, HC_PREFILL_ONE_PASS_KERNEL) } else { ("hc_prefill_combine", "hc_prefill_down") };
@@ -259,6 +260,7 @@ impl Ctx<'_> {
             self.push("hc_prefill_up", case("sampled rows and columns"), errs[3], None, 0.0);
             all = errs.iter().fold(all, |a, &b| a.max(b));
         }
+        all = all.max(self.mixer_exact_buffers(&run, &host, &shape)?);
         all = all.max(self.mixer_split(&run, &host, &mut dev, &shape)?);
         if self.o.bench {
             self.mixer_bench(&run, &dev, &shape, all)?;
@@ -396,6 +398,30 @@ impl Ctx<'_> {
         });
         up = up.max(worst(every));
         Ok([past(unpack, clean[0]), past(combine, clean[1]), past(down, clean[2]), past(up, clean[3])])
+    }
+
+    /// One token and two token tiles, the second of one row, in buffers of exactly those rows, on states
+    /// whose small squares are lost if a kernel adds them one by one to a large sum: in every stream 16
+    /// at elements 0, 8, 16 and 24, and 1/256 elsewhere.
+    fn mixer_exact_buffers(&mut self, run: &HcPrefill, x: &Host, shape: &Shape) -> Result<f64> {
+        let s = self.e.stream().clone();
+        let covers = covers(run.plan);
+        let mut all = 0f64;
+        for tokens in [1, run.plan.down.tokens as usize + 1].into_iter().filter(|&t| t <= run.plan.tokens as usize) {
+            let host = Host {
+                state: (0..tokens * shape.wide()).map(|i| f2bf(if i % shape.h < 32 && i % 8 == 0 { 16.0 } else { 1.0 / 256.0 })).collect(),
+                block: x.block[..tokens * shape.h].to_vec(), injection: x.injection[..tokens * shape.s].to_vec(), norm: x.norm.clone(),
+                w_down: x.w_down.clone(), w_inject: x.w_inject.clone(), w_up: x.w_up.clone(),
+            };
+            let mut dev = Device::new(&s, &host, shape, run.plan, tokens, tokens as u32, 0)?;
+            let mut err = 0f64;
+            for kind in [Kind::First, Kind::Combining, Kind::Final] {
+                err = worst(self.mixer_against_f64(run, &host, &mut dev, shape, tokens, kind)?.to_vec()).max(err);
+            }
+            self.push_covering(ROW, &covers, format!("{tokens} tok in buffers of exactly that size, large and tiny squares: every stage"), err, None, 0.0);
+            all = all.max(err);
+        }
+        Ok(all)
     }
 
     /// A chunk in two parts, and a second whole run, give the first whole run's outputs bitwise, at 100
