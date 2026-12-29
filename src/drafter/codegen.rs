@@ -239,6 +239,11 @@ const ATTN_SHAPE: &str = r#"
 namespace dflash_attn_ns {
 constexpr int SPLITS = @SPLITS@, TILE = @TILE@, MAX_Q = dflash_ns::GROUP * @MAX_ROWS@;
 constexpr float LOWEST = -1e30f, SCALE = 0.08838834764831845f;  // 1 / sqrt(128)
+// c += A B^T over 16 of the summed index: c holds rows r and r + 8 (r = lane / 4), columns 2 (lane % 4) and the next.
+__device__ __forceinline__ void mma16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+               : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
 }
 "#;
 
@@ -355,6 +360,145 @@ extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
 #pragma unroll
   for (int g = 0; g < Q; ++g) parts[(at + g) * HD + tid] = acc[g];
   if (tid < Q) { stats[(at + tid) * 2] = m[tid]; stats[(at + tid) * 2 + 1] = l; }
+}
+"#;
+
+/// [`ATTN`] on the tensor cores: the same tiles, masks and split outputs, with the scores and the weighted
+/// sums on `mma.sync m16n8k16`. The weights are rounded to BF16 for the second product, and their sum
+/// counts the rounded values. A product over channels or keys does not depend on their order, so each lane
+/// takes 4 neighbouring ones a step and its 16-byte loads need no exchange between lanes.
+const ATTN_MMA: &str = r#"
+// Block attention over [max(0, P + 1 - WINDOW), P + @ROWS@): block (KV head, split). Row r of the block sees
+// the keys at positions >= P + r + 1 - WINDOW, later rows of the block included.
+extern "C" __global__ void __launch_bounds__(@THREADS@, @CTAS@)
+@ENTRY@(const bf16* __restrict__ qkv, const bf16* __restrict__ k_cache, const bf16* __restrict__ v_cache,
+        float* __restrict__ stats, float* __restrict__ parts, const int* __restrict__ start) {
+  using namespace dflash_ns;
+  using namespace dflash_attn_ns;
+  constexpr int ROWS = @ROWS@, Q = GROUP * ROWS, NB = (Q + 7) / 8, MB = (Q + 15) / 16;
+  static_assert(TILE == 64 && @THREADS@ == 128 && HD == 128, "a warp takes 16 keys and 32 channels");
+  pdl_entry();
+  __shared__ __align__(16) bf16 qs[NB * 8][HD];  // rows Q and up are never read back
+  __shared__ __align__(16) bf16 vs[TILE][HD];
+  __shared__ __align__(16) float sc[MB * 16][TILE];  // a query row's scores, then its BF16 weights in the first half
+  __shared__ float m[MB * 16], decay[MB * 16];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, kvh = blockIdx.x, split = blockIdx.y;
+  const int g8 = lane >> 2, q4 = lane & 3;  // the lane's row or column of 8, and its quarter of a product's 16
+  for (int i = tid; i < Q * (HD / 8); i += @THREADS@) {
+    const int g = i / (HD / 8), v = i % (HD / 8);
+    reinterpret_cast<uint4*>(qs[g])[v] = reinterpret_cast<const uint4*>(qkv + (size_t)(g / GROUP) * QKV + (kvh * GROUP + g % GROUP) * HD)[v];
+  }
+  if (tid < Q) m[tid] = LOWEST;
+  const int anchor = *start, first = max(0, anchor + 1 - WINDOW), end = anchor + ROWS;
+  const int chunk = (end - first + SPLITS - 1) / SPLITS, t0 = first + split * chunk, t1 = min(end, t0 + chunk);
+  float acc[MB][4][4], l = 0.f;  // l: the summed weights of query row lane * 4 + warp
+#pragma unroll
+  for (int b = 0; b < MB; ++b)
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[b][j][e] = 0.f;
+  __syncthreads();
+#pragma unroll 1
+  for (int base = t0; base < t1; base += TILE) {
+    // A warp scores 16 keys. A lane holds 32 channels of two of them.
+    {
+      unsigned key[2][16];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int t = base + warp * 16 + g8 + h * 8;
+        const uint4* p = reinterpret_cast<const uint4*>(k_cache + ((size_t)(t % RING) * KVH + kvh) * HD + q4 * 32);
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+          const uint4 x = t < t1 ? p[v] : make_uint4(0, 0, 0, 0);
+          key[h][v * 4] = x.x; key[h][v * 4 + 1] = x.y; key[h][v * 4 + 2] = x.z; key[h][v * 4 + 3] = x.w;
+        }
+      }
+      for (int i = tid; i < TILE * (HD / 8); i += @THREADS@) {
+        const int key_at = i / (HD / 8), v = i % (HD / 8), t = base + key_at;
+        uint4 x = make_uint4(0, 0, 0, 0);
+        if (t < t1) x = reinterpret_cast<const uint4*>(v_cache + ((size_t)(t % RING) * KVH + kvh) * HD)[v];
+        reinterpret_cast<uint4*>(vs[key_at])[v] = x;
+      }
+#pragma unroll
+      for (int b = 0; b < NB; ++b) {
+        float c[4] = {0.f, 0.f, 0.f, 0.f};
+        const uint2* q = reinterpret_cast<const uint2*>(&qs[b * 8 + g8][q4 * 32]);
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+          const uint2 y = q[s];
+          mma16(c, key[0][2 * s], key[1][2 * s], key[0][2 * s + 1], key[1][2 * s + 1], y.x, y.y);
+        }
+        const int k = warp * 16 + g8, g = b * 8 + q4 * 2;
+        sc[g][k] = c[0] * SCALE; sc[g + 1][k] = c[1] * SCALE; sc[g][k + 8] = c[2] * SCALE; sc[g + 1][k + 8] = c[3] * SCALE;
+      }
+    }
+    __syncthreads();
+    // A warp per query row: the running maximum, and the tile's weights relative to it. Masks come from the
+    // positions, so a NaN key a row sees still reaches its output.
+    for (int g = warp; g < Q; g += 4) {
+      const int low = anchor + g / GROUP + 1 - WINDOW;
+      float s[2], mx = LOWEST, sum = 0.f; bool see[2];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const int k = lane * 2 + i, t = base + k;
+        see[i] = t < t1 && t >= low;
+        s[i] = sc[g][k];
+        if (see[i]) mx = fmaxf(mx, s[i]);
+      }
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+      const float now = fmaxf(m[g], mx), c = __expf(m[g] - now);
+      // Every lane reads the row's scores and m[g] before any lane writes over them.
+      __syncwarp();
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const bf16 w = rn(see[i] ? __expf(s[i] - now) : 0.f);
+        reinterpret_cast<bf16*>(sc[g])[lane * 2 + i] = w;
+        sum += bf(w);
+      }
+      sum = warp_sum(sum);
+      if (lane == g / 4) l = l * c + sum;
+      if (lane == 0) { decay[g] = c; m[g] = now; }
+    }
+    __syncthreads();
+    // A warp sums 32 channels for every query row. A lane holds 4 channels of 4 keys a step.
+#pragma unroll
+    for (int b = 0; b < MB; ++b) {
+      const float d0 = decay[b * 16 + g8], d1 = decay[b * 16 + g8 + 8];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) { acc[b][j][0] *= d0; acc[b][j][1] *= d0; acc[b][j][2] *= d1; acc[b][j][3] *= d1; }
+    }
+#pragma unroll
+    for (int s = 0; s < TILE / 16; ++s) {
+      const int k = s * 16 + q4 * 4;
+      uint2 v[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) v[i] = *reinterpret_cast<const uint2*>(&vs[k + i][warp * 32 + g8 * 4]);
+      const unsigned lo[4] = {__byte_perm(v[0].x, v[1].x, 0x5410), __byte_perm(v[0].x, v[1].x, 0x7632), __byte_perm(v[0].y, v[1].y, 0x5410), __byte_perm(v[0].y, v[1].y, 0x7632)};
+      const unsigned hi[4] = {__byte_perm(v[2].x, v[3].x, 0x5410), __byte_perm(v[2].x, v[3].x, 0x7632), __byte_perm(v[2].y, v[3].y, 0x5410), __byte_perm(v[2].y, v[3].y, 0x7632)};
+#pragma unroll
+      for (int b = 0; b < MB; ++b) {
+        const uint2 a = *reinterpret_cast<const uint2*>(reinterpret_cast<const bf16*>(sc[b * 16 + g8]) + k);
+        const uint2 z = *reinterpret_cast<const uint2*>(reinterpret_cast<const bf16*>(sc[b * 16 + g8 + 8]) + k);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) mma16(acc[b][j], a.x, z.x, a.y, z.y, lo[j], hi[j]);
+      }
+    }
+    __syncthreads();
+  }
+  const size_t at = ((size_t)kvh * SPLITS + split) * MAX_Q;
+#pragma unroll
+  for (int b = 0; b < MB; ++b)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const int g = b * 16 + g8 + (e >> 1) * 8;
+      if (g < Q)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) parts[(at + g) * HD + warp * 32 + (q4 * 2 + (e & 1)) * 4 + j] = acc[b][j][e];
+    }
+  const int mine = lane * 4 + warp;
+  if (mine < Q) { stats[(at + mine) * 2] = m[mine]; stats[(at + mine) * 2 + 1] = l; }
 }
 "#;
 
@@ -550,7 +694,7 @@ pub fn generate(p: &DrafterPlan, t: &Target) -> Generated {
     add("dflash_block_append".into(), [(s.heads + s.kv_heads) / 8, rows, 1], 64, 0, BLOCK_APPEND_ARGS);
     src += &fill(ATTN_SHAPE, &[("SPLITS", p.attn.splits.to_string()), ("TILE", ATTN_KEY_TILE.to_string()), ("MAX_ROWS", rows.to_string())]);
     for r in 2..=rows {
-        src += &fill(ATTN, &[("ENTRY", attn_entry(r)), ("ROWS", r.to_string()), ("THREADS", ATTN_THREADS.to_string()), ("CTAS", p.attn.ctas_per_sm.to_string())]);
+        src += &fill(if r >= p.attn.tensor_from { ATTN_MMA } else { ATTN }, &[("ENTRY", attn_entry(r)), ("ROWS", r.to_string()), ("THREADS", ATTN_THREADS.to_string()), ("CTAS", p.attn.ctas_per_sm.to_string())]);
         add(attn_entry(r), [s.kv_heads, p.attn.splits, 1], ATTN_THREADS, 0, ATTN_ARGS);
     }
     src += ATTN_MERGE;

@@ -205,14 +205,15 @@ fn every_kernel_fits_a_block_at_every_row_count() {
             assert!(g.grid * g.warps_per_block * g.rows_per_warp >= g.n);
         }
     }
-    // `fc` staged whole would need 204,800 B at 8 rows, so it reads its input through L1 and L2.
-    let fc = p.gemv("fc", 8).unwrap();
-    assert_eq!((fc.staging, fc.smem_bytes, fc.rows_per_warp, fc.grid), (Staging::Direct, 0, 2, 160));
-    // Timed on GB10: these two keep their grid and read directly, the wider two stage their rows.
-    for m in 2..=8 {
-        let of = |l: &str| p.gemv(l, m).unwrap();
-        for l in ["ctx_kv", "conv_deltas"] { assert_eq!((of(l).staging, of(l).smem_bytes), (Staging::Direct, 0), "{l} at {m} rows"); }
-        for l in ["qkv", "gate_up"] { assert_ne!(of(l).staging, Staging::Direct, "{l} at {m} rows"); }
+    // Direct reads speed most of these up alone and slow the whole pass on GB10.
+    assert!(p.gemvs.iter().all(|g| g.staging != Staging::Direct));
+    for l in ["fc", "o_proj", "down"] {
+        for m in 2..=8 {
+            let g = p.gemv(l, m).unwrap();
+            assert_eq!((g.rows_per_warp, g.grid), (2, 160), "{l} at {m} rows");
+            // `fc`'s rows are 25,600 B, so only three fit whole.
+            assert_eq!(g.staging == Staging::Whole, m <= if l == "fc" { 3 } else { 6 }, "{l} at {m} rows");
+        }
     }
     for g in &p.context_gemms {
         assert!(g.smem_bytes <= limit && g.m == 2048 && g.k.is_multiple_of(g.bk) && g.n.is_multiple_of(g.bn), "{g:?}");
@@ -677,4 +678,17 @@ fn unusable_drafter_calls_are_refused_before_any_launch() {
     let state = Span { ptr: 1 << 50, bytes: 5 * 4 * 2560 * 2 };
     assert!(pass.tap(state, 4, 5).is_ok());
     assert!(pass.tap(state, 5, 5).is_err() && pass.tap(state, 0, 6).is_err());
+}
+
+#[test]
+fn only_wide_blocks_run_attention_on_the_tensor_cores() {
+    let p = DrafterPlan::new(&spec(), &target(TARGET, Bf16Storage::Auto)).unwrap();
+    let g = dgen::generate(&p, &GB10);
+    let src = &g.files[0].1;
+    for rows in 2..=8 {
+        let start = src.find(&format!("\ndflash_attn_m{rows}(")).unwrap_or_else(|| panic!("no attention at {rows} rows"));
+        let body = &src[start..start + src[start..].find("\n}\n").unwrap()];
+        assert_eq!(body.contains("mma16("), rows >= 7, "{rows} rows");
+        assert!(body.contains("pdl_entry();"), "{rows} rows");
+    }
 }

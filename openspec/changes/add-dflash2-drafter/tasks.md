@@ -9,7 +9,7 @@
 ## 2. Reference values
 
 - [x] 2.1 Write the f64 reference of the context path, the block pass and the selector; `cargo test` checks the convolution's first row, the window edge and tie order on hand-computed cases
-- [ ] 2.2 Write the recording script in sparkforge-probes `SHA-884-dflash2-reference/` (vLLM's functions on the CPU, lane image, no GPU, `.safetensors` only) and record 8 blocks at 5 and 8 rows; done when a second run gives identical files and the f64 reference agrees with them within the stated tolerance
+- [x] 2.2 Write the recording script in sparkforge-probes `SHA-884-dflash2-reference/` (vLLM's functions on the CPU, lane image, no GPU, `.safetensors` only) and record 8 blocks at 5 and 8 rows; done when a second run gives identical files and the f64 reference agrees with them within the stated tolerance
 
 ## 3. Kernels, each checked by `verify --drafter` against f64 on spark-5
 
@@ -23,14 +23,14 @@
 ## 4. The drafter as a whole
 
 - [x] 4.1 Add the checked context and draft calls with fixed pointers and positions read on the device; `cargo test` covers each refusal, and `verify` shows a refused call launches nothing
-- [ ] 4.2 Extend `verify-weights` with a drafter: the recorded blocks on the real checkpoint, per layer and by draft; run it on spark-5 beside the lane, saved with `tools/save-run.sh`, within the limits of the spec's three recorded-output requirements
+- [x] 4.2 Extend `verify-weights` with a drafter: the recorded blocks on the real checkpoint, per layer and by draft; run it on spark-5 beside the lane, saved with `tools/save-run.sh`, within the limits of the spec's three recorded-output requirements
 
 ## 5. Timing
 
 - [ ] 5.1 Time each kernel and the whole pass as one captured graph at every block size with `--bench`
 - [ ] 5.2 Run `verify configs/qwen3.8-flash-next-nvfp4.json --drafter configs/qwen3.8-flash-next-dflash2.json --bench` on spark-5 with `tools/save-run.sh` (needs `gpu_shared: no` and `cpu_shared: no`); record host, CUDA version and the pass time in the PR, rerun the draft-count estimate with it, and stop for a decision if the 5-row pass takes more than 20 ms
-- [ ] 5.3 Build the `mma.sync` form of attention and time it against the CUDA-core one; done when the faster one ships and the playbook records both numbers
-- [ ] 5.4 Raise the bandwidth of `down`, `o_proj` and `fc` (193-205 GB/s against the head's 250), by timing other block shapes, with Nsight Compute if none helps; done when each change is kept or rejected on a measured time
+- [x] 5.3 Build the `mma.sync` form of attention and time it against the CUDA-core one; done when the faster one ships and the playbook records both numbers
+- [x] 5.4 Raise the bandwidth of `down`, `o_proj` and `fc` (193-205 GB/s against the head's 250), by timing other block shapes, with Nsight Compute if none helps; done when each change is kept or rejected on a measured time
 - [ ] 5.5 Score drafts with the target's 4-bit head where it has one: the pass binds its kernels, they wait for the kernel before them, and `verify --drafter --draft-head --bench` passes with the new pass times recorded
 
 ## 6. Documentation

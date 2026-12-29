@@ -57,8 +57,8 @@ reading the input directly (`Staging::Direct`) frees shared memory; `fc`'s rows 
 would pass the 101,376 B a block may use. At 5 rows `fc` falls from 329 to 284 us, `o_proj` from 105 to 85 and `down` from
 195 to 165 (sparkforge-probes `runs/2026-12-29-SHA-884-gemv-shapes`). The sums keep their order, so the output bits do not
 change. `ctx_kv` and `conv_deltas`
-keep their grids but also read directly, which was 4 to 11% and 8 to 22% faster at every block size; `qkv` and `gate_up`
-did not gain reliably (`runs/2026-12-29-SHA-884-gemv-shapes-2`). The rule lives in the drafter's plan (`block_shape`), so
+are also faster alone with direct reads, but slow the whole pass by up to 0.24 ms at 7 and 8 rows, so they stage their rows
+(`runs/2026-12-29-SHA-884-pass-pairs`). The rule lives in the drafter's plan (`block_shape`), so
 the target's kernels stay as they are. Splitting `fc`
 into one GEMV per tap would add BF16 roundings the reference does not have.
 
@@ -71,8 +71,10 @@ and values once for all 4 x R query rows; a second kernel merges the splits. Thi
 with more rows and a per-row lower bound on position, and it is also vLLM's (`dflash_attn.cu`, Apache-2.0, credited in
 the source). The split count is re-derived for 48 SMs rather than copied: vLLM's 56 KB block fits once per SM and its
 128 blocks need three waves. Here a block streams its keys and values in tiles of 64 and keeps its output sums in
-registers, so it takes 33 KB and three fit per SM: 8 heads x 18 splits, all 144 blocks resident at once. An `mma.sync` form is
-built and timed against this one, and the faster ships: attention reads 8.4 MB a layer, 32 µs at 262.6 GB/s.
+registers, so it takes 33 KB and three fit per SM: 8 heads x 18 splits, all 144 blocks resident at once. An `mma.sync` form
+was built and timed against this one in 15 alternating pairs: 64.6 µs a layer against 53.8 at 5 rows, and faster only at 8
+(75.7 against 86.4), so the CUDA-core form ships (sparkforge-probes `runs/2026-12-29-SHA-884-drafter-attn-pair`). Attention
+reads 8.4 MB a layer, 32 µs at 262.6 GB/s.
 
 **D6a. Drafts are scored with the target's 4-bit head.** The 12-bit `lm_head` is 955.5 of the pass's 1,960 MB. The 4-bit copy is
 357.6 MB and takes about 1.5 to 1.6 ms at 4 to 7 rows against 3.8. On 88 recorded drafts it keeps 73, from random target states, so a lower bound

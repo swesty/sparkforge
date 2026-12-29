@@ -13,6 +13,10 @@ pub const ATTN_KEY_TILE: u32 = 64;
 pub const ATTN_THREADS: u32 = 128;
 /// Registers a thread of the attention kernel may take for the planned blocks to share an SM.
 pub const ATTN_REGS: u32 = 168;
+/// Fewest block rows whose attention runs on the tensor cores: they take about 10 us a layer more to start
+/// and grow less with rows. A pass gains 0.07 ms at 7 rows and 0.14 at 8, and nothing below (spark-5,
+/// sparkforge-probes `runs/2026-12-29-SHA-884-pass-pairs-2`).
+pub const ATTN_TENSOR_ROWS: u32 = 7;
 /// The top-k kernels' threads, and the logits each holds in registers: a slice of 4,096 tokens.
 pub const TOPK_THREADS: u32 = 256;
 pub const TOPK_PER_THREAD: u32 = 16;
@@ -20,29 +24,25 @@ pub const TOPK_PER_THREAD: u32 = 16;
 /// Fewest blocks per SM a GEMV with two weight rows a warp must still give for [`block_shape`] to use it.
 const TWO_ROW_BLOCKS_PER_SM: u32 = 2;
 
-/// Multi-row GEMVs that keep `plan_gemv`'s grid but read their activations through L1 and L2, chosen by
-/// timing: direct reads are 4 to 11% faster on `ctx_kv` and 8 to 22% on `conv_deltas` at every block size,
-/// and not reliably faster on `qkv` or `gate_up` (spark-5, sparkforge-probes
-/// `runs/2026-12-29-SHA-884-gemv-shapes-2`).
-const DIRECT_READS: [&str; 2] = ["ctx_kv", "conv_deltas"];
+/// Most rows whose activations [`block_shape`] stages whole, if they fit.
+const WHOLE_ROWS: u32 = 6;
 
-/// `g` in the block shape that measured fastest on GB10. A plan with one row a warp and enough rows gets
-/// two, and reads its activations through L1 and L2. `plan_gemv` asks for 4 blocks per SM, which a matrix
-/// of `hidden` = 2,560 rows only meets at one row a warp; each lane then has half the weight bytes in
-/// flight, and the grid ends in a part-empty wave. At 5 rows on spark-5, two rows a warp take `down` from
-/// 195 to 165 us, `o_proj` from 104 to 85 and `fc` from 329 to 284 (sparkforge-probes
-/// `runs/2026-12-29-SHA-884-gemv-shapes`). `conv_deltas` (640 rows) would leave SMs idle and keeps its grid.
+/// `g` in the block shape that gave the fastest draft pass on GB10. A plan with one row a warp and enough
+/// rows gets two: `plan_gemv` asks for 4 blocks per SM, which a matrix of `hidden` = 2,560 rows (`fc`,
+/// `o_proj`, `down`) only meets at one row a warp; each lane then has half the weight bytes in flight, and
+/// the grid ends in a part-empty wave. Two rows a warp save 0.16 to 0.55 ms of a pass at 4 to 8 rows.
+/// Activations are staged whole to [`WHOLE_ROWS`] rows and in tiles after, 0.05 to 0.07 ms faster each way.
+/// Reading them through L1 and L2 is faster for most of these kernels alone and slower for the pass, by up
+/// to 0.37 ms, so shapes are chosen on the pass (sparkforge-probes `SHA-884-pass-pairs`).
+/// `conv_deltas` (640 rows) would leave SMs idle and keeps its grid.
 fn block_shape(g: GemvPlan, t: &Target) -> GemvPlan {
     let grid = g.n.div_ceil(2 * g.warps_per_block);
-    if g.rows == 1 {
-        g
-    } else if g.rows_per_warp == 1 && g.n.is_multiple_of(2) && grid >= TWO_ROW_BLOCKS_PER_SM * t.sm_count {
-        GemvPlan { rows_per_warp: 2, grid, staging: Staging::Direct, smem_bytes: 0, ..g }
-    } else if DIRECT_READS.contains(&g.linear.as_str()) {
-        GemvPlan { staging: Staging::Direct, smem_bytes: 0, ..g }
-    } else {
-        g
+    if g.rows == 1 || g.rows_per_warp != 1 || !g.n.is_multiple_of(2) || grid < TWO_ROW_BLOCKS_PER_SM * t.sm_count {
+        return g;
     }
+    let whole = g.rows <= WHOLE_ROWS && Staging::Whole.smem_bytes(&g) <= t.smem_per_block_optin;
+    let staging = if whole { Staging::Whole } else { Staging::Chunked };
+    GemvPlan { rows_per_warp: 2, grid, staging, smem_bytes: staging.smem_bytes(&g), ..g }
 }
 
 /// The block attention: one CUDA block per (KV head, split of the window) serves every query row
@@ -57,6 +57,8 @@ pub struct DrafterAttnPlan {
     pub keys_per_split: u32,
     pub smem_bytes: u32,
     pub ctas_per_sm: u32,
+    /// Fewest block rows whose attention runs on the tensor cores.
+    pub tensor_from: u32,
 }
 
 /// One device buffer that is not a weight.
@@ -121,7 +123,7 @@ fn plan_attn(s: &DrafterSpec, t: &Target) -> Result<DrafterAttnPlan> {
     ensure!(ctas > 0 && smem_bytes <= t.smem_per_block_optin, "the drafter's attention needs {smem_bytes} B of shared memory a block, over the {} B of {}", t.smem_per_block_optin, t.name);
     // As many splits as fill the GPU once.
     let splits = (ctas * t.sm_count / s.kv_heads).max(1);
-    Ok(DrafterAttnPlan { kv_heads: s.kv_heads, group: s.group(), splits, keys_per_split: span(s).div_ceil(splits), smem_bytes, ctas_per_sm: ctas })
+    Ok(DrafterAttnPlan { kv_heads: s.kv_heads, group: s.group(), splits, keys_per_split: span(s).div_ceil(splits), smem_bytes, ctas_per_sm: ctas, tensor_from: ATTN_TENSOR_ROWS })
 }
 
 /// Slices of the vocabulary the first top-k kernel takes one a block.

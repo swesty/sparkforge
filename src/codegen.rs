@@ -4170,17 +4170,19 @@ pub const FP4_ARGS: [&str; 8] = ["W", "SF", "gscale", "experts", "x", "y", "part
 /// Deepest K-tile unroll of the NVFP4 GEMV: 4 independent 16-byte loads in flight per lane.
 pub const FP4_UNROLL: u32 = 4;
 
-/// K tiles `g`'s kernel loads per group: [`FP4_UNROLL`], but [`DRAFT_HEAD_UNROLL`] for the draft head.
+/// K tiles `g`'s kernel loads per group: [`FP4_UNROLL`], but fewer for the draft head, whose warps each stream 160 K
+/// tiles and keep enough loads in flight without groups of four. Alternating launches of groups of one, two and four on
+/// spark-5 (sparkforge-probes `SHA-781-draft-head/pair-2026-12-29*.txt`): four are 4% slower than two at one row and 5 to
+/// 7% at eight, one is 4 to 5% slower than two at two rows, and at four rows one is the fastest by 2 to 3%, which a whole
+/// draft pass shows too (6,143 us for 6,211, `runs/2026-12-29-SHA-884-pass-pairs`).
 fn fp4_unroll(g: &crate::plan::GemvPlan, f: &crate::plan::Fp4Gemv) -> u32 {
-    let most = if g.linear == crate::plan::DRAFT_HEAD { DRAFT_HEAD_UNROLL } else { FP4_UNROLL };
+    let most = match (g.linear.as_str(), g.rows) {
+        (crate::plan::DRAFT_HEAD, 4) => 1,
+        (crate::plan::DRAFT_HEAD, _) => 2,
+        _ => FP4_UNROLL,
+    };
     most.min(f.kt_per_split)
 }
-
-/// The draft head's warps each stream 160 K tiles, so fewer loads in flight per group cost nothing. Groups of two are
-/// within 4% of the fastest of one, two and four at every width from 1 to 8 rows; four are 4% slower at one row and 6%
-/// at eight, one is 5% slower at two (spark-5, alternating launches, sparkforge-probes
-/// `SHA-781-draft-head/pair-2026-12-29.txt`).
-const DRAFT_HEAD_UNROLL: u32 = 2;
 
 /// The draft head waits for the kernel before it, so a draft pass can launch the two overlapped. Its activations are
 /// then neither `__restrict__` nor read with `__ldg`: ptxas may move a load it is told is constant above `pdl_entry()`.
