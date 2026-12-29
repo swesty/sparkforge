@@ -2724,7 +2724,7 @@ __device__ __forceinline__ void mx8_dot_rows(const unsigned char* const (&W)[R],
 "#;
 
 /// The width-M MXFP8 decode GEMV: `GEMV_MX8` with M activation rows through `mx8_dot_rows`, RPW
-/// output rows per warp (`plan::MXFP8_TWO_ROWS_FROM`; N is a multiple of RPW), stored to y[m][N] by `@STORE@` (`MX8_ROWS_STORE`, or `GDN_CONV_ROWS_STORE`
+/// output rows per warp (N is a multiple of RPW), stored to y[m][N] by `@STORE@` (`MX8_ROWS_STORE`, or `GDN_CONV_ROWS_STORE`
 /// for `gemv_gdn_in_proj` with the M = 1 kernel's `GDN_CONV_PARAMS` and `GDN_CONV_PRE`).
 const GEMV_MX8_ROWS: &str = r#"
 namespace @NS@ {
@@ -2758,8 +2758,8 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 }
 "#;
 
-/// `GEMV_MX8_ROWS` with the activations staged KT columns at a time (task 3.2's K-chunked
-/// staging): M x KT/8 vectors of shared memory in place of M x K/8. A tile spans whole 32-lane
+/// `GEMV_MX8_ROWS` with the activations staged KT columns at a time (the plan's shape for long
+/// rows, `plan::MXFP8_TILED_FROM_K`): M x KT/8 vectors of shared memory in place of M x K/8. A tile spans whole 32-lane
 /// rounds of 16-column chunks, so each lane runs `mx8_dot_rows`'s chain in its order. No warp
 /// returns early, since every warp meets each tile's barriers: a warp past N computes a clamped
 /// row and does not store it.
@@ -3468,69 +3468,75 @@ extern "C" __global__ void __launch_bounds__(@NS@::HC)
 }
 "#;
 
-/// The second kernel of the width-M HyperConnection down: one CTA per output row, the row's weights
-/// loaded once, then `HC_DOWN`'s dot product with each of the M tokens' normalized streams
+/// The second kernel of the width-M HyperConnection down: one CTA per RB output rows of one matrix
+/// (`plan::HC_DOWN_TWO_ROWS_FROM`), the rows' weights loaded once and each token's streams read once, then `HC_DOWN`'s dot product with each of the M tokens' normalized streams
 /// (`HC_DOWN_PRE`'s output). Token m reads `normalized + m R` and writes `y[m YS + row]`. YS, the token
 /// stride of every width down's output, is `hc_down_inject`'s N, so the inject and final downs, the
 /// next mixer's injection read and `HC_UP_ROWS` agree on one layout. Three placeholders take the
 /// weights' storage: `@BF12NS@` (namespace additions), `@WPARAMS@` (weight parameters) and `@WLOAD@`
-/// (the prologue that leaves the row's BF16 bits in `uint4 w[S]`), filled from `HC_DOWN_ROWS_BF16` or
+/// (the prologue that leaves the rows' BF16 bits in `uint4 w[RB][S]`), filled from `HC_DOWN_ROWS_BF16` or
 /// `HC_DOWN_ROWS_BF12`, so both storages run one per-token body.
 const HC_DOWN_ROWS: &str = r#"
 namespace @NS@ {
-constexpr int N = @N@, H = @H@, S = @S@, L = @L@, R = S * H, HC = H / 8, NW = HC / 32, M = @M@, YS = @YS@;
-static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S && N <= YS && M <= 32, "HyperConnection down shape");
+constexpr int N = @N@, H = @H@, S = @S@, L = @L@, R = S * H, HC = H / 8, NW = HC / 32, M = @M@, YS = @YS@, RB = @RB@, V = RB * M;
+static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S && N <= YS && V <= 32, "HyperConnection down shape");
+static_assert(L % RB == 0 && (N - L) % RB == 0, "a block's rows are all of one matrix");
 @BF12NS@}
 // Width-M HyperConnection down, second of two kernels: HC_DOWN's row dot product with each of M tokens'
-// normalized streams, one CTA per output row, the row's weights read once for all M tokens. normed is not
+// normalized streams, one CTA per RB output rows, their weights read once for all M tokens. normed is not
 // __restrict__: the previous kernel writes it, and ptxas may move a load it is told is constant above
 // pdl_entry().
 extern "C" __global__ void __launch_bounds__(@NS@::HC)
 @ENTRY@(@WPARAMS@const bf16* normed, bf16* __restrict__ y) {
   using namespace @NS@;
-  __shared__ float rsum[M][NW];
-  const int row = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  __shared__ float rsum[V][NW];
+  const int row = blockIdx.x * RB, t = threadIdx.x, warp = t >> 5, lane = t & 31;
 @WLOAD@  pdl_entry();
-  constexpr int LG = lg2_up(M), SH = 5 - LG;
-  float p[1 << LG];
+  constexpr int LG = lg2_up(V), SH = 5 - LG;
+  float p[1 << LG];  // row i of token m at m RB + i
 #pragma unroll
-  for (int m = M; m < (1 << LG); ++m) p[m] = 0.f;
+  for (int v = V; v < (1 << LG); ++v) p[v] = 0.f;
 #pragma unroll
   for (int m = 0; m < M; ++m) {
     const uint4* x = reinterpret_cast<const uint4*>(normed + (size_t)m * R);
     uint4 xn[S];
 #pragma unroll
     for (int s = 0; s < S; ++s) xn[s] = x[s * HC + t];
-    float acc = 0.f;
 #pragma unroll
-    for (int s = 0; s < S; ++s) {
-      const bf16* we = reinterpret_cast<const bf16*>(&w[s]);
-      const bf16* v = reinterpret_cast<const bf16*>(&xn[s]);
-      float q = 0.f;
+    for (int i = 0; i < RB; ++i) {
+      float acc = 0.f;
 #pragma unroll
-      for (int j = 0; j < 8; ++j) q = fmaf(__bfloat162float(we[j]), __bfloat162float(v[j]), q);
-      acc += q;
+      for (int s = 0; s < S; ++s) {
+        const bf16* we = reinterpret_cast<const bf16*>(&w[i][s]);
+        const bf16* v = reinterpret_cast<const bf16*>(&xn[s]);
+        float q = 0.f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) q = fmaf(__bfloat162float(we[j]), __bfloat162float(v[j]), q);
+        acc += q;
+      }
+      p[m * RB + i] = acc;
     }
-    p[m] = acc;
   }
-  const float part = warp_sum_many<(1 << LG)>(p, lane);  // token lane >> SH
-  if ((lane >> SH) < M && (lane & ((1 << SH) - 1)) == 0) rsum[lane >> SH][warp] = part;
+  const float part = warp_sum_many<(1 << LG)>(p, lane);  // sum lane >> SH
+  if ((lane >> SH) < V && (lane & ((1 << SH) - 1)) == 0) rsum[lane >> SH][warp] = part;
   __syncthreads();
-  if (t < M) {  // thread m finishes token m
+  if (t < V) {  // thread m RB + i finishes row i of token m
     float sum = 0.f;
 #pragma unroll
     for (int q = 0; q < NW; ++q) sum += rsum[t][q];
-    y[(size_t)t * YS + row] = __float2bfloat16(sum);
+    y[(size_t)(t / RB) * YS + row + t % RB] = __float2bfloat16(sum);
   }
 }
 "#;
 
-/// The BF16 fill of `HC_DOWN_ROWS`: the row's weights as 4 evict-first 16-byte loads per thread.
+/// The BF16 fill of `HC_DOWN_ROWS`: each row's weights as 4 evict-first 16-byte loads per thread.
 const HC_DOWN_ROWS_BF16: [(&str, &str); 3] = [("BF12NS", ""), ("WPARAMS", "const bf16* __restrict__ Wd, const bf16* __restrict__ Wi, "),
     ("WLOAD", r#"  const uint4* wr = reinterpret_cast<const uint4*>(row < L ? Wd + (size_t)row * R : Wi + (size_t)(row - L) * R);
-  uint4 w[S];
+  uint4 w[RB][S];
 #pragma unroll
-  for (int s = 0; s < S; ++s) w[s] = __ldcs(wr + s * HC + t);
+  for (int i = 0; i < RB; ++i)
+#pragma unroll
+    for (int s = 0; s < S; ++s) w[i][s] = __ldcs(wr + (i * S + s) * HC + t);
 "#)];
 
 /// The 12-bit fill of `HC_DOWN_ROWS` (`HC_DOWN_ROWS_BF12_ARGS`): `HC_DOWN_BF12`'s by-thread loads, then
@@ -3544,23 +3550,30 @@ const HC_DOWN_ROWS_BF12: [(&str, &str); 3] = [
 const unsigned char* __restrict__ Pi, const unsigned* __restrict__ Ti, const unsigned* __restrict__ Ei,\n    "),
     ("WLOAD", r#"  const bool down = row < L;
   const int r = down ? row : row - L;
-  const unsigned char* pr = (down ? Pd : Pi) + (size_t)r * ROW;
   const unsigned* range = (down ? Td : Ti) + 2 * r;
   const unsigned* esc = down ? Ed : Ei;
-  // Thread t's packed bytes (evict-first) and the row's base, as HC_DOWN_BF12 loads them.
-  const uint4 a = __ldcs(reinterpret_cast<const uint4*>(pr) + 2 * t);
-  const uint4 b = __ldcs(reinterpret_cast<const uint4*>(pr) + 2 * t + 1);
-  const uint4 ex = __ldcs(reinterpret_cast<const uint4*>(pr + R) + t);
-  const unsigned base = __ldg(range + 1);
-  // Each weight's BF16 bits, rebuilt once for all M tokens: element 2j in the low half of word j.
-  uint4 w[S];
+  // Thread t's packed bytes (evict-first) and each row's base, as HC_DOWN_BF12 loads them; every
+  // row's loads go out before the first decode, which may wait on an escape.
+  uint4 a[RB], b[RB], ex[RB];
+  unsigned base[RB];
 #pragma unroll
-  for (int s = 0; s < S; ++s) {
-    const uint4 q = s < 2 ? a : b;
-    const unsigned e = s == 0 ? ex.x : s == 1 ? ex.y : s == 2 ? ex.z : ex.w;
-    float f[8]; decode8((s & 1) ? q.z : q.x, (s & 1) ? q.w : q.y, e, base, s * H + 8 * t, esc, range, f);
+  for (int i = 0; i < RB; ++i) {
+    const unsigned char* pr = (down ? Pd : Pi) + (size_t)(r + i) * ROW;
+    a[i] = __ldcs(reinterpret_cast<const uint4*>(pr) + 2 * t);
+    b[i] = __ldcs(reinterpret_cast<const uint4*>(pr) + 2 * t + 1);
+    ex[i] = __ldcs(reinterpret_cast<const uint4*>(pr + R) + t);
+    base[i] = __ldg(range + 2 * i + 1);
+  }
+  // Each weight's BF16 bits, rebuilt once for all M tokens: element 2j in the low half of word j.
+  uint4 w[RB][S];
+#pragma unroll
+  for (int is = 0; is < RB * S; ++is) {
+    const int i = is / S, s = is % S;
+    const uint4 q = s < 2 ? a[i] : b[i];
+    const unsigned e = s == 0 ? ex[i].x : s == 1 ? ex[i].y : s == 2 ? ex[i].z : ex[i].w;
+    float f[8]; decode8((s & 1) ? q.z : q.x, (s & 1) ? q.w : q.y, e, base[i], s * H + 8 * t, esc, range + 2 * i, f);
     // The four words by name (indexing past .x through an unsigned* would be undefined behaviour).
-    w[s] = make_uint4((__float_as_uint(f[0]) >> 16) | (__float_as_uint(f[1]) & 0xffff0000u),
+    w[i][s] = make_uint4((__float_as_uint(f[0]) >> 16) | (__float_as_uint(f[1]) & 0xffff0000u),
                       (__float_as_uint(f[2]) >> 16) | (__float_as_uint(f[3]) & 0xffff0000u),
                       (__float_as_uint(f[4]) >> 16) | (__float_as_uint(f[5]) & 0xffff0000u),
                       (__float_as_uint(f[6]) >> 16) | (__float_as_uint(f[7]) & 0xffff0000u));
@@ -4413,7 +4426,7 @@ fn hc_width_source(entry: &str, g: &crate::plan::GemvPlan, hc: &crate::plan::HcG
             let storage = if g.bf12 { HC_DOWN_ROWS_BF12 } else { HC_DOWN_ROWS_BF16 };
             let kv: Vec<(&str, String)> = storage.iter().map(|&(k, v)| (k, v.to_string()))
                 .chain([("DECODE8", BF12_DECODE8.to_string())]).collect();
-            fill(HC_DOWN_ROWS, &[kv.as_slice(), common.as_slice(), &[("N", g.n.to_string())]].concat())
+            fill(HC_DOWN_ROWS, &[kv.as_slice(), common.as_slice(), &[("N", g.n.to_string()), ("RB", g.rows_per_warp.to_string())]].concat())
         }
         _ => fill(HC_UP_ROWS, &common),
     }
@@ -4622,7 +4635,7 @@ pub fn staged_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<
             format!("{}  const uint4* const xs = reinterpret_cast<const uint4*>(x);  // read through L1 and L2, not staged\n{}", &src[..start], &src[end..])
         }
         Staging::Chunked => {
-            let tile = staging_tile(g.k).to_string();
+            let tile = staging_tile(g.k, g.mxfp8).to_string();
             let mut kv = vec![("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("N", g.n.to_string()), ("K", g.k.to_string()),
                 ("WARPS", g.warps_per_block.to_string()), ("RPW", g.rows_per_warp.to_string()), ("M", g.rows.to_string()), ("KT", tile)];
             if g.mxfp8 {

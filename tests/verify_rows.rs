@@ -119,22 +119,69 @@ fn flash_next_lm_head_at_width_8_takes_2_rows_per_warp() {
     assert_eq!(variant(&p, "lm_head", 8).grid, 248_320 / (8 * 2));
 }
 
-/// kernel-planning "An MXFP8 width variant takes two rows per warp over long activation rows": the
-/// projections with 6,144-long rows from width 6, `gdn_in_proj` at none, every output row covered once.
+/// kernel-planning "An MXFP8 width variant with long rows computes 64 output rows a block": the two
+/// projections with 6,144-long rows at every width, no other, every output row covered once.
 #[test]
-fn flash_next_mxfp8_widths_take_two_rows_per_warp_over_long_activations() {
+fn flash_next_mxfp8_widths_over_long_rows_take_64_rows_a_block() {
     let all = [2, 3, 4, 5, 6, 7, 8];
     let p = widths(FLASH_NEXT, &all).unwrap();
     for w in p.gemv_widths.iter().filter(|w| w.mxfp8) {
-        let long = 2 * w.rows * w.k >= 65_536 && w.linear != "gdn_in_proj";
-        assert_eq!(w.rows_per_warp, 1 + u32::from(long), "{} at {}", w.linear, w.rows);
-        assert_eq!(w.grid, w.n.div_ceil(w.warps_per_block * w.rows_per_warp), "{} at {}", w.linear, w.rows);
+        let long = ["gdn_out_proj", "qsa_o_proj"].contains(&w.linear.as_str());
+        let want = if long { (16, 4, 40, plan::Staging::Chunked, w.rows * 1024) } else { (8, 1, w.n.div_ceil(8), w.staging, w.smem_bytes) };
+        assert_eq!((w.warps_per_block, w.rows_per_warp, w.grid, w.staging, w.smem_bytes), want, "{} at {}", w.linear, w.rows);
+        assert!(long || w.staging != plan::Staging::Chunked, "{} at {}", w.linear, w.rows);
     }
-    for l in ["gdn_out_proj", "qsa_o_proj"] {
-        assert_eq!(all.map(|m| variant(&p, l, m).rows_per_warp), [1, 1, 1, 1, 2, 2, 2], "{l}");
-        assert_eq!((variant(&p, l, 5).grid, variant(&p, l, 8).grid), (320, 160), "{l}");
+    let g = codegen::generate(&p);
+    let k = g.kernels.iter().find(|k| k.entry == "gemv_gdn_out_proj_m8").unwrap();
+    assert_eq!((k.status, k.grid, k.block, k.dyn_smem), ("generated", [40, 1, 1], 512, 8192));
+    let body = codegen::kernel_body(&g.files[0].1, "gemv_gdn_out_proj_m8").unwrap();
+    assert!(body.contains("for (int t = 0; t < K; t += KT)") && !body.contains("return;"), "every warp meets each tile's barriers");
+}
+
+/// The long-row shape is left to the rule for short rows where it does not fit the matrix: a fused
+/// `gdn_in_proj`, K below the threshold or not whole tiles, N not whole warps, or too few blocks.
+#[test]
+fn a_long_row_projection_that_does_not_fit_the_64_row_block_keeps_one_row_per_warp() {
+    let p = widths(FLASH_NEXT, &[]).unwrap();
+    let shape = |edit: &dyn Fn(&mut plan::GemvPlan)| {
+        let mut g = one(&p, "gdn_out_proj").clone();
+        edit(&mut g);
+        let w = plan::plan_gemv_width(&g, 8, &GB10, &mut vec![]).unwrap();
+        (w.warps_per_block, w.rows_per_warp, w.staging)
+    };
+    let (long, short) = ((16, 4, plan::Staging::Chunked), (8, 1, plan::Staging::Direct));
+    assert_eq!(shape(&|_| ()), long);
+    assert_eq!(shape(&|g| g.k = 4096), long);
+    assert_eq!(shape(&|g| g.linear = "gdn_in_proj".into()), short);
+    assert_eq!(shape(&|g| g.k = 3584), short);
+    assert_eq!(shape(&|g| g.k = 6176), short);
+    assert_eq!(shape(&|g| g.n = 2562), short);
+    assert_eq!(shape(&|g| g.n = 2496), short);
+}
+
+/// kernel-planning "A wide HyperConnection down computes two output rows a block": at width 8, for
+/// both downs, with every row still covered once and the M = 1 grid below it.
+#[test]
+fn a_hyperconnection_down_takes_two_rows_a_block_at_width_8() {
+    let p = widths(FLASH_NEXT, &[7, 8]).unwrap();
+    let g = codegen::generate(&p);
+    for l in ["hc_down_inject", "hc_down_final"] {
+        let m1 = one(&p, l);
+        for (m, rpb) in [(7, 1), (8, 2)] {
+            let w = variant(&p, l, m);
+            assert_eq!((w.rows_per_warp, w.grid, w.hc.as_ref().unwrap().grid), (rpb, m1.n / rpb, [m1.n / rpb, 1, 1]), "{l} at {m}");
+            let k = g.kernels.iter().find(|k| k.entry == format!("gemv_{l}_m{m}")).unwrap();
+            assert_eq!((k.status, k.grid), ("generated", [m1.n / rpb, 1, 1]), "{l} at {m}");
+            let ns = g.files[0].1.split(&format!("namespace gemv_{l}_m{m}_ns {{\n")).nth(1).unwrap();
+            assert!(ns.contains(&format!(", M = {m}, YS = 324, RB = {rpb}, ")), "{l} at {m}");
+        }
     }
-    assert_eq!(all.map(|m| variant(&p, "gdn_in_proj", m).rows_per_warp), [1; 7]);
+    assert_eq!(variant(&p, "hc_up", 8).grid, one(&p, "hc_up").grid);
+    // A matrix with an odd number of rows keeps one row a block.
+    let mut odd = one(&p, "hc_down_final").clone();
+    odd.n -= 1;
+    odd.hc.as_mut().unwrap().lowrank -= 1;
+    assert_eq!(plan::plan_gemv_width(&odd, 8, &GB10, &mut vec![]).unwrap().rows_per_warp, 1);
 }
 
 /// kernel-planning "The GDN recurrence" at every width, "records its log bytes", and kernel-codegen
@@ -208,28 +255,29 @@ fn a_width_variant_reads_its_m1_bytes_and_stages_m_rows() {
     for w in &p.gemv_widths {
         let g = one(&p, &w.linear);
         assert_eq!((w.n, w.k, w.est_us, w.mxfp8), (g.n, g.k, g.est_us, g.mxfp8), "{} at {}", w.linear, w.rows);
-        // A GEMV stages M activation rows unless it reads them through L1 and L2; a
-        // HyperConnection kernel keeps its M = 1 launch, its per-token scratch static.
+        // A GEMV stages M activation rows, whole or 512 columns at a time, unless it reads them
+        // through L1 and L2; a HyperConnection kernel's per-token scratch is static.
         let smem = match (w.hc.is_some(), w.staging) {
             (true, _) => g.smem_bytes,
             (false, plan::Staging::Direct) => 0,
-            (false, _) => w.rows * w.k * 2,
+            (false, plan::Staging::Chunked) => w.rows * 512 * 2,
+            (false, plan::Staging::Whole) => w.rows * w.k * 2,
         };
-        assert_eq!((w.smem_bytes, w.grid, w.warps_per_block), (smem, if w.hc.is_some() { g.grid } else { w.grid }, w.warps_per_block), "{} at {}", w.linear, w.rows);
+        assert_eq!(w.smem_bytes, smem, "{} at {}", w.linear, w.rows);
     }
-    // gdn_out_proj at width 8 would stage 98,304 B, one CTA per SM; it reads x directly instead.
+    // gdn_out_proj at width 8 would stage 98,304 B, one CTA per SM; its tiles take 8,192 B.
     assert_eq!(plan::Staging::Whole.smem_bytes(variant(&p, "gdn_out_proj", 8)), 98_304);
-    assert_eq!((variant(&p, "gdn_out_proj", 8).staging, variant(&p, "gdn_out_proj", 8).smem_bytes), (plan::Staging::Direct, 0));
+    assert_eq!((variant(&p, "gdn_out_proj", 8).staging, variant(&p, "gdn_out_proj", 8).smem_bytes), (plan::Staging::Chunked, 8192));
     assert!(!p.notes.iter().any(|n| n.contains("_m8 stages")), "no shared-memory note: {:?}", p.notes);
 }
 
-/// The leak control stages x whole even for a variant planned to read it directly, and its module
+/// The leak control stages x whole even for a variant planned to stage it in tiles, and its module
 /// records that shared memory, which `verify` launches it with.
 #[test]
-fn the_leak_control_of_a_direct_variant_stages_x_with_its_own_shared_memory() {
+fn the_leak_control_of_a_tiled_variant_stages_x_with_its_own_shared_memory() {
     let p = widths(FLASH_NEXT, &[4]).unwrap();
     let w = variant(&p, "gdn_out_proj", 4);
-    assert_eq!((w.staging, w.smem_bytes), (plan::Staging::Direct, 0));
+    assert_eq!((w.staging, w.smem_bytes), (plan::Staging::Chunked, 4096));
     let leaky = codegen::leaky_width_module(&p, w, 3, 2);
     assert_eq!(leaky.kernels[0].dyn_smem, 4 * 6144 * 2);
     let body = codegen::kernel_body(&leaky.files[0].1, "gemv_gdn_out_proj_m4").unwrap();
@@ -237,16 +285,16 @@ fn the_leak_control_of_a_direct_variant_stages_x_with_its_own_shared_memory() {
 }
 
 /// Design D4: an MXFP8 variant reads x through L1 and L2 where its staged rows would fit fewer
-/// than 3 CTAs per SM (102,400 B per SM, 1,024 B reserved a block); BF16 variants always stage.
+/// than 3 CTAs per SM (102,400 B per SM, 1,024 B reserved a block), unless its rows are long enough
+/// for the tiled block; BF16 variants always stage.
 #[test]
 fn an_mxfp8_width_reads_x_directly_where_staging_fits_fewer_than_3_ctas() {
     let p = widths(FLASH_NEXT, &[2, 3, 4, 5, 6, 7, 8]).unwrap();
     let direct = |linear: &str| -> Vec<u32> {
         (2..=8).filter(|&m| variant(&p, linear, m).staging == plan::Staging::Direct).collect()
     };
-    // K = 6,144: 2 x 12,288 B fits 4 CTAs, 3 x 12,288 B fits 2.
-    assert_eq!(direct("gdn_out_proj"), [3, 4, 5, 6, 7, 8]);
-    assert_eq!(direct("qsa_o_proj"), [3, 4, 5, 6, 7, 8]);
+    // K = 6,144 is staged in tiles at every width.
+    assert!(direct("gdn_out_proj").is_empty() && direct("qsa_o_proj").is_empty());
     // K = 2,560: 6 x 5,120 B fits 3 CTAs, 7 x 5,120 B fits 2.
     assert_eq!(direct("gdn_in_proj"), [7, 8]);
     assert_eq!(direct("qsa_in_proj"), [7, 8]);
@@ -259,14 +307,15 @@ fn an_mxfp8_width_reads_x_directly_where_staging_fits_fewer_than_3_ctas() {
     }
     let g = codegen::generate(&p);
     let src = &g.files.iter().find(|f| f.0 == "model.cu").unwrap().1;
-    for (entry, direct) in [("gemv_gdn_out_proj_m5", true), ("gemv_gdn_in_proj_m8", true), ("gemv_gdn_in_proj_m6", false), ("gemv_lm_head_m8", false)] {
+    for (entry, direct) in [("gemv_gdn_out_proj_m5", false), ("gemv_gdn_in_proj_m8", true), ("gemv_gdn_in_proj_m6", false), ("gemv_lm_head_m8", false)] {
         let body = codegen::kernel_body(src, entry).unwrap();
         let k = g.kernels.iter().find(|k| k.entry == entry).unwrap();
         assert_eq!((k.status, body.contains("__shared__"), k.dyn_smem == 0), ("generated", !direct, direct), "{entry}");
     }
     // The plan JSON names the staging only where it is not whole.
     let text = serde_json::to_string(&p).unwrap();
-    assert_eq!(text.matches("\"staging\":\"direct\"").count(), 6 + 6 + 2 + 2 + 2);
+    assert_eq!(text.matches("\"staging\":\"direct\"").count(), 2 + 2 + 2);
+    assert_eq!(text.matches("\"staging\":\"chunked\"").count(), 7 + 7);
     assert!(!text.contains("\"staging\":\"whole\""));
 }
 
@@ -381,7 +430,7 @@ fn flash_next_hyperconnection_kernels_have_width_variants() {
         let args = if kind == "down" { codegen::HC_DOWN_ROWS_ARGS.to_vec() } else { a.args.clone() };
         assert_eq!((b.status, &b.args, b.grid, b.block, b.dyn_smem), ("generated", &args, a.grid, a.block, a.dyn_smem), "{m1}");
         let ns = src.split(&format!("namespace gemv_{m1}_m5_ns {{\n")).nth(1).unwrap();
-        assert!(ns.split('}').next().unwrap().contains(", M = 5, YS = 324;"), "{m1}");
+        assert!(ns.split('}').next().unwrap().contains(", M = 5, YS = 324"), "{m1}");
     }
     let pre: Vec<_> = g.kernels.iter().filter(|k| k.entry.starts_with("hc_down_pre")).collect();
     assert_eq!(pre.len(), 1, "both downs run behind one kernel");
@@ -674,7 +723,7 @@ fn each_staging_rebuilds_every_bf16_and_mxfp8_width_variant() {
             let sk = s.kernels.iter().find(|x| x.entry == k.entry).unwrap();
             let w = p.gemv_widths.iter().find(|w| format!("gemv_{}_m{}", w.linear, w.rows) == k.entry).unwrap();
             assert_eq!((sk.grid, sk.block, sk.args.clone()), (k.grid, k.block, k.args.clone()), "{st:?} {}", k.entry);
-            let smem = match st { Staging::Whole => w.rows * w.k * 2, Staging::Chunked => w.rows * codegen::staging_tile(w.k) * 2, Staging::Direct => 0 };
+            let smem = match st { Staging::Whole => w.rows * w.k * 2, Staging::Chunked => w.rows * codegen::staging_tile(w.k, w.mxfp8) * 2, Staging::Direct => 0 };
             assert_eq!(sk.dyn_smem, smem, "{st:?} {}", k.entry);
             let body = codegen::kernel_body(src, &k.entry).unwrap();
             match st {
@@ -688,10 +737,11 @@ fn each_staging_rebuilds_every_bf16_and_mxfp8_width_variant() {
             }
         }
     }
-    assert_eq!([640, 2560, 6144, 3072, 1600].map(codegen::staging_tile), [640, 512, 1024, 1024, 1024]);
-    // gdn_out_proj at width 8: 98,304 B whole, 16,384 B in 1,024-column tiles.
+    assert_eq!([640, 2560, 6144, 3072, 1600].map(|k| codegen::staging_tile(k, false)), [640, 512, 1024, 1024, 1024]);
+    assert_eq!([640, 2560, 6144, 3072, 1600].map(|k| codegen::staging_tile(k, true)), [640, 512, 512, 512, 1024]);
+    // gdn_out_proj at width 8: 98,304 B whole, 8,192 B in 512-column tiles.
     let s = codegen::staged_width_module(&p, &g, Staging::Chunked);
-    assert_eq!(s.kernels.iter().find(|k| k.entry == "gemv_gdn_out_proj_m8").unwrap().dyn_smem, 16384);
+    assert_eq!(s.kernels.iter().find(|k| k.entry == "gemv_gdn_out_proj_m8").unwrap().dyn_smem, 8192);
 }
 
 #[test]
@@ -749,15 +799,15 @@ fn a_12_bit_hyperconnection_down_width_is_generated() {
     }
 }
 
-/// A variant that reads x directly can be wider than whole staging allows: at width 8 and K =
+/// A variant that does not stage x whole can be wider than whole staging allows: at width 8 and K =
 /// 8,192, staging takes 131,072 B against a block's 101,376 B. Its whole-staging copy for
 /// `--width-staging` is listed as planned with no source, and it cannot be the row check's leak
 /// control (whose copy stages x whole); at K = 6,144 (98,304 B) both still fit.
 #[test]
-fn a_direct_variant_too_wide_to_stage_whole_gets_no_whole_copy_and_no_leak_control() {
+fn a_variant_too_wide_to_stage_whole_gets_no_whole_copy_and_no_leak_control() {
     let mut p = widths(FLASH_NEXT, &[8]).unwrap();
     let w = p.gemv_widths.iter().find(|w| w.linear == "gdn_out_proj" && w.rows == 8).unwrap().clone();
-    assert_eq!((w.staging, w.k), (plan::Staging::Direct, 6144));
+    assert_eq!((w.staging, w.k), (plan::Staging::Chunked, 6144));
     assert!(codegen::leak_control_fits(&p, &w));
     let wide = p.gemv_widths.iter_mut().find(|w| w.linear == "gdn_out_proj" && w.rows == 8).unwrap();
     wide.k = 8192;
@@ -765,7 +815,7 @@ fn a_direct_variant_too_wide_to_stage_whole_gets_no_whole_copy_and_no_leak_contr
     assert!(!codegen::leak_control_fits(&p, &wide), "131,072 B of whole staging does not fit");
     let g = codegen::generate(&p);
     let entry = "gemv_gdn_out_proj_m8";
-    assert!(g.kernels.iter().any(|k| k.entry == entry && k.status == "generated" && k.dyn_smem == 0));
+    assert!(g.kernels.iter().any(|k| k.entry == entry && k.status == "generated" && k.dyn_smem == 8192));
     let whole = codegen::staged_width_module(&p, &g, codegen::Staging::Whole);
     let k = whole.kernels.iter().find(|k| k.entry == entry).unwrap();
     assert_eq!((k.status, k.dyn_smem), ("planned", 131_072));

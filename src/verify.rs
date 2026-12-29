@@ -4846,7 +4846,7 @@ impl Ctx<'_> {
                 let planned = wp.bf12.then(|| crate::plan::ctas_per_sm(threads, crate::plan::bf12_width_regs(wp.rows_per_warp, wp.rows), wp.smem_bytes, &crate::target::GB10));
                 let occupancy = crate::estimate::width_occupancy(f.num_regs()?, f.occupancy_max_active_blocks_per_multiprocessor(threads, k.dyn_smem as usize, None)?, planned);
                 let mut case = format!("M {m}, N {n} K {kk}, rpw {} ({occupancy}){}, ", wp.rows_per_warp,
-                    if wp.staging == crate::plan::Staging::Direct { ", x through L1/L2" } else { "" });
+                    if wp.staging.is_whole() { String::new() } else { format!(", {}", wp.staging.label()) });
                 case += &match (distinct.is_empty(), equal.is_empty()) {
                     (true, true) if conv.is_some() => "every row's output and conv state have the bits of M = 1 launches chained through the conv state (distinct rows and all rows equal)".to_string(),
                     (true, true) => "every row has the M = 1 bits (distinct rows and all rows equal)".to_string(),

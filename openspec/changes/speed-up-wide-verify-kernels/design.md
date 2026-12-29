@@ -37,13 +37,21 @@ The new helper sums in f32 and tracks whether any chunk would have taken the f64
 saw one, the warp redoes its rows one at a time with today's helper. The bits are therefore today's in both cases. The shared
 expert and all MXFP8 projections use it. Alternative: drop f64 sums. That changes bits on extreme inputs, so no.
 
-### D3. Two rows per warp only for long activation rows
+### D3. 64 output rows a block for long activation rows
 
-With f32-first sums, two rows per warp halves how often a block reads its M activation rows from L2. It helps `gdn_out_proj` at 8
-rows (77.6 to 73.0 us), is even at 5, and hurts `gdn_in_proj`, whose rows are 2,560 long, by raising registers. The plan
-takes two rows per warp when the M staged rows would take at least 64 KB (2 x M x K), which selects the 6,144-long projections from
-width 6 up. `gdn_in_proj` keeps one row per warp at any length, because its epilogue holds one channel's convolution state
-per warp. The threshold is a planner constant beside `DIRECT_X_BELOW_CTAS`, confirmed or moved by the spark-5 run.
+A block reads its M activation rows from L2 once, so the more output rows it computes, the fewer times x is read. With f32-first sums the
+registers allow it. For the 6,144-long projections (`gdn_out_proj`, `qsa_o_proj`), 16 warps of 4 rows with x staged 512 columns at a
+time was the fastest shape screened at widths 3 to 8 and even with `main` at 2. Change against `main`'s kernel, in us (spark-1, shared GPU, 2026-12-29):
+
+| width | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|
+| 16 warps x 4 rows, tiles of 512 | +0.1 | -1.3 | -2.7 | -5.0 | -10.0 | -20.9 | -30.5 |
+| 8 warps x 1 row to width 5, x 2 from 6, x through L2 | +1.6 | -0.2 | -2.1 | -3.7 | -8.1 | -19.3 | -28.9 |
+
+A tile of 512 columns is one 16-column chunk per lane, so each lane's chain keeps the one-token order; 256 changes the bits. The shape leaves 40
+blocks for 48 SMs, and still wins because the kernel is limited by memory, not by SMs. `gdn_in_proj` and `qsa_in_proj` (K 2,560) keep one row per
+warp: more rows cost registers there and x is short. `gdn_in_proj` keeps it at any K, because its epilogue holds one channel's
+convolution state per warp. The planner takes the shape from K 4,096; no K between 2,560 and 6,144 was run.
 
 ### D4. Recurrence: log each token's update and fold later
 
@@ -88,7 +96,8 @@ hands in one value per sum, so a mixer with more than 32 sums a warp (streams ti
 projections gain nothing from this, so they keep `warp_sum`'s order of work.
 
 The down kernel gains little from its sums. At 8 tokens two weight rows per block, which halves the reads of the activation rows, takes 29.4 us against
-31.3; at 5 it gains nothing. Task 1.1 decides from the spark-5 run whether widths 7 and 8 take it.
+31.3; at 5 it gains nothing. On spark-5 (2026-12-29) two rows, with every token's streams loaded ahead, took 29.2 us against 31.1 at 8
+tokens, 28.4 against 28.6 at 7, and 27.1 against 26.4 at 6. Width 8 takes it.
 
 ### D7. Any width that does not gain keeps today's kernel
 

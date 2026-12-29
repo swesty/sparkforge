@@ -65,14 +65,14 @@ pub struct GemvPlan {
 }
 
 /// How a BF16 or MXFP8 width variant holds its M activation rows (design D4). The planner picks
-/// `Whole` or `Direct`; `Chunked` exists for `verify --width-staging` to time against them.
+/// `Chunked` for an MXFP8 projection with long rows, else `Whole` or `Direct`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Staging {
     /// All M x K activations in shared memory before the dot product.
     #[default]
     Whole,
-    /// `staging_tile(K)` columns of each row at a time, between barriers.
+    /// `staging_tile(K, mxfp8)` columns of each row at a time, between barriers.
     Chunked,
     /// None staged: each lane reads its activation vectors from global memory, through L1 and L2.
     Direct,
@@ -82,14 +82,16 @@ pub enum Staging {
 pub const STAGING_TILE: u32 = 1024;
 
 /// The columns a K-chunked width variant of K columns stages at once: all K up to
-/// `STAGING_TILE`, else the larger of 1,024 and 512 that divides K (nvcc 13.0 gave the MXFP8
-/// kernel at K = 2,560 216-255 registers with 1,024-column tiles, the last one partial), else
-/// `STAGING_TILE`.
-pub fn staging_tile(k: u32) -> u32 {
+/// `STAGING_TILE`, else the first tile that divides K, else `STAGING_TILE`. BF16 tries 1,024
+/// then 512. MXFP8 takes 512, one 16-column chunk a lane, which was the fastest tile at K = 6,144
+/// (`MXFP8_TILED_FROM_K`); nvcc 13.0 also gave its kernel at K = 2,560 216-255 registers with
+/// 1,024-column tiles, the last one partial.
+pub fn staging_tile(k: u32, mxfp8: bool) -> u32 {
     if k <= STAGING_TILE {
         return k;
     }
-    [STAGING_TILE, 512].into_iter().find(|t| k.is_multiple_of(*t)).unwrap_or(STAGING_TILE)
+    let tiles: &[u32] = if mxfp8 { &[512] } else { &[STAGING_TILE, 512] };
+    tiles.iter().copied().find(|t| k.is_multiple_of(*t)).unwrap_or(STAGING_TILE)
 }
 
 impl Staging {
@@ -105,7 +107,7 @@ impl Staging {
     pub fn smem_bytes(self, g: &GemvPlan) -> u32 {
         match self {
             Staging::Whole => g.rows * g.k * 2,
-            Staging::Chunked => g.rows * staging_tile(g.k) * 2,
+            Staging::Chunked => g.rows * staging_tile(g.k, g.mxfp8) * 2,
             Staging::Direct => 0,
         }
     }
@@ -1574,9 +1576,20 @@ pub fn verify_widths(rows: &[u32]) -> anyhow::Result<Vec<u32>> {
 /// near its M = 1 register count (design D3).
 pub const WIDTH_ACCUMULATORS: u32 = 16;
 
-/// Activation bytes (2 x M x K) from which an MXFP8 width variant computes two output rows per warp.
-/// Screened on a shared GB10 (sparkforge-probes `SHA-1432-verify-width/proj`).
-pub const MXFP8_TWO_ROWS_FROM: u32 = 64 * 1024;
+/// K from which an MXFP8 width variant runs `MXFP8_TILED_WARPS` warps of `MXFP8_TILED_RPW` output
+/// rows over activations staged in tiles, so a block reads x once for 64 rows. Screened on a
+/// shared GB10 (sparkforge-probes `SHA-1432-verify-width/proj`): the fastest shape at K = 6,144
+/// for every width from 3 to 8 and even at 2, and more rows per warp lose at K = 2,560. No K between was run.
+pub const MXFP8_TILED_FROM_K: u32 = 4096;
+pub const MXFP8_TILED_WARPS: u32 = 16;
+pub const MXFP8_TILED_RPW: u32 = 4;
+/// The fewest blocks that shape may leave a kernel: the 40 it was measured at (N = 2,560).
+pub const MXFP8_TILED_MIN_BLOCKS: u32 = 40;
+
+/// The width from which a HyperConnection down block computes two output rows, reading each
+/// token's streams once for both. Measured on spark-5 (sparkforge-probes `SHA-1432-verify-width/hc`):
+/// 31.1 to 29.2 us at 8 tokens, even at 7, slower at 6.
+pub const HC_DOWN_TWO_ROWS_FROM: u32 = 8;
 
 /// Shared memory the driver reserves for each resident block on sm_8x and later (bytes).
 pub const SMEM_RESERVED_PER_BLOCK: u32 = 1024;
@@ -1624,12 +1637,13 @@ pub fn bf12_width_regs(rpw: u32, rows: u32) -> u32 {
 
 /// The width-`rows` variant of a BF16 or MXFP8 decode GEMV `g` (design D3, D4): the same warps and
 /// bytes, rows per warp the first of 4, 2, 1 that satisfies the M = 1 grid rule with at most
-/// `WIDTH_ACCUMULATORS` accumulators (MXFP8 takes one, or two from `MXFP8_TWO_ROWS_FROM`), and all `rows` activation
+/// `WIDTH_ACCUMULATORS` accumulators (MXFP8 takes one), and all `rows` activation
 /// rows staged in shared memory, except an MXFP8 variant whose staged rows would fit fewer than
-/// `DIRECT_X_BELOW_CTAS` CTAs per SM, which reads them through L1 and L2. A 12-bit GEMV then takes the next smaller rows per warp while its
+/// `DIRECT_X_BELOW_CTAS` CTAs per SM, which reads them through L1 and L2. An MXFP8 variant with
+/// K >= `MXFP8_TILED_FROM_K` has its own block shape and stages x in tiles. A 12-bit GEMV then takes the next smaller rows per warp while its
 /// registers keep it under the M = 1 kernel's CTAs per SM and a smaller choice would not (design
-/// D8), with a note in `notes`. A HyperConnection kernel or a dense NVFP4 GEMV keeps its M = 1
-/// launch. `None` for any other GEMV class (routed experts, an M > 1 plan).
+/// D8), with a note in `notes`. A dense NVFP4 GEMV and a HyperConnection kernel keep their M = 1
+/// launch, except a down kernel from `HC_DOWN_TWO_ROWS_FROM`, which takes two rows per block. `None` for any other GEMV class (routed experts, an M > 1 plan).
 pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target, notes: &mut Vec<String>) -> Option<GemvPlan> {
     if g.rows != 1 {
         return None;
@@ -1644,25 +1658,36 @@ pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target, notes: &mut Vec<Stri
         return Some(GemvPlan { rows, fp4: Some(Fp4Gemv { workspace_bytes: f.workspace_bytes * u64::from(rows), ..f.clone() }), ..g.clone() });
     }
     // The HyperConnection kernels keep their M = 1 launch: one CTA per down row or one warp per up
-    // output, M tokens each, their static shared memory per token (design D2).
+    // output, M tokens each, their static shared memory per token (design D2). A wide down takes two
+    // rows a CTA, both of the same matrix.
     if let Some(h) = &g.hc {
+        let rpb = if h.kind == "down" && rows >= HC_DOWN_TWO_ROWS_FROM && h.lowrank.is_multiple_of(2) && g.n.is_multiple_of(2) { 2 } else { 1 };
         // Its kernels sum one value a lane: a token's dot products, one per stream in the up kernel.
-        let sums = rows * if h.kind == "up" { h.streams } else { 1 };
+        let sums = rows * if h.kind == "up" { h.streams } else { rpb };
         if sums > t.warp_size {
             notes.push(format!("gemv_{}_m{rows} sums {sums} values over a warp of {}; it is not planned", g.linear, t.warp_size));
             return None;
         }
-        return Some(GemvPlan { rows, ..g.clone() });
+        if rpb == 1 {
+            return Some(GemvPlan { rows, ..g.clone() });
+        }
+        let grid = ceil_div(g.n, rpb);
+        return Some(GemvPlan { rows, rows_per_warp: rpb, grid, hc: Some(HcGemv { grid: [grid, 1, 1], ..h.clone() }), ..g.clone() });
+    }
+    // An MXFP8 projection with long rows: 64 output rows a block over tiles of x. The fused GDN input
+    // projection stays out at any K: its epilogue holds one channel's convolution state per warp.
+    let tiled = ceil_div(g.n, MXFP8_TILED_WARPS * MXFP8_TILED_RPW);
+    if g.mxfp8 && g.linear != "gdn_in_proj" && g.k >= MXFP8_TILED_FROM_K && g.k.is_multiple_of(staging_tile(g.k, true))
+        && g.n.is_multiple_of(MXFP8_TILED_RPW) && tiled >= MXFP8_TILED_MIN_BLOCKS {
+        let mut w = GemvPlan { rows, rows_per_warp: MXFP8_TILED_RPW, warps_per_block: MXFP8_TILED_WARPS, grid: tiled, staging: Staging::Chunked, ..g.clone() };
+        w.smem_bytes = w.staging.smem_bytes(&w);
+        return Some(w);
     }
     let target_blocks = 4 * t.sm_count;
     let allowed: Vec<u32> = [4u32, 2, 1].into_iter()
         .filter(|&r| r * rows <= WIDTH_ACCUMULATORS && g.n.is_multiple_of(r) && ceil_div(g.n, g.warps_per_block * r) >= target_blocks)
         .collect();
-    // Two MXFP8 rows per warp halve how often a block reads its activation rows, which pays only
-    // when those rows are long. The fused GDN input projection keeps one: its epilogue holds one
-    // channel's convolution state.
-    let long = 2 * rows * g.k >= MXFP8_TWO_ROWS_FROM && g.n.is_multiple_of(2) && g.linear != "gdn_in_proj";
-    let d3 = if g.mxfp8 { 1 + u32::from(long) } else { allowed.first().copied().unwrap_or(1) };
+    let d3 = if g.mxfp8 { 1 } else { allowed.first().copied().unwrap_or(1) };
     let rows_per_warp = if g.bf12 && !allowed.is_empty() {
         // The CTAs per SM to keep: the M = 1 kernel's, or the most any allowed choice reaches when
         // shared memory caps every choice below it.

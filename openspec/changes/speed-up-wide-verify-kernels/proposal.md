@@ -10,7 +10,7 @@ show which per-token work causes it and remove much of it with the same output b
 
 - **MoE layer.** The width kernels decode each NVFP4 weight once for all its rows, stage each block's activations once,
   and run the shared expert's sums and SiLU in f32, with f64 only for a value that needs it.
-- **MXFP8 projections.** The same f32-first sums, and two output rows per warp where the activation rows are long.
+- **MXFP8 projections.** The same f32-first sums, and 64 output rows a block, over tiles of the activations, where the rows are long.
 - **GDN recurrence.** New kernels `gdn_recurrence_m<M>` run a pass's M tokens in one launch. They read and write the state
   once and log each token's update. The next launch applies the updates of the accepted tokens. A new kernel
   `gdn_state_fold` applies them alone, for when speculation stops.

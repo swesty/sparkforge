@@ -10,8 +10,8 @@ GB10 runs go through `spark-sync.sh`, `save-run.sh` and `spark-gpu.sh` from spar
 
 ## 2. MXFP8 rows and the MoE layer
 
-- [ ] 2.1 Add the f32-first row helper and use it in every MXFP8 `_m<M>` projection (D2), with two rows per warp by the
-  plan's rule (D3). Verify: host tests pin the rule at Flash Next's shapes, one-token sources are byte-identical to `main`'s, and `verify
+- [ ] 2.1 Add the f32-first row helper and use it in every MXFP8 `_m<M>` projection (D2), with the plan's
+  block shape for long rows (D3). Verify: host tests pin the rule at Flash Next's shapes, one-token sources are byte-identical to `main`'s, and `verify
   --verify-rows 2,3,4,5,6,7,8` passes on spark-5.
 - [ ] 2.2 Rework `moe_mixed_gate_up_m<M>` and `moe_mixed_down_m<M>` (D1). Verify: the bitwise layer check passes on spark-5 for its
   three routings at every width.

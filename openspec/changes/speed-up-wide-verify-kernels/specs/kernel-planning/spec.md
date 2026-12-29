@@ -19,6 +19,20 @@ Each variant SHALL record M, its grid and its shared-memory bytes.
 - **WHEN** `configs/qwen3.8-flash-next-nvfp4.json` is planned with `--verify-rows 5`
 - **THEN** `gdn_in_proj`, `lm_head`, the three HyperConnection kernels, `moe_router`, both mixed MoE kernels and `gdn_recurrence` each have a width-5 variant
 
+### Requirement: An MXFP8 width variant reads x directly where staging costs occupancy
+
+An MXFP8 width variant without the 64-row block SHALL read its activation rows through L1 and L2, with no dynamic shared memory and no
+staging barrier, when M × 2 × K bytes plus the 1,024 B reserved per block would fit fewer than 3 CTAs in an SM's shared memory. It SHALL
+stage them whole otherwise. The plan SHALL record on a variant that it reads x directly or stages it in tiles, and nothing for one staged whole.
+
+#### Scenario: gdn_in_proj at widths 6 and 7
+- **WHEN** Flash Next is planned with `--verify-rows 6,7`
+- **THEN** `gdn_in_proj`'s width-6 variant stages 30,720 B (3 CTAs per SM) and its width-7 variant reads x directly
+
+#### Scenario: gdn_out_proj at width 8
+- **WHEN** Flash Next is planned with `--verify-rows 8`
+- **THEN** `gdn_out_proj`'s width-8 variant stages x in tiles, where whole staging would take 98,304 B and fit 1 CTA per SM
+
 ## ADDED Requirements
 
 ### Requirement: The width-M GDN recurrence records its log bytes
@@ -30,19 +44,28 @@ The GDN recurrence's width variant SHALL record the bytes that one token's log e
 - **THEN** the recurrence variant records 49,344 bytes a token for a layer: for each of 48 value heads one FP32 decay, 128 key values and 128
   update values
 
-### Requirement: An MXFP8 width variant takes two rows per warp over long activation rows
+### Requirement: An MXFP8 width variant with long rows computes 64 output rows a block
 
-An MXFP8 width variant SHALL compute two output rows per warp when its M activation rows take at least 64 KiB (M × 2 × K bytes) and the
-number of output rows is even, and one row per warp otherwise. The fused GDN input projection SHALL take one row per warp at any length, because
-each of its warps carries one channel's convolution state. Its grid SHALL cover every output row once.
+An MXFP8 width variant SHALL run 16 warps of 4 output rows, its activation rows staged 512 columns at a time, when K is at least 4,096 and a
+multiple of 512, N is a multiple of 4, and the grid keeps at least 40 blocks. Any other MXFP8 width variant, and the fused GDN input
+projection at any K, SHALL take one row per warp and the M = 1 kernel's warps.
 
-#### Scenario: gdn_out_proj at width 8
-- **WHEN** Flash Next is planned with `--verify-rows 8`
-- **THEN** `gdn_out_proj`'s width-8 variant (K 6,144, 98,304 B of activations) has 2 rows per warp and a grid of 160
+#### Scenario: gdn_out_proj at widths 2 and 8
+- **WHEN** Flash Next is planned with `--verify-rows 2,8`
+- **THEN** both variants of `gdn_out_proj` (K 6,144) have 16 warps, 4 rows per warp and a grid of 40, with 2,048 B of dynamic shared memory at width 2 and 8,192 B at width 8
 
 #### Scenario: gdn_in_proj at width 8
 - **WHEN** Flash Next is planned with `--verify-rows 8`
-- **THEN** `gdn_in_proj`'s width-8 variant (K 2,560, 40,960 B of activations) has 1 row per warp
+- **THEN** `gdn_in_proj`'s width-8 variant (K 2,560) has 8 warps and 1 row per warp
+
+### Requirement: A wide HyperConnection down computes two output rows a block
+
+The width variant of a HyperConnection down kernel SHALL compute two output rows per block from width 8, when the low-rank and the injection
+row counts are both even, so each block's rows belong to one matrix. Below width 8, or with an odd count, it SHALL compute one.
+
+#### Scenario: Flash Next at widths 7 and 8
+- **WHEN** Flash Next is planned with `--verify-rows 7,8`
+- **THEN** `hc_down_inject` (324 rows) has a grid of 324 at width 7 and 162 at width 8
 
 ### Requirement: The width-M gate/up reserves shared memory for one block per SM
 
