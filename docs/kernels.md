@@ -362,7 +362,7 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   values of earlier tokens alone, the chunk must too, to the bit: rounding alone moves some rows of whole prompts' QSA keys by as much as
   their rms, so comparing whole prompts' state would not show a wrong row.
   `the_checkpoint_s_prompts_match_token_by_token_references` makes the same checks of its longest prompt, and fails if a prompt's
-  logits, or those after 7 more tokens, are farther from the rounded reference than about twice what was measured at the prompts'
+  logits, or those after 7 more tokens (decoded with rounded inputs, and as decode runs), are farther from the rounded reference than about twice what was measured at the prompts'
   ends, or if the reference finds the chunk's token much less likely than its own. The second chunk's GDN and QSA layers and the 7 more
   tokens have only run on the small random model so far, not on the checkpoint.
 
