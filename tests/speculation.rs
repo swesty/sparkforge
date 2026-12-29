@@ -280,6 +280,9 @@ mod rounds {
         let after = Batch { ring: ring_of(&[&[7], &[8]]), slots: 2, finished: true };
         let e = run_rounds(&mut Once(vec![after]), K, 100, VOCAB, &[7]).unwrap_err().to_string();
         assert!(e.contains("after the run's end"), "{e}");
+        // Budget 6 asks for 2 rounds; one slot of 1 token is short of both the end and the batch.
+        let e = run_rounds(&mut Once(vec![unfinished(&[&[1]])]), K, 6, VOCAB, &[]).unwrap_err().to_string();
+        assert!(e.contains("a batch of 2 rounds filled 1 ring slots before the run's end"), "{e}");
         // More tokens than the budget left.
         let e = run_rounds(&mut Once(vec![unfinished(&[&[1, 2, 3]])]), K, 2, VOCAB, &[]).unwrap_err().to_string();
         assert!(e.contains("emitted 3 tokens with 2 of the budget of 2 left"), "{e}");

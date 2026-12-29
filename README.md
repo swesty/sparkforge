@@ -50,10 +50,10 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
   kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
   chunk. A prompt's output can differ from run to run at temperature 0, most likely because the routed experts' rows are added in the order they finish in (not confirmed).
-- **Speculative decoding** (SHA-775): `generate --mtp 4` decodes the fleet's 8 A/B prompts at 42.7 tok/s (29.8 to
-  57.1 by prompt) against vLLM's native MTP k=4 at 51.6, with the same acceptance by draft position (0.761 / 0.562 /
-  0.409 / 0.281 against 0.778 / 0.567 / 0.398 / 0.287) and, with `--token-by-token`, the same output ids as plain
-  decode. A round's 5-row verify pass is 63% of it and the drafts' `lm_head` reads 22% (SHA-781's 4-bit copy reads it in 1.49 ms instead of 3.75–3.86).
+- **Speculative decoding** (SHA-775): `generate --mtp 4 --token-by-token` decodes the fleet's 8 A/B prompts at
+  42.7 tok/s (29.8 to 57.1 by prompt) against vLLM's native MTP k=4 at 51.6, with the same acceptance by draft position
+  (0.761 / 0.562 / 0.409 / 0.281 against 0.778 / 0.567 / 0.398 / 0.287) and the same output ids as plain decode. With
+  the prompt in chunks (the default) it reaches 42.5 tok/s with acceptance 0.787 / 0.572 / 0.411 / 0.281. A round's 5-row verify pass is 63% of it and the drafts' `lm_head` reads 22% (SHA-781's 4-bit copy reads it in 1.49 ms instead of 3.75–3.86).
   Timed at `aa5fe9b` ([docs/performance.md](docs/performance.md), section 1).
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
   (SHA-916), GEMVs for 2 to 8 rows at once (SHA-979), the prompt kernels above, prompt chunks in `generate`, and MTP

@@ -105,8 +105,8 @@ pub struct Outcome {
 ///
 /// The ring is held to the accept kernel's own bookkeeping (`finish`), replayed slot by slot: a
 /// round that runs emits 1..=drafts + 1 tokens, no more than the budget left, and stops after a
-/// stop token; the run ends with the round that spends the budget or emits a stop token, no slot
-/// follows it, and the device's finished flag says the same thing after every batch. A batch that
+/// stop token; every round before the run's end fills its slot; the run ends with the round that
+/// spends the budget or emits a stop token, no slot follows it, and the device's finished flag says the same thing after every batch. A batch that
 /// fills no slot must finish. The counters must agree too: a round's count is its accepted drafts
 /// plus one, and only the run's last round can be cut short, so each earlier round accepted
 /// exactly count - 1 drafts and the last at least that many. `accepted` has one entry per draft
@@ -141,6 +141,8 @@ pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32,
         anyhow::ensure!(b.finished == ended, "after {} of {budget} tokens the device {} the run, but {}", out.tokens.len(),
             if b.finished { "finished" } else { "did not finish" },
             if ended { "the budget is spent or a stop token was emitted" } else { "the budget is not spent and no stop token was emitted" });
+        // A round before the run's end always fills its slot.
+        anyhow::ensure!(ended || b.slots == n as usize, "a batch of {n} rounds filled {} ring slots before the run's end", b.slots);
     }
     if budget > 0 {
         let (accepted, rounds) = dev.counters()?;
