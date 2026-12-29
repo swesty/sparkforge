@@ -615,13 +615,22 @@ impl Ctx<'_> {
             s.synchronize()?;
         }
         let one = dev.read(&s)?;
-        let same = (&one.ring, &one.compressed, &one.keys, &one.values) == (&whole.ring, &whole.compressed, &whole.keys, &whole.values);
+        // Which cache differs, how many elements and the first one's row (ring slot, group or position), so a
+        // failure says where to look.
+        fn diff<T: PartialEq>(name: &str, a: &[T], b: &[T], row: usize) -> Option<String> {
+            let at: Vec<usize> = a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i).collect();
+            at.first().map(|&i| format!("{name} {} from row {}", at.len(), i / row))
+        }
+        let caches = [diff("ring", &one.ring, &whole.ring, z.id), diff("compressed", &one.compressed, &whole.compressed, z.id),
+            diff("keys", &one.keys, &whole.keys, z.kv * z.d), diff("values", &one.values, &whole.values, z.kv * z.d)];
+        let caches: Vec<String> = caches.into_iter().flatten().collect();
+        let same = caches.is_empty();
         let n = tokens * z.q * z.d;
         let output = max_err_scaled(&to_f32(&whole.out[..n]), &f64s(&one.out[..n]));
         let differ = whole.out[..n].iter().zip(&one.out[..n]).filter(|(a, b)| a != b).count();
         let err = past(output, same);
         self.push_covering(ROW, &QSA_PREFILL_KERNELS, format!("{tokens} tok from {first} against decode token by token: caches {}, output {output:.1e} ({differ} of {n} values differ)",
-            if same { "bitwise" } else { "DIFFER" }), err, None, 0.0);
+            if same { "bitwise".into() } else { format!("DIFFER ({})", caches.join(", ")) }), err, None, 0.0);
         Ok(err)
     }
 
