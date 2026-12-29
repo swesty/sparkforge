@@ -59,10 +59,11 @@ from the same state.
 
 At temperature 0 a round SHALL accept the longest prefix of drafts equal to the target's argmax at the row before each
 draft, then emit the target's argmax at the first mismatch, or after the last draft when all match. Ties SHALL go to
-the lowest token id, as in plain decode.
+the lowest token id, as in plain decode. Equality with plain decode is required for a prompt ingest that gives the same
+bits on every run (`--token-by-token`); chunked ingest adds MoE outputs with atomics and is not held to it.
 
 #### Scenario: Output with and without MTP
-- **WHEN** `generate` runs the fleet A/B prompts at temperature 0 for 256 tokens, once with `--mtp 4` and once without
+- **WHEN** `generate --token-by-token` runs the fleet A/B prompts at temperature 0 for 384 tokens, once with `--mtp 4` and once without
 - **THEN** the two runs emit identical token ids for every prompt
 
 #### Scenario: Second draft rejected
@@ -80,7 +81,7 @@ and renormalized; when every draft is accepted, a bonus token SHALL be drawn fro
 - **THEN** the frequencies of the first emitted token match the target's p_0 by a chi-squared test at the 0.001 level
 
 #### Scenario: Reproducible with a seed
-- **WHEN** `generate --mtp 4 --temperature 0.7 --seed 7` runs twice on the same prompt
+- **WHEN** `generate --mtp 4 --token-by-token --temperature 0.7 --seed 7` runs twice on the same prompt
 - **THEN** the two runs emit identical token ids
 
 ### Requirement: Rejected rows leave no trace in the model state

@@ -52,7 +52,7 @@ measured) plus a width-5 verify. The measured isolated sum of the width-5 GEMV c
 (unverified sum of measured rows), about 78 ms a round. At the fleet engine's measured acceptance length of 3.03
 tokens per round at k = 4, that is about 39 tok/s, against 31.6 tok/s plain (unverified inference). Reaching the fleet
 engine's 51.6 tok/s needs the separately filed byte cuts (a truncated draft head among them). The measurement:
-`generate --mtp 4` on the fleet A/B prompts (4 prompts, 256 tokens, temperature 0, thinking off) on spark-5, reporting
+`generate --mtp 4` on the fleet A/B prompts (8 prompts, 384 tokens, temperature 0, thinking off) on spark-5, reporting
 tok/s, mean accepted length and per-position acceptance beside the same prompts without `--mtp`, saved with
 `tools/save-run.sh`.
 

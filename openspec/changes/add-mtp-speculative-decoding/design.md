@@ -205,7 +205,11 @@ exist only inside a chunk, which the next chunk overwrites. The chunk runner bor
 width down, SHA-1336, bitwise the M = 1 kernel's `state_out` per token) therefore writes every row's final streams into
 one buffer of P × 20,480 bytes; the chunk stores injections as `[tokens][streams]` and the kernel reads them at stride
 YS, so one 2D copy restrides them first, and a chunk of fewer than 8 rows runs decode's final mixer row by row. Once the
-prompt is in, the MTP lists run from that buffer as above. `--token-by-token` keeps the per-step MTP prefill.
+prompt is in, the MTP lists run from that buffer as above. `--token-by-token` keeps the per-step MTP prefill. The
+chunk's MoE down adds expert outputs with bf16x2 atomics (`Combine::Atomic`), whose order varies, so a chunked prompt
+can end in different bits from run to run and greedy output can flip at a near-tie, with or without `--mtp` (measured:
+plain prompt 4's first token 36, 760, 36, 760 over four runs, probes `runs/2026-12-29-SHA-775-p4-first-plain-1..4`).
+The exact-output checks of tasks 6.1 and 6.2 therefore use `--token-by-token`, which repeats bit for bit.
 
 **Cost.** Unknown; at an unverified ~1.5 ms per group of 8, a 4K prompt adds about 0.8 s to time to first token.
 Task 6.3 measures it. If it exceeds 10% of the prompt's prefill time, a W4A16 grouped prefill GEMM is filed.
