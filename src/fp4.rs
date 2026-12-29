@@ -324,7 +324,8 @@ pub fn quantize_weight_block(x: &[f32; 16], g: f32) -> (u8, [u8; 8]) {
                 *n = n.min((v - m * s).abs());
             }
         }
-        near.iter().map(|d| d * d).sum::<f32>()
+        // In f64, where the squares are exact: rounded f32 sums can break a tie.
+        near.iter().map(|&d| f64::from(d) * f64::from(d)).sum::<f64>()
     };
     let (mut best, mut least) = (first, error(first));
     // 1 is the smallest nonzero scale and 0x7e the largest finite one.
@@ -333,6 +334,10 @@ pub fn quantize_weight_block(x: &[f32; 16], g: f32) -> (u8, [u8; 8]) {
         if err < least {
             (best, least) = (e as u8, err);
         }
+    }
+    // g over a small scale can pass f32's range though every scaled weight is far inside it.
+    if best != 0 && !(g * (1.0f32 / e4m3(best) as f32)).is_finite() {
+        return (best, codes_at(&x.map(|v| v * g), 1.0, best));
     }
     (best, codes_at(x, g, best))
 }
