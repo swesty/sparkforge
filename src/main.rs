@@ -681,6 +681,8 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     if let Some(path) = json {
         sparkforge::results::refuse_input(path, &inputs)?;
     }
+    // Before the checkpoint is opened, and whether or not speculation then runs.
+    sparkforge::speculation::refuse_with_mtp(speculate.mtp, check, bench_ctx, bench_prefill)?;
     let opened = std::time::Instant::now();
     let (spec, ck) = open_checkpoint(dir)?;
     // Before any weight is read, so a refusal costs nothing (spec speculative-decoding).
@@ -688,8 +690,6 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
         sparkforge::speculation::Decode::Plain { reason: Some(reason) } => eprintln!("{reason}"),
         sparkforge::speculation::Decode::Plain { reason: None } => {}
         sparkforge::speculation::Decode::Mtp { drafts, index_share } => {
-            anyhow::ensure!(check == 0 && bench_ctx.is_empty() && bench_prefill.is_empty(),
-                "--mtp decodes text without reference checks or benchmarks");
             return speculate_flash_next(&spec, &ck, opened.elapsed().as_secs_f64(), prompt, steps, tokenizer, token_by_token, cuda_include, sampling, pdl, storage,
                 drafts, index_share, json.map(|p| (p, inputs.as_slice())));
         }

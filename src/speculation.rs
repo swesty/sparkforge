@@ -27,6 +27,15 @@ pub fn ple_mode(mtp: Option<u32>, ple: Option<PleMode>) -> Result<PleMode> {
     })
 }
 
+/// Refuses `--check`, `--bench-ctx` and `--bench-prefill` with `--mtp`, whether or not speculation
+/// then runs: with `--ple disk` it turns off, and the benchmark must not quietly run plain decode.
+pub fn refuse_with_mtp(mtp: Option<u32>, check: usize, bench_ctx: &[usize], bench_prefill: &[usize]) -> Result<()> {
+    if mtp.is_some() && (check > 0 || !bench_ctx.is_empty() || !bench_prefill.is_empty()) {
+        bail!("--mtp decodes text without reference checks or benchmarks: drop --check, --bench-ctx and --bench-prefill");
+    }
+    Ok(())
+}
+
 /// The decode `generate` runs for model `m` given `--mtp`, `--mtp-index-share on|off` and the PLE
 /// mode. Index sharing is the flag when given, else the checkpoint's
 /// `index_share_for_mtp_iteration`, else on: the default vLLM's `Qwen4ExpTextConfig` gives a
@@ -95,11 +104,16 @@ pub struct Outcome {
 /// tokens it was given. Refuses a ring that does not add up: a filled slot whose count is outside
 /// 1..=drafts + 1 (a round that runs emits at least one token; one after the run finished fills no
 /// slot), a token past the vocabulary, more tokens than the budget, a batch that fills no slot and
-/// does not finish, a run that finishes short of the budget without ending on a stop token or
-/// emits past a stop token, or counters that disagree with the slots read.
+/// does not finish, a run with a budget that finishes with no token, a run that finishes short of
+/// the budget without ending on a stop token or emits past a stop token, or counters that disagree
+/// with the slots read. A round's count is its accepted drafts plus one, and only the run's last
+/// round can be cut short (by the budget or a stop token, which end the run), so each earlier
+/// round accepted exactly count - 1 drafts and the last at least that many. `accepted` has one
+/// entry per draft position, zeros when no round ran.
 pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32, stops: &[u32]) -> Result<Outcome> {
     let stride = drafts as usize + 2;
-    let mut out = Outcome { tokens: vec![], rounds: 0, replays: 0, accepted: vec![] };
+    let mut out = Outcome { tokens: vec![], rounds: 0, replays: 0, accepted: vec![0; drafts as usize] };
+    let mut counts = vec![];
     let mut finished = budget == 0;
     while !finished {
         let n = batch_rounds(budget - out.tokens.len(), drafts);
@@ -113,11 +127,13 @@ pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32,
                 out.tokens.push(u32::try_from(t).ok().filter(|&t| t < vocab).ok_or_else(|| anyhow::anyhow!("a round emitted token {t}, past the vocabulary of {vocab}"))?);
             }
             out.rounds += 1;
+            counts.push(count);
         }
         anyhow::ensure!(out.tokens.len() <= budget, "the rounds emitted {} tokens, past the budget of {budget}", out.tokens.len());
         anyhow::ensure!(b.finished || b.slots > 0, "a batch of {n} rounds emitted nothing and did not finish");
         finished = b.finished;
     }
+    anyhow::ensure!(budget == 0 || !out.tokens.is_empty(), "the run finished with none of its {budget} tokens");
     if let Some((last, before)) = out.tokens.split_last() {
         anyhow::ensure!(!before.iter().any(|t| stops.contains(t)), "the rounds emitted tokens past a stop token");
         anyhow::ensure!(out.tokens.len() == budget || stops.contains(last),
@@ -127,6 +143,17 @@ pub fn run_rounds(dev: &mut impl Rounds, drafts: u32, budget: usize, vocab: u32,
         let (accepted, rounds) = dev.counters()?;
         anyhow::ensure!(rounds == out.rounds && accepted.len() == drafts as usize,
             "the device counted {rounds} rounds and {} draft positions; the ring held {} rounds of {drafts}", accepted.len(), out.rounds);
+        // Rounds that accepted draft i + 1: the earlier rounds whose count shows it, and possibly
+        // the last round, which accepted at least count - 1 drafts (a prefix of the positions).
+        let (&last, earlier) = counts.split_last().expect("a run with a budget emitted a round");
+        let mut last_accepted = true;
+        for (i, &a) in accepted.iter().enumerate() {
+            let shown = earlier.iter().filter(|&&c| c >= i + 2).count() as u64;
+            let extra = a.checked_sub(shown).filter(|&e| e <= u64::from(last_accepted))
+                .ok_or_else(|| anyhow::anyhow!("the device counted {a} rounds accepting draft {}; the ring shows {shown} before the last", i + 1))?;
+            anyhow::ensure!(extra == 1 || last < i + 2, "the device counted {a} rounds accepting draft {}; the last round emitted {last} tokens, so it accepted it", i + 1);
+            last_accepted = extra == 1;
+        }
         out.accepted = accepted;
     }
     Ok(out)

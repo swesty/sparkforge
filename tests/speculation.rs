@@ -3,7 +3,7 @@
 //! flag, then the checkpoint, then on (design D6).
 use sparkforge::config::ModelSpec;
 use sparkforge::load_plan::PleMode::{Disk, Resident};
-use sparkforge::speculation::{choose, ple_mode, Decode};
+use sparkforge::speculation::{choose, ple_mode, refuse_with_mtp, Decode};
 
 const FLASH_NEXT: &str = "configs/qwen3.8-flash-next-nvfp4.json";
 
@@ -74,6 +74,18 @@ fn disk_ple_turns_speculation_off_and_says_why() {
 fn without_mtp_decode_is_plain_and_index_sharing_is_refused() {
     assert_eq!(choose(&spec(FLASH_NEXT), None, None, Disk).unwrap(), Decode::Plain { reason: None });
     assert_eq!(choose(&spec(FLASH_NEXT), None, Some(false), Disk).unwrap_err().to_string(), "--mtp-index-share applies with --mtp");
+}
+
+/// `--mtp` refuses `--check` and the benchmarks before the checkpoint is opened, so `--mtp 4
+/// --ple disk --bench-prefill 4096` cannot fall back to timing plain decode.
+#[test]
+fn mtp_refuses_checks_and_benchmarks_even_when_speculation_would_turn_off() {
+    for (check, ctx, prefill) in [(1, vec![], vec![]), (0, vec![4096], vec![]), (0, vec![], vec![4096])] {
+        let e = refuse_with_mtp(Some(4), check, &ctx, &prefill).unwrap_err().to_string();
+        assert!(e.starts_with("--mtp decodes text without reference checks or benchmarks"), "{e}");
+        refuse_with_mtp(None, check, &ctx, &prefill).unwrap();
+    }
+    refuse_with_mtp(Some(4), 0, &[], &[]).unwrap();
 }
 
 #[test]
@@ -221,6 +233,63 @@ mod rounds {
         r[6..8].copy_from_slice(&[1, 7]);
         let e = run_rounds(&mut Bad(Batch { ring: r, slots: 2, finished: true }), K, 100, VOCAB, &[7]).unwrap_err().to_string();
         assert!(e.contains("counted 1 rounds"), "{e}");
+    }
+
+    /// A device whose every batch is `batch` and whose counters are `counters` over `rounds`.
+    struct Fixed(Batch, Vec<u64>, u64);
+    impl Rounds for Fixed {
+        fn batch(&mut self, _: u32) -> anyhow::Result<Batch> { Ok(self.0.clone()) }
+        fn counters(&mut self) -> anyhow::Result<(Vec<u64>, u64)> { Ok((self.1.clone(), self.2)) }
+    }
+
+    /// One slot per entry of `slots` (its tokens), in a ring of 8 slots of K + 2 ints.
+    fn ring_of(slots: &[&[i32]]) -> Vec<i32> {
+        let mut r = vec![0; 8 * (K as usize + 2)];
+        for (i, t) in slots.iter().enumerate() {
+            r[i * (K as usize + 2)] = t.len() as i32;
+            r[i * (K as usize + 2) + 1..][..t.len()].copy_from_slice(t);
+        }
+        r
+    }
+
+    #[test]
+    fn a_run_with_a_budget_that_finishes_with_no_token_is_refused() {
+        let e = run_rounds(&mut Fixed(Batch { ring: ring_of(&[]), slots: 0, finished: true }, vec![0; 4], 0), K, 100, VOCAB, &[])
+            .unwrap_err().to_string();
+        assert!(e.contains("none of its 100 tokens"), "{e}");
+    }
+
+    /// The accept kernel counts, for each draft position, the rounds that accepted it. A round's
+    /// count is its accepted drafts plus one, except the run's last, which may be cut short.
+    #[test]
+    fn acceptance_counters_must_match_the_rounds_counts() {
+        let five = Batch { ring: ring_of(&[&[1, 2, 3, 4, 5]]), slots: 1, finished: true };
+        // Five tokens in one round accepted all four drafts.
+        let e = run_rounds(&mut Fixed(five.clone(), vec![0; 4], 1), K, 5, VOCAB, &[]).unwrap_err().to_string();
+        assert!(e.contains("so it accepted it"), "{e}");
+        assert_eq!(run_rounds(&mut Fixed(five, vec![1; 4], 1), K, 5, VOCAB, &[]).unwrap().accepted, [1; 4]);
+        // Two rounds: 2 tokens (one draft), then 3 cut short by stop token 5 (at least two drafts).
+        let two = Batch { ring: ring_of(&[&[1, 2], &[3, 4, 5]]), slots: 2, finished: true };
+        for ok in [[2, 1, 0, 0], [2, 1, 1, 0], [2, 1, 1, 1]] {
+            assert_eq!(run_rounds(&mut Fixed(two.clone(), ok.to_vec(), 2), K, 6, VOCAB, &[5]).unwrap().accepted, ok);
+        }
+        for (bad, want) in [([2, 2, 0, 0], "the ring shows 0 before the last"), ([2, 0, 0, 0], "so it accepted it"),
+                            ([2, 1, 0, 1], "the ring shows 0 before the last"), ([3, 1, 0, 0], "the ring shows 1 before the last")] {
+            let e = run_rounds(&mut Fixed(two.clone(), bad.to_vec(), 2), K, 6, VOCAB, &[5]).unwrap_err().to_string();
+            assert!(e.contains(want), "{bad:?}: {e}");
+        }
+    }
+
+    /// `--steps 1`: the prefill gives the only token, no round runs, and the report still has one
+    /// acceptance entry per draft position.
+    #[test]
+    fn a_run_with_no_rounds_reports_every_draft_position() {
+        let out = run_rounds(&mut Device::new(0, &[], vec![]), K, 0, VOCAB, &[]).unwrap();
+        assert_eq!((out.rounds, out.accepted.clone()), (0, vec![0; 4]));
+        let r = SpecReport::new(K, true, 0.0, None, 40, 812.5, None, 777, &out, 0.0);
+        assert_eq!(r.acceptance, [0.0; 4]);
+        assert!(r.lines()[2].ends_with("0.000 / 0.000 / 0.000 / 0.000"), "{}", r.lines()[2]);
+        assert_eq!(serde_json::to_value(&r).unwrap()["acceptance"].as_array().unwrap().len(), 4);
     }
 
     #[test]
