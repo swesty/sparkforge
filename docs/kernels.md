@@ -345,12 +345,16 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   **On the checkpoint** (spark-5, 2026-12-28, `f0842da`, before SHA-1349; sparkforge-probes `SHA-1361-flash-next-prefill`,
   `checkpoint/layers.log`): given the rows that a chunk's layers read, up to 1,024 tokens, decode's kernels with rounded inputs come
   within 0.004 to 0.009 of the output's rms in the 36 GDN layers, 0.002 to 0.010 in the 12 QSA layers and 0.007 to 0.028 in the 48
-  MoE layers. Decode as it runs is at least 5.4, 15.5 and 3.0 times farther. Whole prompts of up to 16,385 tokens
+  MoE layers. Decode as it runs is at least 5.4 (GDN) and 15.5 (QSA) times farther from the chunk. For the MoE layers the test measures
+  from the W4A4 reference instead: decode as it runs is at least 3.0 times farther from that reference than the chunk is, so it is at
+  least 2.0 times farther from the chunk (triangle inequality; not measured directly). Whole prompts of up to 16,385 tokens
   (`comparison.log`) leave the same position and token history as token by token and pick the same next token as the W4A4
   reference at all six lengths, but their logits differ from it by 0.02 to 0.24 of their rms. That comparison cannot tell W4A4 from W4A16:
   only cutting a prompt in two moves the logits by 0.17 to 0.31. The HyperConnection mixers were not compared this way.
   `the_checkpoint_s_layers_match_decode_s_on_the_same_rows` repeats the check in about 4 minutes, if
-  `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and `SPARKFORGE_FLASH_NEXT_PROMPT` are set; it needs the whole GPU memory.
+  `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and `SPARKFORGE_FLASH_NEXT_PROMPT` are both set; it needs the whole GPU memory.
+  `the_checkpoint_s_prompts_match_token_by_token_references` fails if a prompt's logits are farther from the rounded reference than about
+  twice what was measured, or if the reference finds the chunk's token much less likely than its own.
 
   **Repeated runs differ.** The same prompt can give other tokens at temperature 0. On the small random model a second run gives
   the same bits with the routed experts zeroed, in 9 of 9 cases, and never with them on. The likely cause is `gemm_moe_down_fp4`,

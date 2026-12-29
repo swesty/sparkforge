@@ -290,6 +290,9 @@ mod device {
     use sparkforge::runtime::Engine;
     use std::collections::BTreeMap;
 
+    /// The GPU's memory: the small models share it, and a run of the real checkpoint needs all of it.
+    static GPU: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     /// Everything a prompt leaves behind, and the logits at its last token and after each of [`NEXT`].
     struct After {
         exact: [Vec<u8>; 2],
@@ -602,6 +605,8 @@ mod device {
 
     /// [`with_setup`] for chunks and a capacity of `sizes` tokens and a prompt of `length`.
     fn with_sizes<T>(name: &str, storage: Bf16Storage, experts: &[u32], sizes: [u32; 2], length: usize, test: impl FnOnce(&Setup<'_>, &[u32]) -> T) -> T {
+        // A failed test leaves nothing broken behind the lock.
+        let _shared = GPU.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (dir, spec, ck) = checkpoint(name, experts);
         let mut rng = Rng(7);
         // Token 0 ends a sequence for the n-gram hash, and some land on both sides of a chunk edge.
@@ -900,9 +905,52 @@ mod device {
         });
     }
 
-    /// What two runs' logits at one position say: how far `got` is from `want` as a part of `want`'s rms, whether
-    /// both pick the same token, the probability `want` gives its own pick, and the KL divergence from `want` to `got`.
-    fn agreement(got: &[f32], want: &[f32]) -> String {
+    /// How two runs' logits at one position compare.
+    struct Agreement {
+        /// How far `got` is from `want`, as a part of `want`'s rms.
+        apart: f64,
+        /// The KL divergence from `want` to `got`.
+        kl: f64,
+        /// The tokens that `got` and `want` pick.
+        picks: [u32; 2],
+        /// The probability that `want` gives its own pick.
+        p: f64,
+        /// How much less likely `want` finds `got`'s pick than its own, as the log of the ratio.
+        gap: f64,
+    }
+
+    impl Agreement {
+        /// Whether both runs can be right, given the most that `apart` and `gap` may be. Different tokens can: at a near
+        /// tie, rounding decides. The distance alone would miss two swapped scores among a whole vocabulary's.
+        fn within(&self, [apart, gap]: [f64; 2]) -> bool {
+            self.apart < apart && self.gap < gap
+        }
+    }
+
+    impl std::fmt::Display for Agreement {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let Self { apart, kl, picks: [got, want], p, gap } = self;
+            write!(f, "logits differ by {apart:.4} of their rms, KL {kl:.5}, picks {got} for {want} ({}, p {p:.3}, gap {gap:.3})", if got == want { "same" } else { "DIFFERENT" })
+        }
+    }
+
+    /// The most that a whole prompt's logits may be from a reference with the same rounding, as [`Agreement::within`] takes
+    /// it, with the routed experts on and zeroed. Measured on the checkpoint at 1 to 16,385 tokens: 0.241 and 0.102, always
+    /// the same token. On a small random model at the same lengths but 4,096: 0.393 and 0.089, and once each another token, at
+    /// a gap of 0.469 and 0.094.
+    const MAX_PROMPT: [[f64; 2]; 2] = [[0.5, 2.0], [0.25, 0.5]];
+
+    /// Two errors that the limits must catch, one each: the pick's score swapped with the median token's, which hardly
+    /// moves the distance, and all scores too small, which keeps the pick.
+    fn corrupted(logits: &[f32]) -> [Vec<f32>; 2] {
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|&a, &b| logits[a].total_cmp(&logits[b]));
+        let mut swapped = logits.to_vec();
+        swapped.swap(greedy(logits) as usize, order[order.len() / 2]);
+        [swapped, logits.iter().map(|v| 0.25 * v).collect()]
+    }
+
+    fn agreement(got: &[f32], want: &[f32]) -> Agreement {
         let log_softmax = |logits: &[f32]| {
             let top = f64::from(logits.iter().copied().fold(f32::MIN, f32::max));
             let total = logits.iter().map(|&v| (f64::from(v) - top).exp()).sum::<f64>().ln();
@@ -910,20 +958,23 @@ mod device {
         };
         let (p, q) = (log_softmax(want), log_softmax(got));
         let kl: f64 = p.iter().zip(&q).map(|(p, q)| p.exp() * (p - q)).sum();
-        let (pick, other) = (greedy(want), greedy(got));
-        format!("logits differ by {:.4} of their rms, KL {kl:.5}, picks {other} for {pick} ({}, p {:.3})",
-            rms(got, want) / rms(want, &vec![0.0; want.len()]), if pick == other { "same" } else { "DIFFERENT" }, p[pick as usize].exp())
+        let picks = [got, want].map(greedy);
+        let [other, pick] = picks.map(|token| p[token as usize]);
+        Agreement { apart: rms(got, want) / rms(want, &vec![0.0; want.len()]), kl, picks, p: pick.exp(), gap: pick - other }
     }
 
     /// Runs `test` on the real checkpoint with the ids of a prompt and the lengths of it to compare, or prints that it is
-    /// skipped. It takes all of a GB10's memory, so it runs only if `SPARKFORGE_FLASH_NEXT_CHECKPOINT` names the checkpoint's
-    /// directory and `SPARKFORGE_FLASH_NEXT_PROMPT` a file with a JSON array of token ids. `SPARKFORGE_FLASH_NEXT_LENGTHS`
-    /// lists other lengths than `lengths`.
+    /// skipped. It takes all of a GB10's memory, so it runs alone, and only if `SPARKFORGE_FLASH_NEXT_CHECKPOINT` names the
+    /// checkpoint's directory and `SPARKFORGE_FLASH_NEXT_PROMPT` a file with a JSON array of token ids.
+    /// `SPARKFORGE_FLASH_NEXT_LENGTHS` lists other lengths than `lengths`.
     fn with_real_checkpoint(lengths: &str, test: impl FnOnce(&Setup<'_>, &[u32], &[usize], &dyn Fn(String))) {
-        let Some(dir) = std::env::var_os("SPARKFORGE_FLASH_NEXT_CHECKPOINT") else { return println!("skipped: SPARKFORGE_FLASH_NEXT_CHECKPOINT is not set") };
+        let [Some(dir), Some(ids)] = ["CHECKPOINT", "PROMPT"].map(|name| std::env::var_os(format!("SPARKFORGE_FLASH_NEXT_{name}"))) else {
+            return println!("skipped: SPARKFORGE_FLASH_NEXT_CHECKPOINT and SPARKFORGE_FLASH_NEXT_PROMPT are not both set");
+        };
+        let _alone = GPU.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         let path = std::path::Path::new(&dir);
         let dir = resolve_checkpoint_dir(path).unwrap();
-        let ids: Vec<u32> = serde_json::from_slice(&std::fs::read(std::env::var("SPARKFORGE_FLASH_NEXT_PROMPT").unwrap()).unwrap()).unwrap();
+        let ids: Vec<u32> = serde_json::from_slice(&std::fs::read(ids).unwrap()).unwrap();
         let points: Vec<usize> = std::env::var("SPARKFORGE_FLASH_NEXT_LENGTHS").as_deref().unwrap_or(lengths).split(',').map(|n| n.parse().unwrap()).collect();
         let longest = *points.last().unwrap();
         assert!(points.is_sorted() && ids.len() >= longest, "{} ids for {points:?}", ids.len());
@@ -935,21 +986,24 @@ mod device {
 
     /// Each layer of the real checkpoint against decode's kernels on the rows that a chunk's layer read, a few minutes with
     /// the default lengths. Whole prompts cannot show a wrong layer there: rounding grows through 48 layers, and cutting a
-    /// prompt in two moves its logits by up to 0.3 of their rms.
+    /// prompt in two moves its logits by up to 0.3 of their rms. It replays one chunk, so it cuts a longer length to that.
     #[test]
     fn the_checkpoint_s_layers_match_decode_s_on_the_same_rows() {
         with_real_checkpoint("100,1024", |setup, prompt, points, say| {
             let device = setup.memory.allocate(setup.engine.stream(), setup.ck, &setup.memory.admit().unwrap()).unwrap();
             let mut runner = ChunkRunner::new(setup.engine, setup.generated, setup.program, setup.bound, setup.memory, &device, setup.chunk).unwrap();
             say("weights loaded".into());
+            let mut lengths: Vec<usize> = points.iter().map(|&n| n.min(setup.chunk.tokens() as usize)).collect();
+            lengths.dedup();
+            say(format!("{points:?} tokens asked for, {lengths:?} replayed"));
             // Printed whole before any of it can fail.
             let mut wrong = vec![];
-            for &n in points {
+            for n in lengths {
                 for [rounded, plain] in attention_layers(setup, &device, &mut runner, &prompt[..n]).as_chunks().0 {
                     for layer in [rounded, plain] {
                         say(format!("{n} tokens, {layer}"));
                     }
-                    // Closer to FP8 inputs than half of what they change, in the output and in each state buffer.
+                    // At least twice as far from decode as it runs as from decode with FP8 inputs, in the output and each state buffer.
                     let state = rounded.state.iter().zip(&plain.state).all(|((_, [_, near]), (_, [_, far]))| 2.0 * near <= *far);
                     if !(2.0 * rounded.out < plain.out && state) {
                         wrong.push(format!("{n} tokens, {:?}", rounded.stage));
@@ -957,16 +1011,18 @@ mod device {
                 }
                 for (stage, range, [near, far]) in moe_layers(setup, &device, &mut runner, &prompt[..n], &[n], n.div_ceil(256)) {
                     say(format!("{stage:?}, tokens {range:?}: from W4A4 experts a chunk's output differs by {near:.4} of its rms, W4A16 experts' by {far:.4}"));
+                    // `far` is between the two references, not from the chunk.
                     if !(2.0 * near < far) {
                         wrong.push(format!("{n} tokens, {stage:?}"));
                     }
                 }
             }
-            assert!(wrong.is_empty(), "layers no closer to the rounded references than to decode as it runs: {wrong:?}");
+            assert!(wrong.is_empty(), "layers not within half of what rounding decode's inputs changes: {wrong:?}");
         });
     }
 
-    /// The real checkpoint's prompts, whole, against decode's kernels token by token: about 90 minutes.
+    /// The real checkpoint's prompts, whole, against decode's kernels token by token: about 90 minutes. The logits must be
+    /// within [`MAX_PROMPT`] of the reference that rounds as a chunk does.
     #[test]
     fn the_checkpoint_s_prompts_match_token_by_token_references() {
         with_real_checkpoint("1,100,1024,4096,16384,16385", |setup, prompt, points, say| {
@@ -1006,6 +1062,8 @@ mod device {
                 say(format!("{stage:?}, tokens {range:?}: from W4A4 experts a chunk's output differs by {near:.4} of its rms, W4A16 experts' by {far:.4}"));
             }
 
+            // All of it is printed before a difference can fail it.
+            let mut wrong = vec![];
             for experts in [true, false] {
                 if !experts {
                     // Codes of 0 are values of 0, for the chunk's kernels and decode's alike.
@@ -1054,7 +1112,18 @@ mod device {
                         unsafe { setup.step(&stream, &at, prompt[i], &rows[i], round, None, None) };
                         let Some(point) = points.iter().position(|&n| n == i + 1) else { continue };
                         let (n, got, want) = (i + 1, &whole[point], after(!experts));
-                        say(format!("{name}, {n} tokens: from decode with {round:?} rounded, {}", agreement(&got.logits[0], &want.logits[0])));
+                        let logits = agreement(&got.logits[0], &want.logits[0]);
+                        say(format!("{name}, {n} tokens: from decode with {round:?} rounded, {logits}"));
+                        if round != Round::Nothing {
+                            let limits = MAX_PROMPT[usize::from(!experts)];
+                            if !logits.within(limits) {
+                                wrong.push(format!("{name}, {n} tokens: {logits}"));
+                            }
+                            for (error, logits) in ["swapped", "too small"].into_iter().zip(corrupted(&got.logits[0])) {
+                                let logits = agreement(&logits, &want.logits[0]);
+                                assert!(!logits.within(limits), "{name}, {n} tokens: scores {error} would pass: {logits}");
+                            }
+                        }
                         assert_eq!(u32::from_le_bytes(got.exact[0][..4].try_into().unwrap()) as usize, n, "committed length");
                         assert!(got.exact == want.exact, "{name}, {n} tokens: position or token history");
                         if !experts {
@@ -1064,6 +1133,7 @@ mod device {
                     }
                 }
             }
+            assert!(wrong.is_empty(), "logits too far from the rounded references: {wrong:#?}");
         });
     }
 
