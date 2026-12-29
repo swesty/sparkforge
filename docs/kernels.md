@@ -351,10 +351,15 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   (`comparison.log`) leave the same position and token history as token by token and pick the same next token as the W4A4
   reference at all six lengths, but their logits differ from it by 0.02 to 0.24 of their rms. That comparison cannot tell W4A4 from W4A16:
   only cutting a prompt in two moves the logits by 0.17 to 0.31. The HyperConnection mixers were not compared this way.
-  `the_checkpoint_s_layers_match_decode_s_on_the_same_rows` repeats the check in about 4 minutes, if
-  `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and `SPARKFORGE_FLASH_NEXT_PROMPT` are both set; it needs the whole GPU memory.
-  `the_checkpoint_s_prompts_match_token_by_token_references` fails if a prompt's logits are farther from the rounded reference than about
-  twice what was measured, or if the reference finds the chunk's token much less likely than its own.
+  `the_checkpoint_s_layers_match_decode_s_on_the_same_rows` repeats the check, if `SPARKFORGE_FLASH_NEXT_CHECKPOINT` and
+  `SPARKFORGE_FLASH_NEXT_PROMPT` are set (it fails if only one is); it needs the whole GPU memory. It also takes a prompt of 16,385
+  tokens and replays GDN and QSA in the one-token chunk after the first 16,384, from the state that those left. Where decode leaves
+  values of earlier tokens alone, the chunk must too, to the bit: rounding alone moves some rows of whole prompts' QSA keys by as much as
+  their rms, so comparing whole prompts' state would not show a wrong row.
+  `the_checkpoint_s_prompts_match_token_by_token_references` makes the same checks of its longest prompt, and fails if a prompt's
+  logits, or those after 7 more tokens, are farther from the rounded reference than about twice what was measured at the prompts'
+  ends, or if the reference finds the chunk's token much less likely than its own. The second chunk's GDN and QSA layers and the 7 more
+  tokens have only run on the small random model so far, not on the checkpoint.
 
   **Repeated runs differ.** The same prompt can give other tokens at temperature 0. On the small random model a second run gives
   the same bits with the routed experts zeroed, in 9 of 9 cases, and never with them on. The likely cause is `gemm_moe_down_fp4`,
