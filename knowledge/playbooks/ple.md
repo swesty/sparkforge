@@ -12,7 +12,9 @@ Labels and source names are defined in [../README.md](../README.md); hardware nu
 embedding copies a 2,560-wide table row into four residual streams. The PLE stage, once at layer 1, decodes 16 packed
 n-gram rows into 2,560 values; projects them to a key (10,240) and a value (2,560); gates the value once per stream;
 normalizes it; runs a causal convolution of 4 taps 3 tokens apart; and adds the result to the streams (code:
-`src/ple.rs`). Reading the rows from disk is not covered here. The projections are the BF16 GEMV of
+`src/ple.rs`). Reading the rows from disk is not covered here, except that a
+cold 16,384-token prompt of real text spent 216 to 222 ms on it, of 3.21 s to the first token (measured, spark-5, 2026-12-28,
+probes:runs/2026-12-28-SHA-1361-ckpt-16k-prose-4 to -6). The projections are the BF16 GEMV of
 [gemv-m1.md](gemv-m1.md) at one token and the BF16 GEMM of [prefill-gemm.md](prefill-gemm.md) over a chunk.
 
 ## The limit

@@ -175,6 +175,11 @@ enum Cmd {
         /// loaded weights (layers 0 and 47, 64 random tokens).
         #[arg(long, conflicts_with = "gather_only")]
         check_moe_prefill: bool,
+        /// Load only the 4-bit copy of lm_head that draft kernels read (quantized from the
+        /// checkpoint's BF16 matrix), read all of it back, and check its GEMV on it. It needs under
+        /// 2 GB, not the whole model's memory.
+        #[arg(long, conflicts_with_all = ["gather_only", "check_moe_prefill"])]
+        draft_head: bool,
         #[arg(long, default_value = "/usr/local/cuda/include")]
         cuda_include: String,
     },
@@ -778,6 +783,10 @@ struct Common {
     /// counts M in 2..8, the rows one speculative verify launch computes (k drafts + 1)
     #[arg(long, value_delimiter = ',')]
     verify_rows: Vec<u32>,
+    /// Also plan a 4-bit (NVFP4) copy of lm_head for draft kernels, at one row and at each
+    /// --verify-rows width. The full lm_head still scores every emitted token
+    #[arg(long)]
+    draft_head: bool,
 }
 
 fn build(c: &Common) -> Result<plan::Plan> {
@@ -806,7 +815,8 @@ fn build_allowing_gaps(c: &Common, text: &str, allow_gaps: bool) -> Result<(plan
         (None, false) => (ModelSpec::from_json(text, fmt)?, None),
     };
     let p = plan::build_stored(&spec, &GB10, &plan::PlanOpts { prefill_tokens: c.prefill_tokens, ctx: c.ctx, verify_rows: c.verify_rows.clone() }, c.bf16_storage.into())?;
-    Ok((if c.hc_one_pass { p.with_hc_one_pass()? } else { p }, allowed))
+    let p = if c.hc_one_pass { p.with_hc_one_pass()? } else { p };
+    Ok((if c.draft_head { p.with_draft_head(&c.verify_rows)? } else { p }, allowed))
 }
 
 /// The grouped W4A4 prefill plan's lines of `sparkforge plan` (none without one).
@@ -858,8 +868,8 @@ fn print_moe_prefill(p: &plan::Plan) {
     }
     println!("  routing: {} blocks of {} tokens, {} per-block expert counts, route table for <= {} M-tiles", l.route_blocks, l.route_block,
         u64::from(l.route_blocks) * u64::from(l.experts), l.max_tiles);
-    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gate·up {} act {} out {} quantized {}", s.logits, s.ids, s.weights, s.counts,
-        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gate_up, s.shared_act, s.shared_out,
+    println!("  scratch B: logits {} ids {} weights {} counts {} route table {} shared gates {} quantized {}", s.logits, s.ids, s.weights, s.counts,
+        s.row_token + s.row_weight + s.slot_row + s.tiles + s.tile_count, s.shared_gates,
         s.shared_x_values + s.shared_x_scales + s.shared_act_values + s.shared_act_scales);
 }
 
@@ -1121,10 +1131,14 @@ fn main() -> Result<()> {
             anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
         }
         #[cfg(feature = "cuda")]
-        Cmd::LoadWeights { dir, ple, gather_tokens, gather_queue_depth, gather_threads, gather_only, check_moe_prefill, cuda_include } => {
+        Cmd::LoadWeights { dir, ple, gather_tokens, gather_queue_depth, gather_threads, gather_only, check_moe_prefill, draft_head, cuda_include } => {
             use sparkforge::{device_weights, load_plan, weights};
             let t0 = std::time::Instant::now();
             let (spec, ck) = open_checkpoint(&dir)?;
+            if draft_head {
+                println!("{}", sparkforge::draft_head::check(&spec, &ck, &cuda_include, 0x5eed)?.line());
+                return Ok(());
+            }
             anyhow::ensure!(spec.hybrid.is_some(), "load-weights loads hybrid checkpoints; a dense BF16 one loads with verify-weights");
             let mode = match ple { PleArg::Disk => load_plan::PleMode::Disk, PleArg::Resident => load_plan::PleMode::Resident };
             anyhow::ensure!(!gather_only || mode == load_plan::PleMode::Disk, "--gather-only requires disk PLE");

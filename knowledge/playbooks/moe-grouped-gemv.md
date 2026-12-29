@@ -6,7 +6,7 @@ Author: swesty
 # Playbook: MoE decode layer and grouped expert GEMVs
 
 Last checked: 2026-12-28 (decode: sparkforge `b94d7bf`, SHA-804; the MoE layer at prefill measured in SHA-777, with faster
-routed experts in SHA-1323, and with the shared expert on MXFP8 in SHA-1349; published work looked up 2026-12-02, again for FlashInfer v0.7.7 in
+routed experts in SHA-1323, with the shared expert on MXFP8 in SHA-1349 and in three kernels in SHA-1429; published work looked up 2026-12-02, again for FlashInfer v0.7.7 in
 SHA-1194, for PDL prefetch and memory visibility in SHA-995's planning check, for router GEMV and top-k kernels on
 sm_120/sm_121 from 2025-01-01 to 2026-12-12 in SHA-942's planning check, and for MoE prefill routing from 2026-12-12 to
 2026-12-24 in SHA-777's; 2026-12-24, SHA-1318: one post, not a new search; MoE decode kernels from 2026-12-02 to
@@ -74,27 +74,32 @@ probes:SHA-804-moe-decode/README.md).
 The F9 launch geometry in that run: gate/up 125 routed + 81 shared CTAs with 10 K splits; down 150 routed + 320 shared
 CTAs with 3 K splits, 8 warps each (measured: baseline run output; code: `plan_moe_mixed` in `src/plan.rs`).
 
-### MoE layer at prefill, Flash Next (SHA-777, routed experts SHA-1323, shared expert SHA-1349)
+### MoE layer at prefill, Flash Next (SHA-777, routed experts SHA-1323, shared expert SHA-1349 and SHA-1429)
 
 Measured: `verify --bench --moe-routes` on spark-5 (GB10, driver 580.178.04, CUDA 13.0.88, 2026-12-28, vLLM lane
-resident and serving nothing), medians of 3 runs alternating with 3 of `main` at `341e695`,
-probes:runs/2026-12-28-SHA-1349-r*-mxfp8 and `-main`. At 16,384 tokens a layer, each of the 48
+resident and serving nothing), medians of 3 runs alternating with 3 of `main` at `b68af51`,
+probes:runs/2026-12-29-SHA-1429-r5-*, `-r6-*` and `-r8-*`. At 16,384 tokens a layer, each of the 48
 layers' real routes replayed (the 14,568-token prompt, its first 1,816 tokens repeated); random experts, shared
 expert, router and gate; the router, top-k and shared expert timed once and charged to every layer, their weights
 rotated over copies spanning 3 × L2; the route table and the routed stages timed per layer from DRAM.
 
 | stage | per layer | per 16K prefill (48 layers) |
 |---|---|---|
-| routed experts (quantizer, `gate_up`, `down` with BF16 atomics) | 17.1–18.1 ms in SHA-1323's runs (`gate_up` 7.9–8.3, `down` 8.9–9.5, quant 0.48–0.49) | 866.2 ms (`main` 861.1) |
-| shared expert on its MXFP8 weights (quantize x, `gate_up` GEMM, `silu_mul`, quantize, `down` GEMM, gated write) | 3.15–3.30 ms (`main`, on a BF16 copy: 3.81–3.84) | 156.9 ms (`main` 183.5) |
-| router GEMM (f32 logits) and top-k | 0.86 + 0.15 ms | 48.5 ms (`main` 53.3) |
-| device route table (count, scan, scatter) | 0.13 ms | 6.3 ms (`main` 10.6) |
-| total | | 1,077.4 ms (`main` 1,107.7) |
+| routed experts (quantizer, `gate_up`, `down` with BF16 atomics) | 17.1–18.1 ms in SHA-1323's runs (`gate_up` 7.9–8.3, `down` 8.9–9.5, quant 0.48–0.49) | 853.4 ms (`main` 849.7) |
+| shared expert (x to MXFP8 with the gates, gate·up GEMM to the MXFP8 activation, gated down GEMM) | 1.74–1.81 ms (`main`, in six kernels: 3.20–3.27) | 84.0 ms (`main` 154.5) |
+| router GEMM (f32 logits) and top-k | 0.86 + 0.16 ms | 48.8 ms (`main` 48.6) |
+| device route table (count, scan, scatter) | 0.10 ms | 4.8 ms (`main` 6.9) |
+| total | | 990.9 ms (`main` 1,061.7) |
 
-Only the shared expert's code changed, so only its 26.6 ms is SHA-1349's gain; the router, route-table and routed rows
-differ by the run (why the top-k and the route table read 1.4–1.7× slower in all three `main` runs is not known; SHA-1323
-read 0.153 ms and 7.3).
+SHA-1429's gain on the GPU is the shared expert's 70.5 ms. SHA-1349, which put it on MXFP8, had taken it from 183.5 to 156.9 ms.
 
+- **Until SHA-1429 the route-table row showed the CPU's time, and the top-k row could.** Before each launch the engine generated the layer's source again to
+  check it against the plan. With the folded kernels in that source, one check took 223 µs of a spark-5 CPU, and the top-k read
+  226 µs in runs of the MoE checks alone and 268–277 in full ones, against 153–167 on `main`, though its machine code was the same
+  (measured: probes:SHA-1429-shared-expert-folds/placement.txt and runs `r1` to `r4`; machine code compared in nvcc builds). Putting the old buffers
+  back did not change it, so buffer placement was not the cause. The engine now remembers a plan that passed: the top-k
+  reads 152–180 µs again and the route table about 0.10 ms a layer instead of 0.14. The slower top-k and route table in SHA-1349's `main` runs (0.21 ms and 10.6) are
+  probably the same effect (unverified).
 - **Against vLLM** (b12x, routed experts only): 1,766 ms on real text (36.8 ms × 48 layers for 14,568 tokens) and
   1,366 ms on a random-token 16K prompt (measured: lab:REPORT.md §13.8, §13.11). The routed sum is 855–866 ms. Neither
   bar is for exactly 16,384 real tokens.
@@ -127,10 +132,17 @@ read 0.153 ms and 7.3).
   codes is NaN (probes:SHA-1349-shared-expert-mxfp8/scale_scan.out).
 - **Compare W4A4 experts on one shared input, not at the end of a prompt.** Measured on spark-5, 2026-12-28, with a random
   4-layer model whose layers all have experts (probes `SHA-1361-flash-next-prefill/w4a4-reference.log` and `w4a4-inputs.log`).
-  On the same input rows, a chunk's MoE output was 0.019 to 0.021 of its rms from decode's kernels fed FP4-rounded inputs, W4A16
-  0.10 to 0.11, and both sides picked the same experts for all 256 tokens in all 4 layers. When each side computed its own inputs,
+  On the same input rows, a chunk's MoE output was 0.019 to 0.021 of its rms from decode's kernels fed FP4-rounded inputs (the W4A4
+  reference), W4A16 0.10 to 0.11 from that same reference, and both sides picked the same experts for all 256 tokens in all 4 layers. When each side computed its own inputs,
   those differed by a median 17% by layer 3, 181 of the 256 tokens picked at least one other expert there, and the outputs differed
-  by a median 0.36. Trained experts and routers may be less sensitive: not measured.
+  by a median 0.36.
+- **Trained layers agree as well on shared inputs, and whole prompts still cannot tell W4A4 from W4A16.** Measured on spark-5,
+  2026-12-28, on the Flash Next checkpoint at sparkforge `f0842da`, before the shared expert moved to MXFP8 (probes
+  `SHA-1361-flash-next-prefill/checkpoint/layers.log` and `comparison.log`, prompts of real text). On the same rows each of the 48
+  layers was 0.006 to 0.030 of its rms from the W4A4 reference, and W4A16 at least 2.7 times farther from that same reference (chunk
+  against W4A16 was not measured directly). At the end of a prompt of
+  100 to 4,096 tokens the logits were 0.16 to 0.23 of their rms from the W4A4 reference and 0.15 to 0.21 from W4A16. Cutting the
+  same prompt in two moved them by 0.17 to 0.31.
 
 ## What the measurements say
 

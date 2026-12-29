@@ -1324,7 +1324,7 @@ At prefill the shared expert SHALL read the MXFP8 weight bytes that decode reads
 
 #### Scenario: Flash Next's kernels
 - **WHEN** Flash Next is generated with a MoE-layer prefill plan
-- **THEN** the manifest lists `gemm_shared_gate_up`, `gemm_shared_down` and `quant_mx8_rows` once each, and no BF16 GEMM of the shared expert and no kernel that copies its weights
+- **THEN** the manifest lists `quant_mx8_rows_gate`, `gemm_shared_act`, `gemm_shared_down_gated`, `gemm_shared_gate_up`, `gemm_shared_down` and `quant_mx8_rows` once each, and no BF16 GEMM of the shared expert and no kernel that copies its weights
 
 ### Requirement: The one-pass down kernel applies the norm factor after the product
 
@@ -1337,3 +1337,48 @@ With the one-pass option, `hc_prefill_combine_down` SHALL replace `hc_prefill_co
 #### Scenario: Two runs
 - **WHEN** the same chunk runs twice through the one pass
 - **THEN** the outputs are bitwise equal
+
+### Requirement: The shared expert at prefill runs in three launches
+
+A layer call SHALL launch three kernels for the shared expert, in this order:
+- `quant_mx8_rows_gate`: x to MXFP8, and each token's sigmoid gate;
+- `gemm_shared_act`: gate·up, SiLU(gate) × up, and that activation in MXFP8;
+- `gemm_shared_down_gated`: down, times the token's gate, into the accumulator.
+
+The results SHALL equal those of the separate steps bit for bit: gate·up, the activation and the down output are each rounded to BF16 before their next use.
+
+#### Scenario: Ragged token count
+- **WHEN** the three kernels and the separate steps run on the same x and weights for 4,097 tokens
+- **THEN** the quantized x, the quantized activation and the accumulator are byte-identical, and rows past 4,097 are left as they were
+
+#### Scenario: Extreme rows
+- **WHEN** x holds a row of zeros, a row near 1e-30, a row near 1e30, and rows whose gates are 0 and 1
+- **THEN** the outputs are still byte-identical
+
+#### Scenario: Two blocks per SM
+- **WHEN** the two folded GEMMs are loaded on GB10
+- **THEN** each uses at most 128 registers a thread and the shared memory of its plan, and two blocks of it run on one SM at once
+
+### Requirement: Folding leaves the plain MXFP8 GEMMs unchanged
+
+The source generated for `gemm_<linear>` of every MXFP8 prefill plan SHALL NOT depend on whether folded kernels are generated.
+
+#### Scenario: GDN and QSA projections
+- **WHEN** Flash Next is generated with and without a MoE-layer prefill plan
+- **THEN** the source of its six plain MXFP8 GEMMs is byte-identical in both
+
+### Requirement: The draft head has its own kernels and no decode stage reads them
+
+A plan with a draft head SHALL generate `gemv_lm_head_draft` and `gemv_lm_head_draft_m<M>` for each planned width, from
+the dense NVFP4 GEMV's template and with its arguments. Adding them SHALL NOT change the source of any other kernel. No
+kernel that decides an emitted token SHALL read the copy: the decode program SHALL bind `gemv_lm_head` with the option
+as without it.
+
+#### Scenario: Flash Next manifest
+- **WHEN** Flash Next is generated with `--draft-head --verify-rows 2,8`
+- **THEN** the manifest adds exactly `gemv_lm_head_draft`, `gemv_lm_head_draft_m2` and `gemv_lm_head_draft_m8`, all
+  `generated`, to the manifest made with `--verify-rows 2,8` alone
+
+#### Scenario: Decode does not use the copy
+- **WHEN** the decode program is built from a plan with a draft head
+- **THEN** no command launches a `gemv_lm_head_draft` kernel or binds one of the copy's buffers

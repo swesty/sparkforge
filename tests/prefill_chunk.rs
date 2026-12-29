@@ -290,10 +290,13 @@ mod device {
     use sparkforge::runtime::Engine;
     use std::collections::BTreeMap;
 
+    /// The GPU's memory: the small models share it, and a run of the real checkpoint needs all of it.
+    static GPU: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     /// Everything a prompt leaves behind, and the logits at its last token and after each of [`NEXT`].
     struct After {
         exact: [Vec<u8>; 2],
-        values: BTreeMap<Buffer, Vec<f32>>,
+        values: BTreeMap<Buffer, Vec<u8>>,
         logits: Vec<Vec<f32>>,
         /// Every MoE stage's input rows, unless the run was not looked into, and from a chunk its output rows.
         moe: MoeRows,
@@ -312,21 +315,30 @@ mod device {
         }
     }
 
+    /// How far `x` is from `y`, the values of a state buffer after `n` tokens: the worst 128 values in a row, as a part
+    /// of their rms or the buffer's, whichever is larger, and all of them, as a part of the buffer's.
+    fn apart(buffer: Buffer, x: &[f32], y: &[f32], n: usize) -> [f64; 2] {
+        // Only the ingested positions of a cache hold values, and the first compressed key is
+        // written once 4 tokens are in.
+        let used = y.iter().rposition(|&v| v != 0.0).map_or(0, |last| (last + 1).next_multiple_of(128).min(y.len()));
+        let empty = n < 4 && matches!(buffer, Buffer::Layer(_, "qsa_compressed_keys"));
+        assert_eq!(used == 0, empty, "{buffer:?} holds values");
+        assert!(x[used..].iter().all(|&v| v == 0.0), "{buffer:?} has values past the prompt's");
+        if empty {
+            return [0.0; 2];
+        }
+        let whole = rms(&y[..used], &vec![0.0; used]);
+        let worst = x[..used].chunks(128).zip(y.chunks(128)).map(|(p, q)| rms(p, q) / whole.max(rms(q, &vec![0.0; q.len()]))).fold(0f64, |m, d| if d.is_finite() { m.max(d) } else { f64::INFINITY });
+        [worst, rms(&x[..used], &y[..used]) / whole]
+    }
+
     /// The largest difference between two runs of `n` tokens over any 128 values in a row of any buffer
     /// (no row of a buffer is shorter), as a part of their rms or the buffer's, whichever is larger:
     /// first over layer 0's buffers, then over the other layers'.
     fn differences(a: &After, b: &After, n: usize) -> [(f64, Buffer); 2] {
         [true, false].map(|first| a.values.iter().filter(|(b, _)| matches!(b, Buffer::Layer(0, _)) == first).map(|(&buffer, x)| {
-            let y = &b.values[&buffer];
-            // Only the ingested positions of a cache hold values, and the first compressed key is
-            // written once 4 tokens are in.
-            let used = y.iter().rposition(|&v| v != 0.0).map_or(0, |last| (last + 1).next_multiple_of(128).min(y.len()));
-            let empty = n < 4 && matches!(buffer, Buffer::Layer(_, "qsa_compressed_keys"));
-            assert_eq!(used == 0, empty, "{buffer:?} holds values");
-            assert!(x[used..].iter().all(|&v| v == 0.0), "{buffer:?} has values past the prompt's");
-            let whole = rms(&y[..used], &vec![0.0; used]);
-            let worst = x[..used].chunks(128).zip(y.chunks(128)).map(|(p, q)| rms(p, q) / whole.max(rms(q, &vec![0.0; q.len()]))).fold(0f64, |m, d| if d.is_finite() { m.max(d) } else { f64::INFINITY });
-            (worst, buffer)
+            let [x, y] = [x, &b.values[&buffer]].map(|bytes| floats(buffer, bytes));
+            (apart(buffer, &x, &y, n)[0], buffer)
         }).max_by(|p, q| p.0.total_cmp(&q.0)).unwrap())
     }
 
@@ -354,6 +366,17 @@ mod device {
         /// the routed experts' matrices rounded to FP4 as well. Host code rounds them, so this shares none of
         /// the chunk's. What follows an MoE stage that is in `moe` reads that stage's output rows there, not its own.
         Rounded { w4a4: bool, moe: Option<&'a MoeRows> },
+    }
+
+    /// What a decode step launched kernel by kernel rounds, which its own kernels keep in BF16.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Round {
+        /// Nothing: decode as it runs.
+        Nothing,
+        /// The inputs of GDN's and QSA's projections and of the shared expert's matrices, to FP8.
+        Fp8,
+        /// Those, and the inputs of the routed experts' matrices, to FP4.
+        W4a4,
     }
 
     /// `n` values at `ptr`, after the work queued on `stream`.
@@ -419,13 +442,12 @@ mod device {
             packed
         }
 
-        /// Launches one of decode's kernels on the memory that `at` gives its arguments, with the rounding of
-        /// [`Ingest::Rounded`].
+        /// Launches one of decode's kernels on the memory that `at` gives its arguments, after `round`.
         ///
         /// # Safety
         ///
         /// `at` must give live device memory of the size the decode memory's plan has for each buffer.
-        unsafe fn launch(&self, stream: &std::sync::Arc<CudaStream>, at: &dyn Fn(Buffer) -> u64, launch: &Launch<'_>, w4a4: bool) {
+        unsafe fn launch(&self, stream: &std::sync::Arc<CudaStream>, at: &dyn Fn(Buffer) -> u64, launch: &Launch<'_>, round: Round) {
             unsafe {
                 let kernel = launch.kernel;
                 let args: Vec<u64> = launch.args.iter().map(|&arg| at(arg)).collect();
@@ -436,11 +458,11 @@ mod device {
                     builder.launch(LaunchConfig { grid_dim: kernel.grid.into(), block_dim: (kernel.block, 1, 1), shared_mem_bytes: kernel.dyn_smem }).unwrap();
                 };
                 let gemm = self.plan.mx8_gemm.iter().find(|g| kernel.entry == format!("gemv_{}", g.linear) && matches!(launch.stage, Stage::Gdn { .. } | Stage::Qsa { .. }));
-                if let Some(gemm) = gemm {
+                if let Some(gemm) = gemm.filter(|_| round != Round::Nothing) {
                     upload(stream, arg("x"), &mxfp8_round(&read(stream, arg("x"), gemm.k as usize)));
                 }
                 run();
-                if kernel.entry == "moe_mixed_gate_up" {
+                if round != Round::Nothing && kernel.entry == "moe_mixed_gate_up" {
                     // The launch above gave the shared expert's gate from `x` as it is, as the chunk's.
                     let moe = self.plan.moe_layer.as_ref().unwrap();
                     let (hidden, inter, topk, slots) = (moe.hidden as usize, moe.inter as usize, moe.topk as usize, moe.slots as usize);
@@ -450,15 +472,15 @@ mod device {
                     upload(stream, arg("x"), &mxfp8_round(&x));
                     run();
                     let shared = mxfp8_round(&read::<u16>(stream, arg("act"), slots * inter)[topk * inter..]);
-                    if w4a4 {
+                    if round == Round::W4a4 {
                         // The routed experts' from `x` rounded to NVFP4, then rounded at each expert's own scale.
-                        let round = |row: &[u16], scale: f32| nvfp4_round_bf16(&row.iter().map(|&v| bf2f(v)).collect::<Vec<_>>(), scale);
+                        let fp4 = |row: &[u16], scale: f32| nvfp4_round_bf16(&row.iter().map(|&v| bf2f(v)).collect::<Vec<_>>(), scale);
                         // By expert: the input scales of gate, up and down.
                         let scales: Vec<f32> = read(stream, at(Buffer::Weight(launch.stage, "experts.input_scale")), 3 * self.plan.moe_router.as_ref().unwrap().experts as usize);
-                        upload(stream, arg("x"), &round(&x, scales[0]));
+                        upload(stream, arg("x"), &fp4(&x, scales[0]));
                         run();
                         let (routed, ids): (Vec<u16>, Vec<u32>) = (read(stream, arg("act"), slots * inter), read(stream, arg("ids"), topk));
-                        act = ids.iter().zip(routed.chunks_exact(inter)).flat_map(|(&e, row)| round(row, scales[3 * e as usize + 2])).collect();
+                        act = ids.iter().zip(routed.chunks_exact(inter)).flat_map(|(&e, row)| fp4(row, scales[3 * e as usize + 2])).collect();
                     }
                     act.truncate(topk * inter);
                     act.extend(shared);
@@ -469,21 +491,24 @@ mod device {
             }
         }
 
-        /// One decode step with every kernel launched on its own, for [`Ingest::Rounded`]. Adds the MoE stages'
-        /// input rows to `seen`.
-        fn rounded_step(&self, stream: &std::sync::Arc<CudaStream>, device: &DeviceMemory, token: u32, rows: &[u8], (w4a4, moe): (bool, Option<&MoeRows>), seen: &mut MoeRows) {
-            let (at, hidden) = (self.addresses(stream, device), self.spec.hidden as usize);
-            // SAFETY: every address is this run's own live memory.
+        /// One decode step with every kernel launched on its own, on the memory that `at` gives. Adds the MoE stages'
+        /// input rows to `seen`, and gives what follows an MoE stage that is in `moe` that stage's output rows from there.
+        ///
+        /// # Safety
+        ///
+        /// As for [`Setup::launch`].
+        unsafe fn step(&self, stream: &std::sync::Arc<CudaStream>, at: &dyn Fn(Buffer) -> u64, token: u32, rows: &[u8], round: Round, mut seen: Option<&mut MoeRows>, moe: Option<&MoeRows>) {
+            let hidden = self.spec.hidden as usize;
             unsafe {
                 upload(stream, at(Buffer::Header("token")), &[token]);
                 upload(stream, at(Buffer::Scratch("ple_rows")), rows);
                 for launch in &self.bound.launches {
                     let arg = |name: &str| at(launch.args[launch.kernel.args.iter().position(|&a| a == name).unwrap()]);
-                    if launch.kernel.entry == "moe_router" {
+                    if let ("moe_router", Some(seen)) = (launch.kernel.entry.as_str(), &mut seen) {
                         seen.entry(launch.stage).or_default()[0].extend(read::<u16>(stream, arg("x"), hidden));
                     }
-                    self.launch(stream, &at, launch, w4a4);
-                    if let ("moe_mixed_down", Some([_, out])) = (launch.kernel.entry.as_str(), moe.and_then(|moe| moe.get(&launch.stage))) {
+                    self.launch(stream, at, launch, round);
+                    if let ("moe_mixed_down", Some(seen), Some([_, out])) = (launch.kernel.entry.as_str(), &seen, moe.and_then(|moe| moe.get(&launch.stage))) {
                         let end = seen[&launch.stage][0].len();
                         upload(stream, arg("out"), &out[end - hidden..end]);
                     }
@@ -509,7 +534,9 @@ mod device {
             let mut graph = unsafe { DecodeGraph::capture(self.engine, stream.clone(), self.bound, self.memory, device, true) }.unwrap();
             let mut seen = MoeRows::new();
             if let Ingest::Rounded { w4a4, moe } = ingest {
-                (0..prompt.len()).for_each(|i| self.rounded_step(&stream, graph.device(), prompt[i], &gather(&prompt[..=i], i..i + 1), (w4a4, moe), &mut seen));
+                let (at, round) = (self.addresses(&stream, graph.device()), if w4a4 { Round::W4a4 } else { Round::Fp8 });
+                // SAFETY: every address is this run's own live memory.
+                (0..prompt.len()).for_each(|i| unsafe { self.step(&stream, &at, prompt[i], &gather(&prompt[..=i], i..i + 1), round, Some(&mut seen), moe) });
             }
             // The tokens whose PLE rows a chunk at `range` gets.
             let first = |range: &std::ops::Range<usize>| if let Ingest::FirstRows(_) = ingest { 0..range.len() } else { range.clone() };
@@ -553,7 +580,7 @@ mod device {
                 (1..=prompt.len()).for_each(|n| step(&mut graph, &prompt[..n]));
             }
             let exact = [Buffer::Header("position"), Buffer::Scratch("token_history")].map(|b| graph.read(b).unwrap());
-            let values = state_buffers(self.bound).into_iter().map(|b| (b, floats(b, &graph.read(b).unwrap()))).collect();
+            let values = state_buffers(self.bound).into_iter().map(|b| (b, graph.read(b).unwrap())).collect();
             let sampled = |graph: &mut DecodeGraph<'_>, logits: &[f32]| {
                 let chosen = u32::from_le_bytes(graph.read(Buffer::Header("token")).unwrap()[..4].try_into().unwrap());
                 assert!(logits.iter().all(|&v| v <= logits[chosen as usize]), "the sampler chose token {chosen}");
@@ -578,24 +605,31 @@ mod device {
 
     /// [`with_setup`] for chunks and a capacity of `sizes` tokens and a prompt of `length`.
     fn with_sizes<T>(name: &str, storage: Bf16Storage, experts: &[u32], sizes: [u32; 2], length: usize, test: impl FnOnce(&Setup<'_>, &[u32]) -> T) -> T {
-        let [longest, capacity] = sizes;
+        // A failed test leaves nothing broken behind the lock.
+        let _shared = GPU.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (dir, spec, ck) = checkpoint(name, experts);
-        let plan = plan::build_stored(&spec, &GB10, &PlanOpts { prefill_tokens: longest, ctx: capacity, verify_rows: vec![] }, storage).unwrap();
+        let mut rng = Rng(7);
+        // Token 0 ends a sequence for the n-gram hash, and some land on both sides of a chunk edge.
+        let prompt: Vec<u32> = (0..length).map(|i| if i % 50 == 49 || i == 255 { 0 } else { 1 + (rng.next_u64() % 1023) as u32 }).collect();
+        let out = with_checkpoint(&dir, &spec, &ck, storage, sizes, |setup| test(setup, &prompt));
+        std::fs::remove_dir_all(dir).unwrap();
+        out
+    }
+
+    /// What a run of the checkpoint `ck` in `dir` needs, for chunks and a capacity of `sizes` tokens.
+    fn with_checkpoint<T>(dir: &std::path::Path, spec: &ModelSpec, ck: &Checkpoint, storage: Bf16Storage, sizes: [u32; 2], test: impl FnOnce(&Setup<'_>) -> T) -> T {
+        let [longest, capacity] = sizes;
+        let plan = plan::build_stored(spec, &GB10, &PlanOpts { prefill_tokens: longest, ctx: capacity, verify_rows: vec![] }, storage).unwrap();
         let generated = codegen::generate(&plan);
         let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
         let bound = program.bind(&generated).unwrap();
-        let memory = DecodeMemory::prepare(&program, &bound, &ck, PleMode::Disk, capacity, 1, None).unwrap();
-        let chunk = ChunkPlan::new(&program, &bound, capacity).unwrap();
+        let memory = DecodeMemory::prepare(&program, &bound, ck, PleMode::Disk, capacity, 1, Some(ChunkPlan::new(&program, &bound, capacity).unwrap())).unwrap();
+        let chunk = memory.chunk().unwrap();
         let engine = Engine::load(&generated, "/usr/local/cuda/include").unwrap();
         // SAFETY: everything runs on the engine's one new stream.
         unsafe { engine.ctx().disable_event_tracking() };
         let engine = engine.on_new_stream().unwrap();
-        let mut rng = Rng(7);
-        // Token 0 ends a sequence for the n-gram hash, and some land on both sides of a chunk edge.
-        let prompt: Vec<u32> = (0..length).map(|i| if i % 50 == 49 || i == 255 { 0 } else { 1 + (rng.next_u64() % 1023) as u32 }).collect();
-        let out = test(&Setup { dir: &dir, spec: &spec, ck: &ck, plan: &plan, engine: &engine, generated: &generated, program: &program, bound: &bound, memory: &memory, chunk: &chunk }, &prompt);
-        std::fs::remove_dir_all(dir).unwrap();
-        out
+        test(&Setup { dir, spec, ck, plan: &plan, engine: &engine, generated: &generated, program: &program, bound: &bound, memory: &memory, chunk })
     }
 
     const LOGITS: Buffer = Buffer::Output(Stage::Head, "logits");
@@ -664,6 +698,200 @@ mod device {
     /// measured, and 0.10 to 0.21 without that rounding. The checks also need the latter to be over twice this.
     const MAX_W4A4: f64 = 0.04;
 
+    /// The stages of decode that are `kind`, in the order they run in.
+    fn layers_of(setup: &Setup<'_>, kind: impl Fn(Stage) -> bool) -> Vec<Stage> {
+        let mut stages: Vec<Stage> = setup.bound.launches.iter().map(|l| l.stage).filter(|&s| kind(s)).collect();
+        stages.dedup();
+        stages
+    }
+
+    /// Runs `prompt` in chunks of `lengths` on cleared memory and gives, for each chunk and MoE layer, how far
+    /// the chunk's output is from what decode's MoE kernels make of the rows that the layer read, if they round
+    /// the routed experts' inputs to FP4, and how far the latter is from decode's that keep
+    /// them in BF16: both as parts of the output's rms, over every `every`th row.
+    fn moe_layers(setup: &Setup<'_>, device: &DeviceMemory, runner: &mut ChunkRunner<'_>, prompt: &[u32], lengths: &[usize], every: usize) -> Vec<(Stage, std::ops::Range<usize>, [f64; 2])> {
+        let stream = setup.engine.stream().clone();
+        let hidden = setup.spec.hidden as usize;
+        let mut stages = vec![];
+        // SAFETY: nothing else uses the memory, and each read waits for the stage.
+        unsafe {
+            runner.clear().unwrap();
+            for range in ranges(lengths) {
+                let (rows, seen) = (setup.gather(prompt, range.clone()), stages.len());
+                runner.run_watched(&prompt[range.clone()], range.start as u32, &rows, range.end == prompt.len(), |stage, buffers| {
+                    if let Stage::Moe { .. } = stage {
+                        let (x, out) = buffers.moe(stage)?;
+                        let sampled = [x, out].map(|span| read::<u16>(&stream, span.ptr, range.len() * hidden).chunks_exact(hidden).step_by(every).flatten().copied().collect::<Vec<_>>());
+                        stages.push((stage, range.clone(), sampled));
+                    }
+                    Ok(())
+                }).unwrap();
+                assert!(stages[seen..].iter().map(|s| s.0).eq(layers_of(setup, |s| matches!(s, Stage::Moe { .. }))), "tokens {range:?}: an MoE layer did not run");
+            }
+        }
+        stream.synchronize().unwrap();
+        let at = setup.addresses(&stream, device);
+        stages.into_iter().map(|(stage, range, [x, chunk])| {
+            let launches: Vec<_> = setup.bound.launches.iter().filter(|l| l.stage == stage).collect();
+            let arg = |entry: &str, name: &str| {
+                let launch = launches.iter().find(|l| l.kernel.entry == entry).unwrap();
+                at(launch.args[launch.kernel.args.iter().position(|&a| a == name).unwrap()])
+            };
+            let decode = |round: Round| x.chunks_exact(hidden).flat_map(|row| {
+                // SAFETY: the prompt is in, so the decode memory's scratch is free.
+                unsafe {
+                    upload(&stream, arg("moe_router", "x"), row);
+                    launches.iter().for_each(|launch| setup.launch(&stream, &at, launch, round));
+                    read::<u16>(&stream, arg("moe_mixed_down", "out"), hidden)
+                }
+            }).map(bf2f).collect::<Vec<f32>>();
+            let (w4a4, w4a16) = (decode(Round::W4a4), decode(Round::Fp8));
+            let chunk: Vec<f32> = chunk.into_iter().map(bf2f).collect();
+            let whole = rms(&w4a4, &vec![0.0; w4a4.len()]);
+            (stage, range, [&chunk, &w4a16].map(|v| rms(v, &w4a4) / whole))
+        }).collect()
+    }
+
+    /// Largest difference of a GDN or QSA layer's output, as a part of its rms, and of any 128 values in a row of its
+    /// state, from what decode's kernels make of the same rows if they round their projections' inputs to FP8: 0.0063
+    /// and 0.0005 were measured. With BF16 inputs decode's differ by at least 0.064 and 0.032.
+    const MAX_ATTENTION: [f64; 2] = [0.02, 0.005];
+
+    /// How far a chunk's GDN or QSA stage is from decode's kernels on the rows that the stage read.
+    struct Replayed {
+        stage: Stage,
+        /// The chunk's tokens.
+        range: std::ops::Range<usize>,
+        /// Whether the inputs of decode's projections were rounded to FP8.
+        round: Round,
+        /// The output's distance as a part of its rms.
+        out: f64,
+        /// The state buffers' distances, as [`apart`] gives them.
+        state: Vec<(Buffer, [f64; 2])>,
+        /// The state buffers where the chunk changed a value that decode [`left`] as it was.
+        damaged: Vec<Buffer>,
+    }
+
+    /// Whether `got` still has the values of `before` wherever `want`, which decode's kernels made of them, has 128 in a row.
+    /// Rounding cannot excuse a difference there, so this shows a single wrong value in the cache of earlier tokens.
+    fn left(before: &[f32], got: &[f32], want: &[f32]) -> bool {
+        before.chunks(128).zip(got.chunks(128)).zip(want.chunks(128)).all(|((before, got), want)| want != before || got == before)
+    }
+
+    /// Runs `prompt` in chunks of `lengths` on cleared memory, and then, for each chunk after the first `skip`, decode's
+    /// kernels of each GDN and QSA layer from the state that the chunk before it left, on every row that the layer read, in
+    /// order, with their projections' inputs rounded to FP8 and as they are.
+    fn attention_layers(setup: &Setup<'_>, device: &DeviceMemory, runner: &mut ChunkRunner<'_>, prompt: &[u32], lengths: &[usize], skip: usize) -> Vec<Replayed> {
+        let stream = setup.engine.stream().clone();
+        let hidden = setup.spec.hidden as usize;
+        let at = setup.addresses(&stream, device);
+        // SAFETY: the buffers are live and this long, and `read` waits for the queued work.
+        let bytes = |b: Buffer| {
+            let range = setup.memory.arena().range(b).unwrap();
+            unsafe { read::<u8>(&stream, at(b), (range.end - range.start) as usize) }
+        };
+        let state = || state_buffers(setup.bound).into_iter().map(|b| (b, bytes(b))).collect::<BTreeMap<_, _>>();
+        let mut chunks = vec![];
+        // SAFETY: nothing else uses the memory, and each read waits for the stage.
+        unsafe { runner.clear() }.unwrap();
+        let mut before = state();
+        for (i, range) in ranges(lengths).into_iter().enumerate() {
+            let mut stages = vec![];
+            // SAFETY: as above, and the memory holds the state of the positions before the chunk.
+            unsafe {
+                runner.run_watched(&prompt[range.clone()], range.start as u32, &setup.gather(prompt, range.clone()), range.end == prompt.len(), |stage, buffers| {
+                    let around = match stage {
+                        Stage::Gdn { .. } if i >= skip => buffers.gdn(stage)?.0,
+                        Stage::Qsa { .. } if i >= skip => buffers.qsa(stage)?.0,
+                        _ => return Ok(()),
+                    };
+                    stages.push((stage, [around[0].input, around[1].out].map(|span| read::<u16>(&stream, span.ptr, range.len() * hidden))));
+                    Ok(())
+                }).unwrap();
+            }
+            // Once the whole chunk is done, so that a later stage's damage shows too.
+            let after = state();
+            if i >= skip {
+                assert!(stages.iter().map(|s| s.0).eq(layers_of(setup, |s| matches!(s, Stage::Gdn { .. } | Stage::Qsa { .. }))), "tokens {range:?}: a GDN or QSA layer did not run");
+                chunks.push((range, before, stages, after.clone()));
+            }
+            before = after;
+        }
+        chunks.into_iter().flat_map(|(range, before, stages, after)| stages.into_iter().flat_map(|(stage, [x, out])| {
+            let launches: Vec<_> = setup.bound.launches.iter().filter(|l| l.stage == stage).collect();
+            let arg = |entry: &str, name: &str| {
+                let launch = launches.iter().find(|l| l.kernel.entry == entry).unwrap();
+                at(launch.args[launch.kernel.args.iter().position(|&a| a == name).unwrap()])
+            };
+            let [first, last] = if let Stage::Gdn { .. } = stage { ["gemv_gdn_in_proj", "gemv_gdn_out_proj"] } else { ["gemv_qsa_in_proj", "gemv_qsa_o_proj"] };
+            let out: Vec<f32> = out.into_iter().map(bf2f).collect();
+            // The layer's PLE stage has a buffer too.
+            let used: Vec<Buffer> = before.keys().copied().filter(|b| launches.iter().any(|l| l.args.contains(b))).collect();
+            [Round::Fp8, Round::Nothing].map(|round| {
+                // SAFETY: the chunks are done, so the state and the decode memory's scratch are free.
+                let decode: Vec<f32> = unsafe {
+                    used.iter().for_each(|&b| upload(&stream, at(b), &before[&b]));
+                    x.chunks_exact(hidden).zip(range.clone()).flat_map(|(row, position)| {
+                        upload(&stream, at(Buffer::Header("position")), &[position as u32]);
+                        upload(&stream, arg(first, "x"), row);
+                        launches.iter().for_each(|launch| setup.launch(&stream, &at, launch, round));
+                        read::<u16>(&stream, arg(last, "y"), hidden)
+                    }).map(bf2f).collect()
+                };
+                let (mut state, mut damaged) = (vec![], vec![]);
+                for &b in &used {
+                    let [before, got, want] = [&before[&b], &after[&b], &bytes(b)].map(|bytes| floats(b, bytes));
+                    state.push((b, apart(b, &got, &want, range.end)));
+                    if !left(&before, &got, &want) {
+                        damaged.push(b);
+                    }
+                    if range.start > 0 && matches!(b, Buffer::Layer(_, "qsa_k")) {
+                        let mut wrong = before.clone();
+                        wrong[0] = if wrong[0] == 1.0 { 2.0 } else { 1.0 };
+                        assert!(!left(&before, &wrong, &want), "one wrong value of the first token's in {b:?} would pass");
+                    }
+                }
+                Replayed { stage, range: range.clone(), round, out: rms(&out, &decode) / rms(&decode, &vec![0.0; decode.len()]), state, damaged }
+            })
+        }).collect::<Vec<_>>()).collect()
+    }
+
+    /// Given the same rows, each GDN and QSA layer of a chunk writes what decode's kernels do if the inputs of their
+    /// projections are rounded to FP8. A difference that whole prompts show in a later layer is then its input's. A second
+    /// chunk goes on from the first one's state and leaves the values of the tokens before it alone.
+    #[test]
+    fn a_chunk_runs_each_layer_s_own_attention_as_fp8() {
+        with_setup("chunk_attention", Bf16Storage::Checkpoint, &[], |setup, prompt| {
+            let device = setup.memory.allocate(setup.engine.stream(), setup.ck, &setup.memory.admit().unwrap()).unwrap();
+            let mut runner = ChunkRunner::new(setup.engine, setup.generated, setup.program, setup.bound, setup.memory, &device, setup.chunk).unwrap();
+            let mut layers = vec![];
+            for lengths in [[CHUNK as usize, 1], [CHUNK as usize, 44]] {
+                layers.extend(attention_layers(setup, &device, &mut runner, &prompt[..lengths.iter().sum()], &lengths, 0));
+            }
+            assert_eq!(layers.len(), 32);
+            for layer in &layers {
+                println!("{layer}");
+                let worst = layer.state.iter().map(|(_, [worst, _])| *worst).fold(0.0, f64::max);
+                if layer.round == Round::Fp8 {
+                    assert!(layer.out < MAX_ATTENTION[0] && worst < MAX_ATTENTION[1] && layer.damaged.is_empty(), "{layer}");
+                } else {
+                    assert!(layer.out > 2.0 * MAX_ATTENTION[0] && worst > 2.0 * MAX_ATTENTION[1], "this could not tell FP8 inputs from BF16 ones: {layer}");
+                }
+            }
+        });
+    }
+
+    impl std::fmt::Display for Replayed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{:?}, tokens {:?}: from decode with {:?} rounded on the same rows, the output differs by {:.4} of its rms", self.stage, self.range, self.round, self.out)?;
+            self.state.iter().try_for_each(|(b, [worst, whole])| match b {
+                Buffer::Layer(_, name) => write!(f, "; {name} {whole:.4} (worst 128 values {worst:.4})"),
+                _ => Ok(()),
+            })?;
+            if self.damaged.is_empty() { Ok(()) } else { write!(f, "; CHANGED EARLIER VALUES of {:?}", self.damaged) }
+        }
+    }
+
     /// Decode's MoE kernels, on the very rows that a chunk's MoE stages read, give what the chunk wrote if
     /// they round the routed experts' inputs to FP4 as the checkpoint was quantized, and not if they keep
     /// them in BF16. Compared layer by layer, a difference does not grow through the layers after it, and
@@ -672,47 +900,11 @@ mod device {
     fn a_chunk_runs_each_layer_s_own_experts() {
         // With the routed experts silent, the output is the shared expert's alone.
         for experts in [&[0, 1, 2, 3][..], &[]] { with_setup(&format!("chunk_experts_{}", experts.len()), Bf16Storage::Checkpoint, experts, |setup, prompt| {
-            let stream = setup.engine.stream().clone();
-            let device = setup.memory.allocate(&stream, setup.ck, &setup.memory.admit().unwrap()).unwrap();
-            let hidden = setup.spec.hidden as usize;
-            let chunks = ranges(&[CHUNK as usize, 44]);
-            let mut stages = vec![];
+            let device = setup.memory.allocate(setup.engine.stream(), setup.ck, &setup.memory.admit().unwrap()).unwrap();
             let mut runner = ChunkRunner::new(setup.engine, setup.generated, setup.program, setup.bound, setup.memory, &device, setup.chunk).unwrap();
-            for range in &chunks {
-                let rows = setup.gather(prompt, range.clone());
-                // SAFETY: the memory is this test's own and holds the state of the positions before `range`,
-                // and each read waits for the stage.
-                unsafe {
-                    runner.run_watched(&prompt[range.clone()], range.start as u32, &rows, range.end == 300, |stage, buffers| {
-                        if let Stage::Moe { .. } = stage {
-                            let (x, out) = buffers.moe(stage)?;
-                            stages.push((stage, range, [x, out].map(|span| read::<u16>(&stream, span.ptr, range.len() * hidden))));
-                        }
-                        Ok(())
-                    }).unwrap();
-                }
-            }
-            stream.synchronize().unwrap();
-            assert_eq!(stages.len(), 8);
-            let at = setup.addresses(&stream, &device);
-            for (stage, range, [x, chunk]) in stages {
-                let launches: Vec<_> = setup.bound.launches.iter().filter(|l| l.stage == stage).collect();
-                let arg = |entry: &str, name: &str| {
-                    let launch = launches.iter().find(|l| l.kernel.entry == entry).unwrap();
-                    at(launch.args[launch.kernel.args.iter().position(|&a| a == name).unwrap()])
-                };
-                let decode = |w4a4: bool| x.chunks_exact(hidden).flat_map(|row| {
-                    // SAFETY: the prompt is in, so the decode memory's scratch is free.
-                    unsafe {
-                        upload(&stream, arg("moe_router", "x"), row);
-                        launches.iter().for_each(|launch| setup.launch(&stream, &at, launch, w4a4));
-                        read::<u16>(&stream, arg("moe_mixed_down", "out"), hidden)
-                    }
-                }).map(bf2f).collect::<Vec<f32>>();
-                let (w4a4, w4a16) = (decode(true), decode(false));
-                let chunk: Vec<f32> = chunk.into_iter().map(bf2f).collect();
-                let whole = rms(&w4a4, &vec![0.0; w4a4.len()]);
-                let [near, far] = [&chunk, &w4a16].map(|v| rms(v, &w4a4) / whole);
+            let layers = moe_layers(setup, &device, &mut runner, prompt, &[CHUNK as usize, 44], 1);
+            assert_eq!(layers.len(), 8);
+            for (stage, range, [near, far]) in layers {
                 println!("{stage:?}, tokens {range:?}: from W4A4 experts a chunk's output differs by {near:.4} of its rms, W4A16 experts' by {far:.4}");
                 assert!(near < MAX_W4A4, "{stage:?}, tokens {range:?}: the chunk's output differs from W4A4 experts' by {near:.4}");
                 assert!(experts.is_empty() || far > 2.0 * MAX_W4A4, "{stage:?}, tokens {range:?}: W4A16 experts differ by only {far:.4}, so this could not tell them from W4A4");
@@ -756,6 +948,278 @@ mod device {
                 println!("experts in every layer, chunks of {lengths:?}: from W4A4 a chunk's logits differ by {near:.4} of what the experts add");
                 assert!(near < 0.3, "experts in every layer, chunks of {lengths:?}: the logits differ by {near:.4}");
             }
+        });
+    }
+
+    /// How two runs' logits at one position compare.
+    struct Agreement {
+        /// How far `got` is from `want`, as a part of `want`'s rms.
+        apart: f64,
+        /// The KL divergence from `want` to `got`.
+        kl: f64,
+        /// The tokens that `got` and `want` pick.
+        picks: [u32; 2],
+        /// The probability that `want` gives its own pick.
+        p: f64,
+        /// How much less likely `want` finds `got`'s pick than its own, as the log of the ratio.
+        gap: f64,
+    }
+
+    impl Agreement {
+        /// Whether both runs can be right, given the most that `apart` and `gap` may be. Different tokens can: at a near
+        /// tie, rounding decides. The distance alone would miss two swapped scores among a whole vocabulary's.
+        fn within(&self, [apart, gap]: [f64; 2]) -> bool {
+            self.apart < apart && self.gap < gap
+        }
+    }
+
+    impl std::fmt::Display for Agreement {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let Self { apart, kl, picks: [got, want], p, gap } = self;
+            write!(f, "logits differ by {apart:.4} of their rms, KL {kl:.5}, picks {got} for {want} ({}, p {p:.3}, gap {gap:.3})", if got == want { "same" } else { "DIFFERENT" })
+        }
+    }
+
+    /// The most that a whole prompt's logits may be from a reference with the same rounding, as [`Agreement::within`] takes
+    /// it, with the routed experts on and zeroed. Measured on the checkpoint at 1 to 16,385 tokens: 0.241 and 0.102, always
+    /// the same token. On a small random model at the same lengths but 4,096: 0.393 and 0.089, and once each another token, at
+    /// a gap of 0.469 and 0.094.
+    const MAX_PROMPT: [[f64; 2]; 2] = [[0.5, 2.0], [0.25, 0.5]];
+
+    /// Two errors that the limits must catch, one each: the pick's score swapped with the median token's, which hardly
+    /// moves the distance, and all scores too small, which keeps the pick.
+    fn corrupted(logits: &[f32]) -> [Vec<f32>; 2] {
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|&a, &b| logits[a].total_cmp(&logits[b]));
+        let mut swapped = logits.to_vec();
+        swapped.swap(greedy(logits) as usize, order[order.len() / 2]);
+        [swapped, logits.iter().map(|v| 0.25 * v).collect()]
+    }
+
+    fn agreement(got: &[f32], want: &[f32]) -> Agreement {
+        let log_softmax = |logits: &[f32]| {
+            let top = f64::from(logits.iter().copied().fold(f32::MIN, f32::max));
+            let total = logits.iter().map(|&v| (f64::from(v) - top).exp()).sum::<f64>().ln();
+            logits.iter().map(|&v| f64::from(v) - top - total).collect::<Vec<_>>()
+        };
+        let (p, q) = (log_softmax(want), log_softmax(got));
+        let kl: f64 = p.iter().zip(&q).map(|(p, q)| p.exp() * (p - q)).sum();
+        let picks = [got, want].map(greedy);
+        let [other, pick] = picks.map(|token| p[token as usize]);
+        Agreement { apart: rms(got, want) / rms(want, &vec![0.0; want.len()]), kl, picks, p: pick.exp(), gap: pick - other }
+    }
+
+    /// Runs `test` on the real checkpoint with the ids of a prompt and the lengths of it to compare, or prints that it is
+    /// skipped. It takes all of a GB10's memory, so it runs alone, and only if `SPARKFORGE_FLASH_NEXT_CHECKPOINT` names the
+    /// checkpoint's directory and `SPARKFORGE_FLASH_NEXT_PROMPT` a file with a JSON array of token ids. It fails if only one of
+    /// them is set. `SPARKFORGE_FLASH_NEXT_LENGTHS` lists other lengths than `lengths`.
+    fn with_real_checkpoint(lengths: &str, test: impl FnOnce(&Setup<'_>, &[u32], &[usize], &dyn Fn(String))) {
+        let [dir, ids] = ["CHECKPOINT", "PROMPT"].map(|name| std::env::var_os(format!("SPARKFORGE_FLASH_NEXT_{name}")));
+        let (dir, ids) = match (dir, ids) {
+            (Some(dir), Some(ids)) => (dir, ids),
+            (None, None) => return println!("skipped: SPARKFORGE_FLASH_NEXT_CHECKPOINT and SPARKFORGE_FLASH_NEXT_PROMPT are not set"),
+            (Some(_), None) => panic!("SPARKFORGE_FLASH_NEXT_CHECKPOINT is set, but SPARKFORGE_FLASH_NEXT_PROMPT is not"),
+            (None, Some(_)) => panic!("SPARKFORGE_FLASH_NEXT_PROMPT is set, but SPARKFORGE_FLASH_NEXT_CHECKPOINT is not"),
+        };
+        let _alone = GPU.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let path = std::path::Path::new(&dir);
+        let dir = resolve_checkpoint_dir(path).unwrap();
+        let ids: Vec<u32> = serde_json::from_slice(&std::fs::read(ids).unwrap()).unwrap();
+        let points: Vec<usize> = std::env::var("SPARKFORGE_FLASH_NEXT_LENGTHS").as_deref().unwrap_or(lengths).split(',').map(|n| n.parse().unwrap()).collect();
+        let longest = *points.last().unwrap();
+        assert!(points.is_sorted() && ids.len() >= longest, "{} ids for {points:?}", ids.len());
+        let (spec, ck) = (spec_from_checkpoint(&dir, None, None).unwrap(), Checkpoint::open_dir(&dir).unwrap());
+        let start = std::time::Instant::now();
+        let say = |text: String| println!("[{:6.0} s] {text}", start.elapsed().as_secs_f64());
+        with_checkpoint(path, &spec, &ck, Bf16Storage::Auto, [sparkforge::engine::prefill::CHUNK_TOKENS, longest as u32 + 63], |setup| test(setup, &ids[..longest], &points, &say));
+    }
+
+    /// The lengths of the chunks that `generate` cuts `n` tokens into.
+    fn planned(setup: &Setup<'_>, n: usize) -> Vec<usize> {
+        sparkforge::engine::prefill::chunks(n, setup.chunk.tokens() as usize).unwrap().iter().map(|r| r.len()).collect()
+    }
+
+    /// Says how far each layer of `prompt`'s chunks is from decode's kernels on the rows that it read, and gives those that
+    /// are more than half as far from decode with the chunk's rounding as decode as it runs is. It compares the GDN and QSA
+    /// layers of the chunks after the first `skip`, and the MoE layers of every chunk on up to 256 of its rows.
+    fn wrong_layers(setup: &Setup<'_>, device: &DeviceMemory, runner: &mut ChunkRunner<'_>, prompt: &[u32], skip: usize, say: &dyn Fn(String)) -> Vec<String> {
+        let (n, lengths) = (prompt.len(), planned(setup, prompt.len()));
+        let mut wrong = vec![];
+        for [rounded, plain] in attention_layers(setup, device, runner, prompt, &lengths, skip).as_chunks().0 {
+            for layer in [rounded, plain] {
+                say(format!("{n} tokens, {layer}"));
+            }
+            // The output and each state buffer.
+            let state = rounded.state.iter().zip(&plain.state).all(|((_, [worst, near]), (_, [_, far]))| 2.0 * near <= *far && *worst < MAX_CHECKPOINT_STATE);
+            if !(2.0 * rounded.out < plain.out && state && rounded.damaged.is_empty()) {
+                wrong.push(format!("{n} tokens, {:?}, tokens {:?}", rounded.stage, rounded.range));
+            }
+        }
+        let every = lengths[0].div_ceil(256);
+        for (stage, range, [near, far]) in moe_layers(setup, device, runner, prompt, &lengths, every) {
+            say(format!("{n} tokens, {stage:?}, tokens {range:?}: from W4A4 experts a chunk's output differs by {near:.4} of its rms, W4A16 experts' by {far:.4}"));
+            // `far` is between the two references, not from the chunk.
+            if !(2.0 * near < far) {
+                wrong.push(format!("{n} tokens, {stage:?}, tokens {range:?}"));
+            }
+        }
+        wrong
+    }
+
+    /// The most that 128 values in a row of a layer's state may differ from decode's with the same rounding, as [`apart`]
+    /// gives it: 0.015 was measured on the checkpoint. Another token's values differ by about 1.
+    const MAX_CHECKPOINT_STATE: f64 = 0.05;
+
+    /// Each layer of the real checkpoint against decode's kernels on the rows that a chunk's layer read, a few minutes with
+    /// the default lengths. Whole prompts cannot show a wrong layer there: rounding grows through 48 layers, and cutting a
+    /// prompt in two moves its logits by up to 0.3 of their rms. Of a prompt of several chunks it replays GDN and QSA in the
+    /// last one only, from the state that the others left, because each replayed token takes a tenth of a second.
+    #[test]
+    fn the_checkpoint_s_layers_match_decode_s_on_the_same_rows() {
+        with_real_checkpoint("100,1024,16385", |setup, prompt, points, say| {
+            let device = setup.memory.allocate(setup.engine.stream(), setup.ck, &setup.memory.admit().unwrap()).unwrap();
+            let mut runner = ChunkRunner::new(setup.engine, setup.generated, setup.program, setup.bound, setup.memory, &device, setup.chunk).unwrap();
+            say("weights loaded".into());
+            // Printed whole before any of it can fail.
+            let wrong: Vec<String> = points.iter().flat_map(|&n| wrong_layers(setup, &device, &mut runner, &prompt[..n], planned(setup, n).len() - 1, say)).collect();
+            assert!(wrong.is_empty(), "layers not within half of what rounding decode's inputs changes, or with a wrong state: {wrong:#?}");
+        });
+    }
+
+    /// The real checkpoint's prompts, whole, against decode's kernels token by token: about 90 minutes. The logits must be
+    /// within [`MAX_PROMPT`] of the reference that rounds as a chunk does, at the prompt's last token and while decode's
+    /// kernels go on from the state that each left. The layers must match as in the test above.
+    #[test]
+    fn the_checkpoint_s_prompts_match_token_by_token_references() {
+        with_real_checkpoint("1,100,1024,4096,16384,16385", |setup, prompt, points, say| {
+            let longest = prompt.len();
+            let ck = setup.ck;
+            let table = &setup.memory.weights().ple_table;
+            let hash = PleHash::new(setup.spec, ck, table).unwrap();
+            // Each token's rows, packed on their own as a decode step reads them.
+            let rows: Vec<Vec<u8>> = (0..longest).map(|i| {
+                let (mut rows, mut packed) = (vec![], vec![0; table.gather_size(1).unwrap().1 as usize]);
+                hash.chunk_rows(prompt, i..i + 1, &mut rows).unwrap();
+                table.gather(ck, &rows, &mut packed).unwrap();
+                packed
+            }).collect();
+            say(format!("PLE rows of {longest} tokens read"));
+            let stream = setup.engine.stream().clone();
+            let device = setup.memory.allocate(&stream, ck, &setup.memory.admit().unwrap()).unwrap();
+            let mut runner = ChunkRunner::new(setup.engine, setup.generated, setup.program, setup.bound, setup.memory, &device, setup.chunk).unwrap();
+            say("weights loaded".into());
+            let at = setup.addresses(&stream, &device);
+            // SAFETY: the buffers are live and this long, and `read` waits for the queued work.
+            let bytes = |buffer: Buffer| {
+                let range = setup.memory.arena().range(buffer).unwrap();
+                unsafe { read::<u8>(&stream, at(buffer), (range.end - range.start) as usize) }
+            };
+            let after = |state: bool| After {
+                exact: [Buffer::Header("position"), Buffer::Scratch("token_history")].map(&bytes),
+                values: if state { state_buffers(setup.bound).into_iter().map(|b| (b, bytes(b))).collect() } else { BTreeMap::new() },
+                logits: vec![floats(LOGITS, &bytes(LOGITS))],
+                moe: MoeRows::new(),
+            };
+
+            // The logits after each of the tokens that decode's kernels ingest from the state of the first `n`: the prompt's own
+            // first ones, because an unlikely text's logits may differ by more.
+            let go_on = |n: usize, round: Round| {
+                let history: Vec<u32> = prompt[..n].iter().chain(prompt.iter().cycle().take(NEXT.len())).copied().collect();
+                (n..history.len()).map(|i| {
+                    // SAFETY: every address is this run's own live memory, and capacity is left.
+                    unsafe { setup.step(&stream, &at, history[i], &setup.gather(&history, i..i + 1), round, None, None) };
+                    floats(LOGITS, &bytes(LOGITS))
+                }).collect::<Vec<_>>()
+            };
+
+            // Layer by layer first, GDN and QSA only if a short chunk follows a whole one. All of it is printed before a
+            // difference can fail it.
+            let mut wrong = wrong_layers(setup, &device, &mut runner, prompt, 1, say);
+            for experts in [true, false] {
+                if !experts {
+                    // Codes of 0 are values of 0, for the chunk's kernels and decode's alike.
+                    for launch in setup.bound.launches.iter().filter(|l| l.kernel.entry == "moe_mixed_down") {
+                        let weight = Buffer::Weight(launch.stage, "experts.down.weight");
+                        let name = weight.checkpoint_name().unwrap();
+                        let size = setup.memory.weights().buffers.iter().find(|b| b.name == name.as_str()).unwrap().bytes;
+                        // SAFETY: the buffer is live and this long, and nothing runs.
+                        unsafe { result::memset_d8_async(at(weight), 0, size as usize, stream.cu_stream()) }.unwrap();
+                    }
+                    stream.synchronize().unwrap();
+                }
+                let name = if experts { "experts on" } else { "experts zeroed" };
+                // How far two ways of cutting a prompt are apart is the least that any comparison can ask for.
+                let mut chunked = |lengths: &[usize]| {
+                    let prompt = &prompt[..lengths.iter().sum()];
+                    // SAFETY: nothing else uses the memory, which holds the state of the positions before each chunk.
+                    unsafe {
+                        runner.clear().unwrap();
+                        for range in ranges(lengths) {
+                            runner.run(&prompt[range.clone()], range.start as u32, &setup.gather(prompt, range.clone()), range.end == prompt.len()).unwrap();
+                        }
+                    }
+                    after(!experts)
+                };
+                let rounded = if experts { Round::W4a4 } else { Round::Fp8 };
+                let whole: Vec<After> = points.iter().map(|&n| {
+                    let mut after = chunked(&planned(setup, n));
+                    after.logits.extend(go_on(n, rounded));
+                    after
+                }).collect();
+                for (&n, got) in points.iter().zip(&whole).filter(|(&n, _)| n >= 100 && n <= setup.chunk.tokens() as usize) {
+                    // The experts' rows are added in BF16 in the order they finish in, so only zeroed ones must repeat exactly.
+                    let again = chunked(&[n]);
+                    let same = again.logits[0] == got.logits[0] && again.exact == got.exact && again.values == got.values;
+                    say(format!("{name}, {n} tokens: run again, {}, {}", if same { "the same bits" } else { "other bits" }, agreement(&again.logits[0], &got.logits[0])));
+                    assert!(experts || same, "{name}, {n} tokens: a second run gave another state or other logits");
+                    let split = chunked(&[n / 2, n - n / 2]);
+                    say(format!("{name}, {n} tokens: cut in two, {}", agreement(&split.logits[0], &got.logits[0])));
+                }
+                for round in [rounded, Round::Nothing] {
+                    // SAFETY: nothing else uses the memory.
+                    unsafe { runner.clear() }.unwrap();
+                    // With experts on, decode as it runs only shows how large a difference is, so part of the prompt does.
+                    let steps = if experts && round == Round::Nothing { points.iter().copied().filter(|&n| n <= 4096).max().unwrap_or(longest) } else { longest };
+                    for i in 0..steps {
+                        // SAFETY: every address is this run's own live memory.
+                        unsafe { setup.step(&stream, &at, prompt[i], &rows[i], round, None, None) };
+                        let Some(point) = points.iter().position(|&n| n == i + 1) else { continue };
+                        // The whole state only where it is compared, or put back after going on from it.
+                        let (n, got, mut want) = (i + 1, &whole[point], after(!experts || round != Round::Nothing));
+                        let logits = agreement(&got.logits[0], &want.logits[0]);
+                        say(format!("{name}, {n} tokens: from decode with {round:?} rounded, {logits}"));
+                        if round != Round::Nothing {
+                            let limits = MAX_PROMPT[usize::from(!experts)];
+                            if !logits.within(limits) {
+                                wrong.push(format!("{name}, {n} tokens: {logits}"));
+                            }
+                            want.logits.extend(go_on(n, round));
+                            // SAFETY: the buffers are live and this long.
+                            let put_back = |buffer: Buffer, bytes: &[u8]| unsafe { upload(&stream, at(buffer), bytes) };
+                            [Buffer::Header("position"), Buffer::Scratch("token_history")].into_iter().zip(&want.exact).for_each(|(b, bytes)| put_back(b, bytes));
+                            want.values.iter().for_each(|(&b, bytes)| put_back(b, bytes));
+                            for (next, (got, want)) in got.logits.iter().zip(&want.logits).enumerate().skip(1) {
+                                let logits = agreement(got, want);
+                                say(format!("{name}, {n} tokens and {next} more: from decode with {round:?} rounded, {logits}"));
+                                if !logits.within(limits) {
+                                    wrong.push(format!("{name}, {n} tokens and {next} more: {logits}"));
+                                }
+                            }
+                            for (error, logits) in ["swapped", "too small"].into_iter().zip(corrupted(&got.logits[0])) {
+                                let logits = agreement(&logits, &want.logits[0]);
+                                assert!(!logits.within(limits), "{name}, {n} tokens: scores {error} would pass: {logits}");
+                            }
+                        }
+                        assert_eq!(u32::from_le_bytes(got.exact[0][..4].try_into().unwrap()) as usize, n, "committed length");
+                        assert!(got.exact == want.exact, "{name}, {n} tokens: position or token history");
+                        if !experts {
+                            let [first, later] = differences(got, &want, n);
+                            say(format!("{name}, {n} tokens: from decode with {round:?} rounded, the state differs by {first:.4?} and {later:.4?}"));
+                        }
+                    }
+                }
+            }
+            assert!(wrong.is_empty(), "too far from the rounded references: {wrong:#?}");
         });
     }
 

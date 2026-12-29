@@ -194,7 +194,7 @@ pub struct Fp4Gemv {
 }
 
 /// Prefill GEMM tile choice for mma.sync on SM121.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GemmTile {
     pub linear: String,
     pub m: u32,
@@ -782,7 +782,7 @@ pub const MOE_ROUTE_BLOCK: u32 = 32;
 /// device, and the shared expert on its MXFP8 weights. The router's tile comes from the BF16 prefill
 /// GEMM's tile search at M = T and lives only here, never in `Plan::gemm` (design.md D7); the shared
 /// expert runs the plan's own MXFP8 GEMMs.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MoeLayerPrefillPlan {
     /// Most tokens one layer call takes: the grouped plan's T.
     pub tokens: u32,
@@ -826,10 +826,8 @@ pub struct MoeLayerScratch {
     pub slot_row: u64,
     pub tiles: u64,
     pub tile_count: u64,
-    /// BF16 `[T][2 x shared width]`, `[T][shared width]` and `[T][H]`.
-    pub shared_gate_up: u64,
-    pub shared_act: u64,
-    pub shared_out: u64,
+    /// F32 `[T]`: each token's shared-expert gate.
+    pub shared_gates: u64,
     /// The quantized x and the quantized activation: an E4M3 byte per value, a UE8M0 byte per 32.
     pub shared_x_values: u64,
     pub shared_x_scales: u64,
@@ -845,14 +843,14 @@ impl MoeLayerScratch {
         MoeLayerScratch {
             logits: t * e * 4, ids: t * k * 4, weights: t * k * 4, counts: u64::from(blocks) * e * 4,
             row_token: t * k * 4, row_weight: t * k * 4, slot_row: t * k * 4, tiles: max_tiles * 16, tile_count: 4,
-            shared_gate_up: t * 2 * si * 2, shared_act: t * si * 2, shared_out: t * h * 2,
+            shared_gates: t * 4,
             shared_x_values: t * h, shared_x_scales: t * h / 32, shared_act_values: t * si, shared_act_scales: t * si / 32,
         }
     }
 
     pub fn total(&self) -> u64 {
         self.logits + self.ids + self.weights + self.counts + self.row_token + self.row_weight + self.slot_row + self.tiles + self.tile_count
-            + self.shared_gate_up + self.shared_act + self.shared_out
+            + self.shared_gates
             + self.shared_x_values + self.shared_x_scales + self.shared_act_values + self.shared_act_scales
     }
 }
@@ -902,6 +900,11 @@ pub fn plan_moe_prefill_layer(m: &ModelSpec, ls: &[Linear], g: Option<&MoePrefil
     // thread of one block (codex-review fp:d2f0092d5750).
     if g.tokens > CUDA_MAX_GRID_Y {
         missing.push(format!("a {}-token chunk is over CUDA's grid height of {CUDA_MAX_GRID_Y}, one token per row of the shared silu_mul", g.tokens));
+    }
+    // A block of the folded gate·up GEMM holds as many up columns as gate columns, half a tile of each.
+    let half = MX8_GEMM_TILE.1 / 2;
+    if !e.shared_intermediate.is_multiple_of(half) {
+        missing.push(format!("the shared expert is {} wide, not a multiple of {half} (whole gate and up tiles)", e.shared_intermediate));
     }
     if e.num_experts.div_ceil(32) * 32 > 1024 {
         missing.push(format!("{} experts are over the route scan's one block of 1,024 threads", e.num_experts));
@@ -2558,7 +2561,49 @@ impl Plan {
         }
         Ok(self)
     }
+
+    /// This plan with a 4-bit copy of `lm_head` for draft kernels ([`DRAFT_HEAD`]): its GEMV at one
+    /// row and at each of `widths` (2..=8). The drafts it scores are checked by the full `lm_head`,
+    /// whose plan stays as it is, so the copy's quantization error never reaches an emitted token.
+    /// The copy is resident memory, not bytes a plain decode step reads.
+    pub fn with_draft_head(mut self, widths: &[u32]) -> anyhow::Result<Plan> {
+        let (m, t) = (&self.model, &self.target);
+        anyhow::ensure!(self.draft_head().is_none(), "this plan already has a 4-bit draft head");
+        let Some(h) = &m.hybrid else { anyhow::bail!("the 4-bit draft head is planned for hybrid models only; {} is not one", m.arch) };
+        anyhow::ensure!(!m.tie_embeddings, "the 4-bit draft head copies an untied lm_head; {} ties it to the embedding", m.arch);
+        let stored = Formats::new(m).head();
+        anyhow::ensure!(stored == WeightFormat::Bf16, "the 4-bit draft head is quantized from a BF16 lm_head; the checkpoint stores {stored:?}");
+        let l = Linear { name: DRAFT_HEAD.into(), n: m.vocab, k: m.hidden, copies: 1, active: 1, format: WeightFormat::Nvfp4WeightOnly, per_token: 1 };
+        anyhow::ensure!(fp4_tiles(&l), "the 4-bit draft head needs N a multiple of {FP4_TILE_N} and K of {FP4_TILE_K}; lm_head is {} x {}", l.n, l.k);
+        let one = plan_gemv_fp4(&l, m, t);
+        for rows in verify_widths(widths)? {
+            self.gemv_widths.extend(plan_gemv_width(&one, rows, t, &mut self.notes));
+        }
+        // In width order, the copy after the other linears of its width.
+        self.gemv_widths.sort_by_key(|g| g.rows);
+        self.gemv.push(one);
+
+        let (bytes, gib) = (l.bytes_one(), (1u64 << 30) as f64);
+        let b = &mut self.budget;
+        let usable = t.usable_mem_gib * gib;
+        // The state that does not grow with the context, as `build_stored` counted it.
+        let per_position = hybrid_kv_bytes_per_token(m, h);
+        let fixed = b.kv_gib_at_ctx * gib - per_position * b.ctx as f64;
+        b.weight_gib += bytes / gib;
+        b.fits = (b.weight_gib + b.kv_gib_at_ctx) * gib <= usable;
+        b.max_ctx_that_fits = ((usable - b.weight_gib * gib - fixed).max(0.0) / per_position) as u64;
+        self.notes.push(format!("draft head: a 4-bit copy of lm_head for draft kernels, {:.1} MB resident; no plain decode step reads it", bytes / 1e6));
+        Ok(self)
+    }
+
+    /// The 4-bit copy of `lm_head` at one row ([`Plan::with_draft_head`]).
+    pub fn draft_head(&self) -> Option<&GemvPlan> {
+        self.gemv.iter().find(|g| g.linear == DRAFT_HEAD)
+    }
 }
+
+/// The linear name of the 4-bit copy of `lm_head` that only draft kernels read.
+pub const DRAFT_HEAD: &str = "lm_head_draft";
 
 /// `build` with BF16 storage chosen (`Bf16Storage`). `Checkpoint` gives `build`'s plan and never
 /// fails.
