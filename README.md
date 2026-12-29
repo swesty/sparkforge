@@ -177,7 +177,7 @@ copy is 357.6 MB, against 955.5 MB for the 12-bit head. `generate` has no option
 `verify --drafter` reads the copy.
 
 `verify <target config> --drafter configs/qwen3.8-flash-next-dflash2.json` checks the kernels of the DFlash2 block drafter
-against the target, and with `--bench` times its draft pass: 5.84 ms for 4 drafts with `--draft-head`.
+against the target, and with `--bench` times its draft pass: 6.0 ms for 4 drafts with `--draft-head`.
 `verify-weights <target> --drafter <dir> --recording <dir>` compares the drafter with vLLM's recorded outputs. `generate`
 does not use the drafter yet.
 

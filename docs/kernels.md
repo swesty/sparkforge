@@ -27,7 +27,7 @@ otherwise, and "run-to-run variation" is about 2%.
 | MoE router + top-k | 20.3–20.4 µs, 129 GB/s (Flash Next, after SHA-942's top-k and SHA-1341's bench change; 16.3 before both) | – | PR #34 (SHA-758) | SHA-942: 64 CTAs at 23% occupancy |
 | MoE layer (router, grouped gate/up with SiLU, grouped down with combine) | Flash Next 167.0–167.3 µs, 3 launches, and 162.1–165.6 µs a layer PDL-chained (145.0–148.0 and 136.3–142.6 before SHA-804's bench change); Qwen3-30B-A3B 323–332 µs | loads alone 147–151 µs | PR #34, #39 (SHA-842) | none planned: SHA-804 found no faster version of the two kernels; one merged persistent kernel is untried and worth at most 0.4–0.6 ms a step (inference) |
 | Sampler (greedy and Gumbel-max temperature), `argmax_advance` | 22.6 µs for the pair, vocabulary 248,320 | – | SHA-774 (branch) | SHA-962 |
-| DFlash2 drafter (`dflash_*`, not yet called by the engine) | with the 4-bit draft head, whole pass 5.84 ms at 5 block rows (240 GB/s), 5.74 at 2 and 6.26 at 8 | 5.3 ms at 262.6 GB/s | SHA-884 | the engine side of SHA-884: taps, `generate --drafter`, draft count (`knowledge/playbooks/dflash2-drafter.md`) |
+| DFlash2 drafter (`dflash_*`, not yet called by the engine) | with the 4-bit draft head, whole pass 5.94 ms at 5 block rows (236 GB/s), 5.83 at 2 and 6.34 at 8 | 5.3 ms at 262.6 GB/s | SHA-884 | the engine side of SHA-884: taps, `generate --drafter`, draft count (`knowledge/playbooks/dflash2-drafter.md`) |
 | PDL on the decode graph | −0.56 ms per token at 4K | est. 0.24–0.76 ms | branch for SHA-948, not merged | two follow-up tests in the SHA-948 comment |
 
 ### Prefill kernels
@@ -183,12 +183,12 @@ against the form not chosen (probes `SHA-884-pass-pairs/`, nothing else on the G
 | choice | 5 rows | 8 rows |
 |---|---|---|
 | two weight rows a warp for `fc`, `o_proj`, `down`, not one | −286 ± 11 | −550 ± 15 |
-| their input staged in shared memory, not read through L1 and L2 | −235 ± 10 | −319 ± 31 |
+| their input staged in shared memory, not read through L1 and L2 | −235 ± 10 | −369 ± 28 (in tiles, as shipped from 7 rows) |
 | the same for `ctx_kv` and `conv_deltas` | −48 ± 5 | −229 ± 25 |
 | attention on the tensor cores from 7 rows | – | −142 ± 21 |
 
-The 4-bit head takes 1.45 ms where the 12-bit one took 3.8. A pass now takes 5.84 ms at 5 rows and 6.26 at 8
-(`runs/2026-12-29-SHA-884-pass-pairs-3`).
+The 4-bit head takes 1.45 to 1.48 ms where the 12-bit one took 3.8. A pass now takes 5.94 ms at 5 rows and 6.34 at 8
+(`runs/2026-12-29-SHA-884-pass-pairs-4`, which also shows that the same kernels compiled twice differ by up to 60 µs a pass).
 
 ### Decode step, whole model
 
