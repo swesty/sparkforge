@@ -87,7 +87,11 @@ fn every_config_plans_and_generates_at_every_width() {
             seen += 1;
             let src = codegen::kernel_body(&g.files[0].1, &k.entry);
             assert!(src.is_some(), "{config}: {} has no source", k.entry);
-            // The two F9 kernels of a width share one namespace.
+            // The two F9 kernels of a width share one namespace; the recurrence takes M in its body.
+            if k.entry.starts_with("gdn_recurrence_m") {
+                assert!(src.unwrap().contains(&format!("constexpr int M = {m}, ")), "{config}: {}", k.entry);
+                continue;
+            }
             let name = if k.entry.starts_with("moe_mixed_") { format!("moe_mixed_m{m}") } else { k.entry.clone() };
             let ns = g.files[0].1.split(&format!("namespace {name}_ns {{\n")).nth(1).unwrap_or_else(|| panic!("{config}: {} has no namespace", k.entry));
             let consts = ns.split('}').next().unwrap();
@@ -113,8 +117,73 @@ fn flash_next_lm_head_at_width_8_takes_2_rows_per_warp() {
     // The first of 4, 2, 1 with rows per warp x M <= 16 that keeps 4 blocks per SM.
     assert_eq!([4, 5, 8].map(|m| variant(&p, "lm_head", m).rows_per_warp), [4, 2, 2]);
     assert_eq!(variant(&p, "lm_head", 8).grid, 248_320 / (8 * 2));
-    // MXFP8 keeps one row per warp.
-    assert!([4, 5, 8].iter().all(|&m| variant(&p, "gdn_in_proj", m).rows_per_warp == 1));
+}
+
+/// kernel-planning "An MXFP8 width variant takes two rows per warp over long activation rows": the
+/// projections with 6,144-long rows from width 6, `gdn_in_proj` at none, every output row covered once.
+#[test]
+fn flash_next_mxfp8_widths_take_two_rows_per_warp_over_long_activations() {
+    let all = [2, 3, 4, 5, 6, 7, 8];
+    let p = widths(FLASH_NEXT, &all).unwrap();
+    for w in p.gemv_widths.iter().filter(|w| w.mxfp8) {
+        let long = 2 * w.rows * w.k >= 65_536 && w.linear != "gdn_in_proj";
+        assert_eq!(w.rows_per_warp, 1 + u32::from(long), "{} at {}", w.linear, w.rows);
+        assert_eq!(w.grid, w.n.div_ceil(w.warps_per_block * w.rows_per_warp), "{} at {}", w.linear, w.rows);
+    }
+    for l in ["gdn_out_proj", "qsa_o_proj"] {
+        assert_eq!(all.map(|m| variant(&p, l, m).rows_per_warp), [1, 1, 1, 1, 2, 2, 2], "{l}");
+        assert_eq!((variant(&p, l, 5).grid, variant(&p, l, 8).grid), (320, 160), "{l}");
+    }
+    assert_eq!(all.map(|m| variant(&p, "gdn_in_proj", m).rows_per_warp), [1; 7]);
+}
+
+/// kernel-planning "The GDN recurrence" at every width, "records its log bytes", and kernel-codegen
+/// "The logged recurrence updates can be applied alone".
+#[test]
+fn flash_next_recurrence_has_width_variants_and_a_fold() {
+    let p = widths(FLASH_NEXT, &[2, 5, 8]).unwrap();
+    let d = p.gdn.as_ref().unwrap();
+    assert_eq!(p.gdn_widths.iter().map(|w| w.rows).collect::<Vec<_>>(), [2, 5, 8]);
+    for w in &p.gdn_widths {
+        assert_eq!((w.log_token_bytes, w.log_bytes), (49_344, 8 * 49_344), "a decay, 128 keys and 128 gains for 48 heads, 8 tokens at every width");
+        assert_eq!((w.ctas, w.warps, w.smem_bytes), (d.ctas, d.warps, 8 * d.warps));
+    }
+    let g = codegen::generate(&p);
+    let entry = |e: &str| g.kernels.iter().find(|k| k.entry == e).unwrap_or_else(|| panic!("{e} missing"));
+    let one = entry("gdn_recurrence");
+    for m in [2, 5, 8] {
+        let k = entry(&format!("gdn_recurrence_m{m}"));
+        assert_eq!((k.status, k.grid, k.block, k.dyn_smem), ("generated", one.grid, one.block, 0));
+        assert_eq!(k.args, ["in", "A_log", "dt_bias", "norm_w", "state", "log", "accepted", "y"]);
+    }
+    let f = entry("gdn_state_fold");
+    assert_eq!((f.status, f.grid, f.args.clone()), ("generated", one.grid, vec!["state", "log", "accepted"]));
+    let none = widths(FLASH_NEXT, &[]).unwrap();
+    assert!(none.gdn_widths.is_empty() && !codegen::generate(&none).kernels.iter().any(|k| k.entry == "gdn_state_fold"));
+}
+
+/// kernel-planning "The width-M gate/up reserves shared memory for one block per SM".
+#[test]
+fn flash_next_width_gate_up_runs_one_block_per_sm_and_down_two() {
+    let p = widths(FLASH_NEXT, &[2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let (l, fits) = (p.moe_layer.as_ref().unwrap(), |smem: u32| GB10.smem_per_sm / (smem + plan::SMEM_RESERVED_PER_BLOCK));
+    assert_eq!(p.moe_mixed_widths.len(), 7);
+    for w in &p.moe_mixed_widths {
+        assert_eq!(fits(w.gu_smem_bytes), 1, "gate/up at {}", w.rows);
+        assert!(fits(w.dn_smem_bytes) >= 2, "down at {}", w.rows);
+        assert!(w.gu_smem_bytes >= 2 * w.rows * l.hidden && w.gu_smem_bytes <= GB10.smem_per_block_optin);
+        assert_eq!(w.dn_smem_bytes, 2 * w.rows * l.inter);
+    }
+}
+
+/// A row's region of the width router holds its activations, or its most possible candidates when
+/// those take more (design D5).
+#[test]
+fn a_width_router_region_holds_a_row_and_its_candidates() {
+    // Flash Next: 5,120 B of x against 8 x min(10 x 16, 512) = 1,280 B of candidates.
+    assert_eq!([2, 5, 8].map(|m| plan::moe_router_width_smem(512, 2560, 10, m).0), [2 * 5120, 5 * 5120, 8 * 5120]);
+    // A narrow model with many experts: 8 x min(10 x 32, 1,024) = 2,560 B against 512 B.
+    assert_eq!(plan::moe_router_width_smem(1024, 256, 10, 5).0, 5 * 2560);
 }
 
 #[test]
@@ -203,12 +272,12 @@ fn flash_next_width_5_entries_are_generated_beside_their_m1_kernels() {
     assert!(src.contains("namespace gemv_lm_head_m5_ns {\nconstexpr int N = 248320, K = 2560, WARPS = 8, RPW = 2, M = 5;"));
     // The width variant of the fused GDN projection runs the conv token by token on its 10,240
     // q, k and v channels and writes the state after each token as its own block (D7).
-    assert!(src.contains("namespace gemv_gdn_in_proj_m5_ns {\nconstexpr int QKV = 10240;\nconstexpr int N = 16480, K = 2560, WARPS = 8, M = 5;"));
+    assert!(src.contains("namespace gemv_gdn_in_proj_m5_ns {\nconstexpr int QKV = 10240;\nconstexpr int N = 16480, K = 2560, WARPS = 8, RPW = 1, M = 5;"));
     let body = codegen::kernel_body(src, "gemv_gdn_in_proj_m5").unwrap();
     assert!(body.contains("for (int m = 0; m < M; ++m)") && body.contains("conv_out + ((size_t)m * QKV + row) * 3"), "{body}");
     assert!(body.contains("c0 = c1; c1 = c2; c2 = yv;"), "{body}");
-    // The spec's width-5 manifest: the three HyperConnection kernels, the router and both F9 kernels.
-    for e in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5", "gemv_hc_up_m5", "moe_router_m5", "moe_mixed_gate_up_m5", "moe_mixed_down_m5"] {
+    // The spec's width-5 manifest: the three HyperConnection kernels, the router, both F9 kernels and the recurrence.
+    for e in ["gemv_hc_down_inject_m5", "gemv_hc_down_final_m5", "gemv_hc_up_m5", "moe_router_m5", "moe_mixed_gate_up_m5", "moe_mixed_down_m5", "gdn_recurrence_m5"] {
         assert_eq!(entry(e).status, "generated", "{e}");
     }
 }
@@ -228,7 +297,8 @@ fn widths_leave_every_m1_kernel_unchanged() {
             assert_eq!(codegen::kernel_body(b, &k.entry), codegen::kernel_body(a, &k.entry), "{config}: {}", k.entry);
         }
         for w in wide.kernels.iter().filter(|w| !plain.kernels.iter().any(|k| k.entry == w.entry)) {
-            assert!(matches!(width_of(&w.entry), Some(4 | 5 | 8)), "{config}: {} is not a width variant", w.entry);
+            // The fold of the width recurrence's log takes no width.
+            assert!(matches!(width_of(&w.entry), Some(4 | 5 | 8)) || w.entry == "gdn_state_fold", "{config}: {} is not a width variant", w.entry);
         }
     }
 }
@@ -388,7 +458,7 @@ fn flash_next_mixed_moe_has_width_variants_on_the_u_max_grid() {
         // One distinct expert: gate/up and down in NVFP4 (4.5 bits a weight).
         assert_eq!(w.expert_bytes, 3 * u64::from(l.hidden * l.inter) * 9 / 16);
         for (kind, grid, smem, args) in [
-            ("gate_up", w.gu_routed_ctas + f.gu_shared_ctas, 2 * w.rows * l.hidden, codegen::MOE_MIXED_ROWS_GATE_UP_ARGS),
+            ("gate_up", w.gu_routed_ctas + f.gu_shared_ctas, w.gu_smem_bytes, codegen::MOE_MIXED_ROWS_GATE_UP_ARGS),
             ("down", w.dn_routed_ctas + f.dn_shared_ctas, 2 * w.rows * l.inter, codegen::MOE_MIXED_ROWS_DOWN_ARGS),
         ] {
             let e = format!("moe_mixed_{kind}_m{}", w.rows);
@@ -432,7 +502,7 @@ fn dense_nvfp4_widths_keep_the_m1_splits() {
 
 /// The per-width step estimate (gpu-verification "Per-step estimate"): Flash Next at widths 5 and
 /// 8, each width variant's time times its launches per token, the width router and F9 layer per
-/// MoE layer at the recorded routes' U (33 at 5 rows, 53 at 8), against M single-token steps of
+/// MoE layer at the recorded routes' U (33 at 5 rows, 53 at 8), the recurrence per GDN layer, against M single-token steps of
 /// the same kernels. A variant with no row (not generated) is skipped; a width with an untimed
 /// one has no estimate.
 #[test]
@@ -443,7 +513,7 @@ fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
     // Every M = 1 GEMV at 1 us and every width variant at 2 us, except lm_head: 100 and 150.
     let per_token: Vec<(String, f64)> = p.ops.iter().map(|o| (o.name.clone(), o.per_token as f64)).collect();
     let timed = ["gdn_in_proj", "gdn_out_proj", "qsa_in_proj", "qsa_o_proj", "hc_down_inject", "hc_down_final", "hc_up", "ple_key_proj", "ple_value_proj", "lm_head"];
-    let mut rows = vec![row("moe layer".into(), 40.0)];
+    let mut rows = vec![row("moe layer".into(), 40.0), row("gdn_recurrence".into(), 3.0)];
     for l in timed {
         let (one, w) = if l == "lm_head" { (100.0, 150.0) } else { (1.0, 2.0) };
         rows.push(row(format!("gemv_{l}"), one));
@@ -452,6 +522,7 @@ fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
     for m in [5, 8] {
         rows.push(row(format!("moe_router_m{m}"), 5.0));
         rows.push(row(format!("moe_mixed_gate_up_m{m}"), 60.0));
+        rows.push(row(format!("gdn_recurrence_m{m}"), 7.0));
     }
     // The shared expert's standalone GEMVs are timed too, but the F9 layer (and the `moe layer`
     // row) already computes the shared expert: they are in neither sum.
@@ -462,9 +533,10 @@ fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
     let pt = |l: &str| per_token.iter().find(|(n, _)| n == l).map_or(1.0, |x| x.1);
     let dense: f64 = timed.iter().filter(|&&l| l != "lm_head").map(|&l| pt(l)).sum();
     let est = width_step_estimates(&p, &rows);
-    let want = |m: u32, u: u32| WidthStep { rows: m, u: Some(u), width_us: 2.0 * dense + 150.0 + 48.0 * 65.0,
-        m1_us: m as f64 * (dense + 100.0 + 48.0 * 40.0), kernels: timed.len() + 1 };
+    let want = |m: u32, u: u32| WidthStep { rows: m, u: Some(u), width_us: 2.0 * dense + 150.0 + 48.0 * 65.0 + 36.0 * 7.0,
+        m1_us: m as f64 * (dense + 100.0 + 48.0 * 40.0 + 36.0 * 3.0), kernels: timed.len() + 2 };
     assert_eq!(est, vec![want(5, 33), want(8, 53)]);
+    assert_eq!(est[0].kernels, 12);
     // Under the default `auto` storage the HyperConnection down kernels are 12-bit: their M = 1 rows
     // are timed with planted escapes and their width variants without, so the M = 1 side takes the
     // `escape-free` row. The planted-escape time changes neither sum, the escape-free time moves
@@ -495,6 +567,8 @@ fn flash_next_prints_a_step_estimate_per_verify_width_with_its_u() {
     let mut partial = rows.clone();
     partial.iter_mut().find(|r| r.kernel == "gemv_lm_head_m8").unwrap().us = None;
     assert_eq!(width_step_estimates(&p, &partial).iter().map(|w| w.rows).collect::<Vec<_>>(), vec![5]);
+    let untimed: Vec<Row> = rows.iter().filter(|r| r.kernel != "gdn_recurrence_m5").cloned().collect();
+    assert_eq!(width_step_estimates(&p, &untimed).iter().map(|w| w.rows).collect::<Vec<_>>(), vec![8]);
 }
 
 #[test]

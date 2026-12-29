@@ -392,6 +392,29 @@ pub fn plan_gdn(m: &ModelSpec, h: &Hybrid, gemv: &[GemvPlan], t: &Target) -> Opt
     })
 }
 
+/// A width-M Gated DeltaNet recurrence (`gdn_recurrence_m<M>`): M tokens in one launch over the
+/// state before them, which stays stored, and a log of each token's update that the next launch (or
+/// `gdn_state_fold`) applies for the tokens accepted.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GdnWidth {
+    pub rows: u32,
+    /// One CTA per value head, `warps` warps each, as at M = 1.
+    pub ctas: u32,
+    pub warps: u32,
+    /// Static: an f32 and an i32 per warp.
+    pub smem_bytes: u32,
+    /// One token's log entry in a layer: per value head an FP32 decay, a key and a gain per state row.
+    pub log_token_bytes: u64,
+    /// A layer's log: `MAX_VERIFY_ROWS` tokens at every width.
+    pub log_bytes: u64,
+}
+
+/// The width-`rows` recurrence of `d`.
+pub fn plan_gdn_width(d: &GdnPlan, rows: u32) -> GdnWidth {
+    let log_token_bytes = u64::from(d.value_heads) * u64::from(1 + d.key_head_dim + d.value_head_dim) * 4;
+    GdnWidth { rows, ctas: d.ctas, warps: d.warps, smem_bytes: 8 * d.warps, log_token_bytes, log_bytes: u64::from(MAX_VERIFY_ROWS) * log_token_bytes }
+}
+
 /// Flash Next's Gated DeltaNet layer over a prompt chunk (OpenSpec change `add-gdn-prefill`):
 /// `gdn_prefill`, one CTA per value head, which takes the raw rows of `gemm_gdn_in_proj` 16 tokens
 /// at a time and keeps the head's state in registers for the whole chunk.
@@ -1278,23 +1301,27 @@ pub struct MoeRouterWidth {
     /// The largest distinct-expert count of `rows` rows: min(rows x top-k, experts).
     pub u_max: u32,
     pub ctas: u32,
-    /// x staged for every row (2 x rows x hidden, dynamic) and the static storage.
+    /// Per row its staged x, then its top-k candidates (`moe_router_width_smem`; dynamic), and the
+    /// static storage.
     pub smem_bytes: u32,
     pub static_smem_bytes: u32,
     /// i32 entries of the `groups` output: U, then per group its expert and each row's slot.
     pub groups_len: u32,
 }
 
-/// Shared memory of `moe_router_m<M>` (dynamic, static): `moe_router_smem` with x for M rows and
-/// sel[M][TOPK] in place of sel[TOPK], plus each expert's group index and a count per 32 experts.
-pub fn moe_router_width_smem(experts: u32, hidden: u32, topk: u32, warps: u32, rows: u32) -> (u32, u32) {
-    let (_, one) = moe_router_smem(experts, hidden, topk, warps);
-    (2 * rows * hidden, (one + 4 * (rows - 1) * topk + 4 * experts + 4 * experts.div_ceil(32)).next_multiple_of(16))
+/// Shared memory of `moe_router_m<M>` (dynamic, static), from its declarations. Dynamic: a region per
+/// row that holds its x (2 x hidden), then the top-k candidates (u64) of the warp that ranks it, at
+/// most top-k of 32 lanes with ceil(experts / 32) each. Static: 32 lane maxima (u64), a count, the ids
+/// and their exponentials per row, a flag, each expert's group index and a count per 32 experts.
+pub fn moe_router_width_smem(experts: u32, hidden: u32, topk: u32, rows: u32) -> (u32, u32) {
+    let per_lane = experts.div_ceil(32);
+    let region = (2 * hidden).max(8 * (topk * per_lane).min(experts)).next_multiple_of(16);
+    (rows * region, (rows * (32 * 8 + 4 + 8 * topk) + 4 + 4 * experts + 4 * per_lane).next_multiple_of(16))
 }
 
 /// The width-`rows` router of `r`, or `None` with a note when its shared memory does not fit.
 pub fn plan_moe_router_width(r: &MoeRouterPlan, rows: u32, t: &Target, notes: &mut Vec<String>) -> Option<MoeRouterWidth> {
-    let (dynamic, stat) = moe_router_width_smem(r.experts, r.hidden, r.topk, r.warps, rows);
+    let (dynamic, stat) = moe_router_width_smem(r.experts, r.hidden, r.topk, rows);
     if stat > STATIC_SMEM_LIMIT.min(t.smem_per_block_optin) || dynamic + stat > t.smem_per_block_optin {
         notes.push(format!("moe_router_m{rows} needs {} B of shared memory per block ({dynamic} B for x, {stat} B static), above the {} B per-block limit; it is not planned",
             dynamic + stat, t.smem_per_block_optin));
@@ -1319,8 +1346,9 @@ pub struct MoeMixedWidth {
     /// Down: splits x u_max x hidden/64 routed warps, then hidden/8 shared CTAs.
     pub dn_routed_ctas: u32,
     pub dn_shared_ctas: u32,
-    /// Every row's x (2 x rows x hidden) and every row's shared activation (2 x rows x inter),
-    /// staged by the shared CTAs.
+    /// Gate/up: more than half an SM's shared memory, so one block runs per SM, and at least the
+    /// rows it stages. Down: every row's shared activation (2 x rows x inter), which also holds the
+    /// one K split of expert activations a routed block stages.
     pub gu_smem_bytes: u32,
     pub dn_smem_bytes: u32,
     /// f32 gate/up partials per (row, slot) (`rows x topk x splits x 2 inter`, 0 with one split)
@@ -1342,7 +1370,16 @@ pub struct MoeMixedWidth {
 pub fn plan_moe_mixed_width(l: &MoeLayerPlan, rw: &MoeRouterWidth, t: &Target, notes: &mut Vec<String>) -> Option<MoeMixedWidth> {
     let f = l.mixed.as_ref()?;
     let (rows, u_max, h, i, k) = (rw.rows, rw.u_max, l.hidden, l.inter, l.topk);
-    let (gu_smem_bytes, dn_smem_bytes) = (2 * rows * h, 2 * rows * i);
+    if i / FP4_TILE_N * u_max < FP4_WARPS || !(h / FP4_TILE_N).is_multiple_of(FP4_WARPS) {
+        notes.push(format!("moe_mixed_gate_up_m{rows} and moe_mixed_down_m{rows} stage activations per block, which needs a block's {FP4_WARPS} warps to share \
+their K splits; hidden {h} and expert width {i} do not allow it, so they are not planned"));
+        return None;
+    }
+    // Gate/up stages every row's x whole (shared blocks) or over up to two K splits (routed blocks), and asks for
+    // more than half an SM so its blocks run one per SM (design D1). Down stages each row's shared
+    // activation whole, or one split of its expert activations.
+    let gu_staged = (2 * rows * h).max(32 * rows * f.gu_kt_per_split * f.gu_splits.min(2));
+    let (gu_smem_bytes, dn_smem_bytes) = (gu_staged.max(t.smem_per_sm / 2 + 16), 2 * rows * i);
     if gu_smem_bytes.max(dn_smem_bytes) > t.smem_per_block_optin {
         notes.push(format!("moe_mixed_gate_up_m{rows} and moe_mixed_down_m{rows} stage {} B of rows, above the {} B per-block limit; they are not planned",
             gu_smem_bytes.max(dn_smem_bytes), t.smem_per_block_optin));
@@ -1506,6 +1543,9 @@ pub struct Plan {
     /// The width variants of `moe_router`, in width order; absent when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moe_router_widths: Vec<MoeRouterWidth>,
+    /// The width variants of `gdn_recurrence`, in width order; absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gdn_widths: Vec<GdnWidth>,
     /// The width variants of an F9 MoE layer, one per router width, in width order; absent when
     /// there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1536,6 +1576,10 @@ pub fn verify_widths(rows: &[u32]) -> anyhow::Result<Vec<u32>> {
 /// Accumulators a lane of a BF16 width variant may hold (rows per warp x M), so a variant stays
 /// near its M = 1 register count (design D3).
 pub const WIDTH_ACCUMULATORS: u32 = 16;
+
+/// Activation bytes (2 x M x K) from which an MXFP8 width variant computes two output rows per warp.
+/// Screened on a shared GB10 (sparkforge-probes `SHA-1432-verify-width/proj`).
+pub const MXFP8_TWO_ROWS_FROM: u32 = 64 * 1024;
 
 /// Shared memory the driver reserves for each resident block on sm_8x and later (bytes).
 pub const SMEM_RESERVED_PER_BLOCK: u32 = 1024;
@@ -1583,7 +1627,7 @@ pub fn bf12_width_regs(rpw: u32, rows: u32) -> u32 {
 
 /// The width-`rows` variant of a BF16 or MXFP8 decode GEMV `g` (design D3, D4): the same warps and
 /// bytes, rows per warp the first of 4, 2, 1 that satisfies the M = 1 grid rule with at most
-/// `WIDTH_ACCUMULATORS` accumulators (MXFP8 keeps one row per warp), and all `rows` activation
+/// `WIDTH_ACCUMULATORS` accumulators (MXFP8 takes one, or two from `MXFP8_TWO_ROWS_FROM`), and all `rows` activation
 /// rows staged in shared memory, except an MXFP8 variant whose staged rows would fit fewer than
 /// `DIRECT_X_BELOW_CTAS` CTAs per SM, which reads them through L1 and L2. A 12-bit GEMV then takes the next smaller rows per warp while its
 /// registers keep it under the M = 1 kernel's CTAs per SM and a smaller choice would not (design
@@ -1604,14 +1648,24 @@ pub fn plan_gemv_width(g: &GemvPlan, rows: u32, t: &Target, notes: &mut Vec<Stri
     }
     // The HyperConnection kernels keep their M = 1 launch: one CTA per down row or one warp per up
     // output, M tokens each, their static shared memory per token (design D2).
-    if g.hc.is_some() {
+    if let Some(h) = &g.hc {
+        // Its kernels sum one value a lane: a token's dot products, one per stream in the up kernel.
+        let sums = rows * if h.kind == "up" { h.streams } else { 1 };
+        if sums > t.warp_size {
+            notes.push(format!("gemv_{}_m{rows} sums {sums} values over a warp of {}; it is not planned", g.linear, t.warp_size));
+            return None;
+        }
         return Some(GemvPlan { rows, ..g.clone() });
     }
     let target_blocks = 4 * t.sm_count;
     let allowed: Vec<u32> = [4u32, 2, 1].into_iter()
         .filter(|&r| r * rows <= WIDTH_ACCUMULATORS && g.n.is_multiple_of(r) && ceil_div(g.n, g.warps_per_block * r) >= target_blocks)
         .collect();
-    let d3 = if g.mxfp8 { 1 } else { allowed.first().copied().unwrap_or(1) };
+    // Two MXFP8 rows per warp halve how often a block reads its activation rows, which pays only
+    // when those rows are long. The fused GDN input projection keeps one: its epilogue holds one
+    // channel's convolution state.
+    let long = 2 * rows * g.k >= MXFP8_TWO_ROWS_FROM && g.n.is_multiple_of(2) && g.linear != "gdn_in_proj";
+    let d3 = if g.mxfp8 { 1 + u32::from(long) } else { allowed.first().copied().unwrap_or(1) };
     let rows_per_warp = if g.bf12 && !allowed.is_empty() {
         // The CTAs per SM to keep: the M = 1 kernel's, or the most any allowed choice reaches when
         // shared memory caps every choice below it.
@@ -2775,6 +2829,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
     let input_prefill = plan_input_prefill(m, &ls, o.prefill_tokens, t, &mut notes);
     let hc_prefill = plan_hc_prefill(m, o.prefill_tokens, gemv.iter().any(|g| g.bf12 && is_down(&g.linear)), t, &mut notes);
     let gdn = m.hybrid.as_ref().and_then(|h| plan_gdn(m, h, &gemv, t));
+    let gdn_widths: Vec<GdnWidth> = gdn.iter().flat_map(|d| verify_rows.iter().map(|&rows| plan_gdn_width(d, rows))).collect();
     if gdn.is_some() {
         // The conv1d runs in the epilogue of the fused input projection, and the gated RMSNorm at
         // the end of the recurrence: their op classes fold into those with the same bytes.
@@ -2879,6 +2934,7 @@ pub fn build_stored(m: &ModelSpec, t: &Target, o: &PlanOpts, storage: Bf16Storag
         verify_rows,
         gemv_widths,
         moe_router_widths,
+        gdn_widths,
         moe_mixed_widths,
         notes,
     })

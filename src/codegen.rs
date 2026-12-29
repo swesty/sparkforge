@@ -2618,26 +2618,19 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 
 /// `mx8_dot` over M activation rows (`MX8_ROWS_HELPERS`, appended after `MX8_HELPERS` when a
 /// plan has MXFP8 width variants): each chunk's weights are loaded, decoded and scaled once, and
-/// each (row, activation row) pair runs `mx8_dot`'s chain on them, path choice and reduction
-/// included, so out[i][m] has the bits `mx8_dot` gives row i against activation row m alone.
+/// each (row, activation row) pair runs `mx8_dot`'s f32 chain on them. A warp that meets a chunk or
+/// a sum `mx8_dot` would take in f64 redoes its rows with `mx8_dot`, so out[i][m] has the bits
+/// `mx8_dot` gives row i against activation row m alone either way.
 const MX8_ROWS_HELPERS: &str = r#"
-// mx8_dot for M activation rows (xs holds M x K/8 vectors, row m from m * K/8): the chunk's weights
-// are loaded and scaled once; every (i, m) pair runs mx8_dot's per-chunk chain, its f32 or f64
-// choice and its reduction, so out[i][m] equals mx8_dot's out[i] for activation row m alone.
-// It runs in three parts so a K-chunked kernel can feed it one tile at a time: mx8_rows_init,
-// mx8_rows_acc over chunks [c0, c1) of 16 columns (c0 a multiple of 32, so each lane sees its
-// chunks in mx8_dot's order), with chunk c's activations at xs[m * XS + 2 * (c - xoff)], and
-// mx8_rows_fin.
-template <int R, int M>
-__device__ __forceinline__ void mx8_rows_init(float (&accf)[R][M], double (&accd)[R][M]) {
-#pragma unroll
-  for (int i = 0; i < R; ++i)
-#pragma unroll
-    for (int m = 0; m < M; ++m) { accf[i][m] = 0.f; accd[i][m] = 0.0; }
-}
+// mx8_dot for M activation rows (xs holds M x K/8 vectors, row m from m * K/8), in f32 only: the
+// chunk's weights are loaded and scaled once, and every (i, m) pair runs mx8_dot's f32 chain. `ok`
+// goes false on a lane that meets a chunk mx8_dot would redo in f64; real checkpoints have none, and
+// not carrying the f64 sums saves 2 x R x M registers. It runs in parts so a K-chunked kernel can feed it one tile
+// at a time: chunks [c0, c1) of 16 columns (c0 a multiple of 32, so each lane sees its chunks in
+// mx8_dot's order), with chunk c's activations at xs[m * XS + 2 * (c - xoff)], then mx8_rows_sum.
 template <int R, int M, int XS>
 __device__ __forceinline__ void mx8_rows_acc(const unsigned char* const (&W)[R], const unsigned char* const (&S)[R], const uint4* xs, int xoff, int c0, int c1, int lane,
-                                             float (&accf)[R][M], double (&accd)[R][M]) {
+                                             float (&acc)[R][M], bool& ok) {
   constexpr int UNROLL = R >= 4 ? 1 : 4 / R;
 #pragma unroll UNROLL
   for (int c = c0 + lane; c < c1; c += 32) {
@@ -2649,6 +2642,7 @@ __device__ __forceinline__ void mx8_rows_acc(const unsigned char* const (&W)[R],
     for (int i = 0; i < R; ++i) {
       float s, after;
       ue8m0_split(sq[i], s, after);
+      ok = ok && after >= 1.f;
       const unsigned wv[4] = {wq[i].x, wq[i].y, wq[i].z, wq[i].w};
       // The weights times `pre`, in mx8_dot's order: a.x, a.y, b.x, b.y of each word.
       float ws[16];
@@ -2672,60 +2666,71 @@ __device__ __forceinline__ void mx8_rows_acc(const unsigned char* const (&W)[R],
           part = fma_sub(ws[4 * j + 3], __uint_as_float(xv[2 * j + 1] & 0xffff0000u), part);
         }
         const float t = mul_sub(part, after);
-        if (after >= 1.f && fabsf(t) < 0x1p100f) {
-          accf[i][m] = add_sub(accf[i][m], t);
-        } else {
-          double pd = 0.0;
-#pragma unroll
-          for (int j = 0; j < 4; ++j) {
-            pd = fma(f64_sub(ws[4 * j]), f64_sub(__uint_as_float(xv[2 * j] << 16)), pd);
-            pd = fma(f64_sub(ws[4 * j + 1]), f64_sub(__uint_as_float(xv[2 * j] & 0xffff0000u)), pd);
-            pd = fma(f64_sub(ws[4 * j + 2]), f64_sub(__uint_as_float(xv[2 * j + 1] << 16)), pd);
-            pd = fma(f64_sub(ws[4 * j + 3]), f64_sub(__uint_as_float(xv[2 * j + 1] & 0xffff0000u)), pd);
-          }
-          accd[i][m] = fma(pd, f64_sub(after), accd[i][m]);
-        }
+        ok = ok && fabsf(t) < 0x1p100f;
+        acc[i][m] = add_sub(acc[i][m], t);
       }
     }
   }
 }
 template <int R, int M>
-__device__ __forceinline__ void mx8_rows_fin(const float (&accf)[R][M], const double (&accd)[R][M], double (&out)[R][M]) {
+__device__ __forceinline__ void mx8_rows_zero(float (&acc)[R][M]) {
 #pragma unroll
   for (int i = 0; i < R; ++i)
 #pragma unroll
-    for (int m = 0; m < M; ++m) {
-      if (__all_sync(0xffffffffu, accd[i][m] == 0.0 && fabsf(accf[i][m]) < 0x1p100f)) {
-        float r = accf[i][m];
+    for (int m = 0; m < M; ++m) acc[i][m] = 0.f;
+}
+// The rows' sums on every lane, from each lane's f32 sums: mx8_dot's f32 reduction when no lane has
+// a chunk or a sum mx8_dot would take in f64, else mx8_dot itself on one activation row at a time
+// (x holds the M whole rows, row m from m * K/8 vectors).
+template <int R, int M, int K>
+__device__ __forceinline__ void mx8_rows_sum(const unsigned char* const (&W)[R], const unsigned char* const (&S)[R], const uint4* x, int lane, float (&acc)[R][M], bool ok, double (&out)[R][M]) {
+#pragma unroll
+  for (int i = 0; i < R; ++i)
+#pragma unroll
+    for (int m = 0; m < M; ++m) ok = ok && fabsf(acc[i][m]) < 0x1p100f;
+  if (__all_sync(0xffffffffu, ok)) {
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float r = acc[i][m];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) r = add_sub(r, __shfl_xor_sync(0xffffffffu, r, o));
         out[i][m] = (double)r;
-      } else {
-        double acc = accd[i][m] + f64_sub(accf[i][m]);
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-        out[i][m] = acc;
       }
+  } else {
+#pragma unroll 1
+    for (int m = 0; m < M; ++m) {
+      double d[R];
+      mx8_dot<R, K>(W, S, x + m * (K / 8), lane, d);
+      // A select per element: an index only known at run time would move `out` to stack memory.
+#pragma unroll
+      for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int q = 0; q < M; ++q)
+          if (q == m) out[i][q] = d[i];
     }
+  }
 }
 template <int R, int M, int K>
 __device__ __forceinline__ void mx8_dot_rows(const unsigned char* const (&W)[R], const unsigned char* const (&S)[R], const uint4* xs, int lane, double (&out)[R][M]) {
   static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
-  float accf[R][M];
-  double accd[R][M];
-  mx8_rows_init(accf, accd);
-  mx8_rows_acc<R, M, K / 8>(W, S, xs, 0, 0, K / 16, lane, accf, accd);
-  mx8_rows_fin(accf, accd, out);
+  float acc[R][M];
+  bool ok = true;
+  mx8_rows_zero(acc);
+  mx8_rows_acc<R, M, K / 8>(W, S, xs, 0, 0, K / 16, lane, acc, ok);
+  mx8_rows_sum<R, M, K>(W, S, xs, lane, acc, ok, out);
 }
 "#;
 
-/// The width-M MXFP8 decode GEMV: `GEMV_MX8` with M activation rows through `mx8_dot_rows`, one
-/// output row per warp, stored to y[m][N] by `@STORE@` (`MX8_ROWS_STORE`, or `GDN_CONV_ROWS_STORE`
+/// The width-M MXFP8 decode GEMV: `GEMV_MX8` with M activation rows through `mx8_dot_rows`, RPW
+/// output rows per warp (`plan::MXFP8_TWO_ROWS_FROM`; N is a multiple of RPW), stored to y[m][N] by `@STORE@` (`MX8_ROWS_STORE`, or `GDN_CONV_ROWS_STORE`
 /// for `gemv_gdn_in_proj` with the M = 1 kernel's `GDN_CONV_PARAMS` and `GDN_CONV_PRE`).
 const GEMV_MX8_ROWS: &str = r#"
 namespace @NS@ {
-constexpr int N = @N@, K = @K@, WARPS = @WARPS@, M = @M@;
+constexpr int N = @N@, K = @K@, WARPS = @WARPS@, RPW = @RPW@, M = @M@;
 static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
+static_assert(N % RPW == 0, "a warp's rows are all below N or all past it");
 }
 // Width-M MXFP8 decode GEMV y[m][N] = W[N,K] . x[m][K] for m < M (x and y row-major, M rows each):
 // E4M3 weights and UE8M0 scales as stored, read once for all M rows.
@@ -2733,20 +2738,21 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y@PARAMS@) {
   using namespace @NS@;
   if (threadIdx.x == 0) {
-    const int first = blockIdx.x * WARPS;
-    prefetch_l2(W + (size_t)first * K, (unsigned)(min(WARPS, N - first) * K));
+    const int first = blockIdx.x * WARPS * RPW;
+    prefetch_l2(W + (size_t)first * K, (unsigned)(min(WARPS * RPW, N - first) * K));
   }
   pdl_entry();
   extern __shared__ uint4 xs[];  // M x K/8 vectors of 8 bf16, row m from m * K/8
   for (int c = threadIdx.x; c < M * (K / 8); c += WARPS * 32) xs[c] = reinterpret_cast<const uint4*>(x)[c];
   __syncthreads();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int row = blockIdx.x * WARPS + warp;
+  const int row = (blockIdx.x * WARPS + warp) * RPW;
   if (row >= N) return;@PRE@
-  const unsigned char* const w[1] = {W + (size_t)row * K};
-  const unsigned char* const sr[1] = {S + (size_t)row * (K / 32)};
-  double v[1][M];
-  mx8_dot_rows<1, M, K>(w, sr, xs, lane, v);
+  const unsigned char *w[RPW], *sr[RPW];
+#pragma unroll
+  for (int i = 0; i < RPW; ++i) { w[i] = W + (size_t)(row + i) * K; sr[i] = S + (size_t)(row + i) * (K / 32); }
+  double v[RPW][M];
+  mx8_dot_rows<RPW, M, K>(w, sr, xs, lane, v);
   if (lane == 0) {@STORE@
   }
 }
@@ -2759,8 +2765,9 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 /// row and does not store it.
 const GEMV_MX8_ROWS_CHUNKED: &str = r#"
 namespace @NS@ {
-constexpr int N = @N@, K = @K@, WARPS = @WARPS@, M = @M@, KT = @KT@;
+constexpr int N = @N@, K = @K@, WARPS = @WARPS@, RPW = @RPW@, M = @M@, KT = @KT@;
 static_assert(K % 32 == 0, "MXFP8 K must be whole 32-element scale blocks");
+static_assert(N % RPW == 0, "a warp's rows are all below N or all past it");
 static_assert(KT % 512 == 0 || KT >= K, "a tile is whole 32-lane rounds of 16-column chunks");
 }
 // Width-M MXFP8 decode GEMV y[m][N] = W[N,K] . x[m][K] for m < M (x and y row-major, M rows each),
@@ -2769,19 +2776,20 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const unsigned char* __restrict__ W, const unsigned char* __restrict__ S, const bf16* __restrict__ x, bf16* __restrict__ y@PARAMS@) {
   using namespace @NS@;
   if (threadIdx.x == 0) {
-    const int first = blockIdx.x * WARPS;
-    prefetch_l2(W + (size_t)first * K, (unsigned)(min(WARPS, N - first) * K));
+    const int first = blockIdx.x * WARPS * RPW;
+    prefetch_l2(W + (size_t)first * K, (unsigned)(min(WARPS * RPW, N - first) * K));
   }
   pdl_entry();
   extern __shared__ uint4 xs[];  // M x KT/8 vectors of 8 bf16, row m from m * KT/8
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const bool live = blockIdx.x * WARPS + warp < N;
-  const int row = min(blockIdx.x * WARPS + warp, N - 1);@PRE@
-  const unsigned char* const w[1] = {W + (size_t)row * K};
-  const unsigned char* const sr[1] = {S + (size_t)row * (K / 32)};
-  float accf[1][M];
-  double accd[1][M];
-  mx8_rows_init(accf, accd);
+  const bool live = (blockIdx.x * WARPS + warp) * RPW < N;
+  const int row = live ? (blockIdx.x * WARPS + warp) * RPW : N - RPW;@PRE@
+  const unsigned char *w[RPW], *sr[RPW];
+#pragma unroll
+  for (int i = 0; i < RPW; ++i) { w[i] = W + (size_t)(row + i) * K; sr[i] = S + (size_t)(row + i) * (K / 32); }
+  float acc[RPW][M];
+  bool ok = true;
+  mx8_rows_zero(acc);
 #pragma unroll 1
   for (int t = 0; t < K; t += KT) {
     const int tv = min(KT, K - t) / 8;  // vectors of each row in this tile
@@ -2791,10 +2799,10 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
       xs[m * (KT / 8) + c] = reinterpret_cast<const uint4*>(x)[m * (K / 8) + t / 8 + c];
     }
     __syncthreads();
-    mx8_rows_acc<1, M, KT / 8>(w, sr, xs, t / 16, t / 16, t / 16 + tv / 2, lane, accf, accd);
+    mx8_rows_acc<RPW, M, KT / 8>(w, sr, xs, t / 16, t / 16, t / 16 + tv / 2, lane, acc, ok);
   }
-  double v[1][M];
-  mx8_rows_fin(accf, accd, v);
+  double v[RPW][M];
+  mx8_rows_sum<RPW, M, K>(w, sr, reinterpret_cast<const uint4*>(x), lane, acc, ok, v);
   if (lane == 0 && live) {@STORE@
   }
 }
@@ -2868,7 +2876,9 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 /// The store of a width-M MXFP8 GEMV without an epilogue.
 const MX8_ROWS_STORE: &str = r#"
 #pragma unroll
-    for (int m = 0; m < M; ++m) y[(size_t)m * N + row] = __double2bfloat16(v[0][m]);"#;
+    for (int i = 0; i < RPW; ++i)
+#pragma unroll
+      for (int m = 0; m < M; ++m) y[(size_t)m * N + row + i] = __double2bfloat16(v[i][m]);"#;
 
 /// The store of `gemv_gdn_in_proj_m<M>` (design D7): lane 0 holds its channel's M projections and
 /// runs `GDN_CONV_STORE`'s epilogue on them in token order, as M consecutive M = 1 launches would,
@@ -2876,6 +2886,7 @@ const MX8_ROWS_STORE: &str = r#"
 /// the state after token m, so a runtime that accepts j tokens passes block j - 1 as the next
 /// step's `conv_in`.
 const GDN_CONV_ROWS_STORE: &str = r#"
+    static_assert(RPW == 1, "the epilogue holds one channel's state");
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       const bf16 yv = __double2bfloat16(v[0][m]);
@@ -2927,7 +2938,12 @@ const GDN_GATE: &str = r#"  const float xs = add_ieee(ha, hd), xb = sub_ieee(xs,
                 : al + __logf(log1pf(__expf(2.f * (xs + xt))));
 "#;
 
-const GDN_REC: &str = r#"
+/// The Gated DeltaNet recurrence in pieces that `gdn_recurrence` and `gdn_recurrence_m<M>` share:
+/// the namespace, `gdn_recurrence`'s entry up to its state load, and one token's text (`GDN_REC_TOKEN`)
+/// from the q and k loads to the output row. The token's text has three holes: `@GAINS@` after the
+/// decay and the normalized key are known, `@STATE@` before the update and `@UPDATE@` after a state
+/// row's update, whose gain is `d`.
+const GDN_REC_NS: &str = r#"
 namespace gdn_ns {
 constexpr int HK = @HK@, HV = @HV@, DK = @DK@, DV = @DV@, WARPS = @WARPS@, ROWS = DV / WARPS, G = HV / HK;
 constexpr int QK = HK * DK, VD = HV * DV, QKV = 2 * QK + VD;
@@ -2953,7 +2969,9 @@ __device__ __forceinline__ float half_ieee(bf16 v) {
   return d;
 }
 }
-// Gated DeltaNet decode recurrence, one CTA per value head hv (key head hv / G), WARPS warps of ROWS
+"#;
+
+const GDN_REC_ENTRY: &str = r#"// Gated DeltaNet decode recurrence, one CTA per value head hv (key head hv / G), WARPS warps of ROWS
 // state rows each; the fork's `fused_recurrent_gated_delta_rule_packed_decode` followed by its gated
 // RMSNorm. `in` is gemv_gdn_in_proj's output: q [HK*DK], k [HK*DK], v [HV*DV] (after conv1d and
 // SiLU), z [HV*DV], a [HV], b [HV], BF16. With q and k L2-normalized (eps 1e-6 inside the root) and
@@ -2979,7 +2997,9 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   const float4* hp = reinterpret_cast<const float4*>(state_in + ((size_t)hv * DV + row0) * DK) + lane;
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) hs[r] = __ldcs(hp + r * (DK / 4));
-  const uint2 qr = *reinterpret_cast<const uint2*>(in + h * DK + lane * 4), kr = *reinterpret_cast<const uint2*>(in + QK + h * DK + lane * 4);
+"#;
+
+const GDN_REC_TOKEN: &str = r#"  const uint2 qr = *reinterpret_cast<const uint2*>(in + h * DK + lane * 4), kr = *reinterpret_cast<const uint2*>(in + QK + h * DK + lane * 4);
   float q[4] = {__uint_as_float(qr.x << 16), __uint_as_float(qr.x & 0xffff0000u), __uint_as_float(qr.y << 16), __uint_as_float(qr.y & 0xffff0000u)};
   float k[4] = {__uint_as_float(kr.x << 16), __uint_as_float(kr.x & 0xffff0000u), __uint_as_float(kr.y << 16), __uint_as_float(kr.y & 0xffff0000u)};
   // L2 norms without FP32 overflow: a vector whose largest |element| is 2^57 or more is scaled by
@@ -3012,7 +3032,7 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   // Decay first, as the reference does (the undecayed h k can exceed FP32 when e h does not); then
   // a = (e h) k, d = beta (v - a), h' = e h + d k (stored), and o = h' q from the updated state, as
   // the fork computes it (reassociating o as (e h) q + d (k q) can cancel a term that h' keeps).
-  float a[ROWS];
+@GAINS@  float a[ROWS];
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) {
     hs[r].x *= e; hs[r].y *= e; hs[r].z *= e; hs[r].w *= e;
@@ -3022,14 +3042,12 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
   for (int o = 16; o > 0; o >>= 1)
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) a[r] += __shfl_xor_sync(0xffffffffu, a[r], o);
-  float4* ho = reinterpret_cast<float4*>(state_out + ((size_t)hv * DV + row0) * DK) + lane;
-  float c[ROWS];
+@STATE@  float c[ROWS];
 #pragma unroll
   for (int r = 0; r < ROWS; ++r) {
     const float d = beta * (__bfloat162float(in[2 * QK + hv * DV + row0 + r]) - a[r]);
     hs[r].x += d * k[0]; hs[r].y += d * k[1]; hs[r].z += d * k[2]; hs[r].w += d * k[3];
-    __stcs(ho + r * (DK / 4), hs[r]);
-    c[r] = hs[r].x * q[0] + hs[r].y * q[1] + hs[r].z * q[2] + hs[r].w * q[3];
+@UPDATE@    c[r] = hs[r].x * q[0] + hs[r].y * q[1] + hs[r].z * q[2] + hs[r].w * q[3];
   }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1)
@@ -3063,8 +3081,94 @@ gdn_recurrence(const bf16* __restrict__ in, const bf16* __restrict__ A_log, cons
     const float z = __bfloat162float(in[QKV + hv * DV + row]);
     y[hv * DV + row] = __float2bfloat16(o * rs * __bfloat162float(norm_w[row]) / (1.f + __expf(-z)));
   }
+"#;
+
+/// `gdn_recurrence` stores the updated state as it goes.
+const GDN_REC_STATE: &str = "  float4* ho = reinterpret_cast<float4*>(state_out + ((size_t)hv * DV + row0) * DK) + lane;\n";
+const GDN_REC_UPDATE: &str = "    __stcs(ho + r * (DK / 4), hs[r]);\n";
+
+/// The update log of the width-M recurrence and `gdn_state_fold`, which applies it (design D4 of
+/// OpenSpec change `speed-up-wide-verify-kernels`). Emitted once, after `gdn_recurrence`.
+const GDN_LOG: &str = r#"
+namespace gdn_ns {
+// A layer's update log, FP32: what a width launch did to the state, for LOG tokens whatever its
+// width. Token t's update of head hv is h = e h + d k: its decay e [LOG][HV], its normalized key k
+// [LOG][HV][DK] and its gains d [LOG][HV][DV], in that order. Heads that share a key each log it, so a
+// block writes only what no other block reads and one buffer serves every launch in place.
+constexpr int LOG = @LOG@;
+constexpr size_t LOG_K = (size_t)LOG * HV, LOG_D = LOG_K + (size_t)LOG * HV * DK;
+// Applies the first `count` updates to a warp's state rows with gdn_recurrence's own operations in
+// its order, so the state has the bits `count` one-token launches leave.
+__device__ __forceinline__ void log_fold(float4 (&hs)[ROWS], const float* log, int count, int hv, int row0, int lane) {
+#pragma unroll 1
+  for (int t = 0; t < count; ++t) {
+    const float e = __ldcg(log + t * HV + hv);
+    const float4 k = __ldcg(reinterpret_cast<const float4*>(log + LOG_K + (size_t)(t * HV + hv) * DK) + lane);
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+      const float d = __ldcg(log + LOG_D + (size_t)(t * HV + hv) * DV + row0 + r);
+      hs[r].x *= e; hs[r].y *= e; hs[r].z *= e; hs[r].w *= e;
+      hs[r].x += d * k.x; hs[r].y += d * k.y; hs[r].z += d * k.z; hs[r].w += d * k.w;
+    }
+  }
+}
+}
+// Applies the first `*accepted` (0 to LOG) updates of a layer's log to its state, in place, and
+// changes nothing else: what reads the state outside a verify pass runs it first.
+extern "C" __global__ void __launch_bounds__(gdn_ns::WARPS * 32)
+gdn_state_fold(float* state, const float* log, const int* accepted) {
+  pdl_entry();
+  using namespace gdn_ns;
+  const int hv = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, row0 = warp * ROWS;
+  const int count = __ldcg(accepted);
+  if (count == 0) return;
+  float4 hs[ROWS];
+  float4* hp = reinterpret_cast<float4*>(state + ((size_t)hv * DV + row0) * DK) + lane;
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) hs[r] = __ldcs(hp + r * (DK / 4));
+  log_fold(hs, log, count, hv, row0, lane);
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) __stcs(hp + r * (DK / 4), hs[r]);
 }
 "#;
+
+/// `gdn_recurrence_m<M>` around `GDN_REC_TOKEN`: M tokens in one launch, before it is known how many
+/// of them are accepted. The stored state stays the one before the launch's own tokens, and the log
+/// says how to step it: the next launch first folds the tokens accepted since.
+const GDN_REC_ROWS: &str = r#"
+// Width-M Gated DeltaNet recurrence, one CTA per value head: folds the first `*accepted` (0 to LOG)
+// updates of the layer's log into the state and stores it, then runs M tokens from it in registers,
+// each with gdn_recurrence's text, and overwrites the log's first M updates with theirs. `in` holds M
+// rows of gemv_gdn_in_proj_m<M>'s output (QKV + VD + 2 HV values each) and y gets M rows of VD.
+extern "C" __global__ void __launch_bounds__(gdn_ns::WARPS * 32)
+@ENTRY@(const bf16* in_rows, const bf16* __restrict__ A_log, const bf16* __restrict__ dt_bias, const bf16* __restrict__ norm_w,
+    float* state, float* log, const int* accepted, bf16* __restrict__ y_rows) {
+  pdl_entry();
+  using namespace gdn_ns;
+  constexpr int M = @M@, IN = QKV + VD + 2 * HV;
+  static_assert(M <= LOG && IN % 4 == 0, "a log entry per token, 8-byte loads of each row");
+  __shared__ float red[WARPS];
+  __shared__ int rexp[WARPS];
+  const int hv = blockIdx.x, h = hv / G, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, row0 = warp * ROWS;
+  float4 hs[ROWS];
+  float4* hp = reinterpret_cast<float4*>(state + ((size_t)hv * DV + row0) * DK) + lane;
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) hs[r] = __ldcs(hp + r * (DK / 4));
+  log_fold(hs, log, __ldcg(accepted), hv, row0, lane);
+#pragma unroll
+  for (int r = 0; r < ROWS; ++r) __stcs(hp + r * (DK / 4), hs[r]);
+#pragma unroll 1
+  for (int t = 0; t < M; ++t) {
+  __syncthreads();  // every warp has read the old log, and the last token's red and rexp
+  const bf16* const in = in_rows + (size_t)t * IN;
+  bf16* const y = y_rows + (size_t)t * VD;
+@TOKEN@  }
+}
+"#;
+const GDN_REC_ROWS_GAINS: &str = r#"  if (threadIdx.x == 0) log[t * HV + hv] = e;
+  if (warp == 0) reinterpret_cast<float4*>(log + LOG_K + (size_t)(t * HV + hv) * DK)[lane] = make_float4(k[0], k[1], k[2], k[3]);
+"#;
+const GDN_REC_ROWS_UPDATE: &str = "    if (lane == 0) log[LOG_D + (size_t)(t * HV + hv) * DV + row0 + r] = d;\n";
 
 const HC_DOWN: &str = r#"
 namespace @NS@ {
@@ -3375,7 +3479,7 @@ extern "C" __global__ void __launch_bounds__(@NS@::HC)
 const HC_DOWN_ROWS: &str = r#"
 namespace @NS@ {
 constexpr int N = @N@, H = @H@, S = @S@, L = @L@, R = S * H, HC = H / 8, NW = HC / 32, M = @M@, YS = @YS@;
-static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S && N <= YS && M <= HC, "HyperConnection down shape");
+static_assert(H % 256 == 0 && HC <= 1024 && N >= L && N - L <= S && N <= YS && M <= 32, "HyperConnection down shape");
 @BF12NS@}
 // Width-M HyperConnection down, second of two kernels: HC_DOWN's row dot product with each of M tokens'
 // normalized streams, one CTA per output row, the row's weights read once for all M tokens. normed is not
@@ -3387,7 +3491,11 @@ extern "C" __global__ void __launch_bounds__(@NS@::HC)
   __shared__ float rsum[M][NW];
   const int row = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
 @WLOAD@  pdl_entry();
-#pragma unroll 1
+  constexpr int LG = lg2_up(M), SH = 5 - LG;
+  float p[1 << LG];
+#pragma unroll
+  for (int m = M; m < (1 << LG); ++m) p[m] = 0.f;
+#pragma unroll
   for (int m = 0; m < M; ++m) {
     const uint4* x = reinterpret_cast<const uint4*>(normed + (size_t)m * R);
     uint4 xn[S];
@@ -3398,14 +3506,15 @@ extern "C" __global__ void __launch_bounds__(@NS@::HC)
     for (int s = 0; s < S; ++s) {
       const bf16* we = reinterpret_cast<const bf16*>(&w[s]);
       const bf16* v = reinterpret_cast<const bf16*>(&xn[s]);
-      float p = 0.f;
+      float q = 0.f;
 #pragma unroll
-      for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we[j]), __bfloat162float(v[j]), p);
-      acc += p;
+      for (int j = 0; j < 8; ++j) q = fmaf(__bfloat162float(we[j]), __bfloat162float(v[j]), q);
+      acc += q;
     }
-    acc = warp_sum(acc);
-    if (lane == 0) rsum[m][warp] = acc;
+    p[m] = acc;
   }
+  const float part = warp_sum_many<(1 << LG)>(p, lane);  // token lane >> SH
+  if ((lane >> SH) < M && (lane & ((1 << SH) - 1)) == 0) rsum[lane >> SH][warp] = part;
   __syncthreads();
   if (t < M) {  // thread m finishes token m
     float sum = 0.f;
@@ -3458,16 +3567,43 @@ const unsigned char* __restrict__ Pi, const unsigned* __restrict__ Ti, const uns
   }
 "#)];
 
+/// The sums of V <= 32 values over a warp at once, for the width HyperConnection kernels.
+const WARP_SUM_MANY: &str = r#"
+__host__ __device__ constexpr int lg2_up(int v) { return v <= 1 ? 0 : 1 + lg2_up((v + 1) / 2); }
+// V <= 32 warp sums by recursive halving: at offset O a lane keeps half of its values and gets its
+// partner's partials for them, so V values take V/2 + V/4 + .. shuffles in place of 5 each. Each value
+// is added in warp_sum's tree, so it has warp_sum's bits. v holds the V values, then zeros. On return
+// every lane holds the sum of value lane >> (5 - lg2_up(V)).
+template <int N, int O = 16>
+__device__ __forceinline__ float warp_sum_many(float* v, int lane) {
+  if constexpr (O == 0) {
+    return v[0];
+  } else if constexpr (N == 1) {
+    v[0] += __shfl_xor_sync(0xffffffffu, v[0], O);
+    return warp_sum_many<1, O / 2>(v, lane);
+  } else {
+    const bool hi = lane & O;
+#pragma unroll
+    for (int i = 0; i < N / 2; ++i) {
+      const float keep = hi ? v[i + N / 2] : v[i], give = hi ? v[i] : v[i + N / 2];
+      v[i] = keep + __shfl_xor_sync(0xffffffffu, give, O);
+    }
+    return warp_sum_many<N / 2, O / 2>(v, lane);
+  }
+}
+"#;
+
 /// The width-M HyperConnection up (design D2): `HC_UP` for M tokens, the S weight rows of each
 /// output held in registers once. Token m reads `down + m YS` (YS as in `HC_DOWN_ROWS`) and
 /// `normed + m S H`, and writes `out[m H + h]`.
 const HC_UP_ROWS: &str = r#"
 namespace @NS@ {
 constexpr int H = @H@, S = @S@, L = @L@, WARPS = @WARPS@, M = @M@, YS = @YS@;
-static_assert(L % 8 == 0 && L / 8 <= 64 && H % WARPS == 0 && L <= YS, "HyperConnection up shape");
+static_assert(L % 8 == 0 && L / 8 <= 64 && H % WARPS == 0 && L <= YS && S * M <= 32, "HyperConnection up shape");
 }
 // Width-M HyperConnection up: HC_UP's scaled SiLU, up GEMV, sigmoid and gated mean for each of M
-// tokens, the weights read once for all M.
+// tokens, the weights read once for all M. The S x M dot products are summed over the warp together;
+// the first lane of token m's sums then gathers the S gates and finishes the token.
 extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
 @ENTRY@(const bf16* __restrict__ W, const bf16* __restrict__ down, const bf16* __restrict__ normed, bf16* __restrict__ out) {
   using namespace @NS@;
@@ -3488,28 +3624,42 @@ extern "C" __global__ void __launch_bounds__(@NS@::WARPS * 32)
     xs[m][j] = __float2bfloat16(x / (1.f + __expf(-x)));
   }
   __syncthreads();
-#pragma unroll 1
+  constexpr int V = S * M, LG = lg2_up(V), SH = 5 - LG;
+  float p[1 << LG];
+#pragma unroll
+  for (int i = V; i < (1 << LG); ++i) p[i] = 0.f;
+#pragma unroll
   for (int m = 0; m < M; ++m) {
     const uint4 x0 = lane < L / 8 ? reinterpret_cast<const uint4*>(xs[m])[lane] : make_uint4(0, 0, 0, 0);
     const uint4 x1 = lane + 32 < L / 8 ? reinterpret_cast<const uint4*>(xs[m])[32 + lane] : make_uint4(0, 0, 0, 0);
     const bf16* xe0 = reinterpret_cast<const bf16*>(&x0);
     const bf16* xe1 = reinterpret_cast<const bf16*>(&x1);
-    float acc = 0.f;
 #pragma unroll
     for (int s = 0; s < S; ++s) {
       const bf16* we0 = reinterpret_cast<const bf16*>(&w0[s]);
       const bf16* we1 = reinterpret_cast<const bf16*>(&w1[s]);
-      float p = 0.f;
+      float q = 0.f;
 #pragma unroll
-      for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we0[j]), __bfloat162float(xe0[j]), p);
+      for (int j = 0; j < 8; ++j) q = fmaf(__bfloat162float(we0[j]), __bfloat162float(xe0[j]), q);
 #pragma unroll
-      for (int j = 0; j < 8; ++j) p = fmaf(__bfloat162float(we1[j]), __bfloat162float(xe1[j]), p);
-      p = warp_sum(p);
-      const float logit = __bfloat162float(__float2bfloat16(p));
-      acc += __bfloat162float(normed[(size_t)m * S * H + s * H + h]) / (1.f + __expf(-logit));
+      for (int j = 0; j < 8; ++j) q = fmaf(__bfloat162float(we1[j]), __bfloat162float(xe1[j]), q);
+      p[m * S + s] = q;
     }
-    if (lane == 0) out[(size_t)m * H + h] = __float2bfloat16(acc / S);
   }
+  const float sum = warp_sum_many<(1 << LG)>(p, lane);
+  const int i = lane >> SH, m = i / S, s = i % S;
+  const float gate = i < V ? 1.f / (1.f + __expf(-__bfloat162float(__float2bfloat16(sum)))) : 0.f;
+  // HC_UP's acc += normed / (1 + e^-logit), which ptxas compiles to one fused multiply-add with the
+  // reciprocal. It is written out here because the reciprocals come from other lanes, and the
+  // two-step form would round differently.
+  float acc = 0.f;
+#pragma unroll
+  for (int k = 0; k < S; ++k) {
+    const float g = k ? __shfl_sync(0xffffffffu, gate, (lane + (k << SH)) & 31) : gate;
+    const float n = i < V && s == 0 ? __bfloat162float(normed[(size_t)m * S * H + k * H + h]) : 0.f;
+    acc = fmaf(n, g, acc);
+  }
+  if (i < V && s == 0 && (lane & ((1 << SH) - 1)) == 0) out[(size_t)m * H + h] = __float2bfloat16(acc / S);
 }
 "#;
 
@@ -4323,6 +4473,7 @@ fn width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crate::pla
 fn whole_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crate::plan::GdnPlan>) -> String {
     let mut kv = vec![("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("N", g.n.to_string()), ("K", g.k.to_string()),
         ("WARPS", g.warps_per_block.to_string()), ("M", g.rows.to_string())];
+    kv.push(("RPW", g.rows_per_warp.to_string()));
     if g.mxfp8 {
         let (params, pre, store) = match conv {
             Some(_) => (GDN_CONV_PARAMS, GDN_CONV_PRE, GDN_CONV_ROWS_STORE),
@@ -4336,7 +4487,6 @@ fn whole_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crat
             None => src,
         }
     } else {
-        kv.push(("RPW", g.rows_per_warp.to_string()));
         fill(GEMV_ROWS, &kv)
     }
 }
@@ -4348,7 +4498,7 @@ fn whole_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<&crat
 /// A variant of a linear with no standalone M = 1 GEMV (the router, the shared expert inside the
 /// MoE layer) is skipped here: its kernel class has its own width variants.
 fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
-    let mut rows_helpers = false;
+    let (mut rows_helpers, mut sum_many) = (false, false);
     for g in &p.gemv_widths {
         let base = format!("gemv_{}", g.linear);
         let Some(m1k) = kernels.iter().find(|k| k.entry == base) else { continue };
@@ -4395,6 +4545,7 @@ fn width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
         let fits = g.smem_bytes <= p.target.smem_per_block_optin;
         if fits {
             if g.mxfp8 && !std::mem::replace(&mut rows_helpers, true) { *src += MX8_ROWS_HELPERS; }
+            if hc.is_some() && !std::mem::replace(&mut sum_many, true) { *src += WARP_SUM_MANY; }
             *src += &match (hc, fp4) {
                 (Some(h), _) => hc_width_source(&entry, g, h, hc_down_stride(p)),
                 (None, Some(f)) => fp4_width_source(&entry, g, f),
@@ -4473,7 +4624,7 @@ pub fn staged_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<
         Staging::Chunked => {
             let tile = staging_tile(g.k).to_string();
             let mut kv = vec![("NS", format!("{entry}_ns")), ("ENTRY", entry.to_string()), ("N", g.n.to_string()), ("K", g.k.to_string()),
-                ("WARPS", g.warps_per_block.to_string()), ("M", g.rows.to_string()), ("KT", tile)];
+                ("WARPS", g.warps_per_block.to_string()), ("RPW", g.rows_per_warp.to_string()), ("M", g.rows.to_string()), ("KT", tile)];
             if g.mxfp8 {
                 let (params, pre, store) = match conv {
                     Some(_) => (GDN_CONV_PARAMS, GDN_CONV_PRE, GDN_CONV_ROWS_STORE),
@@ -4487,7 +4638,6 @@ pub fn staged_width_source(entry: &str, g: &crate::plan::GemvPlan, conv: Option<
                     None => src,
                 }
             } else {
-                kv.push(("RPW", g.rows_per_warp.to_string()));
                 fill(GEMV_ROWS_CHUNKED, &kv)
             }
         }
@@ -4518,14 +4668,41 @@ pub fn staged_width_module(p: &Plan, g: &Generated, staging: Staging) -> Generat
 
 /// The Gated DeltaNet recurrence kernel for `d`, with the model's RMSNorm epsilon.
 fn gdn_rec_source(d: &crate::plan::GdnPlan, eps: f64) -> String {
-    fill(GDN_REC, &[("HK", d.key_heads.to_string()), ("HV", d.value_heads.to_string()), ("DK", d.key_head_dim.to_string()), ("DV", d.value_head_dim.to_string()),
-        ("WARPS", d.warps.to_string()), ("EPS", format!("{:e}f", eps as f32)), ("GATE", GDN_GATE.into())])
+    let text = [GDN_REC_NS, GDN_REC_ENTRY, GDN_REC_TOKEN, "}\n"].concat();
+    fill(&text, &[("HK", d.key_heads.to_string()), ("HV", d.value_heads.to_string()), ("DK", d.key_head_dim.to_string()), ("DV", d.value_head_dim.to_string()),
+        ("WARPS", d.warps.to_string()), ("EPS", format!("{:e}f", eps as f32)), ("GATE", GDN_GATE.into()),
+        ("GAINS", String::new()), ("STATE", GDN_REC_STATE.into()), ("UPDATE", GDN_REC_UPDATE.into())])
+}
+
+/// Arguments of `gdn_recurrence_m<M>` and `gdn_state_fold`, in launch order: `log` is a layer's update
+/// log (`GdnWidth::log_bytes`), `accepted` one i32, the tokens of the launch before that were accepted.
+pub const GDN_REC_ROWS_ARGS: [&str; 8] = ["in", "A_log", "dt_bias", "norm_w", "state", "log", "accepted", "y"];
+pub const GDN_FOLD_ARGS: [&str; 3] = ["state", "log", "accepted"];
+
+/// The source of `gdn_recurrence_m<rows>`, after `gdn_recurrence` and `GDN_LOG`.
+fn gdn_rec_width_source(rows: u32) -> String {
+    let token = fill(GDN_REC_TOKEN, &[("GATE", GDN_GATE.into()), ("GAINS", GDN_REC_ROWS_GAINS.into()), ("STATE", String::new()), ("UPDATE", GDN_REC_ROWS_UPDATE.into())]);
+    fill(GDN_REC_ROWS, &[("ENTRY", format!("gdn_recurrence_m{rows}")), ("M", rows.to_string()), ("TOKEN", token)])
+}
+
+/// The width recurrences of `p` (`Plan::gdn_widths`) and `gdn_state_fold`, appended when the M = 1
+/// recurrence was generated.
+fn gdn_width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelEntry>) {
+    if p.gdn_widths.is_empty() || !kernels.iter().any(|k| k.entry == "gdn_recurrence" && k.status == "generated") { return; }
+    *src += &fill(GDN_LOG, &[("LOG", crate::plan::MAX_VERIFY_ROWS.to_string())]);
+    let entry = |entry: String, w: &crate::plan::GdnWidth, args: Vec<&'static str>| KernelEntry { entry, file: "model.cu".into(), grid: [w.ctas, 1, 1],
+        block: w.warps * 32, dyn_smem: 0, status: "generated", args };
+    kernels.push(entry("gdn_state_fold".into(), &p.gdn_widths[0], GDN_FOLD_ARGS.to_vec()));
+    for w in &p.gdn_widths {
+        *src += &gdn_rec_width_source(w.rows);
+        kernels.push(entry(format!("gdn_recurrence_m{}", w.rows), w, GDN_REC_ROWS_ARGS.to_vec()));
+    }
 }
 
 /// The kernel of `moe_router_m<M>` (design D5), after the M = 1 router's namespace (renamed, with
-/// M and UMAX added): the M rows' logits, one warp per expert with an accumulator per row in the
-/// M = 1 order; then the last CTA runs the M = 1 selection and softmax on each row in turn, so
-/// each row's ids and weights have the M = 1 bits, and writes `groups`: U, then for each of UMAX
+/// M, UMAX and RS added): the M rows' logits, one warp per expert with an accumulator per row in the
+/// M = 1 order; then warp m of the last CTA ranks row m by the M = 1 keys and sums its softmax in
+/// the M = 1 order, so each row's ids and weights have the M = 1 bits, and the CTA writes `groups`: U, then for each of UMAX
 /// groups its expert (ascending id, -1 past U) and each row's slot in it (-1 for a row that did
 /// not pick it).
 const MOE_ROUTER_ROWS_KERNEL: &str = r#"// MoE router, M decode rows (x, logits, ids and weights row-major, M rows each).
@@ -4534,18 +4711,19 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
            unsigned* __restrict__ counter, int* __restrict__ ids, float* __restrict__ weights, int* __restrict__ groups) {
   pdl_entry();
   using namespace @NS@;
-  extern __shared__ uint4 xs[];  // M x H/8 vectors, row m from m * H/8
-  __shared__ unsigned long long keys[E];
-  __shared__ unsigned long long gmax[(E + 31) / 32];
-  __shared__ unsigned long long thr;
-  __shared__ int ncand;
-  __shared__ float red[WARPS];
+  // Expert keys per lane of the warp that ranks a row, and the most candidates its top-k can have.
+  constexpr int KPL = (E + 31) / 32, CMAX = TOPK * KPL < E ? TOPK * KPL : E, G = KPL;
+  static_assert(M <= WARPS && RS >= H / 8 && RS * 2 >= CMAX, "a warp per row, a region per row");
+  extern __shared__ uint4 xs[];  // M regions of RS vectors: row m's x, then its top-k candidates
+  __shared__ unsigned long long lmax[M][32];
+  __shared__ int ncand[M];
   __shared__ int sel[M][TOPK];
+  __shared__ float ex[M][TOPK];
   __shared__ int last;
   __shared__ int gidx[E];
-  __shared__ int gcnt[(E + 31) / 32];
+  __shared__ int gcnt[G];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  for (int c = tid; c < M * (H / 8); c += THREADS) xs[c] = reinterpret_cast<const uint4*>(x)[c];
+  for (int c = tid; c < M * (H / 8); c += THREADS) xs[c / (H / 8) * RS + c % (H / 8)] = reinterpret_cast<const uint4*>(x)[c];
   __syncthreads();
   const int row = blockIdx.x * WARPS + warp;
   if (row < E) {
@@ -4560,7 +4738,7 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
 #pragma unroll
       for (int m = 0; m < M; ++m) {
         float xf[8];
-        unpack8(xs[m * (H / 8) + c], xf);
+        unpack8(xs[m * RS + c], xf);
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[m] += wf[j] * xf[j];
       }
@@ -4578,61 +4756,58 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
   if (!last) return;
   __threadfence();
   if (tid == 0) *counter = 0u;
-  constexpr int KPT = (E + THREADS - 1) / THREADS, G = (E + 31) / 32;
-#pragma unroll 1
-  for (int m = 0; m < M; ++m) {
+  if (warp < M) {  // warp m ranks row m; lane L owns the keys of experts L + 32 j
+    const int m = warp;
     const float* const lg = logits + (size_t)m * E;
-    __syncthreads();  // the previous row's readers of the shared candidates are done
-    unsigned long long kr[KPT];
+    unsigned long long* const keys = reinterpret_cast<unsigned long long*>(xs + (size_t)m * RS);
+    unsigned long long kr[KPL], me = 0ull;
 #pragma unroll
-    for (int j = 0; j < KPT; ++j) {
-      const int e = tid + j * THREADS;
+    for (int j = 0; j < KPL; ++j) {
+      const int e = lane + 32 * j;
       kr[j] = e < E ? rank_key(__ldcg(lg + e), e) : 0ull;
-      unsigned long long mm = kr[j];
+      me = kr[j] > me ? kr[j] : me;
+    }
+    lmax[m][lane] = me;
+    if (lane == 0) ncand[m] = 0;
+    __syncwarp();
+    // The TOPK-th largest lane maximum is at or below the TOPK-th largest key, and at most TOPK lanes
+    // hold a key at or above it. Keys are unique and TOPK <= E, so exactly one lane has that rank.
+    int above = 0;
+    for (int j = 0; j < 32; ++j) above += lmax[m][j] > me;
+    const unsigned long long t = __shfl_sync(0xffffffffu, me, __ffs(__ballot_sync(0xffffffffu, above == TOPK - 1)) - 1);
+    int mine = 0;
 #pragma unroll
-      for (int o = 16; o > 0; o >>= 1) {
-        const unsigned long long v = __shfl_xor_sync(0xffffffffu, mm, o);
-        mm = v > mm ? v : mm;
-      }
-      if (lane == 0 && e < E) gmax[e >> 5] = mm;
-    }
-    if (tid == 0) { ncand = 0; if (G < TOPK) thr = 0ull; }
-    __syncthreads();
-    if (G >= TOPK && tid < G) {
-      const unsigned long long me = gmax[tid];
-      int r = 0;
-      for (int j = 0; j < G; ++j) r += gmax[j] > me;
-      if (r == TOPK - 1) thr = me;
-    }
-    __syncthreads();
-    const unsigned long long t = thr;
+    for (int j = 0; j < KPL; ++j) mine += kr[j] >= t;
+    int at = mine ? atomicAdd(&ncand[m], mine) : 0;
 #pragma unroll
-    for (int j = 0; j < KPT; ++j)
-      if (kr[j] != 0ull && kr[j] >= t) keys[atomicAdd(&ncand, 1)] = kr[j];
-    __syncthreads();
-    const int C = ncand;
-    for (int c = tid; c < C; c += THREADS) {
-      const unsigned long long me = keys[c];
+    for (int j = 0; j < KPL; ++j)
+      if (kr[j] >= t) keys[at++] = kr[j];
+    __syncwarp();
+    const int C = ncand[m];
+    for (int c = lane; c < C; c += 32) {
+      const unsigned long long k = keys[c];
       int r = 0;
-      for (int j = 0; j < C; ++j) r += keys[j] > me;
-      if (r < TOPK) sel[m][r] = (int)(0xffffffffu - (unsigned)me);
+      for (int j = 0; j < C; ++j) r += keys[j] > k;
+      if (r < TOPK) sel[m][r] = (int)(0xffffffffu - (unsigned)k);
     }
-    __syncthreads();
+    __syncwarp();
     const float mx = __ldcg(lg + sel[m][0]);
-    float denom = 0.f;
+    float w = 0.f, denom = 0.f;
+    if (lane < TOPK) { w = expf(__ldcg(lg + sel[m][lane]) - mx); ex[m][lane] = w; }
+    __syncwarp();
     if (RENORM) {
-      for (int i = 0; i < TOPK; ++i) denom += expf(__ldcg(lg + sel[m][i]) - mx);
+      for (int i = 0; i < TOPK; ++i) denom += ex[m][i];
     } else {
-      float part = 0.f;
-      for (int e = tid; e < E; e += THREADS) part += expf(__ldcg(lg + e) - mx);
-      part = warp_sum(part);
-      if (lane == 0) red[warp] = part;
-      __syncthreads();
-      for (int w = 0; w < WARPS; ++w) denom += red[w];
+      // M = 1's order: a part per warp and lane of its last CTA, a warp's parts summed, then the warps.
+      for (int v = 0; v < WARPS; ++v) {
+        float part = 0.f;
+        for (int e = v * 32 + lane; e < E; e += THREADS) part += expf(__ldcg(lg + e) - mx);
+        denom += warp_sum(part);
+      }
     }
-    if (tid < TOPK) {
-      ids[m * TOPK + tid] = sel[m][tid];
-      weights[m * TOPK + tid] = expf(__ldcg(lg + sel[m][tid]) - mx) / denom;
+    if (lane < TOPK) {
+      ids[m * TOPK + lane] = sel[m][lane];
+      weights[m * TOPK + lane] = w / denom;
     }
   }
   // The distinct experts in ascending id: a flag per expert, a count per 32 experts by ballot, an
@@ -4686,10 +4861,10 @@ fn moe_router_width_source(r: &crate::plan::MoeRouterPlan, w: &crate::plan::MoeR
     let consts = "THREADS = WARPS * 32;";
     assert_eq!(MOE_ROUTER[..split].matches(consts).count(), 1, "MOE_ROUTER declares THREADS once");
     let ns = MOE_ROUTER[..split].replacen("namespace moe_router_ns {", "namespace @NS@ {", 1)
-        .replacen(consts, "THREADS = WARPS * 32, M = @M@, UMAX = @UMAX@;", 1);
+        .replacen(consts, "THREADS = WARPS * 32, M = @M@, UMAX = @UMAX@, RS = @RS@;", 1);
     fill(&(ns + MOE_ROUTER_ROWS_KERNEL), &[("NS", format!("{entry}_ns")), ("ENTRY", entry), ("E", r.experts.to_string()), ("H", r.hidden.to_string()),
         ("TOPK", r.topk.to_string()), ("WARPS", r.warps.to_string()), ("CTAS", r.ctas.to_string()), ("RENORM", r.renormalize.to_string()),
-        ("M", w.rows.to_string()), ("UMAX", w.u_max.to_string())])
+        ("M", w.rows.to_string()), ("UMAX", w.u_max.to_string()), ("RS", (w.smem_bytes / w.rows / 16).to_string())])
 }
 
 /// The width routers of `p` (`Plan::moe_router_widths`), appended when the M = 1 router was
@@ -4752,6 +4927,45 @@ fn moe_layer_kernels(l: &crate::plan::MoeLayerPlan, experts: u32, src: &mut Stri
     }
 }
 
+/// `fp4_tile_fma` in two halves for the width-M F9 kernels, appended before the first of them: a K
+/// tile's weights are decoded and scaled once, then multiplied by each activation row.
+const FP4_ROWS_HELPERS: &str = r#"
+// fp4_tile_fma's scaled weights f * sg[p], 32 per lane. Every lane of the warp must call it.
+__device__ __forceinline__ void fp4_tile_dec(uint4 wv, unsigned sc, int sbase, const float* gp, float* ws) {
+  const unsigned wj[4] = {wv.x, wv.y, wv.z, wv.w};
+  float sg[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const unsigned word = __shfl_sync(0xffffffffu, sc, (sbase >> 2) + 4 * p);
+    sg[p] = s0e5m3_to_f32((word >> (8 * (sbase & 3))) & 0xffu) * gp[p];
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    unsigned h[4];
+    e2m1x8_to_f16x2(wj[j], h[0], h[1], h[2], h[3]);
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const int p = 2 * (j & 1) + (b >> 1);
+      const float2 f = f16x2_to_f32x2(h[b]);
+      ws[8 * j + 2 * b] = f.x * sg[p]; ws[8 * j + 2 * b + 1] = f.y * sg[p];
+    }
+  }
+}
+// fp4_tile_fma's products of those weights with one activation row, in its order.
+__device__ __forceinline__ void fp4_tile_row(const float* ws, uint2 xa0, uint2 xa1, float* acc) {
+  float a[2][4];
+  bf16x4_to_f32(xa0, a[0]);
+  bf16x4_to_f32(xa1, a[1]);
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const int p = 2 * (j & 1) + (b >> 1), c = 2 * (j >> 1);
+      acc[p] = fmaf(ws[8 * j + 2 * b + 1], a[b & 1][c + 1], fmaf(ws[8 * j + 2 * b], a[b & 1][c], acc[p]));
+    }
+}
+"#;
+
 /// The width-M F9 kernels (`moe_mixed_gate_up_m<M>`, `moe_mixed_down_m<M>`, design D5), after the
 /// M = 1 F9 namespace renamed to `@NS@` with M and UMAX added (`moe_mixed_width_source`). They read
 /// the width router's `groups` in place of `ids`, and run the M = 1 kernels' chains per row.
@@ -4763,7 +4977,7 @@ const MOE_MIXED_ROWS_KERNELS: &str = r#"// F9 gate/up, M decode rows (x [M][H]; 
 // streams gate tile p and up tile p + PAIRS of g's expert once over split q's K tiles, and each row
 // with a slot in g runs the M = 1 chain on them against its own x (the same tiles, K split and
 // order, tail zeros included), so act[m][s] has the bits M = 1 gives row m's slot s. Partials go
-// to partial[m][s][split][2I]; the last split of (g, p) reduces each of g's rows in split order and
+// to partial[m][s][split][2I]; a block stages the x of its warps' K splits once for every row. The last split of (g, p) reduces each of g's rows in split order and
 // resets its counter. Shared warp v: rows v and I + v against every row's x (`mx8_dot_rows`); warp
 // v = I writes sg[m] with M = 1's chain per row.
 extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
@@ -4799,9 +5013,13 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
       const unsigned char* const sr[2] = {Ss + (size_t)v * (H / 32), Ss + (size_t)(I + v) * (H / 32)};
       double d[2][M];
       mx8_dot_rows<2, M, H>(w, sr, xs, lane, d);
-      if (lane == 0) {
+      // Every lane holds every sum: lane m finishes row m, so the rows' f64 SiLU run at once.
+      static_assert(M <= 32, "a lane per row");
+      if (lane < M) {
+        double gd = d[0][0], ud = d[1][0];
 #pragma unroll
-        for (int m = 0; m < M; ++m) act[((size_t)m * (TOPK + 1) + TOPK) * I + v] = silu_mul_bf16(d[0][m], d[1][m]);
+        for (int m = 1; m < M; ++m) if (lane == m) { gd = d[0][m]; ud = d[1][m]; }
+        act[((size_t)lane * (TOPK + 1) + TOPK) * I + v] = silu_mul_bf16(gd, ud);
       }
     } else if (v == I) {
       for (int m = 0; m < M; ++m) {
@@ -4820,9 +5038,24 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
     return;
   }
   const int u = blockIdx.x * WARPS + warp;
+  // Every row's x over the K splits this block's warps read: one split, or the end of one and the
+  // start of the next.
+  static_assert(PAIRS * UMAX >= WARPS, "a block's warps span at most two splits");
+  constexpr int XT = 2 * GU_KTPS, NSP = GU_SPLITS > 1 ? 2 : 1;  // 16-byte vectors of one row in one split
+  extern __shared__ uint4 xt[];  // M x NSP x XT vectors
+  const int uf = blockIdx.x * WARPS, ul = min(uf + WARPS, GU_WUNITS) - 1;
+  const int sp0 = uf / (PAIRS * UMAX), sp1 = ul / (PAIRS * UMAX), U = __ldg(groups);
+  // Groups ascend within a split and a second split starts at group 0, which is live: a block is all
+  // past U when it holds one split and its first group is.
+  if (sp0 == sp1 && uf / PAIRS % UMAX >= U) return;
+  for (int c = threadIdx.x; c < M * NSP * XT; c += THREADS) {
+    const int m = c / (NSP * XT), h = c / XT % NSP, k = (h ? sp1 : sp0) * XT + c % XT;
+    if ((h == 0 || sp1 != sp0) && k < H / 8) xt[c] = __ldg(reinterpret_cast<const uint4*>(x) + (size_t)m * (H / 8) + k);
+  }
+  __syncthreads();
   if (u >= GU_WUNITS) return;
   const int pair = u % PAIRS, grp = u / PAIRS % UMAX, split = u / (PAIRS * UMAX);
-  if (grp >= __ldg(groups)) return;  // past U: no weights read, no counter touched
+  if (grp >= U) return;  // past U: no weights read, no counter touched
   const int* const gr = groups + 1 + grp * (1 + M);
   int slot[M];
 #pragma unroll
@@ -4834,7 +5067,7 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
   const unsigned* sfg = reinterpret_cast<const unsigned*>(SF + (size_t)e * GU_SF + pair * 64) + (lane & 15);
   const unsigned* sfu = sfg + PAIRS * 16;
   const int sbase = (lane >> 4) * 8 + ((lane & 15) >> 1);
-  const uint2* xr = reinterpret_cast<const uint2*>(x) + (lane & 1);  // row m from m * H/4
+  const uint2* xr = reinterpret_cast<const uint2*>(xt + (split != sp0 ? XT : 0)) + (lane & 1);  // row m from m * 2 NSP XT
   const float gsg = __ldg(gscale + (size_t)e * 3), gsu = __ldg(gscale + (size_t)e * 3 + 1);
   const float gpg[4] = {gsg, gsg, gsg, gsg}, gpu[4] = {gsu, gsu, gsu, gsu};
   float ag[M][4], au[M][4];
@@ -4864,14 +5097,20 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
     }
 #pragma unroll
     for (int i = 0; i < GU_U; ++i) {
-      const int kt = kt0 + i0 + i;
+      float ws[32];
+      fp4_tile_dec(vg[i], cg[i], sbase, gpg, ws);
 #pragma unroll
       for (int m = 0; m < M; ++m) {
         if (slot[m] < 0) continue;  // uniform across the warp
-        const uint2 x0 = in[i] ? __ldg(xr + (size_t)m * (H / 4) + kt * 4) : make_uint2(0u, 0u);
-        const uint2 x1 = in[i] ? __ldg(xr + (size_t)m * (H / 4) + kt * 4 + 2) : make_uint2(0u, 0u);
-        fp4_tile_fma(vg[i], x0, x1, cg[i], sbase, gpg, ag[m]);
-        fp4_tile_fma(vu[i], x0, x1, cu[i], sbase, gpu, au[m]);
+        const uint2* xm = xr + m * (2 * NSP * XT) + (i0 + i) * 4;
+        fp4_tile_row(ws, in[i] ? xm[0] : make_uint2(0u, 0u), in[i] ? xm[2] : make_uint2(0u, 0u), ag[m]);
+      }
+      fp4_tile_dec(vu[i], cu[i], sbase, gpu, ws);
+#pragma unroll
+      for (int m = 0; m < M; ++m) {
+        if (slot[m] < 0) continue;
+        const uint2* xm = xr + m * (2 * NSP * XT) + (i0 + i) * 4;
+        fp4_tile_row(ws, in[i] ? xm[0] : make_uint2(0u, 0u), in[i] ? xm[2] : make_uint2(0u, 0u), au[m]);
       }
     }
   }
@@ -4937,7 +5176,8 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
 // F9 down with the combine, M decode rows (weights [M][TOPK], act as the gate/up variant writes
 // it, sg [M], out [M][H]): out[m][h] is M = 1's out[h] for row m. Routed warp u < DN_WUNITS: tile
 // nt = u % H_TILES, group g = u / H_TILES % UMAX, split q = u / (H_TILES * UMAX); a warp past U exits
-// without arriving. A live warp streams g's tile once and each row with a slot s in g runs M = 1's
+// without arriving. A block's warps share one group and split, whose activations it stages once. A
+// live warp streams g's tile once and each row with a slot s in g runs M = 1's
 // chain against act[m][s], publishing partial[m][s][split][H]. Shared CTA c computes rows 8c ..
 // 8c + 7 for every row (`mx8_dot_rows`, every row's shared activation staged), then each row's f64
 // sums follow the routed partials (shared_rows[m][H]). A tile's counter takes U x DN_SPLITS routed
@@ -5004,6 +5244,14 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
     int slot[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) slot[m] = __ldg(gr + 1 + m);
+    static_assert(H_TILES % WARPS == 0, "a block's warps share one group and split");
+    const int kt0 = split * DN_KTPS, nv = 2 * (min(kt0 + DN_KTPS, DN_KT) - kt0);
+    extern __shared__ uint4 at[];  // M x 2 DN_KTPS vectors: row m's activation in this group over the split
+    for (int c = threadIdx.x; c < M * nv; c += THREADS) {
+      const int m = c / nv, s = __ldg(gr + 1 + m);
+      if (s >= 0) at[m * (2 * DN_KTPS) + c % nv] = __ldg(reinterpret_cast<const uint4*>(act + ((size_t)m * (TOPK + 1) + s) * I) + 2 * kt0 + c % nv);
+    }
+    __syncthreads();
     const int e = __ldg(gr);
     const uint4* w = W + (size_t)e * DN_W + (size_t)nt * 32 + lane;
     const unsigned* sf = reinterpret_cast<const unsigned*>(SF + (size_t)e * DN_SF + nt * 64) + (lane & 15);
@@ -5015,7 +5263,6 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
     for (int m = 0; m < M; ++m)
 #pragma unroll
       for (int p = 0; p < 4; ++p) acc[m][p] = 0.f;
-    const int kt0 = split * DN_KTPS;
     constexpr bool TAIL = DN_SPLITS * DN_KTPS != DN_KT;
     for (int i0 = 0; i0 < DN_KTPS; i0 += DN_U) {
       uint4 wv[DN_U];
@@ -5035,14 +5282,13 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
       }
 #pragma unroll
       for (int i = 0; i < DN_U; ++i) {
-        const int kt = kt0 + i0 + i;
+        float ws[32];
+        fp4_tile_dec(wv[i], sc[i], sbase, gp, ws);
 #pragma unroll
         for (int m = 0; m < M; ++m) {
           if (slot[m] < 0) continue;  // uniform across the warp
-          const uint2* xr = reinterpret_cast<const uint2*>(act + ((size_t)m * (TOPK + 1) + slot[m]) * I) + (lane & 1);
-          const uint2 x0 = in[i] ? __ldg(xr + kt * 4) : make_uint2(0u, 0u);
-          const uint2 x1 = in[i] ? __ldg(xr + kt * 4 + 2) : make_uint2(0u, 0u);
-          fp4_tile_fma(wv[i], x0, x1, sc[i], sbase, gp, acc[m]);
+          const uint2* xm = reinterpret_cast<const uint2*>(at + m * (2 * DN_KTPS)) + (lane & 1) + (i0 + i) * 4;
+          fp4_tile_row(ws, in[i] ? xm[0] : make_uint2(0u, 0u), in[i] ? xm[2] : make_uint2(0u, 0u), acc[m]);
         }
       }
     }
@@ -5079,12 +5325,21 @@ extern "C" __global__ void __launch_bounds__(@NS@::THREADS)
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const int r = nt * 64 + lane + 32 * h;
-      float total = 0.f;
-      for (int s = 0; s < TOPK; ++s) {
-        float y = 0.f;
+      // Every partial is loaded before the first add, so the loads overlap; the sums keep M = 1's order.
+      float y[TOPK][DN_SPLITS], rw[TOPK];
 #pragma unroll
-        for (int q = 0; q < DN_SPLITS; ++q) y += __ldcg(partial + (((size_t)m * TOPK + s) * DN_SPLITS + q) * H + r);
-        total += __ldg(weights + m * TOPK + s) * y;
+      for (int s = 0; s < TOPK; ++s) {
+        rw[s] = __ldg(weights + m * TOPK + s);
+#pragma unroll
+        for (int q = 0; q < DN_SPLITS; ++q) y[s][q] = __ldcg(partial + (((size_t)m * TOPK + s) * DN_SPLITS + q) * H + r);
+      }
+      float total = 0.f;
+#pragma unroll
+      for (int s = 0; s < TOPK; ++s) {
+        float ys = 0.f;
+#pragma unroll
+        for (int q = 0; q < DN_SPLITS; ++q) ys += y[s][q];
+        total += rw[s] * ys;
       }
       out[(size_t)m * H + r] = gate == 0.f ? __float2bfloat16(total)
                                            : __double2bfloat16(fma((double)gate, __ldcg(shared_rows + (size_t)m * H + r), (double)total));
@@ -5129,6 +5384,7 @@ fn moe_mixed_width_kernels(p: &Plan, src: &mut String, kernels: &mut Vec<KernelE
     let Some(l) = p.moe_layer.as_ref().filter(|l| l.path == crate::plan::MoePath::MixedFused) else { return };
     if p.moe_mixed_widths.is_empty() || !kernels.iter().any(|k| k.entry == "moe_mixed_gate_up" && k.status == "generated") { return; }
     if !src.contains("__device__ __forceinline__ void mx8_dot_rows(") { *src += MX8_ROWS_HELPERS; }
+    *src += FP4_ROWS_HELPERS;
     let experts = p.moe_router.as_ref().map_or(0, |r| r.experts);
     let block = crate::plan::FP4_WARPS * 32;
     for w in &p.moe_mixed_widths {
@@ -5421,6 +5677,7 @@ pub fn generate(p: &Plan) -> Generated {
         width_kernels(p, &mut src, &mut kernels);
         router_width_kernels(p, &mut src, &mut kernels);
         moe_mixed_width_kernels(p, &mut src, &mut kernels);
+        gdn_width_kernels(p, &mut src, &mut kernels);
         if let Some(g) = &p.moe_prefill {
             src += &moe_prefill_source(g);
             kernels.extend(moe_prefill_entries(g, p.target.sm_count));
