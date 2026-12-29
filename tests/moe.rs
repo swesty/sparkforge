@@ -1,5 +1,5 @@
 //! `moe`: the CPU reference of MoE routing.
-use sparkforge::moe::{bench_set_count, bench_sets, cutoff_ties, low_row, rank_order, route, sigmoid, swap_rows};
+use sparkforge::moe::{bench_set_count, bench_sets, cutoff_ties, low_row, rank_order, route, routing_matches, sigmoid, swap_rows};
 use sparkforge::reference::{bf2f, f2bf};
 
 #[test]
@@ -164,4 +164,26 @@ fn the_layer_bench_rotates_at_least_sixteen_sets_and_three_l2() {
     // Small layers still need 3 x L2 bytes, and too few experts give fewer sets.
     assert_eq!(bench_set_count(1 << 20, L2), 72);
     assert_eq!(bench_sets(&[0], 4, bench_set_count(10_000_000, L2)).len(), 4);
+}
+
+#[test]
+fn a_routing_check_bounds_both_the_added_and_the_dropped_experts() {
+    // Top 2 of 4: experts 0 (logit 10) and 1 (5); 2 sits 0.001 under the cut, 3 far below.
+    let logits = [10.0, 5.0, 4.999, -3.0];
+    let ids = [0, 1];
+    let ok = |got: &[u32]| routing_matches(&logits, &ids, got, 1e-3);
+    assert_eq!(ok(&[1, 0]), ("same experts".to_string(), true));
+    // A legitimate near-tie exchange at the cut: 2 for 1, both within 1e-3 x 10 of 5.
+    assert_eq!(ok(&[0, 2]), ("1 expert(s) differ at a near-tie".to_string(), true));
+    // The highest-ranked expert missing, its replacement at the cut: the added one is near the
+    // cut, the dropped one is not, so it fails.
+    let (label, pass) = ok(&[2, 1]);
+    assert!(!pass && label.contains("dropped [0]"), "{label}");
+    // An expert far below the cut.
+    assert!(!ok(&[0, 3]).1);
+    // A duplicate, an id past the experts, and the wrong count.
+    let (label, pass) = ok(&[1, 1]);
+    assert!(!pass && label.contains("SELECTED TWICE"), "{label}");
+    assert!(!ok(&[0, 4]).1);
+    assert!(!ok(&[0]).1);
 }

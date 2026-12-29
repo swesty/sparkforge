@@ -392,14 +392,7 @@ pub fn mtp_layer(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &
     let (ids_ref, _) = crate::moe::route(&router_f32, topk, router.renormalize);
     let gpu_ids: Vec<u32> = expert_ids[..topk].iter().map(|&i| u32::try_from(i)).collect::<Result<_, _>>().context("a negative expert id")?;
     ensure!(gpu_ids.iter().all(|&i| (i as usize) < experts), "an expert id past {experts}");
-    let (mut a, mut b) = (gpu_ids.clone(), ids_ref.clone());
-    a.sort_unstable();
-    b.sort_unstable();
-    let scale = router_ref.iter().fold(0f64, |s, &l| s.max(l.abs()));
-    let cut = router_ref[*ids_ref.last().context("no expert routed")? as usize];
-    let outside: Vec<u32> = a.iter().copied().filter(|i| !b.contains(i)).collect();
-    let near_tie = outside.iter().all(|&i| (router_ref[i as usize] - cut).abs() <= ROUTER_TIE * scale);
-    let routing = if outside.is_empty() { "same experts".to_string() } else if near_tie { format!("{} expert(s) differ at a near-tie", outside.len()) } else { format!("{} EXPERT(S) DIFFER", outside.len()) };
+    let (routing, routed_ok) = crate::moe::routing_matches(&router_ref, &ids_ref, &gpu_ids, ROUTER_TIE);
     // The GPU's weights against softmax over the reference logits of the GPU's experts.
     let top = gpu_ids.iter().map(|&i| router_ref[i as usize]).fold(f64::NEG_INFINITY, f64::max);
     let denom: f64 = if router.renormalize { gpu_ids.iter().map(|&i| (router_ref[i as usize] - top).exp()).sum() } else { router_ref.iter().map(|&l| (l - top).exp()).sum() };
@@ -440,7 +433,7 @@ pub fn mtp_layer(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt: &
     let block_err = max_err_scaled(&gpu(&moe_block), &block_ref);
     let moe_err = [w_err, act_err, gate_err, block_err].into_iter().fold(0f64, f64::max);
     push(format!("MoE: {routing} (top {topk} of {experts}); weights {w_err:.1e}; gate/up activations {act_err:.1e}; shared gate {gate_err:.1e}; combined down {block_err:.1e}"),
-        if outside.is_empty() || near_tie { moe_err } else { f64::INFINITY }, covers_of(MtpPart::Moe));
+        if routed_ok { moe_err } else { f64::INFINITY }, covers_of(MtpPart::Moe));
 
     // The final mixer, from the MoE mixer's streams, the MoE block and its injection.
     let mut final_ops = t.mixer(modules[2], streams, hidden, lowrank, false)?;

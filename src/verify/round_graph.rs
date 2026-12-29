@@ -9,7 +9,8 @@
 //! so the compared rounds start from a state every part of the round has written; then two rounds
 //! back to back, captured, against two as plain launches from a snapshot of that state. Random
 //! weights accept no drafts, so one more round each way starts from that state with j forced to
-//! k - 1, so the row j select reads a row past 0.
+//! k (k - 1 if the warm-up left k), so the row j select reads a row past the warm-up's; every j in
+//! 0..=k is a valid input, so k = 1 is checked the same way.
 use crate::codegen::{Generated, ROW_POSITION_BYTES};
 use crate::engine::{binding::Buffer, graph::DecodeGraph, memory::DecodeMemory, program::{DecodeProgram, MtpPart, Stage}, round};
 use crate::estimate::Row;
@@ -86,6 +87,9 @@ pub fn round_graph(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     graph.write(Buffer::Wide(Stage::MixFinal, "wide", rows), &streams)?;
     unsafe { graph.replay_also(ri) }.context("the warm-up round")?;
     let start = graph.read_arena()?;
+    // The j the warm-up left; the forced case below needs a different one, and every j in
+    // 0..=k has a state slot, so k = 1 (where k - 1 = 0) still gets one.
+    let j0 = i32s(&graph.read(Buffer::Scratch("accepted"))?)[0];
 
     // Captured, then the same rounds as plain launches from the same state.
     let mut after_one = vec![];
@@ -107,15 +111,16 @@ pub fn round_graph(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     }
     let plain = graph.read_arena()?;
     // Random weights accept no drafts, so j stays 0 above. Once more from the warm-up state with j
-    // forced to k - 1 (not a state a real round leaves, but the same one for both paths), so the
-    // row j select copies from a row past 0.
+    // forced to another value (k, or k - 1 when the warm-up left k; not a state a real round
+    // leaves, but the same one for both paths), so the row j select copies from a row past 0.
+    let fj = if j0 == k as i32 { k as i32 - 1 } else { k as i32 };
     graph.write_arena(&start)?;
-    graph.write(Buffer::Scratch("accepted"), &(k as i32 - 1).to_le_bytes())?;
+    graph.write(Buffer::Scratch("accepted"), &fj.to_le_bytes())?;
     let forced = graph.read_arena()?;
-    unsafe { graph.replay_also(ri) }.context("captured round from j = k - 1")?;
+    unsafe { graph.replay_also(ri) }.with_context(|| format!("captured round from j = {fj}"))?;
     let forced_captured = graph.read_arena()?;
     graph.write_arena(&forced)?;
-    unsafe { graph.launch(e, &round_launches) }.context("plain round from j = k - 1")?;
+    unsafe { graph.launch(e, &round_launches) }.with_context(|| format!("plain round from j = {fj}"))?;
     let forced_plain = graph.read_arena()?;
     let forced_differ = forced_captured.iter().zip(&forced_plain).filter(|(a, b)| a != b).count();
     let forced_moved = forced_captured.iter().zip(&after_one).filter(|(a, b)| a != b).count();
@@ -137,10 +142,10 @@ pub fn round_graph(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
         sane.push(format!("the header moved from {pos} to {end}, not by the {emitted} tokens emitted"));
     }
     if forced_differ != 0 {
-        sane.push(format!("from j = {}: captured vs plain, {forced_differ} arena bytes differ", k - 1));
+        sane.push(format!("from j = {fj}: captured vs plain, {forced_differ} arena bytes differ"));
     }
     if forced_moved == 0 {
-        sane.push(format!("forcing j = {} changed nothing, so the check cannot see row j", k - 1));
+        sane.push(format!("forcing j = {fj} changed nothing, so the check cannot see row j"));
     }
     if !(0..=k as i32).contains(&j) || !drafts[..k as usize].iter().all(|&d| (0..m.vocab as i32).contains(&d)) || drafts[k as usize] != -1 {
         sane.push(format!("j {j}, drafts {drafts:?}"));
@@ -155,8 +160,8 @@ pub fn round_graph(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
         if sample { "T 0.7" } else { "greedy" }, if share { "on" } else { "off" }, round_launches.launches.len());
     Ok(vec![Row {
         kernel: "mtp_round_graph".into(),
-        case: format!("{what}: captured vs plain launches, {} of {} arena bytes differ{}; from j = {}: {forced_differ} differ ({forced_moved} bytes away from the j = 0 round){}", differ, captured.len(),
-            first.map_or(String::new(), |b| format!(" (first at byte {b})")), k - 1,
+        case: format!("{what}: captured vs plain launches, {} of {} arena bytes differ{}; from j = {fj}: {forced_differ} differ ({forced_moved} bytes away from the j = {j0} round){}", differ, captured.len(),
+            first.map_or(String::new(), |b| format!(" (first at byte {b})")),
             if sane.is_empty() { String::new() } else { format!("; {}", sane.join("; ")) }),
         err: if differ == 0 && sane.is_empty() { 0.0 } else { f64::INFINITY },
         us: None,
