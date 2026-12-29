@@ -1,12 +1,13 @@
 //! GB10 runtime: compile generated source with NVRTC for sm_121a and load the entry points.
 //! Feature-gated (`--features cuda`) so the planner/codegen build anywhere.
 use crate::codegen::Generated;
+use crate::plan::MoeLayerPrefillPlan;
 use anyhow::{Context, Result};
 use cudarc::driver::sys::CUfunction_attribute_enum;
 use cudarc::driver::{CudaContext, CudaFunction, CudaModule, CudaStream};
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Dynamic shared memory a kernel may use without opting in.
 const DEFAULT_DYN_SMEM: u32 = 48 * 1024;
@@ -51,6 +52,8 @@ pub struct Engine {
     /// The source compiled, for checks that a launch's plan is the one its kernels were generated
     /// from (`moe_prefill::check_compiled`).
     src: String,
+    /// The MoE-layer prefill plan and route BM that `src` last passed [`Engine::check_moe_layer`] with.
+    moe_layer_ok: Mutex<Option<(MoeLayerPrefillPlan, u32)>>,
     /// The context the functions were loaded in; private so it can't be swapped for another.
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
@@ -80,7 +83,7 @@ impl Engine {
             funcs.insert(k.entry.clone(), f);
         }
         let stream = ctx.default_stream();
-        Ok(Self { digest: crate::codegen::source_digest(src), src: src.clone(), ctx, stream, module, funcs })
+        Ok(Self { digest: crate::codegen::source_digest(src), src: src.clone(), moe_layer_ok: Mutex::new(None), ctx, stream, module, funcs })
     }
 
     /// The engine with its launches on a new stream. The default stream cannot be captured into a
@@ -122,5 +125,17 @@ impl Engine {
     /// The source compiled.
     pub fn source(&self) -> &str {
         &self.src
+    }
+
+    /// `moe_prefill::check_layer_compiled` on this engine's source. The source never changes, so a plan
+    /// that passed is only compared with the next one. Generating it again before every launch took
+    /// the CPU longer than the top-k or the route table takes the GPU, so their bench rows showed the CPU's time.
+    pub fn check_moe_layer(&self, l: &MoeLayerPrefillPlan, bm: u32) -> Result<()> {
+        let mut ok = self.moe_layer_ok.lock().unwrap_or_else(|e| e.into_inner());
+        if !ok.as_ref().is_some_and(|(p, b)| (p, *b) == (l, bm)) {
+            crate::moe_prefill::check_layer_compiled(&self.src, l, bm)?;
+            *ok = Some((l.clone(), bm));
+        }
+        Ok(())
     }
 }

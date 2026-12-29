@@ -509,6 +509,8 @@ pub fn facets(entry: &str) -> Option<Facets> {
         // The grouped NVFP4 prefill experts, and the activation quantizers of the NVFP4 and MXFP8
         // prefill GEMMs (they exist only because of the quantization).
         "gemm_moe_gate_up_fp4" | "gemm_moe_down_fp4" | "gemm_moe_down_fp4_ordered" | "quant_fp4_rows" | "quant_mx8_rows" => Weights::Matrix,
+        // The shared expert at prefill, folded: x's quantizer with the gate's weight row, and its two GEMMs.
+        "quant_mx8_rows_gate" | "gemm_shared_act" | "gemm_shared_down_gated" => Weights::Matrix,
         // The MoE layer at prefill: the router GEMM and the shared combine (it reads the gate's weight row).
         "gemm_moe_router" | "moe_prefill_shared_combine" => Weights::Matrix,
         // The mixers at prefill: the down (and its 12-bit unpack) and up products.
