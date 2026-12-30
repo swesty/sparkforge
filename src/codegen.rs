@@ -1957,6 +1957,8 @@ pub fn qsa_tc_partial_bytes(rows: u32, kv_heads: u32, heads: u32, head_dim: u32,
 pub fn qsa_tc_row_strides(p: &Plan) -> Option<[u64; 4]> {
     let m = &p.model;
     let h = m.hybrid.as_ref()?;
+    // The kernel reads a gate beside every query head (codex-review fp:621643bbd68b).
+    if !h.qsa.output_gate { return None; }
     let indexer = p.qsa_indexer.as_ref()?;
     let q = u64::from(m.q_dim());
     let projection = q * (1 + u64::from(h.qsa.output_gate)) + 2 * u64::from(m.kv_dim()) + u64::from(h.qsa.index_qk_dim());
@@ -2004,7 +2006,7 @@ __device__ __forceinline__ void tc_cp16(void* dst, const void* src) {
 const QSA_TC_ATTENTION: &str = r#"// Tensor-core QSA sparse attention (SHA-1315). One CTA per (split of CH selected slots, KV head,
 // row): its 4 warps take 16 keys at a time, the KV head's query heads on the rows of an m16 tile.
 // QK runs on BF16 mma.sync (E4M3 -> BF16 is exact), PV on FP16 mma.sync (E4M3 -> FP16 exact, P
-// rounded to FP16), each warp with an online FP32 softmax in the exp2 domain. Warps merge in a fixed
+// as the sum of two FP16 parts), each warp with an online FP32 softmax in the exp2 domain. Warps merge in a fixed
 // order by exchanging accumulators in their common fragment layout; each CTA publishes its
 // unnormalised partial, and the last CTA of a (row, KV head) merges the splits in split order,
 // applies the output gate and resets its counter. Nothing depends on the launch's row count, so a
@@ -2141,14 +2143,19 @@ extern "C" __global__ void __launch_bounds__(qsa_tc_ns::T, 2)
     }
     const float n0 = fmaxf(m0, mx0), n1 = fmaxf(m1, mx1);  // finite: the tile has a live key
     const float r0 = tc_ex2(m0 - n0), r1 = tc_ex2(m1 - n1);  // 0 while m was -inf
-    unsigned pa[4];
+    // P in two FP16 parts, P = hi + lo to about 2^-22: one FP16 rounding of P alone could make two
+    // near-equal weights equal and cancel large opposite values entirely (codex-review fp:6cbc381fe6e3).
+    unsigned pa[4], pl[4];
     float p0 = 0.f, p1 = 0.f;
 #pragma unroll
     for (int nb = 0; nb < 2; ++nb) {
-      const unsigned top = tc_pack_f16(tc_ex2(sc[nb][0] - n0), tc_ex2(sc[nb][1] - n0));
-      const unsigned bot = tc_pack_f16(tc_ex2(sc[nb][2] - n1), tc_ex2(sc[nb][3] - n1));
+      const float e0 = tc_ex2(sc[nb][0] - n0), e1 = tc_ex2(sc[nb][1] - n0);
+      const float e2 = tc_ex2(sc[nb][2] - n1), e3 = tc_ex2(sc[nb][3] - n1);
+      const unsigned top = tc_pack_f16(e0, e1), bot = tc_pack_f16(e2, e3);
       pa[2 * nb] = top; pa[2 * nb + 1] = bot;
-      p0 += tc_f16lo(top) + tc_f16hi(top); p1 += tc_f16lo(bot) + tc_f16hi(bot);
+      pl[2 * nb] = tc_pack_f16(e0 - tc_f16lo(top), e1 - tc_f16hi(top));
+      pl[2 * nb + 1] = tc_pack_f16(e2 - tc_f16lo(bot), e3 - tc_f16hi(bot));
+      p0 += e0 + e1; p1 += e2 + e3;
     }
     l0 = l0 * r0 + p0; l1 = l1 * r1 + p1;
     m0 = n0; m1 = n1;
@@ -2157,8 +2164,10 @@ extern "C" __global__ void __launch_bounds__(qsa_tc_ns::T, 2)
     for (int nb = 0; nb < 32; ++nb) {
       const int d = nb * 8 + g;
       const unsigned short v0 = Vs[2 * c][d] | Vs[2 * c + 1][d] << 8, v1 = Vs[2 * c + 8][d] | Vs[2 * c + 9][d] << 8;
+      const unsigned b0 = tc_e4m3x2_f16x2(v0), b1 = tc_e4m3x2_f16x2(v1);
       acc[nb][0] *= r0; acc[nb][1] *= r0; acc[nb][2] *= r1; acc[nb][3] *= r1;
-      tc_mma_f16(acc[nb], pa, tc_e4m3x2_f16x2(v0), tc_e4m3x2_f16x2(v1));
+      tc_mma_f16(acc[nb], pa, b0, b1);
+      tc_mma_f16(acc[nb], pl, b0, b1);
     }
   }
 #pragma unroll
@@ -2207,7 +2216,8 @@ extern "C" __global__ void __launch_bounds__(qsa_tc_ns::T, 2)
 #pragma unroll
       for (int k = 0; k < 4; ++k) acc[nb][k] += xr[(nb * 4 + k) * 32 + lane];
       const int d = nb * 8 + 2 * c;
-      *reinterpret_cast<float2*>(po + g * D + d) = make_float2(acc[nb][0], acc[nb][1]);
+      // Rows past HG are padding of the m16 tile: a group of fewer than 8 heads has no row g.
+      if (g < HG) *reinterpret_cast<float2*>(po + g * D + d) = make_float2(acc[nb][0], acc[nb][1]);
       if (g + 8 < HG) *reinterpret_cast<float2*>(po + (g + 8) * D + d) = make_float2(acc[nb][2], acc[nb][3]);
     }
   }
