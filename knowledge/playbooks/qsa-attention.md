@@ -5,8 +5,9 @@ Author: swesty
 
 # Playbook: QSA sparse attention and the indexer (decode and prefill)
 
-Last checked: 2026-12-28 (SHA-1407: the prefill attention's score scale and `verify`'s checks, no new search);
-2026-12-27 (the prefill kernels, SHA-757; published QSA prefill work searched 2026-12-02 to 2026-12-27; before that
+Last checked: 2026-12-30 (SHA-1315 planning check at sparkforge `2b589f6`: published QSA decode and verify work
+searched 2026-12-10 to 2026-12-30); 2026-12-28 (SHA-1407: the prefill attention's score scale and `verify`'s checks, no
+new search); 2026-12-27 (the prefill kernels, SHA-757; published QSA prefill work searched 2026-12-02 to 2026-12-27; before that
 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 (`bcc88bb`, PR #82 then open,
 since merged as `71ae378`) and again for FlashInfer v0.7.7 in SHA-1194; status lines corrected 2026-12-05; 2026-12-24,
 SHA-1318: one post and the papers it cites, not a new search;
@@ -84,6 +85,11 @@ probes:SHA-774-flash-next-runtime/context-sweep/analysis-sha915-n4096.txt).
 | `qsa_sparse_attention`, original kernel (main up to `bcc88bb`, replaced by PR #82) | 24 CTAs × 256, one position at a time | 937 µs, K/V warm in L2 | 1,954 µs, 23.5 ms (sparkforge `d73117e`) | measured: probes:runs/2026-12-01-SHA-915-baseline-old-kernel, probes:SHA-774-flash-next-runtime/README.md §4 |
 | `qsa_sparse_attention`, PR #82 (on main since `71ae378`) | 24 CTAs × 256, 32 lane groups per CTA | 32.8 µs (65 GB/s of planned bytes, 25% of peak), K/V warm in L2; 33.2 µs at review cycle 2 | 42.0 µs median, p90 43.0, max 183.9 (42.6 µs mean), 0.50–0.51 ms | measured: probes:runs/2026-12-02-SHA-915-verify-rebased-6e9c8d5, probes:runs/2026-12-02-SHA-915-cycle2-verify-flash-next, trace |
 | All four QSA kernels, 48 launches | – | – | 0.84 ms of a 34.3 ms step (2.5%) | measured: budget |
+
+**Stale context (2026-12-30):** the kernel body is unchanged since `71ae378` apart from its list length, now a template
+parameter so the MTP layer's `qsa_sparse_attention_shared` can hold a longer list (code: `QSA_SPARSE_ATTENTION` in
+`src/codegen.rs`, `cbbde90`). The step around it has changed since the 2026-12-01 trace (PDL, the one-pass mixer and
+others), so re-measure the 42.0 µs graph time before citing it as today's.
 
 Main runs PR #82's `qsa_sparse_attention` (SHA-915), merged on 2026-12-02 as `71ae378` (code: `HYBRID_ATTENTION` in
 `src/codegen.rs`); the page was written at `bcc88bb`, before the merge, when main still ran the original kernel. Its
@@ -172,6 +178,14 @@ first token, still token by token: 140 s at 4K and 1,129 s at 32K with the new k
     bytes, so its 6.52e-3 error (tolerance 1/64) measures the kernel's arithmetic, not FP8 quantisation (code:
     `src/qsa.rs`). Greedy ids against vLLM agreed for the first 12 tokens of the smoke prompt and then differed, before
     the rewrite; teacher-forced parity (SHA-773) is pending (measured: probes:SHA-774-flash-next-runtime/README.md §2).
+11. **The MTP verify pass runs attention once per row.** It launches the one-row `qsa_sparse_attention` for each of its
+    5 rows, one after another, so a speculative round has 65 attention launches: 60 in the 12 QSA layers and 5 in the
+    MTP layer (code: the `Stage::Qsa` arm of `src/engine/verify_pass.rs`; measured count: probes:SHA-775-mtp/round-shares.txt).
+    In that trace, prompt 0 at 384 tokens, attention was 0.9% of a 73.3 ms round. That figure is a share only, because
+    the run had `cpu_shared: yes`, and the context there is short, so each selection is short. At 4K the round would
+    hold 65 launches at today's full-width time. 65 × 42 µs is about 2.7 ms, or about 4% of the round (unverified
+    arithmetic from the 2026-12-01 graph time). Each row has its own selection, so rows cannot share an MMA tile and
+    still give the one-row kernel's bits; one launch over all rows can (see open questions).
 
 ## Tried, and what happened
 
@@ -273,7 +287,9 @@ are the authors'. Each is an idea to re-derive for 48 SMs, not a setting to copy
 targets FP8 K/V on sm_121**: FlashInfer's QSA API runs FP8 and BF16 caches on SM80–SM90 only, and lists its NVFP4 Cake
 targets as cc 10.0, 10.3, 10.7 and 12.0, without 12.1 (FlashInfer PR #9474, merged 2026-11-16). Re-checked against
 v0.7.7 (published 2026-12-10): its SM120 sparse work is MLA geometry (#9356, #9439, rows below) and its QSA indexer is
-SM107-only (#9589, row below); still no sm_121 QSA decode kernel.
+SM107-only (#9589, row below); still no sm_121 QSA decode kernel. **Superseded 2026-12-30:** FlashInfer PR #10402
+(merged 2026-12-09) runs its default QSA sparse paged attention, FP8 cache included, on SM120 and SM121 (row below),
+with no GB10 timing published.
 
 | technique | source, license, date | reported result | what it would test here |
 |---|---|---|---|
@@ -291,9 +307,20 @@ SM107-only (#9589, row below); still no sm_121 QSA decode kernel.
 | Prefill with one warp per (row, KV head): 16 tokens on the MMA rows, 8 heads on the columns | SGLang `sparse_gqa_prefill_sm120.cuh`, Apache-2.0; read 2026-12-27 | none quoted | Its tile layout is used in `qsa_prefill_attention`, with attribution |
 | The union over an NVFP4 cache | SGLang PR #55960, open on 2026-12-17; read 2026-12-27 | RTX 5090: 3.4–3.9× | Changes the stored cache, so ideas only |
 | Skip scoring rows with at most 512 visible groups; scale scores in the scoring kernel | SGLang PR #57017, open on 2026-12-11; read 2026-12-27 | not recorded here | Both are in `qsa_prefill_select` |
+| FlashInfer's default QSA sparse paged attention allowed on SM12x unchanged: only SM80 instructions (`cp.async`, BF16 `mma.sync m16n8k16`, `prmt` software E4M3/E2M1 decode). ptxas before CUDA 13.4 miscompiles `cp.async` with an L2 cache policy on SM12x, so those builds use plain `cp.async.cg` | FlashInfer PR #10402, Apache-2.0, merged 2026-12-09; read 2026-12-30 | RTX PRO 6000 (not GB10), NVFP4 cache, 24/2 heads, 2,051 selected, one run, labelled "not a performance claim": 12.1 / 14.2 / 24.5 / 77.7 µs at 1 / 8 / 32 / 128 rows. On GB10 only correctness (46 tests passed) | The first published sm_121 QSA decode path with an FP8 cache, so the "no published kernel" line above no longer holds. It also shows 1 to 8 rows in one launch cost 1.17× of one row there, which is what the verify pass would gain from one launch over its 5 rows. If a SHA-1315 kernel uses `cp.async` with a cache hint, check the CUDA version first (sparkforge builds with NVRTC from CUDA 13.0) |
+| Direct (one split) against split + merge for b12x's selected-position attention on GB10: direct FP8 tensor-core attention wins at rows × KV heads ≥ 64 | local-inference-lab/flashinfer PR #616 (b12x fork), license not shown, merged 2026-12-20; read 2026-12-30 | GB10, kv_len 2K–32K, M = 64–128, one KV head: 1.20–1.82× for direct; 1.59–3.36× at 256–1K. The authors' bot review notes no reproducible bench command | sparkforge decode has rows × KV heads = 2, and a 5-row verify has 10, far below 64. So splits across CTAs, as SHA-1315 proposes, are on the side of the threshold where b12x splits too. Ideas only; the license was not checked |
+| Split-K selected-position decode that reads the KV pool in place: per-row splits with their own max, sum and accumulator, a log-sum-exp combine, split count `clamp(64 // rows, 1, 8)`, 64-key blocks | SGLang PR #56105, Apache-2.0, open since 2026-12-07; read 2026-12-30 | A100 (not GB10), BF16, 2 KV / 16 Q heads, top-k 2,048, kv 2,048: 50.2 → 34.8 µs at 2 rows. A reviewer measured an RTX 3080 (SM86) at 2K context: 155.4 → 21.1 µs at batch 1 with a CUDA graph | Another data point that splitting positions helps a one-row decode on a small GPU. Its deterministic mode drops to one split, at 99.3 µs on the RTX 3080; sparkforge's fixed-order in-launch merge keeps both the splits and the determinism |
+| Split-K sparse decode and target-verify attention reading the KV pool in place, log-sum-exp merge (HIP) | SGLang PR #55190, Apache-2.0, merged 2026-12-09; read 2026-12-30 | MI355X (not NVIDIA): decode and verify layer time "~90-130 us" → "7-27 us" at 1–32 rows; a reviewer's CUDA port on an RTX 3080 read 156 → 10.4 µs at batch 1 | The only published kernel found that names verify rows. Its rows run as separate splits, not shared MMA tiles, the same choice SHA-1315 makes to keep each row's bits |
+| SM121 Qwen3.8 sparse decode dispatch widened to TP4/TP8: one CTA per (sequence, KV head), the KV head's query rows on a 16-row tile, the rest masked | SGLang PR #56782, Apache-2.0, merged 2026-12-22; read 2026-12-30 | No timings; GB10 accuracy matched the sparse reference at TP1–TP8 | Confirms heads on a 16-row MMA tile as the SM121 layout (12 of 16 rows used at TP1). No speed number to compare |
 
 ## Open questions
 
+- **How much does one launch over the verify rows save, at 4K and 32K?** Today a 5-row verify makes 5 one-row launches
+  per layer (item 11). A kernel whose grid also covers the row, with each row computed exactly as the one-row launch
+  computes it, keeps every row's bits and removes 4 of the 5 serial launches per layer. Decision experiment (SHA-1315):
+  in the standalone prototype, time 5 rows in one launch against 5 one-row launches at 2,051 positions, with K/V
+  evicted from L2. It needs no lane stop. Worth building into the verify pass if one launch takes under half the time
+  of the five.
 - **Do split positions and shared K/V cut attention further, and is it worth it?** At most about 0.41 ms per step is
   left at 4K (unverified arithmetic above). Decision experiment (SHA-915's untried half): one CTA per (KV head, split)
   holding all 12 query heads, enough splits to fill 48 SMs, an in-launch last-CTA merge in a fixed order; time with
