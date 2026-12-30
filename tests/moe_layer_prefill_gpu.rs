@@ -29,7 +29,7 @@ fn fx() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
         let s = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
-        let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 4096, verify_rows: vec![] });
+        let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 4096, verify_rows: vec![], mtp: None });
         let generated = codegen::generate(&p);
         let e = Engine::load(&generated, CUDA_INCLUDE).expect("Flash Next's kernels compile and load");
         let (l, g) = (p.moe_layer_prefill.clone().unwrap(), p.moe_prefill.clone().unwrap());

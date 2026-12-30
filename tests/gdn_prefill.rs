@@ -18,7 +18,7 @@ fn raw() -> Value {
 }
 
 fn plan_on(v: &Value, target: &Target) -> Plan {
-    plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), target, &PlanOpts { prefill_tokens: 16_384, ctx: 32_768, verify_rows: vec![] })
+    plan::build(&ModelSpec::from_json(&v.to_string(), None).unwrap(), target, &PlanOpts { prefill_tokens: 16_384, ctx: 32_768, verify_rows: vec![], mtp: None })
 }
 
 fn gdn() -> GdnPrefillPlan {
@@ -61,7 +61,7 @@ fn a_layer_the_kernel_cannot_run_gets_a_note_and_no_kernel() {
     assert!(refusal(&plan_on(&raw(), &small)).contains("it needs 94720 B of shared memory"));
 
     let dense = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
-    let p = plan::build(&dense, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![] });
+    let p = plan::build(&dense, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None });
     assert!(p.gdn_prefill.is_none() && !p.notes.iter().any(|n| n.contains("Gated DeltaNet prefill")));
 }
 

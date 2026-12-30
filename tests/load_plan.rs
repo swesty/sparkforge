@@ -500,7 +500,7 @@ fn decode_program_resolves_ple_from_the_checkpoint_module() {
     use sparkforge::engine::program::{DecodeProgram, Stage};
     let (spec, _) = tiny();
     let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
-        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] });
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None });
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
     assert_eq!(program.stages.iter().filter(|stage| matches!(stage.stage, Stage::Ple { .. }))
         .map(|stage| stage.stage).collect::<Vec<_>>(), [Stage::Ple { layer: 1 }]);
@@ -552,7 +552,7 @@ fn decode_memory_allocates_and_zeroes_on_gb10() {
     use sparkforge::engine::{binding::BoundDecode, memory::DecodeMemory, program::DecodeProgram};
     let (spec, ck) = tiny();
     let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
-        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] });
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None });
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
     let memory = DecodeMemory::prepare(&program, &BoundDecode::default(), &ck, PleMode::Disk, 128, 1, None).unwrap();
     let admission = memory.admit().unwrap();
@@ -586,7 +586,7 @@ fn decode_graph_replays_with_live_header_and_weight_addresses_on_gb10() {
     let plan = sparkforge::plan::build(
         &spec,
         &sparkforge::target::GB10,
-        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] },
+        &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None },
     );
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
     let entry = |name: &str, args| KernelEntry {
@@ -617,8 +617,8 @@ extern "C" __global__ void publish(const unsigned *pos, const unsigned char *wei
     let out = Arg::Output(Stage::Head, "logits");
     let bound = BoundDecode {
         launches: vec![
-            Launch { stage, kernel: &generated.kernels[0], args: vec![pos], pdl: false },
-            Launch { stage: Stage::Head, kernel: &generated.kernels[1], args: vec![pos, weight, out], pdl: true },
+            Launch { stage, kernel: &generated.kernels[0], args: vec![pos], grid: [1, 1, 1], pdl: false },
+            Launch { stage: Stage::Head, kernel: &generated.kernels[1], args: vec![pos, weight, out], grid: [1, 1, 1], pdl: true },
         ],
         ..Default::default()
     };
@@ -650,28 +650,10 @@ extern "C" __global__ void publish(const unsigned *pos, const unsigned char *wei
     }
 }
 
-/// The tiny hybrid config at the shapes the fused decode program takes (hidden 256: four streams
-/// of 256 for the HyperConnection down kernel, a 256-wide head).
-fn decodable_tiny_config() -> serde_json::Value {
-    use serde_json::json;
-    let mut config = common::tiny_config();
-    let text = config["text_config"].as_object_mut().unwrap();
-    for (name, value) in [
-        ("hidden_size", 256), ("head_dim", 128), ("moe_intermediate_size", 64),
-        ("shared_expert_intermediate_size", 64), ("linear_key_head_dim", 128),
-        ("linear_value_head_dim", 128), ("indexer_head_dim", 128),
-        ("hc_lowrank", 16), ("eos_token_id", 0),
-    ] {
-        text.insert(name.into(), json!(value));
-    }
-    text.get_mut("rope_parameters").unwrap()["mrope_section"] = json!([8, 4, 4]);
-    config
-}
-
 #[test]
 fn decode_memory_counts_a_prompt_chunk_and_refuses_one_with_missing_kernels() {
     use sparkforge::engine::{memory::{gather_bytes, DecodeMemory}, prefill::ChunkPlan, program::DecodeProgram};
-    let mut config = decodable_tiny_config();
+    let mut config = common::decodable_tiny_config();
     // The grouped prefill GEMMs need expert widths of whole 128s.
     for width in ["moe_intermediate_size", "shared_expert_intermediate_size"] {
         config["text_config"][width] = serde_json::json!(128);
@@ -682,7 +664,7 @@ fn decode_memory_counts_a_prompt_chunk_and_refuses_one_with_missing_kernels() {
     let resolved = resolve_checkpoint_dir(&dir).unwrap();
     let (spec, ck) = (spec_from_checkpoint(&resolved, None, None).unwrap(), Checkpoint::open_dir(&resolved).unwrap());
     let plan = sparkforge::plan::build(&spec, &sparkforge::target::GB10,
-        &sparkforge::plan::PlanOpts { prefill_tokens: 4096, ctx: 128, verify_rows: vec![] });
+        &sparkforge::plan::PlanOpts { prefill_tokens: 4096, ctx: 128, verify_rows: vec![], mtp: None });
     let generated = sparkforge::codegen::generate(&plan);
     let program = DecodeProgram::from_resolved_plan(&plan).unwrap();
     let bound = program.bind(&generated).unwrap();
@@ -716,7 +698,7 @@ fn flash_next_generate_replays_complete_graph_on_gb10() {
         return;
     }
 
-    let config = decodable_tiny_config();
+    let config = common::decodable_tiny_config();
     let spec = ModelSpec::from_json(&config.to_string(), None).unwrap();
     let ts = common::hybrid_tensors(&spec, "layers.1.ple", common::TINY_TABLE_ROWS);
     let dir = common::write_hybrid("generate", &config, &ts, &common::TINY_VOCAB_SIZES);
@@ -1179,7 +1161,7 @@ fn the_normal_test_matches_every_e4m3_byte() {
 /// them to `assemble`.
 fn decode_bindings(spec: &ModelSpec, storage: sparkforge::plan::Bf16Storage) -> Vec<sparkforge::engine::binding::Buffer> {
     use sparkforge::engine::program::DecodeProgram;
-    let p = sparkforge::plan::build_stored(spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] }, storage).unwrap();
+    let p = sparkforge::plan::build_stored(spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None }, storage).unwrap();
     let g = sparkforge::codegen::generate(&p);
     let program = DecodeProgram::build(&p, 1).unwrap();
     let bound = program.bind(&g).unwrap();
@@ -1192,7 +1174,7 @@ fn under_auto_a_kept_head_loads_as_stored_beside_packed_mixers() {
     use sparkforge::plan::Bf16Storage;
     // Hidden 256: the head (K = 256) has no by-lane layout, so `auto` keeps it; the residual of
     // 1,024 gets the 12-bit down kernel. The mixer matrices are trained-like so they pack.
-    let config = decodable_tiny_config();
+    let config = common::decodable_tiny_config();
     let s = ModelSpec::from_json(&config.to_string(), None).unwrap();
     let ts = common::hybrid_tensors(&s, "layers.1.ple", common::TINY_TABLE_ROWS);
     let d = common::write_hybrid("load-plan-auto", &config, &ts, &common::TINY_VOCAB_SIZES);
@@ -1202,7 +1184,7 @@ fn under_auto_a_kept_head_loads_as_stored_beside_packed_mixers() {
     let dir = resolve_checkpoint_dir(&d).unwrap();
     let (spec, ck) = (spec_from_checkpoint(&dir, None, None).unwrap(), Checkpoint::open_dir(&dir).unwrap());
     // The production path: plan, source, decode program, binding (`DecodeMemory::prepare`).
-    let p = sparkforge::plan::build_stored(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] }, Bf16Storage::Auto).unwrap();
+    let p = sparkforge::plan::build_stored(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None }, Bf16Storage::Auto).unwrap();
     let g = sparkforge::codegen::generate(&p);
     let program = DecodeProgram::build(&p, 1).unwrap();
     let bound = program.bind(&g).unwrap();
@@ -1236,7 +1218,7 @@ fn under_auto_a_kept_head_loads_as_stored_beside_packed_mixers() {
     verify(&mut Host, &ck, &packed, &bufs).unwrap();
     assert!(bufs[packed.buffers.iter().position(|b| b.name == HEAD).unwrap()] == tensor(&ck, HEAD));
     // `bf12` refuses the same checkpoint at planning, before any weight is read.
-    assert!(sparkforge::plan::build_stored(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![] }, Bf16Storage::Bf12).is_err());
+    assert!(sparkforge::plan::build_stored(&spec, &sparkforge::target::GB10, &sparkforge::plan::PlanOpts { prefill_tokens: 64, ctx: 128, verify_rows: vec![], mtp: None }, Bf16Storage::Bf12).is_err());
 }
 
 #[test]

@@ -33,7 +33,7 @@ fn fx() -> &'static Fixture {
     static F: OnceLock<Fixture> = OnceLock::new();
     F.get_or_init(|| {
         let s = ModelSpec::from_json(&std::fs::read_to_string("configs/qwen3.8-flash-next-nvfp4.json").unwrap(), None).unwrap();
-        let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: WIDTHS.to_vec() });
+        let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: WIDTHS.to_vec(), mtp: None });
         let g = codegen::generate(&p);
         let e = Engine::load(&g, CUDA_INCLUDE).expect("Flash Next's kernels compile and load");
         Fixture { p, g, e }
@@ -186,7 +186,7 @@ fn a_moe_layer_whose_tiles_do_not_fill_whole_blocks_keeps_the_one_token_bits() {
             text.insert(key.into(), serde_json::json!(value));
         }
         let s = ModelSpec::from_json(&config.to_string(), None).unwrap();
-        let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![2, 3, 5, 8] });
+        let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![2, 3, 5, 8], mtp: None });
         let f = p.moe_layer.as_ref().and_then(|l| l.mixed.as_ref()).expect("the mixed MoE layer is planned");
         assert!(f.gu_splits > 1 && p.moe_mixed_widths.iter().any(|w| (inter / 64 * w.u_max) % 8 != 0) && (hidden / 64) % 8 != 0, "blocks span splits and groups");
         let g = codegen::generate(&p);

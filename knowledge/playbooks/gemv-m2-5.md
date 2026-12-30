@@ -5,10 +5,11 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
+MTP round rows added 2026-12-29 from SHA-775's runs (sparkforge `410a89b` and `510ed78`; no new search of published work).
 Last checked: 2026-12-29 (the width kernels at M = 2..8 made faster, SHA-1432, at sparkforge `48e8646`; no new search of published work; the
 same day: a 4-bit `lm_head` for drafts, SHA-781, on its branch over sparkforge `b68af51`; pull requests from
 2026-12-27 looked up, no newer few-row NVFP4 GEMV found for sm_121); before that 2026-12-28 (the HC down width kernels split in two, SHA-1336, on its branch over sparkforge `ddcbba7`; no new search
-of published work; before that 2026-12-27: a BF16 tensor-core MXFP8 GEMV measured against sparkforge `04ed560` in SHA-1313, published
+of published work; before that 2026-12-27: SHA-775's planning check at sparkforge `8f9d730` added "Which k?" below; a BF16 tensor-core MXFP8 GEMV measured against sparkforge `04ed560` in SHA-1313, published
 work looked up for 2026-12-18 to 2026-12-27; the 12-bit HC down width kernel re-timed after its merge, sparkforge
 `2bb62e4`; runs on spark-5 that day; before that 2026-12-25: the SHA-1322 branch at `1771199`, runs on spark-5 that day; before that
 2026-12-24: sparkforge SHA-979 branch at `850c42e` with main `0aec3f1` merged in, runs on spark-5 that day; before that 2026-12-21 at `66d0bb4`, and 2026-12-18 at
@@ -31,7 +32,7 @@ gather also need M > 1 work, owned by SHA-775, not here.
 
 **Width variants for M = 2..8 of every Flash Next decode GEMV class, behind `--verify-rows`** (code: SHA-979 branch,
 `plan_gemv_width`, `plan_moe_router_width` and `plan_moe_mixed_width` in `src/plan.rs`, `width_kernels` in
-`src/codegen.rs`). Nothing in the engine launches them yet: SHA-775 (MTP) and SHA-884 (DFlash2) wire them in. With no
+`src/codegen.rs`). `generate --mtp`'s verify pass runs them (SHA-775), except `gdn_recurrence_m<M>`; SHA-884 (DFlash2) is to use them too. With no
 `--verify-rows` the plan, source and cache key are byte-identical to a build without the option (code: tests
 `no_widths_plans_and_generates_what_main_did`, `widths_leave_every_m1_kernel_unchanged`).
 
@@ -513,6 +514,49 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
 - **Does a verify step cost close to its byte floor?** Its floor at U = 33 is about 39.6 ms at 262.6 GB/s against
   27.9 ms for a plain step (unverified arithmetic). Answered only once the variants exist; measure the M = 5 step in a
   node-level trace and rank by overlap windows as at M = 1.
+- **Which k on GB10? (SHA-775, 2026-12-27.)** A speculative round costs k drafts plus one verify at width k + 1, and
+  emits the acceptance length AL(k) tokens. The terms, each with how it is known:
+  - **Verify widened GEMV classes**, isolated sums under `auto`: 34.57 / 38.55 / 44.50 / 48.76 ms at width 2 / 3 / 4 / 5
+    (measured: probes:runs/2026-12-27-SHA-1322-widths-auto-merged-retime). The same run puts one token's sum at 28.55 ms.
+  - **The rest of a row** (attention, indexer, GDN recurrence, norms) has no width kernel; looping the M = 1 kernels
+    costs about 2.0 ms per row: `gdn_recurrence` 31.6 µs × 36, `qsa_sparse_attention` 32.9 µs × 12, indexer prep and
+    select about 0.2 ms at short context; norms, RoPE and residual adds are untimed (measured rows from the same run; the
+    sum is unverified). Check: 28.55 + 2.0 ms is within 1 ms of the measured 31.47–31.78 ms plain 4K step (PR #157).
+  - **A draft** is about 4.9 ms: the 12-bit `lm_head` at M = 1, 3.8–4.2 ms (measured, PR #157 and the run above), plus
+    the MTP layer, about 0.7 ms as the sum of one QSA layer's and one MoE layer's rows, 3 HC mixers and the two
+    2,560 × 2,560 input projections (unverified sum), plus `argmax_advance`.
+  - **AL(k)** = 1.78 / 2.35 / 2.74 / 3.03 for k = 1..4, from vLLM's per-position acceptance on the fleet suite
+    ([sampler.md](sampler.md#how-mtp-changes-the-sampler); unverified for sparkforge's own drafts).
+
+  Model (unverified inference from those terms): tok/s ≈ AL(k) / (4.9 k + G(k + 1) + 2.0 (k + 1)) gives 40.9 / 43.1 /
+  40.8 / 38.7 tok/s at k = 1 / 2 / 3 / 4 (rounds of 43.5 / 54.3 / 67.2 / 78.4 ms), against 31.6 for plain decode and vLLM's measured 51.60 at k = 4. On these
+  numbers k = 2 wins, and k = 4, the ticket's choice, is the slowest of the four. The draft `lm_head` is 15–20% of a
+  round; cut to about 0.5 ms (a truncated draft head, SHA-781) the model gives 48–50 tok/s at k = 2–3. What would change
+  it: an in-graph verify that overlaps better or worse than the isolated sum, a cheaper per-row rest once attention or
+  the recurrence is widened, and sparkforge's real AL(k). Decision experiment (SHA-775, stops the `:8112` lane): a
+  node-level trace of the greedy verify step at widths 3 and 5 and of one draft, then recompute the model; then measure
+  AL(k) and tok/s at k = 1..4 on the fleet A/B prompts and pick k by tok/s.
+
+  **Measured at k = 4 (SHA-775, 2026-12-29; only k = 4 was run).** On the 8 A/B prompts at 384 tokens, `--mtp 4`
+  decodes at 42.59 tok/s with 3.004 tokens per round, against 31.36 for plain decode in the same session (measured:
+  probes:runs/2026-12-29-SHA-775-tbt-mtp4-p0 to -p7 and tbt-plain-p0 to -p7, sparkforge `510ed78`, token-by-token
+  ingest; 7 of 8 MTP runs and 6 of 8 plain runs quiet by `env.txt`). vLLM's 51.60 on the same suite is still 21%
+  ahead. The round trace (measured shares with PDL overlap removed, probes:SHA-775-mtp/round-shares.txt; `cpu_shared:
+  yes` from nsys itself, so planning only) splits a 73.3 ms round as: verify width kernels and accept 45.95 ms (62.7%;
+  `moe_mixed_gate_up_m5` alone 13.7 ms), the four draft `lm_head` reads 16.28 ms (22.2%), the per-row verify kernels
+  5.96 ms (8.1%), the rest of the drafts and the catch-up 4.06 ms (5.5%), `state_select` 1.02 ms (1.4%). Against the
+  model above: a draft costs about 5.1 ms (16.28 + 4.06 over 4; modelled 4.9), the per-row rest about 1.2 ms a row
+  (modelled 2.0), and the in-graph width-5 verify about 46 ms with `lm_head_m5` (modelled 48.76 as an isolated sum).
+  AL(4) on our drafts is 3.00, within 1% of vLLM's 3.03 (sampler.md). The draft `lm_head` is the largest single cut
+  (SHA-781); the model's k = 2 question stays open until widths 3 and 4 are traced in the graph.
+
+  **The MTP layer's own GEMVs**, cold-L2 isolated medians in µs (GB/s) at M = 1 / the catch-up width / 8 (measured:
+  probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows)): `gemv_mtp_fc_embedding` 57.0 (230) / 67.4 (194, M = 5) / 81.2 (161); `gemv_mtp_fc_hidden` 55.5 (236) /
+  63.4 (207, M = 4) / 91.3 (144); `gemv_mtp_qsa_in_proj` 289.8 (246) / 300.4 (238) / 323.3 (221); `gemv_mtp_qsa_o_proj`
+  131.8 (239) / 154.2 (204) / 216.4 (145); `gemv_mtp_hc_up` 29.9 / 32.4 / 36.3; `gemv_mtp_hc_down_inject` 31.3 / 35.5 /
+  40.2; `gemv_mtp_hc_down_final` 30.9 / 34.9 / 40.3 (the three mixers 26.6–26.9 µs PDL-chained at M = 1). The MTP
+  layer's MoE with the BF16 shared expert: 162.2 µs at M = 1 over recorded routes; 440.2 µs at M = 5, 1.84× faster
+  than 5 single rows (811.0), and 759.9 µs at M = 8 (1.74×). `gemv_lm_head_m5` 4,092.3 µs (233 GB/s).
 
 ## Measuring a verify GEMV on GB10
 

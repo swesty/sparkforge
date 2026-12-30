@@ -46,6 +46,37 @@ pub fn cutoff_ties(logits: &[f32], ids: &[u32]) -> Vec<usize> {
     (0..logits.len()).filter(|&e| !ids.contains(&(e as u32)) && rank_order(logits[e]) >= cut).collect()
 }
 
+/// How an expert selection `got` (a GPU's) matches the reference selection `ids_ref`, judged on
+/// the reference logits: a label and whether it passes. It passes when `got` names `ids_ref.len()`
+/// distinct experts that are all in range, and the two sets are equal or differ only at a near-tie:
+/// every expert one set has and the other lacks has a logit within `tie` x the largest |logit| of
+/// the reference's last selected logit. That bounds both the experts the GPU added and the ones it
+/// dropped, so a missing highest-ranked expert fails even when its replacement sits at the cut.
+pub fn routing_matches(logits: &[f64], ids_ref: &[u32], got: &[u32], tie: f64) -> (String, bool) {
+    if got.len() != ids_ref.len() {
+        return (format!("{} EXPERTS FOR THE TOP {}", got.len(), ids_ref.len()), false);
+    }
+    if let Some(&i) = got.iter().find(|&&i| i as usize >= logits.len()) {
+        return (format!("EXPERT {i} PAST {}", logits.len()), false);
+    }
+    if let Some((n, &i)) = got.iter().enumerate().find(|&(n, i)| got[..n].contains(i)) {
+        return (format!("EXPERT {i} SELECTED TWICE (slot {n})"), false);
+    }
+    let Some(&last) = ids_ref.last() else { return ("no experts".into(), true) };
+    let (cut, scale) = (logits[last as usize], logits.iter().fold(0f64, |s, &l| s.max(l.abs())));
+    let added: Vec<u32> = got.iter().copied().filter(|i| !ids_ref.contains(i)).collect();
+    let dropped: Vec<u32> = ids_ref.iter().copied().filter(|i| !got.contains(i)).collect();
+    if added.is_empty() {
+        return ("same experts".into(), true);
+    }
+    let near = |i: &u32| (logits[*i as usize] - cut).abs() <= tie * scale;
+    if added.iter().chain(&dropped).all(near) {
+        (format!("{} expert(s) differ at a near-tie", added.len()), true)
+    } else {
+        (format!("{} EXPERT(S) DIFFER: added {added:?}, dropped {dropped:?}", added.len()), false)
+    }
+}
+
 /// Fewest expert sets the MoE layer bench rotates over when the model has the experts for them. 3 x L2 of other
 /// weights between two reads of a set does not empty GB10's L2: over 3 sets of Flash Next's experts (98 MB), gate/up and
 /// down take 124.1 us, over 16 136.7 us and over 48 138.2 us.

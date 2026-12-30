@@ -119,7 +119,7 @@ warp in place of 4. A lane adds its chunks in the same order at any unroll, so t
 
 - [Bits that depend on the compiler, as in D6] -> the bitwise row checks run at every width from 2 to 8.
 - [A reader of the GDN state forgets the fold] -> the log and the fold are in the manifest entry's description, and the check in D4
-  covers every accepted count. No engine code on `main` uses the width kernels yet.
+  covers every accepted count. `generate --mtp` on `main` runs the other width kernels, but not this one.
 - [The f64 fallback is rarely run] -> crafted rows that need it are checked against the one-token kernel.
 - [Conflicts with the open speculative-decoding branch] -> entry names and arguments of existing width kernels stay as they are.
 
