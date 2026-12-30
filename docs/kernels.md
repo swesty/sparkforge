@@ -340,17 +340,18 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   prompt's last chunk the final mixer and the head run on its last row with decode's kernels; every other stage has a chunk
   kernel. `generate` runs its prompt this way, in chunks of up to 16,384 tokens. Each chunk is captured as one CUDA graph at
   its own token count and launched once, while the host reads the next chunk's PLE rows. `--token-by-token` runs the prompt
-  through the decode graph instead, as before; it is the reference for decode's own arithmetic. **Two stages do not compute decode's function**, because a chunk's GEMMs round activations as the checkpoint was
+  through the decode graph instead, as before; it is the reference for decode's own arithmetic. **Three stages do not compute decode's function.** A chunk's GEMMs round activations as the checkpoint was
   quantized and decode's GEMVs keep them in BF16: GDN's and QSA's projections (FP8 against BF16) and the routed experts (FP4
-  against BF16). `tests/prefill_chunk.rs` therefore compares the runner, on a small random model with the routed experts zeroed,
-  with decode's kernels run token by token on projection inputs that host code rounded to FP8. On spark-5 layer 0's state agrees
-  within 0.0005 of its rms, and the logits at the last token and after 7 more within 0.021. Against decode as it runs, the
-  logits differ by up to 0.22, and rounding decode's own inputs gives the same 0.22. The routed experts are compared with a
+  against BF16). The one-pass mixer applies its norm factor after a BF16 rounding, and decode before it (SHA-1430). `tests/prefill_chunk.rs` therefore compares the runner, on a small random model with the routed experts zeroed,
+  with decode's kernels run token by token on projection inputs that host code rounded to FP8 and on the one pass's sums, also from host code. On spark-5 layer 0's state agrees
+  within 0.0005 of its rms, and the logits at the last token and after 7 more within 0.023. Against decode as it runs, the
+  logits differ by up to 0.27, and decode with those roundings by up to 0.26. The routed experts are compared with a
   **W4A4 reference**: decode's own MoE kernels with the experts' inputs rounded to FP4 by host code. Given the rows that a chunk's
-  MoE stages read, the reference is 0.019 to 0.021 of the output's rms from what the chunk wrote, in every layer, and decode's
+  MoE stages read, the reference is 0.021 to 0.023 of the output's rms from what the chunk wrote, in every layer, and decode's
   W4A16 is 0.10 to 0.11 from it. Whole prompts agree less, because a difference of under 1% in an expert layer's input can move FP4
-  codes or pick another expert at a near tie: with random experts in all four layers, the logits differ by 0.14 to 0.20 of what the
-  experts add, against 0.32 for W4A16, and with experts in one later layer by 0.12 to 0.15. `ChunkRunner::run_watched` hands a check each stage's buffers while they hold its values.
+  codes or pick another expert at a near tie: with random experts in all four layers, the logits differ by a median of 0.20 of what the
+  experts add (12 prompts), and with experts in one layer by 0.03 to 0.11. Single prompts range further, with the exact mixer as much as
+  with the one pass, so the test judges medians. `ChunkRunner::run_watched` hands a check each stage's buffers while they hold its values.
 
   **On the checkpoint** (spark-5, 2026-12-29, `68e7b0e`; 100 and 1,024 tokens at `3a4e7de`, whose Flash Next kernels are the same byte for
   byte; sparkforge-probes `SHA-1361-flash-next-prefill`, `checkpoint/layers-full.log` and `layers-main.log`): distances of a chunk's layers
