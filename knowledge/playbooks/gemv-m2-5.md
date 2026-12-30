@@ -5,6 +5,7 @@ Author: swesty
 
 # Playbook: decode GEMVs for 2 to 5 token rows (MTP verify)
 
+MTP rounds with the 4-bit draft head added 2026-12-30 from SHA-1484's runs (sparkforge `55547ff`; no new search of published work).
 MTP round rows added 2026-12-29 from SHA-775's runs (sparkforge `410a89b` and `510ed78`; no new search of published work).
 Last checked: 2026-12-29 (the width kernels at M = 2..8 made faster, SHA-1432, at sparkforge `48e8646`; no new search of published work; the
 same day: a 4-bit `lm_head` for drafts, SHA-781, on its branch over sparkforge `b68af51`; pull requests from
@@ -562,8 +563,20 @@ it is still "not yet tried on GB10" in sparkforge until a probe here reproduces 
   `gdn_in_proj` 7.69 to 7.21, `gdn_out_proj` 3.04 to 2.67, `hc_up` 3.17 to 2.92, `qsa_o_proj` 1.02 to 0.85, the router 1.43 to 1.27. The
   one-token `gdn_recurrence`, unchanged and still launched five times a layer, went from 4.22 to 3.70: exclusive time gives an overlap to the
   kernel that started first, so part of a neighbour's saving shows up there (inference).
-  AL(4) on our drafts is 3.00, within 1% of vLLM's 3.03 (sampler.md). The draft `lm_head` is the largest single cut
-  (SHA-781); the model's k = 2 question stays open until widths 3 and 4 are traced in the graph.
+  AL(4) on our drafts is 3.00, within 1% of vLLM's 3.03 (sampler.md).
+
+  **The drafts on the 4-bit `lm_head` copy (SHA-1484, 2026-12-30).** Same 8 prompts, both heads in alternating order at `55547ff`, which lacks SHA-1432's
+  kernels: 42.59 to 49.52 tok/s, 75.3 to 64.6 ms a round, 3.004 and 3.010 tokens a round, ids equal to plain decode's with both (measured:
+  probes:runs/2026-12-30-SHA-1484-tbt-on-p0 to -p7 and -tbt-off-p0 to -p7). `gpu_shared: no` in all 16; `cpu_shared: yes` in 7, from readings
+  that ended at least 30 s before the run did, before its 6 to 13 s of decode. In the trace the four draft heads go from 16.28 ms (SHA-775's trace)
+  to 6.35 and no other group moves by more than 0.05 ms (measured shares, planning only: probes:runs/2026-12-30-SHA-1484-round-nsys). vLLM's round on
+  the suite averages 62.0 ms (measured, AL over tok/s of 16 requests: probes:SHA-884-dflash2-acceptance/results/run1/mtp4-live.json).
+  Together with SHA-1432's 3.9 to 4.5 ms a round, that puts sparkforge at 60 to 61 ms and about 53 tok/s (unverified: the two were never timed together).
+
+  **k is open again (unverified).** A draft now costs about 2.6 ms (6.35 + 4.02 over 4) where it cost 5.1, but the verify pass still grows by several ms a
+  row, so on prompts that accept little a smaller k may win. With 7.5 ms for a draft and its row, an assumption, the per-position acceptance above gives
+  52.6 / 53.9 / 52.7 tok/s at k = 2 / 3 / 4, and 1 to 2 drafts best on prose. Decision experiment: `generate --mtp 2`, `3` and `4` on the 8 prompts, alternating, after
+  SHA-1432's kernels; it stops the `:8112` lane.
 
   **The MTP layer's own GEMVs**, cold-L2 isolated medians in µs (GB/s) at M = 1 / the catch-up width / 8 (measured:
   probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows)): `gemv_mtp_fc_embedding` 57.0 (230) / 67.4 (194, M = 5) / 81.2 (161); `gemv_mtp_fc_hidden` 55.5 (236) /

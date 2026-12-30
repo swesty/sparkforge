@@ -50,11 +50,12 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
   kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
   chunk. A prompt's output can differ from run to run at temperature 0, most likely because the routed experts' rows are added in the order they finish in (not confirmed).
-- **Speculative decoding** (SHA-775): `generate --mtp 4 --token-by-token` decodes the fleet's 8 A/B prompts at
-  42.7 tok/s (29.8 to 57.1 by prompt) against vLLM's native MTP k=4 at 51.6, with the same acceptance by draft position
-  (0.761 / 0.562 / 0.409 / 0.281 against 0.778 / 0.567 / 0.398 / 0.287) and the same output ids as plain decode. With
-  the prompt in chunks (the default) it reaches 42.5 tok/s with acceptance 0.787 / 0.572 / 0.411 / 0.281. A round's 5-row verify pass is 63% of it and the drafts' `lm_head` reads 22% (SHA-781's 4-bit copy reads it in 1.49 ms instead of 3.75–3.86).
-  Timed at `aa5fe9b` ([docs/performance.md](docs/performance.md), section 1).
+- **Speculative decoding** (SHA-775, SHA-1484): `generate --mtp 4 --token-by-token` decodes the fleet's 8 A/B prompts at
+  49.5 tok/s (35.4 to 66.2 by prompt) against vLLM's native MTP k=4 at 51.6, with the same acceptance by draft position
+  (0.762 / 0.563 / 0.404 / 0.281 against 0.778 / 0.567 / 0.398 / 0.287) and the same output ids as plain decode. With
+  the prompt in chunks (the default) it reaches 48.5 tok/s. Drafts are scored with a 4-bit copy of `lm_head`; with the full
+  head the same build reaches 42.6. Timed at `55547ff`, before SHA-1432's faster verify kernels merged
+  ([docs/performance.md](docs/performance.md), section 1).
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
   (SHA-916), kernels for 2 to 8 rows at once (SHA-979, SHA-1432), the prompt kernels above, prompt chunks in `generate`, and MTP
   speculative decoding (SHA-775).
@@ -180,8 +181,8 @@ nothing falls back on its own (rerun with `--bf16-storage checkpoint`).
 `--draft-head` (on `plan`, `emit`, `verify` and `load-weights`; off by default) adds a 4-bit (NVFP4) copy of a BF16
 `lm_head` for a speculative drafter to read, quantized while the checkpoint loads. The model's own head is unchanged and
 still picks every emitted token, so a worse draft costs an accepted token and never changes the output. On Flash Next the
-copy is 357.6 MB, against 955.5 MB for the 12-bit head. `generate` has no option yet: only
-`verify --drafter` reads the copy.
+copy is 357.6 MB, against 955.5 MB for the 12-bit head. `verify --drafter` reads the copy, and so does
+`verify --mtp`. `generate --mtp` makes its own without this flag (`--mtp-draft-head`, below).
 
 `verify <target config> --drafter configs/qwen3.8-flash-next-dflash2.json` checks the kernels of the DFlash2 block drafter
 against the target, and with `--bench` times its draft pass: 6.0 ms for 4 drafts with `--draft-head`.
@@ -223,7 +224,8 @@ numbers recorded in the PR. CI has no GPU: it runs only
     model.
   - `--mtp-draft-head on|off`: whether drafts are scored with a 4-bit copy of `lm_head`, made while the model loads
     (0.36 GB more GPU memory), instead of the full head. On by default. The full head still checks every draft, so
-    greedy output is the same either way. A model that cannot have the copy uses the full head and says why.
+    greedy output is the same either way. On Flash Next it takes 10.4 to 11.8 ms off each round of about 75, with the same
+    acceptance. A model that cannot have the copy uses the full head and says why.
   - Speculation needs the PLE table resident in GPU memory (`--ple resident`, the default with `--mtp`). With
     `--ple disk` it is turned off with a message, and decode runs one token a step. Resident, the load copies about
     105 GB and left 17.7 GiB of MemAvailable on spark-5 (probes `runs/2026-12-27-SHA-775-ple-resident-fit`), so

@@ -32,6 +32,9 @@ The copy cannot change greedy output, only which drafts are accepted, so the fas
 measurement supports it. A model whose head is tied or already quantized cannot have the copy; `generate` prints why and
 uses the full head, because the user asked for speculation, not for the copy. `--mtp-draft-head on` behaves the same.
 
+**Settled 2026-12-30: on.** On the 8 prompts at `55547ff` the copy takes a round from 75.3 to 64.6 ms and decode from 42.59 to 49.52 tok/s,
+with 3.010 tokens a round against 3.004 (sparkforge-probes `runs/2026-12-30-SHA-1484-*`).
+
 ## Risks
 
 - **Fewer accepted drafts cost more than the reads save.** Measured on the 8 prompts, both heads in one session, before
