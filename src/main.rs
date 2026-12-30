@@ -17,6 +17,11 @@ enum Fmt { Auto, Bf16, W4a16, Nvfp4 }
 #[derive(Clone, Copy, ValueEnum)]
 enum PleArg { Disk, Resident }
 
+/// An option that is turned on or off.
+#[cfg(feature = "cuda")]
+#[derive(Clone, Copy, ValueEnum)]
+enum Switch { On, Off }
+
 /// `--bf16-storage`: how BF16 decode matrices are held in GPU memory.
 #[derive(Clone, Copy, ValueEnum)]
 enum Storage {
@@ -258,7 +263,8 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         bench_prefill: Vec<usize>,
         /// Flash Next: ingest the prompt with one decode step per token instead of prompt chunks. Slow,
-        /// and not the same arithmetic: decode keeps activations in BF16 that chunks round to FP8 and FP4
+        /// and not the same arithmetic: decode keeps activations in BF16 that chunks round to FP8 and FP4.
+        /// With --mtp, the MTP prefill then runs beside each step instead of after the chunks
         #[arg(long)]
         token_by_token: bool,
         /// Flash Next: run the prompt's HyperConnection combine and down product in two kernels, which
@@ -269,7 +275,8 @@ enum Cmd {
         #[arg(long, default_value = "/usr/local/cuda/include")]
         cuda_include: String,
         /// Also write the --bench-ctx timings (every step, median, tok/s, ceiling) and the
-        /// environment as JSON to this path
+        /// environment as JSON to this path; with --mtp, the speculative run's report (tok/s,
+        /// rounds, mean emitted per round, acceptance by draft position, output ids)
         #[arg(long)]
         json: Option<PathBuf>,
         /// Flash Next: capture the decode graph with plain edges only, so no kernel starts before
@@ -287,12 +294,25 @@ enum Cmd {
         /// position's top-1 token, the logprob of the token a decode consumed or a score names and,
         /// on request, the residual stream at every layer boundary. Protocol: `sparkforge::serve`.
         /// Diagnostics go to stderr.
-        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "token_by_token", "hc_exact", "json", "no_pdl"])]
+        #[arg(long, conflicts_with_all = ["tokens", "steps", "temperature", "seed", "check", "tokenizer", "bench_ctx", "bench_prefill", "token_by_token", "hc_exact", "json", "no_pdl", "mtp", "mtp_index_share", "ple"])]
         serve_steps: bool,
         /// With --serve-steps: positions the KV cache holds, the longest prefill plus its decode
         /// steps [default: 8192, or max_position_embeddings if smaller]
         #[arg(long)]
         capacity: Option<usize>,
+        /// Flash Next: speculative decoding with K drafts per round (1 to 4) from the checkpoint's
+        /// MTP layer, verified in one K + 1 row pass. Needs the PLE table resident. Prints, and with
+        /// --json writes, time to first token, tok/s, rounds and acceptance by draft position
+        #[arg(long, value_name = "K")]
+        mtp: Option<u32>,
+        /// With --mtp: whether drafts after the first in a round reuse the first draft's indexer
+        /// selection [default: the checkpoint's `index_share_for_mtp_iteration`, on when it is not
+        /// set, as vLLM serves Flash Next]
+        #[arg(long, value_enum, value_name = "on|off")]
+        mtp_index_share: Option<Switch>,
+        /// Flash Next: where the PLE n-gram table lives [default: resident with --mtp, else disk]
+        #[arg(long, value_enum)]
+        ple: Option<PleArg>,
     },
     /// The onboarding judge's null responder: answer each step-pipe request on stdin at once,
     /// computing nothing, so the judge can time the pipe itself (`sparkforge::judge::timing`).
@@ -322,6 +342,102 @@ fn parse_temperature(value: &str) -> std::result::Result<f32, String> {
 struct Sampling {
     temperature: f32,
     seed: Option<u64>,
+}
+
+/// `generate --mtp`: plans, binds and admits speculative decode before CUDA starts (task 2.2; spec
+/// weight-loading), so a load that does not fit is refused before any weight is copied; then loads
+/// the model, captures the step and every speculative program, takes the prompt in chunks with
+/// the MTP prefill after it (task 5.5, design D7; with `token_by_token`, one target step per
+/// position with the MTP prefill beside it, task 5.2) and runs rounds in batches, reading the result
+/// ring once per batch (task 5.3, D8). Prints, and with `--json` writes, the throughput and
+/// acceptance (spec speculative-decoding).
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn speculate_flash_next(
+    spec: &ModelSpec, checkpoint: &sparkforge::weights::Checkpoint, open_secs: f64, prompt: &[u32], steps: usize,
+    tokenizer: Option<&std::path::Path>, token_by_token: bool, hc_exact: bool, cuda_include: &str, sampling: Sampling, pdl: bool, storage: plan::Bf16Storage,
+    drafts: u32, index_share: bool, json: Option<(&std::path::Path, &[&std::path::Path])>,
+) -> Result<()> {
+    use anyhow::Context;
+    use sparkforge::engine::{memory::DecodeMemory, prefill::{ChunkPlan, CHUNK_TOKENS}, program::DecodeProgram, speculate};
+    anyhow::ensure!(!prompt.is_empty() && steps > 0, "need a prompt and at least one step");
+    anyhow::ensure!(prompt.iter().all(|&t| t < spec.vocab), "a prompt token is past the vocabulary of {}", spec.vocab);
+    let capacity = u32::try_from(prompt.len().checked_add(steps - 1)
+        .ok_or_else(|| anyhow::anyhow!("Flash Next decode capacity overflows"))?)?;
+    let room = capacity.checked_add(drafts + 1).filter(|&r| r <= spec.max_pos).ok_or_else(|| anyhow::anyhow!(
+        "{capacity} positions and {} provisional ones exceed max_position_embeddings {}", drafts + 1, spec.max_pos))?;
+    let plan = plan::build_stored(spec, &GB10, &plan::PlanOpts { prefill_tokens: CHUNK_TOKENS, ctx: room, verify_rows: vec![], mtp: Some(drafts) }, storage)?;
+    let plan = if hc_exact { plan.with_hc_exact()? } else { plan };
+    for note in plan.notes.iter().filter(|n| n.starts_with("BF16 storage")) {
+        println!("{note}");
+    }
+    let manifest = codegen::generate(&plan);
+    let program = DecodeProgram::from_resolved_plan(&plan)?;
+    let sample = sampling.temperature > 0.0;
+    let bound = program.bind_speculation(&manifest, sample, index_share)?;
+    // The step's own launches, which prompt chunks read (the graph's main capture).
+    let step = program.bind_with_sampling(&manifest, sample)?;
+    let memory = if token_by_token {
+        DecodeMemory::prepare_round(&program, &bound, checkpoint, capacity)?
+    } else {
+        let chunk = ChunkPlan::new(&program, &step, u32::try_from(prompt.len())?).and_then(|chunk| chunk.require_complete().map(|()| chunk))
+            .context("this model's prompt cannot run in chunks; --token-by-token ingests it with decode's kernels")?;
+        println!("prefill plan: chunks of up to {} tokens, the MTP prefill after them", chunk.tokens());
+        DecodeMemory::prepare_round_chunked(&program, &bound, checkpoint, capacity, chunk, u32::try_from(prompt.len())?)?
+    };
+    let seed = if sample {
+        use std::io::Read;
+        Some(match sampling.seed {
+            Some(seed) => seed,
+            None => {
+                let mut bytes = [0; 8];
+                std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+                u64::from_le_bytes(bytes)
+            }
+        })
+    } else {
+        None
+    };
+    let decoder = tokenizer.map(sparkforge::tokenizer::Decoder::from_file).transpose()?;
+    let admission = memory.admit()?;
+    println!("--mtp {drafts} (index sharing {}): admitted {:.2} GiB of weights (PLE table resident) and {:.2} GiB of arena ({} positions, {} state slots)",
+        if index_share { "on" } else { "off" }, gib(memory.weights().bytes), gib(memory.arena().bytes()), room, drafts + 2);
+    let engine = sparkforge::runtime::Engine::load(&manifest, cuda_include)?;
+    // SAFETY: everything below runs on the engine's one new stream. cudarc's events would be recorded
+    // inside the prompt chunks' graphs.
+    unsafe { engine.ctx().disable_event_tracking() };
+    let engine = engine.on_new_stream()?;
+    let stream = engine.stream().clone();
+    let device = memory.allocate(&stream, checkpoint, &admission)?;
+    println!("load: checkpoint opened in {open_secs:.1} s, weights copied in {:.1} s and read back in {:.1} s",
+        device.weights.load_secs, device.weights.verify_secs);
+    // The binders and the arena use the same manifest, exact checkpoint, and address layout.
+    let (mut graph, programs) = unsafe { speculate::capture(&engine, stream, &program, &manifest, &memory, device, sample, index_share, pdl)? };
+    // The chunks' own memory is allocated under the same admission, which the run lets go after it.
+    let mut chunked = speculate::Chunked { engine: &engine, generated: &manifest, step: &step, admission: Some(admission) };
+    if let Some(seed) = seed {
+        println!("temperature: {}, seed: {seed}", sampling.temperature);
+    }
+    if let Some(decoder) = &decoder {
+        println!("prompt ({} tokens): {:?}", prompt.len(), decoder.decode(prompt));
+    }
+    let sampled = seed.map(|seed| speculate::Sampled { temperature: f64::from(sampling.temperature), seed });
+    // The capacity holds the prompt and every output token, and the plan's room the round's
+    // provisional positions past them.
+    let run = unsafe { speculate::run(&mut graph, programs, &program, &memory, checkpoint, prompt, steps, sampled, &[], Some(&mut chunked))? };
+    let mut report = sparkforge::speculation::SpecReport::new(drafts, index_share, sampling.temperature, seed, prompt.len(),
+        run.ttft_secs * 1e3, run.mtp_secs.map(|s| s * 1e3), run.first, &run.outcome, run.decode_secs);
+    for line in report.lines() {
+        println!("{line}");
+    }
+    if let Some(decoder) = &decoder {
+        println!("output: {:?}", decoder.decode(&report.output));
+    }
+    if let Some((path, inputs)) = json {
+        report.env = Some(sparkforge::runtime::cuda_env(engine.ctx()));
+        sparkforge::results::write_json(path, inputs, &report)?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
@@ -546,9 +662,17 @@ fn serve_steps(dir: &std::path::Path, capacity: Option<usize>, cuda_include: &st
     sparkforge::serve::serve(sparkforge::serve::Dense::new(&mut rt, m), std::io::stdin().lock(), std::io::stdout().lock())
 }
 
+/// `generate`'s speculation options, decided against the checkpoint by `speculation::choose`.
+#[cfg(feature = "cuda")]
+struct Speculate {
+    mtp: Option<u32>,
+    index_share: Option<bool>,
+    ple: sparkforge::load_plan::PleMode,
+}
+
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], token_by_token: bool, hc_exact: bool, cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage) -> Result<()> {
+fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, tokenizer: Option<&std::path::Path>, bench_ctx: &[usize], bench_prefill: &[usize], token_by_token: bool, hc_exact: bool, cuda_include: &str, sampling: Sampling, json: Option<&std::path::Path>, pdl: bool, storage: plan::Bf16Storage, speculate: Speculate) -> Result<()> {
     use sparkforge::forward::{prefill_bytes, runtime_bytes, Kernels, PrefillKernels, Runtime};
     use sparkforge::reference::{decode_step, CheckpointWeights, KvCache};
     use sparkforge::verify::{bf2f, max_err_scaled, TOL};
@@ -557,8 +681,19 @@ fn generate(dir: &std::path::Path, prompt: &[u32], steps: usize, check: usize, t
     if let Some(path) = json {
         sparkforge::results::refuse_input(path, &inputs)?;
     }
+    // Before the checkpoint is opened, and whether or not speculation then runs.
+    sparkforge::speculation::refuse_with_mtp(speculate.mtp, check, bench_ctx, bench_prefill)?;
     let opened = std::time::Instant::now();
     let (spec, ck) = open_checkpoint(dir)?;
+    // Before any weight is read, so a refusal costs nothing (spec speculative-decoding).
+    match sparkforge::speculation::choose(&spec, speculate.mtp, speculate.index_share, speculate.ple)? {
+        sparkforge::speculation::Decode::Plain { reason: Some(reason) } => eprintln!("{reason}"),
+        sparkforge::speculation::Decode::Plain { reason: None } => {}
+        sparkforge::speculation::Decode::Mtp { drafts, index_share } => {
+            return speculate_flash_next(&spec, &ck, opened.elapsed().as_secs_f64(), prompt, steps, tokenizer, token_by_token, hc_exact, cuda_include, sampling, pdl, storage,
+                drafts, index_share, json.map(|p| (p, inputs.as_slice())));
+        }
+    }
     if spec.hybrid.is_some() {
         anyhow::ensure!(check == 0 && bench_ctx.is_empty(),
             "Flash Next generation currently supports text decode without reference checks or context sweeps");
@@ -1240,10 +1375,15 @@ fn main() -> Result<()> {
             serve_steps(&dir, capacity, &cuda_include)?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, hc_exact, cuda_include, json, no_pdl, capacity, bf16_storage, .. } => {
+        Cmd::Generate { dir, tokens, steps, temperature, seed, check, tokenizer, bench_ctx, bench_prefill, token_by_token, hc_exact, cuda_include, json, no_pdl, capacity, bf16_storage, mtp, mtp_index_share, ple, .. } => {
             // clap's `requires` counts a flag's default `false` as present, so this is checked here.
             anyhow::ensure!(capacity.is_none(), "--capacity applies only to --serve-steps");
-            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, hc_exact, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into())?;
+            let ple = sparkforge::speculation::ple_mode(mtp, ple.map(|p| match p {
+                PleArg::Disk => sparkforge::load_plan::PleMode::Disk,
+                PleArg::Resident => sparkforge::load_plan::PleMode::Resident,
+            }))?;
+            let spec = Speculate { mtp, index_share: mtp_index_share.map(|s| matches!(s, Switch::On)), ple };
+            generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, hc_exact, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
         }
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes, mtp_prompt, verify_prompt, shared_draft_prompt } => {
