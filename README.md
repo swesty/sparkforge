@@ -50,6 +50,10 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
   kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
   chunk. A prompt's output can differ from run to run at temperature 0, most likely because the routed experts' rows are added in the order they finish in (not confirmed).
+- **Decode checked against Hugging Face's model code** (SHA-1225, `660cca7`): `sparkforge gate` passes on both prompt sets, 12 prompts
+  and 6,677 judged positions. Decode picks the float32 reference's top token at 94.4% and 95.0% of them, and Hugging Face's own BF16 run at 94.3% and 94.9%.
+  Every layer's error is within the gate's limit. Not covered: prompt chunks, positions past 2,560 and speculative decoding. Of
+  seven bugs planted in a copy of Hugging Face's code, the gate fails six and misses one, an indexer that keeps half its tokens (SHA-1496).
 - **Speculative decoding** (SHA-775, SHA-1484): `generate --mtp 4 --token-by-token` decodes the fleet's 8 A/B prompts at
   49.5 tok/s (35.4 to 66.2 by prompt) against vLLM's native MTP k=4 at 51.6, with the same acceptance by draft position
   (0.762 / 0.563 / 0.404 / 0.281 against 0.778 / 0.567 / 0.398 / 0.287) and the same output ids as plain decode. With
@@ -137,6 +141,9 @@ cargo run --release --features cuda -- generate /path/to/qwen3.8-flash-next-nvfp
   ./target/release/sparkforge gate --oracle oracle/out --held-out oracle/judge_out --answers "$t/answers" --json gate.json )   # correctness gate, below
 ```
 
+`--serve-steps` also takes a Flash Next checkpoint: it replays the decode graph that `generate` runs, one forced token at a
+time (prefills too), and reads the layer boundaries out of its arena afterwards, so no kernel is added to the step.
+
 `gate` judges any engine that speaks the step pipe (`generate --serve-steps`, protocol in `src/serve.rs`)
 teacher-forced over an onboarding oracle bundle's prompts. `--requests` prints the request lines: for each prompt,
 a prefill of its first token, then one decode per token with activations, each naming the next token so the engine reports
@@ -147,9 +154,11 @@ can't judge is refused before an engine runs. No request depends on an answer, s
 engine can answer them all from a pipe. `--answers` reads the engine's answers, one line each, and compares its
 top-1 tokens, next-token logprobs and the residual stream at every layer boundary with the oracle's reference.
 The gate never runs the engine: its deadline and exit status belong to whoever runs it, so grade only after every
-command before it succeeds, as the subshell's `set -euo pipefail` above does. It passes when top-1 agreement is at least 96.5% and
-every other metric (per-layer error, mean and p99 absolute logprob difference, mean log-likelihood difference)
-is at most 1.5 times the reference's noise floor, or 1/64 where that floor is zero. The per-layer error is the relative
+command before it succeeds, as the subshell's `set -euo pipefail` above does. Every limit comes from the
+reference's noise floor, the difference between its two runs. Per-layer error and mean and p99 absolute logprob difference
+may be 1.5 times the floor's (1/64 where that is zero). Top-1 disagreement may be 1.5 times the floor's too, and 96.5% agreement
+always passes. The mean log-likelihood may differ by 3 standard errors: it is a signed average, so the floor's own value
+can be near zero by luck, and its limit is taken from the floor's RMS logprob difference and the judged prompts' lengths instead. The per-layer error is the relative
 RMS `‖engine − reference‖₂ / ‖reference‖₂` over a layer boundary's positions in every prompt of the set together, not the worst prompt's: one prompt's error depends on its content, so a worst-prompt limit is set by the hardest fixed prompt. The largest
 element's error is printed beside it for information only: on bf16 activations it moves in whole steps of the largest
 value, so one rounding flip there can put a correct engine over a limit that is itself one step. It exits 1 on FAIL, and with an error when the transcript
