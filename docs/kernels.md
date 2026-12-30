@@ -224,6 +224,11 @@ What each generated kernel does. All compile for `sm_121a` with NVRTC 13 and mat
   a parameter above the PDL wait. Both launches together, inject, 12-bit weights: 31.5 µs at M = 5 and 36.7 µs at M = 8,
   where the single kernel before took 52.6 and 77.0 (spark-5, CUDA 13.0.88, isolated plain launches, SHA-1336). SHA-1432 sums all
   tokens and streams together, here and in `gemv_hc_up_m<M>`: 28.7 and 32.4 µs for the down pair, 30.4 and 31.8 for the up.
+- `gemv_<linear>_m<M>`, `moe_router_m<M>`, `moe_mixed_gate_up_m<M>` and `moe_mixed_down_m<M>` (M = 2..8, only with `--verify-rows`) — the
+  decode kernels for the M tokens of a verify pass. Each weight is read, and each NVFP4 weight decoded, once for all tokens, and every token gets the M = 1
+  kernel's bits. MXFP8 sums run in f32, and a warp repeats its rows with the f64 fallback only if a chunk sum needs it. The router
+  ranks each token on its own warp. SHA-1432 cut `gdn_out_proj` from 101.3 to 76.8 µs at M = 8, the two MoE launches from 424.2 to 396.0 at
+  M = 5 and 739.8 to 708.8 at M = 8, and the router from 32.8 to 25.0 at M = 8 (spark-5, CUDA 13.0, timed alone).
 - `gdn_recurrence_m<M>` and `gdn_state_fold` (M = 2..8, only with `--verify-rows`) — the Gated DeltaNet recurrence for a verify
   pass's M tokens in one launch. How many of the tokens will be accepted is not known yet, so the launch leaves the stored state alone
   and logs each token's update (one decay a head, k and d; 49,344 B a token and layer). The next launch first applies the accepted

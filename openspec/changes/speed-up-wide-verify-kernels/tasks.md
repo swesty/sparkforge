@@ -5,7 +5,7 @@ GB10 runs go through `spark-sync.sh`, `save-run.sh` and `spark-gpu.sh` from spar
 
 ## 1. Choose the shapes
 
-- [ ] 1.1 Read the queued spark-5 run of the prototypes and fix D3's threshold and D7's widths. Verify: its `env.txt` says `gpu_shared: no`
+- [x] 1.1 Read the queued spark-5 run of the prototypes and fix D3's threshold and D7's widths. Verify: its `env.txt` says `gpu_shared: no`
   and `cpu_shared: no`, all variants kept have the same bits, and the results and both Nsight Compute reports are in sparkforge-probes.
 
 ## 2. MXFP8 rows and the MoE layer
@@ -41,8 +41,8 @@ GB10 runs go through `spark-sync.sh`, `save-run.sh` and `spark-gpu.sh` from spar
   `cpu_shared: no`; no kernel is slower at widths 2 to 5, and each acceptance number of the issue is met or its measured reason recorded.
 - [ ] 5.2 Break down a 5-token check inside a real speculative round, before and after, on a scratch merge with the speculative-decoding
   branch. Verify: both nsys reports are in sparkforge-probes and the PR has the table per kernel.
-- [ ] 5.3 Rerun the draft-count estimate with the new times. Verify: `category_model.py` and `verify_gap.py` outputs are saved and quoted in the PR.
-- [ ] 5.4 Update the four playbooks, `docs/kernels.md`, `docs/performance.md` and `README.md`. Verify: `cargo test --test knowledge`.
+- [x] 5.3 Rerun the draft-count estimate with the new times. Verify: `category_model.py` and `verify_gap.py` outputs are saved and quoted in the PR.
+- [x] 5.4 Update the four playbooks, `docs/kernels.md`, `docs/performance.md` and `README.md`. Verify: `cargo test --test knowledge`.
 
 ## Workflow follow-up
 
