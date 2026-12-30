@@ -43,8 +43,8 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   are from when it fed the decode graph one token at a time. The GPU is never idle in a chunk, so only faster kernels can
   close the gap: the HyperConnection mixers took a third of it and the routed experts 28% at `f0842da`
   ([docs/performance.md](docs/performance.md), section 1).
-- **Prompt kernels timed alone** at 16K: the MoE layers 991 ms
-  over 48 layers (their routed experts 853 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
+- **Prompt kernels timed alone** at 16K: the MoE layers 970 ms
+  over 48 layers (their routed experts 833 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.4× less per
   token), the HyperConnection mixers 0.67–0.70 s, QSA attention 187 ms, Gated DeltaNet 126–129 ms, the embedding and PLE
   stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s, except the shared expert's down projection at 112.
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
@@ -194,7 +194,8 @@ it scored 0.30 points less than the exact kernels (at most 0.94 with 95% confide
 (at most 1.06 less). `--hc-exact` (on `plan`, `emit`, `verify` and `generate`) runs the exact kernels, which round as decode does.
 
 "Done" for a kernel means `verify <config> --bench` passes on a GB10, with the host, CUDA version and
-numbers recorded in the PR. CI runs only `cargo test` and `cargo check --features cuda` because it has no GPU.
+numbers recorded in the PR. CI has no GPU: it runs only
+`openspec validate --all --strict`, `cargo test` and `cargo check --features cuda`.
 
 ## Not supported yet (rejected or flagged, never silently wrong)
 
