@@ -21,6 +21,7 @@
 # - Each .claude/skills/openspec-* link must resolve to its own .agents/skills directory.
 set -euo pipefail
 
+# tools/code-factory/verify.sh pins the same version; change both together.
 PINNED="2.1.1"
 EXCLUDED=(openspec-sync-specs openspec-archive-change)
 EXPECTED=(openspec-apply-change openspec-explore openspec-propose openspec-update-change)

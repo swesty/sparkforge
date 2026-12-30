@@ -6,6 +6,7 @@ Author: swesty
 
 # Playbook: prefill GEMMs (NVFP4 W4A4 and MXFP8, M of 1,024 and up)
 
+MTP rows added 2026-12-30 from SHA-1433's runs (sparkforge `a3f66e7` and `2f4c448`; no new search of published work).
 Last checked: 2026-12-28 (the MoE layer's shared expert on the MXFP8 GEMMs, SHA-1349, and folded into three kernels, SHA-1429 at `2be2a63`; the MXFP8 GEMM built in SHA-776, changed and timed in SHA-1352, at `d6e46a2`, and that change re-timed in SHA-1353 on 2026-12-27; the grouped kernels as changed and timed in SHA-1323; profiled on spark-5 at sparkforge
 `0aec3f1`, before that change, in SHA-1314; the BF16 GEMM at M = 16,384 measured in SHA-777 at `ee43c07`, run
 probes:runs/2026-12-25-SHA-777-moe-prefill-layer-cycle5; published work searched for 2025-01-01 to 2026-12-20 in the
@@ -55,6 +56,13 @@ earlier 2026-12-24 run rotated 8 copies of both together for each, 50 and 25 MiB
 | `gemm_moe_router` | 512 × 2,560 | f32 | 995 µs | 43 | 29 |
 | `gemm_moe_shared_gate_up` (removed) | 1,280 × 2,560 | BF16 | 1,505 µs | 71 | 12 |
 | `gemm_moe_shared_down` (removed) | 2,560 × 640 | BF16 | 879 µs | 61 | 24 |
+
+The MTP layer's two products use the same BF16 template at a block of 2,048 prompt positions (SHA-1433; measured:
+probes:runs/2026-12-29-SHA-1433-kernels-bench at `a3f66e7`, GPU and CPU not shared): `gemm_mtp_fc`, 8,192 × 2,560 × 2,560, 1,569 µs
+(68.4 TFLOPS), and `gemm_mtp_qsa_in_proj`, 2,048 × 13,952 × 2,560, 2,343 µs (62.4 TFLOPS). They replaced GEMVs of 8 rows, and the
+whole pass over 16,383 positions takes 54 ms (measured: probes:runs/2026-12-30-SHA-1433-final-16k-mtp4-t1 and `-t2`), against
+4,523 ms for the whole layer 8 rows at a time (measured: SHA-775's run at `410a89b`). Two changes made that difference together: stopping after
+the last cache write, and the larger blocks.
 
 The router has read 888 to 995 µs across SHA-777's runs with its code unchanged; 995 is the high end.
 

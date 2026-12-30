@@ -15,11 +15,11 @@ Tasks 3.2 to 3.4 stop the vLLM lane, which needs the user's go-ahead.
 
 ## 3. On a GB10
 
-- [ ] 3.1 On the tiny checkpoint: groups against the whole layer, and blocks against groups.
-- [ ] 3.2 On the real checkpoint: the same two checks, over 40 tokens and over a 4K prompt.
-- [ ] 3.3 `sparkforge verify configs/qwen3.8-flash-next-nvfp4.json --mtp 4 --bench` passes.
-- [ ] 3.4 Time to first token at 4K and 16K with and without `--mtp 4`: the MTP prefill adds at most 10%. Token-by-token output is the same with and without `--mtp`, and acceptance on the A/B prompts is unchanged within noise.
+- [x] 3.1 On the tiny checkpoint: groups against the whole layer, and blocks against groups.
+- [x] 3.2 On the real checkpoint: the same two checks, over 40 tokens and over a 4K prompt.
+- [x] 3.3 `sparkforge verify configs/qwen3.8-flash-next-nvfp4.json --mtp 4 --bench` passes.
+- [x] 3.4 Time to first token at 4K and 16K with and without `--mtp 4`: the MTP prefill adds at most 10%. Token-by-token output is the same with and without `--mtp`, and acceptance on the A/B prompts is unchanged within noise.
 
 ## 4. Records
 
-- [ ] 4.1 Update `README.md`, `docs/performance.md`, `docs/kernels.md`, the playbooks and the capstone with the measured numbers.
+- [x] 4.1 Update `README.md`, `docs/performance.md`, `docs/kernels.md`, the playbooks with the measured numbers. The capstone report is outside this repository and follows the merge.

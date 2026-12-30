@@ -5,6 +5,7 @@ Author: swesty
 
 # Playbook: HyperConnection mixer (HC down and up GEMVs)
 
+The MTP blocks' mixer added 2026-12-30 from SHA-1433's runs (sparkforge `9eb1738` to `2f4c448`; no new search of published work).
 MTP row added 2026-12-29 from SHA-775 and SHA-1433's runs (sparkforge `aa5fe9b`; no new search of published work).
 Last checked: 2026-12-29 (the one pass became the default after SHA-1430's accuracy benchmark, run at sparkforge `5dd96cc`; no new
 search of published work; before that 2026-12-28: the one-pass prefill mixer, SHA-1380, measured on its branch over sparkforge `aa1f0c4` and `2fe09fd`; published
@@ -248,6 +249,11 @@ spark-5, 16,384 tokens, driver 580.178.04, CUDA 13.0.88.
   | GSM8K, 1,319 | 1,267 (96.06%) | 1,263 (95.75%) | 13 and 9 | 0.30 points | 0.94 |
   | 500 prompts of 8,800 to 33,400 tokens | 366 (73.20%) | 376 (75.20%) | 38 and 48 | -2.00 points | 1.06 |
 
+- **The MTP layer's prompt blocks keep the exact kernels (SHA-1433).** Their caches are compared with one position at a time from
+  the same streams, on a tolerance of 0.01 of the rms past one FP8 code. On a small random model the one pass made about 2,176 of
+  65,536 cached keys and values differ, the farthest 0.0062 past a code; the exact kernels left 66 to 114, the farthest 0.0041
+  (measured: probes:SHA-1433-mtp-prefill/logs/tiny-checks-onepass.log, `tiny-checks-replayed.log`, `tiny-checks-exact.log`, `tiny-checks-main.log`). Both pass; whether the one
+  pass would lower acceptance on the checkpoint was not measured.
 - **That rules out a drop as large as the limits, not every drop.** Answers also change from run to run in either version: asked
   again, 12 of 30 (exact) and 9 of 30 (one pass) were the same text, and copies of a question asked back to back differ too
   (measured: the same directory). The cause is unverified; the prefill MoE `down` adds BF16 values with atomics, in no fixed order (SHA-1477).
