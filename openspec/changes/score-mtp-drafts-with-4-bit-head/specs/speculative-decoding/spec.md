@@ -29,8 +29,13 @@ choice. When the model cannot have the copy, drafts SHALL use the full head and 
 
 A speculative run SHALL print tokens per second, the number of rounds, the mean tokens emitted per round, for each
 draft position the fraction of rounds that accepted it, and which head scored the drafts. `--json` SHALL carry the same
-fields.
+fields. A run that ends before its first round (one output token) SHALL report 0 rounds, 0 decode tokens, and 0 for
+decode tokens per second, the mean emitted per round and every acceptance rate.
 
 #### Scenario: Fleet A/B prompts
 - **WHEN** `generate --mtp 4 --json` runs one of the fleet A/B prompts for 384 tokens
 - **THEN** the output records tok/s, rounds, mean emitted per round, four per-position acceptance rates, and that drafts were scored with the 4-bit copy
+
+#### Scenario: No round
+- **WHEN** `generate --mtp 4 --steps 1 --json` runs
+- **THEN** the output records 0 rounds, 0 decode tokens, and 0 for decode tok/s, the mean emitted per round and each of the four acceptance rates

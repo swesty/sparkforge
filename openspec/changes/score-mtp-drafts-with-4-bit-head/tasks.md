@@ -9,7 +9,7 @@
 ## 2. Verification
 
 - [x] 2.1 Hold the MTP layer check's draft scores to the copy's product; verify with `cargo check --features cuda`
-- [ ] 2.2 Run the round-graph and speculative-run GPU tests with the copy on a GB10
+- [x] 2.2 Run the round-graph and speculative-run GPU tests with the copy on a GB10
 - [ ] 2.3 Run `verify --mtp 4 --draft-head --mtp-prompt` on the real checkpoint on a GB10
 
 ## 3. Measurement

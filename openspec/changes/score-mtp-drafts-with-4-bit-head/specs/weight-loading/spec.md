@@ -2,11 +2,10 @@
 
 ### Requirement: The decode load carries the MTP layer with or without speculation
 
-For a checkpoint with an MTP layer, the decode weight load SHALL check, copy and admit every `mtp.*` tensor whether or
-not `--mtp` is given, its routed experts repacked for the decode GEMV as the target's are. `--mtp` SHALL add only the
-NVFP4 copy of `lm_head` that its drafts are scored with (spec `speculative-decoding`): three buffers beside the full
-head's own, admitted with the weights, and its GEMV's workspace when it is split. With `--mtp-draft-head off` it SHALL
-add no weight bytes. Plain decode's plans and admitted bytes SHALL NOT depend on either option.
+The decode weight load SHALL check, copy and admit every `mtp.*` tensor whether or not `--mtp` is given, its routed
+experts repacked for the decode GEMV as the target's are. `--mtp` SHALL add only the NVFP4 copy of `lm_head` its drafts
+are scored with (spec `speculative-decoding`), admitted beside the full head. With `--mtp-draft-head off` it SHALL add no
+weight bytes. Plain decode's plans and admitted bytes SHALL NOT depend on either option.
 
 #### Scenario: Flash Next with MTP
 - **WHEN** `generate --mtp 4` loads Flash Next
