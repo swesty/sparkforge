@@ -12,8 +12,8 @@
 
 ## 3. GB10
 
-- [ ] 3.1 `verify configs/qwen3.8-flash-next-nvfp4.json --bench --prefill-tokens 16384` passes on spark-5 with and without `--hc-exact`.
-- [ ] 3.2 `cargo test --release --features cuda --test prefill_chunk` passes on spark-5.
+- [x] 3.1 `verify configs/qwen3.8-flash-next-nvfp4.json --bench --prefill-tokens 16384` passes on spark-5 with and without `--hc-exact`.
+- [x] 3.2 `cargo test --release --features cuda --test prefill_chunk` passes on spark-5.
 
 ## 4. Documentation
 
