@@ -27,53 +27,81 @@ fn flash_next_shares_indices_by_default_as_vllm_does() {
     // defaults it to true (design D6).
     let m = spec(FLASH_NEXT);
     assert_eq!(m.hybrid.as_ref().unwrap().mtp_index_share, None);
-    assert_eq!(choose(&m, Some(4), None, Resident).unwrap(), Decode::Mtp { drafts: 4, index_share: true });
+    assert_eq!(choose(&m, Some(4), None, None, Resident).unwrap(), Decode::Mtp { drafts: 4, index_share: true, draft_head: true });
     // The checkpoint's silence is kept as written, so plan.json does not name the key.
     assert!(!serde_json::to_string(&m).unwrap().contains("mtp_index_share"));
 }
 
 #[test]
 fn the_flag_turns_index_sharing_off_and_on() {
-    assert_eq!(choose(&spec(FLASH_NEXT), Some(4), Some(false), Resident).unwrap(), Decode::Mtp { drafts: 4, index_share: false });
-    assert_eq!(choose(&spec(FLASH_NEXT), Some(4), Some(true), Resident).unwrap(), Decode::Mtp { drafts: 4, index_share: true });
+    assert_eq!(choose(&spec(FLASH_NEXT), Some(4), Some(false), None, Resident).unwrap(), Decode::Mtp { drafts: 4, index_share: false, draft_head: true });
+    assert_eq!(choose(&spec(FLASH_NEXT), Some(4), Some(true), None, Resident).unwrap(), Decode::Mtp { drafts: 4, index_share: true, draft_head: true });
 }
 
 #[test]
 fn a_checkpoint_that_sets_index_sharing_decides_unless_the_flag_is_given() {
     let off = with_share(false);
     assert_eq!(off.hybrid.as_ref().unwrap().mtp_index_share, Some(false));
-    assert_eq!(choose(&off, Some(2), None, Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: false });
-    assert_eq!(choose(&off, Some(2), Some(true), Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: true });
+    assert_eq!(choose(&off, Some(2), None, None, Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: false, draft_head: true });
+    assert_eq!(choose(&off, Some(2), Some(true), None, Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: true, draft_head: true });
     let on = with_share(true);
     assert_eq!(on.hybrid.as_ref().unwrap().mtp_index_share, Some(true));
-    assert_eq!(choose(&on, Some(2), None, Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: true });
-    assert_eq!(choose(&on, Some(2), Some(false), Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: false });
+    assert_eq!(choose(&on, Some(2), None, None, Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: true, draft_head: true });
+    assert_eq!(choose(&on, Some(2), Some(false), None, Resident).unwrap(), Decode::Mtp { drafts: 2, index_share: false, draft_head: true });
 }
 
 #[test]
 fn drafts_outside_1_to_4_are_refused_naming_the_range() {
     for k in [0, 5] {
-        let e = choose(&spec(FLASH_NEXT), Some(k), None, Resident).unwrap_err().to_string();
+        let e = choose(&spec(FLASH_NEXT), Some(k), None, None, Resident).unwrap_err().to_string();
         assert_eq!(e, format!("--mtp {k} is outside 1..4: the drafts per speculative round"));
     }
 }
 
 #[test]
 fn a_model_without_an_mtp_layer_is_refused() {
-    let e = choose(&spec("configs/llama-3.1-8b.json"), Some(4), None, Resident).unwrap_err().to_string();
+    let e = choose(&spec("configs/llama-3.1-8b.json"), Some(4), None, None, Resident).unwrap_err().to_string();
     assert!(e.ends_with("has no MTP layer, so it cannot draft with --mtp"), "{e}");
 }
 
 #[test]
 fn disk_ple_turns_speculation_off_and_says_why() {
-    let Decode::Plain { reason: Some(r) } = choose(&spec(FLASH_NEXT), Some(4), None, Disk).unwrap() else { panic!("expected plain decode") };
+    let Decode::Plain { reason: Some(r) } = choose(&spec(FLASH_NEXT), Some(4), None, None, Disk).unwrap() else { panic!("expected plain decode") };
     assert!(r.starts_with("speculation is off because the PLE table is on disk"), "{r}");
 }
 
 #[test]
 fn without_mtp_decode_is_plain_and_index_sharing_is_refused() {
-    assert_eq!(choose(&spec(FLASH_NEXT), None, None, Disk).unwrap(), Decode::Plain { reason: None });
-    assert_eq!(choose(&spec(FLASH_NEXT), None, Some(false), Disk).unwrap_err().to_string(), "--mtp-index-share applies with --mtp");
+    assert_eq!(choose(&spec(FLASH_NEXT), None, None, None, Disk).unwrap(), Decode::Plain { reason: None });
+    assert_eq!(choose(&spec(FLASH_NEXT), None, Some(false), None, Disk).unwrap_err().to_string(), "--mtp-index-share applies with --mtp");
+}
+
+/// `--mtp-draft-head` is on unless turned off, and needs `--mtp`.
+#[test]
+fn drafts_score_with_the_4_bit_head_unless_turned_off() {
+    let head = |asked| match choose(&spec(FLASH_NEXT), Some(4), None, asked, Resident).unwrap() {
+        Decode::Mtp { draft_head, .. } => draft_head,
+        d => panic!("{d:?}"),
+    };
+    assert_eq!([None, Some(true), Some(false)].map(head), [true, true, false]);
+    assert_eq!(choose(&spec(FLASH_NEXT), None, None, Some(true), Disk).unwrap_err().to_string(), "--mtp-draft-head applies with --mtp");
+}
+
+/// A model that can have the 4-bit copy gets it; one that cannot keeps its plan and says why.
+#[test]
+fn a_model_that_cannot_have_the_copy_keeps_the_full_head() {
+    use sparkforge::plan::{build, PlanOpts};
+    use sparkforge::speculation::with_draft_head;
+    let plan = |m: &ModelSpec, mtp| build(m, &sparkforge::target::GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp });
+    let (copied, why) = with_draft_head(plan(&spec(FLASH_NEXT), Some(4)));
+    assert!(copied.draft_head().is_some() && why.is_none(), "{why:?}");
+    let mut tied = spec(FLASH_NEXT);
+    tied.tie_embeddings = true;
+    let before = plan(&tied, Some(4));
+    let (kept, why) = with_draft_head(before.clone());
+    assert_eq!(serde_json::to_value(&kept).unwrap(), serde_json::to_value(&before).unwrap());
+    let why = why.unwrap();
+    assert!(why.starts_with("MTP drafts score with the full lm_head: ") && why.contains("ties it to the embedding"), "{why}");
 }
 
 /// `--mtp` refuses `--check` and the benchmarks before the checkpoint is opened, so `--mtp 4
@@ -315,7 +343,7 @@ mod rounds {
     fn a_run_with_no_rounds_reports_every_draft_position() {
         let out = run_rounds(&mut Device::new(0, &[], vec![]), K, 0, VOCAB, &[]).unwrap();
         assert_eq!((out.rounds, out.accepted.clone()), (0, vec![0; 4]));
-        let r = SpecReport::new(K, true, 0.0, None, 40, 812.5, None, 777, &out, 0.0);
+        let r = SpecReport::new(K, true, true, 0.0, None, 40, 812.5, None, 777, &out, 0.0);
         assert_eq!(r.acceptance, [0.0; 4]);
         assert!(r.lines()[2].ends_with("0.000 / 0.000 / 0.000 / 0.000"), "{}", r.lines()[2]);
         assert_eq!(serde_json::to_value(&r).unwrap()["acceptance"].as_array().unwrap().len(), 4);
@@ -325,7 +353,7 @@ mod rounds {
     fn the_report_carries_throughput_and_acceptance() {
         let script = vec![(3, vec![1, 2, 3, 4]), (3, vec![5, 6, 7, 8]), (4, vec![9, 10, 11, 12, 13])];
         let out = run_rounds(&mut Device::new(10, &[], script), K, 10, VOCAB, &[]).unwrap();
-        let r = SpecReport::new(K, true, 0.0, None, 40, 812.5, None, 777, &out, 0.25);
+        let r = SpecReport::new(K, true, true, 0.0, None, 40, 812.5, None, 777, &out, 0.25);
         assert_eq!(r.output.len(), 11);
         assert_eq!(r.output[0], 777);
         assert_eq!((r.decode_tok_s, r.rounds), (40.0, 3));
@@ -334,14 +362,14 @@ mod rounds {
         let lines = r.lines().join("\n");
         assert!(lines.contains("40.00 tok/s") && lines.contains("3 rounds") && lines.contains("1.000 / 1.000 / 1.000 / 0.333"), "{lines}");
         let json: serde_json::Value = serde_json::to_value(&r).unwrap();
-        for key in ["decode_tok_s", "rounds", "mean_emitted_per_round", "acceptance", "ttft_ms", "output"] {
+        for key in ["draft_head", "decode_tok_s", "rounds", "mean_emitted_per_round", "acceptance", "ttft_ms", "output"] {
             assert!(json.get(key).is_some(), "{key} missing from {json}");
         }
         assert!(json.get("seed").is_none() && json.get("env").is_none() && json.get("mtp_prefill_ms").is_none());
         assert!(lines.contains("812.5 ms to first token (40 prompt tokens, token by token)"), "{lines}");
 
         // After prompt chunks, the MTP prefill's part of the time to first token.
-        let r = SpecReport::new(K, true, 0.0, None, 40, 812.5, Some(31.25), 777, &out, 0.25);
+        let r = SpecReport::new(K, true, true, 0.0, None, 40, 812.5, Some(31.25), 777, &out, 0.25);
         assert!(r.lines()[0].contains("40 prompt tokens in chunks; 31.2 ms of it the MTP prefill"), "{}", r.lines()[0]);
         assert_eq!(serde_json::to_value(&r).unwrap()["mtp_prefill_ms"], 31.25);
     }
