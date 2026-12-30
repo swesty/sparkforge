@@ -312,7 +312,8 @@ fn flash_next_hyperconnection_kernels_have_width_variants() {
 
 /// The parameters of kernel `entry` in `src`, one string each.
 fn params(src: &str, entry: &str) -> Vec<String> {
-    let at = src.find(&format!("\n{entry}(")).unwrap_or_else(|| panic!("{entry} has source")) + entry.len() + 2;
+    let at = src.find(&format!("\n{entry}(")).or_else(|| src.find(&format!(" void {entry}(")).map(|i| i + 5))
+        .unwrap_or_else(|| panic!("{entry} has source")) + entry.len() + 2;
     let end = at + src[at..].find(") {").expect("a parameter list");
     src[at..end].split(',').map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
 }
@@ -365,6 +366,50 @@ fn an_up_reads_its_step_inputs_through_plain_pointers() {
         assert!(g.pdl.contains(entry), "{entry} waits");
         let ps = params(src, entry);
         assert_eq!(ps, ["const bf16* __restrict__ W", "const bf16* down", "const bf16* normed", "bf16* __restrict__ out"], "{entry}");
+    }
+}
+
+/// The waiting kernels this change adds read what an earlier kernel of the round wrote through plain
+/// pointers, as the up kernels do (codex-review fp:9e5c0e41313b; the shared GEMV and MoE templates are
+/// SHA-1466's). Weights and tables written once before the graph may keep `__restrict__`.
+#[test]
+fn the_new_round_kernels_read_step_inputs_through_plain_pointers() {
+    let p = plan::build(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: (2..=8).collect(), mtp: Some(4) });
+    let g = codegen::generate(&p);
+    let src = &g.files[0].1;
+    for (entry, step) in [
+        ("qsa_draft_selection", &["rows", "anchors", "accepted", "pos_p"][..]),
+        ("mtp_input_norm", &["tokens", "hidden"]),
+        ("mtp_input_add", &["y", "e"]),
+        ("ple_ngram_rows", &["history", "position"]),
+        ("ple_history_save", &["history"]),
+        ("verify_row_positions", &["pos"]),
+        ("argmax_rows", &["logits"]),
+        ("accept_greedy", &["drafts", "argmax", "stop_tokens"]),
+        ("accept_sampled", &["drafts", "partials", "stop_tokens"]),
+        ("state_select", &["accepted"]),
+    ] {
+        let ps = params(src, entry);
+        for name in step {
+            let decl = ps.iter().find(|d| d.rsplit(|c: char| c == ' ' || c == '*').next() == Some(*name))
+                .unwrap_or_else(|| panic!("{entry} has no parameter {name}: {ps:?}"));
+            assert!(!decl.contains("__restrict__"), "{entry}: {decl}");
+        }
+    }
+}
+
+/// A standalone MTP projection stored as MXFP8 has no generated GEMV, so speculative planning refuses
+/// it by name (codex-review fp:dd0dd4ad0355); Flash Next's BF16 projections plan.
+#[test]
+fn an_mxfp8_standalone_mtp_projection_is_refused() {
+    let opts = PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: Some(4) };
+    let s = spec(FLASH_NEXT);
+    assert!(plan::build_stored(&s, &GB10, &opts, plan::Bf16Storage::Checkpoint).is_ok());
+    for (module, entry) in [("mtp.fc_embedding", "mtp_fc_embedding"), ("mtp.fc_hidden", "mtp_fc_hidden")] {
+        let mut s = spec(FLASH_NEXT);
+        s.formats.modules.insert(module.into(), sparkforge::config::WeightFormat::Mxfp8);
+        let err = format!("{:#}", plan::build_stored(&s, &GB10, &opts, plan::Bf16Storage::Checkpoint).unwrap_err());
+        assert!(err.contains(&format!("{entry} is Mxfp8")), "{err}");
     }
 }
 

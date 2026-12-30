@@ -19,14 +19,14 @@
 - [x] 3.4 Generate the accept kernel (greedy prefix; one-hot rejection sampling with Philox uniforms; position, history, budget, stop token, finished flag, RNG offset, result ring, per-position acceptance counters) and its `verify` checks: exact at temperature 0 over accepted counts 0..k, ties, stop token and budget inside a round; chi-squared at the 0.001 level over 10^6 offsets above temperature 0.
 - [x] 3.5 Generate `state_select` (copy GDN slot j + 1, conv block j and PLE history block j into slot 0, j read from device memory) and check it bitwise in `verify` for every j.
 - [x] 3.6 Make F9's shared-expert format a template fill (D10): MXFP8 emits today's source byte for byte (a test compares the generated source); BF16 adds `bf16_dot` and `bf16_dot_rows` and reads `2·H`-byte rows; `plan_moe_layer` accepts a BF16 shared expert and records its format; the binding drops `Ss` for BF16; `verify` checks the BF16 form at M = 1 against the host and each width bitwise per row against M = 1 on the tiny config.
-- [x] 3.7 Run `sparkforge verify configs/qwen3.8-flash-next-nvfp4.json --bench` on spark-5 (lane stop approved by the user) for every kernel added in 3.1 to 3.6 and the MTP layer's planned GEMVs, saved with `tools/save-run.sh`; record host, CUDA version and timings in the PR and the sampler and GDN playbooks.
+- [x] 3.7 Run `sparkforge verify configs/qwen3.8-flash-next-nvfp4.json --mtp 4 --bench` on spark-5 (without `--mtp` the plan has no MTP kernels and their checks have nothing to run; the saved report must hold a row for `mtp_input_norm`, `mtp_input_add`, `ple_ngram_rows`, `argmax_rows`, `sample_rows_partials`, `accept_greedy`, `accept_sampled` and `state_select`) (lane stop approved by the user) for every kernel added in 3.1 to 3.6 and the MTP layer's planned GEMVs, saved with `tools/save-run.sh`; record host, CUDA version and timings in the PR and the sampler and GDN playbooks.
 
 ## 4. The MTP and verify programs
 
 - [x] 4.1 Build the MTP program (input fusion, QSA decoder layer with its own caches, MoE, the two mixers, final mixer, `lm_head`) at M = 1 and at a width, with per-row attention; `verify` checks the MTP layer on real weights against the CPU reference at its boundaries and the draft against the reference argmax (spec: gpu-verification).
 - [x] 4.2 Build the verify program (D2): width GEMVs once, per-row kernels in row order through `View`s and per-row headers, all K/V appends before attention in each QSA layer, GDN slots chained per row, PLE history saved per row; `verify` runs a five-row pass from a prefilled state and checks every row's logits bitwise against plain steps and the selected state for accepted counts 0..4 against plain decode.
 - [x] 4.3 Build the index-sharing variant of the MTP draft program (D6) and check that drafts 2..k read row j's saved selection and launch no indexer kernels.
-- [x] 4.4 Run `verify --bench` on spark-5 for 4.1 to 4.3 (lane stop approved by the user), saved with `tools/save-run.sh`.
+- [x] 4.4 Run `verify configs/qwen3.8-flash-next-nvfp4.json --mtp 4 --bench` on spark-5 for 4.1 to 4.3 (lane stop approved by the user), saved with `tools/save-run.sh`.
 
 ## 5. The round in the runtime
 

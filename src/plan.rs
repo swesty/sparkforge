@@ -3035,6 +3035,13 @@ fn plan_mtp(m: &ModelSpec, h: &Hybrid, f: &Formats, drafts: u32, t: &Target, not
     for l in bare.iter().filter(|l| !l.name.starts_with("expert_") && !l.name.starts_with("hc_")) {
         dense(&l.name, l.format)?;
     }
+    // The standalone GEMVs (`codegen::MTP_STANDALONE_GEMVS`) are generated for BF16 weights only; an
+    // MXFP8 one would plan and then have no kernel, so it is refused here (codex-review fp:dd0dd4ad0355).
+    // The router and the shared expert run inside F9, which takes MXFP8.
+    for l in bare.iter().filter(|l| ["fc_embedding", "fc_hidden", "qsa_in_proj", "qsa_o_proj"].contains(&l.name.as_str())) {
+        anyhow::ensure!(l.format == WeightFormat::Bf16,
+            "MTP mtp_{} is {:?}; speculation generates that projection's GEMV for BF16 weights only", l.name, l.format);
+    }
     let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else if mx8_rows(l) { plan_gemv_mx8(l, t) } else { plan_gemv_hc(l, m, t).unwrap_or_else(|| plan_gemv(l, t)) };
     let bare_gemv: Vec<GemvPlan> = bare.iter().map(gemv_of).collect();
     let mut own = vec![];

@@ -1700,6 +1700,12 @@ fn an_mtp_input_projection_is_checked_and_priced_at_its_declared_format() {
     let base = plan::build(&tiny_spec(), &GB10, &opts);
     assert!(((base.budget.weight_gib - p.budget.weight_gib) * (1u64 << 30) as f64 - 3968.0).abs() < 1e-3);
     assert!(!p.notes.iter().any(|n| n.contains(fc)), "{:#?}", p.notes);
+    // With speculation the MXFP8 projection has no generated GEMV, so planning refuses it by name
+    // (codex-review fp:dd0dd4ad0355). verify_rows plans Flash Next's BF16 projections with it.
+    let spec = sparkforge::weights::spec_from_checkpoint(&dir, None, None).unwrap();
+    let mtp = plan::PlanOpts { mtp: Some(4), ..opts };
+    let err = format!("{:#}", plan::build_stored(&spec, &GB10, &mtp, plan::Bf16Storage::Checkpoint).unwrap_err());
+    assert!(err.contains("mtp_fc_embedding is Mxfp8"), "{err}");
 }
 
 #[test]
