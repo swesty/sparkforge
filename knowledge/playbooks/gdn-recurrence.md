@@ -6,7 +6,7 @@ Author: swesty
 # Playbook: Gated DeltaNet at decode (conv1d epilogue and `gdn_recurrence`) and at prefill (`gdn_prefill`)
 
 MTP rows added 2026-12-29 from SHA-775's round trace (sparkforge `410a89b`; no new search of published work).
-Last checked: 2026-12-27 for the prefill section (SHA-778; no new search of published work) and by SHA-775's planning check at sparkforge `8f9d730`
+Last checked: 2026-12-29 for the verify pass (SHA-1432, at sparkforge `48e8646`; no new search of published work). 2026-12-27 for the prefill section (SHA-778; no new search of published work) and by SHA-775's planning check at sparkforge `8f9d730`
 (no GDN kernel changed since `7514697`; published work looked up for MTP rollback, HybridSpec added). The rest: 2026-12-10 (sparkforge `7514697`; published work looked up 2026-12-02 and again for FlashInfer v0.7.7 in
 SHA-1194; 2026-12-24, SHA-1318: FlashInfer's two Cake KDA PRs only). Labels and source names are defined in
 [../README.md](../README.md); hardware numbers are in
@@ -115,6 +115,8 @@ hides under the weight stream (code: `GDN_CONV_PRE` in `src/codegen.rs`).
 | `verify` hardening: second-slot destinations pre-filled with a NaN sentinel, nine crafted single steps each run into a second slot and then in place | catches a kernel that skips stores; no kernel change | code: `src/verify.rs`; `openspec/changes/archive/2026-11-30-tighten-gdn-recurrence-checks` |
 | Separate `state_in` / `state_out` (and `conv_in` / `conv_out`) pointers, so a step can write a second slot and keep the previous state for MTP rollback | built and verified both ways; not yet used by any runtime path | code: `src/codegen.rs` `GDN_REC_ARGS`, `GDN_IN_PROJ_ARGS` |
 | PDL phase 2 on the decode graph (`gemv_gdn_out_proj` prefetches before its wait) | recurrence +0.60 ms critical path, step −0.56 ms overall | measured: probes:SHA-948-pdl/README.md |
+| One launch for a verify pass's M tokens, log and fold (`gdn_recurrence_m<M>`, SHA-1432) | **Built.** One launch, µs: 37.0, 39.9, 43.1, 46.7, 49.8, 53.2 and 56.9 at M = 2 to 8, against 31.0 for each of the M one-token launches it replaces (medians of three runs, spark-5, CUDA 13.0). Rows, and the state after every accepted count from 0 to M, have the bits of one-token launches, on random tokens and 9 crafted ones; a kernel that drops a log entry or folds one too many fails. Timed alone, not yet in a round | measured: probes:runs/2026-12-29-SHA-1432-r{1,2,5}-{main,wide}; code: `src/codegen.rs`, `plan_gdn_width` in `src/plan.rs` |
+| One launch, a full state written per token | slower than log and fold at every width: 3.38 against 1.63 ms a pass at M = 5 over 36 layers, and 4.01 for five launches. Screened on spark-1 with other models loaded, so for the choice only | measured: probes:SHA-1432-verify-width/README.md, `gdn/` |
 
 The overflow cases are unreachable in real decode, where q and k are SiLU outputs and `A_log` is a learned decay of a
 few units; the hardening exists so that the kernel and its f64 verifier cannot agree on a wrong answer, and it cost no
@@ -124,7 +126,12 @@ handling goes off the hot loop.
 ## What MTP needs (SHA-775)
 
 A verify step runs M = k + 1 = 5 token rows through every GDN layer, and when drafts are rejected the state must
-resume from the last accepted row. Two designs:
+resume from the last accepted row. **Decided in SHA-1432: log and fold.** `gdn_recurrence_m<M>` first applies the accepted
+tokens of the previous pass from a log, stores that state, then runs its M tokens and logs them, so a pass reads and writes the state
+once. The log is 49,344 B a token and layer (each value head keeps its own copy of k, so one buffer can be updated in place), and
+`gdn_state_fold` applies it when no pass follows. The decision bar below was 0.5 ms a pass; the one launch saves about 3.9 ms at M = 5
+against five one-token launches (inference: isolated times over 36 layers). `generate --mtp` still copies snapshot slots; moving it over is
+its own change. The two designs as they were compared:
 
 - **Snapshot slots.** Write the state after each row into its own slot and resume from the accepted slot. This is
   what vLLM does (one state per draft position, `num_spec + 1` slots, per the 2026-11-18 study cited below) and what
@@ -172,8 +179,8 @@ from nsys itself, so for planning):
 | all per-row verify kernels (recurrence, QSA attention and indexer per row, PLE per row) | 5.96 ms | 8.1% |
 | `state_select`, 2 launches | 1.02 ms | 1.4% |
 
-Both decisions stand: the per-row kernels are under D2's 15%, so no width recurrence is filed by that rule (SHA-1432
-already tracks a faster verify pass, the recurrence among its terms), and the copy is under D3's 2%, so indirection is
+SHA-1432 has since built the width recurrence with a log (above); the engine still runs the slots measured here. By SHA-775's own rules neither
+change was due: the per-row kernels are under D2's 15%, and the copy is under D3's 2%, so indirection is
 not needed. The copy's time matches the arithmetic above (about 1.0 ms at 226.1 GB/s): in isolation `state_select`
 copies 115.6 MB in 1,066.2 µs, 217 GB/s counting read and write, and `ple_history_save` takes 2.1 µs (measured:
 probes:runs/2026-12-29-SHA-775-mtp-kernels-bench-3 (sparkforge `7851da7`, spark-5, CUDA 13.0.88, `gpu_shared: no`, `cpu_shared: no`, 0 failing rows)).
@@ -249,9 +256,10 @@ patch, reports a GB10 measurement, on a much smaller model.
 
 ## Open questions
 
-- **Snapshots or log and fold for MTP?** SHA-775 built snapshots; the recurrence's rows take 5.7% of a round
-  (measured, "What MTP needs" above). Log and fold stays untried; it is worth timing only as part of a faster verify
-  pass (SHA-1432).
+- **Snapshots or log and fold for MTP?** Answered in SHA-1432 (2026-12-29): log and fold. In a chained pass of 48 layers it saves 2.87 ms at
+  M = 5 against five one-token launches, before the state copy that it also removes (measured:
+  probes:SHA-1432-verify-width/results/spark-5-2026-12-29/steps/chain-m5.txt). SHA-775's engine runs snapshots, whose rows take 5.7% of a round
+  ("What MTP needs" above). Still open: the gain inside a real round.
 - **How does a captured graph resume from the accepted slot? (SHA-775, 2026-12-27.)** The decode graph binds each GDN
   layer's `state_in` and `state_out` to the same `gdn_state` buffer, and `conv_in` and `conv_out` to the same
   `gdn_conv` buffer, so the step updates in place (code: `src/engine/binding.rs`), and a replay always uses the pointers

@@ -278,3 +278,70 @@ impl Chunk {
         Ok((y, state))
     }
 }
+
+/// One crafted step: a state, a token's raw row (`Shape::in_rows` values) and the parameters.
+pub struct Crafted {
+    pub name: &'static str,
+    pub params: Params,
+    pub state: Vec<f32>,
+    pub input: Vec<u16>,
+}
+
+/// The recurrence checks' crafted single steps (every key head gets the same
+/// q and k; every row of every value head the same state):
+/// - "2^126 state": h = 2^126, q = k = 1, v = b = z = 0, A_log = dt_bias = 0, a = 64. exp(g) =
+///   e^-64; the undecayed h k (about 2^129.5) is past FP32, e h k (about 1.5e11) is not.
+/// - "cancellation": h[0] = 2^24, h[4] = 2^-4, q[0] = q[4] = k[0] = 2^10, b = 64 (beta = 1), a =
+///   -64 (exp(g) = 1). h' keeps h[4] while d k cancels h[0], so o = h'[4] q[4]; summing (e h) q
+///   first loses h[4] q[4] next to h[0] q[0]. (k = 2^10 makes the L2 eps negligible in f64.)
+/// - "2^80 state": h[0] = 2^80, q[0] = 1, k = v = a = z = A_log = dt_bias = 0. o is about 5e22,
+///   whose square is past FP32; y is about 1/2.
+/// - "2^64 q": h[0] = 1, q[0] = 2^64, k = v = a = 0. q q = 2^128 is past FP32, so an unscaled
+///   norm zeroes q and the output; y is about 1/2.
+/// - "2^64 k": h[0] = 1, q[0] = 1, k[0] = 2^64, v = 1, b = 64 (beta = 1), a = 0 (exp(g) = 1/2).
+///   The update takes h[0] from 1/2 to 1; an unscaled norm zeroes k and leaves it at 1/2.
+/// - "huge gate": h[0] = 1, q[0] = 1, A_log = 128, a = -128 (dt_bias = 0). exp(A_log) is past
+///   FP32 and softplus(a) underflows; the product of the two is inf x 0 = NaN, while the true
+///   g = -e^128 e^-128 = -1 (to 1e-56).
+/// - "huge gate input": h[0] = 1, q[0] = 1, a = dt_bias = 2^127, A_log = -89. a + dt_bias = 2^128
+///   is past FP32; u = -89 + 128 ln 2 = -0.28, so exp(g) = 0.469, not the 0 an infinite x gives.
+/// - "cancelled gate": h[0] = 1, q[0] = 1, a = -2^100, dt_bias = -1, A_log = 2^100. The FP32 sum
+///   a + dt_bias is -2^100, which A_log cancels to u = 0 (exp(g) = 0.368); with the -1 kept,
+///   u = -1 and exp(g) = 0.692.
+/// - "-inf gate input": h[0] = 1, q[0] = k[0] = 1, a = -inf: softplus = 0, so exp(g) = 1 (no
+///   decay, as in the fork) while the delta update still runs: beta = 1/2 and v = 0 take h[0] to
+///   1 - k.k / 2, about 0.5000005. A two-sum without the infinity guard gives NaN.
+pub fn crafted(sh: &Shape) -> Vec<Crafted> {
+    struct Edge<'a> { state: &'a dyn Fn(usize) -> f32, q: &'a [(usize, f64)], k: &'a [(usize, f64)], v: f64, a: f64, b: f64, a_log: f64, dt: f64 }
+    let base = Edge { state: &|_| 0.0, q: &[], k: &[], v: 0.0, a: 0.0, b: 0.0, a_log: 0.0, dt: 0.0 };
+    let (dk, vh, vd) = (sh.key_head_dim, sh.value_heads, sh.vd());
+    let ones: Vec<(usize, f64)> = (0..dk).map(|j| (j, 1.0)).collect();
+    let h1 = |j: usize| if j == 0 { 1f32 } else { 0.0 };
+    let edges = [
+        ("2^126 state", Edge { state: &|_| 2f32.powi(126), q: &ones, k: &ones, a: 64.0, ..base }),
+        ("cancellation", Edge { state: &|j| match j { 0 => 2f32.powi(24), 4 => 2f32.powi(-4), _ => 0.0 }, q: &[(0, 1024.0), (4, 1024.0)], k: &[(0, 1024.0)], a: -64.0, b: 64.0, ..base }),
+        ("2^80 state", Edge { state: &|j| if j == 0 { 2f32.powi(80) } else { 0.0 }, q: &[(0, 1.0)], ..base }),
+        ("2^64 q", Edge { state: &h1, q: &[(0, 2f64.powi(64))], ..base }),
+        ("2^64 k", Edge { state: &h1, q: &[(0, 1.0)], k: &[(0, 2f64.powi(64))], v: 1.0, b: 64.0, ..base }),
+        ("huge gate", Edge { state: &h1, q: &[(0, 1.0)], a: -128.0, a_log: 128.0, ..base }),
+        ("huge gate input", Edge { state: &h1, q: &[(0, 1.0)], a: 2f64.powi(127), dt: 2f64.powi(127), a_log: -89.0, ..base }),
+        ("cancelled gate", Edge { state: &h1, q: &[(0, 1.0)], a: -(2f64.powi(100)), dt: -1.0, a_log: 2f64.powi(100), ..base }),
+        ("-inf gate input", Edge { state: &h1, q: &[(0, 1.0)], k: &[(0, 1.0)], a: f64::NEG_INFINITY, a_log: 128.0, ..base }),
+    ];
+    edges.into_iter().map(|(name, c)| {
+        let mut x = vec![0u16; sh.in_rows()];
+        for kh in 0..sh.key_heads {
+            c.q.iter().for_each(|&(j, v)| x[kh * dk + j] = f2bf(v));
+            c.k.iter().for_each(|&(j, v)| x[sh.qk() + kh * dk + j] = f2bf(v));
+        }
+        x[2 * sh.qk()..2 * sh.qk() + vd].fill(f2bf(c.v));
+        x[sh.qkv() + vd..sh.qkv() + vd + vh].fill(f2bf(c.a));
+        x[sh.qkv() + vd + vh..sh.qkv() + vd + 2 * vh].fill(f2bf(c.b));
+        Crafted {
+            name,
+            params: Params { a_log: vec![f2bf(c.a_log); vh], dt_bias: vec![f2bf(c.dt); vh], norm: vec![f2bf(1.0); sh.value_head_dim] },
+            state: (0..sh.state_len()).map(|i| (c.state)(i % dk)).collect(),
+            input: x,
+        }
+    }).collect()
+}
