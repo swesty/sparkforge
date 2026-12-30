@@ -181,9 +181,8 @@ appears in a later lookup.
 ### Requirement: Correctness is gated before speed is claimed
 
 Before a model's tok/s is recorded as a milestone, its engine MUST pass a per-layer activation
-comparison and a teacher-forced check against a reference engine on a fixed reference set. Each
-error SHALL be at most 1.5 times the reference engine's own noise floor, and top-1 agreement SHALL
-meet a minimum rather than fall inside a band. The per-layer error SHALL be the relative RMS
+comparison and a teacher-forced check against a reference engine on a fixed reference set, within
+limits taken from that reference's own noise floor. The per-layer error SHALL be the relative RMS
 pooled over the prompt set, at positions the noise floor covers.
 
 #### Scenario: Golden diff
@@ -206,13 +205,28 @@ pooled over the prompt set, at positions the noise floor covers.
 - **WHEN** a held-out prompt is longer than every fixed prompt
 - **THEN** the gate refuses the held-out set instead of judging it
 
-#### Scenario: Closer than the band
-- **WHEN** top-1 agreement is 97.5%, above the reference engine's 96.5–97.1% noise band
-- **THEN** the agreement check passes
-
 #### Scenario: Mis-scaled output head
 - **WHEN** every final logit is doubled, leaving top-1 agreement unchanged
 - **THEN** the logprob and log-likelihood checks fail
+
+### Requirement: Correctness limits follow the reference's noise
+
+Each error, and the share of positions whose top-1 token differs, SHALL be at most 1.5 times the
+noise floor's; top-1 agreement of 96.5% or more SHALL always pass. The mean log-likelihood SHALL be
+within 3 standard errors, computed from the floor's RMS logprob difference and the number of
+positions in each judged prompt.
+
+#### Scenario: Closer than the band
+- **WHEN** top-1 agreement is 97.5%, above the fleet engine's 96.5–97.1% noise band
+- **THEN** the agreement check passes
+
+#### Scenario: Reference that disagrees with itself more than the band
+- **WHEN** the reference's two runs agree on 94.3% of top-1 tokens
+- **THEN** an engine that agrees on 94.4% passes the agreement check, and one that agrees on 91.4% fails it
+
+#### Scenario: Floor whose mean log-likelihood difference is near zero by luck
+- **WHEN** the reference's two runs differ at every position but their mean log-likelihoods are equal
+- **THEN** an engine as noisy as the floor run passes the log-likelihood check on about 99.7% of prompt sets (3 standard errors of independent normal noise)
 
 ### Requirement: Numerics-changing options are opt-in and gated
 

@@ -9,7 +9,7 @@ mod common;
 use anyhow::Result;
 use sha2::Digest;
 use sparkforge::config::ModelSpec;
-use sparkforge::gate::{self, Bundle, Dump, Floor, Limits, Metrics, Scope, MIN_TOP1, ZERO_FLOOR_LIMIT};
+use sparkforge::gate::{self, Bundle, Dump, Floor, Limits, Metrics, PromptResult, Scope, LOGLIK_SES, MIN_TOP1, ZERO_FLOOR_LIMIT};
 use sparkforge::reference::{decode_step, f2bf, DenseWeights, KvCache, Rng};
 use sparkforge::serve::{base64, serve, Session, StepEngine};
 use std::cell::Cell;
@@ -365,19 +365,21 @@ fn a_failing_held_out_set_fails_the_gate() {
 
 // ---- limits ----
 
-fn floor_of(v: f64) -> Floor {
-    // The largest-element errors are information: no limit is taken from them.
-    Floor { per_layer_error: vec![7.0, 7.0], per_layer_rel_rms: vec![v, 2.0 * v], top1_agreement: 0.98, mean_abs_logprob_diff: v, p99_abs_logprob_diff: 3.0 * v, mean_loglik_diff: v }
+fn floor_of(v: f64) -> Metrics {
+    // The largest-element errors are information: no limit is taken from them. The floor's own mean
+    // log-likelihood difference is one draw of its noise, and no limit is taken from it either.
+    Metrics { per_layer_error: vec![7.0, 7.0], per_layer_rel_rms: vec![v, 2.0 * v], p99_abs_logprob_diff: 3.0 * v, mean_loglik_diff: 0.0, ..metrics(0.98, v) }
 }
 
 #[test]
 fn limits_are_one_and_a_half_floors_and_a_zero_floor_falls_back_to_the_verify_tolerance() {
     let l = Limits::from_floor(&floor_of(0.01)).unwrap();
     assert_eq!(l.per_layer_rel_rms, vec![1.5 * 0.01, 1.5 * 0.02]);
-    assert_eq!((l.mean_abs_logprob_diff, l.p99_abs_logprob_diff, l.mean_loglik_diff, l.min_top1), (1.5 * 0.01, 1.5 * 0.03, 1.5 * 0.01, 0.965));
+    assert_eq!((l.mean_abs_logprob_diff, l.p99_abs_logprob_diff, l.logprob_noise, l.min_top1), (1.5 * 0.01, 1.5 * 0.03, 0.01, 0.965));
     let zero = Limits::from_floor(&floor_of(0.0)).unwrap();
     assert_eq!(ZERO_FLOOR_LIMIT, 1.0 / 64.0);
-    assert!(zero.per_layer_rel_rms.iter().chain([&zero.mean_abs_logprob_diff, &zero.p99_abs_logprob_diff, &zero.mean_loglik_diff]).all(|&v| v == ZERO_FLOOR_LIMIT));
+    let loglik = zero.mean_loglik_diff(&metrics(1.0, 0.0));
+    assert!(zero.per_layer_rel_rms.iter().chain([&zero.mean_abs_logprob_diff, &zero.p99_abs_logprob_diff, &loglik]).all(|&v| v == ZERO_FLOOR_LIMIT));
 }
 
 #[test]
@@ -385,15 +387,116 @@ fn a_negative_or_non_finite_floor_gives_no_limits() {
     for v in [-1e-3, f64::NAN, f64::INFINITY] {
         assert!(Limits::from_floor(&floor_of(v)).is_err(), "{v}");
     }
+    // 1/3 would let an engine with no right token pass.
+    for top1_agreement in [-0.1, 1.1, f64::NAN, 1.0 / 3.0] {
+        assert!(Limits::from_floor(&Metrics { top1_agreement, ..floor_of(0.01) }).is_err(), "{top1_agreement}");
+    }
+}
+
+#[test]
+fn the_top1_minimum_follows_a_floor_that_disagrees_more_than_the_band() {
+    // Qwen3.8 Flash Next: Hugging Face in BF16 agrees with itself in float32 on 94.31% of the fixed set.
+    let l = Limits::from_floor(&Metrics { top1_agreement: 0.9431, ..floor_of(0.01) }).unwrap();
+    assert!((l.min_top1 - 0.91465).abs() < 1e-9, "{}", l.min_top1);
+    let pass = |top1| gate::judge(&metrics(top1, 0.0), &l, Scope::Full).unwrap().pass;
+    assert!(pass(0.9438) && pass(0.9431) && !pass(0.9146));
+    // A floor that agrees at least as well as the band's edge asks for changes nothing.
+    for (floor, want) in [(1.0, 0.965), (0.98, 0.965), (0.97, 0.955)] {
+        assert!((gate::min_top1(floor) - want).abs() < 1e-9, "{floor}");
+    }
+}
+
+#[test]
+fn the_top1_minimum_allows_exactly_one_and_a_half_times_the_floors_mismatches() {
+    // 18 of 20 in the floor allows 17 of 20. In f64, 1 - 1.5 (1 - 0.9) is just above 0.85.
+    let agreement = |misses: u32, n: u32| f64::from(n - misses) / f64::from(n);
+    for n in 1..=600 {
+        for floor in (0..n).take_while(|f| 3 * f < 2 * n) {
+            let most = (3 * floor / 2).max(35 * n / 1000);
+            let limit = gate::min_top1(agreement(floor, n));
+            assert!(agreement(most, n) >= limit, "{most} of {n} misses, floor {floor}");
+            assert!(agreement(most + 1, n) < limit, "{} of {n} misses, floor {floor}", most + 1);
+        }
+    }
+}
+
+/// Prompts whose logprobs differ from the reference's by `diffs`, everything else equal.
+fn logprob_results(diffs: &[Vec<f64>]) -> Vec<PromptResult> {
+    let one = |d: &Vec<f64>| PromptResult {
+        per_layer_error: vec![],
+        per_layer_sums: vec![],
+        activation_positions: 0,
+        top1_match: vec![true; d.len() + 1],
+        abs_logprob_diff: d.iter().map(|v| v.abs()).collect(),
+        final_logits_finite: true,
+        loglik_ref: -2.0,
+        loglik_other: -2.0 + d.iter().sum::<f64>() / d.len() as f64,
+    };
+    diffs.iter().map(one).collect()
+}
+
+/// Normal noise of standard deviation `sd` for prompts of these lengths (Box-Muller on xorshift64).
+fn noise(state: &mut u64, lengths: &[usize], sd: f64) -> Vec<Vec<f64>> {
+    let mut unit = || {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        ((*state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+    };
+    lengths.iter().map(|&n| (0..n).map(|_| sd * (-2.0 * unit().ln()).sqrt() * (std::f64::consts::TAU * unit()).cos()).collect()).collect()
+}
+
+fn loglik_passes(judged: &[Vec<f64>], floor: &[Vec<f64>]) -> bool {
+    let (m, f) = (gate::pool(&logprob_results(judged)).unwrap(), gate::pool(&logprob_results(floor)).unwrap());
+    let v = gate::judge(&m, &Limits::from_floor(&f).unwrap(), Scope::OutputOnly).unwrap();
+    v.checks.iter().find(|c| c.name == "mean log-likelihood diff").unwrap().pass
+}
+
+#[test]
+fn the_loglik_limit_is_three_standard_errors_of_the_floors_noise_on_the_judged_prompts() {
+    // RMS 0.1 whichever sign, and a floor whose own mean difference is exactly zero.
+    let floor = gate::pool(&logprob_results(&[vec![0.1, -0.1, 0.1, -0.1]])).unwrap();
+    assert!(floor.mean_loglik_diff < 1e-15 && (floor.rms_logprob_diff - 0.1).abs() < 1e-15);
+    let l = Limits::from_floor(&floor).unwrap();
+    // Prompts of 100 and 25 logprobs: the mean of two means has standard error 0.1 sqrt(1/100 + 1/25) / 2.
+    let judged = gate::pool(&logprob_results(&[vec![0.0; 100], vec![0.0; 25]])).unwrap();
+    assert!((l.mean_loglik_diff(&judged) - LOGLIK_SES * 0.1 * 0.05f64.sqrt() / 2.0).abs() < 1e-15);
+    // A one-token prompt compares nothing: it dilutes the mean and its error alike.
+    let mut with_empty = logprob_results(&[vec![0.0; 100], vec![0.0; 25]]);
+    with_empty.push(PromptResult { abs_logprob_diff: vec![], loglik_ref: 0.0, loglik_other: 0.0, ..with_empty[0].clone() });
+    assert!((gate::pool(&with_empty).unwrap().loglik_spread - 0.05f64.sqrt() / 3.0).abs() < 1e-15);
+}
+
+#[test]
+fn an_engine_as_noisy_as_the_floor_rarely_fails_the_loglik_limit_and_a_biased_one_always_does() {
+    // The Flash Next sets' shapes: 9 fixed prompts, 3 held-out ones, 0.2 of noise at each position.
+    let (fixed, held) = ([60usize, 80, 110, 150, 250, 255, 255, 255, 2559], [60usize, 100, 2559]);
+    let mut state = 0x5eed;
+    let (mut failed, mut old_rule, trials) = (0, 0, 200);
+    for _ in 0..trials {
+        let floor = noise(&mut state, &fixed, 0.2);
+        for lengths in [&fixed[..], &held] {
+            let engine = noise(&mut state, lengths, 0.2);
+            failed += usize::from(!loglik_passes(&engine, &floor));
+            let size = |d: &[Vec<f64>]| gate::pool(&logprob_results(d)).unwrap().mean_loglik_diff;
+            old_rule += usize::from(size(&engine) > 1.5 * size(&floor));
+        }
+        // The same engine with every logprob 0.1 lower.
+        let biased: Vec<Vec<f64>> = noise(&mut state, &fixed, 0.2).iter().map(|p| p.iter().map(|v| v - 0.1).collect()).collect();
+        assert!(!loglik_passes(&biased, &floor));
+    }
+    // 0.27% is expected (1 of 400); the rule this replaced failed most of these correct engines.
+    assert!(failed <= 6, "{failed} of {}", 2 * trials);
+    assert!(old_rule > trials * 2 / 3, "{old_rule} of {}", 2 * trials);
 }
 
 fn metrics(top1: f64, value: f64) -> Metrics {
-    Metrics { prompts: 1, positions: 1000, activation_positions: 999, logprob_samples: 999, nonfinite_final_logits: 0, per_layer_error: vec![0.0, 0.0], per_layer_rel_rms: vec![value, value], top1_agreement: top1, mean_abs_logprob_diff: value, p99_abs_logprob_diff: value, mean_loglik_diff: value }
+    Metrics { prompts: 1, positions: 1000, activation_positions: 999, logprob_samples: 999, nonfinite_final_logits: 0, per_layer_error: vec![0.0, 0.0], per_layer_rel_rms: vec![value, value], top1_agreement: top1, mean_abs_logprob_diff: value, p99_abs_logprob_diff: value, rms_logprob_diff: value, mean_loglik_diff: value, loglik_spread: 0.5 }
 }
 
 #[test]
 fn judge_holds_each_bound_at_its_edge_and_fails_nan() {
-    let l = Limits::from_floor(&Floor { per_layer_error: vec![0.0, 0.0], per_layer_rel_rms: vec![0.02, 0.02], top1_agreement: 1.0, mean_abs_logprob_diff: 0.02, p99_abs_logprob_diff: 0.02, mean_loglik_diff: 0.02 }).unwrap();
+    let l = Limits::from_floor(&metrics(1.0, 0.02)).unwrap();
     assert!(gate::judge(&metrics(MIN_TOP1, 0.03), &l, Scope::Full).unwrap().pass);
     assert!(!gate::judge(&metrics(0.964, 0.0), &l, Scope::Full).unwrap().pass);
     assert!(!gate::judge(&metrics(1.0, 0.0301), &l, Scope::Full).unwrap().pass);
@@ -495,7 +598,7 @@ fn wide_case(engine: impl Fn(&Written, &mut Written)) -> (Metrics, Limits) {
     engine(&reference, &mut other);
     let parse = |w: &Written| Dump::parse(Path::new("w"), &dump_bytes(w)).unwrap();
     let r = parse(&reference);
-    let floor = gate::as_floor(&gate::pool(&[gate::compare(&r, &parse(&floor_run).run).unwrap()]).unwrap());
+    let floor = gate::pool(&[gate::compare(&r, &parse(&floor_run).run).unwrap()]).unwrap();
     (gate::pool(&[gate::compare(&r, &parse(&other).run).unwrap()]).unwrap(), Limits::from_floor(&floor).unwrap())
 }
 
