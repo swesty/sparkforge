@@ -2238,6 +2238,8 @@ pub const ROW_PARTIAL_BYTES: usize = 48;
 
 const VERIFY_ROWS: &str = r#"
 namespace verify_rows_ns {
+// The least temperature the sampled verify rows and acceptance use: f32's smallest positive value.
+constexpr double MIN_TEMPERATURE = 1.401298464324817e-45;
 // One block's share of a verify row's sampling inputs (design D4): the Gumbel-max candidate over
 // every token and over every token but the row's draft, with the same noise; the max of z/T and
 // the sum of exp(z/T - max) over the finite logits; the count of +inf logits; and, in block 0's
@@ -2304,7 +2306,9 @@ sample_rows_partials(const bf16* logits, const double* temperature, const unsign
   using namespace sampler_ns;
   const int r = blockIdx.y;
   logits += (size_t)r * VOCAB;
-  const double temp = *temperature, scale = 1.0 / temp;
+  // T at least f32's smallest positive value (any temperature `generate` accepts): z/T of a BF16
+  // logit then stays below 2.4e83, so neither the max nor a draft's term overflows f64.
+  const double temp = fmax(*temperature, verify_rows_ns::MIN_TEMPERATURE), scale = 1.0 / temp;
   const unsigned long long step = *rng_offset + r, key = *seed;
   const int draft = drafts[r];
   Candidate all = empty(), other = empty();
@@ -2381,10 +2385,13 @@ constexpr int K = @K@, STOPS = @STOPS@, VOCAB = token_ns::VOCAB, ACCEPT_GROUP = 
 // including the first stop token; write them after the committed position into the history, the
 // result ring slot *ring_slot ([count, tokens], K + 2 ints a slot) and the step header (position,
 // token), decrement the budget, set *finished when the budget is spent or a stop token was emitted,
-// record j for state_select, and count the accepted drafts by position and the round. All count
-// tokens, whatever the budget, go to next[0..count): the tokens after the round's positions P..P + j,
-// which the next round's catch-up embeds (design D1).
-__device__ void finish(const int* e, int count, int j, const int* stop_tokens, int* token, int* pos, int* remaining,
+// and count the round. The last emitted token is the pending one, so of n emitted the state to keep
+// is verify row n - 1's: *accepted = n - 1 for state_select, and the drafts counted as accepted by
+// position are the n - 1 before it. That is j for a whole round and less when the budget or a stop
+// token cut it, so a cut round neither commits a discarded row's state nor counts unemitted drafts.
+// All count tokens, whatever the budget, go to next[0..count): the tokens after the round's positions
+// P..P + j, which the next round's catch-up embeds (design D1).
+__device__ void finish(const int* e, int count, const int* stop_tokens, int* token, int* pos, int* remaining,
                        int* finished, int* history, int* accepted, int* ring_slot, int* ring,
                        unsigned long long* counters, unsigned long long* rounds, int* next) {
   for (int i = 0; i < count; ++i) next[i] = e[i];
@@ -2403,8 +2410,8 @@ __device__ void finish(const int* e, int count, int j, const int* stop_tokens, i
   if (n > 0) { *pos = p + n; *token = e[n - 1]; }
   *remaining = budget - n;
   *finished = stop || budget - n <= 0;
-  *accepted = j;
-  for (int i = 0; i < j; ++i) counters[i] += 1;
+  *accepted = n - 1;
+  for (int i = 0; i < n - 1; ++i) counters[i] += 1;
   *rounds += 1;
 }
 }
@@ -2421,7 +2428,7 @@ accept_greedy(const int* __restrict__ drafts, const int* __restrict__ argmax, co
   int e[K + 1], j = 0;
   while (j < K && drafts[j] == argmax[j]) { e[j] = drafts[j]; ++j; }
   e[j] = argmax[j];
-  finish(e, j + 1, j, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
+  finish(e, j + 1, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
 }
 
 // The sampled round's acceptance (design D4, temperature T > 0, greedy drafts): warp r reduces
@@ -2443,7 +2450,8 @@ accept_sampled(const int* __restrict__ drafts, const verify_rows_ns::RowPartial*
   if (threadIdx.x == 0) done = *finished;
   __syncthreads();
   if (done) return;
-  const double temp = *temperature;
+  // As sample_rows_partials clamps it, so both kernels use the same T.
+  const double temp = fmax(*temperature, verify_rows_ns::MIN_TEMPERATURE);
   const int r = threadIdx.x >> 5, lane = threadIdx.x & 31;
   Candidate all = sampler_ns::empty(), other = sampler_ns::empty();
   double m = verify_rows_ns::neg_inf(), s = 0.0;
@@ -2489,7 +2497,7 @@ accept_sampled(const int* __restrict__ drafts, const verify_rows_ns::RowPartial*
   }
   e[j] = j < K ? id(sh_other[j]) : id(sh_all[K]);
   *rng_offset = step + K + 1;
-  finish(e, j + 1, j, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
+  finish(e, j + 1, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
 }
 "#;
 
@@ -7141,7 +7149,7 @@ pub const HC_PREFILL_UP_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_
 /// first when the plan stores down weights in 12 bits.
 pub const HC_PREFILL_KERNELS: [&str; 3] = ["hc_prefill_combine", "hc_prefill_down", "hc_prefill_up"];
 pub const HC_PREFILL_UNPACK_KERNEL: &str = "hc_prefill_unpack";
-/// Replaces the first two of [`HC_PREFILL_KERNELS`] in a plan with `one_pass`.
+/// Replaces the first two of [`HC_PREFILL_KERNELS`] in a plan with `one_pass`, the default.
 pub const HC_PREFILL_ONE_PASS_KERNEL: &str = "hc_prefill_combine_down";
 pub const HC_PREFILL_ONE_PASS_ARGS: &[&str] = &["state", "block", "pending_injection", "norm_weight", "W_down", "W_inject", "state_out", "factors", "partials", "activated", "injection", "tokens"];
 

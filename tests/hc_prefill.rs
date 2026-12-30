@@ -28,8 +28,10 @@ fn mixer(storage: Bf16Storage) -> HcPrefillPlan {
 fn flash_nexts_mixers_are_planned_from_its_shapes() {
     let x = mixer(Bf16Storage::Checkpoint);
     assert_eq!((x.tokens, x.hidden, x.streams, x.lowrank, x.combine_blocks, x.unpack), (16_384, 2560, 4, 320, 192, false));
-    // 3 stages of 32 K elements for 128 tokens and 328 output rows, and the last block's flag.
-    assert_eq!((x.down.tokens, x.down.threads, x.down.smem_bytes, x.down.blocks_per_sm), (128, 512, 3 * (128 + 328) * 64 + 16, 1));
+    // 3 stages of 32 K elements for 128 tokens and 328 output rows, the last block's flag, and the one
+    // pass's factor for each token and 4 sums of squares, one per 8 elements of a step.
+    assert_eq!((x.down.tokens, x.down.threads, x.down.smem_bytes, x.down.blocks_per_sm), (128, 512, 3 * (128 + 328) * 64 + 16 + 128 * 5 * 4, 1));
+    assert!(x.one_pass);
     // 128 tokens and 32 columns of 4 streams; two blocks share an SM.
     assert_eq!((x.up.tokens, x.up.threads, x.up.smem_bytes, x.up.blocks_per_sm), (128, 256, 3 * (128 + 128) * 64, 2));
     for t in [&x.down, &x.up] {
@@ -48,7 +50,7 @@ fn the_kernels_are_generated_with_the_plans_launches() {
         (Bf16Storage::Checkpoint, true, one_pass.to_vec()), (Bf16Storage::Bf12, true, [one_pass.as_slice(), &[HC_PREFILL_UNPACK_KERNEL]].concat()),
     ] {
         let p = plan_on(&raw(), &GB10, storage);
-        let p = if one { p.with_hc_one_pass().unwrap() } else { p };
+        let p = if one { p } else { p.with_hc_exact().unwrap() };
         let g = codegen::generate(&p);
         let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
         let made: Vec<&str> = g.kernels.iter().map(|k| k.entry.as_str()).filter(|k| k.starts_with("hc_prefill")).collect();
@@ -73,38 +75,49 @@ fn the_kernels_are_generated_with_the_plans_launches() {
 }
 
 #[test]
-fn the_one_pass_is_an_option_and_off_by_default() {
+fn the_exact_mixer_is_an_option_and_the_one_pass_the_default() {
     let p = plan_on(&raw(), &GB10, Bf16Storage::Auto);
     let (shipped, before) = (p.hc_prefill.clone().unwrap(), serde_json::to_value(&p).unwrap());
-    assert!(!shipped.one_pass && before["hc_prefill"].get("one_pass").is_none());
-    let p = p.with_hc_one_pass().unwrap();
+    assert_eq!(before["hc_prefill"]["one_pass"], json!(true));
+    assert!(shipped.down.smem_bytes <= GB10.smem_per_block_optin && !p.notes.iter().any(|n| n.contains("hc_prefill_combine_down")));
+    let p = p.with_hc_exact().unwrap();
     let x = p.hc_prefill.clone().unwrap();
-    // A factor for each of 128 tokens and 4 sums of squares, one per 8 elements of a 32-element step.
-    assert_eq!(x.down.smem_bytes, shipped.down.smem_bytes + 128 * 5 * 4);
-    assert!(x.down.smem_bytes <= GB10.smem_per_block_optin);
+    assert_eq!((x.one_pass, x.down.smem_bytes), (false, shipped.down.smem_bytes - 128 * 5 * 4));
     // Nothing else in the plan moves, and the option taken twice is the option.
     let mut after = serde_json::to_value(&p).unwrap();
-    assert_eq!(after["hc_prefill"].as_object_mut().unwrap().remove("one_pass"), Some(json!(true)));
+    assert!(after["hc_prefill"].get("one_pass").is_none());
+    after["hc_prefill"]["one_pass"] = json!(true);
     after["hc_prefill"]["down"]["smem_bytes"] = before["hc_prefill"]["down"]["smem_bytes"].clone();
     assert_eq!(after, before);
-    assert_eq!(p.with_hc_one_pass().unwrap().hc_prefill.unwrap().down.smem_bytes, x.down.smem_bytes);
+    assert_eq!(p.with_hc_exact().unwrap().hc_prefill.unwrap().down.smem_bytes, x.down.smem_bytes);
 }
 
 #[test]
-fn the_one_pass_is_refused_where_it_cannot_run() {
-    let refused = |p: Plan| p.with_hc_one_pass().unwrap_err().to_string();
+fn the_exact_option_needs_a_mixer_plan() {
+    let refused = |p: Plan| p.with_hc_exact().unwrap_err().to_string();
     let mut two = raw();
     two["text_config"]["hc_count"] = json!(2);
     assert!(refused(plan_on(&two, &GB10, Bf16Storage::Checkpoint)).contains("this model has 2"));
     let dense = ModelSpec::from_json(&std::fs::read_to_string("configs/llama-3.1-8b.json").unwrap(), None).unwrap();
     let dense = plan::build(&dense, &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: None });
-    assert_eq!(refused(dense), "the one-pass mixer needs a mixer prefill plan: this model has no HyperConnection mixers");
-    // Room for the exact kernels but not for the factors and squares after the stages.
+    assert_eq!(refused(dense), "the exact mixer needs a mixer prefill plan: this model has no HyperConnection mixers");
+}
+
+#[test]
+fn a_block_too_small_for_the_one_pass_gets_the_exact_kernels_and_a_note() {
+    let exact = plan_on(&raw(), &GB10, Bf16Storage::Checkpoint).with_hc_exact().unwrap().hc_prefill.unwrap().down.smem_bytes;
     let mut small = GB10;
-    small.smem_per_block_optin = mixer(Bf16Storage::Checkpoint).down.smem_bytes;
+    // Room for the exact kernels but not for the factors and squares after the stages.
+    small.smem_per_block_optin = exact;
     let p = plan_on(&raw(), &small, Bf16Storage::Checkpoint);
-    assert!(p.hc_prefill.is_some());
-    assert_eq!(refused(p), "hc_prefill_combine_down needs 90128 B of shared memory, a block has 87568 B");
+    let x = p.hc_prefill.as_ref().unwrap();
+    assert_eq!((x.one_pass, x.down.smem_bytes), (false, exact));
+    assert!(p.notes.iter().any(|n| n.ends_with("hc_prefill_combine_down needs 90128 B of shared memory, a block has 87568 B")), "{:?}", p.notes);
+    let made: Vec<String> = codegen::generate(&p).kernels.iter().map(|k| k.entry.clone()).filter(|k| k.starts_with("hc_prefill")).collect();
+    assert_eq!(made, HC_PREFILL_KERNELS);
+    // With exactly the bytes it needs, the one pass is planned.
+    small.smem_per_block_optin = 90_128;
+    assert!(plan_on(&raw(), &small, Bf16Storage::Checkpoint).hc_prefill.unwrap().one_pass);
 }
 
 #[test]
