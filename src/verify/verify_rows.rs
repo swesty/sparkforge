@@ -78,6 +78,39 @@ fn mixed_row(vocab: usize) -> Vec<u16> {
     row
 }
 
+/// Whether a row's combined softmax max and sum match the reference's, and the sum's relative
+/// error. Fails closed: a NaN or infinite max or sum where the reference's is finite is a mismatch
+/// (relative error +inf), never a pass by a comparison that is false for NaN.
+pub(super) fn softmax_terms_match(m: f64, sum: f64, want_m: f64, want_s: f64) -> (bool, f64) {
+    let rel = if want_s == 0.0 {
+        if sum == 0.0 { 0.0 } else { f64::INFINITY }
+    } else if sum.is_finite() {
+        (sum - want_s).abs() / want_s
+    } else {
+        f64::INFINITY
+    };
+    let rel = if rel.is_nan() { f64::INFINITY } else { rel };
+    let m_ok = if want_m == f64::NEG_INFINITY { m == want_m } else { m.is_finite() && (m - want_m).abs() <= 1e-12 * want_m.abs().max(1.0) };
+    (m_ok, rel)
+}
+
+#[cfg(test)]
+mod softmax_tests {
+    use super::softmax_terms_match;
+
+    #[test]
+    fn a_nan_or_infinite_sum_or_max_never_matches_a_finite_reference() {
+        assert_eq!(softmax_terms_match(3.0, 2.0, 3.0, 2.0), (true, 0.0));
+        let (_, rel) = softmax_terms_match(3.0, f64::NAN, 3.0, 2.0);
+        assert!(rel.is_infinite());
+        assert!(softmax_terms_match(3.0, f64::INFINITY, 3.0, 2.0).1.is_infinite());
+        assert!(!softmax_terms_match(f64::NAN, 2.0, 3.0, 2.0).0);
+        // An empty row: the reference sum is 0 and its max -inf.
+        assert_eq!(softmax_terms_match(f64::NEG_INFINITY, 0.0, f64::NEG_INFINITY, 0.0), (true, 0.0));
+        assert!(softmax_terms_match(f64::NEG_INFINITY, f64::NAN, f64::NEG_INFINITY, 0.0).1.is_infinite());
+    }
+}
+
 impl Ctx<'_> {
     pub(super) fn verify_rows(&mut self) -> Result<()> {
         let s = self.e.stream().clone();
@@ -211,10 +244,9 @@ impl Ctx<'_> {
                 let want_m = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 let want_s: f64 = finite.iter().map(|&x| (x - want_m).exp()).sum();
                 let want_inf = row.iter().filter(|&&x| bf2f(x) == f32::INFINITY).count() as i32;
-                let rel = if want_s == 0.0 { if sum == 0.0 { 0.0 } else { f64::INFINITY } } else { (sum - want_s).abs() / want_s };
+                let (m_ok, rel) = softmax_terms_match(m, sum, want_m, want_s);
                 worst_sum = worst_sum.max(rel);
-                let m_ok = (want_m == f64::NEG_INFINITY && m == want_m) || (m - want_m).abs() <= 1e-12 * want_m.abs().max(1.0);
-                if !m_ok || rel > 1e-5 || inf != want_inf {
+                if !m_ok || !(rel <= 1e-5) || inf != want_inf {
                     failures.push(format!("T {temp} row {r}: max {m} (want {want_m}), sum {sum} (want {want_s}), +inf {inf} (want {want_inf})"));
                 }
                 let want_draft = excluded.map_or(f32::NAN, |d| bf2f(row[d]));
