@@ -38,14 +38,14 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   of 7,338. At the measured 262.6 GB/s streaming-read peak, those bytes take 26.1 ms. Timed at `bde21be`, before PR #157
   merged as `c5b9214`; `main` has not been timed since.
 - **Time to first token:** a cold 16K prompt takes 2.90 s, 1.62× faster than vLLM without speculation and 1.9 times the
-  1.5 s target. Timed at `86e892a`. Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
+  1.5 s target. Timed at `86e892a`, before the one-pass mixer became the default (SHA-1430). Text that repeats less took 0.18 s longer than this prompt at `f0842da` (3.21 against 3.03 s),
   because more of the PLE table is read from the SSD. `generate` runs the prompt in chunks of up to 16,384 tokens; the older rows
   are from when it fed the decode graph one token at a time. The GPU is never idle in a chunk, so only faster kernels can
   close the gap: the HyperConnection mixers took a third of it and the routed experts 28% at `f0842da`
   ([docs/performance.md](docs/performance.md), section 1).
 - **Prompt kernels timed alone** at 16K: the MoE layers 991 ms
   over 48 layers (their routed experts 853 ms, against 1,766 ms in vLLM for a 14,568-token prompt, so about 2.3× less per
-  token), the HyperConnection mixers 0.80–0.85 s, QSA attention 187 ms, Gated DeltaNet 126–129 ms, the embedding and PLE
+  token), the HyperConnection mixers 0.67–0.70 s, QSA attention 187 ms, Gated DeltaNet 126–129 ms, the embedding and PLE
   stage about 22 ms, and the MXFP8 projections at 163–179 TFLOP/s, except the shared expert's down projection at 112.
 - **Checked on the checkpoint** (SHA-1361, `68e7b0e`): given the same rows, every GDN, QSA and MoE layer of a prompt chunk matches decode's
   kernels with the same rounding, for prompts of 1, 100, 1,024 and 16,384 tokens and for the token after a full 16,384-token
@@ -182,9 +182,10 @@ nothing falls back on its own (rerun with `--bf16-storage checkpoint`).
 still picks every emitted token, so a worse draft costs an accepted token and never changes the output. On Flash Next the
 copy is 357.6 MB, against 955.5 MB for the 12-bit head. `generate` has no option yet: no drafter reads the copy.
 
-`--hc-one-pass` (on `plan`, `emit`, `verify` and `generate`; off by default) runs the prompt's HyperConnection combine and
-down product in one kernel. It makes a 16,384-token prefill about 0.14 s faster, but it rounds at a different point than
-decode does. It stays off until a full accuracy benchmark passes (SHA-1430).
+A prompt's HyperConnection combine and down product run in one kernel. That makes a 16,384-token prefill about 0.14 s faster,
+but it rounds at a different point than decode does. It became the default after a full accuracy benchmark (SHA-1430): on GSM8K
+it scored 0.30 points less than the exact kernels (at most 0.94 with 95% confidence), and on 500 long prompts 2.00 points more
+(at most 1.06 less). `--hc-exact` (on `plan`, `emit`, `verify` and `generate`) runs the exact kernels, which round as decode does.
 
 "Done" for a kernel means `verify <config> --bench` passes on a GB10, with the host, CUDA version and
 numbers recorded in the PR. CI runs only `cargo test` and `cargo check --features cuda` because it has no GPU.

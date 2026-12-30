@@ -1930,8 +1930,8 @@ const QSA_DRAFT_SELECTION: &str = r#"
 // rows: SOURCES rows of ROW ints, WIDTH of them live; anchors: one 16-byte slot per row, the
 // position in its first int; selected: WIDTH + TAIL ints.
 extern "C" __global__ void __launch_bounds__(256)
-qsa_draft_selection(const int* __restrict__ rows, const int* __restrict__ anchors, const int* __restrict__ accepted,
-                    const int* __restrict__ pos_p, int* __restrict__ selected) {
+qsa_draft_selection(const int* rows, const int* anchors, const int* accepted,
+                    const int* pos_p, int* __restrict__ selected) {
   pdl_entry();
   constexpr int WIDTH = @WIDTH@, ROW = @ROW@, SOURCES = @SOURCES@, TAIL = @TAIL@;
   const int j = *accepted, pos = *pos_p;
@@ -2083,7 +2083,7 @@ static_assert(H % 256 == 0 && HC <= 1024, "MTP input shape");
 // rounds once: bf16(u * (1 + w)), the BF16 weight widened to f32. Thread t owns 16-byte chunk t of
 // each H-wide stream. All pointers 16-byte aligned.
 extern "C" __global__ void __launch_bounds__(mtp_in_ns::HC)
-mtp_input_norm(const bf16* __restrict__ table, const int* __restrict__ tokens, const bf16* __restrict__ hidden,
+mtp_input_norm(const bf16* __restrict__ table, const int* tokens, const bf16* hidden,
                const bf16* __restrict__ w_embedding, const bf16* __restrict__ w_hidden,
                bf16* __restrict__ embedding_out, bf16* __restrict__ hidden_out) {
   using namespace mtp_in_ns;
@@ -2131,7 +2131,7 @@ mtp_input_norm(const bf16* __restrict__ table, const int* __restrict__ tokens, c
 // streams (vLLM `fc_hidden(streams) + embedding.unsqueeze(1)`), y the per-stream fc_hidden output
 // and e the fc_embedding output. One thread per 8 elements of one stream.
 extern "C" __global__ void __launch_bounds__(256)
-mtp_input_add(const bf16* __restrict__ y, const bf16* __restrict__ e, bf16* __restrict__ out) {
+mtp_input_add(const bf16* y, const bf16* e, bf16* __restrict__ out) {
   using namespace mtp_in_ns;
   pdl_entry();
   const int i = blockIdx.x * 256 + threadIdx.x, r = blockIdx.y;
@@ -2169,7 +2169,7 @@ static_assert(HEADS == PER * ORDERS && RBW % 16 == 0 && RBW / 16 <= LANES && RBS
 // per-head sizes summed, rounded up to MULT, over PARTS). Thread (h, lane) copies one 16-byte weight
 // chunk and one 2-byte scale chunk of head h's row.
 extern "C" __global__ void __launch_bounds__(ple_rows_ns::HEADS * ple_rows_ns::LANES)
-ple_ngram_rows(const int* __restrict__ history, const unsigned* __restrict__ position, const long long* __restrict__ multipliers,
+ple_ngram_rows(const int* history, const unsigned* position, const long long* __restrict__ multipliers,
                const long long* __restrict__ sizes, const long long* __restrict__ offsets,
                const unsigned char* const* __restrict__ shard_weights, const unsigned char* const* __restrict__ shard_scales,
                unsigned char* __restrict__ rows) {
@@ -2219,7 +2219,7 @@ const PLE_HISTORY_SAVE: &str = r#"
 // whole history ring (BYTES, a multiple of 16) copied into block i, which `state_select` copies back
 // into the ring when the round keeps i drafts. One 16-byte chunk per thread.
 extern "C" __global__ void __launch_bounds__(256)
-ple_history_save(const uint4* __restrict__ history, uint4* __restrict__ block) {
+ple_history_save(const uint4* history, uint4* __restrict__ block) {
   pdl_entry();
   constexpr size_t N = @BYTES@ / 16;
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -2238,6 +2238,8 @@ pub const ROW_PARTIAL_BYTES: usize = 48;
 
 const VERIFY_ROWS: &str = r#"
 namespace verify_rows_ns {
+// The least temperature the sampled verify rows and acceptance use: f32's smallest positive value.
+constexpr double MIN_TEMPERATURE = 1.401298464324817e-45;
 // One block's share of a verify row's sampling inputs (design D4): the Gumbel-max candidate over
 // every token and over every token but the row's draft, with the same noise; the max of z/T and
 // the sum of exp(z/T - max) over the finite logits; the count of +inf logits; and, in block 0's
@@ -2255,7 +2257,7 @@ __device__ __forceinline__ double neg_inf() { return __longlong_as_double(0xfff0
 // The verify pass's per-row header (design D2): row i's position is *pos + i, for the pass's
 // blockDim.x rows, each in its own 16-byte slot (row_positions[4 i]), so a per-row kernel's
 // position pointer is a 16-byte-aligned view.
-extern "C" __global__ void verify_row_positions(const int* __restrict__ pos, int* __restrict__ row_positions) {
+extern "C" __global__ void verify_row_positions(const int* pos, int* __restrict__ row_positions) {
   pdl_entry();
   row_positions[4 * threadIdx.x] = *pos + (int)threadIdx.x;
 }
@@ -2264,7 +2266,7 @@ extern "C" __global__ void verify_row_positions(const int* __restrict__ pos, int
 // argmax_advance's order (lowest index on ties; NaN never wins, so -inf can; all NaN gives 0),
 // with no advance.
 extern "C" __global__ void __launch_bounds__(token_ns::THREADS)
-argmax_rows(const bf16* __restrict__ logits, int* __restrict__ out) {
+argmax_rows(const bf16* logits, int* __restrict__ out) {
   pdl_entry();
   using namespace token_ns;
   logits += (size_t)blockIdx.x * VOCAB;
@@ -2304,7 +2306,9 @@ sample_rows_partials(const bf16* logits, const double* temperature, const unsign
   using namespace sampler_ns;
   const int r = blockIdx.y;
   logits += (size_t)r * VOCAB;
-  const double temp = *temperature, scale = 1.0 / temp;
+  // T at least f32's smallest positive value (any temperature `generate` accepts): z/T of a BF16
+  // logit then stays below 2.4e83, so neither the max nor a draft's term overflows f64.
+  const double temp = fmax(*temperature, verify_rows_ns::MIN_TEMPERATURE), scale = 1.0 / temp;
   const unsigned long long step = *rng_offset + r, key = *seed;
   const int draft = drafts[r];
   Candidate all = empty(), other = empty();
@@ -2326,7 +2330,8 @@ sample_rows_partials(const bf16* logits, const double* temperature, const unsign
       all = better(all, c, temp);
       if ((int)id != draft) other = better(other, c, temp);
       if (isinf(logit)) { inf += logit > 0.f; continue; }
-      const double x = (double)logit * scale;
+      // Rounded on its own (no multiply-add contraction), as accept_sampled forms a draft's z/T.
+      const double x = __dmul_rn((double)logit, scale);
       if (x > mx) { sum = sum * expf((float)(mx - x)) + 1.0; mx = x; }
       else sum += expf((float)(x - mx));
     }
@@ -2381,13 +2386,18 @@ constexpr int K = @K@, STOPS = @STOPS@, VOCAB = token_ns::VOCAB, ACCEPT_GROUP = 
 // including the first stop token; write them after the committed position into the history, the
 // result ring slot *ring_slot ([count, tokens], K + 2 ints a slot) and the step header (position,
 // token), decrement the budget, set *finished when the budget is spent or a stop token was emitted,
-// record j for state_select, and count the accepted drafts by position and the round. All count
-// tokens, whatever the budget, go to next[0..count): the tokens after the round's positions P..P + j,
-// which the next round's catch-up embeds (design D1).
-__device__ void finish(const int* e, int count, int j, const int* stop_tokens, int* token, int* pos, int* remaining,
+// and count the round. The last emitted token is the pending one, so of n emitted the state to keep
+// is verify row n - 1's: *accepted = n - 1 for state_select, and the drafts counted as accepted by
+// position are the n - 1 before it. That is j for a whole round and less when the budget or a stop
+// token cut it, so a cut round neither commits a discarded row's state nor counts unemitted drafts.
+// All count tokens, whatever the budget, go to next[0..count): the tokens after the round's positions
+// P..P + j, which the next round's catch-up embeds (design D1). Its K + 1 rows all embed a token, so
+// next[count..K] repeat the last one: a slot is never left holding something outside the vocabulary.
+__device__ void finish(const int* e, int count, const int* stop_tokens, int* token, int* pos, int* remaining,
                        int* finished, int* history, int* accepted, int* ring_slot, int* ring,
                        unsigned long long* counters, unsigned long long* rounds, int* next) {
-  for (int i = 0; i < count; ++i) next[i] = e[i];
+  // Every row of the next catch-up embeds a token, so the slots past count repeat the last one.
+  for (int i = 0; i <= K; ++i) next[i] = e[i < count ? i : count - 1];
   const int p = *pos, budget = *remaining;
   int n = 0;
   bool stop = false;
@@ -2403,8 +2413,8 @@ __device__ void finish(const int* e, int count, int j, const int* stop_tokens, i
   if (n > 0) { *pos = p + n; *token = e[n - 1]; }
   *remaining = budget - n;
   *finished = stop || budget - n <= 0;
-  *accepted = j;
-  for (int i = 0; i < j; ++i) counters[i] += 1;
+  *accepted = n - 1;
+  for (int i = 0; i < n - 1; ++i) counters[i] += 1;
   *rounds += 1;
 }
 }
@@ -2412,7 +2422,7 @@ __device__ void finish(const int* e, int count, int j, const int* stop_tokens, i
 // The greedy round's acceptance (design D4, temperature 0): j = the longest prefix of drafts equal
 // to their row's argmax, then the row j argmax; nothing once *finished is set.
 extern "C" __global__ void __launch_bounds__(32)
-accept_greedy(const int* __restrict__ drafts, const int* __restrict__ argmax, const int* __restrict__ stop_tokens, int* token,
+accept_greedy(const int* drafts, const int* argmax, const int* stop_tokens, int* token,
     int* pos, int* remaining, int* finished, int* history, int* accepted, int* ring_slot, int* ring,
     unsigned long long* counters, unsigned long long* rounds, int* next) {
   pdl_entry();
@@ -2421,7 +2431,7 @@ accept_greedy(const int* __restrict__ drafts, const int* __restrict__ argmax, co
   int e[K + 1], j = 0;
   while (j < K && drafts[j] == argmax[j]) { e[j] = drafts[j]; ++j; }
   e[j] = argmax[j];
-  finish(e, j + 1, j, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
+  finish(e, j + 1, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
 }
 
 // The sampled round's acceptance (design D4, temperature T > 0, greedy drafts): warp r reduces
@@ -2432,8 +2442,8 @@ accept_greedy(const int* __restrict__ drafts, const int* __restrict__ argmax, co
 // draft is kept, row K's candidate over every token follows them. The offset then advances by
 // K + 1, the steps the round's rows used.
 extern "C" __global__ void __launch_bounds__(32 * (accept_ns::K + 1))
-accept_sampled(const int* __restrict__ drafts, const verify_rows_ns::RowPartial* __restrict__ partials, const double* temperature,
-    const unsigned long long* seed, unsigned long long* rng_offset, const int* __restrict__ stop_tokens, int* token, int* pos,
+accept_sampled(const int* drafts, const verify_rows_ns::RowPartial* partials, const double* temperature,
+    const unsigned long long* seed, unsigned long long* rng_offset, const int* stop_tokens, int* token, int* pos,
     int* remaining, int* finished, int* history, int* accepted, int* ring_slot, int* ring,
     unsigned long long* counters, unsigned long long* rounds, int* next) {
   pdl_entry();
@@ -2443,7 +2453,8 @@ accept_sampled(const int* __restrict__ drafts, const verify_rows_ns::RowPartial*
   if (threadIdx.x == 0) done = *finished;
   __syncthreads();
   if (done) return;
-  const double temp = *temperature;
+  // As sample_rows_partials clamps it, so both kernels use the same T.
+  const double temp = fmax(*temperature, verify_rows_ns::MIN_TEMPERATURE);
   const int r = threadIdx.x >> 5, lane = threadIdx.x & 31;
   Candidate all = sampler_ns::empty(), other = sampler_ns::empty();
   double m = verify_rows_ns::neg_inf(), s = 0.0;
@@ -2480,8 +2491,9 @@ accept_sampled(const int* __restrict__ drafts, const verify_rows_ns::RowPartial*
     const float zd = partials[j * sampler_ns::BLOCKS].draft;
     double pd;
     if (sh_inf[j] > 0) pd = zd == __int_as_float(0x7f800000) ? 1.0 / sh_inf[j] : 0.0;
-    // z/T as sample_rows_partials forms it, times the reciprocal.
-    else pd = isfinite(zd) && sh_s[j] > 0.0 ? exp((double)zd * (1.0 / temp) - sh_m[j]) / sh_s[j] : 0.0;
+    // z/T exactly as sample_rows_partials rounds it (__dmul_rn: a contracted multiply-add would keep
+    // the product's rounding residual, so the max token's exponent could fall far below 0).
+    else pd = isfinite(zd) && sh_s[j] > 0.0 ? exp(__dmul_rn((double)zd, 1.0 / temp) - sh_m[j]) / sh_s[j] : 0.0;
     const uint4 bits = sampler_ns::philox(ACCEPT_GROUP, step + j, key);
     const double u = ((double)(((unsigned long long)bits.x << 21) ^ (bits.y >> 11)) + 0.5) * 0x1p-53;
     if (!(u < pd)) break;
@@ -2489,7 +2501,7 @@ accept_sampled(const int* __restrict__ drafts, const verify_rows_ns::RowPartial*
   }
   e[j] = j < K ? id(sh_other[j]) : id(sh_all[K]);
   *rng_offset = step + K + 1;
-  finish(e, j + 1, j, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
+  finish(e, j + 1, stop_tokens, token, pos, remaining, finished, history, accepted, ring_slot, ring, counters, rounds, next);
 }
 "#;
 
@@ -2516,7 +2528,7 @@ static_assert(sizeof(Copy) == 32, "state_select table layout");
 // every copy's 16-byte chunks, so large and small copies spread over the whole grid. A j outside
 // 0..K copies nothing.
 extern "C" __global__ void __launch_bounds__(@THREADS@)
-state_select(const int* __restrict__ accepted, const select_ns::Copy* __restrict__ copies, const int* __restrict__ copy_count) {
+state_select(const int* accepted, const select_ns::Copy* __restrict__ copies, const int* __restrict__ copy_count) {
   pdl_entry();
   const int j = *accepted, count = *copy_count;
   if (j < 0 || j > select_ns::K) return;
@@ -7146,7 +7158,7 @@ pub const HC_PREFILL_UP_ARGS: &[&str] = &["state", "factors", "norm_weight", "W_
 /// first when the plan stores down weights in 12 bits.
 pub const HC_PREFILL_KERNELS: [&str; 3] = ["hc_prefill_combine", "hc_prefill_down", "hc_prefill_up"];
 pub const HC_PREFILL_UNPACK_KERNEL: &str = "hc_prefill_unpack";
-/// Replaces the first two of [`HC_PREFILL_KERNELS`] in a plan with `one_pass`.
+/// Replaces the first two of [`HC_PREFILL_KERNELS`] in a plan with `one_pass`, the default.
 pub const HC_PREFILL_ONE_PASS_KERNEL: &str = "hc_prefill_combine_down";
 pub const HC_PREFILL_ONE_PASS_ARGS: &[&str] = &["state", "block", "pending_injection", "norm_weight", "W_down", "W_inject", "state_out", "factors", "partials", "activated", "injection", "tokens"];
 

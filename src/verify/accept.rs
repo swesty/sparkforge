@@ -5,6 +5,10 @@
 //! history, result ring, counters) compared after each case. `accept_sampled` must match an exact
 //! host replay of its Philox draws for a few rounds, and over 10^6 rounds (10^6 RNG offsets) the
 //! sequences it emits must follow the target distribution (a chi-squared test at the 0.001 level).
+//! A second fixture (the spec's: eight non-negligible tokens a row, draft 1 at probability 0.05 at
+//! row 0) runs 10^6 rounds more, with separate chi-squared tests of the first emitted token, the
+//! accepted count and the token emitted when row 0 rejects; and one round at T = 1e-307 must keep
+//! every draft of logit 20 against logit 0, and one at T = 3 x 2^-70 every draft of logit 3.
 use super::{bf2f, cfg, f2bf, kernel, philox_words, temperature_reference_excluding, time_us, Ctx, WARMUPS};
 use crate::codegen::{ROW_PARTIAL_BYTES, STOP_TOKEN_SLOTS};
 use anyhow::{ensure, Result};
@@ -33,7 +37,8 @@ struct State {
     ring: Vec<i32>,
     counters: Vec<u64>,
     rounds: u64,
-    /// The next round's catch-up tokens: every token the round produced, whatever the budget.
+    /// The next round's catch-up tokens: every token the round produced, whatever the budget, then
+    /// the last of them again in every remaining slot, so each row the catch-up embeds is a token.
     next: Vec<i32>,
 }
 
@@ -43,10 +48,14 @@ impl State {
             ring: vec![-7; slots * (k + 2)], counters: vec![0; k], rounds: 0, next: vec![-7; k + 1] }
     }
 
-    /// `accept_ns::finish`: emit e's tokens up to the budget and the first stop token (inclusive).
-    fn finish(&mut self, e: &[i32], j: usize, stops: &[i32]) {
+    /// `accept_ns::finish`: emit e's tokens up to the budget and the first stop token (inclusive);
+    /// of n emitted, keep verify row n - 1's state and count the n - 1 drafts before the pending
+    /// token as accepted.
+    fn finish(&mut self, e: &[i32], stops: &[i32]) {
         let k = self.counters.len();
-        self.next[..e.len()].copy_from_slice(e);
+        for (i, slot) in self.next.iter_mut().enumerate() {
+            *slot = e[i.min(e.len() - 1)];
+        }
         let (p, budget) = (self.pos as usize, self.remaining);
         let (mut n, mut stop) = (0usize, false);
         for &t in e {
@@ -66,8 +75,8 @@ impl State {
         }
         self.remaining = budget - n as i32;
         self.finished = i32::from(stop || budget - n as i32 <= 0);
-        self.accepted = j as i32;
-        self.counters[..j].iter_mut().for_each(|c| *c += 1);
+        self.accepted = n as i32 - 1;
+        self.counters[..n.saturating_sub(1)].iter_mut().for_each(|c| *c += 1);
         self.rounds += 1;
     }
 }
@@ -142,6 +151,31 @@ fn row_probs(row: &[u16], temp: f64) -> Vec<(usize, f64)> {
 
 fn prob(p: &[(usize, f64)], t: usize) -> f64 {
     p.iter().find(|&&(i, _)| i == t).map_or(0.0, |&(_, q)| q)
+}
+
+/// A chi-squared goodness-of-fit test of `observed` counts against probabilities `expected` (the
+/// same bins, summing to 1) over `n` draws: bins expected below 5 are pooled into one, and a count
+/// in a bin of probability 0 fails outright. The statistic, the bins used, and the p-value.
+fn chi2_test(observed: &[u64], expected: &[f64], n: f64) -> (f64, usize, f64) {
+    let (mut stat, mut bins, mut rest_o, mut rest_e) = (0.0, 0usize, 0u64, 0.0);
+    for (&o, &p) in observed.iter().zip(expected) {
+        if p == 0.0 {
+            if o > 0 {
+                return (f64::INFINITY, 1, 0.0);
+            }
+        } else if n * p >= 5.0 {
+            stat += (o as f64 - n * p).powi(2) / (n * p);
+            bins += 1;
+        } else {
+            rest_o += o;
+            rest_e += n * p;
+        }
+    }
+    if rest_e > 0.0 {
+        stat += (rest_o as f64 - rest_e).powi(2) / rest_e;
+        bins += 1;
+    }
+    (stat, bins, if bins < 2 { 1.0 } else { chi2_p_value(stat, bins - 1) })
 }
 
 /// ln Gamma(x) for x > 0 (Lanczos, g = 7, nine terms; relative error near 1e-15).
@@ -277,7 +311,7 @@ impl Ctx<'_> {
                     j += 1;
                 }
                 let e: Vec<i32> = drafts[..j].iter().copied().chain([am[j]]).collect();
-                host.finish(&e, j, stops);
+                host.finish(&e, stops);
             }
             let got = dev.download(&s)?;
             if got != host {
@@ -373,7 +407,7 @@ impl Ctx<'_> {
             let row = &logits[j * vocab..(j + 1) * vocab];
             let exclude = (j < k).then_some(drafts[j] as usize);
             e.push(temperature_reference_excluding(row, temp, seed, step + j as u64, exclude) as i32);
-            host.finish(&e, j, &[]);
+            host.finish(&e, &[]);
         }
         let got = dev.download(&s)?;
         if got != host {
@@ -448,6 +482,105 @@ impl Ctx<'_> {
             failures.push(format!("chi-squared p-value {p_value:.2e} below 0.001"));
         }
         let accept_rate: Vec<String> = accepted.iter().map(|&a| format!("{:.3}", a as f64 / n)).collect();
+
+        // The spec's fixture (gpu-verification): eight non-negligible tokens in every row, draft 1 at
+        // target probability 0.05 at row 0 (before BF16 rounding; the expected distributions use the
+        // rounded logits). Separate tests of the first emitted token against p_0, the accepted count
+        // against its exact distribution, and the token emitted when row 0 rejects against p_0
+        // without draft 1.
+        let ids8 = |r: usize| -> [usize; 8] { std::array::from_fn(|i| (13 + 101 * i + 1009 * r) % vocab) };
+        let shape8 = |r: usize| -> [f64; 8] {
+            if r == 0 { [0.05, 0.3, 0.2, 0.15, 0.12, 0.1, 0.05, 0.03] }
+            else if r < k { [0.5, 0.15, 0.1, 0.08, 0.07, 0.05, 0.03, 0.02] }
+            else { [0.3, 0.2, 0.15, 0.1, 0.1, 0.08, 0.04, 0.03] }
+        };
+        let mut logits8 = vec![0xff80u16; rows * vocab];
+        for r in 0..rows {
+            for (t, p) in ids8(r).iter().zip(shape8(r)) {
+                logits8[r * vocab + t] = f2bf((temp * p.ln()) as f32);
+            }
+        }
+        let drafts8: Vec<i32> = (0..rows).map(|r| if r < k { ids8(r)[0] as i32 } else { -1 }).collect();
+        let probs8: Vec<Vec<(usize, f64)>> = (0..rows).map(|r| row_probs(&logits8[r * vocab..(r + 1) * vocab], temp)).collect();
+        let (dl8, dd8) = (s.memcpy_stod(&logits8)?, s.memcpy_stod(&drafts8)?);
+        let mut doff8 = s.memcpy_stod(&[offset0 / 2])?;
+        let mut st8 = State::new(k, 40 + 2 + ROUNDS * (k + 1), ROUNDS);
+        st8.remaining = i32::MAX;
+        let mut dev8 = Dev::upload(&s, &st8)?;
+        for _ in 0..ROUNDS {
+            unsafe {
+                s.launch_builder(fp).arg(&dl8).arg(&dt).arg(&dseed).arg(&doff8).arg(&dd8).arg(&mut dp).launch(cfg(kp.grid, kp.block, 0))?;
+                s.launch_builder(fs).arg(&dd8).arg(&dp).arg(&dt).arg(&dseed).arg(&mut doff8).arg(&ds).arg(&mut dev8.token).arg(&mut dev8.pos)
+                    .arg(&mut dev8.remaining).arg(&mut dev8.finished).arg(&mut dev8.history).arg(&mut dev8.accepted).arg(&mut dev8.ring_slot)
+                    .arg(&mut dev8.ring).arg(&mut dev8.counters).arg(&mut dev8.rounds).arg(&mut dev8.next).launch(cfg(ks.grid, ks.block, 0))?;
+            }
+        }
+        let got8 = dev8.download(&s)?;
+        let row0 = ids8(0);
+        let (mut first, mut count, mut rejected) = (vec![0u64; 9], vec![0u64; k + 1], vec![0u64; 9]);
+        let bin = |t: i32| row0.iter().position(|&x| x as i32 == t).unwrap_or(8);
+        for slot in 0..ROUNDS {
+            let r = &got8.ring[slot * (k + 2)..(slot + 1) * (k + 2)];
+            let emitted = r[0].clamp(1, k as i32 + 1) as usize;
+            first[bin(r[1])] += 1;
+            count[emitted - 1] += 1;
+            if emitted == 1 {
+                rejected[bin(r[1])] += 1;
+            }
+        }
+        let p_first: Vec<f64> = row0.iter().map(|&t| prob(&probs8[0], t)).chain([0.0]).collect();
+        let mut p_count = vec![0.0; k + 1];
+        let mut kept8 = 1.0;
+        for (j, p) in p_count.iter_mut().enumerate() {
+            let pj = if j < k { prob(&probs8[j], drafts8[j] as usize) } else { 1.0 };
+            *p = kept8 * (1.0 - if j < k { pj } else { 0.0 });
+            kept8 *= pj;
+        }
+        let p_draft = p_first[0];
+        let p_rejected: Vec<f64> = p_first.iter().enumerate().map(|(i, &p)| if i == 0 { 0.0 } else { p / (1.0 - p_draft) }).collect();
+        let n_rejected = count[0] as f64;
+        let tests = [
+            ("first token", chi2_test(&first, &p_first, n)),
+            ("accepted count", chi2_test(&count, &p_count, n)),
+            ("token on rejection at row 0", chi2_test(&rejected, &p_rejected, n_rejected)),
+        ];
+        for (what, (stat, _, p)) in &tests {
+            if stat.is_nan() || *p < 0.001 {
+                failures.push(format!("eight-token fixture, {what}: chi-squared p-value {p:.2e} below 0.001"));
+            }
+        }
+        let draft1_rate = (n - n_rejected) / n;
+        let eight = format!("eight-token fixture, draft 1 at p {p_draft:.4} after rounding kept in {draft1_rate:.4} of {ROUNDS} rounds; {}",
+            tests.iter().map(|(what, (stat, bins, p))| format!("{what} chi-squared {stat:.1} over {bins} bins (p {p:.3})")).collect::<Vec<_>>().join(", "));
+
+        // Two near-certain drafts, each against one alternative of logit 0, which every row must keep:
+        // at T = 1e-307, far below f32's least positive T (the kernels use that), a logit of 20; and
+        // at T = 3 x 2^-70, a logit of 3, where 1/T rounds so that z x (1/T) - max computed as one
+        // multiply-add is -65536, not 0 (codex-review fp:644acf121a2a): both kernels round z/T alone.
+        for (t_tiny, z_tiny, what) in [(1e-307f64, 20.0f32, "T 1e-307, logit 20"), (3.0 * 2f64.powi(-70), 3.0, "T 3 x 2^-70, logit 3")] {
+            let mut tiny_logits = vec![0xff80u16; rows * vocab];
+            for r in 0..rows {
+                tiny_logits[r * vocab + ids(r)[0]] = f2bf(z_tiny);
+                tiny_logits[r * vocab + ids(r)[1]] = f2bf(0.0);
+            }
+            let (dtl, dtt) = (s.memcpy_stod(&tiny_logits)?, s.memcpy_stod(&[t_tiny])?);
+            let mut dtoff = s.memcpy_stod(&[offset0])?;
+            let mut tst = State::new(k, 64, 1);
+            let mut tdev = Dev::upload(&s, &tst)?;
+            let mut tp = s.alloc_zeros::<u8>(rows * blocks * ROW_PARTIAL_BYTES)?;
+            unsafe {
+                s.launch_builder(fp).arg(&dtl).arg(&dtt).arg(&dseed).arg(&dtoff).arg(&dd).arg(&mut tp).launch(cfg(kp.grid, kp.block, 0))?;
+                s.launch_builder(fs).arg(&dd).arg(&tp).arg(&dtt).arg(&dseed).arg(&mut dtoff).arg(&ds).arg(&mut tdev.token).arg(&mut tdev.pos)
+                    .arg(&mut tdev.remaining).arg(&mut tdev.finished).arg(&mut tdev.history).arg(&mut tdev.accepted).arg(&mut tdev.ring_slot)
+                    .arg(&mut tdev.ring).arg(&mut tdev.counters).arg(&mut tdev.rounds).arg(&mut tdev.next).launch(cfg(ks.grid, ks.block, 0))?;
+            }
+            let tiny_e: Vec<i32> = (0..rows).map(|r| ids(r)[0] as i32).collect();
+            tst.finish(&tiny_e, &[]);
+            let tiny_got = tdev.download(&s)?;
+            if tiny_got != tst {
+                failures.push(format!("{what}: emitted {:?}, want {tiny_e:?}", &tiny_got.ring[1..2 + k]));
+            }
+        }
         // Timed: `accept_sampled` alone (`sample_rows_partials` has its own row) over the last
         // round's partials, on a state with room for the rounds.
         let us = if self.o.bench {
@@ -466,7 +599,8 @@ impl Ctx<'_> {
             })?)
         } else { None };
         self.push("accept_sampled", format!("k {k}, T {temp}: {REPLAYED} rounds replayed exactly; {ROUNDS} rounds from offset {offset0}, \
-            chi-squared {stat:.1} over {bins} bins (p {p_value:.3}, pass at 0.001 or above), drafts kept by position {}; {}",
+            chi-squared {stat:.1} over {bins} bins (p {p_value:.3}, pass at 0.001 or above), drafts kept by position {}; {eight}; \
+            T 1e-307 (logit 20) and T 3 x 2^-70 (logit 3) keep every draft; {}",
             accept_rate.join("/"), if failures.is_empty() { "ok".to_string() } else { failures.join("; ") }),
             if failures.is_empty() { 0.0 } else { f64::INFINITY }, us, 0.0);
         Ok(())
@@ -476,6 +610,18 @@ impl Ctx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chi_squared_test_pools_small_bins_and_fails_impossible_counts() {
+        // A fair four-sided die, exactly as expected: statistic 0.
+        let (stat, bins, p) = chi2_test(&[250, 250, 250, 250], &[0.25; 4], 1000.0);
+        assert_eq!((stat, bins, p), (0.0, 4, 1.0));
+        // Two bins expected below 5 are pooled into one.
+        assert_eq!(chi2_test(&[497, 497, 3, 3], &[0.497, 0.497, 0.003, 0.003], 1000.0).1, 3);
+        // A count where the probability is 0 fails, and a lopsided count fails at 0.001.
+        assert_eq!(chi2_test(&[500, 499, 1], &[0.5, 0.5, 0.0], 1000.0).2, 0.0);
+        assert!(chi2_test(&[600, 400], &[0.5, 0.5], 1000.0).2 < 0.001);
+    }
 
     #[test]
     fn chi_squared_p_values_match_tables() {
@@ -493,17 +639,29 @@ mod tests {
     fn the_host_round_end_truncates_at_the_budget_and_the_first_stop() {
         let mut st = State::new(4, 64, 4);
         st.remaining = 2;
-        st.finish(&[5, 6, 7], 2, &[]);
-        assert_eq!((st.pos, st.token, st.remaining, st.finished, st.accepted), (42, 6, 0, 1, 2));
+        // Two drafts kept and a row 2 token, cut by a budget of 2: row 1's state is kept (the
+        // pending token 6 is draft 2), and only draft 1 counts as accepted.
+        st.finish(&[5, 6, 7], &[]);
+        assert_eq!((st.pos, st.token, st.remaining, st.finished, st.accepted), (42, 6, 0, 1, 1));
         assert_eq!(&st.ring[..6], &[2, 5, 6, -7, -7, -7]);
-        assert_eq!((&st.history[41..44], st.counters.as_slice(), st.rounds), (&[5, 6, -7][..], &[1, 1, 0, 0][..], 1));
-        // The next round's catch-up tokens are every token the round produced, past the budget too.
-        assert_eq!(st.next, [5, 6, 7, -7, -7]);
+        assert_eq!((&st.history[41..44], st.counters.as_slice(), st.rounds), (&[5, 6, -7][..], &[1, 0, 0, 0][..], 1));
+        // The next round's catch-up tokens are every token the round produced, past the budget too,
+        // and no slot keeps the buffer's -7: the rest repeat the last token.
+        assert_eq!(st.next, [5, 6, 7, 7, 7]);
         st.remaining = 10;
         st.finished = 0;
-        st.finish(&[8, 9, 10], 2, &[-1, 9]);
-        assert_eq!((st.pos, st.token, st.remaining, st.finished, st.ring_slot), (44, 9, 8, 1, 2));
+        // Cut by the stop token 9 (draft 2): row 1's state again.
+        st.finish(&[8, 9, 10], &[-1, 9]);
+        assert_eq!((st.pos, st.token, st.remaining, st.finished, st.ring_slot, st.accepted), (44, 9, 8, 1, 2, 1));
         assert_eq!(&st.ring[6..9], &[2, 8, 9]);
+        assert_eq!(st.counters, [2, 0, 0, 0]);
+        assert_eq!(st.next, [8, 9, 10, 10, 10]);
+        // A whole round keeps row j: four drafts and the row 4 token.
+        st.remaining = 10;
+        st.finished = 0;
+        st.finish(&[1, 2, 3, 4, 5], &[]);
+        assert_eq!((st.accepted, st.pos, st.token), (4, 49, 5));
+        assert_eq!(st.counters, [3, 1, 1, 1]);
     }
 
     #[test]

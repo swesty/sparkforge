@@ -55,9 +55,10 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 /// at prefill (SHA-778: Flash Next's `gdn_prefill` and its kernel; the other three are unchanged), and the MXFP8 shared expert in
 /// the MoE-layer prefill plan (SHA-1349: Flash Next loses three BF16 kernels, and Inkling's note that it has no such plan is
 /// reworded; the other two are unchanged). SHA-1407 changes only the source of `qsa_prefill_attention`. SHA-1429 adds
-/// Flash Next's folded shared-expert kernels and changes its layer plan's scratch, and SHA-775
-/// only Flash Next's source (its QSA indexer ring with a slot count of its own, which QSA prefill indexes too: R slots and
-/// the same sums without a width, its index RoPE with both products' rounding written out, as QSA prefill's, and the HyperConnection up's step inputs as plain pointers). The digests are the
+/// Flash Next's folded shared-expert kernels and changes its layer plan's scratch. SHA-1430 plans
+/// and generates Flash Next's one-pass mixer. SHA-775 changes only Flash Next's source (its QSA indexer ring with a slot count
+/// of its own, which QSA prefill indexes too: R slots and the same sums without a width, its index RoPE with both products'
+/// rounding written out, as QSA prefill's, and the HyperConnection up's step inputs as plain pointers). The digests are the
 /// first 16 hex digits of plan.json's SHA-256 and the cache key.
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
@@ -65,7 +66,7 @@ fn no_widths_plans_and_generates_what_main_did() {
         ("configs/inkling-2-mini.json", "70143d967806720d", "0a7819f2a6c209ff"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "ed3f477d77d93d10", "176396f38e5ecb34"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "b40ea46c83dfe219", "1b61c9ddbe3872cb"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();
@@ -311,7 +312,8 @@ fn flash_next_hyperconnection_kernels_have_width_variants() {
 
 /// The parameters of kernel `entry` in `src`, one string each.
 fn params(src: &str, entry: &str) -> Vec<String> {
-    let at = src.find(&format!("\n{entry}(")).unwrap_or_else(|| panic!("{entry} has source")) + entry.len() + 2;
+    let at = src.find(&format!("\n{entry}(")).or_else(|| src.find(&format!(" void {entry}(")).map(|i| i + 5))
+        .unwrap_or_else(|| panic!("{entry} has source")) + entry.len() + 2;
     let end = at + src[at..].find(") {").expect("a parameter list");
     src[at..end].split(',').map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
 }
@@ -364,6 +366,50 @@ fn an_up_reads_its_step_inputs_through_plain_pointers() {
         assert!(g.pdl.contains(entry), "{entry} waits");
         let ps = params(src, entry);
         assert_eq!(ps, ["const bf16* __restrict__ W", "const bf16* down", "const bf16* normed", "bf16* __restrict__ out"], "{entry}");
+    }
+}
+
+/// The waiting kernels this change adds read what an earlier kernel of the round wrote through plain
+/// pointers, as the up kernels do (codex-review fp:9e5c0e41313b; the shared GEMV and MoE templates are
+/// SHA-1466's). Weights and tables written once before the graph may keep `__restrict__`.
+#[test]
+fn the_new_round_kernels_read_step_inputs_through_plain_pointers() {
+    let p = plan::build(&spec(FLASH_NEXT), &GB10, &PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: (2..=8).collect(), mtp: Some(4) });
+    let g = codegen::generate(&p);
+    let src = &g.files[0].1;
+    for (entry, step) in [
+        ("qsa_draft_selection", &["rows", "anchors", "accepted", "pos_p"][..]),
+        ("mtp_input_norm", &["tokens", "hidden"]),
+        ("mtp_input_add", &["y", "e"]),
+        ("ple_ngram_rows", &["history", "position"]),
+        ("ple_history_save", &["history"]),
+        ("verify_row_positions", &["pos"]),
+        ("argmax_rows", &["logits"]),
+        ("accept_greedy", &["drafts", "argmax", "stop_tokens"]),
+        ("accept_sampled", &["drafts", "partials", "stop_tokens"]),
+        ("state_select", &["accepted"]),
+    ] {
+        let ps = params(src, entry);
+        for name in step {
+            let decl = ps.iter().find(|d| d.rsplit(|c: char| c == ' ' || c == '*').next() == Some(*name))
+                .unwrap_or_else(|| panic!("{entry} has no parameter {name}: {ps:?}"));
+            assert!(!decl.contains("__restrict__"), "{entry}: {decl}");
+        }
+    }
+}
+
+/// A standalone MTP projection stored as MXFP8 has no generated GEMV, so speculative planning refuses
+/// it by name (codex-review fp:dd0dd4ad0355); Flash Next's BF16 projections plan.
+#[test]
+fn an_mxfp8_standalone_mtp_projection_is_refused() {
+    let opts = PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: vec![], mtp: Some(4) };
+    let s = spec(FLASH_NEXT);
+    assert!(plan::build_stored(&s, &GB10, &opts, plan::Bf16Storage::Checkpoint).is_ok());
+    for (module, entry) in [("mtp.fc_embedding", "mtp_fc_embedding"), ("mtp.fc_hidden", "mtp_fc_hidden")] {
+        let mut s = spec(FLASH_NEXT);
+        s.formats.modules.insert(module.into(), sparkforge::config::WeightFormat::Mxfp8);
+        let err = format!("{:#}", plan::build_stored(&s, &GB10, &opts, plan::Bf16Storage::Checkpoint).unwrap_err());
+        assert!(err.contains(&format!("{entry} is Mxfp8")), "{err}");
     }
 }
 

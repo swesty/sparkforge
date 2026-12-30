@@ -133,5 +133,5 @@ A speculative run SHALL print tokens per second, the number of rounds, the mean 
 draft position the fraction of rounds that accepted it. `--json` SHALL carry the same fields.
 
 #### Scenario: Fleet A/B prompts
-- **WHEN** `generate --mtp 4 --json` runs one of the fleet A/B prompts for 256 tokens
+- **WHEN** `generate --mtp 4 --json` runs one of the fleet A/B prompts for 384 tokens
 - **THEN** the output records tok/s, rounds, mean emitted per round, and four per-position acceptance rates

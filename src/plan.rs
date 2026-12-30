@@ -1054,8 +1054,10 @@ pub struct HcPrefillPlan {
     pub up: HcPrefillTile,
     /// The plan stores down weights in 12 bits, so `hc_prefill_unpack` rebuilds a mixer's first.
     pub unpack: bool,
-    /// `hc_prefill_combine_down` replaces the combine and the down kernel ([`Plan::with_hc_one_pass`]).
+    /// `hc_prefill_combine_down` replaces the combine and the down kernel, wherever a block holds it.
     /// Faster, but it applies the norm factor after a BF16 rounding that decode does after the factor.
+    /// The model's scores with both were held to a limit fixed first (probes SHA-1430-one-pass-accuracy);
+    /// [`Plan::with_hc_exact`] plans the other one.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub one_pass: bool,
 }
@@ -1094,6 +1096,11 @@ pub const HC_PREFILL_UP_COLUMNS: u32 = 32;
 /// Blocks per SM that `hc_prefill_combine` launches in total.
 const HC_PREFILL_ROW_BLOCKS_PER_SM: u32 = 4;
 
+/// Shared memory that `hc_prefill_combine_down` needs beyond `hc_prefill_down`'s.
+fn hc_one_pass_smem(tokens: u32, k: u32) -> u64 {
+    u64::from(tokens) * u64::from(1 + k / 8) * 4
+}
+
 /// The mixers' prefill plan, or None with a note that names what is missing. The tiles are the
 /// fastest measured at 16,384 tokens on spark-5 (probes SHA-1360-hc-prefill).
 fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, t: &Target, notes: &mut Vec<String>) -> Option<HcPrefillPlan> {
@@ -1128,10 +1135,16 @@ fn plan_hc_prefill(m: &ModelSpec, tokens: u32, unpack: bool, t: &Target, notes: 
         notes.push(format!("no mixer prefill plan (HyperConnection over a prompt chunk): {}", missing.join("; ")));
         return None;
     }
+    // The one pass keeps a factor per token and a sum of squares per token and 8 elements of a step after the stages.
+    let one_pass_smem = down_smem + hc_one_pass_smem(tile, k);
+    let one_pass = one_pass_smem <= u64::from(t.smem_per_block_optin);
+    if !one_pass {
+        notes.push(format!("the mixer prefill plan combines and multiplies in two kernels: hc_prefill_combine_down needs {one_pass_smem} B of shared memory, a block has {} B", t.smem_per_block_optin));
+    }
     let tile = |threads: u32, smem: u64, blocks_per_sm: u32| HcPrefillTile { tokens: tile, k, stages, threads, smem_bytes: smem as u32, blocks_per_sm };
     Some(HcPrefillPlan {
         tokens, hidden, streams, lowrank, combine_blocks: HC_PREFILL_ROW_BLOCKS_PER_SM * t.sm_count,
-        down: tile(down_threads, down_smem, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass: false,
+        down: tile(down_threads, if one_pass { one_pass_smem } else { down_smem }, 1), up: tile(up_threads, up_smem, 2), unpack, one_pass,
     })
 }
 
@@ -2569,18 +2582,16 @@ fn packs_down(m: &ModelSpec, ls: &[Linear], t: &Target, storage: Bf16Storage) ->
 }
 
 impl Plan {
-    /// This plan with the mixers' combine and down product in one pass over the streams
-    /// (`hc_prefill_combine_down`). Off by default: its rounding differs from decode's.
-    pub fn with_hc_one_pass(mut self) -> anyhow::Result<Plan> {
+    /// This plan with the mixers' combine and down product in two kernels, which round where decode
+    /// does. Slower than the default, `hc_prefill_combine_down`: a reference to compare it with.
+    pub fn with_hc_exact(mut self) -> anyhow::Result<Plan> {
         let Some(x) = &mut self.hc_prefill else {
             let why = self.notes.iter().find(|n| n.starts_with("no mixer prefill plan"));
-            anyhow::bail!("the one-pass mixer needs a mixer prefill plan: {}", why.map_or("this model has no HyperConnection mixers", |n| n));
+            anyhow::bail!("the exact mixer needs a mixer prefill plan: {}", why.map_or("this model has no HyperConnection mixers", |n| n));
         };
-        if !x.one_pass {
-            // A factor per token and a sum of squares per token and 8 elements of a step follow the stages.
-            let smem = x.down.smem_bytes + x.down.tokens * (1 + x.down.k / 8) * 4;
-            anyhow::ensure!(smem <= self.target.smem_per_block_optin, "hc_prefill_combine_down needs {smem} B of shared memory, a block has {} B", self.target.smem_per_block_optin);
-            (x.down.smem_bytes, x.one_pass) = (smem, true);
+        if x.one_pass {
+            x.down.smem_bytes -= hc_one_pass_smem(x.down.tokens, x.down.k) as u32;
+            x.one_pass = false;
         }
         Ok(self)
     }
@@ -3053,6 +3064,13 @@ fn plan_mtp(m: &ModelSpec, h: &Hybrid, f: &Formats, drafts: u32, t: &Target, not
     ];
     for l in bare.iter().filter(|l| !l.name.starts_with("expert_") && !l.name.starts_with("hc_")) {
         dense(&l.name, l.format)?;
+    }
+    // The standalone GEMVs (`codegen::MTP_STANDALONE_GEMVS`) are generated for BF16 weights only; an
+    // MXFP8 one would plan and then have no kernel, so it is refused here (codex-review fp:dd0dd4ad0355).
+    // The router and the shared expert run inside F9, which takes MXFP8.
+    for l in bare.iter().filter(|l| ["fc_embedding", "fc_hidden", "qsa_in_proj", "qsa_o_proj"].contains(&l.name.as_str())) {
+        anyhow::ensure!(l.format == WeightFormat::Bf16,
+            "MTP mtp_{} is {:?}; speculation generates that projection's GEMV for BF16 weights only", l.name, l.format);
     }
     let gemv_of = |l: &Linear| if fp4_tiles(l) { plan_gemv_fp4(l, m, t) } else if mx8_rows(l) { plan_gemv_mx8(l, t) } else { plan_gemv_hc(l, m, t).unwrap_or_else(|| plan_gemv(l, t)) };
     let bare_gemv: Vec<GemvPlan> = bare.iter().map(gemv_of).collect();
