@@ -60,8 +60,11 @@ See proposal.md for motivation. The state this design starts from, at main `8f9d
 **Non-Goals:**
 
 - Fusing the per-row kernels into width forms. They are follow-ups decided by the per-row measurement (D2).
-- Changing the plain decode program, its plan or its kernels. Without `--mtp`, plans, cache keys and admitted bytes
-  stay byte-identical.
+- Changing the plain decode program or its plan. Without `--mtp`, plan JSON and admitted bytes stay byte-identical.
+  The kernel cache key stays identical for every model but Flash Next. Flash Next's plain kernel source changes in three
+  places that the MTP layer shares with plain decode: the QSA indexer ring's own slot count, the index RoPE with both
+  products' rounding written out, and the HyperConnection up's step inputs as plain pointers. So its cache key changes
+  once, deliberately; `tests/verify_rows.rs` records the new key.
 
 ## Decisions
 
@@ -152,6 +155,11 @@ and one excluding the draft. The accept kernel turns p_i(d) into an accept test 
 emits the excluding candidate at the first rejection, or row k's full candidate when every draft passes. Gumbel-max
 over z/T with d excluded is an exact draw from p_i with d removed and renormalized, so the output distribution is the
 target's.
+
+**A round cut short.** The budget or a stop token can end a round after n of its j + 1 tokens. The last emitted token
+is the pending one, so the state kept is verify row n − 1's and the acceptance counters count the n − 1 drafts before
+it: j for a whole round, less for a cut one. Both kernels take T no lower than f32's least positive value (any
+temperature `generate` accepts), so z/T of a BF16 logit stays finite in f64.
 
 The accept kernel also advances the committed position, writes the emitted tokens into the device token history,
 decrements the budget, stops at a stop token, sets the finished flag, advances the RNG offset by a fixed amount per
@@ -274,8 +282,9 @@ arena; the plain load is unchanged.
 
 ## Migration Plan
 
-Speculation is behind `--mtp`. Plain decode, its plans, its kernels and its admission do not change, so rollback is
-not passing the flag. Specs merge with `openspec archive add-mtp-speculative-decoding` after the PR.
+Speculation is behind `--mtp`. Plain decode's plans and admission do not change, so rollback is not passing the flag.
+Flash Next's kernel cache key changes once (Non-Goals), so the first plain run after the merge compiles its kernels
+again; other models keep their cached kernels. Specs merge with `openspec archive add-mtp-speculative-decoding` after the PR.
 
 ## Open Questions
 

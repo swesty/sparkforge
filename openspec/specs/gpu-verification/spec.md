@@ -1551,14 +1551,6 @@ The layer check SHALL run the shared expert's separate steps on their own buffer
 - **WHEN** a kernel sums the squares of the values it has already multiplied by the norm weights
 - **THEN** its row fails
 
-### Requirement: Verify checks the mixer version the plan has
-
-With the one-pass option, `verify` SHALL run the mixer's length, padding, split and decode comparisons on `hc_prefill_combine_down` and the up kernel, with an f64 reference that applies the norm factor where that kernel does. With `--bench` it SHALL time the one-pass kernel in place of the combine and the down kernel.
-
-#### Scenario: Flash Next at 16K with the option
-- **WHEN** `verify --bench --prefill-tokens 16384 --hc-one-pass` runs for Flash Next on a GB10
-- **THEN** every mixer row passes, and a time is printed for the one-pass kernel, the up kernel, one mixer and 96 mixers
-
 ### Requirement: Mixer prefill checks cover lost small squares and exact buffers
 
 `verify` SHALL run the plan's mixer version, as a first, a combining and a final mixer, on states that hold 16 at elements 0, 8, 16 and 24 of every stream and 1/256 elsewhere. It SHALL do so for one token and for one token more than a down block owns, with input and output buffers of exactly those rows, and hold every stage to the limits of the other mixer checks.
@@ -1568,7 +1560,7 @@ With the one-pass option, `verify` SHALL run the mixer's length, padding, split 
 - **THEN** its norm factor is off by about 1.9e-5 on the first mixer's state, and its row fails
 
 #### Scenario: Both versions
-- **WHEN** `verify` runs for Flash Next with and without `--hc-one-pass`
+- **WHEN** `verify` runs for Flash Next with and without `--hc-exact`
 - **THEN** the rows for 1 and 129 tokens pass
 
 ### Requirement: The folded shared expert equals its separate steps
@@ -1596,3 +1588,11 @@ every row bit for bit equal to the one-row kernel. With `--bench` each SHALL be 
 #### Scenario: Flash Next on GB10
 - **WHEN** `verify configs/qwen3.8-flash-next-nvfp4.json --draft-head --verify-rows 2,3,4,5,6,7,8 --bench` runs on a GB10
 - **THEN** the eight rows pass below 1/64, and each reports its time and GB/s over 357.6 MB
+
+### Requirement: Verify checks the mixer version of its plan
+
+For a plan with the one pass, `verify` SHALL run the mixer's length, padding, split and decode comparisons on `hc_prefill_combine_down` and the up kernel, with an f64 reference that applies the norm factor where that kernel does. With `--bench` it SHALL time the one-pass kernel in place of the combine and the down kernel. With `--hc-exact` it SHALL check and time the exact kernels.
+
+#### Scenario: Flash Next at 16K
+- **WHEN** `verify --bench --prefill-tokens 16384` runs for Flash Next on a GB10
+- **THEN** every mixer row passes, and a time is printed for the one-pass kernel, the up kernel, one mixer and 96 mixers
