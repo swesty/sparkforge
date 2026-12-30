@@ -56,7 +56,7 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
   the prompt in chunks (the default) it reaches 42.5 tok/s with acceptance 0.787 / 0.572 / 0.411 / 0.281. A round's 5-row verify pass is 63% of it and the drafts' `lm_head` reads 22% (SHA-781's 4-bit copy reads it in 1.49 ms instead of 3.75–3.86).
   Timed at `aa5fe9b` ([docs/performance.md](docs/performance.md), section 1).
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
-  (SHA-916), GEMVs for 2 to 8 rows at once (SHA-979), the prompt kernels above, prompt chunks in `generate`, and MTP
+  (SHA-916), kernels for 2 to 8 rows at once (SHA-979, SHA-1432), the prompt kernels above, prompt chunks in `generate`, and MTP
   speculative decoding (SHA-775).
 
 What each kernel is, how fast it is, and what changed it: **[docs/kernels.md](docs/kernels.md)**.
@@ -199,7 +199,8 @@ it scored 0.30 points less than the exact kernels (at most 0.94 with 95% confide
 (at most 1.06 less). `--hc-exact` (on `plan`, `emit`, `verify` and `generate`) runs the exact kernels, which round as decode does.
 
 "Done" for a kernel means `verify <config> --bench` passes on a GB10, with the host, CUDA version and
-numbers recorded in the PR. CI runs only `cargo test` and `cargo check --features cuda` because it has no GPU.
+numbers recorded in the PR. CI has no GPU: it runs only
+`openspec validate --all --strict`, `cargo test` and `cargo check --features cuda`.
 
 ## Not supported yet (rejected or flagged, never silently wrong)
 

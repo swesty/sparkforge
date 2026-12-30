@@ -1419,7 +1419,7 @@ fn the_combined_boundary_is_the_mixers_update() {
         assert!(v.abs_diff(want) <= 1, "value {i}: {v:#x}, {want:#x}");
     }
     assert!(off <= 2, "{off} of {} values differ", got.len());
-    assert!(combine(&state[1..], &block, &injection).is_err() && combine(&state, &block, &[]).is_err());
+    assert!(combine(&state[1..], &block, &injection).is_err() && combine(&state, &block, &[]).is_err() && combine(&[], &[], &[0]).is_err());
 }
 
 #[test]

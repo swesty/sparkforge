@@ -1445,6 +1445,13 @@ mod device {
                 graph.write_ple_rows(&setup.gather(&forced[..=i], i..i + 1)).unwrap();
                 // SAFETY: one replay per position, within the capacity.
                 unsafe { graph.replay() }.unwrap();
+                if i == prompt.len() - 1 {
+                    let logits: Vec<f32> = graph.read(LOGITS).unwrap().as_chunks::<2>().0.iter().map(|&b| bf2f(u16::from_le_bytes(b))).collect();
+                    let sum: f64 = logits.iter().map(|&v| f64::from(v).exp()).sum();
+                    let want = f64::from(logits[ids[0] as usize]) - sum.ln();
+                    let got = score["logprob"].as_f64().expect("the score has a logprob");
+                    assert!(want < -1e-6 && (got - want).abs() < 1e-6, "logprob {got}, {want} from this process's logits");
+                }
             }
             let mut values = |b: Buffer, n: usize| graph.read(b).unwrap().as_chunks::<2>().0[..n].iter().map(|&b| u16::from_le_bytes(b)).collect::<Vec<_>>();
             let hidden = setup.spec.hidden as usize;
@@ -1473,6 +1480,60 @@ mod device {
                 assert!(answers[last]["activations"]["hidden"][i] == sparkforge::serve::base64(&bytes).as_str(), "boundary {i}");
                 assert!(i == 0 || answers[last]["activations"]["hidden"][i] != answers[last]["activations"]["hidden"][i - 1], "boundary {i} repeats the one before");
             }
+        });
+    }
+
+    /// A step engine made from a graph that has already run starts a sequence of its own, and a token past the
+    /// vocabulary is refused before it takes a position.
+    #[test]
+    fn a_step_engine_starts_clean_and_refuses_a_token_past_the_vocabulary() {
+        use sparkforge::{engine::steps::FlashNextSteps, load_plan::PleReader, serve::StepEngine};
+        with_setup("serve_steps_clean", Bf16Storage::Auto, &[0, 1, 2, 3], |setup, prompt| {
+            let stream = setup.engine.stream().clone();
+            let device = setup.memory.allocate(&stream, setup.ck, &setup.memory.admit().unwrap()).unwrap();
+            // SAFETY: the engine compiled this program, whose memory `device` is.
+            let mut graph = unsafe { DecodeGraph::capture(setup.engine, stream, setup.bound, setup.memory, device, true) }.unwrap();
+            for _ in 0..3 {
+                graph.write_header("token", &prompt[1].to_le_bytes()).unwrap();
+                // SAFETY: three positions of the memory's capacity.
+                unsafe { graph.replay() }.unwrap();
+            }
+            let mut steps = FlashNextSteps::new(graph, setup.bound, setup.spec, setup.ck, PleReader::with_threads(PleReader::MAX_DEPTH, 1).unwrap()).unwrap();
+            let past = steps.vocab() as u32;
+            assert!(steps.decode(0, past, false).unwrap_err().to_string().contains("past the vocabulary"));
+            let got = (steps.decode(0, prompt[0], false).unwrap().0, steps.logits().unwrap());
+            assert!(steps.prefill(&[prompt[0], past]).unwrap_err().to_string().contains("past the vocabulary"));
+            assert!(got == (steps.prefill(&prompt[..1]).unwrap(), steps.logits().unwrap()), "the used graph's sequence leaked into the engine's");
+        });
+    }
+
+    /// A table read that fails before the step runs leaves the sequence where it was: the same position is
+    /// still the next one. (The checkpoint refuses a file that changed, so this read can't succeed again.)
+    /// The engine's capacity is its memory's.
+    #[test]
+    fn a_failed_table_read_does_not_advance_the_step_engine() {
+        use sparkforge::{engine::steps::FlashNextSteps, load_plan::PleReader, serve::StepEngine};
+        with_setup("serve_steps_read", Bf16Storage::Auto, &[0, 1, 2, 3], |setup, prompt| {
+            let stream = setup.engine.stream().clone();
+            let device = setup.memory.allocate(&stream, setup.ck, &setup.memory.admit().unwrap()).unwrap();
+            // SAFETY: the engine compiled this program, whose memory `device` is.
+            let graph = unsafe { DecodeGraph::capture(setup.engine, stream, setup.bound, setup.memory, device, true) }.unwrap();
+            let mut steps = FlashNextSteps::new(graph, setup.bound, setup.spec, setup.ck, PleReader::with_threads(PleReader::MAX_DEPTH, 1).unwrap()).unwrap();
+            assert_eq!(steps.capacity(), CAPACITY as usize);
+            assert!(steps.prefill(&vec![1; CAPACITY as usize + 1]).unwrap_err().to_string().contains("no position left"));
+
+            let (first, token) = (&prompt[..20], prompt[20]);
+            steps.prefill(first).unwrap();
+            // This test's own checkpoint, which holds the table.
+            for file in std::fs::read_dir(setup.dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "safetensors")) {
+                std::fs::write(file, []).unwrap();
+            }
+            for _ in 0..2 {
+                let read = steps.decode(20, token, true).unwrap_err().to_string();
+                assert!(!read.contains("a step at position"), "the failed step was counted: {read}");
+            }
+            let skipped = steps.decode(21, token, true).unwrap_err().to_string();
+            assert!(skipped.contains("a step at position 21 after 20 tokens"), "{skipped}");
         });
     }
 }

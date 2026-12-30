@@ -29,6 +29,7 @@ fn round_room(program: &DecodeProgram<'_>, capacity: u32) -> Result<(u32, u32)> 
 
 pub struct DecodeMemory {
     arena: Arena,
+    capacity: u32,
     chunk: Option<ChunkPlan>,
     weights: LoadPlan,
     #[cfg(feature = "cuda")]
@@ -92,6 +93,7 @@ impl DecodeMemory {
             .context("decode memory total plus headroom overflows")?;
         Ok(Self {
             arena,
+            capacity,
             chunk,
             weights,
             #[cfg(feature = "cuda")]
@@ -142,6 +144,11 @@ impl DecodeMemory {
 
     pub fn arena(&self) -> &Arena {
         &self.arena
+    }
+
+    /// Positions the arena's caches hold, provisional ones included.
+    pub fn capacity(&self) -> u32 {
+        self.capacity
     }
 
     pub fn chunk(&self) -> Option<&ChunkPlan> {

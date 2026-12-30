@@ -47,7 +47,7 @@ pub fn boundaries(bound: &BoundDecode<'_>, layers: u32) -> Result<Vec<Boundary>>
 /// `state` gains `2 sigmoid(injection / streams) block`, in f32, rounded to BF16.
 pub fn combine(state: &[u16], block: &[u16], injection: &[u16]) -> Result<Vec<u16>> {
     let streams = injection.len();
-    ensure!(streams > 0 && state.len() == streams * block.len(), "{} state values for {streams} streams of {}", state.len(), block.len());
+    ensure!(!block.is_empty() && streams > 0 && state.len() == streams * block.len(), "{} state values for {streams} streams of {}", state.len(), block.len());
     Ok(state.chunks_exact(block.len()).zip(injection).flat_map(|(stream, &i)| {
         let gate = 2.0 / (1.0 + (-bf2f(i) / streams as f32).exp());
         stream.iter().zip(block).map(move |(&s, &b)| f2bf(gate.mul_add(bf2f(b), bf2f(s))))
@@ -86,13 +86,15 @@ mod device {
     }
 
     impl<'a> FlashNextSteps<'a> {
-        /// `graph` was captured from `bound`, with greedy sampling, on memory of `capacity` positions.
+        /// `graph` was captured from `bound`, with greedy sampling. Its memory says how many positions fit.
+        /// Any sequence it was running is dropped: the engine starts at position zero.
         pub fn new(
-            graph: DecodeGraph<'a>, bound: &BoundDecode<'_>, model: &crate::config::ModelSpec, checkpoint: &'a Checkpoint,
-            table: &'a PleTable, reader: PleReader, capacity: usize,
+            mut graph: DecodeGraph<'a>, bound: &BoundDecode<'_>, model: &crate::config::ModelSpec, checkpoint: &'a Checkpoint, reader: PleReader,
         ) -> Result<Self> {
+            let (table, capacity) = (&graph.memory().weights().ple_table, graph.memory().capacity() as usize);
             let hybrid = model.hybrid.as_ref().context("Flash Next steps need a hybrid model")?;
             let streams = hybrid.hc.streams as usize;
+            graph.zero_arena()?;
             Ok(Self {
                 graph, checkpoint, table, reader, capacity, streams,
                 hash: PleHash::new(model, checkpoint, table)?,
@@ -111,16 +113,29 @@ mod device {
             Ok(bytes.as_chunks::<2>().0[..len].iter().map(|&b| u16::from_le_bytes(b)).collect())
         }
 
-        /// Consumes `token` at the next position and returns the greedy token after it.
-        fn step(&mut self, token: u32) -> Result<u32> {
-            ensure!(self.history.len() < self.capacity, "no position left of {}", self.capacity);
-            self.history.push(token);
+        /// Gives the graph `token`, the last of `history`, and its PLE rows.
+        fn feed(&mut self, token: u32) -> Result<()> {
             self.hash.rows(&self.history, &mut self.rows)?;
             self.reader.gather(self.table, self.checkpoint, &self.rows, &mut self.packed)?;
             self.graph.write_ple_rows(&self.packed)?;
-            self.graph.write_header("token", &token.to_le_bytes())?;
-            // SAFETY: the graph advances its own position from zero, one replay per token of
-            // `history`, which stays within the capacity; the pipe checked the token's range.
+            self.graph.write_header("token", &token.to_le_bytes())
+        }
+
+        /// Consumes `token` at the next position and returns the greedy token after it.
+        fn step(&mut self, token: u32) -> Result<u32> {
+            ensure!(self.history.len() < self.capacity, "no position left of {}", self.capacity);
+            ensure!((token as usize) < self.vocab, "token {token} is past the vocabulary of {}", self.vocab);
+            self.history.push(token);
+            let fed = self.feed(token);
+            if fed.is_err() {
+                // The graph has not moved, so the position is still free. (After a CUDA failure the graph
+                // itself refuses every later step.)
+                self.history.pop();
+            }
+            fed?;
+            // SAFETY: `new` and `prefill` put the graph at position zero with an empty `history`, and it
+            // advances one position per token of `history`, which stays within the capacity. The token is
+            // in the vocabulary (checked above).
             unsafe { self.graph.replay() }?;
             let bytes = self.graph.read(Buffer::Header("token"))?;
             Ok(u32::from_le_bytes(bytes[..4].try_into()?))
