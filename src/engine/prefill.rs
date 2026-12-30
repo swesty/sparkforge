@@ -195,5 +195,6 @@ fn missing_kernel(plan: &Plan, stage: Stage) -> Option<&'static str> {
         Stage::Qsa { .. } if plan.qsa_prefill.is_some() => None,
         Stage::Qsa { .. } => Some("QSA"),
         Stage::Moe { .. } | Stage::MixFinal | Stage::Head => None,
+        Stage::Mtp { .. } => Some("MTP layer"),
     }
 }

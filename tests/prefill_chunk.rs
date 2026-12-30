@@ -240,6 +240,7 @@ fn every_stage_of_a_chunk_binds_what_the_stage_before_it_wrote() {
                 Stage::Head => for launch in bound.launches.iter().filter(|l| l.stage == stage) {
                     assert_eq!(x.decode_args(launch, 0).unwrap(), x.decode_args(launch, CHUNK - 1).unwrap());
                 },
+                Stage::Mtp { .. } => panic!("the target program has no MTP stage: {stage:?}"),
             }
         }
         // Only the final mixer and the head run with decode's kernels.

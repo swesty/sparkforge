@@ -213,9 +213,28 @@ enum Cmd {
         /// Without it those checks are reported as skipped.
         #[arg(long)]
         moe_routes: Option<PathBuf>,
+        /// Also run the MTP layer's draft program on the checkpoint's real weights in front of the
+        /// decode step over this prompt (comma-separated token ids, fewer than the indexer's
+        /// budget), holding each of its stages to an f64 reference. Needs --checkpoint and --mtp;
+        /// it loads the whole model
+        #[arg(long, value_delimiter = ',', requires = "checkpoint")]
+        mtp_prompt: Vec<u32>,
+        /// Prompt token ids (comma-separated) for the verify pass check on the checkpoint's weights
+        /// (needs `--checkpoint` and `--mtp`): plain steps over the prompt as the reference, then
+        /// for every accepted count a verify pass at a position near its end, `state_select` and
+        /// plain steps after it, all compared bit for bit
+        #[arg(long, value_delimiter = ',', requires = "checkpoint")]
+        verify_prompt: Vec<u32>,
+        /// Prompt token ids (comma-separated) for the index-sharing check on the checkpoint's
+        /// weights (needs `--checkpoint` and `--mtp`): the MTP catch-up over the prompt, then for
+        /// every accepted count drafts 2..k with index sharing, each list compared exactly with
+        /// the recorded selection plus its causal tail and each attention output with an f64
+        /// reference
+        #[arg(long, value_delimiter = ',', requires = "checkpoint")]
+        shared_draft_prompt: Vec<u32>,
         /// Check the DFlash2 drafter of this config.json beside the model, instead of the model's own
         /// kernels: every drafter kernel at every block size, and with --bench whole draft passes
-        #[arg(long, conflicts_with_all = ["allow_gaps", "moe_routes", "width_staging", "verify_rows", "mtp"])]
+        #[arg(long, conflicts_with_all = ["allow_gaps", "moe_routes", "width_staging", "verify_rows", "mtp", "mtp_prompt", "verify_prompt", "shared_draft_prompt"])]
         drafter: Option<PathBuf>,
     },
     /// Text generation on a Spark. Dense BF16 uses batched prefill and supports reference
@@ -1242,7 +1261,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "cuda")]
         Cmd::Verify { c, cuda_include, bench, seed, json, drafter: Some(drafter), .. } => verify_drafter(c, &drafter, &cuda_include, bench, seed, json.as_deref())?,
         #[cfg(feature = "cuda")]
-        Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes, drafter: None } => {
+        Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes, mtp_prompt, verify_prompt, shared_draft_prompt, drafter: None } => {
             use sparkforge::verify;
             // Before the run, so a report path naming an input fails at once (codex-review fp:9a0be9d4c215).
             let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).chain(moe_routes.as_deref()).collect();
@@ -1266,7 +1285,22 @@ fn main() -> Result<()> {
             // Before any CUDA call, so a planned-only model says so even without a GPU.
             codegen::require_generated(&g, &p.model.arch)?;
             let e = sparkforge::runtime::Engine::load(&g, &cuda_include)?;
-            let rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone(), width_staging, moe_routes: moe_routes.clone() })?;
+            let mut rows = verify::run(&p, &g, &e, &verify::Opts { bench, seed, cuda_include: cuda_include.clone(), width_staging, moe_routes: moe_routes.clone() })?;
+            if !mtp_prompt.is_empty() {
+                let dir = c.checkpoint.as_deref().ok_or_else(|| anyhow::anyhow!("--mtp-prompt needs --checkpoint"))?;
+                let (_, ck) = open_checkpoint(dir)?;
+                rows.extend(anyhow::Context::context(verify::mtp_layer(&p, &g, &e, &ck, &mtp_prompt), "the MTP layer on real weights")?);
+            }
+            if !verify_prompt.is_empty() {
+                let dir = c.checkpoint.as_deref().ok_or_else(|| anyhow::anyhow!("--verify-prompt needs --checkpoint"))?;
+                let (_, ck) = open_checkpoint(dir)?;
+                rows.extend(anyhow::Context::context(verify::verify_pass(&p, &g, &e, &ck, &verify_prompt), "the verify pass on real weights")?);
+            }
+            if !shared_draft_prompt.is_empty() {
+                let dir = c.checkpoint.as_deref().ok_or_else(|| anyhow::anyhow!("--shared-draft-prompt needs --checkpoint"))?;
+                let (_, ck) = open_checkpoint(dir)?;
+                rows.extend(anyhow::Context::context(verify::shared_drafts(&p, &g, &e, &ck, &shared_draft_prompt), "index sharing on real weights")?);
+            }
             // A stand-in row, or one whose behaviour for the model is unknown, says so in place of yes/NO, and NO
             // beside it when it failed.
             let ok_width = if rows.iter().any(|r| stand_ins.row(r) || stand_ins.unknown(r)) { 13 } else if rows.iter().any(|r| r.skipped) { 7 } else { 5 };
