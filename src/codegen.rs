@@ -6907,14 +6907,16 @@ __device__ __forceinline__ void mp_down(const unsigned char* __restrict__ inter,
   const unsigned sbase = (unsigned)__cvta_generic_to_shared(dn_smem);
   float* wt = reinterpret_cast<float*>(dn_smem + DN_MAIN);
   if (tid < rows) wt[tid] = row_weight[first + tid];
-  // Slots past the block's last row stay unset: mp_down_out writes no output for them.
+  // Slots past the block's last row are zeroed: the products read every slot, and mp_down_out writes no output for these.
   for (int i = tid; i < DBM * (I / 32); i += THREADS) {
     const int r = i / (I / 32), ch = i % (I / 32);
     if (r < rows) mp_cp16(sbase + r * DROW + ch * 16, inter + (size_t)(first + r) * QI + ch * 16);
+    else *reinterpret_cast<uint4*>(dn_smem + r * DROW + ch * 16) = make_uint4(0u, 0u, 0u, 0u);
   }
   for (int i = tid; i < DBM * (I / 128); i += THREADS) {
     const int r = i / (I / 128), ch = i % (I / 128);
     if (r < rows) mp_cp8(sbase + DA_BYTES + r * (I / 16) + ch * 8, inter + (size_t)(first + r) * QI + I / 2 + ch * 8);
+    else *reinterpret_cast<uint2*>(dn_smem + DA_BYTES + r * (I / 16) + ch * 8) = make_uint2(0u, 0u);
   }
   asm volatile("cp.async.commit_group;\n");
   const float sd = input_scale[e * 3 + 2] * ws2[e * 3 + 2];

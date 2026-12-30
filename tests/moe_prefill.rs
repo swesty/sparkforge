@@ -492,6 +492,9 @@ fn down_reads_its_token_indices_before_the_first_add_and_adds_with_red() {
     // A block with fewer than 64 rows copies only those: no slot past the last row reads that row again.
     assert!(copies.lines().filter(|l| l.contains(", inter + ")).all(|l| l.trim_start().starts_with("if (r < rows) ") && l.contains("(first + r) * QI")),
         "each copy is of a row the block has");
+    // The products read all 64 slots, so the others are zeroed, codes and scales.
+    assert_eq!(copies.matches("    else *reinterpret_cast<uint").count(), 2, "the unused slots are zeroed");
+    assert!(copies.contains("make_uint4(0u, 0u, 0u, 0u)") && copies.contains("make_uint2(0u, 0u)"));
     assert!(!walk.contains("inter") && walk.contains("load(f"), "the walk gathers no activations");
 }
 
