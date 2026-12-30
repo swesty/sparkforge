@@ -128,6 +128,8 @@ spread, launches rotated over expert-table copies so the weights come from DRAM.
 - **A short block copies only the rows it has.** In that earlier session it copied its last row into every unused slot: 42%
   more row copies at 4K and 11% at 16K on layer 47's routes. Leaving them out gained nothing measurable: `down` was 0.66 ms
   under its own session's `main` at 4K before, and 0.64 after. That L2 already held the repeated row is an inference.
+  The products still read all 64 slots, so the unused ones are zeroed, which costs nothing measurable either: over the 48 layers
+  824.6 ms [824.0–828.9] with the zeroing and 826.4 [824.2–830.0] without (probes:runs/2026-12-30-SHA-1455-zero-pair*).
 - **Against the floor:** 3.7× at 16K, 1.7× at 4K. Neither GEMM is near its compute or DRAM limit: `gate_up` at 27% of
   peak and `down` at 13%. `down` (K = 640, ten 64-wide K steps a tile) takes longer than `gate_up` with half the FLOPs.
 - **`down`'s error is its BF16 adds' rounding.** At `a1235d4`, `--seed 6` read 1.5748e-2 at 4,096 tokens, over
@@ -140,8 +142,8 @@ spread, launches rotated over expert-table copies so the weights come from DRAM.
   its N group, at most 5 tiles. At most 128 registers a thread. cp.async, the decode GEMV's packed experts read directly, each token
   quantized once per layer. In `gate_up`'s epilogue the gate warps write their values to shared memory and the up warps
   replace them with SiLU(gate) × up (BM × 68 f32). `down` reads its rows' token indices once and adds with `red`. Every
-  kernel has 0 bytes of spill at BM 64 and 128 (the driver's compile: 128 registers for `gate_up` and 108 for `down` at
-  BM = 128, 111 and 108 at BM = 64).
+  kernel has 0 bytes of spill at BM 64 and 128 (the driver's compile: 128 registers for `gate_up` and 112 for `down` at
+  BM = 128, 111 and 114 at BM = 64).
 
 ### External bars: FlashInfer 0.7.7 on this GB10
 
