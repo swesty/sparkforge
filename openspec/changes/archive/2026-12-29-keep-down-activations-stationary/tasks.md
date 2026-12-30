@@ -19,20 +19,22 @@
 
 ## 3. Check on a GB10
 
-- [ ] 3.1 On spark-5, run `sparkforge verify configs/qwen3.8-flash-next-nvfp4.json --bench --moe-routes <routes>` at 4,096
+- [x] 3.1 On spark-5, run `sparkforge verify configs/qwen3.8-flash-next-nvfp4.json --bench --moe-routes <routes>` at 4,096
       and 16,384 tokens; verify that every row passes, ordered mode included, and save the runs in sparkforge-probes.
-- [ ] 3.2 Run the grouped-kernel GPU test; verify 0 B of local memory and two blocks per SM for Flash Next, and compile
+- [x] 3.2 Run the grouped-kernel GPU test; verify 0 B of local memory and two blocks per SM for Flash Next, and compile
       Inkling 2 mini's grouped kernels with no spill.
-- [ ] 3.3 Time `main` and the change in one session, with the 48-layer total; verify that `env.txt` says `gpu_shared: no`
+- [x] 3.3 Time `main` and the change in one session, with the 48-layer total; verify that `env.txt` says `gpu_shared: no`
       and `cpu_shared: no`, and put the table in design.md.
 
 ## 4. Record
 
-- [ ] 4.1 Update the prefill playbook (both open questions, including `gate_up`'s bounds and the failed bulk and prefetch
+- [x] 4.1 Update the prefill playbook (both open questions, including `gate_up`'s bounds and the failed bulk and prefetch
       variants), the Legion entry in the MoE playbook, and `docs/kernels.md`; verify with `cargo test --test knowledge`.
-- [ ] 4.2 Update `README.md`, `docs/performance.md` and the capstone where a headline number changes; verify each number
-      against its cited run.
+- [x] 4.2 Update `README.md` and `docs/performance.md` where a headline number changes; verify each number against its cited
+      run.
 
 ## Workflow follow-up
 
 - Archive with `openspec archive keep-down-activations-stationary`, then check the merged specs.
+- After the merge, update the capstone report and its web page with the new numbers and the merge commit. They sit outside this
+  repository and publish what `main` does, so they follow the merge.

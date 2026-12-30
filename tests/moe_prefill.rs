@@ -486,6 +486,10 @@ fn down_reads_its_token_indices_before_the_first_add_and_adds_with_red() {
         .replace("mp_down_out<", "tok[0][0] = row_token[first];\n    mp_down_out<");
     assert_eq!(inside.matches("row_token[").count(), 1);
     assert!(!indices_read_before_the_adds(&inside), "a read inside the walk is caught");
+    // The rows' activations are copied before the walk over the N group, which loads only weights.
+    let (copies, walk) = body.split_once("float acc[DMI][4][4] = {};").expect("the walk over the N group");
+    assert_eq!(copies.matches(", inter + ").count(), 2, "codes and scales, one copy loop each");
+    assert!(!walk.contains("inter") && walk.contains("load(f"), "the walk gathers no activations");
 }
 
 #[test]

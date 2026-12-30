@@ -72,6 +72,20 @@ model's shape, the only one that is stationary today; another needs the 2,048-to
 
 The streaming form keeps half of the L2: nothing here measured Inkling.
 
+### D5. The committed change against main
+
+Three alternating pairs of `verify --bench --moe-routes` in one session, `main` at `353645b` and the change at `4f6fdc9`, every
+run passing with `gpu_shared: no` and `cpu_shared: no` (probes:runs/2026-12-*-SHA-1455-pair*), ms, median [range]:
+
+| | main | change |
+|---|---|---|
+| `down`, 4,096 tokens | 3.33 [3.26-3.35] | 2.67 [2.66-2.67] |
+| layer's routed experts, 4,096 | 7.77 [7.72-7.85] | 7.21 [7.14-7.24] |
+| `down`, 16,384 | 8.73 [8.72-8.76] | 8.18 [8.16-8.21] |
+| layer's routed experts, 16,384 | 17.18 [17.14-17.26] | 16.55 [16.52-16.86] |
+| routed experts, 48 layers at 16,384 | 830.6 [829.8-834.9] | 806.4 [804.6-806.5] |
+| whole MoE layers, 48 at 16,384 | 971.8 [969.3-974.8] | 945.3 [943.2-948.8] |
+
 ## Risks / Trade-offs
 
 - [Prototype numbers, 2 or 3 runs a cell] → the final commit is timed against `main` in one session.
