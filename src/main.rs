@@ -142,6 +142,13 @@ enum Cmd {
     #[cfg(feature = "cuda")]
     VerifyWeights {
         dir: PathBuf,
+        /// Check this DFlash2 drafter checkpoint instead, with the embedding and lm_head of `dir`: its
+        /// drafts on the blocks of --recording against those the reference implementation made
+        #[arg(long, requires = "recording")]
+        drafter: Option<PathBuf>,
+        /// Directory sparkforge-probes `SHA-884-dflash2-reference/record.py` wrote
+        #[arg(long, requires = "drafter")]
+        recording: Option<PathBuf>,
         #[arg(long, default_value = "/usr/local/cuda/include")]
         cuda_include: String,
         #[arg(long, default_value_t = 0x5eed)]
@@ -230,6 +237,10 @@ enum Cmd {
         /// reference
         #[arg(long, value_delimiter = ',', requires = "checkpoint")]
         shared_draft_prompt: Vec<u32>,
+        /// Check the DFlash2 drafter of this config.json beside the model, instead of the model's own
+        /// kernels: every drafter kernel at every block size, and with --bench whole draft passes
+        #[arg(long, conflicts_with_all = ["allow_gaps", "moe_routes", "width_staging", "verify_rows", "mtp", "mtp_prompt", "verify_prompt", "shared_draft_prompt"])]
+        drafter: Option<PathBuf>,
     },
     /// Text generation on a Spark. Dense BF16 uses batched prefill and supports reference
     /// checks. Flash Next NVFP4 uses one CUDA graph per prompt chunk and one replay per decode token.
@@ -1246,7 +1257,9 @@ fn main() -> Result<()> {
                 if b.unexpected.is_empty() { String::new() } else { format!(": {}", b.unexpected.iter().take(5).cloned().collect::<Vec<_>>().join(", ")) });
         }
         #[cfg(feature = "cuda")]
-        Cmd::VerifyWeights { dir, cuda_include, seed } => {
+        Cmd::VerifyWeights { dir, cuda_include, drafter: Some(drafter), recording: Some(recording), .. } => verify_drafter_weights(&dir, &drafter, &recording, &cuda_include)?,
+        #[cfg(feature = "cuda")]
+        Cmd::VerifyWeights { dir, cuda_include, seed, .. } => {
             use sparkforge::verify;
             let (spec, ck) = open_checkpoint(&dir)?;
             let b = sparkforge::weights::bind(&ck, &spec)?;
@@ -1386,7 +1399,9 @@ fn main() -> Result<()> {
             generate(&dir, &tokens, steps, check, tokenizer.as_deref(), &bench_ctx, &bench_prefill, token_by_token, hc_exact, &cuda_include, Sampling { temperature, seed }, json.as_deref(), !no_pdl, bf16_storage.unwrap_or(Storage::Auto).into(), spec)?;
         }
         #[cfg(feature = "cuda")]
-        Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes, mtp_prompt, verify_prompt, shared_draft_prompt } => {
+        Cmd::Verify { c, cuda_include, bench, seed, json, drafter: Some(drafter), .. } => verify_drafter(c, &drafter, &cuda_include, bench, seed, json.as_deref())?,
+        #[cfg(feature = "cuda")]
+        Cmd::Verify { c, cuda_include, bench, width_staging, seed, json, allow_gaps, moe_routes, mtp_prompt, verify_prompt, shared_draft_prompt, drafter: None } => {
             use sparkforge::verify;
             // Before the run, so a report path naming an input fails at once (codex-review fp:9a0be9d4c215).
             let inputs: Vec<&std::path::Path> = [c.config.as_path()].into_iter().chain(c.checkpoint.as_deref()).chain(moe_routes.as_deref()).collect();
@@ -1490,5 +1505,70 @@ fn main() -> Result<()> {
             if report.partial { println!("every check passed; the result is partial: only the {} verified check(s) cover kernels this model runs as it runs them", report.verified); }
         }
     }
+    Ok(())
+}
+
+/// `verify --drafter`: the drafter's kernels, planned beside the model of `c`, whose `lm_head` they use.
+#[cfg(feature = "cuda")]
+fn verify_drafter(mut c: Common, config: &Path, cuda_include: &str, bench: bool, seed: u64, json: Option<&Path>) -> Result<()> {
+    use anyhow::Context;
+    use sparkforge::{drafter, runtime::Engine, verify};
+    let owned: Vec<PathBuf> = [c.config.clone(), config.to_path_buf()].into_iter().chain(c.checkpoint.clone()).collect();
+    let inputs: Vec<&Path> = owned.iter().map(PathBuf::as_path).collect();
+    if let Some(path) = json { sparkforge::results::refuse_input(path, &inputs)?; }
+    // The head runs once per draft pass, over 1 to 7 rows.
+    c.verify_rows = (2..=drafter::MAX_DRAFTS).collect();
+    let target = build(&c)?;
+    let plan = drafter::plan::DrafterPlan::new(&drafter::DrafterSpec::from_json(&std::fs::read_to_string(config)?)?, &target)?;
+    let (tg, g) = (codegen::generate(&target), drafter::codegen::generate(&plan, &GB10));
+    let e = Engine::load(&g, cuda_include).context("compiling the drafter's kernels")?;
+    let te = Engine::load(&tg, cuda_include).context("compiling the model's kernels")?;
+    let rows = verify::drafter::run(&plan, &g, &e, &target, &tg, &te, &verify::Opts { bench, seed, cuda_include: cuda_include.into(), width_staging: false, moe_routes: None })?;
+    println!("{:<28} {:<40} {:>10} {:>5} {:>10} {:>8}", "kernel", "case", "max err", "ok", "us", "GB/s");
+    let mut fails = 0;
+    for r in &rows {
+        let ok = r.err < verify::TOL;
+        fails += !ok as usize;
+        let num = |v: Option<f64>, digits: usize| v.map_or("-".into(), |v| format!("{v:.digits$}"));
+        println!("{:<28} {:<40} {:>10.2e} {:>5} {:>10} {:>8}", r.kernel, r.case, r.err, if ok { "yes" } else { "NO" }, num(r.us, 1), num(r.gbs, 0));
+    }
+    if let Some(path) = json {
+        let report = sparkforge::results::verify_report(&rows, verify::TOL, sparkforge::runtime::cuda_env(e.ctx()), vec![], &Default::default());
+        sparkforge::results::write_json(path, &inputs, &report)?;
+    }
+    anyhow::ensure!(fails == 0, "{fails} check(s) above tolerance {:.4}", verify::TOL);
+    println!("every drafter kernel passed");
+    Ok(())
+}
+
+/// `verify-weights --drafter`: a drafter checkpoint on the blocks the reference implementation drafted.
+#[cfg(feature = "cuda")]
+fn verify_drafter_weights(dir: &Path, drafter: &Path, recording: &Path, cuda_include: &str) -> Result<()> {
+    use sparkforge::{drafter as d, verify::drafter::recorded};
+    let (spec, big) = open_checkpoint(dir)?;
+    let ck = d::weights::DrafterCheckpoint::open(drafter)?;
+    let rec = d::recorded::Recording::open(recording, &ck.spec)?;
+    let opts = plan::PlanOpts { prefill_tokens: 2048, ctx: 4096, verify_rows: (2..=d::MAX_DRAFTS).collect(), mtp: None };
+    let target = plan::build_stored(&spec, &GB10, &opts, plan::Bf16Storage::Auto)?;
+    let plan = d::plan::DrafterPlan::new(&ck.spec, &target)?;
+    let runs = recorded(&plan, &d::codegen::generate(&plan, &GB10), &target, &codegen::generate(&target), &ck, &big, &rec, cuda_include)?;
+    println!("worst row of each layer's output, then of the normalized output (tolerance {:.4} for a layer alone, {:.2} run through)", d::recorded::LAYER_TOL, d::recorded::BLOCK_TOL);
+    let mut fails = 0;
+    let (mut equal, mut excepted, mut swapped, mut changed, mut all) = (0, 0, 0, 0, 0);
+    for r in &runs {
+        let (c, at) = (&r.result, format!("{} rows at {:>5} after {:>4}", r.run.rows, r.run.start, r.run.context));
+        fails += !c.passes() as usize;
+        equal += c.alone.equal;
+        excepted += c.alone.excepted;
+        changed += c.through.changed;
+        all += r.run.rows as usize - 1;
+        swapped += c.swapped.unwrap_or(0);
+        println!("{at}: each layer alone {}{} {}", c.alone, if c.swapped.is_none() { ", other candidates" } else { "" }, if c.passes() { "yes" } else { "NO" });
+        println!("{at}: run through      {}", c.through);
+    }
+    println!("{equal} of {all} drafts equal the recorded ones from the recorded candidates; {excepted} not compared, from a choice the reference made by {} or less", d::recorded::SCORE_TOL);
+    println!("{swapped} candidates from the recorded hidden states differ, each tied at the cutoff");
+    println!("{changed} of {all} drafts changed with the block run through");
+    anyhow::ensure!(fails == 0, "{fails} of {} recorded blocks differ", runs.len());
     Ok(())
 }

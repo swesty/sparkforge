@@ -2164,7 +2164,7 @@ pub fn bytes_by_group(p: &Plan) -> Vec<(&'static str, f64)> {
 }
 
 
-fn plan_gemv(l: &Linear, t: &Target) -> GemvPlan {
+pub(crate) fn plan_gemv(l: &Linear, t: &Target) -> GemvPlan {
     // Aim for >= 4 resident blocks per SM worth of work so DRAM requests stay in flight.
     let warps_per_block = 8;
     let target_blocks = 4 * t.sm_count;
@@ -2379,7 +2379,7 @@ fn plan_gemm(l: &Linear, m: u32, t: &Target) -> Option<GemmTile> {
 }
 
 /// `plan_gemm` for each of `ls`, with a note for each linear that gets no tile.
-fn plan_gemms<'a>(ls: impl Iterator<Item = &'a Linear>, m: u32, t: &Target, notes: &mut Vec<String>) -> Vec<GemmTile> {
+pub(crate) fn plan_gemms<'a>(ls: impl Iterator<Item = &'a Linear>, m: u32, t: &Target, notes: &mut Vec<String>) -> Vec<GemmTile> {
     ls.filter_map(|l| {
         let tile = plan_gemm(l, m, t);
         if tile.is_none() {

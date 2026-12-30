@@ -30,7 +30,7 @@ input's width is not the one the cache writes read.
 
 The target's prompt runs `hc_prefill_combine_down`, which applies the norm factor after a BF16 rounding where decode
 applies it before. The blocks do not: with it, on the small model, 2,176 of 65,536 cached keys differed from one position at a
-time's where the exact kernels left 91, and the largest FP8 difference past a code step went from 0.0038 to 0.0062 of the
+time's where the exact kernels left 91 (106 once both mixers were in the plan), and the largest FP8 difference past a code step went from 0.0038 to 0.0062 of the
 rms, against a limit of 0.01 that the exact kernels already reach on the real checkpoint. So a plan with blocks also
 generates `hc_prefill_combine` and `hc_prefill_down`, for the blocks alone.
 
