@@ -58,7 +58,7 @@ Full tables, sources and caveats are in **[docs/performance.md](docs/performance
 - **First token with `--mtp 4`** (SHA-1433): 2.80 s for a 16K prompt and 0.93 s for 4K, 2.5–2.7% later than without
   speculation (at most 4.2–5.5% if both kept the PLE table in memory). The draft layer now computes only its caches, 2,048 positions at a time; before, it took 4.5 s and 1.1 s.
 - **Merged:** the Flash Next runtime (SHA-774), the QSA attention rewrite (SHA-915), PDL (SHA-948), 12-bit storage
-  (SHA-916), GEMVs for 2 to 8 rows at once (SHA-979), the prompt kernels above, prompt chunks in `generate`, and MTP
+  (SHA-916), kernels for 2 to 8 rows at once (SHA-979, SHA-1432), the prompt kernels above, prompt chunks in `generate`, and MTP
   speculative decoding (SHA-775).
 
 What each kernel is, how fast it is, and what changed it: **[docs/kernels.md](docs/kernels.md)**.

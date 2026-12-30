@@ -149,6 +149,10 @@ native MTP k=4 on the same 8 prompts, 384 output tokens each. sparkforge timed a
   the drafts' quality. In a round (an nsys trace of 16 rounds, shares only), the 5-row verify pass and accept take
   62.7%, the four drafts' reads of the full `lm_head` 22.2% (SHA-781 adds a 4-bit copy for them), per-row verify
   kernels 8.1% and `state_select` 1.4%.
+- **Direct observation (SHA-1432, PR #235):** its faster 2-to-8-row kernels cut the 5-row verify pass inside a real round from 50.0 to 45.9 ms and
+  the round from 73.2 to 68.7 ms, with the same output ids (medians of two traces a side on one prompt, `main` `dcf30e1` against `9e443b9`,
+  probes `runs/2026-12-30-SHA-1432-round-*`). The traces read `cpu_shared: yes` from nsys itself, so they split a round's time and are not a
+  speed to quote; the table above predates the change.
 - **Direct observation:** on the two prose prompts (2.2 tokens a round) `--mtp 4` is 4–5% slower than plain decode (29.8 and 30.2 against 31.3 tok/s).
 - **Caveat:** chunked prompts are not bit-repeatable (the MoE down adds rows with atomics), so chunked output can differ
   from plain decode's at near ties; the token-by-token rows are the exact ones.
@@ -385,6 +389,7 @@ over the layers that use them; section 1 has the measured prompt.
 | Decode GEMVs for 2 to 8 rows, for speculative decoding | SHA-979, SHA-1336 | merged; the MTP verify pass runs them | PRs #160, #205 |
 | MTP speculative decoding (`generate --mtp K`): 42.7 tok/s on the 8 A/B prompts | SHA-775 | merged | PRs #227, #228, #229 |
 | Prompt with `--mtp`: the draft layer's caches only, in blocks (4,523 → 54 ms at 16K) | SHA-1433 | merged with this change | sparkforge-probes `SHA-1433-mtp-prefill` |
+| The 2-to-8-row kernels made faster, and one launch for the recurrence: a chained pass without attention 48.5 → 42.5 ms at 5 tokens, 65.9 → 54.0 at 8 | SHA-1432 | merged; the verify pass runs the faster kernels, but not the one-launch recurrence yet | PR #235, [`gemv-m2-5.md`](../knowledge/playbooks/gemv-m2-5.md) |
 | `gemv_gdn_in_proj` in 960-thread, 15 KB blocks (close to the bandwidth probe's best, 1,024 threads and 16 KB) | SHA-974 | tried, not built: 7 µs a launch faster alone, 0.13 ms a step slower | [`gemv-m1.md`](../knowledge/playbooks/gemv-m1.md), "Tried" |
 | MoE gate/up and down | SHA-804 | tried, kernels unchanged: no version made the layer or the step faster | [`moe-grouped-gemv.md`](../knowledge/playbooks/moe-grouped-gemv.md), "Tried" |
 | MXFP8 waves | SHA-943 | open | |
