@@ -489,6 +489,9 @@ fn down_reads_its_token_indices_before_the_first_add_and_adds_with_red() {
     // The rows' activations are copied before the walk over the N group, which loads only weights.
     let (copies, walk) = body.split_once("float acc[DMI][4][4] = {};").expect("the walk over the N group");
     assert_eq!(copies.matches(", inter + ").count(), 2, "codes and scales, one copy loop each");
+    // A block with fewer than 64 rows copies only those: no slot past the last row reads that row again.
+    assert!(copies.lines().filter(|l| l.contains(", inter + ")).all(|l| l.trim_start().starts_with("if (r < rows) ") && l.contains("(first + r) * QI")),
+        "each copy is of a row the block has");
     assert!(!walk.contains("inter") && walk.contains("load(f"), "the walk gathers no activations");
 }
 

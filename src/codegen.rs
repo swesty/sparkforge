@@ -6008,14 +6008,15 @@ __device__ __forceinline__ void mp_down(const unsigned char* __restrict__ inter,
   extern __shared__ __align__(128) unsigned char dn_smem[];
   const unsigned sbase = (unsigned)__cvta_generic_to_shared(dn_smem);
   float* wt = reinterpret_cast<float*>(dn_smem + DN_MAIN);
-  if (tid < DBM) wt[tid] = row_weight[first + min(tid, rows - 1)];
+  if (tid < rows) wt[tid] = row_weight[first + tid];
+  // Slots past the block's last row stay unset: mp_down_out writes no output for them.
   for (int i = tid; i < DBM * (I / 32); i += THREADS) {
     const int r = i / (I / 32), ch = i % (I / 32);
-    mp_cp16(sbase + r * DROW + ch * 16, inter + (size_t)(first + min(r, rows - 1)) * QI + ch * 16);
+    if (r < rows) mp_cp16(sbase + r * DROW + ch * 16, inter + (size_t)(first + r) * QI + ch * 16);
   }
   for (int i = tid; i < DBM * (I / 128); i += THREADS) {
     const int r = i / (I / 128), ch = i % (I / 128);
-    mp_cp8(sbase + DA_BYTES + r * (I / 16) + ch * 8, inter + (size_t)(first + min(r, rows - 1)) * QI + I / 2 + ch * 8);
+    if (r < rows) mp_cp8(sbase + DA_BYTES + r * (I / 16) + ch * 8, inter + (size_t)(first + r) * QI + I / 2 + ch * 8);
   }
   asm volatile("cp.async.commit_group;\n");
   const float sd = input_scale[e * 3 + 2] * ws2[e * 3 + 2];
