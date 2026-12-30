@@ -22,6 +22,7 @@ pub const GDN_BUDGET_US: f64 = 35.0;
 pub use crate::reference::{bf2f, f2bf};
 use crate::reference::Rng;
 
+pub mod drafter;
 mod gdn_prefill;
 mod hc_prefill;
 mod input_prefill;
