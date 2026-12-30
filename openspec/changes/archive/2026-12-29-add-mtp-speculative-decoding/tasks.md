@@ -42,7 +42,7 @@
 - [x] 6.2 In the same or another approved stop, record tok/s, mean emitted per round and per-position acceptance at k = 4, with index sharing on (the default) and with `--mtp-index-share off`, beside the plain step and the fleet engine's 51.6 tok/s and 0.778 / 0.567 / 0.398 / 0.287; run `--temperature 0.7 --seed 7` twice with `--token-by-token` and confirm identical output.
 - [x] 6.3 Measure the time MTP prefill adds to time to first token on 4K and 16K prompts; if it exceeds 10% of the prefill, file the W4A16 grouped prefill GEMM follow-up (D7).
 - [x] 6.4 Trace one round with nsys (`PROFILE=nsys`): verify GEMVs, per-row kernels, catch-up, drafts, accept and `state_select`; apply the D2 (15%) and D3 (2%) thresholds and file the follow-ups they call for.
-- [ ] 6.5 Update `knowledge/playbooks/sampler.md`, `gdn-recurrence.md` and `gemv-m2-5.md` with the measured rows from 6.1 to 6.4 (relabel the round model's terms as measured), post the results on SHA-775, and add the headline numbers to `runs/progression.md` after merge; `cargo test --test knowledge` passes.
+- [x] 6.5 Update `knowledge/playbooks/sampler.md`, `gdn-recurrence.md` and `gemv-m2-5.md` with the measured rows from 6.1 to 6.4 (relabel the round model's terms as measured), post the results on SHA-775, and add the headline numbers to `runs/progression.md` after merge; `cargo test --test knowledge` passes.
 
 ## Workflow follow-up
 

@@ -130,8 +130,14 @@ model gives. A checkpoint that does not set the key SHALL plan and write plan.js
 ### Requirement: A speculative run reports throughput and acceptance
 
 A speculative run SHALL print tokens per second, the number of rounds, the mean tokens emitted per round, and for each
-draft position the fraction of rounds that accepted it. `--json` SHALL carry the same fields.
+draft position the fraction of rounds that accepted it. `--json` SHALL carry the same fields. A run that ends before its
+first round (one output token) SHALL report 0 rounds, 0 decode tokens, and 0 for decode tokens per second, the mean
+emitted per round and every acceptance rate.
 
 #### Scenario: Fleet A/B prompts
 - **WHEN** `generate --mtp 4 --json` runs one of the fleet A/B prompts for 384 tokens
 - **THEN** the output records tok/s, rounds, mean emitted per round, and four per-position acceptance rates
+
+#### Scenario: No round
+- **WHEN** `generate --mtp 4 --steps 1 --json` runs
+- **THEN** the output records 0 rounds, 0 decode tokens, and 0 for decode tok/s, the mean emitted per round and each of the four acceptance rates
