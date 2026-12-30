@@ -186,9 +186,11 @@ first token, still token by token: 140 s at 4K and 1,129 s at 32K with the new k
     bytes, so its 6.52e-3 error (tolerance 1/64) measures the kernel's arithmetic, not FP8 quantisation (code:
     `src/qsa.rs`). Greedy ids against vLLM agreed for the first 12 tokens of the smoke prompt and then differed, before
     the rewrite; teacher-forced parity (SHA-773) is pending (measured: probes:SHA-774-flash-next-runtime/README.md §2).
-11. **The MTP verify pass runs attention once per row.** It launches the one-row `qsa_sparse_attention` for each of its
-    5 rows, one after another, so a speculative round has 65 attention launches: 60 in the 12 QSA layers and 5 in the
-    MTP layer (code: the `Stage::Qsa` arm of `src/engine/verify_pass.rs`; measured count: probes:SHA-775-mtp/round-shares.txt).
+11. **Before SHA-1315 the MTP verify pass ran attention once per row** (historical baseline; since SHA-1315 each of
+    the 12 QSA layers takes one `qsa_sparse_attention_rows` launch over its 5 rows, measured under "Current best"; the
+    MTP layer's launches are unchanged). It launched the one-row `qsa_sparse_attention` for each of its
+    5 rows, one after another, so a speculative round had 65 attention launches: 60 in the 12 QSA layers and 5 in the
+    MTP layer (code before SHA-1315: the `Stage::Qsa` arm of `src/engine/verify_pass.rs`; measured count: probes:SHA-775-mtp/round-shares.txt).
     In that trace, prompt 0 at 384 tokens, attention was 0.9% of a 73.3 ms round. That figure is a share only, because
     the run had `cpu_shared: yes`, and the context there is short, so each selection is short. At 4K the round would
     hold 65 launches at today's full-width time. 65 × 42 µs is about 2.7 ms, or about 4% of the round (unverified
@@ -337,17 +339,14 @@ with no GB10 timing published.
   phase stamps compiled into the generated kernel, read from a 4K decode run. The phase that grows against the probe
   says where to work: the gathers (K/V residency) or the merge.
 
-- **How much does one launch over the verify rows save, at 4K and 32K?** Today a 5-row verify makes 5 one-row launches
-  per layer (item 11). A kernel whose grid also covers the row, with each row computed exactly as the one-row launch
-  computes it, keeps every row's bits and removes 4 of the 5 serial launches per layer. Decision experiment (SHA-1315):
-  in the standalone prototype, time 5 rows in one launch against 5 one-row launches at 2,051 positions, with K/V
-  evicted from L2. It needs no lane stop. Worth building into the verify pass if one launch takes under half the time
-  of the five.
-- **Do split positions and shared K/V cut attention further, and is it worth it?** At most about 0.41 ms per step is
-  left at 4K (unverified arithmetic above). Decision experiment (SHA-915's untried half): one CTA per (KV head, split)
-  holding all 12 query heads, enough splits to fill 48 SMs, an in-launch last-CTA merge in a fixed order; time with
-  `verify --bench` with K/V evicted from L2 and in a node trace at 4K. Worth merging if the graph time falls below
-  20 µs per launch (0.26 ms per step saved); otherwise leave attention alone and spend the time on the GEMVs.
+- **How much does the one verify launch save at 32K?** SHA-1315 built it: at 4K it takes 43.1 against 178.1 µs per
+  layer (Current best). Nothing is measured above 4K, where each selection is full width as at 4K but K/V reads come
+  from a larger cache. Decision experiment: the MTP node trace of SHA-1315 (`trace/verify_attn.py`) at a 32K prompt,
+  branch against the pre-SHA-1315 kernel. It needs a lane stop.
+- **Split positions and shared K/V (SHA-915's untried half)** were built in SHA-1315: one CTA per (split, KV head)
+  holding the KV head's query heads, 17 splits at 4K, a last-CTA merge in a fixed order. The decode graph time fell
+  from 43.5 to 32.6 µs added per launch, not below the 20 µs this question set before PDL; the open question above
+  asks where the rest goes.
 - **Do the selected rows come from DRAM or L2 in the graph?** The 32.8 µs (warm L2) against 42 µs (graph) gap is
   unexplained. Decision experiment: Nsight Compute on `verify`'s full-width launch (`--launch-skip` past the context-1
   and context-5 cases, as probes:SHA-916-decode-byte-budget/README.md asks), once with `--cache-control all` and once

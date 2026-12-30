@@ -1842,6 +1842,26 @@ fn the_tensor_core_attention_has_no_row_layout_without_an_output_gate() {
     assert_eq!(codegen::qsa_tc_row_strides(&plan), None, "the kernel reads a gate beside every query head");
 }
 
+/// The largest error of BF16 outputs `got` against `want`, scaled by the largest reference value as
+/// `verify` does. A non-finite output or reference value is an infinite error: `f64::max` would drop a NaN
+/// and let an all-NaN output pass (codex-review fp:32182aea8d51).
+fn scaled_error(got: &[u16], want: &[f64]) -> f64 {
+    let got: Vec<f64> = got.iter().map(|&g| f64::from(f32::from_bits(u32::from(g) << 16))).collect();
+    if got.len() != want.len() || !got.iter().chain(want).all(|x| x.is_finite()) {
+        return f64::INFINITY;
+    }
+    let amax = want.iter().fold(1e-30f64, |a, &w| a.max(w.abs()));
+    got.iter().zip(want).map(|(g, w)| (g - w).abs() / amax).fold(0.0, f64::max)
+}
+
+#[test]
+fn a_non_finite_attention_output_is_an_infinite_error() {
+    assert_eq!(scaled_error(&[0x3f80, 0x4000], &[1.0, 2.0]), 0.0);
+    assert_eq!(scaled_error(&[0x7fc0, 0x4000], &[1.0, 2.0]), f64::INFINITY); // BF16 NaN, the other output exact
+    assert_eq!(scaled_error(&[0x7f80, 0x4000], &[1.0, 2.0]), f64::INFINITY); // BF16 +inf
+    assert_eq!(scaled_error(&[0x3f80, 0x4000], &[f64::NAN, 2.0]), f64::INFINITY);
+}
+
 /// Flash Next with `heads` query heads over 2 KV heads (head_dim 256).
 #[cfg(feature = "cuda")]
 fn with_heads(heads: u32) -> Value {
@@ -1882,8 +1902,9 @@ fn tc_attention_error(spec: &ModelSpec, q: &[u16], projection: &[u16], selected:
     assert!(after[part..].iter().all(|&x| x == 0xa5), "{} heads over {}: a store past the split partials", spec.heads, spec.kv_heads);
     let got = stream.memcpy_dtov(&out).unwrap();
     let want = sparkforge::qsa::sparse_attention(q, projection, &sel, pos, keys, values, h, kv, d);
-    let amax = want.iter().fold(1e-30f64, |a, &w| a.max(w.abs()));
-    got.iter().zip(&want).map(|(&g, &w)| (f64::from(f32::from_bits(u32::from(g) << 16)) - w).abs() / amax).fold(0.0, f64::max)
+    let e = scaled_error(&got, &want);
+    eprintln!("tensor-core attention, {h} heads over {kv}: scaled error {e:.3e}");
+    e
 }
 
 #[cfg(feature = "cuda")]
@@ -1934,6 +1955,52 @@ fn tensor_core_attention_keeps_near_equal_weights_apart_on_gb10() {
     assert_eq!((sparkforge::fp4::e4m3(0x78), sparkforge::fp4::e4m3(0xf8)), (256.0, -256.0));
     values[..d].fill(0x78);
     values[kv * d..kv * d + d].fill(0xf8);
+    let e = tc_attention_error(&spec, &q, &projection, &[0, 1], 1, &keys, &values);
+    assert!(e <= 1.0 / 64.0, "error {e:.2e}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn tensor_core_attention_keeps_close_scores_apart_at_an_offset_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_FLASH_NEXT_GENERATE").is_none() {
+        return;
+    }
+    // Scaled scores 16 + 2^-19 and 16 for head 0: scaling each by log2(e) before subtracting rounds
+    // their difference to one FP32 spacing near 23 instead of 1.44 of them. Values +256 and -256
+    // cancel to about 1.22e-4 after the gate (codex-review fp:60e653854f41).
+    let spec = spec_of(&raw()).unwrap();
+    let (h, kv, d) = (spec.heads as usize, spec.kv_heads as usize, spec.head_dim as usize);
+    let mut q = vec![0u16; h * d];
+    q[0] = 0x3f80; // 1
+    q[1] = 0x3b00; // 2^-9
+    let projection = vec![0u16; (2 * h + 2 * kv) * d]; // every gate 0
+    let (mut keys, mut values) = (vec![0u8; 2 * kv * d], vec![0u8; 2 * kv * d]);
+    keys[0] = 0x78; // 256 at position 0, dimension 0
+    keys[1] = 0x08; // 2^-6 at position 0, dimension 1
+    keys[kv * d] = 0x78; // 256 at position 1, dimension 0
+    values[..d].fill(0x78);
+    values[kv * d..kv * d + d].fill(0xf8);
+    let e = tc_attention_error(&spec, &q, &projection, &[0, 1], 1, &keys, &values);
+    assert!(e <= 1.0 / 64.0, "error {e:.2e}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn tensor_core_attention_keeps_a_weight_below_the_fp16_subnormals_on_gb10() {
+    if std::env::var_os("SPARKFORGE_TEST_FLASH_NEXT_GENERATE").is_none() {
+        return;
+    }
+    // Scaled scores 18 and 0: the smaller weight, e^-18 = 1.5e-8, is under half FP16's smallest
+    // subnormal and rounds to zero in both parts of P, though it carries the only nonzero value (256).
+    // The reference is about 1.95e-6 after the gate (codex-review fp:22ce3fcdc334).
+    let spec = spec_of(&raw()).unwrap();
+    let (h, kv, d) = (spec.heads as usize, spec.kv_heads as usize, spec.head_dim as usize);
+    let q = vec![0x3f80u16; h * d]; // every query component 1
+    let projection = vec![0u16; (2 * h + 2 * kv) * d]; // every gate 0
+    assert_eq!(sparkforge::fp4::e4m3(0x39), 1.125);
+    let (mut keys, mut values) = (vec![0u8; 2 * kv * d], vec![0u8; 2 * kv * d]);
+    keys[..kv * d].fill(0x39); // position 0: every key component 1.125, value 0
+    values[kv * d..].fill(0x78); // position 1: key 0, every value 256
     let e = tc_attention_error(&spec, &q, &projection, &[0, 1], 1, &keys, &values);
     assert!(e <= 1.0 / 64.0, "error {e:.2e}");
 }

@@ -62,7 +62,7 @@ fn checkpoint_storage_is_the_plan_and_the_source_without_the_option() {
 fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
     use sha2::Digest;
     for (config, key, plan_digest) in [
-        ("configs/qwen3.8-flash-next-nvfp4.json", "af93ffb29abcc87f", "07bfff07f6f0f23f"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "858c47c6e047efa8", "07bfff07f6f0f23f"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
     ] {
         let s = ModelSpec::from_json(&std::fs::read_to_string(config).unwrap(), None).unwrap();
@@ -73,7 +73,7 @@ fn the_default_plan_and_source_are_the_ones_from_before_the_option() {
         assert_eq!(digest, plan_digest, "{config}: plan.json");
     }
     let exact = plan::build(&flash_next(), &GB10, &OPTS).with_hc_exact().unwrap();
-    assert_eq!(codegen::generate(&exact).cache_key, "9cf168fc703d8f08", "the exact mixer's source (before SHA-1430, with SHA-775, SHA-1455 and SHA-1315)"); // a source digest, gitleaks:allow
+    assert_eq!(codegen::generate(&exact).cache_key, "aa9e22b5c02ed48b", "the exact mixer's source (before SHA-1430, with SHA-775, SHA-1455 and SHA-1315)"); // a source digest, gitleaks:allow
 }
 
 #[test]

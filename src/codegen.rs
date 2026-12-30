@@ -1988,6 +1988,13 @@ __device__ __forceinline__ unsigned tc_e4m3x2_bf16x2(unsigned short v) {
 __device__ __forceinline__ float tc_f16lo(unsigned v) { return __half2float(__ushort_as_half((unsigned short)(v & 0xffffu))); }
 __device__ __forceinline__ float tc_f16hi(unsigned v) { return __half2float(__ushort_as_half((unsigned short)(v >> 16))); }
 __device__ __forceinline__ float tc_ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
+// e^d for a difference d of two natural-domain scores. Subtracting first keeps two close scores apart: scaling each
+// by log2(e) before the subtraction rounds them separately and loses their difference (codex-review fp:60e653854f41).
+// Near d = 0 a weight's distance from 1 is the whole signal, and ex2.approx is one FP32 spacing off there (1/32 of a
+// 2^-19 difference, measured); a cubic Taylor step rounds 1 + d to within half a spacing (its next term is under 2^-31).
+__device__ __forceinline__ float tc_exp_diff(float d) {
+  return fabsf(d) < 0x1p-7f ? 1.f + d * (1.f + d * (0.5f + d * (1.f / 6.f))) : tc_ex2(d * 1.4426950408889634f);
+}
 __device__ __forceinline__ void tc_mma_bf16(float* c, const unsigned* a, unsigned b0, unsigned b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -2006,7 +2013,7 @@ __device__ __forceinline__ void tc_cp16(void* dst, const void* src) {
 const QSA_TC_ATTENTION: &str = r#"// Tensor-core QSA sparse attention (SHA-1315). One CTA per (split of CH selected slots, KV head,
 // row): its 4 warps take 16 keys at a time, the KV head's query heads on the rows of an m16 tile.
 // QK runs on BF16 mma.sync (E4M3 -> BF16 is exact), PV on FP16 mma.sync (E4M3 -> FP16 exact, P
-// as the sum of two FP16 parts), each warp with an online FP32 softmax in the exp2 domain. Warps merge in a fixed
+// as the sum of two FP16 parts), each warp with an online FP32 softmax (scores and maxima in the natural domain, exp2 of each difference). Warps merge in a fixed
 // order by exchanging accumulators in their common fragment layout; each CTA publishes its
 // unnormalised partial, and the last CTA of a (row, KV head) merges the splits in split order,
 // applies the output gate and resets its counter. Nothing depends on the launch's row count, so a
@@ -2020,7 +2027,11 @@ extern "C" __global__ void __launch_bounds__(qsa_tc_ns::T, 2)
   constexpr int S = (LIST + CH - 1) / CH, QS = D + 8, NSCAN = (LIST + T - 1) / T;
   // Row strides in elements (a multi-row launch reads the verify pass's row layout).
   constexpr size_t QROW = @QROW@, PROW = @PROW@, SROW = @SROW@, POSROW = @POSROW@;
-  constexpr float C = qsa_attn_ns::SCALE * 1.4426950408889634f;  // softmax scale in the exp2 domain
+  constexpr float C = qsa_attn_ns::SCALE;  // softmax scale: scores stay in the natural domain
+  // P is scaled by 2^15 before it is split into FP16 parts (e <= 1, so P <= 2^15 < 65504). A weight down to 2^-39 of
+  // the row's largest then stays above FP16's smallest subnormal instead of rounding to zero in both parts; the
+  // softmax denominator carries the same factor, so it cancels in o / L (codex-review fp:22ce3fcdc334).
+  constexpr float PS = 32768.f;
   static_assert(D == 256 && Q % KV == 0 && HG <= 16 && CH % (TK * WARPS) == 0, "tensor-core QSA attention shape");
   const int s = blockIdx.x, kv = blockIdx.y, r = blockIdx.z;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31, g = lane >> 2, c = lane & 3;
@@ -2142,15 +2153,15 @@ extern "C" __global__ void __launch_bounds__(qsa_tc_ns::T, 2)
       mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, o));
     }
     const float n0 = fmaxf(m0, mx0), n1 = fmaxf(m1, mx1);  // finite: the tile has a live key
-    const float r0 = tc_ex2(m0 - n0), r1 = tc_ex2(m1 - n1);  // 0 while m was -inf
+    const float r0 = tc_exp_diff(m0 - n0), r1 = tc_exp_diff(m1 - n1);  // 0 while m was -inf
     // P in two FP16 parts, P = hi + lo to about 2^-22: one FP16 rounding of P alone could make two
     // near-equal weights equal and cancel large opposite values entirely (codex-review fp:6cbc381fe6e3).
     unsigned pa[4], pl[4];
     float p0 = 0.f, p1 = 0.f;
 #pragma unroll
     for (int nb = 0; nb < 2; ++nb) {
-      const float e0 = tc_ex2(sc[nb][0] - n0), e1 = tc_ex2(sc[nb][1] - n0);
-      const float e2 = tc_ex2(sc[nb][2] - n1), e3 = tc_ex2(sc[nb][3] - n1);
+      const float e0 = tc_exp_diff(sc[nb][0] - n0) * PS, e1 = tc_exp_diff(sc[nb][1] - n0) * PS;
+      const float e2 = tc_exp_diff(sc[nb][2] - n1) * PS, e3 = tc_exp_diff(sc[nb][3] - n1) * PS;
       const unsigned top = tc_pack_f16(e0, e1), bot = tc_pack_f16(e2, e3);
       pa[2 * nb] = top; pa[2 * nb + 1] = bot;
       pl[2 * nb] = tc_pack_f16(e0 - tc_f16lo(top), e1 - tc_f16hi(top));
@@ -2177,8 +2188,8 @@ extern "C" __global__ void __launch_bounds__(qsa_tc_ns::T, 2)
   float M0 = NEG_INF, M1 = NEG_INF;
 #pragma unroll
   for (int w = 0; w < WARPS; ++w) { M0 = fmaxf(M0, wm[w][g]); M1 = fmaxf(M1, wm[w][g + 8]); }
-  const float s0 = wm[warp][g] == NEG_INF ? 0.f : tc_ex2(wm[warp][g] - M0);
-  const float s1 = wm[warp][g + 8] == NEG_INF ? 0.f : tc_ex2(wm[warp][g + 8] - M1);
+  const float s0 = wm[warp][g] == NEG_INF ? 0.f : tc_exp_diff(wm[warp][g] - M0);
+  const float s1 = wm[warp][g + 8] == NEG_INF ? 0.f : tc_exp_diff(wm[warp][g + 8] - M1);
   // Warp merge by register exchange: lane L of one warp adds exactly what lane L of another wrote at
   // [(nb * 4 + k) * 32 + L]. Fixed order: (w0 + w2) + (w1 + w3).
 #pragma unroll
@@ -2224,7 +2235,7 @@ extern "C" __global__ void __launch_bounds__(qsa_tc_ns::T, 2)
   if (t < HG) {
     float M = NEG_INF, L = 0.f;
     for (int w = 0; w < WARPS; ++w) M = fmaxf(M, wm[w][t]);
-    for (int w = 0; w < WARPS; ++w) if (wm[w][t] != NEG_INF) L += wl[w][t] * tc_ex2(wm[w][t] - M);
+    for (int w = 0; w < WARPS; ++w) if (wm[w][t] != NEG_INF) L += wl[w][t] * tc_exp_diff(wm[w][t] - M);
     part_ml[(mine * HG + t) * 2] = M; part_ml[(mine * HG + t) * 2 + 1] = L;
   }
   __threadfence();
@@ -2247,7 +2258,7 @@ extern "C" __global__ void __launch_bounds__(qsa_tc_ns::T, 2)
     float L = 0.f;
 #pragma unroll
     for (int i = 0; i < S; ++i) {
-      const float w = m[i] == NEG_INF ? 0.f : tc_ex2(m[i] - M);
+      const float w = m[i] == NEG_INF ? 0.f : tc_exp_diff(m[i] - M);
       wsplit[i][t] = w;
       L += __ldcg(ml + (i * HG + t) * 2 + 1) * w;
     }
