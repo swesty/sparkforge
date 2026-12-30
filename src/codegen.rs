@@ -2014,7 +2014,7 @@ extern "C" __global__ void __launch_bounds__(qsa_tc_ns::T, 2)
     const unsigned char* keys, const unsigned char* values, bf16* out, float* partials, unsigned* counter) {
   pdl_entry();
   using namespace qsa_tc_ns;
-  constexpr int D = qsa_attn_ns::D, Q = qsa_attn_ns::Q, KV = qsa_attn_ns::KV, HG = Q / KV, LIST = @LIST@;
+  constexpr int D = qsa_attn_ns::D, Q = qsa_attn_ns::Q, KV = qsa_attn_ns::KV, HG = Q / KV, LIST = qsa_attn_ns::@LIST@;
   constexpr int S = (LIST + CH - 1) / CH, QS = D + 8, NSCAN = (LIST + T - 1) / T;
   // Row strides in elements (a multi-row launch reads the verify pass's row layout).
   constexpr size_t QROW = @QROW@, PROW = @PROW@, SROW = @SROW@, POSROW = @POSROW@;
