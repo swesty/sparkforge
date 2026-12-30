@@ -350,17 +350,19 @@ one prefill kernel". Less time, with the 1/64-a-side interval:
 
 In SHA-1455 (measured on spark-5, 2026-12-29, `verify --bench --moe-routes`, lane resident and idle, runs with
 `gpu_shared: no` and `cpu_shared: no`; prototype patch, variants and `table.py` in probes:SHA-1455-down-tiles, runs
-probes:runs/2026-12-29-SHA-1455-r1 to -r7; ms, median [range], one run where no range is given). `down`, by how a block
+probes:runs/2026-12-*-SHA-1455-r1 to -r9; ms, median [range], one run where no range is given). `down`, by how a block
 gets its rows and how many N tiles it walks:
 
 | variant | runs | 4K | 16K |
 |---|---|---|---|
-| before (a block per N tile, group 10 at 4K and 2 at 16K) | 5 | 3.36 [3.26–3.40] | 8.67 [8.48–8.84] |
-| 2 tiles a block, rows gathered again for each | 1 | 3.24 | 9.09 |
+| before (a block per N tile, group 10 at 4K and 2 at 16K) | 7 | 3.36 [3.26–3.43] | 8.71 [8.48–8.84] |
+| 2 tiles a block, rows gathered again for each | 3 | 3.27 [3.24–3.40] | 9.09 [9.06–9.14] |
 | 64 rows' activations kept in shared memory, 2 tiles a block | 5 | 3.14 [3.04–3.20] | **8.07** [7.76–8.08] |
 | kept, group 4, one block walks it | 4 | 2.62 [2.58–2.75] | 9.35 [9.31–9.38] |
 | kept, group 5, one block walks it | 3 | **2.66** [2.64–2.70] | 10.03 [10.01–10.03] |
-| group 4, a block per tile; 2; 4 (rows gathered again) | 1 | 3.00; 2.87; 2.79 | 9.82; 10.04; 10.34 |
+| group 4, a block per tile | 3 | 3.05 [3.00–3.13] | 9.82 [9.74–9.92] |
+| group 4, 2 tiles a block, rows gathered again | 3 | 2.87 [2.85–2.87] | 10.00 [9.97–10.04] |
+| group 4, 4 tiles a block, rows gathered again | 3 | 2.81 [2.79–2.84] | 10.36 [10.34–10.41] |
 
 Bold is what the planner now picks at that size. Groups 4 and 5 are level at 4K.
 
@@ -371,14 +373,15 @@ At 2K and 8K, two runs each, the kept form walking its whole group:
 | 2K | 2.45 (G 20) | 2.29 | 2.13 | **2.04** | 2.21 | 2.52 |
 | 8K | 4.99 (G 5) | 4.38 | **4.30** | 4.46 | 5.62 | 6.62 |
 
-- **Chaining alone does not pay at 16K; keeping the activations does.** The kept form took 0.6 ms off `down` at 16K at the
-  same group. That the saving is the repeated row reads is an inference: no counter was read.
+- **Chaining alone does not pay at 16K; keeping the activations does.** At 4K chaining gains up to
+  0.24 ms (group 4); at 16K it costs 0.2 to 0.5. The kept form took 0.6 ms off `down` at 16K at the same group. That the
+  saving is the repeated row reads is an inference: no counter was read.
 - **The best group is not one share of L2.** Its accumulator slice is 2.5 MiB at 2K and 8 MiB at 8K and 16K. The planner
   takes at most a third of L2 and at most 5 tiles. Why a longer walk costs more at 2K is unknown.
 - **Experts wider than Flash Next's may not fit.** 64 rows of K = 1,152 (Inkling 2 mini) with two weight stages need
   62,208 B, over the 50,176 B two blocks an SM allow, so its `down` still gathers rows for each tile.
 
-`gate_up` in the same runs. "No rows" and "no weights" skip those loads (wrong results, bounds only):
+`gate_up` in rounds 1 to 5. "No rows" and "no weights" skip those loads (wrong results, bounds only):
 
 | variant | runs | 4K | 16K |
 |---|---|---|---|
