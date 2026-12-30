@@ -55,7 +55,9 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 /// at prefill (SHA-778: Flash Next's `gdn_prefill` and its kernel; the other three are unchanged), and the MXFP8 shared expert in
 /// the MoE-layer prefill plan (SHA-1349: Flash Next loses three BF16 kernels, and Inkling's note that it has no such plan is
 /// reworded; the other two are unchanged). SHA-1407 changes only the source of `qsa_prefill_attention`. SHA-1429 adds
-/// Flash Next's folded shared-expert kernels and changes its layer plan's scratch. SHA-1430 plans
+/// Flash Next's folded shared-expert kernels and changes its layer plan's scratch. SHA-1455 changes Flash Next's
+/// grouped `down` and its plan, adds that plan's `down_stationary` to Inkling's, and moves Inkling's `down` output
+/// code into a function both forms share; the other two are unchanged. SHA-1430 plans
 /// and generates Flash Next's one-pass mixer. SHA-775 changes only Flash Next's source (its QSA indexer ring with a slot count
 /// of its own, which QSA prefill indexes too: R slots and the same sums without a width, its index RoPE with both products'
 /// rounding written out, as QSA prefill's, and the HyperConnection up's step inputs as plain pointers). The digests are the
@@ -63,10 +65,10 @@ fn a_width_outside_2_to_8_is_refused_by_name() {
 #[test]
 fn no_widths_plans_and_generates_what_main_did() {
     for (config, key, plan_digest) in [
-        ("configs/inkling-2-mini.json", "70143d967806720d", "0a7819f2a6c209ff"),
+        ("configs/inkling-2-mini.json", "4bb5b83381a32851", "07588dcc28804663"),
         ("configs/llama-3.1-8b.json", "372eee9e207d8b39", "38dd66a92c46ab05"),
         ("configs/qwen3-30b-a3b.json", "07fc3a4ed8b032be", "8952eb435e5c9855"),
-        ("configs/qwen3.8-flash-next-nvfp4.json", "b40ea46c83dfe219", "1b61c9ddbe3872cb"),
+        ("configs/qwen3.8-flash-next-nvfp4.json", "c7831f3bdf9c0e45", "07bfff07f6f0f23f"),
     ] {
         let p = widths(config, &[]).unwrap();
         let text = serde_json::to_string_pretty(&p).unwrap();

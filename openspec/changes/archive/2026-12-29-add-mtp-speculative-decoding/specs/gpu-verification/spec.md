@@ -50,7 +50,8 @@ plain steps from the same state, and the state selected after each accepted coun
 
 #### Scenario: Every accepted count
 - **WHEN** the check runs a five-row pass and selects the state for accepted counts 0 through 4
-- **THEN** each selected GDN state, conv history and PLE conv history equals bitwise the state after that many plain steps
+- **THEN** each selected GDN state, conv history and PLE conv history equals bitwise the state after j + 1 plain steps
+  for accepted count j (the pending token, then the j kept drafts): one step for j = 0, five for j = 4
 
 ### Requirement: Speculative throughput is measured on the fleet prompts
 

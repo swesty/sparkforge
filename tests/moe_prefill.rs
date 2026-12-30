@@ -84,11 +84,13 @@ fn stages_are_the_most_that_fit_two_blocks_on_a_gb10_sm() {
     // gate_up's epilogue floor of 128 x 68 f32 (34,816 B). 3 stages (64,000 B) leave no second block.
     let g = grouped(16_384);
     assert_eq!((g.gate_up_stages, g.gate_up_smem), (2, 43_008));
-    assert_eq!((g.down_stages, g.down_smem), (2, 43_008));
+    // down keeps 64 rows' whole activations, 64 x (320 + 16 code + 40 scale bytes + a 4 B weight) = 24,320 B,
+    // beside 2 weight stages of 8,704 + 1,024 = 9,728 B.
+    assert_eq!((g.down_stationary, g.down_rows(), g.down_stages, g.down_smem), (true, 64, 2, 43_776));
     // BM = 64: 5,120 + 512 + 8,704 + 1,024 = 15,360 B a stage; 3 of them plus 512 = 46,592 B.
     let g4 = grouped(4_096);
     assert_eq!((g4.gate_up_stages, g4.gate_up_smem), (3, 46_592));
-    assert_eq!((g4.down_stages, g4.down_smem), (3, 46_592));
+    assert_eq!((g4.down_stationary, g4.down_rows(), g4.down_stages, g4.down_smem), (true, 64, 2, 43_776));
     // With the 128 registers a thread `__launch_bounds__` holds the kernels to, two blocks fit; with 136 one.
     for smem in [g.gate_up_smem, g.down_smem, g4.gate_up_smem, g4.down_smem] {
         assert_eq!(plan::ctas_per_sm(256, 128, smem, &GB10), 2);
@@ -104,9 +106,29 @@ fn a_40960_byte_target_gets_no_grouped_plan_and_a_note() {
     assert!(p.moe_prefill.is_none());
     let n = note_with(&p, "grouped W4A4 prefill GEMMs need 43008 B").expect("a note names the shared memory");
     assert!(n.contains("above the 40960 B a block may take with 2 on an SM"), "{n}");
-    // At 4,096 tokens (BM = 64) 2 stages of 15,360 B plus 512 fit; 3 (46,592 B) do not.
+    // At 4,096 tokens (BM = 64) 2 stages of 15,360 B plus 512 fit; 3 (46,592 B) do not, and neither do
+    // down's stationary activations (43,776 B), so it streams its rows, a block per N-tile.
     let g = plan_at(&raw(), 4_096, &small).moe_prefill.expect("BM = 64 fits 40,960 B");
     assert_eq!((g.gate_up_stages, g.gate_up_smem, g.down_stages, g.down_smem), (2, 31_232, 2, 31_232));
+    assert_eq!((g.down_stationary, g.down_rows(), g.down_group, g.down_grid(7)), (false, 64, 10, [10, 7, 1]));
+}
+
+/// Inkling 2 mini's experts are 1,152 wide: 64 rows' activations and 2 weight stages take 64 x (576 + 16 + 72 + 4)
+/// + 2 x 9,728 = 62,208 B, so two blocks do not fit and its `down` streams its rows as before SHA-1455.
+#[test]
+fn experts_too_wide_for_stationary_activations_stream_their_rows() {
+    assert_eq!(plan::moe_prefill_down_smem(1_152, 2), 62_208);
+    let s = ModelSpec::from_json(&std::fs::read_to_string("configs/inkling-2-mini.json").unwrap(), None).unwrap();
+    let p = plan::build(&s, &GB10, &plan::PlanOpts { prefill_tokens: 16_384, ctx: 4096, verify_rows: vec![], mtp: None });
+    let g = p.moe_prefill.as_ref().expect("Inkling 2 mini keeps its grouped plan");
+    assert_eq!((g.inter, g.down_stationary, g.down_rows(), g.down_stages, g.down_smem), (1_152, false, 128, 2, 43_008));
+    // Half the L2, as before: 3 of 18 N-tiles are 12 MiB at 16,384 tokens.
+    assert_eq!((g.down_group, g.down_grid(5)), (3, [3, 5, 1]));
+    let out = codegen::generate(&p);
+    let src = &out.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
+    assert!(src.contains("mp_k_loop<DN_STAGES>(dn_smem") && !src.contains("DBM"), "down gathers its rows for each k-block");
+    assert!(!src.contains("@DOWN@"));
+    down_reads_tokens_first(src);
 }
 
 #[test]
@@ -142,14 +164,17 @@ fn the_grid_bounds_m_tiles_without_the_route_table() {
 }
 
 #[test]
-fn the_down_group_keeps_the_bf16_accumulator_slice_in_half_the_l2() {
-    // 20 N-tiles. 16,384 x 128 x 2 B = 4 MiB per tile: G = 2 is 8 MiB; the next divisor, 4, would be
-    // 16 MiB > 12 MiB.
+fn the_down_group_keeps_the_bf16_accumulator_slice_in_a_third_of_the_l2_and_walks_at_most_5_tiles() {
+    // 20 N-tiles. 16,384 x 128 x 2 B = 4 MiB per tile: G = 2 is 8 MiB, exactly a third of 24 MiB.
     assert_eq!(grouped(16_384).down_group, 2);
-    // 4,096 x 128 x 2 B = 1 MiB per tile: G = 10 is 10 MiB; the next divisor, 20, is 20 MiB.
-    assert_eq!(grouped(4_096).down_group, 10);
-    // 2,048 tokens: all 20 N-tiles are 10 MiB, one launch.
-    assert_eq!(grouped(2_048).down_group, 20);
+    // 8,192 tokens: 2 MiB per tile, G = 4 is 8 MiB.
+    assert_eq!(grouped(8_192).down_group, 4);
+    // 4,096 tokens: 1 MiB per tile, G = 5 is 5 MiB; the next divisor, 10, is 10 MiB.
+    assert_eq!(grouped(4_096).down_group, 5);
+    // 2,048 tokens: 0.5 MiB per tile, so 10 tiles (5 MiB) would fit, but a block walks at most 5.
+    assert_eq!(grouped(2_048).down_group, 5);
+    // One block walks the group: the grid's x is the 64-row halves of an M-tile, not the N-tiles.
+    assert_eq!((grouped(16_384).down_grid(9), grouped(4_096).down_grid(9)), ([2, 9, 1], [1, 9, 1]));
 }
 
 #[test]
@@ -158,12 +183,13 @@ fn sparkforge_plan_prints_both_grouped_kernels() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8(out.stdout).unwrap();
     // `plan` sizes for 2,048-token chunks: 40 rows per expert, so BM = 64; 2,048 x 128 x 2 B of BF16
-    // accumulator = 0.5 MiB per N-tile, so all 20 fit (G = 20, 10 MiB).
+    // accumulator = 0.5 MiB per N-tile, and a block walks at most 5 of the 20 (G = 5).
     let line = |k: &str| text.lines().find(|l| l.trim_start().starts_with(k)).unwrap_or_else(|| panic!("no {k} line in:\n{text}"));
     let gu = line("gemm_moe_gate_up_fp4");
     assert!(gu.contains("tile 64x128x128") && gu.contains("stages 3") && gu.contains("smem  46592"), "{gu}");
     let dn = line("gemm_moe_down_fp4");
-    assert!(dn.contains("tile 64x128x128") && dn.contains("stages 3") && dn.contains("smem  46592") && dn.contains("G=20"), "{dn}");
+    assert!(dn.contains("tile 64x128x128") && dn.contains("stages 2") && dn.contains("smem  43776") && dn.contains("G=5 ")
+        && dn.contains("activations stationary"), "{dn}");
 }
 
 // ---- host quantizer (task 4.1) ----
@@ -410,12 +436,39 @@ fn the_staged_references_match_values_worked_by_hand() {
 
 use sparkforge::codegen::{self, MOE_PREFILL_KERNELS};
 
-/// Whether `mp_down`'s one read of the token indices sits before the whole loop nest that adds, and
-/// nothing inside that nest reads them again.
-fn indices_read_before_the_add_loop(body: &str) -> bool {
-    let add = body.find("mp_red_bf16x2(").expect("mp_down adds with mp_red_bf16x2");
-    let nest = body[..add].rfind("for (int mi = 0;").expect("the loop nest around the add");
-    body[..nest].matches("row_token[").count() == 1 && !body[nest..].contains("row_token")
+/// Whether `mp_down`'s one read of the token indices sits before the whole statement of its body that adds
+/// (`mp_down_out`, inside the walk over the N group where a block does one), and nothing from there on reads
+/// them again.
+fn indices_read_before_the_adds(body: &str) -> bool {
+    let open = body.find(") {\n").expect("mp_down's body") + 2;
+    let add = body.find("mp_down_out<").expect("mp_down adds through mp_down_out");
+    let (mut depth, mut stmt) = (0, open);
+    for (i, c) in body[..add].char_indices().skip_while(|&(i, _)| i < open) {
+        match c {
+            '{' | '(' => depth += 1,
+            '}' | ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 1 && matches!(c, ';' | '}') {
+            stmt = i;
+        }
+    }
+    body[open..stmt].matches("row_token[").count() == 1 && !body[stmt..].contains("row_token")
+}
+
+/// `src`'s `mp_down`, checked to read its token indices first and to add without a returning atomic.
+fn down_reads_tokens_first(src: &str) -> &str {
+    let part = |from: &str, to: &str| {
+        let i = src.find(from).unwrap_or_else(|| panic!("{from}"));
+        &src[i..i + src[i..].find(to).unwrap_or_else(|| panic!("{to} after {from}"))]
+    };
+    let body = part("__forceinline__ void mp_down(", "\nextern \"C\"");
+    assert!(indices_read_before_the_adds(body), "the token indices are read once, before the adds");
+    let out = part("__forceinline__ void mp_down_out(", "\n}\n");
+    assert!(out.contains("mp_red_bf16x2(") && !out.contains("row_token"), "mp_down_out adds at indices it is given");
+    assert!(!body.contains("atomicAdd") && !out.contains("atomicAdd"), "no returning atomic");
+    assert!(src.contains("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;"));
+    body
 }
 
 /// `mp_down`'s adds (SHA-1314: 43% of `down`'s samples waited on a token index read again before each
@@ -425,18 +478,24 @@ fn indices_read_before_the_add_loop(body: &str) -> bool {
 fn down_reads_its_token_indices_before_the_first_add_and_adds_with_red() {
     let g = codegen::generate(&plan_at(&raw(), 16_384, &GB10));
     let src = &g.files.iter().find(|(n, _)| n == "model.cu").unwrap().1;
-    let from = src.find("__forceinline__ void mp_down(").expect("mp_down");
-    let body = &src[from..from + src[from..].find("\nextern \"C\"").expect("the kernel after mp_down")];
-    assert!(indices_read_before_the_add_loop(body), "the token indices are read once, before the loop that adds");
-    // The same read moved into that loop, just before each add, is still one read ahead of the add in the text.
+    let body = down_reads_tokens_first(src);
+    // The same read moved into the walk over N-tiles, just before the adds, is still one read ahead of them in the text.
     let read = body.find("tok[mi][hf] = row_token[").expect("the cached read");
     let end = read + body[read..].find(';').unwrap();
     let inside = format!("{};{}", &body[..read], &body[end + 1..])
-        .replace("mp_red_bf16x2(", "const unsigned t = row_token[first + lr];\n          mp_red_bf16x2(");
+        .replace("mp_down_out<", "tok[0][0] = row_token[first];\n    mp_down_out<");
     assert_eq!(inside.matches("row_token[").count(), 1);
-    assert!(!indices_read_before_the_add_loop(&inside), "a read inside the loop is caught");
-    assert!(!body.contains("atomicAdd"), "mp_down has no returning atomic");
-    assert!(src.contains("red.relaxed.gpu.global.add.noftz.bf16x2 [%0], %1;"));
+    assert!(!indices_read_before_the_adds(&inside), "a read inside the walk is caught");
+    // The rows' activations are copied before the walk over the N group, which loads only weights.
+    let (copies, walk) = body.split_once("float acc[DMI][4][4] = {};").expect("the walk over the N group");
+    assert_eq!(copies.matches(", inter + ").count(), 2, "codes and scales, one copy loop each");
+    // A block with fewer than 64 rows copies only those: no slot past the last row reads that row again.
+    assert!(copies.lines().filter(|l| l.contains(", inter + ")).all(|l| l.trim_start().starts_with("if (r < rows) ") && l.contains("(first + r) * QI")),
+        "each copy is of a row the block has");
+    // The products read all 64 slots, so the others are zeroed, codes and scales.
+    assert_eq!(copies.matches("    else *reinterpret_cast<uint").count(), 2, "the unused slots are zeroed");
+    assert!(copies.contains("make_uint4(0u, 0u, 0u, 0u)") && copies.contains("make_uint2(0u, 0u)"));
+    assert!(!walk.contains("inter") && walk.contains("load(f"), "the walk gathers no activations");
 }
 
 #[test]
@@ -452,13 +511,13 @@ fn flash_next_generates_the_five_grouped_prefill_kernels_with_planned_shapes() {
     let entry = |k: &str| g.kernels.iter().find(|e| e.entry == k).unwrap();
     // gate_up: I/64 = 10 column blocks by the 1,792 M-tile bound, the plan's shared memory.
     assert_eq!((entry("gemm_moe_gate_up_fp4").grid, entry("gemm_moe_gate_up_fp4").dyn_smem), ([10, 1792, 1], 43_008));
-    // down: one N group (G = 2) per launch.
-    assert_eq!((entry("gemm_moe_down_fp4").grid, entry("gemm_moe_down_fp4_ordered").dyn_smem), ([2, 1792, 1], 43_008));
+    // down: two 64-row blocks per M-tile, each walking one N group (G = 2) per launch.
+    assert_eq!((entry("gemm_moe_down_fp4").grid, entry("gemm_moe_down_fp4_ordered").dyn_smem), ([2, 1792, 1], 43_776));
     // Every shape is a constexpr from the plan; QH = 1,280 + 160, QI = 320 + 40 padded to 368.
     for line in ["constexpr int E = 512, TOPK = 10, H = 2560, I = 640, TOKENS = 16384;",
         "constexpr int BM = 128, BN = 128, BK = 128, THREADS = 256, GROUP = 2;", "constexpr int BLOCKS_PER_SM = 2;",
         "constexpr int GU_STAGES = 2, DN_STAGES = 2;", "constexpr int QH = 1440, QI = 368;",
-        "static_assert(GU_MAIN + BM * 8 == 43008", "static_assert(DN_MAIN + BM * 8 == 43008"] {
+        "static_assert(GU_MAIN + BM * 8 == 43008", "constexpr int DBM = 64,", "static_assert(DN_MAIN + DBM * 4 == 43776"] {
         assert!(src.contains(line), "model.cu lacks `{line}`");
     }
     assert!(src.contains("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64"));
@@ -812,14 +871,14 @@ fn the_bench_floor_flops_and_copies_follow_the_routed_rows_and_touched_experts()
 #[test]
 fn an_engine_built_for_one_chunk_size_is_refused_with_another_sizes_plan() {
     use sparkforge::moe_prefill::check_compiled;
-    // 2,048 and 4,096 tokens both tile at BM 64 but group 20 and 10 N-tiles: the kernel names and
-    // model shapes match, and the 2,048-token kernels would address 2,560..3,839 of 2,560 columns.
-    let (p2, p4) = (grouped(2048), grouped(4096));
-    assert_eq!((p2.bm, p4.bm, p2.down_group, p4.down_group), (64, 64, 20, 10));
-    let src2 = &codegen::generate(&plan_at(&raw(), 2048, &GB10)).files[0].1;
-    check_compiled(src2, &p2).unwrap();
-    let e = format!("{:#}", check_compiled(src2, &p4).unwrap_err());
-    assert!(e.contains("not generated for this plan (4096 tokens, BM = 64, N group 10)"), "{e}");
+    // 4,096 and 8,192 tokens both tile at BM 64 but group 5 and 4 N-tiles: the kernel names and model shapes
+    // match, and the 4,096-token kernels, launched for 5 groups, would address 2,560..3,199 of 2,560 columns.
+    let (p4, p8) = (grouped(4096), grouped(8192));
+    assert_eq!((p4.bm, p8.bm, p4.down_group, p8.down_group), (64, 64, 5, 4));
+    let src4 = &codegen::generate(&plan_at(&raw(), 4096, &GB10)).files[0].1;
+    check_compiled(src4, &p4).unwrap();
+    let e = format!("{:#}", check_compiled(src4, &p8).unwrap_err());
+    assert!(e.contains("not generated for this plan (8192 tokens, BM = 64, N group 4)"), "{e}");
 }
 
 /// A valid 3-token, k = 2 table over 4 experts at BM 2.
@@ -1063,12 +1122,12 @@ fn a_route_table_with_more_tiles_than_the_plan_bound_fails_validation() {
 }
 
 #[test]
-fn the_down_group_is_one_tile_when_even_one_tile_is_over_half_the_l2() {
-    // One 128-column tile's BF16 slice is T x 256 B; half of GB10's 24 MiB L2 is 12,582,912 B.
-    // 49,152 tokens fit it exactly; 49,153 do not, and the plan still runs one tile per group.
-    assert_eq!(49_152 * 256, 12_582_912);
-    assert_eq!(grouped(49_152).down_group, 1);
-    assert_eq!(grouped(49_153).down_group, 1);
+fn the_down_group_is_one_tile_when_even_one_tile_is_over_a_third_of_the_l2() {
+    // One 128-column tile's BF16 slice is T x 256 B; a third of GB10's 24 MiB L2 is 8,388,608 B.
+    // 32,768 tokens fit it exactly; 32,769 do not, and the plan still runs one tile per group.
+    assert_eq!(32_768 * 256, 8_388_608);
+    assert_eq!(grouped(32_768).down_group, 1);
+    assert_eq!(grouped(32_769).down_group, 1);
 }
 
 // ---- PR #156 (archive) review cycle 2 ----
