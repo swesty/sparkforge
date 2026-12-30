@@ -10,11 +10,13 @@
 //! `verify_row_positions` wrote. Each QSA layer appends every row's K/V before any row attends, and
 //! row i attends at its own position, so it sees exactly positions up to P + i.
 //!
-//! The pass leaves the committed GDN state (state and conv slot 0) as the round found it: GDN row i
-//! reads state slot i and writes slot i + 1, and `gemv_gdn_in_proj_m<M>` writes row i's conv window
+//! `gdn_recurrence_m<M>` first folds the rows the round before kept (the count in
+//! `Scratch("gdn_accepted")`) from the layer's log into its state, then runs this pass's rows from it
+//! and logs their updates, so the state holds everything before this pass. A plain step after a round
+//! needs [`DecodeProgram::bind_state_fold`] first. `gemv_gdn_in_proj_m<M>` writes row i's conv window
 //! into conv slot i + 1. Each PLE layer's ring advances in place, and is saved after row i into its
-//! history block i. `state_select` then copies slot j + 1, conv slot j + 1 and PLE block j into the
-//! committed slots for the j drafts kept. The pass writes the
+//! history block i. `state_select` then copies the count j + 1, conv slot j + 1 and PLE block j to where
+//! the next round reads them, for the j drafts kept. The pass writes the
 //! rows' logits to `Wide(Head, "logits")` and their argmax tokens to `Wide(Head, "argmax")`; it
 //! never moves the header's position or token, which the accept kernels own.
 use super::arena::Arena;
@@ -100,7 +102,7 @@ impl DecodeProgram<'_> {
     }
 
     /// The verify pass over `rows` rows (module comment). Needs the plan's width-`rows` kernels
-    /// (`--verify-rows` or `--mtp rows - 1`) and an arena with at least `rows + 1` state slots.
+    /// (`--verify-rows` or `--mtp rows - 1`) and an arena with at least `rows + 1` history slots.
     pub fn bind_verify<'a>(&self, generated: &'a Generated, rows: u32) -> Result<BoundDecode<'a>> {
         self.bind_verify_with(generated, rows, false)
     }
@@ -261,7 +263,6 @@ impl DecodeProgram<'_> {
                 Stage::Gdn { layer } => {
                     ensure!(plan.gdn.is_some(), "GDN layer {layer} has no fused decode plan");
                     let conv = h.gdn.conv_state_bytes();
-                    let slot = h.gdn.state_bytes();
                     // Row i's conv window goes to conv slot i + 1, from the committed window in slot 0.
                     b.add(stage, &width("gemv_gdn_in_proj"), &[
                         ("W", packed("in_proj.weight")),
@@ -272,18 +273,16 @@ impl DecodeProgram<'_> {
                         ("conv_in", Layer(layer, "gdn_conv")),
                         ("conv_out", LayerView(layer, "gdn_conv", conv)),
                     ])?;
-                    for i in 0..rows {
-                        let i64 = u64::from(i);
-                        b.add(stage, "gdn_recurrence", &[
-                            ("in", row_view(stage, "projection", i)?),
-                            ("A_log", weight("A_log")),
-                            ("dt_bias", weight("dt_bias")),
-                            ("norm_w", weight("norm.weight")),
-                            ("state_in", LayerView(layer, "gdn_state", i64 * slot)),
-                            ("state_out", LayerView(layer, "gdn_state", (i64 + 1) * slot)),
-                            ("y", row_view(stage, "attention", i)?),
-                        ])?;
-                    }
+                    b.add(stage, &width("gdn_recurrence"), &[
+                        ("in", wide(stage, "projection")),
+                        ("A_log", weight("A_log")),
+                        ("dt_bias", weight("dt_bias")),
+                        ("norm_w", weight("norm.weight")),
+                        ("state", Layer(layer, "gdn_state")),
+                        ("log", Layer(layer, "gdn_log")),
+                        ("accepted", Scratch("gdn_accepted")),
+                        ("y", wide(stage, "attention")),
+                    ])?;
                     b.add(stage, &width("gemv_gdn_out_proj"), &[
                         ("W", weight("out_proj.weight")),
                         ("S", weight("out_proj.weight_scale")),
@@ -432,19 +431,41 @@ impl DecodeProgram<'_> {
         Ok(b.bound)
     }
 
-    /// The `state_select` table for an arena at device address `base`: per GDN layer its state
-    /// (slot j + 1) and conv window (slot j + 1), per PLE layer its history ring (block j).
+    /// Every GDN layer's logged updates of the kept rows folded into its state, after `state_select`:
+    /// what a plain step needs before it reads the state. A round after it needs the count in
+    /// `Scratch("gdn_accepted")` put back to 0.
+    pub fn bind_state_fold<'a>(&self, generated: &'a Generated) -> Result<BoundDecode<'a>> {
+        let mut b = Binder::new(generated, self.plan.target.arch)?;
+        for item in &self.stages {
+            if let Stage::Gdn { layer } = item.stage {
+                b.add(item.stage, "gdn_state_fold", &[
+                    ("state", Buffer::Layer(layer, "gdn_state")),
+                    ("log", Buffer::Layer(layer, "gdn_log")),
+                    ("accepted", Buffer::Scratch("gdn_accepted")),
+                ])?;
+            }
+        }
+        Ok(b.bound)
+    }
+
+    /// `Scratch("gdn_accepted")`, 16 bytes an entry: the rows the last round kept (none yet), then the
+    /// counts j + 1 that `state_select` copies over it.
+    pub fn accepted_counts() -> Vec<u8> {
+        (0..=i32::try_from(crate::plan::MAX_VERIFY_ROWS).expect("a small count")).flat_map(|n| [n, 0, 0, 0]).flat_map(i32::to_le_bytes).collect()
+    }
+
+    /// The `state_select` table for an arena at device address `base`: the kept rows' count, per GDN
+    /// layer its conv window (slot j + 1), per PLE layer its history ring (block j).
     pub fn select_copies(&self, arena: &Arena, base: u64) -> Result<Vec<SelectCopy>> {
         let h = self.plan.model.hybrid.as_ref().context("state select needs a hybrid plan")?;
         let at = |buffer| -> Result<u64> { Ok(base + arena.range(buffer)?.start) };
-        let mut copies = vec![];
+        let count = at(Buffer::Scratch("gdn_accepted"))?;
+        let mut copies = vec![SelectCopy { dst: count, src: count + 16, stride: 16, bytes: 16 }];
         for item in &self.stages {
             match item.stage {
                 Stage::Gdn { layer } => {
-                    for (name, bytes) in [("gdn_state", h.gdn.state_bytes()), ("gdn_conv", h.gdn.conv_state_bytes())] {
-                        let dst = at(Buffer::Layer(layer, name))?;
-                        copies.push(SelectCopy { dst, src: dst + bytes, stride: bytes, bytes });
-                    }
+                    let (dst, bytes) = (at(Buffer::Layer(layer, "gdn_conv"))?, h.gdn.conv_state_bytes());
+                    copies.push(SelectCopy { dst, src: dst + bytes, stride: bytes, bytes });
                 }
                 Stage::Ple { layer } => {
                     let bytes = crate::codegen::ple_history_bytes(self.plan).context("a hybrid plan")?;
@@ -496,12 +517,12 @@ impl DecodeProgram<'_> {
             Scratch("moe_down_counters") if rows > 1 => u128::from(mixed(rows)?.dn_counter_bytes),
             Scratch("select_copies") => {
                 let copies = self.stages.iter().map(|s| match s.stage {
-                    Stage::Gdn { .. } => 2,
-                    Stage::Ple { .. } => 1,
+                    Stage::Gdn { .. } | Stage::Ple { .. } => 1,
                     _ => 0,
-                }).sum::<u128>();
+                }).sum::<u128>() + 1;
                 copies * STATE_SELECT_COPY_BYTES as u128
             }
+            Scratch("gdn_accepted") => 16 * (u(crate::plan::MAX_VERIFY_ROWS) + 1),
             Scratch("accepted" | "select_copy_count" | "row_copy_count" | "finished" | "ring_slot") => 4,
             // The round's tables and results (`round`).
             Scratch("row_copies") => 2 * STATE_SELECT_COPY_BYTES as u128,

@@ -28,7 +28,7 @@ fn entries<'a>(bound: &'a BoundDecode<'_>, stage: Stage) -> Vec<&'a str> {
 }
 
 /// Every width GEMV class runs once at five rows; the kernels with no width form run once per row,
-/// in row order: the GDN recurrence chained through the state slots, each QSA layer's indexer row
+/// in row order: the GDN recurrence once for all rows, each QSA layer's indexer row
 /// by row, then every row's K/V append before any row attends, and each PLE row's history saved
 /// after its convolution. Nothing reads or writes a plain decode buffer, under both BF16 storages.
 #[test]
@@ -44,7 +44,7 @@ fn flash_next_binds_the_verify_pass_row_by_row() {
 
         assert_eq!(entries(&bound, Stage::Embed), [&["verify_row_positions"][..], &["embed_gather"; 5]].concat());
         assert_eq!(entries(&bound, Stage::Gdn { layer: gdn }),
-            [&["gemv_gdn_in_proj_m5"][..], &["gdn_recurrence"; 5], &["gemv_gdn_out_proj_m5"]].concat());
+            ["gemv_gdn_in_proj_m5", "gdn_recurrence_m5", "gemv_gdn_out_proj_m5"]);
         let per_row = ["qsa_index_prep", "qsa_index_select"].repeat(5);
         assert_eq!(entries(&bound, Stage::Qsa { layer: qsa }), [&["gemv_qsa_in_proj_m5"][..], &per_row,
             &["qsa_qk_norm_rope_kv_append"; 5], &["qsa_sparse_attention"; 5], &["gemv_qsa_o_proj_m5"]].concat());
@@ -64,14 +64,11 @@ fn flash_next_binds_the_verify_pass_row_by_row() {
         assert_eq!(embed[3].args[2], Buffer::RowView(Stage::Embed, "positions", 5, 3 * 16));
         assert_eq!(embed[3].args[4], Buffer::RowView(Stage::Embed, "wide", 5, 3 * 4 * 2560 * 2));
 
-        // GDN row i reads state slot i and writes slot i + 1; the width projection writes the rows'
-        // conv windows from conv slot 1 on, reading the committed one in slot 0.
+        // The width recurrence takes the layer's one state, its log and the kept rows' count; the width
+        // projection writes the rows' conv windows from conv slot 1 on, reading the committed one in slot 0.
         let st = Stage::Gdn { layer: gdn };
-        let slot = h.gdn.state_bytes();
-        let rec: Vec<_> = bound.launches.iter().filter(|l| l.stage == st && l.kernel.entry == "gdn_recurrence").collect();
-        for (i, l) in rec.iter().enumerate() {
-            assert_eq!((l.args[4], l.args[5]), (Buffer::LayerView(gdn, "gdn_state", i as u64 * slot), Buffer::LayerView(gdn, "gdn_state", (i as u64 + 1) * slot)));
-        }
+        let rec = bound.launches.iter().find(|l| l.stage == st && l.kernel.entry == "gdn_recurrence_m5").unwrap();
+        assert_eq!(rec.args[4..7], [Buffer::Layer(gdn, "gdn_state"), Buffer::Layer(gdn, "gdn_log"), Buffer::Scratch("gdn_accepted")]);
         let in_proj = bound.launches.iter().find(|l| l.stage == st).unwrap();
         assert_eq!(&in_proj.args[5..], [Buffer::Layer(gdn, "gdn_conv"), Buffer::LayerView(gdn, "gdn_conv", h.gdn.conv_state_bytes())]);
 
@@ -107,8 +104,29 @@ fn flash_next_binds_the_verify_pass_row_by_row() {
     }
 }
 
+/// At every draft count a verify pass launches each GDN layer's width recurrence once and the
+/// one-token form never, and `bind_state_fold` applies each layer's own log to its own state once.
+#[test]
+fn flash_next_runs_each_recurrence_once_per_pass() {
+    for k in 1..=4u32 {
+        let plan = flash_next(Some(k), Bf16Storage::Auto);
+        let g = codegen::generate(&plan);
+        let program = DecodeProgram::build(&plan, 1).unwrap();
+        let gdn: Vec<u32> = program.stages.iter().filter_map(|s| match s.stage { Stage::Gdn { layer } => Some(layer), _ => None }).collect();
+        assert_eq!(gdn.len(), 36);
+        let bound = program.bind_verify(&g, k + 1).unwrap();
+        let count = |entry: &str| bound.launches.iter().filter(|l| l.kernel.entry == entry).count();
+        assert_eq!((count(&format!("gdn_recurrence_m{}", k + 1)), count("gdn_recurrence")), (36, 0), "k {k}");
+        let fold = program.bind_state_fold(&g).unwrap();
+        fold.require_complete().unwrap();
+        let got: Vec<_> = fold.launches.iter().map(|l| (l.kernel.entry.as_str(), l.args.clone())).collect();
+        let want: Vec<_> = gdn.iter().map(|&l| ("gdn_state_fold", vec![Buffer::Layer(l, "gdn_state"), Buffer::Layer(l, "gdn_log"), Buffer::Scratch("gdn_accepted")])).collect();
+        assert_eq!(got, want, "k {k}");
+    }
+}
+
 /// The step, the verify pass and the state select share one arena: the verify pass needs
-/// rows + 1 state slots and k + 1 PLE history blocks, and its rows sit at the strides the width
+/// rows + 1 conv history slots and k + 1 PLE history blocks, and its rows sit at the strides the width
 /// kernels use. The indexer ring holds the compress ratio plus four slots, so no rejected row
 /// overwrites a committed raw key; plain decode keeps four.
 #[test]
@@ -119,6 +137,7 @@ fn flash_next_arena_holds_the_verify_pass() {
     let mut bound = program.bind(&g).unwrap();
     bound.extend(verify(&program, &g));
     bound.extend(program.bind_state_select(&g).unwrap());
+    bound.extend(program.bind_state_fold(&g).unwrap());
     bound.require_complete().unwrap();
     let arena = program.arena(&bound, 4096, 6).unwrap();
     let bytes = |arg| {
@@ -141,7 +160,8 @@ fn flash_next_arena_holds_the_verify_pass() {
     assert_eq!(bytes(wide(Stage::MixFinal, "down")), 5 * 324 * 2);
     assert_eq!(bytes(wide(Stage::Head, "logits")), 5 * 248_320 * 2);
     assert_eq!(bytes(wide(Stage::Moe { layer: 7 }, "expert_activations")), 5 * 11 * 640 * 2);
-    assert_eq!(bytes(Buffer::Layer(0, "gdn_state")), 6 * h.gdn.state_bytes());
+    assert_eq!(bytes(Buffer::Layer(0, "gdn_state")), h.gdn.state_bytes());
+    assert_eq!(bytes(Buffer::Layer(0, "gdn_log")), plan.gdn_widths[0].log_bytes);
     assert_eq!(bytes(Buffer::Layer(0, "gdn_conv")), 6 * h.gdn.conv_state_bytes());
     assert_eq!(bytes(Buffer::Layer(1, "ple_history_blocks")), 5 * 184_320);
     assert_eq!(bytes(Buffer::Layer(3, "qsa_raw_ring")), 8 * 128 * 2);
@@ -149,16 +169,18 @@ fn flash_next_arena_holds_the_verify_pass() {
     assert!(bytes(Buffer::Scratch("moe_down_partials")) >= w5.dn_workspace_bytes.max(16));
     assert!(bytes(Buffer::Scratch("router_logits")) >= 5 * 512 * 4);
 
-    // One slot short: the last row's GDN state has nowhere to go.
+    // One slot short: the last row's conv window has nowhere to go.
     let error = format!("{:#}", program.arena(&bound, 4096, 5).unwrap_err());
     assert!(error.contains("outside its buffer"), "{error}");
 
-    // The select table: each GDN layer's state and conv window from slot j + 1, the PLE ring from block j.
+    // The select table: the kept rows' count, each GDN layer's conv window from slot j + 1, the PLE ring from block j.
     let copies = program.select_copies(&arena, 1 << 32).unwrap();
     let gdn_layers = h.schedule.iter().filter(|k| **k == sparkforge::config::LayerKind::LinearAttention).count();
-    assert_eq!(copies.len(), 2 * gdn_layers + 1);
-    let state = arena.range(Buffer::Layer(0, "gdn_state")).unwrap().start + (1 << 32);
-    assert_eq!((copies[0].dst, copies[0].src, copies[0].stride), (state, state + h.gdn.state_bytes(), h.gdn.state_bytes()));
+    assert_eq!(copies.len(), gdn_layers + 2);
+    let at = |b| arena.range(b).unwrap().start + (1 << 32);
+    let (count, conv, bytes_conv) = (at(Buffer::Scratch("gdn_accepted")), at(Buffer::Layer(0, "gdn_conv")), h.gdn.conv_state_bytes());
+    assert_eq!((copies[0].dst, copies[0].src, copies[0].stride, copies[0].bytes), (count, count + 16, 16, 16));
+    assert_eq!((copies[1].dst, copies[1].src, copies[1].stride), (conv, conv + bytes_conv, bytes_conv));
     let ple = copies.iter().find(|c| c.bytes == 184_320).unwrap();
     assert_eq!(ple.src, arena.range(Buffer::Layer(1, "ple_history_blocks")).unwrap().start + (1 << 32));
     assert!(bytes(Buffer::Scratch("select_copies")) >= copies.len() as u64 * 32);
@@ -241,7 +263,7 @@ fn the_tiny_checkpoint_binds_the_verify_pass() {
 }
 
 /// Flash Next's round binds complete with and without index sharing, at sampling and greedy, and
-/// its arena resolves with the round's six state slots (task 2.2; what `generate --mtp 4` admits).
+/// its arena resolves with the round's six conv history slots (task 2.2; what `generate --mtp 4` admits).
 #[test]
 fn flash_next_binds_the_whole_round() {
     let full = flash_next(Some(4), Bf16Storage::Auto);
@@ -280,7 +302,7 @@ fn flash_next_binds_the_whole_round() {
 /// Task 2.2 (spec weight-loading), on the tiny checkpoint without a GPU: speculative decode copies
 /// the plain decode load's weights, every `mtp.*` tensor among them and its experts packed as the
 /// target's are; only with `--mtp` does the arena hold the MTP layer's caches and widened norms,
-/// `drafts + 2` recurrent state slots and `drafts + 1` provisional positions. A 4-bit draft head adds
+/// `drafts + 2` conv history slots and `drafts + 1` provisional positions. A 4-bit draft head adds
 /// its three buffers to the weights and its split sums and counters, if it is split, to the arena. Admission refuses before any copy,
 /// naming the bytes asked for and available.
 #[test]
@@ -353,8 +375,8 @@ fn speculative_memory_copies_the_same_weights_and_admits_the_round_state() {
         for name in ["qsa_raw_ring", "qsa_compressed_keys", "attn_hc_norm", "mlp_hc_norm", "final_hc_norm"] {
             assert!(len(&round, Buffer::Layer(mtp_layer, name)).is_ok(), "{case}: no MTP {name}");
         }
-        for name in ["gdn_state", "gdn_conv"] {
-            assert_eq!(len(&round, Buffer::Layer(gdn, name)).unwrap(), u64::from(drafts + 2) * len(&plain, Buffer::Layer(gdn, name)).unwrap(), "{case} {name}");
+        for (name, slots) in [("gdn_state", 1), ("gdn_conv", drafts + 2)] {
+            assert_eq!(len(&round, Buffer::Layer(gdn, name)).unwrap(), u64::from(slots) * len(&plain, Buffer::Layer(gdn, name)).unwrap(), "{case} {name}");
         }
         assert_eq!(len(&round, Buffer::Scratch("token_history")).unwrap(), room * 4, "{case}");
         assert!(round.total_bytes() > plain.total_bytes(), "{case}");
@@ -501,9 +523,9 @@ fn random_checkpoint_of(name: &str, config: serde_json::Value) -> std::path::Pat
 }
 
 /// On a GB10, the verify pass and state select of the tiny checkpoint with random weights against
-/// plain decode (`verify::verify_pass`): every accepted row's logits bit for bit, and plain steps
-/// after the select for every accepted count bit for bit; the check also proves it sees a missing
-/// rollback.
+/// plain decode (`verify::verify_pass`): every accepted row's logits, and for every accepted count the
+/// state after the select and the fold, plain steps after it, and a second pass straight after the
+/// select, all bit for bit; the check also proves it sees a missing rollback and a lost count.
 #[cfg(feature = "cuda")]
 #[test]
 fn the_verify_pass_matches_plain_decode_on_gb10() {
@@ -518,13 +540,14 @@ fn the_verify_pass_matches_plain_decode_on_gb10() {
     let plan = plan::build(&spec, &GB10, &PlanOpts { prefill_tokens: 64, ctx: 256, verify_rows: vec![], mtp: Some(4) });
     let g = codegen::generate(&plan);
     let e = sparkforge::runtime::Engine::load(&g, "/usr/local/cuda/include").unwrap();
-    // 40 tokens: the pass at 28 (a multiple of the compress ratio 4), steps after it to 36.
+    // 40 tokens: the pass at 28 (a multiple of the compress ratio 4), steps after it to 36, second
+    // passes up to 37.
     let prompt: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % spec.vocab).collect();
     let rows = sparkforge::verify::verify_pass(&plan, &g, &e, &ck, &prompt).unwrap();
     for r in &rows {
         println!("{:<12} {} {}", r.kernel, r.case, r.err);
     }
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|r| r.err == 0.0), "{:#?}", rows.iter().map(|r| &r.case).collect::<Vec<_>>());
     std::fs::remove_dir_all(&dir).unwrap();
 }

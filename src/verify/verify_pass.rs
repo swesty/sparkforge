@@ -9,15 +9,24 @@
 //! - one verify pass at P whose drafts match the prompt up to row j and are wrong after it, so rows
 //!   past j compute on tokens the round rejects. Rows 0..=j must give the plain steps' logits bit
 //!   for bit, and `argmax_rows` their argmax; the pass must leave the header's position and token;
-//! - `state_select` with j, then plain steps from P + j + 1 on the prompt's tokens through a whole
-//!   indexer group: their logits must equal the reference's bit for bit, so every piece of state
-//!   (GDN state and conv windows, the PLE ring, KV, the indexer's raw ring and compressed keys) is
-//!   what plain decode left after P + j.
+//! - `state_select` with j and the fold of the kept rows' logged updates
+//!   (`DecodeProgram::bind_state_fold`): every GDN state and conv window and every PLE ring must hold
+//!   plain decode's bytes after P + j;
+//! - plain steps from P + j + 1 on the prompt's tokens through a whole indexer group: their logits
+//!   must equal the reference's bit for bit, so the rest of the state (KV, the indexer's raw ring and
+//!   compressed keys) is plain decode's too.
 //!
-//! A control repeats j = 0 without `state_select`: the steps after it must differ from the
-//! reference, or the check could not see a missing rollback. P is a multiple of the indexer's
-//! compress ratio, so the round's last rejected row is at the start of the next group: with a ring
-//! of only R slots its raw key would overwrite position P's.
+//! One pass alone never makes `gdn_recurrence_m<M>` apply a log, so for each j a second run (OpenSpec
+//! change `run-mtp-recurrence-once-per-pass`, D4) takes the same pass and select, then a second pass
+//! at P + j + 1 on the prompt's tokens straight after it, as the next round does. Every row must give
+//! the reference's logits, and after a select of k - j and the fold the state must be the reference's
+//! after P + k + 1.
+//!
+//! Two controls must differ from the reference, or the check could not see what it looks for: j = 0
+//! without `state_select` (a missing rollback), and a second pass with the count of kept rows put to 0
+//! (updates that were not applied). P is a multiple of the indexer's compress ratio, so the round's
+//! last rejected row is at the start of the next group: with a ring of only R slots its raw key would
+//! overwrite position P's.
 use super::Row;
 use crate::codegen::Generated;
 use crate::engine::{binding::Buffer, graph::DecodeGraph, memory::DecodeMemory, ple::PleHash, program::{DecodeProgram, Stage}};
@@ -61,11 +70,25 @@ struct Pass {
     header: [u32; 2],
 }
 
+/// The recurrent state a plain step reads: per layer its buffer and the bytes from its start.
+type State = Vec<(Buffer, Vec<u8>)>;
+
+/// The buffers of `a` whose bytes differ from `b`'s, with how many do.
+fn state_differs(a: &State, b: &State) -> Vec<String> {
+    a.iter().zip(b).filter_map(|((buffer, x), (_, y))| {
+        let off = x.iter().zip(y).filter(|(p, q)| p != q).count() + x.len().abs_diff(y.len());
+        (off > 0).then(|| format!("{buffer:?}: {off} of {} bytes differ", x.len()))
+    }).collect()
+}
+
 /// The arena programs and the PLE gather that feeds them.
 struct Runner<'m> {
     graph: DecodeGraph<'m>,
     verify: usize,
     select: usize,
+    fold: usize,
+    /// The buffers [`Runner::state`] reads, and the bytes of each that plain decode uses.
+    state: Vec<(Buffer, usize)>,
     copies: Vec<u8>,
     copy_count: i32,
     hash: PleHash<'m>,
@@ -90,6 +113,7 @@ impl Runner<'_> {
     fn reset(&mut self) -> Result<()> {
         self.graph.zero_arena()?;
         self.graph.write(Buffer::Scratch("select_copies"), &self.copies)?;
+        self.graph.write(Buffer::Scratch("gdn_accepted"), &DecodeProgram::accepted_counts())?;
         self.graph.write(Buffer::Scratch("select_copy_count"), &self.copy_count.to_le_bytes())
     }
 
@@ -135,6 +159,20 @@ impl Runner<'_> {
         self.graph.write(Buffer::Scratch("accepted"), &i32::try_from(j)?.to_le_bytes())?;
         unsafe { self.graph.replay_also(self.select) }
     }
+
+    /// Apply the kept rows' logged updates to the GDN states, after [`Self::select`].
+    fn fold(&mut self) -> Result<()> {
+        unsafe { self.graph.replay_also(self.fold) }
+    }
+
+    fn state(&mut self) -> Result<State> {
+        self.state.iter().map(|&(buffer, bytes)| {
+            let mut b = self.graph.read(buffer)?;
+            ensure!(b.len() >= bytes, "{buffer:?} holds {} bytes, not {bytes}", b.len());
+            b.truncate(bytes);
+            Ok((buffer, b))
+        }).collect()
+    }
 }
 
 /// Runs the check in the module comment over `prompt` on `ck`'s weights. Loads the whole model.
@@ -145,10 +183,12 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     let (rows, ratio) = (mt.drafts + 1, qi.compress_ratio as usize);
     let n = prompt.len();
     ensure!(prompt.iter().all(|&t| t < m.vocab), "a prompt token is past the vocabulary of {}", m.vocab);
-    // Steps after the round through one whole indexer group past the pass's last row.
+    // Steps after the round through one whole indexer group past the pass's last row, and a second
+    // pass's rows after the first kept all of its own.
     let end = |at: usize| at + rows as usize - 1 + ratio;
-    let at = n.checked_sub(rows as usize + ratio).map(|v| v / ratio * ratio).filter(|&at| at >= ratio && end(at) < n)
-        .with_context(|| format!("the verify pass check needs a prompt of at least {} tokens", 2 * ratio + rows as usize))?;
+    let tail = rows as usize - 1 + ratio.max(rows as usize);
+    let at = n.checked_sub(tail + 1).map(|v| v / ratio * ratio).filter(|&at| at >= ratio)
+        .with_context(|| format!("the verify pass check needs a prompt of at least {} tokens", ratio + tail + 1))?;
     let capacity = p.budget.ctx;
     ensure!(n <= capacity as usize, "a prompt of {n} tokens is past the planned context of {capacity}");
 
@@ -156,6 +196,7 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     let step = program.bind(g)?;
     let verify = program.bind_verify(g, rows)?;
     let select = program.bind_state_select(g)?;
+    let fold = program.bind_state_fold(g)?;
     let covers: Vec<String> = {
         let mut v: Vec<String> = verify.launches.iter().map(|l| l.kernel.entry.clone()).collect();
         v.sort();
@@ -165,6 +206,7 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     let mut all = program.bind(g)?;
     all.extend(program.bind_verify(g, rows)?);
     all.extend(program.bind_state_select(g)?);
+    all.extend(program.bind_state_fold(g)?);
     all.require_complete()?;
     let memory = DecodeMemory::prepare(&program, &all, ck, PleMode::Disk, capacity, rows + 1, None)?;
     let admission = memory.admit()?;
@@ -175,7 +217,16 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     let mut graph = unsafe { DecodeGraph::capture(e, stream, &step, &memory, device, true) }.context("capturing the decode step")?;
     let verify_index = unsafe { graph.capture_also(e, &verify, true) }.context("capturing the verify pass")?;
     let select_index = unsafe { graph.capture_also(e, &select, true) }.context("capturing state_select")?;
+    let fold_index = unsafe { graph.capture_also(e, &fold, true) }.context("capturing gdn_state_fold")?;
     let table = program.select_copies(memory.arena(), graph.arena_address())?;
+    let gdn = &m.hybrid.as_ref().context("the verify pass check needs a hybrid plan")?.gdn;
+    let (state_bytes, conv_bytes) = (usize::try_from(gdn.state_bytes())?, usize::try_from(gdn.conv_state_bytes())?);
+    let ring_bytes = usize::try_from(crate::codegen::ple_history_bytes(p).context("a hybrid plan")?)?;
+    let state = program.stages.iter().flat_map(|s| match s.stage {
+        Stage::Gdn { layer } => vec![(Buffer::Layer(layer, "gdn_state"), state_bytes), (Buffer::Layer(layer, "gdn_conv"), conv_bytes)],
+        Stage::Ple { layer } => vec![(Buffer::Layer(layer, "ple_conv"), ring_bytes)],
+        _ => vec![],
+    }).collect();
     let (_, ple_row) = memory.weights().ple_table.gather_size(1)?;
     ensure!(ple_row == program.verify_row_bytes(Stage::Embed, "ple_rows")?,
         "a gathered PLE row of {ple_row} bytes does not fill the verify pass's row");
@@ -185,6 +236,8 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
         graph,
         verify: verify_index,
         select: select_index,
+        fold: fold_index,
+        state,
         hash: PleHash::new(m, ck, &memory.weights().ple_table)?,
         reader: PleReader::new(PleReader::MAX_DEPTH)?,
         ck,
@@ -196,10 +249,15 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     // The reference: plain decode over the prompt.
     r.reset()?;
     let mut reference = vec![];
-    for pos in 0..=end(at) {
+    // The state after P + j for j in 0..=k, and after P + k + 1, where every second pass ends.
+    let mut states = vec![];
+    for pos in 0..=at + tail {
         let logits = r.step(prompt, pos).with_context(|| format!("reference step at {pos}"))?;
         if pos >= at {
             reference.push(logits);
+        }
+        if (at..=at + rows as usize).contains(&pos) {
+            states.push(r.state()?);
         }
     }
     let want = |pos: usize| &reference[pos - at];
@@ -207,6 +265,8 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     let wrong = |pos: usize| (prompt[pos] + 1) % m.vocab;
     let mut row_fails = vec![];
     let mut after_fails = vec![];
+    let mut state_fails = vec![];
+    let mut second_fails = vec![];
     let mut rejected_same = 0usize;
     for j in 0..rows as usize {
         r.reset()?;
@@ -232,6 +292,8 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
             }
         }
         r.select(j as u32).with_context(|| format!("state_select for j {j}"))?;
+        r.fold().with_context(|| format!("gdn_state_fold for j {j}"))?;
+        state_fails.extend(state_differs(&r.state()?, &states[j]).into_iter().map(|s| format!("j {j}: {s}")));
         for pos in at + j + 1..=end(at) {
             let off = differing(&r.step(prompt, pos)?, want(pos));
             if off > 0 {
@@ -239,13 +301,37 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
             }
         }
     }
-    // The control: no rollback after rejecting every draft.
-    r.reset()?;
-    for pos in 0..at {
-        r.step(prompt, pos)?;
+    // The prefilled state, then a pass at P that keeps j drafts, and its select when asked.
+    let first = |r: &mut Runner<'_>, j: usize, select: bool| -> Result<()> {
+        r.reset()?;
+        for pos in 0..at {
+            r.step(prompt, pos)?;
+        }
+        let tokens: Vec<u32> = (0..rows as usize).map(|i| if i <= j { prompt[at + i] } else { wrong(at + i) }).collect();
+        r.verify(&prompt[..at], at, &tokens)?;
+        if select { r.select(j as u32) } else { Ok(()) }
+    };
+    // Logits of a second pass at `pos` on the prompt's tokens that differ from the reference, by row.
+    let second = |r: &mut Runner<'_>, pos: usize| -> Result<Vec<usize>> {
+        let pass = r.verify(&prompt[..pos], pos, &prompt[pos..pos + rows as usize])?;
+        Ok(pass.logits.iter().enumerate().map(|(i, got)| differing(got, want(pos + i))).collect())
+    };
+    // The next round straight after the first: its recurrence applies the kept rows' updates.
+    for j in 0..rows as usize {
+        first(&mut r, j, true)?;
+        let off = second(&mut r, at + j + 1).with_context(|| format!("the second pass after j {j}"))?;
+        second_fails.extend(off.iter().enumerate().filter(|(_, &off)| off > 0).map(|(i, off)| format!("after j {j} row {i}: {off} logits differ")));
+        let kept = mt.drafts - j as u32;
+        r.select(kept)?;
+        r.fold()?;
+        second_fails.extend(state_differs(&r.state()?, &states[rows as usize]).into_iter().map(|s| format!("after j {j} then {kept}: {s}")));
     }
-    let tokens: Vec<u32> = (0..rows as usize).map(|i| if i == 0 { prompt[at] } else { wrong(at + i) }).collect();
-    r.verify(&prompt[..at], at, &tokens)?;
+    // The controls: the kept rows' count lost before the second pass, then no rollback at all, both
+    // after rejecting every draft.
+    first(&mut r, 0, true)?;
+    r.graph.write(Buffer::Scratch("gdn_accepted"), &0i32.to_le_bytes())?;
+    let lost: usize = second(&mut r, at + 1)?.iter().sum();
+    first(&mut r, 0, false)?;
     let mut control = 0usize;
     for pos in at + 1..=end(at) {
         control += differing(&r.step(prompt, pos)?, want(pos));
@@ -253,6 +339,8 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
     drop(r);
     drop(memory);
 
+    let said = |fails: &[String]| if fails.is_empty() { "all equal".to_string() } else { fails.join("; ") };
+    let second_covers = covers.iter().filter(|k| k.starts_with("gdn_recurrence")).cloned().collect();
     let positions = format!("{n}-token prompt, pass at {at}, {rows} rows");
     let rows_checked = rows as usize * (rows as usize + 1) / 2;
     let row = |case: String, ok: bool, covers: Vec<String>| Row {
@@ -263,8 +351,11 @@ pub fn verify_pass(p: &Plan, g: &Generated, e: &Engine, ck: &Checkpoint, prompt:
             if row_fails.is_empty() { "all equal".into() } else { row_fails.join("; ") },
             if rejected_same > 0 { " (a wrong draft changed nothing)" } else { "" }),
             row_fails.is_empty() && rejected_same == 0, covers),
-        row(format!("{positions}: state_select j 0..{}, plain steps to {} after it: {}; without the select {control} logits differ",
-            rows - 1, end(at), if after_fails.is_empty() { "all equal".into() } else { after_fails.join("; ") }),
-            after_fails.is_empty() && control > 0, vec!["state_select".into(), "ple_history_save".into()]),
+        row(format!("{positions}: state_select j 0..{} and gdn_state_fold, {} GDN and PLE state buffers vs plain decode: {}; plain steps to {} after it: {}; \
+            without the select {control} logits differ", rows - 1, states[0].len(), said(&state_fails), end(at), said(&after_fails)),
+            state_fails.is_empty() && after_fails.is_empty() && control > 0, vec!["state_select".into(), "ple_history_save".into(), "gdn_state_fold".into()]),
+        row(format!("{positions}: a second pass straight after j 0..{}, its rows' logits and the state after it vs plain decode: {}; with the kept rows' count \
+            lost {lost} logits differ", rows - 1, said(&second_fails)),
+            second_fails.is_empty() && lost > 0, second_covers),
     ])
 }

@@ -93,17 +93,18 @@ impl Arena {
 }
 
 impl DecodeProgram<'_> {
-    /// Model state is zero-initialized. A state slot is a separate saved GDN state and conv
-    /// history; ordinary decode uses slot zero. The caller must budget weights separately.
-    pub fn arena(&self, bound: &BoundDecode<'_>, capacity: u32, state_slots: u32) -> Result<Arena> {
+    /// Model state is zero-initialized. A history slot is a separate saved GDN conv history; ordinary
+    /// decode uses slot zero. The GDN state has one copy whatever the slots: a verify pass logs its
+    /// rows' updates instead (`gdn_log`). The caller must budget weights separately.
+    pub fn arena(&self, bound: &BoundDecode<'_>, capacity: u32, history_slots: u32) -> Result<Arena> {
         use Buffer::{Header, Layer, Output, Scratch};
         ensure!(
             capacity > 0 && capacity <= self.plan.model.max_pos && capacity <= i32::MAX as u32,
             "invalid decode arena capacity {capacity}"
         );
         ensure!(
-            state_slots > 0,
-            "decode arena needs at least one recurrent state slot"
+            history_slots > 0,
+            "decode arena needs at least one history slot"
         );
         let model = &self.plan.model;
         let cap = u128::from(capacity);
@@ -139,7 +140,7 @@ impl DecodeProgram<'_> {
                     Buffer::LayerView(layer, name, _) => Layer(layer, name),
                     arg => arg,
                 };
-                if let Some(bytes) = self.arena_bytes_for(launch, whole, cap, state_slots)? {
+                if let Some(bytes) = self.arena_bytes_for(launch, whole, cap, history_slots)? {
                     reserve(whole, bytes)?;
                 }
             }
@@ -244,7 +245,8 @@ impl DecodeProgram<'_> {
                 hidden * streams * u(h.ple.conv_kernel - 1) * u(h.ple.ngram_size) * 2
             }
             Layer(_, "gdn_conv") => u128::from(h.gdn.conv_state_bytes()) * u(slots),
-            Layer(_, "gdn_state") => u128::from(h.gdn.state_bytes()) * u(slots),
+            Layer(_, "gdn_state") => u128::from(h.gdn.state_bytes()),
+            Layer(_, "gdn_log") => u128::from(p.gdn_widths.first().context("the GDN recurrence has no width plan")?.log_bytes),
             // One saved ring per verify row past the committed slot (design D3).
             Layer(_, "ple_history_blocks") => {
                 u128::from(crate::codegen::ple_history_bytes(p).context("a hybrid plan")?) * u(slots.saturating_sub(1).max(1))

@@ -422,7 +422,7 @@ fn speculate_flash_next(
     };
     let decoder = tokenizer.map(sparkforge::tokenizer::Decoder::from_file).transpose()?;
     let admission = memory.admit()?;
-    println!("--mtp {drafts} (index sharing {}, {} draft head): admitted {:.2} GiB of weights (PLE table resident) and {:.2} GiB of arena ({} positions, {} state slots)",
+    println!("--mtp {drafts} (index sharing {}, {} draft head): admitted {:.2} GiB of weights (PLE table resident) and {:.2} GiB of arena ({} positions, {} GDN conv history slots)",
         if index_share { "on" } else { "off" }, if draft_head { "4-bit" } else { "full" }, gib(memory.weights().bytes), gib(memory.arena().bytes()), room, drafts + 2);
     let engine = sparkforge::runtime::Engine::load(&manifest, cuda_include)?;
     // SAFETY: everything below runs on the engine's one new stream. cudarc's events would be recorded

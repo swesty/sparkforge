@@ -2523,8 +2523,8 @@ static_assert(sizeof(Copy) == 32, "state_select table layout");
 }
 
 // The round's rollback (design D3): with j = *accepted (the drafts kept, so the state after verify
-// row j), copy every table entry's block j into its committed slot: GDN state slot j + 1, conv
-// block j and PLE history block j into slot 0, as the table's addresses say. Every block strides
+// row j), copy every table entry's block j into its committed slot: conv block j and PLE history
+// block j into slot 0, and the count of kept rows j + 1, as the table's addresses say. Every block strides
 // every copy's 16-byte chunks, so large and small copies spread over the whole grid. A j outside
 // 0..K copies nothing.
 extern "C" __global__ void __launch_bounds__(@THREADS@)
